@@ -48,23 +48,49 @@ inline void llk_pack_wait_fp32_dest_acc(bool enable) {
     _llk_set_fp32_dest_acc_<ThreadId::PackThreadId>(enable);
 }
 
-/**
- * Configure the packer hardware for the given output operand.
- *
- * Face geometry (face_r_dim, num_faces), tile column dimension, partial-face flag and tile
- * size are derived from the output CB metadata associated with the operand id. Relu is left
- * disabled here.
- *
- * @tparam is_fp32_dest_acc_en Enable FP32 accumulation in the destination register.
- * @param  pack_output         Output circular buffer / operand index.
- */
+constexpr int llk_pack_first_valid_output() {
+    for (std::uint32_t i = 0; i < sizeof(pack_dst_format); i++) {
+        if (pack_src_format[i] != static_cast<std::uint8_t>(DataFormat::Invalid) &&
+            pack_dst_format[i] != static_cast<std::uint8_t>(DataFormat::Invalid)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+constexpr std::uint32_t LLK_PACK_MAX_OUTPUTS = 64;
+
+constexpr std::uint64_t llk_pack_absent_output_mask() {
+    static_assert(sizeof(pack_dst_format) <= LLK_PACK_MAX_OUTPUTS, "one mask bit per pack output");
+    std::uint64_t mask = 0;
+    if (llk_pack_first_valid_output() >= 0) {
+        for (std::uint32_t i = 0; i < sizeof(pack_dst_format); i++) {
+            if (pack_src_format[i] == static_cast<std::uint8_t>(DataFormat::Invalid) ||
+                pack_dst_format[i] == static_cast<std::uint8_t>(DataFormat::Invalid)) {
+                mask |= std::uint64_t{1} << i;
+            }
+        }
+    }
+    return mask;
+}
+
+// An output with no CB on this core (hw_startup's default CB 0) takes the pack format of the first pack output and the default tile
+// geometry: the skipping reconfigures and live inits take what hw_configure / pack init wrote as every pack output's configuration.
+// The mask is stored with its halves swapped and indexed by id ^ LLK_PACK_MASK_HALF_BITS: ids below 32 take the short (shift >= 32)
+// form of the 64-bit shift on a 32-bit core.
+constexpr std::uint32_t LLK_PACK_MASK_HALF_BITS = 32;
+__attribute__((always_inline)) inline bool llk_pack_output_absent(const std::uint32_t output_id) {
+    constexpr std::uint64_t absent = llk_pack_absent_output_mask();
+    constexpr std::uint64_t swapped = (absent << LLK_PACK_MASK_HALF_BITS) | (absent >> LLK_PACK_MASK_HALF_BITS);
+    return ((swapped >> (output_id ^ LLK_PACK_MASK_HALF_BITS)) & 1) != 0;
+}
 template <bool is_fp32_dest_acc_en>
-inline void llk_pack_hw_configure(std::uint32_t pack_output) {
-    const std::uint32_t output_id = get_output_id(pack_output);
-    const std::uint32_t face_r_dim = get_output_face_r_dim(output_id);
-    const std::uint32_t tile_c_dim = get_output_tile_c_dim(output_id);
-    const std::uint32_t num_faces = get_output_num_faces(output_id);
-    const bool partial_face = get_output_partial_face(output_id);
+// geom_id: the output whose tile geometry is configured; an absent output takes the format of output_id and its own (default) geometry.
+inline void llk_pack_hw_configure_of_output(const std::uint32_t output_id, const std::uint32_t geom_id) {
+    const std::uint32_t face_r_dim = get_output_face_r_dim(geom_id);
+    const std::uint32_t tile_c_dim = get_output_tile_c_dim(geom_id);
+    const std::uint32_t num_faces = get_output_num_faces(geom_id);
+    const bool partial_face = get_output_partial_face(geom_id);
 
     const std::uint32_t tile_size = get_local_cb_interface(output_id).fifo_page_size;
 
@@ -88,6 +114,36 @@ inline void llk_pack_hw_configure(std::uint32_t pack_output) {
         0 /*relu_config*/);
 }
 
+// Out of line, so kernels whose outputs are all present keep mm2's inlining and register choices.
+template <bool is_fp32_dest_acc_en>
+__attribute__((noinline, cold)) void llk_pack_hw_configure_absent_output(const std::uint32_t geom_id) {
+    if constexpr (llk_pack_first_valid_output() >= 0) {
+        llk_pack_hw_configure_of_output<is_fp32_dest_acc_en>(llk_pack_first_valid_output(), geom_id);
+    }
+}
+
+/**
+ * Configure the packer hardware for the given output operand.
+ *
+ * Face geometry (face_r_dim, num_faces), tile column dimension, partial-face flag and tile
+ * size are derived from the output CB metadata associated with the operand id. Relu is left
+ * disabled here.
+ *
+ * @tparam is_fp32_dest_acc_en Enable FP32 accumulation in the destination register.
+ * @param  pack_output         Output circular buffer / operand index.
+ * @note For an absent output (either pack format Invalid; hw_startup's default CB 0 on a core without it) the format and strides are
+ *       those of llk_pack_first_valid_output(): the lowest index CB with valid pack formats, which can be an input CB. The tile
+ *       geometry stays the default tile's.
+ */
+template <bool is_fp32_dest_acc_en>
+__attribute__((always_inline)) inline void llk_pack_hw_configure(std::uint32_t pack_output) {
+    const std::uint32_t output_id = get_output_id(pack_output);
+    if (llk_pack_output_absent(output_id)) {
+        llk_pack_hw_configure_absent_output<is_fp32_dest_acc_en>(output_id);
+        return;
+    }
+    llk_pack_hw_configure_of_output<is_fp32_dest_acc_en>(output_id, output_id);
+}
 /**
  * Compute the L1 write address for a packer output tile.
  *
