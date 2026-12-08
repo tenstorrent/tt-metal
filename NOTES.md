@@ -49,3 +49,14 @@ Run 5513 (12-07 23:38 PST start).
 - Not built: build, cpu-tests, device-on-off, unchanged-cells, checks, push, sulphur-note.
 - Left in this run: ROWS notes, frame0-read (step 5, CPU, capped), clean-up (keep look sheets in X/look, rm
   /home/smarton/fasth3/data/t1487, close ledger 8153), tp-commit --check, result.json (hand back with the pick).
+
+## 00:25 PST 12-08: ROWS notes posted, frame0-read done, clean-up done
+- ROWS erosmax-colour ramp-guard posted in 3 parts (texts: tmp/rows1-3.txt, not tracked).
+- frame0-read (subagent, CPU): mp4 frame 0 / start picture s44 1.052, s42 1.051, s43 1.049. Not the measure or
+  the export (both BT.601 limited; the picture through the same x264 export +0.1 %). Frame 0 is generated, not held:
+  final latent frame 0 against the picture's condition rows: spread ratio 1.019, correlation 0.996; hand-off before
+  the refine 1.000 -> the refine adds about 2 % in the latent. VAE round trip share: not measured. Raw yuv gone.
+  Files: /home/smarton/fasth3/private/erosmax-colour/t1487/frame0/ (frame0.py, frame0.json, arms.py, arms.json).
+- Look sheets kept: /home/smarton/fasth3/private/erosmax-colour/t1487/look/ (49 files).
+- /home/smarton/fasth3/data/t1487 removed, ledger 8153 closed. Obligation o569 progress recorded.
+- Next: result.json (hand back with the pick; follow-up `continue:` for the build once the coordinator decides).
