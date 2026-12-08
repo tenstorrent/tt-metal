@@ -1,0 +1,46 @@
+RULE of task 1536 (FastH3): when the bf16 CPU clip of the authors' Flash code counts as 'moves the camera'.
+Written 2026-12-08 14:40 EST, before the bf16 clip exists (the render has not started). Never rewritten; its
+sha256 is in NOTES.md.
+
+Request: HyperFlow Flash (Video-Rebirth hyperflow-h3-flash at dc67ea77de77), hedgehog ex4 start picture, 4 s,
+107 frames, 1344x768, seed 42, 6 forwards, start noise of task 1445. The clip under the rule: the authors'
+code on CPU with the transformer in bfloat16 (ref1517.py flash --transformer-dtype bfloat16), its lossless frames.
+
+Measure: tt-project/t1446/bgshift1446.py, the same script and windows as the rows it is set beside.
+  text window (1150,300,192) and leaves window (0,270,192), luma, frames 24 to 106;
+  'sway' of a window = its largest tracked shift against frame 24 (track_max, in px), with the frame it is at.
+Known rows of the same request and seed:
+  float32 CPU reference (task 1446, yyz2-c28u02): text 0.05 px, leaves 0.07 px. It holds still.
+  device arms (task 1517): R text 6.27 / leaves 7.46 px; O (job 141) text 6.64 / leaves 6.27 px;
+  H text 6.26 / leaves 5.80 px. They move the camera.
+  seeds 44 and 43, reference and device arms: under 0.07 px.
+
+Answer (a), 'the bf16 clip moves the camera', needs all three:
+  1. the sway of the text window or of the leaves window is 3.0 px or more (about half of the smallest device
+     row, 5.80 px, and 40 times the float32 rows);
+  2. it is a held move: that window's track stays at 3.0 px or more for 12 frames in a row or more (half a
+     second), not a spike of single frames;
+  3. the difference video and the crops show the window moving as a whole: the script's flicker with the shift
+     taken out is lower than its flicker (the window moved, it was not repainted).
+Answer (b), 'the bf16 clip holds still': the sway of both windows is under 3.0 px.
+  Said as 'holds still like float32' only when both are 0.5 px or less.
+  Between 0.5 and 3.0 px the answer is (b) with the plain line 'bf16 moves the background by X px, a part of
+  the device's sway', and the hand-off says it is in between.
+A sway of 3.0 px or more that fails 2 or 3 is neither: it is reported as 'repaints or jumps, not a camera move',
+with the videos, and the answer is (b) with that line.
+A number counts only after the difference video and the crops show the same thing; where they do not, the
+videos and crops decide and the hand-off says so.
+
+Beside it, the model accuracy method (message id 2382), bf16 clip beside the float32 reference and device arm O:
+  one encode for every clip: libx264 -preset veryfast -crf 17 -pix_fmt yuv420p, bt709 tags, bframes=0, mbtree=0,
+  24 fps, no filter, no sharpen; the difference video (frame minus the one before, absolute per colour channel,
+  times 8) directly below its colour video; render date, host and release on each.
+  first frames against the start picture: head-fur detail D8 and D24 (sharpness of frames 0-24) and D96, as a
+  share of the start picture's window; luma on still pixels at frames 0, 8, 24 and 96 (96 in place of 120: the
+  clip has 107 frames). Bars, task 1446's RULE-cpu.txt: detail at least 0.95 of the float32 reference's,
+  flicker at most 1.05 of it, luma within 2.0 grey levels of the start picture. Darkening or contrast loss
+  from the first frame is named as a defect whatever the camera does.
+These rows do not change answer (a) or (b); they say whether the bf16 clip is a sound bar.
+
+Not covered by one clip, to be said in the hand-off: forwards 1 to 5 run on another host and thread count than
+the forward 0 on disk, and bf16 rounding differs with both, so the clip is one sample of the authors' format.
