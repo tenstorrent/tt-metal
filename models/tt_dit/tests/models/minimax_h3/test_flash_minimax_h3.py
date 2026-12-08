@@ -369,8 +369,8 @@ def test_flash_refuses_other_step_counts(tmp_path, expect_error):
 @pytest.mark.parametrize(
     ("cls", "task", "mesh", "blackhole", "flag", "rungs"),
     [
-        (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, None, (77824,)),
-        (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, "1", (77824,)),
+        (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, None, (77824, 113664)),
+        (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, "1", (77824, 113664)),
         (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, "0", ()),
         # Not measured there: the reference-picture task, the other meshes and Wormhole's 4x8 read the table as it is.
         (MiniMaxH3FlashPipeline, "ref2va", (4, 8), True, None, ()),
@@ -401,7 +401,7 @@ def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
 @pytest.mark.parametrize(
     ("cls", "flag", "added"),
     [
-        (MiniMaxH3FlashPipeline, None, (77824,)),
+        (MiniMaxH3FlashPipeline, None, (77824, 113664)),
         (MiniMaxH3FlashPipeline, "0", ()),
         # Every other model keeps the very tuple it was given, whatever the flag says.
         (MiniMaxH3Pipeline, None, ()),
@@ -423,12 +423,15 @@ def test_a_ladder_gains_the_table_floor_rungs_it_lacks_and_is_itself_without_any
         return
     assert ladder == tuple(sorted(served + added)) and len(ladder) == len(served) + len(added)
     tokens = (76800, 76801, 77824, 77825, 82688)
+    tokens_15s = (111616, 111617, 113664, 113665)
     for anchors in (FIRST_LAST, ("first", "first_hold", "last")):
         assert [pipeline._select_bucket(n, anchors) for n in tokens] == [76800, 77824, 77824, 82688, 82688]
+        assert [pipeline._select_bucket(n, anchors) for n in tokens_15s] == [111616, 113664, 113664, 120320]
     # Measured on first + last clips only: a text, first-keyframe or last-keyframe request of that length keeps the
     # rung it had, and so does a first + last one once the floor is off.
     for anchors in ((), ("first",), ("first", "first_hold"), ("last",)):
         assert [pipeline._select_bucket(n, anchors) for n in tokens] == [76800, 82688, 82688, 82688, 82688]
+        assert [pipeline._select_bucket(n, anchors) for n in tokens_15s] == [111616, 120320, 120320, 120320]
     assert pipeline._request_ladder(()) == served and pipeline._request_ladder(FIRST_LAST) == ladder
     pipeline._force_bucket = 77824
     assert pipeline._select_bucket(1000) == 77824, "warm-up reaches the rung with any request"
