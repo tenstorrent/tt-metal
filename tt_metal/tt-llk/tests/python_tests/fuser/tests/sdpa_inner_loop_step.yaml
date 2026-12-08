@@ -1,5 +1,3 @@
-# skip_for_perf: profiler builds poison PACK_DONE, which a multi-stage fuser pipeline uses (tt-llk#1727).
-skip_for_perf: true
 
 # SDPA inner loop step — simplified single-iteration pipeline.
 # Models sdpa_inner_loop_step from compute_streaming.hpp without SALAD correction.
