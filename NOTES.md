@@ -167,3 +167,19 @@ Post `ROWS erosmax-colour pixel-ramp`, `refine`, `fast-pan` (see Log for which a
   test_lowres_steps_minimax_h3.py), tests failing on the base, one commit, the CPU check of mean against lstsq, the
   blx04 job on the exact head (600 s, one in line), ttp checks, the ponytail lane, ttp push --detach, the landed note
   and the reply to sulphur's note e60ec25e985b0916.
+
+### Cell fast-landing: state at 00:30 PST 12-08 (run 5517, after the 4th compaction)
+- Land worktree `tt-project/worktrees/t1482-land`, branch `ttp/t1482-land`, base origin/ltx-rt 9ef37adb150f.
+  Committed there: fa1194d1e2ca (3 files, +174 -16: policy.py `REFINE_COLOR_ENV`, `REFINE_COLOR_CONST`,
+  `refine_color`, `_lists`; pipeline `frame_color`, `keep_color` in `_denoise_refine`; 3 tests in
+  test_lowres_steps_minimax_h3.py). Commit made with `SKIP=check-models-do-not-import-tests`: that hook fails on
+  ltx-rt itself (models/tt_dit/tools/diffvae_bench.py:756, an LTX file this task does not touch; same as tasks
+  1302, 1405, 1409). `ttp push` will need the same SKIP.
+- CPU tests before the commit, same tree: 362 passed (the three related files). Env: build
+  B=tt-project/worktrees/t1140-land, `TT_METAL_HOME=$B PYTHONPATH=$PWD:$B/ttnn:$B/tools
+  LD_LIBRARY_PATH=$B/build_Release/lib`, python_env's python, `pytest --rootdir=. --confcutdir=. -p no:cacheprovider`.
+- Next: (1) rerun the three files on fa1194d1e2ca; (2) new tests on base 9ef37adb150f (temp worktree, copy the
+  test file) must fail; (3) CPU: plain mean against 1449's lstsq on random latents; (4) `ttp slop`; (5) device
+  job on the exact head: HEAD.sha = fa1194d1e2ca..., tree copy /home/smarton/fasth3/data/t1482/tree-fa1194d1e2ca
+  (prep1482.sh), plan check, device-lint, killscan, CPU start proof, chain_job, ttp detach; (6) ttp checks
+  --target origin/ltx-rt, ponytail lane (opus), ttp push --detach; (7) landed note, reply to e60ec25e985b0916.
