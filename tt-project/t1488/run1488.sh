@@ -9,6 +9,7 @@
 # MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0.
 #   flashon*   Flash, the served keys alone: the 77824 rung and the table floor are the tree's default (ON)
 #   flashoff*  Flash, the served keys and MINIMAX_H3_AGMM_TABLE_FLOOR=0 (OFF: must give the base's bytes)
+#   flashld*   Flash, the served keys, MINIMAX_H3_AGMM_TABLE_FLOOR=0 and the rung 113664 added to the ladder (no floor)
 #   served*    the base (non-Flash) Turbo pipeline with the served keys, one process (one model load) per adapter the
 #              plan names, in this order: the 8-step HyperFlow adapter (plan tokens h..., T1205_FIRST=hyperflow), then
 #              the LightX2V 4-step v1.3 adapter (plan tokens l..., T1205_FIRST=lightx2v). No swap inside a process.
@@ -50,6 +51,8 @@ export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_
 case $LABEL in
 flashon*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; PASSES=flash ;;
 flashoff*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_AGMM_TABLE_FLOOR=0; PASSES=flash ;;  # after the unset list
+# flashld*: the 15 s spread arm of rule addendum 2: dense, no floor, the floor rung 113664 as a plain rung (1474's arm LD)
+flashld*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_AGMM_TABLE_FLOOR=0 T1488_LADDER=${T1488_RUNGS:-113664}; PASSES=flash ;;
 served*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; PASSES="hyperflow lightx2v" ;;
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac
