@@ -180,6 +180,10 @@ class MingMoeGate:
     kept groups. Weights are the unbiased scores of the selected experts, renormalized and scaled. Each
     token's logits and bias are taken from its gate before the selection, which equals the reference's
     choosing between the two gates' outputs per token.
+
+    The selection runs in fp32 on purpose: the checkpoint's expert_bias is ~17 for every expert, where bf16
+    resolves only 0.125, so a bf16 score + bias (as in ttnn.experimental.deepseek_grouped_gate) loses the
+    sigmoid scores; that op chose a different expert set than the reference on ~95% of tokens.
     """
 
     def __init__(
@@ -229,21 +233,17 @@ class MingMoeGate:
         return logits, bias
 
     @staticmethod
-    def sigmoid(logits: ttnn.Tensor, *, mode: str = "ttnn") -> ttnn.Tensor:
-        if mode == "ttnn":
-            return ttnn.sigmoid(logits)
-        # 1 / (1 + exp(-x)) in fp32
-        return ttnn.reciprocal(ttnn.add(ttnn.exp(ttnn.neg(logits)), 1.0))
+    def sigmoid(logits: ttnn.Tensor) -> ttnn.Tensor:
+        """fp32 sigmoid (accurate mode; max abs error ~2e-7 vs torch on the checkpoint's logits)."""
+        return ttnn.sigmoid(logits)
 
-    def forward(
-        self, x: ttnn.Tensor, image_mask: ttnn.Tensor, *, sigmoid_mode: str = "ttnn"
-    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    def forward(self, x: ttnn.Tensor, image_mask: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """x [1, 1, S, hidden] → (weights [1, 1, S, top_k] fp32, expert indices [1, 1, S, top_k] uint32)."""
         seq_len = x.shape[2]
         n_group = self.n_group
         group_size = self.num_experts // n_group
         logits, bias = self.select_logits_and_bias(x, image_mask)
-        scores = self.sigmoid(logits, mode=sigmoid_mode)
+        scores = self.sigmoid(logits)
         biased = ttnn.add(scores, bias)
 
         # group score: sum of the two largest biased scores of each group
@@ -265,21 +265,6 @@ class MingMoeGate:
         weights = ttnn.gather(scores, -1, indices)
         denominator = ttnn.add(ttnn.sum(weights, dim=-1, keepdim=True), 1e-20)
         weights = ttnn.mul(ttnn.div(weights, denominator), self.routed_scaling_factor)
-        return weights, indices
-
-    def forward_grouped_gate_op(self, x: ttnn.Tensor, image_mask: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """The same routing with `ttnn.experimental.deepseek_grouped_gate` (bf16 scores and bias)."""
-        logits, bias = self.select_logits_and_bias(x, image_mask)
-        weights, indices = ttnn.experimental.deepseek_grouped_gate(
-            ttnn.typecast(logits, ttnn.bfloat16),
-            ttnn.typecast(bias, ttnn.bfloat16),
-            n_groups=self.n_group,
-            summed_experts_per_group=2,
-            topk_groups=self.topk_group,
-            n_activated_experts=self.top_k,
-            route_scale=self.routed_scaling_factor,
-            epsilon=1e-20,
-        )
         return weights, indices
 
 

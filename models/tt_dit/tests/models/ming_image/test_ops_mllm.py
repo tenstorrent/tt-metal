@@ -282,8 +282,8 @@ def test_video_rope(*, mesh_device: ttnn.MeshDevice, seq_len: int, variant: str)
 @pytest.mark.parametrize("mesh_device", MESH, indirect=True)
 @pytest.mark.parametrize("device_params", [line_params], indirect=True)
 @pytest.mark.parametrize("seq_len", SEQ_LENS)
-@pytest.mark.parametrize("impl", ["fp32_composite", "grouped_gate_op"])
-def test_moe_gate(*, mesh_device: ttnn.MeshDevice, seq_len: int, impl: str) -> None:
+def test_moe_gate(*, mesh_device: ttnn.MeshDevice, seq_len: int) -> None:
+    impl = "fp32"
     weights, source = gate_weights()
     logger.info(f"gate weights: {source}")
     for name in ("gate", "image_gate"):
@@ -303,19 +303,14 @@ def test_moe_gate(*, mesh_device: ttnn.MeshDevice, seq_len: int, impl: str) -> N
         image_bias=weights["mlp.image_gate.expert_bias"],
     )
     tt_x = tensor_utils.from_torch(pad_rows(x, padded).reshape(1, 1, padded, HIDDEN), device=mesh_device)
-    tt_mask = ops.image_mask_to_device(pad_rows(image_mask.view(-1, 1), padded).view(-1), NUM_EXPERTS, device=mesh_device)
+    tt_mask = ops.image_mask_to_device(pad_rows(image_mask.float().view(-1, 1), padded).view(-1), NUM_EXPERTS, device=mesh_device)
 
-    if impl == "fp32_composite":
-        # sigmoid accuracy of the two device forms, vs torch fp32
-        logits, _ = gate.select_logits_and_bias(tt_x, tt_mask)
-        logits_host = tensor_utils.to_torch(logits)[0, 0, :seq_len]
-        for mode in ("ttnn", "exp"):
-            s = tensor_utils.to_torch(ops.MingMoeGate.sigmoid(logits, mode=mode))[0, 0, :seq_len]
-            err = (s - torch.sigmoid(logits_host)).abs().max().item()
-            logger.info(f"sigmoid mode {mode}: max abs error {err:.3e}")
-        tt_w, tt_idx = gate.forward(tt_x, tt_mask)
-    else:
-        tt_w, tt_idx = gate.forward_grouped_gate_op(tt_x, tt_mask)
+    # fp32 sigmoid accuracy on device, vs torch
+    logits, _ = gate.select_logits_and_bias(tt_x, tt_mask)
+    logits_host = tensor_utils.to_torch(logits)[0, 0, :seq_len]
+    s = tensor_utils.to_torch(ops.MingMoeGate.sigmoid(logits))[0, 0, :seq_len]
+    logger.info(f"sigmoid max abs error {(s - torch.sigmoid(logits_host)).abs().max().item():.3e}")
+    tt_w, tt_idx = gate.forward(tt_x, tt_mask)
 
     idx = tensor_utils.to_torch(tt_idx).reshape(padded, TOP_K)[:seq_len].long()
     w = tensor_utils.to_torch(tt_w).float().reshape(padded, TOP_K)[:seq_len]
@@ -334,8 +329,7 @@ def test_moe_gate(*, mesh_device: ttnn.MeshDevice, seq_len: int, impl: str) -> N
     ref_w_sorted = ref_w.gather(-1, ref_order)[agree]
     dev_w_sorted = w.gather(-1, dev_order)[agree]
     check(f"gate {impl} weights at agreeing tokens S={seq_len}", ref_w_sorted, dev_w_sorted)
-    if impl == "fp32_composite":
-        assert rate <= 0.01, f"fp32 routing disagrees with the reference on {mismatched} tokens"
+    assert rate <= 0.01, f"fp32 routing disagrees with the reference on {mismatched} tokens"
 
 
 # ---------------------------------------------------------------------------------------------------
