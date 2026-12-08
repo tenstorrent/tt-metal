@@ -20,7 +20,6 @@ namespace ckernel::sfpu {
 // for every normal m, so m' is in [2, 4) and the scaling is exact (n' may flush to zero, but then n'^2 is below m'^2's
 // ulp). r = sqrt(m'^2 + n'^2) is in [2, 4 * sqrt(2)), and r / 2 times 2^(e - 127), again a normal value, scales it
 // back; past the top of the range that multiply saturates to inf.
-template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_hypot_(sfpi::vFloat a, sfpi::vFloat b) {
     const auto [n, m] = sfpi::min_max(sfpi::abs(a), sfpi::abs(b));
     const sfpi::vInt e = sfpi::exexp(m, sfpi::ExponentMode::Biased);
@@ -30,19 +29,14 @@ sfpi_inline sfpi::vFloat _sfpu_hypot_(sfpi::vFloat a, sfpi::vFloat b) {
     const sfpi::vFloat s = ms * ms + ns * ns;
 
     // sqrt(s) for s in [4, 32), by ckernel_sfpu_sqrt.h's algorithms without their zero, inf and negative cases: an
-    // initial reciprocal root from the bit pattern, then one polynomial step and a Newton step on the root for 23 bits,
-    // or a single step for the 10 a bfloat16 result needs.
+    // initial reciprocal root from the bit pattern and one polynomial step, then for an fp32 result a Newton step on
+    // the root for 23 bits.
     sfpi::vFloat y = sfpi::as<sfpi::vFloat>(sfpi::vConstIntPrgm0 - sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(s) >> 1));
     sfpi::vFloat sy = s * y;
-    sfpi::vFloat r;
-    if constexpr (is_fp32_dest_acc_en) {
-        const sfpi::vFloat c = -y * sy;
-        y = y * (sfpi::vConstFloatPrgm1 + c * (sfpi::vConstFloatPrgm2 + c));
-        sy = s * y;
-        r = (1.0f - y * sy) * (0.5f * sy) + sy;
-    } else {
-        r = sy * (sfpi::vConstFloatPrgm1 - y * sy);
-    }
+    const sfpi::vFloat c = -y * sy;
+    y = y * (sfpi::vConstFloatPrgm1 + c * (sfpi::vConstFloatPrgm2 + c));
+    sy = s * y;
+    const sfpi::vFloat r = (1.0f - y * sy) * (0.5f * sy) + sy;
 
     sfpi::vFloat result = sfpi::addexp(r, -1) * sfpi::setexp(sfpi::vFloat(1.0f), e);
     // A zero or flushed m makes both operands zero. An inf or NaN m: hypot(±inf, x) is inf even for a NaN x, and a
@@ -66,7 +60,7 @@ inline void calculate_sfpu_hypot(
     for (int d = 0; d < ITERATIONS; d++) {
         const sfpi::vFloat a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
         const sfpi::vFloat b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
-        sfpi::vFloat result = _sfpu_hypot_<is_fp32_dest_acc_en>(a, b);
+        sfpi::vFloat result = _sfpu_hypot_(a, b);
         if constexpr (!is_fp32_dest_acc_en) {
             // SFPSTORE truncates to bfloat16; round to nearest even instead.
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
@@ -76,17 +70,11 @@ inline void calculate_sfpu_hypot(
     }
 }
 
-// The sqrt constants, as sqrt_init loads them for the 23-bit and the approximate algorithm.
-template <bool is_fp32_dest_acc_en>
+// The 23-bit sqrt's constants, as sqrt_init loads them.
 inline void calculate_sfpu_hypot_init() {
-    if constexpr (is_fp32_dest_acc_en) {
-        sfpi::vConstIntPrgm0 = 0x5f1110a0;
-        sfpi::vConstFloatPrgm1 = 2.2825186f;
-        sfpi::vConstFloatPrgm2 = 2.2533049f;
-    } else {
-        sfpi::vConstIntPrgm0 = 0x5f0b3892;
-        sfpi::vConstFloatPrgm1 = 1.89099014875f;
-    }
+    sfpi::vConstIntPrgm0 = 0x5f1110a0;
+    sfpi::vConstFloatPrgm1 = 2.2825186f;
+    sfpi::vConstFloatPrgm2 = 2.2533049f;
 }
 
 }  // namespace ckernel::sfpu
