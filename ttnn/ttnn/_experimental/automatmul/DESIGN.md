@@ -6658,6 +6658,26 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   robin (the fluid's coupled rate is the upper bound; ISR-6's cycle model with ttsim's rules reproduces the depth
   penalty's size with 2-block coupling but runs 3-6 % low in rate and ~1 s per configuration). il_q27's m32 / m128 picks
   stay as they are until it is priced.
+  State at the end of DRM's round (2026-12-08, `fp_model/drm/ilsim/`):
+  - **Merge probe** (exabox 263861, p01t06 d0 / d1, `fp_model/drm/probe/mk_merge.py`, `merge_an.py`): bank-0 readers
+    and bank-4 readers west of door 4 share row 11's eastbound links (door 0 injects at its NIU, door 4's responses
+    arrive on the X input). Alone each side streams 44.5-44.9 B/clk; both saturated (q 2 or q 8) door 0 gets 20.1 and
+    the through traffic 40.6, sum 60.7 = the link's payload (the route model holds): the router serves the through
+    input twice per NIU turn [M]. ttsim's per-port round robin gives 30.2 / 30.2. One side light (4 readers, q 2):
+    41.4 / 13.1.
+  - **Event fluid** (`ilfluid.py` / `.cpp`; per-port round robin or max-min, the measured door, per-(reader, door)
+    149-cycle spacing, issue, round trip): 0.80-1.15 of the free and coupled (W 1-3) replays; it streams a reader's
+    banks as parallel flows, which mis-orders blocks with uneven bank splits. Rejected as the abstraction.
+  - **Request-level DES** (`ildes.cpp`, ~0.5 s per configuration): readers issue in order, doors serve in arrival
+    order (24.4 cycles per 1088 B, 149 per reader), responses cross links as 18-flit packets (per-input-slot round
+    robin, unbounded queues), the probe's coupling release latency (~550 cycles) measured from its master stamps:
+    0.91-0.97 of all 48 replays, nearly uniform, but flat in depth (its main-phase rate sits at the fluid bound).
+  - **Cycle model** (ISR-6's rqsim2 with the il reader, `ilsim.cpp`; ttsim's rules, 16-flit VC buffers, wormhole):
+    0.95-1.05 of the replays with the depth penalty's size, but 31-35 B/clk on the 8-bank probe where 34-38.5 is
+    measured; with the measured 2:1 merge rule (`wrr 1`) it reproduces the merge probe and gets worse elsewhere
+    (1.05-1.11). Door acceptance depth (8 / 16 / 64) and the low-throughput credit rule do not move it.
+  - So the drift needs a link-level flow-control model (blocked 18-flit packets on finite buffers) that matches both
+    the merge probe and the 8-bank probe; none of the three does. Not priced.
 - **DRM-2: the m128 tt in0 chain (§2.29).** Zone data per stage on dies 0 / 1; the price's credit-landing term and the
   per-page issue (34 vs 44 cycles) disagree with it, in opposite directions.
 - **TRC-4 (for MAIN): the contract's model-like number.** Add the 40-call timing to `vs_strong.py` (P = (40 u40 - 10
