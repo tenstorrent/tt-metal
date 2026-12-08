@@ -1,0 +1,13 @@
+SCENE line for task 1525 (written 2026-12-08 about 08:35 PST, before any clip of this task is rendered or opened). RULE-1509.txt beside it is unchanged.
+the scene counts if the swim ratio reads valid on both dense renders at 2 of 3 seeds or more
+How the words above are read (fixed now, not changed later):
+  "reads valid" at a seed: the row of t990/bgstab.py for the pair O2 against O (and, for S's ratio, S against O) is valid and counts by
+      the sheet's own line (both cameras move 0.5 px a frame or more and within 3x of each other); rS and r2 are ratio_own, as in task 1509.
+  pilot (one dense clip O at seed 43, alone, bgstab --one): it reads valid when the row is valid, cam_px is 0.5 or more and static_frac is
+      0.15 or more; else the prompt changes; at most 3 pilots. A pilot that reads valid is kept as the O clip of seed 43.
+  RULE-1509's "seeds 45 and 46" / "both seeds" are read here on this task's seeds 43, 44, 45: every seed whose two swim rows read valid
+      (2 or more, else the scene does not count and the verdict is NOT DECIDED); a seed left out is still shown in the table.
+  Margins, legs and the three verdicts are RULE-1509's as written. Its SCENE DIVERGENCE verdict needs O2 to differ from O by more than the
+      margins on a seed; where O2 shows no spread the verdict by RULE-1509 is NOT DECIDED, and the table then also shows, as its own line
+      and not as a verdict of RULE-1509, how S against O reads on the background-stability sheet's rule (TOOL: outside when ratio_own - 1
+      is over 0.3 or S keeps under 0.7 of O's static share).
