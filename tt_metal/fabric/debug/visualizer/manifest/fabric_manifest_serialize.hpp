@@ -25,6 +25,7 @@
 
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_build_identity.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_json_reader.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
@@ -79,17 +80,6 @@ ManifestJson to_manifest_json(const T& value);
 
 namespace detail {
 
-// Partial specialization for std::array. ttsl::is_specialization_v can't match it, since N isn't a type.
-//
-// If T is shaped like std::array<U, N>, then the second specialization is selected, and is_std_array_v<T> is true.
-// Else, the first specialization is selected, and is_std_array_v<T> is false. N is a parameter too, so an array of any
-// length matches.
-// For example: is_std_array_v<std::array<int, 3>> = true, but is_std_array_v<int[3]> = false
-template <typename T>
-inline constexpr bool is_std_array_v = false;
-template <typename T, std::size_t N>
-inline constexpr bool is_std_array_v<std::array<T, N>> = true;
-
 // Ensures that a type with a ManifestSerializer has a static to_json(const T&) member function that returns a
 // ManifestJson.
 template <typename T>
@@ -117,15 +107,11 @@ consteval bool has_member_named(std::string_view name) {
 template <typename T>
 inline constexpr bool is_key_v = ttsl::is_specialization_v<T, Key>;
 
-// The type of T's member at Index.
-template <std::size_t Index, typename T>
-using member_type_t = std::remove_cvref_t<decltype(reflect::get<Index>(std::declval<T&>()))>;
-
 // How many of T's members are a Key.
 template <typename T>
 consteval std::size_t count_key_members() {
     return []<std::size_t... Index>(std::index_sequence<Index...>) {
-        return (std::size_t{0} + ... + (is_key_v<member_type_t<Index, T>> ? 1 : 0));
+        return (std::size_t{0} + ... + (is_key_v<visualizer::member_type_t<Index, T>> ? 1 : 0));
     }(std::make_index_sequence<reflect::size<T>()>{});
 }
 
@@ -135,24 +121,20 @@ consteval std::size_t key_member_index() {
     static_assert(count_key_members<T>() == 1, "A KeyedList's element has exactly one Key member");
     return []<std::size_t... Index>(std::index_sequence<Index...>) {
         std::size_t found = 0;
-        ((is_key_v<member_type_t<Index, T>> ? (found = Index) : 0), ...);
+        ((is_key_v<visualizer::member_type_t<Index, T>> ? (found = Index) : 0), ...);
         return found;
     }(std::make_index_sequence<reflect::size<T>()>{});
 }
 
 // Rule 7 (any other struct): an object of the struct's members by name, in declaration order. A Key member is left
 // out: the KeyedList the struct is an element of writes it as the element's key.
+template <typename Member>
+struct IsNotKey : std::bool_constant<!is_key_v<Member>> {};
+
 template <typename T>
 ManifestJson write_struct_members(const T& value) {
-    ManifestJson out = ManifestJson::object();
-    reflect::for_each(
-        [&](auto index) {
-            if constexpr (!is_key_v<member_type_t<index, T>>) {
-                out[std::string(reflect::member_name<index>(value))] = to_manifest_json(reflect::get<index>(value));
-            }
-        },
-        value);
-    return out;
+    return visualizer::make_struct_members_json<IsNotKey>(
+        value, [](const auto& member) { return to_manifest_json(member); });
 }
 
 // A struct with a Key member, which only its KeyedList writes and reads.
@@ -209,12 +191,9 @@ ManifestJson to_manifest_json(const T& value) {
         return lower_enum_name(value);
     } else if constexpr (ttsl::is_specialization_v<Value, std::optional>) {
         return value.has_value() ? to_manifest_json(*value) : ManifestJson(nullptr);
-    } else if constexpr (ttsl::is_specialization_v<Value, std::vector> || detail::is_std_array_v<Value>) {
-        ManifestJson out = ManifestJson::array();
-        for (const auto& element : value) {
-            out.push_back(to_manifest_json(element));
-        }
-        return out;
+    } else if constexpr (ttsl::is_specialization_v<Value, std::vector> || visualizer::is_std_array_v<Value>) {
+        return visualizer::make_range_elements_json(
+            value, [](const auto& element) { return to_manifest_json(element); });
     } else if constexpr (ttsl::is_specialization_v<Value, std::variant>) {
         return detail::write_variant(value);
     } else if constexpr (ttsl::concepts::Reflectable<Value>) {
@@ -360,7 +339,7 @@ T take_manifest_members(visualizer::JsonObjectReader& object) {
         T out{};
         reflect::for_each(
             [&](auto index) {
-                using Member = detail::member_type_t<index, T>;
+                using Member = visualizer::member_type_t<index, T>;
                 if constexpr (!detail::is_key_v<Member>) {
                     reflect::get<index>(out) =
                         from_manifest_json<Member>(object.take(reflect::member_name<index>(out)));
@@ -399,7 +378,7 @@ T from_manifest_json(const visualizer::JsonValueReader& value) {
             out.push_back(from_manifest_json<typename T::value_type>(element));
         });
         return out;
-    } else if constexpr (detail::is_std_array_v<T>) {
+    } else if constexpr (visualizer::is_std_array_v<T>) {
         T out{};
         size_t count = 0;
         value.read_array([&](const visualizer::JsonValueReader& element) {
@@ -545,7 +524,7 @@ struct KeySpelling<VcCreditTransport> {
 template <typename T>
 struct ManifestSerializer<KeyedList<T>> {
     static constexpr std::size_t k_key_index = detail::key_member_index<T>();
-    using KeyValue = typename detail::member_type_t<k_key_index, T>::value_type;
+    using KeyValue = typename visualizer::member_type_t<k_key_index, T>::value_type;
 
     static ManifestJson to_json(const KeyedList<T>& list) {
         ManifestJson out = ManifestJson::object();
