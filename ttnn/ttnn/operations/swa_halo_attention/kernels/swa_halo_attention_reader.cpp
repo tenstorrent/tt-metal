@@ -12,11 +12,13 @@
 //   - per (query tile, head) the 6 q tiles.
 
 #include <cstdint>
+#include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "swa_common.hpp"
 
 void kernel_main() {
+    DeviceZoneScopedN("SWA-READER");
     [[maybe_unused]] constexpr uint32_t cb_q = get_compile_time_arg_val(0);
     [[maybe_unused]] constexpr uint32_t cb_k = get_compile_time_arg_val(1);
     [[maybe_unused]] constexpr uint32_t cb_v = get_compile_time_arg_val(2);
@@ -39,7 +41,9 @@ void kernel_main() {
     [[maybe_unused]] constexpr uint32_t num_kv_heads = get_compile_time_arg_val(19);
     [[maybe_unused]] constexpr uint32_t nslots = get_compile_time_arg_val(20);
     [[maybe_unused]] constexpr uint32_t num_links = get_compile_time_arg_val(21);
-    constexpr auto q_args = TensorAccessorArgs<22>();
+    [[maybe_unused]] constexpr uint32_t r_max = get_compile_time_arg_val(22);  // K row stride in cb_k
+    [[maybe_unused]] constexpr uint32_t hb = get_compile_time_arg_val(23);     // heads per compute block
+    constexpr auto q_args = TensorAccessorArgs<24>();
     constexpr auto kv_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto scr_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
     constexpr auto mask_args = TensorAccessorArgs<scr_args.next_compile_time_args_offset()>();
@@ -128,10 +132,14 @@ void kernel_main() {
     bool ring_ready = false;
 
     // One window row (k | v of position tile t) for a query tile of run x whose run starts at p_run.
+    // cb_k holds the band's K tiles as [dt][row] (row stride r_max): the compute's QK matmul then addresses a window
+    // of rows as one base offset with transposed tiles. The whole region is reserved once (never wraps, popped at the
+    // end); each row is pushed as it lands, so the compute's cumulative wait still means "rows 0..n loaded".
+    cb_reserve_back(cb_k, r_max * d_t);
+    const uint32_t k_region = get_write_ptr(cb_k);
+    uint32_t row_idx = 0;
     auto load_row = [&](int32_t t, uint32_t x, int32_t p_run) {
-        cb_reserve_back(cb_k, d_t);
         cb_reserve_back(cb_v, v_t);
-        const uint32_t k_l1 = get_write_ptr(cb_k);
         const uint32_t v_l1 = get_write_ptr(cb_v);
         bool from_scratch = false;
         uint32_t page0 = 0;
@@ -158,10 +166,11 @@ void kernel_main() {
             from_scratch = true;
         }
         for (uint32_t c = 0; c < d_t; ++c) {
+            const uint32_t k_l1 = k_region + (c * r_max + row_idx) * tile_bytes;
             if (from_scratch) {
-                noc_async_read_page(page0 + c, scr_acc, k_l1 + c * tile_bytes);
+                noc_async_read_page(page0 + c, scr_acc, k_l1);
             } else {
-                noc_async_read_page(page0 + c, kv_acc, k_l1 + c * tile_bytes);
+                noc_async_read_page(page0 + c, kv_acc, k_l1);
             }
         }
         for (uint32_t c = 0; c < v_t; ++c) {
@@ -174,6 +183,7 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(cb_k, d_t);
         cb_push_back(cb_v, v_t);
+        ++row_idx;
     };
 
     // ---- pass 2: stream rows, masks and q in the order compute consumes them ----
@@ -212,15 +222,18 @@ void kernel_main() {
         }
         cb_push_back(cb_mask, win);
 
-        for (uint32_t hh = 0; hh < heads_per_core; ++hh) {
-            cb_reserve_back(cb_q, d_t);
+        // q: one block of hb heads at a time, [head][dt] (the QK matmul's in0 rows)
+        for (uint32_t h0 = 0; h0 < heads_per_core; h0 += hb) {
+            cb_reserve_back(cb_q, hb * d_t);
             const uint32_t l1 = get_write_ptr(cb_q);
-            const uint32_t page0 = ((head0 + hh) * q_rows_t + qt) * d_t;
-            for (uint32_t c = 0; c < d_t; ++c) {
-                noc_async_read_page(page0 + c, q_acc, l1 + c * tile_bytes);
+            for (uint32_t hh = 0; hh < hb; ++hh) {
+                const uint32_t page0 = ((head0 + h0 + hh) * q_rows_t + qt) * d_t;
+                for (uint32_t c = 0; c < d_t; ++c) {
+                    noc_async_read_page(page0 + c, q_acc, l1 + (hh * d_t + c) * tile_bytes);
+                }
             }
             noc_async_read_barrier();
-            cb_push_back(cb_q, d_t);
+            cb_push_back(cb_q, hb * d_t);
         }
     }
 }

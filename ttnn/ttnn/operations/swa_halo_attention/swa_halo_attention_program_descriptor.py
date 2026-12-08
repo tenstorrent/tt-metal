@@ -30,9 +30,10 @@ TILE_FP32 = 4 * TILE * TILE
 
 # Block knobs (op_design.md, Blocking Model). One source of truth each.
 HEADS_PER_CORE = 4  # q heads per worker core (2 head halves per kv group)
-Q_DEPTH = 2  # cb_q items
+HEADS_BLOCK = 4  # heads per compute block: the QK / PV matmul M and the softmax block height
+Q_DEPTH = 1  # cb_q head blocks (the QK matmul pops q first: the next block reads under the rest of the softmax)
 MASK_DEPTH = 2  # cb_mask query tiles
-OUT_DEPTH = 2  # cb_out items
+OUT_DEPTH = 1  # cb_out head blocks (drained by the writer under the next block's compute)
 HALO_ROWS = 4  # window / 32 rows before a query tile
 WIN_TILES = HALO_ROWS + 1  # key tiles per query tile
 
@@ -49,7 +50,7 @@ NUM_MASKS = 5
 # Worker CBs
 CB_Q, CB_K, CB_V, CB_MASK, CB_COL0, CB_SINK_IN, CB_SCALER, CB_META = 0, 1, 2, 3, 4, 5, 6, 7
 CB_SINKT, CB_S, CB_SM, CB_MAX, CB_P, CB_RSUM, CB_O, CB_OUT = 8, 9, 10, 11, 12, 13, 14, 15
-CB_SCALAR_RD, CB_MASK_TBL = 16, 17
+CB_SCALAR_RD, CB_MASK_TBL, CB_PSINK, CB_ACC = 16, 17, 18, 19
 # Ring core CBs
 CB_RIN, CB_ROUT, CB_NIN, CB_NOUT, CB_RMW, CB_RSCALAR = 0, 1, 2, 3, 4, 5
 RING_DEPTH_ROWS = 2  # kv tile-rows (one kv head, all columns) in flight per ring CB
@@ -253,7 +254,7 @@ def build_mesh_program_descriptor(
 
     # ---- CBs ----
     cbs = [
-        _cb(CB_Q, ttnn.bfloat16, TILE_BF16, d_t * Q_DEPTH, worker_crs),
+        _cb(CB_Q, ttnn.bfloat16, TILE_BF16, HEADS_BLOCK * d_t * Q_DEPTH, worker_crs),
         _cb(CB_K, ttnn.bfloat16, TILE_BF16, d_t * r_max, worker_crs),
         _cb(CB_V, ttnn.bfloat16, TILE_BF16, v_t * r_max, worker_crs),
         _cb(CB_MASK, ttnn.bfloat16, TILE_BF16, WIN_TILES * MASK_DEPTH, worker_crs),
@@ -262,13 +263,15 @@ def build_mesh_program_descriptor(
         _cb(CB_SCALER, ttnn.bfloat16, TILE_BF16, 1, worker_crs),
         _cb(CB_META, ttnn.uint32, meta_page, 1, worker_crs),
         _cb(CB_SINKT, ttnn.float32, TILE_FP32, HEADS_PER_CORE, worker_crs),
-        _cb(CB_S, ttnn.float32, TILE_FP32, WIN_TILES, worker_crs),
-        _cb(CB_SM, ttnn.float32, TILE_FP32, WIN_TILES + 1, worker_crs),
-        _cb(CB_MAX, ttnn.float32, TILE_FP32, 1, worker_crs),
-        _cb(CB_P, ttnn.float32, TILE_FP32, WIN_TILES + 1, worker_crs),
-        _cb(CB_RSUM, ttnn.float32, TILE_FP32, 1, worker_crs),
-        _cb(CB_O, ttnn.float32, TILE_FP32, v_t, worker_crs),
-        _cb(CB_OUT, ttnn.bfloat16, TILE_BF16, v_t * OUT_DEPTH, worker_crs),
+        _cb(CB_S, ttnn.float32, TILE_FP32, HEADS_BLOCK * WIN_TILES, worker_crs),
+        _cb(CB_SM, ttnn.float32, TILE_FP32, HEADS_BLOCK * (WIN_TILES + 1), worker_crs),
+        _cb(CB_MAX, ttnn.float32, TILE_FP32, HEADS_BLOCK, worker_crs),
+        _cb(CB_P, ttnn.float32, TILE_FP32, HEADS_BLOCK * WIN_TILES, worker_crs),
+        _cb(CB_PSINK, ttnn.float32, TILE_FP32, HEADS_BLOCK, worker_crs),
+        _cb(CB_ACC, ttnn.float32, TILE_FP32, HEADS_BLOCK, worker_crs),
+        _cb(CB_RSUM, ttnn.float32, TILE_FP32, HEADS_BLOCK, worker_crs),
+        _cb(CB_O, ttnn.float32, TILE_FP32, HEADS_BLOCK * v_t, worker_crs),
+        _cb(CB_OUT, ttnn.bfloat16, TILE_BF16, HEADS_BLOCK * v_t * OUT_DEPTH, worker_crs),
         _cb(CB_SCALAR_RD, ttnn.uint32, SCALAR_SLOT_BYTES, 3, worker_crs),
         _cb(CB_MASK_TBL, ttnn.bfloat16, TILE_BF16, NUM_MASKS, worker_crs),
         # ring core
@@ -286,21 +289,25 @@ def build_mesh_program_descriptor(
     geom_ct = [rows, q_rows_t, d_t, v_t, kv_t, ring_t, num_kv_heads, NSLOTS, num_links]
 
     # ---- worker kernels ----
-    reader_ct = [
-        CB_Q,
-        CB_K,
-        CB_V,
-        CB_MASK,
-        CB_COL0,
-        CB_SINK_IN,
-        CB_SCALER,
-        CB_META,
-        CB_SCALAR_RD,
-        CB_MASK_TBL,
-        SEM_HALO,
-        SEM_RING_OLD,
-        HEADS_PER_CORE,
-    ] + geom_ct
+    reader_ct = (
+        [
+            CB_Q,
+            CB_K,
+            CB_V,
+            CB_MASK,
+            CB_COL0,
+            CB_SINK_IN,
+            CB_SCALER,
+            CB_META,
+            CB_SCALAR_RD,
+            CB_MASK_TBL,
+            SEM_HALO,
+            SEM_RING_OLD,
+            HEADS_PER_CORE,
+        ]
+        + geom_ct
+        + [r_max, HEADS_BLOCK]
+    )
     for t in (q, kv, state.scratch, state.masks, sink, start, end):
         reader_ct += _accessor_ct(t)
     compute_ct = [
@@ -325,8 +332,12 @@ def build_mesh_program_descriptor(
         v_t,
         _f32_bits(scale),
         _f32_bits(1.0 / scale),
+        r_max,
+        HEADS_BLOCK,
+        CB_PSINK,
+        CB_ACC,
     ]
-    writer_ct = [CB_OUT, HEADS_PER_CORE, v_t, out_row_tiles] + _accessor_ct(out)
+    writer_ct = [CB_OUT, HEADS_PER_CORE, v_t, out_row_tiles, HEADS_BLOCK] + _accessor_ct(out)
 
     # ---- ring core kernels ----
     ring_reader_ct = [CB_RIN, CB_NIN, CB_RSCALAR, SEM_HALO, slots] + geom_ct

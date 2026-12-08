@@ -13,6 +13,7 @@
 // bf8 step of its bf16 value (the ring contract).
 
 #include <cstdint>
+#include "api/debug/kernel_profiler.hpp"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_unary/bitwise.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
@@ -29,6 +30,7 @@ struct TruncToBf8 : compute_kernel_lib::UnaryOp<TruncToBf8<Slot>, Slot> {
 }  // namespace
 
 void kernel_main() {
+    DeviceZoneScopedN("SWA-RING_COMPUTE");
     using namespace compute_kernel_lib;
     constexpr uint32_t cb_rin = get_compile_time_arg_val(0);
     constexpr uint32_t cb_rout = get_compile_time_arg_val(1);

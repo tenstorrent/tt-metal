@@ -22,3 +22,18 @@
 - **Tests added**: `test_swa_halo_attention.py` (acceptance: 6 chunk geometries, a 3-call sequence, default config +
   refusals), `test_swa_halo_attention_precision_baseline.py`, `test_swa_halo_attention_perf.py`,
   `test_swa_halo_attention_debug.py`.
+
+## Refinement 1 — Head-blocked window attention compute
+- Date: 2026-12-08
+- What was done: one QK matmul per query tile with M = 4 heads (cb_k stored [dt][row] so the window is a base offset
+  of transposed tiles), softmax on [4 × 6] blocks (strided packs place the sink column), PV with M = 4 straight from
+  the exp output (no copy), sink term accumulated into the row sum; HEADS_BLOCK knob. Found with per-kernel profiler
+  zones that the ring core bound the op (277 us): full ring tiles are now written without read-modify-write and the
+  partial-tile merge uses plain word copies.
+- Calculator: opgraph Phase-0 estimate 97.8 us (tile math only, no per-call overhead) — the device was 278 us, so the
+  graph's compute term was not the binder; the measured binder was the ring core.
+- Measured: 278.4 → 197.6 us per chip (perf-focus case, max over chips).
+- Accuracy achieved: PCC=0.999998 (all chips), ring rows within one bf8 step, on the acceptance chunks.
+- Golden test progress: acceptance 8/8; golden slice not re-run (same paths covered by the acceptance chunks).
+- Issues encountered: none.
+- Tests added: none (per-kernel DeviceZoneScopedN zones kept in every kernel for profiling).

@@ -15,7 +15,7 @@ Built: 4 streams (kv group × head half) × 29 worker cores, a ring core, 2 fabr
 golden 8/8 under `run_safe_pytest.sh` (the trace regression fails only under `eval_test_runner.sh`, whose L1 profiler
 disables the program cache — see verification_report.md).
 
-### [ ] Refinement 1 — Head-blocked window attention compute
+### [x] Refinement 1 — Head-blocked window attention compute
 
 **Type**: perf
 
@@ -34,6 +34,14 @@ this pipeline ~84 us (kv_reads=1). Rank: the lever does not change the split or 
 
 **Done when**: measured device-ns on the perf-focus case improves (target ≤ 150 us per chip), golden suite green under
 `run_safe_pytest.sh`, acceptance test green, no regression on the guard set.
+
+**Outcome**: 278.4 → 197.6 us per chip (max over chips, 5 warm calls). Per-kernel profiler zones showed the real
+binder was the ring core (277 us: the bf8 row merge ran on every ring tile with volatile byte copies); full ring tiles
+are now written straight from the packed tile and only the ≤ 2 partial tiles merge (ring core 30 us). The head blocking
+itself (one QK / PV matmul per query tile with M = 4 heads, softmax on [4 × 6] blocks, the P copy removed) measured
+flat: per-phase zones per call per core are exp chain ~66 us, QK ~39 us (mostly waiting for the reader's K / V / Q),
+PV ~11, sum ~7, max ~6.5, mask ~5, norm ~5. Next: the exact fp32 exp (~1240 cycles per tile, Refinement 2) and the
+reader feeding the first query tile of each band (Refinements 3-4).
 
 ### [ ] Refinement 2 — Cheaper softmax passes
 

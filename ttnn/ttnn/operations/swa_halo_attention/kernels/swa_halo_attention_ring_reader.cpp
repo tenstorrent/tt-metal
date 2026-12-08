@@ -11,10 +11,12 @@
 // Phase A finishes reading the ring before any ring write (the writer only writes after it drained phase A).
 
 #include <cstdint>
+#include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "swa_common.hpp"
 
 void kernel_main() {
+    DeviceZoneScopedN("SWA-RING_READER");
     [[maybe_unused]] constexpr uint32_t cb_rin = get_compile_time_arg_val(0);
     [[maybe_unused]] constexpr uint32_t cb_nin = get_compile_time_arg_val(1);
     [[maybe_unused]] constexpr uint32_t cb_scalar = get_compile_time_arg_val(2);

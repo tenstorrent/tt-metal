@@ -1,24 +1,29 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// swa_halo_attention worker compute. Per (query tile, head) item, all through kernel_lib helpers:
-//   qk   : S_j = Q K_{base+j}^T, j = 0..4          matmul_block (transpose B, in1 = resident window row)
-//   mask : S += M (first / zero / diag / full), S[5] = this head's sink tile (sink / scale at col 0, -inf else)
-//   max  : m = rowmax(S[0..5])                      reduce MAX ROW
-//   exp  : P = exp(scale (S - m))                   eltwise_chain Sub(bcast col) -> MulUnary -> Exp
-//   sum  : r = 1 / rowsum(P[0..5])                  reduce SUM ROW + recip
-//   pv   : O = P[0..4] V_{base..base+4}             matmul_block (in1 = resident window rows)
-//   norm : out = O * r                              eltwise_chain Mul(bcast col)
-// The window base row of each query tile depends on the chunk (device data): the reader computes it and this
-// kernel reads it once with ckernel::read_tile_value (no kernel_lib helper reads a scalar from a CB) before
+// swa_halo_attention worker compute. Per query tile and head block (HB heads that share the kv window), all through
+// kernel_lib helpers, on [HB x 6] blocks (5 key tiles + the sink column):
+//   qk   : S[HB x 5] = Q[HB x 6] K_w^T          one matmul_block (in1 = the resident K rows, stored [dt][row] so
+//                                                 the window is a base offset; transposed tiles), TileRowMajor out
+//   mask : SM[:, 0..4] = S + M (mask row shared by the heads; first / zero / diag / full -inf)
+//          SM[:, 5]    = this head's sink tile (sink / scale at col 0, -inf elsewhere)
+//   max  : m = rowmax(SM)                         reduce MAX ROW
+//   exp  : P = exp(scale (SM - m))                eltwise_chain Sub(bcast col) -> MulUnary -> Exp; the 5 key
+//                                                 columns to cb_p, the sink column to cb_psink
+//   sum  : r = 1 / (rowsum(P) + P_sink)           reduce SUM ROW of the sink column, accumulated by the reduce of P
+//   pv   : O[HB x 4] = P V_w                      one matmul_block (in1 = the resident V rows, base offset)
+//   norm : out = O * r                            eltwise_chain Mul(bcast col)
+// The window base row of each query tile depends on the chunk (device data): the reader computes it and this kernel
+// reads it once with ckernel::read_tile_value (no kernel_lib helper reads a scalar from a CB) before
 // compute_kernel_hw_startup, as the sdpa kernels do.
 // Caller-owned CB operations around helpers, each allowed by the helper's header:
 //   cb_k / cb_v: in1 policy NoWaitNoPop ("caller manages in1 lifecycle"): waited cumulatively, popped at the end;
-//   cb_q: in0 policy WaitAndRetainOnLastBlock (5 calls share one Q), popped after the 5th call;
-//   cb_p: pv pops the 5 probability tiles; the 6th (sink column, only needed by the row sum) is popped here;
-//   cb_mask: held across the heads of a query tile (chain WaitPolicy::Upfront, PopPolicy::None), popped here.
+//   cb_sm: written by two chains at strided positions (TileAddressing::Strided requires caller reserve / push);
+//   cb_sm: read strided by the two exp chains (caller-managed: waited by the max reduce), popped here;
+//   cb_sinkt: resident, popped at the end.
 
 #include <cstdint>
+#include "api/debug/kernel_profiler.hpp"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/eltwise_unary/recip.h"
@@ -37,6 +42,7 @@ constexpr uint32_t MAX_BAND = 32;
 }  // namespace
 
 void kernel_main() {
+    DeviceZoneScopedN("SWA-COMPUTE");
     using namespace compute_kernel_lib;
     constexpr uint32_t cb_q = get_compile_time_arg_val(0);
     constexpr uint32_t cb_k = get_compile_time_arg_val(1);
@@ -59,7 +65,14 @@ void kernel_main() {
     constexpr uint32_t v_t = get_compile_time_arg_val(18);
     constexpr uint32_t scale_bits = get_compile_time_arg_val(19);
     constexpr uint32_t inv_scale_bits = get_compile_time_arg_val(20);
-    constexpr uint32_t win = 5;  // key tiles per query tile: 4 halo rows + the diagonal
+    constexpr uint32_t r_max = get_compile_time_arg_val(21);  // K row stride: K tile (row, dt) at dt * r_max + row
+    constexpr uint32_t hb = get_compile_time_arg_val(22);     // heads per block (matmul M)
+    constexpr uint32_t cb_psink = get_compile_time_arg_val(23);
+    constexpr uint32_t cb_acc = get_compile_time_arg_val(24);
+    constexpr uint32_t win = 5;         // key tiles per query tile
+    constexpr uint32_t wcol = win + 1;  // + the sink column
+    constexpr uint32_t num_blocks = heads_per_core / hb;
+    static_assert(heads_per_core % hb == 0, "head blocks tile the core's heads");
 
     const uint32_t band = get_arg_val<uint32_t>(0);
 
@@ -77,6 +90,7 @@ void kernel_main() {
     DataflowBuffer q_buf(cb_q), k_buf(cb_k), v_buf(cb_v), mask_buf(cb_mask), col0_buf(cb_col0);
     DataflowBuffer sink_in_buf(cb_sink_in), scaler_buf(cb_scaler), sinkt_buf(cb_sinkt), s_buf(cb_s);
     DataflowBuffer sm_buf(cb_sm), max_buf(cb_max), p_buf(cb_p), rsum_buf(cb_rsum), o_buf(cb_o), out_buf(cb_out);
+    DataflowBuffer psink_buf(cb_psink), acc_buf(cb_acc);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q, cb_k, cb_s);
 
@@ -95,89 +109,124 @@ void kernel_main() {
         const uint32_t b = base[i];
         k_buf.wait_front((b + win) * d_t);
         v_buf.wait_front((b + win) * v_t);
-        for (uint32_t hh = 0; hh < heads_per_core; ++hh) {
-            // qk: 5 score tiles, one window row each (in1 = transposed K row, addressed by base offset)
-            for (uint32_t j = 0; j < win; ++j) {
-                matmul_block<
-                    true,
-                    false,
-                    LastBlockTarget::Out,
-                    OutputCBLayout::SubblockMajor,
-                    matmul_config::InitMode::Short,
-                    InputPolicy::WaitAndRetainOnLastBlock,
-                    InputPolicy::NoWaitNoPop,
-                    NoPostCompute,
-                    NoPreKBlock,
-                    NoPostKBlock,
-                    0,
-                    NoKBlockInnerDimFn,
-                    NoIn0Source,
-                    RowBase>(
-                    q_buf,
-                    k_buf,
-                    s_buf,
-                    s_buf,
-                    MatmulBlockShape::of(1, 1, 1, 1, d_t, 1),
-                    {},
-                    {},
-                    1,
-                    0,
-                    {},
-                    {},
-                    {},
-                    RowBase{(b + j) * d_t});
-            }
-            q_buf.pop_front(d_t);
+        for (uint32_t blk = 0; blk < num_blocks; ++blk) {
+            // qk: S[hb x win], one call; in1 tile (kt = dt, nt = key row) at b + dt * r_max + nt
+            matmul_block<
+                true,
+                false,
+                LastBlockTarget::Out,
+                OutputCBLayout::TileRowMajor,
+                matmul_config::InitMode::Short,
+                InputPolicy::WaitAndPopPerKBlock,
+                InputPolicy::NoWaitNoPop,
+                NoPostCompute,
+                NoPreKBlock,
+                NoPostKBlock,
+                0,
+                NoKBlockInnerDimFn,
+                NoIn0Source,
+                RowBase>(
+                q_buf,
+                k_buf,
+                s_buf,
+                s_buf,
+                MatmulBlockShape::of(1, win, hb, 1, d_t, 1),
+                {},
+                {},
+                r_max,
+                win,
+                {},
+                {},
+                {},
+                RowBase{b});
 
-            // mask + sink column
+            // mask (the query tile's mask row, shared by the heads) -> SM[:, 0..4]; sink column -> SM[:, 5]
+            sm_buf.reserve_back(hb * wcol);
             eltwise_chain(
-                IterationShape::tiles(win),
+                IterationShape::grid(hb, win),
                 BinaryFpu<
                     BinaryFpuOp::Add,
-                    input(cb_s),
-                    input(cb_mask, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Block)>{s_buf, mask_buf},
-                PackTile<output(cb_sm)>{sm_buf});
+                    input(cb_s, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
+                    input(cb_mask, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Row)>{s_buf, mask_buf},
+                PackTile<output(
+                    cb_sm,
+                    ReservePolicy::None,
+                    PushPolicy::None,
+                    DataFormatReconfig::Enabled,
+                    TileAddressing::Strided)>{sm_buf, StridedTileRange{0, wcol}});
             eltwise_chain(
-                IterationShape::one_tile(),
+                IterationShape::grid(hb, 1),
                 CopyTile<input(
                     cb_sinkt,
                     WaitPolicy::None,
                     PopPolicy::None,
-                    InputTileMapping::Scalar,
+                    InputTileMapping::Col,
                     DataFormatReconfig::Enabled,
-                    TileAddressing::Offset)>{sinkt_buf, hh},
-                PackTile<output(cb_sm)>{sm_buf});
+                    TileAddressing::Strided)>{sinkt_buf, StridedTileRange{blk * hb, 1}},
+                PackTile<output(
+                    cb_sm,
+                    ReservePolicy::None,
+                    PushPolicy::None,
+                    DataFormatReconfig::Enabled,
+                    TileAddressing::Strided)>{sm_buf, StridedTileRange{win, wcol}});
+            sm_buf.push_back(hb * wcol);
 
             // max
             reduce<PoolType::MAX, ReduceDim::REDUCE_ROW, cb_sm, cb_scaler, cb_max, ReduceInputPolicy::WaitUpfrontNoPop>(
-                sm_buf, scaler_buf, max_buf, ReduceInputBlockShape::row(win + 1));
+                sm_buf, scaler_buf, max_buf, ReduceInputBlockShape::of(hb, wcol));
 
-            // exp(scale * (S - m))
+            // exp(scale * (SM - m)): the 5 key columns -> cb_p (contiguous [hb x win], the pv in0), the sink
+            // column -> cb_psink (only the row sum needs it)
             eltwise_chain(
-                IterationShape::tiles(win + 1),
+                IterationShape::grid(hb, win),
                 BinaryFpu<
                     BinaryFpuOp::Sub,
-                    input(cb_sm, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
-                    input(cb_max, BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Scalar)>{
-                    sm_buf, max_buf},
+                    input(
+                        cb_sm,
+                        WaitPolicy::None,
+                        PopPolicy::None,
+                        InputTileMapping::Block,
+                        DataFormatReconfig::Enabled,
+                        TileAddressing::Strided),
+                    input(cb_max, BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Col)>{
+                    sm_buf, max_buf, StridedTileRange{0, wcol}},
                 MulUnary<>{scale_bits},
                 Exp<>{},
                 PackTile<output(cb_p)>{p_buf});
+            eltwise_chain(
+                IterationShape::grid(hb, 1),
+                BinaryFpu<
+                    BinaryFpuOp::Sub,
+                    input(
+                        cb_sm,
+                        WaitPolicy::None,
+                        PopPolicy::None,
+                        InputTileMapping::Block,
+                        DataFormatReconfig::Enabled,
+                        TileAddressing::Strided),
+                    input(cb_max, BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Col)>{
+                    sm_buf, max_buf, StridedTileRange{win, wcol}},
+                MulUnary<>{scale_bits},
+                Exp<>{},
+                PackTile<output(cb_psink)>{psink_buf});
+            sm_buf.pop_front(hb * wcol);
 
-            // 1 / row sum (the sink column included)
+            // 1 / (row sum of P + the sink term): the sink column seeds the accumulator, P accumulates onto it
+            reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, cb_psink, cb_scaler, cb_acc>(
+                psink_buf, scaler_buf, acc_buf, ReduceInputBlockShape::of(hb, 1));
             reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, cb_p, cb_scaler, cb_rsum, ReduceInputPolicy::WaitUpfrontNoPop>(
                 p_buf,
                 scaler_buf,
                 rsum_buf,
-                ReduceInputBlockShape::row(win + 1),
+                ReduceInputBlockShape::of(hb, win),
                 ReduceInputMemoryLayout::contiguous(),
-                NoAccumulation{},
+                Accumulate(acc_buf, 1),
                 [](uint32_t dst_idx) {
                     recip_tile_init();
                     recip_tile(dst_idx);
                 });
 
-            // pv: O = P[0..4] V_window
+            // pv: O[hb x v_t] = P V_window
             matmul_block<
                 false,
                 false,
@@ -197,7 +246,7 @@ void kernel_main() {
                 v_buf,
                 o_buf,
                 o_buf,
-                MatmulBlockShape::of(1, 1, 1, v_t, win, 1),
+                MatmulBlockShape::of(hb, 1, 1, v_t, win, 1),
                 {},
                 {},
                 v_t,
@@ -206,15 +255,14 @@ void kernel_main() {
                 {},
                 {},
                 RowBase{b * v_t});
-            p_buf.pop_front(1);  // the sink column tile
 
-            // normalize -> bf16 out
+            // normalize -> bf16 out, [hb x v_t] in head order
             eltwise_chain(
-                IterationShape::tiles(v_t),
+                IterationShape::grid(hb, v_t),
                 BinaryFpu<
                     BinaryFpuOp::Mul,
                     input(cb_o),
-                    input(cb_rsum, BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Scalar)>{
+                    input(cb_rsum, BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Col)>{
                     o_buf, rsum_buf},
                 PackTile<output(cb_out)>{out_buf});
         }

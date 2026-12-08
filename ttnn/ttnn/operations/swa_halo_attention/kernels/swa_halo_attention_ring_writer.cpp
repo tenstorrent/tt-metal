@@ -9,26 +9,27 @@
 //            L1, so the other rows stay bit-identical. A bfp8_b tile is 64 B of shared exponents ([face][row],
 //            one byte per 16 values) then 4 faces x 16 rows x 16 B of sign | mantissa: row a of the tile is
 //            exponent bytes f*16 + a%16 and mantissa bytes 64 + f*256 + (a%16)*16 .. +16 for its two faces f.
-//            A write barrier closes every position tile (the first and the last can share a ring tile).
+//            A write barrier closes every position tile (the first and the last can share a ring tile). A tile whose
+//            32 rows are all new is written straight from the packed tile (no read, no merge).
 // Runs after phase A in program order, so every ring row the call reads was read before it is overwritten.
 
 #include <cstdint>
+#include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "swa_common.hpp"
 
 namespace {
+// Copy rows [a0, a1) of bfp8_b tile src over the same rows of tile dst (both 32-bit aligned L1).
 void merge_rows(uint32_t dst, uint32_t src, uint32_t a0, uint32_t a1) {
-    volatile tt_l1_ptr uint8_t* d = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(dst);
-    volatile tt_l1_ptr uint8_t* s = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(src);
+    uint8_t* d8 = reinterpret_cast<uint8_t*>(dst);
+    const uint8_t* s8 = reinterpret_cast<const uint8_t*>(src);
     for (uint32_t a = a0; a < a1; ++a) {
         const uint32_t f0 = a < 16 ? 0 : 2;
         const uint32_t r = a & 15;
         for (uint32_t f = f0; f < f0 + 2; ++f) {
-            d[f * 16 + r] = s[f * 16 + r];
-            volatile tt_l1_ptr uint32_t* dw =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + 64 + f * 256 + r * 16);
-            volatile tt_l1_ptr uint32_t* sw =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + 64 + f * 256 + r * 16);
+            d8[f * 16 + r] = s8[f * 16 + r];
+            uint32_t* dw = reinterpret_cast<uint32_t*>(dst + 64 + f * 256 + r * 16);
+            const uint32_t* sw = reinterpret_cast<const uint32_t*>(src + 64 + f * 256 + r * 16);
             dw[0] = sw[0];
             dw[1] = sw[1];
             dw[2] = sw[2];
@@ -39,6 +40,7 @@ void merge_rows(uint32_t dst, uint32_t src, uint32_t a0, uint32_t a1) {
 }  // namespace
 
 void kernel_main() {
+    DeviceZoneScopedN("SWA-RING_WRITER");
     [[maybe_unused]] constexpr uint32_t cb_rout = get_compile_time_arg_val(0);
     [[maybe_unused]] constexpr uint32_t cb_nout = get_compile_time_arg_val(1);
     [[maybe_unused]] constexpr uint32_t cb_rmw = get_compile_time_arg_val(2);
@@ -119,7 +121,17 @@ void kernel_main() {
         const uint32_t rt = (static_cast<uint32_t>(t) % (ring_t * swa::TILE)) / swa::TILE;
         for (uint32_t g = 0; g < num_kv_heads; ++g) {
             cb_wait_front(cb_nout, kv_t);
-            if (valid) {
+            if (valid && a0 == 0 && a1 == swa::TILE) {  // the whole ring tile is new: no read-modify-write
+                const uint32_t src = get_read_ptr(cb_nout);
+                const uint32_t rec = (slot * num_kv_heads + g) * ring_t + rt;
+                for (uint32_t c = 0; c < d_t; ++c) {
+                    noc_async_write_page(rec * d_t + c, kr_acc, src + c * bf8_bytes);
+                }
+                for (uint32_t c = 0; c < v_t; ++c) {
+                    noc_async_write_page(rec * v_t + c, vr_acc, src + (d_t + c) * bf8_bytes);
+                }
+                noc_async_write_barrier();
+            } else if (valid) {
                 const uint32_t src = get_read_ptr(cb_nout);
                 const uint32_t rec = (slot * num_kv_heads + g) * ring_t + rt;
                 for (uint32_t c = 0; c < d_t; ++c) {
@@ -129,6 +141,7 @@ void kernel_main() {
                     noc_async_read_page(rec * v_t + c, vr_acc, rmw + (d_t + c) * bf8_bytes);
                 }
                 noc_async_read_barrier();
+                invalidate_l1_cache();  // the ring tiles just landed by NoC; the packed tiles came from the packer
                 for (uint32_t c = 0; c < kv_t; ++c) {
                     merge_rows(rmw + c * bf8_bytes, src + c * bf8_bytes, a0, a1);
                 }

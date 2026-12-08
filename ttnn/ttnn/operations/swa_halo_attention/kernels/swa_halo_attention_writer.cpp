@@ -6,14 +6,17 @@
 // while this one drains.
 
 #include <cstdint>
+#include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
+    DeviceZoneScopedN("SWA-WRITER");
     constexpr uint32_t cb_out = get_compile_time_arg_val(0);
     constexpr uint32_t heads_per_core = get_compile_time_arg_val(1);
     constexpr uint32_t v_t = get_compile_time_arg_val(2);
     constexpr uint32_t out_row_tiles = get_compile_time_arg_val(3);
-    constexpr auto out_args = TensorAccessorArgs<4>();
+    constexpr uint32_t hb = get_compile_time_arg_val(4);  // heads per compute block
+    constexpr auto out_args = TensorAccessorArgs<5>();
     constexpr uint32_t tile_bytes = get_tile_size(cb_out);
 
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
@@ -22,16 +25,18 @@ void kernel_main() {
     const uint32_t head0 = get_arg_val<uint32_t>(3);
     const auto out_acc = TensorAccessor(out_args, out_addr, tile_bytes);
 
+    // the compute packs one head block [hb heads x v_t tiles] at a time, head-major: the block's heads are adjacent in
+    // out's width, so a block is hb * v_t consecutive out pages
     for (uint32_t i = 0; i < band; ++i) {
-        for (uint32_t hh = 0; hh < heads_per_core; ++hh) {
-            cb_wait_front(cb_out, v_t);
+        for (uint32_t h0 = 0; h0 < heads_per_core; h0 += hb) {
+            cb_wait_front(cb_out, hb * v_t);
             const uint32_t l1 = get_read_ptr(cb_out);
-            const uint32_t page0 = (qt0 + i) * out_row_tiles + (head0 + hh) * v_t;
-            for (uint32_t c = 0; c < v_t; ++c) {
+            const uint32_t page0 = (qt0 + i) * out_row_tiles + (head0 + h0) * v_t;
+            for (uint32_t c = 0; c < hb * v_t; ++c) {
                 noc_async_write_page(page0 + c, out_acc, l1 + c * tile_bytes);
             }
             noc_async_write_barrier();
-            cb_pop_front(cb_out, v_t);
+            cb_pop_front(cb_out, hb * v_t);
         }
     }
 }

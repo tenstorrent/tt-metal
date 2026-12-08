@@ -17,6 +17,7 @@
 // Helper: dataflow_kernel_lib::ccl FabricStreamSender (open -> arm -> issue -> close).
 
 #include <cstdint>
+#include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/ccl/ccl_helpers_dataflow.hpp"
 #include "swa_common.hpp"
@@ -24,6 +25,7 @@
 using namespace dataflow_kernel_lib::ccl;
 
 void kernel_main() {
+    DeviceZoneScopedN("SWA-FABRIC");
     [[maybe_unused]] constexpr uint32_t cb_stage = get_compile_time_arg_val(0);
     [[maybe_unused]] constexpr uint32_t cb_scalar = get_compile_time_arg_val(1);
     [[maybe_unused]] constexpr uint32_t sem_arrived_id = get_compile_time_arg_val(2);
