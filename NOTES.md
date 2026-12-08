@@ -461,3 +461,6 @@ Hand-off of run 5517: waiting on `ttp detach --check .../state/runs/5517/jh.rc`.
 - done_handoff.py: the chat message now says so when the landed sha differs from the tested head (`moved_msg`).
 - Next: `bash tt-project/t1482/push-probe.sh`; once it prints `pushed`, `TTP_RESULT=$TTP_RUN_DIR/result.json bash
   tt-project/t1482/after-push.sh` (landed note, reply to sulphur's note e60ec25e985b0916, receipt of o569, done hand-off).
+- 10:58 EST: the push's moved commit is 7855d92e9333 (parent 2cb1d70adf65), its checks run on yyz2-d26u02 (not at blx04's
+  load gate). done_handoff.py names the five commits and the read when the landed commit sits on 2cb1d70adf65.
+  Hand-off of run 5684: waiting, light, retry_when push-probe.sh, on_pass_cmd after-push.sh (result.json in run 5684).
