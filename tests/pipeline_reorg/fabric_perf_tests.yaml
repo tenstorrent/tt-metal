@@ -45,7 +45,7 @@
     bh_quietbox_2:
       timeout: 20
     bh_loudbox:
-      timeout: 20
+      timeout: 5
   team: scaleout
   budget_type: perf
   owner_id: U08FXFFH7L0 # Abhishek Agarwal
