@@ -26,8 +26,8 @@
 // Compile-time args: 0 B, 1 rows (GDN commit lanes), 2 max_pos (largest legal pos'), 3 ple (write mask 1 enabled),
 //   then TensorAccessorArgs of: token_row, draft_row, ids4, pos_dev, table, mask1.
 // Runtime args: 0..5 buffer addresses (token_row, draft_row, ids4, pos_dev, table, mask1).
-// -DVA_MUTANT=n (default 0, the shipped kernel): audit mutants M1 / M2 / M3 / M4 / M8 and two extra (see
-// tests/test_verdict_advance_sim.py), NEVER set in a model run.
+// -DVA_MUTANT=n (default 0, the shipped kernel): audit mutants M1 / M2 / M3 / M4 / M8 and one extra (see
+// tests/perf/verdict_advance/p1_sim.py), NEVER set in a model run.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
