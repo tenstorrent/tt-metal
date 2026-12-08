@@ -76,7 +76,7 @@ inline void calculate_tanhshrink() {
                     5.5507119745e-02f,
                     9.6718287095e-03f,
                     1.3275146484375e-03f);
-                // 2^j via the exponent field: setexp reads bits [7:0], where tmp holds j, so j + 127 is the biased exponent.
+                // 2^j: setexp takes the exponent from bits [7:0], where tmp holds j; + 127 adds the bias.
                 sfpi::vFloat scale = sfpi::setexp(1.0f, sfpi::as<sfpi::vInt>(tmp) + 127);
                 sfpi::vFloat s = r * scale + 1.0f;  // 1 + e^(-2|x|), in [1, 1.14]
                 // 1/s by two Newton steps from the LUT seed. s is finite and >= 1, so the
@@ -92,8 +92,8 @@ inline void calculate_tanhshrink() {
                 // tanh(|x|) via a degree-3 minimax fit on [1,3.3] (a1 in vConstFloatPrgm2).
                 // The poly crosses 1.0 monotonically near x~3.05 and stays >1 beyond, so the
                 // clamp to 1.0 holds the saturation tail exactly (including +/-inf).
-                sfpi::vFloat p = PolynomialEvaluator::eval(
-                    ax, bp0, sfpi::vConstFloatPrgm2, -4.12109375e-01f, 5.4443359375e-02f);
+                sfpi::vFloat p =
+                    PolynomialEvaluator::eval(ax, bp0, sfpi::vConstFloatPrgm2, -4.12109375e-01f, 5.4443359375e-02f);
                 p = sfpi::min(p, 1.0f);
                 sfpi::vFloat tanhx = sfpi::copysgn(p, x);  // tanh(-x) = -tanh(x)
                 result = x - tanhx;
