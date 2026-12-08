@@ -26,8 +26,6 @@
 #include "topk_large_indices_metadata.hpp"
 #include "topk_large_indices_runtime_args.hpp"
 
-namespace {
-
 // The input's rows span two or more chunks; a program of one-chunk rows compiles neither the split nor the short init.
 constexpr bool multi_chunk_rows = get_compile_time_arg_val(8) != 0;
 // The two-level args follow this kernel's own eleven (see topk_two_level::CompileArg).
@@ -582,8 +580,6 @@ FORCE_INLINE uint32_t two_level_next_item() {
     header.pop_front(1);
     return code;
 }
-
-}  // namespace
 
 void kernel_main() {
     const uint32_t num_rows = get_arg_val<uint32_t>(topk_core_args::compute_num_rows);
