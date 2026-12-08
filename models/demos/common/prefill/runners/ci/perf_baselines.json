@@ -47,8 +47,8 @@
       "sc4_4x4": {
         "probe": "@1020k",
         "8kw": {
-          "throughput_tok_s": 17933,
-          "ttft_s": 41.54
+          "throughput_tok_s": 33536,
+          "ttft_s": 21.42
         }
       },
       "sc1_4x4": {
@@ -69,9 +69,9 @@
           }
         },
         "8kw": {
-          "throughput_tok_s": 34601,
-          "ttft_s": 24.12,
-          "chunk_time_ms": 572
+          "throughput_tok_s": 34923,
+          "ttft_s": 20.92,
+          "chunk_time_ms": 416
         }
       },
       "sc4_rr_packed": {
@@ -132,7 +132,7 @@
             "chunk_time_ms": 238
           },
           "@100k": {
-            "throughput_tok_s": 67422,
+            "throughput_tok_s": 71865,
             "ttft_s": 1.56,
             "chunk_time_ms": 255
           },
