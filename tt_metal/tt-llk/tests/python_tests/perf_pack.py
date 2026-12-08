@@ -55,7 +55,8 @@ def test_perf_pack(
 
 # Production reconfigures the packer between blocks (data format, relu). The main sweep packs with
 # one configuration, so this slice repeats the reconfiguration before every block, on the formats
-# and dimensions that keep it representative: one 16-bit and one 32-bit Dest.
+# and dimensions that keep it representative: one 16-bit and one 32-bit Dest. PackReconfig.No is the
+# baseline the other rows are read against.
 @pytest.mark.perf
 @parametrize(
     formats=[
@@ -70,10 +71,17 @@ def test_perf_pack(
         )
     ],
     input_dimensions=[[64, 64]],
-    relu_type=[PackerReluType.NoRelu],
+    # The Relu rows time the packer relu reconfiguration with zero-relu, so that is the relu the run records.
+    relu_type=lambda pack_reconfig: [
+        (
+            PackerReluType.ZeroRelu
+            if pack_reconfig == PackReconfig.Relu
+            else PackerReluType.NoRelu
+        )
+    ],
     dest_sync=[DestSync.Half],
     dest_index=[0],
-    pack_reconfig=[PackReconfig.DataFormat, PackReconfig.Relu],
+    pack_reconfig=[PackReconfig.No, PackReconfig.DataFormat, PackReconfig.Relu],
     run_types=[ALL_PERF_RUN_TYPES],
     loop_factor=[32],
     is_perf=[True],

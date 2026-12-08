@@ -42,7 +42,7 @@ def test_perf_pack_l1_acc(
 
 
 # Production toggles packer L1 accumulation between blocks. This slice repeats the toggle before
-# every block (L1 accumulation on, as the toggle only matters then) on one size and Dest mode.
+# every block (L1 accumulation on, as the toggle only matters then) on one size and Dest mode. PackReconfig.No is the baseline.
 @pytest.mark.perf
 @parametrize(
     **{
@@ -51,7 +51,7 @@ def test_perf_pack_l1_acc(
         "input_dimensions": [[128, 64]],
         "tile_dimensions": [[32, 32]],
     },
-    pack_reconfig=[PackReconfig.L1Acc],
+    pack_reconfig=[PackReconfig.No, PackReconfig.L1Acc],
     run_types=[ALL_PERF_RUN_TYPES],
     loop_factor=[32],
 )
