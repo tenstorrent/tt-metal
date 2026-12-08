@@ -346,3 +346,4 @@ partitions below are from before that day; that lane is withdrawn.
 | 263726 | bh-glx-110-a09u20 | bh_110a_sc16 | device | 12-07 23:24:27 PST | 12-07 23:44:52 PST | COMPLETED rc=0 | t1451 staging batch and smoke: ErosMax v1.0 low-step, hedgehog first+last 10 s, 2 clips matched against blx04 job 454 |
 | 265152 | bh-glx-120-b05u08 | bh_wan_machines | device | 12-08 08:31:35 PST | 12-08 08:31:36 PST | FAILED rc=30 | t1516 pre-check of bh-glx-120-b05u08 (bh wan machines), seconds, no device use: every chip read, host memory |
 | 265162 | bh-glx-120-b05u08 | bh_wan_machines | device | 12-08 08:38:11 PST | 12-08 08:38:11 PST | FAILED rc=30 | t1516 pre-check of bh-glx-120-b05u08 (bh wan machines), seconds, no device use: every chip read, host memory |
+| 265198 | bh-glx-120-b05u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t1516 pre-check of bh-glx-120-b05u08 (bh wan machines), seconds, no device use: every chip read, host memory |
