@@ -94,3 +94,52 @@ No other project's run is preempted or stopped.
 3. One real run: `ttp checks --target origin/ltx-rt` on t1463-land's newest head, compared with the last blx04
    pass of the same checks (ids, pass count); then see whether `ttp push` takes that pass.
 4. Note `CHECKS spill: <host>, <what moved>, <undo>`.
+
+## Run 5432 (12-07, 20:20-20:50 PST): stage failed on the route, gate answer, what waits
+
+### The start gate, from source (order of 20:34 PST; paths under harness/runtime/ttp)
+- Formula: a checks run is held while 1-min load + workers of runs started in the last 60 s (LOAD_LAG_S, no key)
+  + the run's own workers (default 8, checks.test_run_max) >= checks.load_guard (default 1.0) x physical cores
+  (testslots.py:344-367, 323-341; checkcap.py:814-819; hostcpu.py:62-72). On blx04: 32 cores, so an 8-worker run
+  starts under a load of 24.
+- Keys: checks.load_guard and checks.load_cores are account-wide (project.py:3552; env TTP_CHECKS_LOAD_GUARD,
+  TTP_CHECKS_LOAD_CORES; 0 turns the gate off). They are the gate itself and change it for every project: the
+  user's call. checks.test_run_max is per project and can only lower (testslots.py:165-200); no `ttp checks`
+  flag sets workers.
+- No early start: the wait is unbounded (testslots.py:880-884, bounded=False); checks.push_load_wait_s bounds only
+  load_guard (testslots.py:892-902). Urgent, owed and push runs wait too (testslots.py:349-351).
+- Load pass: a lock file in ~/.tt-project/check-slots that the run takes itself at its gate (owed, urgent, shared,
+  floor: testslots.py:370-403, 467, 887). No command or key gives one. It lifts only load_guard (sustained CPU
+  demand or short memory), never start_hot (testslots.py:437-443).
+- Retry: a parked run re-checks every 5 s; its ticket is in queue checks-parked under ~/.tt-project/check-slots
+  (testslots.py:122, 926; checkcap.py:210, 2500). No signal or file makes it start; --preempt does not pass
+  start_hot (checkcap.py:2228-2231); --light is only for lint-like commands (checklane.py:633-636).
+- Fewer workers: a 1-worker run needs load < 31. Load at 20:38 PST 32.7, at 20:39 PST 42.3: no.
+- Result: no lawful control starts task 1463's parked run (run 5425, pid 2775876, queued since about 20:14 PST)
+  under load. Nothing was changed for it. It starts by itself when the load is under 24.
+- blx06 (account pool checks.spill_hosts) is lent out by the user until 12-31: no spill there.
+
+### Stage
+- Job stage1476 (run 5410) failed, rc 1: try 1 rc 10 at 20:16:19 PST (rsync: write error: Broken pipe), tries
+  2-12 rc 255 until 20:20:16 PST (ssh: connect to host 127.0.0.1 port 2254: Connection refused). All yyz2 forwards
+  on blx04 lost their listeners at about 20:16:39 PST; still down at 20:39 PST. Whether our copy had a part is
+  not known (the exabox tunnel port went too). Asked Quad (note b1b09664044de409).
+- On yyz2-d26u02: /mnt/raid/smarton/fasth3-checks with empty folders and a partial py/ copy. Change #8147
+  (undo: ssh yyz2-d26u02 rm -rf /mnt/raid/smarton/fasth3-checks; ends 12-21).
+- Harness commits: 2ba9b04a (copy under --bwlimit), fc379747 (bin/fasth3-checks-seed: the box installs the same
+  package versions itself with uv, as task 1452 did there; the site-packages copy then runs with --checksum and
+  hides __pycache__, so only differing files cross; 8 tests pass in bin/tests/test_fasth3_checks_spill.py).
+  Planned traffic: about 0.3 GB (py 97M, tree about 145M, the difference of site-packages) instead of 3.6 GB.
+- Driver tt-project/t1476/stage-when-up.sh (root commit eba6a1a97c1e): waits on
+  `ss -ltn | grep -Eq '127\.0\.0\.1:225[2-4] '` and one ssh, then runs fasth3-checks-stage at 2 MB/s, up to 6 tries.
+  Running detached as stage1476b (pid 972610): tt-project/state/runs/5432/stage1476b.log and .rc.
+
+### Next (one step per run)
+1. `tail -c 2000 tt-project/state/runs/5432/stage1476b.log`: STAGE_OK and the du line -> post du -sh in a note.
+   "seed try" lines say whether the box's own fetch worked. STAGE_GUARD (rc 75): a serving worker is on the box.
+2. Step 4: set for the probe only what it needs, then `ttp checks --spill-probe yyz2-d26u02`; then one real
+   `ttp checks --target origin/ltx-rt` on t1463-land's newest head there; compare with the last blx04 pass
+   (test ids, pass count, time). Check that `ttp push` accepts the pass for that head.
+3. Step 5: `ttp config FastH3 delivery.checks_spill_hosts '["yyz2-d26u02"]'`, checks.spill_wrap_cmd,
+   checks.spill_pre_cmd (old values: all unset); record each undo; note `CHECKS spill: <host>, <what moved>, <undo>`.
+   Open: whether the host must also be in the account pool checks.spill_hosts (user-only): if so, hand back.
