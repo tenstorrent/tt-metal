@@ -333,3 +333,6 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 262538 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1442 scoring 12 clips |
 | 262544 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1445 scoring 18 clips |
 | 262746 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1446 scoring 10 clips |
+| 262870 | bh-glx-110-a09u20 | bh_110a_sc16 | device | never started | - | PENDING exit=0:0 | t1451 pre-check of bh-glx-110-a09u20, seconds, no device use: free hugepages, memory, chip count |
+| 262934 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1445 scoring 7 clips |
+| 263043 | bh-glx-120-b05u08 | bh_wan_machines | device | 12-07 16:50:41 PST | 12-07 16:50:42 PST | FAILED exit=30:0 | t1451 pre-check of bh-glx-120-b05u08, seconds, no device use: free hugepages, memory, chip count |
