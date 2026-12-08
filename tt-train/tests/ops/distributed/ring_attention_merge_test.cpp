@@ -351,6 +351,53 @@ TEST_P(RingAttentionMergeTest, LargeOppositeSignOutputsStayFinite) {
     expect_skipped_rows_unchanged(accum, lse, in);
 }
 
+// Endpoints the default Blackhole lerp does not keep bit-exact: a skipped step (w = 0) over an
+// accumulator in [FLT_MIN, 2 * FLT_MIN), which it flushes to zero, and a first merge (w = 1) over a
+// nonzero accumulator much larger than the step output.
+TEST_P(RingAttentionMergeTest, SkippedAndFirstStepsAreBitExact) {
+    if (ttml::autograd::ctx().get_device().arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "lerp fast_interpolate is implemented on Blackhole only";
+    }
+    using ttml::test_utils::make_uniform_xarray;
+    constexpr float kFltMin = std::numeric_limits<float>::min();
+    const auto [B, H, S_param, D] = GetParam();
+    const uint32_t S = resolve_seq_len(S_param);
+    MergeInputs in = make_inputs(B, H, S, D, /*seed=*/13U);
+    const auto mag = make_uniform_xarray<float>(std::array<size_t, 4>{B, H, S, D}, 1.0F, 1.9F, /*seed=*/23U);
+    for (uint32_t b = 0; b < B; ++b) {
+        for (uint32_t h = 0; h < H; ++h) {
+            for (uint32_t s = 0; s < S; ++s) {
+                for (uint32_t d = 0; d < D; ++d) {
+                    float& accum = in.accum(b, h, s, d);
+                    if (s % kRowKindCycle == kSkippedStep) {
+                        accum = (accum < 0.0F ? -kFltMin : kFltMin) * mag(b, h, s, d);
+                    } else if (s % kRowKindCycle == kFirstMerge) {
+                        accum = (in.step_output(b, h, s, d) < 0.0F ? 1.0e4F : -1.0e4F) * mag(b, h, s, d);
+                    }
+                }
+            }
+        }
+    }
+    DeviceMergeInputs dev = upload(in);
+
+    ttml::ops::distributed::online_softmax_merge(dev.accum, dev.running_lse, dev.step_output, dev.intermediates);
+
+    const auto accum = ttml::core::to_xtensor<float>(dev.accum);
+    const auto lse = ttml::core::to_xtensor<float>(dev.running_lse);
+    expect_skipped_rows_unchanged(accum, lse, in);
+    for (uint32_t b = 0; b < B; ++b) {
+        for (uint32_t h = 0; h < H; ++h) {
+            for (uint32_t s = kFirstMerge; s < S; s += kRowKindCycle) {
+                ASSERT_EQ(lse(b, h, s, 0), in.intermediates(b, h, s, 0)) << "b " << b << " h " << h << " s " << s;
+                for (uint32_t d = 0; d < D; ++d) {
+                    ASSERT_EQ(accum(b, h, s, d), in.step_output(b, h, s, d))
+                        << "b " << b << " h " << h << " s " << s << " d " << d;
+                }
+            }
+        }
+    }
+}
+
 // A full ring of merges starting from (O = 0, L = -inf), some steps skipped, against the direct
 // combination O = sum_i exp(l_i - L) * O_i with L = logsumexp_i(l_i).
 TEST_P(RingAttentionMergeTest, RingOfMergesMatchesDirectCombination) {
