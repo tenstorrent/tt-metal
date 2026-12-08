@@ -4,6 +4,47 @@ Order o569 (message id 3774). Rows only: no code, no default changes (`no_push`)
 Rule addendum, written before any clip: `/home/smarton/fasth3/private/flash/RULE-add-1465.txt`
 (sha256 710441ad413550be6bff9d1ad9e7f0675a697be88724b82116ae0636747f4513).
 
+## State at the hand-off of run 5405 (12-07 19:45 PST)
+
+- Served part DONE: chain pan2, blx04 job 746 (exit 0, 3 clips, `out/hffm4/`), post clean (19:13 PST). Noise hashes match
+  the expected ones on all three seeds; seed 44 equals task 1429 job 567's clip (crc32 a7b65813). `consumed` holds `served`.
+- Note `ROWS flash pan 3 seeds` posted in 2 parts (texts: `/home/smarton/fasth3/data/t1465/post/notes/pan3.txt`, `pan3b.txt`).
+  Line 8 (table `/home/smarton/fasth3/data/t1465/post/PAN.txt`): served step 1.29 / 1.17 / 1.68 on seeds 44 / 42 / 43, mean 1.38;
+  S6 1.67 / 1.79 / 1.60, mean 1.69 against the three-seed limit 1.72 (holds); as written (1.61) S6 misses on s44 and s42.
+  A6 and A4 mean 1.79 (miss). Kept holds on the mean for every arm. The two reads disagree for S6: the coordinator decides.
+  Swim against served on s42 and s43 is NOT evidence: the static masks do not overlap (iou 0.00-0.03, bgviz mask pictures).
+- Looked at: hitch sheets s42 and s43, centre crop sheets s42 and s43, bgviz mask s42:S6. Served clips show no seam,
+  double subject or cut.
+- Task 1463 still `queued` at 19:40 PST: the port jobs wait on its final head. Jobs used: 2 of 8 (729, 746).
+
+### The 18:50 PST update (arm O beside arm S on the tracking shot, seeds 42 and 43) - plan
+
+Rule fixed before the clips exist: S is not worse than dense when the 3-seed mean of S minus O is at least -0.004 on each
+of subject_consistency, background_consistency, imaging_quality and no background-stability row (S against O) is over 1.10.
+Seed 44 on record: S - O background -0.0131 (S 0.9130, O 0.9261), bg-stability ratio 0.89
+(`/home/smarton/fasth3/data/t1445/post/vb/ROWS-flash-vbench-port.txt`, `/home/smarton/fasth3/data/t1445/post/BG-SvO.txt`).
+The miss was at 6 forwards (clips `flashS-/flashO-mos-n243-f6-t-s44`), so the new clips are 6 forwards.
+
+- `chain1465.sh` now takes labels `flasho*` (arm O; `runp1465.sh` already set its keys). Dry check passed:
+  `runp1465.sh 10155687b2b4 flasho61 check wmos-n243-f6-t-s42,mos-n243-f6-t-s42,mos-n243-f6-t-s43 -`.
+- Job 3 (label `flasho61`, arm O): plan `wmos-n243-f6-t-s42,mos-n243-f6-t-s42,mos-n243-f6-t-s43`.
+- Arm S at 6 forwards, seeds 42 and 43, same head: job 2's second plan (`wmos-n243-f6-t-s44,mos-n243-f6-t-s44,
+  mos-n243-f6-t-s42,mos-n243-f6-t-s43`) is now REQUIRED, not optional. If job 2 runs out of time before it, run it as
+  the main plan of one more `flashs43` job. (If the final head is still 10155687b2b4, task 1445's S6 clips at s42 and s43
+  are the same head and noise: compare sha256 of frames with the new ones; equal = say so.)
+- Order of jobs, one at a time: `flashs41` (stream 4 forwards, the seconds), `flasho61` (arm O), `flashs42` (pan 4 and 6).
+- After the jobs: `post1465.sh flashs41 flashs42 flasho61` (exports `clips/flash?-*-raw.mp4`), then
+  - VBench: a list file for `tt-project/harness/bin/fasth3-score --list FILE` (line: `<clip-raw.mp4> <tag>
+    subject_consistency,background_consistency,imaging_quality <log file>`), NO route option, started with
+    `ttp detach vb1465 --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list FILE`.
+    Exit 75 route none: wait on `tt-project/harness/bin/fasth3-score-bean up`.
+  - background-stability S against O: as `tt-project/t1445/final1445.sh` lines 51-57 (pairs file `<key>:SvO <O clip> <S clip>`,
+    `fasth3-cpu python t990/bgstab.py --pairs P --out J --viz DIR`, then `t1429/bgrows.py J`).
+  - crops and difference videos of S against O looked at BEFORE the numbers are quoted.
+  - note `ROWS flash vbench port O` under 1,100 characters: O per seed, S - O per seed and 3-seed mean, the bg rows,
+    one sentence (S worse than dense on the tracking-shot background, or seed 44 was noise).
+- Box option (yyz2-d35u08 after task 1467's `ROWS lane beanfield broker`): not taken so far; blx04 is the default.
+
 ## State at the hand-off of run 5396 (12-07 18:50 PST)
 
 - Served job **729** (chain `pan1`) hung at load and left 0 clips: started 18:28:31 PST, no output after the first four
