@@ -144,3 +144,49 @@ The ssh route to the Beanfield hosts is down (the user's Mac sleeps, back about 
   (g) post: card RTX x1.3 and film grain 0.005, ours a temporal filter; the arms measure lossless frames, no post.
   (b) and (c) are on the authors' side in both arms; they are the first suspects for the compare if N is clean.
 - Spend: this run used about $31 of the task's $40 (two subagents took about $18).
+
+## Added 05:35 PST 12-08 (run 5606: the launch)
+- Route back at 05:24 PST: ssh answers on yyz2-d35u08 (517 GB available, load 3.3) and yyz2-d30u08.
+- Quad's rows at 05:24 PST: d35u08 free, until open; d30u08 busy (reliability soak, pid 3443843, until unknown);
+  d35u02 held (lent to SYSENG until the user releases it). So one host only: arm W on yyz2-d35u08; arm N has no
+  second host yet (d26u02 holds another render of ours and is in NEVER).
+- Read go, job, stage, watchdog, busy, watch, boxstat, status: no defect found that blocks a launch.
+- Watcher change (commit d44de2747b93): one `ttp progress report result --key t1495-<ARM>-p<pass>-<n>` per kept
+  forward (files in `<ARM>/reported/`), so obligation o569 stays on time during the render.
+- Launched 05:26 PST: `ttp detach --resumable --step none --idle-ok ... go1495w -- bash .../bean/go1495.sh W`
+  (pid 2618583; log and rc in `tt-project/state/runs/5606/go1495w.{log,rc}`; the chain's own log is
+  `/home/smarton/fasth3/data/t1495/W/go.log`). Its first look refused d35u08 on tt-buddy's stale row (05:17 PST,
+  unreachable); tt-buddy's row of 05:27 PST reads reachable, free. The chain looks again every 4 min.
+- One-line state, no ssh: `bash tt-project/t1495/bean/status1495.sh W` (and `N`).
+
+## Added 05:40 PST 12-08 (run 5606: the chains that wait now; this replaces the launch above)
+- No host could be taken at 05:32 PST. Quad's rows (file of 05:29 PST): d35u08 `free` but only until 05:56 PST
+  (next Quad task #15240, moving tray-test caches off the root disk, files only); d30u08 `busy` (run.sh pid 879,
+  until unknown); d35u02 held (lent to SysEng) and not in `machines.allowed`. The chain takes a box only when the
+  row reads free and `until` is open or at least 2.5 h ahead (`TAKE_S`=9000). Nothing started on any box: no
+  staging, no machine change record, no start note to Quad yet (the chain does those when it takes a box).
+- `go1495w` (the first launch) was stopped by its pids (my own; rc 143) and replaced, because its 3 h search was
+  too short. `go1495.sh` now takes `FIND_S` and `WAITW_S` from the environment (commit 8c4b35ce9835).
+- Running detached on blx04 since 05:32 PST (logs and rc in `tt-project/state/runs/5606/`):
+  - arm W: `ttp detach --resumable --step none --idle-ok "waits on a Beanfield box and on its render" go1495wb --
+    env FIND_S=43200 bash /home/smarton/fasth3/tt-metal/tt-project/t1495/bean/go1495.sh W` (chain pid 3112771 in
+    `W/chain.pid`): looks every 4 min for 12 h (until about 17:32 PST), then exit 7.
+  - arm N: `... go1495nb -- env WAITW_S=64800 FIND_S=86400 bash .../bean/go1495.sh N` (chain pid 3141580):
+    waits up to 18 h for W's `started=` line, then looks up to 24 h for a second host. Never ahead of W.
+- Note to Quad 0acf8ca89d189f07 (05:33 PST): may a CPU-only render run on d35u08 through file-only tasks such as
+  #15240, and can the row show that. An answer changes nothing by itself: only the row decides a start.
+- Note to the coordinator at 05:33 PST: no Beanfield host free, with the reasons (update, point 1).
+- Markers in `/home/smarton/fasth3/data/t1495/<ARM>/`: `go.state` (box taken), `FWD1` (the watcher sends the
+  `RATE:` note itself), `P1-FRAMES` (frames 0-24 of the small pass are in `<ARM>/frames-p1/`), `CLIP` (clip in
+  `<ARM>/out/`, checked), `FAILED`, `EXIT` (the chain's exit code).
+- Next step by marker:
+  - `W/EXIT` 7 or 6 (no box): read Quad's rows, say so in a note, launch the same command again.
+  - `EXIT` 2 (left, state saved in `<ARM>/state`): tell Quad, launch again with `RESUME=1` in the env.
+  - `EXIT` 5 or 1: read `<ARM>/go.log`, `FAILED` and the job log's first error line; fix; launch again. Arm W's
+    text-encoder forward with the picture and a forward with `minimax_refs` are unproven until the first minutes
+    on the box.
+  - `W/P1-FRAMES`: read `W/frames-p1/0000..0024.png` (head over frames 1-8, sign at 12 and 24, windows x 2/3),
+    send the note headed `ROWS head-dip authors-cpu interim` (small pass, no verdict), wait on `W/CLIP`.
+  - `W/CLIP`: the measures of step 3, the outcome by Addendum 18; if W dips, stop N by its recorded pid.
+  - At the end of each arm: `bash tt-project/t1495/bean/clean1495.sh <ARM>`, end note to Quad, close the machine
+    change record, `ttp obligation receipt o569`.
