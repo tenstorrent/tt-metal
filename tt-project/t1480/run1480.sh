@@ -85,7 +85,9 @@ mkdir -p $R/tmp
 if [ "${T1480_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1480_${LABEL}_collect.py
   cp $DRIVER $DRV; rc=0
-  (cd $R/tmp && T1480_ROOT=$R/tmp/collect T1480_DEADLINE=0 python -m pytest -c $W/pytest.ini --rootdir=$W -q -p no:cacheprovider --collect-only "$DRV" -k test_t1480) || rc=$?
+  (cd $R/tmp && T1480_ROOT=$R/tmp/collect T1480_DEADLINE=0 python -m pytest -c $W/pytest.ini --rootdir=$W -q -p no:cacheprovider --collect-only "$DRV" -k test_t1480 | tee $R/tmp/collect.out; exit ${PIPESTATUS[0]}) || rc=$?
+  # job 985 died in 15 s on a 1x32 mesh: the mesh parameters had slid off the test onto a helper
+  [ $rc != 0 ] || grep -q 'test_t1480\[[^]]*4x8\]' $R/tmp/collect.out || { echo "T1480_INPUT the collected test carries no 4x8 mesh"; rc=3; }
   exit $rc  # the driver copy stays in the data tree; the next run writes over it
 fi
 if [ "${T1480_COLLECT:-}" = 2 ]; then  # CPU only: the plan's tokens and the start-noise change (Addendum 14), no pytest, no device

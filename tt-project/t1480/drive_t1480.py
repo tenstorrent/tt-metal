@@ -288,7 +288,6 @@ def clip_of(token):
             "warmup": tail.startswith("-w"), "chain": chain, "base": base, "prev": prev}  # fmt: skip
 
 
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
 def change_start_noise(n, pert):
     """Task 1480 (the real one), Addendum 14: n' = (n + e s g) / sqrt(1 + e^2), with s the measured std of the
     picture start noise n and g a standard Gaussian of n's shape from a generator of its own. Returns n' and its record."""
@@ -328,6 +327,7 @@ def plan_check1480():
     print(f"plan check ok: {len(clips)} clips, {len(seen)} changed, each with a g of its own")
 
 
+@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
 def test_t1480(mesh_device):
     signal.signal(signal.SIGTERM, _term)
     ROOT.mkdir(parents=True, exist_ok=True)
