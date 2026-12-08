@@ -76,12 +76,12 @@ arm() {  # the load-time switches of a label, exported (called inside a block's 
   dd[0-9]*) ;;
   dl[0-9]*) export MINIMAX_H3_SDPA_MM_FIDELITY=lofi ;;
   pr[0-9]*) export T1474_LADDER=fit512 MINIMAX_H3_AGMM_TABLE_FLOOR=1 TT_METAL_CACHE=$Q/jit_prof TT_METAL_STREAMING_PROFILER=1 \
-      TT_METAL_STREAMING_PROFILER_OPS_CSV=$Q/out/$1/ops.${TT_DEVICE_MCP_JOB_TAG%%-*}.csv ;;
+      TT_METAL_STREAMING_PROFILER_OPS_CSV=$Q/out/$1/ops.${T1205_JOB:-nojob}.csv T1491_PROF=$D/prof1491.py ;;
   *) return 2 ;;
   esac
   [ -d "$TT_METAL_CACHE" ] || return 3
 }
-sw() { env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|PROMPT|DYNAMIC)|H3_VAE_DECODER|LTX_TRACED|T1474_LADDER|TT_METAL_STREAMING|TT_METAL_CACHE)' | sort | tr '\n' ' '; }
+sw() { env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|PROMPT|DYNAMIC)|H3_VAE_DECODER|LTX_TRACED|T1474_LADDER|TT_METAL_STREAMING|TT_METAL_CACHE|T1491_PROF)' | sort | tr '\n' ' '; }
 
 for b in "$@"; do
   L=${b%%=*}; PL=${b#*=}; [ "$L" != "$b" ] && [ -n "$PL" ] || { echo "T1491_INPUT block '$b' is not <label>=<plan>"; exit 2; }
@@ -117,9 +117,15 @@ for b in "$@"; do
     printf '%s=%s\n' LABEL "$L" SHA "$SHA" left "$left" job "$T1205_JOB" cache "$TT_DIT_CACHE_DIR" plan "$PL" load_switches "$(sw)"
     DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1205_${L}_job.py
     cp $DRIVER $DRV
+    hb=
+    if [ -n "${TT_METAL_STREAMING_PROFILER_OPS_CSV:-}" ]; then  # the CSV is written at mesh close, minutes with no other output
+      ( while sleep 30; do echo "T1491 watch $(date +%T): ops csv $(stat -c %s "$TT_METAL_STREAMING_PROFILER_OPS_CSV" 2>/dev/null || echo 0) bytes"; done ) &
+      hb=$!
+    fi
     timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
       --timeout=$((left - 15)) "$DRV" -k test_t1205 2>&1 | tee run.last.log | tee -a run.log
     prc=${PIPESTATUS[0]}
+    [ -z "$hb" ] || kill $hb 2>/dev/null
     rm -f $DRV
     echo "T1491 load end $L: $(uptime | sed 's/^ *//')"; echo "$T1205_JOB end $(date +%s) $(cut -d' ' -f1-3 /proc/loadavg)" >> $O/load.txt
     if [ $prc = 0 ] && grep -qE '^=+ 1 passed' run.last.log && ! grep -qE '^=+ .*(failed|error|skipped)' run.last.log; then

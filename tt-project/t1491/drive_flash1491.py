@@ -50,6 +50,17 @@ from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 from models.tt_dit.utils import cache
 from models.tt_dit.utils.video import Audio, export_video_audio_yuv
 
+# task 1491 profile mode: T1491_PROF names prof1491.py; its hooks go in before any pipeline is built
+PROF = None
+if os.environ.get("T1491_PROF"):
+    import importlib.util
+
+    _ps = importlib.util.spec_from_file_location("prof1491", os.environ["T1491_PROF"])
+    PROF = importlib.util.module_from_spec(_ps)
+    _ps.loader.exec_module(PROF)
+    PROF.install()
+PROF_NEED = float(os.environ.get("T1491_PROF_NEED", "350"))  # s left to start a further profiled clip (clip + CSV write)
+
 ROOT = Path(os.environ["T1205_ROOT"])
 DEADLINE = float(os.environ["T1205_DEADLINE"])
 MODEL = os.environ["T1205_LABEL"]
@@ -257,6 +268,8 @@ def _render(pipeline, c, req, image, first, last):
         elif hasattr(ev, "name"):
             rec["name"] = ev.name
             marks[f"{ev.name}:{'start' if kind == 'SectionStart' else 'end'}"] = now
+        if PROF:
+            PROF.mark(name, rec)
         with open(ROOT / "progress.jsonl", "a") as f:
             f.write(json.dumps(rec) + "\n")
 
@@ -399,6 +412,8 @@ def _run(mesh_device):
         held["args"] = (vae_, int(num_latent_frames), int(latent_height), int(latent_width), int(num_condition_video_rows))
         req["decode_geometry"] = list(held["args"][1:])
         req["rows"] = rows.detach().cpu().float().numpy().copy()
+        if PROF:
+            raise PROF.Stop  # a profiled clip ends here: the decode's ops would only lengthen the CSV write
         return decode0(vae_, rows, num_latent_frames, latent_height, latent_width, num_condition_video_rows, *args, **kw)
 
     pipeline._decode_video = decode
@@ -440,9 +455,23 @@ def _run(mesh_device):
             if _left() < need:
                 raise OutOfTime(f"{name}: {_left():.0f} s left, the clip needs about {need:.0f} s")
             c["first_of_kind"], c["first_of_grid"] = kind not in seen, (c["hyper"], c["forwards"]) not in grids
-            clip_s = _render(pipeline, c, req, image, rendered == 0, last)
+            if PROF and rendered and _left() < PROF_NEED:
+                raise OutOfTime(f"{name}: {_left():.0f} s left, a profiled clip and its CSV write need {PROF_NEED:.0f} s")
+            try:
+                clip_s = _render(pipeline, c, req, image, rendered == 0, last)
+            except Exception as e:  # noqa: BLE001
+                if not PROF:
+                    raise
+                clip_s = None
+                kept = PROF.dump(ROOT / f"prof.{os.environ.get('T1205_JOB', 'x')}.json", clip=name, n=rendered + 1)
+                logger.info(f"T1491 prof: {name} ended with {type(e).__name__}, {kept} records, op id {PROF.ops()}")
+                if not isinstance(e, PROF.Stop):
+                    if not rendered:
+                        raise
+                    logger.exception(f"T1491 prof: {name} failed; the earlier clips' CSV is still written at mesh close")
+                    raise OutOfTime(f"{name}: failed under the profiler: {type(e).__name__}: {e}") from e
             rendered += 1
-            if not (c["warm"] or c["first_of_kind"]):
+            if clip_s is not None and not (c["warm"] or c["first_of_kind"]):
                 _set_time(key, clip_s)
             seen.add(kind)
             grids.add((c["hyper"], c["forwards"]))
