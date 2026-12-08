@@ -17,3 +17,47 @@
 
 ## Next step
 See the bottom of this file (updated as the run goes).
+
+## State at the hand-off of run 5691 (11:27 EST 12-08): two device jobs queued, nothing measured yet
+
+Done: RULE.txt committed before any clip (c780c44543e9, sha256 43129f10...e201; never rewrite). Chain launched:
+`ttp detach chain1523 ... bash tt-project/t1523/chain1523.sh` (state chain1523.state, lines chain1523.results, end
+marker chain1523.done = 0 or the fault). Job A = blx04 job 164 (2pLs3 on ex4s, seeds 44 42 43 after one untimed clip,
+run1508.sh); job B follows by itself (L 4 forwards on pan scene ex2, first+last, seeds 44 42 43, runL1460.sh).
+Both input checks and device-lint passed. Ledger #8224: link data/t1460/jitL -> data/t1442/jit (undo `rm` of the link).
+No clip opened, no note to sulphur sent, no round3 folder yet.
+
+Choices made (say them in the hand-off):
+- Pan scene = ex2 (beach-bar pan), not the sheet's text pan cam1: S's clips from the same noise exist
+  (/home/smarton/fasth3/private/fast-vs-full/headturn/pan/clips/srv-ex2fl-10-f4-eu-s{44,42,43}-raw.mp4), task 1460
+  measured this scene with the background-stability tool, a driver takes the token; no driver takes cam1. Offer a
+  cam1 pair as a follow-up. Check the noise matches: noise_sha256 in data/t1460/out/srv/srv-ex2fl-10-f4-eu-s<seed>.json
+  against data/t1460/out/L/L-ex2fl-10-f4-eu-s<seed>.json.
+- Colour: the head's trims (15bb9b9ec960, e1004b93bcb6) list only v1t 8+3 start-picture jobs and tree 74d30a3909cd has
+  no trim code, so 2pLs3's row is untrimmed. Outside RULE.txt's band = MISS: option only, follow-up names the one-commit
+  listing change (policy.py `chroma_ramp_trim`), not built.
+
+Next steps, in order (all CPU work as `tt-project/harness/bin/fasth3-cpu <cmd>`, ffmpeg `-threads 4`):
+1. `cat tt-project/t1523/chain1523.results`; a failed job: quote its log's last 20 lines and first error line
+   (data/t1508/out/2pLs3/run.log, data/t1460/out/L/run.log). Seconds a clip: renders.jsonl beside them.
+2. Head dip (Line A): `fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1422/tpdip1422.py
+   /home/smarton/fasth3/data/t1442/frames/ex4-first.png /home/smarton/fasth3/data/t1508/out/2pLs3/2pLs3-ex4s-10-f4r3-2e-s{44,42,43}.yuv`
+   > tt-project/t1523/hd-2pLs3.jsonl. PASS: own.D and picture.D at most 16 / 1 / 10 px (seeds 44 / 42 / 43).
+3. Colour (Line B): raw export of each yuv (flags: post1508.sh line 36 and 101), then `mag` of
+   tt-project/worktrees/t1487/tt-project/t1487/ramp1487.py (mode `info NAME MP4 OUT.json`; see tt-project/t1494/p0c1494.py
+   for rows at frames 0 1 2 4 8 24 48 120) and the every-frame series over 0-120. PASS: 0.988-1.006 at frames 0-48,
+   0.988-1.019 at 120, series inside 0.988-1.019. grep the job's run.log for a trim line (none expected).
+4. If a line misses: pairs 2pLs3 against the served two-pass clips (FACTS-served.md; trims on CPU:
+   /home/smarton/fasth3/data/t1494/clips/H{44,42,43}-p0c.mp4) into round3.
+5. L pan pairs into /home/smarton/fasth3/private/eros-adapters/round3/ (new folder: `ttp machines change add blx04`):
+   raw export of L-ex2fl-10-f4-eu-s<seed>.yuv, labelled pair S left / L right about 1280 px wide (post1508.sh lines
+   74-83), difference video under each colour video (line 106, DIFF line 35), per-seed table: bgstab
+   (tt-project/t990/bgstab.py --pairs, S on the dense side, line: ratio_mean and ratio_own at most 1.10), seconds a clip.
+6. Two notes `ttp note --to sulphur` (each under 4,000 characters, end `[Authored by AI]`): keys and files from
+   FACTS-recipe.md, rows beside task 1508's (round2/TABLE.txt, ROWS-2pLs3.txt), the eyes-at-frame-120 miss, method parts
+   covered (1-3, 5, 6; part 4 and part 2's date/box/release label not done; this task adds part 1's moving-camera clip
+   for L only), 74d30a3909cd "is on origin/ltx-rt". 2pLs3: option, not default; "replaces the served two-pass recipe"
+   only if both rule lines pass. L: candidate to replace S after sulphur's served proof and the chat agent's look.
+7. result.json: `message` for the chat, cells 2pLs3-headdip, 2pLs3-colour, 2pLs3-handover, L-handover, L-pan-pairs,
+   note ids, RULE.txt path and sha256, rows, pair folder; follow-ups: trim listing change (if Line B misses), cam1 pair.
+   `tt-project/harness/bin/tp-commit --check` must list none of ours.

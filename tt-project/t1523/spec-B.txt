@@ -1,0 +1,7 @@
+ID=t1523-B
+TASK=t1523
+CONFIG=t1523-L
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1460
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1460/runL1460.sh L 570 ex2fl-10-f4-eu-s44,ex2fl-10-f4-eu-s42,ex2fl-10-f4-eu-s43
