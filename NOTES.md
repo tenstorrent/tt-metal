@@ -1,3 +1,25 @@
+# t1463 state at the end of run 5384 (18:57 PST 12-07): read this first
+
+Worktree W is left on the code branch `t1463-land` (ttp checks was started on it); notes are on this task branch.
+
+- Verdict (b), posted: the on-device two-time mix darkens Flash; the host float64 mix matches the author's clip (job 716 rows below in the older notes).
+- FINAL land head candidate: branch `t1463-land`, 5335e68f5e7e52bb6e56464bd7038272416e010c = 10155687b2b4 + 2c39be07ba8e (host float64 mix) + 5335e68f5e7e (adopt's way back `release`, tests, lean cuts, device test cut to one 600 s case). Not pushed; the push is task 1457's.
+- CPU: 46 pass (command in the older notes; build tree tt-project/worktrees/t1442-build). 8 new test ids fail on 10155687b2b4.
+- Ponytail on 5335e68f5e7e: pass, no block (tt-project/state/runs/5384/ponytail.json; copy it to the new run folder if the head is unchanged). One note not taken: Flash still builds and uploads the unused device time_embedder (the cut changes the converted cache, needs its own device run).
+- Chain c1463b (rig commit f494d2c9aadd in the root, tt-project/t1463/): blx04 job 748 submitted 18:49 PST = job A, arm flashw2a: H0 (8-step HyperFlow) -> adopt Flash F1 -> release H1 -> adopt F2, plus wayback.json, readback_hyperflow.json, readback_turbo.json. Job B after A: arm e2e2b = device test `test_flash_end_to_end[NOTSET-4x8-fl2va-6fwd-10s]` (e2e.json), arm flashx2b = W2 build-only with /home/sulphur/models/v1/v1t.safetensors (loaded, checked, never rendered: base-models-first Restriction) then adopt Flash F3. Chain files: tt-project/t1463/c1463b.{log,state,done,results}. Outputs: /home/smarton/fasth3/data/t1463/out/{flashw2a,e2e2b,flashx2b}/.
+- Post waiter after1463b writes /home/smarton/fasth3/data/t1463/post2/{summary.txt,measure.out,measure.json,pairs.json,dark/,steps/,sheets/} and deletes the lossless frames folders if the chain ended 0.
+- ttp checks --target origin/ltx-rt on 5335e68f5e7e: started detached, was waiting for a host checks slot at 18:55 PST. Result: `ttp checks --result tt-project/state/runs/5384` (checks.out, checks.rc there).
+
+## Next steps for the wake (read caps: head -c 3000)
+1. post2/summary.txt: row Y = F1 against the author's clip A (within 0.5 grey level at frames 8 and 24, mean after frame 0; rows 5.2, 5.4, 5.5 again); W1 = H1 identical to H0; rule 5.6 = F2 identical to F1; W2 = F3 identical to F1; out/flashw2a/wayback.json; out/e2e2b/e2e.json. A failed job: quote its last 20 log lines and first error line.
+2. Post `ROWS flash-port swaps ...` and `ROWS flash-port turbo read-back ...`: the LightX2V 4-forward adapter has no second time embedder and no gate (readback_turbo.json records it), so there is no mix to read; the 8-step HyperFlow has the on-device mix: give its rows from readback_hyperflow.json and say whether a host-against-device pair is a follow-up.
+3. Open point: the rig's way back clears `pipeline._time_embedder_states = None` by hand (drive_flash1463.py:206 and :280) on top of `release`. Check whether the tree needs that (pipeline_minimax_h3_turbo.py:256-274). If it does, it belongs in `release` with a CPU test that fails without it: a new code commit, which needs its own device run of the swap. If not, say so.
+4. Checks result; if it did not run, start it again on the final head.
+5. `timeout 60 du -sh /home/smarton/fasth3/data/t1463` (105G at 18:55 PST, mostly lossless frames); delete out/*/frames if the post step kept them and the rows are written.
+6. `ttp obligation receipt o569`, then result.json `done` with the message (rows, final head sha, branch, added lines by file: 840 = transformer 7, base pipeline 45, Flash pipeline 354, CPU tests 322, device test 111, one test line; Turbo loses 15), `no_push`, cells.
+- Seconds per timed clip, job 716: host mix 16.77 s (denoise 14.76, decode 1.30), device mix 16.70 s (14.73, 1.28), beside task 1456's 16.73 s.
+
+---
 # Task 1463 notes (Flash port: darkening with the on-device two-time mix)
 
 State at 17:30 PST 12-07 (run 5354). Budget: about $16 of $50 left. Each tool call costs about $1: batch commands.
