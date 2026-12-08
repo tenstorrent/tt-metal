@@ -294,6 +294,7 @@ def test_roll_nd_sharded_without_2d_shard_spec(device, shift, layout):
 
 
 _BLOCK_FLOATS = (ttnn.bfloat8_b, ttnn.bfloat4_b)
+_DTYPE_NAMES = {ttnn.bfloat8_b: "BFLOAT8_B", ttnn.bfloat4_b: "BFLOAT4_B"}
 
 
 def _one_exponent_input(shape, seed=0):
@@ -386,8 +387,9 @@ def test_roll_docstring_supported_inputs(dtype, layout, buffer_type, device):
     assert_exact(_torch_roll(ttnn.to_torch(input_tensor), 1, 0), ttnn.to_torch(output))
 
 
-# Rolls of a (2, 3, 64, 96) or (2, 3, 50, 64) BFLOAT8_B tensor outside the docstring's BFLOAT8_B rule: a shift of a last
-# or second-to-last dim that is not a multiple of 32, a second-to-last dim whose size is not a multiple of 32, and no dim.
+# Rolls of a (2, 3, 64, 96) or (2, 3, 50, 64) block-float tensor outside the docstring's BFLOAT8_B rule: a shift of a
+# last or second-to-last dim that is not a multiple of 32, a second-to-last dim whose size is not a multiple of 32, and
+# no dim. BFLOAT4_B, which the docstring doesn't list, raises on the same rolls.
 _BFLOAT8_B_REJECTED_ROLLS = [
     ((2, 3, 64, 96), 16, -1),
     ((2, 3, 64, 96), 8, -2),
@@ -397,20 +399,21 @@ _BFLOAT8_B_REJECTED_ROLLS = [
 ]
 
 
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS, ids=str)
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.roll))
 @pytest.mark.parametrize("shape, shifts, dims", _BFLOAT8_B_REJECTED_ROLLS, ids=str)
-def test_roll_bfloat8_b_outside_its_rule_raises(shape, shifts, dims, buffer_type, device, expect_error):
-    """A BFLOAT8_B roll outside the docstring's BFLOAT8_B rule raises instead of returning another dtype or values."""
+def test_roll_bfloat8_b_outside_its_rule_raises(shape, shifts, dims, buffer_type, dtype, device, expect_error):
+    """A block-float roll outside the docstring's BFLOAT8_B rule raises instead of returning another dtype or values."""
     check_readable(buffer_type)
     assert _bfloat8_b_roll(shape, shifts, dims) is False
     input_tensor = ttnn.from_torch(
         _one_exponent_input(shape),
-        dtype=ttnn.bfloat8_b,
+        dtype=dtype,
         layout=ttnn.TILE_LAYOUT,
         device=device,
         memory_config=interleaved_memory_config(buffer_type),
     )
-    with expect_error(RuntimeError, "Roll of a BFLOAT8_B tensor needs"):
+    with expect_error(RuntimeError, f"Roll of a {_DTYPE_NAMES[dtype]} tensor needs"):
         ttnn.roll(input_tensor, shifts) if dims is None else ttnn.roll(input_tensor, shifts, dims)
 
 
@@ -427,8 +430,9 @@ def test_roll_bfloat8_b_shift_that_moves_nothing(shifts, device):
     assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output))
 
 
-def test_roll_bfloat8_b_sharded_outside_its_rule_raises(device, expect_error):
-    """The same rule holds for a sharded BFLOAT8_B input: a last-dim shift that is not a multiple of 32 raises."""
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS, ids=str)
+def test_roll_bfloat8_b_sharded_outside_its_rule_raises(dtype, device, expect_error):
+    """The same rule holds for a sharded block-float input: a last-dim shift that is not a multiple of 32 raises."""
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))})
     sharded = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
@@ -437,12 +441,12 @@ def test_roll_bfloat8_b_sharded_outside_its_rule_raises(device, expect_error):
     )
     input_tensor = ttnn.from_torch(
         _one_exponent_input((2, 2, 64, 64)),
-        dtype=ttnn.bfloat8_b,
+        dtype=dtype,
         layout=ttnn.TILE_LAYOUT,
         device=device,
         memory_config=sharded,
     )
-    with expect_error(RuntimeError, "Roll of a BFLOAT8_B tensor needs"):
+    with expect_error(RuntimeError, f"Roll of a {_DTYPE_NAMES[dtype]} tensor needs"):
         ttnn.roll(input_tensor, 5, -1)
 
 
