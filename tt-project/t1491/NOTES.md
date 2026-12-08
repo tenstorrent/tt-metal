@@ -88,3 +88,39 @@ drivers only. Obligation o569 (progress after each job, receipt once the split a
 - NEXT: while A runs, the by-eye line and split1491.py (analysis: section "profile design" above). After A: check
   out/pr1/ops.<job>.csv (non-empty), prof.<job>.json, run.last.log; tp-commit prof1.{log,state,spec,ran,done,refused}; run
   split1491.py through fasth3-cpu; then B (or C when A's CSV already holds a steady forward).
+
+## 01:22 PST 12-08: job A running (blx04 job 022), prof3 chained, split script written, hand-off waiting
+
+- Job A = `prof1` = blx04 job 022 (pr1, 243 frames, cold profiled kernel cache), submitted 01:12 PST. Its first
+  clip (`pr1-wex4s-n243-f6-e-s44`, programs compile and traces are captured in it) ended at 01:19 PST with Stop
+  before the decode: 21,573 hook records, op id 18,063; denoising ended at 186 s of the clip, the audio section took
+  106 s (compile). The second clip did NOT run: `out/pr1/stopped` says 106 s left, 350 s needed. So job A's data is
+  the first clip only: forward 1 = compile + capture, the later forwards = trace replays (executions >= 1 in the
+  CSV, if the capture clip replays; the CSV tells). At 01:21 PST the job was still writing `out/pr1/ops.022.csv`
+  (0 bytes until mesh close); `out/pr1/prof.022.json` (1.36 MB) and `out/pr1/progress.jsonl` are there.
+- `seq1491.sh` (detached as `seq3`, rc file `tt-project/state/runs/5526/seq3.rc`, log `seq3.log` beside it) waits
+  for `prof1.done`; on exit 0 or 7 with a non-empty ops CSV and prof json in out/pr1 it submits `prof3` =
+  `pr3=wex4s-n362-f6-e-s44,ex4s-n362-f6-e-s44` (362 frames, job 3 of 7). Exit 3 or 4 of seq3: prof3 not started.
+- `split1491.py` is written and compiles, NOT yet run on real data. Run:
+  `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1491/split1491.py
+  /home/smarton/fasth3/data/t1491/out/pr1/prof.022.json /home/smarton/fasth3/data/t1491/out/pr1/ops.022.csv
+  --unprofiled-ms 2230 --out /home/smarton/fasth3/data/t1491/rows/split-10s > /dev/null`, then read
+  `rows/split-10s.txt` in pieces (head -30, then `grep -A 16 BUCKETS`). Expect to refine: the shift (0 or 1) of the
+  op-id ranges, the forward group (`--nexec`), and the RULES regexes after reading the top (path, op) rows.
+- By-eye line of the 01:10 PST update: posted at 01:20 PST (note `ROWS flash lofi by eye`): colour video NO, 8x
+  difference video YES faint (sign text, leaves stronger; outlines on banner, price tag, poster, shelf edges, hose
+  reel in a 30-frame average); shimmer at playback speed not judged (stills).
+- Jobs used: 2 of 7 (014 lofi1, 022 prof1); prof3 will be the 3rd. Job B (`prof2`, pr2 243 warm cache) only if
+  job A's CSV has no complete replay of the forward; job D (`prof4`, pr4 362 warm cache) the same for C.
+
+NEXT (the wake, standard tier): 1) `cat tt-project/t1491/prof1.done tt-project/t1491/prof3.done`; tail of
+`state/runs/5526/seq3.log`; tp-commit the changed chain files (`prof1.*`, `prof3.*`). A failed job: quote the first
+error line and the last 20 lines of `out/<label>/run.last.log`. 2) run split1491.py on pr1 (and pr3 with
+`--out rows/split-15s`; the unprofiled 15 s forward: task 1474's rows, else marked an estimate), refine the rules,
+tp-commit. 3) table: buckets + device gaps + host outside the trace = profiled forward (wall s per forward from the
+marks); profiler overhead = profiled - unprofiled (2.23 s at 10 s, job 014) as its own bucket. 4)
+`fasth3-reconcile bucket` beside: this task's LoFi saving 345 ms a forward (SDPA matmuls), tasks 702/847 (10Eros
+step table), 721 (ff1/to_qkv LoFi), 791 (to_out), 648 (AdaLN), 1474 (floor 2.40 -> 2.23 s). 5) notes
+`ROWS flash forward split` (10 s, 15 s), `ttp obligation progress o569`. 6) cut list + result.json `message`
+(gap: dense 15.10 s vs his dense 15.22 matched; vs his sparse 12.87; vs 8.0 s), cells, cells_unrunnable
+(lofi-other-cells, qkv-ff-arms: stop condition), `ttp obligation receipt o569`, `tp-commit --check`.
