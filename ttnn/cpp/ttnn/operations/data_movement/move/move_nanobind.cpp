@@ -27,7 +27,7 @@ void bind_move(nb::module_& mod) {
                 input_tensor (ttnn.Tensor): the tensor to move, on device. It is deallocated by the call and must not be used afterwards, unless another tensor, such as a view from ``ttnn.view``, shares its device buffer: an interleaved `input_tensor` is then returned unmoved, and a sharded one raises.
 
             Keyword Args:
-                memory_config (ttnn.MemoryConfig, optional): Memory configuration of the output. Defaults to `None`, which uses the input tensor's memory configuration. For an interleaved input it must be interleaved, and for a sharded input `None` or the input's memory configuration.
+                memory_config (ttnn.MemoryConfig, optional): Memory configuration of the output. Defaults to `None`, which uses the input tensor's memory configuration. It is documented for an interleaved input with an interleaved output, and for a sharded input with `None` or the input's memory configuration.
 
             Returns:
                 ttnn.Tensor: the output tensor, with the shape, dtype, layout and values of the input.

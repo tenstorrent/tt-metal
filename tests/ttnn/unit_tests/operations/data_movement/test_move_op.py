@@ -193,9 +193,13 @@ def test_move_docstring_l1_page_rule(buffer_type, pages_free, device, expect_err
     # and right below the top of L1 for a DRAM move.
     lowest_top = row.buffer_address() if buffer_type == ttnn.BufferType.L1 else l1_top
 
+    def tiles_per_bank(tiles_per_core):
+        """The tiles each L1 bank holds of an interleaved tensor with ``tiles_per_core`` tiles per compute core."""
+        return math.ceil(tiles_per_core * num_cores / l1_view.num_banks)
+
     def free_l1(tiles_per_core):
         """The L1 left below a lowest L1 buffer of ``tiles_per_core`` tiles on every core of the compute grid."""
-        return lowest_top - math.ceil(tiles_per_core * num_cores / l1_view.num_banks) * _TILE_BYTES - base
+        return lowest_top - tiles_per_bank(tiles_per_core) * _TILE_BYTES - base
 
     largest = max(k for k in range(1, l1_view.total_bytes_per_bank // _TILE_BYTES + 1) if free_l1(k) >= _TILE_BYTES)
     tiles_per_core = largest if pages_free == 1 else largest + 1
@@ -210,7 +214,9 @@ def test_move_docstring_l1_page_rule(buffer_type, pages_free, device, expect_err
             device=device,
             memory_config=ttnn.L1_MEMORY_CONFIG,
         )
-        x = torch.randn((num_cores, 32, 32), dtype=torch.bfloat16)
+        # Two tiles per core: one core's share doesn't fit in the free L1, so the move can't stage through L1 and
+        # has to copy bank by bank, which needs only the one free page.
+        x = torch.randn((num_cores, 32, 64), dtype=torch.bfloat16)
     input_tensor = ttnn.from_torch(
         x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
     )
@@ -232,7 +238,7 @@ def test_move_docstring_l1_page_rule(buffer_type, pages_free, device, expect_err
     if buffer_type == ttnn.BufferType.DRAM:
         assert output.buffer_address() < input_address
     else:
-        assert input_address < output.buffer_address() < input_address + tiles_per_core * _TILE_BYTES
+        assert input_address < output.buffer_address() < input_address + tiles_per_bank(tiles_per_core) * _TILE_BYTES
     assert_exact(x, ttnn.to_torch(output))
     if filler is not None:
         ttnn.deallocate(filler)
