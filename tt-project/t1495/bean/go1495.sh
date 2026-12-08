@@ -47,8 +47,13 @@ for x in $PREF $ALLOWED; do
 done
 BOXES=${BOXES# }; [ -n "$BOXES" ] || BOXES=$PREF
 # the cores and threads of the render on a box: on yyz2-d26u02 cores 4, 5 and 36-41 are our push checks'
-cores_of() { case "$1" in yyz2-d26u02) echo "6-31 26" ;; *) echo "4-31 28" ;; esac; }
-TAKE_S=${TAKE_S:-9000}; LEAVE_S=${LEAVE_S:-5400}
+# on yyz2-d35u08 cores 0-7 and every sibling thread stay free for the device jobs task 1517 sends through tt-buddy's
+# broker (coordinator's update of 10:35 PST 12-08)
+cores_of() { case "$1" in yyz2-d26u02) echo "6-31 26" ;; yyz2-d35u08) echo "8-31 24" ;; *) echo "4-31 28" ;; esac; }
+# a box whose Quad row has an until time: taken with TAKE_S or more ahead; no new forward once it is under LEAVE_S
+# ahead (a first-part forward of about 80 min then ends before the stop); the driver is stopped at once HARD_S before
+# it, its saved forwards kept (same update: the render is gone before Quad's work starts)
+TAKE_S=${TAKE_S:-14400}; LEAVE_S=${LEAVE_S:-6600}; HARD_S=${HARD_S:-1500}
 mkdir -p "$D"
 pst() { TZ=America/Los_Angeles date +'%m-%d %H:%M PST'; }
 say() { echo "[go1495$a $(TZ=America/Los_Angeles date +'%m-%d %H:%M:%S PST')] $*" | tee -a "$D/go.log"; }
@@ -72,6 +77,12 @@ until_epoch() {  # "04:05 PST 12-08" -> epoch; 0 when open, empty or not readabl
   local s; s=$(echo "$1" | sed -n 's/^ *\([0-9][0-9]*:[0-9][0-9]\) P[SD]T \([0-9][0-9]\)-\([0-9][0-9]\) *$/\2-\3 \1/p')
   [ -n "$s" ] || { echo 0; return; }
   TZ=America/Los_Angeles date -d "$(TZ=America/Los_Angeles date +%Y)-$s" +%s 2> /dev/null || echo 0
+}
+until_of() {  # $1 box, $2 the until cell of Quad's row: the earlier of it and of our own file until-<box> in the data
+  # folder (one line in the cell's format, an end time the coordinator set for the box; ignored once 3 h past)
+  local u o; u=$(until_epoch "$2"); o=$(until_epoch "$(head -n 1 "$DA/until-$1" 2> /dev/null)")
+  [ "$o" = 0 ] || [ $(($(date +%s) - o)) -gt 10800 ] || { [ "$u" != 0 ] && [ "$u" -le "$o" ] || u=$o; }
+  echo "$u"
 }
 buddy() {  # tt-buddy's line for a box, read as fasth3-checks-spill-pre reads the file (rows by box key, 30 min fresh)
   /usr/bin/python3 -I - "$BUDDY" "$1" 2> /dev/null << 'PYEOF' || echo "file not read"
@@ -118,8 +129,8 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be); RO
   case "$st" in free*) ;; *) rm -f "$D/free-$b"; echo "Quad's row is not free ($(echo "$st" | cut -c1-60))"; return ;; esac
   case "$ot" in *"did not answer ssh"*) rm -f "$D/free-$b"; echo "Quad's row was made without the box answering ssh"; return ;; esac
   case "$ot" in yes*) ;; *) rm -f "$D/free-$b"; echo "Quad's row does not read others_device_ok yes ($(echo "$ot" | cut -c1-60))"; return ;; esac
-  u=$(until_epoch "$un")
-  [ "$u" = 0 ] || [ $((u - $(date +%s))) -ge "$TAKE_S" ] || { rm -f "$D/free-$b"; echo "Quad's row gives the box only until $un"; return; }
+  u=$(until_of $b "$un")
+  [ "$u" = 0 ] || [ $((u - $(date +%s))) -ge "$TAKE_S" ] || { rm -f "$D/free-$b"; echo "Quad's row or our file until-$b gives the box only until $(TZ=America/Los_Angeles date -d @$u +'%H:%M PST %m-%d')"; return; }
   # two free reads at least 3 minutes apart, from two writes of Quad's row (coordinator's order of 05:50 PST 12-08: the
   # free row of 05:35 PST was a 2-minute gap between two of Quad's steps, and our set-up then ran beside its check)
   f1=$(head -n 1 "$D/free-$b" 2> /dev/null); now=$(date +%s)
@@ -235,17 +246,21 @@ say "box $b, job ${JOB:-none yet}, this launch: $mode"
 if [ $mode = start ]; then
   read -r CP TH <<< "$(cores_of $b)"; KEPT="CPUs 0-3 and 32-35 and the weka cores stay free"
   [ $b != yyz2-d26u02 ] || KEPT="$KEPT, cores 4, 5 and 36-41 stay with FastH3's push checks"
+  [ $b != yyz2-d35u08 ] || KEPT="$KEPT, cores 4-7 and every sibling thread (32-63) stay free for the device jobs FastH3 task 1517 sends through tt-buddy's broker"
+  SPAN="for about 25 hours, 32 at most"; EXP=3d; [ $b != yyz2-d35u08 ] || EXP=2026-12-10
+  u=$(until_of $b "$(quad_row $b | cut -d'|' -f2)")
+  [ "$u" = 0 ] || SPAN="only until $(TZ=America/Los_Angeles date -d @$((u - HARD_S)) +'%H:%M PST %m-%d') at the latest, $((HARD_S / 60)) minutes before the time the box is free until: then the driver is stopped with its forwards saved, and the rest of its about 25 hours runs on another free host or later"
   n=$(grep -c '^try=' "$ST" 2> /dev/null); n=${n:-0}
   JOB=bean1495$a; [ "$n" = 0 ] || JOB=bean1495${a}r$n
   verb="starts one CPU-only reference render"; [ $resume = 1 ] && verb="starts its CPU-only reference render again, from its saved forwards,"
-  "$TTP" note --to Quad "FastH3 task 1495 (arm $ARM) $verb on $b now; your row for the box read free with others_device_ok yes on two reads 3 minutes apart, and tt-buddy's row read it free. It uses $TH threads on cores $CP at nice 19 and idle I/O ($KEPT), about 90 to 250 GB of RAM (the last third of the run is not measured yet), for about 25 hours, 32 at most; files only under $T (under 100 GB); no chip access, no reset, no sudo. A watcher reads your row for $b every 2 minutes: once the row no longer reads free the render is stopped at once (the driver gets TERM, within about 3 minutes of your row's write); when its until time is under $((LEAVE_S / 60)) minutes ahead, or its others_device_ok is no longer yes, it leaves once the forward it is in is saved (about 75 minutes each in the first 10 hours, an estimated 4 to 5 hours for each of the last three). We tell you when it has gone. [Authored by AI]" > "$D/quad-$JOB.txt" 2>&1
+  "$TTP" note --to Quad "FastH3 task 1495 (arm $ARM) $verb on $b now; your row for the box read free with others_device_ok yes on two reads 3 minutes apart, and tt-buddy's row read it free. It uses $TH threads on cores $CP at nice 19 and idle I/O ($KEPT), about 90 to 250 GB of RAM (the last third of the run is not measured yet), $SPAN; files only under $T (under 100 GB); no chip access, no reset, no sudo. A watcher reads your row for $b every 2 minutes: once the row no longer reads free the render is stopped at once (the driver gets TERM, within about 3 minutes of your row's write); when its until time is under $((LEAVE_S / 60)) minutes ahead, or its others_device_ok is no longer yes, it leaves once the forward it is in is saved (about 75 minutes each in the first 10 hours, an estimated 4 to 5 hours for each of the last three). We tell you when it has gone. [Authored by AI]" > "$D/quad-$JOB.txt" 2>&1
   rc=$?; put "quad.$JOB" $rc; say "note to Quad: rc $rc"
   [ $rc = 0 ] || fail 5 "the note to Quad was not sent (rc $rc: $(tail -n 1 "$D/quad-$JOB.txt" | cut -c1-200)): nothing staged or started on $b"
   # tt-buddy's note 828041bdcd4a2c7f: CPU-only work is not registered with a broker, so tt-buddy is told before the start
-  "$TTP" note --to tt-buddy "FastH3 task 1495 (arm $ARM) $verb on $b now. CPU only, not registered with a broker: $TH threads on cores $CP at nice 19 and idle I/O ($KEPT), files only under $T, no chip access, no reset, no sudo; about 25 hours, 32 at most. The machine change ledger has it and Quad is told. A watcher reads Quad's row for $b every 2 minutes and stops the render at once when the row no longer reads free. [Authored by AI]" > "$D/buddy-note-$JOB.txt" 2>&1
+  "$TTP" note --to tt-buddy "FastH3 task 1495 (arm $ARM) $verb on $b now. CPU only, not registered with a broker: $TH threads on cores $CP at nice 19 and idle I/O ($KEPT), files only under $T, no chip access, no reset, no sudo, nothing of the broker touched; $SPAN. The machine change ledger has it and Quad is told. A watcher reads Quad's row for $b every 2 minutes and stops the render at once when the row no longer reads free. [Authored by AI]" > "$D/buddy-note-$JOB.txt" 2>&1
   say "note to tt-buddy: rc $?"
   if ! has "change.$b"; then
-    "$TTP" machines change add $b "task 1495: one CPU-only float32 reference render of the card's two-pass workflow on the authors' ComfyUI code (arm $ARM, seed 43, 243 frames, 1344x768) under $T, $TH threads on cores $CP at nice 19; removed by tt-project/t1495/bean/clean1495.sh when its files are on blx04" --undo "ssh $b rm -rf $T" --expires 3d > "$D/change-$b.txt" 2>&1; rc=$?
+    "$TTP" machines change add $b "task 1495: one CPU-only float32 reference render of the card's two-pass workflow on the authors' ComfyUI code (arm $ARM, seed 43, 243 frames, 1344x768) under $T, $TH threads on cores $CP at nice 19; removed by tt-project/t1495/bean/clean1495.sh when its files are on blx04" --undo "ssh $b rm -rf $T" --expires $EXP > "$D/change-$b.txt" 2>&1; rc=$?
     say "machine change: rc $rc: $(tail -n 2 "$D/change-$b.txt" | cut -c1-200 | tr '\n' ' ')"
     [ $rc = 0 ] || fail 5 "no change record for $b (rc $rc): not staging"
     put "change.$b" "$(tr '\n' ' ' < "$D/change-$b.txt" | cut -c1-120)"
@@ -291,7 +306,11 @@ guard() {
       case "$st" in
         free*)
           case "$ot" in
-            yes*) u=$(until_epoch "$un"); [ "$u" = 0 ] || [ $((u - $(date +%s))) -ge "$LEAVE_S" ] || why="Quad's row gives $b only until $un" ;;
+            yes*)
+              u=$(until_of $b "$un"); [ "$u" = 0 ] || un=$(TZ=America/Los_Angeles date -d @$u +'%H:%M PST %m-%d')
+              if [ "$u" != 0 ] && [ $((u - $(date +%s))) -lt "$HARD_S" ]; then
+                why="$b is free only until $un, under $((HARD_S / 60)) minutes ahead"; hard=1
+              elif [ "$u" != 0 ] && [ $((u - $(date +%s))) -lt "$LEAVE_S" ]; then why="$b is free only until $un"; fi ;;
             *) why="Quad's row for $b no longer reads others_device_ok yes: $(echo "$ot" | cut -c1-60)" ;;
           esac ;;
         *) why="Quad's row for $b reads: $(echo "$st" | cut -c1-80)"; hard=1 ;;
