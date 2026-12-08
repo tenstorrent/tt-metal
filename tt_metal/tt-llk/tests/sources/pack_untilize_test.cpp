@@ -19,10 +19,16 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+#ifndef PACK_UNTILIZE_ROW_DATUMS
+#define PACK_UNTILIZE_ROW_DATUMS 32
+#endif
 #ifndef PACK_UNTILIZE_SRC_DATUM_SIZE
 #define PACK_UNTILIZE_SRC_DATUM_SIZE 0
 #define PACK_UNTILIZE_DST_DATUM_SIZE 0
 #endif
+
+constexpr bool NARROW_ROW              = PACK_UNTILIZE_ROW_DATUMS < 32;
+constexpr std::uint32_t ROW_NUM_DATUMS = PACK_UNTILIZE_ROW_DATUMS;
 
 static_assert(PACK_UNTILIZE_IS_PERF || PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "Functional pack_untilize only supports L1_TO_L1");
 
@@ -265,9 +271,15 @@ template <typename T>
 std::uint32_t functional_pack_address(const T& params, std::uint32_t rt, std::uint32_t block_num, std::uint32_t num_faces, std::uint32_t output_format)
 {
     const std::uint32_t num_datums_in_tile = FACE_R_DIM * FACE_C_DIM * num_faces;
-    const std::uint32_t row_stride_16B     = (FULL_CT_DIM * num_datums_in_tile * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
-    const std::uint32_t block_stride_16B =
+    std::uint32_t row_stride_16B           = (FULL_CT_DIM * num_datums_in_tile * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
+    std::uint32_t block_stride_16B =
         (BLOCK_CT_DIM * ((num_faces > 2) ? num_faces / 2 : num_faces) * FACE_C_DIM * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
+    if constexpr (NARROW_ROW)
+    {
+        const std::uint32_t rows_per_tile = FACE_R_DIM * ((num_faces > 2) ? 2 : 1);
+        row_stride_16B   = (FULL_CT_DIM * rows_per_tile * ROW_NUM_DATUMS * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
+        block_stride_16B = (BLOCK_CT_DIM * ROW_NUM_DATUMS * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
+    }
     return L1_ADDRESS(params.buffer_Res[0]) + rt * row_stride_16B + block_num * block_stride_16B;
 }
 
@@ -290,8 +302,8 @@ inline void untilize_block(std::uint32_t output_address, std::uint32_t output_fo
         BLOCK_CT_DIM,
         FULL_CT_DIM,
         false /* diagonal */,
-        false /* narrow_row */,
-        TILE_C_DIM,
+        NARROW_ROW,
+        ROW_NUM_DATUMS,
         TILE_DST_CT_OFFSET,
         false /* dense */,
         PACK_UNTILIZE_SRC_DATUM_SIZE,
@@ -314,8 +326,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             BLOCK_CT_DIM,
             FULL_CT_DIM,
             false /* diagonal */,
-            false /* narrow_row */,
-            TILE_C_DIM,
+            NARROW_ROW,
+            ROW_NUM_DATUMS,
             false /* dense */,
             unpack_to_dest,
             PACK_UNTILIZE_SRC_DATUM_SIZE,

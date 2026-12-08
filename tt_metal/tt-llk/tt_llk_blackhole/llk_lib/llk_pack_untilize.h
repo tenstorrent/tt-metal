@@ -209,6 +209,75 @@ inline void _llk_pack_untilize_mop_config_(
     }
 }
 
+// A packer interface reads x_end + 1 consecutive datums, so each tile row is the left face's 16 datums on interface 0, then the rest
+// from the right face on interface 1 with x_end lowered, in one L1 stream. ADDR_MOD_3 must hold no increments, x_end FACE_C_DIM - 1 on entry.
+template <std::uint32_t block_ct_dim, std::uint32_t row_num_datums>
+inline void _llk_pack_untilize_split_row_mop_config_(const std::uint32_t face_r_dim, const bool row_ends_stream, const bool l1_row_step_by_cfg)
+{
+    static_assert((row_num_datums > FACE_C_DIM) && (row_num_datums < TILE_C_DIM), "a split row is wider than a face and narrower than a tile");
+    constexpr std::uint32_t seq_len        = 4;
+    constexpr std::uint32_t seq_start      = ckernel::packer::replay_buf_offset + 2;
+    constexpr std::uint32_t right_intf     = 0b0010;
+    const std::uint32_t row_close_addr_mod = row_ends_stream ? ADDR_MOD_1 : ADDR_MOD_2;
+
+    load_replay_buf(
+        seq_start,
+        3 * seq_len,
+        [row_close_addr_mod, row_ends_stream]
+        {
+            const std::uint32_t right_addr_mod[3] = {ADDR_MOD_0, row_close_addr_mod, row_close_addr_mod};
+            const std::uint32_t right_last[3]     = {0, row_ends_stream ? 1u : 0u, 1};
+            for (std::uint32_t i = 0; i < 3; i++)
+            {
+                TTI_PACR(
+                    p_pacr::CFG_CTXT_0,
+                    p_pacr::NO_ROW_PAD_ZERO,
+                    p_pacr::DST_ACCESS_STRIDED_MODE,
+                    ADDR_MOD_3,
+                    p_pacr::ADDR_CNT_CTXT_0,
+                    0,
+                    p_pacr::SINGLE_INTF_ACTIVE,
+                    0,
+                    0,
+                    p_pacr::NO_CTXT_CTRL,
+                    0,
+                    0);
+                TTI_SETADCXX(p_setadc::PAC, row_num_datums - FACE_C_DIM - 1, 0x0);
+                TT_PACR(
+                    p_pacr::CFG_CTXT_0,
+                    p_pacr::NO_ROW_PAD_ZERO,
+                    p_pacr::DST_ACCESS_STRIDED_MODE,
+                    right_addr_mod[i],
+                    p_pacr::ADDR_CNT_CTXT_0,
+                    0,
+                    right_intf,
+                    0,
+                    0,
+                    p_pacr::NO_CTXT_CTRL,
+                    0,
+                    right_last[i]);
+                TTI_SETADCXX(p_setadc::PAC, FACE_C_DIM - 1, 0x0);
+            }
+        });
+
+    ckernel::ckernel_template tmp(face_r_dim, block_ct_dim, TT_OP_REPLAY(seq_start, seq_len, 0, 0));
+    tmp.set_last_inner_loop_instr(TT_OP_REPLAY(seq_start + seq_len, seq_len, 0, 0));
+    tmp.set_last_outer_loop_instr(TT_OP_REPLAY(seq_start + 2 * seq_len, seq_len, 0, 0));
+    if (l1_row_step_by_cfg)
+    {
+        load_replay_buf(
+            ckernel::packer::replay_buf_offset,
+            2,
+            []
+            {
+                TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG1_L1_Dest_addr_ADDR32);
+                TTI_NOP;
+            });
+        tmp.set_end_op(TT_OP_REPLAY(ckernel::packer::replay_buf_offset, 2, 0, 0));
+    }
+    tmp.program();
+}
+
 // Rows of a 32-bit read into a 16-bit output in blocks of three keep the counter form: a W step (INCADCZW) before every
 // PACR and a CFGSHIFTMASK row step. The address-mode form pays a start-up cost there that pacing does not remove.
 inline void _llk_pack_untilize_counter_form_addrmod_()
@@ -345,11 +414,13 @@ inline void _llk_pack_untilize_init_sized_(
     const bool src_32b          = src_size == 4;
     const bool unaligned_narrow = narrow_row && (output_addr_offset % 16 != 0);
     const bool row_ends_stream  = !l1_rows_contiguous || (src_32b && !dst_8bit && !src32_dst16 && !unaligned_narrow);
+    constexpr bool split_row    = narrow_row && (row_num_datums > FACE_C_DIM);
+    LLK_ASSERT(!split_row || (num_faces > 1), "a narrow row wider than a face needs the right faces");
     // The channel 1 Y stride field is 16 bits, and the packer keeps the channel 1 offset only within 256 KiB.
     const std::uint32_t rows_per_call = face_r_dim * ((num_faces > 2) ? 2 : 1);
     // 32-bit rows of three tiles are paced, and in the block form step L1 by CFGSHIFTMASK: packed back to back they
     // cost an unpacker writing Dest more L1 cycles than they save.
-    constexpr bool may_pace = (block_ct_dim == 3) || (src32_dst16 && (block_ct_dim == 4) && !l1_rows_contiguous);
+    constexpr bool may_pace = ((block_ct_dim == 3) || (src32_dst16 && (block_ct_dim == 4) && !l1_rows_contiguous)) && !split_row;
     const bool pace         = pace_32bit_rows && may_pace && src_32b && !dst_8bit;
     const bool l1_row_step_by_cfg =
         row_ends_stream &&
@@ -358,7 +429,12 @@ inline void _llk_pack_untilize_init_sized_(
 
     _llk_pack_untilize_configure_addrmod_();
 
-    if constexpr (may_pace)
+    if constexpr (split_row)
+    {
+        addr_mod_pack_t {}.set(ADDR_MOD_3);
+        _llk_pack_untilize_split_row_mop_config_<block_ct_dim, row_num_datums>(face_r_dim, row_ends_stream, l1_row_step_by_cfg);
+    }
+    else if constexpr (may_pace)
     {
         if (pace)
         {
@@ -373,7 +449,10 @@ inline void _llk_pack_untilize_init_sized_(
     {
         _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces, row_ends_stream, l1_row_step_by_cfg);
     }
-    _llk_pack_untilize_configure_pass_close_addrmod_(row_ends_stream);
+    if constexpr (!split_row)
+    {
+        _llk_pack_untilize_configure_pass_close_addrmod_(row_ends_stream);
+    }
 
     const std::uint32_t z_stride = TILE_NUM_FACES * FACE_R_DIM * FACE_C_DIM * src_size;
     cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Zstride_RMW>(z_stride);
@@ -401,7 +480,7 @@ inline void _llk_pack_untilize_init_sized_(
     // Program packer to pack out the correct number of datums per row
     if constexpr (narrow_row)
     {
-        TTI_SETADCXX(p_setadc::PAC, row_num_datums - 1, 0x0);
+        TTI_SETADCXX(p_setadc::PAC, (split_row ? FACE_C_DIM : row_num_datums) - 1, 0x0);
     }
     else
     {
@@ -480,11 +559,13 @@ inline void _llk_pack_untilize_init_(
     const bool src_32b          = datum_size_in_bytes(pack_src_format) == 4;
     const bool unaligned_narrow = narrow_row && (output_addr_offset % 16 != 0);
     const bool row_ends_stream  = !l1_rows_contiguous || (src_32b && !IS_8BIT_FORMAT(pack_dst_format) && !unaligned_narrow);
+    constexpr bool split_row    = narrow_row && (row_num_datums > FACE_C_DIM);
+    LLK_ASSERT(!split_row || (num_faces > 1), "a narrow row wider than a face needs the right faces");
     // The channel 1 Y stride field is 16 bits, and the packer keeps the channel 1 offset only within 256 KiB.
     const std::uint32_t rows_per_call = face_r_dim * ((num_faces > 2) ? 2 : 1);
     // 32-bit rows of three tiles are paced, and in the block form step L1 by CFGSHIFTMASK: packed back to back they
     // cost an unpacker writing Dest more L1 cycles than they save.
-    const bool pace = src_32b && (block_ct_dim == 3) && !IS_8BIT_FORMAT(pack_dst_format);
+    const bool pace = src_32b && (block_ct_dim == 3) && !split_row && !IS_8BIT_FORMAT(pack_dst_format);
     const bool l1_row_step_by_cfg =
         row_ends_stream &&
         ((pace && !l1_rows_contiguous) || (output_addr_offset > (PCK0_ADDR_CTRL_XY_REG_1_Ystride_MASK >> PCK0_ADDR_CTRL_XY_REG_1_Ystride_SHAMT)) ||
@@ -492,7 +573,12 @@ inline void _llk_pack_untilize_init_(
 
     _llk_pack_untilize_configure_addrmod_();
 
-    if constexpr (block_ct_dim == 3)
+    if constexpr (split_row)
+    {
+        addr_mod_pack_t {}.set(ADDR_MOD_3);
+        _llk_pack_untilize_split_row_mop_config_<block_ct_dim, row_num_datums>(face_r_dim, row_ends_stream, l1_row_step_by_cfg);
+    }
+    else if constexpr (block_ct_dim == 3)
     {
         if (pace)
         {
@@ -507,7 +593,10 @@ inline void _llk_pack_untilize_init_(
     {
         _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces, row_ends_stream, l1_row_step_by_cfg);
     }
-    _llk_pack_untilize_configure_pass_close_addrmod_(row_ends_stream);
+    if constexpr (!split_row)
+    {
+        _llk_pack_untilize_configure_pass_close_addrmod_(row_ends_stream);
+    }
 
     const std::uint32_t z_stride = TILE_NUM_FACES * FACE_R_DIM * FACE_C_DIM * datum_size_in_bytes(pack_src_format);
     cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Zstride_RMW>(z_stride);
@@ -535,7 +624,7 @@ inline void _llk_pack_untilize_init_(
     // Program packer to pack out the correct number of datums per row
     if constexpr (narrow_row)
     {
-        TTI_SETADCXX(p_setadc::PAC, row_num_datums - 1, 0x0);
+        TTI_SETADCXX(p_setadc::PAC, (split_row ? FACE_C_DIM : row_num_datums) - 1, 0x0);
     }
     else
     {
@@ -605,6 +694,12 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
     const std::uint32_t num_faces_per_rdim_tile = (num_faces > 2) ? 2 : 1;
 
     const std::uint32_t tile_dst_offset = tile_dst_ct_offset + tile_dst_rt_offset;
+    if constexpr (narrow_row)
+    {
+        // A split narrow row keeps ADDR_MOD_3 for its left half, so its passes do not end at zero counters.
+        TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101);
+        TTI_SETADCXY(p_setadc::PAC, 0, 0, 0, 0, 0b1011);
+    }
     // The init and every call leave W at zero.
     if (tile_dst_offset != 0)
     {
@@ -619,6 +714,10 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
         ckernel::ckernel_template::run();
     }
 
+    if constexpr (narrow_row)
+    {
+        TTI_SETADCXY(p_setadc::PAC, 0, 0, 0, 0, 0b1010);
+    }
     if (tile_dst_offset != 0)
     {
         TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0010);
