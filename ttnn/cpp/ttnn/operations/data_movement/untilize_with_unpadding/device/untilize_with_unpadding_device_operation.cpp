@@ -275,11 +275,14 @@ void UntilizeWithUnpaddingDeviceOperation::validate_on_program_cache_miss(
                         "Output memory config layout must be INTERLEAVED but got {}",
                         operation_attributes.output_mem_config.memory_layout());
                     // The height-sharded -> interleaved writer walks each core's absolute rows and
-                    // maps every row to its (matrix, row-in-matrix), so it handles any batch and any
-                    // alignment of matrices to core boundaries (whole matrices per core, a single
-                    // matrix split across cores, or a batch whose matrices straddle cores). It only
-                    // requires that each shard span the full padded matrix width, which height
-                    // sharding always satisfies.
+                    // maps every input matrix m linearly to output page m * matrix_h_logical + rr
+                    // (writer_unary_unpad_sharded_to_interleaved.cpp). Provided the leading batch
+                    // dims are unchanged (enforced by validate_leading_dims_unchanged() below), it
+                    // handles any batch size and any alignment of matrices to core boundaries (whole
+                    // matrices per core, a single matrix split across cores, or a batch whose
+                    // matrices straddle cores); cropping a leading dim would misroute rows or write
+                    // past the output buffer. It also requires each shard to span the full padded
+                    // matrix width, which height sharding always satisfies.
                     TT_FATAL(
                         input_tensor_a.shard_spec().value().shape[1] == input_tensor_a.padded_shape()[-1],
                         "Height-sharded untilize to interleaved output requires the shard width ({}) to equal the "
@@ -287,6 +290,9 @@ void UntilizeWithUnpaddingDeviceOperation::validate_on_program_cache_miss(
                         input_tensor_a.shard_spec().value().shape[1],
                         input_tensor_a.padded_shape()[-1]);
                 }
+                // Both HEIGHT_SHARDED -> INTERLEAVED (linear m * H_logical + rr indexing) and
+                // HEIGHT_SHARDED -> HEIGHT_SHARDED (in-place per-core batch packing) assume
+                // leading dimensions are unchanged.
                 validate_leading_dims_unchanged(
                     input_tensor_a, compute_output_specs(operation_attributes, input).padded_shape());
             } else if (input_tensor_a.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED) {
