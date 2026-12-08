@@ -181,3 +181,13 @@ post-job health gate healthy. 101 sweeps, 39 inside the 18 measured forwards (1,
 ### Exact next step (if this run dies here)
 ROWS note, reply to Quad with the finding, `ttp obligation receipt o569`, `rm -rf /home/smarton/fasth3/data/t1500`,
 `ttp machines change close 8158`, `tp-commit --check`, result.json (message = the proposal). No second job.
+
+## 04:40 PST 12-08: hand-off state (run 5580)
+- tt-buddy answered (note 525789114f194de7): no reading of the limit under load, sets no limit, a change is the user's
+  decision. Neither owner names the limit; job 075 does (TDP arbiter, 160 W).
+- Sent: ROWS blx04 clock limit (3 parts); per-chip result to tt-buddy (8d1a61048c9d72f3) and Quad (ba1ff68843fd583a).
+- Receipt on o569 filed. Data folder /home/smarton/fasth3/data/t1500 removed; ledger #8158 closed.
+- This job's clip split (seed 42): picture encode 0.19 + denoise 13.49 (6 x 2.225 = 13.35 + 0.14 set-up before the
+  first forward) + audio 0.06 + decode 1.28 + text encode and gaps 0.09 = 15.11 s.
+- Left: nothing for this task. A second job or clock read needs the coordinator's word; a change to the box is the
+  owners' and the user's.
