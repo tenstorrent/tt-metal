@@ -1267,9 +1267,13 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     //                      Runtime arguments & Dual-NOC balancing
     ////////////////////////////////////////////////////////////////////////////
     const auto grid_size = device->compute_with_storage_grid_size();
-    const bool dram_io = (a.buffer()->buffer_type() == BufferType::DRAM) ||
-                         (output.buffer()->buffer_type() == BufferType::DRAM);
-    const bool enable_dual_noc = !affine_mcast && !input_is_row_major && dram_io &&
+    const std::uint64_t dram_io_bytes =
+        (a.buffer()->buffer_type() == BufferType::DRAM ? a.buffer()->size() : 0ULL) +
+        (output.buffer()->buffer_type() == BufferType::DRAM ? output.buffer()->size() : 0ULL) +
+        ((b.has_value() && b->buffer()->buffer_type() == BufferType::DRAM) ? b->buffer()->size() : 0ULL);
+    // Require >= 6 MiB of DRAM traffic so the extra work-unit dispatch (~1-1.5 us) never hurts small BF16/BFP8 ops.
+    constexpr std::uint64_t kDualNocMinDramBytes = 6ULL * 1024 * 1024;
+    const bool enable_dual_noc = !affine_mcast && !input_is_row_major && (dram_io_bytes >= kDualNocMinDramBytes) &&
                                  (device->arch() != tt::ARCH::QUASAR) && (grid_size.x >= 4) && (num_cores >= 4);
     const auto use_alt_noc = [&](CoreCoord core) -> bool { return core.x >= (3 * grid_size.x) / 4; };
 
