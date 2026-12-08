@@ -66,6 +66,9 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     # A stage that starts on a "shared" indexer layer takes the top-k indices from the stage before it
     # (the default 9-layer stages start on shared layers 18, 45 and 54).
     passes_indexer_indices = True
+    # Its runtime's packed forward carries the KV-sharing record across a boundary (layers 39, 43, ..., 71 attend to
+    # layer 35's KV); that serves F > 1 once the adapter declares supports_packed_forward.
+    supports_packed_forward_kv_record = True
     # Sparse (DSA) MLA always TP-dedups its KVPE and index caches.
     supports_tp_shard_kv = True
     tp_shard_kv_default = True
