@@ -92,7 +92,11 @@ def _union_flags():
     for _, fl, _ in SETS:
         for f in fl:
             name, _, val = f.partition("=")
-            hi[name] = max(hi.get(name, 0), int(val or "1"))
+            val = val or "1"
+            if not val.isdigit():  # a named value (DSV41_SPARSE_FID=HiFi3): no persistent outputs depend on it
+                hi[name] = val
+            elif not isinstance(hi.get(name), str):
+                hi[name] = max(hi.get(name, 0), int(val))
     return [f"{k}={v}" for k, v in hi.items()]
 
 

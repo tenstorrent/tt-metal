@@ -68,7 +68,7 @@ class _PagedMixin:
     def _ckc_sp_call(self):
         """DSV41_SPARSE_FID=<HiFi4|HiFi2|LoFi> (call-time arm): fidelity of sparse_sdpa; default = the build-time config (HiFi4 / fp32 accumulation)."""
         f = os.environ.get("DSV41_SPARSE_FID")
-        if not f:
+        if not f or f == "0":  # (0: an A/B harness's off arm)
             return self.ckc_sp
         cache = self.__dict__.setdefault("_ckc_sp_alt", {})
         if f not in cache:
