@@ -814,7 +814,7 @@ def _ix_fidelity():
 
 def _ix_program_config():
     """GLM53_PF_IX_CFG = "q_chunk,k_chunk" (elements) -> IndexerScoreProgramConfig; unset = the op's default
-    (32, 32). Lever (c) of indexer_scaling.md: the work unit only -- exact by construction
+    (32, 256). Lever (c) of indexer_scaling.md: the work unit only -- exact by construction
     """
     v = os.environ.get("GLM53_PF_IX_CFG", "")
     if not v.strip():
@@ -1490,8 +1490,8 @@ class DsaIndexer:
         # relu(q.k / sqrt(128)) * w * 32^-0.5 == relu(q.k) * (w * 32^-0.5 * 128^-0.5)
         self.w_scale = INDEX_HEADS**-0.5 * INDEX_DIM**-0.5
         self.ckc = _ckc_fp32(mesh)
-        # indexer levers (doc/ttnn/14-production-tp8-megakernel/dsa/indexer_scaling.md): GLM53_PF_IX_FID (default HiFi4 =
-        # today) and GLM53_PF_IX_CFG = "q_chunk,k_chunk" (default = the op's 32, 32 = today)
+        # indexer levers (doc/ttnn/14-production-tp8-megakernel/dsa/indexer_scaling.md): GLM53_PF_IX_FID (default HiFi4)
+        # and GLM53_PF_IX_CFG = "q_chunk,k_chunk" (default = the op's 32, 256)
         self.ckc_score = ttnn.init_device_compute_kernel_config(mesh.arch(), math_fidelity=_ix_fidelity(),
                                                                 math_approx_mode=False, fp32_dest_acc_en=False)  # fmt: skip
         self.score_cfg = _ix_program_config()

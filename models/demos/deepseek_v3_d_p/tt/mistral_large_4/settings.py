@@ -25,7 +25,7 @@ TABLE = {
         "HiFi4", ("HiFi4", "HiFi2", "LoFi"), "ring_indexer_score_dsa math fidelity (its DEST is bf16)"
     ),
     "INDEXER_K_CHUNK": Setting(
-        32, (32, 64, 128, 256), "score op k_chunk_size; 32 takes the path that honours the math fidelity"
+        32, (32, 64, 128, 256), "score op k_chunk_size"
     ),
     "NUM_LINKS": Setting(2, (2, 1), "fabric links used by every collective, dispatch and combine"),
     "INDEXER_TOPOLOGY": Setting("Ring", ("Linear", "Ring"), "topology of the indexer's gathers"),

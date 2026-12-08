@@ -1630,9 +1630,9 @@ def test_indexer_score_msa_indexed_cache_block_pool(device):
 )
 @pytest.mark.parametrize("num_groups", [1, 4], ids=["g1", "g4"])
 def test_indexer_score_block_pool_large_blocks_per_unit(device, num_groups, block_size, k_chunk_size):
-    """blocks_per_unit > 8 routes the in-kernel pool to the library reduce (compute_kernel_lib::reduce)
-    instead of the batched custom reduce (the <=8 fast path). Exact-vs-unpooled pins the reduce bit-for-bit,
-    free of bf16 matmul noise, confirming the fallback lands each block max in col 0 as the writer expects."""
+    """blocks_per_unit > 8 runs the in-kernel pool's custom reduce in repeated batches. Exact-vs-unpooled pins
+    the reduce bit-for-bit, free of bf16 matmul noise, confirming each block max lands in col 0 as the writer
+    expects."""
     heads, dim, sq, t = 4, GLX_DIM, 128, 2048
     chunk_start = 512
     q, k, _ = make_inputs(heads, dim, sq, t)

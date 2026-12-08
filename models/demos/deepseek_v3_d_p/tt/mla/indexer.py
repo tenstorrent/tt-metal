@@ -1137,9 +1137,8 @@ class TtIndexerBase:
         k_chunk = get_indexer_key_chunk(a.index_n_heads)
         # k_chunk_size feeds the HASHED program config, so it must not vary per chunk (a per-chunk value
         # would compile a new program per chunk and defeat trace reuse). min(k_chunk, glob) is chunk-invariant
-        # for a fixed config -- glob = seq_len*sp is the same on every chunk -- and keeps short-chunk configs
-        # (e.g. 256-token GLM unit tests, where the op rejects k_chunk_size > T) working. The valid extent
-        # travels in the hash-excluded kv_len.
+        # for a fixed config -- glob = seq_len*sp is the same on every chunk. The valid extent travels in the
+        # hash-excluded kv_len.
         cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=qc, k_chunk_size=min(k_chunk, glob))
         # TP×SP-sharded queries: each chip scores its S/(sp*tp) rows while the fused ring gathers the
         # remote block-cyclic K slabs into a shared persistent full-T buffer, overlapping gather and compute.

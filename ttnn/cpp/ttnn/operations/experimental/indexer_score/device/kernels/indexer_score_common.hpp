@@ -9,6 +9,7 @@
 
 #include <cstdint>
 
+#include "indexer_schedule.hpp"
 #include "indexer_score_cb.hpp"          // shared host/device CB-index argument layout (CbArg)
 #include "indexer_score_work_split.hpp"  // shared host/device causal work-split formula
 
@@ -25,12 +26,7 @@ constexpr uint32_t k_tiles_per_unit = get_compile_time_arg_val(5);  // k tiles p
 constexpr uint32_t num_out_groups = get_compile_time_arg_val(6);    // output groups; score [B, num_out_groups, Sq, T]
 constexpr uint32_t block_tiles = get_compile_time_arg_val(7);       // block-max-pool width in k-tiles; 0 = no pooling
 constexpr uint32_t key_compression_ratio = get_compile_time_arg_val(8);  // query tokens represented by one K row
-// The fused ring factory's block maxima output: each k-tile of the unpooled score rows is also row-max reduced, one
-// maximum per 32-key block, for valid lengths from the BlockMaxFrom runtime arg. block_max_row_bytes: the writer's
-// scratch row pitch for them (see writer_indexer_score.cpp).
-constexpr bool block_max_out = get_compile_time_arg_val(9) != 0;
-constexpr uint32_t block_max_row_bytes = get_compile_time_arg_val(10);
-constexpr uint32_t num_dim_args = 11;
+constexpr uint32_t num_dim_args = 9;
 
 // Heads summed per output plane. num_out_groups==1 sums all heads into one plane; >1 partitions into
 // num_out_groups groups of reduce_heads each, summed within a group (per-group planes).
@@ -65,6 +61,35 @@ constexpr uint32_t num_mask_tiles = key_compression_ratio + 1;
 constexpr bool apply_relu = get_named_compile_time_arg_val("apply_relu") != 0;
 // k columns per matmul DEST pass (host: largest divisor of KC <= 8, the half-sync bf16 DEST capacity).
 constexpr uint32_t k_cols_per_pass = get_named_compile_time_arg_val("k_cols_per_pass");
+
+// The fused ring factory's block maxima output: each k-tile of the unpooled score rows is also row-max reduced, one
+// maximum per 32-key block, for valid lengths from the BlockMaxFrom runtime arg. block_max_row_bytes: the writer's
+// scratch row pitch for them (see writer_indexer_score.cpp).
+constexpr bool block_max_out = get_named_compile_time_arg_val("block_max_out") != 0;
+constexpr uint32_t block_max_row_bytes = get_named_compile_time_arg_val("block_max_row_bytes");
+
+// Fused ring: K starts follow the ring's arrival order (runtime args) instead of the contiguous band split.
+constexpr bool fused_ring_enabled = get_named_compile_time_arg_val("fused_ring") != 0;
+
+// Banded schedule: each core owns a (group-phase x band) rectangle. Its groups stream in group_phases phases
+// (group = row_group + phase * group_stride); each phase walks band_count k-bands, one QC x KC unit each.
+constexpr uint32_t schedule_blocks = get_named_compile_time_arg_val("schedule_blocks");
+constexpr uint32_t schedule_cols = get_named_compile_time_arg_val("schedule_cols");
+constexpr uint32_t group_phases = get_named_compile_time_arg_val("schedule_groups");
+constexpr uint32_t group_stride = get_named_compile_time_arg_val("schedule_group_rows");
+
+/** This core's schedule, from its identity (runtime arg 0). */
+inline indexer_schedule::CoreSchedule core_schedule() {
+    return indexer_schedule::for_core<fused_ring_enabled>(
+        get_arg_val<uint32_t>(0),
+        group_stride,
+        {get_named_compile_time_arg_val("schedule_ring_size"),
+         get_named_compile_time_arg_val("schedule_units"),
+         0,
+         0,
+         schedule_blocks,
+         schedule_cols});
+}
 
 // Derived tile counts for the per-unit circular-buffer blocks.
 constexpr uint32_t q_group_tiles = num_heads * q_tiles_per_unit * head_dim_tiles;  // [QC][Hi][Dt]
