@@ -63,3 +63,15 @@ Outputs: `/home/smarton/fasth3/data/t1525/out/<label>/` (`<clip>.mp4`, `<clip>.j
 - 11:40 EST: `seq1525.sh 1` launched detached from run 5704 (pid 1206729; its rc file is
   `tt-project/state/runs/5704/seq1525.rc`). Pilot job submitted: blx04 broker job 169 (chain `pilot1`,
   label `flashob1`). Later job ids: `<chain>.results`.
+- 11:44 EST: the coordinator cancelled queued blx04 job 169 (the pilot) for sulphur's users-first hold of blx04
+  (hold file `blx04-chat.test-hold`, set 11:43 EST, gone 12:44 EST at the latest). No failed arm, no stop check.
+- 11:49 EST (run 5718, read only): `seq1525.sh 1` is alive (pid 1206732, chain `pilot1` pid 1206750, process
+  group 1206729). The chain wrote "pilot1.1 job=169 cancelled in the queue (no try)": no `pilot1.ran`, so the
+  cancel counts against no cap and the pilot is neither failed nor skipped. It retries the submit every 60 s
+  (up to 1000 tries); `blx04-submit.sh` refuses each one through `fasth3-box-health blx04` while the hold is
+  open ("users first: sulphur holds the box"), so nothing reaches the broker before the hold lifts. Nothing
+  was restarted or submitted by this run.
+- Wait now: first `fasth3-blx04-users-first` (the hold), then `ttp detach --check .../runs/5704/seq1525.rc`
+  as before. If the sequence is gone at the wake: relaunch the same command (`How it runs` above); the
+  chain's state file adopts or skips what is done. yyz2-d35u08 takes no job until task 1486's note
+  'FIRST: wrapper on yyz2-d35u08' says the wrapper is fixed; this task stays on blx04 for every arm.
