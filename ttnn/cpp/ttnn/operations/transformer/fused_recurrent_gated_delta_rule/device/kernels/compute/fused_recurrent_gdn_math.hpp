@@ -92,9 +92,6 @@ struct TokenCbs {
 // the flow control) and `mm` (the read-pass matmul's format view, never pushed or popped): gdn_decode_cb::StateCb.
 using StateCb = gdn_decode_cb::StateCb;
 
-// The invariant the mm view rests on, checked under LLK asserts on the unpack thread before each read pass: the view's
-// read pointer equals the utd id's (both start at the CB base, and the CB holds exactly one state that is produced and
-// consumed whole, so they stay equal). A no-op in release builds.
 // Points the read pointer of a format view (a second id over a CB's allocation that is never pushed or popped) at the
 // CB's current read position, on the unpack thread, so a read through the view reads the tiles the CB's wait_front
 // made visible. Needed for a CB that holds more than one set of its data: the double-buffered token CBs, and S, which
@@ -103,6 +100,9 @@ inline void sync_cb_view(uint32_t view, uint32_t cb) {
     UNPACK((get_local_cb_interface(view).fifo_rd_ptr = get_local_cb_interface(cb).fifo_rd_ptr));
 }
 
+// The invariant the mm view rests on, checked under LLK asserts on the unpack thread before each read pass: the view's
+// read pointer equals the utd id's (both start at the CB base, and the CB holds exactly one state that is produced and
+// consumed whole, so they stay equal). A no-op in release builds.
 inline void check_state_views(StateCb s) {
     // A statement, not an expression: with asserts on, LLK_ASSERT expands to a do / while block.
     UNPACK(LLK_ASSERT(
@@ -412,8 +412,9 @@ void update_pass(
     reconfig_full_operand<SrcOrder::Reverse>(cb_kT16, cb_u16);
     // e is one scalar for the whole token, and the parked value outlives the acquire group it was loaded in, so the
     // copy of ecol32 and the load run once here rather than once per group. The loop keeps it parked: its copy, matmul
-    // and pack inits leave LREG14 and the ADDR_MOD_7 that sfpu_bcast_scalar_init programs alone. An init that programs
-    // LREG12..14 (exp_tile_init and the like) added to the loop would need the init and the load again after it.
+    // and pack inits and its reconfigs leave LREG14 alone, and ADDR_MOD_7, which the scalar's loads and stores address
+    // DEST through, keeps the zero advance the hardware startup gave it. An init that programs LREG12..14
+    // (exp_tile_init and the like) added to the loop would need the init and the load again after it.
     tile_regs_acquire();
     reconfig_full_operand_srca(cb_u16, cb_s_cur);  // 32x32 utd tiles: ecol32 and S_cur alike
     copy_init(cb_s_cur);

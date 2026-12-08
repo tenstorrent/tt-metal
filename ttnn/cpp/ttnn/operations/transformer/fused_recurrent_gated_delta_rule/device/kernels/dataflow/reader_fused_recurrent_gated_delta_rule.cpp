@@ -166,6 +166,16 @@ void kernel_main() {
     noc.write_zeros_l1_barrier();
     const uint64_t zero_src = get_noc_addr(cb_zero.get_write_ptr());
     constexpr uint32_t tok_trid = 15, fill_trid = 14;  // the state columns take ids 1..13
+    // A group's reads go out under its id through the plain read calls. Those do not hold back at the id's count of
+    // requests in flight as the id-taking calls do, and Blackhole keeps that count in 8 bits: more than
+    // NOC_MAX_TRANSACTION_ID_COUNT reads of one id in flight would wrap it, and the id's barrier could return before
+    // they land. A unit that fits a Blackhole core's L1 stays below (171 at most: the padding copies at K 1280, with
+    // the largest L1 a device can be opened with); these keep it so.
+    static_assert(4 * Kt + 2 * Vs + 2 <= NOC_MAX_TRANSACTION_ID_COUNT, "token 0's rows under one transaction id");
+    static_assert(4 * Kt + Vs + 10 <= NOC_MAX_TRANSACTION_ID_COUNT, "the padding copies under one transaction id");
+    static_assert(
+        (has_state ? Kt * ((Vs + 12) / 13) : Kt * Vs) <= NOC_MAX_TRANSACTION_ID_COUNT,
+        "the state tiles under one transaction id");
     constexpr bool fill_overlaps = in_bf16 && g_bf16 && b_bf16;
     auto fill_paddings = [&]() {
         noc_async_read_set_trid(fill_trid);

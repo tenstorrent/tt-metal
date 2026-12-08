@@ -60,11 +60,10 @@ struct FusedRecurrentGatedDeltaRuleParams {
 // "Ring" mode (initial_state_block_idx present): initial_state is the [BH*T, K, V] ring and also the state output;
 // see the Python binding for the contract.
 //
-// Outputs (fp32, TILE layout, interleaved):
-//   o     : [BH*T, 1, V], head-major. Only the first 2048 B (faces 0 and 1, rows 0-15) of each 32x32 tile page is
-//           written: row 0 holds o, rows 1-15 are exactly zero, and rows 16-31 are UNDEFINED.
-//           Consumers should read only logical row 0.
-//   state : per-token [BH*T, K, V] (token-major: slab t*BH + h), else final [BH, K, V]; full tiles are written.
+// What the writer writes (TILE layout, interleaved):
+//   o     : row hv % 32 of the tiles of (b, t): the HV live rows only, 64 B (fp32) or 32 B (bf16) a face row. The
+//           padding rows of a tile (HV % 32 != 0) are not written and keep what the buffer held.
+//   state : fp32, full tiles: slab (b*T + t)*HV + hv per token, t*BH + h in the ring, h for the final state.
 struct FusedRecurrentGatedDeltaRuleInputs {
     Tensor q;
     Tensor k;
