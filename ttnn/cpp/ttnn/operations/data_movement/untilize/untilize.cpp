@@ -55,9 +55,16 @@ ttnn::Tensor untilize_native(
     bool use_multicore,
     const std::optional<CoreRangeSet>& sub_core_grids,
     bool runtime_rows = false) {
+    // The sub_core_grids untilize factory takes one tile row; untilize_with_unpadding spreads any height over the grid.
+    const uint32_t width = input_tensor.padded_shape()[-1];
+    const bool tall_on_sub_core_grids =
+        sub_core_grids.has_value() && use_multicore && width != 0 &&
+        !memory_config.value_or(input_tensor.memory_config()).is_sharded() &&
+        input_tensor.physical_volume() / width > input_tensor.tensor_spec().tile().get_height();
     // If the input tensor is not sharded, and logical shape != padded shape, then unpad the input tensor.
     // conv op_slicing logic requires the padding information to be present in the input tensor.
-    if (!input_tensor.is_sharded() && input_tensor.logical_shape() != input_tensor.padded_shape()) {
+    if (!input_tensor.is_sharded() &&
+        (input_tensor.logical_shape() != input_tensor.padded_shape() || tall_on_sub_core_grids)) {
         ttnn::Shape output_tensor_end(ttsl::SmallVector<uint32_t>(input_tensor.logical_shape().rank(), 0));
         int logical_rank = input_tensor.logical_shape().rank();
         for (int index = -1; index >= -logical_rank; --index) {

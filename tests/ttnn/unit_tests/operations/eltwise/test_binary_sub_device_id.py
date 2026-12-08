@@ -127,6 +127,21 @@ def test_binary_row_major_sharded_interleaved_output_with_sub_device_id(device, 
         teardown_sub_device(device, sub_device_manager)
 
 
+@pytest.mark.parametrize("shape", [[1, 1, 128, 64], [2, 1, 96, 32]])
+def test_binary_row_major_tall_with_sub_core_grids(device, shape):
+    """Row-major inputs with sub_core_grids and no sub_device_id: the result is untilized on the given grid."""
+    torch.manual_seed(0)
+    sub_core_grids = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))})
+    torch_a = torch.randn(shape, dtype=torch.bfloat16)
+    torch_b = torch.randn(shape, dtype=torch.bfloat16)
+    tt_a, tt_b = (ttnn.from_torch(t, layout=ttnn.ROW_MAJOR_LAYOUT, device=device) for t in (torch_a, torch_b))
+
+    result = ttnn.add(tt_a, tt_b, sub_core_grids=sub_core_grids)
+
+    assert result.layout == ttnn.ROW_MAJOR_LAYOUT
+    assert torch.allclose(torch_a + torch_b, ttnn.to_torch(result), atol=0.1, rtol=0.01)
+
+
 # ---------------------------------------------------------------------------
 # Tensor-Scalar binary ops with sub_device_id
 # ---------------------------------------------------------------------------
