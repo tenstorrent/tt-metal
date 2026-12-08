@@ -40,6 +40,7 @@ _ON_DISTRIBUTED_MESHES = pytest.mark.parametrize(
     "mesh_device,device_params,tensor_parallel_axis",
     [
         pytest.param((2, 4), kda_device_params((2, 4)), 1, id="2x4-tp1"),
+        pytest.param((4, 2), kda_device_params((4, 2)), 1, id="4x2-tp1"),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4)),

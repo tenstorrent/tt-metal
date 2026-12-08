@@ -58,6 +58,7 @@ def _mesh_variants(mesh, **overrides):
     "mesh_device, device_params",
     [
         pytest.param((1, 4), _TRACE_REGION, id="1x4"),
+        pytest.param((4, 1), _TRACE_REGION, id="4x1"),
         *_mesh_variants((2, 2), **_TRACE_REGION),
         _fabric_params((8, 4), **_TRACE_REGION),
     ],

@@ -40,6 +40,7 @@ _ON_DISTRIBUTED_MESHES = pytest.mark.parametrize(
     "mesh_device,device_params,tensor_parallel_axis",
     [
         pytest.param((2, 4), kda_device_params((2, 4)), 1, id="2x4-tp1"),
+        pytest.param((4, 2), kda_device_params((4, 2)), 1, id="4x2-tp1"),
         pytest.param((4, 4), kda_device_params((4, 4)), 1, marks=_ON_4X4_STAGE, id="4x4-torus-x"),
         pytest.param((4, 4), kda_device_params((4, 4), wrap_both_axes=True), 1, marks=_ON_4X4_STAGE, id="4x4-torus-xy"),
     ],
@@ -239,6 +240,7 @@ def test_actual_start_is_deterministic_and_matches_reference(
     "mesh_device,device_params,tensor_parallel_axis,sequence,state_peak",
     [
         pytest.param((2, 4), kda_device_params((2, 4)), 1, SEQUENCE, 0.6, id="2x4-tp1"),
+        pytest.param((4, 2), kda_device_params((4, 2)), 1, SEQUENCE, 0.6, id="4x2-tp1"),
         pytest.param((4, 4), kda_device_params((4, 4)), 1, SEQUENCE, 0.6, marks=_ON_4X4_STAGE, id="4x4-torus-x"),
         pytest.param(
             (8, 4),

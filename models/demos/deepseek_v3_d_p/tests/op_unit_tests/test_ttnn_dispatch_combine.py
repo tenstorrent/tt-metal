@@ -418,6 +418,7 @@ def dispatch_combine_shape_params():
 _MESH_IDS = (
     "fabric2d-torus-y-4x1-2link",
     "fabric2d-torus-y-8x1-2link",
+    "fabric2d-mesh-2x4-2link",
     "fabric2d-mesh-4x2-2link",
     "fabric2d-torus-x-4x4-2link",
     "fabric2d-torus-xy-4x4-2link",
