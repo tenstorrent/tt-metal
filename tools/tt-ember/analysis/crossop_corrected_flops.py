@@ -27,6 +27,7 @@ chart is the softer of the two and the raw-energy one should be read alongside i
 Reads the same <output-root>/<op>/<case>/program_intervals.csv tree the sweep writes. Nothing
 in tt-ember is modified.
 """
+
 import argparse
 import math
 import sys
@@ -144,8 +145,8 @@ def main():
 
     x = np.arange(len(grids))
     width = 0.8 / len(ops)
-    colours = {"reader": "C0", "writer": "C1", "compute": "C2"}
-    hatches = ["", "//", "xx", "\\\\", "..", "OO", "**"]
+    colours = {engine: f"C{i}" for i, (engine, _idle_case, _label) in enumerate(pc.ENGINE_ABLATIONS)}
+    hatches = pc.OP_HATCHES
 
     # A cheap op's engine ablation can come out below zero (noise); a log-axis stack cannot show
     # it, so it is clipped to 0 and reported, as in the power_cases charts.

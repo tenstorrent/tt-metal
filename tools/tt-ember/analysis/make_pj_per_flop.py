@@ -29,6 +29,7 @@ Two boards on one shared y-axis, for comparison:
         --compare /path/to/blackhole_run --compare-label "Blackhole p100a" \\
         --seq 1024 --hidden 2048 --k 2048 --iters 160
 """
+
 import argparse
 import csv
 import math
@@ -96,7 +97,7 @@ def collect(root: Path, cases, flops, skip_first, legacy):
     return per_case, grids
 
 
-def chart(datasets, cases, ylim, out_path, subtitle, dpi=150):
+def chart(datasets, cases, ylim, out_path, subtitle, dpi=DEFAULT_DPI):
     n = len(datasets)
     fig, axes = plt.subplots(n, 1, figsize=(14, 6 * n), squeeze=False)
     for ax, (label, per_case, grids) in zip(axes[:, 0], datasets):
@@ -158,7 +159,9 @@ def main():
             best = min((per_case[name][g], g) for g in grids if g in per_case[name])
             print(f"  {name:<12} {min(vals):6.1f} - {max(vals):6.1f} pJ/FLOP   best {best[0]:.1f} at {best[1]}")
 
-    ylim = max(v for _, pc, gs in datasets for vals in pc.values() for g, v in vals.items() if g in gs) * 1.10
+    ylim = (
+        max(v for _, per_case, gs in datasets for vals in per_case.values() for g, v in vals.items() if g in gs) * 1.10
+    )
     chart(datasets, DEFAULT_CASES, ylim, args.out, subtitle, args.dpi)
 
 

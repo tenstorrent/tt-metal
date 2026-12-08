@@ -43,7 +43,9 @@ Examples
         --compare /path/to/blackhole_run/matmul --compare-label "Blackhole p100a" \\
         --seq 1024 --hidden 2048 --k 2048 --iters 160
 """
+
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -161,12 +163,17 @@ def main():
         datasets.append((label, per_engine, grids))
         print(f"\n{label}:")
         for name, _ in ENGINES:
-            vals = [per_engine[name][g] for g in grids if g in per_engine[name]]
-            best = min((per_engine[name][g], g) for g in grids if g in per_engine[name])
+            vals = [per_engine[name][g] for g in grids if g in per_engine[name] and math.isfinite(per_engine[name][g])]
+            if not vals:
+                print(f"  {name:<8} no finite values")
+                continue
+            best = min(
+                (per_engine[name][g], g) for g in grids if g in per_engine[name] and math.isfinite(per_engine[name][g])
+            )
             print(f"  {name:<8} {min(vals):6.2f} - {max(vals):6.2f} pJ/FLOP   best {best[0]:.2f} at {best[1]}")
 
-    shown = [v for _, pe, gs in datasets for name in pe for g, v in pe[name].items() if g in gs]
-    ylim = (min(0.0, min(shown)) * 1.10, max(0.0, max(shown)) * 1.10 or 1.0)
+    shown = [v for _, pe, gs in datasets for name in pe for g, v in pe[name].items() if g in gs and math.isfinite(v)]
+    ylim = (min(0.0, min(shown)) * 1.10, max(0.0, max(shown)) * 1.10 or 1.0) if shown else (0.0, 1.0)
     chart(datasets, ylim, args.out, subtitle, args.dpi)
 
 

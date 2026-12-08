@@ -9,6 +9,7 @@ Same chart format as compare_cases.py. Both series are the same POWER_CASE (0 in
 on the same board with the same shape and iteration count; the only difference is whether the
 kernel reuses tiles. --block and --case label the chart; run_sweep.py passes the ones it ran.
 """
+
 import argparse
 import sys
 from pathlib import Path
@@ -41,9 +42,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("naive_csv", type=Path, help="program_intervals.csv of the naive POWER_CASE=0 run")
     ap.add_argument("blocked_csv", type=Path, help="program_intervals.csv of the blocked run")
-    ap.add_argument(
-        "--block", nargs=2, type=int, default=(2, 4), metavar=("M", "N"), help="Block of the blocked run. Default: 2 4"
-    )
+    ap.add_argument("--block", nargs=2, type=int, required=True, metavar=("M", "N"), help="Block of the blocked run")
     ap.add_argument("--case", default="regular", help="Case subdir both runs used, for the title. Default: regular")
     ap.add_argument(
         "--app-args",

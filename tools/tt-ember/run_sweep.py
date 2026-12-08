@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import math
 import platform
 import shlex
 import shutil
@@ -84,8 +85,6 @@ from common import (  # noqa: E402
 AICLK_SETTLE_S = 5
 # long_matmul's kDestTileBudget: a block's M*N output tiles are held in DEST at once.
 DEST_BLOCK_TILES = 8
-# The blocked run naive_vs_blocked compares against when the sweep has none (the paper's Fig. 2).
-DEFAULT_BLOCK = (2, 4)
 
 
 def block_suffix(block: Tuple[int, int]) -> str:
@@ -154,28 +153,34 @@ def _reject_unknown(path: Path, where: str, got, allowed) -> None:
         raise SystemExit(f"{path}: unknown key(s) in {where}: {unknown}; expected some of {sorted(allowed)}")
 
 
-def _positive(path: Path, key: str, value: float) -> float:
-    if not value > 0:
-        raise SystemExit(f"{path}: {key} must be positive, got {value}")
-    return value
-
-
 def _positive_int(path: Path, key: str, value) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value) or value < 1:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value != int(value)
+        or value < 1
+    ):
         raise SystemExit(f"{path}: {key} must be a positive integer, got {value!r}")
     return int(value)
 
 
 def _non_negative_int(path: Path, key: str, value) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value) or value < 0:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value != int(value)
+        or value < 0
+    ):
         raise SystemExit(f"{path}: {key} must be a non-negative integer, got {value!r}")
     return int(value)
 
 
-def _non_negative(path: Path, key: str, value: float) -> float:
-    if not value >= 0:
-        raise SystemExit(f"{path}: {key} must not be negative, got {value}")
-    return value
+def _non_negative(path: Path, key: str, value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise SystemExit(f"{path}: {key} must be a non-negative number, got {value!r}")
+    return float(value)
 
 
 def load_sweep(path: Path) -> Sweep:
@@ -195,7 +200,7 @@ def load_sweep(path: Path) -> Sweep:
     # out of run_complete.json, so updated runs match runs made with the variable unset.
     mode_env = "legacy" if mode == "legacy" else ""
 
-    aiclk_mhz = _positive_int(path, "aiclk_mhz", raw["aiclk_mhz"]) if raw.get("aiclk_mhz") else None
+    aiclk_mhz = _positive_int(path, "aiclk_mhz", raw["aiclk_mhz"]) if raw.get("aiclk_mhz") is not None else None
     # Recorded in run_complete.json (common.WORKLOAD_ENV_VARS), so runs at another clock do not count
     # as done; empty when not pinned.
     base_env = {"LONG_MATMUL_MODE": mode_env, "TT_EMBER_AICLK_MHZ": str(aiclk_mhz or "")}
@@ -274,6 +279,17 @@ def load_sweep(path: Path) -> Sweep:
         per_case = sorted({name for name, _ in analyses} & PER_CASE_ANALYSES)
         if per_case:
             raise SystemExit(f"{path}: {per_case} read only the 1x1 runs, so blocks needs [1, 1]")
+    if workload == "long_matmul":
+        for name, opts in analyses:
+            if name != "naive_vs_blocked":
+                continue
+            case = str(opts.get("case", "regular"))
+            blocked = opts.get("blocked")
+            if blocked is not None:
+                if not any(r.subdir == str(blocked) and r.block != (1, 1) for r in runs):
+                    raise SystemExit(f"{path}: naive_vs_blocked.blocked must name a blocked run, got {blocked!r}")
+            elif not any(r.block != (1, 1) and r.case == case for r in runs):
+                raise SystemExit(f"{path}: naive_vs_blocked needs a blocked run for case {case!r} in runs.blocks")
 
     return Sweep(
         name=str(raw.get("name", path.stem)),
@@ -425,6 +441,21 @@ def auto_command(args: argparse.Namespace, sweep: Sweep, spec: RunSpec, output_r
     )
 
 
+def _prepare_forced_run(args: argparse.Namespace, sweep: Sweep, output_root: Path, log: Log) -> None:
+    """Preserve the old record and make an interrupted force resumable without --force."""
+    if args.dry_run:
+        return
+    now = dt.datetime.now()
+    for name in ("PROVENANCE.md", "sweep.yaml"):
+        backup = _backup_file(output_root / name, now)
+        if backup is not None:
+            log(f"[FORCE] previous {name} saved as {backup.name}")
+    # auto.py removes and rewrites each marker only when that run starts. Clearing all of this
+    # sweep's markers now prevents a plain resume from skipping runs the forced sweep never reached.
+    for spec in sweep.runs:
+        (output_root / spec.subdir / RUN_COMPLETE_FILE).unlink(missing_ok=True)
+
+
 def run_sweep(args: argparse.Namespace, sweep: Sweep, output_root: Path, log: Log) -> int:
     statuses = [run_status(output_root / spec.subdir, run_settings_for(args, sweep, spec)) for spec in sweep.runs]
     conflicts = [spec.subdir for spec, status in zip(sweep.runs, statuses) if status == "different"]
@@ -434,6 +465,9 @@ def run_sweep(args: argparse.Namespace, sweep: Sweep, output_root: Path, log: Lo
             f"{', '.join(conflicts)}. Use another --output-root, or --force to replace them."
         )
         return 1
+
+    if args.force:
+        _prepare_forced_run(args, sweep, output_root, log)
 
     # A resume keeps the record of what measured the earlier runs and adds a section for this one.
     # A root that already holds another sweep's PROVENANCE.md counts too, even when none of its
@@ -724,15 +758,15 @@ def an_naive_vs_blocked(ctx: Context, opts: dict) -> int:
     blocked = str(
         opts.get(
             "blocked",
-            next(
-                (r.subdir for r in sweep.runs if r.block != (1, 1) and r.case == case),
-                f"{op}/{case}{block_suffix(DEFAULT_BLOCK)}",
-            ),
+            next((r.subdir for r in sweep.runs if r.block != (1, 1) and r.case == case), ""),
         )
     )
     # The labels come from the run that is plotted as blocked, whatever chose it.
     blocked_spec = next((r for r in sweep.runs if r.subdir == blocked), None)
-    block, case = (blocked_spec.block, blocked_spec.case) if blocked_spec else (DEFAULT_BLOCK, case)
+    if blocked_spec is None:
+        ctx.log(f"[ANALYSIS] naive_vs_blocked: {blocked} is not a blocked run of this sweep")
+        return 1
+    block, case = blocked_spec.block, blocked_spec.case
     if not ctx.args.dry_run:
         for rel in (naive, blocked):
             if not ctx.runs.complete_run(rel):
@@ -859,6 +893,26 @@ def _git(root: Path, *argv: str) -> str:
         return "unknown"
 
 
+def _backup_file(path: Path, now: dt.datetime) -> Optional[Path]:
+    """Move path to a dated sibling, preserving every existing backup."""
+    if not path.exists():
+        return None
+    backup = path.with_name(f"{path.stem}.{now.strftime('%Y%m%d-%H%M%S')}{path.suffix}")
+    suffix = 1
+    while backup.exists():
+        backup = path.with_name(f"{path.stem}.{now.strftime('%Y%m%d-%H%M%S')}-{suffix}{path.suffix}")
+        suffix += 1
+    path.rename(backup)
+    return backup
+
+
+def _board_list(args: argparse.Namespace) -> str:
+    try:
+        return subprocess.run([args.tt_smi, "-ls"], capture_output=True, text=True, timeout=60).stdout.strip()
+    except (subprocess.SubprocessError, FileNotFoundError):
+        return "unknown"
+
+
 def write_provenance(
     args: argparse.Namespace,
     sweep: Sweep,
@@ -871,8 +925,8 @@ def write_provenance(
     output_root.mkdir(parents=True, exist_ok=True)
     provenance = output_root / "PROVENANCE.md"
     config_copy = output_root / "sweep.yaml"
+    now = dt.datetime.now()
     if resumed and provenance.exists():
-        now = dt.datetime.now()
         lines = [
             "",
             f"## Resumed {now.isoformat(timespec='seconds')}",
@@ -880,48 +934,68 @@ def write_provenance(
             f"- host: {platform.node()}",
             f"- command: {shell_join(sys.argv)}",
             f"- tt-metal: {_git(args.tt_metal_root, 'rev-parse', 'HEAD')} ({_git(args.tt_metal_root, 'describe', '--always', '--dirty')})",
+            f"- tools/tt-ember: {_git(HERE, 'rev-parse', 'HEAD')} ({_git(HERE, 'describe', '--always', '--dirty')})",
         ]
         # Another config resuming into this root: sweep.yaml becomes the new one, so
         # --analyses-only --config sweep.yaml renders what this sweep asks for.
         if config_copy.exists() and args.config.read_bytes() != config_copy.read_bytes():
-            previous = output_root / f"sweep.{now.strftime('%Y%m%d-%H%M%S')}.yaml"
-            config_copy.rename(previous)
+            previous = _backup_file(config_copy, now)
             shutil.copy2(args.config, config_copy)
             lines.append(
                 f"- config: {sweep.name}, sweep.yaml (copied from {args.config}; the previous one is now {previous.name})"
             )
         if pending:
             lines.append(f"- runs measured now: {', '.join(pending)}")
-        lines.append("")
+        lines += [
+            "",
+            "### Boards (tt-smi -ls)",
+            "",
+            "```",
+            _board_list(args),
+            "```",
+            "",
+        ]
         with provenance.open("a", encoding="utf-8") as f:
             f.write("\n".join(lines))
         return
+    previous_config = None
+    if resumed and config_copy.exists() and args.config.read_bytes() != config_copy.read_bytes():
+        previous_config = _backup_file(config_copy, now)
     # Re-running from the recorded config passes that very file as --config.
     if args.config.resolve() != config_copy.resolve():
         shutil.copy2(args.config, config_copy)
-    boards = "unknown"
-    try:
-        boards = subprocess.run([args.tt_smi, "-ls"], capture_output=True, text=True, timeout=60).stdout.strip()
-    except (subprocess.SubprocessError, FileNotFoundError):
-        pass
+
+    pending_runs = list(pending or [])
+    config_note = f"- config: sweep.yaml (copied from {args.config})"
+    if previous_config is not None:
+        config_note += f"; the previous one is now {previous_config.name}"
     lines = [
         f"# {sweep.name}",
         "",
-        f"- date: {dt.datetime.now().isoformat(timespec='seconds')}",
+        f"- date: {now.isoformat(timespec='seconds')}",
         f"- host: {platform.node()}",
         f"- command: {shell_join(sys.argv)}",
-        f"- config: sweep.yaml (copied from {args.config})",
+        config_note,
         f"- tt-metal: {_git(args.tt_metal_root, 'rev-parse', 'HEAD')} ({_git(args.tt_metal_root, 'describe', '--always', '--dirty')})",
         f"- tools/tt-ember: {_git(HERE, 'rev-parse', 'HEAD')} ({_git(HERE, 'describe', '--always', '--dirty')})",
         f"- workload: {sweep.workload} {shell_join(sweep.app_args)}, mode {sweep.mode}",
         f"- telemetry: {sweep.telemetry_freq_hz} Hz, trim {sweep.trim_ms} ms, slot {sweep.slot_ms} ms"
         + (f", AICLK {sweep.aiclk_mhz} MHz requested after every reset" if sweep.aiclk_mhz else ""),
-        f"- runs: {len(sweep.runs)} -> " + ", ".join(r.subdir for r in sweep.runs),
+        f"- runs requested in this session: {len(pending_runs)} -> " + ", ".join(pending_runs),
+    ]
+    if resumed:
+        predated = [r.subdir for r in sweep.runs if r.subdir not in pending_runs]
+        lines.append(
+            f"- runs predating this record: {len(predated)} -> "
+            + ", ".join(predated)
+            + "; their original board and commits are unknown"
+        )
+    lines += [
         "",
-        "## Boards (tt-smi -ls)",
+        "## Boards for this session (tt-smi -ls)",
         "",
         "```",
-        boards,
+        _board_list(args),
         "```",
         "",
     ]

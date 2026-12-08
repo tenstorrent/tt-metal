@@ -16,6 +16,7 @@ device -- tt-metal asks the ARC for the busy power state on open, which is what 
 the clock to 1350. Whether the force survives that is what --watch shows, run alongside the workload, so
 confirm against a running workload rather than trusting the value read at idle.
 """
+
 import argparse
 import sys
 import time
@@ -49,8 +50,8 @@ def read_limits(dev):
     r = dev.get_arc_telemetry_reader()
     out = {}
     for name in ("AICLK", "AICLK_LIMIT_MAX", "AICLK_ARB_MAX", "AICLK_ARB_MIN"):
-        tag = getattr(tt_umd.TelemetryTag, name)
         try:
+            tag = getattr(tt_umd.TelemetryTag, name)
             out[name] = r.read_entry(tag) if r.is_entry_available(tag) else None
         except Exception as e:
             out[name] = f"err: {e}"
