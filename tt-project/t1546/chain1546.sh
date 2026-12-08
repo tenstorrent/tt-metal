@@ -22,6 +22,7 @@ fi
 echo $$ > $PIDF
 # This task's own cap, counted over every chain's .ran file (the spec sets none; each job is 600 s at most).
 CAP=${T1546_CAP:-2}
+TO=${T1546_TIMEOUT:-600}  # the broker timeout of a job (at most 600 s); the script gets 30 s less
 SHA=$(cat $R/tree-f0920c13c067/COMMIT); TREE="ltx-rt"; RUN=run1546.sh
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true
@@ -49,7 +50,7 @@ submit() {  # the submit script, and a note the moment the broker has the job
   id=$(printf '%s\n' "$out" | sed -n 's/^job=\([0-9][0-9]*\).*/\1/p' | head -1)
   if [ -n "$id" ]; then
     : > $D/$N.refused
-    ttp note "LINE: task #1546 $N: blx04 job $id ($LABEL on $TREE ${SHA:0:12}; plan $PLAN; optional $OPT) submitted $(now), place $(place "$id") in line, 600 s preemptable; ahead of it: $(ahead "$id")" >> $D/$N.log 2>&1 || true
+    ttp note "LINE: task #1546 $N: blx04 job $id ($LABEL on $TREE ${SHA:0:12}; plan $PLAN; optional $OPT) submitted $(now), place $(place "$id") in line, $TO s preemptable; ahead of it: $(ahead "$id")" >> $D/$N.log 2>&1 || true
   else
     # refused or made to wait: the exact reason in a note at once, each new reason once
     why=$(printf '%s\n' "$out" | grep -v '^$' | tail -3 | tr '\n' ' ' | cut -c1-500)
@@ -68,8 +69,8 @@ k=$(cut -f1 $CHAIN_STATE 2>/dev/null | grep -E "^$N\.[0-9]+$" | sort -u | grep -
 # a key a stop left without its end is taken up again by chain_job, not submitted twice
 case "$(tail -1 $CHAIN_STATE 2>/dev/null | cut -f2)" in job | pending) k=$((k - 1)) ;; esac
 spec=$D/spec-$N.txt
-printf 'ID=t1546-%s\nTASK=t1546\nCONFIG=t1546-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/%s %s 570 %s %s\n' \
-  $N $LABEL $W $P/t636/env636.yaml $D $RUN $LABEL "$PLAN" "$OPT" > $spec.tmp && mv $spec.tmp $spec
+printf 'ID=t1546-%s\nTASK=t1546\nCONFIG=t1546-%s\nTIMEOUT=%s\nWORKDIR=%s\nENV=%s\nCMD=bash %s/%s %s %s %s %s\n' \
+  $N $LABEL $TO $W $P/t636/env636.yaml $D $RUN $LABEL $((TO - 30)) "$PLAN" "$OPT" > $spec.tmp && mv $spec.tmp $spec
 while :; do
   [ "$(ran)" -lt "$MAXJOBS" ] || { say "job cap $MAXJOBS of $N reached: $(state)"; FAIL=16; break; }
   [ "$(ran_all)" -lt "$CAP" ] || { say "job cap $CAP of the task reached: $(state)"; FAIL=17; break; }

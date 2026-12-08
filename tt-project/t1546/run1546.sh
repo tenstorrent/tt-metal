@@ -54,7 +54,7 @@ export MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WA
 unset T1546_ADAPTER
 # task 1546 arm labels: S (as served), O (AGMM accurate, FF-up HiFi2, SDPA HiFi2), SS (S + SDPA HiFi2), SA (S + AGMM accurate), SF (S + FF-up HiFi2).
 # The driver knows two labels: mys and mysacc (O); every arm other than O runs as mys with its own load keys.
-ARM=$LABEL; case $ARM in S | SS | SA | SF) LABEL=mys ;; O) LABEL=mysacc ;; *) echo "T1546_INPUT unknown arm $ARM"; exit 2 ;; esac
+ARM=$LABEL; case $ARM in S | SS | SA | SF) LABEL=mys ;; O | P) LABEL=mysacc ;; *) echo "T1546_INPUT unknown arm $ARM"; exit 2 ;; esac
 case $LABEL in
 mys | mysacc) export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 TT_DIT_CACHE_DIR=$R/dit_cache
   export H3_TRANSFORMER_LAYOUT=comfy_pruned H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1tm025.safetensors
@@ -74,6 +74,7 @@ export MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3
 [ "$ARM" != SA ] || export MINIMAX_H3_AGMM_MODE=accurate
 [ "$ARM" != SF ] || export MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2
 export T1546_ARM=$ARM
+[ "$ARM" != P ] || export T1546_RESERVE=15,30  # job 2 (252 s: job 1 ran 167.9 s, plus half): seconds an arm must have left to start
 export MINIMAX_H3_LOWRES_UPSCALER=/home/smarton/fasth3/data/t1106/ref/upscaler.safetensors
 export H3_VAE_TILE_OVERLAP=32  # serving sets it at load for this model (EROS_V1_VAE_ENV)
 export T1546_LOAD_KEYS="H3_SOL_ATTN MINIMAX_H3_QKV_MM_FIDELITY MINIMAX_H3_AGMM_MODE MINIMAX_H3_FF_UP_MM_FIDELITY MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_LOWRES_UPSCALER H3_VAE_TILE_OVERLAP"

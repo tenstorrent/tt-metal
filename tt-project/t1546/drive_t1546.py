@@ -34,8 +34,17 @@ LOAD_KEYS = tuple(os.environ.get("T1546_LOAD_KEYS", "").split())
 REFLAT = os.environ.get("T1546_REFLAT", "")
 OLAT = "/home/smarton/fasth3/data/t1513/out/O/s44.latent5d.npy"
 SERVED_CRC = "02a7562c"
-ARMS = ("served", "served2", "float", "o-served", "o-float", "ov64", "hoststitch", "gather", "nopack", "nobeside", "neighbor", "hifi4")  # fmt: skip
-FLOAT_ARMS = ("float", "o-float", "hoststitch")
+# seconds an arm must have left to start (other arm, HiFi4 arm); job 1: 60 and 100 of a 570 s job
+RESERVE = tuple(int(x) for x in os.environ.get("T1546_RESERVE", "60,100").split(","))
+ARMS = ("served", "served2", "float", "o-served", "o-float", "ov64", "hoststitch", "gather", "nopack", "nobeside", "neighbor", "hifi4", "o-hifi4", "hifi4-float")  # fmt: skip
+FLOAT_ARMS = ("float", "o-float", "hoststitch", "hifi4-float")
+# job 2: the arms of the rebuilt HiFi4 decoder (o-hifi4: the second latent; hifi4-float: the one combined arm, float output)
+HIFI4_ARMS = ("hifi4", "o-hifi4", "hifi4-float")
+
+
+def _hifi4_last(plan):  # the rebuild restores nothing: every HiFi4 arm comes after every other arm
+    k = [a in HIFI4_ARMS for a in plan]
+    return k == sorted(k)
 STATE_KEYS = ("tile_overlap", "decode_tile_overlap", "pack_spare_columns", "device_stitch", "stitch_exchange", "assemble_beside_decode", "decoder_matmul_fidelity", "waves_per_device")  # fmt: skip
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736,
             56832, 61184, 66048)  # fmt: skip
@@ -79,7 +88,7 @@ def _np(x):
 
 def test_collect_names():  # CPU only: the names the job uses exist in the tree
     assert PLAN and all(a in ARMS for a in PLAN), PLAN
-    assert "hifi4" not in PLAN or PLAN[-1] == "hifi4", "hifi4 rebuilds the decoder and restores nothing: it goes last"
+    assert _hifi4_last(PLAN), "the HiFi4 arms rebuild the decoder and restore nothing: they go last"
     for n in ("unpatchify_video_tokens", "cache"):
         assert hasattr(pm, n), n
     for n in ("_decode_video", "_denormalize", "_set_decode_tile_overlap", "create_pipeline"):
@@ -96,7 +105,7 @@ def test_t1546(mesh_device):
     signal.signal(signal.SIGTERM, _term)
     ROOT.mkdir(parents=True, exist_ok=True)
     assert PLAN and all(a in ARMS for a in PLAN), PLAN
-    assert "hifi4" not in PLAN or PLAN[-1] == "hifi4", "hifi4 goes last"
+    assert _hifi4_last(PLAN), "the HiFi4 arms go last"
     for k in LOAD_KEYS:
         assert k in os.environ, f"load switch {k} is not set"
     assert os.environ.get("H3_VAE_TILE_OVERLAP") == "32", "as served: H3_VAE_TILE_OVERLAP=32"
@@ -166,6 +175,8 @@ def test_t1546(mesh_device):
         return vae.decode(lat, output_type="float")
 
     def rebuild_hifi4():
+        if vae.decoder_matmul_fidelity == ttnn.MathFidelity.HiFi4:  # a HiFi4 arm before this one rebuilt it
+            return
         (ROOT / "hifi4.started").write_text(f"{JOB}\n")
         vae._release_decode_caches()
         vae.decoder.deallocate_weights()
@@ -195,10 +206,10 @@ def test_t1546(mesh_device):
 
     switch = {"ov64": ov64, "hoststitch": set_to(device_stitch=False), "gather": set_to(stitch_exchange="gather"),
               "nopack": set_to(pack_spare_columns=False), "nobeside": set_to(assemble_beside_decode=False),
-              "neighbor": set_to(stitch_exchange="neighbor"), "hifi4": rebuild_hifi4}  # fmt: skip
+              "neighbor": set_to(stitch_exchange="neighbor"), **{a: rebuild_hifi4 for a in HIFI4_ARMS}}  # fmt: skip
 
     def run_arm(arm):
-        reserve = 100 if arm == "hifi4" else 60
+        reserve = RESERVE[arm in HIFI4_ARMS]
         if time.time() > DEADLINE - reserve:
             raise _OutOfTime(arm)
         rows = latents["o" if arm.startswith("o-") else "ref"][0]
@@ -210,7 +221,7 @@ def test_t1546(mesh_device):
             "before": state(),
         }
         try:
-            if arm == "hifi4" and (ROOT / "hifi4.started").exists():
+            if arm in HIFI4_ARMS and vae.decoder_matmul_fidelity != ttnn.MathFidelity.HiFi4 and (ROOT / "hifi4.started").exists():
                 raise RuntimeError("the decoder rebuild in the job did not finish in an earlier job: not tried again")
             if arm in switch:
                 switch[arm]()
@@ -251,7 +262,7 @@ def test_t1546(mesh_device):
             logger.exception(f"T1546 arm {arm} did not run")
             rec["error"] = repr(e)[:800]
         finally:
-            if arm != "hifi4":
+            if arm not in HIFI4_ARMS:
                 try:
                     back()
                 except Exception as e:  # noqa: BLE001
