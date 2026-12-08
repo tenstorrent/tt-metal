@@ -776,3 +776,35 @@ task 1543's 249. rc file `tt-project/state/runs/5857/chain1526b.rc`; it writes B
 
 Serving cost: the new rung's trace 26.0 MB per device; the first 15 s text call of a process 49.85 s (job 196)
 against 26.13 s warm.
+
+### Run 5857, state at 18:06 EST (after the 3rd compaction)
+
+- Time fix: chain1526b was detached about 17:55 EST (not 18:05); job 250 (u5, head) submitted 17:56 EST.
+- Whole-frame pulse read (`post/PULSE-FULL.txt`, pulse1432.py's series()/region() on the frame less 16 px), three-seed
+  means, amp in grey levels: mo OFF 0.4445, ON 0.4494 (+0.0050; DENSE2 -0.0122); sc1 OFF 0.5534, ON 0.5816
+  (+0.0283; DENSE2 +0.0287). R 1.033/1.034 and 1.040/1.040. Mean Y/U/V ON - OFF: mo +0.07/+0.10/-0.10
+  (DENSE2 +0.09/+0.11/-0.02); sc1 -0.44/+0.16/-0.16 (DENSE2 -0.22/-0.01/+0.04). Largest mean-Y frame jump: mo
+  3.310 against 3.282 (DENSE2 3.597); sc1 0.635 against 0.625 (DENSE2 0.555). Read: ON's pulse differs from OFF by no
+  more than the other dense rung does; line 2 stays "unread by its tool" (no still pixels), with these beside it.
+- look1526 ended rc 0: 66 stills in `/home/smarton/fasth3/data/t1526/post/look9/` (pair-f*, steps-f*).
+  scratch/look1526v.sh makes the full-size stacks (flashoff top, flashon below): `fasth3-cpu bash scratch/look1526v.sh`.
+- ltx-rt moved: tip c7a9095bf2e8, 6 commits past a62d02ddad61 (the cell head's parent): cb18fe42d2c5 (a comment),
+  2ce6e4fc4156 (device test warm-up), 48f9f6a47a13 (my review-notes cell), daba1be9758b (Flash builds no device time
+  embedder: `if adaln_curve or temb_from_host` in transformer_minimax_h3.py), 1c36a9150127 (Flash 15 s first + last
+  rung takes a ring SDPA chunk pair; adds `_table_floor_rows` in pipeline_minimax_h3_flash.py), c7a9095bf2e8 (a test).
+  The rebase of 4c8f8bd1563f will touch the same lines as 1c36a9150127 (`_table_floor_rungs` / `agmm_table_floor_rows`):
+  after it, compare the product code with the tested tree, and since daba1be9758b and 1c36a9150127 change what the
+  Flash transformer builds, run one preemptable blx04 job of at most 600 s on the rebased head (15 s text seed 44, ON:
+  same clip bytes as job 196's seed-44 clip, or the PSNR against it and the seconds) before the push.
+
+Exact next step (run 5857 onward):
+1. `fasth3-cpu bash scratch/look1526v.sh`, then the line 9 look over `post/look9/` (stacks, steps, seed-44 crop sheets):
+   any seam, tile seam, banding, colour shift, ghost, flash or pulse in ON that OFF lacks.
+2. chain1526b: `ttp detach --check tt-project/state/runs/5857/chain1526b.rc`; read `tt-project/t1526/chain1526b.results`,
+   `/home/smarton/fasth3/data/t1526/RESULT-b.txt`, BYTES.txt (5 s text row SAME); tp-commit the chain's state files.
+3. VBench: when `tt-project/harness/bin/fasth3-score-bean up` passes, `tt-project/t1526/after1526.sh` detached
+   (`--idle-ok "waits on the scoring host"`), then VB.txt against the rule. No route: `waiting` on it.
+4. Rebase the cell onto origin/ltx-rt in the land worktree (a new head), CPU tests, the device job of the line above,
+   `ttp checks --target origin/ltx-rt --detach`, the review lane on the new head, `ttp push --detach`.
+5. After the landing: `ttp note "landed: ..."`, `bin/fasth3-gap-row`, one note to sulphur (keeps the off keys on
+   Flash text requests until task 1525 has swim rows), `ttp obligation receipt o569`, machine changes 8250, 8240, 8160.
