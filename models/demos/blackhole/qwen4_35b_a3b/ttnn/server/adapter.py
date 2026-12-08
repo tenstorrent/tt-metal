@@ -193,6 +193,11 @@ class Qwen4MTPForCausalLM:
             )  # fmt: skip
         finally:
             ms.uninstall()
+        logger.info(
+            "[qwen4] SP4 SDPA chunks: causal %s, masked %s (QWEN4_PF_SDPA_CHUNK / QWEN4_PF_MASK_CHUNKS; D-337: 256 / 256 clashes with the decode persistent L1)",
+            os.environ.get("QWEN4_PF_SDPA_CHUNK", "256 (default)"),
+            os.environ.get("QWEN4_PF_MASK_CHUNKS", "256,128 (default)"),
+        )
         driver, io = entry.attach(model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=4096)
         return cls(model, driver, io, B, context, mrope=_uses_mrope(hf_config), ms_cls=msl.MeshSlices)
 
@@ -228,9 +233,26 @@ class Qwen4MTPForCausalLM:
         t0, done = time.perf_counter(), 0
         for lane, lens in ((0, WARMUP_LENS), (pair, WARMUP_LENS_PAIR)):  # lane // (B / 2) = QSA pair
             for n in sorted({min(n, self.context - 2) for n in lens}):
-                self._bind_and_prefill(lane, [1 + (i % 1000) for i in range(n)])
+                t1 = time.perf_counter()
+                try:
+                    self._bind_and_prefill(lane, [1 + (i % 1000) for i in range(n)])
+                except Exception as e:  # D-337: S2 window 2 died here with no hint of the width; name it, still raise
+                    logger.error(
+                        "[qwen4] prefill warmup FAILED: lane %d n=%d (prefill #%d, %.1f s in): %s",
+                        lane,
+                        n,
+                        done + 1,
+                        time.perf_counter() - t0,
+                        str(e)[:300],
+                    )
+                    if hasattr(e, "add_note"):
+                        e.add_note(f"qwen4 warmup_model_prefill: lane {lane}, n={n}, prefill #{done + 1}")
+                    raise
                 self._release_lane(lane)
                 done += 1
+                logger.info(
+                    "[qwen4] warmup prefill lane %d n=%d: %.2f s (#%d)", lane, n, time.perf_counter() - t1, done
+                )
         self.model.reset_state()  # whole batch: allowed here, nothing is live (also zeroes the MTP draft layer)
         self._sync()
         self._warmed_prefill = True

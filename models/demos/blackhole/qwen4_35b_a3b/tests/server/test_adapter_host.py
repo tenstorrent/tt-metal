@@ -366,6 +366,41 @@ def test_warmup_compiles_every_padded_chunk_width_on_lane_0_and_a_spread_on_the_
     assert len([1 for _, lane, _ in drv2.log if lane == 0]) == len({n for _, lane, n in drv2.log if lane == 0})
 
 
+def test_every_warmup_prefill_logs_its_lane_width_and_seconds(caplog, monkeypatch):
+    """D-337: S2 window 2 died inside warmup with nothing in the log naming the width."""
+    monkeypatch.setattr(ad, "WARMUP_LENS", (128, 256))
+    monkeypatch.setattr(ad, "WARMUP_LENS_PAIR", (128,))
+    a, _, _, _ = make(4)
+    with caplog.at_level("INFO", logger=ad.logger.name):
+        a.warmup_model_prefill(None, False)
+    lines = [r.getMessage() for r in caplog.records if "warmup prefill lane" in r.getMessage()]
+    assert [" ".join(x.split()[3:6]).rstrip(":") for x in lines] == [
+        "lane 0 n=128",
+        "lane 0 n=256",
+        "lane 2 n=128",
+    ], lines
+    assert all(" s (#" in x for x in lines) and lines[-1].endswith("(#3)")
+
+
+def test_a_failing_warmup_prefill_is_named_and_still_raises(caplog, monkeypatch):
+    monkeypatch.setattr(ad, "WARMUP_LENS", (128, 256, 384))
+    monkeypatch.setattr(ad, "WARMUP_LENS_PAIR", (128,))
+    a, _, drv, _ = make(4)
+    real = drv.prefill_forward
+
+    def boom(ids, tag, user=None):
+        if len(ids) == 256:
+            raise RuntimeError("TT_THROW: Statically allocated circular buffers clash")
+        return real(ids, tag, user=user)
+
+    drv.prefill_forward = boom
+    with caplog.at_level("INFO", logger=ad.logger.name), expect_error(RuntimeError, "clash"):
+        a.warmup_model_prefill(None, False)
+    err = [r.getMessage() for r in caplog.records if "prefill warmup FAILED" in r.getMessage()]
+    assert len(err) == 1 and "lane 0 n=256 (prefill #2" in err[0] and "clash" in err[0]
+    assert not a._warmed_prefill  # nothing is half-marked as warmed
+
+
 def test_the_warmup_lengths_can_be_overridden_by_env(monkeypatch):
     assert (
         ad.WARMUP_LENS[-2:] == (4100, 8000)

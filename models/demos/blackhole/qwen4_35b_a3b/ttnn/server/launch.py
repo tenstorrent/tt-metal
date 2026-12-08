@@ -60,6 +60,12 @@ def serve_env(B: int, *, weights_root: str = DEFAULT_ROOT, off: bool = False, va
         # "TransformersMultiModalMoEForCausalLM") and TTWorker.get_kv_cache_spec looked up "TT" + THAT.  The plugin's own override registers the bare name AND the TT name
         # to our class (model_registry.register_tt_models, every process): the singular ModelConfig.architecture stays our name and the TT prefix lands on it.
         "TT_MODEL_CLASS_OVERRIDES": f"{ARCH}={ADAPTER}",
+        # S2 window 2 (D-337): the SP4 prefill SDPA (QsaPrefill, hd 256) at the default 256 / 256 chunks has static CBs ending at 1,318,848 B, above the lowest persistent decode L1 buffer (873,216: ple_rows2,
+        # then the committer / taps tiles): TT_THROW 'static circular buffers clash with L1 buffers' at the first prefill of n >= 256 (n = 128 runs the op's default 32 / 32 chunks, CB end 299,072: the demo and
+        # every 32-token acceptance prompt never saw it).  Measured CB ends on the mock P150 (the 256 / 256 value reproduces the silicon number to the byte): causal 64 / 64 479,296, masked 64 / 64 491,456,
+        # against 917,568 for causal 128 / 128 at n >= 256 (b6's 128 windows set QWEN4_GDN_RING_DRAM=1, which lifts the floor by the taps' 245,760 B; the decode catalog keeps its taps in L1).
+        "QWEN4_PF_SDPA_CHUNK": "64",
+        "QWEN4_PF_MASK_CHUNKS": "64,64",
     }
     # S1 audit F5: QWEN4_PREFILL_STRICT=1 (a post-capture allocation raises instead of logging) is deliberately NOT here: a raise would kill a production engine; the S2 window script sets it.
     return env | levers.catalog_env(B, off=off, va=va)

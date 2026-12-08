@@ -65,6 +65,15 @@ def test_the_catalog_env_passes_the_drift_guard_with_va_off_and_every_lever_list
     assert (
         env["TT_MODEL_CLASS_OVERRIDES"] == f"{launch.ARCH}={launch.ADAPTER}"
     )  # D-335: bare name + TT name -> our class
+    # D-337: SDPA chunks whose static CB end sits below the lowest persistent decode L1 buffer.  Measured on the mock P150 (CB end in bytes, causal / masked): 64 / 64 479,296 / 491,456; 128 / 128 917,568 /
+    # 847,808 (causal clashes at n >= 256); the old defaults 256 / 256 and 256 / 128 1,318,848 / 1,118,144 (the silicon message of S2 window 2, reproduced to the byte).
+    floor = 872_448  # model.ple_rows2 (mock; silicon 873,216)
+    ends = {
+        ("64", "64,64"): (479_296, 491_456),
+        ("128", "128,128"): (917_568, 847_808),
+        ("256", "256,128"): (1_318_848, 1_118_144),
+    }
+    assert max(ends[(env["QWEN4_PF_SDPA_CHUNK"], env["QWEN4_PF_MASK_CHUNKS"])]) < floor
     off = launch.serve_env(B, off=True)
     assert all(off[n] == "0" for n in levers.lever_names() if n not in levers.PARAMS)  # the bisect entry
 
