@@ -13,6 +13,9 @@ same device tensors, then replays.
 Per runner and draw, the arms off, <variants> alternate MB_ALT times: verify logits + the round's read-back pack
 compared bit for bit with the first arm of the same ids (run-to-run determinism), then the unprofiled replay wall of M
 (the round), median of 3 x 20 replays after 3 warm ones. Results: FD_OUT/moebal_ab.json and MB_AB lines.
+MB_RC=1: the model runs the real in-column replicas (DSV41_MOE_RC=R, tt/moe_rc.py); the arms are off (choice table
+without replica entries) and rc on the same real ids, and every rc arm's logits + pack must equal the off arm's bit for
+bit. Every arm also records a sha256 of its logits (cross-boot comparison with a stock boot).
 Env: MB_ROUTES, MB_VARIANTS (default every variant of the npz), MB_SEEDS (draws, default 3), MB_ALT (default 3),
 MB_BUDGET_S (no new draw starts after this many seconds from the test start; 0 = no limit), MB_DISPATCH (a
 ttnn.DispatchAlgorithm name for every runner's MoE dispatch, default the config's), MB_HOSTS_FILE / MB_AGENT
@@ -40,6 +43,7 @@ HOSTS = os.environ.get("MB_HOSTS_FILE", "")
 HOST_IP = os.environ.get("MB_HOST_IP", "10.82.97.43")
 AGENT = os.environ.get("MB_AGENT", "moebal")
 DISPATCH = os.environ.get("MB_DISPATCH", "")
+RC = os.environ.get("MB_RC", "0") == "1"
 
 
 def _log(m):
@@ -69,6 +73,15 @@ def _eq(a, b):
     if isinstance(a, (list, tuple)):
         return len(a) == len(b) and all(_eq(x, y) for x, y in zip(a, b))
     return a == b
+
+
+def _digest(lg):
+    import hashlib
+
+    h = hashlib.sha256()
+    for t in lg:
+        h.update(t.contiguous().view(torch.int32).numpy().tobytes())
+    return h.hexdigest()[:16]
 
 
 def _host(x):
@@ -149,6 +162,11 @@ def test_moebal_round_ab(mesh_device):
     master = spec.seedr if hasattr(spec, "seedr") else runner
     have = sorted({k.split("_k")[0] for k in Z if not k.startswith(("pred_", "fb_"))} - {"off"})
     variants = [v for v in os.environ.get("MB_VARIANTS", ",".join(have)).split(",") if v]
+    if RC:
+        from models.demos.blackhole.deepseek_v41_flash.tt import moe_rc
+
+        assert moe_rc.enabled(), "MB_RC=1 needs DSV41_MOE_RC=R"
+        variants = ["rc"]
     if DISPATCH:
         alg = getattr(ttnn.DispatchAlgorithm, DISPATCH)
         for r in runners.values():
@@ -181,6 +199,8 @@ def test_moebal_round_ab(mesh_device):
             alt=ALT,
             routes=ROUTES,
             dispatch=DISPATCH or "default",
+            rc=int(os.environ.get("DSV41_MOE_RC", "0") or 0) if RC else 0,
+            rc_table=os.environ.get("DSV41_MOE_RC_TABLE", "") if RC else "",
             host=socket.gethostname(),
         )
     )
@@ -209,7 +229,9 @@ def test_moebal_round_ab(mesh_device):
                 walls = {v: [] for v in arms}
                 checks, ref = [], {}
                 for i, v in enumerate(arms * ALT):
-                    routes[k].set(Z[f"{v}_k{k}_s{s}"])
+                    routes[k].set(Z[f"off_k{k}_s{s}"] if RC else Z[f"{v}_k{k}_s{s}"])
+                    if RC:
+                        moe_rc.set_tables(md, on=(v == "rc"))
                     fresh()
                     ttnn.execute_trace(md, r.tid_a, cq_id=0, blocking=False)
                     ttnn.synchronize_device(md)
@@ -225,6 +247,11 @@ def test_moebal_round_ab(mesh_device):
                         chk = dict(arm=i, v=v, logits_bitexact=_eq(lg, ref[v][0]), pack_equal=_eq(p1, ref[v][1]))
                         chk["pass"] = chk["logits_bitexact"] and chk["pack_equal"]
                         ok_all &= chk["pass"]
+                    chk["sha"] = _digest(lg)
+                    if RC and v != "off":  # the replicas must not change a bit of the round
+                        chk["vs_off_logits_bitexact"] = _eq(lg, ref["off"][0])
+                        chk["vs_off_pack_equal"] = _eq(p1, ref["off"][1])
+                        ok_all &= chk["vs_off_logits_bitexact"] and chk["vs_off_pack_equal"]
                     checks.append(chk)
                     fresh()
                     w = RP._wall(md, lambda: ttnn.execute_trace(md, r.tid, cq_id=0, blocking=False))
@@ -232,7 +259,8 @@ def test_moebal_round_ab(mesh_device):
                     _log(f"MB_ARM k={k} s={s} {json.dumps(chk)} M {w:.4f}")
                 dec.restore_states(snaps)
                 med = {v: statistics.median(walls[v]) for v in arms}
-                pred = {v: float(Z[f"pred_{v}_k{k}_s{s}"].mean()) for v in arms}
+                pkey = lambda v: f"pred_rc{moe_rc.rc_R()}_k{k}_s{s}" if RC and v == "rc" else f"pred_{v}_k{k}_s{s}"
+                pred = {v: float(Z[pkey(v)].mean()) for v in arms}
                 rs = res[f"k{k}_s{s}"] = dict(
                     n=r.n,
                     T=r.U * r.n,
@@ -249,6 +277,8 @@ def test_moebal_round_ab(mesh_device):
                 )
                 json.dump(res, open(os.path.join(out_dir, "moebal_ab.json"), "w"), indent=1)
             routes[k].set(Z[f"off_k{k}_s0"])
+            if RC:
+                moe_rc.set_tables(md, on=True)
     finally:
         _timed(f"{AGENT} round A/B B={RP.B}", end=True)
     _log("MB_DONE ok=" + str(ok_all))
