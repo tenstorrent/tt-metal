@@ -23,9 +23,9 @@ can push to it, update it or delete it. Only the bot moves it, on
 `/ci-only update`. Your PR branch is never frozen.
 
 The branch is deleted when you run `/ci-only remove`, 7 days after it was added
-(with no warning), or when the PR closes. `/ci-only update` does not restart
-the 7 days; `/ci-only remove` then `/ci-only add` does. Merging follows the
-normal review.
+(with no warning), or within an hour of the PR closing. `/ci-only update` does
+not restart the 7 days; `/ci-only remove` then `/ci-only add` does. Merging
+follows the normal review.
 
 ## Commands
 
@@ -46,12 +46,12 @@ normal review.
 
 ## How it works
 
-- `.github/workflows/ci-only-entry.yaml` handles add, update, remove and PR
-  close.
-- `.github/workflows/ci-only-expiry.yaml` deletes expired branches daily.
+- `.github/workflows/ci-only-entry.yaml` handles the `/ci-only` commands.
+- `.github/workflows/ci-only-expiry.yaml` runs every hour. It deletes branches
+  that have expired, whose PR has closed, or that have no state record.
 - Both run only from `main`. The tenstorrent bot's token comes from Vault
-  (`.github/actions/ci-only-bot-token`), and the Vault role issues it only to
-  these two files on `main`.
+  through the shared `tenstorrent/.github/actions/vault-secrets` action, and
+  the Vault role issues it only to these two files on `main`.
 - Each branch's state lives in an external store
   (`.github/scripts/ci-only/state.py`), never in PR comments.
 - The whole feature is off unless the repository variable `CI_ONLY_ENABLED`

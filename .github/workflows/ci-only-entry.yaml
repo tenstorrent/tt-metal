@@ -1,5 +1,5 @@
 name: CI-only entry
-run-name: "CI-only ${{ github.event_name }} on #${{ github.event.issue.number || github.event.pull_request.number }}"
+run-name: "CI-only command on #${{ github.event.issue.number }}"
 
 # Puts a PR's CI changes into the CI-testing environment, and takes them out.
 # Spec: DSCI-150. Developer guide: .github/CI_ONLY.md.
@@ -10,14 +10,15 @@ run-name: "CI-only ${{ github.event_name }} on #${{ github.event.issue.number ||
 #                     after the same four checks; the 7-day expiry still counts
 #                     from the add
 #   /ci-only remove   delete ci-only/pr-<N>
-#   PR closed         delete ci-only/pr-<N>
+#
+# When the PR closes, ci-only-expiry.yaml deletes the branch within the hour.
 #
 # Only the first line of the comment is read. ci-only/pr-<N> has no PR of its
 # own and is frozen by the org ruleset on refs/heads/ci-only/**: only the
 # tenstorrent bot can create or delete it, and nobody can push to it.
 #
-# This file and ci-only-expiry.yaml must stay uneditable. issue_comment and
-# pull_request_target always run the copy on main, and the Vault role that
+# This file and ci-only-expiry.yaml must stay uneditable. issue_comment
+# always runs the copy on main, and the Vault role that
 # issues the bot token is bound to these files on main, so a copy on any other
 # branch gets no token. Nothing here checks out, builds or runs PR code: every
 # check reads the PR through the API.
@@ -25,8 +26,6 @@ run-name: "CI-only ${{ github.event_name }} on #${{ github.event.issue.number ||
 on:
   issue_comment:
     types: [created]
-  pull_request_target:
-    types: [closed]
 
 permissions: {}
 
@@ -43,7 +42,6 @@ jobs:
     # the real checks.
     if: >-
       github.repository == 'tenstorrent/tt-metal'
-      && github.event_name == 'issue_comment'
       && github.event.issue.pull_request != null
       && vars.CI_ONLY_ENABLED == 'true'
       && startsWith(github.event.comment.body, '/ci-only ')
@@ -184,21 +182,15 @@ jobs:
     runs-on: ubuntu-latest # joins the tailnet; ubuntu-slim cannot
     timeout-minutes: 10
     permissions:
-      contents: read  # checkout of main for the token action
       id-token: write # Tailscale and Vault login
     outputs:
       editor: ${{ steps.check.outputs.editor }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/actions/ci-only-bot-token
-
       - id: bot
-        uses: ./.github/actions/ci-only-bot-token
+        uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
         with:
-          ts-client-id: ${{ vars.TS_VAULT_OSPO_CLIENT_ID }}
-          ts-audience: ${{ vars.TS_VAULT_OSPO_AUDIENCE }}
+          role: tenstorrent--tt-metal--ci-only
+          github-token: tenstorrent--tt-metal--ci-only
 
       - name: "Check 4: the PR author is in CI-Editors"
         id: check
@@ -268,15 +260,13 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-          sparse-checkout: |
-            .github/actions/ci-only-bot-token
-            .github/scripts/ci-only
+          sparse-checkout: .github/scripts/ci-only
 
       - id: bot
-        uses: ./.github/actions/ci-only-bot-token
+        uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
         with:
-          ts-client-id: ${{ vars.TS_VAULT_OSPO_CLIENT_ID }}
-          ts-audience: ${{ vars.TS_VAULT_OSPO_AUDIENCE }}
+          role: tenstorrent--tt-metal--ci-only
+          github-token: tenstorrent--tt-metal--ci-only
 
       - name: Create ci-only/pr-${{ github.event.issue.number }} at the snapshot
         env:
@@ -322,7 +312,7 @@ jobs:
 
           Test by dispatching workflows on it, for example \`gh workflow run <workflow> --ref ci-only/pr-${PR_NUMBER}\`.
           It is frozen: later pushes to this PR are not included. To test newer commits, run \`/ci-only update\`.
-          It is deleted after 7 days, or when this PR closes.
+          It is deleted after 7 days, or within an hour of this PR closing.
           EOF
           )"
 
@@ -352,15 +342,13 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-          sparse-checkout: |
-            .github/actions/ci-only-bot-token
-            .github/scripts/ci-only
+          sparse-checkout: .github/scripts/ci-only
 
       - id: bot
-        uses: ./.github/actions/ci-only-bot-token
+        uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
         with:
-          ts-client-id: ${{ vars.TS_VAULT_OSPO_CLIENT_ID }}
-          ts-audience: ${{ vars.TS_VAULT_OSPO_AUDIENCE }}
+          role: tenstorrent--tt-metal--ci-only
+          github-token: tenstorrent--tt-metal--ci-only
 
       # The state record, not the branch, says the PR is in CI-testing. A
       # branch with no record is left for the expiry sweep to delete.
@@ -417,7 +405,7 @@ jobs:
           gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --silent -f body="$(cat <<EOF
           \`ci-only/pr-${PR_NUMBER}\` now points at ${SHA}.
 
-          It is still deleted 7 days after it was added (${added_at}), or when this PR closes.
+          It is still deleted 7 days after it was added (${added_at}), or within an hour of this PR closing.
           EOF
           )"
 
@@ -436,55 +424,16 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-          sparse-checkout: |
-            .github/actions/ci-only-bot-token
-            .github/scripts/ci-only
+          sparse-checkout: .github/scripts/ci-only
 
       - id: bot
-        uses: ./.github/actions/ci-only-bot-token
+        uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
         with:
-          ts-client-id: ${{ vars.TS_VAULT_OSPO_CLIENT_ID }}
-          ts-audience: ${{ vars.TS_VAULT_OSPO_AUDIENCE }}
+          role: tenstorrent--tt-metal--ci-only
+          github-token: tenstorrent--tt-metal--ci-only
 
       - name: Delete ci-only/pr-${{ github.event.issue.number }}
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
           PR_NUMBER: ${{ github.event.issue.number }}
         run: bash .github/scripts/ci-only/teardown.sh "$PR_NUMBER" "removed by the PR author"
-
-  # Runs whether or not CI_ONLY_ENABLED is set: cleanup is always safe. The
-  # label is only a pre-filter so ordinary PR closes skip the Vault login;
-  # the daily expiry sweep catches anything it misses.
-  close:
-    if: >-
-      github.repository == 'tenstorrent/tt-metal'
-      && github.event_name == 'pull_request_target'
-      && contains(github.event.pull_request.labels.*.name, 'ci-only')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    concurrency:
-      group: ci-only-pr-${{ github.event.pull_request.number }}
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      # pull_request_target checks out the base branch (main), never the PR.
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            .github/actions/ci-only-bot-token
-            .github/scripts/ci-only
-
-      - id: bot
-        uses: ./.github/actions/ci-only-bot-token
-        with:
-          ts-client-id: ${{ vars.TS_VAULT_OSPO_CLIENT_ID }}
-          ts-audience: ${{ vars.TS_VAULT_OSPO_AUDIENCE }}
-
-      - name: Delete ci-only/pr-${{ github.event.pull_request.number }}
-        env:
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: bash .github/scripts/ci-only/teardown.sh "$PR_NUMBER" "the PR was closed"
