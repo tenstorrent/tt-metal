@@ -342,7 +342,7 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
         same_noc = same_noc && device->worker_core_from_logical_core(c.core) == noc;
     }
     c.remote = c.on && same_noc && args.ring_size > 1 && !args.all_gather_operation_attributes.full_mesh &&
-               tt::tt_fabric::is_1d_fabric_config(tt::tt_fabric::GetFabricConfig()) &&
+               tt::tt_fabric::is_1d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh)) &&
                scratch(args.ring_size) <= kMaxScratchBytes && same_dram_banks_on_every_device(mesh);
     c.devices = c.remote ? static_cast<uint32_t>(args.ring_size) : 1u;
     c.scratch_bytes = scratch(c.devices);
@@ -1229,6 +1229,15 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     }
     const uint32_t balance_cap = std::min(sparse_balance::kMaxCoreUnits, num_q_passes * resident_slots);
     TT_FATAL(!balance || balance_cap >= max_q_per_core, "SparseRingSDPA: unit tables smaller than a core's units");
+    // Reader and compute split a core's Q blocks into num_q_passes passes and ASSERT each pass fits in
+    // resident_slots. With load balancing a core can hold balance_cap units; otherwise max_q_per_core.
+    const uint32_t q_units_cap = balance ? balance_cap : max_q_per_core;
+    TT_FATAL(
+        q_units_cap <= num_q_passes * resident_slots,
+        "SparseRingSDPA: a core can be given {} Q blocks, which does not fit in {} passes of {} resident slots",
+        q_units_cap,
+        num_q_passes,
+        resident_slots);
     log_debug(
         tt::LogOp,
         "SparseRingSDPA: {} Q blocks per core at most, {} pass(es) of at most {}, {} K/V pages, pair steps {} "

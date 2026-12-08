@@ -27,6 +27,7 @@ void copy_dest_value(const uint dst_index_in, const uint dst_index_out, const ui
         // synthesize the insn.  Presumably the same problem occurs
         // with using sfpi -- if it was extended to expose the
         // ADDR_MOD PR #41879
+        // See tenstorrent/tt-metal#67141.
         TT_SFPLOAD(p_sfpu::LREG0, instr_mod_index, ADDR_MOD_7, dst_index_in * dst_tile_size);
         TT_SFPSTORE(p_sfpu::LREG0, instr_mod_index, ADDR_MOD_7, dst_index_out * dst_tile_size);
         dst_reg++;

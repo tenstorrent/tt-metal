@@ -40,13 +40,13 @@ SECTIONS=(
   "subtorus_glm_chunked|232|4x4 RING-RING sub-torus GLM chunked prefill transformer accuracy"
   "subtorus_kimi_mla|192|4x4 RING-RING sub-torus Kimi MLA accuracy"
   "subtorus_kimi_dflash|387|4x4 RING-RING sub-torus Kimi DFlash and multiturn accuracy"
-  "subtorus_sparse_kv_push_xy4|199|sparse KV push xy4 rows (also run by the GLM components CI leg)"
+  "subtorus_sparse_kv_dispatch_xy4|67|sparse KV dispatch full tier on torus XY (also run by the GLM components CI leg)"
   # last: perf, needs a 14 kW Galaxy (PREFILL_PERF_IGNORE_POWER=1 for bring-up); also run by the GLM chunked perf CI leg
   "subtorus_glm_moe_perf|190|4x4 RING-RING sub-torus GLM MoE block host and per-op perf"
 )
 
-section_subtorus_sparse_kv_push_xy4() {
-  "$HELPER" --timeout-s 600 --expect 10 $X/test_sparse_kv_push.py -k "not perf"
+section_subtorus_sparse_kv_dispatch_xy4() {
+  "$HELPER" --timeout-s 900 --expect 1 tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py -k "test_dispatch_tier and torus_xy and full"
 }
 
 section_subtorus_ccl_attn_res() {

@@ -624,8 +624,7 @@ jobs:
             'tt_metal/third_party/umd/cmake/CPM.cmake',
             'tt_metal/third_party/umd/third_party/CMakeLists.txt',
             'tt-train/cmake/CPM.cmake',
-            'tt-train/cmake/dependencies.cmake',
-            'tt-train/sources/examples/mnist_mlp/CMakeLists.txt') }}" >> "$GITHUB_OUTPUT"
+            'tt-train/cmake/dependencies.cmake') }}" >> "$GITHUB_OUTPUT"
 
       - name: 📦 Restore CPM source cache (Garage S3)
         id: cpm-cache

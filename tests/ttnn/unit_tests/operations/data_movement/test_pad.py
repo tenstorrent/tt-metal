@@ -21,7 +21,12 @@ from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     docstring_interleaved_buffer_type_params,
     interleaved_memory_config,
 )
-from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_exact,
+    block_shards,
+    contiguous_1d_shards,
+    full_range_input,
+)
 import ttnn
 
 torch.manual_seed(0)
@@ -302,6 +307,59 @@ def run_pad_rm_sharded(device, n, c, h, w, padding, torch_padding, value, shard_
 
     assert tt_output_tensor.shape == torch_output_tensor.shape
     assert torch.equal(torch_output_tensor, tt_output_tensor)
+
+
+@pytest.mark.parametrize("pad_w", [0, 32], ids=["height_only", "height_and_width"])
+# FLOAT32 pads with 0 here; packing a non-zero FLOAT32 pad value for the row-major factories is a separate fix.
+@pytest.mark.parametrize("dtype, value", [(ttnn.bfloat16, 3.0), (ttnn.float32, 0.0)], ids=["bfloat16", "float32"])
+def test_pad_rm_l1_height_sharded_to_dram_height_sharded(device, pad_w, dtype, value):
+    """A row-major L1 HEIGHT_SHARDED input padded into a DRAM HEIGHT_SHARDED output. With width padding too, pad
+    pads the width into L1 first and then the height into the requested DRAM output."""
+    torch.manual_seed(0)
+    torch_input_tensor = torch.rand((1, 1, 64, 64), dtype=torch.float32).to(
+        torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
+    )
+    torch_output_tensor = torch.nn.functional.pad(torch_input_tensor, (0, pad_w, 0, 64), mode="constant", value=value)
+    output_width = 64 + pad_w
+
+    compute_grid = device.compute_with_storage_grid_size()
+    num_cores_x, num_cores_y = min(8, compute_grid.x), min(8, compute_grid.y)
+    l1_grid = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_cores_x - 1, num_cores_y - 1))}
+    )
+    input_mem_config = ttnn.MemoryConfig(
+        ttnn.types.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.types.BufferType.L1,
+        ttnn.ShardSpec(l1_grid, (ttnn.core.divup(64, num_cores_x * num_cores_y), 64), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    dram_grid = device.dram_grid_size()
+    dram_banks = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(dram_grid.x - 1, dram_grid.y - 1))}
+    )
+    output_mem_config = ttnn.MemoryConfig(
+        ttnn.types.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.types.BufferType.DRAM,
+        ttnn.ShardSpec(
+            dram_banks,
+            (ttnn.core.divup(128, dram_grid.x * dram_grid.y), output_width),
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+
+    tt_input_tensor = ttnn.from_torch(
+        torch_input_tensor,
+        dtype=dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=input_mem_config,
+    )
+    tt_output_tensor = ttnn.pad(
+        tt_input_tensor, padding=((0, 0), (0, 0), (0, 64), (0, pad_w)), value=value, memory_config=output_mem_config
+    )
+
+    assert tt_output_tensor.memory_config().buffer_type == ttnn.types.BufferType.DRAM
+    assert tt_output_tensor.memory_config().memory_layout == ttnn.types.TensorMemoryLayout.HEIGHT_SHARDED
+    assert torch.equal(torch_output_tensor, ttnn.to_torch(tt_output_tensor))
 
 
 def to_torch_padding(padspec):
@@ -2409,3 +2467,60 @@ def test_pad_rm_single_core_width_sharded_subaligned_input(device):
     )
 
     assert_tensors_equal(torch.nn.functional.pad(x, (0, 8)), ttnn.to_torch(output))
+
+
+# ROW_MAJOR block shards one row high on two or more shard columns: pad stages them through interleaved memory (#67023).
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize("shard_cols", [2, 4])
+@pytest.mark.parametrize("rows", [2, 3, 4])
+@pytest.mark.parametrize("shard_h", [1, 2], ids=["one_row_shard", "two_row_shard"])
+def test_pad_rm_into_block_shard_rows(device, shard_h, rows, shard_cols, dtype):
+    out_rows = rows * shard_h
+    x = full_range_input([1, 1, out_rows - 1, 16 * shard_cols], dtype)
+    t = ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    output = ttnn.pad(
+        t,
+        padding=((0, 0), (0, 0), (0, 1), (0, 0)),
+        value=7.0,
+        memory_config=block_shards((shard_h, 16), rows, shard_cols),
+    )
+
+    assert_exact(torch.nn.functional.pad(x, (0, 0, 0, 1), value=7.0), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize("shard_cols", [2, 4])
+@pytest.mark.parametrize("rows", [2, 3, 4])
+@pytest.mark.parametrize("shard_h", [1, 2], ids=["one_row_shard", "two_row_shard"])
+def test_pad_rm_from_block_shard_rows(device, shard_h, rows, shard_cols, dtype):
+    in_rows = rows * shard_h
+    x = full_range_input([1, 1, in_rows, 16 * shard_cols], dtype)
+    t = ttnn.from_torch(
+        x,
+        dtype=dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=block_shards((shard_h, 16), rows, shard_cols),
+    )
+
+    output = ttnn.pad(t, padding=((0, 0), (0, 0), (0, 2), (0, 0)), value=7.0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    assert_exact(torch.nn.functional.pad(x, (0, 0, 0, 2), value=7.0), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize("sharded_input", [False, True], ids=["nd_output", "nd_input"])
+def test_pad_rm_folded_nd_shard_rows(device, dtype, sharded_input):
+    # [1, 1, 1, 16] ND shards of 64-wide rows fold the same way as a one-row BLOCK shard.
+    config = contiguous_1d_shards([1, 1, 1, 16], num_cores=4)
+    input_config = config if sharded_input else ttnn.DRAM_MEMORY_CONFIG
+    output_config = ttnn.DRAM_MEMORY_CONFIG if sharded_input else config
+    x = full_range_input([1, 1, 16 if sharded_input else 15, 64], dtype)
+    t = ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=input_config)
+    rows = 2 if sharded_input else 1
+
+    output = ttnn.pad(t, padding=((0, 0), (0, 0), (0, rows), (0, 0)), value=7.0, memory_config=output_config)
+
+    assert output.memory_config() == output_config, "pad changed the requested output configuration"
+    assert_exact(torch.nn.functional.pad(x, (0, 0, 0, rows), value=7.0), ttnn.to_torch(output))
