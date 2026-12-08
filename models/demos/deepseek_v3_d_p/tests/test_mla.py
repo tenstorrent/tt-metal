@@ -1487,6 +1487,8 @@ _ML4_FABRIC_PAYLOAD = moe_block_fabric_payload_size(MistralLarge4Config, moe_fab
 _DIRECT_Q_CASES = {
     "reduced": (1536, 16, 640, [640, 320]),
     "ml4": (MistralLarge4Config.EMB_SIZE, MistralLarge4Config.NUM_ATTENTION_HEADS, 2560, [2560, 2560]),
+    # A sparse (indexer) layer's reduced case: sparse attention holds every head on each chip, 32 at least.
+    "reduced-sparse": (1536, 32, 1024, [1024, 1024]),
 }
 
 
@@ -1915,11 +1917,13 @@ def test_mla_ssmax_lerope_chunked_prefill(
 
 
 def _ssmax_without_ln_term(monkeypatch):
-    weight_host = ttMLA.ssmax_weight_host
+    # The attention's binding only: the indexer's SSMax weight comes from rope.ssmax_weight_host itself.
+    mla_module = sys.modules[ttMLA.__module__]
+    weight_host = mla_module.ssmax_weight_host
     monkeypatch.setattr(
-        ttMLA,
+        mla_module,
         "ssmax_weight_host",
-        staticmethod(lambda scale, bias, qk_head_dim: weight_host(torch.zeros_like(scale), bias, qk_head_dim)),
+        lambda scale, bias, head_dim: weight_host(torch.zeros_like(scale), bias, head_dim),
     )
 
 

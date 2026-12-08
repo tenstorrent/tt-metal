@@ -229,6 +229,16 @@ def ssmax_position_terms_host(kv_actual_isl: int, sp: int, chunk_local: int) -> 
     return torch.stack((log_pos, torch.ones_like(log_pos)), dim=-1).to(torch.bfloat16).view(1, 1, -1, 2)
 
 
+def ssmax_weight_host(scale: torch.Tensor, bias: torch.Tensor, head_dim: int) -> torch.Tensor:
+    """A layer's SSMax weight [1, 1, 2, heads * head_dim] from its per-head ``softmax_scaling.scale`` and ``.bias``
+    ([heads] each): row 0 is the scale and row 1 the bias of the head that owns each query column (head h owns
+    columns [h * head_dim, (h + 1) * head_dim), the projection's output layout). Against a row ``[ln(pos + 1), 1]``
+    (ssmax_position_terms_host) one matmul gives every column its head's ``scale * ln(pos + 1) + bias``. Used for
+    the attention queries (ttMLA, head_dim = qk_head_dim) and the indexer queries (TtIndexer, index_head_dim)."""
+    assert scale.shape == bias.shape and scale.ndim == 1, f"SSMax scale {tuple(scale.shape)}, bias {tuple(bias.shape)}"
+    return torch.stack((scale, bias)).repeat_interleave(head_dim, dim=-1).reshape(1, 1, 2, -1)
+
+
 def _llama4_scale_geometry(hf_config: PretrainedConfig, mesh_device: ttnn.MeshDevice, sp_axis: int):
     """(heads, width, shard_dims) for the query-scale buffer.
 
