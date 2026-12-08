@@ -124,6 +124,8 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be); RO
   for c in $(val weka | tr ',' ' '); do [ "$c" -ge 4 ] && [ "$c" -le 31 ] && { echo "weka polls on core $c, inside 4-31"; return; }; done
   FACTS="$f; Quad's row: $st, until ${un:-open}, read $up; tt-buddy: $bl"
 }
+# FIND_S: seconds a chain looks for a box (default 3 h); WAITW_S: seconds arm N waits for arm W's start (default 6 h)
+FIND_S=${FIND_S:-10800}; WAITW_S=${WAITW_S:-21600}
 find_box() {  # tries the boxes of CAND in order until one passes; puts box and facts.<box> in go.state
   local t0 t00 why n live waitw=0 noted=0
   t0=$(date +%s); t00=$t0; rm -f "$D"/refused-*
@@ -132,7 +134,7 @@ find_box() {  # tries the boxes of CAND in order until one passes; puts box and 
     if [ $ARM = N ] && ! grep -q '^started=' "$DA/W/go.state" 2> /dev/null; then
       # arm N never starts ahead of W: no box is looked at; the 3 h for a box count from W's start
       echo "every box: arm W has not started its render yet (arm N never starts ahead of W)" > "$D/wait.tmp"; live=1; waitw=1
-      [ $(($(date +%s) - t00)) -lt 21600 ] || fail 7 "arm W did not start its render in 6 h: arm N not started"
+      [ $(($(date +%s) - t00)) -lt "$WAITW_S" ] || fail 7 "arm W did not start its render in $((WAITW_S / 3600)) h: arm N not started"
     else
       [ $waitw = 0 ] || { t0=$(date +%s); waitw=0; }
       for b in $CAND; do
@@ -150,12 +152,12 @@ find_box() {  # tries the boxes of CAND in order until one passes; puts box and 
     if [ $waitw = 0 ] && [ $noted = 0 ]; then
       noted=1; say "no box in the first round: $(tr '\n' ';' < "$D/wait.txt" | cut -c1-900)"
       if [ -z "$(find "$D/nobox.note" -mmin -180 2> /dev/null)" ]; then
-        "$TTP" note "task 1495 arm $ARM: no Beanfield box can be taken now. $(tr '\n' ';' < "$D/wait.txt" | cut -c1-900) The chain looks again every 4 min for up to 3 h, then stops (exit 7)." > /dev/null 2>&1
+        "$TTP" note "task 1495 arm $ARM: no Beanfield box can be taken now. $(tr '\n' ';' < "$D/wait.txt" | cut -c1-900) The chain looks again every 4 min for up to $((FIND_S / 3600)) h, then stops (exit 7)." > /dev/null 2>&1
         touch "$D/nobox.note"
       fi
     fi
     [ $live = 1 ] || fail 6 "every box that Quad's row gives us was refused 5 times: $(tr '\n' ';' < "$D/wait.txt" | cut -c1-500)"
-    [ $(($(date +%s) - t0)) -lt 10800 ] || fail 7 "no box in 3 h: $(tr '\n' ';' < "$D/wait.txt" | cut -c1-500)"
+    [ $(($(date +%s) - t0)) -lt "$FIND_S" ] || fail 7 "no box in $((FIND_S / 3600)) h: $(tr '\n' ';' < "$D/wait.txt" | cut -c1-500)"
     sleep 240
   done
 }
