@@ -47,9 +47,10 @@ ALWI void hypot_binary_tile(std::uint32_t idst0, std::uint32_t idst1, std::uint3
 /**
  * Please refer to documentation for any_init.
  */
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void hypot_binary_tile_init() {
     // No SfpuType::hypot exists; `unused` selects no per-op init state.
-    MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::calculate_sfpu_hypot_init)));
+    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::calculate_sfpu_hypot_init, (is_fp32_dest_acc_en))));
 }
 
 }  // namespace ckernel
