@@ -719,7 +719,10 @@ private:
 
         const auto& exit = send.cable->exit;
         // 0: onto the cable here; 1: to the exit chip on this mesh; 2: toward the exit's mesh.
-        const uint32_t route = (send.from == exit.asic) ? 0 : (exit.mesh == my_mesh_ ? 1 : 2);
+        uint32_t route = 0;
+        if (send.from != exit.asic) {
+            route = exit.mesh == my_mesh_ ? 1 : 2;
+        }
         std::vector<uint32_t> args = {
             base + kSrcOffset,
             base + kHeaderOffset,
@@ -858,8 +861,8 @@ private:
         log_info(tt::LogTest, "domain {} mesh {} round {}: checked {} sends", domain_, my_mesh_, round, checked);
         if (mode != Mode::Routes) {
             std::set<uint64_t> senders;
-            for (const auto& [from, _, __] : expected) {
-                senders.insert(from);
+            for (const auto& sent : expected) {
+                senders.insert(sent.from);
             }
             EXPECT_EQ(checked, chips_.size() * senders.size())
                 << "round " << round << ": every sending peer chip to each here";
