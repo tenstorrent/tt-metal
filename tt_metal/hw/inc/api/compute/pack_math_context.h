@@ -10,6 +10,7 @@
 // pack forms that pick their masks by it.
 #if defined(TRISC_PACK) && defined(ARCH_BLACKHOLE)
 #include "cpack_common.h"
+#include "llk_size_mode.h"
 namespace ckernel::packer {
 template <int api>
 struct llk_pack_matmul_api;
@@ -26,8 +27,8 @@ struct llk_pack_lofi_api<1> {
     static constexpr bool value = MATH_FIDELITY == MathFidelity::LoFi;
 };
 }  // namespace ckernel::packer
-#define PACK_MATH_CONTEXT(matmul) ckernel::packer::llk_pack_math_context(matmul)
-#define PACK_SFPU_CONTEXT() ckernel::packer::llk_pack_sfpu_context()
+#define PACK_MATH_CONTEXT(matmul) ckernel::packer::llk_pack_math_context<LLK_SIZE_MODE>(matmul)
+#define PACK_SFPU_CONTEXT() ckernel::packer::llk_pack_sfpu_context<LLK_SIZE_MODE>()
 // Marks the kernel as one of trait's ids, 1 to ids.
 #define PACK_MARK_API(trait, id, ids)                                  \
     namespace ckernel::packer {                                        \

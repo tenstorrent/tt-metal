@@ -69,6 +69,10 @@ from ttexalens.tt_exalens_lib import read_from_device, write_to_device
 
 PACK_BLOCK_MIN_TILES = 2
 
+# PACK_BLOCK mode codes (helpers/test_variant_parameters.py PACK_BLOCK)
+PACK_BLOCK_CALLS = 2  # the block calls llk_pack_block makes
+PACK_BLOCK_PLAIN = 5  # the plain and closed blocks that program the output (the first block of an output)
+
 # bytes of one tile of a plain output format in L1
 EQUIV_TILE_BYTES = {
     DataFormat.Float16: 2048,
@@ -463,6 +467,66 @@ def test_pack_block(
         dest_sync,
         dest_index,
         pack_block=True,
+    )
+
+
+@pytest.mark.nightly
+@pytest.mark.llk_sweep  # study sweep: LLK_SWEEP_ALL=1 or LLK_SWEEP_STRIDE=n runs it
+@skip_for_wormhole
+@parametrize(**PACK_BLOCK_SWEEP)
+def test_pack_block_plain(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+):
+    """The plain block and the closed block of llk_pack_block that program the output on every call (the first block of an output)."""
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=PACK_BLOCK_PLAIN,
+    )
+
+
+@pytest.mark.nightly
+@pytest.mark.llk_sweep  # study sweep: LLK_SWEEP_ALL=1 or LLK_SWEEP_STRIDE=n runs it
+@skip_for_wormhole
+@parametrize(
+    formats=PACK_FORMATS,
+    dest_acc=get_valid_dest_accumulation_modes,
+    input_dimensions=[[96, 128], [160, 32], [224, 32]],
+    relu_type=[PackerReluType.NoRelu],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_index=[0, 1, 3],
+    block_tiles=[2, 3, 5, 6, 7],
+    pack_block=[PACK_BLOCK_CALLS, PACK_BLOCK_PLAIN],
+)
+def test_pack_block_tiles(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+    block_tiles,
+    pack_block,
+):
+    """Blocks of 2 to 7 tiles from dest index 0, 1 and 3 (a two tile block of tiles 3 and 4 straddles a four tile boundary of DEST), the default W offset forms (2) and the plain and closed blocks (5)."""
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=pack_block,
+        block_tiles=block_tiles,
     )
 
 
