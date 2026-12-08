@@ -20,6 +20,7 @@
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_utils.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing_table.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
@@ -67,7 +68,7 @@ template <typename E>
 json make_vocabulary_list_json() {
     json names = json::array();
     for (const E value : enchantum::values<E>) {
-        names.push_back(manifest::lower_enum_name(value));
+        names.push_back(visualizer::lower_enum_name(value));
     }
     return names;
 }

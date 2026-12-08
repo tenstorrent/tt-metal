@@ -9,6 +9,7 @@
 #include <hostdevcommon/fabric_common.h>
 #include <tt_stl/assert.hpp>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 
@@ -36,7 +37,7 @@ json make_direction_names_json(uint8_t bits) {
     json names = json::array();
     for (uint32_t value = 0; value < eth_chan_directions::COUNT; ++value) {
         if ((bits & (1u << value)) != 0) {
-            names.push_back(manifest::lower_enum_name(static_cast<eth_chan_directions>(value)));
+            names.push_back(visualizer::lower_enum_name(static_cast<eth_chan_directions>(value)));
         }
     }
     return names;
@@ -46,10 +47,10 @@ json make_direction_names_json(uint8_t bits) {
 
 json make_capture_json(const CaptureCoverage& coverage) {
     json out;
-    out["status"] = manifest::lower_enum_name(coverage.status);
+    out["status"] = visualizer::lower_enum_name(coverage.status);
     if (coverage.reason.has_value()) {
         out["reason"] = {
-            {"code", manifest::lower_enum_name(coverage.reason->code)}, {"message", coverage.reason->message}};
+            {"code", visualizer::lower_enum_name(coverage.reason->code)}, {"message", coverage.reason->message}};
     } else {
         out["reason"] = nullptr;
     }
