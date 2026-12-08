@@ -1504,6 +1504,13 @@ void add_kernel_and_work_unit_specs(
     // semaphores in place; they do no work of their own. Their kernels compile their bodies out
     // entirely, so they take no arguments — the buffers land on the node through the host-side
     // bindings alone.
+    //
+    // Only the non-distributed kernels have that IDLE_CORE guard. The pre- and post-all-gather kernels
+    // do not, and validation rejects a non-rectangular shard grid for those stages, so no hole can
+    // reach here with them. Guard those kernels before lifting that restriction.
+    TT_FATAL(
+        !has_inactive_cores || (!c.is_pre_all_gather && !c.is_post_all_gather),
+        "Sharded layernorm has no idle-core kernels for the distributed stages");
     if (has_inactive_cores) {
         m2::KernelSpec idle_reader{
             .unique_id = IDLE_READER,
