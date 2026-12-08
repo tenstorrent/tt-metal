@@ -15,12 +15,15 @@ checkpoint of the model, and reports each check:
   isn't would be dropped from every export); the tensor-parallel split of each preset that uses one; and each preset
   that covers the model applies to a job, and covers the checkpoint itself when it has an ``hf_config``;
 - on a device (``on_device=True``): the model builds with every parameter loaded; its logits match ``transformers``'
-  (when ``transformers`` has the architecture); its HF export gives back the checkpoint, bit for bit; and a PEFT
-  adapter exported from it loads back into it.
+  (when ``transformers`` has the architecture); its HF export gives back the checkpoint, bit for bit (rounded to the
+  dtype the model holds, for a checkpoint shipped in float32 or float16); a PEFT adapter exported from it loads back
+  into it; and with that adapter, its logits match ``peft``'s on the ``transformers`` model (when ``peft`` is
+  installed). The ``transformers`` model is held in float32 in host memory: 4 bytes a parameter.
 
     python -m ttml.training.bringup <hf_dir> --plugin my_bringup.ttml_plugin --model-name my-org/my-model [--device]
 
-``tests/e2e/test_training_presets.py`` then runs each preset at its limits on its hardware.
+A bring-up's own CI then runs each of its presets at its limits on its hardware, as
+``tests/e2e/test_training_presets.py`` does for the built-in ones.
 """
 
 from __future__ import annotations
@@ -182,6 +185,20 @@ def check_bringup(
     return checks
 
 
+def _hf_logits(model: Any, ids: np.ndarray) -> np.ndarray:
+    """A ``transformers`` causal LM's float32 ``[seq, vocab]`` logits for one sequence *ids*."""
+    import torch
+
+    with torch.no_grad():
+        return model(torch.from_numpy(ids[None])).logits[0].float().numpy()
+
+
+def _off(got: np.ndarray, expected: np.ndarray) -> float:
+    """The relative error of ttml's logits *got* (its vocabulary padded past the checkpoint's) against *expected*."""
+    got = got[:, : expected.shape[-1]]
+    return float(np.linalg.norm(got - expected) / np.linalg.norm(expected))
+
+
 def _device_checks(
     hf_dir: str, model_type: Optional[str], max_sequence_length: int, lora_targets: Sequence[str], tolerance: float
 ) -> list[Check]:
@@ -192,6 +209,26 @@ def _device_checks(
     from ttml.models.peft import export_peft, load_peft
 
     checks: list[Check] = []
+    # The transformers model both logits checks compare with: loaded once, in float32 on the host.
+    reference: dict[str, Any] = {}
+
+    def transformers_model() -> tuple[Any, np.ndarray, np.ndarray]:
+        """The reference model, the ids the checks run, and its logits for them; n/a when transformers can't build it."""
+        if not reference:
+            try:
+                import torch
+                import transformers
+
+                model = transformers.AutoModelForCausalLM.from_pretrained(hf_dir, dtype=torch.float32).eval()
+            except (ImportError, ValueError, KeyError, OSError) as error:
+                reference["error"] = f"transformers can't build it: {error}"
+            else:
+                ids = np.arange(1, 33, dtype=np.int64) % model.config.vocab_size
+                reference.update(model=model, ids=ids, logits=_hf_logits(model, ids))
+        if "error" in reference:
+            raise _NotApplicable(reference["error"])
+        return reference["model"], reference["ids"], reference["logits"]
+
     ttml.open_device_mesh((1, 1))
     try:
         built_holder: dict[str, Any] = {}
@@ -207,18 +244,8 @@ def _device_checks(
         built.model.eval()
 
         def logits() -> str:
-            try:
-                import torch
-                import transformers
-
-                reference = transformers.AutoModelForCausalLM.from_pretrained(hf_dir, torch_dtype=torch.float32)
-            except (ImportError, ValueError, KeyError, OSError) as error:
-                raise _NotApplicable(f"transformers can't build it: {error}")
-            ids = np.arange(1, 33, dtype=np.int64) % reference.config.vocab_size
-            with torch.no_grad():
-                expected = reference.eval()(torch.from_numpy(ids[None])).logits[0].numpy()
-            got = _logits(built.model, ids)[:, : expected.shape[-1]]
-            error = float(np.linalg.norm(got - expected) / np.linalg.norm(expected))
+            _, ids, expected = transformers_model()
+            error = _off(_logits(built.model, ids), expected)
             if error > tolerance:
                 raise AssertionError(f"the logits are {error:.2%} off transformers' (tolerance {tolerance:.0%})")
             return f"{error:.2%} off transformers'"
@@ -235,40 +262,81 @@ def _device_checks(
                     written.update(load_file(str(path)))
                 for path in Path(hf_dir).glob("*.safetensors"):
                     source.update(load_file(str(path)))
-            if differ := sorted(n for n in written if n not in source or not np.array_equal(written[n], source[n])):
+            # The export writes the dtype the model holds (bfloat16): a checkpoint shipped in float32 or float16 comes
+            # back rounded to it.
+            rounded = {name: source[name].astype(written[name].dtype) for name in written if name in source}
+            if differ := sorted(n for n in written if n not in rounded or not np.array_equal(written[n], rounded[n])):
                 raise AssertionError(f"the export differs from the checkpoint at {differ[:8]}")
             if missing := sorted(set(source) - set(written)):
                 raise AssertionError(f"the export lacks {missing[:8]}")
-            return f"{len(written)} tensors, bit for bit"
+            cast = sorted(
+                {f"{source[n].dtype} to {written[n].dtype}" for n in rounded if source[n].dtype != written[n].dtype}
+            )
+            return f"{len(written)} tensors, bit for bit" + (f" (the checkpoint's {', '.join(cast)})" if cast else "")
 
         _run(checks, "its HF export gives back the checkpoint", round_trip)
 
-        def peft_round_trip() -> str:
-            from safetensors.numpy import load_file
+        with tempfile.TemporaryDirectory() as adapter_dir:
+            adapted_holder: dict[str, Any] = {}
 
-            lora = HfLora(tuple(lora_targets), rank=4, alpha=8)
-            adapted = from_hf(hf_dir, max_sequence_length=max_sequence_length, lora=lora, model_type=model_type)
-            rng = np.random.default_rng(0)
-            adapters = {n: a for n, a in canonical_parameters(adapted.model) if n.endswith(("lora_A", "lora_B"))}
-            assign_canonical(
-                adapted.model, {n: rng.standard_normal(a.shape).astype(np.float32) * 0.02 for n, a in adapters.items()}
-            )
-            # What PEFT holds of the adapters, exported, loaded into a fresh model, and exported from it again.
-            with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
-                export_peft(adapted.model, adapted.layout, first, base_model_name_or_path=hf_dir)
-                fresh = from_hf(hf_dir, max_sequence_length=max_sequence_length, lora=lora, model_type=model_type)
-                load_peft(fresh.model, fresh.layout, first, base_model_name_or_path=hf_dir)
-                export_peft(fresh.model, fresh.layout, second, base_model_name_or_path=hf_dir)
-                before = load_file(str(Path(first) / "adapter_model.safetensors"))
-                after = load_file(str(Path(second) / "adapter_model.safetensors"))
-            if differ := sorted(n for n in before if n not in after or not np.array_equal(before[n], after[n])):
-                raise AssertionError(f"the adapter differs after a PEFT round trip at {differ[:8]}")
-            if not any(np.any(tensor) for name, tensor in before.items() if "lora_B" in name):
-                raise AssertionError("the exported lora_B tensors are all zero")
-            return f"{len(before)} adapter tensors on {list(lora_targets)}, bit for bit"
+            def peft_round_trip() -> str:
+                from safetensors.numpy import load_file
 
-        _run(checks, "a PEFT adapter exported from it loads back", peft_round_trip)
+                lora = HfLora(tuple(lora_targets), rank=4, alpha=8)
+                adapted = from_hf(hf_dir, max_sequence_length=max_sequence_length, lora=lora, model_type=model_type)
+                # Adapters that move the logits clearly, so that peft's logits tell a wrong mapping: A ~ N(0, 1/in) and
+                # B ~ N(0, 1/(4 rank)), which keep the scale of what they take.
+                rng = np.random.default_rng(0)
+                adapters = {n: a for n, a in canonical_parameters(adapted.model) if n.endswith(("lora_A", "lora_B"))}
+                scale = {n: a.shape[-1] ** -0.5 * (0.5 if n.endswith("lora_B") else 1.0) for n, a in adapters.items()}
+                assign_canonical(
+                    adapted.model,
+                    {n: (rng.standard_normal(a.shape) * scale[n]).astype(np.float32) for n, a in adapters.items()},
+                )
+                export_peft(adapted.model, adapted.layout, adapter_dir, base_model_name_or_path=hf_dir)
+                adapted_holder["adapted"] = adapted
+                # What PEFT holds of the adapters, loaded into a fresh model and exported from it again.
+                with tempfile.TemporaryDirectory() as second:
+                    fresh = from_hf(hf_dir, max_sequence_length=max_sequence_length, lora=lora, model_type=model_type)
+                    load_peft(fresh.model, fresh.layout, adapter_dir, base_model_name_or_path=hf_dir)
+                    export_peft(fresh.model, fresh.layout, second, base_model_name_or_path=hf_dir)
+                    before = load_file(str(Path(adapter_dir) / "adapter_model.safetensors"))
+                    after = load_file(str(Path(second) / "adapter_model.safetensors"))
+                if differ := sorted(n for n in before if n not in after or not np.array_equal(before[n], after[n])):
+                    raise AssertionError(f"the adapter differs after a PEFT round trip at {differ[:8]}")
+                if not any(np.any(tensor) for name, tensor in before.items() if "lora_B" in name):
+                    raise AssertionError("the exported lora_B tensors are all zero")
+                return f"{len(before)} adapter tensors on {list(lora_targets)}, bit for bit"
+
+            _run(checks, "a PEFT adapter exported from it loads back", peft_round_trip)
+
+            def peft_logits() -> str:
+                """The round trip can't tell an adapter PEFT reads as something else (another projection, another
+                scale): peft's logits for the transformers model with the exported adapter can."""
+                if "adapted" not in adapted_holder:
+                    raise _NotApplicable("no adapter was exported")
+                try:
+                    import peft
+                except ImportError as error:
+                    raise _NotApplicable(f"peft isn't installed: {error}")
+                model, ids, base = transformers_model()
+                expected = _hf_logits(peft.PeftModel.from_pretrained(model, adapter_dir).eval(), ids)
+                moved = float(np.linalg.norm(expected - base) / np.linalg.norm(base))
+                if moved < 3 * tolerance:
+                    raise AssertionError(f"the adapter moves peft's logits by {moved:.1%} only: too little to compare")
+                adapted = adapted_holder["adapted"]
+                adapted.model.eval()
+                error = _off(_logits(adapted.model, ids), expected)
+                if error > tolerance:
+                    raise AssertionError(
+                        f"with the adapter, the logits are {error:.2%} off peft's (tolerance {tolerance:.0%}); the "
+                        f"adapter moves peft's by {moved:.0%}"
+                    )
+                return f"{error:.2%} off peft's; the adapter moves them {moved:.0%}"
+
+            _run(checks, "its logits with a PEFT adapter match peft's", peft_logits)
     finally:
+        reference.clear()
         ttml.autograd.AutoContext.get_instance().reset_graph()
         ttml.close_device_mesh()
     return checks
@@ -291,7 +359,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--plugin", action="append", default=[], metavar="MODULE", help="a plug-in to load first")
     parser.add_argument("--max-sequence-length", type=int, default=128)
     parser.add_argument("--lora-targets", default="q_proj,v_proj", help="comma-separated HF projection names")
-    parser.add_argument("--device", action="store_true", help="also run the checks that build the model on a device")
+    parser.add_argument(
+        "--device",
+        action="store_true",
+        help="also run the checks that build the model on a device (the transformers model they compare with is held "
+        "in float32 in host memory: 4 bytes a parameter)",
+    )
+    parser.add_argument(
+        "--logits-tolerance",
+        type=float,
+        default=0.03,
+        help="the largest relative error of its logits against transformers' and peft's (default 0.03)",
+    )
     args = parser.parse_args(argv)
     checks = check_bringup(
         args.hf_dir,
@@ -301,6 +380,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_sequence_length=args.max_sequence_length,
         lora_targets=[t.strip() for t in args.lora_targets.split(",") if t.strip()],
         on_device=args.device,
+        logits_tolerance=args.logits_tolerance,
     )
     print(report(checks), flush=True)
     return 0 if all(check.ok is not False for check in checks) else 1

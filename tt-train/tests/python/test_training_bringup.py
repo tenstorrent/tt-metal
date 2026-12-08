@@ -4,13 +4,15 @@
 
 """The bring-up kit (``ttml.training.bringup``) on a small Llama ``transformers`` saves, and on bring-ups that get
 something wrong: a tensor nothing reads, a layout that leaves a parameter out, a preset the model can't split for, a
-preset whose hf_config isn't the model's."""
+preset whose hf_config isn't the model's, an adapter PEFT reads as another projection."""
 
 from __future__ import annotations
 
 import importlib
 import json
+import re
 import shutil
+from pathlib import Path
 
 import ml_dtypes
 import numpy as np
@@ -30,6 +32,22 @@ def hf_dir(tmp_path_factory):
 
     directory = tmp_path_factory.mktemp("llama")
     hf_llama(directory, tied=False)
+    return directory
+
+
+@pytest.fixture(scope="module")
+def fp32_dir(hf_dir, tmp_path_factory):
+    """The small Llama shipped in float32, with values bfloat16 can't hold, as some models ship."""
+    import torch
+    import transformers
+
+    model = transformers.AutoModelForCausalLM.from_pretrained(str(hf_dir), dtype=torch.float32)
+    torch.manual_seed(1)
+    with torch.no_grad():
+        for param in model.parameters():
+            param.mul_(1 + 1e-3 * torch.randn_like(param))
+    directory = tmp_path_factory.mktemp("llama_fp32")
+    model.save_pretrained(directory)
     return directory
 
 
@@ -143,15 +161,17 @@ def test_a_presets_hf_config_must_be_the_checkpoints(hf_dir, registries):
 
 
 def test_the_command_line_reports_and_fails_on_a_failed_check(hf_dir, no_norm, capsys):
-    assert main([str(hf_dir)]) == 0
+    assert main([str(hf_dir), "--logits-tolerance", "0.05"]) == 0
     assert main([str(hf_dir), "--model-type", no_norm]) == 1
     assert "FAIL  the layout reads every tensor" in capsys.readouterr().out
 
 
 @pytest.mark.requires_device
-def test_the_device_checks_pass_on_a_model_ttml_builds(hf_dir, release_metal_env):
+@pytest.mark.parametrize("checkpoint", ["hf_dir", "fp32_dir"], ids=["bfloat16", "float32"])
+def test_the_device_checks_pass_on_a_model_ttml_builds(checkpoint, request, release_metal_env):
+    """In bfloat16, and in float32, which the model holds in bfloat16: its export is the checkpoint rounded to it."""
     release_metal_env()
-    checks = _by_name(check_bringup(hf_dir, max_sequence_length=32, on_device=True))
+    checks = _by_name(check_bringup(request.getfixturevalue(checkpoint), max_sequence_length=32, on_device=True))
     failed = {name: check.detail for name, check in checks.items() if check.ok is False}
     assert not failed, failed
     for name in (
@@ -159,8 +179,47 @@ def test_the_device_checks_pass_on_a_model_ttml_builds(hf_dir, release_metal_env
         "its logits match transformers'",
         "its HF export gives back the checkpoint",
         "a PEFT adapter exported from it loads back",
+        "its logits with a PEFT adapter match peft's",
     ):
         assert checks[name].ok, name
+    rounded = "(the checkpoint's float32 to bfloat16)" in checks["its HF export gives back the checkpoint"].detail
+    assert rounded == (checkpoint == "fp32_dir")
+
+
+@pytest.mark.requires_device
+def test_an_adapter_peft_reads_as_another_projection_fails_the_logits_check(
+    hf_dir, tmp_path, monkeypatch, release_metal_env
+):
+    """A bring-up whose adapters PEFT reads as other projections, the same way on export and on load (as a wrong
+    mapping does), round-trips: only peft's logits tell. Here q_proj's and o_proj's adapters (of one shape) trade
+    names."""
+    peft_io = importlib.import_module("ttml.models.peft")
+    export, load = peft_io.export_peft, peft_io.load_peft
+
+    def trade(directory):
+        path = Path(directory) / "adapter_model.safetensors"
+        tensors = safetensors_numpy.load_file(str(path))
+        other = {"q_proj": "o_proj", "o_proj": "q_proj"}
+        traded = {re.sub(r"[qo]_proj", lambda m: other[m[0]], name): tensor for name, tensor in tensors.items()}
+        safetensors_numpy.save_file(traded, str(path))
+
+    def export_traded(model, layout, out_dir, **kwargs):
+        export(model, layout, out_dir, **kwargs)
+        trade(out_dir)
+
+    def load_traded(model, layout, directory, **kwargs):
+        copy = tmp_path / "traded"
+        shutil.copytree(directory, copy, dirs_exist_ok=True)
+        trade(copy)
+        return load(model, layout, copy, **kwargs)
+
+    monkeypatch.setattr(peft_io, "export_peft", export_traded)
+    monkeypatch.setattr(peft_io, "load_peft", load_traded)
+    release_metal_env()
+    checks = _by_name(check_bringup(hf_dir, max_sequence_length=32, lora_targets=("q_proj", "o_proj"), on_device=True))
+    assert checks["a PEFT adapter exported from it loads back"].ok, "the round trip can't tell"
+    check = checks["its logits with a PEFT adapter match peft's"]
+    assert check.ok is False and "off peft's" in check.detail, check
 
 
 @pytest.mark.requires_device
