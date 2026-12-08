@@ -63,6 +63,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     OVERLAPPED_WORKLOAD,
     SFPU_IMPL,
+    SRCS_FORCED_AHEAD_NOPS,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
 )
@@ -211,6 +212,7 @@ def test_sfpu_add_parallel_matmul_quasar(
     loop_factor=1,
     is_perf=False,
     perf_report=None,
+    extra_templates=(),
 ):
     matmul_spec = StimuliSpec.uniform(low=0.0, high=1.0)
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
@@ -367,7 +369,8 @@ def test_sfpu_add_parallel_matmul_quasar(
             OVERLAPPED_WORKLOAD(),
             # The SrcS add op type picks its own impl (raw TTI for float, SFPI for Int32); there is no SFPLOADMACRO variant.
             SFPU_IMPL(SfpuImpl.Sfpi),
-        ],
+        ]
+        + list(extra_templates),
         "runtimes": [
             CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
             NUM_FACES(num_faces, num_faces, num_faces),
@@ -422,4 +425,35 @@ def test_sfpu_add_parallel_matmul_quasar_consecutive_runs(
         input_A_dimensions,
         input_B_dimensions,
         loop_factor=CONSECUTIVE_RUNS_LOOP_FACTOR,
+    )
+
+
+# Result-checked run that forces the unpacker ahead: SFPNOPs before each load phase hold the SFPU thread while the unpack
+# of slice g+2 is issued, so its SrcS write meets the bank slice g still holds. Float16_b and Float32 cover both layouts.
+FORCED_AHEAD_NOPS = (32, 256)
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(PARALLEL_MATMUL_ADD_FLAT_NAMES, CONSECUTIVE_RUNS_COMBINATIONS),
+    forced_ahead_nops=list(FORCED_AHEAD_NOPS),
+)
+def test_sfpu_add_parallel_matmul_quasar_forced_ahead(
+    formats,
+    dest_acc,
+    dest_sync,
+    add_input_dimensions,
+    input_A_dimensions,
+    input_B_dimensions,
+    forced_ahead_nops,
+):
+    test_sfpu_add_parallel_matmul_quasar(
+        formats,
+        dest_acc,
+        dest_sync,
+        add_input_dimensions,
+        input_A_dimensions,
+        input_B_dimensions,
+        loop_factor=CONSECUTIVE_RUNS_LOOP_FACTOR,
+        extra_templates=[SRCS_FORCED_AHEAD_NOPS(forced_ahead_nops)],
     )
