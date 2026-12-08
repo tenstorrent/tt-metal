@@ -326,3 +326,49 @@ Exact next step (next run):
   clips next to the 0.90 bound; needs its own bound first); (4) from the review: one log line with the gain when a
   clip is trimmed, and a test pinning that the assembly never rewrites a handed-out frame.
 - The hand-off's `message` is the chat answer for the user: PST times, clickable links, no AI tag.
+
+## Run 5547 (02:10-02:35 PST 12-08): form p0c built as the second commit
+
+Order: the spec's `## Update` of 02:10 PST (coordinator): build p0c now on land head 15bb9b9ec960, on its own
+branch; each commit lands alone; first commit pushed when its device rows pass and GitHub answers; p0c pushed only
+after the first is on origin/ltx-rt and after its own CPU tests, `ttp checks` and one 600 s blx04 job on its head.
+
+- Branch `ttp/t1487-p0c`, worktree `tt-project/worktrees/t1487-p0c`, head **422d7503bfd1** = 15bb9b9ec960 + one
+  commit, 141 added lines (442 against origin/ltx-rt until the first commit is there; the spec has the
+  `why this size:` line). Committed with `SKIP=check-models-do-not-import-tests` (ltx-rt's own
+  `models/tt_dit/tools/diffvae_bench.py:756` fails that hook).
+- What it does: `policy.CHROMA_PICTURE_REF_ENV` (`MINIMAX_H3_CHROMA_PICTURE_REF`, off at 0),
+  `CHROMA_PICTURE_REF_GAINS = (0.90, 0.990)`, `chroma_picture_ref(env)`. The fl2va path passes `keyframes[0]`
+  (PIL RGB at clip size) as `start_picture` through `_denoise_and_decode` to `_decode_on_frames`, which gives it to
+  `ChromaRampTrim` only for a listed job with the key not 0. `chroma_ramp._picture_magnitude` reads the picture's
+  chroma as the decode writes it (BT.601 limited, 2x2 block means, 8 px chroma border). Gain of frame k = g_0 x g_k,
+  frame 0 too, in the one table per frame (one rounding, same dither). Outside 0.90 <= g_0 < 0.990: as the first
+  commit, log `chroma ramp trim: picture gain X is outside 0.9 to 0.99; left out`. The ramp's band-miss log now
+  ends `; ramp kept` (was `; as decoded`).
+- CPU tests on 422d7503bfd1 (same files before the hook's isort move): `scratch/pytest1487.sh <p0c tree>` both
+  files: 191 passed in 35.8 s. The colour test covers: picture gain on a ramp clip (held at 0.95 within 0.005 on
+  every frame), the gain alone on a flat clip (bytes equal an independent scale), identity at 1.0 and 0.85 with the
+  log line, the off key (bytes equal the first commit's), and jobs outside the cell with the picture passed while
+  `chroma_picture_ref` and `ChromaRampTrim` are replaced by a raise (never reached).
+- Stored-clip check (`scratch/eqp0c1487.py`, needs `git show fasth3-opt:tt-project/t1494/p0c1494.py >
+  scratch/p0c1494.py`): key-off clip of j1 (`v1tl-ex4s-10-f8-2o-s44.yuv`) + `ex4-first.png`: bytes equal
+  p0c1494.py's `apply` for the same gains, luma equal, no log; g_8 0.9561, g_0 in-tree 0.9487 against p0c1494's
+  0.9519 (ffmpeg maps the picture with a sharper chroma filter than the decode's 2x2 mean). On/picture (in-tree
+  measure) at frames 0,1,2,4,8,24,120: 1.0004 0.9974 1.0019 0.9992 0.9999 0.9986 1.0165.
+- Picture measure on the five start pictures (`scratch/picmag1487.py`), in-tree over the rule's ffmpeg one:
+  ex4 0.9966, fa 0.9989, mo 1.0006, ex1 0.9971, ex2 0.9982. So rule rows read with task 1494's tools will show
+  frame 0 up to 0.35 % under 1.000.
+- `ttp slop --diff 15bb9b9ec960..422d7503bfd1`: advisory `models: magic +15`.
+- Running at 02:35 PST: `ttp checks --target origin/ltx-rt --worktree .../t1487-p0c` detached
+  (`state/runs/5547/checks1487p.log|.rc`); ponytail review of the p0c commit (`state/runs/5547/ponytail.json`).
+- Device chain dev1487: j1 (job 034) rc 0 02:01 PST, j2 (job 039) rc 0 02:19 PST, j3 (job 044) in line, j4 after.
+
+### Exact next step
+1. When `dev1487` ends: read `/home/smarton/fasth3/private/erosmax-colour/t1487/device/read.txt`, judge P3 a-d, P4.
+   Pass: `ttp push --detach` from `tt-project/worktrees/t1487-land` (GitHub refused at 01:51 PST: then wait on
+   `timeout 25 git ls-remote origin refs/heads/ltx-rt`). Miss: no landing, stop p0c too, rows to the coordinator.
+2. p0c device job (one, 600 s, preemptable, after the chain): head 422d7503bfd1, hedgehog ex4 seed 44, 10 s
+   1344x768, two passes, key on and off, same noise. Off == j1's key-on clip (`v1tl-ex4s-10-f8-2p-s44.yuv`) byte
+   for byte. On: rows P-1..P-6 on the raw export and on an export with frame 0 replaced by the picture (emulation of
+   serving's pin). Then the `ROWS erosmax-colour picture-ref build` note, VBench through fasth3-score if a route is
+   up, rebase onto origin/ltx-rt after the first landing, push, landed note, sulphur note with both keys.

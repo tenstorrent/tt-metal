@@ -1,2 +1,8 @@
 dev1487.j1.1	pending
 dev1487.j1.1	job	034
+dev1487.j1.1	end	034	completed	0
+dev1487.j2.1	pending
+dev1487.j2.1	job	039
+dev1487.j2.1	end	039	completed	0
+dev1487.j3.1	pending
+dev1487.j3.1	job	044
