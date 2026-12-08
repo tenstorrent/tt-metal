@@ -3,7 +3,7 @@ Which decode option adds the fine-text flicker (task #1546): the accuracy settin
 Answer
 - Eight decode settings ran one at a time on the same latent, beside the served control. One carries the flicker: with the decoder's math fidelity at HiFi4, the sign-text flicker our decode adds over the authors' float32 decode goes from +7.3 % to +1.8 %.
 - Cost: the warm decode of the 4 s clip reads 0.69 s against 0.51-0.54 s (+0.15 to +0.18 s), in both jobs.
-- It does not make the clip shimmer-free. The whole Mystic device clip against the authors' clip goes from +15.3 % to +9.9 % on the sign text and from +13.4 % to +11.0 % on the leaves. What is left sits mostly in the latent, before the decode: on the frames where it can be checked (24-48) the HiFi4 decode of our latent reads at the authors' decode of it (-1.8 %).
+- It does not make the clip shimmer-free. The whole Mystic device clip against the authors' clip goes from +15.3 % to +9.9 % on the sign text and from +13.4 % to +11.0 % on the leaves. What is left sits mostly in the latent, before the decode: on the frames where it can be checked (24-48) the HiFi4 decode of our latent reads at the authors' decode of it on the sign text (-1.8 %; the leaves stay +1.8 % above it, as served).
 - By eye I cannot show it: in the frames and x8 difference videos I looked at, the served, HiFi4 and authors' clips look alike. The effect is 0.02-0.03 grey levels of flicker. Only the per-pixel flicker maps show it (see below).
 
 The option
