@@ -645,8 +645,9 @@ inline void _llk_pack_close_fast_untilize_(const std::uint32_t pack_src_format)
  * @tparam mutex_ADC: When true, serialize the per-tile SETADC issues against mutex::THREAD2_ADC. Needed
  *         only when another thread borrows the pack thread's ADCs. Exposed upstream as
  *         llk_pack_mutex_ADC / pack_tile_mutex_ADC.
- * @tparam rmw_dest: Accepted here, read by the byte-wise per tile pack form of a later node.
- * @tparam w_invalidate: Accepted here, read where a W offset block can run.
+ * @tparam rmw_dest: True writes the L1 destination byte-wise (RMWCIB) ahead of the DEST write address; false programs it from GPRs.
+ * @tparam w_invalidate: True marks the W offset state stale (program_packer_destination, LLK_PACK_W_INVALIDATE); false leaves that
+ *         to the caller, which must store pack_state itself (llk_pack_block's own packs); both emit the same hardware sequence.
  * @param tile_index: Index of the source tile in the destination register.
  * @param address: L1 destination address for the packed tile.
  * @note Call @ref _llk_pack_init_ with matching template/runtime args before this function, and
@@ -672,7 +673,14 @@ inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t addre
 
     set_dst_write_addr<mutex_ADC>(tile_index);
 
-    program_packer_destination(address);
+    if constexpr (w_invalidate)
+    {
+        program_packer_destination(address); // main's call, which a kernel may wrap
+    }
+    else
+    {
+        program_packer_destination_t<true, false>(address);
+    }
 
     ckernel::ckernel_template::run();
 
@@ -722,12 +730,14 @@ inline void _llk_pack_next_(const std::uint32_t tile_index, const std::uint32_t 
  *         finish during the pack SEMWAIT; false programs it from GPRs.
  * @tparam w_invalidate: True calls program_packer_destination (main's name, which a kernel may wrap), false calls the
  *         unwrapped program_packer_destination_t; both emit the same hardware sequence.
+ *         True also marks the W offset state stale (LLK_PACK_W_INVALIDATE); false leaves that to the caller, which must
+ *         store pack_state itself (llk_pack_block's own packs).
  * @param start_tile_index: First source tile in DEST.
  * @param address: L1 destination address of the first tile, in the unit of _llk_pack_.
  * @param num_tiles: Tiles to pack, from 1 up to the DEST sync region.
  * @note Needs _llk_pack_init_ with the default 4 face MOP and 32x32 tiles, and a non block float output: the single MOP run
  *       closes only its last tile, so block float exponent sections and padded pages need _llk_pack_block_closed_.
- *       (Asserted in builds with ENABLE_LLK_ASSERT, for the format and face count of the last hw configure and init.)
+ *       (Asserted in builds with ENABLE_LLK_ASSERT, for the format and face count of the last hw configure, reconfigure and init.)
  * @note Leaves the packer Z counters at 0 (SETADCZW after the run, or the last PACR's ADDR_MOD for rmw_dest).
  */
 template <DstSync Dst, bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool rmw_dest = false, bool w_invalidate = true>
@@ -782,6 +792,8 @@ constexpr std::uint32_t PACK_W_REACH_WORDS = 1 << 14;
  * @tparam rmw_dest: True writes the L1 destination byte-wise (RMWCIB) ahead of the DEST write address; false programs it from GPRs.
  * @tparam w_invalidate: True calls program_packer_destination (main's name, which a kernel may wrap), false calls the
  *         unwrapped program_packer_destination_t; both emit the same hardware sequence.
+ *         True also marks the W offset state stale (LLK_PACK_W_INVALIDATE); false leaves that to the caller, which must
+ *         store pack_state itself (llk_pack_block's own packs).
  * @param start_tile_index: First source tile in DEST.
  * @param address: L1 destination address of the first tile, in the unit of _llk_pack_.
  * @param num_tiles: Tiles to pack, from 1 up to the DEST sync region.
