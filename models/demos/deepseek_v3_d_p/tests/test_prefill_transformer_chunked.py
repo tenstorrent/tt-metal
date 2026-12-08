@@ -2339,6 +2339,9 @@ def run_chunked_transformer_updated(
         # One copy of the KV cache per iteration, allocated before any capture: a buffer allocated while a trace is
         # live can land on its scratch and be overwritten by the next replay. Compared after the last iteration.
         det_copies = [ttnn.allocate_tensor_on_device(det_storage.spec, mesh_device) for _ in range(num_iters)]
+        # Same for the copy's program: built after capture, its program-cache buffer would be live across replays.
+        if use_trace:
+            ttnn.copy(det_storage, det_copies[0])
 
     # use_trace: capture the chunk forward ONCE, then replay it per chunk. The per-chunk scalars
     # (slot_id / actual_start / actual_end) cannot be host arguments on a captured program, so they move
