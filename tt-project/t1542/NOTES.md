@@ -137,3 +137,23 @@ render" -- bash tt-project/t1542/bean/go1542.sh`; then the hand-off `waiting` on
 - Next step: write and launch the chain (`ttp detach bean1542 --resumable --idle-ok "waits on the Beanfield route and the
   render" -- bash tt-project/t1542/bean/go1542.sh`), then hand off `waiting` on the markers. After `fetched`: the read
   (read1542.py), the layout check at the real N, the conclusion, the reply to sulphur, the box clean-up.
+
+## State (2026-12-08 18:20 EST, after the 8th compaction): the chain is written, staged and launched
+
+- `ref1542.py`: the clip export tolerates a box without ffmpeg (the frames in `<out>/frames/NNNN.png` are the record; make
+  `cpu.mp4` on blx04 from the fetched frames if it is missing). Commit 0e1f8e72e131.
+- The workflow `ref2va` expects only `audio_scheduler audio_vae processor scheduler text_encoder tokenizer transformer_ref vae`
+  (+ the two config-made processors): `transformer` is not fetched to the box (checked in the reference venv, no weights loaded).
+- Chain in `tt-project/t1542/bean/`: `stage1542.sh` (local stage `/home/smarton/fasth3/data/t1542/stage/fasth3-t1542`, 13 files,
+  60 hash lines of the parts, 1 of the adapter), `go1542.sh` (the driver on blx04: picks a free Beanfield host of the list, tells
+  the owners, ledger entry, rsync of the stage, launch, watch, fetch), `job1542.sh` (on the box: venv, weights from the lane or a
+  tokenless fetch, the text stage, the run stage), `guard1542.sh` (writes the stop file when a device user appears),
+  `look1542.sh`, `status1542.sh`. Box folder `/mnt/raid/smarton/fasth3-t1542`; CPUs 16-31, 16 threads, nice 19; needs 240 GB of
+  available memory and 200 GB of disk.
+- Launched as `ttp detach bean1542 --resumable --idle-ok ...` (log `go1542.log` in `/home/smarton/fasth3/data/t1542/`, markers in
+  `/home/smarton/fasth3/data/t1542/started/`: `host`, `told`, `ledger`, `staged`, `launched`, then `fetched` | `FAILED` | `DEADLINE`).
+- After `fetched`: the clip is `/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/` (`frames/0000.png`..`0242.png`, `cpu.mp4` if the
+  box had ffmpeg). Then: `read1542.py authors-hybrid=<that>/frames ours-lxr-fl=/home/smarton/fasth3/data/t1524/lxr-fl/frames.yuv
+  --out /home/smarton/fasth3/data/t1542 --sheet 0,47,120,200,242` (off rows at 0, 1, 2, 4, 8, 24, 120; PSNR at 47 and 120; the
+  framing of frames 64-144), the layout check at the real N from the fetched `layout.pt`, the conclusion, the reply to sulphur
+  (`ttp note --reply ab375718822603d0`), the box folder removed and the ledger entry closed, `ttp obligation receipt o569`.
