@@ -1,0 +1,100 @@
+POST 1498, written 2026-12-08 03:38 PST by tt-project/t1498/post1498.sh; files under /home/smarton/fasth3/data/t1498/post
+TIMING (RULE-add-1498-2.txt). Seconds a forward = step end to step end, forwards 2-6. Place 0 = warm clip, 1-3 = timed clips.
+out /home/smarton/fasth3/data/t1498/out; base1 flashun1, arm flashrp1, base2 flashun2; reference /home/smarton/fasth3/data/t1488/out/flashon1
+block     role  pl  job     fwd2   fwd3   fwd4   fwd5   fwd6  median  call_s  load1  clip
+flashun1  base1  0  067    2.210  2.210  2.213  2.212  2.220   2.212   35.76   42.5  flashun1-wex4s-n243-f6-e-s44
+flashun1  base1  1  067    2.214  2.211  2.213  2.215  2.220   2.214   15.40   41.1  flashun1-ex4s-n243-f6-e-s44
+flashun1  base1  2  067    2.226  2.230  2.224  2.228  2.223   2.226   15.10   41.3  flashun1-ex4s-n243-f6-e-s44-r2
+flashun1  base1  3  067    2.224  2.232  2.232  2.224  2.236   2.232   15.07   40.5  flashun1-ex4s-n243-f6-e-s44-r3
+flashrp1  arm    0  067    2.193  2.201  2.204  2.206  2.208   2.204   37.16   32.3  flashrp1-wex4s-n243-f6-e-s44
+flashrp1  arm    1  067    2.207  2.209  2.213  2.210  2.206   2.209   15.36   28.2  flashrp1-ex4s-n243-f6-e-s44
+flashrp1  arm    2  067    2.218  2.210  2.213  2.209  2.211   2.211   14.99   31.0  flashrp1-ex4s-n243-f6-e-s44-r2
+flashrp1  arm    3  067    2.225  2.218  2.211  2.208  2.210   2.211   15.01   29.1  flashrp1-ex4s-n243-f6-e-s44-r3
+flashun2  base2  0  067    2.211  2.215  2.214  2.213  2.222   2.214   36.54   37.2  flashun2-wex4s-n243-f6-e-s44
+flashun2  base2  1  067    2.213  2.215  2.213  2.218  2.216   2.215   15.36   38.1  flashun2-ex4s-n243-f6-e-s44
+flashun2  base2  2  067    2.222  2.232  2.231  2.227  2.230   2.230   15.10   35.9  flashun2-ex4s-n243-f6-e-s44-r2
+flashun2  base2  3  067    2.228  2.225  2.234  2.235  2.223   2.228   15.09   34.8  flashun2-ex4s-n243-f6-e-s44-r3
+flashon1  ref    0  038    2.198  2.198  2.203  2.207  2.206   2.203   35.04   41.1  flashon1-wex4s-n243-f6-e-s44
+flashon1  ref    1  038    2.212  2.215  2.214  2.211  2.217   2.214   15.38   37.5  flashon1-ex4s-n243-f6-e-s44
+flashon1  ref    2  038    2.227  2.235  2.235  2.230  2.225   2.230   15.13   34.6  flashon1-ex4s-n243-f6-e-s42
+flashon1  ref    3  038    2.235  2.231  2.233  2.225  2.225   2.231   15.08   33.1  flashon1-ex4s-n243-f6-e-s43
+block medians over forwards 2-6 of the timed clips: flashun1 2.224 s (3 clips, 15 forwards); flashrp1 2.210 s (3 clips, 15 forwards); flashun2 2.225 s (3 clips, 15 forwards)
+GAIN pair 1 = (flashun1 - flashrp1) x 6 = +0.084 s a clip
+GAIN pair 2 = (flashun2 - flashrp1) x 6 = +0.090 s a clip
+spread between the pairs |g1 - g2| = 0.006 s a clip (= the two base blocks apart: 0.0010 s a forward)
+place by place, (base - arm) x 6, pair 1 / pair 2, s a clip: place 0: +0.048 / +0.060; place 1: +0.030 / +0.036; place 2: +0.090 / +0.114; place 3: +0.126 / +0.102
+whole clip call_s flashun1: 15.40 15.10 15.07  mean 15.191  warm 35.76
+whole clip call_s flashrp1: 15.36 14.99 15.01  mean 15.118  warm 37.16
+whole clip call_s flashun2: 15.36 15.10 15.09  mean 15.183  warm 36.54
+whole clip, not deciding: base1 - arm = +0.072 s, base2 - arm = +0.065 s; beside the author's table 15.22 s dense and beside 8.0 s
+STAGE SPLIT, mean of the timed clips, s (set-up = picture encode + first forward over the block median; forwards = block median x 6;
+  residue = forwards off the median + denoise tail after the last step + gaps between stages; export is outside the call):
+  block      text enc  set-up forwards  audio  decode  residue  = call    (pic enc fwd1 exc off med  tail  gaps)  export
+  flashun1      0.151   0.231   13.344  0.058   1.313    0.095  15.191       0.165    0.066  -0.003 0.017  0.081   0.322
+  reconcile flashun1: 2.224 x 6 = 13.344 + stages 1.752 = 15.096; whole clip 15.191; residue +0.095 s (off median -0.003, tail +0.017, gaps +0.081)
+  flashrp1      0.153   0.259   13.260  0.059   1.294    0.094  15.118       0.169    0.090   0.009 0.018  0.067   0.314
+  reconcile flashrp1: 2.210 x 6 = 13.260 + stages 1.764 = 15.024; whole clip 15.118; residue +0.094 s (off median +0.009, tail +0.018, gaps +0.067)
+  flashun2      0.147   0.238   13.350  0.060   1.297    0.091  15.183       0.168    0.070  -0.004 0.014  0.081   0.294
+  reconcile flashun2: 2.225 x 6 = 13.350 + stages 1.742 = 15.092; whole clip 15.183; residue +0.091 s (off median -0.004, tail +0.014, gaps +0.081)
+  fasth3-reconcile flashun1 -> flashrp1 (changed: forwards; forwards -0.084, clip -0.072): the forwards' change explains the whole-clip change within 0.1 s
+  fasth3-reconcile flashun2 -> flashrp1 (changed: forwards; forwards -0.090, clip -0.065): the forwards' change explains the whole-clip change within 0.1 s
+HOST LOAD. uptime.txt (job, start|end, epoch, 1/5/15 min): 067 start 1796729398 28.36 41.67 49.06; 067 end 1796729877 34.00 39.19 45.55
+  flashun1 load.txt: 067 start 1796729399 28.36 41.67 49.06; 067 end 1796729554 40.13 43.52 48.81; load1 at its clips' ends: 42.5 41.1 41.3 40.5
+  flashrp1 load.txt: 067 start 1796729555 40.13 43.52 48.81; 067 end 1796729722 28.33 39.09 46.48; load1 at its clips' ends: 32.3 28.2 31.0 29.1
+  flashun2 load.txt: 067 start 1796729722 28.33 39.09 46.48; 067 end 1796729877 34.00 39.19 45.55; load1 at its clips' ends: 37.2 38.1 35.9 34.8
+VERDICT ON THE GAIN: NOT TAKEN.  g1 +0.084, g2 +0.090, spread 0.006; line 0.1 s a clip. A picture line that misses makes the arm NOT TAKEN whatever the gain.
+
+SAME (sha256: frames = the record's frames_sha256 of the yuv bytes; audio = the samples of frames/<clip>.audio.npy)
+flashun1 (base): 3 timed clips, frames 0b9816e08261 audio b0a8bb3af139; repeats equal to clip 1: yes; warm clip frames same as clip 1; = flashon1's clip of the same request and seed in 3 of 3 timed clips (frames same audio same; frames same audio same; frames same audio same)
+flashrp1 (arm): 3 timed clips, frames 9636ae2425ca audio 91ac1f1d93c9; repeats equal to clip 1: yes; warm clip frames same as clip 1; = flashon1's clip of the same request and seed in 0 of 3 timed clips (frames DIFF audio DIFF; frames DIFF audio DIFF; frames DIFF audio DIFF)
+flashun2 (base): 3 timed clips, frames 0b9816e08261 audio b0a8bb3af139; repeats equal to clip 1: yes; warm clip frames same as clip 1; = flashon1's clip of the same request and seed in 3 of 3 timed clips (frames same audio same; frames same audio same; frames same audio same)
+noise sha256 (video and audio) over every clip of the blocks (warm too) and the reference clip, per request and seed (ex4s-n243-f6-e-s44): equal
+SAME VERDICT: base byte-identical to the reference in 6 of 6 timed base clips: HOLDS; arm repeats equal to each other: yes
+
+FIRST PASS, arm flashrp1-ex4s-n243-f6-e-s44 against base flashun1-ex4s-n243-f6-e-s44, lossless frames (.yuv); posted, decides nothing alone
+  luma PSNR mean 28.48 dB, min frame 21.49 dB at frame 112 over 243 frames; RULE-port 5.5 (mean 30 dB or more): MISSED (reported, never dropped)
+  latent PCC (.rows.npy): 0.98781; audio cosine (.audio.npy): 0.56660; start noise sha256: equal
+
+PICTURE LINES 1-9 (RULE.txt as RULE-add-1498.txt applies them), arm flashrp1 against base flashun1, seed 44 only (one job, so one seed).
+A line HOLDS as written; a MISS is a MISS also inside the dense arm-to-arm spread of RULE-port-add-1488.txt (then marked 'inside the dense spread').
+line (tool)                                  arm      base  arm-base  threshold                              spread  HOLD/MISS
+1 FLICKER static_text (method)             0.160     0.172    -0.012  arm <= 1.03 x base                      0.001  HOLD
+1 FLICKER static_leaves (method)           0.173     0.181    -0.008  arm <= 1.03 x base                      0.004  HOLD
+2 PULSE still amp (pulse1432)             0.0599    0.0237   +0.0362  arm not higher than base               0.0003  MISS by 0.03623 (beyond the dense spread)
+3 HELD FRAMES % (cadence)                    8.0       9.0      -1.0  arm not higher than base                  2.6  HOLD
+4 FUR DETAIL frame 8 (perframe)             1.94      1.95     -0.01  not lower than base by 0.10 or more      0.09  HOLD
+4 FUR DETAIL frame 24 (perframe)            1.86      1.87     -0.01  not lower than base by 0.10 or more      0.01  HOLD
+4 FUR DETAIL frame 120 (perframe)           2.67      2.69     -0.02  not lower than base by 0.10 or more      0.08  HOLD
+5 THIN LINES eyes (crisp c, all)           1.790     1.772    +0.018  not lower than base by 0.10 or more     0.011  HOLD
+5 beside: quill (crisp c, all)             1.210     1.220    -0.009  posted
+5 beside: head (crisp c, all)              1.527     1.525    +0.003  posted
+6 LUMA mean Y frame 0 (dark)               123.3     123.2      +0.1  within 1.0 grey level of base             0.1  HOLD
+6 LUMA mean Y frame 8 (dark)               122.5     122.4      +0.1  within 1.0 grey level of base             0.1  HOLD
+6 LUMA mean Y frame 24 (dark)              121.5     121.5      +0.0  within 1.0 grey level of base             0.1  HOLD
+6 LUMA mean Y frame 120 (dark)             121.0     121.1      -0.1  within 1.0 grey level of base             0.1  HOLD
+7 LAST FRAME vs last picture dB            34.16     34.28     -0.12  not over 1.0 dB under base                0.0  HOLD
+7 frame 0 vs start picture dB              36.46     36.48     -0.02  not over 1.0 dB under base                0.0  HOLD
+8 beside: max step / median (steps)        4.744     4.799    -0.055  posted: line 8 is the tracking shot     0.119  -
+BACKGROUND kept_min (bgkept)               0.760     0.759    +0.001  not lower than base by more than 0.02    0.01  HOLD
+                                        beside the 0.01 of RULE-port-add-1488.txt's background row: arm - base = +0.001 (within 0.01)
+8 PAN (tracking shot): n/a, no tracking shot in this job (one request, seed 44); its background measure is the BACKGROUND row above.
+9 NO NEW ARTIFACT BY EYE: not read [the crops, the difference picture and the difference videos under FOR THE EYE; until read, the cut is not called held]
+PICTURE LINES, numbers only: 1 MISS, 0 owed, of 15 judged rows; line 4 and line 9 wait for the look. VBench: owed (fasth3-score only, never here). Audio listen rows: not here.
+
+FOR THE EYE (read before line 4 decides; line 9). Difference pictures and videos are x8.
+/home/smarton/fasth3/data/t1498/post/look/fur-2x-f8-24-120.png  (1304x1550; lines = frames 8, 24, 120; left base flashun1, right arm flashrp1)
+/home/smarton/fasth3/data/t1498/post/look/diff-x8-f8-24-120-240.png  (1368x844; half size, 2x2 maximum)
+  |arm - base| luma, grey levels: f8 mean 1.317 max 158; f24 mean 1.604 max 139; f120 mean 3.161 max 201; f240 mean 0.711 max 62
+/home/smarton/fasth3/data/t1498/post/look/arm-minus-base-x8.mp4  (|flashrp1 - flashun1| x8, every frame, from the lossless frames)
+/home/smarton/fasth3/data/t1498/post/look/flashun1-ex4s-n243-f6-e-s44-framestep-x8.mp4  (frame minus previous, x8)
+/home/smarton/fasth3/data/t1498/post/look/flashrp1-ex4s-n243-f6-e-s44-framestep-x8.mp4  (frame minus previous, x8)
+raw exports: /home/smarton/fasth3/data/t1498/post/pic/clips/flashun1-ex4s-n243-f6-e-s44-raw.mp4
+             /home/smarton/fasth3/data/t1498/post/pic/clips/flashrp1-ex4s-n243-f6-e-s44-raw.mp4
+
+POST 1498 done: 0 line(s) owed above. Tool outputs and logs: /home/smarton/fasth3/data/t1498/post/pic/ (log/post.log). Not here: VBench (fasth3-score), the audio listen rows, the by-eye read.
+
+CHAIN (commit 7f747c276d2a1a86494c46a91e024043016aac4b)
+rpun.1 job=067 status=completed exit=0 rc=0 box=blx04: clips kept: 5 under flashun1 (base), 5 under flashrp1 (arm), 5 under flashun2 (base again) 03:38 PST
+arm rpun done fail=0 jobs=1: clips kept: 5 under flashun1 (base), 5 under flashrp1 (arm), 5 under flashun2 (base again) 03:38 PST
+arms (0 = the plan is kept): rpun=0; post rc=0; chain fail=0 03:39 PST
+CHAIN1498 DONE

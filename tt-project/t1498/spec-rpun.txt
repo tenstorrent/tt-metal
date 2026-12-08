@@ -1,0 +1,7 @@
+ID=flash-t1498-rpun
+TASK=t1498
+CONFIG=flash-t1498-un-rp-un
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1498
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1498/job1498.sh 7f747c276d2a1a86494c46a91e024043016aac4b 570 wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44-r2,ex4s-n243-f6-e-s44-r3
