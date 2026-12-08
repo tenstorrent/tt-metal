@@ -167,7 +167,8 @@ def _inp_float32(mathop, formats):
 
 
 # Digamma inputs at the fp32 table's 51.005 segment split, in its [51.005, 102] tail, past the
-# x > 102 switch to the log series, and +inf (all but 1e5 exact in Float16_b).
+# x > 102 switch to the log series, and +inf (all but 1e5 exact in Float16_b). +NaN, which passes
+# the x > 102 compare, only in Float32: the Float16_b golden turns NaN into +inf.
 DIGAMMA_SPECIAL_VALUES = (
     51.0,
     60.0,
@@ -180,6 +181,13 @@ DIGAMMA_SPECIAL_VALUES = (
     1.0e5,
     math.inf,
 )
+
+
+def _digamma_special_values(torch_format) -> tuple:
+    return DIGAMMA_SPECIAL_VALUES + (
+        (math.nan,) if torch_format == torch.float32 else ()
+    )
+
 
 # Relative bound on those inputs by output format and side of x = 102: two Float16_b steps; for
 # Float32 the rational tail holds 2**-19 and the 3rd-order log polynomial 2**-11.
@@ -672,10 +680,11 @@ def prepare_inputs_for_operation(
         if mathop == MathOperation.Tanhshrink:
             src_A = _plant_tanhshrink_special_values(src_A)
         if mathop == MathOperation.Digamma:
+            values = _digamma_special_values(src_A.dtype)
             flat = src_A.flatten().clone()
-            flat[: len(DIGAMMA_SPECIAL_VALUES)] = torch.tensor(
-                DIGAMMA_SPECIAL_VALUES, dtype=torch.float32
-            ).to(flat.dtype)
+            flat[: len(values)] = torch.tensor(values, dtype=torch.float32).to(
+                flat.dtype
+            )
             src_A = flat.view(src_A.shape)
     elif mathop in ROUNDING_OPS:
         # [-10, 10] spans both signs so floor/ceil differ from trunc. Overlay op_edge_points()
@@ -2364,14 +2373,17 @@ def run_eltwise_unary_sfpu_quasar(
         ), f"Erf special inputs {[ERF_SPECIAL_VALUES[i] for i in torch.nonzero(bad).flatten().tolist()]}: got {got[bad].tolist()}, want {want[bad].tolist()}"
 
     if mathop == MathOperation.Digamma:
-        n = len(DIGAMMA_SPECIAL_VALUES)
-        x = torch.tensor(DIGAMMA_SPECIAL_VALUES, dtype=torch.float64)
+        values = _digamma_special_values(src_A.dtype)
+        n = len(values)
+        x = torch.tensor(values, dtype=torch.float64)
         got = res_tensor.flatten()[:n].to(torch.float64)
         want = golden_tensor.flatten()[:n].to(torch.float64)
         lo, hi = DIGAMMA_RTOL[formats.output_format]
         rtol = torch.where(x > 102.0, hi, lo)
-        ok = (got == want) | (
-            want.isfinite() & ((got - want).abs() <= rtol * want.abs())
+        ok = (
+            (got == want)
+            | (got.isnan() & want.isnan())
+            | (want.isfinite() & ((got - want).abs() <= rtol * want.abs()))
         )
         assert bool(
             ok.all()
