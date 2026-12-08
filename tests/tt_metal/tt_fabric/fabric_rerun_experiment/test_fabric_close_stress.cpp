@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <map>
 #include <cstdlib>
 #include <string>
 #include <thread>
@@ -147,17 +148,24 @@ TEST(FabricCloseStress, CloseUnderLoad) {
         source_addr, payload_bytes, stop_addr, counter_addr, target.x, target.y, source_addr, mode, router_status_addr,
         static_cast<uint32_t>(EDMStatus::TERMINATED), 64, scratch_addr};
 
-    auto make_program = [&](const Sender& s) {
+    // One program per chip holding that chip's senders: a mesh workload takes one program per coordinate.
+    std::map<distributed::MeshCoordinate, std::vector<const Sender*>> by_chip;
+    for (const auto& s : senders) {
+        by_chip[s.coord].push_back(&s);
+    }
+    auto make_program = [&](const std::vector<const Sender*>& chip_senders) {
         Program program = CreateProgram();
-        auto kernel = CreateKernel(
-            program,
-            "tests/tt_metal/tt_fabric/fabric_rerun_experiment/kernels/close_stress_sender.cpp",
-            s.core,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = compile_args});
-        std::vector<uint32_t> args = {s.dst.chip_id, *s.dst.mesh_id};
-        append_fabric_connection_rt_args(*mesh, s.src, s.dst, s.link, program, s.core, args, CoreType::WORKER);
-        SetRuntimeArgs(program, kernel, s.core, args);
+        for (const Sender* s : chip_senders) {
+            auto kernel = CreateKernel(
+                program,
+                "tests/tt_metal/tt_fabric/fabric_rerun_experiment/kernels/close_stress_sender.cpp",
+                s->core,
+                DataMovementConfig{
+                    .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = compile_args});
+            std::vector<uint32_t> args = {s->dst.chip_id, *s->dst.mesh_id};
+            append_fabric_connection_rt_args(*mesh, s->src, s->dst, s->link, program, s->core, args, CoreType::WORKER);
+            SetRuntimeArgs(program, kernel, s->core, args);
+        }
         return program;
     };
 
@@ -166,12 +174,12 @@ TEST(FabricCloseStress, CloseUnderLoad) {
     // the close waits for (bounded only by TT_METAL_OPERATION_TIMEOUT_SECONDS).
     std::vector<Program> programs;
     distributed::MeshWorkload workload;
-    for (const auto& s : senders) {
+    for (auto& [coord, chip_senders] : by_chip) {
         if (tracked) {
-            workload.add_program(distributed::MeshCoordinateRange(s.coord), make_program(s));
+            workload.add_program(distributed::MeshCoordinateRange(coord), make_program(chip_senders));
         } else {
-            programs.push_back(make_program(s));
-            slow_dispatch::LaunchProgramAsync(*s.device, programs.back(), /*force_slow_dispatch=*/true);
+            programs.push_back(make_program(chip_senders));
+            slow_dispatch::LaunchProgramAsync(*chip_senders.front()->device, programs.back(), /*force_slow_dispatch=*/true);
         }
     }
     if (tracked && !senders.empty()) {
