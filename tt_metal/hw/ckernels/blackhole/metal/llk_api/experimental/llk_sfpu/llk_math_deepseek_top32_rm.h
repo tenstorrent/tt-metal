@@ -18,10 +18,16 @@ inline void llk_math_deepseek_top32_rm_init() {
 }
 
 // Programs ADDR_MOD_6 once for a run of top32 steps called with own_addrmod = false.
-inline void llk_math_deepseek_top32_rm_configure_addrmod() { sfpu::_top32_rm_configure_addrmod_(); }
+inline void llk_math_deepseek_top32_rm_configure_addrmod() {
+    SAN_HOOK(unsupported());
+    sfpu::_top32_rm_configure_addrmod_();
+}
 
-// Restores the ADDR_MOD_6 invariant after a run of top32 steps called with own_addrmod = false.
-inline void llk_math_deepseek_top32_rm_restore_addrmod() { sfpu::_top32_rm_restore_addrmod_(); }
+// Restores the ADDR_MOD_6 invariant (dest += 2) before any op that relies on it.
+inline void llk_math_deepseek_top32_rm_restore_addrmod() {
+    SAN_HOOK(unsupported());
+    sfpu::_top32_rm_restore_addrmod_();
+}
 
 template <bool APPROXIMATE, bool is_fp32_dest_acc_en, bool own_addrmod = true>
 inline void llk_math_deepseek_top32_rm_local_sort(

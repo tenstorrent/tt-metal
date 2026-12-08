@@ -671,28 +671,30 @@ def test_top32_rm_pre_sorted_via_metal_wrappers(
     formats=FORMATS,
     row_elements=[64, 160],
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    via_wrappers=[False, True],
 )
 def test_top32_rm_held_addrmod(
     formats,
     row_elements,
     dest_acc,
+    via_wrappers,
     *,
     is_perf=False,
     perf_report=None,
     run_types=None,
     loop_factor=1,
 ):
-    """The plain mode through the wrappers, with ADDR_MOD_6 held across the whole row.
+    """The plain mode with ADDR_MOD_6 held across the whole row, direct and through the wrappers.
 
-    `llk_math_deepseek_top32_rm_configure_addrmod` runs once after the init, every step runs
-    with own_addrmod = false, and `_restore_addrmod` runs once per row. The chunk copies in
+    `_top32_rm_configure_addrmod_` runs once after the init, every step runs with
+    own_addrmod = false, and `_top32_rm_restore_addrmod_` runs once per row. The chunk copies in
     between must leave ADDR_MOD_6 alone for the answer to stay exact.
     """
     test_top32_rm(
         formats,
         row_elements,
         dest_acc,
-        via_wrappers=True,
+        via_wrappers=via_wrappers,
         held_addrmod=True,
         is_perf=is_perf,
         perf_report=perf_report,
@@ -704,21 +706,24 @@ def test_top32_rm_held_addrmod(
 @parametrize(
     formats=PRE_SORTED_FORMATS,
     row_elements=[1024, 1088, 2048],
+    via_wrappers=[False, True],
 )
 def test_top32_rm_pre_sorted_held_addrmod(
     formats,
     row_elements,
+    via_wrappers,
     *,
     is_perf=False,
     perf_report=None,
     run_types=None,
     loop_factor=1,
 ):
-    """The pre-sorted mode through the wrappers with ADDR_MOD_6 held, transposes and tail included."""
+    """The pre-sorted mode with ADDR_MOD_6 held: 2048 runs a whole-tile transpose and combine inside
+    the held window, 1088 the tail."""
     test_top32_rm_pre_sorted(
         formats,
         row_elements,
-        via_wrappers=True,
+        via_wrappers=via_wrappers,
         held_addrmod=True,
         is_perf=is_perf,
         perf_report=perf_report,
