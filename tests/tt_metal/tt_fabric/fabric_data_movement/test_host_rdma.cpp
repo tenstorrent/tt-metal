@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -27,6 +28,7 @@
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/host_rdma/host_rdma.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
+#include <tt-umd-workload/cluster.hpp>
 
 namespace tt::tt_fabric::fabric_router_tests {
 
@@ -320,11 +322,12 @@ protected:
         }
     }
 
-    // A client attached over the bare UMD cluster, as a process without a Metal device would, posts through every
-    // channel the owner opened toward every other chip.
+    // A client attached over a UMD cluster of its own, as a process without a Metal device would, posts through
+    // every channel the owner opened toward every other chip while the owner's service keeps running.
     void run_attached_client(size_t words) {
         Chip& src = chips_.front();
         std::vector<FabricNodeId> destinations;
+        destinations.reserve(chips_.size());
         for (const auto& chip : chips_) {
             destinations.push_back(chip.node);
         }
@@ -332,10 +335,13 @@ protected:
         owner.open_channels_toward(destinations);
         owner.drain();
         const auto info = owner.info();
+        tt::umd::Cluster cluster(tt::umd::ClusterOptions{.num_host_mem_ch_per_mmio_device = 0});
+        const uint64_t asic = tt::tt_metal::MetalContext::instance().get_cluster().get_unique_chip_ids().at(src.chip);
+        const auto& ids = cluster.get_cluster_description()->get_chip_unique_ids();
+        const auto umd_chip = std::find_if(ids.begin(), ids.end(), [&](const auto& id) { return id.second == asic; });
+        ASSERT_NE(umd_chip, ids.end()) << "chip " << src.chip << " is not in the client's cluster";
         tt::tt_fabric::host_rdma::HostRdmaClient client(
-            std::make_unique<tt::tt_fabric::host_rdma::UmdServiceL1>(
-                *tt::tt_metal::MetalContext::instance().get_cluster().get_driver(), src.chip, info),
-            info);
+            std::make_unique<tt::tt_fabric::host_rdma::UmdServiceL1>(cluster, umd_chip->first, info), info);
         uint32_t seed = 7;
         size_t writes = 0;
         for (const auto& dst : chips_) {
