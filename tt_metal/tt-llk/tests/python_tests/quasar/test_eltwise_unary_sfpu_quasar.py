@@ -1390,6 +1390,11 @@ def assert_sigmoid_edge_result(
 
     ref_nan = torch.isnan(ref)
     close = torch.isclose(res, ref, rtol=SIGMOID_EDGE_RTOL, atol=SIGMOID_EDGE_ATOL)
+    # The pack rounds FLT_MAX to +inf in Float16_b, so the packed reference is accepted too.
+    ref_packed = ref.to(format_dict[variant.formats.output_format]).to(torch.float64)
+    close |= torch.isclose(
+        res, ref_packed, rtol=SIGMOID_EDGE_RTOL, atol=SIGMOID_EDGE_ATOL
+    )
     if mathop == MathOperation.Sigmoid:
         close_to_one = torch.isclose(
             res, torch.ones_like(res), rtol=0.0, atol=SIGMOID_EDGE_ATOL
