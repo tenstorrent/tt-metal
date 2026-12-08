@@ -140,3 +140,34 @@ NEXT (one wake, standard tier), in this order:
 5. Hand off done for re-review 1457 with: the size line, the open items (swaps W1/W2 with a render each way and one case of
    the device test file were NOT run: the update allowed one job; the `_attach_two_time` note; landing, the `landed:` note
    and the note to sulphur are 1457's), and the upstream fault (the daemon swept shared build worktree t1140-land at 13:23 PST).
+
+## Task 1456, state at 16:15 PST 12-07 (run 5344): rows read, misses told, handed to re-review 1457
+
+Land head unchanged: `10155687b2b4` on branch `ttp/t1456-flash-land` (not pushed; the push is re-review 1457's).
+The one broker job ran as blx04 jobs 675 (exit 7, out of time after the cold compile, resumable) and 684 (exit 0).
+Rows: `/home/smarton/fasth3/data/t1456/post/` (script `tt-project/t1456/post1456.sh` in the project root, root commit
+f457b839d586). The three `ROWS flash-port` notes are in `scratch/rows{1,2,3}.txt`.
+
+| row (hedgehog ex4 first+last, seed 44 unless said) | A author | S1 old head | S land head | O land head | verdict |
+|---|---|---|---|---|---|
+| 5.2 latent PCC vs A | - | 0.9887 | 0.9866 | 0.9852 | MISS (line 0.99) |
+| 5.3 luma PSNR vs A, mean / min dB | - | 29.24 / 22.96 | 28.85 / 23.28 | 28.03 / 23.42 | holds |
+| 5.4 frame 0 vs start picture, dB | 36.37 | 36.50 | 36.81 | 36.78 | holds |
+| 5.4 frame 242 vs last picture, dB | 34.14 | 34.15 | 33.24 | 33.14 | at the edge (-1.0) |
+| 5.5 S vs O luma PSNR mean | - | - | 29.59 | - | MISS (line 30) |
+| Y mean luma f8 / f24 / f120 | 122.4 / 121.4 / 120.4 | 122.3 / 121.4 / 120.9 | 121.0 / 120.3 / 120.1 | 120.7 / 120.0 / 119.7 | MISS (line 0.5) |
+| H tracking shot from text, seeds 44 / 42 / 43 | 1.94 / 1.84 / 1.59 | - | 1.67 / 1.79 / 1.60 | - | not worse than A; 2 of 3 over line 8 (1.61) |
+| device s per 10 s clip | 15.9-16.1 | 16.72 | 16.73 (text 14.24-14.47) | 25.33 | target 8.0 |
+
+Finding: the old head (both times embedded on the host, float64) matched A on luma and on the last frame; the land
+head (on-device mix through `MiniMaxH3TwoTime`, what review 1455 asked for) is 1.1-1.7 grey levels darker at frames 8
+and 24 in both arms. Old and land head share the base commit (9ef37adb150f), `step_levels`, `_step_endpoints` and the
+formula; the diff between them is only where `emb_t` and `emb_r` are computed. Cause not found. Suspect, untested: the
+device's float32 `Timesteps` cos / sin and `ttnn.silu` in the two embedders against the host's float64 (every block
+reads this one `temb`, so a small bias repeats in all of them).
+
+Next step (a follow-up, not this task: the coordinator allowed one broker job): one blx04 job on the land head that
+reads `transformer.time_embedding(t, r)` back for the 6 steps' levels and compares it with the old host rows
+(`git show 8dd303a1d6d0:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py`, `MiniMaxH3FlashTimeEmbedding`),
+then renders ex4s seed 44 with the fix and reads row Y, 5.2, 5.4 and 5.5 again. Open besides: swaps W1 / W2 (rule 5.6),
+one case of the device test file, the 2.44 s forward against the author's 2.18 s on the first+last request.
