@@ -1,0 +1,19 @@
+Task 1525, HyperFlow Flash on text requests: do the speed defaults make the background swim?
+Rule and scene line, both written before any clip: RULE-1509.txt and SCENE-1525.txt in this folder.
+Box: blx04 through its broker, every arm of every seed. Jobs: 182 (pilot, O seed 43), 189 (O2), 198 (S), 207 (O seeds 44, 45).
+Pairs: s<seed>-O-left-<arm>-right.mp4 (dense left, arm right; below each, frame minus the one before, times 8). Stills: stills/.
+
+The look
+- Read before the tables: frame 120 of all six pairs. Read after the tables were open: frames 40 and 200 of all six
+  pairs, frame 214 of both seed-45 pair videos, and the strip of frames 192-199.
+- In every one the brick wall is sharp and rigid in each arm, the difference panels show the same brick-edge pattern
+  left and right, with no patch of extra motion and no seams. The three arms of a seed are three different pictures
+  (posters, letters, doors differ). The look turned no verdict.
+
+Two notes on reading the table
+- Seed 45's high swim ratios (S 2.27, O2 4.40) come from 1 of the 58 frame pairs in S and 4 to 5 in O2, where the
+  tool's 12-frame flow slips by one brick on the repeating wall. The median of the pairs and the frame-by-frame
+  reading (section 2) show no gap, and nothing of it is to be seen in the videos. RULE-1509 takes the ratios as written.
+- In all nine clips, the dense ones too, the pan steps twice as far once every 24 frames (frames 52, 76, ... 220;
+  strip stills/step-O45-f192-199.jpg). It is not from the speed defaults. Its cause is not known: a follow-up task.
+

@@ -145,3 +145,25 @@ Exact next step:
    /home/smarton/fasth3/data/t1525/out > TABLE.txt` (post dir and the private folder); it prints the verdict.
 3. SCENE DIVERGENCE: `ttp note --to sulphur` with the rows, the off keys may be dropped on Flash text requests, keys
    quoted. NOT DECIDED: sulphur keeps the off keys; proposal for the user with the pairs and what would decide it.
+
+### 15:20 EST (run 5801): the look closed, the table written, scoring waits detached
+
+- Frame 214 of both seed-45 pair videos read (`post-sc1/check/look/`): same brick-edge pattern in both arms, no patch
+  of extra motion. The look is closed and turned nothing.
+- `TABLE.txt` (head `TABLE-HEAD.txt` + `table1525.py`) is in the post dir and the private folder; VBench rows read
+  "not scored yet", both VERDICT lines read "waits on the VBench background rows".
+- No scoring route at 15:18 EST (`fasth3-score`: route none; yyz2-d26u02 does not answer, yyz2-d35u08 busy with
+  Quad's smoke, exabox connection down). Detached job `vb1525` of run 5801 runs `tt-project/t1525/vb1525.sh`
+  (`fasth3-score --list post-sc1/vb/list`, then the table into both folders), retried every 300 s on exit 75, up to
+  72 times (6 h). Nothing is scored on blx04.
+
+Exact next step at the wake (replaces steps 1 and 2 above):
+1. `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5801/vb1525.rc`. rc 0: read the VERDICT
+   lines and section 3 and 4 of `post-sc1/TABLE.txt` (`grep -n VERDICT`). Ended with 75 (retries used up): start it
+   again the same way, or hand off `waiting` on `tt-project/harness/bin/fasth3-score-bean up`.
+2. SCENE DIVERGENCE (on the export reading; say the lossless reading beside it): `ttp note --to sulphur` with the
+   rows, the off keys may be dropped on Flash text requests, keys quoted (`runp1525.sh` has them). NOT DECIDED:
+   sulphur keeps the off keys; proposal for the user with the pairs and what would decide it. "The defaults are
+   the cause" is already excluded on the swim leg.
+3. result.json: cells vbench-background and sulphur-note; follow-ups: the doubled pan step every 24 frames
+   (`continue:`), bgstab's slip on repeating texture.
