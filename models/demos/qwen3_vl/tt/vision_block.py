@@ -61,6 +61,7 @@ class VisionBlock(LightweightModule):
             state_dict_prefix=args.get_state_dict_prefix("norm1", layer_num),
             weight_cache_path=None if args.dummy_weights else weight_cache_path,
             weight_dtype=ttnn.bfloat16,
+            fp32_dest_acc_en=args.vision_layernorm_fp32_acc,
         )
         # args.dim = 1280
         self.ff_norm = LayerNorm(
@@ -71,12 +72,14 @@ class VisionBlock(LightweightModule):
             state_dict_prefix=args.get_state_dict_prefix("norm2", layer_num),
             weight_cache_path=None if args.dummy_weights else weight_cache_path,
             weight_dtype=ttnn.bfloat16,
+            fp32_dest_acc_en=args.vision_layernorm_fp32_acc,
         )
 
     def forward(
         self,
         x: ttnn.Tensor,
         rot_mats,
+        attn_mask=None,
     ) -> ttnn.Tensor:
         # x is fractured across devices and interleaved in DRAM (for prefill) and sharded in L1 (for decode)
         skip_mem_cfg = ttnn.DRAM_MEMORY_CONFIG
@@ -90,6 +93,7 @@ class VisionBlock(LightweightModule):
         attn_out = self.attention.forward(
             attn_in,
             rot_mats=rot_mats,
+            attn_mask=attn_mask,
         )
 
         # Here x and attn_out are both fractured across devices
