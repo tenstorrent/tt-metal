@@ -674,3 +674,7 @@ Next step (next run):
    `bin/fasth3-gap-row`, one note to sulphur per commit (it keeps the off keys on Flash text requests until task 1525
    has swim rows). If the tip moved under the tested head with product-code changes: one more device job on the rebased head.
 4. Close change 8160 and 8240, `tp-commit` the chain's files in `tt-project/t1526/`, `ttp obligation receipt o569`.
+
+Correction (12:29 EST): the clock times in the section above run about 4 minutes fast (the chain started 12:27 EST, the
+missing-entry note went out about 12:27 EST). The checks rerun has ended: "4 check(s) passed on 4c8f8bd1563f"
+(`state/runs/5708/checks.log`). Hand-off of run 5708: `waiting` on `chain1526.rc`.
