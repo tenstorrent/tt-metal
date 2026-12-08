@@ -314,3 +314,25 @@ Hand-off of run 5517: waiting on `ttp detach --check .../state/runs/5517/jh.rc`.
 - Hand-off: waiting on push-probe.sh, on_pass_cmd after-push.sh (landed note, reply to sulphur, receipt of o569,
   the done hand-off). If after-push.sh exits non-zero: read push-probe.sh's line (exit 3 = rebase conflict, likely
   with task #1487's change to the same files: resolve keeping both, rerun push.sh).
+
+## State at 06:25 PST 12-08 (run 5618): the commit rebased onto task #1487's commit, one job on the rebased head
+- The 05:24 PST push ended exit 75: the push lock was held 900 s by task #1487's push. ltx-rt is now 15bb9b9ec960
+  (task #1487: the two-pass ramp trim, `chroma_ramp.ChromaRampTrim`, key `MINIMAX_H3_CHROMA_RAMP_TRIM`).
+- Rebased by hand in the land worktree, no conflict: fa1194d1e2ca -> **7e2d14559ea111c63e8fccb2dd66014995eb8112**
+  (patch id 51899ef9806241ad before and after; 174 added lines). CPU tests on it: 364 passed (the three related files,
+  B = worktrees/t1140-land). `tt-project/t1482/LAND.sha` holds the new head; tree staged at
+  `/home/smarton/fasth3/data/t1482/tree-7e2d14559ea1`.
+- Job 012's records are set aside: `/home/smarton/fasth3/data/t1482/out/v1tl-fa1194d1e2ca`, rows
+  `/home/smarton/fasth3/data/t1482/rows/dev-v1tl-fa1194d1e2ca.{txt,jsonl}`. The stale push marker is
+  `/home/smarton/fasth3/data/t1482/push.marker.fa1194d1e2ca-rc75`.
+- One blx04 job on the rebased head: chain `jn`, job **111** (the nine clips of job 012, 600 s preemptable), submitted
+  05:57 PST behind sulphur's job 110. Chain end: `tt-project/t1482/jn.done` (0 = clean), results `jn.results`.
+- Next step, one command, run by a worker run: `bash tt-project/t1482/next1482.sh`. It runs
+  `scratch/comparerebase1482.py` through fasth3-cpu (the eight fast clips byte-equal to job 012's in frames and latent;
+  the two-pass clip's latent equal and its frames equal to job 012's after the rebased tree's own ChromaRampTrim),
+  writes `/home/smarton/fasth3/data/t1482/rebase.pass` on a pass and starts the push (push.sh, guard on the new head
+  and on rebase.pass). Exit 0: hand off waiting from `tt-project/t1482/waiting-on-push.json` (retry_when push-probe.sh,
+  on_pass_cmd after-push.sh). Exit 3: read `/home/smarton/fasth3/data/t1482/rebase.out` and the job's log, then judge.
+- If `ttp push` rebases again onto a newer ltx-rt, that is the normal flow: no further device job (the hand-off names
+  the head each proof is on). The lean lane's pass is on fa1194d1e2ca (same patch); the head is under the 400 lines.
+- after-push.sh, done_handoff.py and sulphur-reply.txt carry the rebased head, job 111 and task #1487's landing.
