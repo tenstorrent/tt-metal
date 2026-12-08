@@ -18,6 +18,7 @@ namespace ttml::metal {
 //                       dimension (columns / N).
 //   gather_in0 = true: gathered @ input. The gathered tensor is the first operand [M, K], sharded along its outer
 //                      dimension (rows / M).
+//
 // The second operand is stored [N, K] with transpose_b, else [K, N].
 //
 // persistent_gather_buffer is workspace the size of the whole gathered tensor for the remote stripes; the local stripe

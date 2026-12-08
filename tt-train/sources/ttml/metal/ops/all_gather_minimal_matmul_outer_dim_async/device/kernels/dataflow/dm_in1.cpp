@@ -43,6 +43,7 @@ void kernel_main() {
     constexpr bool sink_in0 = get_compile_time_arg_val(22) == 1;
     constexpr uint32_t in0_sender_semaphore_id = get_compile_time_arg_val(23);
     constexpr uint32_t in0_receiver_semaphore_id = get_compile_time_arg_val(24);
+    constexpr uint32_t batch = get_compile_time_arg_val(25);
     constexpr bool gathered = !gather_in0;  // in1 is the gathered operand
 
     uint32_t argidx = 0;
@@ -66,13 +67,13 @@ void kernel_main() {
     }
     const uint32_t local_stripe = stripe_order[0];
 
-    constexpr auto in1_args = TensorAccessorArgs<25>();
+    constexpr auto in1_args = TensorAccessorArgs<26>();
     const auto in1_reader = TensorAccessor(in1_args, in1_addr);
     constexpr auto out_args = TensorAccessorArgs<in1_args.next_compile_time_args_offset()>();
     const auto out_writer = TensorAccessor(out_args, out_addr, out_tile_size);
     // Only the gathered operand has a persistent buffer and stripe semaphores. A local in1 is one stripe that holds it
     // all, so its buffer accessor is never read and stands in as the input's.
-    constexpr auto pgb_args = TensorAccessorArgs<gathered ? out_args.next_compile_time_args_offset() : 25>();
+    constexpr auto pgb_args = TensorAccessorArgs<gathered ? out_args.next_compile_time_args_offset() : 26>();
     const uint32_t pgb_addr = gathered ? get_arg_val<uint32_t>(argidx++) : in1_addr;
     const auto pgb_reader = TensorAccessor(pgb_args, pgb_addr);
     uint32_t stripe_sem_addrs[ring_size] = {};
@@ -108,12 +109,13 @@ void kernel_main() {
     // before the next one starts, so remote stripes are needed as late as possible.
     constexpr uint32_t local_block_tiles = gather_in0 ? N_block_tiles : M_block_tiles;
     constexpr uint32_t local_tiles = gather_in0 ? N_tiles : M_tiles;
-    using Block = BlockTiles<gather_in0, M_block_tiles, N_block_tiles, piece_tiles, ring_size, hops_before>;
+    using Block =
+        BlockTiles<gather_in0, M_block_tiles, N_block_tiles, piece_tiles, ring_size, hops_before, stripe_tiles, batch>;
     Block block;
     DeferredBlockWrite<Block> deferred;
 
     for (uint32_t outer = 0; outer < outer_blocks; outer++) {
-        block.set_gathered(outer, stripe_order, stripe_tiles, chain_offset, chain_width);
+        block.set_gathered(outer, stripe_order, chain_offset, chain_width);
 
         for (uint32_t inner = 0; inner < inner_blocks; inner++) {
             const uint32_t local_tile = local_start_tile + (inner * local_block_tiles);

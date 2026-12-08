@@ -91,6 +91,7 @@ struct Block {
 struct Problem {
     Shape shape;
     bool gather_in0 = false;  // the first operand is the gathered one, sharded along M; else the second one, along N
+    uint32_t batch = 1;       // in0's batch entries: [batch, 1, M / batch, K]
     // The first operand, [M, K], and the second one stored [N, K], as transpose_b takes it, and stored [K, N].
     std::vector<float> in0;
     std::vector<float> in1_nk;
@@ -212,6 +213,14 @@ xt::xarray<float> stripe_of(const xt::xarray<float>& full, size_t s, size_t widt
     return xt::view(full, xt::all(), xt::range(s * width, (s + 1) * width));
 }
 
+// A device tensor as a matrix: its leading dims fold into the rows.
+xt::xarray<float> to_matrix(const ttnn::Tensor& tensor) {
+    xt::xarray<float> values = ttml::core::to_xtensor(tensor);
+    const size_t columns = values.shape().back();
+    values.reshape({values.size() / columns, columns});
+    return values;
+}
+
 std::vector<tt::tt_metal::GlobalSemaphore> make_semaphores(ttnn::distributed::MeshDevice* device) {
     const auto grid = device->compute_with_storage_grid_size();
     const tt::tt_metal::CoreRangeSet cores(tt::tt_metal::CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
@@ -237,9 +246,14 @@ ttnn::Shape in1_shape(const Shape& s, bool transpose_b) {
     return transpose_b ? ttnn::Shape({s.N, s.K}) : ttnn::Shape({s.K, s.N});
 }
 
-// The gathered tensor's shape: the first operand, [M, K], with gather_in0, else the second one.
-ttnn::Shape gathered_shape(const Shape& s, bool transpose_b, bool gather_in0) {
-    return gather_in0 ? ttnn::Shape({s.M, s.K}) : in1_shape(s, transpose_b);
+// The first operand's shape: [M, K], or with batch entries [batch, 1, M / batch, K].
+ttnn::Shape in0_shape(const Shape& s, uint32_t batch) {
+    return batch == 1 ? ttnn::Shape({s.M, s.K}) : ttnn::Shape({batch, 1, s.M / batch, s.K});
+}
+
+// The gathered tensor's shape: the first operand with gather_in0, else the second one.
+ttnn::Shape gathered_shape(const Shape& s, bool transpose_b, bool gather_in0, uint32_t batch = 1) {
+    return gather_in0 ? in0_shape(s, batch) : in1_shape(s, transpose_b);
 }
 
 // Whether the gathered tensor's stripes are its rows (else its columns).
@@ -253,10 +267,10 @@ ttnn::Tensor scaled_gathered(const Problem& p, bool transpose_b, float scale) {
     for (float& v : g) {
         v *= scale;
     }
-    const auto shard = ttnn::distributed::shard_tensor_to_mesh_mapper(
-        *device, stripes_are_rows(transpose_b, p.gather_in0) ? 0 : 1, kClusterAxis);
-    return ttml::core::from_vector(
-        g, gathered_shape(p.shape, transpose_b, p.gather_in0), device, ttnn::Layout::TILE, shard.get());
+    const ttnn::Shape shape = gathered_shape(p.shape, transpose_b, p.gather_in0, p.batch);
+    const int stripe_dim = static_cast<int>(shape.rank()) - (stripes_are_rows(transpose_b, p.gather_in0) ? 2 : 1);
+    const auto shard = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, stripe_dim, kClusterAxis);
+    return ttml::core::from_vector(g, shape, device, ttnn::Layout::TILE, shard.get());
 }
 
 // The operands of a call: the gathered tensor sharded over the ring, the other operand replicated as the input. The
@@ -267,16 +281,15 @@ struct Operands {
     ttnn::Tensor gathered;
 };
 
-Operands make_operands(const Problem& p, bool transpose_b, uint32_t batch = 1) {
+Operands make_operands(const Problem& p, bool transpose_b) {
     auto* device = &ttml::autograd::ctx().get_device();
     const auto& s = p.shape;
     const auto replicate = ttnn::distributed::replicate_tensor_to_mesh_mapper(*device);
     const bool input_is_in1 = p.gather_in0;
-    const ttnn::Shape in0_shape = batch == 1 ? ttnn::Shape({s.M, s.K}) : ttnn::Shape({batch, 1, s.M / batch, s.K});
     return {
         .input = ttml::core::from_vector(
             input_is_in1 ? (transpose_b ? p.in1_nk : p.in1_kn) : p.in0,
-            input_is_in1 ? in1_shape(s, transpose_b) : in0_shape,
+            input_is_in1 ? in1_shape(s, transpose_b) : in0_shape(s, p.batch),
             device,
             ttnn::Layout::TILE,
             replicate.get()),
@@ -307,7 +320,7 @@ void run_fabric_gather(
             .compute_with_storage_grid_size = matmul_grid.value_or(grid)};
     }
 
-    const ttnn::Shape g_shape = gathered_shape(p.shape, transpose_b, gather_in0);
+    const ttnn::Shape g_shape = gathered_shape(p.shape, transpose_b, gather_in0, p.batch);
     const std::array<ttnn::Tensor, 2> buffers = {
         ttml::core::zeros(g_shape, device), ttml::core::zeros(g_shape, device)};
     const auto semaphores = make_semaphores(device);
@@ -357,11 +370,11 @@ void run_fabric_gather(
         SCOPED_TRACE(testing::Message() << "buffer " << b << " after call " << last);
         std::vector<xt::xarray<float>> shards;
         for (const auto& shard : ttnn::distributed::get_device_tensors(gathered[last])) {
-            shards.push_back(ttml::core::to_xtensor(shard));
+            shards.push_back(to_matrix(shard));
         }
         const auto gathered = ttnn::distributed::get_device_tensors(buffers[b]);
         for (size_t d = 0; d < gathered.size(); ++d) {
-            const xt::xarray<float> buffer = ttml::core::to_xtensor(gathered[d]);
+            const xt::xarray<float> buffer = to_matrix(gathered[d]);
             for (size_t s = 0; s < shards.size(); ++s) {
                 if (s == d) {
                     continue;
@@ -733,6 +746,15 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsSmall) {
     sweep({1024, 512, 256}, true);
 }
 
+TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsBatchEntries) {
+    Problem p = make_problem({3 * 1024, 256, 128}, true);
+    p.batch = 3;
+    const Operands operands = make_operands(p, true);
+    for (const auto topology : {ttnn::ccl::Topology::Ring, ttnn::ccl::Topology::Linear}) {
+        run_fabric_gather(p, operands.input, operands.gathered, 2, true, topology, std::nullopt, 2);
+    }
+}
+
 // Stripes of one to three tiles, so that most chains of the gathered operand are empty, with and without a short last
 // K block (320 = 8 + 2 tiles).
 TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsTinyShapes) {
@@ -952,8 +974,9 @@ TEST_P(AllGatherMinimalMatmulOuterDimAsyncLargeTest, MatchesReference) {
     const LargeCase& c = GetParam();
     const Shape& s = c.shape;
     auto* device = &ttml::autograd::ctx().get_device();
-    const Problem p = make_problem(s, c.gather_in0, device->shape()[kClusterAxis]);
-    const Operands operands = make_operands(p, true, c.batch);
+    Problem p = make_problem(s, c.gather_in0, device->shape()[kClusterAxis]);
+    p.batch = c.batch;
+    const Operands operands = make_operands(p, true);
     const auto grid = device->compute_with_storage_grid_size();
     const size_t available_links = ttnn::operations::ccl::common::get_num_links(*device, kClusterAxis);
     bool ran = false;

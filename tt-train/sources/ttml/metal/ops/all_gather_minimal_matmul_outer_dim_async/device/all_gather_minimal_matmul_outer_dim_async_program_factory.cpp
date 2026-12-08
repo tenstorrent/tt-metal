@@ -169,8 +169,11 @@ AllGatherMinimalMatmulOuterDimAsyncProgramFactory::create_at(
     const bool transpose_b = operation_attributes.transpose_b;
     // in0 is stored [M, K] and in1 [N, K] (transpose_b) or [K, N]; the buffer has the whole gathered operand's shape.
     const uint32_t K = in0_tensor.padded_shape()[-1];
-    // Without gather_in0 all leading dims of the input fold into M.
-    const uint32_t M = gather_in0 ? pgb.padded_shape()[-2] : input_tensor.physical_volume() / K;
+    // M counts the rows of all of in0's batch entries.
+    const uint32_t M = (gather_in0 ? pgb : input_tensor).physical_volume() / K;
+    // The batch entries the kernels map rows for. A gathered in0 is sharded along the rows of every entry, so its
+    // rows are mapped. A local in0's rows are already in the output's order: nothing to map, so the kernels get 1.
+    const uint32_t batch = gather_in0 ? M / pgb.padded_shape()[-2] : 1;
     const uint32_t N = (gather_in0 ? input_tensor : pgb).padded_shape()[transpose_b ? -2 : -1];
     const uint32_t M_tiles = M / tt::constants::TILE_HEIGHT;
     const uint32_t K_tiles = K / tt::constants::TILE_WIDTH;
@@ -348,6 +351,7 @@ AllGatherMinimalMatmulOuterDimAsyncProgramFactory::create_at(
             static_cast<uint32_t>(sink_other),  // sink row: also receive the other operand, with its semaphores
             other_sender_sem,
             other_receiver_sem,
+            batch,
         };
         tt::tt_metal::TensorAccessorArgs(*own_input.buffer()).append_to(args);
         tt::tt_metal::TensorAccessorArgs(*output_tensor.buffer()).append_to(args);
