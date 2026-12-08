@@ -3242,6 +3242,8 @@ PERF_TEST_SCHEMAS_QSR = {
             "topk_fused_stable",
             "topk_k",
             "topk_matrix_width",
+            "topk_merge_m_iter",
+            "topk_merge_only",
             "topk_rank_stamped",
             "topk_sort_direction",
             "topk_split_phase",

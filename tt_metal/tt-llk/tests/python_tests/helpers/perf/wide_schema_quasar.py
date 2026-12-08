@@ -115,6 +115,11 @@ DB_SCHEMA = [
     Column("topk_fused_stable", "bool", True, "configuration"),
     Column("topk_k", "int64", True, "configuration"),
     Column("topk_matrix_width", "int64", True, "configuration"),
+    # Only test_topk_merge_subtile sets these, and it is a Wormhole/Blackhole test, so
+    # on Quasar they carry the TOPK defaults; they are columns here because TOPK emits
+    # them for every test that uses it.
+    Column("topk_merge_m_iter", "int64", True, "configuration"),
+    Column("topk_merge_only", "bool", True, "configuration"),
     Column("topk_rank_stamped", "bool", True, "configuration"),
     Column("topk_sort_direction", "string", True, "configuration"),
     Column("topk_split_phase", "int64", True, "configuration"),
