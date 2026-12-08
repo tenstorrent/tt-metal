@@ -2055,8 +2055,9 @@ void TestConfigBuilder::validate_host_rdma_pattern(
         "Test '{}': a host_rdma request size must be a positive multiple of 16 bytes, got {}.",
         test.name,
         pattern.size.value_or(0));
+    // 'skip_packet_validation' is supported: it builds the receiver without its payload check and measures nothing.
     TT_FATAL(
-        test.performance_test_mode == PerformanceTestMode::NONE && !test.skip_packet_validation,
+        test.performance_test_mode == PerformanceTestMode::NONE,
         "Test '{}': 'source: host_rdma' is not supported in benchmark or latency mode.",
         test.name);
     TT_FATAL(

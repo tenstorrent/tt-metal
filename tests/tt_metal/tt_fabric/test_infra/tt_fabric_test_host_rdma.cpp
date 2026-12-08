@@ -144,21 +144,26 @@ void HostRdmaDriver::drive() {
         bool progressed = false;
 
         // Issue what the stimulus kernels have ready and the receivers have room for, one batch per source chip. A
-        // slot of a receiver's ring has room once the receiver has checked the request that was in it.
+        // slot of a receiver's ring has room once the receiver has checked the request that was in it, or once that
+        // request has completed when the receiver does not check.
         for (auto& [chip, entry] : services_) {
             std::vector<host_rdma::WriteRequest> batch;
             for (HostRdmaFlow& flow : flows_) {
                 if (flow.src_chip != chip || flow.issued == flow.num_requests) {
                     continue;
                 }
-                const uint32_t validated = read_word(cluster, flow.dst_chip, flow.receiver_core, flow.validated_addr);
-                if (validated != flow.validated) {
-                    flow.validated = validated;
-                    progressed = true;
+                if (flow.receiver_checks) {
+                    const uint32_t validated =
+                        read_word(cluster, flow.dst_chip, flow.receiver_core, flow.validated_addr);
+                    if (validated != flow.validated) {
+                        flow.validated = validated;
+                        progressed = true;
+                    }
                 }
+                const uint32_t slots_freed = flow.receiver_checks ? flow.validated : flow.completed;
                 const uint32_t receiver_slots = flow.receiver_ring_bytes / flow.request_bytes;
                 const uint32_t ready = read_word(cluster, flow.src_chip, flow.stimulus_core, flow.wrptr_addr);
-                while (flow.issued < ready && flow.issued - flow.validated < receiver_slots) {
+                while (flow.issued < ready && flow.issued - slots_freed < receiver_slots) {
                     batch.push_back(host_rdma::WriteRequest{
                         .src = {flow.stimulus_core, flow.stimulus_ring_base + flow.stimulus_offset},
                         .dst = flow.dst_node,

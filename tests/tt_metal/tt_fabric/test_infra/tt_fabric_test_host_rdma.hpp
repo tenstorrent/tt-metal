@@ -40,6 +40,10 @@ std::optional<std::string> host_rdma_unsupported_reason(
 // The receiver checks a request's payload some time after the request has completed, and publishes how many it has
 // checked at `validated_addr`. The host issues a request only when the receiver's ring has a checked slot for it, so
 // a flow can be longer than the ring.
+//
+// A receiver built without packet validation (`skip_packet_validation`) reads nothing from its ring and publishes no
+// such count. `receiver_checks` is false for it, and the host then issues a request once the one that was in its slot
+// has completed.
 struct HostRdmaFlow {
     // Source: the stimulus core. Cores are virtual coordinates, addresses are L1 addresses on that core.
     ChipId src_chip = 0;
@@ -59,6 +63,7 @@ struct HostRdmaFlow {
     uint32_t counter_addr = 0;
     uint32_t counter_increment = 1;
     uint32_t validated_addr = 0;
+    bool receiver_checks = true;
 
     // Schedule.
     uint32_t request_bytes = 0;

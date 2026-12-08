@@ -71,6 +71,28 @@ Tests:
     patterns:
       - type: neighbor_exchange
 
+  # The same long flows with the kernels built without packet validation: the receivers do not check payloads, and
+  # the test passes once every request has completed. Nothing is measured.
+  - name: "HostRdmaNeighbourExchangeNoValidation"
+    skip: [wormhole_b0]
+    skip_packet_validation: true
+    fabric_setup:
+      topology: Mesh
+      host_rdma: true
+
+    parametrization_params:
+      num_links: [1]
+      size: [4096]
+
+    defaults:
+      source: host_rdma
+      ftype: unicast
+      ntype: fused_atomic_inc
+      num_packets: 4000
+
+    patterns:
+      - type: neighbor_exchange
+
   # Host RDMA requests between every pair of devices.
   - name: "HostRdmaAllToAll"
     skip: [wormhole_b0]

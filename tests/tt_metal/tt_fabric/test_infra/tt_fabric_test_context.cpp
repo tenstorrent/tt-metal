@@ -1056,6 +1056,8 @@ void TestContext::start_host_traffic_services() {
         pending.flow.stimulus_ring_bytes = layout.ring_bytes;
         pending.flow.wrptr_addr = layout.wrptr_addr;
         pending.flow.rdptr_addr = layout.rdptr_addr;
+        // Matches the receiver kernel compile_programs has just built.
+        pending.flow.receiver_checks = !skip_packet_validation_;
         host_rdma_driver_.add_flow(pending.flow);
     }
     pending_host_rdma_flows_.clear();
