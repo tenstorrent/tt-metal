@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from typing import List
 
 import pytest
 import torch
 from conftest import blackhole_only, skip_for_wormhole
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.device import BootMode
 from helpers.format_config import DataFormat, FormatConfig, is_dest_acc_needed
 from helpers.golden_generators import TILE_DIM, MatmulGolden, get_golden_generator
@@ -22,8 +24,10 @@ from helpers.llk_params import (
 from helpers.matmul_sweep import (
     generate_matmul_dimension_combinations,
     generate_tile_dims,
+    matmul_pack_form,
 )
 from helpers.param_config import (
+    build_param_id,
     flat_axes,
     input_output_formats,
     max_dest_tiles,
@@ -40,16 +44,26 @@ from helpers.test_variant_parameters import (
     MATH_FIDELITY,
     MATMUL_DYN_SECTIONS,
     MATMUL_DYN_SWITCH,
+    MATMUL_FORM_KEYS,
+    MATMUL_FUNC_BLOCKS,
+    MATMUL_K_LOOP,
     MATMUL_NEXT_OP_BASE,
+    MATMUL_PACK_BLOCK,
     MATMUL_PHASE_ELIDE,
+    MATMUL_REUSE_DIR,
     MATMUL_ROW_END_FOLD,
     MATMUL_ROW_MOP,
     MATMUL_STREAM_NARROW,
+    MATMUL_STREAM_Z,
+    MATMUL_UNPACK_TTSYNC,
+    MATMUL_UNPACK_TTSYNC_EXCL,
     NUM_FACES,
     PERF_RUN_TYPE,
     THROTTLE_LEVEL,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
+    matmul_main_form,
+    matmul_two_row_off,
 )
 from helpers.tilize_untilize import tilize_block
 from helpers.utils import passed_test
@@ -106,10 +120,52 @@ ALL_MATMUL_COMBINATIONS = generate_format_aware_matmul_combinations(
 
 MATMUL_AXIS_NAMES = ("formats", "dest_acc", "ct_dim", "rt_dim", "kt_dim")
 
+# Blackhole builds one ELF per block shape (its compile-time block keys), where the run-time dims of main shared one per
+# format: 1 in 16 combinations run on the block keys, one per format, accumulate mode and fidelity in smoke and the rest of
+# them nightly; the others run nightly on main's form, which shares one ELF per format as main did. Every id keeps main's name.
+MATMUL_SMOKE_STRIDE = 16
 
-@parametrize(
-    math_fidelity=ALL_MATH_FIDELITIES,
-    **flat_axes(MATMUL_AXIS_NAMES, ALL_MATMUL_COMBINATIONS),
+
+class _MainFormKt(int):
+    """kt_dim of a nightly test_matmul id: the block runs main's form (see matmul_main_form)."""
+
+
+def _matmul_params():
+    names = ("math_fidelity", *MATMUL_AXIS_NAMES)
+    blackhole = get_chip_architecture() == ChipArchitecture.BLACKHOLE
+    params = []
+    smoke_cells = set()
+    for offset, math_fidelity in enumerate(ALL_MATH_FIDELITIES):
+        for i, combination in enumerate(ALL_MATMUL_COMBINATIONS):
+            values = (math_fidelity, *combination)
+            param_id = build_param_id(names, values)
+            cell = (math_fidelity, str(combination[0]), combination[1])
+            if not blackhole:
+                params.append(pytest.param(*values, id=param_id))
+            elif (i + offset) % MATMUL_SMOKE_STRIDE == 0:
+                smoke = cell not in smoke_cells
+                smoke_cells.add(cell)
+                params.append(
+                    pytest.param(
+                        *values,
+                        id=param_id,
+                        marks=() if smoke else pytest.mark.nightly,
+                    )
+                )
+            else:
+                params.append(
+                    pytest.param(
+                        *values[:-1],
+                        _MainFormKt(values[-1]),
+                        id=param_id,
+                        marks=pytest.mark.nightly,
+                    )
+                )
+    return params
+
+
+@pytest.mark.parametrize(
+    "math_fidelity,formats,dest_acc,ct_dim,rt_dim,kt_dim", _matmul_params()
 )
 # Note: this test is used to test boot modes, that is why it has them piped as default arguments to the test itself
 def test_matmul(
@@ -121,9 +177,13 @@ def test_matmul(
     kt_dim,
     boot_mode=BootMode.DEFAULT,
     row_mop=False,
+    transpose=False,
+    unpack_ttsync=False,
     dest_sync=DestSync.Half,
+    unpack_ttsync_excl=False,
     source="sources/matmul_test.cpp",
     dyn_switch=None,
+    blocks=1,
 ):
     torch_format = format_dict[formats.output_format]
 
@@ -143,10 +203,20 @@ def test_matmul(
     # Calculate all matmul dimensions using helper function
     matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
 
+    # with transpose the unpacker transposes every in1 tile (faces and within faces); the golden multiplies by that
+    golden_B = src_B
+    if transpose:
+        k_dim, n_dim = input_B_dimensions
+        golden_B = (
+            src_B.reshape(k_dim // 32, 32, n_dim // 32, 32)
+            .permute(0, 3, 2, 1)
+            .reshape(-1)
+        )
+
     generate_golden = get_golden_generator(MatmulGolden)
     golden_tensor = generate_golden(
         src_A,
-        src_B,
+        golden_B,
         formats.output_format,
         math_fidelity,
         input_A_dimensions=input_A_dimensions,
@@ -157,7 +227,7 @@ def test_matmul(
         input_B_format=formats.input_format,
     )
 
-    if formats.input_format != DataFormat.Bfp8_b:
+    if not formats.input_format.is_block_float():
         tilized_A = tilize_block(
             src_A, dimensions=input_A_dimensions, stimuli_format=formats.input_format
         )
@@ -169,33 +239,121 @@ def test_matmul(
         tilized_A = src_A
         tilized_B = src_B
 
+    # the two-row scheme runs on the plain block of matmul_test.cpp only
+    two_row_off = (
+        row_mop
+        or unpack_ttsync
+        or transpose
+        or source != "sources/matmul_test.cpp"
+        or matmul_two_row_off(
+            formats,
+            dest_sync,
+            matmul_dims.kt_dim,
+            k_loop=MATMUL_K_LOOP.for_block(
+                formats,
+                dest_acc,
+                math_fidelity,
+                matmul_dims.ct_dim,
+                matmul_dims.rt_dim,
+                matmul_dims.kt_dim,
+            ),
+        )
+    )
+    templates = [
+        MATH_FIDELITY(math_fidelity),
+        *MATMUL_PHASE_ELIDE.for_block(formats, math_fidelity, dest_acc, 0),
+        PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+        DEST_SYNC(dest_sync),
+        THROTTLE_LEVEL(),
+        *([MATMUL_ROW_MOP()] if row_mop else []),
+        *([MATMUL_DYN_SWITCH()] if dyn_switch else []),
+        *([MATMUL_FUNC_BLOCKS()] if blocks > 1 else []),
+        *([MATMUL_UNPACK_TTSYNC()] if unpack_ttsync else []),
+        *([MATMUL_UNPACK_TTSYNC_EXCL()] if unpack_ttsync_excl else []),
+        *(
+            []
+            if unpack_ttsync
+            else MATMUL_UNPACK_TTSYNC.for_block(
+                formats,
+                dest_acc,
+                math_fidelity,
+                matmul_dims.ct_dim,
+                matmul_dims.rt_dim,
+                matmul_dims.kt_dim,
+                dest_sync,
+                two_row_off,
+            )
+        ),
+        *MATMUL_STREAM_NARROW.for_block(
+            formats,
+            dest_acc,
+            dest_sync,
+            matmul_dims.ct_dim,
+            matmul_dims.rt_dim,
+            math_fidelity=math_fidelity,
+        ),
+        *MATMUL_REUSE_DIR.for_block(
+            formats,
+            math_fidelity,
+            matmul_dims.ct_dim,
+            matmul_dims.rt_dim,
+            dest_sync,
+            two_row_off,
+        ),
+        *MATMUL_STREAM_Z.for_block(
+            formats,
+            dest_acc,
+            dest_sync,
+            matmul_dims.ct_dim,
+            matmul_dims.rt_dim,
+            math_fidelity=math_fidelity,
+            kt_dim=matmul_dims.kt_dim,
+            two_row_off=two_row_off,
+        ),
+        *MATMUL_K_LOOP.for_block(
+            formats,
+            dest_acc,
+            math_fidelity,
+            matmul_dims.ct_dim,
+            matmul_dims.rt_dim,
+            matmul_dims.kt_dim,
+        ),
+        *MATMUL_ROW_END_FOLD.for_block(matmul_dims.ct_dim, matmul_dims.rt_dim),
+        *MATMUL_FORM_KEYS.for_block(
+            formats,
+            matmul_dims.kt_dim,
+            matmul_dims.ct_dim,
+            matmul_dims.rt_dim,
+            math_fidelity=math_fidelity,
+            dest_sync=dest_sync,
+            dest_acc=dest_acc,
+            unfuse_one_tile=True,
+            two_row_off=two_row_off,
+        ),
+        MATMUL_PACK_BLOCK(
+            matmul_pack_form(
+                formats,
+                dest_sync,
+                math_fidelity,
+                matmul_dims.rt_dim,
+                matmul_dims.ct_dim,
+                matmul_dims.kt_dim,
+            )
+        ),
+    ]
+    # the nightly ids of test_matmul run main's form, unless LLK_SWEEP_ALL=1 asks for every keyed build
+    if isinstance(kt_dim, _MainFormKt) and os.environ.get("LLK_SWEEP_ALL") != "1":
+        templates = matmul_main_form(templates)
     configuration = TestConfig(
         source,
         formats,
-        templates=[
-            MATH_FIDELITY(math_fidelity),
-            *MATMUL_PHASE_ELIDE.for_block(formats, math_fidelity, dest_acc, 0),
-            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
-            DEST_SYNC(dest_sync),
-            THROTTLE_LEVEL(),
-            *([MATMUL_ROW_MOP()] if row_mop else []),
-            *([MATMUL_DYN_SWITCH()] if dyn_switch else []),
-            *MATMUL_STREAM_NARROW.for_block(
-                formats,
-                dest_acc,
-                dest_sync,
-                matmul_dims.ct_dim,
-                matmul_dims.rt_dim,
-                math_fidelity=math_fidelity,
-            ),
-            *MATMUL_ROW_END_FOLD.for_block(matmul_dims.ct_dim, matmul_dims.rt_dim),
-        ],
+        templates=templates,
         runtimes=[
             NUM_FACES(),
             TILE_COUNT(matmul_dims.output_tile_cnt),
             CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
-            LOOP_FACTOR(1),
-            UNPACK_TRANS_FACES(Transpose.No),
+            LOOP_FACTOR(blocks),
+            UNPACK_TRANS_FACES(Transpose.Yes if transpose else Transpose.No),
         ],
         variant_stimuli=StimuliConfig(
             tilized_A.flatten(),
@@ -205,13 +363,18 @@ def test_matmul(
             formats.output_format,
             tile_count_A=tile_cnt_A,
             tile_count_B=tile_cnt_B,
-            tile_count_res=matmul_dims.output_tile_cnt,
+            tile_count_res=matmul_dims.output_tile_cnt * blocks,
         ),
         dest_acc=dest_acc,
         boot_mode=boot_mode,
+        # the multi block runs (test_matmul_blocks) take compile time formats, so the pack shim reaches llk_pack_block
+        compile_time_formats=blocks > 1,
     )
 
     res_from_L1 = configuration.run().result
+
+    if blocks > 1:
+        golden_tensor = torch.cat([golden_tensor] * blocks)
 
     assert len(res_from_L1) == len(
         golden_tensor
@@ -515,3 +678,30 @@ def test_matmul_dyn_switch_sections(
             res_tensor[section * section_len : (section + 1) * section_len],
             formats.output_format,
         ), f"Section {section} differs from the golden"
+
+
+# Three output blocks of the same matmul on the real buffers, each packed to the next result tiles, on every config whose pack form is a block form: the
+# second and the third block take the W base programming and the W advance of llk_pack_block, which one pass never reaches.
+@pytest.mark.nightly
+@pytest.mark.llk_sweep
+@skip_for_wormhole
+@parametrize(
+    math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi2, MathFidelity.HiFi4],
+    **flat_axes(MATMUL_AXIS_NAMES, ALL_MATMUL_COMBINATIONS),
+    dest_sync=[DestSync.Half, DestSync.Full],
+)
+def test_matmul_blocks(
+    math_fidelity, formats, dest_acc, ct_dim, rt_dim, kt_dim, dest_sync
+):
+    if matmul_pack_form(formats, dest_sync, math_fidelity, rt_dim, ct_dim, kt_dim) == 0:
+        pytest.skip("per-tile pack")
+    test_matmul(
+        math_fidelity,
+        formats,
+        dest_acc,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        dest_sync=dest_sync,
+        blocks=3,
+    )
