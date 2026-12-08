@@ -416,20 +416,27 @@ def test_perf_eltwise_unary_sfpu_erfinv_fp32(
     )
 
 
-# clamp_negative changes the Exp and ExpWithBase kernels only with approx_mode=Yes
-# (sfpu_operations.h: `OPERATION == exponential && APPROX_MODE && CLAMP_NEGATIVE`),
-# and the main sweep builds them with clamp_negative=False. This slice measures the
-# approximate exponential with the clamp, as production calls it.
+# clamp_negative changes the Exp and ExpWithBase kernels in both approximation modes:
+# approx_mode=Yes takes the clamped fast path, and on Wormhole approx_mode=No with a
+# 16-bit Dest passes CLAMP_NEGATIVE to the accurate bf16 exponential (two more
+# instructions per row). The main sweep builds them with clamp_negative=False; this
+# slice measures them with the clamp, as production calls exp_tile.
 @pytest.mark.perf
 @skip_for_quasar
 @parametrize(
     formats=input_output_formats([DataFormat.Float16_b]),
     mathop=[MathOperation.Exp, MathOperation.ExpWithBase],
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    approx_mode=[ApproximationMode.Yes, ApproximationMode.No],
+    # The accurate rows need a 16-bit Dest to take the clamped bf16 path.
+    dest_acc=lambda approx_mode: (
+        [DestAccumulation.No, DestAccumulation.Yes]
+        if approx_mode == ApproximationMode.Yes
+        else [DestAccumulation.No]
+    ),
     input_dimensions=_EXTRA_SLICE_DIMS,
 )
 def test_perf_eltwise_unary_sfpu_exp_clamp_negative(
-    perf_report, formats, mathop, dest_acc, input_dimensions
+    perf_report, formats, mathop, approx_mode, dest_acc, input_dimensions
 ):
     _extra_slice_run(
         perf_report,
@@ -438,6 +445,6 @@ def test_perf_eltwise_unary_sfpu_exp_clamp_negative(
         dest_acc,
         False,
         input_dimensions,
-        approx_mode=ApproximationMode.Yes,
+        approx_mode=approx_mode,
         clamp_negative=True,
     )

@@ -52,14 +52,14 @@ _TYPECAST_PERF_CASES = [
     (DataFormat.UInt16, DataFormat.UInt32, DestAccumulation.No),
     # int32_to_uint16, macro mode-agnostic; Int32 needs 32-bit Dest.
     (DataFormat.Int32, DataFormat.UInt16, DestAccumulation.Yes),
-    # Float32 -> Float16_b: the production setting is dest_acc=Yes (a Float32 input
-    # forces a 32-bit Dest in ttnn.typecast), so it is measured there, not at No.
-    (DataFormat.Float32, DataFormat.Float16_b, DestAccumulation.Yes),
 ]
 
 # The plain-loop 8/16-bit-output typecasts, one row per calculate_typecast_* input, at dest_acc=Yes:
 # ttnn.typecast forces a 32-bit Dest for 32-bit and UInt8 endpoints (preserve_fp32_precision).
 _TYPECAST_PLAIN_LOOP_PERF_CASES = [
+    # Float32 -> Float16_b: the production setting is dest_acc=Yes (a Float32 input
+    # forces a 32-bit Dest in ttnn.typecast), so it is measured there, not at No. A plain loop, no SFPLOADMACRO.
+    (DataFormat.Float32, DataFormat.Float16_b, DestAccumulation.Yes),
     (DataFormat.Float32, DataFormat.UInt8, DestAccumulation.Yes),
     (DataFormat.Int32, DataFormat.UInt8, DestAccumulation.Yes),
     (DataFormat.UInt32, DataFormat.UInt8, DestAccumulation.Yes),

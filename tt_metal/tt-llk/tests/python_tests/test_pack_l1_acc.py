@@ -4,6 +4,7 @@
 import pytest
 import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
+from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
@@ -83,22 +84,10 @@ PACK_L1_ACC_FORMATS = [
 ]
 
 
-def get_pack_l1_acc_dest_acc(formats):
-    """Float32 in and out only with ``dest_acc=Yes``.
-
-    Production accumulates Float32 partials in a 32-bit Dest. At
-    ``dest_acc=No`` Float32 would be promoted to a 16-bit Dest, which is not
-    that configuration.
-    """
-    if formats.input_format == DataFormat.Float32:
-        return [DestAccumulation.Yes]
-    return [DestAccumulation.No, DestAccumulation.Yes]
-
-
 # Shared with perf_pack_l1_acc.py so the two sweeps stay aligned.
 PACK_L1_ACC_SWEEP = dict(
     formats=PACK_L1_ACC_FORMATS,
-    dest_acc=get_pack_l1_acc_dest_acc,
+    dest_acc=get_valid_dest_accumulation_modes,
     l1_acc=[L1Accumulation.No, L1Accumulation.Yes],
     tilize=get_valid_tilize_datacopy,
     tile_dimensions=get_valid_tile_dimensions_pack_l1_acc,

@@ -41,6 +41,8 @@ UNPACK_TRANSPOSE_SWEEP = {
     "unpack_transpose_faces": [Transpose.No, Transpose.Yes],
     "unpack_transpose_within_face": [Transpose.No, Transpose.Yes],
     "input_dimensions": [[128, 128]],
+    # Tiles between unpack_A_init calls: 0 inits once, 1 before every tile, 2 before every other tile.
+    "unpack_reinit_period": [0, 1, 2],
 }
 
 
@@ -196,10 +198,12 @@ def test_unpack_transpose(
     unpack_transpose_faces,
     unpack_transpose_within_face,
     input_dimensions,
+    unpack_reinit_period,
 ):
     _run_unpack_transpose(
         formats,
         unpack_transpose_faces,
         unpack_transpose_within_face,
         input_dimensions,
+        unpack_reinit_period=unpack_reinit_period,
     )
