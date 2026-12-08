@@ -118,10 +118,8 @@ class ErgoDecoderLayer:
         """``post_norm(branch) + c * residual``; ``post_norm`` carries the branch gate in its gamma."""
         normed = self._norm(branch, post_norm)
         branch.deallocate(True)
-        scaled = ttnn.multiply(residual, residual_scale)
-        out = ttnn.add(normed, scaled)
+        out = ttnn.addcmul(normed, residual, residual_scale)
         normed.deallocate(True)
-        scaled.deallocate(True)
         return out
 
     def __call__(
