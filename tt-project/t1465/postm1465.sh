@@ -43,7 +43,7 @@ pair() {  # pair <P1|P2> <plan token of arm D> <frames>
     dn=$(basename $d .yuv); hn=$(basename $h .yuv)
     if [ ! -s $R/NOISE-$p.txt ]; then
         ref=; [ $p = P2 ] && ref=$REF/noise-s44/noise.json
-        python3 -I $T/t1465/hostmix1465.py noise $O/$dn.json $O/$hn.json $ref > $R/tmp/NOISE-$p.txt 2>> $R/log/rows.err && mv $R/tmp/NOISE-$p.txt $R/NOISE-$p.txt || log "FAILED noise $p"
+        "$PY" -I $T/t1465/hostmix1465.py noise $O/$dn.json $O/$hn.json $ref > $R/tmp/NOISE-$p.txt 2>> $R/log/rows.err && mv $R/tmp/NOISE-$p.txt $R/NOISE-$p.txt || log "FAILED noise $p"
     fi
     for y in $d $h; do
         n=$(basename $y .yuv); c=$R/clips/$n-raw.mp4
@@ -71,7 +71,7 @@ pair() {  # pair <P1|P2> <plan token of arm D> <frames>
             [ -s $R/steps/$n.json ] || { "$CPU" "$PY" -I "$T/t1429/steps1429.py" rows $R/tmp/$n.steps.json $d $F/$n.yuv $FR/ex4-first.png $FR/ex4-last.png >> $R/log/steps.log 2>&1 </dev/null \
                 && mv $R/tmp/$n.steps.json $R/steps/$n.json || log "FAILED steps $n"; }
         done
-        [ -s $R/VERDICT-P1.txt ] || { python3 -I $T/t1465/hostmix1465.py verdict $R/PAIR-P1.json $R/steps/$dn.json $R/steps/$hn.json > $R/tmp/VERDICT-P1.txt 2>> $R/log/rows.err \
+        [ -s $R/VERDICT-P1.txt ] || { "$PY" -I $T/t1465/hostmix1465.py verdict $R/PAIR-P1.json $R/steps/$dn.json $R/steps/$hn.json > $R/tmp/VERDICT-P1.txt 2>> $R/log/rows.err \
             && mv $R/tmp/VERDICT-P1.txt $R/VERDICT-P1.txt || log "FAILED verdict P1"; }
         if [ ! -s $R/CRISP-P1.txt ]; then
             rm -f $R/tmp/crisp-P1.jsonl
