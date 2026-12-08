@@ -489,7 +489,9 @@ FORCE_INLINE DfbImplicitSyncTxnMasks setup_dfb_implicit_sync(uint32_t tt_l1_ptr*
     const uint32_t t_before_ie = rdcycle();
     // Pending bits survive across programs. A program without implicit sync still raises them on DFB ids, and the
     // handler serves every pending bit, enabled or not, acking tiles nobody posted. Wipe the DFB id range (W0C) first.
-    constexpr uint64_t dfb_txn_id_bits = 0xFFFFFFFFULL & ~((1ULL << DFB_TXN_ID_BASE) - 1);
+    // The writes below pack the ids into one 32-bit half of the IP registers.
+    static_assert(HW_TXN_ID_MAX < 32, "DFB txn ids must fit 32 bits");
+    constexpr uint64_t dfb_txn_id_bits = ((1ULL << (HW_TXN_ID_MAX + 1)) - 1) & ~((1ULL << DFB_TXN_ID_BASE) - 1);
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(
         OVERLAY_RD_CMD_BUF,
         TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_PER_TR_ID_IP_1_REG_OFFSET / 8,
