@@ -2093,3 +2093,104 @@ def test_indexer_score_ring4_fused_valid_end_varies_across_trace_replays():
             finally:
                 ttnn.release_trace(submesh, trace_id)
         _close_ring4_ccl(parent, submesh, stall_group)
+
+
+# Mistral Large 4's score shape: 32 resident heads, bfloat8_b q and K. The fp32-DEST circular buffers bound the key
+# chunk, and the q and gate-weight buffers scale with q_chunk_size, so each q chunk has its own largest key chunk
+# (DSA_INDEXER_CONFIG): 256 at q_chunk 32, 192 at 64. The refusal cases (288 / 256: 1.58 / 1.63 MB of CBs) exceed the
+# whole 1.5 MiB of L1, so they are refused whatever the CB base and L1_SMALL reservations. A one-tile key chunk (KC=1)
+# takes the compute kernel's unbatched (qk_col_batch 1) head accumulation.
+_FP32_DEST_HEADS = 32
+_FP32_DEST_CASES = (
+    pytest.param(32, 256, 288, id="qc32-kc256"),
+    pytest.param(64, 192, 256, id="qc64-kc192"),
+    pytest.param(32, 32, None, id="qc32-kc32"),
+)
+
+
+def _bfp8_round_trip(t):
+    """Host bfloat8_b quantization in the device's tile layout (no device): the values the op actually scores."""
+    return ttnn.to_torch(ttnn.from_torch(t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).to(t.dtype)
+
+
+@pytest.mark.parametrize("q_chunk_size, k_chunk_size, k_chunk_too_large", _FP32_DEST_CASES)
+def test_indexer_score_ring4_fused_fp32_dest_acc_beats_bf16(
+    expect_error, q_chunk_size, k_chunk_size, k_chunk_too_large
+):
+    """fp32 DEST (compute_kernel_config.fp32_dest_acc_en) accumulates q.k and the 32-head sum in fp32: on inputs whose
+    heads add to a large common offset (as Mistral Large 4's layer 8 does), it meets the op's accuracy contract
+    against an exact score of the same bfloat8_b q and K and its error is clearly below bf16 DEST's, with the same
+    -inf map; both at HiFi2. A k_chunk_size whose buffers exceed all of L1 is refused with the knob named."""
+    heads = _FP32_DEST_HEADS
+    chunk_start = QB_HISTORY
+    g = torch.Generator().manual_seed(2025)
+    # A shared positive direction in q and K gives every head a large positive dot; mostly positive gates sum them
+    # into a common offset with small spread; some gates stay negative (check_neg).
+    q_g = (torch.randn(1, heads, CHUNK_GLOBAL, 128, generator=g) * 0.5 + 0.5).bfloat16()
+    k_nat = (torch.randn(1, 1, T, 128, generator=g) * 0.5 + 0.5).bfloat16()
+    w_g = (torch.randn(1, 1, CHUNK_GLOBAL, heads, generator=g) * 0.05 + 0.03).bfloat16()
+    q_exact, k_exact = _bfp8_round_trip(q_g), _bfp8_round_trip(k_nat)
+    ref = _per_sp_ref(q_exact, k_exact, w_g, RING, chunk_start)
+    masked = ref == float("-inf")
+
+    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
+    try:
+        shard = ttnn.ShardTensorToMesh(submesh, dim=2)
+        q_dev = ttnn.from_torch(q_g, device=submesh, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b, mesh_mapper=shard)
+        w_dev = to_device(w_g, submesh, mesh_mapper=shard)
+        k_local = _shard_k(submesh, k_nat, dtype=ttnn.bfloat8_b)
+        k_gathered = _persistent_buffer(submesh, torch.zeros_like(k_nat), dtype=ttnn.bfloat8_b)
+
+        def score(fp32_dest_acc, k_chunk_size=k_chunk_size):
+            out = ttnn.experimental.ring_indexer_score_dsa(
+                q_dev,
+                k_gathered,
+                w_dev,
+                k_local,
+                ccl_semaphores,
+                cluster_axis=SP_AXIS,
+                topology=ttnn.Topology.Linear,
+                num_links=1,
+                ag_sub_device_id=subdevice_id,
+                chunk_start_idx=chunk_start,
+                program_config=ttnn.IndexerScoreProgramConfig(
+                    q_chunk_size=q_chunk_size, k_chunk_size=k_chunk_size, head_group_size=0
+                ),
+                compute_kernel_config=ttnn.init_device_compute_kernel_config(
+                    submesh.arch(),
+                    math_fidelity=ttnn.MathFidelity.HiFi2,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=fp32_dest_acc,
+                    packer_l1_acc=False,
+                ),
+            )
+            ttnn.synchronize_device(submesh, sub_device_ids=stall_group)
+            return ttnn.to_torch(out, mesh_composer=ttnn.ConcatMeshToTensor(submesh, dim=2)).float()
+
+        outs = {fp32_dest_acc: score(fp32_dest_acc) for fp32_dest_acc in (False, True)}
+        rms, pcc = {}, {}
+        for fp32_dest_acc, out in outs.items():
+            err = out[~masked] - ref[~masked]
+            rms[fp32_dest_acc] = err.pow(2).mean().sqrt().item()
+            pcc[fp32_dest_acc] = torch.corrcoef(torch.stack([out[~masked].flatten(), ref[~masked].flatten()]))[
+                0, 1
+            ].item()
+        offset = ref[~masked].mean().item()
+        logger.info(
+            f"ring4 fused fp32 DEST q_chunk {q_chunk_size} k_chunk {k_chunk_size}: error rms / PCC bf16 DEST "
+            f"{rms[False]:.4f} / {pcc[False]:.6f} vs fp32 DEST {rms[True]:.4f} / {pcc[True]:.6f} (mean score "
+            f"{offset:.2f}, bf16 ulp there {2.0 ** (torch.tensor(offset).log2().floor().item() - 7):.4f})"
+        )
+        # fp32 DEST meets the op's accuracy contract on inputs built to stress the bf16 head sum; bf16 DEST keeps the
+        # exact -inf map and is the error baseline.
+        assert_indexer_match(outs[True], ref, CHUNK_GLOBAL, T, check_neg=True)
+        assert torch.equal(outs[False] <= torch.finfo(torch.bfloat16).min, masked)
+        # Measured on Blackhole at q_chunk 32 / k_chunk 256: rms 0.130 vs 0.254 (ratio 0.51; PCC 1.000000 vs 0.998892).
+        # The bound keeps margin for the bf16 output rounding both arms share.
+        assert rms[True] <= 0.75 * rms[False], f"fp32 DEST error {rms[True]} not clearly below bf16's {rms[False]}"
+
+        if k_chunk_too_large is not None:
+            with expect_error(RuntimeError, "reduce k_chunk_size"):
+                score(True, k_chunk_size=k_chunk_too_large)
+    finally:
+        _close_ring4_ccl(parent, submesh, stall_group)
