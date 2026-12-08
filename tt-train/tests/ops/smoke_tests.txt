@@ -49,7 +49,6 @@ SplitHeadsTest.RoundTripsThroughHeadsFusion
 
 # Embedding, linear, and convolution
 EmbeddingOpTest.EmbeddingForwardBackward
-PositionalEmbeddingTest.NonTrainableEmbedding
 LinearOpTest.TTNNLargeLinearOpWithBias
 Conv3dOpTest.ForwardBackwardNoBias
 
