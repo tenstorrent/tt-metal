@@ -26,7 +26,7 @@ echo $$ > $PIDF
 # and O and the 4 s twins.
 CAP=${T1474_CAP:-24}
 case $LABEL in
-flashd*|flashp*|flashx*|flashv*|flashld*|flashlp*|flashlv*|flashbv*) SHA=${T1474_SHA:?the head the job runs}; RUN=run1474.sh; TREE="Flash port head" ;;
+flashd*|flashp*|flashx*|flashv*|flashld*|flashlp*|flashlv*|flashlt*|flashbv*) SHA=${T1474_SHA:?the head the job runs}; RUN=run1474.sh; TREE="Flash port head" ;;
 *) echo "unknown label $LABEL"; exit 2 ;;
 esac
 source $P/harness/templates/chain/chainlib.sh
