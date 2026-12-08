@@ -200,8 +200,26 @@ def check_roles(code):
 
 
 _STOCH_RND_CALL = re.compile(r"\b(?:TT_OP|TTI|TT)_SFP_STOCH_RND\s*\(")
-_LREG = re.compile(r"^(?:(?:ckernel::)?p_sfpu::LREG(\d+)|(\d+))$")
-_FLOAT_MOD1 = re.compile(r"^(?:\w+::)*\w*FP32_TO_\w+$|^[012367]$")
+_LREG_NAME = re.compile(r"^(?:ckernel::)?p_sfpu::LREG(\d+)$")
+_C_INT = re.compile(r"^(0[xX][0-9a-fA-F]+|\d+)[uUlL]*$")
+_FLOAT_MOD1_NAME = re.compile(r"^(?:\w+::)*\w*FP32_TO_\w+$")
+
+
+def _c_int(text):
+    """The value of a C integer literal (decimal, hex or octal, any u/l suffix), else None."""
+    if not (m := _C_INT.match(text)):
+        return None
+    digits = m.group(1)
+    return (
+        int(digits, 16)
+        if digits[:2] in ("0x", "0X")
+        else int(digits, 8 if digits[0] == "0" else 10)
+    )
+
+
+def _lreg(text):
+    m = _LREG_NAME.match(text)
+    return int(m.group(1)) if m else _c_int(text)
 
 
 def check_stoch_rnd_vb(code):
@@ -209,10 +227,13 @@ def check_stoch_rnd_vb(code):
         args = _split_args(code, m.end() - 1)
         if not args or len(args) != 6:
             continue
-        vb, vd = (_LREG.match(args[k][0].strip()) for k in (2, 4))
-        if not _FLOAT_MOD1.match(args[5][0].strip()) or not vb or not vd:
+        vb, vd, mod1 = (args[k][0].strip() for k in (2, 4, 5))
+        if not (_FLOAT_MOD1_NAME.match(mod1) or _c_int(mod1) in (0, 1, 2, 3, 6, 7)):
             continue
-        if int(vb.group(1) or vb.group(2)) < 8 and int(vd.group(1) or vd.group(2)) < 12:
+        vb_n, vd_n = _lreg(vb), _lreg(vd)
+        if vb_n is None or vd_n is None:
+            continue
+        if vb_n < 8 and vd_n < 12:
             yield _line(code, args[2][1]), (
                 f"SFP_STOCH_RND VB is `{args[2][0].strip()}`; the float flavors don't read it,"
                 " name p_sfpu::LCONST_0"

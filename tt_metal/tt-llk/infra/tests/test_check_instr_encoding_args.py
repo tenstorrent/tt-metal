@@ -274,8 +274,10 @@ def test_forwarded_constant_is_not_checked(tmp_path, stmt):
         "TTI_SFP_STOCH_RND(0, 0, 9, 2, 2, 1);",
         # integer flavor: VB is the shift amount
         "TTI_SFP_STOCH_RND(0, 0, p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_INT32_TO_UINT8);",
-        # SFPLOADMACRO instruction template
+        # SFPLOADMACRO instruction template, however the literals are spelled
         "TTI_SFP_STOCH_RND(0, 0, 0, 0, 14, 7);",
+        "TTI_SFP_STOCH_RND(0, 0, 0u, 0, 0xE, 0x7);",
+        "TTI_SFP_STOCH_RND(0, 0, 0x9, 2, 2, 1u);",
         # not a register this check can name
         "TT_SFP_STOCH_RND(0, 0, vb, 0, 0, 1);",
     ],
@@ -289,6 +291,9 @@ def test_stoch_rnd_vb_clean(tmp_path, stmt):
     "stmt, fragment",
     [
         ("TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);", "SFP_STOCH_RND VB is `0`"),
+        ("TTI_SFP_STOCH_RND(0, 0, 0u, 2, 2, 1);", "SFP_STOCH_RND VB is `0u`"),
+        ("TTI_SFP_STOCH_RND(0, 0, 0x0, 2, 0x2, 0x1);", "SFP_STOCH_RND VB is `0x0`"),
+        ("TTI_SFP_STOCH_RND(0, 0, 00, 2, 2UL, 06);", "SFP_STOCH_RND VB is `00`"),
         (
             "TTI_SFP_STOCH_RND(0, 0, p_sfpu::LREG0, p_sfpu::LREG3, p_sfpu::LREG3, sfpi::SFPSTOCHRND_MOD1_FP32_TO_SMAG16);",
             "SFP_STOCH_RND VB is `p_sfpu::LREG0`",
