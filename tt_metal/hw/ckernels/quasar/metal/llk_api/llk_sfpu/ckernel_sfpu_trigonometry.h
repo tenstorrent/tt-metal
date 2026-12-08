@@ -150,7 +150,7 @@ sfpi_inline sfpi::vFloat sfpu_tan_bf16(sfpi::vFloat a, sfpi::vInt i, C2 c2, C1 c
 // sfpu_tan_fp32 / sfpu_tan_bf16; each is an sfpi::vFloat the caller bound before the loop (LReg-resident)
 // or a literal, which materialises at its use.
 template <bool is_fp32_dest_acc_en, int ITERATIONS, typename RB, typename... C>
-inline void _calculate_tangent_rows_(RB rb, C... c) {
+sfpi_inline void _calculate_tangent_rows_(RB rb, C... c) {
     // Constants for four-stage Cody-Waite reduction with -PI/2 = P0 + P1 + P2 + P3
     const float P0 = -0x1.92p+0f;   // representable as bf16
     const float P1 = -0x1.fbp-12f;  // representable as fp16
@@ -163,11 +163,8 @@ inline void _calculate_tangent_rows_(RB rb, C... c) {
 
         // j = round(v / (PI/2))
         // j = v * (2/PI) + 1.5*2**23 shifts the mantissa bits to give round-to-nearest.
-        // Workaround for SFPI's insistence on generating SFPADDI+SFPMUL instead of SFPLOADI+SFPMAD here.
-        // See tenstorrent/tt-metal#67160.
         sfpi::vFloat rounding_bias = rb;
-        sfpi::vFloat j =
-            __builtin_rvtt_sfpmad(v.get(), inv_pio2.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+        sfpi::vFloat j = v * inv_pio2 + rounding_bias;
 
         // We need the LSB of the integer later, to determine the sign of the result.
         i = sfpi::as<sfpi::vInt>(j);
@@ -244,15 +241,12 @@ inline void calculate_sine() {
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat v = sfpi::dst_reg[0];
 
-        // Workaround for SFPI's insistence on generating SFPADDI+SFPMUL instead of SFPLOADI+SFPMAD here.
-        // See tenstorrent/tt-metal#67160.
         sfpi::vFloat rounding_bias = sfpi::sFloat16b(0x1.8p23f);
         sfpi::vFloat inv_pi = sfpi::vConstFloatPrgm2;
 
         // Compute j = round(v / PI).
         // First, j = v * (1 / PI) + 1.5*2^23 shifts the mantissa bits to give round-to-nearest.
-        sfpi::vFloat j =
-            __builtin_rvtt_sfpmad(v.get(), inv_pi.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+        sfpi::vFloat j = v * inv_pi + rounding_bias;
 
         // At this point, the mantissa bits of j contain the integer.
         // Store for later; the LSB determines the sign of the result.
