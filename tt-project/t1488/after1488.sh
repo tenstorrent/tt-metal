@@ -89,7 +89,7 @@ vbmsg = open(d + "/vb-msg.txt").read().strip() + " " if os.path.exists(d + "/vb-
 msg = (f"Both Flash first + last cells are on ltx-rt, each as its own landing, and sulphur is told of each. "
        f"10 s: {url}{s10}, 15.16 s a call against 16.51 s on blx04 (the author's table says 15.22 s). "
        f"15 s: {url}{s15}, 29.18 s a clip against 29.79 s (the author's table says 27.77 s, so 1.41 s is still open); "
-       "it went on with one missed line told: luma at frame 120 reads +1.80 grey levels where two dense arms differ "
+       "it went on with its missed lines told: luma at frame 120 reads +1.80 grey levels where two dense arms differ "
        "by 0.63. Off key for both: MINIMAX_H3_AGMM_TABLE_FLOOR=0. "
        + ("VBench rows for both cells are still owed: no scoring host has answered. " if vb_owed else vbmsg)
        + "Against the 10 s clip targets the Flash call is about 7.2 s over 8.0 s and 11.5 s over 3.7 s; the open cut "
