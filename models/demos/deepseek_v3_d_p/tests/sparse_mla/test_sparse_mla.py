@@ -1129,6 +1129,28 @@ def test_sparse_mla_indexer_reuse_chunked(
     )
 
 
+# The dispatch-off twin on LoudBox's SP2xTP4 mesh only: Galaxy runs it on the 4x4 stage (test_sparse_mla_4x4_stage).
+SPARSE_REUSE_DISPATCH_OFF_CASES = [c for c in SPARSE_REUSE_CASES if c.values[1] == (2, 4)]
+
+
+@pytest.mark.parametrize(
+    "variant, mesh_device, seq_len, device_params",
+    SPARSE_REUSE_DISPATCH_OFF_CASES,
+    indirect=["variant", "mesh_device", "device_params"],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
+@pytest.mark.timeout(0)
+def test_sparse_mla_indexer_reuse_dispatch_off_chunked(
+    mesh_device, seq_len, device_params, variant, config_only, ds_layer, ds_checkpoint, ds_repo, monkeypatch
+):
+    """test_sparse_mla_indexer_reuse_chunked with shared layers gathering the whole prefix instead of receiving it
+    through sparse_kv_dispatch, which isolates the dispatch on meshes that enable it."""
+    monkeypatch.setattr(mla_module, "sparse_kv_dispatch_supported", lambda *_: False)
+    run_sparse_mla_indexer_reuse_case(
+        variant, config_only, mesh_device, seq_len, device_params, ds_layer, ds_checkpoint, ds_repo
+    )
+
+
 # Two production-size chunks (5120) on the production 8x4 TorusXY mesh (the dispatch runs on any 2D fabric).
 SPARSE_DISPATCH_LAYERS_CASES = [
     c for c in _sparse_cases([10240], anchor_only=True) if "glm_5_3" in c.id and "shape-8x4" in c.id
