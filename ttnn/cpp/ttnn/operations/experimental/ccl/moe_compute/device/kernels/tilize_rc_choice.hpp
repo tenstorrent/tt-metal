@@ -25,6 +25,8 @@
 
 #include <stdint.h>
 
+#include "internal/risc_attribs.h"
+
 namespace moe_rc {
 
 constexpr uint32_t kGroupMax = 64;   // experts of a dispatch group
@@ -76,13 +78,13 @@ inline bool setup(const uint16_t* table, uint32_t group, uint32_t pos, Group& g)
     return g.nrep != 0;
 }
 
-inline void pack_hist(volatile uint32_t* dst, const uint32_t* hist) {
+inline void pack_hist(volatile tt_l1_ptr uint32_t* dst, const uint32_t* hist) {
     for (uint32_t j = 0; j < kHistWords; ++j) {
         dst[j] = hist[2 * j] | (hist[2 * j + 1] << 16);
     }
 }
 
-inline void add_hist(uint32_t* hist, const volatile uint32_t* src) {
+inline void add_hist(uint32_t* hist, const volatile tt_l1_ptr uint32_t* src) {
     for (uint32_t j = 0; j < kHistWords; ++j) {
         const uint32_t v = src[j];
         hist[2 * j] += v & 0xFFFF;

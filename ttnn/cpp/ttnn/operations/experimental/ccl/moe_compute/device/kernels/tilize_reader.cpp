@@ -1060,7 +1060,8 @@ void kernel_main() {
         counts_ptr[experts_per_device] = num_activated_tokens;
         if constexpr (rc_choice) {
             if (rc_on) {
-                moe_rc::pack_hist(counts_ptr + experts_per_device + 1, rc_hist);
+                moe_rc::pack_hist(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counts_ptr + experts_per_device + 1), rc_hist);
             }
         }
 

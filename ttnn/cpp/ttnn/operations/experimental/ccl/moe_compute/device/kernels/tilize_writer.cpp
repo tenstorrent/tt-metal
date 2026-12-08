@@ -463,7 +463,8 @@ void kernel_main() {
     }
     if constexpr (rc_choice) {
         if (rc_on) {
-            moe_rc::pack_hist(brisc_counts_ptr + experts_per_device, rc_hist);
+            moe_rc::pack_hist(
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(brisc_counts_ptr + experts_per_device), rc_hist);
         }
     }
     cb_brisc_expert_counts.push_back(one_page);
