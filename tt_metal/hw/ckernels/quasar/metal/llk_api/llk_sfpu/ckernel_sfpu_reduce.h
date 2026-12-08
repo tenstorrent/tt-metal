@@ -188,7 +188,7 @@ inline void reduce_int_average_col() {
  */
 template <PoolType POOL_TYPE, std::uint32_t MODE, bool IS_INT, std::uint32_t LREG, std::uint32_t TOP>
 inline void reduce_col_top_face_in_place() {
-    static_assert(LREG + 3 <= p_sfpu::LREG7, "the top face needs 4 consecutive LREGs");
+    static_assert(LREG <= p_sfpu::LREG3, "a column register is LREG0-3; LREG4-7 are the bottom face's scratch");
 
     TTI_SFPLOAD(LREG + 0, MODE, ADDR_MOD_7, 0 /* done */, TOP + 0 * REDUCE_ROWS_PER_LOAD);
     TTI_SFPLOAD(LREG + 1, MODE, ADDR_MOD_7, 0 /* done */, TOP + 1 * REDUCE_ROWS_PER_LOAD);
@@ -204,10 +204,18 @@ inline void reduce_col_top_face_in_place() {
  * @brief Reduce a column group's bottom face through LREG4-7 and fold it into the group's
  *        column register.
  *
+ * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
+ * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref reduce_sfpmem_mode
+ * @tparam IS_INT: Whether operands are integers
+ * @tparam LREG: The group's column register, values = <LREG0..LREG3>. LREG4-7 are this helper's
+ *         own scratch, so a column register there would be clobbered before the final fold.
+ * @tparam BOT: Dest address of the bottom face's first row group
  * @note Runs only after every top face has collapsed into LREG0-3, since it clobbers LREG4-7.
  */
 template <PoolType POOL_TYPE, std::uint32_t MODE, bool IS_INT, std::uint32_t LREG, std::uint32_t BOT>
 inline void reduce_col_bottom_face_into() {
+    static_assert(LREG <= p_sfpu::LREG3, "a column register is LREG0-3; LREG4-7 are this helper's scratch");
+
     TTI_SFPLOAD(p_sfpu::LREG4, MODE, ADDR_MOD_7, 0 /* done */, BOT + 0 * REDUCE_ROWS_PER_LOAD);
     TTI_SFPLOAD(p_sfpu::LREG5, MODE, ADDR_MOD_7, 0 /* done */, BOT + 1 * REDUCE_ROWS_PER_LOAD);
     TTI_SFPLOAD(p_sfpu::LREG6, MODE, ADDR_MOD_7, 0 /* done */, BOT + 2 * REDUCE_ROWS_PER_LOAD);
