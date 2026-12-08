@@ -275,19 +275,39 @@ All of them run `memory_efficient` (gradient checkpointing).
 
 ## Bringing up a model
 
-A HuggingFace model of a type ttml doesn't build yet:
+A bring-up makes a model ttml.training trains, and a training server offers, from a package of its own. It delivers,
+registered from its plug-in (see [Plug-ins](#plug-ins)):
 
-1. Write the ttml model and its HF layout: each parameter's HF tensors (`ttml.models.hf.HfTensors`), in the row order
-   the model holds them. Llama's (`ttml.models.llama.hf_layout`) and Qwen3's are examples.
-2. Register it: `ttml.models.register_hf_model("<model_type>", HfArchitecture(...))`, from a plug-in. A second
-   implementation of an architecture ttml has registers under its own name; `transformer_config.model_type` picks it.
-3. `ttml.models.check_hf(directory, max_sequence_length=...)` checks it with no device: every tensor is there, with
-   the shape the config implies.
-4. `ttml.models.from_hf(directory, ...)` builds and loads it; compare its logits with `transformers`'.
-5. Fine-tune it: `python -m ttml.training recipe.yaml --plugin <your plug-in>`. The checks, the checkpoints (PEFT
-   adapters and HF models from the same layout), resume and the training server come with it.
-6. Register a preset for each kind of hardware and method it trains on, from the plug-in, with the limits it was run
-   at: a training server deployed on that hardware offers it.
+1. **The model** on ttml modules: per-projection LoRA on fused layers (so adapters map to HF names), tensor-parallel
+   layers if it splits, blocks `fully_shard` can wrap, and `runner_type` support.
+2. **Its HF translation**: `ttml.models.register_hf_model("<model_type>", HfArchitecture(config, model, layout, load,
+   check_tensor_parallel))`. The layout, each parameter's HF tensors (`ttml.models.hf.HfTensors`) in the row order the
+   model holds them, is the one table the load, the HF and PEFT exports and the dcp layout read: it is what makes a
+   trained model servable. Llama's (`ttml.models.llama.hf_layout`) and Qwen3's are examples. A second implementation
+   of an architecture ttml has (a faster Llama, say) registers under its own name, and `transformer_config.model_type`
+   picks it for the same checkpoints.
+3. **Presets** for each kind of hardware and method it trains on, with the limits they were run at and the
+   `hf_config` that covers local copies of the model ([Presets](#presets)).
+4. **Components of its own**, if any: a model provider, datasets, a loss, an optimizer.
+
+`ttml.training.bringup` checks a package on a checkpoint of its model:
+
+```bash
+python -m ttml.training.bringup <hf_dir> --plugin my_bringup.ttml_plugin --model-name my-org/my-model --device
+```
+
+With no device: the plug-ins load; `check_hf` takes the checkpoint; the layout reads every tensor of the checkpoint (one
+nothing reads would be dropped from every export); the tensor-parallel split of each preset that uses one; each preset
+covering the model applies to a job, and its `hf_config` is the checkpoint's (without `--model-name`, the presets are
+the ones whose `hf_config` the checkpoint has). With `--device`: the model builds with every parameter loaded, its
+logits match `transformers'` (when `transformers` has the architecture), its HF export gives back the checkpoint bit for
+bit, and a PEFT adapter round-trips. `tests/e2e/test_training_presets.py` then runs each preset at its limits on its
+hardware.
+
+How its trained models get served: a full fine-tune's `tt` checkpoints export to HuggingFace directories on the host
+(`python -m ttml.training.export`, see [Checkpoints](#checkpoints)); a LoRA run's `peft` adapters merge into the base
+model. A training server prepares either for inference from one endpoint. Inference itself needs the architecture on
+the inference side: an inference bring-up.
 
 ## The run
 
