@@ -40,28 +40,10 @@
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
 #include "../adaptive_chunk.hpp"
-#include "../hybrid_expert_done.hpp"  // outside HYB_NS: it reads absolute, unshifted runtime-arg indices
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/unified_routed_expert_ffn/device/kernels/weight_runs.hpp"
-// Under HYB_NS this body is one half of the union kernel: everything below is namespaced so
-// the two halves cannot collide at file scope, and the shims rebase its argument indices into
-// the concatenated lists. Without HYB_NS it is the standalone kernel, unchanged.
-#ifdef HYB_NS
-namespace HYB_NS {
-#include "../hybrid_arg_shims.hpp"
-#else
-// Standalone: this body owns the whole arg list, so both bases are zero.
-#define HYB_CT_BASE 0
-#define HYB_RT_BASE 0
-#endif
 
 constexpr uint32_t TILE_HEIGHT = 32;  // allow-redefined-helper: verbatim Quasar copy of the original op
 
-#ifdef URE_FAR_EXT_OFF
-// Overlapped with combine: the chunk each expert's combine walks open on, appended to the counts table.
-#define URE_FIRST_CHUNK(counts_ptr, gid) ((counts_ptr)[URE_FAR_EXT_OFF / sizeof(uint32_t) + (gid)])
-#else
-#define URE_FIRST_CHUNK(counts_ptr, gid) 0u
-#endif
 void kernel_main() {
     Noc noc;
 
@@ -176,7 +158,7 @@ void kernel_main() {
     const uint32_t down_col_end =
         (down_col0 + per_core_N_d < N_down_tiles_full) ? down_col0 + per_core_N_d : N_down_tiles_full;
 
-    constexpr uint32_t out_accessor_offset = HYB_CT_BASE + 33;
+    constexpr uint32_t out_accessor_offset = 33;
     constexpr auto out_args = TensorAccessorArgs<out_accessor_offset>();
     const auto out_acc = TensorAccessor(out_args, output_addr, cb_out_buf.get_tile_size());
 
@@ -191,13 +173,10 @@ void kernel_main() {
     constexpr auto down_args = TensorAccessorArgs<down_accessor_offset>();
     // Per-expert weight base addresses are COMMON runtime args shared with the
     // reader, role-major (gate, up, down), experts_per_chip each; see the
-    // reader's WEIGHTS_CRT. up_addr(e) = common[UP_CRT + e]. The union kernel
-    // reads them from its weight table instead; see hybrid_weight_table.hpp.
-#ifndef HYB_WEIGHT_TABLE
+    // reader's WEIGHTS_CRT. up_addr(e) = common[UP_CRT + e].
     constexpr uint32_t UP_CRT = 6 + 1 * experts_per_chip;
     // DOWN_SPLIT: per-expert down base addresses follow the up block.
     constexpr uint32_t DOWN_CRT = 6 + 2 * experts_per_chip;
-#endif
     // DOWN_SPLIT go/done sem ids follow the fixed writer args.
     constexpr uint32_t DOWN_SEM_RT = 8;
     // IN1_WRITER_MCAST runtime args (9) follow the DOWN_SPLIT sem pair.
@@ -264,11 +243,7 @@ void kernel_main() {
     // expert's region offset. The chunk-loop body below is unchanged from the
     // single-expert kernel — only the per-expert bindings differ.
     for (uint32_t local_expert_id = 0; local_expert_id < experts_per_chip; ++local_expert_id) {
-#ifdef HYB_WEIGHT_TABLE
-        const uint32_t up_addr_e = hyb_weight_addr(HYB_W_UP, experts_per_chip, local_expert_id);
-#else
         const uint32_t up_addr_e = get_common_arg_val<uint32_t>(UP_CRT + local_expert_id);
-#endif
         const auto up_acc = TensorAccessor(up_args, up_addr_e, up_tile_bytes);
         const uint32_t global_expert_id = idx_ptr[local_expert_id];
         // Hybrid dispatch: experts outside this op's band belong to the other routed-expert
@@ -288,9 +263,7 @@ void kernel_main() {
         const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_max);
         const uint32_t row_offset_tiles = start_ptr[global_expert_id] / TILE_HEIGHT;
 
-        for (uint32_t chunk_i = 0; chunk_i < effective_chunks; ++chunk_i) {
-            const uint32_t chunk =
-                adaptive_chunk::chunk_at(chunk_i, effective_chunks, URE_FIRST_CHUNK(counts_ptr, global_expert_id));
+        for (uint32_t chunk = 0; chunk < effective_chunks; ++chunk) {
             // ---- Phase 1/2 weight feed: writer reads `up` on NoC 1 (UP_SPLIT) ----
             // Streams `up` from DRAM concurrent with the reader's NoC-0 `gate` read.
             // Runs before the cb_out drain.
@@ -402,11 +375,7 @@ void kernel_main() {
             // corrupts the gate/up path from the second chunk on.
             if constexpr (writer_split_down) {
                 if (is_up_sender) {
-#ifdef HYB_WEIGHT_TABLE
-                    const uint32_t down_addr_e = hyb_weight_addr(HYB_W_DOWN, experts_per_chip, local_expert_id);
-#else
                     const uint32_t down_addr_e = get_common_arg_val<uint32_t>(DOWN_CRT + local_expert_id);
-#endif
                     const auto down_acc = TensorAccessor(down_args, down_addr_e, down_tile_bytes);
                     // cb_in1_down is double-buffered with one push per down K-block, and this
                     // RISC never pushes, so its write pointer is static: index the live slot
@@ -523,9 +492,7 @@ void kernel_main() {
                     cb_out_buf.pop_front(this_tiles);
                 }
             }
-            HYB_CHUNK_DONE(chunk, chunk_M_max);
         }  // end chunk loop
-        HYB_EXPERT_DONE();
     }  // end per-local-expert loop
     // Ensure all outstanding writes complete at the destination before the
     // kernel returns (the next dispatched op may read this output).
@@ -534,7 +501,3 @@ void kernel_main() {
     // worker multicast and no NoC-1 atomics), so no extra NoC-1 drain is needed
     // here — which is exactly why it is safe beside the fabric CCL ops.
 }
-
-#ifdef HYB_NS
-}  // namespace HYB_NS
-#endif

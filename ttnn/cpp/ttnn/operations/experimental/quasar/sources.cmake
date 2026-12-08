@@ -349,10 +349,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     deepseek_prefill/extract/device/extract_device_operation.cpp
     deepseek_prefill/extract/device/extract_program_factory.cpp
     deepseek_prefill/extract/extract.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/combine/combine_fabric2d_collector.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/combine/combine_fabric2d_program_factory.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/hybrid_half_merge.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/hybrid_overlap_program_factory.cpp
     deepseek_prefill/hybrid_routed_expert_ffn/device/hybrid_program_factory.cpp
     deepseek_prefill/hybrid_routed_expert_ffn/device/hybrid_routed_expert_ffn_device_operation.cpp
     deepseek_prefill/hybrid_routed_expert_ffn/hybrid_routed_expert_ffn.cpp
