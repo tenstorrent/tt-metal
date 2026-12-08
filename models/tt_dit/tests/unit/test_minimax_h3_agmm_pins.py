@@ -14,6 +14,7 @@ from models.tt_dit.models.transformers.minimax_h3.agmm_config import (
     TABLE_FLOOR_FLAG,
     AgmmMode,
     agmm_block_size,
+    agmm_kwargs,
     agmm_pins,
 )
 
@@ -96,16 +97,29 @@ def test_bucketed_path_elsewhere_keeps_the_table(grid, mode):
     "layer, rows, small",
     [(TO_QKV, 9728, 2), (FF1, 9728, 2), (TO_OUT, 9728, 2), (TO_OUT, 4864, 1)],
 )
-def test_table_floor_lifts_a_count_with_only_small_divisors(monkeypatch, layer, rows, small):
-    """26 and 13 M-tiles a core divide by no swept count above 2: the table hands them an M_block of 2 unless the
-    floor flag is on, which gives the largest swept count's blocking."""
-    monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+def test_table_floor_lifts_a_count_with_only_small_divisors(layer, rows, small):
+    """26 and 13 M-tiles a core divide by no swept count above 2: the table hands them an M_block of 2 unless it is
+    read with its floor, which gives the largest swept count's blocking."""
     assert agmm_block_size(*layer, rows) == AGMM_BLOCK_SIZES[(*layer, small)]
-    monkeypatch.setenv(TABLE_FLOOR_FLAG, "1")
-    assert agmm_block_size(*layer, rows) == AGMM_BLOCK_SIZES[(*layer, 12)]
+    assert agmm_block_size(*layer, rows, floor=True) == AGMM_BLOCK_SIZES[(*layer, 12)]
 
 
 @pytest.mark.parametrize("rows, per_core", [(9216, 12), (9472, 5), (9600, 5), (10336, 9), (64, 1), (640, 2)])
-def test_table_floor_leaves_the_other_counts(monkeypatch, rows, per_core):
+def test_table_floor_leaves_the_other_counts(rows, per_core):
+    assert agmm_block_size(*TO_QKV, rows, floor=True) == AGMM_BLOCK_SIZES[(*TO_QKV, per_core)]
+
+
+@pytest.mark.parametrize("layer", [TO_QKV, FF1, TO_OUT])
+def test_the_floor_flag_alone_lifts_nothing(monkeypatch, layer):
+    """A model with no floor rows of its own (LightX2V, HyperFlow, the Eros family) reads the table as it always did,
+    whatever the flag says."""
     monkeypatch.setenv(TABLE_FLOOR_FLAG, "1")
-    assert agmm_block_size(*TO_QKV, rows) == AGMM_BLOCK_SIZES[(*TO_QKV, per_core)]
+    assert agmm_block_size(*layer, 9728) == AGMM_BLOCK_SIZES[(*layer, 2)]
+    assert agmm_kwargs(None, *layer, 9728, None)["default_block_size"] == AGMM_BLOCK_SIZES[(*layer, 2)]
+
+
+@pytest.mark.parametrize("layer", [TO_QKV, FF1, TO_OUT])
+def test_the_floor_is_read_only_at_a_model_s_own_rows(layer):
+    lifted, small = AGMM_BLOCK_SIZES[(*layer, 12)], AGMM_BLOCK_SIZES[(*layer, 2)]
+    assert agmm_kwargs(None, *layer, 9728, None, {9728})["default_block_size"] == lifted
+    assert agmm_kwargs(None, *layer, 9728, None, {13952})["default_block_size"] == small

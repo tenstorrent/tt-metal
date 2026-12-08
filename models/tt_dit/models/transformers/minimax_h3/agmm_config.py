@@ -24,6 +24,7 @@ from __future__ import annotations
 import enum
 import math
 import os
+from collections.abc import Collection
 from typing import NamedTuple
 
 import ttnn
@@ -283,12 +284,19 @@ def agmm_pins(
 
 
 def agmm_kwargs(
-    pins: dict[str, AgmmPin] | None, k: int, n: int, rows: int, compute_kernel_config: ttnn.WormholeComputeKernelConfig
+    pins: dict[str, AgmmPin] | None,
+    k: int,
+    n: int,
+    rows: int,
+    compute_kernel_config: ttnn.WormholeComputeKernelConfig,
+    table_floor_rows: Collection[int] = (),
 ) -> dict:
     """The linear's blocking and compute kwargs for a `(K, N)` layer at `rows` per-device rows: the length class's
-    pin, else (legacy path) the length-keyed swept table with `compute_kernel_config`."""
+    pin, else (legacy path) the length-keyed swept table with `compute_kernel_config`, read with its floor at the
+    `table_floor_rows`."""
     if pins is None:
-        return {"compute_kernel_config": compute_kernel_config, "default_block_size": agmm_block_size(k, n, rows)}
+        block_size = agmm_block_size(k, n, rows, floor=rows in table_floor_rows)
+        return {"compute_kernel_config": compute_kernel_config, "default_block_size": block_size}
     return pins[length_class(rows).name]._asdict()
 
 
@@ -297,9 +305,10 @@ TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 SHORT_WALK_PER_CORE_M = 2
 
 
-def agmm_block_size(k: int, n: int, m: int) -> tuple[int, int, int] | None:
+def agmm_block_size(k: int, n: int, m: int, *, floor: bool = False) -> tuple[int, int, int] | None:
     """Block sizes for an all-gather matmul of this `(K, N)` at sequence length `M`, or None to let
-    the generic path decide. Uses the largest swept `per_core_M` that divides the runtime one.
+    the generic path decide. Uses the largest swept `per_core_M` that divides the runtime one, or with `floor` the
+    largest swept one where only the short walk's counts divide it.
     """
     per_core_m = _per_core_m(m, n)
     swept = [pcm for (kk, nn, pcm) in AGMM_BLOCK_SIZES if kk == k and nn == n]
@@ -308,8 +317,8 @@ def agmm_block_size(k: int, n: int, m: int) -> tuple[int, int, int] | None:
         return None
     best = max(divisors)
     # A longer walk whose only swept divisors are the short-walk counts (13, 26, ... tiles a core) would take
-    # the short walk's blocking. MINIMAX_H3_AGMM_TABLE_FLOOR=1 gives such a count the largest swept one's
-    # blocking instead; off by default, so no served length changes.
-    if best <= SHORT_WALK_PER_CORE_M < per_core_m and os.environ.get(TABLE_FLOOR_FLAG) == "1":
+    # the short walk's blocking. `floor` gives such a count the largest swept one's blocking instead; a model turns
+    # it on per length where it was measured (MINIMAX_H3_AGMM_TABLE_FLOOR=0 turns every such entry off).
+    if floor and best <= SHORT_WALK_PER_CORE_M < per_core_m:
         best = max(swept)
     return AGMM_BLOCK_SIZES[(k, n, best)]

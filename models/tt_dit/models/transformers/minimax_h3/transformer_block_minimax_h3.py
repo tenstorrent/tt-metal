@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Collection
 
 import torch
 import torch.nn.functional as F
@@ -88,6 +89,7 @@ class MiniMaxH3TransformerBlock(Module):
         dynamic_length: bool = False,
         norm_row_capacity: int | None = None,
         agmm_mode: AgmmMode | str | None = None,
+        agmm_table_floor_rows: Collection[int] = (),
         pruned_speed_defaults: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
@@ -95,7 +97,8 @@ class MiniMaxH3TransformerBlock(Module):
         """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so
         no per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
         `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`, with a pruned checkpoint's default
-        under `adaln_curve`). `pruned_speed_defaults` False leaves a pruned checkpoint the pins and matmul
+        under `adaln_curve`), read with the block table's floor at the `agmm_table_floor_rows`.
+        `pruned_speed_defaults` False leaves a pruned checkpoint the pins and matmul
         fidelities of a full one, flags aside. `ff1_output_dtype` is the dtype of the feed-forward's ff1 -> ff2
         intermediate (None: bfloat16)."""
         super().__init__()
@@ -103,6 +106,7 @@ class MiniMaxH3TransformerBlock(Module):
         grid = mesh_device.compute_with_storage_grid_size()
         pruned = adaln_curve and pruned_speed_defaults
         agmm_mode = resolve_agmm_mode(agmm_mode, full_grid=grid, pruned=pruned)
+        self.agmm_table_floor_rows = agmm_table_floor_rows
         # A pruned (10Eros) checkpoint with its speed defaults runs the FF up and to_qkv matmuls at LoFi on Blackhole
         # unless their flags say otherwise: theirs is the only output checked at LoFi on these two. Every other
         # checkpoint keeps HiFi2.
@@ -161,6 +165,7 @@ class MiniMaxH3TransformerBlock(Module):
             dynamic_length=dynamic_length,
             norm_row_capacity=norm_row_capacity,
             agmm_mode=agmm_mode,
+            agmm_table_floor_rows=agmm_table_floor_rows,
             # MINIMAX_H3_QKV_MM_FIDELITY sets the to_qkv matmul's fidelity alone, in the DiT blocks only.
             qkv_matmul_fidelity=math_fidelity_from_env("MINIMAX_H3_QKV_MM_FIDELITY", ff_up_qkv_fidelity),
             # Pruned (10Eros) checkpoints with their speed defaults run the ring QK^T / softmax @ V matmuls at LoFi
@@ -579,6 +584,12 @@ class MiniMaxH3TransformerBlock(Module):
         config is set at construction."""
         if not self.use_fused_agmm:
             return {}
-        kwargs = agmm_kwargs(self._ff1_pins, *self._ff1_kn, normed.padded_shape[-2], self.mm_compute_kernel_config)
+        kwargs = agmm_kwargs(
+            self._ff1_pins,
+            *self._ff1_kn,
+            normed.padded_shape[-2],
+            self.mm_compute_kernel_config,
+            self.agmm_table_floor_rows,
+        )
         del kwargs["compute_kernel_config"]
         return kwargs

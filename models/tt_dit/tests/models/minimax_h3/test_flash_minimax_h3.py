@@ -5,11 +5,14 @@ import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
+from ....models.transformers.minimax_h3.agmm_config import TABLE_FLOOR_FLAG
+from ....pipelines.minimax_h3 import pipeline_minimax_h3 as pm
 from ....pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
@@ -355,3 +358,31 @@ def test_flash_refuses_other_step_counts(tmp_path, expect_error):
     MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
     with expect_error(ValueError, "forwards"):
         pipeline._build_schedulers(51)
+
+
+@pytest.mark.parametrize(
+    ("cls", "task", "mesh", "flag", "rungs"),
+    [
+        (MiniMaxH3FlashPipeline, "t2va", (4, 8), None, (77824,)),
+        (MiniMaxH3FlashPipeline, "t2va", (4, 8), "1", (77824,)),
+        (MiniMaxH3FlashPipeline, "t2va", (4, 8), "0", ()),
+        # Not measured there: the reference-picture task and the other meshes read the table as it is.
+        (MiniMaxH3FlashPipeline, "ref2va", (4, 8), None, ()),
+        (MiniMaxH3FlashPipeline, "t2va", (2, 4), None, ()),
+        # Every other model (LightX2V, HyperFlow and the Eros family run the base class), whatever the flag says.
+        (MiniMaxH3Pipeline, "t2va", (4, 8), "1", ()),
+    ],
+)
+def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
+    monkeypatch, cls, task, mesh, flag, rungs
+):
+    monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+    if flag is not None:
+        monkeypatch.setenv(TABLE_FLOOR_FLAG, flag)
+    pipeline = MagicMock(transformer_file=None, _adaln_t_table=None, task=task, tp_factor=mesh[0], sp_factor=mesh[1])
+    pipeline._read_config.return_value = {"patch_size": [1, 2, 2], "num_layers": 1}
+    pipeline._table_floor_rungs = lambda: cls._table_floor_rungs(pipeline)
+    assert pipeline._table_floor_rungs() == rungs
+    monkeypatch.setattr(pm, "MiniMaxH3Transformer3DModel", lambda **kwargs: kwargs)
+    built = cls._build_transformer(pipeline)
+    assert built["agmm_table_floor_rows"] == frozenset(rung // mesh[1] for rung in rungs)
