@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
 
 #include "llk_assert.h"
 #include "llk_math_eltwise_unary_sfpu_init.h"
@@ -39,11 +40,17 @@ inline __attribute__((always_inline)) void _sfpu_check_(
 /*
  * Macro hygiene: DST_IDX and VECTOR_MODE are evaluated by both the check and
  * params call. Keep call sites to identifiers/literals, not side effects.
+ * Wrap SFPU functions in a callable with a direct call, even at -O1.
  */
-#define SFPU_UNARY_CALL(DST_SYNC, DST_ACCUM, FN, TEMPLATES, DST_IDX, VECTOR_MODE, ...) \
-    (::ckernel::_sfpu_check_<DST_SYNC>(DST_IDX, VECTOR_MODE),               \
-     _llk_math_eltwise_unary_sfpu_params_(                                             \
-         ::ckernel::sfpu::FN<_SFPU_EXPAND TEMPLATES>, DST_IDX, VECTOR_MODE, ##__VA_ARGS__))
+#define SFPU_UNARY_CALL(DST_SYNC, DST_ACCUM, FN, TEMPLATES, DST_IDX, VECTOR_MODE, ...)           \
+    (::ckernel::_sfpu_check_<DST_SYNC>(DST_IDX, VECTOR_MODE),                                    \
+     _llk_math_eltwise_unary_sfpu_params_(                                                       \
+         [](auto&&... args) __attribute__((always_inline)) {                                     \
+             ::ckernel::sfpu::FN<_SFPU_EXPAND TEMPLATES>(std::forward<decltype(args)>(args)...); \
+         },                                                                                      \
+         DST_IDX,                                                                                \
+         VECTOR_MODE,                                                                            \
+         ##__VA_ARGS__))
 
 // Non-templated functor in `ckernel::sfpu`.
 #define SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC, DST_ACCUM, FN, DST_IDX, VECTOR_MODE, ...) \
