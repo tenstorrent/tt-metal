@@ -82,7 +82,7 @@ struct SfpuSrcsOpCommon {
     // True when the op's own instructions release the SrcS banks (SFPLOADMACRO, or the SFPLOAD/SFPSTORE done bits).
     static constexpr bool hw_clears_valids = false;
     // True when the op has load() / op_store() phases and releases the SrcS read bank on its last load (done=1), so the
-    // unpack of slice g+2 can be issued between the two phases of slice g.
+    // next pending unpack can be issued between the two phases of slice g; run() sets how far ahead it is.
     static constexpr bool split_release = false;
 
     static void init_op() {}

@@ -152,19 +152,22 @@ inline void SfpuSrcsOpBase<Op, 2>::run(const std::uint32_t num_tiles) {
         // Split read-bank release: slice g's last SFPLOAD frees the SrcS read bank. 16-bit issues the in0 unpack of g+2
         // before it, 32-bit the whole pair of g+3 right after it, so the L1 read overlaps the SFPU work.
         constexpr bool early_pair = Op::Layout::is_32bit;
+        constexpr std::uint32_t ahead = early_pair ? 3 : 2;
         const std::uint32_t total = num_tiles * slices;
 
-        auto unpack_pair = [](std::uint32_t pair) {
+        auto set_tile_if_slice0 = [](std::uint32_t pair) {
             if (pair % slices == 0) {
                 // Slice 0 of a tile follows the last UNPACR2 of the previous tile in order.
                 TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, (pair / slices) * slices);
             }
+        };
+        auto unpack_pair = [&](std::uint32_t pair) {
+            set_tile_if_slice0(pair);
             _llk_unpack_srcs_binary_();
         };
 
-        // Prologue: pairs 0 and 1, plus pair 2 for 32-bit layouts.
-        constexpr std::uint32_t prologue_pairs = early_pair ? 3 : 2;
-        for (std::uint32_t pair = 0; pair < prologue_pairs && pair < total; ++pair) {
+        // Prologue: pairs 0 .. ahead-1.
+        for (std::uint32_t pair = 0; pair < ahead && pair < total; ++pair) {
             unpack_pair(pair);
         }
 
@@ -176,18 +179,13 @@ inline void SfpuSrcsOpBase<Op, 2>::run(const std::uint32_t num_tiles) {
             for (std::uint32_t slice = 0; slice < slices; slice++, g++) {
                 if constexpr (early_pair) {
                     Op::load();  // last SFPLOAD has done=1: SrcS read bank released
-                    if (g + 3 < total) {
-                        unpack_pair(g + 3);
+                    if (g + ahead < total) {
+                        unpack_pair(g + ahead);
                     }
                 } else {
-                    const bool unpack_ahead = g + 2 < total;
+                    const bool unpack_ahead = g + ahead < total;
                     if (unpack_ahead) {
-                        if ((g + 2) % slices == 0) {
-                            // Slice g+2 is slice 0 of the next tile; follows the last UNPACR2 of the previous tile in
-                            // order.
-                            TT_SET_SRC_TILE_FACE_ROW_IDX(
-                                p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, ((g + 2) / slices) * slices);
-                        }
+                        set_tile_if_slice0(g + ahead);
                         _llk_unpack_srcs_binary_in0_<trisc::BFD_ID_UNP2_SLICE0>();  // slice g+2, bank still held
                     }
                     Op::load();  // last SFPLOAD has done=1: SrcS read bank released
