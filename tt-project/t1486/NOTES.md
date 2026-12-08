@@ -60,3 +60,36 @@ cells: quiet-10s-author, quiet-10s-port, stage-split, cleanup
 10 s cells, ours with his branch / his table: dense (load 75-76) 16.68 / 13.54, 19.34 / 14.20, 19.81 / 15.22;
 with the decode at its lowest seen 14.89 / 15.67 / 16.18 s. Our port, dense, task 1474: 14.47 / 14.99 / 16.81 s.
 Files: `/home/smarton/fasth3/private/flash/timings/` (ROWS-author.md, CONCLUSION-author.md, MESSAGE-final.txt).
+
+## Run 5629 (12-08, from 06:08 PST): quiet box is yyz2-d35u08, staging plan (read-in done, nothing staged yet)
+
+State at 06:25 PST: no file on the box yet, no note to Quad or tt-buddy yet, no ledger entry, no job.
+The loopback-port wait is over (update): `wait1486.sh` is stale and gets replaced before a waiting hand-off.
+
+What the read-in settled:
+- Build keys (`fasth3-build --key`): 74d30a3909cd -> 1544d8031e07; author 4bf18ea1f153 -> 3146baa30dba (an ancestor of
+  main 87a83b29395d; built nowhere). Task 1473 ran his Python tree over main 87a83b29395d's build
+  (`tt-project/worktrees/t1419-main`, build done clean). So the box gets: main 87a83b29395d source (public GitHub fetch
+  on the box), its built-files bundle, sfpi 8.4.0 (the box's 74d30a tree has 7.95.0), his Python tree by `git archive`.
+  Recipe: `tt-project/t1452/setup1452.sh` steps src, bundle, sfpi (B=$T/main-87a83b29395d, W=$T/tree-4bf18ea1f153);
+  the box's DONE-src/-bundle/-sfpi belong to the 74d30a staging, so my copy uses DONE-m* names.
+  Bundle: `/home/smarton/fasth3/data/t1452/stage/ship/bundle.tar.xz` (46,909,972 B) was packed by stage1452.sh from
+  t1419-main; check it is main's before use (the box's ship/ copy may be the 74d30a one of stage1452e.sh).
+- Box lane folder T=/mnt/raid/smarton/fasth3-dev1452 (524G free at 06:11): venv, weights, port tree
+  tree-ddc859a8060c over tt-metal-74d30a3909cd, cache leaves (port's dense transformer leaf, text_encoder, vae_decoder,
+  audio) are there. The author arm uses its own cache root with links to the matching leaves.
+- Author arm: box copy of `t1473/run1473.sh` + `plug1473.py` (`T1473_DEADLINE` from the lane's `T1467_DEADLINE`;
+  `H3_BENCH_USE_CASES=1,2,3 H3_BENCH_DURATIONS=10`; exit 7 = resend with a new tag). Rows by a copy of rows1473.py
+  with the box's name.
+- Port arm as served: `t1467/flashtask1467.sh`'s env, one job per mode with plan
+  `wex4s-n243-f6-M-s44,ex4s-n243-f6-M-s44,ex4s-n243-f6-M-s42,ex4s-n243-f6-M-s43` (M = t, a, e); rows by a copy of
+  `t1474/post1474.py`.
+- Clock: `t1500/telem1500.py` (read only, thread in the job's process) for idle and under load; one profiled port
+  cell as `t1491/run1491.sh` pr* does (ops.csv + `prof.<job>.json` marks), then `t1497/clock1497.py` and
+  `eight1497.py` on blx04 through fasth3-cpu.
+- Job route: `BOX1467=yyz2-d35u08 bash tt-project/t1467/start1467.sh own TAG 570 t1486/<script>.sh`; ssh only under
+  `ttp lock --shared yyz2-d35u08 --`, not in minutes ending 7, 8, 9; Quad and tt-buddy told before the first job and
+  at the end (wording: t1452/chain1452.sh :60 and :77); each change on the box in its ledger.
+
+Next step: write `tt-project/t1486/{setup1486.sh,author1486.sh,port1486.sh}`, ship them and the bundle, run the
+setup on the box, send the series note, submit the first job.
