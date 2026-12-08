@@ -4,6 +4,7 @@
 #include "matmul_reduce_scatter_prefill_planner.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <set>
@@ -258,7 +259,18 @@ KBlock choose_k_block(uint32_t Kt, uint64_t budget, uint32_t kb_max, const Geo& 
     throw L1Miss("matmul_reduce_scatter_prefill: even kb=1 exceeds the L1 budget (regime DRAM-landing is deferred)");
 }
 
-GridChoice choose_grid(uint32_t gx, uint32_t gy, uint32_t block_m, uint32_t block_n, uint32_t L, bool column_major) {
+// TT_MRS_N_BANDS=1 (experiment): scatter on M with fewer M tile rows per block than grid lines leaves most of the
+// grid idle (MiMo o_proj: block_m 5 on 10 rows -> 55 of 110 cores). Fold N over the spare lines.
+bool n_bands_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("TT_MRS_N_BANDS");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+GridChoice choose_grid(
+    uint32_t gx, uint32_t gy, uint32_t block_m, uint32_t block_n, uint32_t L, bool column_major, bool allow_bands) {
     std::optional<std::pair<std::tuple<bool, uint64_t, int64_t, uint64_t, uint64_t, bool>, GridChoice>> best;
     for (Strip strip : {Strip::Row, Strip::Col}) {
         const uint32_t strip_len = strip == Strip::Row ? gx : gy;
@@ -277,6 +289,25 @@ GridChoice choose_grid(uint32_t gx, uint32_t gy, uint32_t block_m, uint32_t bloc
             c.grid_m = tt::div_up(block_m, c.core_m);
             c.core_n = tt::div_up(block_n, std::min(ext_n, block_n));
             c.grid_n = tt::div_up(block_n, c.core_n);
+            if (allow_bands && n_bands_enabled()) {
+                // the most bands whose N cores fill every band exactly (the matmul cores stay one rectangle)
+                // TT_MRS_N_BANDS_LINE (experiment): at most this many N cores per grid line
+                static const uint32_t line_cap = [] {
+                    const char* v = std::getenv("TT_MRS_N_BANDS_LINE");
+                    return v != nullptr ? static_cast<uint32_t>(std::atoi(v)) : 0u;
+                }();
+                const uint32_t line_n = line_cap != 0 ? std::min(line_cap, ext_n) : ext_n;
+                for (uint32_t bands = ext_m / c.grid_m; bands >= 2; --bands) {
+                    const uint32_t core_n = tt::div_up(block_n, std::min(bands * line_n, block_n));
+                    const uint32_t grid_n = tt::div_up(block_n, core_n);
+                    if (grid_n % bands == 0 && grid_n / bands <= ext_n) {
+                        c.bands = bands;
+                        c.core_n = core_n;
+                        c.grid_n = grid_n;
+                        break;
+                    }
+                }
+            }
             c.subblock = choose_subblock(c.core_m, c.core_n);
             const uint64_t ragged =
                 (uint64_t{c.grid_m} * c.core_m * c.grid_n * c.core_n) - (uint64_t{block_m} * block_n);
@@ -335,7 +366,8 @@ Plan plan_chunk_geometry(uint32_t n_m_req, uint32_t n_n_req, const PlanInputs& i
     pl.n_n = tt::div_up(in.block_n, pl.chunk_n);
     const uint32_t chunks = pl.n_m * pl.n_n;
     pl.zone_sets = chunks == 1 ? 1 : std::max(1u, std::min(kZoneSets, chunks));
-    pl.grid = choose_grid(in.gx, in.gy, pl.chunk_m, pl.chunk_n, in.L, in.column_major_ccl);
+    pl.grid = choose_grid(
+        in.gx, in.gy, pl.chunk_m, pl.chunk_n, in.L, in.column_major_ccl, in.scatter_dim == -2 && pl.n_m * pl.n_n == 1);
     const GridChoice& gd = pl.grid;
     if (in.kind == ScheduleKind::RingBalanced && gd.grid_m * gd.grid_n < 2) {
         throw GeometryMiss("matmul_reduce_scatter_prefill: a balanced ring needs >= 2 matmul cores (two halves)");

@@ -421,8 +421,14 @@ ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     const uint32_t x0 = 0;
     const uint32_t y0 = gd.strip == detail::Strip::Row ? 1 : 0;
     const bool m_on_x = gd.orient == detail::Orient::MOnX;
+    // N bands (GridChoice::bands): band j is a copy of the M lines stacked along the M axis, holding N cores
+    // [j * line_n, (j + 1) * line_n). One band: the plain grid_m x grid_n rectangle.
+    const uint32_t line_n = gd.grid_n / gd.bands;  // N cores along one grid line
+    TT_FATAL(gd.bands >= 1 && line_n * gd.bands == gd.grid_n, "matmul_reduce_scatter_prefill: ragged N bands");
     auto mm_core = [&](uint32_t gm, uint32_t gn) {
-        return m_on_x ? CoreCoord(x0 + gm, y0 + gn) : CoreCoord(x0 + gn, y0 + gm);
+        const uint32_t pm = (gn / line_n) * gd.grid_m + gm;
+        const uint32_t pn = gn % line_n;
+        return m_on_x ? CoreCoord(x0 + pm, y0 + pn) : CoreCoord(x0 + pn, y0 + pm);
     };
     struct MmCore {
         uint32_t gm;
@@ -773,14 +779,19 @@ ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     const McastConfig mc_cfg{.noc = NOC::NOC_0, .handshake = true};
     const CoreRange mm_box = mm_crs.bounding_box();
     for (const McastFamilyPlan& fam : mrs_plan_mcast_senders(
-             resident, gd.grid_m, gd.grid_n, a_split < win_m, w_split < kb, a_shape_1d, w_shape_1d)) {
+             resident, gd.grid_m, line_n, a_split < win_m, w_split < kb, a_shape_1d, w_shape_1d)) {
         if (!fam.start.has_value()) {
             ttnn::kernel_lib::host::attach_absent_mcast(reader, fam.prefix);
             continue;
         }
         // One group per grid line, ordered along the line; Staggered advances the sender by one per line.
         const bool per_row = fam.shape == McastLine::PerRow;
-        const uint32_t line_len = per_row ? mm_box.grid_size().x : mm_box.grid_size().y;
+        // A lines run along the N axis (line_n cores, one per M line of every band); W lines along the M axis, one
+        // per N core: grid_m cores, a segment of the grid line when N is banded (consecutive in the line's order)
+        const uint32_t line_len = fam.prefix[0] == 'a' ? line_n : gd.grid_m;
+        TT_FATAL(
+            gd.bands > 1 || line_len == (per_row ? mm_box.grid_size().x : mm_box.grid_size().y),
+            "matmul_reduce_scatter_prefill: multicast line length");
         const McastFixedSenderConfig sender{.sender_index = *fam.start, .placement = McastSenderPlacement::Staggered};
         const std::array kernels{std::ref(reader)};
         Mcast(*mesh, mc_cfg, mm_crs, line_len, sender, per_row ? McastCoreOrder::RowMajor : McastCoreOrder::ColumnMajor)

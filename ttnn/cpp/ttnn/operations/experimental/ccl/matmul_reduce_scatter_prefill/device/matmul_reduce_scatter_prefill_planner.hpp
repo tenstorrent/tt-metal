@@ -59,6 +59,10 @@ struct GridChoice {
     uint32_t grid_n = 0;
     uint32_t core_m = 0;
     uint32_t core_n = 0;
+    // N bands: when the M lines leave >= half of their grid axis free, the N cores fold into `bands` stacked copies
+    // of the M lines (band j holds N cores [j * grid_n / bands, (j + 1) * grid_n / bands)); grid_n counts every
+    // band's N cores, so the matmul rectangle is (bands * grid_m) x (grid_n / bands) cores.
+    uint32_t bands = 1;
     std::array<uint32_t, 2> subblock{};  // (sb_h, sb_w)
 };
 
