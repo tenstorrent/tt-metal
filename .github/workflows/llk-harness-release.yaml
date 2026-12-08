@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "On main: publish the release of VERSION (for one that failed after its merge)"
+        description: "On main: publish main as it is now under its VERSION (for a release that failed after its merge)"
         required: false
         default: false
         type: boolean

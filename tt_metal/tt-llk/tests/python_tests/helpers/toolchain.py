@@ -6,7 +6,8 @@ SFPI is released far more often than the harness changes, so the harness does
 not carry or pin it. It takes the toolchain from ``LLK_SFPI_ROOT`` or finds it,
 reads the release from the compiler and requires only ``MIN_SFPI_VERSION``. A
 release other than the one ``LLK_HOME`` pins (``tests/sfpi-version``) is
-reported, and is an error only with ``LLK_SFPI_STRICT=1``.
+reported, and is an error only with ``LLK_SFPI_STRICT=1``; so is, under that
+variable, a toolchain that cannot be shown to be the pinned release.
 """
 
 from __future__ import annotations
@@ -145,9 +146,13 @@ def pinned_sfpi_release(llk_home: Path) -> Optional[tuple[int, ...]]:
     return None
 
 
+def sfpi_strict() -> bool:
+    return os.environ.get(SFPI_STRICT_ENV) == "1"
+
+
 def report_sfpi_drift(message: str) -> None:
     """A toolchain that is not the expected one: a warning, or an error under ``LLK_SFPI_STRICT=1``."""
-    if os.environ.get(SFPI_STRICT_ENV) == "1":
+    if sfpi_strict():
         raise RuntimeError(f"{message} ({SFPI_STRICT_ENV}=1 makes this an error.)")
     logger.warning("{}", message)
 
@@ -170,17 +175,26 @@ def report_unusable_sfpi(error: RuntimeError) -> None:
 
 
 def check_sfpi(root: Path, llk_home: Path) -> SfpiVersion:
-    """The toolchain at ``root`` is new enough for the harness; say so when it is not the one ``llk_home`` pins."""
+    """The toolchain at ``root`` is new enough for the harness; say so when it is not the one ``llk_home`` pins.
+
+    Under ``LLK_SFPI_STRICT=1`` only a toolchain shown to be the pinned release passes: a build
+    without a release number, or a tree without a readable pin, is an error as well.
+    """
     version = usable_sfpi_version(root)
-    if version.release is None:
-        logger.warning(
-            "SFPI {} at {} is not a numbered release; it is not checked against the minimum or the pin.",
-            version,
-            root,
-        )
-        return version
     pinned = pinned_sfpi_release(llk_home)
-    if pinned is not None and pinned != version.release:
+    if version.release is None:
+        report_sfpi_drift(
+            f"SFPI {version} at {root} is not a numbered release; "
+            "it cannot be checked against the minimum or the pin."
+        )
+    elif pinned is None:
+        # Not drift, and nothing to say without strict: a tree need not pin a release.
+        if sfpi_strict():
+            raise RuntimeError(
+                f"LLK_HOME has no readable pin (tests/sfpi-version) to check SFPI {version} at {root} "
+                f"against, and {SFPI_STRICT_ENV}=1 requires the pinned release."
+            )
+    elif pinned != version.release:
         pin = ".".join(str(number) for number in pinned)
         report_sfpi_drift(
             f"SFPI {version} at {root} is not the release LLK_HOME pins ({pin}, tests/sfpi-version)."

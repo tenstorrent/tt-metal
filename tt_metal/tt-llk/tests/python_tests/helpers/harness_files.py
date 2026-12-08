@@ -64,6 +64,12 @@ def _tree_digest(directory: Path) -> str:
     return digest.hexdigest()
 
 
+def helpers_tree_digest(helpers: Path) -> str:
+    """What a producer records of the harness it built with: the firmware sources, linker scripts and
+    headers of its ``build_helpers_tree``, most of which no variant id covers."""
+    return _tree_digest(Path(helpers))
+
+
 def bundled_include_ids() -> dict[str, str]:
     """For an installed harness, each ``-I`` flag of its own headers and what a variant id hashes in its place.
 
