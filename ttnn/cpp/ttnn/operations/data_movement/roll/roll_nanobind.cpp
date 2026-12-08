@@ -58,7 +58,7 @@ void bind_roll(nb::module_& mod) {
 
         Memory Support:
             - Interleaved: DRAM and L1
-            - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1. The shard grid must be a single rectangular core range. When a dimension other than the last is rolled, the shard height must be at most the product of the sizes of the dimensions from the rolled one through the second-to-last.
+            - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; HEIGHT_SHARDED in DRAM. The shard grid must be a single rectangular core range. When a dimension other than the last is rolled, the shard height must be at most the product of the sizes of the dimensions from the rolled one through the second-to-last.
         )doc";
 
     ttnn::bind_function<"roll">(
