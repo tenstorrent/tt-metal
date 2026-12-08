@@ -73,7 +73,8 @@ fi
 avail=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
 [ "$avail" -ge 100 ] || { say "STOP: ${avail} GB of memory available, under the 100 GB this render is given"; exit 6; }
 echo $$ > $OUT/pid; hostname -s > $OUT/node
-rm -f $T/stop
+[ -e $T/stop ] && [ ! -s $T/stop ] && { say "an empty stop file is here (an owner's pause): not starting"; exit 75; }
+rm -f $T/stop  # the guard's own stop file (it has a line of text)
 setsid nohup bash $T/bin/guard1536.sh $$ > $T/guard.log 2>&1 < /dev/null &
 say "render: bf16, 6 forwards, CPUs $CPUS, $THREADS threads, nice 19, ${avail} GB available; saved forwards: $(ls $OUT/forward??.pt 2>/dev/null | wc -l)"
 exec nice -n 19 taskset -c $CPUS env -i PATH=/usr/bin:/bin HOME=$T/home LANG=C.UTF-8 OMP_NUM_THREADS=$THREADS MKL_NUM_THREADS=$THREADS \

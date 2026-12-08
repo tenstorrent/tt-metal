@@ -1,0 +1,153 @@
+#!/bin/bash
+# task 1536: the model-free chain of the bf16 CPU render (HyperFlow Flash, seed 42, the authors' code).
+# It waits for a route to a CPU host of the machine list that reads free, reads the host free twice, tells
+# the owners, records the change, stages, starts the self-ending job there, notes each kept forward and
+# fetches the clip. It opens no clip, judges nothing and writes no duration or rate. Rerun it after a
+# reboot: the markers in $M make each step run once and the job on the box is adopted, not started twice.
+# Ends: `$M/fetched` (the clip is here), `$M/FAILED` (why, with the log's last lines) or `$M/DEADLINE`.
+set -u
+R=/home/smarton/fasth3/tt-metal
+TTP=$R/tt-project/harness/bin/ttp
+D=/home/smarton/fasth3/data/t1536
+STAGE=$D/stage/fasth3-t1536
+F=$D/ref-bf16-s42
+M=$D/started
+LOG=$D/go1536.log
+T=/mnt/raid/smarton/fasth3-t1536
+CAND=${CAND:-"yyz2-d26u02 yyz2-d30u08 yyz2-d35u08"}  # first the host that read free at 14:30 EST 12-08
+CPUS=${CPUS:-16-31}; THREADS=${THREADS:-16}
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
+mkdir -p "$M" "$F"
+say() { echo "[$(date -u +%FT%TZ)] $*" >> "$LOG"; }
+est() { TZ=America/Toronto date '+%H:%M %Z %m-%d'; }
+tell() {  # $1 key, $2 text: one progress line for the task and for order o569
+  "$TTP" note "$2" > /dev/null 2>&1 || "$TTP" progress report result --key "$1" "$2" > /dev/null 2>&1
+  "$TTP" obligation progress o569 "$2" --task 1536 > /dev/null 2>&1
+  say "told: $2"
+}
+fail() {  # $1 reason: the end marker a standard wake reads
+  { echo "$1"; echo "--- last status"; cat "$D/go1536.status" 2> /dev/null | tail -n 34; } > "$M/FAILED.tmp"; mv "$M/FAILED.tmp" "$M/FAILED"
+  say "FAILED: $1"; exit 4
+}
+deadline() {  # $1 file, $2 seconds, $3 what
+  [ -f "$1" ] || echo $(( $(date +%s) + $2 )) > "$1"
+  if [ "$(date +%s)" -ge "$(head -c 20 "$1")" ]; then echo "$3" > "$M/DEADLINE"; say "DEADLINE: $3"; exit 3; fi
+}
+look() {  # $1 alias: one read-only look at the host (look1536.sh)
+  timeout 90 $SSH "$1" bash -s < "$R/tt-project/t1536/bean/look1536.sh"
+}
+free() {  # $1 alias: 0 when every free rule holds now; the reason is left in $why
+  local a=$1 l mem disk
+  "$TTP" config FastH3 machines.allowed 2> /dev/null | grep -q "\"$a\"" || { why="$a: not in machines.allowed"; return 1; }
+  l=$(python3 -I "$R/tt-project/t1446/boxok1446.py" "$a" 2>&1 | tail -n 1 | cut -c1-200) ; case $l in ok:*) ;; *) why="$a: box rows: $l"; return 1 ;; esac
+  l=$(look "$a") || { why="$a: no route (ssh failed)"; return 1; }
+  why="$a: $l"
+  echo "$l" | grep -q -- "host=[a-z0-9-]*-${a#yyz2-} " || return 1
+  echo "$l" | grep -q 'raid=1 ' || return 1
+  echo "$l" | grep -q 'otherref=0 ' || return 1
+  echo "$l" | grep -q 'big=\[\]' || return 1
+  mem=$(echo "$l" | sed -n 's/.* mem=\([0-9]*\) .*/\1/p'); disk=$(echo "$l" | sed -n 's/.* disk=\([0-9]*\) .*/\1/p')
+  [ "${mem:-0}" -ge 100 ] && [ "${disk:-0}" -ge 60 ] || return 1
+  "$TTP" occupancy "$a" --step test > "$D/go1536.occ" 2>&1; [ $? = 75 ] && { why="$a: occupancy held: $(head -c 160 "$D/go1536.occ")"; return 1; }
+  return 0
+}
+waitfree() {  # $1 the aliases to try: two free looks in a row on one of them; the alias is left in $A
+  local a n last=
+  while :; do
+    deadline "$D/go1536.host-deadline" "${HOST_WAIT_S:-64800}" "no CPU host of the machine list read free with a working route ($last)"
+    for a in $1; do
+      if free "$a"; then n=$(( $(cat "$D/go1536.free.$a" 2> /dev/null || echo 0) + 1 )); else n=0; fi
+      echo $n > "$D/go1536.free.$a"
+      [ "$why" != "$(cat "$D/go1536.last.$a" 2> /dev/null)" ] && { say "look: $why (free looks $n)"; echo "$why" > "$D/go1536.last.$a"; }
+      last=$why
+      [ $n -ge 2 ] && { A=$a; rm -f "$D"/go1536.free.*; return 0; }
+    done
+    sleep 150
+  done
+}
+launch() {
+  timeout 60 $SSH "$A" "mkdir -p $T/detach && cd $T/detach && rm -f bean-bf16.rc && { setsid nohup bash -c 'env CPUS=$CPUS THREADS=$THREADS bash $T/bin/job1536.sh >> bean-bf16.log 2>&1; echo \$? > bean-bf16.rc' > /dev/null 2>&1 < /dev/null & }" < /dev/null
+}
+
+[ -e "$M/fetched" ] && { say "already fetched"; exit 0; }
+[ -e "$M/FAILED" ] || [ -e "$M/DEADLINE" ] && { say "an end marker is in $M: a worker reads it first"; exit 0; }
+[ -s "$STAGE/MANIFEST.sha256" ] || fail "the local stage $STAGE is missing: run stage1536.sh first"
+
+# 1. the host
+if [ -s "$M/host" ]; then A=$(head -c 40 "$M/host"); else
+  waitfree "$CAND"; echo "$A" > "$M/host"; say "host: $A ($why)"
+fi
+BOX=$(echo "$A" | sed 's/^yyz2-/bh-glx-803-/')
+if [ ! -e "$M/told" ]; then
+  txt="FYI, no action needed: FastH3 task 1536 starts one host-CPU-only render on $A ($BOX) at $(est): the authors' HyperFlow Flash code in bf16, one 4 s clip, $THREADS threads on CPUs $CPUS at nice 19, up to 100 GB of memory, no chip access and no reset, files only under $T. It ends by itself and its folder is removed after the fetch. To pause it between two forwards: touch $T/stop. It also writes that stop file itself when a process that is not FastH3's holds a chip. Tell FastH3 if it is in your way. [Authored by AI]"
+  for p in Quad tt-buddy sulphur; do "$TTP" note --to "$p" "$txt" >> "$LOG" 2>&1 || say "note to $p not filed (rc $?)"; done
+  : > "$M/told"
+fi
+if [ ! -e "$M/ledger" ]; then
+  "$TTP" machines change add "$A" "task 1536: CPU-only bf16 reference render of HyperFlow Flash (authors' code), seed 42, in $T: host CPUs $CPUS at nice 19, no chip access; folder removed once its render is fetched" \
+    --undo "ssh $A rm -rf $T" --expires 3d > "$M/ledger.tmp" 2>&1 || fail "the change ledger refused the entry: $(head -c 300 "$M/ledger.tmp")"
+  mv "$M/ledger.tmp" "$M/ledger"; say "ledger: $(head -c 200 "$M/ledger")"
+fi
+if [ ! -e "$M/staged" ]; then
+  ok=0
+  for try in 1 2 3; do
+    timeout 60 $SSH "$A" "mkdir -p $T" < /dev/null && timeout 1500 rsync -a --partial -e "$SSH" "$STAGE"/ "$A:$T"/ >> "$LOG" 2>&1 && { ok=1; break; }
+    say "stage try $try failed"; sleep 60
+  done
+  [ $ok = 1 ] || fail "staging to $A:$T failed 3 times"
+  : > "$M/staged"; say "staged to $A:$T"
+fi
+
+# 2. the render: start once, then watch; a yield (rc 75) waits for free looks and starts it again
+noted=$(cat "$M/noted" 2> /dev/null || echo 0)
+while :; do
+  deadline "$D/go1536.render-deadline" "${RENDER_WAIT_S:-108000}" "the render on $A did not end in the wait (forwards kept: $noted of 6)"
+  s=$(timeout 90 $SSH "$A" "bash $T/bin/status1536.sh" < /dev/null) || { say "status: ssh to $A failed"; sleep 240; continue; }
+  echo "$s" > "$D/go1536.status"
+  fwd=$(echo "$s" | sed -n 's/^sig: fwd=\([0-9]*\) .*/\1/p'); dn=$(echo "$s" | sed -n 's/^sig: .* done=\([01]\) .*/\1/p')
+  rc=$(echo "$s" | sed -n 's/^job: *\([0-9]*\).*/\1/p'); alive=$(echo "$s" | sed -n 's/^alive: \([01]\).*/\1/p')
+  [ -n "$fwd" ] || { say "status: no sig line"; sleep 240; continue; }
+  while [ "$noted" -lt "$fwd" ] && [ "$noted" -lt 6 ]; do
+    noted=$((noted + 1)); echo $noted > "$M/noted"
+    if [ $noted = 1 ]; then how=$(echo "$s" | grep -aE 'forward 1: read back|forward00\.pt is on disk but' | tail -n 1)
+      case $how in
+        *'read back'*) tell "flash-bf16-s42-f1" "t1536: bf16 CPU render of Flash seed 42 on $A started at $(est): forward 1 of 6 is read back from task 1517's forward of blx04 (its input equals the loop's)" ;;
+        *'computed again'*) tell "flash-bf16-s42-f1" "t1536: bf16 CPU render of Flash seed 42 on $A started at $(est): task 1517's forward of blx04 did not match the loop's input here, so forward 1 of 6 is computed again on $A" ;;
+        *) noted=0; echo 0 > "$M/noted"; break ;;  # the rig has not reached it yet: the next look notes it
+      esac
+    else tell "flash-bf16-s42-f$noted" "t1536: bf16 CPU render of Flash seed 42 on $A: forward $noted of 6 kept at $(est)"; fi
+  done
+  if [ "$dn" = 1 ]; then break; fi
+  if [ "$alive" = 1 ]; then sleep 240; continue; fi
+  if [ -z "$rc" ]; then
+    if [ ! -e "$M/launched" ]; then launch || { say "launch: ssh failed"; sleep 120; continue; }
+      : > "$M/launched"; say "launched on $A"; sleep 120; continue; fi
+    # launched, not alive, no exit code yet: the set-up runs under the job shell, whose pid is written only before the render
+    if echo "$s" | grep -q 'setup=0'; then sleep 240; continue; fi
+    n=$(( $(cat "$D/go1536.gone" 2> /dev/null || echo 0) + 1 )); echo $n > "$D/go1536.gone"
+    [ $n -ge 4 ] && fail "the job on $A is gone without an exit code (host reboot or kill)"
+    sleep 240; continue
+  fi
+  rm -f "$D/go1536.gone"
+  case $rc in
+    0) sleep 60 ;;  # ended: the next look reads DONE
+    75) y=$(( $(cat "$M/yields" 2> /dev/null || echo 0) + 1 )); echo $y > "$M/yields"
+        tell "flash-bf16-s42-yield$y" "t1536: the bf16 CPU render on $A left between two forwards at $(est) with $fwd of 6 kept (stop file: a process that is not FastH3's holds a chip, or an owner paused it); it starts again from the kept forwards once the host reads free twice"
+        while timeout 30 $SSH "$A" "[ -e $T/stop ] && [ ! -s $T/stop ]" < /dev/null; do  # an owner's pause (an empty stop file) holds until they remove it
+          deadline "$D/go1536.render-deadline" "${RENDER_WAIT_S:-108000}" "an owner's stop file on $A held the render in the wait (forwards kept: $noted of 6)"; sleep 240; done
+        waitfree "$A"; launch || say "relaunch: ssh failed"; say "started again on $A after yield $y"; sleep 120 ;;
+    *) fail "the job on $A ended with rc $rc" ;;
+  esac
+done
+
+# 3. the fetch (frames, record, logs, final latents and the per-forward states)
+ok=0
+for try in 1 2 3; do
+  timeout 3000 rsync -a --partial -e "$SSH" --exclude 'noise-*.pt' --exclude text-state.pt "$A:$T/ref-bf16-s42/" "$F"/ >> "$LOG" 2>&1 && { ok=1; break; }
+  say "fetch try $try failed"; sleep 120
+done
+[ $ok = 1 ] && [ -e "$F/DONE" ] && [ "$(ls "$F/frames" 2> /dev/null | wc -l)" = 107 ] || fail "the fetch from $A is incomplete ($(ls "$F/frames" 2> /dev/null | wc -l) frames here)"
+timeout 120 $SSH "$A" "cat $T/detach/bean-bf16.log" > "$F/bean-bf16.log" 2> /dev/null < /dev/null
+: > "$M/fetched"
+tell "flash-bf16-s42-fetched" "t1536: the bf16 CPU clip of Flash seed 42 (107 frames, authors' code, host $A) is fetched at $(est) to $F; the read against RULE.txt is next"
+exit 0

@@ -13,7 +13,8 @@ if [ -e "$T/MANIFEST.sha256" ] && (cd "$T" && sha256sum -c --quiet MANIFEST.sha2
   echo "stage kept: $T"; exit 0
 fi
 cmp "$S/ref-s42/text-state.pt" "$F/text-state.pt"   # the float32 reference's text state is the one forward 0 used
-for n in condition video audio; do cmp "$S/noise-s42/$n.pt" "$F/noise-$n.pt"; done   # and the same start noise
+# and the same start noise: by tensor, since the two files' zip headers carry different inner names (cmp parts at byte 27)
+/home/smarton/fasth3/data/t1124/venv-ref/bin/python -I "$P/t1536/bean/cmpnoise1536.py" "$S/noise-s42" "$F"
 [ "$(cat "$S/src-flash.commit")" = dc67ea77de7795a570a41f98dc97e48f66a5828b ]
 rm -rf "$T.new"; mkdir -p "$T.new/bin" "$T.new/seed"
 cp "$P/t1517/ref1517.py" "$P/t1536/bean/job1536.sh" "$P/t1536/bean/guard1536.sh" "$P/t1536/bean/status1536.sh" "$T.new/bin/"
