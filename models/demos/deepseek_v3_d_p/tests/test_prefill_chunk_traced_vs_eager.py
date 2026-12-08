@@ -422,6 +422,7 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
         runtime.capture_trace(caches)
         logger.info(f"{label} compiled and captured in {time.perf_counter() - t0:.1f}s")
         programs_after_capture = mesh_device.num_program_cache_entries()
+        first_call_programs = None
         outputs = {}
         for slot in ML4_TRACED_SLOTS:
             outputs[slot] = []
@@ -439,6 +440,8 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
                     tails=make_tails(),
                 )
                 ttnn.deallocate(msg)
+                if first_call_programs is None:
+                    first_call_programs = mesh_device.num_program_cache_entries() - programs_after_capture
                 # The persistent buffers the next replay overwrites: copied to the host now.
                 sent = dict(zip(runtime.outbound_tails, runtime.outbound_tail_tensors))
                 outputs[slot].append(
@@ -446,8 +449,15 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
                 )
             logger.info(f"{label} traced pass into slot {slot} done ({time.perf_counter() - t0:.1f}s)")
         ttnn.synchronize_device(mesh_device)
+        # The first traced call compiles one program: prefill_chunk's device copy of the chunk offset's pre-built SSMax
+        # terms into the captured buffer (tt_prefill_runtime.py, `ttnn.copy(src, self._trace_metadata.llama4_scale)`),
+        # which no warm pass runs. Every replay after it compiles nothing.
         new_programs = mesh_device.num_program_cache_entries() - programs_after_capture
-        assert new_programs == 0, f"{label} {new_programs} program(s) compiled by the replays"
+        logger.info(f"{label} programs compiled by the first traced call {first_call_programs}, by all {new_programs}")
+        assert first_call_programs <= 1, f"{label} {first_call_programs} program(s) compiled by the first traced call"
+        assert (
+            new_programs == first_call_programs
+        ), f"{label} {new_programs - first_call_programs} program(s) compiled by later replays"
 
         # Eager reference on the same runtime: prefill_chunk dispatches on config.use_trace, so mirror its eager branch
         # (the model with host scalars, the inbound tails as seeds).
