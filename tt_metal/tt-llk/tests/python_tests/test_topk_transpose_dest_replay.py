@@ -29,6 +29,7 @@ INPUT_DIMENSIONS = [32, 64]
 
 @parametrize(math_transpose_faces=[Transpose.Yes, Transpose.No])
 def test_topk_transpose_dest_replay(math_transpose_faces):
+    (math_transpose_faces,) = math_transpose_faces
     # The 32-bit unpack-to-dest transpose path requires Float32.
     formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
