@@ -299,3 +299,62 @@ from; then the dry run of the three check scripts on origin/ltx-rt under the wra
   `ttp checks --target origin/ltx-rt` on `t1463-land` (ddc859a8060c at the last read; re-read it) and compare test
   ids and pass counts with its last blx04 pass; a second run started while blx04's load is over 32 must start
   within 5 minutes; then the note `CHECKS spill: <host>, <what moved>, <undo>` and the note to Quad if not sent.
+
+## Run 5630 (12-08, 09:06-09:45 EST = 06:06-06:45 PST): keys set, seeding without a key, the prover
+
+Order asked by the coordinator: keys and values, the undo for each, waiting pushes, the probe.
+
+1. Keys as set by the coordinator at 09:13 EST (`keys.json` has them as JSON):
+   - `delivery.push_checks`: check 1 `harness/checks/push-branch-code-only.sh` by absolute path (stays on blx04, 0.1 s), then
+     three `{"pytest": true, "run": "\"${FASTH3_CHECKS:-<root>/tt-project/harness/checks}\"/<name>.sh"}` for ltx-unit-tests,
+     ltx-ref-tests and h3-host-tests (the last with its `if_exists`). These three may spill.
+   - `checks.spill_wrap_cmd` = `/mnt/raid/smarton/fasth3-checks/bin/fasth3-checks-wrap` (on the host: nice 19, cores 4,5,36-41,
+     8 workers, sets FASTH3_CHECKS to the staged checks and the staged python env).
+   - `checks.spill_pre_cmd` = `<root>/tt-project/harness/bin/fasth3-checks-spill-pre` (30 s, read-only; 0 go, 75 not now:
+     Quad's row free, tt-buddy, the stage record, and since this run the mirror's base on record).
+   - `delivery.checks_spill_hosts` = `["yyz2-d26u02"]` (the switch).
+   - `delivery.checks_seed` could NOT be set: `ttp config` refuses it as unknown (remotecheck.py:848 reads it, project.py:907-931
+     does not list it). Instead: `harness/bin/fasth3-checks-seed-mirror <alias>` (harness commit c7a8d1c8, 11 tests pass) links
+     the seed clone's packs into ttp's check mirror on the host and sets `refs/heads/base/<ltx-rt tip>`; the pre command returns
+     75 until that is on record (`state/fasth3-checks-stage/d26u02.mirror`). Done at about 09:40 EST by the prover:
+     `MIRROR_OK linked /home/smarton/.tt-project/check-mirrors/ca47aa50289a6761.git 15bb9b9ec960...`, ledger #8192.
+2. Undo for each: `ttp config FastH3 delivery.checks_spill_hosts '[]'` alone turns the spill off. Then, if wanted:
+   `ttp config FastH3 checks.spill_pre_cmd ''`, `ttp config FastH3 checks.spill_wrap_cmd ''`, push_checks back to four absolute
+   paths (not needed: the `${FASTH3_CHECKS:-...}` form runs the same files on blx04). Files on the host: ledger #8147
+   (`rm -rf /mnt/raid/smarton/fasth3-checks`) and ledger #8192 (`rm -rf` of the mirror dir above).
+3. Waiting pushes: a push or checks run started BEFORE the keys were set never spills by itself (it keeps the check list and
+   `spill_ok` it read at its start: push.py:5551; cli.py:4796, 4814, 4853, 5236): end it and run it again. One started AFTER
+   the keys were set and parked at the gate tries the spill pool again every 60 s and goes to the host by itself once the host
+   answers, is out of quarantine (spill probe passed) and the pre command passes.
+4. Probe that a check ran on the host: `tt-project/harness/bin/fasth3-checks-spill-ran [--since EPOCH] [LOG...]` (harness
+   commit 89417aa9; exit 0 with one line per log holding `ttp remote check: checking <head> on yyz2-d26u02`), and
+   `ttp checks --slot-status`. In a run's checks.json: `"spilled_to"`.
+
+Reference (blx04): run 5506, head 297e7379abb5, passed in 198.1 s: ltx-unit-tests 182 passed 2 skipped, ltx-ref-tests 126
+passed, h3-host-tests 750 passed 3 skipped; 1058 unique passed ids
+(`grep -ohE 'PASSED [^[:cntrl:]]+' | sed 's/[[:space:]]*$//' | sort -u`).
+
+Route: the bridge to yyz2-d26u02 (blx04 127.0.0.1:2254, Quad's) dropped at about 09:18 EST, the spill probe failed and ttp put
+the host in quarantine; a SPILL OFF notify and a note to Quad (c1c049a042abb298) went out. The port listens again since
+09:33 EST; at 09:41 EST `fasth3-checks-spill-pre --box` is 0 again.
+
+The prover: `tt-project/t1476/prove.sh`, detached as `prove1476` at 09:38 EST (log and rc: `state/runs/5630/prove1476.log`,
+`.rc`; results `/home/smarton/fasth3/data/t1476/prove/`: `result.txt`, `done` = "<rc> <why>", rc 0 proved, 1 failed with a
+SPILL OFF notify, 3 not run). Steps: A box up (done), B mirror base and ledger (done), C `ttp checks --spill-probe` until it
+passes, D and E two real `ttp checks --fresh --target origin/ltx-rt --worktree /home/smarton/fasth3/data/t1476/wt` of
+297e7379abb5 started while blx04's load is 32 or more (each must reach the host within 300 s, pass, and pass run 5506's 1058
+ids), F the proof file `/home/smarton/fasth3/data/t1476/spill-proved` and the notes `KEYS: spill proved` and `CHECKS spill:`.
+The proof file no longer gates pushes (coordinator, 09:36 EST); the prover still makes it and the notes.
+
+Findings sent as notes at 09:40 EST:
+- task 1457's push died at 09:10 EST with `TypeError: for_command() takes 2 positional arguments but 3 were given`: the harness
+  runtime's workercpu.py and detach.py changed at 09:01:34 EST under the push that had waited since 08:25 EST. Not a path
+  every push takes; a fresh push does not hit it (detach.py:527 passes the 2 arguments workercpu.py:206 takes).
+- blx04's load: pid 3572178 `fullrun.sh full1` is project ttproject's task 11182 (gsplat bench), run 24729, nice 10, 157
+  processes. One note to ttproject (b5c8b7a1a1a4b59f) with the user's words of message id 3897. Nothing of theirs touched.
+
+Next step for the wake: read `/home/smarton/fasth3/data/t1476/prove/done` and `result.txt`. rc 0: copy `result.txt`, `D.json`,
+`E.json`, `D.ids` count and `probe.out` tail into `tt-project/t1476/prove/`, tp-commit, tell Quad the box now takes FastH3's
+checks (one note), write the conclusion (what runs where, seconds on the host against 198 s, the undo, what waits), hand off
+done. rc 3: start the prover again the same way (`ttp detach prove1476 --idle-ok "..." -- bash tt-project/t1476/prove.sh`)
+or wait on the route. rc 1: check the SPILL OFF notify went out, name the failing step, hand off with the fix as a follow-up.

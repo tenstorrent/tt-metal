@@ -29,12 +29,6 @@
    "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-checks-spill-pre"
   ],
   [
-   "delivery.checks_seed",
-   {
-    "yyz2-d26u02": "/mnt/raid/smarton/fasth3-checks/seed.git"
-   }
-  ],
-  [
    "delivery.checks_spill_hosts",
    [
     "yyz2-d26u02"
@@ -47,5 +41,32 @@
    []
   ]
  ],
- "note": "apply_in_order: [key, value] pairs for the coordinator (ttp config FastH3 KEY 'JSON'); the last is the switch. undo_switch alone turns the spill off."
+ "note": "apply_in_order: [key, value] pairs for the coordinator (ttp config FastH3 KEY 'JSON'); the last is the switch. undo_switch alone turns the spill off.",
+ "set_by_coordinator": "2026-12-08 09:13 EST: the four keys of apply_in_order",
+ "not_settable": {
+  "delivery.checks_seed": "ttp config refuses it as an unknown key (remotecheck.py:848 reads it, project.py:907-931 does not list it). Replaced by harness/bin/fasth3-checks-seed-mirror <alias> (harness commit c7a8d1c8): it gives the host's check mirror its base once, and checks.spill_pre_cmd sends no run to the host before that is on record (state/fasth3-checks-stage/d26u02.mirror)."
+ },
+ "undo_each": [
+  [
+   "delivery.checks_spill_hosts",
+   "ttp config FastH3 delivery.checks_spill_hosts '[]'  (this alone turns the spill off)"
+  ],
+  [
+   "checks.spill_pre_cmd",
+   "ttp config FastH3 checks.spill_pre_cmd ''"
+  ],
+  [
+   "checks.spill_wrap_cmd",
+   "ttp config FastH3 checks.spill_wrap_cmd ''"
+  ],
+  [
+   "delivery.push_checks",
+   "back to the four absolute paths under /home/smarton/fasth3/tt-metal/tt-project/harness/checks/ (push-branch-code-only.sh, ltx-unit-tests.sh, ltx-ref-tests.sh, h3-host-tests.sh with its if_exists); the ${FASTH3_CHECKS:-...} form runs the same files on blx04, so it may also stay"
+  ],
+  [
+   "files on yyz2-d26u02",
+   "ledger #8147: rm -rf /mnt/raid/smarton/fasth3-checks; ledger #8192: rm -rf /home/smarton/.tt-project/check-mirrors/ca47aa50289a6761.git (both through ttp lock --shared yyz2-d26u02 -- ssh)"
+  ]
+ ],
+ "ran_on_host_probe": "tt-project/harness/bin/fasth3-checks-spill-ran [--since EPOCH] [LOG...]  (exit 0 with one line per log that shows a check on yyz2-d26u02); ttp checks --slot-status"
 }
