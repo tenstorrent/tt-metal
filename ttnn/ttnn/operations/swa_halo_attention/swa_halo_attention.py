@@ -252,6 +252,4 @@ def swa_halo_attention(
         num_links=num_links,
         compute_kernel_config=compute_kernel_config,
     )
-    return ttnn.generic_op(
-        [q, kv, key_ring, value_ring, sink, slot, start, end, state.scratch, state.masks, out], mesh_program
-    )
+    return ttnn.generic_op([q, kv, key_ring, value_ring, sink, slot, start, end, state.scratch, out], mesh_program)

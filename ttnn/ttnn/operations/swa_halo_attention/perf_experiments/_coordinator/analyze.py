@@ -22,10 +22,13 @@ print(f"median of max (calls 1..): {m.median():.0f}   median of median-chip: {md
 dev = pd.read_csv(f"{rep}/profile_log_device.csv", skiprows=1, skipinitialspace=True)
 dev.columns = [c.strip() for c in dev.columns]
 FREQ = 1.35
-# choose a run: the run host IDs in order; pick call index
-runs = sorted(dev["run host ID"].unique())
-rid = runs[call]
-d = dev[dev["run host ID"] == rid]
+# choose a run: "run host ID" is per device, so pick the call-th run of every device
+parts = []
+for slot, dd in dev.groupby("PCIe slot"):
+    rids = sorted(dd["run host ID"].unique())
+    parts.append(dd[dd["run host ID"] == rids[call]])
+d = pd.concat(parts)
+rid = call
 starts = d[d["type"] == "ZONE_START"].copy()
 ends = d[d["type"] == "ZONE_END"].copy()
 key = ["PCIe slot", "core_x", "core_y", "RISC processor type", "zone name"]

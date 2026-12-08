@@ -44,14 +44,15 @@ SLOT_HALO = 4  # 2 runs x 4: the peer's rows before each of this chip's runs
 SLOT_RING_NEW = 12  # 5: the peer's rows of the new ring positions
 NSLOTS = 17
 
-# Constant mask tiles (bf16): index order is the kernels' contract
-MASK_FIRST, MASK_ZERO, MASK_DIAG, MASK_FULL, MASK_COL0 = range(5)
-NUM_MASKS = 5
+# Constant tiles, built by each worker's reader in its own L1 (no DRAM tensor): the mask table of key tiles 1..4
+# (zero / diag / full) and cb_col0 = [E0, Z, FIRST0, FULL0] (key tile 0's mask + the sink column, see the compute)
+NUM_MASK_TBL = 3
+NUM_COL0 = 4
 
 # Worker CBs
 CB_Q, CB_K, CB_V, CB_MASK, CB_COL0, CB_SINK_IN, CB_SCALER, CB_META = 0, 1, 2, 3, 4, 5, 6, 7
 CB_SINKT, CB_S, CB_SM, CB_MAX, CB_P, CB_RSUM, CB_O, CB_OUT = 8, 9, 10, 11, 12, 13, 14, 15
-CB_SCALAR_RD, CB_MASK_TBL, CB_PSINK, CB_ACC = 16, 17, 18, 19
+CB_SCALAR_RD, CB_MASK_TBL, CB_PSINK = 16, 17, 18
 # Ring core CBs
 CB_RIN, CB_ROUT, CB_NIN, CB_NOUT, CB_RMW, CB_RSCALAR = 0, 1, 2, 3, 4, 5
 RING_DEPTH_ROWS = 2  # kv tile-rows (one kv head, all columns) in flight per ring CB
@@ -70,7 +71,7 @@ def _f32_bits(x):
 
 
 # ---------------------------------------------------------------------------
-# Persistent per-mesh state: scratch rows, constant masks, the cross-chip ready semaphore.
+# Persistent per-mesh state: scratch rows, the cross-chip ready semaphore.
 # Allocated on the first call (eager), reused by every later call and by traces.
 # ---------------------------------------------------------------------------
 class _State:
@@ -78,20 +79,6 @@ class _State:
 
 
 _STATE = {}
-
-
-def _mask_tiles():
-    import torch
-
-    a = torch.arange(TILE).view(TILE, 1)  # query row in the tile
-    j = torch.arange(TILE).view(1, TILE)  # key column in the tile
-    ninf = float("-inf")
-    first = torch.where(j > a, 0.0, ninf)  # key tile p0-128: valid k > p - 128
-    zero = torch.zeros(TILE, TILE)
-    diag = torch.where(j <= a, 0.0, ninf)  # key tile p0: valid k <= p
-    full = torch.full((TILE, TILE), ninf)
-    col0 = torch.where(j == 0, 0.0, ninf).expand(TILE, TILE)
-    return torch.cat([first, zero, diag, full, col0], dim=1).reshape(1, 1, TILE, NUM_MASKS * TILE).to(torch.bfloat16)
 
 
 def persistent_state(mesh_device, *, num_kv_heads, kv_width):
@@ -109,12 +96,6 @@ def persistent_state(mesh_device, *, num_kv_heads, kv_width):
         mesh_device,
         ttnn.DRAM_MEMORY_CONFIG,
     )
-    st.masks = ttnn.from_torch(  # tilized on the host, then copied: no device op besides the write
-        _mask_tiles(),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    ).to(mesh_device, ttnn.DRAM_MEMORY_CONFIG)
     grid = mesh_device.compute_with_storage_grid_size()
     all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
     st.ready = ttnn.create_global_semaphore(mesh_device, all_cores, 0)
@@ -272,22 +253,21 @@ def build_mesh_program_descriptor(
         _cb(CB_K, ttnn.bfloat16, TILE_BF16, d_t * r_max, worker_crs),
         _cb(CB_V, ttnn.bfloat16, TILE_BF16, v_t * r_max, worker_crs),
         _cb(CB_MASK, ttnn.bfloat16, TILE_BF16, WIN_TILES * MASK_DEPTH, worker_crs),
-        _cb(CB_COL0, ttnn.bfloat16, TILE_BF16, 1, worker_crs),
+        _cb(CB_COL0, ttnn.bfloat16, TILE_BF16, NUM_COL0, worker_crs),
         _cb(CB_SINK_IN, ttnn.float32, TILE_FP32, HEADS_PER_CORE, worker_crs),
         _cb(CB_SCALER, ttnn.bfloat16, TILE_BF16, 1, worker_crs),
         _cb(CB_META, ttnn.uint32, meta_page, 1, worker_crs),
         _cb(CB_SINKT, ttnn.float32, TILE_FP32, HEADS_PER_CORE, worker_crs),
         _cb(CB_S, ttnn.float32, TILE_FP32, HEADS_BLOCK * WIN_TILES, worker_crs),
-        _cb(CB_SM, ttnn.float32, TILE_FP32, HEADS_BLOCK * (WIN_TILES + 1), worker_crs),
+        _cb(CB_SM, ttnn.float32, TILE_FP32, HEADS_BLOCK * WIN_TILES, worker_crs),
         _cb(CB_MAX, ttnn.float32, TILE_FP32, HEADS_BLOCK, worker_crs),
         _cb(CB_P, ttnn.float32, TILE_FP32, HEADS_BLOCK * WIN_TILES, worker_crs),
-        _cb(CB_PSINK, ttnn.float32, TILE_FP32, HEADS_BLOCK, worker_crs),
-        _cb(CB_ACC, ttnn.float32, TILE_FP32, HEADS_BLOCK, worker_crs),
+        _cb(CB_PSINK, ttnn.float32, TILE_FP32, 2 * HEADS_PER_CORE, worker_crs),  # msink[FIRST0 / FULL0][head]
         _cb(CB_RSUM, ttnn.float32, TILE_FP32, HEADS_BLOCK, worker_crs),
         _cb(CB_O, ttnn.float32, TILE_FP32, HEADS_BLOCK * v_t, worker_crs),
         _cb(CB_OUT, ttnn.bfloat16, TILE_BF16, HEADS_BLOCK * v_t * OUT_DEPTH, worker_crs),
         _cb(CB_SCALAR_RD, ttnn.uint32, SCALAR_SLOT_BYTES, 3, worker_crs),
-        _cb(CB_MASK_TBL, ttnn.bfloat16, TILE_BF16, NUM_MASKS, worker_crs),
+        _cb(CB_MASK_TBL, ttnn.bfloat16, TILE_BF16, NUM_MASK_TBL, worker_crs),
         # ring core
         _cb(CB_RIN, ttnn.bfloat8_b, bf8_tile, kv_t * RING_DEPTH_ROWS, ring_crs),
         _cb(CB_ROUT, ttnn.bfloat16, TILE_BF16, kv_t * RING_DEPTH_ROWS, ring_crs),
@@ -322,7 +302,7 @@ def build_mesh_program_descriptor(
         + geom_ct
         + [r_max, HEADS_BLOCK, SEM_ROWS]
     )
-    for t in (q, kv, state.scratch, state.masks, sink, start, end):
+    for t in (q, kv, state.scratch, sink, start, end):
         reader_ct += _accessor_ct(t)
     compute_ct = [
         CB_Q,
@@ -349,7 +329,6 @@ def build_mesh_program_descriptor(
         r_max,
         HEADS_BLOCK,
         CB_PSINK,
-        CB_ACC,
     ]
     writer_ct = [CB_OUT, HEADS_PER_CORE, v_t, out_row_tiles, HEADS_BLOCK] + _accessor_ct(out)
 
@@ -388,7 +367,6 @@ def build_mesh_program_descriptor(
                     q.buffer_address(),
                     kv.buffer_address(),
                     state.scratch.buffer_address(),
-                    state.masks.buffer_address(),
                     sink.buffer_address(),
                     start.buffer_address(),
                     end.buffer_address(),

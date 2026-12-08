@@ -30,6 +30,7 @@ Ranking (opgraph, per chip, rank only): kv_reads=1 → 84.2 us (compute 80% busy
 | Phase 0 | ~278,400 |
 | after Refinements 1-4 (head blocks, ring RMW only on partial tiles, band sharing, short halo bands first) | ~192,800 |
 | data-movement floor (all compute stubbed) | ~116,000 |
+| after Perf 1 (critical-first reads + push band sharing + local constants; sink in key tile 0's dead column; one-pass fp32 exp) | ~151,500 |
 
 The calculator's compute term (tile math only) underestimates the device by ~2×: the exact fp32 exp (~1240 cycles
 per tile) and the per-phase fp32 pack / unpack passes are not modelled.
@@ -67,7 +68,7 @@ per tile) and the per-phase fp32 pack / unpack passes are not modelled.
 | Layout | TILE |
 | Memory | DRAM interleaved |
 
-Persistent (per mesh device, allocated on the first call, reused by every call and by traces): `scratch` [1, 2, 17·32, 320] bf16 DRAM interleaved (halo / ring rows); `masks` [1,1,32,160] bf16 (5 constant mask tiles); a GlobalSemaphore `ready` on the fabric cores.
+Persistent (per mesh device, allocated on the first call, reused by every call and by traces): `scratch` [1, 2, 17·32, 320] bf16 DRAM interleaved (halo / ring rows); a GlobalSemaphore `ready` on the fabric cores. (Perf 1 removed the `masks` DRAM tensor: every worker builds its constant tiles in L1.)
 
 ## Blocking Model
 
@@ -120,20 +121,19 @@ Persistent (per mesh device, allocated on the first call, reused by every call a
 ### Block schedule
 
 ```cpp
-load_band_kv();                         // band + halo rows: local kv, scratch (ring-old / peer) rows
+// Perf 1 schedule (one head block = 4 heads per query tile)
+build_constants_in_L1();                // cb_col0 = [E0, Z, FIRST0, FULL0], mask table (zero / diag / full): no DRAM
 for (qt in band) {
-    load_masks(qt);                     // 5 mask tiles chosen on device (first / zero / diag / full)
-    for (h in 4 heads) {
-        load_q(qt, h);                  // 6 tiles
-        qk_block();                     // S[1x5] = Q K_w^T (5 matmul calls, in1 = window row j)
-        mask_block();                   // S += M (5 tiles) ; S[5] = sink tile of h
-        max_block();                    // m = rowmax(S[0..5])
-        exp_block();                    // P = exp(scale (S - m))
-        sum_block();                    // r = 1 / rowsum(P[0..5])
-        pv_block();                     // O[1x4] = P[0..4] V_w
-        norm_block();                   // O *= r  -> bf16
-        store_block(qt, h);             // 4 tiles to out[qt, 4h..4h+3]
-    }
+    read K rows + q block, one barrier;  // critical-first; leader pushes the rows into the follower's L1 (push model)
+    masks of key tiles 1..4;  V rows;    // V only needed at PV
+    qk_block();                         // S[4x5] = Q K_w^T  (one matmul_block, M = 4 heads)
+    mask_block();                       // S[:,1..4] += M ; S[:,0] = S*Z + msink[type][h] (sink in key tile 0's dead col 0)
+    max_block();                        // m = rowmax(S[0..4])  (includes the sink)
+    exp_block();                        // P = exp(scale (S - m)): Sub(bcast col) + ONE SFPU pass (swa_exp_nonpos.hpp)
+    sum_block();                        // r = 1 / rowsum(P)  (includes the sink term)
+    zero P[:,0] column 0;               // the sink weight must not reach PV
+    pv_block();                         // O[4x4] = P V_w
+    norm_block();                       // O *= r  -> bf16 ; store 16 tiles
 }
 ```
 Side programs on the same dispatch: `ring core` (old ring → bf16 scratch rows 0-3, then the ring write), `fabric cores` (ready handshake, peer halo/ring rows → peer scratch, arrived inc, local HALO incs).
@@ -177,20 +177,21 @@ Workers:
 | cb_k | 1 | 2048 | 6·R_MAX | band kv rows (k part), resident | bf16 | reader | compute | call |
 | cb_v | 2 | 2048 | 4·R_MAX | band kv rows (v part), resident | bf16 | reader | compute | call |
 | cb_mask | 3 | 2048 | 5·MASK_DEPTH | per query tile | bf16 | reader | compute | per qt |
-| cb_col0 | 4 | 2048 | 1 | sink-tile column mask | bf16 | reader | compute | start |
+| cb_col0 | 4 | 2048 | 4 | [E0, Z, FIRST0, FULL0]: key tile 0's mask + sink column (built in L1) | bf16 | reader | compute | call |
 | cb_sink_in | 5 | 4096 | HEADS_PER_CORE | this core's sink tiles | fp32 | reader | compute | start |
 | cb_scaler | 6 | 2048 | 1 | reduce scaler 1.0 | bf16 | reader | compute | call |
 | cb_meta | 7 | 64·k | 1 | per-qt window base rows | uint32 | reader | compute | start |
-| cb_sinkt | 8 | 4096 | HEADS_PER_CORE | sink at col 0 (/scale), -inf elsewhere | fp32 | compute | compute | call |
+| cb_sinkt | 8 | 4096 | HEADS_PER_CORE | sink / scale at col 0, 0 elsewhere | fp32 | compute | compute | call |
 | cb_s | 9 | 4096 | 5 | raw scores | fp32 | compute | compute | item |
-| cb_sm | 10 | 4096 | 6 | masked scores + sink tile | fp32 | compute | compute | item |
+| cb_sm | 10 | 4096 | 5·HB | masked scores (sink in key tile 0, column 0) | fp32 | compute | compute | item |
 | cb_max | 11 | 4096 | 1 | row max | fp32 | compute | compute | item |
-| cb_p | 12 | 4096 | 6 | probabilities (+ sink column) | fp32 | compute | compute | item |
+| cb_p | 12 | 4096 | 5·HB | probabilities (column 0 of key tile 0 zeroed in place before PV) | fp32 | compute | compute | item |
+| cb_psink | 18 | 4096 | 2·HEADS_PER_CORE | msink[FIRST0 / FULL0][head] = key tile 0's additive term | fp32 | compute | compute | call |
 | cb_rsum | 13 | 4096 | 1 | 1 / row sum | fp32 | compute | compute | item |
 | cb_o | 14 | 4096 | 4 | unnormalised P V | fp32 | compute | compute | item |
 | cb_out | 15 | 2048 | 4·OUT_DEPTH | output tiles | bf16 | compute | writer | item |
 | cb_scalar_rd | 16 | 64 | 3 | reader-private slot/start/end landing | uint32 | reader | reader | start |
-| cb_mask_tbl | 17 | 2048 | 5 | reader-private constant masks (local copies into cb_mask) | bf16 | reader | reader | call |
+| cb_mask_tbl | 17 | 2048 | 3 | reader-private constant masks (zero / diag / full, built in L1; local copies into cb_mask) | bf16 | reader | reader | call |
 
 Ring core: cb_rin (bf8, 20 tiles), cb_rout (bf16, 20), cb_nin (bf16, 20), cb_nout (bf8, 20), cb_rmw (bf8, 2, writer-private), cb_scalar (64 B ×3). Fabric cores: cb_stage (bf16, 20 tiles = one kv tile-row of both heads), cb_scalar.
 
