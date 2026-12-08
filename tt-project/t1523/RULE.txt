@@ -1,0 +1,59 @@
+RULE of task 1523: when is 2pLs3 "no worse than the served two-pass recipe"
+Written 2026-12-08 11:22 EST (blx04), before any clip of this task was opened, rendered or measured, and
+before any head-dip or colour row of 2pLs3 was read. It is not rewritten; a later reading goes below as a
+dated addendum that changes no number.
+
+Recipes
+  2pLs3  = ErosMax 50-step file (v1n) + LightX2V x1.0, attention matmul hifi2, 4 small forwards at 896x512,
+           learned upscaler, 3 full forwards, Euler.
+  served = the served two-pass recipe: low-step ErosMax file (v1t), LCM, 8 small forwards at 896x512, learned
+           upscaler, 3 full forwards.
+Request (the same for both): hedgehog start picture alone (token ex4s; no last picture), 10 s (243 frames),
+  1344x768, seeds 44, 42, 43, tree 74d30a3909cd, box blx04. The served rows below are on this request; the
+  2pLs3 rows of task 1508 are on the first+last request (ex4fl, other noise) and do not count for this rule.
+
+Line A, head dip
+  Measure: tt-project/t1422/tpdip1422.py on the lossless frames: D = largest downward shift of the head
+  window (x 240, y 328, 224x208) over frames 1-8, in whole px, against the clip's own frame 0 (own.D) and
+  against the start picture (picture.D).
+  Served rows (task 1431, blx04 job 537; /home/smarton/fasth3/private/fast-vs-full/tp/hd.jsonl and
+  head-dip/t1431/rows-ErosMax.txt lines 15-20): D = 15 / 0 / 9 px on seeds 44 / 42 / 43, the same against
+  own frame 0 and against the picture.
+  What two renders of one clip differ by: 0 px on one tree (seed 44 read 15 six times, seed 43 read 9 three
+  times, seed 42 read 0 twice; the exports are byte-equal). Both recipes are on the same tree, the measure
+  steps by 1 px, so the margin is 1 px (the margin of line T4 in fast-vs-full/RULE-addendum-twopass.txt).
+  The 2 px read between two older trees (13 against 15, seed 44) is not used.
+  PASS when, on every seed, own.D and picture.D of 2pLs3 are at most the served D + 1 px:
+    seed 44: at most 16 px    seed 42: at most 1 px    seed 43: at most 10 px
+  One seed over its limit on either key = MISS.
+
+Line B, colour against the start picture over frames 0-120
+  Measure: chroma gain = mean of hypot(U-128, V-128) over the chroma planes less an 8 px border, divided by
+  the start picture's (function mag of tt-project/t1487/ramp1487.py, the measure of
+  erosmax-colour/t1494/rows-p0c.txt), on the raw export (x264 veryfast crf 17, no sharpen).
+  Served rows, with both colour trims on (commits 15bb9b9ec960 and e1004b93bcb6; they apply to this job):
+    frames            0      1      2      4      8      24     48     120
+    seed 44 (CPU)     0.998  1.000  1.006  1.004  1.003  1.002  1.004  1.019
+    seed 42 (CPU)     0.998  1.000  1.005  1.002  1.002  1.000  1.005  1.008
+    seed 43 (CPU)     0.998  1.001  1.006  1.004  1.003  1.002  1.004  1.002
+    seed 44 (device)  0.994  0.988  0.993  0.993  0.993  0.992  0.994  1.009
+  (CPU = the tree's trim applied on CPU to the served export, task 1494; device = blx04 render with both
+  trims, task 1487, which equals the CPU form with max difference 0 before the encode.)
+  The served band from these rows: 0.988 to 1.006 at frames 0, 1, 2, 4, 8, 24, 48; 0.988 to 1.019 at frame 120.
+  PASS when, on every seed, the chroma gain of 2pLs3 is inside 0.988-1.006 at each of frames 0, 1, 2, 4, 8,
+  24, 48 and inside 0.988-1.019 at frame 120, and its every-frame series over frames 0-120 never leaves
+  0.988-1.019. One value outside = MISS.
+  2pLs3 is measured as the ltx-rt head would serve it, "with the trims on where they apply to the job": by
+  the head's condition (chroma_ramp_trim in policy.py: a start-picture job on the low-step file v1t, plain
+  pipeline, 10 s 1344x768, 8 small + 3 full forwards) the trims do not apply to a v1n + LightX2V 4+3 job, so
+  its row is the untrimmed render unless the first job's log shows a trim applied. If the untrimmed row is
+  outside the band, line B is a MISS: the row is reported and the one-commit listing change is named as a
+  follow-up, not built here.
+  For reference only, no part of the verdict: the served recipe with the trims off (as on tree 74d30a3909cd)
+  reads 1.045-1.048 at frame 0, 1.089-1.097 at frame 8, 1.091-1.100 at frame 24 and 1.101-1.110 at frame 120;
+  and 2pLs3 with the head's trim applied on CPU may be given as a row beside the verdict row.
+
+Verdict
+  Both lines PASS: the note to sulphur says 2pLs3 replaces the served two-pass recipe.
+  Either line a MISS: 2pLs3 goes to sulphur as an option only, with the numbers; the miss goes in the hand-off
+  with pairs.
