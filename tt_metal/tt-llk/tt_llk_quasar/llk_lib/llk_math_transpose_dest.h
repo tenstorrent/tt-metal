@@ -128,16 +128,41 @@ inline void _llk_math_transpose_dest_mop_config_()
     constexpr std::uint32_t face_moves      = ckernel::FACE_R_DIM / ELTWISE_MATH_ROWS;
     constexpr std::uint32_t face_replay_len = EN_32BIT_DEST ? (4 * face_moves) : (2 * face_moves);
 
-    if constexpr (!TRANSPOSE_OF_FACES)
+    if constexpr (!TRANSPOSE_OF_FACES && !EN_32BIT_DEST)
     {
-        load_replay_buf<0, face_replay_len>(
+        constexpr std::uint32_t replay_buf_len = 4 * face_replay_len;
+        load_replay_buf<0, replay_buf_len>(
             []
             {
-                _llk_math_transpose_dest_emit_face_read_<EN_32BIT_DEST>(0, 0);
-                _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(0, 0, ADDR_MOD_0);
+                _llk_math_transpose_dest_emit_face_read_<false>(0, 0);
+                _llk_math_transpose_dest_emit_face_read_<false>(16, 16);
+                _llk_math_transpose_dest_emit_face_read_<false>(32, 32);
+                _llk_math_transpose_dest_emit_face_read_<false>(48, 48);
+
+                _llk_math_transpose_dest_emit_face_write_<false>(0, 0);
+                _llk_math_transpose_dest_emit_face_write_<false>(16, 16);
+                _llk_math_transpose_dest_emit_face_write_<false>(32, 32);
+                _llk_math_transpose_dest_emit_face_write_<false>(48, 48);
             });
 
-        ckernel_template temp(1, 4, TT_OP_REPLAY(0, face_replay_len, 0, 0, 0, 0));
+        ckernel_template temp(1, 1, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0));
+        temp.set_end_op(TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
+        temp.program_bank0_sw_cntl(instrn_buffer);
+    }
+    else if constexpr (!TRANSPOSE_OF_FACES)
+    {
+        // Two batches of two faces; each batch batches its SrcB reads before its writes.
+        constexpr std::uint32_t replay_buf_len = 2 * face_replay_len;
+        load_replay_buf<0, replay_buf_len>(
+            []
+            {
+                _llk_math_transpose_dest_emit_face_read_<true>(0, 0, ADDR_MOD_0);
+                _llk_math_transpose_dest_emit_face_read_<true>(32, 0, ADDR_MOD_2);
+                _llk_math_transpose_dest_emit_face_write_<true>(0, 0, ADDR_MOD_0);
+                _llk_math_transpose_dest_emit_face_write_<true>(32, 0, ADDR_MOD_0);
+            });
+
+        ckernel_template temp(1, 2, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0));
         temp.set_end_op(TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
         temp.program_bank0_sw_cntl(instrn_buffer);
     }
