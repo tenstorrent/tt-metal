@@ -414,6 +414,19 @@ def test_roll_bfloat8_b_outside_its_rule_raises(shape, shifts, dims, buffer_type
         ttnn.roll(input_tensor, shifts) if dims is None else ttnn.roll(input_tensor, shifts, dims)
 
 
+@pytest.mark.parametrize("shifts", [0, 50, -100], ids=["zero", "size", "minus-twice-size"])
+def test_roll_bfloat8_b_shift_that_moves_nothing(shifts, device):
+    """A BFLOAT8_B roll by a multiple of the dim's size moves nothing, so it returns the input's values and dtype even
+    when that dim's size is not a multiple of 32."""
+    x = _one_exponent_input((2, 3, 50, 64))
+    input_tensor = ttnn.from_torch(x, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output = ttnn.roll(input_tensor, shifts, -2)
+
+    assert output.dtype == ttnn.bfloat8_b
+    assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output))
+
+
 def test_roll_bfloat8_b_sharded_outside_its_rule_raises(device, expect_error):
     """The same rule holds for a sharded BFLOAT8_B input: a last-dim shift that is not a multiple of 32 raises."""
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))})
@@ -466,6 +479,8 @@ _SHARD_SPECS = {
     (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1): ((3, 0), (64, 64)),
     (ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1): ((1, 0), (256, 32)),
     (ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1): ((1, 3), (64, 32)),
+    # A DRAM shard grid is a row of DRAM banks.
+    (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM): ((3, 0), (64, 64)),
 }
 _SHARDED_ROLLS = [(1, 0), (-7, -1), ([32, 1], [-1, 0]), ([-1, 5], [1, -2]), (32, -2)]
 
