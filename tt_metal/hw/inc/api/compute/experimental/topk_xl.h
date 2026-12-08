@@ -16,6 +16,13 @@
 // Self-guards its own MATH and PACK sections, so one include serves all three threads.
 #include "sfpu/experimental/ckernel_sfpu_topk_xl_split.h"
 #include "api/compute/tile_move_copy.h"
+#if defined(TRISC_PACK) && defined(ARCH_BLACKHOLE)
+// Reprograms the pack thread MOP itself (topk_mop_config, without the pack init mark): default inits keep no MOP of hw_configure's.
+namespace ckernel::packer {
+template <>
+inline constexpr bool pack_init_writer<4> = true;
+}  // namespace ckernel::packer
+#endif
 #ifdef TRISC_UNPACK
 #ifdef ARCH_BLACKHOLE
 #include "experimental/llk_unpack_A_topk_xl_copy_api.h"
