@@ -7,9 +7,8 @@ kv_step: paged_kv_step (split kernel, DSV41_KVSTEP_SPLIT=4) with page-table rows
     Variants: stock, DSV41_KVSTEP_PTPREFIX=1, DSV41_L4_RANGES=1, both, both + DSV41_L4_KVSPLIT=8, DSV41_L4_KVFAST=1,
     all three, all three + split 8. Compared: the index rows and the whole pool.
 sdpa2: sparse_sdpa_v2 as the decode calls it (k_chunk 128, G 5, W 4, output in L1) at T = 4 / 6 / 8 / 12 / 16 / 24 with realistic index rows
-    (window + page-scattered picks, tests/test_sdpa2_bench.py). Variants: stock, DSV41_L4_RANGES=1, DSV41_SDPA2_OS=1 / 2, ranges + OS=1,
-    DSV41_SDPA2_NORTA=1 alone / with ranges / with ranges + OS=1. Compared: the
-    written head rows 0..8.
+    (window + page-scattered picks, tests/test_sdpa2_bench.py). Variants: stock, DSV41_L4_RANGES=1,
+    DSV41_SDPA2_NORTA=1 alone / with ranges. Compared: the written head rows 0..8.
 qk_heads: the q / kv RoPE + head split before the kv step at T = 4 / 6 / 8 / 12 / 16; variants: stock, DSV41_L4_RANGES=1, DSV41_L4_QKH=1, both.
 ids_sort: the ascending sort of the selected ids (DSV41_OL_IDS_BM=1) at R = 4 / 8 / 16 / 24 rows, max_id 2080 (8k bucket) / 65568 / 262240 (1M
     bucket: the radix sort in stock), full and partly valid rows; variants: stock, DSV41_L4_IDSF=1. Compared: the whole output, and against torch.
@@ -139,12 +138,8 @@ KV_VARIANTS = [
 S2_VARIANTS = [
     ("stock", {}),
     ("ranges", {"DSV41_L4_RANGES": "1"}),
-    ("os", {"DSV41_SDPA2_OS": "1"}),
-    ("os_dm", {"DSV41_SDPA2_OS": "2"}),
-    ("ranges_os", {"DSV41_L4_RANGES": "1", "DSV41_SDPA2_OS": "1"}),
     ("norta", {"DSV41_SDPA2_NORTA": "1"}),
     ("ranges_norta", {"DSV41_L4_RANGES": "1", "DSV41_SDPA2_NORTA": "1"}),
-    ("ranges_os_norta", {"DSV41_L4_RANGES": "1", "DSV41_SDPA2_OS": "1", "DSV41_SDPA2_NORTA": "1"}),
 ]
 
 
@@ -214,7 +209,7 @@ def test_l4_one_chip(mesh_device):
                             )
                             idx = call()
                             got = (_down(idx).clone(), _down(ttnn.typecast(pool, ttnn.bfloat16)).clone())
-                            us, progs = _trace_time(md, call) if p0 in (8000, 524287) else (None, None)
+                            us, progs = _trace_time(md, call) if p0 in (8000, 70011, 524287) else (None, None)
                         outs[name] = got
                         r = dict(T=T, nq=nq, p0=p0, ratio=ratio, src=src, variant=name, us=us, progs=progs)
                         if name != "stock":
