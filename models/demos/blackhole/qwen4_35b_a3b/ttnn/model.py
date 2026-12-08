@@ -132,7 +132,7 @@ U1_NOTE = (
 VA_LEVER = ("QWEN4_VERDICT_ADVANCE", "2")
 VA_LIVE = (4, 8)
 VA_NOTE = (
-    "  [D-318 / D-320: verdict advance (level 2: acc / ids / positions / PLE masks / QSA tables written by the commit trace, tokens bit-equal) is ON by default at B = "
+    "  [D-318: verdict advance (level 2: acc / ids / positions / PLE masks / QSA tables written by the commit trace, tokens bit-equal) is ON by default at B = "
     + " / ".join(str(b) for b in VA_LIVE)
     + " in the V2 ring round at k = 1; QWEN4_VERDICT_ADVANCE=0 turns it off, unsupported modes (draft_hook, mutation knobs, K5, K1, GDN commit off) fall back to the host path with a warning, "
     "STRICT / CHECK are never defaulted]"
