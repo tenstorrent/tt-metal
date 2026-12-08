@@ -31,7 +31,10 @@ source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true
 CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=1000; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=1
 FAIL=0; nostart=0; FAULTS='fell off the PCIe bus|did NOT come back|did NOT verify healthy|power.cycl'
-trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
+# A killed driver (host shutdown, a stop by its process group) writes no end marker: the reboot of 21:36 PST 12-07
+# left ja.done at 0 with no job submitted (the same fault as task 1473's chain, its commit c148015db051).
+KILLED=0; trap 'KILLED=1; exit 143' TERM HUP INT
+trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; [ $KILLED = 1 ] || echo $rc > "$M"' EXIT
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
 say() { echo "$* $(now)" >> $D/$N.results; }
 state() { echo "$(ls $R/out/$LABEL/*.json 2>/dev/null | grep -c . || true) clips kept under $LABEL"; }
