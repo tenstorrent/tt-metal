@@ -34,7 +34,7 @@ Residency
 The three big components do not fit at once: the DiT is ~16.6 GB/device at TP=4 (its adaLN
 projections are resident --- this transformer computes modulation on device) and the video VAE
 replicates ~9.8 GB of fp32 weights per device for its data-parallel fan-out. They are
-registered as ``Module`` coresident exclusions: loading one stage evicts the others. The text
+registered with the pipeline's ``residency``: loading one stage evicts the others. The text
 encoder is the cheap one --- FSDP over the non-TP axis puts it at ~1.6 GB/device --- but its 50 GB
 disk read is not, which is why it is kept co-resident by default: every request pays the encode
 itself (~2.8 s), never the reload. `coresident=False` evicts each stage and disables tracing.
@@ -65,7 +65,8 @@ from ...encoders.qwen3vl.loader_minimax_h3 import (
     MINIMAX_H3_TEXT_ENCODER_LAYER,
     build_minimax_h3_text_encoder,
     build_minimax_h3_vision_tower,
-    load_minimax_h3_text_encoder_weights,
+    load_minimax_h3_vision_state_dict,
+    minimax_h3_text_encoder_spec,
 )
 from ...encoders.qwen3vl.model_qwen3vl import (
     create_rope_tensors,
@@ -90,11 +91,13 @@ from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VS
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
 from ...parallel.config import DiTParallelConfig, EncoderParallelConfig, ParallelFactor, VAEParallelConfig
 from ...parallel.manager import CCLManager
-from ...utils import cache, dram_probe
+from ...utils import dram_probe
 from ...utils.conv3d import conv3d_blocking_hash
 from ...utils.tensor import bf16_tensor, from_torch, local_device_to_torch, pad_single
 from ...utils.tracing import StateTensor
 from ..events import DenoiseStep, PipelineEventCallback, event_section, null_callback
+from ..pipeline_api import PipelineAPIMixin
+from ..residency import Shard
 from .conditioning import MINIMAX_H3_PIXEL_MEAN as _MINIMAX_H3_PIXEL_MEAN
 from .conditioning import MINIMAX_H3_PIXEL_STD as _MINIMAX_H3_PIXEL_STD
 from .conditioning import encode_keyframes, keyframe_condition_noise
@@ -132,6 +135,7 @@ from .packing_ref2va import (
     sample_reference_video_frames,
 )
 from .policy import (
+    MINIMAX_H3_DEFAULT_ASPECT_RATIO,
     MINIMAX_H3_DURATIONS_S,
     MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES,
     MINIMAX_H3_MAX_KEYFRAME_TOKENS,
@@ -146,7 +150,13 @@ from .policy import (
     served_reference_image_sizes,
     validate_request,
 )
-from .references import encode_references, prepare_references, reference_condition_shapes, split_condition_blocks
+from .references import (
+    MINIMAX_H3_AUDIO_HOP,
+    encode_references,
+    prepare_references,
+    reference_condition_shapes,
+    split_condition_blocks,
+)
 from .scheduler import MiniMaxH3Scheduler
 from .vsa_geometry import MiniMaxH3VSAGeometry, build_vsa_geometry, prefix_segments_from_layout, vsa_min_padded_len
 from .weights_minimax_h3 import resolve_weights_dir
@@ -660,7 +670,194 @@ def _tqdm_spacer() -> None:
     sys.stderr.flush()
 
 
-class MiniMaxH3Pipeline:
+def build_ref2va_presentation_inputs(tokenizer, image_processor, video_processor, prompt: str, references: Sequence):
+    """H3's token presentation of a `ref2va` request, and the vision patches behind it.
+
+    Returns `(input_ids [1, L], token_tags [L], mm_token_type_ids [1, L], pixel_values, grid_thw)`,
+    with the vision inputs concatenated in **presentation order** -- which is the whole reason this
+    is not two separate tower calls. `merge_vision` consumes the tower's merged rows *in run
+    order*, so image and video patches batched separately (images first, then videos) would land in
+    the wrong rows for any request whose video reference precedes an image. Concatenating both here,
+    in reference order, makes the tower's output already correct and removes the reordering step
+    that could disagree with the layout.
+
+    Two taggings come out of this and conflating them is silent:
+
+    - `token_tags` is **H3's** per-row modality for the DiT's AdaLN, and the *whole vision block*
+      including its `<|vision_start|>` / `<|vision_end|>` sentinels is video-tagged.
+    - `mm_token_type_ids` is **Qwen3-VL's**, feeding its own 3-D rotary grid, and marks only the pad
+      runs -- `1` for `<|image_pad|>` and `2` for `<|video_pad|>`, with the sentinels counting as
+      text.
+
+    A video reference's `block_timestamps` are filled in here, because they come from the same 2 fps
+    sampling that produces the frames the processor sees.
+    """
+    import numpy as _np
+
+    image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+    video_pad = tokenizer.convert_tokens_to_ids("<|video_pad|>")
+
+    def split(patches, grids):
+        """Per-grid-entry patch rows, in the order the processor produced them."""
+        counts = [int(grid.prod()) for grid in grids]
+        assert sum(counts) == patches.shape[0], f"{sum(counts)} patches expected, processor gave {patches.shape[0]}"
+        out, cursor = [], 0
+        for count in counts:
+            out.append(patches[cursor : cursor + count])
+            cursor += count
+        return out
+
+    merge = image_processor.merge_size**2
+
+    images = [reference.image for reference in references if reference.kind == "image"]
+    image_patches, image_grids, image_token_counts = [], [], []
+    if images:
+        vision = image_processor(images=images, return_tensors="pt")
+        image_grids = list(vision["image_grid_thw"])
+        image_patches = split(vision["pixel_values"], image_grids)
+        image_token_counts = [int(grid.prod()) // merge for grid in image_grids]
+
+    videos = [reference for reference in references if reference.kind == "video"]
+    video_patches, video_grids, video_block_token_counts = [], [], []
+    if videos:
+        sampled = [sample_reference_video_frames(reference.frames) for reference in videos]
+        for reference, (_, block_timestamps) in zip(videos, sampled):
+            reference.block_timestamps = block_timestamps
+        vision = video_processor(
+            videos=[_np.stack(frames) for frames, _ in sampled], do_sample_frames=False, return_tensors="pt"
+        )
+        video_grids = list(vision["video_grid_thw"])
+        video_patches = split(vision["pixel_values_videos"], video_grids)
+        # One vision block per merged frame pair, each labelled with a timestamp. A
+        # processor that merged differently than the sampling predicted leaves the labels
+        # and the blocks off by one.
+        for reference, grid in zip(videos, video_grids):
+            if int(grid[0]) != len(reference.block_timestamps):
+                raise ValueError(
+                    f"the processor merged a reference video into {int(grid[0])} vision blocks but H3 "
+                    f"labels {len(reference.block_timestamps)} of them"
+                )
+        video_block_token_counts = [int(grid[1]) * int(grid[2]) // merge for grid in video_grids]
+
+    prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+    if not prompt_ids:
+        raise ValueError("prompt tokenized to zero tokens")
+    if len(prompt_ids) > MINIMAX_H3_MAX_TEXT_TOKENS:
+        raise ValueError(f"prompt is {len(prompt_ids)} tokens, over the {MINIMAX_H3_MAX_TEXT_TOKENS}-token budget")
+
+    token_ids, token_tags = build_ref2va_presentation(
+        tokenizer, prompt, references, image_token_counts, video_block_token_counts
+    )
+    if not token_ids:
+        raise ValueError("the ref2va presentation tokenized to zero tokens")
+
+    # Vision inputs in presentation order: the same walk the presentation used. `kinds`
+    # comes along because a grid entry cannot say which modality it is -- a one-block video
+    # has `t == 1` like an image -- and the rotary grid needs them separated by modality.
+    ordered_patches, ordered_grids, kinds = [], [], []
+    image_index = video_index = 0
+    for reference in references:
+        if reference.kind == "image":
+            ordered_patches.append(image_patches[image_index])
+            ordered_grids.append(image_grids[image_index])
+            kinds.append("image")
+            image_index += 1
+        elif reference.kind == "video":
+            ordered_patches.append(video_patches[video_index])
+            ordered_grids.append(video_grids[video_index])
+            kinds.append("video")
+            video_index += 1
+
+    input_ids = torch.tensor([token_ids], dtype=torch.long)
+    type_ids = torch.zeros_like(input_ids)
+    type_ids[input_ids == image_pad] = 1
+    type_ids[input_ids == video_pad] = 2
+    return (
+        input_ids,
+        torch.tensor(token_tags, dtype=torch.long),
+        type_ids,
+        torch.cat(ordered_patches) if ordered_patches else None,
+        torch.stack(ordered_grids) if ordered_grids else None,
+        kinds,
+    )
+
+
+def ref2va_layout_from_inputs(
+    prompt: str,
+    references: Sequence,
+    *,
+    num_frames: int,
+    height: int,
+    width: int,
+    tokenizer,
+    image_processor,
+    video_processor,
+    spatial_compression_ratio: int,
+    latent_channels: int,
+    audio_sampling_rate: int,
+    audio_latent_channels: int,
+    patch_size: tuple[int, int, int] = (1, 2, 2),
+) -> tuple[MiniMaxH3PackedSequence, tuple[int, int, int], tuple[int, ...]]:
+    """The packed layout a ``ref2va`` request gets, computed on the host from its inputs alone.
+
+    Same steps and order as ``MiniMaxH3Pipeline.__call__`` for ref2va -- ``prepare_references``, the token presentation,
+    ``encode_references``, ``build_ref2va_packed_sequence`` -- except that the three encoders are shape-only stand-ins:
+    a reference's latent geometry is a function of its pixel and sample counts (``encode_references`` reads it off the
+    encoder outputs' shapes), and the layout depends on nothing else. No device, no VAE weights; the tokenizer and the
+    Qwen3-VL image / video processors decide the conditioner rows exactly as in the pipeline.
+
+    Returns ``(layout, video_grid, prefix_segments)``: the packed sequence, the target video's ``(t, h, w)`` token grid,
+    and the 1D prefix segments VSA lays out (``prefix_segments_from_layout``).
+    """
+    height, width = resolve_canvas_size(width, height)
+    prepared, num_frames = prepare_references(
+        references,
+        num_frames,
+        audio_sampling_rate,
+        reference_resize_mode=MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE,
+        target_height=height,
+        target_width=width,
+    )
+    latent_height, latent_width = height // spatial_compression_ratio, width // spatial_compression_ratio
+    num_latent_frames = video_latent_num_frames(num_frames)
+    num_audio_latents = audio_latent_num_frames(num_frames)
+    _, text_token_tags, *_ = build_ref2va_presentation_inputs(
+        tokenizer, image_processor, video_processor, prompt, prepared
+    )
+
+    def video_moments(pixels: torch.Tensor) -> torch.Tensor:
+        # 17n + 5 frames encode to 5n + 2 latent frames; a single frame (the image path) to one.
+        frames = pixels.shape[2]
+        latent_frames = 1 if frames == 1 else 5 * ((frames - 5) // 17) + 2
+        h, w = pixels.shape[3] // spatial_compression_ratio, pixels.shape[4] // spatial_compression_ratio
+        return torch.zeros(1, 2 * latent_channels, latent_frames, h, w)
+
+    def audio_mean(waveform: torch.Tensor) -> torch.Tensor:
+        # The padded encode length; encode_references trims to ceil(samples / hop) itself.
+        return torch.zeros(waveform.shape[0], audio_latent_channels, waveform.shape[-1] // MINIMAX_H3_AUDIO_HOP)
+
+    encode_references(
+        prepared,
+        encode_clip=video_moments,
+        encode_video=video_moments,
+        encode_audio=audio_mean,
+        latents_mean=[0.0] * latent_channels,
+        latents_std=[1.0] * latent_channels,
+        audio_latents_mean=[0.0] * audio_latent_channels,
+        audio_latents_std=[1.0] * audio_latent_channels,
+        patch_size=patch_size,
+        audio_latent_channels=audio_latent_channels,
+        raw_pixels=True,
+    )
+    layout = build_ref2va_packed_sequence(
+        text_token_tags, prepared, num_latent_frames, latent_height, latent_width, num_audio_latents, patch_size
+    )
+    p_t, p_h, p_w = patch_size
+    video_grid = (num_latent_frames // p_t, latent_height // p_h, latent_width // p_w)
+    return layout, video_grid, prefix_segments_from_layout(layout, video_grid)
+
+
+class MiniMaxH3Pipeline(PipelineAPIMixin):
     """`t2va` and `fl2va` on a Blackhole mesh. Build with `create_pipeline`."""
 
     def __init__(
@@ -727,8 +924,8 @@ class MiniMaxH3Pipeline:
             # A ring collective on a 1D line fabric aborts, so the open fabric wins over the preset.
             fabric_is_line = ttnn.get_fabric_config(mesh_device) == ttnn.FabricConfig.FABRIC_1D
             topology = ttnn.Topology.Linear if fabric_is_line else preset["topology"]
-        residency = preset.get("residency", MiniMaxH3Residency())
-        coresident = task in residency.coresident_tasks if coresident is None else coresident
+        residency_preset = preset.get("residency", MiniMaxH3Residency())
+        coresident = task in residency_preset.coresident_tasks if coresident is None else coresident
         env_audio_t_shard = os.environ.get("MINIMAX_H3_AUDIO_T_SHARD")
         self.audio_t_shard = (
             env_audio_t_shard == "1" if env_audio_t_shard is not None else preset.get("audio_t_shard", False)
@@ -759,7 +956,7 @@ class MiniMaxH3Pipeline:
         source = f" (from {_DYNAMIC_LENGTH_ENV})" if path.dynamic_from_env else ""
         fsdp = "on" if self.dit_fsdp else "off"
         self._host_log(f"denoise path: {path.name}{source}; dit_fsdp: {fsdp} ({fsdp_source})")
-        vae_mode = residency.vae_residency_mode if vae_residency_mode is None else vae_residency_mode
+        vae_mode = residency_preset.vae_residency_mode if vae_residency_mode is None else vae_residency_mode
         _check_vae_residency_mode(vae_mode)
         self.vae_residency_mode = vae_mode if coresident else "keep"
         self.use_persistent_ccl_buffers = (
@@ -962,7 +1159,7 @@ class MiniMaxH3Pipeline:
             self.vae_config,
             task=self.task,
             mesh_device=self.mesh_device,
-            weight_loader=self._cache_submodel,
+            weight_loader=self._load_vae_module,
             ccl_manager=self.vae_ccl_manager,
             dtype=ttnn.bfloat16,
             device_stitch=yuv,
@@ -972,17 +1169,11 @@ class MiniMaxH3Pipeline:
             waves_per_device=self.vae_waves_per_device,
         )
         self._vae.load_state(self._read_safetensors("vae"))
-
-        if not self.coresident:
-            self._text_encoder.register_coresident_exclusions(self._transformer, *self._vae.modules)
-            self._transformer.register_coresident_exclusions(self._text_encoder, *self._vae.modules)
-            for module in self._vae.modules:
-                module.register_coresident_exclusions(self._text_encoder, self._transformer)
-            # The video VAE decoder needs most of DRAM, so the ref2va reference encoders yield to it and reload
-            # on demand via `MiniMaxH3Vae._ensure_loaded`.
-            self._vae.decoder.register_coresident_exclusions(
-                *(module for module in self._vae.modules if module is not self._vae.decoder)
-            )
+        self._build_vision_tower()
+        self._build_audio_decoder()
+        if self.task == "ref2va":
+            self._build_audio_encoder()
+        self._register_residency()
 
         if self.coresident:
             self._prepare_transformer()
@@ -1229,152 +1420,47 @@ class MiniMaxH3Pipeline:
         return self._video_processor
 
     def _build_ref2va_presentation(self, prompt: str, references: Sequence):
-        """H3's token presentation of a `ref2va` request, and the vision patches behind it.
-
-        Returns `(input_ids [1, L], token_tags [L], mm_token_type_ids [1, L], pixel_values, grid_thw)`,
-        with the vision inputs concatenated in **presentation order** -- which is the whole reason this
-        is not two separate tower calls. `merge_vision` consumes the tower's merged rows *in run
-        order*, so image and video patches batched separately (images first, then videos) would land in
-        the wrong rows for any request whose video reference precedes an image. Concatenating both here,
-        in reference order, makes the tower's output already correct and removes the reordering step
-        that could disagree with the layout.
-
-        Two taggings come out of this and conflating them is silent:
-
-        - `token_tags` is **H3's** per-row modality for the DiT's AdaLN, and the *whole vision block*
-          including its `<|vision_start|>` / `<|vision_end|>` sentinels is video-tagged.
-        - `mm_token_type_ids` is **Qwen3-VL's**, feeding its own 3-D rotary grid, and marks only the pad
-          runs -- `1` for `<|image_pad|>` and `2` for `<|video_pad|>`, with the sentinels counting as
-          text.
-
-        A video reference's `block_timestamps` are filled in here, because they come from the same 2 fps
-        sampling that produces the frames the processor sees.
-        """
-        import numpy as _np
-
-        tokenizer = self.tokenizer
-        image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
-        video_pad = tokenizer.convert_tokens_to_ids("<|video_pad|>")
-
-        def split(patches, grids):
-            """Per-grid-entry patch rows, in the order the processor produced them."""
-            counts = [int(grid.prod()) for grid in grids]
-            assert sum(counts) == patches.shape[0], f"{sum(counts)} patches expected, processor gave {patches.shape[0]}"
-            out, cursor = [], 0
-            for count in counts:
-                out.append(patches[cursor : cursor + count])
-                cursor += count
-            return out
-
-        merge = self.image_processor.merge_size**2
-
-        images = [reference.image for reference in references if reference.kind == "image"]
-        image_patches, image_grids, image_token_counts = [], [], []
-        if images:
-            vision = self.image_processor(images=images, return_tensors="pt")
-            image_grids = list(vision["image_grid_thw"])
-            image_patches = split(vision["pixel_values"], image_grids)
-            image_token_counts = [int(grid.prod()) // merge for grid in image_grids]
-
-        videos = [reference for reference in references if reference.kind == "video"]
-        video_patches, video_grids, video_block_token_counts = [], [], []
-        if videos:
-            sampled = [sample_reference_video_frames(reference.frames) for reference in videos]
-            for reference, (_, block_timestamps) in zip(videos, sampled):
-                reference.block_timestamps = block_timestamps
-            vision = self.video_processor(
-                videos=[_np.stack(frames) for frames, _ in sampled], do_sample_frames=False, return_tensors="pt"
-            )
-            video_grids = list(vision["video_grid_thw"])
-            video_patches = split(vision["pixel_values_videos"], video_grids)
-            # One vision block per merged frame pair, each labelled with a timestamp. A
-            # processor that merged differently than the sampling predicted leaves the labels
-            # and the blocks off by one.
-            for reference, grid in zip(videos, video_grids):
-                if int(grid[0]) != len(reference.block_timestamps):
-                    raise ValueError(
-                        f"the processor merged a reference video into {int(grid[0])} vision blocks but H3 "
-                        f"labels {len(reference.block_timestamps)} of them"
-                    )
-            video_block_token_counts = [int(grid[1]) * int(grid[2]) // merge for grid in video_grids]
-
-        prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
-        if not prompt_ids:
-            raise ValueError("prompt tokenized to zero tokens")
-        if len(prompt_ids) > MINIMAX_H3_MAX_TEXT_TOKENS:
-            raise ValueError(f"prompt is {len(prompt_ids)} tokens, over the {MINIMAX_H3_MAX_TEXT_TOKENS}-token budget")
-
-        token_ids, token_tags = build_ref2va_presentation(
-            tokenizer, prompt, references, image_token_counts, video_block_token_counts
-        )
-        if not token_ids:
-            raise ValueError("the ref2va presentation tokenized to zero tokens")
-
-        # Vision inputs in presentation order: the same walk the presentation used. `kinds`
-        # comes along because a grid entry cannot say which modality it is -- a one-block video
-        # has `t == 1` like an image -- and the rotary grid needs them separated by modality.
-        ordered_patches, ordered_grids, kinds = [], [], []
-        image_index = video_index = 0
-        for reference in references:
-            if reference.kind == "image":
-                ordered_patches.append(image_patches[image_index])
-                ordered_grids.append(image_grids[image_index])
-                kinds.append("image")
-                image_index += 1
-            elif reference.kind == "video":
-                ordered_patches.append(video_patches[video_index])
-                ordered_grids.append(video_grids[video_index])
-                kinds.append("video")
-                video_index += 1
-
-        input_ids = torch.tensor([token_ids], dtype=torch.long)
-        type_ids = torch.zeros_like(input_ids)
-        type_ids[input_ids == image_pad] = 1
-        type_ids[input_ids == video_pad] = 2
-        return (
-            input_ids,
-            torch.tensor(token_tags, dtype=torch.long),
-            type_ids,
-            torch.cat(ordered_patches) if ordered_patches else None,
-            torch.stack(ordered_grids) if ordered_grids else None,
-            kinds,
+        """H3's token presentation of a `ref2va` request; see `build_ref2va_presentation_inputs`."""
+        return build_ref2va_presentation_inputs(
+            self.tokenizer, self.image_processor, self.video_processor, prompt, references
         )
 
     def _prepare_text_encoder(self):
-        """Load the on-device Qwen3-VL conditioner. ``cache.load_model`` no-ops if already resident."""
-        load_minimax_h3_text_encoder_weights(
-            self._text_encoder,
-            self.weights_dir / "text_encoder",
-            parallel_config=self.encoder_parallel_config,
-            mesh_device=self.mesh_device,
-            is_fsdp=True,
-        )
+        """Make the on-device Qwen3-VL conditioner resident."""
+        self.residency.load(self._text_encoder)
         return self._text_encoder
 
+    def _build_vision_tower(self) -> None:
+        """Build the Qwen3-VL vision tower, weights not loaded; `_prepare_vision_tower` loads them."""
+        if self.sp_factor > 1:
+            self._host_log(f"building the Qwen3-VL vision tower (tp{self.tp_factor}_sp{self.sp_factor})")
+            self._vision_parallel_config = EncoderParallelConfig(
+                tensor_parallel=ParallelFactor(mesh_axis=self.tp_axis, factor=self.tp_factor),
+                sequence_parallel=ParallelFactor(mesh_axis=self.sp_axis, factor=self.sp_factor),
+            )
+            self._vision_tower, self._vision_config = build_minimax_h3_vision_tower(
+                self.weights_dir / "text_encoder",
+                mesh_device=self.mesh_device,
+                parallel_config=self._vision_parallel_config,
+                ccl_manager=self.vae_ccl_manager,
+                load_weights=False,
+                kv_gather_capacity=(
+                    self.vision_patch_ladder[-1]
+                    if self.vision_patch_ladder is not None
+                    else padded_sequence_length(MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES, self.sp_factor)
+                ),
+                use_persistent_ccl_buffers=self.use_persistent_ccl_buffers,
+            )
+        else:
+            self._host_log("building the Qwen3-VL vision tower (replicated)")
+            # Replicated: only names the weight cache.
+            self._vision_parallel_config = self.vae_parallel_config
+            self._vision_tower, self._vision_config = build_minimax_h3_vision_tower(
+                self.weights_dir / "text_encoder", mesh_device=self.mesh_device, load_weights=False
+            )
+
     def _prepare_vision_tower(self):
-        if self._vision_tower is None:
-            if self.sp_factor > 1:
-                self._host_log(f"building the Qwen3-VL vision tower (tp{self.tp_factor}_sp{self.sp_factor})")
-                self._vision_tower, self._vision_config = build_minimax_h3_vision_tower(
-                    self.weights_dir / "text_encoder",
-                    mesh_device=self.mesh_device,
-                    parallel_config=EncoderParallelConfig(
-                        tensor_parallel=ParallelFactor(mesh_axis=self.tp_axis, factor=self.tp_factor),
-                        sequence_parallel=ParallelFactor(mesh_axis=self.sp_axis, factor=self.sp_factor),
-                    ),
-                    ccl_manager=self.vae_ccl_manager,
-                    kv_gather_capacity=(
-                        self.vision_patch_ladder[-1]
-                        if self.vision_patch_ladder is not None
-                        else padded_sequence_length(MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES, self.sp_factor)
-                    ),
-                    use_persistent_ccl_buffers=self.use_persistent_ccl_buffers,
-                )
-            else:
-                self._host_log("building the Qwen3-VL vision tower (replicated)")
-                self._vision_tower, self._vision_config = build_minimax_h3_vision_tower(
-                    self.weights_dir / "text_encoder", mesh_device=self.mesh_device
-                )
+        self.residency.load(self._vision_tower)
         return self._vision_tower
 
     def encode_prompt(
@@ -1686,16 +1772,7 @@ class MiniMaxH3Pipeline:
             )
 
     def _prepare_transformer(self) -> MiniMaxH3Transformer3DModel:
-        cache.load_model(
-            self._transformer,
-            model_name=MODEL_NAME,
-            # VSA adds the zero-init `to_gate_compress` weights, so it caches apart.
-            subfolder=f"{self.transformer_subfolder}_{self._dit_weight_mode()}" + ("_vsa" if self.vsa_config else ""),
-            parallel_config=self.dit_parallel_config,
-            mesh_shape=tuple(self.mesh_device.shape),
-            mesh_device=self.mesh_device,
-            get_torch_state_dict=lambda: self._read_safetensors(self.transformer_subfolder),
-        )
+        self.residency.load(self._transformer)
         return self._transformer
 
     @property
@@ -1874,26 +1951,98 @@ class MiniMaxH3Pipeline:
 
     # ------------------------------------------------------------------ decode
 
-    def _cache_submodel(self, module, subfolder: str, state: dict[str, torch.Tensor]) -> None:
-        """Load one VAE sub-model through the cache, keyed by its shape and conv3d blocking.
+    def _register_residency(self) -> None:
+        """Coresident tasks keep the text encoder and the transformer loaded; unless `vae_residency_mode` is "keep",
+        the transformer evicts the video VAE, which reloads (or gathers its shards) on its next use. Untraced and with
+        its stitcher / blender caches freed by an eviction hook, an offloaded VAE module releases no trace. Other
+        tasks evict each stage before the next one loads; the VAE encoders and the audio VAE halves yield to the video
+        VAE decoder, and the audio halves to the DiT. The vision tower is permanent."""
+        transformer, text_encoder, decoder = self._transformer, self._text_encoder, self._vae.decoder
+        vae_modules = list(self._vae.modules)
+        audio = [m for m in (self._audio_encoder, self._audio_decoder) if m is not None]
+        register = self.residency.register
+        if self.coresident:
+            evict_vae = self.vae_residency_mode != "keep"
+            register(transformer, self._transformer_spec(), evicts=vae_modules if evict_vae else [])
+            register(text_encoder, self._text_encoder_spec())
+            for module in vae_modules:
+                if not evict_vae:
+                    register(module, self._vae_spec(module))
+                elif self.vae_residency_mode == "shard_decoder" and module is decoder:
+                    # Releases traces: its shards are allocated after the capture and live through the next replay.
+                    register(module, self._vae_spec(module), mode=Shard(self.sp_axis, self.vae_ccl_manager))
+                else:
+                    register(module, self._vae_spec(module), on_evict=())
+        else:
+            register(text_encoder, self._text_encoder_spec(), evicts=[transformer, *vae_modules])
+            register(transformer, self._transformer_spec(), evicts=[text_encoder, *vae_modules, *audio])
+            encoders = [m for m in vae_modules if m is not decoder]
+            for module in encoders:
+                register(module, self._vae_spec(module), evicts=[text_encoder, transformer])
+            # The video VAE decoder needs most of DRAM, so the VAE encoders and the audio halves yield to it.
+            register(decoder, self._vae_spec(decoder), evicts=[text_encoder, transformer, *encoders, *audio])
+        register(
+            self._vision_tower,
+            {
+                "model_name": MODEL_NAME,
+                "subfolder": "vision_tower",
+                "parallel_config": self._vision_parallel_config,
+                "mesh_shape": tuple(self.mesh_device.shape),
+                "mesh_device": self.mesh_device,
+                "get_torch_state_dict": lambda: load_minimax_h3_vision_state_dict(self.weights_dir / "text_encoder"),
+                "create_cache": False,
+            },
+        )
+        if self._audio_encoder is not None:
+            register(self._audio_encoder, self._audio_encoder_spec())
+        register(self._audio_decoder, self._audio_decoder_spec())
+
+    def _transformer_spec(self) -> dict:
+        # VSA adds the zero-init `to_gate_compress` weights, so it caches apart.
+        vsa = "_vsa" if self.vsa_config else ""
+        return {
+            "model_name": MODEL_NAME,
+            "subfolder": f"{self.transformer_subfolder}_{self._dit_weight_mode()}{vsa}",
+            "parallel_config": self.dit_parallel_config,
+            "mesh_shape": tuple(self.mesh_device.shape),
+            "mesh_device": self.mesh_device,
+            "get_torch_state_dict": lambda: self._read_safetensors(self.transformer_subfolder),
+        }
+
+    def _text_encoder_spec(self) -> dict:
+        return minimax_h3_text_encoder_spec(
+            self.weights_dir / "text_encoder",
+            parallel_config=self.encoder_parallel_config,
+            mesh_device=self.mesh_device,
+            is_fsdp=True,
+        )
+
+    def _vae_spec(self, module: Module) -> dict:
+        """One VAE sub-model's cache keywords, keyed by its shape and conv3d blocking.
 
         Each `(T, H, W)` sub-model holds its own shape-specialised conv3d weight layout, so the shape
         is part of the key; `conv3d_blocking_hash` covers the `C_in_block` and depth-to-space stride
         that `prepare_conv3d_weights` bakes into the cached bytes, exactly as `vae_wan2_1` does. The
         VAE is data-parallel with replicated weights, so its parallel config is the DP one.
         """
+        subfolder = self._vae.get_module_subfolder(module)
         blocking = conv3d_blocking_hash(module)
-        cache.load_model(
-            module,
-            model_name=MODEL_NAME,
-            subfolder=f"{subfolder}_{blocking}" if blocking else subfolder,
-            parallel_config=self.vae_parallel_config,
-            mesh_shape=tuple(self.mesh_device.shape),
-            mesh_device=self.mesh_device,
-            dtype="fp32",  # the whole VAE checkpoint is fp32 and the port keeps it there
-            get_torch_state_dict=lambda: state,
-        )
-        if self.vae_residency_mode == "shard_decoder" and module is self._vae.decoder:
+        return {
+            "model_name": MODEL_NAME,
+            "subfolder": f"{subfolder}_{blocking}" if blocking else subfolder,
+            "parallel_config": self.vae_parallel_config,
+            "mesh_shape": tuple(self.mesh_device.shape),
+            "mesh_device": self.mesh_device,
+            # The whole VAE checkpoint is fp32 and the port keeps it there.
+            "dtype": "fp32",
+            "get_torch_state_dict": lambda: dict(self._vae.state_for(module)),
+        }
+
+    def _load_vae_module(self, module: Module) -> None:
+        """`MiniMaxH3Vae.weight_loader`: make one VAE sub-model resident through `residency`."""
+        from_host = not module.is_loaded() and not module.is_transiently_sharded()
+        self.residency.load(module)
+        if from_host and self.vae_residency_mode == "shard_decoder" and module is self._vae.decoder:
             # Shard and gather once at each host load, so the shard and gather programs compile with the load (the
             # warmup) rather than at the first request's decode.
             module.shard(self.sp_axis)
@@ -1904,32 +2053,31 @@ class MiniMaxH3Pipeline:
         """The video VAE orchestrator, constructed at init; sub-models load on first use."""
         return self._vae
 
-    def _prepare_audio_encoder(self) -> MiniMaxH3AudioEncoder:
+    def _build_audio_encoder(self) -> None:
         """The audio VAE's encoder half, for `ref2va` reference soundtracks.
 
-        Only `ref2va` needs it -- `t2va` and `fl2va` never encode audio -- so it is built lazily and
-        loaded through the same cache path as the decoder. The state filter is the encoder's four
-        prefixes, which is what keeps the load *strict*: `convert_minimax_h3_audio_state_dict` returns
-        both halves, and a non-strict load would hide a renamed key.
+        Only `ref2va` needs it -- `t2va` and `fl2va` never encode audio. Its state filter is the encoder's four
+        prefixes, which is what keeps the load *strict*: `convert_minimax_h3_audio_state_dict` returns both halves,
+        and a non-strict load would hide a renamed key.
         """
-        if self._audio_encoder is None:
-            config = self.audio_config
-            t_factor = tuple(self.mesh_device.shape)[1] if self.audio_t_shard else 1
-            audio_parallel = ParallelFactor(factor=t_factor, mesh_axis=1) if t_factor > 1 else None
-            self._host_log(f"building the audio encoder (ref2va reference soundtracks, t_factor={t_factor})")
-            self._audio_encoder = MiniMaxH3AudioEncoder(
-                encoder_dim=config["encoder_dim"],
-                encoder_rates=tuple(config["encoder_rates"]),
-                latent_dim=config["latent_dim"],
-                latent_channels=config["latent_channels"],
-                num_attention_heads=config["num_attention_heads"],
-                mesh_device=self.mesh_device,
-                stereo_split_axis=0,
-                parallel_config=audio_parallel,
-                ccl_manager=self.audio_ccl_manager if audio_parallel is not None else None,
-                split_mode="weight",
-            )
-            self._register_audio_module_residency(self._audio_encoder)
+        config = self.audio_config
+        t_factor = tuple(self.mesh_device.shape)[1] if self.audio_t_shard else 1
+        audio_parallel = ParallelFactor(factor=t_factor, mesh_axis=1) if t_factor > 1 else None
+        self._host_log(f"building the audio encoder (ref2va reference soundtracks, t_factor={t_factor})")
+        self._audio_encoder = MiniMaxH3AudioEncoder(
+            encoder_dim=config["encoder_dim"],
+            encoder_rates=tuple(config["encoder_rates"]),
+            latent_dim=config["latent_dim"],
+            latent_channels=config["latent_channels"],
+            num_attention_heads=config["num_attention_heads"],
+            mesh_device=self.mesh_device,
+            stereo_split_axis=0,
+            parallel_config=audio_parallel,
+            ccl_manager=self.audio_ccl_manager if audio_parallel is not None else None,
+            split_mode="weight",
+        )
+
+    def _audio_encoder_spec(self) -> dict:
         encoder = self._audio_encoder
 
         def read_state() -> dict[str, torch.Tensor]:
@@ -1940,33 +2088,21 @@ class MiniMaxH3Pipeline:
                 if k.startswith(("encoder.", "pre_block.", "mean_proj.", "logs_proj."))
             }
 
-        # No-op while resident; reloads from the device-weight cache after the DiT or the video VAE
-        # decoder evicted it (non-coresident presets).
-        cache.load_model(
-            encoder,
-            model_name=MODEL_NAME,
+        return {
+            "model_name": MODEL_NAME,
             # The audio precision levers change the module's parameter set, so they are part of
             # the cache key -- read off the module so the key cannot drift from what was built.
-            subfolder="audio_encoder" + weights_variant(encoder.split_mode, encoder.max_c_in_block),
-            parallel_config=self.vae_parallel_config,
-            mesh_shape=tuple(self.mesh_device.shape),
-            mesh_device=self.mesh_device,
-            dtype="fp32",
-            get_torch_state_dict=read_state,
-        )
-        return encoder
+            "subfolder": "audio_encoder" + weights_variant(encoder.split_mode, encoder.max_c_in_block),
+            "parallel_config": self.vae_parallel_config,
+            "mesh_shape": tuple(self.mesh_device.shape),
+            "mesh_device": self.mesh_device,
+            "dtype": "fp32",
+            "get_torch_state_dict": read_state,
+        }
 
-    def _register_audio_module_residency(self, module: Module) -> None:
-        """Non-coresident presets: the audio VAE halves yield to the DiT and the video VAE decoder.
-
-        Both are only needed outside the denoise and the video decode (the encoder before, the decoder
-        after), and the DRAM they hold is what the bucketed DiT's top rung is missing. They never evict
-        anything themselves: whatever is resident when they reload has room for them.
-        """
-        if self.coresident:
-            return
-        self._transformer.register_coresident_exclusions(module)
-        self._vae.decoder.register_coresident_exclusions(module)
+    def _prepare_audio_encoder(self) -> MiniMaxH3AudioEncoder:
+        self.residency.load(self._audio_encoder)
+        return self._audio_encoder
 
     def _encode_keyframes(self, vae: MiniMaxH3Vae, keyframes: Sequence[Image.Image]) -> torch.Tensor:
         """Prepared keyframes to packed conditioning rows, via the device VAE encoder.
@@ -2025,47 +2161,47 @@ class MiniMaxH3Pipeline:
                 self.patch_size,
             )
 
-    def _prepare_audio_decoder(self) -> MiniMaxH3AudioDecoder:
-        if self._audio_decoder is None:
-            config = self.audio_config
-            _shard_desc = (
-                f"factor {self.audio_t_factor} over mesh axis {self._audio_t_axis}"
-                if self.audio_t_factor > 1
-                else "unsharded (factor 1)"
-            )
-            _src = f" (from {_AUDIO_T_FACTOR_ENV})" if self._audio_t_factor_from_env else ""
-            self._host_log(f"building the audio decoder ({_shard_desc}{_src})")
-            audio_parallel_config = (
-                ParallelFactor(factor=self.audio_t_factor, mesh_axis=self._audio_t_axis)
-                if self.audio_t_factor > 1
-                else None
-            )
-            audio_ccl = self.audio_ccl_manager if audio_parallel_config is not None else None
-            batch_shard_axis = None
-            if audio_parallel_config is not None and not ttnn.using_distributed_env():
-                other = 1 - self._audio_t_axis
-                if tuple(self.mesh_device.shape)[other] >= 2:
-                    batch_shard_axis = other
-                else:
-                    logger.warning(f"audio batch shard skipped: mesh axis {other} has one device")
+    def _build_audio_decoder(self) -> None:
+        config = self.audio_config
+        _shard_desc = (
+            f"factor {self.audio_t_factor} over mesh axis {self._audio_t_axis}"
+            if self.audio_t_factor > 1
+            else "unsharded (factor 1)"
+        )
+        _src = f" (from {_AUDIO_T_FACTOR_ENV})" if self._audio_t_factor_from_env else ""
+        self._host_log(f"building the audio decoder ({_shard_desc}{_src})")
+        audio_parallel_config = (
+            ParallelFactor(factor=self.audio_t_factor, mesh_axis=self._audio_t_axis)
+            if self.audio_t_factor > 1
+            else None
+        )
+        audio_ccl = self.audio_ccl_manager if audio_parallel_config is not None else None
+        batch_shard_axis = None
+        if audio_parallel_config is not None and not ttnn.using_distributed_env():
+            other = 1 - self._audio_t_axis
+            if tuple(self.mesh_device.shape)[other] >= 2:
+                batch_shard_axis = other
+            else:
+                logger.warning(f"audio batch shard skipped: mesh axis {other} has one device")
 
-            self._audio_decoder = MiniMaxH3AudioDecoder(
-                latent_channels=config["latent_channels"],
-                latent_dim=config["latent_dim"],
-                decoder_dim=config["decoder_dim"],
-                decoder_rates=tuple(config["decoder_rates"]),
-                decoder_kernel_sizes=tuple(config["decoder_kernel_sizes"]),
-                resblock_kernel_sizes=tuple(config["resblock_kernel_sizes"]),
-                resblock_dilation_sizes=tuple(tuple(d) for d in config["resblock_dilation_sizes"]),
-                mesh_device=self.mesh_device,
-                parallel_config=audio_parallel_config,
-                ccl_manager=audio_ccl,
-                split_mode=self.audio_split_mode,
-                pack_bands=_AUDIO_PACK_BANDS,
-                act_mode="fused",
-                batch_shard_axis=batch_shard_axis,
-            )
-            self._register_audio_module_residency(self._audio_decoder)
+        self._audio_decoder = MiniMaxH3AudioDecoder(
+            latent_channels=config["latent_channels"],
+            latent_dim=config["latent_dim"],
+            decoder_dim=config["decoder_dim"],
+            decoder_rates=tuple(config["decoder_rates"]),
+            decoder_kernel_sizes=tuple(config["decoder_kernel_sizes"]),
+            resblock_kernel_sizes=tuple(config["resblock_kernel_sizes"]),
+            resblock_dilation_sizes=tuple(tuple(d) for d in config["resblock_dilation_sizes"]),
+            mesh_device=self.mesh_device,
+            parallel_config=audio_parallel_config,
+            ccl_manager=audio_ccl,
+            split_mode=self.audio_split_mode,
+            pack_bands=_AUDIO_PACK_BANDS,
+            act_mode="fused",
+            batch_shard_axis=batch_shard_axis,
+        )
+
+    def _audio_decoder_spec(self) -> dict:
         decoder = self._audio_decoder
 
         def read_state() -> dict[str, torch.Tensor]:
@@ -2080,14 +2216,11 @@ class MiniMaxH3Pipeline:
             converted = convert_minimax_h3_audio_state_dict(self._read_safetensors("audio_vae"))
             return {k: v for k, v in converted.items() if k.startswith(("dec_in_proj.", "decoder."))}
 
-        # No-op while resident; reloads after the DiT / video VAE decoder evicted it (see
-        # `_register_audio_module_residency`).
-        cache.load_model(
-            decoder,
-            model_name=MODEL_NAME,
+        return {
+            "model_name": MODEL_NAME,
             # The audio precision levers change the module's parameter set, so they are part of
             # the cache key -- read off the module so the key cannot drift from what was built.
-            subfolder="audio_decoder"
+            "subfolder": "audio_decoder"
             + weights_variant(
                 decoder.split_mode,
                 decoder.max_c_in_block,
@@ -2095,13 +2228,16 @@ class MiniMaxH3Pipeline:
                 act_mode=decoder.act_mode,
                 polyphase=decoder.polyphase_ups,
             ),
-            parallel_config=self.vae_parallel_config,
-            mesh_shape=tuple(self.mesh_device.shape),
-            mesh_device=self.mesh_device,
-            dtype="fp32",
-            get_torch_state_dict=read_state,
-        )
-        return decoder
+            "parallel_config": self.vae_parallel_config,
+            "mesh_shape": tuple(self.mesh_device.shape),
+            "mesh_device": self.mesh_device,
+            "dtype": "fp32",
+            "get_torch_state_dict": read_state,
+        }
+
+    def _prepare_audio_decoder(self) -> MiniMaxH3AudioDecoder:
+        self.residency.load(self._audio_decoder)
+        return self._audio_decoder
 
     @property
     def audio_sampling_rate(self) -> int:
@@ -2133,7 +2269,7 @@ class MiniMaxH3Pipeline:
         last_image: Image.Image | None = None,
         references: Sequence[MiniMaxH3Reference] | None = None,
         num_frames: int | None = 124,
-        aspect_ratio: tuple[int, int] = (16, 9),
+        aspect_ratio: tuple[int, int] | None = None,
         height: int | None = None,
         width: int | None = None,
         reference_resize_mode: str = "match",
@@ -2191,7 +2327,9 @@ class MiniMaxH3Pipeline:
             height, width = self._resolve_explicit_canvas(height, width)
         else:
             # A keyframe's own dimensions decide the canvas; `aspect_ratio` only applies to t2va.
-            height, width = resolve_canvas_size(*(sources[0].size if sources else aspect_ratio))
+            height, width = resolve_canvas_size(
+                *(sources[0].size if sources else aspect_ratio or MINIMAX_H3_DEFAULT_ASPECT_RATIO)
+            )
         ratio = self.vae_config.spatial_compression_ratio
         num_frames = align_num_frames(num_frames)
         latent_height, latent_width = height // ratio, width // ratio
@@ -2291,7 +2429,7 @@ class MiniMaxH3Pipeline:
         *,
         references: Sequence[MiniMaxH3Reference],
         num_frames: int | None,
-        aspect_ratio: tuple[int, int],
+        aspect_ratio: tuple[int, int] | None,
         height: int | None,
         width: int | None,
         reference_resize_mode: str,
@@ -2319,7 +2457,7 @@ class MiniMaxH3Pipeline:
         if height is not None:
             height, width = self._resolve_explicit_canvas(height, width)
         else:
-            height, width = resolve_canvas_size(*aspect_ratio)
+            height, width = resolve_canvas_size(*(aspect_ratio or MINIMAX_H3_DEFAULT_ASPECT_RATIO))
         ratio = self.vae_config.spatial_compression_ratio
 
         prepared, num_frames = prepare_references(
@@ -2481,14 +2619,6 @@ class MiniMaxH3Pipeline:
         transformer = self._prepare_transformer()
         if self.dynamic_length and self.resident_kv_gather_pair:
             self._bind_kv_gather_pair(transformer)
-        if self.vae_residency_mode != "keep":
-            for module in self._vae.modules:
-                if not module.is_loaded():
-                    continue
-                if self.vae_residency_mode == "shard_decoder" and module is self._vae.decoder:
-                    module.shard(self.sp_axis)
-                else:
-                    module.deallocate_weights()
         dram_probe.report("after transformer load, before denoise")
         vsa_grid = None
         if self.vsa_config is not None:
@@ -2616,7 +2746,7 @@ class MiniMaxH3Pipeline:
         num_frames: int | None = 124,
         height: int | None = None,
         width: int | None = None,
-        aspect_ratio: tuple[int, int] = (16, 9),
+        aspect_ratio: tuple[int, int] | None = None,
         rung_requests: Mapping[int, dict] | None = None,
     ) -> None:
         """
@@ -3117,15 +3247,6 @@ class MiniMaxH3Pipeline:
         run_blocks = type(transformer).run_blocks
         tracers = run_blocks._tracers_keyed.get(transformer, {})
         return any(key[0] == rung and tracer.trace_captured for key, tracer in tracers.items())
-
-    def release_traces(self) -> None:
-        decoder = self._audio_decoder
-        if decoder is not None:
-            decoder.release_trace()
-        transformer = self._transformer
-        if transformer is None:
-            return
-        transformer.release_traces()
 
     def _denoise(
         self,
