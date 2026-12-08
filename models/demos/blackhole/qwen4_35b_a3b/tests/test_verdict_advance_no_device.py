@@ -13,6 +13,8 @@
 """
 
 import logging
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -20,6 +22,7 @@ import pytest
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import verdict_advance as va
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.gdn_commit import GdnCommit
@@ -856,3 +859,148 @@ def test_p2_check_catches_a_corrupt_device(monkeypatch, expect_error):
     m.bufs[id(masks[3])][1] = torch.roll(m.bufs[id(masks[3])][1], 1, dims=0)
     bad = p2.check(m, npos)
     assert "QSA table fill dev 2" in bad and "PLE mask 3 dev 1" in bad and len(bad) == 2, bad
+
+
+# ---- default-on (D-318): ``model.apply_lever_defaults`` sets level 2 for the V2 ring round at B in ``M.VA_LIVE``; what the device programs do not reproduce runs the HOST path exactly as flag 0 -----------------------------------
+class DefaultLoop(LoopFake):
+    """LoopFake with the facts ``va_refusals`` reads (the model as a default in-scope config would build it); ``_init_va`` is the REAL method."""
+
+    def __init__(self, B=4, **kw):
+        super().__init__(B, 0)
+        self.opts = SimpleNamespace(mtp_k=1, users=32, context=100000, use_trace=False, live=B)
+        self.committer, self.draft = SimpleNamespace(rows=B, table=None), SimpleNamespace(prune=None, draft_row=None)
+        self.lane_mutation, self.feed_pairs = 0, None
+        self.v2 = SimpleNamespace(mutate_ring=False, pd=object())
+        self.pairs, self.ple_lane, self.uses_ple = object(), SimpleNamespace(write_masks=[0, 1]), True
+        self.mesh, self.token_row, self.ids4 = None, None, None
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+
+def _default_env(monkeypatch, live=4, **explicit):
+    """The env a default cell has: ``apply_lever_defaults`` as the demo calls it, nothing exported (the writes go to a copy of os.environ)."""
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    for k in (va.ENV, va.STRICT_ENV, va.CHECK_ENV, "QWEN4_MTP_K"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in explicit.items():
+        monkeypatch.setenv(k, v)
+    M.apply_lever_defaults(live, v2=True, ring=True)
+
+
+def _same_as_flag0(m, ref, B, hook=None):
+    """Run ``generate_mtp`` on ``m`` and on the flag-0 ``ref``: the same tokens, the same commits (host signature, no ``advance``), the same round inputs, no device-fed round."""
+    prompts = _prompts(B)
+    m.uses_ple = False  # the toy model has no PLE rows to feed (the refusal facts were read by ``_init_va`` already)
+    a, b = m.generate_mtp(prompts, 30, draft_hook=hook), ref.generate_mtp(prompts, 30, draft_hook=hook)
+    assert a.tokens == b.tokens
+    assert len(m.commits) == len(ref.commits) and all(kw == {} for _, _, kw in m.commits)
+    assert all((p1 == p2).all() and (a1 == a2).all() for (p1, a1, _), (p2, a2, _) in zip(m.commits, ref.commits))
+    assert len(m.rounds_in) == len(ref.rounds_in)
+    for (x1, d1, q1, act1, sd1), (x2, d2, q2, act2, sd2) in zip(m.rounds_in, ref.rounds_in):
+        assert (
+            (x1 == x2).all() and (d1 == d2).all() and (q1 == q2).all() and not act1 and not sd1 and not act2 and not sd2
+        )
+    assert not m._va_active and not m._va_seeded and m._va_pos_expect is None
+
+
+@pytest.mark.parametrize("B", M.VA_LIVE)
+def test_default_sets_level_2_and_the_model_reads_it(monkeypatch, B):
+    _default_env(monkeypatch, B)
+    assert (
+        os.environ[va.ENV] == "2" and va.level() == 2 and not va.strict() and not va.check_enabled()
+    )  # STRICT / CHECK are never defaulted
+    monkeypatch.setattr(DefaultLoop, "_va_p2_setup", lambda self: [])
+    monkeypatch.setattr(va, "AdvanceP1", lambda *a, **k: "p1")
+    m = DefaultLoop(B)
+    m._init_va()  # the real method: no refusal on the target config -> level 2 with P1 built
+    assert (m.va_level, m.va_p1, m.va_refusal) == (2, "p1", ())
+    _default_env(
+        monkeypatch, B, QWEN4_VERDICT_ADVANCE="0"
+    )  # the reverse switch: the model runs the host path, no refusal warning
+    m = DefaultLoop(B)
+    m._init_va()
+    assert (m.va_level, m.va_p1, m.va_p2, m.va_refusal) == (0, None, None, ())
+    # an explicit level 2 outside the default set still builds (D-320: B = 16 is opt-in)
+    _default_env(monkeypatch, 16, QWEN4_VERDICT_ADVANCE="2")
+    m = DefaultLoop(16)
+    m._init_va()
+    assert (m.va_level, m.va_p1, m.va_refusal) == (2, "p1", ())
+
+
+@pytest.mark.parametrize(
+    "what,mk",
+    [
+        ("k = 2", lambda B: dict(opts=SimpleNamespace(mtp_k=2, users=32, context=100000, use_trace=False, live=B))),
+        ("QWEN4_GDN_COMMIT", lambda B: dict(committer=None)),
+        ("GDN commit has", lambda B: dict(committer=SimpleNamespace(rows=B - 1, table=None))),
+        ("K5", lambda B: dict(draft=SimpleNamespace(prune=object(), draft_row=None))),
+        ("mutation", lambda B: dict(lane_mutation=1)),
+        ("mutation", lambda B: dict(feed_pairs=object())),
+        ("mutation", lambda B: dict(v2=SimpleNamespace(mutate_ring=True, pd=object()))),
+        ("per-device QSA pairs", lambda B: dict(pairs=None)),  # slice mode: no ring, no pairs
+        ("per-device QSA pairs", lambda B: dict(v2=SimpleNamespace(mutate_ring=False, pd=None))),
+        ("PLE lane ring", lambda B: dict(uses_ple=False)),
+        ("PLE lane ring", lambda B: dict(ple_lane=None)),
+    ],
+)
+@pytest.mark.parametrize("B", M.VA_LIVE)
+def test_default_refusal_runs_the_host_path_exactly_like_flag_0(monkeypatch, caplog, what, mk, B):
+    """Every refusal of ``va_refusals`` on a default-on model (explicit STRICT unset): level 0, no P1 / P2, a warning, and the generation is the flag-0 one (same tokens, host commits, host-fed rounds)."""
+    _default_env(monkeypatch, B)
+    m = DefaultLoop(B, **mk(B))
+    with caplog.at_level(logging.WARNING):
+        m._init_va()
+    assert (
+        (m.va_level, m.va_p1, m.va_p2) == (0, None, None)
+        and any(what in r for r in m.va_refusal)
+        and "refused" in caplog.text
+    )
+    _same_as_flag0(m, LoopFake(B, 0), B)
+
+
+def test_refuse_clears_every_va_state():
+    """``_va_refuse`` itself resets level / P1 / P2 (not only through ``_init_va``'s own reset): a refused model cannot keep a half-built device path."""
+    m = DefaultLoop(4, va_level=2, va_p1="p1", va_p2="p2")
+    m._va_refuse(["why"])
+    assert (m.va_level, m.va_p1, m.va_p2, m.va_refusal) == (0, None, None, ("why",))
+
+
+@pytest.mark.parametrize("B", M.VA_LIVE)
+def test_default_refusal_k1_and_b_outside_1_16_run_the_host_path(monkeypatch, B):
+    _default_env(monkeypatch, B)
+    monkeypatch.setattr(qsa_flag, "one_index_on", lambda: True)
+    m = DefaultLoop(B)
+    m._init_va()
+    assert (m.va_level, m.va_p1) == (0, None) and any("K1" in r for r in m.va_refusal)
+    _same_as_flag0(m, LoopFake(B, 0), B)
+    monkeypatch.undo()
+    _default_env(monkeypatch, B)
+    m = DefaultLoop(18)
+    m._init_va()  # an explicit flag on a B outside 1..16 (the default never sets it there)
+    assert (m.va_level, m.va_p1) == (0, None) and any("B = 18" in r for r in m.va_refusal)
+    _same_as_flag0(m, LoopFake(18, 0), 18)
+
+
+@pytest.mark.parametrize("B", M.VA_LIVE)
+def test_default_with_a_draft_hook_runs_the_host_path_like_flag_0(monkeypatch, caplog, B):
+    """The hook replaces the drafts with host values: a level-2 model runs that generation exactly as flag 0 does (same hooked drafts, same tokens / commits), with a warning; STRICT would raise."""
+    _default_env(monkeypatch, B)
+    hook = lambda rnd, emitted, d: (d + 1 + rnd) % V  # noqa: E731
+    m = LoopFake(B, 2)
+    with caplog.at_level(logging.WARNING):
+        _same_as_flag0(m, LoopFake(B, 0), B, hook=hook)
+    assert "draft_hook" in caplog.text
+
+
+def test_only_the_verdict_advance_module_reads_the_flag():
+    """The default changes the env only: no module outside ``fused/verdict_advance`` reads ``QWEN4_VERDICT_ADVANCE`` from os.environ (plain decode / slice mode never see it), and ``model.py`` only names it in the lever table."""
+    pkg = Path(va.__file__).parents[3]
+    for f in pkg.rglob("*.py"):
+        if "tests" in f.relative_to(pkg).parts or f.parent.name == "verdict_advance":
+            continue
+        for l in f.read_text().splitlines():
+            assert not ("environ" in l and "VERDICT_ADVANCE" in l), (f, l)
+    assert 'VA_LEVER = ("QWEN4_VERDICT_ADVANCE", "2")' in (pkg / "ttnn/model.py").read_text()
+    for f in (pkg / "ttnn").glob("*.py"):
+        if f.name not in ("model.py", "mtp_v2.py"):
+            assert "QWEN4_VERDICT_ADVANCE" not in f.read_text(), f

@@ -20,7 +20,7 @@ WP4 (the real 1x4 ring): the same round over ``Hooks`` = ``RingHooks`` (82 all-r
 pair d // 2), the per-lane QSA step inputs are per-device host feeds (``mesh_slices.PerDevice``); GDN / PLE / masks are replicated.  The verdict / draft token rows come from the gathered head: every
 round asserts they are IDENTICAL on all devices (``ChipMismatch``).
 
-Device-side verdict advance (``QWEN4_VERDICT_ADVANCE`` = 1 | 2, default OFF; ``fused/verdict_advance``, VERDICT_ADVANCE_DESIGN.md): the commit trace gets P1 (acc flags, next ids4, next positions, PLE write mask 1) in front of
+Device-side verdict advance (``QWEN4_VERDICT_ADVANCE`` = 1 | 2, env unset = OFF; ``model.apply_lever_defaults`` sets level 2 for the V2 ring round at k = 1 at B in ``model.VA_LIVE``, D-318, ``=0`` opts out; ``fused/verdict_advance``, VERDICT_ADVANCE_DESIGN.md): the commit trace gets P1 (acc flags, next ids4, next positions, PLE write mask 1) in front of
 the GDN commit and, at level 2, P2 (the 7 PLE masks + the 8 QSA lane tables of the next round) behind the PLE ring commit; ``generate_mtp`` then feeds only the PLE rows of a round (a SEEDED round: the first round of a
 generation, and every round after a host-committed one, is host-fed as before and writes ``pos_dev``).  Unsupported modes (``va_refusals``) fall back to the host path with a warning; ``QWEN4_VERDICT_ADVANCE_STRICT=1`` raises instead.
 

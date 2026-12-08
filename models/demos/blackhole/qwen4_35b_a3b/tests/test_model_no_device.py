@@ -905,6 +905,9 @@ def _clear_levers(monkeypatch):
         M.QSA_LL_LEVER[0],
         M.F1_LEVER[0],
         M.U1_LEVER[0],
+        M.VA_LEVER[0],
+        "QWEN4_VERDICT_ADVANCE_STRICT",
+        "QWEN4_VERDICT_ADVANCE_CHECK",
     ):
         monkeypatch.delenv(k, raising=False)
 
@@ -1368,3 +1371,93 @@ def test_u1_ple_tap_l1_default_is_b4_b8_b16_v2_ring_k1_only(monkeypatch, capsys)
     M.apply_lever_defaults(4, v2=True, ring=True)
     out = capsys.readouterr().out
     assert name not in out.split("[")[0] and "D-310" not in out  # opted out: no U1 claim in the line
+
+
+def test_verdict_advance_default_is_the_va_live_v2_ring_k1_set_only(monkeypatch, capsys):
+    """D-318: the device-side verdict advance (``QWEN4_VERDICT_ADVANCE`` = 2) is ON by default in the V2 ring round at k = 1 for B in ``M.VA_LIVE`` (ONE constant; every expectation below is derived from it) and nowhere else: other B,
+    the slice mode (no ring), plain decode and k = 2 | 3 keep the flag unset (host path).  An explicit value (0 | 1 | 2) always wins; ``QWEN4_VERDICT_ADVANCE_STRICT`` and ``_CHECK`` are NEVER defaulted; the startup line shows the flag and the
+    reason; ``ModelOptions.best()`` (the demo / server path) sets it the same way; the flag stays independent of F1 / U1.
+    """
+    name = M.VA_LEVER[0]
+    assert (
+        M.VA_LEVER == ("QWEN4_VERDICT_ADVANCE", "2")
+        and isinstance(M.VA_LIVE, tuple)
+        and M.VA_LIVE
+        and all(isinstance(b, int) for b in M.VA_LIVE)
+    )
+    assert set(M.VA_LIVE) <= set(range(1, 17))  # the model refuses B outside 1..16 (va_refusals)
+    assert name not in [n for n, _ in M.LEVER_DEFAULTS]  # not part of the base set
+    gate = ("QWEN4_VERDICT_ADVANCE_STRICT", "QWEN4_VERDICT_ADVANCE_CHECK")
+    for live in (1, 2, 3, 4, 5, 6, 8, 12, 16, 17, 32):
+        for v2 in (False, True):
+            for ring in (False, True):
+                for k in ("1", "2", "3"):
+                    _clear_levers(monkeypatch)
+                    monkeypatch.setenv("QWEN4_MTP_K", k)
+                    on = M.apply_lever_defaults(live, v2=v2, ring=ring)
+                    want = v2 and ring and k == "1" and live in M.VA_LIVE
+                    assert (os.environ.get(name) == "2") == want and (f"{name}=2" in on) == want, (live, v2, ring, k)
+                    assert name not in os.environ or os.environ[name] == "2"
+                    assert not any(g in os.environ for g in gate), (
+                        live,
+                        v2,
+                        ring,
+                        k,
+                    )  # STRICT / CHECK are never defaulted
+    for live in M.VA_LIVE:  # explicit values win, in scope and out
+        for val in ("0", "1", "2"):
+            _clear_levers(monkeypatch)
+            monkeypatch.setenv(name, val)
+            on = M.apply_lever_defaults(live, v2=True, ring=True)
+            assert os.environ[name] == val and (f"{name}={val}" in on) == (val != "0"), (live, val)
+    for kw in (dict(live=2, v2=True, ring=True), dict(live=4, v2=False, ring=False), dict(live=32)):
+        _clear_levers(monkeypatch)
+        monkeypatch.setenv(name, "2")
+        on = M.apply_lever_defaults(**kw)
+        assert os.environ[name] == "2" and f"{name}=2" in on, kw
+    # through best(): the demo / server path (ModelOptions.best(ring_devices > 1, mtp_lanes))
+    ran = set()
+    for live in (1, 2, 4, 8, 16):
+        for ring_devices, mtp_lanes in ((4, True), (1, True), (None, True), (4, False)):
+            _clear_levers(monkeypatch)
+            try:
+                M.ModelOptions.best(live=live, mtp_lanes=mtp_lanes, ring_devices=ring_devices)
+            except (ValueError, AssertionError):
+                continue  # a guard of ModelOptions (e.g. B = 1 needs mtp_pair_users): not this test's subject
+            ran.add((live, ring_devices, mtp_lanes))
+            want = "2" if (ring_devices == 4 and mtp_lanes and live in M.VA_LIVE) else None
+            assert os.environ.get(name) == want, (live, ring_devices, mtp_lanes)
+    assert all((live, 4, True) in ran for live in M.VA_LIVE)  # the in-scope configurations really went through best()
+    # independence from F1 / U1: the three defaults are decided separately
+    for live in (4, 8, 16):
+        _clear_levers(monkeypatch)
+        on = M.apply_lever_defaults(live, v2=True, ring=True)
+        assert (f"{name}=2" in on) == (live in M.VA_LIVE) and (f"{M.U1_LEVER[0]}=1" in on) == (live in M.U1_LIVE)
+        assert (f"{M.F1_LEVER[0]}=1" in on) == (live in M.F1_LIVE)
+    # the startup line shows the flag and the reason (once per configuration), and no claim when the env opts out / is out of scope
+    for live in M.VA_LIVE:
+        _clear_levers(monkeypatch)
+        capsys.readouterr()
+        M._PRINTED.clear()
+        M.apply_lever_defaults(live, v2=True, ring=True)
+        out = capsys.readouterr().out
+        assert (
+            out.startswith(f"levers on (B={live}")
+            and f"{name}=2" in out.split("[")[0]
+            and "D-318" in out
+            and f"{name}=0" in out
+            and "STRICT" in out
+        ), out
+        assert " / ".join(str(b) for b in M.VA_LIVE) in out  # the note names the B set of the constant
+        M.apply_lever_defaults(live, v2=True, ring=True)
+        assert capsys.readouterr().out == ""
+        _clear_levers(monkeypatch)
+        monkeypatch.setenv(name, "0")
+        M.apply_lever_defaults(live, v2=True, ring=True)
+        out = capsys.readouterr().out
+        assert name not in out.split("[")[0] and "D-318" not in out  # opted out: no claim in the line
+    out_of_scope = next(b for b in (2, 3, 5, 6, 7, 9, 12, 16, 32) if b not in M.VA_LIVE)
+    _clear_levers(monkeypatch)
+    M.apply_lever_defaults(out_of_scope, v2=True, ring=True)
+    out = capsys.readouterr().out
+    assert name not in out.split("[")[0] and "D-318" not in out

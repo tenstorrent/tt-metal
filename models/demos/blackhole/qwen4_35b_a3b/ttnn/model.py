@@ -122,13 +122,28 @@ U1_NOTE = (
     "  [D-310: U1 (PleLaneRing.tap product in L1, placement only) is ON by default at B = 4 / 8 / 16 in the V2 ring round at k = 1; "
     "QWEN4_PLE_TAP_L1=0 turns it off, B = 2 / plain decode / slice mode / k >= 2 keep DRAM]"
 )
+# D-318 / D-320: the device-side verdict advance (``QWEN4_VERDICT_ADVANCE`` = 2: P1 advances acc / next ids / positions / the PLE write mask 1 and P2 builds the 7 PLE masks + 8 QSA lane tables, inside the commit trace; fused/verdict_advance) is ON by default
+# for the V2 ring round at k = 1 at the batch sizes of ``VA_LIVE``: the S2 silicon windows on the va2 tip 3d419b75bc2 (run_va_1208_0310Z, B = 4: tokens bit-equal flag on vs off, the per-round CHECK green on all 4 shards, [wall] saving 0.64-0.66 ms in both ABBA
+# pairs, tracker max_buffers 5, canary margins unchanged; run_va_1208_0327Z, B = 8: all four D-290 gates PASS, [wall] saving 0.66 ms or more, tokens bit-equal).  B = 16 is NOT in the set: D-290 gate (3) FAILED there (accept_masks stays 0.18-0.19 ms against
+# <= 0.05 ms; the wall saving was 0.87-0.93 ms), the gate is not re-ruled; ``QWEN4_VERDICT_ADVANCE=2`` explicit at B = 16 still works.  ``VA_LIVE`` is ONE constant (the B set is the coordinator's ruling per measured B).  Everything else keeps the host path:
+# B outside ``VA_LIVE``, plain decode, the slice mode (no ring), k = 2 | 3.  The reverse switch is ``QWEN4_VERDICT_ADVANCE=0`` (an explicit value, 0 | 1 | 2, always wins).  ``QWEN4_VERDICT_ADVANCE_STRICT`` and ``_CHECK`` (the gate-cell
+# switches: a refusal raises / every round read back) are NEVER defaulted.  A configuration the device programs do not reproduce (``MtpV2Model.va_refusals``: a draft_hook, a mutation knob, K5, K1, GDN commit off, ...) falls back to the host
+# path with a warning, exactly as flag 0 runs.
+VA_LEVER = ("QWEN4_VERDICT_ADVANCE", "2")
+VA_LIVE = (4, 8)
+VA_NOTE = (
+    "  [D-318 / D-320: verdict advance (level 2: acc / ids / positions / PLE masks / QSA tables written by the commit trace, tokens bit-equal) is ON by default at B = "
+    + " / ".join(str(b) for b in VA_LIVE)
+    + " in the V2 ring round at k = 1; QWEN4_VERDICT_ADVANCE=0 turns it off, unsupported modes (draft_hook, mutation knobs, K5, K1, GDN commit off) fall back to the host path with a warning, "
+    "STRICT / CHECK are never defaulted]"
+)
 _PRINTED: set = set()
 
 
 def apply_lever_defaults(live: int | None = None, v2: bool = False, ring: bool = False) -> tuple:
     """``os.environ.setdefault`` of ``LEVER_DEFAULTS`` (an explicit value, 0 included, always wins), plus ``HC_LEVERS`` when the live batch ``live`` (default env ``QWEN4_B``, else 32) is <= 16 and
     ``QWEN4_GDN_DEPTH_IN_ITEMS`` is on (R in L1 needs the freed state-in CBs).  ``v2`` (the MTP V2 round: the demo's ``--mtp`` ring, ``best(mtp_lanes=True)``) also sets ``QWEN4_QSA_LIVE_LANES`` for 2 <= B <= 16 at k = 1 (D-245).  Skipped: the k = 1 levers when ``QWEN4_MTP_K`` is 2 | 3, ``QWEN4_GDN_TAPS_PACKED`` when the p3 preset is off
-    (``QWEN4_GDN_P3=0``: packed taps need it).  ``v2`` + ``ring`` (the demo's ``--mtp --ring`` / ``ModelOptions(ring_devices > 1)``) at B = 4, k = 1 also set ``STACK_LEVERS`` (K-split X = 50 + the K2a stream, D-274), and ``v2`` + ``ring`` at B = 4 | 8, k = 1 set ``F1_LEVER`` (the gdn_step fill unroll, D-292 / D-294; ``QWEN4_GDN_FILL_UNROLL=0`` opts out), and ``v2`` + ``ring`` at B = 4 | 8 | 16, k = 1 set ``U1_LEVER`` (the PLE tap product in L1, D-310; ``QWEN4_PLE_TAP_L1=0`` opts out).  ``QWEN4_V2_ABSORB`` (``V2_ABSORB_LEVER``): only for 2 <= B <= 16 at k = 1 with DEPTH_IN_ITEMS on (D-226; B = 1 and B = 32 unchanged).  Idempotent; call before the model is built (the demo does, ``ModelOptions.best()`` does).  Prints the on-set once per process; returns it.
+    (``QWEN4_GDN_P3=0``: packed taps need it).  ``v2`` + ``ring`` (the demo's ``--mtp --ring`` / ``ModelOptions(ring_devices > 1)``) at B = 4, k = 1 also set ``STACK_LEVERS`` (K-split X = 50 + the K2a stream, D-274), and ``v2`` + ``ring`` at B = 4 | 8, k = 1 set ``F1_LEVER`` (the gdn_step fill unroll, D-292 / D-294; ``QWEN4_GDN_FILL_UNROLL=0`` opts out), and ``v2`` + ``ring`` at B = 4 | 8 | 16, k = 1 set ``U1_LEVER`` (the PLE tap product in L1, D-310; ``QWEN4_PLE_TAP_L1=0`` opts out), and ``v2`` + ``ring`` at B in ``VA_LIVE``, k = 1 set ``VA_LEVER`` (the device-side verdict advance level 2, D-318; ``QWEN4_VERDICT_ADVANCE=0`` opts out; STRICT / CHECK never).  ``QWEN4_V2_ABSORB`` (``V2_ABSORB_LEVER``): only for 2 <= B <= 16 at k = 1 with DEPTH_IN_ITEMS on (D-226; B = 1 and B = 32 unchanged).  Idempotent; call before the model is built (the demo does, ``ModelOptions.best()`` does).  Prints the on-set once per process; returns it.
     """
     env = os.environ
     live = int(env.get("QWEN4_B", USERS)) if live is None else int(live)
@@ -159,14 +174,29 @@ def apply_lever_defaults(live: int | None = None, v2: bool = False, ring: bool =
     )  # D-310: the measured configuration only (B = 4 / 16 measured, 8 bracketed; not 2, not 5..7, not 9..15)
     if u1:
         env.setdefault(*U1_LEVER)
+    va = (
+        v2 and ring and k1 and live in VA_LIVE
+    )  # D-318: the measured B set only (VA_LIVE); the model refuses (host path) what the device programs do not reproduce
+    if va:
+        env.setdefault(*VA_LEVER)
     on = tuple(
         f"{n}={env[n]}"
-        for n, _ in (*LEVER_DEFAULTS, *HC_LEVERS, V2_ABSORB_LEVER, QSA_LL_LEVER, *STACK_LEVERS, F1_LEVER, U1_LEVER)
+        for n, _ in (
+            *LEVER_DEFAULTS,
+            *HC_LEVERS,
+            V2_ABSORB_LEVER,
+            QSA_LL_LEVER,
+            *STACK_LEVERS,
+            F1_LEVER,
+            U1_LEVER,
+            VA_LEVER,
+        )
         if env.get(n, "0") != "0"
     )
     f1_note = f1 and env.get(F1_LEVER[0], "0") != "0"
     u1_note = u1 and env.get(U1_LEVER[0], "0") != "0"
-    key = (live, on, stack, f1_note, u1_note)
+    va_note = va and env.get(VA_LEVER[0], "0") != "0"
+    key = (live, on, stack, f1_note, u1_note, va_note)
     if key not in _PRINTED:
         _PRINTED.add(key)
         note = (
@@ -178,6 +208,7 @@ def apply_lever_defaults(live: int | None = None, v2: bool = False, ring: bool =
             + (STACK_NOTE if stack else "")
             + (F1_NOTE if f1_note else "")
             + (U1_NOTE if u1_note else "")
+            + (VA_NOTE if va_note else "")
         )
         print(f"levers on (B={live}, D-148/D-151; env NAME=0 opts out): {' '.join(on) or 'none'}{note}", flush=True)
     return on
