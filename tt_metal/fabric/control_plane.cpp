@@ -1650,6 +1650,10 @@ void ControlPlane::configure_routing_tables_for_fabric_flat_address() {
     const auto& flat_addr_table = this->fabric_flat_address_routing_table_generator_->get_routing_table();
 
     for (const auto& [src_node, src_phys] : this->logical_mesh_chip_id_to_physical_chip_id_mapping_) {
+        // On ttsim both logical nodes share src_phys=0; skip the second to preserve my_device_id=0.
+        if (is_ttsim && this->fabric_flat_address_routing_tables_.contains(src_phys)) {
+            continue;
+        }
         auto routing_table = this->init_fabric_flat_address_routing_table_(src_node);
 
         for (const auto& [dst_node, dst_phys] : this->logical_mesh_chip_id_to_physical_chip_id_mapping_) {
