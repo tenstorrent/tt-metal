@@ -18,7 +18,7 @@ for s in 45 46; do
   a=$R/clips/flash$1-mos-n243-f6-t-s$s-raw.mp4; b=$R/clips/flash$2-mos-n243-f6-t-s$s-raw.mp4
   [ -s $a ] && [ -s $b ] || continue
   o=$R/clips/pair-s$s-$1-$2
-  [ -s $o-diff.mp4 ] || "$CPU" ffmpeg -v error -y -threads 4 -i $a -i $b -filter_complex "[0][1]blend=all_mode=difference,format=gbrp,lutrgb=r=min(val*8\,255):g=min(val*8\,255):b=min(val*8\,255),format=yuv420p[d]" -map "[d]" $X264 -an $o-diff.mp4 </dev/null
+  [ -s $o-diff.mp4 ] || "$CPU" ffmpeg -v error -y -threads 4 -i $a -i $b -filter_complex "[0]format=gbrp[ga];[1]format=gbrp[gb];[ga][gb]blend=all_mode=difference,lutrgb=r=min(val*8\,255):g=min(val*8\,255):b=min(val*8\,255),format=yuv420p[d]" -map "[d]" $X264 -an $o-diff.mp4 </dev/null
   for f in 40 120 200; do
    [ -s $R/stills/s$s-$1-$2-f$f.jpg ] || "$CPU" ffmpeg -v error -y -i $a -i $b -i $o-diff.mp4 -filter_complex "[0][1][2]hstack=3,select=eq(n\,$f),scale=1920:-2" -frames:v 1 $R/stills/s$s-$1-$2-f$f.jpg </dev/null
   done
@@ -30,8 +30,7 @@ for s in 45 46; do for x in S O2; do
  [ -s $R/clips/flash$x-mos-n243-f6-t-s$s-raw.mp4 ] && echo "s$s:${x}vO $R/clips/flashO-mos-n243-f6-t-s$s-raw.mp4 $R/clips/flash$x-mos-n243-f6-t-s$s-raw.mp4" >> $P; done; done
 C=/home/smarton/fasth3/data/t1465/post/clips
 echo "s42:O2vO $C/flashO-mos-n243-f6-t-s42-raw.mp4 $R/clips/flashO2-mos-n243-f6-t-s42-raw.mp4" >> $P
-rm -f $R/tmp/bg.jsonl
-"$CPU" "$PY" $T/t990/bgstab.py --pairs $P --out $R/tmp/bg.jsonl --viz $R/bgviz > /dev/null 2>> $R/log/bg.err < /dev/null && python3 $T/t1429/bgrows.py $R/tmp/bg.jsonl > $R/BG.txt
+if [ ! -s $R/BG.txt ]; then rm -f $R/tmp/bg.jsonl; "$CPU" "$PY" $T/t990/bgstab.py --pairs $P --out $R/tmp/bg.jsonl --viz $R/bgviz > /dev/null 2>> $R/log/bg.err < /dev/null && python3 $T/t1429/bgrows.py $R/tmp/bg.jsonl > $R/BG.txt; fi
 # vbench list
 L=$R/vb/list; : > $L
 for c in $R/clips/flash?*-mos-n243-f6-t-s4?-raw.mp4; do n=$(basename $c -raw.mp4); echo "$c vb1509-$n subject_consistency,background_consistency,imaging_quality $R/vb/$n.log" >> $L; done
