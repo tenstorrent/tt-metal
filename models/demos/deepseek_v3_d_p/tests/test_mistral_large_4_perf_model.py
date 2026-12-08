@@ -71,13 +71,20 @@ def test_glm53_full_attention_anchor_extrapolates_to_prefix_zero():
 @pytest.mark.parametrize("scenario", sorted(pm.SCENARIOS))
 def test_the_fit_reproduces_glm53_measured_periods(scenario):
     sc = pm.SCENARIOS[scenario]
-    fit = pm.fit_glm53(sc)
+    old = pm.fit_glm53(sc, "b06u02")
+    glm = lambda idx, fit: max(
+        pm.stage_time(pm.GLM53, f, c, idx * pm.CHUNK, sc, fit).total_ms for f, c in pm.GLM53_SPLIT
+    )
     for idx in pm.GLM53_SC1_4X4["tok_s"]:
-        stages = [pm.stage_time(pm.GLM53, f, c, idx * pm.CHUNK, sc, fit).total_ms for f, c in pm.GLM53_SPLIT]
-        assert max(stages) == pytest.approx(pm.glm53_period_ms(idx), rel=1e-9)
-    assert fit.depth_ms[2560] == pytest.approx(0.0, abs=1e-9)
-    by_prefix = [d for _, d in sorted(fit.depth_ms.items())]
+        assert glm(idx, old) == pytest.approx(pm.glm53_period_ms(idx), rel=1e-9)
+    assert old.depth_ms[2560] == pytest.approx(0.0, abs=1e-9)
+    by_prefix = [d for _, d in sorted(old.depth_ms.items())]
     assert all(b >= a for a, b in zip(by_prefix, by_prefix[1:]))
+    # The CI anchor: 2560 / 10,703 tok/s = 239.19 ms at the 1M probe; the short-context base is the b06u02 fit's.
+    ci = pm.fit_glm53(sc, "ci")
+    assert glm(407, ci) == pytest.approx(2560 / 10_703 * 1e3, rel=1e-9)
+    assert glm(1, ci) == pytest.approx(pm.glm53_period_ms(1), rel=1e-9)
+    assert ci.glue_ms == old.glue_ms
 
 
 @pytest.mark.parametrize("layout", sorted(pm.SPLITS))
@@ -102,6 +109,8 @@ def test_refusals(expect_error):
         pm.ttft_s(pm.ML4, pm.SPLITS["2x36"], 1000, pm.CENTRAL)
     with expect_error(ValueError, "outside"):
         pm.layers_of(pm.ML4, 70, 3, True)
+    with expect_error(ValueError, "anchor"):
+        pm.fit_glm53(pm.CENTRAL, "sc4")
 
 
 def test_splits_are_the_runners(monkeypatch):
@@ -116,6 +125,9 @@ def test_splits_are_the_runners(monkeypatch):
 
 
 def test_anchors_are_the_in_tree_tables():
+    import json
+    from pathlib import Path
+
     from models.demos.deepseek_v3_d_p.tests.moe_block.test_moe_block_models import BLOCK_US
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla_perf import _TARGETS_MS
 
@@ -128,3 +140,8 @@ def test_anchors_are_the_in_tree_tables():
         rows["glm_5_3-no_indexer"][warm_traced],
         rows["glm_5_3-no_indexer"][long_traced],
     )
+    baselines = json.loads(Path(pm.GLM53_SC1_4X4_CI["source"].split()[0]).read_text())["baselines"]
+    ci = baselines["glm53"]["sc1_4x4"]
+    assert ci["probe"] == "@1020k"
+    expected = {"tok_s": "throughput_tok_s", "ttft_s": "ttft_s", "chunk_time_ms": "chunk_time_ms"}
+    assert {k: pm.GLM53_SC1_4X4_CI[k] for k in expected} == {k: ci["14kw"][v] for k, v in expected.items()}
