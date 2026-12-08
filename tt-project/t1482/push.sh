@@ -28,6 +28,8 @@ if [ -s $S/push.marker ]; then
   echo "the recorded push ended without landing (probe rc $rc): starting another"
 fi
 bash $D/gh-ssh.sh || exit 75
+# The lean lane's verdict on this exact head (run 5618, pass, two notes), for a later run's folder.
+[ -e "$TTP_RUN_DIR/ponytail.json" ] || cp $D/ponytail-${TESTED:0:12}.json "$TTP_RUN_DIR/ponytail.json"
 out=$(SKIP=check-models-do-not-import-tests $TTP push --detach 2>&1); rc=$?
 echo "$out" | tail -12
 m=$(echo "$out" | sed -n 's/^marker: //p' | tail -1)

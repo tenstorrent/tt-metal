@@ -336,3 +336,18 @@ Hand-off of run 5517: waiting on `ttp detach --check .../state/runs/5517/jh.rc`.
 - If `ttp push` rebases again onto a newer ltx-rt, that is the normal flow: no further device job (the hand-off names
   the head each proof is on). The lean lane's pass is on fa1194d1e2ca (same patch); the head is under the 400 lines.
 - after-push.sh, done_handoff.py and sulphur-reply.txt carry the rebased head, job 111 and task #1487's landing.
+
+## State at 06:15 PST 12-08 (run 5618, later): job 111 passed the compare, lane passed, ttp checks running
+- Job 111 (blx04, head 7e2d14559ea1): 9 of 9 clips, ended clean 06:06 PST. `scratch/comparerebase1482.py`:
+  `REBASE1482 pass` (rows `/home/smarton/fasth3/data/t1482/rebase.out`, flag `rebase.pass`): the 8 fast clips byte-equal
+  to job 012's in frames, latent and noise; two-pass clip: latent and luma equal, frames equal to job 012's after the
+  rebased tree's ChromaRampTrim (242 of 243 frames changed by the trim). The compare first failed on its own check
+  (it read the commit from the end row too, which has no switches); fixed to read load rows and to need a clean end row.
+- `ttp push` refused twice, both fixed the proper way: (1) no lane verdict in the run folder: the lean lane (opus
+  subagent, fresh context) was run on the exact head 7e2d14559ea1: pass, two notes, no block; verdict in
+  `tt-project/t1482/ponytail-7e2d14559ea1.json` and the run folder (push.sh copies it into a later run's folder);
+  (2) `ttp checks` had not passed on this commit: started 06:12 PST in the land worktree,
+  `ttp checks --target origin/ltx-rt --detach` (output `tt-project/state/runs/5618/checks.out`, rc `checks.rc`).
+- Next: when the checks pass (`ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/5618`),
+  `bash tt-project/t1482/next1482.sh` (skips the compare, starts the push), then the waiting hand-off on push-probe.sh
+  with after-push.sh. A later run must run `ttp checks` again only if the push says so.

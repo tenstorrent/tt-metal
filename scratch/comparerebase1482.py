@@ -4,6 +4,7 @@ on the tested head fa1194d1e2ca (out/v1tl-fa1194d1e2ca), same noise: crc32 of th
 The rebase put the commit on task 1487's 15bb9b9ec960, whose chroma ramp trim is on for the two-pass start-picture
 clip: for that clip the old frames are trimmed here with the rebased tree's own ChromaRampTrim and set beside the new
 ones byte for byte. CPU only (fasth3-cpu). Last line: REBASE1482 pass|fail."""
+
 import json, os, pathlib, re, sys
 import numpy as np
 
@@ -41,7 +42,11 @@ setup = (
     if (NEW / "setup.jsonl").exists()
     else []
 )
-commits = {r.get("switches", {}).get("T1482_COMMIT") for r in setup}
+# Only the load row of a process carries the switches; its end row lists what ran and what failed.
+commits = {r.get("switches", {}).get("T1482_COMMIT") for r in setup if r.get("kind") == "load"}
+ends = [r for r in setup if r.get("kind") == "end"]
+clean = bool(ends) and not any(r.get(k) for r in ends for k in ("errors", "skipped", "stopped", "missing"))
+print(json.dumps({"ended_clean": clean, "ran": sum(len(r.get("ran", [])) for r in ends)}))
 print(
     json.dumps(
         {
@@ -51,7 +56,7 @@ print(
         }
     )
 )
-ok = commits == {HEAD}
+ok = commits == {HEAD} and clean
 for clip in CLIPS:
     new, old = NEW / f"v1tl-{clip}.json", OLD / f"v1tl-{clip}.json"
     if not new.exists() or not old.exists():
