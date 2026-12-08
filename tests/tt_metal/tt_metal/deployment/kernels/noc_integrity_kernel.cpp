@@ -18,7 +18,10 @@
     X(uint32_t, timeout_ms)    \
     X(uint32_t, packet_size)   \
     X(uint32_t, burst)         \
-    X(uint32_t, txn_mask)
+    X(uint32_t, txn_mask)      \
+    X(uint32_t, inject_txn)    \
+    X(uint32_t, inject_x)      \
+    X(uint32_t, inject_y)
 
 // Assumes a ~1.35 GHz wall clock (same as eth/common.hpp)
 constexpr uint64_t CYCLES_PER_MS = 1350000ull;
@@ -235,6 +238,8 @@ void kernel_main() {
         }
         volatile uint32_t* r = results + d * NOC_RESULT_WORDS;
         progress[NOC_PROGRESS_DEST] = d;
+        const bool inject_here = (inject_x == NOC_INJECT_ANY || (x & ~NOC_DEST_FLAGS) == inject_x) &&
+                                 (inject_y == NOC_INJECT_ANY || y == inject_y);
 
         for (uint32_t iter = 0; iter < iterations; iter++) {
             progress[NOC_PROGRESS_ITERATION] = iter;
@@ -276,6 +281,9 @@ void kernel_main() {
                     if (!wait_reads_flushed(timeout_cycles)) {
                         abort_on_timeout(progress, r, NOC_STATUS_READ_TIMEOUT, pattern, iter, txn);
                         return;
+                    }
+                    if (txn == inject_txn && inject_here) {  // test-only fault (NOC_INJECT_ANY: never)
+                        rb[0] = rb[0] ^ 1u;
                     }
 
                     uint32_t mismatches = 0;

@@ -83,6 +83,11 @@ enum : uint32_t { NOC_DEST_READ_ONLY = 0x10000, NOC_READ_ONLY_WORDS = 16 };
 // read-only destinations do: linked writes were never tried on them. NOC_DEST_FLAGS: both flags, above the coordinate.
 enum : uint32_t { NOC_DEST_UNLINKED = 0x20000, NOC_DEST_FLAGS = 0x30000 };
 
+// Test-only fault (the host's NOC_TEST_INJECT_*): the compile args inject_txn, inject_x and inject_y flip one read-back
+// bit in every pattern pass of that transaction type to that destination (x without its flags). NOC_INJECT_ANY: no
+// fault as inject_txn, any destination as inject_x / inject_y.
+enum : uint32_t { NOC_INJECT_ANY = 0xFFFFFFFF };
+
 [[maybe_unused]]
 static const char* noc_pattern_name(uint32_t pattern) {
     switch (pattern) {
