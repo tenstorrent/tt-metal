@@ -66,6 +66,24 @@ void kernel_main() {
     noc.async_read_barrier();
 
     // x tile rows 0..NH-1: bf16 columns 0..15 of the 64 B piece -> face (h>>4)*2 row h&15, columns 16..31 -> face +1
+#ifdef RC_FAST
+    // plain (not volatile) copies: the loads of a row are issued back to back instead of one L1 round trip each
+    asm volatile("" ::: "memory");
+    {
+        const uint32_t* xs = reinterpret_cast<const uint32_t*>(cbxs.get_write_ptr());
+        uint32_t* xt = reinterpret_cast<uint32_t*>(cbx.get_write_ptr());
+        for (uint32_t h = 0; h < NH; ++h) {
+            uint32_t* d = xt + ((h >> 4) << 8) + ((h & 15) << 3);
+            const uint32_t* s = xs + h * 16;
+#pragma GCC unroll 8
+            for (uint32_t q = 0; q < 8; ++q) {
+                d[q] = s[q];
+                d[128 + q] = s[8 + q];
+            }
+        }
+    }
+    asm volatile("" ::: "memory");
+#else
     volatile tt_l1_ptr uint32_t* xs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbxs.get_write_ptr());
     volatile tt_l1_ptr uint32_t* xt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbx.get_write_ptr());
     for (uint32_t h = 0; h < NH; ++h) {
@@ -76,6 +94,7 @@ void kernel_main() {
             d[128 + q] = s[8 + q];
         }
     }
+#endif
 
     volatile tt_l1_ptr uint16_t* sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cbs.get_write_ptr());
     volatile tt_l1_ptr uint16_t* R = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cbr.get_write_ptr());
@@ -95,6 +114,30 @@ void kernel_main() {
             R[EL(0, q)] = sc[(q >> 4) * 32 + (q & 15)];
             RI[EL(0, q)] = sc[64 + (q >> 4) * 32 + (q & 15)];
         }
+#ifdef RC_FAST
+        // row 0 of both faces held in registers, then stored to rows 1..31 (the volatile form re-reads row 0 for every
+        // store: ~2000 L1 round trips, ~10 us of the T = 12 op)
+        asm volatile("" ::: "memory");
+        uint32_t* W = reinterpret_cast<uint32_t*>(cbri.get_write_ptr());
+        uint32_t* V = reinterpret_cast<uint32_t*>(cbr.get_write_ptr());
+        for (uint32_t f = 0; f < 2; ++f) {
+            uint32_t w[8], v[8];
+#pragma GCC unroll 8
+            for (uint32_t q = 0; q < 8; ++q) {
+                w[q] = W[f * 128 + q];
+                v[q] = V[f * 128 + q];
+            }
+            for (uint32_t r = 1; r < 32; ++r) {
+                const uint32_t d = (((r >> 4) << 1) + f) * 128 + (r & 15) * 8;
+#pragma GCC unroll 8
+                for (uint32_t q = 0; q < 8; ++q) {
+                    W[d + q] = w[q];
+                    V[d + q] = v[q];
+                }
+            }
+        }
+        asm volatile("" ::: "memory");
+#else
         volatile tt_l1_ptr uint32_t* W = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbri.get_write_ptr());
         volatile tt_l1_ptr uint32_t* V = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbr.get_write_ptr());
         for (uint32_t r = 1; r < 32; ++r) {
@@ -106,6 +149,7 @@ void kernel_main() {
                 }
             }
         }
+#endif
         cbr2.push_back(1);
         cbri.push_back(1);
     } else {
