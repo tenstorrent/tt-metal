@@ -863,12 +863,14 @@ class Runner:
 
     def mesh_env(self, step: StepCfg) -> dict[str, str]:
         """The step's env for a full-mesh run. When the caller gave a mesh graph descriptor (--mgd), every full-mesh
-        attempt (pytest and gtest runners) opens the mesh with it: the deployment suite's choice for this system's
-        cabling, which auto discovery gets wrong on a torus-x galaxy (the (8,4) fixture then skips and the skip is a
-        FAIL). A step's own descriptor is replaced by the caller's. Without --mgd a step without one keeps auto
-        discovery. One-chip processes (each_chip, chip_runs) never get one."""
+        attempt (pytest and gtest runners) without a descriptor of its own opens the mesh with it: the deployment
+        suite's choice for this system's cabling, which auto discovery gets wrong on a torus-x galaxy (the (8,4)
+        fixture then skips and the skip is a FAIL). A step that names a descriptor in its config env keeps it: that
+        is the topology its test asks for (nd:mla-soak runs the torus-xy variant, which a mesh descriptor cannot
+        serve). Without --mgd a step without one keeps auto discovery. One-chip processes (each_chip, chip_runs)
+        never get one."""
         env = dict(step.env)
-        if self.mgd and step.runner in ("pytest", "gtest"):
+        if self.mgd and step.runner in ("pytest", "gtest") and MGD_ENV not in env:
             env[MGD_ENV] = self.mgd
         return env
 

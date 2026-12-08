@@ -338,11 +338,13 @@
         "--mla-determinism-reps=2500",
         "--timeout=0"
       ],
-      "env": {},
+      "env": {
+        "TT_MESH_GRAPH_DESC_PATH": "tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto"
+      },
       "timeout": 3600,
       "check": "mla_determinism",
       "fallbacks": [],
-      "note": "Kimi K2.7 MLA chunked prefill after a 200k prefix on all 32 chips, 2500 eager runs bit-identical; settings of the gwdt mla-soak step. Gate step: no sweep, no core attribution. 20 runs take 80 s on bh-glx-110-c10u14 (2026-12-03); 2500 at most about 28 min, so the timeout is twice that"
+      "note": "Kimi K2.7 MLA chunked prefill after a 200k prefix on all 32 chips, 2500 eager runs bit-identical; settings of the gwdt mla-soak step. Gate step: no sweep, no core attribution. 20 runs take 80 s on bh-glx-110-c10u14 (2026-12-03); 2500 at most about 28 min, so the timeout is twice that. Opens the mesh with the torus-xy descriptor: the test id is the torus-xy variant (FABRIC_2D_TORUS_XY), which a mesh descriptor cannot serve, so the caller's --mgd does not replace it; a galaxy not cabled as a torus-xy fails this step at fabric init"
     }
   ]
 }
