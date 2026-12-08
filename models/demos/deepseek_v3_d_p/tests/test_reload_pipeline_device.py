@@ -546,7 +546,7 @@ def _kvpe_rows(mesh_device, built, rows: int) -> dict:
     assert rows <= ML4_CHUNK // (MESH[0] * MESH[1]), rows
     one = ttnn.MeshShape(1, 1)
     shard = ttnn.from_host_shards([ttnn.from_device(ttnn.get_device_tensors(storage)[0])], one)
-    composer = ttnn.create_mesh_composer(mesh_device, ttnn.MeshComposerConfig(dims=[0], mesh_shape_override=one))
+    composer = ttnn.create_mesh_composer(mesh_device, ttnn.MeshComposerConfig(dims=[0, 1], mesh_shape_override=one))
     chip = ttnn.to_torch(shard, mesh_composer=composer)  # [slots (user-major), 1, rows a chip, row width]
     first = built.spec.first_layer
     return {first + l: chip[l, 0, :rows].clone() for l in range(built.spec.num_layers)}
