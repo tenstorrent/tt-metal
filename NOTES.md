@@ -678,3 +678,52 @@ Next step (next run):
 Correction (12:29 EST): the clock times in the section above run about 4 minutes fast (the chain started 12:27 EST, the
 missing-entry note went out about 12:27 EST). The checks rerun has ended: "4 check(s) passed on 4c8f8bd1563f"
 (`state/runs/5708/checks.log`). Hand-off of run 5708: `waiting` on `chain1526.rc`.
+
+## Run 5741 (12:30-13:32 EST 12-08): review-notes landed, the chain is in blx04's line, the after-reads are armed
+
+Done this run:
+- Review-notes commit landed alone: `ttp checks --target origin/ltx-rt` passed 4/4 on a62d02ddad61 (spill host
+  yyz2-d26u02), then `ttp push --detach` from `tt-project/worktrees/t1526-land-r`:
+  **48f9f6a47a132eb8f95c11758282dfad0ab946db is on origin/ltx-rt** (2ce6e4fc4156..48f9f6a47a13). `landed:` note
+  written; note to sulphur queued (af471467a849d1fa: no action, keep the Flash keys incl. the off keys on text).
+- blx04: sulphur's hold went at 13:12 EST; chain1526 (driver pid 364822, rc file `state/runs/5708/chain1526.rc`)
+  submitted broker job 187 (off-mo), queued behind 5 other tenants' chains (t151x, t1525, t1489, t1460, sulphur).
+  10 jobs of up to 570 s, one per round of the line: gate (4 jobs) likely about 16:15 EST, all 10 likely about
+  18:30 EST, conservative 21:30 EST.
+- New CPU-read scripts in the root's `tt-project/t1526/` (tp-commit ea81634d2c3e, 172b5f0ad07c on fasth3-opt):
+  `qual1526.sh <ARM> <BASE>` (rule lines per seed and three-seed means, pairs), `audio1526.py` (LUFS, clipped share,
+  noise floor), `after1526.sh` (gate: done marker + `GAIN PASS`; four pairs, AUDIO.txt, 18 mp4s, `fasth3-score
+  --list`, VB.txt, AFTER.txt ending `AFTER1526 DONE`), `then1526.sh` (waits for the chain, reports each chain state
+  line as progress for o569, then runs after1526.sh).
+  Detached now: `then1526b`, rc `state/runs/5741/then1526b.rc`, log `state/runs/5741/then1526b.log`.
+  The scripts were tested only on a small test root (`/home/smarton/fasth3/data/t1526/tmp/qtest`): not yet on real
+  15 s clips, the real json `bucket` row, three-seed means or a real fasth3-score run. Not in them: pulse on moving
+  clips (n/a), tolerated miss / 3x spread (read |OFF - DENSE2| from the `flashld` tables and the AGAINST lines),
+  line 9 by eye, gain, bytes, serving cost.
+- yyz2-d35u08 port (arm1526d.sh, stage1526d.sh, chain1526d.sh, telem1526d.py, d-*.sh, head.sha256): staged on the
+  box (tree-4c8f8bd1563f 264 MB, tasks/t1526 92 K; six `check` runs ok) but NEVER started: the coordinator's lane
+  note of 13:21 EST says timing rows stay on blx04, the hold lifted, and the link carries about 0.5 MB/s (no yuv
+  fetch). Machine change #8250 (until task 1526), its undo removes both folders.
+- Lane choice (my call, per the lane note): all rows stay on blx04. Moving only the two DENSE2 jobs would need OFF
+  rendered again on the other box (both arms of a pair on one box) and the measures ported there; the four
+  UNCHANGED jobs compare with task 1488's base clips on blx04.
+
+Exact next step (the wake after `then1526b` ends):
+1. `cat tt-project/t1526/chain1526.done; tail -5 tt-project/t1526/chain1526.log; cat /home/smarton/fasth3/data/t1526/{GAIN,BYTES,RESULT}.txt`
+   and `tail -30 /home/smarton/fasth3/data/t1526/post/AFTER.txt`. A failed job: quote its last 20 log lines and its
+   first error line before naming a cause.
+2. GAIN MISS: no cell commit; say so with the numbers (rule's GAIN LINE), hand off done; undo #8250, close #8240/#8160
+   or say why they stay.
+3. GAIN PASS: judge by `/home/smarton/fasth3/private/flash/RULE-port-add-1526.txt` (never rewrite): QUAL tables
+   under `/home/smarton/fasth3/data/t1526/post/`, AUDIO.txt, VB.txt, the side-by-side pairs, BYTES.txt (UNCHANGED
+   line), serving cost (`post1526.py cost`), `fasth3_ab.py table ... --reconcile`. after1526.sh failed on real
+   data: fix it and rerun (it skips what is there).
+4. Land the cell alone: in `tt-project/worktrees/t1526-land` (head 4c8f8bd1563f, parent a62d02ddad61; ttp push
+   rebases onto 48f9f6a47a13 itself) run `ttp checks --target origin/ltx-rt --detach`, then `ttp push --detach`.
+   Compare product code of the device-tested tree with the rebased head (`git diff 4c8f8bd1563f <new> -- models
+   ':!models/**/tests'` after the rebase; between f2edeb8e48a6 and 2ce6e4fc4156 only comments and tests changed);
+   product code differs: one more preemptable blx04 job of at most 600 s on the rebased head first.
+   Push guard refuses: quote its whole text in a note, hand off waiting, no other route.
+5. After the landing: `ttp note "landed: <sha> ..."`, `bin/fasth3-gap-row`, one note to sulphur (the commit is on
+   origin/ltx-rt; sulphur keeps the off keys on Flash text requests until task 1525 has swim rows),
+   `ttp obligation receipt o569`, undo #8250, close #8240 and #8160 (after BYTES.txt is read) or say why they stay.
