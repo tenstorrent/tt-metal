@@ -51,7 +51,9 @@ void kernel_main() {
     const uint32_t ready_sem_addr = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t partner_x = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t partner_y = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_hops = get_arg_val<uint32_t>(arg_idx++);
+    // route: 2D fabric = (dst mesh id, dst chip id); 1D fabric = (0, hops) — chosen on the host per fabric config
+    const uint32_t route_mesh = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t route_word = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t kv_addr = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t scr_addr = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t start_addr = get_arg_val<uint32_t>(arg_idx++);
@@ -77,12 +79,16 @@ void kernel_main() {
     const uint64_t partner_ready = safe_get_noc_addr(partner_x, partner_y, ready_sem_addr, edm_to_local_chip_noc);
     const uint64_t partner_arrived = safe_get_noc_addr(partner_x, partner_y, arrived_addr, edm_to_local_chip_noc);
 
-    auto stream = sender.open(unicast_route(num_hops));
+    ccl_routing_utils::line_unicast_route_info_t route{};
+    route.dst_mesh_id = static_cast<uint16_t>(route_mesh);
+    route.dst_chip_id = static_cast<uint16_t>(route_word);
+    auto stream = sender.open(route);
     auto wr = stream.arm_unicast_write(tile_bytes);
     auto inc = stream.arm_inc(1);
 
     // 1. ready handshake
     inc.inc(partner_ready);
+    noc_async_writes_flushed();  // the inc channel's header is reused by the arrived inc
     noc_semaphore_wait_min(ready_sem, 1);
     noc_semaphore_set(ready_sem, 0);
 
@@ -110,7 +116,6 @@ void kernel_main() {
             continue;
         }
         const uint32_t lt = static_cast<uint32_t>(ch.local_row_of_pos(sp_row, t)) / swa::TILE;
-        noc_async_writes_flushed();  // the previous row's packets have left the staging buffer
         for (uint32_t g = 0; g < num_kv_heads; ++g) {
             const uint32_t page0 = (g * q_rows_t + lt) * kv_t;
             for (uint32_t c = 0; c < kv_t; ++c) {
@@ -122,6 +127,9 @@ void kernel_main() {
             const uint32_t dst0 = (g * nslots + slot) * kv_t;
             for (uint32_t c = 0; c < kv_t; ++c) {
                 wr.write_page(stage + (g * kv_t + c) * tile_bytes, dst0 + c, scr_acc);
+                // The armed channel reuses one packet header: with_state sends it with a non-blocking NoC write
+                // (tt-1xx/api_impl.h:110), so it must leave L1 before the next write rewrites its address.
+                noc_async_writes_flushed();
             }
         }
     }

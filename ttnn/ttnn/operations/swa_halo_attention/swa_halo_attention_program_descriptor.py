@@ -107,14 +107,12 @@ def persistent_state(mesh_device, *, num_kv_heads, kv_width):
         mesh_device,
         ttnn.DRAM_MEMORY_CONFIG,
     )
-    st.masks = ttnn.from_torch(
+    st.masks = ttnn.from_torch(  # tilized on the host, then copied: no device op besides the write
         _mask_tiles(),
         dtype=ttnn.bfloat16,
         layout=ttnn.TILE_LAYOUT,
-        device=mesh_device,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
+    ).to(mesh_device, ttnn.DRAM_MEMORY_CONFIG)
     grid = mesh_device.compute_with_storage_grid_size()
     all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
     st.ready = ttnn.create_global_semaphore(mesh_device, all_cores, 0)
@@ -347,6 +345,7 @@ def build_mesh_program_descriptor(
     worker_notify = [_pack_xy(c) for c in worker_noc]
     fabric_notify = worker_notify + [_pack_xy(ring_noc)]
 
+    fabric_2d = "1D" not in str(ttnn.get_fabric_config())
     mesh_program = ttnn.MeshProgramDescriptor()
     for row in range(mesh_shape[0]):
         for col in range(mesh_shape[1]):
@@ -461,6 +460,11 @@ def build_mesh_program_descriptor(
 
             src_id = mesh_device.get_fabric_node_id(coord)
             route = ttnn._ttnn.ccl_host.ccl_dm_route(mesh_device, coord, peer, ttnn.Topology.Linear)
+            if fabric_2d:
+                peer_id = mesh_device.get_fabric_node_id(peer)
+                route_words = [int(peer_id.mesh_id), int(peer_id.chip_id)]
+            else:
+                route_words = [0, route.num_hops]
             for link, core in enumerate(fabric_cores):
                 args = list(
                     ttnn._ttnn.ccl_host.build_ccl_fabric_rt_args(
@@ -472,7 +476,7 @@ def build_mesh_program_descriptor(
                     state.ready_addr,
                     partner.x,
                     partner.y,
-                    route.num_hops,
+                    *route_words,
                     kv.buffer_address(),
                     state.scratch.buffer_address(),
                     start.buffer_address(),
