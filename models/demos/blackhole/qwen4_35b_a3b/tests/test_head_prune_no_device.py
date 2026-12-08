@@ -227,7 +227,7 @@ def test_draft_read_maps_rows_in_every_read_path(B):
     y, dd = m._read_verdict_rows()
     assert torch.equal(y, verdict) and torch.equal(dd, hs.ids[rows])
     m.check_chips, m.read0, m.stats = True, 0, dict(steps=5)
-    m._read_rows_checked = lambda pending=None: (verdict, rows)
+    m._read_rows_checked = lambda pending=None, with_pos=False: (verdict, rows)
     m.async_read = False
     m.parts = SimpleNamespace(read_all_async=lambda t: None)
     y, dd = m._read_verdict_rows()

@@ -164,6 +164,10 @@ class FakeV2(FakeModel):
     )  # model branch (QWEN4_V2_FEED_THREAD): the real method; returns at once without the c2 / c3 levels
     _drop_prefetch = mtp_v2.MtpV2Model._drop_prefetch
     _prefetch = None
+    va_level, va_p1 = 0, None  # verdict advance (QWEN4_VERDICT_ADVANCE): off, the host-fed loop the fake exercises
+    _generate_loop = (
+        mtp_v2.MtpV2Model._generate_loop
+    )  # verdict advance: the loop body of ``generate_mtp`` (a method of its own now)
 
 
 def test_v2_entry_per_user_n_and_generate_mtp(expect_error):
