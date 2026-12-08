@@ -180,7 +180,7 @@ Running detached: `host1524` (units y:lxr-fl hold:lxr-fl y:lx-fl m:lxr-fl; one 7
    seed 44; LightX2V ref2v and HyperFlow on the references transformer) to say whether the fall after frame 0 and the
    frame-0 offset are the adapters' own; and for case B or C the code follow-up named there.
 
-### The wake's steps as commands (written 2026-12-08 15:10 EST; they replace steps 1-4 above where they differ)
+### The wake's steps as commands (written 2026-12-08 15:02 EST; they replace steps 1-4 above where they differ)
 
 Wait probe: `tt-project/t1524/wait1524.sh` (exit 0 once y:lxr-fl, hold:lxr-fl and y:lx-fl have their rows, or the job ended).
 1. `python3 -I -B tt-project/t1524/finish1524.py | cut -c1-330`: copies the rows to ROWS-host.txt, prints the frame-0
