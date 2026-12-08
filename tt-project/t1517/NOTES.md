@@ -234,3 +234,53 @@ rows/refp-bgshift.txt (the sway). Then:
 - stays near 10 %: the rest is the device transformer's own bf16 arithmetic; follow-up a per-block bisect of forward 0.
 If job 197 failed (rc not 0): quote the last 20 lines and the first error line of out/flasho1517refp/run.log; no 4th job.
 Then the hand-off: result.json with `message` (the chat answer), the four cells, `no_push`. No speed number.
+
+## Run 5780, 14:25 EST: read of job 3, the common part of the device errors, the conclusion (task ends `done`)
+
+Job 3 (blx04 broker job 197, label flasho1517refp, 13:39-14:11 EST, exit 0). The log has the `T1517 ref-prompt on` line
+for the warm-up and the clip; the device's prompt rows are then 0.11 % from the reference's (rows/refp-prompt-runs.txt).
+- rows/refp-vs-ref.txt: forward-0 velocity rel 11.9 % (cosine 0.993071, PSNR 39.0 dB); per forward 11.9, 19.1, 20.1, 21.6,
+  24.7, 31.0 %. Job 141: 10.9 %. No fall toward the bf16 CPU forward's 4.1 %.
+- rows/refp-bgshift.txt: the clip still sways: text track 6.27 px at frame 106 (dx +6.23), leaves track 7.46 px
+  (dx -7.43): the two tracks go opposite ways, a roll or zoom, not job 141's pan (text 6.64 px, leaves 6.27 px).
+  Reference 0.05 and 0.07 px.
+- So the device's prompt encode (picture rows 5 % off at the median) is not the cause of the sway either.
+
+The three device errors at forward 0 against float32 (err1517.py, rows/f0-errors.txt; run on blx04's CPUs through fasth3-cpu):
+- pairwise cosine of the errors 0.79 (141/185), 0.62 (141/197), 0.72 (185/197); with the bf16 CPU forward's error 0.19,
+  0.08, 0.005. The device jobs differ from one another by 7.0, 10.0 and 8.5 % of the velocity.
+- the mean of the three errors is 9.9 % of the velocity (three independent errors of this size would leave about 6.4 %);
+  taking it out leaves each job 5.0, 4.0 and 5.7 % of its own. Estimate: a part common to the device of about 9 %, and a
+  part of about 5-6 % that reshuffles with any change of settings or input, the size of the bf16 CPU forward's 4.1 %.
+- the common part grows along the clip as every error here does (1.7 % at the first latent frame, 14 % at the last), is
+  lowest in token columns 15-23 (3.3-3.7 %) and highest at columns 7-13 and 27-33 (10-15 %), has no channel that stands
+  out (median 9.0 %, 5.7-16.8 %) and no offset (per-channel mean 0.019 against 0.725).
+- Caveat: a deterministic bf16 computation repeats part of its rounding when little changes, so a shared part alone
+  does not prove a logic fault. But it survives HiFi4 with approx off on all 600 matmul configs and the swap of all 1272
+  prompt rows, and the authors' code in bf16 on CPU does not have it.
+
+Conclusion:
+- Where: forward 0. Same start noise (0.17 %), same sampler arithmetic; the transformer's velocity is 10.9 % off, and the
+  later forwards only build on it (no jump).
+- Cause, known: the number format gives a share. The authors' code in bf16 parts from float32 by 4.1 % with the same
+  shape (small beside the start picture, growing along the clip, noise-like). The authors' own runs are bf16
+  (src/hyperflow_h3_flash/pipeline.py:123, :294, :303-308, README.md:152 at dc67ea77de77); the reference of task 1446
+  forced float32 (tt-project/t1446/ref1446.py:253, :358-359).
+- Cause, not known: the device adds about 9 % that every device job shares. Not the accuracy switches of arm O, not the
+  matmul fidelity (job 185), not the prompt encode (job 197). Left without a switch: the SDPA kernel (HiFi2, no fp32
+  accumulation, attention_minimax_h3.py:322-326), bf16 activations between ops, the norm and activation kernels.
+- Not known either: whether the authors' own bf16 format moves the camera on seed 42. One bf16 forward is on disk
+  (bf16-f0/forward00.pt); a whole bf16 clip is 6 forwards on a CPU host (cpu1517.sh does one forward and steps aside).
+- Each small change gave another camera path (pan, pan the other way, roll or zoom; arm S a slow zoom): on this seed the
+  camera follows forward-0 differences of 4-10 %, so any bf16 run may move it.
+- A fix is not a switch away. Steps: (1) a whole bf16 CPU clip of seed 42 with the authors' code: it sets the bar; if it
+  moves the camera the float32 reference is the wrong bar for this seed and there is nothing to fix on the device.
+  (2) if it holds still: a per-block read of forward 0, device against CPU, with the reference's prompt rows on
+  (T1517_REF_PROMPT), to find the op where the common 9 % arises, then that op at a higher precision, judged by the model
+  accuracy method.
+
+Sway pair: /home/smarton/fasth3/data/t1517/out/flasho1517/flashO-ex4s-n107-f6-a-s42.mp4 (arm O, job 141) against
+/home/smarton/fasth3/data/t1446/ref-yyz2-c28u02-s42/authors-export.mp4 (float32 reference); frames beside each; the stacks
+of task 1446 in /home/smarton/fasth3/data/t1446/look-s42/.
+Device jobs: 3 of 3 used, all on blx04 (broker jobs 141, 185, 197), each at most 600 s; none on yyz2-d35u08. No speed
+number was read. Nothing of this task is still running.
