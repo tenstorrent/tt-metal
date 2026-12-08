@@ -47,3 +47,29 @@ K/V transfer between chips = separate all-gather program (4 cores a chip), seen 
 ## Next step
 
 Settle the zone CSV volume (rows a forward, bytes, close time), then write the header + marks, CPU compile proof, `run1496.sh check`.
+
+## 03:07 PST: zone CSV volume finding and the design that follows
+
+- Stock zone CSV is not usable: every RISC of every kernel launch records one `*-KERNEL` zone
+  (`tt_metal/hw/firmware/src/tt-1xx/{brisck.cc:77,ncrisck.cc:51,70,trisck.cc:73,91}`), the zone CSV consumer keeps
+  2 rows of 72 B per zone in memory until the last receiver detaches and has no filter (`zone_csv.cpp:81-88`,
+  `service.cpp:183-199`). Job 030 had 127 M frames / 20,977 MB: about 0.5-1 G zones a clip = 70-150 GB of RAM.
+- Design (decided, NOT built yet):
+  a) private root S = `/home/smarton/fasth3/data/t1496/root` by `tt-project/t840/mkroot840.py` from B, with real
+     patched copies of 3 folders: the sdpa `kernels` folder (marks + header `t1496_prof.hpp`), the firmware wrapper
+     folder `tt_metal/hw/firmware/src/tt-1xx` (`*-KERNEL` zone only when the kernel source defines `T1496_KEEP`;
+     check first that the kernel source is included before that point, and whether the launch marker still goes out),
+     the all-gather `kernels` folder (`#define T1496_KEEP 1` so their zones stay).
+  b) header: static cycle sums per slot, on under `PROFILE_STREAMING`, on all 3 TRISC threads + NCRISC + BRISC;
+     emitted once at the end of `kernel_main` with `DeviceTimestampedData`, two 28-bit sums packed per 64-bit value
+     with a slot-pair id. Compute marks at kernel-API statement boundaries with `tensix_sync()` before each ADD
+     (semantics per thread still to verify). Slots: see the mark map above.
+  c) rows with gating: 47 x 32 x 110 launches a forward x (10 kernel rows + about 26 data rows) = about 6 M rows a
+     forward; keep the ops CSV on too (op span per chip).
+  d) job sizing: new root = cold cache (227 s compile in task 1491) + load 46 + clip 90 + close up to 130 at 32 MiB
+     = about 500 s of a 570 s budget: tight. `device-lint.sh --cold`; 30 s heartbeat through teardown.
+  e) CPU proof: compile the patched kernels with the real defines (mock run in S with the streaming env, or
+     `TT_METAL_LOG_KERNELS_COMPILE_COMMANDS=1` and g++ by hand) through `fasth3-build` / `fasth3-cpu`;
+     `run1496.sh check` = pytest collect-only with the test's mesh parameters.
+- Next: write `t1496_prof.hpp` + `patch1496.py`, build S, compile proof; then `run1496.sh`, `chain1496.sh`,
+  `blx04-submit.sh`, `reduce1496.py`. 0 of 2 jobs used.
