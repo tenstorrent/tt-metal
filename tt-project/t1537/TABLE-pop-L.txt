@@ -1,0 +1,36 @@
+Start-pop table, request ex4s, by tt-project/t1537/RULE-pop-L.txt (rows from the export; luma only).
+L = v1n + LightX2V x1.0, 4 forwards, one pass.  S = v1t as served, 4 forwards, one pass.  Limit = S + 1 px / S + 0.05.
+
+                                         S       L   limit   read
+seed 44
+  head move, frames 1-2 (px)          10.0    11.2    11.0   OVER
+  head move, frames 1-8 (px)          45.7    32.9    46.7   holds
+  eye opening change, frames 1-2     0.037   0.093   0.087   OVER
+  eye opening change, frames 1-8     0.135   0.168   0.185   holds
+seed 42
+  head move, frames 1-2 (px)           4.2    10.2     5.2   OVER
+  head move, frames 1-8 (px)          35.5    16.3    36.5   holds
+  eye opening change, frames 1-2     0.064   0.139   0.114   OVER
+  eye opening change, frames 1-8     0.143   0.174   0.193   holds
+seed 43
+  head move, frames 1-2 (px)           5.0     8.1     6.0   OVER
+  head move, frames 1-8 (px)          43.0    31.0    44.0   holds
+  eye opening change, frames 1-2     0.060   0.146   0.110   OVER
+  eye opening change, frames 1-8     0.115   0.164   0.165   holds
+
+Beside the line (not part of it):
+  S s44: |shift| frames 0-8 0.0 2.2 10.0 22.8 31.8 42.9 45.2 45.2 45.7; largest one-frame step 13.0 px; edge True; D24 0
+  S s44: eye share frames 0-8 0.007 0.017 0.045 0.098 0.142 0.142 0.139 0.135 0.135 (picture 0.007)
+  L s44: |shift| frames 0-8 0.0 2.2 11.2 23.5 31.3 32.9 31.0 26.8 21.1; largest one-frame step 12.4 px; edge False; D24 0
+  L s44: eye share frames 0-8 0.010 0.017 0.100 0.139 0.175 0.175 0.171 0.173 0.175 (picture 0.007)
+  S s42: |shift| frames 0-8 0.0 1.4 4.2 10.6 15.6 22.2 30.2 33.3 35.5; largest one-frame step 8.1 px; edge False; D24 0
+  S s42: eye share frames 0-8 0.011 0.042 0.071 0.113 0.151 0.134 0.130 0.138 0.139 (picture 0.007)
+  L s42: |shift| frames 0-8 0.0 5.1 10.2 15.3 15.3 16.3 15.5 14.6 13.0; largest one-frame step 5.1 px; edge False; D24 0
+  L s42: eye share frames 0-8 0.011 0.071 0.147 0.159 0.160 0.167 0.169 0.176 0.181 (picture 0.007)
+  S s43: |shift| frames 0-8 0.0 1.4 5.0 10.6 18.6 27.5 36.4 41.7 43.0; largest one-frame step 8.9 px; edge False; D24 0
+  S s43: eye share frames 0-8 0.010 0.038 0.067 0.083 0.118 0.123 0.117 0.113 0.117 (picture 0.007)
+  L s43: |shift| frames 0-8 0.0 3.0 8.1 12.2 22.2 26.5 29.6 30.8 31.0; largest one-frame step 10.0 px; edge False; D24 0
+  L s43: eye share frames 0-8 0.008 0.077 0.153 0.172 0.168 0.171 0.171 0.170 0.171 (picture 0.007)
+
+Cells over the limit on measured seeds: 6; seeds not measured: 0 of 3.
+VERDICT MISS

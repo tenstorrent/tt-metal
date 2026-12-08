@@ -1,0 +1,4 @@
+L ex4s: s44 9.17 s (load 34)  s42 9.22 s (load 31)  s43 9.25 s (load 30)   mean 9.21 s over 3
+L ex2s: s42 16.20 s (load 29)  s43 9.14 s (load 30)  s44 9.16 s (load 35)   mean 11.50 s over 3
+S ex4s: s44 9.20 s (load 55)  s42 9.25 s (load 54)  s43 9.21 s (load 53)   mean 9.22 s over 3
+S ex2s: s42 16.01 s (load 54)  s43 9.15 s (load 55)  s44 9.19 s (load 52)   mean 11.45 s over 3

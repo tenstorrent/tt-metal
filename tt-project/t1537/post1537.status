@@ -1,0 +1,12 @@
+2026-12-08 16:13:01 EST noise: 6 of 6 pairs from the same start noise
+2026-12-08 16:13:11 EST exported srv-ex4s-10-f4-eu-s44
+2026-12-08 16:13:20 EST exported srv-ex4s-10-f4-eu-s42
+2026-12-08 16:13:30 EST exported srv-ex4s-10-f4-eu-s43
+2026-12-08 16:13:39 EST exported L-ex4s-10-f4-eu-s44
+2026-12-08 16:13:46 EST exported L-ex4s-10-f4-eu-s42
+2026-12-08 16:13:54 EST exported L-ex4s-10-f4-eu-s43
+2026-12-08 16:15:08 EST start-pop table written: MISS
+2026-12-08 16:15:10 EST pair pop-S-vs-L-s44-slow8.mp4
+2026-12-08 16:15:12 EST pair pop-S-vs-L-s42-slow8.mp4
+2026-12-08 16:15:14 EST pair pop-S-vs-L-s43-slow8.mp4
+2026-12-08 16:15:14 EST END start-pop reads MISS: the pan clips stay unopened (RULE-pop-L.txt: stop)
