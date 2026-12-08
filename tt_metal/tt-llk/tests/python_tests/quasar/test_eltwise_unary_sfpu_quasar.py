@@ -142,14 +142,15 @@ TAN_RTOL = {
 }
 
 # Max |result - golden| for erf / erfc on [-3, 3], about two bf16 steps near 1; the suite's 0.05 is
-# far looser. Float32 inputs build erf's fp32 table, as ttnn does, and are held to 2**-21.
+# far looser. Float32 inputs build erf's fp32 table, as ttnn does, and are held to 2**-21. Float32
+# erfc is held to 2**-12 (measured max 1.4e-4 at x = -1.403).
 ERF_ERFC_ATOL = {
     (MathOperation.Erf, ApproximationMode.No, DataFormat.Float16_b): 2.0**-7,
     (MathOperation.Erf, ApproximationMode.No, DataFormat.Float32): 2.0**-7,
     (MathOperation.Erf, ApproximationMode.Yes, DataFormat.Float16_b): 2.0**-6,
     (MathOperation.Erf, ApproximationMode.Yes, DataFormat.Float32): 2.0**-6,
     (MathOperation.Erfc, ApproximationMode.No, DataFormat.Float16_b): 2.0**-6,
-    (MathOperation.Erfc, ApproximationMode.No, DataFormat.Float32): 2.0**-7,
+    (MathOperation.Erfc, ApproximationMode.No, DataFormat.Float32): 2.0**-12,
 }
 ERF_FP32_TABLE_ATOL = 2.0**-21
 
@@ -227,6 +228,9 @@ ERFC_CLAMP = 5.0
 ERFC_TAIL_NEAR_END = 4.0
 ERFC_TAIL_RTOL_NEAR = 0.04
 ERFC_TAIL_RTOL = 0.17
+# Float32 bound for |x| <= 1.4, the polynomial; measured max on ttsim 5.2e-5. A refit degree-7
+# polynomial reaches 1.8e-4 there, under the global 2**-12 that the exp tail (1.4e-4) needs.
+ERFC_POLY_ATOL_FP32 = 2.0**-13
 
 ERF_ERFC_SPECIAL_VALUES = {
     MathOperation.Erf: ERF_SPECIAL_VALUES,
@@ -2381,9 +2385,12 @@ def run_eltwise_unary_sfpu_quasar(
             )
             off = (got - want).abs() > rtol * want.abs()
             bad = tail & off
+            if formats.output_format == DataFormat.Float32:
+                poly = x.abs() <= ERFC_SPLIT
+                bad |= poly & ((got - want).abs() > ERFC_POLY_ATOL_FP32)
             assert not bool(
                 bad.any()
-            ), f"Erfc tail inputs {x[bad].tolist()}: got {got[bad].tolist()}, want {want[bad].tolist()}"
+            ), f"Erfc inputs {x[bad].tolist()}: got {got[bad].tolist()}, want {want[bad].tolist()}"
 
     if mathop == MathOperation.Mish:
         values = _mish_large_negatives(src_A.dtype)
