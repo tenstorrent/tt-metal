@@ -863,6 +863,10 @@ def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():
         (10, 1344, 768, 896, 512),
         (5, 1344, 768, 896, 512),
         (15, 1344, 768, 896, 512),
+        (4, 768, 1344, 512, 896),
+        (5, 768, 1344, 512, 896),
+        (6, 768, 1344, 512, 896),
+        (8, 768, 1344, 512, 896),
     ):
         job = (learned, eros, "image", frames[seconds], width, height, (8, low_width, low_height, 3))
         assert policy.chroma_ramp_trim(*job), job
