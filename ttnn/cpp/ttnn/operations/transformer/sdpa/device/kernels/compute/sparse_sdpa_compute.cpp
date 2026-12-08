@@ -328,18 +328,18 @@ ALWI void tilize_packed_field() {
     tilize_uninit(input_cb, output_cb);
 }
 
-// compute_kernel_hw_startup for the kernel's first operation, the Q tilize (raw Q -> tiled Q). Once per op: cold (see
-// normalize_rows_untilize).
+// compute_kernel_hw_startup for the kernel's first operation, the Q tilize (raw Q -> tiled Q). Not cold: GCC treats
+// everything after an unconditional cold call as never executed, and this call is on kernel_main's entry path.
 template <uint32_t q_rm_cb, uint32_t q_cb>
-__attribute__((cold, noinline)) void hw_startup() {
+void hw_startup() {
     compute_kernel_hw_startup(q_rm_cb, q_cb);
 }
 
 // Tilize a token's H Q rows -> [H / 32, DHt] tiles. With the fused dequant, which keeps K latent scaled by
-// 2^FUSED_DEQUANT_EXP_OFFSET, also scale Q's RoPE to match (the host folds the inverse into the softmax scale). Once
-// per segment: cold (see normalize_rows_untilize).
+// 2^FUSED_DEQUANT_EXP_OFFSET, also scale Q's RoPE to match (the host folds the inverse into the softmax scale). Not
+// cold: every non-empty segment calls it (see hw_startup).
 template <uint32_t q_rm_cb, uint32_t q_cb, uint32_t H, uint32_t DHt, uint32_t vDHt, bool fused_dequant>
-__attribute__((cold, noinline)) void tilize_q() {
+void tilize_q() {
     constexpr uint32_t Sqt = H / tt::constants::TILE_HEIGHT;
     compute_kernel_lib::tilize<DHt, q_rm_cb, q_cb>(/*num_blocks=*/Sqt, /*total_input_pages=*/H);
     if constexpr (fused_dequant) {

@@ -357,6 +357,19 @@ class SFPU_CLOBBER_LREGS(TemplateParameter):
 
 
 @dataclass
+class LERP_FAST_INTERPOLATE(TemplateParameter):
+    """Select lerp's FAST_INTERPOLATE kernel (weight in [0, 1] only, Blackhole; ignored elsewhere).
+
+    Honoured by ``sfpu_ternary_test.cpp`` only; False emits nothing.
+    """
+
+    fast_interpolate: bool = True
+
+    def convert_to_cpp(self) -> str:
+        return "#define LERP_FAST_INTERPOLATE" if self.fast_interpolate else ""
+
+
+@dataclass
 class OVERLAPPED_WORKLOAD(TemplateParameter):
     """Marks a 4-TRISC kernel whose FPU and SFPU workloads run in parallel, as a perf CSV column.
 
@@ -1352,6 +1365,15 @@ class TOPK(TemplateParameter):
     # Rank-stamped only: rank tag field width in the value word's low bits (16 for bf16 values,
     # narrower for fp32 keys whose low mantissa bits are zero).
     topk_tag_bits: int = 16
+    # Local sort as two calls split at this phase (0: one call); the second call resumes at it.
+    topk_split_phase: int = 0
+    # Re-run the topk init between the two split calls (fresh replay recording).
+    topk_split_reinit: bool = False
+    # Optional second split (0: none): the middle call runs [topk_split_phase, topk_split_phase2).
+    topk_split_phase2: int = 0
+    # Run only one merge (m_iter = topk_merge_m_iter) on the unpacked tile pair and pack all four tiles.
+    topk_merge_only: bool = False
+    topk_merge_m_iter: int = 0
 
     def convert_to_cpp(self) -> str:
         lines: list[str] = [
@@ -1363,6 +1385,11 @@ class TOPK(TemplateParameter):
             f"constexpr bool TOPK_FUSED_STABLE = {str(self.topk_fused_stable).lower()};",
             f"constexpr bool TOPK_RANK_STAMPED = {str(self.topk_rank_stamped).lower()};",
             f"constexpr std::uint32_t TOPK_TAG_BITS = {self.topk_tag_bits};",
+            f"constexpr int TOPK_SPLIT_PHASE = {self.topk_split_phase};",
+            f"constexpr bool TOPK_SPLIT_REINIT = {str(self.topk_split_reinit).lower()};",
+            f"constexpr int TOPK_SPLIT_PHASE2 = {self.topk_split_phase2};",
+            f"constexpr bool TOPK_MERGE_ONLY = {str(self.topk_merge_only).lower()};",
+            f"constexpr int TOPK_MERGE_M_ITER = {self.topk_merge_m_iter};",
         ]
         return "\n".join(lines)
 
@@ -1376,8 +1403,13 @@ class TOPK(TemplateParameter):
             "bool TOPK_FUSED_STABLE;",
             "bool TOPK_RANK_STAMPED;",
             "std::uint32_t TOPK_TAG_BITS;",
+            "int TOPK_SPLIT_PHASE;",
+            "bool TOPK_SPLIT_REINIT;",
+            "int TOPK_SPLIT_PHASE2;",
+            "bool TOPK_MERGE_ONLY;",
+            "int TOPK_MERGE_M_ITER;",
         ]
-        return "\n".join(lines), "IIII???I"
+        return "\n".join(lines), "IIII???Ii?i?i"
 
 
 @dataclass
