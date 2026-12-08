@@ -1,4 +1,4 @@
-# resident_shard_locality — resplit vs local vs local_alias
+# shard_spec_work_split — resplit vs local vs local_alias
 
 box=bgd-lab-22-special-adamjanovic-for-reservation-165935  arch=WH_B0  grid=8x8  clock=1000 MHz  N=1 (single pass)  kernel-iters=1 (per-launch latency)  NoCs: reader NoC0 / writer NoC1
 

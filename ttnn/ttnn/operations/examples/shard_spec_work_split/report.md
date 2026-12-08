@@ -1,4 +1,4 @@
-# resident_shard_locality — resplit vs local vs local_alias
+# shard_spec_work_split — resplit vs local vs local_alias
 
 box=bh-50-special-adamjanovic-for-reservation-188663  arch=BH  grid=11x10  clock=1350 MHz  N=1 (single pass)  kernel-iters=1 (per-launch latency)  NoCs: reader NoC0 / writer NoC1
 
@@ -151,7 +151,7 @@ that is 1 tile, so every stick was moved in 127 NoC transactions of 64 B and til
 | h24x4064 | 127 × 1 | 4 × 32 | 140 967 → 61 694 | 71 560 → 10 153 | 1.97× → 6.08× |
 | h17x5120 | 5 × 32 | 5 × 32 | 107 492 → 106 438 | 11 779 → 11 750 | (same plan) |
 
-## Regimes (`test_resident_shard_locality_regimes`, interleaved A/B, median of 7 per pass, 3 passes)
+## Regimes (`test_shard_spec_work_split_regimes`, interleaved A/B, median of 7 per pass, 3 passes)
 
 | Regime | Baseline | Lever | Baseline ns (median of passes) | Lever ns | Speedup min–max |
 |---|---|---|---:|---:|---:|

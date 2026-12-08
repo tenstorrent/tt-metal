@@ -1,4 +1,4 @@
-# resident_shard_locality — split the work by the shard spec when the data is already in L1
+# shard_spec_work_split — split the work by the shard spec when the data is already in L1
 
 **Problem type:** cross-core communication  ·  **Concept(s):** (1) work split = shard spec (every Tensix core works on the sticks it already holds); (2) CB aliased onto the shard (no staging copy at all)
 **Measured on:** `bh-50-special-adamjanovic-for-reservation-188663` · BH p150b 11×10 = 110 Tensix cores (fw 19.7.0) · 1350 MHz ([`report.md`](report.md))
@@ -44,7 +44,7 @@ staged 2 deep in 3 CBs needs ~1.5 MB). Both are wrong: pad the last tile-column 
 
 ## CLI — measure your own shapes/params
 ```bash
-python -m ttnn.operations.examples.resident_shard_locality [options]
+python -m ttnn.operations.examples.shard_spec_work_split [options]
 ```
 
 **Common flags (every perf-lab example):**
@@ -71,24 +71,24 @@ python -m ttnn.operations.examples.resident_shard_locality [options]
 **Example invocations:**
 ```bash
 # your own HEIGHT shard on the whole grid
-python -m ttnn.operations.examples.resident_shard_locality --shard-rows 72 --shard-width 544
+python -m ttnn.operations.examples.shard_spec_work_split --shard-rows 72 --shard-width 544
 
 # a BLOCK_SHARDED 4x4 grid, median of 3
-python -m ttnn.operations.examples.resident_shard_locality --memory-layout block --cores 4,4 --shard-rows 50 --shard-width 96 --trials 3
+python -m ttnn.operations.examples.shard_spec_work_split --memory-layout block --cores 4,4 --shard-rows 50 --shard-width 96 --trials 3
 
 # a wide HEIGHT row (127 tiles per stick) and a partial-width fp32 BLOCK shard
-python -m ttnn.operations.examples.resident_shard_locality --shard-rows 24 --shard-width 4064
-python -m ttnn.operations.examples.resident_shard_locality --memory-layout block --shard-rows 13 --shard-width 632 --dtype fp32
+python -m ttnn.operations.examples.shard_spec_work_split --shard-rows 24 --shard-width 4064
+python -m ttnn.operations.examples.shard_spec_work_split --memory-layout block --shard-rows 13 --shard-width 632 --dtype fp32
 
 # is the resplit penalty NoC direction? (ablation)
-python -m ttnn.operations.examples.resident_shard_locality --cores 11 --shard-rows 72 --shard-width 544 --swap-nocs
+python -m ttnn.operations.examples.shard_spec_work_split --cores 11 --shard-rows 72 --shard-width 544 --swap-nocs
 ```
 
 ## Measured result
 *Illustrative — BH p150b, 11×10 grid, 1350 MHz, one sweep pass; re-run the CLI for your box. Full table: [`report.md`](report.md).*
 
 ```
-resident_shard_locality   box=bh-50  arch=BH  grid=11x10  clock=1350MHz   N=1   kernel-iters=1 (per-launch latency)
+shard_spec_work_split   box=bh-50  arch=BH  grid=11x10  clock=1350MHz   N=1   kernel-iters=1 (per-launch latency)
   cores=110  HEIGHT [72, 544]   method=resplit (baseline)  51 476 ns  ✓
   cores=110  HEIGHT [72, 544]   method=local                5 312 ns  ✓  →  9.69×
   cores=110  BLOCK  [311, 320]  method=resplit (baseline)  47 747 ns  ✓
@@ -140,7 +140,7 @@ resident_shard_locality   box=bh-50  arch=BH  grid=11x10  clock=1350MHz   N=1   
   copy behind compute).
 
 ## When it helps / when it does not
-Measured on device by `test_resident_shard_locality_regimes`: interleaved A/B, median of 7 trials per variant.
+Measured on device by `test_shard_spec_work_split_regimes`: interleaved A/B, median of 7 trials per variant.
 BH p150b rows: median over 3 passes of that median, min–max of the speedup in the test. WH B0 rows: the regime
 test's median, median of 10 runs (min–max in the test). The test asserts the direction against a bound derived
 from the number measured on the board it runs on (`perf_test_utils.regime_bound`: half the measured gain for
@@ -196,15 +196,15 @@ wins at every stick width measured once W is chunked (3 × 16 KB 1.10–1.12×, 
 (1.19× at 3).
 
 ## Run the predefined sweep (regenerates `report.md`)
-The sweep is opt-in (`RSL_SWEEPS=1`; the CLI sets it) and writes a report only to the path in `RSL_REPORT`:
+The sweep is opt-in (`SSWS_SWEEPS=1`; the CLI sets it) and writes a report only to the path in `SSWS_REPORT`:
 ```bash
-RSL_SWEEPS=1 RSL_REPORT=ttnn/ttnn/operations/examples/resident_shard_locality/report.md \
+SSWS_SWEEPS=1 SSWS_REPORT=ttnn/ttnn/operations/examples/shard_spec_work_split/report.md \
     scripts/run_safe_pytest.sh --run-all \
-    tests/ttnn/unit_tests/operations/examples/test_resident_shard_locality.py::test_resident_shard_locality_device_perf
+    tests/ttnn/unit_tests/operations/examples/test_shard_spec_work_split.py::test_shard_spec_work_split_device_perf
 ```
-or `python -m ttnn.operations.examples.resident_shard_locality --report ttnn/ttnn/operations/examples/resident_shard_locality/report.md`.
+or `python -m ttnn.operations.examples.shard_spec_work_split --report ttnn/ttnn/operations/examples/shard_spec_work_split/report.md`.
 Sweep cases on 96 Tensix cores (the sub-tile-row rows) are left out on a smaller grid (WH B0 8×8). The WH B0 n150 sweep is
-[`report_wh_n150.md`](report_wh_n150.md) (same command, `RSL_REPORT=.../report_wh_n150.md`).
+[`report_wh_n150.md`](report_wh_n150.md) (same command, `SSWS_REPORT=.../report_wh_n150.md`).
 
 ## Code
 `program_descriptor_with_inline_kernels.py`: `chunk_plan()` (balanced ≤ 32-tile column chunks) and
