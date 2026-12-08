@@ -82,3 +82,18 @@ gap in the worse direction is larger than that floor.
   lines and the first error line of /home/smarton/fasth3/data/t1519/out/v1tp/run.last.log), check each
   record's chroma_log (gain used or not, g_0), then `bash tt-project/t1519/read1519.sh` (measures), then the
   eye pass on the pairs and difference videos, then the verdict line here.
+
+## Job 1 done (11:10 EST 12-08)
+
+- blx04 broker job 156 (spec-j1.txt): completed, exit 0, 10:55:33 to 11:10 EST with the queue wait. Four clips of
+  seed 44 in /home/smarton/fasth3/data/t1519/out/v1tp/: 2p-s44 (key on), po-s44 (key off), po-s44-w (key off,
+  first after load), po-s44-w2 (key off again: the floor render).
+- All four records carry 'chroma ramp trim: gain 0.9954 at frame 8 is outside 0.93 to 0.99; ramp kept': the first
+  trim (15bb9b9ec960) does nothing on this clip, so the pair differs only by the picture-referenced gain.
+- Job 2 of at most 3: broker job 161 (spec-j2.txt), submitted 11:10:32 EST, behind 158 (t1488), 159 (sulphur) and 160 (t1489).
+- Measures script: tt-project/t1519/read1519.sh (+ read1519.py), commit 845da3075b3c; outputs under
+  /home/smarton/fasth3/private/erosmax-colour/t1519/ (clips/, records.txt, bgstab-one.jsonl, bgstab-pairs.jsonl,
+  pairs/, crops/, score.list, ROWS.md, rows.json). Dry-run folders /home/smarton/fasth3/data/t1519/dryrun-in and
+  dryrun-out hold no result (made from task 1494's ErosMax v1t mp4s to test the script).
+- 11:16 EST: `bash tt-project/t1519/read1519.sh all` started detached on the four seed-44 clips (run 5680,
+  read1519a). After job 2: run it again (it skips what exists), then score.list through fasth3-score, then `table`.
