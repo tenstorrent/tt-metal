@@ -157,7 +157,7 @@ static ttnn::Shape compute_output_logical_shape(
             return compute_broadcasted_output_binary(a_shape, tensor_args.input_tensor_c.value().logical_shape());
         case TernaryVariant::TSS: return a_shape;
     }
-    return a_shape;
+    TT_THROW("Unknown ternary variant");
 }
 
 static ShardSpec generate_shard_spec_specless(

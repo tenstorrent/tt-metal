@@ -340,6 +340,104 @@ TEST(FabricGraphValidation, RejectsUnwiredTransit) {
     }));
 }
 
+TEST(FabricGraphValidation, FirstLevelAcksAgreeOnEachRouter) {
+    auto [ports, g, rules] = lower(metal_mgd("single_bh_galaxy_torus_xy_graph_descriptor.textproto"), k2D);
+    const std::vector<bool> no_entries(g.channels.size(), false);
+    const auto all = [](RouterIndex, uint32_t) { return true; };
+    mark_first_level_acks(g, all);
+    EXPECT_TRUE(first_level_ack_problems(g, no_entries, all, [](uint32_t) { return true; }).empty());
+    // one router without first-level ACKs: its incoming links have them, its outgoing ones don't
+    const auto quiet = *g.find_router("m0.c5.E.p0");
+    mark_first_level_acks(g, [&](RouterIndex r, uint32_t) { return r != quiet; });
+    const auto problems = first_level_ack_problems(g, no_entries, all, [](uint32_t) { return true; });
+    ASSERT_FALSE(problems.empty());
+    EXPECT_TRUE(std::any_of(problems.begin(), problems.end(), [](const std::string& p) {
+        return p.find("a router has one setting per VC") != std::string::npos;
+    }));
+    // first-level ACKs on a link into another VC's receiver
+    mark_first_level_acks(g, all);
+    const auto sender = g.channels_of(*g.find_router("m0.c5.W.p0"), ChannelKind::Sender).front();
+    for (auto& e : g.edges) {
+        if (e.from == sender && e.transport == Transport::Eth) {
+            g.channels[e.to].vc = 1;
+        }
+    }
+    const auto vc = first_level_ack_problems(g, no_entries, all, [](uint32_t) { return true; });
+    EXPECT_TRUE(std::any_of(vc.begin(), vc.end(), [](const std::string& p) {
+        return p.find("first-level ACKs across VCs") != std::string::npos;
+    }));
+}
+
+TEST(FabricGraphValidation, RingEdgesNeedFirstLevelAcks) {
+    const WiringOptions options{.topology = Topology::Torus, .vc_config = IntermeshVCConfig::full_mesh()};
+    auto [ports, g, rules] = lower(
+        metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/"
+                   "single_galaxy_per_mesh_torus_yx_mesh_graph_descriptor.textproto"),
+        options);
+    const std::vector<bool> no_entries(g.channels.size(), false);
+    const auto on = [](RouterIndex, uint32_t vc) { return vc <= 1; };
+    mark_first_level_acks(g, on);
+    EXPECT_TRUE(first_level_ack_problems(g, no_entries, on, [](uint32_t vc) { return vc <= 1; }).empty());
+    // VC1 closes rings: every VC1 link on them needs first-level ACKs, injection or not
+    mark_first_level_acks(g, [](RouterIndex, uint32_t vc) { return vc == 0; });
+    const auto problems = first_level_ack_problems(g, no_entries, on, [](uint32_t vc) { return vc <= 1; });
+    ASSERT_FALSE(problems.empty());
+    EXPECT_NE(problems[0].find("VC1"), std::string::npos) << problems[0];
+    EXPECT_NE(problems[0].find("on a ring without first-level ACKs"), std::string::npos) << problems[0];
+    // a cycle on a VC without bubble flow control (VC2 over the wraps) needs none
+    EXPECT_TRUE(first_level_ack_problems(g, no_entries, on, [](uint32_t vc) { return vc == 0; }).empty());
+}
+
+TEST(FabricGraphValidation, BubbleChecksNeedFirstLevelAcks) {
+    // no wraps, so no rings: only the bubble check asks for first-level ACKs here
+    auto [ports, g, rules] = lower(metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto"), k2D);
+    ASSERT_TRUE(g.rings.empty());
+    const std::vector<bool> every_sender_enters(g.channels.size(), true);
+    const auto vc0 = [](RouterIndex, uint32_t vc) { return vc == 0; };
+    mark_first_level_acks(g, vc0);
+    EXPECT_TRUE(first_level_ack_problems(g, every_sender_enters, vc0, [](uint32_t vc) { return vc == 0; }).empty());
+    mark_first_level_acks(g, [](RouterIndex, uint32_t) { return false; });
+    const auto problems = first_level_ack_problems(g, every_sender_enters, vc0, [](uint32_t vc) { return vc == 0; });
+    ASSERT_FALSE(problems.empty());
+    EXPECT_NE(problems[0].find("bubble check is on without first-level ACKs"), std::string::npos) << problems[0];
+}
+
+TEST(FabricGraphValidation, BubbleFlowControlNeedsRingEntries) {
+    auto [ports, g, rules] = lower(metal_mgd("single_bh_galaxy_torus_xy_graph_descriptor.textproto"), k2D);
+    const auto on_vc0 = [](uint32_t vc) { return vc == 0; };
+    // no sender marked as a ring entry: turns and workers into the rings are flagged
+    EXPECT_FALSE(bubble_flow_control_problems(g, std::vector<bool>(g.channels.size(), false), on_vc0).empty());
+    const std::vector<bool> every_sender_enters(g.channels.size(), true);
+    EXPECT_TRUE(bubble_flow_control_problems(g, every_sender_enters, on_vc0).empty());
+    // a channel feeding a lower VC is flagged
+    const auto& e = *std::find_if(g.edges.begin(), g.edges.end(), [&](const LogicalEdge& x) {
+        return g.channels[x.from].kind == ChannelKind::Sender;
+    });
+    g.channels[e.from].vc = 1;
+    const auto down = bubble_flow_control_problems(g, every_sender_enters, on_vc0);
+    ASSERT_EQ(down.size(), 1u);
+    EXPECT_NE(down[0].find("a lower VC"), std::string::npos) << down[0];
+}
+
+TEST(FabricGraphValidation, ChannelBuffersDontOverlap) {
+    const auto [ports, g, rules] = lower(metal_mgd("single_bh_galaxy_torus_xy_graph_descriptor.textproto"), k2D);
+    constexpr size_t stride = 4096;  // each channel's buffer starts here after the last; one slot per channel
+    const auto pg = lower_to_physical(lower_to_channels(g, Topology::Torus), [](const auto& sender_counts) {
+        RouterChannelLayout layout;
+        size_t next = 0;
+        for (size_t vc = 0; vc < sender_counts.size(); ++vc) {
+            for (size_t i = 0; i < sender_counts[vc]; ++i, next += stride) {
+                layout.senders[vc].push_back({.base_address = next, .num_slots = 1});
+            }
+            layout.receivers[vc].push_back({.base_address = next, .num_slots = 1});
+            next += stride;
+        }
+        return layout;
+    });
+    EXPECT_TRUE(buffer_overlaps(pg, stride).empty());
+    EXPECT_FALSE(buffer_overlaps(pg, stride + 1).empty());  // each slot spills into the next buffer
+}
+
 TEST(FabricGraphValidation, ChannelLimits) {
     const auto [ports, g, rules] = lower(metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto"), k2D);
     // Interior router: worker + 3 producers = 4 VC0 senders (stock 2D shape).
@@ -714,7 +812,11 @@ const RingQueries kNoRingQueries = [](const FabricNodeId&) { return ProtectedRin
 TEST(FabricGraphRouterInputs, TorusRingEntries) {
     const WiringOptions torus{.topology = Topology::Torus};
     auto cg = lower_to_channels(
-        lower(metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/bh_galaxy_2x16_torus_xy_mesh_graph_descriptor.textproto"), torus).graph,
+        lower(
+            metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/"
+                       "bh_galaxy_2x16_torus_xy_mesh_graph_descriptor.textproto"),
+            torus)
+            .graph,
         Topology::Torus);
     legacy_stock_sender_counts(cg, torus);
     mark_ring_entries(cg, torus, kNoRingQueries);
@@ -737,6 +839,37 @@ TEST(FabricGraphRouterInputs, MeshHasNoRingEntries) {
     EXPECT_NE(legacy_slot(cg, "m0.c0.S.p0", 0, 2), nullptr);
     EXPECT_NE(legacy_slot(cg, "m0.c0.S.p0", 0, 3), nullptr);
     EXPECT_EQ(legacy_slot(cg, "m0.c0.S.p0", 0, 0), nullptr);
+}
+
+TEST(FabricGraphValidation, MultiMeshTorusVc1RingsNeedBubbleFlowControl) {
+    // #68432: inter-mesh traffic lands on VC1 and rides the destination mesh's wraps on VC1.
+    const WiringOptions options{.topology = Topology::Torus, .vc_config = IntermeshVCConfig::full_mesh()};
+    const auto [ports, g, rules] = lower(
+        metal_path("tests/tt_metal/tt_fabric/custom_mesh_descriptors/"
+                   "single_galaxy_per_mesh_torus_yx_mesh_graph_descriptor.textproto"),
+        options);
+    // VC1 closes a ring: every member forwards VC1 straight on from the member before it
+    size_t vc1_rings = 0;
+    for (const auto& ring : g.rings) {
+        if (ring.vc != 1) {
+            continue;
+        }
+        ++vc1_rings;
+        for (RouterIndex member : ring.members) {
+            const auto facing = *g.routers[member].port.direction;
+            const auto straight = std::ranges::any_of(g.channels_of(member, ChannelKind::Sender), [&](ChannelIndex c) {
+                const auto& ch = g.channels[c];
+                return ch.vc == 1 && ch.from && **ch.from == get_opposite_direction(facing);
+            });
+            EXPECT_TRUE(straight) << ring.id << " member " << g.routers[member].id;
+        }
+    }
+    EXPECT_GT(vc1_rings, 0u);
+    // and the turns and landings entering those rings are guarded
+    auto cg = lower_to_channels(g, Topology::Torus);
+    mark_ring_entries(cg, options, kNoRingQueries);
+    const auto problems = bubble_flow_control_problems(cg.logical, cg.enters_ring, [](uint32_t vc) { return vc == 1; });
+    EXPECT_TRUE(problems.empty()) << problems.size() << " problems, first: " << (problems.empty() ? "" : problems[0]);
 }
 
 // fake live eth channels: direction d, plane p on chip c is channel 4 * d + p
@@ -910,7 +1043,10 @@ Lowered lower_with_perimeter(const std::vector<UnusedLink>& links) {
     ports.insert(ports.end(), open.begin(), open.end());
     auto vc_config = vc2_only();
     vc_config.vc2_forwards = true;
-    const WiringOptions options{.topology = Topology::Mesh, .vc_config = vc_config};
+    const WiringOptions options{
+        .topology = Topology::Mesh,
+        .vc_config = vc_config,
+        .vc2_directions = vc2_directions(ports, make_inter_domain_mesh(mesh_graph))};
     std::shared_ptr<WiringRules> rules = stock_wiring_rules(ports, options);
     auto graph = lower_to_logical(ports, *rules);
     validate(graph, *rules, ValidationLimits{});
@@ -985,8 +1121,13 @@ TEST(FabricGraphInterDomain, EmptyPerimeterIsANoOp) {
     auto vc_config = vc2_only();
     vc_config.vc2_forwards = true;
     const auto with = lower_with_perimeter({});
-    const auto without =
-        lower_mesh_graph(mesh_graph, WiringOptions{.topology = Topology::Mesh, .vc_config = vc_config});
+    const auto without = lower_mesh_graph(
+        mesh_graph,
+        WiringOptions{
+            .topology = Topology::Mesh,
+            .vc_config = vc_config,
+            .vc2_directions =
+                vc2_directions(ports_from_mesh_graph(mesh_graph, {}), make_inter_domain_mesh(mesh_graph))});
     ASSERT_EQ(with.graph.routers.size(), without.graph.routers.size());
     EXPECT_EQ(with.graph.channels.size(), without.graph.channels.size());
     EXPECT_EQ(with.graph.edges.size(), without.graph.edges.size());
@@ -996,7 +1137,7 @@ TEST(FabricGraphInterDomain, ChannelIndexing) {
     const auto cg = lower_to_channels(lower_with_perimeter(kQuietBoxSplit).graph, Topology::Mesh);
     EXPECT_EQ(index_of(cg, "m0.c0.N.p0", 0, "worker"), 0u);
     EXPECT_NE(index_of(cg, "m0.c0.N.p0", 0, "E"), 0u);
-    EXPECT_EQ(index_of(cg, "m0.c0.E.p0", 2, "N"), 2u);
+    EXPECT_EQ(index_of(cg, "m0.c0.E.p0", 2, "N"), 1u);
     const auto& g = cg.logical;
     for (RouterIndex r = 0; r < g.routers.size(); ++r) {
         const bool perimeter = g.routers[r].port.capability == EdgeCapability::INTERDOMAIN;
