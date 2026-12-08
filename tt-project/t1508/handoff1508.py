@@ -4,6 +4,7 @@
   python3 tt-project/t1508/handoff1508.py vb          print the VBench block (means, differences to dense and S)
   python3 tt-project/t1508/handoff1508.py proposal    append the VBENCH section to PROPOSAL.txt (once)
   python3 tt-project/t1508/handoff1508.py result      write $TTP_RUN_DIR/result.json (status done)
+  python3 tt-project/t1508/handoff1508.py result waiting   the same with status waiting on the scoring list
 
 A clip is 'not worse than dense' on a dimension when its three-seed mean is not more than TOL below the mean of the
 49-forward dense clip (TOL = 0.005, about twice the dense clip's own seed-to-seed spread of 0.0013-0.0033).
@@ -146,7 +147,7 @@ Also:
 - Jobs: blx04 broker jobs 109, 112, 115 and 122 (4 of 4, about 40 box-minutes, each at most 600 s). Jobs 112, 115 and 122 were submitted inside the coordinator's hold of 08:50-09:25 EST, because that update reached the run late."""
 
 
-def result():
+def result(waiting=False):
     run = os.environ["TTP_RUN_DIR"]
     msg = MESSAGE.replace("@TABLE@", TABLE).replace("@VB@", vb_sentence())
     lines, missing, worse = vb_block()
@@ -210,6 +211,20 @@ def result():
             "Obligations o408 and o423: receipts posted with the proposal's path."
         ),
     }
+    if waiting:
+        d["status"] = "waiting"
+        d["waiting_for"] = ("the VBench list of the five arms (19 rows, Beanfield host yyz2-d26u02 through fasth3-score --bean, detached as "
+                            "score1508 at 10:14 EST 12-08; its logs come back when the list ends, about 10:50 EST). Everything else is done: "
+                            "the summary and the message already hold the whole answer.")
+        d["retry_when"] = "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5655/score1508.rc"
+        d["retry_after_s"] = 900
+        d["wake_tier"] = "light"
+        d["on_pass_cmd"] = "/home/smarton/fasth3/tt-metal/tt-project/t1508/vbdone1508.sh"
+        d["next_step"] = ("Light wake, no judging needed: run `python3 tt-project/t1508/handoff1508.py result` in the project root (it reads the "
+                          "VBench logs and writes this run's result.json with status done; vbdone1508.sh has already appended the VBENCH section "
+                          "to round2/PROPOSAL.txt, else run `python3 tt-project/t1508/handoff1508.py proposal` once first). Then "
+                          "`tt-project/harness/bin/tp-commit --check` and one `ttp note` with the script's printed line. If the probe woke as "
+                          "broken (the list failed), run the same two commands: the script names the rows not scored as owed.")
     path = os.path.join(run, "result.json")
     tmp = path + ".tmp"
     json.dump(d, open(tmp, "w"), indent=1)
@@ -240,6 +255,6 @@ if __name__ == "__main__":
     elif what == "proposal":
         proposal()
     elif what == "result":
-        result()
+        result(waiting=len(sys.argv) > 2 and sys.argv[2] == "waiting")
     else:
         sys.exit("usage: handoff1508.py vb | proposal | result")

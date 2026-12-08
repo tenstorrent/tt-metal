@@ -153,3 +153,11 @@ Run 5655 (12-08, from 10:00 EST): read and judged; steps 1-6 of the earlier "Nex
 - Scoring list (score1508, Beanfield route, 19 rows) started 10:14 EST; no VB line yet at 10:24 EST.
 - Exact next step: when round2/vb/*.log hold VB lines, `handoff1508.py proposal`, then `handoff1508.py result`;
   post `ttp obligation receipt o408` and `o423` with PROPOSAL.txt's path; `tp-commit --check`.
+
+### Run 5655, 10:37 EST 12-08: handed off waiting (light) on the scoring list only
+- The whole answer is in run 5655's result.json (summary and message); receipts on o408 and o423 posted 10:35 EST.
+- Wait: `ttp detach --check tt-project/state/runs/5655/score1508.rc` (logs of the list come back only when it ends,
+  about 10:50 EST). on_pass_cmd: vbdone1508.sh (appends the VBENCH section to round2/PROPOSAL.txt once; its log is
+  round2/vb/vbdone1508.log). post1508.sh is the measures script of run 5597, untouched.
+- Exact next step of the wake: `python3 tt-project/t1508/handoff1508.py result` (status done, VBench rows read from
+  round2/vb/), `tp-commit --check`, one `ttp note`. Nothing else is left; no further round is named.
