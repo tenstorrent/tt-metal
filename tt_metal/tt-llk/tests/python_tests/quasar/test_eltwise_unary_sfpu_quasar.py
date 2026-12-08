@@ -203,6 +203,7 @@ ERFC_SPECIAL_VALUES = (
     2.0,
     2.5,
     3.0,
+    3.5,
     4.0,
     4.96875,
     -4.96875,
@@ -218,12 +219,14 @@ ERFC_SPECIAL_VALUES = (
     -math.inf,
 )
 
-# Relative bound on the planted erfc inputs in (1.4, 5]: the exp tail's relative error reaches 0.16
-# at x = 5, which the absolute bound cannot see once erfc(x) < 0.05.
-ERFC_TAIL_RTOL = 0.17
 # The kernel's ERFC_SPLIT and ERFC_CLAMP: the exp tail covers |x| in (1.4, 5].
 ERFC_SPLIT = 1.4
 ERFC_CLAMP = 5.0
+# Relative bounds on erfc in the exp tail, where erfc(x) < 0.05 hides the error from the absolute bound;
+# measured max on ttsim: 0.031 for x <= 4, 0.158 at x = 5.
+ERFC_TAIL_NEAR_END = 4.0
+ERFC_TAIL_RTOL_NEAR = 0.04
+ERFC_TAIL_RTOL = 0.17
 
 ERF_ERFC_SPECIAL_VALUES = {
     MathOperation.Erf: ERF_SPECIAL_VALUES,
@@ -2368,9 +2371,15 @@ def run_eltwise_unary_sfpu_quasar(
             bad.any()
         ), f"{mathop.name} special inputs {[values[i] for i in torch.nonzero(bad).flatten().tolist()]}: got {got[bad].tolist()}, want {want[bad].tolist()}"
         if mathop == MathOperation.Erfc:
-            x = torch.tensor(values, dtype=torch.float64)
+            # Every element, planted and random, so the bound sees the fit between the planted points.
+            x = src_A.flatten().to(torch.float64)
+            got = res_tensor.flatten().to(torch.float64)
+            want = golden_tensor.flatten().to(torch.float64)
             tail = (x > ERFC_SPLIT) & (x <= ERFC_CLAMP)
-            off = (got - want).abs() > ERFC_TAIL_RTOL * want.abs()
+            rtol = torch.where(
+                x <= ERFC_TAIL_NEAR_END, ERFC_TAIL_RTOL_NEAR, ERFC_TAIL_RTOL
+            )
+            off = (got - want).abs() > rtol * want.abs()
             bad = tail & off
             assert not bool(
                 bad.any()
