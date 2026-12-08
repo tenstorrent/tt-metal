@@ -157,3 +157,45 @@ render" -- bash tt-project/t1542/bean/go1542.sh`; then the hand-off `waiting` on
   --out /home/smarton/fasth3/data/t1542 --sheet 0,47,120,200,242` (off rows at 0, 1, 2, 4, 8, 24, 120; PSNR at 47 and 120; the
   framing of frames 64-144), the layout check at the real N from the fetched `layout.pt`, the conclusion, the reply to sulphur
   (`ttp note --reply ab375718822603d0`), the box folder removed and the ledger entry closed, `ttp obligation receipt o569`.
+
+## State (2026-12-08 18:30 EST, run 5867): off yyz2-d26u02 is ordered, the chain waits on the two hosts left
+
+Order (update of 18:13 EST, user message id 4245): the owner of ten Beanfield boxes asked for all workloads to
+stop; nothing of ours starts again on yyz2-b20u08, yyz2-c28u02, yyz2-c31u08, yyz2-d27u08, yyz2-c21u02,
+yyz2-d30u20, yyz2-b20u20, yyz2-d35u08, yyz2-d26u02, yyz2-c28u08. Hosts left: yyz2-d30u08 and yyz2-c31u02.
+
+Done in run 5867:
+- Local chain stopped 18:19 EST (`ttp detach --stop bean1542`, ended 137; no go1542 process on blx04).
+- The box holds no result (ref-lxr-fl-s44 there had only node, pid, run.log; the job was in its text stage):
+  nothing was copied, the whole folder /mnt/raid/smarton/fasth3-t1542 (137 GB) may be removed.
+- `bean/go1542.sh`: CAND is the two hosts left; a GONE list refuses the ten boxes in `free()` and at the host
+  marker. Old markers moved to /home/smarton/fasth3/data/t1542/started.d26u02-stopped, old state files to
+  old.d26u02/. Chain relaunched 18:23 EST from run 5867 (`ttp detach bean1542 --resumable --idle-ok ...`,
+  rc file tt-project/state/runs/5867/bean1542.rc). At 18:23 EST neither host is free: yyz2-d30u08 (Quad's row
+  #15165 parity), yyz2-c31u02 (Quad's row #15372 run.sh; tray 4 PCIe fault DIIM-916). The chain looks every
+  150 s, starts after two free looks, host deadline 18 h.
+- Notes: Quad and tt-buddy got the correction of the 18:09 EST note; sulphur got the request below.
+
+OPEN (not done): the job on yyz2-d26u02 was NOT ended by me. At 18:19:04 EST its processes still ran as user
+smarton: 625502 (pgid 625502, the `bash -c env CPUS=16-31 ... job1542.sh` shell), 625503 (job1542.sh),
+660894 (pgid 660894, guard1542.sh 625503), 660896 (nice 19, `ref1542.py --stage text`). Sulphur recorded a
+known outage on the box at 18:19 EST ("withdrawn for a MachGen customer"), and since then the hook refuses
+every ssh, scp and rsync to it (my tries at 18:20, 18:22 and 18:25 EST; task 1548 is refused the same way).
+Filed: a missing-entry note, a high notify to the coordinator (18:23 EST), a request to sulphur
+(3cd3b929e661af75). I did not go around the guard. The note `t1542: off yyz2-d26u02` is NOT written.
+The job does not end by itself: only on a stop file ($T/stop), which its guard writes when a process that is
+not FastH3's holds a chip for 3 looks.
+
+Next step, when the guard lets me in (wake1542.sh passes, or an update says so):
+1. One ssh: `ps -o pid,pgid,etimes,args -p 625502,625503,660894,660896` and `ps -eo pid,pgid,user,args | grep -F
+   fasth3-t1542`; end only pids whose command line is the job's, by literal pid (`kill -TERM ...`, after 10 s
+   `kill -KILL <pid>` each that is left); list again.
+2. `touch /home/smarton/fasth3/data/t1542/off-d26u02`; `ttp note "t1542: off yyz2-d26u02"` (nothing copied,
+   folder may go; the clean-up task #1548 removes it and closes machine change 8278, or I close it if I
+   remove the folder myself).
+If someone else ended it (coordinator, sulphur, the owner): write the same marker and note, citing their record.
+
+Wait: `retry_when` is `bash tt-project/t1542/wake1542.sh` (the chain ended, or the outage guard is gone while
+off-d26u02 is missing). After `started/fetched`: the read as in the 18:20 EST section above (rows, sheet, PSNR,
+framing, layout check at the real N, conclusion, reply to sulphur ab375718822603d0, box folder removed, ledger
+closed, o569 receipt).
