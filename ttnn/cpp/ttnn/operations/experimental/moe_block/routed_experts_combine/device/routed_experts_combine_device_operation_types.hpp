@@ -15,7 +15,6 @@
 #include "combine_host.hpp"
 #include "combine_program.hpp"
 #include "ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_device_operation_types.hpp"
-#include "ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::operations::experimental::moe_block::routed_experts_combine {
@@ -36,18 +35,20 @@ struct CombineConfig {
     bool operator==(const CombineConfig&) const = default;
 };
 
+class ExpertBackend;
+
 struct RoutedExpertsCombineParams {
     CombineConfig combine;
-    uint32_t S = 0;                                          // home tokens a chip
-    uint32_t W = 0;                                          // the routed width Hr
-    flat_routed_expert::FlatRoutedExpertConfig flat_config;  // with the combine overlap (with_combine_overlap)
-    std::vector<tt::tt_metal::CoreCoord> free_cores;         // the cores the flat plan leaves free
-    FlatHandoff flat;                                        // its y writers
+    uint32_t S = 0;                                   // home tokens a chip
+    uint32_t W = 0;                                   // the routed width Hr
+    std::vector<tt::tt_metal::CoreCoord> free_cores;  // the cores the expert backend leaves free
+    ExpertHandoff experts;                            // its y writers
     // Structural key of the resources (config, dims, mesh, fabric): hashed instead of the config.
     uint64_t plan_key = 0;
-    // The plans: functions of the fields above, the mesh and the resources (not hashed).
+    // The plans: functions of the fields above, the mesh and the resources (not hashed; the backend hashes its share,
+    // expert_backend.hpp ExpertBackend::hash).
     std::shared_ptr<const CombinePlan> plan;
-    std::shared_ptr<const flat_routed_expert::FlatRoutedExpertPlan> flat_plan;
+    std::shared_ptr<const ExpertBackend> backend;  // the program's expert backend (with_combine)
 
     static constexpr auto attribute_names = std::forward_as_tuple("S", "W", "plan_key");
     auto attribute_values() const { return std::forward_as_tuple(S, W, plan_key); }
@@ -60,8 +61,9 @@ struct RoutedExpertsCombineInputs {
     Tensor bar;                 // the start barrier / zero gate words (persistent, every worker core)
     Tensor hcache;              // the senders' routed header cache (persistent DRAM)
     std::optional<Tensor> lut;  // per-chip accumulator roles: the senders' accumulator LUT (persistent DRAM)
-    // the flat routed expert's: x = the dispatched rows, arena = the call's arena (every worker core: the flat
-    // expert's buffers on its cores, the combine's on its own, the y writers' words), output = its (unwritten) y
+    // the flat routed expert backend's (flat_expert_backend.hpp): x = the dispatched rows, arena = the call's arena
+    // (every worker core: the backend's buffers on its cores, the combine's on its own, the y writers' words), output =
+    // its (unwritten) y
     flat_routed_expert::FlatRoutedExpertInputs flat;
 };
 

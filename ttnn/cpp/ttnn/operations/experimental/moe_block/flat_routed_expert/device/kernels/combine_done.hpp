@@ -10,10 +10,10 @@
 // A writer reports the longest finished prefix of steps: it counts the blocks it still owes per local expert; the
 // caller guarantees the rows have landed (`barrier`: or this waits for its writes).
 //
-// This core's args (moe_block_args: its per-core block) from flat_options::combine_report_arg: collector noc x,
-// collector noc y, the collector's count array address, (unused). Per core, not common args: the collector and its
-// counts' address may differ by chip, and one program for the mesh needs identical common args (the count address is
-// a fixup: the arena's address added on the device).
+// This core's args (moe_block_args: its per-core block) from flat_options::combine_report_arg: the report block of
+// expert_handoff.hpp (collector noc x, collector noc y, the collector's count array address, unused). Per core, not
+// common args: the collector and its counts' address may differ by chip, and one program for the mesh needs identical
+// common args (the count address is a fixup: the arena's address added on the device).
 #pragma once
 
 #include <cstdint>
@@ -22,6 +22,7 @@
 #include "expert_schedule.hpp"
 #include "flat_options.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/routed_experts_combine/device/kernels/dataflow/expert_handoff.hpp"
 
 // The progress reports of a writer running with the combine; CombineProgress<false> (not running with it) does
 // nothing.
@@ -53,9 +54,9 @@ struct CombineProgress {
             noc_async_write_barrier();  // the rows have landed
         }
         constexpr uint32_t args = flat_options::combine_report_arg;
-        const uint32_t collector_x = moe_block_args::arg(args);
-        const uint32_t collector_y = moe_block_args::arg(args + 1);
-        const uint32_t counts = moe_block_args::arg(args + 2);
+        const uint32_t collector_x = moe_block_args::arg(args + combine_handoff::kReportCollectorX);
+        const uint32_t collector_y = moe_block_args::arg(args + combine_handoff::kReportCollectorY);
+        const uint32_t counts = moe_block_args::arg(args + combine_handoff::kReportCounts);
         while (next_step < steps && step_done(next_step)) {
             noc_semaphore_inc(get_noc_addr(collector_x, collector_y, counts + 4 * next_step), 1);
             ++next_step;

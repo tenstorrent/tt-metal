@@ -7,7 +7,7 @@ op that runs both at the same time.
 
 After the dispatch, every chip holds the token rows routed to its experts. This op:
 
-1. runs those experts (the flat routed expert, `flat_routed_expert/`), and
+1. runs those experts (an expert backend: today the flat routed expert, `flat_routed_expert/`), and
 2. sends every expert output row back to its token's home chip and adds it into that token's result there, weighted
    by the row's gate weight.
 
@@ -51,6 +51,15 @@ fp32 sums of multiples of q this replaced were exact only below 2^24 q). Past th
 +-(2^31 - 128) q (inf / NaN too), so an overflowing token reads out as about +-2^31 q, never a wrapped value. The output is the count cast to fp32, times q, rounded to bf16.
 
 With `combine_snap` 0 the sums are fp32 (FP32 L1 accumulation), order-dependent in the last bits.
+
+## Expert backends
+
+The experts' half of the program sits behind `ExpertBackend` (`device/expert_backend.hpp`): the backend's plan (its
+cores, static CBs and arena), `add_program` (its kernels on its own cores), its free L1 and arena layout (where the
+combine may land rows), and the hand-off args of its y writers. The writers keep one contract, written down in
+`device/kernels/dataflow/expert_handoff.hpp`: rows numbered in writer order, slot grants, landed counters, a 32 B
+trailer a row, `counts[e]` on the collector, and the zero gate. Today's backend is the flat routed expert
+(`device/flat_expert_backend.hpp`); at most 32 y writers (`combine_formats::kMaxWriters`) and 32 destinations.
 
 ## Tensix core types (per chip)
 

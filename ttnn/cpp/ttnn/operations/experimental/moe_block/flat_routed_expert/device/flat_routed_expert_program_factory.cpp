@@ -869,9 +869,8 @@ void set_flat_combine_report(
         report.l1_args.size(),
         kFlatYL1Args);
     TT_FATAL(cfg.y_l1 || report.l1_args.empty(), "flat_routed_expert: L1 hand-off args without y_l1");
-    // (L1 hand-off arg 4: the writers taking turns on the row trailers - every y writer; y_row_major.hpp
-    // kArgTrailerWriters)
-    constexpr uint32_t kTrailerWritersArg = 4;
+    // (the L1 hand-off's trailer writer count: every y writer)
+    constexpr uint32_t kTrailerWritersArg = combine_handoff::kArgTrailerWriters;
     TT_FATAL(
         report.l1_args.empty() || report.l1_args.size() > kTrailerWritersArg,
         "flat_routed_expert: {} L1 hand-off args, no trailer writer count",
@@ -895,9 +894,9 @@ void set_flat_combine_report(
             a.size(),
             handles.y_report_arg);
         const uint32_t r = handles.y_report_arg;
-        a[r + 0] = static_cast<uint32_t>(report.collector.x);
-        a[r + 1] = static_cast<uint32_t>(report.collector.y);
-        a[r + 2] = report.counts_addr;
+        a[r + combine_handoff::kReportCollectorX] = static_cast<uint32_t>(report.collector.x);
+        a[r + combine_handoff::kReportCollectorY] = static_cast<uint32_t>(report.collector.y);
+        a[r + combine_handoff::kReportCounts] = report.counts_addr;
         a[r + 3] = 0;  // (unused)
         for (uint32_t j = 0; j < report.l1_args.size(); ++j) {
             a[r + kFlatReportArgs + j] = report.l1_args[j];

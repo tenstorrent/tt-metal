@@ -39,15 +39,22 @@ CombineBuffers buffers_of(const RoutedExpertsCombineInputs& t, const ttnn::Tenso
     return b;
 }
 
-// The address sources of the kernels' args in DRAM: the flat expert's FlatAddr buffers, then the combine's CombineBufs.
-constexpr uint32_t kFlatSources = static_cast<uint32_t>(flat_routed_expert::FlatAddr::Count);
-constexpr uint32_t kSources = kFlatSources + static_cast<uint32_t>(CombineBuf::Count);
-std::array<uint32_t, kSources> arg_sources(const RoutedExpertsCombineInputs& t, const CombineBuffers& b) {
-    std::array<uint32_t, kSources> s{};
-    const auto fa = flat_routed_expert::flat_source_addresses(t.flat);
-    std::copy(fa.begin(), fa.end(), s.begin());
+// The address sources of the kernels' args in DRAM: the expert backend's (ExpertBackend::source_addresses), then the
+// combine's CombineBufs (from backend_sources(p) on).
+uint32_t backend_sources(const RoutedExpertsCombineParams& p) { return p.backend->num_sources(); }
+uint32_t combine_source(const RoutedExpertsCombineParams& p, CombineBuf b) {
+    return backend_sources(p) + static_cast<uint32_t>(b);
+}
+std::vector<uint32_t> arg_sources(
+    const RoutedExpertsCombineParams& p, const RoutedExpertsCombineInputs& t, const CombineBuffers& b) {
+    std::vector<uint32_t> s = p.backend->source_addresses(t);
+    TT_FATAL(
+        s.size() == backend_sources(p),
+        "routed_experts_combine: the expert backend gave {} sources, {} declared",
+        s.size(),
+        backend_sources(p));
     for (size_t i = 0; i < static_cast<size_t>(CombineBuf::Count); ++i) {
-        s[kFlatSources + i] = b.buf[i] != nullptr ? static_cast<uint32_t>(b.buf[i]->address()) : 0u;
+        s.push_back(b.buf[i] != nullptr ? static_cast<uint32_t>(b.buf[i]->address()) : 0u);
     }
     return s;
 }
@@ -57,16 +64,16 @@ uint32_t args_base(const RoutedExpertsCombineParams& p, const CombineBuffers& b)
     return static_cast<uint32_t>(b[CombineBuf::Arena]->address()) + args_offset(p.plan->arena_bytes);
 }
 
-// One chip's program as built: the flat expert's and the combine's address args and report.
+// One chip's program as built: the expert backend's and the combine's address args and report.
 struct ChipBuild {
     CombineHandles combine;
-    flat_routed_expert::FlatProgramHandles flat;
+    BackendProgramHandles experts;
 };
 
 // Moves every data-movement kernel's per-core args of the chips' programs into per-chip DRAM tables (common/
-// args_table.hpp runtime_args_to_dram): each address arg the flat expert or the combine recorded becomes a fixup (its
-// source's address added on the device). The compute kernels keep their one or two per-core args (the same on every
-// chip); their address args, if any, stay in the builds' patches.
+// args_table.hpp runtime_args_to_dram): each address arg the expert backend or the combine recorded becomes a fixup
+// (its source's address added on the device). The compute kernels keep their one or two per-core args (the same on
+// every chip); their address args, if any, stay in the builds' patches.
 struct ArgsToDram {
     ArgsTable table;
     std::vector<ArgsTableKernel> kernels;
@@ -79,13 +86,13 @@ ArgsToDram args_to_dram(
     const RoutedExpertsCombineInputs& t,
     const CombineBuffers& bufs) {
     ZoneScopedN("routed_experts_combine: args to DRAM");
-    const auto sources = arg_sources(t, bufs);
+    const auto sources = arg_sources(p, t, bufs);
     const size_t N = chips.programs.size();
-    // (the flat expert's descriptors hold its address args' offsets only: the converter takes every address arg whole,
-    // so add the addresses now)
+    // (the expert backend's descriptors hold its address args' offsets only: the converter takes every address arg
+    // whole, so add the addresses now)
     for (size_t c = 0; c < N; ++c) {
         auto& kernels = chips.programs[c].descriptor.kernels;
-        for (const auto& pa : builds[c].flat.patches) {
+        for (const auto& pa : builds[c].experts.patches) {
             TT_FATAL(
                 pa.kernel < kernels.size(),
                 "routed_experts_combine: patch for kernel {} of {}",
@@ -93,7 +100,7 @@ ArgsToDram args_to_dram(
                 kernels.size());
             for (auto& [core, a] : kernels[pa.kernel].runtime_args) {
                 if (core == pa.core) {
-                    a.at(pa.index) += sources[static_cast<size_t>(pa.src)];
+                    a.at(pa.index) += sources.at(pa.source);
                 }
             }
         }
@@ -113,32 +120,31 @@ ArgsToDram args_to_dram(
         kk.fixups.resize(N);
         kk.kept.resize(N);
         for (size_t c = 0; c < N; ++c) {
-            for (const auto& pa : builds[c].flat.patches) {
+            for (const auto& pa : builds[c].experts.patches) {
                 if (pa.kernel == i) {
-                    kk.fixups[c][{pa.core.x, pa.core.y}].push_back({pa.index, static_cast<uint32_t>(pa.src)});
+                    kk.fixups[c][{pa.core.x, pa.core.y}].push_back({pa.index, pa.source});
                 }
             }
             for (const auto& pa : builds[c].combine.patches) {
                 if (pa.kernel == i) {
-                    kk.fixups[c][{pa.core.x, pa.core.y}].push_back(
-                        {pa.index, kFlatSources + static_cast<uint32_t>(pa.buf)});
+                    kk.fixups[c][{pa.core.x, pa.core.y}].push_back({pa.index, combine_source(p, pa.buf)});
                 }
             }
             // the y writers' report blocks (per-core args - their destinations differ by chip): the counts address
             // and the L1 hand-off's buffer addresses (set_report wrote them whole)
-            const auto& fl = builds[c].flat;
-            for (const auto& [k, core] : fl.y_writers) {
+            const auto& ex = builds[c].experts;
+            for (const auto& [k, core] : ex.y_writers) {
                 if (k != i) {
                     continue;
                 }
                 auto& fixups = kk.fixups[c][{core.x, core.y}];
-                fixups.push_back({fl.y_report_arg + 2, kFlatSources + static_cast<uint32_t>(CombineBuf::Arena)});
+                fixups.push_back({ex.y_report_arg + kReportCountsArg, combine_source(p, CombineBuf::Arena)});
                 const auto& la = builds[c].combine.l1_args;
                 for (size_t j = 0; j < la.size(); ++j) {
                     if (la[j].buf) {
                         fixups.push_back(
-                            {fl.y_report_arg + flat_routed_expert::kFlatReportArgs + static_cast<uint32_t>(j),
-                             kFlatSources + static_cast<uint32_t>(*la[j].buf)});
+                            {ex.y_report_arg + kReportL1FirstArg + static_cast<uint32_t>(j),
+                             combine_source(p, *la[j].buf)});
                     }
                 }
             }
@@ -167,7 +173,7 @@ ArgsToDram args_to_dram(
         return std::any_of(ak.begin(), ak.end(), [&](const ArgsTableKernel& x) { return x.kernel == k; });
     };
     for (auto& build : builds) {
-        std::erase_if(build.flat.patches, [&](const auto& pa) { return converted(pa.kernel); });
+        std::erase_if(build.experts.patches, [&](const auto& pa) { return converted(pa.kernel); });
         std::erase_if(build.combine.patches, [&](const auto& pa) { return converted(pa.kernel); });
     }
     return out;
@@ -179,11 +185,10 @@ void set_report(
     const ChipBuild& build,
     const RoutedExpertsCombineParams& p,
     const CombineBuffers& b) {
-    flat_routed_expert::set_flat_combine_report(
+    p.backend->set_report(
         program,
-        build.flat,
-        p.flat_config,
-        flat_routed_expert::FlatCombineReport{
+        build.experts,
+        HandoffReport{
             .collector = build.combine.collector,
             .counts_addr = static_cast<uint32_t>(b[CombineBuf::Arena]->address()) + build.combine.counts_offset,
             .l1_args = resolve_l1_args(build.combine, b)});
@@ -204,17 +209,17 @@ ProgramAddresses program_addresses(
             converted.table,
             converted.kernels,
             chip,
-            kFlatSources + static_cast<uint32_t>(CombineBuf::Arena),
+            combine_source(p, CombineBuf::Arena),
             args_offset(p.plan->arena_bytes)),
         .args = {},
         .arena_cbs = arena_backed_cbs(desc, arena)};
-    for (const auto& pa : build.flat.patches) {
+    for (const auto& pa : build.experts.patches) {
         out.args.push_back(ProgramAddresses::AddressArg{
             .kernel = pa.kernel,
             .common = false,
             .core = pa.core,
             .index = pa.index,
-            .source = static_cast<uint32_t>(pa.src),
+            .source = pa.source,
             .offset = pa.offset});
     }
     for (const auto& pa : build.combine.patches) {
@@ -223,7 +228,7 @@ ProgramAddresses program_addresses(
             .common = false,
             .core = pa.core,
             .index = pa.index,
-            .source = kFlatSources + static_cast<uint32_t>(pa.buf),
+            .source = combine_source(p, pa.buf),
             .offset = pa.offset});
     }
     return out;
@@ -238,7 +243,7 @@ RoutedExpertsCombineFactory::cached_mesh_workload_t RoutedExpertsCombineFactory:
     ttnn::Tensor& output) {
     ZoneScopedN("routed_experts_combine: create (miss)");
     using namespace routed_experts_combine_factory_detail;
-    TT_FATAL(p.plan && p.flat_plan, "routed_experts_combine: no plans (call through the host entry point)");
+    TT_FATAL(p.plan && p.backend, "routed_experts_combine: no plans (call through the host entry point)");
     auto& mesh_device = *t.out.device();
     const auto bufs = buffers_of(t, output);
     tt::tt_metal::distributed::MeshWorkload workload;
@@ -250,22 +255,15 @@ RoutedExpertsCombineFactory::cached_mesh_workload_t RoutedExpertsCombineFactory:
         for (const auto& coord : range) {
             tt::tt_metal::ProgramDescriptor program;
             ChipBuild build;
-            // the flat routed expert on its cores (the same fragment on every chip), then the combine on the rest
-            build.flat = flat_routed_expert::add_flat_routed_expert_program(
-                program,
-                mesh_device,
-                p.flat_config,
-                *flat_routed_expert::flat_routed_expert_plan(mesh_device, p.flat_config),
-                t.flat,
-                p.flat_config.y_l1 ? ttsl::optional_reference<const tt::tt_metal::MeshTensor>(t.table.mesh_tensor())
-                                   : std::nullopt);
+            // the expert backend on its cores (the same fragment on every chip), then the combine on the rest
+            build.experts = p.backend->add_program(program, mesh_device, t);
             TT_FATAL(
-                build.flat.y_writers.size() == p.flat.writers.size(),
+                build.experts.y_writers.size() == p.experts.writers.size(),
                 "routed_experts_combine: {} y writers in the program, {} planned",
-                build.flat.y_writers.size(),
-                p.flat.writers.size());
+                build.experts.y_writers.size(),
+                p.experts.writers.size());
             build.combine =
-                add_combine_program(program, *p.plan, chip_of(coord, p.plan->topo), mesh_device, bufs, p.flat);
+                add_combine_program(program, *p.plan, chip_of(coord, p.plan->topo), mesh_device, bufs, p.experts);
             set_report(program, build, p, bufs);
             chips.programs.push_back({ttnn::MeshCoordinateRange(coord, coord), std::move(program)});
             builds.push_back(std::move(build));
@@ -279,13 +277,13 @@ RoutedExpertsCombineFactory::cached_mesh_workload_t RoutedExpertsCombineFactory:
     bool alike = true;
     for (size_t c = 1; c < builds.size() && alike; ++c) {
         const auto &a = builds[0], &b = builds[c];
-        alike = a.flat.patches.size() == b.flat.patches.size() &&
-                a.combine.patches.size() == b.combine.patches.size() && a.flat.y_writers == b.flat.y_writers;
+        alike = a.experts.patches.size() == b.experts.patches.size() &&
+                a.combine.patches.size() == b.combine.patches.size() && a.experts.y_writers == b.experts.y_writers;
         // (the same args from the same sources, in any order)
-        auto flat_set = [](const flat_routed_expert::FlatProgramHandles& f) {
+        auto backend_set = [](const BackendProgramHandles& f) {
             std::set<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, int>> out;
             for (const auto& x : f.patches) {
-                out.emplace(x.kernel, x.core.x, x.core.y, x.index, static_cast<int>(x.src));
+                out.emplace(x.kernel, x.core.x, x.core.y, x.index, static_cast<int>(x.source));
             }
             return out;
         };
@@ -296,7 +294,7 @@ RoutedExpertsCombineFactory::cached_mesh_workload_t RoutedExpertsCombineFactory:
             }
             return out;
         };
-        alike = alike && flat_set(a.flat) == flat_set(b.flat) && comb_set(a.combine) == comb_set(b.combine);
+        alike = alike && backend_set(a.experts) == backend_set(b.experts) && comb_set(a.combine) == comb_set(b.combine);
     }
     // (which args still differ between the chips, for the error below: every difference, the first kMaxDiffs listed -
     // kernel, common / runtime, core, index, chip 0's value and the other chip's; a missing arg reads as 0, as the
@@ -416,7 +414,7 @@ RoutedExpertsCombineFactory::cached_mesh_workload_t RoutedExpertsCombineFactory:
         builds.size());
     for (size_t i = 0; i < one.workload.programs.size(); ++i) {
         const auto& [r, desc] = one.workload.programs[i];
-        // (the descriptor holds every address whole: the flat expert's were added before the args moved)
+        // (the descriptor holds every address whole: the backend's were added before the args moved)
         shared_variables_t sv{
             .addresses = program_addresses(converted, builds[i], i, p, desc, bufs[CombineBuf::Arena])};
         add_chip_program(workload, one, i, tt::tt_metal::Program(mesh_device, desc));
@@ -427,13 +425,13 @@ RoutedExpertsCombineFactory::cached_mesh_workload_t RoutedExpertsCombineFactory:
 
 void RoutedExpertsCombineFactory::override_runtime_arguments(
     cached_mesh_workload_t& cached,
-    const RoutedExpertsCombineParams& /*p*/,
+    const RoutedExpertsCombineParams& p,
     const RoutedExpertsCombineInputs& t,
     ttnn::Tensor& output) {
     ZoneScopedN("routed_experts_combine: override (hit)");
     using namespace routed_experts_combine_factory_detail;
     const auto bufs = buffers_of(t, output);
-    const auto sources = arg_sources(t, bufs);
+    const auto sources = arg_sources(p, t, bufs);
     for (auto& [range, sv] : cached.shared_variables) {
         // (the report is per-core args in the DRAM tables, its addresses fixups: the sources cover it)
         write_program_addresses(

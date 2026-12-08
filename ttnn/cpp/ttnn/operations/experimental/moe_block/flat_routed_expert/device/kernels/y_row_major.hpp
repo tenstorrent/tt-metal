@@ -23,6 +23,7 @@
 #include "flat_options.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/routed_experts_combine/device/kernels/dataflow/combine_formats.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/routed_experts_combine/device/kernels/dataflow/expert_handoff.hpp"
 
 // The y writer's L1 hand-off to the combine (routed_experts_combine with the flat expert's program). Each token row's
 // segment goes straight into a slot of the row's destination core (a combine port's injection ring, or an
@@ -44,30 +45,8 @@
 // when its last unit retires.
 namespace combine_handoff {
 
-// The hand-off args in this core's per-core block, from flat_options::combine_handoff_arg (host: kFlatYL1Args, filled
-// by the combine: combine_program.hpp):
-constexpr uint32_t kArgDestinations = 0;      // destinations (0: nothing to hand off, the flat expert without y)
-constexpr uint32_t kArgSlotStride = 1;        // bytes between a destination's slots
-constexpr uint32_t kArgTable = 2;             // the row table's address (DRAM, flat_acc::y_table)
-constexpr uint32_t kArgWords = 3;             // this core's words (layout below)
-constexpr uint32_t kArgTrailerWriters = 4;    // W: the writers taking turns on the trailers (host: the y writer count)
-constexpr uint32_t kArgZeroGateXY = 5;        // the combine's zero gate core: noc x | noc y << 16
-constexpr uint32_t kArgZeroGateWords = 6;     // its words' address (combine_zero_gate.hpp)
-constexpr uint32_t kArgZeroBytes = 7;         // bytes of this core's words to zero each call (0: none)
-constexpr uint32_t kArgFirstDestination = 8;  // then per destination:
-constexpr uint32_t kDestinationArgs = 5;      // noc x, noc y, first slot address, slots, landed counter array address
-
-// This core's words: grants received (cumulative), grants of earlier calls, the row table page, the trailers in flight.
-constexpr uint32_t kMaxDestinations = 32;
-constexpr uint32_t kWordsGrantsBefore = kMaxDestinations;  // (uint32 index)
-constexpr uint32_t kWordsTablePageBytes = 256;             // (byte offset of the cached table page)
-constexpr uint32_t kTablePageBytes = 256;                  // a 32-row tile's table page: 2 words a row
-constexpr uint32_t kWordsTrailerStageBytes = 512;  // (byte offset of the staged trailers: a unit's 32 rows each)
-
-// A table row: word 0 the destination (bits 0-7) and the row's gate weight (bf16 bits, bits 16-31); word 1 the
-// row's header word (combine_formats.hpp)
-constexpr uint32_t table_destination(uint32_t word) { return word & 0xFFu; }
-constexpr uint32_t table_weight_bits(uint32_t word) { return word >> 16; }
+// The hand-off args (from flat_options::combine_handoff_arg), the words and the table rows:
+// routed_experts_combine/device/kernels/dataflow/expert_handoff.hpp (the contract every expert backend keeps).
 
 template <bool enabled, uint32_t in_flight>
 struct State {};  // (not running with the combine: nothing)

@@ -59,6 +59,12 @@ inline constexpr uint8_t kCbInj = 0, kCbRow = 1, kCbMeta = 2, kCbTab = 3, kCbAcc
 // only once the packer has stored it. (Index 8 is the ports' kCbTabP.)
 inline constexpr uint8_t kCbFinished = 7, kCbSync = 9;
 
+// Arena an expert backend leaves free on its own cores: cores with the same free spans ([begin, end) arena offsets).
+struct BackendFreeL1 {
+    std::vector<tt::tt_metal::CoreCoord> cores;
+    std::vector<std::pair<uint32_t, uint32_t>> spans;
+};
+
 // What the combine is planned from (k3 TtK3TokenSplitMoE.__init__: combine_auto on the flat plan's free cores).
 struct CombinePlanInputs {
     uint32_t home_tokens = 0;                         // home tokens a chip (S)
@@ -70,13 +76,8 @@ struct CombinePlanInputs {
     uint32_t depth = 8;
     std::optional<CombineLanding> landing;  // nullopt: rings
     std::optional<uint32_t> credit_batch;   // nullopt: the planner's (credit_policy)
-    // CombineLanding::FlatCores: the arena the flat expert leaves free on its cores (FlatRoutedExpertPlan::free_l1):
-    // cores with the same free spans ([begin, end) offsets)
-    struct FlatFree {
-        std::vector<tt::tt_metal::CoreCoord> cores;
-        std::vector<std::pair<uint32_t, uint32_t>> spans;
-    };
-    std::vector<FlatFree> flat_free;
+    // CombineLanding::FlatCores: the arena the expert backend leaves free on its cores (ExpertBackend::free_l1)
+    std::vector<BackendFreeL1> backend_free;
 };
 
 // Everything the combine's program needs that depends only on the mesh, the config and the plan inputs: computed once
@@ -148,11 +149,11 @@ struct CombinePlan {
 std::shared_ptr<const CombinePlan> make_combine_plan(
     tt::tt_metal::distributed::MeshDevice& mesh_device, MoEBlockResources& resources, const CombinePlanInputs& in);
 
-// The flat expert's side of the L1 hand-off (from its plan).
-struct FlatHandoff {
-    std::vector<tt::tt_metal::CoreCoord> writers;  // the y writers (logical), in the flat program's order
+// The expert backend's side of the L1 hand-off (from its plan).
+struct ExpertHandoff {
+    std::vector<tt::tt_metal::CoreCoord> writers;  // the y writers (logical), in the backend program's order
 
-    bool operator==(const FlatHandoff&) const = default;
+    bool operator==(const ExpertHandoff&) const = default;
 };
 
 // The buffers the combine's runtime args address (rewritten on every launch).
@@ -195,9 +196,10 @@ struct CombineHandles {
         uint32_t count;
     };
     std::vector<FabricArgs> fabric_args;
-    // The y writers' report (flat_program.hpp FlatCombineReport): the collector (virtual), its counts (arena offset),
-    // and the L1 hand-off args (y_row_major.hpp combine_handoff): [nd, slot stride, table, words, writer index, gate x
-    // | y << 16, bar, words bytes to zero; per destination: noc x, noc y, slot base, slots, landed counter array].
+    // The y writers' report (expert_backend.hpp HandoffReport): the collector (virtual), its counts (arena offset),
+    // and the L1 hand-off args (kernels/dataflow/expert_handoff.hpp): [nd, slot stride, table, words, trailer writers,
+    // gate x | y << 16, bar, words bytes to zero; per destination: noc x, noc y, slot base, slots, landed counter
+    // array].
     tt::tt_metal::CoreCoord collector;
     uint32_t counts_offset = 0;
     std::vector<CombineArg> l1_args;
@@ -211,7 +213,7 @@ CombineHandles add_combine_program(
     ChipCoord ch,
     tt::tt_metal::distributed::MeshDevice& mesh_device,
     const CombineBuffers& bufs,
-    const FlatHandoff& flat);
+    const ExpertHandoff& experts);
 
 // The writers' l1_args with the buffers' (`bufs`) current addresses.
 std::vector<uint32_t> resolve_l1_args(const CombineHandles& h, const CombineBuffers& bufs);

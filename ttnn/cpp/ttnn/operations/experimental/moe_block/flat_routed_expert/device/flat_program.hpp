@@ -43,6 +43,7 @@
 
 #include "flat_routed_expert_device_operation_types.hpp"
 #include "flat_routed_expert_plan.hpp"
+#include "ttnn/operations/experimental/moe_block/routed_experts_combine/device/kernels/dataflow/expert_handoff.hpp"
 
 namespace tt::tt_metal::distributed {
 class MeshDevice;
@@ -77,9 +78,10 @@ struct FlatProgramHandles {
 std::array<uint32_t, static_cast<size_t>(FlatAddr::Count)> flat_source_addresses(const FlatRoutedExpertInputs& tensors);
 
 // A y writer's report block: kFlatReportArgs report args (combine_done.hpp CombineProgress), then (config.y_l1)
-// kFlatYL1Args L1 hand-off args (y_row_major.hpp combine_handoff), all per-core args after the writer index.
-constexpr uint32_t kFlatReportArgs = 4;
-constexpr uint32_t kFlatYL1Args = 8 + 5 * 32;
+// kFlatYL1Args L1 hand-off args (y_row_major.hpp combine_handoff), all per-core args after the writer index: the
+// combine's hand-off contract (routed_experts_combine/device/kernels/dataflow/expert_handoff.hpp).
+constexpr uint32_t kFlatReportArgs = combine_handoff::kReportArgs;
+constexpr uint32_t kFlatYL1Args = combine_handoff::kL1Args;
 
 // Adds the flat routed expert's kernels, circular buffers and semaphores to `program`, the program descriptor of one
 // chip of `mesh_device` (every chip gets the same fragment: buffers are at lockstep addresses) for config `cfg` and

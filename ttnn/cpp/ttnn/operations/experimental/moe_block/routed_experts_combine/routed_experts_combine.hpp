@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "device/combine_program.hpp"
+#include "device/expert_backend.hpp"
 #include "device/routed_experts_combine_device_operation_types.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
@@ -42,17 +43,25 @@ ttnn::Tensor routed_experts_combine(
     const flat_routed_expert::FlatLayoutOptions& layout = {},
     const CombineConfig& combine = {});
 
-// The combine's L1 plan at a dispatch row group: the flat expert's config fitted into the combine's arena (the
-// largest free L1 block less what stays below it, or combine.arena_bytes), the static CBs below the arena and the
-// combine's plan. head_port_cb: the MoE head's static CBs when it runs in the same arena (the arena stays above
-// them). Creates nothing on the device (the block's L1 planner compares groups with it).
+// The combine's L1 plan at a dispatch row group: the expert backend fitted into the combine's arena (the largest free
+// L1 block less what stays below it, or combine.arena_bytes), the static CBs below the arena and the combine's plan.
+// head_port_cb: the MoE head's static CBs when it runs in the same arena (the arena stays above them). Creates nothing
+// on the device (the block's L1 planner compares groups with it).
 struct CombineL1Plan {
-    flat_routed_expert::FlatRoutedExpertConfig flat;
-    uint32_t static_bytes = 0;  // the flat expert's and the dispatch's static CBs a core (the larger)
+    std::shared_ptr<const ExpertBackend> backend;     // fitted (ExpertBackend::fit_arena)
+    flat_routed_expert::FlatRoutedExpertConfig flat;  // the flat backend's config (the flat overload only)
+    uint32_t static_bytes = 0;                        // the backend's static CBs a core
     uint32_t arena_bytes = 0;   // the combine's arena a core
     std::vector<tt::tt_metal::CoreCoord> free_cores;
     std::shared_ptr<const CombinePlan> plan;
 };
+CombineL1Plan plan_combine_l1_for_backend(
+    MoEBlockResources& resources,
+    std::shared_ptr<ExpertBackend> backend,
+    const CombineConfig& combine,
+    uint32_t dispatch_group,
+    uint32_t head_port_cb = 0);
+// The same with the block's flat routed expert (flat_expert_backend.hpp) for max_tokens_per_expert and layout.
 CombineL1Plan plan_routed_experts_combine_l1(
     MoEBlockResources& resources,
     uint32_t max_tokens_per_expert,

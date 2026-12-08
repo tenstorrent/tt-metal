@@ -265,7 +265,7 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     // kernels/dataflow/combine_pool.hpp)
     uint32_t pool_slots = 0;
     std::vector<uint32_t> pool_args = {0, 0};
-    for (const auto& fc : in.flat_free) {
+    for (const auto& fc : in.backend_free) {
         std::vector<uint32_t> spans;
         uint32_t spc = 0;
         for (const auto& [b, e] : fc.spans) {
@@ -577,7 +577,7 @@ CombineHandles add_combine_program(
     ChipCoord ch,
     tt::tt_metal::distributed::MeshDevice& mesh_device,
     const CombineBuffers& bufs,
-    const FlatHandoff& flat) {
+    const ExpertHandoff& experts) {
     using namespace combine_program_detail;
     const auto& topo = plan.topo;
     const uint32_t N = topo.num_chips(), L = plan.fabric_links, A = plan.accumulator_count;
@@ -585,7 +585,11 @@ CombineHandles add_combine_program(
     const auto& pc = plan.row_slot;
     const uint32_t SLOT = pc.slot_bytes, ISLOT = pc.slot_bytes, NT = pc.row_tiles;
     const uint32_t words_off = plan.arena_bytes;  // (the y writers' words, past the combine's bytes)
-    TT_FATAL(flat.writers.size() <= 32, "routed_experts_combine: {} y writers > 32", flat.writers.size());
+    TT_FATAL(
+        experts.writers.size() <= combine_formats::kMaxWriters,
+        "routed_experts_combine: {} y writers > {}",
+        experts.writers.size(),
+        combine_formats::kMaxWriters);
     auto virt = [&](const CoreCoord& c) { return mesh_device.worker_core_from_logical_core(c); };
     auto idx = [&](ChipCoord c) { return topo.index(c); };
     auto fh = [&](ChipCoord s, ChipCoord d) { return plan.hops.at(s, d, topo); };  // (the fabric's own first hop)
@@ -692,15 +696,15 @@ CombineHandles add_combine_program(
         }
     }
     const uint32_t nz =
-        (plan.accumulators_on_ports ? 0u : static_cast<uint32_t>(port_cores.size())) + A + flat.writers.size();
+        (plan.accumulators_on_ports ? 0u : static_cast<uint32_t>(port_cores.size())) + A + experts.writers.size();
 
     std::vector<uint32_t> wxy;
-    for (const auto& w : flat.writers) {
+    for (const auto& w : experts.writers) {
         const auto v = virt(w);
         wxy.push_back(v.x);
         wxy.push_back(v.y);
     }
-    const uint32_t W = flat.writers.size();
+    const uint32_t W = experts.writers.size();
     // the RISC split: the sender (and the accumulator writer) on RISCV_0 / NoC1, the port reader on RISCV_1 / NoC0
     constexpr bool s_riscv0 = true, r_riscv0 = false;
     constexpr uint32_t s_slot = 0, r_slot = 1;  // (bar call-count slots per RISC)
@@ -1153,7 +1157,7 @@ CombineHandles add_combine_program(
     lit(ISLOT);
     at(CombineBuf::Table, 0);
     at(CombineBuf::Arena, words_off);
-    lit(0);  // (the trailer writers: the flat program's y writer count, set_flat_combine_report fills it)
+    lit(0);  // (the trailer writers: the backend's y writer count, its set_report fills it)
     lit(static_cast<uint32_t>(gate.x) | static_cast<uint32_t>(gate.y) << 16);
     at(CombineBuf::Bar, 0);
     lit(kWriterWordsRows * 64);  // (words to zero, then count in on the gate)
