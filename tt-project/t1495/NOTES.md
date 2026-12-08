@@ -334,7 +334,7 @@ With TAKE_S=14400 and the cap of 19:15 PST in `until-yyz2-d35u08`, that host can
 reads free again (two reads) before about 15:15 PST; after that another host or another day.
 Chains alive: go1495wi (pid file W/chain.pid, FIND_S=43200 from 10:39 PST) and go1495nc (N/chain.pid).
 
-## Run 5866 (12-08, 15:18-15:40 PST = 18:18-18:40 EST): the ten boxes of user message id 4245 are out
+## Run 5866 (12-08, 15:18-15:25 PST = 18:18-18:25 EST): the ten boxes of user message id 4245 are out
 The update: the owner of ten Beanfield boxes asked for all workloads on them to stop (yyz2-b20u08, c28u02, c31u08,
 d27u08, c21u02, d30u20, b20u20, d35u08, d26u02, c28u08). Hosts left for this task: yyz2-d30u08 and yyz2-c31u02.
 
