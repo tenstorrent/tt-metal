@@ -19,9 +19,7 @@ class PatchMerger(LightweightModule):
         self.mesh_device = mesh_device
         self.args = args
         self.postshuffle_norm = postshuffle_norm
-        self.mlp_size = args.hf_config.vision_config.hidden_size * (
-            args.hf_config.vision_config.spatial_merge_size**2
-        )
+        self.mlp_size = args.hf_config.vision_config.hidden_size * (args.hf_config.vision_config.spatial_merge_size**2)
         state_dict_prefix = (
             args.get_state_dict_prefix(self.__class__.__name__) if state_dict_prefix is None else state_dict_prefix
         )
@@ -35,6 +33,7 @@ class PatchMerger(LightweightModule):
             weight_cache_path=None if args.dummy_weights else weight_cache_path,
             weight_dtype=ttnn.bfloat16,
             eps=1e-6,  # Qwen3_VLPatchMerger hard-codes this
+            fp32_dest_acc_en=args.vision_layernorm_fp32_acc,
         )
 
         torch_weight = lambda name: torch.transpose(self.state_dict[f"{state_dict_prefix}.{name}.weight"], -2, -1)
