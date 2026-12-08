@@ -275,3 +275,38 @@ Next (exact):
 4. Named cuts with ms a forward and seconds a 10 s and a 15 s clip; `fasth3-reconcile bucket` against task 1491 (LoFi
    matmuls 7.3 of 31.4 ms a call) and task 840 (sparse compute 86 %); gap line (15.16-15.51 s against 8.0 s);
    `ttp obligation receipt o569`; result.json with `message`, `cells`, `no_push`.
+
+## Task 1501 run 5595 (12-08 05:01 PST on)
+
+Job 091 (ph2, 10 s) judged GOOD: rc 0, "1 passed in 136.74s", 6 forwards (hook clock about 2.27 s each), zone CSV
+88,021,376 rows, 0 dropped bytes, 0 saturated fields, 110 cores a kernel run for every role, op span from zones = ops csv
+(1.0000), marks sum to kernel time (1,517.9 of 1,518.5 ms a core). Whole table: `/home/smarton/fasth3/data/t1496/out/ph2/reduce.091.txt`
+(.json beside it). Median of forwards 2-6, mean chip (fastest / slowest), ms a forward, unpack thread (the primary view):
+Q.K matmul 548.2 (537.1 / 567.2) 35.1 % | V matmul + accumulate 533.8 (523.0 / 552.3) 34.1 % | softmax 123.3 7.9 % |
+max reduce 111.5 7.1 % | rescale 114.7 7.3 % | wait K 56.7 (1.9 / 92.3) 3.6 % | wait Q 7.6 | wait V 2.1 | mask 5.1 |
+recip 1.1 | other 13.0 + out 0.7 | outside the marks 45.5 2.9 %. Op 1,563.8 (1,503.6 / 1,591.2); stock (task 1491) 1,476.4;
+patch overhead +87.4 ms (+5.9 %). Forward 2,269.3 profiled (unprofiled 2,225; task 1491's stock profile job 030: 2,206.5).
+Math thread agrees within about 10 % (its Q.K 613.8 holds the K and Q waits); the pack thread trails the pipeline (Q.K 305.5,
+softmax 541.9): not for shares. Reader: reserve K 435.6 + reserve V 350.4 (compute is behind, 50.3 %), chain receive 303.1,
+chain forward 277.1, ring wait 56.8 (0 / 93.1), DRAM reads 52.3, Q read 33.6. Writer: wait on compute 1,301.8 (83.2 %),
+restore + prefetch 192.8, DRAM write 22.3. All-gather cores (no marks): reader 484.3 (268.1 / 663.0), writer 525.2 (268.9 / 693.0).
+Matmuls + softmax = 1,205.3 ms = 77.1 %; every other phase 358.5 ms = 22.9 % -> the "under 10 %" clause does NOT apply; cuts are named.
+Host load (load.txt) 54.77 at job start, 27.94 at the end.
+
+Posted 05:10 PST: update ack, `ROWS flash attention phases` 1/3 and 2/3 (texts in `/home/smarton/fasth3/data/t1496/post/rows-{1,2}.txt`),
+`ttp obligation progress o569`.
+
+ph3 (15 s, `ph3=ex4s-n362-f6-e-s44`, full 6 forwards): preamble 05:03 PST all clear, device-lint rc 0, **job 095** submitted
+05:05 PST by `ttp detach ph3 ...` of run 5595 (rc file `tt-project/state/runs/5595/ph3.rc`). 2 of 2 profile jobs used: no more.
+
+Next (exact):
+1. `tt-project/harness/bin/ttp detach --check tt-project/state/runs/5595/ph3.rc` passes ->
+   `ttp detach dig3 --cores 4 -- bash tt-project/t1496/digest1496.sh ph3 --base-ms 3355.1 --unprofiled-ms 4413` (about 10-12 min
+   for about 200M rows), then read `/home/smarton/fasth3/data/t1496/out/ph3/reduce.095.txt`. Judge: rc 0, 6 forwards, 0 saturated,
+   span check. Failed: quote the last 20 log lines and the first error line; the 15 s cell is then unrunnable in this task.
+2. `ROWS flash attention phases` 3/3 (15 s table + named cuts, under 1,100 characters), `ttp obligation progress o569`.
+3. Named cuts (build nothing): (a) max reduce + rescale = online-softmax bookkeeping 226 ms a forward at 10 s; (b) wait K 56.7 ms
+   mean, 1.9..92.3 by ring position; (c) the two matmuls 1,082 ms beside task 1491's LoFi arm (7.3 of 31.4 ms a call, picture
+   lines missed); (d) outside the marks 45.5. `fasth3-reconcile bucket` for task 1491 and task 840; reconcile line
+   (forward x 6 + stages = clip); gap line (15.16-15.51 s against 8.0 s; author's table 15.22 s).
+4. `ttp obligation receipt o569`, `tp-commit --check`, result.json (`message`, `cells`, `no_push`).
