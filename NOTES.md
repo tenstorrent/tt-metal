@@ -518,3 +518,9 @@ Exact next step
    with both keys.
 4. VBench (three pairs of task 1494's list) when `tt-project/harness/bin/fasth3-score-bean up` passes; else owed.
 5. The end steps of the section above (own branch push, data folder, ledger entries 8154 and 8155, land worktrees).
+
+Hand-off of run 5561 at about 03:26 PST 12-08: `waiting` on `tt-project/t1487/wake1487.sh`. blx04 job 070 (the off arm
+again, arm po) is 4th in blx04's line; chain `p0d1487` and read `readq1487` run detached (rc files in
+`tt-project/state/runs/5561/`). On wake: read the three `B1 picture key off` lines of
+`/home/smarton/fasth3/private/erosmax-colour/t1487/device-p0c/read.txt`, `touch tt-project/t1487/readq1487.judged`,
+post ROWS part 3, then the exact next steps above.
