@@ -423,3 +423,15 @@ Hand-off of run 5517: waiting on `ttp detach --check .../state/runs/5517/jh.rc`.
 - Next: point the step scripts at chain jo and the new head (next1482.sh, push.sh, checks-probe.sh, step1482.sh,
   wait_handoff.py, after-push.sh, done_handoff.py, sulphur-reply.txt), then hand off waiting on jo.done with next step
   `bash tt-project/t1482/step1482.sh` (compare, then `ttp push --detach`, then after-push.sh).
+
+## Hand-off of run 5658 (07:45 PST 12-08): waiting on blx04 job 148
+
+- Step scripts now point at chain jo and head 3d4f3384d7bf (commit 409765029ddd): next1482.sh (jo.done, then
+  scratch/comparerebase2_1482.py), push.sh and after-push.sh (TESTED), checks-probe.sh and step1482.sh (gate on jo.done
+  after the checks' pass), wait_handoff.py, done_handoff.py, sulphur-reply.txt, followup-luma.json.
+- result.json of run 5658: waiting, light, retry_when `bash tt-project/t1482/checks-probe.sh <runs/5658>/checks.rc`.
+- Exact next step for the wake: `bash tt-project/t1482/step1482.sh` in this worktree. It runs the compare and, only on
+  its pass, `ttp push --detach`; it then writes the waiting hand-off on the push with after-push.sh as on_pass_cmd.
+  A compare that fails only on `frames_equal_decoded_trimmed` of the two-pass clip: read
+  /home/smarton/fasth3/data/t1482/rebase.out (trim_log, chroma_log) at standard tier before any push; no further
+  device job (the cap of 6 is used: 994, 015, 010, 012, 111, 148).
