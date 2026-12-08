@@ -271,3 +271,33 @@ Exact next step (a wake):
 - Rung 111616 cells (15 s text, 15 s first keyframe) and 5 s first keyframe: not started. They need their own rule
   addendum before clips, a spread arm at another padded length, and `_request_ladder` cannot switch a preset rung by
   request kind as it is (111616 serves all kinds at 15 s).
+
+## 04:15 PST 12-08 (run 5578): both chains read, ROWS note posted, 15 s picture rows and VBench waiter started
+
+Coordinator update 04:06 PST: tp-commit post1488.py (done, f08680e6f539), post `ROWS flash floor` (done, text in
+scratch/rows-note-0408.txt; one correction note: time stamp and VBench not started), say which cells are ready, then
+wait only for the Flash port on origin/ltx-rt. No new device job unless a cell's exact-head test is missing: the 15 s
+spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 until about 09:00 PST: no key, login, tunnel.
+
+- Chain 1 (head bd5a77207f8c, /home/smarton/fasth3/data/t1488/RESULT.txt): ON job 038 15.13 / 15.08 / 15.38 (mean 15.20),
+  OFF job 043 16.41 / 16.43 / 16.74 (mean 16.53); ON = 1474's LB and OFF = 1474's D byte for byte 3 of 3; served head
+  (job 048) = base 297e7379abb5 (job 028) 2 of 2 (HyperFlow 7.54 | 7.55, LightX2V 4.30 | 4.34). The 10 s cell is ready.
+- Chain C (head 59c3debd2a7d, RESULT15.txt, read with `post1488.py 15` -> /home/smarton/fasth3/data/t1488/READ15.txt):
+  ON15 job 053 29.26 / 28.88 / 29.41 (mean 29.18, bucket 113664), OFF15 job 066 29.78 / 29.59 / 30.00 (mean 29.79,
+  bucket 120320): gain 0.61 s a clip, per forward 4.41 against 4.53 s (x 6 = 0.72 s). ON10C job 072 = chain 1's ON 3 of 3.
+  Marker /home/smarton/fasth3/data/t1488/READ15 touched.
+- 15 s picture rows: `tt-project/t1488/qual1488.sh flashon15 flashoff15 n362` (copy of 1474's tool, QUAL_ONLY
+  'ex4s-n362-f6-e-*'), detached 04:07 PST, log and rc in tt-project/state/runs/5578/qual1488.{log,rc}; table
+  /home/smarton/fasth3/private/flash/timings/QUAL-flashon15-vs-flashoff15-n362.txt, look files under
+  /home/smarton/fasth3/data/t1488/post/flashon15-vs-flashoff15/look. After the read: `touch /home/smarton/fasth3/data/t1488/READ15Q`.
+  Rule addendum 2: crops and the difference video are read before line 4 decides; a miss is a MISS (no spread arm ran),
+  and then commit 59c3debd2a7d is left out.
+- VBench: no route at 04:08 PST (Beanfield hosts do not answer, exabox connection down). The list has 12 clips
+  (/home/smarton/fasth3/data/t1488/vb/list.txt: LB / D 10 s and ON15 / OFF15). `tt-project/t1488/vbwait1488.sh` runs
+  detached (rc tt-project/state/runs/5578/vbwait1488.rc) and starts `fasth3-score --list` when a route is up.
+  After the read: `touch /home/smarton/fasth3/data/t1488/READVB`.
+- Probe: `bash tt-project/t1488/wake1488.sh` (exit 0: picture rows ended unread, VBench ended unread, or the Flash file is
+  on origin/ltx-rt).
+- Next: read the 15 s rows and decide the cell; when the Flash file is on origin/ltx-rt and GitHub answers, land the five
+  10 s commits as the recipe above says (then 59c3debd2a7d alone if its rows hold), with the landed note (skipped hook
+  named), fasth3-gap-row, the sulphur note and `ttp obligation receipt o569`.
