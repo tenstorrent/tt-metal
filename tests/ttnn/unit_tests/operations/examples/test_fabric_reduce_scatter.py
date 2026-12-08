@@ -175,7 +175,7 @@ def test_fabric_reduce_scatter(mesh_device):
     calls. Reported per case: time, and the busiest link's rate = its blocks / (links x time) (a line's end chip sends
     G - 1 blocks one way; fabric_reduce_scatter's ring G // 2 forward, G/2 - 1/2 balanced), as a % of one link direction's bare rate.
     The same bytes are used for ttnn.reduce_scatter, so its rate compares directly."""
-    fabric = str(ttnn.get_fabric_config()).split(".")[-1]
+    fabric = str(ttnn.get_fabric_config(mesh_device)).split(".")[-1]
     if not _REPORT:
         _emit(
             f"\n=== fabric_reduce_scatter  box={socket.gethostname()}  arch={mesh_device.arch()}  payload={PAYLOAD}B  "

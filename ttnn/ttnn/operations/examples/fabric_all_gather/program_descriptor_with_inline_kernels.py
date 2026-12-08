@@ -173,7 +173,7 @@ _SENDER_SOURCE = (
     r"""
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
-#include "fabric/fabric_edm_packet_header.hpp"
+#include "hostdev/fabric_edm_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
@@ -438,7 +438,11 @@ def probe_ethernet_cores(mesh_device, connections, allowed):
 
     One probe program per chip; each connection gets its own probe core: the first cores, left to right, of the
     lowest row of `allowed` (logical (x, y) set) that has enough of them."""
-    key = (id(mesh_device), ttnn.get_fabric_config(), tuple(sorted((k, tuple(v)) for k, v in connections.items())))
+    key = (
+        id(mesh_device),
+        ttnn.get_fabric_config(mesh_device),
+        tuple(sorted((k, tuple(v)) for k, v in connections.items())),
+    )
     if key in _PROBE_CACHE:
         return _PROBE_CACHE[key][1]
     rows, cols = tuple(mesh_device.shape)
@@ -476,7 +480,7 @@ def probe_ethernet_cores(mesh_device, connections, allowed):
         for i, (peer, link) in enumerate(conns):
             peer_node = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*peer))
             rt[cores[i].x][cores[i].y] = [slot_addr] + list(
-                ttnn.setup_fabric_connection(me, peer_node, link, program, cores[i])
+                ttnn.setup_fabric_connection(mesh_device, me, peer_node, link, program, cores[i])
             )
             used.append(cores[i])
         if used:
@@ -574,7 +578,7 @@ def _noc_grid(mesh_device):
 
 def _chip_maps(mesh_device, coord):
     node = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*coord))
-    uid = int(ttnn.cluster.get_chip_unique_id_from_fabric_node_id(int(node.mesh_id), int(node.chip_id)))
+    uid = int(ttnn.cluster.get_chip_unique_id_from_fabric_node_id(mesh_device, int(node.mesh_id), int(node.chip_id)))
     return _eth_physical_lists(mesh_device).get(uid, (None, False, {}))
 
 
@@ -781,11 +785,11 @@ def plan(
             for d, peer in (("fwd", rg["next"]), ("bwd", rg["prev"])):
                 if peer is None or not (rg[d] or _needs_ready(chips, coord, j, d)):
                     continue
-                links = ttnn.get_forwarding_link_indices(node(coord), node(peer))
+                links = ttnn.get_forwarding_link_indices(mesh_device, node(coord), node(peer))
                 if len(links) < num_links:
                     raise ValueError(
                         f"fabric_all_gather: {coord} -> {peer} has {len(links)} usable link(s), {num_links} requested "
-                        f"(topology={topology}, fabric={ttnn.get_fabric_config()})"
+                        f"(topology={topology}, fabric={ttnn.get_fabric_config(mesh_device)})"
                     )
                 rg[f"{d}_links"] = links[:num_links]
                 conns += [(peer, links[l]) for l in range(num_links)]
@@ -906,6 +910,7 @@ def create_mesh_program_descriptor(
             )
         ]
         reader_rt, sender_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        arg_counts = []
         for (j, d, l), core in ch["ports"].items():
             rg = ch["rings"][j]
             peer = rg["next"] if d == "fwd" else rg["prev"]
@@ -929,6 +934,7 @@ def create_mesh_program_descriptor(
             ]
             head = [in_addr, out_addr, shard_pages, first, stride, rot, arrival_addr, full, mine]
             reader_rt[core.x][core.y] = head + [len(sends)] + packed
+            arg_counts.append(len(head) + 1 + len(packed))
             args = [out_addr, shard_pages, first, stride, rot, arrival_addr, _incs(up_parts, inc_every), mine]
             args += per_part + [ready_addr]
             # the peer's port that sends to me waits for my ready (see _needs_ready)
@@ -939,10 +945,13 @@ def create_mesh_program_descriptor(
                 pc = virt(chips[peer]["ports"][(j, d, l)])
                 pn = node(peer)
                 args += [pc.x, pc.y, int(pn.mesh_id), int(pn.chip_id), len(sends)] + packed
-                args += list(ttnn.setup_fabric_connection(node(coord), pn, rg[f"{d}_links"][l], program, core))
+                args += list(
+                    ttnn.setup_fabric_connection(mesh_device, node(coord), pn, rg[f"{d}_links"][l], program, core)
+                )
             else:
                 args += [0, 0, 0, 0, 0]
             sender_rt[core.x][core.y] = args
+            arg_counts.append(len(args))
         copy_reader_rt, copy_writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         J = len(ch["copy"])
         for jj, core in enumerate(ch["copy"]):
@@ -953,6 +962,9 @@ def create_mesh_program_descriptor(
         port_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in port_cores])
         copy_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in ch["copy"]])
         src = ttnn.KernelDescriptor.SourceType.SOURCE_CODE
+        # The program cache does not key on each core's runtime-arg count, and a cached program refuses a different
+        # one; the schedule (topology, balance) sets the ports' counts, so they key the port kernels.
+        port_key = [("FAG_PORT_ARG_COUNTS", "_".join(map(str, arg_counts)))]
         program.kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=_READER_SOURCE,
@@ -960,6 +972,7 @@ def create_mesh_program_descriptor(
                 core_ranges=port_set,
                 compile_time_args=ct + in_ct + out_ct,
                 runtime_args=reader_rt,
+                defines=port_key,
                 config=dm("RISCV_1", NOC0),
             ),
             ttnn.KernelDescriptor(
@@ -968,6 +981,7 @@ def create_mesh_program_descriptor(
                 core_ranges=port_set,
                 compile_time_args=ct + out_ct,
                 runtime_args=sender_rt,
+                defines=port_key,
                 config=dm("RISCV_0", NOC1),
             ),
             ttnn.KernelDescriptor(
