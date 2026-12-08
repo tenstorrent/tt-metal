@@ -1,0 +1,29 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// swa_halo_attention ring core, compute: format conversion only, through the eltwise chain helper.
+//   phase A: old ring tiles bf8 -> bf16 (exact), cb_rin -> cb_rout
+//   phase B: new ring tiles bf16 -> bf8 (packer rounding), cb_nin -> cb_nout
+// Tile counts are fixed (independent of the chunk): the reader pads phase B to RING_NEW_TILES position tiles.
+
+#include <cstdint>
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
+
+void kernel_main() {
+    using namespace compute_kernel_lib;
+    constexpr uint32_t cb_rin = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_rout = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_nin = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_nout = get_compile_time_arg_val(3);
+    constexpr uint32_t kv_t = get_compile_time_arg_val(4);
+    constexpr uint32_t old_rows = get_compile_time_arg_val(5);
+    constexpr uint32_t new_rows = get_compile_time_arg_val(6);
+
+    DataflowBuffer rin(cb_rin), rout(cb_rout), nin(cb_nin), nout(cb_nout);
+    compute_kernel_hw_startup(cb_rin, cb_rout);
+    eltwise_chain(
+        IterationShape::tiles(old_rows * kv_t), CopyTile<input(cb_rin)>{rin}, PackTile<output(cb_rout)>{rout});
+    eltwise_chain(
+        IterationShape::tiles(new_rows * kv_t), CopyTile<input(cb_nin)>{nin}, PackTile<output(cb_nout)>{nout});
+}

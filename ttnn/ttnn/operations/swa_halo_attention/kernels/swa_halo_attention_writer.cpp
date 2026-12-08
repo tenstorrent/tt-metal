@@ -1,0 +1,37 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// swa_halo_attention worker writer (BRISC): each item's 4 bf16 tiles go to out[qt, 4h .. 4h+3] (heads
+// concatenated along the width). One barrier per item; cb_out is double-buffered so the next item computes
+// while this one drains.
+
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    constexpr uint32_t cb_out = get_compile_time_arg_val(0);
+    constexpr uint32_t heads_per_core = get_compile_time_arg_val(1);
+    constexpr uint32_t v_t = get_compile_time_arg_val(2);
+    constexpr uint32_t out_row_tiles = get_compile_time_arg_val(3);
+    constexpr auto out_args = TensorAccessorArgs<4>();
+    constexpr uint32_t tile_bytes = get_tile_size(cb_out);
+
+    const uint32_t out_addr = get_arg_val<uint32_t>(0);
+    const uint32_t qt0 = get_arg_val<uint32_t>(1);
+    const uint32_t band = get_arg_val<uint32_t>(2);
+    const uint32_t head0 = get_arg_val<uint32_t>(3);
+    const auto out_acc = TensorAccessor(out_args, out_addr, tile_bytes);
+
+    for (uint32_t i = 0; i < band; ++i) {
+        for (uint32_t hh = 0; hh < heads_per_core; ++hh) {
+            cb_wait_front(cb_out, v_t);
+            const uint32_t l1 = get_read_ptr(cb_out);
+            const uint32_t page0 = (qt0 + i) * out_row_tiles + (head0 + hh) * v_t;
+            for (uint32_t c = 0; c < v_t; ++c) {
+                noc_async_write_page(page0 + c, out_acc, l1 + c * tile_bytes);
+            }
+            noc_async_write_barrier();
+            cb_pop_front(cb_out, v_t);
+        }
+    }
+}

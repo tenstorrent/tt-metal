@@ -1,0 +1,226 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// swa_halo_attention worker reader (NCRISC). One core = one band of query tiles x HEADS_PER_CORE q heads of one
+// kv group. Everything that depends on the chunk is derived here from the start / end device scalars:
+//   - the window rows of the band, in order: for the band's first query tile (and the first one of a new run) its
+//     4 halo rows + its own row, then one row per query tile. A row is k | v of one 32-position tile, read from
+//     this chip's kv, or from the scratch rows (ring-old copy: wait RING_OLD; the peer's halo: wait HALO);
+//   - cb_meta: per query tile, the index of its first window row (compute reads it once);
+//   - per query tile, 5 mask tiles (first / zero / diag, full -inf for negative positions), copied from the
+//     reader-private constant table;
+//   - per (query tile, head) the 6 q tiles.
+
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
+#include "swa_common.hpp"
+
+void kernel_main() {
+    [[maybe_unused]] constexpr uint32_t cb_q = get_compile_time_arg_val(0);
+    [[maybe_unused]] constexpr uint32_t cb_k = get_compile_time_arg_val(1);
+    [[maybe_unused]] constexpr uint32_t cb_v = get_compile_time_arg_val(2);
+    [[maybe_unused]] constexpr uint32_t cb_mask = get_compile_time_arg_val(3);
+    [[maybe_unused]] constexpr uint32_t cb_col0 = get_compile_time_arg_val(4);
+    [[maybe_unused]] constexpr uint32_t cb_sink_in = get_compile_time_arg_val(5);
+    [[maybe_unused]] constexpr uint32_t cb_scaler = get_compile_time_arg_val(6);
+    [[maybe_unused]] constexpr uint32_t cb_meta = get_compile_time_arg_val(7);
+    [[maybe_unused]] constexpr uint32_t cb_scalar = get_compile_time_arg_val(8);
+    [[maybe_unused]] constexpr uint32_t cb_mask_tbl = get_compile_time_arg_val(9);
+    [[maybe_unused]] constexpr uint32_t sem_halo_id = get_compile_time_arg_val(10);
+    [[maybe_unused]] constexpr uint32_t sem_ring_old_id = get_compile_time_arg_val(11);
+    [[maybe_unused]] constexpr uint32_t heads_per_core = get_compile_time_arg_val(12);
+    [[maybe_unused]] constexpr uint32_t rows = get_compile_time_arg_val(13);
+    [[maybe_unused]] constexpr uint32_t q_rows_t = get_compile_time_arg_val(14);
+    [[maybe_unused]] constexpr uint32_t d_t = get_compile_time_arg_val(15);
+    [[maybe_unused]] constexpr uint32_t v_t = get_compile_time_arg_val(16);
+    [[maybe_unused]] constexpr uint32_t kv_t = get_compile_time_arg_val(17);
+    [[maybe_unused]] constexpr uint32_t ring_t = get_compile_time_arg_val(18);
+    [[maybe_unused]] constexpr uint32_t num_kv_heads = get_compile_time_arg_val(19);
+    [[maybe_unused]] constexpr uint32_t nslots = get_compile_time_arg_val(20);
+    [[maybe_unused]] constexpr uint32_t num_links = get_compile_time_arg_val(21);
+    constexpr auto q_args = TensorAccessorArgs<22>();
+    constexpr auto kv_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
+    constexpr auto scr_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
+    constexpr auto mask_args = TensorAccessorArgs<scr_args.next_compile_time_args_offset()>();
+    constexpr auto sink_args = TensorAccessorArgs<mask_args.next_compile_time_args_offset()>();
+    constexpr auto start_args = TensorAccessorArgs<sink_args.next_compile_time_args_offset()>();
+    constexpr auto end_args = TensorAccessorArgs<start_args.next_compile_time_args_offset()>();
+    static_assert(ring_t == swa::HALO_ROWS, "window = ring = 4 tile-rows");
+
+    constexpr uint32_t tile_bytes = get_tile_size(cb_q);
+    constexpr uint32_t sink_tile_bytes = get_tile_size(cb_sink_in);
+    constexpr uint32_t win = swa::HALO_ROWS + 1;
+    constexpr uint32_t MASK_FIRST = 0, MASK_ZERO = 1, MASK_DIAG = 2, MASK_FULL = 3, MASK_COL0 = 4;
+
+    const uint32_t q_addr = get_arg_val<uint32_t>(0);
+    const uint32_t kv_addr = get_arg_val<uint32_t>(1);
+    const uint32_t scr_addr = get_arg_val<uint32_t>(2);
+    const uint32_t mask_addr = get_arg_val<uint32_t>(3);
+    const uint32_t sink_addr = get_arg_val<uint32_t>(4);
+    const uint32_t start_addr = get_arg_val<uint32_t>(5);
+    const uint32_t end_addr = get_arg_val<uint32_t>(6);
+    const uint32_t sp_row = get_arg_val<uint32_t>(7);
+    const uint32_t g = get_arg_val<uint32_t>(8);
+    const uint32_t head0 = get_arg_val<uint32_t>(9);
+    const uint32_t qt0 = get_arg_val<uint32_t>(10);
+    const uint32_t band = get_arg_val<uint32_t>(11);
+
+    const auto q_acc = TensorAccessor(q_args, q_addr, tile_bytes);
+    const auto kv_acc = TensorAccessor(kv_args, kv_addr, tile_bytes);
+    const auto scr_acc = TensorAccessor(scr_args, scr_addr, tile_bytes);
+    const auto mask_acc = TensorAccessor(mask_args, mask_addr, tile_bytes);
+    const auto sink_acc = TensorAccessor(sink_args, sink_addr, sink_tile_bytes);
+    const auto start_acc = TensorAccessor(start_args, start_addr, 64);
+    const auto end_acc = TensorAccessor(end_args, end_addr, 64);
+
+    // ---- chunk scalars ----
+    const uint32_t scalar_l1 = get_write_ptr(cb_scalar);
+    swa::issue_scalar_read(start_acc, scalar_l1);
+    swa::issue_scalar_read(end_acc, scalar_l1 + 64);
+    // ---- constants: mask table (private), col0 mask, sink tiles ----
+    cb_reserve_back(cb_mask_tbl, 5);
+    const uint32_t mask_tbl = get_write_ptr(cb_mask_tbl);
+    for (uint32_t m = 0; m < 5; ++m) {
+        noc_async_read_page(m, mask_acc, mask_tbl + m * tile_bytes);
+    }
+    cb_reserve_back(cb_sink_in, heads_per_core);
+    {
+        const uint32_t l1 = get_write_ptr(cb_sink_in);
+        for (uint32_t hh = 0; hh < heads_per_core; ++hh) {
+            noc_async_read_page(head0 + hh, sink_acc, l1 + hh * sink_tile_bytes);
+        }
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_sink_in, heads_per_core);
+    cb_reserve_back(cb_col0, 1);
+    noc_async_read(get_noc_addr(mask_tbl + MASK_COL0 * tile_bytes), get_write_ptr(cb_col0), tile_bytes);
+    noc_async_read_barrier();
+    cb_push_back(cb_col0, 1);
+    dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(1.0f);
+
+    const swa::Chunk ch = swa::make_chunk(swa::scalar_at(scalar_l1), swa::scalar_at(scalar_l1 + 64), rows);
+
+    // ---- pass 1: window base row of every query tile -> cb_meta ----
+    cb_reserve_back(cb_meta, 1);
+    {
+        volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta));
+        uint32_t emitted = 0;
+        uint32_t prev_run = 0xFFFFFFFF;
+        for (uint32_t i = 0; i < band; ++i) {
+            const uint32_t run = ch.run_of_row(sp_row, (qt0 + i) * swa::TILE);
+            if (run != prev_run) {
+                meta[i] = emitted;
+                emitted += win;
+            } else {
+                meta[i] = emitted - swa::HALO_ROWS;
+                emitted += 1;
+            }
+            prev_run = run;
+        }
+    }
+    cb_push_back(cb_meta, 1);
+
+    volatile tt_l1_ptr uint32_t* halo_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_halo_id));
+    volatile tt_l1_ptr uint32_t* ring_sem =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ring_old_id));
+    bool halo_ready = false;
+    bool ring_ready = false;
+
+    // One window row (k | v of position tile t) for a query tile of run x whose run starts at p_run.
+    auto load_row = [&](int32_t t, uint32_t x, int32_t p_run) {
+        cb_reserve_back(cb_k, d_t);
+        cb_reserve_back(cb_v, v_t);
+        const uint32_t k_l1 = get_write_ptr(cb_k);
+        const uint32_t v_l1 = get_write_ptr(cb_v);
+        bool from_scratch = false;
+        uint32_t page0 = 0;
+        if (t >= p_run) {
+            const uint32_t lt = static_cast<uint32_t>(ch.local_row_of_pos(sp_row, t)) / swa::TILE;
+            page0 = (g * q_rows_t + lt) * kv_t;
+        } else if (t < ch.s) {
+            if (!ring_ready) {
+                noc_semaphore_wait_min(ring_sem, 1);
+                ring_ready = true;
+            }
+            const uint32_t slot =
+                swa::SLOT_RING_OLD + static_cast<uint32_t>(t - ch.s + static_cast<int32_t>(swa::WINDOW)) / swa::TILE;
+            page0 = (g * nslots + slot) * kv_t;
+            from_scratch = true;
+        } else {
+            if (!halo_ready) {
+                noc_semaphore_wait_min(halo_sem, num_links);
+                halo_ready = true;
+            }
+            const uint32_t slot = swa::SLOT_HALO + swa::HALO_ROWS * x +
+                                  static_cast<uint32_t>(t - (p_run - static_cast<int32_t>(swa::WINDOW))) / swa::TILE;
+            page0 = (g * nslots + slot) * kv_t;
+            from_scratch = true;
+        }
+        for (uint32_t c = 0; c < d_t; ++c) {
+            if (from_scratch) {
+                noc_async_read_page(page0 + c, scr_acc, k_l1 + c * tile_bytes);
+            } else {
+                noc_async_read_page(page0 + c, kv_acc, k_l1 + c * tile_bytes);
+            }
+        }
+        for (uint32_t c = 0; c < v_t; ++c) {
+            if (from_scratch) {
+                noc_async_read_page(page0 + d_t + c, scr_acc, v_l1 + c * tile_bytes);
+            } else {
+                noc_async_read_page(page0 + d_t + c, kv_acc, v_l1 + c * tile_bytes);
+            }
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_k, d_t);
+        cb_push_back(cb_v, v_t);
+    };
+
+    // ---- pass 2: stream rows, masks and q in the order compute consumes them ----
+    uint32_t prev_run = 0xFFFFFFFF;
+    for (uint32_t i = 0; i < band; ++i) {
+        const uint32_t qt = qt0 + i;
+        const int32_t lr = static_cast<int32_t>(qt * swa::TILE);
+        const uint32_t run = ch.run_of_row(sp_row, lr);
+        const int32_t p0 = ch.pos_of_row(sp_row, lr);
+        const int32_t p_run = ch.run_start(sp_row, run);
+        if (run != prev_run) {
+            for (uint32_t k = 0; k < swa::HALO_ROWS; ++k) {
+                load_row(p0 - static_cast<int32_t>(swa::WINDOW) + static_cast<int32_t>(k * swa::TILE), run, p_run);
+            }
+        }
+        load_row(p0, run, p_run);
+        prev_run = run;
+
+        // masks of this query tile's 5 key tiles
+        cb_reserve_back(cb_mask, win);
+        {
+            const uint32_t l1 = get_write_ptr(cb_mask);
+            for (uint32_t j = 0; j < win; ++j) {
+                const int32_t t = p0 - static_cast<int32_t>(swa::WINDOW) + static_cast<int32_t>(j * swa::TILE);
+                uint32_t m = MASK_ZERO;
+                if (t < 0) {
+                    m = MASK_FULL;
+                } else if (j == 0) {
+                    m = MASK_FIRST;
+                } else if (j == win - 1) {
+                    m = MASK_DIAG;
+                }
+                noc_async_read(get_noc_addr(mask_tbl + m * tile_bytes), l1 + j * tile_bytes, tile_bytes);
+            }
+            noc_async_read_barrier();
+        }
+        cb_push_back(cb_mask, win);
+
+        for (uint32_t hh = 0; hh < heads_per_core; ++hh) {
+            cb_reserve_back(cb_q, d_t);
+            const uint32_t l1 = get_write_ptr(cb_q);
+            const uint32_t page0 = ((head0 + hh) * q_rows_t + qt) * d_t;
+            for (uint32_t c = 0; c < d_t; ++c) {
+                noc_async_read_page(page0 + c, q_acc, l1 + c * tile_bytes);
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_q, d_t);
+        }
+    }
+}
