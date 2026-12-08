@@ -22,11 +22,17 @@ argpack (DSV41_DRAFT_ARGPACK): the stock ``DSV41DeviceHead.sample_pair_rm(tile_p
 confbf (DSV41_DRAFT_CONFBF): the confidence head on bf16 operands vs the stock fp32 operands at R = 5 / 10 / 20, fp32 output bits.
 routerpre (DSV41_DRAFT_ROUTER_PRE): DraftGate's two adds vs ``router_pre`` at T = 5 / 10 / 20 (gate matmul output, special logits).
 confq (DSV41_DRAFT_CONFQ): the confidence quantization chain vs ``conf_quant`` at R = 5 / 10 / 20, uint32 outputs (special logits too).
+headap (DSV41_HEAD_ARGPACK): the verify sampler sample_global vs argtile + pair_tok at T = 4 / 6 / 8 / 12 / 16 / 24, 8 vocab columns, all-gather
+    on the host; pair tiles and tokens compared.
+acceptf (DSV41_SPEC_ACCEPT_FUSE): SpecDecoder._accept_commit_draft's accept chain vs ``accept_glue`` at U = 1 / 2 / 4 x n = 4 / 6 (force, cap,
+    keff cases); commit index, frontier, bonus token and pack compared.
+headnorm (DSV41_HEAD_NORMAPPLY): the verify head's norm tail (add eps, rsqrt, multiply, multiply, typecast) vs ``head_norm_apply`` at
+    T = 4 / 6 / 8 / 12 / 16 / 24, bf16 bits.
 sdpa (only when DRAFT_ONLY names it): the drafter's paged SDPA over DRAFT_SDPA_CFGS (k_chunk x cores per head, default 64x1 (served), 32x1,
     96x1, 192x1, 64x2, 192x2) at T_d = 5 / 10 / 20: time, bit-exactness vs the served config, PCC vs a float64 reference (numerics decision).
 Comparison: integer views of bf16 / fp32 (catches -0.0 vs +0.0); rows the consumer reads (post: rows < T of the concat; qkv: the 9 head rows).
 Time: each variant captured DRAFT_K times in one trace, DRAFT_REPS replays (median of 3) -> ms per call.
-Env: DRAFT_ONLY (comma list of post / qkv / kvw / wmrows / roperows / statefuse / pairselt / argpack / norms / stream4 / madd / confbf / routerpre / confq / sdpa), DRAFT_L1_FILL_TILES (norms: L1 filler tiles per bank), DRAFT_K (default 32), DRAFT_REPS (default 20), DRAFT_OUT (json results file).
+Env: DRAFT_ONLY (comma list of post / qkv / kvw / wmrows / roperows / statefuse / pairselt / argpack / norms / stream4 / madd / confbf / routerpre / confq / headap / acceptf / headnorm / lmhead / sdpa), DRAFT_L1_FILL_TILES (norms: L1 filler tiles per bank), DRAFT_K (default 32), DRAFT_REPS (default 20), DRAFT_OUT (json results file).
 """
 
 import json
@@ -57,7 +63,7 @@ from ttnn import _ttnn
 
 K = int(os.environ.get("DRAFT_K", "32"))
 REPS = int(os.environ.get("DRAFT_REPS", "20"))
-ONLY = os.environ.get("DRAFT_ONLY", "post,qkv,kvw,wmrows,roperows,statefuse,pairselt,argpack,norms,stream4,madd,confbf,routerpre,confq").split(",")
+ONLY = os.environ.get("DRAFT_ONLY", "post,qkv,kvw,wmrows,roperows,statefuse,pairselt,argpack,norms,stream4,madd,confbf,routerpre,confq,headap,acceptf,headnorm,colltail,tapcat").split(",")
 OUT = os.environ.get("DRAFT_OUT", "")
 SERVED_TD = (5, 10, 20)
 SERVED_U = (1, 2, 4)
@@ -1139,3 +1145,540 @@ def test_confq_one_chip(mesh_device):
                 ms1, p1 = _trace_ms(md, fused)
                 row.update(stock_ms=round(ms0, 4), stock_programs=p0, fused_ms=round(ms1, 4), fused_programs=p1)
             _save("confq", row)
+
+
+class _Head:
+    """DSV41DeviceHead stand-in with the served mesh's 8 vocab columns: the stock and fused sample_global paths on one chip."""
+
+    cols = 8
+    shard = V8
+    sample_global = DSV41DeviceHead.sample_global
+    sample_global_rm = DSV41DeviceHead.sample_global_rm
+
+
+class _Gathered(Exception):
+    pass
+
+
+class _HostGather:
+    """mesh_config stand-in for the 8-column all-gather on one chip: records every gathered piece and returns ``ret`` (the 8 columns' pieces
+    concatenated on the host and uploaded); while ``ret`` is unset the call stops there (raises _Gathered)."""
+
+    def __init__(self):
+        self.rec, self.ret = [], None
+
+    def allgather(self, t, ccl, axis, dim, **kw):
+        self.rec.append(t)
+        if self.ret is None:
+            raise _Gathered
+        return self.ret
+
+    def collect(self, md, head, lts):
+        for lt in lts:
+            try:
+                head.sample_global(lt, self, None)
+            except _Gathered:
+                pass
+        self.ret = _gathered(md, self.rec[:8])
+
+
+def _gathered(md, pieces):
+    return _up(md, torch.cat([_host(p).float() for p in pieces], dim=3), dtype=ttnn.float32)
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("device_params", PARAMS, indirect=True)
+@torch.no_grad()
+def test_head_argpack_one_chip(mesh_device):
+    """DSV41_HEAD_ARGPACK: DSV41DeviceHead.sample_global (served DSV41_SAMPLE_V2 path) vs argtile + pair_tok at the verify rows T = U (k + 1) of
+    B = 4 / 8 / 16 x k = 3 / 5, 8 vocab columns of V = 16160 (the all-gather done on the host). Compared: each column's pair tile (padded rows
+    too) against sample_pair_rm(tile_pairs=True), and the tokens against the stock tokens (and torch.argmax over the full row as a sanity
+    check). Cases: random, ties (equal maxima inside a column and across columns), signed zeros, -inf rows, bf16-rounded logits, a NaN.
+    Time: the local half + pair reduction per call, without the all-gather (stock 2-wide gather 48.8 us vs lean tile-pair 14.2 us, measured
+    elsewhere)."""
+    if "headap" not in ONLY:
+        pytest.skip("DRAFT_ONLY")
+    md = mesh_device
+    head = _Head()
+    ok_all = True
+    for T in (4, 6, 8, 12, 16, 24):
+        for case in ("random", "ties", "zeros", "neg_inf", "bf16", "nan"):
+            g = torch.Generator().manual_seed(1700 + T * 10 + len(case))
+            full = torch.randn(T, 8 * V8, generator=g) * 6.0
+            if case == "ties":
+                full[:, [V8 + 8191, V8 + 100, 3 * V8 + 7, 5 * V8 + 12345, 7 * V8 + V8 - 1]] = 90.0
+            elif case == "zeros":
+                full = -torch.rand(T, 8 * V8, generator=g) - 1.0
+                full[:, 600] = -0.0
+                full[:, 700] = 0.0
+                full[:, V8 + 9000] = 0.0
+                full[:, 2 * V8 + 500] = -0.0
+            elif case == "neg_inf":
+                full[...] = float("-inf")
+            elif case == "bf16":
+                full = (torch.randn(T, 8 * V8, generator=g) * 2.0).to(torch.bfloat16).float()
+            elif case == "nan":
+                full[T // 2, 4 * V8 + 50] = float("nan")
+            lts = [_up(md, full[:, c * V8 : (c + 1) * V8].reshape(1, 1, T, V8), dtype=ttnn.float32) for c in range(8)]
+            os.environ["DSV41_HEAD_ARGPACK"] = "0"
+            ok_tiles, why_tiles = True, []
+            for c, lt in enumerate(lts):
+                rm = ttnn.to_layout(lt, ttnn.ROW_MAJOR_LAYOUT)
+                s = _host_padded(DSV41DeviceHead.sample_pair_rm(None, rm, _NoGather(), None, tile_pairs=True))
+                f = _host_padded(DF.argtile(lt))
+                ok, why = _cmp(s, f)
+                if not ok:
+                    ok_tiles = False
+                    why_tiles.append(f"col {c}: {why}")
+                ttnn.deallocate(rm)
+            gs = _HostGather()
+            gs.collect(md, head, lts)
+            tok_s = _host(head.sample_global(lts[0], gs, None))
+            os.environ["DSV41_HEAD_ARGPACK"] = "1"
+            gf = _HostGather()
+            gf.collect(md, head, lts)
+            tok_f = _host(head.sample_global(lts[0], gf, None))
+            f2 = _host(head.sample_global(lts[0], gf, None))
+            os.environ["DSV41_HEAD_ARGPACK"] = "0"
+            ok_tok, why_tok = _cmp(tok_s, tok_f)
+            ref = torch.argmax(full, dim=-1).to(torch.int64)
+            row = dict(
+                T=T,
+                case=case,
+                bitexact=ok_tok and ok_tiles,
+                tokens=why_tok,
+                pair_tiles="bit-exact" if ok_tiles else why_tiles[:3],
+                repeat_equal=torch.equal(tok_f, f2),
+                stock_eq_torch=torch.equal(tok_s.reshape(-1).to(torch.int64), ref),
+                fused_shape=list(tok_f.shape),
+            )
+            if not ok_tok:
+                row["stock"] = tok_s.reshape(-1).tolist()[:8]
+                row["fused"] = tok_f.reshape(-1).tolist()[:8]
+            if case == "random":
+                gs.rec, gf.rec = [], []
+
+                def stock():
+                    gs.rec.clear()
+                    return head.sample_global(lts[0], gs, None)
+
+                def fused():
+                    gf.rec.clear()
+                    os.environ["DSV41_HEAD_ARGPACK"] = "1"
+                    try:
+                        return head.sample_global(lts[0], gf, None)
+                    finally:
+                        os.environ["DSV41_HEAD_ARGPACK"] = "0"
+
+                ms_s, p_s = _trace_ms(md, stock)
+                ms_f, p_f = _trace_ms(md, fused)
+                tf = lambda: DF.argtile(lts[0])  # noqa: E731
+                ms_l, _ = _trace_ms(md, tf)
+                row.update(
+                    stock_ms=round(ms_s, 4), stock_progs=p_s, fused_ms=round(ms_f, 4), fused_progs=p_f, argtile_ms=round(ms_l, 4)
+                )
+            _save("headap", row)
+            ok_all &= ok_tok and ok_tiles and row["repeat_equal"]
+            for t in lts + [gs.ret, gf.ret]:
+                ttnn.deallocate(t)
+    assert ok_all
+
+
+class _FakeDrafter:
+    conf_q = None
+
+    def __init__(self, got, drafts):
+        self.got, self.drafts = got, drafts
+
+    def write_main_full(self, hidden, pos, f):
+        self.got["f_wm"] = f
+
+    def draft_full(self, t, f):
+        self.got["t"], self.got["f"] = t, f
+        return None, self.drafts
+
+
+def _fake_spec(md, U, n, force, cap, keff):
+    from models.demos.blackhole.deepseek_v41_flash.tt import spec_decoder as SD
+
+    class S:
+        _accept_commit_draft = SD.SpecDecoder._accept_commit_draft
+        _commit_draft = SD.SpecDecoder._commit_draft
+
+        def commit(self, m):
+            self.got["idx3"] = m
+
+    s = S()
+    s.U, s.n, s.keff, s.stop_after, s.layers, s.draft_on, s.got = U, n, keff, None, [], True, {}
+    c = lambda t, dt, lay: ttnn.from_torch(t, device=md, dtype=dt, layout=lay, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(md))  # noqa: E731
+    s.arange_n = c(torch.arange(n, dtype=torch.float32).reshape(1, n), ttnn.float32, ttnn.TILE_LAYOUT)
+    s.force = c(torch.tensor(force, dtype=torch.float32).reshape(U, 1), ttnn.float32, ttnn.TILE_LAYOUT)
+    s.cap = None if cap is None else c(torch.tensor(cap, dtype=torch.float32).reshape(U, 1), ttnn.float32, ttnn.TILE_LAYOUT)
+    s.drafter = _FakeDrafter(s.got, c(torch.arange(5 * U, dtype=torch.int32).reshape(5 * U, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT))
+    return s
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("device_params", PARAMS, indirect=True)
+@torch.no_grad()
+def test_accept_fuse_one_chip(mesh_device):
+    """DSV41_SPEC_ACCEPT_FUSE: SpecDecoder._accept_commit_draft (served DSV41_SPEC_ACCEPT_VEC / COMMIT_GATHER, structured-spec cap) with the
+    stock accept chain vs ``accept_glue`` at U = 1 / 2 / 4 users per mesh row x n = 4 / 6 rows per user: the commit index, write_main's and
+    draft_full's frontier / bonus token and the pack compared bit for bit. Cases: leading-match counts 0 .. n - 1, force (-1, values, -0.0),
+    cap (none, 99, small), keff."""
+    if "acceptf" not in ONLY:
+        pytest.skip("DRAFT_ONLY")
+    md = mesh_device
+    env = {k: os.environ.get(k) for k in ("DSV41_SPEC_ACCEPT_VEC", "DSV41_SPEC_COMMIT_GATHER", "DSV41_SPEC_ACCEPT_FUSE")}
+    os.environ["DSV41_SPEC_ACCEPT_VEC"] = "1"
+    os.environ["DSV41_SPEC_COMMIT_GATHER"] = "1"
+    ok_all = True
+    try:
+        for U in SERVED_U:
+            for n in (4, 6):
+                T = U * n
+                cases = [
+                    ("random", [-1.0] * U, [99.0] * U, None),
+                    ("nocap", [-1.0] * U, None, None),
+                    ("cap", [-1.0] * U, [float(u % 3) for u in range(U)], None),
+                    ("force", [float((u * 2) % n) if u % 2 == 0 else -1.0 for u in range(U)], [99.0] * U, None),
+                    ("force_neg0", [-0.0] + [-1.0] * (U - 1), [99.0] * U, None),
+                    ("force_big", [float(n + 1)] + [-1.0] * (U - 1), [99.0] * U, None),
+                    ("keff", [-1.0] * U, [99.0] * U, 2),
+                ]
+                for case, force, cap, keff in cases:
+                    g = torch.Generator().manual_seed(2100 + 10 * T + len(case))
+                    a = torch.randint(0, 129280, (T,), generator=g, dtype=torch.int32)
+                    x = torch.randint(0, 129280, (T,), generator=g, dtype=torch.int32)
+                    for u in range(U):
+                        mu = (u + len(case)) % n  # leading matches of user u
+                        for j in range(mu):
+                            x[u * n + j + 1] = a[u * n + j]
+                    pos = torch.randint(0, 1 << 20, (T,), generator=g, dtype=torch.int32)
+                    ctrl = torch.zeros(T, 32, dtype=torch.int32)
+                    ctrl[:, 0], ctrl[:, 1] = x, pos
+                    ctrl_t = ttnn.from_torch(ctrl, device=md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(md))
+                    a_t = ttnn.from_torch(a.reshape(T, 1), device=md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(md))
+                    tokens = ttnn.typecast(ttnn.slice(ctrl_t, [0, 0], [T, 1]), ttnn.uint32)
+                    res = {}
+                    for arm in ("stock", "fused"):
+                        os.environ["DSV41_SPEC_ACCEPT_FUSE"] = "1" if arm == "fused" else "0"
+                        s = _fake_spec(md, U, n, force, cap, keff)
+                        s.pos = ttnn.reshape(ttnn.slice(ctrl_t, [0, 1], [T, 2]), [T])
+                        pack = s._accept_commit_draft(a_t, tokens, "hidden", None)
+                        res[arm] = {k: _host(v) for k, v in s.got.items()}
+                        res[arm]["pack"] = _host(pack)
+                        res[arm]["s"] = s
+                    why, ok = {}, True
+                    for k in ("idx3", "f_wm", "t", "f", "pack"):
+                        o, w = _cmp(res["stock"][k], res["fused"][k])
+                        why[k] = w
+                        ok &= o
+                    row = dict(U=U, n=n, case=case, bitexact=ok, why=why)
+                    row["m_stock"] = res["stock"]["pack"].reshape(-1)[T : T + U].tolist()
+                    row["m_fused"] = res["fused"]["pack"].reshape(-1)[T : T + U].tolist()
+                    if case == "random":
+                        def run(arm):
+                            s = res[arm]["s"]
+                            os.environ["DSV41_SPEC_ACCEPT_FUSE"] = "1" if arm == "fused" else "0"
+                            try:
+                                return s._accept_commit_draft(a_t, tokens, "hidden", None)
+                            finally:
+                                os.environ["DSV41_SPEC_ACCEPT_FUSE"] = "0"
+
+                        ms0, p0 = _trace_ms(md, lambda: run("stock"))
+                        ms1, p1 = _trace_ms(md, lambda: run("fused"))
+                        row.update(stock_ms=round(ms0, 4), stock_programs=p0, fused_ms=round(ms1, 4), fused_programs=p1)
+                    _save("acceptf", row)
+                    ok_all &= ok
+    finally:
+        for k, v in env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    assert ok_all
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("device_params", PARAMS, indirect=True)
+@torch.no_grad()
+def test_lm_head_cfg_one_chip(mesh_device):
+    """LM head matmul (only when DRAFT_ONLY names lmhead): x [1,1,T,5120] bf16 @ the bfp8 vocab slice [1,1,5120,16160] -> fp32 with the
+    head's compute config (HiFi2, fp32 dest, packer L1 accumulation), ttnn's own program config (served) vs 1D multicast configs
+    (per_core_N x in0_block_w, env DRAFT_LMH_CFGS 'pn:bw,...'), at the verify rows T = 8 / 16 / 24 and the drafter rows 5 / 10 / 20:
+    time per call and bit-exactness against the served config (the K grouping of the L1 accumulation decides the bits)."""
+    if "lmhead" not in ONLY:
+        pytest.skip("DRAFT_ONLY")
+    from models.demos.blackhole.deepseek_v41_flash.tt.shared_expert_v2 import _cfg1d
+
+    md = mesh_device
+    g = torch.Generator().manual_seed(1900)
+    w = ttnn.from_torch(
+        (torch.randn(1, 1, 5120, V8, generator=g) * 0.02).to(torch.bfloat16),
+        device=md,
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+    )
+    ckc = ttnn.init_device_compute_kernel_config(
+        md.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+    )
+    grid = md.compute_with_storage_grid_size()
+    cfgs = [tuple(int(v) for v in c.split(":")) for c in os.environ.get("DRAFT_LMH_CFGS", "4:1,4:2,4:4,4:5,4:8,4:10,4:16,4:20,4:32,5:1,5:4,5:5,5:8,5:10,5:16,5:20,5:32,5:40").split(",")]
+    for T in [int(v) for v in os.environ.get("DRAFT_LMH_T", "8,16,24,5,10,20").split(",")]:
+        x = _up(md, torch.randn(1, 1, T, 5120, generator=g))
+        ref = _host(ttnn.matmul(x, w, compute_kernel_config=ckc, dtype=ttnn.float32))
+        ms0, p0 = _trace_ms(md, lambda: ttnn.matmul(x, w, compute_kernel_config=ckc, dtype=ttnn.float32))
+        _save("lmhead", dict(T=T, cfg="served", ms=round(ms0, 4), programs=p0))
+        for pn, bw in cfgs:
+            try:
+                pc = _cfg1d((grid.x, grid.y), V8 // 32, pn, 160, bw)
+                run = lambda: ttnn.matmul(x, w, compute_kernel_config=ckc, dtype=ttnn.float32, program_config=pc)  # noqa: E731
+                ok, why = _cmp(ref, _host(run()))
+                ms, p = _trace_ms(md, run)
+                row = dict(T=T, cfg=f"1d pn{pn} bw{bw}", ms=round(ms, 4), programs=p, bitexact_vs_served=ok, diff=why)
+            except Exception as e:  # a config the matmul rejects (L1 size, divisibility) is reported, not fatal
+                row = dict(T=T, cfg=f"1d pn{pn} bw{bw}", error=str(e).splitlines()[0][:200])
+            _save("lmhead", row)
+        ttnn.deallocate(x)
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("device_params", PARAMS, indirect=True)
+@torch.no_grad()
+def test_lm_head_dram_sharded_one_chip(mesh_device):
+    """LM head as a DRAM-sharded matmul (only when DRAFT_ONLY names lmhds): the bfp8 vocab slice padded to NP columns (zero tiles, real
+    tiles unchanged; NP = 8 banks x a shard width divisible by the readers per bank) width-sharded over the DRAM banks, x L1 width-sharded over
+    nc cores, in0_block_w 2 (the served 1D config's K grouping, which the packer L1 accumulation turns into the bits), HiFi2 / fp32 dest /
+    packer L1 acc as the head, num_workers_per_dram_bank in DRAFT_LMHDS_WPB (Blackhole: 2 or 3 readers split a bank's columns). Bits of the
+    16160 real columns vs the served matmul, and time per call: the matmul alone (x already sharded) and the chain (x to L1 shards, matmul,
+    back to DRAM interleaved, slice)."""
+    if "lmhds" not in ONLY:
+        pytest.skip("DRAFT_ONLY")
+    md = mesh_device
+    g = torch.Generator().manual_seed(1950)
+    wt = (torch.randn(1, 1, 5120, V8, generator=g) * 0.02).to(torch.bfloat16)
+    w = ttnn.from_torch(wt, device=md, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(md))
+    nb = md.dram_grid_size().x * md.dram_grid_size().y
+    dram_crs = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(md.dram_grid_size().x - 1, md.dram_grid_size().y - 1))}
+    )
+    ckc = ttnn.init_device_compute_kernel_config(
+        md.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+    )
+    bws = [int(v) for v in os.environ.get("DRAFT_LMHDS_BW", "2").split(",")]
+    wpbs = [int(v) for v in os.environ.get("DRAFT_LMHDS_WPB", "1,2,3").split(",")]
+    ncs = [int(v) for v in os.environ.get("DRAFT_LMHDS_NC", "8,16").split(",")]
+    wds = {}
+    for wpb in wpbs:
+        sw = -(-(V8 // 32) // (nb * wpb)) * wpb  # shard width in tiles per bank
+        NP = nb * sw * 32
+        wds[wpb] = (NP, ttnn.from_torch(
+            torch.nn.functional.pad(wt, (0, NP - V8)),
+            device=md,
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(dram_crs, (5120, NP // nb), ttnn.ShardOrientation.ROW_MAJOR)
+            ),
+            mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+        ))
+    for T in [int(v) for v in os.environ.get("DRAFT_LMH_T", "8,16,24,5,10,20").split(",")]:
+        x = _up(md, torch.randn(1, 1, T, 5120, generator=g))
+        served = lambda: ttnn.matmul(x, w, compute_kernel_config=ckc, dtype=ttnn.float32)  # noqa: E731
+        ref = _host(served())
+        ms0, p0 = _trace_ms(md, served)
+        _save("lmhds", dict(T=T, cfg="served", ms=round(ms0, 4), programs=p0))
+        for wpb in wpbs:
+            NP, w_ds = wds[wpb]
+            for nc in ncs:
+                crs = ttnn.num_cores_to_corerangeset(nc, md.compute_with_storage_grid_size(), row_wise=True)
+                sh = lambda width, nc=nc, crs=crs: ttnn.MemoryConfig(  # noqa: E731
+                    ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(crs, (32, width // nc), ttnn.ShardOrientation.ROW_MAJOR)
+                )
+                for bw in bws:
+                    tag = f"dram_sharded wpb{wpb} nc{nc} bw{bw} NP{NP}"
+                    try:
+                        pc = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
+                            in0_block_w=bw, per_core_M=1, per_core_N=NP // 32 // (nb * wpb), fused_activation=None, num_workers_per_dram_bank=wpb
+                        )
+                        xs = ttnn.to_memory_config(x, sh(5120))
+                        mm = lambda xs=xs, pc=pc, sh=sh, w_ds=w_ds, NP=NP: ttnn.matmul(  # noqa: E731
+                            xs, w_ds, program_config=pc, compute_kernel_config=ckc, memory_config=sh(NP), dtype=ttnn.float32
+                        )
+
+                        def chain(pc=pc, sh=sh, w_ds=w_ds, NP=NP):
+                            y = ttnn.matmul(
+                                ttnn.to_memory_config(x, sh(5120)), w_ds, program_config=pc, compute_kernel_config=ckc, memory_config=sh(NP),
+                                dtype=ttnn.float32,
+                            )
+                            return ttnn.slice(ttnn.to_memory_config(y, ttnn.DRAM_MEMORY_CONFIG), [0, 0, 0, 0], [1, 1, T, V8])
+
+                        ok, why = _cmp(ref, _host(chain()))
+                        ms1, p1 = _trace_ms(md, mm)
+                        ms2, p2 = _trace_ms(md, chain)
+                        row = dict(T=T, cfg=tag, mm_ms=round(ms1, 4), chain_ms=round(ms2, 4), chain_programs=p2, bitexact_vs_served=ok, diff=why)
+                        ttnn.deallocate(xs)
+                    except Exception as e:  # a config the matmul rejects is reported, not fatal
+                        row = dict(T=T, cfg=tag, error=str(e).splitlines()[0][:200])
+                    _save("lmhds", row)
+        ttnn.deallocate(x)
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("device_params", PARAMS, indirect=True)
+@torch.no_grad()
+def test_head_norm_one_chip(mesh_device):
+    """DSV41_HEAD_NORMAPPLY: DSV41DeviceHead.forward's norm tail typecast(x * rsqrt(mean(x * x) + eps) * w, bf16) vs ``head_norm_apply`` at
+    T = 4 / 6 / 8 / 12 / 16 / 24 (x = bf16-rounded collapse rows in fp32, as the head builds it; fp32 weight, eps 1e-6); bf16 output bits,
+    padding rows too. Cases: random, wide (rows of very different scale), zero row."""
+    if "headnorm" not in ONLY:
+        pytest.skip("DRAFT_ONLY")
+    md = mesh_device
+    eps = 1e-6
+    ok_all = True
+    g = torch.Generator().manual_seed(2300)
+    w = _up(md, (torch.rand(1, 1, 1, 5120, generator=g) * 2.0).reshape(1, 1, 1, 5120), dtype=ttnn.float32)
+    w_rows = ttnn.repeat(w, [1, 1, 32, 1])
+    for T in (4, 6, 8, 12, 16, 24):
+        for case in ("random", "wide", "zero_row"):
+            xh = torch.randn(1, 1, T, 5120, generator=g) * 3.0
+            if case == "wide":
+                xh *= torch.logspace(-3, 3, T).reshape(1, 1, T, 1)
+            elif case == "zero_row":
+                xh[0, 0, 0] = 0.0
+            x = _up(md, xh.to(torch.bfloat16).float(), dtype=ttnn.float32)
+            ms = ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True)
+            stock = lambda: ttnn.typecast(ttnn.multiply(ttnn.multiply(x, ttnn.rsqrt(ttnn.add(ms, eps))), w), ttnn.bfloat16)  # noqa: E731
+            fused = lambda: DF.head_norm_apply(x, ms, w_rows, eps)  # noqa: E731
+            assert DF.head_norm_ok(x, ms, w)
+            ok, why = _cmp(_host_padded(stock()), _host_padded(fused()))
+            okl, whyl = _cmp(_host(stock()), _host(fused()))
+            row = dict(T=T, case=case, bitexact=okl, padded_bitexact=ok, why=whyl, why_padded=why)
+            if case == "random":
+                ms0, p0 = _trace_ms(md, stock)
+                ms1, p1 = _trace_ms(md, fused)
+                row.update(stock_ms=round(ms0, 4), stock_programs=p0, fused_ms=round(ms1, 4), fused_programs=p1)
+            _save("headnorm", row)
+            ok_all &= okl
+            ttnn.deallocate(x)
+            ttnn.deallocate(ms)
+    assert ok_all
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("device_params", PARAMS, indirect=True)
+@torch.no_grad()
+def test_head_colltail_one_chip(mesh_device):
+    """DSV41_HEAD_COLLTAIL: DSV41DeviceHead.forward's reshape [T,1,1,D] -> [1,1,T,D], typecast bf16 -> fp32 round trip and x * x vs
+    ``head_collapse_tail`` at T = 4 / 6 / 8 / 12 / 16 / 24 (y = the fp32 hc_pre collapse matmul of random streams); fp32 bits of x and x * x,
+    rows < T (the mean reads rows independently, the logits rows >= T are not read). Cases: random, special (rounding ties, -0.0, +-inf, NaN,
+    denormals, values near the bf16 max)."""
+    if "colltail" not in ONLY:
+        pytest.skip("DRAFT_ONLY")
+    md = mesh_device
+    ok_all = True
+    g = torch.Generator().manual_seed(2400)
+    ckc32 = ttnn.init_device_compute_kernel_config(
+        md.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+    )
+    for T in (4, 6, 8, 12, 16, 24):
+        for case in ("random", "special"):
+            if case == "random":
+                pre = _up(md, torch.rand(T, 1, 1, 4, generator=g), dtype=ttnn.float32)
+                st = _up(md, torch.randn(T, 1, 4, 5120, generator=g) * 2.0, dtype=ttnn.float32)
+                y = ttnn.matmul(pre, st, compute_kernel_config=ckc32)
+            else:
+                yh = torch.randn(T, 1, 1, 5120, generator=g) * 2.0
+                bits = yh.view(torch.int32)
+                bits[..., 0:64] = (bits[..., 0:64] & ~0xFFFF) | 0x8000  # exact ties: round half to even
+                bits[..., 64:128] = (bits[..., 64:128] & ~0xFFFF) | 0x7FFF
+                yh[..., 128] = -0.0
+                yh[..., 129] = float("inf")
+                yh[..., 130] = float("-inf")
+                yh[..., 131] = float("nan")
+                yh[..., 132:140] = torch.tensor([1e-40, -1e-40, 1e-39, 3e38, -3e38, 3.3895e38, 1.0e-45, 0.0])
+                y = _up(md, yh, dtype=ttnn.float32)
+            assert DF.head_colltail_ok(y)
+
+            def stock():
+                x = ttnn.typecast(ttnn.typecast(ttnn.reshape(y, [1, 1, T, 5120]), ttnn.bfloat16), ttnn.float32)
+                return x, ttnn.multiply(x, x)
+
+            fused = lambda: DF.head_collapse_tail(y)  # noqa: E731
+            sx, sxx = stock()
+            fx, fxx = fused()
+            okx, whyx = _cmp(_host(sx), _host(fx))
+            okxx, whyxx = _cmp(_host(sxx), _host(fxx))
+            row = dict(T=T, case=case, bitexact=okx and okxx, x=whyx, xx=whyxx)
+            if not (okx and okxx):
+                row.update(x_bits=_diff_bits(_host(sx), _host(fx)), xx_bits=_diff_bits(_host(sxx), _host(fxx)))
+            if case == "special":  # the DST-only variant (ct_compute.cpp), for the record
+                vx, vxx = DF.head_collapse_tail(y, mid=False)
+                okv = _cmp(_host(sx), _host(vx))[0] and _cmp(_host(sxx), _host(vxx))[0]
+                row.update(dst_only_bitexact=okv, dst_only_x_bits=_diff_bits(_host(sx), _host(vx)), dst_only_xx_bits=_diff_bits(_host(sxx), _host(vxx)))
+                for t in (vx, vxx):
+                    ttnn.deallocate(t)
+            if case == "random":
+                ms0, p0 = _trace_ms(md, stock)
+                ms1, p1 = _trace_ms(md, fused)
+                row.update(stock_ms=round(ms0, 4), stock_programs=p0, fused_ms=round(ms1, 4), fused_programs=p1)
+            _save("colltail", row)
+            ok_all &= okx and okxx
+            for t in (sx, sxx, fx, fxx, y):
+                ttnn.deallocate(t)
+    assert ok_all
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("device_params", PARAMS, indirect=True)
+@torch.no_grad()
+def test_tapcat_one_chip(mesh_device):
+    """DSV41_SPEC_TAPCAT: SpecDecoder._hidden's typecast(concat([reshape(mean(x, dim=2), [1,1,T,D])] x 3, dim=3), bf16) vs
+    ``tap_concat`` of the three [T,1,1,D] means at T = 4 / 6 / 8 / 12 / 16 / 24 (x = random fp32 streams [T,1,4,5120]); bf16 bits, rows < T
+    and the padded tiles. Cases: random, special (rounding ties, -0.0, +-inf, NaN, denormals in the taps)."""
+    if "tapcat" not in ONLY:
+        pytest.skip("DRAFT_ONLY")
+    md = mesh_device
+    ok_all = True
+    g = torch.Generator().manual_seed(2500)
+    for T in (4, 6, 8, 12, 16, 24):
+        for case in ("random", "special"):
+            ms = []
+            for _ in range(3):
+                if case == "random":
+                    x = _up(md, torch.randn(T, 1, 4, 5120, generator=g) * 2.0, dtype=ttnn.float32)
+                    ms.append(ttnn.mean(x, dim=2, keepdim=True))
+                    ttnn.deallocate(x)
+                else:
+                    mh = torch.randn(T, 1, 1, 5120, generator=g)
+                    bits = mh.view(torch.int32)
+                    bits[..., 0:64] = (bits[..., 0:64] & ~0xFFFF) | 0x8000
+                    mh[..., 64] = -0.0
+                    mh[..., 65] = float("inf")
+                    mh[..., 66] = float("-inf")
+                    mh[..., 67] = float("nan")
+                    mh[..., 68:72] = torch.tensor([1e-40, -1e-40, 3.3895e38, -3.3895e38])
+                    ms.append(_up(md, mh, dtype=ttnn.float32))
+            assert DF.tap_concat_ok(ms)
+            stock = lambda: ttnn.typecast(  # noqa: E731
+                ttnn.concat([ttnn.reshape(m, [1, 1, T, 5120]) for m in ms], dim=3), ttnn.bfloat16
+            )
+            fused = lambda: DF.tap_concat(ms)  # noqa: E731
+            so, fo = stock(), fused()
+            okl, whyl = _cmp(_host(so), _host(fo))
+            okp, whyp = _cmp(_host_padded(so), _host_padded(fo))
+            row = dict(T=T, case=case, bitexact=okl, padded_bitexact=okp, why=whyl, why_padded=whyp)
+            if case == "random":
+                ms0, p0 = _trace_ms(md, stock)
+                ms1, p1 = _trace_ms(md, fused)
+                row.update(stock_ms=round(ms0, 4), stock_programs=p0, fused_ms=round(ms1, 4), fused_programs=p1)
+            _save("tapcat", row)
+            ok_all &= okl
+            for t in ms + [so, fo]:
+                ttnn.deallocate(t)
+    assert ok_all
+

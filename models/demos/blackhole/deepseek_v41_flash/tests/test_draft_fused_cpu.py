@@ -753,3 +753,426 @@ def test_conf_quant_dispatch(monkeypatch, on):
     d._conf_quant(_T(calls))
     want = ["conf_quant 10 65535.0"] if on else ["slice", "sigmoid", "multiply", "reshape", "to_layout", "typecast", "reshape"]
     assert calls == want, calls
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# DSV41_HEAD_ARGPACK: verify sampler (argtile + all-gather + pair_tok)
+# ---------------------------------------------------------------------------------------------------------------------------------
+def _okey(x):  # draft_kernels/argtile.cpp / pair_tok.cpp key()
+    m2 = (x << 1) & 0xFFFFFFFF
+    if ((m2 - 1) & 0xFFFFFFFF) >= 0xFF000000:
+        return 0xFFFFFFFF if m2 else 0x80000000
+    return x ^ ((0xFFFFFFFF if x & 0x80000000 else 0) | 0x80000000)
+
+
+_SPECIAL_BITS = [
+    0x00000000, 0x80000000, 0x00000001, 0x80000001, 0x007FFFFF, 0x807FFFFF, 0x00800000, 0x80800000, 0x3F800000, 0xBF800000,
+    0x7F7FFFFF, 0xFF7FFFFF, 0x7F800000, 0xFF800000, 0x7F800001, 0xFF800001, 0x7FC00000, 0xFFC00000, 0x7FFFFFFF, 0xFFFFFFFF,
+]
+
+
+def test_order_key_matches_argmax_greater():
+    """key(a) > key(b) is argmax_float32_greater(a, b) for every pair of special patterns (zeros, denormals, infinities, NaNs of both signs)
+    and random patterns."""
+    g = torch.Generator().manual_seed(5)
+    vals = _SPECIAL_BITS + [int(v) & 0xFFFFFFFF for v in torch.randint(-(2**31), 2**31 - 1, (300,), generator=g).tolist()]
+    for a in vals:
+        for b in vals:
+            assert (_okey(a) > _okey(b)) == _argmax_greater(a, b), (hex(a), hex(b))
+
+
+def _argtile_plan(V, ncores=130):
+    NT = V // 32
+    tpc = -(-NT // ncores)
+    return tpc, -(-NT // tpc)
+
+
+def _f32_tile_rc(off_bytes):
+    face, within = divmod(off_bytes // 4, 256)
+    r, c = divmod(within, 16)
+    fr, fc = divmod(face, 2)
+    return fr * 16 + r, fc * 16 + c
+
+
+def _argtile_mirror(lg_bits, T, V, ncores):
+    """lg_bits [T, V] int (fp32 patterns) -> the two output tiles as one [32, 64] image of the kernel's writes (sentinel -1 where nothing
+    is written)."""
+    tpc, C = _argtile_plan(V, ncores)
+    slots = [[None] * C for _ in range(T)]
+    for c in range(C):
+        j0 = c * tpc
+        nt = min(tpc, V // 32 - j0)
+        for u in range(T):
+            bk, bv, bi = _okey(NEG_INF), NEG_INF, 0
+            for t in range(nt):
+                for i in range(32):  # face A columns 0..15, then face B columns 16..31: index order
+                    x = int(lg_bits[u, (j0 + t) * 32 + i])
+                    if _okey(x) > bk:
+                        bk, bv, bi = _okey(x), x, (j0 + t) * 32 + i
+            slots[u][c] = (bv, bi)
+    img = torch.full((32, 64), -1, dtype=torch.int64)
+
+    def write(tile, off, piece):  # piece: words, contiguous from byte offset off of fp32 tile `tile`
+        for k, w in enumerate(piece):
+            r, cc = _f32_tile_rc(off + 4 * k)
+            img[r, tile * 32 + cc] = w
+
+    for u in range(T):
+        bk, bv, bi = _okey(NEG_INF), NEG_INF, 0
+        for pv, pi in slots[u]:
+            if _okey(pv) > bk:
+                bk, bv, bi = _okey(pv), pv, pi
+        row_off = ((u >> 4) << 11) + ((u & 15) << 6)
+        for tile, lead in ((0, bv), (1, _u32_to_f32_bits(bi))):
+            write(tile, row_off, [lead] + [0] * 15)
+            write(tile, row_off + 1024, [0] * 16)
+    for tile in range(2):
+        if T < 16:
+            write(tile, T * 64, [0] * ((16 - T) * 16))
+            write(tile, 1024 + T * 64, [0] * ((16 - T) * 16))
+            write(tile, 2048, [0] * 512)
+        elif T < 32:
+            write(tile, 2048 + (T - 16) * 64, [0] * ((32 - T) * 16))
+            write(tile, 3072 + (T - 16) * 64, [0] * ((32 - T) * 16))
+    return img
+
+
+@pytest.mark.parametrize("T", [4, 6, 8, 12, 16, 24, 32])
+def test_argtile_mirror(T):
+    """The argtile plan (tile columns per core, core-order reduction by core u) gives ttnn.argmax's index and value for every row, and its
+    writes cover the two output tiles exactly: row u = [max, 0 x 31, float(index), 0 x 31], rows >= T zero. Small V / grid (several tiles
+    per core, ties across cores, signed zeros, -inf rows, a NaN)."""
+    V, ncores = 32 * 37, 13
+    g = torch.Generator().manual_seed(T)
+    lg = torch.randn(T, V, generator=g)
+    lg[0, [40, 700, 1000]] = 50.0  # a tie across cores
+    lg[1 % T] = -torch.rand(V, generator=g) - 1.0
+    lg[1 % T, [33, 900]] = torch.tensor([-0.0, 0.0])
+    lg[2 % T] = float("-inf")
+    if T > 3:
+        lg[3, 600] = float("nan")
+    bits = lg.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    img = _argtile_mirror(bits, T, V, ncores)
+    assert (img >= 0).all(), "unwritten words in the output tiles"
+    for u in range(32):
+        if u >= T:
+            assert (img[u] == 0).all()
+            continue
+        bv, bi = NEG_INF, 0
+        for i in range(V):
+            if _argmax_greater(int(bits[u, i]), bv):
+                bv, bi = int(bits[u, i]), i
+        want = torch.zeros(64, dtype=torch.int64)
+        want[0], want[32] = bv, _u32_to_f32_bits(bi)
+        assert torch.equal(img[u], want), (u, img[u, [0, 32]].tolist(), [bv, bi])
+
+
+def test_argtile_served_plan():
+    """At the served vocab slice (V = 16160, 505 tiles) on the 130-core grid: 4 tiles per core on 127 cores, every tile scanned once, C >= T
+    for every verify row count (T <= 32 reducers)."""
+    tpc, C = _argtile_plan(16160)
+    assert (tpc, C) == (4, 127)
+    cover = sorted(j for c in range(C) for j in range(c * tpc, min(c * tpc + tpc, 505)))
+    assert cover == list(range(505)) and C >= 32
+
+
+def _pair_tok_mirror(maxes, idxs, shard):
+    best, bk = 0, _okey(maxes[0])
+    for c in range(1, len(maxes)):
+        if _okey(maxes[c]) > bk:
+            best, bk = c, _okey(maxes[c])
+    return best * shard + idxs[best]
+
+
+def test_pair_tok_mirror():
+    """pair_tok's column choice and token = the stock tail (argmax over the 8 column maxima, then col * shard + index) for ties, zeros,
+    -inf and NaN maxima."""
+    f = _bits
+    cases = [
+        ([f(1.0), f(3.0), f(3.0), f(2.0)] + [f(0.0)] * 4, 1),
+        ([f(-0.0), f(0.0)] + [f(-1.0)] * 6, 0),
+        ([NEG_INF] * 8, 0),
+        ([f(1.0), 0x7FC00000, 0xFFC00000] + [f(9.0)] * 5, 1),
+        ([f(-5.0)] * 7 + [f(-4.0)], 7),
+    ]
+    for maxes, want_c in cases:
+        idxs = [11 * c + 3 for c in range(8)]
+        assert _pair_tok_mirror(maxes, idxs, 16160) == want_c * 16160 + idxs[want_c], maxes
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_head_argpack_dispatch(monkeypatch, on):
+    """sample_global takes argtile -> lean all-gather -> pair_tok under DSV41_HEAD_ARGPACK only (the served DSV41_SAMPLE_V2 chain otherwise)."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import device_head as DH
+
+    for fl in FLAGS + ("DSV41_SAMPLE_V2",):
+        monkeypatch.delenv(fl, raising=False)
+    if on:
+        monkeypatch.setenv("DSV41_HEAD_ARGPACK", "1")
+    calls = []
+    monkeypatch.setattr(DH, "ttnn", _Rec(calls, ttnn))
+    monkeypatch.setattr(DF, "head_argpack_ok", lambda lg: True)
+    monkeypatch.setattr(DF, "argtile", lambda lg: (calls.append("argtile"), _T(calls))[1])
+    monkeypatch.setattr(DF, "pair_tok", lambda p, shard: (calls.append(f"pair_tok {shard}"), "tok")[1])
+    mc = types.SimpleNamespace(
+        _dsv41_lean=True,
+        allgather=lambda t, ccl, axis, dim, **kw: (calls.append(f"allgather {axis} {dim} {sorted(kw)}"), _T(calls))[1],
+    )
+
+    class H:
+        cols = 8
+        shard = 16160
+        sample_global = DH.DSV41DeviceHead.sample_global
+        sample_global_rm = DH.DSV41DeviceHead.sample_global_rm
+
+    H().sample_global(_T(calls), mc, None)
+    if on:
+        want = ["argtile", "allgather 1 3 ['lean_ag']", "pair_tok 16160"]
+    else:
+        want = ["to_layout", "argmax", "gather", "typecast", "concat", "to_layout", "allgather 1 3 []", "to_layout", "slice", "slice"]
+        want += ["argmax", "gather", "typecast", "multiply", "add", "typecast", "reshape"]
+    assert calls == want, calls
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# DSV41_SPEC_ACCEPT_FUSE: the accept step as integer arithmetic
+# ---------------------------------------------------------------------------------------------------------------------------------
+def _accept_stock(a, x, pos, force, cap, keff, U, n):
+    """SpecDecoder._accept_commit_draft's fp32 chain (ACCEPT_VEC) in torch float32 -> (m uint, t uint, f int) per user."""
+    a2, x2 = a.float().reshape(U, n), x.float().reshape(U, n)
+    m = torch.cumprod((a2[:, : n - 1] == x2[:, 1:]).float(), dim=1).sum(dim=1, keepdim=True)
+    if keff is not None:
+        m = torch.minimum(m, torch.tensor(float(keff)))
+    if cap is not None:
+        m = torch.minimum(m, cap)
+    m = torch.where(force >= 0.0, force, m)
+    onehot = (m.repeat(1, n) == torch.arange(n, dtype=torch.float32).reshape(1, n).repeat(U, 1)).float()
+    t = (onehot * a2).sum(dim=1, keepdim=True)
+    f = pos.float().reshape(U, n)[:, :1] + m
+    return m.to(torch.int64).reshape(-1), t.to(torch.int64).reshape(-1), f.to(torch.int64).reshape(-1)
+
+
+def _accept_kernel(a, x, pos, force, cap, keff, U, n):  # draft_kernels/accept_glue.cpp
+    def f2u(b):
+        e = (b >> 23) & 0xFF
+        return 0 if e < 127 else ((b & 0x7FFFFF) | 0x800000) >> (150 - e)
+
+    def ge0(b):
+        return b == 0x80000000 or (not b & 0x80000000 and (b & 0x7FFFFFFF) <= 0x7F800000)
+
+    ms, ts, fs = [], [], []
+    for u in range(U):
+        m = 0
+        while m + 1 < n and int(a[u * n + m]) == int(x[u * n + m + 1]):
+            m += 1
+        if keff:
+            m = min(m, keff)
+        if cap is not None:
+            m = min(m, f2u(_bits(float(cap[u, 0]))))
+        fb = _bits(float(force[u, 0]))
+        if ge0(fb):
+            m = f2u(fb)
+        ms.append(m)
+        ts.append(int(a[u * n + m]) if m < n else 0)
+        fs.append(int(pos[u * n]) + m)
+    return torch.tensor(ms), torch.tensor(ts), torch.tensor(fs)
+
+
+@pytest.mark.parametrize("U,n", [(1, 4), (2, 4), (4, 4), (1, 6), (2, 6), (4, 6)])
+def test_accept_integer_model(U, n):
+    """accept_glue's integer arithmetic gives the stock fp32 chain's m / t / f for random match runs, force (-1, values, -0.0, beyond n), cap
+    (99, small) and keff."""
+    T = U * n
+    for seed in range(40):
+        g = torch.Generator().manual_seed(seed)
+        a = torch.randint(0, 129280, (T,), generator=g)
+        x = torch.randint(0, 129280, (T,), generator=g)
+        for u in range(U):
+            for j in range(int(torch.randint(0, n, (1,), generator=g))):
+                x[u * n + j + 1] = a[u * n + j]
+        pos = torch.randint(0, 1 << 20, (T,), generator=g)
+        fv = [-1.0, -1.0, 0.0, -0.0, 1.0, float(n - 1), float(n + 2)]
+        force = torch.tensor([fv[int(torch.randint(0, len(fv), (1,), generator=g))] for _ in range(U)]).reshape(U, 1)
+        cap = None if seed % 3 == 0 else torch.tensor([float(torch.randint(0, n + 1, (1,), generator=g)) if seed % 2 else 99.0 for _ in range(U)]).reshape(U, 1)
+        keff = 2 if seed % 5 == 0 else None
+        s = _accept_stock(a, x, pos, force, cap, keff, U, n)
+        k = _accept_kernel(a, x, pos, force, cap, keff, U, n)
+        for w, h in zip(s, k):
+            assert torch.equal(w, h), (seed, s, k)
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_accept_fuse_dispatch(monkeypatch, on):
+    """_accept_commit_draft takes accept_glue under DSV41_SPEC_ACCEPT_FUSE (with COMMIT_GATHER) and hands its four tensors to commit,
+    write_main_full, draft_full and the pack; the stock chain otherwise."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import spec_decoder as SD
+
+    for fl in FLAGS + ("DSV41_SPEC_ACCEPT_VEC", "DSV41_SPEC_COMMIT_GATHER"):
+        monkeypatch.delenv(fl, raising=False)
+    monkeypatch.setenv("DSV41_SPEC_ACCEPT_VEC", "1")
+    monkeypatch.setenv("DSV41_SPEC_COMMIT_GATHER", "1")
+    if on:
+        monkeypatch.setenv("DSV41_SPEC_ACCEPT_FUSE", "1")
+    calls = []
+    monkeypatch.setattr(SD, "ttnn", _Rec(calls, ttnn))
+    monkeypatch.setattr(DF, "accept_ok", lambda *a: True)
+    monkeypatch.setattr(DF, "accept_glue", lambda *a: (calls.append("accept_glue"), ("i3", "m", "t", "f"))[1])
+    got = {}
+
+    class Dr:
+        conf_q = None
+
+        def write_main_full(self, h, pos, f):
+            got["wm"] = f
+
+        def draft_full(self, t, f):
+            got["df"] = (t, f)
+            return None, _T(calls)
+
+    class S:
+        _accept_commit_draft = SD.SpecDecoder._accept_commit_draft
+        _commit_draft = SD.SpecDecoder._commit_draft
+
+        def commit(self, m):
+            got["commit"] = m
+
+    s = S()
+    s.U, s.n, s.keff, s.stop_after, s.layers, s.draft_on, s.cap = 2, 4, None, None, [], True, None
+    s.pos = s.force = s.arange_n = _T(calls)
+    s.drafter = Dr()
+    s._accept_commit_draft(_T(calls), _T(calls), "h", None)
+    if on:
+        assert calls[0] == "accept_glue" and got["commit"] == "i3" and got["wm"] == "f" and got["df"] == ("t", "f")
+        assert calls == ["accept_glue", "reshape", "reshape", "reshape", "concat"], calls
+    else:
+        assert "accept_glue" not in calls and calls[:4] == ["reshape", "typecast", "reshape", "typecast"], calls
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_head_stream4_dispatch(monkeypatch, on):
+    """The verify embedding (DSV41_EMBED_RM chain) takes stream4 under DSV41_HEAD_STREAM4 only."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import device_head as DH
+
+    for fl in FLAGS + ("DSV41_EMBED_RM", "DSV41_EMBED_SHARD"):
+        monkeypatch.delenv(fl, raising=False)
+    monkeypatch.setenv("DSV41_EMBED_RM", "1")
+    if on:
+        monkeypatch.setenv("DSV41_HEAD_STREAM4", "1")
+    calls = []
+    monkeypatch.setattr(DH, "ttnn", _Rec(calls, ttnn))
+    monkeypatch.setattr(DF, "stream4_ok", lambda tab, tok: True)
+    monkeypatch.setattr(DF, "stream4", lambda tab, tok: (calls.append("stream4"), "x")[1])
+    e = object.__new__(DH.DSV41DeviceEmbedding)
+    e.weight, e.pre = _T(calls), "pre"
+    tok = _T(calls)
+    tok.shape = [8, 1]
+    out = e.forward(tok)
+    if on:
+        assert calls == ["stream4"] and out == ("x", "pre"), calls
+    else:
+        assert calls == ["embedding", "reshape", "concat", "to_layout"], calls
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_head_norm_dispatch(monkeypatch, on):
+    """DSV41DeviceHead.forward runs the norm tail as head_norm_apply (weight rows built once) under DSV41_HEAD_NORMAPPLY only."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import device_head as DH
+
+    for fl in FLAGS:
+        monkeypatch.delenv(fl, raising=False)
+    if on:
+        monkeypatch.setenv("DSV41_HEAD_NORMAPPLY", "1")
+    calls = []
+    monkeypatch.setattr(DH, "ttnn", _Rec(calls, ttnn))
+    monkeypatch.setattr(DF, "head_norm_ok", lambda x, ms, w: True)
+    monkeypatch.setattr(DF, "head_norm_apply", lambda x, ms, w, eps: (calls.append(f"head_norm_apply {eps}"), _T(calls))[1])
+    h = object.__new__(DH.DSV41DeviceHead)
+    h.norm_w, h.head_w, h.eps, h.ckc, h.ckc32 = _T(calls), _T(calls), 1e-6, None, None
+    s = _T(calls)
+    s.shape = [8, 1, 4, 5120]
+    h.forward(s, _T(calls))
+    h.forward(s, _T(calls))
+    head = ["matmul", "reshape", "typecast", "typecast", "multiply", "mean"]
+    if on:
+        want = head + ["repeat", "head_norm_apply 1e-06", "matmul"] + head + ["head_norm_apply 1e-06", "matmul"]
+    else:
+        tail = ["add", "rsqrt", "multiply", "multiply", "typecast", "matmul"]
+        want = head + tail + head + tail
+    assert calls == want, calls
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_head_colltail_dispatch(monkeypatch, on):
+    """DSV41DeviceHead.forward runs reshape / typecast / typecast / multiply as head_collapse_tail under DSV41_HEAD_COLLTAIL only; the mean reads
+    the fused x * x and the norm tail the fused x."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import device_head as DH
+
+    for fl in FLAGS:
+        monkeypatch.delenv(fl, raising=False)
+    if on:
+        monkeypatch.setenv("DSV41_HEAD_COLLTAIL", "1")
+    calls = []
+    rec = _Rec(calls, ttnn)
+    monkeypatch.setattr(DH, "ttnn", rec)
+    monkeypatch.setattr(DF, "head_colltail_ok", lambda y: True)
+    x, xx = _T(calls), _T(calls)
+    monkeypatch.setattr(DF, "head_collapse_tail", lambda y: (calls.append("head_collapse_tail"), (x, xx))[1])
+    h = object.__new__(DH.DSV41DeviceHead)
+    h.norm_w, h.head_w, h.eps, h.ckc, h.ckc32 = _T(calls), _T(calls), 1e-6, None, None
+    s = _T(calls)
+    s.shape = [8, 1, 4, 5120]
+    h.forward(s, _T(calls))
+    tail = ["add", "rsqrt", "multiply", "multiply", "typecast", "matmul"]
+    if on:
+        assert calls == ["matmul", "head_collapse_tail", "mean"] + tail, calls
+    else:
+        assert calls == ["matmul", "reshape", "typecast", "typecast", "multiply", "mean"] + tail, calls
+
+
+@pytest.mark.parametrize("T", [4, 6, 8, 12, 16, 24, 32])
+def test_colltail_offsets(T):
+    """Byte offsets of ct_reader.cpp: source (face 0 row 0, face 1 row 0) at 0 / 1024, destination row t at ((t >> 4) << 11) + ((t & 15) << 6)
+    (+1024 for the face 1 half) equal the tile layout's offsets of element (t, 0) / (t, 16) in fp32."""
+    def off(r, c):  # fp32 tile: 4 faces of 16 x 16, face order (0,0) (0,1) (1,0) (1,1)
+        return (((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15)) * 4
+
+    for t in range(T):
+        row = ((t >> 4) << 11) + ((t & 15) << 6)
+        assert row == off(t, 0) and row + 1024 == off(t, 16)
+    assert off(0, 0) == 0 and off(0, 16) == 1024
+
+
+
+@pytest.mark.parametrize("case", ["off", "on", "on_chunked", "on_not_ok"])
+def test_tapcat_dispatch(monkeypatch, case):
+    """DSV41_SPEC_TAPCAT: the verify loops' taps stay [T,1,1,D] (no reshape) and _hidden builds the bf16 hidden with tap_concat; the chunked
+    loop's [1,1,T,D] taps and taps tap_concat does not take go through the stock concat + typecast (raw taps reshaped first)."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import spec_decoder as SD
+
+    for fl in FLAGS:
+        monkeypatch.delenv(fl, raising=False)
+    if case != "off":
+        monkeypatch.setenv("DSV41_SPEC_TAPCAT", "1")
+    calls = []
+    monkeypatch.setattr(SD, "ttnn", _Rec(calls, ttnn))
+    monkeypatch.setattr(DF, "tap_concat_ok", lambda taps: case != "on_not_ok")
+    monkeypatch.setattr(DF, "tap_concat", lambda taps: (calls.append(f"tap_concat {len(taps)}"), "h")[1])
+    s = object.__new__(SD.SpecDecoder)
+    x = _T(calls)
+    x.shape = [8, 1, 4, 5120]
+    s._tap(x, raw=SD._tapcat_on())
+    assert calls == (["mean", "reshape"] if case == "off" else ["mean"]), calls
+    calls.clear()
+    taps = [_T(calls) for _ in range(3)]
+    for t in taps:
+        t.shape = {"off": [1, 1, 8, 5120], "on_chunked": [1, 1, 40, 5120]}.get(case, [8, 1, 1, 5120])
+    out = s._hidden(taps, None, None)
+    want = {
+        "off": ["concat", "typecast"],
+        "on": ["tap_concat 3"],
+        "on_chunked": ["concat", "typecast"],
+        "on_not_ok": ["reshape", "reshape", "reshape", "concat", "typecast"],
+    }[case]
+    assert calls == want, calls
+    if case == "on":
+        assert out == "h"

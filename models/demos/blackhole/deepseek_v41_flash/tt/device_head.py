@@ -200,6 +200,11 @@ class DSV41DeviceEmbedding:
         )  # the column-split prefill model (its embedding is a copy sharing the table): the ids differ per mesh column
         cs = bool(src is not None and getattr(src, "cs", False))
         if override is None and embed_rm_on():
+            if not cs and os.environ.get("DSV41_HEAD_STREAM4", "0") == "1":
+                from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+                if _DF.stream4_ok(self.weight, tokens):  # the lookup, concat and tilize below as one program
+                    return _DF.stream4(self.weight, tokens), self.pre
             e = ttnn.reshape(
                 embed_lookup(self.weight, tokens, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, colsplit=cs),
                 [T, 1, 1, DIM],
@@ -268,9 +273,29 @@ class DSV41DeviceHead:
             compute_kernel_config=self.ckc32,
             memory_config=ttnn.L1_MEMORY_CONFIG if collapse_l1 else ttnn.DRAM_MEMORY_CONFIG,
         )  # hc_pre collapse -> [T,1,1,D]
-        y = ttnn.reshape(y, [1, 1, T, DIM])
-        x = ttnn.typecast(ttnn.typecast(y, ttnn.bfloat16), ttnn.float32)  # reference rounds to bf16 first
-        ms = ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True)
+        fused = None
+        if os.environ.get("DSV41_HEAD_COLLTAIL", "0") == "1":
+            from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+            if _DF.head_colltail_ok(y):  # the reshape / typecast / typecast / multiply below as one program
+                fused = _DF.head_collapse_tail(y)
+        if fused is not None:
+            x, xx = fused
+        else:
+            y = ttnn.reshape(y, [1, 1, T, DIM])
+            x = ttnn.typecast(ttnn.typecast(y, ttnn.bfloat16), ttnn.float32)  # reference rounds to bf16 first
+            xx = ttnn.multiply(x, x)
+        ms = ttnn.mean(xx, dim=-1, keepdim=True)
+        if os.environ.get("DSV41_HEAD_NORMAPPLY", "0") == "1":
+            from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+            if _DF.head_norm_ok(x, ms, self.norm_w):
+                if getattr(self, "_norm_rows", None) is None:  # (first call: the eager warm-up, outside any trace)
+                    self._norm_rows = ttnn.repeat(self.norm_w, [1, 1, 32, 1])
+                # the add / rsqrt / multiply / multiply / typecast below as one program
+                return ttnn.matmul(
+                    _DF.head_norm_apply(x, ms, self._norm_rows, self.eps), self.head_w, compute_kernel_config=self.ckc, dtype=ttnn.float32
+                )
         x = ttnn.typecast(
             ttnn.multiply(ttnn.multiply(x, ttnn.rsqrt(ttnn.add(ms, self.eps))), self.norm_w), ttnn.bfloat16
         )
@@ -291,6 +316,12 @@ class DSV41DeviceHead:
         """Greedy sampling entirely on the device: the global argmax over the vocab -> token ids [T,1] uint32 row-major, identical on
         every device. Per column (max, local index) -> all-gathered over the 8 columns -> best column -> token = col * shard + idx.
         """
+        if os.environ.get("DSV41_HEAD_ARGPACK", "0") == "1":
+            from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+            if _DF.head_argpack_ok(logits):  # the same tokens in 3 programs: local pair tile from the TILE logits, all-gather, pair reduction
+                kw = {"lean_ag": True} if getattr(mesh_config, "_dsv41_lean", False) else {}
+                return _DF.pair_tok(mesh_config.allgather(_DF.argtile(logits), ccl, axis=1, dim=3, **kw), self.shard)
         if os.environ.get("DSV41_SAMPLE_V2", "1") == "1":
             return self.sample_global_rm(ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT), mesh_config, ccl)
         cols = self.cols

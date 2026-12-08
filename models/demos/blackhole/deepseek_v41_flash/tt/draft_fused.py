@@ -23,6 +23,14 @@ DSV41_DRAFT_MADD=1      ``madd_argpack``: the markov step's logits + bias add an
 DSV41_DRAFT_CONFBF=1    (tt/mtp.py) the confidence head's matmuls on the bf16 operands with an fp32 output (no typecast of xb, half the bytes).
 DSV41_DRAFT_ROUTER_PRE=1 ``router_pre``: the drafter gate's two adds (softplus / sqrt activations + zero, + bias) as one program.
 DSV41_DRAFT_CONFQ=1     ``conf_quant``: the confidence quantization (slice, sigmoid, multiply, untilize, typecast, reshape) as one program.
+DSV41_HEAD_STREAM4=1    (tt/device_head.py) the verify round's 4 fp32 input streams through ``stream4`` (the DSV41_EMBED_RM chain).
+DSV41_SPEC_ACCEPT_FUSE=1 ``accept_glue``: the spec round's accept step (match count, cap / force, bonus token, frontier, commit index) as one
+                        program (tt/spec_decoder.py, with DSV41_SPEC_COMMIT_GATHER).
+DSV41_HEAD_NORMAPPLY=1  ``head_norm_apply``: the verify head's norm tail (add eps, rsqrt, two multiplies, bf16 typecast) as one program.
+DSV41_HEAD_ARGPACK=1    (tt/device_head.py) the verify sampler: ``argtile`` (local argmax + pair tile from the TILE logits), the lean
+                        all-gather, ``pair_tok`` (best column, token) instead of ~20 programs.
+DSV41_HEAD_COLLTAIL=1   ``head_collapse_tail``: the verify head's reshape of the collapse rows, bf16 round trip and square as one program.
+DSV41_SPEC_TAPCAT=1     ``tap_concat``: the spec round's hidden taps (3 reshapes, concat, bf16 typecast) as one program (tt/spec_decoder.py).
 """
 
 import math
@@ -711,3 +719,308 @@ def conf_quant(conf, R, scale=65535.0):
     prog.custom_program_hash = _hash(0xD0B, R, sbits, tuple(_acc(conf)), tuple(_acc(out)))
     ttnn.generic_op([conf, out], prog)
     return out
+
+
+def head_argpack_ok(logits):
+    """True where ``argtile`` takes the verify logits: fp32 TILE interleaved [1,1,T,V], one tile row (T <= 32), V % 32 == 0."""
+    return (
+        logits.dtype == ttnn.float32
+        and logits.layout == ttnn.TILE_LAYOUT
+        and not logits.memory_config().is_sharded()
+        and len(logits.shape) == 4
+        and int(logits.shape[0]) == 1
+        and int(logits.shape[1]) == 1
+        and 1 <= int(logits.shape[2]) <= 32
+        and int(logits.shape[3]) % 32 == 0
+    )
+
+
+def argtile(lg):
+    """DSV41_HEAD_ARGPACK=1: lg fp32 TILE [1,1,T,V] (this mesh column's verify logits) -> fp32 TILE [1,1,T,64] DRAM, row u = [max_u, 0 x 31,
+    float(argmax_u), 0 x 31], rows >= T zero (the tile-pair layout ``pair_tok`` reads after the all-gather). Each core scans a run of
+    tile columns of every row; see draft_kernels/argtile.cpp for the order policy."""
+    T, V = int(lg.shape[2]), int(lg.shape[3])
+    NT = V // 32
+    mesh = lg.device()
+    grid = mesh.compute_with_storage_grid_size()
+    allc = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)]
+    tpc = -(-NT // len(allc))
+    C = -(-NT // tpc)
+    assert T <= C
+    cores = allc[:C]
+    core_set = _crs(cores)
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, T, 64]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+    rt = ttnn.RuntimeArgs()
+    for c, (cx, cy) in enumerate(cores):
+        j0 = c * tpc
+        rt[cx][cy] = [c, j0, min(tpc, NT - j0)]
+    red = []
+    for cx, cy in cores[:T]:
+        p = mesh.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))
+        red += [p.x, p.y]
+    CIN, CPART, COUT = 0, 1, 2
+    f32 = ttnn.float32
+    cbs = [_cb(core_set, CIN, 1, tpc * 4096, f32), _cb(core_set, CPART, 1, C * 16, f32), _cb(core_set, COUT, 1, 4096, f32)]
+    NR = 2  # both data-movement RISCs scan (rows split by parity)
+    kerns = [
+        _kernel(
+            f"{KDIR}/argtile.cpp",
+            core_set,
+            [CIN, CPART, COUT, C, T, NR, p] + _acc(lg) + _acc(out),
+            rt,
+            ttnn.ReaderConfigDescriptor() if p == 0 else ttnn.WriterConfigDescriptor(),
+            [lg.buffer_address(), out.buffer_address()] + red,
+        )
+        for p in range(NR)
+    ]
+    prog = ttnn.ProgramDescriptor(
+        kernels=kerns, semaphores=[ttnn.SemaphoreDescriptor(id=0, core_ranges=core_set, initial_value=0)], cbs=cbs
+    )
+    prog.custom_program_hash = _hash(0xD0C, T, V, C, tpc, NR, tuple(_acc(lg)), tuple(_acc(out)))
+    ttnn.generic_op([lg, out], prog)
+    return out
+
+
+def pair_tok(pair, shard):
+    """pair: fp32 TILE [1,1,T,64*cols] (the all-gathered ``argtile`` outputs of the cols mesh columns) -> tokens uint32 ROW_MAJOR [T,1] DRAM,
+    col * shard + local index of the first column holding the row maximum (draft_kernels/pair_tok.cpp)."""
+    T, W = int(pair.shape[2]), int(pair.shape[3])
+    cols = W // 64
+    assert 1 <= T <= 32 and W % 64 == 0 and pair.dtype == ttnn.float32 and pair.layout == ttnn.TILE_LAYOUT
+    mesh = pair.device()
+    grid = mesh.compute_with_storage_grid_size()
+    cores = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)][:T]
+    core_set = _crs(cores)
+    tok = ttnn.allocate_tensor_on_device(ttnn.Shape([T, 1]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    rt = ttnn.RuntimeArgs()
+    for u, (cx, cy) in enumerate(cores):
+        rt[cx][cy] = [u]
+    cbs = [_cb(core_set, 0, 1, 64 * 2 * cols + 64, ttnn.float32)]
+    kern = _kernel(
+        f"{KDIR}/pair_tok.cpp",
+        core_set,
+        [0, int(shard), cols] + _acc(pair) + _acc(tok),
+        rt,
+        ttnn.ReaderConfigDescriptor(),
+        [pair.buffer_address(), tok.buffer_address()],
+    )
+    prog = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=cbs)
+    prog.custom_program_hash = _hash(0xD0D, T, W, int(shard), tuple(_acc(pair)), tuple(_acc(tok)))
+    ttnn.generic_op([pair, tok], prog)
+    return tok
+
+
+def _rm4_ok(t, n):
+    """t: a 4-byte row-major interleaved tensor of n elements in page order (pages of whole rows)."""
+    if t.layout != ttnn.ROW_MAJOR_LAYOUT or t.memory_config().is_sharded() or t.dtype not in (ttnn.uint32, ttnn.int32):
+        return False
+    pb, epp = _rm_pages(t)
+    return math.prod(int(d) for d in t.shape) == n and n % epp == 0
+
+
+def accept_ok(a, tokens, pos, force, cap, U, n):
+    """True where ``accept_glue`` takes the round's tensors: a / tokens / pos 4-byte row-major with U n elements, force / cap fp32 TILE with one
+    tile of U <= 16 rows, n > 1."""
+    T = U * n
+    tile1 = lambda t: (  # noqa: E731
+        t is None
+        or (t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded() and tuple(int(d) for d in t.shape) == (U, 1))
+    )
+    return n > 1 and U <= 16 and T <= 32 and _rm4_ok(a, T) and _rm4_ok(tokens, T) and _rm4_ok(pos, T) and force is not None and tile1(force) and tile1(cap)
+
+
+def accept_glue(a, tokens, pos, force, cap, U, n, keff=None):
+    """DSV41_SPEC_ACCEPT_FUSE=1: the spec round's accept step as one single-core program (draft_kernels/accept_glue.cpp). a: verify tokens [T,1]
+    uint32, tokens: the round's input tokens [T,1] uint32, pos: positions (int32, T elements), force / cap: fp32 TILE [U,1] (cap None: no cap),
+    keff: int or None -> (idx3 uint32 [U,1,1024], m uint32 [U,1], t uint32 [U,1], f int32 [U,1]), row-major DRAM: what the stock chain hands
+    to commit (COMMIT_GATHER index), the pack, draft_full and write_main_full."""
+    T = U * n
+    mesh = a.device()
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    alloc = lambda shape, dt: ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dt, ttnn.ROW_MAJOR_LAYOUT, mesh, dram)  # noqa: E731
+    idx3 = alloc([U, 1, 1024], ttnn.uint32)
+    m_u32, t_u32, f_i32 = alloc([U, 1], ttnn.uint32), alloc([U, 1], ttnn.uint32), alloc([U, 1], ttnn.int32)
+    epp = [_rm_pages(t)[1] for t in (a, tokens, pos)]
+    slot = max(int(t.buffer_aligned_page_size()) for t in (a, tokens, pos))
+    slot = -(-slot // 64) * 64
+    core_set = _crs([(0, 0)])
+    has_cap = cap is not None
+    ca = cap if has_cap else force
+    ct = [0, U, n, int(keff or 0), int(has_cap)] + epp + [slot]
+    io = [a, tokens, pos, force, ca, idx3, m_u32, t_u32, f_i32]
+    for t in io:
+        ct += _acc(t)
+    kern = _kernel(
+        f"{KDIR}/accept_glue.cpp", core_set, ct, ttnn.RuntimeArgs(), ttnn.ReaderConfigDescriptor(), [t.buffer_address() for t in io]
+    )
+    cbs = [_cb(core_set, 0, 1, 3 * T * slot + 2048 + 3 * U * 64 + 1024, ttnn.uint32)]
+    prog = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=cbs)
+    prog.custom_program_hash = _hash(0xD0E, tuple(ct))
+    ttnn.generic_op(io[:4] + ([cap] if has_cap else []) + io[5:], prog)
+    return idx3, m_u32, t_u32, f_i32
+
+
+def head_norm_ok(x, ms, w):
+    """True where ``head_norm_apply`` takes the verify head's norm operands: x fp32 TILE [1,1,T,D] (T <= 32, D a multiple of 32), ms fp32 TILE
+    [1,1,T,1], w fp32 TILE [1,1,1,D], all interleaved."""
+    tile32 = lambda t: t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded()  # noqa: E731
+    T, D = int(x.shape[2]), int(x.shape[3])
+    return (
+        tile32(x) and tile32(ms) and tile32(w) and T <= 32 and D % 32 == 0 and int(ms.shape[2]) == T and int(ms.shape[3]) == 1
+        and int(w.shape[3]) == D
+    )
+
+
+def head_norm_apply(x, ms, w_rows, eps, max_cores=80):
+    """DSV41_HEAD_NORMAPPLY=1: typecast(x * rsqrt(ms + eps) * w, bf16) of DSV41DeviceHead.forward as one program (draft_kernels/hn_*.cpp).
+    x fp32 [1,1,T,D], ms fp32 [1,1,T,1] (the mean square), w_rows fp32 [1,1,32,D] (the norm weight in every row: binary_ng's ROW_B fill),
+    eps float -> bf16 TILE [1,1,T,D] DRAM."""
+    T, D = int(x.shape[2]), int(x.shape[3])
+    nt_all = D // 32
+    mesh = x.device()
+    grid = mesh.compute_with_storage_grid_size()
+    allc = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)]
+    tpc = -(-nt_all // min(max_cores, len(allc)))
+    C = -(-nt_all // tpc)
+    cores = allc[:C]
+    core_set = _crs(cores)
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    rt, crt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for c, (cx, cy) in enumerate(cores):
+        j0 = c * tpc
+        rt[cx][cy] = [j0, min(tpc, nt_all - j0)]
+        crt[cx][cy] = [min(tpc, nt_all - j0)]
+    MS, EPS, R, RB, X, W, O = range(7)
+    f32 = ttnn.float32
+    cbs = [_cb(core_set, i, 1, 4096, f32) for i in (MS, EPS, R, RB)]
+    cbs += [_cb(core_set, X, tpc, 4096, f32), _cb(core_set, W, tpc, 4096, f32), _cb(core_set, O, 2, 2048, ttnn.bfloat16)]
+    fb = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
+    reader = _kernel(
+        f"{KDIR}/hn_reader.cpp",
+        core_set,
+        [MS, EPS, R, RB, X, W, fb] + _acc(ms) + _acc(x) + _acc(w_rows),
+        rt,
+        ttnn.ReaderConfigDescriptor(),
+        [ms.buffer_address(), x.buffer_address(), w_rows.buffer_address()],
+    )
+    writer = _kernel(f"{KDIR}/hn_writer.cpp", core_set, [O] + _acc(out), rt, ttnn.WriterConfigDescriptor(), [out.buffer_address()])
+    cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    for i in (MS, EPS, RB, X, W):
+        modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cc.unpack_to_dest_mode = modes
+    DF_FLOAT32, DF_FLOAT16_B = 0, 5  # tt::DataFormat
+    compute = _kernel(f"{KDIR}/hn_compute.cpp", core_set, [MS, EPS, R, RB, X, W, O, DF_FLOAT32, DF_FLOAT16_B], crt, cc, [])
+    prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    prog.custom_program_hash = _hash(0xD0F, T, D, C, tpc, fb, tuple(_acc(ms)), tuple(_acc(x)), tuple(_acc(w_rows)), tuple(_acc(out)))
+    ttnn.generic_op([ms, x, w_rows, out], prog)
+    return out
+
+
+def head_colltail_ok(y):
+    """True where ``head_collapse_tail`` takes the verify head's collapse output: fp32 TILE interleaved [T,1,1,D], T <= 32, D a multiple of 32."""
+    return (
+        y.dtype == ttnn.float32 and y.layout == ttnn.TILE_LAYOUT and not y.memory_config().is_sharded() and len(y.shape) == 4
+        and int(y.shape[0]) <= 32 and int(y.shape[1]) == 1 and int(y.shape[2]) == 1 and int(y.shape[3]) % 32 == 0
+    )
+
+
+def head_collapse_tail(y, max_cores=80, mid=True):
+    """DSV41_HEAD_COLLTAIL=1: the reshape [T,1,1,D] -> [1,1,T,D], typecast bf16 -> fp32 round trip and x * x of DSV41DeviceHead.forward as one
+    program (draft_kernels/ct_*.cpp). y fp32 TILE [T,1,1,D] -> (x, x * x), both fp32 TILE [1,1,T,D] DRAM (rows >= T zero).
+    mid: the bf16 value passes through an L1 tile and SrcA as in the stock bf16 -> fp32 typecast (ct_compute2.cpp); without it the value stays
+    in fp32 DST (ct_compute.cpp), which differs from the stock on +-inf / NaN inputs."""
+    T, D = int(y.shape[0]), int(y.shape[3])
+    nt_all = D // 32
+    mesh = y.device()
+    grid = mesh.compute_with_storage_grid_size()
+    allc = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)]
+    tpc = -(-nt_all // min(max_cores, len(allc)))
+    C = -(-nt_all // tpc)
+    cores = allc[:C]
+    core_set = _crs(cores)
+    mk = lambda: ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, D]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)  # noqa: E731
+    x, xx = mk(), mk()
+    rt, crt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for c, (cx, cy) in enumerate(cores):
+        j0 = c * tpc
+        rt[cx][cy] = [j0, min(tpc, nt_all - j0)]
+        crt[cx][cy] = [min(tpc, nt_all - j0)]
+    IN, X, XX, MID = 0, 1, 2, 3
+    f32 = ttnn.float32
+    cbs = [_cb(core_set, IN, 2, 4096, f32), _cb(core_set, X, 2, 4096, f32), _cb(core_set, XX, 2, 4096, f32)]
+    if mid:
+        cbs.append(_cb(core_set, MID, 2, 2048, ttnn.bfloat16))
+    reader = _kernel(f"{KDIR}/ct_reader.cpp", core_set, [IN, T, nt_all, 1] + _acc(y), rt, ttnn.ReaderConfigDescriptor(), [y.buffer_address()])
+    writer = _kernel(
+        f"{KDIR}/ct_writer.cpp", core_set, [X, XX] + _acc(x) + _acc(xx), rt, ttnn.WriterConfigDescriptor(), [x.buffer_address(), xx.buffer_address()]
+    )
+    cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    modes[IN] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cc.unpack_to_dest_mode = modes
+    DF_FLOAT32, DF_FLOAT16_B = 0, 5  # tt::DataFormat
+    if mid:
+        compute = _kernel(f"{KDIR}/ct_compute2.cpp", core_set, [IN, X, XX, DF_FLOAT32, DF_FLOAT16_B, MID], crt, cc, [])
+    else:
+        compute = _kernel(f"{KDIR}/ct_compute.cpp", core_set, [IN, X, XX, DF_FLOAT32, DF_FLOAT16_B], crt, cc, [])
+    prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    prog.custom_program_hash = _hash(0xD10, T, D, C, tpc, bool(mid), tuple(_acc(y)), tuple(_acc(x)), tuple(_acc(xx)))
+    ttnn.generic_op([y, x, xx], prog)
+    return x, xx
+
+
+def tap_concat_ok(taps):
+    """True where ``tap_concat`` takes the hidden taps: fp32 TILE interleaved [T,1,1,D] (the mean over the streams before its reshape), T <= 32,
+    D a multiple of 32, every tap the same shape and layout."""
+    if not taps:
+        return False
+    t0 = taps[0]
+    ok = lambda t: (  # noqa: E731
+        t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded() and len(t.shape) == 4
+        and int(t.shape[0]) <= 32 and int(t.shape[1]) == 1 and int(t.shape[2]) == 1 and int(t.shape[3]) % 32 == 0
+        and list(t.shape) == list(t0.shape) and _acc(t) == _acc(t0)
+    )
+    return all(ok(t) for t in taps)
+
+
+def tap_concat(taps, max_cores=120):
+    """DSV41_SPEC_TAPCAT=1: typecast(concat([reshape(m, [1,1,T,D]) for m in taps], dim=3), bf16) of SpecDecoder._hidden as one program
+    (draft_kernels/ct_reader.cpp, tc_compute.cpp, hn_writer.cpp). taps: fp32 TILE [T,1,1,D] each -> bf16 TILE [1,1,T,len(taps) D] DRAM
+    (rows >= T zero)."""
+    T, D = int(taps[0].shape[0]), int(taps[0].shape[3])
+    NT = D // 32
+    nt_all = NT * len(taps)
+    mesh = taps[0].device()
+    grid = mesh.compute_with_storage_grid_size()
+    allc = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)]
+    tpc = -(-nt_all // min(max_cores, len(allc)))
+    C = -(-nt_all // tpc)
+    cores = allc[:C]
+    core_set = _crs(cores)
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, len(taps) * D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    rt, crt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for c, (cx, cy) in enumerate(cores):
+        j0 = c * tpc
+        rt[cx][cy] = [j0, min(tpc, nt_all - j0)]
+        crt[cx][cy] = [min(tpc, nt_all - j0)]
+    IN, O = 0, 1
+    cbs = [_cb(core_set, IN, 2, 4096, ttnn.float32), _cb(core_set, O, 2, 2048, ttnn.bfloat16)]
+    reader = _kernel(
+        f"{KDIR}/ct_reader.cpp", core_set, [IN, T, NT, len(taps)] + _acc(taps[0]), rt, ttnn.ReaderConfigDescriptor(),
+        [t.buffer_address() for t in taps],
+    )
+    writer = _kernel(f"{KDIR}/hn_writer.cpp", core_set, [O] + _acc(out), rt, ttnn.WriterConfigDescriptor(), [out.buffer_address()])
+    cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    modes[IN] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cc.unpack_to_dest_mode = modes
+    DF_FLOAT32, DF_FLOAT16_B = 0, 5  # tt::DataFormat
+    compute = _kernel(f"{KDIR}/tc_compute.cpp", core_set, [IN, O, DF_FLOAT32, DF_FLOAT16_B], crt, cc, [])
+    prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    prog.custom_program_hash = _hash(0xD11, T, D, len(taps), C, tpc, tuple(_acc(taps[0])), tuple(_acc(out)))
+    ttnn.generic_op(list(taps) + [out], prog)
+    return out
+
