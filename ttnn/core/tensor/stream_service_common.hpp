@@ -22,13 +22,13 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/tensor_spec.hpp"
 
-// Helpers shared verbatim by the H2D (socket_services.cpp) and D2D
-// (d2d_stream_service.cpp) stream-service implementations. Both translation
-// units live in ttnn/core/tensor and open `namespace tt::tt_metal`, so they pull
-// these in with `using namespace stream_service_common;` inside their local
-// (anonymous / CMAKE_UNIQUE_NAMESPACE) namespace. Keeping a single copy avoids
-// the two services drifting on the socket wire-format (chunk plan) or on which
-// dtypes they accept.
+// Helpers of the D2D stream service (d2d_stream_service.cpp), its only user,
+// which reaches them qualified as stream_service_common::. The H2D and D2H
+// socket services (ttnn/core/services/{h2d,d2h}_socket_service.cpp) use their
+// own copy in ttnn/core/services/socket_service_common.hpp, so the two copies can
+// differ, and do: this one carries FP8_E4M3 through a UINT8 placeholder
+// (make_zero_host_tensor + with_placeholder_dtype), while
+// socket_service_common.hpp's make_zero_host_tensor rejects FP8_E4M3.
 namespace tt::tt_metal::stream_service_common {
 
 // Build a single-shard host tensor with zero-initialised data of size `spec`.
