@@ -216,17 +216,34 @@ checks it; `submit.sh`, `remote/fh-submit.sh` (the only `sbatch` caller) and `re
 `fh-submit.sh --guard [--node N]` runs the check alone; `test_guard_part.sh` proves it against stubs. The lane on
 bh-glx-110-a09u20 (`bh_110a_sc16`, jobs 263449 and 263726 of task 1451) is withdrawn and no row from it counts.
 The a-hosts `bh-glx-120-a0{6,7,8,9}u{02,08}` are in `bh_rev_c_sp4_A2A9` since 12-08 and are not ours until the
-coordinator adds them to `FH_OURS`. The partition preempts by cancelling (`PreemptMode=CANCEL`): a job whose
-order says to displace nobody names a node that `sinfo` shows idle at submit time. Where older text below names
-`FH_FALLBACK`, `FH_STAGED_PART`, a fallback node or another partition, this rule wins.
+coordinator adds them to `FH_OURS`. Where older text below names `FH_FALLBACK`, `FH_STAGED_PART`, a fallback node
+or another partition, this rule wins.
+
+Never preempt (task #1516, 12-08; the charter's exabox rule). `bh_wan_machines` has `PriorityTier=2` and
+`PreemptMode=CANCEL`; its eight nodes are also in `bh_sc5_B2B9_D12` (tier 1), so a plain submit of ours can cancel
+a job that runs there from that partition (on 12-08 `sbatch --test-only` answered `Preempts: 263967`). So:
+- `fh_no_preempt` in `remote/fh-lib.sh` asks Slurm with `sbatch --test-only` for the same request, directly before
+  the real `sbatch` in `remote/fh-submit.sh` and before `scontrol update ... ReqNodeList` in `remote/fh-move.sh`.
+  An answer that names a job it preempts, or names no start time, ends the call with one `[fh-guard] refused: ...`
+  line (with the job ids) and exit 75. No option or variable overrides it. `test_no_preempt.sh` tests the answer
+  parser (`fh_preempts`) with canned answers.
+- `fh-move.sh` takes a pending job only to a node whose `sinfo` state is exactly `idle` (`sinfo -t idle` lists
+  drained nodes too); the state is read for the candidate list and again right before the move.
+- On this cluster (`select/graph`) Slurm names a start time only when the job can start now. For a node that is
+  drained, or busy with a job ours cannot preempt, it answers "Requested node configuration is not available",
+  which is refused. So a submit passes only on a node that can take the job now, and our jobs no longer wait in
+  Slurm's queue (not behind our own running job either). A driver that gets exit 75 waits on our side with an
+  idle-node probe (`tt-project/t1516/probe-idle.sh` is one) and submits again. This wins over the "queued as soon
+  as it is ready" text below wherever the two differ.
+- Left open: the seconds between Slurm's answer and the job's start.
 
 - Only through `tt-project/exabox/submit.sh`: every job is one self-ending `sbatch` job on one whole node.
   No `salloc`, no interactive `srun`, nothing device-related on the login node.
 - Every job is queued with plain `sbatch` as soon as it is ready, and Slurm decides when it starts. There is
   no idle-time condition (user msg #1027, 23:04 PST 11-26: "don't ever wait. queue tests right away"; the
-  earlier "idle 2 h" rule is gone). A node that runs another user's job is fine: our job waits in Slurm's
-  queue behind it. We never preempt: no qos or priority option. An idle candidate is taken first, then the
-  candidate with the fewest jobs on it.
+  earlier "idle 2 h" rule is gone). We never preempt: no qos or priority option, and since 12-08 the
+  `sbatch --test-only` check above, which refuses a submit on a node that cannot take the job now. An idle
+  candidate is taken first, then the candidate with the fewest jobs on it.
 - Order among our own jobs (task #849, 11-27): device and build jobs first, scoring (`--mode cpu`) in the gaps.
   The cluster's priority weights are all 0, so `--nice` does nothing and jobs that ask for one node start in id
   order. So a pending scoring job gets a Slurm dependency (`afterany`) on our pending device and build jobs that
