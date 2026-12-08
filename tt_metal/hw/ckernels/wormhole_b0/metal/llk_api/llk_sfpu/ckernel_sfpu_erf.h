@@ -41,7 +41,6 @@ namespace ckernel::sfpu {
 // Wormhole: at most 1 ULP from erf computed in double precision. There is no reciprocal, so the
 // approximate mode is as accurate as the exact one.
 constexpr float ERF_INPUT_CLAMP = 3.921875f;
-constexpr float ERF_SPLIT = 1.0f;
 constexpr float ERF_CENTER = 2.46875f;
 constexpr std::array<float, 7> ERF_P = {
     0x1.06eba8p-3f,
@@ -101,11 +100,17 @@ inline void calculate_erf() {
             return;
         }
     }
+#ifdef INP_FLOAT32
+    // Loop-invariant: two Q coefficients stay in LRegs across rows.
+    const sfpi::vFloat q2 = ERF_Q[2];
+    const sfpi::vFloat q1 = ERF_Q[1];
+#endif
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
 #ifdef INP_FLOAT32
         sfpi::vFloat a = sfpi::min(sfpi::abs(x), ERF_INPUT_CLAMP);
         sfpi::vFloat u = a * a;
+        sfpi::vFloat s = a * 16777216.0f;  // 2^24; issued here to fill a MAD latency slot on WH
         // ERF_P[6], ERF_P[5] and ERF_P[4] are held in the programmable constants (see erf_init).
         sfpi::vFloat p = sfpi::vConstFloatPrgm0 * u + sfpi::vConstFloatPrgm1;
         p = p * u + sfpi::vConstFloatPrgm2;
@@ -113,15 +118,18 @@ inline void calculate_erf() {
         for (int k = 3; k >= 0; k--) {
             p = p * u + ERF_P[k];
         }
-        sfpi::vFloat s = a * 16777216.0f;                           // 2^24
-        sfpi::vFloat inner = (s * p + s) * 5.9604644775390625e-8f;  // 2^-24
-        sfpi::vFloat t = a - ERF_CENTER;
+        sfpi::vFloat inner = s * p + s;
+        sfpi::vFloat t = a - ERF_CENTER;         // between the MAD and the scaling (WH latency)
+        inner = inner * 5.9604644775390625e-8f;  // 2^-24
         sfpi::vFloat result = ERF_Q[14];
-#pragma GCC unroll 14
-        for (int k = 13; k >= 0; k--) {
+#pragma GCC unroll 11
+        for (int k = 13; k >= 3; k--) {
             result = result * t + ERF_Q[k];
         }
-        v_if(a < ERF_SPLIT) { result = inner; }
+        result = result * t + q2;
+        result = result * t + q1;
+        result = result * t + ERF_Q[0];
+        v_if(sfpi::exexp(a) < 0) { result = inner; }  // a >= 0, so this is a < 1
         v_elseif(a >= ERF_INPUT_CLAMP) { result = 1.0f; }
         v_endif;
         result = sfpi::copysgn(result, x);
