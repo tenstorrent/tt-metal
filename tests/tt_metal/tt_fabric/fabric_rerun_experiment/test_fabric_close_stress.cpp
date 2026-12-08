@@ -16,7 +16,7 @@
 //                                   wait for, so the fabric is torn down under the senders) or tracked (a
 //                                   mesh workload; the close then waits for the cores, forever unless
 //                                   TT_METAL_OPERATION_TIMEOUT_SECONDS bounds it: S8 meets S1)
-//   TT_FABRIC_CLOSE_STRESS_SENDERS  sender cores per chip (default 4)
+//   TT_FABRIC_CLOSE_STRESS_SENDERS  at most this many senders per chip, one per link (default 8)
 //   TT_FABRIC_CLOSE_STRESS_SECONDS  how long the flood runs before the close (default 5)
 
 #include <gtest/gtest.h>
@@ -59,6 +59,7 @@ struct Sender {
     tt::tt_metal::CoreCoord core;
     FabricNodeId src;
     FabricNodeId dst;
+    uint32_t link;  // a router's worker channel takes one connection, so each sender has its own link
 };
 
 }  // namespace
@@ -67,7 +68,7 @@ TEST(FabricCloseStress, CloseUnderLoad) {
     using namespace tt::tt_metal;
     const std::string stress_case = knob("TT_FABRIC_CLOSE_STRESS_CASE", "flood_all");
     const bool tracked = knob("TT_FABRIC_CLOSE_STRESS_LAUNCH", "untracked") == "tracked";
-    const uint32_t senders_per_chip = std::stoul(knob("TT_FABRIC_CLOSE_STRESS_SENDERS", "4"));
+    const uint32_t senders_per_chip = std::stoul(knob("TT_FABRIC_CLOSE_STRESS_SENDERS", "8"));
     const double flood_seconds = std::stod(knob("TT_FABRIC_CLOSE_STRESS_SECONDS", "5"));
     const uint32_t mode = stress_case == "connect_no_close" ? 1 : stress_case == "close_after_term" ? 2 : 0;
     const bool remote = stress_case.rfind("flood_remote", 0) == 0;
@@ -92,32 +93,37 @@ TEST(FabricCloseStress, CloseUnderLoad) {
     }
     log_info(LogTest, "[stress] rank {} mesh {} case {} launch {}", my_rank, *my_mesh, stress_case, tracked ? "tracked" : "untracked");
 
-    // Every chip's destination: a neighbour in its own mesh, or the chip across the inter-mesh link.
+    // Every chip's destinations and the links toward them: each sender takes one router (a router's worker
+    // channel holds one connection), so a chip floods one sender per link, over every direction with a
+    // neighbour in its own mesh, or over the links toward its twin in the other mesh.
     std::vector<Sender> senders;
     const bool i_flood = !(stress_case == "flood_remote_oneway" && my_rank != 0);
     for (const auto& coord : distributed::MeshCoordinateRange(mesh->shape())) {
         const auto src = mesh->get_fabric_node_id(coord);
-        std::optional<FabricNodeId> dst;
-        if (remote) {
-            // The twin chip of the other mesh: the route leaves through this mesh's exit chips (the Z links)
-            if (other_mesh && !get_forwarding_link_indices(*mesh, src, FabricNodeId(*other_mesh, src.chip_id)).empty()) {
-                dst = FabricNodeId(*other_mesh, src.chip_id);
+        std::vector<std::pair<FabricNodeId, uint32_t>> targets;  // (destination, link index)
+        if (remote && other_mesh) {
+            const FabricNodeId twin(*other_mesh, src.chip_id);
+            for (uint32_t link : get_forwarding_link_indices(*mesh, src, twin)) {
+                targets.emplace_back(twin, link);
             }
-        } else {
+        } else if (!remote) {
             for (auto dir : {RoutingDirection::E, RoutingDirection::W, RoutingDirection::N, RoutingDirection::S}) {
                 const auto neighbours = plane.get_intra_chip_neighbors(src, dir);
-                if (!neighbours.empty()) {
-                    dst = FabricNodeId(src.mesh_id, neighbours.front());
-                    break;
+                if (neighbours.empty()) {
+                    continue;
+                }
+                const FabricNodeId dst(src.mesh_id, neighbours.front());
+                for (uint32_t link : get_forwarding_link_indices(*mesh, src, dst)) {
+                    targets.emplace_back(dst, link);
                 }
             }
         }
-        if (!dst || !i_flood) {
+        if (!i_flood) {
             continue;
         }
         IDevice* device = mesh->get_view().impl().get_device(coord);
-        for (uint32_t i = 0; i < senders_per_chip; ++i) {
-            senders.push_back({coord, device, CoreCoord(i % 4, 1 + i / 4), src, *dst});
+        for (uint32_t i = 0; i < targets.size() && i < senders_per_chip; ++i) {
+            senders.push_back({coord, device, CoreCoord(i % 4, 1 + i / 4), src, targets[i].first, targets[i].second});
         }
     }
     if (remote) {
@@ -150,7 +156,7 @@ TEST(FabricCloseStress, CloseUnderLoad) {
             DataMovementConfig{
                 .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = compile_args});
         std::vector<uint32_t> args = {s.dst.chip_id, *s.dst.mesh_id};
-        append_fabric_connection_rt_args(*mesh, s.src, s.dst, 0, program, s.core, args, CoreType::WORKER);
+        append_fabric_connection_rt_args(*mesh, s.src, s.dst, s.link, program, s.core, args, CoreType::WORKER);
         SetRuntimeArgs(program, kernel, s.core, args);
         return program;
     };
