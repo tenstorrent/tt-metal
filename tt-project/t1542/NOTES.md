@@ -158,7 +158,7 @@ render" -- bash tt-project/t1542/bean/go1542.sh`; then the hand-off `waiting` on
   framing of frames 64-144), the layout check at the real N from the fetched `layout.pt`, the conclusion, the reply to sulphur
   (`ttp note --reply ab375718822603d0`), the box folder removed and the ledger entry closed, `ttp obligation receipt o569`.
 
-## State (2026-12-08 18:35 EST, run 5867): off yyz2-d26u02 is ordered; no chain runs; the wait is a probe of the two hosts left
+## State (2026-12-08 18:30 EST, run 5867): off yyz2-d26u02 is ordered; no chain runs; the wait is a probe of the two hosts left
 
 Orders: update of 18:13 EST (user message id 4245): the owner of ten Beanfield boxes asked for all workloads to
 stop; nothing of ours starts again on yyz2-b20u08, yyz2-c28u02, yyz2-c31u08, yyz2-d27u08, yyz2-c21u02,
@@ -175,7 +175,7 @@ Done in run 5867:
   marker; `go1542.sh --probe` is one read-only look (exit 0 when a host reads free now; it starts nothing).
   Old markers are in /home/smarton/fasth3/data/t1542/started.d26u02-stopped, old state files in old.d26u02/.
 - I had relaunched the chain at 18:23 EST (limited to the two hosts); after the 18:26 EST update I stopped it
-  again at 18:28 EST. It had only looked (both hosts busy): nothing staged, no note to owners, no ledger entry.
+  again at 18:27 EST. It had only looked (both hosts busy): nothing staged, no note to owners, no ledger entry.
 - Notes: Quad and tt-buddy got the correction of the 18:09 EST note; sulphur got a request (3cd3b929e661af75)
   to leave room for the clean-up ssh.
 
