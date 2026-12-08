@@ -220,3 +220,24 @@ Everything measured: no clip of this task exists yet.
 - Host-mix P2 against task 1420's reference: its S row on record (more-s44/more.txt): mean 26.04 dB, f8 31.74, f24 27.14,
   f96 27.64; arm D should read near it. CLOSER/NO CLOSER line is in RULE-add-1465-hostmix.txt. Reference hardware: AMD EPYC
   9354P (32 cores), seed 44 on yyz2-d30u08, 107 frames, 1344x768, 8 forwards, authors' code 1dd2f342, fp32.
+
+### Added 23:08 PST 12-07: hand-off state of run 5488 (8 compactions; handed off `waiting`)
+
+- Pulse step of the flashs41 post failed ("FAILED pulse", 23:04 PST): the tool's path in task 1432's
+  worktree was swept. `post1465.sh` line 21 now reads the tracked copy `tt-project/t1438/pulse1432.py`
+  (same sha256 9e990c3c7ff9; commit ebf02004188a). The post that was running kept the old file, so the
+  pulse rows (RULE.txt line 2) of the three 4-forward clips are MISSING until
+  `bash tt-project/t1465/post1465.sh flashs41` runs once more (other steps skip). Run it only when no
+  other post of mine runs (`post-s41`, `postall`): check `pgrep -af post1465.sh` shows none of mine.
+- VBench of the three 4-forward clips: list `/home/smarton/fasth3/data/t1465/post/vb/s41.list`
+  (subject, background, imaging). `fasth3-score --list` exited 75, route none (Beanfield hosts rc 255,
+  exabox connection down; nothing scored on blx04). Restart when
+  `tt-project/harness/bin/fasth3-score-bean up` passes, under a new detach name:
+  `ttp detach vbs41b --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list /home/smarton/fasth3/data/t1465/post/vb/s41.list`
+- Chain s42 (tracking shot, port at 4 and 6 forwards, seeds 44/42/43): blx04 job 999, submitted
+  23:02:43 PST, in line. Behind it o61 (arm O tracking shot seeds 42/43) and m1 (host-mix pair), all
+  started by `seq1465b`; their CPU posts by `postall` (writes post-s42.done, post-o61.done, post-m1.done).
+- Not yet done on flashs41: looking at the sheets `post/crops/ex4s-n243-e-s4?-*-S4hS6A6A4*.jpg` and the
+  difference videos, then judging RULE.txt lines 1-7 and 9 against served (beside S6 and A4 of task
+  1445), then the note `ROWS flash port 4 forwards`. Seconds are read (section of 23:05 PST above).
+- Next wake: `test -e tt-project/t1465/post-s41.done`; then the steps above in that order.
