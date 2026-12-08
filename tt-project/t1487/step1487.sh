@@ -18,6 +18,10 @@ if [ ! -s $D/vbench.line ]; then
 fi
 for N in 1 2; do
   if ! grep -q '^obligation ' $D/notes$N.sent 2>/dev/null; then
+    # a push that lost its 900 s turn on the push lock (exit 75) is a retry: its marker is set aside
+    if [ -s $D/push$N.marker ] && $TTP push --result "$(cat $D/push$N.marker)" 2>&1 | grep -F "not pushed (exit 75)" >/dev/null; then
+      mv $D/push$N.marker $D/push$N.marker.lost-turn.$(date +%s)
+    fi
     if [ ! -s $D/push$N.marker ]; then
       if [ $N = 2 ] && [ ! -e $D/vbench.told ]; then
         python3 -I $D/vb1487.py --line >/dev/null 2>&1

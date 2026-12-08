@@ -686,3 +686,20 @@ pan pairs read lower on background consistency with the picture gain (0.003 to 0
 2. After LANDED: `bash tt-project/t1487/final1487.sh` (commits `notes2.sent`, receipt on o599, removes the two land
    worktrees, prints `tp-commit --check`), then `python3 -I tt-project/t1487/done1487.py` writes the `done`
    result.json with the chat `message` (read the printed message once; `--dry` shows it now).
+
+## Run 5627, 09:03-09:20 EST 12-08 (times in EST from here on: the project's home zone is America/Toronto)
+- Push 2 (e1004b93bcb6) did not land: it lost its 900 s turn on the push lock (`ttp push: not pushed (exit 75)`).
+  Task 1457's push has held the lock since 08:40 EST and waits for the host load (73-90 on 32 cores) to drop before
+  its checks start. origin/ltx-rt is still at 15bb9b9ec960.
+- `step1487.sh` now sets a lost-turn marker aside (`push2.marker.lost-turn.<t>`) and starts the push again;
+  `wake1487.sh` treats a lost turn as "not started" and passes only when the push lock is free and GitHub answers.
+  Its not-yet line is the same in both cases.
+- Push 2 started again at 09:06 EST (marker `tt-project/state/pushes/t1487-20261208-140636-2194558.json`).
+- Update of 08:50 EST acknowledged; `ROWS erosmax-colour vbench` posted (text `tmp/rows-vb.txt`, 1,193 characters).
+- `done1487.py` writes its times in EST.
+
+### Exact next step
+1. `bash tt-project/t1487/wake1487.sh` exits 0: `bash tt-project/t1487/step1487.sh` (TTP_RUN_DIR exported).
+   Last line WAIT: the push was started again after a lost turn; hand off waiting with the same probe.
+   Last line LANDED: `bash tt-project/t1487/final1487.sh`, then `python3 -I tt-project/t1487/done1487.py`
+   (writes the done result.json with the chat message). Exit 3: read the push log, never go around the checks.

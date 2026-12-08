@@ -32,8 +32,8 @@ def landed(head):  # the commit on origin/ltx-rt with this head's subject (a pus
 
 def ended(n):  # end of push n in the project's zone
     m = json.load(open(open(os.path.join(D, "push%d.marker" % n)).read().strip()))
-    t = datetime.datetime.fromtimestamp(float(m["ended"]), zoneinfo.ZoneInfo("America/Los_Angeles"))
-    return t.strftime("%H:%M PST %m-%d")
+    t = datetime.datetime.fromtimestamp(float(m["ended"]), zoneinfo.ZoneInfo("America/Toronto"))
+    return t.strftime("%H:%M EST %m-%d")
 
 
 def sent(n):
@@ -48,7 +48,7 @@ ok2, lines2 = sent(2)
 ok1, lines1 = sent(1)
 if DRY:
     s2 = s2 or "2" * 40
-    t2 = "HH:MM PST 12-08"
+    t2 = "HH:MM EST 12-08"
 else:
     if not (s1 and s2 and ok1 and ok2):
         print(
@@ -59,7 +59,7 @@ else:
 t1 = ended(1)
 vb = open(os.path.join(D, "vbench.line")).read().strip()
 
-message = """ErosMax colours (your order of 10:46 PST 12-07): both fixes are on ltx-rt and on by default.
+message = """ErosMax colours (your order of 13:46 EST 12-07): both fixes are on ltx-rt and on by default.
 
 1. The colour no longer rises over the first frames: %(u1)s (landed %(t1)s). On ErosMax two-pass start-picture clips (10 s, 1344x768), frames 1 onward are held at the colour of the clip's own frame 0. Colour against frame 0 at frames 1, 2, 4, 8, 24, 48, 120: now 0.997 1.002 0.999 1.000 0.998 1.000 1.016; before 1.028 1.039 1.044 1.045 1.044 1.045 1.063. It costs about 0.01 s a clip. Off: MINIMAX_H3_CHROMA_RAMP_TRIM=0 (the clip is then byte for byte as before).
 
