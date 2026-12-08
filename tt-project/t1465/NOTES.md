@@ -22,7 +22,8 @@ Rule addendum, written before any clip: `/home/smarton/fasth3/private/flash/RULE
      A clip whose noise differs is not a row.
    - Load far over 97 s = the kernel cache was cold (the build path string must be `tt-project/worktrees/t1140-land`).
 2. Port side: waits on task 1463's final head (10155687b2b4 if its verdict leaves the land head unchanged; ltx-rt if
-   Flash has landed by then). Ready, not yet run:
+   Flash has landed by then). Staged at 18:13 PST for head 10155687b2b4 (`prepp1465.sh` ok; `runp1465.sh 10155687b2b4 flashs41
+   check <job 1 plan> -` prints check ok: build 8dd303a1d6d0, flash leaf 914cbb9c38f9). No device job of the port yet:
    - `prepp1465.sh <head>` (through `fasth3-cpu`): tree copy `data/t1465/port/tree-<12>`, reflink copies of task 1445's
      weight leaves and kernel cache into `data/t1465/port/`.
    - `runp1465.sh <head> <label flashs*> <budget>|check <plan> [<optional>|-]`: task 1445's port run script with names
