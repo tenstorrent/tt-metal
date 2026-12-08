@@ -192,9 +192,13 @@ FabricConnectionsBySpec RegisterFabricConnections(
         });
         ResolvedFabricConnection& resolved = connections[connection.unique_id];
         resolved.num_targets = static_cast<uint32_t>(targets_by_device.front().size());
-        resolved.words_per_target = is_flat_addr ? 2u
-                                                 : (is_2d_fabric ? FabricConnectionBindingHandle::kWordsPerTarget2D
-                                                                 : FabricConnectionBindingHandle::kWordsPerTarget1D);
+        uint32_t words_per_target = FabricConnectionBindingHandle::kWordsPerTarget1D;
+        if (is_flat_addr) {
+            words_per_target = 2u;
+        } else if (is_2d_fabric) {
+            words_per_target = FabricConnectionBindingHandle::kWordsPerTarget2D;
+        }
+        resolved.words_per_target = words_per_target;
         std::ranges::transform(coords, std::back_inserter(resolved.words_by_device), [](const auto& coord) {
             return std::make_pair(coord, std::unordered_map<NodeCoord, std::vector<uint32_t>>{});
         });
