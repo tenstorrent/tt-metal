@@ -989,6 +989,12 @@ static std::vector<Tensor> pool2d(
     const DataType dtype = DataType::BFLOAT16,
     const Layout output_layout = Layout::ROW_MAJOR,
     bool config_tensor_in_dram = false) {
+    // device() is dereferenced below, before the device op validates.
+    TT_FATAL(
+        input_tensor.storage_type() == StorageType::DEVICE,
+        "Pool2D: input tensor must be on device, got storage type: {}",
+        input_tensor.storage_type());
+    TT_FATAL(input_tensor.is_allocated(), "Pool2D: input tensor is not allocated");
     // Handle rank 2 and 3 input tensors by reshaping to rank 4
     Tensor input_tensor_4d = input_tensor;
     const auto& logical_shape = input_tensor.logical_shape();
