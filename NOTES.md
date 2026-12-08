@@ -872,3 +872,48 @@ Exact next steps:
    `tt-project/worktrees/t1526-land`; then the `landed:` note, `bin/fasth3-gap-row`, one note to sulphur, the
    o569 receipt, close changes 8240 and 8160.
 4. The nits commit (comment + test only) or a follow-up for it.
+
+## Run 5857, hand-off state at 18:32 EST (waiting)
+
+- chain1526c job 255 (ron, blx04) running at 18:28 EST; its seeds 44 and 42 are already byte-identical to the
+  tested head's ON clips (frames 3c9400f11261 / 7c460e0f28f9, audio and latent sha256 equal too; 26.269 and
+  26.121 s against 26.18 and 26.128 s). So the tested head's picture rows carry over to f56c19aae289.
+- Review nits: `scratch/nits-f56c19aae289.patch` (comment in adopt + two more request kinds pinned in the test;
+  7+/4-). Applied in the land worktree, 38 passed, black clean, taken out again: the land worktree is clean at
+  f56c19aae289. After the landing: `git apply` it there, commit, CPU tests, `ttp checks --target origin/ltx-rt`,
+  `ttp push`.
+- VBench: no route at all. Both Beanfield hosts are off (message id 4245), and
+  `tt-project/harness/bin/fasth3-score-nodes.txt` lists no exabox node (of the eight allowed, five drained, b04u02 and
+  b04u08 allocated, b05u08 idle but failed its chip pre-check on 12-07). The exabox connection itself is up.
+  Watcher `vbwait1526` (detached, root commit b2ffa3422458: `tt-project/t1526/vbwait1526.sh`, and `after1526.sh` with
+  `AFTER1526_VB_ONLY=1`): every 5 min it asks the two route probes and, when one passes, scores the 18 clips through
+  fasth3-score; ends at `18 of 18` in `post/VB.txt` or after 20 h (exit 75). rc file `$TTP_RUN_DIR/vbwait1526.rc`.
+  The coordinator alone may name the `--blx04` switch (18 clips x 3 fast dimensions, about 3 min a clip, 4 places).
+- Wake probe: `tt-project/t1526/wake1526.sh` (root commit 15f7493b5101): exit 0 once chain1526c ended and (it
+  failed, or BYTES-c is not 11 of 11 SAME, or the watcher ended).
+
+At the wake:
+1. `cat /home/smarton/fasth3/data/t1526/RESULT-c.txt | tail -20` (11 of 11 SAME expected; ron vs roff seconds at the
+   exact head). A failed job: its last 20 log lines and first error line. tp-commit `tt-project/t1526/chain1526c.*`
+   if tracked and changed (`tp-commit --check`).
+2. `head -30 /home/smarton/fasth3/data/t1526/post/VB.txt`: per scene ON three-seed mean of subject_consistency,
+   background_consistency, imaging_quality not below OFF's; tolerated miss |OFF - DENSE2|; beyond it item 6 (3x).
+3. Verdict by RULE-port-add-1526.txt. Push: `git -C tt-project/worktrees/t1526-land fetch origin ltx-rt`; if the tip
+   is still c7a9095bf2e8, `ttp push --detach` from the land worktree (ponytail.json for f56c19aae289 is in
+   `scratch/`; copy it to the new `$TTP_RUN_DIR/ponytail.json`). If the tip moved: rebase, CPU tests, checks; a
+   device re-run of `ron` only when the new commits touch Flash path product files.
+4. After the landing: `ttp note "landed: <sha> ..."`; `bin/fasth3-gap-row` (row from `bin/fasth3-rows-owners.json`,
+   saved 1.87 s); the note to sulphur (draft below); `ttp obligation receipt o569 "<evidence>"`; changes 8240 and 8160:
+   run the undo and close, or say why they stay; 8250 is the clean-up task's. Then the nits commit.
+
+Draft of the note to sulphur (fill the hash and the VBench row; under 4,000 characters):
+"Commit <sha> is on origin/ltx-rt. Flash 15 s requests from text alone (no keyframe) at 1344x768 now run on a
+padded length of their own, 109568, instead of 111616. Off key: MINIMAX_H3_AGMM_TABLE_FLOOR=0. On blx04, warm,
+three-seed means: 26.13 s against 28.01 s (1.87 s saved; second scene 26.16 against 27.91 s). ON against OFF from
+the same noise: PSNR 18.62 dB, latent PCC 0.848, audio cosine 0.963 on the tracking shot (two dense lengths differ
+by as much: 18.81 dB, 0.851, 0.955); background row 1.02 against a limit of 1.10; side by side nothing in ON that
+OFF lacks; audio level and clipping unchanged; VBench <row>. Not read by its tool: the pulse line (a text clip has no
+still pixels); the whole-frame read beside it stays inside the dense spread. The other Flash cells (15 s first
+keyframe, 15 s first + last, 10 s first + last, 10 s text, 5 s text) render byte-identical. Cost: one more 15 s trace,
+26.0 MB a device; the first 15 s text call of a process takes 49.85 s. Please keep your off keys on Flash text
+requests until task 1525 has its swim rows. [Authored by AI]"
