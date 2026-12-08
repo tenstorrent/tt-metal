@@ -245,7 +245,6 @@ def test_cached_layer_footprint_equals_stand_ins(mesh_device, layer):
 # Device probe, forward temporaries: real MoE layers run on top of the rest of the resident rank
 # ----------------------------------------------------------------------------------------------------------------
 
-PROBE_LAYERS = (1, 2)  # cached MoE layers (I = 6144) with their own indexer and KV, built and run by the ML4 runtime
 TRACE_REGION = 256 * 2**20  # the runner's default (PREFILL_TRACE_REGION_SIZE)
 # DRAM a bank left free (largest block) for a forward, descending
 SQUEEZE_MIB = (1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1)
@@ -313,12 +312,18 @@ def _linked_layers(cache: Path, layers, into: Path) -> Path:
 # 8K: 2048-token chunks (the KV window must be a multiple of 4096 and of the chunk); 1M: the manifest's 2560
 @pytest.mark.parametrize("max_seq_len, chunk", [(8192, 2048), (1064960, CHUNK)], ids=["8k", "1m"])
 @pytest.mark.parametrize("mode", ["eager", "traced"])
+# cached MoE layers (I = 6144) with their own indexer and KV, built and run by the ML4 runtime; one layer against two
+# tells what a layer adds from what the runtime adds once
+@pytest.mark.parametrize("probe_layers", [(1, 2), (1,)], ids=["layers1-2", "layer1"])
 @pytest.mark.timeout(1800)
-def test_ml4_moe_forward_on_resident_rank(monkeypatch, tmp_path, mesh_device, device_params, max_seq_len, chunk, mode):
+def test_ml4_moe_forward_on_resident_rank(
+    monkeypatch, tmp_path, mesh_device, device_params, max_seq_len, chunk, mode, probe_layers
+):
     """Rank 0 resident (layers 0-35 and the embedding): layers 1 and 2 built by the ML4 runtime from the real cache
     (MoE block at I = 6144, the router and shared expert from the checkpoint), the other 34 layers as stand-ins, the
     KV caches of all 36, then a forward of one chunk at the end of the window (the largest indexer
-    window). Logs the DRAM per bank at each step and the L1 / L1_SMALL state.
+    window). The KV caches are the model's own (MistralLarge4Adapter.allocate_kv_cache). Logs the DRAM per bank at
+    each step and the L1 / L1_SMALL state.
 
     eager: the forward's temporaries are bracketed by squeezing: a filler leaves only N MiB a bank free (largest
     block) and the forward runs again, for N descending, until one fails. traced: compile and capture the trace as
@@ -327,8 +332,6 @@ def test_ml4_moe_forward_on_resident_rank(monkeypatch, tmp_path, mesh_device, de
 
     import ttnn
     from models.common.utility_functions import is_blackhole
-    from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
-    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
     from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
 
     if not is_blackhole():
@@ -342,7 +345,7 @@ def test_ml4_moe_forward_on_resident_rank(monkeypatch, tmp_path, mesh_device, de
         "max_seq_len": max_seq_len,
         "chunk": chunk,
         "mode": mode,
-        "probe_layers": list(PROBE_LAYERS),
+        "probe_layers": list(probe_layers),
         "steps": [],
         "squeeze": [],
     }
@@ -368,41 +371,41 @@ def test_ml4_moe_forward_on_resident_rank(monkeypatch, tmp_path, mesh_device, de
     def save():
         log_dir = os.environ.get("ML4_CAPACITY_OUT")
         if log_dir:
-            p = Path(log_dir) / f"capacity-moe-forward-{mode}-{max_seq_len}.json"
+            p = Path(log_dir) / f"capacity-moe-forward-{mode}-{max_seq_len}-{len(probe_layers)}l.json"
             p.write_text(json.dumps(out, indent=1, default=str))
 
     step("empty mesh")
-    others = [l for l in range(36) if l not in PROBE_LAYERS]
+    others = [l for l in range(36) if l not in probe_layers]
     held = _rank_weight_stand_ins(mesh_device, specs, cfg, others, with_globals=True)
     step(f"stand-in weights of the other {len(others)} layers + embedding")
-    rest_kv = GLM53Adapter().allocate_kv_cache(
-        mesh_device=mesh_device, hf_config=cfg, params=_rank_params(0, 36 - len(PROBE_LAYERS), max_seq_len, 1, chunk)
+    # the rest of the rank's KV, by the model's own constructor (layers 0-35 all own their KV)
+    rest_kv = MistralLarge4Adapter().allocate_kv_cache(
+        mesh_device=mesh_device, hf_config=cfg, params=_rank_params(0, 36 - len(probe_layers), max_seq_len, 1, chunk)
     )
-    step(f"KV caches of {36 - len(PROBE_LAYERS)} layers")
+    step(f"KV caches of {36 - len(probe_layers)} layers")
 
-    monkeypatch.setattr(mistral_large_4, "PENDING_FEATURES", ())
     monkeypatch.setenv("PREFILL_MAX_SEQ_LEN", str(max_seq_len))
     adapter = MistralLarge4Adapter()
     hf_config = adapter.load_hf_config()
     params = _rank_params(
-        PROBE_LAYERS[0],
-        len(PROBE_LAYERS),
+        probe_layers[0],
+        len(probe_layers),
         max_seq_len,
         1,
         chunk,
-        weight_cache_path=_linked_layers(Path(cache), PROBE_LAYERS, tmp_path / "cache"),
+        weight_cache_path=_linked_layers(Path(cache), probe_layers, tmp_path / "cache"),
         use_trace=mode == "traced",
         sp_axis=0,
         tp_axis=1,
     )
     runtime = adapter.build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
-    built = step(f"runtime of layers {list(PROBE_LAYERS)} built from the cache")
-    kv = GLM53Adapter().allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
+    built = step(f"runtime of layers {list(probe_layers)} built from the cache")
+    kv = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
     step("their KV caches: the rank is resident")
     runtime.compile(kv)
     ttnn.synchronize_device(mesh_device)
     step("compiled (one warm forward)")
-    real_weights = sum(C.total_bytes(C.layer_specs(Path(cache), l)) for l in PROBE_LAYERS)  # per chip, all 8 banks
+    real_weights = sum(C.total_bytes(C.layer_specs(Path(cache), l)) for l in probe_layers)  # per chip, all 8 banks
     out["probe_cached_weight_bytes_per_chip"] = real_weights
     save()
 
