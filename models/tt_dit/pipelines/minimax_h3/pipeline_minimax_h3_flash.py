@@ -27,7 +27,8 @@ FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
 # The ladder rungs, by (task, TP, SP) of a Blackhole mesh, where Flash reads the fused-matmul block table with its
 # floor: each was measured there, on first + last clips, to save 0.2 s or more a clip with the picture held.
 # TABLE_FLOOR_FLAG=0 turns them all off.
-FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824,)}
+# 77824 serves the 10 s first + last request at 1344x768, 113664 the 15 s one.
+FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 113664)}
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
