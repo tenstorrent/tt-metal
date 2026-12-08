@@ -91,4 +91,12 @@ noc_hang_vf_sweep_qbge20.txt
   --sweep-iterations=5 --determinism-check-interval=5 and NOC_TEST_WAIT_S=0.2, so the launch watchdog names chip 0
   wedged in step 1/1. The test's hang lines, the early summary (0 checks at the hung point), the forces released.
 
-Trailing spaces are stripped from the qbge20 files (pre-commit trailing-whitespace).
+noc_link_report_k15u08.txt
+  yyz2 bh-glx-803-k15u08 (known NOC faults, SYS-5493), 6eb179b6528 with the endpoint lines for 2 or more failing pairs:
+  /home/local-syseng/avelickov/runs/LOG_2026_12_08_12_42_bh-glx-803-k15u08_6eb179b6528/nd/noc-integrity-tensix/log
+  lines 5562-5577, 5612-5647, 5680-5691 and 6005-6007, the DIDT runner's nd:noc-integrity-tensix (install config), no
+  injected fault. Chips 2, 8 and 18 fail on NOC1 from 2 of the 4 Tensix corners into one Ethernet tile each, which the
+  other 2 corners reach without a failure. The last check's FAILURE SUMMARY (pass 20), Chip map, ND summary (5/5
+  checks), NOC link report, verdict.
+
+Trailing spaces are stripped from the qbge20 and k15u08 files (pre-commit trailing-whitespace).

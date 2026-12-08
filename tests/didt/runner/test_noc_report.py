@@ -13,6 +13,7 @@ from tests.didt.runner.test_vf_sweep import _run
 ETH = "nd:noc-integrity-eth"
 REPORT = (TESTDATA / "noc_link_report_qbge20.txt").read_text()
 ALL_FAIL = (TESTDATA / "noc_link_report_all_fail_qbge20.txt").read_text()
+SOME_ROUTES = (TESTDATA / "noc_link_report_k15u08.txt").read_text()
 SWEEP = (TESTDATA / "vf_sweep_noc_qbge20.txt").read_text()
 WEDGE = (TESTDATA / "noc_hang_vf_sweep_qbge20.txt").read_text()
 SIGNATURE = "vc 2, linked, 2048 B only (1 of 16 run)"
@@ -53,6 +54,26 @@ def test_every_pair_failing_gives_kinds_and_no_endpoint():
         assert sorted(entry["dst"]) == ["arc", "eth", "gddr-endpoint", "pcie", "tensix", "x280"]
         assert entry["src"] == {"tensix": _counts(580, 580, "0x0004", only)}
     assert report["txn"] == {"mask": "0x0004", "types": only}
+
+
+def test_a_tile_that_fails_on_some_routes_is_named():
+    # k15u08's known faults: 2 of the 4 Tensix corners fail into one Ethernet tile per chip, on NOC1 only
+    only = "vc 2, 2048 B, the only type run"
+    tiles = {2: "eth ch 5 [active]", 8: "eth ch 1 [idle]", 18: "eth ch 4 [active]"}
+    report = noc_link_report(SOME_ROUTES)
+    assert sorted(report) == sorted(tiles)
+    for chip, tile in tiles.items():
+        (link,) = report[chip]["noc_links"]
+        assert (link["noc"], link["fail"], link["pairs"], link["dst"], link["src"]) == (
+            1,
+            2,
+            612,
+            {"eth": _counts(2, 40, "0x0004", only)},
+            {"tensix": _counts(2, 612, "0x0004", only)},
+        )
+        # each corner fails into the tile once, so no source is listed
+        assert link["endpoints"] == [{"side": "dst", "endpoint": tile, **_counts(2, 4, "0x0004", only)}]
+        assert link["endpoints_failing"] == 1
 
 
 def test_the_nd_device_carries_its_link_report():

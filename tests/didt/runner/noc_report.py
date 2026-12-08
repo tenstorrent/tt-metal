@@ -3,28 +3,30 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """tests/didt/test_noc_integrity.py's end-of-run "NOC link report" lines: per chip and NOC the kernels ran on, the
-failing pairs counted per destination and source kind, the endpoints that failed on every pair, and the transaction
+failing pairs counted per destination and source kind, the endpoints with 2 or more failing pairs, and the transaction
 types that failed. They become the noc_links and txn fields of that chip's nd_report device."""
 
 import re
 
 # "NOC link report: chip <metal id> (<where>) NOC<n> <scope>: <k>/<n> pairs fail; types <mask>: <signature>", scope
 # "all", "dst <kind>", "src <kind>" or "endpoint dst|src <label>"; and, when the test lists only the first endpoints,
-# "NOC link report: chip <metal id> (<where>) NOC<n> endpoints: <k> fail on every pair, the first <m> listed".
+# "NOC link report: chip <metal id> (<where>) NOC<n> endpoints: <k> fail on 2 or more pairs, the first <m> listed".
 _LINE = re.compile(
     r"NOC link report: chip (?P<chip>\d+) \([^)]*\) NOC(?P<noc>[01]) "
     r"(?P<scope>all|dst \S+|src \S+|endpoint (?P<side>dst|src) (?P<label>.+?)): "
     r"(?P<k>\d+)/(?P<n>\d+) pairs fail; types (?P<mask>0x[0-9a-f]+): (?P<types>.*?)\s*$",
     re.MULTILINE,
 )
-_MORE = re.compile(r"NOC link report: chip (\d+) \([^)]*\) NOC([01]) endpoints: (\d+) fail on every pair", re.MULTILINE)
+_MORE = re.compile(
+    r"NOC link report: chip (\d+) \([^)]*\) NOC([01]) endpoints: (\d+) fail on 2 or more pairs", re.MULTILINE
+)
 
 
 def noc_link_report(text: str) -> dict[int, dict]:
     """Per logged chip id: {"noc_links": [one entry per NOC], "txn": {...}}. An entry has the NOC's own counts
-    (fail, pairs, mask, types), dst and src per kind, endpoints (each that failed on every pair: side, endpoint, ...)
-    and endpoints_failing (how many such endpoints, listed or not). txn: the OR of every NOC's mask, with the NOCs'
-    signatures."""
+    (fail, pairs, mask, types), dst and src per kind, endpoints (each with 2 or more failing pairs, most failing first:
+    side, endpoint, ...; fail = pairs when it failed on every pair) and endpoints_failing (how many such endpoints,
+    listed or not). txn: the OR of every NOC's mask, with the NOCs' signatures."""
     per: dict[int, dict[int, dict]] = {}
     for m in _LINE.finditer(text):
         counts = {"fail": int(m["k"]), "pairs": int(m["n"]), "mask": m["mask"], "types": m["types"]}

@@ -89,12 +89,13 @@ At the end of a run with failures, "NOC link report" lines sum up every check, p
   NOC link report: chip <id> (<where>) NOC<n> <scope>: <k>/<n> pairs fail; types <mask>: <signature>
 scope "all", then "dst <kind>" and "src <kind>" per kind with a failure (destinations: tensix, eth, gddr-endpoint = a
 DRAM bank through its channel's endpoint for that NOC, which on NOC0 is the MRISC port; gddr-niu = another GDDR NIU,
-pcie, arc, x280; sources: eth, tensix), then "endpoint dst|src <label>" for each destination or source whose every pair
-failed (at least two; at most 16 listed per chip and NOC, then "endpoints: <k> fail on every pair, ..."): one tile
-behind every failure, so suspect its NOC interface or the links that lead only to it. No endpoint lines where every pair
-of the chip and NOC failed. mask is the OR of the failing records' transaction types (a timeout: the type it was on),
-and the signature names it: "all 16 run", what every failing type shares ("vc 2 only", "linked, 64 B only"), the one
-type the case runs, or the list.
+pcie, arc, x280; sources: eth, tensix), then "endpoint dst|src <label>" for each destination or source with 2 or more
+failing pairs, most failing first (at most 16 per chip and NOC, then "endpoints: <k> fail on 2 or more pairs, ..."). Its
+k/n tells two faults apart: every pair (k = n) points at the tile's NOC interface or the links that lead only to it;
+some pairs only, at a link on the failing pairs' routes (the FAILURE SUMMARY names the pairs). No endpoint lines where
+every pair of the chip and NOC failed. mask is the OR of the failing records' transaction types (a timeout: the type
+it was on), and the signature names it: "all 16 run", what every failing type shares ("vc 2 only", "linked, 64 B
+only"), the one type the case runs, or the list.
 """
 
 import math
@@ -1091,15 +1092,18 @@ class NocIntegrityTest(OpTestBase):
                         lines.append(f"{head} {scope}: {tail(k, n, types)}")
                 if k_all == n_all:
                     continue  # every pair failed: no endpoint stands out
+                # Behind two or more failures, most failing first (then the higher share): k/n says whether the tile
+                # fails on every pair or on some routes only
                 endpoints = sorted(
-                    ((s, c) for s, c in scopes.items() if isinstance(s, tuple) and c[0] == c[1] >= 2),
-                    key=lambda e: (e[0][0] != "dst", e[0][1]),
+                    ((s, c) for s, c in scopes.items() if isinstance(s, tuple) and c[0] >= 2),
+                    key=lambda e: (-e[1][0], e[1][1], e[0][0] != "dst", e[0][1]),
                 )
                 for (side, label), (k, n, types) in endpoints[:MAX_SUMMARY_ENTRIES]:
                     lines.append(f"{head} endpoint {side} {label}: {tail(k, n, types)}")
                 if len(endpoints) > MAX_SUMMARY_ENTRIES:
                     lines.append(
-                        f"{head} endpoints: {len(endpoints)} fail on every pair, the first {MAX_SUMMARY_ENTRIES} listed"
+                        f"{head} endpoints: {len(endpoints)} fail on 2 or more pairs, "
+                        f"the first {MAX_SUMMARY_ENTRIES} listed"
                     )
         logger.error("\n".join(lines))
 

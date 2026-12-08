@@ -77,8 +77,9 @@ Read by the tests the runner launches, never imported by `runner/`:
 - `status`: `PENDING RUN PASS WARN FAIL HANG SKIP`. `details`: one line per failing device, then GDDR lines.
 - `devices[]`: failing devices of that attempt only, empty on PASS. Fields the source does not give are left out.
 - `noc_links[]` (NOC integrity steps): one entry per NOC the kernels ran on, `noc fail pairs mask types`, `dst` and
-  `src` ({kind: `fail pairs mask types`}), `endpoints[]` (`side endpoint fail pairs mask types`, each one that failed on
-  every pair) and `endpoints_failing` (listed or not). `txn`: `mask types` over both NOCs. `mask` is the OR of the
+  `src` ({kind: `fail pairs mask types`}), `endpoints[]` (`side endpoint fail pairs mask types`, each with 2 or more
+  failing pairs, most failing first; `fail` = `pairs`: it failed on every pair, else on some routes only) and
+  `endpoints_failing` (listed or not). `txn`: `mask types` over both NOCs. `mask` is the OR of the
   failing transaction types (noc_integrity_types.hpp NOC_TXN_*), `types` the test's name for it.
 
 | `devices[]` field | from |
