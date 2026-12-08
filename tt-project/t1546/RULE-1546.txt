@@ -1,0 +1,58 @@
+RULE-1546: which option of the device VAE decode carries the fine-text flicker (task 1546)
+Written 2026-12-08 about 18:10 EST, before any clip of this task exists. Never rewritten; a correction is a dated line added below.
+
+Inputs
+- Latent: /home/smarton/fasth3/data/t1437/ref/mystic-s44/p2-latent-video.npy (sha256 4a13ecb0e821...), Mystic v1tm025, hedgehog ex4
+  start picture, seed 44, 4 s = 107 frames, 1344x768, one pass of 8 Euler forwards, made with the authors' float32 code on the
+  host CPUs of yyz2-d26u02.
+- Reference clip: /home/smarton/fasth3/private/mystic-ref/clips/ref-s44.mp4 (sha256 d12aebb34827...), the authors' float32 decode of
+  that latent on the same host CPUs. One seed, one latent, one size. Not known: the tiling and chunking the authors' decoder used inside.
+- Control of task 1513: clips/t13-B-s44.mp4 (sha256 567192397...), our device decode of that latent as served (raw frames crc32 02a7562c).
+
+Measure
+- flick of tt-project/t1513/table1513.py (sha256 d193815c44bd...): grey frames, window sign text (1150,300,192) and window leaves
+  (0,270,192), frames 24-106, frame-to-frame difference with each frame's mean step removed, mean of the absolute value.
+- Beside it, same frames: sharpness = variance of the 4-neighbour Laplacian of the text window, mean over the frames; mean luma =
+  mean grey level of the whole frame.
+- Every clip is encoded alike (libx264 veryfast, crf 17, mbtree=0, yuv420p, 24 fps), as the reference clip was. An arm that returns
+  float pixels is rounded once, round(clip((x+1)/2,0,1)*255), and goes to ffmpeg as RGB frames, the route the reference clip took.
+
+Arms (one blx04 job, one load; each changed alone from as served; each in the order of this list, the job's time decides how far it gets)
+  served (control), served2 (the same again: the run-to-run noise), float (output type float in place of yuv420: no bfloat16 cast of
+  the canvas, no yuv step with truncation on the device, the join in time in float), ov64 (tile overlap 64 in place of 32),
+  hoststitch (tiles blended on the host in float32, float output), gather (stitch exchange gather), nopack (no packing of spare
+  columns), nobeside (assembly not beside the decode), hifi4 (decoder matmul and SDPA fidelity HiFi4, decoder rebuilt in the job),
+  neighbor (stitch exchange neighbor).
+- Host-side splits of the float arm's pixels (no device time; they name the part of the export step, they are not serving switches):
+  the yuv step redone on the host in float32 with rounding, and with truncation.
+- Options with no key and no driver argument are in OPTIONS-1546.md and are not run.
+
+Control
+- served must reproduce t13-B-s44: equal crc32 (02a7562c), or text and leaves flick each within 1 % of 0.4205 and 0.2555. If not, the
+  report says so and every verdict is against this job's own control only.
+- Noise = |served2 - served| on each measure (0 when the bytes are equal).
+
+Verdict per arm
+- PASS (the arm carries the decode's flicker): text flick <= 1.03 x the reference's text flick (0.3920 in ROWS-1513.txt: <= 0.4038),
+  and leaves flick <= the control's leaves flick x 1.005 (or + noise, whichever is larger),
+  and sharpness >= 97 % of the lower of control and reference (else BLUR: fail),
+  and mean luma not more than 0.5 grey level under the control's (else DARKER: fail).
+- MOVES: text flick lower than the control's by more than the noise and by at least 1 % of the control, without PASS.
+- NO: anything else.
+
+Stop check
+- No arm alone PASSes, and no combined arm of a second job PASSes: stop. The report gives the table, says the decode's share is not one
+  switch, and nothing further starts. A second job (at most one; at most 2 jobs in all) runs only for an option that needs a reload,
+  for one combined arm of the arms that MOVE, or for the second latent of a PASSing arm.
+
+If an arm PASSes
+- Its decode seconds are read beside served's from this job's own 'VAE decode profile' lines and the driver's wall seconds.
+- Second latent: task 1513's device latent of arm O, seed 44 (/home/smarton/fasth3/data/t1513/out/O/s44.latent5d.npy), frames 24-48,
+  against the authors' decode of it (/home/smarton/fasth3/data/t1513/A/A-s44-f0-48.mp4; ROWS-1513: text 0.3955, leaves 0.2748; our
+  served decode 0.4151, 0.2795). Same line: text <= 1.03 x the authors' decode, leaves not raised.
+- No landing in this task.
+
+Method
+- For the control and each arm that MOVES or PASSes: a difference video (frame minus the one before, absolute per colour channel,
+  times 8) under the colour clip, one encode for all, and 2x crops of the text window. A number is quoted only after the difference
+  videos and the crops show the same thing; where they do not, the report says so.
