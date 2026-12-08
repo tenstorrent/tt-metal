@@ -475,7 +475,7 @@
     ./build/test/ttnn/unit_tests_ttnn_ccl_ops --gtest_filter='MinimalMatmulStridedReduceScatterProgramsTest.*'
   skus:
     wh_galaxy:
-      timeout: 70
+      timeout: 60
   owner_id: U09BX3N0N95 # Mateusz Nowak
   team: ttnn
   budget_type: unit
