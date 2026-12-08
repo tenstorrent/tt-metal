@@ -39,3 +39,21 @@ adds rung 77824 (10 s first + last pads there instead of 82688), also on adopt/r
 Next, in order: (1) rule addendum /home/smarton/fasth3/private/flash/RULE-port-add-1488.txt (+ .sha256, 444),
 (2) code + CPU tests for 10 s first + last, tests run on the base too, (3) rig in tt-project/t1488/ (tp-commit),
 CPU collect proof, device-lint, chain under ttp detach, hand off waiting.
+
+## State 00:42 PST 12-08 (run 5521, after the coordinator's 00:27 update)
+- Rule addendum written 00:29 PST before any clip: /home/smarton/fasth3/private/flash/RULE-port-add-1488.txt
+  (sha256 f6f52c1e...e99952). On 1474's rows only 10 s first + last (rung 77824) passes; 5 s first kf misses pulse,
+  15 s first kf misses flicker (rung 111616 stays off); 15 s first + last (113664) has no rows.
+- Branch: cherry-picks f0f2d48955fe (of 205e5558cda9) and c7938e213166 (of 968d82851319) on 297e7379abb5.
+- c3 (in work, uncommitted): floor by rows argument, not env: agmm_block_size(..., floor=), agmm_kwargs(...,
+  table_floor_rows), param agmm_table_floor_rows through attention / block / transformer, pipeline hook
+  _table_floor_rungs() (base: none; Flash: FLASH_TABLE_FLOOR_RUNGS[(task, TP, SP)], off with
+  MINIMAX_H3_AGMM_TABLE_FLOOR=0). Tests to adapt: tests/unit/test_minimax_h3_agmm_pins.py (floor=True), add Flash
+  tests in tests/models/minimax_h3/test_flash_minimax_h3.py.
+- c4 (not written): Flash's ladder gets rung 77824 (base helper _ladder_with_floor_rungs at ladder set-up; adopt /
+  release keep bucket_ladder). This switches the 10 s first + last cell on.
+- Served path for Flash (1474 arm D): MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1, bucketed, 4x8 preset ladder.
+- 10 s first + last figures: 16.81 = clip with text encode as served (82688); 16.45 = call as served; 16.15 = call
+  at rung 77824 floor off; 15.15 = call floor on (15.48 with encode; author 15.22).
+- Next: tests, commit c3, c4, rig in tt-project/t1488/ (copy of 1474's run/drive/chain, own blx04-submit.sh),
+  device-lint, chain under ttp detach; push waits on the Flash port reaching origin/ltx-rt.
