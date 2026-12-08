@@ -258,3 +258,38 @@ Coordinator's decision of 16:55 PST: handoff and picture do not land. One more j
   nothing, so the landing's short device job on the exact head runs with `T1449_CAP=7` (my own setting; say so in the
   note of that job). No other job.
 - The "Next" list above holds as written, with `after4` and job 721 in place of `after3` and job jd.
+
+## State at 18:40 PST 12-07 (run 5395; newest; read this first): fix2 rows posted, neither mode holds, nothing landed
+- Job 721 (chain je) ended rc 0 at 18:22 PST: 14 clips (c0, cs on seeds 44/42/43 and the pan clip; e0, es on three
+  seeds). `after4` wrote /home/smarton/fasth3/data/t1449/rows/fix2-*.txt. All tables in one file:
+  /home/smarton/fasth3/private/erosmax-colour/t1449/ROWS-fix2.txt (its third line says how to read it).
+- `ROWS erosmax-colour fix2` posted 18:38 PST in 3 parts (texts in scratch/notes/fix2-{1,2,3}.txt).
+- Verdict by the coordinator's decision of 16:55 PST ("If neither holds: rows, no landing, hand off"):
+  - Two passes: C0 (chroma against the clip's own frame 0) holds on 2 of 3 seeds for frame0 (s43 1.012-1.013), 1 of 3
+    for frame0-smooth (s44 1.021 at frame 120, s43 1.013-1.014). C4 flicker misses on every seed: frame0 sign text
+    +33-43 %, leaves +25-29 %; frame0-smooth sign +16-24 %, leaves +7-12 % (limit +3 %). C2, C5, C6 hold.
+  - Fast: frame0 misses C0 on s44 (0.987 at frame 24) and C4 (+3.3-5.8 %). frame0-smooth holds C2, C4, C5; C0 is
+    0.989 on s44 at frame 24 (0.001 out), C6 0.757 -> 0.756 on s42, fur number -5 to -9 % (3x crop: no loss seen).
+    As served the fast recipe rises only about 1 % by frame 24 (2-2.7 % at frame 120), so the mode buys little.
+  - Pan clip: no new near-copy frames; hitch 8.546 -> 8.631 (c0) / 8.667 (cs), all at frame 4 (a miss by the rule's
+    addendum, 1.0 / 1.4 %); C6 0.380 -> 0.354 for c0 (miss), 0.381 for cs.
+- Opened before the numbers were quoted: sheets `stills/sheet-fix2-*.png`, the fur and colour crops under
+  `stills/v1th`, frame 24 of the over-diff videos (`stills/od/*-od-f24.png`), the sign-text flicker strip
+  `stills/od/flick-sign-s44-2p-c0-cs.png` (made with scratch/flickview1449.py). The flicker rise is shimmer at the
+  text edges; `flick1449.py` shows no rise of contrast or edge energy in the window.
+- `rule1449.py motion` prints motion1431.py's usage text (the import runs that script's command line); the motion
+  lines come from `tt-project/t1449/motionrows1449.py` and were appended to fix2-motion-{c0,cs}.txt.
+- Seconds (job 721's renders.jsonl): two passes c0 13.76 / 14.02 (s44 first clip 31.0), cs 14.53 / 13.80 / 13.81; fast
+  e0 6.63 / 6.21 / 6.31, es 6.63 / 6.39 / 6.29. No as-served clip in job 721: C7 is a cross-job read against job 694.
+- Observation, mechanism not established: any constant shift of the latent means of frames 1 on raises sign-text
+  flicker (handoff +7-9 %, picture +22-32 %, frame0 +33-43 %); averaging the shift over 5 latent frames halves it.
+- Disk: the 14 lossless .yuv of job 721 deleted 18:34 PST; data folder 19G; ledger entry #7928 stays open (folder kept
+  for the coordinator's decision; undo `rm -rf /home/smarton/fasth3/data/t1449`).
+- Code: commits 52bb287080ce, 5a9cd0910ea7, cffb31df0ca1 stay local (key MINIMAX_H3_REFINE_COLOR, off unless sent);
+  nothing is on origin/ltx-rt, nothing went to sulphur. No job of mine is in the broker's line; no chain runs.
+
+## Next (the coordinator decides; nothing is armed)
+- Options: (1) leave ErosMax as served (rise 3-6 % against its own frame 0 on two passes, 1-2.7 % fast); (2) fast
+  frame0-smooth alone, at a 5-9 % lower fur number, for a 1-2 % colour gain; (3) a new lever inside the refine pass
+  (hold the means while sampling rather than shift them after it), which the decision's "no other arm" keeps out of
+  this task; (4) whether the default-off key should land at all.

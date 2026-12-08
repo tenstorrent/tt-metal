@@ -1,0 +1,7 @@
+ROWS erosmax-colour fix2 (1/3). blx04 job 721: MINIMAX_H3_REFINE_COLOR=frame0 and frame0-smooth against as served (job 694), same noise, hedgehog ex4, 10 s, seeds 44/42/43. Verdict: neither holds the rule; nothing landed or sent to sulphur. Crops, sheets, an over-diff still and a flicker strip opened first; they agree with the numbers.
+Two passes, chroma against the clip's own frame 0 at frames 8 / 48 / 120 (limit 0.99-1.01, 0.98-1.02 at 120):
+as served: s44 1.040 1.044 1.061; s42 1.048 1.055 1.059; s43 1.051 1.055 1.055
+frame0: s44 1.006 1.007 1.018 holds; s42 1.008 1.005 1.007 holds; s43 1.012 1.012 1.011 MISS
+frame0-smooth: s44 1.007 1.009 1.021 MISS; s42 1.010 1.008 1.010 holds; s43 1.013 1.014 1.014 MISS
+C4 still-pixel flicker (limit +3 %): frame0 sign text +43/+34/+33 %, leaves +29/+25/+25 %; frame0-smooth sign +24/+16/+17 %, leaves +12/+7/+12 %: MISS on every seed. It is shimmer, not a crisper picture: contrast and edge energy in the window do not rise.
+C2 luma, C5 head dip and C6 background hold. C1 (against the picture) misses in every arm: frame 0 itself is 4.4-4.6 % over it.

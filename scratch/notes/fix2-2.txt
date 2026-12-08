@@ -1,0 +1,6 @@
+ROWS erosmax-colour fix2 (2/3). Fast recipe (3 small + 1 full), chroma against own frame 0 at frames 24 / 48 / 120:
+as served: s44 1.008 1.018 1.020; s42 1.009 1.014 1.027; s43 1.007 1.016 1.025
+frame0: s44 0.987 0.993 1.003 MISS; s42 0.992 0.995 1.006 holds; s43 0.992 0.998 1.006 holds; sign-text flicker +3.4/+5.8/+3.3 %: MISS
+frame0-smooth: s44 0.989 0.996 1.006 MISS by 0.001; s42 0.995 0.998 1.009 holds; s43 0.994 1.001 1.010 holds; C2, C4 (flicker 1.7-3.3 % lower) and C5 hold; C6 0.757 -> 0.756 on s42; fur number (C3, 3-seed mean) 5 to 9 % lower, no loss I can see in the 3x crop.
+Pan clip (ex2, seed 44, two passes): no new near-copy frames; hitch 8.546 -> 8.631 (frame0) / 8.667 (frame0-smooth), all at frame 4, 1.0 / 1.4 % over as served's: a miss by the addendum; C4 holds; C6 0.380 -> 0.354 for frame0 (MISS), 0.381 for frame0-smooth (holds); no artifact in the crop.
+Beside, TT Console LightX2V: chroma against the picture 0.98-1.00 over the whole clip; frame 8 / frame 0 1.002, 0.997, 0.999.
