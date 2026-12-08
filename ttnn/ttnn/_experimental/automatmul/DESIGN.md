@@ -5683,6 +5683,128 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   `cost1d::estimate` / `lower_bound` and `cost2d::estimate`. The parity runs are fp_model/hrv/parity with the base, d16
   and Galaxy sets.
 
+### 2.28 The 1D TDP activity, duty-proportional as 2D's: measured, not landed (ACT, 2026-12-08)
+
+- **Proposed (not landed, see the measured picks below).** A 1D program's TDP activity counts its compute cycles at the power per cycle of its FPU duty, as 2D's
+  `kernel_busy` does: busy = n x per_core x duty_k(d), per_core = Mt pcn Kt x pair cycles + nb x (c_blk + C_NOCW) +
+  reload, d = 16 x phases x Mt pcn Kt / per_core (C++ `cost1d::simulate`, _pyref `_mode1d.simulate`). It counted every
+  cycle at the probe's power, scaled by `power_ratio` (LoFi 1x1 only), and still does. DUTY_K would be one physical
+  quantity for both modes (C++ `clk::duty_k`, _pyref `_cost2d.DUTY_K`).
+- **Why (G36, HRV job J 263352, p01t06 dies 0 / 1, `fp_model/nat/r4/hrvq/scripts/act_probe.py`).** The clock probe with
+  its block shape varied (sub 1x4 / 1x2 / 1x1, ibw 2, the il_q27 cores) at 77-110 cores: the power per counted cycle
+  that puts each point on its die's own contour (job I's calibration) follows the FPU duty, not the subblock: ref d
+  0.885 k 0.99 (table 0.99), s12 0.866 0.97-0.99 (0.98), s11 0.808 0.95 (0.95), blk 0.755 0.93-0.95 (0.93), il128 0.826
+  0.91-0.94 (0.958), il32 0.618 0.69-0.71. The old 1D form under-predicts the probe shapes' clocks by up to 7 % at 110
+  cores.
+- **DUTY_K below the 2D range, measured** (DRM job 263485, the same probe, p01t06 dies 0 / 1 on their own contours,
+  110-core points and 77-core points below 1.33 GHz; `fp_model/drm/probe/act2_probe.py`, `act2_an.py`):
+
+  | precision | variant (pcm pcn ibw nb sub) | d | k die 0 / die 1 | table before |
+  |---|---|---|---|---|
+  | bf8 HiFi2 | il32b5 (1 2 5 32 1x2), m1p1 (1 1 8 20 1x1) | 0.488-0.500 | 0.582-0.592 | 0.5 (clamp) |
+  | bf8 HiFi2 | il32c5 (1 3 5 32 1x3) | 0.570 | 0.664 / 0.651 | 0.602 (extrapolated) |
+  | bf8 HiFi2 | il32 (1 2 8 20 1x2) | 0.618 | 0.701 / 0.700 | 0.69 (J) |
+  | bf8 LoFi | il32 | 0.441 | 0.572 / 0.573 | 0.658 (extrapolated) |
+  | bf8 LoFi | blk (4 8 2 32 1x4) | 0.475 | 0.719 / 0.709 | 0.691 (extrapolated) |
+  | bf8 LoFi | s11 / il128 | 0.519 / 0.694 | 0.739-0.741 / 0.886-0.894 | 0.734 / 0.903 |
+  | bf16 HiFi4 | il32 | 0.768 | 0.789 / 0.791 | 0.87 (extrapolated) |
+  | bf16 HiFi4 | blk | 0.862 | 0.947 / 0.942 | 0.925 (extrapolated) |
+  | bf16 HiFi4 | s4p1 / s11 / il128 | 0.888-0.907 | 0.927-0.945 | 0.941-0.952 |
+  | bf16 HiFi2 (bf8 HiFi2's table) | il32 / blk / s11 / il128 | 0.624 / 0.757 / 0.812 / 0.831 | 0.69-0.71 / 0.92 / 0.94-0.96 / 0.92-0.94 | 0.701 / 0.94 / 0.952 / 0.96 |
+
+  The proposed table gains bf8 HiFi2 (0.494, 0.585), (0.570, 0.657), (0.618, 0.69), (0.755, 0.94); LoFi (0.441, 0.573), (0.475,
+  0.714); bf16 HiFi4 (0.768, 0.79), (0.862, 0.945). bf16 HiFi2 keeps bf8 HiFi2's table (within 2.5 % where measured).
+  Shape still matters beyond duty: LoFi sub 4x1 at d 0.704 measures k 0.95-0.96 against 0.89 for il128 at 0.694 (the
+  table's own LoFi (0.742, 0.95) point is a sub 1x4 shape); not priced (§4 ACT-1).
+- **Pick diff** (pyref, FLR -> FLR + ACT; `fp_model/drm/probe/moved.py`): p01t06 die 0's columns, the 122 parity
+  signatures with a 1D candidate within 15 % of the pick: 19 picks move, all 1D (2D prices move < 0.2 % where d < 0.80;
+  no 2D pick moves). Measured (DRM job 263724, p01t06 die 0, old vs new forced through plan="1D" + AMM_1D_*, A B B A /
+  B A A B in 4 fresh processes, medians of P; tt-metal's best by sigrun; `actpick.py`, `actpick_an.py`; no run
+  lock-banded except one lmh_odd run):
+
+  | signature | old -> new | new / old (P) | new / tt |
+  |---|---|---|---|
+  | qsa_qg bf8 M128 DRAM nat_dt (2 cells) | pcn2 ibw16 -> pcn1 ibw16 / 20 | 0.964 / 0.952 | 0.877 / 0.943 |
+  | ff1_8b LoFi M256 DRAM | pcn6 ibw16 -> ibw8 | 0.972 | 0.748 |
+  | gdn_inproj bf16 HiFi4 M128 L1 | in0 amm -> tt | 0.987 | 0.864 |
+  | gdn_inproj bf8 M128 L1 | ibw10 -> 8 | 0.991 | 0.828 |
+  | lm_head M256, ff1_8b M512 (3), gdn_inproj bf16 HiFi2 M256, lm_head M128, ff2_70b_tp8 DRAM | ibw 16 / 10 -> 8, ... | 1.003-1.012 | 0.72-0.88 |
+  | bf16_hifi4 M256 L1, qsa_qg L1 (2) | ibw8 -> 6 sub 4x1; sub 1x1 -> 4x1 | 1.016-1.019 | 0.94-0.99 |
+  | ple_key bf16 HiFi4 M256 L1 | ibw8 1x1 -> ibw5 4x1 | 1.030 | 0.938 |
+  | ff2_70b_tp8 LoFi M256 L1, lmh_odd LoFi M256 L1 | ibw14 / 16 -> 8 | 1.040 / 1.041 | 0.77 / 0.80 |
+  | qkv4k LoFi M256 L1 | ibw16 -> 8 | 1.053 | 0.862 |
+
+  Every move stays below tt-metal, but 7 of 19 are slower than the old pick beyond the 1 % band (1.6-5.3 %): mostly LoFi
+  strip reads moved from ibw 16 to 8, and sub 4x1 picks. The duty form prices the deep LoFi blocks' clock lower than
+  they run, or the sub 4x1 shapes' power (§4 ACT-1) higher; the mechanism is open. **Not landed** (DESIGN record only;
+  the code is on the local branch tcheda/automatmul-hrv-act).
+
+### 2.29 The in-place interleaved weight's read rate is the row-11 response link on the die's columns (DRM, 2026-12-08)
+
+- **Why (release-blocking).** il_q27_inproj (K 5120, N 4160 bf8 HiFi2, a plain DRAM-interleaved weight read in place,
+  1D, tile by tile) is 1.077 / 1.023 of tt-metal at m32 / m128 on qb2-120-p01t06 die 0, while configurations at
+  0.91-0.99 exist on every die. The 1D price takes the il read at `CH_MED` (36.75 B/clk at 1088 B) [A]: never measured in
+  this pattern, the same on every die and at every depth.
+- **Probe** (exabox job 263451, p01t06 dies 0 and 1, both at 1.349 GHz by a spin loop timed over two lengths; kernel
+  `fp_model/drm/probe/il_probe.cpp`, runner `il_lab.py`, cases `mk_cases.py`, analysis `pan.py`, `pfluid.py`,
+  `report.py`; one 1088 B request per tile, NoC0, request VC 1 as the il reader; data `fp_model/drm/results/`).
+  - **One bank** (bank 1, door NoC0 (0, 2)), N readers x q requests in flight each: the door saturates at 44.6 B/clk
+    (32 readers, any q: 24.4 cycles per 1088 B request); the unloaded round trip is 437 cycles. One reader never gets
+    more than one response per 149 cycles from one door (q 4 and q 8: the same 7.3 B/clk), a per-(reader, door) limit.
+    No 32-cycle door floor here: 8-32 readers per bank at 1088 B run 42-44.7 B/clk (§5 C43).
+  - **Eight banks in il's order** (reader r's requests cycle the banks from 2 r % 8, il pcn 2's sequence; readers = the
+    first N of il pcn 2's 1D placement): from N 16 / q 2 up the per-bank rate is flat in readers and depth, die 0
+    37.3-38.5, die 1 33.9-36.2 B/clk: below the door, and different per die. Request VC = bank & 3: 33.0 on both dies
+    (VC 1: 37.7 / 33.9). Every reader on the same addresses: the same rate (no DRAM row effect at il depth, as P1c).
+  - **il replay** (the op's reader loop through the weight's TensorAccessor, barrier per block, no compute, the il
+    placement): mid-stream 96-98 % of the rate below, span +4-9 % over it.
+- **Mechanism: the NoC0 response links of §1.4's row-11 collision, on the die's physical columns (§2.26).** A reader's
+  per-block barrier couples its banks, so every (reader, bank) flow streams at one per-bank rate r. Door 0's responses
+  ((0, 11), every reader) and door 4's ((9, 11), the readers west of it, round the torus) share row 11's links; the
+  busiest carries f_L = 1.45-1.65 of a bank's stream. A 1088 B response is 18 flits (17 + header): 60.44 B of payload per
+  link cycle. r = min(door, 60.44 / f_L). Nothing fitted: the routes (`Geometry.path0`), the placement
+  (`_mode1d.layout`), the flit count. Die 0 (columns 2, 4-7, 10-15) binds on (9, 11) -> (10, 11), dies 1-3 on (0, 11) ->
+  (1, 11); the east columns that differ between dies 1-3 carry no row-11 flow.
+
+  | | fluid r d0 / d1 (B/clk) | measured d0 / d1 |
+  |---|---|---|
+  | probe 8 banks, N 16 | 38.7 / 34.5 | 37.3-37.8 / 33.9-34.0 |
+  | probe 8 banks, N 32-65, q 1-4 | 38.7-38.9 / 37.1-37.2 | 37.3-38.5 / 35.8-36.2 |
+  | job G in situ (bank bytes / reader busy), pcn 2 ibw 5 | 38.9 / 37.1 | 40.5 / 38.4 |
+  | job G, pcn 3 ibw 5 | 39.3 / 36.7 | 40.8 / 38.0 |
+  | job G, pcn 5 ibw 8 | 37.4 / 39.3 | 38.1 / 40.0 |
+  | il replay (G's metric), pcn 2 ibw 4 / pcn 3 ibw 5 / pcn 4 ibw 5 / pcn 5 ibw 5 | 38.9 / 39.3 / 39.3 / 37.4 (d0) | 39.4 / 39.3 / 39.1 / 37.6 |
+
+  - The four-die sweeps' die ordering (§2.26, jobs C / E) follows: die 0 faster at pcn 2-4 and 6, dies 1-3 faster at
+    pcn 5 (its 26-core box puts more of die 0's readers east of door 4), dies 1-3 identical. ISR-7's Galaxy chips
+    (a09u20 0 / 16): equal at pcn 2, chip 16 slower at pcn 3 (fluid 41.4 / 40.2; measured 58.75 / 60.39 us).
+- **The depth penalty: the readers' drift, coupled by the in0 window (DRM job 263485).** The sweeps' m32 time grows with
+  ibw (die 0 pcn 3: ibw 5 58.4, 8 60.8, 16 62.0 us; die 1 62.1 / 64.8 / 67.1) where a rate is flat. The free replay
+  shows unfair service: the same readers are last throughout (die 1 pcn 2: the west readers of physical rows 3-4), up
+  to 5-13 blocks behind. The coupled replay (`il_coord.cpp`: block b starts once every reader has landed block b - W,
+  as the 2-slot in0 multicast gates the op) reproduces the op: with W 2 the op's m32 time is the replay's + 1.5-3.8 k
+  cycles (its dispatch, first in0 block, compute tail and writes) at pcn 2 / 3, ibw 5-16, both dies, and the depth
+  penalty with it (die 0 pcn 2 ibw 5 / 8 / 16: 76.5 / 80.1 / 79.0 k cycles; die 1 81.6 / 83.7 / 84.6 k; the free replay
+  is flat, 77.1-77.9 / 82.2-82.5 k). W 1 (lockstep) is 11-50 % slower; W 3 is W 2 within 2 %. The lag pins at the
+  window (median lag across readers 0.9-3.6 blocks at W 2, 1.8-5.2 at W 3, against 1.5-13.3 free), but the loss is not
+  a tail: when the first reader finishes, every other reader is still streaming, at the main-phase rate. The coupled
+  main-phase rate falls with depth (die 0 pcn 2 W 2: 36.8 / 35.5 / 35.2 B/clk per bank at ibw 5 / 8 / 16 against the
+  fluid 38.9; die 1 34.7 / 34.0 / 33.7 against 37.1). The tail-only closed form (W blocks at the laggard's end share)
+  therefore does not hold; pricing the drift needs the per-reader shares at the binding links (§4 DRM-1). pcn 5 m32 is
+  7.9-9.4 k cycles over its replay: not read-bound (compute, 26 cores).
+- **The m128 tt in0 chain** (job 263485, profiler zones in tt_mm2d_in0_sender.cpp, `fp_model/drm/probe/
+  prof_patch_in0.py`, `in0z.py`): with tt's 2-slot in0 at m128 the sender paces every block and its receivers are
+  always ready (receiver-semaphore wait 44 cycles). Per block (zones on, ~190 cycles of markers; pcn 2 ibw 4 / 5 / 8):
+  slot 50, page issue 847 / 994 / 1551 (44 cycles per 2 KB page + ~140), read barrier after the last issue 626 / 628 /
+  538 (one round trip), multicast + flush 954 / 1126 / 1596 (priced `mc0` 911 / 1152 / 1648), rest ~220; period 2700 /
+  3013 / 3976 (job G zone-free 2510 / 2816 / 3786; priced 2713 / 3085 / 3977). The price's read path carries the
+  receivers' credit atomics landing at the sender during its responses (N15 `busy`, up to 64 x ATOM_TGT = 660 cycles),
+  which the zones do not show on the path; its issue is 34 cycles per page against 44. Removing the credit term alone
+  moves the price by -14.5..+7.5 % against G: not one term (§4 DRM-2).
+- **Status.** Recorded, not priced: `CH_MED` stays the il price until the drift is priced (r alone lowers every il price
+  but moves the picks deeper, which measure slower: die 0 m32 would pick pcn 3 ibw 8 at 1.029 of tt; experiment
+  `fp_model/drm/ilsim/ilprice.py --mode fluid`).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -6527,6 +6649,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   31 us per call (about its `disp_bin` 14.5 + its run 13; the non-overlap is inferred, not profiled); near costs 5.4 (it
   runs under the other ops' dispatch). The price is per program; the neighbours decide the rest. A model-level dispatch
   schedule (sum of dispatches vs sum of runs per layer) would carry it.
+- **ACT-1: power per cycle beyond the FPU duty (§2.28).** At equal duty, LoFi sub 4x1 runs at k 0.95-0.96 and the il128
+  shape at 0.89 (d 0.70); DUTY_K has one curve per precision. A second activity term (pack / unpack per output tile?)
+  is unmeasured.
+- **DRM-1: the il read's coupled drift (§2.29).** The rate is the row-11 response link (fluid, no constant); the depth
+  penalty is the readers' drift under the 2-slot in0 window with unfair service at the binding links (coupled replay W
+  2 = the op within 1.5-3.8 k cycles). A price needs each reader's share at the binding links under the routers' round
+  robin (the fluid's coupled rate is the upper bound; ISR-6's cycle model with ttsim's rules reproduces the depth
+  penalty's size with 2-block coupling but runs 3-6 % low in rate and ~1 s per configuration). il_q27's m32 / m128 picks
+  stay as they are until it is priced.
+- **DRM-2: the m128 tt in0 chain (§2.29).** Zone data per stage on dies 0 / 1; the price's credit-landing term and the
+  per-page issue (34 vs 44 cycles) disagree with it, in opposite directions.
 - **TRC-4 (for MAIN): the contract's model-like number.** Add the 40-call timing to `vs_strong.py` (P = (40 u40 - 10
   u10) / 30 per side) and report the P ratio beside the 10-call one (§0.1 item 8).
 - **TRC-5 (for BSM4): wire `_cost_bands.dispatch_terms_bands(pl, f)` into the BANDS plan terms** (`_bands.plan` builds
@@ -6955,6 +7088,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 | C40 | MC_XCRED mechanism | §2.18 N7: credit atomics share "the class a path-reserved linked run holds" | ISA: a linked run reserves only its own VC numbers (broadcast class 0b10); tt-metal's credit atomics are unicast VC 1 (class 0b00). The measured wait stays priced; the cause is open (SRC_AUDIT W-2) |
 | C41 | Unpack rate vs ISA | ISA UNPACR_Regular.md § Performance: x4 = 64 B/cycle (Wormhole text, not conditionalized for BH) | BH measured 64 datums/cycle (16 cycles per weight tile any format; FASTBLK c = 16.00). The model follows the measurement (SRC_AUDIT W-8; see C13) |
 | C42 | 1D write phase (G33) cause | §2.18 N11: 146.7 cycles per 2 KB per door, "mechanism open" | **Resolved (CLK, §2.18):** NoC0 column / NoC1 row links paced at the door's ingest (W1 replica on p03t08: NoC0 140.9, NoC1 80.5, one door 45.8 cycles per page; exabox W1 236954 on p01t01: 135.6 / 78.1 / 45.7) |
+| C43 | The door's per-response floor | §2.25 T_RESP_MIN: more than 4 readers per bank hold each 1088-1152 B response >= 32 cycles (in situ, BANDS column splits) | DRM probe (one bank, 8-32 readers, 1088 B, no other traffic): 24.4 cycles per response (44.6 B/clk). The 32 is not a door property alone; T_RESP_MIN stays where it was measured (BANDS), the il read does not use it (§2.29) |
 
 The hardware-doc audit of every cost-model constant (class: derived / consistent / unexplained / fitted, with citations
 to tt-isa-documentation, tt-regen-spec, ttsim-private and firmware) is `qwen38-mm-bw/fp_model/SRC_AUDIT.md` (SRC,
