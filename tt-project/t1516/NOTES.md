@@ -35,3 +35,36 @@ Run 5636 (12-08, from 09:25 EST). State after the 3rd compaction (about 09:36 ES
 
 ## Next step
 Step 2 in one locked ssh call, then write the guard.
+
+## Step 2 results (cluster read 09:35-09:40 EST 12-08; raw: tmp/t1516/step2.out, step2b.out, local scratch)
+- Coordinator update 09:36 EST: the guard admits only the eight b-row nodes bh-glx-120-b0{2,3,4,5}u{02,08}
+  (own list AND the partition's sinfo list) until the coordinator adds the a-hosts.
+- `sinfo -p bh_wan_machines -N`: exactly those eight. b02u02, b02u08, b03u02, b03u08, b05u02 drained;
+  b04u02 allocated (cglagovich 261394 cg_glx_hold), b04u08 allocated (264541 ttp-bench-optb), b05u08 allocated.
+  No node idle -> step 4 does not submit.
+- a-hosts bh-glx-120-a0{6,7,8,9}u{02,08}: all in bh_rev_c_sp4_A2A9, drained ("dc-team-assignment-keep-drained").
+  The toolkit still names a07u02/a07u08 (FH_NODES, FH_RECHECK, FH_CPU_ONLY, FH_KEEP_OFF) and a06u08
+  (FH_STAGED, fasth3-score-nodes.txt).
+- FastH3 jobs pending or running: none anywhere -> nothing cancelled.
+- Jobs since 12-07 outside the partition (all ended, all bh_110a_sc16):
+  a09u20: 262870 pre-check FAILED 7 s; 263168 pre-check OK 6 s; 263225 build OK 10:16 (23:39-23:49 EST 12-07);
+  263449 stage, limit 30 min, ran 29:07 (00:25:30-00:54:37 EST 12-08), FAILED 75:0 on its own clock (cold first
+  job: kernels compiled, caches written, no clip; "[t1451x] phase render out of time (rc 75)");
+  263726 stage, limit 30 min, ran 20:25 (02:24:27-02:44:52 EST), COMPLETED ("1 passed ... in 1166.75s").
+  Neither carried a 20-minute limit.
+  a08u14: 260611 pre-check and CPU-only scoring jobs 260694 261090 261097 262544 262746 262934 263077
+  (limits 21 or 14 min, 3-13 min each; last ended 23:05 EST 12-07).
+- Nobody cancelled or preempted; next jobs of others started 4-25 s after ours ended; chips 32x800 at end.
+  Our jobs held a09u20 about 60 min and a08u14 about 60 min while others queued.
+- Unread chips on our own partition (t1451 pre-checks): b05u08 job 263043 (19:50 EST 12-07) and b04u08 job
+  263087 (20:21 EST 12-07): "8 of 33 chips read 0xffffffff". Check whether 1451 told Quad; else tell Quad.
+- Cluster: .ok/.fit exist only for bh-glx-110-a09u20 and bh-glx-120-a06u08 (both outside -> remove, ledger).
+
+## Next step (exact)
+1. Write the guard: remote/fh-lib.sh (FH_OURS, fh_wan_nodes, fh_guard; fh_part -> $FH_PART; lists cleaned),
+   remote/fh-submit.sh (guard after options, --guard mode, in usable(), before sbatch), remote/fh-move.sh,
+   submit.sh (--part and named node refused exit 75 before ssh), harness/bin/fasth3-score-exabox +
+   fasth3-score-nodes.txt, EXABOX.md, new test_guard_part.sh. Run tests with ttp clip. tp-commit.
+2. Cluster: sync toolkit, refused submit proof, sbatch --test-only -p bh_wan_machines, rm the two .ok/.fit,
+   ledger entries, close #8179/#8078 as fits.
+3. Quad note. 4. probe-idle.sh, result.json (waiting on the idle-node probe).
