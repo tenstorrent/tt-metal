@@ -93,11 +93,29 @@ void kernel_main() {
     const uint32_t sem_part = get_semaphore(SEM_PART);
     const uint32_t sem_row = get_semaphore(SEM_ROW);
 
+#ifdef CHAIN
+    // chained split-K: core s takes the running sum from core (n, s + 1) and hands its own on to core (n, s - 1) (slot
+    // 0 of cb_red)
+    constexpr uint32_t RECV = 1;
+    if (s != S - 1) {
+        volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_part);
+        if (s != 0) {
+            noc_semaphore_wait_min(sem, 1);
+            *sem = 0;
+            cbred.reserve_back(1);
+            cbred.push_back(1);
+        }
+    }
+    const uint32_t dst_s = s - 1, dst_off = 0;
+#else
+    constexpr uint32_t RECV = S - 1;
+    const uint32_t dst_s = 0, dst_off = (s - 1) * TILE;
+#endif
     if (s != 0) {
         cbpart.wait_front(1);
-        noc_async_write(cbpart.get_read_ptr(), get_noc_addr(CX_(n, 0), CY_(n, 0), red_base + (s - 1) * TILE), TILE);
+        noc_async_write(cbpart.get_read_ptr(), get_noc_addr(CX_(n, dst_s), CY_(n, dst_s), red_base + dst_off), TILE);
         noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(CX_(n, 0), CY_(n, 0), sem_part), 1);
+        noc_semaphore_inc(get_noc_addr(CX_(n, dst_s), CY_(n, dst_s), sem_part), 1);
         noc_async_atomic_barrier();
         cbpart.pop_front(1);
     } else {
@@ -108,10 +126,10 @@ void kernel_main() {
         cbbias.push_back(1);
         if constexpr (S > 1) {
             volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_part);
-            noc_semaphore_wait_min(sem, S - 1);
+            noc_semaphore_wait_min(sem, RECV);
             *sem = 0;
-            cbred.reserve_back(S - 1);
-            cbred.push_back(S - 1);
+            cbred.reserve_back(RECV);
+            cbred.push_back(RECV);
         }
         cbscore.wait_front(1);
         cbrank.wait_front(1);

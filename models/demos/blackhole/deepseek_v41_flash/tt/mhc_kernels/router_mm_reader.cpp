@@ -34,8 +34,14 @@ void kernel_main() {
 
     const uint32_t n = get_arg_val<uint32_t>(0);
     const uint32_t s = get_arg_val<uint32_t>(1);
-    const uint32_t kx0 = s * KS;     // first x tile page of the slice
-    const uint32_t kw0 = n * S + s;  // weight core index
+#ifdef CHAIN
+    const uint32_t sl =
+        S - 1 - s;  // chained split-K: core s holds K slice S - 1 - s (the running sum ends on core (n, 0))
+#else
+    const uint32_t sl = s;
+#endif
+    const uint32_t kx0 = sl * KS;     // first x tile page of the slice
+    const uint32_t kw0 = n * S + sl;  // weight core index
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t w_addr = get_common_arg_val<uint32_t>(1);
 
@@ -45,6 +51,26 @@ void kernel_main() {
     experimental::CB cbx(cb_x), cbw(cb_w);
     cbx.reserve_back(KS);
     cbw.reserve_back(KS);
+#ifdef STREAM
+    // the whole slice in flight (block b tagged 1 + b % 15), then one push per landed block; a barrier per block of B
+    // tiles leaves the 3.9 MB gate weight stream latency-bound (12-15 us vs 7.8 us at the DRAM ceiling)
+    for (uint32_t b = 0; b < KS / B; ++b) {
+        const NocOptVals tag{.trid = 1 + b % 15};
+        for (uint32_t j = b * B; j < (b + 1) * B; ++j) {
+            noc.async_read<NocOptions::TXN_ID>(
+                w_acc, cbw, TILE, {.page_id = j * NC + kw0, .offset_bytes = 0}, {.offset_bytes = j * TILE}, tag);
+            noc.async_read<NocOptions::TXN_ID>(
+                x_acc, cbx, XB, {.page_id = kx0 + j, .offset_bytes = 0}, {.offset_bytes = j * TILE}, tag);
+        }
+    }
+    for (uint32_t b = 0; b < KS / B; ++b) {
+        noc.async_read_barrier<NocOptions::TXN_ID>({.trid = 1 + b % 15});
+        cbw.push_back(B);
+        cbx.push_back(B);
+    }
+    noc_async_read_set_trid(0);
+    noc.async_read_barrier();
+#else
     for (uint32_t b = 0; b < KS / B; ++b) {
         for (uint32_t j = b * B; j < (b + 1) * B; ++j) {
             noc.async_read(
@@ -56,6 +82,19 @@ void kernel_main() {
         cbw.push_back(B);
         cbx.push_back(B);
     }
+#endif
+#ifdef SIGNAL_N
+    {
+        // merged with SkinnyShared (tt/router_shared.py): its bank readers start once every router core's reads have
+        // landed
+        const uint32_t sa = get_semaphore(SIGNAL_SEM);
+        for (uint32_t i = 0; i < SIGNAL_N; ++i) {
+            noc_semaphore_inc(
+                get_noc_addr(get_common_arg_val<uint32_t>(2 + 2 * i), get_common_arg_val<uint32_t>(3 + 2 * i), sa), 1);
+        }
+        noc_async_atomic_barrier();
+    }
+#endif
 
     // ---- row owner assist: scan the second half (ranks 192..383) of every row this core owns while the writer kernel
     // scans the first half; the K best (key, index) go to L1 for the writer to merge (ascending-index order is kept:

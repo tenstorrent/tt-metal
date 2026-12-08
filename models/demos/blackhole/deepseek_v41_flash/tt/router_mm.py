@@ -11,12 +11,15 @@ owns column tile n (12 tiles = 384 experts) and K slice s of S:
     (INP_FLOAT32 polynomials: bit-identical to the ttnn ops), keeping the fp32 ``rank`` / ``score`` tiles in L1,
   * row t is owned by core (t % 12, (t / 12) % S): it pulls the row's 384 ranks / scores from the 12 reducers' L1, selects the
     exact fp32 top-k (lowest index wins ties), and writes w_i = bf16(score_i / (sum score + eps) * scale) and the uint16 ids.
-With S == 1 everything is bit-identical to the ttnn chain + router_select; with S > 1 the K summation order differs (fp32 noise).
+With S == 1 everything is bit-identical to the ttnn chain + router_select; with S > 1 the K summation order differs (fp32 noise),
+unless DSV41_ROUTER_CHAIN=1 (call time): then the S cores of a column run their matmuls one after the other, each starting from
+the fp32 running sum of the slices before it (K summed in the order of one core: bit-identical, the weight reads stay parallel).
 """
 
 import os
 
 import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_collapse import _acc, _cb, _hash, _kernel
 from models.demos.blackhole.deepseek_v41_flash.tt.router_select import _bits
 
@@ -60,13 +63,31 @@ def scores_shard_config(T, k):
 
 
 def router_fused(
-    x, wk, bias, S, k, eps, scale, block=None, dump=False, out_l1=False, half=True, opage=None, gx=None, base=(0, 0)
+    x,
+    wk,
+    bias,
+    S,
+    k,
+    eps,
+    scale,
+    block=None,
+    dump=False,
+    out_l1=False,
+    half=True,
+    opage=None,
+    gx=None,
+    base=(0, 0),
+    chain=None,
 ):
     """x bf16 TILE [1,1,T,5120] (T <= 32), wk = relayout_weight(w, S), bias = bias_tile(b) -> (weights bf16 RM [T,1,1,k],
     indices uint16 RM [T,1,1,k]) [, rank, score fp32 tiles when ``dump``].  ``out_l1``: outputs in the layouts the MoE dispatch
     wants (ids L1 interleaved, weights height-sharded L1).  ``half``: SFPU over rows 0..15 only (T <= 16)."""
-    prog, io, outs = router_program(x, wk, bias, S, k, eps, scale, block, dump, out_l1, half, opage, gx, base)
-    ttnn.generic_op(io, prog)
+    prog, io, outs = router_program(
+        x, wk, bias, S, k, eps, scale, block, dump, out_l1, half, opage, gx, base, chain=chain
+    )
+    ttnn.generic_op(
+        *CD.host_prog(x.device(), io, prog)
+    )  # + a deferred comb Sinkhorn of the mHC front (tt/comb_defer.py)
     return outs
 
 
@@ -86,9 +107,15 @@ def router_program(
     gx=None,
     base=(0, 0),
     cores=None,
+    signal=None,
+    outs=None,
+    chain=None,
 ):
     """router_fused's program without running it -> (ProgramDescriptor, io tensors, outputs).  ``cores``: 12 * S logical cores, core
     (n, s) = cores[n * S + s], instead of the gx-wide rectangle at ``base`` (to share a program with kernels on other cores).
+    ``signal`` = (NOC coords of cores, semaphore id): every reader increments that semaphore on each of those cores once its weight
+    reads have landed.  ``outs`` = (weights, ids) of an earlier build of the same call (no new outputs).  ``chain``: chained split-K
+    (None: DSV41_ROUTER_CHAIN).
     """
     _, _, T, K = (int(v) for v in x.shape)
     gx = gx or GX
@@ -101,7 +128,9 @@ def router_program(
     px = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(bx + c, 0)).x for c in range(gx)]
     py = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, by + r)).y for r in range(gy * S)]
     mk = lambda dt, mc: ttnn.allocate_tensor_on_device(ttnn.Shape([T, 1, 1, k]), dt, ttnn.ROW_MAJOR_LAYOUT, mesh, mc)
-    if out_l1:
+    if outs is not None:
+        w_out, i_out = outs
+    elif out_l1:
         w_out, i_out = mk(ttnn.bfloat16, scores_shard_config(T, k)), mk(ttnn.uint16, ttnn.L1_MEMORY_CONFIG)
     else:
         w_out, i_out = mk(ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG), mk(ttnn.uint16, ttnn.DRAM_MEMORY_CONFIG)
@@ -124,13 +153,14 @@ def router_program(
         core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
         phys = [mesh.worker_core_from_logical_core(c) for c in cores]
         table = [v for p in phys for v in (p.x, p.y)]
+    chain = S > 1 and (chain if chain is not None else os.environ.get("DSV41_ROUTER_CHAIN", "0") == "1")
     rt_r, rt_w, rt_c = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for s in range(S):
         for n in range(NT):
             cx, cy = cores[n * S + s].x, cores[n * S + s].y
             rt_r[cx][cy] = [n, s]
             rt_w[cx][cy] = [n, s]
-            rt_c[cx][cy] = [1 if s == 0 else 0]
+            rt_c[cx][cy] = [1 if s == 0 else 0, s]
     f32, bf = ttnn.float32, ttnn.bfloat16
     CX, CW, CP, CR, CB, CK, CS, CG, CO = range(9)
     cbs = [
@@ -152,9 +182,16 @@ def router_program(
         rt_r,
         None,
         ttnn.ReaderConfigDescriptor(),
-        common=[x.buffer_address(), wk.buffer_address()],
+        common=[x.buffer_address(), wk.buffer_address()]
+        + [v for p in (signal[0] if signal else []) for v in (p.x, p.y)],
     )
-    reader.defines = [(f"SKIP{c.upper()}", "1") for c in os.environ.get("RMM_SKIP", "")]
+    stream = os.environ.get("DSV41_ROUTER_STREAM", "0") == "1"  # call time: every weight read of the slice in flight
+    reader.defines = (
+        [(f"SKIP{c.upper()}", "1") for c in os.environ.get("RMM_SKIP", "")]
+        + ([("STREAM", "1")] if stream else [])
+        + ([("SIGNAL_N", str(len(signal[0]))), ("SIGNAL_SEM", str(signal[1]))] if signal else [])
+        + ([("CHAIN", "1")] if chain else [])
+    )
     writer = _kernel(
         "router_fused_writer.cpp",
         core_set,
@@ -196,8 +233,7 @@ def router_program(
         ]
         + (table if table is not None else px + py),
     )
-    if table is not None:
-        writer.defines = [("CORE_TABLE", "1")]
+    writer.defines = ([("CORE_TABLE", "1")] if table is not None else []) + ([("CHAIN", "1")] if chain else [])
     cc = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
     )
@@ -213,7 +249,9 @@ def router_program(
         None,
         cc,
     )
-    compute.defines = [("INP_FLOAT32", "1")]  # fp32 softplus polynomial (as ttnn defines it for fp32 inputs)
+    compute.defines = [("INP_FLOAT32", "1")] + (  # fp32 softplus polynomial (as ttnn defines it for fp32 inputs)
+        [("CHAIN", "1")] if chain else []
+    )
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(4)]
     prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
     prog.custom_program_hash = _hash(
@@ -232,6 +270,10 @@ def router_program(
         out_l1,
         opage,
         os.environ.get("RMM_SKIP", ""),
+        stream,
+        chain,
+        tuple((p.x, p.y) for p in signal[0]) if signal else (),
+        signal[1] if signal else -1,
         tuple(px),
         tuple(py),
         tuple(table or ()),

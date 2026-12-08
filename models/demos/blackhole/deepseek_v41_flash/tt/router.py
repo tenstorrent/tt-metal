@@ -330,7 +330,7 @@ class DSV41Gate(TTMoEGate):
 
         T = tt_x.shape[2]
         # DSV41_ROUTER_T24_S=<S> (call time): T = 17..32 also take the one-program router, with S K slices (S = 1 sums K in the
-        # order of the 4-op chain); unset: T > 16 keeps the chain
+        # order of the 4-op chain, and so does any S with DSV41_ROUTER_T24_CHAIN=1: chained split-K); unset: T > 16 keeps the chain
         big_s = int(os.environ.get("DSV41_ROUTER_T24_S", "0"))
         if (
             (T > 16 and not big_s) or self._E != 384 or tt_x.shape[3] != 5120
@@ -347,12 +347,13 @@ class DSV41Gate(TTMoEGate):
             1e-20,
             self.scaling_factor / ROUTED_GAIN,
             out_l1=os.environ.get("DSV41_ROUTER_L1", "1") == "1",
+            chain=True if T > 16 and os.environ.get("DSV41_ROUTER_T24_CHAIN", "0") == "1" else None,
         )
 
     def fused2_s(self):
         return ROUTER_S
 
-    def fused2_program(self, tt_x: ttnn.Tensor, cores):
+    def fused2_program(self, tt_x: ttnn.Tensor, cores, signal=None, outs=None):
         """The program ``_forward_fused2`` runs at T <= 16, on ``cores`` (12 * ROUTER_S logical cores), not run: (ProgramDescriptor,
         io tensors, (weights, ids)); None where the forward would not use it (tt/router_shared.py)."""
         from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_program
@@ -371,6 +372,8 @@ class DSV41Gate(TTMoEGate):
             self.scaling_factor / ROUTED_GAIN,
             out_l1=os.environ.get("DSV41_ROUTER_L1", "1") == "1",
             cores=cores,
+            signal=signal,
+            outs=outs,
         )
 
     def _forward_exact(self, tt_x: ttnn.Tensor):

@@ -13,6 +13,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import bank_place as BP
+from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
 from models.demos.blackhole.deepseek_v41_flash.tt import skinny as SK
 from models.demos.blackhole.deepseek_v41_flash.tt.skinny import KDIR, NB, TB8, _acc, _core_set, _hash
 
@@ -106,10 +107,12 @@ class SkinnyShared:
             out = ttnn.allocate_tensor_on_device(
                 ttnn.Shape([1, 1, 32, 5120]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
             )
-        BP.generic_op(md, [h, self.w01, self.w2, out], lambda cores: self._program(cores, h, MT, out))
+        BP.generic_op(md, *CD.host(md, [h, self.w01, self.w2, out], lambda cores: self._program(cores, h, MT, out)))
         return out
 
-    def _program(self, cores, h, MT, out):
+    def _program(self, cores, h, MT, out, wait=None):
+        """``wait`` = (semaphore id, count): the weight readers start once that semaphore of their core reached count (tt/router_shared.py:
+        the router's weight reads land first); the semaphore is added to the program."""
         md = self.md
         xc = h.layout == ttnn.ROW_MAJOR_LAYOUT
         vcs = SK._vcs(cores)
@@ -169,6 +172,8 @@ class SkinnyShared:
                     config=ttnn.ReaderConfigDescriptor(),
                 )
             )
+            if wait is not None:
+                readers[-1].defines = [("WAIT_SEM", str(wait[0])), ("WAIT_COUNT", str(wait[1]))]
         SBWC = (4 if self.fp32 else 5) // MT
         while self.NCOL % SBWC:
             SBWC -= 1
@@ -256,11 +261,17 @@ class SkinnyShared:
         )
         prog = ttnn.ProgramDescriptor(
             kernels=readers + [writer, compute],
-            semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(3)],
+            semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(3)]
+            + (
+                [ttnn.SemaphoreDescriptor(id=wait[0], core_ranges=core_set, initial_value=0)]
+                if wait is not None
+                else []
+            ),
             cbs=cbs,
         )
         prog.custom_program_hash = _hash(
             0x5B1,
+            tuple(wait or ()),
             MT,
             xc,
             os.environ.get("DSV41_SKINNY_XSPLIT", "1"),

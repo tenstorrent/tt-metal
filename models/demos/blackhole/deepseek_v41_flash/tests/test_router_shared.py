@@ -4,9 +4,9 @@
 (the fused2 router, then SkinnyShared).
 
 Per T and placement (DSV41_DENSE_PLACE 0 / 1): router weights, router ids and the shared-expert partial of every chip compared bit for bit
-between the two-program and the merged arm, and the unprofiled wall per call of a trace of RS_N back-to-back calls (median of RS_R replays).
+between the two-program and the merged arms (plain, and DSV41_ROUTER_SHARED_SEQ), and the unprofiled wall per call of a trace of RS_N back-to-back calls (median of RS_R replays).
 Needs DSV41_ROUTER=fused2 and DSV41_ROUTER_S (production 5) in the environment at import, the gate weights of layer RS_LAYER (2) from the
-checkpoint. Env: RS_T (default 4,6,8), RS_N (16), RS_R (7). Results: FD_OUT/router_shared.json and ROUTER_SHARED lines.
+checkpoint. Env: RS_T (default 4,6,8), RS_N (16), RS_R (7), RS_DIAG (1: also time router alone on its stock / moved cores and SkinnyShared alone). Results: FD_OUT/router_shared.json and ROUTER_SHARED lines.
 """
 
 import json
@@ -88,17 +88,25 @@ def test_router_shared(mesh_device):
             part, (w, i) = RS.run(gate, sk, h, T)
             return part, w, i
 
+        def mseq():  # DSV41_ROUTER_SHARED_SEQ: the bank readers start after the router's weight reads
+            os.environ["DSV41_ROUTER_SHARED_SEQ"] = "1"
+            try:
+                return merged()
+            finally:
+                os.environ["DSV41_ROUTER_SHARED_SEQ"] = "0"
+
         for place in ("0", "1"):
             os.environ["DSV41_DENSE_PLACE"] = place
             got = {}
-            for name, fn in (("two", two), ("merged", merged)):
+            for name, fn in (("two", two), ("merged", merged), ("mseq", mseq)):
                 outs = fn()
                 ttnn.synchronize_device(md)
                 got[name] = [_chips(t) for t in outs]
                 for t in outs:
                     ttnn.deallocate(t)
             eq = [_same(a, b) for a, b in zip(got["two"], got["merged"])]
-            ok &= all(eq)
+            eqs = [_same(a, b) for a, b in zip(got["two"], got["mseq"])]
+            ok &= all(eq) and all(eqs)
 
             def loop(fn):
                 def f():
@@ -107,16 +115,37 @@ def test_router_shared(mesh_device):
 
                 return f
 
-            walls = {
-                a: _wall(md, loop(fn))
-                for a, fn in (("two", two), ("merged", merged), ("two2", two), ("merged2", merged))
-            }
+            arms = [
+                ("two", two),
+                ("merged", merged),
+                ("mseq", mseq),
+                ("two2", two),
+                ("merged2", merged),
+                ("mseq2", mseq),
+            ]
+            if (
+                os.environ.get("RS_DIAG", "0") == "1"
+            ):  # each part alone: router on its stock / moved cores, SkinnyShared
+
+                def r_moved():
+                    prog, io, outs = gate.fused2_program(h, RS.router_cores(gate.fused2_s()))
+                    ttnn.generic_op(io, prog)
+                    return outs
+
+                arms += [
+                    ("r_stock", lambda: gate._forward_fused2(h)),
+                    ("r_moved", r_moved),
+                    ("sk_only", lambda: (sk(h, T),)),
+                ]
+            walls = {a: _wall(md, loop(fn)) for a, fn in arms}
             r = dict(
                 T=T,
                 place=int(place),
                 bitexact=dict(part=eq[0], weights=eq[1], ids=eq[2]),
+                bitexact_seq=dict(part=eqs[0], weights=eqs[1], ids=eqs[2]),
                 two_us=round(min(walls["two"], walls["two2"]), 2),
                 merged_us=round(min(walls["merged"], walls["merged2"]), 2),
+                mseq_us=round(min(walls["mseq"], walls["mseq2"]), 2),
                 walls={a: round(v, 2) for a, v in walls.items()},
             )
             r["saving_us"] = round(r["two_us"] - r["merged_us"], 2)

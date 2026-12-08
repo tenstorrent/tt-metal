@@ -16,6 +16,18 @@ from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_fused
 from models.demos.blackhole.deepseek_v41_flash.tt.router_select import router_select
 
 SS = [int(v) for v in os.environ.get("RMM_S", "1,2,4,5,8").split(",")]
+# RMM_CHAIN=0,1: every S > 1 also (or only) with DSV41_ROUTER_CHAIN=1 (chained split-K, K summed in one core's order)
+CHAINS = [int(v) for v in os.environ.get("RMM_CHAIN", "0").split(",")]
+
+
+def s_arms():
+    for S in SS:
+        for ch in CHAINS if S > 1 else [0]:
+            os.environ["DSV41_ROUTER_CHAIN"] = str(ch)
+            yield S, f"{S}{'c' if ch else ''}"
+    os.environ.pop("DSV41_ROUTER_CHAIN", None)
+
+
 PARAMS = [pytest.param({"l1_small_size": 16384, "trace_region_size": 200_000_000}, id="plain")]
 
 
@@ -86,7 +98,7 @@ def test_router_mm_exact(mesh_device):
     torch.manual_seed(3)
     layers = [int(v) for v in os.environ.get("RMM_LAYERS", "2,14").split(",")]
     n_rand = int(os.environ.get("RMM_NRAND", "60"))
-    for S in SS:
+    for S, tag in s_arms():
         tot = Stat()
         for L in layers:
             gate, _ = make_gate(md, L, 32)
@@ -101,11 +113,11 @@ def test_router_mm_exact(mesh_device):
                     h = up(md, x)
                     run_pair(gate, h, S, T, st)
                     ttnn.deallocate(h)
-                print(f"RMM S={S} layer {L} random T={T}: {st}", flush=True)
+                print(f"RMM S={tag} layer {L} random T={T}: {st}", flush=True)
                 for a in ("rows", "rank_bad", "score_bad", "id_bad", "set_bad", "w_bad"):
                     setattr(tot, a, getattr(tot, a) + getattr(st, a))
                 tot.rank_absmax = max(tot.rank_absmax, st.rank_absmax)
-        print(f"RMM S={S} RANDOM TOTAL: {tot}", flush=True)
+        print(f"RMM S={tag} RANDOM TOTAL: {tot}", flush=True)
         # real FFN inputs
         real = Stat()
         for L in (1, 2, 8, 14, 20):
@@ -133,7 +145,7 @@ def test_router_mm_exact(mesh_device):
                 h = up(md, xx)
                 run_pair(gate, h, S, T, real)
                 ttnn.deallocate(h)
-        print(f"RMM S={S} REAL TOTAL: {real}", flush=True)
+        print(f"RMM S={tag} REAL TOTAL: {real}", flush=True)
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
@@ -147,8 +159,8 @@ def test_router_mm_timing(mesh_device):
         h = up(md, torch.randn(T, 5120))
         print(f"RMMT T={T:2d} old front end (mm+2 add) {us(lambda: old_chain(gate, h)):7.1f} us", flush=True)
         print(f"RMMT T={T:2d} old full (fused)         {us(lambda: gate._forward_fused(h)):7.1f} us", flush=True)
-        for S in SS:
+        for S, tag in s_arms():
             wk, bt = gate._mm_consts(S)
             fu = lambda l1: router_fused(h, wk, bt, S, 6, 1e-20, 1.5, out_l1=l1)
-            print(f"RMMT T={T:2d} S={S} FUSED (dram out)   {us(lambda: fu(False)):7.1f} us", flush=True)
-            print(f"RMMT T={T:2d} S={S} FUSED (L1 out)     {us(lambda: fu(True)):7.1f} us", flush=True)
+            print(f"RMMT T={T:2d} S={tag:3s} FUSED (dram out)   {us(lambda: fu(False)):7.1f} us", flush=True)
+            print(f"RMMT T={T:2d} S={tag:3s} FUSED (L1 out)     {us(lambda: fu(True)):7.1f} us", flush=True)

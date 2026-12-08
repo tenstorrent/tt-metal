@@ -8,12 +8,16 @@ same time. Every kernel and its arithmetic are unchanged, only the router's core
 harvesting classes of the galaxy), so the outputs are bit-identical to the two programs.
 """
 
+import os
+
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import bank_place as BP
+from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_collapse import _hash
 
 # router core (n, s) of the 12 x S grid: column COLS[n % 6], row 2 s + n // 6 (S <= 5 fits the 10 rows)
 COLS = (1, 2, 3, 4, 5, 8)
+SEQ_SEM = 3  # DSV41_ROUTER_SHARED_SEQ: semaphore of the bank cores (SkinnyShared uses 0..2) counting the router cores whose reads landed
 
 
 def router_cores(S):
@@ -37,12 +41,21 @@ def run(gate, sk, h, T):
         ttnn.Shape([1, 1, 32, 5120]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
     )
 
+    # DSV41_ROUTER_SHARED_SEQ=1 (call time): SkinnyShared's bank readers wait until all router cores' weight reads have landed, so the
+    # router streams alone and its serial tail (partial reduce, score, top-k) runs under the SkinnyShared stream
+    seq = os.environ.get("DSV41_ROUTER_SHARED_SEQ", "0") == "1"
+
     def build(cores):
         assert not taken & {(c.x, c.y) for c in cores}, "router cores overlap the bank cores"
-        sprog = sk._program(cores, h, MT, out)
-        prog = ttnn.merge_program_descriptors([rprog, sprog])
-        prog.custom_program_hash = _hash(0x5BA, rprog.custom_program_hash, sprog.custom_program_hash)
+        if seq:
+            phys = [md.worker_core_from_logical_core(ttnn.CoreCoord(c.x, c.y)) for c in cores]
+            rp = gate.fused2_program(h, rc, signal=(phys, SEQ_SEM), outs=routs)[0]
+            sprog = sk._program(cores, h, MT, out, wait=(SEQ_SEM, len(rc)))
+        else:
+            rp, sprog = rprog, sk._program(cores, h, MT, out)
+        prog = ttnn.merge_program_descriptors([rp, sprog])
+        prog.custom_program_hash = _hash(0x5BA, int(seq), rp.custom_program_hash, sprog.custom_program_hash)
         return prog
 
-    BP.generic_op(md, rio + [sk.w01, sk.w2, out], build)
+    BP.generic_op(md, *CD.host(md, rio + [sk.w01, sk.w2, out], build))  # + a deferred mHC comb Sinkhorn
     return out, routs

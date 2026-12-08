@@ -16,6 +16,16 @@ void kernel_main() {
     constexpr uint32_t vc = get_compile_time_arg_val(2);
     constexpr uint32_t cb_unused = 31;
 
+#ifdef WAIT_SEM
+    {
+        // merged with the router (tt/router_shared.py): its 60 cores signal once their weight reads have landed, so the
+        // two streams do not share the DRAM banks and the router's serial tail runs under this stream
+        DeviceZoneScopedN("N_WAIT");
+        volatile tt_l1_ptr uint32_t* ws = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(WAIT_SEM));
+        noc_semaphore_wait_min(ws, WAIT_COUNT);
+        *ws = 0;
+    }
+#endif
 #define SKP(p, k) get_compile_time_arg_val(3 + 9 * (p) + (k))
     constexpr uint32_t pn0 = SKP(0, 4);
     constexpr uint32_t pn1 = SKP(1, 4);
