@@ -39,6 +39,11 @@ SCALE="${CONFIG%%_*}"
 
 : "${TT_METAL_HOME:?TT_METAL_HOME must be set}"
 : "${PREFILL_SUMMARIES:?PREFILL_SUMMARIES must be set by the blaze impl (shared /ci scratch for the KV table)}"
+# CI's auto-triage hook (TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE) runs inside a hung rank and writes to
+# TRIAGE_OUTPUT_DIR, the directory the job uploads. tt-run forwards only TT_* (and a few other) variables to the ranks,
+# so the hook arrives without its destination and falls back to the rank's /tmp. Pass it under a TT_ name; the runner
+# restores TRIAGE_OUTPUT_DIR from it.
+[ -n "${TRIAGE_OUTPUT_DIR:-}" ] && export TT_TRIAGE_OUTPUT_DIR="${TRIAGE_OUTPUT_DIR}"
 export PYTHONPATH="${TT_METAL_HOME}${PYTHONPATH:+:${PYTHONPATH}}"
 printf -v CHILD_PYTHONPATH '%q' "${PYTHONPATH}"
 MANIFEST_DIR="${TT_METAL_HOME}/models/demos/deepseek_v3_d_p/tt/runners/manifests"
