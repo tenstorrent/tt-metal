@@ -40,7 +40,7 @@ images are out of scope; their outputs (subtask text, subgoal images) are treate
 | Vision, 4 cameras | — | 16.7 ms | same as 1×8 |
 | Prefix, 1,088 tokens | — | 62.1 ms | same as 1×8 |
 | Denoise, 5 steps | — | 5 × 13.5 ms | 5 × ~13.5 ms over 8 chips |
-| **Full forward, traced** | **213.6 ms** | 145.8 ms (before the expert fusions) | **136.4 ms** |
+| **Full forward, traced** | **213.6 ms** | 137.5 ms | **136.5 ms** |
 | Actions PCC vs reference | 0.99952 | 0.99954 | 0.99921 |
 
 Earlier 3-camera (832-token) numbers: 1 chip 185.4 ms, 1×4 mesh 131.7 ms, PCC 0.9994.
@@ -567,3 +567,14 @@ default 64/256).
 **Open:** the 16-chip run gained 1.3 ms, not the ~2.4 ms the tower saved per chip; not yet profiled why.
 Bigger vision cuts need either splitting each camera over the 4 idle row-0 chips (sequence-parallel with a per-layer
 K/V exchange between chip pairs; needs pair-local collectives inside the 1×8 prefix trace) or fused SigLIP kernels.
+
+### 2026-12-08: Measured stage split, and the 1×8 mesh caught up
+
+`Pi07Pipeline16.replay_timed()` syncs row 0 before row 1, so the 16-chip test now prints when row 0 is done.
+Row 0 (vision + prefix + K/V send) finishes at 77.6 ms; the 5 denoise steps take 58.9 ms after that (≈ 11.8 ms/step);
+end to end 136.5 ms. `bench_pi07_stages.py` on the 1×8 row: vision 14.0, vision + embed 14.4, prefix 62.0, one denoise
+step 12.3, full forward **137.5 ms** (was 145.8 before the expert fusions and vision changes).
+
+**Finding:** the 16-chip pipeline is now only ~1 ms faster than one 8-chip row. The expert's cost per step is the same
+34-layer chain either way (11.8 vs 12.3 ms), so spreading it over a second row buys nothing for latency; it would for
+throughput, with inferences overlapped.

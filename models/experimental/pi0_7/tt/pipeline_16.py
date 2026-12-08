@@ -15,6 +15,8 @@ One trace on the prefix mesh (vision + prefix + K/V send) and one trace per deno
 Sockets need one eager round before they can be captured, so build() runs everything eagerly once first.
 """
 
+import time
+
 import ttnn
 
 from models.experimental.pi0_7.tt.ttnn_pi07 import TtPi07
@@ -188,6 +190,18 @@ class Pi07Pipeline16:
         for m, t in zip(self.dmeshes, self.dtraces):
             ttnn.execute_trace(m, t, cq_id=0, blocking=False)
         ttnn.synchronize_device(self.dmeshes[0])  # the velocity wrap lands on stage 0, so this gates the whole chain
+
+    def replay_timed(self):
+        """replay(), returning (row 0 done, all done) in ms from launch. Row 0 = vision + prefix + K/V sends."""
+        t = time.perf_counter()
+        ttnn.execute_trace(self.pmesh, self.ptrace, cq_id=0, blocking=False)
+        for m, tr in zip(self.dmeshes, self.dtraces):
+            ttnn.execute_trace(m, tr, cq_id=0, blocking=False)
+        ttnn.synchronize_device(self.pmesh)
+        t_row0 = time.perf_counter()
+        ttnn.synchronize_device(self.dmeshes[0])
+        t_end = time.perf_counter()
+        return (t_row0 - t) * 1000, (t_end - t) * 1000
 
     def actions(self):
         return ttnn.to_torch(self.x_t)[0, 0, : self.cfg.action_horizon].float()

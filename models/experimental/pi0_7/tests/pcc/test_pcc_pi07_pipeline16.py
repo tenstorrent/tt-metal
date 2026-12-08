@@ -70,8 +70,16 @@ def test_pi07_pipeline16():
         pipe.set_inputs(images, tokens, mask, state, noise2)
         pipe.replay()
         res["traced actions, new noise"] = pcc(pipe.actions(), want2)
+        split = []  # (row 0 done, all done): row 0 = vision + prefix + K/V sends, the rest is the 5 denoise steps
+        for _ in range(20):
+            pipe.set_inputs(images, tokens, mask, state, noise)
+            for m in [pipe.pmesh, *pipe.dmeshes]:
+                ttnn.synchronize_device(m)
+            split.append(pipe.replay_timed())
         for k, v in res.items():
             print(f"  {k:28s} PCC {v:.5f}")
         print(f"  traced e2e {statistics.median(ts):.1f} ms (median of 20; min {min(ts):.1f})")
+        r0, end = (statistics.median(x) for x in zip(*split))
+        print(f"  row 0 (vision + prefix + K/V send) done at {r0:.1f} ms; denoise after that {end - r0:.1f} ms")
         pipe.close()
     assert min(res.values()) > 0.95, res
