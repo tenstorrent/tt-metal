@@ -187,6 +187,16 @@ std::string get_mesh_coordinate_mapping_content() {
     return buffer.str();
 }
 
+std::vector<tt::tt_metal::distributed::MeshDevice*> raw_pointers(
+    const std::vector<std::shared_ptr<tt::tt_metal::distributed::MeshDevice>>& devices) {
+    std::vector<tt::tt_metal::distributed::MeshDevice*> pointers;
+    pointers.reserve(devices.size());
+    for (const auto& device : devices) {
+        pointers.push_back(device.get());
+    }
+    return pointers;
+}
+
 }  // namespace
 
 namespace ttnn::graph {
@@ -267,8 +277,23 @@ void GraphProcessor::track_device(const tt::tt_metal::IDevice* device) {
     auto* mesh_device = const_cast<tt::tt_metal::distributed::MeshDevice*>(
         dynamic_cast<const tt::tt_metal::distributed::MeshDevice*>(device));
     if (mesh_device != nullptr) {
-        captured_mesh_devices.push_back(mesh_device);
+        captured_mesh_devices.push_back(mesh_device->weak_from_this());
     }
+}
+
+std::vector<std::shared_ptr<tt::tt_metal::distributed::MeshDevice>> GraphProcessor::readable_captured_mesh_devices()
+    const {
+    // A device closed before the capture ends (as when the report fixture's capture wraps a test that opens and closes
+    // its own device) or one with no chips on this host has no allocator to read; reading it throws, in the middle of
+    // a deallocation if that is what is being tracked.
+    std::vector<std::shared_ptr<tt::tt_metal::distributed::MeshDevice>> devices;
+    for (const auto& weak_device : captured_mesh_devices) {
+        auto device = weak_device.lock();
+        if (device != nullptr && device->is_initialized() && !device->is_remote_only()) {
+            devices.push_back(std::move(device));
+        }
+    }
+    return devices;
 }
 
 void GraphProcessor::track_allocate(const tt::tt_metal::Buffer* buffer) {
@@ -309,8 +334,10 @@ void GraphProcessor::track_allocate(const tt::tt_metal::Buffer* buffer) {
     // (e.g. fold at ps=448 then max_pool2d at ps=128).  Each allocation is
     // recorded with its graph counter so the importer can pick the right version.
     uint64_t addr = buffer->address();
-    if (capture_detailed_buffer_tracing_ && !captured_mesh_devices.empty()) {
-        auto all_pages = ttnn::reports::get_buffer_pages(captured_mesh_devices);
+    const auto readable_devices = capture_detailed_buffer_tracing_ ? readable_captured_mesh_devices()
+                                                                   : decltype(readable_captured_mesh_devices()){};
+    if (!readable_devices.empty()) {
+        auto all_pages = ttnn::reports::get_buffer_pages(raw_pointers(readable_devices));
         std::vector<ttnn::reports::BufferPageInfo> pages_for_addr;
         for (const auto& page : all_pages) {
             if (page.address == addr) {
@@ -888,8 +915,11 @@ node_id GraphProcessor::track_function_end_impl() {
     // Snapshot live buffer state after each top-level operation completes.
     // Only collected when detailed buffer tracing is enabled (report/visualization path)
     // to avoid the overhead of iterating all allocated buffers on every operation.
-    if (stacking_level == 1 && capture_detailed_buffer_tracing_ && !captured_mesh_devices.empty()) {
-        per_op_buffers_[function_start_id] = ttnn::reports::get_buffers(captured_mesh_devices);
+    if (stacking_level == 1 && capture_detailed_buffer_tracing_) {
+        const auto readable_devices = readable_captured_mesh_devices();
+        if (!readable_devices.empty()) {
+            per_op_buffers_[function_start_id] = ttnn::reports::get_buffers(raw_pointers(readable_devices));
+        }
     }
 
     return counter;
@@ -1269,8 +1299,10 @@ nlohmann::json GraphProcessor::get_report() const {
     }
 
     // Buffer pages (when detailed buffer report is enabled)
-    if (capture_detailed_buffer_tracing_ && !captured_mesh_devices.empty()) {
-        auto buffer_pages = ttnn::reports::get_buffer_pages(captured_mesh_devices);
+    const auto readable_devices = capture_detailed_buffer_tracing_ ? readable_captured_mesh_devices()
+                                                                   : decltype(readable_captured_mesh_devices()){};
+    if (!readable_devices.empty()) {
+        auto buffer_pages = ttnn::reports::get_buffer_pages(raw_pointers(readable_devices));
         nlohmann::json buffer_pages_json = nlohmann::json::array();
         for (const auto& page : buffer_pages) {
             buffer_pages_json.push_back(
