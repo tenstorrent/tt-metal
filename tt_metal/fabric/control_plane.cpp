@@ -1650,19 +1650,13 @@ void ControlPlane::configure_routing_tables_for_fabric_flat_address() {
     const auto& flat_addr_table = this->fabric_flat_address_routing_table_generator_->get_routing_table();
 
     for (const auto& [src_node, src_phys] : this->logical_mesh_chip_id_to_physical_chip_id_mapping_) {
-        // On ttsim both logical nodes share src_phys=0; skip the second to preserve my_device_id=0.
-        if (is_ttsim && this->fabric_flat_address_routing_tables_.contains(src_phys)) {
-            continue;
-        }
         auto routing_table = this->init_fabric_flat_address_routing_table_(src_node);
 
         for (const auto& [dst_node, dst_phys] : this->logical_mesh_chip_id_to_physical_chip_id_mapping_) {
-            // Routing table is always indexed by logical chip_id — that is what the kernel
+            // Routing table slot is indexed by logical chip_id — that is what the kernel
             // receives as dst_dev_id from the host construction path.
-            // The generator's intermediate table is indexed by physical chip id on hardware
-            // (Zebu) and by logical chip_id on ttsim (where both devices share dst_phys=0).
             const uint32_t dst_slot = dst_node.chip_id;
-            const uint32_t flat_table_idx = is_ttsim ? dst_node.chip_id : dst_phys;
+            const uint32_t flat_table_idx = dst_phys;
             const auto& entry = flat_addr_table[0][src_phys][flat_table_idx];
             for (uint32_t x = 0; x < tt::tt_fabric::MAX_HORIZON_NOC_X; x++) {
                 for (uint32_t y = 0; y < tt::tt_fabric::MAX_HORIZON_NOC_Y; y++) {
