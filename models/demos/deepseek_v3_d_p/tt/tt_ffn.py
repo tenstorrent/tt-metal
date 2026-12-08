@@ -58,13 +58,14 @@ def tile_pair_interleave(gate: ttnn.Tensor, up: ttnn.Tensor) -> ttnn.Tensor:
     *lead, k, h = gate.shape
     assert list(up.shape) == list(gate.shape), f"gate {gate.shape} and up {up.shape} differ"
     tiles = h // ttnn.TILE_SIZE
+    rows = gate.logical_volume() // h  # the leading dims folded into K's rows, restored at the end
     halves = []
     for weight in (gate, up):
         if weight.dtype != ttnn.bfloat16:
             weight = ttnn.typecast(weight, ttnn.bfloat16)
         weight = ttnn.to_layout(weight, ttnn.ROW_MAJOR_LAYOUT)
-        halves.append(ttnn.reshape(weight, (k, tiles, 1, ttnn.TILE_SIZE)))
-    pairs = ttnn.concat(halves, dim=2)  # [K, tiles, 2, 32]: tile t of gate, then tile t of up
+        halves.append(ttnn.reshape(weight, (rows, tiles, 1, ttnn.TILE_SIZE)))
+    pairs = ttnn.concat(halves, dim=2)  # [rows, tiles, 2, 32]: tile t of gate, then tile t of up
     for half in halves:
         ttnn.deallocate(half)
     interleaved = ttnn.to_layout(ttnn.reshape(pairs, (*lead, k, 2 * h)), ttnn.TILE_LAYOUT, memory_config=memory_config)

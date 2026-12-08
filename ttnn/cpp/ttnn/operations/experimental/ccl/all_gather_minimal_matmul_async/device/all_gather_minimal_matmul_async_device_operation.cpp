@@ -5,6 +5,7 @@
 #include "all_gather_minimal_matmul_async_device_operation.hpp"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -347,8 +348,9 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
             attributes.situ_beta.has_value() && attributes.situ_linear_beta.has_value(),
             "all_gather_minimal_matmul_async SiTU-GLU needs both situ_beta and situ_linear_beta");
         TT_FATAL(
-            *attributes.situ_beta > 0.0f && *attributes.situ_linear_beta > 0.0f,
-            "all_gather_minimal_matmul_async SiTU-GLU betas must be positive (got {}, {})",
+            std::isfinite(*attributes.situ_beta) && std::isfinite(*attributes.situ_linear_beta) &&
+                *attributes.situ_beta > 0.0f && *attributes.situ_linear_beta > 0.0f,
+            "all_gather_minimal_matmul_async SiTU-GLU betas must be finite and positive (got {}, {})",
             *attributes.situ_beta,
             *attributes.situ_linear_beta);
         // The SiTU-GLU SFPU function builds on softcap, which exists on Blackhole only (api/compute/situ_glu.h).
