@@ -22,7 +22,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
     resolve_has_indexer,
 )
 from models.demos.deepseek_v3_d_p.tt.mla.mla_config import MLA_AGMM_CONFIG, MLA_MATMUL_CONFIG, MLA_SDPA_CONFIG
-from models.demos.deepseek_v3_d_p.tt.mla.rope import identity_rope_tensors_indexed
+from models.demos.deepseek_v3_d_p.tt.mla.rope import has_ssmax, identity_rope_tensors_indexed, ssmax_position_terms_host
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
     SAME_CHUNK_NEXT_LAYER,
     PresendStep,
@@ -66,17 +66,45 @@ class ttMLA:
     Q_LORA_WEIGHT_NAMES = ("q_a_layernorm", "q_a_proj", "q_b_proj")
 
     @staticmethod
-    def weight_names(has_output_gate: bool = False, direct_q: bool = False, owns_kv: bool = True) -> list[str]:
+    def weight_names(
+        has_output_gate: bool = False, direct_q: bool = False, *, ssmax: bool = False, owns_kv: bool = True
+    ) -> list[str]:
         """Cache-file stems for this MLA flavour. ``g_proj`` is appended only for gated MLA (Kimi-K3):
         adding it to ``MLA_WEIGHT_NAMES`` unconditionally would make every existing non-gated cache
         report itself incomplete via ``check_cache_complete`` and get rebuilt. ``direct_q`` (Mistral Large 4)
-        names ``q_proj`` instead of the q_lora weights. ``owns_kv`` False (see ``owns_kv``) drops the KV branch."""
+        names ``q_proj`` instead of the q_lora weights, ``ssmax`` adds the layer's SSMax weight, and ``owns_kv``
+        False (see ``owns_kv``) drops the KV branch. ``ssmax`` and ``owns_kv`` are keyword-only: a positional flag
+        meant for one must never land in the other."""
         names = ttMLA.MLA_WEIGHT_NAMES
         if direct_q:
             names = [name for name in names if name not in ttMLA.Q_LORA_WEIGHT_NAMES] + ["q_proj"]
         if not owns_kv:
             names = [name for name in names if name not in ttMLA.KV_WEIGHT_GLOBS]
-        return names + (["g_proj"] if has_output_gate else [])
+        return names + (["g_proj"] if has_output_gate else []) + (["ssmax"] if ssmax else [])
+
+    @staticmethod
+    def layer_weight_names(config, layer_idx: int) -> list[str]:
+        """The stems ``_convert_and_cache_weights`` writes under ``layer_{i}.mla`` for this layer of ``config``
+        (without ``mla_repl.*`` replicas and the indexer), every flag derived from the config as the converter
+        derives it."""
+        return ttMLA.weight_names(
+            bool(getattr(config, "mla_use_output_gate", False)),
+            config.q_lora_rank is None,
+            ssmax=has_ssmax(config),
+            owns_kv=ttMLA.owns_kv(config, layer_idx),
+        )
+
+    @staticmethod
+    def ssmax_weight_host(scale: torch.Tensor, bias: torch.Tensor, qk_head_dim: int) -> torch.Tensor:
+        """A layer's SSMax weight [1, 1, 2, heads * qk_head_dim] from its per-head ``softmax_scaling.scale`` and
+        ``.bias`` ([heads] each): row 0 is the scale and row 1 the bias of the head that owns each Q column (head h
+        owns columns [h * qk_head_dim, (h + 1) * qk_head_dim), q_proj's output layout). Against a row
+        ``[ln(pos + 1), 1]`` (rope.ssmax_position_terms_host) one matmul gives every column its head's
+        ``scale * ln(pos + 1) + bias``."""
+        assert (
+            scale.shape == bias.shape and scale.ndim == 1
+        ), f"SSMax scale {tuple(scale.shape)}, bias {tuple(bias.shape)}"
+        return torch.stack((scale, bias)).repeat_interleave(qk_head_dim, dim=-1).reshape(1, 1, 2, -1)
 
     @staticmethod
     def owns_kv(config, layer_idx: int) -> bool:
@@ -165,16 +193,17 @@ class ttMLA:
                 raise pending("2.9", "a per-layer NoPE layer (no_rope_layers) with a DSA indexer")
         if not ttMLA.owns_kv(config, layer_idx):
             raise pending("2.7", f"attending to layer {config.kv_source_layers[layer_idx]}'s KV (kv_source_layers)")
-        if getattr(config, "ssmax_scaling", False):
-            raise pending("2.8", "SSMax query scaling (ssmax_scaling)")
-        if getattr(config, "lerope", False):
-            raise pending("2.8", "LeRoPE (lerope)")
         if config.q_lora_rank is not None:
+            if has_ssmax(config):
+                raise ValueError(
+                    f"ttMLA layer {layer_idx}: ssmax_scaling is applied to the rows of a direct Q (q_lora_rank None)"
+                )
             return
         # Direct Q: q_proj maps the hidden state straight to the heads, so there is no q latent.
         if has_indexer:
             raise pending("2.9", "direct Q (q_lora_rank None) with a DSA indexer, whose queries come from the q latent")
         rope_scaling = getattr(config, "rope_scaling", None) or {}
+        # (This also keeps llama_4_scaling_beta apart from ssmax_scaling: one per-chunk query-scale buffer.)
         for flag, set_ in (
             ("mla_merge_qkv_a", bool(getattr(config, "mla_merge_qkv_a", False))),
             ("rope_scaling.llama_4_scaling_beta", rope_scaling.get("llama_4_scaling_beta") is not None),
@@ -239,7 +268,8 @@ class ttMLA:
         kv_only: bool = False,
         indexer_key_only: bool = False,
         direct_q: bool = False,
-        owns_kv: bool = True,
+        *,
+        ssmax: bool = False,
     ) -> bool:
         """Check that the dense MLA weight cache files exist, plus the indexer tensorbins when sparse.
 
@@ -249,13 +279,14 @@ class ttMLA:
         (see ``TtIndexer.check_cache_complete``). ``has_output_gate=True`` additionally requires
         ``g_proj`` (Kimi-K3). ``kv_only`` checks only the KV branch a kv_only build loads; ``indexer_key_only`` checks
         only the indexer's key side (a layer built with ``indexer_key_only``). ``direct_q`` (config.q_lora_rank is
-        None) requires ``q_proj`` in place of the q_lora weights; ``owns_kv`` False (``ttMLA.owns_kv``) no KV branch."""
+        None) requires ``q_proj`` in place of the q_lora weights, and ``ssmax`` (config.ssmax_scaling) the SSMax
+        weight."""
         from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import pattern_exists
 
         globs = (
             {name: pin + ".tensorbin" for name, pin in ttMLA.KV_WEIGHT_GLOBS.items()}
             if kv_only
-            else {name: "*.tensorbin" for name in ttMLA.weight_names(has_output_gate, direct_q, owns_kv)}
+            else {name: "*.tensorbin" for name in ttMLA.weight_names(has_output_gate, direct_q, ssmax=ssmax)}
         )
         for name, suffix in globs.items():
             if not pattern_exists(f"{cache_name_prefix}.{name}{suffix}", "MLA"):
@@ -318,6 +349,7 @@ class ttMLA:
         use_gate = bool(getattr(config, "mla_use_output_gate", False))
         # Direct Q (Mistral Large 4): q_proj [hidden, heads * qk_head_dim] instead of q_a_proj / q_a_layernorm / q_b_proj.
         direct_q = q_lora_rank is None
+        ssmax = has_ssmax(config)
         has_host_weights = bool(state_dict) and ("q_proj.weight" if direct_q else "q_a_layernorm.weight") in state_dict
 
         def _cache_name(name, prefix="mla"):
@@ -340,6 +372,10 @@ class ttMLA:
             o_proj = state_dict["o_proj.weight"].transpose(-2, -1)
             # Kimi-K3 output gate: [hidden, num_heads * v_head_dim], same size as o_proj transposed.
             g_proj = state_dict["g_proj.weight"].transpose(-2, -1) if use_gate else None
+            if ssmax:
+                ssmax_weight = ttMLA.ssmax_weight_host(
+                    state_dict["softmax_scaling.scale"], state_dict["softmax_scaling.bias"], qk_head_dim
+                )
         else:
             if direct_q:
                 q_proj = torch.empty(hidden_size, num_heads * qk_head_dim)
@@ -353,6 +389,7 @@ class ttMLA:
             wkv_b2 = torch.empty(1, num_heads, kv_lora_rank, v_head_dim)
             o_proj = torch.empty(num_heads * v_head_dim, hidden_size)
             g_proj = torch.empty(hidden_size, num_heads * v_head_dim) if use_gate else None
+            ssmax_weight = torch.empty(1, 1, 2, num_heads * qk_head_dim)
 
         # Mesh mappers
         shard_dims_tp0 = [None, None]
@@ -531,6 +568,19 @@ class ttMLA:
                 )
             if tp_shard_q_a_norm:
                 result["q_a_layernorm_tp"] = _q_a_layernorm_tp(result["q_a_layernorm"])
+            if ssmax:
+                # N-sharded over TP onto the head ranges of _q_direct's output columns. bf16, the dtype HF holds
+                # the scale and bias in when it combines them with ln(pos + 1).
+                result["ssmax"] = ttnn.as_tensor(
+                    ssmax_weight,
+                    device=device,
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    memory_config=mem,
+                    mesh_mapper=mapper_tp3,
+                    cache_file_name=_cache_name("ssmax"),
+                    cache_dump_mode=weight_cache_dump_mode(),
+                )
 
         if device is None:
             for v in result.values():
@@ -742,12 +792,26 @@ class ttMLA:
         # Shared across layers when the caller threads one dict down (TtPrefillTransformer does);
         # a bare ttMLA keeps its own. Contents are layer-invariant -- see _llama4_scale.
         self._llama4_cache: dict = llama4_scale_cache if llama4_scale_cache is not None else {}
+        # SSMax (Mistral Large 4): Q rows times the per-head scale * ln(pos + 1) + bias (_ssmax_scale). Its
+        # position terms use the same per-chunk buffer and cache as the llama4 scale (_llama4_scale); a model
+        # has one or the other (check_supported).
+        self._ssmax = has_ssmax(config)
+        assert not (self._ssmax and is_balanced), "SSMax positions are not derived for the balanced row order"
 
         self.default_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi2,
             math_approx_mode=False,
             fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
+
+        # SSMax's multiplier matmul (_ssmax_scale): exact products, one rounding.
+        self._ssmax_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
 
@@ -916,6 +980,8 @@ class ttMLA:
         if not kv_only:
             if self._direct_q:
                 self.q_proj_weight = weights["q_proj"]
+                if self._ssmax:
+                    self.ssmax_weight = weights["ssmax"]
             else:
                 self.q_a_layernorm_weight = weights["q_a_layernorm"]
                 self.q_a_proj_weight = weights["q_a_proj"]
@@ -1169,6 +1235,8 @@ class ttMLA:
         }
         if not self.kv_only and self._direct_q:
             shapes["q_proj.weight"] = tuple(self.q_proj_weight.shape)
+            if self._ssmax:
+                shapes["ssmax"] = tuple(self.ssmax_weight.shape)
         elif not self.kv_only:
             shapes.update(
                 {
@@ -1848,6 +1916,34 @@ class ttMLA:
             num_links=self.ccl_num_links,
         )
 
+    def _ssmax_scale(
+        self, tt_q: ttnn.Tensor, kv_actual_isl: Optional[int], seq_len_local: int, metadata
+    ) -> ttnn.Tensor:
+        """SSMax (HF MistralLarge4TextSoftmaxScaling): every query row of head h at position pos times
+        ``scale_h * ln(pos + 1) + bias_h``. Consumes tt_q, the projected rows [1, 1, S/sp, H/tp * qk_head_dim].
+
+        Applied here, before the head split, although HF scales the assembled query after RoPE: the factor is one
+        scalar per (head, position), wkv_b1 is linear per head and RoPE rotates within a head's row, so it commutes
+        with both, and these rows are the narrowest form of Q (and the one the sparse stem also starts from).
+
+        Two ops. The chunk's position terms [S/sp, 2] = [ln(pos + 1), 1] are the same for every layer
+        (_llama4_scale: one buffer per chunk, or the trace's metadata buffer); this layer's weight [2, H/tp * qk]
+        holds each column's head scale and bias, so their matmul is the multiplier for every (row, column). HiFi4
+        with an fp32 accumulator, so the sum is formed before the result is rounded to bf16; HF's bf16 arithmetic
+        rounds the product and then the sum. The two differ where a head's factor nearly cancels (a negative
+        scale at ln(pos + 1) near bias / -scale): there HF's bf16 result is itself far from the exact sum.
+        """
+        multiplier = ttnn.matmul(
+            self._llama4_scale(kv_actual_isl, seq_len_local, metadata),
+            self.ssmax_weight,
+            compute_kernel_config=self._ssmax_compute_kernel_config,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        scaled = ttnn.multiply(tt_q, multiplier, memory_config=tt_q.memory_config())
+        ttnn.deallocate(multiplier)
+        ttnn.deallocate(tt_q)
+        return scaled
+
     def _q_heads(
         self,
         tt_q: ttnn.Tensor,
@@ -1957,6 +2053,11 @@ class ttMLA:
     def _llama4_scale(self, kv_actual_isl: Optional[int], seq_len_local: int, metadata) -> ttnn.Tensor:
         """Per-position query temperature for this chunk, shaped like tt_q, SP-sharded.
 
+        For an SSMax model the tensor holds that chunk's position terms instead, [1, 1, S/sp, 2] =
+        [ln(pos + 1), 1] (rope.ssmax_position_terms_host; _ssmax_scale combines them with the layer's weight).
+        They are layer-invariant too, so everything below about the two paths and the shared cache holds for
+        them, with 2 columns in place of q_lora_rank.
+
         Metadata/traced path reads ChunkMetadata.llama4_scale -- a captured graph can only read device
         memory, and write_chunk_metadata refreshes it alongside the scalars. Building a host tensor
         there would bake one chunk's offset into the capture. The host-scalar path builds it fresh and
@@ -2026,15 +2127,18 @@ class ttMLA:
         if cached is not None:
             return cached
 
-        scale = llama4_scale_host(
-            start,
-            self.sp_factor,
-            seq_len_local,
-            1,  # the q_a latent's shape; see rope._llama4_scale_geometry
-            self.q_lora_rank,
-            self._llama4_beta,
-            self._llama4_orig_max,
-        )
+        if self._ssmax:
+            scale = ssmax_position_terms_host(start, self.sp_factor, seq_len_local)
+        else:
+            scale = llama4_scale_host(
+                start,
+                self.sp_factor,
+                seq_len_local,
+                1,  # the q_a latent's shape; see rope._llama4_scale_geometry
+                self.q_lora_rank,
+                self._llama4_beta,
+                self._llama4_orig_max,
+            )
         shard_dims = [None, None]
         shard_dims[self.sp_axis] = 2
         tensor = ttnn.from_torch(
@@ -2579,7 +2683,10 @@ class ttMLA:
             qr = self._gather_tp_rows(qr_local, seq_len_local)
             ttnn.deallocate(qr_local)
         if self._direct_q:
-            tt_q = self._q_heads(self._q_direct(hidden_states), rope_tensors, kv_actual_isl, seq_len_local, metadata)
+            tt_q = self._q_direct(hidden_states)
+            if self._ssmax:
+                tt_q = self._ssmax_scale(tt_q, kv_actual_isl, seq_len_local, metadata)
+            tt_q = self._q_heads(tt_q, rope_tensors, kv_actual_isl, seq_len_local, metadata)
         else:
             tt_q = self._q_stem(
                 qr,

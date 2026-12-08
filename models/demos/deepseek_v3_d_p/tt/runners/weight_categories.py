@@ -74,7 +74,8 @@ def _mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, model_cfg
     owns_indexer = sparse and not indexer_layer_is_reused(hf_config, layer_idx)
     replicated = sparse and ttMLA.replicates_wkv_b1(hf_config, tp_factor, sparse)
     direct_q = getattr(model_cfg, "Q_LORA_RANK", 0) is None
-    for name in ttMLA.weight_names(bool(getattr(model_cfg, "USE_OUTPUT_GATE", False)), direct_q):
+    ssmax = bool(getattr(model_cfg, "SSMAX_SCALING", False))
+    for name in ttMLA.weight_names(bool(getattr(model_cfg, "USE_OUTPUT_GATE", False)), direct_q, ssmax=ssmax):
         stems = [f"{prefix}.mla.{name}"]
         if replicated and name == "wkv_b1":
             stems.insert(0, f"{prefix}.mla_repl.{name}")

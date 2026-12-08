@@ -1704,6 +1704,370 @@ def test_mla_rope_layer_built_without_rotation_fails_the_gate(
     assert pcc < _MLA_PCC_GATE
 
 
+# ---------------------------------------------------------------------------------------------------
+# SSMax query scaling and LeRoPE (Mistral Large 4). The CPU reference is MLAReference, pinned to the HF
+# classes by tests/torch/test_mistral_large_4_ssmax_lerope_reference.py.
+#
+# The output PCC gate alone does not certify SSMax: measured on the CPU reference at the reduced case,
+# an SSMax factor built from chunk-local positions leaves the second chunk's output at PCC 0.9925
+# against the true one, above the 0.98 gate. So the assembled query itself is compared as values, the
+# device's (scaled, absorbed, rotated) rows against the same rows computed on the host from the chunk's
+# input and its global positions; the mutation tests below must fail that comparison.
+_SSMAX_LEROPE_Q_GATE = "SSMax/LeRoPE query"
+# Worst head's relative error norm allowed, per part of the query. Clean device values are in the test's log.
+SSMAX_LEROPE_QUERY_MAX_REL_ERROR = 0.03
+
+
+def ssmax_lerope_config_weights(case, layer_idx=0):
+    """direct_q_config_weights with the model's SSMax and LeRoPE on: a per-head scale and bias and the model's
+    alpha, seeded over the ranges of the released checkpoint (scale -0.08..0.17, bias 0.9..1.2, exp(alpha)
+    0.70..2.54), so the factor falls and rises with position across heads."""
+    config, weights = direct_q_config_weights(case, layer_idx)
+    config.ssmax_scaling = True
+    config.lerope = True
+    generator = torch.Generator().manual_seed(8)
+
+    def uniform(n, low, high):
+        return torch.empty(n).uniform_(low, high, generator=generator)
+
+    config.lerope_alpha = uniform(config.qk_rope_head_dim // 2, math.log(0.70), math.log(2.54))
+    weights["softmax_scaling.scale"] = uniform(config.num_attention_heads, -0.08, 0.17).to(torch.bfloat16)
+    weights["softmax_scaling.bias"] = uniform(config.num_attention_heads, 0.9, 1.2).to(torch.bfloat16)
+    return config, weights
+
+
+def _lerope_rotate(config, x, positions):
+    """x [rows, ..., rope] rotated as HF MistralLarge4TextRotaryEmbedding rotates it, in the device's interleaved
+    pair order: pair i = columns (2i, 2i + 1) by the float32 angle position * (yarn inv_freq_i * exp(alpha_i))."""
+    from models.demos.deepseek_v3.reference.modeling_deepseek import DeepseekV3YarnRotaryEmbedding
+
+    rope_scaling = config.rope_scaling
+    inv_freq = DeepseekV3YarnRotaryEmbedding(
+        dim=config.qk_rope_head_dim,
+        max_position_embeddings=1,
+        base=config.rope_theta * 1.0,
+        device="cpu",
+        scaling_factor=rope_scaling["factor"],
+        original_max_position_embeddings=rope_scaling["original_max_position_embeddings"],
+        beta_fast=rope_scaling["beta_fast"],
+        beta_slow=rope_scaling["beta_slow"],
+    ).inv_freq.float()
+    angle = positions.float()[:, None] * (inv_freq * config.lerope_alpha.float().exp())
+    shape = (-1,) + (1,) * (x.dim() - 2) + (angle.shape[-1],)
+    cos, sin = angle.cos().reshape(shape), angle.sin().reshape(shape)
+    even, odd = x[..., 0::2], x[..., 1::2]
+    return torch.stack((even * cos - odd * sin, odd * cos + even * sin), dim=-1).flatten(-2)
+
+
+def _expected_ssmax_lerope_query(config, weights, layer_idx, hidden, positions, ssmax=True):
+    """HF MistralLarge4TextAttention's query for `hidden` [rows, hidden_size] at `positions` [rows], in the form
+    ttMLA._q_heads returns it: [rows, heads, kv_lora_rank + qk_rope_head_dim] = each head's nope columns absorbed
+    through its kv_b_proj rows, then its rotated rope columns (zeros on a NoPE layer), all times the head's SSMax
+    factor scale_h * ln(pos + 1) + bias_h (`ssmax` False leaves the factor out). The factor's inputs are rounded
+    to bf16 as HF's are; the arithmetic is float32."""
+    heads = config.num_attention_heads
+    qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+    rope_dim = config.qk_rope_head_dim if config.no_rope_layers[layer_idx] else 0
+    nope_dim = qk_head_dim - rope_dim
+    rows = hidden.shape[0]
+    q = (hidden.float() @ weights["q_proj.weight"].float().T).reshape(rows, heads, qk_head_dim)
+    if ssmax:
+        log_pos = (positions + 1).float().log().to(torch.bfloat16).float()
+        scale, bias = weights["softmax_scaling.scale"].float(), weights["softmax_scaling.bias"].float()
+        q = q * (scale[None, :] * log_pos[:, None] + bias[None, :])[..., None]
+    kv_b = weights["kv_b_proj.weight"].float().reshape(heads, nope_dim + config.v_head_dim, config.kv_lora_rank)
+    absorbed = torch.einsum("rhn,hnk->rhk", q[..., :nope_dim], kv_b[:, :nope_dim])
+    if rope_dim:
+        rotated = _lerope_rotate(config, q[..., nope_dim:], positions)
+    else:
+        rotated = torch.zeros(rows, heads, config.qk_rope_head_dim)
+    return torch.cat((absorbed, rotated), dim=-1)
+
+
+def _worst_head_rel_error(got, expected, unscaled):
+    """Largest per-head error norm of got [rows, heads, width] against expected, relative to the larger of the
+    head's norm in `expected` and in `unscaled`, the same query without the SSMax factor.
+
+    Not relative to `expected` alone: the factor of a head with a negative scale passes through zero at
+    ln(pos + 1) = bias / -scale, which the checkpoint's ranges put near position 1e6 (one head of
+    ssmax_lerope_config_weights' 64 has a factor of 0.005 there). The query of such a head is the rounding of a
+    cancelling sum, on which HF's own bf16 arithmetic differs from the exact sum of the same bf16 inputs by 61%
+    (13% in the last chunk), so its error is measured against the size of what cancels."""
+    error = (got - expected).norm(dim=(0, 2))
+    return (error / torch.maximum(expected.norm(dim=(0, 2)), unscaled.norm(dim=(0, 2)))).max().item()
+
+
+def _check_ssmax_lerope_query(mla_tt, tt_query, config, weights, hidden, positions, valid, label):
+    """The device's assembled query (ttMLA._q_heads' output, not consumed) against the host's for the rows `valid`.
+    Each part is bounded per head (_worst_head_rel_error): one head with a wrong factor moves the whole query's
+    error norm by an eighth of its own at 64 heads."""
+    mesh_device = mla_tt.mesh_device
+    concat_dims = [None, None]
+    concat_dims[mla_tt.tp_axis] = 1
+    concat_dims[mla_tt.sp_axis] = 2
+    query = ttnn.to_torch(
+        tt_query, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=concat_dims, mesh_shape=mesh_device.shape)
+    ).to(torch.float32)[0]
+    query = query.permute(1, 0, 2)[valid]  # [rows, heads, kv_lora_rank + rope]
+    host = (config, weights, mla_tt.layer_idx, hidden[valid], positions[valid])
+    expected = _expected_ssmax_lerope_query(*host)
+    unscaled = _expected_ssmax_lerope_query(*host, ssmax=False)
+    assert query.shape == expected.shape, f"query {tuple(query.shape)} vs host {tuple(expected.shape)}"
+    kv_lora = config.kv_lora_rank
+    absorbed = _worst_head_rel_error(query[..., :kv_lora], expected[..., :kv_lora], unscaled[..., :kv_lora])
+    if config.no_rope_layers[mla_tt.layer_idx]:
+        rotated = _worst_head_rel_error(query[..., kv_lora:], expected[..., kv_lora:], unscaled[..., kv_lora:])
+    else:
+        nonzero = int(query[..., kv_lora:].count_nonzero())
+        assert nonzero == 0, f"{nonzero} nonzero values in a NoPE layer's rope columns of the query"
+        rotated = 0.0
+    logger.info(
+        f"  {_SSMAX_LEROPE_Q_GATE} {label}: worst head relative error absorbed {absorbed:.5f}, rotated {rotated:.5f}"
+    )
+    for part, rel in (("absorbed", absorbed), ("rotated", rotated)):
+        assert (
+            rel < SSMAX_LEROPE_QUERY_MAX_REL_ERROR
+        ), f"{_SSMAX_LEROPE_Q_GATE} {label}: {part} part, worst head relative error {rel:.5f}"
+
+
+def _run_ssmax_lerope_chunked_prefill(
+    request, mesh_device, device_params, monkeypatch, case, layer_idx, check, use_metadata_tensor=False
+):
+    """_run_chunked_prefill for an SSMax/LeRoPE layer. For `accuracy`, every forward's assembled query is also
+    compared with the host's (_check_ssmax_lerope_query), read where the forward itself produces it."""
+    _, _, chunk, iters_isl = _DIRECT_Q_CASES[case]
+    config, weights = ssmax_lerope_config_weights(case, layer_idx)
+    accuracy = check == "accuracy"
+    chunk_inputs = []
+    checked = []
+
+    def remember_chunk(mla_tt, tt_h, chunk_in):
+        assert mla_tt._ssmax and mla_tt.ssmax_weight is not None, "the layer was built without SSMax"
+        chunk_inputs.append(chunk_in)
+
+    q_heads = ttMLA._q_heads
+
+    def q_heads_checked(self, *args, **kwargs):
+        tt_query = q_heads(self, *args, **kwargs)
+        index = len(checked)
+        # The chunks start at multiples of the chunk here, so each chip group holds its rows in position order.
+        start = sum(iters_isl[:index])
+        assert start % chunk == 0
+        positions = start + torch.arange(chunk)
+        _check_ssmax_lerope_query(
+            self,
+            tt_query,
+            config,
+            weights,
+            chunk_inputs[index],
+            positions,
+            positions < start + iters_isl[index],
+            f"chunk {index} (positions {start}..{start + iters_isl[index] - 1})",
+        )
+        checked.append(index)
+        return tt_query
+
+    if accuracy:
+        monkeypatch.setattr(ttMLA, "_q_heads", q_heads_checked)
+    _run_chunked_prefill(
+        request,
+        mesh_device,
+        iters_isl=iters_isl,
+        reference="cpu" if accuracy else None,
+        chunk_size_global=chunk,
+        topology=per_axis_topology(device_params["fabric_config"]),
+        determinism_check=not accuracy,
+        use_metadata_tensor=use_metadata_tensor,
+        sp_axis=0,
+        config_weights=(config, weights),
+        has_indexer=False,
+        check_chunk=remember_chunk,
+        layer_idx=layer_idx,
+    )
+    assert not accuracy or checked == list(range(len(iters_isl))), f"query checked for chunks {checked}"
+
+
+@_ML4_STAGE_4X4
+@pytest.mark.parametrize(
+    "case,layer_idx,check,use_metadata_tensor",
+    [
+        ("reduced", 0, "accuracy", False),
+        ("reduced", _NOPE_LAYER, "accuracy", False),
+        ("reduced", 0, "accuracy", True),
+        ("ml4", 0, "accuracy", False),
+        ("ml4", 0, "determinism", False),
+    ],
+    ids=["reduced-accuracy", "reduced-nope-accuracy", "reduced-metadata-accuracy", "ml4-accuracy", "ml4-determinism"],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
+@pytest.mark.timeout(0)
+def test_mla_ssmax_lerope_chunked_prefill(
+    request, mesh_device, device_params, monkeypatch, case, layer_idx, check, use_metadata_tensor
+):
+    """An SSMax/LeRoPE layer on device against the CPU MLA reference over two chunks, the second at a position
+    offset: every chunk's assembled query as values, the attention output and the KV cache; or, for
+    `determinism`, repeated eager and replayed forwards. `metadata` carries the chunk's SSMax position terms in
+    the trace path's ChunkMetadata buffer instead of a host-built tensor; the NoPE row is a layer with SSMax and
+    no rotation."""
+    _run_ssmax_lerope_chunked_prefill(
+        request, mesh_device, device_params, monkeypatch, case, layer_idx, check, use_metadata_tensor
+    )
+
+
+def _ssmax_without_ln_term(monkeypatch):
+    weight_host = ttMLA.ssmax_weight_host
+    monkeypatch.setattr(
+        ttMLA,
+        "ssmax_weight_host",
+        staticmethod(lambda scale, bias, qk_head_dim: weight_host(torch.zeros_like(scale), bias, qk_head_dim)),
+    )
+
+
+def _ssmax_with_chunk_local_positions(monkeypatch):
+    mla_module = sys.modules[ttMLA.__module__]
+    terms_host = mla_module.ssmax_position_terms_host
+    monkeypatch.setattr(
+        mla_module, "ssmax_position_terms_host", lambda start, sp, chunk_local: terms_host(0, sp, chunk_local)
+    )
+
+
+def _lerope_alpha_ignored(monkeypatch):
+    monkeypatch.setattr(sys.modules[RotarySetup.__module__], "lerope_alpha", lambda hf_config: None)
+
+
+@_ML4_STAGE_4X4
+@pytest.mark.parametrize(
+    "mutate,failing_chunk,failing_part",
+    [
+        (_ssmax_without_ln_term, 0, "absorbed"),
+        (_ssmax_with_chunk_local_positions, 1, "absorbed"),
+        (_lerope_alpha_ignored, 0, "rotated"),
+    ],
+    ids=["no-ln-term", "chunk-local-positions", "alpha-ignored"],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
+@pytest.mark.timeout(0)
+def test_mla_ssmax_lerope_fault_fails_the_query_gate(
+    request, mesh_device, device_params, monkeypatch, expect_error, mutate, failing_chunk, failing_part
+):
+    """Mutation controls for test_mla_ssmax_lerope_chunked_prefill's reduced row, each a fault in the device's own
+    build: the SSMax weight without its ln term (bias only), the position terms from chunk-local positions (right
+    in the first chunk, wrong from the second), and tables built without alpha. Each must fail the query
+    comparison, in the chunk and the part of the query the fault reaches first."""
+    mutate(monkeypatch)
+    with expect_error(
+        AssertionError, rf"^{_SSMAX_LEROPE_Q_GATE} chunk {failing_chunk} .*: {failing_part} part"
+    ) as failure:
+        _run_ssmax_lerope_chunked_prefill(request, mesh_device, device_params, monkeypatch, "reduced", 0, "accuracy")
+    logger.info(f"{request.node.callspec.id}: {failure.value}")
+
+
+_ML4_MAX_POSITIONS = MistralLarge4Config.MAX_POSITION_EMBEDDINGS  # 2**20
+
+
+@_ML4_STAGE_4X4
+@pytest.mark.parametrize("start", [401 * 2560, 409 * 2560], ids=["ln-step", "last-chunk"])
+@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
+@pytest.mark.timeout(0)
+def test_mla_ssmax_lerope_stems_near_one_million_positions(mesh_device, device_params, start):
+    """The Q stem (q_proj, SSMax, absorption, LeRoPE) and the KV stem's rotated k_pe at the model's width and
+    chunk, for a chunk near position 2**20, as values against the host. `ln-step` is the chunk in which the bf16
+    ln(pos + 1) of the SSMax terms steps from 13.8125 to 13.875; `last-chunk` ends at the model's last position,
+    1,048,575, where a float32 rotation angle is a multiple of 1/16 rad.
+
+    Stems only: a block at these positions needs a million-token KV prefix and a CPU reference of it. The layer
+    is built with a two-chunk KV cache; the rotation tables cover every position, as a full-length run's do."""
+    case = "ml4"
+    hidden_size, _, chunk, _ = _DIRECT_Q_CASES[case]
+    config, weights = ssmax_lerope_config_weights(case)
+    sp_axis, tp_axis = 0, 1
+    sp = mesh_device.shape[sp_axis]
+    chunk_local = chunk // sp
+    table_positions = 410 * chunk  # the first whole number of chunks covering 2**20 positions
+    assert table_positions >= _ML4_MAX_POSITIONS > start
+    config.max_seq_len = table_positions
+
+    mla_tt = ttMLA(
+        config,
+        weights,
+        mesh_device,
+        layer_idx=0,
+        seq_len=2 * chunk,
+        sp_axis=sp_axis,
+        tp_axis=tp_axis,
+        is_balanced=False,
+        topology=per_axis_topology(device_params["fabric_config"]),
+        is_chunked=True,
+        active_seq_len=chunk,
+        slot_num=1,
+        layer_num=1,
+        first_layer_idx=0,
+        has_indexer=False,
+    )
+    rope_tensors = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False).get_rope_tensors_indexed(
+        cache_seq_len_global=table_positions, chunk_size_global=chunk
+    )
+    kvpe_cache = init_mla_kv_cache(
+        cache_format=MlaKvCacheFormat.BFP8_TILE,
+        hf_config=config,
+        mesh_device=mesh_device,
+        seq_len=2 * chunk,
+        mesh_shape=list(mesh_device.shape),
+        sp_axis=sp_axis,
+        num_kvpe_cache_layers=1,
+        num_users=1,
+    )
+
+    chip_positions = rotated_chip_positions(start, sp, chunk_local)
+    positions = torch.tensor([chip_positions[c][r] for c in range(sp) for r in range(chunk_local)])
+    assert positions.tolist() == list(range(start, start + chunk)), "a chunk-aligned start holds its rows in order"
+    valid = positions < _ML4_MAX_POSITIONS
+    terms = (positions[valid] + 1).float().log().to(torch.bfloat16).float()
+    logger.info(
+        f"positions {start}..{int(positions[valid].max())} ({int(valid.sum())} rows): bf16 ln(pos + 1) takes "
+        f"{sorted(set(terms.tolist()))}"
+    )
+    if start == 401 * 2560:
+        assert sorted(set(terms.tolist())) == [13.8125, 13.875], "the chunk does not hold the ln step it is named for"
+    else:
+        assert int(positions[valid].max()) == _ML4_MAX_POSITIONS - 1
+
+    torch.manual_seed(42)
+    hidden = torch.randn(chunk, hidden_size, dtype=torch.bfloat16)
+    hidden[~valid] = 0.0
+    shard_dims = [None, None]
+    shard_dims[tp_axis] = -1
+    shard_dims[sp_axis] = -2
+    tt_h = ttnn.from_torch(
+        hidden.reshape(1, 1, chunk, hidden_size),
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+    )
+
+    tt_q = mla_tt._ssmax_scale(mla_tt._q_direct(tt_h), start, chunk_local, None)
+    tt_query = mla_tt._q_heads(tt_q, rope_tensors, start, chunk_local, None)
+    _check_ssmax_lerope_query(mla_tt, tt_query, config, weights, hidden, positions, valid, f"start {start}")
+    ttnn.deallocate(tt_query)
+
+    _, _, intermediates = mla_tt._kv_stem(tt_h, rope_tensors, start, chunk_local, True, kvpe_cache)
+    concat_dims = [None, None]
+    concat_dims[tp_axis] = 1  # every TP rank holds the reduced rows
+    concat_dims[sp_axis] = 2
+    k_pe = ttnn.to_torch(
+        intermediates["tt_kv_rope"],
+        mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=concat_dims, mesh_shape=mesh_device.shape),
+    ).to(torch.float32)[0]
+    assert all(torch.equal(k_pe[0], k_pe[rank]) for rank in range(1, k_pe.shape[0])), "TP ranks differ in k_pe"
+    kv_a = hidden.float() @ weights["kv_a_proj_with_mqa.weight"].float().T
+    expected = _lerope_rotate(config, kv_a[:, config.kv_lora_rank :], positions)
+    rel = ((k_pe[0][valid] - expected[valid]).norm() / expected[valid].norm()).item()
+    logger.info(f"  KV stem k_pe at start {start}: relative error {rel:.5f}")
+    assert rel < SSMAX_LEROPE_QUERY_MAX_REL_ERROR, f"KV stem k_pe at start {start}: relative error {rel:.5f}"
+
+
 @pytest.mark.parametrize("mesh_device", [(8, 1)], ids=["8x1"], indirect=True)
 @pytest.mark.parametrize("device_params", [torus_y_device_params(l1_small_size=1152)], ids=["torus-y"], indirect=True)
 @pytest.mark.parametrize("variant", ["mistral_small_4"], ids=["mistral4"], indirect=True)
