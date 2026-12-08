@@ -492,3 +492,52 @@ Exact next step: kernel fix F1 = Float32 prev/cur out and sum slots when lazy_re
 1026-1028), rebuild the build copy, replay again with a NEW spec file (spec-replay2.txt, out/replay2). Pass
 condition before the one 15 s pair: lazy against exact gain back to about 1.000 and rel rms near 0.0136 (the
 emulation's lazy minus exact). Then the unit test, then the one 15 s on/off pair by RULE-add-1511.txt as written.
+
+## Run 5834, fix F1 written, build and replay in flight (2026-12-08 about 18:05 EST)
+
+Done since the device replay read:
+- Code commit 7ccb188ff397 (program factory): with `lazy_rescale` on, `cb_out_im_A/B` (prev/cur out) and
+  `cb_sum_A/B` (prev/cur sum) are Float32; `segmented_accumulation` with `lazy_rescale` is refused (TT_FATAL).
+  With the switch off every format is unchanged.
+- Code commit 5bb37b9e52db (kernel, written by a subagent, NOT yet compiled or run): everything inside
+  `#ifdef SDPA_LAZY_RESCALE`. compute_streaming.hpp: row-sum pack to cur.sum (404, 433), NaN/inf growth
+  rejected (1329), the three V matmul packs (1458/1485, 1542/1554, 1684/1711), SALAD read and pack (1605-1627),
+  accept path copies cur.sum and L1-accumulates it onto prev.sum (1830-1838). sdpa_streaming_common.hpp: two
+  format-switch helpers (184-199), normalise copies the sum tile to bf16 scratch before the matmul (466-503,
+  538-551), srcA switch around the output multiply (560, 588).
+- Its own list of what to look at if the replay fails: K split with lazy on (`merge_into_prev` and the epilogue
+  `copy_block` in ring_joint_sdpa.cpp have no format switch: untouched); out_df other than bf16; slot reads
+  through srcA are cut to bf16 (accept increment, SALAD on the exact path); two packer switches per
+  `sub_exp_block_bcast_cols` call (speed); helper attribute order and `copy_init`/`copy_tile` with runtime CB
+  ids in `normalize_row_streaming` (compile); kernel text size not measured (budget was hit once: 75872 > 70688).
+- Facts to keep in mind: between ring iterations the running state goes through DRAM staging CBs
+  (`cb_prev_out` in out_df, `cb_sum_out`/`cb_sum_in` in bf16), so the Float32 slots help only inside one ring
+  iteration (19 K chunks a device at 10 s). With fp32 dest accumulation off the FPU dest is bf16, so the running
+  total must be added by the packer's L1 accumulation, never by an FPU add.
+
+In flight:
+- Tree build of 7ccb188ff397: detached `build1511f1` of run 5834 (rc file
+  tt-project/state/runs/5834/build1511f1.rc, build log /home/smarton/fasth3/data/builds/7ccb188ff397.log).
+  At 17:48 EST it was alive at [520/1687] after 25 min: starved (blx04 load 48, nice 19), not hung.
+- Chain `replay2-1511` of run 5834 (tt-project/t1511/chain-replay2.sh; log and rc in
+  tt-project/state/runs/5834/replay2-1511.{log,rc}): waits on the build lock, makes the build copy
+  /home/smarton/fasth3/data/t1511/lazybuild-5bb37b9e52db (build 7ccb188ff397 + the two kernel files of
+  5bb37b9e52db), lints, submits spec-replay2.txt once through chain_job (state replay2.state), prints the RESULT
+  rows of /home/smarton/fasth3/data/t1511/out/replay2/test.log.
+
+Exact next step (next wake, standard tier):
+1. Read replay2-1511.log. Pass = lazy against exact gain back to about 1.000 (was 0.9877 / 0.9832 / 0.9665) and
+   rel rms near 0.0136 (was 0.0218 / 0.0273 / 0.0725), exact replay still bit-equal to the model output.
+   Compile error or CB/L1 failure: fix the kernel (JIT only, no tree build: write the hpp into the build copy,
+   new spec file spec-replay3.txt, out/replay3).
+2. Gain not restored: split test F2 on the replay (FPU `add_block_inplace(prev.out, cur.out)` instead of the
+   packer L1 accumulate, kernel only). Still not restored: stop, land nothing (coordinator update of 16:38 EST).
+3. Gain restored: unit test (test_lazy_ring_sdpa.py on the new build copy, accepts and rejects, q_num_subblocks
+   > 1, switch off bit-equal), then the ONE fresh on/off pair at 15 s (chain1511tt.sh arms lzoff*/lzon*, plan
+   n362, seeds 44/42/43; the tree for the pair needs the build copy + host-switch.patch python tree rebuilt on
+   this head), judged by /home/smarton/fasth3/private/flash/RULE-add-1511.txt as written. Rows miss: stop, land
+   nothing, no second fix round, hand off rows and playable pairs as a proposal. Rows hold: the 10 s pair, then
+   landing (shared helper with the sparse kernel, reworded commit titles, rebase, size count, HyperFlow 8-step
+   byte-equal proof, notes).
+4. Before a final hand-off: ponytail lane (opus) on `git diff 59c3debd2a7d..HEAD`, `ttp slop --diff`,
+   `ttp checks --target origin/ltx-rt` (code changed), `tp-commit --check`.
