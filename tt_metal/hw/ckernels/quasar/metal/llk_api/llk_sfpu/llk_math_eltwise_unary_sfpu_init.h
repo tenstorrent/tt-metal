@@ -19,7 +19,7 @@ void heaviside_init();
 void i0_init();
 void isinf_isnan_init();
 void power_init();
-void sigmoid_silu_addr_mod_init();
+void sigmoid_silu_macro_init();
 void softcap_init();
 void threshold_init();
 void tiled_prod_init();
@@ -63,7 +63,7 @@ inline void llk_math_eltwise_unary_sfpu_init() {
         sfpu::power_init();
     } else if constexpr (sfpu_op == SfpuType::sigmoid || sfpu_op == SfpuType::silu) {
         // The sigmoid / silu group bodies issue the SFPLOADMACRO sequence this init programs.
-        sfpu::sigmoid_silu_addr_mod_init();
+        sfpu::sigmoid_silu_macro_init();
     } else if constexpr (sfpu_op == SfpuType::softcap) {
         sfpu::softcap_init();
     } else if constexpr (sfpu_op == SfpuType::threshold) {

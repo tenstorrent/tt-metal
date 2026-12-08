@@ -24,7 +24,7 @@ namespace sfpu {
 
 #ifndef DISABLE_SFPLOADMACRO
 // Sequence 0 of every pair: SFPLOADMACRO loads x into VD, then the MAD slot runs VD = -1*x (delay 0) and the SIMPLE slot
-// VD = EXP(VD) (delay 2); an op with delay d issues d+1 cycles after its load. Programmed by sigmoid_silu_addr_mod_init.
+// VD = EXP(VD) (delay 2); an op with delay d issues d+1 cycles after its load. Programmed by sigmoid_silu_macro_init.
 constexpr std::uint32_t SIGMOID_MACRO_SEQ_ID = 0;
 // Group of 4 macros: the last MAD slot fires in cycle 4, so the first thread SFPADD waits one slot.
 constexpr int SIGMOID_MACRO_PAD = 1;
@@ -136,7 +136,7 @@ sfpi_inline sfpi::vFloat _sfpu_sigmoid_(sfpi::vFloat x) {
 
 // Programs the SFPLOADMACRO sequence the sigmoid and silu group bodies use. Run by the bare
 // llk_math_eltwise_unary_sfpu_init<sigmoid|silu>(), the route sigmoid_tile_init/silu_tile_init take.
-inline void sigmoid_silu_addr_mod_init() {
+inline void sigmoid_silu_macro_init() {
 #ifndef DISABLE_SFPLOADMACRO
     // Template 4 = EXP (VC = VD), template 5 = MAD -1*x+0 (VB = VD, bit 7 of the slot byte).
     TTI_SFPNONLINEAR(p_sfpu::LREG0 /*VC = VD*/, p_sfpu::MACRO_CAPTURE_INSTR4, p_sfpnonlinear::EXP_MODE);
