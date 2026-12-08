@@ -42,16 +42,44 @@ twins) and Addendum 10 (the test job), both written before any frame was opened 
 - Ledger on blx04: #8045 (`/home/smarton/fasth3/data/t1462`) and #8048 (`/home/smarton/fasth3/data/t1431`, reused:
   kernel cache, dit cache, cases, frames; replaces #7789, closed). Both end 2026-12-09 12:00 PST.
 
-## Next step for the wake
+## Run 5366, 2026-12-07 17:00-17:40 PST: job 706 read, three CPU-only reads, the task ends here
 
-1. `bash tt-project/t1462/probe1462.sh ka` (exit 0: the chain and its post are over); read `ka.log`, `ka.results`.
-   A failed job: quote the last 20 lines of `/home/smarton/fasth3/data/t1462/out/v1tp/run.log` and its first error line.
-2. Open `job/look-head-f0-8.jpg` first, then `job/rows1462.json`.
-3. Check in each clip's json: `keyframe_posterior` has `mean_taken` true for `2x` and false for `2p` (two entries a
-   clip), and the `keyframe_noise` `rows_sha256` differ between `2p` and `2x` of a seed.
-4. Judge by Addendum 10: K removes the dip if D <= 2 on both seeds while this job's S twins duck (D >= 3) on both;
-   changes nothing if within 3 px of its S twin on both; else say it seed by seed. An S twin that does not duck
-   decides nothing for its seed. Seconds per clip only from this job's records.
-5. Delete the `.yuv` files under `/home/smarton/fasth3/data/t1462/out/v1tp/`, post the rows and `du -sh` of both
-   folders, close or keep the ledger entries, finish result.json.
-6. One job is the task's cap (`T1462_CAP=1`): a second job needs a new order.
+- Job 706 (blx04 broker, one 600 s preemptable job, ended clean; rows `job/rows1462.json`, crops
+  `job/look-head-f0-8.jpg` under `/home/smarton/fasth3/private/head-dip/t1462/`, opened first; record checks pass:
+  `mean_taken` true for `2x` only, keyframe row hashes differ):
+
+  | clip | D (px) | dy of frames 1-8 | seconds a clip (this job) |
+  | --- | --- | --- | --- |
+  | S44 as served | 15 | 4 12 14 15 13 3 -5 -14 | 30.66 (first clip, cold: not a speed row) |
+  | K44 mean keyframe | 17 | 4 12 15 17 16 7 0 -9 | 13.78 |
+  | S43 as served | 9 | 2 5 7 9 8 4 -1 -6 | 13.74 |
+  | K43 mean keyframe | 9 | 2 4 6 8 9 8 5 -1 | 13.67 |
+
+  By Addendum 10: arm K changes nothing (within 3 px of its twin on both seeds). The keyframe latent as mean or
+  sample is not the cause.
+- Addendum 11 (written before each read; its two clock times were guessed, a dated correction line gives the real
+  ones, the order rule-then-read holds). Seed 44, 22 frames, task 1342's files only, CPU at nice 19:
+  - Read X (`xdec/rows1462.json`, `xdec/look-head-f0-8.jpg`): the all-off twin's final latents decoded by the
+    authors' VAE on CPU read D 10 with the same dy row as under our device decode. The dip is in the latents, not in
+    our decode.
+  - Read Y (`stagecmp1462.py`, `stagecmp1462.txt`): head window PCC to the authors' run by latent frame. The gap sits
+    in latent frame 1 (frames 1-4): after the small pass 0.947 (all-off twin) and 0.976 (as-served twin), other
+    frames 0.979-0.999; upscaled 0.926 and 0.966; final 0.814 and 0.923. It starts in the small pass and the three
+    refines grow it. Whole-frame PCC stays at 0.990 or more.
+  - Read Z (`selfcmp1462.py`, `selfcmp1462.txt`): no sign that the device's latent frame 1 stays nearer the start
+    picture's frame than the CPU's (frame 1 against 0 at pass 1: CPU 0.843, all-off 0.840, as served 0.853). The
+    ducking twin's latent frame 1 is less like its own latent frame 2 (0.78 against the CPU's 0.86). Not a dip measure.
+- The speed switches are not the cause on this clip: the twin with every switch off ducks 10 px, the as-served one 2.
+- Not known: the authors' code on other seeds, on 10 s clips and at the card's 0.54 small size; which forward of the
+  small pass first leaves the authors' run (the device twins kept no per-forward latents).
+- Next lever, handed back as a follow-up (the task's cap of one job is spent): one 600 s blx04 job on task 1342's
+  driver (`tt-project/t1342/drive_t1342.py`, its `lcm` hook already sees `sample` and `model_output` of every
+  forward): the all-off 22-frame twin, seed 44, x0 saved after each of the 8 small and 3 refine forwards, once
+  free-running and once fed the authors' inputs at every forward (`p1-x-in-N-video.npy`, `p2-x-in-N-video.npy` in
+  `/home/smarton/fasth3/data/t1342/ref/ex4-s44-f22-card/`), compared on CPU with the authors' `p1-x0-N-video.npy` and
+  `p2-x0-N-video.npy`, head window by latent frame. A gap in latent frame 1 on the fed forwards is a difference in
+  our model forward to bisect by block; none there and a gap that only grows free-running is drift, and then a
+  recipe row (the hold of task 1459) is the lever.
+- Disk: the four `.yuv` of job 706 are deleted (rows and mp4 kept). `du -sh`: `/home/smarton/fasth3/data/t1462` 328M,
+  `/home/smarton/fasth3/data/t1431` 13G. Ledger on blx04: #8045 and #8048 kept to 2026-12-09 12:00 PST (the follow-up
+  reuses the kernel cache, dit cache and tree copy); #7789 closed in run 5349.
