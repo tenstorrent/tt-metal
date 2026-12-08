@@ -395,12 +395,33 @@ inline void pack_ch1_w_stride_set(const std::uint32_t tile_stride)
 // The mask context in a halfword of its own, so a kernel that stores none folds the select: byte 0 matmul (1) or
 // other, byte 1 a pack-thread SFPU init ran (sticky).
 [[maybe_unused]] alignas(2) static std::uint8_t pack_ctx[2] = {0, 0};
+/**
+ * @brief Stores the pack math context that the block pack forms read.
+ *
+ * @tparam size: True in a kernel bound by the kernel config buffer (LLK_SIZE_MODE): it stores no context, its llk_pack_block packs
+ *               per tile and never reads it.
+ * @param context: 1 for matmul math, 0 for other math.
+ */
+template <bool size = false>
 inline void llk_pack_math_context(const std::uint8_t context)
 {
-    (void)context;
+    if constexpr (!size)
+    {
+        pack_ctx[0] = context;
+    }
 }
+/**
+ * @brief Marks that a pack thread SFPU init ran (sticky), which the block pack forms read as part of the context.
+ *
+ * @tparam size: True in a kernel bound by the kernel config buffer (LLK_SIZE_MODE): it stores nothing.
+ */
+template <bool size = false>
 inline void llk_pack_sfpu_context()
 {
+    if constexpr (!size)
+    {
+        pack_ctx[1] = 1;
+    }
 }
 
 // Specialized by each matmul API header with its own id, 1 to llk_pack_matmul_api_ids: a kernel that includes one is a matmul kernel.
