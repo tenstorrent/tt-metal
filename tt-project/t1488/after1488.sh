@@ -136,6 +136,8 @@ r = {"status": "done", "outcome": "landed", "no_push": "both cells reached ltx-r
      "cells": {"cell-list": "done (earlier run)", "rule-addendum": "done (earlier runs, addenda 1-3, never rewritten)",
                "floor-10s-first-last": f"landed as {s10}",
                "floor-5s-first-keyframe": "no commit: 0.26 s a clip gained but the pulse line missed on task 1474's rows",
+               "floor-15s-text": "no commit: 1.45 s a call on task 1474's rows with the picture held, but rung 111616 "
+                                 "is shared with 15 s first keyframe, which misses flicker: a continue follow-up",
                "floor-15s": f"landed as {s15}; luma at frame 120 and VBench imaging quality missed, both told",
                "unchanged-cells": "held: the land heads' clips are byte-identical with the first tested heads'",
                "checks": "passed in each push (4 checks on yyz2-d26u02)",
