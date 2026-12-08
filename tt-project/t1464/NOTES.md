@@ -50,3 +50,16 @@ where O has a row (seed 44). O on seeds 42 and 43 was never rendered: not known.
    `ROWS flash vbench port` (`rows1464.py --post` posts the two parts as they are) and hand off done with the
    answer in `message`.
 4. A part of 1,100 characters or more (exit 3): shorten the wording in `build()` and run again.
+
+## Run 5401 (18:45 PST 12-07): rows in, note posted, done
+- score1464c (Beanfield host yyz2-d26u02) ended rc 0: 10 scored, 0 failed. All 8 S and O rows are in.
+- The finish did not write the hand-off because the fixed rule fired: tracking shot seed 44, S minus O on
+  background consistency is -0.0131 (limit -0.004). Judged by hand: reported as a first-pass miss, the rule is
+  not rewritten. It is one seed; S's own three seeds on that scene span 0.8974 to 0.9282 on that dimension, so
+  one pair cannot tell the speed defaults from seed noise. Imaging quality goes the other way (+0.0258).
+- Note `ROWS flash vbench port` posted in 2 parts with `rows1464.py --post` (marker
+  `/home/smarton/fasth3/data/t1445/post/vb/ROWS-flash-vbench-port.posted`).
+- exabox Slurm jobs 262934 and 263077 (ours, CPU-only scoring, node bh-glx-110-a08u14) were still PENDING at
+  18:45 PST, never started; their drivers are stopped, nothing is read from them, no scancel by hand.
+- Follow-up named in the hand-off: arm O on the tracking shot at seeds 42 and 43 from S's noise, scored, and the
+  background-stability row S against O.
