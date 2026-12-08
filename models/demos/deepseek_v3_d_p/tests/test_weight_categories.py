@@ -53,6 +53,13 @@ def test_mla_cache_complete_wants_q_proj_only_from_a_direct_q_model(tmp_path):
 
     for name in ttMLA.weight_names(direct_q=True):
         (tmp_path / f"layer_0.mla.{name}_dtype_x.tensorbin").touch()
+    # kv_a_proj_with_mqa counts only at the dtype the model loads it at (KV_A_PROJ_BF16).
+    (tmp_path / "layer_0.mla.kv_a_proj_with_mqa_dtype_x.tensorbin").unlink()
+    (tmp_path / "layer_0.mla.kv_a_proj_with_mqa_dtype_BFLOAT8_B_layout_TILE.tensorbin").touch()
+    (tmp_path / "layer_0.mla.ssmax_dtype_x.tensorbin").touch()
+    assert not complete(MistralLarge4Config)  # a bfloat8_b kv_a_proj is not this model's bfloat16 one
+    (tmp_path / "layer_0.mla.kv_a_proj_with_mqa_dtype_BFLOAT16_layout_TILE.tensorbin").touch()
+    (tmp_path / "layer_0.mla.ssmax_dtype_x.tensorbin").unlink()
     assert not complete(MistralLarge4Config)  # the model has SSMax (SSMAX_SCALING): its weight is part of the cache
     (tmp_path / "layer_0.mla.ssmax_dtype_x.tensorbin").touch()
     assert complete(MistralLarge4Config)

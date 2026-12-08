@@ -64,6 +64,7 @@ def _mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, model_cfg
     and it checks no indexer files, which a ``full``-indexer layer needs (a ``shared`` one owns none). A replicated
     layer whose cache holds only the TP-sharded ``mla.wkv_b1`` is complete too: ttMLA gathers the shards at load.
     """
+    import ttnn
     from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer, indexer_layer_is_reused, resolve_has_indexer
     from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import pattern_exists
@@ -75,11 +76,15 @@ def _mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, model_cfg
     replicated = sparse and ttMLA.replicates_wkv_b1(hf_config, tp_factor, sparse)
     direct_q = getattr(model_cfg, "Q_LORA_RANK", 0) is None
     ssmax = bool(getattr(model_cfg, "SSMAX_SCALING", False))
+    # kv_a_proj_with_mqa is pinned to the dtype it loads at: a file at the other dtype is not this weight.
+    kv_a_proj_dtype = ttnn.bfloat16 if getattr(model_cfg, "KV_A_PROJ_BF16", False) else ttnn.bfloat8_b
+    suffixes = {"kv_a_proj_with_mqa": ttMLA.kv_weight_suffixes(kv_a_proj_dtype)["kv_a_proj_with_mqa"]}
     for name in ttMLA.weight_names(bool(getattr(model_cfg, "USE_OUTPUT_GATE", False)), direct_q=direct_q, ssmax=ssmax):
         stems = [f"{prefix}.mla.{name}"]
         if replicated and name == "wkv_b1":
             stems.insert(0, f"{prefix}.mla_repl.{name}")
-        if not any(pattern_exists(f"{stem}*.tensorbin", "MLA") for stem in stems):
+        suffix = suffixes.get(name, "*.tensorbin")
+        if not any(pattern_exists(f"{stem}{suffix}", "MLA") for stem in stems):
             return False
     return not owns_indexer or TtIndexer.check_cache_complete(
         cache_path, f"{prefix}.mla", direct_q=direct_q, ssmax=ssmax

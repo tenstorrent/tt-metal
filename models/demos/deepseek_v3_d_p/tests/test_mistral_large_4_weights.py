@@ -120,6 +120,58 @@ def test_owns_kv_follows_the_kv_sharing_schedule(expect_error):
         ttMLA.weight_names(False, True, False)
 
 
+def test_kv_a_proj_is_bfloat16_for_this_model_only(tmp_path, expect_error):
+    """ML4 caches and loads kv_a_proj_with_mqa at bfloat16 (mla_kv_a_proj_bf16); every other model keeps bfloat8_b, and
+    its stems and completeness answer stay as they were. The dtype is part of the file name, so the completeness check
+    of one dtype never accepts the other's file."""
+    from models.demos.deepseek_v3_d_p.reference.deepseek_v3_2_config import deepseek_v32_hf_config
+    from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
+    from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import kimi_k3_1_hf_config
+    from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_hf_config
+    from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import mistral4_hf_config
+
+    assert ttMLA.kv_a_proj_dtype(CONFIG) == ttnn.bfloat16
+    others = (glm_5_3_hf_config, kimi_k3_1_hf_config, kimi_k3_hf_config, mistral4_hf_config, deepseek_v32_hf_config)
+    for build in others:
+        config = build()
+        assert ttMLA.kv_a_proj_dtype(config) == ttnn.bfloat8_b, build.__name__
+        assert not hasattr(config, "mla_kv_a_proj_bf16"), build.__name__
+    assert ttMLA.kv_weight_suffixes(ttnn.bfloat8_b) == {
+        "kv_a_layernorm": "_dtype_BFLOAT16_layout_ROW_MAJOR.tensorbin",
+        "kv_a_proj_with_mqa": "_dtype_BFLOAT8_B_layout_TILE.tensorbin",
+    }
+    assert ttMLA.kv_weight_suffixes(ttnn.bfloat16)["kv_a_proj_with_mqa"] == "_dtype_BFLOAT16_layout_TILE.tensorbin"
+
+    from models.demos.deepseek_v3_d_p.utils import fast_cache_checker
+
+    def complete(**kwargs) -> bool:
+        fast_cache_checker.init_checker(tmp_path)  # it lists the directory once: re-read after each change
+        try:
+            return ttMLA.check_cache_complete(tmp_path, "layer_1.mla", **kwargs)
+        finally:
+            fast_cache_checker.report_and_clear()
+
+    # A q_lora layer's cache (GLM-5.3's names) with its bfloat8_b kv_a: complete as before at the default dtype, full
+    # and kv_only; incomplete when bfloat16 is asked for. A cache holding only the bfloat16 file is the reverse.
+    for name in ttMLA.weight_names():
+        suffix = "_dtype_BFLOAT8_B_layout_TILE" if name != "kv_a_layernorm" else "_dtype_BFLOAT16_layout_ROW_MAJOR"
+        (tmp_path / f"layer_1.mla.{name}{suffix}.tensorbin").touch()
+    for kv_only in (False, True):
+        assert complete(kv_only=kv_only)
+        assert not complete(kv_only=kv_only, kv_a_proj_dtype=ttnn.bfloat16)
+    (tmp_path / "layer_1.mla.kv_a_proj_with_mqa_dtype_BFLOAT16_layout_TILE.tensorbin").touch()
+    (tmp_path / "layer_1.mla.kv_a_proj_with_mqa_dtype_BFLOAT8_B_layout_TILE.tensorbin").unlink()
+    for kv_only in (False, True):
+        assert not complete(kv_only=kv_only)
+        assert complete(kv_only=kv_only, kv_a_proj_dtype=ttnn.bfloat16)
+
+    # The merged q_a | kv_a projection stores kv_a as bfloat8_b: a config asking for both is refused.
+    merged = mistral4_hf_config()
+    merged.mla_kv_a_proj_bf16 = True
+    with expect_error(ValueError, "mla_merge_qkv_a"):
+        ttMLA.check_supported(merged, 1, has_indexer=False, tp_factor=4)
+
+
 def test_mla_weights_names_the_indexer_k_norm_bias_as_ttindexer_does():
     t = torch.zeros(1)
     out = W.mla_weights({"indexer.k_norm.bias": t, "indexer.k_norm.weight": t, "q_proj.weight": t})
