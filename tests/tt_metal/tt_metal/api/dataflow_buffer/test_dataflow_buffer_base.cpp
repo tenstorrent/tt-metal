@@ -248,12 +248,12 @@ DFB_BLOCKED_TEST(DMTest1xDFB1Bx1B_blk13_impl, DM, DM, 1, 1, 13, 26, true)
             .cap = DFBAccessPattern::BLOCKED,                                                 \
             .implicit_sync = true,                                                            \
             .tensor_buffer_type = BufferType::L1,                                             \
-            .tensor_sharded = sharded,                                                        \
-            .tensor_shard_core = shard_core,                                                  \
-            .producer_entry_transfers = entry_transfers,                                      \
-            .consumer_entry_transfers = entry_transfers,                                      \
-            .num_entries = entries,                                                           \
-            .block_size = block,                                                              \
+            .tensor_sharded = (sharded),                                                      \
+            .tensor_shard_core = (shard_core),                                                \
+            .producer_entry_transfers = (entry_transfers),                                    \
+            .consumer_entry_transfers = (entry_transfers),                                    \
+            .num_entries = (entries),                                                         \
+            .block_size = (block),                                                            \
         };                                                                                    \
         run_single_dfb_program_2_0(this->device(), params);                                   \
     }
@@ -636,14 +636,14 @@ DFB_BLOCKED_STRIDED_TEST(DMTest1xDFB2Bx2S_blk4_impl, 2, 2, 4, 16, true)
             .cap = DFBAccessPattern::STRIDED,                                                     \
             .implicit_sync = true,                                                                \
             .tensor_buffer_type = BufferType::in_type,                                            \
-            .tensor_sharded = in_sharded,                                                         \
+            .tensor_sharded = (in_sharded),                                                       \
             .out_tensor_buffer_type = BufferType::out_type,                                       \
-            .out_tensor_sharded = out_sharded,                                                    \
+            .out_tensor_sharded = (out_sharded),                                                  \
             .producer_entry_transfers = this->device().num_dram_channels() > 1,                   \
             .num_entries = 16,                                                                    \
             .block_size = 4,                                                                      \
             .producer_binds_out_tensor = true,                                                    \
-            .producer_endpoint_define = endpoint_define,                                          \
+            .producer_endpoint_define = (endpoint_define),                                        \
         };                                                                                        \
         run_single_dfb_program_2_0(this->device(), params);                                       \
     }
