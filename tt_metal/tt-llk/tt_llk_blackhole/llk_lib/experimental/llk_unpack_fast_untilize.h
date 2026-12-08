@@ -53,7 +53,7 @@ inline void _llk_unpack_fast_untilize_mop_config_(const std::uint32_t unit_dim)
     }
     else if constexpr (bank_per_tile)
     {
-        static constexpr std::uint32_t unpack_srca_nodv = TT_OP_UNPACR(SrcA, 0b1, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        static constexpr std::uint32_t unpack_srca_nodv = TT_OP_UNPACR(p_srcs::SrcA, 0b1, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
         ckernel_template tmp(unit_dim, 2, unpack_srca_nodv, unpack_srca_nodv);
         tmp.set_last_inner_loop_instr(unpack_srca);
         tmp.set_last_outer_loop_instr(unpack_srca);
@@ -186,14 +186,14 @@ inline void _llk_unpack_fast_untilize_pass_mop_config_(const std::uint32_t unit_
         unit_dim >= 2 && unit_dim <= (is_fp32_dest_acc_en ? FAST_UNTILIZE_MAX_UNIT_DIM_16BIT_DEST : FAST_UNTILIZE_MAX_PASS_UNIT_DIM),
         "fast_untilize face passes support unit_dim 2 to 16 (2 to 8 at 32 bit)");
 
-    static constexpr std::uint32_t unpack_first_face  = TT_OP_UNPACR(SrcA, 0b01, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-    static constexpr std::uint32_t unpack_second_face = TT_OP_UNPACR(SrcA, 0b11, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    static constexpr std::uint32_t unpack_first_face  = TT_OP_UNPACR(p_srcs::SrcA, 0b01, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    static constexpr std::uint32_t unpack_second_face = TT_OP_UNPACR(p_srcs::SrcA, 0b11, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
 
     if constexpr (is_fp32_dest_acc_en)
     {
         // The ELWADD copy of a 32-bit DEST takes a zero SrcB face with each real SrcA face.
         static constexpr std::uint32_t unpack_srcb_set_dvalid =
-            TT_OP_UNPACR_NOP(SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
+            TT_OP_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
         ckernel_template tmp(unit_dim, 1, unpack_first_face, unpack_srcb_set_dvalid);
         tmp.set_end_ops(unpack_second_face, unpack_srcb_set_dvalid);
         tmp.program();
@@ -268,10 +268,10 @@ inline void _llk_unpack_fast_untilize_rest_block_(const std::uint32_t address, c
 
     for (std::uint32_t tile = 0; tile < unit_dim; tile++)
     {
-        TTI_UNPACR(SrcA, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TTI_UNPACR(SrcA, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TTI_UNPACR(SrcA, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TTI_UNPACR(SrcA, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TTI_UNPACR(p_srcs::SrcA, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TTI_UNPACR(p_srcs::SrcA, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TTI_UNPACR(p_srcs::SrcA, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TTI_UNPACR(p_srcs::SrcA, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     }
 
     t6_semaphore_get(semaphore::UNPACK_SYNC);
@@ -307,7 +307,7 @@ inline void _llk_unpack_fast_untilize_bfp_faces_(
         TT_SETADCZW(0b011, 0, 0, 0, first_face, 0b1111);
         for (std::uint32_t face = 0; face < faces_per_tile; face++)
         {
-            TTI_UNPACR(SrcA, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            TTI_UNPACR(p_srcs::SrcA, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
         }
         if (tile + 1 < unit_dim)
         {
