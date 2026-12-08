@@ -78,3 +78,13 @@ State at 12:50 EST 2026-12-08 (run 5736).
 - Clean-up done: worktrees wt-cuts and wt-notes removed (branches ttp/t1489-cuts and ttp/t1489-notes kept in git),
   /home/smarton/fasth3/data/t1489 removed (2.4G), blx04 machine change 8235 closed.
 - Left: the review lands daba1be9758b; then the note `landed: <hash> ... on origin/ltx-rt`.
+
+## Run 5787 (14:35 EST): the hand-off check asked for the new tests' failing run on the base
+- `test_a_second_adopt_onto_a_folder_that_cannot_be_read_keeps_the_first` (the head's test file over the code of base
+  48f9f6a47a13, tree copy from `git archive`, through `fasth3-cpu` with run 5769's cpu-cuts6.sh): `1 failed in 0.67s`,
+  at the last assert: after the refused second adopt `_flash_config` and `flash_dir` are the second folder's
+  (`cpubase7.log` here). On head daba1be9758b it passes (56 passed, `runs/5769/cpucuts6.log`).
+- `test_flash_end_to_end` is not a new test: the cuts drop its three parametrize lines and its ref2va branches, so its
+  def line changed. It passes on the base as `[blackhole-4x8-fl2va-6fwd-10s]` and on the head as `[blackhole-4x8]`
+  with the same clip sha256; it is the equal-clip proof and cannot fail on the base.
+- origin/ltx-rt is still 48f9f6a47a13; head daba1be9758b unchanged. Left: the review lands it, then the `landed:` note.

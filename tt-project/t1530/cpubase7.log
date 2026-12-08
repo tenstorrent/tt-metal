@@ -1,0 +1,72 @@
+2026-12-08 19:26:51.222 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/smarton/.cache/ttnn,model_cache_path=/home/smarton/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false,matmul_model_path=,std::nullopt}
+2026-12-08 19:26:52.349 | INFO     | models.tt_dit.tests.conftest:<module>:196 - Setting torch num_threads to 64
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.7.0 -- /home/smarton/fasth3/tt-metal/python_env/bin/python
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /home/smarton/fasth3/tt-metal/tt-project/state/runs/5787/basetest-48f9f6a47a13
+configfile: pytest.ini
+plugins: split-0.11.0, cov-7.0.0, anyio-4.15.1, repeat-0.9.4, timeout-2.4.0, dash-2.15.0, github-actions-annotate-failures-0.3.0, benchmark-5.2.3
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... collected 1 item
+
+../../../tt-metal/tt-project/state/runs/5787/basetest-48f9f6a47a13/models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py::test_a_second_adopt_onto_a_folder_that_cannot_be_read_keeps_the_first 
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_flash_minimax_h3.py[0m  [1mtest_a_second_adopt_onto_a_folder_that_cannot_be_read_keeps_the_first[0m
+
+2026-12-08 19:26:53.121 | INFO     | conftest:expect_error_:962 - [EXPECTED_ERROR BEGIN] ValueError message="no `hyperflow_gate`"
+2026-12-08 19:26:53.122 | INFO     | conftest:expect_error_:967 - [EXPECTED_ERROR END] ValueError message="no `hyperflow_gate`"
+FAILED
+==========================================================================
+WALL-TIME LEDGER · models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py::test_a_second_adopt_onto_a_folder_that_cannot_be_read_keeps_the_first
+--------------------------------------------------------------------------
+category             seconds   %wall   count   notes
+untracked                0.0  100.0%
+--------------------------------------------------------------------------
+TOTAL (tracked)          0.0    0.0%
+TOTAL (wall)             0.0  100.0%
+
+ANOMALIES: none
+==========================================================================
+
+
+=================================== FAILURES ===================================
+____ test_a_second_adopt_onto_a_folder_that_cannot_be_read_keeps_the_first _____
+
+tmp_path = PosixPath('/home/smarton/fasth3/data/t1444/tmp/pytest-of-smarton/pytest-9/test_a_second_adopt_onto_a_fol0')
+expect_error = <function expect_error.<locals>.expect_error_ at 0x7b814123f640>
+
+    def test_a_second_adopt_onto_a_folder_that_cannot_be_read_keeps_the_first(tmp_path, expect_error):
+        pipeline = _built_base_pipeline()
+        MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path / "flash"))
+        before = dict(vars(pipeline))
+        other = _toy_flash_folder(tmp_path / "other")
+        (other / "fl2va_bf16" / "config.json").write_text(json.dumps({"num_layers": 50}))
+        with expect_error(ValueError, "no `hyperflow_gate`"):
+            MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=other)
+>       assert type(pipeline) is MiniMaxH3FlashPipeline and vars(pipeline) == before
+E       AssertionError: assert (<class 'models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_flash.MiniMaxH3FlashPipeline'> is MiniMaxH3FlashPipeline and {'_adaln_t_ta...032547e', ...} == {'_adaln_t_ta...032547e', ...}
+E        +  where <class 'models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_flash.MiniMaxH3FlashPipeline'> = type(<models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_flash.MiniMaxH3FlashPipeline object at 0x7b8161021a50>)
+E         
+E         Omitting 21 identical items, use -vv to show
+E         Differing items:
+E         {'_flash_config': {'num_layers': 50}} != {'_flash_config': {'attention_head_dim': 128, 'audio_in_channels': 32, 'auto_map': {'AutoModel': 'hyperflow_h3_flash_transformer.HyperFlowH3FlashTransformer3DModel'}, 'dropped_blocks': [6, 21, 22], ...}}
+E         {'flash_dir': PosixPath('/home/smarton/fasth3/data/t1444/tmp/pytest-of-smarton/pytest-9/test_a_second_adopt_onto_a_fol0/other')} != {'flash_dir': PosixPath('/home/smarton/fasth3/data/t1444/tmp/pytest-of-smarton/pytest-9/test_a_second_adopt_onto_a_fol0/flash')}
+E         
+E         Full diff:...
+E         
+E         ...Full output truncated (138 lines hidden), use '-vv' to show)
+
+../../../tt-metal/tt-project/state/runs/5787/basetest-48f9f6a47a13/models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py:305: AssertionError
+- generated xml file: /home/smarton/fasth3/data/t1444/tmp/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+0.20s setup    models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py::test_a_second_adopt_onto_a_folder_that_cannot_be_read_keeps_the_first
+0.01s call     models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py::test_a_second_adopt_onto_a_folder_that_cannot_be_read_keeps_the_first
+
+(1 durations < 0.005s hidden.  Use -vv to show these durations.)
+=========================== short test summary info ============================
+FAILED ../../../tt-metal/tt-project/state/runs/5787/basetest-48f9f6a47a13/models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py::test_a_second_adopt_onto_a_folder_that_cannot_be_read_keeps_the_first
+============================== 1 failed in 0.67s ===============================
