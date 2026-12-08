@@ -351,3 +351,28 @@ Hand-off of run 5517: waiting on `ttp detach --check .../state/runs/5517/jh.rc`.
 - Next: when the checks pass (`ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/5618`),
   `bash tt-project/t1482/next1482.sh` (skips the compare, starts the push), then the waiting hand-off on push-probe.sh
   with after-push.sh. A later run must run `ttp checks` again only if the push says so.
+
+## State at 06:35 PST 12-08 (run 5618, last): the wait is on `ttp checks` of the landing head, one command per wake
+
+- Nothing is pushed. `ttp push` has two gates on the exact head 7e2d14559ea1: the lean lane's verdict (done in this
+  run: pass, two notes, `tt-project/t1482/ponytail-7e2d14559ea1.json`, push.sh copies it into a later run's folder)
+  and `ttp checks` passed on this commit in the land worktree (not yet).
+- `ttp checks --target origin/ltx-rt --detach` in the land worktree: first start 06:12 PST was dropped (the
+  coordinator changed the check set at 06:13 PST for the spill host yyz2-d26u02); second start 06:16 PST, pid
+  2901795, output in state/runs/5618/checks.out. It is parked at blx04's host load gate (load 57-88 on 32 cores,
+  other tasks' work, none mine). Task 1476's proof file `/home/smarton/fasth3/data/t1476/spill-proved` did not
+  exist by 06:35 PST (coordinator, 06:13 and 06:18 PST: if it does not appear change nothing; restart only checks
+  that still sit at the load gate after it exists; a check failing on the other host: change no code, note the
+  test ids, `ttp notify` at normal; no exabox job; no new device job).
+- State files in /home/smarton/fasth3/data/t1482: `checks.run` (the run dir of the live checks), `checks.starts`
+  (restarts so far, cap 3), `rebase.pass`, later `push.marker`.
+- **Next, in any later run: `bash tt-project/t1482/step1482.sh`** (from this worktree). It reads the checks and
+  does the one step that follows (push through next1482.sh/push.sh when they passed; start them again when they
+  were stopped or dropped; restart after the spill proof), and writes the run's waiting `result.json` itself
+  (`wait_handoff.py checks|push`, which replaces the old waiting-on-push.json). Last line `HANDOFF ...`: done for
+  that run. `JUDGE ...`: a standard run reads what it names.
+- After the push ends: `after-push.sh` is the on_pass_cmd (landed note, reply to sulphur's note e60ec25e985b0916,
+  receipt of o569, `done_handoff.py`). done_handoff.py now says the lean lane and `ttp checks` ran on the rebased
+  head; only job 015's HyperFlow clip was not rendered again there.
+- If ltx-rt moves before the push (task 1487's second push was running its checks at 06:18 PST): `ttp push`
+  rebases the commit itself; no further device job (stop condition); done_handoff.py's `moved` text says so.
