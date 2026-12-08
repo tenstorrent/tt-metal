@@ -37,7 +37,7 @@ def _pair(src_mesh, src_coord, dst_mesh, cores):
 
 
 class Pi07Pipeline16:
-    def __init__(self, handles, cfg, weights, num_cams=4, splits=SPLITS):
+    def __init__(self, handles, cfg, weights, num_cams=4, splits=SPLITS, l1_mlp=True, l1_kv=True):
         assert sum(splits) == cfg.depth and len(splits) == len(handles.denoise_per_chip)
         self.cfg, self.num_cams = cfg, num_cams
         self.pmesh, self.dmeshes = handles.prefill_submesh, handles.denoise_per_chip
@@ -47,10 +47,11 @@ class Pi07Pipeline16:
             self.bounds.append((lo, lo + n))
             lo += n
         self.stages = [
-            TtPi07(m, cfg, weights, num_cams=num_cams, prefix=False, expert_layers=range(a, b))
+            TtPi07(m, cfg, weights, num_cams=num_cams, prefix=False, expert_layers=range(a, b), expert_l1_mlp=l1_mlp)
             for m, (a, b) in zip(self.dmeshes, self.bounds)
         ]
         self.dt = -1.0 / cfg.num_steps
+        self.l1_kv = l1_kv
         self._built = False
 
     # ------------------------------------------------------------ inputs
@@ -114,12 +115,15 @@ class Pi07Pipeline16:
             n = len(st.ex)
             # sender/receiver cores on row 9, away from the compute grid's busy corner (pi0.5 does the same)
             self.kv_socks.append([_pair(self.pmesh, ttnn.MeshCoordinate(0, c), m, [((w, 9), (w, 9))]) for w in (0, 1)])
-            spec = lambda shape: ttnn.TensorSpec(
-                shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, ttnn.TensorMemoryLayout.INTERLEAVED
-            )  # noqa: E731
+            spec = lambda shape, bt=ttnn.BufferType.DRAM: ttnn.TensorSpec(  # noqa: E731
+                shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, ttnn.TensorMemoryLayout.INTERLEAVED, None, bt
+            )
+            # the socket writes the receive buffer with the sender's (DRAM) layout; the per-layer copies the
+            # denoise steps read can live in L1
             self.kv_recv.append([ttnn.allocate_tensor_on_device(spec(kv_shape(n)), m) for _ in (0, 1)])
+            kv_bt = ttnn.BufferType.L1 if self.l1_kv else ttnn.BufferType.DRAM
             self.kvs.append(
-                [tuple(ttnn.allocate_tensor_on_device(spec(kv_shape(1)), m) for _ in (0, 1)) for _ in range(n)]
+                [tuple(ttnn.allocate_tensor_on_device(spec(kv_shape(1), kv_bt), m) for _ in (0, 1)) for _ in range(n)]
             )
         hid = ttnn.TensorSpec(
             (1, 1, 64, cfg.expert_width),

@@ -40,7 +40,7 @@ images are out of scope; their outputs (subtask text, subgoal images) are treate
 | Vision, 4 cameras | — | 16.7 ms | same as 1×8 |
 | Prefix, 1,088 tokens | — | 62.1 ms | same as 1×8 |
 | Denoise, 5 steps | — | 5 × 13.5 ms | 5 × ~13.5 ms over 8 chips |
-| **Full forward, traced** | **228.2 ms** | **145.8 ms** | **146.1 ms** |
+| **Full forward, traced** | **228.2 ms** | **145.8 ms** | **143.8 ms** (L1-resident up\|gate + prefix K/V) |
 | Actions PCC vs reference | 0.99954 | 0.99954 | 0.99921 |
 
 Earlier 3-camera (832-token) numbers: 1 chip 185.4 ms, 1×4 mesh 131.7 ms, PCC 0.9994.
@@ -451,3 +451,41 @@ run. `TT_METAL_OPERATION_TIMEOUT_SECONDS=60` turns a hang into an exception inst
 weight bandwidth. The layout pays off for throughput, with several inferences in flight (row 0 starts the next prefix
 while row 1 denoises), or after the expert's per-op cost comes down (π0.5 got there with L1-resident weights and fused
 decode kernels on each stage chip). The prefix (62 ms of 146) is the bigger latency target.
+
+### 2026-12-08: L1-resident expert weights on the denoise chips
+
+Each denoise chip holds 4-5 expert layers (~26 MB of bf8 weights per layer), so L1 residency is possible there, unlike on
+one chip. First, a micro-benchmark of the expert's four weight matmuls at M = 64 (one chip, best 1D config each, µs):
+
+| [64,K]×[K,N] | bf8 DRAM | bf8 L1 | bf8 L1 width-sharded | bf4 L1 |
+|---|---|---|---|---|
+| qkv 1216×4096 | 24.0 | 24.1 | 24.0 | 23.8 |
+| o 2048×1216 | 13.9 | 14.2 | 13.9 | 13.9 |
+| up\|gate 1216×9216 | 35.1 | **27.8** | 27.8 | 27.7 |
+| down 4608×1216 | 27.0 | 27.1 | 26.3 | 26.4 |
+
+These matmuls are not weight-bandwidth bound: each runs on 32–48 cores walking all of K, so the cores' compute is the
+limit. Only up|gate (the largest weight, 11 MB) gains. bf4 buys nothing in time (same as π0.5 found).
+
+π0.5 gets its win from L1-resident weights plus `ttnn.matmul_decode`, which also splits K across cores. At our 64 rows it
+does not help (fastest config with PCC ≥ 0.99):
+
+| | `linear`, current | `matmul_decode`, bf8 L1 |
+|---|---|---|
+| o | 13.9 | 20.0 |
+| up\|gate | 27.8 (L1) | 23.7 |
+| down | 26.3 | 35.8 |
+| qkv | 24.0 | every fast config wrong (PCC ~0.82) |
+
+Many of its configs also give wrong results at M = 64 (PCC 0.7–0.83): it is built for π0.5's 16–32 rows. So we did not
+port π0.5's resident-weight path, and kept what measured as a win:
+
+| 16-chip pipeline, traced | e2e | Actions PCC |
+|---|---|---|
+| baseline | 146.1 ms | 0.99921 |
+| + up\|gate weights in L1 (`expert_l1_mlp`, 48 matmul cores) | 144.5 ms | 0.99921 |
+| + prefix K/V copies in L1 (the per-step K/V concat reads L1) | **143.8 ms** | 0.99921 |
+
+L1 per denoise chip: ~60 MB of up|gate weights + ~22 MB of K/V on the 5-layer chips. Switches: `Pi07Pipeline16(...,
+l1_mlp=, l1_kv=)`, `PI07_L1_MLP` / `PI07_L1_KV` in the test (default on). The remaining per-step time is op count
+(~900 ops per step), not weight placement.

@@ -46,7 +46,13 @@ def test_pi07_pipeline16():
 
     with open_decode_16_mesh(l1_small_size=24576, trace_region_size=400_000_000) as h:
         t0 = time.time()
-        pipe = Pi07Pipeline16(h, cfg, weights)
+        pipe = Pi07Pipeline16(
+            h,
+            cfg,
+            weights,
+            l1_mlp=os.environ.get("PI07_L1_MLP", "1") == "1",
+            l1_kv=os.environ.get("PI07_L1_KV", "1") == "1",
+        )
         print(f"\npipeline init {time.time() - t0:.0f}s, stages {pipe.bounds}")
         pipe.set_inputs(images, tokens, mask, state, noise)
         eager = pipe.build()

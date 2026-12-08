@@ -56,9 +56,11 @@ class TtPi07:
         w_dtype=ttnn.bfloat8_b,
         prefix=True,
         expert_layers=None,
+        expert_l1_mlp=False,
     ):
         """prefix=False builds no vision/backbone weights; expert_layers (default all, [] for none) picks the expert
-        layers this instance owns, so a pipeline stage can hold a slice of the expert (see tt/pipeline_16.py)."""
+        layers this instance owns, so a pipeline stage can hold a slice of the expert (see tt/pipeline_16.py).
+        expert_l1_mlp keeps the expert's [up | gate] weights in L1 (fits when a chip holds only a few expert layers)."""
         self.device, self.cfg, self.num_cams, self.text_len = device, cfg, num_cams, text_len
         self.tp = device.get_num_devices() if hasattr(device, "get_num_devices") else 1
         assert cfg.num_kv_heads % self.tp == 0 or self.tp % cfg.num_kv_heads == 0, self.tp
@@ -66,6 +68,7 @@ class TtPi07:
         self.prefix_len = num_cams * cfg.tokens_per_image + text_len + 1
         assert self.prefix_len % 32 == 0, self.prefix_len
         self.w_dtype = w_dtype
+        self.expert_l1_mlp = expert_l1_mlp
         self._pc_cache = {}
         # Gemma3's residual carries outliers up to ~3e5; PI07_RESID=fp32 keeps the prefix residual stream in fp32
         self.resid_dtype = ttnn.float32 if os.environ.get("PI07_RESID") == "fp32" else ttnn.bfloat16
@@ -102,11 +105,16 @@ class TtPi07:
             self._init_modulations(w)
 
     # ------------------------------------------------------------ weight upload
-    def _lin(self, wt, dtype=None, shard_dim=None):
+    def _lin(self, wt, dtype=None, shard_dim=None, mem=None):
         """torch [out, in] -> device [in, out]; shard_dim -1 = column parallel, -2 = row parallel"""
         mapper = ttnn.ShardTensorToMesh(self.device, dim=shard_dim) if shard_dim is not None and self.tp > 1 else None
         return ttnn.from_torch(
-            wt.T.contiguous(), dtype or self.w_dtype, layout=ttnn.TILE_LAYOUT, device=self.device, mesh_mapper=mapper
+            wt.T.contiguous(),
+            dtype or self.w_dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            mesh_mapper=mapper,
+            memory_config=mem,
         )
 
     def _vec(self, v):
@@ -132,7 +140,12 @@ class TtPi07:
             "up": None if ada else self._lin(w[p + "mlp.up_proj.weight"], shard_dim=col),
             # expert: one [up | gate] matmul feeding ttnn.geglu (= up * gelu(gate))
             "upgate": (
-                self._lin(torch.cat([w[p + "mlp.up_proj.weight"], w[p + "mlp.gate_proj.weight"]], 0)) if ada else None
+                self._lin(
+                    torch.cat([w[p + "mlp.up_proj.weight"], w[p + "mlp.gate_proj.weight"]], 0),
+                    mem=ttnn.L1_MEMORY_CONFIG if self.expert_l1_mlp else None,
+                )
+                if ada
+                else None
             ),
             "down": self._lin(w[p + "mlp.down_proj.weight"], shard_dim=row),
             "post_attn": self._vec(1 + w[p + "post_attention_layernorm.weight"]),
@@ -295,12 +308,12 @@ class TtPi07:
     def _mc(self, x):
         return ttnn.L1_MEMORY_CONFIG if x.shape[-2] == SUFFIX_ROWS else ttnn.DRAM_MEMORY_CONFIG
 
-    def _pc64(self, k, n):
+    def _pc64(self, k, n, max_cores=40):
         """1D multicast config for [64, k] x [k, n]: wide in0 blocks, ~40 cores along N (sweep in post_mortem.md)."""
-        key = (k, n)
+        key = (k, n, max_cores)
         if key not in self._pc_cache:
             kt, nt = k // 32, n // 32
-            pcn = next(d for d in range(1, nt + 1) if nt % d == 0 and nt // d <= 40)
+            pcn = next(d for d in range(1, nt + 1) if nt % d == 0 and nt // d <= max_cores)
             ibw = max(d for d in range(1, 17) if kt % d == 0)
             g = self.device.compute_with_storage_grid_size()
             self._pc_cache[key] = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
@@ -317,7 +330,10 @@ class TtPi07:
         return self._pc_cache[key]
 
     def _linear(self, x, w, b=None):
-        pc = self._pc64(w.shape[-2], w.shape[-1]) if x.shape[-2] == SUFFIX_ROWS and b is None else None
+        pc = None
+        if x.shape[-2] == SUFFIX_ROWS and b is None:  # weights read from L1 like more cores (48 vs 40)
+            l1 = w.memory_config().buffer_type == ttnn.BufferType.L1
+            pc = self._pc64(w.shape[-2], w.shape[-1], 48 if l1 else 40)
         return ttnn.linear(
             x,
             w,
