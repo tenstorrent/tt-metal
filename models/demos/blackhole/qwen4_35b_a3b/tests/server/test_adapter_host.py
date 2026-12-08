@@ -382,7 +382,7 @@ def test_every_warmup_prefill_logs_its_lane_width_and_seconds(caplog, monkeypatc
     assert all(" s (#" in x for x in lines) and lines[-1].endswith("(#3)")
 
 
-def test_a_failing_warmup_prefill_is_named_and_still_raises(caplog, monkeypatch):
+def test_a_failing_warmup_prefill_is_named_and_still_raises(caplog, monkeypatch, expect_error):
     monkeypatch.setattr(ad, "WARMUP_LENS", (128, 256, 384))
     monkeypatch.setattr(ad, "WARMUP_LENS_PAIR", (128,))
     a, _, drv, _ = make(4)
