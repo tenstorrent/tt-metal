@@ -180,6 +180,23 @@ ALWI void sdpa_maybe_reconfig_data_format() {
     }
 #endif
 }
+#ifdef SDPA_LAZY_RESCALE
+
+// Lazy rescale (dense ring): the running output and sum slots are Float32 while the dest and the other intermediates
+// stay bf16, so every pack to a slot and every srcA read of a slot brackets the format. The CB ids are runtime (a
+// slot can be redirected to a bf16 staging CB): old/new skip when the formats match. Out of line for kernel text.
+#ifdef TRISC_PACK
+[[maybe_unused]] static __attribute__((noinline, noclone)) void sdpa_lazy_pack_df(uint32_t old_cb, uint32_t new_cb) {
+    pack_reconfig_data_format(old_cb, new_cb);
+}
+ALWI void sdpa_lazy_srca_df(uint32_t, uint32_t) {}
+#else
+ALWI void sdpa_lazy_pack_df(uint32_t, uint32_t) {}
+[[maybe_unused]] static __attribute__((noinline, noclone)) void sdpa_lazy_srca_df(uint32_t old_cb, uint32_t new_cb) {
+    reconfig_data_format_srca(old_cb, new_cb);
+}
+#endif
+#endif
 
 // Keep this out-of-line even on BH: repeated pack-width configuration sites
 // inflate SDPA streaming code size more than this call costs in measured cases.
@@ -446,18 +463,44 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
         {
             MaybeDeviceZoneScopedN(profiling_enabled, "NORM_MATMUL_RECIP");
             constexpr uint32_t N = 1;
+#ifdef SDPA_LAZY_RESCALE
+            // The sum slot can be Float32, which the matmul cannot read: copy the tile to scratch_cb (bf16) through
+            // srcA first, as the sparse ring kernel does, and reduce that copy.
+            sdpa_lazy_srca_df(scratch_cb, cur_sum_cb);
+            copy_init(cur_sum_cb);
+            CircularBuffer(cur_sum_cb).wait_front(1);
+            CircularBuffer(scratch_cb).reserve_back(1);
+            tile_regs_acquire();
+            copy_tile(cur_sum_cb, 0, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            sdpa_maybe_pack_reconfig_data_format<normalized_out_cb, scratch_cb>();
+            pack_tile(0, scratch_cb);
+            tile_regs_release();
+            CircularBuffer(scratch_cb).push_back(1);
+            CircularBuffer(cur_sum_cb).pop_front(1);
+            sdpa_lazy_srca_df(cur_sum_cb, scratch_cb);
+            matmul_block_init(scratch_cb, col_identity_cb, 0, N, 1, N);
+#else
             matmul_block_init(cur_sum_cb, col_identity_cb, 0, N, 1, N);
+#endif
             sdpa_maybe_reconfig_data_format<normalized_out_cb, col_identity_cb, normalized_out_cb, scratch_cb>();
             // Pack format follows scratch_cb for the reciprocal intermediate. The old/new form folds away
             // when scratch and normalized output formats match, and reconfigures after rows that packed output.
             sdpa_maybe_pack_reconfig_data_format<normalized_out_cb, scratch_cb>();
 
             CircularBuffer(col_identity_cb).wait_front(N);
+#ifdef SDPA_LAZY_RESCALE
+            CircularBuffer(scratch_cb).wait_front(1);
+            tile_regs_acquire();
+            matmul_block(scratch_cb, col_identity_cb, 0, 0, 0, 0, N, 1, N);
+#else
             CircularBuffer(cur_sum_cb).wait_front(1);
 
             CircularBuffer(scratch_cb).reserve_back(1);
             tile_regs_acquire();
             matmul_block(cur_sum_cb, col_identity_cb, 0, 0, 0, 0, N, 1, N);
+#endif
             if constexpr (use_attention_sink) {
                 // DST[1] = exp((sink[s] - max[row_offset+s]) * scale); DST[0] += DST[1].
                 // max - sink with a negated scale is equivalent and avoids expanding the sink
@@ -492,13 +535,20 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
             MATH((recip_tile_first_column_wh_idst0_direct()));
 #endif
             tile_regs_commit();
+#ifdef SDPA_LAZY_RESCALE
+            // The copied sum is consumed; its place takes the reciprocal.
+            CircularBuffer(scratch_cb).pop_front(1);
+            CircularBuffer(scratch_cb).reserve_back(1);
+#endif
 
             tile_regs_wait();
             pack_tile(0, scratch_cb);
             tile_regs_release();
             CircularBuffer(scratch_cb).push_back(1);
 
+#ifndef SDPA_LAZY_RESCALE
             CircularBuffer(cur_sum_cb).pop_front(1);
+#endif
         }
 
         // 3. Normalize: multiply output tiles by bcast_cols(1/sum)
@@ -506,6 +556,9 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
         {
             MaybeDeviceZoneScopedN(profiling_enabled, "NORM_MUL_BCAST");
             constexpr uint32_t batch = (head_dim_t_ < dst_size) ? head_dim_t_ : dst_size;
+#ifdef SDPA_LAZY_RESCALE
+            sdpa_lazy_srca_df(scratch_cb, cur_out_cb);  // the output slot can be Float32 (srcA)
+#endif
             mul_bcast_cols_init(cur_out_cb, scratch_cb);
             // Pack output to normalized_out_cb; old/new skips when it has the same format as scratch.
             sdpa_maybe_pack_reconfig_data_format<scratch_cb, normalized_out_cb>();
@@ -531,6 +584,9 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
 
             CircularBuffer(scratch_cb).pop_front(1);
             CircularBuffer(cur_out_cb).pop_front(head_dim_t_);
+#ifdef SDPA_LAZY_RESCALE
+            sdpa_lazy_srca_df(cur_out_cb, scratch_cb);
+#endif
         }
     }
     // Restore pack format to scratch_cb (im_df = Float16_b) so that subsequent ops

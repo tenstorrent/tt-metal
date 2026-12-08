@@ -400,6 +400,9 @@ void sub_exp_block_bcast_cols(
         } else {
             pack_contiguous_rows(inout_cb, max_row_base, tiles_per_row, cols_in_row, global_col_base, tiles_per_column);
         }
+#ifdef SDPA_LAZY_RESCALE
+        sdpa_lazy_pack_df(inout_cb, reduce_cb);  // the sum slot can be Float32
+#endif
         configure_single_tile_pack(reduce_cb);
         {
             uint32_t dst_index = 0;
@@ -426,6 +429,9 @@ void sub_exp_block_bcast_cols(
     // Restore packer ReLU config after all exp operations complete
     PACK((llk_pack_relu_config(ReluConfig::none())));
     PACK((llk_pack_reconfig_l1_acc(0)));
+#ifdef SDPA_LAZY_RESCALE
+    sdpa_lazy_pack_df(reduce_cb, inout_cb);
+#endif
 }
 
 /**
@@ -1320,6 +1326,9 @@ lazy_redo:
         const uint32_t growth = ckernel::read_tile_value(cb_exp_max_diff, 0, 0);
         // bf16 bits as a signed 16-bit integer: only positive growth above the threshold rejects (NaN rejects too).
         lazy_accept = !(static_cast<int16_t>(growth & 0xFFFFu) > static_cast<int16_t>(kLazyThrBits));
+        if ((growth & 0x7F80u) == 0x7F80u) {
+            lazy_accept = false;  // NaN or infinity of either sign (a sign-set one passes the signed compare)
+        }
         if (!lazy_accept) {
             // Rejected: the exact path uses cur.max. Rows 0..N-2 were exp'd in place against prev.max and their
             // sums are in cur.sum, so Phase 1 is redone (K^T and Q are still in place); with one row group
@@ -1445,6 +1454,9 @@ lazy_redo:
                         // narrower logical width. Keep unpack init on the physical stride; inner_dim below
                         // still limits how many V rows are multiplied.
                         sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, qktv_h, KT_stride);
+#ifdef SDPA_LAZY_RESCALE
+                        sdpa_lazy_pack_df(cb_qkt_im, out_cb);  // the output slot can be Float32
+#endif
                         configure_row_pack_width(out_cb, qktv_subblock_w);
                         if constexpr (qktv_first_group_reads_inplace_row) {
                             // UNPACK half of the rendezvous posted above.
@@ -1469,6 +1481,9 @@ lazy_redo:
                             v_index_offset += qktv_subblock_w;
                         }
                         sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
+#ifdef SDPA_LAZY_RESCALE
+                        sdpa_lazy_pack_df(out_cb, cb_qkt_im);
+#endif
                     }
 
 #ifdef SDPA_LAZY_RESCALE
@@ -1523,6 +1538,9 @@ lazy_redo:
                         MaybeDeviceZoneScopedN(profiling_enabled, "QKT@V MM+Pack");
                         sdpa_maybe_reconfig_data_format<cb_normalized_out, cb_v_in, cb_normalized_out, cb_qkt_im>(
                             out_cb, out_cb);
+#ifdef SDPA_LAZY_RESCALE
+                        sdpa_lazy_pack_df(cb_qkt_im, out_cb);
+#endif
                         inplace_v_matmul_pack_batched<vDHt, dst_size, qktv_h>(
                             cb_qkt_im,
                             cb_v_in,
@@ -1532,6 +1550,9 @@ lazy_redo:
                             KT_stride,
                             /*inner_start=*/kt_sub * actual_sbw);
                         sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
+#ifdef SDPA_LAZY_RESCALE
+                        sdpa_lazy_pack_df(out_cb, cb_qkt_im);
+#endif
                     }
                     if (accumulate_in_l1) {
                         PACK((llk_pack_reconfig_l1_acc(0)));
@@ -1579,6 +1600,11 @@ lazy_redo:
         // prev.out is consumed row-by-row: always read from CB front, then pop after use.
         auto salad_correct_row = [&](uint32_t salad_row, uint32_t w_salad, uint32_t sbh) {
             PACK((llk_pack_reconfig_l1_acc(1)));
+#ifdef SDPA_LAZY_RESCALE
+            // prev.out and prev.sum (read through srcA) and out_cb and cur.sum (packed) can be the Float32 slots.
+            sdpa_lazy_srca_df(cb_qkt_im, prev.out);
+            sdpa_lazy_pack_df(cb_qkt_im, out_cb);
+#endif
             {
                 MaybeDeviceZoneScopedN(profiling_enabled, "S_CORR_FUSED");
                 // ob_q_subblock=0: prev.out and cb_exp_max_diff are popped row-by-row (read from front).
@@ -1596,6 +1622,10 @@ lazy_redo:
                         prev.out, prev.sum, cb_exp_max_diff, out_cb, cur.sum, 0, salad_row, w_salad);
                 }
             }
+#ifdef SDPA_LAZY_RESCALE
+            sdpa_lazy_srca_df(prev.out, cb_qkt_im);
+            sdpa_lazy_pack_df(out_cb, cb_qkt_im);
+#endif
             CircularBuffer(cb_exp_max_diff).pop_front(sbh);
             CircularBuffer(prev.out).pop_front(sbh * vDHt);
             PACK((llk_pack_reconfig_l1_acc(0)));
@@ -1650,6 +1680,9 @@ lazy_redo:
                 // cb_qkt_im row stride, but the unpacker is configured for the physical layout.
                 sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, cur_h, KT_stride);
                 // Configure once before v_subblock loop; skip inside.
+#ifdef SDPA_LAZY_RESCALE
+                sdpa_lazy_pack_df(cb_qkt_im, out_cb);
+#endif
                 configure_row_pack_width(out_cb, qktv_subblock_w);
                 for (uint32_t v_subblock = 0; v_subblock < qktv_v_num_subblocks; ++v_subblock) {
                     // Same in-place-vs-materialized V addressing as the q_subblock-0 drain above.
@@ -1674,6 +1707,9 @@ lazy_redo:
                     v_index_offset += qktv_subblock_w;
                 }
                 sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
+#ifdef SDPA_LAZY_RESCALE
+                sdpa_lazy_pack_df(out_cb, cb_qkt_im);
+#endif
             }
 #ifdef SDPA_LAZY_RESCALE
             if (lazy_accept) {
@@ -1788,24 +1824,18 @@ lazy_redo:
             // Accepted: this chunk's P@V is already accumulated onto prev.out, and its row sums sit in cur.sum.
             // Fold the sums onto prev.sum in place (a full CB: write pointer == read pointer), drop cur.sum and
             // cur.max, then order the in-place writes (prev.out and prev.sum) before any later unpack read.
+            // The packer adds in L1 onto the Float32 prev.sum: only this chunk's sums pass through the dest.
             CircularBuffer(cur.sum).push_back(Sq_chunk_t);
             CircularBuffer(cur.sum).wait_front(Sq_chunk_t);
-            CircularBuffer(prev.sum).wait_front(Sq_chunk_t);
-            add_init(prev.sum, cur.sum);
-            for (uint32_t r0 = 0; r0 < Sq_chunk_t; r0 += dst_size) {
-                const uint32_t nb = (Sq_chunk_t - r0 < dst_size) ? (Sq_chunk_t - r0) : dst_size;
-                tile_regs_acquire();
-                for (uint32_t i = 0; i < nb; ++i) {
-                    add_tiles(prev.sum, cur.sum, r0 + i, r0 + i, i);
-                }
-                tile_regs_commit();
-                tile_regs_wait();
-                configure_single_tile_pack(prev.sum);
-                for (uint32_t i = 0; i < nb; ++i) {
-                    sdpa_pack_tile_ooo(i, prev.sum, r0 + i);
-                }
-                tile_regs_release();
-            }
+            sdpa_lazy_srca_df(cb_qkt_im, cur.sum);
+            sdpa_lazy_pack_df(cb_qkt_im, prev.sum);
+            configure_single_tile_pack(prev.sum);
+            copy_init(cur.sum);
+            PACK((llk_pack_reconfig_l1_acc(1)));
+            l1_acc_tile_run(cur.sum, 0, prev.sum, 0, Sq_chunk_t);
+            PACK((llk_pack_reconfig_l1_acc(0)));
+            sdpa_lazy_pack_df(prev.sum, cb_qkt_im);
+            sdpa_lazy_srca_df(cur.sum, cb_qkt_im);
             CircularBuffer(cur.sum).pop_front(Sq_chunk_t);
             CircularBuffer(cur.max).pop_front(Sq_chunk_t);
             PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
