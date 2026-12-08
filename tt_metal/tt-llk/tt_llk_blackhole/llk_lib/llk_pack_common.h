@@ -188,9 +188,10 @@ TT_ALWAYS_INLINE void _llk_pack_relu_config_(const ckernel::ReluConfig& relu_con
  *
  * @param enable: Non-zero to accumulate packed output into existing L1 data, zero to overwrite.
  */
+template <bool size = false>
 inline void _llk_pack_reconfig_l1_acc_(const std::uint32_t enable)
 {
-    reconfigure_packer_l1_acc(enable);
+    reconfigure_packer_l1_acc<size>(enable);
 }
 
 /**
