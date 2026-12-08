@@ -20,16 +20,29 @@ what went wrong and how we fixed it. Newest entries at the bottom of the log. Wr
 We build **only the VLA policy**. The high-level subtask policy and the 14B world model that draws subgoal
 images are out of scope; their outputs (subtask text, subgoal images) are treated as inputs.
 
-| Block | π0.7 (paper) | Status | Where it comes from |
+| Block | π0.7 (paper) | Status (2026-12-08) | Where it comes from |
 |---|---|---|---|
-| Vision encoder | SigLIP So400m from Gemma3, 448×448, MEM history (≤6 frames, 1 s stride) | to build | Gemma3 vision in tt-metal (`models/demos/multimodal/gemma3/tt/`) + new MEM temporal attention |
-| Projector | Gemma3 multimodal projector (pool → 256 tokens, RMSNorm, linear to 2560) | exists | Gemma3 demo; pool 2×2 at 448 px instead of 4×4 at 896 px |
-| Language model | Gemma3 4B text (34 layers, width 2560, 8 Q / 4 KV heads, 5 local : 1 global) | exists, prefill only | Gemma3 demo / `tt_transformers` |
-| Action expert | 860M, flow matching, adaRMS, 50 action tokens, 5 steps | to build | our π0.5 expert (`tt_pipeline/denoise_block.py`) resized |
-| State tokens | linear projection, 1 token per history frame | to build | new, small |
-| Attention mask | block-causal + subgoal block, action tokens never see FAST | to build | our π0.5 `PI0_UPSTREAM_MASKS` path + subgoal block |
-| Torch reference | full model at paper sizes | exists (third party) | [AcastaPaloma/pi](https://github.com/AcastaPaloma/pi) `pi_model/`, commit `ae1e994` |
-| Weights | none official | — | Gemma3-4B public weights + random expert until PI releases weights |
+| Vision encoder | SigLIP So400m from Gemma3, 448×448, MEM history (≤6 frames, 1 s stride) | **on device**, no MEM history yet | our π0.5 TT SigLIP tower (`pi0_5/tt/ttnn_siglip.py`) with accuracy knobs |
+| Projector | Gemma3 multimodal projector (pool → 256 tokens, RMSNorm, linear to 2560) | **on device** | ours (`tt/ttnn_pi07.py`), 2×2 pool as one matmul |
+| Language model | Gemma3 4B text (34 layers, width 2560, 8 Q / 4 KV heads, 5 local : 1 global) | **on device**, prefill with block mask, tensor parallel on 1×4 | ours (`tt/ttnn_pi07.py`) |
+| Action expert | 860M, flow matching, adaRMS, 50 action tokens, 5 steps | **on device**, sizes assumed, random weights | ours (`tt/ttnn_pi07.py`) |
+| State tokens | linear projection, 1 token per history frame | **on device** (1 frame) | ours |
+| Attention mask | block-causal + subgoal block, action tokens never see FAST | **done** for images / text / state / actions; no subgoal block yet | ours (`reference/torch_pi07.py`) |
+| Torch reference | full model at paper sizes | **ours**, Apache-2.0, matches HF Gemma3 exactly | `reference/torch_pi07.py` |
+| Weights | none official | — | Gemma3-4B public weights + seeded random expert until PI releases weights |
+
+### Where things stand
+
+| | 1 chip (P150) | 1×4 mesh on the Galaxy |
+|---|---|---|
+| Vision, 3 cameras | 44.0 ms | 16.5 ms |
+| Prefix, 832 tokens | 75.6 ms | 49.9 ms |
+| Denoise, 5 steps | 5 × 12.9 ms | 5 × 13.1 ms |
+| **Full forward, traced** | **185.4 ms** | **131.7 ms** |
+| Actions PCC vs reference | 0.9994 | 0.9994 |
+
+Paper: 38 ms minimal / 127 ms worst case on one H100. Open items: MEM history frames, subgoal images, a deeper multi-chip
+pipeline (sockets, as in π0.5), real weights.
 
 ## 2. Sources
 
@@ -383,3 +396,11 @@ Rule used (`_pc64`): the widest in0 block that divides K (max 16 tiles), and the
 | Actions PCC | 0.99941 | 0.99940 |
 
 What's left per step: matmuls 5.3 ms, layernorms 2.8 (205 × 13 µs), create_qkv_heads 1.3, RoPE 0.9, concat_heads 0.65, softmax 0.65, KV concat 0.64. Mostly a floor of ~10–40 µs per op × 27 ops per layer.
+
+Tried on the prefix and dropped (1×4 mesh):
+
+| Try | Prefix | Full forward | Accuracy |
+|---|---|---|---|
+| baseline | 49.9 ms | 131.7 ms | V33 0.703, actions 0.99941 |
+| fused GeGLU (per-chip `[up_c | gate_c]`) | — | 132.0 ms | V33 **0.665**, actions 0.99920: geglu's GELU is approximate |
+| activations in L1 (K/V kept in DRAM) | 54.9 ms | 136.7 ms | — |
