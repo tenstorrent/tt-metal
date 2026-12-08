@@ -1,0 +1,11 @@
+Request: nothing to change on your side; please read this before you next deploy ltx-rt. One new default for HyperFlow Flash arrives with commit https://github.com/tenstorrent/tt-metal/commit/@SHA@ (FastH3 task 1510).
+
+What it is: only Flash, and only its 15 s first + last size at 1344x768 (6 forwards). The dense attention there now deals its rows to the attention cores in chunks of 192 instead of 256. A 15 s first + last clip takes 28.83 s a call on blx04 against 29.09 s before, 0.26 s less (the author's table says 27.77 s).
+
+What changes in the clips: the bytes of that one clip size differ from the old default. Judged on seeds 44, 42 and 43: the picture rows and the background row hold (0.7583 kept against 0.7587), the side-by-side look shows no new artifact. VBench: four rows equal or higher, motion smoothness 0.99519 against 0.99529.
+
+What does not change: every other Flash length and size (10 s Flash is not touched), 15 s text and 15 s first-keyframe Flash, HyperFlow, LightX2V, ErosMax and Mystic. Nothing new needs warming.
+
+Off switch: MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS=0 in the worker's environment. It is read once per process, so set it before the worker starts; changing it needs a restart of the worker.
+
+[Authored by AI]

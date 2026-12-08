@@ -234,3 +234,32 @@ Exact next step
    --detach`, and writes the hand-off that waits on them with the final `done` in `on_pass`
    (`python3 /home/smarton/fasth3/data/t1510/drv-e/handoff1510e.py checks`; mode `spill` writes the wait on the probe).
 3. Failed checks: fix on the code branch (one commit, code only), ponytail again if the head changes, checks again.
+
+## 12-08 15:45 EST (run 5808): rebased onto daba1be9758b, checks waiting in the queue, hand-off written
+
+Woken by the coordinator's update of 15:36 EST (rebase, start the landing detached, wait on its own end).
+
+- Code head: `1c36a9150127561be16dce795e5da11ef14cc20b` on origin/ltx-rt `daba1be9758b` (was 9b31af855a61 on 48f9f6a47a13).
+  `git range-diff 48f9f6a47a13..9b31af855a61 origin/ltx-rt..HEAD` prints `1: 9b31af855a61 = 1: 1c36a9150127`: same patch.
+  Both `ttp/t1510-flash-dense-attention-deal-q-evenly-to-t` and its `-land` twin point at it.
+- daba1be9758b (6 files, +73/-75) does not touch attention_minimax_h3.py; the floor rows now come from
+  `_table_floor_rows()` in pipeline_minimax_h3.py, the same frozenset as before. The Q 192 path is unchanged, so
+  the A/B rows and the device proof stand. No device job ran in this run.
+- CPU tests on the new head: 42 passed in test_flash_minimax_h3.py (python of the t1442-build tree); the new test
+  fails 9 of 9 with origin/ltx-rt's attention file.
+- Smoke of the same patch (blx04 job 206, label flashon15m): PASS. Hash prefixes 76a6c9fdf316e21f / 9d13beba5a0b32c6 /
+  f2454415371f6f58 = the tested head's (job 183). The `SMOKE1510E INCOMPLETE` line in RESULT5.txt came from
+  drv-e/verdict1510e.py looking the clips up without the `flashon15m-` prefix; a corrected PASS line is appended.
+- `ttp push --detach` and `ttp push --land --detach`: both refused (a code task's head needs a passed review of the
+  exact commit). Not worked around. Instead `ttp checks --target origin/ltx-rt --detach` runs (pid 141787, started
+  15:36 EST, run folder state/runs/5808); it waits for a place under blx04's load limit and is not stopped for it.
+- Ponytail lane on 1c36a9150127: pass, 3 notes (state/runs/5808/ponytail.json).
+- Hand-off: `waiting` on `ttp checks --result <run 5808>` with `on_pass` done (writer: tt-project/t1510/handoff1510f.py,
+  copy of /home/smarton/fasth3/data/t1510/drv-f/).
+- After the landing (follow-up `continue:`, wait `landed:#1510`): `bash /home/smarton/fasth3/data/t1510/drv-f/after1510.sh`
+  sends the `landed:` note and the note to sulphur (text in sulphur-note.txt) once each.
+- Gap table: `fasth3-gap-row` not run. It counts seconds on the 10 s 10Eros-Max clip (this commit saves 0 s there) and
+  a call with `load-evening` would write 0.26 s into task 905's row.
+
+Exact next step if this run's checks fail: read state/runs/5808/checks.log, fix on the code branch, rerun the tests by id,
+`ttp checks --target origin/ltx-rt --detach` again. If they pass: nothing; the review lands the commit.
