@@ -190,3 +190,33 @@ ended over an hour ago with no post result, or when task 1463 has ended. A wake 
 ## Not known yet
 
 Everything measured: no clip of this task exists yet.
+
+### Added 23:05 PST 12-07 (real clock; the "23:10" and "23:25" headings above were written at about 22:35 and 22:50)
+
+- Job 995 (chain s41, label flashs41, head ddc859a8060c) ended 23:02 PST, exit 0, all five clips in one job:
+  `/home/smarton/fasth3/data/t1465/out/flashs41/flashS-{wex4s,ex4s}-n243-f4-e-s44*.{json,mp4}`, `-s44-r1`, `-s42`, `-s43`;
+  lossless frames in `out/flashs41/frames/`. Jobs used: 4 of the task cap 8 (729, 746, 995, and s42's).
+- Seconds of the port at 4 forwards on the stream request (first + last picture, 243 frames; each clip's own record):
+  s44 warm call 1: clip 11.84 s (encoder 0.41, picture encode 0.16, denoise 9.85, audio 0.06, decode 1.29, unassigned 0.07)
+  s44 warm call 2 (-r1): clip 11.46 s (encoder 0.02, 0.17, denoise 9.85, 0.06, 1.29, unassigned 0.08)
+  s42: 11.54 s (0.02, 0.16, 9.90, 0.06, 1.30, 0.10); s43: 11.47 s (0.02, 0.16, 9.88, 0.06, 1.29, 0.07)
+  forwards 2.51 2.44 2.44 2.44 (set-up 0.07-0.09 s, steady forward 2.44-2.45 s); warm-up clip 31.84 s; host load 35-39.
+  4 x 2.44 + 0.07 set-up + 0.02 after the last forward = 9.85; + 0.02 + 0.17 + 0.06 + 1.29 = 11.39; clip 11.46: 0.08 s between marks.
+  `fasth3-reconcile` against the 6-forward port on record (task 1445 ROWS.txt l.213-220: 16.39-16.80 s, forward 2.44 s):
+  s43 and s44 reconcile on denoise alone (-4.91 s, -4.86 s; clip -4.92, -4.88); s42 does not by 0.40 s, which is the
+  encoder (0.43 -> 0.02: the prompt's encode is paid by the first clip with that prompt in a process).
+  Author's branch at 4 forwards on record (task 1445, arm A): clip 11.88-12.16 s, forward 2.19 s, decode 1.93, audio 0.41.
+  Gap to 8.0 s: 3.46 s. Fewer than 4 forwards is in none of the author's grids: none rendered.
+- Running now: `post-s41` (afterp1465.sh -> `post1465.sh flashs41`; writes `tt-project/t1465/post-s41.done`), then the detached
+  `postall` (rc `/home/smarton/fasth3/tt-metal/tt-project/state/runs/5488/postall.rc`): afterall1465.sh, one post at a time
+  after each chain: s42 -> post1465.sh flashs42, o61 -> post1465.sh flasho61, m1 -> postm1465.sh flashm1 (the host-mix pair:
+  writes `/home/smarton/fasth3/data/t1465/postm/`: NOISE-P1.txt, NOISE-P2.txt, PAIR-P1.txt, VERDICT-P1.txt, CRISP-P1.txt,
+  crops/P1-*.jpg, crops/P2-*.jpg, clips/P?-DminusH-x8.mp4, ref/more.txt, ref/dcurve.txt, ref/ROWS-ref.txt). Each writes
+  `tt-project/t1465/post-<chain>.done` "<chain rc> <post rc|none>".
+- The wrapper `seq1465b` started chain s42 at 23:02 PST (tracking shot, port at 4 and 6 forwards, seeds 44/42/43).
+- Next step of a wake: `cat tt-project/t1465/post-*.done`; read `/home/smarton/fasth3/data/t1465/post/ROWS.txt` and the sheets;
+  judge RULE.txt lines for flashs41; note `ROWS flash port 4 forwards`. After s42+o61: VBench list through fasth3-score
+  (no route option), bg-stability S against O, note `ROWS flash vbench port O`. After m1: read postm/, note `ROWS hyperflow host mix`.
+- Host-mix P2 against task 1420's reference: its S row on record (more-s44/more.txt): mean 26.04 dB, f8 31.74, f24 27.14,
+  f96 27.64; arm D should read near it. CLOSER/NO CLOSER line is in RULE-add-1465-hostmix.txt. Reference hardware: AMD EPYC
+  9354P (32 cores), seed 44 on yyz2-d30u08, 107 frames, 1344x768, 8 forwards, authors' code 1dd2f342, fp32.
