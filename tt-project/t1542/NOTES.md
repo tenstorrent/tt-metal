@@ -117,3 +117,23 @@ guard/look/status, go), launched with `ttp detach bean1542 --resumable --idle-ok
 render" -- bash tt-project/t1542/bean/go1542.sh`; then the hand-off `waiting` on its markers. After the render:
 `read1542.py` rows, sheet (0, 47, 120, 200, 242), PSNR 47 and 120, framing 64-144, the verdict, the note to sulphur
 (`ttp note --reply ab375718822603d0`), the clip's path in the hand-off, the box folder removed and the ledger closed.
+
+## State (2026-12-08 17:50 EST, after the 7th compaction)
+
+- `ref1542.py` has `--stop-file <path>`: when the file exists the run leaves with exit 75 after the next saved state
+  (a block checkpoint every 5 blocks, or a forward); a relaunch goes on from it. The box's guard writes that file.
+- Cost rows of task 1296's 158-frame fp32 run on blx04 (the base of the estimate): 8 threads, head-chunk 2, cap 220 GB,
+  rss after load 132.2 GB, peak 155.1 GB, 826.5 min for 4 forwards; text stage 755 s, 187 GB peak. For 243 frames:
+  peak about 183 GB, about 250 min a forward at 16 threads, about 17 h in all. The host needs 240 GB available, 200 GB disk.
+- Parts of MiniMax-H3 the render loads: audio_scheduler audio_vae processor scheduler tokenizer vae text_encoder
+  transformer_ref + model_index.json (+ modular_model_index.json copied from the stage). `transformer` is not needed.
+  Hash list: blx04's /home/smarton/models/minimax-h3/SHA256SUMS (lines `<sha>  ./<part>/<file>`).
+  Adapter: lightx2v/Minimax-h3-Turbo, minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors
+  (sha256 e470d3043fb3b8b4f8f77be39e3498071d18f09fd8658150eeb5bc6bb9a32d43), fetched tokenless on the box.
+- Box chain: `tt-project/t1542/bean/` (stage, job, guard, look, status, go), made from `tt-project/t1536/bean/`.
+  Hosts tried in order: yyz2-c28u02 yyz2-c28u08 yyz2-b20u20 yyz2-d30u08 yyz2-c31u02 yyz2-d26u02 (not d35u08: timing cells).
+  Box folder /mnt/raid/smarton/fasth3-t1542, out folder ref-lxr-fl-s44, fetched to /home/smarton/fasth3/data/t1542/ref-lxr-fl-s44.
+  Markers: /home/smarton/fasth3/data/t1542/started/{host,told,ledger,staged,launched,fetched,FAILED,DEADLINE}.
+- Next step: write and launch the chain (`ttp detach bean1542 --resumable --idle-ok "waits on the Beanfield route and the
+  render" -- bash tt-project/t1542/bean/go1542.sh`), then hand off `waiting` on the markers. After `fetched`: the read
+  (read1542.py), the layout check at the real N, the conclusion, the reply to sulphur, the box clean-up.

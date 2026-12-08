@@ -71,6 +71,7 @@ ap.add_argument("--device-prefix", default="",
                 help="path prefix of the device clip's stage files (…st-), for the start and latent compares")
 ap.add_argument("--stop-after-forward", type=int, default=0, help="run: stop when forward K+1 would start")
 ap.add_argument("--ckpt-every", type=int, default=5, help="run: save the hidden state every this many blocks")
+ap.add_argument("--stop-file", default="", help="run: when this file exists, leave with exit 75 after the next saved state (a block checkpoint or a forward); a relaunch goes on from it")
 ap.add_argument("--probe-wall", type=float, default=1080.0, help="probe: seconds after which it writes and exits")
 ap.add_argument("--replay-only", action="store_true",
                 help="every forward is on disk (a run killed in its decode): the transformer is loaded as stored "
@@ -605,6 +606,14 @@ def latent_compare(k, x_in, x_out, how):
 
 
 forward = {"n": 0, "t": 0.0, "last": ""}
+
+
+def leave_if_asked(where):
+    """The box's guard or an owner asked us to leave (--stop-file): the state after `where` is saved, exit 75."""
+    if a.stop_file and os.path.exists(a.stop_file):
+        say(f"the stop file is here: leaving after {where}; a relaunch goes on from the saved state")
+        sys.stdout.flush()
+        os._exit(75)
 xs, vs = {}, {}
 T_CALL = [0.0]
 
@@ -632,6 +641,8 @@ def before_forward(module, args, kwargs):
         row = latent_compare(i, xs[i - 1], xs[i], "x after the loop's own step")
         if row and "word" in row:
             forward["compare"] = f"forward {i} against the device: {row['word']} (PCC {row['pcc']:.4f}, rel L2 {row['rel_l2']:.3f})"
+    if a.stage == "run" and i >= 1:
+        leave_if_asked(f"forward {i}")
     if a.stage == "run" and a.stop_after_forward and i >= a.stop_after_forward:
         raise Stop(f"stopped after forward {i}")
 
@@ -720,6 +731,7 @@ def wrap_block(index, original):
             torch.save({"forward": forward["n"], "key": blk["key"], "index": index,
                         "h": result.detach().float().clone()}, tmp)
             os.replace(tmp, CKPT)
+            leave_if_asked(f"forward {forward['n'] + 1}, block {index + 1}")
         return result
 
     return block_forward
