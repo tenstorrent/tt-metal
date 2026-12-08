@@ -1,0 +1,31 @@
+RULE for task 1509 (written 2026-12-08 about 06:05 PST, before any clip of this task is opened)
+Question: do the Flash port's speed defaults (arm S) lower the background on text requests (tracking shot, 10 s 1344x768,
+243 frames, 6 forwards), or is the miss task 1465 read two renders of one noise drifting into different scenes?
+
+Arms, all at the land head 297e7379abb5, the same start noise per seed:
+  S  = serving's speed defaults: MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0, the rest the tree's default.
+  O  = every speed default off (dense): the key set of task 1465's flasho arm.
+  O2 = a second dense render, the yardstick. Choice (one of the two the spec offers): THE AUTHOR'S PADDED LENGTHS, not task 1488's
+       spread arm. O2 has O's keys and differs only in the bucket ladder: the rung the request lands on in O is dropped, so the request
+       is padded one rung longer (masked rows, arithmetic that should not change the picture). The spread arm of task 1488 needs that
+       task's unlanded table-floor code and is not on the land head.
+Seeds: 45 and 46 with S, O, O2 (the decision seeds). Seed 42 with O2 (and 43, 44 if room): read beside task 1465's S and O of those
+       seeds, as support only (task 1465's seed 44 S ran on an older head: not used for the decision).
+
+Measures: VBench background_consistency (also subject_consistency and imaging_quality, read not decided on); the swim ratio from the
+same step that wrote task 1465's S-against-O swim rows (post1465.sh, the background-stability TOOL): ratio of an arm's swim measure
+to O's, so S/O and O2/O.
+Per seed: dS = bg(S) - bg(O); d2 = bg(O2) - bg(O); rS = swim S/O; r2 = swim O2/O.
+
+Margins (written now): background margin 0.004 (the same as task 1465's mean rule); swim margin 0.10 (the same as task 1465's 1.10 line).
+Decision, on seeds 45 and 46:
+  THE DEFAULTS ARE THE CAUSE when, on BOTH seeds, dS < d2 - 0.004 AND rS > r2 + 0.10 (S is worse than the second dense render
+      against O on both measures, on both seeds).
+  SCENE DIVERGENCE when, on both seeds, dS >= d2 - 0.004 AND rS <= r2 + 0.10 (S is no further from O than O2 is) AND O2 itself reads
+      worse than O on background or swim on at least one seed by more than the same margins (d2 < -0.004 or r2 > 1.10): the miss shows
+      in two dense renders too.
+  NOT DECIDED in every other case (the seeds disagree, one measure misses and the other does not, or O2 shows no spread so the
+      yardstick says nothing). The note then names what would decide it: more seeds (43, 44 at O2 and a third new seed), or a
+      look at the differing frames.
+The side-by-side look (stills at frames 40, 120, 200 and the x8 difference video of every pair) is read BEFORE the table and can only
+turn a verdict into "not decided" (a visible swim the numbers miss), never turn "not decided" into a cause.
