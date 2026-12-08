@@ -17,6 +17,7 @@ from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     MATH_FIDELITY,
+    MATMUL_ROW_MOP,
     NUM_FACES,
     THROTTLE_LEVEL,
     TILE_COUNT,
@@ -41,6 +42,15 @@ NARROWED_BLOCKS = [
 ]
 # (init rt x ct, call rt x ct): ct >= rt at init and not in the call, and the reverse
 FLIP_BLOCKS = [((2, 2), (2, 1)), ((2, 1), (1, 1))]
+# the row MOP's row length and DEST stride follow a narrowed call
+NARROWED_ROW_MOP_BLOCKS = [
+    ((1, 8), (1, 7)),
+    ((1, 8), (1, 5)),
+    ((2, 4), (2, 3)),
+    ((4, 2), (3, 2)),
+    ((8, 1), (5, 1)),
+    ((1, 4), (1, 1)),
+]
 
 
 def _alternate(blocks_list, blocks, fidelity):
@@ -67,7 +77,12 @@ class MATMUL_INIT_BLOCK(TemplateParameter):
 
 
 def _configuration(
-    init_block, block, pack_result, fidelity=MathFidelity.LoFi, reuse_dir=0
+    init_block,
+    block,
+    pack_result,
+    fidelity=MathFidelity.LoFi,
+    reuse_dir=0,
+    row_mop=False,
 ):
     formats = FORMATS
     (init_rt, init_ct), (rt, ct) = init_block, block
@@ -89,6 +104,7 @@ def _configuration(
             MATH_FIDELITY(fidelity),
             THROTTLE_LEVEL(0),
             MATMUL_INIT_BLOCK(init_rt, init_ct, pack_result, reuse_dir),
+            *([MATMUL_ROW_MOP()] if row_mop else []),
         ],
         runtimes=[NUM_FACES(), TILE_COUNT(rt * ct), CRK_TILE_DIMM(ct, rt, KT_DIM)],
         variant_stimuli=StimuliConfig(
@@ -106,9 +122,11 @@ def _configuration(
     return configuration, a, b[:, : ct * 32]
 
 
-def _check_block(blocks, fidelity, reuse_dir=0):
+def _check_block(blocks, fidelity, reuse_dir=0, row_mop=False):
     init_block, block = blocks
-    configuration, a, b = _configuration(init_block, block, True, fidelity, reuse_dir)
+    configuration, a, b = _configuration(
+        init_block, block, True, fidelity, reuse_dir, row_mop
+    )
     rt, ct = block
     result = torch.tensor(configuration.run().result, dtype=torch.bfloat16)
     assert result.numel() == rt * ct * 1024
@@ -136,6 +154,17 @@ def _check_block(blocks, fidelity, reuse_dir=0):
 def test_matmul_narrowed_block(blocks, fidelity):
     """Blocks narrower than the init's in the same reuse direction."""
     _check_block(blocks, fidelity)
+
+
+@skip_for_wormhole
+@skip_for_quasar
+@parametrize_smoke(
+    lambda blocks, fidelity: _alternate(NARROWED_ROW_MOP_BLOCKS, blocks, fidelity),
+    blocks=NARROWED_ROW_MOP_BLOCKS,
+    fidelity=[MathFidelity.LoFi, MathFidelity.HiFi4],
+)
+def test_matmul_narrowed_block_row_mop(blocks, fidelity):
+    _check_block(blocks, fidelity, row_mop=True)
 
 
 @skip_for_wormhole
