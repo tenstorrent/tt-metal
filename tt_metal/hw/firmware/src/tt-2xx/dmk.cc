@@ -130,13 +130,6 @@ std::uint32_t _start() {
 #if !defined(COMPILE_FOR_DISPATCH_ENGINE)
         // Finish every DFB this DM is bound to before it reports done
         dfb_dm_kernel_exit(hartid, &(*GET_MAILBOX_ADDRESS_DEV(subordinate_sync.map))[hartid - 1]);
-#if !defined(NOC_API_V1)
-        // Plain reads/writes reuse whatever trid is left on the cmd buf, and firmware only zeroes it at boot. Reset it,
-        // or the next kernel's plain traffic gets counted on our DFB ids. v1 cmd bufs are shared, DM0 resets those in
-        // dm.cc.
-        noc_async_read_set_trid(0 /*trid*/);
-        noc_async_write_set_trid(0 /*trid*/);
-#endif
 #endif
         if constexpr (NOC_MODE == DM_DEDICATED_NOC) {
             WAYPOINT("NKFW");
