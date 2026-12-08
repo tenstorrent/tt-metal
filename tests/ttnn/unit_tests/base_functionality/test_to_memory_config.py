@@ -2857,27 +2857,15 @@ def test_create_sharded_memory_config_height_sharded_tile_layout_pads_to_tiles(d
     assert_equal(torch_input, ttnn.to_torch(tensor))
 
 
-@pytest.mark.parametrize("strategy", [ttnn.ShardStrategy.HEIGHT, ttnn.ShardStrategy.WIDTH], ids=["height", "width"])
-def test_create_sharded_memory_config_tile_layout_rejects_unaligned_shard_shape(expect_error, strategy):
-    with expect_error(RuntimeError, "Incorrect tensor shape"):
-        ttnn.create_sharded_memory_config_(
-            (1, 1, 32, 33),
-            ttnn.CoreGrid(x=8, y=4),
-            strategy,
-            ttnn.ShardOrientation.ROW_MAJOR,
-            tile_layout=True,
-        )
-
-
-def test_create_sharded_memory_config_tile_layout_accepts_aligned_shard_shape():
+def test_create_sharded_memory_config_tile_layout_accepts_subtile_shard():
     memory_config = ttnn.create_sharded_memory_config_(
-        (1, 1, 32, 1024),
-        ttnn.CoreGrid(x=8, y=4),
-        ttnn.ShardStrategy.WIDTH,
+        (1, 1, 64, 16),
+        ttnn.CoreGrid(x=2, y=1),
+        ttnn.ShardStrategy.HEIGHT,
         ttnn.ShardOrientation.ROW_MAJOR,
         tile_layout=True,
     )
-    assert tuple(memory_config.shard_spec.shape) == (32, 32)
+    assert tuple(memory_config.shard_spec.shape) == (32, 16)
 
 
 def test_create_sharded_memory_config_two_core_grids_span_both_grids():
