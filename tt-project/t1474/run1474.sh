@@ -15,6 +15,7 @@
 #   flashlv*  arm LV: arm LD with the author's mechanism on the traced path (T1474_VSA=0.9)
 #   flashlt*  arm LT: arm D with the author's mechanism (T1474_VSA=0.9) and a rung every 512 rows (T1474_LADDER=fit512),
 #             so each cell pads to the shortest length its VSA tiles fit, as the author's branch does
+#   flashbd*  arm BD: arm D (the ladder as served) with MINIMAX_H3_AGMM_TABLE_FLOOR=1; runs on the scratch commit too
 #   flashlb*  arm LB: arm LF with MINIMAX_H3_AGMM_TABLE_FLOOR=1 (the fused-matmul block table off M_block 2 at 13 and
 #             26 M-tiles a core); runs only on a tree copy that has the switch (scratch commit a918af9bf47e)
 #   flashlf*  arm LF: arm D with a rung every 512 rows (T1474_LADDER=fit512): the dense port at the author's padded
@@ -65,6 +66,7 @@ flashlv*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_VSA=0.9 T1474_LAD
 flashlt*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_VSA=0.9 T1474_LADDER=fit512 ;;
 flashlf*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_LADDER=fit512 ;;
 flashlb*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_LADDER=fit512 MINIMAX_H3_AGMM_TABLE_FLOOR=1 ;;
+flashbd*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_AGMM_TABLE_FLOOR=1 ;;
 flashbv*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_VSA=0.9 ;;
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac
