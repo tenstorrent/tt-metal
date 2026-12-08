@@ -89,7 +89,10 @@ void kernel_main() {
                 last ? gdn_decode::update_run_row(Vs) : gdn_decode::kUpdateGroup,
                 /*sync_s_cur_view=*/t == 0);
         }
-        // The unit's last state stays in its ring CB for a next token. The next unit starts from S again.
+        // The unit's last state stays in its ring CB for a next token. The next unit starts from S again. The pop is
+        // not preceded by a wait, so the unpack thread may count these tiles off before the pack thread has pushed
+        // them. Nothing reads the count in between: the next wait on this CB comes after the next token's constants
+        // pass, which waits for tiles the pack thread pushes after these.
         CircularBuffer(cb::state_next(T - 1).utd).pop_front(Kt * Vs);
     }
 }
