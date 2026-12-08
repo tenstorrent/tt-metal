@@ -8,6 +8,7 @@
 #include "ckernel_defs.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_converter.h"
+#include "sfpi.h"
 
 namespace ckernel::sfpu {
 

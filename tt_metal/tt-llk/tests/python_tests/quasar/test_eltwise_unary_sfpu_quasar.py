@@ -221,6 +221,9 @@ ERFC_SPECIAL_VALUES = (
 # Relative bound on the planted erfc inputs in (1.4, 5]: the exp tail's relative error reaches 0.16
 # at x = 5, which the absolute bound cannot see once erfc(x) < 0.05.
 ERFC_TAIL_RTOL = 0.17
+# The kernel's ERFC_SPLIT and ERFC_CLAMP: the exp tail covers |x| in (1.4, 5].
+ERFC_SPLIT = 1.4
+ERFC_CLAMP = 5.0
 
 ERF_ERFC_SPECIAL_VALUES = {
     MathOperation.Erf: ERF_SPECIAL_VALUES,
@@ -2366,7 +2369,7 @@ def run_eltwise_unary_sfpu_quasar(
         ), f"{mathop.name} special inputs {[values[i] for i in torch.nonzero(bad).flatten().tolist()]}: got {got[bad].tolist()}, want {want[bad].tolist()}"
         if mathop == MathOperation.Erfc:
             x = torch.tensor(values, dtype=torch.float64)
-            tail = (x > 1.4) & (x <= 5.0)
+            tail = (x > ERFC_SPLIT) & (x <= ERFC_CLAMP)
             off = (got - want).abs() > ERFC_TAIL_RTOL * want.abs()
             bad = tail & off
             assert not bool(
