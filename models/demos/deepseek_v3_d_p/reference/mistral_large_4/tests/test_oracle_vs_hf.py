@@ -213,6 +213,14 @@ def test_rope_tables_match_hf_at_model_dimensions():
     assert torch.equal(cos, hf_cos[0, :, :pairs]) and torch.equal(sin, hf_sin[0, :, :pairs])
     assert hf_cos.shape[-1] == 2 * pairs and torch.equal(hf_cos[0, :, pairs:], hf_cos[0, :, :pairs])
 
+    # A float64 activation gets the same float32-rounded tables from HF, cast; so must the oracle.
+    # Near 2^20 a float64 angle would differ from these by up to 0.03 in cos and sin.
+    with torch.no_grad():
+        hf_cos64, hf_sin64 = rotary(torch.zeros(1, dtype=torch.float64), positions[None])
+    cos64, sin64 = rope_cos_sin(rope_frequencies(dims, alpha), positions, torch.float64)
+    assert cos64.dtype == hf_cos64.dtype == torch.float64
+    assert torch.equal(cos64, hf_cos64[0, :, :pairs]) and torch.equal(sin64, hf_sin64[0, :, :pairs])
+
 
 @pytest.mark.parametrize("layer", range(NUM_LAYERS))
 def test_attention_matches_hf(hf_run, layer):

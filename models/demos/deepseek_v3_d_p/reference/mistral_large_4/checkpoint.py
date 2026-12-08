@@ -20,7 +20,6 @@ preparation both read the checkpoint through it.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import struct
@@ -103,9 +102,6 @@ class ML4Checkpoint:
         self.directory = Path(checkpoint_dir)
         index_bytes = (self.directory / INDEX_FILE).read_bytes()
         self._shard_of: dict[str, str] = json.loads(index_bytes)["weight_map"]
-        # Identifies the checkpoint content for caches of derived results: the index pins every
-        # tensor name to its shard, and the shard headers checked on read pin dtype and shape.
-        self.identity = hashlib.sha256(index_bytes).hexdigest()[:16]
         self.dims = ML4Dims.from_checkpoint(self.directory)
         self.dtype = dtype
         self._headers: dict[str, tuple[dict, int]] = {}

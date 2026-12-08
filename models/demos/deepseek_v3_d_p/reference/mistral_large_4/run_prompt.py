@@ -54,7 +54,7 @@ def main() -> None:
     dims = checkpoint.dims
     alpha = checkpoint.lerope_alpha()
     final_norm, lm_head = checkpoint.final_norm(), checkpoint.lm_head()
-    _log(f"STAGE checkpoint {checkpoint.identity} open, {dims.num_layers} layers, LM head read")
+    _log(f"STAGE checkpoint {args.checkpoint} open, {dims.num_layers} layers, LM head read")
 
     states, new_tokens, generated = None, token_ids, []
     with torch.no_grad():

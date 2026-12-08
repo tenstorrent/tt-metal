@@ -106,33 +106,30 @@ def ml4_layer_streamed_forward(
     hidden_states: torch.Tensor,
     *,
     lerope_alpha: torch.Tensor,
-    num_layers: int | None = None,
     states: list[AttentionState] | None = None,
     on_layer: Callable[[int, LayerResult], None] | None = None,
 ) -> tuple[torch.Tensor, list[AttentionState]]:
-    """Run layers ``0 .. num_layers - 1`` over the next tokens of one sequence.
+    """Run every layer over the next tokens of one sequence.
 
     Args:
         layer_weights: returns ``ML4Checkpoint.layer(i)`` for layer ``i``; called once per layer, and
             the result is dropped before the next layer is requested.
         hidden_states: the token embeddings ``[1, tokens, hidden_size]`` of the next tokens.
-        num_layers: how many leading layers to run; all of them by default.
         states: the per-layer states this function returned for the tokens before these; None when
             the tokens start at position 0.
         on_layer: called with each layer's index and result, for callers that keep per-layer outputs.
 
-    Returns the last run layer's output, before the final norm, and the per-layer states that now
+    Returns the last layer's output, before the final norm, and the per-layer states that now
     cover these tokens as well. The states hold every layer's latent KV and indexer keys, about
     2.8 kB per token and layer in float32 at the real dimensions.
     """
-    num_layers = dims.num_layers if num_layers is None else num_layers
-    if states is not None and len(states) != num_layers:
-        raise ValueError(f"states cover {len(states)} layers, expected {num_layers}")
+    if states is not None and len(states) != dims.num_layers:
+        raise ValueError(f"states cover {len(states)} layers, expected {dims.num_layers}")
     # Layer 0 always owns its latent KV, so its length is the number of tokens already run.
     start_pos = 0 if states is None else len(states[0].kv)
     new_states: list[AttentionState] = []
     topk = None
-    for layer in range(num_layers):
+    for layer in range(dims.num_layers):
         source = dims.kv_source_layers[layer]
         result = ml4_decoder_layer(
             dims,

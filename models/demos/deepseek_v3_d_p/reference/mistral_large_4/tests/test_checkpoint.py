@@ -17,11 +17,8 @@ from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import (
     ML4Checkpoint,
     dequantize_fp8_blocks,
 )
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4.tests.real_checkpoint import (
-    REAL_LAYERS,
-    checkpoint_dir,
-    open_checkpoint,
-)
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4.tests.real_checkpoint import REAL_LAYERS, open_checkpoint
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4.tests.reduced import reduced_text_config
 
 
 @pytest.fixture(scope="module")
@@ -43,8 +40,7 @@ def test_dequantize_fp8_blocks_hand_values(expect_error):
 
 def test_reader_reads_a_written_checkpoint(tmp_path, expect_error):
     """Byte-range reads, dequantization, name mapping and embedding rows on a checkpoint written here."""
-    reference_dir = checkpoint_dir()
-    config = json.loads((reference_dir / "config.json").read_text())
+    config = {"text_config": reduced_text_config(8)}
     generator = torch.Generator().manual_seed(0)
     fp8 = (torch.randn(130, 256, generator=generator) * 20).to(torch.float8_e4m3fn)
     scale = torch.tensor([[0.25, 0.5], [1.0, 2.0]])
