@@ -78,6 +78,9 @@ struct CombinePlanInputs {
     std::optional<uint32_t> credit_batch;   // nullopt: the planner's (credit_policy)
     // CombineLanding::FlatCores: the arena the expert backend leaves free on its cores (ExpertBackend::free_l1)
     std::vector<BackendFreeL1> backend_free;
+    // per-writer rings (ExpertHandoff::writer_ring_slots; 0: off): the backend's y writers and each one's slots a
+    // destination
+    uint32_t ring_writers = 0, writer_ring_slots = 0;
 };
 
 // Everything the combine's program needs that depends only on the mesh, the config and the plan inputs: computed once
@@ -132,6 +135,9 @@ struct CombinePlan {
     uint32_t row_cb_offset = 0, meta_cb_offset = 0, accumulator_fp32_offset = 0, output_cb_offset = 0,
              weight_cb_offset = 0, finished_cb_offset = 0, sync_cb_offset = 0;
     uint32_t local_ring_offset = 0;  // the accumulators' local ring
+    // per-writer rings (writer_ring_slots > 0): on every port and accumulator, writer w's ring_slots slots at
+    // writer_rings_offset + w x ring_slots x slot, then a taken counter a writer; past the arena the combine planned in
+    uint32_t ring_writers = 0, writer_ring_slots = 0, writer_rings_offset = 0;
 
     PortCores port_core;  // (chip, dir, link) -> logical core
     PortLuts port_luts;   // the chips' port ids (MoEBlockResources::port_luts: the MoE head numbers them alike)
@@ -152,6 +158,9 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
 // The expert backend's side of the L1 hand-off (from its plan).
 struct ExpertHandoff {
     std::vector<tt::tt_metal::CoreCoord> writers;  // the y writers (logical), in the backend program's order
+    // > 0: each writer hands whole rows to its own ring of this many slots at every destination (in any order); 0: the
+    // shared rings, rows in writer order (expert_handoff.hpp)
+    uint32_t writer_ring_slots = 0;
 
     bool operator==(const ExpertHandoff&) const = default;
 };

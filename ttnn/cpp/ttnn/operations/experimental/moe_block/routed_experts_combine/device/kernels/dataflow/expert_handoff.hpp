@@ -22,6 +22,12 @@
 //  * Zero gate. Each call, before any grant can arrive, every writer zeroes its words and counts in on the combine's
 //    zero gate (the gate's word 2).
 // Limits: at most kMaxDestinations destinations, and at most combine_formats::kMaxWriters writers (a landed array).
+//
+// Per-writer rings (the backend's writer_ring_slots Q > 0): each writer writes whole rows, in any order, into its own
+// ring at each destination: slot (writer index x Q + rows issued there mod Q) from the destination's first slot. A
+// destination grants Q slots a writer at the start, then one a row it takes; the writer writes a row, waits for its
+// writes' acks, then writes its trailer (flags set): a row is taken once its trailer's flags read set. No landed
+// counters, no counts[e]; any number of writers.
 #pragma once
 
 #include <cstdint>

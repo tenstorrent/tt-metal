@@ -124,6 +124,9 @@ CombineL1Plan plan_combine_l1_for_backend(
     in.landing = combine.landing;
     in.credit_batch = combine.credit_batch;
     in.arena_bytes = out.arena_bytes;
+    if ((in.writer_ring_slots = backend->writer_ring_slots()) > 0) {
+        in.ring_writers = static_cast<uint32_t>(backend->y_writers().size());
+    }
     if (!combine.landing || landing_on_flat(*combine.landing)) {  // (the expert backend cores' free L1)
         in.backend_free = backend->free_l1(out.arena_bytes);
     }
@@ -160,6 +163,7 @@ CombineState make_state(
     s.backend = l1.backend->with_combine(res);
     s.free_cores = l1.free_cores;
     s.handoff.writers = s.backend->y_writers();
+    s.handoff.writer_ring_slots = s.backend->writer_ring_slots();
     s.plan = l1.plan;
     // (the program's backend leaves the same L1 free as the one the pool was carved from)
     TT_FATAL(

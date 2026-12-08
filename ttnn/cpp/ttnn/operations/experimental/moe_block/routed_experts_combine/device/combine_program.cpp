@@ -187,8 +187,9 @@ tt::tt_metal::KernelHandle dm_kernel(
 }  // namespace combine_program_detail
 
 std::shared_ptr<const CombinePlan> make_combine_plan(
-    tt::tt_metal::distributed::MeshDevice& mesh_device, MoEBlockResources& resources, const CombinePlanInputs& in) {
+    tt::tt_metal::distributed::MeshDevice& mesh_device, MoEBlockResources& resources, const CombinePlanInputs& given) {
     using namespace combine_program_detail;
+    CombinePlanInputs in = given;  // (per-writer rings: planned in the arena less the rings)
     const auto& cfg = resources.config();
     const auto& mesh = resources.mesh_plan();
     auto plan = std::make_shared<CombinePlan>();
@@ -209,6 +210,26 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     const uint32_t N = mesh.topo.num_chips();
     TT_FATAL(N <= kMaxChips, "routed_experts_combine: {} chips > {}", N, kMaxChips);
     plan->row_slot = row_slot(in.row_elements);
+    if (in.writer_ring_slots > 0) {  // (the rings and a taken counter a writer, at the arena's end)
+        const uint64_t ring_bytes = align64(
+            static_cast<uint64_t>(in.ring_writers) * in.writer_ring_slots * plan->row_slot.slot_bytes +
+            4ull * in.ring_writers);
+        TT_FATAL(
+            in.ring_writers > 0 && ring_bytes < in.arena_bytes,
+            "routed_experts_combine: {} writers' rings of {} slots ({} KB) do not fit the arena ({} KB)",
+            in.ring_writers,
+            in.writer_ring_slots,
+            ring_bytes >> 10,
+            in.arena_bytes >> 10);
+        in.arena_bytes = (in.arena_bytes - static_cast<uint32_t>(ring_bytes)) & ~63u;
+        TT_FATAL(
+            in.mode.value_or(CombineMode::PortsApart) == CombineMode::PortsApart,
+            "routed_experts_combine: per-writer rings with the accumulators on the ports are not supported");
+        in.mode = CombineMode::PortsApart;  // (v1: one ring region a core)
+        plan->ring_writers = in.ring_writers;
+        plan->writer_ring_slots = in.writer_ring_slots;
+        plan->writer_rings_offset = in.arena_bytes;
+    }
     // (the L1 hand-off's y writers write a row's columns at slot + column offset and its trailer at slot + row bytes)
     // Split rows: a row goes as row_pieces fabric packets on its one route, equal 64 B-multiple pieces, the trailer
     // with the last (in order on the route, so the trailer lands last): 1 when a row + 32 B fit the payload, else the
@@ -508,7 +529,10 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     // the placement (sparse_combine_rf_prepare.build): ports apart - the injection ring at the state block's end, the
     // accumulator table after it, then CB_TAB; accumulators - CB_TAB and their CBs after the landing pool, then the
     // local ring (accumulators on the ports: then the injection ring)
-    plan->arena_bytes = in.arena_bytes;
+    plan->arena_bytes = given.arena_bytes;  // (the writers' words stay past the whole arena)
+    TT_FATAL(
+        !plan->writer_ring_slots || !plan->accumulators_on_ports,
+        "routed_experts_combine: per-writer rings with the accumulators on the ports are not supported");
     plan->accumulator_table_bytes = plan->per_chip_accumulator_table ? align64(2 * N * A) : 0;
     const uint32_t port_area = plan->state.rings_offset + injection_ring_slots * slot_bytes;
     plan->accumulator_table_offset = align64(port_area);
@@ -585,8 +609,16 @@ CombineHandles add_combine_program(
     const auto& pc = plan.row_slot;
     const uint32_t SLOT = pc.slot_bytes, ISLOT = pc.slot_bytes, NT = pc.row_tiles;
     const uint32_t words_off = plan.arena_bytes;  // (the y writers' words, past the combine's bytes)
+    const uint32_t RQ = plan.writer_ring_slots;   // (per-writer rings: their slots a writer, 0: off)
     TT_FATAL(
-        experts.writers.size() <= combine_formats::kMaxWriters,
+        experts.writer_ring_slots == RQ && (!RQ || experts.writers.size() == plan.ring_writers),
+        "routed_experts_combine: the y writers' rings ({} x {} slots) differ from the plan's ({} x {})",
+        experts.writers.size(),
+        experts.writer_ring_slots,
+        plan.ring_writers,
+        RQ);
+    TT_FATAL(
+        RQ || experts.writers.size() <= combine_formats::kMaxWriters,
         "routed_experts_combine: {} y writers > {}",
         experts.writers.size(),
         combine_formats::kMaxWriters);
@@ -761,7 +793,11 @@ CombineHandles add_combine_program(
             {names::kPortTableCb, dual ? kCbTabP : kCbTab},
             {names::kMiscWordsOffset, st.misc_words_offset},
             {names::kYWriterWordsOffset, words_off},
-            {names::kBarrierCallSlot, r_slot}};
+            {names::kBarrierCallSlot, r_slot},
+            {names::kRowBytes, pc.row_bytes},
+            {names::kLandingSlotBytes, SLOT},
+            {names::kWriterRingSlots, RQ},
+            {names::kWriterRingsOffset, plan.writer_rings_offset}};
         append_accessor(ct, named, names::kPortReaderPlanAccessorFirstArg, *bufs[CombineBuf::Plan], 0);
         const auto k = kern(R_PR, "dataflow/combine_port_reader.cpp", pset, std::move(ct), r_riscv0, std::move(named));
         for (uint32_t pid = 0; pid < n_pid; ++pid) {
@@ -959,7 +995,9 @@ CombineHandles add_combine_program(
             {names::kLocalRingHandoffBaseWord, combine_formats::acc_handoff_base_word(plan.accumulators_on_ports)},
             {names::kLocalRingOffset, plan.local_ring_offset},
             {names::kYWriterWordsOffset, words_off},
-            {names::kBarrierCallSlot, r_slot}};
+            {names::kBarrierCallSlot, r_slot},
+            {names::kWriterRingSlots, RQ},
+            {names::kWriterRingsOffset, plan.writer_rings_offset}};
         append_accessor(
             rd_ct,
             rd_named,
@@ -1165,16 +1203,16 @@ CombineHandles add_combine_program(
         const auto v = virt(p.core);
         lit(v.x);
         lit(v.y);
-        at(CombineBuf::Arena, plan.injection_ring_offset);
-        lit(plan.injection_ring_slots);
+        at(CombineBuf::Arena, RQ ? plan.writer_rings_offset : plan.injection_ring_offset);
+        lit(RQ ? RQ : plan.injection_ring_slots);
         at(CombineBuf::Arena, st.misc_words_offset + 4 * combine_formats::kMiscPortLanded);
     }
     for (const auto& c : accs) {
         const auto v = virt(c);
         lit(v.x);
         lit(v.y);
-        at(CombineBuf::Arena, plan.local_ring_offset);
-        lit(plan.local_ring_slots);
+        at(CombineBuf::Arena, RQ ? plan.writer_rings_offset : plan.local_ring_offset);
+        lit(RQ ? RQ : plan.local_ring_slots);
         at(CombineBuf::Arena, st.misc_words_offset + 4 * combine_formats::acc_landed_word(plan.accumulators_on_ports));
     }
     return h;

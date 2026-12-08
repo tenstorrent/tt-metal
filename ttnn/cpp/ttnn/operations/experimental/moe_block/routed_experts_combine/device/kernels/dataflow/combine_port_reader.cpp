@@ -39,6 +39,13 @@ constexpr uint32_t BAR_SLOT = get_named_compile_time_arg_val(combine_names::kBar
 constexpr auto plan_args =
     TensorAccessorArgs<get_named_compile_time_arg_val(combine_names::kPortReaderPlanAccessorFirstArg)>();
 constexpr uint32_t GRANT_B = 8;  // grants go out in batches of this many slots (or the rest)
+// Per-writer rings (RQ > 0, combine_program.hpp CombinePlan::writer_ring_slots): each writer lands whole rows (row +
+// trailer, flags set last) in its own RQ slots here; a row is copied into cb_inj in landing order and its slot granted
+// back to its writer.
+constexpr uint32_t RQ = get_named_compile_time_arg_val(combine_names::kWriterRingSlots);
+constexpr uint32_t RINGS_OFF = get_named_compile_time_arg_val(combine_names::kWriterRingsOffset);
+constexpr uint32_t ROW_BYTES = get_named_compile_time_arg_val(combine_names::kRowBytes);
+constexpr uint32_t SLOT = get_named_compile_time_arg_val(combine_names::kLandingSlotBytes);
 
 #ifdef COMBINE_ROLE_FUNCTION_NAME  // (one role of a two-role kernel: combine_port_or_accumulator_reader / _writer.cpp)
 void COMBINE_ROLE_FUNCTION_NAME() {
@@ -64,6 +71,45 @@ void kernel_main() {
         noc_async_read(TensorAccessor(plan_args, plan, moe_block_plan_words::kPlanBytes).get_noc_addr(0), sc, 64);
         noc_async_read_barrier();
         n = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sc)[did];
+    }
+    if constexpr (RQ != 0) {
+        namespace fmt = combine_formats;
+        const uint32_t wa = a;  // (the writers' x, y)
+        const uint32_t rings = area + RINGS_OFF;
+        volatile tt_l1_ptr uint32_t* taken = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rings + W * RQ * SLOT);
+        rec::zero_l1(rings, W * RQ * SLOT + 4 * W);  // (no writer writes here before its first grant below)
+        noc_async_write_barrier();
+        rec::wait_released(bar, call);  // (the writers' words zeroed: grants may go out)
+        auto grant = [&](uint32_t w, uint32_t g) {
+            noc_semaphore_inc(
+                get_noc_addr(moe_block_args::arg(wa + 2 * w), moe_block_args::arg(wa + 2 * w + 1), words + 4 * did), g);
+        };
+        for (uint32_t w = 0; w < W; ++w) {
+            grant(w, RQ);
+        }
+        uint32_t pushed = 0, w = 0;
+        while (pushed < n) {
+            invalidate_l1_cache();
+            for (uint32_t i = 0; i < W && pushed < n; ++i, w = w + 1 == W ? 0 : w + 1) {
+                const uint32_t slot = rings + (w * RQ + taken[w] % RQ) * SLOT;
+                volatile tt_l1_ptr uint32_t* tr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot + ROW_BYTES);
+                if (tr[fmt::kTrailerFlagLow] == 0 || tr[fmt::kTrailerFlagHigh] == 0) {
+                    continue;
+                }
+                cb_reserve_back(cb_inj, 1);
+                noc_async_read(get_noc_addr(slot), get_write_ptr(cb_inj), ROW_BYTES + fmt::kTrailerBytes);
+                noc_async_read_barrier();
+                tr[fmt::kTrailerFlagLow] = 0;
+                tr[fmt::kTrailerFlagHigh] = 0;
+                asm volatile("fence" ::: "memory");  // (the flags cleared before the grant lets the writer refill)
+                taken[w] = taken[w] + 1;
+                grant(w, 1);
+                cb_push_back(cb_inj, 1);
+                ++pushed;
+            }
+        }
+        noc_async_atomic_barrier();
+        return;
     }
     uint32_t wx[32], wy[32];
     for (uint32_t w = 0; w < W; ++w) {

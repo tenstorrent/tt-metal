@@ -67,6 +67,10 @@ constexpr uint32_t ALBASE = get_named_compile_time_arg_val(combine_names::kLocal
 constexpr uint32_t LOC_OFF = get_named_compile_time_arg_val(combine_names::kLocalRingOffset);
 constexpr uint32_t WORDS_OFF = get_named_compile_time_arg_val(combine_names::kYWriterWordsOffset);
 constexpr uint32_t BAR_SLOT = get_named_compile_time_arg_val(combine_names::kBarrierCallSlot);
+// Per-writer rings (RQ > 0, combine_program.hpp CombinePlan::writer_ring_slots): the local rows land in each writer's
+// own RQ slots, taken in landing order (with the snap the int32 sums do not depend on it)
+constexpr uint32_t RQ = get_named_compile_time_arg_val(combine_names::kWriterRingSlots);
+constexpr uint32_t WRINGS = get_named_compile_time_arg_val(combine_names::kWriterRingsOffset);
 // (the device plan)
 constexpr auto plan_args =
     TensorAccessorArgs<get_named_compile_time_arg_val(combine_names::kAccumulatorReaderPlanAccessorFirstArg)>();
@@ -382,10 +386,42 @@ void kernel_main() {
         }
         lgranted = g;
     };
-    if (n_local) {
+    const uint32_t wrings = area + WRINGS;
+    volatile tt_l1_ptr uint32_t* wtaken = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wrings + WL * RQ * SLOT);
+    uint32_t wnext = 0;  // (the writer ring polled first)
+    auto wgrant = [&](uint32_t w, uint32_t g) {
+        noc_semaphore_inc(
+            get_noc_addr(moe_block_args::arg(wa + 2 * w), moe_block_args::arg(wa + 1 + 2 * w), lwords + 4 * ldid), g);
+    };
+    if constexpr (RQ != 0) {  // (the rings and taken counters zeroed before the first grant: no row lands before)
+        rec::zero_l1(wrings, WL * (RQ * SLOT + 4));
+        noc_async_write_barrier();
+        for (uint32_t w = 0; w < WL; ++w) {
+            wgrant(w, RQ);
+        }
+    } else if (n_local) {
         lgrant_to(n_local < QL ? n_local : QL);
     }
     auto take_local = [&]() -> bool {  // the next local row (L1 hand-off ring), if every writer landed it
+        if constexpr (RQ != 0) {       // (per-writer rings: any writer's oldest landed row)
+            for (uint32_t i = 0; i < WL; ++i) {
+                const uint32_t w = wnext;
+                wnext = w + 1 == WL ? 0 : w + 1;
+                const uint32_t sl = wrings + (w * RQ + wtaken[w] % RQ) * SLOT;
+                volatile tt_l1_ptr uint32_t* tr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sl + LASTPB);
+                if (row_landed(tr)) {
+                    push_row(sl);
+                    mark_slot_empty(tr);
+                    asm volatile("fence" ::: "memory");  // (the flags cleared before the grant lets the writer refill)
+                    wtaken[w] = wtaken[w] + 1;
+                    wgrant(w, 1);
+                    ++li;
+                    ++done;
+                    return true;
+                }
+            }
+            return false;
+        }
         uint32_t m = 0xFFFFFFFF;
         for (uint32_t w = 0; w < WL; ++w) {
             const uint32_t v = landed[w] - lbase;

@@ -108,6 +108,9 @@ public:
     virtual std::shared_ptr<const ExpertBackend> with_combine(MoEBlockResources& resources) const = 0;
     // the y writers (logical), in program order
     virtual std::vector<tt::tt_metal::CoreCoord> y_writers() const = 0;
+    // > 0: each y writer hands whole rows to its own ring of this many slots a destination (ExpertHandoff); 0: the
+    // shared rings in writer order
+    virtual uint32_t writer_ring_slots() const { return 0; }
     // The address sources of its args: their count, and their addresses for a call's tensors (0: absent). The
     // combine's own sources follow them.
     virtual uint32_t num_sources() const = 0;

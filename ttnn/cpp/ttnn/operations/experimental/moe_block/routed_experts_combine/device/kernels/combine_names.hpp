@@ -117,6 +117,9 @@ inline constexpr const char* kLocalRingOffset = "local_ring_offset";
 inline constexpr const char* kLocalRingLandedWord = "local_ring_landed_word";
 inline constexpr const char* kLocalRingHandoffBaseWord = "local_ring_handoff_base_word";
 inline constexpr const char* kSnapStepBits = "snap_step_bits";
+// per-writer rings (CombinePlan::writer_ring_slots, 0: off) and their arena offset
+inline constexpr const char* kWriterRingSlots = "writer_ring_slots";
+inline constexpr const char* kWriterRingsOffset = "writer_rings_offset";
 inline constexpr const char* kPortRoleFirstRuntimeArg = "port_role_first_runtime_arg";
 
 // ---- TensorAccessorArgs chains: the absolute compile-time arg index of the first arg ----
