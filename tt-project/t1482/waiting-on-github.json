@@ -1,0 +1,46 @@
+{
+ "status": "waiting",
+ "summary": "Task #1482, cell fast-landing: the landing commit fa1194d1e2ca (colour mode `const` for the ErosMax fast stream cell, key `MINIMAX_H3_REFINE_COLOR`, `off` = as served byte for byte; 3 files, +174 lines, on branch ttp/t1482-land) is proven and ready, but GitHub refuses the push from blx04: `ttp push` at 00:57 PST 12-08 ended with `git@github.com: Permission denied (publickey)`, and a read-only ls-remote was still refused at 01:09 PST. I made no key, login or tunnel. Evidence on that exact head: `ttp checks --target origin/ltx-rt` passed (run 5517); blx04 job 012 read `off` equal to as served on 4 clips and the two-pass clip byte-identical; job 015 read the served 8-step HyperFlow clip byte-identical; the lean lane passed with one comment note (task #1493 holds it). Once the probe passes, push.sh starts the push and after-push.sh posts the landed note and the reply to sulphur's note e60ec25e985b0916, files the receipt of o569 and writes the done hand-off with all ten cells and the chat answer. The other nine cells are finished with rows (NOTES.md); the two-pass fix candidate pr is built by task #1487, its scripts and rows are named in NOTES.md. The work ran under the exceptions for message ids 3815 and 3131/3135 and started nothing outside them.",
+ "waiting_for": "GitHub ssh from blx04 (refused until the user's Mac is back), then the push of fa1194d1e2ca to ltx-rt",
+ "wait_kind": "external",
+ "retry_when": "bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/gh-ssh.sh",
+ "retry_after_s": 900,
+ "wake_tier": "light",
+ "next_step": "bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/push.sh && cp /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/waiting-on-push.json \"$TTP_RUN_DIR/result.json\" (push.sh exit 75, GitHub refused again: cp /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/waiting-on-github.json \"$TTP_RUN_DIR/result.json\"; exit 2 or 5: ask for wake tier standard with retry_after_s 0 and quote its output)",
+ "cells": [
+  "pixel-trim-s44",
+  "pixel-trim-s42",
+  "pixel-trim-s43",
+  "pixel-trim-pan",
+  "pixel-ramp",
+  "refine-arms",
+  "fast-pan-const",
+  "fast-crops",
+  "fast-last-frame"
+ ],
+ "self_check": "On the exact head fa1194d1e2ca: 7 new tests fail on the base 9ef37adb150f, 362 pass on the head; ttp checks pass (run 5517); lean lane pass, one comment note not applied (task #1493); device proofs jobs 012 and 015. The scripts parse (bash -n), killscan is clean, the hand-off writer was dry-run to a temp file (10 cells, a conclusion line), the reply to sulphur is 2,492 characters. No note to sulphur and no landed note is sent yet.",
+ "no_push": "the task branch holds only notes and drivers; the code lands through this task's own ttp push from ttp/t1482-land",
+ "artifacts": [
+  "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/NOTES.md",
+  "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/gh-ssh.sh",
+  "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/push.sh",
+  "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/push-probe.sh",
+  "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/after-push.sh",
+  "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/done_handoff.py",
+  "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/sulphur-reply.txt",
+  "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/ponytail-fa1194d1e2ca.json",
+  "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482-land"
+ ],
+ "metrics": {
+  "landing_head": "fa1194d1e2ca39bfb6d9d1f4c8fa1359a9c4a7cf",
+  "added_lines": 174,
+  "checks_run": 5517,
+  "lean_lane": "pass, 1 note",
+  "device_jobs": "blx04 994, 010, 012, 015",
+  "push_attempts_refused": 1
+ },
+ "context_gaps": [
+  "The text of sulphur's note e60ec25e985b0916 was not readable from this run; the reply holds what the spec lists."
+ ],
+ "followups": []
+}
