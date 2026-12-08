@@ -4,6 +4,8 @@
 
 #include "common_nanobind.hpp"
 
+#include <set>
+
 #include <nanobind/nanobind.h>
 #include <nanobind/operators.h>
 #include <nanobind/stl/array.h>
@@ -185,6 +187,34 @@ void bind_resources(nb::module_& mod) {
                 out["wrap_y"] = t.wrap_y;
                 return out;
             })
+        .def_prop_ro(
+            "first_hops",
+            [](const MoEBlockResources& r) { return r.first_hops().dirs; },
+            "The fabric's first hop from every chip to every other: [src N + dst], a direction index (chip r C + c)")
+        .def_prop_ro(
+            "port_luts",
+            [](const MoEBlockResources& r) {
+                const auto& t = r.topology();
+                const auto& luts = r.port_luts();
+                std::vector<std::pair<std::vector<uint8_t>, uint32_t>> out;
+                for (uint32_t i = 0; i < t.num_chips(); ++i) {
+                    const auto& lut = luts.lut.at(t.coord(i));
+                    out.emplace_back(std::vector<uint8_t>(lut.begin(), lut.end()), luts.num_ports.at(t.coord(i)));
+                }
+                return out;
+            },
+            "Per chip (r C + c): (its port id of each (direction, link) at direction x 2 + link, 255 for none; its "
+            "port count)")
+        .def(
+            "port_cores",
+            [](MoEBlockResources& r) {
+                std::set<std::pair<size_t, size_t>> cores;
+                for (const auto& [key, core] : r.ports()) {
+                    cores.emplace(core.x, core.y);
+                }
+                return std::vector<std::pair<size_t, size_t>>(cores.begin(), cores.end());
+            },
+            "The logical worker cores of every chip's ports (placed on the whole grid)")
         .def(
             "set_chunk_splits",
             &MoEBlockResources::set_chunk_splits,
