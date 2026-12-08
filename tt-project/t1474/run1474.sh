@@ -15,6 +15,8 @@
 #   flashlv*  arm LV: arm LD with the author's mechanism on the traced path (T1474_VSA=0.9)
 #   flashlt*  arm LT: arm D with the author's mechanism (T1474_VSA=0.9) and a rung every 512 rows (T1474_LADDER=fit512),
 #             so each cell pads to the shortest length its VSA tiles fit, as the author's branch does
+#   flashlb*  arm LB: arm LF with MINIMAX_H3_AGMM_TABLE_FLOOR=1 (the fused-matmul block table off M_block 2 at 13 and
+#             26 M-tiles a core); runs only on a tree copy that has the switch (scratch commit a918af9bf47e)
 #   flashlf*  arm LF: arm D with a rung every 512 rows (T1474_LADDER=fit512): the dense port at the author's padded
 #             lengths at every clip length (at 10 s the same three lengths as arm LD)
 #   flashbv*  arm BV: arm D with the author's mechanism on the traced path (T1474_VSA=0.9), the ladder as it is
@@ -42,7 +44,7 @@ unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEP
   H3_VAE_ASSEMBLE_BESIDE_DECODE H3_SOL_COUNT_LOWRES MINIMAX_H3_LOWRES_STEPS MINIMAX_H3_LOWRES_SCALE \
   TT_DIT_HOST_BUFFER_POOL_MB TT_DIT_HOST_BUFFER_SPARES MINIMAX_H3_LORA_PATH MINIMAX_H3_LORA_STRENGTH \
   MINIMAX_H3_VIDEO_SHIFT MINIMAX_H3_AUDIO_SHIFT MINIMAX_H3_AGMM_MODE MINIMAX_H3_FF_UP_MM_FIDELITY \
-  MINIMAX_H3_QKV_MM_FIDELITY MINIMAX_H3_AGMM_PIN_5376_5376 MINIMAX_H3_AGMM_PIN_5376_7168 MINIMAX_H3_AGMM_PIN_7168_1344 \
+  MINIMAX_H3_QKV_MM_FIDELITY MINIMAX_H3_AGMM_TABLE_FLOOR MINIMAX_H3_AGMM_PIN_5376_5376 MINIMAX_H3_AGMM_PIN_5376_7168 MINIMAX_H3_AGMM_PIN_7168_1344 \
   MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS MINIMAX_H3_STEP_CACHE TT_DIT_CACHE_VERIFY TT_DIT_CACHE_RECLAIM_SUPERSEDED \
   H3_VAE_DECODER_MM_FIDELITY MINIMAX_H3_FOLD_NORM_WEIGHT LTX_EXPORT_PRESET LTX_EXPORT_CRF LTX_EXPORT_LOSSLESS \
   MINIMAX_H3_SAMPLER H3_SOL_DENSE_JOB H3_SOL_DENSE_STEPS_JOB MINIMAX_H3_REFINE_STEPS MINIMAX_H3_REFINE_DENOISE \
@@ -62,6 +64,7 @@ flashlp*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=1 T1474_LADDER=${T1474_RU
 flashlv*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_VSA=0.9 T1474_LADDER=${T1474_RUNGS:-73728,75776,77824} ;;
 flashlt*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_VSA=0.9 T1474_LADDER=fit512 ;;
 flashlf*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_LADDER=fit512 ;;
+flashlb*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_LADDER=fit512 MINIMAX_H3_AGMM_TABLE_FLOOR=1 ;;
 flashbv*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_VSA=0.9 ;;
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac
