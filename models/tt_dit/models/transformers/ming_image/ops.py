@@ -10,8 +10,10 @@ device it is expressed as a logical length rather than a dense mask wherever pos
 - main layers: the unified sequence [image ; caption] is the ring-sharded spatial sequence of
   `ttnn.transformer.ring_joint_scaled_dot_product_attention`, padded at the tail to whole tiles per device, and
   `logical_n = image_len + caption_len` masks the padding (`unified_padded_length`).
-- context refiner (caption only, not sequence-parallel): plain SDPA with an additive key-padding bias
-  (`key_padding_bias`), because non-ring SDPA mis-handles a sequence that is not a whole number of tiles.
+- context refiner (caption only, not sequence-parallel): plain SDPA over the tile-padded caption with an additive
+  key-padding bias (`key_padding_bias`).
+- connector (Qwen2, |logit| up to ~7000) and VAE mid-block (65536 keys): `dense_attention_fp32`, whose fp32 scores
+  avoid the SDPA kernels' bf16 score / accumulator stages.
 """
 
 from __future__ import annotations
@@ -46,7 +48,7 @@ def key_padding_bias_torch(valid_len: int, padded_len: int, *, query_len: int | 
 
 
 def dense_attention_fp32(
-    q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, *, scale: float | None = None
+    q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, *, scale: float | None = None, packer_l1_acc: bool = False
 ) -> ttnn.Tensor:
     """Non-causal attention with fp32 scores: matmul -> max shift -> exp -> matmul -> normalize.
 
@@ -63,7 +65,7 @@ def dense_attention_fp32(
     q = ttnn.reshape(q, [b, kv_heads, heads // kv_heads * s, d])
     scale = 1.0 / math.sqrt(d) if scale is None else scale
     ckc = ttnn.WormholeComputeKernelConfig(
-        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=packer_l1_acc
     )
     # bf16 x bf16 products are exact at HiFi4 and accumulate in fp32 dest
     scores = ttnn.matmul(q, k, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=ckc)
