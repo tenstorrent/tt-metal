@@ -134,3 +134,17 @@ scoring exit 75: wait on `tt-project/harness/bin/fasth3-score-bean up`, rerun th
 `read1519.sh table`; run `gaincheck1519.py` and `lumactl1519.sh 42 43 44`; read `X/ROWS.md`; look at
 `X/pairs/pan-s42.mp4`, `pan-s43.mp4`, `pan-s44.mp4`, the `diff-s<seed>.mp4` videos and `X/crops/`; write the
 verdict line here; remove `/home/smarton/fasth3/data/t1519` and close ledger entry 8213; result.json.
+
+## Luma control, seed 44 (11:24 EST 12-08)
+
+`lumactl1519.sh 44` (detached as lumactl1519a, rc 0; rows in `X/control/bgstab-luma.jsonl`): the same stability
+tool on each export's luma plane alone (chroma set to 128, lossless).
+- key off: swim_mean 0.4844, swim_p95 1.8691, static_frac 0.621, cam_px 1.113
+- key on:  swim_mean 0.4782, swim_p95 1.8879, static_frac 0.633, cam_px 1.115
+On luma alone the gap turns round (key on lower swim_mean by 0.0062, higher static_frac by 0.012). The device
+luma of the two clips is byte-identical, so what is left here is the lossy export alone. The +0.0230 of the
+table's rows is therefore of the size the tool moves by with no change in the picture's motion at all.
+Eye, seed 44: frame 8 of the pair (both sides and both frame-difference panels look the same) and frame 120 of
+`X/pairs/diff-s44.mp4` (a faint, flat difference on coloured surfaces only: lamps, skin, the can; no edges, no
+moving structure).
+At 11:21 EST job 161 was running. result.json of run 5680 is a `waiting` hand-off on post1519.rc.
