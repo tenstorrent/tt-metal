@@ -293,6 +293,8 @@ def agmm_kwargs(
 
 
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
+# Largest swept per-core tile count whose blocking is sized for a short walk (M_block 2).
+SHORT_WALK_PER_CORE_M = 2
 
 
 def agmm_block_size(k: int, n: int, m: int) -> tuple[int, int, int] | None:
@@ -305,10 +307,9 @@ def agmm_block_size(k: int, n: int, m: int) -> tuple[int, int, int] | None:
     if not divisors:
         return None
     best = max(divisors)
-    # A per-core count past the swept ones whose only swept divisors are 1 and 2 (13, 26, ...) lands on the
-    # blocking swept for a one- or two-tile walk, M_block 2: at 9728 rows per device (26 a core) a bucketed forward
-    # took 2.40 s against 2.19 s with the dynamic path's long pins (T1474). MINIMAX_H3_AGMM_TABLE_FLOOR=1 gives
-    # such a count the largest swept one's blocking instead; off by default, so no served length changes.
-    if best <= 2 < per_core_m and os.environ.get(TABLE_FLOOR_FLAG) == "1":
+    # A longer walk whose only swept divisors are the short-walk counts (13, 26, ... tiles a core) would take
+    # the short walk's blocking. MINIMAX_H3_AGMM_TABLE_FLOOR=1 gives such a count the largest swept one's
+    # blocking instead; off by default, so no served length changes.
+    if best <= SHORT_WALK_PER_CORE_M < per_core_m and os.environ.get(TABLE_FLOOR_FLAG) == "1":
         best = max(swept)
     return AGMM_BLOCK_SIZES[(k, n, best)]
