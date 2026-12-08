@@ -1,4 +1,4 @@
-# Task 1498: Flash to_out row-parallel, timed arm (state 03:35 PST 2026-12-08)
+# Task 1498: Flash to_out row-parallel, timed arm (finished 04:05 PST 2026-12-08: NOT TAKEN)
 
 Done
 - Rule addenda (before any clip): /home/smarton/fasth3/private/flash/RULE-add-1498.txt (picture lines, first pass,
@@ -24,15 +24,22 @@ Done
 - Note: task 1488's three timed clips of job 038 were seeds 44, 42, 43, not repeats; the rise 2.214 -> 2.231 s a
   forward may be seed or place.
 
-Next (after the chain ends; probe: bash /home/smarton/fasth3/tt-metal/tt-project/t1498/wake1498.sh)
-1. Read RESULT.txt (or rerun: harness/bin/fasth3-cpu bash tt-project/t1498/post1498.sh). If the job failed: its last
-   20 log lines and first error line (log path: tt-device-mcp status -j <id>).
-2. Look at the two PNG sheets (line 9 by eye; say if not read). Lines 8 (no pan in this clip) and VBench are owed
-   unless fasth3-score has a route (never on blx04).
-3. Rows: ttp note headed "ROWS flash to_out arm" (at most 3 parts under 1,100 characters): gain of both pairs
-   (forwards 2 to 6 median x 6), spread, verdict word, whole-clip seconds, stage split, reconcile, uptime, same-picture,
-   first pass, picture lines, background row, gap to 8.0 s and 15.22 s, ab-check against task 791 (30 ms a step)
-   and task 1491's bucket (86 of 118 ms) with fasth3-reconcile bucket.
-4. Delete data/t1498/out/*/frames and post/tmp once the rows are read; ttp obligation receipt o569; result.json with
-   message (posted to the chat), cells rule-addendum, port-cpu, arm-job, rows, no_push, the --no-verify commits named.
-   A default-on landing follow-up only if the verdict is TAKEN. No second job (the coordinator decides).
+Result (blx04 broker job 067, exit 0; /home/smarton/fasth3/data/t1498/RESULT.txt, copy in tt-project/t1498/RESULT-1498.txt)
+- Verdict against RULE-add-1498-2.txt: NOT TAKEN. Forwards 2 to 6 median: base 2.224 s, arm 2.210 s, base 2.225 s.
+  Gain x 6: pair 1 +0.084 s a clip, pair 2 +0.090 s; spread 0.006 s (smaller than the 0.010 s left to the 0.1 s line).
+  Whole clip: base 15.19, arm 15.12, base 15.18 s. Uptime start 28.4 41.7 49.1, end 34.0 39.2 45.6.
+- Key unset = base: 6 of 6 timed base clips byte-identical (frames and audio) to task 1488's floor-on clip.
+- First pass arm vs base: luma PSNR 28.48 dB mean, 21.49 dB at frame 112 (30 dB line missed, reported), latent PCC
+  0.9878, audio cosine 0.567: the same scene on a different motion path.
+- Picture lines, seed 44: 1 miss of 15 rows: pulse 0.0599 vs 0.0237 (one burst at frames 107-115, the rabbit's fast
+  move; elsewhere arm 0.073, base 0.077). Background kept 0.760 vs 0.759 holds. Fur, eyes, luma, flicker, last frame hold.
+- By eye: the still sheets were read (fur-2x, diff-x8, burst-f109-112.png from burst1498.py); the videos were not
+  watched. VBench not run (never on blx04). Audio not listened to.
+- ab-check: task 791's single-op measure 29.8 ms a step; in the whole forward 14-15 ms a forward. fasth3-reconcile
+  bucket passes (15 ms apart, bar 20 ms).
+- Notes sent: "ROWS flash to_out arm" parts 1/3 to 3/3.
+- Deleted from /home/smarton/fasth3/data/t1498 at 04:00 PST: out/*/frames (lossless yuv), tmp, jit (copy of task
+  1488's kernel cache), dit_cache (the arm's weight leaf; rebuild with tt-project/t1498/mkleaf1498.py), the tree copy
+  (rebuild with mktree1498.sh). Kept (516 M): RESULT.txt, post/ (summary, look sheets, raw exports), out/ (mp4, json,
+  rows). Ledger entry #8157 stays open for what is kept, until 2026-12-15 03:13 PST.
+- No second job, no push, no landing follow-up. Branch ttp/t1498-flash-to-out-rp stays local (code 7f747c276d2a).
