@@ -338,7 +338,21 @@ def test_kv_record_tail_across_runtimes_matches_one_runtime(mesh_device, device_
         if packed:
             return runtime.prefill_forward(x, caches, chunks, tails=tails)
         (c,) = chunks
-        return runtime.prefill_chunk(x, caches, c.slot_id, c.actual_start, c.actual_end, tails=tails)
+        if not traced:
+            return runtime.prefill_chunk(x, caches, c.slot_id, c.actual_start, c.actual_end, tails=tails)
+        # The chunk's packed (slot, start, end) record the traced path reads on device; in serving it comes off the
+        # H2D / D2D socket, and prefill_chunk copies it into its persistent buffer.
+        msg = ttnn.from_torch(
+            torch.tensor([c.slot_id, c.actual_start, c.actual_end], dtype=torch.int64).reshape(1, 1, 1, 3),
+            device=mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+        out = runtime.prefill_chunk(x, caches, c.slot_id, c.actual_start, c.actual_end, metadata_msg=msg, tails=tails)
+        ttnn.deallocate(msg)
+        return out
 
     def calls(chunks):
         return [chunks] if packed else [[c] for c in chunks if not c.is_empty]
