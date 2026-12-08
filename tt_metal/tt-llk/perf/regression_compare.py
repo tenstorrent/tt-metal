@@ -66,7 +66,7 @@ _HISTORY = None
 
 
 def _naming_history():
-    """``({old test name: current}, {current test: {old column: current column}})``.
+    """``({old test name: current}, {current test: {old column: current column}}, {current test: {column: default}})``.
 
     Read from the schema catalog, the one place a rename is recorded. Without it
     a renamed test or column would match no baseline point and pass unchecked, so
@@ -80,7 +80,7 @@ def _naming_history():
                 "to match renamed tests and columns against the baseline"
             )
         catalog = runpy.run_path(str(SCHEMA_CATALOG))
-        tests, columns = {}, {}
+        tests, columns, defaults = {}, {}, {}
         for name in ("PERF_TEST_SCHEMAS", "PERF_TEST_SCHEMAS_QSR"):
             for current, entry in catalog[name].items():
                 tests.update(entry.get("test_name_aliases", {}))
@@ -91,7 +91,9 @@ def _naming_history():
                     for old, new in entry.get("aliases", {}).items()
                     if old not in live
                 }
-        _HISTORY = tests, columns
+                if entry.get("column_defaults"):
+                    defaults[current] = dict(entry["column_defaults"])
+        _HISTORY = tests, columns, defaults
     return _HISTORY
 
 
@@ -256,6 +258,28 @@ def _fill_count(frames, module, col):
         frame.loc[rows, col] = frame.loc[rows, col].fillna(1)
 
 
+def _apply_column_defaults(frames):
+    """Give a column the value the code used before it existed, where a row has none.
+
+    A test that gains a sweep axis whose default is the old behaviour (a period of 0)
+    would otherwise key its old points without the column and its new ones with it,
+    so the unchanged points read as missing and new. The catalog records that default
+    in ``column_defaults``; both sides are filled, so the keys agree.
+    """
+    for module, defaults in _naming_history()[2].items():
+        for frame in frames:
+            rows = frame[MODULE_COL] == module
+            if not rows.any():
+                continue
+            for col, default in defaults.items():
+                if col not in frame.columns:
+                    frame[col] = pd.NA
+                frame[col] = frame[col].astype(object)
+                frame.loc[rows, col] = frame.loc[rows, col].where(
+                    frame.loc[rows, col].notna(), default
+                )
+
+
 def _drop_one_sided_constants(cur_frames, base_frames):
     """A column one side added with a single value keeps the other points comparable.
 
@@ -300,6 +324,7 @@ def compare_runs(
     only compare metrics for those run types.
     """
     cur_frames, base_frames = _read_frames(current_csvs), _read_frames(baseline_csvs)
+    _apply_column_defaults(cur_frames + base_frames)
     _drop_one_sided_constants(cur_frames, base_frames)
     cur = _medians(cur_frames)
     base = _medians(base_frames)

@@ -2200,6 +2200,8 @@ PERF_TEST_SCHEMAS = {
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_unpack_transpose": "perf_unpack_transpose"},
+        # A baseline without the column ran the kernel as a period of 0, so the perf gate matches it there.
+        "column_defaults": {"unpack_reinit_period": 0},
     },
     "perf_custom_mm": {
         "version": 4,

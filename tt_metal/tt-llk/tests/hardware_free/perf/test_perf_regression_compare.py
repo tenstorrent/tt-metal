@@ -308,6 +308,42 @@ def test_a_one_sided_loop_factor_of_one_still_matches(tmp_path, side):
     assert not result["new_points"] and not result["missing_points"]
 
 
+def test_a_swept_axis_with_a_catalog_default_matches_the_old_points(tmp_path):
+    # perf_unpack_transpose gained unpack_reinit_period 0/1/2; main ran what is now period 0.
+    module = "perf_unpack_transpose"
+    baseline = [_csv(tmp_path, "b.csv", _INIT, _TILE_LOOP, module=module)]
+    current = [
+        _csv(
+            tmp_path,
+            f"c{period}.csv",
+            _INIT,
+            _TILE_LOOP,
+            module=module,
+            extra={"unpack_reinit_period": period},
+        )
+        for period in (0, 1, 2)
+    ]
+
+    result = compare_runs(current, baseline)
+
+    assert len(result["records"]) == 2
+    assert not result["missing_points"]
+    assert len(result["new_points"]) == 4  # periods 1 and 2, INIT and TILE_LOOP
+
+
+def test_a_swept_axis_without_a_catalog_default_stays_unmatched(tmp_path):
+    baseline = [_csv(tmp_path, "b.csv", _INIT, _TILE_LOOP)]
+    current = [
+        _csv(tmp_path, f"c{v}.csv", _INIT, _TILE_LOOP, extra={"new_knob": v})
+        for v in (0, 1, 2)
+    ]
+
+    result = compare_runs(current, baseline)
+
+    assert not result["records"]
+    assert len(result["missing_points"]) == 2
+
+
 def test_a_column_another_module_has_is_still_one_sided_here(tmp_path):
     baseline = [
         _csv(tmp_path, "b.csv", _INIT, _TILE_LOOP, module="perf_x"),
