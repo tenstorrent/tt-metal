@@ -528,7 +528,9 @@ class SpecDecoder(SpecVerifier):
 
     def _hidden(self, taps, x, xs):
         if taps and isinstance(taps[0], _TapHidden):
-            assert len(taps) == len(TAP_LAYERS) and all(isinstance(m, _TapHidden) and m.hidden is taps[0].hidden for m in taps)
+            assert len(taps) == len(TAP_LAYERS) and all(
+                isinstance(m, _TapHidden) and m.hidden is taps[0].hidden for m in taps
+            )
             return taps[0].hidden
         if taps and _tapcat_on() and all(int(m.shape[1]) == 1 and int(m.shape[2]) == 1 for m in taps):
             # raw [T,1,1,D] taps of the unchunked verify loops (the chunked loop's taps are [1,1,T,D])
@@ -691,7 +693,9 @@ class SpecDecoder(SpecVerifier):
         if self.stop_after == "accept":
             return t_next
         # ---- commit compressor state, write main_kv of the n rows, draft ----
-        u32 = lambda t: ttnn.typecast(ttnn.to_layout(t, rm), ttnn.uint32)  # noqa: E731  [U,1] fp32 tile -> uint32 row-major
+        u32 = lambda t: ttnn.typecast(
+            ttnn.to_layout(t, rm), ttnn.uint32
+        )  # noqa: E731  [U,1] fp32 tile -> uint32 row-major
         return self._commit_draft(
             a,
             hidden,
@@ -700,7 +704,9 @@ class SpecDecoder(SpecVerifier):
             x,
             xs,
             phase,
-            idx3=lambda: ttnn.repeat(ttnn.reshape(u32(mcount), [U, 1, 1]), [1, 1, 1024]),  # block index m[u] on every lane
+            idx3=lambda: ttnn.repeat(
+                ttnn.reshape(u32(mcount), [U, 1, 1]), [1, 1, 1024]
+            ),  # block index m[u] on every lane
             m_u32=lambda: u32(mcount),
             t_u32=lambda: u32(t_next),
             f_i32=lambda: ttnn.reshape(ttnn.typecast(ttnn.to_layout(f_next, rm), ttnn.int32), [U, 1]),

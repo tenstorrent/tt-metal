@@ -271,7 +271,9 @@ class DSV41DeviceHead:
         if os.environ.get("DSV41_HEAD_COLLFUSE", "0") == "1":
             from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
 
-            if _DF.head_collfuse_ok(pre, streams):  # the collapse matmul and everything up to x * x below as one program
+            if _DF.head_collfuse_ok(
+                pre, streams
+            ):  # the collapse matmul and everything up to x * x below as one program
                 fused = _DF.head_collapse_fused(pre, streams)
         if fused is None:
             y = ttnn.matmul(
@@ -300,7 +302,10 @@ class DSV41DeviceHead:
                     self._norm_rows = ttnn.repeat(self.norm_w, [1, 1, 32, 1])
                 # the add / rsqrt / multiply / multiply / typecast below as one program
                 return ttnn.matmul(
-                    _DF.head_norm_apply(x, ms, self._norm_rows, self.eps), self.head_w, compute_kernel_config=self.ckc, dtype=ttnn.float32
+                    _DF.head_norm_apply(x, ms, self._norm_rows, self.eps),
+                    self.head_w,
+                    compute_kernel_config=self.ckc,
+                    dtype=ttnn.float32,
                 )
         x = ttnn.typecast(
             ttnn.multiply(ttnn.multiply(x, ttnn.rsqrt(ttnn.add(ms, self.eps))), self.norm_w), ttnn.bfloat16
@@ -325,7 +330,9 @@ class DSV41DeviceHead:
         if os.environ.get("DSV41_HEAD_ARGPACK", "0") == "1":
             from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
 
-            if _DF.head_argpack_ok(logits):  # the same tokens in 3 programs: local pair tile from the TILE logits, all-gather, pair reduction
+            if _DF.head_argpack_ok(
+                logits
+            ):  # the same tokens in 3 programs: local pair tile from the TILE logits, all-gather, pair reduction
                 kw = {"lean_ag": True} if getattr(mesh_config, "_dsv41_lean", False) else {}
                 return _DF.pair_tok(mesh_config.allgather(_DF.argtile(logits), ccl, axis=1, dim=3, **kw), self.shard)
         if os.environ.get("DSV41_SAMPLE_V2", "1") == "1":

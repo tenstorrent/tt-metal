@@ -195,7 +195,9 @@ class DraftGate:
             memory_config=mc,
         )
         if _DF.flag("DSV41_DRAFT_ROUTER_PRE") and _DF.router_pre_ok(logits, self._zero, self._bias):
-            score, rank = _DF.router_pre(logits, self._zero, self._bias, beta=1.0, threshold=20.0)  # the two adds below as one program
+            score, rank = _DF.router_pre(
+                logits, self._zero, self._bias, beta=1.0, threshold=20.0
+            )  # the two adds below as one program
             ttnn.deallocate(logits)
         else:
             score = ttnn.add(logits, self._zero, input_tensor_a_activations=acts, memory_config=mc)
@@ -566,7 +568,8 @@ class DraftAttention(_PagedMixin, DSV41Attention):
 
     def _qkv_post(self, x, st):
         """DSV41_DRAFT_QKPOST=1: ``_qkv`` with the slice + q / kv rms_norm as ``qk_norm`` and concat + create_heads + RoPE as ``qk_heads``
-        (both bit-equal to the op chains they replace) -> (q_rot [1,T,9,512] DRAM, the same rows L1 height-sharded for the cache writes)."""
+        (both bit-equal to the op chains they replace) -> (q_rot [1,T,9,512] DRAM, the same rows L1 height-sharded for the cache writes).
+        """
         from models.demos.blackhole.deepseek_v41_flash.tt.attn_pre import qk_heads
         from models.demos.blackhole.deepseek_v41_flash.tt.qk_norm import qk_norm
 
@@ -587,7 +590,9 @@ class DraftAttention(_PagedMixin, DSV41Attention):
         c = _DF.post_concat_tiles(o, st["Ch"], st["nSh"], T, NH)
         ttnn.deallocate(o)
         part = self._lin(self._lin(c, self.wo_a, "OA"), self.wo_b, "OB")
-        if getattr(self, "_ft_defer", False):  # the layer fuses the all-reduce with the mHC post (DSV41_FUSE_TAIL_DRAFT_T=1)
+        if getattr(
+            self, "_ft_defer", False
+        ):  # the layer fuses the all-reduce with the mHC post (DSV41_FUSE_TAIL_DRAFT_T=1)
             self._ft_defer = False
             from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as _FT
 
@@ -604,7 +609,9 @@ class DraftAttention(_PagedMixin, DSV41Attention):
             q, kv, k = self._qkv(x, st)
         if _DF.flag("DSV41_DRAFT_KVW"):
             U = self.U
-            _DF.kv_rows_write(self.cache, q, self.blk_idx, self.pt, [[i * U + u for i in range(BLOCK)] for u in range(U)])
+            _DF.kv_rows_write(
+                self.cache, q, self.blk_idx, self.pt, [[i * U + u for i in range(BLOCK)] for u in range(U)]
+            )
         else:
             for idx in self.blk_idx:
                 ttnn.experimental.paged_update_cache(self.cache, kv, update_idxs_tensor=idx, page_table=self.pt)
@@ -752,7 +759,10 @@ class DraftState:
         idx_v = ttnn.typecast(ttnn.reshape(pos_v, [Tv, 1]), ttnn.uint32)
         idx_d = ttnn.typecast(ttnn.reshape(q, [Td, 1]), ttnn.uint32)
         if _DF.flag("DSV41_DRAFT_ROPEROWS") and not self.rope.sharded:
-            st = [dict(zip(("Ch", "Sh", "nSh"), o)) for o in _DF.rope_rows(self.rope.t["C"], self.rope.t["S"], [idx_v, idx_d])]
+            st = [
+                dict(zip(("Ch", "Sh", "nSh"), o))
+                for o in _DF.rope_rows(self.rope.t["C"], self.rope.t["S"], [idx_v, idx_d])
+            ]
             return self._finish_verify(st[0], idx_v), self._finish_draft(st[1], f_rows)
         (cv, sv), (cd, sd) = self.rope.lookup([idx_v, idx_d])
         st = []
@@ -1113,7 +1123,9 @@ class DSparkDrafter:
                 kv = kvs[s]
             else:
                 kv = ttnn.rms_norm(
-                    ttnn.slice(kvc, [0, 0, 0, s * HEAD_DIM], [1, 1, T, (s + 1) * HEAD_DIM]), weight=a.kv_norm, epsilon=1e-20
+                    ttnn.slice(kvc, [0, 0, 0, s * HEAD_DIM], [1, 1, T, (s + 1) * HEAD_DIM]),
+                    weight=a.kv_norm,
+                    epsilon=1e-20,
                 )
             if _DF.wm_rows_fused(T):
                 # row 0 of qk_heads' tile row t = the rope_inplace rotation of kv row t (the q rows are zeros, not read by the cache writes)
@@ -1134,7 +1146,9 @@ class DSparkDrafter:
                 )  # fused: the partial-RoPE program of the decode attention in place of multiply + 512x512 matmul + addcmul (~55 us per stage)
             if _DF.flag("DSV41_DRAFT_KVW"):
                 U, n = a.U, a.n
-                _DF.kv_rows_write(a.cache, rows, st_v["ring_j"], a.pt_v, [[u * n + j for j in range(n)] for u in range(U)])
+                _DF.kv_rows_write(
+                    a.cache, rows, st_v["ring_j"], a.pt_v, [[u * n + j for j in range(n)] for u in range(U)]
+                )
             else:
                 a.write_main_rows(ttnn.to_memory_config(rows, self.ucfg_v), st_v["ring_j"])
             _l1v(self.md, f"write_main stage {s} done")
@@ -1284,7 +1298,9 @@ class DSparkDrafter:
                     and _DF.madd_ok(lrm, bias, U)
                 )
                 lg = None
-                if not madd:  # (with DSV41_DRAFT_MADD the biased logits exist only inside the fused program; nothing reads them)
+                if (
+                    not madd
+                ):  # (with DSV41_DRAFT_MADD the biased logits exist only inside the fused program; nothing reads them)
                     lg = ttnn.add(
                         ttnn.slice(lrm, [0, 0, i * U, 0], [1, 1, (i + 1) * U, V8]),
                         ttnn.to_layout(bias, ttnn.ROW_MAJOR_LAYOUT),
@@ -1303,7 +1319,9 @@ class DSparkDrafter:
                     else:
                         pair = self.head.sample_pair_rm(lg, self.mesh_config, self.ccl, tile_pairs=tp)
                     if sel_tile and i + 1 < BLOCK:
-                        tok, me_next, me_next_t = pair_select(pair, self.head.shard, self.embed_m, tile_pairs=tp, tile_out=True)
+                        tok, me_next, me_next_t = pair_select(
+                            pair, self.head.shard, self.embed_m, tile_pairs=tp, tile_out=True
+                        )
                     else:
                         tok, me_next = pair_select(pair, self.head.shard, self.embed_m, tile_pairs=tp)
                 else:

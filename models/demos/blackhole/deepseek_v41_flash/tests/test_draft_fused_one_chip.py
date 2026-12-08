@@ -68,7 +68,10 @@ from ttnn import _ttnn
 
 K = int(os.environ.get("DRAFT_K", "32"))
 REPS = int(os.environ.get("DRAFT_REPS", "20"))
-ONLY = os.environ.get("DRAFT_ONLY", "post,qkv,kvw,wmrows,roperows,statefuse,pairselt,argpack,norms,stream4,madd,confbf,routerpre,confq,headap,acceptf,headnorm,colltail,collfuse,tapcat,tapmean").split(",")
+ONLY = os.environ.get(
+    "DRAFT_ONLY",
+    "post,qkv,kvw,wmrows,roperows,statefuse,pairselt,argpack,norms,stream4,madd,confbf,routerpre,confq,headap,acceptf,headnorm,colltail,collfuse,tapcat,tapmean",
+).split(",")
 OUT = os.environ.get("DRAFT_OUT", "")
 SERVED_TD = (5, 10, 20)
 SERVED_U = (1, 2, 4)
@@ -200,7 +203,11 @@ def _attn(md, T, g, weights=False):
         "QB": _proj_kwargs("QB", Q_LORA, LOCAL_HEADS * HEAD_DIM),
     }
     a.ckc = ttnn.init_device_compute_kernel_config(
-        md.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+        md.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
     )
     a.Pf = _up(md, full_pair_swap().reshape(1, 1, HEAD_DIM, HEAD_DIM))
     a.wo_a = a.wo_b = None
@@ -338,7 +345,9 @@ def test_kvw_one_chip(mesh_device):
     cases = [("draft", U, MTP.BLOCK) for U in SERVED_U] + [("main", U, n) for U in SERVED_U for n in (4, 6)]
     for kind, U, n in cases:
         g = torch.Generator().manual_seed(400 + 10 * U + n)
-        if kind == "draft":  # DraftAttention: row i*U+u -> page u, call i writes block slot RING + i of rows i*U .. i*U+U-1
+        if (
+            kind == "draft"
+        ):  # DraftAttention: row i*U+u -> page u, call i writes block slot RING + i of rows i*U .. i*U+U-1
             T = MTP.BLOCK * U
             pt = torch.arange(U).repeat(MTP.BLOCK).reshape(T, 1)
             idxs = []
@@ -431,7 +440,13 @@ def test_wmrows_one_chip(mesh_device):
         ms_s, p_s = _trace_ms(md, stock)
         ms_f, p_f = _trace_ms(md, fused)
         row = dict(
-            T=T, bitexact=ok, why=why, stock_ms=round(ms_s, 4), fused_ms=round(ms_f, 4), stock_progs=p_s, fused_progs=p_f
+            T=T,
+            bitexact=ok,
+            why=why,
+            stock_ms=round(ms_s, 4),
+            fused_ms=round(ms_f, 4),
+            stock_progs=p_s,
+            fused_progs=p_f,
         )
         _save("wmrows", row)
         ok_all &= ok
@@ -515,7 +530,6 @@ def test_roperows_one_chip(mesh_device):
     assert ok_all
 
 
-
 class _RopeSrc:
     """attention stand-in for DraftState: only ``_rope_inputs`` (plain RoPE on the last 64 dims, theta 10000) is read."""
 
@@ -565,7 +579,9 @@ def test_statefuse_one_chip(mesh_device):
                     name = f"{set_name}.{key}{j if key == 'ring_j' else ''}"
                     meta = (tuple(a.shape), a.dtype, a.layout) == (tuple(b.shape), b.dtype, b.layout)
                     ok_l, why_l = _cmp(_host(a), _host(b))
-                    ok_p, why_p = (ok_l, why_l) if a.layout == ttnn.ROW_MAJOR_LAYOUT else _cmp(_host_padded(a), _host_padded(b))
+                    ok_p, why_p = (
+                        (ok_l, why_l) if a.layout == ttnn.ROW_MAJOR_LAYOUT else _cmp(_host_padded(a), _host_padded(b))
+                    )
                     res.append((name, meta and ok_l, ok_p, f"{name}: meta {meta}, {why_l}, padded {why_p}"))
         ms_s, p_s = _trace_ms(md, lambda: run(False))
         ms_f, p_f = _trace_ms(md, lambda: run(True))
@@ -647,6 +663,7 @@ def test_pairselt_one_chip(mesh_device):
         ok_all &= row["bitexact"]
     assert ok_all
 
+
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 @pytest.mark.parametrize("device_params", PARAMS, indirect=True)
 @torch.no_grad()
@@ -683,7 +700,11 @@ def test_norms_one_chip(mesh_device):
 
             def stock():
                 return [
-                    ttnn.rms_norm(ttnn.slice(y, [0, 0, 0, s * HEAD_DIM], [1, 1, T, (s + 1) * HEAD_DIM]), weight=gk[s], epsilon=1e-20)
+                    ttnn.rms_norm(
+                        ttnn.slice(y, [0, 0, 0, s * HEAD_DIM], [1, 1, T, (s + 1) * HEAD_DIM]),
+                        weight=gk[s],
+                        epsilon=1e-20,
+                    )
                     for s in range(3)
                 ]
 
@@ -691,7 +712,13 @@ def test_norms_one_chip(mesh_device):
                 return DF.row_norm(y, gkc, T, [(16 * s, 16, 4) for s in range(3)])
 
         so, fo = stock(), fused()
-        filler = ttnn.empty([1, 1, 32, 32 * nb * fill_tiles], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=md, memory_config=ttnn.L1_MEMORY_CONFIG)
+        filler = ttnn.empty(
+            [1, 1, 32, 32 * nb * fill_tiles],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=md,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
         sl = stock()
         ttnn.synchronize_device(md)
         lo = [_host(t) for t in sl]
@@ -702,7 +729,9 @@ def test_norms_one_chip(mesh_device):
             ok, why = _cmp(ha, hb)
             okl, whyl = _cmp(c, hb)
             oks, whys = _cmp(ha, c)
-            res.append((ok, okl, f"seg {i}: fused vs stock {why}; fused vs stock-large {whyl}; stock vs stock-large {whys}"))
+            res.append(
+                (ok, okl, f"seg {i}: fused vs stock {why}; fused vs stock-large {whyl}; stock vs stock-large {whys}")
+            )
         ms_s, p_s = _trace_ms(md, stock)
         ms_f, p_f = _trace_ms(md, fused)
         row = dict(
@@ -736,7 +765,13 @@ def test_stream4_one_chip(mesh_device):
     V = 4096
     tab = torch.randn(V, 5120, generator=g).to(torch.bfloat16)
     bits = tab.view(torch.int16)
-    for col, b in ((7, -0x8000), (8, 0), (9, 0x0001), (10, -0x7FFF), (11, 0x0080)):  # -0, +0, +denormal, -denormal (0x8001), min normal
+    for col, b in (
+        (7, -0x8000),
+        (8, 0),
+        (9, 0x0001),
+        (10, -0x7FFF),
+        (11, 0x0080),
+    ):  # -0, +0, +denormal, -denormal (0x8001), min normal
         bits[:, col] = b
     tab_d = _up(md, tab, layout=ttnn.ROW_MAJOR_LAYOUT)
     ok_all = True
@@ -752,7 +787,9 @@ def test_stream4_one_chip(mesh_device):
         )
 
         def stock():
-            e = ttnn.reshape(ttnn.embedding(tok, tab_d, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16), [T, 1, 1, 5120])
+            e = ttnn.reshape(
+                ttnn.embedding(tok, tab_d, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16), [T, 1, 1, 5120]
+            )
             return ttnn.to_layout(ttnn.concat([e, e, e, e], dim=2), ttnn.TILE_LAYOUT, dtype=ttnn.float32)
 
         hs = _host(stock())
@@ -869,9 +906,19 @@ def test_madd_one_chip(mesh_device):
             if case == "special":
                 f32 = lambda b: struct.unpack("<f", struct.pack("<I", b))[0]  # noqa: E731
                 pairs = [
-                    (-0.0, 0.0), (0.0, -0.0), (-0.0, -0.0), (f32(1), 0.0), (f32(1), f32(1)), (f32(0x80000001), f32(1)),
-                    (3e38, 3e38), (float("inf"), float("-inf")), (float("nan"), 1.0), (1.0, 2.0 ** -24), (1.0 + 2.0 ** -23, 2.0 ** -24),
-                    (-1.0, -(2.0 ** -24)), (f32(0x00800000), -f32(0x00000001)),
+                    (-0.0, 0.0),
+                    (0.0, -0.0),
+                    (-0.0, -0.0),
+                    (f32(1), 0.0),
+                    (f32(1), f32(1)),
+                    (f32(0x80000001), f32(1)),
+                    (3e38, 3e38),
+                    (float("inf"), float("-inf")),
+                    (float("nan"), 1.0),
+                    (1.0, 2.0**-24),
+                    (1.0 + 2.0**-23, 2.0**-24),
+                    (-1.0, -(2.0**-24)),
+                    (f32(0x00800000), -f32(0x00000001)),
                 ]
                 for k, (a, b) in enumerate(pairs):
                     full[0, 0, rows, 100 + k] = a
@@ -885,10 +932,15 @@ def test_madd_one_chip(mesh_device):
             lt = _up(md, full, dtype=ttnn.float32)
             lrm = ttnn.to_layout(lt, ttnn.ROW_MAJOR_LAYOUT)
             bt = _up(md, bias, dtype=ttnn.float32)
-            dbg = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, U, V8]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG)
+            dbg = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, U, V8]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
+            )
 
             def stock():
-                lg = ttnn.add(ttnn.slice(lrm, [0, 0, i * U, 0], [1, 1, (i + 1) * U, V8]), ttnn.to_layout(bt, ttnn.ROW_MAJOR_LAYOUT))
+                lg = ttnn.add(
+                    ttnn.slice(lrm, [0, 0, i * U, 0], [1, 1, (i + 1) * U, V8]),
+                    ttnn.to_layout(bt, ttnn.ROW_MAJOR_LAYOUT),
+                )
                 return lg, DF.argpack(lg)
 
             lg, sp = stock()
@@ -922,16 +974,24 @@ def _pcc(a, b):
 def test_sdpa_sweep_one_chip(mesh_device):
     """The drafter's paged SDPA (DraftAttention.forward) at T_d = 5 / 10 / 20 over k_chunk x cores per head: time per call, bit-exactness
     against the served config (k_chunk 64, one core per head) and PCC of every config against a float64 reference. Not in the default
-    DRAFT_ONLY: any change of k_chunk or cores reorders the online softmax, so the result is for the user's numerics decision."""
+    DRAFT_ONLY: any change of k_chunk or cores reorders the online softmax, so the result is for the user's numerics decision.
+    """
     if "sdpa" not in ONLY:
         pytest.skip("DRAFT_ONLY")
     md = mesh_device
     a = object.__new__(MTP.DraftAttention)
     a.mesh_device = md
     ckc = ttnn.init_device_compute_kernel_config(
-        md.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+        md.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
     )
-    configs = [(int(c.split("x")[0]), int(c.split("x")[1])) for c in os.environ.get("DRAFT_SDPA_CFGS", "64x1,32x1,96x1,192x1,64x2,192x2").split(",")]
+    configs = [
+        (int(c.split("x")[0]), int(c.split("x")[1]))
+        for c in os.environ.get("DRAFT_SDPA_CFGS", "64x1,32x1,96x1,192x1,64x2,192x2").split(",")
+    ]
     for T in SERVED_TD:
         U = T // MTP.BLOCK
         g = torch.Generator().manual_seed(1500 + T)
@@ -939,7 +999,12 @@ def test_sdpa_sweep_one_chip(mesh_device):
         kc = torch.randn(U, 1, MTP.L_D, HEAD_DIM, generator=g).to(torch.bfloat16)
         mrow = MTP.draft_mask(512)
         front = [40 + 97 * u for u in range(U)]  # frontier positions: the first users' rings are partly empty
-        mask = torch.stack([mrow[front[t % U]] for t in range(T)]).reshape(T, 1, 1, MTP.L_D).repeat(1, 1, NH, 1).to(torch.bfloat16)
+        mask = (
+            torch.stack([mrow[front[t % U]] for t in range(T)])
+            .reshape(T, 1, 1, MTP.L_D)
+            .repeat(1, 1, NH, 1)
+            .to(torch.bfloat16)
+        )
         sink = torch.zeros(32, 32)
         sink[1:NH, 0] = torch.randn(NH - 1, generator=g) * 2.0
         scale = HEAD_DIM**-0.5
@@ -967,8 +1032,17 @@ def test_sdpa_sweep_one_chip(mesh_device):
 
             def run():
                 return ttnn.transformer.paged_scaled_dot_product_attention_decode(
-                    qd, kd, kd, page_table_tensor=pt, is_causal=False, attn_mask=md_, attention_sink=sd, scale=scale,
-                    program_config=pc, compute_kernel_config=ckc, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    qd,
+                    kd,
+                    kd,
+                    page_table_tensor=pt,
+                    is_causal=False,
+                    attn_mask=md_,
+                    attention_sink=sd,
+                    scale=scale,
+                    program_config=pc,
+                    compute_kernel_config=ckc,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
 
             row = {"T": T, "k_chunk": kch, "cores_per_head": mc}
@@ -983,8 +1057,12 @@ def test_sdpa_sweep_one_chip(mesh_device):
                 base = o
             ok, txt = _cmp(o.to(torch.bfloat16), base.to(torch.bfloat16))
             row.update(
-                ms=round(ms, 4), programs=progs, bitexact_vs_served=ok, diff_vs_served=txt,
-                pcc_vs_ref=round(_pcc(o, ref), 8), pcc_vs_served=round(_pcc(o, base), 8),
+                ms=round(ms, 4),
+                programs=progs,
+                bitexact_vs_served=ok,
+                diff_vs_served=txt,
+                pcc_vs_ref=round(_pcc(o, ref), 8),
+                pcc_vs_served=round(_pcc(o, base), 8),
                 max_abs_vs_ref=round(float((o.double() - ref).abs().max()), 5),
             )
             _save("sdpa", row)
@@ -995,12 +1073,17 @@ def test_sdpa_sweep_one_chip(mesh_device):
 def test_confbf_one_chip(mesh_device):
     """DSV41_DRAFT_CONFBF: the confidence head with bf16 operands and fp32 output (the checkpoint's confidence weights, the pre-norm rows xb
     and the markov embeddings are all bf16) vs the stock fp32 operands (typecast(xb), conf_x fp32, me_all tilized as fp32), at R = 5 / 10 / 20,
-    the [R,32] fp32 output bit for bit. The stock matmul is also timed with its operands in L1 (is the one-core matmul read-bound?)."""
+    the [R,32] fp32 output bit for bit. The stock matmul is also timed with its operands in L1 (is the one-core matmul read-bound?).
+    """
     if "confbf" not in ONLY:
         pytest.skip("DRAFT_ONLY")
     md = mesh_device
     ckc = ttnn.init_device_compute_kernel_config(
-        md.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+        md.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
     )
     L1 = ttnn.L1_MEMORY_CONFIG
     for R in SERVED_TD:
@@ -1016,7 +1099,9 @@ def test_confbf_one_chip(mesh_device):
                 cw[11], cw[5125] = -0.0, 2.0**-130
             xb = xb.to(torch.bfloat16)
             pad = lambda v: torch.nn.functional.pad(v.reshape(-1, 1), (0, 31))  # noqa: E731
-            cx32, cm32 = _up(md, pad(cw[:5120]).reshape(1, 1, 5120, 32), ttnn.float32), _up(md, pad(cw[5120:]).reshape(1, 1, 256, 32), ttnn.float32)
+            cx32, cm32 = _up(md, pad(cw[:5120]).reshape(1, 1, 5120, 32), ttnn.float32), _up(
+                md, pad(cw[5120:]).reshape(1, 1, 256, 32), ttnn.float32
+            )
             cx16, cm16 = ttnn.typecast(cx32, ttnn.bfloat16), ttnn.typecast(cm32, ttnn.bfloat16)
             xd = _up(md, xb)
             md_rm = [_up(md, m, layout=ttnn.ROW_MAJOR_LAYOUT) for m in mes]
@@ -1041,11 +1126,21 @@ def test_confbf_one_chip(mesh_device):
             if case == "random":
                 x32 = ttnn.typecast(xd, ttnn.float32)
                 x32l, cx32l = ttnn.to_memory_config(x32, L1), ttnn.to_memory_config(cx32, L1)
-                row["stock_ms"], row["stock_programs"] = (round(v, 4) if isinstance(v, float) else v for v in _trace_ms(md, stock))
-                row["fused_ms"], row["fused_programs"] = (round(v, 4) if isinstance(v, float) else v for v in _trace_ms(md, fused))
-                row["mm_x_fp32_dram_ms"] = round(_trace_ms(md, lambda: ttnn.matmul(x32, cx32, compute_kernel_config=ckc))[0], 4)
-                row["mm_x_fp32_l1_ms"] = round(_trace_ms(md, lambda: ttnn.matmul(x32l, cx32l, compute_kernel_config=ckc, memory_config=L1))[0], 4)
-                row["mm_x_bf16_dram_ms"] = round(_trace_ms(md, lambda: ttnn.matmul(xd, cx16, compute_kernel_config=ckc, dtype=ttnn.float32))[0], 4)
+                row["stock_ms"], row["stock_programs"] = (
+                    round(v, 4) if isinstance(v, float) else v for v in _trace_ms(md, stock)
+                )
+                row["fused_ms"], row["fused_programs"] = (
+                    round(v, 4) if isinstance(v, float) else v for v in _trace_ms(md, fused)
+                )
+                row["mm_x_fp32_dram_ms"] = round(
+                    _trace_ms(md, lambda: ttnn.matmul(x32, cx32, compute_kernel_config=ckc))[0], 4
+                )
+                row["mm_x_fp32_l1_ms"] = round(
+                    _trace_ms(md, lambda: ttnn.matmul(x32l, cx32l, compute_kernel_config=ckc, memory_config=L1))[0], 4
+                )
+                row["mm_x_bf16_dram_ms"] = round(
+                    _trace_ms(md, lambda: ttnn.matmul(xd, cx16, compute_kernel_config=ckc, dtype=ttnn.float32))[0], 4
+                )
             _save("confbf", row)
 
 
@@ -1063,7 +1158,11 @@ def test_router_pre_one_chip(mesh_device):
     U, UT = ttnn.UnaryWithParam, ttnn.UnaryOpType
     acts = [U(UT.SOFTPLUS, 1.0, 20.0), U(UT.SQRT)]
     ckc = ttnn.init_device_compute_kernel_config(
-        md.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+        md.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
     )
     for T in SERVED_TD:
         for case in ("matmul", "special"):
@@ -1076,12 +1175,37 @@ def test_router_pre_one_chip(mesh_device):
                 w = _up(md, torch.randn(1, 1, DIM, E, generator=g) * 0.02)
 
                 def logits_fn():
-                    return ttnn.matmul(x, w, compute_kernel_config=ckc, dtype=ttnn.float32, core_grid=ttnn.CoreGrid(y=1, x=4), memory_config=L1)
+                    return ttnn.matmul(
+                        x,
+                        w,
+                        compute_kernel_config=ckc,
+                        dtype=ttnn.float32,
+                        core_grid=ttnn.CoreGrid(y=1, x=4),
+                        memory_config=L1,
+                    )
 
             else:
                 f32 = lambda b: struct.unpack("<f", struct.pack("<I", b))[0]  # noqa: E731
                 lg = torch.randn(1, 1, T, E, generator=g) * 8.0
-                special = [0.0, -0.0, 20.0, 19.999998, 20.000002, -20.0, -87.0, -88.7, -100.0, -1e30, 1e30, f32(1), -f32(1), 2.0**-126, 1e-30, 88.0, 1e10]
+                special = [
+                    0.0,
+                    -0.0,
+                    20.0,
+                    19.999998,
+                    20.000002,
+                    -20.0,
+                    -87.0,
+                    -88.7,
+                    -100.0,
+                    -1e30,
+                    1e30,
+                    f32(1),
+                    -f32(1),
+                    2.0**-126,
+                    1e-30,
+                    88.0,
+                    1e10,
+                ]
                 for k, v in enumerate(special):
                     lg[0, 0, :, 3 + k] = v
                 lg[0, 0, :, 40:56] = torch.linspace(-30.0, 30.0, 16)
@@ -1127,7 +1251,17 @@ def test_confq_one_chip(mesh_device):
             c = torch.randn(1, 1, rows, 32, generator=g) * 4.0
             if case == "special":
                 vals = [0.0, -0.0, 100.0, -100.0, 1e-30, -1e-30, 17.0, -17.0, 30.0, -30.0, 1e-7, -1e-7]
-                half = [0.5, 1.5, 2.5, 100.5, 32766.5, 32767.5, 65532.5, 65533.5, 65534.5]  # logits whose exact 65535 * sigmoid is v
+                half = [
+                    0.5,
+                    1.5,
+                    2.5,
+                    100.5,
+                    32766.5,
+                    32767.5,
+                    65532.5,
+                    65533.5,
+                    65534.5,
+                ]  # logits whose exact 65535 * sigmoid is v
                 vals += [float(torch.log(torch.tensor(v / (65535.0 - v), dtype=torch.float64))) for v in half]
                 for r in range(R):
                     c[0, 0, r, 0] = vals[r % len(vals)] if r < len(vals) else vals[(r * 7) % len(vals)]
@@ -1144,7 +1278,15 @@ def test_confq_one_chip(mesh_device):
 
             a, b = _host(stock()), _host(fused())
             ok, txt = _cmp(a.to(torch.int64), b.to(torch.int64))
-            row = {"R": R, "rows": rows, "case": case, "bitexact": ok, "diff": txt, "stock": a.flatten()[:8].tolist(), "fused": b.flatten()[:8].tolist()}
+            row = {
+                "R": R,
+                "rows": rows,
+                "case": case,
+                "bitexact": ok,
+                "diff": txt,
+                "stock": a.flatten()[:8].tolist(),
+                "fused": b.flatten()[:8].tolist(),
+            }
             if case == "random":
                 ms0, p0 = _trace_ms(md, stock)
                 ms1, p1 = _trace_ms(md, fused)
@@ -1280,7 +1422,11 @@ def test_head_argpack_one_chip(mesh_device):
                 tf = lambda: DF.argtile(lts[0])  # noqa: E731
                 ms_l, _ = _trace_ms(md, tf)
                 row.update(
-                    stock_ms=round(ms_s, 4), stock_progs=p_s, fused_ms=round(ms_f, 4), fused_progs=p_f, argtile_ms=round(ms_l, 4)
+                    stock_ms=round(ms_s, 4),
+                    stock_progs=p_s,
+                    fused_ms=round(ms_f, 4),
+                    fused_progs=p_f,
+                    argtile_ms=round(ms_l, 4),
                 )
             _save("headap", row)
             ok_all &= ok_tok and ok_tiles and row["repeat_equal"]
@@ -1315,11 +1461,22 @@ def _fake_spec(md, U, n, force, cap, keff):
 
     s = S()
     s.U, s.n, s.keff, s.stop_after, s.layers, s.draft_on, s.got = U, n, keff, None, [], True, {}
-    c = lambda t, dt, lay: ttnn.from_torch(t, device=md, dtype=dt, layout=lay, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(md))  # noqa: E731
+    c = lambda t, dt, lay: ttnn.from_torch(
+        t,
+        device=md,
+        dtype=dt,
+        layout=lay,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+    )  # noqa: E731
     s.arange_n = c(torch.arange(n, dtype=torch.float32).reshape(1, n), ttnn.float32, ttnn.TILE_LAYOUT)
     s.force = c(torch.tensor(force, dtype=torch.float32).reshape(U, 1), ttnn.float32, ttnn.TILE_LAYOUT)
-    s.cap = None if cap is None else c(torch.tensor(cap, dtype=torch.float32).reshape(U, 1), ttnn.float32, ttnn.TILE_LAYOUT)
-    s.drafter = _FakeDrafter(s.got, c(torch.arange(5 * U, dtype=torch.int32).reshape(5 * U, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT))
+    s.cap = (
+        None if cap is None else c(torch.tensor(cap, dtype=torch.float32).reshape(U, 1), ttnn.float32, ttnn.TILE_LAYOUT)
+    )
+    s.drafter = _FakeDrafter(
+        s.got, c(torch.arange(5 * U, dtype=torch.int32).reshape(5 * U, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+    )
     return s
 
 
@@ -1334,7 +1491,9 @@ def test_accept_fuse_one_chip(mesh_device):
     if "acceptf" not in ONLY:
         pytest.skip("DRAFT_ONLY")
     md = mesh_device
-    env = {k: os.environ.get(k) for k in ("DSV41_SPEC_ACCEPT_VEC", "DSV41_SPEC_COMMIT_GATHER", "DSV41_SPEC_ACCEPT_FUSE")}
+    env = {
+        k: os.environ.get(k) for k in ("DSV41_SPEC_ACCEPT_VEC", "DSV41_SPEC_COMMIT_GATHER", "DSV41_SPEC_ACCEPT_FUSE")
+    }
     os.environ["DSV41_SPEC_ACCEPT_VEC"] = "1"
     os.environ["DSV41_SPEC_COMMIT_GATHER"] = "1"
     ok_all = True
@@ -1362,8 +1521,22 @@ def test_accept_fuse_one_chip(mesh_device):
                     pos = torch.randint(0, 1 << 20, (T,), generator=g, dtype=torch.int32)
                     ctrl = torch.zeros(T, 32, dtype=torch.int32)
                     ctrl[:, 0], ctrl[:, 1] = x, pos
-                    ctrl_t = ttnn.from_torch(ctrl, device=md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(md))
-                    a_t = ttnn.from_torch(a.reshape(T, 1), device=md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(md))
+                    ctrl_t = ttnn.from_torch(
+                        ctrl,
+                        device=md,
+                        dtype=ttnn.int32,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+                    )
+                    a_t = ttnn.from_torch(
+                        a.reshape(T, 1),
+                        device=md,
+                        dtype=ttnn.uint32,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+                    )
                     tokens = ttnn.typecast(ttnn.slice(ctrl_t, [0, 0], [T, 1]), ttnn.uint32)
                     res = {}
                     for arm in ("stock", "fused"):
@@ -1383,6 +1556,7 @@ def test_accept_fuse_one_chip(mesh_device):
                     row["m_stock"] = res["stock"]["pack"].reshape(-1)[T : T + U].tolist()
                     row["m_fused"] = res["fused"]["pack"].reshape(-1)[T : T + U].tolist()
                     if case == "random":
+
                         def run(arm):
                             s = res[arm]["s"]
                             os.environ["DSV41_SPEC_ACCEPT_FUSE"] = "1" if arm == "fused" else "0"
@@ -1412,7 +1586,8 @@ def test_lm_head_cfg_one_chip(mesh_device):
     """LM head matmul (only when DRAFT_ONLY names lmhead): x [1,1,T,5120] bf16 @ the bfp8 vocab slice [1,1,5120,16160] -> fp32 with the
     head's compute config (HiFi2, fp32 dest, packer L1 accumulation), ttnn's own program config (served) vs 1D multicast configs
     (per_core_N x in0_block_w, env DRAFT_LMH_CFGS 'pn:bw,...'), at the verify rows T = 8 / 16 / 24 and the drafter rows 5 / 10 / 20:
-    time per call and bit-exactness against the served config (the K grouping of the L1 accumulation decides the bits)."""
+    time per call and bit-exactness against the served config (the K grouping of the L1 accumulation decides the bits).
+    """
     if "lmhead" not in ONLY:
         pytest.skip("DRAFT_ONLY")
     from models.demos.blackhole.deepseek_v41_flash.tt.shared_expert_v2 import _cfg1d
@@ -1428,10 +1603,19 @@ def test_lm_head_cfg_one_chip(mesh_device):
         mesh_mapper=ttnn.ReplicateTensorToMesh(md),
     )
     ckc = ttnn.init_device_compute_kernel_config(
-        md.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+        md.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
     )
     grid = md.compute_with_storage_grid_size()
-    cfgs = [tuple(int(v) for v in c.split(":")) for c in os.environ.get("DRAFT_LMH_CFGS", "4:1,4:2,4:4,4:5,4:8,4:10,4:16,4:20,4:32,5:1,5:4,5:5,5:8,5:10,5:16,5:20,5:32,5:40").split(",")]
+    cfgs = [
+        tuple(int(v) for v in c.split(":"))
+        for c in os.environ.get(
+            "DRAFT_LMH_CFGS", "4:1,4:2,4:4,4:5,4:8,4:10,4:16,4:20,4:32,5:1,5:4,5:5,5:8,5:10,5:16,5:20,5:32,5:40"
+        ).split(",")
+    ]
     for T in [int(v) for v in os.environ.get("DRAFT_LMH_T", "8,16,24,5,10,20").split(",")]:
         x = _up(md, torch.randn(1, 1, T, 5120, generator=g))
         ref = _host(ttnn.matmul(x, w, compute_kernel_config=ckc, dtype=ttnn.float32))
@@ -1440,7 +1624,9 @@ def test_lm_head_cfg_one_chip(mesh_device):
         for pn, bw in cfgs:
             try:
                 pc = _cfg1d((grid.x, grid.y), V8 // 32, pn, 160, bw)
-                run = lambda: ttnn.matmul(x, w, compute_kernel_config=ckc, dtype=ttnn.float32, program_config=pc)  # noqa: E731
+                run = lambda: ttnn.matmul(
+                    x, w, compute_kernel_config=ckc, dtype=ttnn.float32, program_config=pc
+                )  # noqa: E731
                 ok, why = _cmp(ref, _host(run()))
                 ms, p = _trace_ms(md, run)
                 row = dict(T=T, cfg=f"1d pn{pn} bw{bw}", ms=round(ms, 4), programs=p, bitexact_vs_served=ok, diff=why)
@@ -1465,14 +1651,24 @@ def test_lm_head_dram_sharded_one_chip(mesh_device):
     md = mesh_device
     g = torch.Generator().manual_seed(1950)
     wt = (torch.randn(1, 1, 5120, V8, generator=g) * 0.02).to(torch.bfloat16)
-    w = ttnn.from_torch(wt, device=md, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                        mesh_mapper=ttnn.ReplicateTensorToMesh(md))
+    w = ttnn.from_torch(
+        wt,
+        device=md,
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+    )
     nb = md.dram_grid_size().x * md.dram_grid_size().y
     dram_crs = ttnn.CoreRangeSet(
         {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(md.dram_grid_size().x - 1, md.dram_grid_size().y - 1))}
     )
     ckc = ttnn.init_device_compute_kernel_config(
-        md.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+        md.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
     )
     bws = [int(v) for v in os.environ.get("DRAFT_LMHDS_BW", "2").split(",")]
     wpbs = [int(v) for v in os.environ.get("DRAFT_LMHDS_WPB", "1,2,3").split(",")]
@@ -1481,16 +1677,21 @@ def test_lm_head_dram_sharded_one_chip(mesh_device):
     for wpb in wpbs:
         sw = -(-(V8 // 32) // (nb * wpb)) * wpb  # shard width in tiles per bank
         NP = nb * sw * 32
-        wds[wpb] = (NP, ttnn.from_torch(
-            torch.nn.functional.pad(wt, (0, NP - V8)),
-            device=md,
-            dtype=ttnn.bfloat8_b,
-            layout=ttnn.TILE_LAYOUT,
-            memory_config=ttnn.MemoryConfig(
-                ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(dram_crs, (5120, NP // nb), ttnn.ShardOrientation.ROW_MAJOR)
+        wds[wpb] = (
+            NP,
+            ttnn.from_torch(
+                torch.nn.functional.pad(wt, (0, NP - V8)),
+                device=md,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                memory_config=ttnn.MemoryConfig(
+                    ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+                    ttnn.BufferType.DRAM,
+                    ttnn.ShardSpec(dram_crs, (5120, NP // nb), ttnn.ShardOrientation.ROW_MAJOR),
+                ),
+                mesh_mapper=ttnn.ReplicateTensorToMesh(md),
             ),
-            mesh_mapper=ttnn.ReplicateTensorToMesh(md),
-        ))
+        )
     for T in [int(v) for v in os.environ.get("DRAFT_LMH_T", "8,16,24,5,10,20").split(",")]:
         x = _up(md, torch.randn(1, 1, T, 5120, generator=g))
         served = lambda: ttnn.matmul(x, w, compute_kernel_config=ckc, dtype=ttnn.float32)  # noqa: E731
@@ -1502,30 +1703,55 @@ def test_lm_head_dram_sharded_one_chip(mesh_device):
             for nc in ncs:
                 crs = ttnn.num_cores_to_corerangeset(nc, md.compute_with_storage_grid_size(), row_wise=True)
                 sh = lambda width, nc=nc, crs=crs: ttnn.MemoryConfig(  # noqa: E731
-                    ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(crs, (32, width // nc), ttnn.ShardOrientation.ROW_MAJOR)
+                    ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+                    ttnn.BufferType.L1,
+                    ttnn.ShardSpec(crs, (32, width // nc), ttnn.ShardOrientation.ROW_MAJOR),
                 )
                 for bw in bws:
                     tag = f"dram_sharded wpb{wpb} nc{nc} bw{bw} NP{NP}"
                     try:
                         pc = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
-                            in0_block_w=bw, per_core_M=1, per_core_N=NP // 32 // (nb * wpb), fused_activation=None, num_workers_per_dram_bank=wpb
+                            in0_block_w=bw,
+                            per_core_M=1,
+                            per_core_N=NP // 32 // (nb * wpb),
+                            fused_activation=None,
+                            num_workers_per_dram_bank=wpb,
                         )
                         xs = ttnn.to_memory_config(x, sh(5120))
                         mm = lambda xs=xs, pc=pc, sh=sh, w_ds=w_ds, NP=NP: ttnn.matmul(  # noqa: E731
-                            xs, w_ds, program_config=pc, compute_kernel_config=ckc, memory_config=sh(NP), dtype=ttnn.float32
+                            xs,
+                            w_ds,
+                            program_config=pc,
+                            compute_kernel_config=ckc,
+                            memory_config=sh(NP),
+                            dtype=ttnn.float32,
                         )
 
                         def chain(pc=pc, sh=sh, w_ds=w_ds, NP=NP):
                             y = ttnn.matmul(
-                                ttnn.to_memory_config(x, sh(5120)), w_ds, program_config=pc, compute_kernel_config=ckc, memory_config=sh(NP),
+                                ttnn.to_memory_config(x, sh(5120)),
+                                w_ds,
+                                program_config=pc,
+                                compute_kernel_config=ckc,
+                                memory_config=sh(NP),
                                 dtype=ttnn.float32,
                             )
-                            return ttnn.slice(ttnn.to_memory_config(y, ttnn.DRAM_MEMORY_CONFIG), [0, 0, 0, 0], [1, 1, T, V8])
+                            return ttnn.slice(
+                                ttnn.to_memory_config(y, ttnn.DRAM_MEMORY_CONFIG), [0, 0, 0, 0], [1, 1, T, V8]
+                            )
 
                         ok, why = _cmp(ref, _host(chain()))
                         ms1, p1 = _trace_ms(md, mm)
                         ms2, p2 = _trace_ms(md, chain)
-                        row = dict(T=T, cfg=tag, mm_ms=round(ms1, 4), chain_ms=round(ms2, 4), chain_programs=p2, bitexact_vs_served=ok, diff=why)
+                        row = dict(
+                            T=T,
+                            cfg=tag,
+                            mm_ms=round(ms1, 4),
+                            chain_ms=round(ms2, 4),
+                            chain_programs=p2,
+                            bitexact_vs_served=ok,
+                            diff=why,
+                        )
                         ttnn.deallocate(xs)
                     except Exception as e:  # a config the matmul rejects is reported, not fatal
                         row = dict(T=T, cfg=tag, error=str(e).splitlines()[0][:200])
@@ -1557,7 +1783,9 @@ def test_head_norm_one_chip(mesh_device):
                 xh[0, 0, 0] = 0.0
             x = _up(md, xh.to(torch.bfloat16).float(), dtype=ttnn.float32)
             ms = ttnn.mean(ttnn.multiply(x, x), dim=-1, keepdim=True)
-            stock = lambda: ttnn.typecast(ttnn.multiply(ttnn.multiply(x, ttnn.rsqrt(ttnn.add(ms, eps))), w), ttnn.bfloat16)  # noqa: E731
+            stock = lambda: ttnn.typecast(
+                ttnn.multiply(ttnn.multiply(x, ttnn.rsqrt(ttnn.add(ms, eps))), w), ttnn.bfloat16
+            )  # noqa: E731
             fused = lambda: DF.head_norm_apply(x, ms, w_rows, eps)  # noqa: E731
             assert DF.head_norm_ok(x, ms, w)
             ok, why = _cmp(_host_padded(stock()), _host_padded(fused()))
@@ -1588,7 +1816,11 @@ def test_head_colltail_one_chip(mesh_device):
     ok_all = True
     g = torch.Generator().manual_seed(2400)
     ckc32 = ttnn.init_device_compute_kernel_config(
-        md.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+        md.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
     )
     for T in (4, 6, 8, 12, 16, 24):
         for case in ("random", "special"):
@@ -1624,7 +1856,11 @@ def test_head_colltail_one_chip(mesh_device):
             if case == "special":  # the DST-only variant (ct_compute.cpp), for the record
                 vx, vxx = DF.head_collapse_tail(y, mid=False)
                 okv = _cmp(_host(sx), _host(vx))[0] and _cmp(_host(sxx), _host(vxx))[0]
-                row.update(dst_only_bitexact=okv, dst_only_x_bits=_diff_bits(_host(sx), _host(vx)), dst_only_xx_bits=_diff_bits(_host(sxx), _host(vxx)))
+                row.update(
+                    dst_only_bitexact=okv,
+                    dst_only_x_bits=_diff_bits(_host(sx), _host(vx)),
+                    dst_only_xx_bits=_diff_bits(_host(sxx), _host(vxx)),
+                )
                 for t in (vx, vxx):
                     ttnn.deallocate(t)
             if case == "random":
@@ -1653,7 +1889,11 @@ def test_head_collfuse_one_chip(mesh_device):
     ok_all = True
     g = torch.Generator().manual_seed(2600)
     ckc32 = ttnn.init_device_compute_kernel_config(
-        md.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+        md.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
     )
 
     def padded(t, pad):
@@ -1712,7 +1952,11 @@ def test_head_collfuse_one_chip(mesh_device):
                 ms1, p1 = _trace_ms(md, colltail)
                 ms2, p2 = _trace_ms(md, fused)
                 row.update(
-                    stock_ms=round(ms0, 4), stock_programs=p0, colltail_ms=round(ms1, 4), colltail_programs=p1, fused_ms=round(ms2, 4),
+                    stock_ms=round(ms0, 4),
+                    stock_programs=p0,
+                    colltail_ms=round(ms1, 4),
+                    colltail_programs=p1,
+                    fused_ms=round(ms2, 4),
                     fused_programs=p2,
                 )
             _save("collfuse", row)
@@ -1739,7 +1983,9 @@ def test_tapmean_one_chip(mesh_device):
 
     def padded(t, pad):
         rm = _up(md, t, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT)
-        o = ttnn.tilize_with_val_padding(rm, output_tensor_shape=[int(t.shape[0]), 1, 32, int(t.shape[3])], pad_value=pad)
+        o = ttnn.tilize_with_val_padding(
+            rm, output_tensor_shape=[int(t.shape[0]), 1, 32, int(t.shape[3])], pad_value=pad
+        )
         ttnn.deallocate(rm)
         return o
 
@@ -1766,7 +2012,8 @@ def test_tapmean_one_chip(mesh_device):
                 ok_all = False
                 continue
             stock = lambda: ttnn.typecast(  # noqa: E731
-                ttnn.concat([ttnn.reshape(ttnn.mean(x, dim=2, keepdim=True), [1, 1, T, 5120]) for x in xs], dim=3), ttnn.bfloat16
+                ttnn.concat([ttnn.reshape(ttnn.mean(x, dim=2, keepdim=True), [1, 1, T, 5120]) for x in xs], dim=3),
+                ttnn.bfloat16,
             )
             tapcat = lambda: DF.tap_concat([ttnn.mean(x, dim=2, keepdim=True) for x in xs])  # noqa: E731
 
@@ -1787,7 +2034,11 @@ def test_tapmean_one_chip(mesh_device):
                 ms1, p1 = _trace_ms(md, tapcat)
                 ms2, p2 = _trace_ms(md, fused)
                 row.update(
-                    stock_ms=round(ms0, 4), stock_programs=p0, tapcat_ms=round(ms1, 4), tapcat_programs=p1, fused_ms=round(ms2, 4),
+                    stock_ms=round(ms0, 4),
+                    stock_programs=p0,
+                    tapcat_ms=round(ms1, 4),
+                    tapcat_programs=p1,
+                    fused_ms=round(ms2, 4),
                     fused_programs=p2,
                 )
             _save("tapmean", row)
@@ -1845,4 +2096,3 @@ def test_tapcat_one_chip(mesh_device):
             for t in ms + [so, fo]:
                 ttnn.deallocate(t)
     assert ok_all
-

@@ -25,7 +25,9 @@ def pair_select(pair, shard, embed, tile_pairs=False, tile_out=False):
         ttnn.Shape([1, 1, U, E]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
     emb_t = (
-        ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, U, E]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, U, E]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
         if tile_out
         else None
     )

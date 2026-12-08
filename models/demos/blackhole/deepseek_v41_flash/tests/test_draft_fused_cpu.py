@@ -136,7 +136,9 @@ def test_draft_attention_flags_on(monkeypatch, T):
     monkeypatch.setenv("DSV41_DRAFT_POSTFUSE", "1")
     calls = []
     monkeypatch.setattr(MTP, "ttnn", _Rec(calls, ttnn))
-    monkeypatch.setattr(QKN, "qk_norm", lambda y, g, T_, eps: (calls.append(f"qk_norm T={T_}"), (_T(calls), _T(calls)))[1])
+    monkeypatch.setattr(
+        QKN, "qk_norm", lambda y, g, T_, eps: (calls.append(f"qk_norm T={T_}"), (_T(calls), _T(calls)))[1]
+    )
     monkeypatch.setattr(AP, "qk_heads", lambda kv, q, c, s, T_: (calls.append(f"qk_heads T={T_} {c}{s}"), _T(calls))[1])
     monkeypatch.setattr(
         DF, "post_concat_tiles", lambda o, c, s, T_, nh: (calls.append(f"post T={T_} nh={nh} {c}{s}"), _T(calls))[1]
@@ -196,7 +198,9 @@ def test_draft_attention_kvw(monkeypatch, T):
 def test_postfuse_keeps_stock_skinny_and_fused_tail(monkeypatch, T):
     """with POSTFUSE on, the stock _finish still runs where it would not reach the plain wo_a / wo_b chain (skinny wo, fused tail)."""
     monkeypatch.setenv("DSV41_DRAFT_POSTFUSE", "1")
-    monkeypatch.setattr(DF, "post_concat_tiles", lambda *a, **k: pytest.fail("fused post on a skinny / fused-tail call"))
+    monkeypatch.setattr(
+        DF, "post_concat_tiles", lambda *a, **k: pytest.fail("fused post on a skinny / fused-tail call")
+    )
     for skin, defer in ((True, False), (False, True)):
         calls = []
         monkeypatch.setattr(MTP, "ttnn", _Rec(calls, ttnn))
@@ -286,7 +290,9 @@ def test_post_glue_mirror(T):
 def test_post_pass_face_offsets():
     """dpost_pass.cpp: row h of a bf16 tile = 32 B at ((h >> 4) << 10) + ((h & 15) << 5) (cols 0..15) and +512 (cols 16..31)."""
     tile = torch.arange(32 * 32, dtype=torch.int32).reshape(32, 32)
-    faces = torch.cat([tile[:16, :16].reshape(-1), tile[:16, 16:].reshape(-1), tile[16:, :16].reshape(-1), tile[16:, 16:].reshape(-1)])
+    faces = torch.cat(
+        [tile[:16, :16].reshape(-1), tile[:16, 16:].reshape(-1), tile[16:, :16].reshape(-1), tile[16:, 16:].reshape(-1)]
+    )
     for h in range(32):
         off = ((h >> 4) << 10) + ((h & 15) << 5)  # bytes, 2 B per element
         lo = faces[off // 2 : off // 2 + 16]
@@ -413,7 +419,9 @@ def _tile_bytes_view(cache):
     for nb in range(NB):
         for tr in range(BS // 32):
             for k in range(D // 32):
-                tiles[(nb * (BS // 32) + tr) * 16 + k] = cache[nb, 0, tr * 32 : (tr + 1) * 32, k * 32 : (k + 1) * 32].clone()
+                tiles[(nb * (BS // 32) + tr) * 16 + k] = cache[
+                    nb, 0, tr * 32 : (tr + 1) * 32, k * 32 : (k + 1) * 32
+                ].clone()
     return tiles
 
 
@@ -426,7 +434,9 @@ def _faces_row_write(tile, off_bytes, piece):
     tile[fr * 16 + r, fc * 16 + c : fc * 16 + c + 16] = piece
 
 
-@pytest.mark.parametrize("kind,U,n", [("draft", 1, 5), ("draft", 2, 5), ("draft", 4, 5), ("main", 2, 4), ("main", 4, 6), ("main", 1, 6)])
+@pytest.mark.parametrize(
+    "kind,U,n", [("draft", 1, 5), ("draft", 2, 5), ("draft", 4, 5), ("main", 2, 4), ("main", 4, 6), ("main", 1, 6)]
+)
 def test_kvw_mirror_matches_paged_update_cache(kind, U, n):
     BS, D = MTP.L_D, 512
     g = torch.Generator().manual_seed(U * 10 + n)
@@ -539,9 +549,15 @@ def test_draft_state_mirror_matches_stock(U, n):
     # kernel: q = f + r / U + 1; ring_j[j][b] = pos % RING if b % n == j else -1 (0xFFFFFFFF); mask rows 0..NH-1 = table row f, +0.0 zeros
     q_k = torch.tensor([int(f_rows[r]) + r // U + 1 for r in range(Td)], dtype=torch.int32)
     ring_k = [
-        torch.tensor([int(pos_v[b]) % MTP.RING if b % n == j else -1 for b in range(Tv)], dtype=torch.int32) for j in range(n)
+        torch.tensor([int(pos_v[b]) % MTP.RING if b % n == j else -1 for b in range(Tv)], dtype=torch.int32)
+        for j in range(n)
     ]
-    mask_k = _plus_zero(mask_tab[f_rows].view(torch.int16)).view(torch.bfloat16).reshape(Td, 1, 1, MTP.L_D).repeat(1, 1, MTP.NH, 1)
+    mask_k = (
+        _plus_zero(mask_tab[f_rows].view(torch.int16))
+        .view(torch.bfloat16)
+        .reshape(Td, 1, 1, MTP.L_D)
+        .repeat(1, 1, MTP.NH, 1)
+    )
     assert torch.equal(q_k, q_ref)
     assert all(torch.equal(a, b) for a, b in zip(ring_k, ring_ref))
     assert torch.equal(mask_k.view(torch.int16), mask_ref.view(torch.int16))
@@ -565,13 +581,13 @@ def test_build_both_dispatch(monkeypatch):
     assert calls == [("C", "S", "mask", "pos_v", "f_rows", 2, 4, MTP.NH, MTP.RING)]
     calls.clear()
     monkeypatch.setenv("DSV41_DRAFT_STATEFUSE", "0")
-    with pytest.raises(_Stop):
+    with pytest.raises(_Stop):  # allow-pytest.raises: the test's own sentinel, not a device error
         ds.build_both("pos_v", "f_rows")
     assert calls == ["stock"]
     calls.clear()
     ds.rope.sharded = True
     monkeypatch.setenv("DSV41_DRAFT_STATEFUSE", "1")
-    with pytest.raises(_Stop):
+    with pytest.raises(_Stop):  # allow-pytest.raises: the test's own sentinel, not a device error
         ds.build_both("pos_v", "f_rows")
     assert calls == ["stock"]
 
@@ -726,7 +742,9 @@ def test_router_pre_dispatch(monkeypatch, on):
     calls = []
     monkeypatch.setattr(MTP, "ttnn", _Rec(calls, ttnn))
     monkeypatch.setattr(DF, "router_pre_ok", lambda *a: True)
-    monkeypatch.setattr(DF, "router_pre", lambda lg, z, b, **kw: (calls.append(f"router_pre {kw}"), (_T(calls), _T(calls)))[1])
+    monkeypatch.setattr(
+        DF, "router_pre", lambda lg, z, b, **kw: (calls.append(f"router_pre {kw}"), (_T(calls), _T(calls)))[1]
+    )
     monkeypatch.setattr(RS, "router_select", lambda *a: (calls.append("router_select"), ("w", "i"))[1])
     gte = object.__new__(MTP.DraftGate)
     gte.k, gte.E, gte.scale = 3, 128, 1.5
@@ -754,7 +772,11 @@ def test_conf_quant_dispatch(monkeypatch, on):
     d = object.__new__(cls)
     d.T_d = 10
     d._conf_quant(_T(calls))
-    want = ["conf_quant 10 65535.0"] if on else ["slice", "sigmoid", "multiply", "reshape", "to_layout", "typecast", "reshape"]
+    want = (
+        ["conf_quant 10 65535.0"]
+        if on
+        else ["slice", "sigmoid", "multiply", "reshape", "to_layout", "typecast", "reshape"]
+    )
     assert calls == want, calls
 
 
@@ -769,8 +791,26 @@ def _okey(x):  # draft_kernels/argtile.cpp / pair_tok.cpp key()
 
 
 _SPECIAL_BITS = [
-    0x00000000, 0x80000000, 0x00000001, 0x80000001, 0x007FFFFF, 0x807FFFFF, 0x00800000, 0x80800000, 0x3F800000, 0xBF800000,
-    0x7F7FFFFF, 0xFF7FFFFF, 0x7F800000, 0xFF800000, 0x7F800001, 0xFF800001, 0x7FC00000, 0xFFC00000, 0x7FFFFFFF, 0xFFFFFFFF,
+    0x00000000,
+    0x80000000,
+    0x00000001,
+    0x80000001,
+    0x007FFFFF,
+    0x807FFFFF,
+    0x00800000,
+    0x80800000,
+    0x3F800000,
+    0xBF800000,
+    0x7F7FFFFF,
+    0xFF7FFFFF,
+    0x7F800000,
+    0xFF800000,
+    0x7F800001,
+    0xFF800001,
+    0x7FC00000,
+    0xFFC00000,
+    0x7FFFFFFF,
+    0xFFFFFFFF,
 ]
 
 
@@ -778,7 +818,9 @@ def test_order_key_matches_argmax_greater():
     """key(a) > key(b) is argmax_float32_greater(a, b) for every pair of special patterns (zeros, denormals, infinities, NaNs of both signs)
     and random patterns."""
     g = torch.Generator().manual_seed(5)
-    vals = _SPECIAL_BITS + [int(v) & 0xFFFFFFFF for v in torch.randint(-(2**31), 2**31 - 1, (300,), generator=g).tolist()]
+    vals = _SPECIAL_BITS + [
+        int(v) & 0xFFFFFFFF for v in torch.randint(-(2**31), 2**31 - 1, (300,), generator=g).tolist()
+    ]
     for a in vals:
         for b in vals:
             assert (_okey(a) > _okey(b)) == _argmax_greater(a, b), (hex(a), hex(b))
@@ -932,7 +974,18 @@ def test_head_argpack_dispatch(monkeypatch, on):
     if on:
         want = ["argtile", "allgather 1 3 ['lean_ag']", "pair_tok 16160"]
     else:
-        want = ["to_layout", "argmax", "gather", "typecast", "concat", "to_layout", "allgather 1 3 []", "to_layout", "slice", "slice"]
+        want = [
+            "to_layout",
+            "argmax",
+            "gather",
+            "typecast",
+            "concat",
+            "to_layout",
+            "allgather 1 3 []",
+            "to_layout",
+            "slice",
+            "slice",
+        ]
         want += ["argmax", "gather", "typecast", "multiply", "add", "typecast", "reshape"]
     assert calls == want, calls
 
@@ -996,7 +1049,13 @@ def test_accept_integer_model(U, n):
         pos = torch.randint(0, 1 << 20, (T,), generator=g)
         fv = [-1.0, -1.0, 0.0, -0.0, 1.0, float(n - 1), float(n + 2)]
         force = torch.tensor([fv[int(torch.randint(0, len(fv), (1,), generator=g))] for _ in range(U)]).reshape(U, 1)
-        cap = None if seed % 3 == 0 else torch.tensor([float(torch.randint(0, n + 1, (1,), generator=g)) if seed % 2 else 99.0 for _ in range(U)]).reshape(U, 1)
+        cap = (
+            None
+            if seed % 3 == 0
+            else torch.tensor(
+                [float(torch.randint(0, n + 1, (1,), generator=g)) if seed % 2 else 99.0 for _ in range(U)]
+            ).reshape(U, 1)
+        )
         keff = 2 if seed % 5 == 0 else None
         s = _accept_stock(a, x, pos, force, cap, keff, U, n)
         k = _accept_kernel(a, x, pos, force, cap, keff, U, n)
@@ -1088,7 +1147,9 @@ def test_head_norm_dispatch(monkeypatch, on):
     calls = []
     monkeypatch.setattr(DH, "ttnn", _Rec(calls, ttnn))
     monkeypatch.setattr(DF, "head_norm_ok", lambda x, ms, w: True)
-    monkeypatch.setattr(DF, "head_norm_apply", lambda x, ms, w, eps: (calls.append(f"head_norm_apply {eps}"), _T(calls))[1])
+    monkeypatch.setattr(
+        DF, "head_norm_apply", lambda x, ms, w, eps: (calls.append(f"head_norm_apply {eps}"), _T(calls))[1]
+    )
     h = object.__new__(DH.DSV41DeviceHead)
     h.norm_w, h.head_w, h.eps, h.ckc, h.ckc32 = _T(calls), _T(calls), 1e-6, None, None
     s = _T(calls)
@@ -1165,7 +1226,9 @@ def test_head_collfuse_dispatch(monkeypatch, case):
 @pytest.mark.parametrize("T", [4, 6, 8, 12, 16, 24])
 def test_collfuse_offsets(T):
     """Word offsets of hc_writer.cpp: row 0 of a collapse tile (words 0..15 face 0, 256..271 face 1) lands at row t of the gathered tile, word
-    (((t >> 4) << 11) + ((t & 15) << 6)) >> 2 (+256 for the face 1 half); equal to the fp32 tile layout's offsets of (t, 0..15) / (t, 16..31)."""
+    (((t >> 4) << 11) + ((t & 15) << 6)) >> 2 (+256 for the face 1 half); equal to the fp32 tile layout's offsets of (t, 0..15) / (t, 16..31).
+    """
+
     def off(r, c):
         return ((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15)
 
@@ -1179,7 +1242,8 @@ def test_collfuse_offsets(T):
 @pytest.mark.parametrize("case", ["on", "on_tapcat", "not_ok"])
 def test_tapmean_dispatch(monkeypatch, case):
     """DSV41_SPEC_TAPMEAN: the verify loops write each tap into the bf16 hidden with tap_hidden (tap index, the first tap's hidden passed on)
-    and _hidden returns that hidden; taps tap_hidden does not take go through the stock mean (and tap_concat under DSV41_SPEC_TAPCAT)."""
+    and _hidden returns that hidden; taps tap_hidden does not take go through the stock mean (and tap_concat under DSV41_SPEC_TAPCAT).
+    """
     from models.demos.blackhole.deepseek_v41_flash.tt import spec_decoder as SD
 
     for fl in FLAGS:
@@ -1214,6 +1278,7 @@ def test_tapmean_dispatch(monkeypatch, case):
 def test_tapmean_offsets():
     """tm_reader.cpp reads bytes 0..255 and 1024..1279 of each fp32 tile: exactly rows 0..3 (the 4 streams) of the tile layout; tm_writer.cpp
     gathers row 0 like hc_writer.cpp (test_collfuse_offsets)."""
+
     def off(r, c):
         return (((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15)) * 4
 
@@ -1226,6 +1291,7 @@ def test_tapmean_offsets():
 def test_collfuse_k_padding(KW):
     """hc_reader.cpp zeroes word (c >> 4) * 256 + (c & 15) of each pre tile for c in [KW, 32): exactly the tile layout's elements (0, c >= KW),
     row 0 of the stock pad_last_ktile<Float32, KW> pattern (the only row of pre whose product the writer keeps)."""
+
     def off(r, c):
         return ((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15)
 
@@ -1238,6 +1304,7 @@ def test_collfuse_k_padding(KW):
 def test_colltail_offsets(T):
     """Byte offsets of ct_reader.cpp: source (face 0 row 0, face 1 row 0) at 0 / 1024, destination row t at ((t >> 4) << 11) + ((t & 15) << 6)
     (+1024 for the face 1 half) equal the tile layout's offsets of element (t, 0) / (t, 16) in fp32."""
+
     def off(r, c):  # fp32 tile: 4 faces of 16 x 16, face order (0,0) (0,1) (1,0) (1,1)
         return (((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15)) * 4
 
@@ -1247,11 +1314,11 @@ def test_colltail_offsets(T):
     assert off(0, 0) == 0 and off(0, 16) == 1024
 
 
-
 @pytest.mark.parametrize("case", ["off", "on", "on_chunked", "on_not_ok"])
 def test_tapcat_dispatch(monkeypatch, case):
     """DSV41_SPEC_TAPCAT: the verify loops' taps stay [T,1,1,D] (no reshape) and _hidden builds the bf16 hidden with tap_concat; the chunked
-    loop's [1,1,T,D] taps and taps tap_concat does not take go through the stock concat + typecast (raw taps reshaped first)."""
+    loop's [1,1,T,D] taps and taps tap_concat does not take go through the stock concat + typecast (raw taps reshaped first).
+    """
     from models.demos.blackhole.deepseek_v41_flash.tt import spec_decoder as SD
 
     for fl in FLAGS:
