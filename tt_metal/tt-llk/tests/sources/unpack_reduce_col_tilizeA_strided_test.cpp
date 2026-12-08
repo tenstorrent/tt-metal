@@ -193,16 +193,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     TEST_TENSOR_SHAPE(tensor_shape, in0_face_r_dim, FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
 
     const std::uint32_t tile_size = tensor_shape.total_tensor_size();
-    const std::uint32_t num_faces = tensor_shape.total_num_faces();
     const bool partial_face       = tensor_shape.face_r_dim < FACE_R_DIM;
-    constexpr bool narrow_tile    = false;
 
     {
         START_PERF_MEASURE("INIT")
-        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, tile_size, tensor_shape.face_r_dim, tensor_shape.total_col_dim(), num_faces, partial_face, narrow_tile);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(
-            formats.pack_dst, tensor_shape.face_r_dim, tensor_shape.total_col_dim(), num_faces, partial_face, narrow_tile);
+        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, tile_size, tensor_shape, partial_face);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, tensor_shape, partial_face);
         _llk_pack_reduce_mask_config_<REDUCE_DIM>(tensor_shape);
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PackMode::Default>(tensor_shape);
         PROFILER_SYNC();
