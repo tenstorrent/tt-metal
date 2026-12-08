@@ -1,0 +1,8 @@
+R1 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f4-eu-s44-c1-raw.mp4 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f3-eu-s44-c1-raw.mp4
+R2 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f4-eu-s44-c2-raw.mp4 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f3-eu-s44-c2-raw.mp4
+R3 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f4-eu-s44-c3-raw.mp4 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f3-eu-s44-c3-raw.mp4
+R4 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f4-eu-s44-c4-raw.mp4 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f3-eu-s44-c4-raw.mp4
+F1 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f4-eu-s44-c1-raw.mp4 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f3r1-2e-s44-c1-raw.mp4
+F2 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f4-eu-s44-c2-raw.mp4 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f3r1-2e-s44-c2-raw.mp4
+F3 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f4-eu-s44-c3-raw.mp4 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f3r1-2e-s44-c3-raw.mp4
+F4 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f4-eu-s44-c4-raw.mp4 /home/smarton/fasth3/private/fast-vs-full/headturn/chained/clips/srv-fafl-10-f3r1-2e-s44-c4-raw.mp4

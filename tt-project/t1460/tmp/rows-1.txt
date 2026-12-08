@@ -1,0 +1,8 @@
+ROWS fast-stream chained 1/3 (task #1460). ErosMax v1t, face scene, seed 44, first+last, 10 s 1344x768, four chained clips an arm (clip k starts on the last frame of clip k-1; end pictures in turn). The rule's CHAINED TEST block was written first and is unchanged. R = one pass of 3 Euler forwards, S = one pass of 4 (as served), F = fast recipe (3 small + 1 refine). Join crops and difference videos opened: they agree with the rows.
+VERDICT: R holds 6 of the 7 chained lines. The 7th, join detail, holds at the mouth and misses narrowly at the cheek at join 2: 15.3 % against 15.1 (S 10.1 + 5). No flash of R's own at any join; R looks like S. F is worse than R on that row at every join.
+Joins 1 2 3, R | S | F:
+luma step (grey levels) 5.44 5.62 5.54 | 5.05 5.18 5.24 | 4.88 4.95 4.72
+cheek detail change (%) 12.5 15.3 6.0 | 8.4 10.1 3.2 | 15.1 22.6 16.1
+mouth detail change (%) 54.2 16.1 54.1 | 52.8 23.8 56.5 | 45.1 20.8 44.7
+saturation step (%) 2.24 2.36 2.40 | 2.91 2.79 2.91 | 1.88 2.28 2.21
+largest frame step (grey levels) 5.97 6.15 6.12 | 5.61 5.79 5.81 | 5.37 5.45 5.28

@@ -75,13 +75,13 @@ E=$TT_DIT_CACHE_DIR/minimax-h3
 ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162  # float32, the tree's default
 LEAF=$E/comfy_pruned_${STEM}_$(stat -Lc %s $H3_TRANSFORMER_FILE 2>/dev/null)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 O=$RO/out/$LABEL
-export T1460_ROOT=$O T1460_LABEL=$LABEL T1460_CASES=$RO/cases.json T1460_FRAMES=$R/frames T1460_PLAN=$PLAN T1460_OPT=$OPT
+export T1460_ROOT=$O T1460_LABEL=$LABEL T1460_CASES=$RO/cases.json T1460_FRAMES=$RO/frames T1460_PLAN=$PLAN T1460_OPT=$OPT
 MODEL_DIR=$MINIMAX_H3_MODEL_PATH/transformer
 for f in $H3_TRANSFORMER_FILE $LEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MODEL_DIR \
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
   $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $E/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1 \
   $ENC $MINIMAX_H3_LOWRES_UPSCALER \
-  $T1460_CASES $T1460_FRAMES/ex4-first.png $T1460_FRAMES/ex4-last.png $T1460_FRAMES/ex6-first.png $T1460_FRAMES/ex6-last.png $TT_METAL_CACHE; do
+  $T1460_CASES $T1460_FRAMES/ex4-first.png $T1460_FRAMES/ex4-last.png $T1460_FRAMES/ex6-first.png $T1460_FRAMES/ex6-last.png $T1460_FRAMES/ex2-first.png $T1460_FRAMES/ex2-last.png $TT_METAL_CACHE; do
   [ -e "$f" ] || { echo "T1460_INPUT missing $f"; exit 3; }
 done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1460_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }

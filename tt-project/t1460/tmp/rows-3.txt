@@ -1,0 +1,5 @@
+ROWS fast-stream chained 3/3 (task #1460). Seconds per clip on blx04, warm, beside task #1448's: R 7.99 (7.80, 7.89, 8.29) / 7.81; S 9.75 / 9.72; F 6.95 / 6.56. Gap to 8.0 s: R 0.0-0.2 s inside, F 1.05-1.4 s inside, S 1.7 s over; no open cut named. R's last clip: 8.29 = encoder 0.35 + picture encode 0.18 + 3 forwards 6.20 + audio 0.40 + decode 1.10 + 0.05 host.
+Background (task #990's measure; S's static mask is only 5-10 % of the frame here): swim over S's on S's mask, clips 1-4: R 1.04 0.89 0.74 0.95; F 0.99 1.37 0.69 1.60. Own masks (overlap with S's: R 0.36-0.55, F 0.12-0.34): R 1.07 2.02 1.47 1.12; F 1.94 1.64 0.66 1.91. The chained block has no background line; R would miss the single-clip line (own mask, 1.10) in clips 2-4.
+Not in these clips: serving's stream export (temporal filter, sharpen, frame 0 pinned); no arm is the model card's recipe. VBench: not in (no scoring route off blx04 is up); no row waited.
+Files: /home/smarton/fasth3/private/fast-vs-full/headturn/chained
+Next: R's keys to sulphur as a candidate with the miss stated; arms L and L3 chained, one blx04 job.

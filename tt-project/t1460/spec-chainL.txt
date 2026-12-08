@@ -1,0 +1,7 @@
+ID=t1460-chainL
+TASK=t1460
+CONFIG=t1460-L
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1460
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1460/runL1460.sh L 570 fafl-10-f4-eu-s44-c1,fafl-10-f4-eu-s44-c2,fafl-10-f4-eu-s44-c3,fafl-10-f4-eu-s44-c4,fafl-10-f3-eu-s44-c1,fafl-10-f3-eu-s44-c2,fafl-10-f3-eu-s44-c3,fafl-10-f3-eu-s44-c4 -

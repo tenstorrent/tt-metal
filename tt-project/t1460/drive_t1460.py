@@ -207,7 +207,7 @@ def _numbers(profile):
 
 def clip_of(token):
     # task 1249: f<small forwards>r<full forwards> names a split of the two-pass arm (r2 or r3; no r = the card's 3)
-    m = re.fullmatch(r"(ex4|ex1|ex6|mo|fa)(s|fl|t)-(4|6|10)-f(1|2|3|4|5|6|8|12|49)(?:r(1|2|3))?-(eu|lc|ga|gb|2p|2e|al|ah|bb|e8|f8|d|s1|s2|s3)-s(\d+)(-w|-b|-wb|-c[1-4])?", token)
+    m = re.fullmatch(r"(ex4|ex1|ex6|ex2|mo|fa)(s|fl|t)-(4|6|10)-f(1|2|3|4|5|6|8|12|49)(?:r(1|2|3))?-(eu|lc|ga|gb|2p|2e|al|ah|bb|e8|f8|d|s1|s2|s3)-s(\d+)(-w|-b|-wb|-c[1-4])?", token)
     assert m, f"bad plan token {token}"
     case, shape, dur, forwards, arm, seed = m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), m.group(6), int(m.group(7))
     refine = int(m.group(5) or REFINE)

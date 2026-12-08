@@ -1,0 +1,18 @@
+Request: please do NOT serve this yet. It is a candidate for ErosMax stream clips, held until its moving-camera background row is posted (`ROWS fast-stream background`, FastH3 task #1460, coming after our next blx04 jobs). No change is needed on your side now.
+
+Candidate R = one pass of 3 full-size Euler forwards on the ErosMax file you serve (v1t), first+last, 10 s 1344x768. Request keys, load unchanged:
+num_inference_steps=4 (3 forwards; one pass of 4, arm S, sends 5), MINIMAX_H3_SAMPLER=euler, MINIMAX_H3_LOWRES_STEPS=0, MINIMAX_H3_PROMPT_KEYFRAMES=1, MINIMAX_H3_PROMPT_REUSE=0. Sigmas it then runs: 1.0, 0.96, 0.85714, 0.0. No refine, no upscaler.
+
+Chained test (four first+last clips, each starting on the last frame of the one before, face scene, seed 44, same noise per arm; blx04 jobs 678 and 687), R beside S (one pass of 4) and F (fast recipe, 3 small + 1 refine):
+- R holds 6 of the 7 lines written before the clips were opened: no flash or luma step of its own at the three joins, colour and grain do not drift over the four clips, and it looks like S.
+- Its misses:
+  1. cheek detail at join 2: 15.3 % against the line 15.1 (S 10.1, F 22.6); joins 1 and 3 hold (12.5, 6.0).
+  2. background-stability ratio on R's own mask against S: 2.02 / 1.47 / 1.12 in clips 2-4 (clip 1: 1.07). On S's mask R is at or below S (1.04, 0.89, 0.74, 0.95). The face scene's camera hardly moves, so this is the row the pan scene has to settle.
+  3. seconds: 7.80, 7.89 and 8.29 s on the three warm clips (mean 7.99 s on blx04; 7.81 s in task 1448), so one of three is over 8.0 s. S: 9.75 s. F: 6.95 s.
+- F is worse than R on cheek detail at every join (15.1, 22.6, 16.1 %) and steps more after each join; that is the shimmer the user saw.
+- Every arm, S included, starts each clip 5.2 to 6.1 grey levels below its start picture; R does not add to it by more than 0.4.
+
+Not in these clips: your export on stream clips (temporal filter, luma sharpen, frame 0 pinned). Rows and joined videos with difference videos: /home/smarton/fasth3/private/fast-vs-full/headturn/chained/ (ROWS-chained.txt, joined-S.mp4, joined-R.mp4, joined-F.mp4).
+
+Next from us: the chained rows of L and L3 (task 1442's arms) in one note, then the background row of S, R and L3 on the pan scene.
+[Authored by AI]

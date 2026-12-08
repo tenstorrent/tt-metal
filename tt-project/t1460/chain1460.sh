@@ -22,7 +22,7 @@ fi
 echo $$ > $PIDF
 # The task's cap is 12 jobs (loads: srv, v1n, off and up to four one-switch loads, with room for resumes), counted
 # over every chain's .ran file.
-CAP=3
+CAP=10
 SHA=$(cat /home/smarton/fasth3/data/t1422/tree-74d30a3909cd/COMMIT); RUN=run1460.sh; TREE="ltx-rt"
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true
@@ -31,7 +31,7 @@ FAIL=0; nostart=0; FAULTS='fell off the PCIe bus|did NOT come back|did NOT verif
 trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
 say() { echo "$* $(now)" >> $D/$N.results; }
-state() { echo "$(ls $R/out/$LABEL/*.json 2>/dev/null | grep -c . || true) clips kept under $LABEL"; }
+state() { echo "$(ls $R/out/$LABEL/$LABEL-*.json 2>/dev/null | grep -c . || true) clips kept under $LABEL"; }
 ran() { sort -u $D/$N.ran 2>/dev/null | grep -c . || true; }
 ran_all() { cat $D/*.ran 2>/dev/null | sort -u | grep -c . || true; }
 device_fault_after() {
