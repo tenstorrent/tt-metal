@@ -50,7 +50,10 @@ def serve_env(B: int, *, weights_root: str = DEFAULT_ROOT, off: bool = False, va
         "MESH_DEVICE": "(1,4)",
         "ARCH_NAME": "blackhole",
         "QWEN4_WEIGHTS_ROOT": weights_root,
+        # S1 audit F1: the engine-ready handshake (worker init + model load + warmups) defaults to 600 s; a cold-cache boot is 5-10 min (the S2 cap is 15)
+        "VLLM_ENGINE_READY_TIMEOUT_S": "3600",
     }
+    # S1 audit F5: QWEN4_PREFILL_STRICT=1 (a post-capture allocation raises instead of logging) is deliberately NOT here: a raise would kill a production engine; the S2 window script sets it.
     return env | levers.catalog_env(B, off=off, va=va)
 
 

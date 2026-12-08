@@ -50,6 +50,8 @@ def test_the_catalog_env_passes_the_drift_guard_with_va_off_and_every_lever_list
     assert levers.check_levers(B, env) == []
     assert env["QWEN4_VERDICT_ADVANCE"] == "0"  # D-330 4
     assert set(env) >= set(levers.lever_names()) - levers.PARAMS
+    assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"  # S1 audit F1: cold boot 5-10 min vs the 600 s default
+    assert "QWEN4_PREFILL_STRICT" not in env  # S1 audit F5: window-only, never a production default
     off = launch.serve_env(B, off=True)
     assert all(off[n] == "0" for n in levers.lever_names() if n not in levers.PARAMS)  # the bisect entry
 
@@ -66,6 +68,7 @@ def test_the_command_line_prints_only_shell_lines():
     lines = run.stdout.splitlines()
     assert lines and all(line.startswith(("export ", "vllm serve ")) for line in lines), lines[:3]
     assert lines[-1].startswith("vllm serve ") and "--max-num-seqs 4 " in lines[-1]
+    assert "export VLLM_ENGINE_READY_TIMEOUT_S=3600" in lines
 
 
 def test_other_batches_are_not_served(expect_error):
