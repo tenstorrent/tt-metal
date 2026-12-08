@@ -247,3 +247,27 @@ Exact next step (a wake):
    `ttp checks --target origin/ltx-rt`; ponytail lane on the land head; `ttp push --detach`; landed note (names the
    skipped hook); `bin/fasth3-gap-row`; sulphur note; `ttp obligation receipt o569`. Then 59c3debd2a7d alone if its
    rows pass.
+
+## 02:24 PST 12-08 (run 5543): chain C launched, hand-off
+
+- Five test files on head 59c3debd2a7d (`tmp/pt-c6-all.log`): 324 passed, 3 skipped.
+- Chain C runs detached: `chain1488c` (log `tt-project/state/runs/5543/chain1488c.log`, pid file
+  `tt-project/t1488/chain1488c.pid`); it sleeps until chain 1's RESULT.txt ends with `CHAIN1488 DONE`.
+  If its driver is gone with no RESULT15.txt, relaunch the same command (it adopts its jobs).
+- `tt-project/t1488/wake1488.sh` (the hand-off's retry_when) now also exits 0 when RESULT15.txt is done and
+  `/home/smarton/fasth3/data/t1488/READ15` does not exist (touch it after the read), or when chain C's driver is gone.
+- GitHub from blx04 at 02:20 PST: `git ls-remote origin` fails: ssh finds no identity for GitHub here (the agent is
+  not forwarded) and GitHub answers with its access-rights line. No key, login or tunnel is made for it
+  (coordinator, 00:15 PST). Local origin/ltx-rt is 9ef37adb150f (12-07 13:23 PST) and has no Flash pipeline file.
+- VBench: `fasth3-score-bean up` at 02:15 PST: neither Beanfield host answers (rc 255). Nothing scored.
+- The spread arm for 15 s (rule addendum 2): two dense runs at the same rung give the same bytes (the 10 s OFF arm
+  equals 1474's D, 3 of 3), so the second dense arm must sit at the other padded length: rung 113664 with no floor.
+  Task 1474's rig can do it: label `flashld*` sets `T1474_LADDER=${T1474_RUNGS:-73728,75776,77824}`
+  (`tt-project/t1474/run1474.sh:63`, tree `/home/smarton/fasth3/data/t1474/tree-5335e68f5e7e`), so the job needs
+  `T1474_RUNGS=113664`, a new label (e.g. flashld15, never overwrite flashld1) and plan
+  `wex4s-n362-f6-e-s44,ex4s-n362-f6-e-s44,ex4s-n362-f6-e-s42,ex4s-n362-f6-e-s43`. No spec of 1474 has used
+  T1474_RUNGS yet, and its rig writes under /home/smarton/fasth3/data/t1474/out: use a copy of the rig that writes
+  under /home/smarton/fasth3/data/t1488 instead. Needed only if a 15 s picture row misses its line.
+- Rung 111616 cells (15 s text, 15 s first keyframe) and 5 s first keyframe: not started. They need their own rule
+  addendum before clips, a spread arm at another padded length, and `_request_ladder` cannot switch a preset rung by
+  request kind as it is (111616 serves all kinds at 15 s).
