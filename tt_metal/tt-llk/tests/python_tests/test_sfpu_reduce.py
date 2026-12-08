@@ -28,7 +28,6 @@ from helpers.llk_params import (
 from helpers.logger import logger
 from helpers.param_config import (
     get_num_blocks_and_num_tiles_in_block,
-    input_output_formats,
     parametrize,
 )
 from helpers.perf.core import create_test_or_perf_config
@@ -83,6 +82,15 @@ def get_format_input_bounds(formats: InputOutputFormat) -> list[tuple[int, int]]
 def get_supported_reduce_axioms(
     pool_type: ReducePool, formats: InputOutputFormat
 ) -> list[MathOperation]:
+    # UInt16 MAX/MIN is column-only. Wormhole rejects a row reduce outright, at the REDUCE_COL
+    # static_assert in calculate_reduce_max_min_uint16. Blackhole compiles it but is no better off:
+    # without a 32-bit dest the UINT16 load trips the row MAX/MIN static_assert, and with one it
+    # routes through the INT32 sign-magnitude row path, which never masks UInt16's high bits.
+    if (
+        pool_type in (ReducePool.Max, ReducePool.Min)
+        and formats.input_format == DataFormat.UInt16
+    ):
+        return [MathOperation.ReduceColumn]
     # Row reduce (REDUCE_ROW) supports SUM/MAX/MIN for every format and AVG for float formats only
     # (the row AVG divisor is the runtime column count, which only the float reciprocal-multiply
     # divides exactly; integer AVG stays column-only). See ckernel_sfpu_reduce.h::calculate_reduce.
@@ -98,12 +106,62 @@ def get_supported_reduce_axioms(
     return [MathOperation.ReduceColumn]
 
 
+# Base data formats exercised by the reduce suite.
+REDUCE_BASE_FORMATS = [
+    DataFormat.Float32,
+    DataFormat.Int32,
+    DataFormat.UInt32,
+    DataFormat.UInt16,
+    DataFormat.Float16_b,
+]
+
+# Float32 and Int32 are the formats ttnn routes to the SFPU reduce. UInt16 and UInt32 take separate
+# kernel paths (the unsigned MAX/MIN order maps, and the UInt16 column kernel), so they are timed too
+# rather than assumed to track their signed twins. Float16_b shares the Float32 paths, so it is left
+# to the functional suite.
+REDUCE_PERF_FORMATS = [
+    DataFormat.Float32,
+    DataFormat.Int32,
+    DataFormat.UInt32,
+    DataFormat.UInt16,
+]
+
+
+def reduce_format_pairs(
+    pool_type: ReducePool, base_formats: list[DataFormat]
+) -> list[InputOutputFormat]:
+    """Input/output format pairs for the reduce suite.
+
+    A UInt16 Sum/Average reduction can exceed the UInt16 range: a single 32-wide tile row/column
+    sums up to 32 values, and a multi-tile row reduction sums even more (e.g. 128 columns of up to
+    1000 reaches ~128000 >> 65535). To avoid output overflow we widen the OUTPUT to UInt32 for those
+    cases; the SFPU already accumulates in 32-bit and stores the full word into a 32-bit (fp32) dest.
+    Every other case keeps input == output.
+    """
+    widening = pool_type in (ReducePool.Sum, ReducePool.Average)
+    return [
+        (
+            InputOutputFormat(fmt, DataFormat.UInt32)
+            if (widening and fmt == DataFormat.UInt16)
+            else InputOutputFormat(fmt, fmt)
+        )
+        for fmt in base_formats
+    ]
+
+
+def get_reduce_formats(pool_type: ReducePool) -> list[InputOutputFormat]:
+    return reduce_format_pairs(pool_type, REDUCE_BASE_FORMATS)
+
+
+def get_reduce_perf_formats(pool_type: ReducePool) -> list[InputOutputFormat]:
+    """Perf sweep pairs. Same widening as the functional suite, so every timed case is one that
+    test_sfpu_reduce validates: a UInt16 Sum timed as UInt16->UInt16 would use a store mode
+    (pack_low16) that nothing checks for correctness."""
+    return reduce_format_pairs(pool_type, REDUCE_PERF_FORMATS)
+
+
 SFPU_REDUCE_PERF_SWEEP = dict(
-    # Float32 and Int32 are the formats ttnn routes to the SFPU reduce.
-    formats=input_output_formats(
-        [DataFormat.Float32, DataFormat.Int32],
-        same=True,
-    ),
+    formats=get_reduce_perf_formats,
     dest_acc=[DestAccumulation.Yes],
     pool_type=[ReducePool.Max, ReducePool.Sum, ReducePool.Average],
     mathop=get_supported_reduce_axioms,
@@ -313,36 +371,6 @@ def get_reduce_extents(
     return [15, TILE_DIM]  # thin sanity slice for non-Int32 formats
 
 
-# Base data formats exercised by the reduce suite.
-REDUCE_BASE_FORMATS = [
-    DataFormat.Float32,
-    DataFormat.Int32,
-    DataFormat.UInt32,
-    DataFormat.UInt16,
-    DataFormat.Float16_b,
-]
-
-
-def get_reduce_formats(pool_type: ReducePool) -> list[InputOutputFormat]:
-    """Input/output format pairs for the reduce suite.
-
-    A UInt16 Sum/Average reduction can exceed the UInt16 range: a single 32-wide tile row/column
-    sums up to 32 values, and a multi-tile row reduction sums even more (e.g. 128 columns of up to
-    1000 reaches ~128000 >> 65535). To avoid output overflow we widen the OUTPUT to UInt32 for those
-    cases; the SFPU already accumulates in 32-bit and stores the full word into a 32-bit (fp32) dest.
-    Every other case keeps input == output.
-    """
-    widening = pool_type in (ReducePool.Sum, ReducePool.Average)
-    return [
-        (
-            InputOutputFormat(fmt, DataFormat.UInt32)
-            if (widening and fmt == DataFormat.UInt16)
-            else InputOutputFormat(fmt, fmt)
-        )
-        for fmt in REDUCE_BASE_FORMATS
-    ]
-
-
 # Relative precision (unit roundoff) of the floating-point dest/output formats.
 # bf16 has 7 explicit mantissa bits, fp16 has 10, fp32 has 23.
 _FLOAT_FORMAT_EPS = {
@@ -433,18 +461,6 @@ def test_sfpu_reduce(
 ):
 
     skip_if_32bit_input_without_dest_acc(formats, dest_acc)
-
-    if (
-        mathop == MathOperation.ReduceRow
-        and pool_type in (ReducePool.Max, ReducePool.Min)
-        and formats.input_format == DataFormat.UInt16
-    ):
-        pytest.skip(
-            reason="UInt16 row MAX/MIN is unsupported by the kernel: without a 32-bit dest it loads "
-            "with UINT16 (rejected by the row MAX/MIN static_assert), and with a 32-bit dest it routes "
-            "through the INT32 sign-magnitude row path, which does not mask UInt16's high bits and "
-            "returns garbage. Column UInt16 MAX/MIN (the ttnn-exercised path) is still covered."
-        )
 
     if (
         formats.input_format == DataFormat.UInt16

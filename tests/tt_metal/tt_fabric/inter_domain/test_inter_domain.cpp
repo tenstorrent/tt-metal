@@ -183,7 +183,11 @@ void run(Mode mode) {
     ASSERT_TRUE(*domain < 256 && *peer_domain < 256) << "pattern() keeps a domain id in one byte";
     const fs::path dir(dir_env);
 
-    SetFabricConfig(FabricConfig::FABRIC_2D);
+    // TT_INTER_DOMAIN_FABRIC: FABRIC_2D by default, or a torus
+    const char* fabric_env = std::getenv("TT_INTER_DOMAIN_FABRIC");
+    const auto fabric = enchantum::cast<FabricConfig>(fabric_env ? fabric_env : "FABRIC_2D");
+    ASSERT_TRUE(fabric.has_value()) << "unknown TT_INTER_DOMAIN_FABRIC " << fabric_env;
+    SetFabricConfig(*fabric);
     auto mesh =
         distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
     const auto& control_plane = MetalContext::instance().get_control_plane();
