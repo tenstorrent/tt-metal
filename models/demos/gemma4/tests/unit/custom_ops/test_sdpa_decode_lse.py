@@ -52,7 +52,12 @@ import ttnn
 from models.demos.gemma4.custom_ops.sdpa_decode_lse import SdpaDecodeLse
 from models.demos.gemma4.custom_ops.sdpa_decode_lse import planner as P
 from models.demos.gemma4.custom_ops.sdpa_prefill_splitk.op import SdpaPrefillSplitK
-from models.demos.gemma4.tt.attention.prefill import _lse_column, pair_prefill_contribution
+from models.demos.gemma4.tt.attention.prefill import (
+    PAIR_PREFILL_Q_CHUNK,
+    _lse_column,
+    pair_prefill_contribution,
+    pair_prefill_k_chunk,
+)
 
 SINGLE_CHIP = [pytest.param(1, {"fabric_config": ttnn.FabricConfig.DISABLED}, id="single-chip")]
 # the pair: one (1, 2) mesh, fabric as test_factory.parametrize_mesh_with_fabric opens multi-chip meshes (the op
@@ -74,6 +79,8 @@ gated = pytest.mark.skipif(
 # (mesh, parts, axis, Hq, B, pos, cfg) of the 12B on the (1, 4) row
 CI_SUBSET = {(1, 4, 4095, "stock"), (1, 4, 4095, "fp32_dest"), (4, 4, 4095, "stock"), (4, 4, 4095, "fp32_dest")}
 GROUP_CI_SUBSET = {((1, 4), 4, 1, 16, 1, 32767, "fp32_dest")}
+# the pair merge (incl. the pair-split prefill's 128-token K chunk against one page per chunk): (B, pos, cfg)
+PAIR_MERGE_CI_SUBSET = {(1, 4095, "fp32_dest")}
 
 
 def _subset_marks(key, subset):
@@ -452,9 +459,14 @@ def test_sdpa_decode_lse_matches_stock_and_torch(mesh_device, device_params, B, 
     assert torch.equal(out2[live], out[live]) and torch.equal(lse2[live], lse[live])
 
 
-@gated
-@pytest.mark.parametrize("B, pos", [(1, 100), (1, 4095), (1, 65536), (4, 4095), (4, 65536)])
-@pytest.mark.parametrize("cfg", ["stock", "fp32_dest"])
+@pytest.mark.parametrize(
+    "B, pos, cfg",
+    [
+        pytest.param(B, pos, cfg, id=f"B{B}-pos{pos}-{cfg}", marks=_subset_marks((B, pos, cfg), PAIR_MERGE_CI_SUBSET))
+        for B, pos in ((1, 100), (1, 4095), (1, 65536), (4, 4095), (4, 65536))
+        for cfg in ("stock", "fp32_dest")
+    ],
+)
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=True)
 def test_sdpa_decode_lse_pair_merge_matches_full(mesh_device, device_params, B, pos, cfg, reset_seeds):
     """The pair split on one chip: half A attends keys [0, mid) (same table, cur_pos = mid - 1), half B keys
@@ -569,22 +581,21 @@ def test_sdpa_decode_lse_pair_merge_matches_full(mesh_device, device_params, B, 
         # merged over the splits with statistics
         if n_blk >= 2:
             _, tt_row = case.tensors(cur_pos, half_table[row : row + 1].contiguous())
+            pf_kw = dict(num_kv_heads=1, block_size=BLOCK, compute_kernel_config=pf_ckc, causal=False, merge_stats=True)
+            k_pre = pair_prefill_k_chunk(n_blk * BLOCK, BLOCK)  # the served K chunk: two pages where they divide
             pf_halves.append(
                 SdpaPrefillSplitK.op(
-                    pf_tt_q,
-                    tk,
-                    tv,
-                    tt_row,
-                    0,
-                    num_kv_heads=1,
-                    block_size=BLOCK,
-                    k_chunk_size=BLOCK,
-                    compute_kernel_config=pf_ckc,
-                    causal=False,
-                    k_chunks=n_blk,
-                    merge_stats=True,
+                    pf_tt_q, tk, tv, tt_row, 0, k_chunk_size=k_pre, k_chunks=n_blk * BLOCK // k_pre, **pf_kw
                 )
             )
+            if k_pre != BLOCK:  # one page per K chunk: the same attention
+                o_pg, st_pg = SdpaPrefillSplitK.op(
+                    pf_tt_q, tk, tv, tt_row, 0, k_chunk_size=BLOCK, k_chunks=n_blk, **pf_kw
+                )
+                pcc_pg = _pcc(case.host(o_pg)[0].float(), case.host(pf_halves[-1][0])[0].float())
+                assert pcc_pg >= 0.9999, f"k {k_pre} vs one page per K chunk pcc {pcc_pg:.6f}"
+                o_pg.deallocate(True)
+                st_pg.deallocate(True)
             tt_row.deallocate(True)
         for t in (out, stats, tt_pos, tt_tab, tk, tv):
             t.deallocate(True)
@@ -624,7 +635,8 @@ def test_sdpa_decode_lse_pair_merge_matches_full(mesh_device, device_params, B, 
             0,
             num_kv_heads=1,
             block_size=BLOCK,
-            k_chunk_size=BLOCK,
+            q_chunk_size=PAIR_PREFILL_Q_CHUNK,
+            k_chunk_size=pair_prefill_k_chunk(128, BLOCK, q_chunk=PAIR_PREFILL_Q_CHUNK),  # the served causal call
             compute_kernel_config=pf_ckc,
             splits=1,
             merge=False,

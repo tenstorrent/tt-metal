@@ -53,6 +53,11 @@ namespace ttnn::operations::experimental::moe_block::routed_experts_combine {
 
 // Circular buffer indices on the combine's cores (disjoint from the flat expert's cores; all bound to the arena).
 inline constexpr uint8_t kCbInj = 0, kCbRow = 1, kCbMeta = 2, kCbTab = 3, kCbAcc = 4, kCbOut = 5, kCbW = 6;
+// CB_FINISHED: the accumulator-local index of each finished token, compute -> writer, one a page in the order the
+// tokens finish; the writer puts the matching CB_OUT row at output row index * A + accumulator. CB_SYNC: one page the
+// compute pushes from its pack thread and waits on in its unpack thread, so the unpacker reads a finished token's sum
+// only once the packer has stored it. (Index 8 is the ports' kCbTabP.)
+inline constexpr uint8_t kCbFinished = 7, kCbSync = 9;
 
 // What the combine is planned from (k3 TtK3TokenSplitMoE.__init__: combine_auto on the flat plan's free cores).
 struct CombinePlanInputs {
@@ -84,7 +89,11 @@ struct CombinePlan {
     uint32_t snap_step_bits = 0;  // fp32 bits of the combine's snap step q (0: off)
     uint32_t home_tokens = 0;     // home tokens a chip (S)
     uint32_t row_elements = 0;    // row width, bf16 elements (W)
+    uint32_t top_k = 0;           // the router's top-k: the rows every real token gets (written out after the last)
     RowSlot row_slot;
+    uint32_t row_pieces =
+        1;  // fabric packets a row (split rows: the fewest whose pieces + the trailer fit the payload)
+    uint32_t row_headers = kNumHeaders;  // a port's rotating headers a destination (row_header_count(row_pieces))
     StateLayout state;
     uint32_t accumulator_count = 0;              // accumulators a chip (A)
     uint32_t max_tokens_per_accumulator = 0;     // home tokens an accumulator sums at most (ceil(S / A))
@@ -118,9 +127,9 @@ struct CombinePlan {
     uint32_t accumulator_table_offset = 0, accumulator_table_bytes = 0;  // the per-chip accumulator table's staging
     uint32_t port_table_cb_offset = 0, accumulator_table_cb_offset = 0;  // CB_TAB on the ports / accumulators
     // the accumulators' CBs: rows (CB_ROW), meta (CB_META), the sums (CB_ACC: int32 with the snap, else fp32), output
-    // (CB_OUT), weights (CB_W)
+    // (CB_OUT), weights (CB_W), the finished tokens' indices (CB_FINISHED), the pack -> unpack sync (CB_SYNC)
     uint32_t row_cb_offset = 0, meta_cb_offset = 0, accumulator_fp32_offset = 0, output_cb_offset = 0,
-             weight_cb_offset = 0;
+             weight_cb_offset = 0, finished_cb_offset = 0, sync_cb_offset = 0;
     uint32_t local_ring_offset = 0;  // the accumulators' local ring
 
     PortCores port_core;  // (chip, dir, link) -> logical core
@@ -208,6 +217,7 @@ CombineHandles add_combine_program(
 std::vector<uint32_t> resolve_l1_args(const CombineHandles& h, const CombineBuffers& bufs);
 
 // The sender's DRAM header cache page bytes (N x NH routed headers + a 64 B key).
-inline uint32_t hcache_page_bytes(uint32_t N) { return N * kNumHeaders * kHeaderStride + 64; }
+// (sized for the most headers a port can have: row_header_count)
+inline uint32_t hcache_page_bytes(uint32_t N) { return N * kNumHeadersSplit * kHeaderStride + 64; }
 
 }  // namespace ttnn::operations::experimental::moe_block::routed_experts_combine

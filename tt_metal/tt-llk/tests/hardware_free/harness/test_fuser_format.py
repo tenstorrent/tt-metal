@@ -182,9 +182,20 @@ def _variant_id(monkeypatch, tmp_path, state):
     else:
         monkeypatch.setenv("LLK_FUSER_FORMAT", state)
     monkeypatch.setenv("PATH", str(tmp_path))
-    config = SimpleNamespace(pipeline=[], same_fields="x")
-    FuserConfig.generate_variant_hash(config)
+    config = _hash_config(FuserConfig)
+    config.generate_variant_hash()
     return config.variant_id
+
+
+def _hash_config(FuserConfig):
+    """An empty fused case, built the way the fuser builds one."""
+    from fuser.fuser_config import GlobalConfig
+    from fuser.operand import OperandRegistry
+    from helpers.chip_architecture import ChipArchitecture
+
+    return FuserConfig(
+        [], GlobalConfig(architecture=ChipArchitecture.QUASAR), OperandRegistry(), []
+    )
 
 
 def test_variant_id_follows_the_format_state(tmp_path, monkeypatch):
@@ -208,8 +219,8 @@ def _fake_formatter(tmp_path, name, version):
 
 def _fused_build(tmp_path, monkeypatch, artefacts):
     """One generate_and_build_test of a stub pipeline, device compile replaced by a file write."""
-    from fuser.fuser_config import FuserConfig
-    from fuser.kernel_generator import FusedKernelGenerator
+    from fuser.fuser_config import FuserConfig, GlobalConfig
+    from fuser.operand import OperandRegistry
     from helpers.chip_architecture import ChipArchitecture
     from helpers.test_config import CoverageBuild, ProfilerBuild, TestConfig
 
@@ -250,7 +261,7 @@ def _fused_build(tmp_path, monkeypatch, artefacts):
         TestConfig, "resolve_compile_options", lambda self: ("", tmp_path / "l.ld", "")
     )
     monkeypatch.setattr(
-        FusedKernelGenerator, "generate_all", lambda self: {"math": "int f();\n"}
+        kernel_generator, "generate_kernels", lambda config: {"math": "int f();\n"}
     )
     monkeypatch.setattr(TestConfig, "INFRA_TESTING", False)
     monkeypatch.setattr(TestConfig, "ARTEFACTS_DIR", artefacts, raising=False)
@@ -261,20 +272,14 @@ def _fused_build(tmp_path, monkeypatch, artefacts):
     monkeypatch.setenv("LLK_HOME", str(tmp_path / "llk"))
     (tmp_path / "sync").mkdir(exist_ok=True)
 
-    config = FuserConfig.__new__(FuserConfig)
-    config.global_config = SimpleNamespace(
-        architecture=ChipArchitecture.QUASAR,
-        regenerate_cpp=True,
-        profiler_enabled=False,
+    config = FuserConfig(
+        [],
+        GlobalConfig(architecture=ChipArchitecture.QUASAR, regenerate_cpp=True),
+        OperandRegistry(),
+        [],
     )
-    config.pipeline = []
-    config.same_fields = "x"
-    config.skip_build_header = True
     config.coverage_build = CoverageBuild.No
     config.profiler_build = ProfilerBuild.No
-    config.compile_time_formats = True
-    config.requires_vector_ext = False
-    config.requires_device_print = False
     config.OPTIONS_ALL = ""
     config.ARTEFACTS_DIR = artefacts
     config.test_name = "fused/case.cpp"
@@ -324,6 +329,6 @@ def _variant_id_on_path(monkeypatch):
     from fuser.fuser_config import FuserConfig
 
     monkeypatch.delenv("LLK_FUSER_FORMAT", raising=False)
-    config = SimpleNamespace(pipeline=[], same_fields="x")
-    FuserConfig.generate_variant_hash(config)
+    config = _hash_config(FuserConfig)
+    config.generate_variant_hash()
     return config.variant_id

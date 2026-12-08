@@ -62,7 +62,7 @@ jobs:
         shell:
           run:
             - mkdir -p "$TT_METAL_CACHE" test-reports
-            - ulimit -n 4096; tt-metalium-validation-basic --gtest_output=xml:test-reports/
+            - tt-metalium-validation-basic --gtest_output=xml:test-reports/
   - id: runtime-basic-p150b-asan
     name: Runtime basic p150b (ASan)
     checkout: false
@@ -122,4 +122,4 @@ jobs:
         shell:
           run:
             - mkdir -p "$TT_METAL_CACHE" test-reports
-            - ulimit -n 4096; tt-metalium-validation-basic --gtest_output=xml:test-reports/
+            - tt-metalium-validation-basic --gtest_output=xml:test-reports/

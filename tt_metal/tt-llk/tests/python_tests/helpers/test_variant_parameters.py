@@ -8,6 +8,7 @@ import struct
 from abc import ABC, abstractmethod
 from ctypes import c_uint32
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 from .chip_architecture import ChipArchitecture, get_chip_architecture, quasar_variant
 from .format_config import DataFormat
@@ -69,6 +70,10 @@ def fp32_bits(value: float) -> int:
 
 @dataclass
 class TemplateParameter(ABC):
+    # False for a perf-report label that emits no code: it stays out of the variant id, so a
+    # runtime() axis cannot split a compile group.
+    in_variant_hash: ClassVar[bool] = True
+
     @abstractmethod
     def convert_to_cpp(self) -> str:
         pass
@@ -325,6 +330,19 @@ class SFPU_TERNARY_SCALAR(TemplateParameter):
 
 
 @dataclass
+class MM_THROTTLE(TemplateParameter):
+    """``#define MM_THROTTLE <level>``: builds the throttled-matmul fallback of the WH SFPU kernels
+    that otherwise advance Dest through ADDR_MOD_6. ``eltwise_unary_sfpu_test.cpp`` also writes a
+    hostile ADDR_MOD_6 between the op's init and its body, as a throttled matmul would.
+    """
+
+    level: int = 1
+
+    def convert_to_cpp(self) -> str:
+        return f"#define MM_THROTTLE {self.level}"
+
+
+@dataclass
 class SFPU_CLOBBER_LREGS(TemplateParameter):
     """Fill the SFPU registers with garbage before the op's init (``clobber_sfpu_lregs()``).
 
@@ -521,6 +539,37 @@ class SFPU_RELU_MAX_THRESHOLD(TemplateParameter):
 
 
 @dataclass
+class SFPU_RELU_MAX_INT_THRESHOLD(TemplateParameter):
+    """Integer threshold for relu_max on Int32, emitted as its two's-complement uint32.
+
+    A macro for the same reason as :class:`SFPU_RELU_MIN_INT_THRESHOLD`; unset keeps the
+    dispatcher's 5. The field name is unique across classes (test_perf_header_gate.py).
+    """
+
+    relu_max_int_threshold: int = 5
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_RELU_MAX_INT_THRESHOLD {self.relu_max_int_threshold & 0xFFFFFFFF}u"
+
+
+@dataclass
+class SFPU_CLAMP_INT32_BOUNDS(TemplateParameter):
+    """clamp_tile_int32 bounds, emitted as two's-complement uint32 macros.
+
+    A macro pair because the dispatcher selects on ``#ifdef``; unset keeps its [-1000, 1000].
+    """
+
+    clamp_int32_min: int = -1000
+    clamp_int32_max: int = 1000
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"#define SFPU_CLAMP_INT32_MIN {self.clamp_int32_min & 0xFFFFFFFF}u\n"
+            f"#define SFPU_CLAMP_INT32_MAX {self.clamp_int32_max & 0xFFFFFFFF}u"
+        )
+
+
+@dataclass
 class SFPU_UNARY_MAX_MIN_SCALAR(TemplateParameter):
     """Unary max/min scalar, emitted as fp32 bits (float) or two's-complement int32 (int).
     A macro because the dispatcher selects on ``#ifdef``; unset keeps its 0.0f / 1000 default.
@@ -560,6 +609,19 @@ class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
         if not self.compute_api_kernels:
             return ""
         return "#define SFPU_COMPUTE_API_KERNELS 1"
+
+
+@dataclass
+class SFPU_TEST_ITERATIONS(TemplateParameter):
+    """Quasar unary harness: SFPU iterations per face (llk_defs ``SFPU_ITERATIONS`` when omitted).
+
+    A macro because sfpu_operations_quasar.h falls back on ``#ifndef``, like RAND_SEED.
+    """
+
+    sfpu_test_iterations: int = 8
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_TEST_ITERATIONS {self.sfpu_test_iterations}"
 
 
 @dataclass
@@ -789,6 +851,16 @@ class CUSTOM_MM_UNINIT(TemplateParameter):
                 f"constexpr std::uint32_t BLOCK_MOP_NUM_FACES = {self.block_mop_num_faces}u;",
             ]
         )
+
+
+@dataclass
+class CUSTOM_MM_CLEAR_SRC(TemplateParameter):
+    """``CUSTOM_MM_CLEAR_SRC``: the clear_src the custom_mm / compressed_custom_mm unpack and math inits run with."""
+
+    clear_src: bool = True
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool CUSTOM_MM_CLEAR_SRC = {str(self.clear_src).lower()};"
 
 
 @dataclass
@@ -1280,6 +1352,12 @@ class TOPK(TemplateParameter):
     # Rank-stamped only: rank tag field width in the value word's low bits (16 for bf16 values,
     # narrower for fp32 keys whose low mantissa bits are zero).
     topk_tag_bits: int = 16
+    # Local sort as two calls split at this phase (0: one call); the second call resumes at it.
+    topk_split_phase: int = 0
+    # Re-run the topk init between the two split calls (fresh replay recording).
+    topk_split_reinit: bool = False
+    # Optional second split (0: none): the middle call runs [topk_split_phase, topk_split_phase2).
+    topk_split_phase2: int = 0
 
     def convert_to_cpp(self) -> str:
         lines: list[str] = [
@@ -1291,6 +1369,9 @@ class TOPK(TemplateParameter):
             f"constexpr bool TOPK_FUSED_STABLE = {str(self.topk_fused_stable).lower()};",
             f"constexpr bool TOPK_RANK_STAMPED = {str(self.topk_rank_stamped).lower()};",
             f"constexpr std::uint32_t TOPK_TAG_BITS = {self.topk_tag_bits};",
+            f"constexpr int TOPK_SPLIT_PHASE = {self.topk_split_phase};",
+            f"constexpr bool TOPK_SPLIT_REINIT = {str(self.topk_split_reinit).lower()};",
+            f"constexpr int TOPK_SPLIT_PHASE2 = {self.topk_split_phase2};",
         ]
         return "\n".join(lines)
 
@@ -1304,8 +1385,11 @@ class TOPK(TemplateParameter):
             "bool TOPK_FUSED_STABLE;",
             "bool TOPK_RANK_STAMPED;",
             "std::uint32_t TOPK_TAG_BITS;",
+            "int TOPK_SPLIT_PHASE;",
+            "bool TOPK_SPLIT_REINIT;",
+            "int TOPK_SPLIT_PHASE2;",
         ]
-        return "\n".join(lines), "IIII???I"
+        return "\n".join(lines), "IIII???Ii?i"
 
 
 @dataclass
@@ -1481,6 +1565,7 @@ class TOPK_XL(TemplateParameter):
     chunk_base: int = 0
     fused_e2e: bool = False
     seg_base: int = 0
+    first_chunk: int = 0
     sort_mode: TopKXLSortMode = TopKXLSortMode.Dispatch
     lsb_row_major: bool = False
     reinit_after_copy: bool = False
@@ -1502,6 +1587,7 @@ class TOPK_XL(TemplateParameter):
             f"constexpr std::uint32_t TOPK_XL_CHUNK_BASE = {self.chunk_base};",
             f"constexpr bool TOPK_XL_FUSED_E2E = {str(self.fused_e2e).lower()};",
             f"constexpr std::uint32_t TOPK_XL_SEG_BASE = {self.seg_base};",
+            f"constexpr std::uint32_t TOPK_XL_FIRST_CHUNK = {self.first_chunk};",
             f"constexpr std::uint32_t TOPK_XL_SORT_MODE = {self.sort_mode.value};",
             f"constexpr bool TOPK_XL_LSB_ROW_MAJOR = {str(self.lsb_row_major).lower()};",
             f"constexpr bool TOPK_XL_REINIT_AFTER_COPY = {str(self.reinit_after_copy).lower()};",
@@ -1727,19 +1813,24 @@ class BLOCK_MAX8_PARAMS(RuntimeParameter):
 
 @dataclass
 class BLOCK_MAX8_FPU_PARAMS(RuntimeParameter):
-    """Number of FPU block-max calls per DST acquire and the optional DST denormal probe."""
+    """Number of FPU block-max calls per DST acquire, the optional DST denormal probe, and the out-of-place entry point."""
 
     calls: int
     inject_denormal: int
+    out_of_place: int = 0
 
     def convert_to_cpp(self):
         return (
             f"constexpr unsigned FPU_CALLS = {self.calls};"
             f"constexpr unsigned INJECT_DENORMAL = {self.inject_denormal};"
+            f"constexpr unsigned OUT_OF_PLACE = {self.out_of_place};"
         )
 
     def convert_to_struct_fields(self):
-        return "unsigned FPU_CALLS; unsigned INJECT_DENORMAL;", "II"
+        return (
+            "unsigned FPU_CALLS; unsigned INJECT_DENORMAL; unsigned OUT_OF_PLACE;",
+            "III",
+        )
 
 
 def generate_input_dim(
@@ -2079,6 +2170,8 @@ class SRCA_REUSE_COUNT(RuntimeParameter):
 
 @dataclass
 class PARTIAL_FACE(RuntimeParameter):
+    # Only PARTIAL_FACE_PACK is read by C++ sources. PARTIAL_FACE_A/B/MATH are perf-schema-only: they
+    # feed the partial_a/partial_b/partial_face_math perf columns (see helpers/perf/test_schemas.py).
     partial_a: bool = False
     partial_face_pack: bool = False
     partial_b: bool = False
@@ -2358,7 +2451,11 @@ class RELU_TYPE(TemplateParameter):
 
     ``RELU_CONFIG`` packs the mode together with a threshold, so this states the mode on its own.
     It is a template, not a runtime parameter, because every runtime field is serialised to L1.
+    It stays out of the variant id, so ids that differ only in it share one ELF where it is swept
+    as a ``runtime()`` axis (``test_pack_quasar``).
     """
+
+    in_variant_hash = False
 
     relu_type: PackerReluType = PackerReluType.NoRelu
 

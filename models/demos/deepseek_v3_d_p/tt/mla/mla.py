@@ -22,15 +22,15 @@ from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
 )
 from models.demos.deepseek_v3_d_p.tt.mla.mla_config import MLA_AGMM_CONFIG, MLA_MATMUL_CONFIG, MLA_SDPA_CONFIG
 from models.demos.deepseek_v3_d_p.tt.mla.rope import identity_rope_tensors_indexed
-from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import (
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
     SAME_CHUNK_NEXT_LAYER,
-    PushStep,
-    SparseKvPushPart,
-    sparse_kv_push_supported,
+    PresendStep,
+    SparseKvDispatchPart,
+    sparse_kv_dispatch_supported,
 )
 from models.demos.deepseek_v3_d_p.tt.mla.utils import block_norm_program_config, l1_if_fits, llama4_scale_host
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, resolve_per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology, resolve_per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     MlaKvCache,
     MlaKvCacheFormat,
@@ -78,6 +78,16 @@ class ttMLA:
     def replicates_wkv_b1(config, tp_factor: int, has_indexer: bool) -> bool:
         """Layers on the early-Q path run wkv_b1 over every head, so they load it replicated."""
         return has_indexer and ttMLA.reshards_heads_to_seq(tp_factor)
+
+    @staticmethod
+    def uses_all_to_all_matmul(config, tp_factor: int, has_indexer: bool, is_blackhole: bool) -> bool:
+        """Early-Q sparse layers on a TP group of 4 on Blackhole run the early-Q stem and wkv_b2 as
+        ttnn.experimental.all_to_all_matmul (a 4-chip group over 2 fabric links); every other layer runs the TTNN chain.
+        Those layers load wkv_b2 replicated (every head on every chip, no TP shard): the converse call applies it to
+        this chip's tokens for every head before the exchange. DRAM: one full copy a chip instead of the TP shard, net
+        +3/4 of the full bfloat8_b weight per layer: +6.4 MiB for GLM-5.3 (64 x 512 x 256), +4.8 MiB for Kimi K3.1
+        (96 x 512 x 128)."""
+        return is_blackhole and tp_factor == 4 and ttMLA.replicates_wkv_b1(config, tp_factor, has_indexer)
 
     @staticmethod
     def merges_qkv_a(config, tp_factor: int, kv_only: bool, has_indexer: bool) -> bool:
@@ -147,6 +157,7 @@ class ttMLA:
         device: ttnn.MeshDevice | None = None,
         kv_only: bool = False,
         replicate_wkv_b1: bool = False,
+        replicate_wkv_b2: bool = False,
         tp_shard_q_a_norm: bool = False,
     ) -> dict | None:
         """
@@ -163,6 +174,8 @@ class ttMLA:
             device: None for cache-only (build cache), mesh_device for load to device
             replicate_wkv_b1: every head's wkv_b1 on every chip (see replicates_wkv_b1), cached as
                 ``layer_{i}.mla_repl.wkv_b1``. A cache build writes it beside the TP-sharded file.
+            replicate_wkv_b2: every head's wkv_b2 on every chip instead of the TP shard (see uses_all_to_all_matmul),
+                cached as ``layer_{i}.mla_repl.wkv_b2`` beside the TP-sharded file, as wkv_b1.
             tp_shard_q_a_norm: add each chip's TP slice of q_a_layernorm, cached as ``layer_{i}.mla_tp.q_a_layernorm``.
 
         Returns:
@@ -220,9 +233,9 @@ class ttMLA:
         mem = ttnn.DRAM_MEMORY_CONFIG if device else None
         has_host_weights = bool(state_dict) and "q_a_layernorm.weight" in state_dict
 
-        def _wkv_b1_as(mapper, name, on_device=True):
+        def _head_weight_as(weight, mapper, name, on_device=True):
             return ttnn.as_tensor(
-                wkv_b1,
+                weight,
                 device=device if on_device else None,
                 dtype=ttnn.bfloat8_b,
                 layout=ttnn.TILE_LAYOUT,
@@ -232,27 +245,28 @@ class ttMLA:
                 cache_dump_mode=weight_cache_dump_mode(),
             )
 
-        def _wkv_b1():
-            if not replicate_wkv_b1:
-                return _wkv_b1_as(mapper_tp1, _cache_name("wkv_b1"))
+        def _head_weight(weight, wname, replicate):
+            """wkv_b1 / wkv_b2 [1, heads, ...]: TP-sharded over the heads, or every head on every chip (`replicate`)."""
+            if not replicate:
+                return _head_weight_as(weight, mapper_tp1, _cache_name(wname))
 
             def _tensorbin(name):
                 return name and Path(f"{name}_dtype_{ttnn.bfloat8_b.name}_layout_{ttnn.TILE_LAYOUT.name}.tensorbin")
 
-            repl_name = _cache_name("wkv_b1", "mla_repl")
+            repl_name = _cache_name(wname, "mla_repl")
             repl_file = _tensorbin(repl_name)
-            tp1_file = _tensorbin(_cache_name("wkv_b1"))
+            tp1_file = _tensorbin(_cache_name(wname))
             if device is None or has_host_weights or (repl_file and repl_file.exists()):
                 if (device is None or (has_host_weights and cache_path)) and not (tp1_file and tp1_file.exists()):
                     # Any write of the cache keeps the TP-sharded file too: check_cache_complete looks for
                     # it. Written host-side only, so a load from host weights uploads just the replica;
                     # skipped when the file is already there, since as_tensor would only read it back.
-                    _wkv_b1_as(mapper_tp1, _cache_name("wkv_b1"), on_device=False)
-                return _wkv_b1_as(ttnn.ReplicateTensorToMesh(mesh_device), repl_name)
+                    _head_weight_as(weight, mapper_tp1, _cache_name(wname), on_device=False)
+                return _head_weight_as(weight, ttnn.ReplicateTensorToMesh(mesh_device), repl_name)
             # A cache holding only the TP-sharded file: gather the TP shards once, at load. Loading
             # the placeholder through as_tensor would write it to the cache as the weights.
-            logger.info(f"{repl_name}: no replicated wkv_b1 in the cache, gathering TP shards (rebuild to skip)")
-            shard = _wkv_b1_as(mapper_tp1, _cache_name("wkv_b1"))
+            logger.info(f"{repl_name}: no replicated {wname} in the cache, gathering TP shards (rebuild to skip)")
+            shard = _head_weight_as(weight, mapper_tp1, _cache_name(wname))
             full = ttnn.all_gather(shard, dim=1, cluster_axis=tp_axis, memory_config=mem)
             ttnn.deallocate(shard)
             return full
@@ -336,17 +350,8 @@ class ttMLA:
                         cache_file_name=_cache_name("q_b_proj"),
                         cache_dump_mode=weight_cache_dump_mode(),
                     ),
-                    "wkv_b1": _wkv_b1(),
-                    "wkv_b2": ttnn.as_tensor(
-                        wkv_b2,
-                        device=device,
-                        dtype=ttnn.bfloat8_b,
-                        layout=ttnn.TILE_LAYOUT,
-                        memory_config=mem,
-                        mesh_mapper=mapper_tp1,
-                        cache_file_name=_cache_name("wkv_b2"),
-                        cache_dump_mode=weight_cache_dump_mode(),
-                    ),
+                    "wkv_b1": _head_weight(wkv_b1, "wkv_b1", replicate_wkv_b1),
+                    "wkv_b2": _head_weight(wkv_b2, "wkv_b2", replicate_wkv_b2),
                     "o_proj": ttnn.as_tensor(
                         o_proj,
                         device=device,
@@ -410,6 +415,9 @@ class ttMLA:
             device=None,
             kv_only=kv_only,
             replicate_wkv_b1=ttMLA.replicates_wkv_b1(config, mesh_device.shape[tp_axis], resolved_has_indexer),
+            replicate_wkv_b2=ttMLA.uses_all_to_all_matmul(
+                config, mesh_device.shape[tp_axis], resolved_has_indexer, mesh_device.arch() == ttnn.Arch.BLACKHOLE
+            ),
             tp_shard_q_a_norm=ttMLA.uses_q_distnorm(
                 config, mesh_device.shape[tp_axis], kv_only, resolved_has_indexer, use_fused_rmsnorm
             ),
@@ -734,6 +742,9 @@ class ttMLA:
             device=mesh_device,
             kv_only=kv_only,
             replicate_wkv_b1=ttMLA.replicates_wkv_b1(config, self.tp_factor, self._has_indexer),
+            replicate_wkv_b2=ttMLA.uses_all_to_all_matmul(
+                config, self.tp_factor, self._has_indexer, self._is_blackhole
+            ),
             tp_shard_q_a_norm=self._q_distnorm,
         )
         self.kv_a_layernorm_weight = weights["kv_a_layernorm"]
@@ -759,6 +770,14 @@ class ttMLA:
                     self.ccl_num_links,
                 )
         logger.info(f"Loaded {len(weights)} weights in MLA layer {layer_idx} (kv_only={kv_only})")
+        # Fixed per layer: the fused all_to_all_matmul sites or the TTNN chain (uses_all_to_all_matmul). The op runs
+        # Ring only over a wrap link and Linear only without one, so it takes the fabric's TP-axis topology: the
+        # caller's `topology` (tp_ccl_topology) can be Linear on an axis the fabric wraps, which the op refuses.
+        self._use_a2amm = not kv_only and ttMLA.uses_all_to_all_matmul(
+            config, self.tp_factor, self._has_indexer, self._is_blackhole
+        )
+        if self._use_a2amm:
+            self._a2amm_topology = per_axis_topology(mesh_device=mesh_device)[self.tp_axis]
         if self._merge_qkv_a:
             self.qkv_a_proj_weight = self._concat_qkv_a_weight()
 
@@ -802,32 +821,40 @@ class ttMLA:
                 dtype=self.sparse_kv_cache_format.storage_dtype,
                 layout=self.sparse_kv_cache_format.storage_layout,
             )
-        # Shared layers (fed another layer's top-k) receive only the KV rows they reference, pushed by their owners
-        # (sparse_kv_push.py), on meshes the push can route and caches whose blocks it fits; elsewhere they gather the
-        # whole prefix.
-        self._push = None
+        # Shared layers (fed another layer's top-k) receive only the KV rows they reference, sent by sparse_kv_dispatch
+        # (sparse_kv_dispatch.py), on meshes it can route and caches whose blocks it fits; elsewhere they gather the
+        # whole prefix. Only a shared layer, and a layer whose successor in this stage is one (its pre-send), needs the
+        # planner.
+        self._dispatch = None
         # One chip's rows of a chunk: the cache's block-cyclic block.
-        push_stripe_chunk = self.active_seq_len_local // self.tp_factor
-        if self._sparse_kv_gather_buffer is not None and sparse_kv_push_supported(
-            mesh_device, push_stripe_chunk, self._sparse_kv_gather_buffer.shape[2], self.ccl_num_links
+        dispatch_stripe_chunk = self.active_seq_len_local // self.tp_factor
+        next_layer = layer_idx + 1
+        next_in_stage = self.layer_num is not None and next_layer - self._first_layer_idx < self.layer_num
+        next_is_shared = next_in_stage and not next_kv_only and indexer_layer_is_reused(config, next_layer)
+        own_is_shared = not self.kv_only and indexer_layer_is_reused(config, layer_idx)
+        if (
+            self._sparse_kv_gather_buffer is not None
+            and (own_is_shared or next_is_shared)
+            and sparse_kv_dispatch_supported(
+                mesh_device, dispatch_stripe_chunk, self._sparse_kv_gather_buffer.shape[2], self.ccl_num_links
+            )
         ):
             dense = self._sparse_kv_gather_buffer
-            self._push = self.tt_ccl.get_sparse_kv_push_planner(self.ccl_num_links)
-            # The cache's row page as the push reads it: the row, padded to the DRAM alignment.
-            self._push_page_bytes = dense.buffer_aligned_page_size()
-            self._push_stripe_chunk = push_stripe_chunk
+            self._dispatch = self.tt_ccl.get_sparse_kv_dispatch_planner(self.ccl_num_links)
+            self._dispatch_stripe_chunk = dispatch_stripe_chunk
             _, _, query_rows, topk = self.indexer_indices_shape()
-            self._push_geometry = dict(
-                distinct_rows=query_rows * topk, max_rows=dense.shape[2], stripe_chunk=self._push_stripe_chunk
+            self._dispatch_geometry = dict(
+                distinct_rows=query_rows * topk, max_rows=dense.shape[2], stripe_chunk=self._dispatch_stripe_chunk
             )
-            self._push_rows = self._push.buffer_spec(dense, **self._push_geometry).shape[2]
-            # The dense buffer is idle in shared layers, so when the push buffer fits in it, it serves as one parity.
-            # The push buffers are created on the first push (the warm pass, before any trace capture), so models
-            # whose layers all compute their own top-k never allocate one.
-            self._push_reuses_dense = self._push_rows <= dense.shape[2]
+            # (its persistent words, made here: never inside a trace capture)
+            for single_program in (False, True):
+                self._dispatch.dispatch_semaphores(grid_key=(single_program, query_rows))
+            # The dense buffer is idle in shared layers and the compact buffer (at most every cache row) fits in it, so
+            # it serves as one parity. The compact buffer is created on the first dispatch (the warm pass, before any
+            # trace capture).
             # Which buffer a layer reads depends only on the config, so pick it once for this layer and the next (whose
-            # prefix this layer pushes).
-            self._push_buffer_parity = {layer: self._push_parity(layer) for layer in (layer_idx, layer_idx + 1)}
+            # prefix this layer sends).
+            self._dispatch_buffer_parity = {layer: self._dispatch_parity(layer) for layer in (layer_idx, layer_idx + 1)}
         # GLM-5.3 indexer reuse: a "shared" layer is sparse but owns no indexer weights — it reuses the
         # most recent "full" layer's top-k indices, injected at forward, and binds a weight-less
         # ReuseIndexer (never computes). Absent indexer_types (v3.1 / v3.2) every layer is
@@ -844,27 +871,15 @@ class ttMLA:
             requested_overlap_profile = None
 
         self._sparse_mla_overlap = None
-        # A layer whose successor reuses its top-k pushes the successor's prefix rows on a sub-device beside its own
+        # A layer whose successor reuses its top-k sends the successor's prefix rows on a sub-device beside its own
         # sparse_sdpa, leaving the successor only its own chunk's rows. Prefetch when the next layer runs in this
         # pipeline stage (layer_num counts the stage's layers) and reuses this layer's top-k, so its rows are known now.
         # A kv_only successor (next_kv_only) fills its cache and stops before attention, so it reads nothing.
-        # In a packed forward a shared layer also pushes its own next chunk's prefix (PushStep).
-        next_layer = layer_idx + 1
-        next_in_stage = self.layer_num is not None and next_layer - self._first_layer_idx < self.layer_num
-        self._push_next_layer = (
-            self._push is not None
-            and next_in_stage
-            and not next_kv_only
-            and indexer_layer_is_reused(config, next_layer)
-        )
-        self._push_own_layer = (
-            self._push is not None and not self.kv_only and indexer_layer_is_reused(config, layer_idx)
-        )
-        self._push_prefetch_grids = None
-        if self._push_next_layer or self._push_own_layer:
-            query_rows = self.indexer_indices_shape()[2]
-            self._push_prefetch_grids = self._push.grids(query_rows)
-            self._push_prefetch_manager = self._push.prefetch_manager(query_rows)
+        # In a packed forward a shared layer also sends its own next chunk's prefix (PresendStep).
+        self._dispatch_next_layer = self._dispatch is not None and next_is_shared
+        self._dispatch_own_layer = self._dispatch is not None and own_is_shared
+        if self._dispatch_next_layer or self._dispatch_own_layer:
+            self._dispatch_prefetch_manager = self._dispatch.prefetch_manager(self.indexer_indices_shape()[2])
         if requested_overlap_profile is not None:
             if not self._has_indexer or self.kv_only or self._indexer_reuse:
                 # Only a non-kv-only full indexer layer can launch the two independent branches. Shared
@@ -949,6 +964,9 @@ class ttMLA:
             self._attention = self._sparse_chunked_attn
         else:
             self._attention = self._dense_chunked_attn if self.is_chunked else self._dense_single_attn
+        if self._use_a2amm:
+            self._a2amm_q_stem_args = self._build_a2amm_args("q_stem", mesh_device)
+            self._a2amm_wkv_b2_args = self._build_a2amm_args("wkv_b2", mesh_device)
 
     def release_sparse_mla_overlap_manager(self) -> None:
         """Forward shared sparse-MLA overlap teardown to the model-wide TT_CCL owner."""
@@ -1684,29 +1702,34 @@ class ttMLA:
     def _q_stem_seq_sharded(self, tt_q, rope_tensors, kv_actual_isl, seq_len_local, metadata):
         """_q_stem after q_b_proj, for _early_q_reshard: one all-to-all heads -> sequence on the projected rows, the
         head split over all heads, wkv_b1 over all heads on this chip's 1/tp of the rows, then RoPE with the
-        prefix, row-major (into L1 when it fits). Returns [1, H, S/(sp*tp), 576]."""
-        # [1, 1, S/sp, H/tp*qk] -> [1, 1, S/(sp*tp), H*qk]: each TP rank's head columns are contiguous, so the
-        # concatenation is in global head order.
-        q_seq = ttnn.experimental.all_to_all_async_generic(
-            tt_q,
-            in_dim=3,
-            out_dim=2,
-            num_links=self.ccl_num_links,
-            # It and its head split live for one op each: L1 when small (GLM-5.3 640 rows: 5.2 MB).
-            memory_config=(q_stem_mem := l1_if_fits(tt_q.shape, 2, 16 << 20)),
-            cluster_axis=self.tp_axis,
-        )
-        ttnn.deallocate(tt_q)
-        nope_seq, rope_seq = ttnn.experimental.nlp_create_q_heads_split(
-            q_seq,
-            num_heads=self.num_heads,
-            split_head_dim=self.qk_nope_head_dim,
-            memory_config=q_stem_mem,
-        )
-        ttnn.deallocate(q_seq)
-        # wkv_b1 holds every head here (replicate_wkv_b1).
-        prefix = ttnn.linear(nope_seq, self.wkv_b1_weight, **self._early_q_wkv_b1_kwargs(seq_len_local))
-        ttnn.deallocate(nope_seq)
+        prefix, row-major (into L1 when it fits). Returns [1, H, S/(sp*tp), 576]. The all-to-all, head split and
+        wkv_b1 are one all_to_all_matmul call on layers that use it (uses_all_to_all_matmul)."""
+        if self._use_a2amm:
+            prefix, rope_seq = ttnn.experimental.all_to_all_matmul(tt_q, self.wkv_b1_weight, **self._a2amm_q_stem_args)
+            ttnn.deallocate(tt_q)
+        else:
+            # [1, 1, S/sp, H/tp*qk] -> [1, 1, S/(sp*tp), H*qk]: each TP rank's head columns are contiguous, so the
+            # concatenation is in global head order.
+            q_seq = ttnn.experimental.all_to_all_async_generic(
+                tt_q,
+                in_dim=3,
+                out_dim=2,
+                num_links=self.ccl_num_links,
+                # It and its head split live for one op each: L1 when small (GLM-5.3 640 rows: 5.2 MB).
+                memory_config=(q_stem_mem := l1_if_fits(tt_q.shape, 2, 16 << 20)),
+                cluster_axis=self.tp_axis,
+            )
+            ttnn.deallocate(tt_q)
+            nope_seq, rope_seq = ttnn.experimental.nlp_create_q_heads_split(
+                q_seq,
+                num_heads=self.num_heads,
+                split_head_dim=self.qk_nope_head_dim,
+                memory_config=q_stem_mem,
+            )
+            ttnn.deallocate(q_seq)
+            # wkv_b1 holds every head here (replicate_wkv_b1).
+            prefix = ttnn.linear(nope_seq, self.wkv_b1_weight, **self._early_q_wkv_b1_kwargs(seq_len_local))
+            ttnn.deallocate(nope_seq)
         if self._use_nope:
             # Identity rotation: the scalar start 0 indexes the one-slab table on every chunk, so no metadata.
             rope_kwargs = dict(
@@ -1944,6 +1967,53 @@ class ttMLA:
             **self._get_mm_kwargs("wkv_b2", seq_len_local),
         )
 
+    @staticmethod
+    def _compute_descriptor(kernel_config) -> ttnn.ComputeConfigDescriptor:
+        descriptor = ttnn.ComputeConfigDescriptor()
+        descriptor.math_fidelity = kernel_config.math_fidelity
+        descriptor.fp32_dest_acc_en = kernel_config.fp32_dest_acc_en
+        descriptor.math_approx_mode = kernel_config.math_approx_mode
+        return descriptor
+
+    def _build_a2amm_args(self, site: str, mesh_device) -> dict:
+        """The all_to_all_matmul arguments of a call site, built once with the layer for its chunk
+        (active_seq_len_local rows per chip; the layer's other preallocated buffers fix it too): output placement, dtype
+        and math follow the chain's matmul. The resources (the op's global semaphores, kept for the model's life and
+        shared by every layer through TT_CCL) are made here from an input of the call's shape, as
+        preallocate_fused_rmsnorm_resources does: made at construction they sit at the top of L1, while made on a first
+        call mid-forward they land in whatever gap the live tensors leave, and a later program's circular buffers clash
+        with them."""
+        rows = self.active_seq_len_local
+        if site == "q_stem":
+            # q_b_proj's output; the untuned early-Q wkv_b1 carries no compute config (LoFi): the op takes HiFi2.
+            cols = self.num_heads // self.tp_factor * (self.qk_nope_head_dim + self.qk_rope_head_dim)
+            shape, layout = [1, 1, rows, cols], ttnn.TILE_LAYOUT
+            weight, mm = self.wkv_b1_weight, self._early_q_wkv_b1_kwargs(rows)
+            op_args = dict(qk_rope_head_dim=self.qk_rope_head_dim)
+            call_only = dict(rope_memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            # sparse_sdpa's output, [1, H, rows / tp, kv_lora_rank] row-major
+            shape, layout = [1, self.num_heads, rows // self.tp_factor, self.kv_lora_rank], ttnn.ROW_MAJOR_LAYOUT
+            weight, mm = self.wkv_b2_weight, self._get_mm_kwargs("wkv_b2", rows)
+            op_args, call_only = dict(in_dim=2, out_dim=1), {}
+        op_args.update(
+            cluster_axis=self.tp_axis,
+            topology=self._a2amm_topology,
+            num_links=self.ccl_num_links,
+            memory_config=mm["memory_config"],
+            compute_kernel_config=self._compute_descriptor(
+                mm.get("compute_kernel_config", self.default_compute_kernel_config)
+            ),
+        )
+        x = ttnn.empty(
+            shape, dtype=ttnn.bfloat16, layout=layout, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        resources = self.tt_ccl.get_all_to_all_matmul_resources(
+            (site, tuple(shape), tuple(weight.shape)), x, weight, **op_args
+        )
+        ttnn.deallocate(x)
+        return {**op_args, **call_only, "resources": resources}
+
     def _write_kvpe(self, kvpe_cache: MlaKvCache, tt_kvpe: ttnn.Tensor, cache_layer_idx: int) -> None:
         """DENSE single-shot cache fill: write this layer's whole kvpe slot (bf8/TILE, already in the
         cache's dtype/layout via MlaKvCache.pack). Chunked modes (dense + sparse) and sparse single-shot
@@ -2131,8 +2201,10 @@ class ttMLA:
         wkv_b2: it acts in v_head_dim space, and g*(attn @ W_b2) != (g*attn) @ W_b2.
         """
         # o_proj reads it right away (after K3's gate): L1 when small (GLM-5.3 640 rows, bf8: 2.6 MB; K3.1: 3.9 MB;
-        # sized as bf16, an upper bound).
-        v_out_mem = l1_if_fits(attn_out.shape, 2, 8 << 20)
+        # sized as bf16, an upper bound). Only for an o_proj with a fixed program: an auto-configured matmul runs an
+        # L1 input on far fewer cores.
+        o_proj_tuned = self.tp_factor > 1 or self._resolve_mm_cfg("o_proj", seq_len_local) is not None
+        v_out_mem = l1_if_fits(attn_out.shape, 2, 8 << 20) if o_proj_tuned else ttnn.DRAM_MEMORY_CONFIG
         v_out = ttnn.experimental.nlp_concat_heads(attn_out, memory_config=v_out_mem)
         if self._use_gate:
             assert hidden_states is not None, "gated MLA needs hidden_states to compute g_proj"
@@ -2176,13 +2248,13 @@ class ttMLA:
         return_indexer_indices: bool = False,
         metadata: Optional[ttnn.Tensor] = None,
         force_kv_only: bool = False,
-        next_step: "PushStep | str | None" = SAME_CHUNK_NEXT_LAYER,
-        push_new_indices: Optional[bool] = None,
+        next_step: "PresendStep | str | None" = SAME_CHUNK_NEXT_LAYER,
+        new_indices: Optional[bool] = None,
     ) -> "ttnn.Tensor | tuple[ttnn.Tensor, Optional[dict]]":
-        # next_step: the attention step after this one, whose prefix rows this step pushes beside its attention when
-        # that step is a pushed (shared) one. SAME_CHUNK_NEXT_LAYER (one chunk per forward): the next layer's step on
-        # this chunk. A packed forward passes its next step (PushStep), or None for no pre-send.
-        # push_new_indices: whether injected indices are new to the push planner. A pipeline stage's first layer
+        # next_step: the attention step after this one, whose prefix rows this step sends beside its attention when
+        # that step is a dispatched (shared) one. SAME_CHUNK_NEXT_LAYER (one chunk per forward): the next layer's step
+        # on this chunk. A packed forward passes its next step (PresendStep), or None for no pre-send.
+        # new_indices: whether injected indices are new to the dispatch planner. A pipeline stage's first layer
         # receives new ones per forward; in a packed forward only its first step does (None: every call).
         #
         # Trace-safe metadata path: a 3-tuple of 1-element uint32 DRAM tensors (slot_id, actual_start,
@@ -2264,13 +2336,13 @@ class ttMLA:
         # GLM-5.3 reuse: a shared layer receives a prior full layer's top-k indices and skips its own
         # indexer (its ReuseIndexer.forward would raise). Absent injection -> compute as usual.
         selection_state = None
-        # New indices in the shared buffer drop the cached push plan: this layer's indexer rewrites it, and a pipeline
-        # stage's first layer receives it from the previous stage. (Sending the plan along with the indices would let
-        # the next stage skip rebuilding it.)
-        if self.tt_ccl.sparse_kv_push_planner is not None and (
-            indexer_indices is None or (self.layer_idx == self._first_layer_idx and push_new_indices is not False)
+        # New indices in the shared buffer drop the cached dispatch plan: this layer's indexer rewrites it, and a
+        # pipeline stage's first layer receives it from the previous stage. (Sending the plan along with the indices
+        # would let the next stage skip rebuilding it.)
+        if self.tt_ccl.sparse_kv_dispatch_planner is not None and (
+            indexer_indices is None or (self.layer_idx == self._first_layer_idx and new_indices is not False)
         ):
-            self.tt_ccl.sparse_kv_push_planner.invalidate()
+            self.tt_ccl.sparse_kv_dispatch_planner.invalidate()
         if indexer_indices is not None:
             indices = indexer_indices
         elif self._sparse_mla_overlap is not None:
@@ -2443,8 +2515,8 @@ class ttMLA:
         **_,
     ):
         assert indices is not None, "sparse MLA forward requires indexer top-k indices"
-        if injected and self._push is not None:  # fed another layer's top-k: a shared layer
-            return self._sparse_pushed_attn(
+        if injected and self._dispatch is not None:  # fed another layer's top-k: a shared layer
+            return self._sparse_dispatched_attn(
                 next_step=next_step,
                 tt_q=tt_q,
                 tt_kvpe=tt_kvpe,
@@ -2482,7 +2554,7 @@ class ttMLA:
             seq_len_local=seq_len_local,
         )
 
-    def _sparse_pushed_attn(
+    def _sparse_dispatched_attn(
         self,
         *,
         tt_q,
@@ -2497,8 +2569,8 @@ class ttMLA:
         metadata=None,
         next_step=SAME_CHUNK_NEXT_LAYER,
     ):
-        """Sparse attention over only the KV rows `indices` reference, pushed by their owners into a compact buffer.
-        Trace-safe on the metadata path: the KV write, chunk start and pushed slot are all read on device."""
+        """Sparse attention over only the KV rows `indices` reference, sent by their owners into a compact buffer.
+        Trace-safe on the metadata path: the KV write, chunk start and dispatched slot are all read on device."""
         cache_batch_idx, _ = self._prepare_sparse_kv_prefix(
             tt_kvpe=tt_kvpe,
             kvpe_cache=kvpe_cache,
@@ -2513,28 +2585,23 @@ class ttMLA:
         # compact buffer sized from them.
         expected_shape = self.indexer_indices_shape()
         if tuple(indices.shape) != expected_shape:
-            raise ValueError(f"pushed attention needs this chip's top-k {expected_shape}, got {tuple(indices.shape)}")
-        plan = self._sparse_push_plan(indices, kv_actual_isl, metadata)
+            raise ValueError(
+                f"dispatched attention needs this chip's top-k {expected_shape}, got {tuple(indices.shape)}"
+            )
+        plan = self._sparse_dispatch_plan(indices, kv_actual_isl, metadata)
         storage = kvpe_cache.storage
-        # If the previous attention step pushed this step's prefix beside its attention, for these same indices (the
-        # same cached plan), push only the rest into that buffer; otherwise push every needed row.
-        entry = self._push.prefetched.pop(self.layer_idx, None)
+        # If the previous attention step sent this step's prefix beside its attention, for these same indices (the
+        # same cached plan), send only the rest into that buffer; otherwise send every needed row.
+        entry = self._dispatch.prefetched.pop(self.layer_idx, None)
         prefetched = entry is not None and entry[0] is plan
-        parity = entry[1] if prefetched else self._push_buffer_parity[self.layer_idx]
-        part = SparseKvPushPart.REST if prefetched else SparseKvPushPart.ALL
-        self._push.pushes[part.name] += 1
-        compact = ttnn.experimental.sparse_kv_push(
+        parity = entry[1] if prefetched else self._dispatch_buffer_parity[self.layer_idx]
+        part = SparseKvDispatchPart.REST if prefetched else SparseKvDispatchPart.ALL
+        compact = self._kv_send(
             storage,
-            output_tensor=self._push_buffer(parity),
-            table=plan.table,
-            stripe_chunk=plan.stripe_chunk,
-            max_rows=plan.max_rows,
-            part=part,
-            num_links=self.ccl_num_links,
-            sp_axis=self.sp_axis,
-            **self._sparse_push_slot_kwargs(storage, cache_batch_idx, metadata),
-            ready_semaphore=self._push.ready_semaphore,
-            done_semaphore=self._push.done_semaphore,
+            self._dispatch_buffer(parity),
+            plan,
+            part,
+            self._sparse_dispatch_slot_kwargs(storage, cache_batch_idx, metadata),
         )
         return self._finish_sparse_chunked_attn(
             tt_q=tt_q,
@@ -2556,9 +2623,9 @@ class ttMLA:
             compact=True,
         )
 
-    def _sparse_push_slot_kwargs(self, storage, cache_batch_idx, metadata):
-        """Cache slot of a push. On the metadata path it is recomposed on device from the user id tensor, so a captured
-        replay pushes the live slot rather than the captured one."""
+    def _sparse_dispatch_slot_kwargs(self, storage, cache_batch_idx, metadata):
+        """Cache slot of a dispatch. On the metadata path it is recomposed on device from the user id tensor, so a
+        captured replay sends the live slot rather than the captured one."""
         if storage.shape[0] <= 1:
             return {"batch_index": 0}
         if metadata is not None:
@@ -2569,46 +2636,38 @@ class ttMLA:
             )
         return {"batch_index": cache_batch_idx}
 
-    def _push_parity(self, layer_idx):
-        """Which compact buffer `layer_idx` reads: None for the dense gather buffer, else a push buffer's parity. Layer
-        L reads its buffer while L + 1's fills, so consecutive shared layers alternate between two buffers. Counting
-        from the last full layer, even layers use the dense gather buffer (idle outside full layers, so no extra
-        memory) and odd layers the push buffer. When the push buffer does not fit in the dense one (small caches), two
-        push buffers alternate instead."""
-        if not self._push_reuses_dense:
-            return layer_idx % 2
+    def _dispatch_parity(self, layer_idx):
+        """Which compact buffer `layer_idx` reads: None for the dense gather buffer, else a compact buffer's parity.
+        Layer L reads its buffer while L + 1's fills, so consecutive shared layers alternate between two buffers.
+        Counting from the last full layer, even layers use the dense gather buffer (idle outside full layers, so no
+        extra memory) and odd layers the compact buffer."""
         # The global indexer_types keeps pipeline stages in agreement on the parity.
         last_full_layer = layer_idx
         while last_full_layer > 0 and indexer_layer_is_reused(self.config, last_full_layer):
             last_full_layer -= 1
         return None if (layer_idx - last_full_layer) % 2 == 0 else 0
 
-    def _push_buffer(self, parity):
-        """The compact buffer of `parity` (see _push_parity)."""
+    def _dispatch_buffer(self, parity):
+        """The compact buffer of `parity` (see _dispatch_parity)."""
         dense = self._sparse_kv_gather_buffer
         if parity is None:
             return dense
-        return self._push.push_buffer(parity, dense, **self._push_geometry)
+        return self._dispatch.compact_buffer(parity, dense, **self._dispatch_geometry)
 
-    def _sparse_push_plan(self, indices, kv_actual_isl, metadata):
-        """The push plan for `indices`; the planner caches it across the layers that reuse them."""
-        return self._push.plan(
+    def _sparse_dispatch_plan(self, indices, kv_actual_isl, metadata):
+        """The dispatch plan for `indices`; the planner caches it across the layers that reuse them."""
+        return self._dispatch.plan(
             indices,
-            stripe_chunk=self._push_stripe_chunk,
-            page_bytes=self._push_page_bytes,
+            stripe_chunk=self._dispatch_stripe_chunk,
             max_rows=self._sparse_kv_gather_buffer.shape[2],
             chunk_start=kv_actual_isl or 0,
             chunk_start_tensor=metadata[1] if metadata is not None else None,
         )
 
-    def _other_push_parity(self, parity):
-        """The buffer a step's pre-send fills while the step reads `parity`: the other of the pair (dense gather
-        buffer and push buffer 0, or push buffers 0 and 1). A full layer reads the dense buffer (None)."""
-        if parity is None:
-            return 0
-        if self._push_reuses_dense:
-            return None
-        return 1 - parity
+    def _other_dispatch_parity(self, parity):
+        """The buffer a step's pre-send fills while the step reads `parity`: the other of the pair (the dense gather
+        buffer, None, and compact buffer 0). A full layer reads the dense buffer."""
+        return 0 if parity is None else None
 
     def _presend(
         self,
@@ -2623,58 +2682,61 @@ class ttMLA:
         kv_actual_isl,
         metadata,
     ):
-        """The pre-send for `next_step` (see forward): a push of that step's prefix rows (rows of earlier chunks) on
-        the push sub-device, to run beside this step's attention, or None when that step is not a pushed one.
-        Records it in the planner's `prefetched`, so that step pushes only the rest, into the same buffer."""
-        if next_step is None or self._push_prefetch_grids is None or not self._push.presend:
+        """The pre-send for `next_step` (see forward): a send of that step's prefix rows (rows of earlier chunks) on
+        the dispatch sub-device, to run beside this step's attention, or None when that step is not a sent one.
+        Records it in the planner's `prefetched`, so that step sends only the rest, into the same buffer."""
+        if (
+            next_step is None
+            or not (self._dispatch_next_layer or self._dispatch_own_layer)
+            or not self._dispatch.presend
+        ):
             return None
         if next_step == SAME_CHUNK_NEXT_LAYER:
-            if not self._push_next_layer:
+            if not self._dispatch_next_layer:
                 return None
             # Cache slots are user-major, one per layer of the stage, so the next layer's slot is this one + 1.
             if cache_batch_idx % self.layer_num != self.layer_idx - self._first_layer_idx:
                 raise ValueError(
                     f"layer {self.layer_idx} uses cache slot {cache_batch_idx}, not its stage-local slot "
-                    f"{self.layer_idx - self._first_layer_idx} (of {self.layer_num}); slot + 1 would push another "
+                    f"{self.layer_idx - self._first_layer_idx} (of {self.layer_num}); slot + 1 would send another "
                     "layer's KV"
                 )
-            next_step = PushStep(
+            next_step = PresendStep(
                 layer_offset=1, cache_user_id=cache_user_id, kv_actual_isl=kv_actual_isl or 0, metadata=metadata
             )
-            # Consecutive layers alternate buffers by layer (see _push_parity).
-            parity = self._push_buffer_parity[self.layer_idx + 1]
+            # Consecutive layers alternate buffers by layer (see _dispatch_parity).
+            parity = self._dispatch_buffer_parity[self.layer_idx + 1]
         else:
-            if next_step.layer_offset == 0 and not self._push_own_layer:
+            if next_step.layer_offset == 0 and not self._dispatch_own_layer:
                 return None
-            if next_step.layer_offset == 1 and not self._push_next_layer:
+            if next_step.layer_offset == 1 and not self._dispatch_next_layer:
                 return None
-            parity = self._other_push_parity(own_parity)
+            parity = self._other_dispatch_parity(own_parity)
         target_layer_idx = cache_layer_idx + next_step.layer_offset
         if target_layer_idx >= self.layer_num:
             raise ValueError(f"layer {self.layer_idx} pre-sends for cache layer {target_layer_idx} of {self.layer_num}")
         indices = own_indices if next_step.indices is None else next_step.indices
-        plan = self._sparse_push_plan(indices, next_step.kv_actual_isl, next_step.metadata)
-        self._push.prefetched[self.layer_idx + next_step.layer_offset] = (plan, parity)
-        self._push.pushes[SparseKvPushPart.PREFIX.name] += 1
+        plan = self._sparse_dispatch_plan(indices, next_step.kv_actual_isl, next_step.metadata)
+        self._dispatch.prefetched[self.layer_idx + next_step.layer_offset] = (plan, parity)
         storage = kvpe_cache.storage
-        output = self._push_buffer(parity)
-        slot = self._sparse_push_slot_kwargs(
+        output = self._dispatch_buffer(parity)
+        slot = self._sparse_dispatch_slot_kwargs(
             storage, self._cache_batch_idx(next_step.cache_user_id, target_layer_idx), next_step.metadata
         )
-        _, push_grid = self._push_prefetch_grids
-        return lambda: ttnn.experimental.sparse_kv_push(
+        return lambda: self._kv_send(storage, output, plan, SparseKvDispatchPart.PREFIX, slot)
+
+    def _kv_send(self, storage, output, plan, part, slot):
+        """Moves the rows of `plan`'s `part` into `output` (compact layout) on the planner's dispatch grid: REST (after
+        a pre-send) as one program for the mesh, the pre-send and ALL a program per chip."""
+        return self._dispatch.dispatch(
             storage,
-            output_tensor=output,
-            table=plan.table,
-            stripe_chunk=plan.stripe_chunk,
-            max_rows=plan.max_rows,
-            part=SparseKvPushPart.PREFIX,
-            num_links=self.ccl_num_links,
+            output,
+            plan,
+            part,
+            query_rows=self.indexer_indices_shape()[2],
             sp_axis=self.sp_axis,
+            single_program=part == SparseKvDispatchPart.REST,
             **slot,
-            ready_semaphore=self._push.ready_semaphore,
-            done_semaphore=self._push.done_semaphore,
-            core_grid=push_grid,
         )
 
     @contextlib.contextmanager
@@ -2694,11 +2756,13 @@ class ttMLA:
                 self.mesh_device.clear_loaded_sub_device_manager()
 
     def _beside_prefetch(self, prefetch, attention):
-        """Runs attention on sub-device 0 while prefetch pushes on sub-device 1; clearing the manager joins both."""
-        with self._sub_device_manager(self._push_prefetch_manager):
-            # The push first: it waits on its start fence with the other chips, attention needs no one.
+        """Runs attention on sub-device 0 while prefetch sends on sub-device 1; clearing the manager joins both."""
+        with self._sub_device_manager(self._dispatch_prefetch_manager):
+            # The dispatch after attention: its pre-send's enqueue (per-chip programs) would delay attention, and it
+            # contends less with SDPA's start.
+            out = attention()
             prefetch()
-            return attention()
+            return out
 
     def _prepare_sparse_kv_prefix(
         self,
@@ -2755,9 +2819,9 @@ class ttMLA:
         prefetch=None,
     ):
         """Consume joined/finalized branch outputs on the restored default full-grid manager."""
-        # Sparse attention runs over latent V; project to v_head_dim afterwards. The prefix is already
+        # Sparse attention runs over latent V, projected to v_head_dim by _sparse_mla. The prefix is already
         # sliced to this slot (batch-1), so no cache_batch_idx.
-        attn_out = self._sparse_mla(
+        v = self._sparse_mla(
             tt_q,
             kvpe_dev,
             indices,
@@ -2772,8 +2836,6 @@ class ttMLA:
         # sp==1 non-dedup route did produce a genuinely transient slice; with the SP-only gather gone
         # there is no transient buffer here any more.
         ttnn.deallocate(tt_q)
-        v = self._apply_wkv_b2(attn_out, seq_len_local)
-        ttnn.deallocate(attn_out)
         return v
 
     def _select_and_gather_overlapped(
@@ -3078,8 +3140,10 @@ class ttMLA:
         gather page ids by cache_batch_idx * T in-kernel, so no host slot-slice. None → ``kvpe`` is a
         single [1, 1, T, row_width] slot (single-shot path).
 
-        compact: ``kvpe`` is a pushed compact buffer, addressed by the rewritten slots directly (no block-cyclic
-        remap). prefetch: a push to run beside the attention on the push sub-device (see _beside_prefetch)."""
+        compact: ``kvpe`` is a compact buffer, addressed by the rewritten slots directly (no block-cyclic
+        remap). prefetch: a send to run beside the attention on the dispatch sub-device (see _beside_prefetch).
+
+        Returns the attention output projected by wkv_b2, [1, H/tp, S/sp, v_head_dim]."""
         sp = self.sp_factor
         # A row-major q comes from _q_stem_seq_sharded, already sequence-sharded over TP.
         q_seq_ready = q.layout == ttnn.ROW_MAJOR_LAYOUT
@@ -3125,9 +3189,12 @@ class ttMLA:
             f"indexer indices carry {idx.shape[2]} query rows but q has {q_rm.shape[2]}; "
             "the indexer's output_tp_sequence_sharded must match this layer's reshard decision"
         )
-        # k_chunk_size must be a multiple of 32 that divides TOPK (prod TOPK=2048 → 128).
-        k_chunk = next((c for c in (128, 64, 32) if idx.shape[-1] % c == 0), 32)
-        # A compact (pushed) buffer is addressed by slot directly, with no block-cyclic remap.
+        # k_chunk_size must be a multiple of 32 that divides TOPK. Each chunk ends in a flash rescale, so scaled-FP8
+        # KV (staged in L1, see kv_stage in sparse_sdpa_common.hpp) takes 256-key chunks: 3-7% faster than 128 on
+        # GLM-5.3.
+        chunks = (256, 128, 64, 32) if kvpe.format == MlaKvCacheFormat.SCALED_FP8 else (128, 64, 32)
+        k_chunk = next((c for c in chunks if idx.shape[-1] % c == 0), 32)
+        # A compact buffer is addressed by slot directly, with no block-cyclic remap.
         block_cyclic = (
             {}
             if compact
@@ -3169,6 +3236,11 @@ class ttMLA:
             ttnn.deallocate(out)
 
         if transpose_head_to_seq:
+            if self._use_a2amm:
+                # wkv_b2 on this chip's rows for every head, then each chip's heads to it: one converse call.
+                v = ttnn.experimental.all_to_all_matmul(ret, self.wkv_b2_weight, **self._a2amm_wkv_b2_args)
+                ttnn.deallocate(ret)
+                return v
             # Invert the redistribution so the result matches the head-sharded
             # [1, H/tp, S/sp, v_dim] consumed by the epilogue.
             head_sharded = ttnn.experimental.all_to_all_async_generic(
@@ -3181,7 +3253,9 @@ class ttMLA:
             )
             ttnn.deallocate(ret)
             ret = head_sharded
-        return ret
+        v = self._apply_wkv_b2(ret, seq_len_local)
+        ttnn.deallocate(ret)
+        return v
 
     def _gather_kvpe_prefix(
         self,
