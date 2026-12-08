@@ -124,3 +124,27 @@ step table), 721 (ff1/to_qkv LoFi), 791 (to_out), 648 (AdaLN), 1474 (floor 2.40 
 `ROWS flash forward split` (10 s, 15 s), `ttp obligation progress o569`. 6) cut list + result.json `message`
 (gap: dense 15.10 s vs his dense 15.22 matched; vs his sparse 12.87; vs 8.0 s), cells, cells_unrunnable
 (lofi-other-cells, qkv-ff-arms: stop condition), `ttp obligation receipt o569`, `tp-commit --check`.
+
+## 01:42 PST 12-08 (run 5540): job 022 left no CSV, drivers fixed, job 030 (10 s) run, 15 s job sequenced
+- Job 022 (prof1, 10 s, whole clip profiled): `ops.022.csv` 0 bytes, `prof.022.json` fine. Cause: the ops CSV is
+  written only at mesh close, after one `ops-csv` thread decodes what the 288 host FIFOs (32 chips x 9 streams) still
+  hold: up to 7/8 x 128 MiB x 288 = 34 GB at about 63 MB/s (job 702's numbers), about 500 s. The 600 s limit cut the
+  close after 155 s; the broker's health gate then found the chips at the busy clock and reset the box itself.
+- Fix, commit 1a6a5f86165f: a profiled clip raises `PROF.Stop` at `SectionStart audio` (right after forward 6;
+  `T1491_PROF_STOP`), and `run1491.sh` sets `TT_METAL_STREAMING_PROFILER_FIFO_MB=32` for `pr*` labels (close bounded
+  at about 130 s, about 4 s per MiB). The JIT cache `jit_prof` is warm for 243 frames (job 030: denoise starts at 8 s).
+- Op ids (job 022 marks): DenoiseStep k is marked at the END of step k. Step 1 = ids 5010..8899 (set-up, compile,
+  capture; its last 1,125 ids 7774..8899 are the first full forward), steps 2-6 advance 1,125 ids each (8899, 10024,
+  11149, 12274, 13399, 14524). So forward k = ids [opid(step k-1), opid(step k)), NOT a replay of the same ids. The
+  hook records in `prof.<job>.json` (`recs`: [kind m|o, name, object id, id before, id after, depth, seq]) cover every
+  id of every forward (1,117 op records a forward), so names come straight from the records of that forward.
+- Profiled forward 2.19-2.21 s (jobs 022 and 030) against 2.225 s unprofiled: profiler overhead a forward is about 0.
+- Job 030 (prof2, `pr2=ex4s-n243-f6-e-s44`), submitted 01:38 PST: Stop at 01:40:12 PST with 17,472 records, op id
+  14524; then the mesh close writes `/home/smarton/fasth3/data/t1491/out/pr2/ops.030.csv`.
+- `seq3b` (detached, run 5540) waits for `prof2.done` and starts chain `prof3` (`pr3=ex4s-n362-f6-e-s44`, the 15 s
+  job, cold denoise programs) only if prof2 left a non-empty CSV. Jobs used: 014, 022, 030 (3 of 7).
+- Next: 1) check `ops.030.csv` is non-empty, read the `missed` / `capture:` lines of `out/pr2/run.last.log`, how
+  many forwards have rows on all 32 chips (32 MiB FIFOs keep only the newest frames; under one full forward: one
+  more job at 64 MiB). 2) rewrite `split1491.py` for forwards by op-id range from the DenoiseStep marks (median over
+  the complete forwards), run via `fasth3-cpu` with `python -I`, `--out /home/smarton/fasth3/data/t1491/rows/split-10s`.
+  3) same for the 15 s job. 4) reconcile, notes `ROWS flash forward split`, cut list, result.json.
