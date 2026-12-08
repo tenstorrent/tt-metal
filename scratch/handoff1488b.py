@@ -29,17 +29,14 @@ recon = (
 )
 message = "\n\n".join(
     [
-        "Flash with the matmul block-table floor (task #1488), state at 02:25 PST 12-08. Nothing has landed yet.",
+        "Flash with the matmul block-table floor (task #1488), state at 02:20 PST 12-08. Nothing has landed yet.",
         "1. 10 s first + last. "
         + rows10
         + " The independent review of that head found two faults, both fixed in commit "
         + FIX
         + " (on the task branch, not on GitHub yet): the floor's rung now goes only to requests with both a first and a last picture, "
         "so a first-keyframe request keeps the served ladder, and it is on only on Blackhole. CPU tests on the fix: 324 passed, 3 skipped. "
-        "The head changed, so its device test runs again on that exact head: "
-        + chain1
-        + " Not read yet, so the rows above are "
-        "still those of the head before the fix.",
+        "The head changed, so its device test runs again on that exact head: " + chain1,
         "2. 15 s first + last. Prepared as its own commit "
         + C15
         + ": rung 113664 with the floor in place of 120320 (task #1474 "
@@ -97,7 +94,7 @@ res = {
         "Blackhole), both fixed in bd5a77207f8c; the re-review runs on the land head before the push",
         "tests": "bd5a77207f8c: 324 passed, 3 skipped over five test files (tmp/pt-head.log); the new tests on the code before "
         "the fix: 14 failed, 18 passed (tmp/pt-base.log). " + tests15,
-        "device_on_exact_head": "98a330c029b2: jobs 020, 021, 023, 028 read. bd5a77207f8c: " + chain1 + " Not read. "
+        "device_on_exact_head": "98a330c029b2: jobs 020, 021, 023, 028 read. bd5a77207f8c: " + chain1 + " "
         "59c3debd2a7d: no job has run yet.",
         "not_device_tested": "warm-up time and memory of rungs 77824 and 113664; a cold rung after a model switch (adopt); "
         "the difference video end to end and the audio by ear",
@@ -112,6 +109,7 @@ res = {
         "gain_s_per_call": 1.36,
         "author_table_s": 15.22,
         "gap_to_8s_target_s": 7.16,
+        "flash_10s_first_last_on_fix_head_s_per_call": 15.20,
         "flash_15s_first_last_as_served_s": 30.02,
     },
     "artifacts": [
@@ -145,7 +143,7 @@ res = {
         },
     ],
     "context_gaps": [
-        "git fetch of origin/ltx-rt fails on blx04 (GitHub unreachable), so the wake probe reads the local origin/ltx-rt ref: "
+        "git fetch of origin/ltx-rt fails on blx04 (ssh has no identity for GitHub there: the agent is not forwarded), so the wake probe reads the local origin/ltx-rt ref: "
         "whoever lands the Flash port must leave that ref updated, or the landing wake never fires",
     ],
     "followups": [],
