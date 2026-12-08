@@ -1,5 +1,23 @@
 # Task 1464: Flash port, VBench rows of arms S and O (order o569)
 
+State at 18:42 PST 12-07 (run 5393, after the coordinator's update of 18:20 PST: the Beanfield scoring route is open):
+
+- Both exabox Slurm jobs (262934 and 263077) were still PENDING at 18:33 PST (squeue over the shared connection;
+  the node ran another user's job 262447). Their drivers `score1445c` and `score1464b` held the locks on the logs,
+  so I stopped both with `ttp detach --stop ... --why` at 18:35 PST. The scoring route has no withdraw control
+  (`exabox/submit.sh cancel` is for submit.sh runs only), so the two Slurm jobs run to their own end (CPU-only,
+  limits 21 and 14 min) and nothing is read from them. No scancel by hand.
+- All 10 rows (7 of `list-port.txt` + 3 of `list-port2.txt`, the quick rows first) are in
+  `/home/smarton/fasth3/data/t1445/post/vb/list-port-all.txt`, sent with `fasth3-score --list` and no route option:
+  detached job `score1464c` of run 5393, route Beanfield, host yyz2-d26u02
+  (`/mnt/raid/smarton/fasth3-score/runs/1796696766-1769648`). rc file: `tt-project/state/runs/5393/score1464c.rc`.
+- The wait: `probe1464.sh` (passes once score1464c has ended), then `finish1464.sh` posts the note and writes the
+  done hand-off. Likely end about 19:05 PST, conservative 19:30 PST.
+- On a wake: step 1 of "Next step" below; a list that ended with rows missing is started again as
+  `ttp detach score1464d --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list /home/smarton/fasth3/data/t1445/post/vb/list-port-all.txt`.
+
+## Earlier state (run 5370, superseded by the block above)
+
 State at 17:35 PST 12-07 (run 5370): no S or O row is in yet; both scoring jobs wait in Slurm's queue on exabox.
 
 - `score1445c` (run 5345, task 1445's `list-port.txt`, 7 rows): exabox Slurm job 262934 on bh-glx-110-a08u14,

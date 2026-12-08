@@ -304,12 +304,15 @@ def main(argv):
             "status": "done", "no_push": "rows only, no code", "outcome": "kept",
             "summary": "The VBench rows of the Flash port's arms S and O are read and posted as the note `ROWS flash vbench port` (2 parts). "
                        + facts["verdict"] + " " + " ".join(facts["sentences"]) + " " + facts["unknown"]
-                       + " The hand-off was written model-free by tt-project/t1464/finish1464.sh once both scoring lists had ended.",
+                       + " Scored on the Beanfield host yyz2-d26u02 through fasth3-score (list-port-all.txt, detached job score1464c of run 5393), nothing on blx04."
+                       + " Exabox Slurm jobs 262934 and 263077 (ours, CPU-only, limits 21 and 14 min, node bh-glx-110-a08u14) were still pending when their"
+                       + " drivers were stopped with ttp detach --stop at 18:35 PST 12-07; the scoring route has no withdraw control, so they run to their"
+                       + " own end and nothing is read from them. The hand-off was written model-free by tt-project/t1464/finish1464.sh.",
             "message": message,
             "cells": {"vbench-S": "done: stream s44 %s, %s %s; tracking shot s44 %s, %s %s" % (
                           tri(S[44]), seeds_text(SEEDS), tri(mean([S[s] for s in SEEDS])), tri(St[44]), seeds_text(SEEDS), tri(mean([St[s] for s in SEEDS]))),
                       "vbench-O": "done: stream s44 %s; tracking shot s44 %s; S - O: %s" % (tri(O[44]), tri(Ot[44]), facts["verdict"])},
-            "artifacts": [out, VB + "/list-port.txt", VB + "/list-port2.txt", T + "/t1464/rows1464.py"],
+            "artifacts": [out, VB + "/list-port.txt", VB + "/list-port2.txt", VB + "/list-port-all.txt", T + "/t1464/rows1464.py"],
             "metrics": {"S_stream_s44": tri(S[44]), "O_stream_s44": tri(O[44]), "S_track_s44": tri(St[44]), "O_track_s44": tri(Ot[44]),
                         "S_not_worse_than_dense": ok},
             "context_gaps": ["list-port.txt held 5 of the 8 S and O clips on disk: task 1445's second list (S stream seeds 42 and 43) "
