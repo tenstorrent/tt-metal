@@ -135,12 +135,13 @@ def test_typecast_into_output_with_same_padded_shape(device):
 )
 def test_tilize_with_val_padding_padded_middle_dim(device, logical_shape, padded_shape):
     """A padded dim between 0 and rank-4 is folded with dim 0 into the 4D tilize, so the result is read back in
-    logical order instead of as a view with the requested padded shape."""
+    logical order and gets the default padded shape instead of the requested one."""
     torch.manual_seed(0)
     torch_input = torch.randn(logical_shape).bfloat16()
     row_major = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     result = ttnn.tilize_with_val_padding(row_major, ttnn.Shape(padded_shape), _PAD_VALUE)
     assert list(result.shape) == logical_shape
+    assert list(result.padded_shape) == logical_shape[:-2] + [-(-d // 32) * 32 for d in logical_shape[-2:]]
     assert_equal(torch_input, ttnn.to_torch(result))
 
 
@@ -183,3 +184,77 @@ def test_reshape_rank_0_and_1(device, logical_shape, new_shape):
     result = ttnn.reshape(tt_input, new_shape)
     assert list(result.shape) == new_shape
     assert_equal(torch_input.reshape(new_shape), ttnn.to_torch(result))
+
+
+_RESHAPES = {
+    "reshape_same": lambda t: ttnn.reshape(t, t.shape),
+    "reshape_flatten": lambda t: ttnn.reshape(t, [1, 1, -1, list(t.shape)[-1]]),
+    "reshape_split_last": lambda t: ttnn.reshape(t, list(t.shape)[:-1] + [2, list(t.shape)[-1] // 2]),
+}
+
+
+@pytest.mark.parametrize("op", list(_RESHAPES))
+@pytest.mark.parametrize(
+    "dtype, input_dtype",
+    [
+        (ttnn.bfloat8_b, ttnn.bfloat16),
+        (ttnn.float32, ttnn.float32),
+        (ttnn.int32, ttnn.int32),
+        (ttnn.uint32, ttnn.uint32),
+        (ttnn.uint16, ttnn.uint16),
+    ],
+    ids=["bfloat8_b", "float32", "int32", "uint32", "uint16"],
+)
+def test_reshape_whole_padding_tiles_dtypes(device, op, dtype, input_dtype):
+    """The rebuild runs untilize_with_unpadding and tilize_with_val_padding in the tensor's own dtype."""
+    torch.manual_seed(0)
+    if dtype in (ttnn.int32, ttnn.uint32, ttnn.uint16):
+        torch_input = torch.randint(0, 1000, [1, 1, 64, 96], dtype=torch.int32)
+        pad_value = 7
+    else:
+        torch_input = torch.randn([1, 1, 64, 96])
+        pad_value = _PAD_VALUE
+    row_major = ttnn.from_torch(torch_input, dtype=input_dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    padded = ttnn.tilize_with_val_padding(row_major, ttnn.Shape([1, 1, 64, 128]), pad_value, dtype=dtype)
+    assert list(padded.padded_shape) == [1, 1, 64, 128]
+
+    result = _RESHAPES[op](padded)
+    assert result.dtype == dtype
+    # The reference is the tensor's own values, so bfloat8_b's device quantization drops out.
+    expected = ttnn.to_torch(padded).reshape(list(result.shape))
+    assert_equal(expected, ttnn.to_torch(result))
+
+
+@pytest.mark.parametrize(
+    "strategy, shard_shape, core_grid",
+    [
+        (ttnn.ShardStrategy.HEIGHT, (32, 96), (2, 1)),
+        (ttnn.ShardStrategy.WIDTH, (64, 32), (3, 1)),
+        (ttnn.ShardStrategy.BLOCK, (32, 32), (3, 2)),
+    ],
+    ids=["height", "width", "block"],
+)
+@pytest.mark.parametrize("op", ["copy", "to_memory_config", "interleaved_to_sharded"])
+def test_whole_padding_tiles_to_sharded(device, op, strategy, shard_shape, core_grid):
+    """A sharded output lays tiles out on the default tile grid, so the input is rebuilt on it first."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 64, 96]).bfloat16()
+    padded = _whole_padding_tiles(device, torch_input, [1, 1, 64, 128])
+    memory_config = ttnn.create_sharded_memory_config(
+        shape=shard_shape,
+        core_grid=ttnn.CoreGrid(x=core_grid[0], y=core_grid[1]),
+        strategy=strategy,
+        use_height_and_width_as_shard_shape=True,
+    )
+
+    if op == "copy":
+        result = ttnn.from_torch(
+            torch.zeros([1, 1, 64, 96]).bfloat16(), layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+        )
+        ttnn.copy(padded, result)
+    elif op == "to_memory_config":
+        result = ttnn.to_memory_config(padded, memory_config)
+    else:
+        result = ttnn.interleaved_to_sharded(padded, memory_config)
+    assert result.memory_config() == memory_config
+    assert_equal(torch_input, ttnn.to_torch(result))
