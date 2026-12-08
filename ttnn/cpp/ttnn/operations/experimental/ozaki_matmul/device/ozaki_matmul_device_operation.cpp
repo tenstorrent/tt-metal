@@ -11,6 +11,7 @@
 #include <tt-metalium/utils/math.hpp>
 
 #include "ozaki_common.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::operations::experimental::ozaki_matmul {
@@ -18,6 +19,55 @@ namespace ttnn::operations::experimental::ozaki_matmul {
 namespace {
 
 using namespace tt::constants;
+
+constexpr uint64_t kMaxL1ResidentBudgetBytes = 1'260'000ULL;
+constexpr uint64_t kMaxStreamingL1BudgetBytes = 1'260'000ULL;
+constexpr uint64_t kL1SafetyMarginBytes = 65'536ULL;
+constexpr uint64_t kL1BudgetSnapBytes = 65'536ULL;
+
+// Computes the per-core L1 circular-buffer budget available to `ozaki_matmul` given live L1 tensors
+// and the pending output tensor allocation (when output_mem_config is L1). Quantizes to 64 KiB below
+// `kMaxStreamingL1BudgetBytes` so the program cache stays stable while preventing CB/L1-buffer clashes.
+uint64_t compute_ozaki_l1_budget_bytes(
+    const Tensor& input_tensor,
+    const Tensor& weight_tensor,
+    bool transpose_a,
+    bool inline_slice_b,
+    bool transpose_b,
+    const MemoryConfig& output_mem_config) {
+    auto* device = input_tensor.device();
+    if (device == nullptr) {
+        return kMaxStreamingL1BudgetBytes;
+    }
+
+    uint64_t avail = ttnn::operations::core::available_program_l1_capacity(device);
+
+    // `invoke()` runs before `create_output_tensors()`; reserve the pending L1 interleaved output buffer
+    // so CB sizing accounts for the space `output_tensor` will occupy at the top of L1.
+    if (output_mem_config.is_l1() && !output_mem_config.is_sharded() &&
+        input_tensor.logical_shape().rank() >= 2 && weight_tensor.logical_shape().rank() >= 2) {
+        const auto& input_shape = input_tensor.logical_shape();
+        const auto& weight_shape = weight_tensor.logical_shape();
+        const auto batch_info = compute_broadcast_batch_info(input_shape, weight_shape);
+        const uint32_t out_m = transpose_a ? input_shape[-1] : input_shape[-2];
+        const uint32_t out_n = (inline_slice_b && transpose_b) ? weight_shape[-2] : weight_shape[-1];
+        const uint64_t out_tiles = static_cast<uint64_t>(batch_info.total_batches) *
+                                   tt::div_up(out_m, TILE_HEIGHT) * tt::div_up(out_n, TILE_WIDTH);
+        const uint32_t num_l1_banks = device->allocator()->get_num_banks(tt::tt_metal::BufferType::L1);
+        const uint64_t out_bytes_per_bank =
+            (num_l1_banks > 0 ? tt::div_up(out_tiles, static_cast<uint64_t>(num_l1_banks)) : out_tiles) * 4096ULL;
+        avail = avail > out_bytes_per_bank ? (avail - out_bytes_per_bank) : 0ULL;
+    }
+
+    const uint64_t usable = avail > kL1SafetyMarginBytes ? (avail - kL1SafetyMarginBytes) : 0ULL;
+    if (usable >= kMaxStreamingL1BudgetBytes) {
+        return kMaxStreamingL1BudgetBytes;
+    }
+    if (usable >= kL1BudgetSnapBytes) {
+        return (usable / kL1BudgetSnapBytes) * kL1BudgetSnapBytes;
+    }
+    return usable;
+}
 
 bool bias_has_batch_dims(const std::optional<Tensor>& bias_tensor) {
     if (!bias_tensor.has_value()) {
@@ -65,11 +115,12 @@ L1ResidentGridPlan plan_l1_resident_grid(
     bool has_gelu,
     bool has_residual,
     bool per_batch_partition,
-    uint32_t num_cores) {
+    uint32_t num_cores,
+    uint64_t l1_budget_bytes) {
     L1ResidentGridPlan best{};
     best.feasible = false;
 
-    constexpr uint64_t kL1BudgetBytes = 1'120'000;
+    const uint64_t kL1BudgetBytes = std::min<uint64_t>(kMaxL1ResidentBudgetBytes, l1_budget_bytes);
     constexpr uint64_t kFp32TileBytes = 4096;
     constexpr uint64_t kBf16TileBytes = 2048;
     constexpr uint64_t kBfp8TileBytes = 1088;
@@ -137,16 +188,27 @@ L1ResidentGridPlan plan_l1_resident_grid(
             a_slices_buffers = 2ULL;
         }
 
+        auto choose_a_read_rows = [&](uint32_t m_block) -> uint32_t {
+            // Stream 1 row at a time whenever a single row already has >= 4 K-tiles (fills Phase-1's
+            // 4-tile ping-pong DEST groups while shrinking cb_input_a and overlapping DRAM reads with slicing).
+            if (m_block > 1u && k_tiles_per_core >= 4u) {
+                return 1u;
+            }
+            return m_block;
+        };
+
         auto compute_l1_bytes = [&](uint32_t m_block) -> uint64_t {
+            const uint32_t a_read = choose_a_read_rows(m_block);
             uint64_t bytes = 0;
-            bytes += 2ULL * m_block * k_tiles_per_core * kFp32TileBytes;                   // cb_input_a
+            bytes += 2ULL * a_read * k_tiles_per_core * kFp32TileBytes;                      // cb_input_a
             bytes += uint64_t(num_slices_b) * k_tiles * max_cols_per_core * kBf16TileBytes;  // cb_weight_slices
             bytes += a_slices_buffers * num_slices_a * m_block * k_tiles * kBfp8TileBytes;   // cb_a_slices_all
             bytes += 4ULL * kBfp8TileBytes;                                                  // cb_quantized_slice_tmp
             bytes += 2ULL * m_block * max_cols_per_core * kFp32TileBytes;                    // cb_output
 
             if (use_ksplit) {
-                bytes += 2ULL * num_slices_a * k_tiles_per_core * kBfp8TileBytes;            // cb_a_slices_local
+                // Single-buffered local A-slice CB: guarantees rd_ptr == wr_ptr for single-pack Phase-1 ping-pong.
+                bytes += uint64_t(num_slices_a) * m_block * k_tiles_per_core * kBfp8TileBytes;  // cb_a_slices_local
             }
             if (has_bias) {
                 bytes += uint64_t(max_cols_per_core) * kFp32TileBytes;                       // cb_bias_raw
@@ -166,9 +228,20 @@ L1ResidentGridPlan plan_l1_resident_grid(
             continue;
         }
 
-        if (!use_ksplit && !use_linovl && max_rows_per_core >= 2u && (k_tiles < 4u || max_cols_per_core < 4u)) {
-            const uint32_t max_dest_tiles = (has_bias || has_residual) ? 4u : 8u;
-            const uint32_t desired_m_block = (max_cols_per_core == 1u) ? max_dest_tiles : 4u;
+        if (max_rows_per_core >= 2u) {
+            uint32_t desired_m_block = 1u;
+            if (!use_ksplit && !use_linovl && max_cols_per_core == 1u) {
+                // Single output column: batch up to 4..8 rows into one matmul_block_k call (`rt_dim = m_block`)
+                // to fill all FP32 DEST registers and reuse B slices across rows.
+                desired_m_block = (has_bias || has_residual) ? 4u : 8u;
+            } else if (k_tiles_per_core < 4u || max_cols_per_core < 4u) {
+                // Small K or narrow N: batch up to 4 rows to saturate Phase-1 4-tile DEST and amortize barriers.
+                desired_m_block = 4u;
+            } else if (use_ksplit || use_linovl || has_bias) {
+                // Batch 2 rows to halve KSPLIT all-gather barriers, sustain USE_LINOVL overlap across row
+                // boundaries, and enable DEST bias caching across rows.
+                desired_m_block = 2u;
+            }
             for (uint32_t cand : {8u, 4u, 2u}) {
                 if (cand > desired_m_block || cand > max_rows_per_core) {
                     continue;
@@ -181,6 +254,7 @@ L1ResidentGridPlan plan_l1_resident_grid(
                 }
             }
         }
+        const uint32_t a_read_rows = choose_a_read_rows(m_block_tiles);
 
         // Performance model per core (cycles-proportional):
         //  - matmul_block_k reuses A across up to 4..8 columns per chunk (or reuses B across `m_block_tiles`
@@ -226,6 +300,7 @@ L1ResidentGridPlan plan_l1_resident_grid(
             best.min_cols_per_core = min_cols_per_core;
             best.k_tiles_per_core = k_tiles_per_core;
             best.m_block_tiles = m_block_tiles;
+            best.a_read_rows = a_read_rows;
             best.use_ksplit = use_ksplit;
             best.use_pack_gelu_overlap = use_linovl;
             best.overlap_chunk_cols = overlap_chunk_cols;
@@ -249,6 +324,7 @@ bool OzakiMatmulDeviceOperation::should_inline_slice_b(
     uint32_t max_bit_sum,
     bool transpose_a,
     bool transpose_b,
+    const std::optional<MemoryConfig>& memory_config,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     if (input_tensor.device() == nullptr || weight_tensor.dtype() != DataType::FLOAT32 ||
         input_tensor.logical_shape().rank() < 2 || weight_tensor.logical_shape().rank() < 2) {
@@ -281,6 +357,10 @@ bool OzakiMatmulDeviceOperation::should_inline_slice_b(
     const uint32_t num_cores =
         sub_core_grids.has_value() ? static_cast<uint32_t>(sub_core_grids->num_cores()) : (grid_size.x * grid_size.y);
 
+    const MemoryConfig resolved_out_mem = memory_config.value_or(input_tensor.memory_config());
+    const uint64_t l1_budget_bytes = compute_ozaki_l1_budget_bytes(
+        input_tensor, weight_tensor, transpose_a, /*inline_slice_b=*/true, transpose_b, resolved_out_mem);
+
     const auto plan = plan_l1_resident_grid(
         batch_info.total_batches,
         m_tiles,
@@ -294,7 +374,8 @@ bool OzakiMatmulDeviceOperation::should_inline_slice_b(
         activation == OzakiActivation::GELU,
         residual_tensor.has_value(),
         per_batch_partition,
-        num_cores);
+        num_cores,
+        l1_budget_bytes);
 
     return !plan.feasible;
 }
@@ -341,7 +422,8 @@ OzakiMatmulDeviceOperation::program_factory_t OzakiMatmulDeviceOperation::select
             operation_attributes.activation == OzakiActivation::GELU,
             tensor_args.residual_tensor.has_value(),
             per_batch_partition,
-            static_cast<uint32_t>(operation_attributes.worker_core_grid.num_cores()));
+            static_cast<uint32_t>(operation_attributes.worker_core_grid.num_cores()),
+            operation_attributes.l1_budget_bytes);
 
         if (plan.feasible) {
             return OzakiMatmulL1ResidentProgramFactory{};
@@ -570,6 +652,8 @@ OzakiMatmulDeviceOperation::invoke(
     const CoreRangeSet default_grid(CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1}));
     const CoreRangeSet resolved_grid = sub_core_grids.value_or(default_grid);
     const MemoryConfig output_mem_config = memory_config.value_or(input_tensor.memory_config());
+    const uint64_t l1_budget_bytes = compute_ozaki_l1_budget_bytes(
+        input_tensor, weight_sliced_tensor, transpose_a, inline_slice_b, transpose_b, output_mem_config);
 
     return {
         OzakiMatmulParams{
@@ -582,6 +666,7 @@ OzakiMatmulDeviceOperation::invoke(
             .transpose_b = transpose_b,
             .output_mem_config = output_mem_config,
             .worker_core_grid = resolved_grid,
+            .l1_budget_bytes = l1_budget_bytes,
         },
         OzakiMatmulInputs{
             .input_tensor = input_tensor,

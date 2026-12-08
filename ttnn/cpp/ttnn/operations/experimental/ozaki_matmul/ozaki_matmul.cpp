@@ -58,6 +58,7 @@ ttnn::Tensor ozaki_matmul(
                    max_bit_sum,
                    transpose_a,
                    transpose_b,
+                   memory_config,
                    sub_core_grids)) {
         // Streaming path slices raw FP32 B on-the-fly in compute, avoiding the extra DRAM slice round-trip.
         use_inline_slice_b = true;

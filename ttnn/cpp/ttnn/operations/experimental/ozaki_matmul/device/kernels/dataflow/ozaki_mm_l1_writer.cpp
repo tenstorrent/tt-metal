@@ -50,7 +50,7 @@ void kernel_main() {
     // Immutable L1 base address of double-buffered `cb_a_slices_all` (identical on every core in the row-group).
     const uint32_t gathered_cb_base =
         get_local_cb_interface(cb_a_slices_all).fifo_limit - get_local_cb_interface(cb_a_slices_all).fifo_size;
-    const uint32_t gathered_slot_bytes = num_slices_a * k_tiles_total * slice_tile_bytes;
+    const uint32_t gathered_slot_bytes = num_slices_a * m_block_tiles * k_tiles_total * slice_tile_bytes;
     const uint32_t local_segment_bytes = k_tiles_to_slice * slice_tile_bytes;
 #else
     (void)k_tiles_total;
@@ -58,27 +58,32 @@ void kernel_main() {
     (void)k_tiles_to_slice;
 #endif
 
-    for (uint32_t row_idx = 0; row_idx < num_row_tiles; row_idx += m_block_tiles) {
+    uint32_t block_idx = 0;
+    for (uint32_t row_idx = 0; row_idx < num_row_tiles; row_idx += m_block_tiles, ++block_idx) {
         const uint32_t cur_m =
             (num_row_tiles - row_idx < m_block_tiles) ? (num_row_tiles - row_idx) : m_block_tiles;
 
 #if USE_KSPLIT
         // Wait for our locally sliced K-segment and for every peer reader in the row-group to reserve
         // its double-buffered `cb_a_slices_all` slot, then broadcast our K-segment to all peers (including self).
-        a_slices_local_cb.wait_front(num_slices_a * k_tiles_to_slice);
+        a_slices_local_cb.wait_front(num_slices_a * m_block_tiles * k_tiles_to_slice);
         const uint32_t local_src_addr = get_read_ptr(cb_a_slices_local);
-        noc_semaphore_wait_min(free_sem, num_col_groups * (row_idx + 1));
+        noc_semaphore_wait_min(free_sem, num_col_groups * (block_idx + 1));
 
-        const uint32_t peer_slot_addr = gathered_cb_base + (row_idx & 1u) * gathered_slot_bytes;
+        const uint32_t peer_slot_addr = gathered_cb_base + (block_idx & 1u) * gathered_slot_bytes;
         for (uint32_t peer_idx = 0; peer_idx < num_col_groups; ++peer_idx) {
             const uint32_t peer_x = get_arg_val<uint32_t>(7 + 2 * peer_idx);
             const uint32_t peer_y = get_arg_val<uint32_t>(8 + 2 * peer_idx);
             for (uint32_t slice_idx = 0; slice_idx < num_slices_a; ++slice_idx) {
-                const uint32_t src_addr = local_src_addr + slice_idx * local_segment_bytes;
-                const uint32_t dst_offset_tiles = slice_idx * k_tiles_total + col_group_idx * k_tiles_to_slice;
-                const uint64_t dst_noc_addr =
-                    get_noc_addr(peer_x, peer_y, peer_slot_addr + dst_offset_tiles * slice_tile_bytes);
-                noc_async_write(src_addr, dst_noc_addr, local_segment_bytes);
+                for (uint32_t m_off = 0; m_off < cur_m; ++m_off) {
+                    const uint32_t src_addr =
+                        local_src_addr + (slice_idx * m_block_tiles + m_off) * local_segment_bytes;
+                    const uint32_t dst_offset_tiles =
+                        (slice_idx * m_block_tiles + m_off) * k_tiles_total + col_group_idx * k_tiles_to_slice;
+                    const uint64_t dst_noc_addr =
+                        get_noc_addr(peer_x, peer_y, peer_slot_addr + dst_offset_tiles * slice_tile_bytes);
+                    noc_async_write(src_addr, dst_noc_addr, local_segment_bytes);
+                }
             }
         }
         noc_async_write_barrier();
@@ -89,7 +94,9 @@ void kernel_main() {
             const uint32_t peer_y = get_arg_val<uint32_t>(8 + 2 * peer_idx);
             noc_semaphore_inc(get_noc_addr(peer_x, peer_y, data_sem_addr), 1);
         }
-        a_slices_local_cb.pop_front(num_slices_a * k_tiles_to_slice);
+        a_slices_local_cb.pop_front(num_slices_a * m_block_tiles * k_tiles_to_slice);
+#else
+        (void)block_idx;
 #endif
 
         // Write completed FP32 output tiles for up to `m_block_tiles` rows back to DRAM.

@@ -36,7 +36,6 @@ constexpr uint32_t kMinKTilesForSplitK = 32u;
 constexpr uint32_t kMinKTilesPerSplit = 16u;
 
 constexpr uint64_t kMaxL1BudgetBytes = 1'260'000ULL;
-constexpr uint64_t kL1SafetyMarginBytes = 65'536ULL;
 
 constexpr std::array<uint32_t, 3> kWaveMultipliers = {2u, 3u, 4u};
 constexpr std::array<uint32_t, 11> kTargetMBlockTiles = {32u, 24u, 20u, 16u, 12u, 10u, 8u, 6u, 4u, 2u, 1u};
@@ -346,14 +345,7 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
     const uint32_t max_cores = static_cast<uint32_t>(all_cores.size());
 
     auto* device = input.device();
-    const uint64_t available_l1_bytes =
-        device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(HalMemType::L1);
-
-    uint64_t usable_l1_bytes = available_l1_bytes;
-    if (available_l1_bytes > kL1SafetyMarginBytes) {
-        usable_l1_bytes = available_l1_bytes - kL1SafetyMarginBytes;
-    }
-    const uint64_t l1_budget_bytes = std::min<uint64_t>(kMaxL1BudgetBytes, usable_l1_bytes);
+    const uint64_t l1_budget_bytes = std::min<uint64_t>(kMaxL1BudgetBytes, operation_attributes.l1_budget_bytes);
 
     const auto plan = plan_streaming_grid(
         batch_info.total_batches,

@@ -23,6 +23,7 @@ struct OzakiMatmulParams {
     bool transpose_b = false;
     MemoryConfig output_mem_config;
     CoreRangeSet worker_core_grid;
+    uint64_t l1_budget_bytes = 1'260'000ULL;
 };
 
 struct OzakiMatmulInputs {

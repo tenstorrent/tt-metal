@@ -79,7 +79,8 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
         has_gelu,
         has_residual,
         per_batch_partition,
-        static_cast<uint32_t>(all_cores.size()));
+        static_cast<uint32_t>(all_cores.size()),
+        operation_attributes.l1_budget_bytes);
 
     TT_FATAL(plan.feasible, "OzakiMatmulL1ResidentProgramFactory selected for infeasible L1 plan");
 
@@ -108,14 +109,14 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
         a_slices_buffers = 2u;
     }
 
-    make_cb(0, 2 * plan.m_block_tiles * plan.k_tiles_per_core, fp32_tile_bytes, tt::DataFormat::Float32);
+    make_cb(0, 2 * plan.a_read_rows * plan.k_tiles_per_core, fp32_tile_bytes, tt::DataFormat::Float32);
     make_cb(1, num_slices_b * k_tiles * plan.max_cols_per_core, bf16_tile_bytes, tt::DataFormat::Float16_b);
     make_cb(2, a_slices_buffers * num_slices_a * plan.m_block_tiles * k_tiles, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
     make_cb(12, 4, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
     make_cb(16, 2 * plan.m_block_tiles * plan.max_cols_per_core, fp32_tile_bytes, tt::DataFormat::Float32);
 
     if (plan.use_ksplit) {
-        make_cb(11, 2 * num_slices_a * plan.k_tiles_per_core, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
+        make_cb(11, num_slices_a * plan.m_block_tiles * plan.k_tiles_per_core, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
         CreateSemaphore(program, active_core_set, 0);  // sem 0: free_sem
         CreateSemaphore(program, active_core_set, 0);  // sem 1: data_sem
     }
@@ -156,7 +157,8 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
         num_slices_b,
         plan.k_tiles_per_core,
         plan.max_cols_per_core,
-        plan.m_block_tiles};
+        plan.m_block_tiles,
+        plan.a_read_rows};
     TensorAccessorArgs(*input.buffer()).append_to(reader_compile_args);
     TensorAccessorArgs(*weight.buffer()).append_to(reader_compile_args);
     if (has_bias) {
@@ -185,7 +187,7 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
 
     // Compute kernel
     std::vector<uint32_t> compute_compile_args;
-    compute_compile_args.reserve(6 + 2 * kMaxPairs);
+    compute_compile_args.reserve(7 + 2 * kMaxPairs);
     compute_compile_args.push_back(k_tiles);
     compute_compile_args.push_back(num_pairs);
     compute_compile_args.push_back(num_slices_a);
@@ -207,6 +209,7 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
     }
     compute_compile_args.push_back(plan.max_cols_per_core);
     compute_compile_args.push_back(plan.m_block_tiles);
+    compute_compile_args.push_back(plan.a_read_rows);
 
     std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
     unpack_to_dest_mode[0] = UnpackToDestMode::UnpackToDestFp32;

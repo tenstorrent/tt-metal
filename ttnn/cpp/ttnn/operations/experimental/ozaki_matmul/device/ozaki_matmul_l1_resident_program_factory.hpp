@@ -20,6 +20,7 @@ struct L1ResidentGridPlan {
     uint32_t min_cols_per_core = 1;
     uint32_t k_tiles_per_core = 1;
     uint32_t m_block_tiles = 1;
+    uint32_t a_read_rows = 1;
     bool use_ksplit = false;
     bool use_pack_gelu_overlap = false;
     uint32_t overlap_chunk_cols = 4;
@@ -40,7 +41,8 @@ L1ResidentGridPlan plan_l1_resident_grid(
     bool has_gelu,
     bool has_residual,
     bool per_batch_partition,
-    uint32_t num_cores);
+    uint32_t num_cores,
+    uint64_t l1_budget_bytes = 1'120'000ULL);
 
 struct OzakiMatmulL1ResidentProgramFactory {
     struct shared_variables_t {

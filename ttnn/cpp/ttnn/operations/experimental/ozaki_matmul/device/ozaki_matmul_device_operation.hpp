@@ -49,6 +49,7 @@ struct OzakiMatmulDeviceOperation {
         uint32_t max_bit_sum,
         bool transpose_a,
         bool transpose_b,
+        const std::optional<MemoryConfig>& memory_config,
         const std::optional<CoreRangeSet>& sub_core_grids);
 
     static std::tuple<operation_attributes_t, tensor_args_t> invoke(

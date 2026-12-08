@@ -598,3 +598,69 @@ def test_ozaki_matmul_inline_slice_b(device, batch_shape, M, K, N, transpose_a, 
         rel_l2_err < 3e-7
     ), f"inline_slice_b ({batch_shape},{M},{K},{N},ta={transpose_a},tb={transpose_b},ep={use_epilogue}): {rel_l2_err:.3e}"
 
+
+@pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
+@pytest.mark.parametrize(
+    "batch_shape,M,K,N,has_bias,has_residual,activation",
+    [
+        ((1, 8), 544, 512, 32, False, False, None),  # deslice m_block=8 + a_read_rows=1 + odd tail rows
+        ((), 544, 512, 256, True, True, None),  # mlp2 col_groups=2 KSPLIT + overlapped residual read
+        ((), 544, 256, 512, True, False, "gelu"),  # mlp1 col_groups=2 KSPLIT + LINOVL + m_block=2 + odd tail
+        ((), 544, 256, 256, True, True, None),  # out_proj col_groups=1 + m_block=2 + a_read_rows=1 + odd tail
+        ((), 544, 256, 512, True, False, None),  # proj_xf col_groups=2 KSPLIT + m_block=2 + bias cache
+    ],
+)
+def test_ozaki_matmul_l1_resident_tier_b_shapes(
+    device, batch_shape, M, K, N, has_bias, has_residual, activation
+):
+    torch.manual_seed(808)
+    input_tensor = torch.randn(*batch_shape, M, K, dtype=torch.float32) * 0.1
+    weight_tensor = torch.randn(*batch_shape, K, N, dtype=torch.float32) * 0.1
+    bias = torch.randn(1, N, dtype=torch.float32) * 0.1 if has_bias else None
+    residual = torch.randn(*batch_shape, M, N, dtype=torch.float32) * 0.1 if has_residual else None
+    reference = _ref_fp64_matmul(input_tensor, weight_tensor, bias=bias, residual=residual, activation=activation)
+
+    input_tt = _to_tt_fp32(input_tensor, device)
+    weight_tt = ttnn.experimental.ozaki_slice_weight(_to_tt_fp32(weight_tensor, device))
+    bias_tt = _to_tt_fp32(bias, device) if bias is not None else None
+    residual_tt = _to_tt_fp32(residual, device) if residual is not None else None
+
+    output_tt = ttnn.experimental.ozaki_matmul(
+        input_tt,
+        weight_tt,
+        bias_tensor=bias_tt,
+        residual_tensor=residual_tt,
+        activation=activation,
+        b_is_presliced=True,
+    )
+    output = ttnn.to_torch(output_tt)
+    assert list(output.shape) == list(reference.shape)
+    rel_l2_err = _rel_l2(output, reference)
+    assert rel_l2_err < 3e-7, f"tier_b ({batch_shape},{M},{K},{N},act={activation}): {rel_l2_err:.3e}"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
+def test_ozaki_matmul_l1_output_dynamic_budget(device):
+    """Verify free-L1-aware CB budgeting prevents CB/L1 clashes when output is in L1."""
+    torch.manual_seed(909)
+    input_tensor = torch.randn(1, 8, 4000, 32, dtype=torch.float32) * 0.25
+    weight_tensor = torch.randn(32, 512, dtype=torch.float32) * 0.25
+    bias = torch.randn(1, 512, dtype=torch.float32) * 0.1
+    reference = _ref_fp64_matmul(input_tensor, weight_tensor, bias=bias)
+
+    input_tt = _to_tt_fp32(input_tensor, device)
+    weight_tt = ttnn.experimental.ozaki_slice_weight(_to_tt_fp32(weight_tensor, device))
+    bias_tt = _to_tt_fp32(bias, device)
+
+    output_tt = ttnn.experimental.ozaki_matmul(
+        input_tt,
+        weight_tt,
+        bias_tensor=bias_tt,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    output = ttnn.to_torch(output_tt)
+    assert list(output.shape) == list(reference.shape)
+    rel_l2_err = _rel_l2(output, reference)
+    assert rel_l2_err < 3e-7, f"l1_output_budget rel_l2={rel_l2_err:.3e}"
+
+
