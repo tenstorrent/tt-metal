@@ -137,3 +137,8 @@ but through the box's broker only.
   the mesh columns of that box's slowest chips (`clock1497.py`, then `eight1497.py` with its list of 8
   edited). If they are columns 3 and 7 there too with other chips slowest, the slow-chip reading is wrong.
 Next step: result.json, `ttp obligation receipt o569`, `tp-commit --check`.
+
+## Hand-off (2026-12-08 03:16 PST)
+Done: result.json of run 5555 written (status done, all five cells). Clip split and profiler overhead
+(-18.5 ms a forward, profiled minus unprofiled) are task #1491's rows (`tt-project/t1491/NOTES.md` line 177;
+`tt-project/t1497/rows-3.txt`). Nothing is left to run. Open: the owners' answers to the two notes.
