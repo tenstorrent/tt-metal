@@ -146,13 +146,10 @@ def op(name: str, *, experimental: bool = False):
 def xfail_int32_typecast_on_quasar() -> None:
     """xfail on Quasar for an int32 ``ttnn.typecast`` (the uint32 stand-in).
 
-    bf16 -> int32 is wrong from the second tile on each core, and int32 -> bf16 unpacks Int32 into the
-    math source registers, which ttsim rejects (``UnimplementedFunctionality: check_unpack_formats``).
+    bf16 -> int32 and int32 -> bf16 are wrong past a core's first tile: the Quasar typecast kernel's fp16
+    load / store modes misread a 32-bit Dest (#69020).
     """
-    xfail_on_quasar(
-        "ttnn.typecast to / from int32 is broken on Quasar: bf16 -> int32 is wrong past a core's first tile, "
-        "int32 -> bf16 unpacks Int32 to SrcA (ttsim: UnimplementedFunctionality check_unpack_formats)"
-    )
+    xfail_on_quasar("ttnn.typecast between bf16 and int32 is wrong past a core's first tile on Quasar (#69020)")
 
 
 def xfail_no_quasar_port(op_name: str) -> None:
