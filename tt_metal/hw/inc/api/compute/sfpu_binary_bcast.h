@@ -182,6 +182,21 @@ ALWI void sfpu_mul_bcast_col(uint32_t dst_data_idx, uint32_t dst_col_vec_idx, Ve
     }
 }
 
+// Broadcast column 0 of `dst_col_vec_idx` across all 32 columns of that tile
+// in-place (optionally negating). Requires `sfpu_bcast_col_init()`.
+template <bool NEGATE = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void sfpu_bcast_col_fill(uint32_t dst_col_vec_idx) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        _calculate_sfpu_bcast_col_fill_,
+        (NEGATE),
+        dst_col_vec_idx,
+        dst_col_vec_idx,
+        dst_col_vec_idx,
+        VectorMode::None)));
+}
+
 // clang-format off
 /**
  * One 4-row band of the column broadcast: rows `4 * data_band .. +3` of
@@ -373,6 +388,61 @@ ALWI void sfpu_residual_normalize_bcast_col(
              VectorMode::None,
              dst_mean_col_idx,
              dst_inv_std_col_idx)));
+}
+
+// Normalize `(data + neg_mean) * inv_std` when `dst_neg_mean_idx` and
+// `dst_inv_std_idx` have already been column-broadcast via `sfpu_bcast_col_fill`.
+// Does not rely on LREG_MASK or replay slots.
+ALWI void sfpu_normalize_prebcast_col(
+    uint32_t dst_data_idx, uint32_t dst_neg_mean_idx, uint32_t dst_inv_std_idx) {
+    MATH(
+        (::ckernel::_sfpu_binary_check_<DST_SYNC_MODE>(
+             dst_neg_mean_idx, dst_inv_std_idx, dst_neg_mean_idx, VectorMode::None),
+         SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
+             DST_SYNC_MODE,
+             DST_ACCUM_MODE,
+             _calculate_sfpu_normalize_prebcast_col_full_tile_,
+             dst_data_idx,
+             dst_neg_mean_idx,
+             dst_data_idx,
+             VectorMode::None,
+             dst_inv_std_idx)));
+}
+
+ALWI void sfpu_normalize_prebcast_col_two_tiles(
+    uint32_t dst_data_idx, uint32_t dst_second_data_idx, uint32_t dst_neg_mean_idx, uint32_t dst_inv_std_idx) {
+    MATH(
+        (::ckernel::_sfpu_binary_check_<DST_SYNC_MODE>(
+             dst_data_idx, dst_second_data_idx, dst_data_idx, VectorMode::None),
+         ::ckernel::_sfpu_binary_check_<DST_SYNC_MODE>(
+             dst_neg_mean_idx, dst_inv_std_idx, dst_neg_mean_idx, VectorMode::None),
+         SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
+             DST_SYNC_MODE,
+             DST_ACCUM_MODE,
+             _calculate_sfpu_normalize_prebcast_col_two_tiles_,
+             dst_data_idx,
+             dst_second_data_idx,
+             dst_data_idx,
+             VectorMode::None,
+             dst_neg_mean_idx,
+             dst_inv_std_idx)));
+}
+
+ALWI void sfpu_residual_normalize_prebcast_col(
+    uint32_t dst_data_idx, uint32_t dst_residual_idx, uint32_t dst_neg_mean_idx, uint32_t dst_inv_std_idx) {
+    MATH(
+        (::ckernel::_sfpu_binary_check_<DST_SYNC_MODE>(
+             dst_neg_mean_idx, dst_inv_std_idx, dst_neg_mean_idx, VectorMode::None),
+         SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
+             DST_SYNC_MODE,
+             DST_ACCUM_MODE,
+             _calculate_sfpu_residual_normalize_prebcast_col_full_tile_,
+             dst_data_idx,
+             dst_residual_idx,
+             dst_data_idx,
+             VectorMode::None,
+             dst_neg_mean_idx,
+             dst_inv_std_idx)));
 }
 
 // clang-format off

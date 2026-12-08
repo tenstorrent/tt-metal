@@ -11,6 +11,7 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/welford.h"
@@ -29,6 +30,7 @@ namespace generic = kutil::generic;
 
 void kernel_main() {
     const uint32_t NCHt = get_arg(args::NCHt);
+    const uint32_t eps_bits = get_arg(args::eps);
     constexpr auto Wt = get_arg(args::Wt);
     constexpr auto blk = get_arg(args::block_size);
     constexpr auto do_gamma = get_arg(args::do_gamma);
@@ -42,6 +44,11 @@ void kernel_main() {
     constexpr bool compact_fp32_finalizer = true;
 #else
     constexpr bool compact_fp32_finalizer = false;
+#endif
+#ifdef FP32_SFPU_AFFINE
+    constexpr bool fp32_sfpu_affine = true;
+#else
+    constexpr bool fp32_sfpu_affine = false;
 #endif
 
     constexpr uint32_t onetile = 1;
@@ -322,6 +329,18 @@ void kernel_main() {
         transpose_dest_init<DST_ACCUM_MODE>();
         transpose_dest<DST_ACCUM_MODE>(mean_dst);
         transpose_dest<DST_ACCUM_MODE>(var_dst);
+        if constexpr (compact_fp32_finalizer) {
+            // Compute 1 / sqrt(var + eps) purely in FP32 SFPU (avoiding FPU TF32 truncation
+            // from add_tiles/bfloat16 dfb_eps and unary_bcast<COL>), then pre-broadcast
+            // -mean and inv_std across all 32 columns via bitwise-masked sfpu_bcast_col_fill.
+            binop_with_scalar_tile_init();
+            add_unary_tile(var_dst, eps_bits, VectorMode::C);
+            rsqrt_tile_init();
+            rsqrt_tile(var_dst, VectorMode::C);
+            sfpu_bcast_col_init();
+            sfpu_bcast_col_fill<true>(mean_dst);
+            sfpu_bcast_col_fill<false>(var_dst);
+        }
         tile_regs_commit();
 
         // Pop dfb_x_welford so its rd_ptr advances in lock-step with dfb_x's pop in the eltwise
@@ -334,27 +353,40 @@ void kernel_main() {
             dfb_x_welford_obj.pop_front(static_cast<uint16_t>(total_buffer_size));
         }
 
-        // Mean and variance are already in column orientation in DEST.
-        dfb_ex_obj.reserve_back(onetile);
-        dfb_ex2_obj.reserve_back(onetile);
         if constexpr (compact_fp32_finalizer) {
+            // Pre-broadcast -mean and inv_std are packed directly to dfb_ex and dfb_ex2pe,
+            // bypassing dfb_ex2, FPU add_tiles, and FPU unary_bcast<COL>.
+            dfb_ex_obj.reserve_back(onetile);
             dfb_ex_welford_obj.reserve_back(onetile);
-        }
+            dfb_ex2pe_obj.reserve_back(onetile);
+            dfb_ex2pe_fp32_obj.reserve_back(onetile);
 
-        pack_reconfig_data_format(dfb_ex);
-        tile_regs_wait();
-        pack_tile(mean_dst, dfb_ex);
-        pack_reconfig_data_format(dfb_ex2);
-        pack_tile(var_dst, dfb_ex2);
-        tile_regs_release();
+            pack_reconfig_data_format(dfb_ex);
+            tile_regs_wait();
+            pack_tile(mean_dst, dfb_ex);
+            pack_reconfig_data_format(dfb_ex2pe);
+            pack_tile(var_dst, dfb_ex2pe);
+            tile_regs_release();
 
-        dfb_ex_obj.push_back(onetile);
-        dfb_ex2_obj.push_back(onetile);
-        if constexpr (compact_fp32_finalizer) {
+            dfb_ex_obj.push_back(onetile);
             dfb_ex_welford_obj.push_back(onetile);
-        }
+            dfb_ex2pe_obj.push_back(onetile);
+            dfb_ex2pe_fp32_obj.push_back(onetile);
+        } else {
+            // Mean and variance are already in column orientation in DEST.
+            dfb_ex_obj.reserve_back(onetile);
+            dfb_ex2_obj.reserve_back(onetile);
 
-        if constexpr (!compact_fp32_finalizer) {
+            pack_reconfig_data_format(dfb_ex);
+            tile_regs_wait();
+            pack_tile(mean_dst, dfb_ex);
+            pack_reconfig_data_format(dfb_ex2);
+            pack_tile(var_dst, dfb_ex2);
+            tile_regs_release();
+
+            dfb_ex_obj.push_back(onetile);
+            dfb_ex2_obj.push_back(onetile);
+
             // x - E[x]. Reuse dfb_x since statistics did not pop it.
             if constexpr (FLOAT32_DTYPE) {
                 reconfig_data_format(dfb_x, dfb_ex);
@@ -380,52 +412,25 @@ void kernel_main() {
             if constexpr (!fuse_pre_add) {
                 reconfig_data_format_srca(dfb_x, dfb_xmm);
             }
-        }
 
-        // Var(x) + eps
-        if constexpr (FLOAT32_DTYPE) {
-            reconfig_data_format(dfb_ex2, dfb_eps);
-        }
-        dfb_ex2_obj.wait_front(onetile);  // should have 1 tile
-        tile_regs_acquire();
-        add_init(dfb_ex2, dfb_eps);
-        add_tiles(dfb_ex2, dfb_eps, 0, 0, dst0);
-        rsqrt_tile_init();
-        rsqrt_tile(dst0);
-        tile_regs_commit();
-        dfb_ex2_obj.pop_front(onetile);
-
-        dfb_ex2pe_obj.reserve_back(onetile);
-        if constexpr (compact_fp32_finalizer) {
-            dfb_ex2pe_fp32_obj.reserve_back(onetile);
-        }
-        tile_regs_wait();
-        pack_tile(dst0, dfb_ex2pe);
-        tile_regs_release();
-        dfb_ex2pe_obj.push_back(onetile);
-        if constexpr (compact_fp32_finalizer) {
-            dfb_ex2pe_fp32_obj.push_back(onetile);
-
-            // The two-pass finaliser writes only the statistics row; other lanes may still hold retained input, and
-            // rsqrt can turn negative scratch values into NaNs. Materialise the valid statistics column through the
-            // FPU before the SFPU normaliser, whose mask multiplication cannot safely suppress NaN lanes.
-            dfb_ex2pe_obj.wait_front(onetile);
-            dfb_ex2pe_fp32_obj.wait_front(onetile);
+            // Var(x) + eps
+            if constexpr (FLOAT32_DTYPE) {
+                reconfig_data_format(dfb_ex2, dfb_eps);
+            }
+            dfb_ex2_obj.wait_front(onetile);  // should have 1 tile
             tile_regs_acquire();
-            reconfig_data_format(dfb_ex2pe, dfb_ex2pe);
-            unary_bcast_init<BroadcastType::COL>(dfb_ex2pe);
-            unary_bcast<BroadcastType::COL>(dfb_ex2pe, 0, dst0);
-            dfb_ex2pe_obj.pop_front(onetile);
-            dfb_ex2pe_fp32_obj.pop_front(onetile);
+            add_init(dfb_ex2, dfb_eps);
+            add_tiles(dfb_ex2, dfb_eps, 0, 0, dst0);
+            rsqrt_tile_init();
+            rsqrt_tile(dst0);
             tile_regs_commit();
+            dfb_ex2_obj.pop_front(onetile);
 
             dfb_ex2pe_obj.reserve_back(onetile);
-            dfb_ex2pe_fp32_obj.reserve_back(onetile);
             tile_regs_wait();
             pack_tile(dst0, dfb_ex2pe);
             tile_regs_release();
             dfb_ex2pe_obj.push_back(onetile);
-            dfb_ex2pe_fp32_obj.push_back(onetile);
         }
 
         // Remainder of the layernorm operation
@@ -438,7 +443,6 @@ void kernel_main() {
             dfb_ex_welford_obj.wait_front(onetile);
             dfb_ex2pe_fp32_obj.wait_front(onetile);
             dfb_x_welford_obj.wait_front(static_cast<uint16_t>(total_buffer_size));
-            sfpu_bcast_col_init();
         }
         for (auto block : generic::blocks(Wt, blk)) {
             if constexpr (compact_fp32_finalizer) {
@@ -461,6 +465,7 @@ void kernel_main() {
                 for (uint32_t i = 0; i < block.size(); i += 2) {
                     const bool has_second_tile = i + 1 < block.size();
                     tile_regs_acquire();
+                    reconfig_data_format_srca(dfb_x_welford);
                     copy_init(dfb_x_welford);
                     copy_tile(dfb_x_welford, i, data_dst);
                     if (has_second_tile) {
@@ -473,9 +478,9 @@ void kernel_main() {
                     copy_init(dfb_ex2pe_fp32);
                     copy_tile(dfb_ex2pe_fp32, 0, inv_std_col_dst);
                     if (has_second_tile) {
-                        sfpu_normalize_bcast_col_two_tiles(data_dst, second_data_dst, mean_col_dst, inv_std_col_dst);
+                        sfpu_normalize_prebcast_col_two_tiles(data_dst, second_data_dst, mean_col_dst, inv_std_col_dst);
                     } else {
-                        sfpu_normalize_bcast_col(data_dst, mean_col_dst, inv_std_col_dst);
+                        sfpu_normalize_prebcast_col(data_dst, mean_col_dst, inv_std_col_dst);
                     }
                     tile_regs_commit();
                     tile_regs_wait();
@@ -506,6 +511,104 @@ void kernel_main() {
                 dfb_x_welford_obj.pop_front(static_cast<uint16_t>(block.full_block_size()));
             }
 
+#if defined(FP32_SFPU_AFFINE) && (defined(FUSE_GAMMA) || defined(FUSE_BETA))
+            {
+                pack_reconfig_data_format(dfb_out);
+#ifdef FUSE_GAMMA
+                if (ncht == 0) {
+                    dfb_gamma_obj.wait_front(block.start() + block.full_block_size());
+                }
+#endif
+#ifdef FUSE_BETA
+                if (ncht == 0) {
+                    dfb_beta_obj.wait_front(block.start() + block.full_block_size());
+                }
+#endif
+                dfb_fusion_obj.wait_front(static_cast<uint16_t>(block.full_block_size()));
+                dfb_out_obj.reserve_back(static_cast<uint16_t>(block.full_block_size()));
+#if defined(FUSE_GAMMA) && defined(FUSE_BETA)
+                for (auto i : block.local()) {
+                    tile_regs_acquire();
+                    reconfig_data_format_srca(dfb_fusion);
+                    copy_init(dfb_fusion);
+                    copy_tile(dfb_fusion, i, 0);
+                    reconfig_data_format_srca(dfb_fusion, dfb_gamma);
+                    copy_init(dfb_gamma);
+                    copy_tile(dfb_gamma, block.to_global(i), 1);
+                    reconfig_data_format_srca(dfb_gamma, dfb_beta);
+                    copy_init(dfb_beta);
+                    copy_tile(dfb_beta, block.to_global(i), 2);
+                    sfpu_mul_bcast_row_init();
+                    sfpu_mul_bcast_row(0, 1);
+                    sfpu_add_bcast_row(0, 2);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_tile(0, dfb_out);
+                    tile_regs_release();
+                }
+#elif defined(FUSE_GAMMA)
+                for (uint32_t i = 0; i < block.size(); i += 2) {
+                    const bool has_second_tile = i + 1 < block.size();
+                    tile_regs_acquire();
+                    reconfig_data_format_srca(dfb_fusion);
+                    copy_init(dfb_fusion);
+                    copy_tile(dfb_fusion, i, 0);
+                    if (has_second_tile) {
+                        copy_tile(dfb_fusion, i + 1, 1);
+                    }
+                    reconfig_data_format_srca(dfb_fusion, dfb_gamma);
+                    copy_init(dfb_gamma);
+                    copy_tile(dfb_gamma, block.to_global(i), 2);
+                    if (has_second_tile) {
+                        copy_tile(dfb_gamma, block.to_global(i + 1), 3);
+                    }
+                    sfpu_mul_bcast_row_init();
+                    sfpu_mul_bcast_row(0, 2);
+                    if (has_second_tile) {
+                        sfpu_mul_bcast_row(1, 3);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_tile(0, dfb_out);
+                    if (has_second_tile) {
+                        pack_tile(1, dfb_out);
+                    }
+                    tile_regs_release();
+                }
+#else
+                for (uint32_t i = 0; i < block.size(); i += 2) {
+                    const bool has_second_tile = i + 1 < block.size();
+                    tile_regs_acquire();
+                    reconfig_data_format_srca(dfb_fusion);
+                    copy_init(dfb_fusion);
+                    copy_tile(dfb_fusion, i, 0);
+                    if (has_second_tile) {
+                        copy_tile(dfb_fusion, i + 1, 1);
+                    }
+                    reconfig_data_format_srca(dfb_fusion, dfb_beta);
+                    copy_init(dfb_beta);
+                    copy_tile(dfb_beta, block.to_global(i), 2);
+                    if (has_second_tile) {
+                        copy_tile(dfb_beta, block.to_global(i + 1), 3);
+                    }
+                    sfpu_add_bcast_row_init();
+                    sfpu_add_bcast_row(0, 2);
+                    if (has_second_tile) {
+                        sfpu_add_bcast_row(1, 3);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_tile(0, dfb_out);
+                    if (has_second_tile) {
+                        pack_tile(1, dfb_out);
+                    }
+                    tile_regs_release();
+                }
+#endif
+                dfb_fusion_obj.pop_front(static_cast<uint16_t>(block.full_block_size()));
+                dfb_out_obj.push_back(static_cast<uint16_t>(block.full_block_size()));
+            }
+#else
 #ifdef FUSE_GAMMA
             {
 #ifndef FUSE_BETA
@@ -575,6 +678,7 @@ void kernel_main() {
                 tile_regs_release();
                 dfb_out_obj.push_back(static_cast<uint16_t>(block.full_block_size()));
             }
+#endif
 #endif
         }
         dfb_ex2pe_obj.pop_front(onetile);
