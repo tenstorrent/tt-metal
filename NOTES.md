@@ -172,3 +172,33 @@ Next (in order): 1) read hashes + VBench; 2) `git fetch origin ltx-rt`; if the t
   `ttp push --detach`, switch back to the notes branch; 4) after it lands: `ttp note "landed: <sha> ..."`, note to sulphur
   (key MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS, off value 0), `bin/fasth3-gap-row` for the row, result.json with the chat `message`
   (base: scratch/result1510.py).
+
+## 12-08 12:40 EST (run 5775): land head rebased, review needed before the push, smoke on the land head
+
+Done in this run:
+- VBench three-seed means, ON (Q 192) / OFF (Q 256), 15 s first + last: subject 0.97353 / 0.97345, background 0.98243 / 0.98206,
+  imaging 0.78712 / 0.78708, dynamic degree 0.333 / 0.333, motion smoothness 0.99519 / 0.99529 (-0.00011, told with its numbers;
+  no dense spread on record for motion smoothness). Logs: /home/smarton/fasth3/data/t1510/vb/*.log.
+- ltx-rt moved to 48f9f6a47a13 (four commits, none on the attention file). Land head rebuilt on it:
+  `ttp/t1510-flash-dense-attention-deal-q-evenly-to-t-land` = 9b31af855a61af4680374709cde9ef9da45046f4, one commit, 48 added lines
+  (attention_minimax_h3.py +13, test_flash_minimax_h3.py +35). CPU: 42 passed; the new test fails 9/9 on the base's attention file.
+- Ponytail lane on 9b31af855a61: pass, 2 notes (the off switch is cached per process; the test's check runs in all 9 cases).
+- `ttp push --detach` and `ttp push --land --detach` on the land head were both refused: a landing needs a passed review whose
+  marker names exactly this commit ("Commit, run `ttp checks` and hand off; the review lands the change").
+- Branch arrangement so the review marks exactly the code-only commit: notes and drivers live on
+  `ttp/t1510-flash-dense-attention-deal-q-evenly-to-t-notes` (this branch, old head e58040b3597e plus this commit);
+  the task's recorded branch `ttp/t1510-flash-dense-attention-deal-q-evenly-to-t` is moved to 9b31af855a61 (same as `-land`).
+  Neither is on origin. Nothing is on ltx-rt yet.
+- Smoke on the land head (it differs from the device-tested head e046caea27a7 by the tip's four commits): one arm, Flash 15 s
+  first + last, label flashon15m, chain `chain1510e` run from the copy /home/smarton/fasth3/data/t1510/drv-e/ (made by
+  `tt-project/t1510/smoke1510e.sh <head>`), one 600 s preemptable blx04 job.
+  Read: /home/smarton/fasth3/data/t1510/RESULT5.txt, line `SMOKE1510E PASS|MISMATCH|INCOMPLETE`, last line `CHAIN1510E DONE`.
+  PASS = seeds 44/42/43 carry frame hashes 76a6c9fdf316e21f / 9d13beba5a0b32c6 / f2454415371f6f58 (those of the tested head).
+  MISMATCH: before judging, render the same plan on the base 48f9f6a47a13 (the tip's commits may have moved the bytes) and
+  compare the base's bytes with task 1510's Q 256 arm (flashq256_15); only a head-against-own-base difference beyond the
+  Q 192 / Q 256 one is a finding.
+
+Exact next step: `ttp checks --target origin/ltx-rt --detach` on 9b31af855a61 (worktree on the recorded branch), hand off
+waiting on its probe with on_pass done; the review then covers 9b31af855a61 and the landing follows it. After the landing:
+`ttp note "landed: <sha> ..."`, the note to sulphur (key MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS, off value 0, read once a process),
+`bin/fasth3-gap-row` with 0.26 s saved a 15 s first + last clip.
