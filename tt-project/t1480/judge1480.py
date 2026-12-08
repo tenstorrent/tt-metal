@@ -14,8 +14,8 @@ lines: 'as measured, no verdict'.
 import json
 import sys
 
-KNOWN = {44: {"video": "3cf73970d8b8d41b", "audio": "2661cf4b2d127018", "D": 13},
-         43: {"video": "43ac775f2b95f8c3", "audio": "42c49f4b98ad97d3", "D": 9}}  # fmt: skip
+KNOWN = {44: {"video": "3cf73970d8b8d41b", "audio": "2661cf4b2d127018", "refine": "fb451f5d4df5f55f", "D": 13},
+         43: {"video": "43ac775f2b95f8c3", "audio": "42c49f4b98ad97d3", "refine": "61db3bc2f34cd813", "D": 9}}  # fmt: skip
 CELLS = ("p1a", "p1b", "p3a", "p3b")
 
 
@@ -51,6 +51,17 @@ def main():
                 continue
             ch = r.get("start_noise_change") or {}
             sec = (r.get("noise_sha256") or [{}, {}])
+            e = ch.get("e") or 0
+            bad = [w for w, v in (
+                ("the unchanged draw is not job 706's", ch.get("video_unchanged") != known["video"]),
+                ("the start noise is not changed", sec[0].get("video") in (None, known["video"])),
+                ("the sound start noise differs", sec[0].get("audio") != known["audio"]),
+                ("the refine draw differs", len(sec) < 2 or sec[1].get("video") != known["refine"]),
+                ("the size of the change is off", e not in (0.01, 0.03) or abs((ch.get("corr") or 0) - (1 + e * e) ** -0.5) > 1e-4),
+                ("the driver warned", bool(r.get("warnings")))) if v]  # fmt: skip
+            if bad:  # a clip whose change is not the addendum's counts as not kept
+                print(f"  {c}: NOT COUNTED ({'; '.join(bad)}); D export {r['export']['D']} lossless {r['lossless']['D']}; {json.dumps(ch)} {json.dumps(sec)}")
+                continue
             de.append(r["export"]["D"])
             dl.append(r["lossless"]["D"])
             print(f"  {c}: D export {r['export']['D']} lossless {r['lossless']['D']}; e {ch.get('e')} g seed {ch.get('g_seed')} "
