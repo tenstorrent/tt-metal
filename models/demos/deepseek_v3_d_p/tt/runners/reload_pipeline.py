@@ -38,7 +38,8 @@ used is ``TtPrefillRuntime``'s with boundary tails as a list (``inbound_tails`` 
 ``prefill_forward(..., tails=)``, ``outbound_tail_tensors``).
 
 The last stage is built as a non-last rank (``is_last_rank=False``, no kv-only last layer), so it returns the last
-layer's hidden state; the final norm, LM head and soft cap run on the host (``final_logits_at``).
+layer's hidden state (``hidden_rows`` picks a token's row); the final norm, LM head and soft cap run on the host
+(``reference.mistral_large_4.ffn.ml4_final_logits``).
 """
 
 from __future__ import annotations
@@ -276,14 +277,6 @@ class StageBuilder(Protocol):
         ...
 
 
-@dataclass
-class StageTiming:
-    stage: StageSpec
-    build_s: float
-    run_s: float
-    teardown_s: float
-
-
 class ReloadPipeline:
     """Runs a pass of forwards through ``stages`` one stage at a time, every boundary through a dump under
     ``root``. ``forwards``: one list of PrefillChunk per forward, as the runtime packs them (forward_chunks
@@ -305,7 +298,6 @@ class ReloadPipeline:
         self.stages = list(stages)
         self.root = Path(root)
         self.log = log
-        self.timings: list = []
 
     @property
     def final_boundary(self) -> int:
@@ -356,7 +348,6 @@ class ReloadPipeline:
             del runtime, kv_caches
             gc.collect()
         t3 = time.monotonic()
-        self.timings.append(StageTiming(stage, t1 - t0, t2 - t1, t3 - t2))
         self.log(
             f"[reload] pass {pass_idx} stage {stage.index}: build {t1 - t0:.1f} s, run {t2 - t1:.1f} s, "
             f"teardown {t3 - t2:.1f} s"
@@ -413,14 +404,6 @@ def hidden_rows(
         s, r = next((s, row.index(position)) for s, row in enumerate(placed) if position in row)
         rows.append(torch.cat([chip(s, t)[k * chunk_local + r] for t in range(tp)]))
     return torch.stack(rows)
-
-
-def final_logits(rows: torch.Tensor, norm_weight: torch.Tensor, lm_head_weight: torch.Tensor, dims) -> torch.Tensor:
-    """Mistral Large 4's tail on the host: final RMSNorm, LM head and logit soft cap (``ml4_final_logits``) of
-    last-layer hidden rows ``[n, hidden]``; float32 ``[n, vocab]``."""
-    from models.demos.deepseek_v3_d_p.reference.mistral_large_4.ffn import ml4_final_logits
-
-    return ml4_final_logits(dims, rows.float(), norm_weight.float(), lm_head_weight)
 
 
 # ----------------------------------------------------------------------------------------------------------------
