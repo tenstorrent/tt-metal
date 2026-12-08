@@ -1,3 +1,26 @@
+# Addendum 16:12 PST 12-07 (run 5351): read this first, it is the newest
+
+Orders in force: the updates of 14:25, 14:40, 14:46 and 15:22 PST (hand-off line $85; one step per run).
+
+Done in this run (woken by key `twinO-s42`, now in pieces.seen):
+- `ROWS flash-cpu s42 arm O` posted (2 parts). Table: /home/smarton/fasth3/data/t1446/split/rows-s42-armO.txt; JSON
+  split/bgshift-s42-O.json and split/bgshift-s44-O.json (ref, A, S, O each). O = land head 10155687b2b4 with the speed
+  defaults off (hifi4 matmuls, AGMM accurate, AdaLN precompute, prompt reuse and step cache off), blx04 job 691,
+  frames /home/smarton/fasth3/data/t1445/out/flasho3/frames/flashO-ex4s-n107-f6-a-s<seed>.yuv; start noise equal.
+  Seed 42: O sways like A (both windows together, largest 6.64 / 6.27 px, 0.28 px a frame, no zoom: windows within
+  0.1 px in x); flicker text / leaves 1.973 / 1.237 (3.00x / 2.64x of ref), shift out 0.838 / 0.704 (1.28x / 1.50x).
+  So the camera motion on seed 42 is on every device arm (A, O, S) and not in the float32 CPU reference; the speed
+  defaults only change which motion (S: zoom). The miss is not caused by the port's speed defaults.
+  Seed 44: A, O, S all equal the reference (under 0.07 px).
+- Not known, no run of this task settles it: why the device moves on seed 42 (bf16 on the device against float32 on
+  CPU, or a fault both trees share); whether one arm rendered twice from the same noise moves the same way.
+
+Still open, one step per run:
+1. Tracking rows (chain gotrack-yyz2-c28u02 posts `ROWS flash-cpu hitch`; about 17:05 PST): read
+   /home/smarton/fasth3/data/t1446/post-yyz2-c28u02-s44-124f-track/rows.txt, frames 60, 84, 108 with 52, 76 beside;
+   `echo hitch-44-124f-track >> /home/smarton/fasth3/data/t1446/pieces.seen`.
+2. Clean-up on yyz2-c28u02 (entry 7956) and yyz2-d30u08 (entry 7905), one note to Quad; then `ttp obligation receipt o569`.
+
 # Addendum 15:38 PST 12-07 (run 5338): read this first, it is the newest
 
 Orders in force: the updates of 14:25, 14:40, 14:46 PST and of 15:27 PST (hand-off line lifted from $64 to $85; one step per run).
