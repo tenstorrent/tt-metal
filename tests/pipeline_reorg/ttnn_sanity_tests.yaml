@@ -391,9 +391,8 @@
   owner_id: U0976495SLU # Nikola Ostojic
 
 - name: "llk helper library tests"
-  # test_reduce_accumulate_fidelity is a 432-config accuracy+perf sweep that costs ~15 min on
-  # wormhole -- it is nightly material, not a sanity gate, and it consumed almost half the group's
-  # budget on its own.
+  # The perf examples (and their fidelity sweep) live in tt_ops_code_gen/examples on this branch;
+  # they are the eval harness's catalog, not part of this group.
   # The models_device_performance_bare_metal tests drive the profiler through `python3 -m tracy`,
   # whose host CLI is built into build/tools/profiler/bin. This group installs the wheel only and
   # never fetches the build tree, so those tests cannot run here -- they belong to the device-perf
@@ -401,8 +400,6 @@
   cmd: >-
     pytest --timeout 1800 -xv
     -m "not models_device_performance_bare_metal"
-    --ignore=tests/ttnn/unit_tests/operations/examples/fidelity_sweep/test_reduce_accumulate_fidelity.py
-    tests/ttnn/unit_tests/operations/examples
     tests/ttnn/unit_tests/kernel_lib
     tests/ttnn/unit_tests/operations/toy_*
   skus:
