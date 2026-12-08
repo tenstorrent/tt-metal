@@ -148,6 +148,12 @@ class TTSampling(LightweightModule):
         otherwise uses standard all_gather where the CCL API handles memory allocation (tt-transformers).
     """
 
+    # Full-vocab path off unless __init__ builds it: objects made without __init__ (unit tests that set only the
+    # top-k fields) keep the top-k behaviour.
+    full_vocab_sampler = None
+    _full_vocab_sampling = False
+    _full_vocab_fallback_warned = False
+
     @classmethod
     def num_single_device_vocab_splits(cls, padded_vocab_size):
         """Fewest power-of-two same-device chunks whose width fits ttnn.topk.
