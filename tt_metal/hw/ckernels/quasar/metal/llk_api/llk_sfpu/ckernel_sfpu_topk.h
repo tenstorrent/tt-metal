@@ -257,6 +257,9 @@ inline void bitonic_topk_store16(std::uint32_t dist0, std::uint32_t dist1) {
 
 // Phase 0, step 1 sort building block. Wrapped between two SFPTRANSPs so the swap layer
 // operates across the post-transpose lane layout.
+// TRAIL_TRANSP = false drops the trailing SFPTRANSP when phase 1 follows in LREGs: its leading
+// SFPTRANSP would undo this one (Transpose4 is an involution).
+template <bool TRAIL_TRANSP = true>
 inline void bitonic_topk_ph0_st1_to_1() {
     TTI_SFPTRANSP;
 
@@ -264,12 +267,19 @@ inline void bitonic_topk_ph0_st1_to_1() {
     TTI_SFPSWAP(TOPK_SWAP_IMM12_FP32, p_sfpu::LREG0, p_sfpu::LREG1, p_sfpswap::ALL_ROWS_MAX);
     TTI_SFPSWAP(TOPK_SWAP_IMM12_FP32, p_sfpu::LREG3, p_sfpu::LREG2, p_sfpswap::ALL_ROWS_MAX);
 
-    TTI_SFPTRANSP;
+    if constexpr (TRAIL_TRANSP) {
+        TTI_SFPTRANSP;
+    }
 }
 
 // Phase 1, steps 2 then 1. Wrapped between two SFPTRANSPs.
+// LEAD_TRANSP = false drops the leading SFPTRANSP for callers that already hold the transposed
+// layout in LREGs (the fused phase 0..3 group pass).
+template <bool LEAD_TRANSP = true>
 inline void bitonic_topk_ph1_st2_to_1() {
-    TTI_SFPTRANSP;
+    if constexpr (LEAD_TRANSP) {
+        TTI_SFPTRANSP;
+    }
 
     // Step 2
     TTI_SFPSWAP(TOPK_SWAP_IMM12_FP32, p_sfpu::LREG0, p_sfpu::LREG2, p_sfpswap::ROWS_02_MAX);
@@ -364,6 +374,77 @@ inline void bitonic_topk_ph3_st4_to_1(bool sort_dir) {
     }
 }
 
+// ---- Fused phase 0..3 group pass ----
+// Phases 0..3 sort runs of 2/4/8/16 datums, i.e. entirely inside the 16 datums one load16 group
+// holds, and each phase ends in the layout the next one expects. So the whole range runs back to
+// back in LREGs: one load16/store16 per group instead of one per phase, and phase 0's trailing
+// SFPTRANSP cancels phase 1's leading one (Transpose4 is an involution).
+//
+// Every phase body still ends in an SFPTRANSP, so the store16 that follows the group keeps the
+// separation the SFPSWAP->SFPSTORE auto-stall errata needs (see bitonic_topk_step_N).
+
+/**
+ * @brief One 16-datum group of the fused phase pass: phases [PH_LO, PH_HI] back to back in LREGs.
+ */
+template <int PH_LO, int PH_HI>
+inline void bitonic_topk_ph0_to_3_group_body(bool sort_dir) {
+    static_assert(0 <= PH_LO && PH_LO <= PH_HI && PH_HI <= 3, "the group pass covers phases 0..3");
+
+    if constexpr (PH_LO == 0) {
+        bitonic_topk_ph0_st1_to_1<(PH_HI == 0) /* TRAIL_TRANSP */>();
+    }
+    if constexpr (PH_LO <= 1 && PH_HI >= 1) {
+        bitonic_topk_ph1_st2_to_1<(PH_LO != 0) /* LEAD_TRANSP */>();
+    }
+    if constexpr (PH_LO <= 2 && PH_HI >= 2) {
+        bitonic_topk_ph2_st3_to_1();
+    }
+    if constexpr (PH_HI == 3) {
+        bitonic_topk_ph3_st4_to_1(sort_dir);
+    }
+}
+
+/**
+ * @brief The 4 groups of one (face, col) sub-region: load16 / phases [PH_LO, PH_HI] / store16.
+ *
+ * @note noinline: inlined, every phase range would carry its own copy of the group loop.
+ */
+template <bool is_fp32_dest_acc_en, int PH_LO, int PH_HI>
+[[gnu::noinline]] void bitonic_topk_ph0_to_3_group(bool sort_dir) {
+    for (int group = 0; group < 4; group++) {
+        bitonic_topk_load16<is_fp32_dest_acc_en>(4, 8);
+        bitonic_topk_ph0_to_3_group_body<PH_LO, PH_HI>(sort_dir);
+        if constexpr (PH_HI == 3) {
+            // Phase 3 alternates the bitonic direction per group, as the per-phase loop did.
+            sort_dir = !sort_dir;
+        }
+        bitonic_topk_store16<is_fp32_dest_acc_en, true>(4, 8);
+    }
+}
+
+template <bool is_fp32_dest_acc_en>
+using topk_group_fn = void (*)(bool);
+
+/**
+ * @brief Pick the straight-line group body for a phase range, so the group loop carries no
+ *        runtime phase-range branches.
+ */
+template <bool is_fp32_dest_acc_en>
+inline topk_group_fn<is_fp32_dest_acc_en> bitonic_topk_pick_ph0_to_3_group(int ph_lo, int ph_hi) {
+    switch (ph_lo * 4 + ph_hi) {
+        case 0: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 0, 0>;
+        case 1: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 0, 1>;
+        case 2: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 0, 2>;
+        case 3: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 0, 3>;
+        case 5: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 1, 1>;
+        case 6: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 1, 2>;
+        case 7: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 1, 3>;
+        case 10: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 2, 2>;
+        case 11: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 2, 3>;
+        default: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 3, 3>;
+    }
+}
+
 /**
  * @brief Run the bitonic local-sort network (phases/steps) over the dest tile on the math thread.
  *
@@ -416,46 +497,21 @@ inline void calculate_bitonic_topk_phases_steps(
     for (int face = 0; face < 2; face++) {
         for (int col = 0; col < 2; col++) {
             bool sort_dir = initial_sort_dir;
-            for (int phase = i_start_phase; phase < (i_end_phase + 1); phase++) {
+            int phase = i_start_phase;
+
+            if (phase <= 3 && phase <= i_end_phase) {
+                // Phases 0..3 run back to back in LREGs per 16-datum group
+                // (bitonic_topk_ph0_to_3_group): one load16/store16 per group, not one per phase.
+                const int ph_hi = (i_end_phase < 3) ? i_end_phase : 3;
+                const auto group_pass = bitonic_topk_pick_ph0_to_3_group<is_fp32_dest_acc_en>(phase, ph_hi);
+                TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, p_setrwc::SET_D);
+                group_pass(sort_dir);
+                phase = 4;
+            }
+
+            for (; phase < (i_end_phase + 1); phase++) {
                 TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, p_setrwc::SET_D);
                 switch (phase) {
-                    case 0: {
-                        for (int group = 0; group < 4; group++) {
-                            bitonic_topk_load16<is_fp32_dest_acc_en>(4, 8);
-                            bitonic_topk_ph0_st1_to_1();
-                            bitonic_topk_store16<is_fp32_dest_acc_en, true>(4, 8);
-                        }
-                        break;
-                    }
-
-                    case 1: {
-                        for (int group = 0; group < 4; group++) {
-                            bitonic_topk_load16<is_fp32_dest_acc_en>(4, 8);
-                            bitonic_topk_ph1_st2_to_1();
-                            bitonic_topk_store16<is_fp32_dest_acc_en, true>(4, 8);
-                        }
-                        break;
-                    }
-
-                    case 2: {
-                        for (int group = 0; group < 4; group++) {
-                            bitonic_topk_load16<is_fp32_dest_acc_en>(4, 8);
-                            bitonic_topk_ph2_st3_to_1();
-                            bitonic_topk_store16<is_fp32_dest_acc_en, true>(4, 8);
-                        }
-                        break;
-                    }
-
-                    case 3: {
-                        for (int group = 0; group < 4; group++) {
-                            bitonic_topk_load16<is_fp32_dest_acc_en>(4, 8);
-                            bitonic_topk_ph3_st4_to_1(sort_dir);
-                            bitonic_topk_store16<is_fp32_dest_acc_en, true>(4, 8);
-                            sort_dir = !sort_dir;
-                        }
-                        break;
-                    }
-
                     default: {
                         // Phases 4..N: steps `num_steps`..5 are emitted inline;
                         // steps 4..1 fall back to the same phase-4 helper as case 3.
