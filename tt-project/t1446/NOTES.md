@@ -1,3 +1,32 @@
+# Addendum 17:48 PST 12-07 (run 5376): read this first, it is the newest
+
+Order in force: the update of 17:25 PST (yyz2-c28u02 asked back as a serving box; off it by 18:00 PST; start nothing
+new on yyz2-c28u02, yyz2-c28u08 or yyz2-b20u20; the d30u08 clean-up waits for Quad's row, soak ends about 04:00 PST 12-08).
+
+Done in this run:
+- The 124-frame tracking-shot reference on yyz2-c28u02 had ended by itself at 17:24 PST (6 forwards, 194.5 min, rc 0).
+  Chain gotrack-yyz2-c28u02 (run 5303) fetched the 124 frames, wrote the rows, posted `ROWS flash-cpu hitch`, then fetched
+  forward00-05.pt and final-latents.pt (sha256 equal on both sides) and ended with rc 0 at 17:40 PST.
+- Read posted as `ROWS flash-cpu hitch read`: frame step over the clip's median at frames 60 / 84 / 108: reference
+  1.63 / 1.40 / 1.45, device (arm A, 124 frames) 1.49 / 1.44 / 1.40; at 52 / 76: 1.10 / 0.95 against 1.08 / 0.95. The
+  authors' code in float32 steps at the same frames as the device clip: the hitch is the model's own on this shape.
+  Rows /home/smarton/fasth3/data/t1446/post-yyz2-c28u02-s44-124f-track/rows.txt, sheet look/hitch-59-61.png there.
+  `hitch-44-124f-track` is in pieces.seen. Not known: which part (transformer or VAE decode) makes the step; no CPU
+  reference of the 243-frame shape (device steps at 52 and 76 there).
+- yyz2-c28u02: /mnt/raid/smarton/fasth3-ref1446 removed at 17:41 PST by its literal path (no process of ours, no serving
+  worker seen), entry 7956 closed, one note each to Quad (d0429744c0e52821), tt-buddy (d69480f050ed0445) and sulphur
+  (036fd8dfc67dcf3b), queued behind the hourly limit. Nothing of ours is on that box.
+- `ttp obligation progress o569` filed (17:45 PST).
+
+Left (one mechanical step, light wake):
+1. yyz2-d30u08: our idle folder /home/smarton/fasth3-ref1446 (entry 7905). Probe `tt-project/t1446/probe-d30u08.sh`
+   passes once Quad's row for d30u08 is free (or at 08:00 PST 12-08); then run `tt-project/t1446/clean-d30u08.sh`
+   (re-checks the row, removes the folder at nice 19, closes 7905, tells Quad, writes
+   /home/smarton/fasth3/data/t1446/clean-d30u08.done; exit 3 with the reason if it could not).
+2. Then `ttp obligation receipt o569 "<evidence>"` and the `done` hand-off.
+Unscored, no row waits for it: motion smoothness VBench of seeds 44 and 43 (exabox job 262746 was pending); never
+rerun `fasth3-score --list` on vb/list.run2.txt while that job is pending.
+
 # Addendum 16:12 PST 12-07 (run 5351): read this first, it is the newest
 
 Orders in force: the updates of 14:25, 14:40, 14:46 and 15:22 PST (hand-off line $85; one step per run).
