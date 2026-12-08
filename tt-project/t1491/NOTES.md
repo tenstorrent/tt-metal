@@ -36,3 +36,17 @@ drivers only. Obligation o569 (progress after each job, receipt once the split a
   TTNN_OP_PROFILER=1, or the known program order); profiled kernels need their own cache (jit_prof, cold 227 s in
   t697); teardown about 13 s per 1,000 ops; a silent teardown is ended by the broker (print every 30 s);
   driver must record ttnn._ttnn.get_device_operation_id() at each step for the step boundaries.
+- 00:52 PST job 014 (job 1 of 7) ended clean (exit 0, both blocks kept all clips). Rows: /home/smarton/fasth3/data/t1491/rows/ROWS-time-1491.txt.
+  Flash 10 s first + last, median of 3 timed calls after 1 warm, same noise as task 1474's dense clips:
+  D (dense, floor) call 15.10 s (15.51 with text encode), forwards 2.31 2.23 2.23 2.22 2.23 2.22, denoise 13.46, decode 1.29, pic enc 0.16.
+  L (SDPA matmuls LoFi) call 13.04 s (13.36 with text encode), forwards 1.95 1.88 x5, denoise 11.34, decode 1.31. Saving 2.06 s a clip (0.345 s a forward).
+  His table: dense 15.22, sparse 12.87. Host load 25-27 (1 min) during the job.
+- 00:57 PST picture rows done (qual1491a rc 0): table /home/smarton/fasth3/data/t1491/post/QUAL-lo1-vs-dn1.txt, look files post/lo1-vs-dn1/look/.
+  Scripts: tt-project/t1491/qual1491.sh <arm> <dense> (sed copy of qual1474.sh; bgstab must be run by hand for ex4s clips:
+  fasth3-cpu python tt-project/t990/bgstab.py --pairs <label dense.mp4 arm.mp4> --out rows.jsonl --viz dir; ratio_own line 1.10), same1491.py.
+- NEXT (in order): (1) look at the 2x crop sheets, then the table; apply the stop condition; bgstab; note "ROWS flash lofi"; obligation progress.
+  (2) if L holds: one job for L's other cells (dn2/lo2 with -a- and -t- plans), one job for dn+qk+ff; (3) profile mode (not written yet):
+  driver copy records module op-id ranges (patch tt_dit Module.__call__, ttnn._ttnn.get_device_operation_id() before/after) on the capture
+  forward, pr* block needs a 30 s heartbeat during teardown, mkdir /home/smarton/fasth3/data/t1491/jit_prof, device-lint --cold, skip decode
+  if safe; analysis maps replay rows by GLOBAL CALL COUNT + EXECUTION to buckets. One length a job (pr1 243 frames, pr2 362 frames).
+  Jobs used: 1 of 7.
