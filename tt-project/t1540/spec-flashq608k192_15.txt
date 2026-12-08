@@ -1,0 +1,7 @@
+ID=flash-t1540-flashq608k192_15
+TASK=t1540
+CONFIG=flash-t1540-flashq608k192_15
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1540
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1540/tt-project/t1540/run1540.sh 59c3debd2a7dbb6e6e3137a5be85a105c220bf7e flashq608k192_15 570 wex4s-n362-f6-e-s44,ex4s-n362-f6-e-s44,ex4s-n362-f6-e-s42,ex4s-n362-f6-e-s43 -

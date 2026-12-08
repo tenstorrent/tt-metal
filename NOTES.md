@@ -1,5 +1,55 @@
 # Task 1540 notes (dense ring SDPA: same Q tile rows on each of the 110 cores)
 
+## State 2026-12-08 18:40 EST, run 5854 (read this first; the sections below are the earlier probe plan, unchanged)
+
+### Probe result (two kernel variants, Q 608): MISS
+/home/smarton/fasth3/data/t1540/PROBE.txt. K 160: blx04 job 244, exit 6, `TT_THROW: Statically allocated circular
+buffers on core range [0-0 - 10-9] grow to 1767488 B which is beyond max L1 size of 1572864 B` (program.cpp:2716).
+K 192: blx04 job 237, exit 7, ran out its 600 s inside a cold model load, no answer. The two-variant route is closed.
+
+### Route taken: 112 SDPA cores at Q 256 (commit 16490d010193e41485ff811289eb831fb0826257 on this branch, not landed)
+At 14208 rows Q 256 has 784 chunks = 7 x 112. The ring joint SDPA now reads `SDPAProgramConfig.sub_core_grids` as
+extra worker cores after the 11x10 rectangle: (11,8) and (11,9), the last two of the all-gather column, free at
+num_links 2. They join no K/V chain or row multicast and read K/V from DRAM. Every core then takes 7 chunks = 56
+tile rows. Switch: `MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES=0` gives back task 1510's (192, 512) on 110 cores.
+Files: attention_minimax_h3.py (+18), test_flash_minimax_h3.py (+29/-15), ring_joint_sdpa_device_operation.cpp
+(+24), ring_joint_sdpa_program_factory.cpp (+65/-22). CPU: the test file's 11 tests pass against build
+38050129ed12; the C++ was syntax-checked only (clang++-20 -fsyntax-only, -Werror). Committed with
+SKIP=check-models-do-not-import-tests (the hook fails on models/tt_dit/tools/diffvae_bench.py:756, not my file).
+Never run on a device yet. Risks: a core with work in no chain while a multicast flag is on (a wrong max-Q would
+hang); the core set is no rectangle; the extras share column 11 with the all-gather workers.
+10 s rung 77824: idle only 45.5 ms a forward and an even split needs 133 cores of 120: no change (arithmetic).
+
+### Build
+`ttp detach build1540 ... fasth3-build --tree 16490d010193...` from run 5854, started 18:23 EST; earlier trees took
+about 35 min. Path /home/smarton/fasth3/data/builds/16490d010193 (marker `.fh-build-ok`), log
+/home/smarton/fasth3/data/builds/16490d010193.log, rc /home/smarton/fasth3/tt-metal/tt-project/state/runs/5854/build1540.rc.
+
+### Stop-check A/B (spec step 2)
+Tree copy /home/smarton/fasth3/data/t1540/tree-16490d010193 (COMMIT, BUILD). run1540.sh uses the keyed build when
+the tree copy has a BUILD file; new arm label `flashx0*` = extra cores off. Driver tt-project/t1540/chain1540b.sh:
+waits on the build lock, then arm flashx0_15 (off: Q 192 on 110 cores; pays the cold kernel compile) and arm
+flashon112_15 (tree default: Q 256 on 112 cores); up to 3 jobs of 600 s an arm (exit 7 = clock ran out, resumed).
+Result: /home/smarton/fasth3/data/t1540/AB112.txt, last line `CHAIN1540B DONE`; state tt-project/t1540/chain1540b.*.
+
+Lines written before any result of this A/B is read (not to be rewritten):
+- PASS: flashon112_15's later forwards are at least 60 ms a forward faster than flashx0_15's (same build, same
+  chain, clips after each arm's first). Then: picture, flicker and background rows by
+  /home/smarton/fasth3/private/flash/RULE-add-1510.txt on seeds 44, 42, 43 (on against off, same noise; flicker
+  rows first), tests by id, review, checks, landing.
+- STOP: under 60 ms a forward gained, or the on arm is slower: land nothing, hand off with the rows.
+- FAULT: the on arm hangs, throws or the device faults: land nothing; report the job's last 20 log lines and its
+  first error line; the off arm's rows still stand as the same-build baseline.
+- NO ANSWER: an arm has no steady clip after its 3 jobs: no verdict; say so, name what ran out.
+Reference (task 1510, its tree, task 1442's build; mean call s; later forwards s each): Q 192 28.826; 4.358;
+Q 256 on 110 cores 29.088; 4.416. Author's table: 27.77 s at 15 s (gap about 1.05 s), 15.22 s at 10 s (15.228 s).
+Estimate, unmeasured: 0.27-0.31 s a forward if rows are lock-stepped; about 30 ms if the rotated Q split already
+hides the uneven deal.
+
+### Exact next step
+When AB112.txt ends `CHAIN1540B DONE`: read it, apply the lines above, write the hand-off. Budget: the task has
+about $13 left; picture rows and landing do not fit beside the verdict: they go to a `continue:` follow-up.
+
 State 2026-12-08 about 17:05 EST, run 5833. No code changed. Head 1c36a9150127 (task 1510's commit).
 
 ## Numbers at Flash's 15 s first + last rung (113664)

@@ -1,0 +1,5 @@
+flashq608k192_15.1 job=237 status=failed exit=7 rc=1: 0 clips kept under flashq608k192_15 14:35 PST
+job 237 ended 7 (failed): arm flashq608k192_15 stops, no retry 14:36 PST
+flashq608k160_15.1 job=244 status=failed exit=6 rc=1: 0 clips kept under flashq608k160_15 14:40 PST
+job 244 ended 6 (failed): arm flashq608k160_15 stops, no retry 14:41 PST
+chain done fail=6: flashq608k192_15=7 flashq608k160_15=6 14:41 PST

@@ -24,17 +24,22 @@ set -o pipefail
 SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}; PLAN=${4:?plan}; OPT=${5:-}; [ "$OPT" != - ] || OPT=
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1444; Q=/home/smarton/fasth3/data/t1540; D=$P/worktrees/t1540/tt-project/t1540; TREES=/home/smarton/fasth3/data/t1510
-B=$P/worktrees/t1442-build; BUILD=$(cat $P/t1442/COMMIT.build 2>/dev/null); JIT=$Q/jit
-[ "$(cat $P/t1442/build1442.done 2>/dev/null)" = 0 ] || { echo "T1205_INPUT task 1442's build is not finished clean"; exit 3; }
-W=$TREES/tree-${SHA:0:12}
+# A head with a tree copy under $Q runs on its own keyed build (fasth3-build --tree; the copy's BUILD file names it).
+KEYED=; [ ! -e $Q/tree-${SHA:0:12}/BUILD ] || { KEYED=1; TREES=$Q; }
+W=$TREES/tree-${SHA:0:12}; JIT=$Q/jit
+if [ -n "$KEYED" ]; then B=$(cat $W/BUILD); BUILD=$SHA
+  [ -e $B/.fh-build-ok ] || { echo "T1205_INPUT no finished build at $B"; exit 3; }
+else B=$P/worktrees/t1442-build; BUILD=$(cat $P/t1442/COMMIT.build 2>/dev/null)
+  [ "$(cat $P/t1442/build1442.done 2>/dev/null)" = 0 ] || { echo "T1205_INPUT task 1442's build is not finished clean"; exit 3; }
+fi
 [ "$BUDGET" = check ] || [ "$BUDGET" -le 570 ] || { echo "T1205_INPUT budget $BUDGET over 570"; exit 2; }
 want=$(cat $W/COMMIT 2>/dev/null); [ -n "$want" ] && [ "${want:0:12}" = "${SHA:0:12}" ] || { echo "T1205_INPUT no tree copy of $SHA at $W"; exit 3; }
-git -C $B diff --quiet $want -- ttnn tt_metal || { echo "T1205_INPUT build worktree sources differ from $want"; exit 3; }
-git -C $B diff --quiet $BUILD $want -- ttnn tt_metal ':!ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels' || { echo "T1205_INPUT the build $BUILD differs from $want outside kernels"; exit 3; }
+[ -n "$KEYED" ] || git -C $B diff --quiet $want -- ttnn tt_metal || { echo "T1205_INPUT build worktree sources differ from $want"; exit 3; }
+[ -n "$KEYED" ] || git -C $B diff --quiet $BUILD $want -- ttnn tt_metal ':!ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels' || { echo "T1205_INPUT the build $BUILD differs from $want outside kernels"; exit 3; }
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$B/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$Q/tmp HF_HUB_OFFLINE=1 TT_METAL_CACHE=$JIT
-unset T1510_VSA T1510_LADDER T1510_Q T1205_LIGHTX2V MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS
+unset T1510_VSA T1510_LADDER T1510_Q T1205_LIGHTX2V MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES
 unset CI SLURM_JOB_ID MINIMAX_H3_TOPOLOGY MINIMAX_H3_LINE_FABRIC
 unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEPS H3_SOL_DENSE_LAYERS H3_SOL_SINKS H3_SOL_POOLED \
   H3_TRANSFORMER_FILE H3_TRANSFORMER_LAYOUT H3_STEPS MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_RECAPTURE_KEEPS_AUDIO \
@@ -59,6 +64,8 @@ flashq*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; PASSES=flash; QQ=${LABE
   KK=512; case $QQ in *k*) KK=${QQ#*k}; QQ=${QQ%%k*} ;; esac
   [ "$QQ:$KK" = 256:512 ] || export T1510_Q="9728:$QQ:$KK,14208:$QQ:$KK" MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS=0 ;;
 flashon*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; PASSES=flash ;;
+# flashx0*: task 1540's off arm: Flash as served with the extra SDPA cores off (Q 192 on 110 cores at 14208)
+flashx0*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES=0; PASSES=flash ;;
 flashoff*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_AGMM_TABLE_FLOOR=0; PASSES=flash ;;  # after the unset list
 # flashld*: the 15 s spread arm of rule addendum 2: dense, no floor, the floor rung 113664 as a plain rung (1474's arm LD)
 flashld*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_AGMM_TABLE_FLOOR=0 T1510_LADDER=${T1510_RUNGS:-113664}; PASSES=flash ;;
