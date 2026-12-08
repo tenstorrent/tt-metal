@@ -432,8 +432,7 @@ void py_module(nb::module_& m) {
             "reuse_forward_kv",
             &ContextParallelConfig::reuse_forward_kv,
             "Ring attention backward reads the forward's K/V instead of shifting them again");
-        py_cp_config.def_rw(
-            "sharding", &ContextParallelConfig::sharding, "How the sequence is split over the CP axis");
+        py_cp_config.def_rw("sharding", &ContextParallelConfig::sharding, "How the sequence is split over the CP axis");
         m.def(
             "read_cp_config",
             [](nb::object device_config) {
