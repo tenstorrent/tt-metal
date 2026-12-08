@@ -79,3 +79,44 @@ Step 2 in one locked ssh call, then write the guard.
   usable() check, check before sbatch), fh-move.sh (guard before scontrol update), submit.sh (--part / named
   node refused rc 75 before ssh; remote --guard after toolkit sync), fasth3-score-exabox + score-nodes.txt,
   EXABOX.md, test_guard_part.sh, test_fh_yield.py stub (sinfo -p branch). Then tests, tp-commit, cluster part.
+
+## Run 5636 after the 7th compaction (10:03 EST 12-08): steps 1-3 done
+
+Whose words each record is (for the hand-off; the coordinator writes the charter line from it):
+- The user's own words: Quad msg 11662 (11-26 22:08 EST) "wtf? on wan partition we do outrank. if you have important
+  work it's fine to kick others. if your work is not important, don't do it!"; the ban on 1200 (FastH3 msg 945).
+- A relayer's or the chat agent's: ttproject msg 5742 (12-07 14:25 EST, only our DiT nodes, b-row via -p bh_wan_machines
+  plus the A67/A89 hosts), FastH3 msg 1373, FastH3 msg 993 (source of the old other-partitions wording), trays msg 202,
+  trays msg 26, Quad msg 13398, FastH3 msg 1388. None allows bh-glx-110-a09u20 or bh_110a_sc16.
+- Hosts bh-glx-120-a0{6,7,8,9}u{02,08}: all in partition bh_rev_c_sp4_A2A9, drained
+  ("dc-team-assignment-keep-drained"), all but a06u08 not responding. The guard admits only the eight b-row nodes.
+
+Guard (step 3), done:
+- Commits on fasth3-opt: 87d9572c5187 (fh-lib.sh: FH_OURS, fh_guard), b5f7d81cf1b6 (fh-submit.sh, fh-move.sh, submit.sh,
+  test_guard_part.sh), c8549ef91f3e (EXABOX.md, jobs_md.py). Harness repo: 4c2b9158 (score node list emptied,
+  fasth3-score-exabox skips other partitions' lines, test stubs).
+- Tests: test_guard_part.sh 17 ok; test_submit_time.sh, test_automove_time.sh, test_allones.sh, test_refrender_time.sh
+  rc 0; pytest test_fh_yield.py test_exabox_submit.py test_fasth3_score.py pass (5 skip by their own conditions).
+- Cluster proof 09:57 EST (tmp/t1516/step3.out): fh-submit.sh with --part bh_110a_sc16 (node a09u20 and auto), and
+  with --node bh-glx-110-a09u20 and --node bh-glx-120-a07u02: rc 75, one "[fh-guard] refused" line each, alloc.log
+  1004 lines before and after (nothing submitted). `fh-submit.sh --guard` rc 0. `sbatch --test-only -p bh_wan_machines
+  -N 1 --exclusive --time=10 bin/fh-job.sbatch` rc 0 ("to start at 13:20 EST on bh-glx-120-b05u08 ... Preempts:
+  263967"): the partition cancels a running job for a new one, so we submit only with -w on an idle node.
+- Clean-up: nodes/bh-glx-110-a09u20.ok|.fit and nodes/bh-glx-120-a06u08.ok|.fit removed. Ledger: #8195 (toolkit
+  sync), #8196 (files removed), #8179 closed. #8078 (two old run folders of the a09u20 lane) left open, not ours to
+  judge here; #7943 and #8180 (tree and weights of t1451, 119 G) kept for step 4.
+- No FastH3 job pending or running; nothing was cancelled.
+
+Step 4, not started: at 09:57 EST no bh_wan_machines node was idle (b02u02, b02u08, b03u02, b03u08, b05u02 drained;
+b04u02, b04u08, b05u08 run other users' jobs). `sinfo -t idle` also lists drained nodes: the probe compares the state
+column to exactly "idle".
+
+Left, in order:
+1. Quad note (facts): our jobs held a09u20 and a08u14 about 60 min each while others queued, nobody cancelled; 8 of
+   33 chips read 0xffffffff on b05u08 (job 263043) and b04u08 (job 263087) on 12-07.
+2. tt-project/t1516/probe-idle.sh (read-only, exits 0 and names the node when one of the eight is exactly idle).
+3. Hand off `waiting` on that probe. On the wake: `submit.sh <worktree> tt-project/exabox/jobs/node-check.sh --node
+   <node> --time 2 --name stage-check-<node>`, then the two smoke clips with task 1451's scripts (tt-project/t1451/
+   exa-smoke1451.sh, match1451.py, drive_t1451.py; tree and weights under /data/smarton/fasth3/t1451), each job at
+   most 30 min and never 20, device-lint first, sha256 against blx04's twins
+   (/home/smarton/fasth3/data/t1451/match/match.md is task 1451's table for the withdrawn node).
