@@ -466,6 +466,9 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
             this->enable_2_erisc_mode = false;
         }
         this->disable_l1_ecc_halt = true;
+        // ttsim does not model the ethernet PTP timer (ETH_CTRL_A PTP_TIMER_A_CFR_TIMER_LO, 0xFFB98850) that active
+        // ERISC0's PTP trace stamps read; any access to it ends the simulation.
+        this->eth_ptp_trace = false;
     }
 
     TT_FATAL(
