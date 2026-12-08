@@ -120,6 +120,7 @@ MODEL = {
     "v1to": "v1t",
     "v1ta": "v1t",
     "v1th": "v1t",
+    "v1tl": "v1t",
     "mys": "v1tm025",
     "mysb": "v1tm025",
 }.get(
