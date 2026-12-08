@@ -12,6 +12,7 @@ where it looks. Each entry: where it shows, its **signature** in gate data and c
 | BH INIT or KERNEL marker moves by a few to ~40 cycles, loop unchanged | BH-ZONE-EDGE |
 | Same work per thread, a few cy/tile, both directions across configs | PHASE-OP-CUT, WH-PACK-PHASE |
 | Unpack RISC-V end wait grows, issue rate unchanged | the Tensix side became the bottleneck: PHASE-OP-CUT, a data or address change |
+| Every isolate the same or faster, `L1_TO_L1` slower; unpack faster | the threads meet at a new phase: PHASE-OP-CUT |
 | Test arguments changed in the PR | crossed arms first (SKILL step 5) |
 
 ## WH-LAYOUT: code position on Wormhole (internal IDs WH-1, WH-2, WH-3, WH-P)
@@ -69,3 +70,5 @@ where it looks. Each entry: where it shows, its **signature** in gate data and c
   math clears DEST (`_llk_math_clear_dest_section_`, pack `clear_dest=false`): the base-to-head
   delta falls from +215 to +22, but both arms get ~540 cycles slower, so it is a proof, not a fix.
 - **Public write-up:** the #61665 comment (issuecomment-7362347651).
+- **Also seen:** #68413 (test change, Blackhole matmul 2x2x1 LoFi Bfp8_b): unpack -7.26, math
+  -1.77, pack +0.02 cy/tile in the isolates, `L1_TO_L1` +0.70 cy/tile. Mechanism not proven.

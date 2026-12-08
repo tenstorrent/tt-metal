@@ -4,6 +4,9 @@ Rules from users and PR authors. They override `SKILL.md` and the other referenc
 first. Format: rule — source — why. When a rule makes a passage elsewhere wrong, fix that place
 too.
 
+- Before you repeat a cause from the PR description, check it against the isolate run types of
+  the same row. — PR author, 2026-12 — a review repeated "pack calculates each result address"
+  as the cause, but `PACK_ISOLATE` moved only +0.02 cy/tile on that row.
 - Before you ask an author for a fix, check that it removes an instruction from the measured
   loop. A value that depends on the loop iterator cannot move out of the loop. Do not make
   acceptance depend on a fix you did not measure. — PR author, 2026-12 — a proposed move of the

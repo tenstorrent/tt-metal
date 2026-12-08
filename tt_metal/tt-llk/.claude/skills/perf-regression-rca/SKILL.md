@@ -93,6 +93,10 @@ Use every work signal that runs for the row ([references/tools.md](references/to
 instruction counts, Blackhole RISC-V counters, Tensix work counters. Work counts do not depend on
 placement; cycles do.
 
+Also measure the row in each isolate run type (`UNPACK_ISOLATE`, `MATH_ISOLATE`,
+`PACK_ISOLATE`): each gives one thread's cost alone. When every isolate is the same or faster and
+`L1_TO_L1` is slower, no thread does more work: look at PHASE, not at the code of one thread.
+
 Done when: per representative and per thread, "more / same / less work" with the counts.
 
 ### 5. Reproduce to the cycle
