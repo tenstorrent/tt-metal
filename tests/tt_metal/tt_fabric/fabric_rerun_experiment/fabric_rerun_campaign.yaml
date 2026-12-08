@@ -59,7 +59,7 @@ cells:
   # S9 has no two-host cell on main: 1D is single-mesh only (mesh_graph.cpp) and the Tensix mux is refused on a
   # multi-mesh fabric with an inter-mesh VC (fabric_builder_context.cpp). The single-host run covers both.
   # S6: the soak, then close
-  - {id: S6-soak, group: S6, workload: W2soak, wall_s: 2700, job_timeout: 2400}
+  - {id: S6-soak, group: S6, workload: W2soak, wall_s: 3000, job_timeout: 2400}  # ~25 min cold; the rerun gets the same clock
   # The endings: expected to fail on main (routers left running); run with --include-failures, after the clean cells.
   # the first open of a job takes ~5 min on a cold kernel cache: the timeouts leave room for it
   - {id: E4-job-timeout, group: E4, workload: W2, ending: job_timeout, job_timeout: 480, wall_s: 900, expect: fail}

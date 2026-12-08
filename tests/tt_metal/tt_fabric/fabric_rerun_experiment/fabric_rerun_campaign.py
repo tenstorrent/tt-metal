@@ -268,7 +268,7 @@ def main():
                     ending = cell.get("ending", "none") if phase == "run" else "none"
                     if phase == "rerun":
                         e.pop("TT_PROBE_FAULT", None)
-                    cmd = launcher(config, args, cell, e, cell.get("job_timeout", 900) if phase == "run" else 900)
+                    cmd = launcher(config, args, cell, e, cell.get("job_timeout", 900) if phase == "run" or ending == "none" else 900)  # a clean cell's rerun is the same run again
                     cmd += [
                         str(x)
                         .replace("{work_seconds}", str(cell.get("work_seconds", 10)))
