@@ -101,21 +101,6 @@ inline void custom_mm_configure_addrmod()
         .dest = {.incr = 0, .clr = 0, .cr = 0},
     }
         .set(ADDR_MOD_5); // Move SrcB to 32 in preparation for finalization ELWADD
-
-    addr_mod_t {
-        .srca = {.incr = 16, .clr = 0, .cr = 0},
-        .srcb = {.incr = 16, .clr = 0, .cr = 0},
-        .dest = {.incr = 16, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_6); // Move to next face in all three regs, used for final accumulation
-
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 0, .cr = 0},
-        .srcb = {.incr = 0, .clr = 0, .cr = 0},
-        .dest = {.incr = 0, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_7); // NOP, has to be ADDR_MOD_7 to match with address mods configured in silu
-                          // for fusing matmul and activation
 }
 
 // Narrow in1: each MVMUL steps to the next k-face in SrcA and SrcB, accumulating onto the same output rows (+8 if
@@ -244,6 +229,8 @@ inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, con
  * @tparam transpose: Transpose in1 faces during the multiply.
  * @tparam layout: DEST layout of the output tiles, see CustomMmDestLayout. Pack with the same layout through
  *                 @ref _llk_pack_custom_mm_init_.
+ * @tparam clear_src: Give back the SrcB bank the unpack init's first clear hands over. No default: it must match the
+ *                    clear_src of the unpack init.
  * @param operandB_face_r_dim: Face row count of in0 (SrcB), one of {1, 2, 4, 8}.
  * @param ct_dim: Number of output column tiles, 1 to 34.
  * @param in1_num_faces: Faces in an in1 (SrcA) tile: 4 for [32, 32], 2 for [32, 16] ([16, 32] with transpose),
@@ -252,7 +239,7 @@ inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, con
  *       under LLK asserts. Re-run this init after any math op that leaves the flag at keep (a copy init does).
  * @note On the unpack thread, pair with @ref _llk_unpack_AB_custom_mm_init_, giving it the same face count.
  */
-template <bool transpose = false, CustomMmDestLayout layout = CustomMmDestLayout::Default>
+template <bool transpose, CustomMmDestLayout layout, bool clear_src>
 inline void _llk_math_custom_mm_init_(
     const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim = 1, const std::uint32_t in1_num_faces = TILE_NUM_FACES)
 {
@@ -267,6 +254,14 @@ inline void _llk_math_custom_mm_init_(
     else
     {
         custom_mm_configure_mop<custom_mm_split_acc(layout)>(operandB_face_r_dim, ct_dim);
+    }
+
+    if constexpr (clear_src)
+    {
+        // Give back the SrcB bank that the unpack init's first clear handed over.
+        // MATH first, so the previous op's last SrcB flip has landed before SRCB_VLD is tested.
+        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCB_VLD);
+        TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD);
     }
 
     math::reset_counters(p_setrwc::SET_ABD_F);
@@ -321,6 +316,13 @@ inline void _llk_math_custom_mm_(
 
     if constexpr (finalize)
     {
+        addr_mod_t {
+            .srca = {.incr = 16, .clr = 0, .cr = 0},
+            .srcb = {.incr = 16, .clr = 0, .cr = 0},
+            .dest = {.incr = 16, .clr = 0, .cr = 0},
+        }
+            .set(ADDR_MOD_6); // Move to next face in all three regs, used for final accumulation
+
         // Run the full replay ct_dim - 1 times as it has the full finalization sequence for cases where SrcB is reused
         for (std::uint32_t i = 0; i < ct_dim - 1; i++)
         {
@@ -329,6 +331,9 @@ inline void _llk_math_custom_mm_(
         // Run the full replay - the last ELWADD as it differs on the last ct_dim iteration and is issued directly after
         TT_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len - 1, 0, 0);
         TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+
+        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
+        addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     }
     else
     {

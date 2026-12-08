@@ -18,6 +18,8 @@
 #include "hostdev/dev_msgs.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "internal/profiler/perf_counters.hpp"
+#include "internal/profiler/riscv_pmc.hpp"
+#include "internal/profiler/tile_counters.hpp"
 #include "api/kernel_thread_globals.h"
 #include "internal/tt-2xx/machine_external_interrupts.h"
 #include "internal/tt-2xx/worker_go_signalling.h"
@@ -486,8 +488,13 @@ extern "C" uint32_t _start1() {
                     mailboxes->shared_globals_ready[i] = SHARED_GLOBALS_READY_WAIT;
                 }
 
+                // The NoC window opens first so its register reads fall in neither the Tensix counter window nor the
+                // RISC-V monitor window.
+                TileCountersBegin();
+                TileCountersReserve();
                 // The counter window runs from here to StopPerfCounters after wait_subordinates.
                 StartPerfCounters();
+                RiscvPmcBegin();
                 run_triscs(enables);
 
                 // noc_index = launch_msg_address->kernel_config.brisc_noc_id;
@@ -531,6 +538,8 @@ extern "C" uint32_t _start1() {
                         prepare_worker_completion_signal(mailboxes, launch_msg_address, /*wait_for_go=*/true);
                 }
                 wait_subordinates_and_finish_dfbs(implicit_sync_txn_ids);
+                RiscvPmcEnd();
+                TileCountersEnd();
 
                 // Every TRISC is done: the window spans the whole kernel and the TRISC profiler buffers are final.
                 StopPerfCounters();
