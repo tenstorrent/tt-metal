@@ -166,6 +166,7 @@ from .policy import (
     MINIMAX_H3_STEP_CACHE_DEFAULTS,
     MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS,
     PRUNED_SPEED_DEFAULTS_OFF,
+    REFINE_COLOR_WINDOW,
     REFINE_STEPS_ENV,
     SOL_DEFAULT_ON_REF,
     SOL_DEFAULT_ON_T2VA,
@@ -802,6 +803,17 @@ def keep_frame_color(rows: torch.Tensor, kept: torch.Tensor) -> torch.Tensor:
     return (rows.reshape(frames, -1, channels, rows.shape[-1] // channels) + moved[:, None, :, None]).reshape(
         rows.shape
     )
+
+
+def follow_first_frame(kept: torch.Tensor, done: torch.Tensor, window: int = 1) -> torch.Tensor:
+    """The means, `(frames, channels)`, that leave `done`'s first frame as it is and give each later frame `kept`'s
+    moved by what the first moved. A `window` above 1 averages what that changes of `done` over that many latent
+    frames around each (fewer at the ends, never the first)."""
+    back = (kept - kept[:1]) - (done - done[:1])  # the first frame's is 0.0, exactly
+    if window > 1 and len(back) > 1:
+        over_time = back[1:].T[None]
+        back[1:] = torch.nn.functional.avg_pool1d(over_time, window, 1, window // 2, count_include_pad=False)[0].T
+    return done + back
 
 
 def lowres_handoff_rows(
@@ -4204,7 +4216,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         audio_rows = audio_rows.clone()
         # The pass's low-step forwards work below the sigmas one pass visits and move each latent frame's mean per
         # channel (10Eros-Max: 5 points of chroma by frame 4). `MINIMAX_H3_REFINE_COLOR` puts back the one the pass
-        # started from; `picture` also moves every frame by what the first is off the start picture's own rows.
+        # started from; `picture` also moves every frame by what the first is off the start picture's own rows, and
+        # `frame0` by what the pass moves the first frame, which then stays the pass's own.
         color, target, channels = (
             refine_color(os.environ),
             layout.num_condition_video_rows,
@@ -4239,6 +4252,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             **job,
         )
         if color:
+            if color.startswith("frame0"):
+                done = frame_color(video_rows[target:], num_latent_frames, channels)
+                kept = follow_first_frame(kept, done, REFINE_COLOR_WINDOW if color == "frame0-smooth" else 1)
             video_rows[target:] = keep_frame_color(video_rows[target:], kept)
             self._log(f"refine pass: latent frame means kept ({color})")
         return video_rows

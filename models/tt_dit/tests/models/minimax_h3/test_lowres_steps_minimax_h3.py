@@ -38,6 +38,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     LOWRES_UPSCALE_ENV,
     MiniMaxH3Pipeline,
     draw_request_latents,
+    follow_first_frame,
     frame_color,
     keep_frame_color,
     lowres_handoff_rows,
@@ -52,6 +53,7 @@ from ....pipelines.minimax_h3.policy import (
     MINIMAX_H3_DURATIONS_S,
     PROMPT_KEYFRAMES_ENV,
     REFINE_COLOR_ENV,
+    REFINE_COLOR_WINDOW,
     REFINE_DENOISE_ENV,
     REFINE_STEPS_ENV,
     SAMPLER_ENV,
@@ -835,7 +837,7 @@ def test_a_colour_mode_the_refine_pass_has_no_form_for_is_refused_before_any_dev
     monkeypatch.setenv(REFINE_COLOR_ENV, "on")
     pipeline = _refine_pipeline()
     pipeline.vae_output_type, pipeline._force_bucket, pipeline._force_pad_to = "pt", None, None
-    with expect_error(ValueError, f"{REFINE_COLOR_ENV} is handoff or picture, got 'on'"):
+    with expect_error(ValueError, f"{REFINE_COLOR_ENV} is one of handoff, picture, frame0, frame0-smooth, got 'on'"):
         pipeline("a prompt")
 
 
@@ -909,6 +911,65 @@ def test_a_refine_pass_asked_to_keep_the_colours_returns_each_latent_frame_at_th
     # The stand-in model returns 2.0 everywhere: each frame's channels come back flat, at the kept mean.
     flat = kept[:, None, :, None].expand(FRAMES, block, CHANNELS, 4)
     assert torch.allclose(result[first:].reshape(FRAMES, block, CHANNELS, 4), flat, atol=1e-6)
+    assert torch.equal(result[:first], torch.full_like(result[:first], 2.0))
+
+
+def _back_over_time(back, window):
+    """`back` with each frame after the first at the mean of the `window` frames around it, the first left out."""
+    smooth = back.clone()
+    for frame in range(1, len(back)):
+        smooth[frame] = back[max(1, frame - window // 2) : frame + window // 2 + 1].mean(0)
+    return smooth
+
+
+def test_following_the_first_frame_leaves_it_alone_and_moves_the_later_frames_means_by_what_it_moved():
+    frames = 8
+    kept = torch.randn((frames, CHANNELS), generator=torch.Generator().manual_seed(8))
+    done = torch.randn((frames, CHANNELS), generator=torch.Generator().manual_seed(9))
+
+    plain = follow_first_frame(kept, done)
+    assert torch.equal(plain[0], done[0])
+    assert torch.allclose(plain[1:], kept[1:] + (done[0] - kept[0]), atol=1e-6)
+
+    # Smoothed, the pass's own means come back plus the average, over 5 latent frames, of what the plain form changes.
+    assert REFINE_COLOR_WINDOW == 5
+    smooth = follow_first_frame(kept, done, REFINE_COLOR_WINDOW)
+    assert torch.equal(smooth[0], done[0])
+    assert torch.allclose(smooth, done + _back_over_time(plain - done, 5), atol=1e-6)
+    assert not torch.allclose(smooth, plain, atol=1e-3)
+    # A clip of one latent frame has nothing to move.
+    assert torch.equal(follow_first_frame(kept[:1], done[:1], REFINE_COLOR_WINDOW), done[:1])
+
+
+@pytest.mark.parametrize("mode", ["frame0", "frame0-smooth"])
+@pytest.mark.parametrize("anchors", [("first",), ()])
+def test_a_refine_pass_asked_to_follow_its_first_frame_keeps_that_frame_and_moves_the_rest_with_it(
+    monkeypatch, mode, anchors
+):
+    monkeypatch.setenv(REFINE_STEPS_ENV, "3")
+    monkeypatch.setenv(REFINE_COLOR_ENV, mode)
+    pipeline = _refine_pipeline([])
+    layout = _layout(anchors=anchors)
+    first, block = layout.num_condition_video_rows, (HEIGHT // 2) * (WIDTH // 2)
+    video = torch.randn((first + FRAMES * block, CHANNELS * 4), generator=torch.Generator().manual_seed(7))
+    start = video.clone()
+    audio = torch.zeros((AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3))
+    noise = pipeline._refine_noise(42, FRAMES, HEIGHT, WIDTH, AUDIO_LATENTS)
+    result = pipeline._denoise_refine(
+        "transformer", layout, "prompt", video, audio, *pipeline._refine_schedulers(), 42, FRAMES, noise,
+        keyframe_anchors=anchors,
+    )  # fmt: skip
+
+    # The stand-in model returns 2.0 everywhere: the first frame stays there, and each later frame comes back flat
+    # at the mean the pass started from, moved by what the pass moved the first.
+    kept = frame_color(start[first:], FRAMES, CHANNELS)
+    back = kept + (2.0 - kept[:1]) - 2.0
+    if mode == "frame0-smooth":
+        back = _back_over_time(back, 5)
+    flat = (2.0 + back)[:, None, :, None].expand(FRAMES, block, CHANNELS, 4)
+    assert torch.equal(result[first : first + block], torch.full_like(result[first : first + block], 2.0))
+    assert torch.allclose(result[first:].reshape(FRAMES, block, CHANNELS, 4), flat, atol=1e-6)
+    assert not torch.allclose(result[first + block :], torch.full_like(result[first + block :], 2.0), atol=1e-3)
     assert torch.equal(result[:first], torch.full_like(result[:first], 2.0))
 
 
