@@ -11,6 +11,7 @@
 # written by the job into /data/smarton/fasth3/t1451/dit_cache (T1451_CONVERT=1: no leaf of the file exists here yet).
 # Kernels: the toolkit's cache of the tree (/data/smarton/fasth3/jit/t1451).
 # Exit 75 = clips left (submit.sh --repeat runs it again on the same node; kept leaves, kernels and clips stay);
+# exit 77 = out of time with nothing added in this job (no repeat);
 # 0 = both clips kept and split for the fetch; 1 = a clip failed twice.
 # --with tt-project/t1451/drive_t1451.py, cases.json, ex4-first.png, ex4-last.png.
 set -o pipefail
@@ -111,9 +112,17 @@ parts() {  # the raw clips in pieces the fetch takes (it skips files over 300 MB
   rm -rf parts; mv parts.tmp parts
 }
 
+# What this job has added so far: clips, forwards, weight leaves and kernels. A job that runs out of time having added
+# none of them (out of time in the weight load, nothing kept) ends with exit 77, so submit.sh --repeat does not run it
+# again: the load seconds are then reported instead (coordinator, 17:45 PST 12-07).
+prog() { echo "$(ls srv/*.yuv 2>/dev/null | wc -l) $(find . -maxdepth 2 -name progress.jsonl -exec cat {} + 2>/dev/null | wc -l) $(find $X/dit_cache $F/jit/$(basename $W1) -type f 2>/dev/null | wc -l)"; }
+P0=$(prog)
 log "job $J node $(hostname -s) plan $PLAN tree $W1 left $(left) s leaves $(size $X/dit_cache) kernels $(size $F/jit/$(basename $W1))"
 phase render render; rc=$?
 [ $rc != 0 ] || { phase parts parts; rc=$?; }
+if [ $rc = 75 ] && [ "$(prog)" = "$P0" ]; then
+  log "job $J ran out of time and added no clip, forward, leaf or kernel (clips, forwards, files: $P0): exit 77, no repeat"; rc=77
+fi
 log "job $J rc=$rc clips $(ls srv/*.yuv 2>/dev/null | wc -l) records $(ls srv/srv-*.json 2>/dev/null | wc -l) leaves $(size $X/dit_cache) kernels $(size $F/jit/$(basename $W1)) left $(left) s"
 for f in srv/srv-*.json; do
   [ -r "$f" ] || continue
