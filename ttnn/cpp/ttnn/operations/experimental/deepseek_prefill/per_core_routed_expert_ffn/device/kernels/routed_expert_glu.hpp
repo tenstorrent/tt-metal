@@ -50,10 +50,10 @@ sfpi_inline sfpi::vFloat routed_expert_exp2_poly(const sfpi::vFloat f) {
     using P = RoutedExpertExp2Poly<DEG>;
     sfpi::vFloat r = f * P::c[DEG - 1] + P::c[DEG - 2];
     if constexpr (DEG >= 5) {
-        r = r * f + P::c[DEG - 3];
+        r = r * f + P::c[2];
     }
     if constexpr (DEG >= 4) {
-        r = r * f + P::c[DEG - 4];
+        r = r * f + P::c[1];
     }
     if constexpr (DEG >= 3) {
         r = r * f + P::c[0];
