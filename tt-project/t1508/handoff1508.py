@@ -214,7 +214,7 @@ def result(waiting=False):
     if waiting:
         d["status"] = "waiting"
         d["waiting_for"] = ("the VBench list of the five arms (19 rows, Beanfield host yyz2-d26u02 through fasth3-score --bean, detached as "
-                            "score1508 at 10:14 EST 12-08; its logs come back when the list ends, about 10:50 EST). Everything else is done: "
+                            "score1508 at 10:14 EST 12-08; its logs come back when the list ends; 4 of 19 rows were done at 10:29 EST, so about 11:00-11:20 EST). Everything else is done: "
                             "the summary and the message already hold the whole answer.")
         d["retry_when"] = "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5655/score1508.rc"
         d["retry_after_s"] = 900
