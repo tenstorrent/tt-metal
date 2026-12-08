@@ -8,8 +8,11 @@
 # MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0, everything else the tree's default.
 #   label mdev*    arm M-dev / M-dev2: the land head (two-time mix on the device), then the embedding read-back
 #   label mhost*   arm M-host: the scratch commit (two-time mix on the host in float64)
-#   label flashw*  the swaps: the driver swaps the live pipeline between Flash and the 8-step HyperFlow, with the
-#                  read-back of both models' embeddings; flashw2* builds the 8-step HyperFlow first
+#   label flashw*  the swaps: the 8-step HyperFlow built first, then the driver swaps the live pipeline to Flash and
+#                  back (adopt, release), with the read-back of the HyperFlow's own two-time embedding
+#   label flashx*  the file swap: the served single-file model built first (built and loaded only, never rendered),
+#                  to Flash, back and to Flash again; its cache is /home/smarton/fasth3/data/t1463/dit_cache
+#   label e2e*     the tree's own device test test_flash_end_to_end[4x8-fl2va-6fwd-10s] as it is (verdict: e2e.json)
 # Set for every clip alike: MINIMAX_H3_DYNAMIC_LENGTH=0 (serving's worker default), LTX_TRACED=1,
 # MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 (no warm-up runs anyway).
 # exit: 0 the plan is kept, 7 stopped by the clock or a signal (resumable), 6 the test failed, 2/3 bad input.
@@ -44,13 +47,19 @@ unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEP
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_DIT_CACHE_DIR=$R/dit_cache MINIMAX_H3_FLASH_PATH=/home/smarton/fasth3/data/flash
 case $LABEL in
-mdev*|mhost*|flashw*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 ;;
+mdev*|mhost*|flashw*|flashx*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 ;;
+e2e*) ;;  # the tree's own device test: the tree's defaults
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 # the read-back: after the clips of arm M-dev; arm M-dev2 (mdevb*) is the clip alone; a swap arm sets T1463_READBACK itself
 case $LABEL in mdevb*) unset T1463_READBACK T1463_HOST64 ;; mdev*) export T1463_READBACK=1 T1463_HOST64=$Q/embed_host64.pt ;;
-flashw*) export T1463_READBACK=${T1463_READBACK:-1} T1463_HOST64=$Q/embed_host64.pt ;; *) unset T1463_READBACK T1463_HOST64 ;; esac
-case $LABEL in flashw2*) export T1205_FIRST=hyperflow ;; *) unset T1205_FIRST ;; esac  # which model the job builds first
+flashw*) export T1463_READBACK=hyperflow; unset T1463_HOST64 ;; *) unset T1463_READBACK T1463_HOST64 ;; esac
+unset T1463_FILE T1463_FILE_LAYOUT T1463_TURBO_ADAPTER
+case $LABEL in  # which model the job builds first
+flashw*) export T1205_FIRST=hyperflow T1463_TURBO_ADAPTER=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors ;;
+flashx*) export T1205_FIRST=file T1463_FILE=/home/sulphur/models/v1/v1t.safetensors T1463_FILE_LAYOUT=comfy_pruned TT_DIT_CACHE_DIR=$Q/dit_cache ;;
+*) unset T1205_FIRST ;;
+esac
 DRIVER=$D/drive_flash1463.py
 export T1205_ADAPTER=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors
 E=$TT_DIT_CACHE_DIR/minimax-h3
@@ -59,9 +68,11 @@ DIG=$(cat $F/config.json $F/diffusion_pytorch_model.safetensors.index.json | sha
 LEAF=$E/transformer_resident_adaln_flash_fl2va_bf16_$DIG/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 HLEAF=$E/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162
+TEST=$W/models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py; TESTID='test_flash_end_to_end[NOTSET-4x8-fl2va-6fwd-10s]'
+XLEAF=; [ -z "${T1463_FILE:-}" ] || XLEAF="$T1463_FILE $MINIMAX_H3_MODEL_PATH/transformer $E/${T1463_FILE_LAYOUT}_$(basename $T1463_FILE .safetensors)_$(stat -Lc %s $T1463_FILE 2>/dev/null)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json"
 O=$Q/out/$LABEL
 export T1205_ROOT=$O T1205_LABEL=$LABEL T1205_CASES=$R/cases.json T1205_FRAME=$R/frames/ex4-first.png T1205_END=$R/frames/ex4-last.png T1205_PLAN=$PLAN T1205_OPT=$OPT
-for f in $T1205_ADAPTER $LEAF $HLEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/text_encoder \
+for f in $XLEAF $TEST ${T1463_TURBO_ADAPTER:-} $T1205_ADAPTER $LEAF $HLEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/text_encoder \
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
   $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $ENC \
   $T1205_CASES $T1205_FRAME $T1205_END $TT_METAL_CACHE $R/jit.copied; do
@@ -71,6 +82,11 @@ done
 SW="$(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|PROMPT)|H3_VAE_DECODER)' | sort | tr '\n' ' ')"
 [ "$BUDGET" != check ] || { echo "T1205 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, flash leaf $DIG, load switches $SW"; exit 0; }
 if [ "${T1205_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
+  case $LABEL in e2e*)  # the tree's own test: its id must collect
+    out=$(cd $R/tmp && python -m pytest -c $W/pytest.ini --rootdir=$W -q -p no:cacheprovider --collect-only "$TEST" 2>&1); echo "$out" | tail -4
+    case "$out" in *"$TESTID"*) echo "T1205 collect ok: $TESTID"; exit 0 ;; esac
+    echo "T1205_INPUT $TESTID is not collected"; exit 3 ;;
+  esac
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1205_${LABEL}_collect.py
   cp $DRIVER $DRV; rc=0
   (cd $R/tmp && T1205_ROOT=$R/tmp/collect T1205_DEADLINE=0 python -m pytest -c $W/pytest.ini --rootdir=$W -q -p no:cacheprovider --collect-only "$DRV" -k test_t1205) || rc=$?
@@ -83,6 +99,23 @@ rm -f $O/stopped $O/done
 export T1205_SHA=$want
 export HOME=$O/home T1205_DEADLINE=$((START + BUDGET - 40)) T1205_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
 printf '%s=%s\n' LABEL "$LABEL" SHA "$SHA" left "$left" job "$T1205_JOB" cache "$TT_DIT_CACHE_DIR" plan "$PLAN" opt "$OPT" load_switches "$SW"
+case $LABEL in e2e*)  # the tree's own device test as it is: one verdict in e2e.json, its log in run.last.log
+  timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
+    --timeout=$((left - 15)) "$TEST::$TESTID" 2>&1 | tee run.last.log | tee -a run.log
+  prc=${PIPESTATUS[0]}
+  line=$(grep -aE '^=+ .*(passed|failed|error|skipped).* in [0-9.]+s' run.last.log | tail -1 | tr -d '"\\')
+  if [ $prc = 130 ] || [ $prc = 143 ] || { [ $prc = 124 ] && [ $left -lt 500 ]; }; then
+    echo "T1205 $LABEL: stopped by the clock or a signal (rc $prc): resumable"; exit 7
+  elif [ $prc = 0 ] && echo "$line" | grep -q '1 passed' && ! echo "$line" | grep -qE 'failed|error|skipped'; then v=passed
+  elif [ $prc = 0 ] && echo "$line" | grep -q skipped; then v=skipped
+  elif [ $prc = 1 ]; then v=failed
+  elif [ $prc = 124 ]; then v="not ended in $((left - 5)) s"
+  else v="error (pytest rc $prc)"; fi
+  printf '{"test": "%s", "tree": "%s", "job": "%s", "verdict": "%s", "pytest_rc": %s, "summary": "%s", "log": "%s"}\n' \
+    "$TESTID" "$want" "$T1205_JOB" "$v" "$prc" "$line" "$O/run.last.log" > $O/e2e.json
+  echo "T1205 $LABEL: the device test $v ($line)"
+  touch $O/done; exit 0 ;;  # every verdict is a record: the next arm of the job still runs
+esac
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1205_${LABEL}_job.py
 cp $DRIVER $DRV
 timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \

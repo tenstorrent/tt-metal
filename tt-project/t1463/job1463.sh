@@ -5,7 +5,9 @@
 #   mx<k>: mdev<k>  (arm M-dev: the land head, two-time mix on the device; then the embedding read-back),
 #          mhost<k> (arm M-host: scratch commit 975b45d687df, the mix on the host in float64),
 #          mdevb<k> (arm M-dev2: the land head again, the run-to-run spread).
-#   wx<k>: flashw2<k> (the swaps: the 8-step HyperFlow built first, then to Flash and back, each way).
+#   wx<k>a: flashw<k>a (the swaps: the 8-step HyperFlow built first, then to Flash, back and to Flash again).
+#   wx<k>b: e2e<k>b (the tree's own device test), then flashx<k>b (the served single-file model built and loaded
+#           only, to Flash, back and to Flash again: one Flash clip, nothing rendered by the file model).
 # An arm that ended whole leaves arm.ok in its folder and is skipped by a later job; an arm the clock cannot hold is
 # left to the next job (exit 7, as a preempt or a kill is).
 # check: the input check of every arm; T1205_COLLECT=1: the CPU-only collect of every arm.
@@ -16,7 +18,8 @@ D=$(cd "$(dirname "$0")" && pwd); Q=/home/smarton/fasth3/data/t1463
 MHOST=975b45d687dfa05db06aa460d544215e9efe3e43   # branch t1463-mhost-scratch: the land head with the host mix back
 case $LABEL in
 mx?*) K=${LABEL#mx}; ARMS="mdev$K:$SHA mhost$K:$MHOST mdevb$K:$SHA" ;;
-wx?*) K=${LABEL#wx}; ARMS="flashw2$K:$SHA" ;;
+wx?*b) K=${LABEL#wx}; ARMS="e2e$K:$SHA flashx$K:$SHA" ;;
+wx?*) K=${LABEL#wx}; ARMS="flashw$K:$SHA" ;;
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 if [ "$BUDGET" = check ] || [ "${T1205_COLLECT:-}" = 1 ]; then
@@ -32,7 +35,8 @@ for a in $ARMS; do
   L=${a%%:*}; C=${a#*:}
   if [ -e $Q/out/$L/arm.ok ]; then echo "T1205 $L: kept by an earlier job ($(cat $Q/out/$L/arm.ok))"; continue; fi
   left=$((START + BUDGET - $(date +%s)))
-  [ $left -ge $NEED ] || { echo "T1205 $L: $left s left, under the $NEED s an arm needs: resumable"; exit 7; }
+  need=$NEED; case $L in e2e*) need=240 ;; flashx*) need=280 ;; esac
+  [ $left -ge $need ] || { echo "T1205 $L: $left s left, under the $need s the arm needs: resumable"; exit 7; }
   bash $D/run1463.sh $C $L $left "$PLAN" - &
   child=$!; rc=0; wait $child || rc=$?
   while kill -0 $child 2>/dev/null; do rc=0; wait $child || rc=$?; done   # a trapped signal ends wait early

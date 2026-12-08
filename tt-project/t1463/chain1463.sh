@@ -1,5 +1,8 @@
 #!/bin/bash
 # chain1463.sh <name> <label> <plan> [<optional plan>|-] [<max jobs, default 3>]
+# Several labels in a row: <label,label> <plan/plan>; the next label's job is submitted when the one before ended
+# (never two jobs of this chain in the line at once). A label that failed without a device fault does not stop the
+# next one; the chain's result stays failed.
 # Task 1463's copy of t1456/chain1456.sh (t1444/chain1444.sh): label mx<k> is ONE job that runs arms mdev<k> (land
 # head), mhost<k> (the scratch commit of arm M-host) and mdevb<k> (land head again) through job1463.sh; label wx<k> is
 # the swaps' job (flashw2<k>). Inputs stay /home/smarton/fasth3/data/t1444, clips go to /home/smarton/fasth3/data/t1463.
@@ -13,7 +16,8 @@
 # No measure runs here: the rows are made after the job.
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1444; Q=/home/smarton/fasth3/data/t1463; P=/home/smarton/fasth3/tt-metal/tt-project
-N=${1:?name}; LABEL=${2:?label}; PLAN=${3:?plan}; OPT=${4:--}; MAXJOBS=${5:-3}
+N=${1:?name}; LABELS=${2:?label}; PLANS=${3:?plan}; OPT=${4:--}; MAXJOBS=${5:-3}
+LABEL=${LABELS%%,*}; PLAN=${PLANS%%/*}
 # One driver a chain: a second call for the same name finds that driver, waits for it to end and keeps its result:
 # never two drivers on one state file.
 PIDF=$D/$N.pid; other=$(cat $PIDF 2>/dev/null || true)
@@ -75,6 +79,10 @@ k=$(cut -f1 $CHAIN_STATE 2>/dev/null | grep -E "^$N\.[0-9]+$" | sort -u | grep -
 # a key a stop left without its end is taken up again by chain_job, not submitted twice
 case "$(tail -1 $CHAIN_STATE 2>/dev/null | cut -f2)" in job | pending) k=$((k - 1)) ;; esac
 spec=$D/spec-$N.txt
+IFS=, read -ra STAGE_LABELS <<< "$LABELS"; IFS=/ read -ra STAGE_PLANS <<< "$PLANS"
+[ ${#STAGE_LABELS[@]} = ${#STAGE_PLANS[@]} ] || { echo "$N: ${#STAGE_LABELS[@]} labels, ${#STAGE_PLANS[@]} plans"; exit 2; }
+for si in "${!STAGE_LABELS[@]}"; do
+LABEL=${STAGE_LABELS[$si]}; PLAN=${STAGE_PLANS[$si]}
 printf 'ID=flash-t1463-%s\nTASK=t1463\nCONFIG=flash-t1463-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/%s %s %s 570 %s %s\n' \
   $N $LABEL $R $P/t636/env636.yaml $D $RUN $SHA $LABEL "$PLAN" "$OPT" > $spec.tmp && mv $spec.tmp $spec
 while :; do
@@ -125,5 +133,7 @@ while :; do
     continue
   fi
   FAIL=1; say "job $CHAIN_JOB_ID ended ${CHAIN_JOB_EXIT:-unsubmitted}: chain stops, no retry"; break
+done
+[ $FAIL = 0 ] || [ $FAIL = 1 ] || break
 done
 say "chain done fail=$FAIL jobs=$(ran): $(state)"

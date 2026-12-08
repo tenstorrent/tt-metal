@@ -5,6 +5,7 @@
 # P and the per-frame luma and sheets (post1463.py). Ends with 'post1463: done rc=<n>'.
 set -o pipefail
 K=${1:-1}; T=/home/smarton/fasth3/tt-metal/tt-project; D=$T/t1463; Q=/home/smarton/fasth3/data/t1463; R=$Q/post
+[ "$K" != 2 ] || R=$Q/post2   # label 2: the swaps' jobs of chain c1463b (arms flashw2a, e2e2b, flashx2b)
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python; CPU=$T/harness/bin/fasth3-cpu; CHAT=/home/smarton/chat-run
 PIC=$CHAT/chili/ex4-first.jpg; M5=$T/t1345/measure1345.py; FR=/home/smarton/fasth3/data/t1444/frames; E=ex4s-n243-f6-e-s44
 A=/home/smarton/fasth3/data/t1445/out/flasha1
@@ -12,8 +13,8 @@ mkdir -p $R/fr $R/clips $R/dark $R/steps $R/tmp $R/log
 log() { echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') $*" | tee -a $R/log/post.log; }
 fail=0; ARGS=()
 arm() {  # <short name> <arm folder>: links, raw export, row Y
-  local s=$1 dir=$2 y n c
-  y=$(ls $dir/frames/*-$E.yuv 2>/dev/null | head -1)
+  local s=$1 dir=$2 e=${3:-$E} y n c
+  y=$(ls $dir/frames/*-$e.yuv 2>/dev/null | head -1)
   [ -s "$y" ] || { log "MISSING $s: no frames in $dir"; fail=1; return; }
   n=$(basename $y .yuv)
   ln -sf "$y" "$R/fr/$n.yuv"; ln -sf "$dir/frames/$n.audio.npy" "$R/fr/$n.aud.npy"
@@ -34,6 +35,33 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 print({k: d[k] for k in ('psnr_last_vs_last_picture', 'psnr_first_vs_start_picture', 'pcc_vs_S', 'psnr_vs_S_mean') if k in d})" "$R/steps/$1.json" 2>&1 | cut -c1-300)"
 }
+if [ "$K" = 2 ]; then
+  # F1 (the land head's row-Y clip) against A by job 1's rows; then clip against clip, frame for frame: F1 and job 1's
+  # mhost1, H1 and H0 (W1), F2 and F1 (rule 5.6), F3 and F1 (W2); a one-screen summary; then the lossless frames of
+  # both jobs go (only when the chain and these rows ended clean: a rerun needs them otherwise).
+  WA=$Q/out/flashw2a; WX=$Q/out/flashx2b; H=hex4s-n243-f8-e-s44; J1=$Q/out/mhost1
+  arm A $A; arm F1 $WA $E-F1; arm F2 $WA $E-F2
+  steps F1-vs-A "$Y_A" "$Y_F1"; steps F2-vs-A "$Y_A" "$Y_F2"
+  "$CPU" "$PY" -I "$D/post1463.py" "$R" "${ARGS[@]}" > "$R/tmp/measure.out" 2>> "$R/log/measure.err" </dev/null \
+    && mv -f "$R/tmp/measure.out" "$R/measure.out" || { log "FAILED post1463.py: $(tail -2 $R/log/measure.err | cut -c1-300)"; fail=1; }
+  PAIRS=("F1-vs-mhost1=$WA/frames/flashw2a-$E-F1.yuv=$J1/frames/mhost1-$E.yuv=$WA/flashw2a-$E-F1.rows.npy=$J1/mhost1-$E.rows.npy"
+    "H1-vs-H0=$WA/frames/flashw2a-$H-H1.yuv=$WA/frames/flashw2a-$H-H0.yuv=$WA/flashw2a-$H-H1.rows.npy=$WA/flashw2a-$H-H0.rows.npy"
+    "F2-vs-F1=$WA/frames/flashw2a-$E-F2.yuv=$WA/frames/flashw2a-$E-F1.yuv=$WA/flashw2a-$E-F2.rows.npy=$WA/flashw2a-$E-F1.rows.npy"
+    "F3-vs-F1=$WX/frames/flashx2b-$E-F3.yuv=$WA/frames/flashw2a-$E-F1.yuv=$WX/flashx2b-$E-F3.rows.npy=$WA/flashw2a-$E-F1.rows.npy")
+  "$CPU" "$PY" -I "$D/post1463.py" pairs "$R/tmp/pairs.json" "${PAIRS[@]}" > "$R/tmp/pairs.out" 2>> "$R/log/measure.err" </dev/null \
+    && mv -f "$R/tmp/pairs.json" "$R/pairs.json" || { log "FAILED pairs: $(tail -2 $R/log/measure.err | cut -c1-300)"; fail=1; }
+  crc=$(cat $D/c1463b.done 2>/dev/null || echo none)
+  note="kept (chain rc $crc, rows rc $fail: a rerun needs them)"
+  if [ "$crc" = 0 ] && [ $fail = 0 ] && [ -s "$R/pairs.json" ]; then
+    for d in $Q/out/mdev1 $Q/out/mhost1 $Q/out/mdevb1 $WA $WX; do [ ! -d "$d/frames" ] || rm -rf "$d/frames"; done
+    note="deleted for both jobs (out/mdev1, mhost1, mdevb1, flashw2a, flashx2b)"
+  fi
+  "$CPU" "$PY" -I "$D/post1463.py" summary "$R" "$Q/out" "$D/c1463b" "$note" > "$R/tmp/summary.txt" 2>> "$R/log/measure.err" </dev/null \
+    || echo "post1463 2: the summary script failed: see $R/log/measure.err, $R/pairs.json, $R/measure.out" > "$R/tmp/summary.txt"
+  mv -f "$R/tmp/summary.txt" "$R/summary.txt"
+  log "post1463: done rc=$fail"
+  exit $fail
+fi
 arm A $A; arm mdev $Q/out/mdev$K; arm mhost $Q/out/mhost$K; arm mdevb $Q/out/mdevb$K
 steps mdev-vs-A "$Y_A" "$Y_mdev"; steps mhost-vs-A "$Y_A" "$Y_mhost"; steps mdevb-vs-A "$Y_A" "$Y_mdevb"
 steps mdevb-vs-mdev "$Y_mdev" "$Y_mdevb"; steps mhost-vs-mdev "$Y_mdev" "$Y_mhost"
