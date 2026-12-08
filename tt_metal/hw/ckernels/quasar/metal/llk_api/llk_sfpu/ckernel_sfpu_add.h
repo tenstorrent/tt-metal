@@ -144,6 +144,7 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
     // the final load and final store of a slice only: an earlier load done would let the unpacker overwrite in1 slots
     // that are still to be read.
     static constexpr bool split_release = true;
+    static constexpr bool unpack_pair_ahead = Layout::is_32bit;
 
     // Phase 1: in0[k] -> LREG k, in1[k] -> LREG 4+k; done=1 on the last SFPLOAD.
     sfpi_inline static void load() {
@@ -204,6 +205,7 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
 
     static constexpr bool hw_clears_valids = true;
     static constexpr bool split_release = true;
+    static constexpr bool unpack_pair_ahead = true;
 
     static constexpr std::uint32_t srcs_addr(const int slot) {
         return ckernel::math::SFPU_SRCS_BASE_ADDR + static_cast<std::uint32_t>(slot) * ckernel::math::SFP_ROWS;
