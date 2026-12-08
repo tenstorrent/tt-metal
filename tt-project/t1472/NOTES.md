@@ -131,3 +131,7 @@ Probe: `ttp detach --check .../runs/5403/stage1472b.rc && ttp detach --check ...
    `tp-commit --check`, result.json `done` with `message` = the whole chat answer ((a), (b), (c), the four steps of
    the 20:15 update, the lines gap / reconcile / background, rows, paths, sulphur note ids 7c081e15e863f2a9,
    8145c760453efdbc, 283cbc94cd4025e7) and the proposal as a `followups` entry. Do not submit the proposed job.
+
+## Wait of run 5434 (written 20:42 PST 12-07)
+Hand-off `waiting` on both detached CPU reads. Probe: `tt-project/t1472/wait1472.sh` (exit 1 with one fixed
+line while they run, exit 0 once both ended or one failed). The wake does the "Next step" section above.
