@@ -523,8 +523,7 @@ std::vector<int> usable_logical_cores(const std::string& exclude) {
     std::vector<int> cores;
     for (hwloc_obj_t core = hwloc_get_next_obj_by_type(topology, HWLOC_OBJ_CORE, nullptr); core != nullptr;
          core = hwloc_get_next_obj_by_type(topology, HWLOC_OBJ_CORE, core)) {
-        if (hwloc_bitmap_isincluded(core->cpuset, allowed) &&
-            !hwloc_bitmap_intersects(core->cpuset, excluded.get())) {
+        if (hwloc_bitmap_isincluded(core->cpuset, allowed) && !hwloc_bitmap_intersects(core->cpuset, excluded.get())) {
             cores.push_back(static_cast<int>(core->logical_index));
         }
     }
