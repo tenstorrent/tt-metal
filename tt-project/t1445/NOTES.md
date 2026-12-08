@@ -348,3 +348,16 @@ Next wake, in order:
    VBench lines that exist (S against served), audio columns, then `ROWS flash verdict` per line and arm with what is
    not known. Each rows note carries the data folder's size (last line of FINAL.txt).
 5. `ttp obligation receipt o569 "<evidence>"`, tp-commit NOTES.md, result.json `done` with the chat `message`.
+
+## Run 5361 (12-08): final rows read, notes posted, hand-off done
+
+- Read post/FINAL.txt, RULE.txt, HITCH-s56.txt, BG-SvO.txt and four crop sheets (quills S6 s42, centre O6 s44, sign diff S6 s42, eyes S6 s43).
+- Posted `ROWS flash-port background`, `ROWS flash port S`, `ROWS flash port O`, `ROWS flash verdict`; receipt on o569.
+- Verdict (3-seed means, stream request, against served 8-step): S holds lines 1-5 and its background against O
+  (swim ratio 0.89 tracking shot, 0.92 stream; shift at most 0.03 px); misses line 6 (2.9 / 2.8 / 2.4 grey levels
+  darker at frames 8 / 24 / 120), line 7 (last frame 33.5 dB against 35.9) and line 8 (hitch 1.68 against 1.61).
+  A holds 1, 2, 4, 5; misses 3, 6, 7, 8. O against A on seed 44: 0.7-1.7 grey levels darker, last frame 1.0 dB lower,
+  with the speed defaults on or off; cause not known. No arm is a stream candidate (16.4-16.8 s against 8.0 s).
+- Still open (follow-ups in result.json): S's and O's VBench rows (post/vb/list-port.txt, exabox Slurm job 262934
+  was still queued; logs post/vb/flashS-*.fast.log and flashO-*.fast.log were 0 bytes), the port's darkening
+  against the author's branch, served tracking-shot clips on seeds 42 and 43, a 2-3 forward grid for the 8.0 s target.
