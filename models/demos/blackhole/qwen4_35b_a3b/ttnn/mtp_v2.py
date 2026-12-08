@@ -501,6 +501,7 @@ class MtpV2Model(Qwen4Model):
     ) = None  # level 2: the QSA layer that owns the shared step inputs, the rope tables and the per-device pair row of P2 (``_va_p2_setup``)
     _va_active = False  # ``generate_mtp`` runs the device-advanced loop (no draft_hook)
     _va_seeded = False  # the device holds the NEXT round's feeds (the last commit was a device-advancing one)
+    _va_warmed = False  # P1 / P2 ran once (program cache + DRAM kernel binaries) in round 0, BEFORE the first trace capture of the process (D-315)
     _cm_va = None  # the device-advancing commit trace (P1 | GDN commit | PLE ring commit | P2)
     _va_pos_expect = (
         None  # the host pos of the round being read: its verdict wait also reads ``pos_dev`` (identity check)
@@ -801,6 +802,10 @@ class MtpV2Model(Qwen4Model):
             if self.lane_mutation or self.feed_pairs is not None:
                 raise RuntimeError("QWEN4_VERDICT_ADVANCE: a mutation-sanity knob was set after the loop was seeded")
         else:
+            if self._va_active and not self._va_warmed:
+                # dry P1 (audit va_audit_1 10.2): the program-cache entry and its DRAM kernel-binary buffer must exist before the first capture (D-177 class); its
+                # writes (ids4, pos_dev, flags, PLE write mask 1) are overwritten by ``upload_ids`` / ``seed`` below and by the commit's own P1
+                self.va_p1.run()
             ids = torch.zeros(users, dtype=torch.int64)
             ids[:n], ids[B : B + n] = x, d
             self.parts.upload_ids(ids, self.ids4)
@@ -819,6 +824,11 @@ class MtpV2Model(Qwen4Model):
         tp = self._ph("lane_pos", tp)
         if self._va_active and not dev_fed and self.va_level >= 2:
             self._va_prepare_p2()  # after the first host feed created the step-input tensors
+            if not self._va_warmed:
+                # dry P2 on the real tensors (pos_dev = this round's positions, just seeded): the 8 tables get the bytes the host just fed, the 7 PLE masks are re-fed below
+                self.va_p2.run()
+        if self._va_active and not dev_fed:
+            self._va_warmed = True
         ctx_after = None
         if self.uses_ple:
             if pre is None or pre.ple is None:

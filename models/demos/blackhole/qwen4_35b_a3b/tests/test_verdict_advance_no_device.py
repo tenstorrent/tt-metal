@@ -442,6 +442,39 @@ def test_round_seed_then_device_fed_level2():
     assert h._write0_pos is None
 
 
+def test_round_zero_warms_p1_p2_once_before_any_capture():
+    """D-315 / audit 10.2: P1 / P2 are dispatched once in the first host-fed round (so their DRAM kernel binaries exist before the first trace capture), P1 before the
+    ids / seed writes, P2 after ``_va_prepare_p2`` and before the PLE mask feeds; never again (device-fed rounds, re-seeded rounds); level 1 has no P2.
+    """
+    for level in (1, 2):
+        h = Harness(level=level)
+        x, d, pos = _x(4)
+        h.round(x, d, pos)
+        L = h.log
+        assert L.count("p1.run") == 1 and L.index("p1.run") < L.index("parts.upload_ids") < L.index("p1.seed")
+        if level == 2:
+            assert L.count("p2.run") == 1 and L.index("prepare_p2") < L.index("p2.run") < L.index("ple.set_taps")
+        else:
+            assert "p2.run" not in L
+        assert h._va_warmed
+        h.log.clear()
+        h.commit(pos, np.ones(4, bool), advance=True)
+        h.log.clear()
+        h.round(x, d, pos + 2)  # device-fed
+        assert "p1.run" not in h.log and "p2.run" not in h.log
+        h.commit(pos + 2, np.zeros(4, bool))  # host commit: the next round is host-fed again (re-seeded)
+        h.log.clear()
+        h.round(x, d, pos + 3)
+        assert "p1.seed" in h.log and "p1.run" not in h.log and "p2.run" not in h.log
+
+
+def test_round_flag_off_or_host_loop_never_warms():
+    h = Harness(level=1)
+    h._va_active = False  # a draft_hook / flag-off generation runs the host loop
+    h.round(*_x(4))
+    assert "p1.run" not in h.log and "p2.run" not in h.log and not h._va_warmed
+
+
 def test_round_after_a_host_commit_reseeds():
     h = Harness(level=2)
     x, d, pos = _x(4)
