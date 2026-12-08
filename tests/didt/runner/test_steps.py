@@ -702,7 +702,7 @@ def test_sh_interrupt_kills_the_process_group(tmp_path, monkeypatch, host_progra
 def test_triage_hook_is_time_bounded(tmp_path):
     _, _, _, shell, _ = _run(tmp_path, only=["nd:minimal"])
     hook = shell.workload_calls("nd/minimal")[0]["env"]["TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE"]
-    assert re.match(r"timeout \d+ \S+/python \S+/tools/tt-triage.py ", hook) and hook.endswith("; kill -9 $PPID")
+    assert re.match(r"timeout \d+ \S+/python3? \S+/tools/tt-triage.py ", hook) and hook.endswith("; kill -9 $PPID")
 
 
 PIN_MINIMAL = (
