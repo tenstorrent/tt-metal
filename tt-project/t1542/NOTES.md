@@ -43,3 +43,37 @@ b. `ref1542.py` (copy of `tt-project/t1296/ref1296.py` + noise dir + the layout 
    PSNR).
 c. Hand off `waiting` on route up + a free host from the machine list; render under `/mnt/raid/smarton/fasth3-t1542`
    (ledger entry first, nice 19, at most 16 threads, off CPUs 0-3 and 32-35), about 15 h for 4 forwards.
+
+## State (2026-12-08 17:36 EST, run 5847, after the cheap first answer)
+
+Done and committed: `read1542.py` (the measure, the PSNR, the sheet), `ROWS-1296.txt`.
+
+Rows (full-range levels under the first picture, frame less a 16 px border):
+
+| clip | f0 | f8 | f24 | f120 | last |
+| --- | --- | --- | --- | --- | --- |
+| authors' code, both ex4 pictures as plain references, 158 frames, seed 44 (task 1296) | -8.2 | -26.6 | -55.5 | -58.9 | -59.1 |
+| ours lxr-fl, device, 243 frames (task 1524) | -3.6 | -14.5 | -40.2 | -41.3 | -3.7 |
+
+So the authors' code with references also falls after frame 0, deeper than our anchored arm. It is not
+the like-for-like arm (plain references, 158 frames, its own noise): the hybrid render below is.
+Sheet `/home/smarton/fasth3/data/t1542/sheet-authors-plain-refs-158-ours-lxr-fl.png`: both repaint the
+scene darker and push in on the two characters; ours is a close two-shot at frames 47 and 120 and is
+back at the pictures' framing at 200 and 242. RGB PSNR of ours: frame 47 10.71 dB (last picture),
+frame 120 10.90 dB (first picture); read1542.py reproduces the coordinator's 10.7 dB.
+
+Start noise: no noise file is needed. In the authors' environment
+- video `(1, C, 72, 48, 84)` then audio `(405*2, audio_latent_channels)` from one `torch.Generator().manual_seed(44)`,
+- condition-first `(1, C, 1, 48, 84)` from `manual_seed(44 + 1000003)`, condition-last from `manual_seed(44 + 2000003)`,
+each patchified; check `sha256(float32 bytes)[:16]` against `/home/smarton/fasth3/data/t1524/lxr-fl/arm.json`:
+video 756ec1996d7212f7, audio f5a87675ae07fbcc, condition (cat of the two) 87c0e8f4c39335bb.
+
+Layout patch (wrap `before_denoise.MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence`):
+after the original returns, with origin = number of text tokens: the two picture blocks take the target
+frame grid, time origin (first) and origin + span - 5/3 (last; span = numpy sum of the per-latent spans);
+audio rows and target rows are refilled from origin (no clock advance for the pictures). Check by tensor
+against our tree's `packing_ref2va.build_ref2va_packed_sequence` at bb3645e89ac9.
+
+Next step: write `ref1542.py` (copy of `tt-project/t1296/ref1296.py` + the seeded noise + the layout
+patch + 243 frames), test noise shas and layout on blx04 through `fasth3-cpu`, write the box chain from
+`tt-project/t1536/bean/`, wait model-free on the Beanfield route and a free host.
