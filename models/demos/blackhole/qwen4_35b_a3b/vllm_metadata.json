@@ -1,0 +1,4 @@
+{
+  "arch": "Qwen4MoeForConditionalGeneration",
+  "main_class": "models.demos.blackhole.qwen4_35b_a3b.ttnn.server.adapter:Qwen4MTPForCausalLM"
+}

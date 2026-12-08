@@ -1,0 +1,398 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""tt vLLM plugin adapter of the Qwen4-35B-A3B MTP V2 ring decode (SERVING track, D-326 / D-330).
+
+One plain class (no Generator base, the qwen38_27b_qb2 / qwen36 pattern) that owns the loop ``MtpV2Model.generate_mtp`` runs in-process:
+* build = the demo's SP4 V2 branch (decode_demo.run_mtp_v2) on the mesh the plugin opened; B in (4, 8, 16), k = 1, greedy only;
+* prefill = ``driver.prefill_forward(prompt, tag, user=lane)`` per request (serial SP4, first token = the plugin's first output token);
+* decode = every step is a [B, 2] verify: ``round(x, d, pos)`` in physical-lane order, the plugin walks acceptance, ``propose_draft_tokens`` commits (``commit(pos, acc)``, ``accepted_counts == 2``) and
+  returns the next drafts.  VA (verdict advance) is NOT driven here (D-330 item 4): host-fed rounds, ``QWEN4_VERDICT_ADVANCE=0`` in the catalog;
+* plugin slot -> physical lane table (``lanes.LaneTable``): the per-user state is lane-resident, ``slot_remap`` only permutes the table.
+Idle lanes run dummy rounds (x = 0, d = 0, parked position).  A row fresh from prefill has ``num_valid_drafts == 0``: its first round is the D-152 forced-reject round (d = 0, drafts are verified, tokens stay exact).
+Nothing here allocates device memory after warmup (D-177): SP4 constants are warmed at ``entry.attach`` (``QWEN4_SP4_EAGER_CONSTS``) and the warmup runs both lane pairs before any trace capture.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.lanes import LaneTable
+
+try:
+    from vllm.exceptions import VLLMValidationError
+except ImportError:  # CPU host tests without vllm
+
+    class VLLMValidationError(Exception):
+        def __init__(self, message, *, parameter=None, value=None):
+            super().__init__(message)
+            self.parameter, self.value = parameter, value
+
+
+try:
+    import ttnn
+
+    _FABRIC = {"config": ttnn.FabricConfig.FABRIC_1D_RING}
+except ImportError:  # no ttnn: capability dict only matters on a chip host
+    ttnn, _FABRIC = None, None
+
+logger = logging.getLogger(__name__)
+
+ADMITTED_B = (
+    4,
+    8,
+    16,
+)  # the validated MTP V2 ring batches (D-330 1): 2 rows per user in the 32-row tile, B > 16 refused
+PARK_POS = 0  # position of an idle lane's dummy round (any value in [0, context - 2])
+RING_CHIPS = (0, 1, 2, 3)
+DEFAULT_ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
+WARMUP_LENS = tuple(int(x) for x in os.environ.get("QWEN4_SERVER_WARMUP_LENS", "128,4100,8000").split(",") if x)
+TRACE_WARMUP_ROUNDS = 6  # the stage traces and the commit trace capture during the first rounds (round 0 eager)
+
+
+class Qwen4RequestError(VLLMValidationError, ValueError):
+    """A request this server cannot serve (HTTP 4xx), raised before any device state changes."""
+
+
+def _spec():
+    from vllm_tt_plugin import spec_decode
+
+    return spec_decode
+
+
+class Qwen4MTPForCausalLM:
+    # ---- vLLM inspects this protocol before selecting the TT loader; execution is through prefill_forward / decode_forward
+    def embed_input_ids(self, input_ids):
+        raise NotImplementedError("Use the TT plugin prefill_forward/decode_forward interface")
+
+    def forward(self, input_ids, positions):
+        raise NotImplementedError("Use the TT plugin prefill_forward/decode_forward interface")
+
+    def compute_logits(self, hidden_states):
+        raise NotImplementedError("The decode owns the LM head and the (greedy) sampling")
+
+    model_capabilities = {
+        "supports_spec_decode": True,
+        "spec_requirements": ("device_propose", "hidden_feed"),
+        "spec_hidden_handoff": ("on_device",),
+        "supports_async_decode": False,  # sync scheduling: commit + next drafts inside propose_draft_tokens (host gap ~1.3-2.3 ms, HOST_GAP_MEMO)
+        "output_tokens_per_step": 1,
+        "supports_sample_on_device": True,  # prefill / verify return token ids (greedy); sampled requests are refused at admission
+        "max_device_top_k": 1,
+        "supports_device_penalties": False,
+        "supports_device_grammar": False,
+        "supports_prefix_caching": False,  # SP4 starts at position 0 only (D-330 6)
+        "supports_chunked_prefill": False,
+        "supports_multimodal_prefill_resume": False,
+        "fabric_config": _FABRIC,
+    }
+    decode_input_update_contract = 1  # every input is staged from the host each step
+
+    # ------------------------------------------------------------------------------------------------------------------ config time
+    @classmethod
+    def spec_plan(cls, vllm_config, max_num_seqs, requested_k):
+        """Config-time plan; never raises, never touches devices."""
+        sd = _spec()
+        if max_num_seqs not in ADMITTED_B:
+            return sd.SpecReject(
+                reason=f"max_num_seqs={max_num_seqs}: validated MTP V2 ring batches are {ADMITTED_B} (2 rows per user in the 32-row tile, B > 16 refused)"
+            )
+        return sd.SpecPlan(
+            effective_k=1,  # k = 1: the plugin admits requested_k >= 1 and reduces to 1
+            lanes_per_request=2,
+            extra_bytes_per_seq=0,
+            extra_bytes_per_token=0,  # the draft layer's KV / state is model-owned and allocated at build
+            accept_modes=("argmax_ids",),
+            drafter_state="internal",
+            supports_narrow_decode=False,
+        )
+
+    @classmethod
+    def get_max_tokens_all_users(cls, max_model_len=None, max_num_seqs=1, **kwargs):
+        """The KV is model-owned and sized at build (one pool slot per lane): vLLM only does admission accounting, so offer every lane its full context."""
+        return int(max_num_seqs) * int(max_model_len)
+
+    @classmethod
+    def get_kv_cache_spec(cls, vllm_config):
+        return None  # the plugin's homogeneous default; the allocation below is a sentinel
+
+    @classmethod
+    def initialize_vllm_model(
+        cls, hf_config, mesh_device, max_batch_size, max_seq_len, tt_data_parallel=1, optimizations=None, **kwargs
+    ):
+        if tuple(mesh_device.shape) != (1, len(RING_CHIPS)) or tt_data_parallel != 1:
+            raise ValueError(
+                f"Qwen4 needs one MeshShape(1, {len(RING_CHIPS)}) ring and tt_data_parallel 1, got {tuple(mesh_device.shape)} / {tt_data_parallel}"
+            )
+        if max_batch_size not in ADMITTED_B:
+            raise ValueError(f"max_num_seqs {max_batch_size} not in {ADMITTED_B}")
+        if not 1 <= max_seq_len <= 8192:
+            raise ValueError(
+                f"max_model_len {max_seq_len} outside 1..8192 (D-330 6: 16K / 32K are an S4 validation item)"
+            )
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import levers
+
+        levers.check_levers(max_batch_size)  # D-330 5: a stale catalog fails the boot
+        return cls._build(hf_config, mesh_device, max_batch_size, max_seq_len)
+
+    @staticmethod
+    def model_options(B, context):
+        """The demo's SP4 V2 ring options (built directly, never through ``ModelOptions.best()``: that sets device_feed / early_positions, which the MTP round refuses; levers come from the catalog env)."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M
+
+        return M.ModelOptions(
+            live=B,
+            context=context,
+            split_trace=True,
+            use_trace=True,
+            share_qsa_inputs=True,
+            ple_mode=os.environ.get("QWEN4_PLE_MODE", "mmap"),
+            mtp_lanes=True,
+            ring_devices=len(RING_CHIPS),
+            mesh_chips=RING_CHIPS,
+        )  # device_feed / early_positions off: the round feeds x | d from the host
+
+    @classmethod
+    def _build(cls, hf_config, mesh, B, context):
+        """The demo's SP4 V2 branch (decode_demo.run_mtp_v2) on the plugin's mesh.  Not called by the host tests."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import MtpV2Model
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import entry
+
+        gdn_p3.configure()  # before the layer modules import gdn_step
+        opts = cls.model_options(B, context)
+        ms = msl.MeshSlices(mesh, RING_CHIPS)
+        hooks = M.RingHooks(cluster_axis=1, topology=ttnn.Topology.Ring, reduce_memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        fkw, holder = entry.sp4_build_kw(ms, RING_CHIPS, draft=True)
+        ms.install()
+        try:
+            model = MtpV2Model(
+                mesh, CFG, os.environ.get("QWEN4_WEIGHTS_ROOT", DEFAULT_ROOT), chip=RING_CHIPS[0], layer_ids=list(range(40)),
+                options=opts, hooks=hooks, log=lambda s: logger.info("  %s", s), **fkw,
+            )  # fmt: skip
+        finally:
+            ms.uninstall()
+        driver, io = entry.attach(model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=4096)
+        return cls(model, driver, io, B, context, mrope=_uses_mrope(hf_config), ms_cls=msl.MeshSlices)
+
+    # ------------------------------------------------------------------------------------------------------------------ instance
+    def __init__(self, model, driver, io, B, context, *, mrope=True, ms_cls=None):
+        self.model, self.driver, self.io, self.B, self.context = model, driver, io, int(B), int(context)
+        self.mrope, self._ms_cls = bool(mrope), ms_cls
+        self.lanes = LaneTable(self.B)
+        self._tags: dict[int, str] = {}  # physical lane -> request tag bound in the SP4 driver
+        self._pending = None  # the round awaiting its commit (propose_draft_tokens)
+        self._seq = 0
+        self._warmed_prefill = False
+        self.stats = SimpleNamespace(rounds=0, prefills=0, flushes=0)
+
+    def allocate_kv_cache(self, kv_cache_shape, dtype, num_layers):
+        """Sentinel: the KV / state is model-owned (allocated at build, D-177: nothing is allocated later)."""
+        return [(None, None)] * int(num_layers)
+
+    # ------------------------------------------------------------------------------------------------------------------ warmup
+    def warmup_model_prefill(self, kv_cache=None, enable_trace=False, *args, **kwargs):
+        """SP4 on every chunk width and BOTH lane pairs, before any decode trace is captured (the plugin's order = the product 'sp4_first' order, D-177)."""
+        if self._warmed_prefill:
+            return
+        pair = max(1, self.B // 2)
+        for lane in sorted({0, pair}):  # lane // (B / 2) = QSA pair
+            for n in WARMUP_LENS:
+                n = min(n, self.context - 2)
+                self._bind_and_prefill(lane, [1 + (i % 1000) for i in range(n)])
+                self._release_lane(lane)
+        self.model.reset_state()  # whole batch: allowed here, nothing is live (also zeroes the MTP draft layer)
+        self._warmed_prefill = True
+
+    def warmup_model_decode(self, kv_cache=None, enable_trace=False, *args, **kwargs):
+        """Idle rounds: round 0 compiles eagerly, the first rounds capture the stage traces and the commit trace."""
+        if not self._warmed_prefill:
+            self.warmup_model_prefill()
+        z = np.zeros(self.B, dtype=np.int64)
+        for _ in range(TRACE_WARMUP_ROUNDS if enable_trace else 1):
+            self._round(z, z, np.full(self.B, PARK_POS, dtype=np.int64))
+            self._commit(np.zeros(self.B, dtype=bool))
+        if enable_trace:
+            self.model.reset_state()
+
+    # ------------------------------------------------------------------------------------------------------------------ prefill
+    def prefill_forward(
+        self, tokens, page_table=None, kv_cache=None, prompt_lens=None, start_pos=None, empty_slots=None, **kwargs
+    ):
+        self._flush()
+        N = int(tokens.shape[0])
+        ends = (
+            [int(tokens.shape[1])] * N if prompt_lens is None else [int(x) for x in np.asarray(prompt_lens).reshape(-1)]
+        )
+        starts = [0] * N if start_pos is None else [int(x) for x in np.asarray(start_pos).reshape(-1)]
+        slots = list(range(N)) if empty_slots is None else [int(s) for s in empty_slots]
+        if len(ends) != N or len(slots) != N:
+            raise ValueError(f"prefill_forward: {N} rows, prompt_lens {len(ends)}, empty_slots {len(slots)}")
+        for i in range(N):  # all checks before the first lane is touched
+            if starts[i] != 0:
+                raise Qwen4RequestError(
+                    f"prefill resumes from position {starts[i]}: SP4 starts at 0 (prefix cache and chunked prefill are off)"
+                )
+            if not 1 <= ends[i] <= self.context - 2:
+                raise Qwen4RequestError(
+                    f"prompt of {ends[i]} tokens: need 1..{self.context - 2} (max_model_len {self.context})"
+                )
+            if not 0 <= slots[i] < self.B:
+                raise ValueError(f"empty slot {slots[i]} outside 0..{self.B - 1}")
+        first = []
+        for i in range(N):
+            lane = self.lanes.lane[slots[i]]
+            self._release_lane(lane)  # a preempted / resumed request re-prefills into a lane that may still be bound
+            first.append(self._bind_and_prefill(lane, [int(t) for t in tokens[i, : ends[i]]]))
+        ids = torch.tensor(first, dtype=torch.int32).reshape(N, 1)
+        return (ids, torch.zeros(N, dtype=torch.int64)) if self.mrope else ids  # text-only: zero M-RoPE delta
+
+    def _bind_and_prefill(self, lane, ids):
+        tag = f"s{self._seq}"
+        self._seq += 1
+        try:
+            res = self.driver.prefill_forward(ids, tag, user=lane)
+        except Exception:
+            self._tags.pop(lane, None)
+            raise
+        self._tags[lane] = tag
+        self.stats.prefills += 1
+        return int(res.first_token)
+
+    def _release_lane(self, lane):
+        tag = self._tags.pop(lane, None)
+        if tag is not None:
+            self.driver.release(tag)
+
+    # ------------------------------------------------------------------------------------------------------------------ decode
+    def decode_forward(self, tokens, start_pos, page_table=None, kv_cache=None, enable_trace=True, read_from_device=True,
+                       sampling_params=None, slot_remap=None, **kwargs):  # fmt: skip
+        sd = _spec()
+        if "spec_mode" not in kwargs:
+            raise ValueError("Qwen4MTPForCausalLM serves only the [B, 2] verify call (supports_narrow_decode is False)")
+        if kwargs["spec_mode"] != "argmax_ids":
+            raise ValueError(f"spec_mode {kwargs['spec_mode']!r}: only argmax_ids is served")
+        if kwargs.get("reload_inputs", True) is not True or "reset_batch" in kwargs:
+            raise ValueError(
+                f"every input is staged from the host: reload_inputs={kwargs.get('reload_inputs')}, reset_batch={'reset_batch' in kwargs}"
+            )
+        tokens, start_pos = torch.as_tensor(tokens), torch.as_tensor(start_pos)
+        nv, acc_prev = kwargs["num_valid_drafts"], kwargs["accepted_counts"]
+        if tuple(tokens.shape) != (self.B, 2) or tuple(start_pos.shape) != (self.B, 2):
+            raise ValueError(
+                f"verify block must be [{self.B}, 2], got tokens {tuple(tokens.shape)}, start_pos {tuple(start_pos.shape)}"
+            )
+        sd.check_spec_side_tensors(nv, acc_prev, self.B, 1)
+        self._flush()
+        self.lanes.remap(slot_remap)
+        pos0, live, nvn = start_pos[:, 0].numpy().astype(np.int64), start_pos[:, 0].numpy() >= 0, nv.numpy()
+        if live.any() and int(pos0[live].max()) + 2 > self.context:
+            raise Qwen4RequestError(f"position {int(pos0[live].max())} + 2 exceeds the context {self.context}")
+        x = np.where(live, tokens[:, 0].numpy(), 0).astype(np.int64)
+        d = np.where(live & (nvn > 0), tokens[:, 1].numpy(), 0).astype(
+            np.int64
+        )  # no draft: the dummy d = 0 (forced-reject round, D-152)
+        pos = np.where(live, pos0, PARK_POS)
+        ro, ctx_after = self._round(self.lanes.to_lanes(x), self.lanes.to_lanes(d), self.lanes.to_lanes(pos))
+        self._pending.update(live=live, nv=nvn)
+        y = torch.stack([ro.y0, ro.y1], dim=1).numpy().astype(np.int32)  # [B lanes, 2]
+        ids = torch.from_numpy(np.ascontiguousarray(self.lanes.to_rows(y)))
+        return sd.VerifyOutput(spec_mode="argmax_ids", argmax_ids=ids, hidden=None)
+
+    def _round(self, x, d, pos):
+        ro, ctx_after = self.model.round(
+            torch.as_tensor(x, dtype=torch.int64),
+            torch.as_tensor(d, dtype=torch.int64),
+            np.asarray(pos, dtype=np.int64),
+        )
+        self._pending = {
+            "ro": ro,
+            "ctx_after": ctx_after,
+            "pos": np.asarray(pos, dtype=np.int64),
+            "lane_of_row": list(self.lanes.lane),
+        }
+        self.stats.rounds += 1
+        return ro, ctx_after
+
+    def _commit(self, acc):
+        """Host commit of the pending round: ``acc`` [B lanes] bool.  The PLE n-gram contexts advance first, exactly as ``generate_mtp``."""
+        p, B = self._pending, self.B
+        host = self.model.parts.ple_host if self.model.uses_ple else None
+        if host is not None:
+            adv = 1 + acc.astype(np.int64)
+            host.contexts[:B] = p["ctx_after"][np.arange(B), adv]
+        self.model.commit(p["pos"], acc)
+        self._pending = None
+
+    def _flush(self):
+        """A round whose propose never ran (every row finished): commit it with no acceptance, so the next round / prefill finds the model idle."""
+        if self._pending is not None:
+            self.stats.flushes += 1
+            self._commit(np.zeros(self.B, dtype=bool))
+
+    def read_decode_output(self, tt_out, async_read=False, **kwargs):
+        return (tt_out, []) if async_read else tt_out  # the verify ids are already on the host
+
+    def process_decode_output_host(self, tt_out, is_tokens=False, **kwargs):
+        return tt_out
+
+    def propose_draft_tokens(self, num_drafts, committed_tokens, committed_positions, accepted_counts, hidden=None):
+        sd = _spec()
+        sd.check_spec_side_tensors(torch.zeros(self.B, dtype=torch.int32), accepted_counts, self.B, 1, call="propose")
+        p = self._pending
+        if p is None:  # no verify ran since the last commit (a plain step): nothing to continue
+            return sd.DraftOutput(
+                draft_token_ids=torch.zeros(self.B, 1, dtype=torch.int32),
+                num_valid=torch.zeros(self.B, dtype=torch.int32),
+            )
+        live, nv = p["live"], p["nv"]
+        row_acc = (
+            (np.asarray(accepted_counts.numpy()) == 2) & live & (nv > 0)
+        )  # the plugin's walk: d accepted iff y0 == d (a dummy d never counts)
+        acc = np.zeros(self.B, dtype=bool)
+        acc[
+            p["lane_of_row"]
+        ] = row_acc  # rows -> lanes of THIS round (the table cannot move between decode_forward and propose)
+        ro = p["ro"]
+        self._commit(acc)
+        nd = (
+            torch.where(torch.as_tensor(acc), ro.d1, ro.d0).numpy().astype(np.int32)
+        )  # [B lanes] next draft = d of the advanced position
+        draft = np.where(live, nd[p["lane_of_row"]], 0).astype(np.int32).reshape(self.B, 1)
+        return sd.DraftOutput(
+            draft_token_ids=torch.from_numpy(draft), num_valid=torch.from_numpy(live.astype(np.int32))
+        )
+
+    # ------------------------------------------------------------------------------------------------------------------ lifecycle
+    def release_request(self, slot):
+        self._release_lane(self.lanes.lane[int(slot)])  # host free only: the next prefill overwrites the lane's state
+
+    def note_state_slots_moved(self, moves):
+        """decode_forward already moved the slot -> lane table; the lane-resident state never moves."""
+
+    def release_persistent_capture(self):
+        """Called while the mesh is still open (the plugin disables the fabric after closing it)."""
+        logger.info("[qwen4] release_persistent_capture: start")
+        self._flush()
+        for lane in list(self._tags):
+            self._release_lane(lane)
+        self.model.close()
+        if self._ms_cls is not None:
+            self._ms_cls.reset_programs()
+        logger.info("[qwen4] release_persistent_capture: done")
+
+
+def _uses_mrope(hf_config) -> bool:
+    """vLLM's own test (the plugin sends request-specific RoPE when it holds); True when vLLM is absent (the HF config declares M-RoPE)."""
+    try:
+        from vllm.transformers_utils.config import uses_mrope
+    except ImportError:
+        return True
+    return bool(uses_mrope(hf_config))

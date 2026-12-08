@@ -1,0 +1,356 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""CPU, no device: the plugin adapter of the MTP V2 decode against a per-lane toy model (fake_mtp.py).  The same file runs in python_env (stand-in plugin classes) and in the serving venv (the real
+vllm_tt_plugin spec_decode classes and vllm's VLLMValidationError)."""
+
+import random
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fake_mtp as fk  # noqa: E402
+
+fk.ensure_spec_decode()
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import adapter as ad  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.adapter import (  # noqa: E402
+    Qwen4MTPForCausalLM,
+    Qwen4RequestError,
+)
+
+
+def make(B=4, mrope=True, context=8192):
+    model = fk.FakeMtp(B, context)
+    drv = fk.FakeDriver(model)
+    ms = type("MS", (), {"calls": 0, "reset_programs": classmethod(lambda cls: setattr(cls, "calls", cls.calls + 1))})
+    return Qwen4MTPForCausalLM(model, drv, None, B, context, mrope=mrope, ms_cls=ms), model, drv, ms
+
+
+def prompt(seed, n):
+    r = random.Random(seed)
+    return [r.randrange(1, fk.VOCAB) for _ in range(n)]
+
+
+def run(sim):
+    while sim.reqs:
+        sim.step()
+
+
+@pytest.mark.parametrize("B", [4, 8, 16])
+def test_single_request_stream_equals_the_reference_chain(B):
+    a, model, drv, _ = make(B)
+    sim = fk.PluginSim(a)
+    p = prompt(1, 30)
+    r = sim.prefill(p, 80)
+    run(sim)
+    assert r.out == fk.chain(p, 80)
+    accs = np.concatenate([c[1] for c in model.commits])
+    assert accs.any() and not accs.all()  # the toy drafter is right on 2 of 3 states: accepts and rejects both happened
+    x0, d0, pos0 = model.rounds[0]
+    assert d0[a.lanes.lane[0]] == 0 and (d0 == 0).all()  # first round after SP4: the dummy draft (D-152 forced reject)
+    assert not model.commits[0][1].any()  # ... which never counts as accepted
+    assert not model.pending and not drv.bound  # finished request: lane released, nothing left uncommitted
+
+
+@pytest.mark.parametrize("B", [4, 8, 16])
+def test_concurrent_requests_join_finish_and_row_shuffles(B):
+    """Requests of different lengths join mid-flight and finish at different steps; the plugin re-orders rows between steps (slot_remap) and re-uses freed slots.  Every stream must equal its own reference."""
+    rng = random.Random(B)
+    a, model, drv, _ = make(B)
+    sim = fk.PluginSim(a)
+    finished, pending = [], []
+    jobs = [(prompt(100 + i, rng.randrange(5, 60)), rng.randrange(10, 90)) for i in range(3 * B)]
+    step = 0
+    while jobs or sim.reqs:
+        while jobs and len(sim.reqs) < B and rng.random() < 0.6:  # a join between two decode steps
+            p, n = jobs.pop()
+            pending.append((sim.prefill(p, n), p))
+        if sim.reqs:
+            sim.step(shuffle=(lambda rs: rng.sample(rs, len(rs))) if step % 3 == 0 else None)
+        step += 1
+        assert sorted(a.lanes.lane) == list(range(B))
+    assert len(pending) == 3 * B
+    for r, p in pending:
+        assert r.out == fk.chain(p, r.max_new)
+    assert not model.pending and not drv.bound
+
+
+def test_idle_lanes_run_parked_dummy_rounds():
+    a, model, _, _ = make(4)
+    sim = fk.PluginSim(a)
+    sim.prefill(prompt(2, 12), 6)
+    sim.step()
+    x, d, pos = model.rounds[-1]
+    live_lane = a.lanes.lane[0]
+    idle = [i for i in range(4) if i != live_lane]
+    assert (x[idle] == 0).all() and (d[idle] == 0).all() and (pos[idle] == ad.PARK_POS).all()
+    assert pos[live_lane] == 12
+
+
+def test_a_row_that_accepts_gets_ple_contexts_of_the_accepted_pair():
+    a, model, _, _ = make(4)
+    sim = fk.PluginSim(a)
+    r = sim.prefill(prompt(3, 20), 200)
+    ctxs = []
+    for _ in range(12):
+        lane = a.lanes.lane[0]
+        sim.step()
+        acc = model.commits[-1][1][lane]
+        x, d, _ = model.rounds[-1]
+        want = (
+            [x[lane], d[lane]] if acc else [0, x[lane]]
+        )  # the fake's ctx_after: [x, d] after 2 consumed tokens, [0, x] after 1
+        assert list(model.parts.ple_host.contexts[lane]) == want
+        ctxs.append(bool(acc))
+    assert any(ctxs) and not all(ctxs)
+
+
+def test_dummy_draft_equal_to_y0_is_not_accepted():
+    """After SP4 d is the dummy 0; if the main model's next token IS 0 the device compare would call it accepted, the plugin (num_valid 0) commits one token: the adapter must follow the plugin."""
+    p = next(prompt(s, 9) for s in range(200000) if fk.chain(prompt(s, 9), 2)[1] == 0)
+    a, model, _, _ = make(4)
+    sim = fk.PluginSim(a)
+    r = sim.prefill(p, 40)
+    run(sim)
+    assert r.out == fk.chain(p, 40)
+    assert not model.commits[0][1].any()
+
+
+def test_reprefill_into_a_still_bound_slot_releases_the_lane_first():
+    a, model, drv, _ = make(4)
+    sim = fk.PluginSim(a)
+    r1 = sim.prefill(prompt(4, 15), 30)
+    sim.step()
+    # the plugin preempts r1 and later resumes it: prefill into the same slot without a finish (release_request is called first in the real plugin, but a leak must not wedge the lane)
+    sim.reqs.clear()
+    r2 = sim.prefill(prompt(5, 25), 30)
+    assert r2.slot == r1.slot
+    run(sim)
+    assert r2.out == fk.chain(prompt(5, 25), 30)
+
+
+def test_a_pending_round_is_flushed_before_a_prefill_and_before_the_next_round():
+    a, model, _, _ = make(4)
+    sim = fk.PluginSim(a)
+    sim.prefill(prompt(6, 10), 50)
+    tokens = torch.zeros(4, 2, dtype=torch.int32)
+    sp = torch.full((4, 2), -1, dtype=torch.int32)
+    tokens[0, 0], sp[0, 0] = sim.reqs[0].x, sim.reqs[0].pos
+    nv, ac = torch.zeros(4, dtype=torch.int32), torch.ones(4, dtype=torch.int32)
+    a.decode_forward(tokens, sp, spec_mode="argmax_ids", num_valid_drafts=nv, accepted_counts=ac)
+    assert model.pending
+    a.prefill_forward(
+        torch.tensor([prompt(7, 8)]), None, None, prompt_lens=np.array([8]), start_pos=np.array([0]), empty_slots=[1]
+    )
+    assert not model.pending and not model.commits[-1][1].any() and a.stats.flushes == 1
+    a.decode_forward(tokens, sp, spec_mode="argmax_ids", num_valid_drafts=nv, accepted_counts=ac)  # pending again
+    a.decode_forward(
+        tokens, sp, spec_mode="argmax_ids", num_valid_drafts=nv, accepted_counts=ac
+    )  # flushed, no RuntimeError from the model
+    assert a.stats.flushes == 2
+
+
+def test_propose_without_a_round_offers_nothing():
+    a, *_ = make(4)
+    out = a.propose_draft_tokens(
+        1, torch.zeros(4, 2, dtype=torch.int32), torch.zeros(4, 2, dtype=torch.int32), torch.ones(4, dtype=torch.int32)
+    )
+    assert out.num_valid.tolist() == [0, 0, 0, 0]
+
+
+def test_request_errors_are_4xx_and_value_errors(expect_error):
+    a, model, _, _ = make(4)
+    for kw, match in (
+        (dict(start_pos=np.array([128]), prompt_lens=np.array([200])), "starts at 0"),
+        (dict(start_pos=np.array([0]), prompt_lens=np.array([8191])), "need 1.."),
+        (dict(start_pos=np.array([0]), prompt_lens=np.array([0])), "need 1.."),
+    ):
+        with expect_error(Qwen4RequestError, match):
+            a.prefill_forward(torch.zeros(1, 8200, dtype=torch.int64), None, None, empty_slots=[0], **kw)
+    assert not model.s.any()  # nothing touched
+    assert issubclass(Qwen4RequestError, (ValueError, ad.VLLMValidationError))  # a 4xx, and a ValueError
+    sp = torch.full((4, 2), -1, dtype=torch.int32)
+    sp[0, 0] = 8191
+    tk = torch.zeros(4, 2, dtype=torch.int32)
+    with expect_error(Qwen4RequestError, "exceeds the context"):
+        a.decode_forward(
+            tk,
+            sp,
+            spec_mode="argmax_ids",
+            num_valid_drafts=torch.zeros(4, dtype=torch.int32),
+            accepted_counts=torch.ones(4, dtype=torch.int32),
+        )
+
+
+@pytest.mark.parametrize(
+    "kw, match",
+    [
+        (dict(), "verify call"),  # ordinary decode: no spec_mode
+        (dict(spec_mode="logits"), "only argmax_ids"),
+        (dict(spec_mode="argmax_ids", reload_inputs=False), "staged from the host"),
+        (dict(spec_mode="argmax_ids", reset_batch=True), "staged from the host"),
+    ],
+)
+def test_decode_refuses_what_it_does_not_serve(kw, match, expect_error):
+    a, *_ = make(4)
+    if "spec_mode" in kw:
+        kw = dict(
+            num_valid_drafts=torch.zeros(4, dtype=torch.int32), accepted_counts=torch.ones(4, dtype=torch.int32), **kw
+        )
+    with expect_error(ValueError, match):
+        a.decode_forward(torch.zeros(4, 2, dtype=torch.int32), torch.full((4, 2), -1, dtype=torch.int32), **kw)
+
+
+def test_decode_block_must_be_B_by_2(expect_error):
+    a, *_ = make(4)
+    with expect_error(ValueError, r"\[4, 2\]"):
+        a.decode_forward(torch.zeros(3, 2, dtype=torch.int32), torch.zeros(3, 2, dtype=torch.int32), spec_mode="argmax_ids",
+                         num_valid_drafts=torch.zeros(3, dtype=torch.int32), accepted_counts=torch.ones(3, dtype=torch.int32))  # fmt: skip
+
+
+@pytest.mark.parametrize("mrope", [True, False])
+def test_prefill_return_shape(mrope):
+    a, *_ = make(4, mrope=mrope)
+    out = a.prefill_forward(
+        torch.tensor([prompt(8, 10), prompt(9, 10)]),
+        None,
+        None,
+        prompt_lens=np.array([10, 7]),
+        start_pos=np.array([0, 0]),
+        empty_slots=[2, 0],
+    )
+    if mrope:
+        ids, deltas = out
+        assert deltas.dtype == torch.int64 and deltas.tolist() == [0, 0]
+    else:
+        ids = out
+    assert ids.dtype == torch.int32 and tuple(ids.shape) == (2, 1)
+    assert ids[0, 0] == fk.chain(prompt(8, 10), 1)[0] and ids[1, 0] == fk.chain(prompt(9, 10)[:7], 1)[0]
+
+
+def test_two_row_prefill_uses_the_lane_of_each_empty_slot():
+    a, model, drv, _ = make(8)
+    a.lanes.remap([3, 4, 5, 6, 7, 0, 1, 2])
+    a.prefill_forward(
+        torch.tensor([prompt(8, 10), prompt(9, 10)]),
+        None,
+        None,
+        prompt_lens=np.array([10, 10]),
+        start_pos=np.array([0, 0]),
+        empty_slots=[5, 1],
+    )
+    assert sorted(l for _, l, _ in drv.log) == sorted([a.lanes.lane[5], a.lanes.lane[1]]) == [0, 4]
+
+
+def test_release_request_frees_the_lane_of_the_current_slot_and_is_idempotent():
+    a, model, drv, _ = make(4)
+    a.lanes.remap([1, 0, 2, 3])
+    a.prefill_forward(
+        torch.tensor([prompt(8, 10)]), None, None, prompt_lens=np.array([10]), start_pos=np.array([0]), empty_slots=[0]
+    )
+    assert list(drv.bound.values()) == [1]
+    a.release_request(0)
+    a.release_request(0)
+    a.release_request(3)  # a slot that never held a request
+    assert not drv.bound
+
+
+def test_spec_plan():
+    sd = ad._spec()
+    for B in (4, 8, 16):
+        plan = Qwen4MTPForCausalLM.spec_plan(None, B, 1)
+        assert isinstance(plan, sd.SpecPlan)
+        assert (
+            plan.effective_k,
+            plan.lanes_per_request,
+            plan.accept_modes,
+            plan.drafter_state,
+            plan.supports_narrow_decode,
+        ) == (1, 2, ("argmax_ids",), "internal", False)
+        assert Qwen4MTPForCausalLM.spec_plan(None, B, 3).effective_k == 1  # requested_k above 1: admitted at k = 1
+    for B in (1, 2, 5, 12, 24, 32):
+        rej = Qwen4MTPForCausalLM.spec_plan(None, B, 1)
+        assert isinstance(rej, sd.SpecReject) and "validated" in rej.reason
+
+
+def test_capabilities_and_kv_hooks():
+    caps = Qwen4MTPForCausalLM.model_capabilities
+    assert (
+        caps["supports_spec_decode"]
+        and caps["spec_requirements"] == ("device_propose", "hidden_feed")
+        and caps["spec_hidden_handoff"] == ("on_device",)
+    )
+    assert (
+        not caps["supports_async_decode"]
+        and not caps["supports_prefix_caching"]
+        and not caps["supports_chunked_prefill"]
+    )
+    assert caps["output_tokens_per_step"] == 1 and caps["supports_sample_on_device"] and caps["max_device_top_k"] == 1
+    assert caps["supports_multimodal_prefill_resume"] is False
+    assert Qwen4MTPForCausalLM.decode_input_update_contract == 1
+    assert (
+        Qwen4MTPForCausalLM.get_max_tokens_all_users(
+            model_name="m", num_devices=4, tt_data_parallel=1, max_model_len=8192, max_num_seqs=4
+        )
+        == 4 * 8192
+    )
+    assert Qwen4MTPForCausalLM.get_kv_cache_spec(None) is None
+    a, *_ = make(4)
+    assert len(a.allocate_kv_cache((10, 1, 64, 128), torch.bfloat16, 7)) == 7
+
+
+def test_factory_refuses_unvalidated_configurations(expect_error):
+    mesh = type("Mesh", (), {"shape": (1, 4)})
+    bad_mesh = type("Mesh", (), {"shape": (1, 2)})
+    for args, match in (
+        ((bad_mesh, 4, 8192), "MeshShape"),
+        ((mesh, 32, 8192), "not in"),
+        ((mesh, 5, 8192), "not in"),
+        ((mesh, 4, 16384), "outside 1..8192"),
+    ):
+        with expect_error(ValueError, match):
+            Qwen4MTPForCausalLM.initialize_vllm_model(None, *args)
+
+
+def test_warmup_covers_both_lane_pairs_then_decode_traces_and_leaves_no_state():
+    a, model, drv, _ = make(8)
+    a.warmup_model_prefill(None, False)
+    assert {lane for _, lane, _ in drv.log} == {0, 4} and not drv.bound and model.resets == 1
+    n_log = len(drv.log)
+    a.warmup_model_prefill(None, True)  # idempotent
+    assert len(drv.log) == n_log
+    a.warmup_model_decode(None, False)
+    a.warmup_model_decode(None, True)
+    assert len(model.rounds) == 1 + ad.TRACE_WARMUP_ROUNDS and not model.pending and model.resets == 2
+    assert all((p == ad.PARK_POS).all() and (x == 0).all() for x, _, p in model.rounds)
+    assert not np.concatenate([c[1] for c in model.commits]).any()
+
+
+def test_release_persistent_capture_closes_the_model_and_resets_programs():
+    a, model, drv, ms = make(4)
+    sim = fk.PluginSim(a)
+    sim.prefill(prompt(10, 10), 5)
+    a.release_persistent_capture()
+    assert model.closed and ms.calls == 1 and not drv.bound
+
+
+def test_model_options_are_the_demos_sp4_v2_ring_options():
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.adapter import Qwen4MTPForCausalLM as C
+
+    for B in (4, 8, 16):
+        o = C.model_options(B, 8192)
+        assert (o.live, o.context, o.mtp_lanes, o.use_trace, o.split_trace, o.ring_devices, o.mesh_chips) == (
+            B,
+            8192,
+            True,
+            True,
+            True,
+            4,
+            (0, 1, 2, 3),
+        )
+        assert (
+            not o.device_feed and not o.early_positions
+        )  # MtpV2Model raises when either is on (the reason best() cannot be used)
