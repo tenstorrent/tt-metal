@@ -323,3 +323,18 @@ All seven cells are done and the answer is in the chat (run 5376). What is left 
 - Wait: retry_when `tt-project/t1446/probe-d30u08.sh || exit 1`, on_pass_cmd
   `/home/smarton/fasth3/tt-metal/tt-project/t1446/final-d30u08.sh` (removes the folder, closes entry 7905, tells
   Quad, writes the done hand-off; exit 3 wakes a run with the reason in probe-d30u08.state).
+
+## Run 5647 (09:49-10:00 EST 12-08): clean-up on yyz2-d30u08 done, task ended
+
+- Woken on the probe's pass (Quad's row `free | no Quad run`, made 06:49 PST 12-08, box answering) and the
+  coordinator's update of 06:42 PST (Quad's note 7f447c59ef46a861: its run on the box has ended).
+- First run of final-d30u08.sh refused: clean-d30u08.sh's soak check matched its own remote shell (the remote
+  command text held the words `runs reliability.sh`, which its own grep over /proc/*/cmdline finds). A read-only
+  look showed no such process, unit tray-reliability.service inactive, our folder 38 G. Fixed by rewording that
+  message (`runs the tray soak script`); the check itself is unchanged.
+- Second run, 09:50 EST: /home/smarton/fasth3-ref1446 removed on yyz2-d30u08 (root disk 373 G free), change entry
+  7905 closed, Quad told (note 18d8c331fe44bf7e), marker /home/smarton/fasth3/data/t1446/clean-d30u08.done.
+  Checked after: the path is gone on the box, nothing named 1446 under /mnt/raid/smarton, entry 7905 not in the
+  open list. Note posted so task 1495 can take the host.
+- Hand-off: done, written by final-d30u08.sh from final-d30u08.json; the seed 42 follow-up is left out of it
+  because the coordinator already queued it as its own task (follow-up 15577). Nothing left to do here.

@@ -20,7 +20,7 @@ out=$(timeout 240 $SSH "$A" 'P=/home/smarton/fasth3-ref1446
   soak=""
   if systemctl is-active --quiet tray-reliability.service 2> /dev/null; then soak="unit tray-reliability.service is active"; fi
   for d in /proc/[0-9]*; do
-    if tr "\0" " " 2> /dev/null < "$d/cmdline" | grep -q "reliabilit[y]\.sh"; then soak="$soak pid ${d#/proc/} runs reliability.sh"; break; fi
+    if tr "\0" " " 2> /dev/null < "$d/cmdline" | grep -q "reliabilit[y]\.sh"; then soak="$soak pid ${d#/proc/} runs the tray soak script"; break; fi
   done
   if [ -n "$soak" ]; then echo "STATE soak ($soak)"; exit 0; fi
   ours=""; for d in /proc/[0-9]*; do [ -O "$d" ] || continue; c=$(readlink "$d/cwd" 2> /dev/null); e=$(readlink "$d/exe" 2> /dev/null)
