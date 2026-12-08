@@ -332,3 +332,37 @@ Next (exact):
   measured by task 1491, 345 ms a forward, flicker line missed, not a cut that holds; softmax exp is already the
   approximate one; outside the kernel 45.5 ms, no cut.
 - Job 095 (15 s) started 05:12:47 PST; its 6 forwards ended (4.58 s apart). Next: dig3, read reduce.095.txt, note 3/3.
+
+### Run 5595, after the 3rd compaction (05:23 PST): 15 s table (job 095), ring facts, cuts
+
+- Job 095 (15 s, `ex4s-n362-f6-e-s44`) ended rc 0 at 05:16 PST; digest dig3 rc 0. Both profile jobs are used, no third.
+  Table: `/home/smarton/fasth3/data/t1496/out/ph3/reduce.095.txt` (.json). Checks: 6 forwards, 282 attention ids x 32
+  chips, 0 saturated fields, every core present, zone span / ops span 1.0000, forwards 2-6 used.
+- 15 s, ms a forward (mean, fastest chip, slowest chip, share): the op 3,548.4 (3,436.9 / 3,601.6); stock bucket of
+  task 1491 3,355.1; patch overhead +193.3 (+5.8 %); forward 4,566.5 profiled, 4,413.0 unprofiled.
+  Unpack thread: Q.K matmul 1,166.4 (1,125.3 / 1,193.0) 32.9 %; V matmul + accumulate 1,131.9 (1,092.1 / 1,157.7)
+  31.9 %; softmax 261.1 (251.9 / 267.0) 7.4 %; max reduce 239.5 6.7 %; rescale 249.2 7.0 %; wait K 99.6
+  (4.0 / 215.3) 2.8 %; wait Q 14.1; wait V 4.4; mask 11.7; recip + normalize 1.6; out reserve 1.5; other 27.5;
+  op time outside the kernel's marks 339.6 (286.0 / 391.8) 9.6 %; sum 3,548.1.
+  Matmuls + softmax 2,559.4 = 72.1 %; every other phase 989.0 = 27.9 %.
+  Reader: ring wait 96.3 (0 / 212.5); reserve K 954.4 + V 762.2 (compute is behind); chain receive 621.8; chain
+  forward 634.1; DRAM read K 38.1 + V 37.7; Q read 43.0. Writer: wait on compute 2,911.8 (82.1 %); restore +
+  prefetch 271.9; DRAM write 23.4. All-gather cores: reader 863.7 (377.5 / 1,522.3), writer 980.3 (377.8 / 1,668.7).
+  Per call (/47): Q.K 24.8, V 24.1, softmax 5.56, max 5.10, rescale 5.30, wait K 2.12, outside 7.2; 75.5 ms a call.
+- New at 15 s: "op time outside the kernel's marks" is 339.6 ms a forward (9.6 %), against 45.5 (2.9 %) at 10 s. It
+  agrees with task 1491's in-kernel share (0.883 at 15 s, 0.950 at 10 s). Cause not settled: cores that finish their
+  share early and idle (task 748: busiest core 9 % over the ideal) or a late kernel start. A per-core split in the
+  reducer (start gap, end gap, CPU only, re-digest about 10 min) would settle it.
+- Slot 9 "rescale" = `salad_correct_row` (prev.out and prev.sum times exp(prev max - cur max)) plus
+  `sub_exp_first_col_blocks`, on every K chunk after the first. The sparse ring kernel has a lazy rescale
+  (`kLazyThrRaw`); the dense one does not. Task 767: a cut must keep the lazy threshold or the output changes.
+- Ring (from code): 8 chips along mesh axis 1, closed, both directions; a chip consumes local K/V first, then
+  +1, -1, +2, -2, +3, -3, +-4 (`ring_id_sequencer.hpp:56-79`); reader waits on the all-gather semaphore
+  (`ring_joint_reader.cpp:678`). Why chips 3, 7, 11, 15, 16, 20, 24, 28 never wait is not settled by the code.
+- Cuts (estimates, nothing built): (a) lazy rescale in the dense kernel: 115 ms a forward at 10 s, 249 at 15 s,
+  upper bound 0.65 s a 10 s clip, 1.4 s a 15 s clip; (b) start the K/V gather before the op: wait K 57 / 100 ms mean,
+  0.2-0.4 s a 10 s clip, up to 0.6 s a 15 s clip; (c) matmul fidelity: task 1491 measured 2.06 s a 10 s clip, flicker
+  line missed 3 of 3, does not hold; (d) outside-the-kernel time at 15 s: 340 ms a forward, 2.0 s a 15 s clip, cause
+  open; softmax and max reduce: no cut.
+- Posted: ROWS note 1/3 and 2/3. Left: per-core split (or report open), 15 s reconcile lines, ROWS 3/3,
+  `ttp obligation progress o569` then `receipt`, `tp-commit --check`, result.json in state/runs/5595.
