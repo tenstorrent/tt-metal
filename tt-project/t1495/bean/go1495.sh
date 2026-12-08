@@ -16,6 +16,11 @@
 # again. After a leave (exit 2) a launch with RESUME=1 goes on from the saved forwards: on the same box when it
 # passes the checks, else on another allowed box when the state of the last job was fetched to blx04.
 # By hand: `touch <ARM>/STOP-NOW` on blx04 stops the render at once (the forward under way is lost).
+# Since 06:00 PST 12-08 (coordinator's order after Quad's stop request on yyz2-d30u08): a box is taken only after
+# Quad's row read free with others_device_ok yes on two reads 3 minutes apart (two writes of the row); the guard reads
+# the row every 2 min and, once it is no longer free, writes STOP-NOW itself (the render stops at once, the forward
+# under way is lost); a nearing `until` or a lost others_device_ok yes still ends it after the forward under way.
+# Arm N looks at no box unless arm W renders now or has its clip. loop1495.sh launches this again after each exit 2.
 # Env: RESUME=1, RESTAGE=1 (stage the scripts again at a restart), SLICE and SPLIT (passed to job1495.sh),
 # TAKE_S (a box is taken with Quad's `until` open or this far ahead, default 9000 s), LEAVE_S (a leave is asked when
 # `until` is nearer than this, default 5400 s).
@@ -86,7 +91,7 @@ other_holds() {  # $1 box: true while the other arm's go.state names it and no c
   awk -v b="$1" '$0 == "box=" b {h = 1} index($0, "cleaned." b "=") == 1 {h = 0} END {exit !h}' "$DA/$OTHER/go.state" 2> /dev/null
 }
 check_box() {  # $1 box: prints why it is not taken (nothing when it may be); ROWOK=1 once Quad's row gives it to us
-  local b=$1 row st un ot up u bl look lrc blocking f c
+  local b=$1 row st un ot up u bl look lrc blocking f c f1 now
   ROWOK=0; FACTS=
   case " $NEVER " in *" $b "*) echo "never used by task 1495 (hard-coded)"; return ;; esac
   case " $BOXES " in *" $b "*) ;; *) echo "not one of the three allowed boxes"; return ;; esac
@@ -94,10 +99,17 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be); RO
   if other_holds $b; then echo "arm $OTHER of this task holds it (one render a host)"; return; fi
   row=$(quad_row $b); [ -n "$row" ] || { echo "no row in Quad's file"; return; }
   IFS='|' read -r st un ot up <<< "$row"
-  case "$st" in free*) ;; *) echo "Quad's row is not free ($(echo "$st" | cut -c1-60))"; return ;; esac
-  case "$ot" in *"did not answer ssh"*) echo "Quad's row was made without the box answering ssh"; return ;; esac
+  case "$st" in free*) ;; *) rm -f "$D/free-$b"; echo "Quad's row is not free ($(echo "$st" | cut -c1-60))"; return ;; esac
+  case "$ot" in *"did not answer ssh"*) rm -f "$D/free-$b"; echo "Quad's row was made without the box answering ssh"; return ;; esac
+  case "$ot" in yes*) ;; *) rm -f "$D/free-$b"; echo "Quad's row does not read others_device_ok yes ($(echo "$ot" | cut -c1-60))"; return ;; esac
   u=$(until_epoch "$un")
-  [ "$u" = 0 ] || [ $((u - $(date +%s))) -ge "$TAKE_S" ] || { echo "Quad's row gives the box only until $un"; return; }
+  [ "$u" = 0 ] || [ $((u - $(date +%s))) -ge "$TAKE_S" ] || { rm -f "$D/free-$b"; echo "Quad's row gives the box only until $un"; return; }
+  # two free reads at least 3 minutes apart, from two writes of Quad's row (coordinator's order of 05:50 PST 12-08: the
+  # free row of 05:35 PST was a 2-minute gap between two of Quad's steps, and our set-up then ran beside its check)
+  f1=$(head -n 1 "$D/free-$b" 2> /dev/null); now=$(date +%s)
+  if [ -z "$f1" ]; then echo "$now|$up" > "$D/free-$b"; echo "Quad's row reads free: the first of two reads 3 minutes apart"; return; fi
+  [ "${f1#*|}" != "$up" ] && [ $((now - ${f1%%|*})) -ge 180 ] 2> /dev/null ||
+    { echo "Quad's row reads free: waiting for the second read (3 minutes after the first, from a later write of the row)"; return; }
   bl=$(buddy $b | head -n 1 | cut -c1-240); echo "$bl" > "$D/buddy-$b.txt"
   case "$bl" in "not reachable"*) echo "tt-buddy's file says the box is $bl"; return ;; esac
   ROWOK=1
@@ -126,15 +138,19 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be); RO
 }
 # FIND_S: seconds a chain looks for a box (default 3 h); WAITW_S: seconds arm N waits for arm W's start (default 6 h)
 FIND_S=${FIND_S:-10800}; WAITW_S=${WAITW_S:-21600}
+w_ahead() {  # true while arm W's render runs (its last started job has no end on record) or once W's clip is on blx04
+  [ -e "$DA/W/CLIP" ] && return 0
+  awk '/^started=/ {r = 1} /^ended\./ {r = 0} END {exit !r}' "$DA/W/go.state" 2> /dev/null
+}
 find_box() {  # tries the boxes of CAND in order until one passes; puts box and facts.<box> in go.state
   local t0 t00 why n live waitw=0 noted=0
-  t0=$(date +%s); t00=$t0; rm -f "$D"/refused-*
+  t0=$(date +%s); t00=$t0; rm -f "$D"/refused-* "$D"/free-*
   while :; do
     live=0; : > "$D/wait.tmp"
-    if [ $ARM = N ] && ! grep -q '^started=' "$DA/W/go.state" 2> /dev/null; then
-      # arm N never starts ahead of W: no box is looked at; the 3 h for a box count from W's start
-      echo "every box: arm W has not started its render yet (arm N never starts ahead of W)" > "$D/wait.tmp"; live=1; waitw=1
-      [ $(($(date +%s) - t00)) -lt "$WAITW_S" ] || fail 7 "arm W did not start its render in $((WAITW_S / 3600)) h: arm N not started"
+    if [ $ARM = N ] && ! w_ahead; then
+      # arm N never starts ahead of W: no box is looked at; the 3 h for a box count from the moment W renders
+      echo "every box: arm W is not rendering now and has no clip yet (arm N never starts ahead of W)" > "$D/wait.tmp"; live=1; waitw=1
+      [ $(($(date +%s) - t00)) -lt "$WAITW_S" ] || fail 7 "arm W did not render in $((WAITW_S / 3600)) h: arm N not started"
     else
       [ $waitw = 0 ] || { t0=$(date +%s); waitw=0; }
       for b in $CAND; do
@@ -167,9 +183,7 @@ b=$(get box); JOB=$(get job); mode=watch; PUSH=0; resume=0
 if [ -z "$b" ]; then
   say "looking for a box: $BOXES"; CAND=$BOXES; find_box; b=$(get box); mode=start
 elif [ -z "$JOB" ] || ! grep -q "^started=.* $JOB\$" "$ST"; then
-  check_box $b > "$D/why-$b.txt"; why=$(head -c 300 "$D/why-$b.txt" | tr '\n' ' ')
-  [ -z "$why" ] && [ -n "$FACTS" ] || fail 6 "$b is not free now (${why:-facts not read}): nothing started"
-  mode=start
+  say "box $b was taken and no job started on it: the checks again (two free reads)"; CAND=$b; find_box; b=$(get box); mode=start
 elif has "ended.$JOB"; then
   erc=$(get "ended.$JOB" | cut -d' ' -f2)
   if [ -e "$D/CLIP" ]; then say "the clip is on blx04 already: $(head -c 200 "$D/CLIP")"; exit 0; fi
@@ -226,25 +240,40 @@ fi
 
 # ---- 3. the guard (every 5 min) and the watch
 guard() {
-  local row st un ot up u why w
-  while sleep 300; do
+  local row st un ot up u why w hard
+  while sleep "${GUARD_S:-120}"; do
     if [ -e "$D/STOP-NOW" ] && [ ! -e "$D/STOP-NOW.sent" ] && rsh $b "echo 'asked by hand on blx04' > $T/STOP-NOW"; then
       touch "$D/STOP-NOW.sent"; say "guard: STOP-NOW passed to $b: the job stops its driver at once"
     fi
+    # Quad's row is read on every round, also after a leave was asked: a row that is no longer free (Quad's own run, a
+    # hold) stops the render at once, since a render beside Quad's check skews what it judges (Quad's notes of 12-08)
+    why=; hard=0
     if [ ! -e "$D/LEAVE-REQUEST" ]; then
-      why=
       timeout 60 "$TTP" occupancy $b --should-stop bean1495$a > /dev/null 2>&1 && why="ttp occupancy $b --should-stop bean1495$a said stop"
-      row=$(quad_row $b)
-      if [ -n "$row" ]; then
-        IFS='|' read -r st un ot up <<< "$row"
-        case "$st" in
-          free*) u=$(until_epoch "$un"); [ "$u" = 0 ] || [ $((u - $(date +%s))) -ge "$LEAVE_S" ] || why="Quad's row gives $b only until $un" ;;
-          *) why="Quad's row for $b reads: $(echo "$st" | cut -c1-80)" ;;
-        esac
-      fi
-      [ -z "$why" ] || { echo "$why" | tr -d "'\"\`\$\\\\" | cut -c1-200 > "$D/LEAVE-REQUEST"; say "guard: leave asked: $why"; }
     fi
-    if [ -e "$D/LEAVE-REQUEST" ] && [ ! -e "$D/STOP.sent" ]; then
+    row=$(quad_row $b)
+    if [ -n "$row" ]; then
+      IFS='|' read -r st un ot up <<< "$row"
+      case "$st" in
+        free*)
+          case "$ot" in
+            yes*) u=$(until_epoch "$un"); [ "$u" = 0 ] || [ $((u - $(date +%s))) -ge "$LEAVE_S" ] || why="Quad's row gives $b only until $un" ;;
+            *) why="Quad's row for $b no longer reads others_device_ok yes: $(echo "$ot" | cut -c1-60)" ;;
+          esac ;;
+        *) why="Quad's row for $b reads: $(echo "$st" | cut -c1-80)"; hard=1 ;;
+      esac
+    fi
+    why=$(echo "$why" | tr -d "'\"\`\$\\\\" | cut -c1-200)
+    if [ -n "$why" ] && [ ! -e "$D/LEAVE-REQUEST" ]; then echo "$why" > "$D/LEAVE-REQUEST"; say "guard: leave asked: $why"; fi
+    if [ $hard = 1 ] && [ ! -e "$D/STOP-NOW.sent" ]; then
+      if rsh $b "echo 'guard on blx04: $why' > $T/STOP-NOW"; then
+        touch "$D/STOP-NOW" "$D/STOP-NOW.sent"; put "leave.$JOB" "$(pst) at once: $why"
+        say "guard: STOP-NOW written on $b ($why): the job stops its driver at once, the forward under way is lost"
+      else
+        say "guard: STOP-NOW could not be written on $b (no answer); the next try is in ${GUARD_S:-120} s"
+      fi
+    fi
+    if [ -e "$D/LEAVE-REQUEST" ] && [ ! -e "$D/STOP.sent" ] && [ ! -e "$D/STOP-NOW.sent" ]; then
       w=$(head -c 200 "$D/LEAVE-REQUEST" | tr '\n' ' ')
       if rsh $b "[ -e $T/STOP ] || echo 'guard on blx04: $w' > $T/STOP"; then
         touch "$D/STOP.sent"; put "leave.$JOB" "$(pst): $w"
@@ -252,7 +281,7 @@ guard() {
         "$TTP" note "task 1495 arm $ARM: the render on $b was asked to leave ($w): the stop file is written, job $JOB ends once the forward under way is saved; then the chain exits 2 and a launch with RESUME=1 goes on" > /dev/null 2>&1
         "$TTP" note --to Quad "FastH3 task 1495 (arm $ARM) is leaving $b ($w): no new forward starts; the one under way is saved first (up to about 75 minutes in the first part of the run, an estimated 4 to 5 hours in the last part), then the render is gone and we tell you. If that is too long, tell FastH3 and we stop it at once. [Authored by AI]" > /dev/null 2>&1
       else
-        say "guard: the stop file could not be written on $b (no answer); the next try is in 5 min"
+        say "guard: the stop file could not be written on $b (no answer); the next try is in ${GUARD_S:-120} s"
       fi
     fi
   done
