@@ -176,14 +176,14 @@ void place_router(
         place_region_analysis(
             router,
             manifest::format_fields_member_region_path("", handshake.erisc, "handshake"),
-            make_handshake_json(handshake),
+            visualizer::write_json(handshake.analysis),
             node);
     }
     for (const EriscCodeProfilingTimers& timers : router.code_profiling_timers) {
         place_region_analysis(
             router,
             manifest::format_fields_member_region_path("", timers.erisc, "code_profiling"),
-            make_code_profiling_timers_json(timers),
+            visualizer::write_json(timers.analysis),
             node);
     }
     for (const RingBufferHeaderSlots& ring_buffer : router.header_slots) {
@@ -199,10 +199,7 @@ void place_router(
     }
     node["l1_areas"] = std::move(l1_areas);
     place_region_analysis(
-        router,
-        make_arch_area_path("fabric_telemetry"),
-        make_telemetry_statistics_json(router.telemetry_statistics),
-        node);
+        router, make_arch_area_path("fabric_telemetry"), visualizer::write_json(router.telemetry), node);
     json analysis;
     analysis["capture"] = make_capture_json(router.capture);
     analysis["activity"] = router.activity.has_value() ? make_activity_json(*router.activity, protocol) : json(nullptr);

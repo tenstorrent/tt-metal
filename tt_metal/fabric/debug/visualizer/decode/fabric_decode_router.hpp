@@ -59,7 +59,7 @@ struct DecodedRouter {
     // Each ERISC's code profiling timers that are on, where it has a code_profiling region.
     std::vector<EriscCodeProfilingTimers> code_profiling_timers;
     // Which telemetry statistics the router's ERISCs write.
-    TelemetryStatistics telemetry_statistics;
+    TelemetryAnalysis telemetry;
     // Each ring buffer's slots that capture read in full: whether each was written, and its packet's path.
     std::vector<RingBufferHeaderSlots> header_slots;
     // What decode found about the router: what capture recorded, then its regions', then its directions'. decode_rank
