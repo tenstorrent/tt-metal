@@ -12,6 +12,14 @@ import os
 sha, tested = os.environ["SHA"], os.environ["TESTED"]
 url = "https://github.com/tenstorrent/tt-metal/commit/" + sha
 moved = "" if sha == tested else f" (`ttp push` rebased the tested head {tested[:12]} onto a newer ltx-rt)"
+moved_msg = (
+    ""
+    if sha == tested
+    else (
+        f" The device jobs ran on {tested[:12]}; `ttp push` then rebased that commit, with no conflict, onto commits that"
+        " reached ltx-rt first, and its CPU checks ran on the rebased commit linked above: no device job ran on that one."
+    )
+)
 P = "/home/smarton/fasth3/tt-metal"
 WT = P + "/tt-project/worktrees/t1482"
 PRIV = "/home/smarton/fasth3/private/erosmax-colour"
@@ -61,7 +69,7 @@ Three misses of `const` on the fast recipe, taken with the landing under message
 2. The fur-window number is 5-7 % lower; that number rewards grain, and 3x crops at frames 8, 24 and 120 on three seeds show no softer fur.
 3. Pan near-copy frames miss by the letter: frame 31 is newly a near-copy, frame 220 no longer is, 11 against 11, no repeat visible by eye.
 
-On the landing commit, before its push. On its first base (blx04 jobs 012 and 015): `off` equals as served byte for byte on 4 clips; the ErosMax two-pass clip and the served 8-step HyperFlow clip are byte-identical to their twins; with the key unset the fast clips are one float32 step in the latent from the clips measured above. ltx-rt then took task #1487's commit, so I rebased mine onto it by hand (no conflict, the same patch) and ran one more job on it (blx04 job 111): the eight fast clips, key unset and `off`, are byte-equal to job 012's in frames and latent; the two-pass clip's latent is byte-equal and its frames equal job 012's after task #1487's trim, byte for byte. The first push then stopped on a rebase conflict: ltx-rt had taken task #1487's second trim (e1004b93bcb6) and the HyperFlow Flash port. I rebased by hand once more, the two changes' lines side by side and no logic line of either edited, and ran the job again on that head (blx04 job 148): the eight fast clips are byte-equal to job 111's in frames and latent, and the two-pass clip's latent is byte-equal with its frames equal to job 012's after both of task #1487's trims, byte for byte. The HyperFlow clip was not rendered again on the rebased commit. `const` set by hand forces the correction on any refine and is not for serving: on 8 + 3 it raises sign-text flicker 15-24 %.
+On the landing commit, before its push. On its first base (blx04 jobs 012 and 015): `off` equals as served byte for byte on 4 clips; the ErosMax two-pass clip and the served 8-step HyperFlow clip are byte-identical to their twins; with the key unset the fast clips are one float32 step in the latent from the clips measured above. ltx-rt then took task #1487's commit, so I rebased mine onto it by hand (no conflict, the same patch) and ran one more job on it (blx04 job 111): the eight fast clips, key unset and `off`, are byte-equal to job 012's in frames and latent; the two-pass clip's latent is byte-equal and its frames equal job 012's after task #1487's trim, byte for byte. The first push then stopped on a rebase conflict: ltx-rt had taken task #1487's second trim (e1004b93bcb6) and the HyperFlow Flash port. I rebased by hand once more, the two changes' lines side by side and no logic line of either edited, and ran the job again on that head (blx04 job 148): the eight fast clips are byte-equal to job 111's in frames and latent, and the two-pass clip's latent is byte-equal with its frames equal to job 012's after both of task #1487's trims, byte for byte. The HyperFlow clip was not rendered again on the rebased commit.{moved_msg} `const` set by hand forces the correction on any refine and is not for serving: on 8 + 3 it raises sign-text flicker 15-24 %.
 
 Left: two notes from the lean review, neither a fault (a comment sentence, task #1493; a tuple now also built for text-only jobs). Sulphur has the commit, the key and these rows as a reply to its note. One follow-up is handed over: sulphur asked why clips with references or anchored frames read a flat 8 to 10 grey levels below the start picture; FastH3's records name no cause, and my reply to sulphur says so (from records only, nothing rendered)."""
 

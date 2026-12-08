@@ -445,3 +445,19 @@ Hand-off of run 5517: waiting on `ttp detach --check .../state/runs/5517/jh.rc`.
   through the new trim) and, only on its pass, `ttp push --detach` from the land worktree, then writes the waiting
   hand-off on the push with after-push.sh as on_pass_cmd. On `JUDGE ...`: read /home/smarton/fasth3/data/t1482/rebase.out
   and tt-project/t1482/jo.results before any push.
+
+## Run 5684 (standard wake, 10:47 EST 12-08 on): compare passed, push started, ltx-rt moved once more
+- `bash tt-project/t1482/step1482.sh`: compare of blx04 job 148's clips passed (`REBASE1482 pass head 3d4f3384d7bf`,
+  /home/smarton/fasth3/data/t1482/rebase.out: 9 clips ran, the 8 fast clips byte-equal to job 111's in frames and
+  latent, the two-pass clip's latent byte-equal and its frames equal to job 012's through the new tree's trim).
+- `ttp push --detach` started 10:48 EST: marker
+  /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1482-20261208-154800-2218360.json (in
+  /home/smarton/fasth3/data/t1482/push.marker). It waited 106 s behind task #1488's push, which landed
+  2cb1d70adf65 (five commits: HyperFlow Flash's block-table floor). `ttp push` then rebased 3d4f3384d7bf onto it with
+  no conflict and runs its checks on the rebased commit. The landed sha will differ from the tested head.
+- Read of task #1488's diff (74111facfc6f..2cb1d70adf65, no device job): the base pipeline's `_table_floor_rungs`
+  returns `()` and `_request_ladder` the whole ladder; only the Flash pipeline overrides them. So ErosMax reads the
+  block table as before. This is a read, not a device proof: no device job ran on the rebased commit (cap of 6 used).
+- done_handoff.py: the chat message now says so when the landed sha differs from the tested head (`moved_msg`).
+- Next: `bash tt-project/t1482/push-probe.sh`; once it prints `pushed`, `TTP_RESULT=$TTP_RUN_DIR/result.json bash
+  tt-project/t1482/after-push.sh` (landed note, reply to sulphur's note e60ec25e985b0916, receipt of o569, done hand-off).
