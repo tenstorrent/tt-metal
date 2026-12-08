@@ -66,15 +66,25 @@ class ttMLA:
     Q_LORA_WEIGHT_NAMES = ("q_a_layernorm", "q_a_proj", "q_b_proj")
 
     @staticmethod
-    def weight_names(has_output_gate: bool = False, direct_q: bool = False) -> list[str]:
+    def weight_names(has_output_gate: bool = False, direct_q: bool = False, owns_kv: bool = True) -> list[str]:
         """Cache-file stems for this MLA flavour. ``g_proj`` is appended only for gated MLA (Kimi-K3):
         adding it to ``MLA_WEIGHT_NAMES`` unconditionally would make every existing non-gated cache
         report itself incomplete via ``check_cache_complete`` and get rebuilt. ``direct_q`` (Mistral Large 4)
-        names ``q_proj`` instead of the q_lora weights."""
+        names ``q_proj`` instead of the q_lora weights. ``owns_kv`` False (see ``owns_kv``) drops the KV branch."""
         names = ttMLA.MLA_WEIGHT_NAMES
         if direct_q:
             names = [name for name in names if name not in ttMLA.Q_LORA_WEIGHT_NAMES] + ["q_proj"]
+        if not owns_kv:
+            names = [name for name in names if name not in ttMLA.KV_WEIGHT_GLOBS]
         return names + (["g_proj"] if has_output_gate else [])
+
+    @staticmethod
+    def owns_kv(config, layer_idx: int) -> bool:
+        """False for a layer the config's ``kv_source_layers`` points at another layer (Mistral Large 4's KV
+        sharing): it attends to that layer's latent KV and has no KV branch weights (kv_a_proj_with_mqa,
+        kv_a_layernorm) of its own."""
+        kv_source = getattr(config, "kv_source_layers", None)
+        return kv_source is None or kv_source[layer_idx] == layer_idx
 
     @staticmethod
     def is_nope_layer(config, layer_idx: int) -> bool:
@@ -114,20 +124,22 @@ class ttMLA:
         qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
         rope = config.qk_rope_head_dim
         q_proj = state_dict["q_proj.weight"]
-        kv_a_proj = state_dict["kv_a_proj_with_mqa.weight"]
         hidden_size = q_proj.shape[-1]
         assert q_proj.shape == (
             num_heads * qk_head_dim,
             hidden_size,
         ), f"NoPE layer q_proj.weight {tuple(q_proj.shape)} is not [{num_heads} heads * {qk_head_dim}, hidden]"
-        assert kv_a_proj.shape == (config.kv_lora_rank, hidden_size), (
-            f"NoPE layer kv_a_proj_with_mqa.weight {tuple(kv_a_proj.shape)} is not [{config.kv_lora_rank}, hidden]: "
-            "a NoPE layer's latent has no rope part"
-        )
         q_heads = q_proj.reshape(num_heads, qk_head_dim, hidden_size)
         padded = dict(state_dict)
         padded["q_proj.weight"] = torch.cat([q_heads, q_heads.new_zeros(num_heads, rope, hidden_size)], dim=1).reshape(
             num_heads * (qk_head_dim + rope), hidden_size
+        )
+        if "kv_a_proj_with_mqa.weight" not in state_dict:  # a layer that owns no KV (owns_kv) has no kv_a
+            return padded
+        kv_a_proj = state_dict["kv_a_proj_with_mqa.weight"]
+        assert kv_a_proj.shape == (config.kv_lora_rank, hidden_size), (
+            f"NoPE layer kv_a_proj_with_mqa.weight {tuple(kv_a_proj.shape)} is not [{config.kv_lora_rank}, hidden]: "
+            "a NoPE layer's latent has no rope part"
         )
         padded["kv_a_proj_with_mqa.weight"] = torch.cat([kv_a_proj, kv_a_proj.new_zeros(rope, hidden_size)], dim=0)
         return padded
@@ -151,9 +163,8 @@ class ttMLA:
                 )
             if has_indexer:
                 raise pending("2.9", "a per-layer NoPE layer (no_rope_layers) with a DSA indexer")
-        kv_source = getattr(config, "kv_source_layers", None)
-        if kv_source is not None and kv_source[layer_idx] != layer_idx:
-            raise pending("2.7", f"attending to layer {kv_source[layer_idx]}'s KV (kv_source_layers)")
+        if not ttMLA.owns_kv(config, layer_idx):
+            raise pending("2.7", f"attending to layer {config.kv_source_layers[layer_idx]}'s KV (kv_source_layers)")
         if getattr(config, "ssmax_scaling", False):
             raise pending("2.8", "SSMax query scaling (ssmax_scaling)")
         if getattr(config, "lerope", False):
@@ -228,6 +239,7 @@ class ttMLA:
         kv_only: bool = False,
         indexer_key_only: bool = False,
         direct_q: bool = False,
+        owns_kv: bool = True,
     ) -> bool:
         """Check that the dense MLA weight cache files exist, plus the indexer tensorbins when sparse.
 
@@ -237,13 +249,13 @@ class ttMLA:
         (see ``TtIndexer.check_cache_complete``). ``has_output_gate=True`` additionally requires
         ``g_proj`` (Kimi-K3). ``kv_only`` checks only the KV branch a kv_only build loads; ``indexer_key_only`` checks
         only the indexer's key side (a layer built with ``indexer_key_only``). ``direct_q`` (config.q_lora_rank is
-        None) requires ``q_proj`` in place of the q_lora weights."""
+        None) requires ``q_proj`` in place of the q_lora weights; ``owns_kv`` False (``ttMLA.owns_kv``) no KV branch."""
         from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import pattern_exists
 
         globs = (
             {name: pin + ".tensorbin" for name, pin in ttMLA.KV_WEIGHT_GLOBS.items()}
             if kv_only
-            else {name: "*.tensorbin" for name in ttMLA.weight_names(has_output_gate, direct_q)}
+            else {name: "*.tensorbin" for name in ttMLA.weight_names(has_output_gate, direct_q, owns_kv)}
         )
         for name, suffix in globs.items():
             if not pattern_exists(f"{cache_name_prefix}.{name}{suffix}", "MLA"):
@@ -289,6 +301,9 @@ class ttMLA:
         Returns:
             Dict of ttnn.Tensor if device is not None, else None
         """
+        # A layer attending to another layer's KV (owns_kv) has no KV branch: nothing of it is read, cached or loaded.
+        owns_kv = ttMLA.owns_kv(config, layer_idx)
+        assert owns_kv or not kv_only, f"MLA layer {layer_idx}: kv_only, but the layer owns no KV branch"
         if ttMLA.is_nope_layer(config, layer_idx):
             state_dict = ttMLA.pad_nope_layer_weights(config, state_dict)
             config = ttMLA.layer_config(config, layer_idx)
@@ -316,8 +331,9 @@ class ttMLA:
                 q_a_ln = state_dict["q_a_layernorm.weight"].reshape(1, 1, -1, ttnn.TILE_SIZE)
                 q_a_proj = state_dict["q_a_proj.weight"].transpose(-2, -1)
                 q_b_proj = state_dict["q_b_proj.weight"].transpose(-2, -1)
-            kv_a_ln = state_dict["kv_a_layernorm.weight"].reshape(1, 1, -1, ttnn.TILE_SIZE)
-            kv_a_proj = state_dict["kv_a_proj_with_mqa.weight"].transpose(-2, -1)
+            if owns_kv:
+                kv_a_ln = state_dict["kv_a_layernorm.weight"].reshape(1, 1, -1, ttnn.TILE_SIZE)
+                kv_a_proj = state_dict["kv_a_proj_with_mqa.weight"].transpose(-2, -1)
             kv_b = state_dict["kv_b_proj.weight"].reshape(1, num_heads, qk_nope_head_dim + v_head_dim, kv_lora_rank)
             wkv_b1 = kv_b[..., :qk_nope_head_dim, :].transpose(-2, -1).transpose(-2, -1)
             wkv_b2 = kv_b[..., qk_nope_head_dim:, :].transpose(-2, -1)
@@ -412,10 +428,11 @@ class ttMLA:
             ttnn.deallocate(local)
             return tiled
 
-        # KV-branch weights (always loaded). The kv-only forward path only
+        # KV-branch weights (loaded whenever the layer owns its KV). The kv-only forward path only
         # needs these; the rest are gated below on `kv_only`.
-        result = {
-            "kv_a_layernorm": ttnn.as_tensor(
+        result = {}
+        if owns_kv:
+            result["kv_a_layernorm"] = ttnn.as_tensor(
                 kv_a_ln,
                 device=device,
                 dtype=ttnn.bfloat16,
@@ -424,8 +441,8 @@ class ttMLA:
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
                 cache_file_name=_cache_name("kv_a_layernorm"),
                 cache_dump_mode=weight_cache_dump_mode(),
-            ),
-            "kv_a_proj_with_mqa": ttnn.as_tensor(
+            )
+            result["kv_a_proj_with_mqa"] = ttnn.as_tensor(
                 kv_a_proj,
                 device=device,
                 dtype=ttnn.bfloat8_b,
@@ -434,8 +451,7 @@ class ttMLA:
                 mesh_mapper=mapper_tp0,
                 cache_file_name=_cache_name("kv_a_proj_with_mqa"),
                 cache_dump_mode=weight_cache_dump_mode(),
-            ),
-        }
+            )
         if not kv_only and direct_q:
             # K-sharded over TP like q_a_proj: _q_direct reduce-scatters the partial products over the head columns.
             result["q_proj"] = ttnn.as_tensor(
