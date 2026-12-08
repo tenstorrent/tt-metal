@@ -28,3 +28,14 @@ The block size is baked into the trace of a ladder rung, so an entry is (Flash, 
 - 00:25 PST 12-08: read done, nothing rendered or opened, no code yet.
 - Next: rule addendum /home/smarton/fasth3/private/flash/RULE-port-add-1488.txt (+ .sha256) before any new clip;
   then the 10 s first + last commit, its CPU tests, the blx04 job.
+
+## 00:28 PST 12-08 (after compaction 3)
+Done: cell list noted; rig of 1474 read (tt-project/t1474/run1474.sh, drive_flash1474.py, chain1474.sh; a job = one
+model load + a plan of clips; tree copy of the commit laid over tt-project/worktrees/t1442-build).
+Design fixed: `agmm_block_size(k, n, m, floor=False)`; `agmm_kwargs(..., floor_rows=())`; kwarg from pipeline
+`_build_transformer` -> transformer -> block -> attention; Flash overrides a base method that returns () with its
+table of rungs (rows per device = rung // sp_factor); off key MINIMAX_H3_AGMM_TABLE_FLOOR=0; Flash-only ladder
+adds rung 77824 (10 s first + last pads there instead of 82688), also on adopt/release.
+Next, in order: (1) rule addendum /home/smarton/fasth3/private/flash/RULE-port-add-1488.txt (+ .sha256, 444),
+(2) code + CPU tests for 10 s first + last, tests run on the base too, (3) rig in tt-project/t1488/ (tp-commit),
+CPU collect proof, device-lint, chain under ttp detach, hand off waiting.
