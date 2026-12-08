@@ -55,10 +55,10 @@ on:
         type: boolean
         default: false
         description: "TEMPORARY: SP-axis-0 confirmation legs (replaces the llama31 box on this branch only)"
-      gpt_oss_prefill_suite:
+      k31_prefill_runner_24l:
         type: boolean
         default: false
-        description: "gpt-oss: gpt_oss_prefill_suite"
+        description: "TEMPORARY: Kimi-K3.1 SC1 L24 runner leg alone (replaces the gpt-oss box on this branch only)"
       disagg_prefill:
         type: boolean
         default: false
