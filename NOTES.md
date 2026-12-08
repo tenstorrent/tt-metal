@@ -464,3 +464,8 @@ Hand-off of run 5517: waiting on `ttp detach --check .../state/runs/5517/jh.rc`.
 - 10:58 EST: the push's moved commit is 7855d92e9333 (parent 2cb1d70adf65), its checks run on yyz2-d26u02 (not at blx04's
   load gate). done_handoff.py names the five commits and the read when the landed commit sits on 2cb1d70adf65.
   Hand-off of run 5684: waiting, light, retry_when push-probe.sh, on_pass_cmd after-push.sh (result.json in run 5684).
+- LANDED (run 5684): `ttp push: pushed 7855d92e93333db69d4642fa13e666573e59e3a6 to origin/ltx-rt` (parent 2cb1d70adf65).
+  after-push.sh ran by hand in this run, rc 0: landed note sent, reply to sulphur's note e60ec25e985b0916 queued
+  (c1eeb80c9841c467; my text whole, 3,569 characters, the tool's own facts suffix fills it to 4,000), receipt of o569
+  recorded, done hand-off written to run 5684's result.json (cells incl. `landing` = fast-landing; summary and message
+  say the push moved the commit and that no device job ran on the landed one). Nothing is left for this task.
