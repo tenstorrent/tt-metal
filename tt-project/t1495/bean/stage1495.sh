@@ -12,7 +12,13 @@
 set -euo pipefail
 ARM=${1:?arm}; A=${2:?ssh alias}
 case "$ARM" in W | N) ;; *) echo "stage1495: arm W or N" >&2; exit 4 ;; esac
-case "$A" in yyz2-d35u08 | yyz2-d30u08 | yyz2-d35u02) ;; *) echo "stage1495: $A is not one of the three allowed boxes" >&2; exit 4 ;; esac
+# a Beanfield host that machines.allowed names, never a serving box (go1495.sh's check_box decides the rest)
+case "$A" in
+  yyz2-c28u02 | yyz2-c28u08 | yyz2-b20u20 | yyz2-d26u08) echo "stage1495: $A is a serving or closed box" >&2; exit 4 ;;
+  yyz2-*) /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp config FastH3 machines.allowed 2> /dev/null | grep -q "\"$A\"" \
+    || { echo "stage1495: machines.allowed does not name $A" >&2; exit 4; } ;;
+  *) echo "stage1495: $A is not a Beanfield host" >&2; exit 4 ;;
+esac
 R=/home/smarton/fasth3/tt-metal; E=$R/tt-project/t1495; B=$E/bean
 D=/home/smarton/fasth3/data/t1495/$ARM; T=/mnt/raid/smarton/fasth3-t1495
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"

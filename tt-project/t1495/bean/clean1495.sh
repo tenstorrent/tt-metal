@@ -24,7 +24,11 @@ boxes=${2:-$(sed -n 's/^change\.\([^=]*\)=.*/\1/p' "$ST" | sort -u)}
 [ -n "$boxes" ] || { echo "nothing to do: no change record in $ST"; exit 0; }
 bad=0
 for b in $boxes; do
-  case "$b" in yyz2-d35u08 | yyz2-d30u08 | yyz2-d35u02) ;; *) echo "not done: $b is not one of the three allowed boxes"; bad=3; continue ;; esac
+  case "$b" in
+    yyz2-c28u02 | yyz2-c28u08 | yyz2-b20u20 | yyz2-d26u08) echo "not done: $b is a serving or closed box"; bad=3; continue ;;
+    yyz2-*) ;;
+    *) echo "not done: $b is not a Beanfield host"; bad=3; continue ;;
+  esac
   [ -e "$D/clean-$b.done" ] && { echo "already done: $(head -c 300 "$D/clean-$b.done")"; continue; }
   q=$(awk -F'\t' -v b="$b" '$1 == b || "yyz2-" $1 == b {print $2 " | " $3 " | " $6; exit}' "$TSV" 2> /dev/null)
   case "$q" in free*) ;; *) echo "not done: Quad's row for $b is not free ($q)"; bad=3; continue ;; esac
