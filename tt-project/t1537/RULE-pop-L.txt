@@ -1,0 +1,63 @@
+RULE-pop-L.txt - task 1537, step 1: the start-pop line of L against S.
+Written 2026-12-08 about 15:10 EST, before any row below was measured. Never rewritten; later remarks go in an addendum file.
+
+Arms: L = ErosMax 50-step file (v1n) + LightX2V adapter x1.0, 4 forwards, Euler, one pass (folder route).
+      S = ErosMax low-step file (v1t) as served, 4 forwards, Euler, one pass. S is the reference arm.
+
+What was known when this was written (so the line can be judged):
+- The line is the one of tt-project/t1535/RULE-pop.txt (sha256 db82ed65...3dd60) with S as the reference arm, as the
+  spec of task 1537 orders. Its margins (1 px, 0.05, one seed over = MISS) are copied, not fitted.
+- No hedgehog clip from a start picture alone (request ex4s) of L or of S at 4 forwards one pass exists on blx04.
+  The spec names "L's existing hedgehog start-picture clips of task 1523": task 1523 rendered L only on the pan scene.
+  The hedgehog clips of both arms that exist are first + last requests (ex4fl, tasks 1442 and 1422), same start noise
+  per seed (the noise hashes in their records agree, video and audio).
+- Read in this task before this file: the head dip rows on record for those ex4fl clips, vertical only, search +-24 px
+  (/home/smarton/fasth3/private/eros-adapters/TABLE.txt): D on the export S 2 / 0 / 0 px, L 0 / 0 / 0 px for seeds
+  44 / 42 / 43; "pose12" S 1.0 / 12.4 / 8.5, L 17.3 / 20.4 / 12.0. And tt-project/t1535/TABLE-pop.txt (2pLs3 against
+  the served two-pass recipe: MISS). No row with dx, no row with the wider search and no eye row of L or S existed.
+  No sheet, pair or clip of either arm was opened in this task before this file; only records and tables were.
+
+The line that decides (binding): clips from the start picture alone.
+  Request ex4s (hedgehog start picture, no last picture), 10 s 1344x768, still camera, seeds 44 / 42 / 43, blx04,
+  L and S from the same start noise (the noise hashes of the two records must agree per seed; a seed where they do
+  not is "not measured"). They are rendered in step 2's two broker jobs, as the spec allows ("If same-noise S or L
+  clips do not exist, render them in step 2's jobs and measure then"), and measured before any pan clip is opened.
+  Start picture: /home/smarton/fasth3/data/t1442/frames/ex4-first.png, scaled to 1344x768 bicubic, gray.
+  Rows are taken from the export (x264 crf 17, 1344x768, 243 frames; the same export for both arms). Luma only.
+
+Measure: tt-project/t1535/pop1535.py, unchanged (sha256 noted beside this file's in NOTES.md).
+  Head: the window x 240, y 328, w 224, h 208 of the start picture; for each frame k = 0..8 the best whole-pixel match
+    within +-40 px gives the shift (dx_k, dy_k); |s_k| = sqrt(dx_k^2 + dy_k^2). A shift on the +-40 edge is "edge".
+    H2 = max |s_k| over k = 1, 2.   H8 = max |s_k| over k = 1..8.
+  Eyes: boxes L (x 290, y 416, w 40, h 34) and R (x 362, y 416, w 40, h 34), moved by the frame's head shift.
+    E_k = share of their pixels with luma < 70. E_picture = 0.008.
+    O2 = max |E_k - E_picture| over k = 1, 2.   O8 = the same over k = 1..8.
+  Checks of the measure (a clip that fails one is "not measured", which is not a pass):
+    a) frame 0 of every clip reads shift (0, 0) and |E_0 - E_picture| <= 0.01;
+    b) the dy part alone with search +-24 (the field D24) agrees within 1 px with the head dip against the start
+       picture that tt-project/t1422/tpdip1422.py gives on the same clip's lossless frames;
+    c) the rows from each clip's lossless frames agree with the rows from its export within 1 px and 0.01.
+
+Pass line, per seed, L against S on the same seed:
+  head:  H2(L) <= H2(S) + 1 px    and   H8(L) <= H8(S) + 1 px
+  eyes:  O2(L) <= O2(S) + 0.05    and   O8(L) <= O8(S) + 0.05
+  L HOLDS when all four hold on all three seeds. One seed over on any of the four = MISS.
+  Two arms both on the +-40 edge count as equal.
+
+Early read (listed, does not decide): the existing first + last clips.
+  The same measure and the same four limits on the ex4fl clips, read at once so that a first table exists before the
+  device is used:
+    L: /home/smarton/fasth3/private/eros-adapters/clips/L-ex4fl-10-f4-eu-s{seed}-raw.mp4      (task 1442)
+    S: /home/smarton/fasth3/private/fast-vs-full/clips/srv-ex4fl-10-f4-eu-s{seed}-raw.mp4     (task 1422)
+  Checks there: a) as above; b) D24 against the D rows on record quoted above, within 1 px; c) on S only
+  (S's lossless frames exist in /home/smarton/fasth3/data/t1422/out/srv/, L's were deleted).
+  It is a first + last request, where the last picture also steers the clip; it is reported under that name and it is
+  not the start-picture verdict. If the early read is over the limit on a seed, that is said in the first note, and
+  the start-picture clips are still rendered and decide, because the question of the task is the start-picture job.
+
+Reported beside the line, not part of it: the per-frame rows, and the largest one-frame step
+  max |s_k - s_(k-1)| over k = 1..8 with s_0 = (0, 0).
+
+On MISS of the binding line (spec of task 1537): stop. No pan row is read into a verdict and no step 3 is run.
+  The hand-off is a proposal for the user with the per-seed table and slow-motion pairs (S left, L right, labelled,
+  about 1280 px wide).
