@@ -38,3 +38,16 @@ says they are full ErosMax + Mystic 0.25 + LightX2V adapter (mode h3-10eros-max-
 ## Next
 Step 3 stage split: text rows /home/smarton/fasth3/data/t1449/rows/probe-ref.txt, t1449 notes job 676; lossless .yuv frame 0 of
 F3/F1/F2 (/home/smarton/fasth3/data/t1487/out/v1th/*.yuv) against picture vs raw export. Then step 4 (p0c on 11 clips), step 5.
+
+## Step 3 done (02:00 PST): stage split
+Rows: /home/smarton/fasth3/private/erosmax-colour/t1494/rows-stage.txt (+ rows-stage.json from stage1494.py).
+picture 1.000 -> VAE round trip (CPU, task 1271) 1.035 -> bicubic hand-off decoded 1.010 -> learned upscaler output
+1.050 -> 3 refines 1.054 -> raw export 0.000..-0.004 -> served export pins frame 0 to the picture (0.996), fade frames 1-3.
+Not known: small latent at own size, device round trip of the picture, each refine's x0, device vs CPU decode. Job named,
+not submitted.
+Key for step 5: serving pins frame 0, so the user sees 0.996 -> 1.09 by frame 8; 1487's own-frame-0 trim leaves ~1.048
+flat after frame 3, i.e. a 5 % step over frames 0-4 remains; only a picture-referenced gain removes it.
+
+## Next: step 4
+Write tt-project/t1494/p0c1494.py (import ramp1487/confirm1487 from worktrees/t1487/tt-project/t1487, read only):
+p0c on the 11 clips of RULE.txt's addendum, rows against P-1..P-6 / Q-0, C-1..C-4, played pairs for three clips.
