@@ -191,6 +191,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_lib_pack_wrappers.h"
 #include "llk_pack_common.h"
 #include "params.h"
+#if defined(ARCH_BLACKHOLE) && defined(PACK_RMW_DEST)
+#define PACK_RMW_TAIL , false, true
+#else
+#define PACK_RMW_TAIL
+#endif
+#line 201
+
+#if defined(ARCH_BLACKHOLE)
+#endif
+
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
