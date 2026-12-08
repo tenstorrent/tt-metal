@@ -33,6 +33,13 @@ case ${1:-1} in
         exit 0
       fi
     done
+    for c in s d; do  # a driver that died without its end marker (kill -9, out of memory): wake and restart it
+      p=$(cat $D/$c.pid 2>/dev/null)
+      if [ ! -e $D/$c.done ] && ! tr '\0' ' ' < /proc/${p:-0}/cmdline 2>/dev/null | grep -q "chain1473.sh $c "; then
+        echo "task 1473: the driver of chain $c is gone without an end marker: start it again (NOTES.md)"
+        exit 0
+      fi
+    done
     if [ ! -e $D/bean.taken ]; then
       f=$(grep -lsF 'PST ROWS lane beanfield broker' $D/../state/runs/5[3-9]??/progress.md 2>/dev/null | tail -n 1)
       if [ -n "$f" ]; then
