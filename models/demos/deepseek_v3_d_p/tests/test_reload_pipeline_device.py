@@ -536,14 +536,18 @@ def _ml4_params(cache):
     )
 
 
-def _kvpe_rows(built, rows: int) -> dict:
+def _kvpe_rows(mesh_device, built, rows: int) -> dict:
     """User 0's raw KVPE cache rows of tokens [0, rows) for every layer of a built stage, as stored (the bytes a
     Mode C run's migration table reads at the same positions): {global layer: [rows, row width]}. Tokens [0, rows)
     are the first rows of stripe 0, chip (0, 0) (SP on axis 0), when rows <= chunk / (sp * tp): only that chip's
-    cache is read back."""
+    cache is read back. ttnn reads fp8 to torch only through a mesh composer (as reload_pipeline._fp8_chip_bytes),
+    so the chip's host shard is composed as a one-chip mesh."""
     storage = built.kv_caches.kvpe.storage
     assert rows <= ML4_CHUNK // (MESH[0] * MESH[1]), rows
-    chip = ttnn.to_torch(ttnn.get_device_tensors(storage)[0])  # [slots (user-major), 1, rows a chip, row width]
+    one = ttnn.MeshShape(1, 1)
+    shard = ttnn.from_host_shards([ttnn.from_device(ttnn.get_device_tensors(storage)[0])], one)
+    composer = ttnn.create_mesh_composer(mesh_device, ttnn.MeshComposerConfig(dims=[0], mesh_shape_override=one))
+    chip = ttnn.to_torch(shard, mesh_composer=composer)  # [slots (user-major), 1, rows a chip, row width]
     first = built.spec.first_layer
     return {first + l: chip[l, 0, :rows].clone() for l in range(built.spec.num_layers)}
 
@@ -558,7 +562,7 @@ class KvRecordingStageBuilder(R.AdapterStageBuilder):
         self.kvpe: dict = {}
 
     def teardown(self, built: R.BuiltStage) -> None:
-        self.kvpe.update(_kvpe_rows(built, self.rows))
+        self.kvpe.update(_kvpe_rows(self.mesh_device, built, self.rows))
         super().teardown(built)
 
 
@@ -646,9 +650,17 @@ def test_ml4_prompt_through_stages(monkeypatch, tmp_path, mesh_device, device_pa
         torch.save({"tokens": tokens, "kvpe": builder.kvpe}, kv_out)
         logger.info(f"[reload] KVPE rows of tokens [0, {len(tokens)}) of {len(builder.kvpe)} layers -> {kv_out}")
     if whole is not None:
+        split_kvpe, builder.kvpe = builder.kvpe, {}
         whole_act, _ = last_row(whole)
         for c, (x, y) in enumerate(zip(_per_chip_torch(act), _per_chip_torch(whole_act))):
             assert torch.equal(_bits(x), _bits(y)), f"chip {c}: split != whole"
+        assert sorted(split_kvpe) == sorted(builder.kvpe) == list(range(sum(counts))), (
+            split_kvpe.keys(),
+            builder.kvpe.keys(),
+        )
+        for layer, rows in split_kvpe.items():
+            raw = lambda t: t.contiguous().view(torch.uint8)  # noqa: E731 (the bytes, whatever the cache dtype)
+            assert torch.equal(raw(rows), raw(builder.kvpe[layer])), f"layer {layer} KVPE: split != whole"
         return
     ckpt = ML4Checkpoint(adapter.hf_model_path, dtype=torch.float32)
     logits = ml4_final_logits(ckpt.dims, row.float()[None], ckpt.final_norm(), ckpt.lm_head())[0, 0]
