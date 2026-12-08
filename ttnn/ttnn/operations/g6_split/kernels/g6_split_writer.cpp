@@ -31,6 +31,7 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "g6_split_pieces.hpp"
+#include "g6_split_zones.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_page_stage = get_compile_time_arg_val(0);
@@ -161,10 +162,19 @@ void kernel_main() {
 
     if constexpr (write_trids == 0) {
         for (uint32_t kb = 0; kb < num_blocks; ++kb) {
-            cb_wait_front(cb_page_stage, block_tiles);
-            write_block(kb, get_read_ptr(cb_page_stage));
-            // Source L1 must be read out before the slot is handed back to the reader.
-            noc_async_writes_flushed();
+            {
+                G6_ZONE("writer_wait");
+                cb_wait_front(cb_page_stage, block_tiles);
+            }
+            {
+                G6_ZONE("writer_issue");
+                write_block(kb, get_read_ptr(cb_page_stage));
+            }
+            {
+                G6_ZONE("writer_flush");
+                // Source L1 must be read out before the slot is handed back to the reader.
+                noc_async_writes_flushed();
+            }
             cb_pop_front(cb_page_stage, block_tiles);
         }
     } else {
@@ -198,5 +208,6 @@ void kernel_main() {
         }
         noc_async_write_set_trid(0);  // restore untagged
     }
+    G6_ZONE("writer_barrier");
     noc_async_write_barrier();
 }

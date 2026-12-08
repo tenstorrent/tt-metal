@@ -34,6 +34,7 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
+#include "g6_split_zones.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_page_stage = get_compile_time_arg_val(0);
@@ -94,9 +95,18 @@ void kernel_main() {
 
     if constexpr (read_trids == 0) {
         for (uint32_t k = 0; k < num_blocks; ++k) {
-            cb_reserve_back(cb_page_stage, block_tiles);
-            issue_block(k, get_write_ptr(cb_page_stage));
-            noc_async_read_barrier();
+            {
+                G6_ZONE("reader_reserve");
+                cb_reserve_back(cb_page_stage, block_tiles);
+            }
+            {
+                G6_ZONE("reader_issue");
+                issue_block(k, get_write_ptr(cb_page_stage));
+            }
+            {
+                G6_ZONE("reader_barrier");
+                noc_async_read_barrier();
+            }
             cb_push_back(cb_page_stage, block_tiles);
         }
     } else {

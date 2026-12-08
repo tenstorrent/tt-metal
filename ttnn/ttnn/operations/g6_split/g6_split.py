@@ -34,6 +34,7 @@ from .g6_split_program_descriptor import (
     L1_BUDGET_BYTES,
     PERMUTE_MAX_PAGE_BYTES,
     build_program_gather,
+    build_program_owner,
     build_program_permute,
     geometry,
     l1_footprint_bytes,
@@ -409,7 +410,11 @@ def g6_split(input_tensor, split_size, dim=0, *, memory_config=None) -> list:
     if program is None:
         regime, page_lens, dg = _choose_regime(input_tensor, pieces, sizes, d)
         if regime == "permute":
-            program = build_program_permute(input_tensor, pieces, page_lens, dg)
+            # x in L1: its owner cores write the pages out directly (no read, no CB); the
+            # reader/writer pipeline only where that cannot run (DRAM x, oversize run table).
+            program = build_program_owner(input_tensor, pieces, page_lens, dg)
+            if program is None:
+                program = build_program_permute(input_tensor, pieces, page_lens, dg)
         else:
             program = build_program_gather(input_tensor, pieces, sizes, d)
         _PROGRAM_CACHE[key] = program

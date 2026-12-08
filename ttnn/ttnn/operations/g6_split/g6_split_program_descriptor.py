@@ -24,6 +24,7 @@ K+1 words.
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 
 import ttnn
@@ -45,6 +46,11 @@ PERMUTE_CB_BUDGET_BYTES = 256 * 1024  # cap on the permute CB ring (wide ROW_MAJ
 PERMUTE_MAX_PAGE_BYTES = 64 * 1024  # wider ROW_MAJOR pages go through the gather regime
 
 CB_PAGE_STAGE = 0  # x tile pages staged between the reader and the writer
+
+
+def kernel_defines():
+    """Per-stage device zones (kernels/g6_split_zones.hpp): on only with G6_SPLIT_ZONES=1."""
+    return [("G6_SPLIT_ZONES", "1")] if os.environ.get("G6_SPLIT_ZONES") == "1" else []
 
 
 def geometry(shape, split_size, d):
@@ -308,6 +314,7 @@ def build_program_permute(input_tensor, pieces, page_lens, dg) -> CachedProgram:
         kernel_source=str(KERNEL_DIR / "g6_split_reader.cpp"),
         core_ranges=all_cores,
         compile_time_args=reader_ct,
+        defines=kernel_defines(),
         runtime_args=reader_rt,
         common_runtime_args=[0],
         config=ttnn.ReaderConfigDescriptor(),
@@ -316,6 +323,7 @@ def build_program_permute(input_tensor, pieces, page_lens, dg) -> CachedProgram:
         kernel_source=str(KERNEL_DIR / "g6_split_writer.cpp"),
         core_ranges=all_cores,
         compile_time_args=writer_ct,
+        defines=kernel_defines(),
         runtime_args=writer_rt,
         common_runtime_args=[0] * (len(pieces) + len(table_tail)),
         config=ttnn.WriterConfigDescriptor(),
@@ -323,6 +331,107 @@ def build_program_permute(input_tensor, pieces, page_lens, dg) -> CachedProgram:
     return CachedProgram(
         [(reader_kernel, "reader", None), (writer_kernel, "writer", table_tail)], [cb_page_stage], len(pieces)
     )
+
+
+# ---------------------------------------------------------------------------
+# Regime A, x in L1 — source-owner copy (Perf 1)
+# ---------------------------------------------------------------------------
+
+OWNER_MAX_RT_WORDS = 300  # per-core + common runtime words must stay below max_runtime_args (341)
+
+
+def l1_page_owners(tensor):
+    """{page index: ((core x, core y), offset of the page from the buffer base)} for an L1 tensor.
+
+    Taken from the allocator's own page table (every L1 layout: interleaved, height / width /
+    block / ND sharded). Offsets from the base are a property of the spec, so the result stays
+    valid for every later buffer of a cached program."""
+    addr = tensor.buffer_address()
+    out = {}
+    for pg in ttnn._ttnn.reports.get_buffer_pages(tensor.device()):
+        if pg.address == addr:
+            out[int(pg.page_index)] = ((int(pg.core_x), int(pg.core_y)), int(pg.page_address) - addr)
+    return out
+
+
+def _owner_runs(pages, apsz):
+    """Sorted [(p, off)] of one RISC -> [(p0, pstride, n, off0)] (local L1 stride = apsz)."""
+    runs = []
+    for p, off in pages:
+        if runs:
+            p0, st, n, o0 = runs[-1]
+            if n == 1 and p > p0 and off == o0 + apsz:
+                runs[-1] = (p0, p - p0, 2, o0)
+                continue
+            if n > 1 and p == p0 + n * st and off == o0 + n * apsz:
+                runs[-1] = (p0, st, n + 1, o0)
+                continue
+        runs.append((p, 1, 1, off))
+    return runs
+
+
+def build_program_owner(input_tensor, pieces, page_lens, dg):
+    """Source-owner copy for an L1 x (kernels/g6_split_owner.cpp), or None where it cannot run.
+
+    Each x page is NoC-written to its piece page by the core whose L1 holds it; the core's
+    pages are split between BRISC (NoC1, larger half; one-page cores) and NCRISC (NoC0).
+    None (caller falls back to the reader/writer path): x not in L1 (no owner core), or a
+    core's run table does not fit the runtime-argument budget."""
+    if input_tensor.memory_config().buffer_type != ttnn.BufferType.L1:
+        return None
+    pg = page_grid(input_tensor)
+    P = math.prod(pg)
+    A_d = pg[dg]
+    inner = math.prod(pg[dg + 1 :])
+    assert sum(page_lens) == A_d, f"piece page lengths {page_lens} do not cover {A_d}"
+    apsz = input_tensor.buffer_aligned_page_size()
+    page_bytes = input_tensor.buffer_page_size()
+    for p in pieces:
+        assert p.buffer_page_size() == page_bytes, "permute pieces must share x's page size"
+
+    owners = l1_page_owners(input_tensor)
+    assert len(owners) == P, f"L1 page table has {len(owners)} of {P} x pages"
+    per_core = {}
+    for p in range(P):
+        core, off = owners[p]
+        per_core.setdefault(core, []).append((p, off))
+
+    gid, acc_ct, num_groups = accessor_groups(pieces)
+    apszs = [p.buffer_aligned_page_size() for p in pieces]
+    table_ct, table_tail = piece_table(list(page_lens), gid, apszs, extra_head=1)
+    common_words = 1 + len(pieces) + len(table_tail)
+
+    assign = {"brisc": {}, "ncrisc": {}}
+    for core, pages in per_core.items():
+        h = (len(pages) + 1) // 2
+        assign["brisc"][core] = _owner_runs(pages[:h], apsz)
+        if pages[h:]:
+            assign["ncrisc"][core] = _owner_runs(pages[h:], apsz)
+    for cores in assign.values():
+        for runs in cores.values():
+            if 1 + 4 * len(runs) + common_words > OWNER_MAX_RT_WORDS:
+                return None
+
+    ct = [A_d, inner, page_bytes, num_groups, apsz, 0] + table_ct + acc_ct
+    kernels = []
+    for risc, config in (("brisc", ttnn.WriterConfigDescriptor()), ("ncrisc", ttnn.ReaderConfigDescriptor())):
+        cores = assign[risc]
+        if not cores:
+            continue
+        rt = ttnn.RuntimeArgs()
+        for (cx, cy), runs in cores.items():
+            rt[cx][cy] = [len(runs)] + [w for run in runs for w in run]
+        kd = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "g6_split_owner.cpp"),
+            core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in cores]),
+            compile_time_args=ct,
+            defines=kernel_defines(),
+            runtime_args=rt,
+            common_runtime_args=[0] * common_words,
+            config=config,
+        )
+        kernels.append((kd, "gather", table_tail))  # common RT layout: [x_addr] + addrs + tail
+    return CachedProgram(kernels, [], len(pieces))
 
 
 # ---------------------------------------------------------------------------
@@ -444,6 +553,7 @@ def build_program_gather(input_tensor, pieces, lens, d) -> CachedProgram:
             kernel_source=str(KERNEL_DIR / "g6_split_gather.cpp"),
             core_ranges=all_cores,
             compile_time_args=ct,
+            defines=kernel_defines(),
             runtime_args=rt[inst],
             common_runtime_args=[0] * (1 + len(pieces) + len(table_tail)),
             config=config,
