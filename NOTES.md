@@ -464,3 +464,30 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
 - Exact next step: when the probe exits 0 with the Flash line, run
   `bash /home/smarton/fasth3/tt-metal/tt-project/t1488/land1488.sh` and copy the hand-off file it names. After the
   10 s landing the 15 s stage exits 3 until `vb15.go` exists: read the spec's updates for the coordinator's word first.
+
+## Run 5665 (10:16 EST 12-08 on): the Flash port is on ltx-rt, land heads on the tip, one blx04 job per land head
+
+- Coordinator update 10:16 EST: the two floor cells are the next landings owed (o600). Flash port on origin/ltx-rt
+  since 07:12 PST, tip 74111facfc6f (task 1487's colour trim e1004b93bcb6 below it). Review task 1515 passed the six
+  commits 297e7379abb5..c6ef2107d531 (review only); its lean cuts go to another task, not folded in.
+- Land heads (my commits picked onto the tip, range-diff equal to the reviewed ones):
+  - 10 s: **2cb1d70adf6513be7f7c47df874d0a66f63bef3c** = branch `...--land`, the land worktree's HEAD (5 commits, 217
+    added lines). `ttp checks --target origin/ltx-rt` PASSED on it (run 5665, 4 checks, on yyz2-d26u02).
+  - 15 s: **cd235c0fd4782d67149f15d01658c2e778b31334** = branch `...--land15` (the 10 s head + rung 113664 commit).
+    Its checks are started by land1488.sh after the 10 s cell landed.
+- Product code under the land heads differs from the first tested heads (bd5a77207f8c, 59c3debd2a7d): chroma_ramp.py,
+  pipeline_minimax_h3.py, policy.py of task 1487. So the spec's "one 600 s preemptable blx04 job on that head, never
+  1200" runs per land head: `tt-project/t1488/chain1488e.sh <H10> <H15>` (detached as chain1488e from run 5665;
+  log/results/state in tt-project/t1488/chain1488e.*; result /home/smarton/fasth3/data/t1488/RESULTLAND.txt).
+  Arms on10t (label flashon10t) then on15t (flashon15t), 1 warm + 3 timed each, served keys.
+- Model-free gate after each arm (in the chain): `post1488.py land <label> <ref>` byte-compares with flashon1 /
+  flashon15; writes `/home/smarton/fasth3/data/t1488/land/tested-<st>.sha` + `row-<st>.txt` (carried over) or
+  `tested-<st>.diff` (a standard-tier run judges). Probe: `bash tt-project/t1488/probe1488e.sh <10s|15s>`.
+- land1488.sh and after1488.sh now take TEST from `tested-<st>.sha`; land1488.sh hands off a light wait
+  (`handoff-<st>-device.json`) while the verdict is owed; the sulphur texts carry `<LANDROW>` (the land-head row).
+- **Exact next step**: once `probe1488e.sh 10s` passes, run `bash tt-project/t1488/land1488.sh` and follow its codes
+  (0: copy the hand-off file it names to $TTP_RUN_DIR/result.json; the push wait's on_pass_cmd is after1488.sh, which
+  posts the landed note, the note to sulphur and the o569 progress; then land1488.sh again for the 15 s cell).
+  A push whose log says 'running it here' and waits over 3 min at blx04's host load: `ttp push --stop <marker>`, wait
+  for `timeout 14 ssh -o BatchMode=yes -o ConnectTimeout=8 yyz2-d26u02 true`, start again. Never touch
+  checks.load_guard. A failed check on the other host: no code change, note the test ids, `ttp notify` at normal.
