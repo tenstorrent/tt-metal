@@ -488,9 +488,12 @@ CHROMA_RAMP_TRIM_ENV = "MINIMAX_H3_CHROMA_RAMP_TRIM"
 #: The start-picture jobs whose decoded clip `chroma_ramp.ChromaRampTrim` holds at its frame 0's or picture's colour
 #: unless the env says 0: per transformer file (header digest), each `(seconds, width, height, low-res forwards,
 #: low-res width, low-res height, refine forwards)`, a two-pass job through the learned upscaler. ErosMax's clip
-#: there gains colour over frames 1-8 and keeps it. No other length, size or recipe is measured.
+#: there gains colour over frames 1-8 and keeps it. No other combination of length, size and recipe is measured.
 CHROMA_RAMP_TRIM: Mapping[str, tuple[tuple[int, int, int, int, int, int, int], ...]] = {
-    EROS_MAX_V1_TURBO: ((10, 1344, 768, 8, 896, 512, 3),),
+    EROS_MAX_V1_TURBO: (
+        (10, 1344, 768, 8, 896, 512, 3),
+        (5, 1344, 768, 8, 896, 512, 3),
+    ),
 }
 #: The chroma gains at frame 8, lowest and the bound above, that `CHROMA_RAMP_TRIM` jobs are trimmed at. A clip that
 #: asks for less colour changes colour by itself over those frames (a cut, a light going on), and one from 0.990 up
