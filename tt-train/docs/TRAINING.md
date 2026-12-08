@@ -299,10 +299,19 @@ python -m ttml.training.bringup <hf_dir> --plugin my_bringup.ttml_plugin --model
 With no device: the plug-ins load; `check_hf` takes the checkpoint; the layout reads every tensor of the checkpoint (one
 nothing reads would be dropped from every export); the tensor-parallel split of each preset that uses one; each preset
 covering the model applies to a job, and its `hf_config` is the checkpoint's (without `--model-name`, the presets are
-the ones whose `hf_config` the checkpoint has). With `--device`: the model builds with every parameter loaded, its
-logits match `transformers'` (when `transformers` has the architecture), its HF export gives back the checkpoint bit for
-bit, and a PEFT adapter round-trips. `tests/e2e/test_training_presets.py` then runs each preset at its limits on its
-hardware.
+the ones whose `hf_config` the checkpoint has). With `--device`, on one chip:
+
+- the model builds with every parameter loaded;
+- its logits match `transformers'` (when `transformers` has the architecture);
+- its HF export gives back the checkpoint bit for bit (a checkpoint shipped in float32 or float16 comes back rounded to
+  the bfloat16 the model holds);
+- a PEFT adapter exported from it loads back into it;
+- with that adapter, its logits match `peft`'s on the `transformers` model (when `peft` is installed): an adapter PEFT
+  reads as another projection, or at another scale, round-trips but fails here.
+
+`--logits-tolerance` (0.03) bounds both logits checks. The `transformers` model is held in float32 in host memory: 4
+bytes a parameter. A bring-up's own CI then runs each of its presets at its limits on its hardware, as
+`tests/e2e/test_training_presets.py` does for the built-in ones.
 
 How its trained models get served: a full fine-tune's `tt` checkpoints export to HuggingFace directories on the host
 (`python -m ttml.training.export`, see [Checkpoints](#checkpoints)); a LoRA run's `peft` adapters merge into the base
