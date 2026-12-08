@@ -191,3 +191,40 @@ The ssh route to the Beanfield hosts is down (the user's Mac sleeps, back about 
   - At the end of each arm: `bash tt-project/t1495/bean/clean1495.sh <ARM>`, end note to Quad, close the machine
     change record, `ttp obligation receipt o569`.
 - Wait probe of a hand-off: `bash tt-project/t1495/bean/wake1495.sh` (exit 0 on a marker not listed in `<data>/handled`, or a chain gone without its exit code; 1 while none).
+
+## Run 5620 (12-08, 05:50-06:20 PST): first take lost, new rules in the chain
+
+What happened
+- 05:37 PST arm W's job bean1495w started on yyz2-d30u08; its set-up ended 05:43:54 PST. Quad asked the box back
+  (its repair check #15302 ran there); job stopped 05:48 PST with rc 75, 0 forwards saved, nothing to fetch.
+  Quad's note 6569967569b1609e: our folder /mnt/raid/smarton/fasth3-t1495 can stay. Machine change #8178 stays open.
+- Coordinator's orders of 05:50 and 06:07 PST 12-08, now in go1495.sh (commits be722edc5072, 54eb3851b8d3):
+  a box is taken only after Quad's row reads free with others_device_ok yes on two reads 3 minutes apart
+  (from two different writes of the row); the guard reads the row every 2 minutes and stops the render at once
+  (STOP-NOW, TERM to the driver, rc 76, the forward under way is lost) when the row is no longer free; a near
+  `until` or others_device_ok not yes is a soft leave (the forward under way is saved first, rc 75).
+  tt-buddy gets a note before each start beside Quad's. Per-box hold file `$DA/hold-<box>` (text = reason).
+- /home/smarton/fasth3/data/t1495/hold-yyz2-d35u08 exists: no CPU render there while task 1486's timing jobs run.
+  Remove it only once task 1486 has ended (`ttp task FastH3 show 1486`).
+- Task 1446 read at 06:09 PST: all cells done, no folder and no process of it on yyz2-d30u08. So yyz2-d30u08 is
+  task 1495's once Quad's row reads free twice. yyz2-d26u02 (task 1469's render until about 11:30 PST, a shared
+  host with a broker) is in NEVER: using it needs the coordinator's word and task 1469's pause logic.
+- loop1495.sh W|N: runs go1495.sh with RESUME=1 and launches it again after each exit 2 (left, state saved).
+  Ends with go1495.sh's rc otherwise; exit 8 = 4 leaves in a row with no new saved forward (stalled) or 40 launches.
+- Arm N is not launched: `N/chain` is in $DA/handled so the wake probe skips it. N starts only while W renders or
+  after W's clip (w_ahead in go1495.sh) and needs a second box; none is open now (d35u08 held, d35u02 lent away).
+  To launch N later: remove the `N/chain` line from $DA/handled, then the same detach line with N.
+
+Launch line (arm W)
+  tt-project/harness/bin/ttp detach --resumable --step none --idle-ok "waits on a Beanfield box and on its render" \
+    --results '/home/smarton/fasth3/data/t1495/W/state/p*-fwd-*.npy' go1495we -- \
+    env FIND_S=43200 bash /home/smarton/fasth3/tt-metal/tt-project/t1495/bean/loop1495.sh W
+
+Wait probe: bash tt-project/t1495/bean/wake1495.sh (exit 1 while it waits). Next step by marker under
+/home/smarton/fasth3/data/t1495/W: P1-FRAMES -> look at frames 0-24, send `ROWS head-dip authors-cpu interim`, add
+`W/P1-FRAMES` to handled; CLIP -> measures, 8x difference video, Addendum 18 outcome, clean1495.sh W; EXIT -> read
+the tail of W/go.log (8 = stalled: say so to the coordinator; 7 = no box in FIND_S: launch again); FAILED -> its text.
+
+Open risk, told to the coordinator: with an at-once stop whenever Quad's row turns busy, a forward (about 75 min
+in pass 1, 4-5 h in pass 2) only finishes in a gap of that length between Quad's runs on the box. Ways out: a save
+inside a forward (driver change), or yyz2-d26u02 after task 1469's render with its pause logic.
