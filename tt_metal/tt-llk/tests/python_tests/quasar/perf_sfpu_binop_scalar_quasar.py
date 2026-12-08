@@ -10,6 +10,7 @@ from helpers.param_config import parametrize
 from quasar.test_sfpu_binop_scalar_quasar import (
     _FLOAT_OPS,
     _FLOAT_ROUTES,
+    _INPUT_DIMENSIONS,
     _INT32_OPS,
     _INT32_SCALARS,
     _INT32_VARIANTS,
@@ -17,9 +18,10 @@ from quasar.test_sfpu_binop_scalar_quasar import (
     _run_sfpu_binop_scalar_quasar,
 )
 
-# Four tiles: both Dest widths hold them in one section, so the loop times the scalar binop
-# rather than a Dest bank change.
-PERF_INPUT_DIMENSIONS = (64, 64)
+# The four-tile block of the functional sweep: what Half sync holds with a 32-bit Dest, and half a
+# section with a 16-bit Dest. Every pass still ends with a Dest-bank handoff, as in the Quasar
+# unary SFPU perf.
+PERF_INPUT_DIMENSIONS = _INPUT_DIMENSIONS[-1]
 
 
 @pytest.mark.perf
@@ -27,6 +29,7 @@ PERF_INPUT_DIMENSIONS = (64, 64)
 @parametrize(
     format_variant=_FLOAT_ROUTES,
     mathop=_FLOAT_OPS,
+    input_dimensions=[PERF_INPUT_DIMENSIONS],
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
@@ -35,6 +38,7 @@ def test_perf_sfpu_binop_scalar_quasar(
     perf_report,
     format_variant,
     mathop,
+    input_dimensions,
     run_types,
     loop_factor,
     is_perf,
@@ -44,7 +48,7 @@ def test_perf_sfpu_binop_scalar_quasar(
         format_variant,
         mathop,
         _SCALAR,
-        input_dimensions=PERF_INPUT_DIMENSIONS,
+        input_dimensions=input_dimensions,
         is_perf=is_perf,
         perf_report=perf_report,
         run_types=run_types,
@@ -58,6 +62,7 @@ def test_perf_sfpu_binop_scalar_quasar(
     format_variant=_INT32_VARIANTS,
     mathop=_INT32_OPS,
     scalar=_INT32_SCALARS[:1],
+    input_dimensions=[PERF_INPUT_DIMENSIONS],
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
@@ -67,6 +72,7 @@ def test_perf_sfpu_binop_scalar_int32_quasar(
     format_variant,
     mathop,
     scalar,
+    input_dimensions,
     run_types,
     loop_factor,
     is_perf,
@@ -76,7 +82,7 @@ def test_perf_sfpu_binop_scalar_int32_quasar(
         format_variant,
         mathop,
         scalar,
-        input_dimensions=PERF_INPUT_DIMENSIONS,
+        input_dimensions=input_dimensions,
         is_perf=is_perf,
         perf_report=perf_report,
         run_types=run_types,
