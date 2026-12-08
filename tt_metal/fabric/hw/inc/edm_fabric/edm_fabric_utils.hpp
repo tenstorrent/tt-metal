@@ -34,11 +34,21 @@ FORCE_INLINE constexpr uint8_t get_fabric_worker_noc() {
 
 enum EDM_IO_BLOCKING_MODE { FLUSH_BLOCKING, BLOCKING, NON_BLOCKING };
 
-// Fabric sender APIs take local L1 source addresses as uintptr_t so callers can pass pointer-derived addresses
-// without a forced downcast (pointers are 64 bits wide on RV64 targets such as Quasar). The NoC APIs, and the NoC
-// command-buffer source-address fields they program, are 32 bits wide; every local L1 address fits in 32 bits on all
-// supported architectures, so this narrowing is lossless. This is the single narrowing point for those addresses
-// (a no-op on RV32, where uintptr_t is 32 bits).
+// Explicit, debug-asserted narrowing of a local L1 source address to the 32-bit operand of the legacy NoC calls that
+// the fabric adapters still issue directly: the trid writes in send_chunk_from_address_with_trid
+// (noc_async_write_one_packet_with_trid[_with_state]) and the stateful sends in the worker adapter
+// (ncrisc_noc_write_with_state). Those paths issue on a caller-chosen command buffer, with a transaction ID on a
+// stateful write and a per-write length on a single packet; the Noc API (api/dataflow/noc.h) can express none of
+// these, so they cannot go through it. The NoC APIs take local L1 addresses as uint32_t today, including on Quasar
+// (dataflow_api.h noc_async_write* / noc_async_write_one_packet_with_trid*, and Quasar noc_nonblocking_api_v1/v2/v3
+// ncrisc_noc_write_with_state, which feed a 64-bit cmdbuf register), so on RV64 this is an explicit 64->32 narrowing,
+// asserted in debug (watcher) builds; on RV32 (Wormhole/Blackhole) it is a no-op.
+// Upstream (#68820), plain writes (send_chunk_from_address) go through the Noc API instead, with a
+// PrecomposedUnicastEndpoint destination. This base's api/dataflow/endpoints.h has no PrecomposedUnicastEndpoint, and
+// the precomposed 64-bit destination cannot be split exactly into UnicastEndpoint {noc_x, noc_y, addr} (get_noc_addr
+// applies per-NoC coordinate translation), so send_chunk_from_address keeps the legacy call and this helper here until
+// the base picks up PrecomposedUnicastEndpoint.
+// TODO: once the NoC APIs take uintptr_t local addresses, remove this helper and pass uintptr_t straight through.
 // TODO: map Quasar uncached-alias L1 addresses to their l1_cached_view NoC operand here (follow-up).
 FORCE_INLINE uint32_t to_noc_local_l1_addr(uintptr_t local_l1_address) {
     if constexpr (sizeof(uintptr_t) > sizeof(uint32_t)) {

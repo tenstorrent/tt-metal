@@ -14,8 +14,11 @@
 
 #include <cstdint>
 
+#include "api/core_local_mem.h"
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/endpoints.h"
 #include "api/dataflow/fabric_dataflow_buffer.h"
+#include "api/dataflow/noc.h"
 #include "api/debug/assert.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_utils.hpp"
 #include "tt_metal/fabric/hw/inc/yukon/router_types.hpp"
@@ -54,10 +57,15 @@ public:
         uintptr_t header_source_l1_addr, uint8_t noc = get_fabric_worker_noc()) {
         ASSERT(sizeof(HeaderT) <= buffer_size_bytes);
         const uint32_t slot = slot_base_ + (sent_ % num_slots_) * buffer_size_bytes;
-        noc_async_write(
-            to_noc_local_l1_addr(header_source_l1_addr), get_noc_addr(router_noc_x_, router_noc_y_, slot, noc), sizeof(HeaderT), noc);
+        Noc noc_api(noc);
+        noc_api.async_write(
+            CoreLocalMem<uint8_t, uintptr_t>(header_source_l1_addr),
+            UnicastEndpoint{},
+            sizeof(HeaderT),
+            {},
+            {.noc_x = router_noc_x_, .noc_y = router_noc_y_, .addr = slot});
         // The router may read the slot as soon as the counter moves, so the header must have landed first.
-        noc_async_write_barrier(noc);
+        noc_api.async_write_barrier();
         noc_semaphore_inc(get_noc_addr(router_noc_x_, router_noc_y_, publish_counter_, noc), 1, noc);
         sent_++;
     }
