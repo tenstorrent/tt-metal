@@ -449,12 +449,16 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
                 )
             logger.info(f"{label} traced pass into slot {slot} done ({time.perf_counter() - t0:.1f}s)")
         ttnn.synchronize_device(mesh_device)
-        # The first traced call compiles one program: prefill_chunk's device copy of the chunk offset's pre-built SSMax
-        # terms into the captured buffer (tt_prefill_runtime.py, `ttnn.copy(src, self._trace_metadata.llama4_scale)`),
-        # which no warm pass runs. Every replay after it compiles nothing.
+        # The first traced call compiles its staging copies, which no warm pass runs: prefill_chunk's device copy of the
+        # chunk offset's pre-built SSMax terms into the captured buffer (`ttnn.copy(src,
+        # self._trace_metadata.llama4_scale)`) and _stage_tails' copies of the received tails into their persistent
+        # seeds (at most one program each; L37-39 measured 2 for its 3 copies). Every replay after it compiles nothing.
+        staging_copies = 1 + len(runtime.inbound_tails)
         new_programs = mesh_device.num_program_cache_entries() - programs_after_capture
         logger.info(f"{label} programs compiled by the first traced call {first_call_programs}, by all {new_programs}")
-        assert first_call_programs <= 1, f"{label} {first_call_programs} program(s) compiled by the first traced call"
+        assert (
+            first_call_programs <= staging_copies
+        ), f"{label} {first_call_programs} program(s) compiled by the first traced call, over its {staging_copies} staging copies"
         assert (
             new_programs == first_call_programs
         ), f"{label} {new_programs - first_call_programs} program(s) compiled by later replays"
