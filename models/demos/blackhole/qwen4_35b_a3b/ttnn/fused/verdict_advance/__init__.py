@@ -205,3 +205,252 @@ class AdvanceP1:
         if self._program is None:
             self._program = self._build_program()
         return fp.run_program(self._tensors, self._program)
+
+
+# ---- P2 (S2) ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+P2_NAMES = (
+    "cos",
+    "sin",
+    "cosb32",
+    "sinb32",
+    "it_pos",
+    "keep_bits",
+    "fill",
+    "mt_row",
+)  # the 8 step-input tables the V2 round's chain reads every round (``host_feed.used_inputs``)
+P2_MASKS = 7  # PLE write mask 0 + the 6 tap masks (c, j): mask 1 + 3 c + j, offset c + 3 j
+P2_CFG_WORDS = LANES
+P2_WORK_BYTES = SLOTS * MASK_TILE_BYTES
+P2_SCRATCH_BYTES = 512 + P2_WORK_BYTES  # tables.cpp: o_work + work_bytes
+P2_MAX_CORES = 16
+P2_JOBS_FIXED = 10  # 7 masks, cos / sin, cosb32 / sinb32, it_pos + mt_row; then 2 jobs (keep, fill) per selection row
+
+
+def p2_l1_bytes() -> int:
+    """Static CB bytes of a P2 core (one scratch CB)."""
+    return P2_SCRATCH_BYTES + P1_ALIGN_SLACK
+
+
+def mask_offsets() -> list[int]:
+    """Slot offset of the 7 P2 masks: mask 0 (write0) = 0, mask 1 + 3 c + j (tap (c, j)) = c + DIL j."""
+    return [0] + [c + DIL * j for c in range(2) for j in range(3)]
+
+
+def p2_job_count(sel_rows: int) -> int:
+    return P2_JOBS_FIXED + 2 * sel_rows
+
+
+def upload_rope(mesh, table: torch.Tensor):
+    """A rope table [rows, 64] bf16 as a persistent replicated DRAM row-major tensor (one 128 B page per position)."""
+    t = torch.as_tensor(table).to(torch.bfloat16).reshape(-1, 64).contiguous()
+    return ttnn.from_torch(
+        t,
+        dtype=BF16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+
+def upload_cfg(mesh, pairs, pd=None):
+    """The per-device P2 config row (uint32 RM [1,1,1,32]; word 0 = the QSA pair of the device): ``pd`` (``mesh_slices.PerDevice``) uploads different bytes per device, None = one device / the same row."""
+    rows = []
+    for p in pairs:
+        r = torch.zeros(1, 1, 1, P2_CFG_WORDS, dtype=torch.int32)
+        r[..., 0] = int(p)
+        rows.append(r)
+    if pd is not None:
+        return pd.upload(rows, UINT32, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG)
+    if len({int(p) for p in pairs}) != 1:
+        raise ValueError("verdict_advance: different pairs per device need a PerDevice uploader")
+    return ttnn.from_torch(
+        rows[0],
+        dtype=UINT32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+
+class TablesP2:
+    """The P2 program: from ``pos_dev`` the 7 PLE masks (``masks`` = [write0, tap(0,0), tap(0,1), tap(0,2), tap(1,0), tap(1,1), tap(1,2)]) and the 8 QSA step-input tables ``inp`` (name -> persistent mesh tensor) of the NEXT
+    round, in place, on every device of the mesh (the pair of a device is word 0 of ``cfg``).  ``rope`` = (cos, sin) device tables [rows, 64] bf16 RM (``upload_rope``).  ``ks`` = the chain's ``KSplit`` (K-split tables) or None (K = 1).
+
+    Geometry (``geometry``): B users, ``h`` users per pair, ``rpu`` rows per user, ``pool_lanes`` lanes of the chain's pool, ``ratio`` / ``topk`` / ``ctx`` of the selection chain (``qsa_stock.QsaShape``).
+    ``mutant`` (tests only): ``-DVA_MUTANT=n`` of ``kernels/tables.cpp``; 0 = the shipped kernel.
+    """
+
+    def __init__(
+        self,
+        mesh,
+        *,
+        B,
+        h,
+        rpu,
+        pool_lanes,
+        ratio,
+        topk,
+        ctx,
+        pos_dev,
+        cfg,
+        masks,
+        inp,
+        rope,
+        ks=None,
+        cores=None,
+        mutant: int = 0,
+    ):
+        if not 2 <= B <= 16 or B != 2 * h:
+            raise ValueError(
+                f"verdict_advance P2 serves an even B in 2..16 with h = B / 2 users per pair, got B = {B}, h = {h}"
+            )
+        if rpu not in (1, 2):
+            raise ValueError(f"verdict_advance P2: rows per user 1 | 2, got {rpu}")
+        if set(inp) < set(P2_NAMES):
+            raise ValueError(f"verdict_advance P2 needs the step inputs {P2_NAMES}, the chain has {sorted(inp)}")
+        if len(masks) != P2_MASKS:
+            raise ValueError(f"verdict_advance P2 needs {P2_MASKS} PLE masks, got {len(masks)}")
+        self.mesh, self.B, self.h, self.rpu, self.mutant = mesh, B, h, rpu, int(mutant)
+        self.nlive, self.pool_lanes, self.ratio, self.topk, self.ctx = (
+            h * rpu,
+            int(pool_lanes),
+            int(ratio),
+            int(topk),
+            int(ctx),
+        )
+        self.max_pos = self.ctx - 2  # the host's lane-position bound (``LaneTables``)
+        self.ks = ks
+        kb = inp["keep_bits"]
+        self.sel_cols = int(kb.shape[-1])
+        body = self.ratio * self.topk
+        if ks is None:
+            self.sel_rows, self.k, self.bc = self.nlive, 1, body
+            want = (1, 1, 32, body + 64)
+        else:
+            if ks.lanes != self.nlive:
+                raise ValueError(f"verdict_advance P2: the K-split chain has {ks.lanes} lanes, the pair {self.nlive}")
+            self.sel_rows, self.k, self.bc = ks.rows, ks.k, ks.body_cols
+            want = (1, 1, ks.rows, ks.cols)
+        if tuple(kb.shape) != want or tuple(inp["fill"].shape) != want:
+            raise ValueError(
+                f"verdict_advance P2: keep_bits / fill must be {want}, got {tuple(kb.shape)} / {tuple(inp['fill'].shape)}"
+            )
+        self.pos_dev, self.cfg, self.masks, self.inp, self.rope = pos_dev, cfg, list(masks), inp, rope
+        self.n_jobs = p2_job_count(self.sel_rows)
+        self.cores = min(self.n_jobs, P2_MAX_CORES if cores is None else cores)
+        # the layout groups the kernel addresses with one accessor each (page size and bank layout are compile-time args)
+        row_t = [pos_dev, cfg, inp["it_pos"], inp["mt_row"]]
+        rope_t = [rope[0], rope[1]]
+        tile2_t = [inp["cos"], inp["sin"], inp["cosb32"], inp["sinb32"]]
+        sel_t = [inp["keep_bits"], inp["fill"]]
+        for name, group, dtype, layout, shape in (
+            ("row", row_t, UINT32, ttnn.ROW_MAJOR_LAYOUT, (1, 1, 1, LANES)),
+            ("rope", rope_t, BF16, ttnn.ROW_MAJOR_LAYOUT, None),
+            ("tile2", tile2_t, BF16, ttnn.TILE_LAYOUT, (1, 1, LANES, 64)),
+            ("mask", self.masks, BF16, ttnn.TILE_LAYOUT, None),
+            ("sel", sel_t, UINT32, ttnn.ROW_MAJOR_LAYOUT, want),
+        ):
+            for t in group:
+                if t.dtype != dtype or t.layout != layout or (shape is not None and tuple(t.shape) != shape):
+                    raise ValueError(
+                        f"verdict_advance P2: a {name} tensor must be {dtype} {layout} {shape}, got {t.dtype} {t.layout} {tuple(t.shape)}"
+                    )
+            if name == "mask" and any(
+                tuple(t.shape) not in {(SLOTS, 1, LANES, 1), (SLOTS, 1, LANES, LANES)} for t in group
+            ):
+                raise ValueError(
+                    f"verdict_advance P2: the masks must be [{SLOTS},1,{LANES},1] (or the padded twin [{SLOTS},1,{LANES},{LANES}]), got {[tuple(t.shape) for t in group]}"
+                )
+            if len({tuple(fp.accessor_args(t)) for t in group}) != 1:
+                raise ValueError(f"verdict_advance P2: the {name} tensors do not share one accessor layout")
+        if int(rope[0].shape[-1]) != 64 or tuple(rope[0].shape) != tuple(rope[1].shape):
+            raise ValueError("verdict_advance P2: rope tables must be [rows, 64] bf16, both alike")
+        self._tensors = [
+            pos_dev,
+            cfg,
+            rope[0],
+            rope[1],
+            *self.masks,
+            inp["cos"],
+            inp["sin"],
+            inp["cosb32"],
+            inp["sinb32"],
+            inp["it_pos"],
+            inp["mt_row"],
+            inp["keep_bits"],
+            inp["fill"],
+        ]
+        keys = [(str(t.memory_config().buffer_type), t.buffer_address()) for t in self._tensors]
+        if len(set(keys)) != len(keys):
+            raise ValueError("verdict_advance P2: two of the P2 tensors are the same buffer")
+        self._program = None
+
+    def _build_program(self):
+        work = fp.split_work(self.n_jobs, self.mesh, cores=self.cores)
+        cores = fp.core_set(work)
+        cta = [
+            self.B,
+            self.h,
+            self.rpu,
+            self.nlive,
+            self.pool_lanes,
+            self.ratio,
+            self.topk,
+            self.ctx,
+            self.max_pos,
+            int(self.ks is not None),
+            self.sel_rows,
+            self.sel_cols,
+            self.k,
+            self.bc,
+            len(work),
+            self.n_jobs,
+        ]
+        for t in (self.pos_dev, self.rope[0], self.inp["cos"], self.masks[0], self.inp["keep_bits"]):
+            cta.extend(fp.accessor_args(t))
+        addrs = [t.buffer_address() for t in self._tensors]
+        rta = [(w.core, [i, *addrs]) for i, w in enumerate(work)]
+        source = fp.kernel_source(NAME, "tables.cpp")
+        kernel = fp.reader_kernel(source, cores, cta, rta, defines=[("VA_MUTANT", str(self.mutant))])
+        cbs = [fp.cb_descriptor(0, UINT32, p2_l1_bytes(), 1, cores)]
+        return fp.program_descriptor([kernel], cbs)
+
+    def run(self):
+        """Launch P2 (traceable: only buffer addresses are baked, all persistent)."""
+        if self._program is None:
+            self._program = self._build_program()
+        return fp.run_program(self._tensors, self._program)
+
+    def check(self, model, npos) -> list:
+        """CHECK mode (``QWEN4_VERDICT_ADVANCE_CHECK=1``): every device's copy of the 7 masks and the 8 tables == the bytes the HOST path would feed for the positions ``npos`` of the next round (the very builders of
+        ``MtpV2Model._feed_positions`` / ``PleLaneRing.set_taps`` / ``set_write0``).  Returns the list of mismatches ("name dev d").  Slow: readbacks of every tensor of every device.
+        """
+        bad = []
+        npos = np.asarray(npos, dtype=np.int64)
+        ring = model.ple_lane
+        for m, off in enumerate(mask_offsets()):
+            want = ring._onehot([int(p) + off for p in npos]).bfloat16()
+            for dev, a in enumerate(model.parts.read_all(self.masks[m])):
+                if not torch.equal(
+                    a.reshape(want.shape).contiguous().view(torch.int16), want.contiguous().view(torch.int16)
+                ):
+                    bad.append(f"PLE mask {m} dev {dev}")
+        owner = model._va_owner
+        hosts = owner.lane_pos_hosts(model._lane_pos_list(npos), model.v2.pd, model.pairs)
+        if hosts is None:
+            return bad + ["no host tables to compare (the first feed has not run)"]
+        for name in P2_NAMES:
+            for dev, (h, a) in enumerate(zip(hosts, model.parts.read_all(self.inp[name]))):
+                t, dt, lay = owner.mix.chain.ksplit_host(h)[name]
+                want = ttnn.to_torch(ttnn.from_torch(t, dtype=dt, layout=lay))
+                a = a.reshape(want.shape)
+                ok = (
+                    torch.equal(a.contiguous().view(torch.int16), want.contiguous().view(torch.int16))
+                    if want.dtype == torch.bfloat16
+                    else torch.equal(a.to(torch.int64) & 0xFFFFFFFF, want.to(torch.int64) & 0xFFFFFFFF)
+                )
+                if not ok:
+                    bad.append(f"QSA table {name} dev {dev}")
+        return bad

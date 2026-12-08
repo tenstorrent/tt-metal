@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 
+import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import verdict_advance as va
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.gdn_commit import GdnCommit
@@ -640,3 +641,185 @@ def test_read_verdict_rows_reads_pos_dev_only_in_a_va_round():
     m._va_pos_expect = None
     MtpV2Model._read_verdict_rows(m)
     assert seen == [True, False]
+
+
+# ---- S2 (P2): setup refusals, program arguments, prefetch, CHECK ----------------------------------------------------------------------------------------------------------------------------------------------------
+def test_p2_constants_follow_the_host_builders():
+    ring = PleLaneRing.__new__(PleLaneRing)
+    ring.slot_offset = 0
+    pos = np.array([3, 17, 100, 8])
+    host = [ring.write0_host(pos)] + [t for row in ring.tap_hosts(pos) for t in row]  # write0, then taps (c, j) c-major
+    for m, off in enumerate(va.mask_offsets()):
+        assert torch.equal(host[m], ring._onehot(pos + off)), m
+    assert va.mask_offsets() == [0, 0, 3, 6, 1, 4, 7]
+    assert va.p2_job_count(32) == 74 and va.p2_job_count(16) == 42
+    assert va.p2_l1_bytes() == 512 + 9 * 2048 + 64 < 100 * 1024  # one scratch CB, far below the D-177 canary margins
+
+
+def _chain(**kw):
+    base = dict(
+        fused=True, idx_tail=True, idx_fast=True, kv_mode="row", seg_mask=True, mask_out=False, ks=None,
+        s=SimpleNamespace(users=4, ratio=4, topk=512, ctx=8320, sel_width=2112), inp={},
+    )  # fmt: skip
+    return SimpleNamespace(**{**base, **kw})
+
+
+def _p2_model(B=8, **kw):
+    inp = {}
+    chain = _chain(inp=inp)
+    layer = SimpleNamespace(
+        kind="qsa",
+        owns_inputs=True,
+        mix=SimpleNamespace(chain=chain, rpu=2, live=B // 2, perm_in=object()),
+        cos=torch.zeros(10, 64),
+        sin=torch.zeros(10, 64),
+    )
+    alias = SimpleNamespace(
+        kind="qsa",
+        owns_inputs=False,
+        mix=SimpleNamespace(chain=SimpleNamespace(inp=inp), rpu=2, live=B // 2, perm_in=object()),
+    )
+    gdn = SimpleNamespace(kind="gdn")
+    ple = PleLaneRing.__new__(PleLaneRing)
+    ple.slot_offset = 0
+    m = Bare(B, 2, layers=[gdn, layer, alias], draft=SimpleNamespace(prune=None, layer=alias), ple_lane=ple)
+    m.h = B // 2
+    for k, v in kw.items():
+        setattr(m, k, v)
+    return m, layer, chain
+
+
+def test_p2_setup_ok_allocates_the_persistent_inputs(monkeypatch):
+    got = []
+    monkeypatch.setattr(va, "upload_rope", lambda mesh, t: got.append(("rope", t.shape)) or "rope")
+    monkeypatch.setattr(va, "upload_cfg", lambda mesh, pairs, pd: got.append(("cfg", tuple(pairs))) or "cfg")
+    m, layer, _ = _p2_model(8, mesh=None, pairs=[0, 0, 1, 1])
+    m.v2 = SimpleNamespace(mutate_ring=False, pd="pd")
+    assert m._va_p2_setup() == [] and m._va_owner is layer and m.va_rope == ("rope", "rope") and m.va_cfg == "cfg"
+    assert ("cfg", (0, 0, 1, 1)) in got
+
+
+@pytest.mark.parametrize(
+    "what,tweak",
+    [
+        ("slot_offset", lambda m, l, c: setattr(m.ple_lane, "slot_offset", 1)),
+        ("PleLaneRing", lambda m, l, c: setattr(m, "ple_lane", SimpleNamespace(slot_offset=0))),
+        ("even B", lambda m, l, c: setattr(m, "h", 3)),
+        ("ONE shared", lambda m, l, c: setattr(m.layers[2], "owns_inputs", True)),
+        ("ONE shared", lambda m, l, c: setattr(m.layers[2].mix.chain, "inp", {})),
+        ("8 tables", lambda m, l, c: setattr(c, "seg_mask", False)),  # neg_mask joins the used inputs
+        ("8 tables", lambda m, l, c: setattr(c, "mask_out", True)),  # row_mask joins
+        ("8 tables", lambda m, l, c: setattr(c, "idx_fast", False)),  # not analysed: every table is fed
+        ("2 rows per user", lambda m, l, c: setattr(l.mix, "rpu", 1)),
+        ("2 rows per user", lambda m, l, c: setattr(l.mix, "perm_in", None)),
+        ("selection width", lambda m, l, c: setattr(c.s, "sel_width", 2080)),
+        ("dead pool lanes", lambda m, l, c: setattr(c, "ks", SimpleNamespace(lanes=16))),
+    ],
+)
+def test_p2_setup_refusals(what, tweak, monkeypatch):
+    monkeypatch.setattr(va, "upload_rope", lambda mesh, t: "rope")
+    monkeypatch.setattr(va, "upload_cfg", lambda mesh, pairs, pd: "cfg")
+    m, layer, chain = _p2_model(8, mesh=None, pairs=[0, 0, 1, 1])
+    m.v2 = SimpleNamespace(mutate_ring=False, pd="pd")
+    tweak(m, layer, chain)
+    assert any(what in w for w in m._va_p2_setup()), what
+
+
+def test_prepare_p2_builds_once_from_the_owner_chain(monkeypatch):
+    built = []
+
+    class Fake:
+        def __init__(self, mesh, **kw):
+            built.append(kw)
+            self.n_jobs, self.cores = 42, 16
+
+    monkeypatch.setattr(va, "TablesP2", Fake)
+    m, layer, chain = _p2_model(8, mesh="mesh")
+    chain.inp = {n: object() for n in va.P2_NAMES}
+    m._va_owner, m.va_rope, m.va_cfg = layer, ("c", "s"), "cfg"
+    m.va_p1 = SimpleNamespace(pos_dev="pos_dev")
+    m.ple_lane = SimpleNamespace(write_masks=["w0", "w1"], tap_masks=[["t00", "t01", "t02"], ["t10", "t11", "t12"]])
+    m._va_prepare_p2()
+    m._va_prepare_p2()  # idempotent
+    assert len(built) == 1
+    kw = built[0]
+    assert (kw["B"], kw["h"], kw["rpu"], kw["pool_lanes"], kw["ratio"], kw["topk"], kw["ctx"]) == (
+        8,
+        4,
+        2,
+        8,
+        4,
+        512,
+        8320,
+    )
+    assert (
+        kw["masks"] == ["w0", "t00", "t01", "t02", "t10", "t11", "t12"]
+        and kw["pos_dev"] == "pos_dev"
+        and kw["inp"] is chain.inp
+        and kw["ks"] is None
+    )
+    m.va_level = 1
+    m.va_p2 = None
+    m._va_prepare_p2()
+    assert len(built) == 1  # level 1 never builds P2
+
+
+def test_prefetch_skips_the_lane_and_tap_jobs_when_the_device_writes_them(monkeypatch):
+    jobs = []
+
+    class W:
+        def submit(self, fn, *a):
+            jobs.append(getattr(fn, "__name__", "lambda"))
+            return None
+
+    for level, seeded, want_lanes in ((2, True, False), (1, True, True), (2, False, True)):
+        jobs.clear()
+        monkeypatch.setenv("QWEN4_V2_FEED_THREAD", "c3")
+        m = Harness(level=level)
+        m._va_seeded = seeded
+        m._worker = W()
+        m._prefetch = None
+        m._feed_key = lambda *a: ()
+        m.parts = SimpleNamespace(ple_host=SimpleNamespace(contexts=np.zeros(8)))
+        m.prefetch_feeds(torch.zeros(4, dtype=torch.int64), torch.zeros(4, dtype=torch.int64), np.arange(4))
+        assert ("_prep_lanes" in jobs) is want_lanes and ("<lambda>" in jobs) is want_lanes, (level, seeded, jobs)
+
+
+class P2Check(CheckFake):
+    """CheckFake + the P2 tensors of every device (the masks and tables the checked rounds read back)."""
+
+    def __init__(self, B=4):
+        super().__init__(B)
+        self.h = B // 2
+        self.pairs = [0, 0, 1, 1]
+        self.v2 = SimpleNamespace(pd="pd", mutate_ring=False)
+        self.want = {}
+        self.owner = SimpleNamespace(mix=SimpleNamespace(chain=SimpleNamespace(ksplit_host=lambda h: h)))
+        self._va_owner = self.owner
+        self.owner.lane_pos_hosts = lambda lp, pd, pairs: [self.hosts[p] for p in pairs]
+        self._lane_pos_list = lambda pos: list(pos)
+        self.hosts = {}
+
+
+def test_p2_check_catches_a_corrupt_device(monkeypatch, expect_error):
+    # the masks: fake P2 with 7 mask tensors; the tables go through the host builders (stubbed to a fixed dict per pair)
+    m = P2Check(4)
+    masks = [object() for _ in range(7)]
+    p2 = va.TablesP2.__new__(va.TablesP2)
+    p2.masks, p2.inp = masks, {n: object() for n in va.P2_NAMES}
+    npos = np.array([5, 9, 40, 41])
+    for k, off in enumerate(va.mask_offsets()):
+        t = m.ple_lane._onehot([int(p) + off for p in npos]).bfloat16()
+        m.bufs[id(masks[k])] = t.reshape(1, *t.shape).expand(NDEV, *t.shape).clone()
+    table = {n: torch.arange(64, dtype=torch.int64).reshape(1, 1, 2, 32) + 10 * i for i, n in enumerate(va.P2_NAMES)}
+    for pair in (0, 1):
+        m.hosts[pair] = {n: (table[n].to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT) for n in va.P2_NAMES}
+    for n in va.P2_NAMES:
+        m.bufs[id(p2.inp[n])] = table[n].reshape(1, 1, 1, 2, 32).expand(NDEV, 1, 1, 2, 32).clone()
+    monkeypatch.setattr(ttnn, "to_torch", lambda t: t)
+    monkeypatch.setattr(ttnn, "from_torch", lambda t, dtype=None, layout=None: t)
+    assert p2.check(m, npos) == []
+    m.bufs[id(p2.inp["fill"])][2].reshape(-1)[5] += 1
+    m.bufs[id(masks[3])][1] = torch.roll(m.bufs[id(masks[3])][1], 1, dims=0)
+    bad = p2.check(m, npos)
+    assert "QSA table fill dev 2" in bad and "PLE mask 3 dev 1" in bad and len(bad) == 2, bad

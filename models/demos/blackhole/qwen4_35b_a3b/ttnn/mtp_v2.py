@@ -44,7 +44,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, page_cache, reset_fast
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import host_feed, moe_front_flag, page_cache, reset_fast
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import verdict_advance as va_mod
@@ -494,6 +494,11 @@ class MtpV2Model(Qwen4Model):
     va_level = 0  # QWEN4_VERDICT_ADVANCE actually in effect (0 = host path; refusals reset it)
     va_p1 = va_p2 = None  # ``verdict_advance.AdvanceP1`` / ``TablesP2`` (S2)
     va_refusal = ()  # why the flag was refused (empty = accepted or not requested)
+    _va_owner = (
+        va_rope
+    ) = (
+        va_cfg
+    ) = None  # level 2: the QSA layer that owns the shared step inputs, the rope tables and the per-device pair row of P2 (``_va_p2_setup``)
     _va_active = False  # ``generate_mtp`` runs the device-advanced loop (no draft_hook)
     _va_seeded = False  # the device holds the NEXT round's feeds (the last commit was a device-advancing one)
     _cm_va = None  # the device-advancing commit trace (P1 | GDN commit | PLE ring commit | P2)
@@ -734,13 +739,16 @@ class MtpV2Model(Qwen4Model):
         x, d, pos = torch.as_tensor(x).clone(), torch.as_tensor(d).clone(), np.asarray(pos, dtype=np.int64).copy()
         self._worker = self._worker or FeedWorker()
         w, pre = self._worker, FeedPrefetch(self._feed_key(x, d, pos))
-        if "c3" in lv:
+        dev_tables = (
+            self._va_active and self._va_seeded and self.va_level >= 2
+        )  # P2 of the commit just launched writes the lane tables and the PLE masks: nothing to prefetch for them
+        if "c3" in lv and not dev_tables:
             pre.lanes = w.submit(self._prep_lanes, pos)
         if "c2" in lv and self.uses_ple:
             host = self.parts.ple_host
             toks = torch.stack([x, d], dim=1).numpy().astype(np.int64)
             pre.ple = w.submit(self._ple_lookup, host, toks, host.contexts[: len(x)].copy())
-        if "c3" in lv and self.uses_ple:
+        if "c3" in lv and self.uses_ple and not dev_tables:
             pre.taps = w.submit(lambda p: (self.ple_lane.tap_hosts(p), self.ple_lane.write0_host(p)), pos)
         self._prefetch = pre
 
@@ -1034,6 +1042,8 @@ class MtpV2Model(Qwen4Model):
         if not self.va_level:
             return
         why = self.va_refusals()
+        if not why and self.va_level >= 2:
+            why = self._va_p2_setup()
         if why:
             self._va_refuse(why)
             return
@@ -1043,13 +1053,62 @@ class MtpV2Model(Qwen4Model):
         )  # fmt: skip
         phase("va_init", level=self.va_level, p1_l1_bytes=va_mod.l1_bytes())
 
+    def _va_p2_setup(self) -> list:
+        """Level 2: the structural conditions P2 needs on the built model (empty list = ok), then the persistent device inputs of P2 (rope tables, the per-device pair row), allocated HERE, before any trace capture."""
+        why = []
+        if type(self.ple_lane) is not PleLaneRing or self.ple_lane.slot_offset:
+            why.append("S2 needs the plain PleLaneRing without the slot_offset mutation")
+        if self.B % 2 or self.B != 2 * self.h:
+            why.append(f"S2 needs an even B split evenly over the 2 pairs (B = {self.B}, users per pair {self.h})")
+        qsa = [l for l in [*self.layers, self.draft.layer] if getattr(l, "kind", None) == "qsa"]
+        owners = [l for l in qsa if l.owns_inputs]
+        if len(owners) != 1 or any(l.mix.chain.inp is not owners[0].mix.chain.inp for l in qsa):
+            why.append("S2 needs ONE shared step-input dict of the QSA layers (share_qsa_inputs)")
+        if why:
+            return why
+        owner = owners[0]
+        chain, rpu = owner.mix.chain, owner.mix.rpu
+        names = host_feed.used_inputs(chain)
+        if names is None or set(names) != set(va_mod.P2_NAMES):
+            why.append(f"the QSA chain reads {None if names is None else sorted(names)}, not the 8 tables of P2")
+        if rpu != 2 or owner.mix.live * rpu != self.h * 2 or owner.mix.perm_in is None:
+            why.append(f"S2 needs the canonical-rows lanes chain with 2 rows per user and {self.h} live users per pair")
+        if chain.s.sel_width != chain.s.ratio * chain.s.topk + 64:
+            why.append(
+                f"selection width {chain.s.sel_width} != the K = 1 table width {chain.s.ratio * chain.s.topk + 64}"
+            )
+        if chain.ks is not None and chain.ks.lanes != self.h * 2:
+            why.append("the K-split chain has dead pool lanes")
+        if why:
+            return why
+        self._va_owner = owner
+        self.va_rope = (va_mod.upload_rope(self.mesh, owner.cos), va_mod.upload_rope(self.mesh, owner.sin))
+        self.va_cfg = va_mod.upload_cfg(self.mesh, self.pairs, self.v2.pd)
+        return []
+
+    def _va_masks(self) -> list:
+        """The 7 PLE masks P2 writes: write mask 0, then the tap masks (c, j) = (0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)."""
+        r = self.ple_lane
+        return [r.write_masks[0]] + [r.tap_masks[c][j] for c in range(2) for j in range(3)]
+
     def _va_prepare_p2(self) -> None:
-        """Level 2: build P2 once, after the first host feed created the step-input tensors it writes (idempotent; the P2 persistent tensors were allocated at build)."""
+        """Level 2: build P2 once, after the first host feed created the step-input tensors it writes (idempotent; the P2 persistent inputs were allocated at build)."""
         if self.va_p2 is not None or self.va_level < 2:
             return
-        raise NotImplementedError(
-            "verdict advance level 2 (P2) is not built yet"
-        )  # S2: filled in with fused/verdict_advance/tables.py
+        owner = self._va_owner
+        chain, rpu = owner.mix.chain, owner.mix.rpu
+        s = chain.s
+        self.va_p2 = va_mod.TablesP2(
+            self.mesh, B=self.B, h=self.h, rpu=rpu, pool_lanes=s.users * rpu, ratio=s.ratio, topk=s.topk, ctx=s.ctx, pos_dev=self.va_p1.pos_dev,
+            cfg=self.va_cfg, masks=self._va_masks(), inp=chain.inp, rope=self.va_rope, ks=chain.ks,
+        )  # fmt: skip
+        phase(
+            "va_p2_built",
+            jobs=self.va_p2.n_jobs,
+            cores=self.va_p2.cores,
+            l1_bytes=va_mod.p2_l1_bytes(),
+            ks=chain.ks is not None,
+        )
 
     def _commit_body_va(self):
         """The device-advancing commit trace: P1 (flags, next ids4 / pos_dev, write mask 1) | GDN commit | PLE ring commit | P2 (level 2: masks + lane tables of the next round)."""
