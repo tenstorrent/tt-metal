@@ -9,7 +9,7 @@
   unchanged from its local branch at b531da7f5201's notes commits).
 
 ## Lever A (CPU only)
-- Run: `ttp detach levera -- tt-project/harness/bin/fasth3-cpu bash tt-project/t1482/levera.sh`
+- Run: `ttp detach levera2 -- /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-cpu bash $PWD/tt-project/t1482/levera.sh`
   (blx04 through fasth3-cpu at nice 19: the route to the Beanfield hosts is down tonight).
 - Rows land in /home/smarton/fasth3/private/erosmax-colour/t1482/{rows,clips,stills}; frames under
   /home/smarton/fasth3/data/t1482/trim are removed by the wrapper after each clip.
@@ -28,3 +28,14 @@ See the last line of this file's log below.
 
 ## Log
 - 22:03 PST: scripts written, lever A about to start.
+
+## State at 22:12 PST 12-07 (run 5474, after 4th compaction)
+- Lever A job `levera2` ended rc 0 (`LEVERA DONE`); rows in /home/smarton/fasth3/private/erosmax-colour/t1482/rows,
+  clips in .../clips. Partial read: s44 C0 a0 1.029 1.034 1.039 1.041 1.043 1.060 -> ps 1.000 1.002 1.007 1.009 1.011 1.028
+  (misses at 48 and 120); pan clip ps lowers chroma about 2 % from frame 1 (join line misses on the pan).
+- Next for lever A: `table` a0=ps and a0=pg on the 3 seeds, `motion` on the pan pair, join read, C7 from *.trim.json,
+  crops read by a subagent, then post `ROWS erosmax-colour pixel-trim`.
+- fast-crops cell done, row posted.
+- Device job: files being written in tt-project/t1482 (drive_t1482.py and run1482.sh are sed copies of 1449's;
+  still to add: arms 2r/2h/2j in the driver, R=/home/smarton/fasth3/data/t1482 staging by prep1482.sh, HEAD.sha,
+  blx04-submit.sh, chain, spec). Then CPU start proof (check + collect), device-lint, detached chain, hand off waiting.
