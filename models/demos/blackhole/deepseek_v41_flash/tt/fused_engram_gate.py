@@ -267,6 +267,7 @@ def gate(eng, x, kv):
 (X_X, X_K, X_W, X_V, X_SEL, X_S, X_KC, X_VC, X_P) = (0, 1, 2, 3, 4, 5, 6, 7, 8)
 X_GB, X_OUT = 14, 16
 _TAG_X = 0xD60
+_TAG_Y = 0xD61  # the spread layout (DSV41_EGX_SPREAD=1)
 
 
 def cb_plan_exact(T, nc, phase):
@@ -337,6 +338,81 @@ def _program_exact(T, nc, phase, ins, out_t, eng):
     return prog
 
 
+def spread():
+    """DSV41_EGX_SPREAD=1: the exact form's two custom programs spread over the grid (egy_*.cpp), one row tile per core group."""
+    return os.environ.get("DSV41_EGX_SPREAD", "0") == "1"
+
+
+def spread_plan(T, gx, gy, cap=0):
+    """(DPC, R, [(x, y, rt0, d0, ND)]): NRT groups of cores, group g owns compact row tile g; a group's ND <= DPC tile columns
+    per core over as many cores as the grid (or ``cap``) allows."""
+    nrt = (T + 7) // 8
+    ncores = gx * gy if cap <= 0 else min(cap, gx * gy)
+    if nrt > ncores:
+        return None
+    dpc = -(-DT // (ncores // nrt))
+    ncd = -(-DT // dpc)
+    cores, j = [], 0
+    for g in range(nrt):
+        for c in range(ncd):
+            cores.append((j % gx, j // gx, g, c * dpc, min(dpc, DT - c * dpc)))
+            j += 1
+    return dpc, 1, cores
+
+
+def _cb_plan_spread(T, dpc, R, phase):
+    nrt = (T + 7) // 8
+    common = [(X_X, R * dpc, T4, True), (X_SEL, 5 * R, T2, False)]
+    if phase == 0:
+        return common + [(X_K, 4 * dpc, T2, False), (X_W, dpc, T4, True), (X_KC, 2, T2, False), (X_P, 6, T4, True)]
+    return common + [
+        (X_S, 3 * nrt, T4, True),
+        (X_V, dpc, T2, False),
+        (X_VC, 2, T2, False),
+        (X_GB, R, T4, True),
+        (X_OUT, 2, T4, True),
+    ]
+
+
+def _program_spread(T, plan, phase, ins, out_t, eng):
+    dpc, R, layout = plan
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(cx, cy), ttnn.CoreCoord(cx, cy)) for cx, cy, *_ in layout])
+    ct = [T, dpc, len(layout), phase, f32_bits(1.0 / D), f32_bits(eng.eps), f32_bits(FLOOR), R]
+    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+    ct_rd = ct + acc(ins[0]) + acc(ins[1]) + acc(ins[2])
+    ct_wr = ct + acc(out_t)
+    rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for cx, cy, rt0, d0, nd in layout:
+        rd[cx][cy] = [ins[0].buffer_address(), ins[1].buffer_address(), ins[2].buffer_address(), d0, nd, rt0]
+        wr[cx][cy] = [out_t.buffer_address(), d0, nd, rt0]
+        cp[cx][cy] = [nd] if phase == 0 else [nd, rt0]
+    cfg = ttnn.ComputeConfigDescriptor()
+    cfg.math_fidelity = ttnn.MathFidelity.HiFi4
+    cfg.fp32_dest_acc_en = True
+    cfg.math_approx_mode = False
+    modes = [ttnn.UnpackToDestMode.Default] * NUM_CBS
+    for i in (X_X, X_W, X_S, X_GB):
+        modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cfg.unpack_to_dest_mode = modes
+    tag = "egya" if phase == 0 else "egyc"
+    kernels = [
+        _kernel("egy_reader.cpp", cores, ct_rd, rd, ttnn.ReaderConfigDescriptor()),
+        _kernel(f"{tag}_writer.cpp", cores, ct_wr, wr, ttnn.WriterConfigDescriptor()),
+        _kernel(f"{tag}_compute.cpp", cores, ct, cp, cfg),
+    ]
+    cbs = []
+    for i, pages, size, f32 in _cb_plan_spread(T, dpc, R, phase):
+        fmt = ttnn.CBFormatDescriptor(
+            buffer_index=i, data_format=ttnn.float32 if f32 else ttnn.bfloat16, page_size=size
+        )
+        cbs.append(ttnn.CBDescriptor(total_size=pages * size, core_ranges=cores, format_descriptors=[fmt]))
+    prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    prog.custom_program_hash = (_TAG_Y << 40) | (
+        hash((tuple(ct_rd), tuple(ct_wr), tuple(layout), phase)) & ((1 << 40) - 1)
+    )
+    return prog
+
+
 def gate_exact(eng, x, kv):
     """``eng._gate_matmul(x, kv)`` bit for bit in 3 programs -> streams [T,1,4,D] fp32 (a persistent buffer), or None when not covered."""
     nc = n_cores()
@@ -347,7 +423,16 @@ def gate_exact(eng, x, kv):
     T = int(x.shape[0])
     _alloc_both(eng, T)
     w, p, out = _wcmp(eng), _p_buf(eng, T), _out_buf_x(eng, T)
-    ttnn.generic_op([x, kv, w, p], _program_exact(T, nc, 0, (x, kv, w), p, eng))
+    plan = None
+    if spread():
+        g = x.device().compute_with_storage_grid_size()
+        plan = spread_plan(T, g.x, g.y, int(os.environ.get("DSV41_EGX_SPREAD_CORES", "0")))
+        if plan is None:
+            _log_once(("spread", T), f"spread: T={T} has more row tiles than cores; 32-core layout")
+    if plan is not None:
+        ttnn.generic_op([x, kv, w, p], _program_spread(T, plan, 0, (x, kv, w), p, eng))
+    else:
+        ttnn.generic_op([x, kv, w, p], _program_exact(T, nc, 0, (x, kv, w), p, eng))
     mm = lambda t: ttnn.matmul(
         t, eng._ones_col, compute_kernel_config=eng.ckc_norm, dtype=ttnn.float32, core_grid=ttnn.CoreGrid(y=2, x=8)
     )  # the stock ``mm`` of _gate_matmul
@@ -358,5 +443,8 @@ def gate_exact(eng, x, kv):
         s = ttnn.concat([mm(ttnn.slice(p, [0, 0, k * r, 0], [1, 1, (k + 1) * r, D])) for k in range(3)], dim=2)
     else:
         s = mm(p)  # [1,1,3*32*NRT,1]
-    ttnn.generic_op([x, kv, s, out], _program_exact(T, nc, 1, (x, kv, s), out, eng))
+    if plan is not None:
+        ttnn.generic_op([x, kv, s, out], _program_spread(T, plan, 1, (x, kv, s), out, eng))
+    else:
+        ttnn.generic_op([x, kv, s, out], _program_exact(T, nc, 1, (x, kv, s), out, eng))
     return out

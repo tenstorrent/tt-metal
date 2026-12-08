@@ -686,8 +686,13 @@ def test_engram_gate_one_chip(mesh_device):
             forms.append(("exact", FEG.gate_exact))
         if "exact_split" in arms and nc == 32:
             forms.append(("exact_split", FEG.gate_exact))
+        # spread[N]: the exact form's custom programs over the grid (DSV41_EGX_SPREAD=1), at most N cores (N omitted: the grid)
+        forms += [(a, FEG.gate_exact) for a in arms if a.startswith("spread") and nc == 32]
         for name, fn in forms:
-            _set(DSV41_EGX_SPLIT_MM=int(name == "exact_split"))
+            _set(DSV41_EGX_SPLIT_MM=int(name == "exact_split"), DSV41_EGX_SPREAD=int(name.startswith("spread")))
+            _set(DSV41_EGX_SPREAD_CORES=int(name[6:] or 0) if name.startswith("spread") else 0)
+            for key in ("_eg_out", "_egx_p", "_egx_out"):  # fresh zero buffers: a form that writes nothing cannot pass
+                e.__dict__.pop(key, None)
             res = fn(e, t_x, t_kv)
             assert res is not None, f"Engram gate ({name}) declined T={T} nc={nc}"
             n0 = md.num_program_cache_entries()
@@ -710,17 +715,75 @@ def test_engram_gate_one_chip(mesh_device):
                 programs=p_f,
             )
             ok &= pad_zero and same_buf and growth == 0 and rep
-            if name.startswith("exact"):
+            if name.startswith(("exact", "spread")):
                 ok &= num["bitexact"]
                 if not num["bitexact"]:
                     row[name]["stages"] = _egx_stages(e, t_x, t_kv)
             elif nc == 32:  # INTEGRATION_oc_eg_kc.md accuracy gate, G1 step (NC 32: the served core count)
                 ok &= num["pcc"] >= 0.9999 and num["max_abs"] <= 2e-3 and num["fused_err"] <= 1.25 * num["stock_err"]
+        if T in e.__dict__.get(
+            "_egx_p", {}
+        ):  # the exact forms' stock row-sum matmul alone (the rest of their time is the two custom programs)
+            mm = lambda: ttnn.matmul(
+                e._egx_p[T],
+                e._ones_col,
+                compute_kernel_config=e.ckc_norm,
+                dtype=ttnn.float32,
+                core_grid=ttnn.CoreGrid(y=2, x=8),
+            )
+            t_m, _, tid_m, _ = _trace_time(md, mm)
+            ttnn.release_trace(md, tid_m)
+            row["exact_mm_us"] = round(t_m * 1e3, 2)
         RES["engram_gate"].append(row)
         _log("DECFUSE_ENGRAM_GATE " + json.dumps(row))
         ok_all &= ok
     os.environ.pop("DSV41_FUSE_ENGRAM_GATE_CORES", None)
-    os.environ.pop("DSV41_EGX_SPLIT_MM", None)
+    for k in ("DSV41_EGX_SPLIT_MM", "DSV41_EGX_SPREAD", "DSV41_EGX_SPREAD_CORES"):
+        os.environ.pop(k, None)
     if OUT:
         json.dump(RES["engram_gate"], open(OUT + ".engram_gate.json", "w"), indent=1)
     assert ok_all
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("device_params", PARAMS, indirect=True)
+@torch.no_grad()
+def test_engram_gate_profile(mesh_device):
+    """per-program device time of the Engram gate forms (run with TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_CPP_POST_PROCESS=1 and
+    TT_METAL_PROFILER_DIR): for each T in DECFUSE_EGP_T and form in DECFUSE_EGP_FORMS (stock, exact, spread), a trace of 4 calls
+    replayed DECFUSE_EGP_REPS times, the profiler read after each replay, and the C++ digest copied to <DECFUSE_OUT>.egp_T<T>_<form>.csv.
+    """
+    if "engram_gate_prof" not in ONLY:
+        pytest.skip("DECFUSE_ONLY")
+    import shutil
+
+    prof = os.environ.get("TT_METAL_PROFILER_DIR", "")
+    md = mesh_device
+    g = torch.Generator().manual_seed(3000)
+    e = _eng(md, g)
+    reps = int(os.environ.get("DECFUSE_EGP_REPS", "3"))
+    for T in [int(t) for t in os.environ.get("DECFUSE_EGP_T", "8,24").split(",")]:
+        x = torch.randn(T, 1, 4, 5120, generator=g)
+        kv = torch.randn(1, 1, T, 5 * 5120, generator=g).to(torch.bfloat16)
+        t_x, t_kv = _up(md, x, ttnn.float32), _up(md, kv, ttnn.bfloat16)
+        for form in os.environ.get("DECFUSE_EGP_FORMS", "stock,exact").split(","):
+            _set(DSV41_EGX_SPREAD=int(form == "spread"), DSV41_FUSE_ENGRAM_GATE_CORES=32)
+            fn = (lambda: e._gate_matmul(t_x, t_kv)) if form == "stock" else (lambda: FEG.gate_exact(e, t_x, t_kv))
+            fn()
+            ttnn.synchronize_device(md)
+            ttnn.ReadDeviceProfiler(md)  # drop everything before the capture
+            tid = ttnn.begin_trace_capture(md, cq_id=0)
+            for _ in range(4):
+                fn()
+            ttnn.end_trace_capture(md, tid, cq_id=0)
+            for _ in range(reps):
+                ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+                ttnn.synchronize_device(md)
+                ttnn.ReadDeviceProfiler(md)
+            ttnn.release_trace(md, tid)
+            src = os.path.join(prof, ".logs", "cpp_device_perf_report.csv")
+            if OUT and os.path.exists(src):
+                shutil.copy(src, f"{OUT}.egp_T{T}_{form}.csv")
+            _log(f"DECFUSE_EGP T={T} {form} trace {tid} x{reps}")
+    for k in ("DSV41_EGX_SPREAD", "DSV41_FUSE_ENGRAM_GATE_CORES"):
+        os.environ.pop(k, None)
