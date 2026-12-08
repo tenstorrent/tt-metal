@@ -491,9 +491,12 @@ CHROMA_RAMP_TRIM_ENV = "MINIMAX_H3_CHROMA_RAMP_TRIM"
 #: low-res width, low-res height, refine forwards)`, a two-pass job through the learned upscaler. ErosMax's clip
 #: there gains colour over frames 1-8 and keeps it: from frame 2 to 120 its chroma magnitude sits 3% to 5% above
 #: frame 0's on a hedgehog clip and 1% above on a face, and within 0.8% of it once trimmed, the still-pixel flicker
-#: within 1% of the untrimmed clip's. No other length, size or recipe is measured.
+#: within 1% of the untrimmed clip's. A length, size or recipe not listed is not measured.
 CHROMA_RAMP_TRIM: Mapping[str, tuple[tuple[int, int, int, int, int, int, int], ...]] = {
-    EROS_MAX_V1_TURBO: ((10, 1344, 768, 8, 896, 512, 3),),
+    EROS_MAX_V1_TURBO: (
+        (10, 1344, 768, 8, 896, 512, 3),
+        (5, 1344, 768, 8, 896, 512, 3),
+    ),
 }
 #: The chroma gains at frame 8, lowest and the bound above, that `CHROMA_RAMP_TRIM` jobs are trimmed at. A clip that
 #: asks for less colour changes colour by itself over those frames (a cut, a light going on), and one from 0.990 up

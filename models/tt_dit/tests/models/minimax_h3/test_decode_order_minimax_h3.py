@@ -352,3 +352,15 @@ def test_a_listed_two_pass_start_picture_clip_is_held_at_the_colour_of_its_first
     monkeypatch.setenv(CHROMA_RAMP_TRIM_ENV, "0")
     video, handed, own, logs = render(rising, picture=picture)
     assert own and not logs and np.array_equal(video, rising) and np.array_equal(handed, rising)
+
+
+def test_a_listed_job_decoded_as_another_output_type_keeps_the_requests_own_callback(monkeypatch):
+    """The trim is of the yuv420 planes: the listed job's decode gets it at `vae_output_type` yuv420 only."""
+    monkeypatch.setenv(LOWRES_UPSCALE_ENV, "learned")
+    monkeypatch.setenv(REFINE_STEPS_ENV, "3")
+    pipeline = _pipeline(True, [])
+    pipeline._lowres_weights = lambda: EROS_MAX_V1_TURBO
+    job = (null_callback, None, ("first",), video_latent_num_frames(get_num_frames(10)), 48, 84, (8, 32, 56), None)
+    assert isinstance(pipeline._decode_on_frames(*job), chroma_ramp.ChromaRampTrim)
+    pipeline.vae_output_type = "uint8"
+    assert pipeline._decode_on_frames(*job) is null_callback
