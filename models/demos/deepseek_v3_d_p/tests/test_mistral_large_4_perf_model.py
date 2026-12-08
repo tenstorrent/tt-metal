@@ -84,7 +84,8 @@ def test_the_calibration_solves_the_75w_periods(scenario):
 
 
 def test_the_optimistic_depth_factor_is_the_130w_gate():
-    # GLM-5.3 at @1020k with the 75 W depth x 0.81 and the 75 W base: the CI gate's 2560 / 10,703 tok/s = 239.19 ms.
+    # GLM-5.3 at @1020k with the 75 W depth x ~0.807 and the 75 W base: the CI gate's 2560 / 10,703 tok/s = 239.19 ms.
+    assert pm.OPTIMISTIC.depth_factor == pytest.approx(0.807, abs=0.001)
     fit = pm.fit_glm53(pm.CENTRAL)
     ci = pm.GLM53_SC1_4X4_CI
     scaled = pm.Glm53Fit(
@@ -93,7 +94,7 @@ def test_the_optimistic_depth_factor_is_the_130w_gate():
     glm = max(
         pm.stage_time(pm.GLM53, f, c, ci["chunk"] * pm.CHUNK, pm.CENTRAL, scaled).total_ms for f, c in pm.GLM53_SPLIT
     )
-    assert glm == pytest.approx(2560 / ci["tok_s"] * 1e3, rel=0.01)
+    assert glm == pytest.approx(2560 / ci["tok_s"] * 1e3, rel=1e-9)
 
 
 @pytest.mark.parametrize("prefix", [48_640, 519_680, 1_041_920])

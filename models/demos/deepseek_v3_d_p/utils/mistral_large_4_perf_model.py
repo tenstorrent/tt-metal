@@ -59,9 +59,12 @@ measured intra-Galaxy proxy rates per page kind (knowledge note "D2D relay time 
 not link count", 4 cables): bf16 tiles 52 GB/s, 8 KB top-k pages 84 GB/s, 704 B KV rows 21 GB/s; a boundary transfer
 is serial with compute on both stages (note "A stage-boundary D2D transfer is serial with compute on both stages").
 
-Not modelled: host gaps between chunks; MTP (none for ML4 prefill); interference between a middle stage's inbound and
-outbound transfers; the inter-Galaxy seam of 8x9 (the intra-Galaxy rates are used for every boundary); routing
-imbalance beyond the conservative scenario's routed-expert factor.
+Not modelled: the gap between the anchor's period and its slower stage's chunk_time (queues, hand-offs, host gaps
+between chunks: 4.1 ms at @2k, 10.6 ms at @1020k), which the calibration puts into the residual at @2k and its growth
+into depth (~0.55 ms of the 12.99 ms per full layer at 1M, ~5 ms on the 8x9 1M period, inside the band); MTP (none
+for ML4 prefill); interference between a middle stage's inbound and outbound transfers; the inter-Galaxy seam of 8x9
+(the intra-Galaxy rates are used for every boundary); routing imbalance beyond the conservative scenario's
+routed-expert factor.
 """
 
 from __future__ import annotations
@@ -475,9 +478,9 @@ class Scenario:
     ``dense_per_ideal``: dense FFN time per ideal (both models). ``routed_factor``: on the measured routed-expert op
     (real routing against the synthetic weights it was measured with; K3 real-weight layer 1 was 1.21x synthetic,
     ``BLOCK_US`` kimi_k3-8x4-5120 vs -weka-L1). ``depth_factor``: on the per-full-layer depth cost fitted to
-    the 75 W curve. Optimistic 0.81: the depth scale at which the fitted GLM-5.3 composition reproduces the 130 W CI
-    gate period at @1020k (``GLM53_SC1_4X4_CI``) with the 75 W short-context base kept (a 130 W host; current code
-    may be faster still at depth, #67644 and #67925 landed after that baseline). Conservative 1.13: the CI host
+    the 75 W curve. Optimistic ``gate_depth_factor()`` (0.807): the depth scale at which the calibrated GLM-5.3
+    composition reproduces the 130 W CI gate period at @1020k (``GLM53_SC1_4X4_CI``) with the 75 W short-context base
+    kept (a 130 W host; current code may be faster still at depth, #67644 and #67925 landed after that baseline). Conservative 1.13: the CI host
     spread on the GLM-5.3 full layer (``test_sparse_mla_perf`` targets note, up to ~13%), the curve being n = 1.
     Whatever the factor, ML4's depth never goes below its overlapped floor (``depth_floor_ms``)."""
 
@@ -490,10 +493,8 @@ class Scenario:
     depth_factor: float
 
 
-OPTIMISTIC = Scenario("optimistic", 3.0, 1.5, 3_000.0, 1.5, 1.0, 0.81)
 CENTRAL = Scenario("central", 2.0, 2.0, 3_000.0, 2.0, 1.0, 1.0)
 CONSERVATIVE = Scenario("conservative", 0.0, 3.0, 6_700.0, 3.0, 1.2, 1.13)
-SCENARIOS = {s.name: s for s in (OPTIMISTIC, CENTRAL, CONSERVATIVE)}
 # Acceptance tolerance of the central prediction until an ML4 stage is measured: +-25%, the default of the knowledge
 # note "Performance models are estimates with a tolerance band not oracles". The scenario band is narrower at short
 # context and does not replace it.
@@ -618,18 +619,34 @@ def glm53_periods_ms() -> dict:
     return {idx: CHUNK / tok_s * 1e3 for idx, tok_s in GLM53_SC1_4X4_75W["tok_s"].items()}
 
 
-def fit_glm53(sc: Scenario) -> Glm53Fit:
-    """Calibrate ``residual`` at the first probe and ``depth`` at every probe so that the slower GLM-5.3 stage
-    reproduces the 75 W period: max_s(c_s + n_s x) = m is solved by x = min_s (m - c_s) / n_s (each stage increasing in
-    x). One free number per measured period: this is a calibration, not a validation."""
+def _glm53_solver(sc: Scenario):
+    """(residual ms per layer calibrated at the first probe, the depth solver): max_s(c_s + n_s x) = m is solved by
+    x = min_s (m - c_s) / n_s, each stage increasing in x."""
     periods = glm53_periods_ms()
     parts = [_stage_parts(GLM53, f, c, sc) for f, c in GLM53_SPLIT]
-    probes = sorted(periods)
-    residual = min((periods[probes[0]] - sum(t.values())) / g for t, g, _ in parts)
+    residual = min((periods[min(periods)] - sum(t.values())) / g for t, g, _ in parts)
     consts = [(sum(t.values()) + g * residual, f) for t, g, f in parts]
-    solve = lambda m: min((m - c) / f for c, f in consts)
-    depth = {idx * CHUNK: solve(periods[idx]) for idx in probes}
+    return residual, lambda m: min((m - c) / f for c, f in consts)
+
+
+def fit_glm53(sc: Scenario) -> Glm53Fit:
+    """Calibrate ``residual`` at the first probe and ``depth`` at every probe so that the slower GLM-5.3 stage
+    reproduces the 75 W period. One free number per measured period: this is a calibration, not a validation."""
+    residual, solve = _glm53_solver(sc)
+    depth = {idx * CHUNK: solve(m) for idx, m in glm53_periods_ms().items()}
     return Glm53Fit(sc.name, residual, depth)
+
+
+def gate_depth_factor() -> float:
+    """The depth scale at which the central GLM-5.3 composition, 75 W residual kept, reproduces the 130 W CI gate
+    period at its probe: the optimistic ``depth_factor``."""
+    ci = GLM53_SC1_4X4_CI
+    _, solve = _glm53_solver(CENTRAL)
+    return solve(CHUNK / ci["tok_s"] * 1e3) / fit_glm53(CENTRAL).depth_ms[ci["chunk"] * CHUNK]
+
+
+OPTIMISTIC = Scenario("optimistic", 3.0, 1.5, 3_000.0, 1.5, 1.0, gate_depth_factor())
+SCENARIOS = {s.name: s for s in (OPTIMISTIC, CENTRAL, CONSERVATIVE)}
 
 
 def depth_floor_ms(cfg, prefix: int) -> float:
