@@ -665,6 +665,30 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
             args.ccl_core_grid_offset.y >= args.program_config.value().compute_with_storage_grid_size.y,
             "SDPA coregrid overlaps with AllGather coregrid (row-major)");
     }
+    // sub_core_grids adds SDPA workers outside the coregrid, clear of the AllGather's own workers.
+    if (const auto& extra_cores = args.program_config->sub_core_grids; extra_cores.has_value()) {
+        const auto grid = args.program_config->compute_with_storage_grid_size;
+        TT_FATAL(
+            !extra_cores->intersects(CoreRange({0, 0}, {grid.x - 1, grid.y - 1})),
+            "sub_core_grids {} overlaps with the SDPA coregrid {}",
+            *extra_cores,
+            grid);
+        // A sliding window's halo exchanges take further cores past the AllGather's.
+        TT_FATAL(!args.has_sliding_window(), "sub_core_grids is not supported with a sliding window");
+        const auto all_gather_cores = std::get<0>(ttnn::ccl::choose_worker_cores(
+            ag.num_links,
+            ttnn::ring_attention_all_gather_async_detail::kRingDirectionCount,
+            input_tensor_q.device(),
+            ag.sub_device_id,
+            args.ccl_core_grid_offset,
+            std::nullopt,
+            strategy));
+        TT_FATAL(
+            !extra_cores->intersects(all_gather_cores),
+            "sub_core_grids {} overlaps with the AllGather cores {}",
+            *extra_cores,
+            all_gather_cores);
+    }
 
     // Validate joint strategy is 'rear'
     TT_FATAL(args.joint_strategy == "rear", "Joint strategy must be 'rear'. Got: {}", args.joint_strategy);

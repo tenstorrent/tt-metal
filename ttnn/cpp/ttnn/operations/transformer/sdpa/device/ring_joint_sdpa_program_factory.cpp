@@ -542,6 +542,22 @@ RingJointRuntimePlan build_runtime_plan(
     return plan;
 }
 
+// SDPA worker cores by core index: the grid row-major, then the program config's sub_core_grids (workers outside
+// the grid).
+std::vector<CoreCoord> sdpa_logical_cores(const ttnn::prim::RingJointSDPAParams& args, CoreCoord grid_size) {
+    std::vector<CoreCoord> cores;
+    cores.reserve(grid_size.x * grid_size.y);
+    for (uint32_t i = 0; i < grid_size.x * grid_size.y; ++i) {
+        cores.push_back(CoreCoord{i % grid_size.x, i / grid_size.x});
+    }
+    if (args.program_config.has_value() && args.program_config->sub_core_grids.has_value()) {
+        const auto extra_cores =
+            corerange_to_cores(*args.program_config->sub_core_grids, std::nullopt, /*row_wise=*/true);
+        cores.insert(cores.end(), extra_cores.begin(), extra_cores.end());
+    }
+    return cores;
+}
+
 RingJointRuntimeArgLayout get_runtime_arg_layout(
     const ttnn::prim::RingJointSDPAParams& args, const ttnn::prim::RingJointSDPAInputs& tensor_args) {
     const auto& k_shape = tensor_args.gathered_k.logical_shape();
@@ -706,7 +722,7 @@ void apply_ring_joint_scalar_runtime_args(
     const RingJointRuntimePlan runtime_plan = build_runtime_plan(args, tensor_args, ring_write_plan);
     const RingWorkMasks& ring_work_masks = runtime_plan.ring_work_plan.masks;
     const RingJointRuntimeArgLayout layout = get_runtime_arg_layout(args, tensor_args);
-    const uint32_t num_cores = layout.grid_size.x * layout.grid_size.y;
+    const std::vector<CoreCoord> cores = sdpa_logical_cores(args, layout.grid_size);
     const uint32_t kv_cache_batch_idx = args.cache_batch_idx().value_or(0);
 
     // Gather inputs (K, plus V when it isn't the latent-V alias of K). Shared by the indexed-slot
@@ -908,9 +924,9 @@ void apply_ring_joint_scalar_runtime_args(
     auto& reader_grid_args = GetRuntimeArgs(program, kReaderKernelIndex);
     auto* writer_grid_args = patch_kv_pad_rotation ? &GetRuntimeArgs(program, kWriterKernelIndex) : nullptr;
     const auto validate_grid = [&](const auto& grid_args) {
-        TT_FATAL(grid_args.size() >= layout.grid_size.x, "RingJoint runtime argument grid is missing columns");
-        for (uint32_t x = 0; x < layout.grid_size.x; ++x) {
-            TT_FATAL(grid_args[x].size() >= layout.grid_size.y, "RingJoint runtime argument grid is missing rows");
+        for (const auto& core : cores) {
+            TT_FATAL(grid_args.size() > core.x, "RingJoint runtime argument grid is missing columns");
+            TT_FATAL(grid_args[core.x].size() > core.y, "RingJoint runtime argument grid is missing rows");
         }
     };
     validate_grid(compute_grid_args);
@@ -946,9 +962,7 @@ void apply_ring_joint_scalar_runtime_args(
         runtime_plan.kv_pad_q_mapping.q_post_wrap_start_tile,
         runtime_plan.kv_pad_q_mapping.q_valid_tile_count,
         ring_work_masks.active_ring_iter_mask};
-    for (uint32_t i = 0; i < num_cores; ++i) {
-        const CoreCoord core = {i % layout.grid_size.x, i / layout.grid_size.x};
-
+    for (const CoreCoord& core : cores) {
         // Patch EVERY core, exactly as the create-time build sets these scalars on all cores
         // unconditionally. A core with no Q chunks (global_q_start == global_q_end) is NOT dead: in the
         // GQA / shared-K row-wide multicast path it runs padded handshake iterations (loop_q_count =
@@ -1346,9 +1360,11 @@ void apply_head_chain_mcast(RingJointQWorkPlan& plan, const std::vector<McastCan
 }
 
 // Even head-major split of the flat (batch, head, q_chunk) space over the grid, then the per-head unicast chains
-// and, by policy, their row-wide multicast upgrade. Trailing cores get no work at short lengths.
+// and, by policy, their row-wide multicast upgrade. Trailing cores get no work at short lengths. Cores past
+// num_grid_cores (sub_core_grids) join no chain and read their K/V from DRAM.
 RingJointQWorkPlan build_q_work_plan(
     const std::vector<CoreCoord>& physical_cores,
+    uint32_t num_grid_cores,
     uint32_t B,
     uint32_t NH,
     uint32_t num_q_chunks,
@@ -1397,6 +1413,9 @@ RingJointQWorkPlan build_q_work_plan(
             std::vector<ChainSegment> chain_segs;
             chain_segs.reserve(segs.size());
             for (const auto& seg : segs) {
+                if (seg.core_idx >= num_grid_cores) {
+                    continue;
+                }
                 chain_segs.emplace_back(
                     seg.core_idx, plan.core_work[seg.core_idx].head_work[seg.head_work_index].q_chunk_count);
             }
@@ -1419,11 +1438,11 @@ RingJointQWorkPlan build_q_work_plan(
     return plan;
 }
 
-std::vector<CoreCoord> sdpa_physical_cores(MeshDevice* device, CoreCoord grid_size) {
+std::vector<CoreCoord> sdpa_physical_cores(MeshDevice* device, const std::vector<CoreCoord>& logical_cores) {
     std::vector<CoreCoord> cores;
-    cores.reserve(grid_size.x * grid_size.y);
-    for (uint32_t i = 0; i < grid_size.x * grid_size.y; ++i) {
-        cores.push_back(device->worker_core_from_logical_core(CoreCoord{i % grid_size.x, i / grid_size.x}));
+    cores.reserve(logical_cores.size());
+    for (const auto& core : logical_cores) {
+        cores.push_back(device->worker_core_from_logical_core(core));
     }
     return cores;
 }
@@ -1781,7 +1800,15 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
 
     auto core_grid = CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1});
     CoreRangeSet core_grid_set(core_grid);
-    uint32_t num_cores = grid_size.x * grid_size.y;
+    // The program config's sub_core_grids adds workers after the grid's. They sit in no grid row, so they join no
+    // K/V chain or multicast row and the row-keyed schedules (K split, rotated Q split) are not built with them.
+    const uint32_t num_grid_cores = grid_size.x * grid_size.y;
+    const std::vector<CoreCoord> sdpa_cores = sdpa_logical_cores(args, grid_size);
+    const bool has_extra_cores = sdpa_cores.size() > num_grid_cores;
+    if (has_extra_cores) {
+        core_grid_set = core_grid_set.merge(*args.program_config->sub_core_grids);
+    }
+    uint32_t num_cores = sdpa_cores.size();
 
     // Init fused op signaler — descriptor-pattern equivalent of
     // RingSDPAFusedOpSignaler::init_fused_op. The signaler stores the receiver-cores
@@ -1790,8 +1817,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     {
         sdpa_fused_op_signaler->fused_op_signaler_mode = ttnn::experimental::ccl::FusedOpSignalerMode::MULTI;
         sdpa_fused_op_signaler->fused_op_receiver_cores_noc.clear();
-        const auto cores = tt::tt_metal::corerange_to_cores(core_grid_set, std::nullopt, /*row_wise=*/true);
-        for (const auto& core : cores) {
+        for (const auto& core : sdpa_cores) {
             sdpa_fused_op_signaler->fused_op_receiver_cores_noc.push_back(
                 mesh_device->worker_core_from_logical_core(core));
         }
@@ -1983,6 +2009,10 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (ksplit_requested > 1 && kernel_chunked) {
         const std::string blocker = single_q_chunk_blocker();
         TT_FATAL(blocker.empty(), "k_splits={} cannot be applied: {}. Set k_splits=1.", ksplit_requested, blocker);
+        TT_FATAL(
+            !has_extra_cores,
+            "k_splits={} cannot be applied: sub_core_grids cores are in no band. Set k_splits=1.",
+            ksplit_requested);
         TT_FATAL(
             has_sliding_window || (gqa_grouped_kv && NHK == 1),
             "k_splits={} cannot be applied: dense attention needs one grouped K/V head, but there are {}. Set "
@@ -2670,7 +2700,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
 
     // Per-core Q work split and the per-head store-and-forward chains (build_q_work_plan). The reader's multicast
     // flag is compile-time, so dynamic_local_n keeps the chains unicast at every length it serves.
-    const std::vector<CoreCoord> physical_cores = sdpa_physical_cores(device, grid_size);
+    const std::vector<CoreCoord> physical_cores = sdpa_physical_cores(device, sdpa_cores);
     const HeadMcastPolicy head_mcast_policy = dynamic_local_n ? HeadMcastPolicy::Never : HeadMcastPolicy::IfEligible;
     const uint32_t total_q_chunks = B * NH * num_q_chunks;
     RingJointQWorkPlan q_work_plan;
@@ -2682,6 +2712,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     } else {
         q_work_plan = build_q_work_plan(
             physical_cores,
+            num_grid_cores,
             B,
             NH,
             num_q_chunks,
@@ -2815,6 +2846,12 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             configure_core(selection.row * grid_size.x + col);
         }
     };
+    // sub_core_grids cores are in no multicast row: the reader's slot loop runs their own Q chunks, none padded.
+    auto set_extra_cores_max_q = [&](std::vector<uint32_t>& chain_max_q) {
+        for (uint32_t ci = num_grid_cores; ci < chain_max_q.size(); ++ci) {
+            chain_max_q[ci] = core_work[ci].global_q_count;
+        }
+    };
 
     uint32_t gqa_grouped_chains = 0;
     uint32_t gqa_grouped_participant_cores = 0;
@@ -2822,12 +2859,13 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     bool gqa_mcast_enabled = false;
     std::string gqa_mcast_fallback_reason;
     std::vector<uint32_t> gqa_chain_max_q(gqa_chain_configs.size(), 0);  // per-core loop-padding count
+    set_extra_cores_max_q(gqa_chain_max_q);
     // The grouped chains follow the per-length Q split, so dynamic_local_n builds none: every core reads its K/V
     // from DRAM, as for B > 1.
     if (gqa_grouped_kv && build_kv_chains && !dynamic_local_n) {
         std::vector<std::vector<ChainSegment>> kv_group_segments(NHK);
 
-        for (uint32_t ci = 0; ci < num_cores; ++ci) {
+        for (uint32_t ci = 0; ci < num_grid_cores; ++ci) {
             if (core_work[ci].global_q_count == 0) {
                 continue;
             }
@@ -2918,7 +2956,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     // Sorted by physical position for a stable unicast ordering (overwritten by mcast pass if eligible).
     if (k_uses_batch_chain && build_kv_chains) {
         std::vector<uint32_t> core_indices;
-        for (uint32_t i = 0; i < num_cores; ++i) {
+        for (uint32_t i = 0; i < num_grid_cores; ++i) {
             if (core_work[i].global_q_count == 0) {
                 continue;
             }
@@ -2946,6 +2984,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     bool k_mcast_enabled = false;
     std::string k_mcast_fallback_reason;
     std::vector<uint32_t> k_chain_max_q(batch_chain_configs.size(), 0);  // per-core loop-padding count
+    set_extra_cores_max_q(k_chain_max_q);
 
     if (!k_uses_batch_chain || !enable_kv_chains) {
         // No non-GQA shared-K chain to multicast.
@@ -3011,6 +3050,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     std::string rotated_group_reject;
     if (rotated_mcast_configs == nullptr) {
         rotated_group_reject = "no row-wide mcast family is live";
+    } else if (has_extra_cores) {
+        rotated_group_reject = "sub_core_grids cores are in no mcast row";
     } else if (rotated_mcast_configs->size() != num_cores || grid_size.x == 0) {
         rotated_group_reject = "mcast family is not built per core";
     } else {
@@ -3416,7 +3457,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
 
     // Set reader rt args
     for (uint32_t i = 0; i < num_cores; ++i) {
-        CoreCoord core = {i % grid_size.x, i / grid_size.x};
+        CoreCoord core = sdpa_cores[i];
 
         // Prefer the computed even distribution above for chain construction
         const auto& work = core_work.at(i);
@@ -3954,7 +3995,8 @@ void apply_dynamic_local_n_runtime_args(
     }
 
     const RingJointRuntimeArgLayout layout = get_runtime_arg_layout(args, tensor_args);
-    const uint32_t num_cores = layout.grid_size.x * layout.grid_size.y;
+    const std::vector<CoreCoord> cores = sdpa_logical_cores(args, layout.grid_size);
+    const uint32_t num_cores = cores.size();
     const uint32_t B = tensor_args.input_q.logical_shape()[0];
     const uint32_t NH = tensor_args.input_q.logical_shape()[1];
     const uint32_t NHK = tensor_args.gathered_k.logical_shape()[1];
@@ -3970,9 +4012,10 @@ void apply_dynamic_local_n_runtime_args(
         "dynamic_local_n cannot serve a new length through the shared-K batch chain (one K head per chip)");
     const uint32_t Sq_chunk_t = args.get_q_chunk_size() / tt::constants::TILE_HEIGHT;
     const uint32_t num_q_chunks = tt::div_up(n_local_tiles, Sq_chunk_t);  // no joint chunks on this path
-    const std::vector<CoreCoord> physical_cores = sdpa_physical_cores(tensor_args.input_q.device(), layout.grid_size);
+    const std::vector<CoreCoord> physical_cores = sdpa_physical_cores(tensor_args.input_q.device(), cores);
     const RingJointQWorkPlan plan = build_q_work_plan(
         physical_cores,
+        layout.grid_size.x * layout.grid_size.y,
         B,
         NH,
         num_q_chunks,
@@ -3992,7 +4035,7 @@ void apply_dynamic_local_n_runtime_args(
     const uint32_t compute_static_mcast_q_count = layout.compute_active_ring_iter_mask + 1;
     std::vector<uint32_t> chain_args;
     for (uint32_t i = 0; i < num_cores; ++i) {
-        const CoreCoord core = {i % layout.grid_size.x, i / layout.grid_size.x};
+        const CoreCoord core = cores[i];
         const auto& work = plan.core_work[i];
         const uint32_t global_q_end = work.global_q_start + work.global_q_count;
 
