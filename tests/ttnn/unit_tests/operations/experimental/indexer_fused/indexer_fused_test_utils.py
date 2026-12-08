@@ -842,14 +842,20 @@ class IndexerCase:
             compute_kernel_config=self.compute_kernel_config,
         )
 
-    def call(self, op=None, **overrides):
-        """The op on the case's tensors; `overrides` replaces or adds keyword arguments (output_tensors, ...)."""
+    def positions(self, scalar=False):
+        """(slot_idx, kv_actual_global, valid_global) of the loaded chunk: the position tensors, or as host ints."""
+        if scalar:
+            kv, valid = self.schedule[self.chunk]
+            return (self.slot, kv, valid)
+        return (self.tt_slot, self.tt_kv_actual, self.tt_valid)
+
+    def call(self, op=None, *, scalar=False, positions=None, **overrides):
+        """The op on the case's tensors; `overrides` replaces or adds keyword arguments (output_tensors, ...). scalar:
+        pass the loaded chunk's positions as host ints instead of the position tensors; positions: pass these."""
         with oom_guard("op"):
             return (op or self.op)(
                 *self._weights(),
-                self.tt_slot,
-                self.tt_kv_actual,
-                self.tt_valid,
+                *(positions if positions is not None else self.positions(scalar)),
                 **{**self._kwargs(), "resources": self.resources, **overrides},
             )
 

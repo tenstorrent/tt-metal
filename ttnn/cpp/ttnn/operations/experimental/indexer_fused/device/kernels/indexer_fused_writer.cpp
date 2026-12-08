@@ -41,6 +41,7 @@ void kernel_main() {
     constexpr uint32_t cache_tile_bytes = get_compile_time_arg_val(ct::CACHE_TILE_BYTES);
     constexpr uint32_t weights_tile_bytes = get_compile_time_arg_val(ct::WEIGHTS_TILE_BYTES);
     constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(ct::POS_PAGE_BYTES);
+    constexpr bool pos_scalar = get_compile_time_arg_val(ct::POS_IS_SCALAR) != 0;
     constexpr uint32_t T_local_tiles = get_compile_time_arg_val(ct::T_LOCAL_TILES);
     constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(ct::MAILBOX_SLOT_BYTES);
     constexpr uint32_t meta_stride = get_compile_time_arg_val(ct::META_STRIDE);
@@ -86,13 +87,20 @@ void kernel_main() {
 
     cb_reserve_back(cb_meta_writer, 1);
     const uint32_t meta = get_write_ptr(cb_meta_writer);
-    const uint32_t pos_addr[3] = {slot_addr, kv_addr, valid_addr};
-    for (uint32_t k = 0; k < 3; ++k) {
-        const auto t = TensorAccessor(pos_args, pos_addr[k], pos_page_bytes);
-        noc_async_read(t.get_noc_addr(0), meta + k * meta_stride, sizeof(uint32_t));
+    // Positions: the values themselves in scalar mode, else element 0 of each position tensor (read every call).
+    const uint32_t pos_arg[3] = {slot_addr, kv_addr, valid_addr};
+    if constexpr (pos_scalar) {
+        for (uint32_t k = 0; k < 3; ++k) {
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta + k * meta_stride)[0] = pos_arg[k];
+        }
+    } else {
+        for (uint32_t k = 0; k < 3; ++k) {
+            const auto t = TensorAccessor(pos_args, pos_arg[k], pos_page_bytes);
+            noc_async_read(t.get_noc_addr(0), meta + k * meta_stride, sizeof(uint32_t));
+        }
+        noc_async_read_barrier();
+        invalidate_l1_cache();
     }
-    noc_async_read_barrier();
-    invalidate_l1_cache();
     auto word = [&](uint32_t k) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta + k * meta_stride)[0]; };
     const uint32_t slot = word(0);
     const uint32_t kv = word(1);

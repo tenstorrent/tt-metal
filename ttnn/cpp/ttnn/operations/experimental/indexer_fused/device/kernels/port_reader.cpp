@@ -49,6 +49,7 @@ void kernel_main() {
     constexpr uint32_t xtile_bytes = get_compile_time_arg_val(ct::XTILE_BYTES);
     constexpr uint32_t slot_tiles = get_compile_time_arg_val(ct::SLOT_TILES);
     constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(ct::POS_PAGE_BYTES);
+    constexpr bool pos_scalar = get_compile_time_arg_val(ct::POS_IS_SCALAR) != 0;
     constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(ct::MAILBOX_SLOT_BYTES);
     constexpr uint32_t meta_head_bytes = get_compile_time_arg_val(ct::META_HEAD_BYTES);
     constexpr uint32_t depth = get_compile_time_arg_val(ct::DEPTH);
@@ -83,10 +84,14 @@ void kernel_main() {
 
     cb_reserve_back(cb_port_meta, 1);
     const uint32_t meta = get_write_ptr(cb_port_meta);
-    const auto kv_t = TensorAccessor(pos_args, kv_addr, pos_page_bytes);
-    noc_async_read(kv_t.get_noc_addr(0), meta, sizeof(uint32_t));
-    noc_async_read_barrier();
-    invalidate_l1_cache();
+    if constexpr (pos_scalar) {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta)[0] = kv_addr;
+    } else {
+        const auto kv_t = TensorAccessor(pos_args, kv_addr, pos_page_bytes);
+        noc_async_read(kv_t.get_noc_addr(0), meta, sizeof(uint32_t));
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+    }
     const uint32_t kv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta)[0];
     const Geometry geo{G, p, S_t, Rb, ring != 0, rotation_tiles(kv, S, sp, s)};
 

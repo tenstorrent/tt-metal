@@ -16,6 +16,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
+#include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
@@ -70,9 +71,9 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
     const Tensor& wq_b,
     const Tensor& weights_proj,
     const Tensor& index_kv_cache,
-    const Tensor& slot_idx,
-    const Tensor& kv_actual_global,
-    const Tensor& valid_global,
+    const ttnn::experimental::IndexerFusedPosition& slot_idx,
+    const ttnn::experimental::IndexerFusedPosition& kv_actual_global,
+    const ttnn::experimental::IndexerFusedPosition& valid_global,
     const ttnn::experimental::IndexerFusedResources& resources,
     int32_t layer_idx,
     int32_t num_layers,
@@ -163,11 +164,14 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             wq_b (ttnn.Tensor): (Q, H * 128) TILE, DRAM interleaved, bfloat8_b or bfloat16.
             weights_proj (ttnn.Tensor): (Hs, H) bfloat16 TILE, DRAM interleaved.
             index_kv_cache (ttnn.Tensor): (U * L, 1, T_local, 128) bfloat8_b TILE in DRAM, written in place.
-            slot_idx (ttnn.Tensor): cache slot of the user, element 0 of a uint32 ROW_MAJOR DRAM interleaved tensor
-                (read on device).
-            kv_actual_global (ttnn.Tensor): global position of the chunk's first token, a multiple of 32 (read on
-                device, same format).
-            valid_global (ttnn.Tensor): global end of the chunk's valid tokens (read on device, same format).
+            slot_idx (ttnn.Tensor or int): cache slot of the user.
+            kv_actual_global (ttnn.Tensor or int): global position of the chunk's first token, a multiple of 32.
+            valid_global (ttnn.Tensor or int): global end of the chunk's valid tokens.
+
+            The three positions are all tensors or all ints; a mix raises ValueError. A tensor is uint32 ROW_MAJOR,
+            DRAM interleaved, and its element 0 is read on device every call, so a trace replay uses what the caller
+            wrote into it since the capture. An int is written into the program on every call and allocates nothing;
+            under trace capture its value is baked into the trace, like any other host argument.
 
         Keyword Args:
             resources (ttnn.experimental.IndexerFusedResources): the mesh's counters and mailboxes, from

@@ -39,6 +39,7 @@ void kernel_main() {
     constexpr uint32_t S = get_compile_time_arg_val(ct::S);
     constexpr uint32_t sp = get_compile_time_arg_val(ct::SP);
     constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(ct::POS_PAGE_BYTES);
+    constexpr bool pos_scalar = get_compile_time_arg_val(ct::POS_IS_SCALAR) != 0;
     constexpr uint32_t rope_rows = get_compile_time_arg_val(ct::ROPE_ROWS);
     constexpr uint32_t cs_depth = get_compile_time_arg_val(ct::CS_DEPTH);
     constexpr uint32_t row_blocks = get_compile_time_arg_val(ct::ROW_BLOCKS);
@@ -69,13 +70,18 @@ void kernel_main() {
         trans_addr = get_common_arg_val<uint32_t>(ca::TRANS_ADDR);
         const uint32_t p = get_common_arg_val<uint32_t>(ca::P);
         const uint32_t s = get_common_arg_val<uint32_t>(ca::S);
-        // Positions: read on device every call; the scratch word is the trans slot, overwritten by its round.
+        // Positions: the value itself in scalar mode, else read on device every call; the scratch word is the trans
+        // slot, overwritten by its round.
         cb_reserve_back(cb_trans, 1);
         const uint32_t scratch = get_write_ptr(cb_trans);
-        const auto kv_t = TensorAccessor(pos_args, kv_addr, pos_page_bytes);
-        noc_async_read(kv_t.get_noc_addr(0), scratch, sizeof(uint32_t));
-        noc_async_read_barrier();
-        invalidate_l1_cache();
+        if constexpr (pos_scalar) {
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[0] = kv_addr;
+        } else {
+            const auto kv_t = TensorAccessor(pos_args, kv_addr, pos_page_bytes);
+            noc_async_read(kv_t.get_noc_addr(0), scratch, sizeof(uint32_t));
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+        }
         const uint32_t kv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[0];
         // Rows p * Rb .. of this chip sit at table tile-rows u0 ..
         u0 = indexer_fused::update_rows(kv, S, sp, s) / 32 + p * Rb;
