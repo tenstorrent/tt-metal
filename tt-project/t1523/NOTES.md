@@ -146,3 +146,11 @@ State at 14:25 EST 12-08 (after the 5th compaction of run 5772):
 - Drafts of the two notes: sulphur-note-2pLs3.txt, sulphur-note-L.txt (each under 4,000 characters).
 Next: send both with `ttp note --to sulphur "$(cat <file>)"`, record the ids below, `ttp note` a progress line,
 tp-commit, result.json (status done, no_push, `message` for the chat).
+
+Notes to sulphur, sent 14:27 EST 12-08 (queued in the outbox as numbers 3 and 4; the daemon files them):
+- 2pLs3, option only: id a558dd1d68e75eee, stored 3947 characters, sha256 c7c9f06e6441 (draft sulphur-note-2pLs3.txt).
+- L, candidate with the pan finding: id c76d77cac17a3562, stored 3807 characters, sha256 6fb13a78d7ea (draft sulphur-note-L.txt).
+Status of a note: `ttp note --status <id>`.
+Left: result.json of run 5772 (status done, no_push). Nothing else is open in this task; the follow-ups are in result.json
+(colour trims for the 4+3 job, a moving-camera clip of 2pLs3, a start-pop measure and VBench on the pan clips).
+Machine-change ledger entries of this task still open: #8224 (link data/t1460/jitL, ends 12-11) and #8257 (round3 folder).
