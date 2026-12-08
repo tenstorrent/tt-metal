@@ -59,6 +59,14 @@ if os.environ.get("T1491_PROF"):
     PROF = importlib.util.module_from_spec(_ps)
     _ps.loader.exec_module(PROF)
     PROF.install()
+# task 1500: T1500_TELEM names telem1500.py; a host thread of this process reads the chips' telemetry (read-only)
+TELEM_MOD, TELEM = None, None
+if os.environ.get("T1500_TELEM"):
+    import importlib.util
+
+    _ts = importlib.util.spec_from_file_location("telem1500", os.environ["T1500_TELEM"])
+    TELEM_MOD = importlib.util.module_from_spec(_ts)
+    _ts.loader.exec_module(TELEM_MOD)
 PROF_NEED = float(os.environ.get("T1491_PROF_NEED", "350"))  # s left to start a further profiled clip (clip + CSV write)
 PROF_STOP = os.environ.get("T1491_PROF_STOP", "audio")  # a profiled clip ends when this section starts (after the last forward)
 
@@ -258,6 +266,8 @@ def _render(pipeline, c, req, image, first, last):
     req["kind"] = f"{scene}{mode}"
     steps, marks = [], {}
     t = time.perf_counter()
+    if TELEM:
+        TELEM.mark("render_start", phase=f"render:{name}", clip=name, pc0=round(t, 4))
 
     def on_event(ev):
         kind = type(ev).__name__
@@ -282,6 +292,8 @@ def _render(pipeline, c, req, image, first, last):
     steps_kw = {} if c["hyper"] else {"num_inference_steps": forwards + 1}  # the adapter runs its own grid
     out = pipeline(CASES[scene]["video_prompt"], seed=seed, on_event=on_event, **steps_kw, **pics, **REQUEST)
     call_s = time.perf_counter() - t
+    if TELEM:
+        TELEM.mark("render_end", phase="idle", clip=name, call_s=round(call_s, 3))
     video = out.video
     video = video.result() if hasattr(video, "result") else video
     video = np.ascontiguousarray(video)
@@ -492,8 +504,15 @@ def test_t1205(mesh_device):
     signal.signal(signal.SIGTERM, _term)
     ROOT.mkdir(parents=True, exist_ok=True)
     (ROOT / "stopped").unlink(missing_ok=True)
+    global TELEM
+    if TELEM_MOD:
+        TELEM = TELEM_MOD.start(os.environ["T1500_TELEM_OUT"], mesh_device.get_device_ids())
+        logger.info(f"T1500 telemetry: {'on, ' + str(len(TELEM.chips)) + ' chips' if TELEM.chips else 'off: ' + str(TELEM.off)}")
     try:
         _run(mesh_device)
     except (OutOfTime, KeyboardInterrupt) as e:
         (ROOT / "stopped").write_text(f"{type(e).__name__}: {e}\n")
         logger.warning(f"T1205 stopped: {type(e).__name__}: {e}")
+    finally:
+        if TELEM:  # the last read ends before the fixture closes the device
+            logger.info(f"T1500 telemetry stopped: {TELEM.stop()}")

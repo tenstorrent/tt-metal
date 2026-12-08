@@ -56,3 +56,23 @@ Next: (1) chip-id source for the Python mesh device; (2) write telem1500.py; (3)
 (env T1500_TELEM, profiler off); (4) names in run1500.sh / chain1500.sh / blx04-submit.sh, outputs under data/t1500;
 (5) CPU check: symbols resolve, instance_exists(0) False without a device; collect-only start shows the mesh
 parameters; (6) owners' answers once more, box-health, occupancy, device-lint, ONE 600 s job through the chain.
+
+## State at 03:44 PST (after compaction 4)
+Done since 03:38:
+- Chip ids of the open mesh: `mesh_device.get_device_ids()` (B/ttnn/core/distributed/distributed_nanobind.cpp:311).
+- A Python host thread does run during the forwards: execute_trace (B/ttnn/cpp/ttnn-nanobind/operations/trace.cpp:187,
+  guard :198), synchronize_device (device.cpp:761, guard :781), every op call (bind_function.hpp:83) and tensor moves
+  run under nb::gil_scoped_release. So the sampler uses CDLL (GIL released during each read), not PyDLL.
+- Bodies read: MetalContext::get_cluster B/tt_metal/impl/context/metal_context.cpp:557-560; instance_exists :390-393;
+  check_context_id :73-79 (TT_FATAL on an id out of range: only 0 is ever passed); Cluster::get_device_aiclk
+  B/tt_metal/llrt/tt_cluster.cpp:850-858 (get_chip(id)->get_clock(), a read, used once per chip at attach as a
+  cross-check of tag 14); TTDevice::get_firmware_telemetry_reader U/src/tt_device/tt_device.cpp:293-299;
+  ArcTelemetryReader::is_entry_available U/src/firmware_telemetry/arc_telemetry_reader.cpp:148-150 (map lookup).
+- telem1500.py written (py_compile ok): bind(), Sampler thread (attach with vtable guard, sweeps of dynamic tags about
+  1 /s during a render, 5 s idle, static tags before and after, json lines), __main__ = CPU proof.
+- drive_flash1500.py hooked: T1500_TELEM names telem1500.py; render_start / render_end marks; start in test_t1205 from
+  mesh_device.get_device_ids(); finally: TELEM.stop() before the fixture closes the device. Profiler stays off.
+- data/t1491: tree copy 254 M, jit 18 G (too big to copy under my 5 G cap).
+Next: (4) run1500.sh names + outputs under data/t1500, tree copy of my own (254 M) so the driver copy is not written
+into task 1491's folder; decide jit (read task 1491's warm cache in place); chain1500.sh, blx04-submit.sh names;
+(5) the two CPU checks; (6) answers once more, box-health, occupancy, device-lint, ONE 600 s job.
