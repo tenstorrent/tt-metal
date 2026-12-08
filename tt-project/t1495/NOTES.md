@@ -1,10 +1,67 @@
 # Task 1495 notes (head dip and repaint: the card's two-pass workflow on the authors' code on CPU)
 
-State on 2026-12-08 01:40 PST (run 5541). No clip rendered, no device job, no change to our tree.
+State on 2026-12-08 02:00 PST (run 5541). No clip rendered yet, no device job, no change to our tree.
+The ssh route to the Beanfield hosts is down (the user's Mac sleeps, back about 09:00 PST 12-08).
+
+## Orders in force
+- Spec of task 1495, as changed by the coordinator's update of 01:45 PST 12-08 (it wins where they differ):
+  at most 2 clips, both seed 43: arm W (the card's workflow as shipped, start picture also fed as
+  `ref_image_0`) first, arm N (reference node's picture taken out, what our tree runs) beside it on a
+  second host when one is free, never ahead of W. No seed-44 pair. Beanfield hosts only
+  (yyz2-d35u08, yyz2-d30u08, yyz2-d35u02), a clip may take up to 32 h there, state saved after each
+  forward. No exabox for these clips. One render a host; yyz2-d26u02 holds another render of ours.
+- Interim read: when pass 1 ends, decode its small latent as it is (896x512) and look at frames 0-24
+  (head over frames 1-8, shop sign at frames 12 and 24); note headed `ROWS head-dip authors-cpu interim`,
+  marked as the small pass, no verdict.
+- After the first forward: a note with the measured seconds a forward and the corrected estimate.
+- The detached render carries a model-free watcher that reads Quad's row for its host every 5 min;
+  when the row turns busy or a team asks the box back, the running forward's state saves and it stops;
+  then a note to Quad and a resume elsewhere.
+- Outcomes are in Addendum 18 of the rule file (below).
 
 ## Done
-- `wf1495.py`, `sub1495.py`: read the card's workflow file as data (`python3 -I -B`).
-  Run: `python3 -I -B tt-project/t1495/sub1495.py /home/smarton/fasth3/data/t1125/card/workflow/H3_Turbo_2Pass_ErosMax_v1_simple_v4b.json "Two-pass"`.
+1. Rule addendum (cell `rule-addendum`): Addenda 17 (01:38 PST) and 18 (about 01:55 PST) appended to
+   `/home/smarton/fasth3/private/head-dip/RULE.txt`; 630 lines, sha256
+   `e5d9b3d16972d9162f28d52fbc53b07af44a9ccf62103c975d1b94200c31bbaa`. Never rewrite that file.
+   Thresholds: dips at D >= 6 px, clean under 3 px, between is 'between'; background lost at sign-window
+   flicker over 1.0 grey level a frame or a repaint by eye. Small-pass windows = the 1344x768 windows x 2/3
+   (sign window 767,200,128; fur window 67,220,213,160, margin 11); a D there is in small-clip pixels and
+   also times 1.5, marked.
+2. Driver (cell `driver-smoke`): `ref1495.py` (commit 23da5d86eb77, then `--decode-p1` added).
+   `--arm N|W`, `--split-attn`, `--tokens-only`, `--decode-p1`, `--max-forwards N` (exit 7 after N new
+   forwards), `REF1495_DEADLINE` (exit 8), `REF1495_YIELD_CMD` (exit 9). Each forward's state is saved as
+   `{p1,p2}-fwd-{n}.npy/.json` and replayed on a resume. Defaults are the card's: seed 43, 896x512 then
+   1344x768, 243 frames, lcm, 8 steps `simple`, 3 refines `linear_quadratic` at denoise 0.3, shift 12 (video)
+   and 3 (audio), fp32, whole flow under `torch.inference_mode()`.
+   `--decode-p1`: after pass 1, drops the diffusion model, decodes `p1-latent-video` whole to
+   `frames-p1/NNNN.png` and writes `frames-p1.json`; the model loads again for pass 2 (about 1 min).
+   Compiled only; first real run is on the render host.
+3. Smoke on blx04 (4 threads, through `fasth3-cpu`, `smoke1495.sh`; logs `smoke-N.log`, `smoke-W.log`):
+   - arm N, tiny (192x128 then 320x192, 22 frames, seed 43): exit 7 as designed; model loaded in 28 s
+     (75.5 GB held, 113.0 GB peak); pass-1 sigmas 1.0, 0.988235, 0.972973, 0.952381, 0.923077, 0.878049,
+     0.8, 0.631579, 0.0; forward 1 of 8 in 99 s; 151 s in all.
+   - arm W, `--tokens-only`: exit 0 in 40 s; node 11 reached the tokenizer with 1 reference item
+     (image, 1x128x192x3); the token list has 265 entries, 264 ints and 1 image entry. So the tokenizer
+     puts the picture in even though the prompt has no `<Picture 1>` tag.
+   - blx04 compute used: about 3.5 of the 10 minutes allowed.
+   - Not proven yet: arm W's text-encoder forward with the picture, and a forward with `minimax_refs`.
+     Both come in the first minutes on the render host.
+4. Weight files (published sha256 by Hugging Face metadata; sizes match the local files):
+   - v1t: `TenStrip/10Eros-Max@e2411fbe43e7a4629e271aba9aad68fe3a5c0137`
+     `10Eros_Max_8stepTurbo_v1.0_hybrid.safetensors`, 40,222,982,712 bytes,
+     `204b9a5de0284e15f9c539a67bb82cf8cd39a8050041d0c859aae7cfbbdb476b` (`tt-project/t1437/bffetch1437.sh:82`).
+   - text encoder: `Comfy-Org/MiniMax-H3@4b53a35191437de05370da548e59aeabe2a5a09a`
+     `text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors`,
+     `600d567f6a9629c8574e8e7041b199bdd9c59a986afa7906910a81919610607d`.
+   - video VAE: same repo, `vae/minimax_h3_video_vae_fp16.safetensors`,
+     `7c1f131492e7eddacaac9069a61b81bdd39de5cc96561e677c5eab1cdce5e522`.
+   - audio VAE: same repo, `vae/minimax_h3_audio_vae_fp32.safetensors`,
+     `8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48`.
+   - upscaler: `LBH-123-AI/Minimax_h3_latent_Upscaler@85a0187096046badc0a71ab6bd6be182ab06c0f4`
+     `minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`,
+     364,308,928 bytes, `6e0f35692784ba2376704a48a90fb07f90aef76ef21200d5525d6627a54fe909`.
+   On the render host each file is fetched by curl from these pinned revisions and checked by sha256 there
+   (as `tt-project/t1437/bffetch1437.sh:75-87` does); the check lines go in the job log.
 
 ## Findings (sources: the workflow file and the ComfyUI node source)
 1. The card's workflow as written feeds the start picture as a reference image.
@@ -13,27 +70,49 @@ State on 2026-12-08 01:40 PST (run 5541). No clip rendered, no device job, no ch
    (`ImageResizeKJv2`: the start picture cropped to the final size); the video VAE and the audio
    VAE are connected; width and height are the pass-1 size. Its conditioning (with `minimax_refs`)
    goes through both `MiniMaxH3AddGuide` nodes (181, 182) to both passes.
-   Node source: `/home/smarton/fasth3/data/t1125/comfyui/comfy_extras/nodes_minimax_h3.py:307-382`
-   (a "match" reference is scaled to the generation area, VAE-encoded into one latent frame,
-   and passed to the tokenizer as `minimax_ref_items`).
-   Task 1342's driver (`tt-project/t1342/ref1342.py`) and 1437's two-pass path call node 11 with
-   no reference: that is arm N, what our tree runs. Arm W adds `ref_images={"ref_image_0": pic}`,
-   `vae`, `audio_vae`, "match".
-   Not read yet: how the tokenizer presents a reference when the prompt has no `<Picture 1>` tag.
-2. Time for one 10 s clip (243 frames = 72 latent frames) on CPU, fp32, dense: ESTIMATE.
-   - Pass 1 (896x512): 32,256 tokens a forward, the same count as the 107-frame 1344x768 forwards
-     measured at 4,161-4,572 s each on Beanfield hosts at 26 threads (tasks 1417, 1436, 1437).
-     8 forwards: about 9.6 h.
-   - Pass 2 (1344x768): 72,576 tokens, never run. By operation count about 3.85 times a pass-1
-     forward: about 4.6 h each, 13.8 h for 3.
-   - Decode about 1.1 h (107 frames took 1,716 s in task 1417), text encode and upscaler 0.3-0.5 h.
-   - Total about 25 h a clip on a Beanfield host. An exabox node (56-64 cores) is unmeasured for
-     this code; perhaps half, 12 h or more. The spec's cap is 8 h a clip.
-   - Memory: unchunked attention at 72,576 tokens needs about 1.2 TB (56 heads x 72,576^2 x 4
-     bytes); pass 2 needs ComfyUI's split attention (`--use-split-cross-attention`, same maths).
-     Peak memory of the 107-frame runs is not on record.
+   Node source: `/home/smarton/fasth3/data/t1125/comfyui/comfy_extras/nodes_minimax_h3.py:307-382`.
+   Tasks 1342 and 1437 called node 11 with no reference: that is arm N, what our tree runs
+   (our request checks refuse reference pictures with a start picture, `policy.py:635`).
+2. Attention on CPU: `comfy/ldm/minimax/model.py:207` calls `optimized_attention`; with the driver's
+   options (`--cpu --fp32-unet --fp32-vae --fp32-text-enc --disable-dynamic-vram`) that is ComfyUI's
+   `attention_sub_quad` (sliced by memory, same arithmetic), not one unsliced product. The 22-frame and
+   107-frame runs of tasks 1342 and 1437 ran the same function. So the earlier worry (1.2 TB for pass 2)
+   does not hold as written; pass-2 memory is still unmeasured. `--split-attn` (`attention_split`) stays
+   an option if pass 2 runs out of memory. The card's block-sparse attention (10%) runs on CUDA only; the
+   CPU run is full attention. A verdict says which attention ran.
+3. Time for one 10 s clip (243 frames = 72 latent frames), fp32, ESTIMATE:
+   - Pass 1 (896x512): 32,256 tokens a forward, the same count as the 107-frame 1344x768 forwards measured
+     at 4,161-4,572 s each on Beanfield hosts at 26 threads (`tt-project/t1437/STATE.md:16`). 8 forwards:
+     about 9.6 h.
+   - Pass 2 (1344x768): 72,576 tokens, never run. By operation count about 3.85 times a pass-1 forward:
+     about 4.6 h each, 13.8 h for 3.
+   - Small-pass interim decode about 0.5 h; final decode 1.1 h or more (107 frames at 1344x768 took 1,716 s;
+     243 frames is 2.27 times the pixels, its memory peak is not known); text encode, guides, upscaler
+     0.3-0.5 h.
+   - Total about 25 h a clip at 26 threads (28 threads on cores 4-31: perhaps 7% less).
+   - Memory: the 107-frame render held 87 GB (`tt-project/t1437/STATE.md:65`).
 
-## Next step
-- Step 1: append Addendum 17 to `/home/smarton/fasth3/private/head-dip/RULE.txt`.
-- Step 2: `ref1495.py` (two arms), weight sha256 table, load proof under 10 min on blx04.
-- Hand-off: the estimate is over the 8-hour cap, which this task cannot widen.
+## Beanfield procedure (from records; scripts not written yet)
+- Model: `tt-project/t1469/bean/go1469.sh` (box checks, Quad note, change record, staging, start by
+  `ttp detach --remote <box> --dir <T>/detach <name> -- env CPUS=4-31 THREADS=28 bash <T>/bin/job.sh`,
+  guard and watch), with `job1469.sh`, `stage1469.sh`, `watch1469.sh`, `watchdog1469.sh`, `busy1469.sh`.
+  On-box fetch as `tt-project/t1437/bffetch1437.sh` (venv, ComfyUI tarball checked by sha256, weights by curl).
+- Folder on the box: `/mnt/raid/smarton/fasth3-t1495` (never `/`). Cores 4-31, 28 threads (off 0-3 and 32-35;
+  weka polls on cores 1 and 2). At least 220 GB of memory available and 150 GB of disk free.
+- Before each start: Quad's row free in `/home/smarton/quad/results/yyz2-803/box-status.tsv`, tt-buddy's
+  `/home/smarton/tt-buddy-work/tt-project/state/free-device-boxes.json`, `ttp occupancy <box> --step test`,
+  `ttp machines change list` (task 1469 may hold yyz2-d30u08), `lsblk` and `df` on the box.
+  Note to Quad before the start and at the end; `ttp machines change add <box> "task 1495: ..." --undo
+  "ssh <box> rm -rf /mnt/raid/smarton/fasth3-t1495" --expires 3d`.
+- Route ports on blx04's loopback: yyz2-d30u08 2251, yyz2-d35u02 2252, yyz2-d35u08 2253 (yyz2-d26u02 2254 is
+  not for this task). Probe: `ss -ltn | grep -Eq '127\.0\.0\.1:225[1-3] '`.
+
+## Exact next step
+1. Write `tt-project/t1495/bean/` (go, stage, job with one forward a piece and the 5-minute watcher on
+   Quad's row, status), from task 1469's scripts; `bash -n`, `ttp killscan`, commit.
+2. When the route is back: start arm W (`--arm W --decode-p1`) on the first free allowed host; after forward 1
+   note the seconds a forward; start arm N on a second host when one is free.
+3. After pass 1 of a clip: fetch `frames-p1/0000-0024.png`, read them, send the interim note.
+4. Finished clips: measures (D on frames 1-8, sign-window and leaves flicker, background kept, luma and detail
+   at frames 0, 8, 24, 120), played with the 8x difference video, then the outcome by Addendum 18 and the
+   notes headed `ROWS head-dip authors-cpu`. Remove everything from the hosts; end notes to Quad.

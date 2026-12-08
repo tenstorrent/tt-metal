@@ -1,0 +1,17 @@
+[09:44:08Z +     0s] ref1495 arm W: 22 frames, 192x128 then 320x192, seed 43, 4 threads
+[09:44:08Z +     0s] p1 start noise: p1-noise-video (1, 24, 7, 8, 12) sha256 e5af0bea59a649fa; p1-noise-audio (1, 32, 2, 37) sha256 f3829e67f07dbc92
+[09:44:08Z +     0s] p1 step noise 0: p1-stepnoise0-video (1, 24, 7, 8, 12) sha256 a8386277e1066710; p1-stepnoise0-audio (1, 32, 2, 37) sha256 a3f067f03cf4a7ea
+[09:44:08Z +     0s] p1 step noise 1: p1-stepnoise1-video (1, 24, 7, 8, 12) sha256 5d8a060cae782faa; p1-stepnoise1-audio (1, 32, 2, 37) sha256 1ac041f10f6ad910
+[09:44:08Z +     0s] p1 step noise 2: p1-stepnoise2-video (1, 24, 7, 8, 12) sha256 c533d6c576810507; p1-stepnoise2-audio (1, 32, 2, 37) sha256 ab27620434c02bb6
+[09:44:08Z +     0s] p1 step noise 3: p1-stepnoise3-video (1, 24, 7, 8, 12) sha256 26a275171eaa367b; p1-stepnoise3-audio (1, 32, 2, 37) sha256 4502978a2d35c5ed
+[09:44:08Z +     0s] p1 step noise 4: p1-stepnoise4-video (1, 24, 7, 8, 12) sha256 15c2db8543ca5dbd; p1-stepnoise4-audio (1, 32, 2, 37) sha256 fef07a822bb4e08c
+[09:44:08Z +     0s] p1 step noise 5: p1-stepnoise5-video (1, 24, 7, 8, 12) sha256 b0c0b23e67bd5c0b; p1-stepnoise5-audio (1, 32, 2, 37) sha256 f37d3383f51e686f
+[09:44:08Z +     0s] p1 step noise 6: p1-stepnoise6-video (1, 24, 7, 8, 12) sha256 f60b1632119dfcda; p1-stepnoise6-audio (1, 32, 2, 37) sha256 d45a1a7fb23633b2
+[09:44:08Z +     0s] p2 start noise: p2-noise-video (1, 24, 7, 12, 20) sha256 89c79e756d232112; p2-noise-audio (1, 32, 2, 37) sha256 9eb3d53525ef7cbb
+[09:44:08Z +     0s] p2 step noise 0: p2-stepnoise0-video (1, 24, 7, 12, 20) sha256 f7ef60e9713d991b; p2-stepnoise0-audio (1, 32, 2, 37) sha256 ec98e3a7d948aa96
+[09:44:08Z +     0s] p2 step noise 1: p2-stepnoise1-video (1, 24, 7, 12, 20) sha256 104b5cb90d3aa55a; p2-stepnoise1-audio (1, 32, 2, 37) sha256 b5b73cf6fbbe1f76
+[09:44:08Z +     0s] loading the text encoder
+[09:44:34Z +    26s] text encoder loaded; process memory 48.5 GB now, 96.4 GB peak
+[09:44:38Z +    30s] node 11 reached the tokenizer with 1 reference item(s): [('image', (1, 128, 192, 3))]
+[09:44:38Z +    30s] tokens['qwen3vl_32b']: 265 entries, kinds {'int': 264, 'dict:image': 1}
+[09:44:38Z +    30s] REF1495 tokens ok

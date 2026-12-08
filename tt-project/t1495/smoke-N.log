@@ -1,0 +1,21 @@
+[09:41:38Z +     0s] ref1495 arm N: 22 frames, 192x128 then 320x192, seed 43, 4 threads
+[09:41:38Z +     0s] p1 start noise: p1-noise-video (1, 24, 7, 8, 12) sha256 e5af0bea59a649fa; p1-noise-audio (1, 32, 2, 37) sha256 f3829e67f07dbc92
+[09:41:38Z +     0s] p1 step noise 0: p1-stepnoise0-video (1, 24, 7, 8, 12) sha256 a8386277e1066710; p1-stepnoise0-audio (1, 32, 2, 37) sha256 a3f067f03cf4a7ea
+[09:41:38Z +     0s] p1 step noise 1: p1-stepnoise1-video (1, 24, 7, 8, 12) sha256 5d8a060cae782faa; p1-stepnoise1-audio (1, 32, 2, 37) sha256 1ac041f10f6ad910
+[09:41:38Z +     0s] p1 step noise 2: p1-stepnoise2-video (1, 24, 7, 8, 12) sha256 c533d6c576810507; p1-stepnoise2-audio (1, 32, 2, 37) sha256 ab27620434c02bb6
+[09:41:38Z +     0s] p1 step noise 3: p1-stepnoise3-video (1, 24, 7, 8, 12) sha256 26a275171eaa367b; p1-stepnoise3-audio (1, 32, 2, 37) sha256 4502978a2d35c5ed
+[09:41:38Z +     0s] p1 step noise 4: p1-stepnoise4-video (1, 24, 7, 8, 12) sha256 15c2db8543ca5dbd; p1-stepnoise4-audio (1, 32, 2, 37) sha256 fef07a822bb4e08c
+[09:41:38Z +     0s] p1 step noise 5: p1-stepnoise5-video (1, 24, 7, 8, 12) sha256 b0c0b23e67bd5c0b; p1-stepnoise5-audio (1, 32, 2, 37) sha256 f37d3383f51e686f
+[09:41:38Z +     0s] p1 step noise 6: p1-stepnoise6-video (1, 24, 7, 8, 12) sha256 f60b1632119dfcda; p1-stepnoise6-audio (1, 32, 2, 37) sha256 d45a1a7fb23633b2
+[09:41:38Z +     0s] p2 start noise: p2-noise-video (1, 24, 7, 12, 20) sha256 89c79e756d232112; p2-noise-audio (1, 32, 2, 37) sha256 9eb3d53525ef7cbb
+[09:41:38Z +     0s] p2 step noise 0: p2-stepnoise0-video (1, 24, 7, 12, 20) sha256 f7ef60e9713d991b; p2-stepnoise0-audio (1, 32, 2, 37) sha256 ec98e3a7d948aa96
+[09:41:38Z +     0s] p2 step noise 1: p2-stepnoise1-video (1, 24, 7, 12, 20) sha256 104b5cb90d3aa55a; p2-stepnoise1-audio (1, 32, 2, 37) sha256 b5b73cf6fbbe1f76
+[09:41:38Z +     0s] start picture (1, 1088, 1920, 3) -> (1, 192, 320, 3), kept as start-picture.png
+[09:41:43Z +     6s] p1 guide at frame 0: p1-keyframe0-latent (1, 24, 1, 8, 12) sha256 aab30d2e965943b6 in 1 s; process memory 10.3 GB now, 15.0 GB peak
+[09:41:45Z +     7s] p2 guide at frame 0: p2-keyframe0-latent (1, 24, 1, 12, 20) sha256 4c1653db7611e65f in 1 s; process memory 10.2 GB now, 15.0 GB peak
+[09:41:47Z +     9s] output heads: 1 per stream as the file declares (video_out rows 96)
+WARNING:root:unet unexpected: ['adaln_basis', 'adaln_mean']
+[09:42:14Z +    36s] diffusion model loaded in 28 s; process memory 75.5 GB now, 113.0 GB peak
+[09:42:14Z +    36s] p1 sigmas [1.0, 0.988235, 0.972973, 0.952381, 0.923077, 0.878049, 0.8, 0.631579, 0.0]
+[09:43:55Z +   137s] p1 forward 1/8 computed in 99 s: p1-fwd-0 (1, 1, 18496) sha256 81285cda62e2ac7f; process memory 75.6 GB now, 113.0 GB peak
+[09:43:55Z +   137s] p1 forward 2/8 is left for the next piece (exit 7); process memory 75.6 GB now, 113.0 GB peak

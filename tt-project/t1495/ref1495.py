@@ -89,6 +89,7 @@ p.add_argument("--ref-image")
 p.add_argument("--arm", choices=("N", "W"), default="N")
 p.add_argument("--split-attn", action="store_true")
 p.add_argument("--tokens-only", action="store_true")
+p.add_argument("--decode-p1", action="store_true", help="after pass 1, decode its small latent as it is to frames-p1/ (the interim read)")
 a = p.parse_args()
 assert not a.ref_image or a.one_pass, "--ref-image needs --one-pass"
 assert a.arm == "N" or (a.image and not a.one_pass and not a.ref_image), "arm W is the two-pass start-picture workflow"
@@ -589,6 +590,31 @@ def stage_upscale():
     gc.collect()
 
 
+def stage_decode_p1():
+    """The interim read: pass 1's small latent decoded as it is. The diffusion model is dropped first and loads again for pass 2."""
+    from PIL import Image
+
+    if have("frames-p1.json"):
+        return
+    MODEL[0] = None
+    gc.collect()
+    comfy.model_management.unload_all_models()
+    video = load("p1-latent-video").float()
+    vae = load_vae(a.vae)
+    t = time.time()
+    images = vae.decode(video)
+    if len(images.shape) == 5:
+        images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
+    os.makedirs(path("frames-p1"), exist_ok=True)
+    for i, frame in enumerate(images):
+        Image.fromarray((frame.clamp(0, 1) * 255.0).round().byte().cpu().numpy()).save(path(f"frames-p1/{i:04d}.png"))
+    say(f"pass 1 decoded as it is: {tuple(images.shape)} in {time.time() - t:.0f} s; " + mem())
+    save_json("frames-p1.json", {"frames": int(images.shape[0]), "size": [int(images.shape[2]), int(images.shape[1])],
+                                 "decode_seconds": round(time.time() - t, 1)})
+    del vae, images
+    gc.collect()
+
+
 def stage_decode():
     from PIL import Image
 
@@ -642,6 +668,7 @@ with torch.inference_mode():
     else:
         if not have("p1-done.json"):
             run_pass("p1", empty("p1"), cs.BasicScheduler.execute(model(), a.p1_scheduler, a.steps, 1.0).args[0])
+        (stage_decode_p1() if a.decode_p1 else None)
         stage_upscale()
         if not have("p2-done.json"):
             latent2 = lt.LTXVConcatAVLatent.execute({"samples": load("p2-up-video").float()},
