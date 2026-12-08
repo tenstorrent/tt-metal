@@ -1,0 +1,1 @@
+VBench rows read: 10 s subject -0.0003 (tolerated miss, dense spread 0.0005), 15 s imaging -0.00084 (miss, dense spread 0.00077), the other four not below dense

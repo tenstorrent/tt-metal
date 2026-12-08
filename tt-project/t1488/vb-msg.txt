@@ -1,0 +1,1 @@
+VBench (3-seed means, with / without the rung): 10 s subject 0.9745 / 0.9748 (a tolerated miss: -0.0003 inside the dense spread of 0.0005), background 0.9843 / 0.9839, imaging 0.7842 / 0.7837; 15 s subject 0.9734 / 0.9725, background 0.9821 / 0.9814, imaging 0.7871 / 0.7879 (a miss: -0.00084 against a dense spread of 0.00077).

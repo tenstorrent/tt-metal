@@ -19,7 +19,11 @@ mkdir -p $S
 [ -s $S/landed-15s.sha ] && { echo "both cells are landed: nothing to push"; exit 7; }
 if [ -s $S/landed-10s.sha ]; then
   st=15s; N=1; B=ttp/t1488-flash-dense-matmul-block-table-floor-on--land15
-  REV=398c2153512f35a9cd34cfb49acd6bda95ce1f67; TEST=59c3debd2a7dbb6e6e3137a5be85a105c220bf7e
+  REV=c6ef2107d5318f950443efafdc0553c8b9e2fefa; TEST=59c3debd2a7dbb6e6e3137a5be85a105c220bf7e
+  # VBench (run 5616): imaging_quality of this cell is a MISS by RULE-port-add3-1488.txt (-0.00084 against a dense
+  # spread of 0.00077). It lands only on the coordinator's word; the run that reads that word touches the file.
+  [ -e $S/vb15.go ] || { echo "the 15 s cell waits on the coordinator's word on its VBench imaging_quality miss" \
+                              "(-0.00084 against a dense spread of 0.00077): once the spec carries it, touch $S/vb15.go"; exit 3; }
 else
   st=10s; N=5; B=ttp/t1488-flash-dense-matmul-block-table-floor-on--land
   REV=ef3e3b2b214ce498bc0e30a6fbd1a1d31adfd483; TEST=bd5a77207f8c1aa422ae811775745e3a4fe2307e

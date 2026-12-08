@@ -6,7 +6,7 @@ Off switch: MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load.
 
 Warm-up: rung 77824 is one more rung to warm after the switch to Flash; a first cold request on it drops the warm denoise traces once. Its warm-up time and memory were not measured on a device.
 
-Picture, with the rung / without (3-seed means): text flicker 0.166 / 0.162, leaves 0.164 / 0.158, pulse 0.0356 / 0.0363, held frames 9.7 / 11.3 %, last frame against the last picture 34.24 / 34.23 dB, background kept 0.759 / 0.759. Crops: same scene and motion, poses a few pixels apart mid-clip, no new artifact. VBench rows are not in yet: no scoring host answered; they follow.
+Picture, with the rung / without (3-seed means): text flicker 0.166 / 0.162, leaves 0.164 / 0.158, pulse 0.0356 / 0.0363, held frames 9.7 / 11.3 %, last frame against the last picture 34.24 / 34.23 dB, background kept 0.759 / 0.759. Crops: same scene and motion, poses a few pixels apart mid-clip, no new artifact. VBench (3-seed means, with / without): subject consistency 0.9745 / 0.9748 (0.0003 lower, inside the 0.0005 by which two runs without the floor differ), background consistency 0.9843 / 0.9839, imaging quality 0.7842 / 0.7837.
 
 Pre-commit: hook check-models-do-not-import-tests was skipped (it fails on the base in models/tt_dit/tools/diffvae_bench.py, not on this change); all other hooks ran.
 
