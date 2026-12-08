@@ -64,6 +64,57 @@ inline void llk_math_matmul_init_impl(
         in0_tensor_shape, in1_tensor_shape, transpose, ct_dim, rt_dim);
 }
 
+// Whether a CB of the kernel holds a 32-bit format: unpack_src_format lists every CB, outputs included.
+constexpr bool llk_math_matmul_kernel_has_32bit_cb() {
+#if defined(UCK_CHLKC_MATH) || defined(UCK_CHLKC_UNPACK)
+    for (const std::uint8_t f : unpack_src_format) {
+        if (matmul_format_is_32bit(static_cast<DataFormat>(f))) {
+            return true;
+        }
+    }
+    return false;
+#else
+    return true;
+#endif
+}
+
+// The tile_mop argument for a kernel's k steps per DEST section and output format; 0 and Invalid when unknown, which takes
+// matmul_plain_row_form.
+template <bool row_mop, std::uint32_t kt_per_section, DataFormat out_format>
+constexpr bool llk_math_matmul_tile_mop() {
+    if constexpr (kt_per_section == 0) {
+        return !row_mop &&
+               !matmul_plain_row_form<MATH_FIDELITY, DST_SYNC_MODE, DST_ACCUM_MODE>(llk_math_matmul_kernel_has_32bit_cb());
+    } else {
+        return !row_mop &&
+               !matmul_math_row_form<MATH_FIDELITY, DST_SYNC_MODE, DST_ACCUM_MODE, kt_per_section, out_format>();
+    }
+}
+
+// The half_end_fold argument for a kernel's math fidelity, k steps per DEST section, operand and output formats (see matmul_half_end_fold);
+// kernels that pass no formats keep the end op. block_rt, block_ct and block_kt (optional keys of the caller, 0 keep today's code) name the block,
+// for the cells where the fold reads slower (matmul_end_fold_off_cells).
+template <
+    bool row_mop,
+    MathFidelity math_fidelity,
+    std::uint32_t kt_per_section,
+    DataFormat out_format,
+    DataFormat in0 = DataFormat::Invalid,
+    DataFormat in1 = DataFormat::Invalid,
+    std::uint32_t block_rt = 0,
+    std::uint32_t block_ct = 0,
+    std::uint32_t block_kt = 0>
+constexpr bool llk_math_matmul_half_end_fold() {
+    if constexpr (block_rt != 0 && block_ct != 0 && block_kt != 0 && in0 != DataFormat::Invalid && in1 != DataFormat::Invalid) {
+        return llk_math_matmul_tile_mop<row_mop, kt_per_section, out_format>() &&
+               matmul_half_end_fold_block<math_fidelity, DST_SYNC_MODE, DST_ACCUM_MODE, kt_per_section, out_format, in0, in1, block_rt, block_ct, block_kt>();
+    } else {
+        return llk_math_matmul_tile_mop<row_mop, kt_per_section, out_format>() &&
+               matmul_half_end_fold<math_fidelity, DST_SYNC_MODE, DST_ACCUM_MODE, kt_per_section, out_format, in0, in1>();
+    }
+}
+
+
 template <
     MathFidelity math_fidelity,
     int THROTTLE_LEVEL = 0,
