@@ -132,8 +132,8 @@ Next, in order:
    under 4,000 characters, ending `[Authored by AI]`; record the ids here.
 3. tp-commit all t1523 files (`tp-commit --check` lists none of ours); result.json with `message`, cells, no_push.
 
-State at 14:25 EST 12-08 (after the 5th compaction of run 5772):
-- Step 1 of the list above is done: /home/smarton/fasth3/private/eros-adapters/round3/TABLE.txt (written 14:10 EST).
+State at 14:07 EST 12-08 (after the 5th compaction of run 5772; an earlier copy of this line said 14:25, wrong):
+- Step 1 of the list above is done: /home/smarton/fasth3/private/eros-adapters/round3/TABLE.txt (written 14:02 EST).
 - Head sheets (sheet3-1523.sh): round3/sheets/head-served2p-vs-2pLs3-s{44,42,43}.jpg, frames 0 1 2 3 4 8, served
   two-pass on top, 2pLs3 below. The served head sinks over frames 1-4 and comes back by frame 8 (seeds 44 and 43;
   little on 42). 2pLs3 does not sink, but it leaves the start picture in one step: the eyes snap open between
@@ -147,7 +147,7 @@ State at 14:25 EST 12-08 (after the 5th compaction of run 5772):
 Next: send both with `ttp note --to sulphur "$(cat <file>)"`, record the ids below, `ttp note` a progress line,
 tp-commit, result.json (status done, no_push, `message` for the chat).
 
-Notes to sulphur, sent 14:27 EST 12-08 (queued in the outbox as numbers 3 and 4; the daemon files them):
+Notes to sulphur, sent 14:09 EST 12-08 (an earlier copy of this line said 14:27, wrong) (queued in the outbox as numbers 3 and 4; the daemon files them):
 - 2pLs3, option only: id a558dd1d68e75eee, stored 3947 characters, sha256 c7c9f06e6441 (draft sulphur-note-2pLs3.txt).
 - L, candidate with the pan finding: id c76d77cac17a3562, stored 3807 characters, sha256 6fb13a78d7ea (draft sulphur-note-L.txt).
 Status of a note: `ttp note --status <id>`.
