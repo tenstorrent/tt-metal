@@ -44,8 +44,9 @@ from models.demos.deepseek_v3_d_p.utils.transformer_helpers import execute_tail_
 CONFIG = mistral_large_4_hf_config()
 ADAPTER = MistralLarge4Adapter()
 CHECKPOINT_DIR = Path(ADAPTER.hf_model_path)
-TRACE_ROOT = Path("/mnt/weka/model-weights/llm/ref-data/debug_traces/mistral_large_4")
-TRACE_DIR = TRACE_ROOT / "vllm-97854ebb-8193tok"
+# The adapter's golden trace (PREFILL_TRACE_DIR overrides); its reader, debug_trace_io.py, sits one level up.
+TRACE_DIR = Path(os.environ.get("PREFILL_TRACE_DIR") or ADAPTER.test_prefill_trace_default)
+TRACE_ROOT = TRACE_DIR.parent
 MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
 
 MESH_SHAPE, SP_AXIS, TP_AXIS = (4, 4), 0, 1
