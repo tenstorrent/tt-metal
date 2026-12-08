@@ -24,10 +24,11 @@ trace is the adapter's (``test_prefill_trace_default``, PREFILL_TRACE_DIR overri
   expert scores can differ.
 
 Bars: the values below are regression bounds set under the device values the work notes record (.2.20), not
-accuracy bars; the owner sets those. ``LAYER_BOUNDS`` lowers a bound for the layers whose device value sits under it,
-each beside the stored-format oracle (weights as the cache stores them) it is judged against. The reference self-noise beside them is the HF-pinned CPU oracle against the same
-trace on the same rows (reference/mistral_large_4/tests/test_golden_trace.py): how close an fp32 implementation of the
-model's semantics gets to vLLM's bf16 / fp8 numerics.
+accuracy bars; the owner sets those. The reference self-noise beside the global bounds is the HF-pinned CPU oracle
+against the same trace on the same rows (reference/mistral_large_4/tests/test_golden_trace.py): how close an fp32
+implementation of the model's semantics gets to vLLM's bf16 / fp8 numerics. ``LAYER_BOUNDS`` lowers a bound for the
+layers whose device value sits under it, each beside the stored-format oracle (weights as the cache stores them) it is
+judged against.
 
 Rows: one layer per item, ``layer`` over all 72 layers so the sweep extends as the cache fills. A row skips when its
 layer is not in the cache.
@@ -100,12 +101,15 @@ MIN_SELECTION_OVERLAP = 0.96  # device 0.96823 (layer 1) .. 0.98569; oracle 0.97
 MIN_EXPERT_AGREEMENT = 0.975  # device 0.98206 (layer 35) .. 0.99596; oracle 0.9872 (35) .. 0.9971
 
 # Per-layer regression bounds where a layer's device value sits under the bound above: each is its device value
-# (.2.20 / .2.23 sweeps, 7680 rows, deterministic over repeats) floored to 4 decimals. Beside each: device; the oracle
-# with weights in the cache's stored formats (bfp4 routed experts, bf8 shared expert and attention / indexer weights,
-# bf16 kv_a), the reference this cache can reach; and the exact-weight oracle. Update and output follow the
-# stored-format oracle (bfp4 experts, by design). Selection overlap on 8, 10 and 71 stays under it: on 8 and 10 the
-# indexer score op's LoFi with a bf16 head sum (.2.24), on 71 not diagnosed. Regression bounds only; the owner sets
-# the accuracy bars.
+# (.2.20 / .2.23 sweeps, 7680 rows) floored to 4 decimals. They are snapshot regression bounds with effectively zero
+# headroom by design: any value below the recorded one fails. Repeats were shown bit-identical on layers 8, 52 and 71
+# only. Beside each: device; the stored-format reference; and the exact-weight oracle. On update and output the
+# stored-format reference is the oracle with weights in the cache's stored formats (bfp4 routed experts, bf8 shared
+# expert and attention / indexer weights, bf16 kv_a); update and output follow it (bfp4 experts, by design). On the
+# overlap of 8 and 10 it is the .2.24 host indexer emulation with the stored weights and the device's activation
+# formats; on the overlap of 71 it is the stored-format oracle. Selection overlap on 8, 10 and 71 stays under it: on 8
+# and 10 the indexer score op's LoFi with a bf16 head sum (.2.24), on 71 not diagnosed (.2.25). Regression bounds
+# only; the owner sets the accuracy bars.
 LAYER_BOUNDS = {
     8: {"selection_overlap": 0.9533},  # 0.953374; stored 0.967553; exact 0.969755
     10: {"selection_overlap": 0.9387},  # 0.938797; stored 0.965663; exact 0.966802
@@ -117,7 +121,7 @@ LAYER_BOUNDS = {
     69: {"output_pcc": 0.9988},  # 0.998845; stored 0.998928; exact 0.999845
     70: {"output_pcc": 0.9989},  # 0.998969; stored 0.999058; exact 0.999819
     71: {
-        "output_pcc": 0.9990,  # 0.999048; stored 0.999096; exact 0.999779
+        "output_pcc": 0.9990,  # 0.999049; stored 0.999096; exact 0.999779
         "selection_overlap": 0.9574,  # 0.957498; stored 0.979326; exact 0.979503
     },
 }
