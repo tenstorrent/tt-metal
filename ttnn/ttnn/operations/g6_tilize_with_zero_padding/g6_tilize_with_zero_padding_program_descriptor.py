@@ -15,7 +15,8 @@ piece_tiles = block_width_tiles / sub_blocks tile columns, laid out piece-major 
                          tile row zero-filled in L1 (async_write_zeros); each piece's live row chunks
                          (piece_tiles*64 B per row) read under its own transaction id (READ_TRIDS ring),
                          each piece pushed as soon as its trid retires (zero barrier before the first).
-  compute (TRISCs):      compute_kernel_lib::tilize<piece_tiles> over UInt16 CBs (bit-exact).
+  compute (TRISCs):      tilize of piece_tiles-tile blocks over UInt16 CBs (bit-exact), up to 8 tiles
+                         (4 with fp32 DEST) per DEST section (Perf 1).
   writer  (BRISC/NoC1):  per piece, whole 2048 B tile writes; one flush per piece, one barrier at end.
   STAGGER rotates each unit's row-read and tile-write issue order so the grid's cores do not all
   open on the same DRAM bank.
@@ -292,7 +293,7 @@ def _build(input_tensor, out, grid_size, sub_core_grids):
     ]
     writer_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
 
-    compute_ct = [CB_ROWS_IN, CB_TILES_OUT, p["piece_tiles"]]
+    compute_ct = [CB_ROWS_IN, CB_TILES_OUT, p["piece_tiles"], 1]  # 1 = wait for the reader's pushes
 
     src_addr = input_tensor.buffer_address()
     dst_addr = out.buffer_address()
@@ -406,7 +407,7 @@ def _build_local_shard(input_tensor, out):
     compute = ttnn.KernelDescriptor(
         kernel_source=COMPUTE_SOURCE,
         core_ranges=shard_cores,
-        compile_time_args=[CB_ROWS_IN, CB_TILES_OUT, shard_tile_cols],
+        compile_time_args=[CB_ROWS_IN, CB_TILES_OUT, shard_tile_cols, 1],
         runtime_args=compute_rt,
         defines=_defines(),
         config=_compute_config(fp32_dest, unpack_to_dest),
