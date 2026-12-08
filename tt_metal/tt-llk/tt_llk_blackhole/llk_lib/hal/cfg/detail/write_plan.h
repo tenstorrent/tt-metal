@@ -91,10 +91,12 @@ struct WriteGroup
 template <std::size_t Count>
 struct WritePlan
 {
-    std::array<WriteGroup, Count> groups {};    ///< Field groups and standalone GPR transfers in first-occurrence order.
-    std::array<std::size_t, Count> group_of {}; ///< Group index for each input operand.
-    std::size_t group_count = 0;                ///< Number of populated entries in groups.
-    bool disjoint           = true;             ///< False if any operands write overlapping bits in the same register space.
+    std::array<WriteGroup, Count> groups {};            ///< Field groups and standalone GPR transfers in first-occurrence order.
+    std::array<std::size_t, Count> group_of {};         ///< Group index for each input operand.
+    std::size_t group_count = 0;                        ///< Number of populated entries in groups.
+    std::array<std::size_t, Count> runtime_operands {}; ///< Positions of operands that carry runtime data, in call order.
+    std::size_t runtime_count = 0;                      ///< Number of populated entries in runtime_operands.
+    bool disjoint             = true;                   ///< False if any operands write overlapping bits in the same register space.
 };
 
 /**
@@ -180,6 +182,7 @@ inline constexpr WritePlan<Count> build_write_plan(const std::array<WriteOperand
         if (!operand.is_constant)
         {
             destination.runtime_mask |= operand.mask;
+            plan.runtime_operands[plan.runtime_count++] = i;
         }
         destination.all_constant &= operand.is_constant;
         ++destination.count;
