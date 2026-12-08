@@ -8,6 +8,11 @@ For multi-node cluster setup, hostfiles, rankfiles, and validation, see [tools/s
 
 ---
 
+The launcher starts `tt-run-rank` on each rank host and `tt-run-guard` on the launch host.
+Use `tt-run --stop-grace SECONDS` to set the shutdown grace (default 120 seconds).
+The launcher passes the resolved grace intervals as command arguments. See the
+[native launcher tools guide](../../../tools/scaleout/README_tt_run_rank.md) for direct invocation.
+
 ## Auto allocation mode (Mesh Graph Descriptor)
 
 In auto allocation mode (new mode), you provide **exactly one** mesh-graph input:

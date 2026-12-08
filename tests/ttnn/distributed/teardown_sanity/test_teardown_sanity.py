@@ -145,7 +145,7 @@ def test_ctrl_z_pauses_and_resumes_the_job():
     "handler yet and die without closing their mesh",
 )
 def test_ttrun_killed_ranks_close_their_mesh():
-    """tt-run is SIGKILLed while the ranks sit in a deadlocked collective: its guard (tt-run-rank --guard) stops the
+    """tt-run is SIGKILLed while the ranks sit in a deadlocked collective: its guard (tt-run-guard) stops the
     job, SIGTERM to every rank, and every rank leaves its wait and closes its mesh, as for a Ctrl-C at tt-run."""
     r = run_case(
         "ttrun_killed_in_deadlock",
