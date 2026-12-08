@@ -12,6 +12,7 @@ import os
 import struct
 
 import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_collapse import _acc, _cb, _hash, _kernel, compact_extra
 
 f32, bf16 = ttnn.float32, ttnn.bfloat16
@@ -49,9 +50,23 @@ def _merged_set(cores):
 
 
 def mhc_mixes_cn(
-    x, pre_in, w4, wt, consts, plan, ncol, iters, eps, ss_eps, norm_eps, emit_rm=False, fidelity=ttnn.MathFidelity.HiFi4
+    x,
+    pre_in,
+    w4,
+    wt,
+    consts,
+    plan,
+    ncol,
+    iters,
+    eps,
+    ss_eps,
+    norm_eps,
+    emit_rm=False,
+    fidelity=ttnn.MathFidelity.HiFi4,
+    defer=False,
 ):
-    """-> (pre [T,1,1,4], post [T,1,4,1], comb [T,1,4,4], h bf16 [1,1,T,D] (norm applied), rm bf16 [T,1,1,D] or None)"""
+    """-> (pre [T,1,1,4], post [T,1,4,1], comb [T,1,4,4], h bf16 [1,1,T,D] (norm applied), rm bf16 [T,1,1,D] or None)
+    ``defer``: comb is written by a later program (tt/comb_defer.py: the caller flushes before reading it)."""
     T, _, n, D = (int(v) for v in x.shape)
     assert (
         n == 4 and T == plan.tv and D == plan.D and (T <= 8 or (T <= _PRE_MAX and plan.TG == 4))
@@ -104,6 +119,8 @@ def mhc_mixes_cn(
     hl1 = os.environ.get("DSV41_MHC_H_L1", "")
     L1 = ttnn.L1_MEMORY_CONFIG
     pre, post, comb = mk([T, 1, 1, 4]), mk([T, 1, 4, 1]), mk([T, 1, 4, 4])
+    skin = mk([len(post_cores), 1, 32, 32]) if defer else None  # permuted comb logits, one page per post core
+    cw = skin if defer else comb
     h = mk([1, 1, T, D], bf16, mc=L1 if hl1 in ("h", "both") else ttnn.DRAM_MEMORY_CONFIG)
     rm = (
         mk([T, 1, 1, D], bf16, ttnn.ROW_MAJOR_LAYOUT, L1 if hl1 in ("rm", "both") else ttnn.DRAM_MEMORY_CONFIG)
@@ -210,6 +227,26 @@ def mhc_mixes_cn(
         qrt[cx][cy] = [g * TG, max(0, min(TG, plan.tv - g * TG))]  # first token and valid tokens of the group
     if not par:
         qrt = empty
+    post_w = _kernel(
+        "mhc_post4_writer.cpp" if par else "mhc_post2_writer.cpp",
+        q_set,
+        [PP, SKIN if defer else COMB, OUT, TL if par else T] + _acc(pre) + _acc(post) + _acc(cw),
+        qrt,
+        None,
+        ttnn.WriterConfigDescriptor(),
+        common=[pre.buffer_address(), post.buffer_address(), cw.buffer_address()],
+    )
+    post_c = _kernel(
+        "mhc_post2_compute.cpp",
+        q_set,
+        [iters, _bits(eps), NPGL, _bits(ss_eps), PGPG],
+        empty,
+        None,
+        ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True),
+    )
+    if defer:
+        post_w.defines = [("DEFER_COMB", "1")]
+        post_c.defines = [("DEFER_COMB", "1")]
     kernels += [
         _kernel(
             "mhc_post3_reader.cpp",
@@ -220,23 +257,8 @@ def mhc_mixes_cn(
             ttnn.ReaderConfigDescriptor(),
             common=[consts.buffer_address()],
         ),
-        _kernel(
-            "mhc_post4_writer.cpp" if par else "mhc_post2_writer.cpp",
-            q_set,
-            [PP, COMB, OUT, TL if par else T] + _acc(pre) + _acc(post) + _acc(comb),
-            qrt,
-            None,
-            ttnn.WriterConfigDescriptor(),
-            common=[pre.buffer_address(), post.buffer_address(), comb.buffer_address()],
-        ),
-        _kernel(
-            "mhc_post2_compute.cpp",
-            q_set,
-            [iters, _bits(eps), NPGL, _bits(ss_eps), PGPG],
-            empty,
-            None,
-            ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True),
-        ),
+        post_w,
+        post_c,
     ]
 
     # ---------------- collapse + norm cores: the unchanged mhc_cn kernels on the 4x8 rectangle ----------------
@@ -327,6 +349,13 @@ def mhc_mixes_cn(
         tuple(_acc(comb)),
         tuple(_acc(h)),
         tuple(_acc(rm_t)),
+        int(defer),
+        tuple(_acc(skin)) if defer else (),
     )
-    ttnn.generic_op([x, pre_in, w4, wt, consts, pre, post, comb, h, rm_t], prog)
+    ttnn.generic_op([x, pre_in, w4, wt, consts, pre, post, comb, h] + ([skin] if defer else []) + [rm_t], prog)
+    if defer:
+        groups = (
+            [(g, g * TG, max(0, min(TG, plan.tv - g * TG))) for g in range(len(post_cores))] if par else [(0, 0, T)]
+        )
+        CD.post(mesh, CD.Job(skin, comb, groups, TL if par else T, iters, _bits(eps), fidelity))
     return pre, post, comb, h, rm

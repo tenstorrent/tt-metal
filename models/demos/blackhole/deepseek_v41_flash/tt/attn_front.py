@@ -15,6 +15,8 @@ import os
 import struct
 
 import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tt import bank_place as BP
+from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_collapse import _acc, _hash
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "attn_front_kernels")
@@ -179,7 +181,35 @@ def attn_front(
     T=None,
 ):
     md = x.device()
-    cores = ttnn.get_optimal_dram_bank_to_logical_worker_assignment(md, ttnn.NOC.RISCV_0_default)
+    args = (x, w1, w2, gamma, qr, kvn, q, stage, eps, ring_tiles, use_ds_init, fp32, x_split, x_mcast, split, x1, T)
+    io = [x, w1, w2, gamma, qr, kvn, q] + ([x1] if x1 is not None else [])
+    BP.generic_op(md, *CD.host(md, io, lambda cores: _program(cores, *args)))  # + a deferred mHC comb Sinkhorn
+    return qr, kvn, q
+
+
+def _program(
+    cores,
+    x,
+    w1,
+    w2,
+    gamma,
+    qr,
+    kvn,
+    q,
+    stage,
+    eps,
+    ring_tiles,
+    use_ds_init,
+    fp32,
+    x_split,
+    x_mcast,
+    split,
+    x1,
+    T,
+):
+    """the attention-front program with ``cores`` (logical, by DRAM bank) as the bank reader cores."""
+    md = x.device()
+    cores = list(cores)
     nb = len(cores)
     assert nb == 8
     G = split  # compute cores per DRAM bank (they read disjoint columns of the bank shard directly)
@@ -511,6 +541,6 @@ def attn_front(
         w2.buffer_address(),
         tuple(_acc(x)),
         tuple(_acc(q)),
+        tuple((c.x, c.y) for c in cores_bank),
     )
-    ttnn.generic_op([x, w1, w2, gamma, qr, kvn, q] + ([x1] if x1 is not None else []), prog)
-    return qr, kvn, q
+    return prog

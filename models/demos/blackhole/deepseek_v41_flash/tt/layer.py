@@ -21,6 +21,7 @@ import os
 import time
 
 import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as _CD
 from models.demos.blackhole.deepseek_v41_flash.tt import dram_levers as _DL
 from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as _FT
 from models.demos.blackhole.deepseek_v41_flash.tt import mhc_collapse as _MC
@@ -287,7 +288,9 @@ class DSV41Layer:
                     flush=True,
                 )
         if fuse_pre:
-            (attn_pre, attn_post, attn_comb), h = self.mhc_attn.mixes_collapse(xp, prep, self.attn_norm_w, self.eps)
+            (attn_pre, attn_post, attn_comb), h = self.mhc_attn.mixes_collapse(
+                xp, prep, self.attn_norm_w, self.eps, defer=_CD.enabled(int(xp.shape[0]))
+            )
             mark("mhc_attn_mixes+collapse+norm")
         else:
             attn_pre, attn_post, attn_comb = self.mhc_attn.mixes(xp)
@@ -307,6 +310,7 @@ class DSV41Layer:
         if _ft_on:
             self.attention._ft_defer = True
         a = self.attention.forward(h, st)  # [1,1,T,D] bf16, replicated (a FusedPartial with DSV41_FUSE_TAIL)
+        _CD.flush(self.mesh_device)  # attn_comb complete (a no-op when attn_front took the deferred Sinkhorn)
         mark("attention")
         _MC.WANT = (
             getattr(self, "skin_sh", None) is not None
@@ -355,7 +359,7 @@ class DSV41Layer:
             (ffn_pre, ffn_post, ffn_comb), h, h_tok = fused[1], fused[2], fused[3]
         elif fuse_pre:
             (ffn_pre, ffn_post, ffn_comb), h, h_tok = self.mhc_ffn.mixes_collapse(
-                x2, attn_pre, self.ffn_norm_w, self.eps, emit_rm=True
+                x2, attn_pre, self.ffn_norm_w, self.eps, emit_rm=True, defer=_CD.enabled(int(x2.shape[0]))
             )
         else:
             h, h_tok = self.mhc_ffn.collapse_norm_rm(
@@ -370,12 +374,20 @@ class DSV41Layer:
             if (
                 getattr(self, "skin_sh", None) is not None
                 and os.environ.get("DSV41_SKINNY_SHARED") == "1"
-                and int(h.shape[2]) <= 8
-            ):
+                and int(h.shape[2]) <= (16 if os.environ.get("DSV41_SKINNY_SHARED_T16", "0") == "1" else 8)
+            ):  # DSV41_SKINNY_SHARED_T16=1 (call time): 9..16 rows take the bank kernel too (two row tiles), else the TP path
                 hcm = (
                     _MC.LAST_COMPACT
                 )  # compact copy of h written by the collapse+norm program (DSV41_SKINNY_HC=1), freed right after this consumer
-                part = self.skin_sh(hcm if hcm is not None else h, int(h.shape[2]))
+                rs = None
+                if hcm is None and forced_routing is None and os.environ.get("DSV41_ROUTER_SHARED", "0") == "1":
+                    from models.demos.blackhole.deepseek_v41_flash.tt import router_shared as _RS
+
+                    rs = _RS.run(getattr(self.moe, "gate", None), self.skin_sh, h, int(h.shape[2]))
+                if rs is not None:
+                    part, forced_routing = rs
+                else:
+                    part = self.skin_sh(hcm if hcm is not None else h, int(h.shape[2]))
                 if hcm is not None:
                     ttnn.deallocate(hcm)
                     _MC.LAST_COMPACT = None
@@ -398,6 +410,8 @@ class DSV41Layer:
             ttnn.deallocate(part)
         else:
             m = self.moe.forward(h, h_tok, forced_routing)  # [1,1,T,D/cols] per device
+        # ffn_comb complete (a no-op when SkinnyShared / the router took the deferred Sinkhorn)
+        _CD.flush(self.mesh_device)
         mark("moe")
         if isinstance(m, _FT.FusedPartial):
             pass

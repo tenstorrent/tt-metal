@@ -69,6 +69,12 @@ ALWI void add_binary_tile_h(uint32_t i0, uint32_t i1, uint32_t o) {
     }
 }
 
+#ifdef CHAIN
+constexpr bool CHAINED = true;
+#else
+constexpr bool CHAINED = false;
+#endif
+
 void kernel_main() {
     DeviceZoneScopedN("RC_ALL");
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
@@ -90,9 +96,21 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_x, cb_w, cb_part);
     CircularBuffer x(cb_x), w(cb_w), part(cb_part), red(cb_red), bias(cb_bias), rank(cb_rank), score(cb_score);
 
+    tile_regs_acquire();
+#ifdef CHAIN
+    // chained split-K: every core but the one of slice 0 (s = S - 1) starts from the running fp32 sum of the slices
+    // before its own (cb_red unpacks to dest in fp32: exact) and keeps accumulating, so the fp32 adds run in the order
+    // of one core over all of K (S = 1: bit-exact to the 4-op chain)
+    if (get_arg_val<uint32_t>(1) != S - 1) {
+        red.wait_front(1);
+        reconfig_data_format_srca(cb_x, cb_red);
+        copy_init(cb_red);
+        copy_tile(cb_red, 0, 0);
+        red.pop_front(1);
+    }
+#endif
     reconfig_data_format(cb_x, cb_w);
     matmul_init(cb_x, cb_w);
-    tile_regs_acquire();
     for (uint32_t b = 0; b < KS / B; ++b) {
         x.wait_front((b + 1) * B);
         w.wait_front((b + 1) * B);
@@ -115,14 +133,15 @@ void kernel_main() {
     if (reducer) {
         part.wait_front(1);
         bias.wait_front(1);
-        if constexpr (S > 1) {
+        constexpr bool SUM_PARTS = S > 1 && !CHAINED;
+        if constexpr (SUM_PARTS) {
             red.wait_front(S - 1);
         }
         reconfig_data_format_srca(cb_w, cb_part);
         copy_init(cb_part);
         tile_regs_acquire();
         copy_tile(cb_part, 0, 0);
-        if constexpr (S > 1) {
+        if constexpr (SUM_PARTS) {
             copy_init(cb_red);
             for (uint32_t q = 0; q < S - 1; ++q) {
                 copy_tile(cb_red, q, 1);
@@ -149,7 +168,7 @@ void kernel_main() {
         tile_regs_release();
         part.pop_front(1);
         bias.pop_front(1);
-        if constexpr (S > 1) {
+        if constexpr (SUM_PARTS) {
             red.pop_front(S - 1);
         }
     }

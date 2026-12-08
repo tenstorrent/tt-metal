@@ -139,6 +139,8 @@ class DSV41Gate(TTMoEGate):
         )
         if os.environ.get("DSV41_ROUTER", "fused") == "fused2" and E == 384:
             self._mm_consts(ROUTER_S)  # device constants of router_fused, built outside any trace capture
+            if int(os.environ.get("DSV41_ROUTER_T24_S", "0")):
+                self._mm_consts(int(os.environ["DSV41_ROUTER_T24_S"]))
 
     def forward(self, tt_x: ttnn.Tensor):
         """``tt_x`` [1, 1, batch, hidden] -> (weights, indices), each [batch, 1, 1, k].
@@ -327,11 +329,14 @@ class DSV41Gate(TTMoEGate):
         from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_fused
 
         T = tt_x.shape[2]
+        # DSV41_ROUTER_T24_S=<S> (call time): T = 17..32 also take the one-program router, with S K slices (S = 1 sums K in the
+        # order of the 4-op chain, and so does any S with DSV41_ROUTER_T24_CHAIN=1: chained split-K); unset: T > 16 keeps the chain
+        big_s = int(os.environ.get("DSV41_ROUTER_T24_S", "0"))
         if (
-            T > 16 or self._E != 384 or tt_x.shape[3] != 5120
-        ):  # T = 24 / 32: the 12 row-owner cores take 2-3 rows each, slower than the 4-op chain
+            (T > 16 and not big_s) or self._E != 384 or tt_x.shape[3] != 5120
+        ):  # T = 24 / 32 with one K slice: the 12 row-owner cores take 2-3 rows each, slower than the 4-op chain
             return self._forward_fused(tt_x)
-        S = S or ROUTER_S
+        S = S or (big_s if T > 16 else ROUTER_S)
         wk, bt = self._mm_consts(S)
         return router_fused(
             tt_x,
@@ -342,6 +347,33 @@ class DSV41Gate(TTMoEGate):
             1e-20,
             self.scaling_factor / ROUTED_GAIN,
             out_l1=os.environ.get("DSV41_ROUTER_L1", "1") == "1",
+            chain=True if T > 16 and os.environ.get("DSV41_ROUTER_T24_CHAIN", "0") == "1" else None,
+        )
+
+    def fused2_s(self):
+        return ROUTER_S
+
+    def fused2_program(self, tt_x: ttnn.Tensor, cores, signal=None, outs=None):
+        """The program ``_forward_fused2`` runs at T <= 16, on ``cores`` (12 * ROUTER_S logical cores), not run: (ProgramDescriptor,
+        io tensors, (weights, ids)); None where the forward would not use it (tt/router_shared.py)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_program
+
+        T = tt_x.shape[2]
+        if os.environ.get("DSV41_ROUTER", "fused") != "fused2" or T > 16 or self._E != 384 or tt_x.shape[3] != 5120:
+            return None
+        wk, bt = self._mm_consts(ROUTER_S)
+        return router_program(
+            tt_x,
+            wk,
+            bt,
+            ROUTER_S,
+            self.k,
+            1e-20,
+            self.scaling_factor / ROUTED_GAIN,
+            out_l1=os.environ.get("DSV41_ROUTER_L1", "1") == "1",
+            cores=cores,
+            signal=signal,
+            outs=outs,
         )
 
     def _forward_exact(self, tt_x: ttnn.Tensor):

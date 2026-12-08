@@ -12,6 +12,8 @@ import struct
 import torch
 
 import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tt import bank_place as BP
+from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
 from models.demos.blackhole.deepseek_v41_flash.tt import skinny as SK
 from models.demos.blackhole.deepseek_v41_flash.tt.skinny import KDIR, NB, TB8, _acc, _core_set, _hash
 
@@ -93,9 +95,6 @@ class SkinnyShared:
                 w2t[c, b] = torch.stack([tl(d, k, 20 * b + j) for j in range(20) for k in range(9)])
         self.w01 = bank_seq_weight(md, w01)
         self.w2 = bank_seq_weight(md, w2t)
-        self.cores = SK.bank_cores(md)
-        self.vcs = SK._vcs(self.cores)
-        self.phys = [md.worker_core_from_logical_core(ttnn.CoreCoord(c.x, c.y)) for c in self.cores]
         self.fp32 = int(os.environ.get("DSV41_SKINNY_FP32", "1"))
         self.ring = 360
 
@@ -104,13 +103,21 @@ class SkinnyShared:
         assert T <= 16
         MT = 1 if T <= 8 else 2
         md = self.md
-        xc = h.layout == ttnn.ROW_MAJOR_LAYOUT
-        cores = self.cores
-        core_set = _core_set(cores)
         if out is None:
             out = ttnn.allocate_tensor_on_device(
                 ttnn.Shape([1, 1, 32, 5120]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
             )
+        BP.generic_op(md, *CD.host(md, [h, self.w01, self.w2, out], lambda cores: self._program(cores, h, MT, out)))
+        return out
+
+    def _program(self, cores, h, MT, out, wait=None):
+        """``wait`` = (semaphore id, count): the weight readers start once that semaphore of their core reached count (tt/router_shared.py:
+        the router's weight reads land first); the semaphore is added to the program."""
+        md = self.md
+        xc = h.layout == ttnn.ROW_MAJOR_LAYOUT
+        vcs = SK._vcs(cores)
+        phys = [md.worker_core_from_logical_core(ttnn.CoreCoord(c.x, c.y)) for c in cores]
+        core_set = _core_set(cores)
         ring = self.ring
         (
             CB_X,
@@ -159,12 +166,14 @@ class SkinnyShared:
                     kernel_source=f"{KDIR}/sk_reader.cpp",
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=_core_set([cc]),
-                    compile_time_args=SK.reader_ct(CB_W, i, self.vcs[i], ph),
+                    compile_time_args=SK.reader_ct(CB_W, i, vcs[i], ph),
                     runtime_args=ttnn.RuntimeArgs(),
                     common_runtime_args=[],
                     config=ttnn.ReaderConfigDescriptor(),
                 )
             )
+            if wait is not None:
+                readers[-1].defines = [("WAIT_SEM", str(wait[0])), ("WAIT_COUNT", str(wait[1]))]
         SBWC = (4 if self.fp32 else 5) // MT
         while self.NCOL % SBWC:
             SBWC -= 1
@@ -173,7 +182,7 @@ class SkinnyShared:
             rt_w[cc.x][cc.y] = [i, i * self.NCOL]
             rt_c[cc.x][cc.y] = [i]
         common_w = [h.buffer_address(), out.buffer_address()]
-        for p in self.phys:
+        for p in phys:
             common_w += [p.x, p.y]
         writer = ttnn.KernelDescriptor(
             kernel_source=f"{KDIR}/sk_sh_writer.cpp",
@@ -252,11 +261,17 @@ class SkinnyShared:
         )
         prog = ttnn.ProgramDescriptor(
             kernels=readers + [writer, compute],
-            semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(3)],
+            semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(3)]
+            + (
+                [ttnn.SemaphoreDescriptor(id=wait[0], core_ranges=core_set, initial_value=0)]
+                if wait is not None
+                else []
+            ),
             cbs=cbs,
         )
         prog.custom_program_hash = _hash(
             0x5B1,
+            tuple(wait or ()),
             MT,
             xc,
             os.environ.get("DSV41_SKINNY_XSPLIT", "1"),
@@ -267,6 +282,6 @@ class SkinnyShared:
             self.w2.buffer_address(),
             tuple(_acc(h)),
             tuple(_acc(out)),
+            tuple((c.x, c.y) for c in cores),
         )
-        ttnn.generic_op([h, self.w01, self.w2, out], prog)
-        return out
+        return prog

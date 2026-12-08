@@ -76,6 +76,14 @@ void kernel_main() {
     {
         DeviceZoneScopedN("QW_gotcomb");
     }
+#ifdef DEFER_COMB
+    // cb_comb is the permuted-logits CB and comb_acc the logits tensor (one page per post core): the Sinkhorn and the
+    // comb writes run in a later program (comb_sk_*.cpp)
+    noc.async_write(ccomb, comb_acc, TILE, {.offset_bytes = 0}, {.page_id = 0, .offset_bytes = 0});
+    noc.async_write_barrier();
+    ccomb.pop_front(1);
+    return;
+#endif
     volatile tt_l1_ptr uint32_t* sc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ccomb.get_read_ptr());
     for (uint32_t tb0 = 0; tb0 < T; tb0 += TB) {
         for (uint32_t tl = 0; tl < TB; ++tl) {
