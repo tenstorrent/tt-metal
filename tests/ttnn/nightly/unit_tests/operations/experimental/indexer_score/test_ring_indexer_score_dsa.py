@@ -2097,12 +2097,13 @@ def test_indexer_score_ring4_fused_valid_end_varies_across_trace_replays():
 
 # Mistral Large 4's score shape: 32 resident heads, bfloat8_b q and K. The fp32-DEST circular buffers bound the key
 # chunk, and the q and gate-weight buffers scale with q_chunk_size, so each q chunk has its own largest key chunk
-# (DSA_INDEXER_CONFIG): 256 at q_chunk 32, 192 at 64; one key tile more (288 / 224) does not fit L1. A one-tile key
-# chunk (KC=1) takes the compute kernel's unbatched (qk_col_batch 1) head accumulation.
+# (DSA_INDEXER_CONFIG): 256 at q_chunk 32, 192 at 64. The refusal cases (288 / 256: 1.58 / 1.63 MB of CBs) exceed the
+# whole 1.5 MiB of L1, so they are refused whatever the CB base and L1_SMALL reservations. A one-tile key chunk (KC=1)
+# takes the compute kernel's unbatched (qk_col_batch 1) head accumulation.
 _FP32_DEST_HEADS = 32
 _FP32_DEST_CASES = (
     pytest.param(32, 256, 288, id="qc32-kc256"),
-    pytest.param(64, 192, 224, id="qc64-kc192"),
+    pytest.param(64, 192, 256, id="qc64-kc192"),
     pytest.param(32, 32, None, id="qc32-kc32"),
 )
 
@@ -2118,8 +2119,8 @@ def test_indexer_score_ring4_fused_fp32_dest_acc_beats_bf16(
 ):
     """fp32 DEST (compute_kernel_config.fp32_dest_acc_en) accumulates q.k and the 32-head sum in fp32: on inputs whose
     heads add to a large common offset (as Mistral Large 4's layer 8 does), its error against an exact score of the
-    same bfloat8_b q and K is at most half of bf16 DEST's, with the same -inf map; both at HiFi2. One key tile past the
-    largest fitting k_chunk_size is refused with the knob named, since the fp32 buffers do not fit L1."""
+    same bfloat8_b q and K is at most half of bf16 DEST's, with the same -inf map; both at HiFi2. A k_chunk_size whose
+    buffers exceed all of L1 is refused with the knob named."""
     heads = _FP32_DEST_HEADS
     chunk_start = QB_HISTORY
     g = torch.Generator().manual_seed(2025)
