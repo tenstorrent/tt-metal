@@ -25,7 +25,7 @@ inline constexpr bool tanhshrink_bf16_whole_tile = false;
 // Instruction count: a float literal that is not exactly bf16 costs two SFPLOADI, so
 //  - tanhshrink_init() parks three coefficients per dtype in vConstFloatPrgm0..2 (free operands),
 //  - the other bf16 coefficients and the fp32 c5, c6 are bf16-exact (one SFPLOADI each),
-//  - bf16 declares Q2, Q3 and P0 before the loop, so they load once per loop trip, not per row.
+//  - bf16 declares Q2, Q3 and P0 before the loop, so they load once per call, not per row.
 template <bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_tanhshrink() {
     const sfpi::vFloat bq2 = 4.78515625e-02f, bq3 = -1.055908203125e-02f, bp0 = 6.2255859375e-02f;
