@@ -16,6 +16,7 @@
 
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_json_reader.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 
 namespace tt::tt_fabric::capture {
@@ -82,7 +83,7 @@ json make_round_record_json(const RoundRecord& round) {
 
 json make_multi_sampled_region_json(const MultiSampledRegion& region) {
     json out;
-    out["kind"] = manifest::lower_enum_name(region.kind);
+    out["kind"] = visualizer::lower_enum_name(region.kind);
     out["address"] = region.address;
     out["size_bytes"] = region.size_bytes;
     return out;
@@ -101,7 +102,7 @@ json make_router_record_json(const RouterRecord& router) {
     }
     out["multi_sampled_regions"] = std::move(multi_sampled);
     out["reader_core"] = target.reader_core.has_value() ? make_core_json(*target.reader_core) : json(nullptr);
-    out["location"] = target.location.has_value() ? json(manifest::lower_enum_name(*target.location)) : json(nullptr);
+    out["location"] = target.location.has_value() ? json(visualizer::lower_enum_name(*target.location)) : json(nullptr);
     out["discovery_skipped"] = target.discovery_skipped;
     json rounds = json::array();
     for (const RoundRecord& round : router.rounds) {
@@ -117,7 +118,7 @@ json make_chip_record_json(const ChipRecord& chip) {
     out["asic_id"] = manifest::make_asic_id_text(chip.asic_id);
     // Chip ids are never negative, so the record writes them unsigned, as it reads them.
     out["reader_chip_id"] = chip.chip.has_value() ? json(static_cast<uint32_t>(*chip.chip)) : json(nullptr);
-    out["location"] = manifest::lower_enum_name(chip.location);
+    out["location"] = visualizer::lower_enum_name(chip.location);
     json routers = json::object();
     for (const RouterRecord& router : chip.routers) {
         routers[get_router_key(router.target.router.path)] = make_router_record_json(router);
@@ -128,11 +129,11 @@ json make_chip_record_json(const ChipRecord& chip) {
 
 // ============ Reading ============
 
-// An enum as manifest::lower_enum_name writes it.
+// An enum as visualizer::lower_enum_name writes it.
 template <typename E>
 E read_enum(const JsonValueReader& value) {
     const std::string name = value.read<std::string>();
-    const std::optional<E> parsed = manifest::parse_lower_enum_name<E>(name);
+    const std::optional<E> parsed = visualizer::parse_lower_enum_name<E>(name);
     if (!parsed.has_value()) {
         value.fail("is \"{}\", which names no value this reader knows", name);
     }
