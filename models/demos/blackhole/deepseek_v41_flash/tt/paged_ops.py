@@ -303,7 +303,7 @@ def paged_kv_step(
     cores = [ttnn.CoreCoord(i % gw, i // gw) for i in range(rows * nsplit)]
     # DSV41_L4_RANGES=1: one rectangle instead of one range per core (the dispatcher relays the binary once per range)
     l4_ranges = os.environ.get("DSV41_L4_RANGES", "0") == "1"
-    # DSV41_KVSTEP_PTPREFIX=1: read only the page-table prefix up to the row's position (split kernel)
+    # DSV41_KVSTEP_PTPREFIX=1: read only the page-table entries the core looks up (the prefix up to the position while short) (split kernel)
     pt_prefix = nsplit > 1 and os.environ.get("DSV41_KVSTEP_PTPREFIX", "0") == "1"
     # DSV41_L4_KVFAST=1: plain (not volatile) scratch pointers in the split kernel's copy / convert / index loops
     kv_fast = nsplit > 1 and os.environ.get("DSV41_L4_KVFAST", "0") == "1"

@@ -200,16 +200,39 @@ void kernel_main() {
         }
     }
 #ifdef KVS_PT_PREFIX
-    // Every page this row translates holds a token <= p, so the table prefix [0, p / PAGE_TOK] is enough; the full
-    // row is 32 KiB at a 1M max context and all cores of a user read it from one DRAM bank.
+    // The full table row is 32 KiB at a 1M max context and all cores of a user read it from one DRAM bank. Every page
+    // this row translates holds a token <= p, so a short prefix [0, p / PAGE_TOK] is read whole; past KVS_PT_SMALL_B
+    // bytes each core reads only the pages of its own entries [c0, c1) of the compressed list (one span, ids ascending
+    // after ids_sort) and the latent row's page. Same lookups either way, so the output is unchanged.
+    constexpr uint32_t KVS_PT_SMALL_B = 1024;
+    [[maybe_unused]] const uint32_t nr_e = (p + 1 < WIN) ? (p + 1) : WIN;
+    [[maybe_unused]] const uint32_t lo_e = part * OUT_PER, hi_e = lo_e + OUT_PER;
+    [[maybe_unused]] const uint32_t cnt_e = (N > NCOMP) ? NCOMP : N;
+    [[maybe_unused]] const uint32_t c0 = lo_e > nr_e ? lo_e - nr_e : 0;
+    [[maybe_unused]] const uint32_t c1 = hi_e > nr_e ? ((hi_e - nr_e) < cnt_e ? (hi_e - nr_e) : cnt_e) : 0;
+    [[maybe_unused]] const bool pt_small = (p / PAGE_TOK + 1) * 4 <= KVS_PT_SMALL_B;
+    [[maybe_unused]] auto pt_read = [&](uint32_t pg_lo, uint32_t pg_hi) {
+        const uint32_t b0 = (pg_lo * 4) & ~63u;
+        uint32_t b1 = ((pg_hi + 1) * 4 + 63) & ~63u;
+        if (b1 > MAXP * 4) {
+            b1 = MAXP * 4;
+        }
+        noc.async_read(pt_acc, cb, b1 - b0, {.page_id = user, .offset_bytes = b0}, {.offset_bytes = B_PT + b0});
+    };
     if constexpr (RATIO > 0) {
-        const uint32_t pt_b = ((p / PAGE_TOK + 1) * 4 + 63) / 64 * 64;
-        noc.async_read(
-            pt_acc,
-            cb,
-            pt_b < MAXP * 4 ? pt_b : MAXP * 4,
-            {.page_id = user, .offset_bytes = 0},
-            {.offset_bytes = B_PT});
+        if (pt_small) {
+            pt_read(0, p / PAGE_TOK);
+        } else {
+            if constexpr (HAS_LAT) {
+                if (active && ((p + 1) % RATIO == 0)) {
+                    const uint32_t g = ((p / RATIO) * RATIO) / PAGE_TOK;
+                    pt_read(g, g);
+                }
+            }
+            if (c1 > c0 && N <= NCOMP) {
+                pt_read((c0 * RATIO) / PAGE_TOK, ((c1 - 1) * RATIO) / PAGE_TOK);
+            }
+        }
     }
 #endif
 
@@ -237,6 +260,21 @@ void kernel_main() {
     }
 #ifdef KVS_PT_PREFIX
     if constexpr (RATIO > 0) {
+        if (!pt_small && c1 > c0 && N > NCOMP) {
+            noc.async_read_barrier();  // the ids row: the span of this core's entries
+            KVS_SYNC();
+            uint32_t e_lo = 0xFFFFFFFFu, e_hi = 0;
+            for (uint32_t i = c0; i < c1; ++i) {
+                const uint32_t e = idsb[i];
+                if (e < N) {
+                    e_lo = e < e_lo ? e : e_lo;
+                    e_hi = e > e_hi ? e : e_hi;
+                }
+            }
+            if (e_lo <= e_hi) {
+                pt_read((e_lo * RATIO) / PAGE_TOK, (e_hi * RATIO) / PAGE_TOK);
+            }
+        }
         noc.async_read_barrier();
         KVS_SYNC();
     }
