@@ -1,0 +1,255 @@
+TOP /mnt/raid/smarton/fasth3-dev1452
+total 112
+drwxrwxr-x 22 smarton smarton 4096 12-08T18:27 .
+drwxr-xr-x 10 smarton smarton 4096 12-08T23:13 ..
+-rw-rw-r--  1 smarton smarton    0 12-07T23:00 DONE-bundle
+-rw-rw-r--  1 smarton smarton    0 12-07T23:18 DONE-check
+-rw-rw-r--  1 smarton smarton    0 12-07T22:58 DONE-eros
+-rw-rw-r--  1 smarton smarton    0 12-08T13:35 DONE-flash-fl2va_bf16
+-rw-rw-r--  1 smarton smarton    0 12-08T13:37 DONE-flash-ref2va_bf16
+-rw-rw-r--  1 smarton smarton    0 12-07T23:26 DONE-parts
+-rw-rw-r--  1 smarton smarton    0 12-08T13:32 DONE-port-ddc859a8060c
+-rw-rw-r--  1 smarton smarton    0 12-07T23:00 DONE-sfpi
+-rw-rw-r--  1 smarton smarton    0 12-07T22:56 DONE-src
+-rw-rw-r--  1 smarton smarton    0 12-07T23:45 DONE-upscaler
+-rw-rw-r--  1 smarton smarton    0 12-07T23:01 DONE-venv
+-rw-rw-r--  1 smarton smarton 1322 12-07T23:48 MANIFEST.sha256
+drwxrwxr-x  3 smarton smarton 4096 12-08T16:55 bin
+drwxrwxr-x  4 smarton smarton 4096 12-08T18:27 cache
+drwxrwxr-x  2 smarton smarton 4096 12-07T23:45 detach
+drwxrwxr-x  2 smarton smarton 4096 12-07T22:58 dl-erosmax
+drwxrwxr-x  3 smarton smarton 4096 12-07T23:00 dl-sfpi
+drwxrwxr-x  2 smarton smarton 4096 12-07T23:44 dl-upscaler
+-rw-rw-r--  1 smarton smarton    0 12-08T13:32 flash-fl2va_bf16.lock
+-rw-rw-r--  1 smarton smarton    0 12-08T13:35 flash-ref2va_bf16.lock
+-rw-rw-r--  1 smarton smarton  507 12-08T13:37 hf-flash.log
+-rw-rw-r--  1 smarton smarton 1067 12-07T23:19 hf-h3.1.log
+-rw-rw-r--  1 smarton smarton    0 12-07T23:23 hf-h3.sum.log
+drwxrwxr-x  4 smarton smarton 4096 12-07T23:18 hf-home
+drwxrwxr-x  4 smarton smarton 4096 12-07T23:01 home
+drwxrwxr-x  4 smarton smarton 4096 12-08T04:19 in
+-rw-rw-r--  1 smarton smarton    0 12-08T18:06 job.lock
+drwxrwxr-x 29 smarton smarton 4096 12-08T18:06 jobs
+-rw-rw-r--  1 smarton smarton 4872 12-07T23:00 ldd.txt
+drwxrwxr-x  6 smarton smarton 4096 12-08T13:32 models
+drwxrwxr-x  8 smarton smarton 4096 12-08T18:27 out
+-rw-rw-r--  1 smarton smarton   93 12-08T13:32 port.log
+drwxrwxr-x  2 smarton smarton 4096 12-07T22:54 ship
+drwxrwxr-x  4 smarton smarton 4096 12-08T18:27 tasks
+drwxrwxr-x  5 smarton smarton 4096 12-08T16:55 tmp
+drwxrwxr-x  5 smarton smarton 4096 12-08T17:22 tree-4c8f8bd1563f
+drwxrwxr-x  5 smarton smarton 4096 12-08T13:32 tree-ddc859a8060c
+drwxrwxr-x 26 smarton smarton 4096 12-07T23:00 tt-metal-74d30a3909cd
+drwxrwxr-x  8 smarton smarton 4096 12-07T23:01 uv-cache
+drwxrwxr-x  6 smarton smarton 4096 12-07T23:01 venv
+DU depth 1
+4.0K	/mnt/raid/smarton/fasth3-dev1452/dl-erosmax
+84K	/mnt/raid/smarton/fasth3-dev1452/detach
+92K	/mnt/raid/smarton/fasth3-dev1452/home
+108K	/mnt/raid/smarton/fasth3-dev1452/tasks
+280K	/mnt/raid/smarton/fasth3-dev1452/bin
+868K	/mnt/raid/smarton/fasth3-dev1452/tmp
+2.8M	/mnt/raid/smarton/fasth3-dev1452/in
+3.1M	/mnt/raid/smarton/fasth3-dev1452/jobs
+18M	/mnt/raid/smarton/fasth3-dev1452/hf-home
+45M	/mnt/raid/smarton/fasth3-dev1452/ship
+48M	/mnt/raid/smarton/fasth3-dev1452/venv
+77M	/mnt/raid/smarton/fasth3-dev1452/dl-sfpi
+264M	/mnt/raid/smarton/fasth3-dev1452/tree-4c8f8bd1563f
+264M	/mnt/raid/smarton/fasth3-dev1452/tree-ddc859a8060c
+348M	/mnt/raid/smarton/fasth3-dev1452/dl-upscaler
+1.2G	/mnt/raid/smarton/fasth3-dev1452/out
+1.6G	/mnt/raid/smarton/fasth3-dev1452/tt-metal-74d30a3909cd
+3.2G	/mnt/raid/smarton/fasth3-dev1452/uv-cache
+133G	/mnt/raid/smarton/fasth3-dev1452/cache
+162G	/mnt/raid/smarton/fasth3-dev1452/models
+301G	/mnt/raid/smarton/fasth3-dev1452
+RESULT-LIKE FILES (mp4 png jsonl json npy npz pt safetensors-not log csv txt) outside venv/tree/models, newest first, top 150
+2026-12-08T18:09 39517 /mnt/raid/smarton/fasth3-dev1452/jobs/q86ppr2/flash.log
+2026-12-08T18:09 2795 /mnt/raid/smarton/fasth3-dev1452/jobs/q86ppr2/run.log
+2026-12-08T18:05 820969 /mnt/raid/smarton/fasth3-dev1452/jobs/q86ppr1/flash.log
+2026-12-08T18:05 3115 /mnt/raid/smarton/fasth3-dev1452/jobs/q86ppr1/run.log
+2026-12-08T17:26 1817 /mnt/raid/smarton/fasth3-dev1452/jobs/q86per1/run.log
+2026-12-08T17:26 100696 /mnt/raid/smarton/fasth3-dev1452/jobs/q86per1/flash.log
+2026-12-08T17:22 90109 /mnt/raid/smarton/fasth3-dev1452/jobs/q86a3r3/author.log
+2026-12-08T17:22 1699 /mnt/raid/smarton/fasth3-dev1452/jobs/q86a3r3/run.log
+2026-12-08T17:09 2823 /mnt/raid/smarton/fasth3-dev1452/tasks/t1526/cases1526.json
+2026-12-08T17:07 74715 /mnt/raid/smarton/fasth3-dev1452/jobs/q86a3r2/author.log
+2026-12-08T17:07 1697 /mnt/raid/smarton/fasth3-dev1452/jobs/q86a3r2/run.log
+2026-12-08T17:04 90052 /mnt/raid/smarton/fasth3-dev1452/jobs/q86a2r2/author.log
+2026-12-08T17:04 1696 /mnt/raid/smarton/fasth3-dev1452/jobs/q86a2r2/run.log
+2026-12-08T16:56 264 /mnt/raid/smarton/fasth3-dev1452/jobs/q86proof1/run.log
+2026-12-08T16:41 8855 /mnt/raid/smarton/fasth3-dev1452/jobs/q86a3r1/author.log
+2026-12-08T16:41 1228 /mnt/raid/smarton/fasth3-dev1452/jobs/q86a3r1/run.log
+2026-12-08T16:37 1819 /mnt/raid/smarton/fasth3-dev1452/jobs/q86par1/run.log
+2026-12-08T16:37 116913 /mnt/raid/smarton/fasth3-dev1452/jobs/q86par1/flash.log
+2026-12-08T16:08 217777 /mnt/raid/smarton/fasth3-dev1452/jobs/q86a2r1/author.log
+2026-12-08T16:08 1699 /mnt/raid/smarton/fasth3-dev1452/jobs/q86a2r1/run.log
+2026-12-08T15:16 1449 /mnt/raid/smarton/fasth3-dev1452/jobs/q86ptr1/run.log
+2026-12-08T15:16 111669 /mnt/raid/smarton/fasth3-dev1452/jobs/q86ptr1/flash.log
+2026-12-08T15:13 88131 /mnt/raid/smarton/fasth3-dev1452/jobs/q86a1r2/author.log
+2026-12-08T15:13 1688 /mnt/raid/smarton/fasth3-dev1452/jobs/q86a1r2/run.log
+2026-12-08T15:08 335335 /mnt/raid/smarton/fasth3-dev1452/jobs/q86a1r1/author.log
+2026-12-08T15:08 1804 /mnt/raid/smarton/fasth3-dev1452/jobs/q86a1r1/run.log
+2026-12-08T13:52 3510789 /mnt/raid/smarton/fasth3-dev1452/out/pick-b-srv-ex4fl-10-f4-eu-s44.npz
+2026-12-08T13:51 43172 /mnt/raid/smarton/fasth3-dev1452/out/srvb/run.log
+2026-12-08T13:51 43172 /mnt/raid/smarton/fasth3-dev1452/jobs/e1t0550/run.log
+2026-12-08T13:51 387 /mnt/raid/smarton/fasth3-dev1452/out/srvb/progress.jsonl
+2026-12-08T13:51 2967 /mnt/raid/smarton/fasth3-dev1452/out/srvb/renders.jsonl
+2026-12-08T13:51 2608 /mnt/raid/smarton/fasth3-dev1452/out/srvb/setup.jsonl
+2026-12-08T13:51 2592128 /mnt/raid/smarton/fasth3-dev1452/out/srvb/srv-ex4fl-10-f4-eu-s44.aud.npy
+2026-12-08T13:51 2556 /mnt/raid/smarton/fasth3-dev1452/out/srvb/srv-ex4fl-10-f4-eu-s44.json
+2026-12-08T13:46 935 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/noise/bdev1-ex4e-n243-s44.json
+2026-12-08T13:46 91900 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/run.log
+2026-12-08T13:46 91900 /mnt/raid/smarton/fasth3-dev1452/jobs/fl1t0541/flash.log
+2026-12-08T13:46 884 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/wayback.json
+2026-12-08T13:46 5003276 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/bdev1-wex4s-n243-f6-e-s44.mp4
+2026-12-08T13:46 5003276 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/bdev1-ex4s-n243-f6-e-s44.mp4
+2026-12-08T13:46 3451 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/results.jsonl
+2026-12-08T13:46 3310 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/progress.jsonl
+2026-12-08T13:46 28643456 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/bdev1-ex4s-n243-f6-e-s44.rows.npy
+2026-12-08T13:46 27 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/times.json
+2026-12-08T13:46 2592128 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/frames/bdev1-wex4s-n243-f6-e-s44.audio.npy
+2026-12-08T13:46 2592128 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/frames/bdev1-ex4s-n243-f6-e-s44.audio.npy
+2026-12-08T13:46 2021 /mnt/raid/smarton/fasth3-dev1452/jobs/fl1t0541/run.log
+2026-12-08T13:46 1930 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/bdev1-ex4s-n243-f6-e-s44.json
+2026-12-08T13:46 1854 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/bdev1-wex4s-n243-f6-e-s44.json
+2026-12-08T13:45 2966 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/setup.jsonl
+2026-12-08T13:45 27869312 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/noise/bdev1-ex4e-n243-s44-video.npy
+2026-12-08T13:45 103808 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/noise/bdev1-ex4e-n243-s44-audio.npy
+2026-12-08T13:44 17 /mnt/raid/smarton/fasth3-dev1452/cache/dit/minimax-h3/transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
+2026-12-08T13:37 507 /mnt/raid/smarton/fasth3-dev1452/hf-flash.log
+2026-12-08T13:32 93 /mnt/raid/smarton/fasth3-dev1452/port.log
+2026-12-08T01:04 3510789 /mnt/raid/smarton/fasth3-dev1452/out/pick-srv-ex4fl-10-f4-eu-s44.npz
+2026-12-08T00:56 8094 /mnt/raid/smarton/fasth3-dev1452/out/srv/setup.jsonl
+2026-12-08T00:56 528600 /mnt/raid/smarton/fasth3-dev1452/out/srv/run.log
+2026-12-08T00:56 4680 /mnt/raid/smarton/fasth3-dev1452/out/srv/renders.jsonl
+2026-12-08T00:56 425480 /mnt/raid/smarton/fasth3-dev1452/jobs/c1/run.log
+2026-12-08T00:56 3510789 /mnt/raid/smarton/fasth3-dev1452/out/box.npz
+2026-12-08T00:56 2592128 /mnt/raid/smarton/fasth3-dev1452/out/srv/srv-ex4fl-10-f4-eu-s44.aud.npy
+2026-12-08T00:56 2567 /mnt/raid/smarton/fasth3-dev1452/out/srv/srv-ex4fl-10-f4-eu-s44.json
+2026-12-08T00:54 369 /mnt/raid/smarton/fasth3-dev1452/out/srv/progress.jsonl
+2026-12-08T00:52 33976 /mnt/raid/smarton/fasth3-dev1452/cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_c44a237088277/cache_dict.json
+2026-12-08T00:51 64014 /mnt/raid/smarton/fasth3-dev1452/cache/dit/minimax-h3/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_cc5d3b7bfd6a2/cache_dict.json
+2026-12-08T00:51 10618472 /mnt/raid/smarton/fasth3-dev1452/cache/dit/minimax-h3/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_cc5d3b7bfd6a2/pos_embed.weight.pt
+2026-12-08T00:15 71024 /mnt/raid/smarton/fasth3-dev1452/cache/dit/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_cff8c78d064f0/cache_dict.json
+2026-12-08T00:15 103120 /mnt/raid/smarton/fasth3-dev1452/jobs/b1/run.log
+2026-12-08T00:14 17 /mnt/raid/smarton/fasth3-dev1452/cache/dit/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32/cache_dict.json
+2026-12-08T00:13 17 /mnt/raid/smarton/fasth3-dev1452/cache/dit/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP/cache_dict.json
+2026-12-08T00:11 17 /mnt/raid/smarton/fasth3-dev1452/cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
+2026-12-07T23:45 292 /mnt/raid/smarton/fasth3-dev1452/detach/upsdl1452.log
+2026-12-07T23:45 2 /mnt/raid/smarton/fasth3-dev1452/detach/upsdl1452.rc
+2026-12-07T23:26 5401 /mnt/raid/smarton/fasth3-dev1452/jobs/collect1/collect.log
+2026-12-07T23:26 2 /mnt/raid/smarton/fasth3-dev1452/detach/fin1452.rc
+2026-12-07T23:26 1284 /mnt/raid/smarton/fasth3-dev1452/detach/fin1452.log
+2026-12-07T23:23 0 /mnt/raid/smarton/fasth3-dev1452/hf-h3.sum.log
+2026-12-07T23:19 18367170 /mnt/raid/smarton/fasth3-dev1452/hf-home/xet/logs/xet_20261207T231822211+0000_2928143.log
+2026-12-07T23:19 1067 /mnt/raid/smarton/fasth3-dev1452/hf-h3.1.log
+2026-12-07T23:18 1175 /mnt/raid/smarton/fasth3-dev1452/tmp/check/imp.log
+2026-12-07T23:01 914 /mnt/raid/smarton/fasth3-dev1452/detach/rest1452.log
+2026-12-07T23:01 2 /mnt/raid/smarton/fasth3-dev1452/detach/rest1452.rc
+2026-12-07T23:00 99 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/iAgug7P_IpNwr1TZ/jupyter_server_terminals-0.5.4.data/data/etc/jupyter/jupyter_server_config.d/jupyter_server_terminals.json
+2026-12-07T23:00 989 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/ds-data/2023-05-31/paginators-1.json
+2026-12-07T23:00 9833 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/mediaconnect/2018-11-14/waiters-2.json
+2026-12-07T23:00 98 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/s3/2006-03-01/service-2.sdk-extras.json
+2026-12-07T23:00 979 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/WI0N3vGYrW6t7ASD/matplotlib/mpl-data/images/hand.png
+2026-12-07T23:00 9778 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/codebuild/2016-10-06/examples-1.json
+2026-12-07T23:00 972 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/smKbpeuuILsnKFjN/setuptools/config/distutils.schema.json
+2026-12-07T23:00 972 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/sRGxsYd6PFvbWIYe/setuptools/config/distutils.schema.json
+2026-12-07T23:00 971 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/resource-groups/2017-11-27/paginators-1.json
+2026-12-07T23:00 963 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/L9_c13W1Y_sPtA7W/eta/pipelines/video_formatter.json
+2026-12-07T23:00 962 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/u-EoGxAOlyFUdYPl/jupyterlab_server/test_data/schemas/@jupyterlab/unicode-extension/plugin.json
+2026-12-07T23:00 96 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/YubtjWgYsIwa3Uec/numpy/lib/tests/data/win64python2.npy
+2026-12-07T23:00 959 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/ds-data/2023-05-31/paginators-1.sdk-extras.json
+2026-12-07T23:00 956 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/yky6AQcb8vduuN8A/bokeh/_sri/0.12.2.json
+2026-12-07T23:00 955 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/invoicing/2024-12-01/paginators-1.json
+2026-12-07T23:00 95144 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/pVn6COsWywhDF98E/scipy/fftpack/tests/fftw_single_ref.npz
+2026-12-07T23:00 9477 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/ssm/2014-11-06/paginators-1.json
+2026-12-07T23:00 944 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/yky6AQcb8vduuN8A/bokeh/_sri/0.12.6.json
+2026-12-07T23:00 944 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/yky6AQcb8vduuN8A/bokeh/_sri/0.12.5.json
+2026-12-07T23:00 944 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/networkflowmonitor/2023-04-19/paginators-1.json
+2026-12-07T23:00 944 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/license-manager-user-subscriptions/2018-05-10/paginators-1.json
+2026-12-07T23:00 944 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/W1S0bh_0eaxhOscS/sphinx/themes/haiku/static/alert_warning_32.png
+2026-12-07T23:00 936 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/KmsSJJush8_4PISV/jupyterlab/schemas/@jupyterlab/apputils-extension/palette.json
+2026-12-07T23:00 936 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/KmsSJJush8_4PISV/jupyterlab-4.5.9.data/data/share/jupyter/lab/schemas/@jupyterlab/apputils-extension/palette.json
+2026-12-07T23:00 935 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/KmsSJJush8_4PISV/jupyterlab/schemas/@jupyterlab/apputils-extension/kernels-settings.json
+2026-12-07T23:00 935 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/KmsSJJush8_4PISV/jupyterlab-4.5.9.data/data/share/jupyter/lab/schemas/@jupyterlab/apputils-extension/kernels-settings.json
+2026-12-07T23:00 934 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/endusermessaging/2026-09-21/paginators-1.json
+2026-12-07T23:00 934 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/elasticbeanstalk/2010-12-01/paginators-1.json
+2026-12-07T23:00 9328 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/pVn6COsWywhDF98E/scipy/stats/tests/data/levy_stable/stable-loc-scale-sample-data.npy
+2026-12-07T23:00 932 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/tnb/2008-10-21/paginators-1.json
+2026-12-07T23:00 932 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/pca-connector-ad/2018-05-10/paginators-1.json
+2026-12-07T23:00 931 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/KmsSJJush8_4PISV/jupyterlab/schemas/@jupyterlab/settingeditor-extension/form-ui.json
+2026-12-07T23:00 931 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/KmsSJJush8_4PISV/jupyterlab-4.5.9.data/data/share/jupyter/lab/schemas/@jupyterlab/settingeditor-extension/form-ui.json
+2026-12-07T23:00 929 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/launch-wizard/2018-05-10/paginators-1.json
+2026-12-07T23:00 928 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/servicecatalog-appregistry/2020-06-24/paginators-1.json
+2026-12-07T23:00 9264 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/rtbfabric/2023-05-15/waiters-2.json
+2026-12-07T23:00 921 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/socialmessaging/2024-01-01/paginators-1.json
+2026-12-07T23:00 9183 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/cloud9/2017-09-23/examples-1.json
+2026-12-07T23:00 914 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/pinpoint-email/2018-07-26/paginators-1.json
+2026-12-07T23:00 912 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/bedrock-data-automation/2023-07-26/paginators-1.json
+2026-12-07T23:00 91073 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/vDJY38FUm-X4dHK9/nh3-0.3.7.dist-info/sboms/nh3.cyclonedx.json
+2026-12-07T23:00 9091 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/Juf5XC3lCQ7tJraH/boto3/data/sns/2010-03-31/resources-1.json
+2026-12-07T23:00 908 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/grafana/2020-08-18/paginators-1.json
+2026-12-07T23:00 908 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/evs/2023-07-27/paginators-1.json
+2026-12-07T23:00 904 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/migration-hub-refactor-spaces/2021-10-26/paginators-1.json
+2026-12-07T23:00 9004 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/KQruFXmTOk1L-cgG/coverage/htmlfiles/keybd_closed.png
+2026-12-07T23:00 90 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/W1S0bh_0eaxhOscS/sphinx/themes/basic/static/plus.png
+2026-12-07T23:00 90 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/W1S0bh_0eaxhOscS/sphinx/themes/basic/static/minus.png
+2026-12-07T23:00 895 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/artifact/2018-05-10/paginators-1.json
+2026-12-07T23:00 892 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/route53-recovery-control-config/2020-11-02/paginators-1.json
+2026-12-07T23:00 891 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/verifiedpermissions/2021-12-01/paginators-1.json
+2026-12-07T23:00 89 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/CN9Ay9AnNoryw_bZ/plotly/package_data/templates/ygridoff.json
+2026-12-07T23:00 889 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/emr-containers/2020-10-01/paginators-1.json
+2026-12-07T23:00 886 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/rtbfabric/2023-05-15/paginators-1.json
+2026-12-07T23:00 8855 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/e_kvn3AhX8BkmW63/jupyter_lsp/schema/schema.json
+2026-12-07T23:00 883 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/ses/2010-12-01/paginators-1.json
+2026-12-07T23:00 8825 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/efs/2015-02-01/examples-1.json
+2026-12-07T23:00 882 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/managedblockchain-query/2023-05-04/paginators-1.json
+2026-12-07T23:00 881 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/UoBeo14cHrKczhdR/skimage/morphology/disk_decompositions.npy
+2026-12-07T23:00 8809 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/LVvpnr7B4oG9FUtb/sympy/plotting/tests/test_region_or.png
+2026-12-07T23:00 880 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/interconnect/2022-07-26/waiters-2.json
+2026-12-07T23:00 878 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/identitystore/2020-06-15/paginators-1.json
+2026-12-07T23:00 878 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/efs/2015-02-01/paginators-1.json
+2026-12-07T23:00 8726 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/KmsSJJush8_4PISV/jupyterlab/schemas/@jupyterlab/application-extension/commands.json
+2026-12-07T23:00 8726 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/KmsSJJush8_4PISV/jupyterlab-4.5.9.data/data/share/jupyter/lab/schemas/@jupyterlab/application-extension/commands.json
+2026-12-07T23:00 87 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/KmsSJJush8_4PISV/jupyterlab-4.5.9.data/data/etc/jupyter/jupyter_notebook_config.d/jupyterlab.json
+2026-12-07T23:00 869 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/x3jEwzn1WtGK06c8/botocore/data/neptune-graph/2023-11-29/paginators-1.json
+COUNTS by top dir of such files
+     24 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/UoBeo14cHrKczhdR/skimage/data
+     21 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/WI0N3vGYrW6t7ASD/matplotlib/mpl-data/images
+     20 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/orIX6URApqSNd-iV/joblib/test/data
+      8 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/W1S0bh_0eaxhOscS/sphinx/themes/pyramid/static
+      7 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/W1S0bh_0eaxhOscS/sphinx/themes/scrolls/static
+      6 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1
+      4 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/YubtjWgYsIwa3Uec/numpy/lib/tests/data
+      4 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/W1S0bh_0eaxhOscS/sphinx/themes/haiku/static
+      4 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/LVvpnr7B4oG9FUtb/sympy/plotting/tests
+      4 /mnt/raid/smarton/fasth3-dev1452/out/srvb
+      4 /mnt/raid/smarton/fasth3-dev1452/out/srv
+      3 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/pVn6COsWywhDF98E/scipy/stats/tests/data/levy_stable
+      3 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/W1S0bh_0eaxhOscS/sphinx/themes/basic/static
+      3 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/BUXkeNIGGQmtNMj1/werkzeug/debug/shared
+      2 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/pVn6COsWywhDF98E/scipy/stats/tests/data
+      2 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/_Dus8sLARe8gjzTm/ipykernel/resources
+      2 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/_Dus8sLARe8gjzTm/ipykernel-7.3.0.data/data/share/jupyter/kernels/python3
+      2 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/WI0N3vGYrW6t7ASD/matplotlib/mpl-data/sample_data
+      2 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/W1S0bh_0eaxhOscS/sphinx/themes/sphinxdoc/static
+      2 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/W1S0bh_0eaxhOscS/sphinx/themes/agogo/static
+      2 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/UoBeo14cHrKczhdR/skimage/morphology
+      2 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/KQruFXmTOk1L-cgG/coverage/htmlfiles
+      2 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/noise
+      2 /mnt/raid/smarton/fasth3-dev1452/out/flash/bdev1/frames
+      2 /mnt/raid/smarton/fasth3-dev1452/in/frames
+      1 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/wkWF2pbAiVYKUlp7/fiftyone/server/static/assets
+      1 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/sUpNjweANikt0RO0/jupyter_server/static/logo
+      1 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/rxTCSzFsjKGnfvX0/torchmetrics/functional/image/dists_models
+      1 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/qyZ9TLuGRLWIMSST/ipywidgets/widgets/tests/data
+      1 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/pVn6COsWywhDF98E/scipy/ndimage/tests
+      1 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/pVn6COsWywhDF98E/scipy/interpolate/tests/data
+      1 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/WI0N3vGYrW6t7ASD/matplotlib/mpl-data/sample_data/axes_grid
+      1 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/W1S0bh_0eaxhOscS/sphinx/themes/bizstyle/static
+      1 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/SbQPPY8yQFe79Jsz/IPython/core/tests
+      1 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/L9_c13W1Y_sPtA7W/eta/resources
+      1 /mnt/raid/smarton/fasth3-dev1452/uv-cache/archive-v0/0POdoALG8y9QpQVF/networkx/drawing/tests/baseline
+      1 /mnt/raid/smarton/fasth3-dev1452/cache/dit/minimax-h3/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_cc5d3b7bfd6a2

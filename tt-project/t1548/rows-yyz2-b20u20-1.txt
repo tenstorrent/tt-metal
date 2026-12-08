@@ -1,0 +1,6 @@
+HOST bh-glx-803-b20u20 2026-12-08T23:19:45Z load 2.22 2.30 2.38
+FOLDERS
+  78G /mnt/raid/smarton/fasth3-dev1452
+PROCS (user smarton; cwd, exe or args under a fasth3 folder, or args naming fasth3)
+  count=0
+ALL-SMARTON-PROC-COUNT 7

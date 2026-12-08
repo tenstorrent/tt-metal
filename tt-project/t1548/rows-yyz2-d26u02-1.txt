@@ -1,0 +1,20 @@
+HOST bh-glx-803-d26u02 2026-12-08T23:19:25Z load 28.16 19.10 15.33
+FOLDERS
+  4.0G /mnt/raid/smarton/fasth3-checks
+  197G /mnt/raid/smarton/fasth3-dev1452
+  2.8G /mnt/raid/smarton/fasth3-score
+  77G /mnt/raid/smarton/fasth3-t1469
+  27G /mnt/raid/smarton/fasth3-t1536
+  137G /mnt/raid/smarton/fasth3-t1542
+PROCS (user smarton; cwd, exe or args under a fasth3 folder, or args naming fasth3)
+  pid=625502 pgid=625502 ppid=1 age_s=560 ni=0 cpu=0.0 cwd=/mnt/raid/smarton/fasth3-t1542/detach args=bash -c env CPUS=16-31 THREADS=16 NEED_GB=240 bash /mnt/raid/smarton/fasth3-t1542/bin/job1542.sh >> bean-ref.log 2>&1; echo $? > bean-ref.rc 
+  pid=625503 pgid=625502 ppid=625502 age_s=560 ni=0 cpu=0.0 cwd=/mnt/raid/smarton/fasth3-t1542/run args=bash /mnt/raid/smarton/fasth3-t1542/bin/job1542.sh 
+  pid=638132 pgid=638132 ppid=1 age_s=382 ni=0 cpu=0.0 cwd=/mnt/raid/smarton/fasth3-t1536/detach args=bash -c env CPUS=16-31 THREADS=16 bash /mnt/raid/smarton/fasth3-t1536/bin/job1536.sh >> bean-bf16.log 2>&1; echo $? > bean-bf16.rc 
+  pid=638133 pgid=638132 ppid=638132 age_s=382 ni=19 cpu=836 cwd=/mnt/raid/smarton/fasth3-t1536/run args=/mnt/raid/smarton/fasth3-t1536/venv/bin/python -I /mnt/raid/smarton/fasth3-t1536/bin/ref1517.py flash --out /mnt/raid/smarton/fasth3-t1536/ref-bf16-s42 --prompt-file /mnt/raid/smarton/fasth3-t1536/in/ex4-prompt.txt --image /mnt/raid/smarton/fasth3-t1536/in/ex4-first.png --seed 42 --height 768 --widt
+  pid=645834 pgid=645834 ppid=638133 age_s=248 ni=0 cpu=0.0 cwd=/mnt/raid/smarton/fasth3-t1536/run args=bash /mnt/raid/smarton/fasth3-t1536/bin/guard1536.sh 638133 
+  pid=660894 pgid=660894 ppid=625503 age_s=56 ni=0 cpu=0.0 cwd=/mnt/raid/smarton/fasth3-t1542/run args=bash /mnt/raid/smarton/fasth3-t1542/bin/guard1542.sh 625503 
+  pid=660896 pgid=625502 ppid=625503 age_s=56 ni=19 cpu=685 cwd=/mnt/raid/smarton/fasth3-t1542/run args=/mnt/raid/smarton/fasth3-t1542/venv/bin/python -I /mnt/raid/smarton/fasth3-t1542/bin/ref1542.py --stage text --out /mnt/raid/smarton/fasth3-t1542/ref-lxr-fl-s44 --prompt-file /mnt/raid/smarton/fasth3-t1542/in/ex4-prompt.txt --model /mnt/raid/smarton/fasth3-t1542/model --weights /mnt/raid/smarton/fas
+  pid=662033 pgid=660894 ppid=660894 age_s=25 ni=0 cpu=0.0 cwd=/mnt/raid/smarton/fasth3-t1542/run args=sleep 30 
+  pid=662871 pgid=645834 ppid=645834 age_s=8 ni=0 cpu=0.0 cwd=/mnt/raid/smarton/fasth3-t1536/run args=sleep 30 
+  count=9
+ALL-SMARTON-PROC-COUNT 16

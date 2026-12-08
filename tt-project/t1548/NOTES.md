@@ -1,0 +1,36 @@
+# Task 1548: FastH3 off the Beanfield boxes their owner asked back
+
+State at 18:35 EST 2026-12-08 (run 5868).
+
+## Done
+- Step 1 (18:19 EST): rows per box in `rows-yyz2-*-1.txt`, folder inventories in `inv-yyz2-*-dev1452.txt`.
+  - yyz2-d26u02: about 445 G (fasth3-checks 4.0G, fasth3-dev1452 197G, fasth3-score 2.8G, fasth3-t1469 77G,
+    fasth3-t1536 27G, fasth3-t1542 137G). Processes then: task 1542 pids 625502 625503 660896 660894,
+    task 1536 pids 638132 638133 645834 (two CPU reference renders with their guards).
+  - yyz2-d35u08: fasth3-dev1452 301G (out 1.2G, jobs 3.1M, tasks, detach, logs are the result files),
+    fasth3-score 2.8G; no FastH3 process.
+  - yyz2-b20u20: fasth3-dev1452 78G, staging only; no FastH3 process.
+- Step 3: harness commit 2db2bbdc (the daemon's "local harness changes before template upgrade" commit of 18:33 EST
+  took my six files): `bin/fasth3-boxes-withdrawn.txt` (the ten aliases, the reason, message id 4245),
+  `bin/fasth3_withdrawn.py`, checks in `bin/fasth3-score-bean` and `bin/fasth3-checks-spill-pre`, one new test case in
+  each of `bin/tests/test_fasth3_score_bean.py` and `bin/tests/test_fasth3_checks_spill.py` (19 passed, twice).
+  Real tools: `fasth3-checks-spill-pre yyz2-d26u02` exits 75 with "the owner asked the box back";
+  `fasth3-score-bean up` has host yyz2-d30u08 and a hosts record of yyz2-d30u08 and yyz2-c31u02 only.
+
+## Blocked
+- Step 2: since about 18:21 EST the outage guard refuses every ssh to the three boxes (sulphur's record, no covers
+  value). The coordinator's update of 18:26 EST: no ssh try, go around nothing, wait on a read-only read of
+  `ttp machines outage yyz2-d26u02` (a covers value or no entry). It asked sulphur (note f1df06845f9b8f9a).
+
+## Next step once ssh passes (the update of 18:26 EST: this task owns every action on the three boxes)
+1. yyz2-d26u02: read the command line of the seven pids, TERM those still FastH3's by literal pid, KILL after 20 s
+   if one stays, list again, `ttp note "t1548: yyz2-d26u02 has no FastH3 process, <time>"`.
+2. Copy off to blx04 what is not there: yyz2-d35u08 `fasth3-dev1452/{out,jobs,tasks,detach}` and top-level logs to
+   `/home/smarton/fasth3/data/t1548-kept/yyz2-d35u08/` (run `df` first); on yyz2-d26u02 check task 1469's note
+   't1469: off yyz2-d26u02' and the result files of fasth3-t1469, fasth3-t1536, fasth3-t1542, fasth3-dev1452/out.
+3. Remove `/mnt/raid/smarton/fasth3-*` on the three boxes (only those), `ls -d` each, read change 8192's undo text
+   (the check mirror under ~/.tt-project/check-mirrors on yyz2-d26u02), then close the changes:
+   yyz2-d26u02 8072 8128 8147 8184 8192 8233 8236 8278 8279; yyz2-d35u08 7948 8000 8073 8146 8234 8250;
+   yyz2-b20u20 7944.
+4. Step 4 note with the per-box rows; step 5 only when Quad's row of yyz2-d30u08 or yyz2-c31u02 reads free and no
+   render of ours is on it (task 1469's render is on yyz2-d30u08): stage, parity clip, then remove bean-off.
