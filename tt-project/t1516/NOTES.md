@@ -166,3 +166,34 @@ Left in this run, in order:
 2. `ttp machines change add exabox` for the toolkit sync; EXABOX.md lines ~219-228; tp-commit.
 3. `ttp note "AUTOMOVE: safe to switch on: yes|no, <why>"`; NOTES.md; `tp-commit --check`; result.json: waiting on
    tt-project/t1516/probe-idle.sh (step 4, the byte match, still waits for an exactly idle bh_wan_machines node).
+
+## Run 5668, after its 4th compaction (about 11:10 EST): cluster proof done, what is left
+Cluster proof of the never-preempt check (toolkit synced; only `--test-only` and read-only calls; results in
+tmp/t1516/step5.out and step5b.out, scratch):
+- Nothing was submitted: alloc.log 1004 lines before and after; the account's queue rows and the whole queue unchanged
+  over each call (10:35 and 10:38 EST). FastH3 jobs in the queue: 0.
+- Node states at 10:35 EST: b02u02, b02u08, b03u02, b03u08, b05u02 drained; b04u02 allocated (261394 cglagovich,
+  bh_wan_machines), b04u08 allocated (264738, another project of the shared account), b05u08 allocated (263967 asaigal,
+  from partition bh_sc5_B2B9_D12). None idle.
+- Plain one-node request: Slurm answered "Job ... to start at ... on nodes bh-glx-120-b05u08 ... / Preempts: 263967";
+  the guard printed "[fh-guard] refused: plain one-node request would preempt job(s) 263967 ..." and returned 75.
+- With `-w <node>` and the full request shape: b05u08 -> `preempts 263967`, refused 75; the other seven (drained, or
+  busy with a job of the same tier) -> "allocation failure: Requested node configuration is not available" -> no start
+  time -> refused 75. `--dependency=afterany:<id>` is taken by test-only and does not change the answer.
+- `fh-move.sh --auto --dry`: no pending job of ours; 3 nodes on the keep-off list, 5 not cleared (no .ok); rc 0.
+- The toolkit on the cluster calls sbatch in two places only: fh-lib.sh:110 (test-only) and fh-submit.sh:190 (real).
+Cluster facts: SelectType select/graph, PreemptType preempt/partition_prio, PreemptMode CANCEL, no exempt time.
+bh_wan_machines has PriorityTier 2; its eight nodes are also in bh_sc5_B2B9_D12 (tier 1), whose jobs ours would cancel.
+Design decision (corrects "Residual limit" above): the check fails closed, and on this cluster Slurm names a start
+time only when the job can start now. So a FastH3 submit passes only on a node that can take the job now without
+preempting (a free node); it no longer waits in Slurm's queue, not even behind our own running job. A refused driver
+waits on our side with an idle-node probe (probe-idle.sh). This narrows "queue at once, no idle condition" (msg 1027)
+in practice: say so to the coordinator. Not built (the coordinator can order it): allow queueing when every job
+running on the named node is in bh_wan_machines (same tier). Left open: the seconds between Slurm's answer and the
+job's start. Not seen on the cluster: an "ok" answer (no idle node); another format would be refused (safe side).
+Update of 10:38 EST (task 1514 folded here): ledger entries 7943, 8078, 8180 now end 2026-12-13 10:00 EST (step 4
+uses the t1451 tree and weights). Toolkit edits were committed (412575b009d4).
+Left, in order: (a) `ttp machines change add exabox` for the synced toolkit with the never-preempt check;
+(b) EXABOX.md lines ~219-228, tp-commit; (c) `ttp note "AUTOMOVE: safe to switch on: yes, ..."` and the step note;
+(d) `tp-commit --check`; result.json: waiting on tt-project/t1516/probe-idle.sh, wake_tier standard; the wake does
+step 4 (pre-check batch on the idle node, then the two smoke clips, sha256 against blx04's twins).
