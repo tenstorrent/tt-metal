@@ -294,7 +294,7 @@ Coordinator's decision of 16:55 PST: handoff and picture do not land. One more j
   (hold the means while sampling rather than shift them after it), which the decision's "no other arm" keeps out of
   this task; (4) whether the default-off key should land at all.
 
-## State at 19:10 PST 12-07 (run 5395; newest; read this first): fix3 (const, line) armed, job 753 in blx04's line
+## State at 19:10 PST 12-07 (run 5395): fix3 (const, line) armed, job 753 in blx04's line
 - The coordinator's decision of 18:50 PST (update of 18:54 PST) replaces "Next" above: one more blx04 job on two new
   values of the key, `const` and `line`; no hand-off done before its rows; no sharpen, no other arm.
 - Rule: addendum of 18:57 PST in /home/smarton/fasth3/private/erosmax-colour/RULE.txt, written before any clip of
@@ -337,3 +337,24 @@ Coordinator's decision of 16:55 PST: handoff and picture do not land. One more j
    the ErosMax cells that hold, CPU tests, a short device job on the exact head, ponytail lane, `ttp checks --target
    origin/ltx-rt`, a `-land` branch, `ttp push`, `landed:` note, one note to sulphur, o569 receipt); if the budget does
    not allow it, hand off done with the rows and say the landing needs its own task.
+
+## State at 19:30 PST 12-07 (run 5413; newest; read this first): job 753 gave nothing, the same job is armed as chain jg
+- Job 753 (chain jf) ended failed, exit 3, after 0.4 s (waited 1055 s), with no device opened and no clip rendered.
+  First error line of `/var/log/tt-device-broker/2026-12-08_030253_753.log`:
+  `[03:20:28] [stdout] T1449_INPUT the driver .../worktrees/t1449/tt-project/t1449/drive_t1449.py is not ready`.
+  Its last lines: `STATUS: failed / EXIT CODE: 3 / RUNTIME: 0.4s / DEVICE IDLE: 0.0s`, then the broker's health gate:
+  clean software exit, 32/32 chips, "device healthy; no reset needed".
+- Cause (mine): notes commit 5b984e5322ed deleted line 1 of drive_t1449.py, `# READY1449`, the line run1449.sh
+  reads before a render. run1449.sh's check mode left before that guard, so the chain's pre-submit check passed.
+- Fix (commit 96ed6b597faf): the line is back; the guard now sits before the check-mode exit. Checked three ways:
+  check mode rc 0 on the real driver, `T1449_COLLECT=1` collect rc 0 (1 test collected), and a copy with a
+  driver without the line prints the T1449_INPUT line and exits 3 in check mode.
+- Armed again, same plan and optional plan as jf: chain `jg` (rc `state/runs/5413/jg.rc`) through `gate1449.sh`,
+  `T1449_CAP=8` (my own setting: 7 jobs ran, job 753 used 0.4 s; the earlier note's "no second job" is overruled by
+  this, as job 721 followed job 713). gate1449.sh holds chain1449.sh while a flash job (task #1474's chains) runs or
+  waits on blx04 (fasth3-blx04-locked-run does not rank flash first by itself); it gives up after 4 h with exit 75.
+  At 19:28 PST it held behind flash jobs 756 and 759.
+- Row script: `after6` (rc `state/runs/5413/after6.rc`), same env as after5; the stale rows/fix3-after.done of the
+  empty round was removed first.
+- The "Next" list above holds with `after6` / `jg` in place of `after5` / `jf`, and the new job's id in place of 753.
+  If jg.rc is 75 (gate gave up) no job ran: say so and hand off, the job then needs a new arm.
