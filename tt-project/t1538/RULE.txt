@@ -1,0 +1,82 @@
+Task 1538: pass and miss lines, arms and arm T's texts
+Written 2026-12-08 16:10 EST, before any clip of this task exists (no device job submitted, no arm T or arm R clip
+on disk). Never rewritten after a clip exists (message id 1701).
+
+== The five lines (step 2 of task 1534's NOTES.md at 69d6b4066474, word for word) ==
+
+Measured as sulphur's `st/an.py` does (frames read at 672x384, luma BT.601, grey levels, mean abs difference),
+on clips 4 (mid.jpg to last.jpg) and 5 (last.jpg to last.jpg) of case ex3, seed 44, each arm against the
+as-served clip from the same start noise and the same job.
+
+1. Frame change over the last 8 frames. PASS: every one of the last 8 frame steps is at most the clip's own
+   body p90 x 1.25 (body = all steps before the last 8), and the last 4 steps do not rise one after another.
+   MISS: any step above that, or a monotone rise over the last 4 steps (the dissolve), or one step above
+   3 x body p90 (a hard cut).
+2. Double images. PASS: in 2x crops of the last 8 frames (face and shirt print) no frame shows two outlines of
+   the same edge. MISS: any frame with a ghost outline. Read by eye from the crops; the as-served clip's
+   count of such frames is given beside it.
+3. Last frame against the end picture. PASS: mean abs difference at most the as-served value + 0.5 grey
+   levels, and the fitted luma gain between 0.90 and 1.05. MISS otherwise.
+4. Start frames against the start picture. PASS: frames 0 to 8 each differ from the start picture by at most
+   the as-served value of the same frame + 0.5 grey levels. MISS otherwise. (For the drift: the first frame
+   where the difference passes twice frame 0's is given per arm; later is better, no pass line of its own.)
+5. Still-region flicker. PASS: mean abs frame change over the 10% of pixels that move least in the as-served
+   clip's body is at most the as-served value x 1.10. MISS otherwise.
+
+An arm passes when lines 1 to 5 all pass on both clips. Lines are not changed after clips are opened.
+
+
+== How this task applies them ==
+
+- Arms, same start noise (seed 44), ErosMax v1t, 1344x768, 10 s, 243 frames, clips 4 (mid.jpg to last.jpg) and
+  5 (last.jpg to last.jpg), served keys at load and per request (3 small + 1 full, Euler, learned upscale at 2/3,
+  MINIMAX_H3_PROMPT_KEYFRAMES=0, MINIMAX_H3_DYNAMIC_LENGTH=0):
+  S  as served, the original prompt (in/prompt.txt, sha256 ec4cc2a0b5c407c8).
+  T  as S; only the prompt's shot lines rewritten to the end picture's shot (texts below).
+  R  the original prompt; only the split changes to the card's 8 small + 3 full (MINIMAX_H3_LOWRES_STEPS=8,
+     MINIMAX_H3_REFINE_STEPS=3, 11 forwards). The sampler stays Euler, so the step count is the one difference
+     from S. A reference outside the 8.0 s stream target; it is not a candidate.
+- The as-served clip of lines 1 to 5 is arm S rendered in this task's own job when it fits there. If it does not
+  fit, it is task 1534's arm S clip of blx04 job 213 (same weights, keys, seed, pictures and prompt), and the
+  report says so. When both exist, the report gives the largest frame difference between the two.
+- Arm T passes when lines 1 to 5 all pass on both clips. T misses otherwise; no further arm is tried.
+- Arm R "holds the end picture" when lines 1 and 3 pass on both clips. Its other lines are reported, not judged.
+- Line 2 is read by eye from 2x crops of the last 8 frames, with the count of ghost frames per arm and clip.
+
+== Arm T's texts ==
+
+Made by make_prompts.py from in/prompt.txt by exact replacement, in the part after "Generated video:" only. The
+reference sheet before it is not changed. Whole texts: in/prompt-T-clip4.txt (sha256 e3b9a15c33fc386c, 2934
+characters) and in/prompt-T-clip5.txt (sha256 4c1017e2043ebcf4, 2462 characters); the hashes are of the text
+without the file's end newline, as the request sends it.
+
+Clip 4 (mid.jpg to last.jpg): the camera moves in from the medium shot to a close-up; arms raised and a plain
+green tank top at the end.
+
+  old: The camera holds a steady, static medium shot.
+  new: The camera starts on a steady medium shot and moves in smoothly toward her, ending on a close-up of her
+       face and shoulders.
+
+  old: She wears the dark olive green short-sleeved t-shirt featuring the stylized retro graphic print of a bright
+       orange sun setting behind silhouette pine trees, paired with her dark, baggy cargo pants.
+  new: At the start she wears the dark olive green top with the stylized retro graphic print of a bright orange
+       sun setting behind silhouette pine trees, paired with her dark, baggy cargo pants; in the close-up at the
+       end she wears a plain dark olive green ribbed tank top with no print.
+
+  old: and exclaims: "Not today!"
+  new: and exclaims: "Not today!" As she says it she throws both arms up in celebration, and the clip ends on the
+       close-up of her laughing with her arms raised and moving fast, in the plain green tank top.
+
+Clip 5 (last.jpg to last.jpg): the close-up throughout.
+
+  old: The camera holds a steady, static medium shot.
+  new: The camera holds a steady close-up of her face and shoulders for the whole clip.
+
+  old: is sitting on the edge of her neatly made low bed with green bedding. She is gripping the sleek, modern
+       black video game controller tightly in both hands, her thumbs actively moving on the thumbsticks.
+  new: is celebrating in front of her neatly made low bed with green bedding. She has both arms raised and moving
+       fast, and the video game controller is out of frame.
+
+  old: She wears the dark olive green short-sleeved t-shirt featuring the stylized retro graphic print of a bright
+       orange sun setting behind silhouette pine trees, paired with her dark, baggy cargo pants.
+  new: She wears a plain dark olive green ribbed tank top with no print.
