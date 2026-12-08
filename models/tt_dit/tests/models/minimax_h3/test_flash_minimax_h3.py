@@ -11,12 +11,13 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from ....models.transformers.minimax_h3.agmm_config import TABLE_FLOOR_FLAG
 from ....pipelines.minimax_h3 import pipeline_minimax_h3 as pm
+from ....pipelines.minimax_h3 import pipeline_minimax_h3_flash as pf
 from ....pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     FLASH_SIGMA_GRIDS,
+    TABLE_FLOOR_FLAG,
     MiniMaxH3FlashLayout,
     MiniMaxH3FlashPipeline,
     compact_blocks,
@@ -26,6 +27,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     resolve_flash_dir,
 )
 
+FIRST_LAST = ("first", "last")
 FL2VA_CONFIG = {
     "num_attention_heads": 56,
     "attention_head_dim": 128,
@@ -226,14 +228,15 @@ def _built_base_pipeline():
 
 def test_a_built_pipeline_adopts_flash_and_release_puts_it_back(tmp_path, monkeypatch):
     monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+    monkeypatch.setattr(pf, "is_blackhole", lambda: True)
     pipeline = _built_base_pipeline()
     before = dict(vars(pipeline))
-    assert pipeline._lowres_weights() is None and pipeline._select_bucket(77824) == 82688
+    assert pipeline._lowres_weights() is None and pipeline._select_bucket(77824, FIRST_LAST) == 82688
     MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
 
     assert type(pipeline) is MiniMaxH3FlashPipeline
     assert (pipeline.video_shift, pipeline.audio_shift) == (VIDEO_SHIFT, AUDIO_SHIFT)
-    assert pipeline._select_bucket(77824) == 77824, "Flash's table-floor rung is served"
+    assert pipeline._select_bucket(77824, FIRST_LAST) == 77824, "Flash's table-floor rung is served"
     # Its own name in the per-weights default tables: none of the plain model's rows apply to Flash.
     assert pipeline._lowres_weights() == pipeline._flash_digest != None  # noqa: E711
 
@@ -364,21 +367,25 @@ def test_flash_refuses_other_step_counts(tmp_path, expect_error):
 
 
 @pytest.mark.parametrize(
-    ("cls", "task", "mesh", "flag", "rungs"),
+    ("cls", "task", "mesh", "blackhole", "flag", "rungs"),
     [
-        (MiniMaxH3FlashPipeline, "t2va", (4, 8), None, (77824,)),
-        (MiniMaxH3FlashPipeline, "t2va", (4, 8), "1", (77824,)),
-        (MiniMaxH3FlashPipeline, "t2va", (4, 8), "0", ()),
-        # Not measured there: the reference-picture task and the other meshes read the table as it is.
-        (MiniMaxH3FlashPipeline, "ref2va", (4, 8), None, ()),
-        (MiniMaxH3FlashPipeline, "t2va", (2, 4), None, ()),
-        # Every other model (LightX2V, HyperFlow and the Eros family run the base class), whatever the flag says.
-        (MiniMaxH3Pipeline, "t2va", (4, 8), "1", ()),
+        (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, None, (77824,)),
+        (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, "1", (77824,)),
+        (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, "0", ()),
+        # Not measured there: the reference-picture task, the other meshes and Wormhole's 4x8 read the table as it is.
+        (MiniMaxH3FlashPipeline, "ref2va", (4, 8), True, None, ()),
+        (MiniMaxH3FlashPipeline, "t2va", (2, 4), True, None, ()),
+        (MiniMaxH3FlashPipeline, "t2va", (4, 8), False, None, ()),
+        # Every other model (the base class, and the step-distilled class LightX2V, HyperFlow and the Eros family
+        # run), whatever the flag says.
+        (MiniMaxH3Pipeline, "t2va", (4, 8), True, "1", ()),
+        (pt.MiniMaxH3TurboPipeline, "t2va", (4, 8), True, "1", ()),
     ],
 )
 def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
-    monkeypatch, cls, task, mesh, flag, rungs
+    monkeypatch, cls, task, mesh, blackhole, flag, rungs
 ):
+    monkeypatch.setattr(pf, "is_blackhole", lambda: blackhole)
     monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
     if flag is not None:
         monkeypatch.setenv(TABLE_FLOOR_FLAG, flag)
@@ -399,9 +406,11 @@ def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
         # Every other model keeps the very tuple it was given, whatever the flag says.
         (MiniMaxH3Pipeline, None, ()),
         (MiniMaxH3Pipeline, "1", ()),
+        (pt.MiniMaxH3TurboPipeline, "1", ()),
     ],
 )
 def test_a_ladder_gains_the_table_floor_rungs_it_lacks_and_is_itself_without_any(monkeypatch, cls, flag, added):
+    monkeypatch.setattr(pf, "is_blackhole", lambda: True)
     monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
     if flag is not None:
         monkeypatch.setenv(TABLE_FLOOR_FLAG, flag)
@@ -414,7 +423,16 @@ def test_a_ladder_gains_the_table_floor_rungs_it_lacks_and_is_itself_without_any
         return
     assert ladder == tuple(sorted(served + added)) and len(ladder) == len(served) + len(added)
     tokens = (76800, 76801, 77824, 77825, 82688)
-    assert [pipeline._select_bucket(n) for n in tokens] == [76800, 77824, 77824, 82688, 82688]
+    for anchors in (FIRST_LAST, ("first", "first_hold", "last")):
+        assert [pipeline._select_bucket(n, anchors) for n in tokens] == [76800, 77824, 77824, 82688, 82688]
+    # Measured on first + last clips only: a text, first-keyframe or last-keyframe request of that length keeps the
+    # rung it had, and so does a first + last one once the floor is off.
+    for anchors in ((), ("first",), ("first", "first_hold"), ("last",)):
+        assert [pipeline._select_bucket(n, anchors) for n in tokens] == [76800, 82688, 82688, 82688, 82688]
+    assert pipeline._request_ladder(()) == served and pipeline._request_ladder(FIRST_LAST) == ladder
+    pipeline._force_bucket = 77824
+    assert pipeline._select_bucket(1000) == 77824, "warm-up reaches the rung with any request"
+    pipeline._force_bucket = None
     # Nothing to add: the rung is there already, or it is not under the top rung (the admission cap stays).
     assert pipeline._ladder_with_floor_rungs(ladder) is ladder
     short = tuple(rung for rung in served if rung < 77824)

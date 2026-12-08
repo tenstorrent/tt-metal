@@ -11,7 +11,6 @@ import pytest
 import ttnn
 from models.tt_dit.models.transformers.minimax_h3.agmm_config import (
     AGMM_BLOCK_SIZES,
-    TABLE_FLOOR_FLAG,
     AgmmMode,
     agmm_block_size,
     agmm_kwargs,
@@ -107,15 +106,6 @@ def test_table_floor_lifts_a_count_with_only_small_divisors(layer, rows, small):
 @pytest.mark.parametrize("rows, per_core", [(9216, 12), (9472, 5), (9600, 5), (10336, 9), (64, 1), (640, 2)])
 def test_table_floor_leaves_the_other_counts(rows, per_core):
     assert agmm_block_size(*TO_QKV, rows, floor=True) == AGMM_BLOCK_SIZES[(*TO_QKV, per_core)]
-
-
-@pytest.mark.parametrize("layer", [TO_QKV, FF1, TO_OUT])
-def test_the_floor_flag_alone_lifts_nothing(monkeypatch, layer):
-    """A model with no floor rows of its own (LightX2V, HyperFlow, the Eros family) reads the table as it always did,
-    whatever the flag says."""
-    monkeypatch.setenv(TABLE_FLOOR_FLAG, "1")
-    assert agmm_block_size(*layer, 9728) == AGMM_BLOCK_SIZES[(*layer, 2)]
-    assert agmm_kwargs(None, *layer, 9728, None)["default_block_size"] == AGMM_BLOCK_SIZES[(*layer, 2)]
 
 
 @pytest.mark.parametrize("layer", [TO_QKV, FF1, TO_OUT])

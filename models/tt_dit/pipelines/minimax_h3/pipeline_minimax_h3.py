@@ -2217,8 +2217,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             mesh_axes=[..., None, None],
         )
 
-    def _select_bucket(self, seq_len: int) -> int:
-        """The rung this request pads to: `warmup`'s forced rung, else the smallest that fits."""
+    def _request_ladder(self, keyframe_anchors: Sequence[str]) -> tuple[int, ...]:
+        """The rungs a request with these keyframes picks from: the whole ladder."""
+        return self.bucket_ladder
+
+    def _select_bucket(self, seq_len: int, keyframe_anchors: Sequence[str] = ()) -> int:
+        """The rung this request pads to: `warmup`'s forced rung, else the smallest of its ladder that fits."""
         if self._force_bucket is not None:
             rung = self._force_bucket
             if rung not in self.bucket_ladder:
@@ -2226,7 +2230,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             if seq_len > rung:
                 raise ValueError(f"forced bucket {rung} is smaller than the packed length {seq_len}")
             return rung
-        return select_bucket(seq_len, self.bucket_ladder)
+        return select_bucket(seq_len, self._request_ladder(keyframe_anchors))
 
     def _padded_length(self, seq_len: int) -> int:
         """The unbucketed padded length: `warmup`'s forced length, else `seq_len` at the SP alignment. The
@@ -2305,7 +2309,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             indices = vsa_geometry.untile_index[indices.long()].to(torch.int32)
         return self._replicated_indices(indices)
 
-    def _vsa_geometry(self, layout: MiniMaxH3PackedSequence, grid: tuple[int, int, int]) -> MiniMaxH3VSAGeometry:
+    def _vsa_geometry(
+        self, layout: MiniMaxH3PackedSequence, grid: tuple[int, int, int], keyframe_anchors: Sequence[str] = ()
+    ) -> MiniMaxH3VSAGeometry:
         """Select the request's rung and lay its VSA tiles out in it. Host only.
 
         Everything before the generated video is dense prefix: `[text | condition keyframes | audio]` for t2va /
@@ -2315,7 +2321,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """
         segments = prefix_segments_from_layout(layout, grid)
         min_len = vsa_min_padded_len(segments, grid, self.sp_factor)
-        rung = self._select_bucket(min_len) if self.bucket_denoise else self._padded_length(min_len)
+        rung = self._select_bucket(min_len, keyframe_anchors) if self.bucket_denoise else self._padded_length(min_len)
         geometry = build_vsa_geometry(segments, grid, sp_factor=self.sp_factor, padded_len=rung)
         self._log(f"VSA geometry: {geometry.n_real_tiles} tiles in {geometry.n_blocks} blocks at rung {rung}")
         return geometry
@@ -4694,11 +4700,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if over:
             raise ValueError(f"request exceeds the arena caps: {', '.join(over)} (see MiniMaxH3ArenaCaps)")
 
-        vsa_geometry = self._vsa_geometry(layout, vsa_grid) if vsa_grid is not None else None
+        vsa_geometry = self._vsa_geometry(layout, vsa_grid, keyframe_anchors) if vsa_grid is not None else None
         if vsa_geometry is not None:
             rung = vsa_geometry.padded_len
         elif self.bucket_denoise:
-            rung = self._select_bucket(layout.sequence_length)
+            rung = self._select_bucket(layout.sequence_length, keyframe_anchors)
         else:
             rung = self._padded_length(layout.sequence_length)
         self.last_seq_len = SeqLen(padded=rung, logical=layout.sequence_length)

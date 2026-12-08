@@ -300,7 +300,6 @@ def agmm_kwargs(
     return pins[length_class(rows).name]._asdict()
 
 
-TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 # Largest swept per-core tile count whose blocking is sized for a short walk (M_block 2).
 SHORT_WALK_PER_CORE_M = 2
 
@@ -318,7 +317,7 @@ def agmm_block_size(k: int, n: int, m: int, *, floor: bool = False) -> tuple[int
     best = max(divisors)
     # A longer walk whose only swept divisors are the short-walk counts (13, 26, ... tiles a core) would take
     # the short walk's blocking. `floor` gives such a count the largest swept one's blocking instead; a model turns
-    # it on per length where it was measured (MINIMAX_H3_AGMM_TABLE_FLOOR=0 turns every such entry off).
+    # it on per length where it was measured.
     if floor and best <= SHORT_WALK_PER_CORE_M < per_core_m:
         best = max(swept)
     return AGMM_BLOCK_SIZES[(k, n, best)]
