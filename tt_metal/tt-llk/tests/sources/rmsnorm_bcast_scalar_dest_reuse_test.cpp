@@ -107,7 +107,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
                 _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(TILE_NUM_FACES); // refresh the scalar seed
-                _perf_unpack_set_valid(ckernel::SrcB);
+                _perf_unpack_set_valid(ckernel::p_srcs::SrcB);
                 _perf_unpack_stream_set_valid<true /*set_a*/, false /*set_b*/, PERF_RUN_TYPE>(RMSNORM_NUM_TILES * RMSNORM_NUM_FACES);
             }
         }
@@ -195,7 +195,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
                 _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(TILE_NUM_FACES); // scalar seed
-                _perf_math_clear_valid(ckernel::SrcB);
+                _perf_math_clear_valid(ckernel::p_srcs::SrcB);
                 _perf_math_stream_clear_valid<true /*clear_a*/, false /*clear_b*/, PERF_RUN_TYPE>(RMSNORM_NUM_TILES * RMSNORM_NUM_FACES);
             }
         }

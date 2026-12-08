@@ -57,11 +57,11 @@ inline void calculate_exp2_bf16_scheduled() {
         TTI_SFPCAST(3, 3, 0);
         TTI_SFPSETEXP(0, 2, 1, 2);
         TTI_SFPMAD(3, 6, 5, 2, 0);
-        TTI_SFP_STOCH_RND(0, 0, 0, 1, 1, 1);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 1, 1, 1);
         TTI_SFPMAD(2, 3, 4, 2, 0);
         TTI_SFPSTORE(1, 0, 3, 0);
         TTI_SFPSETEXP(0, 2, 0, 2);
-        TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
         TTI_SFPSTORE(0, 0, 3, 2);
         TTI_INCRWC(0, 4, 0, 0);
     }

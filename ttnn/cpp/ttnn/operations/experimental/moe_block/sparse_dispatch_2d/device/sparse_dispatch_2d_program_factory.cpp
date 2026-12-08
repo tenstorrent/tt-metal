@@ -158,7 +158,8 @@ tt::tt_metal::WorkloadDescriptor build_workload(const SparseDispatch2dParams& ar
          {names::kRowBytes, row_bytes},
          {names::kGroup, args.group},
          {names::kManifestBatch, args.manifest_batch},
-         {names::kRowsPerPacket, args.pack}});
+         {names::kRowsPerPacket, args.pack},
+         {names::kRowPieces, row_pieces(row_bytes, tt::tt_fabric::get_tt_fabric_max_payload_size_bytes())}});
     KernelDescriptor::CompileTimeArgs sender_ct;
     tt::tt_metal::TensorAccessorArgs(out_buf).append_to(sender_ct);
 
@@ -367,7 +368,7 @@ SparseDispatch2dProgramFactory::cached_mesh_workload_t SparseDispatch2dProgramFa
                 .table_kernels = table_kernels(table, kernels, 0, std::nullopt, 0),
                 .args = {},
                 .arena_cbs = arena_backed_cbs(desc, sources[kArenaSource])}};
-        add_chip_program(workload, one, i, tt::tt_metal::Program(desc));
+        add_chip_program(workload, one, i, tt::tt_metal::Program(mesh, desc));
         shared.emplace(range, std::move(sv));
     }
     return cached_mesh_workload_t{std::move(workload), std::move(shared)};

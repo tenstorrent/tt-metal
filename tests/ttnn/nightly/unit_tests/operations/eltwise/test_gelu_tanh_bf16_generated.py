@@ -7,7 +7,7 @@
 import pytest
 import torch
 import ttnn
-from models.common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole
 from tests.ttnn.unit_tests.operations.eltwise.test_gelu_fw_variants import _generated_gelu_tanh_assert
 
 
