@@ -43,7 +43,8 @@ void kernel_main() {
     [[maybe_unused]] constexpr uint32_t num_links = get_compile_time_arg_val(21);
     [[maybe_unused]] constexpr uint32_t r_max = get_compile_time_arg_val(22);  // K row stride in cb_k
     [[maybe_unused]] constexpr uint32_t hb = get_compile_time_arg_val(23);     // heads per compute block
-    constexpr auto q_args = TensorAccessorArgs<24>();
+    [[maybe_unused]] constexpr uint32_t sem_rows_id = get_compile_time_arg_val(24);
+    constexpr auto q_args = TensorAccessorArgs<25>();
     constexpr auto kv_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto scr_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
     constexpr auto mask_args = TensorAccessorArgs<scr_args.next_compile_time_args_offset()>();
@@ -69,6 +70,9 @@ void kernel_main() {
     const uint32_t head0 = get_arg_val<uint32_t>(9);
     const uint32_t qt0 = get_arg_val<uint32_t>(10);
     const uint32_t band = get_arg_val<uint32_t>(11);
+    const bool is_leader = get_arg_val<uint32_t>(12) != 0;  // reads the band's rows; the follower copies them
+    const uint32_t partner_x = get_arg_val<uint32_t>(13);
+    const uint32_t partner_y = get_arg_val<uint32_t>(14);
 
     const auto q_acc = TensorAccessor(q_args, q_addr, tile_bytes);
     const auto kv_acc = TensorAccessor(kv_args, kv_addr, tile_bytes);
@@ -131,62 +135,56 @@ void kernel_main() {
     bool halo_ready = false;
     bool ring_ready = false;
 
-    // One window row (k | v of position tile t) for a query tile of run x whose run starts at p_run.
     // cb_k holds the band's K tiles as [dt][row] (row stride r_max): the compute's QK matmul then addresses a window
-    // of rows as one base offset with transposed tiles. The whole region is reserved once (never wraps, popped at the
-    // end); each row is pushed as it lands, so the compute's cumulative wait still means "rows 0..n loaded".
+    // of rows as one base offset with transposed tiles. cb_k and cb_v are reserved once (never wrap, popped at the
+    // end); rows are pushed as they land, so the compute's cumulative waits still mean "rows 0..n loaded".
+    // Band sharing: the two head-half cores of a band need the same rows. The leader reads them from DRAM (kv or
+    // scratch) and, after each query tile's new rows landed, bumps the follower's ROWS semaphore by their count; the
+    // follower copies those rows from the leader's L1 (cb_k / cb_v sit at the same addresses on every worker).
     cb_reserve_back(cb_k, r_max * d_t);
+    cb_reserve_back(cb_v, r_max * v_t);
     const uint32_t k_region = get_write_ptr(cb_k);
+    const uint32_t v_region = get_write_ptr(cb_v);
+    volatile tt_l1_ptr uint32_t* rows_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_rows_id));
+    const uint64_t partner_rows_sem = get_noc_addr(partner_x, partner_y, get_semaphore(sem_rows_id));
     uint32_t row_idx = 0;
-    auto load_row = [&](int32_t t, uint32_t x, int32_t p_run) {
-        cb_reserve_back(cb_v, v_t);
-        const uint32_t v_l1 = get_write_ptr(cb_v);
-        bool from_scratch = false;
-        uint32_t page0 = 0;
+
+    // DRAM page of the first tile (k col 0) of the row at position t, for a query tile of run x starting at p_run
+    auto row_page = [&](int32_t t, uint32_t x, int32_t p_run, bool& from_scratch) -> uint32_t {
+        from_scratch = true;
         if (t >= p_run) {
+            from_scratch = false;
             const uint32_t lt = static_cast<uint32_t>(ch.local_row_of_pos(sp_row, t)) / swa::TILE;
-            page0 = (g * q_rows_t + lt) * kv_t;
-        } else if (t < ch.s) {
+            return (g * q_rows_t + lt) * kv_t;
+        }
+        if (t < ch.s) {
             if (!ring_ready) {
                 noc_semaphore_wait_min(ring_sem, 1);
                 ring_ready = true;
             }
             const uint32_t slot =
                 swa::SLOT_RING_OLD + static_cast<uint32_t>(t - ch.s + static_cast<int32_t>(swa::WINDOW)) / swa::TILE;
-            page0 = (g * nslots + slot) * kv_t;
-            from_scratch = true;
-        } else {
-            if (!halo_ready) {
-                noc_semaphore_wait_min(halo_sem, num_links);
-                halo_ready = true;
-            }
-            const uint32_t slot = swa::SLOT_HALO + swa::HALO_ROWS * x +
-                                  static_cast<uint32_t>(t - (p_run - static_cast<int32_t>(swa::WINDOW))) / swa::TILE;
-            page0 = (g * nslots + slot) * kv_t;
-            from_scratch = true;
+            return (g * nslots + slot) * kv_t;
         }
-        for (uint32_t c = 0; c < d_t; ++c) {
-            const uint32_t k_l1 = k_region + (c * r_max + row_idx) * tile_bytes;
+        if (!halo_ready) {
+            noc_semaphore_wait_min(halo_sem, num_links);
+            halo_ready = true;
+        }
+        const uint32_t slot = swa::SLOT_HALO + swa::HALO_ROWS * x +
+                              static_cast<uint32_t>(t - (p_run - static_cast<int32_t>(swa::WINDOW))) / swa::TILE;
+        return (g * nslots + slot) * kv_t;
+    };
+    auto read_cols = [&](uint32_t page0, bool from_scratch, uint32_t c0, uint32_t n, uint32_t l1, uint32_t stride) {
+        for (uint32_t c = 0; c < n; ++c) {
             if (from_scratch) {
-                noc_async_read_page(page0 + c, scr_acc, k_l1);
+                noc_async_read_page(page0 + c0 + c, scr_acc, l1 + c * stride);
             } else {
-                noc_async_read_page(page0 + c, kv_acc, k_l1);
+                noc_async_read_page(page0 + c0 + c, kv_acc, l1 + c * stride);
             }
         }
-        for (uint32_t c = 0; c < v_t; ++c) {
-            if (from_scratch) {
-                noc_async_read_page(page0 + d_t + c, scr_acc, v_l1 + c * tile_bytes);
-            } else {
-                noc_async_read_page(page0 + d_t + c, kv_acc, v_l1 + c * tile_bytes);
-            }
-        }
-        noc_async_read_barrier();
-        cb_push_back(cb_k, d_t);
-        cb_push_back(cb_v, v_t);
-        ++row_idx;
     };
 
-    // ---- pass 2: stream rows, masks and q in the order compute consumes them ----
+    // ---- pass 2: stream rows, masks and q in the order compute consumes them (K and q before V) ----
     uint32_t prev_run = 0xFFFFFFFF;
     for (uint32_t i = 0; i < band; ++i) {
         const uint32_t qt = qt0 + i;
@@ -194,13 +192,40 @@ void kernel_main() {
         const uint32_t run = ch.run_of_row(sp_row, lr);
         const int32_t p0 = ch.pos_of_row(sp_row, lr);
         const int32_t p_run = ch.run_start(sp_row, run);
-        if (run != prev_run) {
-            for (uint32_t k = 0; k < swa::HALO_ROWS; ++k) {
-                load_row(p0 - static_cast<int32_t>(swa::WINDOW) + static_cast<int32_t>(k * swa::TILE), run, p_run);
-            }
-        }
-        load_row(p0, run, p_run);
+        // this query tile's new window rows: 4 halo rows + its own when it starts the band or a run, else its own
+        const uint32_t n_new = run != prev_run ? win : 1;
+        const int32_t t_first = p0 - static_cast<int32_t>((n_new - 1) * swa::TILE);
         prev_run = run;
+        const uint32_t r0 = row_idx;
+
+        if (is_leader) {
+            uint32_t pages[win];
+            bool scratch[win];
+            for (uint32_t k = 0; k < n_new; ++k) {
+                pages[k] = row_page(t_first + static_cast<int32_t>(k * swa::TILE), run, p_run, scratch[k]);
+                read_cols(pages[k], scratch[k], 0, d_t, k_region + (r0 + k) * tile_bytes, r_max * tile_bytes);
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_k, n_new * d_t);
+            for (uint32_t k = 0; k < n_new; ++k) {
+                read_cols(pages[k], scratch[k], d_t, v_t, v_region + ((r0 + k) * v_t) * tile_bytes, tile_bytes);
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_v, n_new * v_t);
+            noc_semaphore_inc(partner_rows_sem, n_new);
+        } else {
+            noc_semaphore_wait_min(rows_sem, r0 + n_new);
+            for (uint32_t c = 0; c < d_t; ++c) {  // the new rows of K column c are adjacent in [dt][row]
+                const uint32_t a = k_region + (c * r_max + r0) * tile_bytes;
+                noc_async_read(get_noc_addr(partner_x, partner_y, a), a, n_new * tile_bytes);
+            }
+            const uint32_t va = v_region + r0 * v_t * tile_bytes;
+            noc_async_read(get_noc_addr(partner_x, partner_y, va), va, n_new * v_t * tile_bytes);
+            noc_async_read_barrier();
+            cb_push_back(cb_k, n_new * d_t);
+            cb_push_back(cb_v, n_new * v_t);
+        }
+        row_idx += n_new;
 
         // masks of this query tile's 5 key tiles
         cb_reserve_back(cb_mask, win);
@@ -236,4 +261,5 @@ void kernel_main() {
             cb_push_back(cb_q, hb * d_t);
         }
     }
+    noc_async_atomic_barrier();
 }

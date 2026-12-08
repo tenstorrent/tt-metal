@@ -47,3 +47,16 @@
 - Issues encountered: the exact fp32 exp is ~1240 cycles per tile (~66 us per call per core): inherent at HiFi4 /
   math_approx_mode=False.
 - Tests added: none.
+
+## Refinement 3 — Read each kv row once per kv group
+- Date: 2026-12-08
+- What was done: head-half core pairs share a band: the leader reads rows from DRAM / scratch and signals a ROWS
+  semaphore on the follower per query tile; the follower NoC-copies the rows from the leader's L1 (cb_k / cb_v at the
+  same addresses). Reader feeds K and q before V. New program semaphore SEM_ROWS.
+- Calculator prediction: opgraph kv ×5 → ×2: 97.8 → 85.8 us (DRAM-bound model). Measured 197.6 → 198.0 us: the device
+  is compute-bound (exp ~22 us, QK ~13 us per query tile), so the DRAM saving is absorbed. The calculator's compute
+  term misses the per-tile exp and QK operand-reuse costs.
+- Accuracy achieved: PCC=0.999998, ring rows exact, acceptance 8/8 (also --dev on first / SP-wrapped: watcher clean).
+- Golden test progress: acceptance 8/8.
+- Issues encountered: a CT-arg list edit silently missed (black-formatted list) — caught by the --dev watcher.
+- Tests added: none.

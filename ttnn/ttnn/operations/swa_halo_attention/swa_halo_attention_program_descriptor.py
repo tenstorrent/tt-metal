@@ -58,8 +58,8 @@ RING_DEPTH_ROWS = 2  # kv tile-rows (one kv head, all columns) in flight per rin
 CB_STAGE, CB_FSCALAR = 0, 1
 
 # Program semaphores
-SEM_HALO, SEM_RING_OLD, SEM_ARRIVED = 0, 1, 2
-NUM_PROGRAM_SEMS = 3
+SEM_HALO, SEM_RING_OLD, SEM_ARRIVED, SEM_ROWS = 0, 1, 2, 3
+NUM_PROGRAM_SEMS = 4
 
 SCALAR_SLOT_BYTES = 64
 
@@ -233,11 +233,15 @@ def build_mesh_program_descriptor(
     band_max = max(n for _, n in bands)
     r_max = band_max + 2 * HALO_ROWS  # band rows + halo rows of at most two runs
 
-    workers = []  # (core, stream, qt0, band)
+    # (core, stream, qt0, band, partner NoC coords): the head halves of a kv group share band i; the half-0 core
+    # (leader) reads the rows, the other copies them from its L1
+    assert halves == 2, "band sharing pairs exactly two head halves per kv group"
+    workers = []
     for s in range(num_streams):
         for i, (qt0, n) in enumerate(bands):
             if n:
-                workers.append((all_cores[s * cps + i], s, qt0, n))
+                partner = all_cores[(s ^ 1) * cps + i]
+                workers.append((all_cores[s * cps + i], s, qt0, n, mesh_device.worker_core_from_logical_core(partner)))
     worker_cores = [w[0] for w in workers]
     worker_crs = _crs(worker_cores)
     ring_crs = _crs([ring_core])
@@ -306,7 +310,7 @@ def build_mesh_program_descriptor(
             HEADS_PER_CORE,
         ]
         + geom_ct
-        + [r_max, HEADS_BLOCK]
+        + [r_max, HEADS_BLOCK, SEM_ROWS]
     )
     for t in (q, kv, state.scratch, state.masks, sink, start, end):
         reader_ct += _accessor_ct(t)
@@ -367,7 +371,7 @@ def build_mesh_program_descriptor(
             reader_rt = ttnn.RuntimeArgs()
             compute_rt = ttnn.RuntimeArgs()
             writer_rt = ttnn.RuntimeArgs()
-            for core, s, qt0, n in workers:
+            for core, s, qt0, n, partner in workers:
                 g = s // halves
                 head0 = g * heads_per_group + (s % halves) * HEADS_PER_CORE
                 reader_rt[core.x][core.y] = [
@@ -383,6 +387,9 @@ def build_mesh_program_descriptor(
                     head0,
                     qt0,
                     n,
+                    int(s % halves == 0),
+                    partner.x,
+                    partner.y,
                 ]
                 compute_rt[core.x][core.y] = [n]
                 writer_rt[core.x][core.y] = [out.buffer_address(), qt0, n, head0]

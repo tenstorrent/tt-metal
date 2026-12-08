@@ -64,7 +64,7 @@ precision contract. The masks cannot be skipped on the middle tiles without movi
 add is the copy). Remaining compute headroom is the exp; the next measurable lever is the reader feeding the first
 query tile (QK zone ~39 us per call, ~30 us of it waiting for K / V / Q at startup).
 
-### [ ] Refinement 3 — Read each kv row once per kv group
+### [x] Refinement 3 — Read each kv row once per kv group
 
 **Type**: perf
 
@@ -79,6 +79,14 @@ cb_k / cb_v are already resident, never-wrapped regions so a neighbour can read 
 `--opt kv_reads=2` = 85.8 us (rank 1 vs current; -12%, near the ~15% tie band); roofline ~84 us.
 
 **Done when**: measured device-ns improves on the perf-focus case, golden suite green, no regression on the guard set.
+
+**Outcome**: lever kept, measured flat: 197.6 → 198.0 us (median of max over 5 calls; min chip 188.9 us). The head-half
+cores of each band now pair: the leader reads the band's rows from DRAM (kv / scratch) and bumps the follower's ROWS
+semaphore per query tile; the follower copies them from the leader's L1 (kv DRAM reads ×5 → ×2.5, -8 MB per chip),
+and K + q are fed before V. The op is compute-bound, so the DRAM saving does not show: per query tile of 4 heads the
+exact exp chain is ~22 us and the QK matmul ~13 us (its [4 × 1] subblocks reuse operands poorly: ~146 cycles per tile
+product vs ~61 for PV's [1 × 4]). Next: split QK into an N = 4 call with [1 × 4] subblocks plus an N = 1 call (needs a
+shared pack target across the two calls), and take the halo neighbours' last 4 rows from the previous band's core.
 
 ### [ ] Refinement 4 — Hide the halo wait
 
