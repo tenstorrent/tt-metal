@@ -11,6 +11,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <algorithm>
@@ -34,6 +35,27 @@ struct MultiInterleavedConfig {
     bool read_kernel = true;
     bool write_kernel = true;
 };
+
+// A Metal 2.0 kernel reaches an interleaved buffer through a tensor binding, which needs a MeshTensor. The MeshTensor
+// takes over the buffer (same size, page size and buffer type); `buffer` becomes a non-owning view of the same memory,
+// so the test still writes and reads it through the command queue.
+MeshTensor take_over_as_tensor(
+    distributed::MeshDevice& mesh_device,
+    std::shared_ptr<distributed::MeshBuffer>& buffer,
+    const distributed::ReplicatedBufferConfig& global_config,
+    const distributed::DeviceLocalBufferConfig& local_config) {
+    // One page per row; UINT32 only so the pages are raw storage, the kernels never interpret the elements.
+    const uint32_t num_pages = static_cast<uint32_t>(global_config.size / local_config.page_size);
+    const uint32_t page_size_words = static_cast<uint32_t>(local_config.page_size / sizeof(uint32_t));
+    auto tensor_layout = TensorLayout(
+        DataType::UINT32,
+        PageConfig(Layout::ROW_MAJOR),
+        MemoryConfig{TensorMemoryLayout::INTERLEAVED, local_config.buffer_type});
+    MeshTensor tensor =
+        MeshTensor::from_buffer(std::move(*buffer), TensorSpec(Shape{num_pages, page_size_words}, tensor_layout));
+    buffer = distributed::MeshBuffer::create(global_config, local_config, &mesh_device, tensor.mesh_buffer().address());
+    return tensor;
+}
 
 /// @brief Does Interleaved buffer --> Reader --> L1 --> Writer --> Interleaved buffer
 /// @param mesh_device
@@ -124,10 +146,14 @@ bool run_dm(distributed::MeshDevice& mesh_device, const MultiInterleavedConfig& 
     CoreCoord coordinator_phys = mesh_device.worker_core_from_logical_core(coordinator_core);
 
     const std::string kernels_dir = "tests/tt_metal/tt_metal/data_movement/multi_interleaved/kernels/";
+    std::optional<MeshTensor> input_tensor;
+    std::optional<MeshTensor> output_tensor;
     if (mesh_device.arch() == tt::ARCH::QUASAR) {
         // Quasar has no legacy kernels: the same reader and writer as a Metal 2.0 program, with named args and a DFB
-        // in place of the CB. Each barrier counter is an L1 word on the coordinator core, after the polling words,
-        // zeroed by the host before launch.
+        // in place of the CB. The DRAM buffers are tensor bindings. Each barrier counter is an L1 word on the
+        // coordinator core, after the polling words, zeroed by the host before launch.
+        input_tensor = take_over_as_tensor(mesh_device, input_buffer, global_config, local_config);
+        output_tensor = take_over_as_tensor(mesh_device, output_buffer, global_config, local_config);
         const uint32_t reader_barrier_addr = l1_addrs[0] + per_core_size_bytes + 2u * noc_l1_alignment;
         const uint32_t writer_barrier_addr = reader_barrier_addr + noc_l1_alignment;
         vector<uint32_t> zero(2u * noc_l1_alignment / sizeof(uint32_t), 0);
@@ -147,11 +173,13 @@ bool run_dm(distributed::MeshDevice& mesh_device, const MultiInterleavedConfig& 
             {"grid_size_x", (uint32_t)test_config.grid_size.x},
             {"grid_size_y", (uint32_t)test_config.grid_size.y}};
         Group<KernelSpec> kernels;
+        Group<TensorParameter> tensor_parameters;
         ProgramRunArgs run_args;
         auto add_kernel = [&](const std::string& name,
                               const std::string& source,
                               const KernelSpec::DFBBinding& dfb_binding,
-                              uint32_t dram_addr,
+                              const std::string& tensor_name,
+                              const MeshTensor& tensor,
                               uint32_t barrier_addr,
                               uint32_t local_barrier_offset) {
             KernelSpec spec{
@@ -159,11 +187,12 @@ bool run_dm(distributed::MeshDevice& mesh_device, const MultiInterleavedConfig& 
                 .source = kernels_dir + source,
                 .num_threads = 1,
                 .compiler_options = compiler_options,
+                .tensor_bindings =
+                    {{.tensor_parameter_name = TensorParamName{tensor_name}, .accessor_name = tensor_name}},
                 .compile_time_args = compile_time_args,
                 .runtime_arg_schema =
                     {.runtime_arg_names =
-                         {"dram_addr",
-                          "l1_addr",
+                         {"l1_addr",
                           "page_offset",
                           "barrier_addr",
                           "barrier_coord_x",
@@ -184,8 +213,7 @@ bool run_dm(distributed::MeshDevice& mesh_device, const MultiInterleavedConfig& 
                 AddRuntimeArgsForNode(
                     kernel_run_args.runtime_arg_values,
                     core_list[i],
-                    {{"dram_addr", dram_addr},
-                     {"l1_addr", l1_addrs[i]},
+                    {{"l1_addr", l1_addrs[i]},
                      {"page_offset", (uint32_t)(i * test_config.num_pages)},
                      {"barrier_addr", barrier_addr},
                      {"barrier_coord_x", (uint32_t)coordinator_phys.x},
@@ -195,13 +223,16 @@ bool run_dm(distributed::MeshDevice& mesh_device, const MultiInterleavedConfig& 
             }
             kernels.push_back(std::move(spec));
             run_args.kernel_run_args.push_back(std::move(kernel_run_args));
+            tensor_parameters.push_back({.unique_id = TensorParamName{tensor_name}, .spec = tensor.tensor_spec()});
+            run_args.tensor_args.insert({TensorParamName{tensor_name}, ProgramRunArgs::TensorArgument{tensor}});
         };
         if (test_config.read_kernel) {
             add_kernel(
                 "reader",
                 "multi_interleaved_read_2_0.cpp",
                 ProducerOf(l1_dfb, "l1"),
-                input_buffer_address,
+                "src",
+                *input_tensor,
                 reader_barrier_addr,
                 0);
         }
@@ -210,7 +241,8 @@ bool run_dm(distributed::MeshDevice& mesh_device, const MultiInterleavedConfig& 
                 "writer",
                 "multi_interleaved_write_2_0.cpp",
                 ConsumerOf(l1_dfb, "l1"),
-                output_buffer_address,
+                "dst",
+                *output_tensor,
                 writer_barrier_addr,
                 noc_l1_alignment);
         }
@@ -233,6 +265,7 @@ bool run_dm(distributed::MeshDevice& mesh_device, const MultiInterleavedConfig& 
                 .name = "multi_interleaved_test",
                 .kernels = kernels,
                 .dataflow_buffers = dataflow_buffers,
+                .tensor_parameters = tensor_parameters,
                 .work_units = {work_unit}});
         program.set_program_run_args(run_args);
     } else {

@@ -9,11 +9,10 @@
 #include "barrier_sync.hpp"
 
 // Metal 2.0 version of multi_interleaved_read.cpp (named args). The barrier counter is a host-zeroed L1 word on the
-// coordinator core rather than a program semaphore, InterleavedAddrGen addresses the buffer's pages in place of
-// TensorAccessor, a DFB replaces the CB, and the SYNC define replaces the sync compile-time arg.
+// coordinator core rather than a program semaphore, the buffer is the tensor binding src, a DFB replaces the CB, and
+// the SYNC define replaces the sync compile-time arg.
 // DRAM to L1 read
 void kernel_main() {
-    uint32_t src_addr = get_arg(args::dram_addr);
     uint32_t l1_write_addr = get_arg(args::l1_addr);
     uint32_t page_offset = get_arg(args::page_offset);
     // Barrier synchronization args
@@ -30,7 +29,7 @@ void kernel_main() {
     constexpr uint32_t grid_size_x = get_arg(args::grid_size_x);
     constexpr uint32_t grid_size_y = get_arg(args::grid_size_y);
 
-    const InterleavedAddrGen<true> s = {.bank_base_address = src_addr, .page_size = page_size_bytes};
+    const auto s = TensorAccessor(tensor::src);
 #ifdef SYNC
     DataflowBuffer dfb(dfb::l1);
 #endif
