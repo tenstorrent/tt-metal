@@ -25,7 +25,9 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
-# Where tt-metal defines what this module mirrors, relative to a checkout's root.
+# Where tt-metal defines what this module mirrors, relative to a checkout's root. The header is
+# looked for HERE FIRST and then anywhere under the same top folder by name: upstream moved it to
+# tt_metal/hw/inc/api/debug/ (27cad27903), and a fixed path turned this whole check off silently.
 _PROFILER_HEADER = Path("tt_metal") / "tools" / "profiler" / "kernel_profiler.hpp"
 _PROFILER_IMPL = Path("tt_metal") / "impl" / "profiler" / "profiler.cpp"
 # The trees device kernels (and the headers they include) are compiled from.
@@ -47,11 +49,22 @@ def _read(p: Path) -> str:
         return ""
 
 
+_LABEL_DEFINE_RE = re.compile(r'#define\s+PROFILER_MSG\s+__FILE__\s+","\s+\$Line\s+"([^"]*)"')
+
+
 @lru_cache(maxsize=None)
 def _label_suffix(repo: Path):
-    """What PROFILER_MSG appends after __FILE__ and the line: ',KERNEL_PROFILER' today, or None."""
-    m = re.search(r'#define\s+PROFILER_MSG\s+__FILE__\s+","\s+\$Line\s+"([^"]*)"', _read(repo / _PROFILER_HEADER))
-    return m.group(1) if m else None
+    """What PROFILER_MSG appends after __FILE__ and the line: ',KERNEL_PROFILER' today, or None.
+
+    Read from whichever file of the header's name actually defines PROFILER_MSG, so a move of the
+    header inside tt-metal is followed rather than reported as 'cannot read the definitions'."""
+    first = repo / _PROFILER_HEADER
+    others = sorted(p for p in (repo / _PROFILER_HEADER.parts[0]).rglob(_PROFILER_HEADER.name) if p != first)
+    for p in [first, *others]:
+        m = _LABEL_DEFINE_RE.search(_read(p))
+        if m:
+            return m.group(1)
+    return None
 
 
 @lru_cache(maxsize=None)

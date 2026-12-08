@@ -28,7 +28,9 @@ def _consts():
 
 def test_the_definitions_are_read_from_tt_metal_itself():
     repo = Path(REPO_ROOT).resolve()
-    if not (repo / z._PROFILER_HEADER).is_file():
+    # Skips only when there is no tt-metal tree at all: keyed on the header's old path, this skipped
+    # (and so passed) from the day upstream moved the header, while every run warned.
+    if not (repo / z._PROFILER_HEADER.parts[0]).is_dir():
         pytest.skip("tt-metal sources are not in this checkout")
     assert z._label_suffix(repo) and z._hash_constants(repo)
     assert z._zone_sites(repo), "no device zone found in the kernel trees"
@@ -118,3 +120,16 @@ def test_both_folder_makers_use_it():
 
     assert "collision_free(path, REPO_ROOT)" in inspect.getsource(worktree.create)
     assert "collision_free(" in inspect.getsource(pool.AgentWorktreePool._unique_path)
+
+
+def test_the_header_is_followed_when_tt_metal_moves_it(tmp_path):
+    """Upstream moved kernel_profiler.hpp (tools/profiler -> hw/inc/api/debug); the definitions
+    must still be read, not reported unreadable."""
+    r = _mini_repo(tmp_path)
+    old = r / z._PROFILER_HEADER
+    moved = r / z._PROFILER_HEADER.parts[0] / "somewhere" / "else" / z._PROFILER_HEADER.name
+    moved.parent.mkdir(parents=True)
+    old.rename(moved)
+    z._label_suffix.cache_clear()
+    assert z._label_suffix(r.resolve()) == ",KERNEL_PROFILER"
+    assert z.colliding_labels([tmp_path / "run"], r) is not None
