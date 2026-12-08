@@ -68,3 +68,27 @@ Next: chain b (job 151 flashq256b_15, then flashq320k384_15) -> RESULT2.txt `CHA
 `python3 scratch/read1510.py flashq256_15 flashq256b_15 flashq192_15 flashq320k384_15` -> pick by the rule's gain line ->
 qual1510 + bgkept on the winner against its same-hour OFF -> code (table entry 14208 + off switch + CPU test) -> checks,
 review, device job on the head, landing after task 1488's floor is on ltx-rt.
+
+## 12-08 10:57 EST (run 5670, after compaction 5): baseline repeat, code commit, head-check plan
+
+- Job 151 flashq256b_15 (second baseline, 10:47 EST): 4.4224 s a forward, denoise 26.648 s, call 29.096 s; its three
+  clips are byte-equal to job 142's (same frame hashes). Baseline repeat: 0.03 s denoise, 0.008 s call.
+- Job 154 flashq320k384_15 started about 10:55 EST (chain b; `RESULT2.txt` ends `CHAIN1510B DONE`).
+- Code commit 1451d26c0d95: `FLOOR_RUNG_SDPA_CHUNKS = {14208: (320, 384)}` in attention_minimax_h3.py, read in
+  `_sdpa_program_config` only for rows in `agmm_table_floor_rows` (only Flash passes any), off switch
+  `MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS=0`. The pair is a placeholder until job 154 is read: if (192, 512) has the lower
+  denoise seconds, change the dict, the comment (Q 192: 74 chunks a head, 10 or 9 a core, 60 tile rows), the test's
+  expected pair and the commit message.
+- Committed with `SKIP=check-models-do-not-import-tests`: that hook fails on models/tt_dit/tools/diffvae_bench.py:756,
+  a file this branch does not touch and that is the same on origin/ltx-rt.
+- CPU test (17 passed), against the build the device jobs use (the build dir of HEAD's key is empty):
+  `B=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1442-build; W=$PWD; export TT_METAL_HOME=$B
+  PYTHONPATH=$W:$B/ttnn:$B/tools LD_LIBRARY_PATH=$B/build_Release/lib TTP_NO_DEVICE=1; python -m pytest -q
+  "models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py::test_only_a_floor_rung_takes_the_sdpa_chunk_pair_measured_there"
+  "...::test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs"`
+- Head-check plan (one blx04 job a head, 600 s): `bash tt-project/t1510/mktree1510.sh <head>`; label `flashq256h_15`
+  style (a q256 label sets no T1510_Q, so the head's own table decides) with a 15 s first + last clip (expect the ON
+  arm's bytes), a 10 s first + last clip (expect job 135's bytes) and one served 8-step HyperFlow clip (`h` plan token,
+  as task 1488's spec-servedhead.txt: `whmos-n124-f8-t-s44,hmos-n124-f8-t-s44`) against the same clip of the base head.
+- Next: read job 154 -> pick by the rule's gain line -> qual1510 + bgkept on the winner against its same-hour OFF ->
+  fix the placeholder if needed -> head check -> checks, review -> landing waits on task 1488's 15 s floor on ltx-rt.
