@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <vector>
@@ -66,6 +67,15 @@ protected:
         if (MetalContext::instance().get_cluster().number_of_devices() < 2) {
             GTEST_SKIP() << "needs a horizon_x2 build with both chips visible";
         }
+        // The routing table the flat writes read comes from the fabric control plane, so the fixture can't rely on
+        // another Horizon fixture having set the topology earlier in the process.
+        auto mgd_path = (std::filesystem::path(MetalContext::instance().rtoptions().get_root_dir()) /
+                         "tt_metal/fabric/mesh_graph_descriptors/horizon_x2_mesh_graph_descriptor.textproto")
+                            .string();
+        MetalContext::instance().set_custom_fabric_topology(
+            mgd_path,
+            {{tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, 0), 0},
+             {tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, 1), 1}});
         QuasarMeshDeviceSingleCardFixture::SetUp();
     }
 };
@@ -114,10 +124,10 @@ void expect_flat_write_2dev_with_checker(
         tt::umd::IoOrdering::Posted,
         recv_buf->address());
     ASSERT_TRUE(flat.has_value()) << "chip " << target << " has no flat address";
-    const uint64_t dst = global_exit.has_value() ? tt::tt_fabric::HORIZON_GLOBAL_WINDOW_COMPARE |
-                                                       (uint64_t{*global_exit} << tt::tt_fabric::HORIZON_GLOBAL_EXIT_SHIFT) |
-                                                       *flat
-                                                 : *flat;
+    const uint64_t dst = global_exit.has_value()
+                             ? tt::tt_fabric::HORIZON_GLOBAL_WINDOW_COMPARE |
+                                   (uint64_t{*global_exit} << tt::tt_fabric::HORIZON_GLOBAL_EXIT_SHIFT) | *flat
+                             : *flat;
 
     // Sender kernel on source chip.
     const NodeCoord src_node{0, 0};
