@@ -191,3 +191,19 @@ Build of 38050129ed12 is done (rc 0, switch off by default). Kernel body, all un
   wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,ex4s-n243-f6-e-s42,ex4s-n243-f6-e-s43. First job: 199 (lzoff10a). Results: data/t1511/out/<label>/, RESULT-tt.txt, chain1511t-<label>.results.
 - Next: (1) OFF frame hashes must equal t1488 flashon10c (s44 0b9816e08261, s42 ea6afa8780b1, s43 4c6fc2d1e94c); (2) fasth3_ab.py table with per-forward/set-up split, gain >= 0.1 s a clip
   or stop with nothing landed; (3) 15 s pair (n362) with same chains; (4) qual1511.sh picture rows (copy of qual1488.sh); (5) landing steps (host-switch.patch commit blocked by hook check-models-do-not-import-tests).
+
+### Run 5784 (14:30 EST 12-08): switch-off arm read (job 199), switch-on arm in line (job 208), 15 s pair started (job 209)
+- lzoff10a = blx04 job 199, rc 0, 5 clips kept (data/t1511/out/lzoff10a/results.jsonl). Lazy build, switch OFF, Flash dense first + last, 10 s 1344x768, 6 forwards:
+  frames sha256 s44 0b9816e08261, s42 ea6afa8780b1, s43 4c6fc2d1e94c = task 1488's flashon10c cell: switch off is byte-equal to today at 10 s.
+  call_s 15.384 / 15.108 / 15.035; steady forwards 2.21-2.24 s (mean 2.22); first step end 2.93 / 2.59 / 2.55 s; warm-up clip 286.6 s (cold JIT, untimed).
+- lzon10a = blx04 job 208 (submitted 11:22 PST, 7th in line at 14:27 EST). FIRST run of the lazy kernel inside a real Flash forward (risks: hang, kernel text size, picture).
+  chain1511tt (pid 111405, run 5767) then submits lzoff10b, lzon10b by itself.
+- 15 s pair started as a second chain: `ttp detach chain1511tt15` (pid 836897; rc file state/runs/5784/chain1511tt15.rc), arms lzoff15a, lzon15a, plan
+  wex4s-n362-f6-e-s44,ex4s-n362-f6-e-s44,ex4s-n362-f6-e-s42,ex4s-n362-f6-e-s43. First job 209 (lzoff15a). fasth3-blx04-locked-run allows 3 jobs of one task in line (TASK_CAP).
+  lzoff15a must give task 1488's flashon15 hashes: s44 8adfa694a674, s42 102b98c86283, s43 121f169a4ec9 (1488: 4.40-4.44 s a forward, call 28.9-29.4 s).
+- If lzon10a fails or hangs: stop chain1511tt15 (pid 836897) and chain1511tt (pid 111405) by pid before more switch-on jobs go in; quote the last 20 log lines
+  (out/lzon10a/run.log, /var/log/tt-device-broker/*_208.log) and the first error line.
+- Next on wake (chain1511t-lzon10a.done exists): (1) rc and hashes of lzon10a (on != off expected; PCC of frames against off); (2) table off vs on:
+  seconds a forward, set-up, call (fasth3_ab.py table; off = 2.22 s a forward, 15.04-15.38 s a call); bucket check against task 1501 (114.7 ms a forward at 10 s);
+  (3) qual1511.sh picture rows for the 10 s pair, crops and x8 difference videos first, against RULE-add-1511.txt; (4) 15 s pair the same way;
+  (5) stop check: under 0.1 s a clip at both lengths -> post rows, land nothing; (6) landing steps as listed in run 5767's notes.
