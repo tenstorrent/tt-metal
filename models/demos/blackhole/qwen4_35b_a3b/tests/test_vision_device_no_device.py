@@ -168,7 +168,7 @@ def test_load_uploads_the_weights_then_compiles_the_programs_and_reads_the_check
     )
 
 
-def test_the_sdpa_chunk_lever_is_off_by_default_and_overrides_the_chunk_when_set(dev, monkeypatch):
+def test_the_sdpa_chunk_lever_is_off_by_default_and_overrides_the_chunk_when_set(dev, monkeypatch, expect_error):
     stock = tower_module.sdpa_chunk_size
     monkeypatch.delenv("QWEN4_VISION_SDPA_CHUNK", raising=False)
     encoder(dev, TINY, (64,))
@@ -180,3 +180,25 @@ def test_the_sdpa_chunk_lever_is_off_by_default_and_overrides_the_chunk_when_set
     assert [tower_module.sdpa_chunk_size(r) for r in (512, 1024)] == [128, 128] and stock(
         512
     ) == 64  # an override: it also raises the small buckets
+
+
+def test_the_fidelity_lever_defaults_to_the_shipped_linears_and_swaps_in_the_exact_config_when_set(
+    dev, monkeypatch, expect_error
+):
+    stock = tower_module.LINEAR_COMPUTE
+    assert stock is not tower_module.EXACT_COMPUTE
+    monkeypatch.setattr(tower_module, "LINEAR_COMPUTE", stock)  # restored by monkeypatch after the test
+    monkeypatch.delenv("QWEN4_VISION_FIDELITY", raising=False)
+    encoder(dev, TINY, (64,))
+    assert tower_module.LINEAR_COMPUTE is stock
+    monkeypatch.setenv("QWEN4_VISION_FIDELITY", "HiFi4")
+    encoder(dev, TINY, (64,))
+    assert tower_module.LINEAR_COMPUTE is tower_module.EXACT_COMPUTE
+    monkeypatch.setenv(
+        "QWEN4_VISION_FIDELITY", "HiFi2"
+    )  # an explicit HiFi2 restores the shipped config in the same process
+    encoder(dev, TINY, (64,))
+    assert tower_module.LINEAR_COMPUTE is stock
+    monkeypatch.setenv("QWEN4_VISION_FIDELITY", "HiFi3")
+    with expect_error(ValueError, match="HiFi3"):
+        encoder(dev, TINY, (64,))

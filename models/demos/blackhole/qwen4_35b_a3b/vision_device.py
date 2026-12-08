@@ -31,6 +31,9 @@ logger = logging.getLogger("vllm.qwen4.vision_device")
 # Padded-row buckets: the served cap is longest_edge 4,194,304 px = 16,384 patches = 4,096 merged tokens (launch.MM_PROCESSOR_KWARGS); a larger image is refused (ValueError -> 4xx), it has no program.
 LADDER = (512, 1024, 2048, 4096, 8192, 16384)
 
+# QWEN4_VISION_FIDELITY (D-389), the math fidelity of the tower's LINEARS (qkv, proj, fc1, fc2, merger, patch embed): HiFi2 = the tower's shipped config, HiFi4 = its EXACT_COMPUTE (same fp32 dest acc / packer_l1_acc, 4 math passes).  Dump cell run_dump_1208_1520Z: HiFi4 cut the PCC deficit vs HF fp32 of 7 of 8 images (I 4.89e-3 -> 0.73e-3) at the same wall time.
+_LINEAR_FIDELITY = {"HiFi2": tower_module.LINEAR_COMPUTE, "HiFi4": tower_module.EXACT_COMPUTE}
+
 
 def _chunk_cap(cap: int):
     """``sdpa_chunk_size`` OVERRIDDEN by ``cap`` (halved until it divides the rows).  L1 lever, shipped ON by ``launch --vision-tower=device`` at 128 (fallback 64): the stock chunk is 64 below 2048 rows and 256 from 2048 rows, and a 256 / 256 windowed SDPA
@@ -55,6 +58,11 @@ class DeviceVisionEncoder:
         cap = int(os.environ.get("QWEN4_VISION_SDPA_CHUNK", "0"))
         if cap:  # lever, default OFF: the module-level chunk function is read at every call
             tower_module.sdpa_chunk_size = _chunk_cap(cap)
+        fid = os.environ.get("QWEN4_VISION_FIDELITY", "HiFi2")  # lever: the module global `_linear` reads at every call
+        if fid not in _LINEAR_FIDELITY:
+            raise ValueError(f"QWEN4_VISION_FIDELITY is 'HiFi2' (default) or 'HiFi4', got {fid!r}")
+        tower_module.LINEAR_COMPUTE = _LINEAR_FIDELITY[fid]
+        self.fidelity = fid
 
     @classmethod
     def load(cls, mesh, root, *, ladder=LADDER, prewarm: bool = True, config=CONFIG) -> "DeviceVisionEncoder":
@@ -71,7 +79,7 @@ class DeviceVisionEncoder:
             enc.prewarm()
         d2, l2 = pg.dram_bytes(mesh), pg.l1_small_bytes(mesh)
         logger.info(
-            "[qwen4] vision tower loaded: device tower (V3), %s, ladder %s, weights +%d B/bank (%.1f s), programs +%d B/bank (%.1f s), L1_SMALL +%d B/bank",
+            "[qwen4] vision tower loaded: device tower (V3), %s, ladder %s, weights +%d B/bank (%.1f s), programs +%d B/bank (%.1f s), L1_SMALL +%d B/bank, linears %s",
             root,
             list(enc.ladder),
             d1 - d0,
@@ -79,6 +87,7 @@ class DeviceVisionEncoder:
             d2 - d1,
             time.perf_counter() - t1,
             l2 - l0,
+            enc.fidelity,
         )
         return enc
 
