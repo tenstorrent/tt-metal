@@ -104,3 +104,28 @@ so no second box. No timing is read from these jobs.
   tip when ltx-rt moved), `ttp checks --target origin/ltx-rt`, `ttp push --detach`, `landed:` note, note to sulphur.
   A commit that bundles lengths with different verdicts is split. A job that was preempted or hung is resubmitted by
   hand (the chain resubmits only on exit 7).
+- 11:56 EST (times in the entry above run about 5 min late: the chain started 11:41, the C0 checks 11:43 EST).
+  No clip rendered yet. blx04 broker job 170 (j1) was cancelled by the coordinator at 11:44 EST while queued: sulphur
+  holds blx04 for users (`blx04-chat.test-hold`, gone by 12:44 EST at the latest). Not a failed arm. The first chain
+  recorded it as `rc 1 job 170 killed` and went on to j2 (refused). I stopped that chain and the rows driver by pid,
+  moved its `chain1520.state/.results/.done/.log` to `tt-project/t1520/cancelled-170/`, and relaunched both 11:54 EST:
+  `ttp detach chain1520b --idle-ok ... -- bash tt-project/t1520/chain1520.sh` (starts at j1; a refused submit is retried
+  each minute for 4 h, so it submits nothing while `tt-project/harness/bin/fasth3-blx04-users-first` exits 75) and
+  `ttp detach rows1520b --idle-ok ... -- bash tt-project/t1520/rowsall1520.sh` (after each job: rows line, contact
+  sheet, then the 2x2 difference videos, on the CPU through fasth3-cpu; ends with `tt-project/t1520/rows1520.done`).
+  Logs and rc: `tt-project/state/runs/5685/{chain1520b,rows1520b}.{log,rc}`. If either driver is dead at the wake
+  (no pid, rc file present, no `rows1520.done`): relaunch the same two commands; the chain adopts recorded jobs.
+- Review of the code stack bb3645e89ac9..62f80d88bdf5 (ponytail lane, opus helper): no finding, verdict ship
+  (`ponytail.json` in the run folder names X' 62f80d88bdf5). It could not run the tests; I ran them (above).
+- C0 f2edeb8e48a6: `ttp checks --target origin/ltx-rt` passed 11:53 EST (4 checks, on yyz2-d26u02); `ttp push --detach`
+  started 11:53 EST from `tt-project/worktrees/t1520-land`, marker
+  `/home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1520-20261208-165357-2041577.json`. When
+  `ttp push --result <marker> --pushed` says it landed: `ttp note "landed: <sha> ..."` (cleanup, no clip changes).
+- Next, when `tt-project/t1520/rows1520.done` exists: read `/home/smarton/fasth3/private/erosmax-colour/t1520/ROWS.txt`
+  (39 pairs: j1 6, j2 12, j3 12, j4 9), `MISSING.txt`, `rows.err`, `tt-project/t1520/chain1520.results`, `.error`
+  files in `/home/smarton/fasth3/data/t1520/out`; look at each shape's sheet (`<name>.png`) and difference video
+  (`<name>.mp4`) before quoting a number; decide per shape by the pass lines; land each passing shape alone (move
+  `ttp/t1520-land` to its commit rebased on the ltx-rt tip, `ttp checks --target origin/ltx-rt`, `ttp push --detach`),
+  `landed:` note with commit, shape and the two keys, note to sulphur (form: task 1487's `sulphur2.txt`). Drop the
+  commit of a shape with no ramp; split a commit whose lengths differ in verdict (S' holds 768x768 4/8/10/15 s; task
+  1341 decides whether 4 s stays on the two-pass list). Follow task 1519's verdict on the second trim if it came.
