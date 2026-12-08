@@ -552,6 +552,23 @@ def _kvpe_rows(mesh_device, built, rows: int) -> dict:
     return {first + l: chip[l, 0, :rows].clone() for l in range(built.spec.num_layers)}
 
 
+def _raw(t: torch.Tensor) -> torch.Tensor:
+    """A tensor's bytes, whatever its dtype (fp8, bf16)."""
+    return t.contiguous().view(torch.uint8)
+
+
+def _assert_kvpe_written(kvpe: dict) -> None:
+    """Every recorded prompt row holds a non-zero byte: the rows were written by the forward, not read from the
+    zero-initialised cache (a wrong slot or row would compare equal on both sides of a split == whole check)."""
+    assert kvpe, "no KVPE rows were recorded"
+    unwritten = {
+        layer: (_raw(rows).reshape(rows.shape[0], -1) == 0).all(dim=1).nonzero().flatten().tolist()
+        for layer, rows in kvpe.items()
+    }
+    unwritten = {layer: rows for layer, rows in unwritten.items() if rows}
+    assert not unwritten, f"KVPE rows all zero bytes (unwritten) per layer: {unwritten}"
+
+
 class KvRecordingStageBuilder(R.AdapterStageBuilder):
     """AdapterStageBuilder that keeps user 0's raw KVPE rows of the first ``rows`` tokens of every layer before the
     production teardown runs (``self.kvpe``): the Mode R side of the Mode C KV comparison."""
@@ -647,6 +664,7 @@ def test_ml4_prompt_through_stages(monkeypatch, tmp_path, mesh_device, device_pa
     _teardown_residues(views, counts)
     kv_out = os.environ.get("RELOAD_KV_RECORD_OUT")
     if kv_out and whole is None:
+        _assert_kvpe_written(builder.kvpe)
         torch.save({"tokens": tokens, "kvpe": builder.kvpe}, kv_out)
         logger.info(f"[reload] KVPE rows of tokens [0, {len(tokens)}) of {len(builder.kvpe)} layers -> {kv_out}")
     if whole is not None:
@@ -658,9 +676,9 @@ def test_ml4_prompt_through_stages(monkeypatch, tmp_path, mesh_device, device_pa
             split_kvpe.keys(),
             builder.kvpe.keys(),
         )
+        _assert_kvpe_written(split_kvpe)
         for layer, rows in split_kvpe.items():
-            raw = lambda t: t.contiguous().view(torch.uint8)  # noqa: E731 (the bytes, whatever the cache dtype)
-            assert torch.equal(raw(rows), raw(builder.kvpe[layer])), f"layer {layer} KVPE: split != whole"
+            assert torch.equal(_raw(rows), _raw(builder.kvpe[layer])), f"layer {layer} KVPE: split != whole"
         return
     ckpt = ML4Checkpoint(adapter.hf_model_path, dtype=torch.float32)
     logits = ml4_final_logits(ckpt.dims, row.float()[None], ckpt.final_norm(), ckpt.lm_head())[0, 0]
