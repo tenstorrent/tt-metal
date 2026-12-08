@@ -85,7 +85,12 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_bf16_(sfpi::vFloat a, sfpi::vFloat b) {
     // but not once it is squared: near the top of the range it rounds products below the overflow midpoint up to inf.
     frac = ((0x1.3ba90ep-73f * frac + 0x1.d23868p-49f) * frac + 0x1.63e64cp-24f) * frac + 1.0f;
     const sfpi::vFloat y = sfpi::setexp(frac, exponential_part);
-    return a * y * y;
+    sfpi::vFloat result = a * y * y;
+    // As in the fp32 form: b = +inf scales by inf and b = -inf by 0, which the clamp above would hide, so 0 * 2^inf and
+    // inf * 2^-inf are NaN. max(b, 0) is exactly that scale for a non-finite b.
+    v_if(sfpi::exexp(b, sfpi::ExponentMode::Biased) == 255) { result = a * sfpi::max(b, 0.0f); }
+    v_endif;
+    return result;
 }
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>

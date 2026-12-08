@@ -1484,11 +1484,12 @@ TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(ldexp, LDEXP)
 
 namespace {
 // A scalar exponent is known here, so ldexp(a, s) = a * 2^s is a multiply by 2^s computed on the host, as cheap as
-// the EXP2-and-multiply it replaces. 2^s is a normal multiplier for s in [-126, 127]; past that, up to |s| = 252, it is
-// taken as 2^(s - k) * 2^k with k = trunc(s / 2), both normal and of the same direction, so a * 2^(s - k) lies between
-// a and the result. Returns nothing where the fused kernel is used instead: a non-floating-point tensor, activations,
-// a non-finite s, or |s| above 252, where the result saturates.
-std::optional<std::pair<float, float>> ldexp_scalar_multipliers(
+// the EXP2-and-multiply it replaces. 2^s is a normal multiplier for s in [-126, 127]. Past that it is taken as up to
+// three normal factors of the same direction, so each partial product lies between a and the result: 2^(f + q0) and
+// 2^q1 (and 2^q2), with floor(s) = q0 + q1 (+ q2) and f = s - floor(s). Only the first is rounded; the others are
+// exact powers of two. Returns nothing where the fused kernel is used instead: a non-floating-point tensor,
+// activations, a non-finite s, or |s| of 254 or more, where every normal result saturates.
+std::optional<ttsl::SmallVector<float>> ldexp_scalar_multipliers(
     const Tensor& lhs,
     operations::unary::ScalarVariant rhs,
     ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
@@ -1499,14 +1500,33 @@ std::optional<std::pair<float, float>> ldexp_scalar_multipliers(
         return std::nullopt;
     }
     const double s = std::visit([](auto value) { return static_cast<double>(value); }, rhs);
-    if (!std::isfinite(s) || std::abs(s) > 252.0) {
+    if (!std::isfinite(s) || std::abs(s) >= 254.0) {
         return std::nullopt;
     }
     if (s >= -126.0 && s <= 127.0) {
-        return std::pair{static_cast<float>(std::exp2(s)), 1.0f};
+        return ttsl::SmallVector<float>{static_cast<float>(std::exp2(s))};
     }
-    const double k = std::trunc(s / 2.0);
-    return std::pair{static_cast<float>(std::exp2(s - k)), static_cast<float>(std::exp2(k))};
+    // Two parts keep each exponent in [-126, 128) down to s = -252; below that it takes three.
+    const int parts = s >= -252.0 ? 2 : 3;
+    const double whole = std::floor(s);
+    const int k = static_cast<int>(whole);
+    const int base = k / parts;
+    const int remainder = k - base * parts;
+    ttsl::SmallVector<float> multipliers;
+    for (int i = 0; i < parts; ++i) {
+        const int q = base + (i < std::abs(remainder) ? (remainder > 0 ? 1 : -1) : 0);
+        multipliers.push_back(static_cast<float>(std::exp2(i == 0 ? (s - whole) + q : q)));
+    }
+    return multipliers;
+}
+
+// A bfloat16 or block-float input widened to a float32 output would have its multiplier packed, and its partial
+// products kept, at the input's precision; the input is taken as float32 instead.
+Tensor ldexp_scalar_source(
+    const Tensor& lhs, const std::optional<const DataType>& output_dtype, const std::optional<Tensor>& output) {
+    const DataType target = output.has_value() ? output->dtype() : output_dtype.value_or(lhs.dtype());
+    return target == DataType::FLOAT32 && lhs.dtype() != DataType::FLOAT32 ? ttnn::typecast(lhs, DataType::FLOAT32)
+                                                                           : lhs;
 }
 }  // namespace
 
@@ -1523,14 +1543,14 @@ Tensor ldexp(
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
     if (const auto multipliers =
             ldexp_scalar_multipliers(lhs, rhs, post_activations, lhs_activations, rhs_activations)) {
-        const auto [first, second] = *multipliers;
-        if (second == 1.0f) {
-            return ttnn::multiply(
-                lhs,
-                first,
-                output_dtype,
-                memory_config,
-                output,
+        Tensor scaled = ldexp_scalar_source(lhs, output_dtype, output);
+        for (size_t i = 0; i + 1 < multipliers->size(); ++i) {
+            scaled = ttnn::multiply(
+                scaled,
+                (*multipliers)[i],
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
                 {},
                 {},
                 {},
@@ -1538,21 +1558,9 @@ Tensor ldexp(
                 sub_core_grids,
                 sub_device_id);
         }
-        const Tensor scaled = ttnn::multiply(
-            lhs,
-            first,
-            std::nullopt,
-            std::nullopt,
-            std::nullopt,
-            {},
-            {},
-            {},
-            std::nullopt,
-            sub_core_grids,
-            sub_device_id);
         return ttnn::multiply(
             scaled,
-            second,
+            multipliers->back(),
             output_dtype,
             memory_config,
             output,
@@ -1611,12 +1619,10 @@ Tensor ldexp_(
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
     if (const auto multipliers =
             ldexp_scalar_multipliers(lhs, rhs, post_activations, lhs_activations, rhs_activations)) {
-        const auto [first, second] = *multipliers;
-        if (second == 1.0f) {
-            return ttnn::multiply_(lhs, first, {}, {}, {}, std::nullopt, sub_core_grids, sub_device_id);
+        for (const float multiplier : *multipliers) {
+            ttnn::multiply_(lhs, multiplier, {}, {}, {}, std::nullopt, sub_core_grids, sub_device_id);
         }
-        ttnn::multiply_(lhs, first, {}, {}, {}, std::nullopt, sub_core_grids, sub_device_id);
-        return ttnn::multiply_(lhs, second, {}, {}, {}, std::nullopt, sub_core_grids, sub_device_id);
+        return lhs;
     }
     return ttnn::detail::invoke_binary_ng(
         lhs,
