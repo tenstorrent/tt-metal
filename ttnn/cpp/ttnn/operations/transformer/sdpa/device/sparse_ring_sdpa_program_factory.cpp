@@ -4,7 +4,6 @@
 
 #include "ttnn/operations/transformer/sdpa/device/sparse_ring_sdpa_program_factory.hpp"
 
-#include <cmath>
 #include <numeric>
 #include <string>
 #include "ttnn/operation.hpp"
