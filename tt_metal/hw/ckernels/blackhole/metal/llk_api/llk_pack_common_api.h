@@ -112,6 +112,8 @@ inline void llk_pack_hw_configure_of_output(const std::uint32_t output_id, const
         num_faces,
         partial_face,
         0 /*relu_config*/);
+    // The default init decides with DST_ACCUM_MODE (llk_pack_init_of_output), so hw_configure does too.
+    llk_pack_hw_configure_live<DST_ACCUM_MODE>();
 }
 
 // Out of line, so kernels whose outputs are all present keep mm2's inlining and register choices.
@@ -144,6 +146,7 @@ __attribute__((always_inline)) inline void llk_pack_hw_configure(std::uint32_t p
     }
     llk_pack_hw_configure_of_output<is_fp32_dest_acc_en>(output_id, output_id);
 }
+
 /**
  * Compute the L1 write address for a packer output tile.
  *
