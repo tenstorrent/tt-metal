@@ -249,6 +249,63 @@ def test_l4_one_chip(mesh_device):
                         bad.append(r)
                 res["sdpa2"].append(r)
                 _log(f"DECFUSE_L4 sdpa2 {json.dumps(r)}")
+    if "sdpa2x" in ONLY:
+        # not bit-exact by construction (another key split or fidelity reorders the online softmax / the products): us per call, and
+        # PCC + max abs error of the 9 written heads against stock and against a float64 reference (tests/test_sdpa2_bench.py torch_ref)
+        from models.demos.blackhole.deepseek_v41_flash.tests.test_sdpa2_bench import torch_ref
+
+        kv_t = (torch.randn(1, 1, R_POOL, 512, generator=g) * 0.5).to(torch.float8_e4m3fn)
+        pool = _up(md, kv_t.float(), ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT)
+        sink_t = torch.randn(1, 1, 1, 32, generator=g).to(torch.bfloat16)
+        sink = _up(md, sink_t, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        ck = {
+            f: ttnn.init_device_compute_kernel_config(
+                md.arch(),
+                math_fidelity=getattr(ttnn.MathFidelity, f),
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=False,
+            )
+            for f in ("HiFi4", "HiFi3", "HiFi2")
+        }
+        X = [("stock", 5, 128, "HiFi4"), ("g10k64", 10, 64, "HiFi4"), ("g20k32", 20, 32, "HiFi4"), ("hifi3", 5, 128, "HiFi3"),
+             ("hifi2", 5, 128, "HiFi2"), ("g10k64_hifi2", 10, 64, "HiFi2")]  # fmt: skip
+
+        def _pcc(a, b):
+            a, b = a.flatten().double(), b.flatten().double()
+            return float((a - a.mean()) @ (b - b.mean()) / ((a - a.mean()).norm() * (b - b.mean()).norm() + 1e-30))
+
+        for T, nq in TS:
+            idx_t = make_idx(T, nq, g, "full")
+            idx = _up(md, idx_t.to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            q_t = torch.zeros(1, T, 32, 512)
+            q_t[:, :, :9] = torch.randn(1, T, 9, 512, generator=g) * 2
+            q_t = q_t.to(torch.bfloat16)
+            q = _up(md, q_t, ttnn.bfloat16, ttnn.TILE_LAYOUT)
+            ref = torch_ref(q_t[0].float(), kv_t.float()[0, 0], idx_t, sink_t.flatten(), 512**-0.5)[
+                :, :9
+            ]  # [T,9,512]
+            outs = {}
+            for name, G, kc, fid in X:
+                if T * G > 130 or (G > 5 and -(-640 // kc) > 2 * min(G, 130 // T)):
+                    continue
+                with _Env({"DSV41_SDPAOUT_L1": "1"}):
+                    call = lambda: S2.sparse_sdpa_v2(q, pool, idx, 512, 512**-0.5, kc, G, ck[fid], sink, W=4)
+                    try:
+                        o = call()
+                    except Exception as e:  # a split the kernel does not support: report it, keep going
+                        _log(f"DECFUSE_L4 sdpa2x {json.dumps(dict(T=T, variant=name, error=str(e)[:200]))}")
+                        continue
+                    got = _down(o)[0, :9].permute(1, 0, 2).float().clone()  # [T,9,512]
+                    us, progs = _trace_time(md, call)
+                outs[name] = got
+                r = dict(T=T, nq=nq, variant=name, G=G, k_chunk=kc, fid=fid, us=us, progs=progs,
+                         pcc_ref=_pcc(got, ref), maxerr_ref=float((got - ref).abs().max()))  # fmt: skip
+                if name != "stock":
+                    r["vs_stock"] = _cmp(got, outs["stock"])
+                    r["pcc_stock"] = _pcc(got, outs["stock"])
+                res.setdefault("sdpa2x", []).append(r)
+                _log(f"DECFUSE_L4 sdpa2x {json.dumps(r)}")
     if "rope_concat" in ONLY:
         NH = 9
         for T, _ in TS:
