@@ -1,0 +1,202 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""packer_l1_acc is unsupported by the distributed layernorm / rmsnorm ops (#64189).
+
+The pre/post all-gather factories never forward packer_l1_acc to the kernels, so a config that differs only
+in that setting builds an identical program. It must therefore reuse the cached program instead of
+creating a second program cache entry, and must produce bit-identical output. Settings the factories do
+consume (here fp32_dest_acc_en) must still key the cache.
+
+The ops run on a single device: the stats tensor produced by the pre-all-gather op is passed straight to
+the post-all-gather op, which is the one-device case of the all-gather in between.
+
+Each test exercises exactly one op (stage "pre" or "post"). For "post" the stats are computed once, up front,
+with a fixed config, so only the post op's program cache entry can change between the two calls.
+"""
+
+import pytest
+import torch
+
+import ttnn
+from tests.ttnn.utils_for_testing import assert_with_pcc
+
+pytestmark = pytest.mark.use_module_device
+
+H, W = 64, 256
+EPS = 1e-5
+TILE = 32
+
+# (norm, variant): variant selects the program factory (default / 2D grid / Welford).
+CASES = [
+    ("layer_norm", "default"),
+    ("layer_norm", "welford"),
+    ("rms_norm", "default"),
+    ("rms_norm", "2d"),
+]
+CASE_IDS = [f"{norm}-{variant}" for norm, variant in CASES]
+
+
+@pytest.fixture
+def isolate_program_cache(device):
+    """Start each test with an empty program cache and clean up after."""
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    yield
+    device.disable_and_clear_program_cache()
+
+
+def _config(device, packer_l1_acc, fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi4):
+    return ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=math_fidelity,
+        math_approx_mode=False,
+        fp32_dest_acc_en=fp32_dest_acc_en,
+        packer_l1_acc=packer_l1_acc,
+    )
+
+
+def _reference(torch_input, torch_weight, is_rms):
+    x = torch_input.float()
+    w = torch_weight.float().reshape(-1)
+    if is_rms:
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS) * w
+    return torch.nn.functional.layer_norm(x, (W,), w, None, EPS)
+
+
+def _make_runner(device, norm, variant, stage):
+    """Returns (run, check): run(compute_kernel_config) executes only the op under test and returns a torch
+    tensor; check(output) validates that output against torch (Welford stats: sanity check only)."""
+    assert stage in ("pre", "post")
+    torch.manual_seed(0)
+    torch_input = torch.randn((1, 1, H, W), dtype=torch.bfloat16)
+    torch_weight = torch.rand((1, 1, 1, W), dtype=torch.bfloat16) + 0.5
+    tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_weight = ttnn.from_torch(
+        torch_weight.reshape(1, 1, W // TILE, TILE),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+    )
+    is_rms = norm == "rms_norm"
+    pre_op = ttnn.rms_norm_pre_all_gather if is_rms else ttnn.layer_norm_pre_all_gather
+    post_op = ttnn.rms_norm_post_all_gather if is_rms else ttnn.layer_norm_post_all_gather
+
+    pre_kwargs, post_kwargs = {}, {}
+    if variant == "welford":
+        grid = device.compute_with_storage_grid_size()
+        core_range_set = ttnn.CoreRangeSet(
+            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))}
+        )
+        pre_kwargs["recip_tensor"] = ttnn.create_layer_norm_reciprocals(device, core_range_set, W)
+        program_config = ttnn.LayerNormDefaultProgramConfig(use_welford=True)
+        pre_kwargs["program_config"] = program_config
+        post_kwargs["program_config"] = program_config
+    elif variant == "2d":
+        pre_kwargs["use_2d_core_grid"] = True
+        post_kwargs["use_2d_core_grid"] = True
+
+    def meaningful_stats(stats):
+        """Only column 0 of each stats tile is meaningful (the rest is padding). For the classic stats that is
+        sum(x^2) in tile 0 and, for layernorm, sum(x) in tile 1. Compare just those columns so undefined padding
+        cannot matter."""
+        stats = ttnn.to_torch(stats)
+        columns = [0] if is_rms else [0, TILE]
+        return stats[..., columns]
+
+    if stage == "pre":
+
+        def run(compute_kernel_config):
+            stats = pre_op(tt_input, dtype=ttnn.bfloat16, compute_kernel_config=compute_kernel_config, **pre_kwargs)
+            return meaningful_stats(stats)
+
+        def check(output):
+            output = output.float()
+            assert torch.isfinite(output).all()
+            if variant == "welford":
+                # Welford stats are laid out differently (mean/variance): sanity check only.
+                assert output.abs().sum() > 0
+                return
+            x = torch_input.float()
+            torch.testing.assert_close(output[..., 0], x.pow(2).sum(-1), rtol=5e-2, atol=1e-1)
+            if not is_rms:
+                torch.testing.assert_close(output[..., 1], x.sum(-1), rtol=5e-2, atol=1.0)
+
+        return run, check
+
+    # Fixed config, computed once, so the post op is the only thing the two calls differ on.
+    tt_stats = pre_op(tt_input, dtype=ttnn.bfloat16, compute_kernel_config=_config(device, False), **pre_kwargs)
+
+    def run(compute_kernel_config):
+        out = post_op(
+            tt_input,
+            tt_stats,
+            epsilon=EPS,
+            weight=tt_weight,
+            compute_kernel_config=compute_kernel_config,
+            **post_kwargs,
+        )
+        return ttnn.to_torch(out)
+
+    def check(output):
+        assert_with_pcc(_reference(torch_input, torch_weight, is_rms), output.float(), 0.99)
+
+    return run, check
+
+
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["fp32_dest_off", "fp32_dest_on"])
+@pytest.mark.parametrize("stage", ["pre", "post"])
+@pytest.mark.parametrize("norm, variant", CASES, ids=CASE_IDS)
+def test_packer_l1_acc_does_not_change_program_cache(
+    device, isolate_program_cache, norm, variant, stage, fp32_dest_acc_en
+):
+    """packer_l1_acc False then True: one cache entry, identical output."""
+    run, check = _make_runner(device, norm, variant, stage)
+
+    out_off = run(_config(device, packer_l1_acc=False, fp32_dest_acc_en=fp32_dest_acc_en))
+    check(out_off)
+    entries = device.num_program_cache_entries()
+    assert entries > 0
+
+    out_on = run(_config(device, packer_l1_acc=True, fp32_dest_acc_en=fp32_dest_acc_en))
+    assert device.num_program_cache_entries() == entries, "packer_l1_acc must not create a new program cache entry"
+    assert torch.equal(out_off, out_on), "packer_l1_acc must not change the output"
+
+
+@pytest.mark.parametrize("stage", ["pre", "post"])
+@pytest.mark.parametrize("norm, variant", CASES, ids=CASE_IDS)
+def test_packer_l1_acc_on_first_does_not_change_program_cache(device, isolate_program_cache, norm, variant, stage):
+    """Reverse order: the cached program was first built from a config with packer_l1_acc=True."""
+    run, check = _make_runner(device, norm, variant, stage)
+
+    out_on = run(_config(device, packer_l1_acc=True))
+    check(out_on)
+    entries = device.num_program_cache_entries()
+    assert entries > 0
+
+    out_off = run(_config(device, packer_l1_acc=False))
+    assert device.num_program_cache_entries() == entries, "packer_l1_acc must not create a new program cache entry"
+    assert torch.equal(out_on, out_off), "packer_l1_acc must not change the output"
+
+
+@pytest.mark.parametrize(
+    "other_config",
+    [{"fp32_dest_acc_en": True}, {"math_fidelity": ttnn.MathFidelity.LoFi}],
+    ids=["fp32_dest_acc_en", "math_fidelity"],
+)
+@pytest.mark.parametrize("stage", ["pre", "post"])
+@pytest.mark.parametrize("norm, variant", CASES, ids=CASE_IDS)
+def test_consumed_compute_config_fields_still_key_the_cache(
+    device, isolate_program_cache, norm, variant, stage, other_config
+):
+    """Control: the hash must still distinguish settings the factories use, so the tests above are not vacuous
+    and the helper that clears packer_l1_acc does not clear more than that. For "post" only the post op runs
+    inside the measured calls, so this exercises the post op's own hash."""
+    run, _ = _make_runner(device, norm, variant, stage)
+
+    run(_config(device, packer_l1_acc=False))
+    entries = device.num_program_cache_entries()
+
+    run(_config(device, packer_l1_acc=False, **other_config))
+    assert device.num_program_cache_entries() > entries, f"{other_config} must still create a new cache entry"
