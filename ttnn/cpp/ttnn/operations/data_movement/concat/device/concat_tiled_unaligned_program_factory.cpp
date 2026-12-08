@@ -74,6 +74,10 @@ bool is_supported_tiled_unaligned_config(
         return false;
     }
     const auto& first = input_tensors[0];
+    // device() below is null for host/unallocated storage; bail so concat_impl validates and raises.
+    if (first.storage_type() != StorageType::DEVICE) {
+        return false;
+    }
     // The writer kernel's row assembly (tt_memmove's CPU fallback + tail stores) isn't
     // cache-coherent on Quasar (see the TODO(ARCH_QUASAR) note in common/kernels/common.hpp),
     // so gate this factory off until that's resolved.

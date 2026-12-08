@@ -654,6 +654,12 @@ tt::tt_metal::CoreRangeSet get_worker_grid(
     const std::optional<Tensor>& output_tensor,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    // Runs before the device op validates; device() below is null for host/unallocated input.
+    TT_FATAL(
+        input_tensor.storage_type() == StorageType::DEVICE,
+        "Unary: input tensor must be on device, got storage type: {}",
+        input_tensor.storage_type());
+    TT_FATAL(input_tensor.is_allocated(), "Unary: input tensor is not allocated");
     if (sub_core_grids.has_value()) {
         log_debug(tt::LogOp, "Unary: Using provided sub_core_grids for worker grid {}", sub_core_grids->str());
         return sub_core_grids.value();
