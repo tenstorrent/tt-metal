@@ -38,10 +38,14 @@ for attempt in $(seq 1 "${FABRIC_PRECHECK_TRIES:-20}"); do
 done
 echo "=== cluster validation before anything (recover-hosts: reset + validation of both hosts) $(date -u +%FT%TZ)"
 mkdir -p "$OUT"
-HOSTS="${nodes[0]},${nodes[1]}" bash -ic "${FABRIC_VALIDATE_COMMAND:-recover-hosts}" > "$OUT/validate-initial.log" 2>&1; vrc=$?
-if [[ $vrc -ne 0 ]] || grep -qE "Unhealthy|FAULTY LINKS" "$OUT/validate-initial.log"; then
-    echo "initial validation failed (rc=$vrc): see $OUT/validate-initial.log"; tail -30 "$OUT/validate-initial.log"; exit 3
-fi
+# Twice, a minute apart: a Slurm controller hiccup makes PRRTE's process starter refuse ("detected Slurm version 0.0")
+# and the helper fails without touching the hardware.
+for attempt in 1 2; do
+    HOSTS="${nodes[0]},${nodes[1]}" bash -ic "${FABRIC_VALIDATE_COMMAND:-recover-hosts}" > "$OUT/validate-initial.log" 2>&1; vrc=$?
+    if [[ $vrc -eq 0 ]] && ! grep -qE "Unhealthy|FAULTY LINKS" "$OUT/validate-initial.log"; then break; fi
+    echo "initial validation failed (rc=$vrc, attempt $attempt): see $OUT/validate-initial.log"; tail -5 "$OUT/validate-initial.log"
+    [[ $attempt -eq 1 ]] && { cp "$OUT/validate-initial.log" "$OUT/validate-initial-attempt1.log"; sleep 60; } || exit 3
+done
 echo "initial validation passed"; grep -E "Healthy links|Success Rate|All Detected Links are healthy" "$OUT/validate-initial.log" | tail -3
 echo "=== W0: intermesh links as the cluster reports them"
 tt-run --mesh-graph-descriptor "$E/../custom_mesh_descriptors/dual_bh_galaxy_experimental_mesh_graph_descriptor.textproto" \
