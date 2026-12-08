@@ -735,3 +735,13 @@ pan pairs read lower on background consistency with the picture gain (0.003 to 0
    Last line LANDED: `bash tt-project/t1487/final1487.sh`, then `python3 -I tt-project/t1487/done1487.py`.
    Exit 3: a check failed or the push ended otherwise: read the log; on a failed test change no code and
    `ttp notify` with the failing test id and the host it ran on.
+
+## Run 5651, 10:09-10:20 EST 12-08: the second commit landed, task done
+
+- Push 2 took the push lock at about 10:06 EST (the coordinator had cancelled task 1457's parked push), needed no
+  rebase, ran its checks on yyz2-d26u02 and pushed e1004b93bcb6bb60cd945812fe8f9bcea51da18b to origin/ltx-rt at
+  10:09 EST 12-08 (`git ls-remote origin ltx-rt` read the same sha). The watcher ended with rc 0 without a stop.
+- `step1487.sh` sent the landed note, the note to sulphur (d3843a29416191df: `MINIMAX_H3_CHROMA_PICTURE_REF`, off
+  value 0) and the o569 receipt; `final1487.sh` recorded o599, removed the two land worktrees and committed the sent
+  records; `done1487.py` wrote the done hand-off in run 5651's folder.
+- Nothing is left to do in this task. Open follow-ups are in result.json (other lengths and shapes; pan clips).
