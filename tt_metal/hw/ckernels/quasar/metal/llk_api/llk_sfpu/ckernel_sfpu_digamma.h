@@ -75,8 +75,8 @@ template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_digamma() {
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
-        // Rational fit on [0.01, 102]. One Newton step (14 bits) is below the bf16-grade n6/d5 fit;
-        // the INP_FLOAT32 table needs two.
+        // Rational fit on [0.01, 102]. One Newton step suffices for the bf16-grade n6/d5 fit (on a 32-bit Dest its max
+        // relative error on [0.5, 50] matches two steps); the INP_FLOAT32 table needs two.
         sfpi::vFloat numer, denom;
         piecewise_rational_eval_numer_denom<DIGAMMA_NUM_DEGREE, DIGAMMA_DEN_DEGREE>(
             &DIGAMMA_LUT[0], &DIGAMMA_LUT[DIGAMMA_NUM_DEGREE + 1], x, numer, denom);
