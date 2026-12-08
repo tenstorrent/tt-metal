@@ -167,8 +167,8 @@ def _inp_float32(mathop, formats):
 
 
 # Digamma inputs at the fp32 table's 51.005 segment split, in its [51.005, 102] tail, past the
-# x > 102 switch to the log series, and +inf (all but 1e5 exact in Float16_b). +NaN, which passes
-# the x > 102 compare, only in Float32: the Float16_b golden turns NaN into +inf.
+# x > 102 switch to the log series, and +inf (all but 1e5 exact in Float16_b). +NaN only in Float32:
+# the Float16_b golden turns NaN into +inf.
 DIGAMMA_SPECIAL_VALUES = (
     51.0,
     60.0,

@@ -97,7 +97,7 @@ inline void calculate_digamma() {
         // bf16-accurate. #45520 targets bf16 ULP; an fp32-accurate log here would collide
         // with the reciprocal's vConstFloatPrgm0, so fp32 large-x is intentionally left as-is.
         v_if(x > 102.0f) {
-            // x > 102 here: never 0, so the log needs no ln(0) fix-up. +NaN can pass the compare.
+            // x > 102 here: never 0, so the log needs no ln(0) fix-up.
             sfpi::vFloat log_x = _calculate_log_body_no_init_<false>(x);
 #ifdef INP_FLOAT32
             sfpi::vFloat inv_x = _sfpu_reciprocal_<1>(x);
@@ -112,8 +112,8 @@ inline void calculate_digamma() {
             // (<= 8e-6 here, far below half a bf16 ulp of ln(x) >= 4.6) leave the rounded result unchanged.
             result = log_x - sfpi::approx_recip(x) * 0.5f;
 #endif
-            // The log polynomial is finite at +inf and +NaN, the only inputs here with exponent >= 128;
-            // digamma returns either one as is.
+            // The log polynomial is finite at +inf. Returning x for exponent 128 keeps +inf, and keeps NaN
+            // should a +NaN pass the x > 102 compare.
             v_if(sfpi::exexp(x) >= 128) { result = x; }
             v_endif;
         }
