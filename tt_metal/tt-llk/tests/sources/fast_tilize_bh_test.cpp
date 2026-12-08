@@ -332,7 +332,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 _llk_packer_wait_for_math_done_();
                 _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(0, L1_ADDRESS(buffer_Res[0]));
-                _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                // main's release order (words bit 2): the compute API gives the early offset to tilize_block only
+                _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en, true, 4>();
             }
         }
         {
@@ -389,7 +390,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_pack_fast_tilize_row_chunk_(0 /* tile_index */, udim, 4 /* num_faces */);
                         if constexpr (!pack_free_runs)
                         {
-                            _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                            // As fast_tilize_block: main's release order (words bit 2)
+                            _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en, true, 4>();
                         }
                     }
 
