@@ -357,6 +357,14 @@ class MATMUL_IN1_ALT(TemplateParameter):
 
 
 @dataclass
+class MATMUL_PROD_KEYS(TemplateParameter):
+    """The forms of a cell are the ones the ttnn kernels select (helpers/matmul_prod_keys.py): no fused post flip, which ttnn does not run."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_PROD_KEYS"
+
+
+@dataclass
 class MATMUL_FORCE_FORM(TemplateParameter):
     """The math MOP kind (0 tile MOP, 1 rows MOP of the default form, 2 row MOP: also pass MATMUL_ROW_MOP) and the hoisted unpack
     of a cell, whatever the forms table says. Measures every form of a cell so any key can be judged without another run.
