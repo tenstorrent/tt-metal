@@ -9,7 +9,8 @@ WHAT IT COVERS
 --------------
 The program walks the tensor in blocks of 32 values of the dimension that becomes the output width ("X") by 32
 values of the input width ("W"), and its reader fills each block one 16-value line at a time. On Quasar the
-reader differs from the other architectures' in two places, and the cases walk both:
+program binds a batched reader that differs from the one-line reader of the other architectures in two places,
+and the cases walk both:
 
   - A line whose DRAM address and L1 address differ in their low six bits is read into a scratchpad and copied
     into place. That is every other line of a bfloat16 tensor in DRAM, and no line of a float32 or int32 tensor
@@ -19,12 +20,14 @@ reader differs from the other architectures' in two places, and the cases walk b
 
 Cases: X of 8 (24 padding rows in every block), of 40 (a full block and a padded one) and of 32 and 64 (no
 padding); a height of 33, which reaches both halves of a tile and lines at even and odd positions; widths that
-end on a full tile, in the first half of a tile and in the second; ranks 3 and 4; float32 and int32; an L1 input;
-a non-zero pad value, which keeps the store loop; a zero-padded permute directly after one that left other values
-in the same buffers; the same call twice with a buffer allocated in between, so the second run is a
-program-cache hit that finds its tensors at other addresses; and the same call with L1 free and with L1 filled
-until the scratchpad with a slot for every line no longer fits, where the program must fall back to the other
-architectures' reader and so be another program.
+end on a full tile, in the first half of a tile (40, 70, 100, 200) and in the second (86); inputs of rank 3 and
+4, which the op both sees as rank 4; X taken from the first dimension and from the second, with the output
+height coming from the input height or from another dimension; float32 and int32; an L1 input; a non-zero pad
+value, which keeps the store loop; a zero-padded permute directly after one that left other values in the same
+buffers; the same call twice with a buffer allocated in between, so the second run is a program-cache hit that
+finds its tensors at other addresses; the same call with L1 free and with L1 filled until the scratchpad with a
+slot for every line no longer fits, where the program must fall back to the one-line reader and so be another
+program; and an L1 input under L1 pressure, which has no misaligned line and must stay one program.
 
 The cases are skipped on other architectures, whose reader this change leaves alone.
 
@@ -127,8 +130,10 @@ def _fill_l1_leaving(device, bytes_per_core):
         pytest.param((40, 3, 64), (1, 2, 0), ttnn.bfloat16, id="x_40_full_block_then_padded_block"),
         pytest.param((32, 2, 96), (1, 2, 0), ttnn.bfloat16, id="x_32_no_padding"),
         pytest.param((64, 5, 40), (1, 2, 0), ttnn.bfloat16, id="x_64_two_full_blocks_width_in_first_half_tile"),
-        pytest.param((1, 16, 33, 70), (0, 2, 3, 1), ttnn.bfloat16, id="rank_4_height_33_width_in_second_half_tile"),
+        pytest.param((1, 16, 33, 86), (0, 2, 3, 1), ttnn.bfloat16, id="rank_4_height_33_width_in_second_half_tile"),
         pytest.param((2, 8, 6, 100), (0, 2, 3, 1), ttnn.bfloat16, id="rank_4_batch_of_two"),
+        pytest.param((6, 4, 40, 70), (1, 2, 3, 0), ttnn.bfloat16, id="rank_4_x_from_first_dimension"),
+        pytest.param((2, 40, 8, 70), (0, 3, 2, 1), ttnn.bfloat16, id="rank_4_output_height_is_input_height"),
         pytest.param((8, 6, 200), (1, 2, 0), ttnn.float32, id="float32_no_misaligned_line"),
         pytest.param((8, 33, 70), (1, 2, 0), ttnn.int32, id="int32"),
     ],
@@ -156,20 +161,33 @@ def test_quasar_permute_tiled_generic_program_cache(device):
     _assert_second_run_hits_the_program_cache(device, lambda: _run_permute(device, (8, 6, 200), (1, 2, 0)))
 
 
-def test_quasar_permute_tiled_generic_other_reader_when_l1_is_short(device):
-    # A bfloat16 input in DRAM has misaligned lines. With L1 free the reader gets a scratchpad slot for every line
-    # of a block, about 4 KB. With 14 KB to 16 KB left per core the three two-tile rings still fit and that
-    # scratchpad does not, so the program is built with the reader that needs two slots.
-    def call():
-        _run_permute(device, (8, 6, 200), (1, 2, 0))
-
+def _programs_added_under_l1_pressure(device, call, bytes_per_core):
+    """Run `call` with L1 free and again with about `bytes_per_core` of L1 left on every core. Return how many
+    programs the second run added to the cache, or None when the program cache is off."""
     call()
     programs_with_l1_free = device.num_program_cache_entries()
-    filler = _fill_l1_leaving(device, 14000)
+    filler = _fill_l1_leaving(device, bytes_per_core)
     try:
         call()
         added = device.num_program_cache_entries() - programs_with_l1_free
     finally:
         ttnn.deallocate(filler)
-    if programs_with_l1_free:
-        assert added == 1
+    return added if programs_with_l1_free else None
+
+
+def test_quasar_permute_tiled_generic_one_line_reader_when_l1_is_short(device):
+    # A bfloat16 input in DRAM has misaligned lines. With L1 free the reader gets a scratchpad slot for every line
+    # of a block, about 4 KB. With 14 KB to 16 KB left per core the three two-tile rings still fit and that
+    # scratchpad does not, so the program is built with the reader that bounces one line at a time.
+    added = _programs_added_under_l1_pressure(device, lambda: _run_permute(device, (8, 6, 200), (1, 2, 0)), 14000)
+    assert added is None or added == 1
+
+
+def test_quasar_permute_tiled_generic_aligned_input_ignores_l1(device):
+    # An L1 input has no misaligned line, so the program has no scratchpad and must not ask about L1. On the CI
+    # grid the input and the output take about 10 KB of L1 per core; what is left of the 24.5 KB holds the rings
+    # and would not hold a scratchpad with a slot for every line.
+    added = _programs_added_under_l1_pressure(
+        device, lambda: _run_permute(device, (8, 2, 32), (1, 2, 0), memory_config=L1_INTERLEAVED), 24500
+    )
+    assert added is None or added == 0

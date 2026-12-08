@@ -570,9 +570,12 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileRo
 
 namespace {
 
-// Bytes of the reader's bounce scratchpad. The reader of the other architectures lands one misaligned line at a
-// time in an aligned window with room for one line past its end. The Quasar reader gives every line of a block
-// its own aligned slot, so that the misaligned lines of a block are read together.
+// Entries of each of the generic program's three tile rings.
+constexpr uint32_t GENERIC_TILED_RING_ENTRIES = 2;
+
+// Bytes of the reader's bounce scratchpad on Quasar. The one-line reader lands one misaligned line at a time in
+// an aligned window with room for one line past its end. The batched reader gives every line of a block its own
+// aligned slot, so that the misaligned lines of a block are read together.
 uint32_t bounce_scratchpad_bytes(
     bool one_slot_per_line, const tt::tt_metal::Tile& tile, uint32_t read_alignment, uint32_t subtile_line_bytes) {
     const uint32_t lines_per_block = tile.get_tile_shape()[0] * (tile.get_tile_shape()[1] / tile.get_face_shape()[1]);
@@ -581,7 +584,7 @@ uint32_t bounce_scratchpad_bytes(
 
 }  // namespace
 
-bool PermuteDeviceOperation::MultiCoreTiledGeneric::uses_quasar_reader(const tensor_args_t& tensor_args) {
+bool PermuteDeviceOperation::MultiCoreTiledGeneric::uses_batched_reader(const tensor_args_t& tensor_args) {
     const auto& input_tensor = tensor_args.input_tensor;
     auto* device = input_tensor.device();
     if (device->arch() != tt::ARCH::QUASAR) {
@@ -594,12 +597,12 @@ bool PermuteDeviceOperation::MultiCoreTiledGeneric::uses_quasar_reader(const ten
         // No line can be misaligned, so there is no scratchpad and the reader costs no L1.
         return true;
     }
-    // The three two-tile rings, the one-line padding ring and the scratchpad with a slot per line. L1 is asked
-    // only here, so the answer, and with it the program hash, does not change with L1 for an input that needs
-    // no scratchpad.
+    // The three tile rings, the one-line padding ring and the scratchpad with a slot per line. Permute keeps the
+    // data type, so the input's tile size is the size of every ring entry. L1 is asked only here, so the answer,
+    // and with it the program hash, does not change with L1 for an input that needs no scratchpad.
     const uint64_t tile_bytes = detail::tile_size(input_tensor);
     const uint64_t program_buffer_bytes =
-        3 * 2 * tile_bytes + subtile_line_bytes +
+        3 * GENERIC_TILED_RING_ENTRIES * tile_bytes + subtile_line_bytes +
         bounce_scratchpad_bytes(/*one_slot_per_line=*/true, tile, read_alignment, subtile_line_bytes);
     return program_buffer_bytes <= ttnn::operations::core::usable_program_l1_capacity(device);
 }
@@ -739,7 +742,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
 
     uint32_t num_output_tiles = detail::num_tiles(tensor_return_value);
 
-    uint32_t num_input_pages_to_read = 2;
+    uint32_t num_input_pages_to_read = GENERIC_TILED_RING_ENTRIES;
 
     auto compute_with_storage_grid_size = input_tensor.device()->compute_with_storage_grid_size();
     // CoreCoord compute_with_storage_grid_size = {1u, 1u};
@@ -765,7 +768,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
     // The Quasar reader gives every line of a block its own slot there, so that the misaligned lines of a block
     // are read together. When tensors leave too little L1 for those slots, and on WH/BH, the program keeps the
     // reader that takes the lines one at a time.
-    const bool quasar_reader = uses_quasar_reader(tensor_args);
+    const bool batched_reader = uses_batched_reader(tensor_args);
     const bool bounce_in_scratchpad = (misalignment > 0) && (input_tensor.device()->arch() == tt::ARCH::QUASAR);
     uint32_t input_page_size = detail::tile_size(tensor_return_value) + (bounce_in_scratchpad ? 0 : misalignment);
     const ScratchpadSpecName BOUNCE_SP{"bounce"};
@@ -841,10 +844,10 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
     }
     KernelSpec reader{
         .unique_id = READER,
-        .source = quasar_reader ? "ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/"
-                                  "reader_permute_interleaved_tiled_generic_batched_bounce.cpp"
-                                : "ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/"
-                                  "reader_permute_interleaved_tiled_generic.cpp",
+        .source = batched_reader ? "ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/"
+                                   "reader_permute_interleaved_tiled_generic_batched_bounce.cpp"
+                                 : "ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/"
+                                   "reader_permute_interleaved_tiled_generic.cpp",
         .compiler_options = {.defines = pad_defines},
         .dfb_bindings = reader_dfb,
         .scratchpad_bindings = reader_scratchpad_bindings,
@@ -1004,7 +1007,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
         spec.scratchpads = {ScratchpadSpec{
             .unique_id = BOUNCE_SP,
             .size_per_node = bounce_scratchpad_bytes(
-                quasar_reader, input_tensor.tensor_spec().tile(), read_alignment, subtile_line_bytes)}};
+                batched_reader, input_tensor.tensor_spec().tile(), read_alignment, subtile_line_bytes)}};
     }
     spec.kernels = {std::move(reader), std::move(writer), std::move(compute)};
     spec.dataflow_buffers = std::move(dataflow_buffers);

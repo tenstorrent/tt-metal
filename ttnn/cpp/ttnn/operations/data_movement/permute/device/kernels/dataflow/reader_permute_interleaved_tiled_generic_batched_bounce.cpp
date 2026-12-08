@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Quasar fork of reader_permute_interleaved_tiled_generic.cpp. KEEP IN SYNC with that kernel, which Wormhole and
-// Blackhole compile. The block walk, the arguments and the layout of a block are the same. Two things differ:
+// Blackhole compile, and Quasar too when L1 is too short for this reader's scratchpad. The block walk, the
+// arguments and the layout of a block are the same. Three things differ:
 //
 // - A line whose source and destination differ in their low address bits is still read into the scratchpad and
 //   copied into place, but every such line of a block has its own slot, so all of them are in flight together
@@ -13,6 +14,8 @@
 // - Padding rows with a zero pad value are cleared by the iDMA zero device (noc.async_write_zeros) in one
 //   transaction instead of a store loop. The zero barrier is taken before the block's reads are issued. A
 //   non-zero pad value keeps the stores.
+// - The original's copy of one line at a time (a barrier, then copy_via_memmove or tt_memmove) is absent: only
+//   Quasar binds this file, and there a misaligned line always goes through the scratchpad.
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -92,6 +95,10 @@ void kernel_main() {
     // The first of the aligned slots, one of read_alignment bytes for every line of a block. A line lands at the
     // source's offset within its slot and ends inside it, as lines sit at multiples of their size in a page.
     static_assert(!bounce_in_scratchpad || (SUBTILE_LINE_BYTES % 8 == 0 && SUBTILE_LINE_BYTES <= read_alignment));
+    static_assert(misalignment == 0 || bounce_in_scratchpad);
+    // A bounced line is remembered by two offsets packed in one word: where it belongs in the tile, and below
+    // that, in 8 bits, where in its slot it landed.
+    static_assert(read_alignment <= 256);
     [[maybe_unused]] uint32_t bounce_window = 0;
     if constexpr (bounce_in_scratchpad) {
         const Scratchpad<uint32_t> bounce(*scratch::get_token_if_present<"bounce">());
@@ -159,7 +166,7 @@ void kernel_main() {
         real_faces_w = NUM_FACES_W;
     }
 
-    // One DataflowBuffer for the whole loop: on Quasar a DataflowBuffer drains when it goes out of scope (#60848),
+    // One DataflowBuffer for the whole loop: on Quasar a DataflowBuffer drains when it goes out of scope,
     // so a per-block one would wait after every push for the compute to pop that block (no double buffering).
     DataflowBuffer dfb(dfb::cb_in);
 
@@ -228,10 +235,11 @@ void kernel_main() {
                 noc.write_zeros_l1_barrier();
             }
         }
-        // Lines of this block that wait in the scratchpad: where each belongs and where it landed.
+        // Lines of this block that wait in the scratchpad: where each belongs in the block and where in its slot
+        // it landed, as offsets packed in one word. One word a line and not two addresses, because the array
+        // lives on the DM stack, which is small.
         uint32_t num_bounced = 0;
-        [[maybe_unused]] uint32_t bounce_dst[TILE_HEIGHT * NUM_FACES_W];
-        [[maybe_unused]] uint32_t bounce_src[TILE_HEIGHT * NUM_FACES_W];
+        [[maybe_unused]] uint32_t bounced[TILE_HEIGHT * NUM_FACES_W];
 
         // --------------------------------------------------------------------
         // 5.1) Async read for [x_start..x_end)
@@ -252,44 +260,19 @@ void kernel_main() {
                         uint64_t final_src_addr = s.get_noc_addr((uint32_t)tile, total_offset);
                         uint32_t l1_base = l1_col_base + cb_w_offset;
                         if ((final_src_addr & read_alignment_minus_one) != (l1_base & read_alignment_minus_one)) {
-                            // The gap is a multiple of SUBTILE_LINE_BYTES and at most misalignment, so the landing
-                            // spot fits in the cb_in entry's spare bytes.
-                            uint32_t misaligned_addr =
-                                l1_base + (((uint32_t)final_src_addr - l1_base) & read_alignment_minus_one);
-                            if constexpr (bounce_in_scratchpad) {
-                                // Land the line at the source's offset within its own aligned slot of the
-                                // scratchpad, as the DFB entries here hold exactly one tile and have no room
-                                // for it. It is copied into place after the block's read barrier.
-                                const uint32_t src_offset = (uint32_t)final_src_addr & read_alignment_minus_one;
-                                misaligned_addr = bounce_window + num_bounced * read_alignment + src_offset;
-                            }
-                            CoreLocalMem<uint32_t> mis_dst(misaligned_addr);
+                            // Land the line at the source's offset within its own aligned slot of the
+                            // scratchpad, as the DFB entries here hold exactly one tile and have no room for it.
+                            // It is copied into place after the block's read barrier.
+                            const uint32_t src_offset = (uint32_t)final_src_addr & read_alignment_minus_one;
+                            CoreLocalMem<uint32_t> mis_dst(bounce_window + num_bounced * read_alignment + src_offset);
                             noc.async_read(
                                 s,
                                 mis_dst,
                                 SUBTILE_LINE_BYTES,
                                 {.page_id = (uint32_t)tile, .offset_bytes = total_offset},
                                 {.offset_bytes = 0});
-                            if constexpr (bounce_in_scratchpad) {
-                                bounce_dst[num_bounced] = l1_base;
-                                bounce_src[num_bounced] = misaligned_addr;
-                                ++num_bounced;
-                                w_offset += FACE_HW_BYTES;
-                                cb_w_offset += SUBTILE_LINE_BYTES;
-                                continue;
-                            }
-                            noc.async_read_barrier();
-#ifdef ARCH_QUASAR
-                            // Quasar: tt_memmove's 16B-aligned path is a NoC self-copy (L1 -> same-core L1
-                            // loopback), which Gen2 can stall on or drop (quasar_porting.md section 6). Use the
-                            // shared RISC memmove fallback instead; it is the copy tt_memmove itself falls back
-                            // to, and it normalises the uncached DFB aliases on Quasar DM.
-                            tt::data_movement::common::copy_via_memmove<false>(
-                                l1_base, misaligned_addr, SUBTILE_LINE_BYTES);
-#else
-                            tt::data_movement::common::tt_memmove<true, false, false, SUBTILE_LINE_BYTES>(
-                                noc, l1_base, misaligned_addr, SUBTILE_LINE_BYTES);
-#endif
+                            bounced[num_bounced] = ((l1_base - src_buffer_l1_addr) << 8) | src_offset;
+                            ++num_bounced;
                         } else {
                             CoreLocalMem<uint32_t> dst(l1_col_base + cb_w_offset);
                             noc.async_read(
@@ -355,15 +338,17 @@ void kernel_main() {
             // The NoC wrote the lines, so they are loaded through the uncached alias of L1 and stored through it
             // too, which puts them in L1 for the compute kernel without a cache flush. One fence orders the
             // stores of the block before the push.
-            for (uint32_t k = 0; k < num_bounced; ++k) {
-                const uint32_t from =
-                    bounce_src[k] >= MEM_L1_UNCACHED_BASE ? bounce_src[k] : bounce_src[k] + MEM_L1_UNCACHED_BASE;
-                const uint32_t to =
-                    bounce_dst[k] >= MEM_L1_UNCACHED_BASE ? bounce_dst[k] : bounce_dst[k] + MEM_L1_UNCACHED_BASE;
+            const uint32_t slots =
+                bounce_window >= MEM_L1_UNCACHED_BASE ? bounce_window : bounce_window + MEM_L1_UNCACHED_BASE;
+            const uint32_t block = src_buffer_l1_addr >= MEM_L1_UNCACHED_BASE
+                                       ? src_buffer_l1_addr
+                                       : src_buffer_l1_addr + MEM_L1_UNCACHED_BASE;
+            uint32_t slot = slots;
+            for (uint32_t k = 0; k < num_bounced; ++k, slot += read_alignment) {
                 volatile tt_l1_ptr uint64_t* src_words =
-                    reinterpret_cast<volatile tt_l1_ptr uint64_t*>(static_cast<uintptr_t>(from));
+                    reinterpret_cast<volatile tt_l1_ptr uint64_t*>(static_cast<uintptr_t>(slot + (bounced[k] & 0xFF)));
                 volatile tt_l1_ptr uint64_t* dst_words =
-                    reinterpret_cast<volatile tt_l1_ptr uint64_t*>(static_cast<uintptr_t>(to));
+                    reinterpret_cast<volatile tt_l1_ptr uint64_t*>(static_cast<uintptr_t>(block + (bounced[k] >> 8)));
                 for (uint32_t w = 0; w < SUBTILE_LINE_BYTES / 8; ++w) {
                     dst_words[w] = src_words[w];
                 }

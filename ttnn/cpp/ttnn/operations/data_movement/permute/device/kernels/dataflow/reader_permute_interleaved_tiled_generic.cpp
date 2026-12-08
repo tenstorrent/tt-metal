@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// KEEP IN SYNC WITH reader_permute_interleaved_tiled_generic_batched_bounce.cpp (this directory), the fork Quasar
+// binds when L1 has room for its scratchpad.
+
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"

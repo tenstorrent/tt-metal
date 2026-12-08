@@ -78,10 +78,11 @@ struct PermuteDeviceOperation {
         static uint64_t compute_xw_blocks(
             const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
 
-        // Whether the program runs the Quasar reader and not the one the other architectures run. For an input
-        // whose lines can be misaligned that reader needs a larger scratchpad, so the answer depends on the L1
-        // that is free for program buffers right now, and the program hash includes it.
-        static bool uses_quasar_reader(const tensor_args_t& tensor_args);
+        // Whether the program binds the batched reader (Quasar only) and not the one-line reader, which the other
+        // architectures always run and Quasar runs when L1 is short. For an input whose lines can be misaligned
+        // the batched reader needs a larger scratchpad, so the answer depends on the L1 that is free for program
+        // buffers right now, and the program hash includes it.
+        static bool uses_batched_reader(const tensor_args_t& tensor_args);
     };
 
     using program_factory_t = std::variant<
