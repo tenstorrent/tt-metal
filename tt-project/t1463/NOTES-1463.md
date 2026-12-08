@@ -44,3 +44,6 @@ On a wake (final1463f.sh exited non-zero)
   the head itself (H1 not H0, F2 not F1, a state check not ok), goes to the coordinator with its numbers; no new fix round.
 - Hand-off fields as `final1463f.sh` writes them (`T1463_DRY=1 TTP_RESULT=<file> bash final1463f.sh` prints its text):
   final sha, added lines by file (879), the checks line, the line that the swap rows are from the head after the fix.
+
+## Run 5482 (22:20 PST 12-07): the hand-off scan
+The hand-off check sent the done hand-off back for the de-slop scan (models: magic +4). No code change: the four literals in pipeline_minimax_h3_flash.py (freq_dim 256, max_period 10000.0, freq_dim // 2, ndim == 2) are answered in result.json of run 5482 and stay. Head unchanged: t1463-land ddc859a8060c. New tests rerun: 19 passed on the head; 1 failed on the code of 5335e68f5e7e, 5 failed on the code of 10155687b2b4. Checks started again in run 5482, parked on host load, not waited on.
