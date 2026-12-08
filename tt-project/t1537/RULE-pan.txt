@@ -1,0 +1,65 @@
+RULE-pan.txt - task 1537, step 2: L against S on the moving-camera scene from a start picture alone.
+Written 2026-12-08 15:15 EST, before any ex2s clip of either arm was opened (the two render jobs had not ended).
+Never rewritten; later remarks go in an addendum file.
+
+Arms: L = ErosMax 50-step file (v1n) + LightX2V adapter x1.0, 4 forwards, Euler, one pass (folder route).
+      S = ErosMax low-step file (v1t) as served, 4 forwards, Euler, one pass. S is the reference arm.
+Clips: request ex2s (beach-bar pan; start picture /home/smarton/fasth3/data/t1460/frames/ex2-first.png, no last
+  picture), 10 s 1344x768, 243 frames, seeds 42 / 43 / 44, blx04, one broker job an arm, L and S from the same start
+  noise (the noise hashes of the two records must agree per seed; a seed where they do not is "not measured").
+
+Order: step 1's binding line (RULE-pop-L.txt) is read first, on the ex4s clips of the same two jobs. If it is a MISS
+  no pan clip is read into a verdict and nothing below is run.
+
+What was known when this was written:
+- Task 1523's rows on the FIRST + LAST pan clips (ex2fl), read from /home/smarton/fasth3/private/eros-adapters/round3/
+  TABLE.txt: L against S, BG-S 1.142 / 1.673 / 1.232 and BG-own 1.06 / 1.343 / 1.147 for seeds 44 / 42 / 43; camera
+  px a frame S/L 1.294/0.464, 0.848/0.141, 1.142/0.723; L showed a double picture on seed 42, frames about 24-130.
+- Task 1523 has no numeric double-picture measure and tt-project/t1523/RULE.txt has no line for it: the double
+  picture was found by eye on its sheets and pair videos (tt-project/t1523/NOTES.md, lines 121-122). The spec's "task
+  1523's double-picture measure with its line" is therefore that read by eye, with the line "none on any seed".
+- Two numeric helpers were tried in this task on task 1523's already-opened ex2fl clips, before this file
+  (tt-project/t1537/dbl1537.py, rows in dbl-calib.jsonl; and each frame as an in-place mix of the clip's first and
+  last frame): neither tells L seed 42 from the other five clips (DImax 0.051 against 0.032-0.080). No number decides
+  the double picture here; both helpers are dropped and no row of them is reported for the new clips.
+- No ex2s clip of L or of S at 4 forwards one pass existed; none was opened.
+
+Line 1, double picture (by eye, as task 1523 read it). Material, per seed, made the same way for both arms:
+    sheet A: frames 0, 30, 60, .. 240, S's row above L's row;
+    sheet B: frames 45, 60, 75, 90, 105, 120, 150, 180 at 640 px a frame, S's row above L's row;
+    the pair video: S left, L right, each colour clip with its frame difference x8 directly below it.
+  Signs (the ones task 1523 named): a person or object half see-through; posts, lamps or edges doubled (two copies
+  side by side); a veil of an earlier view over the frame; a cross-dissolve between two views in place of camera travel.
+  Line: any of these signs on any frame of any of L's three clips = MISS (L is not for start-picture jobs), whether or
+  not S shows one on that seed; what S shows is reported beside it. The frames where it shows are named.
+  This is one reader's read of sheets; the pair videos go to the user with it so that it can be checked.
+
+Line 2, background (the background-stability measure, tt-project/t990/bgstab.py, lossless frames with --yplane,
+  pairs "s<seed> S L" with S on the dense side; both arms run dense full-resolution steps):
+    BG-S   = L's background swim in S's mask over S's;   BG-own = L's swim in its own mask over S's.
+    Each no more than 1.10 on each seed; over 1.10 up to 1.20 = narrow miss; over 1.20 = MISS (the background swims).
+    A pair counts only when both cameras move 0.5 px a frame or more and within 3x of each other (the counting rule
+    of tt-project/t1460/panrows1460.py); a pair that does not count has no value and the look beside S decides it,
+    and an L camera that stays under 0.5 px a frame where S's pans is reported as "L does not follow the pan".
+  L HOLDS line 2 when no seed is a MISS; a narrow miss is reported under that name and goes to the user with the pair.
+
+Line 3, detail against the start picture, frames 1-24 (the frames within 1..24 that each tool reports, mean), whole
+  frame less a 16 px margin (window 16,16,1312,736), from the export, the same export for both arms:
+    hair scale = /home/smarton/chat-run/perframe.py: variance of the Laplacian as a share of the picture's;
+    edge scale = /home/smarton/fasth3/private/sharp-chili/crisp.py band c (lines 4-6 px a cycle), as a share of the
+                 picture's.
+  Line, per seed, at each of the two scales: L >= 0.97 x S. One seed under at either scale = MISS.
+  These two tools use fixed windows and assume a still camera: over frames 1-24 the view moves by a few tens of px of
+  1312, the same way for both arms where line 2's counting rule holds; on a seed where it does not hold line 3 is "not
+  measured". The window of the man's head and chest (592,80,384,384) and frames 48 and 120 are listed, not part of it.
+
+Verdict of step 2: L stays the candidate only when lines 1, 2 and 3 hold on all three seeds. A double picture on any
+  seed or a background that swims (line 2 MISS) = L is not for start-picture jobs; the hand-off is then a proposal for
+  the user with the per-seed table and playable pairs (S left, L right, labelled, about 1280 px wide).
+
+Listed beside the lines (step 3, parts 1-3 of the model accuracy method; they decide nothing by number alone, and a
+  number is quoted only after the difference video and crops show the same thing): flicker of still regions in grey
+  levels (first.py; with the count of still pixels, which is small on a pan), luma fit at frames 0, 8, 24 and 120
+  against the TV-range copy of the start picture (dark.py), chroma against the start picture
+  (tt-project/t1523/colour1523.py), seconds per clip of both arms from the jobs' own records. A darkening or contrast
+  loss of L that S does not show is named as a defect in the verdict text.
