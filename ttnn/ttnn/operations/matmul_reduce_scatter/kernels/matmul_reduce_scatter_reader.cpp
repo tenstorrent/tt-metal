@@ -20,16 +20,102 @@
 // keeps both families on the reader for the same reason.
 //
 // Raw-API note: no helper expresses "read the line's tile set then multicast it"; the multicast half is the
-// kernel_lib McastArgs pipe, the read is a TensorAccessor loop with one barrier per window.
+// kernel_lib McastArgs pipe, the read is a TensorAccessor loop tagged with kernel_lib read trids.
+//
+// Read / multicast pipeline (Refinement 2): a LOAD window is sent in rounds (A: a_round_tiles tiles of the dense
+// window, W: w_round_rows k-rows; host knob MCAST_ROUND_TILES). The sender issues the reads of round r + 1 under the
+// other id of a two-deep transaction-id ring, retires round r's id only, and multicasts round r while round r + 1 is
+// still on the wire; receivers receive() once per round. One round per window is the old read-all / barrier / send
+// schedule.
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp"
 
 using namespace dataflow_kernel_lib;
+
+// One LOAD window of `rows` rows (row stride STRIDE tiles, the first `valid` tiles of a row read from DRAM), sent
+// in rounds of ROUND_ROWS rows. Receiver: one receive() per round. `read_rows(r0, r1)` issues the DRAM reads of
+// window rows [r0, r1) into their window slots (row i at dst + i * STRIDE tiles).
+// Sender:
+//   * rounds > 1: the reads of round r + 1 (trid ring of 2) are on the wire while round r is multicast; one round
+//     is the plain read-all / barrier / send (untagged reads).
+//   * ASYNC_MCAST: the multicast is issued SourceL1Guard::CallerManaged (send() returns once it is issued), so the
+//     next window's / round's reads overlap it. The caller-managed guard is a writes-flushed wait before the NEXT
+//     send (that previous multicast had a whole read to drain) and, when the family's CB holds a single window
+//     (SINGLE_SLOT: the next LOAD reads into the region the last multicast sourced), before the reads too.
+template <
+    uint32_t ROUND_ROWS,
+    uint32_t STRIDE,
+    bool ASYNC_MCAST,
+    bool SINGLE_SLOT,
+    typename Mc,
+    typename Tx,
+    typename Rx,
+    typename ReadRows>
+FORCE_INLINE void stream_window(
+    const Noc& noc,
+    bool sender,
+    const Mc& mc,
+    Tx& tx,
+    Rx& rx,
+    uint32_t dst,
+    uint32_t rows,
+    uint32_t tile_bytes,
+    ReadRows read_rows) {
+    const uint32_t rounds = (rows + ROUND_ROWS - 1) / ROUND_ROWS;
+    if (!sender) {
+        if constexpr (Mc::active && !mrs::ablate::NO_MCAST) {
+            for (uint32_t r = 0; r < rounds; ++r) {
+                rx->receive();
+            }
+        }
+        return;
+    }
+    if constexpr (ASYNC_MCAST && SINGLE_SLOT) {
+        noc_async_writes_flushed();  // the last multicast sourced this region
+    }
+    const bool tagged = rounds > 1;
+    auto issue = [&](uint32_t r) {
+        if (tagged) {
+            set_read_trid(noc, (r & 1) + 1);
+        }
+        const uint32_t r0 = r * ROUND_ROWS;
+        const uint32_t r1 = r0 + ROUND_ROWS < rows ? r0 + ROUND_ROWS : rows;
+        if constexpr (!mrs::ablate::NO_DRAM) {
+            read_rows(r0, r1);
+        }
+    };
+    issue(0);
+    for (uint32_t r = 0; r < rounds; ++r) {
+        if (r + 1 < rounds) {
+            issue(r + 1);
+        }
+        if (tagged) {
+            async_read_barrier_with_trid(noc, (r & 1) + 1);
+        } else {
+            noc_async_read_barrier();
+        }
+        const uint32_t r0 = r * ROUND_ROWS;
+        const uint32_t n_rows = r0 + ROUND_ROWS < rows ? ROUND_ROWS : rows - r0;
+        const uint32_t addr = dst + r0 * STRIDE * tile_bytes;
+        if constexpr (Mc::active && !mrs::ablate::NO_MCAST) {
+            if constexpr (ASYNC_MCAST) {
+                noc_async_writes_flushed();  // the previous multicast's source may be re-read into next
+                tx->template send<SourceL1Guard::CallerManaged>(addr, addr, n_rows * STRIDE * tile_bytes);
+            } else {
+                tx->send(addr, addr, n_rows * STRIDE * tile_bytes);
+            }
+        }
+    }
+    if (tagged) {
+        set_read_trid(noc, 0);  // restore untagged
+    }
+}
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
@@ -47,9 +133,18 @@ void kernel_main() {
     constexpr uint32_t NI = get_compile_time_arg_val(12);
     constexpr uint32_t a_tile_bytes = get_compile_time_arg_val(13);
     constexpr uint32_t w_tile_bytes = get_compile_time_arg_val(14);
-    constexpr auto a_args = TensorAccessorArgs<15>();
+    constexpr uint32_t a_round_tiles = get_compile_time_arg_val(15);   // A window tiles per multicast round
+    constexpr uint32_t w_round_rows = get_compile_time_arg_val(16);    // W window k-rows per multicast round
+    constexpr bool async_mcast = get_compile_time_arg_val(17) != 0;    // multicast issued, not awaited
+    constexpr bool a_single_slot = get_compile_time_arg_val(18) != 0;  // cb_act_window holds one window
+    constexpr bool w_single_slot = get_compile_time_arg_val(19) != 0;  // cb_weight_window holds one window
+    constexpr bool w_interleaved = get_compile_time_arg_val(20) != 0;  // W is DRAM interleaved
+    constexpr bool w_first = get_compile_time_arg_val(21) != 0;  // W windows before A windows (A resident, W streamed)
+    constexpr auto a_args = TensorAccessorArgs<22>();
     constexpr auto w_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     static_assert(nkb * kb == Kt, "K-blocks must tile Kt");
+    static_assert(a_round_tiles >= 1 && a_round_tiles <= NOC_MAX_TRANSACTION_ID_COUNT, "A round exceeds a trid");
+    static_assert(w_round_rows >= 1 && w_round_rows * nom_n <= NOC_MAX_TRANSACTION_ID_COUNT, "W round exceeds a trid");
 
     constexpr auto mc_a =
         McastArgs<get_named_compile_time_arg_val("a_ct_offset"), get_named_compile_time_arg_val("a_rt_offset")>();
@@ -69,6 +164,13 @@ void kernel_main() {
 
     const auto a_acc = TensorAccessor(a_args, a_addr, a_tile_bytes);
     const auto w_acc = TensorAccessor(w_args, w_addr, w_tile_bytes);
+    // W bank-column fast path (interleaved W only: the accessor's pages round-robin over contiguous_page_stride()
+    // banks, pages p and p + stride sitting get_aligned_page_size() apart in one bank)
+    constexpr bool w_bank_columns = w_interleaved && (Nt % NUM_DRAM_BANKS == 0);
+    // bytes between pages p and p + NUM_DRAM_BANKS in their bank, measured (not assumed) on bank 0
+    const uint32_t w_row_step =
+        static_cast<uint32_t>(w_acc.get_noc_addr(NUM_DRAM_BANKS) - w_acc.get_noc_addr(0)) * (Nt / NUM_DRAM_BANKS);
+    uint64_t w_col_base[nom_n];
 
     Noc noc;
     CircularBuffer a_buf(mrs::cb::ACT_WINDOW), w_buf(mrs::cb::WEIGHT_WINDOW);
@@ -97,48 +199,79 @@ void kernel_main() {
 
         for (uint32_t b = 0; b < nkb; ++b) {
             const uint32_t k0 = b * kb;
-            // ---- A window (A-line multicast) ----
-            a_buf.reserve_back(a_push);
-            if (load_a) {
-                const uint32_t dst = a_buf.get_write_ptr();
-                if (a_sender) {
-                    for (uint32_t m = 0; m < core_m; ++m) {
-                        for (uint32_t k = 0; k < kb; ++k) {
-                            noc_async_read_page((row0 + m) * Kt + k0 + k, a_acc, dst + (m * kb + k) * a_tile_bytes);
+            auto a_window = [&]() {
+                // ---- A window (A-line multicast) ----
+                a_buf.reserve_back(a_push);
+                if (load_a) {
+                    const uint32_t dst = a_buf.get_write_ptr();
+                    // the A window is dense (core_m x kb, m-major): rounds are flat tile ranges ("rows" of one tile)
+                    stream_window<a_round_tiles, 1, async_mcast, a_single_slot>(
+                        noc, a_sender, mc_a, a_tx, a_rx, dst, core_m * kb, a_tile_bytes, [&](uint32_t t0, uint32_t t1) {
+                            for (uint32_t t = t0; t < t1; ++t) {
+                                noc_async_read_page((row0 + t / kb) * Kt + k0 + t % kb, a_acc, dst + t * a_tile_bytes);
+                            }
+                        });
+                }
+                a_buf.push_back(a_push);
+            };
+            auto w_window = [&]() {
+                // ---- W window (W-line multicast) ----
+                w_buf.reserve_back(w_push);
+                if (load_w) {
+                    const uint32_t dst = w_buf.get_write_ptr();
+                    // window rows = kb k-rows, row = nom_n tiles (the core's core_n valid; the whole row is multicast).
+                    // Bank-column fast path: when Nt is a multiple of the bank count, W column n stays on one bank and
+                    // row k + 1 sits w_row_step bytes after row k there: the page -> bank / address math (a divide and
+                    // two table loads per tile) runs once per column per window.
+                    if constexpr (w_bank_columns) {
+                        if (w_sender) {
+                            for (uint32_t n = 0; n < core_n; ++n) {
+                                w_col_base[n] = w_acc.get_noc_addr(k0 * Nt + col0 + n);
+                                // row stepping stays inside the low address word
+                                ASSERT(
+                                    static_cast<uint64_t>(static_cast<uint32_t>(w_col_base[n])) +
+                                        static_cast<uint64_t>(kb) * w_row_step <=
+                                    0xFFFFFFFFull);
+                            }
                         }
                     }
-                    noc_async_read_barrier();
-                    if constexpr (mc_a.active) {
-                        a_tx->send(dst, dst, core_m * kb * a_tile_bytes);
-                    }
-                } else {
-                    if constexpr (mc_a.active) {
-                        a_rx->receive();
-                    }
+                    stream_window<w_round_rows, nom_n, async_mcast, w_single_slot>(
+                        noc, w_sender, mc_w, w_tx, w_rx, dst, kb, w_tile_bytes, [&](uint32_t r0, uint32_t r1) {
+                            if constexpr (w_bank_columns) {
+                                // row-major (the core's banks interleaved: a column-major walk sits on one bank at a
+                                // time and measured slower)
+                                for (uint32_t k = r0; k < r1; ++k) {
+                                    const uint32_t d = dst + k * nom_n * w_tile_bytes;
+                                    for (uint32_t n = 0; n < core_n; ++n) {
+                                        noc_async_read(
+                                            w_col_base[n] + k * w_row_step, d + n * w_tile_bytes, w_tile_bytes);
+                                    }
+                                }
+                            } else {
+                                for (uint32_t k = r0; k < r1; ++k) {
+                                    for (uint32_t n = 0; n < core_n; ++n) {
+                                        noc_async_read_page(
+                                            (k0 + k) * Nt + col0 + n, w_acc, dst + (k * nom_n + n) * w_tile_bytes);
+                                    }
+                                }
+                            }
+                        });
                 }
+                w_buf.push_back(w_push);
+            };
+            // The credit-only (resident) family goes LAST: its CB holds exactly the slab set, so its re-push for
+            // item i + 1 waits for the matmul of item i; pushed first it would hold the streamed family's next read
+            // behind that matmul (reader and matmul in lockstep).
+            if constexpr (w_first) {
+                w_window();
+                a_window();
+            } else {
+                a_window();
+                w_window();
             }
-            a_buf.push_back(a_push);
-            // ---- W window (W-line multicast) ----
-            w_buf.reserve_back(w_push);
-            if (load_w) {
-                const uint32_t dst = w_buf.get_write_ptr();
-                if (w_sender) {
-                    for (uint32_t k = 0; k < kb; ++k) {
-                        for (uint32_t n = 0; n < core_n; ++n) {
-                            noc_async_read_page((k0 + k) * Nt + col0 + n, w_acc, dst + (k * nom_n + n) * w_tile_bytes);
-                        }
-                    }
-                    noc_async_read_barrier();
-                    if constexpr (mc_w.active) {
-                        w_tx->send(dst, dst, w_push * w_tile_bytes);
-                    }
-                } else {
-                    if constexpr (mc_w.active) {
-                        w_rx->receive();
-                    }
-                }
-            }
-            w_buf.push_back(w_push);
         }
+    }
+    if constexpr (async_mcast) {
+        noc_async_write_barrier();  // the last caller-managed multicast completes before the kernel ends
     }
 }

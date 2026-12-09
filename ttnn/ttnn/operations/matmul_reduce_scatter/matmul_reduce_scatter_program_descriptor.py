@@ -42,6 +42,14 @@ SB_LIMIT = 4  # output subblock tiles: fp32 DEST, half sync
 # shape). "Staggered": line g's sender is core g % line_len of its line (a diagonal: every sender on its own column
 # and row; est. 43 us). The kernels only ask "am I my line's sender", so either placement runs the same code.
 SENDER_PLACEMENT = "Staggered"
+# Tiles per operand multicast round (Refinement 2): a LOAD window is read and multicast in rounds of about this many
+# tiles, the reads of round r + 1 in flight while round r is multicast (kernels: stream_window). 0 = one round per
+# window (the read-all / barrier / send schedule). Capped by MAX_ROUND_TILES (reads per transaction id).
+MCAST_ROUND_TILES = 0
+# Multicast issued without waiting for its source to drain (SourceL1Guard::CallerManaged): the sender's next DRAM
+# read overlaps it (kernels: stream_window). False = the blocking send.
+ASYNC_MCAST = True
+MAX_ROUND_TILES = 255  # NOC_MAX_TRANSACTION_ID_COUNT: outstanding reads one trid can count
 L1_HEADROOM = 64 * 1024
 CHUNK_CANDIDATES = (1, 2, 4)
 CHUNK_TIE = 0.03
@@ -71,15 +79,17 @@ CALL, STEP, STREAM = "CALL", "STEP", "STREAM"
 M_ON_Y, M_ON_X = "M_ON_Y", "M_ON_X"
 RING, LINE = "RING", "LINE"
 
-# Private knob pins for perf work: keys "C", "kb", "orientation", "a_mode", "w_mode", "sender_placement".
+# Private knob pins for perf work: keys "C", "kb", "orientation", "a_mode", "w_mode", "sender_placement",
+# "round_tiles", "async_mcast".
 _PLAN_OVERRIDES: dict = {}
 
 
 def _ablations():
     """Stage ablations for the perf breakdown (kernels: mrs::ablate). TT_MRS_ABLATE = comma list of
-    no_xfer / no_math / no_read. Results are WRONG under any ablation: measure with CCL_PERF_QUICK=1 only."""
+    no_xfer / no_math / no_read / no_mcast / no_dram. Results are WRONG under any ablation: measure with CCL_PERF_QUICK=1 only.
+    """
     names = {n.strip().lower() for n in os.environ.get("TT_MRS_ABLATE", "").split(",") if n.strip()}
-    bad = names - {"no_xfer", "no_math", "no_read"}
+    bad = names - {"no_xfer", "no_math", "no_read", "no_mcast", "no_dram"}
     if bad:
         raise ValueError(f"TT_MRS_ABLATE: unknown stage(s) {sorted(bad)}")
     return sorted(names)
@@ -170,6 +180,23 @@ class Plan:
                             sizes.add(h * w)
         step = math.lcm(*sizes) if sizes else 1
         return -(-self.P // step) * step
+
+    @property
+    def round_tiles(self):
+        return int(_PLAN_OVERRIDES.get("round_tiles", MCAST_ROUND_TILES))
+
+    @property
+    def a_round_tiles(self):
+        """A tiles per multicast round (the A window is dense, rounds are flat tile ranges)."""
+        window = self.nom_m * self.kb
+        want = self.round_tiles or window
+        return max(1, min(want, window, MAX_ROUND_TILES))
+
+    @property
+    def w_round_rows(self):
+        """W k-rows (nom_n tiles each) per multicast round."""
+        want = (self.round_tiles or self.kb * self.nom_n) // self.nom_n
+        return max(1, min(want, self.kb, MAX_ROUND_TILES // self.nom_n))
 
     def cap_pages(self, which):
         mode, nom, slabs = (
@@ -591,6 +618,7 @@ def create_mesh_program_descriptor(
     L = num_links
     G = plan.G
     ablate = _ablations()
+    async_mcast = bool(_PLAN_OVERRIDES.get("async_mcast", ASYNC_MCAST))
     defines = [(f"MRS_ABLATE_{n.upper()}", "1") for n in ablate]
     C = plan.C
     NI = G * C
@@ -695,6 +723,16 @@ def create_mesh_program_descriptor(
         NI,
         plan.a_tile_bytes,
         plan.w_tile_bytes,
+        plan.a_round_tiles,
+        plan.w_round_rows,
+        int(async_mcast),
+        int(plan.cap_pages("A") < 2 * plan.nom_m * plan.kb),
+        int(plan.cap_pages("W") < 2 * plan.kb * plan.nom_n),
+        int(
+            w.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+            and w.memory_config().buffer_type == ttnn.BufferType.DRAM
+        ),
+        int(plan.a_mode != STREAM and plan.w_mode == STREAM),  # w_first: the resident family's credits go last
         *a_ct,
         *w_ct,
     ]
@@ -741,6 +779,9 @@ def create_mesh_program_descriptor(
                 plan.a_mode,
                 plan.w_mode,
                 placement_name,
+                plan.a_round_tiles,
+                plan.w_round_rows,
+                async_mcast,
                 a_dtype,
                 w_dtype,
                 _fidelity_name(fidelity),

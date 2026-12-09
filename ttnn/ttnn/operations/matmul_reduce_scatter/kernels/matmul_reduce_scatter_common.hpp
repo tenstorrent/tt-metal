@@ -113,6 +113,8 @@ inline void subblock_major_rc(uint32_t t, const Subblock& sb, uint32_t core_n, u
 // NO_XFER: no ports, no arrivals (local matmul + operand movement + store of every piece's slot pop).
 // NO_MATH: the compute drains its windows and arrivals but runs no matmul / add / pack.
 // NO_READ: the line senders skip DRAM reads and multicasts (credit-only window pushes).
+// NO_MCAST: the line senders read from DRAM but multicast nothing (receivers do not wait): the read half alone.
+// NO_DRAM: the line senders multicast without reading DRAM: the multicast half alone.
 namespace ablate {
 #ifdef MRS_ABLATE_NO_XFER
 constexpr bool NO_XFER = true;
@@ -128,6 +130,16 @@ constexpr bool NO_MATH = false;
 constexpr bool NO_READ = true;
 #else
 constexpr bool NO_READ = false;
+#endif
+#ifdef MRS_ABLATE_NO_MCAST
+constexpr bool NO_MCAST = true;
+#else
+constexpr bool NO_MCAST = false;
+#endif
+#ifdef MRS_ABLATE_NO_DRAM
+constexpr bool NO_DRAM = true;
+#else
+constexpr bool NO_DRAM = false;
 #endif
 }  // namespace ablate
 
