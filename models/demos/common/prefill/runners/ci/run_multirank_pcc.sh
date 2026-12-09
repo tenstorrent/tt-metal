@@ -350,9 +350,8 @@ case "${MODEL}" in
     # First run (bh-glx-120-b06u02, 130 W, 2026-12-09): min KVPE PCC 0.9943 on rank 0 and 0.9804 on rank 1 (layer 66's
     # nope half; error grows with depth). 0.97 leaves ~0.01 for run-to-run spread, which one run does not measure.
     PCC_THRESHOLD=0.97
-    GOLDEN_LEN=7680
-    REQUEST_LEN=${GOLDEN_LEN}
-    PRODUCER_ENV="export PREFILL_PCC_GOLDEN_LEN=${GOLDEN_LEN};"
+    # Three whole 2560-token chunks of the golden's 8192 rows: the request and the PCC compare window.
+    REQUEST_LEN=7680
     CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
     PP_4X4_HOSTS=1
     PP_RANKS=2
