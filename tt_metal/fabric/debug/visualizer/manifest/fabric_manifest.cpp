@@ -99,13 +99,13 @@ json make_field_categories_json() {
 // ============ Field sets ============
 
 // Calls `on_block(block, pointer)` for every fields block in `value`, the value at `pointer`: every member named
-// fields, which the model gives only a router's, channel's and edge's fields. Visits them depth first in key order,
-// which is the order the writer writes them.
+// manifest::k_fields_member_name, which the model gives only a router's, channel's and edge's fields. Visits them
+// depth first in key order, which is the order the writer writes them.
 template <typename OnBlock>
 void for_each_fields_block(json& value, const json::json_pointer& pointer, const OnBlock& on_block) {
     if (value.is_object()) {
         for (const auto& item : value.items()) {
-            if (item.key() == "fields") {
+            if (item.key() == manifest::k_fields_member_name) {
                 on_block(item.value(), pointer / item.key());
             } else {
                 for_each_fields_block(item.value(), pointer / item.key(), on_block);

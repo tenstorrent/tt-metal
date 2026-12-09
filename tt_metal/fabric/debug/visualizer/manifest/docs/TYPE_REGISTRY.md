@@ -251,7 +251,9 @@ and decode agree on which regions a router has.
 
 The paths are written by `fabric_manifest_paths.hpp`, which reads their parts back too: `find_region_path_channel`,
 `find_region_path_edge` and `find_region_path_erisc` give the channel, edge and ERISC a region's path names, or null
-when it names none. The `Manifest_RegionPaths` check (`ManifestRegions.*` in the unit tests) holds the walk, the paths
+when it names none. A path's fixed parts, such as `channels` and `senders`, are the model's member names, taken from a
+pointer to each member with `visualizer::get_member_name`, so they're the keys the serializer writes those members
+under. The `Manifest_RegionPaths` check (`ManifestRegions.*` in the unit tests) holds the walk, the paths
 and the JSON together: each region is at its path in the `PER_ROUTER` JSON, comes typed, and is a member of what its
 path's parts name.
 
