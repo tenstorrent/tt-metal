@@ -522,3 +522,22 @@ Next steps, in order:
    Equal: READY, then the one lane-ready note to sulphur, ending `[Authored by AI]`.
 6. Before any further blx04 submit: chain1598b4.sh must follow the 07:47 EST rule (pending-head field 2 against
    installed.sha; never queue behind a running FastH3 job); today it waits only 90 s.
+
+## Proof job sent to f202 (task 1639, run 6267, 08:25 EST 12-09)
+
+- Leaves: `LEAVES_END rc 0` at 08:18:56 EST, six leaves on f202 (text_encoder sha256 list 04a01f50379f9fcf). f201 helper
+  folder removed, ledger #8638 closed. Lane folder 96 G of 300 G.
+- Restaged 08:20 EST (`ttp lock f202 -- stage1598.sh small`): driver 29b9e26977ce5f12 (the proven one), job1598.sh
+  468ddc3bbc8d2657, gate1598.sh c0041d8dd8a64b03, box1598.sh 5d29f7f2fa7d0639: equal on the box.
+- Conditions at 08:21:16 EST (chain's `check`): (1) STOPPATH ok ecd815daadbf; (2) sulphur task 9912 done, f202 /health ok
+  (device_ready and worker_up true, nothing preparing); (3) idle check rc 0, only the serving worker (job 543) in the
+  broker, nothing queued. HOLD opened (commits 1510aa8e75b7, 696a7e450ba8).
+- Chain: detached `chain1598` (run 6267: state/runs/6267/chain1598.log and .rc), tags p2..p5, no build file.
+  Job 544 (tag p2, preemptable, 590 s) started 08:21:30 EST. `FIRST:` note written.
+- sulphur's f302 answer (its reply 1c4ee809ab2e3bf6): booked until about 10:30 EST, then one preemptable job; task 1599
+  has it. No further ask from this task.
+
+Next: chain rc 0 and `rows: ... BYTES_EQUAL` in its log -> `collect1598.sh ready` (READY on the box), add the f202 line
+to harness/bin/fasth3-lanes.txt, the one lane-ready note to sulphur (job ids, times, box given back), hand-off.
+STOPPED/YIELDED/TERMED: the chain sends the next tag in the next idle window by itself. rc 7/5/6: read
+`submit1598.sh status` and jobs/<tag>/RESULT on the box; quote the last 20 log lines before naming a cause.
