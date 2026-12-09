@@ -46,7 +46,7 @@ class StubEmbeddingReader:
         for media_key, offset, length in (FetchRequest(*r) for r in requests):
             try:
                 value = self._value(media_key)
-            except Missing as e:
+            except (Missing, ValueError) as e:
                 out.append(e.with_traceback(None))
                 continue
             out.append(value[offset:] if length == -1 else value[offset : offset + length])
@@ -75,6 +75,8 @@ class StubEmbeddingReader:
             n = stub_key_tokens(media_key)
         except (ValueError, struct.error) as e:
             raise Missing(media_key.hex()) from e
+        if not n:
+            raise ValueError(f"stub media key {media_key.hex()} has no tokens")
         raw = bytearray(media_format.stored_nbytes(n, self.hidden))
         buf = memoryview(raw)
         media_format.Header("image").write(buf)

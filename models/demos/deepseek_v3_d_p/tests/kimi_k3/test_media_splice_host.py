@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import torch
 
-from models.common.multimedia_store.reader import Missing, StoreUnavailable
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
 from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
@@ -221,6 +221,10 @@ def test_stub_reader_matches_the_encoder_layout(expect_error):
     # Without a chunk failure sink, a key's error is raised.
     with expect_error(Missing, (b"k" * 32).hex()):
         fetch_media(fresh, hidden, [MediaRef(0, 0, 1, b"k" * 32)])
+    # The stub's fetch_batch fails only the request it can't serve.
+    zero_tokens = stub_media_key(0, 2)
+    got = fresh.fetch_batch([FetchRequest(key), FetchRequest(zero_tokens), FetchRequest(b"k" * 32)])
+    assert [type(g) for g in got] == [memoryview, ValueError, Missing] and "no tokens" in str(got[1])
 
 
 def test_chip_major_rows_must_be_the_placeholder_where_a_ref_covers_them(expect_error):
