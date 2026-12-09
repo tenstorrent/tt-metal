@@ -7,7 +7,7 @@
 # Usage: ttp detach chain1591 --idle-ok "waits on yyz2-d30u08 jobs" -- tt-project/t1591/chain1591.sh
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08
-D=/home/smarton/fasth3/data/t1591; TREE=0611d9e63bc9
+D=/home/smarton/fasth3/data/t1591; TREE=eb3e35f64706
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 RS=(nice -n 19 rsync -a --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH")
 say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
@@ -38,9 +38,6 @@ $P/t1588/stage1588.sh tree $TREE > $D/chain/stage-tree.log 2>&1 \
   || { say "CHAIN_FAIL tree stage: $(tail -n 1 $D/chain/stage-tree.log | cut -c1-200)"; exit 4; }
 envf() { local f=$1; shift; printf '%s\n' T1588_TREE=tree-$TREE T1588_BUILD=1 "$@" > $D/tasks/$f; }
 envf t1591-hf.env T1205_FIRST=hyperflow
-envf t1591-hff.env T1205_FIRST=hyperflow MINIMAX_H3_AGMM_TABLE_FLOOR=1
-envf t1591-lx.env T1205_FIRST=lightx2v
-envf t1591-lxf.env T1205_FIRST=lightx2v MINIMAX_H3_AGMM_TABLE_FLOOR=1
 { scp -q -o BatchMode=yes -o ConnectTimeout=15 $P/t1591/drive1591.py $BOX:$T/in/drive1591.py.new \
   && scp -q -o BatchMode=yes -o ConnectTimeout=15 $P/t1591/job1591.sh $BOX:$T/bin/job1591.sh.new \
   && scp -q -o BatchMode=yes -o ConnectTimeout=15 $D/tasks/t1591-*.env $BOX:$T/tasks/ \
@@ -91,20 +88,10 @@ pl3() {  # pl3 <clip without seed> <arm>...: per arm one warm-up clip, then the 
   for a in "$@"; do out="$out,w$pre-s44-arm$a"; for s in 44 42 43; do out="$out,$pre-s$s-arm$a"; done; done; echo "${out#,}"
 }
 
-# 3a. the first cell (coordinator update 01:22 EST 12-09): low-res first forwards alone (L) beside as served (S) on
-# seeds 44, 42 and 43, text for the seconds and the ex4 first picture for the flicker, luma and background rows
-run 12 t1591-hfT3 "$(pl3 hmos-n243-f8-t S L)" t1591-hf.env && run 4 t1591-hfP3 "$(pl3 hex4s-n243-f8-a S L)" t1591-hf.env
-
-# 3. HyperFlow 8-step, seed 44: text, first picture, first + last; then first + last on a load with the floor on.
-# The first job of an adapter also writes its leaves on the box (T1588_BUILD=1), over as many jobs as it takes.
-if run 12 t1591-hfT "$(pl hmos-n243-f8-t 44 S L M C N)" t1591-hf.env; then
-  run 4 t1591-hfP "$(pl hex4s-n243-f8-a 44 S L M C N)" t1591-hf.env
-  run 4 t1591-hfE "$(pl hex4s-n243-f8-e 44 S L M C N)" t1591-hf.env
-  run 6 t1591-hfEF "$(pl hex4s-n243-f8-e 44 S M C)" t1591-hff.env
-fi
-# 4. H3 LightX2V, seed 44: first + last, then the same on a load with the floor on
-if run 12 t1591-lxE "$(pl lex4s-n243-f4-e 44 S M Q)" t1591-lx.env; then
-  run 6 t1591-lxEF "$(pl lex4s-n243-f4-e 44 S M Q)" t1591-lxf.env
-fi
+# 3. the one cell of this task (coordinator updates 01:22 and 01:45 EST 12-09): low-res first forwards alone (L) beside
+# as served (S) on seeds 44, 42 and 43, text for the seconds and the ex4 first picture for the flicker, detail, luma and
+# background rows; arm D sets no low-res key, so its text clip shows the table default of the land commit ($TREE).
+# The arms for the last 2 s (block-table floor, Sol kept off the last forwards) are parked: no job here.
+run 12 t1591-hfT3 "$(pl3 hmos-n243-f8-t S L),$(pl hmos-n243-f8-t 44 D)" t1591-hf.env && run 4 t1591-hfP3 "$(pl3 hex4s-n243-f8-a S L)" t1591-hf.env
 say "CHAIN_DONE fails=$FAILS"
 [ $FAILS = 0 ]

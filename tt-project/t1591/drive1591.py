@@ -139,6 +139,7 @@ ARMS = {  # task 1591: as served, then the arms that start where task 1586's spl
     "hyperflow": {
         "S": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"},  # dddddddd
         "L": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "2", "MINIMAX_H3_LOWRES_SCALE": "2/3"},  # LLdddddd
+        "D": {"H3_SOL_ATTN": "0"},  # no low-res key: the tree's own default for the cell (LLdddddd once it is listed)
         "M": {"H3_SOL_ATTN": "1", "H3_SOL_DENSE_LAST_STEPS": "2", "MINIMAX_H3_LOWRES_STEPS": "0"},  # dddsssdd
         "N": {"H3_SOL_ATTN": "1", "H3_SOL_DENSE_LAST_STEPS": "2", "H3_SOL_DENSE_STEPS": "4", "MINIMAX_H3_LOWRES_STEPS": "0"},  # ddddssdd
         "C": {"H3_SOL_ATTN": "1", "H3_SOL_DENSE_LAST_STEPS": "2", "MINIMAX_H3_LOWRES_STEPS": "2", "MINIMAX_H3_LOWRES_SCALE": "2/3"},  # LL + Sol in the middle
