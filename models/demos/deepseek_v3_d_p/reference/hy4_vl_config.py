@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from models.demos.deepseek_v3_d_p.reference.hy4_config import Hy4Config, validate_hy4_config_dict
+from models.demos.deepseek_v3_d_p.reference.hy4_config import Hy4Config, Hy4TP32Config, validate_hy4_config_dict
 
 HF_MODEL_TYPE = "hy_v4_vl"
 HF_ARCHITECTURES = ["HYV4VLForConditionalGeneration"]
@@ -44,6 +44,17 @@ class Hy4VLTextConfig(Hy4Config):
     QK_NORM = True  # text_config.qk_norm; its meaning is not settled (module docstring)
     MROPE_SECTION = (12, 10, 10)  # (time, height, width) frequency pairs; sums to qk_rope_head_dim / 2
     MROPE_INTERLEAVED = True
+    # q_a / kv_a layernorm eps: rms_norm_eps (transformers 5.24.0 modeling_hy_v4_vl.py:299-300, :308; vLLM
+    # nvidia/attention.py:386, :402). The preview's HYV4RMSNorm default is 1e-6 (Hy4Config).
+    LOW_RANK_NORM_EPS = 1e-5
+    # The index key's LayerNorm eps: rms_norm_eps (transformers modeling_hy_v4_vl.py:132; the golden's reference).
+    # vLLM's nvidia/attention.py:132 uses 1e-6, as the preview's prefill device does.
+    INDEX_K_NORM_EPS = 1e-5
+    MODEL_FAMILY = "hy4"
+
+
+class Hy4VLTP32Config(Hy4VLTextConfig, Hy4TP32Config):
+    """Hy4's backbone on the SC1 TP32 / DP1 layout: ``Hy4TP32Config``'s 2D-TP FFN with Hy4's constants."""
 
 
 # Keys of Hy4's text_config that the preview's validator does not know; checked here, then removed before the rest
@@ -244,6 +255,16 @@ def _check_text_deltas(text: Mapping[str, Any], model_cfg: type) -> list[str]:
     return problems
 
 
+def backbone_dict(text: Mapping[str, Any]) -> dict:
+    """Hy4's text_config without the keys only Hy4 has (checked by ``_check_text_deltas``): the form the preview's
+    validator (``hy4_config.validate_hy4_config_dict``) and ``hy4_config.hy4_hf_config`` read."""
+    backbone = {k: v for k, v in text.items() if k not in _TEXT_ONLY_KEYS}
+    backbone["rope_parameters"] = {
+        k: v for k, v in (text.get("rope_parameters") or {}).items() if k in ("rope_type", "rope_theta")
+    }
+    return backbone
+
+
 def validate_hy4_vl_config_dict(cfg: Mapping[str, Any], model_cfg: type = Hy4VLTextConfig) -> list[str]:
     """Every problem with a Hy4 config.json, as messages (empty when it is the configuration the plan assumes).
 
@@ -255,11 +276,7 @@ def validate_hy4_vl_config_dict(cfg: Mapping[str, Any], model_cfg: type = Hy4VLT
         return ["config.json has no text_config"]
     problems += _check_text_deltas(text, model_cfg)
     # The rest of the backbone against the preview's constants, without the keys checked above.
-    backbone = {k: v for k, v in text.items() if k not in _TEXT_ONLY_KEYS}
-    backbone["rope_parameters"] = {
-        k: v for k, v in (text.get("rope_parameters") or {}).items() if k in ("rope_type", "rope_theta")
-    }
-    problems += [f"text_config: {p}" for p in validate_hy4_config_dict(backbone, model_cfg)]
+    problems += [f"text_config: {p}" for p in validate_hy4_config_dict(backbone_dict(text), model_cfg)]
     for key, value in cfg.items():
         if key in _TOP_VS_TEXT_EXEMPT or key.startswith("dfly_") or key in _TOP_LEVEL_TOKEN_IDS:
             continue
