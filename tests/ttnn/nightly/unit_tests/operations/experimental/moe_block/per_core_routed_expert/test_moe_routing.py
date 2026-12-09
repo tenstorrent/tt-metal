@@ -2,15 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The MoE routing ops around per_core_routed_expert_moe, against torch references:
-
-- moe_router: top-k selection against fp64 (rows whose ranking an fp32 rounding cannot change) and the weights;
-- moe_routing_index: counts, regions, x_row_index and combine_row_index, exactly, incl. empty and uneven experts,
-  unrouted ids and ring balancing (every ring position simulated on one chip);
-- moe_routed_combine: fp32 sums of routed rows only, incl. skipped pairs and partial rows of hidden slices;
-- router -> index -> experts -> combine end to end on one chip (whole experts, hidden slices, ring balancing) and,
-  with ring balancing, on a mesh of 4 chips (one ring position per chip; the reduce over the ring on the host).
-"""
+"""The MoE routing ops around per_core_routed_expert_moe, against torch references."""
 
 import pytest
 import torch
@@ -49,9 +41,6 @@ def pcc_rmse(got, want):
     got, want = got.flatten().double(), want.flatten().double()
     pcc = torch.corrcoef(torch.stack([got, want]))[0, 1].item()
     return pcc, ((got - want).pow(2).mean().sqrt() / want.std()).item()
-
-
-# ---- router
 
 
 def router_ref(x, gate, bias, top_k, route_scale, score_func):
@@ -140,11 +129,7 @@ def test_moe_router_ties(mesh_device, device_params):
     assert bool((ids[..., 2] % 2 == 0).all()), "lower expert of the next pair"
 
 
-# ---- routing index
-
-
 def ring_flow(load):
-    """moe_ring_balance.hpp's flow."""
     ring = len(load)
 
     def feasible(m):
@@ -260,7 +245,6 @@ def test_moe_routing_index(mesh_device, device_params, case):
 @pytest.mark.parametrize("ring_size, experts_per_device, heads", [(4, 8, 1), (2, 4, 2), (8, 2, 1)])
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_routing_index_ring(mesh_device, device_params, ring_size, experts_per_device, heads):
-    """Every ring position's index on one chip: each routed pair computed exactly once, the busiest device lighter."""
     per_head = ring_size * experts_per_device
     experts = heads * per_head
     gen = torch.Generator().manual_seed(3)
@@ -280,8 +264,6 @@ def test_moe_routing_index_ring(mesh_device, device_params, ring_size, experts_p
     logger.info(f"ring {ring_size}: loads {loads} (busiest {max(loads)}, unbalanced {unbalanced})")
     assert max(loads) <= unbalanced
 
-
-# ---- combine
 
 COMBINE_CASES = {
     # name: (tokens, top_k, expert rows, d, slices)
@@ -325,9 +307,6 @@ def test_moe_routed_combine(mesh_device, device_params, case, dtype):
     assert err < (3e-3 if dtype == ttnn.float32 else 8e-3), err
 
 
-# ---- end to end
-
-
 def moe_ref(x, gate, bias, top_k, route_scale, w_gate, w_up, w_down, activation):
     """fp64 router, fp32 experts on the bf16 x: [H * T, d]."""
     heads, tokens, d = x.shape
@@ -346,8 +325,6 @@ def moe_ref(x, gate, bias, top_k, route_scale, w_gate, w_up, w_down, activation)
 
 
 class MoeCase:
-    """A multi-head MoE layer: router per head (head h's experts are global experts h * E ...), routed experts."""
-
     def __init__(self, heads=2, tokens=300, d=256, experts=32, hidden=512, top_k=4, skew=0.0, seed=5):
         gen = torch.Generator().manual_seed(seed)
         self.heads, self.tokens, self.d, self.experts, self.top_k = heads, tokens, d, experts, top_k
@@ -382,7 +359,6 @@ class MoeCase:
         return ttnn.reshape(weights, [rows, self.top_k]), ttnn.reshape(ids, [rows, self.top_k])
 
     def experts_out(self, mesh_device, x_rows, index, table, weights, slices=((0, 0),)):
-        """per_core_routed_expert_moe on the index, for each hidden slice (offset, size)."""
         counts, offsets, xri, _ = index
         return [
             ttnn.experimental.moe_block.per_core_routed_expert_moe(
@@ -404,7 +380,6 @@ class MoeCase:
 @pytest.mark.parametrize("slices", [((0, 0),), ((0, 256), (256, 256))], ids=["whole", "hidden_slices"])
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_end_to_end(mesh_device, device_params, slices):
-    """router -> routing index -> per_core_routed_expert_moe -> combine, every expert on one chip."""
     case = MoeCase()
     weights, ids = case.route(mesh_device)
     table = uint32_row(mesh_device, list(range(case.num_experts)))
@@ -422,7 +397,6 @@ RING = 4
 
 
 def ring_tables(case, experts_per_device):
-    """Per ring position: its own experts, then its predecessor's (global ids)."""
     owner = lambda g: (g // experts_per_device) % RING  # noqa: E731
     group = lambda q: [g for g in range(case.num_experts) if owner(g) == q]  # noqa: E731
     return [group(p) + group((p - 1) % RING) for p in range(RING)]
@@ -430,7 +404,6 @@ def ring_tables(case, experts_per_device):
 
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_end_to_end_ring(mesh_device, device_params):
-    """Ring balancing end to end, each ring position in turn on one chip; their partial outputs sum to the MoE."""
     case = MoeCase(skew=0.4)
     experts_per_device = case.experts // RING
     weights, ids = case.route(mesh_device)
@@ -458,8 +431,6 @@ def test_moe_end_to_end_ring(mesh_device, device_params):
     indirect=["mesh_device", "device_params"],
 )
 def test_moe_end_to_end_ring_mesh(mesh_device, device_params):
-    """Ring balancing on 4 chips: the routing and x replicated (as an all-gather leaves them), each chip with its own
-    table and weights; the chips' partial outputs summed on the host (a reduce-scatter's job)."""
     if mesh_device.get_num_devices() != RING:
         pytest.skip(f"needs {RING} chips")
     case = MoeCase(skew=0.4)
@@ -487,8 +458,6 @@ def test_moe_end_to_end_ring_mesh(mesh_device, device_params):
 @pytest.mark.parametrize("heads, tokens, top_k", [(2, 300, 6), (1, 64, 10)], ids=["top6", "top10"])
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_router_packed(mesh_device, device_params, heads, tokens, top_k):
-    """moe_router_packed's routing tile holds moe_router's ids and weights; moe_routing_index and moe_routed_combine
-    give the same outputs from it as from the row-major pair, bit for bit."""
     case = MoeCase(heads=heads, tokens=tokens, top_k=top_k, skew=0.4)
     weights, ids = case.route(mesh_device)
     gate = ttnn.to_device(
@@ -535,8 +504,6 @@ def test_moe_router_packed(mesh_device, device_params, heads, tokens, top_k):
 
 
 def test_deepseek_prefill_names():
-    """The per-core MoE ops are ttnn.experimental.moe_block.*, and keep their earlier names,
-    ttnn.experimental.deepseek_prefill.*, for the callers that use them (no device)."""
     for name in (
         "per_core_routed_expert_moe",
         "moe_pack_rows",

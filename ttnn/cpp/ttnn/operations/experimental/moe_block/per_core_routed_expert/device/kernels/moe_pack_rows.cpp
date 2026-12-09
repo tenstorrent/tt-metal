@@ -2,11 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// moe_pack_rows: x [rows, d] bf16 TILE -> the same rows row-major in 2 KB pages, 1024 / d rows per page (tile-row t
-// gives pages t * d_tiles ... t * d_tiles + d_tiles - 1; tile-rows from split_units on go to the second output, from
-// its page 0). Runs on both data-movement RISCs of every core (`risc`
-// 0 / 1): each takes half of its core's tile-rows and half of the CB. Per tile-row: its d_tiles tiles read into L1
-// (two buffers), the face rows copied into row-major pages, the pages written out. Pure data movement.
+// moe_pack_rows: x [rows, d] bf16 TILE -> the same rows row-major in 2 KB pages, 1024 / d rows per page. Runs on both
+// data-movement RISCs of every core, each with half of the core's tile-rows and half of the CB.
 
 #include <cstdint>
 
