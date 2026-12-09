@@ -80,24 +80,21 @@ class Pi07Pipeline16:
     def _prefix_and_send(self):
         p = self.prefix
         kvs, _ = p.prefix_forward(p.embed_prefix(self.inp), self.inp)
-        # all concats first, then the sends: a mesh-wide op issued between single-chip sends hung the mesh
-        cats = [[ttnn.concat([kvs[i][w] for i in range(a, b)], dim=0) for w in (0, 1)] for a, b in self.bounds]
-        for c in range(len(self.bounds)):
-            for w in (0, 1):
-                ttnn.experimental.send_direct_async(cats[c][w], self.kv_socks[c][w][0])
-        self._keep += [t for pair in cats for t in pair]  # [n, kv_heads, S, head_dim]; read by the sends
+        # one send per layer straight from the prefix's per-layer K/V (DRAM interleaved): concatenating every stage's
+        # layers first cost 0.9 ms on all 8 chips (each chip copied all 34 layers' K/V) for nothing
+        for c, (a, b) in enumerate(self.bounds):
+            for i in range(a, b):
+                for w in (0, 1):
+                    ttnn.experimental.send_direct_async(kvs[i][w], self.kv_socks[c][w][0])
+        self._keep += [t for kv in kvs for t in kv]  # read by the sends
 
     def _recv_kv(self):
         for c, st in enumerate(self.stages):
-            for w in (0, 1):
-                ttnn.experimental.recv_direct_async(self.kv_recv[c][w], self.kv_socks[c][w][1])
-            S = self.prefix.prefix_len
             for j in range(len(st.ex)):
                 for w in (0, 1):
-                    src = self.kv_recv[c][w]
-                    sl = ttnn.slice(src, (j, 0, 0, 0), (j + 1, src.shape[1], S, src.shape[3]))
-                    ttnn.copy(sl, self.kvs[c][j][w])
-                    ttnn.deallocate(sl)
+                    ttnn.experimental.recv_direct_async(self.kv_recv[c][j][w], self.kv_socks[c][w][1])
+                    if self.l1_kv:
+                        ttnn.copy(self.kv_recv[c][j][w], self.kvs[c][j][w])
 
     # ------------------------------------------------------------ denoise row
     def _step(self, s):
@@ -132,11 +129,17 @@ class Pi07Pipeline16:
             )
             # the socket writes the receive buffer with the sender's (DRAM) layout; the per-layer copies the
             # denoise steps read can live in L1
-            self.kv_recv.append([ttnn.allocate_tensor_on_device(spec(kv_shape(n)), m) for _ in (0, 1)])
-            kv_bt = ttnn.BufferType.L1 if self.l1_kv else ttnn.BufferType.DRAM
-            self.kvs.append(
-                [tuple(ttnn.allocate_tensor_on_device(spec(kv_shape(1), kv_bt), m) for _ in (0, 1)) for _ in range(n)]
-            )
+            recv = [tuple(ttnn.allocate_tensor_on_device(spec(kv_shape(1)), m) for _ in (0, 1)) for _ in range(n)]
+            self.kv_recv.append(recv)
+            if self.l1_kv:
+                self.kvs.append(
+                    [
+                        tuple(ttnn.allocate_tensor_on_device(spec(kv_shape(1), ttnn.BufferType.L1), m) for _ in (0, 1))
+                        for _ in range(n)
+                    ]
+                )
+            else:  # the expert reads the receive buffers directly
+                self.kvs.append(recv)
         hid = ttnn.TensorSpec(
             (1, 1, 64, self.stages[0].ex_w),  # expert hidden state (zero-padded width, see TtPi07)
             ttnn.bfloat16,
