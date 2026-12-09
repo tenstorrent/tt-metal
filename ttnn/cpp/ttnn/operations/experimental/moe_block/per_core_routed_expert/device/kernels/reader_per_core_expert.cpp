@@ -37,6 +37,7 @@ void kernel_main() {
     constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
     constexpr uint32_t max_rows = get_named_compile_time_arg_val("max_rows");
     constexpr uint32_t x_rows = get_named_compile_time_arg_val("x_rows");
+    constexpr uint32_t out_rows = get_named_compile_time_arg_val("out_rows");
     constexpr uint32_t x_head_rows = get_named_compile_time_arg_val("x_head_rows");  // rows in x; the rest: x_tail
     constexpr uint32_t x_page_rows = get_named_compile_time_arg_val("x_page_rows");  // rows per page of x
     constexpr bool x_indexed = get_named_compile_time_arg_val("x_indexed") != 0;
@@ -108,9 +109,12 @@ void kernel_main() {
     for (uint32_t e = 0; e < num_experts; ++e) {
         const uint32_t g = global_id[e];
         const uint32_t c = g < num_global_experts ? counts[g] : 0;
-        const uint32_t rows = c < max_rows ? c : max_rows;
+        const uint32_t first = g < num_global_experts ? offsets[g] : 0;
+        const uint32_t room = first < out_rows ? out_rows - first : 0;  // rows past the output are dropped
+        const uint32_t cap = room < max_rows ? room : max_rows;
+        const uint32_t rows = c < cap ? c : cap;
         expert_rows[e] = rows;
-        expert_first[e] = g < num_global_experts ? offsets[g] : 0;
+        expert_first[e] = first;
         expert_tiles[e] = (rows + 31) >> 5;
     }
     work_queue::Units<unit_tiles> queue(expert_tiles, num_experts);

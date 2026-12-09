@@ -82,6 +82,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const uint32_t num_global_experts = t.counts.logical_shape()[-1];
     const uint32_t x_head_rows = t.x.logical_shape().volume() / d;  // rows in x; the rest are x_tail's
     const uint32_t x_rows = x_head_rows + (t.x_tail.has_value() ? t.x_tail->logical_shape().volume() / d : 0);
+    const uint32_t out_rows = t.output.logical_shape().volume() / d;
     // rows per page of x: one (ROW_MAJOR), or moe_pack_rows's 2 KB pages of 1024 / d rows (TILE)
     const uint32_t x_page_rows = t.x.layout() == Layout::TILE ? 1024 / d : 1;
     const uint32_t row_index_bytes = op.x_indexed ? t.x_row_index->logical_shape()[-1] * 4 : 4;
@@ -185,6 +186,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"num_cores", num_cores},
         {"max_rows", op.max_rows_per_expert},
         {"x_rows", x_rows},
+        {"out_rows", out_rows},
         {"x_head_rows", x_head_rows},
         {"x_page_rows", x_page_rows},
         {"x_indexed", op.x_indexed ? 1u : 0u},
