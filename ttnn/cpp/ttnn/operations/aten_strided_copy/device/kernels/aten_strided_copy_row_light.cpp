@@ -38,18 +38,20 @@
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"  // MaybeDeviceZoneScope: permanent stage zones
 #include "partial_tile_common.hpp"
 #include "row_light_common.hpp"
+#include "aten_strided_copy_args.hpp"
 
 namespace {
-constexpr uint32_t tile_bytes = get_compile_time_arg_val(0);
-constexpr uint32_t R = get_compile_time_arg_val(1);         // MAX_WALK_RANK
-constexpr uint32_t cb_slots = get_compile_time_arg_val(2);  // L1 scratch for the block's slots (never pushed)
-constexpr uint32_t block_tiles = get_compile_time_arg_val(3);
-constexpr uint32_t pitch = get_compile_time_arg_val(4);  // tile_bytes + 64: room for the shift
-constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(5);
-constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(6);
-constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(7);
-constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(8);
-constexpr uint32_t SRC_CT = 9;
+namespace ct = aten_strided_copy::light_ct;
+constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+constexpr uint32_t R = get_compile_time_arg_val(ct::MAX_WALK_RANK);
+constexpr uint32_t cb_slots = get_compile_time_arg_val(ct::CB_SLOTS);  // L1 scratch for the slots (never pushed)
+constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+constexpr uint32_t pitch = get_compile_time_arg_val(ct::PITCH);  // tile_bytes + 64: room for the shift
+constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(ct::ROW_PARTIAL);
+constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(ct::COL_PARTIAL);
+constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(ct::MAX_DATA_RUNS);
+constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(ct::MAX_ZERO_RUNS);
+constexpr uint32_t SRC_CT = ct::COUNT;
 
 constexpr uint32_t face_bytes = tile_bytes / 4;
 constexpr uint32_t face_row_bytes = face_bytes / row_light::FACE_DIM;

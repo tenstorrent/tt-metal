@@ -26,21 +26,23 @@
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"  // MaybeDeviceZoneScope: permanent stage zones
 #include "partial_tile_common.hpp"
 #include "transpose_window_common.hpp"
+#include "aten_strided_copy_args.hpp"
 
 namespace {
-constexpr uint32_t cb_src = get_compile_time_arg_val(0);
-constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-constexpr uint32_t tile_bytes = get_compile_time_arg_val(2);
-constexpr uint32_t cb_stage = get_compile_time_arg_val(3);
-constexpr uint32_t stage_half = get_compile_time_arg_val(4);  // bytes of one face-column staging region of one RISC
-constexpr uint32_t R = get_compile_time_arg_val(5);
-constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(6);
-constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(7);
-constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(8);
-constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(9);
-constexpr uint32_t split_row = get_compile_time_arg_val(10);  // 0: this RISC reads every row; else rows [0, split_row)
+namespace ct = aten_strided_copy::window_reader_ct;
+constexpr uint32_t cb_src = get_compile_time_arg_val(ct::CB_SRC);
+constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+constexpr uint32_t cb_stage = get_compile_time_arg_val(ct::CB_STAGE);
+constexpr uint32_t stage_half = get_compile_time_arg_val(ct::STAGE_HALF);  // one face-column staging region
+constexpr uint32_t R = get_compile_time_arg_val(ct::MAX_WALK_RANK);
+constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(ct::ROW_PARTIAL);
+constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(ct::COL_PARTIAL);
+constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(ct::MAX_DATA_RUNS);
+constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(ct::MAX_ZERO_RUNS);
+constexpr uint32_t split_row = get_compile_time_arg_val(ct::SPLIT_ROW);  // 0: every row; else rows [0, split_row)
 constexpr bool split = split_row != 0;
-constexpr uint32_t SRC_CT = 11;
+constexpr uint32_t SRC_CT = ct::COUNT;
 
 using G = transpose_window::Geometry<tile_bytes>;
 using ClassRuns = partial_tile::ClassRuns<MAX_DATA_RUNS, MAX_ZERO_RUNS>;

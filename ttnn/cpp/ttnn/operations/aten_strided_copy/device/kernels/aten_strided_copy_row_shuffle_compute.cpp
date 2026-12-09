@@ -56,6 +56,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"  // MaybeDeviceZoneScope: permanent stage zones
 #include "row_shuffle_common.hpp"
+#include "aten_strided_copy_args.hpp"
 
 #ifdef TRISC_PACK
 namespace rs_pack {
@@ -233,15 +234,16 @@ inline void srca_faces() {
 #endif
 
 void kernel_main() {
-    constexpr uint32_t cb_in = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_out = get_compile_time_arg_val(1);
-    constexpr uint32_t kf = get_compile_time_arg_val(2);
-    constexpr uint32_t push_pages = get_compile_time_arg_val(3);
-    constexpr bool split_push = get_compile_time_arg_val(4) != 0;
-    constexpr uint32_t ORDER = get_compile_time_arg_val(5);
-    constexpr uint32_t NQ = get_compile_time_arg_val(6);
-    constexpr uint32_t WS = get_compile_time_arg_val(7);  // output pushes per face column (row pieces), face pitch only
-    constexpr bool wide = get_compile_time_arg_val(8) != 0;  // 4-byte dtypes: unpack to the 32-bit DEST
+    namespace ct = aten_strided_copy::shuffle_compute_ct;
+    constexpr uint32_t cb_in = get_compile_time_arg_val(ct::CB_IN);
+    constexpr uint32_t cb_out = get_compile_time_arg_val(ct::CB_OUT);
+    constexpr uint32_t kf = get_compile_time_arg_val(ct::KF);
+    constexpr uint32_t push_pages = get_compile_time_arg_val(ct::PUSH_PAGES);
+    constexpr bool split_push = get_compile_time_arg_val(ct::SPLIT_PUSH) != 0;
+    constexpr uint32_t ORDER = get_compile_time_arg_val(ct::ORDER);
+    constexpr uint32_t NQ = get_compile_time_arg_val(ct::NQ);
+    constexpr uint32_t WS = get_compile_time_arg_val(ct::WS);       // output pushes per face column, face pitch only
+    constexpr bool wide = get_compile_time_arg_val(ct::WIDE) != 0;  // 4-byte dtypes: unpack to the 32-bit DEST
     constexpr uint32_t nk = row_shuffle::NK;
     constexpr bool face_major = ORDER == 1 || NQ == 1;  // cb_in laid [q][k]
     constexpr bool face_pitch = split_push || NQ == 1;  // cb_out laid [q][j] (one face pitch)

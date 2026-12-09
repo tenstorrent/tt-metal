@@ -45,16 +45,18 @@
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"  // MaybeDeviceZoneScope: permanent stage zones
 #include "work_split_common.hpp"
+#include "aten_strided_copy_args.hpp"
 
 void kernel_main() {
-    constexpr uint32_t cb_src_tiles = get_compile_time_arg_val(0);   // reader -> compute: pre-transpose tiles
-    constexpr uint32_t cb_tile_block = get_compile_time_arg_val(1);  // compute -> writer: finished output tiles
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(2);    // slots per CB handshake (host-derived)
-    constexpr uint32_t push_tiles = get_compile_time_arg_val(3);     // slots per sub-block (= block_tiles: off)
+    namespace ct = aten_strided_copy::transpose_compute_ct;
+    constexpr uint32_t cb_src_tiles = get_compile_time_arg_val(ct::CB_IN);       // reader -> compute: pre-transpose
+    constexpr uint32_t cb_tile_block = get_compile_time_arg_val(ct::CB_OUT);     // compute -> writer: output tiles
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);  // slots per CB handshake
+    constexpr uint32_t push_tiles = get_compile_time_arg_val(ct::PUSH_TILES);    // slots per sub-block
     // the transposed-window path (Perf 2) with its writer split: the writer assembles half of each pre-transpose tile
-    // and pushes one page of cb_sync after its read barrier; 0xFF = no such writer half
-    constexpr uint32_t cb_sync = get_compile_time_arg_val(4);
-    constexpr bool sync = cb_sync != 0xFF;
+    // and pushes one page of cb_sync after its read barrier; cb::NO_CB = no such writer half
+    constexpr uint32_t cb_sync = get_compile_time_arg_val(ct::CB_SYNC);
+    constexpr bool sync = cb_sync != aten_strided_copy::cb::NO_CB;
     static_assert(push_tiles >= 1 && block_tiles % push_tiles == 0);
     static_assert(!sync || push_tiles == block_tiles, "the writer half is signalled once per block");
     constexpr uint32_t dest_tiles = compute_kernel_lib::DEST_AUTO_LIMIT;

@@ -39,31 +39,33 @@
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"  // MaybeDeviceZoneScope: permanent stage zones
 #include "partial_tile_common.hpp"
 #include "work_split_common.hpp"
+#include "aten_strided_copy_args.hpp"
 
 void kernel_main() {
-    constexpr uint32_t cb_tile_block = get_compile_time_arg_val(0);
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(2);
-    constexpr bool repeat_walk = get_compile_time_arg_val(3) != 0;
-    constexpr uint32_t MAX_WALK_RANK = get_compile_time_arg_val(4);  // walk-descriptor slots (fixed runtime-arg count)
-    constexpr bool zero_fill_in_writer = get_compile_time_arg_val(5) != 0;  // this RISC fills the class zero runs
-    constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(6);         // partial-class table layout
-    constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(7);
-    constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(8);
-    constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(9);
-    constexpr bool start_from_core_index = get_compile_time_arg_val(10) != 0;  // no per-core runtime args
-    constexpr uint32_t stagger_width = get_compile_time_arg_val(11);  // BANK_STAGGER: core-set row width (0 = off)
+    namespace ct = aten_strided_copy::tile_writer_ct;
+    constexpr uint32_t cb_tile_block = get_compile_time_arg_val(ct::CB_IN);
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+    constexpr bool repeat_walk = get_compile_time_arg_val(ct::REPEAT_WALK) != 0;
+    constexpr uint32_t MAX_WALK_RANK = get_compile_time_arg_val(ct::MAX_WALK_RANK);  // walk-descriptor slots
+    constexpr bool zero_fill_in_writer = get_compile_time_arg_val(ct::ZERO_FILL_IN_WRITER) != 0;
+    constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(ct::MAX_DATA_RUNS);  // partial-class table layout
+    constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(ct::MAX_ZERO_RUNS);
+    constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(ct::ROW_PARTIAL);
+    constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(ct::COL_PARTIAL);
+    constexpr bool start_from_core_index = get_compile_time_arg_val(ct::START_FROM_INDEX) != 0;  // no per-core args
+    constexpr uint32_t stagger_width = get_compile_time_arg_val(ct::STAGGER_WIDTH);  // BANK_STAGGER (0 = off)
     // STREAMING push (host knob STREAM_PUSH_TILES): the producer pushes a block in sub-blocks of push_tiles slots; this
     // RISC waits for them cumulatively (cb_wait_front(t + push_tiles) before slot t of a new sub-block) and still pops
     // the whole block after one flush. = block_tiles: one wait per block.
-    constexpr uint32_t push_tiles = get_compile_time_arg_val(12);
+    constexpr uint32_t push_tiles = get_compile_time_arg_val(ct::PUSH_TILES);
     constexpr bool stream = push_tiles < block_tiles;
     static_assert(push_tiles >= 1 && block_tiles % push_tiles == 0);
     static_assert(!stream || stagger_width == 0, "streaming waits use the in-order write loop");
-    constexpr auto out_args = TensorAccessorArgs<13>();
+    constexpr auto out_args = TensorAccessorArgs<ct::COUNT>();
     using ClassRuns = partial_tile::ClassRuns<MAX_DATA_RUNS, MAX_ZERO_RUNS>;
 
-    const uint32_t dst_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t dst_addr = get_common_arg_val<uint32_t>(aten_strided_copy::tile_writer_common::DST_ADDR);
     const auto out_accessor = TensorAccessor(out_args, dst_addr, tile_bytes);
 
     // ---- common runtime args. REPEAT_WALK: [num repeat dims, the dst-page walk (repeat dims first)]. Then

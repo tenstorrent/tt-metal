@@ -5,8 +5,9 @@
 
     out[i_0, ..., i_{n-1}] = flat(src)[storage_offset + sum_k i_k * stride[k]]
 
-bit for bit, with zeros in the output's tile padding, as exactly one native device program per call
-(ttnn.generic_op over the descriptor built in aten_strided_copy_program_descriptor.py).
+bit for bit, with zeros in the output's tile padding, as exactly one native device program per call. The operation
+is the native C++ ttnn.aten_strided_copy (ttnn/cpp/ttnn/operations/aten_strided_copy), which checks this support
+contract and refuses inputs outside it with the same exceptions; this file keeps the contract tables and validate().
 
 Registry model (eval/op_template.py): INPUT_TAGGERS, SUPPORTED, EXCLUSIONS, validate(). INVALID lives in
 eval/golden_tests/aten_strided_copy/feature_spec.py, not here.
@@ -41,21 +42,10 @@ unpack-to-DEST path (no float conversion, no 19-bit source registers).
 from __future__ import annotations
 
 import math
-from typing import Sequence
 
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
-
-from .aten_strided_copy_program_descriptor import (
-    create_program_descriptor,
-    create_row_light_descriptor,
-    create_row_shuffle_descriptor,
-    create_transpose_window_descriptor,
-    row_light_applies,
-    row_shuffle_plan,
-    transpose_window_applies,
-)
 
 MAX_RANK = 8  # len(size) bound from the contract (validate step 2)
 
@@ -278,66 +268,6 @@ def pre_transpose_view(src_shape, size, stride, storage_offset, axes):
 # ---------------------------------------------------------------------------
 
 
-def aten_strided_copy(
-    src: ttnn.Tensor,
-    size: Sequence[int],
-    stride: Sequence[int],
-    storage_offset: int = 0,
-    *,
-    memory_config: ttnn.MemoryConfig = None,
-) -> ttnn.Tensor:
-    """torch.as_strided(flat(src), size, stride, storage_offset).contiguous(), on device, bit for bit."""
-    axes = validate(src, size, stride, storage_offset, memory_config=memory_config)
-
-    size = [int(z) for z in size]
-    stride = [int(t) for t in stride]
-    storage_offset = int(storage_offset)
-
-    regime = select_regime(axes, size, stride)
-    if regime not in _BUILT_REGIMES:  # unreachable: validate refuses every cell outside the built regimes
-        raise UnsupportedAxisValue(f"aten_strided_copy: regime {regime!r} is not built yet")
-
-    output_memory_config = memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
-    device = src.device()
-    # allocate_tensor_on_device takes positional args only
-    output = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(size),
-        src.dtype,
-        ttnn.TILE_LAYOUT,
-        device,
-        output_memory_config,
-    )
-
-    if axes["view_kind"] == "transpose":
-        # tile_transpose, or element_gather_tile for a w_non_aligned transpose: the pre-transpose view's regime, plus the
-        # compute stage that transposes each tile into the output
-        pre_size, pre_stride, inner = pre_transpose_view(src.shape, size, stride, storage_offset, axes)
-        if inner == "row_gather" and transpose_window_applies(src.shape, pre_size, pre_stride, storage_offset):
-            # a K^T window starting mid-tile (consecutive source rows): the transposed-window path (Perf 2)
-            program_descriptor = create_transpose_window_descriptor(src, output, pre_size, pre_stride, storage_offset)
-        else:
-            program_descriptor = create_program_descriptor(
-                src, output, pre_size, pre_stride, storage_offset, inner, transpose=True
-            )
-    else:
-        # row_gather views that are a head split / merge (any token / head count: the last 16-row block may be partial,
-        # perf_experiments/rs_partial) go through the row_shuffle regime (Perf 1: a compute-engine row shuffle instead of
-        # NoC piece moves), except one-row views (decode), which the light row path serves faster (measured: qwen3 decode
-        # bf16 1610 vs 2565 ns); the views its unit mapping cannot express (windows, offsets, partial columns) keep
-        # row_gather
-        shuffle = (
-            row_shuffle_plan(list(src.shape), size, stride, storage_offset)
-            if regime == "row_gather" and not row_light_applies(size)
-            else None
-        )
-        if shuffle is not None:
-            program_descriptor = create_row_shuffle_descriptor(src, output, shuffle)
-        elif regime in ("row_gather", "tile_copy", "tile_copy_repeat") and row_light_applies(size):
-            # one valid row per output tile (decode head splits — row_gather or tile-aligned —, last-token slices,
-            # single-row selects): the light row path (Perf 2), one kernel, each row read straight from DRAM into a
-            # shifted slot
-            program_descriptor = create_row_light_descriptor(src, output, size, stride, storage_offset)
-        else:
-            program_descriptor = create_program_descriptor(src, output, size, stride, storage_offset, regime)
-    # the output tensor must be last
-    return ttnn.generic_op([src, output], program_descriptor)
+# aten_strided_copy(src, size, stride, storage_offset=0, *, memory_config=None, output_tensor=None): the registered
+# C++ operation (torch.as_strided(flat(src), size, stride, storage_offset).contiguous(), on device, bit for bit)
+aten_strided_copy = ttnn.aten_strided_copy

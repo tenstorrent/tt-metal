@@ -62,6 +62,7 @@ add_subdirectory(aten_reduce)
 add_subdirectory(aten_scatter)
 add_subdirectory(aten_strided_copy)
 add_subdirectory(aten_sort)
+add_subdirectory(aten_strided_copy)
 
 # Umbrella target for everything migrated into this file: ttnncpp links this
 # one target instead of enumerating these op libraries itself. Add/remove
@@ -114,6 +115,7 @@ target_link_libraries(
         TTNN::Ops::AtenScatter
         TTNN::Ops::AtenStridedCopy
         TTNN::Ops::AtenSort
+        TTNN::Ops::AtenStridedCopy
 )
 
 # target_link_libraries() alone is not enough: per the CMake docs, an OBJECT
@@ -172,4 +174,5 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::AtenScatter>
         $<TARGET_OBJECTS:TTNN::Ops::AtenStridedCopy>
         $<TARGET_OBJECTS:TTNN::Ops::AtenSort>
+        $<TARGET_OBJECTS:TTNN::Ops::AtenStridedCopy>
 )

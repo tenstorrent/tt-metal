@@ -44,22 +44,24 @@
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"  // MaybeDeviceZoneScope: permanent stage zones
 #include "partial_tile_common.hpp"
 #include "work_split_common.hpp"
+#include "aten_strided_copy_args.hpp"
 
 namespace {
-// ---- compile-time: kernel-shape constants (host: aten_strided_copy_program_descriptor.py is the single source) ----
-constexpr uint32_t cb_tile_block = get_compile_time_arg_val(0);
-constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-constexpr uint32_t tile_bytes = get_compile_time_arg_val(2);
-constexpr uint32_t MAX_WALK_RANK = get_compile_time_arg_val(3);  // walk-descriptor slots (fixed runtime-arg count)
-constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(4);  // data runs per partial-class table
-constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(5);  // zero runs per partial-class table
-constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(6);    // class bit: on the last tile row, rows < 32
-constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(7);    // class bit: on the last tile column, cols < 32
-constexpr bool zero_fill_in_writer = get_compile_time_arg_val(8) != 0;    // the writer fills the class zero runs
-constexpr bool start_from_core_index = get_compile_time_arg_val(9) != 0;  // no per-core runtime args
-constexpr uint32_t stagger_width = get_compile_time_arg_val(10);          // BANK_STAGGER: core-set row width (0 = off)
-constexpr uint32_t push_tiles = get_compile_time_arg_val(11);  // STREAM_PUSH_TILES: tiles per push (= block_tiles: off)
-constexpr uint32_t SRC_ACCESSOR_CT_ARG = 12;
+namespace ct = aten_strided_copy::tile_reader_ct;
+// ---- compile-time: kernel-shape constants (host: the program factory, slots in aten_strided_copy_args.hpp) ----
+constexpr uint32_t cb_tile_block = get_compile_time_arg_val(ct::CB_OUT);
+constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+constexpr uint32_t MAX_WALK_RANK = get_compile_time_arg_val(ct::MAX_WALK_RANK);  // walk-descriptor slots
+constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(ct::MAX_DATA_RUNS);  // data runs per partial-class table
+constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(ct::MAX_ZERO_RUNS);  // zero runs per partial-class table
+constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(ct::ROW_PARTIAL);      // class bit: on the last tile row
+constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(ct::COL_PARTIAL);      // class bit: on the last tile column
+constexpr bool zero_fill_in_writer = get_compile_time_arg_val(ct::ZERO_FILL_IN_WRITER) != 0;
+constexpr bool start_from_core_index = get_compile_time_arg_val(ct::START_FROM_INDEX) != 0;  // no per-core args
+constexpr uint32_t stagger_width = get_compile_time_arg_val(ct::STAGGER_WIDTH);  // BANK_STAGGER row width (0 = off)
+constexpr uint32_t push_tiles = get_compile_time_arg_val(ct::PUSH_TILES);        // tiles per push (= block_tiles: off)
+constexpr uint32_t SRC_ACCESSOR_CT_ARG = ct::COUNT;
 
 // Streaming push (host knob STREAM_PUSH_TILES): the block's reads are still issued back to back, but sub-block s (its
 // push_tiles slots) is tagged with transaction id 1 + s mod MAX_TRIDS and pushed as soon as its own reads land, so the
