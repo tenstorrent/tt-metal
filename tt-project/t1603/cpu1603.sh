@@ -17,6 +17,8 @@
 set -u
 [ $# -ge 3 ] || { echo "usage: cpu1603.sh <ON label> <OFF label> <tok>..."; exit 2; }
 P=/home/smarton/fasth3/tt-metal/tt-project; D=$P/t1603
+# one mp4-basis call at a time (they share out-mp4 and its look folder on the host)
+[ "${CPU1603_SRC:-yuv}" = mp4 ] && { exec 9> $D/tmp/cpu1603-mp4.flock; flock 9; }
 H=${CPU1603_HOST:-yyz2-c31u02}; RD=/mnt/raid/smarton/fasth3-t1603; RES=${CPU1603_RES:-res}
 MODE=${CPU1603_SRC:-yuv}; OUTD=out; [ $MODE = mp4 ] && OUTD=out-mp4
 SSH=$P/harness/bin/ssh; SRC=/home/smarton/fasth3/data/t1526/out

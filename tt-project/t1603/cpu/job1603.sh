@@ -26,6 +26,9 @@ dec() {  # dec <label> <tok>: the frames of a clip from its own mp4, when the fr
   mv $f.tmp $f; echo "decoded $1 $2 from its mp4: $w x $h, $n frames ($(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,pix_fmt,color_range,r_frame_rate -of csv=p=0 $m))"
 }
 for L in $ON $OFF; do for tok in "$@"; do dec $L $tok || rc=1; done; done
+# The clips here are whole (staged before this job starts, each decode size-checked). look1603.sh skips a label with a
+# file under 60 s old (its guard against a render job that still writes), so the fresh copies get an older time.
+for L in $ON $OFF; do find $RD/$OUTD/$L $RD/$OUTD/$L/frames -maxdepth 1 -type f -mmin -3 -exec touch -d '10 minutes ago' {} +; done
 bash look1603.sh $ON $OFF "$@"; r=$?; echo "look rc $r"; [ $r = 0 ] || rc=1
 for tok in "$@"; do
   bash pair1603.sh $ON $OFF $tok $O; r=$?; echo "pair $tok rc $r"; [ $r = 0 ] || rc=1

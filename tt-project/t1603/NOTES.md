@@ -113,3 +113,12 @@ ltx-rt 632e733c6260. Seed 44 is task 1584's (blx04). Verdict per shape by the fi
 - Next run (wake): read `t1603-mp4/rows-15.txt`, `rows-14.txt`, `means.txt`; eye sheets (`t1603-mp4/look/eye-1603`)
   through a subagent for line 9; seed 44 mp4-basis rows beside task 1584's rows; TABLE.txt section; `ttp note "ROWS
   ..."` per shape; note to sulphur; `ttp obligation receipt o569`; remove the staged frames on yyz2-c31u02.
+
+## State 02:22 EST (the section above was written at 02:19, not 02:21)
+- m44's first remote job (seed 44, 15 s pair, mp4 basis) decoded all four clips with the right sizes, but
+  `look1603.sh` skipped both tokens: its guard refuses a label with a file under 60 s old, and the decoded frames were
+  2 s old. Fixed in `cpu/job1603.sh` (files under 3 min old in the two label folders get a time 10 min back before the
+  look step; the clips there are whole). The pair step ran (numbers in 13 s).
+- `cpu1603.sh` in mp4 mode now takes `tmp/cpu1603-mp4.flock`, so m44, m44b and after1603 never run two jobs at once.
+- `tmp/m44b.sh` launched detached (`cpu1603-m44b`): waits for m44's rc, runs the 15 s pair of seed 44 again, writes
+  `t1603-mp4/means-s44.txt`. m44's own second call (14 s pair) stages the fixed job script.
