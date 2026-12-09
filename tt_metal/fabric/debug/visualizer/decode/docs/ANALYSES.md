@@ -116,7 +116,7 @@ manifest alone, so every router has it.
 Whether each ring buffer slot was ever written, and where its packet's route goes. A slot is written when some byte of
 its header isn't zero, since routers zero every header at startup (`is_slot_written`). A written slot's path is the
 hops its route takes from the receiver that reads it next, walked through the rank's `MeshGeometry`
-(`make_header_path_json`, in [PACKET_PATH.md](PACKET_PATH.md)). Each ring buffer node's `analysis` is
+(`trace_header_path`, in [PACKET_PATH.md](PACKET_PATH.md)). Each ring buffer node's `analysis` is
 `{ slots: [{ written, path }] }`, beside its `decoded` headers, which show every slot as read. A ring buffer capture
 didn't read in full has no `analysis`.
 

@@ -145,7 +145,7 @@ void place_router(
             node);
     }
     for (const RingBufferHeaderSlots& ring_buffer : router.header_slots) {
-        place_region_analysis(router, ring_buffer.path, make_header_slots_json(ring_buffer), node);
+        place_region_analysis(router, ring_buffer.path, visualizer::write_json(ring_buffer.analysis), node);
     }
     // Every router core has its own copy of the arch areas: its l1_areas node has the arch block's keys for each,
     // and its own decoded.
@@ -196,7 +196,7 @@ json make_analysis_json(const DecodedRank& rank) {
     vocabulary["direction_table_entry"] = make_direction_table_entry_vocabulary_json();
     vocabulary["axis_code_2d"] = make_2d_axis_code_vocabulary_json();
     vocabulary["hop_action_1d"] = make_1d_hop_action_vocabulary_json();
-    vocabulary["action_2d"] = make_2d_action_vocabulary_json();
+    vocabulary["action_2d"] = make_vocabulary_list_json<Routing2DCodec::ActionBit>();
     vocabulary["path_end"] = make_vocabulary_list_json<PathEnd>();
     vocabulary["credit_mode"] = make_vocabulary_list_json<CreditMode>();
     json findings = json::array();
