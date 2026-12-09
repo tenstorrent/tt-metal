@@ -65,25 +65,57 @@ __attribute__((noinline)) void visit_forwarding_channel_out_of_line(
         if (txq_busy(read_txq_status(sender_txq_id))) {
             send_yielded = true;
         } else {
-            internal_::eth_send_packet_bytes_unsafe(sender_txq_id, slot_addr, remote.next_slot_addr(), size);
-            remote.take_slot();
-            progress.next_slot_addr =
-                slot_addr == c.last_slot_addr ? c.first_slot_addr : slot_addr + channel_buffer_size;
-            increment_local_update_ptr_val(c.free_slots_stream, 1);
-            while (internal_::eth_txq_is_busy(sender_txq_id)) {
+            // an inter-domain router's packet too large for a peer slot goes as pieces (split_send::send), each with
+            // its packets-received update; none when the peer lacks the slots for them
+            bool sent = true;
+            bool split = false;
+            if constexpr (is_inter_domain_router) {
+                const uint32_t payload = size - sizeof(PACKET_HEADER_TYPE);
+                if (payload > split_send::peer_payload) {
+                    sent = split_send::send(slot_addr, payload, 1, remote);
+                    split = true;
+                }
             }
-            remote_update_ptr_val<PACKETS_RECEIVED_STREAM, sender_txq_id>(1);
-            progress.sent++;
-            if constexpr (telemetry::counts_sent) {
-                telemetry::note_sent(size);
+            if (!split) {
+                internal_::eth_send_packet_bytes_unsafe(sender_txq_id, slot_addr, remote.next_slot_addr(), size);
+                remote.take_slot();
+            }
+            if (sent) {
+                progress.next_slot_addr =
+                    slot_addr == c.last_slot_addr ? c.first_slot_addr : slot_addr + channel_buffer_size;
+                increment_local_update_ptr_val(c.free_slots_stream, 1);
+                while (internal_::eth_txq_is_busy(sender_txq_id)) {
+                }
+                if (!split) {
+                    remote_update_ptr_val<PACKETS_RECEIVED_STREAM, sender_txq_id>(1);
+                }
+                progress.sent++;
+                if constexpr (telemetry::counts_sent) {
+                    telemetry::note_sent(size);
+                }
             }
         }
     }
     if (progress.sent != progress.completed) {
-        const uint32_t completions =
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(c.completion_counter_addr) - progress.completed;
+        const uint32_t reported = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(c.completion_counter_addr);
+        uint32_t completions = 0;
+        if constexpr (is_inter_domain_router) {
+            completions = split_send::take_completions(
+                reported,
+                progress.pieces_completed,
+                progress.sent,
+                progress.completed,
+                progress.next_slot_addr,
+                c.first_slot_addr,
+                c.last_slot_addr,
+                remote);
+        } else {
+            completions = reported - progress.completed;
+        }
         if (completions != 0) {
-            remote.add_free_slots(completions);
+            if constexpr (!is_inter_domain_router) {
+                remote.add_free_slots(completions);
+            }
             progress.completed += completions;
             noc_inline_dw_write<InlineWriteDst::REG, true>(
                 upstream_free_slots_addr,
