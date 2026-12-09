@@ -57,6 +57,9 @@ class FakeClient:
         self.registrable = 1 << 40  # bytes register_buffer accepts in all, like RDMA within `ulimit -l`
         self.setup_rc = setup_rc
         self.unregister_rc = 0
+        self.down_hosts = set()  # segments whose transfers fail
+        self.failing_keys = set()  # keys whose transfers fail
+        self.transferred = []  # the keys of each transfer
         self.closed = False
 
     def setup(self, segment, metadata, segment_bytes, local_buffer_bytes, protocol, device, master):
@@ -103,10 +106,14 @@ class FakeClient:
     def get_into_ranges_from_snapshot(self, snapshot, ptrs, keys, dst_offsets, src_offsets, sizes):
         ((ptr,), (keys,), (dsts,), (srcs,), (lens,)) = (ptrs, keys, dst_offsets, src_offsets, sizes)
         assert set(keys) <= snapshot and ptr in self.registered
+        self.transferred.append(keys)
         out = []
         for key, d_list, s_list, n_list in zip(keys, dsts, srcs, lens):
             if key not in self.objects:
                 out.append([OBJECT_NOT_FOUND] * len(n_list))
+                continue
+            if self.objects[key][0] in self.down_hosts or key in self.failing_keys:
+                out.append([mooncake_store.TRANSFER_FAIL] * len(n_list))
                 continue
             src = self.objects[key][1]
             for d, s, n in zip(d_list, s_list, n_list):
@@ -125,6 +132,14 @@ CONFIG = MediaEmbeddingStoreConfig(master="10.0.0.9:50051", segment=ME, segment_
 
 def _key(i: int) -> bytes:
     return hashlib.sha256(f"media-{i}".encode()).digest()
+
+
+@pytest.fixture(autouse=True)
+def tcp_timeouts_restored(monkeypatch):
+    """open() leaves the TCP transfer timeouts set for the process; restore them after each test."""
+    for name in mooncake_store.TRANSFER_TIMEOUT_S:
+        monkeypatch.setenv(name, "")  # so monkeypatch restores the variable as it was, not as open() left it
+        monkeypatch.delenv(name)
 
 
 @pytest.fixture
@@ -352,14 +367,16 @@ def test_timed_out_check_fails_the_batch_only_when_the_lookup_found_nothing(setu
     assert client.lookups == 3
 
 
-def test_open_bounds_calls_to_the_master_unless_the_deployment_does(monkeypatch):
+def test_open_bounds_waits_unless_the_deployment_does(monkeypatch):
     client = FakeClient()
     monkeypatch.setattr(mooncake_store, "MooncakeDistributedStore", lambda: client)
     monkeypatch.delenv("MC_RPC_TIMEOUT_MS", raising=False)
     monkeypatch.setenv("MC_RPC_CONNECT_TIMEOUT_MS", "500")
+    monkeypatch.setenv("MC_TCP_PROGRESS_TIMEOUT_SEC", "60")
     MooncakeEmbeddingReader.open(CONFIG).close()
     assert client.env == {"MC_RPC_TIMEOUT_MS": "2000", "MC_RPC_CONNECT_TIMEOUT_MS": "500"}
     assert "MC_RPC_TIMEOUT_MS" not in os.environ and os.environ["MC_RPC_CONNECT_TIMEOUT_MS"] == "500"
+    assert (os.environ["MC_TCP_STATUS_TIMEOUT_SEC"], os.environ["MC_TCP_PROGRESS_TIMEOUT_SEC"]) == ("5", "60")
 
 
 def test_closed_reader_is_unavailable(setup, expect_error):
@@ -393,6 +410,59 @@ def test_failed_remote_read_is_unavailable(setup):
     got = reader.fetch_batch([FetchRequest(_key(1), 0, 8), FetchRequest(_key(2), 0, 8)])
     assert bytes(got[0]) == local[:8].tobytes()
     assert type(got[1]) is StoreUnavailable and "read -800 of" in str(got[1])
+
+
+def test_host_that_failed_a_read_is_not_read_from_for_a_while(setup, monkeypatch, expect_error):
+    """A host the master still lists but this reader can't reach costs a fetch the transfer timeouts once, not once per
+    key. For HOST_RETRY_S after that, its values fail without a transfer, and other hosts are read as usual."""
+    client, reader, _, remote = setup
+    third = np.ones(1000, dtype=np.uint8)
+    client.put(_key(3), "10.0.0.3:17800", third)
+    client.put(_key(4), OTHER, third)
+    client.put(_key(5), "10.0.0.3:17800", third)
+    client.down_hosts.add(OTHER)
+    requests = [FetchRequest(_key(i)) for i in (2, 3, 4, 5)]
+    first, second = reader.fetch_batch(requests), reader.fetch_batch(requests)
+    assert "read -800 of" in str(first[0]) and f"transfer from {OTHER} failed" in str(first[2])
+    skipped = f"transfer from {OTHER} failed less than {mooncake_store.HOST_RETRY_S} s"
+    assert all(skipped in str(second[i]) for i in (0, 2))
+    assert all(bytes(got[i]) == third.tobytes() for got in (first, second) for i in (1, 3))
+    hexes = [_key(i).hex() for i in (2, 3, 4, 5)]
+    assert client.transferred == [hexes[:2], [hexes[3]], [hexes[1]], [hexes[3]]]
+    client.down_hosts.clear()
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now + mooncake_store.HOST_RETRY_S - 1)
+    with expect_error(StoreUnavailable, "failed less than"):
+        reader.fetch(_key(2))
+    monkeypatch.setattr(time, "monotonic", lambda: now + mooncake_store.HOST_RETRY_S)
+    assert bytes(reader.fetch(_key(2))) == remote.tobytes()
+
+
+def test_empty_range_from_a_host_not_read_from_is_still_empty(setup):
+    """An empty range needs no transfer, so it comes back empty even from a host not read from."""
+    client, reader, _, _ = setup
+    client.down_hosts.add(OTHER)
+    reader.fetch_batch([FetchRequest(_key(2))])
+    assert bytes(reader.fetch_batch([FetchRequest(_key(2), 0, 0)])[0]) == b""
+
+
+def test_value_missing_during_a_transfer_does_not_stop_reads_from_its_host(setup, monkeypatch):
+    """Only a failed transfer (TRANSFER_FAIL) stops reads from a host."""
+    client, reader, _, remote = setup
+    with monkeypatch.context() as m:
+        m.setattr(client, "get_into_ranges_from_snapshot", lambda *args: [[[OBJECT_NOT_FOUND]]])
+        assert type(reader.fetch_batch([FetchRequest(_key(2))])[0]) is Missing
+    assert bytes(reader.fetch(_key(2))) == remote.tobytes()
+
+
+def test_host_failing_after_its_first_key_is_not_read_from_either(setup):
+    client, reader, _, _ = setup
+    client.put(_key(3), OTHER, np.ones(1000, dtype=np.uint8))
+    client.failing_keys.add(_key(3).hex())
+    requests = [FetchRequest(_key(2)), FetchRequest(_key(3))]
+    reader.fetch_batch(requests)
+    assert all("failed less than" in str(got) for got in reader.fetch_batch(requests))
+    assert client.transferred == [[_key(2).hex()], [_key(3).hex()]]
 
 
 def test_master_gone_during_a_remote_read_fails_the_batch(setup, expect_error):
