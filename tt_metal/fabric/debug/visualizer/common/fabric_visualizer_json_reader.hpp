@@ -87,6 +87,10 @@ public:
         return out;
     }
 
+    // A reader of this object's member `key`, to fail naming the member after the object's been read, as a
+    // Serializer's from_wire does for a key it doesn't take. Fails when the value isn't an object with that key.
+    JsonValueReader find_member(std::string_view key) const;
+
     // Fails, naming this value: "<document_name>: <pointer> <problem>". For a value of the right JSON type that the
     // reader still can't take, such as the path of a router the document doesn't have.
     template <typename... Args>

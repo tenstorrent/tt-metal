@@ -4,7 +4,8 @@
 
 // What describe (fabric_visualizer_describe.hpp) says the serializer writes, on test-only types: each rule's
 // description as a JSON Schema, that what write_json writes matches it, what the checker reports when JSON doesn't, and
-// the TypeScript printer. A Serializer without a describe() fails the build, so it has no test here.
+// the TypeScript printer. A Serializer that writes its type itself and has no describe() fails the build, so it has no
+// test here.
 
 #include <gtest/gtest.h>
 
@@ -35,6 +36,11 @@ struct Tag {
 // A type whose serializer writes a string but describes an integer, so its JSON doesn't match its description.
 struct Mislabeled {
     uint32_t id = 0;
+};
+
+// A type written as its wire type, a string, and so described as one.
+struct Version {
+    uint32_t major = 0;
 };
 
 struct Empty {};
@@ -103,6 +109,16 @@ struct ListEntry {
     uint32_t value = 0;
 };
 
+struct Keyed {
+    Version version;
+    // Under any names.
+    NamedMembers<Point> points;
+    // Under each of Shade's names.
+    NamedMembers<uint32_t, Shade> by_shade;
+    // Each element without the key the names stand for.
+    NamedMembers<ListEntry> entries;
+};
+
 namespace first {
 struct Twin {
     uint32_t x = 0;
@@ -135,6 +151,12 @@ template <>
 struct Serializer<describe_test::Mislabeled> {
     static SerializedJson to_json(const describe_test::Mislabeled& value) { return "m" + std::to_string(value.id); }
     static TypeDescription describe(TypeDefinitions& /*definitions*/) { return TypeDescription::make_integer(); }
+};
+
+template <>
+struct Serializer<describe_test::Version> {
+    using Wire = std::string;
+    static Wire to_wire(const describe_test::Version& version) { return std::to_string(version.major); }
 };
 
 template <>
@@ -199,6 +221,25 @@ TEST(Describe, VariantsByTheirAlternativesRules) {
                  "properties": {"kind": {"enum": ["point"]}, "x": {"type": "integer"}, "y": {"type": "integer"}},
                  "required": ["kind", "x", "y"], "additionalProperties": false}]}},
             "required": ["named_or_shaped", "written_or_shaped"], "additionalProperties": false})");
+}
+
+// A wire type is described as its wire type, NamedMembers as an object under any names, or under each of its key enum's
+// names, and an element with a member the names stand for as a definition without that member.
+TEST(Describe, WireTypesAndNamedMembers) {
+    expect_json(
+        make_json_schema(describe_type<Keyed>()).at("$defs"),
+        R"({"Keyed": {"type": "object", "properties": {
+                "version": {"type": "string"},
+                "points": {"type": "object", "additionalProperties": {"$ref": "#/$defs/Point"}},
+                "by_shade": {"type": "object",
+                    "properties": {"light": {"type": "integer"}, "dark_grey": {"type": "integer"}},
+                    "required": ["light", "dark_grey"], "additionalProperties": false},
+                "entries": {"type": "object", "additionalProperties": {"$ref": "#/$defs/ListEntry"}}},
+                "required": ["version", "points", "by_shade", "entries"], "additionalProperties": false},
+            "Point": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+                "required": ["x", "y"], "additionalProperties": false},
+            "ListEntry": {"type": "object", "properties": {"value": {"type": "integer"}},
+                "required": ["value"], "additionalProperties": false}})");
 }
 
 TEST(Describe, StructsAreDefinitionsInTheOrderTheWalkReachesThem) {
@@ -266,6 +307,11 @@ TEST(Describe, WhatWriteJsonWritesMatchesItsDescription) {
     expect_written_as_described(TreeNode{.id = 1, .children = {TreeNode{.id = 2, .children = {TreeNode{.id = 3}}}}});
     expect_written_as_described(Holder<Point>{.held = {.x = 1}});
     expect_written_as_described(Outer{.zeta = 1, .inner = {.flag = true}, .alpha = "a"});
+    expect_written_as_described(Keyed{
+        .version = {.major = 2},
+        .points = {.members = {{"a", Point{.x = 1}}, {"b", Point{}}}},
+        .by_shade = {.members = {{"light", 1}, {"dark_grey", 2}}},
+        .entries = {.members = {{"first", ListEntry{.value = 3}}}}});
 }
 
 TEST(Describe, MismatchesNameWhereTheyAre) {
@@ -288,6 +334,11 @@ TEST(Describe, MismatchesNameWhereTheyAre) {
         (std::vector<std::string>{
             R"(/named_or_shaped is "square", not one of 3 alternatives)",
             R"(/written_or_shaped is {"kind":"circle"}, not one of 2 alternatives)"}));
+    EXPECT_EQ(
+        find_mismatches_with<Keyed>(
+            R"({"version": "1", "points": {"a": {"x": 1}}, "by_shade": {"light": 1}, "entries": []})"),
+        (std::vector<std::string>{
+            "/points/a/y is missing", "/by_shade/dark_grey is missing", "/entries is [], not an object"}));
 }
 
 // The check is what keeps a Serializer's describe() honest: one that says something its to_json doesn't write fails.
@@ -323,6 +374,9 @@ TEST(Describe, TypeScriptDeclarations) {
         "}\n"
         "\n"
         "export type Root = Choices;\n");
+    EXPECT_EQ(
+        make_typescript_declarations(describe_type<NamedMembers<uint32_t>>(), "Root"),
+        "export type Root = Record<string, number>;\n");
 }
 
 }  // namespace

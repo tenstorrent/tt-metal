@@ -36,7 +36,7 @@ std::string describe_manifest_diff(const nlohmann::ordered_json& expected, const
 void expect_valid(const ManifestFacts& facts);
 
 // Writing `facts`, reading them back and writing again gives the same JSON, in each fields layout, and either layout
-// reads into the same facts.
+// reads into the same facts. What's written for the facts matches describe_type<ManifestFacts>().
 void expect_round_trips(const ManifestFacts& facts);
 
 // Every region for_each_router_region and for_each_arch_area give, in `facts`:

@@ -20,6 +20,7 @@
 #include <enchantum/enchantum.hpp>
 #include <nlohmann/json.hpp>
 #include <reflect>
+#include <tt_stl/assert.hpp>
 #include <tt_stl/concepts.hpp>
 #include <tt_stl/reflection.hpp>
 
@@ -39,7 +40,8 @@
 // expressive interpretation of that type.
 //
 // The rules, in order:
-//   1. A type with a Serializer: that serializer.
+//   1. A type with a Serializer: that serializer. Most convert the type to a wire type, which the rules write, read and
+//      describe; a few write it themselves.
 //   2. An integer, bool, std::string or std::string_view: as it is.
 //   3. An enum: lower_enum_name.
 //   4. std::optional<T>: the value, or null.
@@ -54,10 +56,11 @@
 //      channel producer is variant<Worker, TensixMux, SiblingRouter>, not variant<Worker, TensixMux, RouterRef>:
 //      RouterRef as the alternative:       "producer": "M0/C7/E0"     (a name, or a path? the reader can't tell)
 //      SiblingRouter{RouterRef router;}: "producer": {"kind": "sibling_router", "router": "M0/C7/E0"} (sibling_router)
-//   7. Any other struct: an object of its members by name, in declaration order. A member the list the struct is an
+//   7. NamedMembers<T>: an object keyed by name, {"<name>": T, ...}. A wire type, for a type written keyed by name.
+//   8. Any other struct: an object of its members by name, in declaration order. A member the list the struct is an
 //      element of writes (is_written_by_list_v) is left out, and such a struct is written only as that list's element.
 //      The manifest's Key is one: a KeyedList writes it as the element's key.
-//   8. Anything else doesn't compile.
+//   9. Anything else doesn't compile.
 //
 // Each rule is one detail::Rule specialization, which writes, reads and describes, and find_serialize_rule picks a
 // type's rule once for all three. So write_json, read_json and describe can't pick different rules for a type, and a
@@ -68,7 +71,8 @@
 //     failure names the value by its JSON pointer;
 //   - describe<T>(definitions) gives the shape write_json writes for any T, as a TypeDescription
 //     (fabric_visualizer_describe.hpp).
-// A Serializer has a to_json, a from_json when the type is read, and a describe when it's described.
+// A Serializer converts its type to a wire type, or else has a to_json, a from_json when the type is read, and a
+// describe when it's described.
 //
 // docs/SERIALIZE.md and docs/DESCRIBE.md have the rules. The manifest's own serializers are in
 // manifest/fabric_manifest_serialize.hpp.
@@ -77,13 +81,33 @@ namespace tt::tt_fabric::visualizer {
 // The JSON the serializer writes: an object keeps its keys in the order they were written.
 using SerializedJson = nlohmann::ordered_json;
 
-// Writes a T the generic rules don't. A specialization has `static SerializedJson to_json(const T&)`, a
-// `static T from_json(const JsonValueReader&)` when it's read too, and a
-// `static TypeDescription describe(TypeDefinitions&)` saying what to_json writes when it's described, describing any
-// type it writes inside with describe<U>(definitions). The manifest's wrapper types and the types it writes as a path
-// or a hex string have one.
+// Writes a T the generic rules don't. A specialization has one of two forms.
+//
+// A wire type, which the rules write, read and describe in T's place, so nothing is described by hand:
+//   using Wire = ...;
+//   static Wire to_wire(const T&);
+//   static T from_wire(const Wire&, const JsonValueReader& value);  // when it's read
+// from_wire fails through `value`, the Wire's JSON, so a failure names where it is: value.fail(...), or
+// value.find_member(key).fail(...) for one of a NamedMembers' entries.
+//
+// Or its own writing, for a type no wire type fits:
+//   static SerializedJson to_json(const T&);
+//   static T from_json(const JsonValueReader&);                     // when it's read
+//   static TypeDescription describe(TypeDefinitions&);              // when it's described
+// describe says what to_json writes, describing any type it writes inside with describe<U>(definitions).
+//
+// The manifest's wrapper types, and the types it writes as a path or a hex string, have one.
 template <typename T>
 struct Serializer;
+
+// An object keyed by name, {"<name>": T, ...}, in the order of `members`: the wire type of a type written keyed by
+// name, such as the manifest's ByVc (rule 7). Its names are any, or with a KeyEnum, KeyEnum's lower_enum_names, every
+// one, in KeyEnum's order. A T with a member the list writes, such as the manifest's Key, is written without that
+// member: the name stands for it, and the Serializer's to_wire and from_wire move it between the two.
+template <typename T, typename KeyEnum = void>
+struct NamedMembers {
+    std::vector<std::pair<std::string, T>> members;
+};
 
 template <typename T>
 SerializedJson write_json(const T& value);
@@ -94,7 +118,7 @@ T read_json(const JsonValueReader& value);
 template <typename T>
 TypeDescription describe(TypeDefinitions& definitions);
 
-// Takes T's members out of `object`, which may hold other keys. T is a struct, read by rule 7, or a variant of
+// Takes T's members out of `object`, which may hold other keys. T is a struct, read by rule 8, or a variant of
 // structs, read by rule 6d. A member the list the struct is an element of writes, such as a Key, is left as it is: the
 // list reads it.
 template <typename T>
@@ -109,14 +133,31 @@ inline constexpr bool is_written_by_list_v = false;
 
 namespace detail {
 
-// Ensures that a type with a Serializer has a static to_json(const T&) member function that returns a
-// SerializedJson.
+// A Serializer in its wire form: a Wire type and a static to_wire(const T&) returning it.
 template <typename T>
-concept has_serializer = requires(const T& value) {
+concept has_wire = requires(const T& value) {
+    typename Serializer<T>::Wire;
+    { Serializer<T>::to_wire(value) } -> std::same_as<typename Serializer<T>::Wire>;
+};
+
+// A wire form Serializer that's read: a static from_wire(const Wire&, const JsonValueReader&) returning T.
+template <typename T>
+concept has_wire_reader = requires(const typename Serializer<T>::Wire& wire, const JsonValueReader& value) {
+    { Serializer<T>::from_wire(wire, value) } -> std::same_as<T>;
+};
+
+// A Serializer that writes its type itself: a static to_json(const T&) returning a SerializedJson.
+template <typename T>
+concept has_json_writer = requires(const T& value) {
     { Serializer<T>::to_json(value) } -> std::same_as<SerializedJson>;
 };
 
-// Ensures that a Serializer that's read has a static from_json(const JsonValueReader&) returning T.
+// A type with a Serializer, in either form.
+template <typename T>
+concept has_serializer = has_wire<T> || has_json_writer<T>;
+
+// Ensures that a Serializer that writes its type itself, and is read, has a static from_json(const JsonValueReader&)
+// returning T.
 template <typename T>
 concept has_reader = requires(const JsonValueReader& value) {
     { Serializer<T>::from_json(value) } -> std::same_as<T>;
@@ -145,7 +186,7 @@ consteval bool has_member_named(std::string_view name) {
     }(name, std::make_index_sequence<reflect::size<T>()>{});
 }
 
-// Whether rule 7 writes a member of type Member in its struct's object.
+// Whether rule 8 writes a member of type Member in its struct's object.
 template <typename Member>
 struct IsWrittenInItsStruct : std::bool_constant<!is_written_by_list_v<Member>> {};
 
@@ -168,7 +209,7 @@ template <typename T>
 concept is_written_whole =
     detail::has_serializer<T> || detail::is_text<T> || detail::is_integer<T> || std::is_enum_v<T>;
 
-// Rule 7 (any other struct): an object of the struct's members by name, in declaration order, leaving out a member
+// Rule 8 (any other struct): an object of the struct's members by name, in declaration order, leaving out a member
 // the list the struct is an element of writes.
 template <typename T>
 SerializedJson write_struct_members(const T& value) {
@@ -176,7 +217,7 @@ SerializedJson write_struct_members(const T& value) {
         value, [](const auto& member) { return write_json(member); });
 }
 
-// Rule 7's members of T, described: each member by name, in declaration order, leaving out a member the list T is an
+// Rule 8's members of T, described: each member by name, in declaration order, leaving out a member the list T is an
 // element of writes.
 template <typename T>
 std::vector<MemberDescription> describe_struct_members(TypeDefinitions& definitions) {
@@ -192,6 +233,17 @@ std::vector<MemberDescription> describe_struct_members(TypeDefinitions& definiti
         (describe_member(std::integral_constant<std::size_t, Index>{}), ...);
     }(std::make_index_sequence<reflect::size<T>()>{});
     return members;
+}
+
+// Rule 8's object of T's members, described as a definition: described the first time a description reaches it, and
+// referred to by name after. For a Serializer that writes a struct's members itself (write_struct_members).
+template <typename T>
+TypeDescription describe_struct_definition(TypeDefinitions& definitions) {
+    const std::string name = make_definition_name<T>();
+    if (definitions.reserve(name, &detail::type_identity_tag<T>)) {
+        definitions.define(name, TypeDescription::make_object(describe_struct_members<T>(definitions)));
+    }
+    return TypeDescription::make_definition(name);
 }
 
 // Rule 3, described: an enum's names, and the numbers lower_enum_name writes for a value no enumerator names.
@@ -210,17 +262,23 @@ namespace detail {
 
 // Which rule writes, reads and describes a type.
 enum class SerializeRule : uint8_t {
-    SERIALIZER,  // 1
-    TEXT,        // 2
-    INTEGER,     // 2, bool included
-    ENUM,        // 3
-    OPTIONAL,    // 4
-    VECTOR,      // 5
-    STD_ARRAY,   // 5
-    VARIANT,     // 6
-    STRUCT,      // 7
-    NONE,        // 8
+    SERIALIZER,     // 1
+    TEXT,           // 2
+    INTEGER,        // 2, bool included
+    ENUM,           // 3
+    OPTIONAL,       // 4
+    VECTOR,         // 5
+    STD_ARRAY,      // 5
+    VARIANT,        // 6
+    NAMED_MEMBERS,  // 7
+    STRUCT,         // 8
+    NONE,           // 9
 };
+
+template <typename T>
+inline constexpr bool is_named_members_v = false;
+template <typename T, typename KeyEnum>
+inline constexpr bool is_named_members_v<NamedMembers<T, KeyEnum>> = true;
 
 // T's rule: the first that fits it, in the rules' order. The one place a rule is picked.
 template <typename T>
@@ -241,6 +299,8 @@ consteval SerializeRule find_serialize_rule() {
         return SerializeRule::STD_ARRAY;
     } else if constexpr (ttsl::is_specialization_v<T, std::variant>) {
         return SerializeRule::VARIANT;
+    } else if constexpr (is_named_members_v<T>) {
+        return SerializeRule::NAMED_MEMBERS;
     } else if constexpr (ttsl::concepts::Reflectable<T>) {
         return SerializeRule::STRUCT;
     } else {
@@ -255,22 +315,39 @@ consteval SerializeRule find_serialize_rule() {
 template <typename T, SerializeRule = find_serialize_rule<T>()>
 struct Rule;
 
-// Rule 1: the type's Serializer.
+// Rule 1: the type's Serializer: its wire type, by that type's rule, or its own writing.
 template <typename T>
 struct Rule<T, SerializeRule::SERIALIZER> {
-    static SerializedJson write(const T& value) { return Serializer<T>::to_json(value); }
+    static SerializedJson write(const T& value) {
+        if constexpr (has_wire<T>) {
+            return write_json(Serializer<T>::to_wire(value));
+        } else {
+            return Serializer<T>::to_json(value);
+        }
+    }
 
     static T read(const JsonValueReader& value) {
-        static_assert(has_reader<T>, "This type's Serializer has no from_json, so it can't be read back: give it one");
-        return Serializer<T>::from_json(value);
+        if constexpr (has_wire<T>) {
+            static_assert(
+                has_wire_reader<T>, "This type's Serializer has no from_wire, so it can't be read back: give it one");
+            return Serializer<T>::from_wire(read_json<typename Serializer<T>::Wire>(value), value);
+        } else {
+            static_assert(
+                has_reader<T>, "This type's Serializer has no from_json, so it can't be read back: give it one");
+            return Serializer<T>::from_json(value);
+        }
     }
 
     static TypeDescription describe(TypeDefinitions& definitions) {
-        static_assert(
-            has_description<T>,
-            "This type's Serializer has no describe(TypeDefinitions&) (it is in the instantiation context below): "
-            "give it one that says what its to_json writes");
-        return Serializer<T>::describe(definitions);
+        if constexpr (has_wire<T>) {
+            return visualizer::describe<typename Serializer<T>::Wire>(definitions);
+        } else {
+            static_assert(
+                has_description<T>,
+                "This type's Serializer has no describe(TypeDefinitions&) (it is in the instantiation context below): "
+                "give it a wire type, or a describe that says what its to_json writes");
+            return Serializer<T>::describe(definitions);
+        }
     }
 };
 
@@ -592,7 +669,104 @@ struct Rule<std::variant<Alternatives...>, SerializeRule::VARIANT> {
     }
 };
 
-// ============ Rule 7: any other struct ============
+// ============ Rule 7: NamedMembers ============
+
+// A NamedMembers' value: by its rule, or, for a struct with a member the list writes, as rule 8's object of the rest.
+template <typename T>
+struct NamedValue {
+    // Checked only for a struct rule 8 would write: a type with a Serializer may be one reflect can't read.
+    static consteval bool has_member_written_by_list() {
+        if constexpr (find_serialize_rule<T>() == SerializeRule::STRUCT) {
+            return detail::has_member_written_by_list<T>;
+        } else {
+            return false;
+        }
+    }
+
+    static SerializedJson write(const T& value) {
+        if constexpr (has_member_written_by_list()) {
+            return write_struct_members(value);
+        } else {
+            return write_json(value);
+        }
+    }
+
+    static T read(const JsonValueReader& value) {
+        if constexpr (has_member_written_by_list()) {
+            return value.read_object([](JsonObjectReader& object) { return take_struct_members<T>(object); });
+        } else {
+            return read_json<T>(value);
+        }
+    }
+
+    static TypeDescription describe(TypeDefinitions& definitions) {
+        if constexpr (has_member_written_by_list()) {
+            return describe_struct_definition<T>(definitions);
+        } else {
+            return visualizer::describe<T>(definitions);
+        }
+    }
+};
+
+template <typename T, typename KeyEnum>
+struct Rule<NamedMembers<T, KeyEnum>, SerializeRule::NAMED_MEMBERS> {
+    using Named = NamedMembers<T, KeyEnum>;
+    static constexpr bool has_key_enum = !std::is_void_v<KeyEnum>;
+
+    static SerializedJson write(const Named& value) {
+        if constexpr (has_key_enum) {
+            bool has_each_name = value.members.size() == enchantum::count<KeyEnum>;
+            for (size_t index = 0; has_each_name && index < value.members.size(); ++index) {
+                has_each_name = value.members[index].first == lower_enum_name(enchantum::values<KeyEnum>[index]);
+            }
+            TT_FATAL(
+                has_each_name,
+                "Fabric visualizer serializer: a NamedMembers keyed by {} has each of its names once, in its order",
+                enchantum::type_name<KeyEnum>);
+        }
+        SerializedJson out = SerializedJson::object();
+        for (const auto& [name, member] : value.members) {
+            TT_FATAL(!out.contains(name), "Fabric visualizer serializer: two members are named {}", name);
+            out[name] = NamedValue<T>::write(member);
+        }
+        return out;
+    }
+
+    // Every name in the object's order; with a KeyEnum, each of its names, which must all be there.
+    static Named read(const JsonValueReader& value) {
+        return value.read_object([](JsonObjectReader& object) {
+            Named out;
+            if constexpr (has_key_enum) {
+                for (const KeyEnum key : enchantum::values<KeyEnum>) {
+                    std::string name = lower_enum_name(key);
+                    T member = NamedValue<T>::read(object.take(name));
+                    out.members.emplace_back(std::move(name), std::move(member));
+                }
+            } else {
+                object.take_each([&out](std::string_view name, const JsonValueReader& member) {
+                    out.members.emplace_back(std::string(name), NamedValue<T>::read(member));
+                });
+            }
+            return out;
+        });
+    }
+
+    // An object of each of KeyEnum's names, or one under any names.
+    static TypeDescription describe(TypeDefinitions& definitions) {
+        TypeDescription member = NamedValue<T>::describe(definitions);
+        if constexpr (has_key_enum) {
+            std::vector<MemberDescription> members;
+            for (const KeyEnum key : enchantum::values<KeyEnum>) {
+                members.push_back({.name = lower_enum_name(key), .type = member});
+            }
+            return TypeDescription::make_object(std::move(members));
+        } else {
+            return TypeDescription::make_map(std::move(member));
+        }
+    }
+};
+
+// ============ Rule 8: any other struct ============
 
 template <typename T>
 struct Rule<T, SerializeRule::STRUCT> {
@@ -608,16 +782,10 @@ struct Rule<T, SerializeRule::STRUCT> {
     }
 
     // A definition, described the first time a description reaches it and referred to by name after.
-    static TypeDescription describe(TypeDefinitions& definitions) {
-        const std::string name = make_definition_name<T>();
-        if (definitions.reserve(name, &type_identity_tag<T>)) {
-            definitions.define(name, TypeDescription::make_object(describe_struct_members<T>(definitions)));
-        }
-        return TypeDescription::make_definition(name);
-    }
+    static TypeDescription describe(TypeDefinitions& definitions) { return describe_struct_definition<T>(definitions); }
 };
 
-// Rule 8: no rule covers the type.
+// Rule 9: no rule covers the type.
 template <typename T>
 struct Rule<T, SerializeRule::NONE> {
     static SerializedJson write(const T& /*value*/) {

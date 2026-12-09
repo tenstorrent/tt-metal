@@ -18,8 +18,11 @@
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_regions.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_type_registry.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_validate.hpp"
+
+#include "../../common/support/serialize_checks.hpp"
 
 namespace tt::tt_fabric::manifest {
 namespace {
@@ -135,6 +138,8 @@ void expect_valid(const ManifestFacts& facts) {
 }
 
 void expect_round_trips(const ManifestFacts& facts) {
+    // What's written matches what describe says is written: this covers each of the manifest's serializers.
+    visualizer::serialize_checks::expect_written_as_described(facts);
     for (const FieldsLayout layout : {FieldsLayout::SHARED, FieldsLayout::PER_ROUTER}) {
         SCOPED_TRACE(visualizer::lower_enum_name(layout));
         const json written = make_manifest_json(facts, layout);

@@ -28,8 +28,9 @@
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 // The manifest's own serializers, on top of the visualizer's serializer (common/fabric_visualizer_serialize.hpp),
-// which writes and reads every other model type by its generic rules: the wrapper types, the Key a KeyedList writes,
-// and the types written as a path or a hex string.
+// which writes, reads and describes every other model type by its generic rules: the wrapper types, the Key a
+// KeyedList writes, and the types written as a path or a hex string. Each converts its type to a wire type the rules
+// handle (a NamedMembers, a string, a content struct), except BuildIdentity's.
 //
 // docs/SERDE.md has the serializers, with ByEnum's worked through.
 namespace tt::tt_fabric::manifest {
@@ -41,26 +42,25 @@ namespace detail {
 template <typename Wrapper, std::string (*key)(size_t)>
 struct IndexKeyedSerializer {
     using Element = typename Wrapper::value_type;
+    using Wire = visualizer::NamedMembers<Element>;
 
-    static visualizer::SerializedJson to_json(const Wrapper& wrapper) {
-        visualizer::SerializedJson out = visualizer::SerializedJson::object();
+    static Wire to_wire(const Wrapper& wrapper) {
+        Wire out;
         for (size_t index = 0; index < wrapper.size(); ++index) {
-            out[key(index)] = visualizer::write_json(wrapper[index]);
+            out.members.emplace_back(key(index), wrapper[index]);
         }
         return out;
     }
 
-    static Wrapper from_json(const visualizer::JsonValueReader& value) {
-        return value.read_object([](visualizer::JsonObjectReader& object) {
-            Wrapper out;
-            object.take_each([&out](std::string_view entry_key, const visualizer::JsonValueReader& entry) {
-                if (entry_key != key(out.size())) {
-                    entry.fail("is out of order: the key here is {}", key(out.size()));
-                }
-                out.push_back(visualizer::read_json<Element>(entry));
-            });
-            return out;
-        });
+    static Wrapper from_wire(const Wire& wire, const visualizer::JsonValueReader& value) {
+        Wrapper out;
+        for (const auto& [name, element] : wire.members) {
+            if (name != key(out.size())) {
+                value.find_member(name).fail("is out of order: the key here is {}", key(out.size()));
+            }
+            out.push_back(element);
+        }
+        return out;
     }
 };
 
@@ -131,12 +131,12 @@ namespace detail {
 // registered name, and reading fails on any other: the build that wrote the manifest declared the member as this T.
 template <typename Typed, typename Base, typename T>
 struct TypedContentSerializer {
-    static visualizer::SerializedJson to_json(const Typed& typed) {
-        return visualizer::write_json(static_cast<const Base&>(typed));
-    }
+    using Wire = Base;
 
-    static Typed from_json(const visualizer::JsonValueReader& value) {
-        Typed out{visualizer::read_json<Base>(value)};
+    static Wire to_wire(const Typed& typed) { return static_cast<const Base&>(typed); }
+
+    static Typed from_wire(const Wire& wire, const visualizer::JsonValueReader& value) {
+        Typed out{wire};
         if (out.type != get_manifest_type_name<T>()) {
             value.fail("has type \"{}\", but the member holds {}", out.type, get_manifest_type_name<T>());
         }
@@ -158,22 +158,23 @@ inline constexpr bool is_written_by_list_v<manifest::Key<T>> = true;
 // {"<lower_enum_name>": T, ...}, every enumerator in E's order.
 template <typename E, typename T>
 struct Serializer<manifest::ByEnum<E, T>> {
-    static SerializedJson to_json(const manifest::ByEnum<E, T>& by_enum) {
-        SerializedJson out = SerializedJson::object();
+    using Wire = NamedMembers<T, E>;
+
+    static Wire to_wire(const manifest::ByEnum<E, T>& by_enum) {
+        Wire out;
         for (const E key : enchantum::values<E>) {
-            out[lower_enum_name(key)] = write_json(by_enum.get(key));
+            out.members.emplace_back(lower_enum_name(key), by_enum.get(key));
         }
         return out;
     }
 
-    static manifest::ByEnum<E, T> from_json(const JsonValueReader& value) {
-        return value.read_object([](JsonObjectReader& object) {
-            manifest::ByEnum<E, T> out;
-            for (const E key : enchantum::values<E>) {
-                out.get(key) = read_json<T>(object.take(lower_enum_name(key)));
-            }
-            return out;
-        });
+    // The wire has every enumerator's name, in E's order.
+    static manifest::ByEnum<E, T> from_wire(const Wire& wire, const JsonValueReader& /*value*/) {
+        manifest::ByEnum<E, T> out;
+        for (size_t index = 0; index < wire.members.size(); ++index) {
+            out.get(enchantum::values<E>[index]) = wire.members[index].second;
+        }
+        return out;
     }
 };
 
@@ -192,40 +193,36 @@ struct Serializer<manifest::ByChannel<T>>
     : manifest::detail::IndexKeyedSerializer<manifest::ByChannel<T>, manifest::channel_key> {};
 
 // {"<key>": {...all members but the key}, ...}, in list order, each element keyed by its one Key member, spelled by
-// KeySpelling. Two elements with the same key fail to write.
+// KeySpelling. Two elements with the same key fail to write (NamedMembers).
 template <typename T>
 struct Serializer<manifest::KeyedList<T>> {
     static constexpr std::size_t k_key_index = manifest::detail::key_member_index<T>();
     using KeyValue = typename member_type_t<k_key_index, T>::value_type;
+    using Wire = NamedMembers<T>;
 
-    static SerializedJson to_json(const manifest::KeyedList<T>& list) {
-        SerializedJson out = SerializedJson::object();
+    static Wire to_wire(const manifest::KeyedList<T>& list) {
+        Wire out;
         for (const T& element : list) {
-            const std::string key = manifest::KeySpelling<T>::to_text(reflect::get<k_key_index>(element).value);
-            TT_FATAL(!out.contains(key), "Fabric manifest: two {} are keyed {}", enchantum::type_name<T>, key);
-            out[key] = write_struct_members(element);
+            out.members.emplace_back(
+                manifest::KeySpelling<T>::to_text(reflect::get<k_key_index>(element).value), element);
         }
         return out;
     }
 
-    static manifest::KeyedList<T> from_json(const JsonValueReader& value) {
-        return value.read_object([](JsonObjectReader& object) {
-            manifest::KeyedList<T> out;
-            object.take_each([&out](std::string_view key, const JsonValueReader& entry) {
-                KeyValue key_value{};
-                try {
-                    key_value = manifest::KeySpelling<T>::parse(key);
-                } catch (const std::exception&) {
-                    entry.fail(
-                        "is keyed \"{}\", which is not a key a {} is written under", key, enchantum::type_name<T>);
-                }
-                T element =
-                    entry.read_object([](JsonObjectReader& members) { return take_struct_members<T>(members); });
-                reflect::get<k_key_index>(element).value = std::move(key_value);
-                out.push_back(std::move(element));
-            });
-            return out;
-        });
+    static manifest::KeyedList<T> from_wire(const Wire& wire, const JsonValueReader& value) {
+        manifest::KeyedList<T> out;
+        for (const auto& [key, element] : wire.members) {
+            KeyValue key_value{};
+            try {
+                key_value = manifest::KeySpelling<T>::parse(key);
+            } catch (const std::exception&) {
+                value.find_member(key).fail(
+                    "is keyed \"{}\", which is not a key a {} is written under", key, enchantum::type_name<T>);
+            }
+            T& read = out.emplace_back(element);
+            reflect::get<k_key_index>(read).value = std::move(key_value);
+        }
+        return out;
     }
 };
 
@@ -243,12 +240,12 @@ struct Serializer<manifest::StreamReg<T>>
 // slots' type from it.
 template <>
 struct Serializer<manifest::RingBuffer> {
-    static SerializedJson to_json(const manifest::RingBuffer& ring_buffer) {
-        return write_json(static_cast<const manifest::content::L1&>(ring_buffer));
-    }
+    using Wire = manifest::content::L1;
 
-    static manifest::RingBuffer from_json(const JsonValueReader& value) {
-        manifest::RingBuffer out{read_json<manifest::content::L1>(value)};
+    static Wire to_wire(const manifest::RingBuffer& ring_buffer) { return ring_buffer; }
+
+    static manifest::RingBuffer from_wire(const Wire& wire, const JsonValueReader& value) {
+        manifest::RingBuffer out{wire};
         const auto on_header = []<typename Header>(std::type_identity<Header>) {};
         if (!manifest::detail::visit_type_named(out.type, on_header, manifest::PacketHeaderTypes{})) {
             value.fail("has type \"{}\", which isn't a packet header type", out.type);
@@ -260,10 +257,11 @@ struct Serializer<manifest::RingBuffer> {
 // "0x" and 16 hex digits, such as "0x0000000012345678" (make_asic_id_text).
 template <>
 struct Serializer<manifest::HexU64> {
-    static SerializedJson to_json(const manifest::HexU64& number) { return manifest::make_asic_id_text(number.value); }
+    using Wire = std::string;
 
-    static manifest::HexU64 from_json(const JsonValueReader& value) {
-        const std::string text = value.read<std::string>();
+    static Wire to_wire(const manifest::HexU64& number) { return manifest::make_asic_id_text(number.value); }
+
+    static manifest::HexU64 from_wire(const Wire& text, const JsonValueReader& value) {
         const std::optional<uint64_t> number = manifest::parse_asic_id_text(text);
         if (!number.has_value()) {
             value.fail("is \"{}\", not 0x and 16 hex digits", text);
@@ -275,10 +273,11 @@ struct Serializer<manifest::HexU64> {
 // A router as its path, "M0/C7/E0" (fabric_manifest_paths.hpp).
 template <>
 struct Serializer<manifest::RouterRef> {
-    static SerializedJson to_json(const manifest::RouterRef& router) { return manifest::router_path(router); }
+    using Wire = std::string;
 
-    static manifest::RouterRef from_json(const JsonValueReader& value) {
-        const std::string path = value.read<std::string>();
+    static Wire to_wire(const manifest::RouterRef& router) { return manifest::router_path(router); }
+
+    static manifest::RouterRef from_wire(const Wire& path, const JsonValueReader& value) {
         try {
             return manifest::parse_router_path(path);
         } catch (const std::exception&) {
@@ -290,12 +289,11 @@ struct Serializer<manifest::RouterRef> {
 // A sender channel as its path, "M0/C7/N0/channels/senders/vc0/ch1" (fabric_manifest_paths.hpp).
 template <>
 struct Serializer<manifest::SenderChannelRef> {
-    static SerializedJson to_json(const manifest::SenderChannelRef& channel) {
-        return manifest::sender_channel_path(channel);
-    }
+    using Wire = std::string;
 
-    static manifest::SenderChannelRef from_json(const JsonValueReader& value) {
-        const std::string path = value.read<std::string>();
+    static Wire to_wire(const manifest::SenderChannelRef& channel) { return manifest::sender_channel_path(channel); }
+
+    static manifest::SenderChannelRef from_wire(const Wire& path, const JsonValueReader& value) {
         try {
             return manifest::parse_sender_channel_path(path);
         } catch (const std::exception&) {
@@ -305,11 +303,16 @@ struct Serializer<manifest::SenderChannelRef> {
     }
 };
 
-// The build a manifest was written by. Its members are views of this build's own strings, so it can't be read like
-// other structs, and only this build may read the manifest at all: the types it names are this build's.
+// The build a manifest was written by, as an object of its members. Its members are views of this build's own strings,
+// so it can't be read like other structs, and only this build may read the manifest at all: the types it names are
+// this build's. No wire type fits, so it writes and describes its members itself, as rule 8 does.
 template <>
 struct Serializer<BuildIdentity> {
     static SerializedJson to_json(const BuildIdentity& build) { return write_struct_members(build); }
+
+    static TypeDescription describe(TypeDefinitions& definitions) {
+        return describe_struct_definition<BuildIdentity>(definitions);
+    }
 
     // This build's identity, failing on any member that isn't this build's.
     static BuildIdentity from_json(const JsonValueReader& value) {
