@@ -67,7 +67,9 @@ Order o634, user msgs 4379 / 4386. Users always come first on this box. Nothing 
 
 ## Next step
 
-1. `ttp ack-wait probe --from sulphur --hash d7746a026831224b`. No reply 30 min after the note is filed: one re-ask.
+1. The wait probe is `tt-project/t1598/wake1598.sh` (exit 0: sulphur answered, or the note has been filed 30 min
+   with no answer and the one re-ask is due). The re-ask: `ttp note --to sulphur "$(cat tt-project/t1598/note-sulphur-2.txt)"`,
+   then its id into `/home/smarton/fasth3/data/t1598/reask.id` (the probe reads it). No second re-ask.
 2. With (a) answered: set `T=` in lane1598.env; `ttp lock f202 -- tt-project/t1598/stage1598.sh lane`, then `small`;
    `ttp detach stage1598-build --lock f202 -- tt-project/t1598/stage1598.sh build`; `stage1598.sh box venv`,
    `box check`; weights: `box link ...` where (b) names folders, else `weights-fetch`;
