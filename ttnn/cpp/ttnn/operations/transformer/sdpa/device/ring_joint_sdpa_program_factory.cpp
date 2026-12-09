@@ -2519,6 +2519,12 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (args.program_config.has_value() && args.program_config->min_blocked_pack_tiles.has_value()) {
         defines["SDPA_MIN_BLOCKED_PACK_TILES"] = std::to_string(*args.program_config->min_blocked_pack_tiles);
     }
+    if (args.program_config.has_value() && args.program_config->softmax_shift.has_value()) {
+        // The op's validation holds the rest of the conditions. The value is the float's bit pattern.
+        TT_FATAL(use_streaming_compute, "softmax_shift needs the streaming compute path (fp32_dest_acc_en=false)");
+        defines["SDPA_SOFTMAX_SHIFT"] =
+            std::to_string(std::bit_cast<uint32_t>(*args.program_config->softmax_shift)) + "u";
+    }
     // MATH_FIDELITY is not defined on the unpack TRISC, and all three must agree on how P.V is set up.
     if (math_fidelity == MathFidelity::LoFi) {
         defines["SDPA_COMPUTE_LOFI"] = "1";

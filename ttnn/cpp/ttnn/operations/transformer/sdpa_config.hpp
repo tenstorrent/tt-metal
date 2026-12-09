@@ -33,6 +33,12 @@ struct SDPAProgramConfig {
     // narrowest pack, in tiles, that goes out as one block rather than tile by tile. Unset keeps the architecture
     // default, 8 on Wormhole and 2 on Blackhole.
     std::optional<uint32_t> min_blocked_pack_tiles;
+    // Ring joint streaming compute on Blackhole only: softmax with this constant shift instead of the row max, in
+    // exp-argument units (after the scale): the kernel computes exp(scale*q.k - shift) with no row-max pass and
+    // divides by the row sum as before. The caller guarantees for every row that max_j(scale*q_i.k_j) is at most
+    // shift + 0.72 (above it the approximate exp is out of range) and at least about shift - 60 (below it the row
+    // loses its precision; a row that sums to zero comes out as zeros). Unset keeps the row-max pass.
+    std::optional<float> softmax_shift;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and

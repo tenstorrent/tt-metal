@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <variant>
 
@@ -467,6 +468,26 @@ std::optional<tt::tt_metal::TensorSpec> optional_spec(const std::optional<Tensor
 
 }  // namespace
 
+// SDPAProgramConfig::softmax_shift drops the row-max pass of the streaming compute kernel. It covers the plain dense
+// ring path only: everything that reads the row max or masks whole rows is refused. (The op takes no mask tensor.)
+void validate_softmax_shift(const RingJointSDPAParams& args, const RingJointSDPAInputs& tensor_args) {
+    const auto& config = args.program_config.value();
+    TT_FATAL(std::isfinite(config.softmax_shift.value()), "softmax_shift must be finite");
+    // The shift goes into the bias constant of the Blackhole approximate exp.
+    TT_FATAL(tensor_args.input_q.device()->arch() == tt::ARCH::BLACKHOLE, "softmax_shift is Blackhole only");
+    TT_FATAL(
+        !get_fp32_dest_acc_en(args.compute_kernel_config) && tensor_args.input_q.dtype() != DataType::FLOAT32 &&
+            tensor_args.input_k.dtype() != DataType::FLOAT32,
+        "softmax_shift requires streaming compute (fp32_dest_acc_en=false) and non-FLOAT32 inputs");
+    TT_FATAL(!tensor_args.attention_sink.has_value(), "softmax_shift does not support an attention sink");
+    TT_FATAL(
+        config.k_splits <= 1 && !config.segmented_accumulation,
+        "softmax_shift does not support K splits or segmented accumulation");
+    TT_FATAL(
+        !args.is_causal && !args.is_balanced && !args.is_cross && !args.has_sliding_window(),
+        "softmax_shift supports only non-causal, unbalanced, non-cross attention without a sliding window");
+}
+
 void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
     const RingJointSDPAParams& args, const RingJointSDPAInputs& tensor_args) {
     const auto& input_tensor_q = tensor_args.input_q;
@@ -586,6 +607,9 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
         "kv_valid_end_tensor is incompatible with sliding-window attention");
     if (args.dynamic_local_n) {
         validate_dynamic_local_n(args, tensor_args);
+    }
+    if (args.program_config.has_value() && args.program_config->softmax_shift.has_value()) {
+        validate_softmax_shift(args, tensor_args);
     }
     if (tensor_args.has_logical_l_tensor()) {
         // The placeholder is the padded ring total (per-shard L * ring_size), which selects the

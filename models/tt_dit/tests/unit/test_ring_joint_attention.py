@@ -314,6 +314,10 @@ def run_ring_joint_sdpa(
     min_blocked_pack_tiles: int | None = None,
     # MiniMax-H3's layout: the CCL in the last column, whose last `extra_sdpa_cores` cores are SDPA workers too.
     extra_sdpa_cores: int = 0,
+    # SDPAProgramConfig's softmax_shift: a constant shift instead of the row max.
+    softmax_shift: float | None = None,
+    # (Q, K, V), each (b, nh, base_seq_len, d), instead of random ones.
+    inputs=None,
 ):
     full_compute_grid = submesh.compute_with_storage_grid_size()
     sdpa_compute_grid = (full_compute_grid.x, full_compute_grid.y - 1)
@@ -377,6 +381,7 @@ def run_ring_joint_sdpa(
         k_chunk_size=k_chunk_size,
         exp_approx_mode=False,
         min_blocked_pack_tiles=min_blocked_pack_tiles,
+        softmax_shift=softmax_shift,
     )
 
     compute_kernel_config = ttnn.init_device_compute_kernel_config(
@@ -387,9 +392,12 @@ def run_ring_joint_sdpa(
         packer_l1_acc=False,
     )
 
-    Q = fa_rand(b, nh, base_seq_len, d)
-    K = fa_rand(b, nh, base_seq_len, d)
-    V = fa_rand(b, nh, base_seq_len, d)
+    if inputs is not None:
+        Q, K, V = inputs
+    else:
+        Q = fa_rand(b, nh, base_seq_len, d)
+        K = fa_rand(b, nh, base_seq_len, d)
+        V = fa_rand(b, nh, base_seq_len, d)
 
     padded_Q = torch.cat([Q, torch.zeros(b, nh, padded_seq_len - base_seq_len, d)], dim=2)
     padded_K = torch.cat([K, torch.zeros(b, nh, padded_seq_len - base_seq_len, d)], dim=2)
@@ -578,7 +586,8 @@ def run_ring_joint_sdpa(
                         passing = False
                     passing = passing and out_pass
 
-            assert passing
+            # A negative threshold: the caller holds its own bars on the returned outputs.
+            assert passing or pcc_threshold < 0
         outputs = tt_out, tt_joint_out
 
     submesh.reset_sub_device_stall_group()
@@ -1406,6 +1415,143 @@ def test_ring_joint_sdpa_min_blocked_pack_tiles(
         )
     for default, opted_in in zip(*outputs):
         assert torch.equal(default, opted_in)
+
+
+def softmax_shift_inputs(nh, seq_len, d, row_max, group=32):
+    """(Q, K, V), each (1, nh, seq_len, d) and Q and K already rounded to bfloat16, where the largest scaled logit
+    of every Q row is `row_max`. Every K row has the same norm c and Q row i is c times the unit direction of one K
+    row, so that row's logit, scale * c * c, is the row's largest. K rows come in groups of near directions spread
+    over the whole sequence, so a row's softmax weight is shared by its group (the others about 1.2 lower) and
+    comes from every K chunk and both devices. Every K row has the same first element, which gives the test a
+    direction that is far below the shift against all of them."""
+    scale = d**-0.5
+    c = math.sqrt(row_max / scale)
+    first = c / 2
+
+    def unit(x):
+        return x / x.norm(dim=-1, keepdim=True)
+
+    centre = unit(torch.randn(1, nh, seq_len // group, 1, d - 1))
+    spread = unit(torch.randn(1, nh, seq_len // group, group, d - 1))
+    rest = unit(centre + 0.3 * spread).reshape(1, nh, seq_len, d - 1) * math.sqrt(c * c - first * first)
+    Q = torch.cat([torch.full((1, nh, seq_len, 1), first), rest], dim=-1).to(torch.bfloat16).to(torch.float32)
+    order = torch.randperm(seq_len)
+    return Q, Q[:, :, order].clone(), torch.randn(1, nh, seq_len, d)
+
+
+def scaled_row_max(Q, K):
+    """The largest scaled logit of every Q row, (nh, rows), a head at a time: the whole logit table is too big."""
+    return torch.stack([(Q[0, h] @ K[0, h].T).amax(dim=-1) for h in range(Q.shape[1])]) * Q.shape[-1] ** -0.5
+
+
+def flat_pcc(a, b):
+    return float(torch.corrcoef(torch.stack([a.flatten().double(), b.flatten().double()]))[0, 1])
+
+
+@pytest.mark.timeout(570)
+@pytest.mark.parametrize(
+    "device_params",
+    [{"worker_l1_size": 1344544, "trace_region_size": 1000000, "fabric_config": ttnn.FabricConfig.FABRIC_1D}],
+    indirect=True,
+)
+@pytest.mark.parametrize("mesh_device", [(4, 8)], ids=["4x8"], indirect=True)
+def test_ring_joint_sdpa_softmax_shift(mesh_device, reset_seeds):
+    """softmax_shift (a constant shift, no row-max pass) against the row-max pass on the same inputs, every row's
+    largest scaled logit S = 20: shifts S, S + 30 and S + 60, then shift S with one Q row whose logits are all 120
+    below it (that row sums to zero), then shift S on a sequence 40 rows short of the padded length. MiniMax-H3's
+    heads and chunk sizes at 3072 rows a device: 14 heads x 12 Q chunks over 112 cores, and 12 K chunks.
+
+    Bars, each on device outputs: finite, no value beyond twice the largest |V| (the output is a weighted mean of V
+    rows), PCC against the row-max pass >= 0.999, and PCC against torch no more than 0.002 under the row-max pass's
+    own. The two passes hand the approximate exp different arguments (x - row max, x - shift), so they agree to
+    about 0.9997, not to rounding."""
+    if not is_blackhole():
+        pytest.skip("softmax_shift is a Blackhole option")
+    rp_axis, rp_factor, up_axis, up_factor = 1, 2, 0, 1
+    nh, seq_len, d, bad_row, short = 14, 2 * 3072, 128, 1000, 40
+    Q, K, V = softmax_shift_inputs(nh, seq_len, d, 20.0)
+    row_max = scaled_row_max(Q, K)
+    S = float(row_max.max())
+    logger.info(f"row max on host: {float(row_max.min()):.4f} to {S:.4f}")
+    assert 19.5 < S < 20.5 and float(row_max.min()) > S - 0.25
+
+    # One Q row against the common first element of K: every logit of the row is -100.
+    Q_bad = Q.clone()
+    Q_bad[:, :, bad_row] = 0
+    Q_bad[:, :, bad_row, 0] = -100 / (d**-0.5 * float(K[0, 0, 0, 0]))
+    Q_bad = Q_bad.to(torch.bfloat16).to(torch.float32)
+    bad_max = float(scaled_row_max(Q_bad[:, :, bad_row : bad_row + 1], K).max())
+    logger.info(f"bad row max on host: {bad_max:.4f}, shift {S:.4f}")
+    assert bad_max <= S - 100
+
+    submesh = create_ring_joint_sdpa_submesh(mesh_device, rp_axis, rp_factor, up_axis, up_factor)
+
+    def run(shift, q=Q, k=K, v=V):
+        # The helper's own check against torch is off (negative threshold): this test holds the bars.
+        rows = q.shape[2]
+        out, _ = run_ring_joint_sdpa(
+            submesh,
+            1,
+            nh,
+            rows,
+            get_padded_vision_seq_len(rows, rp_factor),
+            0,
+            d,
+            256,
+            512,
+            ttnn.bfloat16,
+            1,
+            False,
+            1,
+            rp_axis,
+            up_axis,
+            ttnn.Topology.Linear,
+            False,
+            -1.0,
+            logical_as_tensor=True,
+            extra_sdpa_cores=2,
+            softmax_shift=shift,
+            inputs=(q, k, v),
+        )
+        return out[:, :, :rows]
+
+    limit = 2 * float(V.abs().max())
+    failures = []
+
+    def check(name, out, base, gt, rows=slice(None)):
+        finite = bool(torch.isfinite(out).all())
+        largest = float(out.abs().max())
+        vs_base = flat_pcc(out[:, :, rows], base[:, :, rows])
+        vs_torch, base_vs_torch = flat_pcc(out[:, :, rows], gt[:, :, rows]), flat_pcc(base[:, :, rows], gt[:, :, rows])
+        line = (
+            f"{name}: PCC vs row-max pass {vs_base:.6f}, vs torch {vs_torch:.6f} (row-max pass {base_vs_torch:.6f}), "
+            f"finite {finite}, largest magnitude {largest:.4g}"
+        )
+        logger.info(line)
+        if not (finite and largest <= limit and vs_base >= 0.999 and vs_torch >= base_vs_torch - 0.002):
+            failures.append(line)
+
+    gt = torch.nn.functional.scaled_dot_product_attention(Q, K, V)
+    base = run(None)
+    for extra in (0.0, 30.0, 60.0):
+        check(f"softmax_shift S+{extra:g}", run(S + extra), base, gt)
+
+    out = run(S, q=Q_bad)
+    keep = torch.ones(seq_len, dtype=torch.bool)
+    keep[bad_row] = False
+    logger.info(f"zero-sum row: largest magnitude in the row {float(out[:, :, bad_row].abs().max()):.4g}")
+    check("zero-sum row, the other rows", out, base, gt, keep)
+
+    # A padded tail: the last `short` rows of Q, K and V are padding. Row maxima only drop, so S still bounds them.
+    Qs, Ks, Vs = (t[:, :, : seq_len - short].contiguous() for t in (Q, K, V))
+    assert get_padded_vision_seq_len(seq_len - short, rp_factor) == seq_len
+    check(
+        "padded tail",
+        run(S, Qs, Ks, Vs),
+        run(None, Qs, Ks, Vs),
+        torch.nn.functional.scaled_dot_product_attention(Qs, Ks, Vs),
+    )
+    assert not failures, failures
 
 
 def run_ring_joint_sdpa_sharded_prompt(

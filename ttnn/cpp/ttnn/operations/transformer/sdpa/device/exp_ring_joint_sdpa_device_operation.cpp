@@ -42,6 +42,7 @@ void ExpRingJointSDPADeviceOperation::validate_on_program_cache_miss(
     }
 
     TT_FATAL(args.program_config.has_value(), "Program config must be provided");
+    TT_FATAL(!args.program_config->softmax_shift.has_value(), "softmax_shift is a ring joint SDPA option");
 
     // Validate joint strategy is 'rear'
     TT_FATAL(args.joint_strategy == "rear", "Joint strategy must be 'rear'. Got: {}", args.joint_strategy);
