@@ -21,3 +21,14 @@
 
 ## Next step
 See the end of this file (updated at each checkpoint).
+
+## 02:10 EST: CPU measure job from clips on record (no device)
+- `measure1605.py` runs detached (run 6067: log `tt-project/state/runs/6067/measure1605.log`, rc `.rc` beside it).
+  It makes the one encode (crf 17) of the lossless frames of jobs 368/370 (8-step, tree 632e733c6260) and
+  366/377 (Flash served / author's length, tree ba296b215de6), first.py rows, colour-over-difference clips,
+  pairs against the 8-step as served and bgstab rows. Cache: `/home/smarton/fasth3/data/t1605/rows.json`;
+  clips and pairs: `/home/smarton/fasth3/private/sol-vs-flash/{clips,pairs}`. A rerun skips what exists.
+- Box state: no lane READY (yyz2-d30u08 held by Quad, set-up task 1588 unfinished); blx04 paused until 02:20 EST
+  and at host load 31-44, so no seconds row under load 16 can be taken now.
+- Next step: read rows.json, write `/home/smarton/fasth3/private/sol-vs-flash/TABLE.txt`, hand off done with the
+  table as the chat message and a `continue:` follow-up for the quiet-box seconds batch on a READY lane.
