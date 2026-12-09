@@ -10,10 +10,15 @@
 - CPU tests (build /home/smarton/fasth3/data/builds/a29b7b89691c, via fasth3-cpu and /tmp/t1621-pytest.sh):
   test_flash_minimax_h3.py 42 passed; on the base the new test failed with 73728 in place of 76800 for 9 s.
 - `ttp checks` on 77a54c85f2b5: 4 checks passed (run 6120). Review lane: pass, no findings (run 6120 ponytail.json).
-- Table rebuild: tt-project/t1621/tokens1621.py (task 1611's builder with the new argument) on a copy of the code
-  -> tt-project/t1621/shapes72.json; 3 of 216 rows differ from task 1611's: 9 s text at 1536x672, 1344x768, 768x1344
-  (window 73728 for prompts of 2879-3008 tokens gone, rung at 3008 tokens 73728 -> 76800). SHAPES-72.txt here:
-  only those three rows and the count line (12 -> 9 of 72 shapes with some allowed prompt) differ.
+- Table rebuild: task 1611's two builders (tt-project/t1611/tokens1611.py and table1611.py in the project root), run
+  from temporary copies with these edits and no copy kept here:
+  tokens1611.py: `FLASH_TEXT_RUNG_MIN_TOKENS` joins the names read from pipeline_minimax_h3_flash.py (line 70) and the
+  names it executes (line 77); line 100 calls `p._request_ladder(anchors, tokens)`.
+  table1611.py: the three `("text", 9, <size>)` entries of RENDERED (lines 23-25) go, as those shapes take no Flash rung.
+  Run as task 1611 ran them, on a copy of the five minimax_h3 files of the code commit.
+  Results: tt-project/t1621/shapes72.json: 3 of 216 rows differ from task 1611's: 9 s text at 1536x672, 1344x768,
+  768x1344 (window 73728 for prompts of 2879-3008 tokens gone, rung at 3008 tokens 73728 -> 76800).
+  tt-project/t1621/SHAPES-72.txt: only those three rows and the count line (12 -> 9 of 72 shapes) differ.
 - The commit hook `check-models-do-not-import-tests` fails on ltx-rt itself (models/tt_dit/tools/diffvae_bench.py:756,
   not in this change): committed with SKIP for that one hook.
 - Landed on ltx-rt 2026-12-09 03:29 EST: 77a54c85f2b5b7be4cda105df81a576671819655 (`ttp push` from the land branch).
