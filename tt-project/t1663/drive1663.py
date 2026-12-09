@@ -65,6 +65,7 @@ SEED, FRAMES, WIDTH, HEIGHT = 44, 243, 1344, 768
 NOISE_SEEDS = {"first": SEED + 1000003, "last": SEED + 2000003, "sheet": SEED + 3000003}
 LOCKLINE = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
 BASE = ("text_encoder", "vae", "audio_vae")
+ENC_ROWS = (34, 58, 62, 64)  # the reference's four huge rows of picture 1 (norms 15870 to 21631); ours has two (58, 64)
 # arms: (name, layout, seconds that must be left before the deadline). layout letters: r sheet, f first, l last.
 # steps None: the HyperFlow file's own grid (8 forwards), as task 1124's arm hf.
 JOBS = {
@@ -74,6 +75,12 @@ JOBS = {
     "j2": dict(model="LightX2V ref2v v1.0", task="ref2va", parts=("transformer_ref",) + BASE, fsdp=False, hyperflow=False,
                adapter=A + "minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors", video_shift=12.0, audio_shift=3.0,
                forwards=4, steps=5, arms=(("lxr-fl", "fl", 130),)),
+    # stage check of task 1663: the j2 arm three times. -b as it is (run to run), -refenc with the CPU reference's
+    # encoder output in every prompt row, -ref4 with it only in the four rows that are huge in the reference.
+    "j2s": dict(model="LightX2V ref2v v1.0", task="ref2va", parts=("transformer_ref",) + BASE, fsdp=False, hyperflow=False,
+                adapter=A + "minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors", video_shift=12.0, audio_shift=3.0,
+                forwards=4, steps=5, arms=(("lxr-fl-b", "fl", 130), ("lxr-fl-refenc", "fl", 130), ("lxr-fl-ref4", "fl", 130)),
+                enc={"lxr-fl-refenc": "ref", "lxr-fl-ref4": "rows"}),
     "j3": dict(model="HyperFlow 8 step v1.0", task="ref2va", parts=("transformer_ref",) + BASE, fsdp=True, hyperflow=True,
                adapter=A + "minimax_h3_hyperflow_8step_v1.0.safetensors", video_shift=12.0, audio_shift=3.0,
                forwards=8, steps=None, arms=(("hfr-rfl", "rfl", 160), ("hfr-fl", "fl", 120))),
@@ -628,6 +635,30 @@ def _run(mesh_device):
                  {"prompt_embeds": full(res[0]), "text_token_tags": tags if tags is None else raw(tags), "call": n})
         except Exception as e:
             note(f"text state not dumped: {e!r}")
+        mode = (job.get("enc") or {}).get(st.get("arm"))
+        if mode:  # stage check: the reference's encoder output in place of ours; a failure here ends the arm
+            ref = torch.load(EX / "ref-embeds.pt", map_location="cpu", weights_only=True)
+            theirs, their_tags = ref["prompt_embeds"].float(), ref["text_token_tags"]
+            tags = None if res[1] is None else raw(res[1])
+            host = pm.local_device_to_torch(res[0]).detach().float().cpu().clone()
+            if tags is None or tuple(tags.shape) != tuple(their_tags.shape) or not torch.equal(tags.cpu().long(), their_tags.long()):
+                raise RuntimeError(f"T1663 {st.get('arm')}: the token tags differ from the reference's: no swap")
+            if host.dim() != 3 or host.shape[0] != 1 or host.shape[1] < theirs.shape[0] or host.shape[2] != theirs.shape[1]:
+                raise RuntimeError(f"T1663 {st.get('arm')}: encoder output {list(host.shape)} against {list(theirs.shape)}: no swap")
+            rows = list(range(theirs.shape[0])) if mode == "ref" else list(ENC_ROWS)
+            idx = torch.tensor(rows)
+            ours_rows = host[0, idx].float()
+            host[0, idx] = theirs[idx].to(host.dtype)
+            new = pm.bf16_tensor(host, device=pipeline.mesh_device)
+            back = _host_tensor(new)
+            st["enc"] = {"mode": mode, "rows": len(rows), "first_rows": rows[:8], "shape": list(host.shape),
+                         "host_dtype": str(host.dtype), "call": st.get("text_calls"),
+                         "moved_rms": float((theirs[idx] - ours_rows).pow(2).mean().sqrt()),
+                         "upload_max_abs_dev": float((back[0, idx] - theirs[idx]).abs().max()),
+                         "upload_rel_rms": float((back[0, idx] - theirs[idx]).pow(2).mean().sqrt() / theirs[idx].pow(2).mean().sqrt())}
+            dump("text-state-used.pt", {"prompt_embeds": full(new), "text_token_tags": tags, "rows": idx, "mode": mode})
+            logger.info(f"T1663 {st.get('arm')}: encoder output swapped: {st['enc']}")
+            res = (new,) + tuple(res[1:])
         return res
 
     def forward_hook(fwd0):
@@ -707,6 +738,7 @@ def _run(mesh_device):
                    "num_inference_steps": call.get("num_inference_steps"), "forwards": st.get("forwards"),
                    "video_sigmas": st.get("video_sigmas"), "audio_sigmas": st.get("audio_sigmas"), "noise": st.get("draws"),
                    "anchors": st.get("anchors"), "decode": st.get("decode"), "frames": st.get("frames"), "swap": st.get("swap"),
+                   "enc": st.get("enc"),
                    "output": {"video": None if video is None else list(np.shape(video)), "video_format": getattr(result, "video_format", None),
                               "num_frames": getattr(result, "num_frames", None), "fps": getattr(result, "fps", None)},
                    "wall_s": wall, "wall_s_note": "includes dump time: not a timing", "dumps": list(st.get("dumps", [])),

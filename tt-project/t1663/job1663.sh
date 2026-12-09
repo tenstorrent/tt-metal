@@ -15,6 +15,8 @@
 # signalled, by pid.
 set -uo pipefail
 MODE=${1:?run, stop or holders}; JOB=${2:-x}; BUDGET=${3:-570}
+# 4th argument: the driver's job (its JOBS key). j2 = arm lxr-fl; j2s = the stage check (lxr-fl-b, -refenc, -ref4)
+JK=${4:-j2}; case $JK in j2) ARM1=lxr-fl ;; j2s) ARM1=lxr-fl-b ;; *) echo "driver job: j2 or j2s"; exit 2 ;; esac
 T=/mnt/raid/smarton/fasth3-d30u08; W=$T/tree-c1c2bd5c8ad3; O=$T/out; ROOT=$O/t1663
 AD=$T/models/lightx2v-h3-turbo/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors
 START=$(date +%s)
@@ -63,6 +65,7 @@ for f in $T/DONE-stage1663 $T/in/t1663/drive1663.py $T/in/t1663/first.jpg $T/in/
 done
 [ -s $W/COMMIT ] && [ -s $W/BUILD ] || { say "no staged tree $W (COMMIT and BUILD); nothing opened"; exit 3; }
 [ -d $T/models/minimax-h3/transformer_ref ] || { say "missing: models/minimax-h3/transformer_ref; nothing opened"; exit 3; }
+[ $JK != j2s ] || [ -s $T/in/t1663/ref-embeds.pt ] || { say "missing or empty: $T/in/t1663/ref-embeds.pt"; exit 3; }
 grep -q '# READY1663' $T/in/t1663/drive1663.py || { say "the driver copy is not whole"; exit 3; }
 # the staged tree names its build in its BUILD file
 K=$(head -c 40 $W/BUILD | tr -d '\n'); case $K in ''|*[!0-9a-f]*) say "bad BUILD file in $W"; exit 3 ;; esac
@@ -78,11 +81,11 @@ DL=$((START + BUDGET - 30))
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive1663.py
 cp $T/in/t1663/drive1663.py $DRV || exit 3
 cd $O || exit 3
-# the driver removes and writes job-j2/done and job-j2/stopped itself; only a done file without the arm's record is
+# the driver removes and writes job-$JK/done and job-$JK/stopped itself; only a done file without the arm's record is
 # stale here (a job stopped before the device open never reaches the driver's own removal)
-[ -e $ROOT/lxr-fl/arm.json ] || rm -f $ROOT/job-j2/done
+[ -e $ROOT/$ARM1/arm.json ] || rm -f $ROOT/job-$JK/done
 left=$((DL - $(date +%s)))
-say "start $JOB: arm lxr-fl, $left s to the deadline, tree $(cut -c1-12 $W/COMMIT), build $K, load $(cut -d' ' -f1 /proc/loadavg)"
+say "start $JOB: driver job $JK, first arm $ARM1, $left s to the deadline, tree $(cut -c1-12 $W/COMMIT), build $K, load $(cut -d' ' -f1 /proc/loadavg)"
 STOPF=$J/stop; rm -f $STOPF; echo $$ > $J/pid
 # SIGPIPE caught (children keep the default): with the caller's ssh gone this body still waits for the driver and cleans up.
 TERMED=; trap 'TERMED=1' TERM HUP INT; trap ':' PIPE
@@ -94,7 +97,7 @@ env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp/
   HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit \
   MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 MINIMAX_H3_PROMPT_REUSE=0 MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 \
-  T1663_ROOT=$ROOT T1663_JOB=j2 T1663_SHA=$(cat $W/COMMIT) T1663_DEADLINE=$DL T1663_STOP_FILE=$STOPF \
+  T1663_ROOT=$ROOT T1663_JOB=$JK T1663_SHA=$(cat $W/COMMIT) T1663_DEADLINE=$DL T1663_STOP_FILE=$STOPF \
   T1663_EX=$T/in/t1663 T1663_ADAPTERS=$T/models/lightx2v-h3-turbo/ T1663_SWAP=0 T1663_BUILD=1 T1663_BROKER_JOB=$JOB \
   nice -n 5 $T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider --timeout=$((left + 20)) \
   "$DRV" -k test_t1663 > $J/run.log 2>&1 &
@@ -125,14 +128,14 @@ passed=$(grep -acE '^=+ 1 passed' $J/run.log)
 # a stop that was there before the device open: the driver's gate skips the test, the device was never opened
 skipped=0; if grep -aqF 'T1663 stopped before the device open' $J/run.log; then skipped=$(grep -acE '^=+ 1 skipped' $J/run.log); fi
 grep -a 'T1663 ' $J/run.log | tail -n 12 | cut -c1-240
-tail -n 40 $ROOT/job-j2/setup.jsonl 2> /dev/null | grep -a "\"broker_job\": \"$JOB\"" | grep -aE 'leaf built|build stopped|cache miss' | cut -c1-300
+tail -n 40 $ROOT/job-$JK/setup.jsonl 2> /dev/null | grep -a "\"broker_job\": \"$JOB\"" | grep -aE 'leaf built|build stopped|cache miss' | cut -c1-300
 errs() { grep -anE 'Error|Traceback|FAILED|TT_FATAL|TT_THROW|refus' $J/run.log | head -n 3 | cut -c1-300; }
 say "end $JOB after $(($(date +%s) - START)) s, rc $rc, load $(cut -d' ' -f1 /proc/loadavg)"
-if [ $rc = 0 ] && [ $((passed + skipped)) -ge 1 ] && [ -e $ROOT/job-j2/done ]; then
-  say "DONE lxr-fl: $(ls $ROOT/lxr-fl 2> /dev/null | grep -c '\.pt$') .pt files in $ROOT/lxr-fl, $(head -c 200 $ROOT/job-j2/done | tr '\n' ' ')"; exit 0
+if [ $rc = 0 ] && [ $((passed + skipped)) -ge 1 ] && [ -e $ROOT/job-$JK/done ]; then
+  say "DONE $JK: $(ls $ROOT/$ARM1 2> /dev/null | grep -c '\.pt$') .pt files in $ROOT/$ARM1, $(head -c 200 $ROOT/job-$JK/done | tr '\n' ' ')"; exit 0
 fi
 if [ $rc = 0 ] && [ $((passed + skipped)) -ge 1 ]; then
-  say "STOPPED on time, send it again: ${WHY:+$WHY; }$(head -c 300 $ROOT/job-j2/stopped 2> /dev/null | tr '\n' ' ')"; exit 7
+  say "STOPPED on time, send it again: ${WHY:+$WHY; }$(head -c 300 $ROOT/job-$JK/stopped 2> /dev/null | tr '\n' ' ')"; exit 7
 fi
 say "FAILED rc $rc${WHY:+ (after: $WHY)}; first error lines, then the last 20 lines"; errs; tail -n 20 $J/run.log | cut -c1-300
 exit 6
