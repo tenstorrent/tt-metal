@@ -24,7 +24,8 @@
 //   .region       the datums of each tile the function rewrites; the others keep their values.
 //                 All (the default); LeftFaces: faces 0 and 2, tile columns 0..15 (1.0's VectorMode::C), so column
 //                 0, where a reduce leaves its values; LeftFacesEvenColumns: their even columns, half the iterations
-//                 (exp only: 1.0's exp_tile_first_column)
+//                 (exp only: 1.0's exp_tile_first_column); TopFaces: faces 0 and 1, tile rows 0..15 (1.0's
+//                 VectorMode::R), Exact forms only
 //   .clamp_input  true (the default): the result is right for every input. The fast exp has only false: Schraudolph's
 //                 approximation with no input clamping (1.0's InputClamping::None), right for input_scale x in
 //                 [-88, 0.72], so for values with their maximum subtracted; below -88 it returns negative values, so
@@ -46,6 +47,8 @@
 //   vec_recip(y)                     recip_tile(i): 1 / x on every datum; Fast is 1.0's approximate (7-bit) form
 //   vec_recip<vec_modifiers{.region = VecRegion::LeftFaces}>(y)
 //                                    recip_tile(i, VectorMode::C)
+//   vec_exp<vec_modifiers{.region = VecRegion::TopFaces}>(y), vec_recip<vec_modifiers{.region = VecRegion::TopFaces}>(y)
+//                                    exp_tile(i, VectorMode::R), recip_tile(i, VectorMode::R)
 //   vec_rsqrt(y)                     rsqrt_tile(i) (RsqrtMode::Default): the exact form only
 //   vec_square(y)                    square_tile(i)
 //   vec_mul_scalar(y, s)             mul_unary_tile(i, s); vec_add_scalar(y, s): add_unary_tile(i, s). s is the FP32
@@ -107,7 +110,7 @@ inline __attribute__((always_inline)) auto vec(const Tensor<D, RD>& acc, Scalars
         ok.modifiers,
         "the SFPU functions (the vec_ calls) are driven from the math or the pack thread, in a form the function has (Fast: tanh, gelu, gelu_tanh, "
         "sigmoid, exp, recip; Polynomial: exp on LeftFacesEvenColumns), on a region that form runs on (the fast exp: All only; LeftFacesEvenColumns: "
-        "exp's Exact and Polynomial), with .clamp_input = false for the fast exp and for nothing else, and .input_scale for exp only");
+        "exp's Exact and Polynomial; TopFaces: Exact forms), with .clamp_input = false for the fast exp and for nothing else, and .input_scale for exp only");
     static_assert(ok.runtime, "the SFPU functions (the vec_ calls) take a run-time size as tile rows, or as the tile columns of one tile row");
 
     constexpr const Resolved& r = resolved<vec_op, D, D, Call>;

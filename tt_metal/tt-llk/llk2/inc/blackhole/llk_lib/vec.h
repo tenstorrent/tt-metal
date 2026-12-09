@@ -34,13 +34,16 @@
 // function once (8 iterations) and move the row counter's CR to the next face. After each tile, the row counter goes
 // back to 0.
 //
-// Not every call walks the tile that way. vec_walk picks one of three walks, by the form's body and the region:
+// Not every call walks the tile that way. vec_walk picks one of four walks, by the form's body and the region:
 //   Faces      the above: the 4 faces, one call of 8 iterations each (1.0's VectorMode::RC). VecRegion::All
 //   Tile       the fast exp: one call of 32 iterations per tile, the SFPI code stepping the row counter through all 4
 //              faces itself (1.0's VectorMode::None with ITERATIONS = 32). VecRegion::All
 //   LeftFaces  faces 0 and 2 only, the two that hold tile columns 0..15, skipping faces 1 and 3 (1.0's
 //              VectorMode::C). VecRegion::LeftFaces: one call of 8 iterations on each; VecRegion::LeftFacesEvenColumns:
 //              exp's half-face body, 4 iterations on the even columns of each.
+//   TopFaces   faces 0 and 1 only, the two that hold tile rows 0..15, one call of 8 iterations each; faces 2 and 3
+//              are not touched (1.0's VectorMode::R). VecRegion::TopFaces. The row counter is not stepped past
+//              them: the next tile starts from its own Dest offset with the row counter at 0.
 //
 // Which thread drives the SFPU. Either the math or the pack thread can issue SFPU instructions; each has its own
 // Dest offset register, row counters and address modifiers, so configure and execute are the same on both. The
@@ -149,15 +152,20 @@ enum class VecWalk
     Faces,     ///< every face, one call per face
     Tile,      ///< the whole tile in one call
     LeftFaces, ///< faces 0 and 2 (tile columns 0..15), one call each
+    TopFaces,  ///< faces 0 and 1 (tile rows 0..15), one call each
 };
 
-/// The walk of params: the fast exp's body is a whole tile; any other body runs per face, on every face or, for a
-/// region of the left faces, on faces 0 and 2.
+/// The walk of params: the fast exp's body is a whole tile; any other body runs per face, on every face, for a
+/// region of the left faces on faces 0 and 2, for the top faces on faces 0 and 1.
 constexpr VecWalk vec_walk(const vec_params& params)
 {
     if (params.function == VecFunction::Exp && params.form == VecForm::Fast)
     {
         return VecWalk::Tile;
+    }
+    if (params.region == VecRegion::TopFaces)
+    {
+        return VecWalk::TopFaces;
     }
     return params.region == VecRegion::All ? VecWalk::Faces : VecWalk::LeftFaces;
 }
@@ -412,10 +420,11 @@ inline __attribute__((always_inline)) void vec_execute(std::uint32_t dest_row, c
     using namespace hal::counters::rwc;
     // The Dest row counter moves one face per face. SETRWC steps at most 15 rows, so a 16-row face is two half steps,
     // each through the CR: SFPI's own row steps inside the face do not count. LeftFaces moves two faces per call: the
-    // one it ran on and the one to its right, which it skips.
+    // one it ran on and the one to its right, which it skips. TopFaces moves one face per call and stops after
+    // faces 0 and 1: faces 2 and 3 are below them in Dest, and the next tile re-bases the row counter anyway.
     constexpr VecWalk walk                 = vec_walk(P);
     constexpr std::uint32_t faces_per_call = walk == VecWalk::LeftFaces ? 2 : 1;
-    constexpr std::uint32_t calls          = P.num_faces / faces_per_call;
+    constexpr std::uint32_t calls          = walk == VecWalk::TopFaces ? P.num_faces / 2 : P.num_faces / faces_per_call;
     constexpr std::uint32_t half_face      = P.face_r_dim / 2;   // two steps per face
     constexpr std::uint32_t half_steps     = 2 * faces_per_call; // per call
     static_assert(half_face <= vec_max_rwc_step, "a half face must fit one SETRWC step");
