@@ -565,6 +565,9 @@ def test_nearest_upsample_with_uneven_input_shards(
         ([1, 128, 16, 8], 0.5, 2.0),
         # Typical ML shapes
         ([1, 64, 28, 28], 2.5, 2.5),
+        ([1, 32, 1000, 1], 1.4999999, 1.0),
+        ([1, 32, 1000, 1], 1.5000001, 1.0),
+        ([1, 32, 101, 1], 1.7, 1.0),
     ],
 )
 def test_upsample_nearest_float_interleaved(device, input_shape, scale_factor_h, scale_factor_w):

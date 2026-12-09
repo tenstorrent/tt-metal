@@ -164,8 +164,8 @@ UpsampleOperation::tensor_return_value_t UpsampleOperation::create_output_tensor
 
 ttnn::Tensor upsample(
     const ttnn::Tensor& input_tensor,
-    const float scale_factor_h,
-    const float scale_factor_w,
+    const double scale_factor_h,
+    const double scale_factor_w,
     const std::string& mode,
     const MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config,

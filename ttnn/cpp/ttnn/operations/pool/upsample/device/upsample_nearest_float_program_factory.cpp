@@ -53,12 +53,10 @@ ttnn::device_operation::ProgramArtifacts UpsampleNearestFloatProgramFactory::cre
         std::memcpy(&u, &f, sizeof(u));
         return u;
     };
-    const std::uint32_t reciprocal_scale_h_bits =
-        float_bits(operations::pool::upsample::compute_upsample_nearest_reciprocal(
-            input_height, operation_attributes.scale_factor_h));
-    const std::uint32_t reciprocal_scale_w_bits =
-        float_bits(operations::pool::upsample::compute_upsample_nearest_reciprocal(
-            input_width, operation_attributes.scale_factor_w));
+    const std::uint32_t reciprocal_scale_h_bits = float_bits(
+        operations::pool::upsample::compute_upsample_nearest_reciprocal(operation_attributes.scale_factor_h));
+    const std::uint32_t reciprocal_scale_w_bits = float_bits(
+        operations::pool::upsample::compute_upsample_nearest_reciprocal(operation_attributes.scale_factor_w));
 
     // Work distribution - Total work units = N * H_out * W_out (one output stick per work unit)
     const std::uint32_t total_pages_in_output = output_tensor.buffer()->num_pages();
