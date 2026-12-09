@@ -364,8 +364,25 @@ def main():
            "busy_ms": round(busy, 2), "gap_ms": round(gap, 2), "outside_ms": round(outside, 2), "wall_ms": round(sm["wall"], 2),
            "overlap_ms": round(sm["over"], 2), "span_ms": round(sm["span"], 2),
            "span_max_ms": round(sm["span_max"], 2), "unprofiled_ms": a.unprofiled_ms, "overhead_ms": round(over, 2)}
+    # Per chip: the rate of its counter and its own sum of each bucket and section, to read what a chip-to-chip skew
+    # follows (a gather waits for the slowest chip's last op: a chip that is early there shows the wait as op time).
+    cb = []
+    for k in used:
+        d, j = sub[k], sub[k].g - fw[k][0] - shift
+        x = pd.concat([(d.groupby([d.dev, j.map(dict(zip(t.j, t[c])))]).ns.sum() / 1e6).unstack(fill_value=0.0) for c in ("bucket", "where")], axis=1)
+        x["rate"] = d.groupby("dev").apply(lambda v: float((v.c1 - v.c0).sum()) / float(v.ns.sum()))
+        cb.append(x)
+    cb = pd.concat(cb).groupby(level=0).median().sort_values("rate")
+    P()
+    P(f"CHIPS, ms a forward of a chip's own ops, the {len(cb)} chips ordered by their counter's rate (cycles per ns, "
+      f"{cb.rate.iloc[0]:.4f} to {cb.rate.iloc[-1]:.4f}):")
+    P("  Pearson r with the rate, slowest-rate chip, mean of the 4 slowest, mean of all, mean of the 4 fastest, fastest-rate chip")
+    for c in [c for c in cb.columns if c != "rate"]:
+        v = cb[c]
+        P(f"  {str(c)[:58]:58s} {np.corrcoef(cb.rate, v)[0, 1]:+6.2f} {v.iloc[0]:9.2f} {v.iloc[:4].mean():9.2f} {v.mean():9.2f} {v.iloc[-4:].mean():9.2f} {v.iloc[-1]:9.2f}")
     if a.out:
         t.to_csv(a.out + ".ids.csv", index=False)
+        cb.to_csv(a.out + ".chips.csv")
         json.dump(res, open(a.out + ".json", "w"), indent=1)
         open(a.out + ".txt", "w").write("\n".join(lines) + "\n")
     print("\n".join(lines))
