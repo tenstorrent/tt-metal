@@ -347,7 +347,9 @@ case "${MODEL}" in
     # capture whose 8192-token prompt the producer pushes; three whole chunks of it are pushed and PCC'd.
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral_large_4_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/mistral_large_4_4x4.json"
-    PCC_THRESHOLD=0.85
+    # First run (bh-glx-120-b06u02, 130 W, 2026-12-09): min KVPE PCC 0.9943 on rank 0 and 0.9804 on rank 1 (layer 66's
+    # nope half; error grows with depth). 0.97 leaves ~0.01 for run-to-run spread, which one run does not measure.
+    PCC_THRESHOLD=0.97
     GOLDEN_LEN=7680
     REQUEST_LEN=${GOLDEN_LEN}
     PRODUCER_ENV="export PREFILL_PCC_GOLDEN_LEN=${GOLDEN_LEN};"
