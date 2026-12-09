@@ -26,7 +26,7 @@ Run dir of the first run: tt-project/state/runs/6305. Times are EST (host logs a
 ## Device proof (step 3): design
 
 Lane yyz2-d30u08, folder /mnt/raid/smarton/fasth3-d30u08, build-a29b7b89691c (the build key of base and both heads).
-Already staged there: tree-e6b750851e27, tree-a3bcb6465a02. To stage: tree-3677a43b07ae, tree-c1c2bd5c8ad3,
+Staged by stage1654.sh: tree-a3bcb6465a02, tree-c1c2bd5c8ad3,
 bin/job1654.sh, in/drive_flash1654.py, tasks/t1654-*.env, in/frames/ex4-{first,last}-z768x1344.png (from
 /home/smarton/fasth3/data/t1622/frames on blx04) and ex4-{first,last}-z1344x768.png (copies of ex4-{first,last}.png).
 
@@ -59,5 +59,18 @@ decision; the unrelated failing commit hook; the landing race with task 1633.
 
 ## State
 
-- 10:40 EST: nothing staged on the lane, no device job started, nothing landed. Next: write tt-project/t1654/
-  scripts, stage, ledger entry, launch the chain.
+- Landing head: c1c2bd5c8ad3c0e59deacc8f1fcaf769ed0edace (branch `t1654-h2`, worktree `<run dir 6305>/h2`) = the code
+  commit 3677a43b07ae cherry-picked onto a3bcb6465a02 (task 1633's landing, the origin/ltx-rt tip at 10:42 EST 12-09).
+  276 CPU tests pass on it. The land branch must point at this very commit (the proof runs on it).
+- Proof scripts: tt-project/t1654/ (stage1654.sh, hold1654.sh, proof1654.sh, verdict1654.py, undo1654.sh, lane/).
+  Base = a3bcb6465a02, head = c1c2bd5c8ad3, build-a29b7b89691c, lane yyz2-d30u08.
+- Staged on the lane (change ledger #8715 and #8716, undo `bash /home/smarton/fasth3/data/t1654/undo1654.sh`):
+  tree-a3bcb6465a02, tree-c1c2bd5c8ad3, bin/job1654.sh, in/drive_flash1654.py, tasks/t1654-{base,base-off,head}.env,
+  in/frames/ex4-{first,last}-z{768x1344,1344x768}.png.
+- 10:44 EST: first chain `proof1654` ended at once with rc 3: the base tree was not on the lane (no device time used).
+- 10:53 EST: base tree staged, chain relaunched as `proof1654b` from /home/smarton/fasth3/data/t1654:
+  log and rc in tt-project/state/runs/6305/proof1654b.{log,rc}; last log line `PROOF1654 DONE rc=<n>`
+  (0 both proofs hold, 5 a proof fails, 9 ltx-rt moved: rebase first, 3 a staged file is missing).
+  Records: /home/smarton/fasth3/data/t1654/out/t1654-{a,b}-{base,head}/, verdict /home/smarton/fasth3/data/t1654/out/VERDICT.txt.
+- Next: when the rc file is there, read VERDICT.txt; rc 0: copy it to tt-project/t1654/VERDICT.txt, commit, then step 4
+  (land branch at c1c2bd5c8ad3, checks, push, notes, serve file, receipt for o569, undo + close #8715 and #8716).
