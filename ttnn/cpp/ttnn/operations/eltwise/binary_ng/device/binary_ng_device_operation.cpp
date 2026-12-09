@@ -162,33 +162,20 @@ void validate_sub_core_grids_contain_shard_cores(
 
     const auto& worker_grid = attributes.sub_core_grids.value();
 
-    // A sharded tensor may carry a legacy 2-D ShardSpec or an NdShardSpec; only the former has a grid.
-    auto shard_grid_of = [](const Tensor& tensor) -> std::optional<CoreRangeSet> {
-        const auto& memory_config = tensor.memory_config();
-        if (memory_config.shard_spec().has_value()) {
-            return memory_config.shard_spec()->grid;
-        }
-        if (memory_config.nd_shard_spec().has_value()) {
-            return memory_config.nd_shard_spec()->grid;
-        }
-        return std::nullopt;
-    };
-
-    auto check = [&worker_grid, &shard_grid_of](const Tensor& tensor, const char* name) {
-        if (not tensor.memory_config().is_sharded()) {
+    auto check = [&worker_grid](const Tensor& tensor, const char* name) {
+        if (!tensor.memory_config().is_sharded()) {
             return;
         }
-        auto shard_grid = shard_grid_of(tensor);
-        if (not shard_grid.has_value()) {
-            return;
-        }
+        const auto& shard_spec = tensor.memory_config().shard_spec();
+        TT_FATAL(shard_spec.has_value(), "Native L1 sharding requires a 2-D shard spec for {}", name);
+        const auto& shard_grid = shard_spec->grid;
         TT_FATAL(
-            worker_grid.contains(*shard_grid),
+            worker_grid.contains(shard_grid),
             "sub_core_grids {} must contain all shard cores of {} ({}); a grid that misses a shard core leaves "
             "that shard without a kernel, so its output is never written",
             worker_grid.str(),
             name,
-            shard_grid->str());
+            shard_grid.str());
     };
 
     check(input_tensor_a, "the LHS operand");
@@ -493,8 +480,6 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
                 "RHS operand must be either sharded or interleaved");
         }
     }
-
-    validate_sub_core_grids_contain_shard_cores(attributes, tensor_args);
 }
 
 void BinaryNgDeviceOperation::validate_on_program_cache_hit(
