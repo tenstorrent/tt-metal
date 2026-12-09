@@ -90,3 +90,51 @@ What is judged: HyperFlow Flash (VideoRebirthAI/hyperflow-h3-flash, fl2va_bf16) 
    pairs and TABLE.txt to `/home/smarton/fasth3/private/flash/text-rung-shapes/`.
 4. `ttp note "ROWS ..."` one line per shape; note to sulphur (checked shapes with seconds, unchecked ones; its answer
    to a8e78dfbf7cf6e75); `ttp obligation receipt o569`; result.json with `message`, `no_push`.
+
+## State at 00:42 EST 12-09 (on15 rows in, off15 running, after-scripts waiting)
+- blx04 job 359 (on15, label `flashon-t1584-15`): 00:27:36 to 00:31:45 EST, completed, exit 0, 237 s. Rows, rung on
+  (served keys), commit 632e733c6260, seed 44, mo prompt, packed 109151 tokens, bucket 109568, box blx04:
+  - 15 s 1536x672: call 26.359 s = 6 x 3.980 forwards (23.880) + set-up 0.205 + VAE 2.074 + encoder 0.002 +
+    audio 0.072 + other 0.126; export 0.372 s; host load1 36.8; noise 0028930e5b34.
+  - 15 s 768x1344: call 27.592 s = 6 x 3.984 forwards (23.904) + set-up 0.065 + VAE 3.196 + encoder 0.203 +
+    audio 0.074 + other 0.150; export 0.380 s; host load1 43.3; noise 7ec1eb8fb340. Its VAE 3.2 s was read under a
+    host load of about 40: say so beside it; the forwards match the 1344x768 twin (3.98 s).
+- Still sheets of the two on clips (frames 0, 8, 24, 120, [240,] 361) in
+  `/home/smarton/fasth3/private/flash/text-rung-shapes/stills/on15-*-sheet.jpg`, viewed at 00:40 EST: both render a
+  sane scene (a man in a leather jacket walking past shop windows; portrait and wide framing fill the frame, no
+  darkening, no smear, no garbage frame in the six frames looked at). This is a first look only, not the rule read.
+- Job 361 (off15, `flashoff-t1584-15`): submitted 00:32:05 EST, waited 408 s behind ltx-host job 360 (another owner,
+  left alone), running since 00:38:52 EST. Then on14 and off14 (1 job each), one in the broker at a time.
+- `rows1584.py <on label> <off label>` (run from this folder with `python3 -I`): per token and arm the split
+  call_s = 6 x forward + set-up + vae + encoder + audio + other, export, host load, noise sha, then `on - off`.
+- `pair1584.sh <on label> <off label> <token> <out dir>`: `pair-<token>.mp4` (off left, on right, labelled; the x8
+  frame-step video below each), `pair-<token>.txt` (PSNR, PCC, luma at frames 0, 8, 24, 120, last for on and off, x8
+  difference means, start-noise equality). Runs its ffmpeg through fasth3-cpu itself.
+- `after1584.sh` (detached twice from run 6003): `after1584a` (AFTER1584_L=15) starts when
+  `/home/smarton/fasth3/data/t1526/out/flashoff-t1584-15/done` exists or the chain has ended; `after1584b`
+  (AFTER1584_L=14) when the chain has ended. Each writes `rows-<L>.txt`, the pairs, `stills/still-<tok>-N.jpg` and
+  `stills/crop-<tok>-f120.jpg` under `/home/smarton/fasth3/private/flash/text-rung-shapes/`, sends one seconds note
+  ("look pending") and ends with `AFTER1584 DONE`. rc files: `tt-project/state/runs/6003/after1584a.rc`, `after1584b.rc`.
+  The 15 s pair encodes may overlap the 14 s jobs (accepted for the 00:37 EST order: ROWS per shape at once); host
+  load is in each row.
+- Coordinator update of 00:37 EST (turn 6016.10): post `ROWS` per shape the minute its pair is read; lane
+  yyz2-d30u08 once `/mnt/raid/smarton/fasth3-d30u08/READY` exists (run under `ttp lock yyz2-d30u08 -- <cmd>`, both
+  arms of a pair in one run, at most 600 s, never a reset). Marker missing at 00:38 and 00:41 EST: pairs stay on blx04.
+- First pass on task 1526's 15 s 1344x768 pair (script test): on and off differ strongly frame by frame (luma PSNR
+  about 17 dB, PCC 0.67) with equal start noise: the two pad lengths give different pictures of the same scene, so
+  the look reads measures, difference videos and crops, not pixel equality.
+
+## Exact next step (replaces the list above)
+1. `after1584a.rc` exists: read `rows-15.txt`, `pair-mos-z768x1344-n362-f6-t-s44.txt`,
+   `pair-mos-z1536x672-n362-f6-t-s44.txt`, the stills and crops; judge by the rule lines (x8 difference means on
+   against off, luma on against off within 1.0 grey level at frames 0, 8, 24, 120, detail in the crops, no darkening,
+   smear or shimmer the off arm lacks); `ttp note "ROWS ..."` for each 15 s shape at once (seconds on and off with
+   the box, the verdict).
+2. `after1584b.rc` exists: the same for the three 14 s shapes (`rows-14.txt`). 14 s arms not run (RESULT-1584.txt says
+   `not-run`): report them as not checked, or run them on yyz2-d30u08 if its READY marker exists.
+3. `TABLE.txt` there (shape, tokens, rung, seconds on and off with the split, job ids, host load, verdict; task
+   1560's 15 s 1344x768 row 26.13 s on, 28.01 s off for reference; rendered on 632e733c6260, tip ba296b215de6 adds
+   one Python-only decode commit that does not touch the rung).
+4. Note to sulphur (checked shapes with seconds, unchecked ones; its answer to a8e78dfbf7cf6e75:
+   `ttp note --status a8e78dfbf7cf6e75`); a miss names the smallest change (key the rung to the shapes that pass);
+   `ttp obligation receipt o569 "<evidence>"`; result.json `done` with `message`, `no_push`; `tp-commit --check`.
