@@ -54,7 +54,7 @@ r = {
          "result": "check reads BUSY (exit 75) until the lane is opened"},
         {"title": "worker-ready gate (/health device_ready and worker_up) beside sulphur's idle check", "outcome": "kept",
          "result": "7 cases on a stub: true/true passes, false, missing, not JSON and no answer are BUSY (exit 75)"},
-        {"title": "task 1598's stop path ported into job1599.sh (stop file, SIGTERM at 4 s, stack dump at 8 s, no SIGKILL, no timeout(1))",
+        {"title": "task #1598's stop path ported into job1599.sh (stop file, SIGTERM at 4 s, stack dump at 8 s, no SIGKILL, no timeout(1))",
          "outcome": "kept",
          "result": "stoptest1599.sh, stub driver, no device: 3 of 3 cases end with the driver's own close, exit 0; staged on the box only by open1599.sh open, after the STOPPATH line"},
     ],
@@ -73,7 +73,7 @@ if mode == "waiting":
             "89873ce2fd76d25b, 8f87da30dff21360, d5b42ce215252d3b). Its newest notes, read 06:28 EST 12-09 (b72fb8c1f33e17a6, "
             "7972095bbe1be582), free f202 only and say f302 still gets one more update, about 07:30-08:30 EST; its Flash "
             "proof on f302 (task 9870) has not run. Its tasks at " + now + ": " + states + ". "
-            "(2) After job 526 on f202 no job goes out before task 1598's stop path is proven on a box of ours (task 1639, "
+            "(2) After job 526 on f202 no job goes out before task #1598's stop path is proven on a box of ours (task #1639, "
             "note line `STOPPATH: ok <commit>`). Our job body now carries that stop path (the stop goes to the driver as a "
             "stop file, SIGTERM after 4 s, a stack dump at 8 s, never SIGKILL, no timeout(1) around the driver); "
             "stoptest1599.sh ran it against a stub driver here with no device: the broker's SIGTERM, a driver deaf for "
@@ -85,14 +85,14 @@ if mode == "waiting":
             "the box was not touched in this run. "
             + proof + gate + ret
         ),
-        "waiting_for": "sulphur's note that f302 is free (after its update of f302 and its task 9870) and task 1639's STOPPATH line",
+        "waiting_for": "sulphur's note that f302 is free (after its update of f302 and its task 9870) and task #1639's STOPPATH line",
         "retry_after_s": 1800,
         "retry_when": T + "/open1599.sh probe",
         "wake_tier": "light",
         "wait_kind": "external",
         "eta": "2026-12-09T08:30:00-05:00",
         "eta_basis": "sulphur's note b72fb8c1f33e17a6: f302's update 'about 07:30-08:30 EST', its Flash proof after it "
-                     "(conservative 10:30 EST); task 1639 runs now; the probe also passes at " + late_s,
+                     "(conservative 10:30 EST); task #1639 runs now; the probe also passes at " + late_s,
         "next_step": (
             "Read sulphur's notes newer than message " + seen + ": `tt-project/harness/bin/ttp said --notes --days 1 -n 8 "
             "f302`. If one says f302 is free for FastH3: `tt-project/t1599/open1599.sh open <that note's id>` (it checks "
