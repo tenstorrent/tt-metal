@@ -47,7 +47,7 @@ void kernel_main() {
         tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
         AddOp::unpack(dfb_in1);
         AddOp::pack(dfb_out);
-        AddOp::tile(/*dst_index=*/1);
+        AddOp::tile(/*idst=*/1);
         tile_regs_return<DstClient::MATH, DstClient::SFPU>();
 
         tile_regs_commit();
