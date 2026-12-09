@@ -5,9 +5,8 @@
 //   tt-run-guard <launcher pid> [<signal tool>] [--stop-grace <s>]
 //               [--expected-ranks <count> [--launch-timeout <s>]]
 //
-// tt-run relays JSON checkpoint reports on stdin. The launch deadline starts when the guard starts and covers
-// both starting the programs and completing any pending MPI initialization. The guard reports a timeout as JSON,
-// and tt-run stops the job and returns 242.
+// tt-run relays JSON checkpoint reports on stdin. The guard gives the rank programs one deadline to start.
+// If any are missing at the deadline, the guard reports them and tt-run stops the job with exit code 242.
 //
 // The guard tt-run starts next to the launcher, so the job still stops gracefully when tt-run itself is killed
 // (SIGKILL, an abort, a crash): tt-run cannot act then, and the launcher outlives it in a session of its own. While it
@@ -46,7 +45,6 @@
 #include <cstring>
 #include <glob.h>
 #include <poll.h>
-#include <set>
 #include <sstream>
 #include <sys/wait.h>
 #include <thread>
@@ -286,28 +284,18 @@ int guard(int argc, char** argv) {
     using Clock = std::chrono::steady_clock;
     const auto started_at = Clock::now();
     std::vector<std::string> rank_hosts(launch_timeout > 0 && expected_ranks > 0 ? expected_ranks : 0);
-    std::set<size_t> mpi_init_pending;
     size_t ranks_up = 0;
     std::string said;
     char buf[4096];
     for (;;) {
-        const bool waiting_for_programs = ranks_up < rank_hosts.size();
-        if (waiting_for_programs || !mpi_init_pending.empty()) {
+        if (ranks_up < rank_hosts.size()) {
             const double remaining = launch_timeout - std::chrono::duration<double>(Clock::now() - started_at).count();
             if (remaining <= 0) {
-                RankReport timeout{
-                    waiting_for_programs ? RankReportCode::LAUNCH_TIMEOUT : RankReportCode::MPI_INIT_TIMEOUT,
-                    host_name(),
-                    {},
-                    -1,
-                    242};
+                RankReport timeout{RankReportCode::LAUNCH_TIMEOUT, host_name(), {}, -1, 242};
                 std::string up;
                 for (size_t rank = 0; rank < rank_hosts.size(); ++rank) {
                     const auto& host = rank_hosts[rank];
-                    if (!waiting_for_programs && !mpi_init_pending.contains(rank)) {
-                        continue;
-                    }
-                    auto& list = waiting_for_programs && !host.empty() ? up : timeout.detail;
+                    auto& list = host.empty() ? timeout.detail : up;
                     if (!list.empty()) {
                         list += ", ";
                     }
@@ -317,20 +305,13 @@ int guard(int argc, char** argv) {
                     }
                 }
                 std::ostringstream message;
-                if (waiting_for_programs) {
-                    message
-                        << (rank_hosts.size() - ranks_up) << " of " << rank_hosts.size()
+                message << (rank_hosts.size() - ranks_up) << " of " << rank_hosts.size()
                         << " ranks never started within --launch-timeout " << launch_timeout << " s (ranks "
                         << timeout.detail << "; started: " << (up.empty() ? "none" : up)
                         << "): a host's daemon did not complete the launch, or the program could not be started there";
-                } else {
-                    message << "MPI_Init_thread did not finish within --launch-timeout " << launch_timeout
-                            << " s (ranks " << timeout.detail << ")";
-                }
                 timeout.message = message.str();
                 write_guard_report(encode_rank_report(timeout).c_str());
                 rank_hosts.clear();
-                mpi_init_pending.clear();
             } else {
                 pollfd input{STDIN_FILENO, POLLIN, 0};
                 const int wait_ms =
@@ -358,19 +339,11 @@ int guard(int argc, char** argv) {
                     continue;
                 }
                 const auto rank = static_cast<size_t>(checkpoint->rank);
-                if (rank < rank_hosts.size()) {
-                    if (checkpoint->code == RankReportCode::PROGRAM_STARTED &&
-                        *checkpoint->checkpoint_state == rank_control::CheckpointState::REACHED &&
-                        !checkpoint->host.empty() && rank_hosts[rank].empty()) {
-                        rank_hosts[rank] = checkpoint->host;
-                        ++ranks_up;
-                    } else if (checkpoint->code == RankReportCode::MPI_INITIALIZATION && !rank_hosts[rank].empty()) {
-                        if (*checkpoint->checkpoint_state == rank_control::CheckpointState::ENTERED) {
-                            mpi_init_pending.insert(rank);
-                        } else if (*checkpoint->checkpoint_state == rank_control::CheckpointState::COMPLETED) {
-                            mpi_init_pending.erase(rank);
-                        }
-                    }
+                if (rank < rank_hosts.size() && checkpoint->code == RankReportCode::PROGRAM_STARTED &&
+                    *checkpoint->checkpoint_state == rank_control::CheckpointState::REACHED &&
+                    !checkpoint->host.empty() && rank_hosts[rank].empty()) {
+                    rank_hosts[rank] = checkpoint->host;
+                    ++ranks_up;
                 }
                 write_guard_report(line.c_str());
             }
