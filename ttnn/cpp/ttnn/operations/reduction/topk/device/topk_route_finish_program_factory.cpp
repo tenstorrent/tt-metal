@@ -40,6 +40,7 @@
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
@@ -100,13 +101,15 @@ FinishWorkSplit compute_work_split(const Tensor& input, const Tensor& indices) {
     return split;
 }
 
-// (Re)computes every runtime arg from the tensors. Called by create() and, on cache hits, by
-// override_runtime_arguments(); the program hash pins every structural input (core partition,
-// K_t/W_t, page sizes, index dtype), so only addresses and the logical-R/k_rounded clamps can
-// differ here.
+// create_descriptor pushes the kernels in this order; override_runtime_arguments addresses them by index.
+constexpr uint32_t reader_kernel_idx = 0;
+constexpr uint32_t writer_kernel_idx = 1;
+
+// Re-applies every runtime arg from the tensors on a cache hit; the program hash pins every structural
+// input (core partition, K_t/W_t, page sizes, index dtype), so only addresses and the logical-R/k_rounded
+// clamps can differ here. Mirrors create_descriptor's per-core loop.
 void set_runtime_args(
     tt::tt_metal::Program& program,
-    const TopkRouteFinishSharedVariables& shared,
     const Tensor& input,
     const Tensor& indices,
     const Tensor& values_out,
@@ -118,14 +121,14 @@ void set_runtime_args(
     const uint32_t logical_rows = input.logical_shape()[-2];
 
     uint32_t start_unit = 0;
-    for (uint32_t i = 0; i < shared.cores.size(); ++i) {
-        const CoreCoord& core = shared.cores[i];
-        const bool is_cliff = unit_split.nblocks_per_core_cliff > 0 && i + 1 == shared.cores.size();
+    for (uint32_t i = 0; i < unit_split.ncores; ++i) {
+        const CoreCoord core{i % grid.x, i / grid.x};
+        const bool is_cliff = unit_split.nblocks_per_core_cliff > 0 && i + 1 == unit_split.ncores;
         const uint32_t nunits_this_core = is_cliff ? unit_split.nblocks_per_core_cliff : unit_split.nblocks_per_core;
 
         tt::tt_metal::SetRuntimeArgs(
             program,
-            shared.reader_kernel_id,
+            reader_kernel_idx,
             core,
             {input.mesh_buffer().address(),    // src_addr (TILE bf16 logits)
              indices.mesh_buffer().address(),  // idx_addr (RM u32 sticks)
@@ -137,7 +140,7 @@ void set_runtime_args(
 
         tt::tt_metal::SetRuntimeArgs(
             program,
-            shared.writer_kernel_id,
+            writer_kernel_idx,
             core,
             {values_out.mesh_buffer().address(),   // dst values
              indices_out.mesh_buffer().address(),  // dst indices
@@ -155,16 +158,18 @@ void set_runtime_args(
 
 }  // namespace
 
-TopkRouteFinishProgramFactory::cached_program_t TopkRouteFinishProgramFactory::create(
+tt::tt_metal::ProgramDescriptor TopkRouteFinishProgramFactory::create_descriptor(
     const operation_attributes_t& /*operation_attributes*/,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value) {
+    using tt::tt_metal::CBDescriptor;
+    using tt::tt_metal::CBFormatDescriptor;
+    using tt::tt_metal::KernelDescriptor;
+
     const auto& input = tensor_args.input_tensor;
     const auto& indices = tensor_args.indices_tensor;
     const Tensor& values_out = std::get<0>(tensor_return_value);
     const Tensor& indices_out = std::get<1>(tensor_return_value);
-
-    auto program = tt::tt_metal::CreateProgram(*input.device());
 
     const auto split = compute_work_split(input, indices);
     const auto grid = input.device()->compute_with_storage_grid_size();
@@ -177,40 +182,58 @@ TopkRouteFinishProgramFactory::cached_program_t TopkRouteFinishProgramFactory::c
     const uint32_t idx_half_bytes = (TILE_HW / 2) * idx_elem_bytes;  // 512 elements per face-pair
     const tt::DataFormat idx_format = split.index_is_u32 ? tt::DataFormat::UInt32 : tt::DataFormat::UInt16;
 
+    tt::tt_metal::ProgramDescriptor desc;
+
     // Per-RISC private scratch (a stick-stage + bounce pair for EACH data-movement RISC),
     // allocated as 1-page CBs (never pushed/popped, so the write pointer stays at the
     // base). CB bases are aligned to the DRAM alignment (64 B) by the program CB
     // allocator, which the 64 B bounce slots and 128 B stick rows rely on.
     constexpr uint32_t stick_cb_bytes = stick_rows_per_risc * stick_segment_bytes;
     for (const auto stick_cb_index : {reader_stick_cb_index, writer_stick_cb_index}) {
-        const auto stick_stage_cb_config =
-            tt::tt_metal::CircularBufferConfig(stick_cb_bytes, {{stick_cb_index, tt::DataFormat::UInt32}})
-                .set_page_size(stick_cb_index, stick_cb_bytes);
-        tt::tt_metal::CreateCircularBuffer(program, all_cores, stick_stage_cb_config);
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = stick_cb_bytes,
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(stick_cb_index),
+                .data_format = tt::DataFormat::UInt32,
+                .page_size = stick_cb_bytes}}},
+        });
     }
 
     for (const auto bounce_cb_index : {reader_bounce_cb_index, writer_bounce_cb_index}) {
-        const auto bounce_cb_config =
-            tt::tt_metal::CircularBufferConfig(
-                bounce_slots * bounce_slot_bytes, {{bounce_cb_index, tt::DataFormat::Float16_b}})
-                .set_page_size(bounce_cb_index, bounce_slots * bounce_slot_bytes);
-        tt::tt_metal::CreateCircularBuffer(program, all_cores, bounce_cb_config);
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = bounce_slots * bounce_slot_bytes,
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(bounce_cb_index),
+                .data_format = tt::DataFormat::Float16_b,
+                .page_size = bounce_slots * bounce_slot_bytes}}},
+        });
     }
 
     // Reader -> writer staging: one page per face-pair half, double-buffered. The page byte
     // layout is EXACTLY the output tile's face-pair range, so the writer issues one
     // contiguous write per page.
-    const auto values_cb_config =
-        tt::tt_metal::CircularBufferConfig(2 * value_half_bytes, {{values_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(values_cb_index, value_half_bytes);
-    tt::tt_metal::CreateCircularBuffer(program, all_cores, values_cb_config);
+    desc.cbs.push_back(CBDescriptor{
+        .total_size = 2 * value_half_bytes,
+        .core_ranges = all_cores,
+        .format_descriptors = {{CBFormatDescriptor{
+            .buffer_index = values_cb_index, .data_format = tt::DataFormat::Float16_b, .page_size = value_half_bytes}}},
+    });
 
-    const auto indices_cb_config =
-        tt::tt_metal::CircularBufferConfig(2 * idx_half_bytes, {{indices_cb_index, idx_format}})
-            .set_page_size(indices_cb_index, idx_half_bytes);
-    tt::tt_metal::CreateCircularBuffer(program, all_cores, indices_cb_config);
+    desc.cbs.push_back(CBDescriptor{
+        .total_size = 2 * idx_half_bytes,
+        .core_ranges = all_cores,
+        .format_descriptors = {{CBFormatDescriptor{
+            .buffer_index = indices_cb_index, .data_format = idx_format, .page_size = idx_half_bytes}}},
+    });
 
-    std::vector<uint32_t> reader_compile_args = {
+    KernelDescriptor reader_kernel;
+    reader_kernel.kernel_source =
+        "ttnn/cpp/ttnn/operations/reduction/topk/device/kernels/dataflow/reader_topk_route_finish_gather.cpp";
+    reader_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    reader_kernel.core_ranges = all_cores;
+    reader_kernel.compile_time_args = {
         split.k_tiles,
         split.width_tiles,
         reader_stick_cb_index,
@@ -218,15 +241,16 @@ TopkRouteFinishProgramFactory::cached_program_t TopkRouteFinishProgramFactory::c
         values_cb_index,
         indices_cb_index,
         split.index_is_u32 ? 1u : 0u};
-    tt::tt_metal::TensorAccessorArgs(*input.buffer()).append_to(reader_compile_args);
-    tt::tt_metal::TensorAccessorArgs(*indices.buffer()).append_to(reader_compile_args);
-    auto reader_kernel = tt::tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/reduction/topk/device/kernels/dataflow/reader_topk_route_finish_gather.cpp",
-        all_cores,
-        tt::tt_metal::ReaderDataMovementConfig(reader_compile_args));
+    tt::tt_metal::TensorAccessorArgs(*input.buffer()).append_to(reader_kernel.compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(*indices.buffer()).append_to(reader_kernel.compile_time_args);
+    reader_kernel.config = tt::tt_metal::ReaderConfigDescriptor{};
 
-    std::vector<uint32_t> writer_compile_args = {
+    KernelDescriptor writer_kernel;
+    writer_kernel.kernel_source =
+        "ttnn/cpp/ttnn/operations/reduction/topk/device/kernels/dataflow/writer_topk_route_finish_tiles.cpp";
+    writer_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    writer_kernel.core_ranges = all_cores;
+    writer_kernel.compile_time_args = {
         split.k_tiles,
         split.width_tiles,
         values_cb_index,
@@ -236,39 +260,59 @@ TopkRouteFinishProgramFactory::cached_program_t TopkRouteFinishProgramFactory::c
         value_half_bytes,
         idx_half_bytes,
         split.index_is_u32 ? 1u : 0u};
-    tt::tt_metal::TensorAccessorArgs(*values_out.buffer()).append_to(writer_compile_args);
-    tt::tt_metal::TensorAccessorArgs(*indices_out.buffer()).append_to(writer_compile_args);
-    tt::tt_metal::TensorAccessorArgs(*input.buffer()).append_to(writer_compile_args);
-    tt::tt_metal::TensorAccessorArgs(*indices.buffer()).append_to(writer_compile_args);
-    auto writer_kernel = tt::tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/reduction/topk/device/kernels/dataflow/writer_topk_route_finish_tiles.cpp",
-        all_cores,
-        tt::tt_metal::WriterDataMovementConfig(writer_compile_args));
+    tt::tt_metal::TensorAccessorArgs(*values_out.buffer()).append_to(writer_kernel.compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(*indices_out.buffer()).append_to(writer_kernel.compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(*input.buffer()).append_to(writer_kernel.compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(*indices.buffer()).append_to(writer_kernel.compile_time_args);
+    writer_kernel.config = tt::tt_metal::WriterConfigDescriptor{};
+
+    const uint32_t logical_rows = input.logical_shape()[-2];
 
     // split_blocks_for_tilize(CoreCoord, ...) places core i at (i % grid.x, i / grid.x), cliff
     // last; enumerate in that exact order so the contiguous unit partition lines up.
-    std::vector<CoreCoord> cores;
-    cores.reserve(unit_split.ncores);
+    uint32_t start_unit = 0;
     for (uint32_t i = 0; i < unit_split.ncores; ++i) {
-        cores.push_back(CoreCoord{i % grid.x, i / grid.x});
+        const CoreCoord core{i % grid.x, i / grid.x};
+        const bool is_cliff = unit_split.nblocks_per_core_cliff > 0 && i + 1 == unit_split.ncores;
+        const uint32_t nunits_this_core = is_cliff ? unit_split.nblocks_per_core_cliff : unit_split.nblocks_per_core;
+
+        reader_kernel.emplace_runtime_args(
+            core,
+            {input.buffer(),    // src_addr (TILE bf16 logits)
+             indices.buffer(),  // idx_addr (RM u32 sticks)
+             start_unit,
+             nunits_this_core,
+             logical_rows,               // R (per-unit valid-row clamp)
+             split.row_tiles_per_batch,  // R_p / 32 (unit -> batch decomposition)
+             split.k_rounded});          // per-unit valid-column clamp
+        writer_kernel.emplace_runtime_args(
+            core,
+            {values_out.buffer(),   // dst values
+             indices_out.buffer(),  // dst indices
+             start_unit,
+             nunits_this_core,
+             input.buffer(),             // src_addr (TILE bf16 logits, writer's gather rows)
+             indices.buffer(),           // idx_addr (RM u32 sticks, writer's gather rows)
+             logical_rows,               // R (per-unit valid-row clamp)
+             split.row_tiles_per_batch,  // R_p / 32 (unit -> batch decomposition)
+             split.k_rounded});          // per-unit valid-column clamp
+
+        start_unit += nunits_this_core;
     }
 
-    TopkRouteFinishSharedVariables shared{
-        .reader_kernel_id = reader_kernel, .writer_kernel_id = writer_kernel, .cores = std::move(cores)};
-    set_runtime_args(program, shared, input, indices, values_out, indices_out);
-
-    return cached_program_t{std::move(program), std::move(shared)};
+    desc.kernels.push_back(std::move(reader_kernel));
+    desc.kernels.push_back(std::move(writer_kernel));
+    return desc;
 }
 
 void TopkRouteFinishProgramFactory::override_runtime_arguments(
-    cached_program_t& cached_program,
+    tt::tt_metal::Program& program,
     const operation_attributes_t& /*operation_attributes*/,
     const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
+    tensor_return_value_t& tensor_return_value,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     set_runtime_args(
-        cached_program.program,
-        cached_program.shared_variables,
+        program,
         tensor_args.input_tensor,
         tensor_args.indices_tensor,
         std::get<0>(tensor_return_value),
