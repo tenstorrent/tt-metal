@@ -40,7 +40,7 @@ struct RotaryEmbeddingIndexedDeviceOperation {
         // reads rows, so no untilize follows. Needs concat_prefix and a rotary region covering the whole input.
         bool row_major_output = false;
         // The cores the program may run on (every worker core when unset): a sub-device's, beside other work.
-        std::optional<CoreRangeSet> sub_core_grids;
+        std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
     };
 
     struct tensor_args_t {
@@ -129,6 +129,6 @@ ttnn::Tensor rotary_embedding_indexed(
     uint32_t rotary_offset,
     const std::optional<ttnn::Tensor>& concat_prefix,
     bool row_major_output = false,
-    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
 }  // namespace ttnn::prim

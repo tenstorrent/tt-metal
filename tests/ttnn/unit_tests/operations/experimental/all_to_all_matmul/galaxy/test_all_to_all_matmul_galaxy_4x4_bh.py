@@ -272,6 +272,43 @@ def test_converse_4x4(mesh_device, axis, case, buf, concat_heads):
 
 
 @_blackhole
+def test_concat_heads_refuses_heads_sharded_on_other_axis_4x4(mesh_device, expect_error):
+    """concat_heads folds the heads into the width; heads also sharded along the other axis would have no label."""
+    axis, other = VARIANT_AXIS, 1 - VARIANT_AXIS
+    H, L, V = CONVERSE["glm_53"]
+    attn = torch.randn(1, H * G, T * G, L, dtype=torch.float32).to(torch.bfloat16)
+    w = (torch.randn(1, H * G, L, V, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+    attn_dims = [None, None]
+    attn_dims[axis], attn_dims[other] = 2, 1
+    w_dims = [None, None]
+    w_dims[other] = 1
+    attn_tt = ttnn.from_torch(
+        attn,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH, dims=tuple(attn_dims)),
+    )
+    w_tt = ttnn.from_torch(
+        w,
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH, dims=tuple(w_dims)),
+    )
+    kw = dict(
+        cluster_axis=axis,
+        topology=TOPOLOGY[layout()[axis]],
+        compute_kernel_config=fwd.compute_config(),
+        in_dim=2,
+        out_dim=1,
+    )
+    res = ttnn.experimental.all_to_all_matmul_resources(attn_tt, w_tt, **kw)
+    with expect_error(RuntimeError, "concat_heads needs the heads whole"):
+        ttnn.experimental.all_to_all_matmul(attn_tt, w_tt, resources=res, concat_heads=True, **kw)
+
+
+@_blackhole
 @pytest.mark.parametrize("axis", [0, 1])
 def test_wrong_topology_refused_4x4(mesh_device, axis, expect_error):
     """The topology that does not match the axis's wiring is refused before anything is built."""

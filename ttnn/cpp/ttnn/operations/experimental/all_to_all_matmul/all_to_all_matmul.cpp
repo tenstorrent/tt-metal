@@ -671,7 +671,7 @@ AllToAllMatmulResources all_to_all_matmul_resources(
     int32_t out_dim,
     int32_t row_blocks,
     BufferType semaphore_buffer_type,
-    const std::optional<CoreRangeSet>& core_grid) {
+    const std::optional<tt::tt_metal::CoreRangeSet>& core_grid) {
     if (semaphore_buffer_type != BufferType::L1 && semaphore_buffer_type != BufferType::L1_SMALL) {
         throw std::invalid_argument(fmt::format(
             "all_to_all_matmul_resources: semaphore_buffer_type={} not supported; supported: [L1, L1_SMALL]",

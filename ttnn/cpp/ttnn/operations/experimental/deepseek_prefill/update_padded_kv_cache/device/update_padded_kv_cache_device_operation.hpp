@@ -53,7 +53,7 @@ struct UpdatePaddedKvCacheDeviceOperation {
         uint32_t input_row_offset = 0;
         std::optional<uint32_t> input_rows;
         // The cores the program may run on (every worker core when unset): a sub-device's, beside other work.
-        std::optional<CoreRangeSet> sub_core_grids;
+        std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
     };
 
     struct tensor_args_t {
@@ -151,6 +151,6 @@ ttnn::Tensor update_padded_kv_cache(
     const std::optional<ttnn::Tensor>& scales = std::nullopt,
     uint32_t input_row_offset = 0,
     std::optional<uint32_t> input_rows = std::nullopt,
-    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
 }  // namespace ttnn::prim

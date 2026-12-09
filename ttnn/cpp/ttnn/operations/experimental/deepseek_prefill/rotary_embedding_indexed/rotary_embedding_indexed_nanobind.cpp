@@ -115,7 +115,7 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
             nb::arg("rotary_offset") = 0,
             nb::arg("concat_prefix") = std::nullopt,
             nb::arg("row_major_output") = false,
-            nb::arg("sub_core_grids") = std::nullopt),
+            nb::arg("sub_core_grids") = nb::none()),
         // Metadata form (traceable).
         ttnn::overload_t(
             nb::overload_cast<
@@ -146,7 +146,7 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
             nb::arg("rotary_offset") = 0,
             nb::arg("concat_prefix") = std::nullopt,
             nb::arg("row_major_output") = false,
-            nb::arg("sub_core_grids") = std::nullopt));
+            nb::arg("sub_core_grids") = nb::none()));
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::rotary_embedding_indexed::detail
