@@ -187,7 +187,7 @@ void HostRdmaDriver::drive_scheduled() {
     // here: each read is an ARC message).
     std::map<ChipId, double> aiclk_mhz;
     for (const HostRdmaFlow& flow : flows_) {
-        if (flow.beacon_addr == 0 && !aiclk_mhz.contains(flow.src_chip)) {
+        if (flow.schedule->poster == RdmaPoster::Host && flow.beacon_addr == 0 && !aiclk_mhz.contains(flow.src_chip)) {
             aiclk_mhz[flow.src_chip] = cluster.get_device_aiclk(flow.src_chip);
             TT_FATAL(aiclk_mhz[flow.src_chip] > 0, "host_rdma: chip {} reports no AICLK", flow.src_chip);
         }
