@@ -140,3 +140,34 @@ def test_tile_aligned_inputs_pass(device):
     for index, got in enumerate((q, k, v)):
         ref = t[..., 64 * index : 64 * index + 64].reshape(1, 32, 2, 32).transpose(1, 2)
         assert torch.equal(ttnn.to_torch(got), ref.to(torch.bfloat16))
+
+
+@pytest.fixture
+def isolate_program_cache(device):
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    yield
+    device.disable_and_clear_program_cache()
+
+
+@pytest.mark.parametrize("overpadded_input", ["q", "kv"])
+def test_runtime_rows_rejects_overpadding_after_cache_warmup(
+    device, isolate_program_cache, expect_error, overpadded_input
+):
+    q = torch.ones((1, 1, 32, 64), dtype=torch.bfloat16)
+    kv = torch.ones((1, 1, 32, 128), dtype=torch.bfloat16)
+    q_tensor = _put(device, q)
+    kv_tensor = _put(device, kv)
+    options = dict(num_heads=2, num_kv_heads=2, transpose_k_heads=False, runtime_rows=True)
+    ttnn.experimental.nlp_create_qkv_heads(q_tensor, kv_tensor, **options)
+    if overpadded_input == "q":
+        q_tensor = _tile(device, q, [1, 1, 64, 64])
+    else:
+        kv_tensor = _tile(device, kv, [1, 1, 64, 128])
+    # Give the inputs matching padded row counts without including rows in the cache key.
+    if overpadded_input == "q":
+        kv_tensor = _put(device, kv.repeat(1, 1, 2, 1))
+    else:
+        q_tensor = _put(device, q.repeat(1, 1, 2, 1))
+    with expect_error(RuntimeError, "extra tile padding"):
+        ttnn.experimental.nlp_create_qkv_heads(q_tensor, kv_tensor, **options)

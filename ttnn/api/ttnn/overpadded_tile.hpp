@@ -6,7 +6,6 @@
 
 #include <string_view>
 
-#include <tt-metalium/constants.hpp>
 #include <tt-metalium/math.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -25,16 +24,20 @@ inline void validate_no_overpadded_tile_input(const Tensor& input_tensor, std::s
     }
     const auto logical_shape = input_tensor.logical_shape();
     const auto padded_shape = input_tensor.padded_shape();
-    for (int offset = 1; offset <= 2; ++offset) {
-        const int dim = static_cast<int>(logical_shape.rank()) - offset;
-        const auto tile_aligned = tt::round_up(logical_shape[dim], tt::constants::TILE_HEIGHT);
+    const int padded_rank = static_cast<int>(padded_shape.rank());
+    const auto tile_shape = input_tensor.tensor_spec().tile().get_tile_shape();
+    for (int offset = 1; offset <= 2 && offset <= padded_rank; ++offset) {
+        const int logical_dim = static_cast<int>(logical_shape.rank()) - offset;
+        const int dim = padded_rank - offset;
+        const auto logical_extent = logical_dim >= 0 ? logical_shape[logical_dim] : 1U;
+        const auto tile_aligned = tt::round_up(logical_extent, tile_shape[2 - offset]);
         TT_FATAL(
             padded_shape[dim] <= tile_aligned,
             "Input tensor to {} has logical dimension {} of {} padded to {}, past the {} needed for whole tiles. "
             "Ops that size their output from the logical shape must not be given extra tile padding.",
             operation_name,
             dim,
-            logical_shape[dim],
+            logical_extent,
             padded_shape[dim],
             tile_aligned);
     }
