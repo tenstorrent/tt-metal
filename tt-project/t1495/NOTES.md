@@ -454,3 +454,34 @@ reboot -> launch both again (a new detach name each time).
   counts as another owner's process, in the chain's gate (go1495.sh) and in the on-box watchdog (watchdog1495.sh).
   Chains relaunched for it at 01:12 EST as go1495wm (W) and go1495ng (N); go1495wl and go1495nf are stopped.
   User's words of 01:10 EST (order o634, msg #4386): f201 gets the latest ltxserver set up to serve: no render of ours there.
+
+## Run 6064 (01:48-02:10 EST 12-09): Quad's yes for yyz2-d26u08, chain W fixed and relaunched
+
+- Update acted on: Quad's answer of 01:15 EST 12-09 (relayed by the coordinator): the CPU-only render may run on
+  yyz2-d26u08 on cores 40-63, nice 19, idle I/O class, no device access, beside its tray test; if Quad asks, pause at a
+  saved state (`touch /home/smarton/fasth3/data/t1495/stop-yyz2-d26u08` stops the driver, saved forwards kept).
+- 01:51 EST: `/home/smarton/fasth3/data/t1495/quad-ok-yyz2-d26u08` created (the chain's sign of Quad's yes: no lock
+  read, on-box watchdog off).
+- 01:52 EST: chain W (go1495wm, run 6029) ended rc 1: `go1495.sh: line 204: st: unbound variable`. With the quad-ok
+  file the shared-box gate passed every check for the first time, and the facts line read Quad's row variables that
+  are only set for the other boxes. Fixed with defaults in commit 7e5af5db638b (temp file renamed over the script).
+- 01:55 EST: W relaunched as `go1495wn` (run 6064: `tt-project/state/runs/6064/go1495wn.log` and `.rc`; chain pid in
+  `W/chain.pid`), FIND_S=172800. Chain N (`go1495ng`, run 6029) is unchanged and waits for W.
+- 01:56 and 02:00 EST: the gate refused yyz2-d26u08 only for "the cores 40-63 are not idle now": FastH3's own lane
+  job of task 1594 ran there (`job1594.sh flash b1-065526 570 flashon-d26b ...`, pytest at nice 5 on cores 0-63, at
+  most 570 s). The chain reads again every 240 s and starts arm W by itself at the first read with those cores idle
+  (avg <= 10 %, no core hot for 3 s). Once the render runs, the guard no longer reads the cores: a lane job that
+  starts later shares cores 40-63 with our nice-19 threads (its seconds rows carry the host load, about 24 more).
+- Checked for the shared path: `ttp occupancy yyz2-d26u08 --should-stop bean1495w` exits 1 (no stop); stage1495.sh,
+  job1495.sh, watch1495.sh and boxstat1495.sh take the folder from T1495, which go1495.sh's `set_t` exports;
+  job1495.sh allows cores 40-63 only in that folder. Never run end to end there: after the first start read
+  `W/go.log`, `W/stage-yyz2-d26u08.log` and `W/start-<job>.log` for a new error.
+- Not done for yyz2-d26u08 yet: clean1495.sh knows only /mnt/raid/smarton/fasth3-t1495. Clean-up there is the undo
+  of machine change #8478 (`ssh yyz2-d26u08 rm -rf /home/smarton/fasth3-d26u08/cpu1495`), then
+  `ttp machines change close 8478`.
+- If the cores gate never passes because lane jobs run back to back (W/progress says so for over an hour): let the
+  gate on the shared box leave out FastH3's own lane processes, as commit a3569f6fbbb1 did for the look gate, and
+  relaunch W under a new detach name.
+- Next step: by marker, as in "Run 6029" (P1-FRAMES: interim rows; CLIP: rows and look, outcome by Addendum 18,
+  clean-up, end notes to Quad; EXIT 7: launch again; EXIT 8: tail of W/go.log; chain gone: read the detach log,
+  fix, launch again under a new name). 0 clips, 0 saved forwards.
