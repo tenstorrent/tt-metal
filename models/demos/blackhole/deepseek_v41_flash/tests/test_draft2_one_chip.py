@@ -556,7 +556,8 @@ def case_xmm(md):
         ok_all = ok_all and eq
         _save("xmm", row)
         # D2_XMM_SWEEP="depth:chunk_kb:nt:senders;...": the same call timed (and bit-checked) with other xmm geometries (0 = default)
-        for sw in [v for v in os.environ.get("D2_XMM_SWEEP", "").split(";") if v and not SIM]:
+        sweep_modes = os.environ.get("D2_XMM_SWEEP_MODES", "head,headrm,wkv").split(",")
+        for sw in [v for v in os.environ.get("D2_XMM_SWEEP", "").split(";") if v and not SIM and mode in sweep_modes]:
             keys = ("DSV41_XMM_DEPTH", "DSV41_XMM_CHUNK_KB", "DSV41_XMM_NT", "DSV41_XMM_SENDERS")
             old_env = {k: os.environ.get(k) for k in keys}
             for k, v in zip(keys, sw.split(":")):
