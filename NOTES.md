@@ -56,3 +56,23 @@ killscan, commit, stage on yyz2-d30u08 (ledger entry), launch `ttp detach chain1
   `check` rowmax_maxdiff under about 0.5, data bound <= S_b. A clip short of rows: send only that clip again
   (edit the plan in chain1652.sh, remove its line from the state). Then `ttp note "FIRST: ..."`, the kill rule,
   and step 2 (kernel option; base origin/ltx-rt; build through fasth3-build --tree).
+
+## Step 1 result (10:50 EST 12-09): window check done, not killed
+
+- Chain `tt-project/t1652/chain1652.sh` ran on yyz2-d30u08: jobs t1652-t-103045 (10 s text, seeds 44, 42) and
+  t1652-e-103823 (10 s first + last, seeds 44, 42), both rc 0. Table: `/home/smarton/fasth3/data/t1652/RESULT-win1652.txt`,
+  rows `/home/smarton/fasth3/data/t1652/out/win1652{t,e}/` (jsonl + npz). Ledger #8711 (lane files) still open.
+- Checks: 564 reads in 4 clips (141 a clip = forwards 1, 3, 6 x 47), ring calls at step ends 47 x step, modes
+  strided/seg/dev (no fallback), B min 0.34-0.42 (>= 0), host cross-check row max diff 0.05-0.19, no data bound above S_b.
+  `errs` in prof.*.json holds `KeyError: 'input_tensor_q'` entries: not yet read which calls (all 141 reads a clip are there).
+- FIRST1652: 31 of 47 blocks qualify over both cells (32 in each cell): 0 1 2 4 5 7 10-20 23-35 41. Estimated
+  93.5 ms a forward = 0.56 s a clip at 73,728 rows; 105.6 ms = 0.63 s a clip at 77,824 rows (1643's 2.92 / 3.30 ms a block).
+  Candidate B fails in 3 blocks (44 ok); candidate C fails in 8 blocks (3, 14, 44-49). Kill rule: no (31 >= 19).
+- Kernel map for step 2 (subagent read, line numbers of this branch): shift goes into the approx exp's bias register
+  (LREG13 = B_minus_C - A*S, loaded after `exp_packthread_tile_init` at compute_streaming.hpp ~L997), so
+  `sub_exp_block_bcast_cols` becomes copy-to-DST + exp; drop `reduce_c_row_group`, the save_max mirror, the
+  `sub_exp_first_col_blocks` rescale and the early-reduce posts; `salad_correct_row` becomes a plain add of prev.out /
+  prev.sum; writer max staging (ring_joint_writer.cpp L136-214, L264-297) gated by the same define; a zero-sum row needs a
+  guard in normalize (recip of 0). Field `std::optional<float>` in SDPAProgramConfig (hashed by reflection).
+- Shift classes: to keep the number of programs small, Python rounds S_b up to a multiple of 8 (a block then qualifies
+  only if that rounded shift - lowest row max <= 50; recount from RESULT-win1652.txt before turning blocks on).
