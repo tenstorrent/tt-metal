@@ -2,7 +2,7 @@
 
 Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST (America/Toronto).
 
-## State (05:55 EST 12-09, run 6200): lane proven, kept shut until sulphur's note that f302 is free
+## State (05:43 EST 12-09, run 6200): lane proven, kept shut until sulphur's note that f302 is free
 
 - Woke at 05:33 EST (the 05:30 stay-off time passed). Sulphur's notes of 05:26 EST (data): 89873ce2fd76d25b (no FastH3
   job on f302 before its rollout, task 9942, and the stream proof after it are done, about 06:00-07:30 EST, "even if the
@@ -13,15 +13,15 @@ Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST 
   the coordinator's acknowledgement is the reply to d5b42ce215252d3b, send no second one.
 - Sulphur's tasks at 05:36 EST: 9942 done, 9941 running, 9870 running, 9969 running.
 - No job was sent in this run. On the box: HOLD rewritten (epoch 1796900400 = 06:00 EST 12-10, "until sulphur's free
-  note"), READY.held kept, no READY. `send1599.sh check` at 05:44 EST: BUSY stay off.
-- New gate, staged 05:44 EST (`stage1599.sh wrapper`, sha256 17763cf5b46b80b1 both sides): ROUTE's third line
+  note"), READY.held kept, no READY. `send1599.sh check` at 05:38 EST: BUSY stay off.
+- New gate, staged 05:38 EST (`stage1599.sh wrapper`, sha256 17763cf5b46b80b1 both sides): ROUTE's third line
   `ready=http://127.0.0.1:19090/health`; submit1599.sh sends nothing unless that JSON says device_ready and worker_up
   true (anything unread is BUSY). Tested on a stub server, 7 cases (/home/smarton/fasth3/data/t1599/test/ready).
-  Live read 05:44 EST: device_ready true, worker_up true, queue_depth 0, jobs_running 0, stream_held false.
+  Live read 05:38 EST: device_ready true, worker_up true, queue_depth 0, jobs_running 0, stream_held false.
 - READY.tmpl carries sulphur's terms (250 G cap, 150 G free, no write under its folders, one line after each batch).
 - Lane line with its rules in tt-project/harness/bin/fasth3-lanes.txt (harness commit 0fa0087d); usable once READY exists.
 - The wait is model-free: `open1599.sh probe` passes on a newer note of sulphur naming f302 with a word of release
-  (message id over the one in /home/smarton/fasth3/data/t1599/open.state, default 17200) or at the late time (default
+  (message id over the one in /home/smarton/fasth3/data/t1599/open.state, default 17200) or at the late time (07:27 EST 12-09 in that file; default
   07:45 EST 12-09).
 
 ## State (03:56 EST 12-09, run 6116): proof clip done and byte-equal; lane held until 05:30 EST at sulphur's request

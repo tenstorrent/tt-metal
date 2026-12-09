@@ -28,7 +28,7 @@ proof = (
     "stands at 15.13 s against the 8.0 s target; no cut is measured here. "
 )
 gate = (
-    "The gate on the box (bin/submit1599.sh, staged 05:44 EST 12-09) sends nothing unless all hold: no HOLD time, "
+    "The gate on the box (bin/submit1599.sh, staged 05:38 EST 12-09) sends nothing unless all hold: no HOLD time, "
     "sulphur's ltx-idle-check exits 0, the serving edge's /health says device_ready and worker_up true (sulphur's note "
     "d5b42ce215252d3b: its idle check reads idle while its worker starts or loads, until its fix, task 9969, is live), "
     "and the broker shows nothing queued and nothing running but sulphur's own preemptable worker. Jobs are preemptable, "
@@ -71,7 +71,7 @@ if mode == "waiting":
             "expected about 06:00-07:30 EST). Who was asked: sulphur; the coordinator's acknowledgement is the reply to "
             "d5b42ce215252d3b. Its tasks at " + now + ": " + states + ". "
             "READY line: not issued. On the box READY.held holds the text; the lane's HOLD file shuts the gate until "
-            "06:00 EST 12-10 or the opening step (`send1599.sh check` read BUSY stay off at 05:44 EST); nothing of ours "
+            "06:00 EST 12-10 or the opening step (`send1599.sh check` read BUSY stay off at 05:38 EST); nothing of ours "
             "is in f302's broker or runs there; no job was sent in this run. "
             + proof + gate + ret
         ),
