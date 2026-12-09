@@ -265,3 +265,15 @@ receipt.
 If the chain ended with `started/FAILED` or `DEADLINE`: read the last lines of `go1542.log` and of
 `bean-ref.log` on the box (`status1542.sh` there) before naming a cause.
 The ten withdrawn boxes of message id 4245 stay untouched (list `GONE` in `go1542.sh`).
+
+Later in run 6030 (01:00 EST 12-09):
+- The chain took yyz2-c21u08 after two looks (00:53 and 00:55 EST), told Quad (note fa9be923d1540b68),
+  recorded ledger entry 8476, staged and launched the job at 00:56 EST. The job built its environment and
+  fetches the weights on the box (33 GB after 4 minutes).
+- `go1542.sh` now also sends order o569 a progress line every 100 minutes between forwards (commit
+  97284fb1baf4; file `go1542.beat`). For that the chain was restarted: `bean1542c` stopped with
+  `ttp detach --stop`, the running chain is **`bean1542d`** (detach pid 2031963); the job on the box was
+  not touched by the restart.
+  Wait check now: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/6030/bean1542d.rc`.
+- To check at the wake: the size of the box folder (the coordinator's limit is 150 G; weights about 140 G
+  plus the environment).
