@@ -221,3 +221,30 @@ line 9 on the side-by-side pair, and the luma numbers are posted beside it.
   (15 s wide text 1.078, 15 s tall leaves 1.097, 14 s 1344x768 text 1.046); line 2 n/a (tool: under 2000 still px).
 - Next: line 9 by eye on the five pairs (a subagent reads sheets, spike frames and crops into look/eye/), then
   ROWS notes per shape, TABLE.txt, the note to sulphur, obligation o569, result.json.
+
+## State 2026-12-09 01:33 EST (run 6027): rows and look in hand, deliverables being written
+
+(The heading "State 2026-12-09 01:25 EST" above was written at about 01:21 EST.)
+
+Done: seconds for all five shapes (rows-15.txt, rows-14.txt), rule rows (look-<tok>.txt), line 9 by eye
+(look/eye/ sheets, all five pairs: no new artifact). All under /home/smarton/fasth3/private/flash/text-rung-shapes/.
+
+Seconds on / off (blx04, 632e733c6260, seed 44, mo prompt, host load1 37-68, so the host parts are not clean):
+- 15 s 1536x672 (109151 tok): 26.359 / 28.210 (-1.851); forward 3.980 / 4.293
+- 15 s 768x1344 (109151 tok): 27.592 / 29.696 (-2.104); forward 3.984 / 4.297
+- 14 s 1344x768 (104055 tok): 25.344 / 27.313 (-1.969); forward 3.844 / 4.149
+- 14 s 1536x672 (104055 tok): 25.402 / 27.315 (-1.913); forward 3.845 / 4.148
+- 14 s 768x1344 (104055 tok): 26.477 / 28.242 (-1.765); forward 3.838 / 4.145
+
+Look, one seed (the rule's lines 1 and 8 kept_min are three-seed-mean lines; one seed cannot decide them):
+- lines 3 (held frames), 8 hitch (<= 1.25 x OFF), background row (bgstab ratio_own 0.713-1.074, all <= 1.10) and 9 (eye): hold in all five.
+- line 2 (pulse): tool refuses, under 2000 still pixels (as in task 1526).
+- line 1 one window outside 1.03 x OFF: 15 s 1536x672 static_text 1.078; 15 s 768x1344 static_leaves 1.097; 14 s 1344x768 static_text 1.046.
+- line 8 kept_min lower than OFF by over 0.02: 14 s 1344x768 (0.062 against 0.265), 14 s 768x1344 (0.199 against 0.240).
+- 14 s 1536x672: every computed row holds.
+- Both arms of 15 s 768x1344 and 14 s 1344x768 have a one-frame pan hitch every 24 frames (same frames ON and OFF; not from the rung).
+
+Next step (exact): post five `ttp note "ROWS ..."`, write TABLE.txt in the folder, note to sulphur, obligation o569,
+tp-commit, result.json (done, no_push, follow-up: seeds 42 and 43 of the four shapes with a one-seed row outside, on a
+lane other than blx04, with seconds at a quiet host).
+o634: no blx04 job after 00:54 EST; no retake of the seconds on blx04.
