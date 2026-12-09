@@ -7847,15 +7847,27 @@ def run_ring_joint_non_causal(
 
 # padded: logical_n falls inside a tile, with partial Q and K chunks.
 NON_CAUSAL_SHAPES = [(1024, 0, 128, 512), (608, 45, 128, 256)]
+NON_CAUSAL_SHAPE_AXIS = dict(zip(["aligned", "padded"], NON_CAUSAL_SHAPES))
+
+
+def ci_cases(axes, ci_ids):
+    """pytest.params of the product of axes ({id: values}), ids joined with "-"; on CI only those in ci_ids."""
+    cases = [
+        pytest.param(*(v for _, vals in combo for v in vals), id="-".join(i for i, _ in combo))
+        for combo in product(*(axis.items() for axis in axes))
+    ]
+    return [c for c in cases if os.environ.get("CI") != "true" or c.id in ci_ids]
 
 
 @pytest.mark.parametrize(
-    "local_seq, pad_rows, q_chunk_size, k_chunk_size", NON_CAUSAL_SHAPES, ids=["aligned", "padded"]
-)
-@pytest.mark.parametrize(
-    "kv_dtype, use_attention_sink",
-    [(ttnn.bfloat16, True), (ttnn.bfloat8_b, False), (ttnn.bfloat8_b, True)],
-    ids=["sink", "bf8_kv", "bf8_kv_sink"],
+    "kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases(
+        [
+            {"sink": (ttnn.bfloat16, True), "bf8_kv": (ttnn.bfloat8_b, False), "bf8_kv_sink": (ttnn.bfloat8_b, True)},
+            NON_CAUSAL_SHAPE_AXIS,
+        ],
+        {"sink-aligned", "bf8_kv_sink-padded"},
+    ),
 )
 def test_ring_joint_attention_non_causal_sink_and_bf8_kv_accuracy(
     local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype, use_attention_sink
