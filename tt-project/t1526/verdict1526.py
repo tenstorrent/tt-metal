@@ -39,5 +39,12 @@ for scene, name in (("mo", "tracking shot"), ("sc1", "still textured background"
             verdict_push = False
         out.append(f"  {d}: ON - OFF {diff:+.4f}; spread |OFF - DENSE2| {spread:.4f}; 3x {3 * spread:.4f}: {v}")
     out.append("")
-out.append("VBENCH LINE: " + ("no miss beyond 3 times the spread" if verdict_push else "a miss beyond 3 times the dense spread: nothing is pushed; the pairs go to the user"))
+out.append(
+    "VBENCH LINE: "
+    + (
+        "no miss beyond 3 times the spread"
+        if verdict_push
+        else "a miss beyond 3 times the dense spread: nothing is pushed; the pairs go to the user"
+    )
+)
 print("\n".join(out))
