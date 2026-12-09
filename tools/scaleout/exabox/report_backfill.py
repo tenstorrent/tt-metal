@@ -185,9 +185,9 @@ def _last_match(pattern: re.Pattern[str], text: str) -> str | None:
 def parse_compact_ts(value: str) -> str | None:
     """Turn YYYYMMDDTHHMMSSZ or RFC3339 into schema UTC ``...Z``."""
     text = value.strip()
-    if "T" in text and ("+" in text or "-" in text):
+    if "+" in text or "-" in text:
         try:
-            dt = datetime.fromisoformat(text)
+            dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
         except ValueError:
             pass
         else:
