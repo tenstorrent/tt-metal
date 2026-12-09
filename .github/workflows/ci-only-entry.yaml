@@ -1,7 +1,7 @@
 name: CI-only entry
 run-name: "CI-only command on #${{ github.event.issue.number }}"
 
-# /ci-only add | update | remove on a PR (DSCI-150). Guide: .github/CI_ONLY.md.
+# /ci-test add | update | remove on a PR (DSCI-150). Guide: .github/CI_ONLY.md.
 # Must stay uneditable: CI-jailor's Vault role is bound to this file on main.
 # The CI-jailor app token only creates, moves and deletes ci-only/** branches; the rest uses GITHUB_TOKEN.
 # Keep branch writes on the app token: its pushes fire `push` workflows on the branch, GITHUB_TOKEN's don't.
@@ -17,7 +17,7 @@ jobs:
     if: >-
       github.repository == 'tenstorrent/tt-metal'
       && github.event.issue.pull_request != null
-      && startsWith(github.event.comment.body, '/ci-only ')
+      && startsWith(github.event.comment.body, '/ci-test ')
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
@@ -47,8 +47,8 @@ jobs:
           line="${COMMENT_BODY%%$'\n'*}"
           line="${line%$'\r'}"
           read -r command action extra <<< "$line"
-          usage="Expected '/ci-only add', '/ci-only update' or '/ci-only remove'"
-          if [ "$command" != "/ci-only" ] || [ -n "${extra:-}" ]; then
+          usage="Expected '/ci-test add', '/ci-test update' or '/ci-test remove'"
+          if [ "$command" != "/ci-test" ] || [ -n "${extra:-}" ]; then
             echo "::error::${usage}"
             exit 1
           fi
@@ -65,11 +65,11 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$COMMENTER_TYPE" != "User" ]; then
-            echo "::error::Only a person can run /ci-only; ${COMMENTER} is a ${COMMENTER_TYPE}"
+            echo "::error::Only a person can run /ci-test; ${COMMENTER} is a ${COMMENTER_TYPE}"
             exit 1
           fi
           if [ "$COMMENTER" != "$PR_AUTHOR" ]; then
-            echo "::error::Only the PR author (${PR_AUTHOR}) can run /ci-only on this PR"
+            echo "::error::Only the PR author (${PR_AUTHOR}) can run /ci-test on this PR"
             exit 1
           fi
 
@@ -80,7 +80,7 @@ jobs:
           err="$RUNNER_TEMP/err"
           if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/ci-only/pr-${PR_NUMBER}" --silent 2>"$err"; then
             cat "$err" >&2
-            echo "::error::ci-only/pr-${PR_NUMBER} does not exist; use /ci-only add."
+            echo "::error::ci-only/pr-${PR_NUMBER} does not exist; use /ci-test add."
             exit 1
           fi
 
@@ -207,7 +207,7 @@ jobs:
                  -f ref="refs/heads/${branch}" -f sha="${SHA}" --silent 2>"$err"; then
             cat "$err" >&2
             if grep -q "Reference already exists" "$err"; then
-              echo "::error::${branch} already exists; use /ci-only update."
+              echo "::error::${branch} already exists; use /ci-test update."
             else
               echo "::error::Could not create ${branch}"
             fi
@@ -223,7 +223,7 @@ jobs:
           gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --silent -f body="$(cat <<EOF
           \`ci-only/pr-${PR_NUMBER}\` is in CI-testing at ${SHA}.
           Workflows whose \`push\` trigger matches \`ci-only/**\` run now. Run others with \`gh workflow run <workflow> --ref ci-only/pr-${PR_NUMBER}\`.
-          New commits need \`/ci-only update\`. It is deleted after 7 days or once this PR closes.
+          New commits need \`/ci-test update\`. It is deleted after 7 days or once this PR closes.
           EOF
           )"
 

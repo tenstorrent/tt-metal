@@ -107,7 +107,7 @@ jobs:
             added="$(jq -r --arg r "$ref" \
                        'map(select(.ref == $r and .activity_type == "branch_creation")) | .[0].timestamp // ""' "$events")"
             if [ -z "$added" ] || [ "$last_type" = branch_deletion ] || [ "$last_sha" != "$sha" ]; then
-              bash "$teardown" "$pr" "it was not set up by /ci-only" || status=1
+              bash "$teardown" "$pr" "it was not set up by /ci-test" || status=1
             elif jq -en --arg t "$added" '($t | fromdateiso8601) <= now - 7 * 86400' >/dev/null; then
               bash "$teardown" "$pr" "it expired 7 days after it was added" || status=1
             fi
