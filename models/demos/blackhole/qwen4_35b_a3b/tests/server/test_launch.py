@@ -302,12 +302,13 @@ def test_modelconfig_accepts_runner_generate_when_the_adapter_is_the_registered_
     assert run.returncode == 0 and "RESULT generate" in run.stdout, (run.stdout + run.stderr)[-800:]
 
 
-def test_the_vlm_entry_differs_from_the_text_entry_only_in_class_vision_root_and_mm_flags():
-    """qwen4_vlm_b4 (``launch --vlm``): the lever catalog (VA 0, every lever listed) is the text entry's; only the class the bare arch resolves to, the tower's checkpoint dir and the processor flags change
+@pytest.mark.parametrize("B", [4, 8, 16])
+def test_the_vlm_entry_differs_from_the_text_entry_only_in_class_vision_root_and_mm_flags(B):
+    """qwen4_vlm_b4 / b8 / b16 (``launch B --vlm``): the lever catalog (VA 0, every lever listed) is the text entry's; only the class the bare arch resolves to, the tower's checkpoint dir and the processor flags change
     (plus, with the default device tower of D-419, its two exports; ``--vision-tower=host`` = none)."""
-    t, v = launch.serve_env(4), launch.serve_env(4, vlm=True, vision_tower="host")
+    t, v = launch.serve_env(B), launch.serve_env(B, vlm=True, vision_tower="host")
     assert {k for k in v if v[k] != t.get(k)} == {"TT_MODEL_CLASS_OVERRIDES", "QWEN4_VISION_ROOT"}
-    d = launch.serve_env(4, vlm=True)
+    d = launch.serve_env(B, vlm=True)
     assert {k for k in d if d[k] != t.get(k)} == {
         "TT_MODEL_CLASS_OVERRIDES",
         "QWEN4_VISION_ROOT",
@@ -318,19 +319,22 @@ def test_the_vlm_entry_differs_from_the_text_entry_only_in_class_vision_root_and
         v["TT_MODEL_CLASS_OVERRIDES"] == f"{launch.ARCH}={launch.VLM_ADAPTER}"
         and v["QWEN4_VISION_ROOT"] == launch.VISION_ROOT
     )
-    assert v["QWEN4_VERDICT_ADVANCE"] == "0" and levers.check_levers(4, v) == []
-    ta, va = launch.serve_argv(4), launch.serve_argv(4, vlm=True)
+    assert v["QWEN4_VERDICT_ADVANCE"] == "0" and levers.check_levers(B, v) == []
+    ta, va = launch.serve_argv(B), launch.serve_argv(B, vlm=True)
     assert va[: len(ta)] == ta and va[len(ta) :] == [
         "--limit-mm-per-prompt", '{"image": 1, "video": 0}', "--mm-processor-kwargs",
         '{"size": {"longest_edge": 1048576, "shortest_edge": 65536}}',
     ]  # fmt: skip
-    lines = launch.shell_lines(4, vlm=True)
+    lines = launch.shell_lines(B, vlm=True)
     assert (
         lines[-1].startswith("vllm serve ")
         and "--limit-mm-per-prompt" in lines[-1]
         and f"export QWEN4_VISION_ROOT={launch.VISION_ROOT}" in lines
     )
-    assert launch.shell_lines(4)[-1] == shlex.join(ta)  # the text entry is unchanged
+    assert launch.shell_lines(B)[-1] == shlex.join(ta)  # the text entry is unchanged
+    assert f"--max-num-seqs {B}" in lines[-1] and va[va.index("--max-num-seqs") + 1] == str(
+        B
+    )  # the lane count follows B
 
 
 CHILD_VLM = r"""
@@ -359,15 +363,16 @@ print("RESULT " + json.dumps(dict(
 
 
 @needs_model_dir
-def test_vllm_resolves_the_image_class_and_the_qwen3vl_processor_for_the_vlm_entry(tmp_path):
+@pytest.mark.parametrize("B", [4, 8, 16])
+def test_vllm_resolves_the_image_class_and_the_qwen3vl_processor_for_the_vlm_entry(tmp_path, B):
     """The b8 V1b route through the real launch: the bare arch resolves to the image class (SupportsMultiModal), the processor is Qwen3VLMultiModalProcessor with our info (checkpoint's Qwen4VLProcessor, image 1 / video 0)."""
     mock = os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH")
     if not mock:
         pytest.skip("TT_METAL_MOCK_CLUSTER_DESC_PATH not set: the child would open real devices")
-    argv = launch.serve_argv(4, model_dir=str(MODEL_DIR), vlm=True)
+    argv = launch.serve_argv(B, model_dir=str(MODEL_DIR), vlm=True)
     env = (
         os.environ
-        | launch.serve_env(4, vlm=True)
+        | launch.serve_env(B, vlm=True)
         | {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "TT_METAL_MOCK_CLUSTER_DESC_PATH": mock}
     )
     run = subprocess.run(
@@ -388,4 +393,4 @@ def test_vllm_resolves_the_image_class_and_the_qwen3vl_processor_for_the_vlm_ent
         and got["processor"] == "Qwen3VLMultiModalProcessor"
         and got["hf_processor"] == "Qwen4VLProcessor"
     )
-    assert got["sched"] == [4, 8192, False] and got["cache"] is False and got["spec"] == 1
+    assert got["sched"] == [B, 8192, False] and got["cache"] is False and got["spec"] == 1

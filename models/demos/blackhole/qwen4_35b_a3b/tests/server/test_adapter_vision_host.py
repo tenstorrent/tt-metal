@@ -138,7 +138,7 @@ def test_image_prefill_returns_the_delta_and_calls_the_driver_with_the_vision_pr
     assert d2.tolist() == [0] and drv.vlog[-1][1] is None
 
 
-@pytest.mark.parametrize("B", [4, 8])
+@pytest.mark.parametrize("B", [4, 8, 16])
 def test_the_shift_follows_the_lane_across_slot_remaps_and_text_lanes_stay_zero(B):
     a, model, drv = make(B, Vis())
     sim = fk.PluginSim(a)
@@ -151,6 +151,33 @@ def test_the_shift_follows_the_lane_across_slot_remaps_and_text_lanes_stay_zero(
         got = model.round_shifts[-1]
         assert got[lane_i] == S and got.sum() == S, (step, got.tolist(), lane_i)
     assert t.out == fk.chain(t.prompt, len(t.out)) and i.out == fk.chain(p, len(i.out))
+
+
+@pytest.mark.parametrize("B", [4, 8, 16])
+def test_a_full_mixed_batch_shifts_exactly_the_image_lanes_at_every_admitted_b(B):
+    """The mixed wave of the b8 / b16 vision window on the CPU: B live lanes, B / 2 image + B / 2 text rows interleaved, rows reversed every other round (the plugin's batch order moves);
+    every round the shift is S on exactly the image requests' lanes and 0 elsewhere, and every stream (image and text) is the fake's greedy chain.
+    """
+    a, model, drv = make(B, Vis())
+    sim = fk.PluginSim(a)
+    imgs, txts = [], []
+    for k in range(B):
+        if k % 2 == 0:
+            p = img_prompt(n=30 + k)
+            imgs.append((prefill_with(sim, p, 40, **media(p))[0], p))
+        else:
+            txts.append(sim.prefill([1 + k, 2, 3, 7, 7, 7], 40))
+    assert len(sim.reqs) == B and len(drv.vlog) == B
+    assert [vp is not None for _, vp in drv.vlog] == [k % 2 == 0 for k in range(B)]
+    for step in range(12):
+        sim.step(shuffle=(lambda rs: rs[::-1]) if step % 2 == 0 else None)
+        got = model.round_shifts[-1]
+        want = np.zeros(B, np.int64)
+        for r, _ in imgs:
+            want[a.lanes.lane[r.slot]] = S
+        assert (got == want).all() and got.sum() == S * (B // 2), (step, got.tolist(), want.tolist())
+    assert all(r.out == fk.chain(p, len(r.out)) for r, p in imgs)
+    assert all(t.out == fk.chain(t.prompt, len(t.out)) for t in txts)
 
 
 def test_idle_and_finished_lanes_never_carry_a_shift_and_the_text_path_returns():
