@@ -395,7 +395,7 @@ def _render(pipeline, c, req, image, first, last):
     return time.perf_counter() - t
 
 
-def _run(mesh_device):
+def _run_plan(mesh_device):
     todo = _plan()
     if all((ROOT / f"{c['name']}.mp4").exists() for c in todo if not c["swap"] and not c["warm"]):
         (ROOT / "done").write_text("all clips exist\n")
@@ -573,7 +573,7 @@ def test_t1205(mesh_device):
     ROOT.mkdir(parents=True, exist_ok=True)
     (ROOT / "stopped").unlink(missing_ok=True)
     try:
-        _run(mesh_device)
+        _run_plan(mesh_device)
     except (OutOfTime, KeyboardInterrupt) as e:
         (ROOT / "stopped").write_text(f"{type(e).__name__}: {e}\n")
         logger.warning(f"T1205 stopped: {type(e).__name__}: {e}")
