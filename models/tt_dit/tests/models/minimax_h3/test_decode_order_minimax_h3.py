@@ -162,13 +162,18 @@ def test_a_base_10_s_text_request_hands_its_step_cache_default_only_to_a_whole_s
 
 def test_a_job_sets_the_decode_tile_overlap_before_its_video_decode(monkeypatch):
     """Each job sets the VAE's tile overlap ahead of its own video decode (`_set_decode_tile_overlap`): the VAE's
-    own for a job no table lists. It sets the decoder's math fidelity there too: HiFi4 for a text job."""
-    monkeypatch.delenv(pipeline_minimax_h3.VAE_DECODER_FIDELITY_ENV, raising=False)
-    calls = []
-    pipeline = _pipeline(True, calls)
-    _run(pipeline, None)
-    assert "video" in calls and pipeline.overlaps == [(None, False)]
-    assert pipeline.fidelities == [(ttnn.MathFidelity.HiFi4, False)]
+    own for a job no table lists. It sets the decoder's math fidelity there too: for a text job HiFi4 on the
+    attention only, on every matmul under `hifi4`, and each op's own under `off`."""
+    key, attention = pipeline_minimax_h3.VAE_DECODER_FIDELITY_ENV, pipeline_minimax_h3.ATTENTION_HIFI4
+    monkeypatch.delenv(key, raising=False)
+    for value, fidelity in ((None, attention), ("attn", attention), ("hifi4", ttnn.MathFidelity.HiFi4), ("off", None)):
+        if value:
+            monkeypatch.setenv(key, value)
+        calls = []
+        pipeline = _pipeline(True, calls)
+        _run(pipeline, None)
+        assert "video" in calls and pipeline.overlaps == [(None, False)]
+        assert pipeline.fidelities == [(fidelity, False)], value
 
 
 def _lowres(pipeline, left=lambda scheduler: SimpleNamespace(num_inference_steps=2), stage=(2, 32, 56)):

@@ -853,13 +853,14 @@ def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_swit
 
 
 def test_the_video_decoder_runs_at_hifi4_except_on_first_last_jobs_unless_the_switch_says():
-    """Unset, a first+last-frame job keeps each decoder op's own math fidelity and every other job decodes at HiFi4;
-    `off` gives every job each op's own."""
+    """Unset, a first+last-frame job keeps each decoder op's own math fidelity and every other job decodes at HiFi4
+    (on the attention only: `_decoder_fidelity`); `off` gives every job each op's own."""
     key = policy.VAE_DECODER_FIDELITY_ENV
     stream, jobs = ("first", "first_hold", "last"), ((), ("first",), ("last",))
     assert policy.vae_decoder_own_fidelity({}, stream)
     assert not any(policy.vae_decoder_own_fidelity({}, anchors) for anchors in jobs)
     assert all(policy.vae_decoder_own_fidelity({key: "off"}, anchors) for anchors in jobs)
+    assert not policy.vae_decoder_own_fidelity({key: "attn"}, stream)
 
 
 def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():

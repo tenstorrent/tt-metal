@@ -315,7 +315,7 @@ class MiniMaxH3Vae:
         stitch_exchange: str = "strips",
         assemble_beside_decode: bool = True,
         decode_tile_overlap: int | None = None,
-        decoder_matmul_fidelity: ttnn.MathFidelity | None = None,
+        decoder_matmul_fidelity: ttnn.MathFidelity | str | None = None,
     ) -> None:
         if task not in ("t2va", "ref2va"):
             raise ValueError(f"task must be 't2va' (also serves fl2va) or 'ref2va', got {task!r}")
@@ -332,7 +332,7 @@ class MiniMaxH3Vae:
         self.tile_size = tile_size
         self.tile_overlap = tile_overlap
         self.set_decode_tile_overlap(decode_tile_overlap)
-        # Math fidelity of the decoder blocks' matmuls and attention (None: the decoder's own).
+        # Math fidelity of the decoder blocks' matmuls (None: each op's own; `attn`: HiFi4 on the attention only).
         self.decoder_matmul_fidelity = decoder_matmul_fidelity
         # On (default), a yuv420 decode with no frame consumer assembles its clip while later chunks decode: same bytes.
         self.assemble_beside_decode = assemble_beside_decode

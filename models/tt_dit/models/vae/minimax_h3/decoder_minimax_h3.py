@@ -75,6 +75,11 @@ def _proj_add_residual(
     )
 
 
+#: A `set_matmul_fidelity` value: HiFi4 on each block's attention (to_qkv, to_out and the SDPA), ff1 and ff2 at their
+#: own.
+ATTENTION_HIFI4 = "attn"
+
+
 def _matmul_compute_config(mesh_device: ttnn.MeshDevice, fidelity: ttnn.MathFidelity | None):
     """A block's projection matmuls at `fidelity`; None keeps Linear's own config."""
     if fidelity is None:
@@ -100,7 +105,6 @@ class MiniMaxH3ViTAttention(Module):
         eps: float = 1e-5,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
-        matmul_fidelity: ttnn.MathFidelity | None = None,
     ) -> None:
         super().__init__()
         self.dim = dim
@@ -128,7 +132,7 @@ class MiniMaxH3ViTAttention(Module):
             exp_approx_mode=False,  # False is more correct, matching wan/ltx
             min_blocked_pack_tiles=2,
         )
-        self.set_matmul_fidelity(matmul_fidelity)
+        self.set_matmul_fidelity(None)
 
         self._ones_gate = bf16_tensor(torch.ones(1, 1, dim), device=mesh_device)
 
@@ -269,7 +273,7 @@ class MiniMaxH3TransformerBlock(Module):
         eps: float = 1e-5,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
-        matmul_fidelity: ttnn.MathFidelity | None = None,
+        matmul_fidelity: ttnn.MathFidelity | str | None = None,
     ) -> None:
         super().__init__()
         # Weight-only RMSNorm: tt_dit defaults bias=True and every H3 norm has no bias.
@@ -281,7 +285,6 @@ class MiniMaxH3TransformerBlock(Module):
             eps=eps,
             mesh_device=mesh_device,
             dtype=dtype,
-            matmul_fidelity=matmul_fidelity,
         )
         self.norm2 = RMSNorm(dim, norm_eps=eps, bias=False, mesh_device=mesh_device, dtype=dtype)
         inner = dim * ffn_mult
@@ -309,10 +312,12 @@ class MiniMaxH3TransformerBlock(Module):
         # No scale1/scale2 Parameters: LayerScale is folded into to_out / ff2 at load time
         # (see _prepare_torch_state), which is exact and saves two multiplies per layer.
 
-    def set_matmul_fidelity(self, fidelity: ttnn.MathFidelity | None) -> None:
-        """Math fidelity of the block's four projections and its SDPA from the next forward on (None: their own)."""
-        self.attn.set_matmul_fidelity(fidelity)
-        matmul = _matmul_compute_config(self.mesh_device, fidelity) or self._own_matmul
+    def set_matmul_fidelity(self, fidelity: ttnn.MathFidelity | str | None) -> None:
+        """Math fidelity of the block's four projections and its SDPA from the next forward on (None: their own;
+        `ATTENTION_HIFI4`: the attention's two and its SDPA at HiFi4, ff1 and ff2 at their own)."""
+        attention_only = fidelity == ATTENTION_HIFI4
+        self.attn.set_matmul_fidelity(ttnn.MathFidelity.HiFi4 if attention_only else fidelity)
+        matmul = _matmul_compute_config(self.mesh_device, None if attention_only else fidelity) or self._own_matmul
         self.ff1.compute_config = self.ff2.compute_config = matmul
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -380,7 +385,7 @@ class MiniMaxH3ViTDecoder3d(Module):
         eps: float = 1e-5,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
-        matmul_fidelity: ttnn.MathFidelity | None = None,
+        matmul_fidelity: ttnn.MathFidelity | str | None = None,
     ) -> None:
         super().__init__()
         dim = num_heads * head_dim
@@ -453,8 +458,9 @@ class MiniMaxH3ViTDecoder3d(Module):
         state["rope_cos"] = cos
         state["rope_sin"] = sin
 
-    def set_matmul_fidelity(self, fidelity: ttnn.MathFidelity | None) -> None:
-        """Math fidelity of every block's matmuls and attention from the next forward on (None: each op's own)."""
+    def set_matmul_fidelity(self, fidelity: ttnn.MathFidelity | str | None) -> None:
+        """Math fidelity of every block's matmuls and attention from the next forward on (None: each op's own;
+        `ATTENTION_HIFI4`: HiFi4 on the attention only)."""
         for block in self.transformer_blocks:
             block.set_matmul_fidelity(fidelity)
 

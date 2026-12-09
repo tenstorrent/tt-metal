@@ -102,6 +102,7 @@ from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel, prompt_refine_rows
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
+from ...models.vae.minimax_h3.decoder_minimax_h3 import ATTENTION_HIFI4
 from ...models.vae.minimax_h3.latent_upscaler_minimax_h3 import LatentUpscaler, chip_shapes
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
 from ...parallel.config import DiTParallelConfig, EncoderParallelConfig, ParallelFactor, VAEParallelConfig
@@ -4581,10 +4582,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         picture = np.asarray(start_picture) if with_picture else None
         return ChromaRampTrim(height, on_video_frames, self._log, picture)
 
-    def _decoder_fidelity(self, keyframe_anchors: Sequence[str]) -> ttnn.MathFidelity | None:
-        """Math fidelity of the video decoder blocks for one job (`vae_decoder_own_fidelity`); None is each op's own."""
+    def _decoder_fidelity(self, keyframe_anchors: Sequence[str]) -> ttnn.MathFidelity | str | None:
+        """Math fidelity of the video decoder blocks for one job (`vae_decoder_own_fidelity`); None is each op's own,
+        `ATTENTION_HIFI4` HiFi4 on the attention only."""
         if vae_decoder_own_fidelity(os.environ, keyframe_anchors):
             return None
+        if os.environ.get(VAE_DECODER_FIDELITY_ENV, "").lower() in ("", ATTENTION_HIFI4):
+            return ATTENTION_HIFI4
         return math_fidelity_from_env(VAE_DECODER_FIDELITY_ENV, ttnn.MathFidelity.HiFi4)
 
     def _warm_decode(self, latents: torch.Tensor, jobs: Sequence[Sequence[str]] = (("first", "last"), ())) -> None:

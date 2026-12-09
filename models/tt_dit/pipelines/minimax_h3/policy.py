@@ -483,13 +483,16 @@ def vae_tile_overlap_32_jobs(env: Mapping[str, str], weights: str | None) -> lis
 
 
 #: `H3_VAE_DECODER_MM_FIDELITY=<LoFi|HiFi2|HiFi3|HiFi4>`: math fidelity of the video decoder blocks' matmuls and
-#: attention for every job; `off`: each op's own config for every job. Unset, `vae_decoder_own_fidelity` picks per job.
+#: attention for every job; `attn`: HiFi4 on the attention (to_qkv, to_out and the SDPA), ff1 and ff2 at their own, for
+#: every job; `off`: each op's own config for every job. Unset, `vae_decoder_own_fidelity` picks per job between `off`
+#: and `attn`.
 VAE_DECODER_FIDELITY_ENV = "H3_VAE_DECODER_MM_FIDELITY"
 
 
 def vae_decoder_own_fidelity(env: Mapping[str, str], keyframe_anchors: Sequence[str]) -> bool:
     """Whether one job's video decoder blocks keep each op's own math fidelity. Unset, the first+last-frame jobs (the
-    stream clips) do; every other job decodes at HiFi4: less fine-text flicker."""
+    stream clips) do; every other job decodes with its attention at HiFi4: less fine-text flicker (HiFi4 on ff1 and
+    ff2 as well adds decode time and takes no more of it away)."""
     forced = env.get(VAE_DECODER_FIDELITY_ENV)
     if forced:  # set but empty is unset, as `math_fidelity_from_env` reads it
         return forced.lower() == "off"

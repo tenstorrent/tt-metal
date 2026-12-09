@@ -179,11 +179,14 @@ def test_ff_up_and_qkv_default_off_blackhole(monkeypatch):
     assert ff["ff1_compute_kernel_config"].math_fidelity == attn["qkv_matmul_fidelity"] == HIFI2
 
 
-@pytest.mark.parametrize(("fidelity", "sdpa"), [(None, HIFI2), (LOFI, LOFI)])
-def test_vae_decoder_matmul_fidelity(monkeypatch, fidelity, sdpa):
+@pytest.mark.parametrize(
+    ("fidelity", "projections", "sdpa"),
+    [(None, [None] * 4, HIFI2), (LOFI, [LOFI] * 4, LOFI), (dm.ATTENTION_HIFI4, [HIFI4, HIFI4, None, None], HIFI4)],
+)
+def test_vae_decoder_matmul_fidelity(monkeypatch, fidelity, projections, sdpa):
     """The VAE hands its decoder the fidelity, and a decoder block gives it to its four projections and its SDPA;
-    None gives the projections Linear's own config and the SDPA its HiFi2, at the build and again after a fidelity
-    was set."""
+    None gives the projections Linear's own config and the SDPA its HiFi2, and `ATTENTION_HIFI4` HiFi4 to the
+    attention's two and its SDPA only, at the build and again after a fidelity was set."""
     made, own = {}, object()
     decoder = SimpleNamespace(register_eviction_hook=lambda hook: None)
     monkeypatch.setattr(dm, "MiniMaxH3ViTDecoder3d", lambda **kwargs: made.update(kwargs) or decoder)
@@ -200,8 +203,10 @@ def test_vae_decoder_matmul_fidelity(monkeypatch, fidelity, sdpa):
         projections = [None if config is own else config.math_fidelity for config in configs]
         return projections, block.attn.sdpa_compute_kernel_config.math_fidelity
 
-    assert fidelities() == ([fidelity] * 4, sdpa)
+    assert fidelities() == (projections, sdpa)
     block.set_matmul_fidelity(HIFI4)
     assert fidelities() == ([HIFI4] * 4, HIFI4)
+    block.set_matmul_fidelity(dm.ATTENTION_HIFI4)  # to_qkv, to_out and the SDPA at HiFi4, ff1 and ff2 at their own
+    assert fidelities() == ([HIFI4, HIFI4, None, None], HIFI4)
     block.set_matmul_fidelity(None)
     assert fidelities() == ([None] * 4, HIFI2)
