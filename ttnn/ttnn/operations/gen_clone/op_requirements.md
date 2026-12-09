@@ -143,7 +143,7 @@
 
 **Outcome**: every refused call form is answered by gen_clone itself and the fallback is gone. ttnn's test_clone.py under the shim (`tests/ttnn/unit_tests/operations/gen_clone/ttnn_clone_shim.py`) makes 248 calls with 0 refusals (122 passed, 24 skipped by the test itself), and the batch_norm clone tests plus the graph-report test make 133 more calls with 0 refusals. The production (DRAM interleaved, same dtype) path is unchanged: p1 50530 ns (before 50473), Q6 24858, F4 20724, Q15 16025, Q13 3286. Every new path beats stock (g6/stock ns): L1→L1 TILE 2007/2093, L1→DRAM 3336/3488, DRAM→L1 2592/3560, L1 ROW_MAJOR 1998/3344, HEIGHT/BLOCK-sharded local copy 1115/7279 and 1136/7266, bf16→f32 4727/7058, f32→bf16 5481/6553, sharded bf16→f32 3985/8924, sub_core_grids 1697/3814. Nothing ties or loses. The mesh tests (test_multi_device, test_copy_point_to_point, test_attn_res_determinism, the reduce-scatter test) need several chips and were not run on this one-chip board.
 
-### [ ] Refinement 5 — ttnn.clone with bfloat4_b tensors, and no device hang in ttnn's clone tests
+### [x] Refinement 5 — ttnn.clone with bfloat4_b tensors, and no device hang in ttnn's clone tests
 
 **Type**: bug fix
 

@@ -571,11 +571,17 @@ def stagger_rotate(core_idx: int, start_page: int, num_pages: int, num_banks: in
     return (core_idx - start_page) % num_banks % num_pages
 
 
-def convert_compute_config(input_dtype, fp32_dest_acc_en: bool) -> ttnn.ComputeConfigDescriptor:
-    """Compute config of the dtype-conversion kernel. A float32 input unpacks straight to a float32
-    DEST (UnpackToDestFp32), so the only rounding is the packer's into the output format."""
+# Output dtypes whose packer reads a float DEST value; the integer dtypes take DEST's bits as they are.
+FLOAT_DTYPES = (ttnn.float32, ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b)
+
+
+def convert_compute_config(input_dtype, fp32_dest_acc_en: bool, output_dtype=None) -> ttnn.ComputeConfigDescriptor:
+    """Compute config of the dtype-conversion kernel. A float32 input converted to a float dtype unpacks
+    straight to a float32 DEST (UnpackToDestFp32), so the only rounding is the packer's into the output
+    format. Into an integer dtype it goes through the unpacker's source register as ttnn.clone does
+    (measured bit for bit: float32 -> int32 under a float32 DEST keeps the source register's 19 bits)."""
     config = ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=fp32_dest_acc_en)
-    if fp32_dest_acc_en and input_dtype == ttnn.float32:
+    if fp32_dest_acc_en and input_dtype == ttnn.float32 and (output_dtype is None or output_dtype in FLOAT_DTYPES):
         modes = [ttnn.UnpackToDestMode.Default] * NUM_CIRCULAR_BUFFERS
         modes[CB_PAGE_STAGING] = ttnn.UnpackToDestMode.UnpackToDestFp32
         config.unpack_to_dest_mode = modes
@@ -586,13 +592,13 @@ def convert_compute_config(input_dtype, fp32_dest_acc_en: bool) -> ttnn.ComputeC
 NUM_CIRCULAR_BUFFERS = 64
 
 
-def _convert_kernel(core_ranges, rt_args, fp32_dest_acc_en: bool, input_dtype) -> ttnn.KernelDescriptor:
+def _convert_kernel(core_ranges, rt_args, fp32_dest_acc_en: bool, input_dtype, output_dtype) -> ttnn.KernelDescriptor:
     return ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "gen_clone_convert.cpp"),
         core_ranges=core_ranges,
         compile_time_args=[CB_PAGE_STAGING, CB_CONVERT_OUT],
         runtime_args=rt_args,
-        config=convert_compute_config(input_dtype, fp32_dest_acc_en),
+        config=convert_compute_config(input_dtype, fp32_dest_acc_en, output_dtype),
     )
 
 
@@ -719,7 +725,9 @@ def create_program_descriptor(
     )
     kernels = [reader_kernel, writer_kernel]
     if convert:
-        kernels.append(_convert_kernel(all_cores, compute_rt_args, fp32_dest_acc_en, input_tensor.dtype))
+        kernels.append(
+            _convert_kernel(all_cores, compute_rt_args, fp32_dest_acc_en, input_tensor.dtype, output_tensor.dtype)
+        )
 
     # List order is READER_KERNEL_IDX, WRITER_KERNEL_IDX[, compute].
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
@@ -786,7 +794,9 @@ def create_local_shard_descriptor(
     compute_rt_args = ttnn.RuntimeArgs()
     for core in ttnn.corerange_to_cores(core_ranges):
         compute_rt_args[core.x][core.y] = [shard_tiles]
-    compute_kernel = _convert_kernel(core_ranges, compute_rt_args, fp32_dest_acc_en, input_tensor.dtype)
+    compute_kernel = _convert_kernel(
+        core_ranges, compute_rt_args, fp32_dest_acc_en, input_tensor.dtype, output_tensor.dtype
+    )
     return ttnn.ProgramDescriptor(
         kernels=[push_kernel, compute_kernel], semaphores=[], cbs=_local_shard_cbs(input_tensor, output_tensor)
     )
