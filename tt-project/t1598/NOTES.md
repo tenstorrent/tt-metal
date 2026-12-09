@@ -138,3 +138,5 @@ Order o634, user msgs 4379 / 4386. Users always come first on this box. Nothing 
    twin's 17.186 s call; 15.13 s against the 8.0 s target; no cut measured here), no_push, conclusion; cells allowed,
    exception, note, setup, wrapper, proof-clip, ready; note ids d7746a026831224b (asked), ca7717b46be2a521 (answer),
    c2cd9d8bcfab41ac (permission), 67fc3142407c9bc7 (hold); machine change 8524.
+
+- 03:58 EST 12-09: set-up log reads `SETUP_PROOF_READY 547 s` (03:57:51 EST): tree, build, venv, import check, Flash and base weights linked and sha256-equal, ROUTE. The chain goes on with the transformer sha256 (rc file not there yet at 03:59 EST). result.json of run 6139: waiting until 05:30 EST (epoch 1796812200).
