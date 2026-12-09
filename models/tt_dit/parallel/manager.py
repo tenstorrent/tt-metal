@@ -936,12 +936,11 @@ class CCLManager:
 
     def axis_topology(self, mesh_axis: int | None, topology: ttnn.Topology | None = None):
         """The topology of a CCL along `mesh_axis` (`topology`, default the manager's): Linear on an axis of a Ring
-        manager with no wired wrap-around link (a 2-chip axis, or part of a wider ring such as 4 of the 8 Galaxy
-        columns), as the ops resolve it; every other axis keeps `topology`.
+        manager with no wired wrap-around link (a 2-chip axis, or a slice of a longer ring), as the ops resolve it;
+        every other axis keeps `topology`.
 
-        The all-gathers, reduce-scatters, their ping-pong buffers and the fused matmul + reduce-scatter take this
-        answer. Ring-joint SDPA and the AGMM gate keep the manager's topology (their ops run Ring on a 2-chip axis), and
-        so do neighbor pad (`neighbor_pad` passes Linear) and the halo ops."""
+        It matters where Python acts on the answer before any op runs: the reduce-scatter ping-pong buffers and the
+        Ring-only fused matmul + reduce-scatter. The CCL ops re-resolve the topology they are given themselves."""
         topology = topology or self.topology
         if (
             topology == ttnn.Topology.Ring

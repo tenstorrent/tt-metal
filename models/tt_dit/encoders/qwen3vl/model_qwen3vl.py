@@ -61,7 +61,7 @@ class Qwen3VlContext:
     dynamic_length: bool = False
     # Hidden states stay [batch, 1, seq, hidden] through the decoder layers.
     rank4_hidden_states: bool = False
-    # RoPE with the fused rotary_embedding_llama on the interleaved layout (see `_apply_rope`).
+    # RoPE with the fused rotary_embedding_llama on the adjacent-pair layout (see `_apply_rope`).
     fused_rope: bool = False
 
     def __post_init__(self) -> None:
@@ -1248,7 +1248,7 @@ def create_rope_tensors(
     interleaved: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`(cos, sin)` of shape `(batch, 1, seq, head_dim)` for the decoder's rotary embedding, in the half-split layout.
-    An encoder built with `fused_rope` takes the interleaved tables of its `create_rope_tensors` method instead.
+    An encoder built with `fused_rope` takes the adjacent-pair tables of its `create_rope_tensors` method instead.
 
     Args:
         position_ids: `(3, batch, sequence_length)` from [`mrope_position_ids`]. Defaults to the token

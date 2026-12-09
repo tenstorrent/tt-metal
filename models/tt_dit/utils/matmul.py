@@ -611,7 +611,8 @@ grid_12_8_configs = {
     (128, 6144, 768): (4, 12, 4, (2, 2)),  # 87.4 µs, −2.2% vs 12×9 — attn to_out prompt
 }
 
-# Exact-shape rows: each matches one per-device shape only and wins over every other resolution.
+# Exact-shape rows: each matches one per-device shape only and wins over every other resolution. The AGMM key has no
+# arch or grid: register rows only for the device they were swept on.
 # all_gather_minimal_matmul_async: (M, K, N, cluster_size) -> ((grid_x, grid_y), blocking, num_buffers_per_channel)
 agmm_shape_configs: dict[tuple[int, int, int, int], tuple] = {}
 # minimal_matmul: (M, K, N, grid_x, grid_y) -> blocking
