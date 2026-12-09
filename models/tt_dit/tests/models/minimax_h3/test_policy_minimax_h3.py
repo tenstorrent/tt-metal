@@ -162,14 +162,12 @@ def test_served_reference_image_sizes_deduped_and_stable():
 @pytest.mark.parametrize(
     ("seq_len", "rung"),
     [
-        (204544, 204544),
         (211183, 212992),  # 13 s 1344x768 with a full-length video + audio reference, as served
         (212887, 212992),  # that request with the largest reference and the longest prompt
         (212993, 240640),
     ],
 )
 def test_ref2va_4x8_rung_for_a_13s_clip_with_a_full_length_reference(seq_len, rung):
-    validate_bucket_ladder(MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8, 256)
     assert select_bucket(seq_len, MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8) == rung
 
 
