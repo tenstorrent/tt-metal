@@ -17,6 +17,7 @@ namespace ttnn::experimental::prim::automatmul::cost2d::internal {
 double reload_cycles(int64_t tiles, bool dst16 = false);  // ISR-7 dst16: bf16 partials
 // fixed cycles per K block by subblock size (nb > 2: FASTBLK; power: the TDP activity's cycles)
 double c_blk(int64_t tiles_per_sub, int64_t nb, bool power);
+int phases(const std::string& fid);  // _cost2d.PHASES
 double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
                    int64_t kdepth);
 // cycles per subblock of st pages from the writer tables (MEAS_dm s1); col "max" | "n0" | "n1"

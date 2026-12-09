@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <cstdlib>
 #include <limits>
 #include <map>
@@ -22,6 +23,7 @@
 #include <stdexcept>
 #include <tuple>
 
+#include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "clock.hpp"
 #include "cost2d.hpp"
@@ -1042,6 +1044,513 @@ double in0_door_wait(const Cfg& cfg, int64_t Nt, int64_t pcn, int64_t w_tb, cons
     return 1.5 * std::min(s, AXI_BURST) / chb;
 }
 
+// ------------------------------------------------------------------------------------------------ NTP: the il read
+// _mode1d.il_* (DESIGN.md 2.30): the in-place interleaved weight's read by the readers' row groups and the measured
+// request-merge rule, coupled to the in0 sender chain and every group's compute. Same operations, same order, as the
+// Python reference (parity).
+namespace {
+
+constexpr double IL_DOOR_GBPS = 60.2, IL_RT = 437.0, IL_ISS0 = 108.0, IL_ISS = 40.5, IL_DT = 8.0;
+constexpr int IL_DOOR_RD = 8, IL_BUF = 16, IL_GX = 17, IL_GY = 12;
+
+bool il_enabled() { return debug::get_or("1D_ILQ", "") != "0"; }
+
+// the il price applies to the plain in-place DRAM-interleaved weight (page k Nt + n), one device, its own die map
+bool il_applies(const Cfg& cfg) {
+    return cfg.w_interleaved && cfg.geo.has_value() && !cfg.trb && cfg.l1b == 0 && !cfg.subdev && il_enabled();
+}
+
+struct IlReaders {
+    std::vector<std::array<int64_t, 4>> rd;  // (phys x, phys y, n0, ncols)
+    int64_t snd = -1;
+};
+
+IlReaders il_readers(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb) {
+    IlReaders r;
+    const auto lay = layout(geo, Nt, pcn, w_tb, Segs{Seg{0, Nt, 0}}, Place::Blind, true);
+    if (!lay) {
+        throw std::invalid_argument("cost1d: no blind layout for the interleaved read");
+    }
+    for (size_t i = 0; i < lay->holder.size(); ++i) {
+        const int64_t n0 = int64_t(i) * pcn;
+        const XY p = geo.phys(lay->holder[i]);
+        r.rd.push_back({p.first, p.second, n0, std::min(Nt, n0 + pcn) - n0});
+        if (lay->holder[i] == lay->snd) {
+            r.snd = int64_t(i);
+        }
+    }
+    return r;
+}
+
+double il_link_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt) {
+    const auto R = il_readers(geo, Nt, pcn, w_tb);
+    std::array<int64_t, 8> tot{};
+    std::vector<std::array<int64_t, 8>> cnt;
+    for (const auto& r : R.rd) {
+        std::array<int64_t, 8> c{};
+        for (int64_t k = 0; k < Kt; ++k) {
+            for (int64_t n = r[2]; n < r[2] + r[3]; ++n) {
+                c[(k * Nt + n) % 8] += 1;
+            }
+        }
+        for (int b = 0; b < 8; ++b) {
+            tot[b] += c[b];
+        }
+        cnt.push_back(c);
+    }
+    std::map<std::pair<XY, XY>, double> load;
+    for (size_t i = 0; i < R.rd.size(); ++i) {
+        for (int b = 0; b < 8; ++b) {
+            if (cnt[i][b] == 0) {
+                continue;
+            }
+            int x = noc::EP_NOC0[b].first, y = noc::EP_NOC0[b].second;
+            const int dx = int(R.rd[i][0]), dy = int(R.rd[i][1]);
+            while (x != dx) {
+                const int nx = (x + 1) % IL_GX;
+                load[{{x, y}, {nx, y}}] += double(cnt[i][b]) / double(tot[b]);
+                x = nx;
+            }
+            while (y != dy) {
+                const int ny = (y + 1) % IL_GY;
+                load[{{x, y}, {x, ny}}] += double(cnt[i][b]) / double(tot[b]);
+                y = ny;
+            }
+        }
+    }
+    double m = 0.0;
+    bool any = false;
+    for (const auto& [l, v] : load) {
+        m = !any ? v : (v > m ? v : m);
+        any = true;
+    }
+    return m;
+}
+
+double il_rate(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, double f) {
+    return std::min(IL_DOOR_GBPS / f, (double(w_tb) / double(w_tb / 64 + 1)) / il_link_load(geo, Nt, pcn, w_tb, Kt));
+}
+
+struct IlGroups {
+    std::vector<std::pair<int64_t, int64_t>> keys;  // (y, side): 1 = east of x 9
+    std::vector<int64_t> nrd, nreq;
+    std::vector<std::vector<std::array<std::vector<double>, 2>>> arr;  // [g][k][column][j]
+    int64_t sg = 0;
+};
+
+IlGroups il_groups(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, int64_t ibw) {
+    const auto R = il_readers(geo, Nt, pcn, w_tb);
+    IlGroups G;
+    std::set<std::pair<int64_t, int64_t>> ks;
+    for (const auto& r : R.rd) {
+        ks.insert({r[1], r[0] > 9 ? 1 : 0});
+    }
+    G.keys.assign(ks.begin(), ks.end());
+    auto gi = [&](const std::array<int64_t, 4>& r) {
+        const std::pair<int64_t, int64_t> k{r[1], r[0] > 9 ? 1 : 0};
+        return int64_t(std::lower_bound(G.keys.begin(), G.keys.end(), k) - G.keys.begin());
+    };
+    const size_t ng = G.keys.size();
+    G.nrd.assign(ng, 0);
+    G.nreq.assign(ng, 0);
+    for (const auto& r : R.rd) {
+        const int64_t g = gi(r);
+        G.nrd[g] += 1;
+        G.nreq[g] = std::max(G.nreq[g], ibw * r[3]);
+    }
+    const int64_t nb = Kt / ibw;
+    G.arr.resize(ng);
+    for (size_t g = 0; g < ng; ++g) {
+        G.arr[g].resize(nb);
+        for (int64_t k = 0; k < nb; ++k) {
+            G.arr[g][k][0].assign(G.nreq[g], 0.0);
+            G.arr[g][k][1].assign(G.nreq[g], 0.0);
+        }
+    }
+    for (const auto& r : R.rd) {
+        const int64_t g = gi(r);
+        for (int64_t k = 0; k < nb; ++k) {
+            int64_t j = 0;
+            for (int64_t h = 0; h < ibw; ++h) {
+                const int64_t base = (k * ibw + h) * Nt + r[2];
+                for (int64_t w = 0; w < r[3]; ++w) {
+                    G.arr[g][k][(base + w) % 8 < 4 ? 0 : 1][j] += 1.0;
+                    ++j;
+                }
+            }
+        }
+    }
+    G.sg = R.snd >= 0 ? gi(R.rd[R.snd]) : int64_t(ng) - 1;
+    return G;
+}
+
+double il_sum(const std::vector<double>& v) {
+    double s = 0.0;
+    for (double x : v) {
+        s += x;
+    }
+    return s;
+}
+
+// il_coupled: the read's fluid. gate(g, k, land) -> the earliest start of group g's block k (nullopt: not known yet)
+template <class Gate>
+std::vector<std::vector<std::optional<double>>> il_coupled(const IlGroups& G, int64_t nb, int64_t w_tb, double R,
+                                                           Gate&& gate) {
+    const int64_t ng = int64_t(G.keys.size());
+    const double Rs = 4.0 * R;
+    const double dt = IL_DT;
+    std::vector<int64_t> blk(ng, 0), ptr(ng, 0);
+    std::vector<double> start(ng, 0.0), left(ng, 0.0), wait(ng, 0.0);
+    std::vector<bool> started(ng, true), done(ng, false);
+    std::vector<std::array<double, 2>> pend(ng, {0.0, 0.0});
+    for (int64_t g = 0; g < ng; ++g) {
+        left[g] = il_sum(G.arr[g][0][0]) + il_sum(G.arr[g][0][1]);
+    }
+    std::array<std::deque<std::pair<int64_t, double>>, 2> fifo;
+    std::array<double, 2> occ{0.0, 0.0};
+    std::vector<std::vector<std::optional<double>>> land(ng, std::vector<std::optional<double>>(nb));
+    double t = 0.0;
+    int64_t ndone = 0;
+    const int64_t yd = 11;
+    while (ndone < ng) {
+        for (int64_t g = 0; g < ng; ++g) {
+            if (done[g] || !started[g]) {
+                continue;
+            }
+            const auto& a = G.arr[g][blk[g]];
+            while (ptr[g] < G.nreq[g] && start[g] + IL_ISS0 + IL_ISS * double(ptr[g] + 1) + IL_RT / 2 <= t) {
+                pend[g][0] += a[0][ptr[g]];
+                pend[g][1] += a[1][ptr[g]];
+                ptr[g] += 1;
+            }
+        }
+        for (int s = 0; s < 2; ++s) {
+            double out = Rs * dt / double(w_tb);
+            auto& q = fifo[s];
+            while (out > 1e-12 && !q.empty()) {
+                const int64_t g = q.front().first;
+                const double a = q.front().second;
+                const double d = a < out ? a : out;
+                left[g] -= d;
+                out -= d;
+                occ[s] -= d;
+                if (a - d <= 1e-12) {
+                    q.pop_front();
+                } else {
+                    q.front().second = a - d;
+                }
+            }
+            // streams: column 0 one per row, column 9 one per (row, side)
+            std::vector<std::pair<std::pair<int64_t, int64_t>, std::vector<int64_t>>> streams;
+            for (int64_t g = 0; g < ng; ++g) {
+                if (pend[g][s] > 1e-9) {
+                    const std::pair<int64_t, int64_t> sk{G.keys[g].first, s == 1 ? G.keys[g].second : 0};
+                    if (!streams.empty() && streams.back().first == sk) {
+                        streams.back().second.push_back(g);
+                    } else {
+                        streams.push_back({sk, {g}});
+                    }
+                }
+            }
+            if (streams.empty()) {
+                continue;
+            }
+            auto hop = [&](int64_t y) { return ((yd - y) % IL_GY + IL_GY) % IL_GY; };
+            std::stable_sort(streams.begin(), streams.end(), [&](const auto& a, const auto& b) {
+                const int64_t ha = hop(a.first.first), hb = hop(b.first.first);
+                return ha != hb ? ha < hb : a.first.second < b.first.second;
+            });
+            const double C_ = double(IL_DOOR_RD * 4 + IL_BUF * hop(streams[0].first.first));
+            const double space = C_ - occ[s];
+            if (space <= 1e-12) {
+                continue;
+            }
+            double npend = 0.0;
+            for (const auto& e : streams) {
+                for (int64_t g : e.second) {
+                    npend += pend[g][s];
+                }
+            }
+            std::vector<std::pair<int64_t, double>> mv;
+            if (npend <= space) {
+                for (const auto& e : streams) {
+                    for (int64_t g : e.second) {
+                        mv.push_back({g, pend[g][s]});
+                    }
+                }
+            } else {
+                double avail = space;
+                size_t i = 0;
+                while (i < streams.size()) {
+                    const int64_t y = streams[i].first.first;
+                    size_t j = i;
+                    while (j < streams.size() && streams[j].first.first == y) {
+                        ++j;
+                    }
+                    std::vector<double> ins;
+                    for (size_t m = i; m < j; ++m) {
+                        double tp = 0.0;
+                        for (int64_t g : streams[m].second) {
+                            tp += pend[g][s];
+                        }
+                        ins.push_back(tp);
+                    }
+                    double north = 0.0;
+                    for (size_t m = j; m < streams.size(); ++m) {
+                        for (int64_t g : streams[m].second) {
+                            north += pend[g][s];
+                        }
+                    }
+                    if (j < streams.size()) {
+                        ins.push_back(north);
+                    }
+                    std::vector<double> a(ins.size(), 0.0);
+                    std::vector<size_t> act;
+                    for (size_t k = 0; k < ins.size(); ++k) {
+                        act.push_back(k);
+                    }
+                    double lft = avail;
+                    while (!act.empty()) {
+                        const double sh = lft / double(act.size());
+                        std::vector<size_t> sat, rest;
+                        for (size_t k : act) {
+                            (ins[k] <= sh ? sat : rest).push_back(k);
+                        }
+                        if (sat.empty()) {
+                            for (size_t k : act) {
+                                a[k] = sh;
+                            }
+                            break;
+                        }
+                        for (size_t k : sat) {
+                            a[k] = ins[k];
+                            lft -= ins[k];
+                        }
+                        act = rest;
+                    }
+                    for (size_t m = i; m < j; ++m) {
+                        const double tp = ins[m - i];
+                        for (int64_t g : streams[m].second) {
+                            mv.push_back({g, a[m - i] * pend[g][s] / tp});
+                        }
+                    }
+                    if (j >= streams.size()) {
+                        break;
+                    }
+                    avail = a.back();
+                    i = j;
+                }
+            }
+            for (const auto& [g, m] : mv) {
+                if (m > 1e-12) {
+                    pend[g][s] -= m;
+                    occ[s] += m;
+                    q.push_back({g, m});
+                }
+            }
+        }
+        t += dt;
+        for (int64_t g = 0; g < ng; ++g) {
+            if (done[g] || !started[g]) {
+                continue;
+            }
+            if (left[g] <= 1e-6 && ptr[g] >= G.nreq[g]) {
+                const int64_t k = blk[g];
+                land[g][k] = t + IL_RT / 2;
+                if (k + 1 >= nb) {
+                    done[g] = true;
+                    ndone += 1;
+                    continue;
+                }
+                blk[g] = k + 1;
+                started[g] = false;
+                wait[g] = *land[g][k];
+            }
+        }
+        for (int64_t g = 0; g < ng; ++g) {
+            if (done[g] || started[g]) {
+                continue;
+            }
+            const int64_t k = blk[g];
+            double ready = wait[g];
+            const std::optional<double> c = gate(g, k, land);
+            if (!c) {
+                continue;
+            }
+            ready = ready > *c ? ready : *c;
+            if (t >= ready) {
+                started[g] = true;
+                start[g] = ready > t - dt ? ready : t - dt;
+                ptr[g] = 0;
+                left[g] = il_sum(G.arr[g][k][0]) + il_sum(G.arr[g][k][1]);
+            }
+        }
+        if (t > 1e8) {
+            throw std::runtime_error("cost1d: the interleaved read's price made no progress");
+        }
+    }
+    return land;
+}
+
+struct IlOut {
+    double C_last = 0, last = 0, A0 = 0, B0 = 0;
+};
+
+// _mode1d._simulate_il
+IlOut simulate_il(int64_t Kt, int64_t Nt, int64_t w_tb, const Cfg& cfg, double f, int64_t nb, int64_t nslot0,
+                  int64_t nslot1, double t_blk, double reload, double rd0, double L0, double mc0, double fl0,
+                  double cred, double iss0, double q_frac, int64_t n, bool din, double w_in0, bool own, int64_t atb,
+                  int64_t n0) {
+    const double fk = f * 1e3;
+    const double t_blk_c = t_blk * fk, reload_c = reload * fk;
+    const double rd0_c = rd0 * fk, L0_c = L0 * fk, mc0_c = mc0 * fk, fl0_c = fl0 * fk, cred_c = cred * fk;
+    const double iss0_c = iss0 * fk;
+    const double w_in0_c = din ? w_in0 * fk : 0.0;
+    const double a_cred_c = double(std::max<int64_t>(0, n - 1)) * noc::ATOM_TGT;
+    const double r_land_c = double(n0 * noc::flits(double(atb)));
+    const double slow_mc = C::MC_RESP_SLOW;
+    const double R = il_rate(*cfg.geo, Nt, cfg.pcn, w_tb, Kt, f);
+    const IlGroups G = il_groups(*cfg.geo, Nt, cfg.pcn, w_tb, Kt, cfg.ibw);
+    const int64_t ng = int64_t(G.keys.size());
+    std::vector<std::vector<std::optional<double>>> Ce(ng, std::vector<std::optional<double>>(nb));
+    std::vector<double> A, Aown;
+    std::map<int64_t, double> Cs, rd_end0;
+    std::vector<std::pair<double, double>> crw;
+    double risc0 = 0.0, stream0 = 0.0, Aprev = 0.0;
+    std::vector<int64_t> nxt(ng, 0);
+    auto in0_read = [&](double t) {
+        const double done = std::max(t + L0_c, stream0) + rd0_c + w_in0_c;
+        const double r0 = done - rd0_c;
+        double busy = 0.0;
+        for (size_t i = crw.size() > 2 ? crw.size() - 2 : 0; i < crw.size(); ++i) {
+            busy += std::min(a_cred_c, std::max(0.0, crw[i].second - std::max(crw[i].first, r0)));
+        }
+        const double e = r0 + r_land_c + busy;
+        return e > done ? e : done;
+    };
+    auto A_of = [&](int64_t k) -> bool {  // computes A[k] (k == A.size()); false: not known yet
+        double slot_free = NEG, own_free = NEG;
+        if (k >= nslot0) {
+            for (int64_t g = 0; g < ng; ++g) {
+                if (!Ce[g][k - nslot0]) {
+                    return false;
+                }
+                slot_free = *Ce[g][k - nslot0] > slot_free ? *Ce[g][k - nslot0] : slot_free;
+            }
+            if (own) {
+                const auto it = Cs.find(k - nslot0);
+                if (it == Cs.end()) {
+                    return false;
+                }
+                own_free = it->second;
+            } else {
+                own_free = slot_free;
+            }
+        }
+        const double ready = std::max(Aprev, slot_free) + cred_c;
+        double t = std::max(risc0, own_free);
+        crw.emplace_back(ready - a_cred_c, ready);
+        if (!rd_end0.contains(k)) {
+            const double done = in0_read(t);
+            stream0 = rd_end0[k] = done;
+            t = std::max(t + iss0_c, done - q_frac * rd0_c);
+        }
+        double slow = 1.0;
+        const int64_t kn = k + 1 - nslot0;
+        if (nslot0 > 2 && k + 1 < nb) {
+            std::optional<double> cn;
+            if (kn < 0) {
+                cn = NEG;
+            } else if (own) {
+                const auto it = Cs.find(kn);
+                if (it != Cs.end()) {
+                    cn = it->second;
+                }
+            } else {
+                double v = NEG;
+                bool all = true;
+                for (int64_t g = 0; g < ng; ++g) {
+                    if (!Ce[g][kn]) {
+                        all = false;
+                        break;
+                    }
+                    v = *Ce[g][kn] > v ? *Ce[g][kn] : v;
+                }
+                if (all) {
+                    cn = v;
+                }
+            }
+            if (cn && *cn <= t) {
+                const double done = in0_read(t);
+                stream0 = rd_end0[k + 1] = done;
+                t = std::max(t + iss0_c, done - q_frac * rd0_c);
+                slow = slow_mc;
+            }
+        }
+        t = std::max({t, rd_end0.at(k), ready});
+        t += mc0_c * slow;
+        const double a = t + fl0_c;
+        Aprev = a;
+        risc0 = t;
+        A.push_back(a);
+        Aown.push_back(t);
+        return true;
+    };
+    auto advance = [&](const std::vector<std::vector<std::optional<double>>>& land) {
+        bool prog = true;
+        while (prog) {
+            prog = false;
+            for (int64_t g = 0; g < ng; ++g) {
+                const int64_t k = nxt[g];
+                if (k >= nb || !land[g][k]) {
+                    continue;
+                }
+                if (k > int64_t(A.size())) {
+                    continue;
+                }
+                if (k == int64_t(A.size()) && !A_of(k)) {
+                    continue;
+                }
+                const double a = A[k];
+                const double prev = k > 0 ? *Ce[g][k - 1] : 0.0;
+                const double tail = k == nb - 1 ? reload_c : 0.0;
+                Ce[g][k] = std::max({prev, a, *land[g][k]}) + t_blk_c + tail;
+                if (g == G.sg) {
+                    const auto it = Cs.find(k - 1);
+                    const double cp = it != Cs.end() ? it->second : 0.0;
+                    Cs[k] = std::max({cp, Aown[k], *land[g][k]}) + t_blk_c + tail;
+                }
+                nxt[g] = k + 1;
+                prog = true;
+            }
+        }
+    };
+    auto gate = [&](int64_t g, int64_t k, const std::vector<std::vector<std::optional<double>>>& land)
+        -> std::optional<double> {
+        advance(land);
+        if (k < nslot1) {
+            return 0.0;
+        }
+        return Ce[g][k - nslot1];
+    };
+    const auto land = il_coupled(G, nb, w_tb, R, gate);
+    advance(land);
+    IlOut o;
+    double C_last = NEG, last = NEG, B0 = NEG;
+    for (int64_t g = 0; g < ng; ++g) {
+        C_last = *Ce[g][nb - 1] > C_last ? *Ce[g][nb - 1] : C_last;
+        last = *land[g][nb - 1] > last ? *land[g][nb - 1] : last;
+        B0 = std::max(B0, *land[g][0]);
+    }
+    o.C_last = C_last / fk;
+    o.last = last / fk;
+    o.A0 = A[0] / fk;
+    o.B0 = B0 / fk;
+    return o;
+}
+
+}  // namespace
+
 // ------------------------------------------------------------------------------------------------------- simulate
 std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_tb, const std::string& fid,
                                   const Cfg& cfg, Io io, double f, const std::string& dtype_in, const Segs& segs,
@@ -1110,6 +1619,13 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;
     const double reload = rl_cyc / fk;
     const int64_t nsub = (Mt / sh) * (pcn / sw);
+    // NTP (DESIGN.md 2.30): the in-place interleaved weight's read by row groups and the request-merge rule
+    const bool ilq = il_applies(cfg);
+    std::optional<IlOut> ilo;
+    if (ilq) {
+        ilo = simulate_il(Kt, Nt, w_tb, cfg, f, nb, nslot0, nslot1, t_blk, reload, rd0, L0, mc0, fl0, cred, iss0,
+                          q_frac, n, din, w_in0, own, atb, n0);
+    }
 
     std::vector<double> C_end(nb, 0.0), Cs_end(nb, 0.0);
     double risc0 = 0.0, stream0 = 0.0, r1 = 0.0;
@@ -1163,7 +1679,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double e = r0_ + r_land + busy;
         return e > done ? e : done;
     };
-    for (int64_t k = 0; k < nb; ++k) {
+    for (int64_t k = 0; k < nb && !ilq; ++k) {
         in1_upto(k);
         const double slot_free = k >= nslot0 ? C_end[k - nslot0] : NEG;
         const double ready = std::max(A_prev, slot_free) + cred;
@@ -1223,6 +1739,13 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         Cs_end[k] = std::max({k > 0 ? Cs_end[k - 1] : 0.0, A_own, b1}) + t_blk + tail;
     }
 
+    if (ilq) {
+        C_end.back() = ilo->C_last;
+        r1 = ilo->last;
+        A0 = ilo->A0;
+        B0_ = ilo->B0;
+    }
+
     // ---- output
     const double last_start = C_end.back() - t_blk - reload;
     const double per_sub = (t_blk + reload) / double(nsub);
@@ -1249,9 +1772,16 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double span = std::max({wr, C_end.back(), avail});
 
     // ---- TDP activity: compute busy cycles + DRAM bytes + NoC-only bytes
-    double busy = double(n) * (double(Mt * pcn * Kt) * cyc + double(nb) * (c2::c_blk(sh * sw, 0, false) + C::C_NOCW) +
-                               rl_cyc);
-    busy *= power_ratio(dtype, fid, sh, sw);
+    double busy;
+    if (ilq) {  // NTP: power per busy cycle by FPU duty, with ACT's points below the 2D range (_mode1d)
+        const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (c2::c_blk(sh * sw, 0, false) + C::C_NOCW) +
+                                rl_cyc;
+        busy = double(n) * per_core * clk::duty_k(dtype, fid, double(16 * c2::phases(fid) * Mt * pcn * Kt) / per_core, true);
+    } else {
+        busy = double(n) * (double(Mt * pcn * Kt) * cyc + double(nb) * (c2::c_blk(sh * sw, 0, false) + C::C_NOCW) +
+                            rl_cyc);
+        busy *= power_ratio(dtype, fid, sh, sw);
+    }
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * osc;
     const int64_t W_dram = cfg.l1b ? 0 : W_b, W_noc = cfg.l1b ? W_b : 0;  // L1W: an L1 weight's bytes are NoC energy
@@ -1326,7 +1856,10 @@ double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, c
     }
     const auto [rd1c, rd1ch, nr] = in1_block_us(cfg, pcn, n, Nt, ibw, w_tb, segs, f, 0.0, req, true);
     (void)nr;
-    const double s1 = double(nb) * std::max(C::L_RD_IN1 + rd1c, rd1ch);
+    double s1 = double(nb) * std::max(C::L_RD_IN1 + rd1c, rd1ch);
+    if (il_applies(cfg)) {  // NTP: every bank's bytes at the read's rate bound, its highest at F_MAX
+        s1 = double(Kt * Nt * w_tb) / 8.0 / (il_rate(*cfg.geo, Nt, pcn, w_tb, Kt, f) * fk);
+    }
     const int64_t nsub = (Mt / sh) * (pcn / sw);
     const double osc = cfg.osc();
     const auto [w, door_cyc] = out_writer(Mt, Nt, double(sh * sw) * osc, osc, dout, n, &cfg, &segs, w_tb, f);

@@ -128,12 +128,21 @@ double clock(const std::string& dtype, const std::string& fid, double gcyc, bool
 }
 
 
-double duty_k(const std::string& dtype, const std::string& fid, double d) {
-    static const std::map<Key, std::vector<Point>> tab{
+double duty_k(const std::string& dtype, const std::string& fid, double d, bool il) {
+    static const std::map<Key, std::vector<Point>> tab2{
         {{"bf8", "LoFi"}, {{0.515, 0.73}, {0.742, 0.95}, {0.806, 1.0}, {0.895, 1.134}}},
         {{"bf4", "LoFi"}, {{0.602, 0.86}, {0.760, 0.97}, {0.807, 1.0}, {0.897, 1.108}}},
         {{"bf8", "HiFi2"}, {{0.802, 0.947}, {0.865, 0.975}, {0.892, 1.0}, {0.96, 1.04}}},
         {{"bf16", "HiFi4"}, {{0.894, 0.944}, {0.930, 0.965}, {0.944, 1.0}, {0.973, 1.0}}}};
+    // NTP: _cost2d.DUTY_K_IL (ACT's measured points below the 2D range, DESIGN.md 2.28 / 2.30)
+    static const std::map<Key, std::vector<Point>> tab_il{
+        {{"bf8", "LoFi"}, {{0.441, 0.573}, {0.475, 0.714}, {0.515, 0.73}, {0.742, 0.95}, {0.806, 1.0}, {0.895, 1.134}}},
+        {{"bf4", "LoFi"}, {{0.602, 0.86}, {0.760, 0.97}, {0.807, 1.0}, {0.897, 1.108}}},
+        {{"bf8", "HiFi2"},
+         {{0.494, 0.585}, {0.570, 0.657}, {0.618, 0.69}, {0.755, 0.94}, {0.802, 0.947}, {0.865, 0.975}, {0.892, 1.0},
+          {0.96, 1.04}}},
+        {{"bf16", "HiFi4"}, {{0.768, 0.79}, {0.862, 0.945}, {0.894, 0.944}, {0.930, 0.965}, {0.944, 1.0}, {0.973, 1.0}}}};
+    const auto& tab = il ? tab_il : tab2;
     static const std::map<std::string, Key> by_fid{
         {"LoFi", {"bf8", "LoFi"}}, {"HiFi2", {"bf8", "HiFi2"}}, {"HiFi3", {"bf16", "HiFi4"}}, {"HiFi4", {"bf16", "HiFi4"}}};
     auto it = tab.find({dtype, fid});

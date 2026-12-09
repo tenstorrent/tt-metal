@@ -474,10 +474,18 @@ DUTY_K = {("bf8", "LoFi"): ((0.515, 0.73), (0.742, 0.95), (0.806, 1.0), (0.895, 
           ("bf8", "HiFi2"): ((0.802, 0.947), (0.865, 0.975), (0.892, 1.0), (0.96, 1.04)),
           ("bf16", "HiFi4"): ((0.894, 0.944), (0.930, 0.965), (0.944, 1.0), (0.973, 1.0))}
 DUTY_K_FID = {"LoFi": ("bf8", "LoFi"), "HiFi2": ("bf8", "HiFi2"), "HiFi3": ("bf16", "HiFi4"), "HiFi4": ("bf16", "HiFi4")}
+# NTP (DESIGN.md 2.30): the 1D in-place interleaved read's TDP activity reads DUTY_K with ACT's points below the 2D
+# range (DESIGN.md 2.28, measured, not landed for the other 1D plans: bf8 HiFi2 HRV job J 263352 and DRM job 263485,
+# LoFi and bf16 HiFi4 263485) [M]; the il_q27 clocks it predicts are checked in 2.30 (exabox 266863)
+DUTY_K_IL = {("bf8", "LoFi"): ((0.441, 0.573), (0.475, 0.714)) + DUTY_K[("bf8", "LoFi")],
+             ("bf4", "LoFi"): DUTY_K[("bf4", "LoFi")],
+             ("bf8", "HiFi2"): ((0.494, 0.585), (0.570, 0.657), (0.618, 0.69), (0.755, 0.94)) + DUTY_K[("bf8", "HiFi2")],
+             ("bf16", "HiFi4"): ((0.768, 0.79), (0.862, 0.945)) + DUTY_K[("bf16", "HiFi4")]}
 
 
-def duty_k(dtype, fid, d):
-    pts = DUTY_K.get((dtype, fid)) or DUTY_K[DUTY_K_FID.get(fid, ("bf8", "HiFi2"))]
+def duty_k(dtype, fid, d, il=False):
+    tab = DUTY_K_IL if il else DUTY_K
+    pts = tab.get((dtype, fid)) or tab[DUTY_K_FID.get(fid, ("bf8", "HiFi2"))]
     if d <= pts[0][0]:
         (d0, k0), (d1, k1) = pts[0], pts[1]
     elif d >= pts[-1][0]:

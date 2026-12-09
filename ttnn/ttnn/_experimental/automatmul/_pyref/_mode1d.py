@@ -770,91 +770,98 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
     reload = rl_cyc / fk
     nsub = (Mt // sh) * (pcn // sw)
 
-    NEG = -float("inf")
-    C_end = [0.0] * nb
-    Cs_end = [0.0] * nb  # the sender core's own compute (its copy is local once the multicast has left)
-    risc0 = stream0 = r1 = 0.0
-    rd_end0 = {}
-    exp0 = exp1 = 0.0
-    A0 = B0_ = 0.0
-    A_prev = 0.0  # the receivers' valid of the previous block (kernel start for block 0)
-    win = []  # the strip reads' channel windows [t1, end] of the blocks so far (N15: in0 pages wait behind them)
-    crw = []  # the receivers' credit atomics at the sender's NIU [first, last landed] per block (N15)
-    a_cred = max(0, n - 1) * _noc.ATOM_TGT / fk
-    r_land = n0 * _noc.flits(atb) / fk  # the block's responses into the sender: one flit per cycle
+    il = bool(cfg.get("w_interleaved")) and "geo" in cfg and il_enabled()
+    if il:  # NTP: the in-place interleaved weight read by row groups and the request-merge rule (DESIGN.md 2.30)
+        C_last, r1, A0, B0_ = _simulate_il(Mt, Kt, Nt, w_tb, cfg, f, nb, nslot0, nslot1, t_blk, reload, rd0, L0, mc0,
+                                           fl0, cred, iss0, q_frac, n, din, w_in0, own, atb, n0, tl)
+        C_end = [C_last] * nb
+        exp0 = exp1 = 0.0
+    else:
+        NEG = -float("inf")
+        C_end = [0.0] * nb
+        Cs_end = [0.0] * nb  # the sender core's own compute (its copy is local once the multicast has left)
+        risc0 = stream0 = r1 = 0.0
+        rd_end0 = {}
+        exp0 = exp1 = 0.0
+        A0 = B0_ = 0.0
+        A_prev = 0.0  # the receivers' valid of the previous block (kernel start for block 0)
+        win = []  # the strip reads' channel windows [t1, end] of the blocks so far (N15: in0 pages wait behind them)
+        crw = []  # the receivers' credit atomics at the sender's NIU [first, last landed] per block (N15)
+        a_cred = max(0, n - 1) * _noc.ATOM_TGT / fk
+        r_land = n0 * _noc.flits(atb) / fk  # the block's responses into the sender: one flit per cycle
 
-    def in0_read(t, stream0, kk):
-        """block kk's in0 pages issued from t: done = first response + the issue loop (N15:) + the strip door's
-        committed bursts at the page's channel when a strip window is open as the pages arrive (in0_door_wait); then
-        the sender's NIU takes the responses and the receivers' credit atomics one at a time: the atomics that land
-        after the first response (ATOM_TGT each) push the block's end to first response + its flits + that work."""
-        done = max(t + L0, stream0) + rd0
-        if din and w_in0:
-            t_last = done - L0 / 2  # the last pages reach their doors about half a round trip before they land
-            if any(a <= t_last <= b for a, b in win[-3:]):
-                done += w_in0
-        r0 = done - rd0
-        busy = sum(min(a_cred, max(0.0, a1 - max(a0, r0))) for a0, a1 in crw[-2:])
-        return max(done, r0 + r_land + busy)
+        def in0_read(t, stream0, kk):
+            """block kk's in0 pages issued from t: done = first response + the issue loop (N15:) + the strip door's
+            committed bursts at the page's channel when a strip window is open as the pages arrive (in0_door_wait); then
+            the sender's NIU takes the responses and the receivers' credit atomics one at a time: the atomics that land
+            after the first response (ATOM_TGT each) push the block's end to first response + its flits + that work."""
+            done = max(t + L0, stream0) + rd0
+            if din and w_in0:
+                t_last = done - L0 / 2  # the last pages reach their doors about half a round trip before they land
+                if any(a <= t_last <= b for a, b in win[-3:]):
+                    done += w_in0
+            r0 = done - rd0
+            busy = sum(min(a_cred, max(0.0, a1 - max(a0, r0))) for a0, a1 in crw[-2:])
+            return max(done, r0 + r_land + busy)
 
-    for k in range(nb):
-        slot_free = C_end[k - nslot0] if k >= nslot0 else NEG
-        ready = max(A_prev, slot_free) + cred  # every receiver's credit for block k has landed
-        Cown = Cs_end if own else C_end
-        own_free = Cown[k - nslot0] if k >= nslot0 else NEG
-        t = max(risc0, own_free)
-        crw.append((ready - a_cred, ready))
-        # block k's strip window (its readers issue once their slot frees, after their previous block's barrier)
-        s1k = C_end[k - nslot1] if k >= nslot1 else NEG
-        t1k = max(r1, s1k)
-        win.append((t1k, max(t1k + L1 + rd1c, t1k + rd1ch)))
-        if k not in rd_end0:
-            done = in0_read(t, stream0, k)
-            stream0 = rd_end0[k] = done
-            t = max(t + iss0, done - q_frac * rd0)
-        slow = 1.0
-        nxt = k + 1 - nslot0
-        if nslot0 > 2 and k + 1 < nb and (Cown[nxt] if 0 <= nxt < k else (NEG if nxt < 0 else float("inf"))) <= t:
-            done = in0_read(t, stream0, k + 1)
-            stream0 = rd_end0[k + 1] = done
-            t = max(t + iss0, done - q_frac * rd0)
-            slow = C["MC_RESP_SLOW"]
-        t = max(t, rd_end0[k], ready)
-        t += mc0 * slow
-        A_own = t
-        A = t + fl0
-        A_prev = A
-        risc0 = t
-        # in1 of a core: block k's reads when its slot is free, after the previous block's barrier
-        slot1 = C_end[k - nslot1] if k >= nslot1 else NEG
-        door_bound = r1 >= slot1  # the reader re-issues on its own landing, not on a freed slot: its door is the pace
-        t1 = max(r1, slot1)
-        r1 = max(t1 + L1 + rd1c, t1 + rd1ch, t1 + iss1)
-        # with 3 slots the reader issues block k + 1's reads (once its slot, block k - 2's, is free) BEFORE it pushes
-        # block k: compute gets block k one issue later (p04t03, attn_70b_tp4 M=64 rows ibw 32: 3 slots 44.7 / 46.8 us
-        # vs 2 slots 43.0 / 45.4, L1 / DRAM; the slowest core's in1 waits 1.4k -> 15.3k cycles; no difference at ibw <= 16)
-        # N12: with 3+ slots the door's last-merging reader lands block k late by `steal` (served after the other
-        # readers' next block) when the door paces the readers; a slot-paced door idles each block and serves it last
-        # but in time
-        r1s = r1 + (steal if k > 0 and door_bound else 0.0)
-        b1 = r1s
-        if nslot1 > 2 and k + 1 < nb:
-            nxt = k + 1 - nslot1
-            b1 = max(r1s, C_end[nxt] if nxt >= 0 else NEG) + iss1
-        prev = C_end[k - 1] if k > 0 else 0.0
-        start = max(prev, A, b1)
-        if k > 0 and start > prev:
-            if A >= b1:
-                exp0 += start - prev
-            else:
-                exp1 += start - prev
-        if k == 0:
-            A0, B0_ = A, b1
-        tail = reload if k == nb - 1 else 0.0
-        C_end[k] = start + t_blk + tail
-        Cs_end[k] = max(Cs_end[k - 1] if k > 0 else 0.0, A_own, b1) + t_blk + tail
-        if tl is not None:
-            tl.append(dict(k=k, A=A, b1=b1, r1=r1, start=start, C_end=C_end[k]))
+        for k in range(nb):
+            slot_free = C_end[k - nslot0] if k >= nslot0 else NEG
+            ready = max(A_prev, slot_free) + cred  # every receiver's credit for block k has landed
+            Cown = Cs_end if own else C_end
+            own_free = Cown[k - nslot0] if k >= nslot0 else NEG
+            t = max(risc0, own_free)
+            crw.append((ready - a_cred, ready))
+            # block k's strip window (its readers issue once their slot frees, after their previous block's barrier)
+            s1k = C_end[k - nslot1] if k >= nslot1 else NEG
+            t1k = max(r1, s1k)
+            win.append((t1k, max(t1k + L1 + rd1c, t1k + rd1ch)))
+            if k not in rd_end0:
+                done = in0_read(t, stream0, k)
+                stream0 = rd_end0[k] = done
+                t = max(t + iss0, done - q_frac * rd0)
+            slow = 1.0
+            nxt = k + 1 - nslot0
+            if nslot0 > 2 and k + 1 < nb and (Cown[nxt] if 0 <= nxt < k else (NEG if nxt < 0 else float("inf"))) <= t:
+                done = in0_read(t, stream0, k + 1)
+                stream0 = rd_end0[k + 1] = done
+                t = max(t + iss0, done - q_frac * rd0)
+                slow = C["MC_RESP_SLOW"]
+            t = max(t, rd_end0[k], ready)
+            t += mc0 * slow
+            A_own = t
+            A = t + fl0
+            A_prev = A
+            risc0 = t
+            # in1 of a core: block k's reads when its slot is free, after the previous block's barrier
+            slot1 = C_end[k - nslot1] if k >= nslot1 else NEG
+            door_bound = r1 >= slot1  # the reader re-issues on its own landing, not on a freed slot: its door is the pace
+            t1 = max(r1, slot1)
+            r1 = max(t1 + L1 + rd1c, t1 + rd1ch, t1 + iss1)
+            # with 3 slots the reader issues block k + 1's reads (once its slot, block k - 2's, is free) BEFORE it pushes
+            # block k: compute gets block k one issue later (p04t03, attn_70b_tp4 M=64 rows ibw 32: 3 slots 44.7 / 46.8 us
+            # vs 2 slots 43.0 / 45.4, L1 / DRAM; the slowest core's in1 waits 1.4k -> 15.3k cycles; no difference at ibw <= 16)
+            # N12: with 3+ slots the door's last-merging reader lands block k late by `steal` (served after the other
+            # readers' next block) when the door paces the readers; a slot-paced door idles each block and serves it last
+            # but in time
+            r1s = r1 + (steal if k > 0 and door_bound else 0.0)
+            b1 = r1s
+            if nslot1 > 2 and k + 1 < nb:
+                nxt = k + 1 - nslot1
+                b1 = max(r1s, C_end[nxt] if nxt >= 0 else NEG) + iss1
+            prev = C_end[k - 1] if k > 0 else 0.0
+            start = max(prev, A, b1)
+            if k > 0 and start > prev:
+                if A >= b1:
+                    exp0 += start - prev
+                else:
+                    exp1 += start - prev
+            if k == 0:
+                A0, B0_ = A, b1
+            tail = reload if k == nb - 1 else 0.0
+            C_end[k] = start + t_blk + tail
+            Cs_end[k] = max(Cs_end[k - 1] if k > 0 else 0.0, A_own, b1) + t_blk + tail
+            if tl is not None:
+                tl.append(dict(k=k, A=A, b1=b1, r1=r1, start=start, C_end=C_end[k]))
 
     # ---- output: each core writes its subblocks of the last block, one in flight, NoC0 (the slowest core of the
     # measured writer table at n writers, MEAS_dm s1)
@@ -883,8 +890,17 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
         tl.append(dict(k="out", wr=wr, span=span))
 
     # ---- TDP activity: compute busy cycles + DRAM bytes + NoC-only bytes
-    busy = n * (Mt * pcn * Kt * cyc + nb * (C2.c_blk(sh * sw) + C["C_NOCW"]) + rl_cyc)
-    busy *= C2.power_ratio(dtype, fid, sh, sw)
+    if il:
+        # NTP (ACT-1 as far as il needs it, DESIGN.md 2.30): power per busy cycle by FPU duty (ACT's form and table,
+        # 2.28). Every cycle at the probe's power over-predicts the il cores' power: measured clocks (exabox 266863,
+        # p01t06 d0 / d1, the op's own RISC-V wall clock over host time) M128 pcn 2 amm ibw 5 / 8 / 16 1.326 / 1.329 /
+        # 1.335 GHz (d0), priced 1.242 / 1.260 / 1.283 with the old form; the per-block cycles (c_blk + C_NOCW, 22 % of
+        # the busy cycles at ibw 5) counted at the FPU's power made the shallow blocks the most throttled
+        per_core = Mt * pcn * Kt * cyc + nb * (C2.c_blk(sh * sw) + C["C_NOCW"]) + rl_cyc
+        busy = n * per_core * C2.duty_k(dtype, fid, 16 * C2.PHASES[fid] * Mt * pcn * Kt / per_core, il=True)
+    else:
+        busy = n * (Mt * pcn * Kt * cyc + nb * (C2.c_blk(sh * sw) + C["C_NOCW"]) + rl_cyc)
+        busy *= C2.power_ratio(dtype, fid, sh, sw)
     A_b, W_b, O_b = Mt * Kt * atb, Kt * Nt * w_tb, Mt * Nt * 2048 * osc
     busy += C["DRAM_CYC_PER_B"] * (W_b + (A_b if din else 0) + (O_b if dout else 0))
     busy += C["NOC_CYC_PER_B"] * (A_b + (0 if din else A_b) + (0 if dout else O_b))
@@ -892,6 +908,409 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
                  blk_in0_rd=rd0, blk_in0_mc=mc0 + fl0, blk_in1_rd=rd1 + L1, exp_in0=exp0, exp_in1=exp1, out_w=w,
                  out_tail=span - C_end[-1], cyc=cyc, busy=busy)
     return span, terms
+
+
+
+# ------------------------------------------------------------------------------------------------ NTP: the il read
+# NTP (DESIGN.md 2.30): the in-place interleaved weight's read (every core reads every bank tile by tile through the
+# weight's TensorAccessor, request VC 1 for every door, a barrier per K block), priced as the readers' row groups served
+# by the measured request-merge rule, coupled to the in0 chain and every group's compute as simulate couples one core.
+# Measured (exabox 266622, p01t06 dies 0 / 1, `fp_model/ntp/`): a backed-up request merge serves its waiting (input
+# port, request-VC class) streams in round robin, one request each (column 0: a row against the traffic from the north
+# 1 : 1; column 9: a row's readers west of x 9 and those that wrapped round the torus are two classes, 2 : 1), equal per
+# reader inside a stream, compounding per merge from the door outward; when everything in flight fits below the first
+# merge (the door's reads + one 16-flit buffer per router of the column below it), the door serves in arrival order.
+# With one request VC for every door a door column's four doors share one FIFO per (input, class): the column is one
+# server of 4 r, r = min(door, link payload / f_L) per bank (DESIGN 2.29: f_L the busiest response link's load in bank
+# streams). The block landing of a group = its last request through the column's queue + half the round trip.
+IL_DOOR_GBPS = 60.2   # one DRAM door, 1088 B requests, any number of readers: 44.6 B/clk at 1.349 GHz [M] DRM 263451
+IL_RT = 437.0         # unloaded request round trip, cycles [M] DRM 263451
+IL_ISS0, IL_ISS = 108.0, 40.5  # the il reader's issue: per block, per request (cycles) [M] HRV job G
+IL_DOOR_RD = 8        # reads a door accepts (the light-stream latency below row 7: 72 = 8 + 4 x 16 queued) [M] NTP 266622
+IL_BUF = 16           # flits per router input VC buffer (one request = one flit) [B] ttsim / NTP 266622
+IL_DT = 8.0           # time step of the read's fluid (cycles)
+IL_GX, IL_GY = 17, 12
+
+
+def il_enabled():
+    from . import _debug
+    return _debug.get("1D_ILQ") != "0"
+
+
+def _il_path0(s, d):
+    x, y = s
+    p = []
+    while x != d[0]:
+        nx = (x + 1) % IL_GX
+        p.append(((x, y), (nx, y)))
+        x = nx
+    while y != d[1]:
+        ny = (y + 1) % IL_GY
+        p.append(((x, y), (x, ny)))
+        y = ny
+    return p
+
+
+@lru_cache(maxsize=4096)
+def il_readers(geo, Nt, pcn, w_tb):
+    """((phys x, phys y, n0, ncols) per reader, index of the in0 sender's reader or -1) of the blind 1D layout"""
+    from ._cost_bands import EP_NOC0  # noqa: F401
+    g = _geometry(geo)
+    lay = layout(geo, Nt, pcn, w_tb, ((0, Nt, 0),), "blind", True)
+    rd = []
+    snd = -1
+    for i, c in enumerate(lay[0]):
+        n0 = i * pcn
+        px, py = g.phys[tuple(c)]
+        rd.append((px, py, n0, min(Nt, n0 + pcn) - n0))
+        if tuple(c) == tuple(lay[1]):
+            snd = i
+    return tuple(rd), snd
+
+
+@lru_cache(maxsize=4096)
+def il_link_load(geo, Nt, pcn, w_tb, Kt):
+    """f_L: the busiest NoC0 response link's load in bank streams (every (reader, bank) flow at one rate)"""
+    from ._cost_bands import EP_NOC0
+    rd, _ = il_readers(geo, Nt, pcn, w_tb)
+    tot = [0] * 8
+    cnt = []
+    for px, py, n0, nc in rd:
+        c = [0] * 8
+        for k in range(Kt):
+            for n in range(n0, n0 + nc):
+                c[(k * Nt + n) % 8] += 1
+        cnt.append(c)
+        for b in range(8):
+            tot[b] += c[b]
+    load = {}
+    for (px, py, n0, nc), c in zip(rd, cnt):
+        for b in range(8):
+            if c[b]:
+                for l in _il_path0(EP_NOC0[b], (px, py)):
+                    load[l] = load.get(l, 0.0) + c[b] / tot[b]
+    return max(load.values())
+
+
+def il_rate(geo, Nt, pcn, w_tb, Kt, f):
+    """bytes per AICLK cycle per bank: min(the door, the busiest response link's payload / f_L)"""
+    return min(IL_DOOR_GBPS / f, (w_tb / (w_tb // 64 + 1)) / il_link_load(geo, Nt, pcn, w_tb, Kt))
+
+
+@lru_cache(maxsize=1024)
+def _il_groups(geo, Nt, pcn, w_tb, Kt, ibw):
+    """Row groups (y, side of x 9), readers per group, the in0 sender's group, and per group per K block the requests
+    per door column arriving j requests after its block start (every reader issues its j-th request together)."""
+    rd, snd = il_readers(geo, Nt, pcn, w_tb)
+    keys = sorted({(py, 1 if px > 9 else 0) for px, py, _, _ in rd})
+    gi = {k: i for i, k in enumerate(keys)}
+    G = len(keys)
+    nrd = [0] * G
+    nreq = [0] * G
+    for px, py, n0, nc in rd:
+        g = gi[(py, 1 if px > 9 else 0)]
+        nrd[g] += 1
+        nreq[g] = max(nreq[g], ibw * nc)
+    nb = Kt // ibw
+    arr = []  # arr[g][k] = (counts column 0 per j, counts column 9 per j)
+    for g in range(G):
+        arr.append([([0] * nreq[g], [0] * nreq[g]) for _ in range(nb)])
+    for px, py, n0, nc in rd:
+        g = gi[(py, 1 if px > 9 else 0)]
+        for k in range(nb):
+            a0, a1 = arr[g][k]
+            j = 0
+            for h in range(ibw):
+                base = (k * ibw + h) * Nt + n0
+                for w in range(nc):
+                    if (base + w) % 8 < 4:
+                        a0[j] += 1
+                    else:
+                        a1[j] += 1
+                    j += 1
+    sg = gi[(rd[snd][1], 1 if rd[snd][0] > 9 else 0)] if snd >= 0 else G - 1
+    return tuple(keys), tuple(nrd), tuple(nreq), arr, sg
+
+
+def il_coupled(geo, Nt, pcn, w_tb, Kt, ibw, R, gate_fn):
+    """The read's fluid, block by block per group: arrivals (issue), the two door-column servers (4 R each: a queue of
+    C = IL_DOOR_RD x 4 + IL_BUF x hops below the first merge, filled by the merge rule), landings. gate_fn(g, k, land)
+    -> the earliest start of group g's block k (None: not known yet). -> land[g][k] (cycles), the group keys."""
+    import collections
+    keys, nrd, nreq, arr, sg = _il_groups(geo, Nt, pcn, w_tb, Kt, ibw)
+    G = len(keys)
+    nb = Kt // ibw
+    Rs = 4.0 * R
+    dt = IL_DT
+    blk = [0] * G
+    start = [0.0] * G
+    ptr = [0] * G
+    started = [True] * G
+    done = [False] * G
+    pend = [[0.0, 0.0] for _ in range(G)]
+    left = [float(sum(arr[g][0][0]) + sum(arr[g][0][1])) for g in range(G)]
+    fifo = [collections.deque(), collections.deque()]
+    occ = [0.0, 0.0]
+    land = [[None] * nb for _ in range(G)]
+    wait = [0.0] * G
+    t = 0.0
+    ndone = 0
+    yd = 11  # both columns' binding doors are in row 11 (EP_NOC0[0] / [4])
+    while ndone < G:
+        for g in range(G):
+            if done[g] or not started[g]:
+                continue
+            a0, a1 = arr[g][blk[g]]
+            while ptr[g] < nreq[g] and start[g] + IL_ISS0 + IL_ISS * (ptr[g] + 1) + IL_RT / 2 <= t:
+                pend[g][0] += a0[ptr[g]]
+                pend[g][1] += a1[ptr[g]]
+                ptr[g] += 1
+        for s in (0, 1):
+            out = Rs * dt / w_tb
+            q = fifo[s]
+            while out > 1e-12 and q:
+                g, a = q[0]
+                d = a if a < out else out
+                left[g] -= d
+                out -= d
+                occ[s] -= d
+                if a - d <= 1e-12:
+                    q.popleft()
+                else:
+                    q[0][1] = a - d
+            # streams: column 0 one per row, column 9 one per (row, side)
+            streams = []
+            for g in range(G):
+                if pend[g][s] > 1e-9:
+                    y, sd = keys[g]
+                    sk = (y, sd if s == 1 else 0)
+                    if streams and streams[-1][0] == sk:
+                        streams[-1][1].append(g)
+                    else:
+                        streams.append((sk, [g]))
+            if not streams:
+                continue
+            streams.sort(key=lambda e: ((yd - e[0][0]) % IL_GY, e[0][1]))
+            C_ = IL_DOOR_RD * 4 + IL_BUF * ((yd - streams[0][0][0]) % IL_GY)
+            space = C_ - occ[s]
+            if space <= 1e-12:
+                continue
+            npend = 0.0
+            for _, gs in streams:
+                for g in gs:
+                    npend += pend[g][s]
+            mv = []
+            if npend <= space:
+                for _, gs in streams:
+                    for g in gs:
+                        mv.append((g, pend[g][s]))
+            else:
+                avail = space
+                i = 0
+                while i < len(streams):
+                    y = streams[i][0][0]
+                    j = i
+                    while j < len(streams) and streams[j][0][0] == y:
+                        j += 1
+                    ins = []
+                    for e in streams[i:j]:
+                        tp = 0.0
+                        for g in e[1]:
+                            tp += pend[g][s]
+                        ins.append(tp)
+                    north = 0.0
+                    for e in streams[j:]:
+                        for g in e[1]:
+                            north += pend[g][s]
+                    if j < len(streams):
+                        ins.append(north)
+                    a = [0.0] * len(ins)
+                    act = list(range(len(ins)))
+                    lft = avail
+                    while act:
+                        sh = lft / len(act)
+                        sat = [k for k in act if ins[k] <= sh]
+                        if not sat:
+                            for k in act:
+                                a[k] = sh
+                            break
+                        for k in sat:
+                            a[k] = ins[k]
+                            lft -= ins[k]
+                        act = [k for k in act if ins[k] > sh]
+                    for m, e in enumerate(streams[i:j]):
+                        tp = ins[m]
+                        for g in e[1]:
+                            mv.append((g, a[m] * pend[g][s] / tp))
+                    if j >= len(streams):
+                        break
+                    avail = a[-1]
+                    i = j
+            for g, m in mv:
+                if m > 1e-12:
+                    pend[g][s] -= m
+                    occ[s] += m
+                    q.append([g, m])
+        t += dt
+        for g in range(G):
+            if done[g] or not started[g]:
+                continue
+            if left[g] <= 1e-6 and ptr[g] >= nreq[g]:
+                k = blk[g]
+                land[g][k] = t + IL_RT / 2
+                if k + 1 >= nb:
+                    done[g] = True
+                    ndone += 1
+                    continue
+                blk[g] = k + 1
+                started[g] = False
+                wait[g] = land[g][k]
+        for g in range(G):
+            if done[g] or started[g]:
+                continue
+            k = blk[g]
+            ready = wait[g]
+            c = gate_fn(g, k, land)
+            if c is None:
+                continue
+            ready = ready if ready > c else c
+            if t >= ready:
+                started[g] = True
+                start[g] = ready if ready > t - dt else t - dt
+                ptr[g] = 0
+                left[g] = float(sum(arr[g][k][0]) + sum(arr[g][k][1]))
+        if t > 1e8:
+            raise RuntimeError("il read: no progress")
+    return land, keys, nrd, sg
+
+
+def _simulate_il(Mt, Kt, Nt, w_tb, cfg, f, nb, nslot0, nslot1, t_blk, reload, rd0, L0, mc0, fl0, cred, iss0, q_frac,
+                 n, din, w_in0, own, atb, n0, tl):
+    """simulate's block loop for the in-place interleaved weight (NTP): the in0 sender exactly as simulate's (credits,
+    its DRAM read with the one-block prefetch at 3+ slots, the multicast, the flag; its own core's slots), every row
+    group's compute (block k once its in1 and the in0 flag have landed and its block k - 1 is done) and the groups'
+    reads by il_coupled (block k once its own block k - nslot1 is computed). Times in cycles inside, us out.
+    -> (C_last us, last landing us, A0 us, B0 us, exp0 us, exp1 us)."""
+    from . import _noc
+    fk = f * 1e3
+    cy = lambda us: us * fk  # noqa: E731
+    t_blk_c, reload_c = cy(t_blk), cy(reload)
+    rd0_c, L0_c, mc0_c, fl0_c, cred_c, iss0_c = cy(rd0), cy(L0), cy(mc0), cy(fl0), cy(cred), cy(iss0)
+    w_in0_c = cy(w_in0) if din else 0.0
+    a_cred_c = max(0, n - 1) * _noc.ATOM_TGT
+    r_land_c = n0 * _noc.flits(atb)
+    slow_mc = C["MC_RESP_SLOW"]
+    R = il_rate(cfg["geo"], Nt, cfg["pcn"], w_tb, Kt, f)
+    NEG = -float("inf")
+    S = dict(A={}, Aown={}, risc0=0.0, stream0=0.0, rd_end0={}, crw=[], Aprev=0.0, Cs={}, C=None, nxt=None)
+    keys, nrd, nreq, arr, sg = _il_groups(cfg["geo"], Nt, cfg["pcn"], w_tb, Kt, cfg["ibw"])
+    G = len(keys)
+    C_ = [[None] * nb for _ in range(G)]
+    S["C"] = C_
+    nxt = [0] * G  # next block whose compute end is unknown, per group
+
+    def in0_read(t):
+        done = max(t + L0_c, S["stream0"]) + rd0_c + w_in0_c  # the il read keeps every door streaming
+        r0 = done - rd0_c
+        busy = 0.0
+        for a0, a1 in S["crw"][-2:]:
+            busy += min(a_cred_c, max(0.0, a1 - max(a0, r0)))
+        return max(done, r0 + r_land_c + busy)
+
+    def A_of(k):
+        if k in S["A"]:
+            return S["A"][k]
+        if k >= nslot0:
+            slot_free = NEG
+            for g in range(G):
+                v = C_[g][k - nslot0]
+                if v is None:
+                    return None
+                slot_free = v if v > slot_free else slot_free
+            own_free = S["Cs"].get(k - nslot0) if own else slot_free
+            if own_free is None:
+                return None
+        else:
+            slot_free = own_free = NEG
+        ready = max(S["Aprev"], slot_free) + cred_c
+        t = max(S["risc0"], own_free)
+        S["crw"].append((ready - a_cred_c, ready))
+        if k not in S["rd_end0"]:
+            done = in0_read(t)
+            S["stream0"] = S["rd_end0"][k] = done
+            t = max(t + iss0_c, done - q_frac * rd0_c)
+        slow = 1.0
+        kn = k + 1 - nslot0
+        if nslot0 > 2 and k + 1 < nb:
+            if kn < 0:
+                cn = NEG
+            elif own:
+                cn = S["Cs"].get(kn)
+            else:
+                cn = NEG
+                for g in range(G):
+                    v = C_[g][kn]
+                    if v is None:
+                        cn = None
+                        break
+                    cn = v if v > cn else cn
+            if cn is not None and cn <= t:
+                done = in0_read(t)
+                S["stream0"] = S["rd_end0"][k + 1] = done
+                t = max(t + iss0_c, done - q_frac * rd0_c)
+                slow = slow_mc
+        t = max(t, S["rd_end0"][k], ready)
+        t += mc0_c * slow
+        A = t + fl0_c
+        S["Aprev"] = A
+        S["risc0"] = t
+        S["A"][k] = A
+        S["Aown"][k] = t
+        return A
+
+    def advance(land):
+        """every group's compute as far as its landings and the in0 flags allow, in block order (A_of in order)"""
+        prog = True
+        while prog:
+            prog = False
+            for g in range(G):
+                k = nxt[g]
+                if k >= nb or land[g][k] is None:
+                    continue
+                if k > len(S["A"]):
+                    continue
+                if k == len(S["A"]):
+                    if A_of(k) is None:
+                        continue
+                A = S["A"][k]
+                prev = C_[g][k - 1] if k > 0 else 0.0
+                tail = reload_c if k == nb - 1 else 0.0
+                C_[g][k] = max(prev, A, land[g][k]) + t_blk_c + tail
+                if g == sg:
+                    S["Cs"][k] = max(S["Cs"].get(k - 1, 0.0), S["Aown"][k], land[g][k]) + t_blk_c + tail
+                nxt[g] = k + 1
+                prog = True
+
+    def gate(g, k, land):
+        advance(land)
+        if k < nslot1:
+            return 0.0
+        return C_[g][k - nslot1]
+
+    land, keys, nrd, sg = il_coupled(cfg["geo"], Nt, cfg["pcn"], w_tb, Kt, cfg["ibw"], R, gate)
+    advance(land)
+    C_last = NEG
+    last = NEG
+    for g in range(G):
+        C_last = C_[g][nb - 1] if C_[g][nb - 1] > C_last else C_last
+        last = land[g][nb - 1] if land[g][nb - 1] > last else last
+    A0 = S["A"][0]
+    B0 = max(land[g][0] for g in range(G))
+    if tl is not None:
+        for k in range(nb):
+            tl.append(dict(k=k, A=S["A"][k] / fk, b1=max(land[g][k] for g in range(G)) / fk,
+                           C_end=max(C_[g][k] for g in range(G)) / fk))
+    return C_last / fk, last / fk, A0 / fk, B0 / fk
 
 
 # TRC (2026-11-27; was N16's fit T_REPLAY_CYC 6455 + T_KRANGE_CYC 536 per kernel range). What a traced call costs
@@ -1014,6 +1433,9 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype, segs):
                                   req_us=(C["C_REQ1_ALONE"] / (f * 1e3)) if (NOC1D and C.get("IN1_CH_SHARE")) else None,
                                   lb=True)
     s1 = nb * max(C["L_RD_IN1"] + rd1c, rd1ch)
+    if cfg.get("w_interleaved") and "geo" in cfg and il_enabled():
+        # NTP: every bank's bytes at the read's rate bound (the door, the busiest response link), its highest at F_MAX
+        s1 = Kt * Nt * w_tb / 8.0 / (il_rate(cfg["geo"], Nt, pcn, w_tb, Kt, f) * fk)
     nsub = (Mt // sh) * (pcn // sw)
     osc = cfg.get("oscale", 1.0)
     w, door_cyc = out_writer(Mt, Nt, sh * sw * osc, osc, dout, n, cfg, segs, w_tb, f)

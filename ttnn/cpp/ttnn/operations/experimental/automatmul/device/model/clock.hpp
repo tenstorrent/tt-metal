@@ -43,7 +43,8 @@ double clock(const std::string& dtype, const std::string& fid, double gcyc, bool
 
 // ---- per-die contour (port of _clockcal's cache logic; the die identity comes from the caller)
 // power per busy cycle by FPU duty (_cost2d.duty_k)
-double duty_k(const std::string& dtype, const std::string& fid, double d);
+// il: _cost2d.DUTY_K_IL (ACT's points below the 2D range; the 1D interleaved read, NTP)
+double duty_k(const std::string& dtype, const std::string& fid, double d, bool il = false);
 // {(dtype, fid): ((cores, f GHz, cycles per pair), ...)} -> contour (_cost2d.contour_from_mb1a)
 Contour contour_from_mb1a(const std::map<Key, std::vector<std::array<double, 3>>>& points);
 // a cache record ({"points": ...} or {"contour": {"dtype|fid": [[f, G], ...]}} or the plain map) -> contour
