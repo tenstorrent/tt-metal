@@ -192,8 +192,16 @@ MoeRouterScoresDeviceOperation::tensor_return_value_t MoeRouterScoresDeviceOpera
 
 ProgramDescriptor MoeRouterScoresDeviceOperation::create_descriptor(
     const operation_attributes_t& op, const tensor_args_t& t, tensor_return_value_t& out) {
+    return router_scores_descriptor(op, t, out, t.x.device()->compute_with_storage_grid_size());
+}
+
+ProgramDescriptor router_scores_descriptor(
+    const MoeRouterScoresDeviceOperation::operation_attributes_t& op,
+    const MoeRouterScoresDeviceOperation::tensor_args_t& t,
+    MoeRouterScoresDeviceOperation::tensor_return_value_t& out,
+    CoreCoord grid_size) {
     ProgramDescriptor desc;
-    const Grid grid = compute_grid(t.x);
+    const Grid grid = compute_grid(t.x, grid_size);
     const auto& xs = t.x.padded_shape();
     const uint32_t heads = xs[0], row_tiles = xs[1] / TILE_DIM, d_tiles = xs[2] / TILE_DIM;
     const uint32_t expert_tiles = t.gate.logical_shape()[-1] / TILE_DIM;
@@ -850,7 +858,8 @@ ProgramDescriptor routed_combine_descriptor(
 
 // ---- row packing
 
-void MoePackRowsDeviceOperation::validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t& t) {
+void MoePackRowsDeviceOperation::validate_on_program_cache_miss(
+    const operation_attributes_t& op, const tensor_args_t& t) {
     validate_device("x", t.x);
     const auto& shape = t.x.logical_shape();
     TT_FATAL(
@@ -866,32 +875,59 @@ void MoePackRowsDeviceOperation::validate_on_program_cache_miss(const operation_
         d,
         TILE_DIM);
     TT_FATAL(shape[-2] % TILE_DIM == 0, "rows ({}) must be a multiple of {}", shape[-2], TILE_DIM);
+    if (op.split_heads > 0) {
+        TT_FATAL(shape.rank() >= 3, "a head split needs x [..., heads, rows, d], got {}", shape);
+        TT_FATAL(
+            op.split_heads < shape[-3], "split_heads ({}) must be below the heads ({})", op.split_heads, shape[-3]);
+        TT_FATAL(
+            shape.volume() == static_cast<uint64_t>(shape[-3]) * shape[-2] * shape[-1],
+            "a head split needs x's dims before the heads to be 1, got {}",
+            shape);
+    }
 }
 
 MoePackRowsDeviceOperation::spec_return_value_t MoePackRowsDeviceOperation::compute_output_specs(
-    const operation_attributes_t&, const tensor_args_t& t) {
+    const operation_attributes_t& op, const tensor_args_t& t) {
     ttnn::Shape shape = t.x.logical_shape();
     shape[-2] = shape[-2] * (shape[-1] / TILE_DIM);
     shape[-1] = TILE_DIM;
-    return TensorSpec(
-        shape,
-        TensorLayout(
-            DataType::BFLOAT16,
-            PageConfig(Layout::TILE),
-            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+    const auto spec = [](const ttnn::Shape& s) {
+        return TensorSpec(
+            s,
+            TensorLayout(
+                DataType::BFLOAT16,
+                PageConfig(Layout::TILE),
+                MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+    };
+    if (op.split_heads == 0) {
+        return {spec(shape)};
+    }
+    ttnn::Shape first = shape, rest = shape;
+    first[-3] = op.split_heads;
+    rest[-3] = shape[-3] - op.split_heads;
+    return {spec(first), spec(rest)};
 }
 
 MoePackRowsDeviceOperation::tensor_return_value_t MoePackRowsDeviceOperation::create_output_tensors(
     const operation_attributes_t& op, const tensor_args_t& t) {
-    return create_device_tensor(compute_output_specs(op, t), t.x.device());
+    std::vector<Tensor> out;
+    for (const auto& spec : compute_output_specs(op, t)) {
+        out.push_back(create_device_tensor(spec, t.x.device()));
+    }
+    return out;
 }
 
 ProgramDescriptor MoePackRowsDeviceOperation::create_descriptor(
-    const operation_attributes_t&, const tensor_args_t& t, tensor_return_value_t& out) {
+    const operation_attributes_t& op, const tensor_args_t& t, tensor_return_value_t& outs) {
     ProgramDescriptor desc;
     const Grid grid = compute_grid(t.x);
     const uint32_t d_tiles = t.x.logical_shape()[-1] / TILE_DIM;
     const uint32_t num_units = t.x.logical_shape().volume() / (TILE_DIM * TILE_DIM * d_tiles);  // tile-rows
+    // tile-rows [0, split_units) go to the first output, the rest to the second (from its page 0)
+    const uint32_t split_units =
+        op.split_heads == 0 ? num_units : op.split_heads * (t.x.logical_shape()[-2] / TILE_DIM);
+    const Tensor& out = outs[0];
+    const Tensor& rest = outs.size() > 1 ? outs[1] : outs[0];
     constexpr uint32_t CB_BUF = 0;
     // per data-movement RISC: two input tile-rows and one tile-row of output pages
     add_cb(desc, grid.cores, CB_BUF, 2 * 3 * d_tiles, tt::DataFormat::Float16_b, BF16_TILE);
@@ -903,12 +939,14 @@ ProgramDescriptor MoePackRowsDeviceOperation::create_descriptor(
             {"num_cores", grid.num_cores},
             {"grid_y", grid.grid_y},
             {"risc", risc},
+            {"split_units", split_units},
         };
         auto k = risc == 0 ? kernel("moe_pack_rows.cpp", grid, named, ReaderConfigDescriptor{})
                            : kernel("moe_pack_rows.cpp", grid, named, WriterConfigDescriptor{});
         TensorAccessorArgs(t.x.buffer()).append_to(k.compile_time_args);
         TensorAccessorArgs(out.buffer()).append_to(k.compile_time_args);
-        k.emplace_common_runtime_args({t.x.buffer(), out.buffer()});
+        TensorAccessorArgs(rest.buffer()).append_to(k.compile_time_args);
+        k.emplace_common_runtime_args({t.x.buffer(), out.buffer(), rest.buffer()});
         desc.kernels.push_back(std::move(k));
     }
     return desc;
@@ -979,9 +1017,10 @@ ttnn::Tensor moe_routed_combine(
             .expert_outputs = expert_outputs, .combine_row_index = combine_row_index, .weights = weights});
 }
 
-ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x) {
+std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_heads) {
     using Op = pc::MoePackRowsDeviceOperation;
-    return ttnn::device_operation::launch<Op>(Op::operation_attributes_t{}, Op::tensor_args_t{.x = x});
+    return ttnn::device_operation::launch<Op>(
+        Op::operation_attributes_t{.split_heads = split_heads}, Op::tensor_args_t{.x = x});
 }
 
 }  // namespace ttnn::prim

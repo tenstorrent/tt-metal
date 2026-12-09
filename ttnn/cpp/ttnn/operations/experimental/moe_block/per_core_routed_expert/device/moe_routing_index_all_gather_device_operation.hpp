@@ -25,6 +25,37 @@
 // routing was gathered over before).
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
+// The all-gather (all_gather_async's minimal default, unchanged) of x into gathered on its worker and mux cores in the
+// last rows of the compute grid, as the first descriptor of a merged program (its reader and writer are kernels 0 and
+// 1: kAllGatherKernels). Returns the descriptor and the rows of the grid above it, free for the fused op.
+struct AllGatherPart {
+    tt::tt_metal::ProgramDescriptor desc;
+    uint32_t free_rows = 0;
+};
+AllGatherPart all_gather_part_descriptor(
+    const ttnn::experimental::prim::AllGatherAsyncParams& ag,
+    const ttnn::MeshCoordinate& coord,
+    const Tensor& x,
+    Tensor& gathered);
+
+// The all-gather's GlobalSemaphores (per call, not in the program hash) re-applied to a cached merged program.
+void apply_all_gather_part_semaphores(
+    tt::tt_metal::Program& program, const ttnn::experimental::prim::AllGatherAsyncParams& ag);
+
+// all_gather_async's minimal default operation arguments for x (no persistent buffer, x's memory config).
+std::tuple<ttnn::experimental::prim::AllGatherAsyncParams, ttnn::experimental::prim::AllGatherAsyncInputs>
+all_gather_part_args(
+    const Tensor& x,
+    int32_t dim,
+    uint32_t cluster_axis,
+    const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
+    const std::optional<GlobalSemaphore>& barrier_semaphore,
+    uint32_t num_links,
+    ttnn::ccl::Topology topology,
+    std::optional<uint32_t> chunks_per_sync,
+    std::optional<uint32_t> num_workers_per_link,
+    std::optional<uint32_t> num_buffers_per_channel);
+
 struct MoeRoutingIndexAllGatherParams {
     MoeRoutingIndexDeviceOperation::operation_attributes_t index;
     ttnn::experimental::prim::AllGatherAsyncParams all_gather;

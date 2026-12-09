@@ -54,6 +54,9 @@ struct PerCoreRoutedExpertFfnInputs {
     Tensor expert_region_offsets;
     Tensor output;
     std::optional<Tensor> x_row_index;
+    // x's rows past x's own: rows [x rows, x rows + x_tail rows) read from x_tail (same layout), e.g. the second part
+    // of x gathered by a separate transport.
+    std::optional<Tensor> x_tail;
 };
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert

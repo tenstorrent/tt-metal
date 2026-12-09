@@ -63,6 +63,9 @@ void bind_ops(::nanobind::module_& mod) {
             hidden_offset, hidden_size (int, optional): run only hidden columns [offset, offset + size) (multiples
                 of 64; size 0: to the end). The output rows are then partial rows that sum over the slices to the
                 full output (combine them with the pair's routing weight).
+            dispatched_buffer_tail (ttnn.Tensor, optional): more rows of x after dispatched_buffer's, same layout
+                (e.g. the second part of x, moved by a separate transport): x row r >= R (dispatched_buffer's
+                rows) is row r - R of the tail.
 
         Returns:
             ttnn.Tensor: the output, ROW_MAJOR bf16 (x_row_index length or dispatched_buffer rows, d) unless given.
@@ -82,7 +85,8 @@ void bind_ops(::nanobind::module_& mod) {
         nb::arg("x_row_index") = nb::none(),
         nb::arg("output") = nb::none(),
         nb::arg("hidden_offset") = 0,
-        nb::arg("hidden_size") = 0);
+        nb::arg("hidden_size") = 0,
+        nb::arg("dispatched_buffer_tail") = nb::none());
 
     ttnn::bind_function<"moe_pack_rows", NS>(
         mod,
@@ -99,6 +103,24 @@ void bind_ops(::nanobind::module_& mod) {
         )doc",
         &moe_pack_rows,
         nb::arg("x").noconvert());
+
+    ttnn::bind_function<"moe_pack_rows_split", NS>(
+        mod,
+        R"doc(
+        moe_pack_rows of x's heads [0, split_heads) and [split_heads, H) into two tensors, in one program
+        (Blackhole), e.g. for two transports: per_core_routed_expert_moe reads the gathered parts as
+        dispatched_buffer and dispatched_buffer_tail.
+
+        Args:
+            x (ttnn.Tensor): TILE BFLOAT16 (..., H, rows, d), the dims before H 1; rows and d as moe_pack_rows.
+            split_heads (int): heads in the first part, 0 < split_heads < H.
+
+        Returns:
+            Tuple[ttnn.Tensor, ttnn.Tensor]: moe_pack_rows of x[..., :split_heads, :, :] and of the rest.
+        )doc",
+        &moe_pack_rows_split,
+        nb::arg("x").noconvert(),
+        nb::arg("split_heads"));
 
     ttnn::bind_function<"prepare_moe_router_gate", NS>(
         mod,
@@ -174,6 +196,48 @@ void bind_ops(::nanobind::module_& mod) {
         nb::kw_only(),
         nb::arg("route_scale") = 1.0f,
         nb::arg("score_func") = "sigmoid");
+
+    ttnn::bind_function<"moe_router_packed_all_gather", NS>(
+        mod,
+        R"doc(
+        moe_router_packed and an all-gather of rows in one program for the router scores (Blackhole): the
+        all-gather (all_gather_async's minimal default, on its worker and mux cores in the last rows of the grid)
+        moves the rows (e.g. a part of the packed x, from moe_pack_rows_split) while the router scores run on the
+        other cores. The routing is moe_router_packed's exactly.
+
+        Args:
+            x, gate, bias, n_activated_experts: as moe_router_packed.
+            rows (ttnn.Tensor): the rows to gather, interleaved.
+            dim (int): the gather dim.
+            cluster_axis (int): the mesh axis to gather over.
+            multi_device_global_semaphore (List[ttnn.GlobalSemaphore]): as all_gather_async.
+
+        Keyword Args:
+            barrier_semaphore, num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel:
+                as all_gather_async.
+            route_scale, score_func: as moe_router_packed.
+
+        Returns:
+            Tuple[ttnn.Tensor, ttnn.Tensor]: moe_router_packed's routing, the gathered rows.
+        )doc",
+        &moe_router_packed_all_gather,
+        nb::arg("x").noconvert(),
+        nb::arg("gate").noconvert(),
+        nb::arg("bias").noconvert(),
+        nb::arg("n_activated_experts"),
+        nb::arg("rows").noconvert(),
+        nb::arg("dim"),
+        nb::arg("cluster_axis"),
+        nb::arg("multi_device_global_semaphore"),
+        nb::kw_only(),
+        nb::arg("barrier_semaphore") = nb::none(),
+        nb::arg("num_links") = 1,
+        nb::arg("topology") = nb::cast(ttnn::ccl::Topology::Ring),
+        nb::arg("route_scale") = 1.0f,
+        nb::arg("score_func") = "sigmoid",
+        nb::arg("chunks_per_sync") = nb::none(),
+        nb::arg("num_workers_per_link") = nb::none(),
+        nb::arg("num_buffers_per_channel") = nb::none());
 
     ttnn::bind_function<"moe_routing_index", NS>(
         mod,

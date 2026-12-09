@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // moe_pack_rows: x [rows, d] bf16 TILE -> the same rows row-major in 2 KB pages, 1024 / d rows per page (tile-row t
-// gives pages t * d_tiles ... t * d_tiles + d_tiles - 1). Runs on both data-movement RISCs of every core (`risc`
+// gives pages t * d_tiles ... t * d_tiles + d_tiles - 1; tile-rows from split_units on go to the second output, from
+// its page 0). Runs on both data-movement RISCs of every core (`risc`
 // 0 / 1): each takes half of its core's tile-rows and half of the CB. Per tile-row: its d_tiles tiles read into L1
 // (two buffers), the face rows copied into row-major pages, the pages written out. Pure data movement.
 
@@ -22,8 +23,10 @@ void kernel_main() {
     constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
     constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
     constexpr uint32_t risc = get_named_compile_time_arg_val("risc");
+    constexpr uint32_t split_units = get_named_compile_time_arg_val("split_units");  // tile-rows of the first output
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+    constexpr auto rest_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr uint32_t TB = 2048;           // a bf16 tile, and an output page
     constexpr uint32_t IN_BYTES = DT * TB;  // one tile-row
     constexpr uint32_t ROW_WORDS = DT * 16;
@@ -41,6 +44,7 @@ void kernel_main() {
 
     const auto x_acc = TensorAccessor(x_args, get_common_arg_val<uint32_t>(0), TB);
     const auto out_acc = TensorAccessor(out_args, get_common_arg_val<uint32_t>(1), TB);
+    const auto rest_acc = TensorAccessor(rest_args, get_common_arg_val<uint32_t>(2), TB);
     Noc noc;
     CircularBuffer cb(cb_buf);
     const uint32_t in_l1 = cb.get_write_ptr() + risc * 3 * IN_BYTES;  // two input tile-rows
@@ -77,8 +81,15 @@ void kernel_main() {
             }
         }
         asm volatile("fence" ::: "memory");  // the copies reach L1 before the NoC reads them
-        for (uint32_t p = 0; p < DT; ++p) {
-            noc.async_write(CoreLocalMem<uint32_t>(rm_l1 + p * TB), out_acc, TB, {}, {.page_id = t * DT + p});
+        if (split_units >= num_units || t < split_units) {
+            for (uint32_t p = 0; p < DT; ++p) {
+                noc.async_write(CoreLocalMem<uint32_t>(rm_l1 + p * TB), out_acc, TB, {}, {.page_id = t * DT + p});
+            }
+        } else {
+            for (uint32_t p = 0; p < DT; ++p) {
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(rm_l1 + p * TB), rest_acc, TB, {}, {.page_id = (t - split_units) * DT + p});
+            }
         }
     }
     noc.async_write_barrier();

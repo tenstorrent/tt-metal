@@ -23,7 +23,8 @@ ttnn::Tensor per_core_routed_expert_moe(
     const std::optional<ttnn::Tensor>& x_row_index,
     const std::optional<ttnn::Tensor>& output,
     uint32_t hidden_offset,
-    uint32_t hidden_size) {
+    uint32_t hidden_size,
+    const std::optional<ttnn::Tensor>& dispatched_buffer_tail) {
     // The kernels keep the gate / up results in an fp32 dest for the activation and accumulate the down projection in
     // fp32: only the math fidelity is the caller's.
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::HiFi2;
@@ -39,8 +40,13 @@ ttnn::Tensor per_core_routed_expert_moe(
             ? *output
             : ttnn::empty(
                   ttnn::Shape(
-                      {x_row_index.has_value() ? x_row_index->logical_shape()[-1]
-                                               : static_cast<uint32_t>(dispatched_buffer.logical_shape().volume() / d),
+                      {x_row_index.has_value()
+                           ? x_row_index->logical_shape()[-1]
+                           : static_cast<uint32_t>(
+                                 (dispatched_buffer.logical_shape().volume() +
+                                  (dispatched_buffer_tail.has_value() ? dispatched_buffer_tail->logical_shape().volume()
+                                                                      : 0)) /
+                                 d),
                        d}),
                   tt::tt_metal::DataType::BFLOAT16,
                   tt::tt_metal::Layout::ROW_MAJOR,
@@ -61,7 +67,8 @@ ttnn::Tensor per_core_routed_expert_moe(
         activation,
         math_fidelity,
         hidden_offset,
-        hidden_size != 0 ? hidden_size : static_cast<uint32_t>(down_proj.logical_shape()[-2]) - hidden_offset);
+        hidden_size != 0 ? hidden_size : static_cast<uint32_t>(down_proj.logical_shape()[-2]) - hidden_offset,
+        dispatched_buffer_tail);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert

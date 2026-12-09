@@ -67,6 +67,20 @@ void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
             t.x.logical_shape()[-1] == d, "x's last dim {} must equal gate_proj's d {}", t.x.logical_shape()[-1], d);
     }
     TT_FATAL(d % tt::constants::TILE_WIDTH == 0, "d ({}) must be a multiple of {}", d, tt::constants::TILE_WIDTH);
+    if (t.x_tail.has_value()) {
+        const auto& tail = *t.x_tail;
+        TT_FATAL(tail.storage_type() == ttnn::StorageType::DEVICE, "x_tail must be on device");
+        TT_FATAL(
+            tail.dtype() == t.x.dtype() && tail.layout() == t.x.layout() &&
+                tail.logical_shape()[-1] == t.x.logical_shape()[-1],
+            "x_tail ({} {} {}) must have x's dtype, layout and last dim ({} {} {})",
+            tail.dtype(),
+            tail.layout(),
+            tail.logical_shape(),
+            t.x.dtype(),
+            t.x.layout(),
+            t.x.logical_shape());
+    }
     TT_FATAL(
         granule % (2 * tt::constants::TILE_WIDTH) == 0 && hidden % granule == 0,
         "hidden ({}) and the hidden block ({}) must be multiples of {}",
@@ -177,7 +191,8 @@ ttnn::Tensor per_core_routed_expert_moe(
     ttnn::operations::experimental::moe_block::per_core_routed_expert::RoutedExpertActivation activation,
     tt::tt_metal::MathFidelity math_fidelity,
     uint32_t hidden_offset,
-    uint32_t hidden_size) {
+    uint32_t hidden_size,
+    const std::optional<ttnn::Tensor>& x_tail) {
     using OperationType =
         ttnn::operations::experimental::moe_block::per_core_routed_expert::PerCoreRoutedExpertFfnDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
@@ -197,7 +212,8 @@ ttnn::Tensor per_core_routed_expert_moe(
             .global_expert_idx_table = global_expert_idx_table,
             .expert_region_offsets = expert_region_offsets,
             .output = output,
-            .x_row_index = x_row_index});
+            .x_row_index = x_row_index,
+            .x_tail = x_tail});
 }
 
 }  // namespace ttnn::prim

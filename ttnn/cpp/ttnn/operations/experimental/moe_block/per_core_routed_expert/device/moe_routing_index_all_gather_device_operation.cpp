@@ -27,11 +27,11 @@ using ttnn::experimental::prim::AllGatherAsyncDeviceOperation;
 constexpr ttnn::AllGatherDescriptorArtifacts kAllGatherKernels{.reader_kernel_index = 0, .writer_kernel_index = 1};
 
 // Rows of the compute grid the all-gather's worker and mux cores fill (row-major from the row offset).
-uint32_t all_gather_rows(const MoeRoutingIndexAllGatherParams& op, const Tensor& x, const Tensor& gathered) {
+uint32_t all_gather_rows(const ttnn::experimental::prim::AllGatherAsyncParams& ag, const Tensor& x, const Tensor& gathered) {
     const auto grid = x.device()->compute_with_storage_grid_size();
     const uint32_t workers = ttnn::experimental::prim::all_gather_async_num_workers_per_direction(
-        op.all_gather, x, gathered.tensor_spec().compute_packed_buffer_size_bytes());
-    const uint32_t cores = op.all_gather.num_links * 2 * (workers + (workers > 1 ? 1 : 0));
+        ag, x, gathered.tensor_spec().compute_packed_buffer_size_bytes());
+    const uint32_t cores = ag.num_links * 2 * (workers + (workers > 1 ? 1 : 0));
     return tt::div_up(cores, static_cast<uint32_t>(grid.x));
 }
 
@@ -40,22 +40,39 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     const ttnn::MeshCoordinate& coord,
     const MoeRoutingIndexAllGatherInputs& t,
     MoeRoutingIndexAllGatherResult& out) {
-    const auto& ag = op.all_gather;
-    Tensor& gathered = out[4];
+    auto ag = all_gather_part_descriptor(op.all_gather, coord, t.x, out[4]);
     const auto grid = t.x.device()->compute_with_storage_grid_size();
-    const uint32_t index_rows = grid.y - all_gather_rows(op, t.x, gathered);
+    MoeRoutingIndexDeviceOperation::tensor_return_value_t index_out{out[0], out[1], out[2], out[3]};
+    const auto index_desc = routing_index_descriptor(
+        op.index,
+        {.indices = t.indices, .global_expert_idx_table = t.global_expert_idx_table},
+        index_out,
+        CoreCoord(grid.x, ag.free_rows));
+    return tt::tt_metal::merge_program_descriptors({ag.desc, index_desc});
+}
 
-    const auto forward =
-        ttnn::ccl::get_physical_neighbor_from_physical_coord(t.x, coord, 1, ag.topology, ag.cluster_axis);
+}  // namespace
+
+AllGatherPart all_gather_part_descriptor(
+    const ttnn::experimental::prim::AllGatherAsyncParams& ag,
+    const ttnn::MeshCoordinate& coord,
+    const Tensor& x,
+    Tensor& gathered) {
+    const auto grid = x.device()->compute_with_storage_grid_size();
+    const uint32_t ag_rows = all_gather_rows(ag, x, gathered);
+    TT_FATAL(ag_rows < grid.y, "the all-gather's cores ({} rows) leave no rows of the grid", ag_rows);
+    const uint32_t free_rows = grid.y - ag_rows;
+
+    const auto forward = ttnn::ccl::get_physical_neighbor_from_physical_coord(x, coord, 1, ag.topology, ag.cluster_axis);
     const auto backward =
-        ttnn::ccl::get_physical_neighbor_from_physical_coord(t.x, coord, -1, ag.topology, ag.cluster_axis);
-    const uint32_t ring_index = ttnn::ccl::get_linearized_index_from_physical_coord(t.x, coord, ag.cluster_axis);
+        ttnn::ccl::get_physical_neighbor_from_physical_coord(x, coord, -1, ag.topology, ag.cluster_axis);
+    const uint32_t ring_index = ttnn::ccl::get_linearized_index_from_physical_coord(x, coord, ag.cluster_axis);
 
-    tt::tt_metal::ProgramDescriptor ag_desc;
+    AllGatherPart part{.free_rows = free_rows};
     std::optional<ttnn::experimental::ccl::AllGatherFusedOpSignaler> no_signaler;
     const auto kernels = ttnn::build_all_gather_async_minimal_default_program_descriptor(
-        ag_desc,
-        t.x,
+        part.desc,
+        x,
         coord,
         forward,
         backward,
@@ -73,25 +90,56 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         ag.chunks_per_sync,
         ag.num_workers_per_link,
         ag.num_buffers_per_channel,
-        CoreCoord(0, index_rows),
+        CoreCoord(0, free_rows),
         ag.reverse_order);
     TT_FATAL(
         kernels.reader_kernel_index == kAllGatherKernels.reader_kernel_index &&
             kernels.writer_kernel_index == kAllGatherKernels.writer_kernel_index,
-        "moe_routing_index_all_gather: the all-gather reader / writer must be kernels 0 and 1 (got {}, {})",
+        "the fused all-gather's reader / writer must be kernels 0 and 1 (got {}, {})",
         kernels.reader_kernel_index,
         kernels.writer_kernel_index);
-
-    MoeRoutingIndexDeviceOperation::tensor_return_value_t index_out{out[0], out[1], out[2], out[3]};
-    const auto index_desc = routing_index_descriptor(
-        op.index,
-        {.indices = t.indices, .global_expert_idx_table = t.global_expert_idx_table},
-        index_out,
-        CoreCoord(grid.x, index_rows));
-    return tt::tt_metal::merge_program_descriptors({ag_desc, index_desc});
+    return part;
 }
 
-}  // namespace
+void apply_all_gather_part_semaphores(
+    tt::tt_metal::Program& program, const ttnn::experimental::prim::AllGatherAsyncParams& ag) {
+    ttnn::apply_all_gather_async_minimal_default_semaphore_args(
+        program, kAllGatherKernels, ag.barrier_semaphore, ag.semaphore);
+}
+
+std::tuple<ttnn::experimental::prim::AllGatherAsyncParams, ttnn::experimental::prim::AllGatherAsyncInputs>
+all_gather_part_args(
+    const Tensor& x,
+    int32_t dim,
+    uint32_t cluster_axis,
+    const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
+    const std::optional<GlobalSemaphore>& barrier_semaphore,
+    uint32_t num_links,
+    ttnn::ccl::Topology topology,
+    std::optional<uint32_t> chunks_per_sync,
+    std::optional<uint32_t> num_workers_per_link,
+    std::optional<uint32_t> num_buffers_per_channel) {
+    return ttnn::experimental::prim::all_gather_async_build_operation_args(
+        x,
+        /*persistent_output_buffer=*/std::nullopt,
+        dim,
+        multi_device_global_semaphore,
+        num_links,
+        x.memory_config(),
+        topology,
+        /*sub_device_id=*/std::nullopt,
+        cluster_axis,
+        /*use_optimal_ccl_for_llama=*/false,
+        /*use_all_gather_async_llama_sharded=*/false,
+        /*use_all_gather_async_via_broadcast=*/false,
+        barrier_semaphore,
+        chunks_per_sync,
+        num_workers_per_link,
+        num_buffers_per_channel,
+        /*reverse_order=*/false,
+        /*sub_core_grid=*/std::nullopt,
+        /*optional_mesh_device=*/nullptr);
+}
 
 tt::tt_metal::WorkloadDescriptor MoeRoutingIndexAllGatherProgramFactory::create_workload_descriptor(
     const MoeRoutingIndexAllGatherParams& op,
@@ -123,8 +171,7 @@ void MoeRoutingIndexAllGatherMeshWorkloadFactory::override_runtime_arguments(
     MoeRoutingIndexAllGatherResult& out) {
     descriptor_adapter_t::apply_descriptor(cached_workload, op, t, out);
     for (auto& [range, program] : cached_workload.workload.get_programs()) {
-        ttnn::apply_all_gather_async_minimal_default_semaphore_args(
-            program, kAllGatherKernels, op.all_gather.barrier_semaphore, op.all_gather.semaphore);
+        apply_all_gather_part_semaphores(program, op.all_gather);
     }
 }
 
@@ -224,26 +271,17 @@ std::vector<ttnn::Tensor> moe_routing_index_all_gather(
     std::optional<uint32_t> num_buffers_per_channel) {
     namespace pc = ttnn::operations::experimental::moe_block::per_core_routed_expert;
     using Op = pc::MoeRoutingIndexAllGatherDeviceOperation;
-    auto [ag, ag_inputs] = ttnn::experimental::prim::all_gather_async_build_operation_args(
+    auto [ag, ag_inputs] = pc::all_gather_part_args(
         x,
-        /*persistent_output_buffer=*/std::nullopt,
         dim,
-        multi_device_global_semaphore,
-        num_links,
-        x.memory_config(),
-        topology,
-        /*sub_device_id=*/std::nullopt,
         cluster_axis,
-        /*use_optimal_ccl_for_llama=*/false,
-        /*use_all_gather_async_llama_sharded=*/false,
-        /*use_all_gather_async_via_broadcast=*/false,
+        multi_device_global_semaphore,
         barrier_semaphore,
+        num_links,
+        topology,
         chunks_per_sync,
         num_workers_per_link,
-        num_buffers_per_channel,
-        /*reverse_order=*/false,
-        /*sub_core_grid=*/std::nullopt,
-        /*optional_mesh_device=*/nullptr);
+        num_buffers_per_channel);
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{
             .index = {.num_experts = num_experts, .ring_size = ring_size, .experts_per_device = experts_per_device},
