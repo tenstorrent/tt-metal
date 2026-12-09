@@ -414,8 +414,13 @@ class Profiler:
 
     @staticmethod
     def _assert_no_collision(messages, message):
+        # Two zones with the same name in the same file are one stat to the report (it groups by name and a
+        # zone is paired by its id order), so the 16-bit id they share, e.g. a fused pipeline's per-stage
+        # TILE_LOOP, is harmless. Different names would be merged silently, so those still fail.
         existing = messages.get(message.id)
-        if existing is not None and existing != message:
+        if existing is not None and (
+            existing.marker != message.marker or existing.file != message.file
+        ):
             raise AssertionError(f'Hash collision between "{message}" and "{existing}"')
 
     @staticmethod
@@ -446,7 +451,7 @@ class Profiler:
                 for s in strings:
                     if marker := Profiler._parse_meta(s):
                         Profiler._assert_no_collision(metadata, marker)
-                        metadata[marker.id] = marker
+                        metadata.setdefault(marker.id, marker)
 
         return metadata
 
