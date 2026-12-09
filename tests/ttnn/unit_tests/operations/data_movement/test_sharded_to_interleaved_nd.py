@@ -170,3 +170,24 @@ def test_s2i_interleaved_input_is_unchanged(device):
 
     assert output_tensor.buffer_address() == input_tensor.buffer_address()
     assert_equal(torch_input_tensor, ttnn.to_torch(output_tensor))
+
+
+@pytest.mark.parametrize(
+    "shape, shard_shape, layout, buffer_type",
+    [
+        ((1, 1, 100, 64), (1, 1, 32, 64), ttnn.TILE_LAYOUT, ttnn.BufferType.L1),
+        ((1, 1, 100, 64), (1, 1, 25, 64), ttnn.ROW_MAJOR_LAYOUT, ttnn.BufferType.L1),
+        ((1, 1, 64, 64), (1, 1, 32, 64), ttnn.TILE_LAYOUT, ttnn.BufferType.DRAM),
+    ],
+    ids=["tile-padding", "row-major", "dram-shards"],
+)
+def test_s2i_nd_sharded_layout_and_buffer(device, expect_error, shape, shard_shape, layout, buffer_type):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    config = nd_memory_config(shard_shape, grid, ttnn.ShardDistributionStrategy.CONTIGUOUS_1D, buffer_type)
+    values = torch.rand(shape, dtype=torch.bfloat16)
+    tensor = ttnn.from_torch(values, device=device, layout=layout, memory_config=config)
+    with expect_error(RuntimeError, "output memory config must be interleaved"):
+        ttnn.sharded_to_interleaved(tensor, config)
+    result = ttnn.sharded_to_interleaved(tensor, ttnn.DRAM_MEMORY_CONFIG)
+    assert result.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+    torch.testing.assert_close(ttnn.to_torch(result), values, rtol=0, atol=0)

@@ -24,6 +24,9 @@ ttnn::Tensor sharded_to_interleaved(
     // legacy-sharded tensor also carries an nd_shard_spec (populate_nd_shard_spec_from_legacy), so the
     // discriminator is the legacy shard_spec(), not nd_shard_spec().
     if (!input_tensor.shard_spec().has_value()) {
+        TT_FATAL(
+            memory_config.memory_layout() == TensorMemoryLayout::INTERLEAVED,
+            "sharded_to_interleaved: output memory config must be interleaved");
         return ttnn::to_memory_config(input_tensor, memory_config, output_dtype.value_or(input_tensor.dtype()));
     }
 
