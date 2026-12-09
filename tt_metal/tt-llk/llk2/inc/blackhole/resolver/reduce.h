@@ -29,9 +29,9 @@
 // Fidelity: max has no multiply (one phase). Sum runs the kernel's fidelity phases (GAPOOL multiplies by the
 // scaler); with HiFi2 or more a BF16 sum with a 1.0 scaler is exact per product.
 //
-// A 32-bit Dest. A max: the result is FP32 with 19 bits kept (TF32: what a Src register holds), the rest 0, which is
-// every bit of a max: its operands are Src datums. A sum's pooled rows would be cut to those 19 bits on their way to
-// column 0 (llk_lib/reduce.h has why), so there the sum is a product instead (reduce_sums_by_product): in times the
+// A 32-bit Dest. A max: the result is FP32 cut to the scaler's register format on its way to column 0 (16 bits with a
+// BF16 scaler, 19 with a Float32 one; llk_lib/reduce.h has why), as 1.0's reduce_tile. A sum's pooled rows would be
+// cut the same way, so there the sum is a product instead (reduce_sums_by_product): in times the
 // scaler's row 0 as a column, which MVMUL adds up in Dest at full width. Its plan is matmul's (resolver/matmul.h) for
 // in [R, N] and the scaler tile transposed, used for every K step: in to SrcB, the scaler to SrcA. The scaler's row 0
 // must then be 1.0 (or the mean's 1/N) over all 32 columns, not only face 0's 16. Transposed, a reduce scaler has that
@@ -39,10 +39,11 @@
 // column 16 (llk_lib/reduce.h).
 //
 // Scalar (ReduceDim::Scalar, extension llk2.ext.reduce_scalar; LLK 1.0's REDUCE_SCALAR): the sum of every datum of
-// in, into datum [0, 0] of one output tile, every other datum 0. Pooled (never by product): every
-// tile of in, in L1 order, is one long run folded into Dest row 0 (all four faces), with the scaler held in SrcB;
-// then llk_lib/reduce.h moves those 16 partial sums into column 0 of SrcA and pools them once more into [0, 0]. The
-// partial sums make that one trip through Src (19 bits, TF32), as 1.0's do. The scaler applies at both pools, so the
+// in, into datum [0, 0] of one output tile, every other datum 0. Pooled (never by product), as 1.0's
+// reduce_tile<REDUCE_SCALAR> per call: each tile of in, in L1 order, is pooled (all four faces) into a scratch Dest
+// row, with the scaler held in SrcB; llk_lib/reduce.h then moves its 16 partial sums into column 0 of SrcA and pools
+// them into Dest row 0, adding to the previous tiles' (FP32 in Dest). The partial sums make that trip through Src in
+// the scaler's register format (16 bits with a BF16 scaler), as 1.0's do; the result is bit-exact with 1.0's. The scaler applies at both pools, so the
 // result is the sum times the scaler squared: 1.0's REDUCE_SCALAR does the same; the model passes a ones tile.
 //   accepts   as a row reduce, but kind Sum, no seed, a 32-bit Dest (the model's; a 16-bit Dest is not tested, so
 //             refused), in contiguous and of compile-time size
@@ -176,7 +177,9 @@ constexpr Plan reduce_plan(const Spec& in, const Spec& scaler, const reduce_modi
         .tile_bytes      = tile_bytes(in),
         .layout          = Layout::Tilized,
         .broadcast       = Broadcast::None,
-        .transpose_faces = true, // inside each face: GMPOOL / GAPOOL fold SrcA's columns, i.e. in's rows
+        // Row: inside each face, so GMPOOL / GAPOOL fold SrcA's columns, i.e. in's rows. Scalar: as it is, as 1.0's
+        // REDUCE_SCALAR (no haloize): the 16 partials are in's column sums, which the fold cuts (llk_lib/reduce.h).
+        .transpose_faces = !scalar,
         .per_tile        = next_tile,
         .per_run         = next_tile_row,
         .per_step        = no_step,

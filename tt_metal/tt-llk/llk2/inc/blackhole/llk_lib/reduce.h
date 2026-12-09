@@ -74,22 +74,25 @@
 //     test).
 //   - a sum in a 32-bit Dest has no configure of its own: matmul's configure and execute run its Plan.
 //
-// Scalar (P.scalar; resolver/reduce.h, extension llk2.ext.reduce_scalar): every tile of in is one run into one
-// output tile, all four faces pooling into Dest row 0, and the data bank is kept by the last pool of the last tile.
-// Then reduce_scalar_execute folds row 0's 16 partial sums into datum [0, 0] (ported from tt-llk's
-// _llk_math_reduce_<REDUCE_SCALAR>, which makes the same trip; here the scaler's rows 1..3 are zeroed first, so the
-// result is clean without a pack mask):
-//   1. face 1 is marked zero: the source of zero rows
-//   2. the scaler's row 0 (SrcB row 0) is saved in Dest (row 48, face 3)
-//   3. SrcB rows 0..3 and 16..31 <- zero rows; SrcB row 16 <- Dest row 0 (the partials); TRNSPSRCB: SrcB rows 16..31
-//      hold the partials in column 0, 0 elsewhere
-//   4. MOVB2A: SrcA rows 0..15 <- SrcB rows 16..31 (the kept data bank, as 1.0 does)
-//   5. SrcB row 0 <- the saved scaler row; face 0 marked zero (the pool's identity)
-//   6. one pool, every fidelity phase: Dest row r (r < 4, GAPOOL's four rows) = SrcB row r x SrcA: row 0 column 0 is
-//      the scaler times the sum of the partials, every other datum 0; then both banks go back to the unpackers
-//   7. faces 1, 2 and 3 marked zero
-// The moves run in the implied format (the scaler's register format), as the pooled rows' moves do and as LLK 1.0's
-// REDUCE_SCALAR does: with a BF16 scaler the partials make one trip at 16 bits.
+// Scalar (P.scalar; resolver/reduce.h, extension llk2.ext.reduce_scalar), ported from tt-llk's
+// _llk_math_reduce_<REDUCE_SCALAR>, which LLK 1.0's reduce_tile runs once per input tile. First faces 0, 1, 2 of the
+// output tile are marked zero: row 0 (where the folds add up), the scratch row 16 (face 1's row 0) and the source of
+// zero rows. Then for every input tile, in L1 order: its four faces pool into the scratch row (scaler held in SrcB,
+// the data bank kept by the last pool), and reduce_scalar_fold folds that row's 16 partial sums into datum [0, 0]
+// (1.0 pools into row 4 and folds the same way; here the scaler's rows 1..3 are zeroed, so the result is clean
+// without a pack mask):
+//   1. the scaler's row 0 (SrcB row 0) is saved in Dest (row 48, face 3)
+//   2. SrcB rows 0..3 and 16..31 <- zero rows (face 2); SrcB row 16 <- the scratch row (the partials); TRNSPSRCB:
+//      SrcB rows 16..31 hold the partials in column 0, 0 elsewhere
+//   3. MOVB2A: SrcA rows 0..15 <- SrcB rows 16..31 (the tile's data bank, as 1.0 does)
+//   4. SrcB row 0 <- the saved scaler row (rows 1..3 stay 0 for the next tiles)
+//   5. one pool, every fidelity phase: Dest row r (r < 4, GAPOOL's four rows) += SrcB row r x SrcA: row 0 column 0
+//      adds the scaler times the sum of the partials, every other datum 0; the data bank goes back to the unpacker
+//      (and the scaler's after the last tile)
+//   6. the scratch face marked zero again
+// At the end faces 2 and 3 are marked zero. Partials are cut once per tile, the per-tile sums add up in FP32 in Dest:
+// bit for bit 1.0's result. The moves run in the implied format (the scaler's register format), as the pooled rows'
+// moves do and as 1.0's do: with a BF16 scaler each tile's partials make one trip at 16 bits.
 // Every ZEROACC in this file is a face's (no single-row ZEROACC: ttsim has no 32-bit single-row clear, clear_mode 4).
 //
 // Not HAL: MOVB2A (platform/move.h).
@@ -204,10 +207,11 @@ constexpr hal::replay::BufferRange reduce_tile_replay(const reduce_params& param
     return {reduce_replay_start, reduce_ops_per_tile(params)};
 }
 
-/// The Dest row (from the output tile's first row) face f pools into: the top row for every face of a scalar reduce.
+/// The Dest row (from the output tile's first row) face f pools into: the scratch row (face 1's row 0) for every face
+/// of a scalar reduce.
 constexpr std::uint32_t reduce_pool_row(const reduce_params& params, std::uint32_t face)
 {
-    return (params.scalar || face < faces_per_face_row) ? reduce_top_row : reduce_bottom_row;
+    return (params.scalar || face >= faces_per_face_row) ? reduce_bottom_row : reduce_top_row;
 }
 
 /// One pool of P into Dest row Row, then the counters move by address modifier AddrMod; Release hands a Src bank back.
@@ -384,77 +388,102 @@ inline __attribute__((always_inline)) void reduce_dest_to_srcb()
         .source_row = SrcRow, .destination_row = DstRow, .address_mode = addr_mod_hold, .number_of_rows = Rows}>();
 }
 
-inline constexpr std::uint32_t reduce_scalar_zero_face   = 1;                 ///< the face marked zero as a source of zero rows
-inline constexpr std::uint32_t reduce_scalar_scaler_save = 3 * max_face_rows; ///< the Dest row the scaler's row 0 waits in (face 3's row 0)
+inline constexpr std::uint32_t reduce_scalar_scratch_face = 1;                 ///< the face whose row 0 one input tile pools into
+inline constexpr std::uint32_t reduce_scalar_zero_face    = 2;                 ///< the face marked zero as a source of zero rows
+inline constexpr std::uint32_t reduce_scalar_scaler_save  = 3 * max_face_rows; ///< the Dest row the scaler's row 0 waits in (face 3's row 0)
 
-/// A scalar reduce, after its pools (reduce_execute): the 16 partial sums in Dest row 0 into datum [0, 0], every
-/// other datum 0 (steps 1 to 7 of the file comment). Math holds the scaler's bank and the last data bank.
-template <reduce_params P>
+/// A scalar reduce, after one input tile's pools (into Dest row reduce_bottom_row, face 1's row 0): its 16 partial
+/// sums folded into datum [0, 0], added to what row 0 holds (steps 1 to 7 of the file comment). Math holds the
+/// scaler's bank and this tile's data bank; the fold releases the data bank, and the scaler's bank too after the
+/// last tile (Last).
+template <reduce_params P, bool Last>
 inline __attribute__((always_inline)) void reduce_scalar_fold(std::uint32_t tile_row)
 {
     using namespace hal::counters::rwc;
     constexpr std::uint32_t default_zero_flag = src_zero_flag_disabled(P.src_a_format, P.src_b_format) ? 1u : 0u;
     constexpr std::uint32_t keep_every_datum  = 1;
+    constexpr auto release_data = MathCounter {.src_a = Set(0), .flip = Src::A};
     constexpr auto release_both = MathCounter {.src_a = Set(0), .src_b = Set(0), .dest = Set(0), .flip = Src::A | Src::B, .clear_fidelity = true};
+    constexpr std::uint32_t scratch_row = reduce_scalar_scratch_face * max_face_rows;
+    constexpr std::uint32_t zero_rows   = reduce_scalar_zero_face * max_face_rows;
+    static_assert(scratch_row == reduce_pool_row(P, 0), "a scalar reduce pools into the scratch face's row 0");
 
-    // 1. zero rows to copy from.
-    reduce_zero_face<P>(tile_row, reduce_scalar_zero_face);
     reduce_set_src_zero_flag<keep_every_datum>();
-    // 2. the scaler's row 0 to Dest.
+    // 1. the scaler's row 0 to Dest.
     hal::move::run<hal::move::Transfer<hal::move::SrcB, hal::move::Dst> {
         .source_row = 0, .destination_row = reduce_scalar_scaler_save, .address_mode = addr_mod_hold, .number_of_rows = hal::move::rows::One}>();
-    // 3. SrcB rows 0..3 and 16..31 to 0, the partials to row 16, transposed into column 0.
-    constexpr std::uint32_t zero_rows = reduce_scalar_zero_face * max_face_rows;
+    // 2. SrcB rows 0..3 and 16..31 to 0, the partials to row 16, transposed into column 0.
     // Four rows per MOVD2B, each naming its rows (a longer transfer would step through the hold address modifier).
     reduce_dest_to_srcb<zero_rows, 0, hal::move::rows::Four>();
     reduce_dest_to_srcb<zero_rows + 0, reduce_srcb_transpose_row + 0, hal::move::rows::Four>();
     reduce_dest_to_srcb<zero_rows + 4, reduce_srcb_transpose_row + 4, hal::move::rows::Four>();
     reduce_dest_to_srcb<zero_rows + 8, reduce_srcb_transpose_row + 8, hal::move::rows::Four>();
     reduce_dest_to_srcb<zero_rows + 12, reduce_srcb_transpose_row + 12, hal::move::rows::Four>();
-    reduce_dest_to_srcb<reduce_top_row, reduce_srcb_transpose_row, hal::move::rows::One>();
+    reduce_dest_to_srcb<scratch_row, reduce_srcb_transpose_row, hal::move::rows::One>();
     hal::src<hal::SrcB>.transpose();
-    // 4. column 0 of SrcB rows 16..31 to SrcA rows 0..15 (the kept data bank).
+    // 3. column 0 of SrcB rows 16..31 to SrcA rows 0..15 (this tile's data bank, as 1.0 does).
     platform::move_srcb_to_srca_four_rows<0, reduce_srcb_transpose_row + 0, addr_mod_hold>();
     platform::move_srcb_to_srca_four_rows<4, reduce_srcb_transpose_row + 4, addr_mod_hold>();
     platform::move_srcb_to_srca_four_rows<8, reduce_srcb_transpose_row + 8, addr_mod_hold>();
     platform::move_srcb_to_srca_four_rows<12, reduce_srcb_transpose_row + 12, addr_mod_hold>();
-    // 5. the scaler's row 0 back; face 0 to the pool's identity.
+    // 4. the scaler's row 0 back (rows 1..3 stay 0: the next tile's pools write 0 to the scratch rows 17..19).
     reduce_dest_to_srcb<reduce_scalar_scaler_save, 0, hal::move::rows::One>();
     reduce_set_src_zero_flag<default_zero_flag>(); // the pools read the flag
-    reduce_zero_face<P>(tile_row, 0);
-    // 6. one pool of SrcA rows 0..15 (counters at 0: reduce_tile_end left them there) into Dest row 0.
+    // 5. one pool of SrcA rows 0..15 (counters at 0: reduce_tile_end left them there), added into Dest row 0.
     for (std::uint32_t phase = 0; phase + 1 < reduce_phases(P); phase++)
     {
         reduce_pool<P, reduce_top_row, reduce_next_phase>();
     }
     reduce_pool<P, reduce_top_row, reduce_tile_end>();
-    set<release_both>();
-    // 7. the other faces to 0.
-    reduce_zero_face<P>(tile_row, 1);
+    if constexpr (Last)
+    {
+        set<release_both>();
+    }
+    else
+    {
+        set<release_data>();
+    }
+    // 6. the scratch face back to the pools' identity for the next tile.
+    reduce_zero_face<P>(tile_row, reduce_scalar_scratch_face);
+}
+
+/// A scalar reduce: every tile of the run pooled into the scratch row and folded into Dest row 0 of the one output
+/// tile at Dest row dest_row (absolute), as LLK 1.0's reduce_tile<REDUCE_SCALAR> does per call; then every datum but
+/// [0, 0] to 0.
+template <reduce_params P>
+inline __attribute__((always_inline)) void reduce_scalar_execute(std::uint32_t dest_row)
+{
+    static_assert(P.tile_rows == 1 && P.kind == ReduceKind::Sum && !P.accumulate, "a scalar reduce is a sum into one tile, with no seed");
+    const std::uint32_t tile_row = dest_row;
+    // The folds' identity in row 0, the pools' in the scratch row, and the zero rows the fold copies: faces 0, 1, 2
+    // marked zero (a face's ZEROACC each: see the file comment).
+    reduce_zero_face<P>(tile_row, 0);
+    reduce_zero_face<P>(tile_row, reduce_scalar_scratch_face);
+    reduce_zero_face<P>(tile_row, reduce_scalar_zero_face);
+    for (std::uint32_t k = 0; k + 1 < P.k_tiles; k++)
+    {
+        hal::replay::run<reduce_tile_replay(P)>();
+        reduce_scalar_fold<P, false>(tile_row);
+    }
+    hal::replay::run<reduce_tile_replay(P)>();
+    reduce_scalar_fold<P, true>(tile_row);
+    // The other faces to 0 (face 1 is already: the last fold cleared it).
     reduce_zero_face<P>(tile_row, 2);
     reduce_zero_face<P>(tile_row, 3);
 }
 
-/// A scalar reduce: every tile of the run folded into Dest row 0 of the one output tile at Dest row dest_row
-/// (absolute), each data bank released after its pools but the last, then reduce_scalar_fold.
+/// Before the product of a sum by product with no seed: faces 0 and 2 of every output tile marked zero, so the
+/// product (which adds into Dest) overwrites acc, as the Compute API says; faces 1 and 3 are cleared after.
 template <reduce_params P>
-inline __attribute__((always_inline)) void reduce_scalar_execute(std::uint32_t dest_row)
+inline __attribute__((always_inline)) void reduce_product_clear(std::uint32_t dest_row)
 {
-    using namespace hal::counters::rwc;
-    static_assert(P.tile_rows == 1 && P.kind == ReduceKind::Sum && !P.accumulate, "a scalar reduce is a sum into one tile, with no seed");
-    constexpr auto release_data = MathCounter {.src_a = Set(0), .flip = Src::A};
-    const std::uint32_t tile_row = dest_row;
-    // The pools' identity in the row they fold into: face 0 marked zero (a face's ZEROACC: see the file comment).
-    reduce_zero_face<P>(tile_row, 0);
-    for (std::uint32_t k = 0; k < P.k_tiles; k++)
+    set_hold_addr_mod();
+    for (std::uint32_t tile = 0; tile < P.tile_rows; tile++)
     {
-        hal::replay::run<reduce_tile_replay(P)>();
-        if (k + 1 < P.k_tiles)
-        {
-            set<release_data>();
-        }
+        const std::uint32_t tile_row = dest_row + tile * dest_rows_per_tile(P);
+        reduce_zero_face<P>(tile_row, 0);
+        reduce_zero_face<P>(tile_row, 2);
     }
-    reduce_scalar_fold<P>(tile_row);
 }
 
 /// After the product of a sum by product (matmul's, into the acc tensor at absolute Dest row dest_row): faces 1 and 3
@@ -482,6 +511,10 @@ inline __attribute__((always_inline)) void reduce(const WorkCounts<Pl.work>& cou
     constexpr reduce_params params = reduce_params_from(Pl);
     if constexpr (params.by_product)
     {
+        if constexpr (runs_on<On> && !params.accumulate)
+        {
+            reduce_product_clear<params>(dest_row);
+        }
         matmul<On, Pl>(counts, dest_row);
         if constexpr (runs_on<On>)
         {

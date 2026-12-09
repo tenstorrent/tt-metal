@@ -20,10 +20,11 @@
 // reduce_tile / reduce_uninit for REDUCE_ROW and the block max-row reduce SDPA uses (reduce_block_max_row*, with no
 // pack reduce mask config / clear: the output in Dest is already clean).
 //
-// The Dest mode. acc is in the kernel's Dest format. With a 32-bit Dest a max is FP32 with 19 bits kept (TF32, what a
-// Src register holds; the low 13 bits are 0), which is every bit of a max. A seed reaches acc through SrcA, so a
-// Float32 seed is cut to 19 bits too. A sum there is computed as a product with the scaler (resolver/reduce.h), which
-// keeps Dest's width; the scaler's row 0 must then be 1.0 over all 32 columns (a reduce scaler tile is).
+// The Dest mode. acc is in the kernel's Dest format. With a 32-bit Dest a max is FP32 cut (towards zero) to the
+// scaler's register format on its way to column 0, as 1.0's reduce_tile: 16 bits with a BF16 scaler (the model's), 19
+// (TF32) with a Float32 one. A seed reaches acc through SrcA, so a Float32 seed is cut to 19 bits. A sum there is
+// computed as a product with the scaler (resolver/reduce.h), which keeps Dest's width; the scaler's row 0 must then be
+// 1.0 over all 32 columns (a reduce scaler tile is). Every form overwrites acc (without .accumulate).
 //
 // Seeded (a running max, m_new = max(m_prev, rowmax(S))): seed is a previous result, [32 R, 32] in L1, its
 // values in column 0. The four-tensor form copies it into acc transposed (copy<copy_modifiers {.transpose = true}>),
