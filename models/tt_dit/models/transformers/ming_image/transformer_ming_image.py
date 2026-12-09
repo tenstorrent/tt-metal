@@ -67,11 +67,13 @@ def _ckc(mesh_device, fidelity: ttnn.MathFidelity, fp32_acc: bool = True, packer
 
 @dataclass(frozen=True)
 class MingPrecision:
-    """Math fidelity of the block matmuls and the SDPA (1b: SDPA HiFi4 + fp32 accumulation)."""
+    """Math fidelity of the block matmuls and the SDPA (1b: SDPA HiFi4 + fp32 accumulation); `residual_fp32` keeps
+    the residual stream between blocks in fp32 (the block's own ops still read bf16)."""
 
     matmul: ttnn.MathFidelity = ttnn.MathFidelity.HiFi2
     sdpa: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
     sdpa_fp32_acc: bool = True
+    residual_fp32: bool = False
 
 
 class MingImageTransformerBlock(Module):
@@ -150,6 +152,7 @@ class MingImageTransformerBlock(Module):
         self.sdpa_compute_kernel_config = _ckc(mesh_device, precision.sdpa, precision.sdpa_fp32_acc, False)
         self.matmul_compute_kernel_config = _ckc(mesh_device, precision.matmul)
         self.adaln_compute_kernel_config = _ckc(mesh_device, ttnn.MathFidelity.HiFi4)
+        self.residual_fp32 = precision.residual_fp32
 
         self.rope_trans_mat = tensor_utils.bf16_tensor(get_rot_transformation_mat(), device=mesh_device)
         self.empty_joint = tensor_utils.bf16_tensor(
@@ -236,16 +239,28 @@ class MingImageTransformerBlock(Module):
         else:
             scale_msa = scale_mlp = None
 
-        h = self._norm(self.attention_norm1, x, scale_msa)
+        h = self._norm(self.attention_norm1, self._bf16(x), scale_msa)
         h = self._attention(h, cos=cos, sin=sin, logical_n=logical_n, attn_bias=attn_bias)
         h = self._norm(self.attention_norm2, h)
-        x = ttnn.addcmul(x, gate_msa, h, value=1.0) if self.modulation else ttnn.add(x, h)
+        x = self._residual(x, gate_msa, h)
 
-        h = self._norm(self.ffn_norm1, x, scale_mlp)
+        h = self._norm(self.ffn_norm1, self._bf16(x), scale_mlp)
         h = self.ff1(self._gather_tp(h), compute_kernel_config=self.matmul_compute_kernel_config)
         h = self.ff2(self._gather_tp(h), compute_kernel_config=self.matmul_compute_kernel_config)
         h = self._norm(self.ffn_norm2, h)
-        return ttnn.addcmul(x, gate_mlp, h, value=1.0) if self.modulation else ttnn.add(x, h)
+        return self._residual(x, gate_mlp, h)
+
+    def _bf16(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        return ttnn.typecast(x, ttnn.bfloat16) if x.dtype != ttnn.bfloat16 else x
+
+    def _residual(self, x: ttnn.Tensor, gate: ttnn.Tensor | None, h: ttnn.Tensor) -> ttnn.Tensor:
+        """x + gate * h (x + h unmodulated); in fp32 when x is fp32."""
+        if x.dtype == ttnn.float32:
+            h = ttnn.typecast(h, ttnn.float32)
+            if gate is not None:
+                h = ttnn.multiply(h, ttnn.typecast(gate, ttnn.float32))
+            return ttnn.add(x, h)
+        return ttnn.addcmul(x, gate, h, value=1.0) if gate is not None else ttnn.add(x, h)
 
     def _sdpa_program_config(self, local_len: int) -> ttnn.SDPAProgramConfig:
         """q/k chunks of the block's config, shrunk to 128 for short local sequences (small test sizes)."""
@@ -409,6 +424,7 @@ class MingImageTransformer(Module):
         self.layers = ModuleList(block(True, True, 512) for _ in range(num_layers))
         self.final_layer = _FinalLayer(dim, patch_size * patch_size * in_channels, mesh_device=mesh_device)
         self.ckc = _ckc(mesh_device, ttnn.MathFidelity.HiFi4)
+        self.residual_dtype = ttnn.float32 if precision.residual_fp32 else ttnn.bfloat16
 
     @classmethod
     def from_config(cls, config: dict, **kwargs) -> MingImageTransformer:
@@ -541,7 +557,7 @@ class MingImageTransformer(Module):
     def prepare_caption(self, cap_feats: torch.Tensor, cap_feats_2: torch.Tensor, geometry: dict) -> MingCaption:
         """Caption embedding + context refiner (once per image) -> rows appended to the image in the unified
         sequence, padded to `unified_padded - image_len` rows."""
-        cap = self.embed_caption(cap_feats, cap_feats_2, geometry)
+        cap = self._residual_dtype(self.embed_caption(cap_feats, cap_feats_2, geometry))
         cap = self.run_context_refiner(cap, geometry)
         rows = geometry["unified_padded"] - geometry["image_len"]
         if rows > geometry["caption_padded"]:
@@ -555,6 +571,13 @@ class MingImageTransformer(Module):
         for blk in self.context_refiner:
             cap = blk(cap, cos=cos, sin=sin, attn_bias=geometry["caption_bias"])
         return cap
+
+    def _residual_dtype(self, t: ttnn.Tensor) -> ttnn.Tensor:
+        return ttnn.typecast(t, self.residual_dtype) if t.dtype != self.residual_dtype else t
+
+    def embed_image(self, x_patches: ttnn.Tensor) -> ttnn.Tensor:
+        """[1, image_len / sp, 64] -> residual stream [1, image_len / sp, dim / tp]."""
+        return self._residual_dtype(self.x_embedder(x_patches, compute_kernel_config=self.ckc))
 
     def time_embed(self, t_freq: ttnn.Tensor) -> ttnn.Tensor:
         """[1, 1, 256] -> adaln_input [1, 1, 256] (t_embedder MLP)."""
@@ -583,13 +606,15 @@ class MingImageTransformer(Module):
         return u
 
     def epilogue(self, u: ttnn.Tensor, adaln: ttnn.Tensor) -> ttnn.Tensor:
+        if u.dtype != ttnn.bfloat16:
+            u = ttnn.typecast(u, ttnn.bfloat16)
         return self.final_layer(self._gather_tp(u), adaln)
 
     def forward(self, x_patches: ttnn.Tensor, t_freq: ttnn.Tensor, caption: MingCaption, geometry: dict) -> ttnn.Tensor:
         """x_patches [1, image_len / sp, 64] (SP-sharded), t_freq [1, 1, 256] -> [1, unified_padded / sp, 64]
         (SP-sharded; rows < image_len are the image tokens' patch velocities, before the pipeline's negation)."""
         adaln = self.time_embed(t_freq)
-        x = self.x_embedder(x_patches, compute_kernel_config=self.ckc)
+        x = self.embed_image(x_patches)
         x = self.run_noise_refiner(x, adaln, geometry)
         u = self.unify(x, caption)
         u = self.run_layers(u, adaln, geometry, caption)

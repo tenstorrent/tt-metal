@@ -276,7 +276,7 @@ def _forward_checked(res, model, mesh_device, *, latents, timestep, cond, cond2,
     if f"{prefix}t_emb" in ref:
         a = tensor_utils.to_torch(adaln, mesh_axes=[None, None, None]).float().reshape(1, -1)
         res.check("t_emb", ref[f"{prefix}t_emb"], a)
-    x = model.x_embedder(model.upload_latents(latents), compute_kernel_config=model.ckc)
+    x = model.embed_image(model.upload_latents(latents))
     if f"{prefix}noise_refiner_in" in ref:
         res.check("x_embedder", ref[f"{prefix}noise_refiner_in"], tensor_utils.to_torch(x, mesh_axes=seq).float())
     x = model.run_noise_refiner(x, adaln, geo)
@@ -302,13 +302,14 @@ def _forward_checked(res, model, mesh_device, *, latents, timestep, cond, cond2,
 
 @pytest.mark.parametrize(("mesh_device", "sp_axis", "tp_axis"), MESH, indirect=["mesh_device"])
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
-def test_dit_forward(mesh_device, sp_axis, tp_axis) -> None:
+@pytest.mark.parametrize("residual", ["bf16", "fp32"])
+def test_dit_forward(mesh_device, sp_axis, tp_axis, residual) -> None:
     if not (MING_REF_DIT / "manifest.json").exists():
         pytest.skip(f"no 2048 DiT reference in {MING_REF_DIT}")
-    res = _Results(f"dit_forward_2048_{MATMUL}")
+    res = _Results(f"dit_forward_2048_{MATMUL}_res{residual}")
     parallel = _parallel(mesh_device, sp_axis, tp_axis)
     ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Linear)
-    model = _model(mesh_device, ccl, parallel, MingPrecision(matmul=FIDELITY[MATMUL]))
+    model = _model(mesh_device, ccl, parallel, MingPrecision(matmul=FIDELITY[MATMUL], residual_fp32=residual == "fp32"))
 
     cond = _load(MING_REF, "p0_cond_learnable").float()
     cond2 = _load(MING_REF, "p0_directvlm_out").float()
@@ -325,7 +326,7 @@ def test_dit_forward(mesh_device, sp_axis, tp_axis) -> None:
         ref = {k.replace("p0_context", f"{p}context"): v for k, v in ref.items()}
         layer_refs = [(i, ref[f"{p}layer{i:02d}_out"]) for i in (0, 14, 29) if f"{p}layer{i:02d}_out" in ref]
         timestep = _load(MING_REF_DIT, f"{p}timestep")
-        res.test = f"dit_forward_2048_{MATMUL}_step{step}"
+        res.test = f"dit_forward_2048_{MATMUL}_res{residual}_step{step}"
         vel = _forward_checked(
             res, model, mesh_device, latents=latents, timestep=timestep, cond=cond, cond2=cond2, geo=geo, ref=ref,
             prefix=p, layer_refs=layer_refs,
@@ -339,7 +340,7 @@ def test_dit_forward(mesh_device, sp_axis, tp_axis) -> None:
     _, t_first = _sync_time(mesh_device, lambda: model(x_in, t_freq, caption, geo))
     _, t_warm = _sync_time(mesh_device, lambda: model(x_in, t_freq, caption, geo), repeats=2)
     _, t_cap = _sync_time(mesh_device, lambda: model.prepare_caption(cond, cond2, geo))
-    res.test = f"dit_forward_2048_{MATMUL}"
+    res.test = f"dit_forward_2048_{MATMUL}_res{residual}"
     res.value("timing", f"forward_warm_s={t_warm:.3f}|forward_first_s={t_first:.1f}|prepare_caption_s={t_cap:.3f}")
     res.finish()
 
@@ -351,13 +352,14 @@ def test_dit_forward(mesh_device, sp_axis, tp_axis) -> None:
 
 @pytest.mark.parametrize(("mesh_device", "sp_axis", "tp_axis"), MESH, indirect=["mesh_device"])
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
-def test_dit_forward_512(mesh_device, sp_axis, tp_axis) -> None:
+@pytest.mark.parametrize("residual", ["bf16", "fp32"])
+def test_dit_forward_512(mesh_device, sp_axis, tp_axis, residual) -> None:
     if not (MING_REF / "p0_dit512_model_out.pt").exists():
         pytest.skip(f"no 512 DiT reference in {MING_REF}")
-    res = _Results(f"dit_forward_512_{MATMUL}")
+    res = _Results(f"dit_forward_512_{MATMUL}_res{residual}")
     parallel = _parallel(mesh_device, sp_axis, tp_axis)
     ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Linear)
-    model = _model(mesh_device, ccl, parallel, MingPrecision(matmul=FIDELITY[MATMUL]))
+    model = _model(mesh_device, ccl, parallel, MingPrecision(matmul=FIDELITY[MATMUL], residual_fp32=residual == "fp32"))
 
     for pi in (0, 1):
         p = f"p{pi}_dit512_"
@@ -370,7 +372,7 @@ def test_dit_forward_512(mesh_device, sp_axis, tp_axis) -> None:
         ref[f"{p}noise_refiner_in"] = ref[f"{p}noise_refiner_in"]
         layers = _load(MING_REF, f"{p}layers_out").float()  # [30, rows, 3840]
         layer_refs = [(i, layers[i : i + 1]) for i in range(layers.shape[0])]
-        res.test = f"dit_forward_512_{MATMUL}_p{pi}"
+        res.test = f"dit_forward_512_{MATMUL}_res{residual}_p{pi}"
         vel = _forward_checked(
             res, model, mesh_device, latents=_load(MING_REF, f"{p}latents").float(),
             timestep=_load(MING_REF, f"{p}timestep"), cond=cond, cond2=cond2, geo=geo, ref=ref, prefix=p,
