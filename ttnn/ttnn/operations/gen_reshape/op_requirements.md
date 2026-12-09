@@ -342,3 +342,17 @@ Do not call `ttnn.reshape` or another native op; do not edit tests.
 - The golden suite and the unit tests pass; no case that was faster than stock becomes slower.
 - How to run ttnn's tests with the op swapped in (no native fallback): tests of the tracker's tt-metal commit are in /localdev/pmilojevic/rec13/pin/tests (copy of tests/ of 110f5ad9536); run from that directory with `PYTHONPATH=/localdev/pmilojevic/rec13/pin:/localdev/pmilojevic/rec13/shim13:<slot>/ttnn:<slot>:<slot>/tools G6_SHIM=1 G6_SHIM_NOFB=1 G6_SHIM_STRICT=1 G6_SHIM_OPS=reshape G6_TESTS_OUT=<file>.jsonl python -m pytest -p g6_ttnn_tests_plugin -c /localdev/pmilojevic/rec13/pin/pytest.ini --rootdir /localdev/pmilojevic/rec13/pin <test ids>` (the shim swaps `ttnn.reshape` for `gen_reshape`; a refused call fails the test). The failing test ids are in `ttnn_pinned_test_failures.md` in the op folder.
 **Outcome**: (a) fixed: a sharded TILE `memory_config` request is now answered in native's placement (HEIGHT/WIDTH re-derived, BLOCK kept when tile-valid and grid-covering, else re-derived), so an unaligned shard such as [120, 10] never reaches the allocator; passes with and without `G6_SHIM_FORCE`. (b) and (c) pass when `G6_SHIM_FORCE=1`, i.e. when ttnn's internal `reshape_force_native` / `reshape_force_codegen` entry points also route to the op. With the command above (no FORCE), the golden / warm-up call in both tests is ttnn's own internal program, so gen_reshape's first call has to compile one program of its own: +1 cache entry in (b), and a compile inside the capture in (c). No change to the op can avoid that without running native's cached program or turning off the program cache. Both properties are pinned in the op's own terms in `test_gen_reshape_pinned_failures.py` (one program, then cache hits; a warmed call traces with no compile in DRAM, L1 and the LCM form). No kernel or plan changed, so device time is unchanged.
+
+
+### [x] Refinement 10b — ttnn.reshape: shard alignment, native-route test and trace capture (debug: fix gate violations)
+
+**Goal**: fix the hard violation from Refinement 10 so the completion gate's three bullets hold.
+
+**Verifier notes** (mechanical, from the harness completion gate):
+
+```
+Bullet 3 FAIL: golden responsible cells 0/59 below majority threshold.
+```
+
+**Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+**Outcome**: the 0/59 was not the op: every golden cell errored at device open on a wedged board (`Read 0xffffffff over PCIe ID 2`), already so at golden_phase0. Cause: the precompile collect pass (tests/plugins/up_front_collect.py) skips trace-capturing bodies only when the test function's own source names `begin_trace_capture`; the golden BB-16 case (`test_op_loose[...TILE2]`) captures inside `helpers.run_gen_reshape(extras={"trace": True})`, so it captured + `execute_trace(blocking=True)` under NO_DISPATCH and hung the device (stock `ttnn.reshape` hangs identically). Fix: inside a collected body `ttnn.begin_trace_capture` / `begin_mesh_trace_capture` now raise (swallowed like every collect-pass failure; the body runs for real in pass 2). Full golden 65/65 (inline precompile and the harness's standalone collector), unit dir 709 passed / 1 skipped. No op or kernel change.

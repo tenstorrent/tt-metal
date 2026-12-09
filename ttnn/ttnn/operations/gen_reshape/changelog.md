@@ -831,3 +831,11 @@ No raw LLK was graduated. Both graduated paths use the dataflow_api NoC calls an
   open trace capture, so each was run in its own session.
 - Tests added: `tests/ttnn/unit_tests/operations/gen_reshape/test_gen_reshape_pinned_failures.py` (18 cases; 11 fail
   before the change, all pass after). Probes 041/042 record native's requested-shard placements.
+
+## Refinement 10 — ttnn.reshape: shard alignment, native-route test and trace capture (10b: gate debug)
+- Date: 2026-12-09
+- What was done: The gate's "golden responsible cells 0/59" came from infrastructure, not the op. Every golden cell errored at device open (`Read 0xffffffff over PCIe ID 2: the board should be reset`); golden_phase0 of this run failed the same way. Root cause: the precompile collect pass in `tests/plugins/up_front_collect.py` skips a body that does a trace capture only if the *test function's* source names `begin_trace_capture`. The golden BB-16 loose case does its capture inside `helpers.run_gen_reshape(extras={"trace": True})`, so the scan missed it. The capture and a blocking `execute_trace` then ran under NO_DISPATCH and hit a dispatch timeout. The board was left wedged, and the next `CreateDevice` segfaulted. Stock `ttnn.reshape` driven through a helper hangs the same way. Fix (plugin): while a body is collected, `ttnn.begin_trace_capture` and `begin_mesh_trace_capture` raise `CaptureUnderCollect`. The collect pass swallows that exception like any other body failure, and the real pass runs the body normally (counted in `skipped-capture`). No change to the op or its kernels.
+- Accuracy achieved: unchanged (exact copy: golden bit-exact gates).
+- Golden test progress: 65/65 passing (full suite, inline precompile; also via the harness's standalone collector command, then the graded pass).
+- Issues encountered: the board was wedged by the plugin hang, not by gen_reshape.
+- Tests added: tests/ttnn/unit_tests/operations/gen_reshape/test_gen_reshape_trace_via_helper.py. It drives an eager call and a traced replay through a helper. Under a precompile run it pins the plugin guard, and in the real pass it checks that the replay is bit-exact. Unit dir: 709 passed, 1 skipped.

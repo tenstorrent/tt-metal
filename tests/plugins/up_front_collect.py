@@ -472,6 +472,41 @@ def _drives_capture(item) -> bool:
     return any(m in src for m in _CAPTURE_MARKERS)
 
 
+class CaptureUnderCollect(RuntimeError):
+    """A collected body reached a trace capture the source scan missed (e.g. via a helper)."""
+
+
+_RUNTIME_CAPTURE_ENTRIES = ("begin_trace_capture", "begin_mesh_trace_capture")
+
+
+@contextlib.contextmanager
+def _refuse_runtime_capture(stats):
+    """_drives_capture only sees the test function's own source, so a body whose trace capture
+    lives in a helper (e.g. a golden runner's `extras={"trace": True}`) slips through and would
+    capture + execute_trace(blocking=True) under NO_DISPATCH, which wedges the device (dispatch
+    timeout, then every later test errors on a dead board). While a body is collected, the trace
+    entry points raise instead: the body aborts before any capture, the exception is swallowed by
+    pytest_runtest_makereport like every collect-pass failure, and pass 2 runs it for real (it
+    cold-compiles there, exactly like a source-detected capture body)."""
+    import ttnn
+
+    saved = {}
+    for name in _RUNTIME_CAPTURE_ENTRIES:
+        if hasattr(ttnn, name):
+            saved[name] = getattr(ttnn, name)
+
+            def _refuse(*_a, _name=name, **_k):
+                stats.skipped_capture += 1
+                raise CaptureUnderCollect(f"ttnn.{_name} inside a collected body (runs in the real pass)")
+
+            setattr(ttnn, name, _refuse)
+    try:
+        yield
+    finally:
+        for name, fn in saved.items():
+            setattr(ttnn, name, fn)
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_call(item):
     """Run each body under one NO_DISPATCH collect window (call phase only)."""
@@ -490,7 +525,7 @@ def pytest_runtest_call(item):
     item.stash[_COLLECTED_BODY_KEY] = ttnn.graph.up_front_num_collected()
     ttnn.graph.up_front_begin_collect(clear=False, real_alloc=_REAL_ALLOC)  # accumulate; wraps ONLY the body
     try:
-        with _collect_window(_STATS):
+        with _collect_window(_STATS), _refuse_runtime_capture(_STATS):
             # Ops stash into the collector as the body runs. A body exception (expected under
             # NO_DISPATCH: a readback/assert on an addr-0 output after the program was stashed)
             # is NOT caught here -- it propagates like any test failure so every makereport-time
