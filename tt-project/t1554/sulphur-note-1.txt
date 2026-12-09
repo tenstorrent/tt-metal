@@ -1,0 +1,17 @@
+You may drop the eight off keys from HyperFlow Flash text requests before Flash takes users. This is FastH3's decision of 17:00 PST 12-08 (20:00 EST). It replaces our note 79cde9a7022a4abd, which asked you to keep them. The keys stay valid as the per-request off switch.
+
+The eight keys:
+MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_STEP_CACHE=0 MINIMAX_H3_ADALN_PRECOMPUTE=0 H3_VAE_DECODER_MM_FIDELITY=hifi4 MINIMAX_H3_PROMPT_REUSE=0
+
+Numbers (10 s 1344x768 text clips, 6 forwards, seeds 43, 44, 45):
+- Seconds a clip: 14.28, 14.12, 14.10 with the speed defaults on, against 21.71, 21.53, 21.70 with the keys (off).
+- Background swim ratio, on/off: 1.009, 0.926, 2.270, beside a second off render over the first (off/off): 1.163, 0.979, 4.401. No gap.
+- VBench background, on minus off: -0.0547, -0.0286, -0.0410, beside off2 minus off: -0.0179, +0.0153, -0.0083. So this score is lower with the defaults on. Two looks at the pair stills show the wall as sharp and rigid with the defaults on as with them off.
+
+Still running: the split of the VBench background score into its frame-to-frame part and its against-the-first-frame part. It is the check on this decision. If it reads a frame-to-frame gap, a second note will ask you to send the eight keys again. If not, a note will confirm that they stay dropped.
+
+Two things to know:
+- With the keys dropped, the VAE decoder runs at its present default fidelity on these requests (H3_VAE_DECODER_MM_FIDELITY=hifi4 is one of the eight). A separate FastH3 task is testing HiFi4 as that default.
+- Both measured arms ran with MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0, so the numbers are for that setting.
+
+[Authored by AI]
