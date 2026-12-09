@@ -1,17 +1,18 @@
 diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.cpp
-index 728b735dda5..64f81af3266 100644
+index 728b735dda5..7600fc59bba 100644
 --- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.cpp
 +++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.cpp
-@@ -51,7 +51,7 @@ constexpr uint32_t kMaxGateUpTilesPerCore = 8;
+@@ -51,7 +51,8 @@ constexpr uint32_t kMaxGateUpTilesPerCore = 8;
  constexpr uint32_t kMaxGateUpCores = 64;
  // The gate/up weight ring holds two experts' gate/up weights (with pinning: the pinned expert's and one cycling), or
  // one where two do not fit (I 6144 at H 6144: the next expert's blocks then land as the last pass frees the current's)
 -constexpr std::array<uint32_t, 2> kGateUpRingExperts = {2, 1};
-+const std::array<float, 3> kGateUpRingExperts = {2.0f, getenv("FLAT_GU_RING15") ? (float)atof(getenv("FLAT_GU_RING15")) : 1.0f, 1.0f};
++const std::array<float, 3> kGateUpRingExperts = {
++    2.0f, getenv("FLAT_GU_RING15") ? (float)atof(getenv("FLAT_GU_RING15")) : 1.0f, 1.0f};
  // The DST budget of a gate/up sub-block with row passes: 8 tiles - the sub-block's rows go in passes of
  // kDstFp32HalfSyncTiles - for blocks of at most 2 gate / up pairs (4 tiles a row); 16-column units of 3 / 4 pairs'
  // width run a sub-block of one row tile in a full-sync fp32 DST, 8 tiles too. Set with the op.
-@@ -438,7 +438,7 @@ FlatRoutedExpertPlan make_plan(
+@@ -438,7 +439,7 @@ FlatRoutedExpertPlan make_plan(
          const bool pairs_ok =
              per % 2 == 0 && p.intermediate_tiles % np == 0 && (p.intermediate_tiles / np) % slots == 0;
          // whole pairs where DST holds a row of them, else 16-column units (a width of 3 / 4 pairs: a full-sync DST)
@@ -20,26 +21,36 @@ index 728b735dda5..64f81af3266 100644
              for (bool pairs : {true, false}) {
                  if (pairs && !pairs_ok) {
                      continue;
-@@ -525,6 +525,9 @@ FlatRoutedExpertPlan make_plan(
+@@ -525,10 +526,14 @@ FlatRoutedExpertPlan make_plan(
      // GLM-5.3 532.0 / 569.1 / 596.3, GLM-5.3-Flash 407.4 / 435.6 / -)
      const uint32_t block_bytes = kKBlk * p.gate_up_weight_tiles_per_row * p.weight_tile_bytes;
      p.gate_up_block_pieces = 1;
+-    for (uint32_t k : kGateUpReadPieceSplits) {
+-        if (block_bytes / k >= kMinGateUpReadPieceBytes && (kKBlk * p.gate_up_weight_tiles_per_row) % k == 0) {
+-            p.gate_up_block_pieces = k;
+-            break;
 +    if (const char* gp = getenv("FLAT_GU_PIECES")) {
 +        p.gate_up_block_pieces = atoi(gp);
-+    } else
-     for (uint32_t k : kGateUpReadPieceSplits) {
-         if (block_bytes / k >= kMinGateUpReadPieceBytes && (kKBlk * p.gate_up_weight_tiles_per_row) % k == 0) {
-             p.gate_up_block_pieces = k;
-@@ -542,7 +545,7 @@ FlatRoutedExpertPlan make_plan(
++    } else {
++        for (uint32_t k : kGateUpReadPieceSplits) {
++            if (block_bytes / k >= kMinGateUpReadPieceBytes && (kKBlk * p.gate_up_weight_tiles_per_row) % k == 0) {
++                p.gate_up_block_pieces = k;
++                break;
++            }
+         }
+     }
+     // wide gate/up blocks (gwt > 4) with row passes: gate/up in a full-sync DST
+@@ -542,7 +547,8 @@ FlatRoutedExpertPlan make_plan(
      p.helper_relays_per_primary = 1;
      p.relay_landing_slots = kRelayLandingSlots;
      // the down weight ring: two whole experts with pinning (the pinned schedule's regions), else 1.5
 -    p.down_weight_ring_experts = cfg.pin ? kDownRingExpertsPinned : kDownRingExperts;
-+    p.down_weight_ring_experts = getenv("FLAT_DOWN_RING") ? (float)atof(getenv("FLAT_DOWN_RING")) : (cfg.pin ? kDownRingExpertsPinned : kDownRingExperts);
++    p.down_weight_ring_experts = getenv("FLAT_DOWN_RING") ? (float)atof(getenv("FLAT_DOWN_RING"))
++                                                          : (cfg.pin ? kDownRingExpertsPinned : kDownRingExperts);
  
      // ---- layout ----
      p.bank_anchor_cores = opt;
-@@ -696,7 +699,7 @@ FlatRoutedExpertPlan make_plan(
+@@ -696,7 +702,7 @@ FlatRoutedExpertPlan make_plan(
          p.column_groups,
          p.gate_up_weight_slots);
      // gate/up weight ring: 2 expert slices (with pinning: the pinned expert's and one cycling), or 1 (the split's)
@@ -49,7 +60,7 @@ index 728b735dda5..64f81af3266 100644
      p.down_chains = D_CHAINS;
      p.down_output_columns = p.hidden_tiles;
 diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.hpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.hpp
-index 25a857a7c12..d9e2197c21a 100644
+index 25a857a7c12..08246422b32 100644
 --- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.hpp
 +++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.hpp
 @@ -79,7 +79,7 @@ struct FlatRoutedExpertPlan {
@@ -57,12 +68,12 @@ index 25a857a7c12..d9e2197c21a 100644
      uint32_t column_groups_per_weight_slot = 1;  // gate/up column groups a weight slot holds
      uint32_t gate_up_cores_per_weight_slot = 1;  // gate/up cores reading a weight slot (as many as its column groups)
 -    uint32_t gate_up_ring_experts = 2;           // expert slices the gate/up weight ring holds (2, or 1 where 2 do not fit)
-+    float gate_up_ring_experts = 2;           // expert slices the gate/up weight ring holds (2, or 1 where 2 do not fit)
++    float gate_up_ring_experts = 2;  // expert slices the gate/up weight ring holds (2, or 1 where 2 do not fit)
      uint32_t gate_up_weight_ring_blocks = 1;     // the gate/up weight ring: gate_up_ring_experts slices (K-blocks)
      // half-width gate / up tiles (16-column units): a unit's weight tile holds [gate | up] of 16 columns (the
      // activation runs face-wise, glu_faces.hpp)
 diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
-index 3ea13776b0f..e6c2093680d 100644
+index 3ea13776b0f..3521223dcbe 100644
 --- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
 +++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
 @@ -37,7 +37,11 @@ using tt::tt_metal::CoreCoord;
@@ -78,19 +89,20 @@ index 3ea13776b0f..e6c2093680d 100644
  // semaphore ids (16 created in order on every role core)
  constexpr uint32_t DATA = 4, HARR = 5, GO = 6, DONE = 7, GATH = 8, XARR = 9, SFREE = 10, HSFREE = 12, GATH1 = 14,
                     GATH2 = 15;
-@@ -209,9 +213,9 @@ FlatProgramHandles add_flat_routed_expert_program(
+@@ -209,9 +213,10 @@ FlatProgramHandles add_flat_routed_expert_program(
      // 1218.3 -> 1157 us (-5.1%), DSV4.1-Flash 8x4 5120 hot -12.1%, K3 8x4 5120 hot -2.8%, no case +0.3% or more;
      // short experts (GLM-5.3 8x4 5120 uniform) stay at 3. The forwarder's transaction ids are 1 .. X_FWD_DEPTH; the
      // weight reads' on the same RISC start at 8.
 -    constexpr uint32_t X_FWD_DEPTH = 6, X_FWD_SHALLOW = 3, X_FWD_DEEP_ROW_TILES = 6;
-+    const uint32_t X_FWD_DEPTH = envu("FLAT_XF_DEPTH", 6), X_FWD_SHALLOW = envu("FLAT_XF_SHALLOW", 3), X_FWD_DEEP_ROW_TILES = envu("FLAT_XF_DEEP", 6);
++    const uint32_t X_FWD_DEPTH = envu("FLAT_XF_DEPTH", 6), X_FWD_SHALLOW = envu("FLAT_XF_SHALLOW", 3),
++                   X_FWD_DEEP_ROW_TILES = envu("FLAT_XF_DEEP", 6);
      // (8: kGateUpReadFirstTrid, kernels/gate_up_weight_read.hpp - a kernel header; the forwarder asserts it too)
 -    static_assert(X_FWD_DEPTH < 8, "the x forwarder's transaction ids 1 .. X_FWD_DEPTH stay below the weight reads'");
 +    TT_FATAL(X_FWD_DEPTH < 8, "the x forwarder's transaction ids 1 .. X_FWD_DEPTH stay below the weight reads'");
      log_info(
          tt::LogOp,
          "flat_routed_expert: x read once (helpers), unicast snakes: {} pieces a block, {} in flight for schedule "
-@@ -317,11 +321,12 @@ FlatProgramHandles add_flat_routed_expert_program(
+@@ -317,11 +322,12 @@ FlatProgramHandles add_flat_routed_expert_program(
      // share it evenly (at 2, some cores of a bank got far more of it than others: GLM-5.3 4x4, 80 / 160 / 240 tokens
      // an expert -3 to -5%) - else 2 (fewer experts a chip and the half-width units need the second read in flight: 1
      // slowed them up to +7%).
@@ -105,7 +117,7 @@ index 3ea13776b0f..e6c2093680d 100644
      options["gate_up_mailbox_sem"] = 0;
      options["gate_up_grant_sem"] = GRANT;
      options["gate_up_data_sem"] = DATA;
-@@ -331,7 +336,7 @@ FlatProgramHandles add_flat_routed_expert_program(
+@@ -331,7 +337,7 @@ FlatProgramHandles add_flat_routed_expert_program(
      // (through the h buffers). Only for loads of 24+ blocks: shorter ones need the full prefetch. 0: no cap. (The
      // reader lifts it early when its x ring holds fewer than K blocks: gate_up_core_reader.cpp.) On a P150, against no
      // cap: GLM-5.3 4x4 10240 -1.4%, 8x4 10240 -1.6%, K2.7 -1.2%; GLM-5.3-Flash's 16-block loads +1.8% at 8.
@@ -114,7 +126,7 @@ index 3ea13776b0f..e6c2093680d 100644
      options["gate_up_w_start"] = p.gate_up_k_blocks >= kStartCapMinBlocks ? kStartCapSlots : 0u;
      // the h exchange: the gate/up cores' slices into the down chain heads' buffers (one gather semaphore a buffer), go
      options["gate_up_core_count"] = ngu;
-@@ -362,7 +367,7 @@ FlatProgramHandles add_flat_routed_expert_program(
+@@ -362,7 +368,7 @@ FlatProgramHandles add_flat_routed_expert_program(
      options["combine_report_arg"] = 0;
      options["combine_handoff_arg"] = 0;
      // h pieces per sub-block down the chains
@@ -123,7 +135,7 @@ index 3ea13776b0f..e6c2093680d 100644
  
      // ---- kernels + runtime args ----
      // combine overlap (cfg.cmb_rt): a writer's own args end with its writer index (option combine_writer_index_arg),
-@@ -458,7 +463,7 @@ FlatProgramHandles add_flat_routed_expert_program(
+@@ -458,7 +464,7 @@ FlatProgramHandles add_flat_routed_expert_program(
      // start up to the CBs every arena core shares (meta 6 / counts 7 at meta_off, past the largest role; the plan's
      // margin kDownOutMarginBytes is kept), at most 2 MT (a virtual expert ahead: kYRowsAheadSubBlocks) and 8 (the
      // writers' transaction ids 8..15: kYRowsMax)
@@ -132,29 +144,35 @@ index 3ea13776b0f..e6c2093680d 100644
      auto yrm_rows = [&](uint32_t pw) {
          const uint32_t room = p.schedule_page_offset - p.down_output_offset - kDownOutMarginBytes;
          return std::min({room / (pw * kBf16TileBytes), kYRowsAheadSubBlocks * MT, kYRowsMax});
-@@ -606,7 +611,7 @@ FlatProgramHandles add_flat_routed_expert_program(
+@@ -606,7 +612,8 @@ FlatProgramHandles add_flat_routed_expert_program(
          TT_FATAL(
              !p.half_width_gate_up || cfg.activation <= 3,
              "flat_routed_expert: half-width gate / up tiles take SiLU / SwiGLU-OAI / SiTU / clamped SiLU GLU only");
 -        const auto kc = cp("gate_up_compute.cpp", p.gate_up_cores, options, true, p.gate_up_full_sync);
-+        const auto kc = cp("gate_up_compute.cpp", p.gate_up_cores, options, true, p.gate_up_full_sync && !envu("FLAT_GU_COLS", 0));
++        const auto kc =
++            cp("gate_up_compute.cpp", p.gate_up_cores, options, true, p.gate_up_full_sync && !envu("FLAT_GU_COLS", 0));
          // (the activation: its kind and its constants - the defaults the code stands for, routed_activation_code - as
          // named compile-time args, common/kernels/expert_activation.hpp)
          auto& activation_args = program.kernels[kc].named_compile_time_args;
-@@ -672,20 +677,32 @@ FlatProgramHandles add_flat_routed_expert_program(
+@@ -672,33 +679,46 @@ FlatProgramHandles add_flat_routed_expert_program(
          const uint32_t w_widx = 3 + static_cast<uint32_t>(dyn.v.size()) + 2;
          // the column width's: the row-major out CB's row tiles, the down weight ring's blocks, the columns, the K tiles
          // and the tiles of a weight block
 -        const Options down_options = with(
 +        Options down_options = with(
              options,
-             {{"y_row_major_rows", yrm ? yrm_rows(pw) : 0u},
-              {"down_weight_ring_blocks", ring},
-              {"down_columns", pw},
-              {"down_k_block_tiles", kd},
+-            {{"y_row_major_rows", yrm ? yrm_rows(pw) : 0u},
+-             {"down_weight_ring_blocks", ring},
+-             {"down_columns", pw},
+-             {"down_k_block_tiles", kd},
 -             {"down_block_tiles", slot}});
-+             {"down_block_tiles", slot},
-+             });
++            {
++                {"y_row_major_rows", yrm ? yrm_rows(pw) : 0u},
++                {"down_weight_ring_blocks", ring},
++                {"down_columns", pw},
++                {"down_k_block_tiles", kd},
++                {"down_block_tiles", slot},
++            });
 +        down_options["abl_down"] = envu("FLAT_ABL_DOWN", 0);
 +        // down weight stream over both NoCs: the BRISC (NoC 1) reads the last DW_SPLIT quarters of each weight block
 +        // (down_core_writer.cpp), the NCRISC (NoC 0) the rest; sems 13 (blocks reserved) / 1 (BRISC parts landed)
@@ -177,52 +195,77 @@ index 3ea13776b0f..e6c2093680d 100644
                     {{"h_all_cb", 2},
                      {"h_all_tiles", p.down_h_buffer_tiles},
                      {"h_pieces", H_PIECES},
-@@ -697,8 +714,8 @@ FlatProgramHandles add_flat_routed_expert_program(
-             DataMovementProcessor::RISCV_1,
-             NOC::NOC_0,
-             with_added(
+                     {"out_cb", 16},
+                     {"out_tiles", out}}));
+-        const auto kw = dm(
+-            "down_weight_reader.cpp",
+-            cores,
+-            DataMovementProcessor::RISCV_1,
+-            NOC::NOC_0,
+-            with_added(
 -                writer_options(down_options, w_widx),
 -                {{"down_weight_cb", 1}, {"weight_tile_bytes", w_tile}, {"down_weight_reads_per_barrier", DW_BATCH}}));
-+                plus_dw(writer_options(down_options, w_widx)),
-+                {{"down_weight_cb", 1}, {"down_weight_reads_per_barrier", DW_BATCH}}));
++        const auto kw =
++            dm("down_weight_reader.cpp",
++               cores,
++               DataMovementProcessor::RISCV_1,
++               NOC::NOC_0,
++               with_added(
++                   plus_dw(writer_options(down_options, w_widx)),
++                   {{"down_weight_cb", 1}, {"down_weight_reads_per_barrier", DW_BATCH}}));
          program.kernels[kr].common_runtime_args = gu_xy;  // (the gate/up cores' xy: the same on every down core)
          const auto kc = cp("down_compute.cpp", cores, down_options, cfg.down_fp32, cfg.down_fp32);
          for (uint32_t d : ds) {
-@@ -719,6 +736,9 @@ FlatProgramHandles add_flat_routed_expert_program(
+@@ -719,6 +739,11 @@ FlatProgramHandles add_flat_routed_expert_program(
                  .a(FlatAddr::Done)
                  .lit(d)
                  .cat(dyn);
 +            if (dw_split) {  // (the writer's part of the down weight reads: as the reader's args 0..2)
-+                a.a(FlatAddr::Down).lit(p.down_bank_pattern[d]).lit(p.down_weight_region_base[d] * p.down_weight_region_bytes);
++                a.a(FlatAddr::Down)
++                    .lit(p.down_bank_pattern[d])
++                    .lit(p.down_weight_region_base[d] * p.down_weight_region_bytes);
 +            }
              add_rt(kr, dc, a);
              Args w;
              w.a(FlatAddr::Down)
 diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_compute.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_compute.cpp
-index 559279b1db2..1972c4b18bf 100644
+index 559279b1db2..7eba0735319 100644
 --- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_compute.cpp
 +++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_compute.cpp
-@@ -140,6 +140,7 @@ void compute_schedule() {
+@@ -140,16 +140,18 @@ void compute_schedule() {
                                                              load * blocks_per_expert + block, region_first_slot + block)
                                                        : weight_block(entry * blocks_per_expert + block);
                      }
+-                    matmul_block(
+-                        h_cb,
+-                        weight_cb,
+-                        row + k * row_tiles,
+-                        block_offset + (k % k_tiles_per_block) * columns + first_column,
+-                        0,
+-                        false,
+-                        width,
+-                        1,
+-                        in0_block_k_tiles);
 +                    if constexpr (!get_named_compile_time_arg_val("abl_down")) {
-                     matmul_block(
-                         h_cb,
-                         weight_cb,
-@@ -150,6 +151,7 @@ void compute_schedule() {
-                         width,
-                         1,
-                         in0_block_k_tiles);
++                        matmul_block(
++                            h_cb,
++                            weight_cb,
++                            row + k * row_tiles,
++                            block_offset + (k % k_tiles_per_block) * columns + first_column,
++                            0,
++                            false,
++                            width,
++                            1,
++                            in0_block_k_tiles);
 +                    }
                      // the weights' last row (final column pass): each block goes as soon as it is used, so the next
                      // expert's blocks stream into the ring while this row still runs
                      if (frees_weights && last_pass && row == rows - 1 &&
 diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_core_writer.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_core_writer.cpp
-index 7d3ae78c571..99d477ee09c 100644
+index 7d3ae78c571..04802a7db37 100644
 --- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_core_writer.cpp
 +++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_core_writer.cpp
-@@ -111,12 +111,65 @@ void kernel_main() {
+@@ -111,12 +111,64 @@ void kernel_main() {
          }
      };
  
@@ -266,8 +309,7 @@ index 7d3ae78c571..99d477ee09c 100644
 +                const uint32_t k = (dw_per_load ? schedule.load_expert[e] : schedule.expert[e]) * dw_bpe + jb;
 +                const uint32_t j = k % dw_banks;
 +                const uint64_t src = get_noc_addr_from_bank_id<true>(
-+                    dw_pos_bank[j],
-+                    dw_run + ((k / dw_banks) * dw_pos_count[j] + dw_pos_rank[j]) * dw_blk + dw_off);
++                    dw_pos_bank[j], dw_run + ((k / dw_banks) * dw_pos_count[j] + dw_pos_rank[j]) * dw_blk + dw_off);
 +                const uint32_t slot = dw_per_load ? schedule.load_region[e] * dw_bpe + jb : dw_iss % dw_ring;
 +                noc_async_read(src, dw_ring_base + slot * dw_blk + dw_off, dw_part);
 +                ++dw_iss;
@@ -290,14 +332,15 @@ index 7d3ae78c571..99d477ee09c 100644
              while (h_done < num_v && *gath[h_done % hbuf] >= n_slices * (h_done / hbuf + 1)) {
                  ++h_done;
 diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_weight_reader.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_weight_reader.cpp
-index 80bf6b8a1f9..083dca158e1 100644
+index 80bf6b8a1f9..3b83eb74eb1 100644
 --- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_weight_reader.cpp
 +++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_weight_reader.cpp
-@@ -49,6 +49,13 @@ void kernel_main() {
+@@ -49,6 +49,14 @@ void kernel_main() {
      constexpr uint32_t ring_blocks = flat_options::down_weight_ring_blocks;
      constexpr bool reads_per_load = flat_options::down_weights_per_load;
      constexpr bool writes_y = flat_options::y_row_major;
-+    // down_weight_split q: the BRISC (down_core_writer.cpp, NoC 1) reads the last q quarters of each block; here the rest
++    // down_weight_split q: the BRISC (down_core_writer.cpp, NoC 1) reads the last q quarters of each block; here the
++    // rest
 +    constexpr uint32_t split_q = get_named_compile_time_arg_val("down_weight_split");
 +    constexpr uint32_t nc_bytes = block_bytes / 4 * (4 - split_q);
 +    volatile tt_l1_ptr uint32_t* dw_resv =
@@ -307,7 +350,7 @@ index 80bf6b8a1f9..083dca158e1 100644
  
      // The layout (defined at FlatRoutedExpertPlan::down_bank_pattern): block k is in bank pos_bank[j], j = k % banks
      // (arg 1: entry j's bank in bits 4 j ..), (k / banks) x pos_count[j] + pos_rank[j] blocks past the core's region
-@@ -134,13 +141,25 @@ void kernel_main() {
+@@ -134,13 +142,25 @@ void kernel_main() {
              cb_reserve_back(in1_cb, (i + 1) * block_tiles);
              landing[i] = destination(block + i, i);
          }
@@ -334,7 +377,7 @@ index 80bf6b8a1f9..083dca158e1 100644
          cb_push_back(in1_cb, count * block_tiles);
          block += count;
      }
-@@ -154,6 +173,10 @@ void kernel_main() {
+@@ -154,6 +174,10 @@ void kernel_main() {
          combine_progress.report();    // the experts this core writes nothing of
          noc_async_write_set_trid(0);  // (the next program's plain writes carry ID 0)
      }
@@ -346,7 +389,7 @@ index 80bf6b8a1f9..083dca158e1 100644
      noc_async_full_barrier();
  }
 diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp
-index f6dfe646efb..1577e25789d 100644
+index f6dfe646efb..4d8d2666f8a 100644
 --- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp
 +++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp
 @@ -63,6 +63,7 @@ constexpr uint32_t weight_block_tiles = flat_options::gate_up_block_tiles;
@@ -357,34 +400,37 @@ index f6dfe646efb..1577e25789d 100644
  constexpr bool half_width = flat_options::half_width_gate_up;
  constexpr bool units = flat_options::gate_up_units != 0;
  // a row of a weight block (and of DST): this core's gate/up tiles
-@@ -72,7 +73,9 @@ constexpr uint32_t h_row_tiles = units ? flat_options::gate_up_units_h_tiles : t
+@@ -72,7 +73,11 @@ constexpr uint32_t h_row_tiles = units ? flat_options::gate_up_units_h_tiles : t
  // row tiles in DST at once: the whole sub-block, or with row passes row_tiles_per_pass
  constexpr bool row_passes = flat_options::row_tiles_per_pass != 0;
  constexpr uint32_t pass_row_tiles = row_passes ? flat_options::row_tiles_per_pass : row_tiles;
 -static_assert(pass_row_tiles * row_width <= compute_kernel_lib::DEST_AUTO_LIMIT, "a pass's gate/up tiles fit DST");
-+constexpr uint32_t gu_cols = get_named_compile_time_arg_val("gu_cols");  // PROBE: column passes of this many tiles (half sync)
++constexpr uint32_t gu_cols =
++    get_named_compile_time_arg_val("gu_cols");  // PROBE: column passes of this many tiles (half sync)
 +static_assert(
-+    pass_row_tiles * (gu_cols ? gu_cols : row_width) <= compute_kernel_lib::DEST_AUTO_LIMIT, "a pass's gate/up tiles fit DST");
++    pass_row_tiles * (gu_cols ? gu_cols : row_width) <= compute_kernel_lib::DEST_AUTO_LIMIT,
++    "a pass's gate/up tiles fit DST");
  
  // 16-column units: 1 when this core's first unit is the right half of an h tile (runtime arg 0)
  uint32_t first_unit_offset = 0;
-@@ -174,7 +177,8 @@ FORCE_INLINE void compute_sub_block(uint32_t first_block, uint32_t first_slot, b
+@@ -174,7 +179,9 @@ FORCE_INLINE void compute_sub_block(uint32_t first_block, uint32_t first_slot, b
      tile_regs_acquire();
      for (uint32_t block = 0; block < blocks_per_load; ++block) {
          cb_wait_front(x_cb, row_tiles * x_block_k_tiles);
 -        matmul_x_block<row_tiles>(0, weight_block(first_block + block, first_slot + block), rows);
-+        const uint32_t pw = weight_block(first_block + block, ring_mod ? (first_slot + block) % ring_blocks : first_slot + block);
++        const uint32_t pw =
++            weight_block(first_block + block, ring_mod ? (first_slot + block) % ring_blocks : first_slot + block);
 +        matmul_x_block<row_tiles>(0, pw, rows);
          cb_pop_front(x_cb, row_tiles * x_block_k_tiles);
          if (frees_weights) {  // free the block for the next load as soon as possible
              free_weight_block();
-@@ -195,6 +199,58 @@ FORCE_INLINE void compute_sub_block(uint32_t first_block, uint32_t first_slot, b
+@@ -195,6 +202,75 @@ FORCE_INLINE void compute_sub_block(uint32_t first_block, uint32_t first_slot, b
      cb_push_back(h_cb, row_tiles * h_row_tiles);
  }
  
-+// PROBE: one row tile in column passes of gu_cols tiles (half-sync DST: a 6-wide pass needs full sync, whose matmul costs
-+// ~30% more). Each pass runs all K blocks over its columns (the weight block's row stride stays row_width), the x blocks
-+// stay until the last pass; units pair into h tiles, so a pass holds whole pairs (first_unit_offset 0).
++// PROBE: one row tile in column passes of gu_cols tiles (half-sync DST: a 6-wide pass needs full sync, whose matmul
++// costs ~30% more). Each pass runs all K blocks over its columns (the weight block's row stride stays row_width), the x
++// blocks stay until the last pass; units pair into h tiles, so a pass holds whole pairs (first_unit_offset 0).
 +FORCE_INLINE void compute_sub_block_colsplit(uint32_t first_block, uint32_t first_slot, bool frees_weights) {
 +    static_assert(row_tiles == 1 && half_width, "column passes: one row tile, half-width units");
 +    bool reserved = false;
@@ -394,13 +440,23 @@ index f6dfe646efb..1577e25789d 100644
 +        matmul_block_init(x_cb, weight_cb, false, w, 1, x_block_k_tiles);
 +        tile_regs_acquire();
 +        for (uint32_t block = 0; block < blocks_per_load; ++block) {
-+            // (earlier passes leave the x blocks in the ring: block b is the (b + 1)th at the front; the last pass pops them)
++            // (earlier passes leave the x blocks in the ring: block b is the (b + 1)th at the front; the last pass pops
++            // them)
 +            cb_wait_front(x_cb, last ? x_block_k_tiles : (block + 1) * x_block_k_tiles);
-+            const uint32_t pw = weight_block(
-+                first_block + block, ring_mod ? (first_slot + block) % ring_blocks : first_slot + block);
++            const uint32_t pw =
++                weight_block(first_block + block, ring_mod ? (first_slot + block) % ring_blocks : first_slot + block);
 +            matmul_block_k(
-+                    x_cb, weight_cb, last ? 0 : block * x_block_k_tiles, pw + u0, 0, false, w, 1, x_block_k_tiles,
-+                    x_block_k_tiles, row_width);
++                x_cb,
++                weight_cb,
++                last ? 0 : block * x_block_k_tiles,
++                pw + u0,
++                0,
++                false,
++                w,
++                1,
++                x_block_k_tiles,
++                x_block_k_tiles,
++                row_width);
 +            if (last) {
 +                cb_pop_front(x_cb, x_block_k_tiles);
 +                if (frees_weights) {
@@ -419,8 +475,15 @@ index f6dfe646efb..1577e25789d 100644
 +            const uint32_t unit = u0 + t + first_unit_offset;
 +            const uint32_t h_dest = 2 * (unit / 2) - first_unit_offset - u0;
 +            PACK((SFPU_BINARY_CALL(
-+                DST_SYNC_MODE, DST_ACCUM_MODE, calculate_glu_faces, (DST_ACCUM_MODE, activation, 8), t, t, h_dest,
-+                VectorMode::C, unit & 1u)));
++                DST_SYNC_MODE,
++                DST_ACCUM_MODE,
++                calculate_glu_faces,
++                (DST_ACCUM_MODE, activation, 8),
++                t,
++                t,
++                h_dest,
++                VectorMode::C,
++                unit & 1u)));
 +        }
 +        PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 +        pack_reconfig_data_format(out_cb, h_cb);
@@ -437,23 +500,22 @@ index f6dfe646efb..1577e25789d 100644
  // One sub-block in row passes, for when DST cannot hold all of a sub-block's gate/up tiles: each pass computes
  // pass_row_tiles row tiles over all K blocks, as compute_sub_block does. The passes read the same weight blocks, which
  // stay in their ring until the last pass frees them; each pass has its own x blocks (flat_options::x_row_tiles =
-@@ -223,8 +279,13 @@ FORCE_INLINE void compute_sub_block_in_row_passes(
+@@ -223,8 +299,12 @@ FORCE_INLINE void compute_sub_block_in_row_passes(
              // (block by block: grouped waits / frees cost the x chain its slack)
              cb_wait_front(x_cb, x_block_tiles);
              wait_weight_block(first_block + block);
 -            const uint32_t w_offset =
 -                static_cast<uint32_t>(freeing ? w_base : w_base + static_cast<int32_t>(block * weight_block_tiles));
 +            const uint32_t w_offset = static_cast<uint32_t>(
-+                freeing ? w_base
-+                : ring_mod
-+                    ? (static_cast<int32_t>((first_slot + block) % ring_blocks) -
-+                       static_cast<int32_t>(weight_blocks_freed % ring_blocks)) *
-+                          static_cast<int32_t>(weight_block_tiles)
-+                    : w_base + static_cast<int32_t>(block * weight_block_tiles));
++                freeing    ? w_base
++                : ring_mod ? (static_cast<int32_t>((first_slot + block) % ring_blocks) -
++                              static_cast<int32_t>(weight_blocks_freed % ring_blocks)) *
++                                 static_cast<int32_t>(weight_block_tiles)
++                           : w_base + static_cast<int32_t>(block * weight_block_tiles));
              matmul_x_block<pass_row_tiles>(0, w_offset, pass_rows);
              cb_pop_front(x_cb, x_block_tiles);
              if (freeing) {
-@@ -267,7 +328,8 @@ void kernel_main() {
+@@ -267,7 +347,8 @@ void kernel_main() {
          const uint32_t load_word = read_tile_value(schedule_cb, 0, schedule_page::kLoadWord + entry);
          const uint32_t last_row_tiles = read_tile_value(schedule_cb, 0, schedule_page::kLastRowTiles + entry);
          const uint32_t first_block = schedule_page::load_word_load(load_word) * blocks_per_load;
@@ -463,7 +525,7 @@ index f6dfe646efb..1577e25789d 100644
          const bool last_use = schedule_page::load_word_last_use(load_word);
          for (uint32_t sub_block = 0; sub_block < sub_blocks; ++sub_block) {
              const bool last_sub_block = sub_block + 1 == sub_blocks;
-@@ -275,7 +337,9 @@ void kernel_main() {
+@@ -275,7 +356,9 @@ void kernel_main() {
              const uint32_t token_rows = last_sub_block ? last_row_tiles : row_tiles;
              const uint32_t rows = token_rows ? (token_rows < row_tiles ? token_rows : row_tiles) : 1;
              const bool frees_weights = last_use && last_sub_block;
@@ -475,15 +537,16 @@ index f6dfe646efb..1577e25789d 100644
              } else {
                  compute_sub_block(first_block, first_slot, frees_weights, rows);
 diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_weight_read.hpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_weight_read.hpp
-index 90239f9dfd6..32f7cce387a 100644
+index 90239f9dfd6..cf0b7eb9a01 100644
 --- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_weight_read.hpp
 +++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_weight_read.hpp
-@@ -62,7 +62,11 @@ struct GateUpWeightReads {
+@@ -62,7 +62,12 @@ struct GateUpWeightReads {
          while (iss < total && iss - done < depth && *grant >= iss / pieces + 1) {
              const uint32_t v = loads[l];
              const uint32_t src = base + ((v & 0xFF) * per_e + ce) * chunk + pc * pbytes;
 -            const uint32_t dst = land + (((v >> 8) & 0xFF) * per_e + ce) * blk + pc * pbytes;
-+            // (a ring that is not whole experts - FLAT_GU_RING15 - lands loads in stream order, blocks wrapping around it)
++            // (a ring that is not whole experts - FLAT_GU_RING15 - lands loads in stream order, blocks wrapping around
++            // it)
 +            constexpr uint32_t ring_blocks = flat_options::gate_up_weight_ring_blocks;
 +            constexpr bool ring_mod = ring_blocks % flat_options::gate_up_blocks_per_expert != 0;
 +            const uint32_t slot = ring_mod ? (l * per_e + ce) % ring_blocks : ((v >> 8) & 0xFF) * per_e + ce;
@@ -491,42 +554,3 @@ index 90239f9dfd6..32f7cce387a 100644
              noc_async_read_set_trid(kGateUpReadFirstTrid + ri);
              noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, pbytes);
              ++iss;
-diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/probe_acct.hpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/probe_acct.hpp
-new file mode 100644
-index 00000000000..f507fea8b13
---- /dev/null
-+++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/probe_acct.hpp
-@@ -0,0 +1,33 @@
-+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
-+//
-+// SPDX-License-Identifier: Apache-2.0
-+//
-+// PROBE (scratch, bf16-x investigation): wall-clock cycles a TRISC spends in waits, summed over the whole kernel, emitted
-+// as DeviceTimestampedData markers at the end (needs the device profiler). Slots: 0 x / h wait (the activation input),
-+// 1 weight wait, 2 matmul call, 3 output reserve (back-pressure).
-+#pragma once
-+#include <cstdint>
-+#include "api/debug/kernel_profiler.hpp"
-+
-+namespace pacct {
-+inline uint32_t now() { return reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L); }
-+inline uint32_t acc[4] = {0, 0, 0, 0};
-+inline uint32_t start = 0;
-+}  // namespace pacct
-+#define PACCT(i, stmt)                            \
-+    do {                                          \
-+        const uint32_t pacct_t0 = pacct::now();   \
-+        stmt;                                     \
-+        pacct::acc[i] += pacct::now() - pacct_t0; \
-+    } while (0)
-+// emit: prefix "GU" / "DN"; unpack thread slots 0-2 + total, pack thread slot 3 + total
-+#define PACCT_EMIT(P)                                          \
-+    do {                                                       \
-+        const uint32_t pacct_total = pacct::now() - pacct::start; \
-+        UNPACK((DeviceTimestampedData(P "-U-T", pacct_total)));   \
-+        UNPACK((DeviceTimestampedData(P "-U-IN", pacct::acc[0]))); \
-+        UNPACK((DeviceTimestampedData(P "-U-W", pacct::acc[1])));  \
-+        UNPACK((DeviceTimestampedData(P "-U-MM", pacct::acc[2]))); \
-+        PACK((DeviceTimestampedData(P "-P-T", pacct_total)));      \
-+        PACK((DeviceTimestampedData(P "-P-OUT", pacct::acc[3])));  \
-+    } while (0)
