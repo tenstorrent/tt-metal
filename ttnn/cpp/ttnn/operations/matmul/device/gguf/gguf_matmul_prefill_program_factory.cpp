@@ -211,7 +211,8 @@ std::optional<PrefillPlan> prefill_plan(
 uint32_t prefill_rows(const Tensor& input) { return input.padded_shape().volume() / input.padded_shape()[-1]; }
 
 std::optional<PrefillPlan> prefill_plan(const Tensor& input, const Tensor& weight) {
-    if (!prefill_format_supported(weight.dtype()) || prefill_rows(input) % tt::constants::TILE_HEIGHT != 0) {
+    if (input.storage_type() != StorageType::DEVICE || !prefill_format_supported(weight.dtype()) ||
+        prefill_rows(input) % tt::constants::TILE_HEIGHT != 0) {
         return std::nullopt;
     }
     return prefill_plan(

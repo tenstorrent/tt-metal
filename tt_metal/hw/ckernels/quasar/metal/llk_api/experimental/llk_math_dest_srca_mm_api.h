@@ -36,8 +36,6 @@ inline void llk_math_dest_srca_mm_page_wait(
 
 template <std::uint32_t in0_rows>
 inline void llk_math_dest_srca_mm(
-    [[maybe_unused]] const std::uint32_t src_index,
-    [[maybe_unused]] const std::uint32_t dst_index,
-    [[maybe_unused]] const std::uint32_t src_rows) {
+    [[maybe_unused]] const std::uint32_t src_index, [[maybe_unused]] const std::uint32_t dst_index) {
     LLK_ASSERT(false, "dest_srca_mm is Blackhole-only; not supported on Quasar");
 }

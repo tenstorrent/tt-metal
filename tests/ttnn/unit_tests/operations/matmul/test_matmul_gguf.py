@@ -350,6 +350,12 @@ def test_refusals(device, expect_error):
     w_l1 = ttnn.experimental.from_gguf(blocks, (512, 64), dtype, device=device, memory_config=ttnn.L1_MEMORY_CONFIG)
     with expect_error(RuntimeError, "must be DRAM interleaved"):
         ttnn.matmul(x, w_l1)
+    x_host = ttnn.from_torch(torch.randn(64, 512).bfloat16(), layout=ttnn.TILE_LAYOUT)
+    with expect_error(RuntimeError, "needs a and b on device"):
+        ttnn.matmul(x_host, w)
+    w_host = ttnn.experimental.from_gguf(blocks, (512, 64), dtype)
+    with expect_error(RuntimeError, "needs a and b on device"):
+        ttnn.matmul(x, w_host)
 
 
 PERF_SHAPES = [(4096, 4096), (4096, 12288)]

@@ -102,6 +102,9 @@ Tensor gguf_matmul(
     const ttnn::prim::MatmulParams& parameters,
     const std::optional<Tensor>& optional_output_tensor) {
     TT_FATAL(
+        input_tensor_a.storage_type() == StorageType::DEVICE && input_tensor_b.storage_type() == StorageType::DEVICE,
+        "ttnn.matmul: a GGUF weight needs a and b on device");
+    TT_FATAL(
         !parameters.transpose_a && !parameters.transpose_b,
         "ttnn.matmul: a GGUF weight takes no transpose_a / transpose_b");
     TT_FATAL(

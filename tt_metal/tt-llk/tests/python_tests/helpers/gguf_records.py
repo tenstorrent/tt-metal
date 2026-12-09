@@ -382,9 +382,7 @@ def _planes(name, blk):
         else (
             1
             if name == "Q1_0"
-            else 2
-            if name in ("Q3_K", "Q2_K", "TQ2_0", "Q2_0", "PQ2_0")
-            else 4
+            else 2 if name in ("Q3_K", "Q2_K", "TQ2_0", "Q2_0", "PQ2_0") else 4
         )
     )
     hi_bits = (
