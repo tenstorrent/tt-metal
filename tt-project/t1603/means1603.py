@@ -17,6 +17,7 @@ SHAPES = [
     ("s14-768x1344", "14 s 768x1344", "mos-z768x1344-n345-f6-t-s%d"),
     ("s15-768x1344", "15 s 768x1344", "mos-z768x1344-n362-f6-t-s%d"),
     ("s15-1536x672", "15 s 1536x672", "mos-z1536x672-n362-f6-t-s%d"),
+    ("s10-1536x672", "10 s 1536x672", "mos-z1536x672-n243-f6-t-s%d"),  # rung 73728, folder t1603-mp4/w10
 ]
 SEEDS = (42, 43, 44)
 ROWS = [  # key, start of the row's name in look-<tok>.txt
@@ -75,6 +76,8 @@ res = {}
 for cell, name, pat in SHAPES:
     per = {s: read(pat % s) for s in SEEDS}
     have = [s for s in SEEDS if per[s]]
+    if not have:
+        continue  # a shape this folder has no look file of
     r = {"name": name, "seeds": have, "rows": {}, "lines": {}}
     for k, _ in ROWS:
         if k in ("valid", "pulse"):
