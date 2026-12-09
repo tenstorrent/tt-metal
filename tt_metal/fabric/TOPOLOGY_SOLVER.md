@@ -167,7 +167,7 @@ MappingResult<TargetNode, GlobalNode> solve_topology_mapping(
 ### Basic Usage
 
 ```cpp
-#include <tt-metalium/experimental/fabric/topology_solver.hpp>
+#include "tt_metal/fabric/topology_solver.hpp"
 
 using namespace tt::tt_fabric;
 
