@@ -149,6 +149,11 @@ class SpecIndexer(DSV41DecodeIndexer):
                 return ids if _cs_fast() else _canonical_ids(ids)  # (the fast merge returns the ids ascending already)
             slab = self.k_head if self.head_mode else self.k_cache
             sc = score_mask_fused(q, slab, self._w_flat, self._nvalid_u32(st), self.n, self.n_score, valid=st["valid"])
+            from models.demos.blackhole.deepseek_v41_flash.tt import idx_select as _SEL
+
+            if _SEL.enabled():
+                # DSV41_IDX_SELASC (NOT bit-exact: ties at the k-th score lowest index first): top-k ids ascending in one program
+                return _SEL.sel_asc(sc, self.topk, valid=st["valid"])
             ids = ttnn.experimental.topk_large_indices(sc, k=self.topk, valid_length_tensor=st["valid"])
             ids = ids if ids.shape[0] == self.R else ttnn.reshape(ids, [self.R, 1, 1, self.topk])
             return _canonical_ids(

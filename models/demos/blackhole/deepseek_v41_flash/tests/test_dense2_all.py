@@ -91,13 +91,15 @@ def test_d2_j2_prof(mesh_device):
 @pytest.mark.timeout(3600)
 @torch.no_grad()
 def test_d2_j3(mesh_device):
-    """min-byte attention front (test_dense2_minbyte.test_d2_minbyte) then router arms (D2A_ARMS, e.g. layout + bfp8); D2_PARTS"""
+    """min-byte attention front (test_dense2_minbyte.test_d2_minbyte), indexer select (test_dense2_sel.test_d2_sel), then router arms
+    (D2A_ARMS, e.g. layout + bfp8); D2_PARTS"""
     from models.demos.blackhole.deepseek_v41_flash.tests import test_dense2_minbyte as B
     from models.demos.blackhole.deepseek_v41_flash.tests import test_dense2_rarms as A
+    from models.demos.blackhole.deepseek_v41_flash.tests import test_dense2_sel as S
 
-    parts = os.environ.get("D2_PARTS", "minbyte,rarms").split(",")
+    parts = os.environ.get("D2_PARTS", "minbyte,sel,rarms").split(",")
     err = []
-    for name, fn in (("minbyte", B.test_d2_minbyte), ("rarms", A.test_d2_rarms)):
+    for name, fn in (("minbyte", B.test_d2_minbyte), ("sel", S.test_d2_sel), ("rarms", A.test_d2_rarms)):
         if name in parts:
             try:
                 fn(mesh_device)
