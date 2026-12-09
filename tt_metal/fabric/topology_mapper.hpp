@@ -151,6 +151,17 @@ public:
         return physical_system_descriptor_;
     }
 
+    /**
+     * @brief Point the mapper at a rediscovered live descriptor of the same chips.
+     *
+     * For a caller that replaces the live descriptor it passed at construction, as a link retrain does.
+     * The mapping is not recomputed: it was solved on physical_system_descriptor_, and a rediscovery
+     * changes which cables are up, not which chips exist or where they are.
+     */
+    void rebind_live_descriptor(const tt::tt_metal::PhysicalSystemDescriptor& live_descriptor) {
+        live_descriptor_ = &live_descriptor;
+    }
+
     // The mesh this process owns and its host rank within it.
     MeshId get_local_mesh_id() const { return local_mesh_id_; }
     MeshHostRankId get_local_mesh_host_rank() const { return local_host_rank_; }
@@ -487,7 +498,8 @@ private:
     //
     // Aliases `physical_system_descriptor_` unless a caller passes a separate live descriptor, which makes
     // the resolution an identity on the discovered path and leaves it byte-for-byte as it was.
-    const tt::tt_metal::PhysicalSystemDescriptor& live_descriptor_;
+    // Never null.
+    const tt::tt_metal::PhysicalSystemDescriptor* live_descriptor_;
     const MeshId local_mesh_id_;
     const MeshHostRankId local_host_rank_;
     const std::vector<::tt::tt_metal::experimental::tt_fabric::PinningConstraint> pinning_groups_;
