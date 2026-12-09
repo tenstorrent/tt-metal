@@ -72,10 +72,9 @@ struct DecodedRank {
     // In the manifest's order.
     std::vector<DecodedRouter> routers;
     // The rank analyses, each a function of the facts and the rank's capture (decode_rank runs them after the
-    // routers). Each chip's routing table copies, and which copy holds each router's table.
+    // routers, and puts what each says about one router or channel in that router's analyses). Each chip's routing
+    // table copies, and which copy holds each router's table.
     RoutingAnalysis routing;
-    // Every sender channel's uncredited_at_peer.
-    std::vector<SenderChannelUncredited> uncredited_at_peer;
     // The pairing's findings, then each router's, then the rank analyses'.
     std::vector<Finding> findings;
 
