@@ -243,10 +243,7 @@ def only_trainable(live: list[LiveTensor]) -> list[LiveTensor]:
     (a LoRA run's base) changes, so all that ``save`` and ``load`` need with ``trainable_only``. A buffer is kept
     because training updates it without the optimizer. Optimizer state needs no filter: ttml's optimizers keep state
     only for the parameters that required a gradient when they were built."""
-    kept = [lt for lt in live if lt.info.role != "param" or lt.tensor.get_requires_grad()]
-    if not any(lt.info.role == "param" for lt in kept):
-        raise CheckpointError("trainable_only: no parameter of the model requires a gradient")
-    return kept
+    return [lt for lt in live if lt.info.role != "param" or lt.tensor.get_requires_grad()]
 
 
 def _collect_buffers(model, root: str) -> list[LiveTensor]:

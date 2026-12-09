@@ -571,6 +571,7 @@ def load(
         in_part, whole_of_part = chunk_reads(plan)
         report = {
             "keys": sorted({kp.entry.key for kp in plan.keys.values()}),
+            "has_param": any(lt.info.role == "param" for lt in live),
             "members": live_group_members(optimizer) if optimizer is not None else {},
             "in_part": in_part,
             "whole_of_part": whole_of_part,
@@ -585,6 +586,8 @@ def load(
             if not group.is_coordinator:
                 return None
             reports = [json.loads(part.decode("utf-8")) for part in gathered]
+            if trainable_only and not any(report["has_param"] for report in reports):
+                raise CheckpointError("trainable_only: no parameter of the model requires a gradient")
             union_used = {key for report in reports for key in report["keys"]}
             if strict and optimizer is not None:
                 check_member_union(index.scalars, [report["members"] for report in reports])

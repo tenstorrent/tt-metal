@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Canonical arrays of a live tensor-parallel model, and saving only its trained parameters, on the ``[1, 2]`` mesh.
+"""Canonical arrays of a live tensor-parallel / FSDP model, and saving only its trained parameters, on ``[1, 2]``.
 
 The expected canonical arrays are assembled from each device's own slice (``ttnn.get_device_tensors``), so they do
 not go through the layout transforms they check: a fused weight's segments are taken from every shard in turn, and a
@@ -18,6 +18,7 @@ from tp_block import device_slices, make_adamw, train_step
 import ttml
 import ttml.distributed_checkpointing as dcp
 import ttml.distributed_checkpointing._canonical as canonical_module
+from ttml.fsdp import _ShardedState
 from ttml.modules import AbstractModuleBase, ColumnParallelLinear, LinearLayer
 
 pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(1800)]
@@ -37,6 +38,16 @@ class _Fused(AbstractModuleBase):
 
     def forward(self, x):
         return self.head(self.inp(x))
+
+
+class _Stack(AbstractModuleBase):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.a = LinearLayer(dim, dim)
+        self.b = LinearLayer(dim, dim)
+
+    def forward(self, x):
+        return self.b(self.a(x))
 
 
 def _shards(param) -> list[np.ndarray]:
@@ -61,7 +72,7 @@ def test_a_fused_weight_comes_back_in_segment_order(tp_mesh):
     np.testing.assert_array_equal(_as_float(got), expected)
 
 
-def test_padding_rows_are_cut_and_a_replicated_weight_is_one_copy(tp_mesh):
+def test_padding_rows_are_cut_and_a_replicated_weight_is_one_copy(tp_mesh, expect_error):
     model = _Fused()
     params = model.parameters()
     head = next(n for n in params if n.endswith("head/weight"))
@@ -70,6 +81,8 @@ def test_padding_rows_are_cut_and_a_replicated_weight_is_one_copy(tp_mesh):
     expected_head = np.concatenate(_shards(params[head]), axis=2)[:, :, :LOGICAL_ROWS, :]
     np.testing.assert_array_equal(_as_float(out[head]), expected_head)
     np.testing.assert_array_equal(_as_float(out[inp]), _shards(params[inp])[0])
+    with expect_error(dcp.MissingKeyError, "nope"):
+        list(dcp.canonical_parameters(model, names=["nope"]))
 
 
 def test_a_replicated_weight_is_read_from_one_device_and_a_sharded_one_from_each(tp_mesh, monkeypatch):
@@ -121,7 +134,11 @@ def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, 
     assert not any(frozen_name in key for key in keys for frozen_name in frozen)
 
     saved = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=trained)}
-    frozen_before = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=frozen)}
+    # Mutate a frozen parameter after saving to verify trainable_only load leaves it untouched.
+    head = next(n for n in frozen if n.endswith("head/weight"))
+    mutated_head = np.ones((1, 1, LOGICAL_ROWS, DIM), dtype=np.float32) * 3.0
+    dcp.assign_canonical(model, {head: mutated_head})
+    frozen_after_mutation = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=frozen)}
     train_step(model, optimizer, DIM)  # moves the trained parameters away from the checkpoint
     with expect_error(dcp.MissingKeyError, "have no entry in the checkpoint"):  # without the flag, the frozen ones
         dcp.load(ckpt, model=model, optimizer=optimizer)
@@ -129,7 +146,15 @@ def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, 
     for name, array in dcp.canonical_parameters(model, names=trained):
         np.testing.assert_array_equal(_as_float(array), saved[name], err_msg=name)
     for name, array in dcp.canonical_parameters(model, names=frozen):
-        np.testing.assert_array_equal(_as_float(array), frozen_before[name], err_msg=name)
+        np.testing.assert_array_equal(_as_float(array), frozen_after_mutation[name], err_msg=name)
+
+    # Freezing every parameter refuses trainable_only save and load on the merged plan.
+    for name in trained:
+        params[name].set_requires_grad(False)
+    with expect_error(dcp.CheckpointError, "requires a gradient"):
+        dcp.save(str(tmp_path / "none"), model=model, trainable_only=True)
+    with expect_error(dcp.CheckpointError, "requires a gradient"):
+        dcp.load(ckpt, model=model, trainable_only=True)
 
 
 def test_assign_canonical_writes_each_device_its_piece(tp_mesh, expect_error):
@@ -158,9 +183,55 @@ def test_assign_canonical_writes_each_device_its_piece(tp_mesh, expect_error):
     for shard in _shards(params[inp]):
         np.testing.assert_array_equal(shard, arrays[inp])
 
-    # A bad array is refused before any parameter is written.
+    # 2D input matching the trailing dims of a 4D canonical shape is accepted.
+    dcp.assign_canonical(model, {head: arrays[head][0, 0]})
+    np.testing.assert_array_equal(_as_float(dict(dcp.canonical_parameters(model, names=[head]))[head]), arrays[head])
+
+    # A bad array (including same element count with transposed dims) is refused before any parameter is written.
     with expect_error(dcp.LayoutError, "canonical"):
         dcp.assign_canonical(model, {inp: np.zeros(shapes[inp], np.float32), head: np.zeros((1, 1, 3, 3), np.float32)})
     np.testing.assert_array_equal(_shards(params[inp])[0], arrays[inp])
+    transposed_head = np.zeros((DIM, LOGICAL_ROWS), np.float32)  # same size as (1, 1, LOGICAL_ROWS, DIM)
+    with expect_error(dcp.LayoutError, "canonical"):
+        dcp.assign_canonical(model, {inp: np.zeros(shapes[inp], np.float32), head: transposed_head})
+    np.testing.assert_array_equal(_shards(params[inp])[0], arrays[inp])
     with expect_error(dcp.MissingKeyError, "nope"):
         dcp.assign_canonical(model, {"nope": arrays[inp]})
+
+
+def test_canonical_and_assign_reshard_gathered_fsdp_module(fsdp_mesh):
+    """FSDP modules left gathered (reshard_after_forward=False) are resharded before reading or writing, and
+    assign_canonical clears stale cached shards so a later reshard does not overwrite the new weights."""
+    model = _Stack(DIM)
+    ttml.fsdp.fully_shard(model, reshard_after_forward=False)
+    opt = make_adamw(model.parameters())
+    train_step(model, opt, DIM)
+    x = ttml.autograd.Tensor.from_numpy(
+        np.zeros((1, 1, DIM, DIM), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
+    )
+    model(x)  # leaves the module UNSHARDED with _cached_shards populated
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    assert model._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
+
+    before = {name: _as_float(arr) for name, arr in dcp.canonical_parameters(model)}
+    assert model._fsdp_state.sharded_state == _ShardedState.SHARDED
+
+    # Re-gather, then overwrite via assign_canonical and verify the new values survive another forward + reshard.
+    model(x)
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    assert model._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
+    rng = np.random.default_rng(1)
+    updated = {
+        name: rng.standard_normal(arr.shape).astype(ml_dtypes.bfloat16).astype(np.float32)
+        for name, arr in before.items()
+    }
+    dcp.assign_canonical(model, updated)
+    assert model._fsdp_state.sharded_state == _ShardedState.SHARDED
+    assert not model._fsdp_state._cached_shards
+
+    model(x)
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    model.reshard()
+    after = {name: _as_float(arr) for name, arr in dcp.canonical_parameters(model)}
+    for name in updated:
+        np.testing.assert_array_equal(after[name], updated[name], err_msg=name)

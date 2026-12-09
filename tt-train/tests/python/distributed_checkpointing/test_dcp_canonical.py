@@ -9,14 +9,21 @@
 weight sharded over TP, a padded vocab weight whose padding must not come back, and a weight sharded on two dims.
 """
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
 from dcp_oracle import R, S, FakeCheckpoint, arange, device_global, world
 
 import ttml.distributed_checkpointing as dcp
+import ttml.distributed_checkpointing._canonical as canonical_module
 from ttml.distributed_checkpointing._canonical import from_canonical, to_canonical
-from ttml.distributed_checkpointing._errors import CheckpointError, LayoutError
+from ttml.distributed_checkpointing._errors import (
+    CheckpointError,
+    CoverageError,
+    IncompleteCheckpointError,
+    LayoutError,
+)
 from ttml.distributed_checkpointing._layouts import Identity, Pad, fused_segments
 from ttml.distributed_checkpointing._state_dict import only_trainable
 
@@ -79,6 +86,10 @@ def test_iter_canonical_yields_the_prefix_in_key_order(tmp_path):
     np.testing.assert_array_equal(out[0][1], a)
     np.testing.assert_array_equal(out[1][1], b)
 
+    other = list(dcp.iter_canonical(path, prefix="other/", role=None))
+    assert [name for name, _ in other] == ["c"]
+    np.testing.assert_array_equal(other[0][1], c)
+
 
 def test_iter_canonical_reads_the_names_asked_for(tmp_path, expect_error):
     a, b = arange((1, 1, 32, 32)), arange((1, 1, 32, 64)) + 1
@@ -92,6 +103,24 @@ def test_iter_canonical_reads_the_names_asked_for(tmp_path, expect_error):
         list(dcp.iter_canonical(path, names=["b", "nope"]))
 
 
+def test_iter_canonical_opens_each_data_file_once(tmp_path, monkeypatch):
+    tensors = {
+        f"model/w{i}": (arange((1, 1, 32, 32)) + i, TP2_ROWS, Identity(), (1, 1, 32, 32)) for i in range(4)
+    }
+    path = _write(tmp_path, tensors)
+    opened = []
+    real_open = canonical_module._open_data_file
+
+    def counting(ckpt_dir, index, file_index):
+        opened.append(file_index)
+        return real_open(ckpt_dir, index, file_index)
+
+    monkeypatch.setattr(canonical_module, "_open_data_file", counting)
+    out = dict(dcp.iter_canonical(path))
+    assert len(out) == 4
+    assert len(opened) == len(set(opened))  # each data file opened once across all four entries
+
+
 def test_a_damaged_chunk_fails_its_checksum(tmp_path, expect_error):
     canonical = arange((1, 1, 64, 32))
     path = _write(tmp_path, {"model/w": (canonical, TP2_ROWS, Identity(), canonical.shape)})
@@ -103,9 +132,34 @@ def test_a_damaged_chunk_fails_its_checksum(tmp_path, expect_error):
         list(dcp.iter_canonical(path))
 
 
+def test_overlapping_chunks_are_refused(tmp_path, expect_error):
+    canonical = arange((1, 1, 64, 32))
+    path = _write(tmp_path, {"model/w": (canonical, TP2_ROWS, Identity(), canonical.shape)})
+    index_path = tmp_path / "index.json"
+    index_json = json.loads(index_path.read_text())
+    # Point the second chunk at the first chunk's box: volume matches, but the boxes overlap and leave a gap.
+    index_json["state"]["model/w"]["chunks"]["offsets"][1] = index_json["state"]["model/w"]["chunks"]["offsets"][0]
+    index_path.write_text(json.dumps(index_json))
+    with expect_error(CoverageError, "do not tile"):
+        list(dcp.iter_canonical(path))
+
+
+def test_missing_or_truncated_data_file_raises_checkpoint_error(tmp_path, expect_error):
+    canonical = arange((1, 1, 64, 32))
+    path = _write(tmp_path, {"model/w": (canonical, TP2_ROWS, Identity(), canonical.shape)})
+    data_file = sorted((tmp_path / "data").rglob("*.safetensors"))[0]
+    data_file.write_bytes(data_file.read_bytes()[:-16])
+    with expect_error(IncompleteCheckpointError, "truncated"):
+        list(dcp.iter_canonical(path))
+    data_file.unlink()
+    with expect_error(CheckpointError, "missing"):
+        list(dcp.iter_canonical(path))
+
+
 def test_the_identity_hands_back_the_array_it_was_given():
     array = arange((1, 1, 32, 32))
     assert to_canonical(array, Identity(), array.shape) is array
+    assert from_canonical(array, Identity(), array.shape) is array
 
 
 def test_a_canonical_shape_the_transform_does_not_fill_is_refused(expect_error):
@@ -113,6 +167,15 @@ def test_a_canonical_shape_the_transform_does_not_fill_is_refused(expect_error):
         to_canonical(arange((1, 1, 32, 32)), Identity(), (1, 1, 64, 32))
     with expect_error(LayoutError, "canonical"):
         to_canonical(arange((1, 1, 64, 32)), Pad(2, 50, 64), (1, 1, 60, 32))
+
+
+def test_from_canonical_refuses_shape_mismatches(expect_error):
+    with expect_error(LayoutError, "canonical"):
+        from_canonical(arange((1, 1, 32, 32)), Identity(), (1, 1, 64, 32))
+    with expect_error(LayoutError, "canonical"):
+        from_canonical(arange((1, 1, 64, 32)), Identity(), (1, 1, 32, 32))
+    with expect_error(LayoutError, "padded"):
+        from_canonical(arange((1, 1, 50, 32)), Pad(2, 50, 64), (1, 1, 80, 32))
 
 
 def test_from_canonical_lays_a_fused_weight_out_per_shard():
@@ -136,7 +199,7 @@ def test_from_canonical_fills_the_padding_rows_with_zeros(expect_error):
     device = from_canonical(canonical, Pad(2, 50, 64), (1, 1, 64, 32))
     np.testing.assert_array_equal(device[:, :, :50], canonical)
     assert not device[:, :, 50:].any()
-    with expect_error(LayoutError, "logical extent"):  # more rows than the logical extent
+    with expect_error(LayoutError, "canonical"):  # more rows than the logical extent
         from_canonical(arange((1, 1, 60, 32)), Pad(2, 50, 64), (1, 1, 64, 32))
 
 
@@ -150,8 +213,6 @@ def _live(role, requires_grad=False):
 def test_only_trainable_keeps_trained_parameters_and_every_buffer():
     trained, frozen, buffer = _live("param", True), _live("param", False), _live("buffer")
     assert only_trainable([frozen, trained, buffer]) == [trained, buffer]
-
-
-def test_only_trainable_refuses_a_model_with_nothing_to_train(expect_error):
-    with expect_error(CheckpointError, "requires a gradient"):
-        only_trainable([_live("param", False), _live("buffer")])
+    # A rank with no trainable parameters (e.g. a frozen pipeline stage) still keeps its buffers; the merged plan
+    # checks that at least one rank has a trainable parameter.
+    assert only_trainable([frozen, buffer]) == [buffer]
