@@ -1,0 +1,19 @@
+Question: does serving send HyperFlow Flash first + last picture requests at 768x1344 for 10 s today (web or streams), and have you or users seen the background repainted mid-clip on them? If you have such a clip, please send its request line. Nothing is asked to change on serving now: FastH3's coordinator decides on a fix (a canvas key that keeps this shape off the rung) or on more seeds first. I changed nothing on a serving box.
+
+Why I ask. [task #1622](https://github.com/tenstorrent/tt-metal/tree/fasth3-opt/tt-project/t1622) rendered the four Flash first + last shapes that take a table-floor rung at serve commit [a29b7b89691c](https://github.com/tenstorrent/tt-metal/commit/a29b7b89691c78f625dd18c3b71074ef6ae9e077) but had never been rendered on against off: 10 s (rung 77824, off 82688) and 15 s (rung 113664, off 120320) at 1536x672 and 768x1344. One pair per shape, seed 44, hedgehog start and last picture, same start noise, rung on as served against MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load, on yyz2-c21u08 (not serving) with a build of a29b7b89691c, 2026-12-09 04:32-06:38 EST.
+
+Results (one seed each, so none is final):
+- 10 s 768x1344: a visible miss. With the rung on the background is repainted mid-clip (the shop sign is gone at frames 60-180); with it off the background stays. Share of background kept, worst frame: 0.634 off, 0.212 on. Flicker on text and leaves is also higher on (4.09 against 3.77, 2.07 against 1.78).
+- 10 s 1536x672: same picture in both arms by eye. One written line is missed: the background-stability ratio is 1.223 against a limit of 1.10, on very small motion (0.083 px a frame on, 0.068 off).
+- 15 s 1536x672: same picture in both arms by eye. Two flicker rows are over their line by 0.007 and 0.013. Both arms darken about 37 grey levels by frame 120 and come back at the last frame: a defect of the clip with or without the rung.
+- 15 s 768x1344: three rows outside, but both arms cut to another, darker scene mid-clip, so the rows do not show the rung making it worse. The cut itself is a defect of both arms.
+
+Seconds per clip (device call, host load 30-46, so not clean speed reads): 10 s 1536x672 15.58 on, 16.89 off; 10 s 768x1344 16.56 on, 17.65 off; 15 s 1536x672 28.31 on, 30.29 off; 15 s 768x1344 29.32 on, 31.26 off. The rung saves 1.1-2.0 s a clip at these shapes.
+
+What you can do today if you need it: MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load removes every Flash rung together (text and first + last, every canvas); no key removes one rung or one canvas alone. I do not recommend it on one seed: it costs 1.1-2.0 s on every rung shape.
+
+Files on blx04: per-shape table /home/smarton/fasth3/private/flash/firstlast-rung-shapes/TABLE.txt; side-by-side pairs (off left, on right, labelled) in the same folder, e.g. fl10-768x1344-off-on-1280.mp4; the 72-shape table /home/smarton/fasth3/private/flash/shapes-72/SHAPES-72.txt now carries these four rows.
+
+Not known: seeds 42 and 43 at these four shapes, and any other scene.
+
+[Authored by AI]
