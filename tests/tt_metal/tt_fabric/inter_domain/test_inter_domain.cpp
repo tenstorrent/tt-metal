@@ -695,7 +695,10 @@ TEST(InterDomain, AllAtOnce) { run(Mode::Routes); }
 // domain's router on that plane, into the port's router); every byte must land at the peer domain.
 // ---------------------------------------------------------------------------------------------------------------------
 
-constexpr uint32_t kRelayPackets = 32;  // more than a channel has slots: every ring wraps
+// More than a channel has slots, so every ring wraps; and prime, so no ring's slot count divides it: a stream ends
+// mid-ring, and the next round (after a disconnect and reconnect) starts where it ended. A loop that carries on across
+// reconnects (the receive relay's, scenario 4) must pick up there, not at its first slot.
+constexpr uint32_t kRelayPackets = 31;
 // small packets so a Galaxy half's ports (34 routed, three streams each) fit one core's L1 per receiving chip
 constexpr uint32_t kRelayPacketSize = 256;
 constexpr uint32_t kRelayBytes = kRelayPackets * kRelayPacketSize;

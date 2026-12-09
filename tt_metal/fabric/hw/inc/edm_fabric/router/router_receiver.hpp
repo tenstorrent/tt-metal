@@ -112,8 +112,9 @@ constexpr uint32_t receiver_vcs = [] {
 constexpr size_t kReceiveRelayKey = MAX_NUM_VCS;
 constexpr bool runs_receive_relay = is_inter_domain_rx_relayed && is_receiver_role && runs_vc(2);
 
-// The channels this receiver loop steps, one bit each: the serviced VCs' (bit VC), and the receive relay's.
-constexpr uint32_t receiver_channel_keys = receiver_vcs | (runs_receive_relay ? 1u << kReceiveRelayKey : 0u);
+// The channels whose state lives in the receiver loop (ReceiverChannelStates), one bit each: the serviced VCs' (bit
+// VC). The receive relay's lives across loops (receive_relay_state).
+constexpr uint32_t receiver_channel_keys = receiver_vcs;
 
 // A receiver channel, by key (a VC, or kReceiveRelayKey): its ring, its packets-received register and its features (the
 // host's, per VC or per channel).
@@ -241,6 +242,24 @@ struct ReceiverChannelState {
     ReceiverChannelProgress progress = progress_start<VC>();
     SlotSourcesOf<VC> sources{};
 };
+
+// An owner's receive relay (scenario 4): a credit loop with the aux router on this chip, over the NoC. It carries on
+// across inter-domain connects and disconnects (the domain's links connect and disconnect together, and the aux
+// router's side of the loop carries on too), so its state lives here, not in the receiver loop's ReceiverChannelStates,
+// which each connection starts afresh. Its arrivals register is neither drained nor reset with the link's.
+template <size_t KEY>
+struct ReceiveRelayState {};
+template <>
+struct ReceiveRelayState<1> {
+    ReceiverChannelState<kReceiveRelayKey> channel{};
+};
+inline ReceiveRelayState<runs_receive_relay ? 1 : 0> receive_relay_state{};
+// receive_relay_state, named through a template argument so a router without a receive relay (no `channel`) names it
+// only in template-dependent code
+template <typename Dependent>
+FORCE_INLINE auto& receive_relay_state_of() {
+    return receive_relay_state;
+}
 
 // One credit sender for every channel: the counts are one L1 block indexed by remote sender channel, and the channels'
 // remote sender channels differ, so one credit frame per pass carries every channel's credits. An object of its own:
@@ -843,7 +862,7 @@ FORCE_INLINE void pass(
         // scenario 4: the aux router's arrivals, landed and forwarded as VC2's; credited to the aux over the NoC
         ReceiveRelayCredits relay_credits;
         bool no_frame = false;  // nothing of the receive relay goes in the credit frame
-        auto& relay = states.template get<kReceiveRelayKey>();
+        auto& relay = receive_relay_state_of<LoopCopy>().channel;
         step<kReceiveRelayKey>(
             relay.progress,
             relay.sources,
