@@ -79,16 +79,17 @@ std::array<uint8_t, RouteBufferSize> copy_2d_route_buffer(const HybridMeshPacket
     return route_buffer;
 }
 
-// A 2D action byte as names, lowest bit first: a direction's name for each Ethernet bit (east, west, north, south, z),
-// "local" for local delivery, and "bit6", "bit7" for the reserved bits, so nothing in the byte is hidden.
+// A 2D action byte's set bits, lowest first, each as its Routing2DCodec::ActionBit: the reserved bits too, as values
+// that name no enumerator, so nothing in the byte is hidden.
+std::vector<Routing2DCodec::ActionBit> split_2d_action_bits(uint8_t action);
+
+// A 2D action byte as split_2d_action_bits's bits, each by lower_enum_name: "action_east", "action_local_deliver", and
+// a reserved bit as its value, such as "64".
 json make_2d_action_json(uint8_t action);
 
-// Every name make_2d_action_json writes, lowest bit first, for analysis.vocabulary.
-json make_2d_action_vocabulary_json();
-
-// A 2D route: { y, x, dst, mcast }. `y` and `x` are the maps' action bytes as names; `dst` is the destination chip's
-// path (for a multicast, the anchor the map was built from); `mcast` is the hops in each direction, or null when every
-// count is zero (a unicast). `mcast_params` is indexed by eth_chan_directions, as the header's is.
+// A 2D route: { y, x, dst, mcast }. `y` and `x` are the maps' action bytes, each by make_2d_action_json; `dst` is the
+// destination chip's path (for a multicast, the anchor the map was built from); `mcast` is the hops in each direction,
+// or null when every count is zero (a unicast). `mcast_params` is indexed by eth_chan_directions, as the header's is.
 json make_2d_route_json(const Route2DMaps& maps, FabricNodeId dst_start, const std::array<uint16_t, 4>& mcast_params);
 
 }  // namespace tt::tt_fabric::decode

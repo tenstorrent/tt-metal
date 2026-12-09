@@ -13,6 +13,7 @@
 #include <hostdevcommon/fabric_common.h>
 #include <tt_stl/assert.hpp>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing_table.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
@@ -240,40 +241,17 @@ json make_1d_route_json(std::span<const RoutingFieldsConstants::LowLatency::HopA
     return out;
 }
 
-json make_2d_action_json(uint8_t action) {
-    static_assert(
-        Routing2DCodec::ACTION_ETH_MASK == (1u << eth_chan_directions::COUNT) - 1,
-        "DRIFT CAUGHT IN FABRIC VISUALIZER - DECODE: An action byte's low bits are one per eth_chan_directions "
-        "direction");
-    static_assert(
-        Routing2DCodec::ACTION_LOCAL_DELIVER == 1u << eth_chan_directions::COUNT,
-        "DRIFT CAUGHT IN FABRIC VISUALIZER - DECODE: Local delivery is the bit above the directions");
-    json names = json::array();
+std::vector<Routing2DCodec::ActionBit> split_2d_action_bits(uint8_t action) {
+    std::vector<Routing2DCodec::ActionBit> bits;
     for (uint32_t bit = 0; bit < 8; ++bit) {
-        // Skip bits that are not set in the action byte.
-        if ((action & (1u << bit)) == 0) {
-            continue;
+        if ((action & (1u << bit)) != 0) {
+            bits.push_back(static_cast<Routing2DCodec::ActionBit>(1u << bit));
         }
-        std::optional<std::string> name;
-        // Add the name of the direction if it is set in the action byte.
-        if (bit < eth_chan_directions::COUNT) {
-            name = find_enum_name(static_cast<eth_chan_directions>(bit));
-        } else if ((1u << bit) == Routing2DCodec::ACTION_LOCAL_DELIVER) {  // local delivery special case
-            name = "local";
-        }
-        // Just display the value if we don't have a name for it.
-        names.push_back(name.value_or("bit" + std::to_string(bit)));
     }
-    return names;
+    return bits;
 }
 
-json make_2d_action_vocabulary_json() {
-    json names = json::array();
-    for (uint32_t bit = 0; bit < 8; ++bit) {
-        names.push_back(make_2d_action_json(static_cast<uint8_t>(1u << bit)).front());
-    }
-    return names;
-}
+json make_2d_action_json(uint8_t action) { return visualizer::write_json(split_2d_action_bits(action)); }
 
 Route2DMaps split_2d_route_maps(std::span<const uint8_t> route_buffer, const manifest::Mesh& mesh) {
     // The Y map is the first mesh_y_size bytes and the X map the next mesh_x_size, cut at the end of the buffer.
@@ -293,7 +271,7 @@ json make_2d_route_json(const Route2DMaps& maps, FabricNodeId dst_start, const s
         return out;
     };
 
-    // The two maps, each action byte as names.
+    // The two maps, each action byte as its set bits by name.
     json out;
     out["y"] = make_map_json(maps.y);
     out["x"] = make_map_json(maps.x);
