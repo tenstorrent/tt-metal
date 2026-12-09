@@ -63,26 +63,37 @@ enum CommandKind : uint16_t {
     CMD_STREAM = 3,
 };
 
-// Credit-paced GDDR -> Tensix streaming descriptor (Unified Option 1: TP + MoE load-list + contiguous scatter,
-// sharing the 96 KB BounceArena & 24 KB fairness).
+// Credit-paced GDDR -> Tensix streaming descriptor (Unified Option 1: TP + MoE load-list + contiguous scatter
+// + Real PrefetcherPipe protocol, sharing the 96 KB BounceArena & 24 KB fairness).
 inline constexpr uint32_t STREAM_MAX_RECV = 8;
 inline constexpr uint32_t STREAM_MAX_LOADS = 32;
+
+inline constexpr uint8_t STREAM_PIPE_ENABLE = 1u << 0;  // PrefetcherPipe mode (config_page_addr in dram_layer_blocks)
+inline constexpr uint8_t STREAM_PIPE_STREAMING = 1u << 1;  // RecvContig with per-receiver rotation[] in recv_noc_xy[]
+inline constexpr uint8_t STREAM_PIPE_KROW = 1u << 2;       // KRowMajor mode
+inline constexpr uint8_t STREAM_PIPE_DRAIN = 1u << 3;      // Drain pipe config_page (wait acked == sent for all r)
+inline constexpr uint8_t STREAM_PIPE_WAIT_SIG = 1u << 4;   // Wait signal slot at recv_sent_l1_addr >= block_bytes
+
+inline constexpr uint8_t STREAM_OPT_NOC0 = 1u << 0;  // Route CMD_STREAM writes & SENT atomics via NIU0 (NOC0)
+
 struct StreamDesc {
-    uint64_t dram_src_base;                  // bank-local GDDR base offset
-    uint32_t dram_recv_stride;               // TP: byte stride between recv slabs (0=shared) | MoE: chunk_stride
-    uint32_t dram_layer_blocks;              // TP: blocks before DRAM wrap (pow2, 0=linear) | MoE: loads_l1_addr (0=default)
-    uint32_t recv_l1_base;                   // receiver L1 ring base
-    uint32_t recv_sent_l1_addr;              // receiver L1 address of SENT/DATA credit word
-    uint32_t block_bytes;                    // bytes per receiver block
-    uint32_t window_blocks;                  // receiver ring depth in blocks (TP: pow2; MoE: ring slots)
-    uint32_t total_blocks;                   // total blocks (chunks) to deliver per receiver
-    uint16_t num_receivers;                  // 1..STREAM_MAX_RECV
-    uint16_t max_coalesce;                   // TP: max contiguous blocks per txn (0=auto)
-    uint16_t recv_noc_xy[STREAM_MAX_RECV];   // (y << 6) | x on seat's NoC
-    uint16_t per_e;                          // MoE: chunks per expert load (0 = TP linear/layer mode)
-    uint16_t n_load;                         // MoE: number of loads in loads[] (0 = TP mode, 1..STREAM_MAX_LOADS)
-    uint8_t scatter_fan;                     // MoE: contiguous scatter factor (0/1=single, 2=pairs, 4=quad)
-    uint8_t pad[3];
+    uint64_t dram_src_base;                 // bank-local GDDR base offset
+    uint32_t dram_recv_stride;              // TP: slab stride | MoE: chunk_stride | Pipe KRow: row_stride
+    uint32_t dram_layer_blocks;             // TP: DRAM wrap blocks | MoE: loads_l1_addr | Pipe: config_page_addr
+    uint32_t recv_l1_base;                  // TP/MoE: receiver L1 ring base | Pipe KRow: block_stride_bytes
+    uint32_t recv_sent_l1_addr;             // TP/MoE: SENT addr | Pipe KRow: row_bytes_per_recv | WaitSig: slot_addr
+    uint32_t block_bytes;                   // bytes per receiver block | WaitSig: wait_value
+    uint32_t window_blocks;                 // TP/MoE: ring depth | WaitSig: forward_noc_xy (0=none)
+    uint32_t total_blocks;                  // total blocks (chunks) to deliver per receiver
+    uint16_t num_receivers;                 // 1..STREAM_MAX_RECV
+    uint16_t max_coalesce;                  // TP: max contiguous blocks per txn (0=auto)
+    uint16_t recv_noc_xy[STREAM_MAX_RECV];  // TP/MoE: (y << 6) | x | Pipe streaming: rotation[r]
+    uint16_t per_e;                         // MoE: chunks per expert load (0 = non-MoE)
+    uint16_t n_load;                        // MoE: number of loads in loads[] (0 = non-MoE, 1..STREAM_MAX_LOADS)
+    uint8_t scatter_fan;                    // MoE: contiguous scatter factor (0/1=single, 2=pairs, 4=quad)
+    uint8_t pipe_flags;                     // 0 = legacy TP/MoE; non-zero = STREAM_PIPE_* flags
+    uint8_t stream_opts;                    // STREAM_OPT_* flags (0 = use seat's noc_index)
+    uint8_t pad;
 };
 static_assert(sizeof(StreamDesc) == 64);
 inline constexpr uint32_t NOC_COORD_BITS = 6;
