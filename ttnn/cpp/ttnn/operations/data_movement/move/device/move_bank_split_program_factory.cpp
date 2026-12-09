@@ -22,6 +22,14 @@ namespace ttnn::prim {
 using namespace tt::tt_metal;
 namespace m2 = tt::tt_metal;
 
+uint32_t move_l1_program_local_base(const Tensor& output) {
+    const auto& allocator = output.device()->allocator();
+    // CBs, DFBs and scratchpads all start at a DRAM-aligned address (64 B on Blackhole). The L1 base is DRAM-aligned
+    // already, so the align only keeps this check in step with the program allocator if that changes.
+    return static_cast<uint32_t>(
+        tt::align(allocator->get_base_allocator_addr(HalMemType::L1), allocator->get_alignment(BufferType::DRAM)));
+}
+
 uint32_t move_l1_cb_limit(const Tensor& input, const Tensor& output) {
     const auto* device = output.device();
     // Covers the output and every other live L1 buffer; the deallocated input has to be added on its own.
@@ -45,14 +53,14 @@ uint32_t move_bank_split_pages_per_batch(const Tensor& input, const Tensor& outp
     // Larger batches no longer speed up DRAM moves and start to slow down L1 ones.
     constexpr uint32_t max_pages_per_batch = 4;
     constexpr uint32_t max_batch_bytes = 64 * 1024;
-    const uint32_t l1_base_addr = output.device()->allocator()->get_base_allocator_addr(HalMemType::L1);
+    const uint32_t l1_base_addr = move_l1_program_local_base(output);
     const uint32_t cb_limit = move_l1_cb_limit(input, output);
     const uint32_t free_bytes = std::min(cb_limit > l1_base_addr ? cb_limit - l1_base_addr : 0, max_batch_bytes);
     return std::clamp(free_bytes / move_bank_split_staging_page_size(input, output), 1u, max_pages_per_batch);
 }
 
 void validate_move_bank_split_staging(const Tensor& input, const Tensor& output, uint32_t pages_per_batch) {
-    const uint32_t l1_base_addr = output.device()->allocator()->get_base_allocator_addr(HalMemType::L1);
+    const uint32_t l1_base_addr = move_l1_program_local_base(output);
     const uint32_t staging_size = pages_per_batch * move_bank_split_staging_page_size(input, output);
     const uint32_t cb_limit = move_l1_cb_limit(input, output);
     TT_FATAL(
