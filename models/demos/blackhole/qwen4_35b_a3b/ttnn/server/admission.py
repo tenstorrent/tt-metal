@@ -45,6 +45,18 @@ def from_env() -> dict:
     )
 
 
+def check_pool_holds_a_request(kv, context: int) -> None:
+    """Boot check (gate on): a pair's pool must hold ONE request of max_model_len, else a valid request could never be admitted and would wait for ever (``admit`` raises for it)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.paged_kv import EXTRA
+
+    need = pages_needed(min(int(context) + EXTRA, kv.ctx))
+    have = min(p.n_pages - p.reserved for p in kv.pools)
+    if need > have:
+        raise ValueError(
+            f"{ENV}=1: a pair's pool has {have} data pages, one request of max_model_len {context} needs {need} (raise QWEN4_PAGED_KV_PAGES)"
+        )
+
+
 class Admission(NamedTuple):
     verdict: str
     pair: int | None

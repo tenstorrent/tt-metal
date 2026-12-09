@@ -20,7 +20,12 @@ import test_prefix_cache_no_device as tp  # noqa: E402
 
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_kv as pk  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill.driver import plan_chunks  # noqa: E402
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.admission import ADMIT, WAIT, AdmissionGate  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.admission import (  # noqa: E402
+    ADMIT,
+    WAIT,
+    AdmissionGate,
+    check_pool_holds_a_request,
+)
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import (  # noqa: E402
     PAGE,
     PoolFull,
@@ -288,6 +293,13 @@ def test_the_mtp_rows_are_part_of_the_pages_a_hold_promises():
     t = P(1)  # 4146 tokens
     r.ask("a", t, max_tokens=128 * 33 - 1 - len(t))  # 4223 rows + the 2 MTP rows = 4225: 34 pages (33 without them)
     assert r.gate.holds["a"].tokens == 4223 and r.gate.holds["a"].pages == 34
+
+
+def test_boot_refuses_a_pool_that_cannot_hold_one_full_request(expect_error):
+    ok = Rig(data_pages=160)  # CONTEXT + 2 rows = 160 pages of 128
+    check_pool_holds_a_request(ok.kv, CONTEXT)
+    with expect_error(ValueError, "159 data pages, one request of max_model_len 20352 needs 160"):
+        check_pool_holds_a_request(Rig(data_pages=159).kv, CONTEXT)
 
 
 def test_admit_promises_but_evicts_nothing_and_the_bind_evicts_what_it_needs():

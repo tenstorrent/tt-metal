@@ -385,6 +385,8 @@ class Qwen4MTPForCausalLM:
         paged = getattr(model, "paged", None)
         if paged is None:
             raise ValueError("QWEN4_PREFIX_CACHE=1 needs QWEN4_PAGED_KV=1 (no paged KV on this build)")
+        if adm.enabled():
+            adm.check_pool_holds_a_request(paged, context)
         slots = int(os.environ.get("QWEN4_PREFIX_RECORD_SLOTS", "197"))
         salt = f"{os.environ.get('QWEN4_WEIGHTS_ROOT', DEFAULT_ROOT)}|{context}".encode()
         return PrefixCache(
