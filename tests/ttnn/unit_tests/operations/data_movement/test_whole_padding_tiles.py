@@ -66,6 +66,37 @@ def test_whole_padding_tiles(device, op, logical_shape, padded_shape):
     assert_equal(expected, result)
 
 
+# Padding tiles that all come after the data tiles in page order: extra tile rows of a single batch, and extra
+# entries in the outermost dim.
+_TRAILING_SHAPES = [([1, 1, 64, 96], [1, 1, 128, 96]), ([1, 2, 64, 64], [2, 2, 64, 64])]
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        lambda t: ttnn.to_memory_config(t, ttnn.L1_MEMORY_CONFIG),
+        lambda t: ttnn.typecast(t, ttnn.float32),
+    ],
+    ids=["to_l1", "typecast"],
+)
+@pytest.mark.parametrize("logical_shape, padded_shape", _TRAILING_SHAPES, ids=[str(p) for _, p in _TRAILING_SHAPES])
+def test_trailing_padding_tiles_copy_to_default_padding(device, op, logical_shape, padded_shape):
+    """When every whole padding tile comes after the data tiles, an interleaved copy gives the output the default
+    padded shape, as before, so consumers that don't handle whole padding tiles yet, such as matmul, still work."""
+    torch.manual_seed(0)
+    torch_input = torch.randn(logical_shape).bfloat16()
+    row_major = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    padded = ttnn.tilize_with_val_padding(row_major, ttnn.Shape(padded_shape), _PAD_VALUE)
+    plain = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+
+    copied = op(padded)
+    assert list(copied.padded_shape) == list(plain.padded_shape)
+    weight = ttnn.from_torch(
+        torch.randn([logical_shape[-1], 64]).bfloat16(), layout=ttnn.TILE_LAYOUT, device=device, dtype=copied.dtype
+    )
+    assert_equal(ttnn.to_torch(ttnn.matmul(op(plain), weight)), ttnn.to_torch(ttnn.matmul(copied, weight)))
+
+
 def test_copy_rejects_output_with_other_padded_shape(device, expect_error):
     """Interleaved tiles are copied in order, so a preallocated output has to share the input's padded shape."""
     torch_input = torch.randn([1, 1, 64, 96]).bfloat16()
