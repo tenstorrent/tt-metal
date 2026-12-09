@@ -102,3 +102,32 @@ off with it. Else check the qkv arm's `Flash factored: ff1 0 blocks, to_qkv N bl
 the rows, obligation progress o569, launch a2 (stage a2, name chain1669-a2, same line without RETRY1669) once no
 other FastH3 task waits on the lane; then `chain1669.sh pic`, scatter1669.py --allow ALLOW-rule.json on the tx10
 table, per seed; verdict; landing or proposal.
+
+## Run 6403 (2026-12-09, 16:49-17:00 EST)
+
+- Job k1669a11-203336 (chain1669-a1c, 16:42-16:47 EST, after Quad's reset: its rows count): both arms rc 0, 330 s.
+  Table: /home/smarton/fasth3/data/t1669/post/SEC-a1.txt. 10 s text, seeds 44 / 42 / 43:
+  base 14.005 / 13.795 / 13.878 s (mean 13.893, host load 44-49), to_qkv 13.775 / 13.696 / 13.757 s (mean 13.743,
+  load 10-12). Gain 0.150 s a clip at unequal loads: forwards 0.100 s (2.028 -> 2.012 s x 6), text 0.021, decode
+  0.012, set-up 0.008, rest 0.009. Per seed -0.230 / -0.099 / -0.121. Base frames repeat job 202653's hashes
+  (c126f1c4565da800, 0c2afa7c3514daa5, 271a81ad431ebe84). qkv arm: `Flash factored: ff1 0 blocks, to_qkv 12 blocks`.
+  Untimed warm clip first; body sets MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1: not like-for-like with Parshwa's 13.54 s.
+  Job 202653's rows do not count (Quad's reply 6ea3c65afa5db753: only jobs started after 15:46 EST).
+- Rows note (`FIRST (counted job)`) and obligation progress o569 posted 16:50 EST (next due by 18:50 EST).
+- Decision: picture rows of seeds 44 42 43 BEFORE the job for seeds 46 47 48 (rule 5 is per seed: a miss on one of
+  the three settles the cell, and the a2 device job is then not spent; the coordinator did the same for first + last).
+- Launched 16:51 EST: `BOX1669=yyz2-d30u08 ARM1669=qkv INPLACE1669=1 X1669=/home/smarton/fasth3/data/t1669/land
+  SHA1669=ee99b3368114dff877ec31253a6f9300a6f0dcc7 ttp detach chain1669-pic --idle-ok "waits on the lane lock of
+  yyz2-d30u08" -- tt-project/t1669/chain1669.sh pic` (pid 1697808). Log and rc:
+  tt-project/state/runs/6403/chain1669-pic.{log,rc}; rows log /home/smarton/fasth3/data/t1669/chain/yyz2-d30u08/
+  rows-fl1669a-qkv.log. It waits on the lane lock (Quad task 15516, job b5smoke2, since 16:47 EST; 1 ahead).
+- Jobs (cap 4): 195754 (1 s, opened nothing), 202653 (qkv lost at the device open), 203336 (counted). a2 would be the
+  4th; a default-path clip on the exact head (step 5, only on a landing) comes on top.
+
+Next step: read the chain log's `pic:` line (rc 0 = table there, 9 = a tool failed or was skipped) and the QUAL
+table under /home/smarton/fasth3/data/t1669/post/ (QUAL-fl1669a-qkv-vs-fl1669a-base*.txt); run
+`tt-project/t1669/scatter1669.py --allow tt-project/t1669/ALLOW-rule.json <table>`; look at the pairs and difference
+videos before the numbers (rule 5, message id 2382). A per-seed miss on a line of the tx10 list or hard line 3c / 3d:
+the cell misses: PROPOSAL (text) in the hand-off with the per-seed table and pairs, beside
+tt-project/t1669/PROPOSAL-firstlast10.md; no a2. Every line holds on the three seeds: launch `a2 pic` in one chain
+(name chain1669-a2), then the six-seed verdict; on a hold see the open point for step 5 above (default per cell).
