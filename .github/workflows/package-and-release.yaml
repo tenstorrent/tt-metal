@@ -224,19 +224,23 @@ jobs:
     # tt-blaze's full merge gate (ci.yaml on main).
     uses: ./.github/workflows/blaze-merge-gate.yaml
 
-  # Hands a build that passed tt-blaze's merge gate to tt-blaze's nightly tt-metal uplift,
-  # which pins it on a trial branch and validates it there. Only a scheduled run on main,
-  # or a re-run of one (a re-run keeps its event), launches it. It goes through the
-  # tt-blaze relay (target uplift), which checks again that this run is scheduled, on
-  # main, and that its tt-blaze gate passed, then starts nightly-metal-uplift.yaml with
-  # this run's commit as metal-sha, so the uplift adopts the profiler build the gate just
-  # passed instead of building it again. The relay starts it once per run and does not
-  # wait: the uplift reports in its own run and draft PR.
+  # Hands this build to tt-blaze's nightly tt-metal uplift once tt-blaze's merge gate has
+  # ended, passed or failed. The uplift pins the build on a trial branch, reads the gate's
+  # result in tt-blaze and goes on from it: a passed gate leaves kernel-compile to run, a
+  # failed gate starts its repair attempts. Only a scheduled run on main, or a re-run of
+  # one (a re-run keeps its event), launches it. It goes through the tt-blaze relay
+  # (target uplift), which checks again that this run is scheduled, on main, and that its
+  # tt-blaze gate ran to the end, then starts nightly-metal-uplift.yaml with this run's
+  # commit as metal-sha, so the uplift adopts the profiler build the gate used instead of
+  # building it again. The relay starts it once per run and does not wait: the uplift
+  # reports in its own run and PR.
   launch-blaze-uplift:
     needs: [blaze-merge-gate]
+    # success or failure: a skipped gate (stable, tags, a failed profiler build) started
+    # no tt-blaze run, so the relay would refuse the uplift.
     if: >-
       ${{ !cancelled()
-          && needs.blaze-merge-gate.result == 'success'
+          && (needs.blaze-merge-gate.result == 'success' || needs.blaze-merge-gate.result == 'failure')
           && github.event_name == 'schedule'
           && github.ref == 'refs/heads/main' }}
     permissions:

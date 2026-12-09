@@ -21,8 +21,9 @@ name: Blaze Merge Gate
 #   ci      (default) the merge gate above; this job waits for it.
 #   uplift  tt-blaze's nightly-metal-uplift.yaml for this run's commit. The
 #           relay serves it only for a scheduled package-and-release run whose
-#           ci gate passed, once per run, and does not wait for the uplift, so
-#           this job ends a few minutes after the relay starts it.
+#           ci gate ran to the end (passed or failed), once per run, and does
+#           not wait for the uplift, so this job ends a few minutes after the
+#           relay starts it. The uplift reads the gate's result in tt-blaze.
 #
 # The tt-blaze run: the relay marks the tt-blaze run it started with an
 # artifact named tt-blaze-run-<tt-blaze run id>. The wait below reads only
@@ -50,7 +51,7 @@ on:
   workflow_call:
     inputs:
       target:
-        description: "ci (tt-blaze merge gate, waited for) or uplift (tt-blaze nightly-metal-uplift.yaml, after a passed gate)."
+        description: "ci (tt-blaze merge gate, waited for) or uplift (tt-blaze nightly-metal-uplift.yaml, after the gate ended)."
         required: false
         type: string
         default: ci
