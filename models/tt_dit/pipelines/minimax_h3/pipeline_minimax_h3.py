@@ -4784,10 +4784,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if over:
             raise ValueError(f"request exceeds the arena caps: {', '.join(over)} (see MiniMaxH3ArenaCaps)")
 
-        # A full-size pass says its latent `canvas` (height, width) to the rung choice; a low-res stage says none.
-        vsa_geometry = None
-        if vsa_grid is not None:
-            vsa_geometry = self._vsa_geometry(layout, vsa_grid, keyframe_anchors, canvas)
+        vsa_geometry = self._vsa_geometry(layout, vsa_grid, keyframe_anchors, canvas) if vsa_grid is not None else None
         if vsa_geometry is not None:
             rung = vsa_geometry.padded_len
         elif self.bucket_denoise:
