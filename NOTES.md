@@ -267,3 +267,25 @@ Exact next step:
    `wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44` (expect 2d24...). blx04 as third lane if d30u08 waits over 30 min.
 3. After PROOF pass: ttp checks --target origin/ltx-rt, ttp push from the land worktree, `landed:` note, gap row,
    note to sulphur, ledger undo/close (#8560, #8577, #8651, #8652 + new), ROWS note, FLASH-BEYOND rows 3 and 5, result.json.
+
+### Run 6293, state at the 5th compaction (10:10 EST)
+
+- Land head is now **e6bede01bf41** (land worktree `/home/smarton/fasth3/data/t1633/land`, one commit off
+  origin/ltx-rt e6b750851e27, +196/-29, 9 files). It replaces e3dc761aa98c, which ponytail failed with two findings:
+  1. a first + last request the canvas gate turns down (1536x672, 768x1344) at a warm rung captured its trace key
+     with no compile run. Fix: `_BucketState.warm_table`; such a request releases the denoise traces and runs
+     untraced once, as a cold rung does, the next one captures. A low-res stage always sets the flag on.
+  2. dead `and not agmm_balanced_rows` at the ff1 construction-time pick: dropped, lines back to origin/ltx-rt.
+  New CPU test `test_a_request_the_balanced_pins_gate_turns_down_on_a_warm_rung_runs_untraced_once` in
+  `test_trace_release_minimax_h3.py`. 7 test files: 543 passed, 2 skipped (run dir 6293 `out/clip-3.log`).
+- 09:55 EST update acked: yyz2-c21u08 usable again (Quad's chip resets at 09:24-09:26 EST killed job d66-142844-1);
+  the proof goes to the shorter queue of yyz2-d30u08 and yyz2-c21u08; after the push: serve name file
+  `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` (backup `.bak-1209g`), `fasth3-serve-stale`, sulphur note, landed note.
+- Owed: ledger entry for tree-e3dc761aa98c staged on both lanes (superseded; remove it), and one for tree-e6bede01bf41.
+- Next, in order: (1) fresh opus ponytail on e6bede01bf41 -> `$TTP_RUN_DIR/ponytail.json` pass; (2)
+  `bash tt-project/t1633/stageland1633.sh <box> e6bede01bf41`; (3) proof, detached:
+  `T1633_HEAD=e6bede01bf41 ttp detach proof2 --idle-ok "waits on the lane lock" -- tt-project/t1633/proof1633.sh <tag> 330 fl1633p <plan1> t1633-land.env 200 fl1633po <plan2> t1633-landoff.env`
+  with plan1 `wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,wmos-n243-f6-t-s44,mos-n243-f6-t-s44,wex4s-n243-f6-e-s44-c1536x672,ex4s-n243-f6-e-s44-c1536x672`
+  and plan2 `wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44`; expected frames hashes: first + last 1344x768 `1130b80fcce284ad`,
+  text `c126f1c4565da800`, 1536x672 (table) `342f5af56f2cd30f`, off value `2d24fdb520f8f854`;
+  (4) `ttp checks --target origin/ltx-rt --detach` and `ttp push --detach` in the land worktree; (5) the 09:55 landing steps.
