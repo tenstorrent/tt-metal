@@ -47,9 +47,6 @@ struct InterDomainMetadata {
     uint32_t completion_region_base = 0;
     uint32_t assigned_domain_credit_slot = 0;
     uint32_t flows_per_domain = 0;
-    // this end of the link has a domain router on its plane, so it forwards what lands for other chips (an aux end
-    // lands only what is for its own chip): a split onto the link is enabled only toward such an end
-    uint32_t owns_plane = 0;
 };
 
 // This host's inter-domain ports on the fabric `mesh_device` runs on.

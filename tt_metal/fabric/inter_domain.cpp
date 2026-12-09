@@ -147,8 +147,7 @@ InterDomainMetadata get_inter_domain_metadata(const InterDomainPort& port, uint3
         .vc2_receiver_channel_addr = vc2_rx.base_address,
         .vc2_receiver_channel_slots = vc2_rx.num_slots,
         .max_packet_size_bytes = static_cast<uint32_t>(router_config(port).channel_buffer_size_bytes),
-        .layout_fingerprint = layout_fingerprint(port),
-        .owns_plane = port.owns_plane ? 1u : 0u};
+        .layout_fingerprint = layout_fingerprint(port)};
 }
 
 InterDomainState get_inter_domain_state(const InterDomainPort& port) { return read_control(port).state; }

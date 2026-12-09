@@ -104,7 +104,7 @@ std::string to_text(const Side& s) {
         o << "port " << p.asic << " " << p.chan << " " << p.peer_asic << " " << p.peer_chan << " " << p.md.domain_id
           << " " << p.md.vc2_receiver_channel_addr << " " << p.md.vc2_receiver_channel_slots << " "
           << p.md.max_packet_size_bytes << " " << p.md.layout_fingerprint << " " << p.mesh << " " << p.chip << " "
-          << p.plane << " " << p.action << " " << p.md.owns_plane << "\n";
+          << p.plane << " " << p.action << "\n";
     }
     for (const auto& [asic, r] : s.rx) {
         o << "rx " << asic << " " << r.x << " " << r.y << " " << r.addr << " " << r.mesh << " " << r.chip << "\n";
@@ -123,7 +123,7 @@ void from_text(const fs::path& path, Side& s) {
             PortInfo p;
             in >> p.asic >> p.chan >> p.peer_asic >> p.peer_chan >> p.md.domain_id >> p.md.vc2_receiver_channel_addr >>
                 p.md.vc2_receiver_channel_slots >> p.md.max_packet_size_bytes >> p.md.layout_fingerprint >> p.mesh >>
-                p.chip >> p.plane >> p.action >> p.md.owns_plane;
+                p.chip >> p.plane >> p.action;
             s.ports.push_back(p);
         } else if (kind == "rx") {
             uint64_t asic = 0;
@@ -920,7 +920,7 @@ TEST(InterDomain, RelayingPlanes) {
             o << "port " << p.asic << " " << p.chan << " " << p.peer_asic << " " << p.peer_chan << " " << p.plane << " "
               << p.live << " " << p.owned << " " << p.md.domain_id << " " << p.md.vc2_receiver_channel_addr << " "
               << p.md.vc2_receiver_channel_slots << " " << p.md.max_packet_size_bytes << " " << p.md.layout_fingerprint
-              << " " << p.md.owns_plane << " " << p.split_owner << "\n";
+              << " " << p.split_owner << "\n";
         }
         for (const auto& [asic, r] : rx) {
             o << "rx " << asic << " " << r.x << " " << r.y << " " << r.addr << " " << r.mesh << " " << r.chip << "\n";
@@ -939,7 +939,7 @@ TEST(InterDomain, RelayingPlanes) {
                     RoutedPort q;
                     in >> q.asic >> q.chan >> q.peer_asic >> q.peer_chan >> q.plane >> q.live >> q.owned >>
                         q.md.domain_id >> q.md.vc2_receiver_channel_addr >> q.md.vc2_receiver_channel_slots >>
-                        q.md.max_packet_size_bytes >> q.md.layout_fingerprint >> q.md.owns_plane >> q.split_owner;
+                        q.md.max_packet_size_bytes >> q.md.layout_fingerprint >> q.split_owner;
                     all.push_back(q);
                 } else {
                     uint64_t asic = 0;

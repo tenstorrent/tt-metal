@@ -1151,8 +1151,7 @@ struct InterDomainRouterControl {
     uint32_t drained_packets;
     uint32_t connects;
     // a router owning a plane with a same-side aux router (scenario 3): nonzero while it splits onto the aux router,
-    // which the host sets when the aux router connects to a peer whose end owns a plane (else the split would land
-    // where nothing forwards it) and clears before it disconnects
+    // which the host sets when the aux router connects and clears before it disconnects
     uint32_t split_enabled;
     uint32_t padding0[1];
     uint32_t peer_marker;
