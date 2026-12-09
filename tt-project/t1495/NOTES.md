@@ -534,3 +534,11 @@ reboot -> launch both again (a new detach name each time).
   `handled`); W/CLIP -> measures, 8x difference video, the outcome by Addendum 18, clean-up, end notes to Quad;
   EXIT 143 or a chain gone after a reboot -> launch both again with the lines of this section under new names.
 - Budget: about $13 of $85 left after this run; the interim look and the clip's rows need more than that for two arms.
+- Coordinator's update of 17:11 EST 12-09 (Quad's note 9a7802e0d17737fe), acted on at 17:13 EST with this task's own
+  hold files in /home/smarton/fasth3/data/t1495 (go1495.sh reads `hold-<box>`, the text is the reason):
+  `hold-yyz2-c21u08` (nothing of ours until Quad's word: remove the file only on that word; N's first free read of
+  17:07 EST was dropped, N had taken nothing), `hold-yyz2-c31u02` (Quad's comparison about 19:25-22:00 EST; the
+  detached timer `hold1495c31` of run 6409 removes the file at 22:05 EST 12-09; after a reboot remove it by hand
+  once 22:00 EST is past or Quad said so), `hold-yyz2-d30u08` (no render there by the worker rules: a device lane).
+  f201 is not on the chain's list. So arm N can start only on yyz2-c31u02 after 22:05 EST when Quad's row reads
+  free twice, or on yyz2-d26u08 after arm W's clip (loop1495.sh N waits for W there).
