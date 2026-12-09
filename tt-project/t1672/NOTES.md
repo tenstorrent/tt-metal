@@ -122,3 +122,33 @@ branch (4bf18ea1f153 over main 87a83b29395d), both on one box inside one lock ho
   the n2 whole-clip means; section 7 = READ-1672.txt here: verdict, differences, gap, reconcile, ab-check, conclusion).
 - Next step: none for this task but the hand-off (result.json in the run folder, receipt for o569). Follow-ups: the repeat
   under level load (job body needs the soak's YIELDED wait of task 1667's job script), and the forwards read (his 0.08-0.18 s).
+
+## Run 6419, job 4 queued (18:06 EST 12-09)
+
+- Coordinator's update of 18:01 EST: the table needs one repetition the rule can count; ONE more both-tree job
+  after Quad's run on yyz2-d30u08 has ended (job 1 timed no clip and does not count against the limit; the rule
+  file RULE-1672.md stays as written). At most 600 s, preemptable.
+- `chain1672.sh` now goes on after job 3: `quiet()` (no lock; read-only: no live reliability.sh of a
+  traytest-land folder, twice 60 s apart, and 1-minute load under 8; deadline 5400 s, then exit 8 and no job),
+  then `run 4 t1672-j4 570 ho` (his tree first, then ours: the rule's next repetition, n4).
+  `table1672.py` reads repetition 4 (`out/ss1672o4`, `out/ss1672h4`, `jobs/t1672-j4/arms.txt`).
+- Launched detached as chain1672e (pid 355698), 18:05 EST:
+  log `tt-project/state/runs/6419/chain1672e.log`, rc `tt-project/state/runs/6419/chain1672e.rc`.
+  First reading 18:06 EST: `soak=0 load1=15.61` (Quad's run has ended; the load is falling).
+  Last reading: `/home/smarton/fasth3/data/t1672/chain/QUIET-last`. Job record: `.../chain/job-4.result`.
+- Wake check: `ttp detach --check .../state/runs/6419/chain1672e.rc` (or `tt-project/t1672/wait1672.sh`).
+- Next step at the wake (a new run; write result.json only to that run's folder):
+  1. `tail -n 8` of the chain log; `cat /home/smarton/fasth3/data/t1672/chain/job-4.result`.
+     rc 0 or 7 with clips: go on. Exit 8 (not quiet) or a device-open failure (a collision, no failure
+     record, no reset): launch the same chain again detached and hand off `waiting`.
+  2. `python_env/bin/python tt-project/t1672/table1672.py --out /home/smarton/fasth3/private/flash/timings/GAP-1672-d30u08.txt`
+     (it overwrites the file: sections 1-6), then bring `READ-1672.txt` up to date (n4 row, each tree's
+     1-minute load at start and end from `lane-yyz2-d30u08/jobs/t1672-j4/arms.txt`, the verdict by the
+     rule's exact text: n2 and n3 fail its load test, so n4 is at most one counting repetition; read the
+     rule's clause on fewer than two counting repetitions and say plainly what it counts) and append it
+     to the table file again as section 7.
+  3. `ttp progress report result "<quiet-box row>" --key d30u08-quiet`; the answer line says which stage
+     differences the rule counts; `ttp obligation receipt o569 ...`; result.json `done` with `message`
+     (under 800 characters) and follow-ups titled with measured seconds (forwards: his 14-30 ms a
+     forward ahead at equal 73,728 rows = 0.08-0.18 s a clip; arms on our tip only: bucketed as served,
+     MINIMAX_H3_DYNAMIC_LENGTH=1, softmax shift off; picture check before any default).

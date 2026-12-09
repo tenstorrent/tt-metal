@@ -437,7 +437,7 @@ def main():
 
     arms = load_arms(os.path.join(a.lane, "jobs"))
     spec = {}
-    for n in (1, 2, 3):
+    for n in (1, 2, 3, 4):
         o = os.path.join(a.lane, "out", "ss1672o%d" % n)
         h = os.path.join(a.lane, "out", "ss1672h%d" % n)
         fl = lambda x, n=n: os.path.join(a.lane, "jobs", "t1672-j%d" % n, "flash-%s.log" % x)

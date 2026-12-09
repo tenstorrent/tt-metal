@@ -253,4 +253,34 @@ case $r in 0 | 7) ;; *) end "job 2 ended $r: no further job" 6 ;; esac
 run 3 t1672-j3 570 oh
 r=$?
 [ $STOP = 0 ] || { say "stop asked: the chain ends here (a job not on record runs at the next launch)"; exit 7; }
-case $r in 0 | 7) end "DONE jobs 2 and 3" 0 ;; *) end "job 3 ended $r" 6 ;; esac
+case $r in 0 | 7) ;; *) end "job 3 ended $r" 6 ;; esac
+# Job 4 (coordinator's update of 18:01 EST 12-09: the loads of jobs 2 and 3 were 13 and 55 apart under Quad's run, so
+# ONE more both-tree job once that run has ended; job 1 timed no clip and does not count; RULE-1672.md is unchanged).
+# The wait holds no lock and only reads: no live reliability.sh of a traytest-land folder on the box (the check of
+# `soak` in t1667/job1667.sh; none of Quad's scripts called, none of its files written), twice 60 s apart, and the
+# 1-minute load under 8. Not quiet by the deadline (QUIET_WAIT, 5400 s): no job, exit 8.
+quiet() {
+  local v ok=0 dl=$(( $(date +%s) + ${QUIET_WAIT:-5400} ))
+  while :; do
+    [ $STOP = 0 ] || return 7
+    reach || return 7
+    v=$(timeout 30 $SSH $A 'n=0; for d in '${F%/*}'/traytest-land-*/relwork/log; do [ -s $d/reliability.pid ] || continue
+      p=$(head -n 1 $d/reliability.pid | cut -d" " -f1 | tr -dc 0-9); [ -n "$p" ] && [ -d /proc/$p ] || continue
+      case "$( { tr "\0" " " < /proc/$p/cmdline; } 2> /dev/null)" in *reliability.sh*) n=$((n + 1)) ;; esac; done
+      echo "soak=$n load1=$(cut -d" " -f1 /proc/loadavg)"' < /dev/null 2> /dev/null | tail -n 1)
+    echo "$(date +%s) $v" > $D/QUIET-last
+    case $v in
+      "soak=0 load1="*) if awk -v l="${v##*=}" 'BEGIN {exit !(l < 8)}'; then ok=$((ok + 1)); else ok=0; fi ;;
+      *) ok=0 ;;
+    esac
+    [ $ok -ge 2 ] && { say "the box is quiet: $v"; return 0; }
+    [ "$(date +%s)" -lt $dl ] || { say "not quiet by the deadline: $v"; return 8; }
+    sleep 60
+  done
+}
+quiet; q=$?
+case $q in 0) ;; 7) say "stop asked: the chain ends here (job 4 runs at the next launch)"; exit 7 ;; *) end "the box was not quiet by the deadline: job 4 not sent" 8 ;; esac
+run 4 t1672-j4 570 ho
+r=$?
+[ $STOP = 0 ] || { say "stop asked: the chain ends here (a job not on record runs at the next launch)"; exit 7; }
+case $r in 0 | 7) end "DONE job 4" 0 ;; *) end "job 4 ended $r" 6 ;; esac
