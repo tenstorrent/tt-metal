@@ -232,7 +232,6 @@ void HorizonFabricUnicastCommon(
 void HorizonConnectionManagerCommon(
     distributed::MeshDevice& src_device,
     distributed::MeshDevice& tgt_device,
-    ChipId src_chip,
     ChipId tgt_chip,
     uint32_t noc_pkt_type,
     bool with_state) {
@@ -438,24 +437,24 @@ TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshScatterWriteStateful) {
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerUnicastWrite) {
     for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
-        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE, false);
+        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], dst, NOC_UNICAST_WRITE, false);
     }
 }
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerUnicastWriteStateful) {
     for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
-        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE, true);
+        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], dst, NOC_UNICAST_WRITE, true);
     }
 }
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerScatterWriteStateless) {
     for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
-        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE, false);
+        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], dst, NOC_UNICAST_SCATTER_WRITE, false);
     }
 }
 
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerScatterWriteStateful) {
     for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
-        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE, true);
+        HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], dst, NOC_UNICAST_SCATTER_WRITE, true);
     }
 }
