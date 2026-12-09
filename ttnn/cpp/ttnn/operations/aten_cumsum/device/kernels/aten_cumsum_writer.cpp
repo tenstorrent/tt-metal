@@ -44,6 +44,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "aten_cumsum_alt_noc.hpp"
+#include "aten_cumsum_args.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #ifdef ROW0_COMPACT
 #include "api/dataflow/circular_buffer.h"
@@ -57,26 +58,28 @@ constexpr bool kIssueRotation = false;
 #endif
 
 void kernel_main() {
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t page_size = get_compile_time_arg_val(1);
-    constexpr uint32_t unit_stride = get_compile_time_arg_val(2);  // pages between scan steps of a unit
-    constexpr uint32_t scan_tiles = get_compile_time_arg_val(3);   // the scan axis' extent in tiles
-    constexpr uint32_t block_units = get_compile_time_arg_val(4);
-    constexpr uint32_t block_scan = get_compile_time_arg_val(5);
-    constexpr bool step_major = get_compile_time_arg_val(6) != 0;  // in-block slot s * units_valid + r (stream_outer)
-    constexpr auto out_args = TensorAccessorArgs<7>();
+    using namespace aten_cumsum;
+    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(dm_ct::CB);
+    constexpr uint32_t page_size = get_compile_time_arg_val(dm_ct::PAGE_SIZE);
+    constexpr uint32_t unit_stride =
+        get_compile_time_arg_val(dm_ct::UNIT_STRIDE);                             // pages between scan steps of a unit
+    constexpr uint32_t scan_tiles = get_compile_time_arg_val(dm_ct::SCAN_TILES);  // the scan axis' extent in tiles
+    constexpr uint32_t block_units = get_compile_time_arg_val(dm_ct::BLOCK_UNITS);
+    constexpr uint32_t block_scan = get_compile_time_arg_val(dm_ct::BLOCK_SCAN);
+    constexpr bool step_major = get_compile_time_arg_val(dm_ct::STEP_MAJOR) != 0;  // in-block slot s * units_valid + r
+    constexpr auto out_args = TensorAccessorArgs<dm_ct::COUNT>();
     constexpr uint32_t block_tiles = block_units * block_scan;
     constexpr uint32_t group_pages = scan_tiles * unit_stride;  // pages of unit_stride consecutive units' whole lines
 
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t start_unit = get_arg_val<uint32_t>(1);
-    [[maybe_unused]] const uint32_t core_units = get_arg_val<uint32_t>(2);  // 1 under ROW0_COMPACT
-    const uint32_t start_s = get_arg_val<uint32_t>(3);
-    const uint32_t core_s = get_arg_val<uint32_t>(4);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(writer_common::OUT_ADDR);
+    const uint32_t start_unit = get_arg_val<uint32_t>(writer_rt::START_UNIT);
+    [[maybe_unused]] const uint32_t core_units = get_arg_val<uint32_t>(writer_rt::CORE_UNITS);  // 1 under ROW0_COMPACT
+    const uint32_t start_s = get_arg_val<uint32_t>(writer_rt::START_S);
+    const uint32_t core_s = get_arg_val<uint32_t>(writer_rt::CORE_S);
     // Bank stagger (catalog bank_stagger; compiled in by ISSUE_ROTATION): each line's tiles are issued from position
     // issue_rot (mod the block's valid tiles), wrapping, so cores whose lines start on the same DRAM bank start on
     // different banks. Without the define the walk is the plain in-order one.
-    [[maybe_unused]] const uint32_t issue_rot = get_arg_val<uint32_t>(5);
+    [[maybe_unused]] const uint32_t issue_rot = get_arg_val<uint32_t>(writer_rt::ISSUE_ROT);
 
     const auto out_accessor = TensorAccessor(out_args, out_addr, page_size);
 #ifdef ALT_NOC_DATAFLOW
@@ -88,7 +91,7 @@ void kernel_main() {
         constexpr uint32_t cb_input_alt = get_compile_time_arg_val(alt_args + 2);
         constexpr uint32_t in_page_size = get_compile_time_arg_val(alt_args + 3);
         constexpr auto x_args = TensorAccessorArgs<alt_args + 4>();
-        const auto x_accessor = TensorAccessor(x_args, get_arg_val<uint32_t>(6), in_page_size);
+        const auto x_accessor = TensorAccessor(x_args, get_arg_val<uint32_t>(writer_rt::TAIL_X_ADDR), in_page_size);
         const uint32_t page_base = start_unit * scan_tiles + start_s;
         uint32_t b = 0;
         MaybeDeviceZoneScope("wr_alt_read");
@@ -123,7 +126,7 @@ void kernel_main() {
     {
         constexpr uint32_t cp_args = out_args.next_compile_time_args_offset();
         constexpr uint32_t cb_zero_page = get_compile_time_arg_val(cp_args + 0);
-        constexpr uint32_t sem_reserved = get_compile_time_arg_val(cp_args + 1);   // read split flags, see above
+        constexpr uint32_t sem_reserved = get_compile_time_arg_val(cp_args + 1);  // read split flags, see above
         constexpr uint32_t sem_landed = get_compile_time_arg_val(cp_args + 2);
         constexpr uint32_t sem_exch_done = get_compile_time_arg_val(cp_args + 3);
         constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(cp_args + 4);
@@ -139,10 +142,11 @@ void kernel_main() {
         const uint32_t n = core_s;
         const uint32_t pages = (n + lanes - 1) / lanes;
         const uint32_t page_base = start_unit * scan_tiles + start_s;  // the chunk's first tile (unit_stride 1)
-        const auto x_accessor = TensorAccessor(x_args, get_arg_val<uint32_t>(6), page_size);  // x: 32-bit, same page
-        const uint32_t pad_first = get_arg_val<uint32_t>(7);
-        const uint32_t pad_stride = get_arg_val<uint32_t>(8);
-        const uint32_t pad_count = get_arg_val<uint32_t>(9);
+        const auto x_accessor =
+            TensorAccessor(x_args, get_arg_val<uint32_t>(writer_rt::TAIL_X_ADDR), page_size);  // x: 32-bit, same page
+        const uint32_t pad_first = get_arg_val<uint32_t>(writer_rt::PAD_FIRST);
+        const uint32_t pad_stride = get_arg_val<uint32_t>(writer_rt::PAD_STRIDE);
+        const uint32_t pad_count = get_arg_val<uint32_t>(writer_rt::PAD_COUNT);
         volatile tt_l1_ptr uint32_t* reserved =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_reserved));
         volatile tt_l1_ptr uint32_t* landed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_landed));
@@ -181,7 +185,8 @@ void kernel_main() {
                             }
                             const uint32_t slot =
                                 mm * page_size + (r < 16 ? 0 : 2 * face_bytes) + (r & 15) * row_bytes + face_bytes;
-                            noc_async_read(x_accessor.get_noc_addr(page_base + t) + face_bytes, block_addr + slot, row_bytes);
+                            noc_async_read(
+                                x_accessor.get_noc_addr(page_base + t) + face_bytes, block_addr + slot, row_bytes);
                         }
                     }
                 }

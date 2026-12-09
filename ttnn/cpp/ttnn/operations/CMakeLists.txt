@@ -48,6 +48,7 @@ add_subdirectory(randn)
 add_subdirectory(uniform)
 add_subdirectory(aten_unary)
 add_subdirectory(aten_where)
+add_subdirectory(aten_cumsum)
 
 # Umbrella target for everything migrated into this file: ttnncpp links this
 # one target instead of enumerating these op libraries itself. Add/remove
@@ -86,6 +87,7 @@ target_link_libraries(
         TTNN::Ops::Uniform
         TTNN::Ops::AtenUnary
         TTNN::Ops::AtenWhere
+        TTNN::Ops::AtenCumsum
 )
 
 # target_link_libraries() alone is not enough: per the CMake docs, an OBJECT
@@ -130,4 +132,5 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Uniform>
         $<TARGET_OBJECTS:TTNN::Ops::AtenUnary>
         $<TARGET_OBJECTS:TTNN::Ops::AtenWhere>
+        $<TARGET_OBJECTS:TTNN::Ops::AtenCumsum>
 )

@@ -15,28 +15,30 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "aten_cumsum_args.hpp"
 
 void kernel_main() {
-    constexpr uint32_t cb_in = get_compile_time_arg_val(0);
-    constexpr uint32_t page_size = get_compile_time_arg_val(1);
-    constexpr uint32_t inner = get_compile_time_arg_val(2);
-    constexpr uint32_t D = get_compile_time_arg_val(3);
-    constexpr uint32_t T = get_compile_time_arg_val(4);
-    constexpr uint32_t UPW = get_compile_time_arg_val(5);
-    constexpr bool CARRY = get_compile_time_arg_val(6) != 0;
-    constexpr uint32_t WSTEPS = get_compile_time_arg_val(7);
-    constexpr uint32_t BLOCK_TILES = get_compile_time_arg_val(8);
-    constexpr uint32_t R = get_compile_time_arg_val(9);  // slab rows of the 64-row tile image (64 / 16 / 8 / 4)
-    constexpr auto x_args = TensorAccessorArgs<10>();
+    using namespace aten_cumsum;
+    constexpr uint32_t cb_in = get_compile_time_arg_val(slab_dm_ct::CB);
+    constexpr uint32_t page_size = get_compile_time_arg_val(slab_dm_ct::PAGE_SIZE);
+    constexpr uint32_t inner = get_compile_time_arg_val(slab_dm_ct::INNER);
+    constexpr uint32_t D = get_compile_time_arg_val(slab_dm_ct::D);
+    constexpr uint32_t T = get_compile_time_arg_val(slab_dm_ct::T);
+    constexpr uint32_t UPW = get_compile_time_arg_val(slab_dm_ct::UPW);
+    constexpr bool CARRY = get_compile_time_arg_val(slab_dm_ct::CARRY) != 0;
+    constexpr uint32_t WSTEPS = get_compile_time_arg_val(slab_dm_ct::WSTEPS);
+    constexpr uint32_t BLOCK_TILES = get_compile_time_arg_val(slab_dm_ct::BLOCK_TILES);
+    constexpr uint32_t R = get_compile_time_arg_val(slab_dm_ct::R);  // slab rows of the 64-row tile image
+    constexpr auto x_args = TensorAccessorArgs<slab_dm_ct::COUNT>();
     constexpr uint32_t S = 64 / R;  // slabs per tile
     constexpr uint32_t slab_bytes = page_size / S;
 
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t start_unit = get_arg_val<uint32_t>(1);
-    const uint32_t n_units = get_arg_val<uint32_t>(2);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(slab_dm_common::ADDR);
+    const uint32_t start_unit = get_arg_val<uint32_t>(slab_dm_rt::START_UNIT);
+    const uint32_t n_units = get_arg_val<uint32_t>(slab_dm_rt::N_UNITS);
     // Unit order: 0 = position-major (u = p * S + s); P > 0 = slab-major over P positions (u = s * P + p), so a core's
     // consecutive units are the same slab of consecutive positions (spread over DRAM banks).
-    const uint32_t P = get_arg_val<uint32_t>(3);
+    const uint32_t P = get_common_arg_val<uint32_t>(slab_dm_common::ORDER);
     const auto acc = TensorAccessor(x_args, x_addr, page_size);
 
     // Slab s of steps [k0, k0 + n) of position p into l1 (step k0 at its start).

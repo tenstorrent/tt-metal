@@ -49,6 +49,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "aten_cumsum_args.hpp"
 
 #ifdef TRISC_MATH
 #include "ckernel_addrmod.h"
@@ -540,14 +541,14 @@ void kernel_main() {
     static_assert(R == 64 || R == 16 || R == 8 || R == 4, "slab rows");
     static_assert(!CARRY || R <= 16, "carry mode: R <= 16");
 
-    const uint32_t n_units = get_arg_val<uint32_t>(0);
-    const uint32_t start_unit = get_arg_val<uint32_t>(1);
+    const uint32_t n_units = get_arg_val<uint32_t>(aten_cumsum::slab_compute_rt::N_UNITS);
+    const uint32_t start_unit = get_arg_val<uint32_t>(aten_cumsum::slab_compute_rt::START_UNIT);
     const EdgeGeom<R> geom{
-        get_arg_val<uint32_t>(2),
-        get_arg_val<uint32_t>(3),
-        get_arg_val<uint32_t>(4),
-        get_arg_val<uint32_t>(5),
-        get_arg_val<uint32_t>(6)};
+        get_common_arg_val<uint32_t>(aten_cumsum::slab_compute_common::W_TILES),
+        get_common_arg_val<uint32_t>(aten_cumsum::slab_compute_common::H_TILES),
+        get_common_arg_val<uint32_t>(aten_cumsum::slab_compute_common::W_TAIL),
+        get_common_arg_val<uint32_t>(aten_cumsum::slab_compute_common::H_TAIL),
+        get_common_arg_val<uint32_t>(aten_cumsum::slab_compute_common::ORDER)};
 
     compute_kernel_hw_startup(cb_in, cb_out);
     copy_init(cb_in);
