@@ -46,9 +46,7 @@ constexpr bool _llk_unpack_A_address_on_unpacker_A_()
  *
  * Unpacker B is checked only when it both holds the operand's address (see
  * @ref _llk_unpack_A_address_on_unpacker_A_) and unpacks it from L1: broadcasts, and acc_to_dest with
- * DEST_TO_SRCA. acc_to_dest without DEST reuse also routes the address to unpacker B, but the
- * transpose-of-faces MOP that transpose_init configures with it unpacks only SrcA (SrcB is zeroed),
- * and its paired per-tile unpack uses acc_to_dest = false, so unpacker A is checked there.
+ * DEST_TO_SRCA.
  *
  * @tparam BType: Broadcast type, values = <NONE/COL/ROW/SCALAR>
  * @tparam acc_to_dest: Accumulate the operand into the dest register rather than overwriting it.
