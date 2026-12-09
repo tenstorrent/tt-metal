@@ -154,3 +154,28 @@ Obligation o634: progress recorded 00:47 EST; the chain reports each job (`ttp p
 - The lane is in use: out/fl1620f0, out/t1612-flash, out/dec1592 on the box; job1620.sh ran there at 03:58 EST.
 - Ledger: change #8450 (folder, undo `ssh yyz2-d30u08 rm -rf /mnt/raid/smarton/fasth3-d30u08`, ends 2026-12-15).
 - Nothing of this task runs any more (every rc file of runs 6014, 6038, 6118 is written).
+
+## Run 6151 (2026-12-09 from 04:05 EST): device check of ltx-rt 2b2e9aef9905 (coordinator's updates of 04:03 and 04:15 EST)
+
+- Asked: in one job under the lane lock, at most 600 s: (a) the proof request (Flash 10 s first + last, seed 44) on the
+  tip tree, bytes against blx04 job 343, and which decoder path it takes; (b) the Flash 10 s text clip 1344x768, seed
+  44, as served, twice warm, with the split (forwards, decode, rest) and the host load; the text row set beside task
+  1612's rows on tree a29b7b89691c on this box (14.16 / 14.26 s, decode 1.75 s; fidelity off 13.69 / 13.84 s, 1.27 s).
+- No new build: `fasth3-build --key 2b2e9aef9905` is a29b7b89691c, already on the box. Staged tree-2b2e9aef9905 with
+  `stage1588.sh tree 2b2e9aef9905 a29b7b89691c`, `box1588.sh check` gave IMPORT_OK, env file tasks/tip-2b2e9aef9905.env
+  (T1588_BUILD=1, T1588_TREE=tree-2b2e9aef9905).
+- Driver (drive_flash1588.py, in/drive_flash.py on the box, sha256 0925f99a5fef802f): a token may end `-r2`..`-r9` (the
+  same request again under its own name) and each record has `decoder_fidelity` (null: each op's own, the first +
+  last path; `attn`: HiFi4 on the decoder's attention only). No earlier token's clip changes.
+- By the code at the tip (`MiniMaxH3Pipeline._decoder_fidelity`): with H3_VAE_DECODER_MM_FIDELITY unset a first + last
+  request keeps each op's own fidelity (so its bytes should not move); every other request decodes at `attn`.
+- Chain: `tt-project/t1588/tip2b1588.sh 2b2e9aef9905`, detached in run 6151 as tip2b1588 (pid 1857349), log and rc
+  `tt-project/state/runs/6151/tip2b1588.{log,rc}`; label flashon-d30v, plan
+  `wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,wmos-n243-f6-t-s44,mos-n243-f6-t-s44,mos-n243-f6-t-s44-r2`. Rows:
+  `/home/smarton/fasth3/data/t1588/ROWS-tip2b.txt` (rows2b1588.py; last line `ROWS tip 2b2e9aef9905: ...`). Text rows at
+  a load over 16 are taken again in a new job, at most two more times. rc 0: bytes equal and two text rows count;
+  7: bytes differ; 9: no two rows at a load of 16 or less; 5, 6, 8, 90: a `FIRST: tip 2b2e9aef9905 fails:` line.
+- Next step once the rc file exists: read the log's last lines and ROWS-tip2b.txt, write the reconcile line (per-step
+  x 6 + stages = whole call, residue named) and the gap line (13.54 s for Flash 10 s text, 8.0 s for the 10 s stream
+  clip; open cuts from /home/smarton/fasth3/private/flash-cuts/FLASH-CUTS-1606.txt; this box's seconds are never set
+  beside blx04's), bring READY's tip paragraph (all three copies) up to date, tp-commit, hand off done.
