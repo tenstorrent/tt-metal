@@ -180,3 +180,13 @@ def test_empty_predictions_or_ground_truth():
     assert calculate_ap([], [[{"class": 1, "bbox": [10.0, 10.0, 20.0, 20.0]}]]) == 0.0
     assert calculate_ap([{"class": 1, "confidence": 0.9, "bbox": [10.0, 10.0, 20.0, 20.0]}], []) == 0.0
     assert calculate_ap([{"class": 1, "confidence": 0.9, "bbox": [10.0, 10.0, 20.0, 20.0]}], [[]]) == 0.0
+
+
+def test_overlapping_classes_match_their_own_ground_truth():
+    bbox = [0.5, 0.5, 0.2, 0.2]
+    ground_truth = [[{"class": 0, "bbox": bbox}, {"class": 1, "bbox": bbox}]]
+    predictions = [
+        {"class": 0, "bbox": bbox, "confidence": 0.9, "image_id": 0},
+        {"class": 1, "bbox": bbox, "confidence": 0.8, "image_id": 0},
+    ]
+    assert abs(calculate_ap(predictions, ground_truth) - 1.0) < 1e-6

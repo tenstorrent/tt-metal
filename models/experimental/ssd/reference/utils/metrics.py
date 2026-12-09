@@ -38,7 +38,7 @@ def calculate_iou(box1, box2):
     return iou
 
 
-# Compute Average Precision (AP) for a single class
+# Compute Average Precision (AP) across supplied detections
 def calculate_ap(predictions, ground_truth, iou_threshold=0.5):
     """VOC 11-point AP. ground_truth is a list of per-image GT lists; a prediction may carry
     "image_id" (index into ground_truth) to restrict matching to its own image. Each GT object
@@ -58,21 +58,18 @@ def calculate_ap(predictions, ground_truth, iou_threshold=0.5):
         image_id = prediction.get("image_id")
         images = [image_id] if image_id is not None else range(len(ground_truth))
 
-        # Match prediction with ground truth with highest IoU
+        # Select the same-class ground truth with the highest IoU.
         for j in images:
             for k, gt in enumerate(ground_truth[j]):
+                if gt["class"] != prediction["class"]:
+                    continue
                 iou = calculate_iou(prediction["bbox"], gt["bbox"])
                 if iou > iou_max:
                     iou_max = iou
                     gt_match = (j, k)
 
-        # True positive if IoU exceeds threshold, class matches and that GT is not already matched
-        if (
-            gt_match is not None
-            and iou_max >= iou_threshold
-            and prediction["class"] == ground_truth[gt_match[0]][gt_match[1]]["class"]
-            and gt_match not in matched
-        ):
+        # Each ground-truth object can account for one true positive.
+        if gt_match is not None and iou_max >= iou_threshold and gt_match not in matched:
             true_positives[i] = 1
             matched.add(gt_match)
         else:
