@@ -434,7 +434,8 @@ def test_sum_bf8b_partial_sums_cancel(device, dim, expected):
 
 
 @pytest.mark.parametrize("shape, dim", [((1, 1, 64, 32), [2, 3]), ((64, 32), None), ((2, 3, 64, 32), [-2, -1])])
-def test_sum_bf8b_hw_partial_sums_cancel(device, shape, dim):
+@pytest.mark.parametrize("op, expected", [(ttnn.sum, 320.0), (ttnn.mean, 320.0 / (64 * 32))])
+def test_sum_bf8b_hw_partial_sums_cancel(device, shape, dim, op, expected):
     # W sums of 330 and -320 per row: an H+W reduce must keep the W partials wide, or 330 packs to 332 in bfloat8_b
     # and the total comes out 384 instead of 320 per (N, C) slice.
     rows = torch.zeros(64, 32)
@@ -443,6 +444,5 @@ def test_sum_bf8b_hw_partial_sums_cancel(device, shape, dim):
     x = rows.expand(*shape).contiguous()
     input_tensor = ttnn.from_torch(x, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
 
-    output = ttnn.sum(input_tensor) if dim is None else ttnn.sum(input_tensor, dim=dim, keepdim=True)
-
-    assert torch.equal(ttnn.to_torch(output).float().unique(), torch.tensor([320.0]))
+    output = op(input_tensor, dim=dim, keepdim=True)
+    assert torch.equal(ttnn.to_torch(output).float().unique(), torch.tensor([expected]))
