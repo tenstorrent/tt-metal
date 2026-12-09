@@ -154,11 +154,11 @@ def arm_text(m, key, row, ref):
             pat, "" if pat == d["expect"].get(arm) else ", expected %s" % d["expect"].get(arm), row["call"], len(cs))
         if ref and ref is not row and ref["call"]:
             out += " (%+.2f s against as served)" % (row["call"] - ref["call"])
-        out += " = encodes %.2f + set-up %.2f + forwards %.2f (steady forward: %s) + denoise other %.2f + decode %.2f (device %.2f, joining %.2f) + other %.2f." % (
+        out += " = encodes %.2f + set-up %.2f + forwards %.2f (steady forward: %s) + denoise other %.2f + decode %.2f (device %.2f, joining %.2f) + other %.2f; 1-minute host load %.0f to %.0f." % (
             mean(cs, lambda c: c["enc"]), mean(cs, lambda c: c["parts"]["set-up"]), mean(cs, lambda c: c["parts"]["forwards"]),
             st or "none", mean(cs, lambda c: c["parts"]["denoise other"]), mean(cs, lambda c: c["dec"]),
             mean(cs, lambda c: c["parts"]["decode device"]), mean(cs, lambda c: c["parts"]["decode joining"]),
-            mean(cs, lambda c: c["parts"]["other"]))
+            mean(cs, lambda c: c["parts"]["other"]), min(c["load"] for c in cs), max(c["load"] for c in cs))
     else:
         out += ": no timed clip kept."
     fl = row["flick"]

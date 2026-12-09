@@ -136,3 +136,18 @@ sent with `ttp note --to sulphur`; (3) the hand-off: `waiting` on
 `ttp detach --check tt-project/state/runs/6026/chain1586.rc` until `CHAIN1586 DONE`, then the final table, the pass
 line per arm, each shortcut's share of the 5 s and 2.5 s, and tree 48f9f6a47a13 only if the S rows differ from
 sulphur's 12-07 rows (20.0 s; 12.5-12.7 s) by over 0.5 s.
+
+## State at 01:11 EST 12-09 (run 6026, after its 4th compaction)
+- blx04 job 368 (arm a, `splithf1`: HyperFlow text as served, then low-res first stage alone) submitted 01:04:52 EST,
+  ended 01:10:25 EST, completed exit 0. First as-served timed clip (seed 42): 19.674 s, pattern `dddddddd`, steady
+  forward about 2.24 s, host load 58-65 (high). Close to sulphur's 12-07 row (20.0 s): tree 48f9f6a47a13 not needed.
+- The chain runs `rows1586.sh splithf1` after each job: ROWS note, o634/o636 progress, o636 split-rows receipt
+  (`rows-splithf1.posted`, `rows.receipt`, `/home/smarton/fasth3/data/t1586/rows-splithf1.txt` and `.err`).
+- rows1586.py now puts the 1-minute host load (min to max) in each arm's ROWS line.
+- Updates of 01:04 EST (message id 4379, order o634): blx04 keeps job 1; jobs 2-4 go to the first READY yyz2 lane if
+  blx04 still refuses at 01:30 EST. Lane state at 01:06 EST: no READY marker on c21u08, d30u08 or d26u08, and the lane
+  job script (t1588 job1588.sh) runs only the Flash driver: drive1586.py needs a lane runner of its own (tree
+  632e733c6260 staged, HyperFlow 8-step and LightX2V cache leaves built). Not set up; a follow-up.
+- Switch paragraph sent to sulphur (queued as 20edec9987baba62), text in `switch-note.txt` (commit 2015abf56798).
+- Next: read rows-splithf1.txt, check the L arm pattern is `LLdddddd`; at 01:30 EST look at blx04 job b and the READY
+  markers; hand off by 02:15 EST (`waiting` on the chain's detach check, wake_tier standard).
