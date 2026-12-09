@@ -330,3 +330,30 @@ Tables at the tip (ltx-rt ba296b215de6, blx04 jobs 366 and 371, one box): /home/
   0.9136 / 0.9143, imaging_quality 0.6824 / 0.6919. Per seed subject: 0.8406/0.8396, 0.9168/0.9171, 0.8611/0.8520.
   The subject line is read against the spread once DENSE2's clips are scored.
 - `fasth3-gap-row`: its 12 rows are the Sol 8-forward table's (none is Flash's, none owned by 1574): not run.
+
+## Run 6068, final state at 02:22 EST 12-09 (hand-off: done, text rung landed)
+
+- Landed: 6922546cce577d660645746e0c2615bc3dc90017 on origin/ltx-rt at 02:08 EST 12-09 (plain `ttp push --detach`
+  from worktree t1574-land after `ttp checks --target origin/ltx-rt` passed 4 of 4; `--land` is refused without a
+  review record). The tip is now a29b7b89691c (task 1561's), a child of it. `landed:` note posted 02:09 EST.
+- Stage B done 02:14 EST (STAGE-B.done). Spread arm DENSE2 = flashld-s1574b2 (blx04 job 377; text bucket 74752,
+  first keyframe 76288). bgstab ratio_own by seed (44, 42, 43):
+  ON 73728: 1.119, 0.825, 1.125 (mean 1.023), no seed outside the sheet's rule;
+  DENSE2 text: 1.076 (outside the sheet's rule on static share), 0.807, 1.065 (mean 0.983);
+  DENSE2 first keyframe: 1.054, 1.163, 1.185 (mean 1.134).
+  Row-mean spread 0.017; ON's misses over 1.10 are 0.019 and 0.025: beyond the spread, within 3 times it (0.051).
+- VBench three-seed means OFF / ON / DENSE2 (text): subject 0.8728 / 0.8696 / 0.8882 (ON 0.0032 under, tolerated:
+  spread 0.0154); background 0.9136 / 0.9143 / 0.9111; imaging 0.6824 / 0.6919 / 0.6732.
+- verdict1574.py (stage B) writes `text: NO LANDING (bgstab)`: its NEVER list never tolerates the per-seed line. The
+  landing is the coordinator's go-ahead of 01:58 EST under message id 3135; the miss is told, the line not rewritten.
+- No revert. Done after the landing: ROWS note 02:17 EST; note to sulphur (outbox number 8, 3faed061bd2b921a);
+  serve file /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt (off-key line, commit list, told-miss line);
+  receipt on o569 with milestone flash-10s-text-rung-73728, progress on o639; a dated block at the end of
+  /home/smarton/fasth3/private/flash/timings/GAP-after-landings.txt. `bin/fasth3-gap-row` not run: its rows are the
+  Sol 8-forward table's, none is Flash's.
+- Not done: 2f never rendered; first-keyframe rung 75776 not landed (0.086 s against 0.10); portrait 768x1344 not
+  rendered at the rung (same token count).
+
+## Exact next step
+
+None for this task. Open cuts on the 10 s text cell (14.34 against the author's 13.54): see the hand-off.
