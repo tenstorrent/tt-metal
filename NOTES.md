@@ -246,3 +246,33 @@ Done in this segment:
    tip1574/pairs1574/ (videos and crops must agree with a number before it is quoted).
 3. Text passes (gain line at the tip; picture lines, a miss only inside the spread of s2 once stage B is there):
    land H1'' alone as step 4 of the section above. Else no landing; rows and pairs to the coordinator.
+
+## Run 6039, state at 01:15 EST 12-09 (wake on the lanes updates of 00:55, 01:00 and 01:10 EST)
+
+- No lane is READY (01:10 EST: yyz2-d30u08, yyz2-c21u08, yyz2-d26u08 have no READY file; checked by ssh, the
+  marker is on the lane box, not on blx04). Nothing moved. o634 as restated (msg 4386): blx04 only for a job that can
+  run nowhere else. x1 is the second arm of a pair whose first arm (b2, job 366, 01:01 EST) was measured on blx04, so
+  it stays there, in turn (device-lint's guard), one job of at most 600 s. s2 (spread) pairs with b2 too.
+- chain1574b (pid 932295) alive: b2 done (10 clips under flashon-b21574), x1 refused every 5 min while another FastH3
+  job is there. post1574b (pid 1070828) alive, waits for x1's completed job, then writes tip1574/STAGE-A.done.
+- post1574b.sh is committed in the root (c1ad964a0f6e); `tp-commit --check` lists nothing of t1574.
+- ltx-rt moved to 6277c21c0798 (test-only: test_policy_minimax_h3.py). Land worktree ../t1574-land now holds the text
+  commit alone on that tip: 6b6766eff046424396da4225a401138de27e2848 (3+1 code lines, 6+3 test lines; 38 CPU tests
+  pass; `git diff d055588528e0 6b6766eff046 -- . ':!models/tt_dit/tests'` is empty, so the device rows of x1 on
+  d055588528e0 are rows of the code to be pushed). First-keyframe commit kept as local branch
+  `t1574-h2-first-keyframe` (b74c99b425c9), not to land.
+- Cells: 2c = x1 at the exact head (floor flag picks the same blocks, CPU check); 2f not rendered (cell missed; equals
+  2e in programs by the same CPU check).
+
+## Exact next step
+1. Wait: tip1574/STAGE-A.done (or STAGE-B.done, or post1574b gone).
+2. Read R/tip1574/TIME-1574.txt, QUAL-1574.txt, VERDICT-1574.txt, R/BYTES-1574b.txt (R=/home/smarton/fasth3/data/t1526);
+   look at one sheet per seed from tip1574/pairs1574/ before quoting a picture number.
+3. Text passes (gain >= 0.30 s at the tip; picture lines hold, a miss counts only if outside s2's spread, which needs
+   STAGE-B): in ../t1574-land `git fetch origin ltx-rt && git rebase origin/ltx-rt` if the tip moved (say what the
+   tip's commits touch), `ttp slop --diff origin/ltx-rt..HEAD`, `ttp push --detach --land`, hand off waiting on its
+   retry_when. After the push: `ttp note "landed: <full sha> ..."`, `bin/fasth3-gap-row`, note to sulphur (rung 73728,
+   serves Flash 10 s text requests 768x1344 and 1344x768 up to its token cap, one more trace to warm, rows),
+   /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt (o635), `ttp obligation receipt o569`.
+   Text misses: no landing; rows and pairs to the coordinator.
+4. A lane READY before s2 has run: s2 may stay on blx04 (pairs with b2 by bytes) only in turn; do not add jobs there.
