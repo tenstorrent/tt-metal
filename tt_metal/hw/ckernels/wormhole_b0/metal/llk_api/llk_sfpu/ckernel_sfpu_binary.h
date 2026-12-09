@@ -166,6 +166,11 @@ inline void calculate_sfpu_binary(
     if constexpr (BINOP == BinaryOp::XLOGY) {
         // XLOGY takes the full accurate log (the same path the log op uses), computed first so
         // only the log stays live across it: log(1) is exactly 0 and xlogy(x, 1) is exactly 0.
+        // The accurate log leaves only one LREG free to hold an RNE constant across the loop.
+        sfpi::vUInt rne_bias;
+        if constexpr (!is_fp32_dest_acc_en) {
+            rne_bias = kBf16RneBias;
+        }
         for (int d = 0; d < ITERATIONS; d++) {
             // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
             constexpr std::uint32_t dst_tile_size_sfpi = 32;
@@ -187,8 +192,7 @@ inline void calculate_sfpu_binary(
             v_if((in1 < 0.0f) || (in1 == nan)) { product = nan; }
             v_endif;
             if constexpr (!is_fp32_dest_acc_en) {
-                // software RNE approach:
-                product = float32_to_bf16_rne(product);
+                product = float32_to_bf16_rne(product, rne_bias, kBf16RneMask);
             }
             sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = product;
             sfpi::dst_reg++;
