@@ -40,7 +40,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import ple as plem
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import ple_rows as plr
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import sp4
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill.moe import CALL, PrefillMoe, PrefillMoeOpts
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_prefill import PrepStore, QsaPrefill
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_prefill import PrepStore, QsaPrefill, rows_kwargs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import Unit
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -270,6 +270,9 @@ class LayerPF:
                 kw["mask_chunks"] = tuple(int(x) for x in os.environ["QWEN4_PF_MASK_CHUNKS"].split(","))
             p0_on = os.environ.get(P0_ENV, "1") == "1"
             kw["expand"] = os.environ.get(EXPAND_ENV, "repeat" if p0_on else "matmul")
+            kw.update(
+                rows_kwargs(os.environ.get(KEEP_PREP_ENV, "0") == "1")
+            )  # P4: QWEN4_PF_QSA_ROWS=1 -> the sparse regime through sparse_sdpa index rows
             if (
                 p0_on
             ):  # the tables depend on (p0, n) and the pool shape only: one store per device view, shared by its QSA layers
@@ -533,13 +536,24 @@ class Sp4Ops:
                 f"p0_tables chunk{ci.chunk.index} stores={len(stores)} builds={sum(x.builds for x in stores)} hits={sum(x.hits for x in stores)} qsa_layers={len(qps)} expand={qps[0].expand} free={int(free)}",
                 flush=True,
             )
+            if any(q.rows for q in qps):  # the P4 window's gate: one rows-table build per chunk, (layers - 1) hits
+                print(
+                    f"p4_rows chunk{ci.chunk.index} builds={sum(x.rows_builds for x in stores)} hits={sum(x.rows_hits for x in stores)} qsa_layers={len(qps)}",
+                    flush=True,
+                )
         for x in stores:
-            x.builds = x.hits = 0
+            x.builds = x.hits = x.rows_builds = x.rows_hits = 0
         persist_guard.trace(
             f"chunk{ci.chunk.index} end before free (QSA tables)", self.io
         )  # DRAM with the chunk's tables alive; the next line's delta = what the free returned
         for q in qps if free else ():
             q.free_prepared()
+        for (
+            q
+        ) in (
+            qps
+        ):  # P4: request-bound rows tables never outlive their chunk (P0 off / kept position tables do not apply to them)
+            q.free_rows()
         persist_guard.trace(f"chunk{ci.chunk.index} end (QSA tables {'freed' if free else 'kept'})", self.io)
 
     def free_request(self):
