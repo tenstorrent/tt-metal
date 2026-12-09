@@ -155,6 +155,8 @@ ALWI void sub_unary_tile_int32(uint32_t idst, uint32_t param1) {
         param1));
 }
 
+// Quasar has no UInt32 data format and no integer multiply by a scalar.
+#ifndef ARCH_QUASAR
 // clang-format off
 /**
 * Performs element-wise add operation with uint32 scalar, wrapping modulo 2^32. The DST
@@ -263,6 +265,7 @@ ALWI void mul_unary_tile_uint32(uint32_t idst, uint32_t param1) {
  * Please refer to documentation for mul_unary_tile_int32 and mul_unary_tile_uint32.
  */
 ALWI void mul_unary_int32_tile_init() { MATH(SFPU_UNARY_INIT_FN(unused, sfpu::mul_int32_unary_init, (APPROX))); }
+#endif  // !ARCH_QUASAR
 
 /**
  * Please refer to documentation for any_init.
