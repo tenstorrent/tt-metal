@@ -55,3 +55,15 @@ def test_cli(tmp_path):
     env = {**os.environ, ci_failure.RECORDS_ENV: str(tmp_path), "PYTHONPATH": str(REPO)}
     subprocess.run([sys.executable, "-m", "models.common.ci_failure", "TTFT", "GATE", "FAIL"], env=env, check=True)
     assert records(tmp_path) == ["TTFT GATE FAIL\n"]
+
+
+def test_cli_direct_file_without_pythonpath(tmp_path):
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    env[ci_failure.RECORDS_ENV] = str(tmp_path)
+    subprocess.run(
+        [sys.executable, str(REPO / "models" / "common" / "ci_failure.py"), "TTFT", "GATE", "FAIL"],
+        env=env,
+        cwd=tmp_path,
+        check=True,
+    )
+    assert records(tmp_path) == ["TTFT GATE FAIL\n"]
