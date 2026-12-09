@@ -526,7 +526,7 @@
 # SC1 (single BH Galaxy) fabric perf
 # ============================================================================
 # Same ubench as the LB / QB2 entries in fabric_perf_tests.yaml. Gates on
-# golden_*_summary_blackhole_galaxy.csv (a missing golden is skipped). The
+# golden_*_summary_blackhole_blackhole_galaxy.csv (<arch>_<cluster type>). The
 # summary CSVs are copied into $PIPELINE_DIR so the "Upload logs" artifact
 # carries them for (re)generating goldens. No TT_METAL_DEVICE_PROFILER: the
 # exabox build is not Tracy-enabled and any value of it is fatal there.
@@ -543,7 +543,7 @@
     '
   skus:
     bh_sc1:
-      timeout: 15
+      timeout: 8  # test step ~4m45s on 4 runs (setup is outside this step)
   owner_id: U08FXFFH7L0 # Abhishek Agarwal
   team: scaleout
   budget_type: e2e
