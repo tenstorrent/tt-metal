@@ -282,7 +282,6 @@ void HorizonConnectionManagerCommon(
         static_cast<uint32_t>(with_state),
     };
 
-    auto src_node = tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, src_chip);
     auto dst_node = tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, tgt_chip);
 
     const KernelSpecName SENDER{"mesh_cm_sender"};
