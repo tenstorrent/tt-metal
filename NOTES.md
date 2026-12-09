@@ -103,11 +103,11 @@ See the end of this file ("State now").
   if the rule holds with the wall patch line and the 10 s decode adds at most 0.25 s. Else report the rows, change
   nothing (4d95a9387816 stays on the branch), `ttp obligation receipt o569`.
 
-## State now (03:10 EST 12-09, run 6112): the three-arm job goes to yyz2-c21u08
+## State now (03:00 EST 12-09, run 6112): the three-arm job goes to yyz2-c21u08
 - Spec updates of 02:36 and 02:50 EST: all three arms (attn, hifi4, off) in one job on the first READY lane, which is
-  yyz2-c21u08 (READY since 02:38 EST, task 1593). Host load there was 42.6 at 03:05 EST (task 1542's CPU render), so
+  yyz2-c21u08 (READY since 02:38 EST, task 1593). Host load there was 42.6 at 02:57 EST and 31.8 at 03:00 EST (task 1542's CPU render), so
   its seconds rows are first reads: take them again on a lane at load <= 16 before a default lands. Picture rows
-  (bytes) do not depend on load. d30u08 had no READY at 03:08 EST (load 5.9); d26u08 takes no rows.
+  (bytes) do not depend on load. d30u08 had no READY at 02:58 EST (load 5.9); d26u08 takes no rows.
 - The old chain `chain1592b` (run 6032, d30u08 only) was stopped by me while it only waited (rc file 137).
 - `tt-project/t1592/job1592.sh` and `chain1592.sh` now take the lane (commit 36538185b570):
   `chain1592.sh c21u08|d30u08`; data under `/home/smarton/fasth3/data/t1592/<lane>/{chain,out/dec1592}`, rows under
@@ -119,3 +119,6 @@ See the end of this file ("State now").
 - On the wake: as in the 01:50 section, per lane. Judge by the 02:36 update: the variant that keeps the HiFi4 landing's
   picture rows at the lowest seconds lands as one small commit with an off value (rule of message id 3135: a small
   first-pass miss does not hold the landing; numbers told, off key named). Task 1612 has the plain on/off pair.
+- 03:00 EST: staged on c21u08 (stage1592c rc 0; sha256 prefixes ref 4a13ecb0e821, m10 b02876cda1aa equal local), all 15
+  required paths present. Both chains started in run 6112; c21u08's read READY and waits on `ttp lock yyz2-c21u08`
+  (held by task 1616, 4 waiting). d30u08's waits for READY. No decode job has run yet: no rows, no seconds.
