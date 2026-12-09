@@ -155,6 +155,9 @@ class PrepStore:
         self.prep: dict = {}
         self.expm: dict = {}
         self.sig = self.cos = self.sin = None
+        self.builds = (
+            self.hits
+        ) = 0  # prepare() misses / hits since the last reset (``Sp4Ops.end_chunk`` logs and resets them: one build + (layers - 1) hits per chunk = shared)
 
     def claim(self, sig, cos, sin):
         """Layers may only share tables they would build identically: the first layer fixes (sig, cos, sin), later ones must match (a wrong shared table is silent corruption, so it is a hard error)."""
@@ -272,9 +275,6 @@ class QsaPrefill:
             store if store is not None else PrepStore()
         )  # shared by the layers of a device view (P0) or private
         self.expand, self._expm = expand, self._store.expm
-        self._store.claim(
-            (s.ctx, s.ratio, s.topk, s.block_rows, s.idx_heads, s.idx_dim, sdpa_chunk, expand, sparse), cos_tab, sin_tab
-        )
         self.ckc_norm = chain.ckc
         self.ckc_exp = ttnn.init_device_compute_kernel_config(
             dev.arch(),
@@ -292,6 +292,7 @@ class QsaPrefill:
         )
         self.sdpa_chunk = sdpa_chunk
         self.sparse = sparse  # True: contexts beyond DENSE_CTX run the top-512-block selection (indexer_score_dsa + topk + scatter mask)
+        self._store.claim(self._sig(), cos_tab, sin_tab)
         self.idx_kw = (
             {}
             if idx_pc is None
@@ -314,6 +315,22 @@ class QsaPrefill:
         self._prep: dict = self._store.prep
         self.t: dict = {}
 
+    def _sig(self) -> tuple:
+        """Everything ``prepare`` reads besides (p0, t, vision) and the RoPE rows: layers may share a ``PrepStore`` only if this is equal (``dev`` included: tables are device tensors of one mesh)."""
+        s = self.s
+        return (
+            s.ctx,
+            s.ratio,
+            s.topk,
+            s.block_rows,
+            s.idx_heads,
+            s.idx_dim,
+            self.sdpa_chunk,
+            self.expand,
+            self.sparse,
+            id(self.dev),
+        )
+
     # ------------------------------------------------------------------ host-built per-chunk constants
     def _pad_rows(self, t: int) -> int:
         """Rows of the padded chunk: the SDPA chunk multiple once T reaches it, else the next tile."""
@@ -325,7 +342,9 @@ class QsaPrefill:
         """
         key = (p0, t) if vision is None else (p0, t, id(vision))
         if key in self._prep:
+            self._store.hits += 1
             return self._prep[key]
+        self._store.builds += 1
         s = self.s
         tp = self._pad_rows(t)
         if p0 + t > s.ctx - 1:

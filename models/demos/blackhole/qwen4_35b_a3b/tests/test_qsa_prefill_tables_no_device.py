@@ -74,7 +74,7 @@ def layer(store=None, ctx=CTX, expand="repeat"):
     q.cos = q.sin = torch.zeros(ctx + 256, 64)
     q._store = store if store is not None else PrepStore()
     q._prep, q._expm = q._store.prep, q._store.expm
-    q._store.claim((ctx, 4, 512, q.s.block_rows, 4, 128, 256, expand, True), q.cos, q.sin)
+    q._store.claim(q._sig(), q.cos, q.sin)
     return q
 
 
@@ -253,3 +253,28 @@ def test_ops_end_chunk_frees_the_tables_unless_p0_off_or_kept(dev, monkeypatch):
     assert not shared.prep and dev.freed and all(t.freed == 1 for t in dev.alloc)
     build(qs, chunks(15999)[1:2])  # the next chunk starts from nothing
     assert len(shared.prep) == 1
+
+
+def test_end_chunk_logs_the_build_counts_and_marks_before_and_after_the_free(dev, monkeypatch, capsys):
+    """The window's G2b: shared = 1 store, 1 build, 9 hits per chunk (counters reset per chunk); the old order = 10 stores, 10 builds; the DRAM marks bracket the free."""
+    monkeypatch.setenv(sp4_dev.persist_guard.TRACE_ENV, "1")
+    marks = []
+    monkeypatch.setattr(sp4_dev.persist_guard, "trace", lambda what, io: marks.append(what))
+    ci = lambda i: SimpleNamespace(chunk=SimpleNamespace(index=i))  # noqa: E731
+    shared = PrepStore()
+    qs = [layer(shared) for _ in range(10)]
+    o = ops([SimpleNamespace(qp=q) for q in qs])
+    for i, chunk in enumerate(chunks(15999)[:2]):
+        build(qs, [chunk])
+        o.end_chunk(ci(i))
+    out = capsys.readouterr().out
+    assert "p0_tables chunk0 stores=1 builds=1 hits=9 qsa_layers=10 expand=repeat free=1" in out
+    assert "p0_tables chunk1 stores=1 builds=1 hits=9 qsa_layers=10 expand=repeat free=1" in out  # reset between chunks
+    assert marks[:2] == ["chunk0 end before free (QSA tables)", "chunk0 end (QSA tables freed)"]
+    monkeypatch.setenv(sp4_dev.P0_ENV, "0")
+    old = [layer(expand="matmul") for _ in range(10)]
+    o = ops([SimpleNamespace(qp=q) for q in old])
+    build(old, chunks(15999)[:1])
+    o.end_chunk(ci(0))
+    assert "p0_tables chunk0 stores=10 builds=10 hits=0 qsa_layers=10 expand=matmul free=0" in capsys.readouterr().out
+    assert marks[-1] == "chunk0 end (QSA tables kept)"

@@ -669,7 +669,9 @@ def test_qsa_prefill_prepare_reads_3d_rows_for_an_image_request_and_the_plain_ro
     )  # the upload is the identity: the host tables are what is checked
     qp = object.__new__(qpm.QsaPrefill)
     qp.s, (qp.cos, qp.sin) = shape(8, CTX), tables(CTX)
-    qp.dev, qp.sdpa_chunk, qp.sparse, qp._prep = None, 256, False, {}
+    qp.dev, qp.sdpa_chunk, qp.sparse = None, 256, False
+    qp._store = qpm.PrepStore()
+    qp._prep = qp._store.prep
     ids, vp = vp_of(head=70, grids=((1, 16, 16),), tail=300)
     for p0, t in (
         (0, 128),
@@ -707,7 +709,9 @@ def test_qsa_prefill_prepare_sparse_regime_indexer_rows_follow_the_request(monke
     monkeypatch.setattr(qpm.ttnn, "from_torch", lambda x, **kw: x)
     qp = object.__new__(qpm.QsaPrefill)
     qp.s, (qp.cos, qp.sin) = shape(8, CTX), tables(CTX)
-    qp.dev, qp.sdpa_chunk, qp.sparse, qp._prep = None, 256, True, {}
+    qp.dev, qp.sdpa_chunk, qp.sparse = None, 256, True
+    qp._store = qpm.PrepStore()
+    qp._prep = qp._store.prep
     _, vp = vp_of(head=70, grids=((1, 16, 16),), tail=300)
     p0, t = 2048, 128
     assert p0 + t > qpm.DENSE_CTX

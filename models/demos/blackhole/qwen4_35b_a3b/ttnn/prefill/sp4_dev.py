@@ -511,12 +511,23 @@ class Sp4Ops:
         (7.0 GB/chip at a 15999 prompt, 40 GB at 32K, ``qsa_prefill.sparse_table_bytes``).  ``QWEN4_PF_P0=0`` (the old order) and ``KEEP_PREP_ENV`` = 1 (tables cached across requests) keep them.
         """
         free = os.environ.get(P0_ENV, "1") == "1" and os.environ.get(KEEP_PREP_ENV, "0") != "1"
-        for L in self.layers if free else ():
-            if L.qp is not None:
-                L.qp.free_prepared()
+        qps = [L.qp for L in self.layers if L.qp is not None]
+        stores = list({id(q._store): q._store for q in qps}.values())
+        if (
+            os.environ.get(persist_guard.TRACE_ENV) == "1" and qps
+        ):  # the P0 window's gate: shared = 1 store, 1 build and (layers - 1) hits per chunk; the old order = one store, 1 build per layer
+            print(
+                f"p0_tables chunk{ci.chunk.index} stores={len(stores)} builds={sum(x.builds for x in stores)} hits={sum(x.hits for x in stores)} qsa_layers={len(qps)} expand={qps[0].expand} free={int(free)}",
+                flush=True,
+            )
+        for x in stores:
+            x.builds = x.hits = 0
         persist_guard.trace(
-            f"chunk{ci.chunk.index} end (QSA tables {'freed' if free else 'kept'})", self.io
-        )  # QWEN4_PERSIST_TRACE=1: the P0 window's DRAM gate
+            f"chunk{ci.chunk.index} end before free (QSA tables)", self.io
+        )  # DRAM with the chunk's tables alive; the next line's delta = what the free returned
+        for q in qps if free else ():
+            q.free_prepared()
+        persist_guard.trace(f"chunk{ci.chunk.index} end (QSA tables {'freed' if free else 'kept'})", self.io)
 
     def free_request(self):
         """Per-request tensors that outlive the request's chunks: the QSA position tables (``KEEP_PREP_ENV`` = 1 keeps them; an image request's tables are request-specific and never kept)."""
