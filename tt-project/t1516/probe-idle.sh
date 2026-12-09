@@ -11,6 +11,7 @@ S=$R/tmp/t1516; mkdir -p $S
 WAIT="t1516: waiting for an idle bh_wan_machines node of FastH3's (exabox, read by sinfo over the shared connection)"
 notyet() { echo "$(TZ=America/Toronto date '+%F %T %Z') $1" > $S/probe-idle.last; echo "$WAIT"; exit 1; }
 B=$R/tt-project/t1516/state  # bad.<node>: its pre-check failed; left out for 24 h from the mark's time (the charter: until a later pre-check passes), or until the mark is removed
+marked() { [ -n "$(find $B/bad.$1 -mmin -1440 2>/dev/null)" ] && [ ! $B/retest.$1 -nt $B/bad.$1 ]; }  # retest.<node> newer than the mark: a repair of the node was reported, so one new pre-check may test it (a failed one touches the mark again)
 T=$S/probe-idle.stamp        # at most one read of the cluster per 10 minutes: a younger answer is repeated
 if [ -s $T ] && [ $(( $(date +%s) - $(stat -c %Y $T) )) -lt 600 ]; then
   l=$(cat $T); [ "$l" = notyet ] || { echo "$l"; exit 0; }; echo "$WAIT"; exit 1
@@ -39,7 +40,7 @@ fhbad() {  # prints why node $1 would be refused by the submit guard's fabric he
 }
 off=$(sed -n 's/^FH_KEEP_OFF="\(.*\)"$/\1/p; s/^FH_HELD="\(.*\)"$/\1/p' $L | tr ' ' '\n' | cut -d: -f1)
 idle=$(awk '$2=="idle"{print $1}' <<< "$out" | sort -u | while read -r n; do
-  case " $ours " in *" $n "*) grep -qx "$n" <<< "$off" || [ -n "$(find $B/bad.$n -mmin -1440 2>/dev/null)" ] || [ -n "$(fhbad $n)" ] || echo "$n";; esac; done | paste -sd' ')
+  case " $ours " in *" $n "*) grep -qx "$n" <<< "$off" || marked $n || [ -n "$(fhbad $n)" ] || echo "$n";; esac; done | paste -sd' ')
 [ -n "$idle" ] || notyet "none idle, not marked bad ($(ls $B 2>/dev/null | grep '^bad\.' | paste -sd' ')) and with a passed fabric health check (last per node: $(paste -sd';' <<< "$fh")): $(sort -u <<< "$out" | paste -sd';')"
 echo "$(TZ=America/Toronto date '+%F %T %Z') idle: $idle" > $S/probe-idle.last
 echo "t1516: idle bh_wan_machines node(s) of FastH3's now: $idle" | tee $T

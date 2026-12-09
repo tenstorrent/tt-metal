@@ -12,6 +12,7 @@
 #   end                the driver's time cap (epoch), kept across restarts
 #   check.pending, stage.pending   written before a submit is tried, removed once its outcome is known
 #   chk.<node>.run     "<run> <node> <epoch>" of a node's pre-check; fit.<node> its pass (good for 6 h); bad.<node> a fail
+#   retest.<node>      newer than bad.<node>: a repair of the node was reported, one new pre-check may test it
 #   stage.run          "<run> <node> <epoch>" of the stage run being waited on; stage.<n>.done one that kept no clip pair
 #   stage.matched      the stage run the match was made from
 # Exit: 0 match table written and every sum equal; 3, 4 the match's own (input missing, a sum differs); 6 no idle node
@@ -106,7 +107,7 @@ while [ $(date +%s) -lt $END ]; do
   if [ -s $ST/stage.run ]; then stage_wait; continue; fi
   [ $(ls $ST/stage.*.done 2>/dev/null | wc -l) -lt 3 ] || { note "t1516 wait: 3 stage runs ended without both clips: driver stopped"; rep failure "3 stage runs without both clips"; exit 8; }
   line=$(bash $PROBE 2>/dev/null) || { say "no idle node now: nothing submitted; the probe is the wait, not this driver"; exit 6; }
-  N=; for c in ${line##*now: }; do case $c in bh-glx-120-b0[2-5]u0[28]) [ -n "$(find $ST/bad.$c -mmin -1440 2>/dev/null)" ] || { N=$c; break; };; esac; done
+  N=; for c in ${line##*now: }; do case $c in bh-glx-120-b0[2-5]u0[28]) { [ -n "$(find $ST/bad.$c -mmin -1440 2>/dev/null)" ] && [ ! $ST/retest.$c -nt $ST/bad.$c ]; } || { N=$c; break; };; esac; done
   [ -n "$N" ] || { say "no idle node that is not marked bad here: nothing submitted"; exit 6; }
   say "idle: $N"
   if [ -z "$(find $ST/fit.$N -mmin -360 2>/dev/null)" ]; then check $N || { say "pre-check on $N: nothing submitted; no second try"; exit 11; }; fi

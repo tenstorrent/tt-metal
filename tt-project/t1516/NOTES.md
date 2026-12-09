@@ -445,3 +445,38 @@ Coordinator update: the driver of run 5699 submitted a pre-check about every 6 m
   fabric-health-bh-glx-120-b04u08 -S now-4days -o jobid,state,start,end`); its local mark then may be lifted by
   rename, as was done for b05u08, with the reason written here.
 - Never submit on a node that runs a job of the other partition (bh_sc5_B2B9_D12): that is a preempt, not a queue.
+
+## Run 6042 (task 1557, 12-09 01:13-01:30 EST): Quad repairs b05u08; re-test rule added; nothing submitted
+
+- Coordinator update of 00:45 EST 12-09 (Quad note f66c232a4706b8dc): Quad sends its own self-ending job to
+  bh-glx-120-b05u08 (reset with rescan, then a chip recount) and will tell FastH3 the count. Never run beside that job,
+  never reset the node. Once Quad reports 32 chips, or the node is idle again after their job, a new pre-check and
+  staging batch of ours may re-test it.
+- One cluster read at 01:14 EST 12-09 (tmp/t1516/step14.out): b02u02, b02u08, b03u02, b03u08, b05u02 drained; b04u02
+  held by job 261394 (7-day); b04u08 runs job 266786 of the other partition (bh_sc5_B2B9_D12, since 23:57:46 EST 12-08,
+  6 h limit; a submit of ours there would preempt it); b05u08 runs job 266878 `quad-t15453-cleanbox` (Quad's, shared
+  account, since 00:58:06 EST, limit 1:10:00, so it ends by 02:08:06 EST at the latest). No job of our toolkit is
+  pending or running. The pending bh_wan_machines jobs of others ask for drained nodes or b04u02, none for b05u08.
+  Remote mark /data/smarton/fasth3/nodes/bh-glx-120-b05u08.bad of 00:21:59 EST stands; no .fit.
+- Nothing submitted in this run: no node was idle, and b05u08 held Quad's job.
+- Change: our local 24 h mark state/bad.bh-glx-120-b05u08 (00:19 EST 12-09) would have kept the node out until 00:19
+  EST 12-10, against the update. probe-idle.sh and wait1516.sh now skip a mark when `state/retest.<node>` is newer
+  than `state/bad.<node>` (the local twin of the toolkit's `.fit -nt .bad`). state/retest.bh-glx-120-b05u08 written
+  at 01:19 EST with the reason. A failed pre-check touches the mark again, so the node is left out again. The remote
+  toolkit lets a `stage-check*` job through its own .bad skip, and only a pre-check with 32 chips answering writes the
+  .fit that opens the node for the staging job. Tested on a scratch folder (mark only: out; retest newer: in; mark
+  touched again: out).
+- Not done on purpose: no pending sbatch behind Quad's job (the spec's "exactly idle" and call1516.sh's refusal of a
+  node that is not idle stay).
+
+### Next step (light wake on `/home/smarton/fasth3/tt-metal/tt-project/t1516/probe-idle.sh`)
+- Probe exit 0 names an exactly idle node (b05u08 after Quad's job, most likely). Then once per wake:
+  `ttp detach wait1516 --idle-ok "waits on its own exabox run" -- bash tt-project/t1516/wait1516.sh`
+  (first `rm -f tt-project/t1516/state/end` if the cap of 12-09 13:09 EST is over), hand off waiting on the
+  retry_when it prints, and judge wait1516.rc as in the section of run 5938 above.
+- rc 9 or 11 on b05u08 after the repair: the chips still do not open. Tell Quad (`ttp note --to Quad`, ending
+  `[Authored by AI]`) with the pre-check's chip count; no reset by us; back to the probe (the mark is touched again;
+  a later repair needs a new `touch state/retest.<node>` with the reason written here).
+- rc 0: check tt-project/t1516/match.md, commit it, `ttp note` each Slurm job (cluster, job id, node, start, end,
+  purpose), post `ROWS` with the two byte pairs at once, AUTOMOVE-FIRST from tmp/t1516/submit-sacct.txt.
+- The points of run 6010's next step on b04u08 and on the other partition still hold.
