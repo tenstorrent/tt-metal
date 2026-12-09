@@ -28,9 +28,9 @@ namespace {
 constexpr uint32_t TILE = tt::constants::TILE_HEIGHT;
 constexpr uint32_t BF16_TILE_BYTES = TILE * TILE * 2;
 constexpr uint32_t FP32_TILE_BYTES = TILE * TILE * 4;
-// Row tiles a core runs per weight pass, at most: past ~12 the weight reads are amortized and the L1 is better spent
-// on fewer, larger units elsewhere.
-constexpr uint32_t MAX_UNIT_TILES = 12;
+// Row tiles a core runs per weight pass, at most (the L1 sets the actual count): every unit reads its expert's weights
+// once, so the larger the units the fewer weight bytes per call (the DRAM reads pace the op).
+constexpr uint32_t MAX_UNIT_TILES = 32;
 constexpr uint32_t L1_MARGIN = 16 * 1024;
 
 constexpr uint32_t CB_X_RM = tt::CBIndex::c_0;
