@@ -10,6 +10,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
@@ -162,6 +163,12 @@ void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
 
 void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t&, const tensor_args_t&) {}
+
+ttsl::hash::hash_t PerCoreRoutedExpertFfnDeviceOperation::compute_program_hash(
+    const operation_attributes_t& op, const tensor_args_t& t) {
+    return tt::tt_metal::operation::hash_operation<PerCoreRoutedExpertFfnDeviceOperation>(
+        op, t, PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(t));
+}
 
 PerCoreRoutedExpertFfnDeviceOperation::spec_return_value_t PerCoreRoutedExpertFfnDeviceOperation::compute_output_specs(
     const operation_attributes_t&, const tensor_args_t& t) {
