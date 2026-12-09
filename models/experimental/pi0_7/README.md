@@ -52,7 +52,8 @@ up|gate, comma list of qkv,o,down, default qkv), `PI07_FUSED_QK` / `PI07_FUSED_G
 `PI07_FUSED_PATTN` / `PI07_FUSED_RESNORM` (custom `generic_op` kernels in `tt/fused_qk_norm_rope.py`, `tt/fused_geglu.py`,
 `tt/fused_ex_attn.py` and `tt/fused_res_norm.py`, default on), `PI07_KV_BF8` (16-chip: bf8
 `[prefix|suffix]` K/V on the denoise chips, default on), `PI07_KV_GATHER_L1` (prefix K/V gathered into L1 for the
-fused prefix attention, trimmed copies in DRAM, default on). The SigLIP tower's knobs (`PI0_SIGLIP_*`) are set by the model.
+fused prefix attention, trimmed copies in DRAM, default on), `PI07_PREFIX_KV_BF8` (sequence-parallel prefix K/V
+in bf8, default on). The SigLIP tower's knobs (`PI0_SIGLIP_*`) are set by the model.
 
 ## Results (traced, BH Galaxy, 2026-12-09)
 
@@ -61,8 +62,8 @@ PCC is against `reference/torch_pi07.py` with the same weights (real Gemma3-4B, 
 
 | | 1 chip | 1×8 mesh | 16-chip socket pipeline |
 |---|---|---|---|
-| Full forward | 180.3 ms | 69.1 ms | 60.3 ms |
-| Actions PCC vs reference | 0.99952 | 0.99952 | 0.99920 (new noise 0.99932) |
+| Full forward | 180.3 ms | 66.8 ms | 59.3 ms |
+| Actions PCC vs reference | 0.99952 | 0.99954 | 0.99921 (new noise 0.99932) |
 
 On a mesh the language-model prefix is **sequence parallel**: every chip holds the full Gemma3-4B weights and 160 of
 the prompt rows, and the only per-layer collective is the K/V all-gather the expert needs anyway (62.1 -> 29.2 ms vs
@@ -78,18 +79,18 @@ tensor parallel; details in `post_mortem.md`).
 | Vision + embed prefix | 13.4 ms | + 2×2 pool, projector, text embedding, state, all-gather of image tokens |
 | Language-model prefix | 24.0 ms | Gemma3-4B, 34 layers, 1,088 tokens, sequence parallel (160 rows per chip, K/V all-gather per layer); attention is the same custom key-split kernel as the expert's |
 | One denoise step | 6.4 ms | 34 expert layers on 64 rows (50 actions + pad), every chip; residual stream width-sharded (padded to 1280); attention is one custom key-split kernel; each post norm + residual add + next pre norm is one kernel |
-| Full forward | 69.1 ms | vision + prefix + 5 steps |
+| Full forward | 66.8 ms | vision + prefix + 5 steps |
 
 16-chip pipeline (`test_pcc_pi07_pipeline16.py`, one traced run, timed per row):
 
 | Stage | Time | How it runs |
 |---|---|---|
-| Row 0: vision + prefix + K/V send | 35.9 ms | as above on the 1×8 row; per-layer K/V socket sends over 2 fabric links |
-| Row 1: 5 denoise steps | ≈24.4 ms (end to end minus row 0) | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 4.9 ms/step); qkv and up\|gate weights in L1, K/V in bf8 |
-| End to end | 60.3 ms | |
-| Throughput mode (`Pi07Pipeline16.stream`) | 37.1 ms per inference (27/s) | row 0 runs inference N+1 while row 1 denoises N; printed by the 16-chip test |
+| Row 0: vision + prefix + K/V send | 34.8 ms | as above on the 1×8 row; per-layer bf8 K/V socket sends over 2 fabric links |
+| Row 1: 5 denoise steps | ≈24.5 ms (end to end minus row 0) | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 4.9 ms/step); qkv and up\|gate weights in L1, K/V in bf8 |
+| End to end | 59.3 ms | |
+| Throughput mode (`Pi07Pipeline16.stream`) | 35.9 ms per inference (27.9/s) | row 0 runs inference N+1 while row 1 denoises N; printed by the 16-chip test |
 
 **Reading it:** the denoise step is a 34-layer chain whatever the chip count, and its ops are kernel-bound at 64 rows, so
 moving the expert to its own row gives ~8.8 ms over the 1×8 mesh today. The 16-chip layout pays off for throughput:
-`stream()` starts the next inference on row 0 while row 1 denoises (37.1 ms per inference). Row 0 (35.9 ms) is the slower row; see
+`stream()` starts the next inference on row 0 while row 1 denoises (35.9 ms per inference). Row 0 (34.8 ms) is the slower row; see
 `post_mortem.md` for the per-op profiles.

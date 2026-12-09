@@ -128,7 +128,7 @@ class Pi07Pipeline16:
                     ttnn.experimental.recv_direct_async(self.kv_recv[c][j][w], self.kv_socks[c][w][1])
                     if self.l1_kv and KV_FILL:
                         src = self.kv_recv[c][j][w]
-                        if self.kv_dtype != ttnn.bfloat16:  # fill_cache needs matching dtypes
+                        if self.kv_dtype != src.dtype:  # fill_cache needs matching dtypes
                             src = ttnn.typecast(src, self.kv_dtype, memory_config=ttnn.L1_MEMORY_CONFIG)
                         ttnn.fill_cache(self.kvs[c][j][w], src, 0, update_idx=0)
                     elif self.l1_kv:
@@ -167,7 +167,8 @@ class Pi07Pipeline16:
                     for w in (0, 1)
                 ]
             )
-            spec = lambda shape, bt=ttnn.BufferType.DRAM, dt=ttnn.bfloat16: ttnn.TensorSpec(  # noqa: E731
+            pdt = self.prefix.prefix_kv_dtype  # the sockets carry the prefix's K/V as they are
+            spec = lambda shape, bt=ttnn.BufferType.DRAM, dt=pdt: ttnn.TensorSpec(  # noqa: E731
                 shape, dt, ttnn.TILE_LAYOUT, ttnn.TensorMemoryLayout.INTERLEAVED, None, bt
             )
             # the socket writes the receive buffer with the sender's (DRAM) layout; the per-layer copies the

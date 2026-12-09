@@ -908,3 +908,34 @@ of the 12 chunk maxima. Measured and dropped:
 | fp32 accumulation off on the matmuls (`PI07_MM_FP32ACC=0`, audit item) | 1×8 69.7 -> 69.7 ms, actions PCC 0.99951 -> 0.99940 |
 
 Remaining audit gaps: bf8 prefix matmul outputs, fp32 accumulation off on expert norms, RoPE tables in L1.
+
+### 2026-12-09: bf8 prefix K/V (16-chip 60.3 -> 59.3 ms, 1×8 69.1 -> 66.8 ms)
+
+The sequence-parallel prefix now writes its K/V in bf8 straight from the fused q/k norm + RoPE kernel
+(`PI07_PREFIX_KV_BF8`, default on). The all-gather, the prefix attention's K/V reads, the trims and the 16-chip K/V
+socket sends all move half the bytes, with no typecast anywhere: the denoise chips already kept K/V in bf8, and on the
+1×8 mesh the expert writes its suffix K/V in the prefix's dtype before the concat.
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip | 60.3 ms (row 0 35.9) | **59.3 ms** (row 0 34.8) | 0.99920 -> 0.99921 (new noise 0.99932) |
+| throughput mode | 37.1 ms | **35.9 ms** (27.9/s) | |
+| 1×8 | 69.1 ms | **66.8 ms** | 0.99952 -> 0.99954 |
+
+Per-layer prefix K/V PCC on the 1×8 mesh (bf16 -> bf8) moves by at most 0.004 either way (layer 16 V 0.8317 ->
+0.8275, layer 33 V 0.7383 -> 0.7416); velocity step 0 is unchanged at 0.99711.
+
+Measured and dropped this round:
+
+| Try | Result |
+|---|---|
+| **Early K/V sends** (each stage's K/V sent right after the prefix computes that stage's last layer, so Euler step 1 runs during the prefix) | denoise after row 0 24.4 -> 20.4 ms as expected, but row 0 35.9 -> 44.0 ms (bf16) / 34.8 -> 41.1 ms (bf8): a send blocks its chip's queue, and the sequence-parallel prefix all-gathers every layer, so each stage's ~1 ms send stalls all 8 chips in turn (at the end, all 8 send at once). Needs the sends on their own sub-device so they overlap the prefix; the prefix and vision ops use the whole 12×10 grid, so that means shrinking every op's grid. Est. ~55 ms if it overlapped fully |
+| More socket connections per K/V socket (`PI07_KV_CONNS=4`) | not possible: 2 fabric links between the rows (`num_cores <= num_available_links`) |
+| Cheaper SigLIP tanh GELU (fused into FC1, ~58 µs of its 128 µs): x·sigmoid(2u) with the fp32-accurate exp + SFPARECIP and one Newton step | bf16-exact on [-6, 6] but no faster (127.5 vs 128.3 µs). With the fast `exp_21f` instead: 111.8 µs but 10-18% of outputs off by 1 bf16 ulp on [-3, 1] (its 2^f polynomial is ~1e-3). Not worth a shared LLK change plus a host rebuild to gate it |
+| Width-sharded in0 for the expert down / o matmuls (the producer kernels could write it directly) | down 25.5 -> 23.8 µs, o 12.7 -> 11.9 µs alone: ~2.5 µs per layer, not worth the kernel changes |
+
+SigLIP per layer at 1,024 tokens (tracy, one camera): FC1 + tanh GELU 121.5 µs, SDPA 127 µs, QKV 67 µs, FC2 57 µs,
+O 21.5 µs, 2 layer norms 33 µs, head split 17.5 µs / merge 7.2 µs (the model's head-split knobs on); ≈ 12.4 ms per
+camera. The SDPA chunk sizes and HiFi2 were swept before (post_mortem 2026-12-08).
+
+Remaining audit gaps: bf8 prefix matmul outputs, fp32 accumulation off on expert norms, RoPE tables in L1.

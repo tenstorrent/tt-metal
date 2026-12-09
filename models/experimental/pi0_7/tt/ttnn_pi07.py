@@ -141,6 +141,9 @@ class TtPi07:
         # sequence-parallel prefix attention with the same kernel on the gathered (untrimmed) K/V, exact exp
         # (tt/fused_ex_attn.py; 152 -> 74 us per layer with the head concat, PCC vs torch 0.99977 -> 0.99994)
         self.fused_pattn = os.environ.get("PI07_FUSED_PATTN", "1") == "1"
+        # PI07_PREFIX_KV_BF8=1: the sequence-parallel prefix writes its K/V in bf8: the gather, the attention and the
+        # 16-chip K/V sends move half the bytes (16-chip 60.3 -> 59.3 ms, actions PCC 0.99920 -> 0.99921)
+        self.prefix_kv_dtype = ttnn.bfloat8_b if os.environ.get("PI07_PREFIX_KV_BF8", "1") == "1" else ttnn.bfloat16
         self.ex_mm_cfg = _matmul_cfg(getattr(ttnn.MathFidelity, os.environ.get("PI07_EX_MM_FIDELITY", "LoFi")), True)
         self.norm_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi2, True)
         self.norm_ex_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi2, True)
@@ -639,7 +642,9 @@ class TtPi07:
         mc = self._mc(x)
         if is_ex and self.fused_qk:  # one kernel: head split + q/k norm + RoPE, K/V suffix rows written in place
             fill = kv_prefix[0].shape[2] == self.prefix_len + qkv.shape[-2]
+            # not fill: the suffix K/V are concatenated to the prefix's, so they take its dtype
             out = dict(k_out=kv_prefix[0], v_out=kv_prefix[1], row_off=self.prefix_len) if fill else {}
+            out = out or dict(kv_dtype=kv_prefix[0].dtype)
             q, k, v = fused_qk_norm_rope(
                 qkv,
                 L["q_norm"],
@@ -665,6 +670,7 @@ class TtPi07:
                 n_kv=cfg.num_kv_heads,
                 head_dim=cfg.head_dim,
                 eps=cfg.eps,
+                kv_dtype=self.prefix_kv_dtype,
             )
             kv, (kg, vg) = self._gather_kv(k, v, untrimmed=True)
             if kv_only:
