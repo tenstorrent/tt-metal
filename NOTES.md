@@ -2,7 +2,45 @@
 
 Run 5932 (dispatched 2026-12-08 20:55 EST), run 5963 (woken 22:15 EST for review task 1570's finding). Branch `ttp/t1561-land-the-flash-15-s-first-last-extra-sdp`.
 
-## State (22:29 EST 12-08)
+## State (23:25 EST 12-08, run 5991): chain running on land head b4574fcadc8b
+- Land head now: b4574fcadc8b81468800903e88747c54c2ef64a1 = origin/ltx-rt 14036f3c9c2fbe6a4714c31fae2e84a71e4cf26c
+  + one commit (task 1578's cut of review 1576's findings: the links guard at attention_minimax_h3.py:535, its test
+  row and a comment clause; 192 added lines). Re-review 1579 (run 5985) passed it with no finding. My land branch
+  `ttp/t1561-land-the-flash-15-s-first-last-extra-sdp-land` points at it (branch -f, no checkout). The task branch
+  holds the same code (a68ffbb29ca4 cherry-picked as 8cf482bd2f79; `git diff b4574fcadc8b HEAD -- models ttnn tests`
+  shows only ltx-rt's own 14036f3c9c2f, the ErosMax chroma trim, which Flash and HyperFlow jobs never take).
+- ltx-rt at 23:19 EST: 14036f3c9c2f, not moved, so no rebase.
+- Tree copy `/home/smarton/fasth3/data/t1561/tree-b4574fcadc8b` (written by cancelled task 1582): checked with
+  `diff -rq` against a fresh `git archive` of the head (same five paths): equal, only COMMIT and BUILD on top, both
+  right. Kept, not remade.
+- Build: `git diff --quiet 31b1be538848 b4574fcadc8b` over the build-input paths is rc 0, so build
+  `/home/smarton/fasth3/data/builds/31b1be538848` serves this head; no new build.
+- `chain1561.sh` re-pointed to tree-b4574fcadc8b (commit ae1cf100bc5f). Three input checks ok on the new head,
+  device-lint rc 0 for the three commands, box-health 'broker up, device not held', occupancy free.
+- Device plan stated before the first submit: 3 preemptable jobs of at most 600 s, about 25 box-minutes.
+- Chain started 23:20 EST: `ttp detach chain1561` (pid 2713631; log and rc in tt-project/state/runs/5991/chain1561.*;
+  the chain's own log, results and state in tt-project/t1561/chain1561.*). Job 340 = optest.1, queued behind FastH3
+  jobs 338 (task 1560) and 339 (task 1581).
+- `ttp checks --detach --target origin/ltx-rt` on 8cf482bd2f79 started 23:22 EST (result:
+  `ttp checks --result tt-project/state/runs/5991`).
+- Ponytail lane on b4574fcadc8b: passed in task 1578's run and in review 1579's run (5985/ponytail.json, no
+  findings); not run a third time.
+
+## Exact next step (run after the chain ends)
+1. `cat /home/smarton/fasth3/data/t1561/HEADCHECK.txt`: wants `LAND CHECK PASS` (op test passed; Flash 10 s
+   0b9816e082610250, HyperFlow 8-step e3cfdbb1a5528bec, Flash 15 s 8adfa694a6742f08 all SAME).
+2. PASS and `git fetch origin ltx-rt` still 14036f3c9c2f -> `git switch ttp/t1561-land-the-flash-15-s-first-last-extra-sdp-land`,
+   `ttp push --detach --land`, switch back; wait on its retry_when. ltx-rt moved: rebase the one commit, and if a
+   build input or Flash/HyperFlow path moved, rerun the chain on the new head first.
+3. After the push: `ttp note "landed: <full sha> ..."` (key MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES, off value 0,
+   27.70-27.81 s a call against the author's 27.77 s; 28.54-28.57 s off), `ttp note --to sulphur` with the same and
+   the flicker row (static_leaves 0.15500 on, 0.14833 off), `fasth3-gap-row`, `ttp task FastH3 superseded 1540 <sha>`,
+   `ttp obligation receipt o569`, the chat `message` in result.json.
+4. FAIL -> land nothing: the rows and side-by-side pairs (dense left, arm right) for a proposal.
+5. Follow-up after the landing (folded from task 1578): the comment at SDPAProgramConfig.sub_core_grids in
+   sdpa_config.hpp, riding on the next landing that needs a tree build.
+
+## Earlier state (22:29 EST 12-08, land head fb85a8cecb11, replaced by the above)
 - Base: origin/ltx-rt 5c9369c8e26e9336455b4efd386c9a94b9c79a93.
 - Land head (the one commit to land): fb85a8cecb11e0fc99c901aceff38f4af486528e on local branch
   `ttp/t1561-land-the-flash-15-s-first-last-extra-sdp-land` (made with commit-tree, no checkout) = the base + one
@@ -83,16 +121,3 @@ Three jobs on blx04's broker, each preemptable, 600 s limit, about 25 box-minute
 2. exact-head check (task 1540's `chain1540h.sh` pattern): Flash 10 s first + last (want 0b9816e082610250) and a
    served 8-step HyperFlow clip (want e3cfdbb1a5528bec), byte-equal to the base head's (about 10 min).
 3. one ON 15 s first + last clip, seed 44, byte-equal to job 283's (want 8adfa694a6742f08) (about 10 min).
-
-## Exact next step
-1. Pause lifted (`timeout 50 tt-project/harness/bin/fasth3-box-health blx04` exits 0) and `git fetch origin ltx-rt`
-   still gives 5c9369c8e26e (else: rebase fb85a8cecb11 onto the tip, new tree copy, new build if a build input moved,
-   ponytail and checks again) -> from this worktree:
-   `ttp detach chain1561 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1561/chain1561.sh`,
-   then wait on `grep -q 'CHAIN1561 DONE' /home/smarton/fasth3/data/t1561/HEADCHECK.txt`.
-2. `HEADCHECK.txt` says `LAND CHECK PASS` (op test passed, three clips byte-equal) and origin/ltx-rt is still the
-   base -> land branch `ttp/t1561-land-the-flash-15-s-first-last-extra-sdp-land` (already at fb85a8cecb11), `ttp push --detach`,
-   `ttp note "landed: <full sha> ..."` (key MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES, off value 0, 27.70-27.81 s a call
-   against the author's 27.77 s; 28.54-28.57 s off), `ttp note --to sulphur` with the same and the flicker row
-   (static_leaves 0.15500 on, 0.14833 off), `fasth3-gap-row`, `ttp task FastH3 superseded 1540 <sha>`,
-   `ttp obligation receipt o569`. `LAND CHECK FAIL` -> land nothing: the rows and side-by-side pairs (dense left).
