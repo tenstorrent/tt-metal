@@ -1006,6 +1006,76 @@ def accept_glue(a, tokens, pos, force, cap, U, n, keff=None):
     return idx3, m_u32, t_u32, f_i32
 
 
+def b1_ok(a, ctrl, force, cap, U, n, t_keep=None, f_keep=None):
+    """True where ``b1_glue`` takes the split tail's trace-B1 operands: accept_ok's a / force / cap, ctrl int32 ROW_MAJOR interleaved [>= U n, >= 2]
+    with one row per page, and (when given) the persistent t_keep uint32 / f_keep int32 ROW_MAJOR [U,1]."""
+    T = U * n
+    keep = lambda t, dt: t is None or (  # noqa: E731
+        t.dtype == dt
+        and t.layout == ttnn.ROW_MAJOR_LAYOUT
+        and not t.memory_config().is_sharded()
+        and tuple(int(d) for d in t.shape) == (U, 1)
+        and _rm_pages(t)[1] == 1
+    )
+    return (
+        ctrl is not None
+        and ctrl.dtype == ttnn.int32
+        and ctrl.layout == ttnn.ROW_MAJOR_LAYOUT
+        and not ctrl.memory_config().is_sharded()
+        and len(ctrl.shape) == 2
+        and int(ctrl.shape[0]) >= T
+        and int(ctrl.shape[1]) >= 2
+        and _rm_pages(ctrl)[1] == int(ctrl.shape[1])
+        and _rm4_ok(a, T)
+        and T + U <= 64
+        and keep(t_keep, ttnn.uint32)
+        and keep(f_keep, ttnn.int32)
+        and accept_ok(a, a, a, force, cap, U, n)
+    )
+
+
+def b1_keep_alloc(mesh, U):
+    """The persistent [U,1] t_keep (uint32) / f_keep (int32) ROW_MAJOR DRAM buffers of the split tail (same spec as the stock clones)."""
+    mk = lambda dt: ttnn.allocate_tensor_on_device(  # noqa: E731
+        ttnn.Shape([U, 1]), dt, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+    return mk(ttnn.uint32), mk(ttnn.int32)
+
+
+def b1_glue(a, ctrl, force, cap, U, n, keff, t_keep, f_keep):
+    """DSV41_SPLIT_B1FUSE=1: trace B1 of the split tail after the verify, as ONE single-core program (draft_kernels/b1_glue.cpp): the round's
+    tokens / positions read from ctrl (no slice / typecast / reshape), accept_glue's accept step, t_keep / f_keep written in place (no copies),
+    pack1 = [a | m] written directly (no reshapes + concat). -> (idx3 uint32 [U,1,1024], pack1 uint32 [1, U n + U]) ROW_MAJOR DRAM.
+    """
+    T = U * n
+    mesh = a.device()
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    idx3 = ttnn.allocate_tensor_on_device(ttnn.Shape([U, 1, 1024]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, dram)
+    pack1 = ttnn.allocate_tensor_on_device(ttnn.Shape([1, T + U]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, dram)
+    up64 = lambda b: -(-int(b) // 64) * 64  # noqa: E731
+    slot, cslot = up64(a.buffer_aligned_page_size()), up64(ctrl.buffer_aligned_page_size())
+    core_set = _crs([(0, 0)])
+    has_cap = cap is not None
+    ca = cap if has_cap else force
+    ct = [0, U, n, int(keff or 0), int(has_cap), _rm_pages(a)[1], slot, cslot]
+    io = [a, ctrl, force, ca, idx3, pack1, t_keep, f_keep]
+    for t in io:
+        ct += _acc(t)
+    kern = _kernel(
+        f"{KDIR}/b1_glue.cpp",
+        core_set,
+        ct,
+        ttnn.RuntimeArgs(),
+        ttnn.ReaderConfigDescriptor(),
+        [t.buffer_address() for t in io],
+    )
+    cbs = [_cb(core_set, 0, 1, T * slot + T * cslot + 2048 + 2 * U * 64 + 256 + 1024, ttnn.uint32)]
+    prog = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=cbs)
+    prog.custom_program_hash = _hash(0xD15, tuple(ct))
+    ttnn.generic_op(io[:3] + ([cap] if has_cap else []) + io[4:], prog)
+    return idx3, pack1
+
+
 def head_norm_ok(x, ms, w, ms_rows=None):
     """True where ``head_norm_apply`` takes the verify head's norm operands: x fp32 TILE [1,1,T,D] (T <= 32, D a multiple of 32), ms fp32 TILE
     [1,1,T,1] (or [1,1,ms_rows,1]: the mean of the full tile, DSV41_HEAD_MEANPAD; the kernel reads ms as one tile either way), w fp32 TILE

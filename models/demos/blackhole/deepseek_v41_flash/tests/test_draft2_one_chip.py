@@ -17,7 +17,8 @@ replays (median of 3) -> ms per call.
 Run: pytest on a device (mesh_device (1, 1)), or ``python tests/test_draft2_one_chip.py`` under ttsim (opens a 1x1 mesh itself, no trace).
 xmm (DSV41_XMM): the exact skinny matmul vs ttnn.matmul / ttnn.linear (D2_XMM_CFG, see _xmm_cfgs).
 meanpad (DSV41_HEAD_MEANPAD): the verify head's mean with x * x over the full tile (one reduce) vs clone + fill_pad + reduce (D2_MP_T).
-Env: D2_ONLY (comma list of sgreedy / sfin / mchain / xmm / meanpad), D2_K (default 16), D2_REPS (default 20), D2_OUT (json results file), D2_SIM=1 (no timing).
+b1fuse (DSV41_SPLIT_B1FUSE): trace B1's glue (ctrl slices, accept_glue, keep copies, pack1 concat) vs b1_glue, U 1 / 2 / 4 x n 4 / 6.
+Env: D2_ONLY (comma list of sgreedy / sfin / mchain / xmm / meanpad / b1fuse), D2_K (default 16), D2_REPS (default 20), D2_OUT (json results file), D2_SIM=1 (no timing).
 """
 
 import json
@@ -35,7 +36,7 @@ from ttnn import _ttnn
 
 K = int(os.environ.get("D2_K", "16"))
 REPS = int(os.environ.get("D2_REPS", "20"))
-ONLY = os.environ.get("D2_ONLY", "sgreedy,sfin,mchain,xmm,meanpad").split(",")
+ONLY = os.environ.get("D2_ONLY", "sgreedy,sfin,mchain,xmm,meanpad,b1fuse").split(",")
 OUT = os.environ.get("D2_OUT", "")
 SIM = os.environ.get("D2_SIM", "0") == "1"
 V8 = 16160
@@ -616,7 +617,111 @@ def case_meanpad(md):
     return ok_all
 
 
-CASES = {"sgreedy": case_sgreedy, "sfin": case_sfin, "mchain": case_mchain, "xmm": case_xmm, "meanpad": case_meanpad}
+def _b1_inputs(md, U, n, W, case, g):
+    """a [T,1] uint32, ctrl [T,W] int32 (col 0 tokens, col 1 positions), force / cap fp32 TILE [U,1] (cap None for most cases), keff."""
+    T = U * n
+    x = torch.randint(0, 129280, (T,), generator=g)
+    if case == "neg":
+        x[1::3] = -torch.randint(1, 1 << 30, (len(x[1::3]),), generator=g)
+    a = torch.randint(0, 129280, (T,), generator=g)
+    for u in range(U):  # leading run of matches of a random length per user
+        run = int(torch.randint(0, n, (1,), generator=g))
+        for j in range(run):
+            a[u * n + j] = x[u * n + j + 1]
+    pos = torch.randint(0, 1 << 20, (U,), generator=g).repeat_interleave(n) + torch.arange(n).repeat(U)
+    ctrl = torch.zeros(T, W, dtype=torch.int32)
+    ctrl[:, 0], ctrl[:, 1] = x.to(torch.int32), pos.to(torch.int32)
+    ctrl[:, 2:] = torch.randint(-(1 << 30), 1 << 30, (T, W - 2), generator=g).to(torch.int32)
+    force = torch.full((U, 1), -1.0)
+    cap, keff = None, None
+    if case == "force":
+        force = torch.tensor([[float(v)] for v in torch.randint(-1, n, (U,), generator=g).tolist()])
+        force[0, 0] = -0.0
+    if case == "cap":
+        cap = torch.tensor([[float(v)] for v in torch.randint(0, n + 1, (U,), generator=g).tolist()])
+    if case == "keff":
+        keff = max(1, n - 2)
+    up_rm = lambda t, dt: ttnn.from_torch(  # noqa: E731
+        t.contiguous(),
+        device=md,
+        dtype=dt,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+    )
+    return (
+        up_rm(a.to(torch.int32).reshape(T, 1), ttnn.uint32),
+        up_rm(ctrl, ttnn.int32),
+        _up(md, force),
+        _up(md, cap) if cap is not None else None,
+        keff,
+    )
+
+
+def case_b1fuse(md):
+    """DSV41_SPLIT_B1FUSE: trace B1's glue after the verify (slice / typecast / slice / reshape of ctrl, accept_glue, t_keep / f_keep copies,
+    reshape / reshape / concat of pack1) vs b1_glue. Compared: the commit index, pack1, t_keep, f_keep, bit for bit; programs and time.
+    """
+    ok_all = True
+    g = torch.Generator().manual_seed(11)
+    for U in (1, 2, 4):
+        for n in (4, 6):
+            T = U * n
+            for case in ("random", "force", "cap", "keff", "neg", "w48"):
+                W = 48 if case == "w48" else 32
+                a, ctrl, force, cap, keff = _b1_inputs(md, U, n, W, case, g)
+                st = {}
+
+                def stock():
+                    tokens = ttnn.typecast(ttnn.slice(ctrl, [0, 0], [T, 1]), ttnn.uint32)
+                    pos = ttnn.reshape(ttnn.slice(ctrl, [0, 1], [T, 2]), [T])
+                    i3, m, t, f = DF.accept_glue(a, tokens, pos, force, cap, U, n, keff)
+                    if "tk" not in st:
+                        st["tk"], st["fk"] = ttnn.clone(t), ttnn.clone(f)
+                    else:
+                        ttnn.copy(t, st["tk"])
+                        ttnn.copy(f, st["fk"])
+                    return i3, ttnn.concat([ttnn.reshape(a, [1, T]), ttnn.reshape(m, [1, U])], dim=1)
+
+                fk = {}
+
+                def fused():
+                    if "tk" not in fk:
+                        fk["tk"], fk["fk"] = DF.b1_keep_alloc(md, U)
+                    return DF.b1_glue(a, ctrl, force, cap, U, n, keff, fk["tk"], fk["fk"])
+
+                if not DF.b1_ok(a, ctrl, force, cap, U, n):
+                    _log(f"b1fuse U{U} n{n} {case}: b1_ok False")
+                    ok_all = False
+                    continue
+                stock()  # (allocates the stock keep buffers like the compile pass)
+                i3s, pks = stock()
+                i3f, pkf = fused()
+                res = [
+                    _cmp(_host(i3s), _host(i3f)),
+                    _cmp(_host(pks), _host(pkf)),
+                    _cmp(_host(st["tk"]), _host(fk["tk"])),
+                    _cmp(_host(st["fk"]), _host(fk["fk"])),
+                ]
+                ok = all(r[0] for r in res)
+                row = dict(U=U, n=n, case=case, W=W, keff=keff, cap=cap is not None, bitexact=ok)
+                row.update({k: r[1] for k, r in zip(("idx3", "pack1", "t_keep", "f_keep"), res)})
+                if case == "random":
+                    for tag, fn in (("stock", stock), ("fused", fused)):
+                        row[f"{tag}_ms"], row[f"{tag}_programs"] = _trace_ms(md, fn)
+                _save("b1fuse", row)
+                ok_all &= ok
+    return ok_all
+
+
+CASES = {
+    "sgreedy": case_sgreedy,
+    "sfin": case_sfin,
+    "mchain": case_mchain,
+    "xmm": case_xmm,
+    "meanpad": case_meanpad,
+    "b1fuse": case_b1fuse,
+}
 
 
 def _run_all(md):

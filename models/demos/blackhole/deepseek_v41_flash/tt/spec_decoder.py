@@ -508,9 +508,57 @@ class SpecDecoder(SpecVerifier):
         tokens while the drafter of trace B2 still runs. The bonus token / frontier the drafter continues from are kept in persistent buffers for B2.
         """
         T = self.U * self.n
+        if self._b1fuse_ok():
+            return self._tail1_fused()
         tokens = ttnn.typecast(ttnn.slice(self.ctrl, [0, 0], [T, 1]), ttnn.uint32)
         self.pos = ttnn.reshape(ttnn.slice(self.ctrl, [0, 1], [T, 2]), [T])
         return self._accept_commit_draft(self.a_in, tokens, self.hidden_buf, None, phase=1)
+
+    def _b1fuse_ok(self):
+        """DSV41_SPLIT_B1FUSE=1 (default off, bit-identical; needs DSV41_SPEC_ACCEPT_FUSE + DSV41_SPEC_COMMIT_GATHER, a drafting round): trace B1 = ONE
+        glue program (draft_fused.b1_glue) + the commit (+ the drafter's main-row write unless DSV41_SPLIT_TAIL_WM2 moved it to B2).
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+        return (
+            os.environ.get("DSV41_SPLIT_B1FUSE", "0") == "1"
+            and os.environ.get("DSV41_SPEC_ACCEPT_FUSE", "0") == "1"
+            and os.environ.get("DSV41_SPEC_COMMIT_GATHER", "0") == "1"
+            and self.stop_after is None
+            and self.draft_on
+            and _DF.b1_ok(
+                self.a_in,
+                self.ctrl,
+                self.force,
+                self.cap,
+                self.U,
+                self.n,
+                getattr(self, "t_keep", None),
+                getattr(self, "f_keep", None),
+            )
+        )
+
+    def _tail1_fused(self):
+        """forward_tail1 with DSV41_SPLIT_B1FUSE: the stock phase-1 chain (slice / typecast / slice / reshape of ctrl, accept_glue, the t_keep / f_keep
+        copies, reshape / reshape / concat of pack1) as one program; same commit index, same kept bonus token / frontier, same pack1 bytes.
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+        U, n = self.U, self.n
+        T = U * n
+        if (
+            getattr(self, "t_keep", None) is None
+        ):  # (first call = the eager compile pass, before any trace exists: persistent buffers)
+            self.t_keep, self.f_keep = _DF.b1_keep_alloc(self.md, U)
+        i3, pack1 = _DF.b1_glue(self.a_in, self.ctrl, self.force, self.cap, U, n, self.keff, self.t_keep, self.f_keep)
+        for _, layer, _ in self.layers:
+            layer.attention._commit_idx = i3
+        self.commit(i3)
+        if self._wm2() not in ("1", "2"):
+            self.pos = ttnn.reshape(ttnn.slice(self.ctrl, [0, 1], [T, 2]), [T])
+            self.drafter.write_main_full(self.hidden_buf, self.pos, None)
+        self.pack1 = pack1
+        return pack1
 
     @staticmethod
     def _wm2():
