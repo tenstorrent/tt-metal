@@ -610,6 +610,20 @@ def _run(mesh_device):
     (ROOT / "done").write_text("all clips exist\n")
 
 
+@pytest.fixture(autouse=True)
+def _stop_gate():
+    # set up before mesh_device (autouse fixtures come first in a scope): a stop that is already there ends the job
+    # before the device open
+    why = _STOP["why"] or (STOP_FILE.read_text().strip()[:200] if STOP_FILE.exists() else None)
+    if why:
+        ROOT.mkdir(parents=True, exist_ok=True)
+        (ROOT / "stopped").write_text(f"stop before the device open: {why}\n")
+        logger.warning(f"T1205 stopped before the device open: {why}")
+        pytest.skip(f"stopped before the device open: {why}")
+    logger.info("T1205 gate: no stop, the device opens next")
+    yield
+
+
 @pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
 def test_t1205(mesh_device):
     ROOT.mkdir(parents=True, exist_ok=True)
