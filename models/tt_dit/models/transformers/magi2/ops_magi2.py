@@ -78,12 +78,11 @@ class MHCSinkhorn:
         return ttnn.slice(m, [0] * len(shape), shape[:-1] + [nn_])
 
 
-def sink_tensor(sink: torch.Tensor, scale: float, mesh_device, tp_axis: int | None) -> ttnn.Tensor:
+def sink_tensor(sink: torch.Tensor, scale: float, mesh_device, tp_axis: int) -> ttnn.Tensor:
     """Per-head sink logits [H] -> the op's sink [1, H, 1, 1] bf16, heads sharded on `tp_axis`. The kernel multiplies
     the sink by the softmax scale with the QK logits, so it takes sink / scale (as gpt-oss)."""
     dims = [None, None]
-    if tp_axis is not None:
-        dims[tp_axis] = 1
+    dims[tp_axis] = 1
     return ttnn.from_torch(
         (sink.float() / scale).view(1, -1, 1, 1),
         dtype=ttnn.bfloat16,

@@ -26,7 +26,7 @@ import ttnn
 from ....layers.module import Module, ModuleList
 from ....utils import tensor
 from .eltwise_kernel import norm_apply, row_sumsq
-from .layer_kernels import gate_mul_g, qk_norm_rope
+from .layer_kernels import gate_mul_g, qk_norm_rope, swiglu7
 from .layers_magi2 import (
     MagiLinear,
     MeshLayout,
@@ -37,13 +37,13 @@ from .layers_magi2 import (
     hifi4,
     modality_masks,
     sdpa_setup,
-    swiglu7_halves,
     to_bf16,
     to_f32,
 )
 from .reference_magi2 import RefinerWindowGeometry
 from .refiner_rows import RowWeights, all_to_all, linear, rs_axes, rs_download, rs_upload, up_gate_swiglu
 from .rf_kernels import add_sumsq
+from .transformer_magi2 import Magi2PreviewTransformer, PostAdapter, PreAdapter, _safetensors_weight_map, get_coords
 from .window_attention_magi2 import BLOCK, RefinerWindowLayout, refiner_window_attention
 
 HIDDEN, HEAD_DIM, Q_HEADS, KV_HEADS = 4096, 128, 32, 8
@@ -132,7 +132,7 @@ class RefinerMLP(Module):
             s = up_gate_swiglu(rw, xn)
         else:
             u = linear(rw, "up_gate", xn, masks, trows)
-            s = swiglu7_halves(u)
+            s = swiglu7(u)
             ttnn.deallocate(u)
         ttnn.deallocate(xn)
         d = linear(rw, "down", s, masks, trows)
@@ -207,14 +207,6 @@ class RefinerLayer(Module):
         return out, ss
 
 
-def _coords(shape, ref_shape, offset_thw=(0, 0, 0)) -> torch.Tensor:
-    """`refiner_data_proxy.get_coords`: rows (t, h, w, T, H, W, ref_T, ref_H, ref_W) over a (T, H, W) grid, fp32."""
-    rng = [torch.arange(n, dtype=torch.float32) + o for n, o in zip(shape, offset_thw)]
-    grid = torch.stack(torch.meshgrid(*rng, indexing="ij"), dim=-1).reshape(-1, 3)
-    meta = torch.tensor([*shape, *ref_shape], dtype=torch.float32).expand(grid.shape[0], -1)
-    return torch.cat([grid, meta], dim=-1)
-
-
 class RefinerSequence:
     """One refiner sequence as `Magi2RefinerDataProxy.process_input` packs it with the shipped config (patch 1, no
     audio or reference tokens): video tokens reordered into 8x4x4 window blocks, then the text tokens, on the rows of
@@ -231,18 +223,18 @@ class RefinerSequence:
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row
-        self.real = tor >= 0
-        self.real_rows = torch.nonzero(self.real).squeeze(1)
-        self.row_token = tor[self.real]
+        real = tor >= 0
+        self.real_rows = torch.nonzero(real).squeeze(1)
+        self.row_token = tor[real]
         # spatial_rope_interpolation "extra": the reference grid is the video's own; text at t = -n_text ... -1.
         self.coords = torch.cat([
-            _coords(self.video_thw, self.video_thw)[self.video_order],
-            _coords((n_text, 1, 1), (1, 1, 1), offset_thw=(-n_text, 0, 0)),
+            get_coords(self.video_thw, self.video_thw)[self.video_order],
+            get_coords((n_text, 1, 1), (1, 1, 1), offset_thw=(-n_text, 0, 0)),
         ])  # fmt: skip
         self.rope = PartialRope(self.to_rows(fourier_rope_table(self.coords, HEAD_DIM, rope_bands)), HEAD_DIM, layout)
         modality = torch.tensor([0] * self.n_video + [2] * n_text)
         row_modality = torch.full((self.rows.padded_len,), -1)
-        row_modality[self.real] = modality[self.row_token]
+        row_modality[real] = modality[self.row_token]
         self.head_masks = modality_masks(row_modality, layout, extras=False)
         self.masks = [rs_upload(layout, (row_modality == m).float().view(-1, 1)) for m in range(3)]
         self.routing = self.rows.upload(layout.mesh_device, Q_HEADS // layout.tp, layout.sp_axis)
@@ -310,14 +302,11 @@ class Magi2RefinerTransformer(Module):
 
     def __init__(self, layout: MeshLayout, *, num_layers: int = NUM_LAYERS):
         super().__init__()
-        from .transformer_magi2 import PostAdapter, PreAdapter
-
         self.layout = layout
         self.pre_adapter = PreAdapter(layout, width=HIDDEN)
         self.layers = ModuleList(RefinerLayer(layout, i) for i in range(num_layers))
         self.post_adapter = PostAdapter(layout, width=HIDDEN)
         self.rope_bands = None  # the checkpoint's pre_adapter.rope.bands, for RefinerSequence
-        self.low_precision = False
 
     def set_low_precision(self) -> None:
         """The refiner's lossy configuration: the layers' linears at LoFi (fp32 accumulation kept) with bfloat8_b
@@ -340,7 +329,6 @@ class Magi2RefinerTransformer(Module):
             att.sdpa_compute = sdpa_cfg
             att.kv8 = True
             layer.release_row_weights()
-        self.low_precision = True
         logger.info("refiner DiT: low-precision configuration (LoFi, bf8 weights, bf8 attention K / V)")
 
     def sequence(self, video_thw: tuple[int, int, int], n_text: int) -> RefinerSequence:
@@ -350,27 +338,16 @@ class Magi2RefinerTransformer(Module):
         groups = [("pre_adapter.", self.pre_adapter), ("post_adapter.", self.post_adapter)]
         return groups + [(f"block.layers.{i}.", layer) for i, layer in enumerate(self.layers)]
 
-    def _set_bands(self, bands: torch.Tensor) -> None:
-        self.rope_bands = bands.float().clone()
-
     def load_checkpoint(self, checkpoint_dir: str) -> None:
         """Safetensors checkpoint directory (`refiner/`, 13 GB), one submodule at a time."""
-        from safetensors import safe_open
-
-        from .transformer_magi2 import _safetensors_weight_map
-
         weight_map = _safetensors_weight_map(checkpoint_dir)
         used = set()
         for prefix, module in self._groups():
-            keys = [k for k in weight_map if k.startswith(prefix)]
-            state = {}
-            for path in sorted({weight_map[k] for k in keys}):
-                with safe_open(path, framework="pt") as f:
-                    state.update({k[len(prefix) :]: f.get_tensor(k) for k in keys if weight_map[k] == path})
+            state = Magi2PreviewTransformer.read_group(weight_map, prefix)
+            used.update(prefix + k for k in state)
             if "rope.bands" in state:
-                self._set_bands(state["rope.bands"])
+                self.rope_bands = state["rope.bands"].float().clone()
             module.load_torch_state_dict(state)
-            used.update(keys)
         unused = sorted(set(weight_map) - used)
         assert not unused, f"checkpoint keys not loaded: {unused[:10]}"
         self._mark_loaded()
@@ -388,7 +365,7 @@ class Magi2RefinerTransformer(Module):
         self.load(cache_dir)
         bands = torch.load(os.path.join(cache_dir, "extras.pt"))["rope_bands"]
         if bands is not None:
-            self._set_bands(bands)
+            self.rope_bands = bands.float().clone()
         self._mark_loaded()
 
     def prepare_text(self, seq: RefinerSequence, text_feat: torch.Tensor) -> ttnn.Tensor:

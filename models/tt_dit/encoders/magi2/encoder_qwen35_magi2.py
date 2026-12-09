@@ -104,18 +104,12 @@ class Qwen35TextEncoderMagi2:
             for module in [layer.attention, layer.feed_forward, *norms]:
                 _set_hifi4(module)
 
-    def _to_torch(self, x, T: int) -> torch.Tensor:
-        # The TP residual stream is fractured along hidden: [1, 1, T_pad, dim / tp] per device.
-        full = ttnn.to_torch(x, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh_device, dim=3))
-        return full[0, :, :T]
-
-    def encode(self, token_ids: torch.Tensor, *, return_layers: bool = False):
-        """token_ids [1, T] -> [1, T, hidden] bf16; with return_layers also the embedding and every kept layer's
-        output (indexed as HF hidden_states)."""
+    def encode(self, token_ids: torch.Tensor) -> torch.Tensor:
+        """token_ids [1, T] -> [1, T, hidden] bf16."""
         with _high_precision():
-            return self._encode(token_ids, return_layers)
+            return self._encode(token_ids)
 
-    def _encode(self, token_ids: torch.Tensor, return_layers: bool):
+    def _encode(self, token_ids: torch.Tensor) -> torch.Tensor:
         m = self.model
         B, T = token_ids.shape
         assert B == 1, "one prompt per call"
@@ -133,11 +127,8 @@ class Qwen35TextEncoderMagi2:
         cos = ttnn.from_torch(cos_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.device, mesh_mapper=rep)
         sin = ttnn.from_torch(sin_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.device, mesh_mapper=rep)
 
-        # As HF hidden_states: the embedding, then every kept layer's output.
-        hidden_states = [self._to_torch(x, T)] if return_layers else []
         for layer in m.layers:
             x = layer.forward(x, cos=cos, sin=sin, mode="prefill", chunk_size=GDN_CHUNK, valid_len=T)
-            if return_layers:
-                hidden_states.append(self._to_torch(x, T))
-        out = hidden_states[-1] if return_layers else self._to_torch(x, T)
-        return (out, hidden_states) if return_layers else out
+        # The TP residual stream is fractured along hidden: [1, 1, T_pad, dim / tp] per device.
+        full = ttnn.to_torch(x, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh_device, dim=3))
+        return full[0, :, :T]

@@ -55,7 +55,7 @@ _BLOCKINGS = {
 }
 
 
-# Per-shape blockings at the production size: ((C_in, C_out, kernel), per-device input height (0: any)) -> blocking.
+# Per-shape blockings at the production size: ((C_in, C_out, kernel), per-device input height) -> blocking.
 _SHAPE_BLOCKINGS: dict = {
     ((512, 512, (3, 3, 3)), 17): (128, 64, 3, 4, 8),  # mid block
     ((512, 512, (3, 3, 3)), 34): (128, 64, 6, 4, 8),  # up block 0
@@ -206,8 +206,7 @@ class TurboVAEDConv3d(LTXCausalConv3d):
 
     def forward(self, x_BTHWC: ttnn.Tensor, logical_h: int, logical_w: int) -> ttnn.Tensor:
         if self._shape_configs:
-            base = self._shape_configs.get(0, self._base_config)
-            self.conv_config = self._shape_configs.get(int(x_BTHWC.shape[2]), base)
+            self.conv_config = self._shape_configs.get(int(x_BTHWC.shape[2]), self._base_config)
         return super().forward(x_BTHWC, causal=False, logical_h=logical_h, logical_w=logical_w)
 
 
@@ -550,8 +549,8 @@ class TurboVAEDDecoder(Module):
 
     def start_async(self, z_BCTHW: torch.Tensor, *, is_first_chunk: bool, keep: tuple[int, int]):
         """Dispatches one chunk, its uint8 conversion and a non-blocking read of output frames `keep` (lo, hi);
-        returns `finish(out, pool=None)`, which waits for the read and writes the frames unpatchified into `out`
-        (T, H, W, out_channels) uint8, each device's shard copied on `pool` when given. The caller dispatches the
+        returns `finish(out, pool)`, which waits for the read and writes the frames unpatchified into `out`
+        (T, H, W, out_channels) uint8, each device's shard copied on the thread pool `pool`. The caller dispatches the
         next chunk before calling it (from another thread), so each download overlaps the next chunk's device work."""
         y_tt, logical_h, logical_w = self._output_rows(z_BCTHW, is_first_chunk, keep)
         u8_tt = frames_uint8_device(y_tt)
@@ -561,7 +560,7 @@ class TurboVAEDDecoder(Module):
         event = ttnn.record_event(self.mesh_device, 0)
         pc, c, p = self.parallel_config, self.out_channels * self.patch_size**2, self.patch_size
 
-        def finish(out: torch.Tensor, pool=None) -> None:
+        def finish(out: torch.Tensor, pool) -> None:
             ttnn.event_synchronize(event)
             shards = ttnn.get_device_tensors(host)
             shape = list(shards[0].shape)
@@ -574,12 +573,8 @@ class TurboVAEDDecoder(Module):
                 rows, cols = min(hs, logical_h - r0), min(ws, logical_w - c0)
                 if rows > 0 and cols > 0:
                     jobs.append((tensor._to_torch_zero_copy(s)[trim], out, r0, c0, rows, cols, self.out_channels, p))
-            if pool is None:
-                for j in jobs:
-                    shard_frames_into(*j)
-            else:
-                for f in [pool.submit(shard_frames_into, *j) for j in jobs]:
-                    f.result()
+            for f in [pool.submit(shard_frames_into, *j) for j in jobs]:
+                f.result()
 
         finish.device_output = u8_tt  # kept alive until the read is done; freed with `finish` on the caller's thread
         return finish

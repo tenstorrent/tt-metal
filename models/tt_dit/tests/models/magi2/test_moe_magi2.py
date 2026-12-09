@@ -109,7 +109,8 @@ def test_moe_layer(mesh_device):
     x = torch.randn(rows.n, HIDDEN, generator=gen).bfloat16()
     moe = MultiHeadMoELayer(layout)
     moe.load_torch_state_dict(torch_moe.state_dict())
-    out = rows.to_host(moe(rows.to_device(x), rows.masks))
+    xn = moe.pre_norm.fused(rows.to_device(x), rows.masks, dtype=ttnn.bfloat16)
+    out = rows.to_host(moe(xn, rows.masks))
     dev_idx = device_topk(moe.moe_mlp, rows.n)
     run = lambda: rows.call_ref(lambda h: torch_moe(h, rows.dispatcher), x)  # noqa: E731
     independent, ref_idx = _run_with_routing(torch_moe.moe_mlp, run)  # the reference routes in permuted order
@@ -122,7 +123,7 @@ def test_moe_layer(mesh_device):
     assert agreement >= 0.99, agreement
 
     moe.moe_mlp.set_low_precision()
-    out_lp = rows.to_host(moe(rows.to_device(x), rows.masks))
+    out_lp = rows.to_host(moe(xn, rows.masks))
     assert torch.equal(
         device_topk(moe.moe_mlp, rows.n), dev_idx
     ), "the routing must not depend on the experts' precision"

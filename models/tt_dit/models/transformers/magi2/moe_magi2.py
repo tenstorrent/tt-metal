@@ -9,13 +9,13 @@
 beside a shared expert and a per-modality shared expert (1280 each). Mesh: heads over TP (3 per device), each head's
 experts over SP (32 per device, plus a copy of the previous SP device's 32 for ring balancing). Per call every device
 (ops of ttnn.experimental.deepseek_prefill):
-  1. routes its own rows at fp32 accuracy (moe_router_packed: top-6 ids and weights as one tile tensor) and packs its
-     x rows into tile pages (moe_pack_rows);
-  2. all-gathers the routing over SP, then builds the routing index of the experts that run on it this call while x is
-     all-gathered (moe_routing_index_all_gather);
+  1. packs its x rows into tile pages (moe_pack_rows_split) and routes its own rows at fp32 accuracy (top-6 ids and
+     weights as one tile tensor) while a third of the x heads is all-gathered over SP (moe_router_packed_all_gather);
+  2. all-gathers the routing over SP, then builds the routing index of the experts that run on it this call while the
+     rest of x is all-gathered (moe_routing_index_all_gather);
   3. runs those experts on their rows (per_core_routed_expert_moe);
-  4. sums each (head, row)'s expert outputs times its routing weights (moe_routed_combine) and reduce-scatters over
-     SP.
+  4. sums each (head, row)'s expert outputs times its routing weights and reduce-scatters over SP
+     (moe_routed_combine_reduce_scatter).
 The layer output is one matmul over [MoE heads | shared hidden | modality-masked hidden] (K-concatenated) and the
 stacked merge / shared fc2 / modality fc2 weights, summed over TP.
 """
@@ -29,18 +29,11 @@ import ttnn
 from ....layers.module import Module, Parameter
 from ....utils import tensor
 from .eltwise_kernel import moe_kcat
-from .layers_magi2 import (
-    MagiLinear,
-    MeshLayout,
-    MultiModalityRMSNorm,
-    all_gather,
-    deinterleave_perm,
-    reduce_scatter,
-    swiglu7_halves,
-    to_bf16,
-)
+from .layer_kernels import swiglu7
+from .layers_magi2 import MagiLinear, MeshLayout, MultiModalityRMSNorm, all_gather, deinterleave_perm, hifi4, to_bf16
 
 HIDDEN = 3072
+SHARED = 1280  # the shared and the per-modality shared expert's intermediate
 EXPERT_BLOCK = 128  # hidden columns per gate / up weight block of the expert op (contiguous per expert)
 
 moe_ops = ttnn.experimental.deepseek_prefill
@@ -67,14 +60,13 @@ class CoreMultiHeadMoE(Module):
     expert bias, W_gate / W_up / W_down); the expert op's layout (own and previous SP group per head, gate / up
     blocked) and the router's gate pieces are derived by `prepare`."""
 
-    def __init__(self, layout: MeshLayout, *, num_heads: int = 12, num_experts: int = 256, d: int = 256,
-                 inter: int = 1280, top_k: int = 6, route_scale: float = 4.9):  # fmt: skip
+    def __init__(self, layout: MeshLayout):
         super().__init__()
         self.layout = layout
+        num_heads, num_experts, d, inter = 12, 256, 256, 1280
         self.num_heads, self.num_experts, self.d, self.inter = num_heads, num_experts, d, inter
-        self.top_k, self.route_scale = top_k, route_scale
+        self.top_k, self.route_scale = 6, 4.9
         assert num_heads % layout.tp == 0 and num_experts % layout.sp == 0, (num_heads, num_experts)
-        assert inter % EXPERT_BLOCK == 0
         self.local_heads, self.local_experts = num_heads // layout.tp, num_experts // layout.sp
         dev, ta, sa = layout.mesh_device, layout.tp_axis, layout.sp_axis
         # gate [H, d, E] per head group; expert weights row-major [H, E * d, I] (gate, up, and down transposed),
@@ -106,11 +98,6 @@ class CoreMultiHeadMoE(Module):
                 state[key] = state.pop(name).reshape(h, e * d, i)
         if "W_down" in state:  # [H*E, I, d] -> [H, E*d, I] (transposed)
             state["w_down_t"] = state.pop("W_down").view(h, e, i, d).transpose(2, 3).reshape(h, e * d, i)
-
-    @property
-    def prepared(self) -> bool:
-        """Every derived tensor exists: a forward then makes no host transfer or new persistent tensor (traceable)."""
-        return self._experts is not None and self._gate_pieces is not None and self._expert_table is not None
 
     def prepare(self) -> None:
         """Derives the expert op's weights, the router's gate pieces and the local -> global expert table from the
@@ -206,21 +193,15 @@ class CoreMultiHeadMoE(Module):
         x_heads = ttnn.experimental.nlp_create_qkv_heads(x, num_heads=hl, num_kv_heads=0, transpose_k_heads=False)[0]
         r = x_heads.shape[2]
         # x's all-gather split by heads: a third travel with the router scores, the rest with the routing index.
-        split = hl // 3
         x3 = ttnn.reshape(x_heads, [hl, r, d])
-        if split > 0:
-            x_a, x_b = moe_ops.moe_pack_rows_split(x_heads, split)
-            hyper = {**ccl.get_ag_hyperparams(x_a.shape), "num_workers_per_link": 2}
-            routing, x_a_all = moe_ops.moe_router_packed_all_gather(
-                x3, self._gate_pieces, self.expert_bias.data, k, x_a, 2, sa, ccl.get_ag_ping_pong_semaphore(sa),
-                barrier_semaphore=ccl.get_barrier_semaphore(sa), num_links=ccl.num_links, topology=ccl.topology,
-                route_scale=self.route_scale, **hyper,
-            )  # fmt: skip
-            ttnn.deallocate(x_a)
-        else:
-            routing = moe_ops.moe_router_packed(x3, self._gate_pieces, self.expert_bias.data, k,
-                                                route_scale=self.route_scale)  # fmt: skip
-            x_b, x_a_all = moe_ops.moe_pack_rows(x_heads), None
+        x_a, x_b = moe_ops.moe_pack_rows_split(x_heads, hl // 3)
+        hyper = {**ccl.get_ag_hyperparams(x_a.shape), "num_workers_per_link": 2}
+        routing, x_a_all = moe_ops.moe_router_packed_all_gather(
+            x3, self._gate_pieces, self.expert_bias.data, k, x_a, 2, sa, ccl.get_ag_ping_pong_semaphore(sa),
+            barrier_semaphore=ccl.get_barrier_semaphore(sa), num_links=ccl.num_links, topology=ccl.topology,
+            route_scale=self.route_scale, **hyper,
+        )  # fmt: skip
+        ttnn.deallocate(x_a)
         self.last_routing = routing
         ttnn.deallocate(x_heads)
         routing_all = all_gather(ccl, ttnn.reshape(routing, [1, hl, r, routing.shape[-1]]), dim=2, mesh_axis=sa,
@@ -232,25 +213,20 @@ class CoreMultiHeadMoE(Module):
             **ccl.get_ag_hyperparams(x_b.shape),
         )  # fmt: skip
         ttnn.deallocate(x_b)
-        x_all, x_tail = (x_a_all, x_b_all) if x_a_all is not None else (x_b_all, None)
         gate, up, down = self._experts
         y = moe_ops.per_core_routed_expert_moe(
-            x_all, offsets, counts, self._expert_table, gate, up, down, r * lay.sp,
+            x_a_all, offsets, counts, self._expert_table, gate, up, down, r * lay.sp,
             compute_kernel_config=self.expert_compute, activation=ttnn.RoutedExpertActivation.SwiGluOai,
-            x_row_index=x_row_index, dispatched_buffer_tail=x_tail,
+            x_row_index=x_row_index, dispatched_buffer_tail=x_b_all,
         )  # fmt: skip
-        for t in (x_all, counts, offsets, x_row_index, *((x_tail,) if x_tail is not None else ())):
+        for t in (x_a_all, counts, offsets, x_row_index, x_b_all):
             ttnn.deallocate(t)
-        if r % 32 == 0 and lay.sp % 2 == 0:
-            # the fused combine + reduce-scatter needs semaphores no other op uses
-            out = moe_ops.moe_routed_combine_reduce_scatter(
-                [y], combine_row_index, routing_all, sa, *self._fused_semaphores(), num_links=ccl.num_links,
-                topology=ccl.reduce_scatter_topology, num_batches=hl, dtype=ttnn.bfloat16,
-            )  # fmt: skip
-            out = ttnn.reshape(out, [1, hl, r, d])
-        else:
-            combined = moe_ops.moe_routed_combine([y], combine_row_index, routing_all, dtype=ttnn.bfloat16)
-            out = reduce_scatter(ccl, ttnn.reshape(combined, [1, hl, r * lay.sp, d]), dim=2, mesh_axis=sa)
+        # the fused combine + reduce-scatter needs semaphores no other op uses
+        out = moe_ops.moe_routed_combine_reduce_scatter(
+            [y], combine_row_index, routing_all, sa, *self._fused_semaphores(), num_links=ccl.num_links,
+            topology=ccl.reduce_scatter_topology, num_batches=hl, dtype=ttnn.bfloat16,
+        )  # fmt: skip
+        out = ttnn.reshape(out, [1, hl, r, d])
         for t in (y, combine_row_index, routing_all):
             ttnn.deallocate(t)
         return out
@@ -271,20 +247,21 @@ class MultiHeadMoELayer(Module):
     """`MultiHeadMoELayer`: pre-norm (3 modalities), split linear -> multi-head MoE -> merge linear, plus a shared
     expert (1280) and a per-modality shared expert (1280), swiglu7 over both."""
 
-    def __init__(self, layout: MeshLayout, *, shared: int = 1280, **moe_kwargs):
+    def __init__(self, layout: MeshLayout):
         super().__init__()
-        self.layout, self.shared = layout, shared
+        self.layout = layout
         dev = layout.mesh_device
         self.pre_norm = MultiModalityRMSNorm(HIDDEN, num_modality=3, mesh_device=dev)
         self.split_linear = MagiLinear(HIDDEN, HIDDEN, layout=layout, mode="col")
-        self.split_linear.set_router_input()
+        # HiFi4: the split linear's output is the exact fp32 router's input (top-6 agreement with the reference)
+        self.split_linear.compute = hifi4(dev)
         self.merge_linear = MagiLinear(HIDDEN, HIDDEN, layout=layout, mode="row")
-        self.moe_mlp = CoreMultiHeadMoE(layout, **moe_kwargs)
-        kw = dict(layout=layout, mode="col", segments=[shared] * 2, out_perm=deinterleave_perm(2 * shared))
-        self.shared_expert_fc1 = MagiLinear(HIDDEN, 2 * shared, num_modality=1, **kw)
-        self.modality_specific_shared_expert_fc1 = MagiLinear(HIDDEN, 2 * shared, num_modality=3, **kw)
-        self.shared_expert_fc2 = MagiLinear(shared, HIDDEN, layout=layout, mode="row")
-        self.modality_specific_shared_expert_fc2 = MagiLinear(shared, HIDDEN, layout=layout, mode="row", num_modality=3)
+        self.moe_mlp = CoreMultiHeadMoE(layout)
+        kw = dict(layout=layout, mode="col", segments=[SHARED] * 2, out_perm=deinterleave_perm(2 * SHARED))
+        self.shared_expert_fc1 = MagiLinear(HIDDEN, 2 * SHARED, num_modality=1, **kw)
+        self.modality_specific_shared_expert_fc1 = MagiLinear(HIDDEN, 2 * SHARED, num_modality=3, **kw)
+        self.shared_expert_fc2 = MagiLinear(SHARED, HIDDEN, layout=layout, mode="row")
+        self.modality_specific_shared_expert_fc2 = MagiLinear(SHARED, HIDDEN, layout=layout, mode="row", num_modality=3)
         self._sum_w: tuple[tuple, ttnn.Tensor] | None = None
 
     def _sum_weight(self) -> ttnn.Tensor:
@@ -310,13 +287,12 @@ class MultiHeadMoELayer(Module):
             self._sum_w = None
         super().deallocate_weights()
 
-    def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor], *, normed: bool = False) -> ttnn.Tensor:
-        """x [1, 1, R, 3072] bf16 -> [1, 1, R, 3072] bf16; `masks` with their bf16 copies (layers_magi2.modality_masks).
-        `normed`: x is already pre_norm's bf16 output (row-split residual)."""
-        norm = x if normed else self.pre_norm.fused(x, masks, dtype=ttnn.bfloat16)
-        heads = self.moe_mlp(self.split_linear(norm))  # [1, hl, R, 256]
-        x1 = swiglu7_halves(self.shared_expert_fc1(norm))
-        x2 = swiglu7_halves(self.modality_specific_shared_expert_fc1(norm, masks))
+    def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
+        """x [1, 1, R, 3072] bf16 (pre_norm's output, applied by PreviewLayer) -> [1, 1, R, 3072] bf16; `masks` with
+        their bf16 copies (layers_magi2.modality_masks)."""
+        heads = self.moe_mlp(self.split_linear(x))  # [1, hl, R, 256]
+        x1 = swiglu7(self.shared_expert_fc1(x))
+        x2 = swiglu7(self.modality_specific_shared_expert_fc1(x, masks))
         xc = moe_kcat(heads, x1, x2, list(masks)[:3])
         out = self.layout.matmul_sum(xc, self._sum_weight(), self.merge_linear.compute)
         ttnn.deallocate(xc)

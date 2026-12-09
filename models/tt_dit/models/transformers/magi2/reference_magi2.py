@@ -7,9 +7,6 @@
 Copied from SandAI-org/MAGI-2-preview @ f68a0f9 (Apache-2.0, Copyright 2025-2026 SandAI), torch paths only:
 - `sinkhorn_knopp_affine`: `inference/model/magi2_preview.py::_sinkhorn_knopp_affine` (torch backend)
 - `swiglu7`: `inference/model/magi2_preview.py::swiglu7`
-- `mh_moe_route`: `inference/flash_mh_moe/route.py::_compute_topk_probs_and_indices_torch_impl` (sigmoid, no groups)
-- `mh_moe_experts`: the math of `inference/flash_mh_moe/triton/mh_moe_fwd.py` (gather, gate/up, swiglu7, down,
-  prob-weighted scatter-add), written as a loop over experts
 - `attention_with_sink`: FA3 with sink, `FA3VarlenFuncWithSink.correct_out_lse_with_sink` (out * sigmoid(lse - sink))
 - `RefinerWindowGeometry`: `inference/pipeline/refiner_data_proxy.py::_build_block_order` and `BlockGridLocalAttn`
 """
@@ -40,49 +37,6 @@ def swiglu7_split(gate: torch.Tensor, up: torch.Tensor, alpha: float = 1.702, li
     g = gate.float().clamp(max=limit)
     u = up.float().clamp(min=-limit, max=limit)
     return g * torch.sigmoid(alpha * g) * (u + 1)
-
-
-def mh_moe_route(
-    x_heads: torch.Tensor,
-    gate: torch.Tensor,
-    expert_bias: torch.Tensor,
-    top_k: int,
-    route_scale: float,
-    norm_eps: float = 1e-12,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """x_heads [S, H, d], gate [H, E, d] fp32, expert_bias [H, E] -> (probs [H, S, K], indices [H, S, K],
-    biased selection scores [H, S, E])."""
-    logits = torch.einsum("shd,hed->hse", x_heads.float(), gate.float())
-    scores = torch.sigmoid(logits)
-    selection = scores + expert_bias.view(expert_bias.shape[0], 1, -1)
-    _, indices = torch.topk(selection, top_k, dim=-1)
-    probs = F.normalize(scores.gather(-1, indices), p=1, dim=-1, eps=norm_eps) * route_scale
-    return probs, indices, selection
-
-
-def mh_moe_experts(
-    x_heads: torch.Tensor,
-    probs: torch.Tensor,
-    indices: torch.Tensor,
-    w_gate: torch.Tensor,
-    w_up: torch.Tensor,
-    w_down: torch.Tensor,
-) -> torch.Tensor:
-    """x_heads [S, H, d] bf16; probs / indices [H, S, K]; w_gate / w_up [H*E, d, I], w_down [H*E, I, d] bf16 ->
-    [S, H, d] fp32. fp32 accumulation, hidden rounded to the weight dtype, as the Triton kernel."""
-    s, h_count, d = x_heads.shape
-    e_count = w_gate.shape[0] // h_count
-    out = torch.zeros(s, h_count, d, dtype=torch.float32)
-    for h in range(h_count):
-        x = x_heads[:, h].float()
-        for e in torch.unique(indices[h]).tolist():
-            tok, slot = torch.nonzero(indices[h] == e, as_tuple=True)
-            g = x[tok] @ w_gate[h * e_count + e].float()
-            u = x[tok] @ w_up[h * e_count + e].float()
-            hidden = swiglu7_split(g, u).to(w_down.dtype).float()
-            y = (hidden @ w_down[h * e_count + e].float()) * probs[h, tok, slot].float().unsqueeze(-1)
-            out[:, h].index_add_(0, tok, y)
-    return out
 
 
 def attention_with_sink(

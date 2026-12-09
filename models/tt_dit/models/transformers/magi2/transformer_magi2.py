@@ -30,7 +30,7 @@ from loguru import logger
 import ttnn
 
 from ....layers.module import Module, ModuleList, Parameter
-from .layer_kernels import embed_rows, gate_mul_g, gate_mul_gseg, qkv_heads_norm_rope
+from .layer_kernels import embed_rows, gate_mul_g, gate_mul_gseg, qkv_heads_norm_rope, swiglu7
 from .layers_magi2 import (
     BIG_ROWS,
     TILE,
@@ -47,7 +47,6 @@ from .layers_magi2 import (
     sdpa_setup,
     sdpa_single_chunk,
     select_rows,
-    swiglu7_halves,
     to_bf16,
 )
 from .mhc_mix import mhc_mix, mhc_mix_sk
@@ -149,7 +148,7 @@ class PreviewAttention(Module):
             g = dev.compute_with_storage_grid_size()
             ccl_cores = 2 * self.layout.ccl_manager.num_links
             extra = max(g.x - ccl_cores, 0)
-            q_chunk, width, use_extra = sdpa_auto_chunks_extra(rows, hl, g.x, g.y - 1, SDPA_K_CHUNK, extra)
+            q_chunk, width, use_extra = sdpa_auto_chunks_extra(rows, hl, g.x, g.y - 1, extra)
             k_chunk = SDPA_K_CHUNK
             if use_extra and self.single_k_chunk:  # one Q chunk per core where it does not add busiest-core work
                 cores = g.x * (g.y - 1) + extra
@@ -230,9 +229,10 @@ class PreviewMLP(Module):
     """`MLP` (layers 0, 1, 38, 39): pre-norm, up/gate projection (interleaved gate / linear columns, de-interleaved at
     load), swiglu7, down projection. Intermediate 8192 split over the TP axis. `forward` takes the pre-normed input."""
 
-    def __init__(self, layout: MeshLayout, *, num_modality: int, intermediate: int = 8192):
+    def __init__(self, layout: MeshLayout, *, num_modality: int):
         super().__init__()
         self.layout, self.num_modality = layout, num_modality
+        intermediate = 8192
         self.pre_norm = MultiModalityRMSNorm(HIDDEN, num_modality=num_modality, mesh_device=layout.mesh_device)
         self.up_gate_proj = MagiLinear(HIDDEN, 2 * intermediate, layout=layout, mode="col", num_modality=num_modality,
                                        segments=[intermediate] * 2, out_perm=deinterleave_perm(2 * intermediate))  # fmt: skip
@@ -240,7 +240,7 @@ class PreviewMLP(Module):
 
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
         m = masks if self.num_modality > 1 else None
-        h = swiglu7_halves(self.up_gate_proj(x, m))
+        h = swiglu7(self.up_gate_proj(x, m))
         return to_bf16(self.layout.linear_all_reduce(self.down_proj, h, m))
 
 
@@ -254,14 +254,14 @@ class PreviewLayer(Module):
     there is one), one op for h / h_pre, h_post / the Sinkhorn logits (mhc_coef), one op for the pre mix and the
     Sinkhorn (mhc_mix_sk), the sublayer, and the post mix, which also makes the next sublayer's statistics."""
 
-    def __init__(self, layout: MeshLayout, layer_idx: int, **moe_kwargs):
+    def __init__(self, layout: MeshLayout, layer_idx: int):
         super().__init__()
         self.layout, self.layer_idx = layout, layer_idx
         nm = 3 if layer_idx in MM_LAYERS else 1
         dev = layout.mesh_device
         self.attention = PreviewAttention(layout, num_modality=nm)
         if layer_idx in MOE_LAYERS:
-            self.mlp = MultiHeadMoELayer(layout, **moe_kwargs)
+            self.mlp = MultiHeadMoELayer(layout)
         else:
             self.mlp = PreviewMLP(layout, num_modality=nm)
         n, c = MHC_STREAMS, HIDDEN
@@ -375,10 +375,7 @@ class PreviewLayer(Module):
                 ttnn.deallocate(xn)
                 lay.rs_rows = True
             try:
-                if sub is self.attention:
-                    out = sub(x, rope, masks, logical_n)
-                else:
-                    out = sub(x, masks, normed=True) if isinstance(sub, MultiHeadMoELayer) else sub(x, masks)
+                out = sub(x, rope, masks, logical_n) if sub is self.attention else sub(x, masks)
             finally:
                 lay.rs_rows = False
             s = self._post(s, coefs[1], h_res, out, where)
@@ -389,10 +386,10 @@ class PreAdapter(Module):
     """`PreAdapter`: per-modality fp32 linears with bias (video 48, audio 64, text 5120 -> 12288). The RoPE table
     (the reference's `rope` output) is host work: `layers_magi2.fourier_rope_table`."""
 
-    def __init__(self, layout: MeshLayout, *, width: int = HIDDEN * MHC_STREAMS, channels=(48, 64, 5120)):
+    def __init__(self, layout: MeshLayout, *, width: int = HIDDEN * MHC_STREAMS):
         super().__init__()
         # Input widths padded to whole tiles (zero weight columns), so the input slices stay tile-aligned.
-        self.channels = tuple(32 * math.ceil(c / 32) for c in channels)
+        self.channels = tuple(32 * math.ceil(c / 32) for c in (48, 64, 5120))
         kw = dict(layout=layout, dtype=ttnn.float32, bias=True)
         self.video_embedder = MagiLinear(self.channels[0], width, **kw)
         self.audio_embedder = MagiLinear(self.channels[1], width, **kw)
@@ -418,14 +415,13 @@ class PreAdapter(Module):
 class PostAdapter(Module):
     """`PostAdapter`: per-modality fp32 RMSNorm over 12288 and linear to 48 (video) / 64 (audio); text rows 0."""
 
-    def __init__(self, layout: MeshLayout, *, width: int = HIDDEN * MHC_STREAMS, channels=(48, 64)):
+    def __init__(self, layout: MeshLayout, *, width: int = HIDDEN * MHC_STREAMS):
         super().__init__()
         dev = layout.mesh_device
         self.final_norm_video = MultiModalityRMSNorm(width, mesh_device=dev)
         self.final_norm_audio = MultiModalityRMSNorm(width, mesh_device=dev)
-        self.out_dim = max(channels)
-        self.channels = channels
-        # Both projections write out_dim columns (the video one zero-padded), as the reference's x_out.
+        self.out_dim = 64
+        # Both projections write out_dim columns (the video one zero-padded from 48), as the reference's x_out.
         self.final_linear_video = MagiLinear(width, self.out_dim, layout=layout, dtype=ttnn.float32)
         self.final_linear_audio = MagiLinear(width, self.out_dim, layout=layout, dtype=ttnn.float32)
 
@@ -445,9 +441,9 @@ class PostAdapter(Module):
 class PreviewBlock(Module):
     """A stack of preview layers (`TransformerBlock`), e.g. a few layers for tests or all 40."""
 
-    def __init__(self, layout: MeshLayout, layer_ids: list[int], **moe_kwargs):
+    def __init__(self, layout: MeshLayout, layer_ids: list[int]):
         super().__init__()
-        self.layers = ModuleList(PreviewLayer(layout, i, **moe_kwargs) for i in layer_ids)
+        self.layers = ModuleList(PreviewLayer(layout, i) for i in layer_ids)
         layers = list(self.layers)
         for a, b in zip(layers, layers[1:]):
             a.next_layer = (b,)
@@ -567,18 +563,17 @@ class Magi2PreviewTransformer(Module):
 
     CACHE_MARKER = "magi2_preview_cache_complete"
 
-    def __init__(self, layout: MeshLayout, *, num_layers: int = 40, **moe_kwargs):
+    def __init__(self, layout: MeshLayout, *, num_layers: int = 40):
         super().__init__()
         self.layout = layout
         self.pre_adapter = PreAdapter(layout)
-        self.block = PreviewBlock(layout, list(range(num_layers)), **moe_kwargs)
+        self.block = PreviewBlock(layout, list(range(num_layers)))
         self.post_adapter = PostAdapter(layout)
         keep = torch.ones(1, 1, 1, HIDDEN * MHC_STREAMS)
         keep[..., :TIME_CHANNELS] = 0
         self.keep_cols = layout.replicated(keep)
         self.rope_bands = None  # the checkpoint's pre_adapter.rope.bands, for PreviewSequence
         self.trace = False
-        self.low_precision = False
         self._tracer, self._tracer_sig = None, None
         self._extras: dict[str, torch.Tensor] = {}
 
@@ -702,7 +697,6 @@ class Magi2PreviewTransformer(Module):
             elif isinstance(mod, PreviewAttention):
                 mod.sdpa_compute, mod.kv_bf8, mod.single_k_chunk = sdpa, True, SDPA_K_CHUNK
                 mod._sdpa_configs = {}
-        self.low_precision = True
         logger.info("preview DiT: low-precision configuration")
 
     def prepare_text(self, seq: PreviewSequence, text_feat: torch.Tensor) -> ttnn.Tensor:

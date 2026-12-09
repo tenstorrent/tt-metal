@@ -108,7 +108,6 @@ class RefinerWindowLayout:
         self.tail_local = sorted({local[i // parts] for i in range(k)})
         if sp > 1:
             self._balance_shards(g, sp, start, count, window_of_block)
-        self.block_count = count
 
         offs = torch.arange(B)
         token = start[:, None] + offs[None, :]

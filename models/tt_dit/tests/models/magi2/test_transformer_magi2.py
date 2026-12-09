@@ -642,9 +642,9 @@ def test_norm_rope_kernels(mesh_device):
     xr = tensor.from_torch(xr_h, device=mesh_device, dtype=ttnn.float32, mesh_axes=sp_axes)
     half = tok.rope.half
     rot = torch.zeros_like(xr_h)
-    rot[..., :half], rot[..., half : 2 * half] = -xr_h[..., half : 2 * half], xr_h[..., :half]
+    rot[..., :half], rot[..., half : 2 * half] = xr_h[..., half : 2 * half], xr_h[..., :half]  # sin_s has the sign
     rot_dev = tensor.from_torch(rot, device=mesh_device, dtype=ttnn.float32, mesh_axes=sp_axes)
-    expected = ttnn.add(ttnn.multiply(xr, tok.rope.cos), ttnn.multiply(rot_dev, tok.rope.sin), dtype=ttnn.bfloat16)
+    expected = ttnn.add(ttnn.multiply(xr, tok.rope.cos), ttnn.multiply(rot_dev, tok.rope.sin_s), dtype=ttnn.bfloat16)
     equal(tok.rope.apply(xr), expected, "rope")
     equal(rope_apply(xr, tok.rope.cos, tok.rope.sin_s, half), expected, "rope_apply")
 
@@ -687,13 +687,10 @@ def test_kcat_kernels(mesh_device):
         lin = lm.MagiLinear(width, out, layout=layout, mode="replicated", num_modality=3)
         lin.load_torch_state_dict({"weight": torch.randn(3 * out, width, generator=gen) / math.sqrt(width)})
         xd = tok.to_device(torch.randn(tok.n, width, generator=gen).bfloat16())
-        assert lin.uses_kcat(tok.masks)
         got = lin(xd, tok.masks)
         xc = ttnn.concat([ttnn.multiply(xd, mb) for mb in tok.masks.bf16], dim=-1)
         same = lm.matmul(xc, lin.kcat_weight(), compute=lin.compute, dtype=ttnn.bfloat16)
         assert torch.equal(tok.to_host(got), tok.to_host(same))  # values (the sign of zeros may differ)
-        selected = lin(xd, lm.ModalityMasks(list(tok.masks)))  # no bf16 masks: per-modality outputs selected
-        assert_quality(tok.to_host(selected), tok.to_host(got), **BF16)
 
 
 def _swiglu7_ttnn(h: ttnn.Tensor) -> ttnn.Tensor:

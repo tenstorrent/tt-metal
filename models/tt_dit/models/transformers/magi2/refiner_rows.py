@@ -18,6 +18,7 @@ import torch
 import ttnn
 
 from ....utils import tensor
+from .eltwise_kernel import mask_kcat
 from .layers_magi2 import matmul
 
 HEAD_DIM = 128
@@ -193,8 +194,6 @@ def linear(rw: RowWeights, name: str, x: ttnn.Tensor, masks, text_rows: list[tup
     w = getattr(rw, name)
     if rw.m == 1:
         return _matmul(x, w, rw.compute)
-    from .eltwise_kernel import mask_kcat
-
     mk = list(masks)[: rw.m]
     y = _matmul(x, rw.video[name], rw.compute)
     r, n = x.shape[2], w.shape[-1]

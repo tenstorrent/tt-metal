@@ -26,7 +26,6 @@ import ttnn
 from ....layers.module import Module, Parameter
 from ....utils import tensor
 from .eltwise_kernel import mask_kcat, norm_apply, patch_rows, rope_apply, row_sumsq
-from .layer_kernels import swiglu7 as swiglu7_kernel
 
 TILE = 32
 # Sequences are padded so each SP device's rows split into whole tiles over 4 TP devices (the row-split residual).
@@ -175,13 +174,12 @@ def hifi4(device) -> ttnn.DeviceComputeKernelConfig:
     )  # fmt: skip
 
 
-def linear_compute(device, router_input: bool = False) -> ttnn.DeviceComputeKernelConfig:
-    """The bf16 linears' and routed experts' config: HiFi2 with fp32 accumulation. HiFi4 for the MoE split linear,
-    whose output is the exact fp32 router's input (top-6 agreement with the reference)."""
-    fidelity = ttnn.MathFidelity.HiFi4 if router_input else ttnn.MathFidelity.HiFi2
+def linear_compute(device) -> ttnn.DeviceComputeKernelConfig:
+    """The bf16 linears' config: HiFi2 with fp32 accumulation."""
     return ttnn.init_device_compute_kernel_config(
-        device.arch(), math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
-    )
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True,
+        packer_l1_acc=True,
+    )  # fmt: skip
 
 
 def norm_compute(device) -> ttnn.DeviceComputeKernelConfig:
@@ -210,8 +208,7 @@ class MeshLayout:
     def __init__(self, mesh_device: ttnn.MeshDevice, ccl_manager, sp_axis: int, tp_axis: int):
         self.mesh_device, self.ccl_manager, self.sp_axis, self.tp_axis = mesh_device, ccl_manager, sp_axis, tp_axis
         self.rs_rows = False
-        self._full_k: dict = {}
-        self._full_n: dict = {}
+        self._gathered: dict = {}
 
     @property
     def sp(self) -> int:
@@ -248,24 +245,18 @@ class MeshLayout:
             x, in_dim=cat_dim, out_dim=split_dim, num_links=ccl.num_links, memory_config=ttnn.DRAM_MEMORY_CONFIG,
             topology=ccl.topology, cluster_axis=self.tp_axis)  # fmt: skip
 
-    def _gather_weight(self, w: ttnn.Tensor, dim: int, cache: dict) -> ttnn.Tensor:
-        hit = cache.get(id(w))
+    def gathered_weight(self, w: ttnn.Tensor, dim: int) -> ttnn.Tensor:
+        """A TP-sharded weight's shards in TP order (made once): dim 2 stacks a row-parallel weight's [K_local, N] to
+        [tp * K_local, N], dim 3 puts a column-parallel weight's [K, N_local] side by side, [K, tp * N_local]."""
+        hit = self._gathered.get((id(w), dim))
         if hit is None or hit[0] is not w:
             k, n = w.shape[-2], w.shape[-1]
             g = ttnn.all_gather(ttnn.reshape(w, [1, 1, k, n]), dim, cluster_axis=self.tp_axis,
                                 memory_config=ttnn.DRAM_MEMORY_CONFIG, num_links=self.ccl_manager.num_links,
                                 topology=self.ccl_manager.topology)  # fmt: skip
             shape = [self.tp * k, n] if dim == 2 else [k, self.tp * n]
-            hit = cache[id(w)] = (w, ttnn.reshape(g, [*list(w.shape)[:-2], *shape]))
+            hit = self._gathered[(id(w), dim)] = (w, ttnn.reshape(g, [*list(w.shape)[:-2], *shape]))
         return hit[1]
-
-    def full_k_weight(self, w: ttnn.Tensor) -> ttnn.Tensor:
-        """A row-parallel weight's TP shards [K_local, N] stacked in TP order, [tp * K_local, N] (made once)."""
-        return self._gather_weight(w, 2, self._full_k)
-
-    def full_n_weight(self, w: ttnn.Tensor) -> ttnn.Tensor:
-        """A column-parallel weight's TP shards [K, N_local] side by side in TP order, [K, tp * N_local] (made once)."""
-        return self._gather_weight(w, 3, self._full_n)
 
     def rows_full_mm(self, xn: ttnn.Tensor, lin: MagiLinear, small: tuple = ()) -> ttnn.Tensor | None:
         """In place of rows_full(xn) for a sublayer whose only consumers of the gathered rows are `lin` and the narrow
@@ -282,7 +273,7 @@ class MeshLayout:
         ccl, w = self.ccl_manager, lin.weight.data
         outs = []
         for s in small:
-            gl = matmul(xn, self.full_n_weight(s.weight.data), compute=s.compute, dtype=ttnn.bfloat16)
+            gl = matmul(xn, self.gathered_weight(s.weight.data, 3), compute=s.compute, dtype=ttnn.bfloat16)
             outs.append(self.tp_all_to_all(gl, 3, 2))  # [1, 1, R, N_local]
             ttnn.deallocate(gl)
         xc = self.tp_all_to_all(xn, 3, 2)  # [1, 1, R, C / tp]
@@ -313,7 +304,7 @@ class MeshLayout:
         if not self.a2a_ok(x):
             return self.all_reduce(matmul(x, w, compute=compute, dtype=ttnn.bfloat16))
         xa = self.tp_all_to_all(x, 2, 3)  # [1, 1, R / tp, tp * K_local]
-        wf = self.full_k_weight(w)
+        wf = self.gathered_weight(w, 2)
         cfg = MM_A2A_CFG.get((wf.padded_shape[-2] // TILE, wf.padded_shape[-1] // TILE))
         y = run_mm_cfg(xa, wf, cfg, compute, ttnn.bfloat16) if cfg else matmul(xa, wf, compute=compute,
                                                                                 dtype=ttnn.bfloat16)  # fmt: skip
@@ -353,12 +344,11 @@ class ModalityMasks(list):
     tail: list[tuple[int, int]] | None = None
 
 
-def modality_masks(modality_of_row: torch.Tensor, layout: MeshLayout, num_modality: int = 3,
-                   extras: bool = True) -> ModalityMasks:  # fmt: skip
-    """Per-row 0/1 masks [1, 1, R, 1] fp32 (sharded over SP) from a host vector of modality ids per padded row
-    (-1 for padding); with `extras` also `ModalityMasks.bf16` and `onehot` (the preview's K-concatenated linears and
-    fused norms)."""
-    host = [(modality_of_row == m).float().view(1, 1, -1, 1) for m in range(num_modality)]
+def modality_masks(modality_of_row: torch.Tensor, layout: MeshLayout, extras: bool = True) -> ModalityMasks:
+    """Per-row 0/1 masks [1, 1, R, 1] fp32 (sharded over SP) of the 3 modalities from a host vector of modality ids per
+    padded row (-1 for padding); with `extras` also `ModalityMasks.bf16` and `onehot` (the preview's K-concatenated
+    linears and fused norms)."""
+    host = [(modality_of_row == m).float().view(1, 1, -1, 1) for m in range(3)]
     masks = ModalityMasks(layout.rows(h, dtype=ttnn.float32) for h in host)
     sp = layout.sp
     if modality_of_row.shape[0] % (sp * TILE) == 0:
@@ -371,8 +361,8 @@ def modality_masks(modality_of_row: torch.Tensor, layout: MeshLayout, num_modali
     masks.bf16 = [layout.rows(h, dtype=ttnn.bfloat16) for h in host]
     onehot = torch.zeros(modality_of_row.shape[0], TILE)
     for p in range(3):
-        for m in range(num_modality):
-            onehot[:, p * num_modality + m] = (modality_of_row == m).float()
+        for m in range(3):
+            onehot[:, p * 3 + m] = (modality_of_row == m).float()
     masks.onehot = layout.rows(onehot.view(1, 1, -1, TILE), dtype=ttnn.bfloat16)
     return masks
 
@@ -394,18 +384,11 @@ def select_rows(parts: list[ttnn.Tensor], masks: list[ttnn.Tensor]) -> ttnn.Tens
     return out
 
 
-def rms(x: ttnn.Tensor, eps: float) -> ttnn.Tensor:
-    """x * rsqrt(mean(x^2) + eps) over the last dim, in fp32."""
-    x = to_f32(x)
-    ms = ttnn.multiply(ttnn.sum(ttnn.multiply(x, x), dim=-1, keepdim=True), 1.0 / x.shape[-1])
-    return ttnn.multiply(x, ttnn.rsqrt(ttnn.add(ms, eps)))
-
-
 class MultiModalityRMSNorm(Module):
     """MAGI's MultiModalityRMSNorm: rms(x) * (1 + w_m) in fp32, w stored zero-centred [num_modality * dim]. With
-    `num_modality` 3 each row takes its modality's weight (`masks`). `forward` is the ttnn-op version; `exact` the
-    same fp32 math in two generic_ops (exact fp32 row sums of squares, then the apply); `fused` the low-precision
-    configuration's fused op below BIG_ROWS rows (`lp_fused`), else `exact`."""
+    `num_modality` 3 each row takes its modality's weight (`masks`). `exact`: the fp32 math in two generic_ops
+    (exact fp32 row sums of squares, then the apply); `fused`: the low-precision configuration's fused op below
+    BIG_ROWS rows (`lp_fused`), else `exact`."""
 
     lp_fused = False
 
@@ -421,9 +404,7 @@ class MultiModalityRMSNorm(Module):
             state["weight"] = state["weight"].float().view(self.num_modality, 1, 1, self.dim) + 1.0
 
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor] | None = None) -> ttnn.Tensor:
-        w = self.weight.data
-        rows = [ttnn.slice(w, [m, 0, 0, 0], [m + 1, 1, 1, self.dim]) for m in range(self.num_modality)]
-        return ttnn.multiply(rms(x, self.eps), rows[0] if self.num_modality == 1 else select_rows(rows, masks))
+        return self.exact(x, masks)
 
     def _cached(self, key, make) -> ttnn.Tensor:
         w_dev = self.weight.data
@@ -445,7 +426,7 @@ class MultiModalityRMSNorm(Module):
         return self._cached("bcast", make)
 
     def exact(self, x: ttnn.Tensor, masks=None, *, dtype=ttnn.float32) -> ttnn.Tensor:
-        """`forward` rounded to `dtype`: x [..., dim] bf16 -> same shape."""
+        """The norm rounded to `dtype`: x [..., dim] bf16 -> same shape."""
         nm = self.num_modality
         assert nm == 1 or masks is not None
         return norm_apply(x, row_sumsq(x), self._weight_bcast(), list(masks)[:nm] if nm > 1 else None, dtype=dtype,
@@ -471,7 +452,7 @@ class MultiModalityRMSNorm(Module):
                            compute_kernel_config=hifi4(self.mesh_device))  # fmt: skip
 
     def fused(self, x: ttnn.Tensor, masks=None, *, dtype=ttnn.float32) -> ttnn.Tensor:
-        """`forward` rounded to `dtype`; with `lp_fused` below BIG_ROWS rows as one dit_fused_distributed_rmsnorm
+        """The norm rounded to `dtype`; with `lp_fused` below BIG_ROWS rows as one dit_fused_distributed_rmsnorm
         (fp32 internals, FPU multiplies: not bit-exact), else `exact`."""
         # multi-modality rows need the masks' one-hot rows (the row-split residual's local masks have none)
         one_hot = self.num_modality == 1 or getattr(masks, "onehot", None) is not None
@@ -527,12 +508,6 @@ class MagiLinear(Module):
         )
         # bf16 weights at the linear fidelity (HiFi2); fp32 (the adapters) HiFi4
         self.compute = linear_compute(layout.mesh_device) if dtype == ttnn.bfloat16 else hifi4(layout.mesh_device)
-        self.router_input = False
-
-    def set_router_input(self) -> None:
-        """Mark this linear as the exact router's input (HiFi4)."""
-        self.router_input = True
-        self.compute = linear_compute(self.layout.mesh_device, router_input=True)
 
     def _arrange_out(self, w: torch.Tensor) -> torch.Tensor:
         """[M * out, ...] -> per-device blocks [tp, M, local_out, ...] flattened to [tp * M * local_out, ...]."""
@@ -561,10 +536,6 @@ class MagiLinear(Module):
             state["weight"] = w.T.contiguous()
         if "bias" in state:
             state["bias"] = self._arrange_out(state["bias"].float().view(-1, 1)).view(1, -1)
-
-    def uses_kcat(self, masks) -> bool:
-        """Several modalities by one matmul over the K-concatenated masked inputs (see `forward`)."""
-        return self.num_modality > 1 and self.bias is None and getattr(masks, "bf16", None) is not None
 
     @staticmethod
     def kcat_blocks(w: ttnn.Tensor, num_modality: int) -> ttnn.Tensor:
@@ -609,59 +580,28 @@ class MagiLinear(Module):
         return y
 
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor] | None = None, *, dtype=ttnn.bfloat16) -> ttnn.Tensor:
-        """x [1, 1, R, in(_local)] -> [1, 1, R, local_out]. With several modalities each row keeps its own: by the
-        K-concatenated matmul (rounded once to `dtype`; on many rows the video weight first, `_modsplit`) when the
-        masks carry their bf16 copies, else three outputs selected per row (fp32)."""
+        """x [1, 1, R, in(_local)] -> [1, 1, R, local_out]. With several modalities (`masks` with their bf16 copies)
+        each row keeps its own, by the K-concatenated matmul (rounded once to `dtype`; on many rows the video weight
+        first, `_modsplit`)."""
         pre = self.__dict__.pop("_gathered", None)  # MeshLayout.rows_full_mm: this linear of x, already computed
         if pre is not None:
             if pre[0] is x:
                 return pre[1]
             ttnn.deallocate(pre[1])
-        if self.uses_kcat(masks):
-            if masks.tail and x.padded_shape[-2] >= BIG_ROWS:
-                return self._modsplit(x, masks, dtype)
-            xc = mask_kcat(x, list(masks)[: self.num_modality])
-            y = matmul(xc, self.kcat_weight(), compute=self.compute, dtype=dtype)
-            ttnn.deallocate(xc)
-            return y
-        y = matmul(x, self.weight.data, bias=self.bias.data if self.bias is not None else None, compute=self.compute,
-                   dtype=dtype if self.num_modality == 1 else ttnn.float32)  # fmt: skip
         if self.num_modality == 1:
-            return y
-        n = self.local_out
-        parts = [ttnn.slice(y, [0, 0, 0, m * n], [y.shape[0], y.shape[1], y.shape[2], (m + 1) * n])
-                 for m in range(self.num_modality)]  # fmt: skip
-        out = select_rows(parts, masks)
-        return out if dtype == ttnn.float32 else ttnn.typecast(out, dtype)
-
-
-def swiglu7(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit: float = 7.0) -> ttnn.Tensor:
-    """MAGI's swiglu7 on de-interleaved halves, fp32 ttnn ops: clamp(g, max=7) * sigmoid(1.702 g) * (clamp(u, +-7) + 1)."""
-    g = ttnn.clamp(to_f32(gate), min=-3.0e38, max=limit)
-    u = ttnn.clamp(to_f32(up), min=-limit, max=limit)
-    return ttnn.multiply(ttnn.multiply(g, ttnn.sigmoid(ttnn.multiply(g, alpha))), ttnn.add(u, 1.0))
-
-
-def swiglu7_halves(h: ttnn.Tensor) -> ttnn.Tensor:
-    """[1, 1, R, 2n] bf16 (gate | up, de-interleaved) -> swiglu7 [1, 1, R, n] bf16 (fp32 math, one generic_op)."""
-    return swiglu7_kernel(h)
+            return matmul(x, self.weight.data, bias=self.bias.data if self.bias is not None else None,
+                          compute=self.compute, dtype=dtype)  # fmt: skip
+        if masks.tail and x.padded_shape[-2] >= BIG_ROWS:
+            return self._modsplit(x, masks, dtype)
+        xc = mask_kcat(x, list(masks)[: self.num_modality])
+        y = matmul(xc, self.kcat_weight(), compute=self.compute, dtype=dtype)
+        ttnn.deallocate(xc)
+        return y
 
 
 def deinterleave_perm(n: int) -> torch.Tensor:
     """Out-feature order that turns MAGI's interleaved [g0, l0, g1, l1, ...] into [g0, g1, ... | l0, l1, ...]."""
     return torch.cat([torch.arange(0, n, 2), torch.arange(1, n, 2)])
-
-
-def split_heads(x: ttnn.Tensor, heads: int, head_dim: int) -> ttnn.Tensor:
-    """[1, 1, R, heads * head_dim] -> [1, heads, R, head_dim]."""
-    r = x.shape[2]
-    return ttnn.permute(ttnn.reshape(x, [1, r, heads, head_dim]), (0, 2, 1, 3))
-
-
-def merge_heads(x: ttnn.Tensor) -> ttnn.Tensor:
-    """[1, heads, R, head_dim] -> [1, 1, R, heads * head_dim]."""
-    _, h, r, d = x.shape
-    return ttnn.reshape(ttnn.permute(x, (0, 2, 1, 3)), [1, 1, r, h * d])
 
 
 def fourier_rope_table(coords: torch.Tensor, head_dim: int, bands: torch.Tensor | None = None) -> torch.Tensor:
@@ -693,33 +633,21 @@ class PartialRope:
         pad = head_dim - 2 * half
         self.half = half
         self.cos = layout.rows(torch.cat([cos, cos, torch.ones(cos.shape[0], pad)], dim=-1).view(1, 1, -1, head_dim))
-        self.sin = layout.rows(torch.cat([sin, sin, torch.zeros(sin.shape[0], pad)], dim=-1).view(1, 1, -1, head_dim))
         self.sin_s = layout.rows(
             torch.cat([-sin, sin, torch.zeros(sin.shape[0], pad)], dim=-1).view(1, 1, -1, head_dim)
         )
-        p = torch.zeros(head_dim, head_dim)
-        j = torch.arange(half)
-        p[j + half, j] = -1.0
-        p[j, j + half] = 1.0
-        self.rot = layout.replicated(p.view(1, 1, head_dim, head_dim))
-        self.compute = hifi4(layout.mesh_device)
-
-    def __call__(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        """x [1, H, R, D] fp32 -> fp32, by ttnn ops (the rotation as a matmul with the +-1 permutation)."""
-        rotated = matmul(x, self.rot, dtype=ttnn.float32, compute=self.compute)
-        return ttnn.add(ttnn.multiply(x, self.cos), ttnn.multiply(rotated, self.sin))
 
     def apply(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        """x [1, H, R, D] fp32 -> `__call__` rounded to bf16, as one generic_op."""
+        """x [1, H, R, D] fp32 -> RoPE rounded to bf16, as one generic_op."""
         return rope_apply(x, self.cos, self.sin_s, self.half)
 
     @classmethod
     def concat_rows(cls, first: PartialRope, second: PartialRope) -> PartialRope:
         """Each device's rows of `first` then its rows of `second` (two sequences in one set of rows)."""
         out = cls.__new__(cls)
-        for name in ("cos", "sin", "sin_s"):
+        for name in ("cos", "sin_s"):
             setattr(out, name, ttnn.concat([getattr(first, name), getattr(second, name)], dim=2))
-        out.rot, out.compute, out.half = first.rot, first.compute, first.half
+        out.half = first.half
         return out
 
 
@@ -750,19 +678,17 @@ def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=
     return program_config, compute, offset
 
 
-def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: int = 512,
-                     extra: int = 0) -> tuple[int, int | None]:  # fmt: skip
+def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, extra: int = 0) -> tuple[int, int | None]:
     """Ring SDPA Q chunk (rows) and worker grid width (None: full width) for `rows` local Q rows and `heads` local
     heads on a grid_x x grid_y worker grid. Cost: the busiest core's work, (Q chunks per core) x (chunk tiles + 1/3),
     full width; or, with one head per grid row (the worker grid as wide as a head's chunks, one chunk per core),
     chunk tiles + 1/3 - 1: the op then multicasts each head's K / V along its row instead of the store-and-forward
-    chain. Ties: the larger chunk. Q chunks up to 8 tiles with 512-row K chunks (12 / 13 tiles do not fit L1), 14
-    with smaller K chunks. extra: worker cores past the grid (sdpa_setup extra, full width only)."""
-    max_q_tiles = 8 if k_chunk >= 512 else 14
+    chain. Ties: the larger chunk. Q chunks up to 8 tiles (with the 512-row K chunks 12 / 13 tiles do not fit L1).
+    extra: worker cores past the grid (sdpa_setup extra, full width only)."""
     t = math.ceil(rows / TILE)
     cores = grid_x * grid_y + extra
     options = []
-    for qt in range(1, max_q_tiles + 1):
+    for qt in range(1, 9):
         per_head = math.ceil(t / qt)
         options.append((math.ceil(heads * per_head / cores) * (qt + 1 / 3), -qt, None))
         if not extra and qt >= 2 and per_head <= grid_x and heads <= grid_y:
@@ -771,28 +697,26 @@ def sdpa_auto_chunks(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: i
     return -neg_qt * TILE, width
 
 
-def sdpa_auto_chunks_extra(rows: int, heads: int, grid_x: int, grid_y: int, k_chunk: int, extra: int):
+def sdpa_auto_chunks_extra(rows: int, heads: int, grid_x: int, grid_y: int, extra: int):
     """sdpa_auto_chunks with the reserved row's extra cores as an option (full width only): (q chunk rows, width or
     None, use the extra cores). Same cost model; the extra cores win when they cut the busiest core's Q chunks."""
     cost = lambda qt, per_core: per_core * (qt + 1 / 3)  # noqa: E731
-    q0, w0 = sdpa_auto_chunks(rows, heads, grid_x, grid_y, k_chunk)
+    q0, w0 = sdpa_auto_chunks(rows, heads, grid_x, grid_y)
     t = math.ceil(rows / TILE)
     qt0 = q0 // TILE
     c0 = qt0 + 1 / 3 - 1 if w0 else cost(qt0, math.ceil(heads * math.ceil(t / qt0) / (grid_x * grid_y)))
-    if extra <= 0:
-        return q0, w0, False
-    q1, _ = sdpa_auto_chunks(rows, heads, grid_x, grid_y, k_chunk, extra=extra)
+    q1, _ = sdpa_auto_chunks(rows, heads, grid_x, grid_y, extra=extra)
     qt1 = q1 // TILE
     c1 = cost(qt1, math.ceil(heads * math.ceil(t / qt1) / (grid_x * grid_y + extra)))
     return (q1, None, True) if c1 < c0 else (q0, w0, False)
 
 
-def sdpa_single_chunk(rows: int, heads: int, cores: int, busiest_tiles: int, max_q_tiles: int = 12) -> int | None:
+def sdpa_single_chunk(rows: int, heads: int, cores: int, busiest_tiles: int) -> int | None:
     """Q chunk tiles that give every core at most one Q chunk (K / V then stream once per ring step instead of once
-    per Q chunk, and Q and the running state stay in L1), if one of at least 8 and at most max_q_tiles tiles keeps the
-    busiest core's Q tiles <= busiest_tiles; else None."""
+    per Q chunk, and Q and the running state stay in L1), if one of 8 to 12 tiles keeps the busiest core's Q tiles
+    <= busiest_tiles; else None."""
     t = math.ceil(rows / TILE)
-    for qt in range(8, max_q_tiles + 1):
+    for qt in range(8, 13):
         if heads * math.ceil(t / qt) <= cores and qt <= busiest_tiles:
             return qt
     return None

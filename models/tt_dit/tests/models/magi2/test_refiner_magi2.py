@@ -21,7 +21,8 @@ from loguru import logger
 import ttnn
 from models.tt_dit.models.transformers.magi2 import reference_magi2 as ref
 from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as tr
-from models.tt_dit.models.transformers.magi2.layers_magi2 import MeshLayout, hifi4, sdpa_setup, swiglu7_halves
+from models.tt_dit.models.transformers.magi2.layer_kernels import swiglu7
+from models.tt_dit.models.transformers.magi2.layers_magi2 import MeshLayout, hifi4, sdpa_setup
 from models.tt_dit.models.transformers.magi2.refiner_rows import interleave_pairs
 from models.tt_dit.models.transformers.magi2.rf_kernels import add_sumsq, side_merge
 from models.tt_dit.models.transformers.magi2.window_attention_magi2 import (
@@ -328,7 +329,7 @@ def test_up_gate_swiglu(mesh_device, rows, n):
     fused = ttnn.experimental.minimal_matmul(input_tensor=xd, weight_tensor=wil, config=config,
                                              compute_kernel_config=comp, dtype=ttnn.bfloat16, fuse_swiglu=True,
                                              swiglu_oai=True)  # fmt: skip
-    unfused = swiglu7_halves(ttnn.matmul(xd, wd, dtype=ttnn.bfloat16, compute_kernel_config=comp))
+    unfused = swiglu7(ttnn.matmul(xd, wd, dtype=ttnn.bfloat16, compute_kernel_config=comp))
     y = x.double()[0, 0] @ w.double()[0, 0]
     gt = y[:, :n].clamp(max=7.0)
     expected = gt * torch.sigmoid(1.702 * gt) * (y[:, n:].clamp(-7.0, 7.0) + 1)
