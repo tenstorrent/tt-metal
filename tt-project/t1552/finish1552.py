@@ -29,7 +29,7 @@ def stop(why):
     sys.exit(1)
 
 
-def git(*args):
+def land_git(*args):
     return subprocess.run(["git", "-C", LAND, *args], capture_output=True, text=True)
 
 
@@ -42,9 +42,9 @@ def main():
     if len(shas) != 2 or any(len(s) != 40 for s in shas):
         stop("land.shas does not hold two full hashes")
     for sha, subject in zip(shas, SUBJECTS):
-        if git("merge-base", "--is-ancestor", sha, "origin/ltx-rt").returncode != 0:
+        if land_git("merge-base", "--is-ancestor", sha, "origin/ltx-rt").returncode != 0:
             stop(sha + " is not on origin/ltx-rt")
-        if git("log", "-1", "--format=%s", sha).stdout.strip() != subject:
+        if land_git("log", "-1", "--format=%s", sha).stdout.strip() != subject:
             stop(sha + " does not carry the expected subject")
     if "LANDING-LINES" in pathlib.Path(PAGE).read_text():
         stop("the page's landing lines are not filled")

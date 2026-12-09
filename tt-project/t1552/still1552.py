@@ -17,7 +17,7 @@ from PIL import Image
 BLOCK, SLACK = 16, 2.0
 
 
-def blocks(plane, size):
+def still_block_sums(plane, size):
     rows, columns = plane.shape[0] // size, plane.shape[1] // size
     return plane[: rows * size, : columns * size].reshape(rows, size, columns, size).sum(axis=(1, 3), dtype=np.float64)
 
@@ -52,17 +52,17 @@ def main(dst, clips, frames, out):
         }
         assert arms["on"].size == arms["off"].size and arms["on"].size % size == 0, name
         picture_y, picture_c = picture_planes(f"{frames}/ex4-first-{w}x{h}.png", w, h)
-        reference = blocks(picture_c, BLOCK // 2)
+        reference = still_block_sums(picture_c, BLOCK // 2)
         first = None
         shares, ratios = [], {"on": [], "off": []}
         for k in at:
             y, _ = frame_planes(arms["off"], k, w, h)
-            apart = blocks(np.abs(y - picture_y), BLOCK) / BLOCK**2
+            apart = still_block_sums(np.abs(y - picture_y), BLOCK) / BLOCK**2
             first = apart if first is None else first
             still = apart <= first + SLACK
             shares.append(still.mean())
             for arm, clip in arms.items():
-                chroma = blocks(frame_planes(clip, k, w, h)[1], BLOCK // 2)
+                chroma = still_block_sums(frame_planes(clip, k, w, h)[1], BLOCK // 2)
                 ratios[arm].append(chroma[still].sum() / reference[still].sum() if still.any() else float("nan"))
         lines.append(
             f"{name} F={'/'.join(map(str, at))} share={'/'.join(f'{s:.2f}' for s in shares)}"

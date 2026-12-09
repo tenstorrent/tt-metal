@@ -1,6 +1,6 @@
 #!/bin/bash
 # run1552.sh <label> <budget s, at most 570>|check <plan or @file> [<optional plan>|-]
-# One blx04 broker job of task #1552 (ErosMax colour trims at the other served lengths and sizes): one model load of
+# One device broker job of task 1552 (ErosMax colour trims at the other served lengths and sizes): one model load of
 # the low-step ErosMax file, then the plan's two-pass start-picture clips with drive_t1552.py (beside this script),
 # each seed as served (arm 2p) and with MINIMAX_H3_CHROMA_RAMP_TRIM=0 for that request (arm 2o), kept as lossless
 # yuv420p frames under /home/smarton/fasth3/data/t1552/out/<label>.

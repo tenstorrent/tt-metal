@@ -79,7 +79,7 @@ def block_sums(plane, size):
     return plane.reshape(plane.shape[0] // size, size, plane.shape[1] // size, size).sum(axis=(1, 3), dtype=np.float64)
 
 
-def scan(clip, h, magnitude):
+def still_scan(clip, h, magnitude):
     """One pass over a clip, a frame at a time. Per frame: the chroma magnitude, the mean Y and each block's mean
     Y. Per block: the sum over the clip of |frame t - frame t-1|, of Y and of U plus V."""
     rows, columns = h // BLOCK, clip.shape[2] // BLOCK
@@ -122,7 +122,7 @@ def plain(value):
     return value
 
 
-def rows(name, w, h, picture_path, on_path, off_path, out):
+def pair_rows(name, w, h, picture_path, on_path, off_path, out):
     magnitude, picture_magnitude = tree_functions()
     picture = open_picture(picture_path, w, h)
     clips = dict(zip(("on", "off"), open_pair(w, h, on_path, off_path)))
@@ -132,7 +132,7 @@ def rows(name, w, h, picture_path, on_path, off_path, out):
     assert reference > 0, "a start picture without colour has no chroma ratio"
     picture_y = picture_luma(picture)
     picture_sharpness = sharpness(picture_y)
-    scans = {arm: scan(clip, h, magnitude) for arm, clip in clips.items()}
+    scans = {arm: still_scan(clip, h, magnitude) for arm, clip in clips.items()}
 
     # The still set: the quarter of the blocks whose mean Y moves least over the OFF clip, for both arms.
     deviation = scans["off"][2].std(axis=0)
@@ -248,4 +248,4 @@ if __name__ == "__main__":
     if len(sys.argv) != 9 or sys.argv[1] not in ("rows", "sheet"):
         sys.exit(__doc__)
     mode, name, width, height, *paths = sys.argv[1:]
-    {"rows": rows, "sheet": sheet}[mode](name, int(width), int(height), *paths)
+    {"rows": pair_rows, "sheet": sheet}[mode](name, int(width), int(height), *paths)

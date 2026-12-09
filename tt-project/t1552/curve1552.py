@@ -23,7 +23,7 @@ SHAPES = [
 ]
 
 
-def grid(count):
+def frame_grid(count):
     points = set(range(0, 33, 2)) | set(range(40, 129, 8)) | set(range(144, count, 24)) | {count - 1}
     return sorted(k for k in points if k < count)
 
@@ -40,7 +40,7 @@ def main(clips, frames, out):
                 )
                 for arm, tag in (("on", "2p"), ("off", "2o"))
             }
-            at = grid(len(arms["off"]))
+            at = frame_grid(len(arms["off"]))
             row = {"seconds": seconds, "width": w, "height": h, "seed": seed, "at": at}
             row.update({key: [] for key in ("share", "on", "off", "whole_on", "whole_off")})
             first = None

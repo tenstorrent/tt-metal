@@ -1,5 +1,5 @@
 # READY1552
-"""Task #1552: ErosMax two-pass start-picture clips at the other served lengths and sizes, each seed twice from
+"""Task 1552: ErosMax two-pass start-picture clips at the other served lengths and sizes, each seed twice from
 the same noise: as served, and with the colour trim switched off for that request.
 
 One model load of the low-step ErosMax file (label v1t), then the plan's clips from the ex4 start picture,
