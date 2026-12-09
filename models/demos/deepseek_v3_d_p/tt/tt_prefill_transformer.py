@@ -51,7 +51,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_lm_head import TtLMHead
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TopologyArg, TtPrefillBlock
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
-from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache, MlaKvCacheFormat, zeros_like_on_device
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache, MlaKvCacheFormat
 
 
 def _row_fold_width(n: int, max_cols: int = 2048) -> int:
@@ -240,8 +240,13 @@ class TtPrefillTransformer(LightweightModule):
         self.indexer_types = getattr(config, "indexer_types", None)
         self.last_indexer_indices = None
         # KV sharing (kv_sharing.py): per local layer, whether it attends to another layer's KV; and whether this
-        # rank takes the live source's KV record from the rank before it / hands it to the rank after it. The
-        # record crosses a boundary packed like the indices (kv_record_spec()); last_kv_record is the outgoing one.
+        # rank takes the live source's KV record from the rank before it / hands it to the rank after it
+        # (kv_record_spec()); last_kv_record is the outgoing one. One chunk a forward only: no packed forward
+        # carries KV records (the runner refuses a KV record at more than one chunk a forward, packed_forward_refusals).
+        if forward_chunks > 1 and kv_sharing.kv_shared_source(config) is not None:
+            raise ValueError(
+                f"forward_chunks={forward_chunks}: a model with KV sharing (kv_source_layers) runs one chunk a forward"
+            )
         self._kv_consumer = [not kv_sharing.owns_kv(config, first_layer_idx + i) for i in range(num_layers)]
         self.receives_kv_record = kv_sharing.kv_record_crosses(config, first_layer_idx)
         self.forwards_kv_record = not is_last_rank and kv_sharing.kv_record_crosses(
@@ -419,7 +424,7 @@ class TtPrefillTransformer(LightweightModule):
         mtp_layer = getattr(getattr(mtp_predictor, "module", None), "layer", None)
         self.moe_is_block = any(getattr(layer, "moe_block", False) for layer in [*self.layers, mtp_layer])
         self._trace_controller = None
-        self._zero_rows = {}  # _pack_chunk_rows: persistent zero blocks for traced empty positions
+        self._zero_indices = {}  # _pack_chunk_indices: persistent zero top-k blocks for traced empty positions
         if mtp_predictor is not None:
             assert is_last_rank and not kv_only_last_layer, (
                 "MTP is seeded by h^0 = model.norm(trunk output) and needs the LM head for the last "
@@ -532,20 +537,19 @@ class TtPrefillTransformer(LightweightModule):
 
     def kv_record_spec(self) -> tuple:
         """(per-chip shape, dtype, layout) of the KV record one pipeline boundary carries: one chunk's rows as the
-        layers' cache stores them (sparse_kv_cache_format, which ttMLA checks each consumer's cache against), or for
-        a packed forward its ``forward_chunks`` chunks' stacked chunk-major along rows, as indexer_indices_shape()."""
+        layers' cache stores them (sparse_kv_cache_format, which ttMLA checks each consumer's cache against)."""
         mla = self.layers[0].mla
         fmt = mla.sparse_kv_cache_format
-        rows = mla.active_seq_len_local * self.forward_chunks
+        rows = mla.active_seq_len_local
         return (1, 1, rows, fmt.storage_width(mla.kv_cache_geometry)), fmt.storage_dtype, fmt.storage_layout
 
-    def _pack_chunk_rows(self, per_chunk: list, traced: bool = False) -> ttnn.Tensor:
-        """Stack per-chunk tensors (top-k indices, KV records) chunk-major along rows (indexer_indices_shape(),
-        kv_record_spec()). An empty chunk has none; its rows are zeros, which the next rank never reads (it skips
-        that chunk's attention, or runs it in the scratch slot in a traced forward with every position running)."""
+    def _pack_chunk_indices(self, per_chunk: list, traced: bool = False) -> ttnn.Tensor:
+        """Stack per-chunk top-k indices chunk-major along rows (indexer_indices_shape()). An empty chunk has
+        none; its rows are zeros, which the next rank never reads (it skips that chunk's attention, or runs it
+        in the scratch slot in a traced forward with every position running)."""
         real = next(t for t in per_chunk if t is not None)
         if not traced or all(t is not None for t in per_chunk):
-            parts = [t if t is not None else zeros_like_on_device(real) for t in per_chunk]
+            parts = [t if t is not None else ttnn.zeros_like(real) for t in per_chunk]
             packed = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
             for t, part in zip(per_chunk, parts):
                 if t is None:
@@ -554,28 +558,20 @@ class TtPrefillTransformer(LightweightModule):
         # Traced form with empty positions: zeros_like writes from the host, which a capture refuses, so empties take
         # one persistent read-only zero block, built by the warm pass of the same forward.
         key = (tuple(real.shape), real.dtype, real.layout)
-        zero = self._zero_rows.get(key)
+        zero = self._zero_indices.get(key)
         if zero is None:
-            zero = self._zero_rows[key] = zeros_like_on_device(real)
+            zero = self._zero_indices[key] = ttnn.zeros_like(real)
         parts = [t if t is not None else zero for t in per_chunk]
         return parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
 
     @staticmethod
-    def _split_chunk_rows(packed: ttnn.Tensor, n: int) -> list:
-        """Inverse of _pack_chunk_rows: chunk k's rows of a packed tensor."""
+    def _split_chunk_indices(packed: ttnn.Tensor, n: int) -> list:
+        """Inverse of _pack_chunk_indices: chunk k's rows of a packed indices tensor."""
         rows = packed.shape[2] // n
-        assert rows * n == packed.shape[2], f"{packed.shape[2]} rows do not split into {n} chunks"
+        assert rows * n == packed.shape[2], f"{packed.shape[2]} index rows do not split into {n} chunks"
         if n == 1:
             return [packed]
         return [ttnn.slice(packed, (0, 0, k * rows, 0), (1, 1, (k + 1) * rows, packed.shape[-1])) for k in range(n)]
-
-    @staticmethod
-    def _release_kv_records(seed, seed_parts, own_parts, kept=None) -> None:
-        """Free a packed forward's per-chunk KV records: the seed's slices (not the seed, which is the caller's) and
-        this rank's source's records, except any tensor that is ``kept`` (the outgoing packed record)."""
-        for part in (seed_parts or []) + (own_parts or []):
-            if part is not None and part is not seed and part is not kept:
-                ttnn.deallocate(part)
 
     def forward(
         self,
@@ -692,7 +688,6 @@ class TtPrefillTransformer(LightweightModule):
                 kvpe_cache,
                 chunks,
                 seed_indexer_indices=seed_indexer_indices,
-                seed_kv_record=seed_kv_record,
                 d2h_service=d2h_service,
                 ack_records=ack_records,
                 index_kv_cache=index_kv_cache,
@@ -905,7 +900,6 @@ class TtPrefillTransformer(LightweightModule):
         active_chunks: Optional[int] = None,
         d2h_service=None,
         ack_records: Optional[list] = None,
-        seed_kv_record: Optional[ttnn.Tensor] = None,
     ):
         """One packed forward of ``chunks`` (PrefillChunk, forward_chunks of them): every layer runs its
         attention half once per non-empty chunk against that chunk's slot and offset, then its FFN half once
@@ -916,10 +910,7 @@ class TtPrefillTransformer(LightweightModule):
         "shared" layers of the same chunk. Across a pipeline boundary they travel packed
         (indexer_indices_shape(), chunk-major): ``seed_indexer_indices`` seeds a rank that starts on a
         "shared" layer, and a rank whose successor starts on one leaves its last "full" layer's indices in
-        last_indexer_indices.
-        KV records (kv_sharing.py) are tracked per chunk the same way and cross a boundary packed
-        (kv_record_spec()): ``seed_kv_record`` exactly when receives_kv_record, last_kv_record when
-        forwards_kv_record.
+        last_indexer_indices. A model with KV sharing has no packed forward (see __init__).
 
         ``zero_pad``: zero each chunk's KV pad window after its write, acking only through ``d2h_service``.
 
@@ -981,17 +972,9 @@ class TtPrefillTransformer(LightweightModule):
             )
         # Per chunk, from the most recent "full" layer (or the upstream rank's, unpacked).
         indexer_indices = (
-            self._split_chunk_rows(seed_indexer_indices, n) if (reuse and seed_indexer_indices is not None) else None
+            self._split_chunk_indices(seed_indexer_indices, n) if (reuse and seed_indexer_indices is not None) else None
         )
         self.last_indexer_indices = None
-        assert (seed_kv_record is not None) == self.receives_kv_record, (
-            f"first layer {self.first_layer_idx}: a seed KV record is passed exactly when the rank receives one "
-            f"(receives_kv_record={self.receives_kv_record})"
-        )
-        # Per chunk, the live source's KV record: the upstream rank's, unpacked, until this rank's source runs.
-        seed_kv_records = None if seed_kv_record is None else self._split_chunk_rows(seed_kv_record, n)
-        kv_records, own_kv_records = seed_kv_records, None
-        self.last_kv_record = None
         for i, layer in enumerate(self.layers):
             signpost(f"forward_layer_{i}_start")
             mode = self.indexer_types[self.first_layer_idx + i] if reuse else "full"
@@ -1013,11 +996,7 @@ class TtPrefillTransformer(LightweightModule):
                 active_chunks=active_chunks,
                 d2h_service=d2h_service,
                 ack_records=ack_records,
-                kv_records=kv_records if self._kv_consumer[i] else None,
             )
-            if layer.mla.is_kv_source:
-                own_kv_records = kv_records = layer.last_kv_records
-                layer.last_kv_records = None
             if reuse:
                 h, _, new_indices = ret
                 if mode == "full":
@@ -1028,7 +1007,6 @@ class TtPrefillTransformer(LightweightModule):
             if self.kv_only_last_layer and i == len(self.layers) - 1:
                 if owned_padding_config is not None:
                     owned_padding_config.deallocate()
-                self._release_kv_records(seed_kv_record, seed_kv_records, own_kv_records)
                 return intermediates
             if return_intermediates:
                 ttnn.synchronize_device(self.mesh_device)
@@ -1036,17 +1014,8 @@ class TtPrefillTransformer(LightweightModule):
             if read_profiler:
                 ttnn.ReadDeviceProfiler(self.mesh_device)
         if self.forwards_indexer_indices:
-            self.last_indexer_indices = self._pack_chunk_rows(indexer_indices, traced=metadata is not None)
+            self.last_indexer_indices = self._pack_chunk_indices(indexer_indices, traced=metadata is not None)
         indexer_indices = None
-        if self.forwards_kv_record:
-            # The seed passes on as it came when no layer here is a source.
-            self.last_kv_record = (
-                seed_kv_record
-                if own_kv_records is None
-                else self._pack_chunk_rows(own_kv_records, metadata is not None)
-            )
-        self._release_kv_records(seed_kv_record, seed_kv_records, own_kv_records, kept=self.last_kv_record)
-        kv_records = own_kv_records = seed_kv_records = None
 
         if mtp_unions is not None:
             # h^0 = model.norm(trunk output), as in forward(); the MTP layer's MoE uses the forward's padding config.

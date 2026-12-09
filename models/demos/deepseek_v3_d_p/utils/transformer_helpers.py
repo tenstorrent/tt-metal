@@ -1098,15 +1098,12 @@ def execute_tail_host(
     eps: float,
     activations_dtype: torch.dtype = torch.float32,
     vocab_chunk: int = 16384,
-    final_logit_softcapping: float | None = None,
 ) -> torch.Tensor:
     """Run the tail (final RMSNorm + LM head) on the CPU for the last real token of ``hidden``.
 
     ``activations_dtype`` is the dtype every op takes in and gives out, matched to the reference:
     bf16 when the reference is a GPU trace (its ops ran bf16 -> bf16, fp32 only inside the
-    accumulation), fp32 when the reference is the fp32 HF model. ``final_logit_softcapping`` is the config's
-    (HF's) soft cap: the logits become ``cap * tanh(logits / cap)``; None leaves them as the LM head gives them.
-    Returns the token's logits ``[vocab]``.
+    accumulation), fp32 when the reference is the fp32 HF model. Returns the token's logits ``[vocab]``.
     """
     # --- Pick the last real token ---
     h = hidden.reshape(-1, hidden.shape[-1])  # [seq, emb]
@@ -1122,16 +1119,13 @@ def execute_tail_host(
     with torch.no_grad():
         if activations_dtype == torch.bfloat16:
             # bf16 in, bf16 out; torch accumulates in fp32 inside, like the GPU kernel.
-            logits = (normed @ lm_head_weight.to(torch.bfloat16).T).reshape(-1)
-        else:
-            # fp32: cast W in vocab chunks so it is never copied whole to fp32.
-            vocab = lm_head_weight.shape[0]
-            logits = torch.empty(vocab, dtype=torch.float32)
-            for start in range(0, vocab, vocab_chunk):
-                w = lm_head_weight[start : start + vocab_chunk].to(torch.float32)  # [chunk, emb]
-                logits[start : start + w.shape[0]] = (normed.to(torch.float32) @ w.T).reshape(-1)
-        if final_logit_softcapping is not None:
-            logits = torch.tanh(logits / final_logit_softcapping) * final_logit_softcapping
+            return (normed @ lm_head_weight.to(torch.bfloat16).T).reshape(-1)
+        # fp32: cast W in vocab chunks so it is never copied whole to fp32.
+        vocab = lm_head_weight.shape[0]
+        logits = torch.empty(vocab, dtype=torch.float32)
+        for start in range(0, vocab, vocab_chunk):
+            w = lm_head_weight[start : start + vocab_chunk].to(torch.float32)  # [chunk, emb]
+            logits[start : start + w.shape[0]] = (normed.to(torch.float32) @ w.T).reshape(-1)
         return logits
 
 

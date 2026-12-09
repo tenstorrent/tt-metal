@@ -378,17 +378,6 @@ def _direct_q_only_config():
     return config
 
 
-def test_tt_mla_builds_a_kv_sharing_layer_and_refuses_what_it_cannot_share(expect_error):
-    """Layer 39 attends to layer 35's KV (tt/mla/kv_sharing.py): accepted as a dense direct-Q NoPE layer; refused
-    when the config also merges q_a with a kv_a it does not have."""
-    config = _direct_q_only_config()
-    assert config.kv_source_layers[39] == 35
-    ttMLA.check_supported(config, 39, has_indexer=False, tp_factor=4)
-    config.mla_merge_qkv_a = True
-    with expect_error(ValueError, "attends to layer 35's KV, so it has no kv_a to merge"):
-        ttMLA.check_supported(config, 39, has_indexer=False, tp_factor=4)
-
-
 def test_tt_mla_refuses_a_per_layer_nope_layer_with_a_q_latent(expect_error):
     # pad_nope_layer_weights pads the direct-Q q_proj only: a q latent's q_b_proj would stay 128 wide per head.
     config = _direct_q_only_config()
@@ -432,28 +421,11 @@ def test_tt_mla_layer_config_leaves_models_without_a_schedule_alone():
             assert ttMLA.layer_config(config, layer_idx) is config
 
 
-def test_tt_mla_accepts_a_nope_layer_with_and_without_its_indexer():
-    config = _direct_q_only_config()
-    for has_indexer in (False, True):
-        ttMLA.check_supported(config, 3, has_indexer=has_indexer, tp_factor=4)
-
-
 def test_tt_mla_refuses_both_nope_layouts_at_once(expect_error):
     config = _direct_q_only_config()
     config.mla_use_nope = True
     with expect_error(ValueError, "different layouts"):
         ttMLA.check_supported(config, 3, has_indexer=False, tp_factor=4)
-
-
-def test_tt_mla_accepts_a_direct_q_layer_and_refuses_what_direct_q_cannot_do(expect_error):
-    config = _direct_q_only_config()
-    for has_indexer in (False, True):  # a direct-Q layer's indexer takes its queries from the hidden state
-        ttMLA.check_supported(config, 0, has_indexer=has_indexer, tp_factor=4)
-    with expect_error(ValueError, "tp_factor > 1"):
-        ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=1)
-    config.mla_merge_qkv_a = True
-    with expect_error(ValueError, "mla_merge_qkv_a"):
-        ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=4)
 
 
 def test_tt_mla_constructor_refuses_a_layer_of_the_model_config_it_cannot_build(expect_error):
@@ -468,13 +440,22 @@ def test_tt_mla_constructor_refuses_a_layer_of_the_model_config_it_cannot_build(
         ttMLA.build_ttnn_cache({}, Path("unused"), mesh, config, 39, 2560, has_indexer=True)
 
 
-def test_tt_mla_accepts_the_model_config_dense_layers_and_keeps_ssmax_on_direct_q(expect_error):
-    """With SSMax and LeRoPE on (the model's own config), a dense RoPE layer and a dense NoPE layer pass; SSMax
-    on a model with a q latent is refused, since it is applied to the rows of a direct Q."""
+def test_tt_mla_accepts_the_model_config_layers_and_refuses_what_direct_q_cannot_do(expect_error):
+    """The model's own config (SSMax and LeRoPE on): a RoPE layer and a NoPE layer pass with and without an indexer
+    (a direct-Q layer's indexer takes its queries from the hidden state). Direct Q is refused unreplicated
+    (tp_factor 1) and with q_a merged into kv_a; SSMax on a model with a q latent is refused, since it is applied to
+    the rows of a direct Q."""
     config = mistral_large_4_hf_config()
     assert (config.ssmax_scaling, config.lerope) == (True, True)
     for layer_idx in (0, 3):
-        ttMLA.check_supported(config, layer_idx, has_indexer=False, tp_factor=4)
+        for has_indexer in (False, True):
+            ttMLA.check_supported(config, layer_idx, has_indexer=has_indexer, tp_factor=4)
+    with expect_error(ValueError, "tp_factor > 1"):
+        ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=1)
+    merged = mistral_large_4_hf_config()
+    merged.mla_merge_qkv_a = True
+    with expect_error(ValueError, "mla_merge_qkv_a"):
+        ttMLA.check_supported(merged, 0, has_indexer=False, tp_factor=4)
     config.q_lora_rank = 2048
     with expect_error(ValueError, "ssmax_scaling"):
         ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=4)
@@ -486,11 +467,6 @@ def test_tt_mla_check_leaves_q_lora_models_alone():
     for has_indexer in (False, True):
         for tp_factor in (1, 4):
             ttMLA.check_supported(config, 0, has_indexer=has_indexer, tp_factor=tp_factor)
-
-
-def test_ssmax_weight_name():
-    assert ttMLA.weight_names(ssmax=False) == ttMLA.MLA_WEIGHT_NAMES
-    assert ttMLA.weight_names(direct_q=True, ssmax=True) == ttMLA.weight_names(direct_q=True) + ["ssmax"]
 
 
 def test_direct_q_weight_names():

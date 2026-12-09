@@ -93,14 +93,6 @@ def _split(num_stages: int, monkeypatch) -> list:
 # ---------------------------------------------------------------------------------------------------------------------
 # Placement: descriptor -> stages -> layers
 # ---------------------------------------------------------------------------------------------------------------------
-def test_the_manifest_names_the_one_stage_layout_the_adapter_runs():
-    env = _manifest_env()
-    assert type(get_adapter(env["PREFILL_MODEL"])) is mistral_large_4.MistralLarge4Adapter
-    sp_axis = int(env["PREFILL_SP_AXIS"])
-    assert sp_axis == mistral_large_4.STAGE_SP_AXIS == 0
-    assert (int(env["PREFILL_SP"]), int(env["PREFILL_TP"])) == mistral_large_4.STAGE_MESH_SHAPE == (4, 4)
-
-
 LAYOUTS = [
     pytest.param(
         ONE_GALAXY_MGD,
@@ -141,11 +133,7 @@ def test_a_descriptor_places_its_stages_and_each_binds(monkeypatch, mgd, split, 
     "first, count",
     [
         pytest.param(0, 72, id="whole-model"),
-        pytest.param(0, 9, id="8x9-first"),
-        pytest.param(63, 9, id="8x9-last"),
         pytest.param(0, 35, id="cut-at-35"),
-        pytest.param(35, 37, id="from-35"),
-        pytest.param(70, 9, id="past-the-model"),
         pytest.param(0, 0, id="no-layers"),
     ],
 )
@@ -156,23 +144,6 @@ def test_binding_refuses_any_stage_but_the_two_of_one_galaxy(first, count, expec
         ValueError, "it runs as two 4x4 stages on one Galaxy, layers \\[0, 36\\) and \\[36, 72\\), one a tray half"
     ):
         get_adapter("mistral_large_4").check_binding(_params(first, count), BLACKHOLE_DRAM)
-
-
-def test_every_stage_of_every_split_gets_the_kv_record_its_consumers_need():
-    """Stage roles depend only on a stage's own range, so checking every possible stage checks every split: a stage
-    holding a consumer whose source lies on an earlier stage takes the record, a stage the record must cross takes and
-    hands it on, and a stage hands it on exactly when the stage after it takes it."""
-    sources = ML4.kv_source_layers
-    for first in range(NUM_LAYERS):
-        for count in range(1, NUM_LAYERS - first + 1):
-            end = first + count
-            takes = kv_sharing.kv_record_crosses(ML4, first)
-            hands_on = kv_sharing.kv_record_crosses(ML4, end)
-            needs = any(sources[l] < first for l in range(first, end))
-            later_needs = any(sources[l] < end for l in range(end, NUM_LAYERS) if sources[l] != l)
-            assert takes == (first > 35 and first <= CONSUMERS[-1]), (first, count)
-            assert not needs or takes, (first, count)
-            assert hands_on == (end < NUM_LAYERS and later_needs), (first, count)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

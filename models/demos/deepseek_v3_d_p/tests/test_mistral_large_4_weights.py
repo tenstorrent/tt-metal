@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Mistral Large 4 weights: checkpoint -> layer state dict -> TTNN cache -> 4x4 stage mesh (tt/runners/mistral_large_4_weights.py).
+"""Mistral Large 4 weights: checkpoint -> layer state dict -> TTNN cache (tt/runners/mistral_large_4_weights.py).
 
 Host tests (run them on a mock cluster, see instructions in the module's test plan below):
   * shapes by layer kind, from the config alone, against hand-written values;
@@ -10,8 +10,8 @@ Host tests (run them on a mock cluster, see instructions in the module's test pl
   * the prepared cache of those layers: complete, exactly the expected tensorbins, and the routed-expert slots holding
     the experts the MoE block expects there.
 
-Device test (4x4 tray half, SP on axis 0, TP on the ring): the cached layers load onto the mesh at the expected per-chip
-shapes, and a cache load equals a load from the checkpoint's tensors (the cache round trip).
+Loading the cache onto the stage mesh is test_mistral_large_4_startup.py's (the runtime's start-up) and, layer by layer
+against the trace, test_mistral_large_4_trace.py's; the cache round trip is cache/test_mla_cache.py's.
 
 The cache tests read ``$TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE`` (the root; the adapter's weight_cache_path rule picks
 the mesh directory under it) and need the layers built first, host-only:
@@ -26,7 +26,6 @@ from pathlib import Path
 
 import pytest
 import torch
-from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import INDEX_FILE, ML4Checkpoint
@@ -34,7 +33,6 @@ from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistra
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.runners import mistral_large_4_weights as W
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
-from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 
 REAL_LAYERS = (0, 1, 3, 17, 35, 39)
 MESH_SHAPE, SP_AXIS = (4, 4), 0
@@ -313,127 +311,3 @@ def test_routed_expert_slot_holds_the_block_expert(monkeypatch, mock_mesh, check
                 ttnn.from_torch(weight.T.contiguous(), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
             )
             assert torch.equal(got.reshape(expected.shape), expected), f"layer {layer} chip {n} slot {slot} {proj}"
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# Device: load the prepared cache onto the 4x4 stage mesh
-# ---------------------------------------------------------------------------------------------------------------
-
-
-def _per_chip(tensor) -> list[torch.Tensor]:
-    return [ttnn.to_torch(t) for t in ttnn.get_device_tensors(tensor)]
-
-
-# Per-chip shapes on the 4x4 mesh, TP 4 on axis 1, hand-written: q_proj and kv_a K-sharded (6144 / 4 = 1536 rows),
-# o_proj K-sharded (8192 / 4), wkv_b TP-sharded over the heads (64 / 4) and replicated (all 64), the SSMax weight
-# N-sharded over the q columns (8192 / 4, or 12288 / 4 for a NoPE layer's padded q).
-def _mla_shapes(layer: int) -> dict[str, tuple]:
-    nope = 128 if layer % 4 == 3 else 64
-    q_columns = 12288 if nope == 128 else 8192  # a NoPE layer's q is padded to 64 x 192 columns
-    shapes = {
-        "q_proj": (1536, q_columns),
-        "ssmax": (1, 1, 2, q_columns // 4),
-        "wkv_b1": (1, 64, nope, 512),
-        "wkv_b2": (1, 64, 512, 128),
-        "o_proj": (2048, 6144),
-    }
-    if ttMLA.owns_kv(CONFIG, layer):
-        shapes |= {"kv_a_proj_with_mqa": (1536, 576), "kv_a_layernorm": (1, 1, 16, 32)}
-    return shapes
-
-
-@pytest.mark.parametrize(
-    "mesh_device",
-    [
-        pytest.param(
-            MESH_SHAPE,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH_SHAPE, topology="mesh-4x4"),
-            id="4x4-sp0",
-        )
-    ],
-    indirect=True,
-)
-@pytest.mark.timeout(1200)
-@needs_checkpoint
-def test_device_load_real_layers(monkeypatch, mesh_device, checkpoint):
-    """Every prepared layer loads onto the stage mesh from the cache alone, at the expected per-chip shapes (the routed
-    experts through the MoE block's own reader); and for the attention, norms and dense FFN, a cache load is
-    identical to a load of the checkpoint's tensors (the round trip)."""
-    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import device_sources
-
-    if MOCK:
-        pytest.skip("device test")
-    assert tuple(mesh_device.shape) == MESH_SHAPE
-    cache = _cache_path(monkeypatch)
-    tp_axis = 1 - SP_AXIS
-    flags = W._mla_flags(CONFIG, mesh_device, tp_axis)
-    for layer in REAL_LAYERS:
-        logger.info(f"layer {layer}: loading from {cache}")
-        stems = {p.name.split("_dtype_")[0] for p in cache.iterdir() if p.name.startswith(f"layer_{layer}.")}
-        assert stems == _expected_stems(layer), f"build layer {layer}'s cache first"
-        sd = W.layer_state_dict(checkpoint, layer)
-
-        def mla(weights):
-            return ttMLA._convert_and_cache_weights(
-                weights,
-                mesh_device,
-                CONFIG,
-                layer,
-                SP_AXIS,
-                tp_axis,
-                cache if weights is None else None,
-                device=mesh_device,
-                **flags,
-            )
-
-        from_cache, from_weights = mla(None), mla(sd["mla_weights"])
-        expected = _mla_shapes(layer)
-        assert sorted(from_cache) == sorted(expected), f"layer {layer} MLA tensors"
-        for name, shape in expected.items():
-            chips = _per_chip(from_cache[name])
-            assert len(chips) == 16 and all(tuple(c.shape)[-len(shape) :] == shape for c in chips), (layer, name)
-            assert all(torch.equal(a, b) for a, b in zip(chips, _per_chip(from_weights[name]))), (layer, name)
-
-        for norm in ("attn_norm", "ffn_norm"):
-
-            def load(weight):
-                return TtDistributedRmsNorm._convert_and_cache_weight(
-                    weight,
-                    CONFIG.hidden_size,
-                    mesh_device,
-                    cache if weight is None else None,
-                    f"layer_{layer}.{norm}",
-                    device=mesh_device,
-                    cluster_axis=tp_axis,
-                )
-
-            assert all(torch.equal(a, b) for a, b in zip(_per_chip(load(None)), _per_chip(load(sd[f"{norm}_weight"]))))
-
-        if layer == 0:
-            from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import TtSharedExpert
-
-            def ffn(weights):
-                return TtSharedExpert._convert_and_cache_weights(
-                    weights,
-                    CONFIG.hidden_size,
-                    CONFIG.intermediate_size,
-                    mesh_device,
-                    ttnn.bfloat8_b,
-                    cache if weights is None else None,
-                    "layer_0.ffn",
-                    device=mesh_device,
-                    tp_axis=tp_axis,
-                )
-
-            cached, direct = ffn(None), ffn(sd["ffn_weights"])
-            assert sorted(cached) == sorted(direct)
-            for name in cached:
-                assert all(torch.equal(a, b) for a, b in zip(_per_chip(cached[name]), _per_chip(direct[name]))), name
-        else:
-            srcs = device_sources(mesh_device, layer, W.experts_per_chip(CONFIG, MESH_SHAPE), cache)
-            assert len(srcs) == 8 * 3
-            assert all(tuple(t.shape)[-2:] == (6144, 6144) and t.dtype == ttnn.bfloat4_b for t in srcs)
-            for t in srcs:
-                ttnn.deallocate(t)
-        del sd
-        logger.info(f"layer {layer}: loaded and matched")
