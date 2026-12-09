@@ -22,12 +22,16 @@ constexpr uint32_t STANDARD_GRID_ELEMENTS_PER_POINT = 2;
 constexpr uint32_t DTYPE_BFLOAT16 = 0;
 constexpr uint32_t DTYPE_FLOAT32 = 1;
 
-// Zero every byte of the input DFB's ring once, before the first reserve_back. The readers write only the
-// REDUCTION_SIZE corner rows of each page, so the rest of a page must already be zero: on Quasar the reduce
-// reads each input page as a full 32x32 tile, and a page can hold several tiles (one per 32 channels).
-template <typename DFB>
-ALWI void zero_out_input_dfb(Noc noc, DFB& input_dfb) {
+// Zero every byte of the input and scalar DFB rings once, before the first reserve_back. The readers write only
+// the REDUCTION_SIZE corner rows of each input page and the REDUCTION_SIZE weights of each scalar page, so the
+// rest of both must already be zero: on Quasar the reduce reads each input page as a full 32x32 tile (a page can
+// hold several tiles, one per 32 channels) and each scalar page as a full 1x16 row. Leftover L1 from an earlier
+// program can hold NaN or Inf bit patterns, and NaN times a zero input row is still NaN.
+template <typename InputDFB, typename ScalarDFB>
+ALWI void zero_out_input_and_scalar_dfbs(Noc noc, InputDFB& input_dfb, ScalarDFB& scalar_dfb) {
     noc.async_write_zeros(input_dfb, input_dfb.get_total_size_bytes());
+    noc.write_zeros_l1_barrier();
+    noc.async_write_zeros(scalar_dfb, scalar_dfb.get_total_size_bytes());
     noc.write_zeros_l1_barrier();
 }
 

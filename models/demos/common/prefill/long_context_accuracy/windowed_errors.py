@@ -109,11 +109,11 @@ def gain(sums: torch.Tensor) -> float:
     return float(cross_sums(sums).sum() / sums[:, SUM_YY].sum())
 
 
-# A golden's per-row NRMSE floor is this fraction of its median row norm (``golden_floor``).
+# A golden's per-row NRMSE floor is this fraction of its median row norm (``nrmse_floor``).
 NRMSE_FLOOR_FRACTION = 0.01
 
 
-def golden_floor(slice_norms: torch.Tensor) -> float:
+def nrmse_floor(slice_norms: torch.Tensor) -> float:
     """NRMSE denominator floor for a golden whose slices have these norms: 1% of their median."""
     if slice_norms.numel() <= 1:
         return 0.0

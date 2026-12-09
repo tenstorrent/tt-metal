@@ -14,10 +14,10 @@ from typing_extensions import deprecated
 from .constraints import (
     _quasar_effective_sfpu_format,
     _quasar_fpu_source_format,
-    _quasar_sfpu_hardware_format,
     is_valid_quasar_fpu_path,
     is_valid_quasar_packer_conversion,
     is_valid_quasar_unpack_to_dest,
+    quasar_sfpu_hardware_format,
 )
 from .data_format_inference import _dest_acc_flag, effective_dest_acc
 from .format_config import (
@@ -683,7 +683,7 @@ def _resolve_quasar_typecast_variant(
         # Same rule as tt-metal's get_single_pack_src_format (#67232, #67811).
         pack_src = DataFormat.Int32
     elif output_format.is_integer():
-        pack_src = _quasar_sfpu_hardware_format(output_format)
+        pack_src = quasar_sfpu_hardware_format(output_format)
     elif dest_acc == DestAccumulation.Yes:
         pack_src = DataFormat.Float32
     else:
@@ -1023,6 +1023,10 @@ def generate_reduced_input_dimensions(
     return [
         [rows * num_tile_rows, columns * num_tile_cols] for rows, columns in tile_counts
     ]
+
+
+# Input sizes the WH/BH and Quasar datacopy sweeps both run, so their rows pair.
+DATACOPY_SHARED_INPUT_DIMENSIONS = [[64, 64], [32, 256], [128, 256]]
 
 
 # Dest sections a dest-depth sweep refills: 4 and 8 blocks walk both Half-sync banks several times.

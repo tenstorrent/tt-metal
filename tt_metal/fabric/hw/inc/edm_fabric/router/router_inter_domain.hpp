@@ -54,8 +54,8 @@ __attribute__((noinline, cold)) void reset_link() {
 namespace fabric_router::sender {
 
 __attribute__((noinline)) void restart_worker_channels(
-    const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
-    const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
+    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
+    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
     for_each_index<NUM_SENDER_CHANNELS>([&](auto i) {
         constexpr size_t CH = decltype(i)::value;
         if constexpr (is_sender_channel_serviced[CH] && is_sender_channel_worker[CH]) {
@@ -91,8 +91,10 @@ FORCE_INLINE bool drain() {
 constexpr uint32_t most_slots_to_send = [] {
     uint32_t most = 1;
     for (size_t ch = 0; ch < NUM_SENDER_CHANNELS; ch++) {
-        if (enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel_all_[ch]) {
-            most = BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS;
+        if (enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel_all_[ch] &&
+            vc_of_sender_channel(ch) < BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS.size()) {
+            most = std::max<uint32_t>(
+                most, BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS[vc_of_sender_channel(ch)]);
         }
     }
     return most;

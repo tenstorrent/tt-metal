@@ -48,6 +48,7 @@
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/metal_context.hpp"
 #include "impl/device/device_manager.hpp"
+#include "impl/profiler/host_capture.hpp"
 #include "lightmetal/lightmetal_capture.hpp"
 #include "llrt.hpp"
 #include <tt-logger/tt-logger.hpp>
@@ -419,6 +420,22 @@ void Device::reset_worker_mailboxes(dev_msgs::dispatch_mode mode) {
         hal.get_dev_size(core_type, HalL1MemAddrType::GO_MSG) / sizeof(uint32_t), 0);
     const uint32_t zero = 0;
 
+    // Under FDS every Tensix takes every go on the FDS wire. A core outside the compute grid (a worker-grid override)
+    // is in no sub-device, so it gets the unused go message, as SubDeviceManager maps it: with index 0 it would run
+    // sub-device 0's gos and its dones would count toward that sub-device's workers.
+    const uint32_t unused_go_index = dev_msgs::go_message_num_entries - 1;
+    std::unordered_set<CoreCoord> outside_worker_grid;
+    if (mode == dev_msgs::DISPATCH_MODE_DEV && context_->get_dispatch_query_manager().fds_signalling_enabled()) {
+        const CoreCoord worker_grid = compute_with_storage_grid_size();
+        for (uint32_t y = 0; y < logical_grid_size().y; y++) {
+            for (uint32_t x = 0; x < logical_grid_size().x; x++) {
+                if (x >= worker_grid.x || y >= worker_grid.y) {
+                    outside_worker_grid.insert(this->worker_core_from_logical_core(CoreCoord(x, y)));
+                }
+            }
+        }
+    }
+
     const auto workers = this->dispatch_mode_worker_cores();
     std::optional<std::unique_lock<std::mutex>> watcher_lock;
     if (env_impl.get_rtoptions().get_watcher_enabled() && context_->watcher_server()) {
@@ -436,7 +453,12 @@ void Device::reset_worker_mailboxes(dev_msgs::dispatch_mode mode) {
             core,
             hal.get_dev_noc_addr(core_type, HalL1MemAddrType::GO_MSG));
         cluster.l1_barrier(id_);
-        cluster.write_core(&zero, sizeof(zero), core, hal.get_dev_noc_addr(core_type, HalL1MemAddrType::GO_MSG_INDEX));
+        const uint32_t& go_message_index = outside_worker_grid.contains(virtual_core) ? unused_go_index : zero;
+        cluster.write_core(
+            &go_message_index,
+            sizeof(go_message_index),
+            core,
+            hal.get_dev_noc_addr(core_type, HalL1MemAddrType::GO_MSG_INDEX));
     }
 }
 
@@ -645,6 +667,7 @@ bool Device::initialize(
 
     this->initialized_ = true;
     this->initialize_smc_dispatch_telemetry_control();
+    host_capture::begin_run(MetalContext::instance(this->get_context_id()), *this);
 
     return true;
 }
@@ -655,6 +678,7 @@ bool Device::close() {
         TT_THROW("Cannot close device {} that has not been initialized!", this->id_);
     }
 
+    host_capture::end_run(MetalContext::instance(this->get_context_id()), *this);
     this->invalidate_smc_dispatch_telemetry_control();
 
     tt::tt_metal::MetalContext::instance(this->get_context_id())
