@@ -89,32 +89,62 @@ def width_buckets() -> tuple:
     return b
 
 
-def plan_chunks(n_tokens: int, chunk: int = 4096, slot_rows: int | None = None) -> list[Chunk]:
+def grid_chunk(chunk: int = 4096) -> int:
+    """Width of every FULL chunk of the cold plan = the record grid of the prefix cache (the widest bucket <= ``chunk`` when ``QWEN4_PF_WIDTH_BUCKETS`` is set, else ``chunk``)."""
+    buckets = width_buckets()
+    if not buckets:
+        return chunk
+    fit = [w for w in buckets if w <= chunk]
+    if not fit:
+        raise ValueError(f"QWEN4_PF_WIDTH_BUCKETS={buckets}: no width <= the chunk size {chunk}")
+    return fit[-1]
+
+
+def plan_chunks(
+    n_tokens: int,
+    chunk: int = 4096,
+    slot_rows: int | None = None,
+    start: int = 0,
+    splits: Sequence[int] = (),
+    allow_pad_mid: bool = False,
+) -> list[Chunk]:
     """Chunks of ``chunk`` tokens, the last one shorter and padded up to ``ALIGN`` (or, with ``QWEN4_PF_WIDTH_BUCKETS``, up to the smallest bucket width that holds it; full chunks are the widest bucket <= ``chunk``).
-    ``slot_rows`` (pool rows of the user's slot): the padded end of the last chunk must stay inside it (a padded chunk past the slot killed an engine in the DSV4 rel8 work: pitfall 1).
+    ``slot_rows`` (pool rows of the user's slot): the padded end of every chunk must stay inside it (a padded chunk past the slot killed an engine in the DSV4 rel8 work: pitfall 1).
+
+    P3 (prefix cache): ``start`` = the resume position (a multiple of ``ALIGN``, < ``n_tokens``): tokens [0, start) come from cached pages + a record, so the plan covers [start, n_tokens) only.  Chunk ends always fall on the
+    COLD grid (multiples of ``grid_chunk``), so for a ``start`` on the grid the list is the cold plan's tail, chunk for chunk (hit == cold is bit-equal only then); an off-grid ``start`` runs one short first chunk up to
+    the next grid point.  ``splits`` = extra chunk ends (multiples of ``ALIGN``, the tip record at the last full page: T1b); entries >= ``n_tokens`` are ignored.  A non-last chunk that would need padding (a short first chunk
+    or a split piece off the bucket widths) is refused unless ``allow_pad_mid``: the PLE halo carry of a padded non-last chunk is only right with the window seam of ``sp4.chunk_body`` (T1b), and no cold plan has one.
+    Chunk ``index`` counts inside the returned list.
     """
     if n_tokens < 1:
         raise ValueError("an empty prompt has no first token")
     if chunk % ALIGN or not MIN_CHUNK <= chunk <= MAX_CHUNK:
         raise ValueError(f"chunk must be a multiple of {ALIGN} in [{MIN_CHUNK}, {MAX_CHUNK}], got {chunk}")
     buckets = width_buckets()
-    if (
-        buckets
-    ):  # a full chunk must itself be a built width (only the last chunk is padded): the widest bucket that fits ``chunk``
-        fit = [w for w in buckets if w <= chunk]
-        if not fit:
-            raise ValueError(f"QWEN4_PF_WIDTH_BUCKETS={buckets}: no width <= the chunk size {chunk}")
-        chunk = fit[-1]
-    out, pos = [], 0
+    chunk = grid_chunk(chunk)  # a full chunk must itself be a built width (only the last chunk is padded)
+    if start % ALIGN or not 0 <= start < n_tokens:
+        raise ValueError(f"resume position {start}: need a multiple of {ALIGN} in [0, {n_tokens})")
+    cuts = sorted({int(s) for s in splits if int(s) < n_tokens})
+    if any(s % ALIGN or s <= start for s in cuts):
+        raise ValueError(f"splits {cuts}: multiples of {ALIGN} above the resume position {start} required")
+    out, pos = [], start
     while pos < n_tokens:
-        n = min(chunk, n_tokens - pos)
+        end = min((pos // chunk + 1) * chunk, n_tokens, *[s for s in cuts if s > pos][:1])
+        n = end - pos
         pad = -(-n // ALIGN) * ALIGN
         if buckets:
             pad = next(w for w in buckets if w >= pad)  # exists: pad <= chunk <= buckets[-1]
-        out.append(Chunk(len(out), pos, n, pad, pos + n == n_tokens))
-        pos += n
-    if slot_rows is not None and out[-1].padded_end > slot_rows:
-        raise PromptTooLong(f"padded end {out[-1].padded_end} of the last chunk exceeds the slot ({slot_rows} rows)")
+        if end != n_tokens and pad != n and not allow_pad_mid:
+            raise ValueError(
+                f"chunk [{pos}, {end}) would be padded to {pad} rows in the middle of the prompt (resume {start}, splits {cuts}): needs allow_pad_mid (T1b)"
+            )
+        out.append(Chunk(len(out), pos, n, pad, end == n_tokens))
+        pos = end
+    if slot_rows is not None and max(c.padded_end for c in out) > slot_rows:
+        raise PromptTooLong(
+            f"padded end {max(c.padded_end for c in out)} of a chunk exceeds the slot ({slot_rows} rows)"
+        )
     return out
 
 

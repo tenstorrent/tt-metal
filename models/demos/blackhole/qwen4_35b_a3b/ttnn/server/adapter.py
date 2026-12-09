@@ -148,16 +148,17 @@ def check_context_admissible(max_model_len):
             raise ValueError(f"max_model_len {max_model_len}: a prompt of {n} tokens is not admissible: {why}")
 
 
-def prefill_admissible(n, context, chunk=4096):
+def prefill_admissible(n, context, chunk=4096, start=0, splits=()):
     """D-348: None when a prompt of ``n`` tokens can be prefilled, else the reason.  Host replay of the SP4 planner (``driver.plan_chunks`` on the slot) and of every device-op precondition of its QSA chunks
     (``qsa_prefill.chunk_violation``): a violated one is a TT_FATAL inside the prefill, which kills the whole EngineCore (S2 window 7: n = 4097).  Costs microseconds, touches no device.
+    P3: ``start`` = the prefix-cache resume position, ``splits`` = extra chunk ends (T1b); for a ``start`` on the cold grid the chunks are a suffix of the cold plan's, so this is the cold answer.
     """
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_prefill import chunk_violation
 
     ctx = int(context) + driver.DECODE_WINDOW  # the QSA pool rows of one user (model_build: ctx = context + 128)
     try:
-        plan = driver.plan_chunks(int(n), chunk, ctx)
+        plan = driver.plan_chunks(int(n), chunk, ctx, start=int(start), splits=splits)
     except ValueError as e:  # PromptTooLong, an empty prompt, a bucket list that cannot hold the chunk
         return str(e)
     for c in plan:
