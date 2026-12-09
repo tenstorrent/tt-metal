@@ -1,0 +1,208 @@
+HyperFlow Flash on ltx-rt: the 72 served shapes against Flash's own ladder rungs (block-table floor rungs)
+Task 1621, rebuilt 2026-12-09 03:25 EST. CPU only: no device, no model load, no clip rendered here.
+
+Code: ltx-rt 77a54c85f2b5b7be4cda105df81a576671819655. Flash's text rung 73728 takes only requests of 73386 packed
+tokens or more; task 1621 rebuilt the rows for this commit on 2026-12-09 03:25 EST.
+How: tt-project/t1621/tokens1621.py runs the tree's own packing (canvas, latent counts, packed length), its 4x8
+ladder, select_bucket and Flash's _request_ladder / _own_rungs on a stand-in object; the model's tokenizer counts
+the prompt. Checked against four device log lines (`packed sequence N -> bucket R`): 109151 -> 109568 and
+109318 -> 109568 (15 s text), 73642 -> 73728 (10 s text), 77690 -> 77824 (10 s first + last), all 1344x768.
+Rows as JSON: tt-project/t1621/shapes72.json (every shape x request kind, with the start-picture rows).
+
+WHAT THE TIP HAS: four Flash rungs, in two tables (pipeline_minimax_h3_flash.py lines 32-38):
+  text rungs        73728 and 109568   read only by a request with no picture (from text alone)
+  first+last rungs  77824 and 113664   read only by a request with both a first and a last picture
+  A request with a start picture only (or a last picture only) reads none; reference pictures (ref2va) have no entry.
+  They apply only on a Blackhole 4x8 mesh on the padded-ladder path (MINIMAX_H3_DYNAMIC_LENGTH=0, as served).
+  A request takes the smallest rung at or above its packed length, so a rung is taken by token count and kind of
+  request alone, never by canvas (lines 255-262, _request_ladder; pipeline_minimax_h3.py lines 459-467 and 2236-2240).
+  OFF: MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load removes all four together (no key removes one alone).
+
+PROMPT LENGTH: tokens = shape's own count + prompt tokens. Short prompt: 89 tokens (the test prompt of tasks 1526,
+1584, 1603). Longest: the tree refuses a prompt over 3008 tokens; serving refuses one over 8000 characters
+(ltx_server/config.py MAX_PROMPT_CHARS), which is about 1691 tokens of plain English and reaches 3008 only in
+dense scripts (under 2.7 characters a token).
+
+ANSWERS
+1. From text: 9 of 72 shapes take a Flash rung with a short prompt, 9 of 72 with some allowed prompt:
+     rung 109568 (off: 111616): 14 s at 1344x768, 1536x672, 768x1344 with any prompt (1-3008 tokens);
+                                15 s at the same three sizes with a prompt of 1-506 tokens.
+     rung 73728  (off: 76800):  10 s at 1344x768, 1536x672, 768x1344 with a prompt of 1-342 tokens;
+                                 9 s at each of the same three sizes keeps rung 76800 at every prompt length.
+   The other 63 shapes (all of 1024x768, 768x1024, 768x768, and 4-8 s, 11-13 s at the large sizes) run the same
+   rung on and off at every allowed prompt length.
+2. YES: 10 s at 1536x672 takes rung 73728. It packs to 73386 tokens + the prompt's, the same count as 10 s at
+   1344x768 and 768x1344 (three canvases of 1,032,192 pixels, 1008 rows a latent frame).
+3. NO: 13 s at 1024x768 or 768x1024 does not reach the 73728 rung: 75590 tokens + the prompt's, above 73728, so
+   76800 (or 82688 from 1211 prompt tokens) on and off. 12 s there tops out at 70804: rung 71168 on and off.
+4. First + last: 6 of 72 shapes take a Flash rung: 10 s at the three large sizes with a prompt of 1-390
+   tokens (77824, off: 82688) and 15 s at the three large sizes with a prompt of 1-554 tokens (113664, off: 120320).
+5. Start picture only: 0 of 72. The rung is the same on and off for every shape and prompt length.
+
+NEVER RENDERED ON AGAINST OFF, yet taking a rung at the tip:
+   text        10 s 1536x672 (rung 73728, any prompt to 342 tokens): no pair, none queued.
+   text        10 s 768x1344 (rung 73728): no pair yet; task 1603 holds one seed-44 pair for lane box yyz2-c21u08 (READY 02:48 EST), not submitted.
+   first+last  10 s and 15 s at 1536x672 and 768x1344 (rungs 77824, 113664): no pair found on record.
+ONE SEED ONLY (rung 109568): 15 s 1536x672, 15 s 768x1344, 14 s 1344x768, 14 s 768x1344 were not decided on seed 44
+   (task 1584); task 1603 rendered seeds 42 and 43 for all four (both arms done 02:48 EST); its verdict is not out.
+   14 s 1536x672: seed 44 only, every row inside.
+THREE SEEDS, landed on them: text 15 s 1344x768 (109568), text 10 s 1344x768 (73728), first + last 10 s and 15 s
+   1344x768 (77824, 113664).
+
+A. REQUESTS FROM TEXT, all 72 shapes (* = takes a Flash rung at some allowed prompt length)
+shape          frames  tokens  rung on rung off    tokens  rung on rung off   Flash rung taken / rendered on against off
+                                89-token prompt           3008-token prompt
+  4 s 1536x672     107   32701    33536    33536     35620    36096    36096   -
+  4 s 1344x768     107   32701    33536    33536     35620    36096    36096   -
+  4 s 1024x768     107   25021    25088    25088     27940    28928    28928   -
+  4 s 768x768      107   18877    18944    18944     21796    23296    23296   -
+  4 s 768x1024     107   25021    25088    25088     27940    28928    28928   -
+  4 s 768x1344     107   32701    33536    33536     35620    36096    36096   -
+  5 s 1536x672     124   37799    38912    38912     40718    41984    41984   -
+  5 s 1344x768     124   37799    38912    38912     40718    41984    41984   -
+  5 s 1024x768     124   28919    28928    28928     31838    33536    33536   -
+  5 s 768x768      124   21815    23296    23296     24734    25088    25088   -
+  5 s 768x1024     124   28919    28928    28928     31838    33536    33536   -
+  5 s 768x1344     124   37799    38912    38912     40718    41984    41984   -
+  6 s 1536x672     158   47991    48896    48896     50910    52736    52736   -
+  6 s 1344x768     158   47991    48896    48896     50910    52736    52736   -
+  6 s 1024x768     158   36711    38912    38912     39630    41984    41984   -
+  6 s 768x768      158   27687    28928    28928     30606    31232    31232   -
+  6 s 768x1024     158   36711    38912    38912     39630    41984    41984   -
+  6 s 768x1344     158   47991    48896    48896     50910    52736    52736   -
+  7 s 1536x672     175   53089    56832    56832     56008    56832    56832   -
+  7 s 1344x768     175   53089    56832    56832     56008    56832    56832   -
+  7 s 1024x768     175   40609    41984    41984     43528    45312    45312   -
+  7 s 768x768      175   30625    31232    31232     33544    36096    36096   -
+  7 s 768x1024     175   40609    41984    41984     43528    45312    45312   -
+  7 s 768x1344     175   53089    56832    56832     56008    56832    56832   -
+  8 s 1536x672     192   58185    61184    61184     61104    61184    61184   -
+  8 s 1344x768     192   58185    61184    61184     61104    61184    61184   -
+  8 s 1024x768     192   44505    45312    45312     47424    48896    48896   -
+  8 s 768x768      192   33561    36096    36096     36480    38912    38912   -
+  8 s 768x1024     192   44505    45312    45312     47424    48896    48896   -
+  8 s 768x1344     192   58185    61184    61184     61104    61184    61184   -
+  9 s 1536x672     226   68379    71168    71168     71298    76800    76800   -
+  9 s 1344x768     226   68379    71168    71168     71298    76800    76800   -
+  9 s 1024x768     226   52299    52736    52736     55218    56832    56832   -
+  9 s 768x768      226   39435    41984    41984     42354    45312    45312   -
+  9 s 768x1024     226   52299    52736    52736     55218    56832    56832   -
+  9 s 768x1344     226   68379    71168    71168     71298    76800    76800   -
+*10 s 1536x672     243   73475    73728    76800     76394    76800    76800   73728 for prompts of 1-342 tokens (off: 76800) | NO, never rendered, none queued
+*10 s 1344x768     243   73475    73728    76800     76394    76800    76800   73728 for prompts of 1-342 tokens (off: 76800) | YES seeds 44, 42, 43 (task 1574): landed on these
+ 10 s 1024x768     243   56195    56832    56832     59114    61184    61184   -
+ 10 s 768x768      243   42371    45312    45312     45290    45312    45312   -
+ 10 s 768x1024     243   56195    56832    56832     59114    61184    61184   -
+*10 s 768x1344     243   73475    73728    76800     76394    76800    76800   73728 for prompts of 1-342 tokens (off: 76800) | NO; task 1603 holds one seed-44 pair for lane box yyz2-c21u08, not yet submitted
+ 11 s 1536x672     277   83669    89088    89088     86588    89088    89088   -
+ 11 s 1344x768     277   83669    89088    89088     86588    89088    89088   -
+ 11 s 1024x768     277   63989    66048    66048     66908    71168    71168   -
+ 11 s 768x768      277   48245    48896    48896     51164    52736    52736   -
+ 11 s 768x1024     277   63989    66048    66048     66908    71168    71168   -
+ 11 s 768x1344     277   83669    89088    89088     86588    89088    89088   -
+ 12 s 1536x672     294   88765    89088    89088     91684    96000    96000   -
+ 12 s 1344x768     294   88765    89088    89088     91684    96000    96000   -
+ 12 s 1024x768     294   67885    71168    71168     70804    71168    71168   -
+ 12 s 768x768      294   51181    52736    52736     54100    56832    56832   -
+ 12 s 768x1024     294   67885    71168    71168     70804    71168    71168   -
+ 12 s 768x1344     294   88765    89088    89088     91684    96000    96000   -
+ 13 s 1536x672     328   98959   103424   103424    101878   103424   103424   -
+ 13 s 1344x768     328   98959   103424   103424    101878   103424   103424   -
+ 13 s 1024x768     328   75679    76800    76800     78598    82688    82688   -
+ 13 s 768x768      328   57055    61184    61184     59974    61184    61184   -
+ 13 s 768x1024     328   75679    76800    76800     78598    82688    82688   -
+ 13 s 768x1344     328   98959   103424   103424    101878   103424   103424   -
+*14 s 1536x672     345  104055   109568   111616    106974   109568   111616   109568 for prompts of 1-3008 tokens (off: 111616) | seed 44 only (task 1584): every row inside; no further seed planned
+*14 s 1344x768     345  104055   109568   111616    106974   109568   111616   109568 for prompts of 1-3008 tokens (off: 111616) | seed 44 only (task 1584): not decided on one seed; seeds 42, 43: task 1603, rendered (jobs 393, 395), verdict not out
+ 14 s 1024x768     345   79575    82688    82688     82494    82688    82688   -
+ 14 s 768x768      345   59991    61184    61184     62910    66048    66048   -
+ 14 s 768x1024     345   79575    82688    82688     82494    82688    82688   -
+*14 s 768x1344     345  104055   109568   111616    106974   109568   111616   109568 for prompts of 1-3008 tokens (off: 111616) | seed 44 only (task 1584): not decided on one seed; seeds 42, 43: task 1603, rendered (jobs 393, 395), verdict not out
+*15 s 1536x672     362  109151   109568   111616    112070   120320   120320   109568 for prompts of 1-506 tokens (off: 111616) | seed 44 only (task 1584): not decided on one seed; seeds 42, 43: task 1603, rendered (jobs 378, 389), verdict not out
+*15 s 1344x768     362  109151   109568   111616    112070   120320   120320   109568 for prompts of 1-506 tokens (off: 111616) | YES seeds 44, 42, 43 (tasks 1526, 1560): landed on these
+ 15 s 1024x768     362   83471    89088    89088     86390    89088    89088   -
+ 15 s 768x768      362   62927    66048    66048     65846    66048    66048   -
+ 15 s 768x1024     362   83471    89088    89088     86390    89088    89088   -
+*15 s 768x1344     362  109151   109568   111616    112070   120320   120320   109568 for prompts of 1-506 tokens (off: 111616) | seed 44 only (task 1584): not decided on one seed; seeds 42, 43: task 1603, rendered (jobs 378, 389), verdict not out
+
+B. FIRST + LAST PICTURE REQUESTS, all 72 shapes (tokens include 2 picture blocks in the prompt and 2 latent blocks)
+shape          frames  tokens  rung on rung off    tokens  rung on rung off   Flash rung taken / rendered on against off
+                                89-token prompt           3008-token prompt
+  4 s 1536x672     107   36749    38912    38912     39668    41984    41984   -
+  4 s 1344x768     107   36749    38912    38912     39668    41984    41984   -
+  4 s 1024x768     107   28109    28928    28928     31028    31232    31232   -
+  4 s 768x768      107   21197    21760    21760     24116    25088    25088   -
+  4 s 768x1024     107   28109    28928    28928     31028    31232    31232   -
+  4 s 768x1344     107   36749    38912    38912     39668    41984    41984   -
+  5 s 1536x672     124   41847    41984    41984     44766    45312    45312   -
+  5 s 1344x768     124   41847    41984    41984     44766    45312    45312   -
+  5 s 1024x768     124   32007    33536    33536     34926    36096    36096   -
+  5 s 768x768      124   24135    25088    25088     27054    28928    28928   -
+  5 s 768x1024     124   32007    33536    33536     34926    36096    36096   -
+  5 s 768x1344     124   41847    41984    41984     44766    45312    45312   -
+  6 s 1536x672     158   52039    52736    52736     54958    56832    56832   -
+  6 s 1344x768     158   52039    52736    52736     54958    56832    56832   -
+  6 s 1024x768     158   39799    41984    41984     42718    45312    45312   -
+  6 s 768x768      158   30007    31232    31232     32926    33536    33536   -
+  6 s 768x1024     158   39799    41984    41984     42718    45312    45312   -
+  6 s 768x1344     158   52039    52736    52736     54958    56832    56832   -
+  7 s 1536x672     175   57137    61184    61184     60056    61184    61184   -
+  7 s 1344x768     175   57137    61184    61184     60056    61184    61184   -
+  7 s 1024x768     175   43697    45312    45312     46616    48896    48896   -
+  7 s 768x768      175   32945    33536    33536     35864    36096    36096   -
+  7 s 768x1024     175   43697    45312    45312     46616    48896    48896   -
+  7 s 768x1344     175   57137    61184    61184     60056    61184    61184   -
+  8 s 1536x672     192   62233    66048    66048     65152    66048    66048   -
+  8 s 1344x768     192   62233    66048    66048     65152    66048    66048   -
+  8 s 1024x768     192   47593    48896    48896     50512    52736    52736   -
+  8 s 768x768      192   35881    36096    36096     38800    38912    38912   -
+  8 s 768x1024     192   47593    48896    48896     50512    52736    52736   -
+  8 s 768x1344     192   62233    66048    66048     65152    66048    66048   -
+  9 s 1536x672     226   72427    76800    76800     75346    76800    76800   -
+  9 s 1344x768     226   72427    76800    76800     75346    76800    76800   -
+  9 s 1024x768     226   55387    56832    56832     58306    61184    61184   -
+  9 s 768x768      226   41755    41984    41984     44674    45312    45312   -
+  9 s 768x1024     226   55387    56832    56832     58306    61184    61184   -
+  9 s 768x1344     226   72427    76800    76800     75346    76800    76800   -
+*10 s 1536x672     243   77523    77824    82688     80442    82688    82688   77824 for prompts of 1-390 tokens (off: 82688) | NO, none found on record
+*10 s 1344x768     243   77523    77824    82688     80442    82688    82688   77824 for prompts of 1-390 tokens (off: 82688) | YES seeds 44, 42, 43 (task 1488): landed on these
+ 10 s 1024x768     243   59283    61184    61184     62202    66048    66048   -
+ 10 s 768x768      243   44691    45312    45312     47610    48896    48896   -
+ 10 s 768x1024     243   59283    61184    61184     62202    66048    66048   -
+*10 s 768x1344     243   77523    77824    82688     80442    82688    82688   77824 for prompts of 1-390 tokens (off: 82688) | NO, none found on record
+ 11 s 1536x672     277   87717    89088    89088     90636    96000    96000   -
+ 11 s 1344x768     277   87717    89088    89088     90636    96000    96000   -
+ 11 s 1024x768     277   67077    71168    71168     69996    71168    71168   -
+ 11 s 768x768      277   50565    52736    52736     53484    56832    56832   -
+ 11 s 768x1024     277   67077    71168    71168     69996    71168    71168   -
+ 11 s 768x1344     277   87717    89088    89088     90636    96000    96000   -
+ 12 s 1536x672     294   92813    96000    96000     95732    96000    96000   -
+ 12 s 1344x768     294   92813    96000    96000     95732    96000    96000   -
+ 12 s 1024x768     294   70973    71168    71168     73892    76800    76800   -
+ 12 s 768x768      294   53501    56832    56832     56420    56832    56832   -
+ 12 s 768x1024     294   70973    71168    71168     73892    76800    76800   -
+ 12 s 768x1344     294   92813    96000    96000     95732    96000    96000   -
+ 13 s 1536x672     328  103007   103424   103424    105926   111616   111616   -
+ 13 s 1344x768     328  103007   103424   103424    105926   111616   111616   -
+ 13 s 1024x768     328   78767    82688    82688     81686    82688    82688   -
+ 13 s 768x768      328   59375    61184    61184     62294    66048    66048   -
+ 13 s 768x1024     328   78767    82688    82688     81686    82688    82688   -
+ 13 s 768x1344     328  103007   103424   103424    105926   111616   111616   -
+ 14 s 1536x672     345  108103   111616   111616    111022   111616   111616   -
+ 14 s 1344x768     345  108103   111616   111616    111022   111616   111616   -
+ 14 s 1024x768     345   82663    82688    82688     85582    89088    89088   -
+ 14 s 768x768      345   62311    66048    66048     65230    66048    66048   -
+ 14 s 768x1024     345   82663    82688    82688     85582    89088    89088   -
+ 14 s 768x1344     345  108103   111616   111616    111022   111616   111616   -
+*15 s 1536x672     362  113199   113664   120320    116118   120320   120320   113664 for prompts of 1-554 tokens (off: 120320) | NO, none found on record
+*15 s 1344x768     362  113199   113664   120320    116118   120320   120320   113664 for prompts of 1-554 tokens (off: 120320) | YES seeds 44, 42, 43 (task 1488): landed on these
+ 15 s 1024x768     362   86559    89088    89088     89478    96000    96000   -
+ 15 s 768x768      362   65247    66048    66048     68166    71168    71168   -
+ 15 s 768x1024     362   86559    89088    89088     89478    96000    96000   -
+*15 s 768x1344     362  113199   113664   120320    116118   120320   120320   113664 for prompts of 1-554 tokens (off: 120320) | NO, none found on record
+
+C. START PICTURE ONLY: no Flash rung for any of the 72 shapes at any prompt length (rows in shapes72.json).
+
+Renders on record were read from: task 1488 (first + last rungs), tasks 1526 and 1560 (109568 at 15 s 1344x768),
+task 1574 (73728 at 10 s 1344x768), task 1584 (/home/smarton/fasth3/private/flash/text-rung-shapes/TABLE.txt),
+task 1603 (tt-project/t1603/chain1603.results and chain1603p.results at 02:51 EST).
