@@ -77,14 +77,14 @@ The new plan (update 00:37 EST, it wins over the spec):
 7. Obligations: o634 and o636 (milestone split-rows due 02:45 EST 12-09: the ROWS line in chat); a progress line every 2 h.
    New cells: split-hyperflow-text, split-lightx2v-fl, tip-as-served, switch-note.
 
-## 00:52 EST 12-09: FIRST posted from records; run 6007 hands off here (8 compactions), nothing submitted, nothing running
+## 00:42 EST 12-09: FIRST posted from records; run 6007 hands off here (8 compactions), nothing submitted, nothing running
 
 - The two shortcuts: Sol attention on the last three forwards (`H3_SOL_ATTN=0` turns it off) and two low-res first forwards
   (`MINIMAX_H3_LOWRES_STEPS=0` turns them off). Off by default for HyperFlow since ltx-rt 81d383b479ef (task 1129, landed
   23:24 PST 12-01: "HyperFlow runs full attention at full resolution unless a request asks"). Records: `t1122/NOTES.md` lines 33-38
   (arms a LLdddsss, b LLdddddd, c dddddddd; job 092), `t1129/NOTES.md` (14.90 s against 20.21 s),
   `/home/smarton/fasth3/private/hyperflow-default/`. The four switches of message id 2483 (`t1150/NOTES.md` line 9) are matmul
-  fidelity keys, not these two. `FIRST:` went out as a note at 00:50 EST; TABLE.txt has sulphur's rows, the Console row and these.
+  fidelity keys, not these two. `FIRST:` went out as a note at 00:42 EST; TABLE.txt has sulphur's rows, the Console row and these.
 - Next run, in order:
   1. `git show 81d383b479ef` (and `t1122/drive_t1122.py` `served_env`, arm a's "request switches"): how a REQUEST turns each
      shortcut on, so all four arms of a model run in one process (one model load a job). Same for LightX2V (what its 12-01
