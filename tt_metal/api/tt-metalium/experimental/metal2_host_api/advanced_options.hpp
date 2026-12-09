@@ -16,6 +16,7 @@
 #include <tt-metalium/experimental/metal2_host_api/sram_arena_parameter.hpp>
 #include <tt-metalium/workload/utils/group.hpp>
 #include <tt-metalium/workload/utils/table.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt_stl/strong_type.hpp>
 
 // ============================================================================
@@ -283,6 +284,15 @@ struct KernelAdvancedOptions {
         std::string accessor_name;  // fabric connection accessor name (used in the kernel source code)
     };
     Group<FabricConnectionBinding> fabric_connection_bindings;
+
+    ////////////////////////////////////////////////////////////////////////////////
+    // BFP pack precision overrides (experimental, Wormhole and Blackhole compute kernels only)
+    ////////////////////////////////////////////////////////////////////////////////
+
+    // Per-DFB exceptions to ComputeHardwareConfig::Compute1XXConfig::bfp_pack_precision_mode, for a compute kernel
+    // whose outputs need different block-float packing, e.g. two kernels compiled into one binary that each keep the
+    // packing they have alone. Each entry must name a DFB the kernel produces. Ignored on other architectures.
+    Table<DFBSpecName, Precision> bfp_pack_precision_overrides;
 };
 
 // Describes a resource allocation within a program's SRAM arena parameter.

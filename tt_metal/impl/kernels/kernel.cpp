@@ -718,6 +718,13 @@ std::string ComputeKernel::config_hash() const {
     if (this->config_.enable_trisc2_rvv) {
         hash += "_rvv";
     }
+    // Likewise only when set: the per-DFB pack precision changes the generated pack formats.
+    if (!this->bfp8_pack_precise_per_dfb_.empty()) {
+        hash += "_bfp";
+        for (const bool precise : this->bfp8_pack_precise_per_dfb_) {
+            hash += precise ? '1' : '0';
+        }
+    }
     return hash;
 }
 
@@ -1270,6 +1277,7 @@ void ComputeKernel::set_build_options(JitBuildOptions& build_options) const {
     build_options.dst_full_sync_en = this->config_.dst_full_sync_en;
     build_options.unpack_to_dest_mode = this->config_.unpack_to_dest_mode;
     build_options.bfp8_pack_precise = this->config_.bfp8_pack_precise;
+    build_options.bfp8_pack_precise_per_dfb = this->bfp8_pack_precise_per_dfb_;
 }
 
 void DataMovementKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_options*/) const {

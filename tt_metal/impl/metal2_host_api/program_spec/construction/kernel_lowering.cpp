@@ -185,6 +185,32 @@ ComputeConfig MakeGen1ComputeConfig(
 }
 
 // ----------------------------------------------------------------------------
+// BuildBfp8PackPrecisePerDfb: KernelAdvancedOptions::bfp_pack_precision_overrides per DFB slot (WH/BH)
+// ----------------------------------------------------------------------------
+
+// Indexed by device slot like the unpack modes; a slot without an override keeps the kernel's precision. Empty when
+// there are no overrides, so the kernel's config hash is unchanged.
+std::vector<bool> BuildBfp8PackPrecisePerDfb(
+    const KernelSpec& kernel_spec, bool bfp8_pack_precise, const DFBNameToSlotMap& dfb_name_to_slot, const Hal& hal) {
+    const auto& overrides = kernel_spec.advanced_options.bfp_pack_precision_overrides;
+    if (overrides.empty()) {
+        return {};
+    }
+    std::vector<bool> bfp8_pack_precise_per_dfb(hal.get_num_dataflow_buffers(), bfp8_pack_precise);
+    for (const auto& [dfb_name, precision] : overrides) {
+        const uint32_t dfb_slot = dfb_name_to_slot.at(dfb_name);
+        TT_FATAL(
+            dfb_slot < bfp8_pack_precise_per_dfb.size(),
+            "Internal Error: DFB '{}' has device slot {} past the JIT data-format slot count ({})",
+            dfb_name,
+            dfb_slot,
+            bfp8_pack_precise_per_dfb.size());
+        bfp8_pack_precise_per_dfb[dfb_slot] = precision == Precision::Precise;
+    }
+    return bfp8_pack_precise_per_dfb;
+}
+
+// ----------------------------------------------------------------------------
 // MakeQuasarDataMovementConfig: Create a QuasarDataMovementConfig from a KernelSpec
 // ----------------------------------------------------------------------------
 
@@ -498,7 +524,7 @@ LoweredKernel LowerKernel(
             auto config = MakeGen1ComputeConfig(kernel_spec, resources.dfbs.slot, hal);
             config.compile_args = std::move(compile_args);
             BakeComputeSemaphoreMax(config.defines, kernel_spec, spec, resources.semaphores.scope);
-            kernel = std::make_shared<ComputeKernel>(
+            auto compute_kernel = std::make_shared<ComputeKernel>(
                 context_id,
                 kernel_src,
                 node_ranges,
@@ -511,6 +537,9 @@ LoweredKernel LowerKernel(
                 tensor_binding_handles,
                 ta_bindings.crta_layout,
                 ta_bindings.rta_layout);
+            compute_kernel->set_bfp8_pack_precise_per_dfb(
+                BuildBfp8PackPrecisePerDfb(kernel_spec, config.bfp8_pack_precise, resources.dfbs.slot, hal));
+            kernel = std::move(compute_kernel);
         }
     }
 
