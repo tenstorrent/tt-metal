@@ -508,6 +508,9 @@ def expert_side_masks(mesh, T, G):
     return out
 
 
+LAST_COMBINE = {}  # (the last build_combine's placement: adder cores and ranges, ports, feeders; combviz reads it)
+
+
 def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None, knobs=None):
     """generic_op mesh program of the pre-sum and its sends (kernels e4_comb_*.cpp; one program a chip): adders on every
     core but the X ports (each a range of the group's tokens), the ports' fabric sends into the home chips' P; knobs
@@ -689,6 +692,11 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None, 
             mc = ttnn.MeshCoordinate(r, c)
             mpd[ttnn.MeshCoordinateRange(mc, mc)] = p
     io = [louts["runs"], O, P, cnt_t, fence, tab, cred, scr, rows_l1, ring, pfl, pend, hdrs, ast, pst]
+    LAST_COMBINE.clear()
+    LAST_COMBINE.update(
+        acores=acores, rng=rng, ports=ports, feed=feed_c, knobs=dict(kn),
+        pidx={c: port_index(c) for c in range(Cn)}, alt={c: alt_index(c) for c in range(Cn)},
+    )
     if syn_l1 is not None:
         io.insert(-2, syn_l1)
     return mpd, io, ast, pst

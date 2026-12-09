@@ -898,6 +898,11 @@ def comb_variants(mesh, lc, res, louts, O, P, cnt_t, fence, T, G, ph_home, y_t, 
     N = mesh.get_num_devices()
     sides = expert_side_masks(mesh, T, G) if lc.oside else None
     chk = [0, 1, 2, 3, N - 4, N - 3, N - 2, N - 1]
+    viz = os.environ.get("EP4_COMBVIZ")  # (a directory: chips.json and a JSON per spec, combviz)
+    if viz and specs:
+        from models.demos.ws_expert.combviz import dump_chips
+
+        dump_chips(viz, mesh, lc, res, louts, sides, clk)
     for spec in specs:
         kn = comb_knobs("" if spec == "base" else spec)
         ms, same = [], True
@@ -917,6 +922,10 @@ def comb_variants(mesh, lc, res, louts, O, P, cnt_t, fence, T, G, ph_home, y_t, 
                     f"EP4 combvar [{spec}] per chip ms {[round(v, 2) for v in per]}; slowest {slow}: "
                     f"{comb_timeline(b[2], b[3], slow, clk)}"
                 )
+                if viz:
+                    from models.demos.ws_expert.combviz import dump_variant
+
+                    dump_variant(viz, mesh, lc, b[2], b[3], clk, per, spec)
             ttnn.deallocate(b[2])
             ttnn.deallocate(b[3])
             sts, _ = ph_home()

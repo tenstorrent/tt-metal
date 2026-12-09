@@ -26,7 +26,7 @@
 //     none), 9 stamps (0 start, 63 end, 10 sent rows, 11 cycles waiting for router space, 12 loop cycles, 13 / 14
 //     synthetic rows' cycles / router-space wait, 15 cycles of passes that sent nothing, 16 cycles retiring (flush or
 //     a full pipe), 17 the router channel's slots, 18 its slot bytes, 19 / 20 / 21 cycles building headers / issuing
-//     sends / crediting, 22 passes), 10 + k adder k's NoC x | y << 8, then the
+//     sends / crediting, 22 passes, 56 port index + 1, 57 this core's NOC0 x | y << 8), 10 + k adder k's NoC x | y << 8, then the
 //     fabric connection args, then the homes this port serves (bit mask), its link, its own NoC x | y << 8, the
 //     feeder count, each feeder's adder index (NA words, the count's first), the homes it reaches the other way round the ring (bit mask).
 #include "api/dataflow/dataflow_api.h"
@@ -287,5 +287,7 @@ void kernel_main() {
     stamps[20] = t_send;
     stamps[21] = t_cred;
     stamps[22] = npass;
+    stamps[56] = me_port + 1;
+    stamps[57] = my_x[0] | (my_y[0] << 8);
     stamps[63] = wall();
 }
