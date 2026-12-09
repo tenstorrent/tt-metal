@@ -78,11 +78,13 @@ def test_missing_alpha_defaults_to_rank(loader):
     assert alphas.get(_alpha_key(0, "ff", "ff2"), float(RANK)) == float(RANK)
 
 
-def _fused_delta(_loader, alphas):
+def _fused_delta(_loader, alphas, *, b_value=None, scale=1.0):
     _alpha_key = _loader._alpha_key
     D, IN = 8, 6
     gen = torch.Generator().manual_seed(0)
     qkvs = {x: {"A": torch.randn(RANK, IN, generator=gen), "B": torch.randn(D, RANK, generator=gen)} for x in "qkv"}
+    if b_value is not None:
+        qkvs["q"]["B"] = torch.full((D, RANK), b_value, dtype=torch.float16)
     captured = {}
 
     class _Linear:
@@ -100,12 +102,12 @@ def _fused_delta(_loader, alphas):
         to_qkv=_Linear(),
     )
     keyed = {_alpha_key(0, "attn1", f"to_{x}"): a for x, a in alphas.items()}
-    _loader._register_fused(attn, qkvs, keyed, 1.0, "t", 0, "attn1")
+    _loader._register_fused(attn, qkvs, keyed, scale, "t", 0, "attn1")
     fused = captured["scale"] * (captured["B"] @ captured["A"])
     expected = []
     for x in "qkv":
         B = _loader._permute_qk_rows(qkvs[x]["B"], 1, D) if x in "qk" else qkvs[x]["B"]
-        expected.append(alphas.get(x, float(RANK)) / RANK * (B @ qkvs[x]["A"]))
+        expected.append((scale * alphas.get(x, float(RANK)) / RANK) * (B.float() @ qkvs[x]["A"]))
     return fused, torch.cat(expected, dim=0)
 
 
@@ -118,3 +120,9 @@ def test_fused_qkv_equal_and_missing_alpha_unchanged(loader):
     for alphas in ({"q": 8.0, "k": 8.0, "v": 8.0}, {}):
         fused, expected = _fused_delta(loader, alphas)
         torch.testing.assert_close(fused, expected)
+
+
+def test_fused_qkv_scales_half_precision_b_in_float32(loader):
+    fused, expected = _fused_delta(loader, {"q": 2.0 * RANK}, b_value=40000.0, scale=0.5)
+    assert torch.isfinite(fused).all()
+    torch.testing.assert_close(fused, expected)

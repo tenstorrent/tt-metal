@@ -331,7 +331,7 @@ def _register_fused(attn, qkvs, alphas, scale, name, block_idx, attn_name) -> in
     for i, x in enumerate(required):
         # Fold each projection's own alpha/rank into its B block so q, k and v may differ.
         alpha_x = alphas.get(_alpha_key(block_idx, attn_name, f"to_{x}"), float(r))
-        B = qkvs[x]["B"] * (alpha_x / r)
+        B = qkvs[x]["B"].float() * (alpha_x / r)
         if x in ("q", "k"):
             B = _permute_qk_rows(B, num_heads, head_dim)
         pad = torch.zeros(out_per, n * r, dtype=B.dtype)
