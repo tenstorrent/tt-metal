@@ -69,6 +69,15 @@ class CountPytestsTests(unittest.TestCase):
     def test_counts_methods_of_Test_classes(self):
         self.assertEqual(self._count({"test_a.py": TEST_CLASS}), 2)
 
+    def test_counts_conditional_module_level_tests(self):
+        self.assertEqual(self._count({"test_a.py": "if True:\n    def test_conditional():\n        pass\n"}), 1)
+
+    def test_counts_unittest_methods_without_test_class_prefix(self):
+        source = (
+            "from unittest import TestCase as Case\nclass Example(Case):\n    def test_method(self):\n        pass\n"
+        )
+        self.assertEqual(self._count({"test_a.py": source}), 1)
+
     def test_counts_files_with_test_suffix(self):
         self.assertEqual(self._count({"misc_test.py": STAR_TEST_SUFFIX}), 2)
 

@@ -3,9 +3,9 @@
 
 The count follows pytest's collection rules instead of every `test_*` def in the
 file: only test files are read (`test_*.py` and `*_test.py`, both pytest
-defaults), and only module-level functions plus methods of `Test*` classes are
-counted. A `test_` helper nested inside another function, or a method of a class
-pytest does not consider a test class, never runs as a test.
+defaults). The static estimate counts module-level functions and methods of
+`Test*` and unittest test classes. Definitions under control flow are included
+without executing their conditions. Nested function helpers are excluded.
 """
 
 import ast
@@ -30,15 +30,40 @@ def _iter_test_files(directory):
     return sorted(files)
 
 
+def _scope_nodes(node):
+    for child in ast.iter_child_nodes(node):
+        yield child
+        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield from _scope_nodes(child)
+
+
 def _test_functions(tree):
-    """Test defs pytest would collect: module-level, or a method of a `Test*` class."""
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+    nodes = list(_scope_nodes(tree))
+    unittest_modules = set()
+    testcase_names = set()
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            unittest_modules.update(alias.asname or alias.name for alias in node.names if alias.name == "unittest")
+        elif isinstance(node, ast.ImportFrom) and node.module == "unittest" and node.level == 0:
+            testcase_names.update(alias.asname or "TestCase" for alias in node.names if alias.name in {"TestCase", "*"})
+        elif isinstance(node, ast.ClassDef):
+            is_testcase = any(
+                isinstance(base, ast.Name)
+                and base.id in testcase_names
+                or isinstance(base, ast.Attribute)
+                and base.attr == "TestCase"
+                and isinstance(base.value, ast.Name)
+                and base.value.id in unittest_modules
+                for base in node.bases
+            )
+            if is_testcase:
+                testcase_names.add(node.name)
+            if is_testcase or node.name.startswith("Test"):
+                yield from (
+                    item for item in _scope_nodes(node) if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                )
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             yield node
-        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    yield item
 
 
 def _parametrize_multiplier(node):
