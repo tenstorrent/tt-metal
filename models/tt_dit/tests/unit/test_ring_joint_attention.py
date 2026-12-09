@@ -992,7 +992,8 @@ def test_ring_joint_sdpa_shapes(
     [{"worker_l1_size": 1344544, "trace_region_size": 1000000, "fabric_config": ttnn.FabricConfig.FABRIC_1D}],
     indirect=True,
 )
-@pytest.mark.parametrize("mesh_device", [(2, 4)], ids=["2x4"], indirect=True)
+# The Galaxy's whole mesh: a bare 2x4 there fails the fabric router sync (links to unopened chips never handshake).
+@pytest.mark.parametrize("mesh_device", [(4, 8)], ids=["4x8"], indirect=True)
 def test_ring_joint_sdpa_extra_cores(mesh_device, reset_seeds):
     """MiniMax-H3's floor rung (14 heads, 14208 rows a device, Q 256, K 512) with the CCL column's last two cores
     as SDPA workers (sub_core_grids): on a Blackhole 11x10 + 2 = 112 cores take 14 heads x 56 Q chunks = 784, 7 a
