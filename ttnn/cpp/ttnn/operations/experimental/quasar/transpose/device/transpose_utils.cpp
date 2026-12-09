@@ -141,12 +141,11 @@ ShardSpec generate_transpose_shard_spec(
     const Tensor& input_tensor,
     const ttnn::Shape& padded_out_shape,
     TensorMemoryLayout memory_layout,
+    BufferType buffer_type,
     std::optional<ShardOrientation> orientation_hint,
-    OutputTiling output_tiling,
-    BufferType buffer_type) {
+    OutputTiling output_tiling) {
     auto* device = input_tensor.device();
-    const CoreCoord grid_size =
-        buffer_type == BufferType::DRAM ? device->dram_grid_size() : device->compute_with_storage_grid_size();
+    const CoreCoord grid_size = ttnn::operations::data_movement::common::shard_synthesis_grid(device, buffer_type);
     // Default preserves pre-existing tile-aligned synth; only RowMajor unlocks RM synth.
     const bool is_tile = output_tiling != OutputTiling::RowMajor;
     auto spec = ttnn::operations::data_movement::common::synthesize_output_shard_spec(

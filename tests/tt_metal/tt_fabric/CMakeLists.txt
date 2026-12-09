@@ -150,6 +150,7 @@ set(TEST_TT_FABRIC_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/test_infra/tt_fabric_test_eth_readback.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_infra/tt_fabric_test_code_profiler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_infra/tt_fabric_telemetry_manager.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_infra/tt_fabric_test_host_rdma.cpp
 )
 
 add_executable(test_tt_fabric ${TEST_TT_FABRIC_SOURCES})

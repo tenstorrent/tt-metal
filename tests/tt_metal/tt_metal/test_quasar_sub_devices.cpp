@@ -201,9 +201,8 @@ SyncWorkloads create_sync_workloads(
 }  // namespace
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, TestSubDevicePartitionsWorkerGrid) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     auto mesh_device = devices_[0];
@@ -254,9 +253,8 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, TestSubDevicePartitionsWorkerGrid) {
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, TestSubDeviceShardedL1BufferAllocation) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     constexpr uint32_t page_size = 64;
@@ -333,9 +331,8 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, TestSubDeviceShardedL1BufferAllocation
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, TestSubDeviceStallGroup) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     auto mesh_device = devices_[0];
@@ -366,9 +363,8 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, TestSubDeviceStallGroup) {
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, TestSubDeviceManagerSwitching) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     auto mesh_device = devices_[0];

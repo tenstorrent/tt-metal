@@ -12,10 +12,12 @@ After `validate-sweep-trace.mdc` reports exact or close matches (arguments match
 
 ## How config_hash Is Computed
 
-In `generic_ops_tracer.py` (lines 520–522), `config_hash` is:
+See `_compute_config_hash` / `_normalize_for_hash` in `model_tracer/generic_ops_tracer.py`. `config_hash` is:
 
 ```python
-normalized = {"operation": op_name, "arguments": op_args, "hardware": hardware, "mesh": mesh_config}
+hash_args = copy.deepcopy(op_args)
+_normalize_for_hash(hash_args)
+normalized = {"operation": op_name, "arguments": hash_args, "hardware": hardware, "mesh": mesh_config}
 config_hash = hashlib.sha256(json.dumps(normalized, sort_keys=True).encode()).hexdigest()
 ```
 
@@ -24,11 +26,11 @@ The four components:
 | Component | Source | What it contains |
 |-----------|--------|------------------|
 | `operation` | `op_name` | e.g. `"ttnn.concat"` |
-| `arguments` | Raw `op_args` dict | All tensor args (`arg0`, `arg1`, …) with `original_shape`, `original_dtype`, `layout`, `storage_type`, `memory_config` (including `hash`), `tensor_placement`; all named kwargs (`dim`, `num_links`, etc.) |
+| `arguments` | `op_args` after `_normalize_for_hash` | All tensor args (`arg0`, `arg1`, …) with `original_shape`, `original_dtype`, `layout`, `storage_type`, `memory_config` (without its integer `hash`, which `_normalize_for_hash` drops), `tensor_placement`; all named kwargs (`dim`, `num_links`, etc.) |
 | `hardware` | `machine_info` | Tuple: `(board_type, device_series, card_count)` |
 | `mesh` | `machine_info.tensor_placements[0]` | `{mesh_shape, placement_type, shard_dim}` or `None` if no top-level `tensor_placements` |
 
-**Critical**: The hash is computed on **raw** values — no normalization is applied. Fields that `validate-sweep-trace.mdc` ignores (like `memory_config.hash`) are still included in the hash input.
+**Critical**: Before hashing, `_normalize_for_hash` (on a copy of the arguments) drops integer `hash` fields (`memory_config.hash`), converts `shard_spec: null` to the string `"None"`, drops `allowed_worker_cores: null`, converts serialized `Shape` objects to int lists, and strips object addresses from strings. Every other field is hashed as-is, including fields that `validate-sweep-trace.mdc` ignores.
 
 ## Diagnostic Procedure
 
@@ -39,7 +41,7 @@ For each pair of matched configs (sweep config_id → model config_id from valid
 For **both** model and sweep configs, build the normalized dict that would be hashed:
 
 1. **`operation`**: The operation name string (should be identical).
-2. **`arguments`**: The full `arguments` dict from the config entry — this is the raw value, NOT stripped of ignored keys.
+2. **`arguments`**: The full `arguments` dict from the config entry after `_normalize_for_hash` (which drops `memory_config.hash` and applies the other normalizations above). Do not apply the ignored-key filtering of `validate-sweep-trace.mdc`: keys that validation ignores but normalization keeps still change the hash.
 3. **`hardware`**: Extract from `executions[0].machine_info`:
    - `board_type`, `device_series` (first element if list), `card_count` (default 1)
    - Produce tuple: `(board_type, device_series, card_count)`
@@ -63,20 +65,7 @@ Use the categories below to classify each difference.
 
 **Why**: This is a runtime memory allocation hash that changes between executions, even on the same machine. It is never stable across runs.
 
-**Fixable in sweep module?** No. This is inherent to the tracer capturing device-specific state.
-
-**Resolution**: Must be fixed in `generic_ops_tracer.py` by excluding `memory_config.hash` from `op_args` before computing `config_hash`, or by stripping it during hash normalization. Example:
-
-```python
-def _strip_hash_from_args(args):
-    """Remove device-specific hash from memory_config before hashing."""
-    if isinstance(args, dict):
-        return {k: _strip_hash_from_args(v) if k != "hash" or not isinstance(v, int) else None
-                for k, v in args.items() if not (k == "hash" and isinstance(v, int))}
-    elif isinstance(args, list):
-        return [_strip_hash_from_args(item) for item in args]
-    return args
-```
+**Resolution**: Already handled: `_normalize_for_hash` strips integer `memory_config.hash`. If the model trace still shows this as a `config_hash` difference, its stored hashes are stale; recompute them with `recompute_config_hashes(<trace.json>)` from `model_tracer/generic_ops_tracer.py` (rewrites the file in place). `model_tracer/config_hash_preflight.py <trace.json>` reports which stored hashes would change without modifying the file.
 
 ### 2. `shard_spec` serialization (`"None"` string vs JSON `null`)
 
@@ -84,24 +73,7 @@ def _strip_hash_from_args(args):
 
 **Why**: The model tracer captures `shard_spec` by calling `str()` on the Python value, producing the string `"None"`. The sweep tracer captures the Python `None` object directly, which serializes to JSON `null`. Both mean "no shard spec" but `json.dumps` produces different bytes.
 
-**Fixable in sweep module?** Partially — the sweep module could force `shard_spec` to the string `"None"` before the op call, but this is fragile and non-standard.
-
-**Resolution**: Normalize `shard_spec` in the hash computation. Before computing `config_hash`, convert any `null`/`None` `shard_spec` to the string `"None"` (or vice versa) for consistency:
-
-```python
-def _normalize_shard_spec(args):
-    if isinstance(args, dict):
-        result = {}
-        for k, v in args.items():
-            if k == "shard_spec" and v is None:
-                result[k] = "None"
-            else:
-                result[k] = _normalize_shard_spec(v)
-        return result
-    elif isinstance(args, list):
-        return [_normalize_shard_spec(item) for item in args]
-    return args
-```
+**Resolution**: Already handled: `_normalize_for_hash` converts `shard_spec: null` to the string `"None"` before hashing. If the model trace still shows this as a `config_hash` difference, its stored hashes are stale; recompute them with `recompute_config_hashes(<trace.json>)` from `model_tracer/generic_ops_tracer.py` (rewrites the file in place). `model_tracer/config_hash_preflight.py <trace.json>` reports which stored hashes would change without modifying the file.
 
 ### 3. `tensor_placement` differences
 
@@ -135,7 +107,7 @@ def _normalize_shard_spec(args):
 
 ### 6. Extra or missing keys in arguments
 
-**Symptom**: Model has a key (e.g., `"memory_config"`) that sweep doesn't, or vice versa. The validation rule ignores this via normalization, but the raw hash input includes it.
+**Symptom**: Model has a key (e.g., `"memory_config"`) that sweep doesn't, or vice versa. The validation rule ignores this via normalization, but the hash input includes it.
 
 **Why**: The sweep module passes extra/fewer kwargs to the op than the model did.
 
@@ -177,18 +149,14 @@ Matched configs analyzed: N
     MATCH ✓
 
   Component: arguments
-    DIFF at arguments.arg0[0].memory_config.hash:
-      Model: 46082544174525093
-      Sweep: 12345678901234567
-      Category: 1 (memory_config.hash — device-specific, NOT fixable in sweep module)
-
-    DIFF at arguments.arg0[0].memory_config.shard_spec:
-      Model: "None" (string)
-      Sweep: null (JSON null)
-      Category: 2 (shard_spec serialization — fix in tracer normalization)
+    Normalized hash inputs: MATCH ✓
+    Raw-value differences removed by _normalize_for_hash (informational):
+      arguments.arg0[0].memory_config.hash: 46082544174525093 vs 12345678901234567 (Category 1)
+      arguments.arg0[0].memory_config.shard_spec: "None" (string) vs null (JSON null) (Category 2)
+    Stored config_hash differs although normalized inputs match: stale stored hash
 
   Root causes: Category 1, Category 2
-  Fixable in sweep module: No (all diffs are tracer-level)
+  Fixable in sweep module: No (recompute the stored hashes)
 
 --- Pair 2: sweep config_id A -> model config_id B ---
   ...
@@ -205,14 +173,14 @@ Root cause breakdown:
   ...
 
 Actionable in sweep module: Z pairs (Categories 3, 6, 7)
-Requires tracer fix: X pairs (Categories 1, 2)
+Requires stored-hash recomputation: X pairs (Categories 1, 2)
 Environment-dependent: W pairs (Categories 4, 5)
 ```
 
 ## Important Notes
 
 - Use the config_id mapping from `validate-sweep-trace.mdc` to pair model and sweep configs. Only analyze matched pairs.
-- The `arguments` comparison must be done on **raw** values (not normalized). This is the opposite of `validate-sweep-trace.mdc` which strips ignored keys.
-- `memory_config.hash` is almost always different and is the most common reason for hash mismatch. If this is the ONLY difference, note that the configs are functionally identical and the mismatch is expected until the tracer is updated.
+- Compare `arguments` after `_normalize_for_hash`, not after validation's ignored-key filtering in `validate-sweep-trace.mdc`. Raw-value differences that normalization removes (Categories 1, 2) can be listed for information, but they do not change `config_hash`.
+- If the normalized hash inputs match but the stored hashes differ, the stored hashes are stale: run `model_tracer/config_hash_preflight.py <trace.json>` to identify them and recompute them with `recompute_config_hashes(<trace.json>)`.
 - When multiple categories apply to a single pair, list all of them.
 - `json.dumps(obj, sort_keys=True)` is deterministic for the same Python object, so any byte-level difference in the serialized form means the input objects differ structurally.
