@@ -226,6 +226,33 @@ def test_no_host_io_inside_the_round_body(mesh, weights):
     assert seen == [], seen
 
 
+def test_persistent_paged_idx_tensors_keep_their_addresses_across_rounds(mesh, weights):
+    """A trace replays the buffer ADDRESSES it captured: the pool, the shared S1 score buffer, the S1 table and every per-step feed (it_tile / valid_rows / bound included) must be the same buffers in every
+    round, also after a page moved (table refresh) and a different lane mix was fed."""
+    rig = Rig(mesh, weights, paged_idx=True)
+
+    def addrs():
+        feeds = {n: rig.chain.inp[n].buffer_address() for n in sorted(rig.chain.inp)}
+        assert {"it_tile", "valid_rows", "bound"} <= set(feeds), sorted(feeds)
+        return dict(
+            pool=rig.chain.idx.buffer_address(),
+            score=rig.px._score[1].buffer_address(),
+            table=rig.tab.table.buffer_address(),
+            **feeds,
+        )
+
+    rig.feed(LP)
+    rig.run()
+    first = addrs()
+    rig.chain.free_all()
+    rig.pk.release(1)
+    rig.pk.reserve(1, 1900)  # the lane moves to new pages: the table is rewritten in place
+    assert rig.px.refresh() is True
+    rig.feed([600 + 11 * i for i in range(U * RPU)])  # a different mix (lane 0 reserved 1000 tokens)
+    rig.run()
+    assert addrs() == first
+
+
 def test_table_refreshes_in_place_only_when_a_page_moved(mesh, weights):
     rig = Rig(mesh, weights, paged_idx=True)
     tab, pk = rig.tab, rig.pk
