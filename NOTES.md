@@ -1,16 +1,13 @@
 # Task 1560: land Flash 15 s from text on its own rung 109568 (cell floor-15s-text of task 1526)
 
-State at 21:50 EST 12-08 (run 5953, standard wake: the probe said the shared build ended without its marker).
-- The build of key f1d42f712847 had failed at step 1051 of 1687: `bfloat2.cpp:11: fatal error: 'simde/x86/avx2.h'
-  file not found`. Cause: the first try (another task's, stopped in its package fetch) left
-  .cpmcache/simd-everywhere/b3b426f7... with only a .git; CPM read it as a dirty cache and skipped the clone
-  (log line 136: `fatal: ambiguous argument 'v0.8.2'`). Failed log: run 5953 f1d42f712847.second-try.log.
-- Fix: removed that one clone dir and restarted: `ttp detach build1560b --cores 8 -- fasth3-build --tree
-  8cf1c0d104564db6f0b3999436898b28ba454e56` (pid 2377949; rc tt-project/state/runs/5953/build1560b.rc). simde
-  cloned fine this time; at 21:48 EST it compiled step 96 of 651.
-- `fasth3-box-health blx04` at 21:46 EST: FastH3's pause still on (broker up, device not held). No device job.
-- origin/ltx-rt is still 5c9369c8e26e; the land branch is its one commit 8cf1c0d10456 on top.
-Before that: run 5946; the fold-in is done, only device steps are left.
+State at 23:25 EST 12-08 (run 5990, standard wake: pause off, build f1d42f712847 done).
+- go1560.sh ran (exit 0): land branch rebased onto origin/ltx-rt 14036f3c9c2f (two more ErosMax chroma commits,
+  nothing of Flash; range-diff says the commit is unchanged). Landing head now
+  632e733c626087492d717b6d6af0542bfe0d98a1 (was 8cf1c0d10456; same build key f1d42f712847).
+- Chain started at 23:19 EST: `ttp detach chain1560` (pid 2609437; rc tt-project/state/runs/5990/chain1560.rc);
+  blx04 job 338 submitted and running at 23:19 EST (600 s preemptable). State file t1560/chain1560.state.
+- Next: step 2 of "Exact next step" below (BYTES-1560.txt, RESULT-1560.txt), then step 3 (push from t1560-land).
+Before that: run 5953 (build restart), run 5946 (fold-in).
 
 ## Done
 - Code commit, the only one on the land branch: 8cf1c0d104564db6f0b3999436898b28ba454e56 on origin/ltx-rt
