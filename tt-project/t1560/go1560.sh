@@ -3,7 +3,8 @@
 # Brings the land branch (code commit only, worktree t1560-land) onto origin/ltx-rt's tip if that moved, makes
 # the tree copy of the head, then starts the device chain detached on that exact head.
 # Exit 0: chain started, running or ended. 3: a standard-tier run must judge (rebase conflict, another build key,
-# a dirty land worktree). 75: the build or the box is not ready yet.
+# a dirty land worktree). 4: the shared build ended without its marker (start it as the line says, wait on its
+# marker). 75: the build or the box is not ready yet.
 # Run it from a worker run of task 1560 (ttp detach needs its run folder).
 P=/home/smarton/fasth3/tt-metal/tt-project; D=$P/t1560; WT=$P/worktrees/t1560-land; KEY=f1d42f712847
 cd $P/.. || exit 2
@@ -20,7 +21,10 @@ fi
 H=$(git -C $WT rev-parse HEAD)
 set -- $($P/harness/bin/fasth3-build --key $H | tail -1); B=$2
 [ "$1" = "$KEY" ] || { echo "GO1560 BUILD_KEY_CHANGED: head $H needs build $1, run1560.sh names $KEY"; exit 3; }
-[ -e "$B/.fh-build-ok" ] || { echo "GO1560 BUILD_NOT_DONE: $B"; exit 75; }
+if [ ! -e "$B/.fh-build-ok" ]; then
+  flock -n $B.lock true 2>/dev/null || { echo "GO1560 BUILD_NOT_DONE: $B"; exit 75; }
+  echo "GO1560 BUILD_ENDED_WITHOUT_MARKER: start it with: ttp detach build1560 --cores 8 -- tt-project/harness/bin/fasth3-build --tree $H"; exit 4
+fi
 timeout 50 $P/harness/bin/fasth3-box-health blx04 >/dev/null 2>&1 || { echo "GO1560 BOX_NOT_READY: fasth3-box-health blx04 fails (pause or broker)"; exit 75; }
 [ -e /home/smarton/fasth3/data/t1526/tree-${H:0:12}/COMMIT ] || bash $P/t1526/mktree1526.sh $H | tail -1 || { echo "GO1560 tree copy of $H failed"; exit 3; }
 echo "GO1560 head $H"; echo $H > $D/go1560.head
