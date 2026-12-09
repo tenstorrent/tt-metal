@@ -204,3 +204,96 @@ def test_reset_on_the_device_form_zeroes_each_tensor_in_place(monkeypatch):
     monkeypatch.setattr(reset_fast, "zero_", lambda t: seen.append(t))
     layer.reset()
     assert seen == [kv, idx, ring]
+
+
+# ------------------------------------------------------------------------------------------------------------------------ W3-A5..A8 (A's half): a prefix hit on pair 1, through the real PrefixCache
+
+
+def cache_over(pg):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.prefix_cache import PrefixCache
+
+    for lane in range(pg.pool_users):
+        pg.release(lane)  # the cache opens unmapped lanes only
+    return PrefixCache(pg, b"w3a", arena_slots=4)  # store None: bookkeeping only (the carries are not the subject)
+
+
+def prefill_through_cache(c, px, pools, lane, toks, blocks):
+    """What the adapter + driver do for one lane: ``begin`` (cached pages mapped), the index blocks the resumed chunks own ([start // 4, n // 4)) written through the lane's pages, the record at every grid
+    point, ``commit``.  ``blocks`` = the prompt's [n // 4, 128] keys: only the part from the resume position on is WRITTEN (the rest must already be on the shared pages).
+    """
+    pair, user = c.kv.where(lane)
+    h = c.begin(lane, toks, c.confirm(toks), len(toks) + 8, req=f"l{lane}")
+    lo = h.start // 4
+    own = blocks[lo : len(toks) // 4]
+    pages = px.lane_pages(pair, user)[h.start // PAGE : h.start // PAGE + -(-len(own) // BLOCKS)]
+    ip.write_prefill(pools[pair], pages, own)
+    for end in h.positions:
+        c.on_chunk(h, end, lane)
+    c.commit(h)
+    return h
+
+
+def prompt_and_keys(seed, n, head=None):
+    """Tokens of a prompt (sharing ``head``'s first tokens when given) and its compressed keys [n // 4, 128]."""
+    rng = np.random.default_rng(seed)
+    toks = rng.integers(10, 1000, size=n).astype(np.int64)
+    if head is not None:
+        toks[: len(head)] = head
+    return toks, ip.bf16(rng.normal(size=(n // 4, pi.DIM)))
+
+
+def test_a_hit_on_pair_1_resumes_from_a_donor_of_pair_1_and_reads_its_keys_by_page_id():
+    pg, px = mk(SharedPairPool)
+    c, pools = cache_over(pg), host_pools(px)
+    donor_t, donor_k = prompt_and_keys(1, 4096 + 100)
+    d = prefill_through_cache(c, px, pools, 2, donor_t, donor_k)  # lane 2 = pair 1 user 0
+    assert d.start == 0 and d.pair == 1
+    donor_pages = px.lane_pages(1, 0)[:32].tolist()
+    pg.release(2)  # the donor's request ends: its 32 full pages stay resident in pair 1's prefix index
+    writes = len(pools[1].writes)
+    hit_t, hit_k = prompt_and_keys(2, 4096 + 100, head=donor_t[:4096])
+    hit_k[:1024] = donor_k[:1024]  # what the shared pages hold, for the comparison below
+    h = c.begin(3, hit_t, c.confirm(hit_t), len(hit_t) + 8, req="hit")  # lane 3 = pair 1 user 1
+    assert h.start == 4096 and h.pair == 1 and h.hit.resume == 4096
+    assert (
+        px.lane_pages(1, 1)[:32].tolist() == donor_pages
+    )  # the hit lane maps the donor's pages by id: its index rows are the donor's
+    assert len(pools[1].writes) == writes and not pools[0].k.any()  # no index byte moved, pair 0 untouched
+    c.abort(h)
+    pg.release(3)
+    h = prefill_through_cache(c, px, pools, 3, hit_t, hit_k)  # the same, now through the whole prefill + commit
+    assert h.start == 4096
+    model, read = snapshot_model(pg, px, [p.k for p in pools])
+    got = snap(model, read, 3, len(hit_t))[f"qsa_index_keys[{LI}]@2"].numpy()  # device 2 = pair 1
+    assert np.array_equal(
+        got, hit_k[: len(hit_t) // 4]
+    )  # rows [0, 1024) = the donor's, rows [1024, 1049) = the hit's own chunk
+    assert set(pools[1].writes[writes:]) == set(
+        px.lane_pages(1, 1)[32:34].tolist()
+    )  # the hit wrote only its own pages (page 32 and the one after)
+    c.check()
+
+
+def test_a_donor_of_pair_0_does_not_serve_a_lane_of_pair_1_and_leaves_its_own_index_rows_alone():
+    pg, px = mk(SharedPairPool)
+    c, pools = cache_over(pg), host_pools(px)
+    donor_t, donor_k = prompt_and_keys(1, 4096 + 100)
+    prefill_through_cache(c, px, pools, 0, donor_t, donor_k)  # lane 0 = pair 0
+    pg.release(0)
+    other_t, other_k = prompt_and_keys(2, 4096 + 100, head=donor_t[:4096])  # the same 4096-token head
+    h = prefill_through_cache(c, px, pools, 2, other_t, other_k)  # lane 2 = pair 1: the cache of pair 1 has nothing
+    assert h.start == 0 and h.ledger["wrong_pair"] == 4096  # a miss, counted as the other pair's data, never a hit
+    model, read = snapshot_model(pg, px, [p.k for p in pools])
+    assert np.array_equal(
+        snap(model, read, 2, len(other_t))[f"qsa_index_keys[{LI}]@2"].numpy(), other_k[: len(other_t) // 4]
+    )  # the pair-1 lane computed ALL its rows itself
+    hit = c.begin(
+        1, other_t, c.confirm(other_t), len(other_t) + 8, req="p0"
+    )  # lane 1 = pair 0: now it is a hit on the donor's pages
+    assert hit.start == 4096 and hit.pair == 0
+    c.abort(hit)
+    model, read = snapshot_model(pg, px, [p.k for p in pools])
+    assert np.array_equal(
+        px.read_keys(pools[0].k, 0, 1, 1024), donor_k[:1024]
+    )  # pair 0's donor rows are still there after pair 1 ran the same head cold
+    c.check()
