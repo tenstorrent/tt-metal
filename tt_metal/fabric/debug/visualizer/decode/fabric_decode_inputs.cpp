@@ -23,7 +23,7 @@ void check_capture_is_from_manifest(const capture::ManifestFile& manifest, const
         "Fabric decode: the capture was taken from a manifest with BLAKE3 {} (\"{}\"), but {} has BLAKE3 {}; decode "
         "needs the manifest the capture read",
         captured_from.blake3,
-        captured_from.path.string(),
+        captured_from.file,
         manifest.path.string(),
         manifest.blake3);
 }
@@ -36,7 +36,7 @@ DecodeInputs load_decode_inputs(const DecodeRequest& request) {
     capture::LoadedCapture capture = capture::load_capture(request.capture_record_path);
     const std::filesystem::path manifest_path = request.manifest_path.value_or(
         visualizer::get_run_directory_of_capture_record(request.capture_record_path) /
-        capture.get_record().manifest.path);
+        capture.get_record().manifest.file);
     TT_FATAL(
         request.manifest_path.has_value() || std::filesystem::exists(manifest_path),
         "Fabric decode: {} was captured from {}, which isn't there; give the manifest with --manifest",
