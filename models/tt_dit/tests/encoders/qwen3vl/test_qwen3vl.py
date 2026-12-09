@@ -81,7 +81,7 @@ def test_qwen3vl_text_encoder(
 )
 @_DEVICE_PARAMS
 def test_qwen3vl_text_encoder_rank4_fused_rope(*, mesh_device: ttnn.MeshDevice, submesh_shape, tp_axis) -> None:
-    """The rank-4 hidden state and the fused interleaved RoPE together, as FLUX 3 Klein runs the encoder."""
+    """The rank-4 hidden state and the fused adjacent-pair RoPE together, as FLUX 3 Klein runs the encoder."""
     _check_text_encoder(
         mesh_device, submesh_shape, tp_axis, "random", False, 128, {"rank4_hidden_states": True, "fused_rope": True}
     )
