@@ -235,3 +235,32 @@ ends 2026-12-23 01:14 EST; its undo is in the ledger entry). Touch only that fol
 - At the wake: the steps of "Update of 04:03 EST applied" above (ROWS.txt, then READY or the FIRST line). A chain
   rc=4 or 5 again: read `f201:/home/smarton/fasth3-f201/jobs/<tag>/flash.log` first error line before anything else;
   a chip that does not read goes to Quad as one line (`ttp note --reply 0c6b9d4c9b94fa3c`), no reset of ours.
+
+## State at 04:45 EST 12-09 (run 6172): READY is out; a check of the tip build runs (chain1597t)
+
+- chain1597f (run 6161) ended rc=0 at 04:30 EST: b1f, p1f, q1f (broker jobs 467, 468, 469) all DONE, each equal to the
+  blx04 twin on noise, latent, frames and audio. Judged rows: /home/smarton/fasth3/data/t1597/PROOF.txt (15.74 s a clip,
+  6 x 2.287 s forwards, load 2.3-5.7, 32 of 32 chips; reconcile and gap lines in it).
+- READY written 04:37 EST: f201:/home/smarton/fasth3-f201/READY, tt-project/t1597/READY (commit e242b2425833),
+  /home/smarton/fasth3/data/t1597/READY.txt. `ttp note "READY: f201 ..."` sent. ready1597.sh now says the box's state
+  (out of LTX service after Quad's tray test) and names the tip tree and build; a file
+  /home/smarton/fasth3/data/t1597/TIP.txt, when present, is the tip's device-check line in READY.
+- On the box: tasks/tip.env (T1597_TREE=tree-2b2e9aef9905, T1597_BUILD=build-a29b7b89691c) and tasks/tipbuild.env (the
+  same, then T1597_BUILD=1 for the leaf writer).
+- Lane line `f201 f201 /home/smarton/fasth3-f201` in harness bin/fasth3-lanes.txt and the coordinator's rule
+  'Device submit script' names f201 as READY: harness commit e91b4167 (15 tests of the two harness test files pass).
+- Obligations: receipt on o634, progress on o639 (04:45 EST).
+- Notes: closing note to sulphur queued as c6a8fd5700a1251a (what ran on f201 and when; replaces 66ba497befc94c59,
+  which was still in the outbox). sulphur never answered 77fbef8301b8df52. Quad answered 933288ef24b29c0b with
+  b82505a08e7b8d57 and later f77e18f509bd220f and 0c6b9d4c9b94fa3c (the box failed the tray test, free to share).
+- Tip check: chain1597.sh takes T1597_BL, T1597_PL, T1597_PL2 (labels), T1597_BENV, T1597_PENV (tasks files) and
+  T1597_ROWS. Launched 04:38 EST as
+  `ttp detach chain1597t --idle-ok "waits on the f201 broker" -- env T1597_GEN=t T1597_BL=tipon-f201b T1597_PL=tipon-f201
+  T1597_PL2=tipon-f201r T1597_BENV=tipbuild.env T1597_PENV=tip.env T1597_ROWS=/home/smarton/fasth3/data/t1597/ROWS-tip.txt
+  tt-project/t1597/chain1597.sh`; log and rc in tt-project/state/runs/6172/chain1597t.{log,rc}. First job b1t is broker
+  job 470 (04:38 EST, compiling that build's kernels).
+- Next step if a wake finds the chain ended: rc 0 and `BYTES_EQUAL` in ROWS-tip.txt: write TIP.txt (one line: the tip
+  build ran the proof clip equal to the twin on jobs b*t, p1t, q1t, with seconds and load), `ready1597.sh put`, tp-commit
+  READY, one `ttp note`, hand off done. BYTES_DIFFER or a failed job: quote the log's first error line and last 20 lines,
+  say in TIP.txt that the tip is not proven on f201 (jobs at the tip stay on the other lanes), put, hand off done with
+  a follow-up. A chip that does not read: one line to Quad (`ttp note --reply 0c6b9d4c9b94fa3c`), nothing else.
