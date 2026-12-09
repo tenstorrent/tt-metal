@@ -2,6 +2,20 @@
 
 Order o634, user msgs 4379 / 4386. Users always come first on this box. Nothing of sulphur's is changed.
 
+## State (05:35 EST 12-09, run 6201): set-up whole, proof chain running, job 526 (p1) on f202's broker
+
+- Set-up ended `SETUP_OK 742 s` at 04:01 EST (rc 0; log `tt-project/state/runs/6139/setup1598.log`): tree, build, venv,
+  import check, 9 Flash + 45 base + 16 transformer files sha256-equal to blx04's lists, ROUTE broker.
+- 05:31 EST: sulphur's hold is over (epoch in HOLD past; no newer hold in the coordinator's context or updates).
+  `ttp occupancy f202 --step test` free; `submit1598.sh check` GO (only ltx-host's worker 525, nothing queued, idle
+  signal clear, load 2.8). /srv/ltx has 2.7 T free.
+- Sulphur told before the first job: `ttp note --reply ca7717b46be2a521` (queued, files as 3c1d29da8f62b141).
+- Chain `chain1598.sh 1 5` detached 05:32 EST: log `tt-project/state/runs/6201/chain1598.log`, rc
+  `tt-project/state/runs/6201/chain1598.rc`. 05:33:04 EST: SUBMITTED job 526, tag p1, t=590, preemptable. Expect p1
+  (and maybe p2) to build cache leaves and end STOPPED, a later tag to render the clip (DONE).
+- Next: step 5 of 'Next step' below once `ttp detach --check tt-project/state/runs/6201/chain1598.rc` passes. A second
+  chain run with the same tags adopts what is on the box (rc 3: run `chain1598.sh 6 9`).
+
 ## State (03:57 EST 12-09, run 6139): set-up chain running, HOLD until 05:30 EST, no device job yet
 
 - Sulphur answered (a)-(e) in its task 9933 record (reply note ca7717b46be2a521; permission note c2cd9d8bcfab41ac):
