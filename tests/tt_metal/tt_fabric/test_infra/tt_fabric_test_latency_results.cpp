@@ -11,6 +11,9 @@
 #include <iomanip>
 #include <numeric>
 #include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "impl/context/metal_context.hpp"
@@ -630,85 +633,95 @@ void LatencyResultsManager::load_golden_csv() {
         return;
     }
 
+    // Columns are looked up by header name, so goldens written by the current
+    // summary writer (which has sender/responder columns before num_devices) and
+    // older 25-column goldens both parse. Optional columns default as below.
     std::string line;
-    bool is_header = true;
-    while (std::getline(golden_file, line)) {
-        if (is_header) {
-            is_header = false;
-            continue;  // Skip header
+    if (!std::getline(golden_file, line)) {
+        log_error(tt::LogTest, "Golden latency CSV file is empty: {}", golden_path.string());
+        return;
+    }
+    std::unordered_map<std::string, size_t> column_index;
+    {
+        std::istringstream header_ss(line);
+        std::string column;
+        for (size_t i = 0; std::getline(header_ss, column, ','); i++) {
+            if (!column.empty() && column.back() == '\r') {
+                column.pop_back();
+            }
+            column_index[column] = i;
         }
+    }
+    const std::vector<std::string> required_columns = {
+        "test_name", "ftype", "ntype", "topology", "num_devices", "num_links", "num_samples", "payload_size",
+        "net_min_ns", "net_max_ns", "net_avg_ns", "net_p99_ns", "responder_min_ns", "responder_max_ns",
+        "responder_avg_ns", "responder_p99_ns", "raw_min_ns", "raw_max_ns", "raw_avg_ns", "raw_p99_ns"};
+    for (const auto& column : required_columns) {
+        if (!column_index.contains(column)) {
+            log_error(
+                tt::LogTest, "Golden latency CSV {} is missing column '{}'", golden_path.string(), column);
+            return;
+        }
+    }
 
+    while (std::getline(golden_file, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty()) {
+            continue;
+        }
         std::istringstream ss(line);
         std::string token;
         std::vector<std::string> tokens;
-
-        // Parse CSV line
         while (std::getline(ss, token, ',')) {
             tokens.push_back(token);
         }
-
-        // Expected format: test_name,ftype,ntype,topology,num_devices,num_links,num_samples,payload_size,
-        //                  net_min_ns,net_max_ns,net_avg_ns,net_p99_ns,
-        //                  responder_min_ns,responder_max_ns,responder_avg_ns,responder_p99_ns,
-        //                  raw_min_ns,raw_max_ns,raw_avg_ns,raw_p99_ns,
-        //                  per_hop_min_ns,per_hop_max_ns,per_hop_avg_ns,per_hop_p99_ns[,tolerance_percent]
-        // Note: per_hop fields and tolerance_percent are optional for backward compatibility
-        if (tokens.size() < 20) {
+        if (tokens.size() != column_index.size()) {
             log_error(
                 tt::LogTest,
-                "Invalid CSV format in golden latency file. Expected at least 20 fields, got {}",
+                "Invalid row in golden latency CSV {}: expected {} fields, got {}",
+                golden_path.string(),
+                column_index.size(),
                 tokens.size());
             continue;
         }
+        auto field = [&](const char* name) -> const std::string& { return tokens[column_index.at(name)]; };
+        auto optional_double = [&](const char* name, double default_value) {
+            auto it = column_index.find(name);
+            return it == column_index.end() ? default_value : std::stod(tokens[it->second]);
+        };
 
         GoldenLatencyEntry entry;
-        entry.test_name = tokens[0];
-        entry.ftype = tokens[1];
-        entry.ntype = tokens[2];
-        entry.topology = tokens[3];
-        entry.num_devices = std::stoul(tokens[4]);
-        entry.num_links = std::stoul(tokens[5]);
-        entry.num_samples = std::stoul(tokens[6]);
-        entry.payload_size = std::stoul(tokens[7]);
+        entry.test_name = field("test_name");
+        entry.ftype = field("ftype");
+        entry.ntype = field("ntype");
+        entry.topology = field("topology");
+        entry.num_devices = std::stoul(field("num_devices"));
+        entry.num_links = std::stoul(field("num_links"));
+        entry.num_samples = std::stoul(field("num_samples"));
+        entry.payload_size = std::stoul(field("payload_size"));
 
-        entry.net_min_ns = std::stod(tokens[8]);
-        entry.net_max_ns = std::stod(tokens[9]);
-        entry.net_avg_ns = std::stod(tokens[10]);
-        entry.net_p99_ns = std::stod(tokens[11]);
+        entry.net_min_ns = std::stod(field("net_min_ns"));
+        entry.net_max_ns = std::stod(field("net_max_ns"));
+        entry.net_avg_ns = std::stod(field("net_avg_ns"));
+        entry.net_p99_ns = std::stod(field("net_p99_ns"));
 
-        entry.responder_min_ns = std::stod(tokens[12]);
-        entry.responder_max_ns = std::stod(tokens[13]);
-        entry.responder_avg_ns = std::stod(tokens[14]);
-        entry.responder_p99_ns = std::stod(tokens[15]);
+        entry.responder_min_ns = std::stod(field("responder_min_ns"));
+        entry.responder_max_ns = std::stod(field("responder_max_ns"));
+        entry.responder_avg_ns = std::stod(field("responder_avg_ns"));
+        entry.responder_p99_ns = std::stod(field("responder_p99_ns"));
 
-        entry.raw_min_ns = std::stod(tokens[16]);
-        entry.raw_max_ns = std::stod(tokens[17]);
-        entry.raw_avg_ns = std::stod(tokens[18]);
-        entry.raw_p99_ns = std::stod(tokens[19]);
+        entry.raw_min_ns = std::stod(field("raw_min_ns"));
+        entry.raw_max_ns = std::stod(field("raw_max_ns"));
+        entry.raw_avg_ns = std::stod(field("raw_avg_ns"));
+        entry.raw_p99_ns = std::stod(field("raw_p99_ns"));
 
-        // Per-hop fields are optional for backward compatibility
-        if (tokens.size() >= 24) {
-            entry.per_hop_min_ns = std::stod(tokens[20]);
-            entry.per_hop_max_ns = std::stod(tokens[21]);
-            entry.per_hop_avg_ns = std::stod(tokens[22]);
-            entry.per_hop_p99_ns = std::stod(tokens[23]);
-        } else {
-            // If per-hop fields are missing, set to 0
-            entry.per_hop_min_ns = 0.0;
-            entry.per_hop_max_ns = 0.0;
-            entry.per_hop_avg_ns = 0.0;
-            entry.per_hop_p99_ns = 0.0;
-        }
-
-        // Tolerance is optional for backward compatibility
-        if (tokens.size() >= 25) {
-            entry.tolerance_percent = std::stod(tokens[24]);
-        } else if (tokens.size() >= 21 && tokens.size() < 24) {
-            // Old format: tolerance is at position 20
-            entry.tolerance_percent = std::stod(tokens[20]);
-        } else {
-            entry.tolerance_percent = 10.0;  // Default tolerance if not specified
-        }
+        entry.per_hop_min_ns = optional_double("per_hop_min_ns", 0.0);
+        entry.per_hop_max_ns = optional_double("per_hop_max_ns", 0.0);
+        entry.per_hop_avg_ns = optional_double("per_hop_avg_ns", 0.0);
+        entry.per_hop_p99_ns = optional_double("per_hop_p99_ns", 0.0);
+        entry.tolerance_percent = optional_double("tolerance_percent", 10.0);
         golden_latency_entries_.push_back(entry);
     }
 
