@@ -45,6 +45,9 @@ void bind_repeat_interleave(nb::module_& mod) {
                * - BFLOAT8_B, BFLOAT4_B
                  - TILE
 
+            On Quasar, the input can also be an MX tensor (one of ``ttnn.MX_DTYPES``) in TILE layout. Like the
+            block-float dtypes it is repeated in ``BFLOAT16`` and packed back to MX, which re-quantizes the result.
+
             ``BFLOAT16`` input values must not be NaN when the last dimension is repeated, or the second-to-last
             dimension of a TILE input.
 

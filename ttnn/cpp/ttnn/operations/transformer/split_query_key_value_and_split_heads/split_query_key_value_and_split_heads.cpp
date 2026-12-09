@@ -5,6 +5,7 @@
 #include "split_query_key_value_and_split_heads.hpp"
 
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 
 #include "ttnn/operations/experimental/transformer/nlp_create_qkv_heads/nlp_create_qkv_heads.hpp"
 #include "ttnn/operations/experimental/transformer/nlp_create_qkv_heads_falcon7b/nlp_create_qkv_heads_falcon7b.hpp"
@@ -75,6 +76,38 @@ std::tuple<Tensor, Tensor, Tensor> split_query_key_value_and_split_heads(
     TT_FATAL(input_shape.rank() == 3, "Invalid input tensor: expected 3 dimensions, but found {}.", input_shape.rank());
     TT_FATAL(num_heads > 0, "num_heads must be greater than 0");
     TT_FATAL(!num_kv_heads.has_value() || num_kv_heads.value() > 0, "num_kv_heads must be greater than 0");
+
+    // MX (Quasar) tiles carry one shared scale per 32-element block and can only be moved whole. The head split itself
+    // moves whole tiles, but the default K transpose reorders elements inside a tile and the reshapes below are not
+    // wired for MX, so an MX input is split in bfloat16 and each output is packed back to its input's MX dtype. The
+    // detour is interleaved, so a sharded input or output would silently change placement: reject it.
+    const bool mx_input = tt::tt_metal::is_mx(input_tensor.dtype());
+    const bool mx_input_kv = input_tensor_kv.has_value() && tt::tt_metal::is_mx(input_tensor_kv->dtype());
+    if (mx_input || mx_input_kv) {
+        TT_FATAL(
+            !input_tensor.is_sharded() && !(input_tensor_kv.has_value() && input_tensor_kv->is_sharded()) &&
+                !(memory_config.has_value() && memory_config->is_sharded()),
+            "split_query_key_value_and_split_heads of an MX tensor ({}) supports interleaved inputs and outputs only; "
+            "convert with ttnn.to_memory_config first.",
+            mx_input ? input_tensor.dtype() : input_tensor_kv->dtype());
+        const DataType q_dtype = input_tensor.dtype();
+        const DataType kv_dtype = input_tensor_kv.has_value() ? input_tensor_kv->dtype() : q_dtype;
+        const Tensor q_bf16 = mx_input ? ttnn::typecast(input_tensor, DataType::BFLOAT16) : input_tensor;
+        std::optional<Tensor> kv_bf16 = input_tensor_kv;
+        if (mx_input_kv) {
+            kv_bf16 = ttnn::typecast(*input_tensor_kv, DataType::BFLOAT16);
+        }
+        auto [query, key, value] = split_query_key_value_and_split_heads(
+            q_bf16, kv_bf16, num_heads, num_kv_heads, transpose_key, memory_config, use_falcon7b_backend);
+        if (mx_input) {
+            query = ttnn::typecast(query, q_dtype);
+        }
+        if (tt::tt_metal::is_mx(kv_dtype)) {
+            key = ttnn::typecast(key, kv_dtype);
+            value = ttnn::typecast(value, kv_dtype);
+        }
+        return {query, key, value};
+    }
     // Every head takes at least one column; bounding the head counts by the width they split also keeps the
     // uint32_t head-count sums below from wrapping to 0.
     const uint64_t kv_heads = num_kv_heads.value_or(num_heads);

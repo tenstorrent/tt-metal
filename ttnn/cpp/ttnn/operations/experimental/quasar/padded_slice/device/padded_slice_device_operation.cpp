@@ -92,7 +92,11 @@ TensorSpec PaddedSliceDeviceOperation::compute_output_specs(
     }
 
     ttnn::Shape output_tensor_shape(std::move(out_shape));
-    auto output_dtype = input_tensor.dtype() == DataType::BFLOAT8_B ? DataType::BFLOAT16 : input_tensor.dtype();
+    // The output is ROW_MAJOR. A tiled MX input is expanded to Float16_b by the unpacker of the untilize kernel and
+    // MX exists in TILE layout only, so it comes out as BFLOAT16, like BFLOAT8_B.
+    auto output_dtype = (input_tensor.dtype() == DataType::BFLOAT8_B || is_mx(input_tensor.dtype()))
+                            ? DataType::BFLOAT16
+                            : input_tensor.dtype();
     auto tensor_layout = TensorLayout(output_dtype, PageConfig(Layout::ROW_MAJOR), args.output_mem_config);
     return TensorSpec(output_tensor_shape, tensor_layout);
 }

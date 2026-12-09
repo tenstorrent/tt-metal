@@ -451,23 +451,33 @@ ttnn::Tensor transpose_impl(
     uint32_t normalized_dim2 = input_shape.get_normalized_index(dim2);
 
     // MX tiles (shared scale per 32-element block, face order) can only be moved whole. Only the N<->C swap
-    // (prim CN factory: reorders whole tiles, no compute) is MX-correct. H<->W swaps elements inside a tile
-    // through the unpacker transpose + datacopy, and every H/C/N<->H/W permutation moves sub-tile rows; the
-    // unpack-transpose of an MX tile into SrcA is not validated, so those are rejected rather than risked.
-    if (tt::tt_metal::is_mx(input_tensor.dtype()) && normalized_dim1 != normalized_dim2) {
+    // (prim CN factory: reorders whole tiles, no compute) is MX-correct natively. H<->W swaps elements inside a
+    // tile through the unpacker transpose + datacopy, and every H/C/N<->H/W permutation moves sub-tile rows, so
+    // those run in bfloat16 and the result is packed back to MX (same as ttnn.transpose). The bfloat16 copy is 2x
+    // the MX size, so it and the transposed result are staged in DRAM; only the final pack lands in the requested
+    // config. The detour is interleaved, so a sharded input or output would silently change placement: reject it.
+    // No-op transposes (same dim, or both dims of extent 1) never take the detour.
+    if (tt::tt_metal::is_mx(input_tensor.dtype()) && normalized_dim1 != normalized_dim2 &&
+        !(input_tensor.padded_shape()[normalized_dim1] == 1 && input_tensor.padded_shape()[normalized_dim2] == 1)) {
         const uint32_t rank_diff = input_shape.rank() < 4 ? 4 - input_shape.rank() : 0;
         const uint32_t d1 = normalized_dim1 + rank_diff;
         const uint32_t d2 = normalized_dim2 + rank_diff;
         const bool is_cn = input_shape.rank() <= 4 && ((d1 == 0 && d2 == 1) || (d1 == 1 && d2 == 0));
-        TT_FATAL(
-            is_cn,
-            "Quasar transpose on MX tensors ({}) supports only the N<->C swap (dims 0 and 1 of a rank-4 tensor), "
-            "which moves whole tiles. Transposes that touch H or W reorder elements inside tiles, which MX tiles "
-            "(32-element blocks with a shared scale) cannot take. Got dims {} and {} of a rank-{} tensor.",
-            input_tensor.dtype(),
-            dim1,
-            dim2,
-            input_shape.rank());
+        if (!is_cn) {
+            TT_FATAL(
+                !input_tensor.is_sharded() && !(memory_config_arg.has_value() && memory_config_arg->is_sharded()),
+                "Quasar transpose of an MX tensor ({}) over dims {} and {} supports interleaved input and output "
+                "only: it runs in bfloat16 and packs the result back to MX. Only the N<->C swap of a rank-4 "
+                "tensor moves whole MX tiles natively.",
+                input_tensor.dtype(),
+                dim1,
+                dim2);
+            const DataType mx_dtype = input_tensor.dtype();
+            const MemoryConfig output_memory_config = memory_config_arg.value_or(input_tensor.memory_config());
+            const Tensor as_bf16 = ttnn::typecast(input_tensor, DataType::BFLOAT16, ttnn::DRAM_MEMORY_CONFIG);
+            const Tensor transposed = transpose_impl(as_bf16, dim1, dim2, ttnn::DRAM_MEMORY_CONFIG, pad_value);
+            return ttnn::typecast(transposed, mx_dtype, output_memory_config);
+        }
     }
 
     Tensor input_unsqueezed = input_tensor;

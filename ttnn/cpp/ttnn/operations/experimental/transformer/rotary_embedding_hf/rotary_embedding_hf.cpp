@@ -5,6 +5,7 @@
 #include "rotary_embedding_hf.hpp"
 
 #include "device/rotary_embedding_hf_device_operation.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 
 namespace ttnn::prim {
 
@@ -37,6 +38,34 @@ Tensor rotary_embedding_hf(
     TT_FATAL(
         sin_cache.storage_type() == StorageType::DEVICE,
         "rotary_embedding_hf requires sin_cache on device; host tensors are not supported.");
+
+    // MX (Quasar) tiles are not run through the rotary kernels: their hand-rolled unpacker / packer reconfiguration
+    // assumes the intermediates share the input's format (which would repack every stage to MX), and the single-tile
+    // path fuses a matmul with eltwise ops, which is not MXFP4-safe. An MX operand is rotated in bfloat16 instead and
+    // the result is packed back to the input's MX dtype. The detour is interleaved, so a sharded MX operand or a
+    // sharded output would silently change placement: reject it.
+    if (tt::tt_metal::is_mx(input_tensor.dtype()) || tt::tt_metal::is_mx(cos_cache.dtype()) ||
+        tt::tt_metal::is_mx(sin_cache.dtype())) {
+        TT_FATAL(
+            !input_tensor.is_sharded() && !cos_cache.is_sharded() && !sin_cache.is_sharded() &&
+                !(memory_config.has_value() && memory_config->is_sharded()),
+            "rotary_embedding_hf with an MX operand (input {}, cos {}, sin {}) supports interleaved inputs and "
+            "output only; convert with ttnn.to_memory_config first.",
+            input_tensor.dtype(),
+            cos_cache.dtype(),
+            sin_cache.dtype());
+        const auto as_bf16 = [](const Tensor& tensor) {
+            return tt::tt_metal::is_mx(tensor.dtype()) ? ttnn::typecast(tensor, DataType::BFLOAT16) : tensor;
+        };
+        Tensor rotated = rotary_embedding_hf(
+            as_bf16(input_tensor),
+            as_bf16(cos_cache),
+            as_bf16(sin_cache),
+            is_decode_mode,
+            memory_config,
+            compute_kernel_config);
+        return tt::tt_metal::is_mx(input_tensor.dtype()) ? ttnn::typecast(rotated, input_tensor.dtype()) : rotated;
+    }
 
     auto output_mem_config = memory_config.value_or(input_tensor.memory_config());
 

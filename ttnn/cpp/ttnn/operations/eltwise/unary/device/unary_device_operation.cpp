@@ -13,6 +13,8 @@
 
 #include <bit>
 #include <cstdint>
+#include <optional>
+#include <string_view>
 #include <variant>
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
@@ -99,7 +101,92 @@ bool unary_op_supports_integer_dtype(UnaryOpType op_type, DataType dtype) {
     }
 }
 
+// Why an op cannot take an MX operand, or nullopt when it can. The unpacker expands an MX tile to Float16_b and the
+// packer encodes MX from a 16-bit Dest, so every op that runs the bfloat16 SFPU text between the two works as it does
+// for bfloat16. The ops below do not: they are integer-only, name a tensor format in their kernel text, or keep an
+// intermediate buffer in the operand's own format.
+std::optional<std::string_view> mx_unsupported_reason(UnaryOpType op_type) {
+    switch (op_type) {
+        case UnaryOpType::ABS_INT32:
+        case UnaryOpType::BITWISE_AND:
+        case UnaryOpType::BITWISE_OR:
+        case UnaryOpType::BITWISE_XOR:
+        case UnaryOpType::BITWISE_NOT:
+        case UnaryOpType::LEFT_SHIFT:
+        case UnaryOpType::RIGHT_SHIFT:
+        case UnaryOpType::ZERO_POINT: return "it is an integer op";
+        case UnaryOpType::TYPECAST: return "the unary chain cast is not wired for MX; use ttnn.typecast";
+        case UnaryOpType::BITCAST: return "an MX tile has no per-element bit pattern to reinterpret";
+        case UnaryOpType::LOGICAL_NOT_UNARY: return "its kernel is selected by tensor format and has no MX variant";
+        case UnaryOpType::LOGIT:
+            return "its kernel keeps an intermediate buffer in the operand format; ttnn.logit runs MX through bfloat16";
+        case UnaryOpType::LGAMMA: return "it requires BFLOAT16 or FLOAT32";
+        case UnaryOpType::QUICK_GELU:
+        case UnaryOpType::SOFTCAP: return "it is implemented for Blackhole only";
+        default: return std::nullopt;
+    }
+}
+
+// MX (Quasar only) operands: TILE layout, the same MX dtype or BFLOAT16 on the other side, and only the ops
+// mx_unsupported_reason admits.
+void validate_mx_operands(
+    const std::vector<EltwiseUnaryWithParam>& op_chain, const Tensor& input_tensor, DataType output_dtype) {
+    const DataType input_dtype = input_tensor.dtype();
+    if (!is_mx(input_dtype) && !is_mx(output_dtype)) {
+        return;
+    }
+    TT_FATAL(
+        input_tensor.layout() == Layout::TILE,
+        "Unary: an MX operand (input {}, output {}) requires TILE layout, got {}",
+        input_dtype,
+        output_dtype,
+        input_tensor.layout());
+    TT_FATAL(
+        input_dtype == output_dtype || input_dtype == DataType::BFLOAT16 || output_dtype == DataType::BFLOAT16,
+        "Unary: an MX operand pairs only with the same MX dtype or BFLOAT16 (input {}, output {}); the other "
+        "conversions are not validated, use ttnn.typecast",
+        input_dtype,
+        output_dtype);
+    for (const auto& op : op_chain) {
+        const auto reason = mx_unsupported_reason(op.type());
+        TT_FATAL(
+            !reason.has_value(),
+            "Unary: {} does not support an MX operand (input {}, output {}): {}",
+            op.type(),
+            input_dtype,
+            output_dtype,
+            reason.value_or(""));
+    }
+    validate_mx_tile_padding(op_chain, input_tensor.logical_shape(), output_dtype);
+}
+
 }  // namespace
+
+void validate_mx_tile_padding(
+    const std::vector<EltwiseUnaryWithParam>& op_chain, const ttnn::Shape& logical_shape, DataType output_dtype) {
+    if (!is_mx(output_dtype)) {
+        return;
+    }
+    // An MX pack derives one scale per 32-element block, implicit tile padding included. An op that is inf or nan at
+    // the zero padding would set the scale of every block that also holds real elements and collapse them, and no
+    // path zeroes the padding before an MX pack. Tile-aligned shapes have no padding.
+    const auto rank = logical_shape.rank();
+    const bool padded = (rank >= 1 && logical_shape[-1] % tt::constants::TILE_WIDTH != 0) ||
+                        (rank >= 2 && logical_shape[-2] % tt::constants::TILE_HEIGHT != 0);
+    if (!padded) {
+        return;
+    }
+    for (const auto& op : op_chain) {
+        TT_FATAL(
+            !utils::is_non_finite_at_zero(op),
+            "Unary: {} with an {} output requires a shape whose last two dims are multiples of the 32x32 tile, got "
+            "{}: the op is not finite at the zero tile padding, which would corrupt the shared MX block scale. "
+            "Compute in BFLOAT16 instead",
+            op.type(),
+            output_dtype,
+            logical_shape);
+    }
+}
 
 void validate_integer_input_dtype(const std::vector<EltwiseUnaryWithParam>& op_chain, DataType input_dtype) {
     if (!is_integer_dtype(input_dtype)) {
@@ -188,6 +275,8 @@ void UnaryDeviceOperation::validate_on_program_cache_miss(
     }
 
     validate_integer_input_dtype(args.op_chain, input_tensor.dtype());
+    validate_mx_operands(
+        args.op_chain, input_tensor, output_tensor.has_value() ? output_tensor->dtype() : args.output_dtype);
 
     // The compute kernel and its scalar runtime args come from op_chain[0] alone, and dedicated kernels
     // hard-code their op and never expand SFPU_OP_CHAIN_0, while those same ops emit an empty init/func
@@ -357,7 +446,10 @@ tt::tt_metal::TensorSpec UnaryDeviceOperation::compute_output_specs(
                         case DataType::INT8: return sizeof(int8_t);
                         case DataType::BFLOAT8_B:
                         case DataType::BFLOAT4_B: return sizeof(std::byte);
-                        default: TT_THROW("Unary: unsupported output dtype");
+                        default:
+                            TT_THROW(
+                                "Unary: output dtype {} is not supported for a sharded output without a shard spec",
+                                args.output_dtype);
                     }
                 }();
                 shard_spec_opt = generate_output_shard_spec(
