@@ -46,10 +46,9 @@ namespace scatter_route {
 using dataflow_kernel_lib::async_read_barrier_with_trid;
 using dataflow_kernel_lib::set_read_trid;
 
-constexpr uint32_t MAX_TRID = 15;  // NoC read transaction ids 1 .. 15 (0 = untagged)
-// Landing group g of TRISC router q's index reads (G groups per slice): the top of the id range (the read pipeline
-// uses 1 .. read_groups_ahead, which the host caps below these)
-inline uint32_t trisc_trid(uint32_t q, uint32_t g, uint32_t G) { return MAX_TRID - ((q - DM_ROUTERS) * G + g); }
+// TRISC router q's index reads (one landing group per slice): the top of the id range (MAX_TRID down; the read
+// pipeline uses 1 .. read_groups_ahead, which the host caps below these)
+inline uint32_t trisc_trid(uint32_t q) { return MAX_TRID - (q - DM_ROUTERS); }
 
 // Push / pop one signal page (no payload: the push is the message).
 inline void signal(uint32_t cb) {
@@ -81,12 +80,8 @@ inline void run_sender_half() {
     R.init();
     const uint32_t Ht_s = get_common_arg_val<uint32_t>(common_arg::Ht_s);
     const uint32_t Wt_s = get_common_arg_val<uint32_t>(common_arg::Wt_s);
-    const uint32_t tight_rows = get_common_arg_val<uint32_t>(common_arg::tight_rows);
-    const uint32_t index_tight_rows = get_common_arg_val<uint32_t>(common_arg::index_tight_rows);
     const uint32_t group_tiles = get_common_arg_val<uint32_t>(common_arg::read_group_tiles);
     const uint32_t ahead = get_common_arg_val<uint32_t>(common_arg::read_groups_ahead);
-    const uint32_t land_groups = get_common_arg_val<uint32_t>(common_arg::trisc_land_groups);
-    const uint32_t flip = get_arg_val<uint32_t>(core_arg::issuer_flip);
     const uint32_t block_tiles = R.block_tiles;
 
     const auto index =
@@ -103,7 +98,7 @@ inline void run_sender_half() {
             if (with_index) {
                 const uint32_t idx_slot = R.idx_l1(q) + t * R.idx_slot_bytes;
                 for_each_rows_range_transfer<index_face_bytes, index_face_row_bytes>(
-                    r0, r1, v, index_tight_rows, [&](uint32_t offset, uint32_t bytes) {
+                    r0, r1, v, [&](uint32_t offset, uint32_t bytes) {
                         noc_async_read<NOC_MAX_BURST_SIZE>(
                             index.get_noc_addr(w.page, offset), idx_slot + offset, bytes);
                     });
@@ -113,7 +108,7 @@ inline void run_sender_half() {
                     const uint32_t src_page = (w.lead.lb_s * Ht_s + w.ht) * Wt_s + w.wt;
                     const uint32_t src_slot = R.src_l1(q) + t * R.src_slot_bytes;
                     for_each_rows_range_transfer<face_bytes, face_row_bytes>(
-                        r0, r1, v, tight_rows, [&](uint32_t offset, uint32_t bytes) {
+                        r0, r1, v, [&](uint32_t offset, uint32_t bytes) {
                             noc_async_read<NOC_MAX_BURST_SIZE>(
                                 src.get_noc_addr(src_page, offset), src_slot + offset, bytes);
                         });
@@ -121,20 +116,16 @@ inline void run_sender_half() {
             }
         };
 
-    // The TRISC slices this router reads (q >= 2 with issuer_of(q, flip) == half): one block each (the host guarantees
-    // it). Index rows go in landing groups, each on its own transaction id; src rows untagged.
+    // The TRISC slices this router reads (q >= 2 with issuer_of(q) == half): one block each (the host guarantees it).
+    // Index rows go in one landing group on the slice's own transaction id; src rows untagged.
     auto read_slice = [&](uint32_t q, bool with_index, bool with_src) {
         const Slice s = R.slice_of_router(q);
         TileWalk w = R.walk;
         w.seek(R.s_begin + s.first);
-        uint32_t g = 0;
+        if (with_index) {
+            set_read_trid(Noc(), trisc_trid(q));
+        }
         for (uint32_t k = 0; k < s.tiles; ++k) {
-            if (with_index) {
-                while (k >= land_group_begin(g + 1, s.tiles, land_groups)) {
-                    ++g;
-                }
-                set_read_trid(Noc(), trisc_trid(q, g, land_groups));
-            }
             read_tile(w, q, k, s.row_lo(k), s.row_hi(k), with_index, with_src);
             w.step();
         }
@@ -142,7 +133,7 @@ inline void run_sender_half() {
     };
     auto issue_trisc_index = [&]() {
         for (uint32_t q = DM_ROUTERS; q < P; ++q) {
-            if (issuer_of(q, flip) == half) {
+            if (issuer_of(q) == half) {
                 read_slice(q, true, false);
             }
         }
@@ -153,43 +144,38 @@ inline void run_sender_half() {
         if constexpr (P > DM_ROUTERS) {
             SCATTER_ZONE("s_trisc_issue");
             for (uint32_t q = DM_ROUTERS; q < P; ++q) {
-                if (issuer_of(q, flip) == half) {
+                if (issuer_of(q) == half) {
                     read_slice(q, false, true);
                 }
             }
         }
     };
-    // A TRISC counts a landing group of its slice once its index rows have landed: posted (in group order) as soon as
-    // this router sees the group's transaction id retire, checked between this router's own tiles (no wait), then
-    // waited for after its own count pass.
-    uint32_t landed[MAX_ROUTERS] = {0, 0, 0, 0, 0};  // landing groups posted per TRISC router this router reads
-    uint32_t landing = 0;                            // landing groups this router still owes
+    // A TRISC counts its slice once its index rows have landed: posted as soon as this router sees the slice's
+    // transaction id retire, checked between this router's own tiles (no wait), then waited for after its own count
+    // pass.
+    uint32_t landed[MAX_ROUTERS] = {0, 0, 0, 0, 0};  // 1: TRISC router q's landing (this router reads it) is posted
+    uint32_t landing = 0;                            // TRISC slices whose landing this router still owes
     for (uint32_t q = DM_ROUTERS; q < P; ++q) {
-        if (issuer_of(q, flip) == half) {
-            landing += land_groups;
+        if (issuer_of(q) == half) {
+            ++landing;
         }
     }
     auto post_landed = [&](bool wait) {
         if constexpr (P > DM_ROUTERS) {
             for (uint32_t q = DM_ROUTERS; q < P; ++q) {
-                if (issuer_of(q, flip) != half) {
+                if (issuer_of(q) != half || landed[q] != 0) {
                     continue;
                 }
-                const uint32_t before = landed[q];
-                while (landed[q] < land_groups) {
-                    const uint32_t trid = trisc_trid(q, landed[q], land_groups);
-                    if (wait) {
-                        async_read_barrier_with_trid(Noc(), trid);
-                    } else if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid)) {
-                        break;
-                    }
-                    ++landed[q];
-                    --landing;
+                const uint32_t trid = trisc_trid(q);
+                if (wait) {
+                    async_read_barrier_with_trid(Noc(), trid);
+                } else if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid)) {
+                    continue;
                 }
-                if (landed[q] != before) {
-                    invalidate_l1_cache();
-                    sem_post(SEM_LANDED + q - DM_ROUTERS, landed[q]);
-                }
+                landed[q] = 1;
+                --landing;
+                invalidate_l1_cache();
+                sem_post(SEM_LANDED + q - DM_ROUTERS, 1);
             }
         }
     };

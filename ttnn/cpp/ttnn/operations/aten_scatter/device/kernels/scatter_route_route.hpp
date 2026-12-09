@@ -19,8 +19,8 @@
 // Synchronization: program semaphores (reset by the runtime on every launch, so a stale value is never a signal):
 //   SEM_PHASE + p       router p's phase: 1 = its counts are final (a data-movement router: every read it issued, for
 //                       itself and for the TRISC slices it reads, has landed), 2 = its records are placed.
-//   SEM_LANDED + i      the groups of TRISC i's slice whose index rows have landed (in order; common arg
-//                       trisc_land_groups groups): set by the data-movement router that reads it.
+//   SEM_LANDED + i      1 once TRISC i's slice's index rows have landed: set by the data-movement router that reads
+//                       it.
 // The writer (BRISC) waits for every router's phase 2 before the global barrier.
 
 #pragma once
@@ -37,58 +37,14 @@
 
 namespace scatter_route {
 
-// The compile-time layout every kernel of the variant shares (aten_scatter_program_descriptor.py::_scatter_descriptor).
-namespace ct {
-constexpr uint32_t dim_kind = 0;
-constexpr uint32_t src_is_value = 1;
-constexpr uint32_t tile_bytes = 2;
-constexpr uint32_t face_bytes = 3;
-constexpr uint32_t face_row_bytes = 4;
-constexpr uint32_t index_tile_bytes = 5;
-constexpr uint32_t index_face_bytes = 6;
-constexpr uint32_t index_face_row_bytes = 7;
-constexpr uint32_t half = 8;   // the data-movement router: 0 the reader kernel (NCRISC), 1 the writer kernel (BRISC)
-constexpr uint32_t dense = 9;  // owner regime: 1 dense (x pre-read), 0 touched-only
-constexpr uint32_t cb_index_block = 10;
-constexpr uint32_t cb_src_block = 11;
-constexpr uint32_t compact = 12;  // record format: 1 compact (one word), 0 wide (two words) — RecordFormat
-constexpr uint32_t cb_buckets = 13;
-constexpr uint32_t cb_table = 14;
-constexpr uint32_t cb_counts = 15;          // [cnt_0 | .. | cnt_{P-1} | cur_0 | .. | cur_{P-1}], num_owners words each
-constexpr uint32_t cb_sync_to_writer = 16;  // reader -> writer: the owner meetings
-constexpr uint32_t cb_sync_to_reader = 17;  // writer -> reader: go; then the owner meetings
-constexpr uint32_t cb_owner_image = 18;
-constexpr uint32_t cb_owner_hdr = 19;
-constexpr uint32_t cb_owner_recv = 20;
-constexpr uint32_t cb_owner_bitmap = 21;
-constexpr uint32_t reduce_op = 22;  // reduce_math::Op (R4): NONE plain writes; else the owner combines (touched-only)
-constexpr uint32_t include_self = 23;     // reduce: x's own value is a term
-constexpr uint32_t elem = 24;             // reduce_math::Elem of x
-constexpr uint32_t cb_owner_reduce = 25;  // reduce: the owner's accumulator words, then its term counts (per element)
-constexpr uint32_t owner_unit_log2 = 26;  // owners own units of 2^this element ids (10: whole tiles; >= 4)
-constexpr uint32_t partial_cols = 27;     // partial_tiles (R5): the index's last tile column ends mid-tile
-constexpr uint32_t routers = 28;          // P (R8): 2 (the data-movement RISCs) + the TRISCs that route (0..3)
-constexpr uint32_t appliers = 29;         // R8: TRISCs that apply part of the dense owners' flushes (<= P - 2)
-constexpr uint32_t apply_dm_parts = 30;   // R8: an owner RISC's weight in its flush's split (each helper: 1)
-constexpr uint32_t fixed = 31;            // 1: fixed regions in cb_buckets, no table (scatter_route_args.hpp)
-constexpr uint32_t accessors = 32;        // TensorAccessorArgs of the index, src (x's for a number src), x
-}  // namespace ct
-
-constexpr uint32_t DM_ROUTERS = 2;  // routers 0 (NCRISC) and 1 (BRISC) also issue every read of the core's slices
-constexpr uint32_t MAX_ROUTERS = 5;
-constexpr uint32_t SEM_PHASE = 0;                         // + p: router p's phase (1 counted, 2 placed)
-constexpr uint32_t SEM_LANDED = SEM_PHASE + MAX_ROUTERS;  // + i: TRISC i's slice landed
-constexpr uint32_t ROUTER_SEMS =
-    SEM_LANDED + MAX_ROUTERS - DM_ROUTERS;  // program semaphores 0 .. 7 (host: SC_ROUTER_SEMS)
+// The compile-time layout (ct), the router count and the program semaphores (DM_ROUTERS, MAX_ROUTERS, SEM_PHASE,
+// SEM_LANDED, ROUTER_SEMS) are in scatter_route_layout.hpp.
 constexpr uint32_t PHASE_COUNTED = 1;
 constexpr uint32_t PHASE_PLACED = 2;
 
-// The data-movement router that reads TRISC router q's slice (q >= 2): alternating, NCRISC first (flip = 1: BRISC
-// first; a per-core choice: each data-movement router reads on its own NoC).
-constexpr uint32_t issuer_of(uint32_t q, uint32_t flip) { return (q + flip) % DM_ROUTERS; }
-// Landing group g of a TRISC slice of `tiles` tiles in G groups: slice tiles [land_group_begin(g), land_group_begin(g +
-// 1)).
-inline uint32_t land_group_begin(uint32_t g, uint32_t tiles, uint32_t G) { return g * tiles / G; }
+// The data-movement router that reads TRISC router q's slice (q >= 2): alternating, NCRISC first (each data-movement
+// router reads on its own NoC).
+constexpr uint32_t issuer_of(uint32_t q) { return q % DM_ROUTERS; }
 
 // --- L1 addresses and program semaphores, on either kind of RISC -------------------------------------------------
 #if defined(COMPILE_FOR_TRISC)
@@ -646,21 +602,12 @@ inline void run_trisc_router() {
     R.init();
     R.zero_counts();
     {
-        // group by group as each lands (the issuer posts the landed groups in order)
-        const uint32_t G = get_common_arg_val<uint32_t>(common_arg::trisc_land_groups);
-        R.walk.seek(R.s_begin + R.slice.first);
-        for (uint32_t g = 0; g < G; ++g) {
-            {
-                SCATTER_ZONE("s_landwait");
-                sem_wait_ge(SEM_LANDED + p - DM_ROUTERS, g + 1);
-            }
-            SCATTER_ZONE("s_count");
-            const uint32_t k1 = land_group_begin(g + 1, R.slice.tiles, G);
-            for (uint32_t k = land_group_begin(g, R.slice.tiles, G); k < k1; ++k) {
-                R.count_one(k, k);
-                R.walk.step();
-            }
-        }
+        SCATTER_ZONE("s_landwait");
+        sem_wait_ge(SEM_LANDED + p - DM_ROUTERS, 1);  // the issuer read the slice's index rows in one group
+    }
+    {
+        SCATTER_ZONE("s_count");
+        R.template walk_slice<false>();
     }
     R.exchange_counts();
     {

@@ -237,7 +237,6 @@ inline void run_owner() {
     const uint32_t S = get_common_arg_val<uint32_t>(common_arg::num_senders);
     const uint32_t recv_records = get_common_arg_val<uint32_t>(common_arg::recv_records);  // per owner RISC (granules)
     const uint32_t rect_w = get_common_arg_val<uint32_t>(common_arg::rect_w);
-    const uint32_t tight_rows = get_common_arg_val<uint32_t>(common_arg::tight_rows);
 
     const auto x = TensorAccessor(x_args, x_addr, tile_bytes);
 
@@ -303,15 +302,14 @@ inline void run_owner() {
     };
     SpanWalk span_walk{Wt_x, Ht_x, H_x, 0, 0};
 
-    // the valid-row spans of x tiles [t0, t1) into their image slots (image tile 0 = x tile `base`)
+    // the valid-row spans of x tiles [t0, t1) into their image slots (image tile 0 = x tile `base`): one span from
+    // offset 0 per tile (small DRAM reads are request-bound; the padding rows it carries are never written back)
     auto load_image = [&](uint32_t base, uint32_t t0, uint32_t t1) {
         span_walk.seek(t0);
         for (uint32_t g = t0; g < t1; ++g) {
             const uint32_t slot = image_l1 + (g - base) * tile_bytes;
-            for_each_rows_transfer<face_bytes, face_row_bytes>(
-                span_walk.rows(), tight_rows, [&](uint32_t offset, uint32_t bytes) {
-                    noc_async_read<NOC_MAX_BURST_SIZE>(x.get_noc_addr(g, offset), slot + offset, bytes);
-                });
+            noc_async_read<NOC_MAX_BURST_SIZE>(
+                x.get_noc_addr(g, 0u), slot, span_bytes<face_bytes, face_row_bytes>(span_walk.rows()));
             span_walk.next();
         }
     };

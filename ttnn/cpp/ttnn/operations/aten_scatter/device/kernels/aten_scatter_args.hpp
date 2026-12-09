@@ -4,8 +4,9 @@
 // aten_scatter: the circular buffers, kernel order, compile-time positions and runtime-arg slots the program factory
 // and the kernels share. Host-safe (no device types). The common-arg slots of the index_copy variants and of the
 // reduce stay in their kernels' headers (index_copy_rows_args.hpp, index_copy_cols_args.hpp, index_reduce_args.hpp,
-// included here); the scatter's common args and the compile-time layouts of the reduce and scatter kernels are
-// named here and the kernels' headers take them from this one.
+// included here); the scatter kernels' whole argument layout (compile-time, common and per-core) and constants are
+// scatter_route_layout.hpp's (included here). The compile-time layouts of the index_copy and reduce kernels are named
+// here.
 
 #pragma once
 
@@ -14,6 +15,7 @@
 #include "index_copy_cols_args.hpp"
 #include "index_copy_rows_args.hpp"
 #include "index_reduce_args.hpp"
+#include "scatter_route_layout.hpp"
 
 namespace aten_scatter {
 
@@ -89,7 +91,7 @@ enum : uint32_t {
 };
 }  // namespace src_writer_ct
 namespace rows_writer_tail {
-enum : uint32_t { SHARE, POSTED, CB_INDEX_READY, CB_INDEX_FREE, COUNT };  // SHARE: index_copy_rows::Share
+enum : uint32_t { SHARE, CB_INDEX_READY, CB_INDEX_FREE, COUNT };  // SHARE: index_copy_rows::Share
 }  // namespace rows_writer_tail
 // The src-tile reader (index_copy_rows_reader.cpp): these, src's TensorAccessorArgs, reader_tail, x's accessor args.
 namespace src_reader_ct {
@@ -98,13 +100,11 @@ enum : uint32_t { CB_SRC_BLOCK, TILE_BYTES, FACE_BYTES, FACE_ROW_BYTES, WHOLE_TI
 namespace reader_tail {
 enum : uint32_t {
     SPLIT_WRITES,
-    TIGHT_ROWS,
     CB_INDEX_ENTRIES,
     CB_INDEX_READY,
     CB_INDEX_FREE,
     INDEX_FACE_BYTES,
     INDEX_FACE_ROW_BYTES,
-    POSTED,
     COUNT  // x's accessor args start here
 };
 }  // namespace reader_tail
@@ -194,100 +194,12 @@ constexpr uint32_t I32 = 2;
 }  // namespace elem_kind
 
 // --- scatter ----------------------------------------------------------------------------------------------------
-// Compile-time layout of scatter_route_reader / _writer / _router (scatter_route::ct): these, then the index's,
-// src's (x's for a number src) and x's accessor args. HALF: 0 reader, 1 writer, 2 (DM_ROUTERS) the router kernel.
-namespace sc_ct {
-enum : uint32_t {
-    DIM_KIND,
-    SRC_IS_VALUE,
-    TILE_BYTES,
-    FACE_BYTES,
-    FACE_ROW_BYTES,
-    INDEX_TILE_BYTES,
-    INDEX_FACE_BYTES,
-    INDEX_FACE_ROW_BYTES,
-    HALF,
-    DENSE,
-    CB_INDEX_BLOCK,
-    CB_SRC_BLOCK,
-    COMPACT,
-    CB_BUCKETS,
-    CB_TABLE,
-    CB_COUNTS,
-    CB_SYNC_TO_WRITER,
-    CB_SYNC_TO_READER,
-    CB_OWNER_IMAGE,
-    CB_OWNER_HDR,
-    CB_OWNER_RECV,
-    CB_OWNER_BITMAP,
-    REDUCE_OP,
-    INCLUDE_SELF,
-    ELEM,
-    CB_OWNER_REDUCE,
-    OWNER_UNIT_LOG2,
-    PARTIAL_COLS,
-    ROUTERS,
-    APPLIERS,
-    APPLY_DM_PARTS,
-    FIXED,
-    ACCESSORS
-};
-}  // namespace sc_ct
-// Common args (all kernels, the same list): scatter_route::common_arg. The fixed slots, then lead (3 x MAX_LEAD),
-// the knob tail, then rect_w NoC x coordinates and rect_h NoC y coordinates from CORE_XY on.
-namespace sc_common {
-constexpr uint32_t MAX_LEAD = 6;
-enum : uint32_t {
-    INDEX_ADDR,
-    SRC_ADDR,
-    X_ADDR,
-    VALUE_BITS,
-    H_I,
-    HT_I,
-    WT_I,
-    HT_S,
-    WT_S,
-    H_X,
-    HT_X,
-    WT_X,
-    D,
-    DSTRIDE_TILES,
-    X_UNITS,
-    OWNER_TILES,
-    OWNER_MAGIC,
-    NUM_OWNERS,
-    ROUNDS,
-    NUM_CORES,
-    NUM_SENDERS,
-    BLOCK_TILES,
-    IDX_SLOT_BYTES,
-    SRC_SLOT_BYTES,
-    RECV_RECORDS,
-    RECT_W,
-    N_LEAD,
-    WV_I,
-    LEAD,
-    TIGHT_ROWS = LEAD + 3 * MAX_LEAD,
-    READ_GROUP_TILES,
-    READ_GROUPS_AHEAD,
-    SLICE_UNIT_ROWS,
-    INDEX_TIGHT_ROWS,
-    TRISC_LAND_GROUPS,
-    REGION_RECORDS,
-    RECV_REGIONS,
-    SPILL_RECORDS,
-    CORE_XY
-};
-}  // namespace sc_common
-// Per-core args of every scatter kernel.
-namespace sc_core {
-enum : uint32_t { CORE_INDEX, S_BEGIN, S_COUNT, ISSUER_FLIP, COUNT };
-}  // namespace sc_core
-// Program semaphores 0..7 (scatter_route_route.hpp::ROUTER_SEMS); the barrier multicast's (Mcast "mcast", attached
-// to the writer on NOC_1) follow.
-constexpr uint32_t SC_ROUTER_SEMS = 8;
-constexpr uint32_t SC_DM_ROUTERS = 2;
-// The scatter reader's common args end with one host-only word after the CORE_XY tail (no kernel reads it): 1 when
+// The kernels' compile-time layout (scatter_route::ct: these, then the index's, src's (x's for a number src) and x's
+// accessor args; ct::half 0 reader, 1 writer, scatter_route::DM_ROUTERS the router kernel), common args
+// (scatter_route::common_arg, every kernel the same list) and per-core args (scatter_route::core_arg) are in
+// scatter_route_layout.hpp. Program semaphores 0 .. scatter_route::ROUTER_SEMS - 1; the barrier multicast's (Mcast
+// "mcast", attached to the writer on NOC_1) follow.
+// The scatter reader's common args end with one host-only word after the core_xy tail (no kernel reads it): 1 when
 // the program has the router kernel (kernel_index::SC_ROUTER), so a cache hit knows its kernel count without
 // re-planning.
 namespace sc_reader_tail {

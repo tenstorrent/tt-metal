@@ -18,7 +18,7 @@
 // the pass in; an aligned call's kernel has none of it.
 //
 // Refinement 6 (rows only; outer passes 0 for both):
-//   CT split_writes (host knob ROWS_SPLIT_WRITES; catalog `split_reader`): after its block is read and pushed, this
+//   CT split_writes (host: SrcTilePlan::split_writes; catalog `split_reader`): after its block is read and pushed, this
 //     RISC may issue the second share of the block's x writes (index_copy_rows_store.hpp, Share::second: the upper half
 //     of each band segment's tile columns), on NoC0, from the same L1 pages, while the writer issues the first share.
 //     It reads no index itself: once the writer's index slots have landed (cb_index_ready, one signal page per block)
@@ -26,9 +26,8 @@
 //     per-block split decision from the same entries. When a next block exists it hands the slots back
 //     (cb_index_free) before the writer reloads them. Its writes leave L1 before the next block's reserve
 //     (flush_block) and complete before the kernel ends (write barrier).
-//   CT tight_rows (host knob ROWS_TIGHT_SPAN_MAX_ROWS): a tile of the last band with v_t <= tight_rows valid rows is
-//     read as its valid face rows only (two reads of v_t face rows for v_t <= 16; faces 0-1 whole plus two reads of
-//     v_t - 16 face rows otherwise) instead of one span from offset 0 that carries face 0's padding rows. 0: the span.
+//   A tile of the last band is read as one span from offset 0 (its padding rows ride along): two or three exact
+//   face-row reads were measured slower (small DRAM reads are request-bound).
 //
 // Helper note: no kernel_lib helper applies — this is a raw byte move of partial-tile spans out of DRAM pages, never
 // unpacked (op_design.md, "Helpers considered and rejected").
@@ -54,13 +53,11 @@ void kernel_main() {
     constexpr auto src_args = TensorAccessorArgs<rct::COUNT>();
     constexpr uint32_t rows_ct = src_args.next_compile_time_args_offset();  // Refinement 6 (rows; outer: 0s)
     constexpr bool split_writes = get_compile_time_arg_val(rows_ct + tail::SPLIT_WRITES) != 0;
-    constexpr uint32_t tight_rows = get_compile_time_arg_val(rows_ct + tail::TIGHT_ROWS);
     constexpr uint32_t cb_index_entries = get_compile_time_arg_val(rows_ct + tail::CB_INDEX_ENTRIES);
     constexpr uint32_t cb_index_ready = get_compile_time_arg_val(rows_ct + tail::CB_INDEX_READY);
     constexpr uint32_t cb_index_free = get_compile_time_arg_val(rows_ct + tail::CB_INDEX_FREE);
     constexpr uint32_t index_face_bytes = get_compile_time_arg_val(rows_ct + tail::INDEX_FACE_BYTES);
     constexpr uint32_t index_face_row_bytes = get_compile_time_arg_val(rows_ct + tail::INDEX_FACE_ROW_BYTES);
-    constexpr bool posted = get_compile_time_arg_val(rows_ct + tail::POSTED) != 0;
     [[maybe_unused]] constexpr auto x_args = TensorAccessorArgs<rows_ct + tail::COUNT>();
     static_assert(!(split_writes && whole_tiles), "the write split is the rows variant's");
 
@@ -91,23 +88,7 @@ void kernel_main() {
                                : v_last <= face_rows ? face_bytes + v_last * face_row_bytes
                                                      : 3 * face_bytes + (v_last - face_rows) * face_row_bytes;
 
-    // tight_rows: the last band's valid face rows only (DRAM reads at tile offsets 0 / 1-3 faces: multiples of 64)
-    const bool tight_last = tight_rows != 0 && v_last <= tight_rows && v_last < tile_rows;
     auto read_tile = [&](uint32_t g, uint32_t l1, bool last_band) {
-        if constexpr (tight_rows != 0) {
-            if (last_band && tight_last) {
-                if (v_last <= face_rows) {
-                    noc_async_read(src.get_noc_addr(g), l1, v_last * face_row_bytes);
-                    noc_async_read(src.get_noc_addr(g, face_bytes), l1 + face_bytes, v_last * face_row_bytes);
-                } else {
-                    const uint32_t lower = (v_last - face_rows) * face_row_bytes;
-                    noc_async_read(src.get_noc_addr(g), l1, 2 * face_bytes);
-                    noc_async_read(src.get_noc_addr(g, 2 * face_bytes), l1 + 2 * face_bytes, lower);
-                    noc_async_read(src.get_noc_addr(g, 3 * face_bytes), l1 + 3 * face_bytes, lower);
-                }
-                return;
-            }
-        }
         noc_async_read(src.get_noc_addr(g), l1, last_band ? span_last : span_full);
     };
 
@@ -186,7 +167,6 @@ void kernel_main() {
             index_face_row_bytes,
             /*src_is_value=*/false,
             partial,
-            posted,
             Share::second>
             store;  // set up while block 0's src reads are in flight
         load_blocks(

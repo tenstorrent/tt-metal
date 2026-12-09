@@ -23,12 +23,8 @@
 // Per band segment (plan_band_writes, inline): entries are clamped to [0, H - 1] (signed) as they are read, the
 // whole-tile test, then maximal runs (consecutive positions inside one src half and one x half). A run of 16 rows is a
 // whole face-row half on both sides, so its two faces (f, f + 1) are adjacent in L1 and in x: one 2 * face_bytes write
-// (full-half merge). Every write is a single NoC packet (sizes <= tile_bytes <= NOC_MAX_BURST_SIZE).
-//
-// Posted writes (CT `posted`, host knob ROWS_POSTED_WRITES): data writes go out posted (no ack). Completion before the
-// program ends is still guaranteed: the first 16 B of the last posted write to each DRAM bank are re-issued non-posted
-// at the end of the block (`flush_block`, identical bytes, same NoC / VC / destination: delivered after every earlier
-// write of this RISC to that bank), and the kernel's final noc_async_write_barrier waits for those acks.
+// (full-half merge). Every write is a single NoC packet (sizes <= tile_bytes <= NOC_MAX_BURST_SIZE), non-posted: posted
+// writes with a per-bank completion fence were measured slower on every cell.
 //
 // Helper note: no kernel_lib helper applies — raw byte moves of face rows into DRAM tiles in place; any unpack/pack
 // path would rewrite NaN payloads / subnormals / -0.0 (op_design.md, "Helpers considered and rejected").
@@ -53,7 +49,6 @@ template <
     uint32_t index_face_row_bytes,
     bool src_is_value,
     bool partial_cols,
-    bool posted,
     Share share>
 struct RowsStore {
     static constexpr uint32_t face_rows = face_bytes / face_row_bytes;                        // 16
@@ -67,7 +62,6 @@ struct RowsStore {
     // A contiguous ascending range of <= 32 positions breaks into runs at the src half boundary and at <= 2 x half
     // boundaries: at most 4 runs.
     static constexpr uint32_t max_contiguous_runs = 4;
-    static constexpr uint32_t fence_bytes = 16;  // posted: the completion fence's rewrite (the DRAM write granule)
 
     // Runtime geometry (common args at `base`, index_copy_rows::common_arg layout; per-core args). Set by `init`, which
     // the reader defers until its block's src reads are in flight.
@@ -81,11 +75,6 @@ struct RowsStore {
     uint32_t core_first_band;
     uint32_t next_unloaded_band;
     uint32_t load_lo = 0, load_hi = 0;  // [load_lo, load_hi): the bands the block in flight loads
-
-    // posted: the last posted write to each DRAM bank of the current block (re-issued non-posted by `flush_block`).
-    uint32_t fence_l1[NUM_DRAM_BANKS];
-    uint32_t fence_size[NUM_DRAM_BANKS];
-    uint64_t fence_dst[NUM_DRAM_BANKS];
 
     void init(uint32_t base, uint32_t entries_l1_, uint32_t value_last_l1_) {
         entries_l1 = entries_l1_;
@@ -104,11 +93,6 @@ struct RowsStore {
         slot_is_t = get_common_arg_val<uint32_t>(base + common_arg::index_pages) == Ht_s;
         core_first_band = g_begin / Wt;  // band = b * Ht_s + t, global over the matrices
         next_unloaded_band = core_first_band;
-        if constexpr (posted) {
-            for (uint32_t bank = 0; bank < NUM_DRAM_BANKS; ++bank) {
-                fence_size[bank] = 0;
-            }
-        }
     }
 
     uint32_t blocks() const { return num_blocks(core_src_tiles, block_src_tiles); }
@@ -205,35 +189,13 @@ struct RowsStore {
         }
     }
 
-    // One write to x page `page` (single packet). posted: remembered as its bank's fence candidate.
-    FORCE_INLINE void write(uint32_t l1, uint64_t dst, uint32_t size, uint32_t page) {
-        if constexpr (posted) {
-            noc_async_write<NOC_MAX_BURST_SIZE, true, true>(l1, dst, size);
-            const uint32_t bank = page % NUM_DRAM_BANKS;
-            fence_l1[bank] = l1;
-            fence_dst[bank] = dst;
-            fence_size[bank] = size;
-        } else {
-            noc_async_write<NOC_MAX_BURST_SIZE>(l1, dst, size);
-        }
+    // One write into x (single packet).
+    FORCE_INLINE void write(uint32_t l1, uint64_t dst, uint32_t size) {
+        noc_async_write<NOC_MAX_BURST_SIZE>(l1, dst, size);
     }
 
-    // posted: re-issue the first 16 B of each bank's last write of the block non-posted (identical bytes, still
-    // resident; 16 B is the DRAM write granule). Its ack (noc_async_write_barrier) follows every earlier write of this
-    // RISC to that bank: same NoC, VC and endpoint. Then wait until every write has left L1 (the block's pages may be
-    // refilled / the kernel may end).
-    void flush_block() {
-        if constexpr (posted) {
-            for (uint32_t bank = 0; bank < NUM_DRAM_BANKS; ++bank) {
-                if (fence_size[bank] != 0) {
-                    noc_async_write<NOC_MAX_BURST_SIZE>(fence_l1[bank], fence_dst[bank], fence_bytes);
-                    fence_size[bank] = 0;
-                }
-            }
-            noc_async_posted_writes_flushed();
-        }
-        noc_async_writes_flushed();
-    }
+    // Wait until every write of the block has left L1 (the block's pages may be refilled).
+    void flush_block() { noc_async_writes_flushed(); }
 
     // plan_band_writes + store for tiles [k_lo, k_hi) of one band segment (one (matrix, band), tile columns c0 ..):
     // the segment's src bytes sit at seg_l1 (src_stride apart), x_page0 = x's page of (matrix b, tile row 0,
@@ -261,15 +223,15 @@ struct RowsStore {
         if (whole) {
             const uint32_t page = x_page0 + (p0 / tile_rows) * Wt;
             for (uint32_t k = k_lo; k < k_full; ++k) {
-                write(seg_l1 + k * src_stride, x.get_noc_addr(page + k), tile_bytes, page + k);
+                write(seg_l1 + k * src_stride, x.get_noc_addr(page + k), tile_bytes);
             }
             if (last_partial) {
                 const uint32_t pl = page + k_full;
                 if (right_faces) {
-                    write(last_l1, x.get_noc_addr(pl), tile_bytes, pl);
+                    write(last_l1, x.get_noc_addr(pl), tile_bytes);
                 } else {  // faces 0 and 2 only
-                    write(last_l1, x.get_noc_addr(pl), face_bytes, pl);
-                    write(last_l1 + 2 * face_bytes, x.get_noc_addr(pl, 2 * face_bytes), face_bytes, pl);
+                    write(last_l1, x.get_noc_addr(pl), face_bytes);
+                    write(last_l1 + 2 * face_bytes, x.get_noc_addr(pl, 2 * face_bytes), face_bytes);
                 }
             }
             return;
@@ -298,15 +260,14 @@ struct RowsStore {
             const uint32_t page = x_page0 + (q0 / tile_rows) * Wt;
             if (rows == face_rows) {  // full-half merge: faces f and f + 1 are adjacent on both sides
                 for (uint32_t k = k_lo; k < k_full; ++k) {
-                    write(
-                        seg_l1 + k * src_stride + src_off, x.get_noc_addr(page + k, dst_off), 2 * face_bytes, page + k);
+                    write(seg_l1 + k * src_stride + src_off, x.get_noc_addr(page + k, dst_off), 2 * face_bytes);
                 }
             } else {
                 for (uint32_t k = k_lo; k < k_full; ++k) {
                     const uint32_t l1 = seg_l1 + k * src_stride + src_off;
                     const uint64_t dst = x.get_noc_addr(page + k, dst_off);
-                    write(l1, dst, run_bytes, page + k);
-                    write(l1 + face_bytes, dst + face_bytes, run_bytes, page + k);
+                    write(l1, dst, run_bytes);
+                    write(l1 + face_bytes, dst + face_bytes, run_bytes);
                 }
             }
             if (last_partial) {
@@ -314,11 +275,11 @@ struct RowsStore {
                 const uint32_t l1 = last_l1 + src_off;
                 const uint64_t dst = x.get_noc_addr(pl, dst_off);
                 if (rows == face_rows && right_faces) {
-                    write(l1, dst, 2 * face_bytes, pl);
+                    write(l1, dst, 2 * face_bytes);
                 } else {
-                    write(l1, dst, run_bytes, pl);
+                    write(l1, dst, run_bytes);
                     if (right_faces) {
-                        write(l1 + face_bytes, dst + face_bytes, run_bytes, pl);
+                        write(l1 + face_bytes, dst + face_bytes, run_bytes);
                     }
                 }
             }

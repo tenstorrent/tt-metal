@@ -40,4 +40,22 @@ Tensor aten_scatter(
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& output_tensor = std::nullopt);
 
+namespace operations::aten_scatter {
+
+// The binding's path for a Python int src outside [-2^63, 2^64), passed as its float value (a C++ caller cannot pass
+// such an int): ttnn::aten_scatter's contract checks, then, for an index with elements, a TT_FATAL where the Python
+// op's torch conversion of the number raised OverflowError.
+Tensor aten_scatter_int_beyond_scalar_range(
+    const Tensor& x,
+    int64_t dim,
+    const Tensor& index,
+    const AtenScatterSource& src,
+    const std::string& mode,
+    const std::optional<std::string>& reduce,
+    bool include_self,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor);
+
+}  // namespace operations::aten_scatter
+
 }  // namespace ttnn

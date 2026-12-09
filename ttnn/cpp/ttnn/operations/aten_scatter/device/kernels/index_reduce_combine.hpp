@@ -80,8 +80,7 @@ constexpr uint32_t HELPERS = 3;  // the TRISCs (unpack, math, pack) as helpers 0
 constexpr uint32_t SEM_PUB = 0;  // + r: items published by stream r
 constexpr uint32_t SEM_ACK = 2;  // + 2 h + r: items of stream r completed by helper h
 constexpr uint32_t HELPER_SEMS = SEM_ACK + 2 * 3;
-constexpr uint32_t SLOTS = 8;  // descriptor slots per stream
-constexpr uint32_t SLOT_BYTES = 64;
+// SLOTS (descriptor slots per stream) and SLOT_BYTES are in index_reduce_args.hpp: the host sizes cb_sync from them.
 constexpr uint32_t ITEM_CHUNK = 1;
 constexpr uint32_t ITEM_FINISH = 2;
 constexpr uint32_t ITEM_END = 3;

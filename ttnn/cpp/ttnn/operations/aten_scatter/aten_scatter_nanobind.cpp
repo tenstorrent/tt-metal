@@ -46,7 +46,7 @@ void translate_support_refusal(const std::exception_ptr& exception, void* /*payl
 // take: each raises ValueError with the Python entry's message, never nanobind's TypeError.
 [[noreturn]] void type_fail(const std::string& what) { throw std::invalid_argument("aten_scatter: " + what); }
 
-std::string type_name(nb::handle h) { return nb::cast<std::string>(h.type().attr("__name__")); }
+std::string py_type_name(nb::handle h) { return nb::cast<std::string>(h.type().attr("__name__")); }
 
 std::string repr_of(nb::handle h) { return nb::repr(h).c_str(); }
 
@@ -59,8 +59,10 @@ bool is_name_in(nb::handle h, std::initializer_list<std::string_view> names) {
 }
 
 // Contract check 6 / 7 for a Python number src: bool, int or float (subclasses included). An int beyond int64 is
-// decided here on x's dtype, the way the Python entry's float(v) / int32 range checks decide it.
-AtenScatterSource number_of(nb::handle v, DataType x_dtype) {
+// decided here on x's dtype, the way the Python entry's float(v) / int32 range checks decide it; one outside
+// [-2^63, 2^64), which torch takes no scalar for, also sets `beyond_scalar_range` (the entry refuses it where the
+// Python op's conversion raised).
+AtenScatterSource number_of(nb::handle v, DataType x_dtype, bool& beyond_scalar_range) {
     if (nb::isinstance<nb::bool_>(v)) {
         return AtenScatterSource{nb::cast<bool>(v)};
     }
@@ -81,6 +83,13 @@ AtenScatterSource number_of(nb::handle v, DataType x_dtype) {
         PyErr_Clear();
         type_fail(fmt::format("{} is too large for {}", text, x_dtype));
     }
+    // torch takes an int scalar as an int64, or as a uint64 above that range
+    beyond_scalar_range = overflow < 0;
+    if (!beyond_scalar_range) {
+        static_cast<void>(PyLong_AsUnsignedLongLong(v.ptr()));
+        beyond_scalar_range = PyErr_Occurred() != nullptr;
+        PyErr_Clear();
+    }
     return AtenScatterSource{f};
 }
 
@@ -95,6 +104,7 @@ struct CheckedCall {
     bool include_self = true;
     std::optional<MemoryConfig> memory_config;
     std::optional<Tensor> output_tensor;
+    bool src_beyond_scalar_range = false;  // an int src outside [-2^63, 2^64) (number_of)
 };
 
 CheckedCall check_call(
@@ -116,27 +126,28 @@ CheckedCall check_call(
             "reduce must be one of (None, 'sum', 'prod', 'mean', 'amax', 'amin'), got {}", repr_of(reduce)));
     }
     if (!nb::isinstance<nb::bool_>(include_self)) {
-        type_fail(fmt::format("include_self must be a bool, got {}", type_name(include_self)));
+        type_fail(fmt::format("include_self must be a bool, got {}", py_type_name(include_self)));
     }
     // 4 / 5: x and index
     if (!nb::isinstance<Tensor>(x)) {
-        type_fail(fmt::format("x must be a ttnn.Tensor, got {}", type_name(x)));
+        type_fail(fmt::format("x must be a ttnn.Tensor, got {}", py_type_name(x)));
     }
     const auto& x_tensor = nb::cast<const Tensor&>(x);
     if (!nb::isinstance<Tensor>(index)) {
-        type_fail(fmt::format("index must be a ttnn.Tensor, got {}", type_name(index)));
+        type_fail(fmt::format("index must be a ttnn.Tensor, got {}", py_type_name(index)));
     }
     // 6 / 7: src kind (and a number beyond int64)
     // a Python bool is an int: nb::int_ covers both
     const bool src_is_number = nb::isinstance<nb::int_>(src) || nb::isinstance<nb::float_>(src);
     if (!nb::isinstance<Tensor>(src) && !src_is_number) {
-        type_fail(fmt::format("src must be a ttnn.Tensor or a Python bool / int / float, got {}", type_name(src)));
+        type_fail(fmt::format("src must be a ttnn.Tensor or a Python bool / int / float, got {}", py_type_name(src)));
     }
-    AtenScatterSource source =
-        src_is_number ? number_of(src, x_tensor.dtype()) : AtenScatterSource{nb::cast<const Tensor&>(src)};
+    bool src_beyond_scalar_range = false;
+    AtenScatterSource source = src_is_number ? number_of(src, x_tensor.dtype(), src_beyond_scalar_range)
+                                             : AtenScatterSource{nb::cast<const Tensor&>(src)};
     // 9: dim (an int, not a bool; an int beyond int64 is outside any rank)
     if (nb::isinstance<nb::bool_>(dim) || !nb::isinstance<nb::int_>(dim)) {
-        type_fail(fmt::format("dim must be an int, got {}", type_name(dim)));
+        type_fail(fmt::format("dim must be an int, got {}", py_type_name(dim)));
     }
     int overflow = 0;
     int64_t dim_value = PyLong_AsLongLongAndOverflow(dim.ptr(), &overflow);
@@ -154,7 +165,7 @@ CheckedCall check_call(
     std::optional<Tensor> output_value;
     if (!output_tensor.is_none()) {
         if (!nb::isinstance<Tensor>(output_tensor)) {
-            type_fail(fmt::format("output_tensor must be None or a ttnn.Tensor, got {}", type_name(output_tensor)));
+            type_fail(fmt::format("output_tensor must be None or a ttnn.Tensor, got {}", py_type_name(output_tensor)));
         }
         output_value = nb::cast<const Tensor&>(output_tensor);
     }
@@ -168,6 +179,7 @@ CheckedCall check_call(
         .include_self = nb::cast<bool>(include_self),
         .memory_config = std::move(memory_config_value),
         .output_tensor = std::move(output_value),
+        .src_beyond_scalar_range = src_beyond_scalar_range,
     };
 }
 
@@ -187,6 +199,18 @@ Tensor aten_scatter_checked(
     {
         nb::gil_scoped_acquire gil;
         call.emplace(check_call(x, dim, index, src, mode, reduce, include_self, memory_config, output_tensor));
+    }
+    if (call->src_beyond_scalar_range) {
+        return aten_scatter_int_beyond_scalar_range(
+            call->x,
+            call->dim,
+            call->index,
+            call->src,
+            call->mode,
+            call->reduce,
+            call->include_self,
+            call->memory_config,
+            call->output_tensor);
     }
     return ttnn::aten_scatter(
         call->x,
