@@ -356,7 +356,7 @@ def test_board_engine_open_only_checks(monkeypatch):
         raise Checked
 
     monkeypatch.setattr(P, "ensure", ensure)
-    with pytest.raises(Checked):
+    with pytest.raises(Checked):  # allow-pytest.raises: a host assertion, no device
         BoardEngine.open(layers=4, shared_layers=[1])
     assert calls == [({"layers": 4, "shared_layers": [1]}, {"check_only": True})]
 
@@ -703,13 +703,13 @@ def test_on_import(env, monkeypatch, capsys):
         P.on_import()
     assert builder.built == [] and not Path(dense.root).exists()
     monkeypatch.setenv(P.SWITCH, "0")
-    with pytest.raises(P.PrepareError):
+    with pytest.raises(P.PrepareError):  # allow-pytest.raises: a host assertion, no device
         P.on_import()
     err = capsys.readouterr().err.splitlines()
     assert len(err) == 1 and err[0].startswith("HY4_PREPARE error: prepared expert files are missing"), err
     assert f"HY4_MOE_STREAMS={dense.root}: layer 0 (missing)" in err[0]
     monkeypatch.setenv("HY4_VLLM_MODEL_ARGS", "{not json")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError):  # allow-pytest.raises: a host assertion, no device
         P.on_import()  # (any failure, not only PrepareError: vLLM's registry would swallow it as well)
     err = capsys.readouterr().err.splitlines()
     assert len(err) == 1 and err[0].startswith("HY4_PREPARE error: JSONDecodeError: "), err
