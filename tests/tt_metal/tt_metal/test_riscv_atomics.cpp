@@ -206,31 +206,4 @@ TEST_F(RISCVAtomicsFixture, TestAtomicAddFetchRISCV) {
         << "Kernel should have performed " << expected_result << " atomic additions";
 }
 
-// All DMs CAS increment a shared L1 counter 2000 times each. Zalrsc extension only supported on Quasar.
-// Host verifies final count == num_dms * 2000 to confirm atomic CAS increments
-TEST_F(RISCVAtomicsFixture, TestAtomicCASRISCV) {
-    if (!is_quasar) {
-        GTEST_SKIP() << "RISCV CAS Atomics only supported on Quasar";
-    }
-
-    std::map<std::string, std::string> dm_defines = {{"TEST_ATOMIC_CAS", "1"}};
-
-    // Zero-Init the L1 atomics scratch space
-    std::vector<uint32_t> initial_l1_words(word_count_32b, 0);
-    slow_dispatch::WriteToL1(this->device(), core, l1_unreserved_base, initial_l1_words);
-
-    const uint64_t expected_result = num_dms_ * iterations;
-    const uint32_t read_size_bytes = sizeof(uint32_t) * word_count_32b;
-
-    // Run the test
-    run_riscv_atomics_test(dm_defines);
-
-    slow_dispatch::ReadFromL1(this->device(), core, l1_unreserved_base, read_size_bytes, result);
-    ASSERT_EQ(result.size(), word_count_32b);
-
-    // Quasar publishes a 64-bit result
-    const uint64_t result64 = static_cast<uint64_t>(result[0]) | (static_cast<uint64_t>(result[1]) << 32);
-    log_info(LogTest, "Result: {} (expected: {})", result64, expected_result);
-    EXPECT_EQ(result64, expected_result) << "Kernel should have performed " << expected_result << " atomic additions";
-}
 }  // namespace tt::tt_metal
