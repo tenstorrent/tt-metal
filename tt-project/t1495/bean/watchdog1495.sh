@@ -13,7 +13,7 @@ ask() { [ -e $T/STOP ] || { echo "watchdog on $(hostname -s): $1" > $T/STOP; say
 sleep 45
 say "watching pid $P"
 while mine; do
-  look=$(bash $T/bin/busy1495.sh run 2> /dev/null)
+  look=$(bash $T/bin/busy1495.sh run 2> /dev/null | grep -v -e '^process not ours: .* user smarton, /home/smarton/fasth3-[a-z0-9]*/')  # FastH3's own lane process is not another owner's
   s=$(echo "$look" | grep -m 1 '^quad soak'); [ -n "$s" ] && ask "$s"
   s=$(echo "$look" | grep -m 1 '^tray test sign'); [ -n "$s" ] && ask "$s"
   hp=$(echo "$look" | sed -n 's/^process not ours: pid \([0-9]*\),.*/\1/p' | head -n 1)

@@ -173,6 +173,8 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be); RO
   [ $lrc = 0 ] || { echo "the look failed (rc $lrc): $(echo "$look" | head -n 1 | cut -c1-200)"; return; }
   echo "$look" > "$D/look-$b.txt"
   if shared $b && [ -e "$DA/quad-ok-$b" ]; then look=$(echo "$look" | grep -e '^other FastH3 render' -e '^info: '); fi
+  # a process of FastH3's own lane on the shared box (task 1594's folder) is not another owner's load
+  if shared $b; then look=$(echo "$look" | grep -v -e '^process not ours: .* user smarton, /home/smarton/fasth3-[a-z0-9]*/' || true); fi
   blocking=$(echo "$look" | grep -v -e '^info: ' -e '^$' | head -n 3 | cut -c1-200 | tr '\n' ';')
   # another render of ours there (task 1469 may hold yyz2-d30u08) is a wait, not a refusal
   case "$blocking" in *"other FastH3 render"*) ROWOK=0 ;; esac
