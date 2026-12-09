@@ -11,9 +11,10 @@
 - the geometry: a head split into V-slices gives the bits of the whole head.
 
 The ttnn sanity job ("ttnn misc ops group" in tests/pipeline_reorg/ttnn_sanity_tests.yaml) runs this directory on every
-SKU, the ttsim simulators included, which are roughly 100x slower than silicon; this file is sized for that. The digests
-and the shape sweeps are hardware-only (the simulator's bits are not the silicon's). The full accuracy matrix, the
-identity matrix, the determinism, trace and drift checks and every digest run on hardware in the L2 nightly:
+SKU, the ttsim simulators included, which are roughly 100x slower than silicon; this file is sized for that. The shape
+sweeps run on hardware only (tests/pipeline_reorg/ttsim-skip-list.yaml); the Blackhole simulator checks the two digests
+here against the silicon ones. The full accuracy matrix, the identity matrix, the determinism, trace and drift checks
+and every digest run on hardware in the L2 nightly:
 tests/ttnn/nightly/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py. The helpers the two
 files share are in gdn_decode_test_utils.py."""
 

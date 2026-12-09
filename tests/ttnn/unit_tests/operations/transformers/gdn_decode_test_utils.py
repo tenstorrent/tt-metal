@@ -293,7 +293,8 @@ def assert_slices_equal_whole_head(device, shape, B, T, mode, *, dtype=ttnn.floa
 # ---- compatibility goldens ------------------------------------------------------------------------------------------
 # The op's bits on fixed inputs, as sha256 digests stored next to this module. A change of the arithmetic anywhere in
 # the call shows there even when it stays within the accuracy gates, so the diff of the JSON in the PR that changes the
-# bits is the review artefact. Hardware-only: the simulator's bits are not the silicon's.
+# bits is the review artefact. The digests are silicon's; the Blackhole simulator sanity-checks qwen27b_tp4/B1/T1/s0 and
+# qwen27b_tp4/B1/T8/s0 against them, and the full digest matrix runs on hardware in the L2 nightly.
 GOLDENS_PATH = pathlib.Path(__file__).with_name("fused_recurrent_gdn_goldens.json")
 GOLDEN_CASES = [  # (shape, B, T); each with and without an initial state
     ("qwen27b_tp4", 1, 1),
