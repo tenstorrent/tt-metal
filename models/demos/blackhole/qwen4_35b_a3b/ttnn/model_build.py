@@ -481,6 +481,7 @@ class ConverterLayer:
                 chip,
                 ctx=b.opts.context + 128,
                 paged=getattr(b.opts, "paged", None),
+                pidx=getattr(b.opts, "pidx", None),
                 **lanes,
             )
         self.owns_inputs = True

@@ -34,8 +34,11 @@ SUPPORTED = frozenset(
 
 
 SUPPORTED_EXTRA = frozenset(
-    {"it_tile"}
-)  # IDX: tile row of the paged index writer (no ``host_lanes`` counterpart: the static slab computes it in the kernel)
+    {"it_tile", "valid_rows", "bound"}
+)  # IDX: tile row of the paged index writer (no ``host_lanes`` counterpart: the static slab computes it in the kernel), the scorer's per-lane complete blocks and its live bound
+PIDX_NAMES = frozenset(
+    {"it_tile", "valid_rows", "bound"}
+)  # the step inputs a chain with a paged index (``chain.pidx``) reads on top of the 8 tables
 
 
 def used_inputs(chain) -> frozenset | None:
@@ -47,6 +50,8 @@ def used_inputs(chain) -> frozenset | None:
         names.add("neg_mask")  # mask_topk adds it to the scores (seg_mask: segment_rows applied the length mask)
     if chain.mask_out:
         names.add("row_mask")  # f_out_proj multiplies by it
+    if getattr(chain, "pidx", None) is not None:
+        names |= PIDX_NAMES  # IDX: writer tile ids + the scorer's valid rows / bound
     return frozenset(names)
 
 
@@ -194,6 +199,24 @@ class LaneTables:
             tile[r0 : r0 + self.nl] = self.rm.idx_tile(self.pool_user, P[r0 : r0 + self.nl], live_pool)
             out["it_tile"] = (
                 torch.from_numpy(tile.astype(np.uint32)).reshape(1, 1, 1, TILE),
+                u32,
+                ttnn.ROW_MAJOR_LAYOUT,
+            )
+        if (
+            "valid_rows" in names
+        ):  # IDX scorer: complete blocks of every POOL lane row (an inactive / dead lane has none: its whole row is masked)
+            vr = np.zeros(self.nl, dtype=np.int64)
+            vr[: self.nlive] = cb
+            out["valid_rows"] = (torch.from_numpy(vr.astype(np.uint32)).reshape(self.nl, 1), u32, ttnn.ROW_MAJOR_LAYOUT)
+        if (
+            "bound" in names
+        ):  # IDX scorer: columns in use this step (one value per chip), floored at the scorer's minimum, capped at the padded row width
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_idx
+
+            width = paged_idx.s1_width(s.block_rows)
+            bd = min(max(int(cb.max(initial=0)), paged_idx.MIN_BOUND), width)
+            out["bound"] = (
+                torch.tensor([[bd]], dtype=torch.int64).to(torch.uint32).reshape(1, 1),
                 u32,
                 ttnn.ROW_MAJOR_LAYOUT,
             )

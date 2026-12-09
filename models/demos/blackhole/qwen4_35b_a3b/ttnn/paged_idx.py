@@ -116,6 +116,7 @@ class PagedIdx:
         self.pools: list = []  # the device pools in chain order (one per QSA layer; ``alloc_pool``)
         self.chains: list = []
         self.table = None  # ``IdxTable`` (device), built by ``mtp_v2._wire_paged``
+        self._score = None  # the ONE shared S1 score buffer [lanes, 1, 1, W] bf16 RM (layers run in sequence; consumed by the next op)
         self.frozen = False
 
     # ---- geometry -------------------------------------------------------------------------------------------------------------------
@@ -220,6 +221,22 @@ class PagedIdx:
         )
         self.pools.append(t)
         return t
+
+    def score_buf(self, dev, lanes: int, width: int):
+        """The shared persistent S1 output ``[lanes, 1, 1, width]`` bf16 RM (zero filled: finite), allocated by the first chain at build (before any capture) and reused by every layer."""
+        key = (int(lanes), int(width))
+        if self._score is None:
+            t = ttnn.from_torch(
+                torch.zeros(key[0], 1, 1, key[1]).bfloat16(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self._score = (key, t)
+        if self._score[0] != key:
+            raise RuntimeError(f"paged index: score buffer is {self._score[0]}, a chain asked for {key}")
+        return self._score[1]
 
     def attach(self, chain) -> None:
         """Before ``freeze``: the chain's pool must be one of ours (the chain built it through ``alloc_pool``), and it gets the table."""

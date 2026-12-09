@@ -1,0 +1,227 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""QWEN4_PAGED_IDX decode wiring (slice 1b) on the MOCK device: the real ``QsaChipStock`` chain (layer 3 weights, MTP k=1 lanes, FAST chain) builds with and without the paged index and runs its
+steps through op validation (no kernel EXECUTES on a mock device: values are the host reference, the silicon / ttsim gates are the rungs of slice 2).
+
+* flag off: the op sequence of ``steps()`` (names, input shapes, keyword names) is the one the base tree (P1 + P3h + idx-w2, 5047efbdc06) records: ``idx_chain_off_ops.golden.json`` was recorded on that tree and
+  is compared bit for bit here;
+* flag on: the pool is the chain's ``idx`` (``[pages, 1, 32, 128]``, no flat slab), the writer gets ``tile_ids``, S1 + the pad replace ``indexer_score_dsa`` + ``segment_rows``, nothing writes the host inside the round
+  body (a host write between begin / end trace capture is fatal), the table refreshes in place only when ``PagedKV.version`` moved.
+
+Run through the built tree's runtime (stock-op JIT): ``$CLAUDE_JOB_DIR/tmp/runwire_mock.sh tests/test_paged_idx_decode_mock_device.py`` (p1/run_mock_built.sh with TB = this tree).
+"""
+
+import inspect
+import json
+import os
+import re
+from pathlib import Path
+from unittest import mock
+
+os.environ.pop("TT_VISIBLE_DEVICES", None)
+os.environ.setdefault(
+    "TT_METAL_MOCK_CLUSTER_DESC_PATH",
+    str(
+        Path(os.environ.get("TT_METAL_HOME", "/home/ttuser/ssinghal/main/tt-metal"))
+        / "tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_P150.yaml"
+    ),
+)
+
+import numpy as np
+import pytest
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.tests.perf.qsa import qsa_data as qd
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import host_feed
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_idx as pi
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import qsa_q4
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.paged_kv import BlockMapTable, PagedKV
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import QsaChipStock, QsaShape
+
+GOLDEN = Path(__file__).with_name("idx_chain_off_ops.golden.json")
+NOISE = (
+    "get_device_tensors",
+    "to_torch",
+    "deallocate",
+)  # index_tail4 reads the position row at DESCRIPTOR BUILD (first call per program key only; one temp freed): program-cache dependent; frees are bookkeeping
+CTX, U, RPU = 4224, 4, 2
+
+
+@pytest.fixture(scope="module")
+def mesh():
+    os.chdir(Path(__file__).resolve().parents[5])
+    m = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    yield m
+    ttnn.close_mesh_device(m)
+
+
+@pytest.fixture(scope="module")
+def weights():
+    w, cfg = qd.load_weights(3)
+    return w.chip_shard(cfg.per_chip(4).qsa, 0), cfg
+
+
+def record(fn):
+    """Run ``fn`` with every ``ttnn.<op>`` / ``qsa_q4.<op>`` the chain source calls wrapped: [[name, input shapes, sorted keyword names]]."""
+    src = inspect.getsource(qs)
+    calls, patches = [], []
+
+    def wrap(orig, name):
+        def w(*a, **k):
+            shapes = [list(x.shape) for x in a if hasattr(x, "shape") and not isinstance(x, (np.ndarray, torch.Tensor))]
+            calls.append([name, shapes, sorted(k)])
+            return orig(*a, **k)
+
+        return w
+
+    for n in sorted(set(re.findall(r"ttnn\.((?:experimental\.)?\w+)\(", src))):
+        if n.split(".")[-1][:1].isupper():
+            continue
+        obj, attr = (ttnn.experimental, n.split(".", 1)[1]) if n.startswith("experimental.") else (ttnn, n)
+        orig = getattr(obj, attr, None)
+        if callable(orig):
+            patches.append(mock.patch.object(obj, attr, wrap(orig, n)))
+    for n in sorted(set(re.findall(r"qsa_q4\.(\w+)\(", src))):
+        orig = getattr(qsa_q4, n, None)
+        if callable(orig):
+            patches.append(mock.patch.object(qsa_q4, n, wrap(orig, "qsa_q4." + n)))
+    for p in patches:
+        p.start()
+    try:
+        fn()
+    finally:
+        for p in patches:
+            p.stop()
+    return calls
+
+
+class Rig:
+    def __init__(self, mesh, weights, paged_idx: bool, layers: int = 1):
+        ws, cfg = weights
+        self.mesh = mesh
+        self.pk = PagedKV(h=U, pool_users=U, ctx=CTX, shuffle_seeds=(1, 2))
+        for lane in range(U):
+            self.pk.reserve(lane, 1000 + 300 * lane)
+        self.px = pi.PagedIdx(self.pk, layers=layers) if paged_idx else None
+        self.shape = QsaShape.from_dims(ws.dims, users=U, ctx=CTX, rowmap=self.pk.rowmaps[0])
+        self.chain = QsaChipStock(
+            mesh, ws, self.shape, 0, wdtype="bf8", sdpa_chunk=32, fused=True, mask_out=False, kv_mode="row",
+            rows_per_user=RPU, idx_tail=True, sel_pipe=True, post_tiles=2, seg_mask=True, mt_live=True,
+            **({} if self.px is None else dict(pidx=self.px)),
+        )  # fmt: skip
+        width = self.shape.block_rows if self.px is None else pi.s1_width(self.shape.block_rows)
+        BlockMapTable(mesh, self.pk, 0, RPU, width)
+        self.pk.attach(self.chain)
+        if self.px is not None:
+            self.tab = pi.IdxTable(mesh, self.px, 0, RPU, self.shape.block_rows)
+            self.px.attach(self.chain)
+        cos, sin = qd.rope_table(cfg, CTX)
+        self.si = qs.StepInputs(self.shape, 0, cos.float(), sin.float(), U, RPU)
+
+    def feed(self, lp):
+        host = self.si.host_lanes(lp)
+        if self.px is not None:
+            host.update(host_feed.LaneTables(self.si, host_feed.PIDX_NAMES)(lp))
+        self.chain.set_inputs(host)
+        self.chain.set_hidden(torch.randn(32, 2048))
+
+    def run(self):
+        calls = record(lambda: [fn() for _, fn in self.chain.steps()])
+        return [c for c in calls if c[0] not in NOISE]
+
+
+LP = [1000 + 7 * i for i in range(U * RPU)]
+
+
+def test_flag_off_op_sequence_is_the_base_tree_golden(mesh, weights):
+    rig = Rig(mesh, weights, paged_idx=False)
+    assert rig.chain.pidx is None and rig.chain.idx_flat is not None
+    rig.feed(LP)
+    assert rig.run() == json.loads(GOLDEN.read_text())
+
+
+def test_paged_idx_chain_builds_and_runs_through_op_validation(mesh, weights):
+    rig = Rig(mesh, weights, paged_idx=True)
+    ch, px = rig.chain, rig.px
+    assert ch.pidx is px and ch.idx_flat is None and px.pools == [ch.idx]
+    assert tuple(ch.idx.shape) == (rig.pk.n_pages, 1, 32, 128) and ch.idx.layout == ttnn.TILE_LAYOUT
+    assert px.table is rig.tab and px.chains == [ch] and rig.tab.width == pi.table_width(rig.shape.block_rows)
+    rig.feed(LP)
+    for name in ("it_tile", "valid_rows", "bound"):
+        assert name in ch.inp
+    calls = rig.run()
+    names = [c[0] for c in calls]
+    off = [c[0] for c in json.loads(GOLDEN.read_text())]
+    assert "qsa_q4.index_score_paged" in names and "pad" in names
+    assert "qsa_q4.segment_rows" not in names and "experimental.indexer_score_dsa" not in names
+    assert names.count("qsa_q4.index_tail4") == off.count("qsa_q4.index_tail4") == 2
+    tails = [c for c in calls if c[0] == "qsa_q4.index_tail4"]
+    assert all("tile_ids" in c[2] for c in tails)  # every index program writes through the host-fed page ids
+    (s1,) = [c for c in calls if c[0] == "qsa_q4.index_score_paged"]
+    w = pi.s1_width(rig.shape.block_rows)
+    assert s1[2] == ["lanes", "row0", "segments"] and [4, 32, 128] == s1[1][0][1:]  # iqr [1, heads, 32, 128]
+    assert [rig.pk.n_pages, 1, 32, 128] in s1[1] and [U * RPU, 1] in s1[1] and [U * RPU, 1, 1, w] in s1[1]
+    assert names.count("experimental.topk_large_indices") == 1  # the seam still ends in the stock op
+    # nothing else of the chain changed: the ops outside the index path are the base tree's, in the same order
+    skip = {"qsa_q4.index_score_paged", "pad", "reshape", "qsa_q4.segment_rows", "experimental.indexer_score_dsa"}
+    assert [n for n in names if n not in skip] == [n for n in off if n not in skip]
+
+
+def test_no_host_write_inside_the_round_body(mesh, weights):
+    """A host write between begin_trace_capture / end_trace_capture is fatal: the steps must not upload (the feeds and the table refresh happen before the round)."""
+    rig = Rig(mesh, weights, paged_idx=True)
+    rig.feed(LP)
+    writes = []
+    with mock.patch.object(
+        ttnn, "copy_host_to_device_tensor", lambda *a, **k: writes.append("copy")
+    ), mock.patch.object(
+        ttnn,
+        "from_torch",
+        lambda *a, **k: writes.append("from_torch")
+        or (_ for _ in ()).throw(AssertionError("host upload in the round body")),
+    ):
+        rig.run()
+    assert writes == []
+
+
+def test_table_refreshes_in_place_only_when_a_page_moved(mesh, weights):
+    rig = Rig(mesh, weights, paged_idx=True)
+    tab, pk = rig.tab, rig.pk
+    assert tab.uploads == 1 and tab.seen == pk.version
+    assert rig.px.refresh() is False and tab.uploads == 1  # nothing moved: no upload
+    addr = tab.table.buffer_address()
+    pk.release(3)
+    pk.reserve(3, 700)  # new pages for the lane (version moves)
+    assert rig.px.refresh() is True and tab.uploads == 2 and tab.seen == pk.version
+    assert rig.px.refresh() is False and tab.uploads == 2
+    assert tab.table.buffer_address() == addr  # in place: constant address (trace safe)
+    host = tab.host_table(0)
+    assert host.dtype == torch.uint32 and tuple(host.shape) == (1, 1, 32, tab.width)
+    assert (host[0, 0, 0, : len(rig.px.lane_pages(0, 0))].numpy().astype(np.int64) == rig.px.lane_pages(0, 0)).all()
+
+
+def test_build_refusals(mesh, weights):
+    ws, _ = weights
+    pk = PagedKV(h=U, pool_users=U, ctx=CTX)
+    px = pi.PagedIdx(pk, layers=1)
+    shape = QsaShape.from_dims(ws.dims, users=U, ctx=CTX, rowmap=pk.rowmaps[0])
+    base = dict(
+        wdtype="bf8", sdpa_chunk=32, fused=True, mask_out=False, kv_mode="row", rows_per_user=RPU, idx_tail=True,
+        sel_pipe=True, post_tiles=2, seg_mask=True, mt_live=True, pidx=px,
+    )  # fmt: skip
+    for drop in ("seg_mask", "mt_live"):
+        with expect(ValueError, "FAST chain"):
+            QsaChipStock(mesh, ws, shape, 0, **{**base, drop: False})
+    with expect(ValueError, "FAST chain"):  # one row per user: the rows_per_user guard does not fire first
+        QsaChipStock(mesh, ws, shape, 0, **{**base, "idx_tail": False, "rows_per_user": 1})
+    with expect(ValueError, "TAILFUSE"):
+        QsaChipStock(mesh, ws, shape, 0, **base, tail_fuse=True)
+    static = QsaShape.from_dims(ws.dims, users=U, ctx=CTX)  # a static slab pool: no paged pages to address
+    with expect(ValueError, "FAST chain"):
+        QsaChipStock(mesh, ws, static, 0, **base)
+
+
+def expect(exc, pattern):
+    return pytest.raises(exc, match=pattern)  # allow-pytest.raises: no repo-level fixture under --confcutdir

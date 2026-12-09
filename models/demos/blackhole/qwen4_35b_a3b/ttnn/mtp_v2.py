@@ -44,7 +44,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import host_feed, moe_front_flag, page_cache, reset_fast
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import host_feed, moe_front_flag, page_cache, paged_idx, reset_fast
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import verdict_advance as va_mod
@@ -600,6 +600,7 @@ class MtpV2Model(Qwen4Model):
             self.v2.fold_dead([*self.layers, self.draft.layer])
             self.draft.block_hook = self.v2.fill_dead
         self.paged = getattr(o, "paged", None)
+        self.pidx = getattr(o, "pidx", None)  # IDX: the paged index pool (QWEN4_PAGED_IDX), wired with the block table
         if self.paged is not None:
             self._wire_paged()
         self.expert_log = None  # ``ExpertLog`` (eager rounds only)
@@ -621,6 +622,7 @@ class MtpV2Model(Qwen4Model):
         self._init_va()
 
     paged = None  # ``paged_kv.PagedKV`` (ModelOptions.paged) or None = the static slab; a class default for host-test fakes built with ``__new__``
+    pidx = None  # ``paged_idx.PagedIdx`` (ModelOptions.pidx) or None = the static per-lane index slab
 
     def _wire_paged(self):
         """P1: ONE block table per device (from the DP pair of the device) is allocated here, before any trace capture, and every QSA chain (the 10 trunk layers + the draft layer) holds it; the first ``round`` freezes the wiring
@@ -633,9 +635,26 @@ class MtpV2Model(Qwen4Model):
                 f"paged KV: PagedKV(h={pg.h}) vs the model's pair users {self.h}, or a QSA layer built without it"
             )
         m0 = qsa[0]
-        BlockMapTable(self.mesh, pg, m0.row0, m0.rpu, m0.shape.block_rows, pd=self.v2.pd, pairs=self.pairs)
+        pidx = self.pidx
+        if pidx is not None and any(m.chain.pidx is not pidx for m in qsa):
+            raise ValueError("paged index: a QSA layer was built without the model's PagedIdx")
+        # the scorer's row is padded to whole S1 chunks: the block map covers those columns (masked top-k picks gather in range)
+        width = m0.shape.block_rows if pidx is None else paged_idx.s1_width(m0.shape.block_rows)
+        BlockMapTable(self.mesh, pg, m0.row0, m0.rpu, width, pd=self.v2.pd, pairs=self.pairs)
         for m in qsa:
             pg.attach(m.chain)
+        if pidx is not None:
+            paged_idx.IdxTable(self.mesh, pidx, m0.row0, m0.rpu, m0.shape.block_rows, pd=self.v2.pd, pairs=self.pairs)
+            for m in qsa:
+                pidx.attach(m.chain)
+            phase(
+                "paged_idx_wired",
+                layers=len(qsa),
+                pages=pidx.n_pages,
+                page_bytes=paged_idx.page_bytes(len(qsa)),
+                table_width=pidx.table.width,
+                s1_width=width,
+            )
         phase("paged_kv_wired", layers=len(qsa), pages=pg.n_pages, pool_users=pg.pool_users, h=pg.h, pairs=pg.pairs)
 
     def _paged_round_start(self, pre):
@@ -644,6 +663,9 @@ class MtpV2Model(Qwen4Model):
         pg = self.paged
         pg.freeze()
         pg.table.refresh()
+        if self.pidx is not None:
+            self.pidx.freeze()
+            self.pidx.refresh()
         if pre is not None and pre.lanes is not None and pre.epoch != pg.snapshot():
             join_feed(pre.lanes, "the stale lane tables")  # no worker may still read the row maps
             pre.lanes = None

@@ -857,7 +857,7 @@ class QsaShard:
         """Live lanes of ``pair`` (rows ``users * pair ..``) when rows 0..``live_total``-1 hold the live users."""
         return max(0, min(users, live_total - users * pair))
 
-    def __init__(self, mesh, ws, unit: Unit | None, chip: int, *, ctx=8320, users=16, chunk=96, pad=2112, kv_mode="row", files_chip: int | None = None, live_total: int | None = None, rows_per_user: int = 1, live_users: int | None = None, paged=None,):  # fmt: skip
+    def __init__(self, mesh, ws, unit: Unit | None, chip: int, *, ctx=8320, users=16, chunk=96, pad=2112, kv_mode="row", files_chip: int | None = None, live_total: int | None = None, rows_per_user: int = 1, live_users: int | None = None, paged=None, pidx=None,):  # fmt: skip
         """``files_chip``: take the projection files of ANOTHER chip (mutation sanity: swapped slices). ``live_total``: B (default all rows).
         ``rows_per_user``: 1 plain, 2 MTP k=1 (``users`` = users per pair, so ``users * rows_per_user`` = the 16 lanes of a pair).
         ``live_users``: live USERS of THIS pair (their lanes are the first ``live_users * rows_per_user`` tile rows of the pair's block), overrides ``live_total``
@@ -866,6 +866,7 @@ class QsaShard:
         """
         fc = chip if files_chip is None else files_chip
         self.paged = paged
+        self.pidx = pidx  # ``paged_idx.PagedIdx`` (QWEN4_PAGED_IDX) or None = the static index slab
         self.rpu = rows_per_user
         self.block = (
             users * rows_per_user
@@ -920,7 +921,7 @@ class QsaShard:
         self.margins = []
         self.chain = qs.QsaChipStock(
             mesh, ws, self.shape, self.row0, wdtype="bf8", sdpa_chunk=chunk, fused=True, mask_out=False, kv_mode=kv_mode,
-            rows_per_user=rows_per_user, **qsa_flag.chain_options(),
+            rows_per_user=rows_per_user, pidx=pidx, **qsa_flag.chain_options(),
         )  # fmt: skip
         if unit is not None:
             # qsa_out (file layout [in, out] = the chain's) is consumed from the converter file.  qsa_qkvgi is NOT usable as is: its columns are
@@ -1067,7 +1068,18 @@ class QsaShard:
     def _lane_tables(self, si, cos):
         """WP7a: ``LaneTables`` (vectorised, 8 of the 21 tables, bit-exact) once every tensor exists, else the reference ``StepInputs.host_lanes``.  ``QWEN4_FEED_FULL=1`` forces the reference."""
         if not self._tables_created or os.environ.get("QWEN4_FEED_FULL") == "1":
-            return si.host_lanes
+            if getattr(self.chain, "pidx", None) is None:
+                return si.host_lanes
+            extra = host_feed.LaneTables(si, host_feed.PIDX_NAMES)
+
+            def with_pidx(
+                lane_pos, **kw
+            ):  # IDX: the reference tables have no counterpart for the paged-index inputs; the first feed creates every step-input tensor (before any capture)
+                d = si.host_lanes(lane_pos, **kw)
+                d.update(extra(lane_pos, **kw))
+                return d
+
+            return with_pidx
         key = (id(cos), id(si.s.rm))  # one LaneTables per row map (a paged pair has its own)
         if self._fast_tables is None or key not in self._fast_tables:
             names = host_feed.used_inputs(self.chain)

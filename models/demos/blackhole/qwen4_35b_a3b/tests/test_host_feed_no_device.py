@@ -105,6 +105,9 @@ def test_used_inputs_per_chain_configuration():
     for kw in (dict(fused=False), dict(idx_tail=False), dict(idx_fast=False), dict(kv_mode="slab")):
         assert used_inputs(chain(**kw)) is None  # not analysed: every table is fed
     assert used_inputs(chain()) <= SUPPORTED
+    # IDX: a chain with a paged index also reads the writer tile ids and the scorer's valid rows / bound (flag off: exactly the 8 tables above)
+    assert used_inputs(chain(pidx=object())) == used_inputs(chain()) | {"it_tile", "valid_rows", "bound"}
+    assert used_inputs(chain(pidx=None)) == used_inputs(chain())
 
 
 def test_used_inputs_cover_every_read_of_the_fused_chain():
@@ -114,7 +117,9 @@ def test_used_inputs_cover_every_read_of_the_fused_chain():
 
     read = set(re.findall(r'I\["(\w+)"\]', inspect.getsource(qs.QsaChipStock.steps)))
     # reads of the idx_tail / idx_fast / kv_mode "row" / seg_mask / mt_live variant; the others sit in branches the chain does not take (checked by used_inputs' conditions)
-    taken = used_inputs(chain(seg_mask=False, mask_out=True))
+    taken = used_inputs(
+        chain(seg_mask=False, mask_out=True, pidx=object())
+    )  # pidx set: the paged-index reads (it_tile, valid_rows) count too
     legacy = {
         "cosb",
         "sinb",

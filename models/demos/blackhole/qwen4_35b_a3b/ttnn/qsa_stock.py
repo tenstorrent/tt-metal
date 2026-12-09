@@ -26,7 +26,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_idx, qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import (  # dm = main's decode_matmul.py loaded in place
     DTYPES,
     dm,
@@ -520,6 +520,7 @@ class QsaChipStock:
         sink_x=None,
         tail_fuse=False,
         one_index=False,
+        pidx=None,
     ):
         self.dev, self.s, self.row0, self.chunk, self.idx_gather = dev, s, row0, sdpa_chunk, idx_gather
         # lane = (user, row): rows_per_user = 2 (MTP k=1) puts a user's rows n, n+1 on the adjacent lanes row0 + 2u, row0 + 2u + 1; ``s.users`` stays the number
@@ -678,6 +679,23 @@ class QsaChipStock:
         # ---- per-step inputs (device tensors refreshed in place)
         self.hidden = ttnn.from_torch(torch.zeros(1, 1, TILE, s.hidden).bfloat16(), **tile_bf)
         self.inp: dict = {}
+        # ---- IDX (QWEN4_PAGED_IDX): the index cache is the paged pool ``pidx.alloc_pool``; every refusal here, at build time
+        self.pidx = pidx
+        if pidx is not None:
+            if not (fused and idx_tail and kv_mode == "row" and seg_mask and self.mt_live and s.rm.paged):
+                raise ValueError(
+                    "the paged index needs the FAST chain on a paged KV pool: fused + idx_tail + kv_mode 'row' + seg_mask + mt_live"
+                )
+            if self.tail_fuse or self.one_index:
+                raise ValueError("the paged index writer (tile_ids) is not wired to TAILFUSE / ONE_INDEX")
+            if self.nl >= TILE:
+                raise ValueError(
+                    f"the paged index scorer pads {self.nl} lane rows to {TILE}: needs fewer than {TILE} lanes"
+                )
+            self.s1_width = paged_idx.s1_width(s.block_rows)
+            pidx.score_buf(
+                dev, self.nl, self.s1_width
+            )  # the shared S1 output: allocated here, before any trace capture
         # ---- state
         if s.rm.paged and kv_mode != "row":
             raise ValueError("paged KV needs kv_mode 'row' (the 32-row slab writer addresses a static slab)")
@@ -696,8 +714,11 @@ class QsaChipStock:
         self.kv_flat = ttnn.experimental.view(self.kv, (1, 1, kv_shape[1] * kv_shape[2], self.kv_cols))
         if self.ks:
             self._init_ksplit(dev, w_scale=s.head_dim**-0.5)
-        self.idx = ttnn.from_torch(torch.zeros(s.users, 1, s.block_rows, s.idx_dim).bfloat16(), **tile_bf)
-        self.idx_flat = ttnn.experimental.view(self.idx, (1, 1, s.users * s.block_rows, s.idx_dim))
+        if pidx is not None:  # paged index: ``idx`` IS the pool [pages, 1, 32, 128]; no flat slab view
+            self.idx, self.idx_flat = pidx.alloc_pool(dev), None
+        else:
+            self.idx = ttnn.from_torch(torch.zeros(s.users, 1, s.block_rows, s.idx_dim).bfloat16(), **tile_bf)
+            self.idx_flat = ttnn.experimental.view(self.idx, (1, 1, s.users * s.block_rows, s.idx_dim))
         self.ring = ttnn.from_torch(torch.zeros(1, s.users, TILE, s.idx_dim).bfloat16(), **tile_bf)
         self.staging = ttnn.from_torch(
             torch.zeros(1, TILE if fused else s.users, TILE, 2 * s.head_dim).bfloat16(), **tile_bf
@@ -761,6 +782,10 @@ class QsaChipStock:
 
     def load_history(self, keys, values, raw_blocks):
         """keys/values [U,1,S,D] post-RoPE bf16, raw_blocks [U,S//ratio,Dk] compressed index keys (post norm/RoPE) of the complete blocks."""
+        if self.pidx is not None:
+            raise NotImplementedError(
+                "load_history writes the static index slab; the paged index is written by prefill / decode"
+            )
         s = self.s
         hist = keys.shape[2]
         if hist > s.ctx - 1:  # audit 2 F2-2: rows [0, hist) must stay below the all-zero dummy row ctx - 1 of user 0
@@ -966,6 +991,10 @@ class QsaChipStock:
             self._free("scores")
 
         def mask_topk():
+            if self.pidx is not None:  # IDX: the one top-k seam (the scorer masked the columns >= valid_rows with NEG)
+                T["ids"] = paged_idx.topk(T["sel"], s.topk)
+                self._free("sel")
+                return
             if self.seg_mask:  # the length mask was applied by segment_rows
                 T["ids"] = ttnn.experimental.topk_large_indices(T["sel"], k=s.topk)
                 self._free("sel")
@@ -1144,6 +1173,10 @@ class QsaChipStock:
                     self.idx,
                 )
                 kw = dict(eps=self.eps, index_q_first=o_iq // TILE, index_k_first=o_ik // TILE)
+                if (
+                    self.pidx is not None
+                ):  # IDX: each lane writes its block row into the tile (page) of the host-fed ``it_tile``
+                    kw["tile_ids"] = I["it_tile"]
                 fuse = self.tail_fuse
 
                 def launch(lanes, *, user_of=None, query=True, heads=ih, rpu=1):
@@ -1222,6 +1255,24 @@ class QsaChipStock:
                     pipelined=self.sel_pipe,
                 )
                 self._free("ids")
+
+            def f_s1_score():  # IDX: S1 (v1) over the lanes' pages, logical column order, WITHOUT the live bound (a stock top-k over the full row would pick stale columns)
+                T["scores"] = qsa_q4.index_score_paged(
+                    T["iqr"],
+                    self.index_gate,
+                    self.idx,
+                    self.pidx.table.table,
+                    I["valid_rows"],
+                    self.pidx.score_buf(self.dev, self.nl, self.s1_width),
+                    lanes=self.nl,
+                    row0=self.row0,
+                    segments=1,
+                )
+                self._free("iqr")
+
+            def f_s1_sel():  # [nl, 1, 1, W] (the shared persistent score buffer: never freed here) -> [1, 1, 32, W], the rows of the stock top-k (dead rows: zeros, their ids are never read)
+                r = ttnn.reshape(T.pop("scores"), (1, 1, self.nl, self.s1_width))
+                T["sel"] = ttnn.pad(r, [(0, 0), (0, 0), (0, TILE - self.nl), (0, 0)], 0.0, memory_config=DRAM)
 
             def f_main_tail():
                 if self.kv_mode == "row":
@@ -1302,11 +1353,13 @@ class QsaChipStock:
                     ("ring_update", f_ring_update if self.idx_fast else ring_update),
                     ("pool_write", pool_write),
                 ]
+            score_steps = [("score", score), ("gather_diag", f_gather_diag if self.idx_fast else gather_diag)]
+            if self.pidx is not None:
+                score_steps = [("score", f_s1_score), ("gather_diag", f_s1_sel)]
             return [
                 ("proj", proj),
                 *index_steps,
-                ("score", score),
-                ("gather_diag", f_gather_diag if self.idx_fast else gather_diag),
+                *score_steps,
                 ("mask_topk", mask_topk),
                 ("select_row", f_select_row),
                 ("main_tail", f_main_tail),
@@ -1347,7 +1400,7 @@ class QsaChipStock:
         for x in (
             self.kv_flat,
             self.kv,
-            self.idx_flat,
+            *(() if self.idx_flat is None else (self.idx_flat,)),
             self.idx,
             self.ring,
             self.staging,
