@@ -40,15 +40,16 @@ enum class CheckpointState : int {
     COMPLETED = 2,
 };
 
+/// A runtime milestone the launcher recognizes.
+enum class RuntimeCheckpoint { MPI_INITIALIZATION };
+
 /// A stable milestone identifier assigned by the workload.
 enum class ApplicationCheckpointId : std::uint32_t {};
 
 /// Returns true when the report was written to the local wrapper pipe.
+bool checkpoint(RuntimeCheckpoint milestone, CheckpointState state, std::string_view detail = {});
 bool checkpoint(
     ApplicationCheckpointId id, CheckpointState state = CheckpointState::REACHED, std::string_view detail = {});
-
-// The MPI runtime reports entry and return around MPI_Init_thread.
-bool report_mpi_initialization(CheckpointState state);
 
 /// Record the first local failure and report it if wrapped. Returns false after a failure or STOP.
 bool fail(int code, const std::string& reason);

@@ -2196,6 +2196,7 @@ class TestJobOwnership:
         "started, init_delay, timeout, expected_rc",
         [
             pytest.param(2, None, 1.5, 242, id="case=rank_missing"),
+            pytest.param(3, None, 1.5, 0, id="case=all_started"),
             pytest.param(3, 0, 1.5, 0, id="case=mpi_initialized"),
             pytest.param(3, 1, 1.5, 242, id="case=shared_budget"),
             pytest.param(2, None, 0, 0, id="case=disabled"),
@@ -2220,6 +2221,16 @@ class TestJobOwnership:
                     dict(code=m.ReportCode.MPI_INITIALIZATION, rank=0, host="h0", checkpoint_state=state)
                 )
                 commands.extend([f"sleep {init_delay}", f"echo {shlex.quote('[tt-run-rank] report ' + frame)} >&2"])
+        if init_delay == 0:
+            # An unfinished application milestone with ID 702 must not keep MPI startup pending.
+            app = dict(
+                code=m.ReportCode.APPLICATION_CHECKPOINT,
+                checkpoint_id=int(m.ReportCode.MPI_INITIALIZATION),
+                checkpoint_state=m.CheckpointState.ENTERED,
+                rank=0,
+                host="h0",
+            )
+            commands.append(f"echo {shlex.quote('[tt-run-rank] report ' + json.dumps(app))} >&2")
         if not init_delay:
             commands.append("exec sleep 2.5")  # the workload can outlive a completed or disabled startup deadline
         checkpoints = []
@@ -2234,7 +2245,10 @@ class TestJobOwnership:
             )
         )
         assert rc == expected_rc, text
+        if timeout:
+            assert {r.rank for r in checkpoints if r.code == m.ReportCode.PROGRAM_STARTED} == set(ranks)
         if init_delay == 0:
+            assert any(r.code == m.ReportCode.APPLICATION_CHECKPOINT for r in checkpoints), text
             assert [r.checkpoint_state for r in checkpoints if r.code == m.ReportCode.MPI_INITIALIZATION] == [
                 m.CheckpointState.ENTERED,
                 m.CheckpointState.COMPLETED,
@@ -3230,9 +3244,13 @@ class TestRankReport:
             detail="same display text",
         )
         assert m.RankReport.from_json(json.dumps(frame)).checkpoint_id is None
-        for checkpoint_id in (0, 17, 0xFFFFFFFF):
+        # An application may choose a number that is also a runtime report code.
+        for checkpoint_id in (0, 17, int(m.ReportCode.MPI_INITIALIZATION), 0xFFFFFFFF):
             report = m.RankReport.from_json(json.dumps(dict(frame, checkpoint_id=checkpoint_id)))
-            assert report.checkpoint_id == checkpoint_id
+            assert report.code == m.ReportCode.APPLICATION_CHECKPOINT and report.checkpoint_id == checkpoint_id
+        runtime = dict(frame, code=m.ReportCode.MPI_INITIALIZATION)
+        assert m.RankReport.from_json(json.dumps(runtime)).checkpoint_id is None
+        assert m.RankReport.from_json(json.dumps(dict(runtime, checkpoint_id=17))) is None
         for invalid in (-1, 2**32, True, "17", None):
             assert m.RankReport.from_json(json.dumps(dict(frame, checkpoint_id=invalid))) is None
 

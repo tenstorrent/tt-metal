@@ -11,11 +11,14 @@ Both headers are private to the source tree. The TT-Metal `distributed` target a
 its include path and builds the report codec. Other in-tree workloads using the control API add `tools/scaleout`
 to their private include path and link to `TT::Metalium`.
 
-To send progress from a workload, call `rank_control::checkpoint()`. MPI context uses
-`rank_control::report_mpi_initialization()` around `MPI_Init_thread`. Rank control writes to the workload's
-local `tt-run-rank` pipe. The wrapper supplies the rank and host. It sends application checkpoints to the guard
-over PMIx when available. For MPI initialization checkpoints and as a fallback, `tt-run` relays the wrapper's report
-to the guard.
+Both the MPI context and application code report progress with `rank_control::checkpoint()`. The MPI context
+passes `RuntimeCheckpoint::MPI_INITIALIZATION` with `ENTERED` before `MPI_Init_thread` and `COMPLETED` when the
+call returns. Applications pass their own `ApplicationCheckpointId`.
+
+Both overloads write to the workload's local `tt-run-rank` pipe. The wrapper adds the rank and host. For MPI
+initialization, the wrapper emits the report on stderr and `tt-run` relays it to `tt-run-guard` on stdin. The
+guard uses those states to identify ranks still initializing at the startup deadline. For application checkpoints,
+the wrapper uses PMIx when available and the stderr relay as a fallback.
 
 Constructing or encoding a `RankReport` only prepares a message. Rank control owns the workload's connection
 to its wrapper. Each reader of peer exits can keep its own cursor.
