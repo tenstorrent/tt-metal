@@ -36,6 +36,7 @@ namespace llk::llk_lib
 
 constexpr float vec_softplus_poly_boundary = 5.0f; ///< BF16: residual polynomial on [0, 5], 0 above
 constexpr float vec_softplus_fp32_boundary = 2.0f; ///< FP32: residual polynomial on [0, 2], exp tail above
+constexpr int vec_softplus_inf_bits        = 0x7F800000; ///< +inf's bit pattern: a non-negative datum above it is a NaN
 constexpr float vec_softplus_exp_min_arg   = -127.0f; ///< FP32 exp tail: its argument is clamped here (exp underflows to 0 well before)
 
 // FP32 residual polynomial: f(a) = ln(1+exp(-a)) on [0, 2], degree 8 (relative-error minimax by Lawson iteration;
@@ -209,6 +210,16 @@ inline void vec_softplus_row(B beta, BR beta_reciprocal, T threshold, C0 c0, C1 
         {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
+        // NaN in, NaN out (llk-regen U09 TI-7). A -NaN ranks below every value in the SFPU's sign-magnitude order, so
+        // it takes this branch (t <= threshold) and the clamps above (max(t, 0), max(-a, -127)) turn it into 0.
+        // a = |t| is then +NaN; its bits are above +inf's, a plain integer compare since a's sign is clear. The
+        // result is a itself: the input's payload with the sign cleared (0xffc00000 -> 0x7fc00000, the +qNaN LLK 1.0
+        // returns). A +NaN never gets here (it ranks above the threshold) and keeps its Dest bits.
+        v_if (sfpi::as<sfpi::vInt>(a) > vec_softplus_inf_bits)
+        {
+            result = a;
+        }
+        v_endif;
         sfpi::dst_reg[0] = result;
     }
     v_endif;
