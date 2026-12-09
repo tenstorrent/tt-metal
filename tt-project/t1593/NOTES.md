@@ -131,7 +131,7 @@ coordinator, 00:55 EST): soak stopped 00:38 EST, 32 of 32 chips read 00:40 EST, 
   TEXT.first (only on a fail), CMP-text.txt (beside blx04's job 371, data/t1526/out/flashon-x1574t, read only: rung
   73728, latent 73e4c51f503360d3), chain/x*.log.
 
-## Run 6155 (2026-12-09 04:10-04:30 EST): the text clip at tip 77a54c85f2b5 passed; hand-off done
+## Run 6155 (2026-12-09 04:08-04:20 EST): the text clip at tip 77a54c85f2b5 passed; hand-off done
 - text1593 ended rc 0 (TEXT_DONE 19a48c1a9eed018a at 04:06:37 EST). Job x1-084209 (04:04:23-04:06:23 EST, tree
   77a54c85f2b5 on build-a29b7b89691c, load 31.39 at its start): exit code 0, rung 73728 (buckets_seen [73728],
   MiniMaxH3FlashPipeline, 6 forwards, dynamic_length false), encoder 0.25 s, denoise 12.28 s (2.028 s a forward),
