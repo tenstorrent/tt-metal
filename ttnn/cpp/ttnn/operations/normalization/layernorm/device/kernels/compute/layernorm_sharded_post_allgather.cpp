@@ -234,7 +234,8 @@ void kernel_main() {
         add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(dfb_eps);
         add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(dfb_eps, 0, dst0);
         rsqrt_tile_init();
-        rsqrt_tile(dst0);
+        // The reduced statistic is a column vector, so only the two left faces hold data.
+        rsqrt_tile(dst0, VectorMode::C);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(dst0, dfb_stats_reduced);
@@ -258,7 +259,8 @@ void kernel_main() {
         add_tiles(dfb_var, dfb_eps, 0, 0, dst0);
         tile_regs_wait();
         rsqrt_tile_init();
-        rsqrt_tile(dst0);
+        // The reduced statistic is a column vector, so only the two left faces hold data.
+        rsqrt_tile(dst0, VectorMode::C);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(dst0, dfb_stats_reduced);
