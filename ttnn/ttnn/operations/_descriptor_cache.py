@@ -199,7 +199,6 @@ BUILDERS = [
     ("aten_strided_copy.aten_strided_copy", "create_row_shuffle_descriptor"),
     ("aten_strided_copy.aten_strided_copy", "create_row_light_descriptor"),
     ("aten_typecast.aten_typecast", "create_program_descriptor"),
-    ("aten_unary.aten_unary", "create_program_descriptor"),
     ("aten_where.aten_where", "create_program_descriptor"),
     ("aten_conv2d.conv2d_nhwc", "create_program_descriptor"),
 ]
