@@ -92,7 +92,8 @@ log `tt-project/state/runs/5899/step1553d.log`.
 | A_r2va, _2k, _direct, A_ref2va | 124 | 1.07-1.17, at most 2/5 | 1.05-1.16 | too short and slow to tell |
 
 `region1553.py` on A_h3_direct_768p (a person on a ship's bridge, light streaks in the window, no pan): at frame
-161 the ratio is 1.9-2.2 in 9 of 12 cells of a 3x4 grid, at 209 1.25-2.2 in all 12, at 185 uneven (0.8-6.6).
+161 the ratio is 1.9-2.4 in 9 of 12 cells of a 3x4 grid, at 209 1.25-2.2 in all 12 (but the picture hardly
+moves there: cell differences about 0.1 grey level), at 185 uneven (0.8-6.6).
 Strip: `/home/smarton/fasth3/data/t1553/authors-h3direct768-f183-186.jpg`. A hint that the authors' code makes
 it too (same period, same clean first 2.5 s), not a proof: the scene's own light pulses could do it.
 
