@@ -292,15 +292,16 @@ std::vector<uint32_t> ParallelismContext::cp_token_order(uint32_t seq_len) const
 }
 
 std::unique_ptr<ttnn::distributed::TensorToMesh> ParallelismContext::sequence_mapper(
-    const ttnn::distributed::MeshDevice& mesh_device, uint32_t seq_dim) const {
+    ttnn::distributed::MeshDevice& mesh_device, uint32_t seq_dim) const {
     TT_FATAL(!m_ddp_axis.has_value(), "The CP batch layout does not support data parallelism yet");
-    using Config = ttnn::distributed::MeshMapperConfig;
-    ttsl::SmallVector<Config::Placement> placements(mesh_device.shape().dims(), Config::Replicate{});
     if (m_cp_axis.has_value()) {
-        placements[m_cp_axis.value()] = Config::Shard{static_cast<int>(seq_dim)};
+        return ttnn::distributed::shard_tensor_to_mesh_mapper(
+            mesh_device, static_cast<int>(seq_dim), static_cast<int>(m_cp_axis.value()));
     }
-    return std::make_unique<ttnn::distributed::TensorToMesh>(
-        ttnn::distributed::TensorToMesh::create(mesh_device, Config{.placements = placements}));
+    using Config = ttnn::distributed::MeshMapperConfig;
+    return ttnn::distributed::create_mesh_mapper(
+        mesh_device,
+        Config{.placements = ttsl::SmallVector<Config::Placement>(mesh_device.shape().dims(), Config::Replicate{})});
 }
 
 [[nodiscard]] const ParallelismContext& AutoContext::get_parallelism_context() const {

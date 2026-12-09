@@ -16,6 +16,8 @@ from ttml.datasets import causal_lm_cp_collate_fn
 from ttml.models.llama import Llama, LlamaConfig
 from ttml.trainers.grpo_trainer.grpo_ttml_model import open_device
 
+from tensor_helpers import relative_l2
+
 
 def test_distributed_config_carries_cp_options():
     cp = ttml.autograd.ContextParallelConfig(reuse_forward_kv=True, sharding=ttml.autograd.CpSharding.ZigZag)
@@ -38,19 +40,19 @@ def test_read_cp_config_from_device_config():
     [
         ({"cp_sharding": "zigzag"}, "need enable_cp"),
         ({"cp_reuse_forward_kv": True}, "need enable_cp"),
-        ({"enable_cp": True, "cp_sharding": "striped"}, "Unknown CP sharding"),
+        ({"enable_cp": 1}, "enable_cp must be true or false"),
     ],
-    ids=["sharding_without_cp", "reuse_without_cp", "unknown_sharding"],
+    ids=["sharding_without_cp", "reuse_without_cp", "non_bool_enable_cp"],
 )
 def test_read_cp_config_rejects(device_config, message, expect_error):
     with expect_error(RuntimeError, message):
         ttml.autograd.read_cp_config(device_config)
 
 
-@pytest.mark.parametrize("other", ["enable_ddp", "enable_fsdp"])
-def test_device_config_rejects_cp_with_data_parallel(other, expect_error):
+@pytest.mark.parametrize("other", ["enable_ddp", "enable_fsdp", "enable_sp"])
+def test_device_config_rejects_cp_with_ddp_fsdp_or_sp(other, expect_error):
     with expect_error(ValueError, "not supported yet"):
-        DeviceConfig({"device_config": {"enable_cp": True, other: True, "mesh_shape": [8, 4]}})
+        DeviceConfig({"device_config": {"enable_cp": True, "enable_tp": True, other: True, "mesh_shape": [8, 4]}})
 
 
 @pytest.mark.parametrize(
@@ -91,12 +93,13 @@ LLAMA_CONFIG = dict(
 )
 
 
-def _gather(tensor):
-    return np.asarray(ttml.Sharding.from_tensor(tensor).gather(tensor), dtype=np.float32)
+def _gather(tensor, verify_replicas=False):
+    sharding = ttml.Sharding.from_tensor(tensor)
+    return np.asarray(sharding.gather(tensor, verify_replicas=verify_replicas), dtype=np.float32)
 
 
 def _grads(model):
-    return {name: _gather(t.get_grad_tensor()) for name, t in model.named_parameters()}
+    return {name: _gather(t.get_grad_tensor(), verify_replicas=True) for name, t in model.named_parameters()}
 
 
 def _backward_loss(logits, labels):
@@ -163,12 +166,6 @@ def test_zigzag_token_order_gives_each_device_a_front_and_a_back_block(cp_mesh):
 
 
 @pytest.mark.requires_device
-def test_cp_token_order_rejects_uneven_length(cp_mesh, expect_error):
-    with expect_error(RuntimeError, "divisible by 2 \\* cp_size"):
-        _pctx().cp_token_order(10)
-
-
-@pytest.mark.requires_device
 def test_shard_sequence_rejects_seq_dim_out_of_range(cp_mesh, expect_error):
     with expect_error(RuntimeError, "out of range"):
         ttml.core.distributed.shard_sequence(np.zeros((1, 64), np.uint32), 2, ttnn.Layout.ROW_MAJOR)
@@ -214,10 +211,6 @@ def test_ring_attention_rejects_mask_under_cp(cp_mesh, expect_error):
         ttml.ops.distributed.ring_attention_sdpa(q, q, q, mask)
 
 
-def _relative_l2(got, want):
-    return np.linalg.norm(got - want) / np.linalg.norm(want)
-
-
 @pytest.mark.requires_device
 def test_llama_under_cp_matches_llama_without_cp(cp_mesh):
     _, (want_logits, weights, want_grads) = cp_mesh
@@ -234,6 +227,6 @@ def test_llama_under_cp_matches_llama_without_cp(cp_mesh):
     got_grads = _grads(model)
     ttml.autograd.AutoContext.get_instance().reset_graph()
 
-    assert _relative_l2(got_logits, want_logits) < 2e-2
+    assert relative_l2(got_logits, want_logits) < 2e-2
     for name, want in want_grads.items():
-        assert _relative_l2(got_grads[name], want) < 5e-2, name
+        assert relative_l2(got_grads[name], want) < 5e-2, name

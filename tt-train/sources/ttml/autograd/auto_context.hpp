@@ -87,7 +87,7 @@ public:
 
     // Mapper for a batch tensor in cp_token_order: seq_dim sharded over the CP axis, replicated on the other axes.
     [[nodiscard]] std::unique_ptr<ttnn::distributed::TensorToMesh> sequence_mapper(
-        const ttnn::distributed::MeshDevice& mesh_device, uint32_t seq_dim) const;
+        ttnn::distributed::MeshDevice& mesh_device, uint32_t seq_dim) const;
 
 private:
     std::optional<uint32_t> m_ddp_axis = std::nullopt;

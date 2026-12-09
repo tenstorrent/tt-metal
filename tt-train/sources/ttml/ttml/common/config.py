@@ -53,8 +53,8 @@ class DeviceConfig:
         replicate = [] if replicate is None else replicate
         _compile_replicate_patterns(replicate, what="device_config.fsdp_replicate_params")
         self.fsdp_replicate_params = list(replicate)
-        if self.enable_cp and (self.enable_ddp or self.enable_fsdp):
-            raise ValueError("enable_cp runs alone or with enable_tp; DDP and FSDP with CP are not supported yet")
+        if self.enable_cp and (self.enable_ddp or self.enable_fsdp or self.enable_sp):
+            raise ValueError("enable_cp runs alone or with enable_tp; DDP, FSDP and SP with CP are not supported yet")
 
     def total_devices(self) -> int:
         """Get total number of devices in mesh.

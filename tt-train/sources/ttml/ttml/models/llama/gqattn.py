@@ -10,15 +10,11 @@ from typing import Callable, Optional
 
 import ttnn
 import ttml
+from ttml._mesh import context_parallel_axis
 from ttml.common.utils import scaled_dot_product_attention_auto
 from ttml.modules import AbstractModuleBase, LinearLayer, ColumnParallelLinear, RowParallelLinear, RunMode
 
 from ttml.parallel import TPStrategy
-
-
-def _cp_enabled() -> bool:
-    ctx = ttml.autograd.AutoContext.get_instance()
-    return ctx.is_parallelism_context_initialized() and ctx.get_parallelism_context().is_cp_enabled()
 
 
 class GroupedQueryAttention(AbstractModuleBase):
@@ -62,7 +58,7 @@ class GroupedQueryAttention(AbstractModuleBase):
         self.embedding_size = embedding_size
         self.dropout_prob = dropout
         self.rope_params = rope_params
-        if _cp_enabled():
+        if context_parallel_axis() is not None:
             if use_composite_sdpa:
                 raise ValueError("use_composite_sdpa is not supported under context parallelism")
             self.sdpa_op = ttml.ops.distributed.ring_attention_sdpa

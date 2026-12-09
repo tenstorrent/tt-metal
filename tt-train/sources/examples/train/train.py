@@ -479,8 +479,6 @@ def run_training(
     device_cfg: DeviceConfig,
 ) -> None:
     """Build dataset/model/optimizer/callbacks/trainer from configs + CLI overrides, then run training."""
-    if device_cfg.enable_cp:
-        init_context_parallel(device_cfg, model_cfg.model_type)
     mem_guard = None
     if args.track_memory:
         # Open the capture here so the setup snapshots below land in one session; held for the
@@ -504,6 +502,8 @@ def run_training(
             resume_step, model_cfg = peek_checkpoint(resume_path)
         except Exception:
             resume_path = None
+    if device_cfg.enable_cp:
+        init_context_parallel(device_cfg, model_cfg.model_type)
 
     # model_cfg is now final (the checkpoint's on resume), so build the dataset from its
     # seq_len — dataset windowing must match the model and collate_fn(seq_len=...) below.

@@ -111,7 +111,7 @@ Device mesh and distributed training configuration.
 - For DDP: batch_size must be divisible by number of DDP devices
 - For TP: vocab_size is automatically rounded up to be divisible by (num_devices * 32)
 - For SP: the sequence length must be divisible by (TP devices * 32)
-- For CP: runs alone or with TP (not DDP or FSDP) on an even CP axis of at least 2 devices; training runs at `max_sequence_length`, which `zigzag` needs divisible by 2 * cp
+- For CP: runs alone or with TP (not DDP, FSDP or SP) on an even CP axis of at least 2 devices; training runs at `max_sequence_length`, which must be divisible by cp (`contiguous`) or by 64 * cp (`zigzag`)
 
 ### Device Mesh Shapes
 - Single-device (N150, P150): [1, 1]

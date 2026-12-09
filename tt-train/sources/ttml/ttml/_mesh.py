@@ -270,11 +270,18 @@ def sync_gradients(
         param.set_grad(ttnn.typecast(param.get_grad(), dtype))
 
 
-def _check_cp_axis(m: Mesh | None) -> None:
+def context_parallel_axis() -> int | None:
+    """The parallelism context's CP mesh axis, or None when CP is off."""
     ctx = ttml.autograd.AutoContext.get_instance()
     if not ctx.is_parallelism_context_initialized() or not ctx.get_parallelism_context().is_cp_enabled():
+        return None
+    return ctx.get_parallelism_context().get_cp_axis()
+
+
+def _check_cp_axis(m: Mesh | None) -> None:
+    cp_axis = context_parallel_axis()
+    if cp_axis is None:
         return
-    cp_axis = ctx.get_parallelism_context().get_cp_axis()
     if m is None or not m.has_axis("cp") or m.axis_index("cp") != cp_axis:
         raise ValueError(
             f"sync_gradients averages over the mesh axis named 'cp', but context parallelism runs on mesh axis "

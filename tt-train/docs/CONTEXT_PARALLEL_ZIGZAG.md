@@ -1,6 +1,7 @@
 # Zig-zag load balancing for causal context parallelism
 
-Opt-in: `ContextParallelConfig::sharding = CpSharding::ZigZag`. The default is `Contiguous`.
+Opt-in: `cp_sharding: zigzag` in `device_config`, or `ContextParallelConfig::sharding = CpSharding::ZigZag` in C++. The
+default is `Contiguous`.
 
 ## 1. Problem
 

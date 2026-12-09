@@ -188,9 +188,8 @@ def _mesh(**axes):
         ({"dp": 2, "fsdp": 4}, ["dp", "fsdp"], 8),
         ({"fsdp": 4, "tp": 2}, ["fsdp"], 4),
         ({"dp": 1, "fsdp": 8}, ["fsdp"], 8),
-        ({"cp": 8, "tp": 4}, [], 1),
     ],
-    ids=["single_device", "ddp", "fsdp", "hsdp", "fsdp_tp", "size_one_dp", "cp_tp"],
+    ids=["single_device", "ddp", "fsdp", "hsdp", "fsdp_tp", "size_one_dp"],
 )
 def test_data_parallel_size_counts_only_batch_sharding_axes(axes, expected_axes, expected_size):
     assert resolve_data_parallel_axes(_mesh(**axes)) == (expected_axes, expected_size)

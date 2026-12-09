@@ -400,7 +400,6 @@ void py_module(nb::module_& m) {
 
     {
         auto py_distributed_config = static_cast<nb::class_<DistributedConfig>>(m.attr("DistributedConfig"));
-        py_distributed_config.def(nb::init<>());
         py_distributed_config.def(
             "__init__",
             [](DistributedConfig* self, bool enable_ddp, bool enable_tp, std::optional<ContextParallelConfig> cp) {
@@ -431,8 +430,8 @@ void py_module(nb::module_& m) {
         py_cp_config.def_rw("sharding", &ContextParallelConfig::sharding, "How the sequence is split over the CP axis");
         m.def(
             "read_cp_config",
-            [](nb::object device_config) {
-                return read_cp_config(ttml::nanobind::util::obj_to_yaml(std::move(device_config)));
+            [](nb::dict device_config) {
+                return read_cp_config(ttml::nanobind::util::obj_to_yaml(device_config));
             },
             nb::arg("device_config"),
             "Context-parallel options from a device_config dict (enable_cp, cp_sharding, cp_reuse_forward_kv); "
