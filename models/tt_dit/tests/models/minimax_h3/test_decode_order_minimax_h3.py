@@ -201,7 +201,7 @@ def test_a_listed_job_asked_as_grid_points_decodes_at_32(monkeypatch):
     """`VAE_TILE_OVERLAP_32` counts forwards, a request counts grid points, one more: the listed 4-forward ErosMax
     first+last-frame job, asked as `num_inference_steps=5`, decodes at 32 px, and the same job of 5 forwards at the
     VAE's own. So does the listed job once a low-res stage or a refine pass runs beside its forwards. Each of these
-    first+last-frame jobs decodes at each decoder op's own math fidelity."""
+    first+last-frame jobs decodes with HiFi4 on the decoder's attention, as every job does."""
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the refine case frees its stand-in prompt
     monkeypatch.delenv(pipeline_minimax_h3.VAE_DECODER_FIDELITY_ENV, raising=False)
 
@@ -223,7 +223,7 @@ def test_a_listed_job_asked_as_grid_points_decodes_at_32(monkeypatch):
             keyframe_anchors=("first", "last"),
         )
         assert pipeline.overlaps == [(overlap, False)], (forwards, passes)
-        assert pipeline.fidelities == [(None, False)], (forwards, passes)
+        assert pipeline.fidelities == [(pipeline_minimax_h3.ATTENTION_HIFI4, False)], (forwards, passes)
 
 
 def _ramp_clip(rise: float, num_frames: int = 20, height: int = 768, width: int = 1344) -> np.ndarray:

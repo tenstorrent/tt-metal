@@ -196,7 +196,6 @@ from .policy import (
     sol_ref_job_kind,
     sol_schedule,
     step_cache_default,
-    vae_decoder_own_fidelity,
     vae_tile_overlap,
     vae_tile_overlap_32_jobs,
     validate_request,
@@ -1267,7 +1266,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             # `vae_tile_overlap` lists); set, the strip stitch also packs every spare mesh column.
             decode_tile_overlap=int(os.environ[VAE_TILE_OVERLAP_ENV]) if VAE_TILE_OVERLAP_ENV in os.environ else None,
             # H3_VAE_DECODER_MM_FIDELITY: math fidelity of the decoder blocks' matmuls and attention, set per job.
-            decoder_matmul_fidelity=self._decoder_fidelity(()),
+            decoder_matmul_fidelity=self._decoder_fidelity(),
         )
         self._vae.load_state(self._read_safetensors("vae"))
         if upscaler_file := os.environ.get(LOWRES_UPSCALER_ENV):
@@ -3339,7 +3338,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             latent_width,
             whole_schedule.num_inference_steps if one_pass else None,
         )
-        self._vae.decoder.set_matmul_fidelity(self._decoder_fidelity(keyframe_anchors))
+        self._vae.decoder.set_matmul_fidelity(self._decoder_fidelity())
         on_frames = self._decode_on_frames(
             on_video_frames,
             reference_kinds,
@@ -4582,21 +4581,21 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         picture = np.asarray(start_picture) if with_picture else None
         return ChromaRampTrim(height, on_video_frames, self._log, picture)
 
-    def _decoder_fidelity(self, keyframe_anchors: Sequence[str]) -> ttnn.MathFidelity | str | None:
-        """Math fidelity of the video decoder blocks for one job (`vae_decoder_own_fidelity`); None is each op's own,
+    def _decoder_fidelity(self) -> ttnn.MathFidelity | str | None:
+        """Math fidelity of the video decoder blocks (`VAE_DECODER_FIDELITY_ENV`); None is each op's own,
         `ATTENTION_HIFI4` HiFi4 on the attention only."""
-        if vae_decoder_own_fidelity(os.environ, keyframe_anchors):
+        value = os.environ.get(VAE_DECODER_FIDELITY_ENV, "").lower()
+        if value == "off":
             return None
-        if os.environ.get(VAE_DECODER_FIDELITY_ENV, "").lower() in ("", ATTENTION_HIFI4):
+        if value in ("", ATTENTION_HIFI4):
             return ATTENTION_HIFI4
         return math_fidelity_from_env(VAE_DECODER_FIDELITY_ENV, ttnn.MathFidelity.HiFi4)
 
-    def _warm_decode(self, latents: torch.Tensor, jobs: Sequence[Sequence[str]] = (("first", "last"), ())) -> None:
-        """Decode `latents` once at each decoder fidelity the jobs of those keyframe anchors can ask for
-        (`_decoder_fidelity`), so a served decode's fidelity compiles no program after the traces are captured."""
-        for fidelity in dict.fromkeys(self._decoder_fidelity(anchors) for anchors in jobs):
-            self._vae.decoder.set_matmul_fidelity(fidelity)
-            self._vae.decode(latents, output_type="yuv420")
+    def _warm_decode(self, latents: torch.Tensor) -> None:
+        """Decode `latents` once at the decoder fidelity a job sets (`_decoder_fidelity`), so a served decode's
+        fidelity compiles no program after the traces are captured."""
+        self._vae.decoder.set_matmul_fidelity(self._decoder_fidelity())
+        self._vae.decode(latents, output_type="yuv420")
 
     def _warm_vae_decode_overlap_32(self) -> None:
         """Decode each job `VAE_TILE_OVERLAP_32` lists for the loaded weights once at 32 px tile overlap, at its own
@@ -4611,7 +4610,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 (_, y_lengths, _), (_, x_lengths, _) = vae.decode_tile_grid(height // ratio, width // ratio)
                 if len(y_lengths) * len(x_lengths) <= self.mesh_device.get_num_devices():  # as `_warm_vae_decode`
                     latents = torch.zeros(1, config.latent_channels, num_latents, height // ratio, width // ratio)
-                    self._warm_decode(latents, (("first", "last"),))  # every listed job is a first + last one
+                    self._warm_decode(latents)
                     self._overlap_32_built |= {(num_latents, height, width)}
             finally:
                 vae.set_decode_tile_overlap(None)
