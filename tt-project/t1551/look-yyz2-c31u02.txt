@@ -1,0 +1,12 @@
+host bh-glx-803-c31u02 at 00:13:33Z nproc=64 load=10.78 15.04 16.15
+               total        used        free      shared  buff/cache   available
+Mem:             566          69         408           0          87         490
+/dev/nvme5n1    880G  106G  774G  12% /mnt/raid
+folders: 
+top memory holders:
+USER 0 GB %CPU% COMMAND
+root 1 GB 5.3% wekanode
+root 1 GB 99.9% wekanode
+root 1 GB 99.4% wekanode
+root 0 GB 2.2% trace-dumper
+root 0 GB 0.8% alloy

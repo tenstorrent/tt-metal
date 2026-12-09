@@ -1,0 +1,33 @@
+host bh-glx-803-c31u02 at 00:18:55Z nproc=64 load=2.77 6.81 12.16
+Mem:             566          69         408           0          87         490
+/dev/nvme5n1    880G  106G  774G  12% /mnt/raid
+ours: 
+raid top: cache home leftover-logs pip-cache quad-suite quad-suite-pool t t15206 t15322 t15323 tmp traytest-land-out-sudo traytest-t15101-32fbd171 traytest-t15372-461c33b0 traytest-t15372-47355c70 traytest-t15372-6f753be5 traytest-t15372-c12567b3 ttproject-cache 
+weka cores: 1 2 25 
+weka affinity:       1 0-63;      1 1;      1 2;
+top by cpu (pid user ni psr pcpu rss_mb comm args):
+4137033 root ni=0 cpu1 99.9% 1991M wekanode | /weka/wekanode --slot 1 --container-name client 
+4137034 root ni=0 cpu2 99.4% 1991M wekanode | /weka/wekanode --slot 2 --container-name client 
+5339 root ni=0 cpu37 7.3% 118M containerd | containerd -c /var/lib/rancher/rke2/agent/etc/containerd/config.toml 
+5466 root ni=0 cpu45 7.1% 159M kubelet | kubelet --volume-plugin-dir=/var/lib/kubelet/volumeplugins --file-check-frequency=5s --sync-frequency=30s --cloud-provider=external --config-dir=/var/lib/rancher/rke2/ag
+4137003 root ni=-5 cpu51 5.3% 2008M wekanode | /weka/wekanode --slot 0 --container-name client 
+7793 root ni=0 cpu56 2.7% 115M calico-node | calico-node -felix 
+1849 root ni=0 cpu49 2.4% 119M weka | /usr/bin/weka --agent 
+5094 root ni=0 cpu18 2.2% 526M trace-dumper | /weka/dumper/trace-dumper --histogram-interval 60 
+1461 root ni=19 cpu23 1.6% 0M kipmi0 | [kipmi0] 
+3798660 root ni=0 cpu16 1.5% 224M tt_telemetry_se | /tt-telemetry/build/bin/tt_telemetry_server --port=18080 --config=/etc/tt-telemetry/config.yaml 
+3558 root ni=0 cpu16 1.2% 70M trace-server | /weka/reader/trace-server --socket-address /var/run/trace-server.sock 
+11087 root ni=0 cpu24 0.8% 232M alloy | /bin/alloy run /etc/alloy/config.alloy --storage.path=/var/lib/alloy --server.http.listen-addr=0.0.0.0:12345 --server.http.ui-path-prefix=/ 
+1198 root ni=-1 cpu38 0.7% 123M systemd-journal | /lib/systemd/systemd-journald 
+10942 root ni=0 cpu53 0.7% 19M containerd-shim | /var/lib/rancher/rke2/data/v1.37.1-rke2r1-fce60b3fe2ba/bin/containerd-shim-runc-v2 -namespace k8s.io -id 767ebcb867988bf725baa55bfcdebc1decdfce90114e691cc30fa702
+3565 root ni=0 cpu12 0.6% 27M rotate_files.py | /usr/local/bin/python3-weka /weka/scripts/rotate_files.py 
+7123 nobody ni=0 cpu47 0.6% 28M node_exporter | /bin/node_exporter --path.procfs=/host/proc --path.sysfs=/host/sys --path.rootfs=/host/root --path.udev.data=/host/root/run/udev/data --web.listen-address=[0.0.0.
+6408 root ni=0 cpu30 0.5% 20M containerd-shim | /var/lib/rancher/rke2/data/v1.37.1-rke2r1-fce60b3fe2ba/bin/containerd-shim-runc-v2 -namespace k8s.io -id e590b8fcd8a476db4dacddfefaf7258bf9bf68b2e9e3ae29311be6ef9
+7084 root ni=0 cpu21 0.5% 19M containerd-shim | /var/lib/rancher/rke2/data/v1.37.1-rke2r1-fce60b3fe2ba/bin/containerd-shim-runc-v2 -namespace k8s.io -id 2e42a4abdc124094268dc164dd6b070525e24238019a68bdda99cb740
+12701 root ni=0 cpu36 0.5% 19M containerd-shim | /var/lib/rancher/rke2/data/v1.37.1-rke2r1-fce60b3fe2ba/bin/containerd-shim-runc-v2 -namespace k8s.io -id 75227d475b81d4f90e3e4b35fbc86b4cdd3c8ddff3d92174bcec32a1
+12983 1001 ni=0 cpu47 0.5% 31M tt-fabric-manag | tt-fabric-manager-agent --host-id bh-glx-803-c31u02 --advertise-address 10.42.71.142:50053 
+2998864 root ni=0 cpu35 0.5% 0M kworker/u128:3- | [kworker/u128:3-ipv6_addrconf] 
+5289 root ni=0 cpu7 0.4% 107M rke2 | /usr/local/bin/rke2 agent 
+busy cores (>20%, 1 s sample):
+1:100% 2:100% 
+users with processes:     981 root;     22 smarton;     11 65535;      6 nobody;      2 65532;      1 systemd-timesync;
