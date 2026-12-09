@@ -21,9 +21,10 @@ RUN_NAME="${MODEL}${VARIANT}"
 # Kimi-K3's and Kimi-K3.1's sc4 and sc1 are 4x4 stages, two per galaxy (their manifests' layout); their _8x4
 # configs keep the one-stage-per-galaxy layout for hand comparisons; K3.1's sc4_rr runs its sc4 stages on the
 # [RING,RING] carve. GLM-5.3's sc4 and sc1 are 8x4 stages; its _4x4 configs run 4x4 stages, two per galaxy, and its
-# _rr configs [RING,RING] 4x4 stages.
+# _rr configs [RING,RING] 4x4 stages. Mistral-Large-4 runs only as two 36-layer 4x4 stages on one galaxy.
 case "${MODEL}" in
   mistral4|gptoss120b) MODEL_CONFIGS="sc1" ;;
+  mistral_large_4)     MODEL_CONFIGS="sc1_4x4" ;;
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
@@ -338,6 +339,25 @@ case "${MODEL}" in
     # Demand a measurement: until perf_baselines.json has a kimi_k3_1 entry for the config, the gate otherwise
     # returns before reading the metrics, and a leg that measured nothing would pass green.
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
+    ;;
+  mistral_large_4)
+    # All 72 layers as two 36-layer 4x4 stages, one per tray half of one galaxy (the only binding the adapter
+    # accepts), bound by tt-run discovery as GLM-5.3's sc1_4x4. mistral_large_4_4x4.json holds the layout: SP=4 on
+    # mesh axis 0, 2560-token chunks, one slot. The golden is the adapter's prefill_trace_default, the serving
+    # capture whose 8192-token prompt the producer pushes; three whole chunks of it are pushed and PCC'd.
+    export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral_large_4_prefill_runner_kv}"
+    MANIFEST="${MANIFEST_DIR}/mistral_large_4_4x4.json"
+    # First run (bh-glx-120-b06u02, 130 W, 2026-12-09): min KVPE PCC 0.9943 on rank 0 and 0.9804 on rank 1 (layer 66's
+    # nope half; error grows with depth). 0.97 leaves ~0.01 for run-to-run spread, which one run does not measure.
+    PCC_THRESHOLD=0.97
+    # Three whole 2560-token chunks of the golden's 8192 rows: the request and the PCC compare window.
+    REQUEST_LEN=7680
+    CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
+    PP_4X4_HOSTS=1
+    PP_RANKS=2
+    ML4_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/prefill}"
+    PP_CACHE_DIR="${ML4_CACHE}/mistral_large_4_bh_16dev/4x4"
+    RUNNER_ENV="export PREFILL_TTNN_CACHE='${ML4_CACHE}';"
     ;;
   mistral4)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral4_pp4_kv}"

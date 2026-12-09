@@ -48,8 +48,8 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     name = "mistral_large_4"
     model_config = MistralLarge4Config
     hf_model_default = "/mnt/models/mistralai/Mistral-Large-4-1T-A52B"
-    # No TTNN weight cache exists for this model yet; set PREFILL_TTNN_CACHE (serving) or
-    # TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE (tests) to a writable dir.
+    # No default: set PREFILL_TTNN_CACHE (serving; run_multirank_pcc.sh sets the prepared Weka cache) or
+    # TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE (tests).
     ttnn_cache_default = ""
     # Start-up is cache-only: an incomplete cache is an error, never a build. The start-up builder
     # (weight_categories) reads the DeepSeek-V3 HF layout (model.safetensors, TtMoe gate and shared-expert
