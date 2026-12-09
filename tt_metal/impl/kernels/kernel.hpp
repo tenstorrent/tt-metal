@@ -12,6 +12,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "api/tt-metalium/workload/legacy/kernel_types.hpp"
@@ -19,6 +20,7 @@
 #include "api/tt-metalium/mesh/legacy/device.hpp"
 #include "impl/host_api/temp_quasar_api.hpp"
 #include "api/tt-metalium/experimental/offline_kernel_compile.hpp"
+#include <tt-metalium/experimental/metal2_host_api/fabric_mux_spec.hpp>
 #include <tt-metalium/workload/specification/scratchpad_spec.hpp>
 #include "impl/context/metal_context.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -201,9 +203,10 @@ struct ScratchpadBindingHandle {
     // Note this field does not affect kernel hash computation,
     // as the build artifact of 2 kernels with/without shared allocation is the same.
     //
-    // The ScratchpadSpecName serves as an identifier & does not carry specific meaning.
-    using AllocationIdentifier = ScratchpadSpecName;
-    std::optional<ScratchpadSpecName> shared_allocation_identifier;
+    // The name serves as an identifier & does not carry specific meaning: a ScratchpadSpecName for a user scratchpad,
+    // or a FabricMuxSpecName for the map of a fabric mux, so that the two never share an allocation.
+    using AllocationIdentifier = std::variant<ScratchpadSpecName, experimental::FabricMuxSpecName>;
+    std::optional<AllocationIdentifier> shared_allocation_identifier;
     std::optional<SRAMArenaSource> allocation_override;
     // Resolved reservation nodes, excluded from the kernel hash.
     // Invariant: Placement is non-empty and fixed for the Program's lifetime.
@@ -242,6 +245,20 @@ struct FabricConnectionBindingHandle {
     uint32_t words_per_target = 0;
     // The words of each node in the spec's links, on each device.
     FabricConnectionWordsByDevice words_by_device;
+};
+
+// Metal 2.0: per-kernel resolved fabric mux binding (KernelAdvancedOptions::FabricMuxBinding).
+// Emitted as a constexpr token in the `fabric_mux::v1::` or `fabric_mux::v2::` namespace, after the version of the
+// bound mux. On every node of the kernel, the binding owns num_words RTA words from rta_word: the V1 or V2 mux client
+// args of the node's channel. The words are immutable and the same on every device that the Program runs on.
+struct FabricMuxBindingHandle {
+    std::string accessor_name;  // user-facing identifier (kernel symbol in `fabric_mux::v<version>::`)
+    uint32_t version = 1;       // the version of the bound mux: 1 or 2
+    uint32_t rta_word = 0;      // word index of the binding's first RTA word, on every node
+    uint32_t num_words = 0;     // the number of the binding's RTA words, on every node
+    uint32_t num_buffers_per_client = 0;  // the bound mux's num_buffers_per_client
+    // The words of each node of the kernel.
+    std::unordered_map<CoreCoord, std::vector<uint32_t>> words_by_node;
 };
 
 // Metal 2.0: per-kernel resolved PrefetcherPipe accessor (KernelAdvancedOptions::PrefetcherPipeBinding).
@@ -443,6 +460,21 @@ public:
     // the resolved words on a node in the spec's links, zeros on other nodes.
     // precondition: each node of the kernel has an RTA buffer that holds the fabric connection section.
     void write_fabric_connection_runtime_args();
+    // Fabric mux binding handles are set post-construction (before compile: they are part of the kernel cache key and
+    // of kernel_bindings_generated.h).
+    void process_fabric_mux_binding_handles(
+        std::function<void(
+            const std::string& accessor_name, uint32_t version, uint32_t rta_word, uint32_t num_buffers_per_client)>)
+        const override;
+    const std::vector<FabricMuxBindingHandle>& fabric_mux_binding_handles() const {
+        return fabric_mux_binding_handles_;
+    }
+    void set_fabric_mux_binding_handles(std::vector<FabricMuxBindingHandle> handles) {
+        fabric_mux_binding_handles_ = std::move(handles);
+    }
+    // Writes the words of each fabric mux binding into the RTA buffer of each node that the kernel runs on.
+    // precondition: each node of the kernel has an RTA buffer that holds the fabric mux section.
+    void write_fabric_mux_runtime_args();
     // PrefetcherPipe binding handles are set post-construction (before compile: they are part of
     // the kernel cache key and of kernel_bindings_generated.h).
     void process_prefetcher_pipe_binding_handles(
@@ -588,6 +620,8 @@ protected:
     std::vector<GlobalSemaphoreBindingHandle> global_semaphore_binding_handles_;
     // Metal 2.0: fabric connection bindings (set post-construction; immutable per-node words).
     std::vector<FabricConnectionBindingHandle> fabric_connection_binding_handles_;
+    // Metal 2.0: fabric mux bindings (set post-construction; immutable per-node words).
+    std::vector<FabricMuxBindingHandle> fabric_mux_binding_handles_;
     // Metal 2.0: PrefetcherPipe accessors -> program slot (set post-construction, like scratchpads).
     std::vector<PrefetcherPipeBindingHandle> prefetcher_pipe_binding_handles_;
     // Metal 2.0: number of user CTA-vararg words at the start of compile_time_args_.

@@ -46,6 +46,9 @@ Program BuildProgram(
     // Step 3: Construct Kernels and add them to the Program
     AddKernels(spec, collected, risc_masks, resources, hal, *program_impl);
 
+    // Step 4: Add the kernels of each fabric mux, which the runtime runs on the mux's node
+    AddFabricMuxKernels(spec, resources.fabric_muxes, *program_impl);
+
     return Program(std::move(program_impl));
 }
 
