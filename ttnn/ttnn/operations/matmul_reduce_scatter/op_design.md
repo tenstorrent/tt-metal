@@ -41,8 +41,23 @@ SOL per chip from `eval/golden_tests/matmul_reduce_scatter/sol.py` (QuietBox 2 c
 | glm53_q_a_proj_rows 640x1536x2048 | 13 240 | matmul | 11 648 | 9 830 | — |
 
 Roofline: every case is matmul-bound; the roofline is the matmul on the lane grids actually used:
-`max_lane(P_lane) * Kt * pieces_per_lane * t_tile(fidelity)` (whole tiles per core, 108 matmul cores on a 12 x 10
-p150b grid) plus the last piece's final add + write tail. Measured device ns go here in Stage 3.
+`max_lane(P_lane) * Kt * pieces_per_lane * t_tile(fidelity)` (whole tiles per core, up to 110 matmul cores on the
+12 x 10 p150b grid, t_tile = 24 ns at HiFi2) plus the last piece's final add + write tail. The planner's cost model
+(`plan_geometry.evaluate`) is this roofline plus a DRAM term for streamed operands.
+
+Measured (Stage 3, `eval/golden_tests/matmul_reduce_scatter/perf_measure.py`, 5 experiments, fastest chip, us):
+
+| Case | SOL | Roofline (matmul at the chosen blocks) | Measured |
+|------|-----|-----------------------------------------|----------|
+| deepseek_v3_o_proj | 123.6 | 147 (P=4, 12 pieces/lane, Kt=128) | 242.0 |
+| kimi_k27_dflash_fc | 54.1 | 64 (P=2, 24 pieces, Kt=56) | 256.0 |
+| glm53_q_a_proj_rows | 13.2 | 9 | 77.5 |
+| mimo_v26_flash_o_proj (HiFi4) | 70.6 | 74 | 181.1 |
+| glm53_dense_ffn_down_packed4 | 317.8 | — | 700.3 |
+
+Stage breakdown (zones, chip 0): the matmul phase (reader + matmul) ends at 200-218 us on o_proj / dflash and is
+reader-bound where P is small (one W-line sender reads and multicasts each piece's W serially with the A path);
+then a 25-40 us worker tail (last relay + final add + write).
 
 ## Parameters
 
@@ -76,11 +91,12 @@ slots of arrived partial sums (`ceil(slots / banks) * PK * banks` pages).
 |------|-----------|-------------|---------------|-------------|-----------------|--------------|
 | chip / owner (G) | dependent (the cross-chip sum) + scatter | — (G = group size) | G | mesh | ring schedule: chip s computes owner `(s - sign(1+t)) mod G` at step t | — |
 | block half (lane) | independent | 2 lanes | 2 (1 when the block is 1 tile wide) | `plan_geometry` | lane 0 / lane 1 = two core rectangles; Ring: lane = direction | knob-turn |
-| chunk (along the half's longer side) | independent | `chunks` C | design rule (2 / 14 / 4) clipped so a lane's whole-tile rounding loses <= 10 % vs C = 1 | `chunks_for()` | sequential pieces on the lane grid | knob-turn |
+| chunk (along the half's longer side) | independent | `chunks` C | the largest C <= the design rule (2 / 14 / 4) whose estimate (max over lanes of matmul whole-tile time and DRAM traffic incl. re-reads) is within 10 % of the best C | `plan_geometry` (`CHUNKS_OVERRIDE` for experiments) | sequential pieces on the lane grid | knob-turn |
 | M (piece rows) | independent | `mt` per core | ceil(ph / rows used) | `plan_lane` | lane grid axis (orientation searched) | knob-turn |
 | N (piece cols) | independent, W reuse-shared down a line | `nt` per core | ceil(pw / cols used) | `plan_lane` | other lane grid axis | knob-turn |
-| K | dependent (in DEST / packer L1 acc) | `kb` | largest divisor of Kt <= 8 that fits L1 | `plan_lane` | not split (whole K per core) | knob-turn |
-| A rows across pieces | reuse-shared (same rows every piece when chunks split columns) | residency | resident (mt x Kt) when it fits, else streamed (2 x mt x kb) | `plan_lane` | broadcast regime row | — |
+| K | dependent (in DEST / packer L1 acc) | `kb` | largest divisor of Kt <= 64 that fits L1 after residency is chosen | `_fit_l1` | not split (whole K per core) | knob-turn |
+| A rows across pieces | reuse-shared (same rows every piece when chunks split columns) | residency | resident (mt x Kt) when the rows never change over the lane's pieces and it fits, else streamed (2 x mt x kb) | `_fit_l1` | broadcast regime row | — |
+| W cols across pieces | reuse-shared for dim -2 with C = 1 (every owner uses the lane's same columns) | residency | resident (Kt x nt) when the cols never change and it fits, else streamed (2 x kb x nt) | `_fit_l1` | broadcast regime row | — |
 
 ### Buffer-depth knobs
 
@@ -89,7 +105,7 @@ slots of arrived partial sums (`ceil(slots / banks) * PK * banks` pages).
 | cb_act (A) | resident: Kt/kb K-blocks; stream: 2 | resident / 2 | DRAM+mcast of block b+1 under matmul of b |
 | cb_weight (W) | `W_DEPTH` | 2 K-blocks | same |
 | cb_handoff (bf16 partial slots) | `HANDOFF_SLOTS` | 2 pieces | matmul of piece k+1 while workers drain piece k |
-| worker cb_own / cb_arr_a / cb_arr_b / cb_send | `PKT_DEPTH` | 4 packets each | gather of packet j+1 under add / send of j |
+| worker cb_own / cb_arr_a / cb_arr_b / cb_send | `PKT_DEPTH` = 2 x `PKT_BATCH` | 8 packets each (batches of 4 per reader barrier) | gather of batch b+1 under add / send of b |
 
 ### Mechanism caps
 
@@ -182,15 +198,16 @@ Matmul core (per lane; Tw = W tile 1088 B, Ta = A tile 2048/1088 B, Tb = 2048 B,
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
 | cb_act | resident: mt*Kt; stream: 2*mt*kb | one K-block (stream) / all K (resident) | mt x kb (x Kt/kb) | A dtype | mm reader (DRAM + mcast) | matmul | per piece / whole program | no: matmul in0 must be its own CB (helper CB contract) |
-| cb_weight | 2*kb*nt | one K-block | kb x nt | bf8b | mm reader | matmul | per K-block | no: in1 |
+| cb_weight | stream: 2*kb*nt; resident: Kt*nt | one K-block / all K | kb x nt | bf8b | mm reader | matmul | per K-block / program | no: in1 |
 | cb_interm | mt*nt (only when Kt/kb > 1) | one piece accumulator | mt x nt | fp32 | matmul (packer L1 acc) | matmul | per piece | no: TileRowMajor + L1 acc needs its own region (helper header) and a different format |
 | cb_handoff | 2*mt*nt | 2 pieces | mt x nt x 2 slots | bf16 | matmul | workers (NoC reads) | until done | no: slot addressing needs exactly 2P |
 
-Footprint = `cbact + 2*kb*nt*Tw + [mt*nt*Tf] + 2*mt*nt*Tb` <= `L1_BUDGET` (the planner raises C, then shrinks kb, then
-streams A, until it fits; dim -1 o_proj: mt=2, nt=5 or 6, kb=8, resident A 2*128*1088 -> about 0.38 MB).
+Footprint = `cbact + cbweight + [mt*nt*Tf] + 2*mt*nt*Tb` <= `L1_BUDGET` (1.3 MB; `_fit_l1` prefers both operands
+resident, then A, then W, each at the largest kb; o_proj: mt=nt=2, kb=64, resident A 2*128*1088 + W 2*64*2*1088 ->
+about 0.57 MB; k3 FFN 640x8448 bf16: resident A 2*264*2048 = 1.08 MB, kb=33).
 
-Worker core (port or final): cb_own, cb_arr_a, cb_arr_b, cb_send — each `PKT_DEPTH * PK` bf16 tiles (4 x 7 x 2 KB =
-56 KB); 224 KB total. No sharing: four distinct live streams (own, arrival E, arrival W, result).
+Worker core (port or final): cb_own, cb_arr_a, cb_arr_b, cb_send — each `PKT_DEPTH * PK` bf16 tiles (8 x 7 x 2 KB =
+112 KB); 448 KB total. No sharing: four distinct live streams (own, arrival E, arrival W, result).
 
 Data-movement budget per chip: A once per lane (resident) or once per row change; W once (dim -1) / G times (dim -2);
 partials L1 -> L1 over the NoC (no DRAM); arrivals (G-1)/G x M x N x 2 B written by the routers and read once;
