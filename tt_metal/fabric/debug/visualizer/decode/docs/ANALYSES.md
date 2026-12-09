@@ -72,8 +72,11 @@ flowchart TD
 | `unknown` | Too few reads of the loop heartbeat to tell |
 
 A telemetry block of another version than this build's has another layout, so its heartbeats count as not written.
-`analysis.activity` lists every read of each heartbeat, whether it moved, then the verdict. A router capture read
-nothing of has no activity, and one whose full read failed has one from its rounds.
+`analysis.activity` lists every read of each heartbeat, whether it moved, then the verdict and the heartbeats that
+`stopped`. Each read of the loop heartbeat has its `word`, whether the router wrote it (`written_by_router`), and its
+iteration `count`, null when the router didn't write it. A telemetry heartbeat that isn't written has no reads, and
+`moved` is null. A router capture read nothing of has no activity, and one whose full read failed has one from its
+rounds.
 
 ### Directions
 

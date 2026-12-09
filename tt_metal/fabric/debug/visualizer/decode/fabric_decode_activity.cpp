@@ -12,7 +12,6 @@
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 
-#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
@@ -38,9 +37,17 @@ LoopHeartbeat read_loop_heartbeat(const RegionValues<uint32_t>& values, const ma
     std::vector<uint64_t> counts;
     for (const RegionRead<uint32_t>& read : *reads) {
         const uint32_t word = read.elements.front();
-        heartbeat.reads.push_back(HeartbeatRead{.round = read.round, .t_ns = read.t_ns, .value = word});
-        if (is_router_heartbeat(word, protocol)) {
-            counts.push_back(get_heartbeat_count(word, protocol));
+        const bool written_by_router = is_router_heartbeat(word, protocol);
+        const std::optional<uint32_t> count =
+            written_by_router ? std::optional(get_heartbeat_count(word, protocol)) : std::nullopt;
+        heartbeat.reads.push_back(LoopHeartbeatRead{
+            .round = read.round,
+            .t_ns = read.t_ns,
+            .word = word,
+            .written_by_router = written_by_router,
+            .count = count});
+        if (count.has_value()) {
+            counts.push_back(*count);
         }
     }
     heartbeat.moved = find_whether_moved(counts);
@@ -80,7 +87,8 @@ std::vector<TelemetryHeartbeat> read_telemetry_heartbeats(
                 std::vector<uint64_t> heartbeat_values;
                 for (const RegionRead<FabricTelemetry>& read : *reads) {
                     const uint64_t value = read_telemetry_heartbeat(read.elements.front(), erisc, side);
-                    heartbeat.reads.push_back(HeartbeatRead{.round = read.round, .t_ns = read.t_ns, .value = value});
+                    heartbeat.reads.push_back(
+                        TelemetryHeartbeatRead{.round = read.round, .t_ns = read.t_ns, .value = value});
                     heartbeat_values.push_back(value);
                 }
                 heartbeat.moved = find_whether_moved(heartbeat_values);
@@ -92,10 +100,10 @@ std::vector<TelemetryHeartbeat> read_telemetry_heartbeats(
 }
 
 // The verdict, from the loop heartbeat and the telemetry heartbeats the router writes.
-void decide_verdict(RouterActivityVerdict& activity, const manifest::HeartbeatProtocol& protocol) {
+void decide_verdict(RouterActivityVerdict& activity) {
     const LoopHeartbeat& loop = activity.loop_heartbeat;
     const auto num_router_reads = std::ranges::count_if(
-        loop.reads, [&](const HeartbeatRead& read) { return is_router_heartbeat(read.value, protocol); });
+        loop.reads, [](const LoopHeartbeatRead& read) { return read.written_by_router; });
     if (num_router_reads == 0 && loop.reads.size() >= 2) {
         // Read often enough, but never the router's: base firmware's, or nothing's.
         activity.verdict = RouterActivity::NOT_LOOPING;
@@ -120,7 +128,7 @@ void decide_verdict(RouterActivityVerdict& activity, const manifest::HeartbeatPr
         if (!heartbeat.moved.has_value()) {
             all_written_moved = false;
         } else if (!*heartbeat.moved) {
-            activity.stopped.emplace_back(heartbeat.erisc, heartbeat.side);
+            activity.stopped.push_back(StoppedHeartbeat{.erisc = heartbeat.erisc, .side = heartbeat.side});
         }
     }
     if (!activity.stopped.empty()) {
@@ -130,50 +138,6 @@ void decide_verdict(RouterActivityVerdict& activity, const manifest::HeartbeatPr
     } else {
         activity.verdict = RouterActivity::LOOPING;
     }
-}
-
-json make_round_json(const std::optional<uint32_t>& round) { return round.has_value() ? json(*round) : json(nullptr); }
-
-json make_loop_heartbeat_json(const LoopHeartbeat& heartbeat, const manifest::HeartbeatProtocol& protocol) {
-    json out;
-    out["path"] = heartbeat.path;
-    json reads = json::array();
-    for (const HeartbeatRead& read : heartbeat.reads) {
-        const auto word = static_cast<uint32_t>(read.value);
-        json read_json;
-        read_json["round"] = make_round_json(read.round);
-        read_json["t_ns"] = read.t_ns;
-        read_json["word"] = word;
-        read_json["routers"] = is_router_heartbeat(word, protocol);
-        if (is_router_heartbeat(word, protocol)) {
-            read_json["count"] = get_heartbeat_count(word, protocol);
-        }
-        reads.push_back(std::move(read_json));
-    }
-    out["reads"] = std::move(reads);
-    out["moved"] = heartbeat.moved.has_value() ? json(*heartbeat.moved) : json(nullptr);
-    return out;
-}
-
-json make_telemetry_heartbeat_json(const TelemetryHeartbeat& heartbeat) {
-    json out;
-    out["erisc"] = heartbeat.erisc;
-    out["side"] = visualizer::lower_enum_name(heartbeat.side);
-    out["written"] = heartbeat.written;
-    if (!heartbeat.written) {
-        return out;
-    }
-    json reads = json::array();
-    for (const HeartbeatRead& read : heartbeat.reads) {
-        json read_json;
-        read_json["round"] = make_round_json(read.round);
-        read_json["t_ns"] = read.t_ns;
-        read_json["value"] = read.value;
-        reads.push_back(std::move(read_json));
-    }
-    out["reads"] = std::move(reads);
-    out["moved"] = heartbeat.moved.has_value() ? json(*heartbeat.moved) : json(nullptr);
-    return out;
 }
 
 }  // namespace
@@ -192,25 +156,8 @@ RouterActivityVerdict judge_router_activity(const RouterCapture& capture, const 
         read_loop_heartbeat(read_region(capture, arch.l1_areas.heartbeat), arch.heartbeat_protocol);
     activity.telemetry_heartbeats = read_telemetry_heartbeats(
         read_region(capture, arch.l1_areas.fabric_telemetry), capture.get_router(), arch);
-    decide_verdict(activity, arch.heartbeat_protocol);
+    decide_verdict(activity);
     return activity;
-}
-
-json make_activity_json(const RouterActivityVerdict& activity, const manifest::HeartbeatProtocol& protocol) {
-    json out;
-    out["loop_heartbeat"] = make_loop_heartbeat_json(activity.loop_heartbeat, protocol);
-    json telemetry = json::array();
-    for (const TelemetryHeartbeat& heartbeat : activity.telemetry_heartbeats) {
-        telemetry.push_back(make_telemetry_heartbeat_json(heartbeat));
-    }
-    out["telemetry_heartbeats"] = std::move(telemetry);
-    out["verdict"] = visualizer::lower_enum_name(activity.verdict);
-    json stopped = json::array();
-    for (const auto& [erisc, side] : activity.stopped) {
-        stopped.push_back({{"erisc", erisc}, {"side", visualizer::lower_enum_name(side)}});
-    }
-    out["stopped"] = std::move(stopped);
-    return out;
 }
 
 }  // namespace tt::tt_fabric::decode
