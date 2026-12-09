@@ -67,9 +67,24 @@ env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp/
   "$DRV" -k test_t1205 > $J/flash.log 2>&1 &
 PID=$!
 rc=0
+# Users first while the job holds the chips: the hold check sulphur named for this box (ROUTE's hold= line; a keyless,
+# read-only read of the box's own /health) is read every 2 s. Two busy reads in a row (a user job runs or waits, a
+# stream wants the box, or the other F3 box is not serving) and the driver gets SIGTERM now, long before the broker's
+# limit: it closes the chips itself and the job ends 0.
+HOLD=(); HL=$(sed -n 's/^hold=//p' $T/ROUTE 2> /dev/null | head -n 1)
+[ -n "$HL" ] && [ "$HL" != guard ] && read -r -a HOLD <<< "$HL"
+tick=0; busyn=0; lastv=
 while kill -0 $PID 2> /dev/null; do
   # the stop file of sulphur's guard: serving wants the chips, so the driver gets SIGTERM now (its own pid only)
   if [ -z "$WHY" ] && [ -n "$YF" ] && [ -e "$YF" ]; then say "stop file $YF: giving the chips back"; stop "stop file of sulphur's guard"; fi
+  if [ -z "$WHY" ] && [ ${#HOLD[@]} -gt 0 ] && [ $((tick % 4)) = 0 ]; then
+    timeout 20 "${HOLD[@]}" > $J/hold.out 2>&1; hr=$?
+    v="rc $hr: $(tail -n 1 $J/hold.out | cut -c1-140)"
+    [ "$v" = "$lastv" ] || { say "hold check $v"; lastv=$v; }
+    if [ $hr = 0 ]; then busyn=0; else busyn=$((busyn + 1)); fi
+    if [ $busyn -ge 2 ]; then say "users first: the hold check is busy twice in a row, giving the chips back"; stop "users first, hold check busy ($v)"; fi
+  fi
+  tick=$((tick + 1))
   sleep 0.5   # a signal's trap runs when this tick ends: at most half a second later
 done
 wait $PID; rc=$?
@@ -84,7 +99,7 @@ if [ $rc = 0 ] && [ "$passed" -ge 1 ] && [ -e $ROOT/done ]; then
   end "DONE flash: $(cd $ROOT && ls $LABEL-*.json 2> /dev/null | tr '\n' ' ')" 0
 fi
 if [ $rc = 0 ] && [ "$passed" -ge 1 ]; then
-  end "STOPPED on time, send it again: $(head -c 300 $ROOT/stopped 2> /dev/null | tr '\n' ' ')" 0
+  end "STOPPED ${WHY:+by $WHY}${WHY:-on time}, send it again: $(head -c 300 $ROOT/stopped 2> /dev/null | tr '\n' ' ')" 0
 fi
 if [ -n "$WHY" ]; then
   # a yield is a clean end for the broker (exit 0: no check, no reset); the clips done and the caches stay
