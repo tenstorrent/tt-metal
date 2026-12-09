@@ -125,20 +125,32 @@ enum : uint32_t {
 }  // namespace shared_ct
 
 // Per-core runtime args, the same layout on all three kernels: this core owns units
-// UNIT_START + i * UNIT_STRIDE, i < NUM_UNITS. Fixed by the cache key: a hit never rewrites them.
+// UNIT_START + i * UNIT_STRIDE, i < NUM_UNITS (UNIT_STRIDE, the core count, is a common arg of each kernel).
+// Fixed by the cache key: a hit never rewrites them.
 namespace core_rt {
-enum : uint32_t { UNIT_START, NUM_UNITS, UNIT_STRIDE, COUNT };
+enum : uint32_t { UNIT_START, NUM_UNITS, COUNT };
 }  // namespace core_rt
 
-// Common runtime args of the reader (the generic op's per-core slots 0 and 4, the same on every core).
+// Common runtime args of the reader (the generic op's per-core slots 0, 4 and 3, the same on every core).
+// UNIT_STRIDE is fixed by the cache key; a hit rewrites only the addresses.
 namespace reader_common {
-enum : uint32_t { X_ADDR, OUT_ADDR, COUNT };
+enum : uint32_t { X_ADDR, OUT_ADDR, UNIT_STRIDE, COUNT };
 }  // namespace reader_common
 
-// Common runtime args of the writer (the generic op's per-core slots 0 and 3). IDX_ADDR is 0 without indices.
+// Common runtime args of the writer (the generic op's per-core slots 0, 3 and 4). IDX_ADDR is 0 without indices.
 namespace writer_common {
-enum : uint32_t { OUT_ADDR, IDX_ADDR, COUNT };
+enum : uint32_t { OUT_ADDR, IDX_ADDR, UNIT_STRIDE, COUNT };
 }  // namespace writer_common
+
+// Common runtime args of the compute kernel (the generic op's per-core slot 2, the same on every core).
+namespace compute_common {
+enum : uint32_t { UNIT_STRIDE, COUNT };
+}  // namespace compute_common
+
+// global_window: an output tile's head (the value at (0, 0) and zeros) is its first face row rounded up to this many
+// bytes, a DRAM write burst; the writer's staging ring holds one head per slot (aten_pool_common.hpp gw_head_bytes),
+// and the host sizes cb::GW_OUT_STAGING from the same quantum.
+constexpr uint32_t GW_HEAD_QUANTUM_BYTES = 64;
 
 // Kernel order in the ProgramDescriptor (its index in the cached Program).
 namespace kernel_index {

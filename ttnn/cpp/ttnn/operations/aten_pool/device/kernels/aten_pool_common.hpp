@@ -18,46 +18,52 @@ namespace aten_pool {
 constexpr uint32_t TILE = 32;
 
 // ---- CB indices ----
-constexpr uint32_t cb_in_tiles = get_compile_time_arg_val(0);     // reader -> P1
-constexpr uint32_t cb_cols_rm = get_compile_time_arg_val(1);      // P1 -> P2 (alias group A)
-constexpr uint32_t cb_wpool_tiles = get_compile_time_arg_val(2);  // P2 -> P2b
-constexpr uint32_t cb_wpool_rm = get_compile_time_arg_val(3);     // P2b -> P3 (alias group A)
-constexpr uint32_t cb_out_tiles = get_compile_time_arg_val(4);    // P3 -> writer
+constexpr uint32_t cb_in_tiles = get_compile_time_arg_val(shared_ct::CB_IN_TILES);        // reader -> P1
+constexpr uint32_t cb_cols_rm = get_compile_time_arg_val(shared_ct::CB_COLS_RM);          // P1 -> P2 (alias group A)
+constexpr uint32_t cb_wpool_tiles = get_compile_time_arg_val(shared_ct::CB_WPOOL_TILES);  // P2 -> P2b
+constexpr uint32_t cb_wpool_rm = get_compile_time_arg_val(shared_ct::CB_WPOOL_RM);        // P2b -> P3 (alias group A)
+constexpr uint32_t cb_out_tiles = get_compile_time_arg_val(shared_ct::CB_OUT_TILES);      // P3 -> writer
 
 // ---- geometry ----
-constexpr uint32_t H = get_compile_time_arg_val(5);
-constexpr uint32_t W = get_compile_time_arg_val(6);
-constexpr uint32_t OH = get_compile_time_arg_val(7);
-constexpr uint32_t OW = get_compile_time_arg_val(8);
-constexpr uint32_t kH = get_compile_time_arg_val(9);
-constexpr uint32_t kW = get_compile_time_arg_val(10);
-constexpr uint32_t sH = get_compile_time_arg_val(11);
-constexpr uint32_t sW = get_compile_time_arg_val(12);
-constexpr uint32_t pT = get_compile_time_arg_val(13);
-constexpr uint32_t pL = get_compile_time_arg_val(14);
-constexpr uint32_t dH = get_compile_time_arg_val(15);
-constexpr uint32_t dW = get_compile_time_arg_val(16);
-constexpr uint32_t planes = get_compile_time_arg_val(17);  // output planes (2-D: N*C; 3-D: N*C*OD)
+constexpr uint32_t H = get_compile_time_arg_val(shared_ct::H);
+constexpr uint32_t W = get_compile_time_arg_val(shared_ct::W);
+constexpr uint32_t OH = get_compile_time_arg_val(shared_ct::OH);
+constexpr uint32_t OW = get_compile_time_arg_val(shared_ct::OW);
+constexpr uint32_t kH = get_compile_time_arg_val(shared_ct::KH);
+constexpr uint32_t kW = get_compile_time_arg_val(shared_ct::KW);
+constexpr uint32_t sH = get_compile_time_arg_val(shared_ct::SH);
+constexpr uint32_t sW = get_compile_time_arg_val(shared_ct::SW);
+constexpr uint32_t pT = get_compile_time_arg_val(shared_ct::PT);
+constexpr uint32_t pL = get_compile_time_arg_val(shared_ct::PL);
+constexpr uint32_t dH = get_compile_time_arg_val(shared_ct::DH);
+constexpr uint32_t dW = get_compile_time_arg_val(shared_ct::DW);
+constexpr uint32_t planes = get_compile_time_arg_val(shared_ct::PLANES);  // output planes (2-D: N*C; 3-D: N*C*OD)
 
 // ---- block knobs (host-solved; op_design.md Work Distribution) ----
 // Plane sections per block in every block-sized CB: 2-D, BLOCK_PLANES planes (one output plane each); 3-D (depth fold),
 // the kD depth taps of one output plane.
-constexpr uint32_t block_planes = get_compile_time_arg_val(18);
-constexpr uint32_t block_out_h_tiles = get_compile_time_arg_val(19);
-constexpr uint32_t block_out_w_tiles = get_compile_time_arg_val(20);
-constexpr uint32_t block_in_h_tiles = get_compile_time_arg_val(21);  // nominal footprint tile rows (max over blocks)
-constexpr uint32_t block_in_w_tiles = get_compile_time_arg_val(22);  // nominal footprint tile columns
-constexpr uint32_t pre_tile_rows_h = get_compile_time_arg_val(23);   // identity tile-rows before the H footprint
-constexpr uint32_t post_tile_rows_h = get_compile_time_arg_val(24);  // identity tile-rows after the H footprint
-constexpr uint32_t pre_tile_rows_w = get_compile_time_arg_val(25);
-constexpr uint32_t post_tile_rows_w = get_compile_time_arg_val(26);
-constexpr uint32_t alias_pages = get_compile_time_arg_val(27);  // alias group A in cb_cols_rm pages (its fifo size)
-constexpr uint32_t in_page_bytes = get_compile_time_arg_val(28);
-constexpr uint32_t out_page_bytes = get_compile_time_arg_val(29);
+constexpr uint32_t block_planes = get_compile_time_arg_val(shared_ct::BLOCK_PLANES);
+constexpr uint32_t block_out_h_tiles = get_compile_time_arg_val(shared_ct::BLOCK_OUT_H_TILES);
+constexpr uint32_t block_out_w_tiles = get_compile_time_arg_val(shared_ct::BLOCK_OUT_W_TILES);
+constexpr uint32_t block_in_h_tiles =
+    get_compile_time_arg_val(shared_ct::BLOCK_IN_H_TILES);  // nominal footprint tile rows (max over blocks)
+constexpr uint32_t block_in_w_tiles =
+    get_compile_time_arg_val(shared_ct::BLOCK_IN_W_TILES);  // nominal footprint tile columns
+constexpr uint32_t pre_tile_rows_h =
+    get_compile_time_arg_val(shared_ct::PRE_TILE_ROWS_H);  // identity tile-rows before the H footprint
+constexpr uint32_t post_tile_rows_h =
+    get_compile_time_arg_val(shared_ct::POST_TILE_ROWS_H);  // identity tile-rows after the H footprint
+constexpr uint32_t pre_tile_rows_w = get_compile_time_arg_val(shared_ct::PRE_TILE_ROWS_W);
+constexpr uint32_t post_tile_rows_w = get_compile_time_arg_val(shared_ct::POST_TILE_ROWS_W);
+constexpr uint32_t alias_pages =
+    get_compile_time_arg_val(shared_ct::ALIAS_PAGES);  // alias group A in cb_cols_rm pages (its fifo size)
+constexpr uint32_t in_page_bytes = get_compile_time_arg_val(shared_ct::IN_PAGE_BYTES);
+constexpr uint32_t out_page_bytes = get_compile_time_arg_val(shared_ct::OUT_PAGE_BYTES);
 // Read batch: in_rows_per_batch input tile rows of one plane (block_in_w_tiles pages each, row-major in cb_in_tiles), a
 // divisor of block_in_h_tiles.
-constexpr uint32_t in_rows_per_batch = get_compile_time_arg_val(30);
-constexpr uint32_t in_rows_in_flight = get_compile_time_arg_val(31);  // cb_in_tiles depth, in input tile rows
+constexpr uint32_t in_rows_per_batch = get_compile_time_arg_val(shared_ct::IN_ROWS_PER_BATCH);
+constexpr uint32_t in_rows_in_flight =
+    get_compile_time_arg_val(shared_ct::IN_ROWS_IN_FLIGHT);  // cb_in_tiles depth, in input tile rows
 // Refinement 3 (streaming): when a read batch is less than a plane's footprint, P1 and P2 run per batch as it lands
 // (P1 writes the batch's column block of every cb_cols_rm row, P2 folds the batch's W-pooled tiles); P2b and P3 follow
 // once per block. Otherwise each pass runs once per block.
@@ -66,99 +72,130 @@ constexpr uint32_t batch_pages = in_rows_per_batch * block_in_w_tiles;
 constexpr uint32_t batches_per_plane = block_in_h_tiles / in_rows_per_batch;
 
 // ---- edges (Refinement 1): every value is 0 on a tile-aligned plane with inside windows ----
-constexpr uint32_t in_w_valid_rows = get_compile_time_arg_val(32);   // W % 32: P1 masks rows >= it (last tile column)
-constexpr uint32_t in_h_valid_rows = get_compile_time_arg_val(33);   // H % 32: P2b masks rows >= it (last tile row)
-constexpr bool fill_identity_w = get_compile_time_arg_val(34) != 0;  // cb_cols_rm non-data tile-rows hold -inf
-constexpr bool fill_identity_h = get_compile_time_arg_val(35) != 0;  // cb_wpool_rm non-data tile-rows hold -inf
-constexpr uint32_t out_valid_rows = get_compile_time_arg_val(36);    // OH % 32: P3 zeroes rows >= it (last tile row)
-constexpr uint32_t out_valid_cols = get_compile_time_arg_val(37);    // OW % 32: P3 zeroes cols >= it (last tile col)
+constexpr uint32_t in_w_valid_rows =
+    get_compile_time_arg_val(shared_ct::IN_W_VALID_ROWS);  // W % 32: P1 masks rows >= it (last tile column)
+constexpr uint32_t in_h_valid_rows =
+    get_compile_time_arg_val(shared_ct::IN_H_VALID_ROWS);  // H % 32: P2b masks rows >= it (last tile row)
+constexpr bool fill_identity_w =
+    get_compile_time_arg_val(shared_ct::FILL_IDENTITY_W) != 0;  // cb_cols_rm non-data tile-rows hold -inf
+constexpr bool fill_identity_h =
+    get_compile_time_arg_val(shared_ct::FILL_IDENTITY_H) != 0;  // cb_wpool_rm non-data tile-rows hold -inf
+constexpr uint32_t out_valid_rows =
+    get_compile_time_arg_val(shared_ct::OUT_VALID_ROWS);  // OH % 32: P3 zeroes rows >= it (last tile row)
+constexpr uint32_t out_valid_cols =
+    get_compile_time_arg_val(shared_ct::OUT_VALID_COLS);  // OW % 32: P3 zeroes cols >= it (last tile col)
 
 // ---- variant (Refinement 2): every value is 0 for MAX_BF16, which compiles the Refinement 1 code path ----
-constexpr bool value_32bit = get_compile_time_arg_val(38) != 0;        // float32 / int32 values: 32-bit DEST, Int32 CBs
-constexpr bool int_values = get_compile_time_arg_val(39) != 0;         // int32 values: signed-integer order
-constexpr bool with_indices = get_compile_time_arg_val(40) != 0;       // carry and write torch's int32 indices
-constexpr uint32_t cb_wpool_idx_tiles = get_compile_time_arg_val(41);  // P2 -> P2b: W-pooled indices
-constexpr uint32_t cb_wpool_idx_rm = get_compile_time_arg_val(42);     // P2b -> P3: RM rows of indices
-constexpr uint32_t cb_out_idx_tiles = get_compile_time_arg_val(43);    // P3 -> writer: output indices
-constexpr uint32_t alias_pages_wpool = get_compile_time_arg_val(44);   // alias group A in cb_wpool_rm pages
-constexpr uint32_t idx_page_bytes = get_compile_time_arg_val(45);
+constexpr bool value_32bit =
+    get_compile_time_arg_val(shared_ct::VALUE_32BIT) != 0;  // float32 / int32 values: 32-bit DEST, Int32 CBs
+constexpr bool int_values = get_compile_time_arg_val(shared_ct::INT_VALUES) != 0;  // int32 values: signed-integer order
+constexpr bool with_indices =
+    get_compile_time_arg_val(shared_ct::WITH_INDICES) != 0;  // carry and write torch's int32 indices
+constexpr uint32_t cb_wpool_idx_tiles =
+    get_compile_time_arg_val(shared_ct::CB_WPOOL_IDX_TILES);  // P2 -> P2b: W-pooled indices
+constexpr uint32_t cb_wpool_idx_rm =
+    get_compile_time_arg_val(shared_ct::CB_WPOOL_IDX_RM);  // P2b -> P3: RM rows of indices
+constexpr uint32_t cb_out_idx_tiles =
+    get_compile_time_arg_val(shared_ct::CB_OUT_IDX_TILES);  // P3 -> writer: output indices
+constexpr uint32_t alias_pages_wpool =
+    get_compile_time_arg_val(shared_ct::ALIAS_PAGES_WPOOL);  // alias group A in cb_wpool_rm pages
+constexpr uint32_t idx_page_bytes = get_compile_time_arg_val(shared_ct::IDX_PAGE_BYTES);
 // ---- trimmed reads (Refinement 3, lamp L7): 0 = read whole tiles ----
 // x's last tile row holds H%32 <= 16 valid rows (faces 0-1 only) / its last tile column W%32 <= 16 valid columns (faces
 // 0 and 2 only): the reader skips the padding faces. Their L1 bytes stay stale; P1 / P2b select the identity over every
 // row / column past W / H, so they never enter a window.
-constexpr bool trim_last_row = get_compile_time_arg_val(46) != 0;
-constexpr bool trim_last_col = get_compile_time_arg_val(47) != 0;
-constexpr uint32_t read_batches_on_wire = get_compile_time_arg_val(48);  // issued, not landed (<= the ring depth)
+constexpr bool trim_last_row = get_compile_time_arg_val(shared_ct::TRIM_LAST_ROW) != 0;
+constexpr bool trim_last_col = get_compile_time_arg_val(shared_ct::TRIM_LAST_COL) != 0;
+constexpr uint32_t read_batches_on_wire =
+    get_compile_time_arg_val(shared_ct::READ_BATCHES_ON_WIRE);  // issued, not landed (<= the ring depth)
 // ---- depth fold (Refinement 4, regime depth_fold, nd = 3): 2-D passes depth_fold = 0, D = OD = kD = sD = dD = 1 ----
 // A block is one output plane (n, c, od). Its sections are the depth taps e of od's window that lie inside x, compacted
 // to a prefix (input planes dD apart); P3 folds the H taps of every section, in order (torch's (d, h, w) order).
-constexpr bool depth_fold = get_compile_time_arg_val(49) != 0;
-constexpr uint32_t D = get_compile_time_arg_val(50);
-constexpr uint32_t OD = get_compile_time_arg_val(51);
-constexpr uint32_t kD = get_compile_time_arg_val(52);
-constexpr uint32_t sD = get_compile_time_arg_val(53);
-constexpr uint32_t pD = get_compile_time_arg_val(54);
-constexpr uint32_t dD = get_compile_time_arg_val(55);
+constexpr bool depth_fold = get_compile_time_arg_val(shared_ct::DEPTH_FOLD) != 0;
+constexpr uint32_t D = get_compile_time_arg_val(shared_ct::D);
+constexpr uint32_t OD = get_compile_time_arg_val(shared_ct::OD);
+constexpr uint32_t kD = get_compile_time_arg_val(shared_ct::KD);
+constexpr uint32_t sD = get_compile_time_arg_val(shared_ct::SD);
+constexpr uint32_t pD = get_compile_time_arg_val(shared_ct::PD);
+constexpr uint32_t dD = get_compile_time_arg_val(shared_ct::DD);
 // ---- average (Refinement 5, variants AVG_BF16 / AVG_F32): all 0 for max ----
 // The fold sums the taps in float32 (32-bit DEST; absent taps are 0), then P2 multiplies each W sum by 1/Dw(j) and P3
 // each H(-D) sum by 1/(Dh(i) Dd(od)), or by the override's reciprocal (P3 only); AVG_BF16 is rounded to nearest even.
-constexpr bool avg_mode = get_compile_time_arg_val(56) != 0;
-constexpr bool count_include_pad = get_compile_time_arg_val(57) != 0;   // divisors count the padding in [-p, n + p)
-constexpr uint32_t override_recip_bits = get_compile_time_arg_val(58);  // float32 bits of 1/divisor_override, or 0
+constexpr bool avg_mode = get_compile_time_arg_val(shared_ct::AVG) != 0;
+constexpr bool count_include_pad =
+    get_compile_time_arg_val(shared_ct::COUNT_INCLUDE_PAD) != 0;  // divisors count the padding in [-p, n + p)
+constexpr uint32_t override_recip_bits =
+    get_compile_time_arg_val(shared_ct::OVERRIDE_RECIP_BITS);  // float32 bits of 1/divisor_override, or 0
 // ---- avg chunking (Refinement 6): taps gathered into DEST per SFPU pass (2 = one pass per tap); 0 for max ----
-constexpr uint32_t avg_taps_per_pass = get_compile_time_arg_val(59);
+constexpr uint32_t avg_taps_per_pass = get_compile_time_arg_val(shared_ct::AVG_TAPS_PER_PASS);
 // ---- identity rows once (Refinement 6): cb_cols_rm / cb_wpool_rm have their own bytes (alias_pages /
 // alias_pages_wpool are then their blocks), so the identity tile-rows a core packs in its first block stay in place for
 // the later ones ----
-constexpr bool identity_rows_once = get_compile_time_arg_val(60) != 0;
+constexpr bool identity_rows_once = get_compile_time_arg_val(shared_ct::IDENTITY_ROWS_ONCE) != 0;
 // ---- adaptive pools (Refinement 7): all 0 for max / avg ----
 // An adaptive axis whose bins are clipped uniform windows arrives as such (k, s, p = 0, d = 1). A ragged one (regime
 // ragged_restride) arrives as k = its largest bin, s = 1, p = 0, d = 1: its footprint comes from the bins
 // [adaptive_start(i), adaptive_end(i)), and the writer re-strides its RM buffer (P1's cb_cols_rm for W, P2b's
 // cb_wpool_rm for H) into a copy the gather pass reads with pitch 1: an output tile holding m outputs owns 32 k rows
 // of the copy, tap b of its output q at row b m + q (a short bin's taps past its end are identity rows).
-constexpr bool ragged_h = get_compile_time_arg_val(61) != 0;
-constexpr bool ragged_w = get_compile_time_arg_val(62) != 0;
-constexpr bool ragged_d = get_compile_time_arg_val(63) != 0;  // a block's sections: its output depth's bin
+constexpr bool ragged_h = get_compile_time_arg_val(shared_ct::RAGGED_H) != 0;
+constexpr bool ragged_w = get_compile_time_arg_val(shared_ct::RAGGED_W) != 0;
+constexpr bool ragged_d =
+    get_compile_time_arg_val(shared_ct::RAGGED_D) != 0;  // a block's sections: its output depth's bin
 // Adaptive bins never reach outside x, so a window's first tap is its start: the fold state's index already is
 // torch's start index wherever no later tap replaced it (no START fix-up).
-constexpr bool adaptive = get_compile_time_arg_val(64) != 0;
-constexpr uint32_t cb_cols_rs = get_compile_time_arg_val(65);       // writer -> P2: cb_cols_rm re-strided (ragged W)
-constexpr uint32_t cb_wpool_rs = get_compile_time_arg_val(66);      // writer -> P3: cb_wpool_rm re-strided (ragged H)
-constexpr uint32_t cb_wpool_idx_rs = get_compile_time_arg_val(67);  // writer -> P3: cb_wpool_idx_rm re-strided
-constexpr uint32_t rs_tile_rows_w = get_compile_time_arg_val(68);   // tile-rows per section of cb_cols_rs
-constexpr uint32_t rs_tile_rows_h = get_compile_time_arg_val(69);   // tile-rows per section of cb_wpool_rs
+constexpr bool adaptive = get_compile_time_arg_val(shared_ct::ADAPTIVE) != 0;
+constexpr uint32_t cb_cols_rs =
+    get_compile_time_arg_val(shared_ct::CB_COLS_RS);  // writer -> P2: cb_cols_rm re-strided (ragged W)
+constexpr uint32_t cb_wpool_rs =
+    get_compile_time_arg_val(shared_ct::CB_WPOOL_RS);  // writer -> P3: cb_wpool_rm re-strided (ragged H)
+constexpr uint32_t cb_wpool_idx_rs =
+    get_compile_time_arg_val(shared_ct::CB_WPOOL_IDX_RS);  // writer -> P3: cb_wpool_idx_rm re-strided
+constexpr uint32_t rs_tile_rows_w =
+    get_compile_time_arg_val(shared_ct::RS_TILE_ROWS_W);  // tile-rows per section of cb_cols_rs
+constexpr uint32_t rs_tile_rows_h =
+    get_compile_time_arg_val(shared_ct::RS_TILE_ROWS_H);  // tile-rows per section of cb_wpool_rs
 // ---- global window (Refinement 8, regime global_window): all 0 elsewhere ----
 // An average whose every pooled window is the whole plane (2-D, H, W <= 16). A block is one packed tile of
 // gw_planes_per_tile plane slots: slot s sits in face s / gw_slots_per_face at face row (s % gw_slots_per_face) *
 // gw_slot_rows and holds its plane's H valid face rows (16 elements each, the columns past W x's tile padding); the
 // slot rows past H are 0 (the reader zeroes its ring once and never writes them). The compute packs one values tile per
 // block (slot s's average at face 0 row s, column 0); the writer places each value at (0, 0) of a zeroed output tile.
-constexpr bool global_window = get_compile_time_arg_val(70) != 0;
+constexpr bool global_window = get_compile_time_arg_val(shared_ct::GLOBAL_WINDOW) != 0;
 // (Elsewhere the divisors below are 1 / 16, not the host's 0s: the global_window code is compiled in every program.)
-constexpr uint32_t gw_slot_rows = global_window ? get_compile_time_arg_val(71) : 16;  // face rows per slot: 4, 8, 16
-constexpr uint32_t gw_planes_per_tile = global_window ? get_compile_time_arg_val(72) : 4;  // 4 * 16 / gw_slot_rows
-constexpr uint32_t cb_gw_plane_slots = get_compile_time_arg_val(73);  // reader -> compute: packed plane slots
-constexpr uint32_t cb_gw_values = get_compile_time_arg_val(74);       // compute -> writer: one values tile per block
-constexpr uint32_t cb_gw_out_staging = get_compile_time_arg_val(75);  // writer only: zeroed output tiles
-constexpr uint32_t gw_in_tiles_in_flight = get_compile_time_arg_val(76);  // cb_gw_plane_slots depth, in blocks
-constexpr uint32_t gw_read_tiles_on_wire = get_compile_time_arg_val(77);  // blocks issued, not landed (<= the depth)
-constexpr uint32_t gw_out_slots = global_window ? get_compile_time_arg_val(78) : 1;  // zeroed output tiles (a ring)
-constexpr bool gw_zero_first = get_compile_time_arg_val(79) != 0;  // zero bodies first, first face rows per value
+constexpr uint32_t gw_slot_rows =
+    global_window ? get_compile_time_arg_val(shared_ct::GW_SLOT_ROWS) : 16;  // face rows per slot: 4, 8, 16
+constexpr uint32_t gw_planes_per_tile =
+    global_window ? get_compile_time_arg_val(shared_ct::GW_PLANES_PER_TILE) : 4;  // 4 * 16 / gw_slot_rows
+constexpr uint32_t cb_gw_plane_slots =
+    get_compile_time_arg_val(shared_ct::CB_GW_PLANE_SLOTS);  // reader -> compute: packed plane slots
+constexpr uint32_t cb_gw_values =
+    get_compile_time_arg_val(shared_ct::CB_GW_VALUES);  // compute -> writer: one values tile per block
+constexpr uint32_t cb_gw_out_staging =
+    get_compile_time_arg_val(shared_ct::CB_GW_OUT_STAGING);  // writer only: zeroed output tiles
+constexpr uint32_t gw_in_tiles_in_flight =
+    get_compile_time_arg_val(shared_ct::GW_IN_TILES_IN_FLIGHT);  // cb_gw_plane_slots depth, in blocks
+constexpr uint32_t gw_read_tiles_on_wire =
+    get_compile_time_arg_val(shared_ct::GW_READ_TILES_ON_WIRE);  // blocks issued, not landed (<= the depth)
+constexpr uint32_t gw_out_slots =
+    global_window ? get_compile_time_arg_val(shared_ct::GW_OUT_SLOTS) : 1;  // zeroed output tiles (a ring)
+constexpr bool gw_zero_first =
+    get_compile_time_arg_val(shared_ct::GW_ZERO_FIRST) != 0;  // zero bodies first, first face rows per value
 // With gw_zero_first: the reader (NoC0) writes the zero bodies of its core's planes i with i % it == 0 (0: none).
-constexpr uint32_t gw_reader_body_stride = get_compile_time_arg_val(80);
-constexpr uint32_t cb_gw_zero_body = get_compile_time_arg_val(81);  // reader only: the zero tile its bodies copy
+constexpr uint32_t gw_reader_body_stride = get_compile_time_arg_val(shared_ct::GW_READER_BODY_STRIDE);
+constexpr uint32_t cb_gw_zero_body =
+    get_compile_time_arg_val(shared_ct::CB_GW_ZERO_BODY);  // reader only: the zero tile its bodies copy
 // ---- packed index (Refinement 9; MAX_BF16_IDX where the plane's flat indices fit 16 bits): 0 elsewhere ----
 // P2 packs each W-pooled element's flat index into the low half of its 32-bit value word (a bfloat16 value leaves it
 // 0), so P2b transposes and P3 gathers one tile per position instead of a value and an index tile, and the index CBs
 // cb_wpool_idx_tiles / cb_wpool_idx_rm are not allocated.
-constexpr bool packed_index = get_compile_time_arg_val(82) != 0;
+constexpr bool packed_index = get_compile_time_arg_val(shared_ct::PACKED_INDEX) != 0;
 // ---- output order (Refinement 9): 0 = row-major in every block ----
 // The DRAM banks the output's pages interleave over (page g in bank g % out_rot_banks). P3 and the writer visit each
 // output plane's block tiles starting at tile out_rotation(plane, ...) (out_rotation), so the cores writing their
 // planes' tiles at the same moment spread over the banks: unrotated, every core's q-th tile of a 4-page plane is page
 // 4 plane + q, in 2 of 8 banks.
-constexpr uint32_t out_rot_banks = get_compile_time_arg_val(83);
+constexpr uint32_t out_rot_banks = get_compile_time_arg_val(shared_ct::OUT_ROT_BANKS);
 constexpr uint32_t num_shared_ct_args = shared_ct::COUNT;
 constexpr uint32_t gw_face_dim = 16;  // a plane slot lives in one tile face
 constexpr uint32_t gw_slots_per_face = global_window ? gw_face_dim / gw_slot_rows : 1;
@@ -197,7 +234,8 @@ constexpr uint32_t gw_slot_offset(uint32_t s) {
 static_assert(!global_window || out_page_bytes == in_page_bytes, "global_window: an average keeps x's dtype");
 // gw_zero_first: an output tile is written as its head (the first face rows up to a 64-B DRAM burst: (0, 0) and zeros)
 // and its zero body (the rest), two writes to disjoint bytes.
-constexpr uint32_t gw_head_bytes = (gw_face_row_bytes + 63) / 64 * 64;
+constexpr uint32_t gw_head_bytes =
+    (gw_face_row_bytes + GW_HEAD_QUANTUM_BYTES - 1) / GW_HEAD_QUANTUM_BYTES * GW_HEAD_QUANTUM_BYTES;
 // gw_zero_first: does the reader write plane i's zero body (else the writer)?
 constexpr bool gw_reader_writes_body(uint32_t i) {
     return gw_zero_first && gw_reader_body_stride > 0 &&

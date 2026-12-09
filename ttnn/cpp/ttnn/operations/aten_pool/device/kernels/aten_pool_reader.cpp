@@ -138,7 +138,7 @@ void kernel_main() {
             out_acc,
             get_arg_val<uint32_t>(core_rt::UNIT_START),
             get_arg_val<uint32_t>(core_rt::NUM_UNITS),
-            get_arg_val<uint32_t>(core_rt::UNIT_STRIDE));
+            get_common_arg_val<uint32_t>(reader_common::UNIT_STRIDE));
         return;
     }
     constexpr uint32_t in_batches_in_flight = in_rows_in_flight / in_rows_per_batch;  // the ring depth
@@ -155,7 +155,7 @@ void kernel_main() {
     const uint32_t x_addr = get_common_arg_val<uint32_t>(reader_common::X_ADDR);
     const uint32_t unit_start = get_arg_val<uint32_t>(core_rt::UNIT_START);
     const uint32_t num_blocks = get_arg_val<uint32_t>(core_rt::NUM_UNITS);
-    const uint32_t unit_stride = get_arg_val<uint32_t>(core_rt::UNIT_STRIDE);  // units between this core's blocks
+    const uint32_t unit_stride = get_common_arg_val<uint32_t>(reader_common::UNIT_STRIDE);  // units between blocks
 
     const auto x_acc = TensorAccessor(x_args, x_addr, in_page_bytes);
     // Perf 1 (aten_pool_out_drain.hpp): with indices, the values output's writes, on NoC0.

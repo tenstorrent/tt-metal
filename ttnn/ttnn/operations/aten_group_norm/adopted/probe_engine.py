@@ -22,6 +22,7 @@ from ttnn.operations.aten_group_norm import aten_group_norm_engine as E
 
 
 def torch_dtype(dtype):
+    """The torch dtype of a ttnn dtype (bfloat16, float32)."""
     import torch
 
     return {ttnn.bfloat16: torch.bfloat16, ttnn.float32: torch.float32}[dtype]
@@ -282,12 +283,12 @@ def perf(dev, name, mode):
                 )
 
             tw, tb = pack(torch.randn(C, generator=g)), pack(torch.randn(C, generator=g))
-        fn = lambda: E.gen_group_norm(
+        fn = lambda: E.gen_group_norm(  # noqa: E731
             tx,
             num_groups=G,
             epsilon=eps,
             weight=tw,
-            bias=tb,  # noqa: E731
+            bias=tb,
             core_grid=ttnn.CoreGrid(x=1, y=1),
             inplace=False,
             output_layout=ttnn.TILE_LAYOUT,
