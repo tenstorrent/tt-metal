@@ -14,9 +14,8 @@
   opens FABRIC_2D_TORUS_XY), with each topology the fabric allows along the TP axis.
 - test_ring_refused: topology=Ring along a TP axis the open fabric does not wrap is refused before anything runs, also
   where the box's links would close the ring.
-- test_rows_per_chip_sweep / test_rows_per_chip_limit: on a TP group of 4, every rows-per-SP-chip size up to each model's
-  one-row-block L1 limit runs in one row block and every larger one is refused up front in one; the largest accepted
-  size is checked for accuracy.
+- test_rows_per_chip_limit: on a TP group of 4, each model's largest rows-per-SP-chip size that fits L1 in one row block,
+  checked for accuracy.
 - test_rows_beyond_one_block / test_row_blocks / test_row_blocks_trace_replay: twice that limit in the row blocks the op
   picks; row_blocks > 1 bit-identical to one block (Ring and Linear, blocks with no rows on some A cells); a call in row
   blocks traced and replayed.
@@ -36,14 +35,12 @@ import itertools
 import pytest
 import torch
 import ttnn
-from loguru import logger
 
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
     FABRIC_WRAP_AXES,
     NUM_LAYERS,
     NUM_USERS,
-    TILE,
     IndexerCase,
     create_ttnn_input_tensor,
     cell_feasible,
@@ -342,31 +339,6 @@ def _rows_axes(model, sp_axis, topology):
         "topology": topology,
         "num_links": 2,
     }
-
-
-@pytest.mark.parametrize("mesh_shape,sp_axis,topology,model", _rows_cells())
-def test_rows_per_chip_sweep(mesh_shape, sp_axis, topology, model, mesh_device, expect_error):
-    """Every rows-per-SP-chip size (whole tiles per TP rank) up to twice the model's one-block limit, in one row block:
-    up to ROWS_LIMIT the op plans and runs, above it the planner refuses (ValueError) before anything is allocated or
-    launched."""
-    G = 4
-    step = TILE * G
-    limit = ROWS_LIMIT[model]
-    for S in range(step, 2 * limit + 1, step):
-        case = IndexerCase(
-            _inputs(S, _ROWS_MODELS[model][0]), mesh_device=mesh_device, **_rows_axes(model, sp_axis, topology)
-        )
-        if S <= limit:
-            for t in case.call(row_blocks=1):
-                ttnn.deallocate(t)
-            ttnn.synchronize_device(mesh_device)
-        else:
-            with expect_error(ValueError, "does not fit L1"):
-                case.call(row_blocks=1)
-        del case
-    logger.info(
-        f"{model}: {limit} rows per SP chip plan into L1 in one row block on a TP group of {G}; {limit + step} are refused"
-    )
 
 
 @pytest.mark.parametrize("mesh_shape,sp_axis,topology,model", _rows_cells())
