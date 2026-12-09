@@ -1,0 +1,47 @@
+RULE for task 1554 (written 2026-12-08 19:58 EST, before any split number of any clip is computed or read)
+It adds to RULE-1509.txt (sha256 71986e746150ff8fa5251a960c4a39cb92f5e75360a5a63e40b85597ef2b026e) and rewrites none of it:
+RULE-1509's verdict NOT DECIDED stays as written. This rule reads one more measure on the same nine raw clips.
+
+Question: on text requests (brick wall with posters under a slow sideways pan, 10 s 1344x768, 243 frames, 6 forwards), is the
+lower VBench background score of arm S (HyperFlow Flash's speed defaults on) against O (all off, dense) a background that swims
+from frame to frame, or a picture that moves further from its first frame?
+
+The measure. VBench's background_consistency of a clip is, over its frames i = 1..N-1 (CLIP ViT-B/32 image features, unit length):
+  PRE = mean of max(0, cos(frame i-1, frame i))   the frame-to-frame term
+  FIR = mean of max(0, cos(frame 0, frame i))     the against-the-first-frame term
+  background = (PRE + FIR) / 2
+split1554.py computes PRE and FIR with VBench's own frame loading, transform and weights.
+
+Gate, before any split number is read: for each of the nine clips (S, O, O2 at seeds 43, 44, 45; the raw clips task 1525 scored)
+|(PRE + FIR) / 2 - the background row scored by task 1525| <= 0.0005. read1554.py checks this first and prints no PRE or FIR
+while one clip is outside it. A clip outside it: the script is corrected (frame loading, weights) and run again; the rule is not
+changed and no split number of that run is used.
+
+Per seed and per term T (PRE, FIR), unrounded values:
+  dS_T = T(S) - T(O);  d2_T = T(O2) - T(O).
+  GAP in T when dS_T < -0.004 AND dS_T < d2_T - 0.004: S is lower than O by more than the margin, and lower by more than the
+  margin beyond what the second dense render O2 is. Margin 0.004, RULE-1509's background margin, on each term.
+Reading of a seed, every case:
+  gap in neither term                  -> NO GAP: on this seed the split shows S no worse than two dense renders are apart.
+  gap only in FIR (against the first)  -> DIFFERENT PICTURE, NOT SWIM: S's picture moves further from its first frame; its
+                                          frames follow each other as steadily as dense.
+  gap only in PRE (frame to frame)     -> A REAL MISS.
+  gap in both terms                    -> A REAL MISS (the frame-to-frame gap decides; the other gap does not excuse it).
+
+The three seeds together (43, 44, 45; none weighs more):
+  A REAL MISS (the answer is yes) when ANY seed reads a real miss. One seed is enough, after message id 1532: 'A speed gain
+      that makes the background swim does not ship.'
+  DIFFERENT PICTURE, NOT SWIM (the answer is no) when no seed reads a real miss and at least one seed reads different picture.
+  NO GAP IN EITHER TERM (the answer is no) when all three seeds read no gap.
+
+The look. The x8 difference videos and the stills of the pairs (frames 40, 120, 200) and the side-by-side clips are read with
+the rows. A number is quoted only where they show the same thing. A swim seen in S and not in O or O2 that the rows miss turns a
+no into NOT DECIDED BY THE SPLIT; the look never turns a real miss into a no.
+
+What follows, fixed now:
+  A real miss: sulphur keeps the off keys on Flash text requests. One blx04 job with each speed default on alone over O at
+      seeds 43 and 44 names the default (same noise, the same split, the same GAP test on PRE against O with O2's d2_PRE of
+      that seed). Nothing further without a new go/no-go.
+  A no, and the swim ratio rows of task 1525 still show no gap (S/O <= O2/O + 0.10 on every seed): a proposal to the user to
+      drop the off keys on Flash text requests, with playable pairs. No landing, no note that it is ready.
+  A no, but a swim ratio row shows a gap: NOT DECIDED BY THE SPLIT, sulphur keeps the off keys.
