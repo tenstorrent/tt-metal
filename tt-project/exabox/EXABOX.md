@@ -289,7 +289,8 @@ a job that runs there from that partition (on 12-08 `sbatch --test-only` answere
   health log, that has under 64 G of free host memory while idle and before our first job on it
   (`FH_MIN_FREE_G`; Slurm counts page cache as used), or that one of our own jobs found unfit
   in the last 12 h (`/data/smarton/fasth3/nodes/<node>.bad`). Each job also checks chips and memory itself
-  (exit 30: under 32 chips, or a chip whose clock, id or firmware version reads 0xffffffff, `fh_allones` in
+  (exit 30: under 32 chips, a chip whose clock does not read as a positive number (`fh_reads`, since 12-09: on
+  bh-glx-120-b05u08 every read came back empty and the old check passed), or a chip whose clock, id or firmware version reads 0xffffffff, `fh_allones` in
   `remote/fh-lib.sh`, checked by `test_allones.sh`; exit 32: too little memory) and the run then moves to the
   next candidate (at most 2 more nodes per run).
 - Never a node that is drained, down, reserved, in maintenance or held for others; never `scontrol update`,

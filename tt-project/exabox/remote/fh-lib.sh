@@ -167,5 +167,18 @@ fh_allones() {
   grep -lixE '(0x)?(4294967295|f{8}|f{16}|255\.255\.255\.255)' $FH_SYSFS/tenstorrent\!*/tt_aiclk $FH_SYSFS/tenstorrent\!*/tt_asic_id \
     $FH_SYSFS/tenstorrent\!*/tt_fw_bundle_ver 2>/dev/null | sed 's|/[^/]*$||' | sort -u | grep -c .
 }
+# how many chips answer: the clock file reads as a positive number that is not all ones. A chip whose file is
+# missing, empty or unreadable does not count: on bh-glx-120-b05u08 (12-09, jobs 266829 and 266835) all 33 entries
+# were in /dev/tenstorrent, every clock and firmware read came back empty, so fh_allones counted none and the
+# pre-check passed, and the device job died at device open ("Query mappings failed on device 0: No such device").
+fh_reads() {
+  local f v n=0
+  for f in $FH_SYSFS/tenstorrent\!*/tt_aiclk; do
+    v=$(cat "$f" 2>/dev/null | tr -d '[:space:]')
+    case $v in ''|*[!0-9]*|4294967295) continue ;; esac
+    [ "$v" -gt 0 ] 2>/dev/null && n=$((n + 1))
+  done
+  echo $n
+}
 # the state of a tree that a build depends on (index entries of built sources; python, docs and models/ left out)
 fh_build_key() { git -C "$1" ls-files -s | grep -vE '\.(py|md|ipynb|rst|png|jpg)$' | grep -vE "	(tt-project|models|docs|\.github)/" | sha1sum | cut -d' ' -f1; }

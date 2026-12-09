@@ -4,7 +4,8 @@
 # driver's per-chip files (FH_SYSFS) and stand-ins for ls /dev/tenstorrent, df, curl and hostname.
 # Case "broken" holds 8 of 32 chips reading all ones as clock and firmware version (aiclk 24x1350 8x4294967295,
 # firmware 24x19.17.1.0 8x255.255.255.255); case "id" holds one chip whose id alone reads all ones. The job script's
-# memory check is set to 0 G, so any machine can run this.
+# Cases "mute", "gone" and "one" hold chips that do not answer at all (clock file empty or missing: 32, 32 and 1 of 32).
+# The job script's memory check is set to 0 G, so any machine can run this.
 #   usage: tt-project/exabox/test_allones.sh [<dir with fh-lib.sh and fh-job.sbatch>]   (default: remote/ beside it)
 set -u
 SRC=${1:-$(dirname "$(readlink -f "$0")")/remote}; S=$(mktemp -d); trap 'rm -rf $S' EXIT; fails=0
@@ -40,4 +41,35 @@ job healthy
 ok "healthy node: job exits 0"     $rc 0
 ok "healthy node: job.sh ran"      "$(cat $S/run/ran 2>/dev/null)" ran
 ok "healthy node: not recorded"    "$(ls $S/nodes/testnode.bad 2>/dev/null)" ""
+# chips that do not answer at all (bh-glx-120-b05u08, 12-09: every entry in /dev/tenstorrent, every sysfs read empty)
+silent() {  # <name> <how many of the 32 chips do not answer> <empty|gone>: the clock file is empty or missing
+  local i; chips $1 0
+  for i in $(seq $((32 - $2)) 31); do
+    if [ $3 = empty ]; then : > "$S/sys-$1/tenstorrent!$i/tt_aiclk"; : > "$S/sys-$1/tenstorrent!$i/tt_fw_bundle_ver"; else rm -f "$S/sys-$1/tenstorrent!$i/tt_aiclk"; fi
+  done
+}
+silent mute 32 empty; silent gone 32 gone; silent one 1 empty
+ok "healthy node: 32 chips answer"   "$(FH_SYSFS=$S/sys-healthy bash -c ". $S/bin/fh-lib.sh; fh_reads" 2>&1)" 32
+ok "broken node: 24 chips answer"    "$(FH_SYSFS=$S/sys-broken bash -c ". $S/bin/fh-lib.sh; fh_reads" 2>&1)" 24
+ok "empty reads: no chip answers"    "$(FH_SYSFS=$S/sys-mute bash -c ". $S/bin/fh-lib.sh; fh_reads" 2>&1)" 0
+ok "empty reads: none reads all ones (the old check alone passed)" "$(FH_SYSFS=$S/sys-mute bash -c ". $S/bin/fh-lib.sh; fh_allones" 2>&1)" 0
+ok "no clock files: no chip answers" "$(FH_SYSFS=$S/sys-gone bash -c ". $S/bin/fh-lib.sh; fh_reads" 2>&1)" 0
+for c in mute gone one; do
+  job $c
+  ok "$c: job exits 30"              $rc 30
+  ok "$c: job.sh never ran"          "$(ls $S/run/ran 2>/dev/null)" ""
+  ok "$c: recorded as unfit"         "$(grep -c 'chips answer a clock read' $S/nodes/testnode.bad 2>/dev/null)" 1
+done
+ok "one silent chip: the record counts 31" "$(grep -c 'only 31 of 32 chips answer' $S/nodes/testnode.bad 2>/dev/null)" 1
+# the pre-check script itself: its .fit line carries the count, and it writes none when a chip does not answer
+NC=$(dirname "$(readlink -f "$0")")/jobs/node-check.sh
+rm -rf $S/run $S/nodes; mkdir -p $S/run; cp $NC $S/run/job.sh
+FH_SYSFS=$S/sys-healthy FH_MODE=device FH_JOBDIR=$S/run FH_TREES=t FH_MINUTES=2 FH_NAME=test SLURM_JOB_ID=1 SLURM_JOB_PARTITION=p \
+  PATH=$S/stub:$PATH bash $S/bin/fh-job.sbatch > $S/out-nc.txt 2>&1; rc=$?
+ok "pre-check on a healthy node: exit 0" $rc 0
+ok "pre-check on a healthy node: .fit says 32 answer" "$(grep -c ' 32 answer a clock read' $S/nodes/testnode.fit 2>/dev/null)" 1
+rm -rf $S/nodes; mkdir -p $S/nodes
+( cd $S/run && FH_SYSFS=$S/sys-mute FH_MODE=device FH_BIN=$S/bin SLURM_JOB_ID=1 PATH=$S/stub:$PATH bash $S/run/job.sh > $S/out-nc2.txt 2>&1 ); rc=$?
+ok "pre-check script alone on silent chips: exit 30" $rc 30
+ok "pre-check script alone on silent chips: no .fit" "$(ls $S/nodes/testnode.fit 2>/dev/null)" ""
 [ $fails = 0 ] && echo "PASS" || { echo "$fails check(s) failed"; tail -n 5 $S/out-*.txt; exit 1; }
