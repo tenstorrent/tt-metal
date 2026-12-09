@@ -158,9 +158,6 @@ def _host_us(mesh_device, fn, calls=20):
     indirect=["mesh_device", "device_params"],
 )
 def test_dispatch_sp_traffic_only(mesh_device, width):
-    """MoEBlockConfig.sp_traffic_only: rows routed only within their TP column go over the SP axis's ports alone - the
-    same result as with every port (bit-exact against the model), half the port cores (the ports of the TP axis
-    dropped); both timed."""
     R, C = tuple(mesh_device.shape)
     if (R, C) != (8, 4):
         pytest.skip("a Galaxy 8x4 torus (every chip a neighbour in every direction)")

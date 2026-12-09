@@ -41,8 +41,8 @@ def _links(ab: int) -> int:
 
 
 def route_words(R, C, S, num_experts, top_k, num_links, wrap_x, wrap_y, span_entry, gen, column_only=False):
-    """{(r, c): route [1, 1, 1, RW * S] int32}; span_entry(n, wrap, pos, mask, tie) as mesh_routing's. column_only: the
-    destinations limited to the row's own TP column (MoEBlockConfig.sp_traffic_only's traffic)."""
+    """{(r, c): route [1, 1, 1, RW * S] int32}; span_entry(n, wrap, pos, mask, tie) as mesh_routing's. column_only: only
+    destinations in the row's own TP column."""
     N = R * C
     assert num_experts % N == 0
     epc = num_experts // N

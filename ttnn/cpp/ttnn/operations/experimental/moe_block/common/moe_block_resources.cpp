@@ -176,7 +176,7 @@ MoEBlockResources::MoEBlockResources(
         config_.pad_tokens = (unit - rows % unit) % unit * plan_.topo.R;
         config_.check();  // (again: the padding changes plan_tokens, which chunk_splits must divide)
     }
-    if (config_.sp_traffic_only) {  // (no TP-axis ports: MoEBlockConfig.sp_traffic_only)
+    if (config_.sp_traffic_only) {
         for (auto& [chip, ports] : plan_.chips) {
             ports[static_cast<size_t>(Dir::XPlus)].reset();
             ports[static_cast<size_t>(Dir::XMinus)].reset();
