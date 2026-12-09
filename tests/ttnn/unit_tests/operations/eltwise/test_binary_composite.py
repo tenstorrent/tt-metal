@@ -971,10 +971,11 @@ def _scalar_activation_kwargs(activation_kind):
 
 @pytest.mark.parametrize("op", ["maximum", "minimum", "bias_gelu"])
 @pytest.mark.parametrize("activation_kind", ["post", "lhs"])
-def test_binary_composite_scalar_applies_activations(op, activation_kind, device):
+@pytest.mark.parametrize("shape,dtype", [((1, 1, 32, 64), torch.bfloat16), ((1, 1, 33, 45), torch.float32)])
+def test_binary_composite_scalar_applies_activations(op, activation_kind, shape, dtype, device):
     torch.manual_seed(0)
     scalar = _SCALAR_FOR_OP[op]
-    torch_a = torch.randn(1, 1, 32, 64, dtype=torch.bfloat16)
+    torch_a = torch.randn(shape, dtype=dtype)
     a = ttnn.from_torch(torch_a, layout=ttnn.TILE_LAYOUT, device=device)
     b = ttnn.from_torch(torch.full_like(torch_a, scalar), layout=ttnn.TILE_LAYOUT, device=device)
     ttnn_op = getattr(ttnn, op)
@@ -1022,17 +1023,14 @@ def test_binary_composite_scalar_rejects_rhs_activations(op, device, expect_erro
 
 @pytest.mark.parametrize("op", ["maximum", "minimum", "bias_gelu"])
 @pytest.mark.parametrize("variant", ["dtype", "output_tensor"])
-def test_binary_composite_scalar_activation_keeps_float32_precision(op, variant, device):
-    # A SQUARE post activation on a bfloat16 input with a float32 output must run in float32, not be packed to
-    # bfloat16 first: the bfloat16 error is about 4e-3 relative, far above the bound below.
+@pytest.mark.parametrize("input_dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.float32])
+def test_binary_composite_scalar_activation_keeps_float32_precision(op, variant, input_dtype, device):
     torch.manual_seed(0)
     scalar = 0.1
-    torch_a = torch.randn(1, 1, 32, 64, dtype=torch.bfloat16)
-    a = ttnn.from_torch(torch_a, layout=ttnn.TILE_LAYOUT, device=device)
+    shape = (1, 1, 33, 45)
+    a = ttnn.from_torch(torch.randn(shape), dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device)
     kwargs = {"activations": [ttnn.UnaryWithParam(ttnn.UnaryOpType.SQUARE)]}
-    output_tensor = ttnn.from_torch(
-        torch.zeros(1, 1, 32, 64), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device
-    )
+    output_tensor = ttnn.from_torch(torch.zeros(shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
     if variant == "dtype":
         kwargs["dtype"] = ttnn.float32
     else:
@@ -1041,7 +1039,7 @@ def test_binary_composite_scalar_activation_keeps_float32_precision(op, variant,
     result = getattr(ttnn, op)(a, scalar, **kwargs)
     actual = ttnn.to_torch(result if variant == "dtype" else output_tensor).double()
 
-    a64 = torch_a.double()
+    a64 = ttnn.to_torch(a).double()
     if op == "maximum":
         inner = torch.clamp(a64, min=scalar)
     elif op == "minimum":

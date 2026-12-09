@@ -166,11 +166,13 @@ Tensor minimum(
         "If both output dtype and output tensor are provided, their dtypes should match");
     TT_FATAL(
         rhs_activations.empty(), "input_tensor_b_activations are not supported when the second operand is a scalar");
-    // With activations, a float32 output (asked for by dtype or by the output tensor) runs the whole chain on a
-    // float32 copy of a bfloat16 input, so the activations are not packed to bfloat16 before the final cast.
+    // Run the activation chain in float32 when a float32 output is requested for a lower-precision float input.
     const DataType effective_output_dtype =
         optional_output_tensor.has_value() ? optional_output_tensor->dtype() : output_dtype.value_or(input_a.dtype());
-    const bool widen = effective_output_dtype == DataType::FLOAT32 && input_a.dtype() == DataType::BFLOAT16 &&
+    const auto input_dtype = input_a.dtype();
+    const bool low_precision_float =
+        input_dtype == DataType::BFLOAT16 || input_dtype == DataType::BFLOAT8_B || input_dtype == DataType::BFLOAT4_B;
+    const bool widen = effective_output_dtype == DataType::FLOAT32 && low_precision_float &&
                        !(post_activations.empty() && lhs_activations.empty());
     const Tensor operand = widen ? ttnn::typecast(input_a, DataType::FLOAT32, memory_config) : input_a;
     const bool retype = output_dtype.has_value() && *output_dtype != operand.dtype();
@@ -225,11 +227,13 @@ Tensor maximum(
         "If both output dtype and output tensor are provided, their dtypes should match");
     TT_FATAL(
         rhs_activations.empty(), "input_tensor_b_activations are not supported when the second operand is a scalar");
-    // With activations, a float32 output (asked for by dtype or by the output tensor) runs the whole chain on a
-    // float32 copy of a bfloat16 input, so the activations are not packed to bfloat16 before the final cast.
+    // Run the activation chain in float32 when a float32 output is requested for a lower-precision float input.
     const DataType effective_output_dtype =
         optional_output_tensor.has_value() ? optional_output_tensor->dtype() : output_dtype.value_or(input_a.dtype());
-    const bool widen = effective_output_dtype == DataType::FLOAT32 && input_a.dtype() == DataType::BFLOAT16 &&
+    const auto input_dtype = input_a.dtype();
+    const bool low_precision_float =
+        input_dtype == DataType::BFLOAT16 || input_dtype == DataType::BFLOAT8_B || input_dtype == DataType::BFLOAT4_B;
+    const bool widen = effective_output_dtype == DataType::FLOAT32 && low_precision_float &&
                        !(post_activations.empty() && lhs_activations.empty());
     const Tensor operand = widen ? ttnn::typecast(input_a, DataType::FLOAT32, memory_config) : input_a;
     const bool retype = output_dtype.has_value() && *output_dtype != operand.dtype();
@@ -1270,14 +1274,16 @@ Tensor bias_gelu(
     }
     // The tensor-tensor overload runs the gelu as a binary_ng postprocess whose dest accumulation
     // follows the output dtype, so it computes at the wider of input and output and packs only at
-    // the end. Match that here: widen the operand up front when float32 is asked for, and narrow
-    // once the gelu is done. Doing either conversion on the sum instead changes the result.
+    // the end. Widen up front for an explicit float32 dtype or an activation chain targeting a
+    // float32 output tensor. Preserve the existing output-tensor path for calls without activations.
     TT_FATAL(
         !dtype.has_value() || !optional_output_tensor.has_value() || *dtype == optional_output_tensor->dtype(),
         "If both output dtype and output tensor are provided, their dtypes should match");
     const DataType effective_output_dtype =
         optional_output_tensor.has_value() ? optional_output_tensor->dtype() : dtype.value_or(input_tensor_a.dtype());
-    const bool widen = effective_output_dtype == DataType::FLOAT32 && input_tensor_a.dtype() != DataType::FLOAT32;
+    const bool has_activations = !post_activations.empty() || !lhs_activations.empty();
+    const bool widen = input_tensor_a.dtype() != DataType::FLOAT32 &&
+                       (dtype == DataType::FLOAT32 || (has_activations && effective_output_dtype == DataType::FLOAT32));
     const Tensor operand = widen ? ttnn::typecast(input_tensor_a, DataType::FLOAT32, memory_config) : input_tensor_a;
     const bool narrow = dtype.has_value() && *dtype != operand.dtype();
     TT_FATAL(rhs_activations.empty(), "input_tensor_b_activations are not supported when the bias is a scalar");
