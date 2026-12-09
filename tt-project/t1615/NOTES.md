@@ -59,3 +59,14 @@ pair per job, 570 s budget, a READY lane, job1588.sh).
 ## Next step
 
 None for this task. Read sulphur's answer to 255fe4d871ffa890 when it comes.
+
+## Added 02:59 EST 12-09
+
+- The eight appear in the release only in ltx_server/h3.py and three test files, nowhere under deploy/:
+  the deploy scripts write none into a box env file, so only a hand edit on a box could set one.
+- Our timing arm (tt-project/t1588/job1588.sh) runs serving's env for Flash text
+  (MINIMAX_H3_DYNAMIC_LENGTH=0, MINIMAX_H3_LOWRES_STEPS=0, H3_SOL_ATTN=0): 14.34 s is the served arm.
+- Since d6e35d383 served Flash text sends no off key: a new Flash default in the tree (plan row 4)
+  reaches served text with the next tree deploy; the r2v twin still sends the two off keys.
+- Obligation o639: progress and a milestone receipt (eight-keys-in-serving) filed 02:58-03:00 EST.
+- Hand-off: status done, no_push.
