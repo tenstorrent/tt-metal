@@ -666,8 +666,7 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
             args.ccl_core_grid_offset.y >= args.program_config.value().compute_with_storage_grid_size.y,
             "SDPA coregrid overlaps with AllGather coregrid (row-major)");
     }
-    // sub_core_grids: the grid rectangle plus extra worker cores. The all-gather takes 2 cores per link (one per ring
-    // direction) from ccl_core_grid_offset, along the allocation order.
+    // The all-gather takes 2 cores per link (one per ring direction) from ccl_core_grid_offset, in allocation order.
     if (const auto& sub_core_grids = args.program_config->sub_core_grids; sub_core_grids.has_value()) {
         const CoreCoord grid = args.program_config->compute_with_storage_grid_size;
         const CoreCoord device_grid = input_tensor_q.device()->compute_with_storage_grid_size();
