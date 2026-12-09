@@ -70,14 +70,12 @@ constexpr static std::uint32_t format_size_in_bytes(std::uint32_t data_format)
 template <typename T>
 std::uint32_t unpack_address(const T& params, std::uint32_t tile)
 {
-    if constexpr (PACK_UNTILIZE_IS_PERF)
-    {
-        return PERF_ADDRESS(PERF_INPUT_A, tile);
-    }
-    else
-    {
-        return L1_ADDRESS(params.buffer_A[tile]);
-    }
+#ifdef SPEED_OF_LIGHT
+    (void)params;
+    return L1_ADDRESS(buffer_A[tile]);
+#else
+    return L1_ADDRESS(params.buffer_A[tile]);
+#endif
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -257,26 +255,18 @@ constexpr bool UNTILIZE                               = true;
 constexpr auto PACK_MODE                              = llk_test_pack_mode_v<UNTILIZE, false /* tilize */>;
 
 template <typename T>
-std::uint32_t functional_pack_address(const T& params, std::uint32_t rt, std::uint32_t block_num, std::uint32_t num_faces, std::uint32_t output_format)
+std::uint32_t pack_address(const T& params, std::uint32_t rt, std::uint32_t block_num, std::uint32_t num_faces, std::uint32_t output_format)
 {
     const std::uint32_t num_datums_in_tile = FACE_R_DIM * FACE_C_DIM * num_faces;
     const std::uint32_t row_stride_16B     = (FULL_CT_DIM * num_datums_in_tile * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
     const std::uint32_t block_stride_16B =
         (BLOCK_CT_DIM * ((num_faces > 2) ? num_faces / 2 : num_faces) * FACE_C_DIM * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
+#ifdef SPEED_OF_LIGHT
+    (void)params;
+    return L1_ADDRESS(buffer_Res[0]) + rt * row_stride_16B + block_num * block_stride_16B;
+#else
     return L1_ADDRESS(params.buffer_Res[0]) + rt * row_stride_16B + block_num * block_stride_16B;
-}
-
-template <typename T>
-std::uint32_t pack_address(const T& params, std::uint32_t rt, std::uint32_t block, std::uint32_t num_faces, std::uint32_t output_format)
-{
-    if constexpr (PACK_UNTILIZE_IS_PERF)
-    {
-        return PERF_ADDRESS(PERF_OUTPUT, pack_untilize_block_start(rt, block));
-    }
-    else
-    {
-        return functional_pack_address(params, rt, block, num_faces, output_format);
-    }
+#endif
 }
 
 inline void untilize_block(std::uint32_t output_address, std::uint32_t output_format, std::uint32_t num_faces)

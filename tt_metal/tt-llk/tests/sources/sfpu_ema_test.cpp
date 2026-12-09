@@ -40,9 +40,9 @@ static constexpr std::uint32_t EMA_OUTPUT_DST_INDEX = 1;
 template <typename Params>
 std::uint32_t unpack_input_address(const Params& params, std::uint32_t tile)
 {
-#ifdef LLK_PROFILER
+#ifdef SPEED_OF_LIGHT
     (void)params;
-    return PERF_ADDRESS(PERF_INPUT_A, tile);
+    return L1_ADDRESS(buffer_A[tile]);
 #else
     return L1_ADDRESS(params.buffer_A[tile]);
 #endif
@@ -228,9 +228,9 @@ void run_kernel(RUNTIME_PARAMETERS)
 template <typename Params>
 std::uint32_t pack_output_address(const Params& params, std::uint32_t tile)
 {
-#ifdef LLK_PROFILER
+#ifdef SPEED_OF_LIGHT
     (void)params;
-    return PERF_ADDRESS(PERF_OUTPUT, tile);
+    return L1_ADDRESS(buffer_Res[tile]);
 #else
     return L1_ADDRESS(params.buffer_Res[tile]);
 #endif
