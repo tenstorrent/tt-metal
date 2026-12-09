@@ -33,7 +33,9 @@ FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 113664)}
 # The rungs only a Flash request without a keyframe (text alone) reads, by the same key, measured on such clips:
 # 109568 serves the 15 s one at 1344x768 in place of 111616. Its 36 tiles a core take the table's 12-tile block as it
 # is, so it reads no floor: the gain is that block and the shorter length. TABLE_FLOOR_FLAG=0 turns it off as well.
-FLASH_TEXT_RUNGS = {("t2va", 4, 8): (109568,)}
+# 73728 serves the 10 s one in place of 76800 while its prompt has 342 tokens or fewer (the request packs to 73386
+# tokens and the prompt's); a longer prompt keeps 76800. The gain is the 3072 tokens of padding it leaves out.
+FLASH_TEXT_RUNGS = {("t2va", 4, 8): (73728, 109568)}
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}

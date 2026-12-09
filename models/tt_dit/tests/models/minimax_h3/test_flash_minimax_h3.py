@@ -489,7 +489,7 @@ def test_every_floor_rung_sdpa_chunk_pair_sits_at_a_flash_floor_rung():
 @pytest.mark.parametrize(
     ("cls", "flag", "added"),
     [
-        (MiniMaxH3FlashPipeline, None, (77824, 109568, 113664)),
+        (MiniMaxH3FlashPipeline, None, (73728, 77824, 109568, 113664)),
         (MiniMaxH3FlashPipeline, "0", ()),
         # Every other model keeps the very tuple it was given, whatever the flag says.
         (MiniMaxH3Pipeline, None, ()),
@@ -522,16 +522,19 @@ def test_a_ladder_gains_the_table_floor_rungs_it_lacks_and_is_itself_without_any
         assert [pipeline._select_bucket(n, anchors) for n in tokens_15s] == [111616, 120320, 120320, 120320]
     for anchors in (("first",), ("first", "first_hold"), ("last",)):
         assert pipeline._request_ladder(anchors) == served
-    assert pipeline._request_ladder(()) == tuple(sorted(served + (109568,)))
+    assert pipeline._request_ladder(()) == tuple(sorted(served + (73728, 109568)))
     assert pipeline._request_ladder(FIRST_LAST) == tuple(sorted(served + (77824, 113664)))
     # 15 s at 1344x768 packs to 109151 tokens from text alone: the rung of its own, which no keyframe request reads.
     kinds = ((), ("first",), ("first", "first_hold"), ("last",), FIRST_LAST)
     by_kind = [pipeline._select_bucket(109151, anchors) for anchors in kinds]
     assert by_kind == [109568, 111616, 111616, 111616, 111616]
+    # 10 s packs to 73386 tokens and the prompt's: the text rung while the prompt has 342 tokens or fewer.
+    assert [pipeline._select_bucket(73386 + prompt) for prompt in (89, 342, 343)] == [73728, 73728, 76800]
+    assert [pipeline._select_bucket(73386 + 89, anchors) for anchors in kinds[1:]] == [76800] * 4
     pipeline._force_bucket = 77824
     assert pipeline._select_bucket(1000) == 77824, "warm-up reaches the rung with any request"
     pipeline._force_bucket = None
     # Nothing to add: the rung is there already, or it is not under the top rung (the admission cap stays).
     assert pipeline._ladder_with_floor_rungs(ladder) is ladder
-    short = tuple(rung for rung in served if rung < 77824)
+    short = tuple(rung for rung in served if rung < 73728)
     assert pipeline._ladder_with_floor_rungs(short) is short
