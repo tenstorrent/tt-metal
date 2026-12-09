@@ -1,0 +1,46 @@
+RULE of FastH3 task #1667, cell "pair": the ref2va 4x8 ladder's new rung 212,992 (26,624 rows a device) against the
+rung these requests take today, 240,640 (30,080 rows a device). Written 2026-12-09 14:04 EST, before any clip of
+this pair was rendered or opened. This file is not rewritten; a change comes as a dated addendum below. Every line
+is read per seed (one seed here), never as a mean over seeds.
+
+JOB. One lane box with a 4x8 mesh (32 chips). Tree: ltx-rt 1eb139608025 plus this task's rung commit, nothing
+else. MINIMAX_H3_DYNAMIC_LENGTH=0 as serving sets it. HyperFlow 8-step adapter on the references transformer, task
+ref2va, 13 s (328 frames) 1344x768, 8 forwards, attention as the tree runs reference jobs. One reference: my own
+video with its sound, 1920x1080 (so the frame resize runs), at least as long as the clip. Seed 44, one prompt.
+  OLD = the tree's ladder without the new rung (the pipeline's bucket_ladder argument): rung 240,640.
+  NEW = the tree's ladder: rung 212,992.
+An arm counts only if its own log line "packed sequence N -> bucket R" shows its rung, and both arms show the same
+N and the same start noise. Both arms run in one job and one process when that fits 570 s with a checkpoint after
+each clip; else as two jobs back to back on the same box, same tree, same build. Each job preemptable, at most 600 s.
+
+GAIN LINE. Mean seconds of denoise steps 2-8, OLD minus NEW: 1.5 s a step or more. Under that nothing lands. Step 1
+of each arm (set-up, table write, kernel compile) is reported apart, and with it the one-time kernel compile of the
+new shape. Each seconds row carries the box's 1-minute host load; the stage split (reference prepare, reference
+encode, text encode, denoise, decode) of both arms is reported beside it.
+
+PICTURE LINES, NEW against OLD, one export for both clips (x264 veryfast crf 17 from the job's frames), read by the
+model accuracy method: a difference video under each colour video, and a number of lines 1-4 is quoted only after
+the difference video and the crops agree with it.
+  1 PSNR between the two clips (luma, every frame): the mean and the worst frame are reported. Padding rows are
+    masked, so the arms should differ only by rounding that eight forwards grow. A mean of 30 dB or more reads as
+    "the same clip". Under 30 dB the pair is two renders of one scene and passes only on lines 2-6. A mean under
+    18 dB, or a NEW clip with another subject, another layout or a broken frame, is a miss.
+  2 Still-pixel flicker of each clip: mean |frame t+1 - frame t| in grey levels over the pixels that are still in
+    OLD (the quarter of the pixels with the smallest range over time in OLD; the same mask for both clips):
+    NEW at most 1.05 x OLD.
+  3 First frames against each other: frames 0, 8 and 24 of NEW against the same frames of OLD: PSNR of each is
+    reported; mean luma within 1.0 grey level; detail (variance of the Laplacian) of NEW not under 0.90 x OLD's.
+  4 Background row: tt-project/t990/bgstab.py with OLD on the dense side: ratio_own of NEW over OLD at most 1.100.
+    If OLD leaves no static background to score (static_frac under 0.05) the row is said unreadable, and the rung
+    does not land without it.
+  5 Sound: loudness (RMS) of NEW within 1.5 dB of OLD, and the cosine of the two log-mel spectrograms 0.85 or more;
+    the cosine of the two waveforms is reported, not judged.
+  6 By eye: the pair (OLD left, NEW right, labelled) with the difference video under it, and 2x crops of the main
+    subject and of a background patch at frames 8 and 120: a seam, tile step, ghost, double subject, haze, repaint
+    or wrongly placed reference content that OLD does not show is a miss.
+VBENCH (through fasth3-score): subject_consistency, background_consistency and imaging_quality of NEW not more
+than 0.01 under OLD's. If line 1 reads 40 dB or more the clips are the same picture and VBench is not run; the
+hand-off says so.
+
+LANDING. The rung lands, alone in its own commit, only if the gain line and every picture line hold. If one misses,
+nothing lands and the rows go to the coordinator as a proposal with the pair.
