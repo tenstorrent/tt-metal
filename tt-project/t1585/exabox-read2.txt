@@ -1,0 +1,293 @@
+ttp lock: waiting for exabox (held by task #1557 (run 6010) since 00:12 EST, pid 2977776 alive (detached job wait1516, job pid 2686786); holder: not a landing, project at /home/smarton/fasth3/tt-metal)
+ttp lock: got exabox after 0.1 min
+---TIME 2026-12-09 05:12:33 UTC utc 2026-12-09T05:12:33Z
+10.32.13.1:/data   80T   72T  8.1T  90% /data
+---SINFO
+bh-glx-120-b02u02|drained|diim-913-bus-bar
+bh-glx-120-b02u08|drained|diim-963-bus-bar : Not responding
+bh-glx-120-b03u02|drained|82:00.0 reset soak, 40x glx_reset
+bh-glx-120-b03u08|drained|system-lid-closing-hritwik : Not responding
+bh-glx-120-b04u02|allocated|none
+bh-glx-120-b04u08|allocated|none
+bh-glx-120-b05u02|drained|diim-1207-smarton-bus-bar
+bh-glx-120-b05u08|allocated|none
+---SQ
+266624|nwoodall|bh_sc36_5,bh_wan_machines,bh_rev_c_sp4_A2A9|klein-w18-c4m|PENDING|0:00|4:20:00|4:20:00||ReqNodeNotAvail, UnavailableNodes:bh-glx-120-b02u08,bh-glx-120-b03u08
+266080|nwoodall|bh_sc36_5,bh_wan_machines,bh_rev_c_sp4_A2A9|klein-w3-a1fix2|PENDING|0:00|10:25:00|10:25:00||ReqNodeNotAvail, UnavailableNodes:bh-glx-120-b02u08,bh-glx-120-b03u08
+265930|nwoodall|bh_sc36_5,bh_wan_machines,bh_rev_c_sp4_A2A9|klein-w13-a4fix6|PENDING|0:00|7:00:00|7:00:00||ReqNodeNotAvail, UnavailableNodes:bh-glx-120-b02u08,bh-glx-120-b03u08
+265923|nwoodall|bh_sc36_5,bh_wan_machines,bh_rev_c_sp4_A2A9|klein-w12-gnfp32v2|PENDING|0:00|18:15:00|18:15:00||job requeued in held state
+265309|nwoodall|bh_sc36_5,bh_wan_machines,bh_rev_c_sp4_A2A9|klein-w13-a4fix5|PENDING|0:00|6:30:00|6:30:00||JobHeldUser
+266823|smarton|bh_wan_machines|t11328-optb-batch|PENDING|0:00|1:30:00|1:30:00||ReqNodeNotAvail, UnavailableNodes:bh-glx-120-b02u08,bh-glx-120-b03u08
+266813|smarton|bh_wan_machines|t11182-full1|PENDING|0:00|1:30:00|1:30:00||ReqNodeNotAvail, UnavailableNodes:bh-glx-120-b02u08,bh-glx-120-b03u08
+265994|smarton|bh_wan_machines|t11182-full1|PENDING|0:00|1:30:00|1:30:00||ReqNodeNotAvail, UnavailableNodes:bh-glx-120-b02u08,bh-glx-120-b03u08
+265347|nwoodall|bh_wan_machines|klein-w1-diskprobe|PENDING|0:00|3:00|3:00||Resources
+253511|nwoodall|bh_wan_machines|klein-w4-canvasdeep|PENDING|0:00|7:45:00|7:45:00||JobHeldUser
+266835|smarton|bh_wan_machines|smarton-fasth3-stage-b05u08|RUNNING|0:07|30:00|29:53|bh-glx-120-b05u08|None
+261394|cglagovich|bh_wan_machines|cg_glx_hold|RUNNING|1-13:48:09|7-00:00:00|5-10:11:51|bh-glx-120-b04u02|None
+---MARKS
+164 2026-12-07T10:32:32 nodes/bh-glx-120-b04u02.txt
+462 2026-12-08T01:21:38 nodes/bh-glx-120-b04u08.bad
+337 2026-12-08T01:21:38 nodes/bh-glx-120-b04u08.txt
+192 2026-11-28T18:33:22 nodes/bh-glx-120-b05u02.bad
+167 2026-11-28T18:33:22 nodes/bh-glx-120-b05u02.txt
+1158 2026-12-08T16:59:41 nodes/bh-glx-120-b05u08.bad
+106 2026-12-09T05:11:33 nodes/bh-glx-120-b05u08.fit
+932 2026-12-09T05:12:27 nodes/bh-glx-120-b05u08.txt
+---STAMPS
+trees/.t1451.built commit=9ef37adb150f7e27122c226bc8b5f9fa4fc021d4 patch=none build_key=4fdc728bdeb9c7d552fd50093723e4ea99988138 
+trees/.t764tip.built commit=f5a3c0431f34d25d940accc7888c3b645238a984 patch=none build_key=bb82109aee3876d51237cade77f8d17360a68203 
+trees/.t767.built commit=d149eaae9a9cee3659c4143718b486f827afc6ff patch=none build_key=94edc1c0f93e84296efb41e99d2306799e0117f8 
+trees/.t769.built commit=74c28b7e4a204d5c346266ee024c1bb338cb3328 patch=none build_key=a99e1d624c861fc6c058aee27df86abd1564c611 
+trees/.t772.built commit=25085da5ae65e4e0edfd396c4a2ad62a9a8309fb patch=none build_key=bb82109aee3876d51237cade77f8d17360a68203 
+trees/.t847.built commit=e993d7b0178aea6585a83c4c8426dcc932e08796 patch=none build_key=bb82109aee3876d51237cade77f8d17360a68203 
+trees/.t871.built commit=5911b3c5ec63921f4be23b2ee5da9557997ece33 patch=none build_key=f8599578004af2f764a1439d5808878ca2048281 
+---TREEHEADS
+trees/t1451/ head=9ef37adb150f lib=40 env=
+trees/t764tip/ head=f5a3c0431f34 lib=40 env=
+trees/t767/ head=d149eaae9a9c lib=40 env=
+trees/t769/ head=74c28b7e4a20 lib=40 env=
+trees/t772/ head=25085da5ae65 lib=40 env=
+trees/t847/ head=67194ab874d8 lib=40 env=
+trees/t871/ head=5911b3c5ec63 lib=40 env=
+---T1451
+555 t1451/flash/fetch.log
+8 t1451/flash/fetch.pid
+5350 t1451/flash/fl2va_bf16/config.json
+70 t1451/flash/fl2va_bf16/config.json.sha256ok
+5365163944 t1451/flash/fl2va_bf16/diffusion_pytorch_model-00001-of-00006.safetensors
+76 t1451/flash/fl2va_bf16/diffusion_pytorch_model-00001-of-00006.safetensors.sha256ok
+5068974528 t1451/flash/fl2va_bf16/diffusion_pytorch_model-00002-of-00006.safetensors
+76 t1451/flash/fl2va_bf16/diffusion_pytorch_model-00002-of-00006.safetensors.sha256ok
+5341047744 t1451/flash/fl2va_bf16/diffusion_pytorch_model-00003-of-00006.safetensors
+76 t1451/flash/fl2va_bf16/diffusion_pytorch_model-00003-of-00006.safetensors.sha256ok
+5344351120 t1451/flash/fl2va_bf16/diffusion_pytorch_model-00004-of-00006.safetensors
+76 t1451/flash/fl2va_bf16/diffusion_pytorch_model-00004-of-00006.safetensors.sha256ok
+5302498352 t1451/flash/fl2va_bf16/diffusion_pytorch_model-00005-of-00006.safetensors
+76 t1451/flash/fl2va_bf16/diffusion_pytorch_model-00005-of-00006.safetensors.sha256ok
+1011854376 t1451/flash/fl2va_bf16/diffusion_pytorch_model-00006-of-00006.safetensors
+76 t1451/flash/fl2va_bf16/diffusion_pytorch_model-00006-of-00006.safetensors.sha256ok
+72345 t1451/flash/fl2va_bf16/diffusion_pytorch_model.safetensors.index.json
+71 t1451/flash/fl2va_bf16/diffusion_pytorch_model.safetensors.index.json.sha256ok
+364309088 t1451/upscaler/upscaler.safetensors
+---FLASHSUM
+c2bf235def9d93533087ed8decebe6664bcb26fc98c5a944fd0e5338cb67f968 config.json
+2ecbdc09128a86d2764478e1aeea4551bb97b418370cfdc58fd61273d814ba9b diffusion_pytorch_model-00001-of-00006.safetensors
+5eab76f555488d4cd0a61f32a3bcfce34c7a777a739a641e97ca52e02f190350 diffusion_pytorch_model-00002-of-00006.safetensors
+1f7e46fbefdd9fbc6fcbdb54f36c9776d4642220107ffb3c6e3cd387fb0e163e diffusion_pytorch_model-00003-of-00006.safetensors
+f3084fd43a292377243e0bf14e606af7ec243935083f98c7cfb8a46bdf3f8495 diffusion_pytorch_model-00004-of-00006.safetensors
+e94b4b44531fff80440eb728dd5e800961cbea2a82d389b6dc688ac82261658c diffusion_pytorch_model-00005-of-00006.safetensors
+ead01b7b1c4785caa7cd1bd10d329afa8bab0c6ca0ee3dd8f55d47f7c6f5e7e8 diffusion_pytorch_model-00006-of-00006.safetensors
+43e7e17c9c303087297b8bcaf027fa66ca86da94ec91c9ecaa038600a76d8ef4 diffusion_pytorch_model.safetensors.index.json
+---DU
+708 2026-12-07T20:47 /data/smarton/fasth3/trees/t1451
+3517 2026-11-28T03:10 /data/smarton/fasth3/trees/t764tip
+3617 2026-11-27T12:35 /data/smarton/fasth3/trees/t767
+3418 2026-11-27T09:49 /data/smarton/fasth3/trees/t769
+3419 2026-11-27T11:01 /data/smarton/fasth3/trees/t772
+1448 2026-11-27T23:15 /data/smarton/fasth3/trees/t847
+3420 2026-11-28T03:35 /data/smarton/fasth3/trees/t871
+3183 2026-11-27T18:28 /data/smarton/fasth3/jit/key-bb82109aee38.bh-glx-120-a06u08
+3491 2026-11-28T00:19 /data/smarton/fasth3/jit/key-bb82109aee38.bh-glx-120-a07u02
+3206 2026-11-27T07:33 /data/smarton/fasth3/jit/t764tip
+559 2026-11-27T11:23 /data/smarton/fasth3/jit/t767_base_1c8f477ae0
+578 2026-11-27T13:12 /data/smarton/fasth3/jit/t767_s2f_8ce8f5e843
+957 2026-11-27T11:27 /data/smarton/fasth3/jit/t767_s2nc_3131821209
+2558 2026-11-27T10:16 /data/smarton/fasth3/jit/t769
+2527 2026-11-27T11:43 /data/smarton/fasth3/jit/t772
+0 2026-11-28T03:37 /data/smarton/fasth3/jit/t871
+190940 2026-11-27T17:13 /data/smarton/fasth3/dit_cache/all
+107650 2026-11-27T08:36 /data/smarton/fasth3/dit_cache/eros
+0 2026-11-27T17:13 /data/smarton/fasth3/dit_cache/all/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3
+0 2026-11-27T17:13 /data/smarton/fasth3/dit_cache/all/minimax-h3/text_encoder
+63647 2026-11-27T18:02 /data/smarton/fasth3/dit_cache/all/minimax-h3/transformer_resident_adaln
+63647 2026-11-27T17:28 /data/smarton/fasth3/dit_cache/all/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0
+63647 2026-11-27T17:36 /data/smarton/fasth3/dit_cache/all/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0
+0 2026-11-27T17:13 /data/smarton/fasth3/dit_cache/all/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm
+0 2026-11-27T17:13 /data/smarton/fasth3/dit_cache/all/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44
+0 2026-11-27T17:13 /data/smarton/fasth3/dit_cache/all/minimax-h3/vision_tower
+76836 2026-11-30T13:27 /data/smarton/fasth3/models/10eros-max
+3990 2026-11-27T16:22 /data/smarton/fasth3/models/lightx2v-h3-turbo
+137514 2026-11-27T05:55 /data/smarton/fasth3/models/minimax-h3
+171 2026-11-30T17:44 /data/smarton/fasth3/t1029
+1 2026-12-02T01:16 /data/smarton/fasth3/t1110
+50 2026-12-07T10:23 /data/smarton/fasth3/t1424
+13856 2026-12-07T21:02 /data/smarton/fasth3/t1451
+1 2026-11-28T08:52 /data/smarton/fasth3/t160
+39 2026-11-28T08:52 /data/smarton/fasth3/t417
+1258 2026-11-28T10:08 /data/smarton/fasth3/t48
+1 2026-11-28T10:02 /data/smarton/fasth3/t482
+1 2026-11-28T10:02 /data/smarton/fasth3/t496
+26 2026-11-27T11:17 /data/smarton/fasth3/t772
+65 2026-11-27T06:18 /data/smarton/fasth3/t778
+1149 2026-11-27T10:34 /data/smarton/fasth3/t789
+13 2026-11-27T10:43 /data/smarton/fasth3/t793
+646 2026-11-27T19:23 /data/smarton/fasth3/t832
+3289 2026-11-27T06:08 /data/smarton/fasth3/python_env
+1 2026-12-07T08:09 /data/smarton/fasth3/bin
+1 2026-12-07T10:23 /data/smarton/fasth3/nodes
+7350 2026-12-07T20:50 /data/smarton/fasth3/score
+1 2026-11-28T18:40 /data/smarton/fasth3/score-nodes
+891 2026-11-27T15:59 /data/smarton/fasth3/vbench_cache
+1996 2026-11-27T16:30 /data/smarton/fasth3/vbench_env
+1769 2026-12-07T20:55 /data/smarton/fasth3/runs
+runs_count 74
+top: .submit.lock alloc.log automove.lock automove.out bin ccache cpm-cache dit_cache jit job.sbatch long-repeat.on models nodes prep.log prep.sh prep_after_stage.sh python_env qualify.sh runs score score-nodes stage_src.log stage_src.sh submit.sh t1029 t1110 t1424 t1451 t160 t417 t48 t482 t496 t772 t778 t789 t793 t832 trees uv-cache uv-python vbench_cache vbench_env 
+END 2026-12-07T21:09:54Z
+2171	ccache
+6878	cpm-cache
+6096	uv-cache
+107	uv-python
+---OK
+204b9a5de0284e15f9c539a67bb82cf8cd39a8050041d0c859aae7cfbbdb476b  ./10eros-max/10Eros_Max_8stepTurbo_v1.0_hybrid.safetensors.ok
+8a670bf9962e7379946f10bede480d3e603d0d1ed2ab02c22d36398f4c796a29  ./10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors.ok
+8a670bf9962e7379946f10bede480d3e603d0d1ed2ab02c22d36398f4c796a29  10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors  ./10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors.sha256ok
+804780f7133477067bd6bbfbc02dc8b3cf9feeb400f97c08f5b1d5f6cbab3840  ./minimax-h3/audio_scheduler/scheduler_config.json.ok
+9a3c645ff892b376c6f5f4c8685964cd75474731af594ff058492a0000caabb6  ./minimax-h3/audio_vae/config.json.ok
+52c59e67ba8de5477c81bfbced0327aabf500f1bfdeefd5ee754529241cb26cb  ./minimax-h3/audio_vae/diffusion_pytorch_model.safetensors.ok
+5a587fe13b2371427415ac892463142683aefcd8d322e274a3a095eac37ac7d2  ./minimax-h3/model_index.json.ok
+5c72a170d2a4a1a3bc5adad2e689ae28138a9700e5b8c96c0266331e86c0acce  ./minimax-h3/processor/chat_template.json.ok
+599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3  ./minimax-h3/processor/merges.txt.ok
+27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516  ./minimax-h3/processor/preprocessor_config.json.ok
+a5d85b6dcc535e6b93115a9ef287e6132fdbf30270da6218194ba742261173c7  ./minimax-h3/processor/tokenizer.json.ok
+a07e942ac874baa13758de8d1fbdb186683cc03416b5589e1b6671c6b3057c68  ./minimax-h3/processor/tokenizer_config.json.ok
+7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13  ./minimax-h3/processor/video_preprocessor_config.json.ok
+ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910  ./minimax-h3/processor/vocab.json.ok
+8fa6c3aa70dc9e691e1a6df899fd1b6f75f70481a27cee6e18a303817075c304  ./minimax-h3/scheduler/scheduler_config.json.ok
+5c72a170d2a4a1a3bc5adad2e689ae28138a9700e5b8c96c0266331e86c0acce  ./minimax-h3/text_encoder/chat_template.json.ok
+d2dd0c60d01b9e195d9447c52da61c7302d28828524914c044d9c6e1b81d0427  ./minimax-h3/text_encoder/config.json.ok
+599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3  ./minimax-h3/text_encoder/merges.txt.ok
+6b9dfbc930e505402ae9d7e5091a9d7d656cda5f34614f01cfe70bfb0cca27cb  ./minimax-h3/text_encoder/model-00001-of-00014.safetensors.ok
+d8bb44b4ff303fe76fe9e894022fb3dc71b15a2e716592790fe0e3c3e60478fa  ./minimax-h3/text_encoder/model-00002-of-00014.safetensors.ok
+54f22e8b3168f8dc962fac0d313607ebf52a12b433d4cf3098a0d82d9f042940  ./minimax-h3/text_encoder/model-00003-of-00014.safetensors.ok
+ad09c74d3c13ee29b5d0d84548fd8a3424a651564eaccd519946c296e59c557f  ./minimax-h3/text_encoder/model-00004-of-00014.safetensors.ok
+fc993c8a0e2a5b0570f383e1a95dc3a1281d1b224b6f3ee908f4827941e1dfc2  ./minimax-h3/text_encoder/model-00005-of-00014.safetensors.ok
+82f05620d1f718a90c362b221d6a184ff1a0f53301d706882d3df49695fa1974  ./minimax-h3/text_encoder/model-00006-of-00014.safetensors.ok
+fb91da8cb01ff4de3eef0eab1c3e769a734b3a1aafc61734068638a0d6c86934  ./minimax-h3/text_encoder/model-00007-of-00014.safetensors.ok
+431ca56535c8781944ce3801f5eb61c45531e853ecc5846d936ebaf4761b764f  ./minimax-h3/text_encoder/model-00008-of-00014.safetensors.ok
+3825e3f4302f4d2f7d76aa7430d2ce0864fde6b9e540a5806bf0d8e38e4d9f47  ./minimax-h3/text_encoder/model-00009-of-00014.safetensors.ok
+aded5a4d1d5e22dbd8b6f79266b6eb88c840411b09527c53917a1419ace22e2f  ./minimax-h3/text_encoder/model-00010-of-00014.safetensors.ok
+3820ffe8d8d6477f6fe8d614ef3c87abb264ee39accebf43a1507b970d80946f  ./minimax-h3/text_encoder/model-00011-of-00014.safetensors.ok
+05ad2d08ce71963121c9b03f1d9ec5d7641052f4b23c6c12b80d71065eb8e98e  ./minimax-h3/text_encoder/model-00012-of-00014.safetensors.ok
+b64f2289871261fdd1abbd3b78bcd66011b341de3dc8eeb2ed1a473ee7c8d95c  ./minimax-h3/text_encoder/model-00013-of-00014.safetensors.ok
+e45b6c9998c77ee5a6577f9f47bc76416c1d4d387169e50c4c9d3134ea51b13b  ./minimax-h3/text_encoder/model-00014-of-00014.safetensors.ok
+06c952c569285870b811989b794b9766493e280fb77fbcb957fc4e5fcf25403a  ./minimax-h3/text_encoder/model.safetensors.index.json.ok
+27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516  ./minimax-h3/text_encoder/preprocessor_config.json.ok
+a5d85b6dcc535e6b93115a9ef287e6132fdbf30270da6218194ba742261173c7  ./minimax-h3/text_encoder/tokenizer.json.ok
+a07e942ac874baa13758de8d1fbdb186683cc03416b5589e1b6671c6b3057c68  ./minimax-h3/text_encoder/tokenizer_config.json.ok
+7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13  ./minimax-h3/text_encoder/video_preprocessor_config.json.ok
+ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910  ./minimax-h3/text_encoder/vocab.json.ok
+599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3  ./minimax-h3/tokenizer/merges.txt.ok
+a5d85b6dcc535e6b93115a9ef287e6132fdbf30270da6218194ba742261173c7  ./minimax-h3/tokenizer/tokenizer.json.ok
+a07e942ac874baa13758de8d1fbdb186683cc03416b5589e1b6671c6b3057c68  ./minimax-h3/tokenizer/tokenizer_config.json.ok
+ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910  ./minimax-h3/tokenizer/vocab.json.ok
+74c11bff524336576096993cbfcdcdc2ef4fa2fa4409df693bdcbc6c666282ae  ./minimax-h3/transformer/config.json.ok
+2d847200c45c09dd7f973c1b096663068408ef851ee0b3711d059b6dc5dcd028  ./minimax-h3/transformer/diffusion_pytorch_model-00001-of-00014.safetensors.ok
+2c4d362eddd2802180ac9c744849eb9ba8d9c8b984bdf9822cb02ed004b29184  ./minimax-h3/transformer/diffusion_pytorch_model-00002-of-00014.safetensors.ok
+949c5aafbbfa5654da730a6a7fafd75adb164d0857b095a30e8bb6d390887d69  ./minimax-h3/transformer/diffusion_pytorch_model-00003-of-00014.safetensors.ok
+eef7616790105ee839766bb2027203bf2c0d87c6aa038dca84145a8675f5ce28  ./minimax-h3/transformer/diffusion_pytorch_model-00004-of-00014.safetensors.ok
+43fdf42d638e8bc6745f713fae80c93bb301807a1a5ae7249344ce28e202a494  ./minimax-h3/transformer/diffusion_pytorch_model-00005-of-00014.safetensors.ok
+6442510b34d173653f0cce5c964b935395a8f7accf0b9cc0aa31aec59805239d  ./minimax-h3/transformer/diffusion_pytorch_model-00006-of-00014.safetensors.ok
+29f48f535c91dac76496ca821eeb16ca24bc4caf3f0cae8b920a89b1f966da6d  ./minimax-h3/transformer/diffusion_pytorch_model-00007-of-00014.safetensors.ok
+c711b096c764bd60f0b8b6ad49518bfab6d614fb788c725add8741c0674a4cd8  ./minimax-h3/transformer/diffusion_pytorch_model-00008-of-00014.safetensors.ok
+44428defe3976cbb87635ad200b958199e739986697cd29fdf27aeb7294b5944  ./minimax-h3/transformer/diffusion_pytorch_model-00009-of-00014.safetensors.ok
+3d44939c374c9da382e9c6877e1946adf7b84e08c7a881c068f228d6849411c9  ./minimax-h3/transformer/diffusion_pytorch_model-00010-of-00014.safetensors.ok
+224d24430b58127a5577721084e0e704a0e74ec96dd7c35bc6fc0994ebd87c33  ./minimax-h3/transformer/diffusion_pytorch_model-00011-of-00014.safetensors.ok
+48fa2bd8fe134eef565ab2464f1c2589a6657cba0d14283dfc06b532f8961f3c  ./minimax-h3/transformer/diffusion_pytorch_model-00012-of-00014.safetensors.ok
+be5b4b1809f9d546ffd4b3fcf41e5c1e02b819125caa6bc105c109b04c051bd3  ./minimax-h3/transformer/diffusion_pytorch_model-00013-of-00014.safetensors.ok
+8fbd5e6c1fb1df7ce988ca90f3d59e7610e465c7517e4b344eda4a214ba4b97d  ./minimax-h3/transformer/diffusion_pytorch_model-00014-of-00014.safetensors.ok
+ac30a3b58963f2e735d493475fbb81853a5735ec947619648b3e045acda6783e  ./minimax-h3/transformer/diffusion_pytorch_model.safetensors.index.json.ok
+78f67deec3d63aae807f2bfe7154bc1e26f6372cb20b63265fcbae1b62bb5745  ./minimax-h3/vae/config.json.ok
+72f4c6be84ac0674f27398cde991dd9d719762f3952c4921aa66b2ce542f6374  ./minimax-h3/vae/diffusion_pytorch_model-00001-of-00003.safetensors.ok
+2e05e8bc23fa4071043e17fd242be8acd0685e781a43987432b2eae925be4198  ./minimax-h3/vae/diffusion_pytorch_model-00002-of-00003.safetensors.ok
+c05d6ac4b1a33de372799d708531da6320f6a3ce6d1ce6d895e770988e004a39  ./minimax-h3/vae/diffusion_pytorch_model-00003-of-00003.safetensors.ok
+15f6d44553c3c616b0dc999920aa784f92ecee7e4201f1f99ac405cfbf3061ca  ./minimax-h3/vae/diffusion_pytorch_model.safetensors.index.json.ok
+---H3FILES
+96 minimax-h3/audio_scheduler/scheduler_config.json
+2271 minimax-h3/audio_vae/config.json
+605429340 minimax-h3/audio_vae/diffusion_pytorch_model.safetensors
+2936 minimax-h3/model_index.json
+5499 minimax-h3/processor/chat_template.json
+1671839 minimax-h3/processor/merges.txt
+390 minimax-h3/processor/preprocessor_config.json
+7032403 minimax-h3/processor/tokenizer.json
+11003 minimax-h3/processor/tokenizer_config.json
+385 minimax-h3/processor/video_preprocessor_config.json
+2776833 minimax-h3/processor/vocab.json
+97 minimax-h3/scheduler/scheduler_config.json
+5499 minimax-h3/text_encoder/chat_template.json
+1474 minimax-h3/text_encoder/config.json
+1671839 minimax-h3/text_encoder/merges.txt
+4932328944 minimax-h3/text_encoder/model-00001-of-00014.safetensors
+4875990528 minimax-h3/text_encoder/model-00002-of-00014.safetensors
+4875990552 minimax-h3/text_encoder/model-00003-of-00014.safetensors
+4875990584 minimax-h3/text_encoder/model-00004-of-00014.safetensors
+4875990584 minimax-h3/text_encoder/model-00005-of-00014.safetensors
+4875990584 minimax-h3/text_encoder/model-00006-of-00014.safetensors
+4875990584 minimax-h3/text_encoder/model-00007-of-00014.safetensors
+4875990584 minimax-h3/text_encoder/model-00008-of-00014.safetensors
+4875990584 minimax-h3/text_encoder/model-00009-of-00014.safetensors
+4875990584 minimax-h3/text_encoder/model-00010-of-00014.safetensors
+4875990584 minimax-h3/text_encoder/model-00011-of-00014.safetensors
+4875990584 minimax-h3/text_encoder/model-00012-of-00014.safetensors
+4875990584 minimax-h3/text_encoder/model-00013-of-00014.safetensors
+3270697008 minimax-h3/text_encoder/model-00014-of-00014.safetensors
+97831 minimax-h3/text_encoder/model.safetensors.index.json
+390 minimax-h3/text_encoder/preprocessor_config.json
+7032403 minimax-h3/text_encoder/tokenizer.json
+11003 minimax-h3/text_encoder/tokenizer_config.json
+385 minimax-h3/text_encoder/video_preprocessor_config.json
+2776833 minimax-h3/text_encoder/vocab.json
+1671839 minimax-h3/tokenizer/merges.txt
+7032403 minimax-h3/tokenizer/tokenizer.json
+11003 minimax-h3/tokenizer/tokenizer_config.json
+2776833 minimax-h3/tokenizer/vocab.json
+546 minimax-h3/transformer/config.json
+4825958704 minimax-h3/transformer/diffusion_pytorch_model-00001-of-00014.safetensors
+4702158032 minimax-h3/transformer/diffusion_pytorch_model-00002-of-00014.safetensors
+4933368192 minimax-h3/transformer/diffusion_pytorch_model-00003-of-00014.safetensors
+4567069608 minimax-h3/transformer/diffusion_pytorch_model-00004-of-00014.safetensors
+4702158080 minimax-h3/transformer/diffusion_pytorch_model-00005-of-00014.safetensors
+4933368232 minimax-h3/transformer/diffusion_pytorch_model-00006-of-00014.safetensors
+4567069608 minimax-h3/transformer/diffusion_pytorch_model-00007-of-00014.safetensors
+4702158080 minimax-h3/transformer/diffusion_pytorch_model-00008-of-00014.safetensors
+4933368232 minimax-h3/transformer/diffusion_pytorch_model-00009-of-00014.safetensors
+4567069608 minimax-h3/transformer/diffusion_pytorch_model-00010-of-00014.safetensors
+4702158080 minimax-h3/transformer/diffusion_pytorch_model-00011-of-00014.safetensors
+4933368232 minimax-h3/transformer/diffusion_pytorch_model-00012-of-00014.safetensors
+4567069608 minimax-h3/transformer/diffusion_pytorch_model-00013-of-00014.safetensors
+4644161920 minimax-h3/transformer/diffusion_pytorch_model-00014-of-00014.safetensors
+64488 minimax-h3/transformer/diffusion_pytorch_model.safetensors.index.json
+2011 minimax-h3/vae/config.json
+5061033024 minimax-h3/vae/diffusion_pytorch_model-00001-of-00003.safetensors
+4955986528 minimax-h3/vae/diffusion_pytorch_model-00002-of-00003.safetensors
+398539336 minimax-h3/vae/diffusion_pytorch_model-00003-of-00003.safetensors
+74228 minimax-h3/vae/diffusion_pytorch_model.safetensors.index.json
+---ADAPTERS
+97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b  lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
+9297f4505bfdef59c3014d11274411809c19b0abfe26161cab2b425a696df447  lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors
+---DITCACHE
+dit_cache/all
+dit_cache/eros
+dit_cache/all/minimax-h3
+dit_cache/eros/minimax-h3
+t1451/dit_cache/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3
+t1451/dit_cache/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln
+t1451/dit_cache/minimax-h3/text_encoder
+t1451/dit_cache/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm
+t1451/dit_cache/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc
+t1451/dit_cache/minimax-h3/vision_tower
+---JIT
+  
+8192 2026-12-08T05:25:35 .
+8192 2026-12-07T21:00:36 ..
+152 2026-11-27T18:28:34 key-bb82109aee38.bh-glx-120-a06u08
+8192 2026-11-28T00:19:50 key-bb82109aee38.bh-glx-120-a07u02
+152 2026-12-08T05:26:10 t1451
+152 2026-11-27T07:33:03 t764tip
+152 2026-11-27T11:23:06 t767_base_1c8f477ae0
+152 2026-11-27T13:12:15 t767_s2f_8ce8f5e843
+152 2026-11-27T11:27:37 t767_s2nc_3131821209
+152 2026-11-27T10:16:26 t769
+152 2026-11-27T11:43:37 t772
+152 2026-11-28T03:37:41 t871
+---END
