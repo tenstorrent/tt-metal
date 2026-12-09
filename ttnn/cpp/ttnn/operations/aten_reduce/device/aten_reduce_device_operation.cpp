@@ -43,6 +43,14 @@ void refuse_aliasing(const Tensor& input, const std::optional<Tensor>& output, s
         which);
 }
 
+// The program cache key holds the output's spec, not its device: checked on a hit as well as on a miss.
+void check_output_device(const Tensor& input, const std::optional<Tensor>& given, std::string_view which) {
+    if (!given.has_value()) {
+        return;
+    }
+    TT_FATAL(given->device() == input.device(), "aten_reduce: output_tensor ({}) must be on x's device", which);
+}
+
 void check_given_output(
     const Tensor& input,
     const std::optional<Tensor>& given,
@@ -53,7 +61,7 @@ void check_given_output(
     }
     TT_FATAL(spec.has_value(), "aten_reduce: output_tensor ({}) given for an op without that output", which);
     const Tensor& out = *given;
-    TT_FATAL(out.device() == input.device(), "aten_reduce: output_tensor ({}) must be on x's device", which);
+    check_output_device(input, given, which);
     TT_FATAL(
         out.logical_shape() == spec->logical_shape(),
         "aten_reduce: output_tensor ({}) shape {} differs from {}",
@@ -125,6 +133,8 @@ void AtenReduceDeviceOperation::validate_on_program_cache_miss(
 
 void AtenReduceDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& /*attrs*/, const tensor_args_t& t) {
+    check_output_device(t.input, t.values_output, "values");
+    check_output_device(t.input, t.indices_output, "indices");
     refuse_aliasing(t.input, t.values_output, "values");
     refuse_aliasing(t.input, t.indices_output, "indices");
 }

@@ -45,7 +45,7 @@ struct StreamGeometry {
     uint32_t units_before(uint32_t ot) const;
     uint32_t ot_valid_rows(uint32_t ot) const;
     std::vector<uint32_t> reader_args() const;                 // the reader's common geometry tail
-    std::vector<uint32_t> select_args(bool row_packed) const;  // compute_select_rt tail from LANE_S_H
+    std::vector<uint32_t> select_args(bool row_packed) const;  // compute_select_common tail from LANE_S_H
 };
 
 struct CorePlan {
@@ -103,7 +103,6 @@ const ReducePlan& get_plan(const PlanInputs& inputs);
 
 DtypeClass dtype_class(SrcDtype src);
 bool is_select(ReduceOp op);
-uint32_t select_cores_per_row(uint32_t tile_rows, uint32_t w_tiles, uint32_t num_cores);
 std::vector<uint32_t> output_shape(const std::vector<uint32_t>& shape, const std::vector<uint32_t>& red, bool keepdim);
 // torch's result dtype of the values output (_result_dtype).
 tt::tt_metal::DataType result_dtype(ReduceOp op, SrcDtype src, tt::tt_metal::DataType x_dtype);

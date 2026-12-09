@@ -463,12 +463,12 @@ constexpr uint32_t PAD_COLS_FLAG = 1;  // aten_reduce_sum::PAD_MASK_COLS (the he
 constexpr uint32_t PAD_ROWS_FLAG = 2;  // aten_reduce_sum::PAD_MASK_ROWS
 struct PadCursor {
     uint32_t w_mod, wc, h_mod, h_thr, hc;
-    void init(uint32_t arg) {
-        w_mod = get_arg_val<uint32_t>(arg);
-        wc = get_arg_val<uint32_t>(arg + 1);
-        h_mod = get_arg_val<uint32_t>(arg + 2);
-        h_thr = get_arg_val<uint32_t>(arg + 3);
-        hc = get_arg_val<uint32_t>(arg + 4);
+    void init() {  // the periods are common args, the core's counters per-core args
+        w_mod = get_common_arg_val<uint32_t>(aten_reduce::compute_sum_common::W_MOD);
+        wc = get_arg_val<uint32_t>(aten_reduce::compute_sum_rt::W_C);
+        h_mod = get_common_arg_val<uint32_t>(aten_reduce::compute_sum_common::H_MOD);
+        h_thr = get_common_arg_val<uint32_t>(aten_reduce::compute_sum_common::H_THR);
+        hc = get_arg_val<uint32_t>(aten_reduce::compute_sum_rt::H_C);
     }
     template <uint32_t MW, uint32_t MH>
     uint32_t next() {
@@ -597,10 +597,10 @@ ALWI void general_dims_kernel() {
     using namespace aten_reduce;
     const uint32_t s0 = get_arg_val<uint32_t>(compute_general_rt::S0);  // stream offset inside the first unit
     const uint32_t stream_tiles = get_arg_val<uint32_t>(compute_general_rt::STREAM_TILES);  // L
-    const uint32_t unit_stream = get_arg_val<uint32_t>(compute_general_rt::UNIT_STREAM);    // S: tiles per unit
+    const uint32_t unit_stream = get_common_arg_val<uint32_t>(compute_general_common::UNIT_STREAM);  // S: tiles/unit
     const uint32_t is_root = get_arg_val<uint32_t>(compute_general_rt::IS_ROOT);
     const uint32_t gather_count = get_arg_val<uint32_t>(compute_general_rt::GATHER_COUNT);  // the root's group size
-    const uint32_t inv_n_bits = get_arg_val<uint32_t>(compute_general_rt::INV_N_BITS);
+    const uint32_t inv_n_bits = get_common_arg_val<uint32_t>(compute_general_common::INV_N_BITS);
     const uint32_t root_valid_rows = get_arg_val<uint32_t>(compute_sum_rt::ROOT_VALID_ROWS);  // <= 32
     constexpr bool grouped = cores_per_row > 1;
 
@@ -627,7 +627,7 @@ ALWI void general_dims_kernel() {
     {
         MaybeDeviceZoneScope("compute_units");
         PadCursor pad;
-        pad.init(compute_sum_rt::W_MOD);  // the host's PadCursor counters
+        pad.init();  // the host's PadCursor counters
         if (lead > 0) {
             fold_units_block<
                 collapse,
@@ -806,12 +806,12 @@ struct SelectCursor {
     uint32_t digit[SELECT_MAX_AXES];
     uint32_t base;
 
-    void init(uint32_t arg, uint32_t s0) {
-        n = get_arg_val<uint32_t>(arg++);
+    void init(uint32_t arg, uint32_t s0) {  // arg: the axis count's common arg
+        n = get_common_arg_val<uint32_t>(arg++);
         base = 0;
         for (uint32_t i = 0; i < n; ++i) {
-            ext[i] = get_arg_val<uint32_t>(arg++);
-            istride[i] = get_arg_val<uint32_t>(arg++);
+            ext[i] = get_common_arg_val<uint32_t>(arg++);
+            istride[i] = get_common_arg_val<uint32_t>(arg++);
             digit[i] = s0 % ext[i];
             s0 /= ext[i];
             base += digit[i] * istride[i];
@@ -974,13 +974,13 @@ ALWI void select_dims_kernel() {
     using namespace aten_reduce;
     const uint32_t s0 = get_arg_val<uint32_t>(compute_general_rt::S0);
     const uint32_t stream_tiles = get_arg_val<uint32_t>(compute_general_rt::STREAM_TILES);
-    const uint32_t unit_stream = get_arg_val<uint32_t>(compute_general_rt::UNIT_STREAM);
+    const uint32_t unit_stream = get_common_arg_val<uint32_t>(compute_general_common::UNIT_STREAM);
     const uint32_t is_root = get_arg_val<uint32_t>(compute_general_rt::IS_ROOT);
     const uint32_t gather_count = get_arg_val<uint32_t>(compute_general_rt::GATHER_COUNT);
-    const uint32_t lane_s_h = get_arg_val<uint32_t>(compute_select_rt::LANE_S_H);
-    const uint32_t lane_s_w = get_arg_val<uint32_t>(compute_select_rt::LANE_S_W);
+    const uint32_t lane_s_h = get_common_arg_val<uint32_t>(compute_select_common::LANE_S_H);
+    const uint32_t lane_s_w = get_common_arg_val<uint32_t>(compute_select_common::LANE_S_W);
     SelectCursor cursor;
-    cursor.init(compute_select_rt::N_AXES, s0);
+    cursor.init(compute_select_common::N_AXES, s0);
     constexpr bool grouped = cores_per_row > 1;
     // A member hands its keys to the root (which needs them for argmax too); a row split packs values only if output.
     constexpr bool pack_vals = grouped || emit_values;
@@ -1311,11 +1311,11 @@ ALWI void fold_dims_kernel() {
     using namespace aten_reduce;
     const uint32_t s0 = get_arg_val<uint32_t>(compute_general_rt::S0);
     const uint32_t stream_tiles = get_arg_val<uint32_t>(compute_general_rt::STREAM_TILES);
-    const uint32_t unit_stream = get_arg_val<uint32_t>(compute_general_rt::UNIT_STREAM);
+    const uint32_t unit_stream = get_common_arg_val<uint32_t>(compute_general_common::UNIT_STREAM);
     const uint32_t is_root = get_arg_val<uint32_t>(compute_general_rt::IS_ROOT);
     const uint32_t gather_count = get_arg_val<uint32_t>(compute_general_rt::GATHER_COUNT);
     SelectCursor cursor;  // the stream digits (which tiles carry padding along a reduced dim)
-    cursor.init(compute_select_rt::N_AXES, s0);
+    cursor.init(compute_select_common::N_AXES, s0);
     constexpr bool grouped = cores_per_row > 1;
     uint32_t pack_cb = cb_unit_results;
 
@@ -1715,7 +1715,7 @@ void kernel_main() {
     const uint32_t core_rows = get_arg_val<uint32_t>(compute_last_dim_rt::N_UNITS);
     const uint32_t core_w_tiles = get_arg_val<uint32_t>(compute_last_dim_rt::CORE_W_TILES);
     const uint32_t is_root = get_arg_val<uint32_t>(compute_last_dim_rt::IS_ROOT);
-    const uint32_t inv_n_bits = get_arg_val<uint32_t>(compute_last_dim_rt::INV_N_BITS);
+    const uint32_t inv_n_bits = get_common_arg_val<uint32_t>(compute_last_dim_common::INV_N_BITS);
     // Perf 1: walk position of the slice's padded W tile (none: >= cols)
     const uint32_t pad_pos = get_arg_val<uint32_t>(compute_last_dim_rt::PAD_POS);
 

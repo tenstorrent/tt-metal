@@ -46,7 +46,8 @@ void bind_aten_reduce_operation(nb::module_& mod) {
 
         Args:
             x (ttnn.Tensor): the input, TILE layout, interleaved; float32, bfloat16 or int32 (the holder of `src`).
-            dims (List[int] or None): the reduced dims (-rank <= d < rank, each once); None reduces every dim.
+            dims (int, List[int] or None): the reduced dims (-rank <= d < rank, each once); an int d is [d];
+                None reduces every dim.
 
         Keyword Args:
             op (str): one of sum, mean, prod, amax, amin, max, min, argmax, argmin, all, any.
@@ -54,6 +55,7 @@ void bind_aten_reduce_operation(nb::module_& mod) {
             src (str, optional): x's torch dtype name (float32, bfloat16, bool, int64, int32, int16, int8, uint8);
                 defaults to x's holder dtype.
             memory_config (ttnn.MemoryConfig, optional): the outputs' placement (interleaved); defaults to DRAM.
+            output_tensor (ttnn.Tensor, optional): the preallocated output of an op returning one tensor.
             output_tensors (List[Optional[ttnn.Tensor]], optional): preallocated outputs in return order.
 
         Returns:
@@ -71,6 +73,7 @@ void bind_aten_reduce_operation(nb::module_& mod) {
         nb::arg("keepdim") = false,
         nb::arg("src") = nb::none(),
         nb::arg("memory_config") = nb::none(),
+        nb::arg("output_tensor") = nb::none(),
         nb::arg("output_tensors") = nb::none());
 }
 
