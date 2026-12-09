@@ -48,12 +48,18 @@ if [ -n "$MORE" ]; then
   [ -f $T/tasks/$MORE ] || { say "missing: tasks/$MORE"; exit 3; }
   while IFS= read -r l; do case $l in [A-Z]*=*) EXTRA+=("$l") ;; esac; done < $T/tasks/$MORE
 fi
+# another staged tree of the same build (stage1593.sh tree <commit>): a line T1593_TREE=tree-<12 hex> in the tasks/ file
+for l in "${EXTRA[@]}"; do case $l in T1593_TREE=tree-[0-9a-f]*) W=$T/${l#T1593_TREE=} ;; esac; done
+[ -s $W/COMMIT ] || { say "no staged tree $W"; exit 3; }
 J=$T/jobs/$JOB; ROOT=$O/$LABEL
 mkdir -p $J $ROOT $T/home $T/tmp/job $T/cache/jit $T/cache/dit || exit 3
 exec 9> $T/job.lock
 flock -n 9 || { say "another FastH3 job holds $T/job.lock; nothing opened"; exit 75; }
 H=$(holders)
 if [ -n "$H" ]; then say "not started, the chips are held:"; echo "$H" | head -n 8; exit 75; fi
+# all 32 chips or no job: fewer is told to Quad by note, never reset or repaired by us
+N=$(ls /dev/tenstorrent 2> /dev/null | grep -c '^[0-9]')
+[ "$N" = 32 ] || { say "not started: $N of 32 chips in /dev/tenstorrent; nothing opened"; exit 4; }
 DL=$((START + BUDGET - 30))
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1205_${LABEL//-/_}_${JOB//-/_}.py
 cp $T/in/drive_flash.py $DRV || exit 3

@@ -1,6 +1,6 @@
 #!/bin/bash
 # t1593, blx04 side: the small stage for yyz2-c21u08 (tree of the tip, driver, cases, frames, lists) and its send.
-# Usage: stage1593.sh small|build|weights|more   (CPU and disk only: no device, no lock)
+# Usage: stage1593.sh small|build|tree <commit>|weights|more   (CPU and disk only: no device, no lock)
 set -eo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; G=/home/smarton/fasth3/tt-metal
 S=/home/smarton/fasth3/data/t1593/stage; SHA=ba296b215de653fbed0076d0a75e3e1915e176db
@@ -32,6 +32,18 @@ small)
   (cd $S && find in bin tasks -type f | sort | xargs sha256sum > $S/SHA256SUMS.small)
   "${RS[@]}" $S/in $S/bin $S/tasks $S/tree-${SHA:0:12} $S/SHA256SUMS.small $BOX:$T/
   $SSH $BOX "cd $T && sha256sum -c --quiet SHA256SUMS.small && cat tree-${SHA:0:12}/COMMIT && touch DONE-small"
+  ;;
+tree)
+  # another commit's Python tree beside the tip's, for jobs with T1593_TREE=tree-<12 hex>: only when the build serves it
+  C=$(git -C $G rev-parse --verify "${2:?commit}^{commit}"); W=$S/tree-${C:0:12}
+  git -C $B0 diff --quiet $C -- ttnn tt_metal || { echo "tree: $C changes ttnn or tt_metal against the build f1d42f712847: it needs its own build"; exit 3; }
+  if [ ! -e $W/COMMIT ]; then
+    rm -rf $W.new; mkdir -p $W.new
+    git -C $G archive $C models tests tt_py_test_utils_common conftest.py pytest.ini | tar -x -C $W.new
+    echo $C > $W.new/COMMIT; mv $W.new $W
+  fi
+  "${RS[@]}" $W $BOX:$T/
+  $SSH $BOX "cat $T/tree-${C:0:12}/COMMIT"
   ;;
 build)
   # the receiver at best-effort io, not idle class (the weight fetch on the box starves an idle-class writer); CMake's
