@@ -1,0 +1,58 @@
+task 1655, author's branch 4bf18ea1f153 (label flasha-t1655) beside our clips of task 1644; written 2026-12-09 10:45 EST by tt-project/t1655/post1655.sh
+
+== ex4s-z768x1344-n243-f6-e-s49 (canvas 768x1344, 243 frames, seed 49)
+VALID  noise video cf778d647fa349fc (ours cf778d647fa349fc off, cf778d647fa349fc on)  forwards 6  frames [243, 2016, 768]  mode start + last frame (image=, last_image=)  call 67.267 s (ours off 17.157, on 15.916)  first clip of process True  host load1 52.7  tree 4bf18ea1f153  job 480
+basis: the driver's own mp4s on both sides (ours has no lossless frames here)
+LUMA author: frames 243; mean Y at 0 / 60 / 120 / 180 / 240 / 242: 124.6 / 116.9 / 116.5 / 116.1 / 123.5 / 123.7; lowest 115.7 at frame 72; fall from frame 0 8.9; largest step between two frames 2.1 at frame 7
+LUMA ours rung off: frames 243; mean Y at 0 / 60 / 120 / 180 / 240 / 242: 125.2 / 113.4 / 112.9 / 112.6 / 124.5 / 124.7; lowest 112.5 at frame 137; fall from frame 0 12.6; largest step between two frames 11.6 at frame 214
+LUMA ours rung on: frames 243; mean Y at 0 / 60 / 120 / 180 / 240 / 242: 125.1 / 111.6 / 111.8 / 111.1 / 124.5 / 124.6; lowest 110.9 at frame 156; fall from frame 0 14.2; largest step between two frames 12.8 at frame 214
+LUMA author, lossless frames (for the record): frames 243; mean Y at 0 / 60 / 120 / 180 / 240 / 242: 124.5 / 116.7 / 116.3 / 115.9 / 123.5 / 123.8; lowest 115.4 at frame 72; fall from frame 0 9.1; largest step between two frames 2.1 at frame 7
+KEPT author: {"clip": "flasha-t1655-ex4s-z768x1344-n243-f6-e-s49.mp4", "frames": 243, "kept_25": 0.677, "kept_50": 0.681, "kept_75": 0.673, "kept_100": 0.991, "kept_min": 0.673}
+KEPT ours rung off: {"clip": "flashoff-t1644-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s49.mp4", "frames": 243, "kept_25": 0.214, "kept_50": 0.203, "kept_75": 0.222, "kept_100": 0.992, "kept_min": 0.203}
+KEPT ours rung on: {"clip": "flashon-t1644-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s49.mp4", "frames": 243, "kept_25": 0.171, "kept_50": 0.185, "kept_75": 0.095, "kept_100": 0.991, "kept_min": 0.095}
+KEPT author, common export (for the record): {"clip": "flasha-t1655-ex4s-z768x1344-n243-f6-e-s49-raw.mp4", "frames": 243, "kept_25": 0.676, "kept_50": 0.68, "kept_75": 0.673, "kept_100": 0.991, "kept_min": 0.673}
+files: /home/smarton/fasth3/private/flash/firstlast-rung-shapes/author/stills-768x1344-n243-s49.png  /home/smarton/fasth3/private/flash/firstlast-rung-shapes/author/768x1344-n243-s49-author-left-ours-{off,on}-right.mp4  author's clip /home/smarton/fasth3/data/t1655/out/flasha-t1655/flasha-t1655-ex4s-z768x1344-n243-f6-e-s49.mp4
+
+== ex4s-z768x1344-n362-f6-e-s42 (canvas 768x1344, 362 frames, seed 42)
+VALID  noise video cfa7c8d6e55dab39 (ours cfa7c8d6e55dab39 off, cfa7c8d6e55dab39 on)  forwards 6  frames [362, 2016, 768]  mode start + last frame (image=, last_image=)  call 35.777 s (ours off 31.667, on 29.811)  first clip of process False  host load1 39.1  tree 4bf18ea1f153  job 480
+basis: the common export (arm raw) for kept and stills, the lossless frames for luma
+LUMA author: frames 362; mean Y at 0 / 60 / 120 / 180 / 240 / 361: 124.5 / 124.7 / 121.4 / 121.2 / 120.7 / 124.5; lowest 118.9 at frame 198; fall from frame 0 5.6; largest step between two frames 1.9 at frame 335
+LUMA ours rung off: frames 362; mean Y at 0 / 60 / 120 / 180 / 240 / 361: 124.8 / 124.8 / 113.5 / 117.2 / 121.0 / 124.7; lowest 113.5 at frame 138; fall from frame 0 11.3; largest step between two frames 10.6 at frame 118
+LUMA ours rung on: frames 362; mean Y at 0 / 60 / 120 / 180 / 240 / 361: 124.8 / 123.9 / 114.3 / 115.0 / 115.2 / 124.7; lowest 113.6 at frame 183; fall from frame 0 11.2; largest step between two frames 7.3 at frame 334
+KEPT author: {"clip": "flasha-t1655-ex4s-z768x1344-n362-f6-e-s42-raw.mp4", "frames": 362, "kept_25": 0.693, "kept_50": 0.075, "kept_75": 0.051, "kept_100": 0.991, "kept_min": 0.051}
+KEPT ours rung off: {"clip": "flashoff-t1644-fl15-768x1344-ex4s-z768x1344-n362-f6-e-s42-raw.mp4", "frames": 362, "kept_25": 0.702, "kept_50": 0.048, "kept_75": 0.075, "kept_100": 0.992, "kept_min": 0.048}
+KEPT ours rung on: {"clip": "flashon-t1644-fl15-768x1344-ex4s-z768x1344-n362-f6-e-s42-raw.mp4", "frames": 362, "kept_25": 0.736, "kept_50": 0.045, "kept_75": 0.037, "kept_100": 0.991, "kept_min": 0.037}
+files: /home/smarton/fasth3/private/flash/firstlast-rung-shapes/author/stills-768x1344-n362-s42.png  /home/smarton/fasth3/private/flash/firstlast-rung-shapes/author/768x1344-n362-s42-author-left-ours-{off,on}-right.mp4  author's clip /home/smarton/fasth3/data/t1655/out/flasha-t1655/flasha-t1655-ex4s-z768x1344-n362-f6-e-s42.mp4
+
+== ex4s-z768x1344-n362-f6-e-s43 (canvas 768x1344, 362 frames, seed 43)
+VALID  noise video 7e7523a4f1c3a9e6 (ours 7e7523a4f1c3a9e6 off, 7e7523a4f1c3a9e6 on)  forwards 6  frames [362, 2016, 768]  mode start + last frame (image=, last_image=)  call 31.342 s (ours off 30.939, on 29.057)  first clip of process False  host load1 34.6  tree 4bf18ea1f153  job 480
+basis: the common export (arm raw) for kept and stills, the lossless frames for luma
+LUMA author: frames 362; mean Y at 0 / 60 / 120 / 180 / 240 / 361: 124.5 / 121.9 / 121.6 / 111.4 / 114.1 / 123.5; lowest 109.3 at frame 201; fall from frame 0 15.1; largest step between two frames 5.4 at frame 320
+LUMA ours rung off: frames 362; mean Y at 0 / 60 / 120 / 180 / 240 / 361: 124.9 / 123.7 / 117.6 / 110.2 / 107.6 / 124.7; lowest 107.4 at frame 229; fall from frame 0 17.5; largest step between two frames 13.2 at frame 333
+LUMA ours rung on: frames 362; mean Y at 0 / 60 / 120 / 180 / 240 / 361: 124.8 / 123.2 / 114.0 / 111.4 / 109.5 / 124.5; lowest 105.8 at frame 127; fall from frame 0 18.9; largest step between two frames 12.6 at frame 333
+KEPT author: {"clip": "flasha-t1655-ex4s-z768x1344-n362-f6-e-s43-raw.mp4", "frames": 362, "kept_25": 0.766, "kept_50": 0.247, "kept_75": 0.077, "kept_100": 0.991, "kept_min": 0.077}
+KEPT ours rung off: {"clip": "flashoff-t1644-fl15-768x1344-ex4s-z768x1344-n362-f6-e-s43-raw.mp4", "frames": 362, "kept_25": 0.735, "kept_50": 0.156, "kept_75": 0.118, "kept_100": 0.991, "kept_min": 0.118}
+KEPT ours rung on: {"clip": "flashon-t1644-fl15-768x1344-ex4s-z768x1344-n362-f6-e-s43-raw.mp4", "frames": 362, "kept_25": 0.708, "kept_50": 0.233, "kept_75": 0.101, "kept_100": 0.991, "kept_min": 0.101}
+files: /home/smarton/fasth3/private/flash/firstlast-rung-shapes/author/stills-768x1344-n362-s43.png  /home/smarton/fasth3/private/flash/firstlast-rung-shapes/author/768x1344-n362-s43-author-left-ours-{off,on}-right.mp4  author's clip /home/smarton/fasth3/data/t1655/out/flasha-t1655/flasha-t1655-ex4s-z768x1344-n362-f6-e-s43.mp4
+
+== ex4s-z1536x672-n362-f6-e-s43 (canvas 1536x672, 362 frames, seed 43)
+VALID  noise video 0c00fea7c7b461d8 (ours 0c00fea7c7b461d8 off, 0c00fea7c7b461d8 on)  forwards 6  frames [362, 1008, 1536]  mode start + last frame (image=, last_image=)  call 35.679 s (ours off 29.737, on 27.806)  first clip of process False  host load1 38.4  tree 4bf18ea1f153  job 480
+basis: the common export (arm raw) for kept and stills, the lossless frames for luma
+LUMA author: frames 362; mean Y at 0 / 60 / 120 / 180 / 240 / 361: 129.3 / 127.1 / 126.4 / 126.2 / 124.3 / 127.2; lowest 124.3 at frame 233; fall from frame 0 5.0; largest step between two frames 1.1 at frame 1
+LUMA ours rung off: frames 362; mean Y at 0 / 60 / 120 / 180 / 240 / 361: 130.4 / 123.0 / 122.3 / 122.0 / 120.5 / 127.9; lowest 120.4 at frame 233; fall from frame 0 10.0; largest step between two frames 4.1 at frame 3
+LUMA ours rung on: frames 362; mean Y at 0 / 60 / 120 / 180 / 240 / 361: 130.2 / 124.8 / 124.8 / 124.4 / 122.6 / 127.6; lowest 122.4 at frame 233; fall from frame 0 7.8; largest step between two frames 2.9 at frame 3
+KEPT author: {"clip": "flasha-t1655-ex4s-z1536x672-n362-f6-e-s43-raw.mp4", "frames": 362, "kept_25": 0.921, "kept_50": 0.921, "kept_75": 0.777, "kept_100": 0.777, "kept_min": 0.777}
+KEPT ours rung off: {"clip": "flashoff-t1644-fl15-1536x672-ex4s-z1536x672-n362-f6-e-s43-raw.mp4", "frames": 362, "kept_25": 0.921, "kept_50": 0.926, "kept_75": 0.784, "kept_100": 0.78, "kept_min": 0.78}
+KEPT ours rung on: {"clip": "flashon-t1644-fl15-1536x672-ex4s-z1536x672-n362-f6-e-s43-raw.mp4", "frames": 362, "kept_25": 0.918, "kept_50": 0.921, "kept_75": 0.773, "kept_100": 0.779, "kept_min": 0.773}
+files: /home/smarton/fasth3/private/flash/firstlast-rung-shapes/author/stills-1536x672-n362-s43.png  /home/smarton/fasth3/private/flash/firstlast-rung-shapes/author/1536x672-n362-s43-author-left-ours-{off,on}-right.mp4  author's clip /home/smarton/fasth3/data/t1655/out/flasha-t1655/flasha-t1655-ex4s-z1536x672-n362-f6-e-s43.mp4
+
+== ex4s-z1536x672-n362-f6-e-s42 (canvas 1536x672, 362 frames, seed 42)
+VALID  noise video b11375938b06f5a8 (ours b11375938b06f5a8 off, b11375938b06f5a8 on)  forwards 6  frames [362, 1008, 1536]  mode start + last frame (image=, last_image=)  call 36.246 s (ours off 30.15, on 28.199)  first clip of process False  host load1 46.6  tree 4bf18ea1f153  job 480
+basis: the common export (arm raw) for kept and stills, the lossless frames for luma
+LUMA author: frames 362; mean Y at 0 / 60 / 120 / 180 / 240 / 361: 129.2 / 127.1 / 127.5 / 126.7 / 125.0 / 127.5; lowest 124.8 at frame 199; fall from frame 0 4.5; largest step between two frames 0.7 at frame 1
+LUMA ours rung off: frames 362; mean Y at 0 / 60 / 120 / 180 / 240 / 361: 129.7 / 127.1 / 127.4 / 126.7 / 125.3 / 127.7; lowest 124.9 at frame 190; fall from frame 0 4.8; largest step between two frames 0.8 at frame 1
+LUMA ours rung on: frames 362; mean Y at 0 / 60 / 120 / 180 / 240 / 361: 129.8 / 127.1 / 127.7 / 127.0 / 125.5 / 127.7; lowest 125.0 at frame 190; fall from frame 0 4.8; largest step between two frames 1.0 at frame 2
+KEPT author: {"clip": "flasha-t1655-ex4s-z1536x672-n362-f6-e-s42-raw.mp4", "frames": 362, "kept_25": 0.872, "kept_50": 0.768, "kept_75": 0.779, "kept_100": 0.779, "kept_min": 0.768}
+KEPT ours rung off: {"clip": "flashoff-t1644-fl15-1536x672-ex4s-z1536x672-n362-f6-e-s42-raw.mp4", "frames": 362, "kept_25": 0.833, "kept_50": 0.815, "kept_75": 0.779, "kept_100": 0.779, "kept_min": 0.779}
+KEPT ours rung on: {"clip": "flashon-t1644-fl15-1536x672-ex4s-z1536x672-n362-f6-e-s42-raw.mp4", "frames": 362, "kept_25": 0.841, "kept_50": 0.802, "kept_75": 0.78, "kept_100": 0.779, "kept_min": 0.779}
+files: /home/smarton/fasth3/private/flash/firstlast-rung-shapes/author/stills-1536x672-n362-s42.png  /home/smarton/fasth3/private/flash/firstlast-rung-shapes/author/1536x672-n362-s42-author-left-ours-{off,on}-right.mp4  author's clip /home/smarton/fasth3/data/t1655/out/flasha-t1655/flasha-t1655-ex4s-z1536x672-n362-f6-e-s42.mp4

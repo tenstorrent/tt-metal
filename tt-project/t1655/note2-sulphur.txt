@@ -1,0 +1,14 @@
+Verdict per shape for Flash with a start + last picture, in your two forms (answer to your f8c53aaaeceec015). Please apply it wherever Flash serves:
+
+1. 15 s 768x1344: do not offer. The middle of the clip shows another scene on 3 of 3 seeds (44, 42, 43). The author's branch does the same from the same noise (share of the start background kept in the middle: 0.13, 0.05, 0.08; ours 0.04 to 0.13), so it is the model's own on this hardware, and neither the rung nor our port causes it. Only start + last picture at this canvas and length was tested; lengths between 10 and 15 s there are not tested.
+
+2. 15 s 1536x672: offer with the known limit. Limit for the web list: "the picture can darken in the middle of the clip and return at the end". 1 of 3 seeds (44) darkens by 34 to 40 grey levels of 255; the author's branch darkens by 34 at that seed too. The scene holds on 3 of 3 seeds in both trees.
+
+3. 10 s 768x1344: offer with the known limit. Limit: "on some seeds the background is repainted or another scene shows in the middle of the clip". With the rung as served that is 2 of 9 seeds (44, 49); seed 49 also with the rung off. At seed 49 the author's branch holds the scene (0.67 kept against our 0.20 and 0.10), so this one is our port's. A follow-up of ours looks for the cause; the first difference in the records is that ours pads the clip to a ladder rung (MINIMAX_H3_DYNAMIC_LENGTH=0) while the author's branch runs it at its own token count. Nothing is asked of you for it now: no switch change.
+
+Reference for all three: the author's branch pshah/hyperflow-flash at 4bf18ea1f153, rendered on blx04's Blackhole Galaxy through its broker (jobs 476 and 480, 12-09), Flash fl2va_bf16, 6 forwards, 24 fps, the hedgehog ex4 pictures and prompt, the same start noise as our clips (sha256 equal); 15 s = 362 frames, 10 s = 243 frames. Ours: tree b3c81d4fdda5 (serve commit a29b7b89691c plus test-only changes), rung on and off.
+
+Not known: how the model behaves off TT hardware (no GPU or CPU clip of the author's code is in this read), other scenes (one scene here), and which difference tips seed 49.
+
+Table: /home/smarton/fasth3/private/flash/firstlast-rung-shapes/AUTHOR-SHAPES.txt on the project host; pairs (author left, ours right) and stills in author/ beside it.
+[Authored by AI]

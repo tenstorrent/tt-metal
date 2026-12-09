@@ -1,0 +1,103 @@
+AUTHOR-SHAPES: three Flash first + last defects, the author's branch beside ours (task 1655)
+Written 11:05 EST 2026-12-09. Times EST. Folder: /home/smarton/fasth3/private/flash/firstlast-rung-shapes/
+
+VERDICT (rule tt-project/t1655/RULE-author-shapes.txt, commit f08d3c956644, written before any clip of job 480)
+  a  15 s 768x1344, scene lost mid-clip (seeds 44, 42, 43)   THE MODEL'S OWN ON THIS HARDWARE, 3 of 3 seeds
+  b  15 s 1536x672, mid-clip darkening (seed 44)              THE MODEL'S OWN ON THIS HARDWARE, at seed 44
+  c  10 s 768x1344 seed 49, another scene mid-clip            OURS (1 seed): the author's clip holds the scene
+
+SHAPES FOR SERVING (Flash, start + last picture; one scene, the hedgehog ex4 pictures and prompt)
+  15 s 768x1344   do not offer                 the middle of the clip shows another scene on 3 of 3 seeds, in the
+                                               author's branch too
+  15 s 1536x672   offer with the known limit   the picture can darken in the middle and come back at the end: 1 of 3
+                                               seeds, 34-40 grey levels of 255, in the author's branch too; the scene
+                                               holds on 3 of 3
+  10 s 768x1344   offer with the known limit   1 of 9 seeds (49) shows another scene in the middle with the rung on
+                                               and off; a second seed (44) repaints the background with the rung as
+                                               served only (task 1644, section F). At seed 49 the author's branch
+                                               holds, so this one is our port's and has a follow-up.
+
+REFERENCE
+  The author's branch pshah/hyperflow-flash at 4bf18ea1f153, on the build of 87a83b29395d, rendered on blx04
+  (g15blx04, one Blackhole Galaxy, 32 chips as a 4x8 mesh) through its broker: job 480 (10:40-10:45 EST 12-09, this
+  task, 5 clips) and job 476 (09:02-09:06 EST 12-09, task 1642, the two 15 s shapes at seed 44).
+  Flash fl2va_bf16, 6 forwards, 24 fps, start + last picture (image=, last_image=), hedgehog ex4 prompt and pictures.
+  Same start noise as ours on every clip (video noise sha256 equal, listed in author/rows-author.txt).
+  Ours: tree b3c81d4fdda5 (serve commit a29b7b89691c plus test-only changes), lanes yyz2-c21u08 and yyz2-d30u08
+  (Blackhole Galaxies), rung ON as served and OFF (MINIMAX_H3_AGMM_TABLE_FLOOR=0), tasks 1622 and 1644.
+  NOT KNOWN: how the model behaves off TT hardware. No clip here comes from a GPU or a CPU run of the author's code;
+  'the model's own on this hardware' means the author's branch shows it on a Blackhole Galaxy, no more.
+
+CARD READ
+  The Flash card names 5.2 to 15 s (124-362 frames) at 24 fps, '1344x768 by default', and first + last keyframes
+  (fl2va). The author's README: sizes in multiples of 32, 768 on the short edge, the canvas follows the picture's
+  ratio. Neither names portrait 768x1344 or 1536x672. The author's tree tests Flash only at 768x1344 (H x W, the
+  landscape canvas); its policy.py allows any canvas in multiples of 32 up to that area with a ratio of 1:4 to 4:1.
+  So: the length (15 s) and first + last are named; the two canvases are inside the limits, not named, not tested.
+
+ROWS (kept_min: share of the start background still there, lowest of the quarter points; fall: mean luma, frame 0
+minus the lowest frame, grey levels of 255; ours = rung off / rung on)
+
+a  15 s 768x1344 (362 frames)        author kept_min (25% / 50% / 75%)     ours kept_min    rule line: under 0.3
+   seed 44 (job 476, task 1642)       0.128  (0.170 / 0.128 / 0.129)        0.040 / 0.132    the model's own
+   seed 42 (job 480)                  0.051  (0.693 / 0.075 / 0.051)        0.048 / 0.037    the model's own
+   seed 43 (job 480)                  0.077  (0.766 / 0.247 / 0.077)        0.118 / 0.101    the model's own
+   By eye (stills at frames 0, 60, 120, 240, 361): at seeds 42 and 43 the author's clip still has the sign wall at
+   frame 120 and has lost it at 240 (rabbit close-up on another background; shelves of pots); ours has lost it at
+   120 already (seed 42) or partly (seed 43). Both are back on the last picture at 361. So the author's branch holds
+   the scene for longer, and loses it all the same.
+
+b  15 s 1536x672 (362 frames)        author fall (lowest, frame)     ours fall        kept_min author / ours
+   seed 44 (job 476, task 1642)       34.1  (96.2 at 223)             39.1 / 39.9      0.766 / 0.748, 0.745
+   seed 43 (job 480)                   5.0  (124.3 at 233)            10.0 / 7.8       0.777 / 0.780, 0.773
+   seed 42 (job 480)                   4.5  (124.8 at 199)             4.8 / 4.8       0.768 / 0.779, 0.779
+   Rule line (seed 44: 15 or more = the model's own; under 8 = ours): 34.1, the model's own. One seed of three
+   darkens; the scene holds on all three, in both trees. At seed 43 ours is 3 to 5 grey levels darker in the middle
+   than the author's (not a defect by the rule; noted).
+
+c  10 s 768x1344 seed 49 (243 frames)  author           ours rung off    ours rung on     rule line: over 0.5 = ours
+   kept_min                             0.673            0.203            0.095            OURS
+   kept at 25% / 50% / 75%              .677/.681/.673   .214/.203/.222   .171/.185/.095
+   luma fall                            8.9              12.6             14.2
+   largest step between two frames      2.1 at 7         11.6 at 214      12.8 at 214
+   By eye: the author's clip keeps the 'Greenfield Home & Garden' sign wall at frames 60, 120 and 180; ours shows
+   another wall with another, garbled sign at those frames in both arms.
+   One seed. It does not tell a steady fault of our port from a seed that sits on the edge and tips on a small
+   numeric difference: the other eight seeds of task 1644 (42-48, 50) hold with the rung off in ours.
+
+WHERE OURS AND THE AUTHOR'S DIFFER AT SEED 49 (records of both runs, read only; nothing built)
+  EQUAL  start and last picture files (sha256 5d26437ea984... and 431974964a39..., blx04's copy and the lane's)
+         start noise (video cf778d647fa3..., audio cb771ad2...), step grid (1.0, 0.825217, 0.471725, 0.147401,
+         0.049626, 0.015517, 0.0), sigmas, video shift 12.0, audio shift 3.0, 6 forwards, canvas, latent shape
+         (74592 tokens x 96), decode geometry, mode, Flash weights (layout and digest 914cbb9c38f9, same weight
+         form resident_adaln_flash_fl2va_bf16), pipeline class, VAE output type.
+  FIRST DIFFERENCE: token handling. The author's branch runs the transformer at the clip's own token count
+         (dynamic_length true, encoder_dynamic_length true, bucket_denoise false, agmm_mode BALANCED). Ours, as
+         served, pads the clip to a rung of the ladder and runs it there (MINIMAX_H3_DYNAMIC_LENGTH=0,
+         bucket_denoise true, bucket 82688 with the rung off and 77824 with it on, agmm_mode not set).
+  ALSO DIFFERENT, behind it: ours runs the denoise through a trace (LTX_TRACED=1) and with H3_SOL_ATTN=0 and
+         MINIMAX_H3_LOWRES_STEPS=0; the two trees (4bf18ea1f153 against b3c81d4fdda5); the box (blx04 against
+         yyz2-d30u08). The final latents differ (sha256 a00b0c79... against a0c2109d...).
+  Which of these tips seed 49 is NOT shown here: no arm was rendered. Proposed as a follow-up: seed 49 from the
+  same noise in our tree on one box, one switch at a time toward the author's set-up (first dynamic length on).
+
+SECONDS A CALL (as the jobs print them; not speed rows: blx04's load was 35-55 during job 480)
+  author 15 s 768x1344 35.8 (s42), 31.3 (s43); ours 31.7 / 29.8 and 30.9 / 29.1
+  author 15 s 1536x672 35.7 (s43), 36.2 (s42); ours 29.7 / 27.8 and 30.2 / 28.2
+  author 10 s 768x1344 s49 67.3 (first clip of the process); ours 17.2 / 15.9
+
+FILES
+  author/rows-author.txt                         every row of job 480 (kept, luma, validity, seconds)
+  ../kf15-1c-vs-author/firstlast15/rows-fl15.txt the seed-44 rows of job 476 (task 1642)
+  Pairs, author LEFT, ours RIGHT, labelled, playable (author/):
+    768x1344-n362-s42-author-left-ours-{off,on}-right.mp4      a, seed 42
+    768x1344-n362-s43-author-left-ours-{off,on}-right.mp4      a, seed 43
+    1536x672-n362-s43-author-left-ours-{off,on}-right.mp4      b, seed 43
+    1536x672-n362-s42-author-left-ours-{off,on}-right.mp4      b, seed 42
+    768x1344-n243-s49-author-left-ours-{off,on}-right.mp4      c, seed 49
+  Seed 44 pairs (task 1642): ../kf15-1c-vs-author/firstlast15/{768x1344,1536x672}-author-left-ours-{off,on}-right.mp4
+  Stills (rows: author, ours rung off, ours rung on): author/stills-768x1344-n362-s{42,43}.png,
+    author/stills-1536x672-n362-s{42,43}.png, author/stills-768x1344-n243-s49.png,
+    ../kf15-1c-vs-author/firstlast15/stills-{768x1344,1536x672}.png
+  The author's clips alone: author/flasha-t1655-ex4s-z<size>-n<frames>-f6-e-s<seed>-raw.mp4
+  Our rung table of tasks 1622 and 1644: TABLE.txt in this folder.

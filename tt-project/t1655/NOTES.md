@@ -37,17 +37,29 @@ Times are EST (America/Toronto), 2026-12-09.
   rc file `tt-project/state/runs/6307/chain1655.rc`; the first submit was held by the harness's broker-update hold
   (180 s with no FastH3 job on blx04), chain_job tries again every 120 s.
 
+## Done in run 6323 (all times EST, 12-09)
+- Chain ended rc 0: blx04 broker job 480 (10:40-10:45), 5 of 5 clips valid, same noise sha256 as ours; `post1655.sh`
+  rc 0 at 10:48. Stills read before the numbers on all five sheets; they agree with the rows.
+- `FIRST:` note in the progress at 10:50.
+- Verdict by RULE-author-shapes.txt (commit f08d3c956644):
+  a 15 s 768x1344: the model's own on this hardware, 3 of 3 seeds (author kept_min 0.128 s44 from task 1642's
+    job 476, 0.051 s42, 0.077 s43; ours 0.04-0.13). By eye the author's clip holds to frame 120 and has lost the
+    sign wall at 240; ours has lost it at 120.
+  b 15 s 1536x672: the model's own on this hardware at seed 44 (author fall 34.1, ours 39.1 / 39.9). Seeds 43, 42:
+    author 5.0, 4.5; ours 10.0 / 7.8 and 4.8 / 4.8. Scene holds on 3 of 3 in both trees.
+  c 10 s 768x1344 seed 49: OURS (author kept_min 0.673; ours 0.203 off, 0.095 on). One seed.
+- Spec step 5 for c, records only: pictures (sha256 equal on blx04 and on yyz2-d30u08), noise, step grid, sigmas,
+  shifts 12.0 / 3.0, forwards, canvas, latent shape, weights digest and form are equal. First difference: token
+  handling. Author: dynamic_length true, encoder_dynamic_length true, bucket_denoise false, agmm_mode BALANCED.
+  Ours as served: MINIMAX_H3_DYNAMIC_LENGTH=0, bucket_denoise true (bucket 82688 off / 77824 on), agmm_mode not set.
+  Behind it: LTX_TRACED=1, H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0, the tree, the box. No arm rendered: which one
+  tips seed 49 is not known. Follow-up proposed in result.json (one job, one switch at a time, first dynamic length).
+- Table: /home/smarton/fasth3/private/flash/firstlast-rung-shapes/AUTHOR-SHAPES.txt (copy in this folder, with
+  rows-author.txt). Pairs and stills: author/ beside the table.
+- Notes to sulphur: first c1126ed2517bf35e; second 4b0463ce647f1b00 (reply to f8c53aaaeceec015, text in
+  note2-sulphur.txt): 15 s 768x1344 do not offer; 15 s 1536x672 and 10 s 768x1344 offer with the known limit.
+- blx04 change ledger entry #8720 for /home/smarton/fasth3/data/t1655 (2.9 G, ends 12-23).
+- Nothing of this task runs or waits on the blx04 broker.
+
 ## Next step
-1. When the chain has ended (`ttp detach --check tt-project/state/runs/6307/chain1655.rc`; or read
-   `/home/smarton/fasth3/data/t1655/chain/chain1655.log` and `chain1655.post.rc`): the clips are in
-   `/home/smarton/fasth3/data/t1655/out/flasha-t1655/`, the rows in
-   `/home/smarton/fasth3/private/flash/firstlast-rung-shapes/author/rows-author.txt` with stills and pairs beside it.
-   If the post step did not run or failed: `FL_A=flasha-t1655 bash tt-project/t1655/post1655.sh <plan>`.
-2. Look at each stills sheet BEFORE the numbers, then apply `RULE-author-shapes.txt` per defect and seed.
-3. `ttp note "FIRST: ..."` when the first author clip is read.
-4. Write `/home/smarton/fasth3/private/flash/firstlast-rung-shapes/AUTHOR-SHAPES.txt` (card read, the seed-44 rows of
-   `tt-project/t1642/rows-fl15.txt`, the new rows, verdict per defect, shapes list), copy rows-author.txt into this
-   folder and commit it.
-5. Second note to sulphur (offer / offer with the known limit / do not offer per shape), `ttp obligation receipt o569`,
-   result.json with the chat message, both note ids, `no_push`.
-6. If a defect reads as ours: step 5 of the spec (first setup difference, a follow-up; no fix built here).
+None in this task. The cause search for seed 49 is the follow-up in result.json.
