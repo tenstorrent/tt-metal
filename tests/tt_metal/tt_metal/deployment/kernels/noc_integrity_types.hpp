@@ -15,6 +15,8 @@ enum : uint32_t {
     NOC_PATTERN_ADDRESS,
     NOC_PATTERN_PRBS,
     NOC_PATTERN_COUNT,
+    // A record's pattern for multicast atomic increments (NOC_MCAST_SYNC_ATOMIC)
+    NOC_PATTERN_ATOMIC = NOC_PATTERN_COUNT,
 };
 
 // NOC_PROGRESS_L1_ECC_HALT: where tt-metal's L1 ECC halt record is on a Blackhole Tensix core (MEM_L1_ECC_HALT_BASE),
@@ -119,6 +121,25 @@ enum : uint32_t {
     NOC_MCAST_POISON = 0x5A5A5A5A,
 };
 
+// Multicast sync (compile arg mcast_sync): what production sends around its multicast data.
+// NOC_MCAST_SYNC_FLAG: every chain ends with a 4-byte flag multicast from the write-register command buffer, as
+// noc_semaphore_set_multicast (and its loopback variant) sends it at the end of each matmul, conv and layernorm round;
+// a linked chain links its last data packet too and the flag closes it. NOC_MCAST_SYNC_ATOMIC: per group, iteration and
+// unlinked full-packet type, NOC_MCAST_ATOMIC_INCS multicast atomic increments from the atomic command buffer, as
+// noc_semaphore_inc_multicast sends them (never to the sender). In every slot the flag word is at slice_size and the
+// counter at slice_size + NOC_MCAST_COUNTER_OFFSET, so a slot is slice_size + NOC_MCAST_SYNC_BYTES; a wrong flag or
+// count is a mismatch at that offset. The sender's flag value and a zero word for counter resets are in its progress
+// block, at words NOC_PROGRESS_FLAG_SRC and NOC_PROGRESS_ZERO_SRC (16-byte aligned, past the progress words).
+enum : uint32_t {
+    NOC_MCAST_SYNC_FLAG = 1u << 0,
+    NOC_MCAST_SYNC_ATOMIC = 1u << 1,
+    NOC_MCAST_COUNTER_OFFSET = 16,
+    NOC_MCAST_SYNC_BYTES = 64,
+    NOC_MCAST_ATOMIC_INCS = 4,
+    NOC_PROGRESS_FLAG_SRC = 8,
+    NOC_PROGRESS_ZERO_SRC = 12,
+};
+
 [[maybe_unused]]
 static const char* noc_pattern_name(uint32_t pattern) {
     switch (pattern) {
@@ -128,6 +149,7 @@ static const char* noc_pattern_name(uint32_t pattern) {
         case NOC_PATTERN_CHECKERBOARD_INV: return "CheckerboardInv";
         case NOC_PATTERN_ADDRESS: return "Address";
         case NOC_PATTERN_PRBS: return "PRBS";
+        case NOC_PATTERN_ATOMIC: return "AtomicIncrements";
         default: return "Unknown";
     }
 }

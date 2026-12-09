@@ -52,6 +52,12 @@ on NOC1, so it spans the non-worker and harvested columns between them, which ne
 acks, so a lost ack is a write timeout on the multicast. The sender's own slot and a core next to each row and column
 rectangle are poisoned first and must keep the poison (unless loopback writes the sender's): delivery outside the
 rectangle fails too. The cores are read back with unicast reads on VC 1, one record each, like any destination.
+Around the data, as production does: each chain ends with a 4-byte flag multicast from the write-register command
+buffer (noc_semaphore_set_multicast; a linked chain links its last data packet and the flag closes it), and each group
+sends 4 multicast atomic increments per unlinked full-packet type (noc_semaphore_inc_multicast), every counter read
+back. A wrong flag or count is a mismatch at "the 4-byte flag" or "the atomic counter" (NOC_TEST_MCAST_FLAGS=0 and
+NOC_TEST_MCAST_ATOMICS=0 turn them off). Each launch runs its NOC0 and NOC1 kernels at once, as the 2D matmul does
+(NOC_TEST_NOCS_TOGETHER=0: one after the other).
 No two multicasts of a launch pass through the same router of its NOC. On Blackhole a multicast with path reservation
 (the dataflow API's, and this test's) can lose a flit and hang the NOC when another multicast holds the virtual
 channel its reservation needs (tt-isa-documentation BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERVE). So the hop
@@ -163,6 +169,10 @@ MCAST_ETH_TXNS = sum(1 << t for t in range(NUM_TXNS, 2 * NUM_TXNS) if not t & TX
 NUM_ANY_TXNS, ANY_TXNS = 2 * NUM_TXNS, ALL_TXNS | MCAST_TXNS  # a record's failing-types word: unicast or multicast
 # Multicast entry flags in x, and the poison of the slots that must not receive (noc_integrity_types.hpp NOC_MCAST_*)
 MCAST_INSIDE, MCAST_SELF, MCAST_LEAK, MCAST_FIRST, MCAST_POISON = 0x40000, 0x80000, 0x100000, 0x200000, 0x5A5A5A5A
+# Multicast sync (noc_integrity_types.hpp NOC_MCAST_SYNC_*): each chain ends with a 4-byte flag multicast, and each
+# group sends MCAST_ATOMIC_INCS multicast atomic increments; a slot holds its flag at slice_size and its counter
+# MCAST_COUNTER_OFFSET after it, and is MCAST_SYNC_BYTES longer than the slice
+MCAST_SYNC_FLAG, MCAST_SYNC_ATOMIC, MCAST_COUNTER_OFFSET, MCAST_SYNC_BYTES, MCAST_ATOMIC_INCS = 1, 2, 16, 64, 4
 # Per case: sources, transaction types ("vc": NOC_TEST_VC only, unlinked, full packet; "all": all 16), default burst
 CASES = {
     "eth": {"sources": "eth", "txns": "vc", "burst": 8},
@@ -173,7 +183,8 @@ CASES = {
     "eth_mcast": {"sources": "eth_mcast", "txns": "mcast_eth", "burst": 1},
 }
 STATUS_STALE = 0xBAD0BAD0  # written over every result before a pass: a kernel that never starts cannot pass on old data
-PATTERNS = ["WalkingOnes", "WalkingZeroes", "Checkerboard", "CheckerboardInv", "Address", "PRBS"]
+# The data patterns, then a record's "pattern" for multicast atomic increments (NOC_PATTERN_ATOMIC)
+PATTERNS = ["WalkingOnes", "WalkingZeroes", "Checkerboard", "CheckerboardInv", "Address", "PRBS", "AtomicIncrements"]
 DEST_DRAM_BANK = 0xFFFF
 DEST_PCIE = 0xFFFE  # x of host memory through the PCIe tile
 DEST_READ_ONLY = 0x10000  # x flag: only read, compared with golden words after the destinations (ARC)
@@ -405,6 +416,14 @@ class NocIntegrityTest(OpTestBase):
         self.case = case
         self.every_tensix = env_int("NOC_TEST_EVERY_TENSIX", 0) == 1
         self.mcast = CASES[case]["sources"] in ("mcast", "eth_mcast")  # every core of its kind already sends there
+        # What the multicast cases send around their data, as production does: NOC_TEST_MCAST_FLAGS=0 / _ATOMICS=0 drop
+        # the 4-byte flag that ends each chain / the multicast atomic increments
+        self.mcast_sync = (
+            (MCAST_SYNC_FLAG if env_int("NOC_TEST_MCAST_FLAGS", 1) else 0)
+            | (MCAST_SYNC_ATOMIC if env_int("NOC_TEST_MCAST_ATOMICS", 1) else 0)
+            if self.mcast
+            else 0
+        )
         self.sources_kind = "every_tensix" if self.every_tensix and not self.mcast else CASES[case]["sources"]
         self.p = {
             "iterations": env_int("NOC_TEST_ITERATIONS", 1),
@@ -597,7 +616,7 @@ class NocIntegrityTest(OpTestBase):
         ]
         self.num_batches = len(self.windows[0])
         slice_size = self.p["slice_size"]
-        self.slot_bytes = slice_size
+        self.slot_bytes = slice_size + (MCAST_SYNC_BYTES if self.mcast_sync else 0)  # a slot's flag and counter
         # The multicast cases run each launch's NOC0 and NOC1 kernels at once, as the 2D matmul multicasts on both: the
         # no-shared-router rule is per NOC. Each NOC then has its own progress block, buffers and slots.
         self.nocs_together = (
@@ -886,6 +905,7 @@ class NocIntegrityTest(OpTestBase):
             self.inject_txn if inject else INJECT_ANY,
             *self.inject_xy,
             1 if self.mcast else 0,
+            self.mcast_sync,
         ]
 
     def _eth_risc_noc(self, active, noc):
@@ -1311,12 +1331,17 @@ class NocIntegrityTest(OpTestBase):
         status, mismatches, first, expected, actual, pattern, iteration, transfers, txn, txn_mask = record
         packet = self.p["packet_size"]
         at = f"{PATTERNS[pattern % len(PATTERNS)]}, {txn_str(txn % NUM_ANY_TXNS, packet)}, iteration {iteration}"
+        where = f"+{first:#x}"
+        if self.mcast_sync and first == self.p["slice_size"]:
+            where = f"the 4-byte flag (+{first:#x})"
+        elif self.mcast_sync and first == self.p["slice_size"] + MCAST_COUNTER_OFFSET:
+            where = f"the atomic counter (+{first:#x}, {MCAST_ATOMIC_INCS} increments sent)"
         failing = (
             f"; failing transaction types: {txns_str(txn_mask, self.txn_mask, packet)}" if txn_mask & ANY_TXNS else ""
         )
         if status == STATUS_DONE:
             return (
-                f"{mismatches} words in {transfers} transfers, first at +{first:#x}, expected {expected:#010x}, got "
+                f"{mismatches} words in {transfers} transfers, first at {where}, expected {expected:#010x}, got "
                 f"{actual:#010x} ({at}){failing}"
             )
         if status in STATUS_TIMEOUTS:
