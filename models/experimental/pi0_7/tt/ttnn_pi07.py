@@ -95,6 +95,29 @@ class TtPi07:
         self.sp_l1 = os.environ.get("PI07_SP_L1", "1") == "1"
         self.w_dtype = w_dtype
         self.expert_l1_mlp = expert_l1_mlp
+        # Expert residual stream width-sharded over an 8x5 grid (PI07_EX_SHARD, default on): 1216 = 38 tiles has no
+        # rectangular grid, so the stream is zero-padded to 1280 = 40 tiles (one tile per core). Padded weight
+        # rows/columns are zero, so the pad columns stay 0; RMSNorm then averages over 1280 columns, which the
+        # norms undo exactly with eps * 1216/1280 and weights * sqrt(1216/1280). o/down write their output sharded,
+        # the norms and residual adds run on 40 cores instead of 2 (half-layer microbench 67.6 -> 47.9 us attn,
+        # 94.4 -> 84.6 us mlp).
+        E = cfg.expert_width
+        self.ex_shard = os.environ.get("PI07_EX_SHARD", "1") == "1"
+        self.ex_w = 1280 if self.ex_shard else E
+        assert not self.ex_shard or E <= 1280, E
+        self.ex_f = math.sqrt(E / self.ex_w)  # RMSNorm weight correction for the zero pad columns
+        self.ex_eps = cfg.eps * E / self.ex_w
+        if self.ex_shard:
+            self.ex_ws = ttnn.create_sharded_memory_config(
+                (SUFFIX_ROWS, 32),
+                core_grid=ttnn.CoreGrid(x=8, y=5),
+                strategy=ttnn.ShardStrategy.WIDTH,
+                orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                use_height_and_width_as_shard_shape=True,
+            )
+            self.ex_lnpc = ttnn.LayerNormShardedMultiCoreProgramConfig(
+                compute_with_storage_grid_size=(8, 5), subblock_w=1, block_h=SUFFIX_ROWS // 32, block_w=1, inplace=False
+            )
         self._pc_cache = {}
         # Gemma3's residual carries outliers up to ~3e5; PI07_RESID=fp32 keeps the prefix residual stream in fp32
         self.resid_dtype = ttnn.float32 if os.environ.get("PI07_RESID") == "fp32" else ttnn.bfloat16
@@ -129,10 +152,10 @@ class TtPi07:
         self.has_act_in = 0 in self.ex_layers
         self.has_act_out = cfg.depth - 1 in self.ex_layers
         if self.has_act_in:
-            self.act_in_w = self._lin(w["action_in_proj.weight"], ttnn.bfloat16)
-            self.act_in_b = self._vec(w["action_in_proj.bias"])
+            self.act_in_w = self._lin(self._pad(w["action_in_proj.weight"], 0), ttnn.bfloat16)
+            self.act_in_b = self._vec(self._pad(w["action_in_proj.bias"]))
         if self.has_act_out:
-            self.act_out_w = self._lin(w["action_out_proj.weight"], ttnn.bfloat16)
+            self.act_out_w = self._lin(self._pad(w["action_out_proj.weight"]), ttnn.bfloat16)
             self.act_out_b = self._vec(w["action_out_proj.bias"])
         if self.ex:
             self._init_modulations(w)
@@ -153,6 +176,15 @@ class TtPi07:
     def _vec(self, v):
         return ttnn.from_torch(v.view(1, 1, -1), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
 
+    def _pad(self, t, dim=-1):
+        """zero-pad an expert-width dim to self.ex_w"""
+        n = self.ex_w - t.shape[dim]
+        if n == 0:
+            return t
+        shape = list(t.shape)
+        shape[dim] = n
+        return torch.cat([t, torch.zeros(shape, dtype=t.dtype)], dim)
+
     def _layer(self, w, p, ada):
         a = p + "self_attn."
         tp = 1 if (ada or self.sp) else self.tp  # backbone tensor parallel unless sequence parallel; expert replicated
@@ -163,10 +195,12 @@ class TtPi07:
         k, v = (w[a + n + "_proj.weight"].chunk(min(tp, self.cfg.num_kv_heads), 0) for n in ("k", "v"))
         rep = max(1, tp // self.cfg.num_kv_heads)
         qkv = torch.cat([torch.cat([q[c], k[c // rep], v[c // rep]], 0) for c in range(tp)], 0)
+        # expert: [out, in] weights reading the residual stream get zero input columns, writers zero output rows
+        pin, pout = (self._pad, lambda t: self._pad(t, 0)) if ada else (lambda t: t, lambda t: t)
         L = {
             "tp": tp,
-            "qkv": self._lin(qkv, shard_dim=col),
-            "o": self._lin(w[a + "o_proj.weight"], shard_dim=row),
+            "qkv": self._lin(pin(qkv), shard_dim=col),
+            "o": self._lin(pout(w[a + "o_proj.weight"]), shard_dim=row),
             "q_norm": self._vec(1 + w[a + "q_norm.weight"]),
             "k_norm": self._vec(1 + w[a + "k_norm.weight"]),
             "gate": None if ada else self._lin(w[p + "mlp.gate_proj.weight"], shard_dim=col),
@@ -174,13 +208,13 @@ class TtPi07:
             # expert: one [up | gate] matmul feeding ttnn.geglu (= up * gelu(gate))
             "upgate": (
                 self._lin(
-                    torch.cat([w[p + "mlp.up_proj.weight"], w[p + "mlp.gate_proj.weight"]], 0),
+                    pin(torch.cat([w[p + "mlp.up_proj.weight"], w[p + "mlp.gate_proj.weight"]], 0)),
                     mem=ttnn.L1_MEMORY_CONFIG if self.expert_l1_mlp else None,
                 )
                 if ada
                 else None
             ),
-            "down": self._lin(w[p + "mlp.down_proj.weight"], shard_dim=row),
+            "down": self._lin(pout(w[p + "mlp.down_proj.weight"]), shard_dim=row),
         }
         if not ada:  # the expert's post norms carry its adaRMS gate, so they live in self.mods
             L["post_attn"] = self._vec(1 + w[p + "post_attention_layernorm.weight"])
@@ -247,13 +281,14 @@ class TtPi07:
                     sc, sh, g = torch.nn.functional.linear(
                         cond, w[p + n + ".dense.weight"], w[p + n + ".dense.bias"]
                     ).chunk(3, -1)
-                    m[n] = (self._vec(1 + sc), self._vec(sh), self._vec((1 + w[p + post + ".weight"]) * g))
+                    f, pad = self.ex_f, self._pad
+                    m[n] = (self._vec(pad((1 + sc) * f)), self._vec(pad(sh)), self._vec(pad((1 + w[p + post + ".weight"]) * g * f)))
                 per_layer.append(m)
             self.mods.append(per_layer)
             sc, sh = torch.nn.functional.linear(cond, w["expert.norm.dense.weight"], w["expert.norm.dense.bias"]).chunk(
                 2, -1
             )
-            self.final_mods.append((self._vec(1 + sc), self._vec(sh)))
+            self.final_mods.append((self._vec(self._pad((1 + sc) * self.ex_f)), self._vec(self._pad(sh))))
 
     # ------------------------------------------------------------ host input prep
     def host_inputs(self, images, tokens, token_mask, state, noise):
@@ -384,16 +419,16 @@ class TtPi07:
             return ttnn.L1_MEMORY_CONFIG  # sequence-parallel prefix: 160-row activations fit in L1 too
         return ttnn.DRAM_MEMORY_CONFIG
 
-    def _pc64(self, k, n, max_cores=40):
+    def _pc64(self, k, n, max_cores=40, grid=None):
         """1D multicast config for [64, k] x [k, n]: wide in0 blocks, ~40 cores along N (sweep in post_mortem.md)."""
-        key = (k, n, max_cores)
+        key = (k, n, max_cores, grid)
         if key not in self._pc_cache:
             kt, nt = k // 32, n // 32
             pcn = next(d for d in range(1, nt + 1) if nt % d == 0 and nt // d <= max_cores)
             ibw = max(d for d in range(1, 17) if kt % d == 0)
             g = self.device.compute_with_storage_grid_size()
             self._pc_cache[key] = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-                compute_with_storage_grid_size=(g.x, g.y),
+                compute_with_storage_grid_size=grid or (g.x, g.y),
                 in0_block_w=ibw,
                 out_subblock_h=1,
                 out_subblock_w=max(d for d in (1, 2, 4) if pcn % d == 0),
@@ -442,7 +477,10 @@ class TtPi07:
         """act: a ttnn.UnaryOpType fused into the matmul (only on the sequence-parallel prefix shapes)."""
         pc = None
         kn = (w.shape[-2], w.shape[-1])
-        if x.shape[-2] == SUFFIX_ROWS and b is None:  # weights read from L1 like more cores (48 vs 40)
+        mc = self._mc(x)
+        if x.shape[-2] == SUFFIX_ROWS and b is None and self.ex_shard and w.shape[-1] == self.ex_w:
+            pc, mc = self._pc64(w.shape[-2], w.shape[-1], 40, grid=(8, 5)), self.ex_ws  # o / down: sharded stream
+        elif x.shape[-2] == SUFFIX_ROWS and b is None:  # weights read from L1 like more cores (48 vs 40)
             l1 = w.memory_config().buffer_type == ttnn.BufferType.L1
             pc = self._pc64(w.shape[-2], w.shape[-1], 48 if l1 else 40)
         elif self.sp and x.shape[-2] == self.sp_rows and b is None and kn in _SP_MM:
@@ -454,7 +492,7 @@ class TtPi07:
             program_config=pc,
             compute_kernel_config=ck or self.mm_cfg,
             dtype=ttnn.bfloat16,
-            memory_config=self._mc(x),
+            memory_config=mc,
         )
         if act is not None:  # not fused: only GELU_TANH is used
             y = ttnn.gelu(y, variant=ttnn.GeluVariant.Tanh, memory_config=self._mc(x))
@@ -471,6 +509,21 @@ class TtPi07:
             compute_kernel_config=self.norm_ex_cfg if x.shape[-2] == SUFFIX_ROWS else self.norm_cfg,
             memory_config=self._mc(x),
         )
+
+    def _ex_norm(self, x, weight, bias=None, sharded_out=False):
+        """Expert RMSNorm on the width-sharded stream; interleaved L1 output (for the next matmul) unless sharded_out."""
+        if not self.ex_shard:
+            return self._norm(x, weight, bias)
+        y = ttnn.rms_norm(
+            x,
+            weight=weight,
+            bias=bias,
+            epsilon=self.ex_eps,
+            compute_kernel_config=self.norm_ex_cfg,
+            program_config=self.ex_lnpc,
+            memory_config=self.ex_ws,
+        )
+        return y if sharded_out else ttnn.to_memory_config(y, ttnn.L1_MEMORY_CONFIG)
 
     def _norm_sharded(self, x, weight):
         """Sequence-parallel prefix: interleaved RMSNorm on 160 rows uses one core per tile row (5 cores, 32 us);
@@ -642,21 +695,24 @@ class TtPi07:
         layer 0 (else from the previous stage's hidden state) and ends with the action head when it owns the last."""
         cfg = self.cfg
         x = self._linear(x_t, self.act_in_w, self.act_in_b) if self.has_act_in else x_t
+        L1 = ttnn.L1_MEMORY_CONFIG
+        xm = self.ex_ws if self.ex_shard else L1  # residual stream memory
+        if self.ex_shard:
+            x = ttnn.to_memory_config(x, xm)
         for j, (i, L) in enumerate(zip(self.ex_layers, self.ex)):
             m = self.mods[step][j]
             rope = inp["suffix_rope"][cfg.is_global(i)]
             sc, sh, g = m["input_layernorm"]
             mask = inp["suffix_mask"][cfg.is_global(i)]
-            a, _ = self._attention(self._norm(x, sc, sh), L, rope, mask, kv_prefix=kvs[j])
-            L1 = ttnn.L1_MEMORY_CONFIG
-            x = ttnn.add(x, self._norm(a, g), memory_config=L1)  # g = post-attn norm weight * gate
+            a, _ = self._attention(self._ex_norm(x, sc, sh), L, rope, mask, kv_prefix=kvs[j])
+            x = ttnn.add(x, self._ex_norm(a, g, sharded_out=True), memory_config=xm)  # g = post-attn weight * gate
             sc, sh, g = m["pre_feedforward_layernorm"]
-            f = self._mlp(self._norm(x, sc, sh), L)
-            x = ttnn.add(x, self._norm(f, g), memory_config=L1)
-        if not self.has_act_out:
-            return x
+            f = self._mlp(self._ex_norm(x, sc, sh), L)
+            x = ttnn.add(x, self._ex_norm(f, g, sharded_out=True), memory_config=xm)
+        if not self.has_act_out:  # hidden state for the next pipeline stage: [1, 1, 64, ex_w] interleaved L1
+            return ttnn.to_memory_config(x, L1) if self.ex_shard else x
         sc, sh = self.final_mods[step]
-        return self._linear(self._norm(x, sc, sh), self.act_out_w, self.act_out_b)
+        return self._linear(self._ex_norm(x, sc, sh), self.act_out_w, self.act_out_b)
 
     def forward(self, inp):
         """-> actions [1,1,64,32] on device (first 50 rows valid)"""

@@ -128,7 +128,7 @@ class Pi07Pipeline16:
                 [tuple(ttnn.allocate_tensor_on_device(spec(kv_shape(1), kv_bt), m) for _ in (0, 1)) for _ in range(n)]
             )
         hid = ttnn.TensorSpec(
-            (1, 1, 64, cfg.expert_width),
+            (1, 1, 64, self.stages[0].ex_w),  # expert hidden state (zero-padded width, see TtPi07)
             ttnn.bfloat16,
             ttnn.TILE_LAYOUT,
             ttnn.TensorMemoryLayout.INTERLEAVED,
