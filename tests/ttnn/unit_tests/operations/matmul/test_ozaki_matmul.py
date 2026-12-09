@@ -338,9 +338,7 @@ def test_ozaki_slice_weight_transpose_and_splitk(device, shape, transpose_b):
     num_slices_b = 6
 
     weight_tt = _to_tt_fp32(weight, device)
-    sliced_tt = ttnn.experimental.ozaki_slice_weight(
-        weight_tt, num_slices_b=num_slices_b, transpose_b=transpose_b
-    )
+    sliced_tt = ttnn.experimental.ozaki_slice_weight(weight_tt, num_slices_b=num_slices_b, transpose_b=transpose_b)
     sliced = ttnn.to_torch(sliced_tt)
 
     weight_logical = weight.transpose(-2, -1) if transpose_b else weight
@@ -349,9 +347,9 @@ def test_ozaki_slice_weight_transpose_and_splitk(device, shape, transpose_b):
     expected_shape = list(weight_logical.shape[:-2]) + [num_slices_b * k_padded, N]
     assert list(sliced.shape) == expected_shape
 
-    reconstructed = sliced.float().reshape(*weight_logical.shape[:-2], num_slices_b, k_padded, N).sum(dim=-3)[
-        ..., :K, :
-    ]
+    reconstructed = (
+        sliced.float().reshape(*weight_logical.shape[:-2], num_slices_b, k_padded, N).sum(dim=-3)[..., :K, :]
+    )
     rel_l2_err = _rel_l2(reconstructed, weight_logical)
     assert rel_l2_err < 1e-6, f"slice_weight {shape} transpose_b={transpose_b}: rel_l2={rel_l2_err:.3e}"
 
@@ -544,9 +542,7 @@ def test_ozaki_matmul_l1_resident_multirow(device, batch_shape, M, K, N, epilogu
     output = ttnn.to_torch(output_tt)
     assert list(output.shape) == list(reference.shape)
     rel_l2_err = _rel_l2(output, reference)
-    assert (
-        rel_l2_err < 3e-7
-    ), f"l1_multirow ({batch_shape},{M},{K},{N},{epilogue_kind}): rel_l2={rel_l2_err:.3e}"
+    assert rel_l2_err < 3e-7, f"l1_multirow ({batch_shape},{M},{K},{N},{epilogue_kind}): rel_l2={rel_l2_err:.3e}"
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
@@ -610,9 +606,7 @@ def test_ozaki_matmul_inline_slice_b(device, batch_shape, M, K, N, transpose_a, 
         ((), 544, 256, 512, True, False, None),  # proj_xf col_groups=2 KSPLIT + m_block=2 + bias cache
     ],
 )
-def test_ozaki_matmul_l1_resident_tier_b_shapes(
-    device, batch_shape, M, K, N, has_bias, has_residual, activation
-):
+def test_ozaki_matmul_l1_resident_tier_b_shapes(device, batch_shape, M, K, N, has_bias, has_residual, activation):
     torch.manual_seed(808)
     input_tensor = torch.randn(*batch_shape, M, K, dtype=torch.float32) * 0.1
     weight_tensor = torch.randn(*batch_shape, K, N, dtype=torch.float32) * 0.1
@@ -662,5 +656,3 @@ def test_ozaki_matmul_l1_output_dynamic_budget(device):
     assert list(output.shape) == list(reference.shape)
     rel_l2_err = _rel_l2(output, reference)
     assert rel_l2_err < 3e-7, f"l1_output_budget rel_l2={rel_l2_err:.3e}"
-
-

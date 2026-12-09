@@ -1264,4 +1264,3 @@ def test_sum_tall_h_wave_balanced(device, shape, keepdim):
     assert result.shape == expected.shape
     rel_l2 = torch.norm((result - expected).double()) / torch.norm(expected.double())
     assert rel_l2 < 1e-5, f"tall-H sum {shape} keepdim={keepdim}: rel_l2={rel_l2:.3e}"
-

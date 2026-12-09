@@ -23,6 +23,4 @@ set(TTNN_OP_EXPERIMENTAL_OZAKI_MATMUL_SRCS
     device/ozaki_matmul_streaming_program_factory.cpp
 )
 
-set(TTNN_OP_EXPERIMENTAL_OZAKI_MATMUL_NANOBIND_SRCS
-    ozaki_matmul_nanobind.cpp
-)
+set(TTNN_OP_EXPERIMENTAL_OZAKI_MATMUL_NANOBIND_SRCS ozaki_matmul_nanobind.cpp)
