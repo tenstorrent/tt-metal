@@ -7,10 +7,12 @@
 #include <sys/types.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -18,6 +20,7 @@
 #include <ttnn/operations/reduction/generic/generic_reductions.hpp>
 #include <ttnn/tensor/shape/shape.hpp>
 #include <ttnn/tensor/tensor.hpp>
+#include <utility>
 #include <vector>
 
 #include "autograd/auto_context.hpp"
@@ -227,8 +230,9 @@ std::pair<xt::xarray<float>, xt::xarray<float>> sdpa_grouped_naive_with_intermed
     xt::xarray<float> Out = xt::xarray<float>::from_shape({B, std::size_t(1), S, qD});
     std::fill(Out.begin(), Out.end(), 0.0F);
 
-    // Intermediates: (B, q_heads, S, 1) - logsumexp per head per sequence position
-    xt::xarray<float> Intermediates = xt::xarray<float>::from_shape({B, q_heads, S, std::size_t(1)});
+    // Intermediates: (B, q_heads, S, 32) - logsumexp replicated across all 32 columns
+    constexpr std::size_t kIntermediateWidth = 32U;
+    xt::xarray<float> Intermediates = xt::xarray<float>::from_shape({B, q_heads, S, kIntermediateWidth});
     std::fill(Intermediates.begin(), Intermediates.end(), 0.0F);
 
     auto group_of_head = [&](std::size_t h) -> std::size_t {
@@ -264,8 +268,11 @@ std::pair<xt::xarray<float>, xt::xarray<float>> sdpa_grouped_naive_with_intermed
                 for (std::size_t j = 0; j < S; ++j) denom += std::exp(scores_row[j] - rmax);
                 denom = std::max(denom, 1e-20F);
 
-                // Store intermediate: logsumexp = max + log(sum_exp)
-                Intermediates(b, h, i, 0) = rmax + std::log(denom);
+                // Store intermediate: logsumexp = max + log(sum_exp) replicated across all 32 columns
+                const float lse_val = rmax + std::log(denom);
+                for (std::size_t col = 0; col < 32U; ++col) {
+                    Intermediates(b, h, i, col) = lse_val;
+                }
 
                 // out_i[h] = sum_j softmax_ij * V[j]
                 for (std::size_t t = 0; t < Dh; ++t) {
@@ -300,7 +307,7 @@ std::pair<xt::xarray<float>, xt::xarray<float>> sdpa_split_heads_naive_with_inte
     xt::xarray<float> Out = xt::xarray<float>::from_shape({B, q_heads, S, Dh_v});
     std::fill(Out.begin(), Out.end(), 0.0F);
 
-    // Intermediates: (B, q_heads, S, 32) - logsumexp at col 0, rest zero-padded
+    // Intermediates: (B, q_heads, S, 32) - logsumexp replicated across all 32 columns
     constexpr std::size_t kIntermediateWidth = 32U;
     xt::xarray<float> Intermediates = xt::xarray<float>::from_shape({B, q_heads, S, kIntermediateWidth});
     std::fill(Intermediates.begin(), Intermediates.end(), 0.0F);
@@ -341,8 +348,11 @@ std::pair<xt::xarray<float>, xt::xarray<float>> sdpa_split_heads_naive_with_inte
                 }
                 denom = std::max(denom, 1e-20F);
 
-                // Store intermediate: logsumexp = max + log(sum_exp)
-                Intermediates(b, h, i, 0) = rmax + std::log(denom);
+                // Store intermediate: logsumexp = max + log(sum_exp) replicated across all 32 columns
+                const float lse_val = rmax + std::log(denom);
+                for (std::size_t col = 0; col < 32U; ++col) {
+                    Intermediates(b, h, i, col) = lse_val;
+                }
 
                 // out_i[h] = sum_j softmax_ij * V[j] - store in SPLIT format (B, H, S, Dh_v). Each weight is
                 // computed once per row rather than once per output feature; every feature still sums over j
@@ -483,11 +493,9 @@ std::vector<ttnn::Tensor> composite_sdpa_fw(
     auto sum_exp = ttnn::sum(exp_qk_scaled, /* dim */ 3, /* keepdim */ true);
 
     // Build intermediates tensor with shape (B, H, S, 32)
-    // Format: logsumexp = max + log(sum_exp) at col 0, rest zero-padded
-    auto* device = query.device();
+    // Format: logsumexp = max + log(sum_exp) replicated across all 32 columns
     auto lse = ttnn::add(max_value, ttnn::log(sum_exp));  // (B, H, S, 1)
-    auto padded_zeros = core::zeros(ttnn::Shape{batch_num, heads, seq_len, 31U}, device, lse.dtype());
-    auto intermediates = ttnn::concat(std::vector<ttnn::Tensor>{lse, padded_zeros}, 3);
+    auto intermediates = ttnn::repeat(lse, ttnn::Shape{1U, 1U, 1U, 32U});
 
     auto attention_weights = ttml::metal::softmax(qk_scaled, /* axis */ 3);
 
@@ -2378,20 +2386,18 @@ std::pair<xt::xarray<float>, std::vector<double>> sdpa_single_head_fp64(
 
 TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference) {
     // O and the LSE against an fp64 reference on unmasked rows, at step counts the tests above never reach
-    // (they stay at <= 8). The kernel carries a bias per K/V step: measured on p150b (D=128, V in [0, 1]),
-    // O comes out high by about 0.037% per step and the LSE by about 0.00057 per step, linear in the step
-    // count and independent of S: at 64 steps O is 2.4% high and the LSE 0.037 high, at 8 steps 0.3% and
-    // 0.0024, at one step 0.003% and 0.0004. With Q = 0 (every score zero, the max never moves, alpha = exp(0))
-    // the LSE still grows by 0.00065 per step, consistent with a bias in alpha = exp(0). These are
-    // end-to-end device measurements; they do not isolate the contribution of TF32 truncation of the
-    // running sum in the Src registers. Pre-existing, main has the same loop; the
-    // bounds here hold the current error so a fix (or a regression) shows. See the TODO at step (2) of
-    // process_q_chunk in sdpa_fw_compute_kernel.cpp and https://github.com/tenstorrent/tt-metal/issues/64302.
+    // (they stay at <= 8). The rescale factor alpha = exp(scale * (prev_max - cur_max)) multiplies the running sum
+    // and the output accumulator once per K/V step and is exactly exp(0) whenever the row max does not move: with
+    // the fast exp it came out slightly above 1 there, and the running sum lost to TF32 truncation in the Src
+    // registers on every step, so O and the LSE drifted upward linearly in the step count (at 64 steps O 2.4% high
+    // and the LSE 0.037 high; https://github.com/tenstorrent/tt-metal/issues/64302). Also checks that the LSE
+    // fills every column of its tile.
     SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
     using namespace ttml;
     constexpr std::size_t D = 128U;
-    constexpr double kMeanRatioTol = 0.04;  // 64 steps: 2.4% measured
-    constexpr double kLseAbsTol = 0.06;     // 64 steps: 0.040 measured
+    // The fast-exp rescale factor gave 2.4e-2 / 3.7e-2 at 64 steps and 3e-3 / 2.4e-3 at 8, which these reject.
+    constexpr double kMeanRatioTol = 1e-3;
+    constexpr double kLseAbsTol = 5e-3;
     struct Row {
         std::size_t S;
         uint32_t k_chunk_size;  // 0 = the pick
@@ -2422,26 +2428,36 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference) {
         // The sum error is a scale error on every element of a row, so the mean ratio to the reference shows
         // it where an elementwise or L2 check would mix it with the bf16 rounding of the output.
         double ratio_sum = 0.0, lse_diff_max = 0.0;
+        std::size_t lse_column_mismatches = 0U;
         for (std::size_t i = 0; i < row.S; ++i) {
             lse_diff_max = std::max(lse_diff_max, std::abs(static_cast<double>(interm(0, 0, i, 0)) - lse_ref[i]));
+            for (std::size_t c = 1; c < interm.shape()[3]; ++c) {
+                lse_column_mismatches += interm(0, 0, i, c) != interm(0, 0, i, 0) ? 1U : 0U;
+            }
             for (std::size_t t = 0; t < D; ++t) {
                 ratio_sum += static_cast<double>(out(0, 0, i, t)) / out_ref(0, 0, i, t);
             }
         }
         const double mean_ratio = ratio_sum / static_cast<double>(row.S * D);
         const std::string what = fmt::format("S={} k_chunk_size={}", row.S, row.k_chunk_size);
+        std::printf(
+            "LongRows %s: mean O/O_ref - 1 = %.6g, max |LSE - LSE_ref| = %.6g\n",
+            what.c_str(),
+            mean_ratio - 1.0,
+            lse_diff_max);
         EXPECT_NEAR(mean_ratio, 1.0, kMeanRatioTol) << "mean O / O_ref at " << what;
         EXPECT_LT(lse_diff_max, kLseAbsTol) << "max |LSE - LSE_ref| at " << what;
+        EXPECT_EQ(lse_column_mismatches, 0U) << "LSE columns 1..31 differ from column 0 at " << what;
     }
 }
 
 TEST_F(SDPAForwardTest, SDPAForwardTest_HoistedExpInit_MultiTilePasses) {
-    // apply_exp_inplace_and_find_exp_sum and update_exp_max_diffs set the scaled exp's state once per call
-    // (Blackhole: the scale in LREG12/13) and reuse it for every exp of a DST pass, across
-    // the subtracts and packs that run between the tiles. A pass holds several exps once the item has several
-    // rows (alpha: one per row, up to four per pass) or the score block has more than one tile (P: four per
-    // pass, spanning rows). If that state did not survive, every exp after the first of a pass would be
-    // wrong: P, alpha and the LSE silently off. Each row below runs multi-exp passes in both helpers and is
+    // apply_exp_inplace_and_find_exp_sum sets the scaled exp's state once per call (Blackhole: the scale in
+    // LREG12/13) and reuses it for every exp of a DST pass, across the subtracts and packs that run between the
+    // tiles; update_exp_max_diffs runs the scale multiply and the accurate exp once per pass over all its rows. A
+    // pass holds several exps once the item has several rows (alpha: one per row, up to four per pass) or the score
+    // block has more than one tile (P: four per pass, spanning rows). If either went wrong after the first tile of a
+    // pass, P, alpha and the LSE would be silently off. Each row below runs multi-exp passes in both helpers and is
     // held against an fp64 reference and against the q = k = 32 run, where every pass holds one exp.
     // The scores rise along the keys, so every row's max moves on every K step and alpha = exp(scale *
     // (prev - cur)) is well below one; with a static max alpha = exp(0) = 1 whatever the scale.

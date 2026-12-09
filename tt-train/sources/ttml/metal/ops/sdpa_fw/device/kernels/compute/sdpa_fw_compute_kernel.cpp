@@ -81,7 +81,7 @@ constexpr uint32_t cb_value = tt::CBIndex::c_2;
 constexpr uint32_t cb_attn_mask = tt::CBIndex::c_3;
 constexpr uint32_t cb_intermediates = tt::CBIndex::c_4;
 constexpr uint32_t cb_reduction_scaler = tt::CBIndex::c_5;
-constexpr uint32_t cb_matmul_reduce = tt::CBIndex::c_6;  // ones-column tile: row reduce of the sum, lse mask
+constexpr uint32_t cb_matmul_reduce = tt::CBIndex::c_6;  // ones-column tile: row reduce of the sum
 constexpr uint32_t cb_attention_weights = tt::CBIndex::c_7;
 
 constexpr uint32_t cb_prev_max = tt::CBIndex::c_8;       // used to store previous max value
@@ -94,6 +94,7 @@ constexpr uint32_t cb_cur_mm_out = tt::CBIndex::c_14;    // used for holding cur
 
 constexpr uint32_t cb_output = tt::CBIndex::c_15;
 constexpr uint32_t cb_gate = tt::CBIndex::c_16;
+constexpr uint32_t cb_sum_reduce = tt::CBIndex::c_17;  // default-mode copy of the exp sums for their row reduce
 
 // Finalize a chunk from its running state: out = (O / sum) [* sigmoid(gate)], and lse for the backward
 // pass. Consumes (pops) the three state CBs and the gate.
@@ -107,7 +108,7 @@ FORCE_INLINE void finalize_chunk(uint32_t cb_mm_out, uint32_t cb_max, uint32_t c
     cb_pop_front(cb_sum_exp, rows);
     cb_reserve_back(cb_sum_exp, rows);
     for (uint32_t r0 = 0; r0 < rows; r0 += kRowsPerPass) {
-        row_reduce_tiles_inplace<cb_matmul_reduce>(cb_sum_exp, r0, rows_in_pass(r0, kRowsPerPass));
+        row_reduce_exp_sums_inplace<cb_matmul_reduce, cb_sum_reduce>(cb_sum_exp, r0, rows_in_pass(r0, kRowsPerPass));
     }
     cb_push_back(cb_sum_exp, rows);
     cb_wait_front(cb_sum_exp, rows);
@@ -116,7 +117,7 @@ FORCE_INLINE void finalize_chunk(uint32_t cb_mm_out, uint32_t cb_max, uint32_t c
     // lse = scale*max + log(sum_exp)
     cb_reserve_back(cb_intermediates, rows);
     for (uint32_t r = 0; r < rows; ++r) {
-        compute_and_pack_lse(cb_sum_exp, cb_max, cb_intermediates, cb_matmul_reduce, scaler_bits, r);
+        compute_and_pack_lse(cb_sum_exp, cb_max, cb_intermediates, scaler_bits, r);
     }
     cb_push_back(cb_intermediates, rows);
 #endif
@@ -146,8 +147,11 @@ FORCE_INLINE void finalize_chunk(uint32_t cb_mm_out, uint32_t cb_max, uint32_t c
                 copy_tile(cb_mm_out, r * vWt + tile_idx + block_idx, block_idx);
             }
 
-            // Load this row's 1/sum_exp with column broadcast to DST[block_size]
-            init_unary_bcast_col(cb_sum_exp);
+            // Load this row's 1/sum_exp with column broadcast to DST[block_size]. The sum CBs are
+            // UnpackToDestFp32, so unary_bcast reads them exactly (through DST, not SrcB); its own init matches
+            // that path.
+            reconfig_data_format(cb_sum_exp, cb_sum_exp);
+            unary_bcast_init<BroadcastType::COL>(cb_sum_exp);
             unary_bcast<BroadcastType::COL>(cb_sum_exp, r, block_size);
 
             // SFPU multiply: DST[i] = mm_out[i] * (1/sum_exp)
@@ -347,18 +351,13 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
 
         // (2) alpha = exp(scale * (old max - new max)): the running sum and output of the previous steps
         //     were computed against the old max, so they get scaled by alpha before this step's are added.
-        //     TODO(agobeljicTT): https://github.com/tenstorrent/tt-metal/issues/64302
-        //     Alpha carries a bias per step. On Blackhole the SFPU exp returns slightly more than 1
-        //     at 0 (the common case, the max unchanged), so the accumulator and the sum grow by about
-        //     0.09% and 0.06% per step (the running sum also loses to TF32 truncation in the Src registers
-        //     below): at 64 steps O is 2.4% high and the LSE 0.037 high against an fp64 reference
-        //     (NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference). Pre-existing on main. Candidates: alpha = 1
-        //     exactly when the max did not move, a more accurate exp for the first-column path, and the
-        //     row sum riding through the P @ V matmul with a ones column (the same TF32 P as O).
+        //     Alpha uses the accurate exp and the running sum is rescaled in FP32 (see update_exp_max_diffs and
+        //     update_cur_exp_sums_inplace), so neither drifts with the step count
+        //     (NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference, https://github.com/tenstorrent/tt-metal/issues/64302).
         if (!first_step) {
             cb_reserve_back(cb_exp_max_diff, rows);
             for (uint32_t r0 = 0; r0 < rows; r0 += kRowsPerPass) {
-                update_exp_max_diffs<scaler_bits, scaler_bf16_bits>(
+                update_exp_max_diffs<scaler_bits>(
                     alias_cb_prev_max, alias_cb_cur_max, cb_exp_max_diff, r0, rows_in_pass(r0, kRowsPerPass));
             }
             cb_push_back(cb_exp_max_diff, rows);
