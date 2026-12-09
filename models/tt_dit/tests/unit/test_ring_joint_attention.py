@@ -312,10 +312,22 @@ def run_ring_joint_sdpa(
     # logical_n as a device tensor instead of a host int (logical_l stays defaulted). Pure transport change.
     logical_as_tensor: bool = False,
     min_blocked_pack_tiles: int | None = None,
+    # MiniMax-H3's layout: the CCL in the last column, whose last `extra_sdpa_cores` cores are SDPA workers too.
+    extra_sdpa_cores: int = 0,
 ):
     full_compute_grid = submesh.compute_with_storage_grid_size()
     sdpa_compute_grid = (full_compute_grid.x, full_compute_grid.y - 1)
     ccl_core_grid_offset = (0, full_compute_grid.y - 1)
+    sub_core_grids = None
+    ccl_layout = {}
+    if extra_sdpa_cores:
+        column, rows = full_compute_grid.x - 1, full_compute_grid.y
+        sdpa_compute_grid = (column, rows)
+        ccl_core_grid_offset = (column, 0)
+        ccl_layout = {"use_column_major_ccl": True}
+        sub_core_grids = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(column, rows - extra_sdpa_cores), ttnn.CoreCoord(column, rows - 1))]
+        )
 
     # Basic CCL setup
     ccl_sub_device_crs = ttnn.CoreRangeSet(
@@ -360,6 +372,7 @@ def run_ring_joint_sdpa(
 
     program_config = ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=sdpa_compute_grid,
+        sub_core_grids=sub_core_grids,
         q_chunk_size=q_chunk_size,
         k_chunk_size=k_chunk_size,
         exp_approx_mode=False,
@@ -477,6 +490,7 @@ def run_ring_joint_sdpa(
                     topology=all_gather_topology,
                     subdevice_id=worker_sub_device_id,
                     ccl_core_grid_offset=ccl_core_grid_offset,
+                    **ccl_layout,
                 )
                 tt_out_list.append(tt_out)
                 tt_joint_out_list.append(tt_joint_out)
@@ -538,6 +552,19 @@ def run_ring_joint_sdpa(
             if max_mse is not None and mse > max_mse:
                 passing = False
             passing = passing and out_pass
+
+            if extra_sdpa_cores:
+                # The extra cores come last in the flat Q split: on each device (one on the head axis) they take the
+                # last Q chunks of the last head, too few rows to move the whole-output PCC when they are wrong.
+                local_len = padded_seq_len // submesh.shape[rp_axis]
+                q_chunks = math.ceil(local_len / q_chunk_size)
+                cores = sdpa_compute_grid[0] * sdpa_compute_grid[1] + extra_sdpa_cores
+                first_row = (q_chunks - nh * q_chunks * extra_sdpa_cores // cores) * q_chunk_size
+                for start in range(0, base_seq_len, local_len):
+                    rows = slice(start + first_row, start + local_len)
+                    out_pass, out_pcc = comp_pcc(tt_out[:, -1, rows], gt_out[:, -1, rows], pcc_threshold)
+                    logger.debug(f"extra-core rows {rows.start}-{rows.stop}: {out_pcc}")
+                    passing = passing and out_pass
 
             if joint_seq_len > 0:
                 logger.debug("prompt")
@@ -957,6 +984,43 @@ def test_ring_joint_sdpa_shapes(
         skip_check,
         0.999,
         logical_as_tensor=logical_as_tensor,
+    )
+
+
+@pytest.mark.parametrize(
+    "device_params",
+    [{"worker_l1_size": 1344544, "trace_region_size": 1000000, "fabric_config": ttnn.FabricConfig.FABRIC_1D}],
+    indirect=True,
+)
+# The Galaxy's whole mesh: a bare 2x4 there fails the fabric router sync (links to unopened chips never handshake).
+@pytest.mark.parametrize("mesh_device", [(4, 8)], ids=["4x8"], indirect=True)
+def test_ring_joint_sdpa_extra_cores(mesh_device, reset_seeds):
+    """MiniMax-H3's floor rung (14 heads, 14208 rows a device, Q 256, K 512) with the CCL column's last two cores
+    as SDPA workers (sub_core_grids): on a Blackhole 11x10 + 2 = 112 cores take 14 heads x 56 Q chunks = 784, 7 a
+    core. The last head's K/V chain ends on the grid and its last 14 chunks, one half full, run on the two cores."""
+    rp_axis, rp_factor, up_axis, up_factor = 1, 2, 0, 1
+    nh, seq_len = 14, 2 * 14208
+    submesh = create_ring_joint_sdpa_submesh(mesh_device, rp_axis, rp_factor, up_axis, up_factor)
+    run_ring_joint_sdpa(
+        submesh,
+        1,
+        nh,
+        seq_len,
+        get_padded_vision_seq_len(seq_len, rp_factor),
+        0,
+        128,
+        256,
+        512,
+        ttnn.bfloat16,
+        1,
+        False,
+        1,
+        rp_axis,
+        up_axis,
+        ttnn.Topology.Linear,
+        False,
+        0.999,
+        extra_sdpa_cores=2,
     )
 
 
