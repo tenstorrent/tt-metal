@@ -302,6 +302,7 @@ class MiniMaxH3Transformer3DModel(Module):
         pruned_speed_defaults: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
         factored_ranks: Sequence[tuple[int, int]] = (),
+        factored_wide: bool = False,
         # VSA: when set, bind a geometry's pre-pass with `set_vsa_prepass` and feed the sequence in its tile order.
         vsa_config: MiniMaxH3VSAConfig | None = None,
     ) -> None:
@@ -312,7 +313,7 @@ class MiniMaxH3Transformer3DModel(Module):
         checkpoint's blocks the defaults of a full one. `ff1_output_dtype` is the blocks' feed-forward intermediate
         dtype (None: bfloat16). `factored_ranks` is, per block, the padded ranks at which its ff1 and to_qkv stay the
         checkpoint's low-rank pairs (0: dense; empty: every block dense); the pairs take the TP-fractured input of a
-        ring mesh."""
+        ring mesh, and `factored_wide` carries the intermediate between a pair's halves in float32."""
         super().__init__()
 
         self.hidden_size = hidden_size
@@ -449,6 +450,7 @@ class MiniMaxH3Transformer3DModel(Module):
                     pruned_speed_defaults=pruned_speed_defaults,
                     ff1_output_dtype=ff1_output_dtype,
                     factored_ranks=factored_ranks[i] if factored_ranks else (0, 0),
+                    factored_wide=factored_wide,
                     vsa_config=vsa_config,
                 )
                 for i in range(num_layers)

@@ -3,6 +3,7 @@
 
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -551,6 +552,27 @@ def test_a_factored_layer_runs_the_compute_config_it_was_built_with_at_the_balan
             assert half.compute_config.fp32_dest_acc_en, "its own config: fp32 accumulation, as built"
 
 
+@pytest.mark.parametrize("wide", [False, True], ids=["bfloat16", "float32"])
+def test_a_wide_factored_layer_carries_float32_from_down_to_up_and_returns_the_dtype_it_does_without(monkeypatch, wide):
+    block = _one_block_transformer(
+        monkeypatch, (), factored_ranks=[(1664, 1024)], factored_wide=wide
+    ).transformer_blocks[0]
+    halves = []
+    for cls in (linear.RowParallelLinear, linear.ColParallelLinear):
+        monkeypatch.setattr(cls, "forward", lambda self, x, **kwargs: halves.append((x, kwargs)))
+    monkeypatch.setattr(ttnn, "deallocate", MagicMock())
+    block.ccl_manager.all_gather = MagicMock()
+    x = SimpleNamespace(get_dtype=lambda: ttnn.bfloat16)
+    for layer in (block.ff.ff1, block.attn.to_qkv):
+        # `asked` is the caller's output dtype: the feed-forward's ff1 -> ff2 intermediate may be block-float.
+        for asked in (None, ttnn.bfloat8_b):
+            layer(x, parallel_config=block.parallel_config, dtype=asked)
+            (_, down), (gathered, up) = halves[-2:]
+            assert down["dtype"] == (ttnn.float32 if wide else None)
+            assert gathered is block.ccl_manager.all_gather.return_value
+            assert up["dtype"] == (ttnn.bfloat16 if wide and asked is None else asked)
+
+
 def test_the_factored_switch_keeps_the_pairs_within_the_rank_limits_and_off_is_the_dense_load(
     monkeypatch, expect_error
 ):
@@ -623,6 +645,33 @@ def test_the_factored_switch_keeps_the_pairs_within_the_rank_limits_and_off_is_t
         monkeypatch.setenv(pf.FACTORED_FLAG, value)
         with expect_error(ValueError, "must be 0, 1, ff1 or to_qkv"):
             MiniMaxH3FlashLayout.from_config(config)
+
+
+def test_the_wide_key_reaches_the_transformer_beside_the_pairs_kept_and_keeps_their_cache_name(
+    monkeypatch, expect_error
+):
+    names = ("ff.net.0.proj", "attn.to_q", "attn.to_k", "attn.to_v")
+    config = FL2VA_CONFIG | {"lowrank_ranks": {f"transformer_blocks.0.{name}": 64 for name in names}}
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_dit_weight_mode", lambda self: "bf16")
+    pipeline = object.__new__(MiniMaxH3FlashPipeline)
+    pipeline.flash_subfolder, pipeline._flash_digest = "fl2va_bf16", "0" * 64
+    monkeypatch.setenv(pf.FACTORED_FLAG, "1")
+    monkeypatch.delenv(pf.FACTORED_WIDE_FLAG, raising=False)
+    pipeline.flash_layout = on = MiniMaxH3FlashLayout.from_config(config)
+    assert on.factored and not on.factored_wide
+    on_name = pipeline._dit_weight_mode()
+    for value, wide in (("", False), ("0", False), ("1", True)):
+        monkeypatch.setenv(pf.FACTORED_WIDE_FLAG, value)
+        monkeypatch.setenv(pf.FACTORED_FLAG, "1")
+        pipeline.flash_layout = MiniMaxH3FlashLayout.from_config(config)
+        assert pipeline.flash_layout == replace(on, factored_wide=wide)
+        assert pipeline.flash_layout.base_config(config)["factored_wide"] is wide
+        assert pipeline._dit_weight_mode() == on_name, "the weights are the same"
+        monkeypatch.setenv(pf.FACTORED_FLAG, "0")
+        assert "factored_wide" not in MiniMaxH3FlashLayout.from_config(config).base_config(config), "no pair kept"
+    monkeypatch.setenv(pf.FACTORED_WIDE_FLAG, "yes")
+    with expect_error(ValueError, "must be 0 or 1"):
+        MiniMaxH3FlashLayout.from_config(config)
 
 
 def test_only_t2va_with_unsharded_weights_keeps_its_pairs(tmp_path, monkeypatch, expect_error):
