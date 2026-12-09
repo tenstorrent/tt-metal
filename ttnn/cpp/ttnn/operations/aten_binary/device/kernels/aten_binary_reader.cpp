@@ -89,6 +89,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_binary/device/kernels/aten_binary_args.hpp"
 
 #if defined(ATEN_BINARY_ABLATE_DM) && !defined(ATEN_BINARY_ABLATE_B)
 #define ATEN_BINARY_ABLATE_B
@@ -99,15 +100,15 @@ namespace {
 namespace dfl = dataflow_kernel_lib;
 
 // Host B_SOURCE values.
-constexpr uint32_t B_SOURCE_PAGED = 0;
-constexpr uint32_t B_SOURCE_NONE = 1;
-constexpr uint32_t B_SOURCE_HELD = 2;
+constexpr uint32_t B_SOURCE_PAGED = ::aten_binary::b_source::PAGED;
+constexpr uint32_t B_SOURCE_NONE = ::aten_binary::b_source::NONE;
+constexpr uint32_t B_SOURCE_HELD = ::aten_binary::b_source::HELD;
 
 // Host BROADCAST_DIMS values (= compute's ckl::BroadcastDim): b's intra-tile broadcast, done by compute's unpacker.
-constexpr uint32_t BCAST_NONE = 0;
-constexpr uint32_t BCAST_COL = 1;
-constexpr uint32_t BCAST_ROW = 2;
-constexpr uint32_t BCAST_SCALAR = 3;
+constexpr uint32_t BCAST_NONE = ::aten_binary::bcast::NONE;
+constexpr uint32_t BCAST_COL = ::aten_binary::bcast::COL;
+constexpr uint32_t BCAST_ROW = ::aten_binary::bcast::ROW;
+constexpr uint32_t BCAST_SCALAR = ::aten_binary::bcast::SCALAR;
 
 // A 32x32 tile is four 16x16 faces, row-major inside each face: element (r, c) sits at
 // face (r/16)*2 + c/16, offset (r%16)*16 + c%16.
@@ -273,27 +274,30 @@ struct BWalker {
 
 void kernel_main() {
     // ---- Compile-time args ----
-    constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t max_lead_groups = get_compile_time_arg_val(3);
-    constexpr uint32_t b_source = get_compile_time_arg_val(4);
-    constexpr uint32_t b_bcast = get_compile_time_arg_val(5);  // compute's intra-tile broadcast of b (BCAST_*)
-    constexpr uint32_t elem_bytes = get_compile_time_arg_val(6);
+    namespace rct = ::aten_binary::reader_ct;
+    namespace rcm = ::aten_binary::reader_common;
+    namespace rrt = ::aten_binary::reader_rt;
+    constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(rct::CB_A);
+    constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(rct::CB_B);
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(rct::BLOCK_TILES);
+    constexpr uint32_t max_lead_groups = get_compile_time_arg_val(rct::MAX_LEAD_GROUPS);
+    constexpr uint32_t b_source = get_compile_time_arg_val(rct::B_SOURCE);
+    constexpr uint32_t b_bcast = get_compile_time_arg_val(rct::B_BCAST);  // compute's intra-tile broadcast of b
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(rct::ELEM_BYTES);
     // Reader->compute handoff quantum inside a block (host HANDOFF_TILES_CAP). == block_tiles: one barrier and one
     // push per block. < block_tiles: per-sub-block trids, each sub-block pushed as it lands.
-    constexpr uint32_t subblock_tiles = get_compile_time_arg_val(7);
+    constexpr uint32_t subblock_tiles = get_compile_time_arg_val(rct::SUBBLOCK_TILES);
     // Row trim (host ROW_TRIM_READS): a's valid rows per tile when a is a single tile row with a_H < 32, else 0 (whole
     // pages). ring_pages: the a / b CB ring length, so the padding zero-fill runs once per slot.
-    constexpr uint32_t trim_rows = get_compile_time_arg_val(8);
-    constexpr uint32_t ring_pages = get_compile_time_arg_val(9);
+    constexpr uint32_t trim_rows = get_compile_time_arg_val(rct::TRIM_ROWS);
+    constexpr uint32_t ring_pages = get_compile_time_arg_val(rct::RING_PAGES);
     // Column walk (host ROW_COL_WALK; ROW b only): the core's flat range indexes a's tiles column-major per image —
     // (image, tile_col, tile_row) — so a ROW b page is held across a run of tile_rows tiles (B_SOURCE_HELD, one row-0
     // read per run) instead of read per a tile. The writer walks the same order.
-    constexpr bool col_walk = get_compile_time_arg_val(10) != 0;
+    constexpr bool col_walk = get_compile_time_arg_val(rct::COL_WALK) != 0;
     // Both-NoCs split allowed for this program (host NOC_SPLIT; off only on its measured carve-out).
-    constexpr bool noc_split = get_compile_time_arg_val(11) != 0;
-    constexpr auto a_args = TensorAccessorArgs<12>();
+    constexpr bool noc_split = get_compile_time_arg_val(rct::NOC_SPLIT) != 0;
+    constexpr auto a_args = TensorAccessorArgs<rct::COUNT>();
     // scalar_arg has no b tensor: the host passes a's accessor args as a layout placeholder (never dereferenced).
     [[maybe_unused]] constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     static_assert(b_source <= B_SOURCE_HELD, "aten_binary: unknown b_source");
@@ -321,32 +325,30 @@ void kernel_main() {
         "aten_binary: one read trid per sub-block of a block");
 
     // ---- Runtime args ----
-    // Layout (host create_program_descriptor): 0 a_addr, 1 b_addr, 2 core_start_tile, 3 core_flat_tiles, then the
-    // b walker: 4 tile_cols, 5 tile_rows, 6 b_col_step, 7 b_row_step, 8 b_tile_cols, 9 c0, 10 r0, 11 b_page0,
-    // 12.. max_lead_groups (ext, stride, idx) triples, then held b's run_pos0, run_len, then the column walk's a_page0
-    // (the core's first a page; the walker's c0 / r0 / b_page0 are then column-walk coordinates). Every runtime-arg
-    // read sits between kernel entry and the first DRAM read, so only what this b source uses is read (no b: no walker;
+    // Layout (aten_binary_args.hpp): common args a / b addresses and the walker geometry (tile_cols, tile_rows,
+    // b_col_step, b_row_step, b_tile_cols); per-core args core_start_tile, core_flat_tiles, c0, r0, b_page0, the
+    // max_lead_groups (ext, stride, idx) triples, held b's run_pos0, run_len, then the column walk's a_page0 (the
+    // core's first a page; the walker's c0 / r0 / b_page0 are then column-walk coordinates). Every runtime-arg read
+    // sits between kernel entry and the first DRAM read, so only what this b source uses is read (no b: no walker;
     // the lead triples lazily, on the walker's first carry; the run structure only when held).
-    constexpr uint32_t ARG_WALKER = 4;
-    constexpr uint32_t ARG_LEADS = 12;
-    constexpr uint32_t ARG_RUNS = ARG_LEADS + 3 * max_lead_groups;
-    const uint32_t a_addr = get_arg_val<uint32_t>(0);
-    const uint32_t core_start_tile = get_arg_val<uint32_t>(2);
-    const uint32_t core_flat_tiles = get_arg_val<uint32_t>(3);
+    static_assert(max_lead_groups == ::aten_binary::MAX_B_LEAD_GROUPS, "aten_binary: lead-group width");
+    const uint32_t a_addr = get_common_arg_val<uint32_t>(rcm::A_ADDR);
+    const uint32_t core_start_tile = get_arg_val<uint32_t>(rrt::CORE_START_TILE);
+    const uint32_t core_flat_tiles = get_arg_val<uint32_t>(rrt::CORE_FLAT_TILES);
     [[maybe_unused]] uint32_t b_addr = 0;
 
     BWalker<max_lead_groups> walker;
     if constexpr (b_source != B_SOURCE_NONE) {
-        b_addr = get_arg_val<uint32_t>(1);
-        walker.tile_cols = get_arg_val<uint32_t>(ARG_WALKER);
-        walker.tile_rows = get_arg_val<uint32_t>(ARG_WALKER + 1);
-        const uint32_t b_col_step = get_arg_val<uint32_t>(ARG_WALKER + 2);
-        const uint32_t b_row_step = get_arg_val<uint32_t>(ARG_WALKER + 3);
-        const uint32_t b_tile_cols = get_arg_val<uint32_t>(ARG_WALKER + 4);
-        walker.c = get_arg_val<uint32_t>(ARG_WALKER + 5);
-        walker.r = get_arg_val<uint32_t>(ARG_WALKER + 6);
-        walker.b_page = get_arg_val<uint32_t>(ARG_WALKER + 7);
-        walker.lead_arg_base = ARG_LEADS;
+        b_addr = get_common_arg_val<uint32_t>(rcm::B_ADDR);
+        walker.tile_cols = get_common_arg_val<uint32_t>(rcm::TILE_COLS);
+        walker.tile_rows = get_common_arg_val<uint32_t>(rcm::TILE_ROWS);
+        const uint32_t b_col_step = get_common_arg_val<uint32_t>(rcm::B_COL_STEP);
+        const uint32_t b_row_step = get_common_arg_val<uint32_t>(rcm::B_ROW_STEP);
+        const uint32_t b_tile_cols = get_common_arg_val<uint32_t>(rcm::B_TILE_COLS);
+        walker.c = get_arg_val<uint32_t>(rrt::C0);
+        walker.r = get_arg_val<uint32_t>(rrt::R0);
+        walker.b_page = get_arg_val<uint32_t>(rrt::B_PAGE0);
+        walker.lead_arg_base = rrt::LEADS;
         walker.leads_loaded = false;
         walker.col_step = b_col_step;
         walker.row_rewind = b_col_step * walker.tile_cols;
@@ -358,11 +360,11 @@ void kernel_main() {
     [[maybe_unused]] uint32_t run_pos = 0;
     [[maybe_unused]] uint32_t run_len = 0;
     if constexpr (b_source == B_SOURCE_HELD) {
-        run_pos = get_arg_val<uint32_t>(ARG_RUNS);
-        run_len = get_arg_val<uint32_t>(ARG_RUNS + 1);
+        run_pos = get_arg_val<uint32_t>(rrt::RUN_POS0);
+        run_len = get_arg_val<uint32_t>(rrt::RUN_LEN);
     }
     if constexpr (col_walk) {
-        walker.a_page = get_arg_val<uint32_t>(ARG_RUNS + 2);
+        walker.a_page = get_arg_val<uint32_t>(rrt::A_PAGE0);
     }
 
     const uint32_t page_bytes = get_tile_size(cb_a_tiles);

@@ -77,8 +77,10 @@
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 #include "aten_binary_sfpu.h"  // BinaryRneBf16 / DivFast microcode (math thread) + feature switches
+#include "ttnn/cpp/ttnn/operations/aten_binary/device/kernels/aten_binary_args.hpp"
 
 namespace ckl = compute_kernel_lib;
+namespace args = ::aten_binary;
 
 namespace {
 
@@ -88,31 +90,31 @@ constexpr uint32_t FLOAT32_ONE_BITS = 0x3F800000u;  // 1.0f: Addcmul's In1, so a
 template <uint32_t op_code, bool is_int>
 struct OpElemFor;
 template <>
-struct OpElemFor<0, false> {
+struct OpElemFor<args::op_code::ADD, false> {
     using type = ckl::AddBinary<>;
 };
 template <>
-struct OpElemFor<1, false> {
+struct OpElemFor<args::op_code::SUB, false> {
     using type = ckl::SubBinary<>;
 };
 template <>
-struct OpElemFor<2, false> {
+struct OpElemFor<args::op_code::MUL, false> {
     using type = ckl::MulBinary<>;
 };
 template <>
-struct OpElemFor<3, false> {
+struct OpElemFor<args::op_code::DIV, false> {
     using type = ckl::DivBinary<>;
 };
 template <>
-struct OpElemFor<0, true> {
+struct OpElemFor<args::op_code::ADD, true> {
     using type = ckl::AddIntBinary<DataFormat::Int32>;
 };
 template <>
-struct OpElemFor<1, true> {
+struct OpElemFor<args::op_code::SUB, true> {
     using type = ckl::SubIntBinary<DataFormat::Int32>;
 };
 template <>
-struct OpElemFor<2, true> {
+struct OpElemFor<args::op_code::MUL, true> {
     using type = ckl::MulIntBinary<DataFormat::Int32>;
 };
 // No <3, true>: int32 div is INVALID (true division has a float result); validate() raises ValueError.
@@ -123,8 +125,10 @@ using RneToBf16 = ckl::Typecast<(uint32_t)DataFormat::Float32, (uint32_t)DataFor
 // op_code -> the SFPU binary op of the fused bf16 element (add / sub / mul only).
 template <uint32_t op_code>
 constexpr ckernel::BinaryOp sfpu_binop_for() {
-    static_assert(op_code <= 2, "aten_binary: the fused bf16 RNE element covers add / sub / mul only");
-    return op_code == 0 ? ckernel::BinaryOp::ADD : (op_code == 1 ? ckernel::BinaryOp::SUB : ckernel::BinaryOp::MUL);
+    static_assert(op_code <= args::op_code::MUL, "aten_binary: the fused bf16 RNE element covers add / sub / mul only");
+    return op_code == args::op_code::ADD
+               ? ckernel::BinaryOp::ADD
+               : (op_code == args::op_code::SUB ? ckernel::BinaryOp::SUB : ckernel::BinaryOp::MUL);
 }
 
 // BinaryRneBf16<op>: D0 = RNE_bf16(D0 op D1) in ONE SFPU pass (CT arg 9; host BF16_FUSED_RNE). Bit-identical to
@@ -192,8 +196,10 @@ struct DivFast : ckl::BinaryOp<DivFast<bf16>, ckl::Dst::D0, ckl::Dst::D1, ckl::D
 // op_code -> FPU binary op (bf16 add / sub / mul only: the FPU variant, CT arg 8).
 template <uint32_t op_code>
 constexpr ckl::BinaryFpuOp fpu_op_for() {
-    static_assert(op_code <= 2, "aten_binary: the FPU variant covers add / sub / mul only");
-    return op_code == 0 ? ckl::BinaryFpuOp::Add : (op_code == 1 ? ckl::BinaryFpuOp::Sub : ckl::BinaryFpuOp::Mul);
+    static_assert(op_code <= args::op_code::MUL, "aten_binary: the FPU variant covers add / sub / mul only");
+    return op_code == args::op_code::ADD
+               ? ckl::BinaryFpuOp::Add
+               : (op_code == args::op_code::SUB ? ckl::BinaryFpuOp::Sub : ckl::BinaryFpuOp::Mul);
 }
 
 // Run one chain variant. The host sizes CB rings and the block cap against its COMPUTE_SYNC_QUANTUM for this
@@ -232,10 +238,10 @@ ALWI void combine_block(ckl::IterationShape shape, LoadA load_a, LoadB load_b, S
     if constexpr (fused_rne) {
         // bf16 add / sub / mul, alpha == 1: the op and its RNE narrowing in one SFPU pass.
         static_assert(
-            narrow_to_bf16 && !has_alpha && !is_int && op_code <= 2,
+            narrow_to_bf16 && !has_alpha && !is_int && op_code <= args::op_code::MUL,
             "aten_binary: the fused RNE element is bf16 add / sub / mul with alpha == 1");
         run_chain<compute_sync_quantum>(shape, load_a, load_b, BinaryRneBf16<sfpu_binop_for<op_code>()>{}, store);
-    } else if constexpr (op_code == 3 && ATEN_BINARY_FAST_DIV) {
+    } else if constexpr (op_code == args::op_code::DIV && ATEN_BINARY_FAST_DIV) {
         // float div (alpha is add / sub only; int32 div is INVALID): DivFast, bf16 narrowing in the same pass.
         static_assert(!has_alpha && !is_int, "aten_binary: div is float, without alpha");
         run_chain<compute_sync_quantum>(shape, load_a, load_b, DivFast<narrow_to_bf16>{}, store);
@@ -244,7 +250,9 @@ ALWI void combine_block(ckl::IterationShape shape, LoadA load_a, LoadB load_b, S
         run_chain_then_store<compute_sync_quantum, narrow_to_bf16>(shape, store, load_a, load_b, OpElem{});
     } else if constexpr (is_int) {
         // out = a + alpha_eff * b (mod 2^32). alpha_eff carries sub's sign, so add covers both ops.
-        static_assert(op_code == 0 || op_code == 1, "aten_binary: alpha is only defined for add/sub");
+        static_assert(
+            op_code == args::op_code::ADD || op_code == args::op_code::SUB,
+            "aten_binary: alpha is only defined for add/sub");
         using FillAlpha = ckl::FillInt<DataFormat::Int32, ckl::Dst::D2>;
         using ScaleB = ckl::MulIntBinary<DataFormat::Int32, ckl::Dst::D1, ckl::Dst::D2, ckl::Dst::D1>;
         using AddScaled = ckl::AddIntBinary<DataFormat::Int32, ckl::Dst::D0, ckl::Dst::D1, ckl::Dst::D0>;
@@ -252,7 +260,9 @@ ALWI void combine_block(ckl::IterationShape shape, LoadA load_a, LoadB load_b, S
             shape, store, load_a, load_b, FillAlpha{alpha_eff_bits}, ScaleB{}, AddScaled{});
     } else {
         // out = a + alpha_eff * b as one fused MAD: Addcmul computes (value * In1) * In2 + In0 with In1 = 1.0.
-        static_assert(op_code == 0 || op_code == 1, "aten_binary: alpha is only defined for add/sub");
+        static_assert(
+            op_code == args::op_code::ADD || op_code == args::op_code::SUB,
+            "aten_binary: alpha is only defined for add/sub");
         using FillOne = ckl::FillBitcast<ckl::Dst::D2>;
         using FusedMad = ckl::Addcmul<DataFormat::Float32, ckl::Dst::D0, ckl::Dst::D2, ckl::Dst::D1, ckl::Dst::D0>;
         run_chain_then_store<compute_sync_quantum, narrow_to_bf16>(
@@ -318,7 +328,7 @@ ALWI void combine_with_b(
         // bf16 add / sub / mul, tensor b, alpha == 1: both operands through srcA / srcB (bf16 is exact there), one
         // FPU op into fp32 DEST, then the same RNE narrowing. One DEST slot per tile instead of two SFPU operands.
         static_assert(
-            !b_is_scalar && !has_alpha && !is_int && narrow_to_bf16 && op_code <= 2,
+            !b_is_scalar && !has_alpha && !is_int && narrow_to_bf16 && op_code <= args::op_code::MUL,
             "aten_binary: the FPU variant is bf16 add/sub/mul with a tensor b and alpha == 1");
         constexpr auto b_input = ckl::input(
             cb_b_tiles, ckl::WaitPolicy::PerBlockSize, ckl::PopPolicy::PerBlockSize, ckl::InputTileMapping::Block);
@@ -381,34 +391,40 @@ ALWI void combine_with_b(
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_out_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t op_code = get_compile_time_arg_val(4);
-    constexpr uint32_t compute_sync_quantum = get_compile_time_arg_val(5);  // host COMPUTE_SYNC_QUANTUM[variant]
-    constexpr bool has_alpha = get_compile_time_arg_val(6) != 0;
-    constexpr bool b_is_scalar = get_compile_time_arg_val(7) != 0;  // scalar_arg: b is a Python number
-    constexpr bool use_fpu = get_compile_time_arg_val(8) != 0;      // FPU binary variant (host FPU_OPS)
-    constexpr bool fused_rne = get_compile_time_arg_val(9) != 0;    // bf16 op + RNE in one SFPU pass (host)
+    constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(args::compute_ct::CB_A);
+    constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(args::compute_ct::CB_B);
+    constexpr uint32_t cb_out_tiles = get_compile_time_arg_val(args::compute_ct::CB_OUT);
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(args::compute_ct::BLOCK_TILES);
+    constexpr uint32_t op_code = get_compile_time_arg_val(args::compute_ct::OP_CODE);
+    // host COMPUTE_SYNC_QUANTUM[variant]
+    constexpr uint32_t compute_sync_quantum = get_compile_time_arg_val(args::compute_ct::SYNC_QUANTUM);
+    constexpr bool has_alpha = get_compile_time_arg_val(args::compute_ct::HAS_ALPHA) != 0;
+    // scalar_arg: b is a Python number
+    constexpr bool b_is_scalar = get_compile_time_arg_val(args::compute_ct::B_IS_SCALAR) != 0;
+    constexpr bool use_fpu = get_compile_time_arg_val(args::compute_ct::USE_FPU) != 0;      // FPU binary variant
+    constexpr bool fused_rne = get_compile_time_arg_val(args::compute_ct::FUSED_RNE) != 0;  // bf16 op + RNE fused
     // b's intra-tile broadcast, done by the unpacker (host BROADCAST_DIMS): BroadcastDim value, 0 = None.
-    constexpr auto b_bcast = static_cast<ckl::BroadcastDim>(get_compile_time_arg_val(10));
+    constexpr auto b_bcast = static_cast<ckl::BroadcastDim>(get_compile_time_arg_val(args::compute_ct::B_BCAST));
     static_assert(
         b_bcast == ckl::BroadcastDim::None || !b_is_scalar, "aten_binary: compute broadcasts only a tensor b");
     // Held b (COL / SCALAR): one raw b tile per run of flat tiles sharing it (combine_with_b's run loop).
-    constexpr bool b_held = get_compile_time_arg_val(11) != 0;
-    constexpr uint32_t ring_pages = get_compile_time_arg_val(12);  // a / out CB ring length (host cb_pages)
+    constexpr bool b_held = get_compile_time_arg_val(args::compute_ct::B_HELD) != 0;
+    // a / out CB ring length (host cb_pages)
+    constexpr uint32_t ring_pages = get_compile_time_arg_val(args::compute_ct::RING_PAGES);
     static_assert(
         !b_held || b_bcast == ckl::BroadcastDim::Col || b_bcast == ckl::BroadcastDim::Scalar ||
             b_bcast == ckl::BroadcastDim::Row,
         "aten_binary: held b is a raw COL / SCALAR / ROW (column walk) page");
 
-    const uint32_t core_flat_tiles = get_arg_val<uint32_t>(0);
-    const uint32_t alpha_eff_bits = get_arg_val<uint32_t>(1);  // only read by the alpha chains
-    const uint32_t b_scalar_bits = get_arg_val<uint32_t>(2);   // only read in scalar_arg
+    const uint32_t core_flat_tiles = get_arg_val<uint32_t>(args::compute_rt::CORE_FLAT_TILES);
+    // only read by the alpha chains
+    const uint32_t alpha_eff_bits = get_common_arg_val<uint32_t>(args::compute_common::ALPHA_BITS);
+    // only read in scalar_arg
+    const uint32_t b_scalar_bits = get_common_arg_val<uint32_t>(args::compute_common::B_SCALAR_BITS);
     BRuns runs{0, 0};
     if constexpr (b_held) {
-        runs = BRuns{get_arg_val<uint32_t>(3), get_arg_val<uint32_t>(4)};
+        runs =
+            BRuns{get_arg_val<uint32_t>(args::compute_rt::RUN_POS0), get_arg_val<uint32_t>(args::compute_rt::RUN_LEN)};
     }
 
     // dtype from the CB format (host: data_format = a.dtype on every CB).
