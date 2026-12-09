@@ -85,14 +85,14 @@ _LOUDBOX = _mesh((2, 4), 0, kda_device_params((2, 4)), "mesh-2x4", "loudbox-SP2x
 # Each system's ids start with it, so its CI job selects them with -k.
 _MESHES = [
     _LOUDBOX,
-    # QuietBox: an SP4 ring on TorusX and SP2 on an unwrapped 2D fabric.
-    _mesh((1, 4), 1, kda_device_params((1, 4)), "ring", "quietbox-SP4-axis1-ring", _COVERAGE),
+    # QuietBox: an SP4 ring on TorusY and SP2 on an unwrapped 2D fabric.
+    _mesh((4, 1), 0, kda_device_params((4, 1)), "ring", "quietbox-SP4xTP1-ring", _COVERAGE),
     _mesh((2, 2), 0, kda_device_params((2, 2)), "mesh-2x2", "quietbox-SP2xTP2-fabric-2d", _COVERAGE),
-    # One 4x4 prefill stage (a Galaxy tray half): the SP4 ring is mesh axis 1, a straight X wrap.
-    _mesh((4, 4), 1, kda_device_params((4, 4)), "mesh-4x4", "galaxy4x4-SP4xTP4-torus-x", _GALAXY_4X4_SP4XTP4),
+    # One 4x4 prefill stage (a Galaxy tray half): SP4 on the mesh axis-0 line (the X wrap rings TP).
+    _mesh((4, 4), 0, kda_device_params((4, 4)), "mesh-4x4", "galaxy4x4-SP4xTP4-torus-x", _GALAXY_4X4_SP4XTP4),
     _mesh(
         (4, 4),
-        1,
+        0,
         kda_device_params((4, 4), wrap_both_axes=True),
         "mesh-4x4",
         "galaxy4x4-SP4xTP4-torus-xy",
@@ -426,7 +426,7 @@ _SLAB_SLOTS = 2
 _SLAB_POSITION = 1
 
 _SHARDED_MESHES = [
-    _mesh((4, 4), 1, kda_device_params((4, 4)), "mesh-4x4", "galaxy4x4-SP4xTP4-torus-x", _GALAXY_4X4_SP4XTP4),
+    _mesh((4, 4), 0, kda_device_params((4, 4)), "mesh-4x4", "galaxy4x4-SP4xTP4-torus-x", _GALAXY_4X4_SP4XTP4),
     _mesh(
         (8, 4),
         0,

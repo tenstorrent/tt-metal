@@ -9,7 +9,7 @@
 #include "ttnn/operations/experimental/quasar/pad/device/pad_device_operation.hpp"
 #include "ttnn/operations/experimental/quasar/reshape_view/reshape.hpp"
 #include "ttnn/operations/experimental/reshape/view.hpp"
-#include "ttnn/operations/experimental/quasar/typecast/typecast.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operation.hpp"
 #include <bit>
 #include <numeric>
@@ -255,10 +255,10 @@ ttnn::Tensor pad_impl(
     const std::optional<MemoryConfig>& memory_config_arg,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt) {
     if (input_tensor.dtype() == DataType::BFLOAT8_B && input_tensor.layout() == Layout::TILE) {
-        auto bfloat16_tensor = ttnn::operations::experimental::quasar::typecast(input_tensor, DataType::BFLOAT16);
+        auto bfloat16_tensor = ttnn::typecast(input_tensor, DataType::BFLOAT16);
         auto padded_tensor =
             pad_impl(bfloat16_tensor, padding, value, use_multicore, memory_config_arg, sub_core_grids);
-        return ttnn::operations::experimental::quasar::typecast(padded_tensor, DataType::BFLOAT8_B);
+        return ttnn::typecast(padded_tensor, DataType::BFLOAT8_B);
     }
     const int original_rank = input_tensor.logical_shape().rank();
 

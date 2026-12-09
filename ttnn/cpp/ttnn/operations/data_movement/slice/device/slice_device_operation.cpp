@@ -331,7 +331,7 @@ SliceDeviceOperation::spec_return_value_t SliceDeviceOperation::compute_output_s
     ttnn::Shape output_tensor_shape(std::move(out_shape));
 
     // Synthesize shard spec for sharded-no-spec output: scale from input spec when layouts match,
-    // else fall back to generate_transpose_shard_spec for a fresh full-grid spec.
+    // else fall back to generate_transpose_shard_spec for a freshly synthesized spec.
     auto output_mem_config = args.output_mem_config;
     // Only an output config that was defaulted from the input may be rescaled; an explicitly supplied
     // config is honored verbatim even if it happens to equal the input's.
@@ -364,6 +364,7 @@ SliceDeviceOperation::spec_return_value_t SliceDeviceOperation::compute_output_s
         std::optional<tt::tt_metal::ShardSpec> derived;
         if (input_tensor.is_sharded() && input_tensor.memory_config().shard_spec().has_value() &&
             input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout() &&
+            input_tensor.memory_config().buffer_type() == output_mem_config.buffer_type() &&
             input_tensor.logical_shape().rank() == output_tensor_shape.rank()) {
             auto adjusted = ttnn::operations::data_movement::transpose::adjust_shard_spec_to_shape(
                 *input_tensor.memory_config().shard_spec(), input_tensor.logical_shape(), output_tensor_shape);
@@ -380,7 +381,7 @@ SliceDeviceOperation::spec_return_value_t SliceDeviceOperation::compute_output_s
         }
         if (!derived.has_value()) {
             derived = ttnn::operations::data_movement::transpose::generate_transpose_shard_spec(
-                input_tensor, output_tensor_shape, output_mem_config.memory_layout());
+                input_tensor, output_tensor_shape, output_mem_config.memory_layout(), output_mem_config.buffer_type());
         }
         output_mem_config =
             tt::tt_metal::MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), derived);
@@ -525,6 +526,18 @@ ttsl::hash::hash_t SliceDeviceOperation::compute_program_hash(
         output_spec.layout(),
         output_spec.data_type(),
         output_spec.memory_config());
+
+    // On Quasar the tile program can batch or not depending on the L1 that is free when it is built, so two
+    // calls with the same specs can need different programs. The tile count is taken from the tensor the
+    // program will write, as the factory takes it.
+    const auto& destination_padded_shape = tensor_args.preallocated_output.has_value()
+                                               ? tensor_args.preallocated_output->padded_shape()
+                                               : output_spec.padded_shape();
+    const bool tile_program_batches =
+        std::holds_alternative<SliceTileProgramFactory>(factory) &&
+        SliceTileProgramFactory::batches_tiles(
+            operation_attributes, input, destination_padded_shape.volume() / tt::constants::TILE_HW);
+    hash = ttsl::hash::hash_objects(hash, tile_program_batches);
 
     // compute_output_specs derives the spec above from operation_attributes.output_mem_config, but
     // create_output_tensors hands the program the caller's tensor verbatim when one is supplied, and
