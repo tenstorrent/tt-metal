@@ -1,11 +1,9 @@
 #!/bin/bash
 # run1549b.sh <arm label> <budget s, at most 570>|check <plan> [<optional plan>|-]
-# One blx04 broker job of task #1549 (a copy of run1513.sh, names changed; the plan is the list of decode arms): one load as arm O of task 1513, no clip rendered,
-# the reference latent of Mystic seed 44 through the device VAE decode once per arm (drive_t1549.py). What follows is task 1513's text:
-# the tree's Euler, which is what serving runs). A copy of task #1430's run1430.sh, names changed only, on the
-# ltx-rt head f0920c13c067. One model load, then the plan's clips (drive_t1549.py; arms in task 1430's RULE-1430-ADDENDUM.txt B):
-# the start-picture job (case ex4) and the first+last job (case ex4fl), 10 s (243 frames) or 4 s (97), 1344x768, kept
-# as lossless yuv420p frames. The served arm runs under serving's own sampler file ($D/h3_sampler.py, a copy).
+# One device broker job: one model load as serving's worker loads it, then the plan's arms (the driver named by DRIVER
+# below): saved latents through the device VAE decode, and in the B driver one start-picture clip (case ex4st, 4 s,
+# 97 frames, 1344x768) on the tree's Euler, which is what serving runs, under serving's own sampler file
+# ($D/h3_sampler.py, a copy). Decodes are kept as planar yuv420 frames.
 #   label mys  served Mystic (0.25): /home/sulphur/models/v1/v1tm025.safetensors (layout comfy_pruned), read only.
 #   label m75  Mystic at 0.75:       /home/sulphur/models/v1/v1tm.safetensors (layout comfy_pruned), read only.
 # Load, as serving's worker: H3_SOL_ATTN=0, MINIMAX_H3_QKV_MM_FIDELITY=hifi2, MINIMAX_H3_AGMM_MODE=balanced,

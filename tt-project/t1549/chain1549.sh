@@ -1,8 +1,8 @@
 #!/bin/bash
 # chain1549.sh <name> <label> <plan> [<optional plan>|-] [<max jobs, default 2>]
-# A copy of task #1513's chain1513.sh (names changed; the not-before wait removed; 2 jobs at most, the spec's cap) for task #1549:
-# the decode arms of drive_t1549.py on the reference latent of Mystic seed 44. One named job of task #1549 on blx04's broker:
-# run1549.sh <label> 570 <plan> <optional plan> (600 s, preemptable). A job that kept only part of its plan (exit 7),
+# One named chain of device jobs through the box's broker, 2 jobs at most: the decode arms of the plan on saved latents.
+# A job is <job script> <label> 570 <plan> <optional plan> (600 s, preemptable); the job script is run1549.sh, or the one
+# T1549_RUN names, on the tree copy T1549_TREE_DIR names. A job that kept only part of its plan (exit 7),
 # or that a preempt or a kill ended, is followed by one more that renders the rest (the driver skips kept clips),
 # while the task's cap of jobs (CAP below) allows. A job cancelled or expired in the queue never started and is no try; nor is
 # one the broker ended or lost before our script printed a line, up to 3 times a chain.
@@ -23,7 +23,7 @@ echo $$ > $PIDF
 # This task's own cap, counted over every chain's .ran file (the spec sets none; each job is 600 s at most).
 CAP=${T1549_CAP:-2}
 TO=${T1549_TIMEOUT:-600}  # the broker timeout of a job (at most 600 s); the script gets 30 s less
-SHA=$(cat /home/smarton/fasth3/data/t1549/tree-8e3d4329a8e5/COMMIT); TREE="ltx-rt"; RUN=run1549.sh
+SHA=$(cat ${T1549_TREE_DIR:-/home/smarton/fasth3/data/t1549/tree-8e3d4329a8e5}/COMMIT); TREE="ltx-rt"; RUN=${T1549_RUN:-run1549.sh}
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true
 CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=1000; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=1

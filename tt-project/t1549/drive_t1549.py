@@ -1,7 +1,7 @@
 # READY1549
-"""Task #1549: the device VAE decode of saved latents with the head's default decoder fidelity (HiFi4 on every job but
+"""The device VAE decode of saved latents with the head's default decoder fidelity (HiFi4 on every job but
 first + last jobs) and with the off value (H3_VAE_DECODER_MM_FIDELITY=off, each op's own fidelity, the served bytes).
-No clip is rendered. run1549.sh copies this file beside the minimax_h3 tests and runs it under pytest in one blx04
+No clip is rendered. run1549.sh copies this file beside the minimax_h3 tests and runs it under pytest in one device
 broker job. A plan item is <latent>:<mode>:<decodes>[:<tag>]; the first decode of an untagged arm is kept (<arm>.yuv,
 planar yuv420); each decode records its seconds, crc32, profile and the programs it added. `warm` is the pipeline's own
 decode warm-up of the 1344x768 canvas, served variant then HiFi4 variant. A kept arm (<arm>.json) is skipped by a

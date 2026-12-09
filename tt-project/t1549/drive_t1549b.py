@@ -1,5 +1,5 @@
 # READY1549
-"""Task #1549, job B (the head to be pushed): one model load of served Mystic, then, in the plan's order:
+"""Job B (the head to be pushed): one model load of served Mystic, then, in the plan's order:
   warmvae   the pipeline's own decode warm-up (`_warm_vae_decode`), cut to a subset of its canvases for time: the canvas
             that decodes a full wave, 1344x768, and the canvases the loop reaches in its first T1549_WARM_S seconds.
             Each kept canvas is decoded as `_warm_decode` does (served variant, then HiFi4), timed apart, with the
@@ -13,7 +13,7 @@
             decoder blocks alone (sdpa, attn = to_qkv + to_out, ff = ff1 + ff2). The first decode of an untagged arm
             is kept (<arm>.yuv, planar yuv420); each decode records seconds, crc32, profile and programs added.
 An arm that raises is recorded (<arm>.err.json) and the next one runs. run1549b.sh copies this file beside the
-minimax_h3 tests and runs it under pytest in one blx04 broker job."""
+minimax_h3 tests and runs it under pytest in one device broker job."""
 
 import hashlib
 import importlib.util

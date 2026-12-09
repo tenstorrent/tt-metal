@@ -1,7 +1,7 @@
 #!/bin/bash
-# Task 1549: submit chain cB (job B, the last of the task's two blx04 jobs) once the blx04 pause is lifted.
+# Submit chain cB (job B, the last of the task's two device jobs) once the box's pause is lifted.
 # Mechanical: run it from a worker run (ttp detach needs the run folder). Exit 0: the chain is started (or was);
-# 75: blx04 is not ready; any other: a check failed and the line says which (that wake needs standard tier).
+# 75: the box is not ready; any other: a check failed and the line says which (that wake needs standard tier).
 set -u
 P=/home/smarton/fasth3/tt-metal/tt-project; D=$P/worktrees/t1549/tt-project/t1549; L=$P/worktrees/t1549-land
 PLAN=$(cat $D/plan-cB.txt)

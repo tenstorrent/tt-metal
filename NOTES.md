@@ -264,3 +264,17 @@
   ba296b215de653fbed0076d0a75e3e1915e176db to origin/ltx-rt. `landed:` note written; note to sulphur 176ca73a31b4fe5a;
   obligation o569 receipt recorded. Nothing is left on this task but the hand-off (result.json of run 5998).
 - Follow-up proposed in the hand-off: HiFi4 on the attention only (SDPA + to_qkv + to_out), from PARTIAL-1549.txt.
+
+## 2026-12-09 00:25 EST (run 5998): hand-off check send-back, drivers tidied; order o634
+
+- The scripts as broker jobs 282 and 341 ran them are at commit d75b3d59c9e2 (`git show d75b3d59c9e2:tt-project/t1549/<file>`).
+  The commit after it changes no step of them: chain1549b.sh is now a 5-line wrapper of chain1549.sh (tree copy and job
+  script from T1549_TREE_DIR and T1549_RUN; with job B's two values put in, the text equals the chain that job 341 ran,
+  checked with diff), and the header comments of the chain, job, drive and submit scripts say what each does
+  without task ids or the box's name.
+- Left as they are, answered in the hand-off: blx04-submit.sh (the project's template, "change only the names marked"),
+  the helpers that drive_t1549.py and drive_t1549b.py share (the drivers are the record of the two jobs; a rewrite could
+  not be run, the task's two device jobs are used), the names ROWS-1549.txt and ROWS-1546.txt in post1549.py's comments
+  (they are file names), helper names that also exist in unrelated files of the tree, window and threshold numbers.
+- Order o634 (user msg #4346, stop crowding blx04): nothing of this task is queued or running there (jobs 282 and 341
+  ended, chains cA and cB gone). The proposed follow-up now names exabox bh_wan_machines nodes for its device job.
