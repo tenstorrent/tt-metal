@@ -98,18 +98,32 @@ Obligation o634: progress recorded 00:47 EST; the chain reports each job (`ttp p
   about 18 min) are copying. An rc file of `ttp detach` holds the bare exit code (build1588.rc reads `2`), as the
   follower expects. Job b1 ends by itself by 01:07 EST; the chain sends b2 and so on.
 
+## State (01:15 EST 12-09, run 6038)
+- The chain of run 6014 ended rc=4: job b1-055813 (label flashon-d30b, 493 s) built all six Flash leaves
+  (transformer 36 G, text encoder 47 G, VAE decoder 4.6 G, vision tower 1.3 G, audio decoder 0.5 G, VAE encoder 0.2 G;
+  "loaded in 288.871 s") and failed at warm-up. First error line of /home/smarton/fasth3/data/t1588/chain/b1-055813.log:
+  `TT_THROW: Kernel file models/tt_dit/layers/kernels/aa_snake_reader.cpp doesn't exist in any of the searched paths!`
+  Cause: the build copy on the box has no models/, and the job's cwd is $T/out.
+- Fix: `TT_METAL_KERNEL_PATH=$W` in job1588.sh's env (commit 9a8345eecfd5), staged with `stage1588.sh small`.
+  job1593.sh and job1594.sh (other tasks' copies) need the same line: told by note at 01:12 EST, not edited by this task.
+- Chain and follower restarted in run 6038: rc files tt-project/state/runs/6038/chain1588.rc and ready1588.rc, logs beside
+  them. Job b1-061004 started 01:10:38 EST (label flashon-d30b, leaves on disk, warm + clip); the proof job p1 follows.
+- weights1588c (the two adapters, 4 G by rsync) still runs in run 6014: tt-project/state/runs/6014/weights1588c.rc.
+- Coordinator 01:10 EST: READY text names the lane's first job (task 1574's Flash 10 s lengths): line added to READY.tmpl.
+- Order o634 addition of 01:10 EST (user msg #4386, f201 and ltxserver): does not touch this lane; nothing changed for it.
+
 ## Next step (a wake after `ready1588` ends)
-0. `cat tt-project/state/runs/6014/ready1588.rc; tail -n 2 tt-project/state/runs/6014/ready1588.log`.
+0. `cat tt-project/state/runs/6038/ready1588.rc; tail -n 2 tt-project/state/runs/6038/ready1588.log`.
    READY_OK: copy /home/smarton/fasth3/data/t1588/READY to tt-project/t1588/READY (tp-commit), post
    `ttp note "ROWS: ..."` from ROWS.txt, `ttp obligation receipt o634 "<evidence>"`, then steps 4 and 5 below.
    READY_NO: steps 1 to 3 below by hand.
-1. `cat tt-project/state/runs/6014/chain1588.rc; tail -n 5 tt-project/state/runs/6014/chain1588.log`.
+1. `cat tt-project/state/runs/6038/chain1588.rc; tail -n 5 tt-project/state/runs/6038/chain1588.log`.
    rc 0: read /home/smarton/fasth3/data/t1588/ROWS.txt. rc 3: markers or import check (tmp/check.out on the box).
    rc 4 or 5: read the last /home/smarton/fasth3/data/t1588/chain/<tag>.log (first error line + last 20 lines).
 2. ROWS: twin is blx04 job 343 on tree 14036f3c9c2f (two commits before the tip; look once under
    /home/smarton/fasth3/data/t1526/out/ for a record of ex4s-n243-f6-e-s44 with tree ba296b215de6 and the as-served
    env). BYTES_EQUAL -> `ttp note "ROWS: ..."`. BYTES_DIFFER -> the picture rows of the Flash rule file
-   (look in tt-project/t1445/) beside the twin's. The proof clip's call_s only with the box's 1-minute load from the
+   (tt-project/t1584/NOTES.md line 52 on, correction at line 143; rows by tt-project/t1526/qual1526.sh through fasth3-cpu on blx04) beside the twin's. The proof clip's call_s only with the box's 1-minute load from the
    job's start line (`load a b c`); over 16: one more proof job. Never beside blx04 seconds.
 3. READY: write the text (commit ba296b215de6, tree + build f1d42f712847, weights and markers, leaves built, proof
    row, the command line below, exit codes 0/7/75/6, out/<label>/, jobs/<tag>/flash.log, tasks/<file> with KEY=VALUE

@@ -3,6 +3,7 @@ commit: ltx-rt ba296b215de653fbed0076d0a75e3e1915e176db (Python tree tree-ba296b
 weights, sha256 equal to blx04's lists: models/flash/fl2va_bf16 (HyperFlow Flash, 26 G); models/minimax-h3 text_encoder, vae, audio_vae, processor, tokenizer, scheduler, audio_scheduler and the index files (73 G). The base H3 transformer and the LightX2V and HyperFlow 8-step adapters are in only once DONE-transformer and DONE-adapters exist in the folder.
 cache leaves: cache/dit/minimax-h3, built on this box for the Flash 10 s 1344x768 first + last clip. Another model or shape builds its leaves in its first jobs: name the env file build.env (T1588_BUILD=1) or put that line in your own.
 proof: @PROOF@
+first job on this lane once READY: task 1574's Flash 10 s lengths (coordinator's order of 01:10 EST 12-09).
 one device job, from blx04 (a direct run under the shared lock, no reset, 150 to 570 s, it ends by itself):
   ttp lock yyz2-d30u08 -- ssh -o BatchMode=yes yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/bin/job1588.sh flash <tag> <budget s> <label> <plan> [<env file under tasks/>]
   example: ... job1588.sh flash t1574-a 570 flashon-t1574 wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44
