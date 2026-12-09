@@ -47,7 +47,7 @@ IMAGES = [(56, 84), (130, 50), (56, 84)]
 # and 2), then a third video with three independent blocks (4, 4 and 1). All are over the smallest frames a video may
 # have (`MIN_CHUNK_TOKENS`).
 VIDEO_IMAGE = (168, 196)
-VIDEOS = [(7, 168, 196), (6, 196, 224), (9, 168, 196)]
+VIDEOS = [(7, 168, 196), (6, 196, 224), (9, 196, 224)]
 VIDEO_FPS = 8.0
 # Relative RMSE of a video chunk against the fp32 reference, or the bf16 reference's own if that is larger. On a few
 # small chunks of noise frames the fp32 reference is so sensitive that the bf16 reference is 27-40% off it (the device
