@@ -91,14 +91,27 @@ class _Writer:
         self.dev, self.s, self.rm, self.write_mask = dev, chain.s, rm, write_mask
 
 
+def draft_chain(model):
+    """The MTP draft layer's QSA chain = the last QSA mixer (``g1_dev_v2.qsa_chains``)."""
+    return [layer.mix for layer in [*model.layers, model.draft.layer] if layer.kind == "qsa"][-1].chain
+
+
 class DraftZero:
+    def __new__(cls, model, io, lanes_per_pair: int | None = None):
+        """The pool format of the draft chain picks the writer (D-621, the shipped pool is raw fp8 e4m3): bf16 = this class (P1's chunk writer); e4m3 = ``draft_zero_e4m3.DraftZeroE4M3`` (W2 ``kv_quant_rows`` with a zero
+        source), same interface.  A chain without a ``layout`` predates P2: bf16."""
+        if cls is DraftZero and getattr(getattr(draft_chain(model), "layout", None), "fmt", "bf16") == "e4m3":
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn import draft_zero_e4m3
+
+            cls = draft_zero_e4m3.DraftZeroE4M3
+        return super().__new__(cls)
+
     def __init__(self, model, io, lanes_per_pair: int | None = None):
         """``model`` = the ``MtpV2Model`` (its draft layer's QSA chain is the pool zeroed), ``io`` = the prefill's ``MeshIO`` (mesh, chips, the persistent owner-flag rows).  ``lanes_per_pair``: pair-local users of the
         static slab layout (the paged layout takes them from ``PagedKV.where``); default = the SlotTable's ``lanes / 2``.
         """
         self.io, self.dev, self.chips = io, io.mesh, tuple(io.chips)
-        qsa = [layer.mix for layer in [*model.layers, model.draft.layer] if layer.kind == "qsa"]
-        self.chain = qsa[-1].chain  # the draft layer is the last QSA mixer (``g1_dev_v2.qsa_chains``)
+        self.chain = draft_chain(model)
         self.paged = getattr(model, "paged", None)
         self.wd, self.hd = int(self.chain.kv_cols), int(self.chain.s.head_dim)
         if self.wd != 2 * self.hd and self.wd != ksp.KV_WIDTH:
