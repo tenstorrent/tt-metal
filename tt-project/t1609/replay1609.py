@@ -125,19 +125,18 @@ def inputs(dt):
     rel = lambda p, q: float((p.double() - q.double()).norm() / q.double().norm())  # noqa: E731
     note["x_bf16_vs_f32"] = rel(b["x"], f32["x"])
     note["xa_bf16_vs_f32"] = rel(b["xa"], f32["xa"])
+    # timestep is stored as the pipeline passed it (its dtype kept); r was stored as float32: it takes the
+    # timestep's dtype when that keeps its value, as the pipeline builds both the same way
     ts, r = lay["timestep"], lay["endpoint_timestep"]
-    for key, name in (("timestep", "ts"), ("r", "r")):
-        t = b.get(key)
-        if t is None:
-            continue
-        as_bf16 = bool(torch.equal(t.to(BF16).float(), t.float()))
-        note[f"{name}_bf16_exact"] = as_bf16
-        note[f"{name}_values"] = [float(v) for v in t.flatten().tolist()[:6]]
-        val = t.to(BF16) if as_bf16 else t.float()
-        if key == "timestep":
-            ts = val.reshape(lay["timestep"].shape)
-        else:
-            r = val.reshape(lay["endpoint_timestep"].shape)
+    t = b.get("timestep")
+    if t is not None and t.numel() == ts.numel():
+        ts = t.reshape(ts.shape)
+    note["ts_dtype"], note["ts_values"] = str(ts.dtype), [float(v) for v in ts.flatten().tolist()[:6]]
+    t = b.get("r")
+    if t is not None and t.numel() == r.numel():
+        same = bool(torch.equal(t.to(ts.dtype).float(), t.float()))
+        r = (t.to(ts.dtype) if same else t.float()).reshape(r.shape)
+    note["r_dtype"], note["r_values"] = str(r.dtype), [float(v) for v in r.flatten().tolist()[:6]]
     return lay, b["x"], b["xa"], ts, r, b, note
 
 
