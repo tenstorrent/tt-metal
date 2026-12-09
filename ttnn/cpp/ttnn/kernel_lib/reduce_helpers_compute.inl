@@ -704,32 +704,6 @@ ALWI void restore_reduce_after_post_op(uint32_t input_dfb_id, uint32_t scaler_df
     }
 }
 
-// MAX REDUCE_ROW, partial last W-tile. Blackhole's reduce LLK gives every data face scaler face 0 (tt-metal
-// #60736), so a partial scaler can no longer zero the padded face columns: reduce_tile on that tile would let the
-// padding into the max. Mask the tile with the partial scaler instead (row-broadcast multiply: padding becomes 0,
-// as the scaler used to make it), collapse it on the SFPU (row result in column 0, like reduce_tile), and max it
-// into dst_idx when dst_idx already holds earlier tiles of the row. Then re-arm reduce_tile for the next row.
-template <PoolType reduce_type, ReduceDim reduce_dim>
-ALWI void max_row_reduce_partial_last(
-    uint32_t input_dfb_id, uint32_t scaler_dfb_id, uint32_t in_idx, uint32_t scaler_idx, uint32_t dst_idx, bool fold) {
-    static_assert(reduce_type == PoolType::MAX && reduce_dim == ReduceDim::REDUCE_ROW);
-    constexpr DataFormat dst_fmt = DST_ACCUM_MODE ? DataFormat::Float32 : DataFormat::Float16_b;
-    const uint32_t work_dst = fold ? dst_idx + 1 : dst_idx;
-    ASSERT(work_dst < DEST_AUTO_LIMIT);
-
-    mul_bcast_rows_init(input_dfb_id, scaler_dfb_id);
-    mul_tiles_bcast_rows(input_dfb_id, scaler_dfb_id, in_idx, scaler_idx, work_dst);
-    sfpu_reduce_init<PoolType::MAX, dst_fmt>();
-    sfpu_reduce<PoolType::MAX, dst_fmt, ReduceDim::REDUCE_ROW>(work_dst, /*ct_dim=*/1, /*rt_dim=*/1);
-    if (fold) {
-        detail::sfpu_reduce_max_fold_init<dst_fmt>();
-        detail::sfpu_reduce_max_fold_tile<dst_fmt>(dst_idx, work_dst, dst_idx);
-    }
-
-    UNPACK((llk_unpack_AB_reduce_init<reduce_type, reduce_dim>(input_dfb_id, scaler_dfb_id)));
-    MATH((llk_math_reduce_init<reduce_type, reduce_dim, DST_ACCUM_MODE, MATH_FIDELITY>(input_dfb_id, scaler_dfb_id)));
-}
-
 template <typename AccumulateT>
 ALWI constexpr uint32_t get_dst_index(const AccumulateT& accumulate) {
     if constexpr (is_accumulate_v<AccumulateT>) {
@@ -1205,24 +1179,6 @@ ALWI void reduce(
                     } else {
                         // Last W-tile picks up the partial scaler when one was prepared by the reader.
                         const uint32_t scaler_idx = (wt == Wt - 1) ? partial_scaler.partial_scaler_idx() : 0;
-                        if constexpr (reduce_type == PoolType::MAX) {
-                            if (partial_scaler.use_partial && wt == Wt - 1) {
-                                // dst_idx holds earlier tiles of this row, or a reloaded accumulator.
-                                const bool fold = wt > 0 || !detail::sfpu_is_first_tile(0, accumulate);
-                                if constexpr (waits_per_tile(input_policy)) {
-                                    input_dfb.wait_front(onetile);
-                                }
-                                const uint32_t in_idx = waits_per_tile(input_policy) ? 0
-                                                        : waits_bulk(input_policy)   ? wt
-                                                                                     : wt + index_offset;
-                                max_row_reduce_partial_last<reduce_type, reduce_dim>(
-                                    input_dfb_id, scaler_dfb_id, in_idx, scaler_idx, dst_idx, fold);
-                                if constexpr (waits_per_tile(input_policy)) {
-                                    input_dfb.pop_front(onetile);
-                                }
-                                continue;
-                            }
-                        }
                         if constexpr (waits_per_tile(input_policy)) {
                             // One-at-a-time: wait/pop per tile
                             input_dfb.wait_front(onetile);
