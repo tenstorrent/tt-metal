@@ -38,6 +38,8 @@ class TorchImportVisitor(ast.NodeVisitor):
         self.generic_visit(node)
         self.scope_level -= 1
 
+    visit_AsyncFunctionDef = visit_FunctionDef
+
     def visit_ClassDef(self, node):
         self.scope_level += 1
         self.generic_visit(node)

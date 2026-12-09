@@ -40,3 +40,7 @@ def test_non_torch_packages_are_not_reported(tmp_path, src):
 
 def test_function_local_import_is_allowed(tmp_path):
     assert imports(tmp_path, "def f():\n    import torch.nn as nn\n    return nn\n") == []
+
+
+def test_async_function_local_imports_are_allowed(tmp_path):
+    assert imports(tmp_path, "async def f():\n    import torch.nn as nn\n    from torch.nn import Linear\n") == []
