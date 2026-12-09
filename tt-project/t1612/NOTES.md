@@ -183,3 +183,53 @@ Next step (a wake once chain1612d.log says HF_ROWS_READY or either chain ended):
 4. Flash low-res rows from c21u08 job 2 (seed 44 text and start picture).
 5. TABLE.txt: main table's seconds and picture columns from the new boxes, NOT KNOWN, FILES, JOBS; say what changed.
 6. `ttp obligation progress o639` every 2 h at most apart; `ttp obligation receipt o639` once the table is whole.
+
+## State at 04:42 EST 12-09 (run 6165)
+
+Done in this run:
+- Both chains were past their rows (`FLASH_ROWS_READY`, `HF_ROWS_READY`); only the raw rsync of the lossless frames
+  was left (1.7 MB/s from yyz2-d30u08, 0.9 MB/s from yyz2-c21u08: about 44 and 94 more minutes). Stopped both with
+  `ttp detach --stop chain1612 / chain1612d` and replaced the raw copy by route L: `lane1612.py pack` on the lane host
+  (lossless x264 qp 0 through PyAV, 3.7 s and about 100 MB a clip, sha256 of the .yuv beside it), rsync of the .mkv,
+  `lane1612.py unpack` on blx04 through fasth3-cpu (writes the .yuv only when its sha256 matches; round trip tested
+  byte-equal on `t1612-hf-hmos-n243-f8-t-s42`).
+- Seconds, tree a29b7b89691c, warm, warm-ups dropped (`seconds1612.py`, rows in
+  `/home/smarton/fasth3/data/t1612/measure/seconds.json`; ROWS note and o639 progress note at about 04:10 EST):
+  - 8-step, yyz2-d30u08, text seeds 42/44, load 6-8: as served 20.01 (20.04 / 19.98) = enc 0.10 + set-up 0.05 +
+    8 x 2.25 + audio 0.06 + decode 1.76 (device 0.69, joining 0.01) + other 0.07; low-res first 2 17.11 (17.12 / 17.09)
+    = set-up 0.18+0.13 + 2 x 0.70 + 6 x 2.25 + decode 1.75 + other 0.06 (-2.90 s); Sol last 5 16.23 (16.23 / 16.24) =
+    set-up 0.08+0.03 + 3 x 2.26 + 5 x 1.49 + decode 1.76 + other 0.06 (-3.78 s).
+  - 8-step, yyz2-d30u08, start picture seeds 42/43 (noise 8373e3a6, 43ac775f), load 5-8: as served 20.73
+    (20.93 / 20.54; 8 x 2.30), low-res 17.77 (17.74 / 17.81; 2 x 0.76 + 6 x 2.30), Sol 16.62 (16.75 / 16.49;
+    3 x 2.30 + 5 x 1.49); residue 0.15-0.24 s.
+  - Flash, yyz2-d30u08, text seeds 42/44, load 16-28: default 73728 14.21 (14.16 / 14.26; 6 x 2.04, decode 1.75),
+    decoder fidelity off 13.76 (decode 1.27), padded to 76800 14.76 (6 x 2.12).
+  - Flash, yyz2-c21u08, load 28-38: default 14.20, fidelity off 13.73, 76800 14.72, start picture at 75776 15.10
+    (15.40 / 14.97 / 14.92; 6 x 2.13). Flash low-res first 2, seed 44, one clip each, load 33-35: text 11.88
+    (2 x 0.65 + 4 x 2.03; -2.35 s against 14.23), start picture 12.81 (2 x 0.71 + 4 x 2.13; -2.11 s against 14.92).
+- `measure1612.py measure` now also writes the Flash low-res same-noise pairs of seed 44 and ends with
+  `MEASURE1612_DONE`.
+
+Running, detached: `post1612` (`tt-project/t1612/post1612.sh`, started 04:39 EST, pid 325962; log and rc
+`tt-project/state/runs/6165/post1612.log`, `.rc`). It packs and fetches the 15 missing clips (8 of the 8-step from
+yyz2-d30u08, 7 Flash text from yyz2-c21u08), runs `measure1612.py psnr` on each lane host's CPUs, then on blx04
+`measure1612.py measure` (log `/home/smarton/fasth3/data/t1612/measure/measure.log`) and
+`fasth3-score --list .../measure/vb.list` (log `score.log`), merges the PSNR files into `measure/psnr.json` and ends with
+`POST_DONE` (rc 0) or `POST_FAIL` (rc 1; `MISSING <stem>` lines name what did not arrive). A rerun skips what exists.
+
+Files of ours on the lane hosts (inside our lane folders only; remove after POST_DONE):
+`/mnt/raid/smarton/fasth3-d30u08/tmp/m1612`, `/mnt/raid/smarton/fasth3-d30u08/out/t1612-hf/ll` (about 0.8 GB),
+`/mnt/raid/smarton/fasth3-c21u08/tmp/m1612`, `/mnt/raid/smarton/fasth3-c21u08/out/t1612-flash/ll` (about 0.7 GB).
+On blx04 the packed copies are in `<out>/ll` beside `frames` (remove too once the frames are whole).
+
+Next step (the wake once post1612.rc exists):
+1. `tail -30 tt-project/state/runs/6165/post1612.log`. POST_FAIL with MISSING: rerun `bash tt-project/t1612/post1612.sh`
+   detached. `SCORE rc=75` (no scoring route): hand off `waiting` with `retry_when`
+   `tt-project/harness/bin/fasth3-score-bean up`, then `fasth3-score --list /home/smarton/fasth3/data/t1612/measure/vb.list`.
+2. Read `measure/rows.json` (first: flicker static text / leaves, sharp, luma; bg: background against 8-step as served),
+   `measure/psnr.json`, the `VB {json}` lines of `measure/vb/*.log`; look at the pairs under
+   `/home/smarton/fasth3/private/sol-vs-flash/head-a29b7b89691c/pairs/` (stills of a few frames, side by side).
+3. TABLE.txt: picture columns of the main table from these clips (seeds 42, 43 twins for Flash's flicker 1.43/0.67 and
+   0.49/0.29; background against dense; PSNR/PCC; VBench), NOT KNOWN, FILES, JOBS; say what changed at the top.
+4. `ttp note "ROWS: ..."` for the picture rows; `ttp obligation receipt o639 "<evidence>"` once the table is whole.
+5. Remove the lane `ll` and `tmp/m1612` folders and the local `ll` folders.

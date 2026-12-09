@@ -59,6 +59,15 @@ def measure():
     m.ROOT, m.PRIV, m.ARMS, m.SEEDS = ROOT, PRIV, ARMS, SEEDS
     ROOT.mkdir(parents=True, exist_ok=True)
     m.main()
+    # Flash low-res exists on seed 44 only: its same-noise pair is against Flash at the author's length (left)
+    rows = json.loads((ROOT / "rows.json").read_text())
+    for kind in ("pic", "text"):
+        a, b = (rows.get("%s/%s/s44" % (arm, kind), {}).get("clip") for arm in ("flash-authorlen", "flash-lowres"))
+        if a and b:
+            out = PRIV / "pairs" / ("flash-authorlen-left-flash-lowres-right-%s-s44.mp4" % kind)
+            pair = m.video([a, b], m.stack(0) + "[l];" + m.stack(1) + "[r];[l][r]hstack=inputs=2", out)
+            print("PAIR", out.name, bool(pair), flush=True)
+    print("MEASURE1612_DONE", flush=True)
 
 
 def psnr():
