@@ -24,12 +24,20 @@ _TORCH_DTYPE = {ttnn.float32: torch.float32, ttnn.int32: torch.int32}
 
 
 def _element(dtype, value):
-    """e = cast_T(value) as a 0-d tensor, converted once from the exact value.
+    """e = cast_T(value) as a 0-d tensor, converted once from the exact value (a float32 denormal
+    flushed to signed zero, as ttnn.fill does).
 
     torch's int64 -> float32 cast rounds once; float(int) would round twice.
     """
     source = torch.float64 if isinstance(value, float) else torch.int64
-    return torch.tensor(value, dtype=source).to(_TORCH_DTYPE[dtype])
+    e = torch.tensor(value, dtype=source).to(_TORCH_DTYPE[dtype])
+    return _ftz(e) if e.dtype == torch.float32 else e
+
+
+def _ftz(t):
+    """ttnn.fill's float32 rule (Refinement 6): a denormal is flushed to a zero of its sign."""
+    tiny = torch.finfo(torch.float32).tiny
+    return torch.where((t != 0) & (t.abs() < tiny), torch.copysign(torch.zeros_like(t), t), t)
 
 
 def _bits(tensor):

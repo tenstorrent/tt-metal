@@ -12,9 +12,10 @@ supplies shape, dtype, layout and (by default) placement only. The call forms ar
   T's range is refused with ValueError before anything is dispatched.
 - gen_fill(x, v[, memory_config=mc]): a new tensor of x's shape, dtype and layout is allocated
   in mc (default: x's memory config) and returned, holding the value ttnn.fill gives: a float
-  for an integer tensor truncates toward zero, an integer wraps into an unsigned dtype, and
-  bfloat16 keeps the upper 16 bits of the float32 value (as ttnn.fill does, -0.0 gives +0.0
-  and NaN gives 0x7f80).
+  for an integer tensor truncates toward zero, an integer wraps into uint32 (uint16 refuses a
+  value outside [0, 65535], as ttnn.fill does), a float32 denormal is flushed to zero (signed for
+  float32, +0.0 for bfloat16), and bfloat16 keeps the upper 16 bits of the float32 value (as
+  ttnn.fill does, -0.0 gives +0.0 and NaN gives 0x7f80). See fill_bits().
 """
 
 from __future__ import annotations
@@ -113,7 +114,7 @@ _FLOAT_DTYPES = (ttnn.float32, ttnn.bfloat16)
 _INT_DTYPES = {
     ttnn.int32: (32, INT32_MIN, INT32_MAX),
     ttnn.uint32: (32, INT32_MIN, 2**32 - 1),
-    ttnn.uint16: (16, -(2**15), 2**16 - 1),
+    ttnn.uint16: (16, 0, 2**16 - 1),  # ttnn.fill refuses a negative value for uint16 (RuntimeError)
 }
 _STRICT_INT_RANGE = {ttnn.int32: (INT32_MIN, INT32_MAX), ttnn.uint32: (0, 2**32 - 1), ttnn.uint16: (0, 2**16 - 1)}
 
@@ -131,6 +132,11 @@ def _placement(memory_config) -> str:
 # Integer dtypes ttnn.fill itself refuses, with this message (a RuntimeError; UnsupportedAxisValue is
 # one, via NotImplementedError), so a caller matching ttnn.fill's error text matches gen_fill's.
 _REFUSED_INT_DTYPES = (ttnn.int8, ttnn.uint8)
+
+
+class FillValueOutOfRange(ValueError, RuntimeError):
+    """A fill value outside T's range: a ValueError (gen_fill's contract) and a RuntimeError (what
+    ttnn.fill raises for a uint16 fill value outside [0, 65535])."""
 
 
 def _check_integer_dtype(dtype):
@@ -161,10 +167,16 @@ def _check_fill_value(dtype, fill_value, strict):
         if isinstance(fill_value, float):
             if strict:
                 raise ValueError(f"gen_fill: a float fill_value cannot fill a {dtype} tensor")
+            if dtype == ttnn.uint16:
+                # ttnn.fill: as_int = (int)(float)v (NaN / out of int32 -> INT32_MIN), refused unless
+                # 0 <= as_int <= 65535.
+                as_int = _float_to_int32(_float32_of(fill_value))
+                if not 0 <= as_int <= 2**16 - 1:
+                    raise FillValueOutOfRange(f"gen_fill: FILL value {as_int} out of range for UInt16")
             return
         low, high = _STRICT_INT_RANGE[dtype] if strict else _INT_DTYPES[dtype][1:]
         if not low <= fill_value <= high:
-            raise ValueError(f"gen_fill: fill_value {fill_value} is outside the {dtype} range")
+            raise FillValueOutOfRange(f"gen_fill: fill_value {fill_value} is outside the {dtype} range")
         return
     if isinstance(fill_value, int):
         if abs(fill_value) > _FLT_MAX_INT:
@@ -278,27 +290,55 @@ def _float32_bits_of(fill_value) -> int:
     return _float_bits(fill_value)
 
 
+def _float32_of(fill_value) -> float:
+    return struct.unpack("<f", struct.pack("<I", _float32_bits_of(fill_value)))[0]
+
+
+def _float_to_int32(f32: float) -> int:
+    """C (int32_t)f: truncation toward zero; NaN or out of range gives INT32_MIN (x86 indefinite)."""
+    if not math.isfinite(f32) or not INT32_MIN <= math.trunc(f32) <= INT32_MAX:
+        return INT32_MIN
+    return math.trunc(f32)
+
+
 def _float_to_int_bits(dtype, fill_value: float) -> int:
-    """ttnn.fill's float -> integer conversion: float32 first, then truncation toward zero; a
-    value outside the destination's range (or NaN) gives the integer-indefinite 0x80000000."""
-    bits, low, high = _INT_DTYPES[dtype]
-    f32 = struct.unpack("<f", struct.pack("<I", _float32_bits_of(fill_value)))[0]
-    if not math.isfinite(f32) or not low <= math.trunc(f32) <= high:
-        return 0x80000000 & ((1 << bits) - 1)
-    return math.trunc(f32) & ((1 << bits) - 1)
+    """ttnn.fill's float -> integer conversion, measured black-box (Refinement 6): the value is
+    rounded to float32 and truncated toward zero.
+    - int32 (and uint16, whose range validate() already enforced): (int32_t)f, NaN / out of range
+      gives 0x80000000.
+    - uint32: (int64_t)f kept to its low 32 bits (wraps modulo 2**32: -1.0 -> 0xffffffff,
+      1e10 -> 0x540be400, 4294967295.0 -> 0); NaN, +-inf and |f| >= 2**63 give 0."""
+    bits = _INT_DTYPES[dtype][0]
+    f32 = _float32_of(fill_value)
+    if dtype == ttnn.uint32:
+        if not math.isfinite(f32) or abs(math.trunc(f32)) >= 2**63:
+            return 0
+        return math.trunc(f32) & 0xFFFFFFFF
+    return _float_to_int32(f32) & ((1 << bits) - 1)
+
+
+def _flush_denormal(word32: int) -> int:
+    """ttnn.fill flushes a float32 denormal (exponent field 0) to a zero of the same sign."""
+    return word32 & 0x80000000 if word32 & 0x7F800000 == 0 else word32
 
 
 def fill_bits(dtype, fill_value) -> int:
-    """The 32-bit word of e; fill_value must already have passed validate()."""
+    """The 32-bit word of e; fill_value must already have passed validate().
+
+    Float rule of ttnn.fill (measured black-box, Refinement 6): the value is rounded to float32
+    first; if that float32 is a denormal (|f| < 1.17549435e-38, exponent field 0) it is flushed to
+    zero. float32 keeps the sign (-1e-40 -> -0.0); bfloat16 never keeps the sign of a zero
+    (-1e-40 and -0.0 -> +0.0). A double that rounds up to the min normal 0x00800000 is not flushed.
+    """
     fill_value = int(fill_value) if isinstance(fill_value, bool) else fill_value
     if dtype == ttnn.float32:
-        return _float32_bits_of(fill_value)
+        return _flush_denormal(_float32_bits_of(fill_value))
     if dtype == ttnn.bfloat16:
         if isinstance(fill_value, float) and math.isnan(fill_value):
             half = 0x7F80  # what ttnn.fill writes for NaN
         else:
-            half = _float32_bits_of(fill_value) >> 16
-            half = 0 if half == 0x8000 else half  # ttnn.fill writes -0.0 as +0.0
+            word = _flush_denormal(_float32_bits_of(fill_value))
+            half = 0 if word & 0x7FFFFFFF == 0 else word >> 16  # no -0.0 in ttnn.fill's bfloat16
         return half | (half << 16)
     bits = _INT_DTYPES[dtype][0]
     if isinstance(fill_value, float):

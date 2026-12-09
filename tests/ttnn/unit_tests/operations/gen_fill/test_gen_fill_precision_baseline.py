@@ -17,8 +17,15 @@ from models.common.utility_functions import comp_allclose, comp_pcc, comp_ulp
 from ttnn.operations.gen_fill import gen_fill
 
 SHAPES = [(185,), (207,), (256,), (512,)]
-# 1.0 is the production value; 1/3 needs all 24 mantissa bits; 1e-40 is a float32 subnormal.
+# 1.0 is the production value; 1/3 needs all 24 mantissa bits; 1e-40 is a float32 subnormal,
+# which ttnn.fill (and so gen_fill, Refinement 6) flushes to +0.0.
 VALUES = [1.0, 1 / 3, 1e-40]
+
+
+def _ftz(t):
+    """ttnn.fill's float32 rule (Refinement 6): a denormal is flushed to a zero of its sign."""
+    tiny = torch.finfo(torch.float32).tiny
+    return torch.where((t != 0) & (t.abs() < tiny), torch.copysign(torch.zeros_like(t), t), t)
 
 
 def _metrics(got, want):
@@ -29,7 +36,8 @@ def _metrics(got, want):
     rms = err.pow(2).mean().sqrt().item()
     scale = want.double().abs().max().item()
     finite = torch.isfinite(want) & (want != 0)
-    ratio = got[finite].double() / want[finite].double()
+    # A flushed fill (want == 0) has no ratio; equality is then carried by bit_equal alone.
+    ratio = got[finite].double() / want[finite].double() if finite.any() else torch.ones(1, dtype=torch.float64)
     return {
         "pcc": pcc,
         "allclose": (allclose_ok, allclose_str),
@@ -64,7 +72,7 @@ def test_precision_baseline(device, shape, value):
     )
     gen_fill(x, value, output_tensor=out)
     got = ttnn.to_torch(out)
-    want = torch.tensor(value, dtype=torch.float64).to(torch.float32).expand(shape).contiguous()
+    want = _ftz(torch.tensor(value, dtype=torch.float64).to(torch.float32)).expand(shape).contiguous()
 
     m = _metrics(got, want)
     print(

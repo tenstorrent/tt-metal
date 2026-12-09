@@ -23,6 +23,12 @@ def _bits(t):
     return t.contiguous().view(torch.int32)
 
 
+def _ftz(t):
+    """ttnn.fill's float32 rule (Refinement 6): a denormal is flushed to a zero of its sign."""
+    tiny = torch.finfo(torch.float32).tiny
+    return torch.where((t != 0) & (t.abs() < tiny), torch.copysign(torch.zeros_like(t), t), t)
+
+
 def _run(device, n, values):
     x = ttnn.from_torch(
         torch.randn(n),
@@ -33,7 +39,7 @@ def _run(device, n, values):
     )
     for value in values:
         gen_fill(x, value, output_tensor=x)
-        want = torch.tensor(value, dtype=torch.float64).to(torch.float32).expand(n)
+        want = _ftz(torch.tensor(value, dtype=torch.float64).to(torch.float32)).expand(n)
         assert torch.equal(_bits(ttnn.to_torch(x)), _bits(want)), f"fill_value={value!r}"
 
 

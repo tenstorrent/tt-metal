@@ -131,7 +131,7 @@ Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (respons
 
 **Outcome**: gen_fill leaves nothing behind. The premise is inverted: the leftover belongs to stock. Measured with an observer plugin, at the start of the zeros_like tests in the tracker's id-list run: stock run (base build) has 42,496 B/bank of L1 still allocated in 16 buffers; gen run has 0 B. These are the targets and guards of 4 failed stock `ttnn.fill` neighbour tests. Reference cycles through their tracebacks keep them alive as uncollected garbage. That garbage leaves a free hole above the zeros_like target, and stock `zeros_like`'s overrun for non-default tiles lands in the hole. So the three l1 ids "pass with stock" only while it is there. Proof: a single `gc.collect()` before the zeros_like tests makes base stock fail all three, and so does `-s`. Base and slot stock fail them alone (the control), in the full file and in the id list without the plugin; the dram ids fail in every run, stock included. gen_fill passes the fill tests, so there is no garbage, and stock zeros_like overruns into guard 0 (L1 is allocated top-down), as it does on a clean allocator. After every gen_fill call form (L1, DRAM, sharded, in place, new output) the L1 allocator is a single free block again. The next allocations get the addresses of a process that never called gen_fill. In DRAM, only the cached programs' kernel binaries stay, at the top. No gen_fill code changed. Done-when bullet 1 cannot be met from gen_fill: it needs stock C++ `zeros_like` fixed for non-default tiles, or `zeros_like` routed to a generated op by the shim. These three ids are not gen_fill gaps and should leave the real-gap list.
 
-### [ ] Refinement 6 — gen_fill: bit-equal with ttnn.fill for denormal fill values
+### [x] Refinement 6 — gen_fill: bit-equal with ttnn.fill for denormal fill values
 
 **Type**: bug fix (accuracy)
 
@@ -142,3 +142,5 @@ Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (respons
 **Done when**:
 - Every value of the list gives the same bits as stock.
 - The golden suite and the unit tests pass; no device-time case that was faster than stock becomes slower.
+
+**Outcome**: host-side only (`fill_bits` / `_check_fill_value`); the kernel, the descriptor and the program cache are unchanged, so device time is unchanged. Every value of the 50-value float list (float32, bfloat16; TILE, ROW_MAJOR, L1 height-sharded, 16x32 tile) and the 56-value int list (int32, uint32, uint16; TILE, ROW_MAJOR) now gives stock's bits or stock's refusal (`test_gen_fill_bit_equal_values.py`, 14/14; 12/14 failed before the change). The rule is in the changelog.
