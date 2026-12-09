@@ -17,6 +17,7 @@ import pytest
 from click.testing import CliRunner
 
 from ttnn.distributed.tt_run import _LOGGED_ONCE
+from ttnn.distributed.tt_run import launcher as launcher_module, transport as transports
 from ttnn.distributed.ttrun import (
     main,
     parse_binding_config,
@@ -55,8 +56,8 @@ ttrun_module = importlib.import_module("ttnn.distributed.ttrun")
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 # Save the real lookups before the autouse fixture hides the native binaries from command-line tests.
-find_built_tt_run_rank = ttrun_module.find_tt_run_rank_executable
-find_built_tt_run_guard = ttrun_module.find_tt_run_guard_executable
+find_built_tt_run_rank = launcher_module.find_tt_run_rank_executable
+find_built_tt_run_guard = launcher_module.find_tt_run_guard_executable
 
 
 @pytest.fixture(autouse=True)
@@ -64,8 +65,8 @@ def _no_rank_wrapper(monkeypatch):
     """Launch lines here are compared verbatim, so they never depend on whether tt-run-rank happens to be built; the
     wrapper's own tests patch find_tt_run_rank_executable themselves. The stop grace is tt-run's default whatever the
     shell exports (tests that need another grace set it themselves)."""
-    monkeypatch.setattr(ttrun_module, "find_tt_run_rank_executable", lambda: None)
-    monkeypatch.setattr(ttrun_module, "find_tt_run_guard_executable", lambda: None)
+    monkeypatch.setattr(launcher_module, "find_tt_run_rank_executable", lambda: None)
+    monkeypatch.setattr(launcher_module, "find_tt_run_guard_executable", lambda: None)
     monkeypatch.delenv("TT_RUN_STOP_GRACE_S", raising=False)
     _LOGGED_ONCE.clear()  # each test sees the TCP choice's messages
 
@@ -626,7 +627,7 @@ class TestLegacyFlow:
 
     def test_legacy_flow_dry_run(self, runner, sample_rank_binding_yaml, monkeypatch):
         monkeypatch.setenv("TT_RUN_STOP_GRACE_S", "30")
-        monkeypatch.setattr(ttrun_module, "find_tt_run_rank_executable", lambda: "tt-run-rank")
+        monkeypatch.setattr(launcher_module, "find_tt_run_rank_executable", lambda: "tt-run-rank")
         args = ["--stop-grace", "8", "--dry-run", "--rank-binding", str(sample_rank_binding_yaml), "echo"]
         with patch("subprocess.run") as launch:
             result = runner.invoke(main, ["--transport", "tcp", *args])
@@ -1663,20 +1664,20 @@ class TestJobOwnership:
         built_guard = exe(built.with_name("tt-run-guard"))
         exe(installed / "tt-run-guard")
         exe(installed / "tt-run-rank")
-        monkeypatch.setattr(m, "find_tt_run_guard_executable", find_built_tt_run_guard)
-        monkeypatch.setattr(m, "find_tt_run_rank_executable", find_built_tt_run_rank)
-        monkeypatch.setattr(m, "ORIGINAL_CWD", empty)
+        monkeypatch.setattr(launcher_module, "find_tt_run_guard_executable", find_built_tt_run_guard)
+        monkeypatch.setattr(launcher_module, "find_tt_run_rank_executable", find_built_tt_run_rank)
+        monkeypatch.setattr(launcher_module, "ORIGINAL_CWD", empty)
         monkeypatch.chdir(empty)
         monkeypatch.setenv("PATH", str(installed))
         monkeypatch.setenv("TT_METAL_HOME", str(home))
-        assert m.find_tt_run_guard_executable() == str(built_guard.resolve())
-        assert m.find_tt_run_rank_executable() == str(built.resolve())
+        assert launcher_module.find_tt_run_guard_executable() == str(built_guard.resolve())
+        assert launcher_module.find_tt_run_rank_executable() == str(built.resolve())
         monkeypatch.delenv("TT_METAL_HOME")
-        assert m.find_tt_run_guard_executable() == str(installed / "tt-run-guard")
-        assert m.find_tt_run_rank_executable() == str(installed / "tt-run-rank")
+        assert launcher_module.find_tt_run_guard_executable() == str(installed / "tt-run-guard")
+        assert launcher_module.find_tt_run_rank_executable() == str(installed / "tt-run-rank")
         monkeypatch.setenv("PATH", str(empty))
-        assert m.find_tt_run_rank_executable() is None
-        assert m.find_signal_helper() == (None, "no tt-run-guard in build/tools/scaleout or on PATH")
+        assert launcher_module.find_tt_run_rank_executable() is None
+        assert launcher_module.find_signal_helper() == (None, "no tt-run-guard in build/tools/scaleout or on PATH")
         # generate_rank_bindings (Phase 1) is found the same way
         built_grb = exe(home / "build" / "tools" / "scaleout" / "generate_rank_bindings")
         exe(installed / "generate_rank_bindings")
@@ -1699,7 +1700,7 @@ class TestJobOwnership:
         launcher.write_text("#!/bin/sh\nexit 0\n")
         launcher.chmod(0o755)
         found = (str(launcher), "") if present else (None, "no tt-run-guard in build/tools/scaleout or on PATH")
-        monkeypatch.setattr(m, "find_signal_helper", lambda: found)
+        monkeypatch.setattr(launcher_module, "find_signal_helper", lambda: found)
         text, rc = self._logged_rc(lambda: m.run_launcher([str(launcher)], cwd=Path.cwd()))
         assert rc == 0, text
         assert "job end: outcome=clean exit=0" in text, text
@@ -1716,7 +1717,7 @@ class TestJobOwnership:
         wrapper.write_text("#!/bin/sh\n")
         wrapper.chmod(0o755)
         config = parse_binding_config(sample_rank_binding_yaml)
-        monkeypatch.setattr(ttrun_module, "find_tt_run_rank_executable", lambda: str(wrapper))
+        monkeypatch.setattr(launcher_module, "find_tt_run_rank_executable", lambda: str(wrapper))
         cmd = build_mpi_command(config, ["python3", "train.py"])
         n = len(config.rank_bindings)
         assert cmd.count(str(wrapper)) == n, cmd
@@ -1729,7 +1730,7 @@ class TestJobOwnership:
             )
         assert result.exit_code == 0, result.output
         assert str(wrapper) not in launch.call_args.args[0] and launch.call_args.kwargs["launch_timeout"] is None
-        monkeypatch.setattr(ttrun_module, "find_tt_run_rank_executable", lambda: None)
+        monkeypatch.setattr(launcher_module, "find_tt_run_rank_executable", lambda: None)
         assert str(wrapper) not in build_mpi_command(config, ["python3", "train.py"])
 
     # A fake prterun for the stop tests: it publishes the PMIx tool rendezvous file the way prterun does
@@ -1762,7 +1763,7 @@ class TestJobOwnership:
         monkeypatch.setenv("REC", str(rec))
         monkeypatch.setenv("TMPDIR", str(tmp_path))
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-        monkeypatch.setattr(ttrun_module, "find_signal_helper", lambda: (str(helper), ""))
+        monkeypatch.setattr(launcher_module, "find_signal_helper", lambda: (str(helper), ""))
         monkeypatch.setenv("TT_RUN_STOP_GRACE_S", "1")
         monkeypatch.setenv("IGNORE_TERM", "0")
         text, rc = self._logged_rc(
@@ -1812,10 +1813,10 @@ class TestJobOwnership:
             if case in ("no_helper", "launcher_ignores_force")
             else (str(helper), "")
         )
-        monkeypatch.setattr(ttrun_module, "find_signal_helper", lambda: found)
+        monkeypatch.setattr(launcher_module, "find_signal_helper", lambda: found)
         monkeypatch.setenv("TT_RUN_STOP_GRACE_S", "1" if case == "grace_expired" else "60")
         monkeypatch.setenv("IGNORE_TERM", "1" if case == "launcher_ignores_force" else "0")
-        monkeypatch.setattr(m, "KILL_GRACE_S", 1.0)
+        monkeypatch.setattr(launcher_module, "KILL_GRACE_S", 1.0)
 
         running = threading.Event()  # signals go to this process only while run_launcher has its handlers installed
 
@@ -1879,7 +1880,7 @@ class TestJobOwnership:
         monkeypatch.setenv("REC", str(rec))
         monkeypatch.setenv("TMPDIR", str(tmp_path))
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-        monkeypatch.setattr(ttrun_module, "find_signal_helper", lambda: (str(helper), ""))
+        monkeypatch.setattr(launcher_module, "find_signal_helper", lambda: (str(helper), ""))
         monkeypatch.setenv("TT_RUN_STOP_GRACE_S", "60")
         monkeypatch.setenv("IGNORE_TERM", "0")
         return rec
@@ -1931,7 +1932,7 @@ class TestJobOwnership:
         # orphan the ranks, never is (tt-run says it could not pass it on).
         rec = tmp_path / "rec"
         rec.mkdir()
-        monkeypatch.setattr(ttrun_module, "find_signal_helper", lambda: (None, "tt-run-guard is not built"))
+        monkeypatch.setattr(launcher_module, "find_signal_helper", lambda: (None, "tt-run-guard is not built"))
         fake = (
             f'trap "echo USR1 >> {rec}/launcher.signals" USR1; trap "echo QUIT >> {rec}/launcher.signals" QUIT; '
             "trap 'exit 130' INT; while :; do sleep 0.1; done"
@@ -2064,7 +2065,7 @@ class TestJobOwnership:
         # tt-run leaves its with-block by an error of its own while the job runs. With a guard, tt-run closes the
         # guard's stdin without "done" and leaves the job alone: the guard stops it gracefully (SIGTERM to every rank,
         # the grace, the force), as for a killed tt-run. Without one, tt-run forces the launcher itself.
-        monkeypatch.setattr(m, "KILL_GRACE_S", 1.0)
+        monkeypatch.setattr(launcher_module, "KILL_GRACE_S", 1.0)
         job = m.LaunchedJob(["true"], Path("."))
         job.proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
         read_fd = None
@@ -2209,8 +2210,8 @@ class TestJobOwnership:
     ):
         from ttnn.distributed import ttrun as m
 
-        monkeypatch.setattr(m, "find_tt_run_rank_executable", lambda: wrapper)
-        monkeypatch.setattr(m, "find_tt_run_guard_executable", lambda: guard_exe)
+        monkeypatch.setattr(launcher_module, "find_tt_run_rank_executable", lambda: wrapper)
+        monkeypatch.setattr(launcher_module, "find_tt_run_guard_executable", lambda: guard_exe)
         monkeypatch.setenv("TT_RUN_STOP_GRACE_S", "1")
         ranks = [*range(started), 1]  # duplicate reports count once
         commands = [f"echo '[rank {r}] up (on h{r // 2}, pid {11 + r})' >&2" for r in ranks]
@@ -2357,7 +2358,7 @@ class TestJobOwnership:
 
         # The CI shape: tt-run forced the job (no signal tool) and the launcher returned with a rank still alive. The
         # stop grace was already spent, so the leftover is ended after the short settle, not after another grace.
-        monkeypatch.setattr(ttrun_module, "find_signal_helper", lambda: (None, "tt-run-guard is not built"))
+        monkeypatch.setattr(launcher_module, "find_signal_helper", lambda: (None, "tt-run-guard is not built"))
         running = threading.Event()
 
         def stop():
@@ -2672,7 +2673,7 @@ class TestJobOwnership:
         # Phase 1's generate_rank_bindings ranks run in tt-run-rank, with mpi_ft_enable, as Phase 2's ranks do: a
         # rank that dies there stops the job and is named.
         wrapper = tmp_path / "tt-run-rank"
-        monkeypatch.setattr(m, "find_tt_run_rank_executable", lambda: str(wrapper))
+        monkeypatch.setattr(launcher_module, "find_tt_run_rank_executable", lambda: str(wrapper))
         exe, mgd = tmp_path / "generate_rank_bindings", tmp_path / "mesh.textproto"
         mgd.write_text("")
         mock = m.build_generate_rank_bindings_mpi_cmd(exe, mgd, None, tmp_path, {0: tmp_path / "a", 1: tmp_path / "b"})
@@ -2682,7 +2683,9 @@ class TestJobOwnership:
             i = cmd.index(str(wrapper))
             assert cmd[i : i + 5] == [str(wrapper), "--stop-grace", "118", "--", str(exe.resolve())], cmd
             assert m.has_mca_param(cmd, "mpi_ft_enable"), cmd
-        monkeypatch.setattr(m, "find_tt_run_rank_executable", lambda: None)  # not built: unwrapped, no mpi_ft_enable
+        monkeypatch.setattr(
+            launcher_module, "find_tt_run_rank_executable", lambda: None
+        )  # not built: unwrapped, no mpi_ft_enable
         bare = m.build_generate_rank_bindings_mpi_cmd(exe, mgd, ["h1", "h2"], tmp_path)
         assert str(wrapper) not in bare and not m.has_mca_param(bare, "mpi_ft_enable"), bare
 
@@ -2819,7 +2822,7 @@ class TestJobOwnership:
         # The offline Phase 1 is one process without mpirun, run through the launcher (direct) inside tt-run-rank,
         # with the same rank environment mpirun gives its ranks with -x (get_rank_environment), not a hand-built one.
         wrapper, exe = tmp_path / "tt-run-rank", tmp_path / "generate_rank_bindings"
-        monkeypatch.setattr(m, "find_tt_run_rank_executable", lambda: str(wrapper))
+        monkeypatch.setattr(launcher_module, "find_tt_run_rank_executable", lambda: str(wrapper))
         monkeypatch.setattr(m, "find_generate_rank_bindings_executable", lambda: exe)
         seen = {}
 
@@ -2873,8 +2876,10 @@ class TestJobOwnership:
 
         # pidfds are only for leftovers: a job that leaves nothing behind never opens one.
         opened = []
-        real = m._pidfd_open  # tt-run's seam: os.pidfd_open, or the raw syscall on a Python built without it
-        monkeypatch.setattr(m, "_pidfd_open", lambda pid: opened.append(pid) or real(pid))
+        real = (
+            launcher_module._pidfd_open
+        )  # tt-run's seam: os.pidfd_open, or the raw syscall on a Python built without it
+        monkeypatch.setattr(launcher_module, "_pidfd_open", lambda pid: opened.append(pid) or real(pid))
         text, rc = self._logged_rc(lambda: m.run_launcher(["bash", "-c", "exit 0"], cwd=tmp_path))
         assert rc == 0 and "outcome=clean exit=0" in text, text
         assert opened == [], f"pidfds opened with nothing left: {opened}"
@@ -2891,8 +2896,8 @@ class TestJobOwnership:
             raise OSError(errno.EINVAL, "Invalid argument")
 
         sent = []
-        monkeypatch.setattr(m, "_pidfd_open", refuse)
-        monkeypatch.setattr(m, "_pidfd_send_signal", lambda fd, sig: sent.append(sig))
+        monkeypatch.setattr(launcher_module, "_pidfd_open", refuse)
+        monkeypatch.setattr(launcher_module, "_pidfd_send_signal", lambda fd, sig: sent.append(sig))
         text, rc = self._logged_rc(lambda: m.run_launcher(["bash", "-c", "(sleep 3 &) ; exit 0"], cwd=tmp_path))
         assert rc == 0 and "outcome=clean exit=0" in text, text
         assert "cannot watch pid" in text and "left alone, never signalled" in text, text
@@ -2953,7 +2958,7 @@ class TestJobOwnership:
         # tt-metal #64717: MPI_Init adding these to the environment races Tracy's getenv. Every rank gets them already
         # set, through -x on the launch line and in the launcher's own environment (CI crashed in a Phase 1 rank with
         # the -x copy alone), and a value the user set is left alone.
-        monkeypatch.setattr(m, "_get_openmpi_version_token", lambda launcher: "")
+        monkeypatch.setattr(launcher_module, "_get_openmpi_version_token", lambda launcher: "")
         line = with_mpi_init_preset_env(["mpirun", "--tag-output", "-np", "1", "prog"])
         assert line[:7] == [
             "mpirun",
@@ -2972,10 +2977,10 @@ class TestJobOwnership:
         env = launch_env(["mpirun", "prog"])
         assert all(env[k] == v for k, v in MPI_INIT_PRESET_ENV.items())
         # The launch host's Open MPI version rides along (TT_RUN_LAUNCH_MPI): tt-run-rank compares it with its host's.
-        monkeypatch.setattr(m, "_get_openmpi_version_token", lambda launcher: "5.0.7rc2")
+        monkeypatch.setattr(launcher_module, "_get_openmpi_version_token", lambda launcher: "5.0.7rc2")
         assert "TT_RUN_LAUNCH_MPI=5.0.7rc2" in with_mpi_init_preset_env(["mpirun", "prog"])
         assert launch_env(["mpirun", "prog"])["TT_RUN_LAUNCH_MPI"] == "5.0.7rc2"
-        with patch.object(m, "_get_openmpi_version_token") as probe:
+        with patch.object(launcher_module, "_get_openmpi_version_token") as probe:
             launch_env(["my-workload"])
         probe.assert_not_called()
 
@@ -3154,9 +3159,9 @@ class TestJobOwnership:
         helper = tmp_path / "tt-run-guard"
         helper.write_text(f'#!/bin/bash\necho "$@" >> "{calls}"\n')
         helper.chmod(0o755)
-        monkeypatch.setattr(ttrun_module, "find_signal_helper", lambda: (str(helper), ""))
+        monkeypatch.setattr(launcher_module, "find_signal_helper", lambda: (str(helper), ""))
         monkeypatch.setenv("TT_RUN_STOP_GRACE_S", "1")
-        monkeypatch.setattr(m, "KILL_GRACE_S", 1.0)
+        monkeypatch.setattr(launcher_module, "KILL_GRACE_S", 1.0)
         job = m.LaunchedJob(["true"], Path("."))
         job.proc = subprocess.Popen(["sleep", "3"], start_new_session=True)  # exits on its own; no stop requested
         try:
@@ -3175,7 +3180,7 @@ class TestJobOwnership:
 
         # prrte#2815 guard: a launcher that printed the MPI_ABORT banner and then hangs (here: ignores SIGTERM and
         # never exits) must be ended by wait(), which returns the rank's errorcode — not left to block forever.
-        monkeypatch.setattr(m, "KILL_GRACE_S", 1.0)
+        monkeypatch.setattr(launcher_module, "KILL_GRACE_S", 1.0)
         fake = (
             "import sys,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
             "sys.stderr.write('MPI_ABORT was invoked on rank 1 in communicator MPI_COMM_WORLD\\n'); "
@@ -3195,7 +3200,7 @@ class TestJobOwnership:
 
         # The safety property: no MPI_Abort banner → the abort guard never arms. A launcher that just runs a while
         # and exits on its own (here past the grace, writing ordinary stderr) is returned, never force-ended.
-        monkeypatch.setattr(m, "KILL_GRACE_S", 1.0)
+        monkeypatch.setattr(launcher_module, "KILL_GRACE_S", 1.0)
         fake = (
             "import sys,time; sys.stderr.write('ordinary diagnostic, no abort\\n'); sys.stderr.flush(); time.sleep(3)"
         )
@@ -3265,12 +3270,14 @@ class TestRankReport:
         assert m.RankReport.from_json('{"code": 999, "rank": 0, "host": "h"}').category is None
         assert m.RankReport.from_json("not json") is None
         line = "[rank 1] E502 PROGRAM_SIGNALED: signal 9 (on nodeB, pid 42); stopping the job (exit 137)"
-        stop = m.RankReport.from_stop_line(m._STOP_LINE.search(line))
+        stop = m.RankReport.from_stop_line(launcher_module._STOP_LINE.search(line))
         assert (stop.code, stop.rank, stop.host, stop.category) == (502, 1, "nodeB", m.Category.PROGRAM), stop
-        plain = m._STOP_LINE.search("[rank 0] exited with code 3 (on h, pid 1); stopping the job (exit 3)")
+        plain = launcher_module._STOP_LINE.search(
+            "[rank 0] exited with code 3 (on h, pid 1); stopping the job (exit 3)"
+        )
         assert m.RankReport.from_stop_line(plain).category is m.Category.PROGRAM
         death = line.replace("E502 PROGRAM_SIGNALED: signal 9", "was killed by signal 9 (SIGKILL)")
-        stop = m.RankReport.from_stop_line(m._STOP_LINE.search(death))
+        stop = m.RankReport.from_stop_line(launcher_module._STOP_LINE.search(death))
         assert (stop.code, stop.signal, stop.exit_code) == (m.ReportCode.PROGRAM_SIGNALED, 9, 137)
 
 
@@ -3282,7 +3289,7 @@ class TestRoceTransport:
     def tcp_after(self, monkeypatch):
         from ttnn.distributed import ttrun as m
 
-        monkeypatch.setattr(m, "TRANSPORT", m.TcpTransport())
+        monkeypatch.setattr(transports, "active", m.TcpTransport())
 
     @staticmethod
     def _warned(fn):
@@ -3336,7 +3343,7 @@ class TestRoceTransport:
         with a, b:
             t = m.Transport.resolve("auto")
         assert t == m.RoceTransport()
-        monkeypatch.setattr(m, "TRANSPORT", t)
+        monkeypatch.setattr(transports, "active", t)
         assert m.default_multihost_mpi_args("eth0", []) == ["--mca", "pml", "ucx"]  # no BTL, no TCP interface
         assert t.rank_env("/lib") == {"UCX_TLS": "rc,sm,self"}
         assert m.peer_failure_mca_args([], "tt-run-rank") == [], "ULFM crashes the UCX PML"
@@ -3347,7 +3354,7 @@ class TestRoceTransport:
         a, b = self._rdma(m)
         with a, b:
             t = m.Transport.resolve("roce", tmp_path)
-        monkeypatch.setattr(m, "TRANSPORT", t)
+        monkeypatch.setattr(transports, "active", t)
         assert m.get_mpi_launcher() == f"{tmp_path}/ompi-ucx/bin/mpirun"
         launched = m.LaunchedJob.launch_env(["mpirun"], {"LD_LIBRARY_PATH": "/opt/mpi/lib"})
         assert (
@@ -3444,7 +3451,7 @@ class TestRoceTransport:
         from ttnn.distributed import ttrun as m
 
         report = m.RankReport.from_json('{"code": 101, "rank": 1, "host": "nodeB"}')
-        stop = m.RankReport.from_stop_line(m._STOP_LINE.search(self._STOP_LINE))
+        stop = m.RankReport.from_stop_line(launcher_module._STOP_LINE.search(self._STOP_LINE))
         for decoded in (report, stop):
             assert (decoded.code, decoded.rank, decoded.host, decoded.category) == (
                 m.ReportCode.ROCE_NO_RDMA_PORT,
@@ -3457,26 +3464,26 @@ class TestRoceTransport:
         """A rank stopped a RoCE job on nodeB (code 101): run_launcher hands it to run_flow as Unusable."""
         from ttnn.distributed import ttrun as m
 
-        monkeypatch.setattr(m, "TRANSPORT", m.RoceTransport())
+        monkeypatch.setattr(transports, "active", m.RoceTransport())
         script = f"echo {shlex.quote(self._STOP_LINE)} >&2; exit 1"
         with expect_error(m.RoceTransport.Unusable, "nodeB: E101 ROCE_NO_RDMA_PORT"):
             m.run_launcher(["bash", "-c", script], cwd=Path.cwd())
-        monkeypatch.setattr(m, "TRANSPORT", m.TcpTransport())  # not a RoCE job: an ordinary rank failure
+        monkeypatch.setattr(transports, "active", m.TcpTransport())  # not a RoCE job: an ordinary rank failure
         assert m.run_launcher(["bash", "-c", script], cwd=Path.cwd()) == 1
 
     def test_run_flow_reruns_the_whole_flow_over_tcp_with_a_warning(self, monkeypatch):
         from ttnn.distributed import ttrun as m
 
-        monkeypatch.setattr(m, "TRANSPORT", m.TcpTransport())
+        monkeypatch.setattr(transports, "active", m.TcpTransport())
         ran = []
 
         def flow():
-            ran.append(m.TRANSPORT)
-            if isinstance(m.TRANSPORT, m.RoceTransport):
+            ran.append(transports.active)
+            if isinstance(transports.active, m.RoceTransport):
                 raise m.RoceTransport.Unusable("nodeB: no ACTIVE RDMA port")
 
         _, warned = self._warned(lambda: m.run_flow(flow, m.RoceTransport()))
-        assert ran == [m.RoceTransport(), m.TcpTransport()] and m.TRANSPORT == m.TcpTransport(), ran
+        assert ran == [m.RoceTransport(), m.TcpTransport()] and transports.active == m.TcpTransport(), ran
         assert "WHOLE job runs over TCP" in warned and "nodeB: no ACTIVE RDMA port" in warned, warned
 
     def test_the_rerun_line_keeps_the_transport(self, tmp_path):

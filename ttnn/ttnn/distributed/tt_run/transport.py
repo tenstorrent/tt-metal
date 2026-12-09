@@ -15,32 +15,6 @@ from loguru import logger
 from . import TT_RUN_PREFIX, log_once, prrte
 
 
-def has_mca_param(mpi_args: List[str], param_name: str) -> bool:
-    """Return True if --mca/-mca specifies a given MCA parameter."""
-    i = 0
-    while i < len(mpi_args):
-        arg = mpi_args[i]
-
-        if arg in ("--mca", "-mca"):
-            if i + 1 < len(mpi_args):
-                mca_key = mpi_args[i + 1]
-                if mca_key == param_name or mca_key.startswith(f"{param_name}="):
-                    return True
-                i += 3
-                continue
-            i += 1
-            continue
-
-        if arg.startswith("--mca=") or arg.startswith("-mca="):
-            mca_key = arg.split("=", 1)[1]
-            if mca_key == param_name or mca_key.startswith(f"{param_name}="):
-                return True
-
-        i += 1
-
-    return False
-
-
 @dataclass(frozen=True)
 class Transport:
     """The MPI transport between the ranks (tt-run --transport), chosen once by main() and made TRANSPORT by run_flow.
@@ -69,7 +43,7 @@ class Transport:
 
     def mpi_args(self, tcp_interface: Optional[str], user: List[str]) -> List[str]:
         """The MCA arguments for the launch line, before --mpi-args (user), which wins."""
-        return [] if has_mca_param(user, "pml") else ["--mca", "pml", self.pml]
+        return [] if prrte.has_mca_param(user, "pml") else ["--mca", "pml", self.pml]
 
     @staticmethod
     def resolve(
@@ -85,7 +59,7 @@ class Transport:
         if choice == "tcp":
             logger.info(f"{TT_RUN_PREFIX} MPI transport: tcp (--transport tcp)")
             return TcpTransport()
-        if has_mca_param(mpi_args or [], "pml") or has_mca_param(mpi_args or [], "btl"):
+        if prrte.has_mca_param(mpi_args or [], "pml") or prrte.has_mca_param(mpi_args or [], "btl"):
             # The job picks its own PML or BTL (--mpi-args wins): tt-run neither switches to RoCE nor reruns it.
             logger.info(
                 f"{TT_RUN_PREFIX} MPI transport: as --mpi-args sets it (its pml/btl); --transport {choice} not applied"
@@ -120,11 +94,11 @@ class TcpTransport(Transport):
         OMPI_MCA_btl_tcp_if_include, as the exabox hosts do), then the default: exclude docker0 and lo. Warns when one
         choice replaces another."""
         args = super().mpi_args(tcp_interface, user) + (
-            [] if has_mca_param(user, "btl") else ["--mca", "btl", "self,tcp"]
+            [] if prrte.has_mca_param(user, "btl") else ["--mca", "btl", "self,tcp"]
         )
-        if not has_mca_param(user, "btl_tcp_eager_limit"):
+        if not prrte.has_mca_param(user, "btl_tcp_eager_limit"):
             args += ["--mca", "btl_tcp_eager_limit", "262144"]  # #67692: the 64 KiB default costs multi-host bandwidth
-        user_chose = [k for k in ("btl_tcp_if_include", "btl_tcp_if_exclude") if has_mca_param(user, k)]
+        user_chose = [k for k in ("btl_tcp_if_include", "btl_tcp_if_exclude") if prrte.has_mca_param(user, k)]
         env_chose = {
             k: os.environ[f"OMPI_MCA_{k}"]
             for k in ("btl_tcp_if_include", "btl_tcp_if_exclude")
@@ -268,3 +242,7 @@ class RoceTransport(Transport):
             if not self.has_ucx_pml(launcher):
                 problems.append(f"{launcher} has no UCX PML (install-openmpi.sh builds one; or --roce-home)")
         return problems
+
+
+# One selection for both launch phases and the job-wide TCP retry.
+active = TcpTransport()
