@@ -127,16 +127,27 @@ def test_binary_row_major_sharded_interleaved_output_with_sub_device_id(device, 
         teardown_sub_device(device, sub_device_manager)
 
 
-@pytest.mark.parametrize("shape", [[1, 1, 128, 64], [2, 1, 96, 32]])
-def test_binary_row_major_tall_with_sub_core_grids(device, shape):
-    """Row-major inputs with sub_core_grids and no sub_device_id: the result is untilized on the given grid."""
+@pytest.mark.parametrize("height", [64, 128])
+def test_binary_row_major_sharded_interleaved_output_with_sub_core_grids(device, height):
+    """sub_core_grids, no sub_device_id: the final untilize of a result two or more tile rows tall uses that grid."""
     torch.manual_seed(0)
-    sub_core_grids = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))})
+    shape = [1, 1, height, 32]
+    memory_config = ttnn.create_sharded_memory_config(
+        shape=(32, 32),
+        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, height // 32 - 1))}),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    sub_core_grids = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 3))})
     torch_a = torch.randn(shape, dtype=torch.bfloat16)
     torch_b = torch.randn(shape, dtype=torch.bfloat16)
-    tt_a, tt_b = (ttnn.from_torch(t, layout=ttnn.ROW_MAJOR_LAYOUT, device=device) for t in (torch_a, torch_b))
+    tt_a, tt_b = (
+        ttnn.from_torch(t, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=memory_config, device=device)
+        for t in (torch_a, torch_b)
+    )
 
-    result = ttnn.add(tt_a, tt_b, sub_core_grids=sub_core_grids)
+    result = ttnn.add(tt_a, tt_b, memory_config=ttnn.DRAM_MEMORY_CONFIG, sub_core_grids=sub_core_grids)
 
     assert result.layout == ttnn.ROW_MAJOR_LAYOUT
     assert torch.allclose(torch_a + torch_b, ttnn.to_torch(result), atol=0.1, rtol=0.01)

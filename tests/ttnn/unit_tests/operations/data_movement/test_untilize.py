@@ -3075,7 +3075,7 @@ def test_pc_untilize_codegen(device, tensor_shape):
 
 # The sub_core_grids factory takes one tile row (its writer shares the parallelize-column
 # kernel's wait_front count), so ttnn.untilize sends taller inputs to untilize_with_unpadding,
-# which splits rows over the same grid. The device op still rejects them directly.
+# which splits rows over the same grid. The factory's validate keeps the guard.
 @pytest.mark.parametrize(
     "input_shape, num_cores",
     [
