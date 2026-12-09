@@ -395,24 +395,21 @@ def test_row_set_reference_names_every_kind_of_fault(expect_error):
 
 # ---------------------------------------------------------------------------------------------------------------------------- the v2 PCC driver's selection analysis (W1 G1 fix)
 def _driver_selection():
-    """``expected_rows`` / ``selection_event`` of tests/perf/qsa/run_rows_pcc_v2.py (a device script: only these two pure functions are executed, with a recording ``rec``)."""
+    """``expected_rows`` / ``selection_event`` of tests/perf/qsa/run_rows_pcc_v2.py (a device script: only these pure functions are executed, with a recording ``rec``)."""
     import ast
     from pathlib import Path
 
     src = (Path(__file__).parent / "perf/qsa/run_rows_pcc_v2.py").read_text()
-    keep = [
-        n
-        for n in ast.parse(src).body
-        if isinstance(n, ast.FunctionDef) and n.name in ("expected_rows", "selection_event")
-    ]
+    names = ("expected_rows", "selection_event", "rows_sets", "mask_sets")
+    keep = [n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name in names]
     events = []
-    ns = {"np": np, "rw": rw, "qpf": qp, "rec": events.append}
+    ns = {"np": np, "torch": torch, "rw": rw, "qpf": qp, "rec": events.append}
     exec(compile(ast.Module(body=keep, type_ignores=[]), "run_rows_pcc_v2.py", "exec"), ns)
-    return ns["expected_rows"], ns["selection_event"], events
+    return ns["expected_rows"], ns["selection_event"], events, ns
 
 
 def test_driver_expected_rows_are_the_rows_of_the_sparse_chunks():
-    expected_rows, _, _ = _driver_selection()
+    expected_rows, _, _, _ = _driver_selection()
     assert expected_rows([4096, 4096, 4096, 3711]) == list(
         range(15999)
     )  # the first chunk already leaves the dense regime
@@ -423,7 +420,7 @@ def test_driver_expected_rows_are_the_rows_of_the_sparse_chunks():
 
 
 def test_driver_selection_event_flags_exactly_what_the_gates_need(monkeypatch):
-    _, selection_event, events = _driver_selection()
+    _, selection_event, events, _ = _driver_selection()
     plan = [2048, 64, 64]  # rows 2048 .. 2175 are the expected ones; the first chunk is dense regime
     exp = list(range(2048, 2176))
     sa = {(0, p): _row(p) for p in exp}
@@ -459,3 +456,24 @@ def test_driver_selection_event_flags_exactly_what_the_gates_need(monkeypatch):
     selection_event(0, plan, sa, sb)
     e = events.pop()
     assert e["ref_bad_C"] == 1 and "body" in e["ref_first_bad_C"]
+
+
+def test_driver_recorders_keep_real_rows_only_and_undo_the_lane_base():
+    """W1 G1: the rows pass recorded the padded row of the last chunk, the composite pass did not."""
+    *_, ns = _driver_selection()
+    cap, u, p0, t_ = 2560, 1, 2304, 40  # a chunk of 40 real rows padded to a 64-row sub-block
+    ix = torch.full((1, 1, 64, rw.ROW_W), 0xFFFFFFFF, dtype=torch.int64)
+    for i in range(64):
+        pos = _row(p0 + i)
+        ix[0, 0, i, : pos.size] = torch.as_tensor(pos[::-1].copy()) + u * cap  # the static slab rows, any order
+    got = ns["rows_sets"](u, p0, t_, cap, [(rw.Block(0, 64, False), ix)])
+    assert sorted(got) == [(u, p0 + i) for i in range(t_)]  # no padded row
+    assert all(
+        np.array_equal(got[u, p0 + i], _row(p0 + i)) for i in range(t_)
+    )  # sorted, lane base removed, sentinels dropped
+    sm = torch.ones(1, 1, 64, 2560, dtype=torch.bfloat16)
+    for i in range(64):
+        sm[0, 0, i, torch.as_tensor(_row(p0 + i))] = 0
+    got = ns["mask_sets"](u, p0, t_, sm)
+    assert sorted(got) == [(u, p0 + i) for i in range(t_)]
+    assert all(np.array_equal(got[u, p0 + i], _row(p0 + i)) for i in range(t_))
