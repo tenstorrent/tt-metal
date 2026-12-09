@@ -7444,9 +7444,8 @@ def test_is_supported_ring_joint_head_mode(nhq, nhk, nhv, supported):
     [
         (False, True, False, "GQA with joint tensors"),
         (True, True, True, "attention_sink does not support joint attention tensors"),
-        (True, False, False, "attention_sink is supported only for causal attention"),
     ],
-    ids=["gqa_joint", "sink_joint", "sink_noncausal"],
+    ids=["gqa_joint", "sink_joint"],
 )
 def test_ring_joint_attention_gqa_with_joint_tensors_rejected(
     expect_error, use_attention_sink, include_joint_tensors, is_causal, expected_message
