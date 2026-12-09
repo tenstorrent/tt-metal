@@ -20,8 +20,9 @@
 // also the row_index element), [5 nan_flag address].
 // N1 insertion guard (P3, p2/P2_F1_CPU_SPEC_v3.md s1.2): a NaN input becomes the byte 0x7F, which the device reads as
 // +512.0.  When the row held any, the kernel writes the count (word 0; words 1..15 zero) into page ``lane`` of the flag
-// tensor; it never clears it (the adapter zeroes the tensor when a request starts and reads it when the request ends: a
-// non-zero page = do not insert that request's pages into the prefix cache, log it).
+// tensor; it never clears it (CONTRACT in ttnn/kv_pool.py: non-zero in word 0 = a NaN reached this lane's writer since the
+// last reset, the value is the count of the LAST flagged layer and means nothing else; the reset is global, all 32 lanes;
+// the adapter reads active lanes of owner devices only; the shipping build is KQ_NAN_FLAG=0).
 // clang-format on
 
 #include "api/dataflow/dataflow_api.h"

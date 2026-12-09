@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // clang-format off
-// P2 "F1" (raw fp8_e4m3 KV pool): THE quantizer, the only code that produces a byte of the pool (decode writer W1 now,
-// the prefill row scatter W2 / park rows through the same header later; no typecast anywhere in the write path: the
-// stock cast truncates, S4S6 T1).
+// P2 "F1" (raw fp8_e4m3 KV pool): THE quantizer, the only code that produces a byte of the pool: the decode writer W1
+// (``write_row``: 16 pack tiles) and the prefill row scatter W2 (``write_row_rm``: a row-major bf16 row), both through
+// the same chunk16 / dst_word / constant blocks, so a decode-written and a prefill-written row are the same bytes (the P3
+// prefix-cache invariant); no typecast anywhere in the write path: the stock cast truncates, S4S6 T1.
 // Contract (b5-model p2/P2_F1_CPU_SPEC.md s2, P2_F1_CPU_SPEC_v3.md s1 / s3; oracle = ttnn/kv_quant_ref.quant_codes,
 // table sha256 257d2dcf...da1acf): input bf16 bits b, integer ops only
 //   s = sign (0x80)            a = b & 0x7FFF
@@ -100,20 +101,40 @@ constexpr uint32_t dst_word(uint32_t t, uint32_t half) {
     return (t * 2 + half) * 4 + ((KS && t >= HEAD_TILES) ? ONES_WORDS : 0);
 }
 
-// the lane's pool row from the 16 pack tiles (``pack`` = first tile, bf16 tile layout; value tiles 0..7, key
-// tiles 8..15): [V | (ones) | K | (pad)] e4m3. Returns through ``nan`` the number of NaN bytes (0x7F) written.
-template <bool KS, class S, class D>
-KQ_INLINE void write_row(uint32_t lane, const S& pack, const D& row, uint32_t& nan) {
+// the constant blocks of a K-split row (ones 0x38 after V, pad 0 after K; nothing for the plain row): ONE definition
+// shared by the decode (tile) and the prefill (row-major) assembly
+template <bool KS, class D>
+KQ_INLINE void write_const_blocks(const D& row) {
     if constexpr (KS) {
         for (uint32_t k = 0; k < ONES_WORDS; ++k) {
             row[HD / 4 + k] = ONES_CODE * 0x01010101u;  // bytes 256..287, after V
             row[(2 * HD + ONES_BYTES) / 4 + k] = 0;     // bytes 544..575, after K
         }
     }
+}
+
+// the lane's pool row from the 16 pack tiles (``pack`` = first tile, bf16 tile layout; value tiles 0..7, key
+// tiles 8..15): [V | (ones) | K | (pad)] e4m3. Returns through ``nan`` the number of NaN bytes (0x7F) written.
+template <bool KS, class S, class D>
+KQ_INLINE void write_row(uint32_t lane, const S& pack, const D& row, uint32_t& nan) {
+    write_const_blocks<KS>(row);
     for (uint32_t t = 0; t < PACK_TILES; ++t) {
         for (uint32_t half = 0; half < 2; ++half) {
             chunk16(pack + (t * TILE_BYTES + chunk_offset(lane, half)) / 4, row + dst_word<KS>(t, half), nan);
         }
+    }
+}
+
+// PREFILL row assembly (W2 ``kv_quant_rows``): the source is a ROW-MAJOR bf16 row of 512 elements = 256 words, [V 256 |
+// K 256] (value elements in words 0..127, key elements in words 128..255, the K-split ones are NOT in the source: the
+// constant blocks write them), the destination is the pool row ``write_row`` writes.  Chunk c (16 elements, 8 words)
+// is the (tile c >> 1, half c & 1) chunk of the decode assembly: the same chunk16, the same dst_word, the same constant
+// blocks.  Returns through ``nan`` the number of NaN bytes (0x7F) written.
+template <bool KS, class S, class D>
+KQ_INLINE void write_row_rm(const S& src, const D& row, uint32_t& nan) {
+    write_const_blocks<KS>(row);
+    for (uint32_t c = 0; c < 2 * PACK_TILES; ++c) {
+        chunk16(src + c * 8, row + dst_word<KS>(c >> 1, c & 1), nan);
     }
 }
 }  // namespace kv_quant

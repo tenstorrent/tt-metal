@@ -7,6 +7,9 @@ with the host g++ and run through ``tests/kv_quant_host_driver.cpp``: the code t
   every word equals the number of NaN inputs;
 * the row assembly (``write_row``): plain 512 B / K-split 576 B rows from 16 pack tiles with the lane row at its face position (random junk in every other row of the tiles), all 32 lanes for the every-class data set (both face pairs, the edge lanes for the other two), three data sets (gaussian, specials, random bits):
   byte-equal to ``kv_quant_ref.quant_row``; canaries before / after the row untouched (nothing written past the row); ones 0x38 and pad 0x00 written by the kernel (the row buffer is pre-filled with junk);
+* the PREFILL assembly (``write_row_rm``, M3-1: a row-major bf16 row [V 256 | K 256] -> the same pool row, same chunk16 / dst_word / constant blocks): all 65,536 patterns through 128 rows x 512 elements per layout, the three
+  data sets, byte-equal to ``kv_quant_ref.quant_row``, canaries untouched, NaN count; and DECODE == PREFILL: the bytes ``write_row`` (any lane) and ``write_row_rm`` write for the same V / K elements are identical
+  (the P3 prefix-cache invariant: a decode-written and a prefill-written row are the same bytes);
 * the control is clean at -O0, -O2 and under UBSan;
 * every quantizer / layout / assembly MUTANT of the header must be caught by the battery (the equivalent ones are listed and shown equivalent).
 The device-side halves (the RISC-V code of the same header, the NoC protocol) are the instruction budget (``test_kv_quant_budget_no_device.py``) and the ttsim rungs (``tests/perf/qsa/sim_kvq_rungs.py``).
@@ -60,6 +63,15 @@ def pack_tiles(row_bits: np.ndarray, lane: int, rng) -> bytes:
             off = (((lane >> 4) << 1) + half) * 256 + (lane & 15) * 16
             tiles[t, off : off + 16] = row_bits[t * 32 + half * 16 : t * 32 + half * 16 + 16]
     return tiles.astype("<u2").tobytes()
+
+
+def rm_rows(binary: Path, ks: bool, rows_bits: np.ndarray):
+    """Run ``write_row_rm`` on ``rows_bits`` [N, 512] (bf16 bits, [V 256 | K 256]); returns (row bytes [N, row_bytes], nan counts [N])."""
+    n = len(rows_bits)
+    rb = kl.KvLayout("e4m3", ks).row_bytes
+    out = np.frombuffer(run(binary, "rowsrm", str(int(ks)), str(n), stdin=rows_bits.astype("<u2").tobytes()), np.uint8)
+    out = out.reshape(n, rb + 4)
+    return out[:, :rb], out[:, rb:].copy().view("<u4")[:, 0]
 
 
 def row_cases():
@@ -148,6 +160,36 @@ def battery(binary: Path) -> list[str]:
                     failed.append(f"row_canary_{tag}_lane{lane}")
                 if int.from_bytes(nan, "little") != int((want == 0x7F).sum()):
                     failed.append(f"row_nan_count_{tag}_lane{lane}")
+    # ------------------------------------------------------------------------------------------ PREFILL row assembly (write_row_rm) and decode == prefill
+    every = np.arange(65536, dtype=np.uint16).reshape(128, 512)  # all 65,536 patterns, 128 rows of 512 elements
+    for ks in (False, True):
+        tag = "ks" if ks else "plain"
+        try:
+            got, nan = rm_rows(binary, ks, every)
+        except AssertionError:  # rc != 0: a canary changed (write outside the row), a short read ...
+            failed.append(f"rm_all_patterns_{tag}_driver")
+            continue
+        want = np.stack([kq.quant_row(r[:256], r[256:], ks) for r in every])
+        if not (got == want).all():
+            failed.append(f"rm_all_patterns_{tag}")
+        if not (nan == (want == 0x7F).sum(axis=1)).all():
+            failed.append(f"rm_all_patterns_nan_{tag}")
+        for name, v, k in row_cases():
+            try:
+                got, nan = rm_rows(binary, ks, np.concatenate([v, k])[None, :])
+            except AssertionError:
+                failed.append(f"rm_{name}_{tag}_driver")
+                continue
+            want = kq.quant_row(v, k, ks)
+            if got[0].tolist() != want.tolist():
+                failed.append(f"rm_bytes_{name}_{tag}")
+            if int(nan[0]) != int((want == 0x7F).sum()):
+                failed.append(f"rm_nan_count_{name}_{tag}")
+            # decode == prefill: the same elements through the tile assembly (any lane) and the row-major assembly
+            for lane in EDGE_LANES:
+                dec = run(binary, "row", str(int(ks)), str(lane), stdin=pack_tiles(np.concatenate([v, k]), lane, rng))
+                if dec[64 : 64 + len(want)] != got[0].tobytes():
+                    failed.append(f"decode_differs_from_prefill_{name}_{tag}_lane{lane}")
     return sorted(set(failed))
 
 
@@ -222,6 +264,19 @@ MUTANTS = [
     ("tile_stride_1024", "pack + (t * TILE_BYTES +", "pack + (t * 1024 +"),
     ("lane_row_stride_16", "(row & 15) * HALF_ROW_BYTES", "(row & 15) * 16"),
     ("row_bytes_ks_544", "2 * HD + ONES_BYTES + PAD_BYTES", "2 * HD + ONES_BYTES"),
+    # prefill (row-major) assembly, M3-1
+    ("rm_chunk_stride_16", "chunk16(src + c * 8,", "chunk16(src + c * 16,"),
+    ("rm_source_off_by_one_word", "chunk16(src + c * 8,", "chunk16(src + c * 8 + 1,"),
+    ("rm_key_read_from_value", "chunk16(src + c * 8,", "chunk16(src + (c & 15) * 8,"),
+    ("rm_k_before_v", "dst_word<KS>(c >> 1, c & 1)", "dst_word<KS>((c >> 1) ^ 8, c & 1)"),
+    ("rm_halves_swapped", "dst_word<KS>(c >> 1, c & 1)", "dst_word<KS>(c >> 1, 1 - (c & 1))"),
+    (
+        "rm_last_chunk_dropped",
+        "for (uint32_t c = 0; c < 2 * PACK_TILES; ++c) {",
+        "for (uint32_t c = 0; c < 2 * PACK_TILES - 1; ++c) {",
+    ),
+    ("rm_const_blocks_skipped", "    write_const_blocks<KS>(row);\n    for (uint32_t c", "    for (uint32_t c"),
+    ("decode_const_blocks_skipped", "    write_const_blocks<KS>(row);\n    for (uint32_t t", "    for (uint32_t t"),
     (
         "writes_past_the_row",
         "            row[(2 * HD + ONES_BYTES) / 4 + k] = 0;",

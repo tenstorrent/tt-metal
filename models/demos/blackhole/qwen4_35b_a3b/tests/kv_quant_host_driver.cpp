@@ -11,8 +11,11 @@
 //   kv_quant_host_driver row KS LANE -> stdin: 16 pack tiles (16 * 2048 B, the lane row of every tile at its face
 //                                  position); stdout: 64 B canary + row bytes + 64 B canary (the row buffer is
 //                                  pre-filled with 0xA5) + NaN count (4 B)
+//   kv_quant_host_driver rowsrm KS N -> the PREFILL assembly (write_row_rm): stdin: N source rows (N * 1024 B, each 512 bf16 = [V 256 | K 256], row-major); stdout: for every row its
+//                                  row bytes (the row buffer is pre-filled with 0xA5 between two 64 B canaries; rc 4 if a canary changed) + the NaN count (4 B)
 //   kv_quant_host_driver bytes  -> stdout: row_bytes<false>(), row_bytes<true>() (4 B each)
 // clang-format on
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,6 +50,34 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[1], "bytes")) {
         const uint32_t v[2] = {kv_quant::row_bytes<false>(), kv_quant::row_bytes<true>()};
         fwrite(v, 4, 2, stdout);
+        return 0;
+    }
+    if (!strcmp(argv[1], "rowsrm") && argc == 4) {
+        const bool ks = atoi(argv[2]) != 0;
+        const size_t n = static_cast<size_t>(atoi(argv[3]));
+        const uint32_t rb = ks ? kv_quant::row_bytes<true>() : kv_quant::row_bytes<false>();
+        std::vector<uint32_t> src(n * 256);
+        if (fread(src.data(), 4, src.size(), stdin) != src.size()) {
+            return 3;
+        }
+        std::vector<uint32_t> buf(16 + 144 + 16);  // 64 B canary | up to 576 B row | 64 B canary
+        for (size_t r = 0; r < n; ++r) {
+            std::fill(buf.begin(), buf.end(), 0xA5A5A5A5u);
+            uint32_t nan = 0;
+            uint32_t* row = buf.data() + 16;
+            if (ks) {
+                kv_quant::write_row_rm<true>(src.data() + r * 256, row, nan);
+            } else {
+                kv_quant::write_row_rm<false>(src.data() + r * 256, row, nan);
+            }
+            for (uint32_t i = 0; i < 16; ++i) {
+                if (buf[i] != 0xA5A5A5A5u || buf[16 + rb / 4 + i] != 0xA5A5A5A5u) {
+                    return 4;  // a write before the row or past its last byte
+                }
+            }
+            fwrite(row, 1, rb, stdout);
+            fwrite(&nan, 4, 1, stdout);
+        }
         return 0;
     }
     if (!strcmp(argv[1], "row") && argc == 4) {

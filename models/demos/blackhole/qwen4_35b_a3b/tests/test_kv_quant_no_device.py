@@ -443,7 +443,11 @@ def test_history_gather_returns_the_written_rows_and_the_zero_row_past_the_mappi
         kq.gather_rows(pool_b, ids2)[384:] == 0
     ).all()  # past the mapping: the zero row
     non = kq.history_row_ids(rm, 0, 512, owner=False)
-    assert (non // PAGE == SCRATCH).all()
+    assert (
+        non // PAGE == ZERO
+    ).all()  # P2 M3 (spec v2 s1): a non-owner device READS the zero page (finite, all zero), it does not write or read scratch rows
+    assert (kq.gather_rows(pool_b, non) == 0).all()
+    assert (kq.history_row_ids(rm, 0, 512, owner=True)[:300] != non[:300]).all()  # and never the owner's rows
 
 
 def test_scatter_refuses_a_duplicate_destination_outside_the_scratch_page():

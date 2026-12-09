@@ -11,14 +11,14 @@ This is the ORACLE a future device writer (``kv_quant.h``) and the two new row o
 * row layouts          plain row ``[V 256 | K 256]`` = 512 B; K-split row ``[V 256 | ones 32 (0x38) | K 256 | pad 32 (0x00)]`` = 576 B (the 544 B row is not 64 B aligned: sparse_sdpa refuses it).
 * byte model           bytes per user-token-layer (row at its 64 B stride + ``IDX_BYTES``), pool capacity per DP pair, page and request bytes.
 * pool op models       ``scatter_rows`` / ``gather_rows`` (the semantics of the two new ops) and the row ids they take: ``chunk_row_ids`` / ``history_row_ids``.  Per-DEVICE ids: the SPMD program runs the owner
-                       pair's chunk on all four chips, so a non-owner device gets rows of the scratch page (page 0, "rows are never read as KV") instead of the owner's rows.
+                       pair's chunk on all four chips, so a non-owner device WRITES rows of the scratch page (page 0, "rows are never read as KV") and READS rows of the zero page (page 1, all zero bytes) instead of the owner's rows.
 """
 
 from __future__ import annotations
 
 import numpy as np
 
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, SCRATCH
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, SCRATCH, ZERO
 
 NAN_CODE, MAX_CODE, ONES_CODE = 0x7F, 0x7E, 0x38  # 0x38 = e4m3 1.0 (E = 7, M = 0)
 V_COLS, K_COLS, ONES_COLS, PAD_COLS = 256, 256, 32, 32
@@ -184,10 +184,12 @@ def chunk_row_ids(rm, user, p0, t, owner):
 
 
 def history_row_ids(rm, user, lk, owner):
-    """Row ids of ``kv_gather_rows`` for the first ``lk`` rows of ``user`` on one device (owner: ``read_rows``, unmapped positions read the zero row; non-owner: scratch rows, the result is dropped)."""
+    """Row ids of ``kv_gather_rows`` for the first ``lk`` rows of ``user`` on one device (owner: ``read_rows``, unmapped positions read the zero row; non-owner: rows of the ZERO page, page 1).
+    P2 M3 (spec v2 s1) supersedes the M1 rule "non-owner reads scratch rows, the result is dropped": the non-owner attention output is neutralised by a multiply, NaN x 0 = NaN, and the scratch page is written by parked
+    lanes, so a non-owner device must read FINITE, all-zero rows; the zero page is never written by anything."""
     if owner:
         return np.asarray(rm.read_rows(user, np.arange(lk)), dtype=np.int64)
-    return SCRATCH * PAGE + np.arange(lk, dtype=np.int64) % PAGE
+    return ZERO * PAGE + np.arange(lk, dtype=np.int64) % PAGE
 
 
 def scatter_rows(pool, ids, rows):

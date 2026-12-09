@@ -45,6 +45,18 @@ def pack_memory(bits: np.ndarray, lane: int) -> dict:
     return {PACK + i: b for i, b in enumerate(tiles.astype("<u2").tobytes())}
 
 
+SRC = 0x10000  # the row-major source row of the prefill assembly
+
+
+def run_probe_rm(asm: str, ks: bool, bits: np.ndarray):
+    """``write_row_rm`` (the prefill assembly, M3-1) compiled and executed: the source = 512 bf16 [V | K] row-major."""
+    prog = rc.Program(asm, "row_rm_ks" if ks else "row_rm_plain")
+    mem = {SRC + i: b for i, b in enumerate(bits.astype("<u2").tobytes())}
+    nan, n = prog.run([SRC, ROW], mem)
+    rb = 576 if ks else 512
+    return np.array([mem.get(ROW + i, 0) for i in range(rb)], dtype=np.uint8), nan, n
+
+
 def datasets():
     rng = np.random.default_rng(5)
     f32 = lambda x: kq.f32_to_bf16_bits(x.astype(np.float32))  # noqa: E731
@@ -83,6 +95,37 @@ def test_the_compiled_riscv_code_is_byte_exact(asm, ks, name, lane):
     want = kq.quant_row(bits[:256], bits[256:], ks)
     assert got.tolist() == want.tolist()
     assert nan == int((want == 0x7F).sum())
+
+
+@pytest.mark.parametrize("ks", [False, True], ids=["plain", "ksplit"])
+@pytest.mark.parametrize("name", ["gauss", "wide", "tiny"])
+def test_the_compiled_prefill_assembly_is_byte_exact_and_equals_the_decode_row(asm, ks, name):
+    bits = datasets()[name]
+    got, nan, _ = run_probe_rm(asm, ks, bits)
+    want = kq.quant_row(bits[:256], bits[256:], ks)
+    assert got.tolist() == want.tolist()
+    assert nan == int((want == 0x7F).sum())
+    dec, _, _ = run_probe(asm, ks, bits, 9)  # decode == prefill on the compiled RISC-V code too
+    assert got.tolist() == dec.tolist()
+
+
+@pytest.mark.parametrize("ks", [False, True], ids=["plain", "ksplit"])
+def test_the_prefill_assembly_meets_the_same_instruction_gate(asm, ks):
+    _, _, n = run_probe_rm(asm, ks, datasets()["gauss"])
+    n_dec = run_probe(asm, ks, datasets()["gauss"], 5)[2]
+    print(
+        f"W2 {'K-split' if ks else 'plain'} row: {n} instructions ({n / 512:.2f} per element); the decode row {n_dec}"
+    )
+    assert n / 512 <= GATE_INSTR_PER_ELEM
+    assert n <= n_dec  # no per-chunk face-offset arithmetic: never dearer than the decode row
+
+
+def test_the_decode_probe_functions_are_unchanged_by_the_prefill_template():
+    """M3-1 refactored the constant blocks into ``write_const_blocks``: the decode functions (row_plain / row_ks) must compile to the same instructions as in the audited M2 header (the instruction counts of the M2
+    result: 7,532 plain / 7,641 K-split rows at -O2)."""
+    asm = asm_of(KERNELS, qsa_q4.KV_ROW_WRITER_Q_OPT)
+    got = {ks: run_probe(asm, ks, datasets()["gauss"], 5)[2] for ks in (False, True)}
+    assert got == {False: 7532, True: 7641}, f"the decode row instruction counts moved: {got} (M2: 7532 / 7641)"
 
 
 def test_the_kernel_build_level_is_the_gate_level():
