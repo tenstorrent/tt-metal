@@ -98,6 +98,41 @@ void kernel_main() {
             noc_async_read_barrier();
         }
     }
+#ifdef FT_ER_FAST
+    // DSV41_FT_ER_FAST: the same y row copy with plain (not volatile) pointers, the 8 words of a row unrolled: the
+    // loads of a row are issued back to back instead of one L1 round trip each (this copy sits between the all-reduce
+    // landing and the expand compute). The compiler barriers keep it after the landing wait / read barrier and before
+    // push_back.
+    asm volatile("" ::: "memory");
+    {
+        uint32_t* B = reinterpret_cast<uint32_t*>(cbb.get_write_ptr());
+        const uint32_t* Y = reinterpret_cast<const uint32_t*>(y_l1);
+        for (uint32_t gi = 0; gi < NG; ++gi) {
+            for (uint32_t p = 0; p < P; ++p) {
+                const uint32_t tb_p = TG * (g0 + NGRP * p);
+                const uint32_t nv_p = group_nv(p);
+                uint32_t* Bt = B + (gi * P + p) * (TILE / 4);
+                for (uint32_t h = 0; h < 2; ++h) {
+                    const uint32_t* src = Y + gi * (YB / 4) + h * (YB / 8) + tb_p * 8;
+                    uint32_t* dst = Bt + 512 + 256 * h + YR0 * 16;
+                    for (uint32_t m = 0; m < nv_p; ++m) {
+                        uint32_t w[8];
+#pragma GCC unroll 8
+                        for (uint32_t e = 0; e < 8; ++e) {
+                            w[e] = src[m * 8 + e];
+                        }
+#pragma GCC unroll 8
+                        for (uint32_t e = 0; e < 8; ++e) {
+                            dst[m * 16 + 2 * e] = w[e] << 16;
+                            dst[m * 16 + 2 * e + 1] = w[e] & 0xFFFF0000u;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    asm volatile("" ::: "memory");
+#else
     {
         volatile tt_l1_ptr uint32_t* B = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbb.get_write_ptr());
         volatile tt_l1_ptr uint32_t* Y = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(y_l1);
@@ -122,6 +157,7 @@ void kernel_main() {
             }
         }
     }
+#endif
     cbb.push_back(G * NG);
     // Atomics expect an ack on Blackhole (posted is forced off) and the next kernel snapshots the NIU ack counter at
     // its start: wait for the ack here.

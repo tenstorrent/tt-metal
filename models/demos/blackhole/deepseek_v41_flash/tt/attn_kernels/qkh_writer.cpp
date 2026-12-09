@@ -20,5 +20,15 @@ void kernel_main() {
             out, o_acc, 2048, {.offset_bytes = i * 2048}, {.page_id = (t0 + i) * 16 + n, .offset_bytes = 0});
     }
     noc.async_write_barrier();
+#ifdef QKH_KVSIG
+    // DSV41_QKH_KVFUSE (tt/paged_ops.qkh_kv_step): the tiles are in q_rot; the kv-step core that writes the last ring
+    // slice of row t0 + i (runtime args 3 + 2i, 4 + 2i: its NoC x, y) reads columns 14 / 15 once both rope cores have
+    // counted
+    const uint32_t sem = get_semaphore(0);
+    for (uint32_t i = 0; i < nt; ++i) {
+        noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(3 + 2 * i), get_arg_val<uint32_t>(4 + 2 * i), sem), 1);
+    }
+    noc_async_atomic_barrier();
+#endif
     out.pop_front(nt);
 }

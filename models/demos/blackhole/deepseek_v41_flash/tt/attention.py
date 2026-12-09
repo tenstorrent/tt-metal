@@ -553,6 +553,12 @@ class DSV41Attention:
             else:
                 attn_front(x, self.af_w1, self.af_w2, self.qk_gamma, qr, kv, q, stage=3, **af_kw)
             self._last_qr = qr
+            if getattr(
+                self, "_qk_defer", False
+            ):  # DSV41_QKH_KVFUSE: the paged step runs qk_heads with the KV step (tt/qkh_kvstep.py)
+                from models.demos.blackhole.deepseek_v41_flash.tt.qkh_kvstep import Deferred
+
+                return Deferred(kv, q, st["Ch"], st["Sh"], T)
             return qk_heads(kv, q, st["Ch"], st["Sh"], T)
         y = self._lin(x, self.wqkv, "QKV")
         if hasattr(self, "qk_gamma"):
@@ -565,6 +571,12 @@ class DSV41Attention:
         self._last_qr = qr  # the indexer of index-source layers consumes it
         q = self._lin(qr, self.wq_b, "QB")
         if AF.flag("DSV41_ATTN_QKHEADS", "1"):
+            if getattr(
+                self, "_qk_defer", False
+            ):  # DSV41_QKH_KVFUSE: the paged step runs qk_heads with the KV step (tt/qkh_kvstep.py)
+                from models.demos.blackhole.deepseek_v41_flash.tt.qkh_kvstep import Deferred
+
+                return Deferred(kv, q, st["Ch"], st["Sh"], T)
             return qk_heads(kv, q, st["Ch"], st["Sh"], T)
         return attn_pre(kv, q, None, None, None, None, st["Ch"], st["Sh"], T)
 
@@ -609,7 +621,10 @@ class DSV41Attention:
             part = self._lin(self._lin(c, self.wo_a, "OA"), self.wo_b, "OB")
             out = self.mesh_config.allreduce(part, self.ccl, axis=1)
             return ttnn.reshape(out, (1, 1, self.T, DIM))
-        if (
+        if getattr(self, "_s2post_out", None) is o:  # DSV41_S2_POST: sdpa2 already wrote rope_concat's output
+            self._s2post_out = None
+            c = o
+        elif (
             o.layout == ttnn.ROW_MAJOR_LAYOUT
         ):  # DSV41_ATTN_POSTFUSE: the raw SDPA output [1,32,T,512] -> inverse RoPE + head concat in one program
             c = AF.rope_concat(

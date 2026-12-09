@@ -103,6 +103,28 @@ def compact_pb():
     return int(os.environ.get("DSV41_SKINNY_XPAGE", "16384"))
 
 
+def rope_concat_out(mesh, T, nh, compact):
+    """The output tensor of rope_concat (also written by sdpa2 with DSV41_S2_POST)."""
+    if compact:
+        # skinny chains (tt/skinny.py): tiny 8 x 32 tiles, row tile m = t >> 3 at tile m * COMPACT_KSTRIDE, as a ROW_MAJOR buffer of 16 KiB pages (one contiguous 80 KiB read per row tile)
+        assert nh * 16 <= COMPACT_KSTRIDE and T <= 16
+        mt = 1 if T <= 8 else 2
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape([81920 * mt // compact_pb(), compact_pb() // 2]),
+            ttnn.bfloat16,
+            ttnn.ROW_MAJOR_LAYOUT,
+            mesh,
+            ttnn.L1_MEMORY_CONFIG if os.environ.get("DSV41_SKINNY_XL1") == "1" else ttnn.DRAM_MEMORY_CONFIG,
+        )
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 32, nh * 512]),
+        ttnn.bfloat16,
+        ttnn.TILE_LAYOUT,
+        mesh,
+        ttnn.L1_MEMORY_CONFIG if os.environ.get("DSV41_RC_L1") == "1" else ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
 def rope_concat(o, c, s, users, nh, compact=False):
     """Post-SDPA glue (DSV41_ATTN_POSTFUSE): o = SDPA output [1,32,T,512] bf16 ROW_MAJOR (page = h*T + t, ``users`` = T <= 32), c / s = the
     [1,T,1,512] bf16 TILE cos / negated-sin tables -> [1,1,32,nh*512] bf16 TILE DRAM (row t = user t, columns h*512 + d), the dims 448..511 of
@@ -125,25 +147,7 @@ def rope_concat(o, c, s, users, nh, compact=False):
     rc = allc[: 2 * T]
     npass = min(nh * T, len(allc) - 2 * T)
     pc = allc[2 * T : 2 * T + npass]
-    if compact:
-        # skinny chains (tt/skinny.py): tiny 8 x 32 tiles, row tile m = t >> 3 at tile m * COMPACT_KSTRIDE, as a ROW_MAJOR buffer of 16 KiB pages (one contiguous 80 KiB read per row tile)
-        assert nh * 16 <= COMPACT_KSTRIDE and T <= 16
-        mt = 1 if T <= 8 else 2
-        out = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([81920 * mt // compact_pb(), compact_pb() // 2]),
-            ttnn.bfloat16,
-            ttnn.ROW_MAJOR_LAYOUT,
-            mesh,
-            ttnn.L1_MEMORY_CONFIG if os.environ.get("DSV41_SKINNY_XL1") == "1" else ttnn.DRAM_MEMORY_CONFIG,
-        )
-    else:
-        out = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, 32, nh * 512]),
-            ttnn.bfloat16,
-            ttnn.TILE_LAYOUT,
-            mesh,
-            ttnn.L1_MEMORY_CONFIG if os.environ.get("DSV41_RC_L1") == "1" else ttnn.DRAM_MEMORY_CONFIG,
-        )
+    out = rope_concat_out(mesh, T, nh, compact)
     cmp_args = [int(compact), COMPACT_KSTRIDE, compact_pb().bit_length() - 1]
     bf = ttnn.bfloat16
     X, R, SC, XS, O, P, R2, RI, M, PP = range(10)

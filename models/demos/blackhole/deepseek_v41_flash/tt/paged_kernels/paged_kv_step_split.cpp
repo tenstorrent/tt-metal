@@ -14,6 +14,13 @@
 //     sparse_sdpa itself); bit-identical rows are checked by tests/test_fusedec_kvstep.py.
 // Compile-time args as paged_kv_step.cpp plus NPART at index 15 (accessors start at 16). Pool rows are written in
 // slices; the fp8 pool is the supported split format (a bf16 pool uses the same slicing without conversion).
+//
+// KVS_QKH (DSV41_QKH_KVFUSE, tt/paged_ops.qkh_kv_step): this kernel runs in the qk_heads program (tt/attn_pre.qk_heads,
+// attn_kernels/qkh_*.cpp) on cores of its own or next to a qk_heads copy core. kv is then q_rot (KV_MODE 0, written by
+// the same program) and one more accessor (after out) is the normed kv [1,1,T,512] that qk_heads copies into q_rot
+// row 0: the chunks c < 14 (copied bits) are read from it at the start, the chunks 14 and 15 (RoPE'd by the qk_heads
+// rope cores) from q_rot once both rope cores of the row have written their tiles and incremented semaphore 0 (the
+// last part only). The index build and the latent write run first, the ring write last; same values in every write.
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -113,6 +120,10 @@ void kernel_main() {
     constexpr auto ids_args = TensorAccessorArgs<pt_args.next_compile_time_args_offset()>();
     constexpr auto pool_args = TensorAccessorArgs<ids_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<pool_args.next_compile_time_args_offset()>();
+#ifdef KVS_QKH
+    constexpr auto kvn_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+    constexpr uint32_t ROPE_C = 14;  // first chunk the qk_heads rope cores write (dims 448..511)
+#endif
 
     constexpr uint32_t NCOMP = TOPK - WIN;
     constexpr uint32_t CH = 16 / NPART;                           // 32-element chunks of the row per part
@@ -140,6 +151,9 @@ void kernel_main() {
     const auto ids_acc = TensorAccessor(ids_args, a_ids, 2048);
     const auto pool_acc = TensorAccessor(pool_args, a_pool, ROW_B);
     const auto out_acc = TensorAccessor(out_args, a_out, TOPK * 4);
+#ifdef KVS_QKH
+    const auto kvn_acc = TensorAccessor(kvn_args, get_common_arg_val<uint32_t>(8), 2048);
+#endif
     experimental::CB cb(cb_id);
     cb.reserve_back(1);
     const uint32_t base = cb.get_write_ptr();
@@ -165,8 +179,20 @@ void kernel_main() {
     [[maybe_unused]] const uint32_t kv_off = (kv_r >= 16) ? 1024 : 0;
     if constexpr (WRITE_KV) {
         for (uint32_t c = part * CH; c < (part + 1) * CH; ++c) {
+#ifdef KVS_QKH
+            // the bits qk_heads copies into q_rot row 0, read from its source kvn ([1,1,T,512]: tile row row / 32)
+            if (c < ROPE_C) {
+                noc.async_read(
+                    kvn_acc,
+                    cb,
+                    1024,
+                    {.page_id = (row / 32) * 16 + c, .offset_bytes = ((row % 32) >= 16) ? 1024u : 0u},
+                    {.offset_bytes = B_KV + c * 1024});
+            }
+#else
             noc.async_read(
                 kv_acc, cb, 1024, {.page_id = kv_page0 + c, .offset_bytes = kv_off}, {.offset_bytes = B_KV + c * 1024});
+#endif
         }
     }
     [[maybe_unused]] const uint32_t lat_r = row % 32;
@@ -236,7 +262,8 @@ void kernel_main() {
     }
 #endif
 
-    // ---- 1. slice of the ring row
+    // ---- 1. slice of the ring row (KVS_QKH: after the index row, see the end)
+#ifndef KVS_QKH
     if constexpr (WRITE_KV) {
         if (active) {
             const uint32_t rr = kv_r & 15;
@@ -258,6 +285,7 @@ void kernel_main() {
                 {.page_id = ring_user + (p % RING), .offset_bytes = part * SLICE_B});
         }
     }
+#endif
 #ifdef KVS_PT_PREFIX
     if constexpr (RATIO > 0) {
         if (!pt_small && c1 > c0 && N > NCOMP) {
@@ -344,5 +372,45 @@ void kernel_main() {
     KVS_SYNC();
     noc.async_write(
         cb, out_acc, OUT_PER * 4, {.offset_bytes = B_OUT + lo * 4}, {.page_id = row, .offset_bytes = lo * 4});
+#ifdef KVS_QKH
+    // ---- 1. (deferred) slice of the ring row; the rope chunks come from q_rot once both rope cores of the row
+    // are done
+    if constexpr (WRITE_KV) {
+        if ((part + 1) * CH > ROPE_C) {
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0)), 2);
+            if (active) {
+                for (uint32_t c = (part * CH > ROPE_C ? part * CH : ROPE_C); c < (part + 1) * CH; ++c) {
+                    noc.async_read(
+                        kv_acc,
+                        cb,
+                        1024,
+                        {.page_id = row * 16 + c, .offset_bytes = 0},
+                        {.offset_bytes = B_KV + c * 1024});
+                }
+                noc.async_read_barrier();
+                KVS_SYNC();
+            }
+        }
+        if (active) {
+            for (uint32_t c = part * CH; c < (part + 1) * CH; ++c) {
+                const uint32_t rr = c < ROPE_C ? (row % 32) & 15 : 0;  // kvn row (row % 32) / q_rot row 0
+                for (uint32_t w = 0; w < 8; ++w) {
+                    rowb[c * 16 + w] = kvb[c * 256 + rr * 8 + w];
+                    rowb[c * 16 + 8 + w] = kvb[c * 256 + 128 + rr * 8 + w];
+                }
+            }
+            if constexpr (POOL_FP8) {
+                part_to_fp8(rowb, part * SLICE_W, (part + 1) * SLICE_W);
+            }
+            KVS_SYNC();
+            noc.async_write(
+                cb,
+                pool_acc,
+                SLICE_B,
+                {.offset_bytes = B_ROW + part * SLICE_B},
+                {.page_id = ring_user + (p % RING), .offset_bytes = part * SLICE_B});
+        }
+    }
+#endif
     noc.async_write_barrier();
 }

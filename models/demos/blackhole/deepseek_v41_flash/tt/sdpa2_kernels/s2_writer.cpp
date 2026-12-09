@@ -302,6 +302,59 @@ void kernel_main() {
         out_cb.wait_front(W);
     }
     constexpr uint32_t slice_bytes = W * 32 * out_elem_bytes;
+#ifdef S2_POST
+    // S2_POST: rope_concat's output layout. Head row h, slice tile k (column tile pg = h * 16 + split_g * W + k of the
+    // [1,1,32,OUT_ROWS*512] output): its 64 B row piece goes to row tok of that tile as two 32 B writes (faces 0 / 1,
+    // or the compact 8 x 32 tiny tile of row tile tok >> 3), from the untilized slice, or for the last merger's tiles
+    // W-2, W-1 from the rotated tiles in cb_rot (row h of a tile = face (h >> 4) * 2 row h & 15): the writes of
+    // attn_kernels/post_pass.cpp / post_writer.cpp.
+    {
+        constexpr uint32_t PO = sink_args.next_compile_time_args_offset();
+        constexpr bool COMPACT = get_compile_time_arg_val(PO) != 0;
+        constexpr uint32_t KSTRIDE = get_compile_time_arg_val(PO + 1);
+        constexpr uint32_t PBSH = get_compile_time_arg_val(PO + 2);
+        constexpr uint32_t cb_rot = get_compile_time_arg_val(PO + 3);
+        const auto po = TensorAccessor(out_args, out_addr, COMPACT ? (1u << PBSH) : 2048);
+        experimental::CB rot_cb(cb_rot);
+        const bool rope = split_g == M - 1;
+        if (rope) {
+            DeviceZoneScopedN("S2_W_ROTWAIT");
+            rot_cb.wait_front(2);
+        }
+        const uint32_t dst = ((tok >> 4) << 10) + ((tok & 15) << 5);
+        const uint32_t rd_out = out_cb.get_read_ptr();
+        const uint32_t rd_rot = rope ? rot_cb.get_read_ptr() : 0;
+        for (uint32_t h = 0; h < OUT_ROWS; ++h) {
+            for (uint32_t k = 0; k < W; ++k) {
+                const uint32_t pg = h * 16 + split_g * W + k;
+                const bool rot = rope && k >= W - 2;
+                const uint32_t s0 = rot ? rd_rot + (k - (W - 2)) * TILE_B + ((h >> 4) << 10) + ((h & 15) << 5)
+                                        : rd_out + h * slice_bytes + k * 64;
+                const uint32_t s1 = rot ? s0 + 512 : s0 + 32;
+                // one address per tile: both 32 B pieces sit in the same page (a tile never straddles a page)
+                if constexpr (COMPACT) {
+                    const uint32_t flat = ((tok >> 3) * KSTRIDE + pg) * 512 + (tok & 7) * 32;
+                    const uint64_t a = po.get_noc_addr(flat >> PBSH, flat & ((1u << PBSH) - 1));
+                    noc_async_write(s0, a, 32);
+                    noc_async_write(s1, a + 256, 32);
+                } else {
+                    const uint64_t a = po.get_noc_addr(pg, dst);
+                    noc_async_write(s0, a, 32);
+                    noc_async_write(s1, a + 512, 32);
+                }
+            }
+        }
+        {
+            DeviceZoneScopedN("S2_W_OUTWR");
+            noc_async_write_barrier();
+        }
+        if (rope) {
+            rot_cb.pop_front(2);
+        }
+        out_cb.pop_front(W);
+        return;
+    }
+#endif
     for (uint32_t h = 0; h < OUT_ROWS; ++h) {
         noc.async_write(
             out_cb,

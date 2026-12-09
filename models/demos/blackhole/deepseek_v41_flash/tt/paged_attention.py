@@ -82,17 +82,24 @@ class _PagedMixin:
         return cache[f]
 
     # ---- the paged step -------------------------------------------------------------------------------------------------------------
+    def _qkv_q_paged(self, x, st):
+        """``_qkv_q``; with DSV41_QKH_KVFUSE its qk_heads is deferred to ``_paged_attend`` (one program with the KV step)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt import qkh_kvstep as QKF
+
+        self._qk_defer = QKF.enabled()
+        try:
+            return self._qkv_q(x, st)
+        finally:
+            self._qk_defer = False
+
     def _paged_attend(self, q, lat, st, ratio, src_off, topk_out):
-        """q: [1,T,(9)32,512] RoPE'd tile (row 0 = kv vector, rows 1..8 = heads) -> attention output [1,T,32,512] (tile), same layout as SDPA decode."""
+        """q: [1,T,(9)32,512] RoPE'd tile (row 0 = kv vector, rows 1..8 = heads) -> attention output [1,T,32,512] (tile), same layout as SDPA decode.
+        (DSV41_QKH_KVFUSE: q may be a ``qkh_kvstep.Deferred``: qk_heads and the KV step then run as one program.)"""
+        from models.demos.blackhole.deepseek_v41_flash.tt import qkh_kvstep as QKF
+
         T = self.T
         ids = st.get("topk_ids") if ratio else None
-        idx = P.paged_kv_step(
-            self.kv.pool,
-            q,
-            lat,
-            st["pos"],
-            self.kv.page_table,
-            ids,
+        kvs = dict(
             ring_base=self.kv.ring_base(self.ring_slot),
             layer_key=self.ring_slot,
             ratio=ratio,
@@ -101,6 +108,14 @@ class _PagedMixin:
             ring_rows=self.kv.ring_rows,
             nq=getattr(self, "nq", 1),  # spec verify blocks: rows of one user are consecutive (user = row // nq)
         )
+        fused = None
+        if isinstance(q, QKF.Deferred):
+            fused = QKF.qkh_kv_step(q, self.kv.pool, lat, st["pos"], self.kv.page_table, ids, **kvs)
+            q = q.run() if fused is None else fused[0]
+        if fused is not None:
+            idx = fused[1]
+        else:
+            idx = P.paged_kv_step(self.kv.pool, q, lat, st["pos"], self.kv.page_table, ids, **kvs)
         q32 = ttnn.reshape(q, (1, T, PAD_HEADS, HEAD_DIM), (1, T, PAD_HEADS, HEAD_DIM))
         split = int(
             os.environ.get("DSV41_SPARSE_SPLIT", "0")
@@ -117,9 +132,23 @@ class _PagedMixin:
             from models.demos.blackhole.deepseek_v41_flash.tt import sdpa2 as S2
 
             # sdpa2 (default off): same inputs / outputs as the split kernel (tile q only), rows 9..31 of the output are not written (rope_concat reads rows 0..8)
+            ckc = self._ckc_sp_call()
+            post = None
+            if T <= 32 and AF.flag("DSV41_ATTN_POSTFUSE") and S2.post_ok(T, ckc) and "Ch" in st and "nSh" in st:
+                # DSV41_S2_POST: sdpa2's mergers also do _finish's rope_concat (fused rotation T only), the result is _finish's c
+                post = dict(
+                    c=st["Ch"],
+                    s=st["nSh"],
+                    nh=NH,
+                    compact=self._skin_on() and os.environ.get("DSV41_SKINNY_COMPACT", "1") == "1",
+                )
             o = S2.sparse_sdpa_v2(
-                qh, self.kv.pool, idx, HEAD_DIM, self.scale, 128, split, self._ckc_sp_call(), self.sp_sink, W=4
+                qh, self.kv.pool, idx, HEAD_DIM, self.scale, 128, split, ckc, self.sp_sink, W=4, post=post
             )
+            if post is not None:
+                ttnn.deallocate(idx)
+                self._s2post_out = o
+                return o
         elif split > 1 and T > 1:
             o = SS.sparse_sdpa_split(
                 qh,
@@ -185,7 +214,7 @@ class DSV41PagedAttention(_PagedMixin, DSV41Attention):
         self.kv.stage_ring(self.ring_slot, ring.float()[:, : self.kv.ring_rows])
 
     def forward(self, x, st):
-        q = self._qkv_q(x, st)
+        q = self._qkv_q_paged(x, st)
         o = self._paged_attend(q, None, st, 0, 0, P.WINDOW)
         return self._finish(o, st)
 
@@ -280,7 +309,7 @@ class DSV41PagedCompressedAttention(_PagedMixin, DSV41CompressedAttention):
     def forward(self, x, st):
         lat = self._compress_step(x, st) if self.source is None else self.source.last_lat
         self.last_lat = lat
-        q = self._qkv_q(x, st)
+        q = self._qkv_q_paged(x, st)
         if (
             self.indexer is not None
         ):  # index-source layer: (owners: append this step's key,) then refresh the selection shared by the next layers

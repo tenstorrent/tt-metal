@@ -12,6 +12,28 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
 
+#if defined(FT_RED_FAST) && FT_RED_FAST == 2 && defined(TRISC_MATH)
+namespace ckernel::sfpu {
+// DSV41_FT_RED_FAST=2: one SFPU call per slot for its Q tiles (accumulators 0..NQ-1, the slot's tiles copied to
+// NQ..2NQ-1), row by row: acc[q] = acc[q] + slot[q], the add of calculate_sfpu_binary ADD (fp32 DEST), each element
+// once per slot in the same slot order, so the same values.
+template <int ITER, int NQ>
+inline void ft_red_add_q(const uint32_t acc0, const uint32_t scr0, const uint32_t) {
+    for (int d = 0; d < ITER; d++) {
+#pragma GCC unroll 8
+        for (int q = 0; q < NQ; q++) {
+            sfpi::vFloat in0 = sfpi::dst_reg[(acc0 + q) * 32];
+            sfpi::vFloat in1 = sfpi::dst_reg[(scr0 + q) * 32];
+            sfpi::vFloat result = 0.0f;
+            result = in0 + in1;
+            sfpi::dst_reg[(acc0 + q) * 32] = result;
+        }
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+
 void kernel_main() {
     constexpr uint32_t CB_RECV = get_compile_time_arg_val(0);
     constexpr uint32_t CB_OUT = get_compile_time_arg_val(1);
@@ -46,9 +68,34 @@ void kernel_main() {
         }
         copy_init(CB_RECV);
         for (uint32_t s = 0; s < NR; ++s) {
+#if defined(FT_RED_FAST) && FT_RED_FAST == 2
+            for (uint32_t i = 0; i < Q; ++i) {
+                copy_tile(CB_RECV, s * Q + i, Q + i);
+            }
+            MATH((_llk_math_eltwise_binary_sfpu_params_(
+                ckernel::sfpu::ft_red_add_q<FT_RED_ITER, Q>, 0, Q, 0, VectorMode::R)));
+            continue;
+#endif
             for (uint32_t i = 0; i < Q; ++i) {
                 copy_tile(CB_RECV, s * Q + i, Q);
+#ifdef FT_RED_FAST
+                // DSV41_FT_RED_FAST: the same SFPU fp32 add (calculate_sfpu_binary ADD, as add_binary_tile) over the
+                // rows the compact tile holds: faces 0 and 1 (VectorMode::R), FT_RED_ITER SFPU rows of each (2 DEST
+                // rows per row: 4 for the 8-row tile, 8 for the 16-row tile) instead of all 4 faces x 8. Faces 2 / 3
+                // and the rows past the tile's height are never packed (pack of the 8x32 / 16x32 tile), so the packed
+                // bytes are the same.
+                MATH((SFPU_BINARY_CALL(
+                    DST_SYNC_MODE,
+                    DST_ACCUM_MODE,
+                    calculate_sfpu_binary,
+                    (APPROX, ckernel::BinaryOp::ADD, FT_RED_ITER, DST_ACCUM_MODE, ckernel::DstRoundingMode::Default),
+                    i,
+                    Q,
+                    i,
+                    VectorMode::R)));
+#else
                 add_binary_tile(i, Q, i);
+#endif
             }
         }
     }

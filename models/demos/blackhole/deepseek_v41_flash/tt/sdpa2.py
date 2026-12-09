@@ -96,8 +96,15 @@ def sparse_sdpa_v2(
     out_rows=9,
     stream=True,
     fuse_m=True,
+    post=None,
 ):
-    """Variant 2: same inputs / outputs as sparse_split.sparse_sdpa_split (q must be the [1,S,32,512] TILE layout), kernels sdpa2_kernels/s2_*.cpp."""
+    """Variant 2: same inputs / outputs as sparse_split.sparse_sdpa_split (q must be the [1,S,32,512] TILE layout), kernels sdpa2_kernels/s2_*.cpp.
+
+    post (DSV41_S2_POST, see post_ok): dict(c=, s=, nh=, compact=) = the inverse RoPE + head concat of attn_fused.rope_concat (fused form, T % 8 == 0
+    or T <= 8) done by the mergers: the slice-3 merger rotates the tiles of dims 448..511 (x @ R, R built by its reader from row 0 of the cos /
+    negated-sin table tiles exactly as attn_kernels/post_reader.cpp), and every merger writes its slice of the nh head rows straight into
+    rope_concat's output layout (compact tiny tiles or the [1,1,32,nh*512] TILE tensor). Returns that output instead of [1,H,S,512].
+    """
     md = q.device()
     H, S, D = 32, int(q.shape[1]), int(q.shape[3])
     topk = int(idx.shape[3])
@@ -117,15 +124,21 @@ def sparse_sdpa_v2(
     k_in_tile = 1088 if fp8 else 2048
     k_in_df = ttnn.bfloat8_b if fp8 else ttnn.bfloat16
     bf = ttnn.bfloat16
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, H, S, v_dim]),
-        bf,
-        ttnn.ROW_MAJOR_LAYOUT,
-        md,
-        ttnn.L1_MEMORY_CONFIG
-        if (out_l1 or os.environ.get("DSV41_SDPAOUT_L1", os.environ.get("DSV41_SDPA_L1")) == "1")
-        else ttnn.DRAM_MEMORY_CONFIG,
-    )
+    if post is not None:
+        from models.demos.blackhole.deepseek_v41_flash.tt import attn_fused as AF
+
+        assert post_fits(S, ckc) and W == 4 and out_rows == post["nh"], (S, W, out_rows)
+        out = AF.rope_concat_out(md, S, post["nh"], post["compact"])
+    else:
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, H, S, v_dim]),
+            bf,
+            ttnn.ROW_MAJOR_LAYOUT,
+            md,
+            ttnn.L1_MEMORY_CONFIG
+            if (out_l1 or os.environ.get("DSV41_SDPAOUT_L1", os.environ.get("DSV41_SDPA_L1")) == "1")
+            else ttnn.DRAM_MEMORY_CONFIG,
+        )
     # DSV41_L4_RANGES=1: the cores form one rectangle, so the dispatcher relays the 55 KB of binaries once, not once per grid row
     gw = _rect_width(n_cores, G, grid) if os.environ.get("DSV41_L4_RANGES", "0") == "1" else 0
     if gw:
@@ -180,14 +193,22 @@ def sparse_sdpa_v2(
         cb(MB, TILE, 1, bf),
         cb(CORR_R, TILE, nrecv, bf),
     ]
+    if post is not None:
+        RT, ROT, RSC = K_ROPE_RM, K_SCALE_BC, K_LAT_T  # (ids < 32: matmul operands)
+        cbs += [cb(RT, TILE, 2, bf), cb(ROT, TILE, 2, bf), cb(RSC, 512, 1, bf)]
     reader_ct = (
         [S, topk, k_chunk, D, K_RM, MASK_PART, IDX, CTRL, kv_b, KREQ, KACK, G, Q_IN, qface]
         + _acc(q)
         + _acc(kv)
         + _acc(idx)
+        + ([RT, RSC, 16 // W - 1] + _acc(post["c"]) + _acc(post["s"]) if post is not None else [])
     )
     writer_ct = [S, vDHt, OUT_RM, SCALE, COL_ID, NEGINF, 2, kv_b, IDX, KREQ, KACK, SINK, SINK_SCR, G, RECV_O, RECV_M, RECV_S,
                  OUT_A, OUT_B, MAX_A, MAX_B, SUM_A, SUM_B, H, D, W, out_rows, int(stream)] + _acc(out) + _acc(kv) + _acc(sink)  # fmt: skip
+    if post is not None:
+        from models.demos.blackhole.deepseek_v41_flash.tt import attn_fused as AF
+
+        writer_ct += [int(post["compact"]), AF.COMPACT_KSTRIDE, AF.compact_pb().bit_length() - 1, ROT]
     fid = getattr(ckc, "math_fidelity", ttnn.MathFidelity.HiFi4)
     approx = bool(getattr(ckc, "math_approx_mode", False))
     fp32 = bool(getattr(ckc, "fp32_dest_acc_en", True))
@@ -196,11 +217,14 @@ def sparse_sdpa_v2(
     compute_ct = [H, DHt, vDHt, Skt, _bits(scale), Q_RM, Q_IN, K_RM, K_IN, NEGINF, MASK_PART, SCALE, QK_IM, MAX_A, MAX_B,
                   SUM_A, SUM_B, OUT_A, OUT_B, CORR, OUT_IM, OUT_RM, CTRL, COL_ID, RECIP, 0, K_ROPE_RM, K_SCALE_BC, K_LAT_T,
                   K_ROPE_T, int(approx), qsb, 0, 1, SINK, G, RECV_O, RECV_M, RECV_S, 0, MA, MB, CORR_R, 1, 1, W, int(stream), int(fuse_m)]  # fmt: skip
+    if post is not None:
+        compute_ct += [RT, ROT]
     rt_r, rt_w, rt_c = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     # DSV41_SDPA2_NORTA=1: the reader / writer derive (row, split) and the leader / merger coordinates from the core's place in the
     # layout (define S2_NORTA_W = layout width), so the program has no per-core runtime arguments (the compute kernel reads none)
     norta = os.environ.get("DSV41_SDPA2_NORTA", "0") == "1"
     nr_def = [("S2_NORTA_W", str(gw or grid.x))] if norta else []
+    po_def = [("S2_POST", "1")] if post is not None else []
     for i, (cx, cy) in enumerate([] if norta else cores):
         t, g = i // G, i % G
         lx, ly = cores[t * G]
@@ -219,8 +243,9 @@ def sparse_sdpa_v2(
         core_ranges=core_set,
         compile_time_args=reader_ct,
         runtime_args=rt_r,
-        common_runtime_args=[q.buffer_address(), kv.buffer_address(), idx.buffer_address()],
-        defines=nr_def,
+        common_runtime_args=[q.buffer_address(), kv.buffer_address(), idx.buffer_address()]
+        + ([post["c"].buffer_address(), post["s"].buffer_address()] if post is not None else []),
+        defines=nr_def + po_def,
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -230,7 +255,7 @@ def sparse_sdpa_v2(
         compile_time_args=writer_ct,
         runtime_args=rt_w,
         common_runtime_args=[out.buffer_address(), kv.buffer_address(), sink.buffer_address()],
-        defines=nr_def,
+        defines=nr_def + po_def,
         config=ttnn.WriterConfigDescriptor(),
     )
     cc = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=fp32)
@@ -245,6 +270,7 @@ def sparse_sdpa_v2(
         compile_time_args=compute_ct,
         runtime_args=rt_c,
         common_runtime_args=[],
+        defines=po_def,
         config=cc,
     )
     prog = ttnn.ProgramDescriptor(
@@ -255,10 +281,27 @@ def sparse_sdpa_v2(
     prog.custom_program_hash = (0x5C3 << 40) | (
         hash((tag, W, out_l1, out_rows, stream, fuse_m, S, G, k_chunk, topk, int(fp8), str(fid), int(approx), int(fp32), _bits(scale), qface, tuple(_acc(q)),
               tuple(_acc(kv)), tuple(_acc(idx)), tuple(_acc(out)), tuple(_acc(sink)))
-             + ((gw,) if gw else ()) + (("norta",) if norta else ()))
+             + ((gw,) if gw else ()) + (("norta",) if norta else ())
+             + (("post", post["nh"], bool(post["compact"]), tuple(_acc(post["c"])), tuple(_acc(post["s"]))) if post is not None else ()))
         & ((1 << 40) - 1)
     )  # fmt: skip
+    if post is not None:
+        return ttnn.generic_op([q, kv, idx, sink, post["c"], post["s"], out], prog)
     return ttnn.generic_op([q, kv, idx, sink, out], prog)
+
+
+def post_fits(S, ckc):
+    """sdpa2 can also do rope_concat bit-identically to the two programs: rope_concat's fused rotation (T <= 8 or T % 8 == 0; its unfused
+    addcmul path runs in bf16 DEST) at the rotation's own HiFi4 / fp32-DEST setting, which must then also be sdpa2's."""
+    if not 1 <= S <= 32 or (S > 8 and S % 8 != 0):
+        return False
+    fid = getattr(ckc, "math_fidelity", ttnn.MathFidelity.HiFi4)
+    return fid == ttnn.MathFidelity.HiFi4 and bool(getattr(ckc, "fp32_dest_acc_en", True))
+
+
+def post_ok(S, ckc):
+    """DSV41_S2_POST=1 (default off) and post_fits."""
+    return os.environ.get("DSV41_S2_POST", "0") == "1" and post_fits(S, ckc)
 
 
 def _v2(q, kv, idx, scale, ckc, sink, out_l1=False):

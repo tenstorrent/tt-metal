@@ -220,4 +220,54 @@ void kernel_main() {
     if (q_state == 1) {
         push_q();
     }
+#ifdef S2_POST
+    // S2_POST (rope_concat fused into the merge): the merger of the last output slice (dims 384..511) gets the inverse
+    // RoPE pair rotation tiles R_j of dims 448 + 32 j .. + 31 (j = 0, 1) of this query row, built from row 0 of the cos
+    // / negated-sin table tiles (page tok * 16 + 14 + j) exactly as attn_kernels/post_reader.cpp builds them.
+    {
+        constexpr uint32_t PO = idx_args.next_compile_time_args_offset();
+        constexpr uint32_t cb_rt = get_compile_time_arg_val(PO);
+        constexpr uint32_t cb_rsc = get_compile_time_arg_val(PO + 1);
+        constexpr uint32_t M_ROPE = get_compile_time_arg_val(PO + 2);
+        constexpr auto c_args = TensorAccessorArgs<PO + 3, 5>();
+        constexpr auto s_args = TensorAccessorArgs<c_args.next_compile_time_args_offset(), 5>();
+        if (split_g == M_ROPE) {
+            DeviceZoneScopedN("S2_R_ROPE");
+            const auto c_acc = TensorAccessor(c_args, get_common_arg_val<uint32_t>(3), 2048);
+            const auto s_acc = TensorAccessor(s_args, get_common_arg_val<uint32_t>(4), 2048);
+            experimental::CB cbr(cb_rt), cbs(cb_rsc);
+            cbr.reserve_back(2);
+            cbs.reserve_back(1);
+            for (uint32_t j = 0; j < 2; ++j) {
+                const uint32_t tp = tok * 16 + 14 + j;
+                noc.async_read(c_acc, cbs, 64, {.page_id = tp, .offset_bytes = 0}, {.offset_bytes = j * 256});
+                noc.async_read(c_acc, cbs, 64, {.page_id = tp, .offset_bytes = 512}, {.offset_bytes = j * 256 + 64});
+                noc.async_read(s_acc, cbs, 64, {.page_id = tp, .offset_bytes = 0}, {.offset_bytes = j * 256 + 128});
+                noc.async_read(s_acc, cbs, 64, {.page_id = tp, .offset_bytes = 512}, {.offset_bytes = j * 256 + 192});
+            }
+            noc.async_write_zeros(cbr, 4096, {.offset_bytes = 0});
+            noc.write_zeros_l1_barrier();
+            noc.async_read_barrier();
+            // element (row r, col q) of a bf16 tile: face (r>>4)*2 + (q>>4), within-face (r&15)*16 + (q&15)
+#define EL(r, q) ((((((r) >> 4) << 1) + ((q) >> 4)) << 8) + (((r) & 15) << 4) + ((q) & 15))
+            for (uint32_t j = 0; j < 2; ++j) {
+                volatile tt_l1_ptr uint16_t* sc =
+                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cbs.get_write_ptr() + j * 256);
+                volatile tt_l1_ptr uint16_t* R =
+                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cbr.get_write_ptr() + j * 2048);
+                for (uint32_t e = 0; e < 32; e += 2) {
+                    const uint32_t half = e >> 4;                      // which face half of the table row
+                    const uint16_t c = sc[half * 32 + (e & 15)];       // cos at the even column
+                    const uint16_t s = sc[64 + half * 32 + (e & 15)];  // sin at the even column
+                    R[EL(e, e)] = c;
+                    R[EL(e + 1, e + 1)] = c;
+                    R[EL(e, e + 1)] = s;
+                    R[EL(e + 1, e)] = s ^ 0x8000;
+                }
+            }
+#undef EL
+            cbr.push_back(2);
+        }
+    }
+#endif
 }

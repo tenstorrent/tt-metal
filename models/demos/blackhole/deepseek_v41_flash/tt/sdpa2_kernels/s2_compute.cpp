@@ -14,6 +14,9 @@
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/tile_move_copy.h"
+#ifdef S2_POST
+#include "api/compute/matmul.h"
+#endif
 #include "api/compute/bcast.h"  // add_tiles_bcast_rows (mask add)
 #include "../sparse_split_kernels/ssplit_common.hpp"
 constexpr bool EXP_APPROX_MODE = get_compile_time_arg_val(ssplit::compute_ct_arg::MATH_APPROX_MODE) != 0;
@@ -762,6 +765,37 @@ void kernel_main() {
                     sink_per_row>(sum_cur.get_cb_id(), out_cur.get_cb_id(), Sqt, m_fin);
                 sdpa_cb_pop_front_out_of_line(m_fin, 1);
             }
+#ifdef S2_POST
+            // S2_POST (rope_concat fused into the merge): the last slice's merger rotates its tiles of dims 448..511
+            // (slice tiles W-2, W-1; row h = head h) with the reader's R_j: out = x @ R_j, one 32x32 matmul each, the
+            // attn_kernels/post_compute.cpp computation on the same bf16 x tile (rows >= the head count are don't-care:
+            // a matmul row depends on its own input row only). The untilize below still takes all W tiles; the writer
+            // sends the rotated tiles from cb_rot instead of their untilized copies.
+            if (split_g == M_SL - 1) {
+                DeviceZoneScopedN("S2_ROPE");
+                constexpr uint32_t cb_rt = get_compile_time_arg_val(48);
+                constexpr uint32_t cb_rot = get_compile_time_arg_val(49);
+                CircularBuffer rt_cb(cb_rt), rot_cb(cb_rot), oim_cb(cb_out_im);
+                oim_cb.wait_front(W);
+                rt_cb.wait_front(2);
+                reconfig_data_format(cb_rt, cb_out_im);  // matmul: in1 -> srcA, in0 -> srcB
+                pack_reconfig_data_format(cb_rot);
+                matmul_init(cb_out_im, cb_rt);
+                rot_cb.reserve_back(2);
+                for (uint32_t j = 0; j < 2; ++j) {
+                    tile_regs_acquire();
+                    matmul_tiles(cb_out_im, cb_rt, W - 2 + j, j, 0);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_tile(0, cb_rot);
+                    tile_regs_release();
+                }
+                rot_cb.push_back(2);
+                rt_cb.pop_front(2);
+                reconfig_data_format(cb_out_im, cb_out_im);
+                pack_reconfig_data_format(cb_out_rm);
+            }
+#endif
             {
                 DeviceZoneScopedN("S2_UNTIL");
                 compute_kernel_lib::untilize<W, cb_out_im, cb_out_rm>(/*num_blocks=*/Sqt);

@@ -319,6 +319,11 @@ class FuseTailAR:
                             CB_OWN,
                         ],
                         runtime_args=rt_cp,
+                        # DSV41_FT_RED_FAST=1 (default off): the fp32 SFPU adds over the compact tile's rows only (same adds, same order)
+                        # (=2: one SFPU call per slot over its Q tiles)
+                        defines=[("FT_RED_FAST", os.environ["DSV41_FT_RED_FAST"]), ("FT_RED_ITER", str(TILE_B // 128))]
+                        if os.environ.get("DSV41_FT_RED_FAST", "0") in ("1", "2")
+                        else [],
                         config=ttnn.ComputeConfigDescriptor(
                             math_fidelity=ttnn.MathFidelity.HiFi4,
                             fp32_dest_acc_en=os.environ.get("DSV41_FUSE_TAIL_FP32ACC", "1") == "1",
@@ -442,6 +447,8 @@ class FuseTailAR:
             compile_time_args=[CB_B, CB_S, T, nt, GC, gpc, sem_partner, TG, V["TILEB"], V["NP"] // NPL, P] + acc(x),
             runtime_args=rt_rd,
             common_runtime_args=[_rebase(x, px.get("base", 0), nt), gsem_addr, land_addr],
+            # DSV41_FT_ER_FAST=1 (default off): the y row copy with plain pointers (pure data movement, bit-exact)
+            defines=[("FT_ER_FAST", "1")] if os.environ.get("DSV41_FT_ER_FAST", "0") == "1" else [],
             config=ttnn.ReaderConfigDescriptor(),
         )
         writer = ttnn.KernelDescriptor(
