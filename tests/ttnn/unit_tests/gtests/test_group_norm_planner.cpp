@@ -373,6 +373,29 @@ TEST(GroupNormPlanner, L1OutputLargerThanTheWindowLeavesTheBudget) {
     EXPECT_LE(plan.footprint, plan.l1_budget);
 }
 
+// Each core of the shard grid takes one shard, so a grid with fewer cores than shards is refused, not half planned.
+TEST(GroupNormPlanner, MoreShardsThanCoresIsRefused) {
+    // 32 height shards of 128 rows on 16 cores.
+    EXPECT_THROW(planner::solve_plan(sharded(1, 4096, 320, 32, true, 128, 320, 8, 2, 1 * MiB)), PlanNotImplemented);
+    // 256 channels as shard columns of 16 on 8 cores: half the channels.
+    EXPECT_THROW(planner::solve_plan(sharded(1, 4096, 256, 32, false, 512, 16, 8, 8, 1 * MiB)), PlanNotImplemented);
+}
+
+// A streamed ROW_MAJOR shard tries smaller chunk heights before refusing: 8192-row shards stream at 64 KiB with a
+// chunk below the 32-row target.
+TEST(GroupNormPlanner, ShardedRowMajorStreamsWithASmallerChunk) {
+    planner::PlanInputs in = sharded(1, 65536, 32, 1, true, 8192, 32, 8, 1, 64 * KiB);
+    in.is_rm = true;
+    in.in_place = true;
+    in.has_gamma = false;
+    in.has_beta = false;
+    const planner::Plan plan = planner::solve_plan(in);
+    EXPECT_TRUE(plan.stream);
+    EXPECT_LT(plan.h, 32u);
+    EXPECT_LE(plan.footprint, plan.l1_budget);
+    check_plan(in, plan);
+}
+
 TEST(GroupNormPlanner, NoL1IsRefused) {
     EXPECT_THROW(planner::solve_plan(interleaved(0)), PlanNotImplemented);
     EXPECT_FALSE(planner::try_solve_plan(interleaved(0)).has_value());

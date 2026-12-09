@@ -518,6 +518,21 @@ ShardGeom shard_geom(const PlanInputs& in, bool stop_at_lanes = false) {
             tt::div_up(s.NHW, s.sh),
             s.sh));
     }
+    // The work list gives each core of the grid one shard; a layout with more shards than cores (several per core)
+    // would leave rows or channels without work.
+    if (s.gy * s.sh < s.NHW || s.gx * s.sw < s.C) {
+        refuse(fmt::format(
+            "shard {}x{} on a {}x{} grid covers {} of {} rows and {} of {} channels: more than one shard per core is "
+            "not supported",
+            s.sh,
+            s.sw,
+            s.gx,
+            s.gy,
+            std::min(s.gy * s.sh, s.NHW),
+            s.NHW,
+            std::min(s.gx * s.sw, s.C),
+            s.C));
+    }
     for (int64_t y = 0; y < s.gy; ++y) {
         s.vrows.push_back(std::min(s.sh, s.NHW - (y * s.sh)));
     }
@@ -647,16 +662,23 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows, bool sfpu_shift, bo
         footprint = footprint_bytes(f, fmt);
         ops_path = true;
     } else if (s.simple && fp_ops > l1_budget) {
-        h = gn_largest_divisor_at_most(rows_core, std::max<int64_t>(1, CHUNK_TILES_TARGET / s.W));
-        T = h * s.W;
-        B = rows_core / h;
-        const int64_t chunk_bytes = fmt.in_tile * T;
+        // The largest chunk height that divides the shard's tile rows and leaves room for the static CBs.
         Footprint f = common;
-        f.T = T;
         f.K_alloc = 0;
         f.stream = true;
-        const int64_t f_fixed = footprint_bytes(f, fmt);
-        const int64_t K_part = gn_floor_div(l1_budget - f_fixed, chunk_bytes);
+        int64_t K_part = -1, f_fixed = 0, chunk_bytes = 0;
+        for (h = gn_largest_divisor_at_most(rows_core, std::max<int64_t>(1, CHUNK_TILES_TARGET / s.W));;
+             h = gn_largest_divisor_at_most(rows_core, h - 1)) {
+            T = h * s.W;
+            chunk_bytes = fmt.in_tile * T;
+            f.T = T;
+            f_fixed = footprint_bytes(f, fmt);
+            K_part = gn_floor_div(l1_budget - f_fixed, chunk_bytes);
+            if (K_part >= 0 || h == 1) {
+                break;
+            }
+        }
+        B = rows_core / h;
         if (K_part < 0) {
             refuse(
                 fmt::format("the static CBs ({} B) exceed the L1 left beside the shards ({} B)", f_fixed, l1_budget));
