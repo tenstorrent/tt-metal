@@ -179,7 +179,8 @@ def main(name, width, height, picture_path, off_path, on_path, out_path, sheet_p
             del out
     if sheet_path:
         sheet(sheet_path, picture, {"off": off, "off+exp": kept["off+exp"], "old+exp": kept["old+exp"],
-                                    "new+exp": kept["new+exp"]}, [8, 24, 120], height, record["curves"], base)
+                                    "new+exp": kept["new+exp"]},
+              [8, 24, 120, count - 1] if count > 121 else [8, 24, count - 1], height, record["curves"], base)
     at = [0, 8, 24, 120, count - 1] if count > 121 else [0, 8, 24, count - 1]
     record["at"] = at
     record["rows"] = {arm: [values[i] for i in at] for arm, values in record["curves"].items()}

@@ -75,8 +75,34 @@ blx04 job); D = which layer owns ErosMax colour. no_push: read and measure only.
   green scene (Cb -15, Cr -2.4) takes about 3% off the magnitude. Check: mean (trim - gain) chroma at [::2, ::2]
   against all pixels on frame 8.
 
+- table1565.py over the 30 JSONs (`/home/smarton/fasth3/private/erosmax-colour/t1565/table.txt`): 7 cells
+  unchanged (six 1344x768 cells and 15 s 768x768: old = new to 0.001 at the read frames), 3 changed (4, 8, 10 s at
+  768x768; 5 of their 9 pairs; +0.002 to +0.015 from frame 8 on, always more colour kept; largest 8 s s44: old
+  1.000 0.986 0.968 0.929 0.969, new 1.000 1.000 0.983 0.943 0.983). In those cells both trims log 'ramp kept'
+  (no rise by frame 8); the new floor lifts frame 8 to the picture and later frames take frame 8's gain. The
+  match rule fired on none of the 30 pairs (decoded frame 0 reads 1.046-1.063 above the picture). The 27 stored
+  'on' clips equal the old replay byte for byte. `FIRST: pairs on 5c9369c8:` note sent 21:43 EST.
+- check1565.py (hypothesis CONFIRMED, s44 10 s wide, frames 0, 8, 24, 39): new+exp with the band hold's stride 2:
+  1.000 0.9686 0.9686 0.9746; with stride 1: 1.000 0.9942 0.9928 0.9993; off+exp 1.000 0.9965 0.9943 1.0004.
+  Trimmed frame 8 mean Cb, Cr minus picture: all pixels -0.376, +0.045; at [::2, ::2] -0.830, -0.340. Sheet
+  `trims-ex4s-8-768x768-s44.png` (off, old, new) looked at: agrees; by frame 120 the camera has moved.
+- The off switch is read from os.environ at each job's decode (pipeline_minimax_h3.py:4562, policy.py:539), so a
+  per-request key works if serving sets it in the process environment for the job (h3.py:710-718 does that).
+- Coordinator update 21:43 EST: urgent note to sulphur with the four rows and the interim setting: SENT 21:46 EST
+  (text in `tt-project/state/runs/5942/note-sulphur-2.txt`, queued id 2b17618408feab2f). Then crops for seeds 42,
+  43 of 10 s wide, one square, one 15 s wide before the pick: detached `sheets1565` (sheets1565.sh) writes
+  `/home/smarton/fasth3/private/erosmax-colour/t1565/fourway-<name>.png` and `rows-sheets/<name>.json`;
+  rc file `tt-project/state/runs/5942/sheets1565.rc`.
+- D, pick so far: (2) the export hold owns ErosMax colour on served jobs, model trim off there
+  (MINIMAX_H3_CHROMA_RAMP_TRIM=0 per request or at load). Rows off+exp level (wide frame 8 0.987-1.003, frame 24
+  0.984-1.001); new+exp 0.964-0.984 / 0.957-0.982: 5c9369c8e26e does not keep the layers from stacking. Stream
+  clips: new+hold = new, nothing stacks. Follow-ups to name: our dither unbiased under stride-2 sampling; a
+  default or a rule that sees the export (coordinator queues it); reviewer findings 4, 5, 7 for the commit's owner.
+
 ## Next step
-1. `fasth3-cpu python_env/bin/python tt-project/t1565/table1565.py <rows dir>`; `FIRST: pairs on 5c9369c8:` note.
-2. Optional: the stride-2/dither check (one small run).
-3. D's rows and pick; note to sulphur (promised by 22:30 EST); result.json (cells pairs-on-tip, commit-read,
-   export-cause, layer-options; no_push); `tp-commit --check`.
+1. When `sheets1565.rc` exists: look at the four `fourway-*.png` sheets (frames 8, 24, 120, last; columns off,
+   off+exp, old+exp, new+exp) and read the rows from `rows-sheets/*.json` (key `rows`, arms off+exp and new+exp).
+2. The pick (what serving and ltx-rt each must change; what is not known); short note to sulphur only if the pick
+   changed from note 2b17618408feab2f.
+3. result.json (cells pairs-on-tip, commit-read, export-cause, layer-options; no_push; message for the user);
+   `tp-commit --check`.
