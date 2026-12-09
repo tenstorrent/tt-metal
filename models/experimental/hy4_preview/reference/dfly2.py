@@ -461,18 +461,24 @@ class Hy4Dfly2(nn.Module):
         out = out.transpose(0, 1).reshape(W, -1)  # [W, H * v], head-major
         return F.linear(out * torch.sigmoid(F.linear(a, attn.linear_gate)), attn.o_proj)
 
-    def forward_layers(self, x, positions, stores, indices, rope_delta=0, form="absorbed", record=None):
+    def forward_layers(
+        self, x, positions, stores, indices, rope_delta=0, form="absorbed", record=None, latents=None, count=None
+    ):
         """The five layers and the final norm: x [W, hidden] at ``positions`` [W] -> z [W, hidden].
 
         stores[i]: backbone layer L[i]'s latent rows by position; draft layer i WRITES its rows for ``positions``
         into it (in place: KV Share, spec 1.5) before any row reads. indices[i] int [W, K]: the lists of
-        ``block_indices``. ``record``, a list, receives one LayerRecord a layer."""
+        ``block_indices``. ``record``, a list, receives one LayerRecord a layer (its ``latent`` as computed).
+        latents (the host control's hook, fused/dfly2 control.py latent_pack): the rows are written into the store
+        as ``latents(latent)`` (what the device's append stores, read back by the block's own rows); None: as
+        computed. count: the first ``count`` layers only, the final norm behind the last (None: all)."""
         cos, sin = self.rope(positions, rope_delta)
-        for i, layer in enumerate(self.layers):
+        layers = self.layers if count is None else self.layers[: int(count)]
+        for i, layer in enumerate(layers):
             a = rms_norm(x, layer.input_layernorm, self.cfg.norm_eps)
             q_resid, latent = self.latent(i, a, cos, sin)
             assert int(positions.max()) < stores[i].shape[0], "the block runs past the store"
-            stores[i][positions] = latent.to(stores[i].dtype)
+            stores[i][positions] = (latent if latents is None else latents(latent)).to(stores[i].dtype)
             attn = self.attend(i, a, q_resid, cos, sin, stores[i], indices[i], form)
             h = x + attn
             out = h + layer.mlp(rms_norm(h, layer.post_attention_layernorm, self.cfg.norm_eps))

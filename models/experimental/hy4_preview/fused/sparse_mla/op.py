@@ -192,6 +192,19 @@ class LayerIo:
         self.own_group, self.keep_out = int(own_group), keep_out
 
 
+def source_drops_tensor(mesh):
+    """A drop counter's page (SparseMla.source_drops): [1, 1, 1, 16] uint32 zeros in DRAM on every chip."""
+    t = ttnn.from_torch(
+        torch.zeros(1, 1, 1, 16, dtype=torch.int32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    ttnn.synchronize_device(mesh)
+    return t
+
+
 class SparseMla:
     def __init__(self, cfg: SparseMlaConfig, device, k_first: bool = False, frames=None, split_noc=None):
         """k_first: declare the K buffer before the readers' own buffers. It is one buffer over readers and
@@ -273,8 +286,12 @@ class SparseMla:
         # slot arithmetic (kernels/sm_reader.cpp SM_FRAMES). True: today's slot-major store (identity tables: the
         # same bytes); a kv_store Geometry: that layout (a frame-major pool), tables from set_frames.
         self.device, self.mcast_defines, self.timing = device, [], None
-        # source_drops: the drop counter of the SOURCE form (kernels/sm_reader.cpp SM_SOURCE_DROPS), a persistent word
-        # on every reader core, made with the first program in that form; read_source_drops()
+        # source_drops: the drop counter of the SOURCE form (kernels/sm_reader.cpp SM_SOURCE_DROPS), one DRAM page of
+        # 16 uint32 a chip (word 0 the count; spec hy4_specs/dfly2_device_spec.md 3.5, R1 and R6: it survives a prefill
+        # pass and takes no L1). A model with a draft section hands it the page it made while it was built
+        # (source_drops_tensor(), fused/dfly2 section.py Drafter.build: inside the serving form's decode range and
+        # before its captures); else source_drops_page() makes it with the first program in that form;
+        # read_source_drops(), write_source_drops()
         self.source_drops = None
         # More token rows than S-blocks (16 on 8; layer_attn PLAN.md section 19): rows u and u + groups queue on the
         # same S-blocks, a user's partial ends on S-block u % groups, and only the (user, step) pairs in which a merge
@@ -481,25 +498,40 @@ class SparseMla:
         ]
 
     def _source_drops_address(self) -> int:
+        """The DRAM address (bank 0: a one-page tensor) of the drop counter's page, the same on every chip."""
+        return int(self.source_drops_page().buffer_address())
+
+    def source_drops_page(self):
+        """The drop counter's DRAM page (a mesh tensor [1, 1, 1, 16] uint32, word 0 the count), made on the first
+        call."""
         if self.source_drops is None:
-            from models.experimental.hy4_preview.fused.layer_common import transport as _tp
-
-            self.source_drops = _tp.core_buffer(
-                self.device, [c for blk in self.blocks for c in blk.readers], 64, ttnn.uint32, width=16
-            )
-            ttnn.synchronize_device(self.device)
-        from models.experimental.hy4_preview.fused.layer_common import transport as _tp
-
-        return _tp.address(self.source_drops)
+            self.source_drops = source_drops_tensor(self.device)
+        return self.source_drops
 
     def read_source_drops(self, device_index: int = 0) -> int:
         """The source form's drop counter (kernels/sm_reader.cpp SM_SOURCE_DROPS) on one chip: token rows whose
         history was cut to keep a list within topk, summed over every launch in that form since the counter was made
-        (spec 3.5: expected 0). None before the first program in the source form."""
+        (spec 3.5: expected 0). A DRAM word: it survives a prefill pass and KV copies. None before the first program
+        in the source form."""
         if self.source_drops is None:
             return None
         t = ttnn.to_torch(ttnn.get_device_tensors(self.source_drops)[device_index]).to(torch.int64) & 0xFFFFFFFF
-        return int(t.reshape(-1, 16)[0, 0])  # the reader core of S-block 0, converter 0: (X0_LEFT, 0), sorted first
+        return int(t.reshape(-1)[0])
+
+    def write_source_drops(self, values) -> None:
+        """Host-write word 0 of the counter's page on every chip: values[chip] (the counter is set back with 0s;
+        a test writes marks to see that the page survives a prefill pass)."""
+        page = self.source_drops_page()
+        chips = self.device.get_num_devices()
+        assert len(values) == chips, (len(values), chips)
+        shards = []
+        for v in values:
+            row = torch.zeros(1, 1, 1, 16, dtype=torch.int32)
+            v = int(v) & 0xFFFFFFFF
+            row[0, 0, 0, 0] = v - (1 << 32) if v >= 1 << 31 else v
+            shards.append(ttnn.from_torch(row, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT))
+        ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(shards, self.device.shape), page)
+        ttnn.synchronize_device(self.device)
 
     # ---- the reader alone ------------------------------------------------------------------------------------
     def read_rows_program(self, kv, sel, out, layer: int, drop: bool = False, fidelity=ttnn.MathFidelity.LoFi):

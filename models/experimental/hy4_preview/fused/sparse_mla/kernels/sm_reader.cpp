@@ -152,12 +152,19 @@ void kernel_main() {
     uint32_t cut = 0;
     sm::read_source<USERS>(sel, reinterpret_cast<uint32_t>(ids), counts, hists, firsts, srcs, &cut);
 #ifdef SM_SOURCE_DROPS
-    // (SM_SOURCE_DROPS: the L1 address, the same on every reader core, of a persistent word: the reader core of
-    // S-block 0, converter 0 adds the token rows whose history was cut this launch; op.py SparseMla.source_drops)
+    // (SM_SOURCE_DROPS: the DRAM address, bank 0, of the chip's counter page (one 64-byte page, word 0; op.py
+    // SparseMla.source_drops; a DRAM word survives a prefill pass): the reader core of S-block 0, converter 0 adds
+    // the token rows whose history was cut this launch: read, add, write back, only when a row was cut. The scratch
+    // page's first 64 bytes carry it: read_source's pages there are read again by nothing, and the chunk loop
+    // writes the page only after the write has left.)
     if (block == 0 && conv == 0 && cut != 0) {
-        volatile tt_l1_ptr uint32_t* drops = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_SOURCE_DROPS);
+        const uint64_t drops = get_noc_addr_from_bank_id<true>(0, SM_SOURCE_DROPS);
+        noc_async_read(drops, reinterpret_cast<uint32_t>(ids), 64);
+        noc_async_read_barrier();
         invalidate_l1_cache();
-        *drops = *drops + cut;
+        ids[0] = ids[0] + cut;
+        noc_async_write(reinterpret_cast<uint32_t>(ids), drops, 64);
+        noc_async_write_barrier();
     }
 #else
     (void)cut;

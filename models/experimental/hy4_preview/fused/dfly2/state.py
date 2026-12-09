@@ -264,9 +264,10 @@ class Keep:
         )
         x_base = st.a.at(HUB_X)
         self.stream = stream
-        self.op = P.ProjProgram(
-            mesh,
-            units,
+        # (what every hidden half of the drafter is built with: the keep's, Z's G_h' and U_h', the steps' D; spec 3.4
+        # R6 decision 2: they share this parameter page and the go words of the first: ``half``)
+        self._half_kw = dict(
+            units=units,
             x_tiles=tiles,
             out_tiles=len(units) * W.UNIT_CT,
             fmt=fmt,
@@ -279,19 +280,11 @@ class Keep:
                 "meta": tp.address(self.meta),
                 "status": status_address,
             },
-            weights=stream,
             fidelity=fidelity,
+            tile_bytes=tiles * tile_bytes,
         )
-        rows, cols = tuple(mesh.shape)
-        proj = ttnn.MeshProgramDescriptor()
-        io = None
-        for c in range(chips):  # the chip's columns of h: tiles 6 c .. 6 c + 5 of the hub's x range
-            self.op.hub_addr["x"] = x_base + c * tiles * tile_bytes
-            desc, io = self.op.descriptor()
-            coord = ttnn.MeshCoordinate(c // cols, c % cols)
-            proj[ttnn.MeshCoordinateRange(coord, coord)] = desc
-        io = [t for t in io if t is not stream] + [stream, st.a.arena, self.meta]
-        self.hidden = (io, proj)
+        self.op = self._proj(stream)
+        self.hidden = self._half_program(self.op, stream)
         # the gather: the transport alone, the root's source its own hub x range (DeviceBlockInput's program 4)
         t = st.mt
         out_address = st.a.at(HUB_OUT)
@@ -335,6 +328,39 @@ class Keep:
         scale[ttnn.MeshCoordinateRange(root, root)] = s_desc
         self.scale = (s_io, scale)
         ttnn.synchronize_device(mesh)
+
+    def _proj(self, stream):
+        from models.experimental.hy4_preview.fused.projections import program as P
+
+        kw = {k: v for k, v in self._half_kw.items() if k not in ("units", "tile_bytes")}
+        kw["hub_buffers"] = dict(kw["hub_buffers"])
+        return P.ProjProgram(self.mesh, self._half_kw["units"], weights=stream, **kw)
+
+    def _half_program(self, op, stream):
+        """(io, MeshProgramDescriptor) of a hidden half on every chip: the chip's 6 tiles of the hub's x range (where
+        a broadcast left the rows) through ``op``'s units into the hub's output range."""
+        rows, cols = tuple(self.mesh.shape)
+        x_base, step = self._half_kw["hub_buffers"]["x"], self._half_kw["tile_bytes"]
+        proj = ttnn.MeshProgramDescriptor()
+        io = None
+        for c in range(self.mesh.get_num_devices()):  # the chip's columns: tiles 6 c .. 6 c + 5 of the hub's x range
+            op.hub_addr["x"] = x_base + c * step
+            desc, io = op.descriptor()
+            coord = ttnn.MeshCoordinate(c // cols, c % cols)
+            proj[ttnn.MeshCoordinateRange(coord, coord)] = desc
+        io = [t for t in io if t is not stream] + [stream, self.st.a.arena, self.meta]
+        return io, proj
+
+    def half(self, stream):
+        """Another hidden half of the drafter (Z's G_h' / U_h' on z, the steps' D: spec 3.4, WP7) on the keep's
+        placement, parameter page and GO WORDS (spec 3.4 R6 decision 2: the four halves never run at the same time
+        and their pages hold the same scalar 1): its own go tensor is freed and the keep's taken, as Stack.add_layer
+        shares a program set's go words. No L1 beyond the keep's. Returns (io, MeshProgramDescriptor) for the x the
+        hub's x range holds when it runs."""
+        op = self._proj(stream)
+        ttnn.deallocate(op.go)
+        op.go = self.op.go
+        return self._half_program(op, stream)
 
     def programs(self) -> list:
         """[(name, io, MeshProgramDescriptor)] in launch order (behind the HEAD, in the same trace)."""
@@ -450,16 +476,25 @@ class Validity:
 class DraftState:
     """The device state of the drafter on a DecodeModel's mesh: the snapshots, the keep, the validity rule."""
 
-    def __init__(self, model, fusion_stream=None, layers=PAIRED, fmt="bfp8"):
+    def __init__(self, model, fusion_stream=None, layers=None, fmt="bfp8"):
+        """layers: the paired backbone layers (None: the model's draft section's, else spec 1.4's PAIRED)."""
         self.model = model
+        drafter = getattr(model, "drafter", None)
+        if layers is None:
+            layers = PAIRED if drafter is None else drafter.paired
         self.snapshots = Snapshots(model.mesh, layers)
         self.keep = None if fusion_stream is None else Keep(model, fusion_stream, fmt=fmt)
         self.validity = Validity()
 
     def attach(self) -> list:
         """The snapshot copies into the model's layer programs (before its first step: a trace keeps what it
-        captured). Returns the paired layers the model has."""
-        return self.snapshots.attach(self.model.st)
+        captured), and the snapshots as the selection tables of the model's draft layers (fused/dfly2 section.py,
+        when it has a draft section). Returns the paired layers the model has."""
+        done = self.snapshots.attach(self.model.st)
+        drafter = getattr(self.model, "drafter", None)
+        if drafter is not None and drafter.states is not None:
+            drafter.set_snapshots(self.snapshots)
+        return done
 
     def programs(self) -> list:
         """The keep's programs, to queue behind the HEAD."""

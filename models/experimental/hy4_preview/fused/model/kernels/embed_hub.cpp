@@ -61,6 +61,26 @@
 // took a host row (FORCED or DRAFT) unless it is sticky. Every chip: its step page's positions, as above (the
 // draft steps' page arguments are 0). Runtime args 6 and 7 behind the walk's: the draft page's and the host's source
 // page's addresses (the root's DRAM).
+//
+// HY4_IN_WALK == 3 / 4: THE TWO IN PROGRAMS OF A DFLY2 PASS WITH A DRAFT SECTION (spec 3.6, "Kinds on the root, between
+// the two IN programs"; WP6). The root's word arithmetic is kernels/dfly_in.hpp (fused/model/walk.py ``dfly_in_walk``
+// / ``dfly_in_feed`` word for word; the host compiles the same header).
+//   == 3 (D-in: the pass's first IN program, on the drafter's fusion table T'): the walk of form 2 (no DRAFT page
+//     read). The BROADCAST IS 128 B: words 0 .. 7 the table ids (a TOKEN row its token, a DRAFT row the mask id:
+//     runtime arg 8 behind the walk's; an idle row 0), 8 .. 15 the positions, 16 .. 23 the rows' sources, 24 .. 31
+//     their STARTS (the block's first position: position - the wiring word's index). The root writes the FED page (the
+//     read pack's slot 1) and the walk page's first 64 B with a TOKEN row's token and the word DRAFT (bit 30) on a
+//     DRAFT row, | the positions; the sources into slot 2; clears the forced page as form 2. Every chip, behind the
+//     landing: its step page's positions (as form 2) and its BLOCK PAGE (runtime arg 2 behind the walk's, the draft
+//     steps' first page's slot, 0 in form 2: words 0 .. 7 the sources, 8 .. 15 the starts; the draft layers' row
+//     readers read it, sparse_mla SM_SOURCE), a write barrier, then the count for step_in. Scratch: the root's pages in
+//     bytes 0 .. 575 (ids | forced | the broadcast | the host's sources | SOURCES | the walk page | FED), the two
+//     pages' images in 576 .. 703.
+//   == 4 (the verify's IN behind the draft section, on the embedding table): no walk. The root reads FED (slot 1) and
+//     the DRAFT page; a word with bit 30 becomes the DRAFT page's word (clamped to the table); the completed tokens |
+//     positions go to FED, to the walk page's first 64 B and out in the 64-B broadcast. No forced page, no sources,
+//     NO STEP KERNEL and no page write on the chips: the pass's positions, RoPE tiles and contexts are those form 3's
+//     step kernel made in front of the draft section (the step page's counter advances once a pass, in form 3).
 
 #include <cstdint>
 
@@ -70,6 +90,9 @@
 
 #ifndef HY4_IN_WALK
 #define HY4_IN_WALK 0
+#endif
+#if HY4_IN_WALK >= 3
+#include "dfly_in.hpp"
 #endif
 
 void kernel_main() {
@@ -126,6 +149,29 @@ void kernel_main() {
             IDS);
         const auto walk_page = TensorAccessor(ids_args, walk_addr, WALK);
         noc_async_read(walk_page.get_noc_addr(0), scratch + 6 * IDS, WALK);
+#endif
+#if HY4_IN_WALK == 3
+        // scratch: [ids | forced | the broadcast (128 B) | the host's sources | SOURCES | the walk page (128 B) | FED]
+        constexpr uint32_t WALK = 128;
+        const uint32_t ids_addr = get_arg_val<uint32_t>(5);
+        const uint32_t walk_addr = get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 0);
+        noc_async_read(
+            TensorAccessor(ids_args, get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 7), IDS).get_noc_addr(0),
+            scratch + 4 * IDS,
+            IDS);
+        const auto walk_page = TensorAccessor(ids_args, walk_addr, WALK);
+        noc_async_read(walk_page.get_noc_addr(0), scratch + 6 * IDS, WALK);
+#endif
+#if HY4_IN_WALK == 4
+        // scratch: [ids | forced | the tokens | positions the rows run | the DRAFT page | FED as form 3 left it]
+        constexpr uint32_t WALK = 128;
+        const uint32_t ids_addr = get_arg_val<uint32_t>(5);
+        const auto walk_page = TensorAccessor(ids_args, get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 0), WALK);
+        noc_async_read(
+            TensorAccessor(ids_args, get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 6), IDS).get_noc_addr(0),
+            scratch + 3 * IDS,
+            IDS);
+        noc_async_read(TensorAccessor(ids_args, ids_addr + 1 * IDS, IDS).get_noc_addr(0), scratch + 4 * IDS, IDS);
 #endif
         noc_async_read_barrier();
         invalidate_l1_cache();
@@ -192,6 +238,29 @@ void kernel_main() {
                 }
                 noc_async_write(scratch + IDS, forced.get_noc_addr(0), IDS);
             }
+        }
+#elif HY4_IN_WALK == 3
+        {
+            volatile uint32_t* w = reinterpret_cast<volatile uint32_t*>(scratch);
+            const uint32_t mask = get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 8);
+            const uint32_t clear = hy4w::walk3(w, w + 16, w + 64, w + 96, vocab, mask, w + 32, w + 128, w + 80);
+            noc_async_write(scratch + 8 * IDS, walk_page.get_noc_addr(0), IDS);
+            noc_async_write(scratch + 8 * IDS, TensorAccessor(ids_args, ids_addr + 1 * IDS, IDS).get_noc_addr(0), IDS);
+            noc_async_write(scratch + 5 * IDS, TensorAccessor(ids_args, ids_addr + 2 * IDS, IDS).get_noc_addr(0), IDS);
+            if (clear != 0) {  // (not sticky: the host's rows are this pass's only)
+                for (uint32_t r = 0; r < 16; ++r) {
+                    words[16 + r] = 0;
+                }
+                noc_async_write(scratch + IDS, forced.get_noc_addr(0), IDS);
+            }
+        }
+#elif HY4_IN_WALK == 4
+        {
+            (void)words;
+            volatile uint32_t* w = reinterpret_cast<volatile uint32_t*>(scratch);
+            hy4w::feed4(w + 64, w + 48, vocab, w + 32);
+            noc_async_write(scratch + 2 * IDS, walk_page.get_noc_addr(0), IDS);
+            noc_async_write(scratch + 2 * IDS, TensorAccessor(ids_args, ids_addr + 1 * IDS, IDS).get_noc_addr(0), IDS);
         }
 #elif HY4_IN_WALK
         {
@@ -264,7 +333,12 @@ void kernel_main() {
         const uint32_t sender = get_arg_val<uint32_t>(1);
         const uint32_t sx = sender & 0xFFFF;
         const uint32_t sy = sender >> 16;
+#if HY4_IN_WALK == 3
+        // (the 128-B broadcast: table ids | positions | sources | starts)
+        noc_async_write(scratch + 2 * IDS, get_noc_addr(sx, sy, get_arg_val<uint32_t>(2)), 2 * IDS);
+#else
         noc_async_write(scratch + 2 * IDS, get_noc_addr(sx, sy, get_arg_val<uint32_t>(2)), IDS);
+#endif
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(sx, sy, get_arg_val<uint32_t>(3)), get_arg_val<uint32_t>(4));
         noc_async_atomic_barrier();
@@ -280,7 +354,34 @@ void kernel_main() {
         for (uint32_t r = 0; r < rows; ++r) {
             tokens[r] = landed[r];
         }
-#if HY4_IN_WALK
+#if HY4_IN_WALK == 3
+        // the pass's positions (the landing's words 8 .. 15) into the chip's step page and the rows' sources and
+        // starts (words 16 .. 31) into its BLOCK page, then step_in's go. The two pages' images in this core's scratch
+        // behind the root's ranges (bytes 576 .. 703); the landing itself is overwritten by the table rows below.
+        {
+            const uint32_t images = ((get_write_ptr(get_arg_val<uint32_t>(12)) + 63u) & ~63u) + 576u;
+            volatile tt_l1_ptr uint32_t* image = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(images);
+            for (uint32_t r = 0; r < 16; ++r) {
+                uint32_t p = 0;
+                if (r < 8) {
+                    p = landed[8 + r];
+                    p = p < (1u << 27) ? p : 0xFFFFFFFFu;
+                }
+                image[r] = p;
+                image[16 + r] = landed[16 + r];  // (words 0 .. 7 the sources, 8 .. 15 the starts)
+            }
+            noc_async_write(
+                images, get_noc_addr_from_bank_id<true>(0, get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 1)), 64u);
+            noc_async_write(
+                images + 64u, get_noc_addr_from_bank_id<true>(0, get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 2)), 64u);
+            noc_async_write_barrier();
+            const uint32_t hubq = get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 4);
+            noc_semaphore_inc(get_noc_addr(hubq & 0xFFFF, hubq >> 16, get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 5)), 1);
+            noc_async_atomic_barrier();
+        }
+#elif HY4_IN_WALK == 4
+        // (no page write and no step kernel: the pass's positions are the ones form 3's hubs wrote)
+#elif HY4_IN_WALK
         // the pass's positions (the landing's words 8 .. 15) into the chip's step page and the draft steps' pages,
         // then step_in's go. The three pages' images are built in this core's scratch behind the root's ranges
         // (768 B: bytes 512 .. 703), the landing itself is overwritten by the table rows below.

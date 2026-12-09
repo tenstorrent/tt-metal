@@ -15,9 +15,15 @@ fp32 tensor bit for bit: fused/dfly2/tests/test_weights_host.py):
     tables      BF16
     norms, the fusion gate, the sinks: fp32 (runtime parameters)
 
-What it does not model: the device's arithmetic (accumulation order, the multiplier's fidelity), the FP8 pack of the
-latent rows the draft layers append and read (WP5's part), the BF16 of the rows between programs (WP5: x, z; WP7:
-A, B, c), the draft head's format (WP7), our picks against the reference's (U5). Spec section 5's ownership table.
+    latent rows (WP5) the FP8 pack of the scratch rows a draft layer appends and its block's rows read back
+                (``latent_pack``: the append's mode, "nearest" or "truncate" with the reader's latent_scale; the
+                reader's flush of FP8 subnormals), through reference/dfly2.py forward_layers(latents=); the history
+                rows as the store holds them are the caller's (fused/dfly2 section.py store_rows)
+    x, z        (WP5) BF16 (``bf16``): x as the host feeds it, z as the hub takes it (``z_control``)
+
+What it does not model: the device's arithmetic (accumulation order, the multiplier's fidelity), the BF16 of the
+sublayers' outputs between programs, the BF16 of A, B, c (WP7), the draft head's format (WP7), our picks against the
+reference's (U5). Spec section 5's ownership table.
 
 WP2's proof against the fp32 reference (spec revision 3, ruling (c)) is ``tensor_bound`` / ``bound_failures``: a
 tensor bound on random inputs (z PCC, c PCC with ``prev`` forced to the reference's ids, no differing id that the
@@ -76,6 +82,63 @@ def two_terms(w: torch.Tensor) -> torch.Tensor:
 
 def bf16(t: torch.Tensor) -> torch.Tensor:
     return t.to(torch.bfloat16).float()
+
+
+# ---- the FP8 pack of the latent rows (spec section 5's table, WP5) -------------------------------------------------
+LATENT, ROPE, SCALE_BLOCK = 512, 64, 128  # a store row: 4 power-of-two scales of 128 e4m3 values, then BF16 RoPE
+E4M3_MAX, E4M3_MIN_NORMAL = 448.0, 2.0**-6
+
+
+def e4m3(v: torch.Tensor, mode: str) -> torch.Tensor:
+    """e4m3 values of ``v`` (already divided by its scale): "truncate" toward zero (the prefill stack's pack, the
+    append's append="truncate"), "nearest" (append="nearest"); clamped at 448; the subnormal step 2^-9 below 2^-6.
+    fused/layer_attn/tests/host_fp8_rows.py e4m3 (the host model the append's FP8 rows were measured against;
+    tests/test_section_host.py holds the two equal)."""
+    a = v.abs().double()
+    e = torch.floor(torch.log2(a.clamp(min=E4M3_MIN_NORMAL)))
+    step = torch.where(a < E4M3_MIN_NORMAL, torch.full_like(a, 2.0**-9), 2.0 ** (e - 3))
+    q = (torch.floor(a / step) if mode == "truncate" else torch.round(a / step)) * step
+    return (torch.sign(v).double() * q.clamp(max=E4M3_MAX)).float()
+
+
+def latent_pack(mode: str = "nearest", latent_scale=None, flush: bool = True):
+    """The hook of reference/dfly2.py forward_layers(latents=): rows [n, 576] (k_pass 512 | k_rope 64) -> the values
+    the draft layer's row reader takes back from the store: the BF16 input of the cast, 4 power-of-two scales a row
+    (2^ceil(log2(amax / 448))), e4m3 in the append's ``mode``, BF16 RoPE (host_fp8_rows.store); ``flush``: an e4m3
+    code below 2^-6 reads as 0 (the reader's unpacker holds no subnormals: sparse_mla tests/harness.py
+    fp8_subnormal); ``latent_scale`` (append="truncate"): the factor the model folds into w_k and w_v
+    (AttnLayer(latent_scale=)), i.e. on k_pass, not on the RoPE part."""
+    assert mode in ("nearest", "truncate"), mode
+    assert latent_scale is None or mode == "truncate", "latent_scale: the truncating pack's"
+
+    def pack(rows: torch.Tensor) -> torch.Tensor:
+        p = rows[..., :LATENT].float().to(torch.bfloat16).float()
+        shape = p.shape
+        p = p.reshape(-1, LATENT // SCALE_BLOCK, SCALE_BLOCK)
+        amax = p.abs().amax(-1, keepdim=True).clamp(min=1e-4)
+        scale = torch.pow(2.0, torch.ceil(torch.log2(amax / E4M3_MAX)))
+        code = e4m3(p / scale, mode)
+        if flush:
+            code = torch.where(code.abs() < E4M3_MIN_NORMAL, torch.zeros_like(code), code)
+        k_pass = (code * scale).reshape(shape)
+        if latent_scale is not None:
+            k_pass = k_pass * float(latent_scale)
+        return torch.cat([k_pass, rows[..., LATENT:].float().to(torch.bfloat16).float()], dim=-1)
+
+    return pack
+
+
+def z_control(model: D.Hy4Dfly2, x, positions, stores, indices, pack=None, count=None, record=None):
+    """z [W, hidden] of the draft layers on the device's inputs, as the device's section computes it (spec WP5 proof
+    (1)): x as the host feeds it (BF16), the scratch rows through ``pack`` (latent_pack; None: as computed: the
+    fp32 reference's form), the history rows ``stores`` as the store holds them (the caller's), z BF16 as the hub
+    takes it. ``model``: control_model(..) (the stored formats) or the fp32 reference. ``stores`` are written into
+    (pass copies)."""
+    with torch.no_grad():
+        z = model.forward_layers(
+            bf16(x), torch.as_tensor(positions), stores, indices, latents=pack, count=count, record=record
+        )
+    return bf16(z)
 
 
 def control_attention(a, c) -> None:

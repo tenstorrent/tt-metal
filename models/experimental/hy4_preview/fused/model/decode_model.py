@@ -191,6 +191,7 @@ class DecodeModel:
         walk=None,
         dfly=False,
         latent_eps=None,
+        drafter=None,
     ):
         """layers: the checkpoint's first ``layers`` layers with the model's head (78: the model; fewer: the cut
         models the reference's goldens are recorded for). max_positions: rounded up to frames of 8,192.
@@ -251,7 +252,13 @@ class DecodeModel:
         word in the step pages (StepInputs(delta=True); 0 for every row unless set_rope_deltas). Needs tables=True;
         not with mtp. Off: the model as before.
         latent_eps: the eps of the two latent norms (q_a_layernorm, kv_a_layernorm; fused/layer_attn
-        AttnLayer(latent_eps=)). None: the preview's 1e-6. Hy4: 1e-5 (spec 2.2). Recorded in ``stamp``."""
+        AttnLayer(latent_eps=)). None: the preview's 1e-6. Hy4: 1e-5 (spec 2.2). Recorded in ``stamp``.
+        drafter: the DFly2 DRAFT SECTION (fused/dfly2 section.py Drafter; spec 3.4, WP5; dfly=True only): its draft
+        layers are LayerStates of the Stack behind the backbone's (the verify pass's programs are the backbone's
+        alone), their sites behind the head's, Z behind them; ``drafter.arm(x, src, start)`` makes the next pass run
+        the section in front of its verify (host-fed x and BLOCK page: WP5; feed=False, so that the section's rows
+        run at the pass's own positions). ``stamp["latent_eps"]`` is then {"backbone", "draft"} (spec R5). None:
+        the model as before, program for program."""
         assert (
             rope_pairing() == "interleaved"
         ), "this checkpoint's RoPE pairing is interleaved: HY4_ROPE_PAIRING=interleaved"
@@ -276,6 +283,8 @@ class DecodeModel:
         self.dfly = bool(dfly)
         assert not self.dfly or (self.tables and not self.mtp), "DecodeModel(dfly=True): tables=True, no MTP layer"
         self.latent_eps = AttentionConfig().norm_eps if latent_eps is None else float(latent_eps)
+        self.drafter = drafter
+        assert drafter is None or self.dfly, "a draft section: DecodeModel(dfly=True)"
         self.mtp_streams = mtp_streams
         self.cache_layers = self.layers + int(self.mtp)  # layer slots of the latent store
         # what this model is, as plain values (spec 4.5: the form, the RoPE pairing, the latent norms' eps, the
@@ -286,6 +295,8 @@ class DecodeModel:
             "latent_eps": self.latent_eps,
             "latent_slots": self.cache_layers,
         }
+        if drafter is not None:  # (spec 3.4 R5: the eps a layer group)
+            self.stamp["latent_eps"] = {"backbone": self.latent_eps, "draft": float(drafter.latent_eps)}
         self.st = st = Stack(
             mesh_device,
             fidelity=fidelity,
@@ -356,6 +367,8 @@ class DecodeModel:
             rows_per_slot=self.lat_store.cap * kv_frames.FRAME_ROWS, num_layers=self.cache_layers
         )
         st.set_cache(self.cfg, self.kv)
+        if self.drafter is not None:  # (the drop counter's DRAM page, made in Drafter.build: spec 3.5, R1)
+            self.drafter.attach_cache(st)
         self._bound = None
         if self.tables:
             assert st.a.sm.frame_tables is not None and st.a.sm.geometry == self.lat_store.geometry
@@ -523,6 +536,13 @@ class DecodeModel:
         self.root = st.topo.chip(st.topo.root)
         self.programs = None  # the layers' programs, built at the first step
         self._trace_id = None
+        self._trace_section = False  # (the captured pass holds the DFly2 draft section: _launch's check)
+        # WP6 (the walk, a test's switch): a pass queued ahead WITHOUT a trace (decode_blocks_walk's device passes in
+        # an untraced model: launched program by program, no host write between, as the traced replay)
+        self.ahead_untraced = False
+        # (a test's hook, the walk: after(name) behind every program of the walk's passes, host-written or queued
+        # ahead, which then run program by program; None: as before)
+        self.walk_probe = None
         self.steps = 0
         self.status_reads, self.status_s = 0, 0.0  # _check_pass: the status reads behind passes, their seconds
         self._next = [0] * ROWS
@@ -573,6 +593,11 @@ class DecodeModel:
             norms += [norm_w] + [
                 mtp_norms[k] for k in ("input_layernorm", "post_attention_layernorm", "final_layernorm")
             ]
+        elif self.drafter is not None:
+            # behind the head's site (index 2 N, as without the section): fused/dfly2 section.py Drafter.site_indices
+            self.drafter.bind(self)
+            extra, extra_norms = self.drafter.sites(head, norm_w)
+            norms += extra_norms
         else:
             extra = []
         st.set_sites(sites + [head] + extra, norms)  # (the head's site: index 2 N)
@@ -607,6 +632,8 @@ class DecodeModel:
         self._log_sources(n_layers)
         if self.mtp:
             self._load_mtp()
+        if self.drafter is not None:
+            self.drafter.build(self)
 
     def _log_sources(self, n_layers):
         """One line: where this build's weights were read from (the directories as resolved, not as configured)."""
@@ -1006,7 +1033,7 @@ class DecodeModel:
         ended on every chip (the host may read between programs: an untraced step only)."""
         st, mesh = self.st, self.mesh
         if self.programs is None:
-            if self.mtp:  # (the Stack holds one more layer: the verify pass is the backbone's)
+            if self.mtp or self.drafter is not None:  # (the Stack holds more layers: the verify pass is the backbone's)
                 self.programs = [
                     (f"{name}[{state.key}]", io, desc)
                     for state in st.layers[: self.layers]
@@ -1014,14 +1041,30 @@ class DecodeModel:
                 ]
             else:
                 self.programs = st.step_programs(first_post=True, last_post=False)
+        # (the DFly2 draft section in front of the verify: when the host armed it for this pass, Drafter.arm (WP5), or
+        # in every pass while D-in is on (WP6: its first program walks, the verify's IN is then the feed form)
+        section = self.drafter is not None and self.drafter.runs
+        d_in = section and self.drafter.d_in is not None
+        if section:
+            if d_in:
+                assert self.walk, "D-in: the walk's pages (DecodeModel(walk=True))"
+                assert self._trace_id is None or self._trace_section, "a trace captured without the draft section"
+            else:
+                assert self.feed is None and not self.traced, "the draft section of WP5: host-written passes, no trace"
+            self.drafter.launch(after)
+        elif self.drafter is not None and self.drafter.d_in is not None:
+            assert self._trace_id is None or not self._trace_section, "a trace captured with the draft section"
+        # (WP6: the drafter's state behind every HEAD, R3: the keep's programs; none before D-in is attached)
+        state = [] if self.drafter is None else self.drafter.keep_programs()
         if after is None:
-            self._launch_in()
+            self._launch_in(feed_form=d_in)
             Stack.launch(self.programs)
             self.head.launch(self.ids_out, self.kept)
+            Stack.launch(state)
             if self.draft_block is not None and tail:
                 self._draft_tail()
             return
-        self._launch_in()
+        self._launch_in(feed_form=d_in)
         ttnn.synchronize_device(mesh)
         after("in")
         for name, io, desc in self.programs:
@@ -1031,16 +1074,26 @@ class DecodeModel:
         self.head.launch(self.ids_out, self.kept)
         ttnn.synchronize_device(mesh)
         after("head")
+        for one in state:
+            Stack.launch([one])
+            ttnn.synchronize_device(mesh)
+            after(one[0])
         if self.draft_block is not None:
             self._draft_tail()
             ttnn.synchronize_device(mesh)
             after("draft")
 
-    def _launch_in(self):
+    def _launch_in(self, feed_form=False):
+        """The verify's IN. feed_form (WP6, a pass with D-in in front): embed_hub.cpp HY4_IN_WALK == 4, no walk and no
+        step kernel (D-in walked and made the pass's positions)."""
         if self.walk:
             pages = {"page": self.wpack.view(5), "steps": [step["sin"].page for step in self.draft_steps]}
             if self.dfly:  # (the DFly2 form: the draft page and the host's sources; embed_hub.cpp HY4_IN_WALK == 2)
                 pages.update(drafts=self.wpack.view(1), source=self.wpack.view(2))
+            if feed_form:
+                assert self.dfly
+                self.ein.launch(self.ids_out, self.feed.force, step=None, walk=dict(pages, form=4))
+                return
             self.ein.launch(self.ids_out, self.feed.force, step=self.sin, walk=pages)
         elif self.feed is not None:
             self.ein.launch(self.ids_out, self.feed.force, step=self.sin)
@@ -1070,6 +1123,8 @@ class DecodeModel:
             # stores were those of the step before after it, log mf_dm_L6_P31_tr; this step is the first replay)
             split = self.tail_split and self.draft_block is not None
             # (tracing.noted: the host's allocator books around the capture, if a build asks for them)
+            # (WP6: the trace holds the draft section or not, as the drafter is at the capture: _launch checks it)
+            self._trace_section = self.drafter is not None and self.drafter.runs
             with tracing.noted(self.mesh, "the decode step"):
                 self._trace_id = ttnn.begin_trace_capture(self.mesh, cq_id=0)
                 try:
@@ -1693,7 +1748,8 @@ class DecodeModel:
         # (a model without the draft tail walks alike: the read pack's draft pages are then whoever's wrote them,
         # mtp/tests/test_blocks.py phase walk)
         self._walk_level = (2 if any(int(b.want) > 1 for b in blocks) else 1) if self.tail_split else 2
-        can = self.traced and self._trace_id is not None and not is_mock()
+        can = (self.traced and self._trace_id is not None) or (self.ahead_untraced and not self.traced)
+        can = can and not is_mock()
         return self.wd.decode_blocks(blocks, ahead if can else False)
 
     def walk_write(self, blocks, tokens, positions, page, forced, rows, source=None) -> dict:
@@ -1717,7 +1773,7 @@ class DecodeModel:
         if not self.traced or self._trace_id is None or is_mock():
             # (the passes that compile and capture, and the mock: the pass runs inside _step, whole tail)
             self.set_draft_level(2)
-            self._step(tokens, positions)
+            self._step(tokens, positions, after=self.walk_probe)
             return {"words": None if is_mock() else self.feed.last_read, "level": self._tail_ran}
         if self.tail_split:
             self.set_draft_level(self._walk_level)
@@ -1729,7 +1785,11 @@ class DecodeModel:
 
     def _walk_queue(self, level: int) -> dict:
         t0 = time.perf_counter()
-        self._replay(level)
+        if self._trace_id is None:  # (ahead_untraced: the same programs launched, no host write)
+            assert self.ahead_untraced and not self.traced
+            self._launch(self.walk_probe)
+        else:
+            self._replay(level)
         self._tail_ran = level
         self.feed.queued()  # (the host's count of the step page's passes; no write: nothing is forced through it)
         if self.draft_block is not None and level >= 2:

@@ -364,6 +364,8 @@ class WalkDriver:
 #   DRAFT page  (16 words): the draft id of each DRAFT row, by the row (row first + j: draft j of its block)
 #   READ pack   slot 0 HEAD's ids | slot 1 the fed page (tokens | positions as the rows ran) | slot 2 the source
 #               page as the walk resolved it (16 words, NONE beyond the 8 rows and for an idle device row)
+#   BLOCK page  (16 words, every chip, WP6) src | start of the 8 rows (dfly_in_walk below): the draft layers' source
+#               and starts page (sparse_mla SM_SOURCE), written by the chip's own IN hub in a pass with a draft section
 
 DRAFT = 1 << 30
 NONE = 0xFFFFFFFF  # a source word: no source row
@@ -423,6 +425,65 @@ def dfly_forced_after(forced):
     if forced[STICKY] or not any(v & (FORCED | DRAFT) for v in forced[:ROWS]):
         return list(forced)
     return [0] * len(forced)
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# The two IN programs of a pass WITH a draft section (spec 3.6, "Kinds on the root, between the two IN programs";
+# WP6). kernels/dfly_in.hpp is these two functions word for word (embed_hub.cpp HY4_IN_WALK == 3 / 4; host-compiled
+# and compared in model/tests/test_dfly_in_host.py).
+#
+#   form 3 (D-in, the pass's FIRST IN program: the drafter's fusion table T'):  dfly_in_walk = dfly_walk, and
+#       the broadcast of 128 B to every chip: words 0 .. 7 the table ids (a TOKEN row its token, a DRAFT row the mask
+#       id 120009, an idle row 0), 8 .. 15 the positions, 16 .. 23 src, 24 .. 31 start (dfly_starts). The FED page
+#       and the walk page's words 0 .. 15: a TOKEN row's token, the word DRAFT (bit 30) on a DRAFT row, the
+#       positions. SOURCES as form 2. FORCED cleared as form 2. Every chip's hub: its step page's positions (the
+#       step kernel runs in THIS program) and its BLOCK page (words 0 .. 7 src, 8 .. 15 start: block_page).
+#   form 4 (the verify's IN behind the draft section, on the embedding table): dfly_in_feed: a FED word with bit
+#       30 becomes the DRAFT page's word (clamped to the table), the others stay; the completed 16 words go to FED
+#       and to the walk page's words 0 .. 15; the broadcast is tokens | positions (64 B). No walk, no FORCED, no
+#       SOURCES, no step kernel and no page write on the chips (the pass's positions, RoPE tiles and contexts are
+#       the ones form 3's step kernel made: the step page's pass counter advances once a pass, in form 3).
+# So form 4 after form 3 feeds what form 2 feeds (dfly_fed(dfly_walk(..))); the host never sees the FED page between
+# the two (it reads once, behind the pass).
+def dfly_starts(page, positions):
+    """start[r] = position[r] - index(wiring[r]) of every live row (the block's first position: by construction in
+    a device pass, by the host's wiring of its layout in a host-written one); IDLE for an idle row. A first row has
+    start == position (D-in's restore takes the kept row there)."""
+    return [
+        IDLE if positions[r] >= IDLE_FROM else (int(positions[r]) - ((int(page[16 + r]) >> 8) & 0xFF)) & 0xFFFFFFFF
+        for r in range(ROWS)
+    ]
+
+
+def dfly_in_walk(page, ids, forced, source, vocab, mask=MASK_ID):
+    """Form 3 (D-in) on the root's pages, as the kernel: (broadcast[32], fed[16], sources[16], clear) where ``fed``
+    is the FED page and the walk page's first 16 words as form 3 leaves them and ``clear`` says whether the root
+    clears the forced page behind the pass."""
+    assert 0 <= int(mask) < int(vocab), (mask, vocab)
+    tokens, positions, kinds, src = dfly_walk(page, ids, forced, source)
+    starts = dfly_starts(page, positions)
+    clamp = lambda t: 0 if int(t) >= vocab else int(t)
+    table = [int(mask) if k == KIND_DRAFT else clamp(t) if k == KIND_TOKEN else 0 for t, k in zip(tokens, kinds)]
+    fed = [DRAFT if k == KIND_DRAFT else clamp(t) if k == KIND_TOKEN else 0 for t, k in zip(tokens, kinds)]
+    broadcast = table + list(positions) + [int(v) for v in src] + starts
+    clear = not forced[STICKY] and any(v & (FORCED | DRAFT) for v in forced[:ROWS])
+    return broadcast, fed + list(positions), [int(v) for v in src] + [NONE] * ROWS, clear
+
+
+def dfly_in_feed(fed, drafts, vocab):
+    """Form 4 (the verify's IN behind a draft section): the FED page's 16 words as form 3 left them -> as the rows
+    run (a DRAFT word: the draft page's word r, an id outside the table 0)."""
+    out = []
+    for r in range(ROWS):
+        w = int(fed[r])
+        t = int(drafts[r]) if w & DRAFT else w
+        out.append(0 if t >= vocab else t)
+    return out + [int(v) for v in fed[ROWS : 2 * ROWS]]
+
+
+def block_page(broadcast):
+    """A chip's BLOCK page (16 words) as its hub writes it from form 3's broadcast: src | start."""
+    return [int(v) for v in broadcast[16:24]] + [int(v) for v in broadcast[24:32]]
 
 
 def dfly_host_page(tokens, positions, kinds, src, wiring, last, sticky=False):

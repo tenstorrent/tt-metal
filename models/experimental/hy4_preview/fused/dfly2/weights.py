@@ -796,15 +796,16 @@ def convert(
 # ---------------------------------------------------------------------------------------------------------------
 # Loading (every loader checks the stamp first)
 # ---------------------------------------------------------------------------------------------------------------
-def load_tables(out, want: dict, embedding: dict | None = None) -> dict:
-    """{name: BF16 table} of the three token tables. ``embedding``: the run's ``embedding_stamp`` of its backbone
-    (None: read by slice from $HY4_HF_MODEL)."""
+def load_tables(out, want: dict, embedding: dict | None = None, names=tuple(TABLES)) -> dict:
+    """{name: BF16 table} of the token tables ``names`` (default all three). ``embedding``: the run's
+    ``embedding_stamp`` of its backbone (None: read by slice from $HY4_HF_MODEL)."""
     if embedding is None:
         embedding = embedding_stamp()
     check(out, want, "tables", embedding=embedding)
     tables = {}
     dims = want["drafter_config"]["dims"]
-    for name in TABLES:
+    assert set(names) <= set(TABLES), names
+    for name in names:
         kept = torch.load(table_path(out, name), weights_only=True)
         diff = difference(kept.get("stamp"), dict(want, table=name, embedding=_sampled(embedding)))
         assert not diff, f"{table_path(out, name)}: another table than this run reads: {diff}"

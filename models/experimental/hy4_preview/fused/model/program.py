@@ -201,6 +201,11 @@ class LayerState:
     # and this one on the second (rows 8..15): the same streams, another site and another placement on the root
     dense2: object = None
     dense2_state: dict = None
+    # the per-layer hook of a layer group (spec hy4_specs/dfly2_device_spec.md 3.4 R5; a DFly2 draft layer, fused/dfly2
+    # section.py): applied by Stack._use before the layer's P1 and P2 are built. None for every backbone layer, whose
+    # descriptors are then the ones they were.
+    source: object = None  # (starts page, source page) of P2's SOURCE form (AttnLayer.set_source); None: the table
+    latent_eps: float = None  # the eps of the layer's latent norms (append's kv norm, query units); None: the set's
 
 
 class Stack:
@@ -558,6 +563,9 @@ class Stack:
         router_bias=None,
         streams=None,
         moe_layer=None,
+        source=None,
+        latent_eps=None,
+        sel=None,
     ):
         """One layer: ``lw`` the attention's projections (projections/layout.py layer_weights, gamma not folded),
         ``sink`` [64], the layer's two site indices (into set_sites' table: sites and norm weights), its slot in the
@@ -566,8 +574,14 @@ class Stack:
         holds already (a test case of fused/layer_attn set it) is this layer's.
         Nothing of a layer stays in L1: its projection streams, expert streams and router weight are DRAM tensors
         whose addresses go into the launches' runtime arguments, its bias and sink peer are runtime arguments, its
-        norms' weights are in the site table."""
+        norms' weights are in the site table.
+        The per-layer hook (spec 3.4 R5; a DFly2 draft layer; all three None for every backbone layer): ``source``
+        (starts page, source page): P2 in the SOURCE form (AttnLayer.set_source) on ``sel``, the layer's own
+        selection table (LayerState.sel); ``latent_eps``: the eps of the layer's two latent norms when it is not the
+        program set's (its query group's units built with that HY4P_NORM_EPS, its append's kv norm with it:
+        AttnLayer.set_weights(latent_eps=))."""
         assert self.table is not None, "set_sites first"
+        assert source is None or (len(source) == 2 and lw is not None and not lw.full), "source: a shared-indexer layer"
         # a full-indexer layer (its weights carry the indexer's: projections/layout.py layer_weights(.., indexer)) is
         # built with the full program set; its rank in the key store is its place among the full layers
         full = lw is not None and bool(lw.full)
@@ -590,7 +604,10 @@ class Stack:
                 a16.set_sink(sink, new=not a16.sink_args and any(state.attn16 is not None for state in self.layers))
             a16.gamma, a16.table, a16.site_index, a16.cache_layer = None, self.table, site_attn, int(cache_layer)
         if lw is not None:
-            a.set_weights(lw, free=False)  # (the layer before's groups and kv norm weight belong to its set)
+            # (the layer before's groups and kv norm weight belong to its set; latent_eps: this layer's own, R5)
+            a.set_weights(lw, free=False, **({} if latent_eps is None else {"latent_eps": float(latent_eps)}))
+            if latent_eps is not None:  # (the set's again: Stack._use gives the layer its own before a build)
+                a.kv_norm_eps = a.latent_eps
             for name in ("pre", "query", "post"):  # one set of go words per group for all layers of a program set
                 prog = getattr(a, name)
                 if (full, name) in self._go:
@@ -622,7 +639,19 @@ class Stack:
             int(cache_layer),
         )  # (gamma: site table)
         state = LayerState(
-            key, a.layer_set(), site_attn, site_mlp, int(cache_layer), m, m.layer_state(), a=a, full=full, rank=rank
+            key,
+            a.layer_set(),
+            site_attn,
+            site_mlp,
+            int(cache_layer),
+            m,
+            m.layer_state(),
+            sel=sel,
+            a=a,
+            full=full,
+            rank=rank,
+            source=None if source is None else tuple(source),
+            latent_eps=None if latent_eps is None else float(latent_eps),
         )
         if a16 is not None and not dense:
             # the 16-row sets of the layer: the 16-row MlpLayer is launched with the 8-row one's layer state (the
@@ -846,6 +875,20 @@ class Stack:
             setattr(a, k, getattr(state.attn, k))
         if getattr(self, "_sel", None) is not None:  # (the table's address is the descriptor's: no new program)
             a.sel = state.sel if state.sel is not None else self._sel
+        # the per-layer hook (spec 3.4 R5): the selection form of P2 and the append's latent eps of THIS layer. A
+        # layer without a hook leaves the set's form alone unless a hooked layer before it changed it (a caller's own
+        # set_ranges around a build, the MTP layer's, stays), and has the set's eps: its descriptors are the ones it
+        # had before the hook existed.
+        if state.source is not None:
+            a.set_source(*state.source)
+        elif getattr(a, "source_pages", None) is not None:
+            a.set_source(None, None)
+        if state.latent_eps is not None:
+            if not getattr(a, "_eps_hooked", False):  # (the set's own eps, given back to the next layer without one)
+                a._eps_kept, a._eps_hooked = a.kv_norm_eps, True
+            a.kv_norm_eps = state.latent_eps
+        elif getattr(a, "_eps_hooked", False):
+            a.kv_norm_eps, a._eps_hooked = a._eps_kept, False
         state.attn.programs = {}
         a._programs = {}
         state.mlp.use(state.mlp_state)
