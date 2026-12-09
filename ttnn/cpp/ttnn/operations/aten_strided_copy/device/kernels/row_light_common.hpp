@@ -27,12 +27,14 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/tile_constants.h"
+#include "aten_strided_copy_args.hpp"
 #include "work_split_common.hpp"
 
 namespace row_light {
 
-constexpr uint32_t TILE_DIM = 32;
-constexpr uint32_t FACE_DIM = 16;
+constexpr uint32_t TILE_DIM = tt::constants::TILE_HEIGHT;
+constexpr uint32_t FACE_DIM = tt::constants::FACE_HEIGHT;
 constexpr uint32_t DRAM_ALIGN = NOC_DRAM_READ_ALIGNMENT_BYTES;
 
 struct Pos {
@@ -95,8 +97,8 @@ struct Walk {
         *first = i < n1 ? i * u1 : n1 * u1 + (i - n1) * u2;
         // the first tile's position and tile column straight from the host's table; the digits (divisions) only when
         // the core steps at all
-        const tt_l1_ptr uint32_t* ent =
-            reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(A::TABLE + 4 * i));
+        const tt_l1_ptr uint32_t* ent = reinterpret_cast<const tt_l1_ptr uint32_t*>(
+            get_common_arg_addr(A::TABLE + aten_strided_copy::LIGHT_START_ENTRY * i));
         p = Pos{ent[0], ent[1], ent[2]};
         if (count > 1) {
             work_split::walk_digits<R>(*first, extent, live, idx);

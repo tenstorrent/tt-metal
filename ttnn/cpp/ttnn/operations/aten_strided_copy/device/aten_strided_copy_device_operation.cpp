@@ -11,6 +11,9 @@
 #include <tt_stl/fmt.hpp>
 
 #include <tt-metalium/constants.hpp>
+#include <tt_stl/reflection.hpp>
+
+#include "aten_strided_copy_planner.hpp"
 
 namespace ttnn::operations::aten_strided_copy {
 
@@ -20,9 +23,11 @@ namespace {
 
 constexpr size_t kMaxRank = 8;  // len(size) bound of the contract
 
-void refuse_value(bool ok, const std::string& message) {
+// The message is built only for a refusal: the public entry runs these checks on every call.
+template <typename MessageFn>
+void refuse_value(bool ok, const MessageFn& message) {
     if (!ok) {
-        throw std::invalid_argument(message);
+        throw std::invalid_argument(message());
     }
 }
 
@@ -107,33 +112,36 @@ void check_support(const AtenStridedCopyParams& params, const AtenStridedCopyInp
     const Tensor& src = inputs.src;
     const auto& size = params.size;
     const auto& stride = params.stride;
-    refuse_value(
-        size.size() == stride.size(),
-        fmt::format("aten_strided_copy: len(size)={} != len(stride)={}", size.size(), stride.size()));
-    refuse_value(
-        !size.empty() && size.size() <= kMaxRank,
-        fmt::format("aten_strided_copy: view rank {} outside [1, {}]", size.size(), kMaxRank));
+    refuse_value(size.size() == stride.size(), [&] {
+        return fmt::format("aten_strided_copy: len(size)={} != len(stride)={}", size.size(), stride.size());
+    });
+    refuse_value(!size.empty() && size.size() <= kMaxRank, [&] {
+        return fmt::format("aten_strided_copy: view rank {} outside [1, {}]", size.size(), kMaxRank);
+    });
     for (const uint32_t z : size) {
-        refuse_value(z >= 1, fmt::format("aten_strided_copy: every size must be >= 1, got {}", size));
+        refuse_value(z >= 1, [&] { return fmt::format("aten_strided_copy: every size must be >= 1, got {}", size); });
     }
     bool non_negative = params.storage_offset >= 0;
     for (const int64_t t : stride) {
         non_negative = non_negative && t >= 0;
     }
-    refuse_value(
-        non_negative,
-        fmt::format(
+    refuse_value(non_negative, [&] {
+        return fmt::format(
             "aten_strided_copy: strides and storage_offset must be >= 0, got stride={}, storage_offset={}",
             stride,
-            params.storage_offset));
+            params.storage_offset);
+    });
     const uint64_t numel = src.logical_shape().volume();
-    refuse_value(
-        last_element(params, numel).has_value(),
-        fmt::format("aten_strided_copy: the view addresses an element outside the storage of {} elements", numel));
-    refuse_value(!src.memory_config().is_sharded(), "aten_strided_copy: src must be interleaved, got a sharded tensor");
-    refuse_value(
-        !params.output_memory_config.is_sharded(),
-        "aten_strided_copy: the output memory_config must be interleaved, got a sharded one");
+    refuse_value(last_element(params, numel).has_value(), [&] {
+        return fmt::format(
+            "aten_strided_copy: the view addresses an element outside the storage of {} elements", numel);
+    });
+    refuse_value(!src.memory_config().is_sharded(), [] {
+        return std::string("aten_strided_copy: src must be interleaved, got a sharded tensor");
+    });
+    refuse_value(!params.output_memory_config.is_sharded(), [] {
+        return std::string("aten_strided_copy: the output memory_config must be interleaved, got a sharded one");
+    });
 
     const DataType dtype = src.dtype();
     if (dtype != DataType::BFLOAT16 && dtype != DataType::FLOAT32 && dtype != DataType::INT32) {
@@ -169,6 +177,25 @@ void AtenStridedCopyDeviceOperation::validate_on_program_cache_miss(
 void AtenStridedCopyDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& /*params*/, const tensor_args_t& inputs) {
     validate_not_in_place(inputs);
+}
+
+ttsl::hash::hash_t AtenStridedCopyDeviceOperation::compute_program_hash(
+    const operation_attributes_t& params, const tensor_args_t& inputs) {
+    // stride and storage_offset are not hashed: what they change in the program (compile-time args, CB sizes, core
+    // sets, arg counts) is in the plan's structure_hash, and the runtime-arg values they set (the walk, start tables,
+    // per-core starts) are rewritten by AtenStridedCopyProgramFactory::override_runtime_arguments on every hit. So a
+    // view that moves only its storage_offset reuses the program, as it did under generic_op.
+    const Plan& plan = solve_plan(plan_inputs(params, inputs.src));
+    ttsl::hash::hash_t hash = ttsl::hash::hash_objects_with_default_seed(
+        params.size,
+        params.output_memory_config,
+        inputs.src.tensor_spec(),
+        plan.structure_hash,
+        inputs.output.has_value());
+    if (inputs.output.has_value()) {
+        hash = ttsl::hash::hash_objects(hash, inputs.output->tensor_spec());
+    }
+    return hash;
 }
 
 AtenStridedCopyDeviceOperation::spec_return_value_t AtenStridedCopyDeviceOperation::compute_output_specs(

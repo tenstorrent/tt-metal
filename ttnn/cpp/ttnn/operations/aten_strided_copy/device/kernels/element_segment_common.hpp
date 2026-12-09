@@ -58,13 +58,15 @@
 #include "element_walk_common.hpp"
 #include "partial_tile_common.hpp"
 #include "work_split_common.hpp"
+#include "api/tile_constants.h"
+#include "aten_strided_copy_args.hpp"
 
 namespace element_segment {
 
 using element_walk::Pos;
-constexpr uint32_t TILE_DIM = 32;
-constexpr uint32_t FACE_DIM = 16;
-constexpr uint32_t NUM_FACES = 4;
+constexpr uint32_t TILE_DIM = tt::constants::TILE_HEIGHT;
+constexpr uint32_t FACE_DIM = tt::constants::FACE_HEIGHT;
+constexpr uint32_t NUM_FACES = tt::constants::TILE_HW / tt::constants::FACE_HW;
 constexpr uint32_t NO_KEY = 0xFFFFFFFF;
 constexpr uint32_t NO_SLOT = 0xFFFFFFFF;
 
@@ -277,7 +279,7 @@ struct Gather {
             // gathering RISCs read it): entry (8 words) [slots, first output tile, digit 0, digit 1, level 0 (m, row,
             // col), first walk position]; a one-slot core runs no division. Digits >= 2 stay 0, levels >= 1 unset:
             // never read.
-            constexpr uint32_t ENT = 8;
+            constexpr uint32_t ENT = aten_strided_copy::SEGMENT_START_ENTRY;
             constexpr uint32_t table_arg = start_arg + 2 + work_split::SPLIT_ARGS;
             const tt_l1_ptr uint32_t* tab = reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(table_arg));
             const tt_l1_ptr uint32_t* ent =
@@ -618,7 +620,7 @@ struct Gather {
             const uint32_t r1 = row_end(t, half);
             for (uint32_t r = row_begin(t, half); r < r1; ++r) {
                 const uint32_t dst = row0 + (r / FACE_DIM) * 2 * face_bytes + (r & (FACE_DIM - 1)) * face_row_bytes;
-                noc_async_read_with_state(MEM_ZEROS_BASE + (dst & 15), dst, tails.bytes);
+                noc_async_read_with_state(MEM_ZEROS_BASE + (dst & (NOC_L1_READ_ALIGNMENT_BYTES - 1)), dst, tails.bytes);
                 issued = true;
             }
         }

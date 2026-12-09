@@ -27,10 +27,11 @@
 #else
 #include "api/dataflow/dataflow_api.h"
 #endif
+#include "aten_strided_copy_args.hpp"
 
 namespace work_split {
 
-constexpr uint32_t SPLIT_ARGS = 7;  // [row_width, busy, n1, u1, u2, split_unit, live_rank]
+constexpr uint32_t SPLIT_ARGS = aten_strided_copy::SPLIT_ARGS;  // [row_width, busy, n1, u1, u2, split_unit, live_rank]
 
 struct CoreShare {
     uint32_t first;      // first output tile of this core in walk order

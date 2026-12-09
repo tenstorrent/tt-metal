@@ -30,6 +30,12 @@ constexpr uint32_t ROW_PARTIAL = 1;
 constexpr uint32_t COL_PARTIAL = 2;
 constexpr uint32_t NUM_PARTIAL_CLASSES = 3;
 constexpr uint32_t CLASS_TABLE_WORDS = 2 + MAX_DATA_RUNS + MAX_ZERO_RUNS;  // partial_tile::ClassRuns::WORDS
+// packed words the host writes and the kernels unpack: a class run is (start byte << RUN_START_SHIFT) | length, a
+// share-group core is noc_x | (noc_y << NOC_Y_SHIFT)
+constexpr uint32_t RUN_START_SHIFT = 16;
+constexpr uint32_t RUN_LENGTH_MASK = (1u << RUN_START_SHIFT) - 1;
+constexpr uint32_t NOC_Y_SHIFT = 16;
+constexpr uint32_t NOC_X_MASK = (1u << NOC_Y_SHIFT) - 1;
 constexpr uint32_t CLASS_TABLES_WORDS = NUM_PARTIAL_CLASSES * CLASS_TABLE_WORDS;
 constexpr uint32_t POS_WORDS = 3;   // (matrix, row, col)
 constexpr uint32_t SPLIT_ARGS = 7;  // work_split::SPLIT_ARGS: [row_width, busy, n1, u1, u2, split_unit, live_rank]
@@ -237,8 +243,8 @@ enum : uint32_t {
 }  // namespace window_writer_ct
 
 // ======================= common runtime args =======================
-// The only per-call values in any program are the two tensor addresses; every other common word is fixed by the
-// view (the cache key). The address slots per kernel are below.
+// The program key leaves stride and storage_offset out, so a hit rewrites every common and per-core word from the
+// call's plan, then the two tensor addresses into the address slots below.
 
 // tile_copy reader: [SRC_ADDR, VALID_ROWS, VALID_COLS, walk extents (R), walk src-tile strides (R), class tables,
 // (from index) START: src_base_tile, repeat_extent, SPLIT_ARGS, then the start table: rect_w + TILE_START_ENTRY / core]

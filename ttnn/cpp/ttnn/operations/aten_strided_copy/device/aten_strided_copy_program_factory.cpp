@@ -87,7 +87,8 @@ ProgramDescriptor AtenStridedCopyProgramFactory::create_descriptor(
     std::vector<uint32_t> share_coords;
     for (const CoreCoord& core : plan.share_cores) {
         const CoreCoord noc = src.device()->worker_core_from_logical_core(core);
-        share_coords.push_back(static_cast<uint32_t>(noc.x) | (static_cast<uint32_t>(noc.y) << 16));
+        share_coords.push_back(
+            static_cast<uint32_t>(noc.x) | (static_cast<uint32_t>(noc.y) << ::aten_strided_copy::NOC_Y_SHIFT));
     }
 
     for (const KernelPlan& kp : plan.kernels) {
@@ -156,15 +157,27 @@ void AtenStridedCopyProgramFactory::override_runtime_arguments(
     const AtenStridedCopyInputs& inputs,
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // The key (every attribute + the src / output specs) pins every other word, the CB sizes and the share
-    // semaphore; only the two tensor addresses vary, and they sit in the plan's address slots (common args).
+    // The key (compute_program_hash: the specs, size and the plan's structure_hash) pins the compile-time args, CBs,
+    // core sets, every arg count and the share group's coordinates (appended after the plan's common args). It
+    // leaves out stride and storage_offset, so every runtime-arg value of the call's plan is written here, then the
+    // two tensor addresses into the plan's address slots.
     const Plan& plan = solve_plan(plan_inputs(params, inputs.src));
     const uint32_t src_addr = inputs.src.buffer()->address();
     const uint32_t dst_addr = output.buffer()->address();
     for (uint32_t k = 0; k < plan.kernels.size(); ++k) {
+        const KernelPlan& kp = plan.kernels[k];
         auto& common = GetCommonRuntimeArgs(program, k);
-        for (const auto& [slot, role] : plan.kernels[k].address_slots) {
+        for (size_t i = 0; i < kp.common_args.size(); ++i) {
+            common[i] = kp.common_args[i];
+        }
+        for (const auto& [slot, role] : kp.address_slots) {
             common[slot] = role == TensorRole::SRC ? src_addr : dst_addr;
+        }
+        for (const auto& [core, args] : kp.core_args) {
+            auto& per_core = GetRuntimeArgs(program, k, core);
+            for (size_t i = 0; i < args.size(); ++i) {
+                per_core[i] = args[i];
+            }
         }
     }
 }

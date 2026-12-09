@@ -245,7 +245,8 @@ void kernel_main() {
                 if (any_tails && col_partial) {
                     for (uint32_t r = split_row; r < rows; ++r) {
                         const uint32_t d = slot + tails.in_row_offset + G::row_offset(r);
-                        noc_async_read_with_state(MEM_ZEROS_BASE + (d & 15), d, tails.bytes);
+                        noc_async_read_with_state(
+                            MEM_ZEROS_BASE + (d & (NOC_L1_READ_ALIGNMENT_BYTES - 1)), d, tails.bytes);
                     }
                 }
             }

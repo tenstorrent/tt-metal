@@ -13,9 +13,9 @@
 
 namespace ttnn::operations::aten_strided_copy {
 
-// What the caller chose, as resolved by the public entry. Every field is structural (it shapes the walk, the work
-// split and the CB sizes), so the default program key (every attribute + the tensor specs) is exact; the only
-// per-call values are the src / output addresses, which override_runtime_arguments writes.
+// What the caller chose, as resolved by the public entry. The program key (compute_program_hash) holds size, the
+// output memory config and the solved plan's structure; stride and storage_offset reach it only through that
+// structure, and override_runtime_arguments writes the runtime-arg values they set, with the tensor addresses.
 struct AtenStridedCopyParams {
     std::vector<uint32_t> size;                       // output shape, rank 1..8, every entry >= 1
     std::vector<int64_t> stride;                      // element strides into flat(src), >= 0
