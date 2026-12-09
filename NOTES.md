@@ -306,3 +306,56 @@ Exact next step:
 - Then: `ttp push --detach` in the land worktree; after it reports S: serve file line 1 (backup `.bak-1209g`),
   `fasth3-serve-stale`, `landed:` note, note to sulphur, `bin/fasth3-gap-row`, FLASH-BEYOND rows 3 and 5,
   ledger undo and close (#8560, #8577, #8651, #8652, #8708, #8709), result.json.
+
+## Run 6293, 10:28 EST: checks passed, the landing chain runs detached (land3)
+
+- `ttp checks --target origin/ltx-rt` on a3bcb6465a02: 4 checks passed (run dir 6293, checks.log). Ponytail pass, 199 added lines.
+- proof3 (started 10:14 EST) still waits for a lane (yyz2-c21u08 held shared by ttproject's spilled checks, yyz2-d30u08
+  by Quad task 15500). It gives up after 40 min (about 10:54 EST).
+- Detached chain `land3` = `tt-project/t1633/land1633.sh` (log `<run 6293>/land3.log`, rc `land3.rc`, state files in
+  `/home/smarton/fasth3/data/t1633/land-state/`): waits for proof3 (one more lane round if it got no lane), runs
+  check1633land.py into `post/PROOF-land2.txt`, and only on `PROOF pass` does `ttp push --detach` from the land
+  worktree, waits for it, moves the serve file (bak-1209g), sends the landed note and the note to sulphur.
+  Exit codes: 0 all done (S in land-state/S); 20 proof3 never ended; 21 hash check failed; 22 the proof job failed;
+  23 no lane in round 2 (then: blx04 as third lane under the 09:43 EST rules, or f201); 31-34 the push.
+  It is safe to run again after a fix: finished steps are skipped.
+- No row of fasth3-rows-owners.json names this change, so no `fasth3-gap-row` call; FLASH-BEYOND.txt rows 3 and 5 get
+  the result lines instead.
+
+### Left for the next run (after land3 ends)
+1. `tail -n 5 <run 6293>/land3.log`; on a failure quote the job log's last 20 lines and first error line
+   (`/home/smarton/fasth3/data/t1633/chain/p*-*.log`) before naming a cause.
+2. On rc 0: check `git merge-base --is-ancestor $(cat land-state/S) origin/ltx-rt`, read land-state/note-*.out and
+   serve-stale.rc.
+3. Append the result lines to rows 3 and 5 of /home/smarton/fasth3/private/flash-cuts/FLASH-BEYOND.txt.
+4. Ledger: remove the staged trees and env files on both lanes, close #8560, #8577, #8651, #8652, #8708, #8709.
+5. `ttp obligation progress o569` and its receipt; `tp-commit --check`; `ttp push --own --detach` for this branch.
+6. result.json: `done`, `no_push` (the land branch landed by my own push), `message` from the draft below,
+   `self_check` (tests' commands, fail on base in chain/failbase2.log, ponytail's three rounds).
+
+### Draft of the chat answer (fill in S)
+Flash linear pins ([task 1633]): one of the two lands, for one request shape.
+
+1. Balanced all-gather matmul pins
+- First + last, 10 s at 1344x768: 15.39 -> 14.91 s a call (0.48 s saved, both arms in one job). The picture held
+  every line of the rule file on seeds 44, 42 and 43; background ratio 1.065 against the limit 1.10; VBench level.
+  Landed on ltx-rt: <commit link S>. Off value: MINIMAX_H3_AGMM_MODE=accurate at load. No rebuild; the 77824 trace
+  is captured again at warm-up.
+- It is limited to the canvas rendered on three seeds. At 1536x672 (same token count) the seed-44 pair missed the
+  flicker line (0.146 against 0.137) and its background ratio was 1.184, so that canvas keeps the table pins.
+  768x1344 has no clip (its job failed at device open on yyz2-c21u08 while Quad's test reset the chips: `RuntimeError:
+  Query mappings failed on device 0 (0000:01:00.0): No such device`), so it keeps the table pins as well.
+- Text, 10 s: 13.85 -> 13.49 s a clip (0.35 s saved; host load 4.3-4.4 on that arm against 8.2-10.2 on the base).
+  The picture misses: flicker on seeds 42 and 43, pulse on all three, luma on 44 and 42. Not landed for text.
+  Pairs: /home/smarton/fasth3/data/t1633/post/fl1633a-vs-fl1633a0/look/.
+- Split arm (the balanced blockings with fp32 accumulation kept on; host load 35-42): text 13.92 -> 13.67 s
+  (0.25 s), first + last 15.31 -> 15.08 s (0.23 s); it misses picture lines too and lands on neither.
+- Proof on the landed head (one job, both arms): the seed-44 first + last clip equals the measured arm's, the text
+  clip equals the base's, the 1536x672 clip equals the table arm's, and the off value gives the clip from before.
+
+2. Fused ff2 matmul + reduce-scatter pin: 0 s. Flash already runs it: both arms log the same ff2 program (12x8
+   blocking, M6 K4 N8, 2x2, 5 workers a link), so there is nothing to switch.
+
+Gap: text stays at 13.85 s against Parshwa's 13.54 s (0.31 s left; this landing gives text nothing). The stream
+target is 8.0 s; a first + last call is 14.91 s after the landing, 6.91 s left.
+Told sulphur: the commit to serve, the key and its off value, and that only this Flash rung changes.
