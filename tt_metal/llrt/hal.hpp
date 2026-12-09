@@ -101,7 +101,9 @@ enum class HalL1MemAddrType : uint8_t {
     ETH_PTP_TRACE,  // Runtime FW entry/exit PTP stamps (Blackhole only)
     L1_ECC_HALT,    // L1 ECC halt record and BRISC release code, l1_ecc_halt_slot_t (Blackhole Tensix only)
     RING_BUF_HEAD,  // Watcher MPSC ring buffer head, outside the mailbox (Quasar dispatch only)
-    COUNT           // Keep this last so it always indicates number of enum options
+    T6_NEO_WORKER_TXN_COUNTERS,  // Quasar Tensix Neo per-RISC worker transaction counter banks
+    T6_NEO_WORKER_CONNECTIONS,   // Quasar Tensix Neo per-RISC worker -> fabric connection records
+    COUNT                        // Keep this last so it always indicates number of enum options
 };
 
 enum class HalDramMemAddrType : uint8_t {
