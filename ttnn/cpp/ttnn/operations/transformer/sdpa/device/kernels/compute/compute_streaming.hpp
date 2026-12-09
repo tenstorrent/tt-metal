@@ -468,11 +468,8 @@ void sub_exp_first_col_blocks(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb,
     }
 }
 
-// ===================== Fixed-offset softmax (SDPA_FIXED_MAX) =====================
-// SDPAProgramConfig::fixed_max = c: every score is exponentiated as exp(scale * s - c) with one constant c instead
-// of the running row max. The caller guarantees scale * s <= c, so the online-softmax rescale is exactly 1: no max
-// reduce or subtraction, SALAD adds the previous state, and the exp runs on the Q@K^T DEST before its only pack. The
-// max CBs carry zero tiles (normalize_row_streaming scales the sink term by exp(-c)).
+// SDPA_FIXED_MAX = c: exp(scale * s - c) replaces the running row max. The caller guarantees scale * s <= c, so the
+// online-softmax rescale is exactly 1 and the max CBs carry zero tiles.
 #ifdef SDPA_FIXED_MAX
 constexpr bool kSdpaFixedMax = true;
 constexpr uint32_t kSdpaFixedMaxBits = SDPA_FIXED_MAX;
@@ -495,9 +492,7 @@ ALWI void sdpa_fixed_max_exp_bias() {
     }
 }
 
-// Pack-thread half of a fixed-offset block: exp the sbh x sbw DEST tiles, pack them row-major into out_cb at
-// (row_base, col_base) and L1-accumulate them onto sum_cb's row tiles from row_base (the first column block
-// overwrites).
+// The first column block (col_base == 0) overwrites sum_cb's row tiles; later ones L1-accumulate onto them.
 ALWI void sdpa_fixed_max_exp_pack(
     uint32_t out_cb,
     uint32_t sum_cb,
@@ -532,7 +527,6 @@ ALWI void sdpa_fixed_max_exp_pack(
     PACK((llk_pack_reconfig_l1_acc(0)));
 }
 
-// Q@K^T block (as blocked_matmul_and_pack<true, ...>) with the exp and row-sum packs on its DEST.
 template <uint32_t in1_stride, uint32_t out_num_cols>
 void sdpa_fixed_max_qk_block(
     uint32_t in0_cb,
@@ -560,7 +554,7 @@ void sdpa_fixed_max_qk_block(
     tile_regs_release();
 }
 
-// Masked chunks: exp in place of the raw (mask-stamped) scores already in inout_cb. Caller did copy init.
+// The caller did copy_init(inout_cb).
 ALWI void sdpa_fixed_max_exp_inplace(
     uint32_t inout_cb,
     uint32_t sum_cb,
@@ -582,9 +576,7 @@ ALWI void sdpa_fixed_max_exp_inplace(
     tile_regs_release();
 }
 
-// SALAD with a correction factor of exactly 1: L1-accumulate the previous output rows and the row sums of row group
-// sum_q_subblock onto this K step's, at the write pointers (pack L1 accumulation must be on). Same layout and
-// indexing as salad_correct_fused.
+// SALAD with a correction factor of exactly 1. Pack L1 accumulation must be on.
 template <uint32_t sbh_t, uint32_t sbw_t, uint32_t dst_size>
 void sdpa_fixed_max_salad_add(
     uint32_t out_in_cb, uint32_t sum_in_cb, uint32_t out_out_cb, uint32_t sum_out_cb, uint32_t sum_q_subblock) {
@@ -1168,7 +1160,6 @@ static void sdpa_inner_loop_step(
     uint32_t kt_index_offset = 0;
 
     exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
-    // Fixed-offset softmax (see sdpa_fixed_max_exp_bias): ring joint MHA path only.
     constexpr bool fixed_max = kSdpaFixedMax && ring_mode && !kt_inplace_v && !use_provided_mask;
     if constexpr (fixed_max) {
         sdpa_fixed_max_exp_bias();
@@ -1182,8 +1173,6 @@ static void sdpa_inner_loop_step(
         CircularBuffer(save_max_cb).reserve_back(Sq_chunk_t);
     }
 
-    // Fixed offset: P@V row groups of the streaming height when it divides the Q chunk, else the solver's. With bf8
-    // K / V the fixed path's unpacks switch formats explicitly; with all-bf16 inputs these compile away.
     [[maybe_unused]] constexpr uint32_t fx_qktv_h_streaming =
         ttnn::transformer::sdpa::streaming_qktv_h(qktv_subblock_h, qktv_subblock_w, dst_size, Sq_chunk_t);
     [[maybe_unused]] constexpr uint32_t fx_qktv_h =
@@ -1264,8 +1253,7 @@ static void sdpa_inner_loop_step(
         const uint32_t first_half_last_sb = (active_Sk / 2 - 1) / actual_sbw;
 
         if constexpr (fixed_max) {
-            // Unmasked row: each Q@K^T block is exponentiated in DEST and packed once (final P, row sums). Masked
-            // row: raw scores, mask stamp, then the exp in place. No max reduce: the max CBs get zero tiles below.
+            // Masked rows: raw scores, mask stamp, then the exp in place. Others take the exp on the Q@K^T DEST.
             const bool stamp = uses_lightweight_mask && should_apply_lightweight_mask;
             for (uint32_t kt_subblock = 0; kt_subblock < kt_num_full_subblocks; ++kt_subblock) {
                 if (stamp) {
@@ -1353,7 +1341,6 @@ static void sdpa_inner_loop_step(
                     PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
                     UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
                     UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
-                    // The next row's Q@K^T init follows at the top of the loop.
                 }
             }
             if (!stamp) {
@@ -1552,9 +1539,6 @@ static void sdpa_inner_loop_step(
     // Lightweight ring mask tiles are permanently fronted — no pop needed.
 
     if constexpr (fixed_max) {
-        // ========== PHASE 2 (fixed offset): P@V per row group ==========
-        // P@V into the output row group at the write pointer, then (not the first K chunk) the previous output and
-        // row sums L1-accumulated onto it (correction factor exactly 1), then push / normalize.
         static_assert(Sq_chunk_t % fx_qktv_h == 0, "fixed-max P@V: whole row groups");
         static_assert(vDHt % qktv_subblock_w == 0, "vDHt must be evenly divisible by qktv_subblock_w");
         constexpr uint32_t v_num_subblocks = vDHt / qktv_subblock_w;

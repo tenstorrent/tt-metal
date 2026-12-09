@@ -7895,8 +7895,6 @@ def score_bound(q, k):
 def test_ring_joint_attention_fixed_max_accuracy(
     local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype, use_attention_sink, slack, expect_error
 ):
-    """program_config.fixed_max: softmax with a constant offset c (the inputs' score bound, or that plus slack) instead
-    of the running max matches the CPU reference; an offset out of range is rejected."""
     nh, sq = 4 * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
     torch.manual_seed(1234)
     # Gaussian inputs: the bound is ~2x the largest score (fa_rand's outlier rows would push it past the range).
@@ -7929,7 +7927,6 @@ def test_ring_joint_attention_fixed_max_accuracy(
 )
 @pytest.mark.parametrize("kv_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["kv_bf16", "kv_bf8"])
 def test_ring_joint_attention_fixed_max_perf(heads_per_chip, local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype):
-    """Time per call of the online softmax and fixed_max, alternated, same inputs (with an attention sink)."""
     runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
     try:
         nh, sq = heads_per_chip * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
