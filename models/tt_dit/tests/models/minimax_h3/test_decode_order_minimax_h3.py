@@ -388,7 +388,9 @@ def test_a_trimmed_frame_has_the_mean_chroma_of_all_its_pixels_at_every_second_p
     clip = np.full((9, 1152, 1344), 128, dtype=np.uint8)
     for at in range(9):
         clip[at, 768:] = np.rint(128 + (1 + at / 160) * np.tile(plane, (2, 1)))
+    decoded = clip[8, 768:].copy()
     chroma_ramp.ChromaRampTrim(768, None, lambda line: None)(clip)
+    assert (clip[8, 768:] != decoded).any()
     for trimmed in np.split(clip[8, 768:].astype(np.float32), 2):
         trimmed = trimmed.reshape(384, 672)
         for down, across in ((0, 0), (0, 1), (1, 0), (1, 1)):
