@@ -8,7 +8,8 @@ N=${1:?name}; TESTS=${2:-D,B,A,C}
 case $N in ''|*[!a-z0-9]*) echo "name: a-z and 0-9"; exit 2 ;; esac
 P=/home/smarton/fasth3/tt-metal/tt-project; D=$P/t1598; Q=/home/smarton/fasth3/data/t1598
 # blx04 reason (the coordinator's line, update of 06:33 EST 12-09):
-export FASTH3_BLX04_REASON="both READY lanes had 3-4 FastH3 jobs queued at 06:30 EST and the f202 window for the proof clip ends at 07:15 EST; one job, the stop-path proof"
+R0="the stop-path proof runs on blx04 by the coordinator update of 06:33 EST 12-09: same broker software as f202, and its body, tree and weights are staged here; one job per name"
+export FASTH3_BLX04_REASON="${FASTH3_BLX04_REASON:-$R0}"
 source "${CHAINLIB:-$P/harness/templates/chain/chainlib.sh}"
 CHAIN_STATE=$Q/$N.state; CHAIN_LOG=$Q/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=40; CHAIN_SUBMIT_WAIT=120; CHAIN_PLAN=1
 now() { TZ=America/Toronto date '+%H:%M %Z'; }
