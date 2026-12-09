@@ -108,46 +108,47 @@ def test_refiner_unet(
 # Format: {test_id: {"wormhole": perf_ns, "blackhole": perf_ns}}
 DEVICE_PERF_EXPECTATIONS = {
     "unet_1024x1024": {
-        # mean of 7 scheduled wh_n150 runs 2026-11-06..11-23 on 6 VMs (178.68M..180.33M)
-        "wormhole": 179_605_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
-        # mean of 3 scheduled bh_p150 runs 2026-10-10..10-12 (70.70M..70.74M); previous target 73.75M (2026-09-24, #55698)
-        "blackhole": 70_724_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (172.24M..172.33M)
+        "wormhole": 172_286_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 2 bh_p150 runs 2026-12-09 with the planned group_norm (65.17M..65.19M)
+        "blackhole": 65_181_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
     },
     "unet_512x512": {
-        # mean of 7 scheduled wh_n150 runs 2026-11-06..11-23 on 6 VMs (70.62M..71.07M)
-        "wormhole": 70_840_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (68.26M..68.43M)
+        "wormhole": 68_341_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "refiner_unet_1024x1024": {
-        "wormhole": 244_107_203 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
-        # mean of 8 scheduled bh_p150 runs 2026-11-06..11-23 on 4 VMs (107.05M..107.22M)
-        "blackhole": 107_150_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (223.86M..224.30M)
+        "wormhole": 224_079_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 2 bh_p150 runs 2026-12-09 with the planned group_norm (100.86M..100.90M)
+        "blackhole": 100_881_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
     },
     "refiner_unet_512x512": {
-        # mean of 3 scheduled wh_n150 runs 2026-09-19..09-21 (75.30M..75.42M) after #56767 (nlp_create_qkv_heads kernels, 2026-09-18)
-        "wormhole": 75_347_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (70.52M..70.64M)
+        "wormhole": 70_582_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "vae_decode_1024x1024": {
-        # mean of 2 wh_n150 runs 2026-11-24 on 2 VMs (643.65M..643.69M)
-        "wormhole": 643_671_000,
-        # mean of 3 bh_p150 runs 2026-11-24 on 3 VMs (250.49M..250.66M)
-        "blackhole": 250_562_000,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (550.39M..552.74M)
+        "wormhole": 551_566_000,
+        # mean of 2 bh_p150 runs 2026-12-09 with the planned group_norm (186.20M..186.25M)
+        "blackhole": 186_224_000,
     },
     "vae_decode_512x512": {
-        # mean of 2 wh_n150 runs 2026-11-24 on 2 VMs (158.89M..158.91M)
-        "wormhole": 158_898_000,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (133.42M..134.17M)
+        "wormhole": 133_796_000,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "vae_encode_1024x1024": {
-        # mean of 2 wh_n150 runs 2026-11-24 on 2 VMs (316.50M..316.53M)
-        "wormhole": 316_516_000,
-        # mean of 6 scheduled bh_p150 runs 2026-11-24..11-30 on 5 VMs (134.80M..134.91M)
-        "blackhole": 134_872_000,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (257.91M..258.26M)
+        "wormhole": 258_087_000,
+        # mean of 2 bh_p150 runs 2026-12-09 with the planned group_norm (96.33M..96.46M)
+        "blackhole": 96_393_000,
     },
     "vae_encode_512x512": {
-        # mean of 2 wh_n150 runs 2026-11-24 on 2 VMs (77.01M..77.08M)
-        "wormhole": 77_043_000,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (60.83M..60.90M)
+        "wormhole": 60_866_000,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "clip_encoder_1": {
