@@ -50,3 +50,15 @@ Task 1517 kept no per-block outputs (only whole-forward dumps), so both sides ar
    (`chain1577.sh c1577b flashorefp <block> - 1`). Even growth: report the curve and the fidelity lever, stop.
 2. Check job clips: sway.py copy + difference video under each colour video; `FIRST:` line with the six shifts.
 3. result.json with `message`, acceptance rows for the fix task, job ids, what was not checked.
+
+## Check chain launched (run 5999, 23:58 EST 12-08)
+
+- `ttp detach chain1577c` runs `chain1577c.sh c1577c ex4s-n243-f6-a-s42,ex4s-n243-f6-a-s43,ex4s-n243-f6-a-s45 2 <dump chain rc>`:
+  it waits for `tt-project/state/runs/5999/chain1577.rc` (the dump chain), then submits one 600 s preemptable blx04 job
+  (`run1577c.sh <head> 550 <plan>`: arm `flashs10` as served, then arm `flasho10` = arm O), a second one only on exit 7.
+- rc file: `tt-project/state/runs/5999/chain1577c.rc`; logs `tt-project/state/runs/5999/chain1577c.log`, `tt-project/t1577/c1577c.log`;
+  state `tt-project/t1577/c1577c.state`. Clips: `/home/smarton/fasth3/data/t1577/clips/{flashs10,flasho10}/<label>-ex4s-n243-f6-a-s<seed>.mp4`
+  (+ `.json` with `noise_sha256`: must be equal per seed across the two arms).
+- Pass line: `PASSLINE.md` (written before the submit; never rewrite).
+- Wake check: `ttp detach --check tt-project/state/runs/5999/chain1577.rc` (dump), `... chain1577c.rc` (check),
+  `test -e tt-project/state/runs/5976/cpu1577.rc` (CPU forward; 25 of 50 blocks at 23:59 EST).
