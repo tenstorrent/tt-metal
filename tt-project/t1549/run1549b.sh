@@ -19,7 +19,7 @@
 # exit: 0 the plan is kept, 7 stopped by the clock or a signal (resumable), 6 the test failed, 2/3 bad input.
 set -o pipefail
 LABEL=${1:?label}; BUDGET=${2:-570}; PLAN=${3:?plan}; OPT=${4:-}; [ "$OPT" != - ] || OPT=
-SHA=3d34f00c1cc0d88fd3f9c11f9c32ee9d78a90028
+SHA=812a786166db5ae973c5f24864285547a5bfd3d8
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1418; D=$(cd "$(dirname "$0")" && pwd); RO=/home/smarton/fasth3/data/t1437; OUT=/home/smarton/fasth3/data/t1549/out
 # task 1437: R is task 1418's staged inputs (weights cache, cases, frames), read only; RO holds this task's hardlink copies of its

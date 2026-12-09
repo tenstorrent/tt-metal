@@ -23,7 +23,7 @@ echo $$ > $PIDF
 # This task's own cap, counted over every chain's .ran file (the spec sets none; each job is 600 s at most).
 CAP=${T1549_CAP:-2}
 TO=${T1549_TIMEOUT:-600}  # the broker timeout of a job (at most 600 s); the script gets 30 s less
-SHA=$(cat /home/smarton/fasth3/data/t1549/tree-3d34f00c1cc0/COMMIT); TREE="ltx-rt"; RUN=run1549b.sh
+SHA=$(cat /home/smarton/fasth3/data/t1549/tree-812a786166db/COMMIT); TREE="ltx-rt"; RUN=run1549b.sh
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true
 CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=1000; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=1
