@@ -47,9 +47,10 @@ def test_kernel_descriptor_legacy_positional_constructor():
 def test_program_performance_descriptor_defaults():
     performance = ttnn.experimental.ProgramPerformanceDescriptor()
 
-    assert performance.dram_bytes_read == 0
-    assert performance.dram_bytes_written == 0
-    assert performance.flops == 0
+    # Nothing declared: unknown, not zero
+    assert performance.dram_bytes_read is None
+    assert performance.dram_bytes_written is None
+    assert performance.flops is None
     assert performance.math_fidelity is None
 
 
@@ -65,6 +66,10 @@ def test_program_performance_descriptor_round_trip():
 
     performance.math_fidelity = None
     assert performance.math_fidelity is None
+    performance.flops = None
+    assert performance.flops is None
+    performance.dram_bytes_written = 0
+    assert performance.dram_bytes_written == 0
 
 
 def test_program_performance_descriptor_is_experimental_only():

@@ -74,6 +74,18 @@ MathFidelity effective_math_fidelity(
     return MathFidelity::LoFi;
 }
 
+bool declares_work(const tt::tt_metal::experimental::ProgramPerformanceDescriptor& declared) {
+    return declared.dram_bytes_read.has_value() || declared.dram_bytes_written.has_value() ||
+           declared.flops.has_value();
+}
+
+// The larger of a running maximum and a declared count; a count not declared leaves the maximum as it is.
+void max_declared(std::optional<std::uint64_t>& maximum, const std::optional<std::uint64_t>& declared) {
+    if (declared) {
+        maximum = std::max(maximum.value_or(0), *declared);
+    }
+}
+
 }  // namespace
 
 std::tuple<
@@ -91,9 +103,9 @@ operation_attributes_t::attribute_values() const {
         if (!declared) {
             continue;
         }
-        bytes_read = std::max(bytes_read.value_or(0), declared->dram_bytes_read);
-        bytes_written = std::max(bytes_written.value_or(0), declared->dram_bytes_written);
-        flops = std::max(flops.value_or(0), declared->flops);
+        max_declared(bytes_read, declared->dram_bytes_read);
+        max_declared(bytes_written, declared->dram_bytes_written);
+        max_declared(flops, declared->flops);
         if (declared->math_fidelity &&
             (!math_fidelity || static_cast<int>(*declared->math_fidelity) > static_cast<int>(*math_fidelity))) {
             math_fidelity = declared->math_fidelity;
@@ -116,16 +128,18 @@ GenericOpDeviceOperation::create_op_performance_model(
     double weighted_flops = 0;
     for (std::size_t i = 0; i < operation_attributes.performance.size(); ++i) {
         const auto& declared = operation_attributes.performance[i];
-        if (!declared) {
+        if (!declared || !declares_work(*declared)) {
             continue;
         }
         declared_any = true;
         const auto& program = operation_attributes.mesh_programs[i].second;
-        dram_bytes =
-            std::max(dram_bytes, static_cast<double>(declared->dram_bytes_read + declared->dram_bytes_written));
+        // A count not declared adds nothing to the modeled times
+        dram_bytes = std::max(
+            dram_bytes,
+            static_cast<double>(declared->dram_bytes_read.value_or(0) + declared->dram_bytes_written.value_or(0)));
         weighted_flops = std::max(
             weighted_flops,
-            static_cast<double>(declared->flops) *
+            static_cast<double>(declared->flops.value_or(0)) *
                 PerformanceModel::fidelity_multiplier(effective_math_fidelity(program, *declared)));
     }
     const auto& output = tensor_args.output_tensor;
@@ -165,9 +179,12 @@ ttsl::hash::hash_t GenericOpDeviceOperation::compute_op_info_hash(
             ttsl::hash::hash_combine(
                 hash,
                 ttsl::hash::hash_objects_with_default_seed(
-                    declared->dram_bytes_read,
-                    declared->dram_bytes_written,
-                    declared->flops,
+                    declared->dram_bytes_read.has_value(),
+                    declared->dram_bytes_read.value_or(0),
+                    declared->dram_bytes_written.has_value(),
+                    declared->dram_bytes_written.value_or(0),
+                    declared->flops.has_value(),
+                    declared->flops.value_or(0),
                     declared->math_fidelity.has_value(),
                     declared->math_fidelity.value_or(MathFidelity::LoFi)));
         }

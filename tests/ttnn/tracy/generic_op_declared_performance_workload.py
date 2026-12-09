@@ -28,7 +28,9 @@ CALLS = [
     (WIDE, dict(dram_bytes_read=1 << 20, dram_bytes_written=1 << 19, flops=FLOPS)),
     # An explicit LoFi fidelity, as a per-range declaration: a quarter of the inferred HiFi4's compute time.
     (TALL, dict(dram_bytes_read=1 << 24, dram_bytes_written=1 << 23, flops=4 * FLOPS, math_fidelity="LoFi")),
-    # A default declaration: no work, but a positive modeled duration.
+    # Only the bytes read: the bytes written and the FLOPs are not declared, so reported as unknown, not zero.
+    (TALL, dict(dram_bytes_read=1 << 20)),
+    # A default declaration declares nothing: reported as no declaration.
     (TALL, dict()),
     # No declaration.
     (TALL, None),

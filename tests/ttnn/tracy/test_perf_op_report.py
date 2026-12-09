@@ -188,7 +188,7 @@ class TestGenericOpDeclaredPerformance:
         for index, (_shape, performance) in enumerate(generic_op_workload.CALLS):
             attributes = str(rows["ATTRIBUTES"][index])
             for field in ("dram_bytes_read", "dram_bytes_written", "flops"):
-                expected = None if performance is None else performance.get(field, 0)
+                expected = None if performance is None else performance.get(field)
                 assert _declared_attribute(attributes, f"declared_{field}") == expected, (index, attributes)
             fidelity = None if performance is None else performance.get("math_fidelity")
             assert _declared_attribute(attributes, "declared_math_fidelity") == fidelity, (index, attributes)
@@ -206,7 +206,7 @@ class TestGenericOpDeclaredPerformance:
             ideal = int(rows["PM IDEAL [ns]"][index])
             compute = int(rows["PM COMPUTE [ns]"][index])
             bandwidth = int(rows["PM BANDWIDTH [ns]"][index])
-            if performance is None:
+            if not performance:
                 assert (ideal, compute, bandwidth) == (1, 1, 1), index
                 continue
             dram_bytes = performance.get("dram_bytes_read", 0) + performance.get("dram_bytes_written", 0)
