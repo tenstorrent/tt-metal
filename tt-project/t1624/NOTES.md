@@ -34,10 +34,19 @@ So the misses are in the author's branch too (text within 5 points, pulse over 2
   than base; fur not lower by 0.10; eyes not lower by 0.10; luma within 1.0 grey at frames 0, 8, 24, 120; last frame and
   frame 0 PSNR not more than 1.0 dB under base; background ratio_own mean at most 1.100; a line missed on 2 or 3 seeds).
 
+## State at 04:05 EST 12-09 (after the 5th compaction)
+- Parity: the host re-measure (`/home/smarton/fasth3/data/t1624/post/QUAL-a4-vs-a6.txt`) equals task 1445's blx04 rows.
+- Author's clips: branch origin/pshah/hyperflow-flash, commit 4bf18ea1f1538661292cdb6167b1870b8fb50eb4 (Parshwa Shah,
+  2026-11-30); blx04 jobs 632 (6 forwards), 644 (4, seed 44), 654 (4, seeds 42 and 43), host load1 87 / 69 / 97.
+- `table1624.py` written and run (rc=0, its HOLD/MISS equal the QUAL files' columns): our port misses 5 rows at 4
+  forwards (sign text, leaves, pulse, luma frames 8 and 24); all 5 are in the author's branch too -> the model's own on
+  this hardware; none ours. Author 4 over 6: text +26.0 % (ours +21.3 %), leaves +28.4 % (+19.9 %), pulse 2.23x (2.86x),
+  luma -0.97 / -1.10 / -0.63 grey at frames 8 / 24 / 120 (ours -1.10 / -1.27 / -0.93). Fur, eyes, PSNR, held, slide,
+  background hold in both.
+- Delivery folder filled: `/home/smarton/fasth3/private/flash-cuts/t1616-author/` (TABLE.txt, QUAL-a4-vs-a6.txt, three
+  pages `flash-author-10s-first-last-6-left-4-right-seed<seed>.mp4` 1280x732 243 frames, nine crop pngs).
+
 ## Next step
-1. Parity of the host re-measure against task 1445's FINAL.txt rows (text, leaves, pulse, luma, held %, fur).
-2. `table1624.py` (reads `/home/smarton/fasth3/data/t1624/post/a4-vs-a6/` and `/home/smarton/fasth3/data/t1616/post/d4-vs-b6/`)
-   -> `/home/smarton/fasth3/private/flash-cuts/t1616-author/TABLE.txt`; copy `look/*-page.mp4` there as
-   `flash-author-10s-first-last-6-left-4-right-seed<seed>.mp4`, plus QUAL-a4-vs-a6.txt and the crop pngs.
-3. `ttp obligation receipt o639`; ROWS note; remove the host folder and the local stage, close ledger 8527;
-   tp-commit; result.json (cells: author-pair, table; no_push).
+1. Look at one frame of a page (labels, layout). 2. `ttp obligation receipt o639`. 3. Remove
+`/mnt/raid/smarton/fasth3-t1624` on yyz2-c31u02 and close ledger 8527; remove `/home/smarton/fasth3/data/t1624/stage`.
+4. ROWS note; tp-commit; result.json (cells: author-pair, table; no_push; message with the table and the card quotes).
