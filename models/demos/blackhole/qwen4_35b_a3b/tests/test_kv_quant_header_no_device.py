@@ -5,7 +5,7 @@ with the host g++ and run through ``tests/kv_quant_host_driver.cpp``: the code t
 
 * exhaustive: every one of the 65,536 bf16 patterns at every one of the four element positions of a word (the other three LCG-random) is byte-equal to the python table ``kv_quant_ref.quant_codes`` (sha256 pinned there), and the NaN count of
   every word equals the number of NaN inputs;
-* the row assembly (``write_row``): plain 512 B / K-split 576 B rows from 16 pack tiles with the lane row at its face position (random junk in every other row of the tiles), lanes of both face pairs, three data sets (gaussian, specials, random bits):
+* the row assembly (``write_row``): plain 512 B / K-split 576 B rows from 16 pack tiles with the lane row at its face position (random junk in every other row of the tiles), all 32 lanes for the every-class data set (both face pairs, the edge lanes for the other two), three data sets (gaussian, specials, random bits):
   byte-equal to ``kv_quant_ref.quant_row``; canaries before / after the row untouched (nothing written past the row); ones 0x38 and pad 0x00 written by the kernel (the row buffer is pre-filled with junk);
 * the control is clean at -O0, -O2 and under UBSan;
 * every quantizer / layout / assembly MUTANT of the header must be caught by the battery (the equivalent ones are listed and shown equivalent).
@@ -30,6 +30,10 @@ HEADER = KERNELS / "kv_quant.h"
 DRIVER = HERE / "kv_quant_host_driver.cpp"
 TABLE = kq.quant_codes(np.arange(65536, dtype=np.uint16))
 NAN_PATTERN = TABLE == 0x7F  # exactly the 254 NaN inputs (the writer saturates every finite overflow to 0x7E)
+ALL_LANES = tuple(
+    range(32)
+)  # the "mix" data set (every class of input) runs on EVERY lane (P2 M2 audit F3: a lane-9-only corruption survived the 6-lane battery) ...
+EDGE_LANES = (0, 1, 15, 16, 17, 31)  # ... the other data sets on the edges of both face pairs
 
 
 def compile_driver(include_dir: Path, out: Path, flags=("-O0",)) -> Path:
@@ -126,7 +130,7 @@ def battery(binary: Path) -> list[str]:
     for name, v, k in row_cases():
         for ks in (False, True):
             want = kq.quant_row(v, k, ks)
-            for lane in (0, 1, 15, 16, 17, 31):
+            for lane in ALL_LANES if name == "mix" else EDGE_LANES:
                 out = run(binary, "row", str(int(ks)), str(lane), stdin=pack_tiles(np.concatenate([v, k]), lane, rng))
                 pre, row, post, nan = (
                     out[:64],
@@ -210,6 +214,9 @@ MUTANTS = [
     ),
     ("face_pair_ignored", "(((row >> 4) << 1) + half) * FACE_BYTES", "((0 << 1) + half) * FACE_BYTES"),
     ("half_swapped_in_source", "chunk_offset(lane, half)", "chunk_offset(lane, 1 - half)"),
+    # lane-specific corruption (audit F3): one lane of the 32 reads another lane's row
+    ("lane9_reads_lane8", "chunk_offset(lane, half)", "chunk_offset(lane == 9 ? 8 : lane, half)"),
+    ("lane26_reads_lane10", "chunk_offset(lane, half)", "chunk_offset(lane == 26 ? 10 : lane, half)"),
     ("half_swapped_in_row", "(t * 2 + half) * 4 +", "(t * 2 + 1 - half) * 4 +"),
     ("v_k_swapped", "(t * 2 + half) * 4 +", "((t ^ 8) * 2 + half) * 4 +"),
     ("tile_stride_1024", "pack + (t * TILE_BYTES +", "pack + (t * 1024 +"),

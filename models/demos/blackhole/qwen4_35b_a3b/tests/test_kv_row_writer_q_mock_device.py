@@ -4,6 +4,8 @@
 and ``kv_row_writer_q.cpp`` JIT-compiles with the real kernel build flags for plain / K-split / flag (no kernel EXECUTES on a mock device: the values are ``tests/perf/qsa/sim_kvq_rungs.py`` on ttsim).
 Run from the repo root as every host test: ``env -u TT_VISIBLE_DEVICES TT_METAL_MOCK_CLUSTER_DESC_PATH=<blackhole_P150.yaml> pytest --confcutdir=tests`` (never ``--noconftest``)."""
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 os.environ.pop("TT_VISIBLE_DEVICES", None)
@@ -88,3 +90,31 @@ def test_the_e4m3_stage_refuses_a_bf16_pool_and_a_wrong_width_before_any_program
         qsa_q4.kv_row_stage(y, rows, bf16_pool, lanes=range(4), v_first=156, fmt="e4m3")
     with expect_error(ValueError, "row is"):
         qsa_q4.kv_row_stage(y, rows, kv_pool.empty(mesh, 2048, 544), lanes=range(4), v_first=156, ks=True, fmt="e4m3")
+
+
+def test_the_kernel_is_built_at_O2_on_the_real_compile_and_link_lines(tmp_path):
+    """P2 M2 audit F5: the instruction budget (16 per element) holds at -O2 only (-Os is 16.25), and the CPU tests assert the descriptor STRING.  Here the line the JIT really runs: one case in a subprocess with a FRESH ``TT_METAL_CACHE``
+    (a warm cache would skip the compile) and ``TT_METAL_LOG_KERNELS_COMPILE_COMMANDS=1``; every compile and link command of ``kv_row_writer_q`` must carry ``-O2`` (and none ``-Os``), and there must be at least one of each.
+    """
+    repo = Path(__file__).resolve().parents[5]
+    env = {
+        **os.environ,
+        "TT_METAL_CACHE": str(tmp_path / "jit"),
+        "TT_METAL_LOG_KERNELS_COMPILE_COMMANDS": "1",
+        "TT_LOGGER_LEVEL": "Info",
+    }
+    case = f"{Path(__file__)}::test_main_tail_and_the_e4m3_kv_stage_build_and_compile[4-0-False]"
+    r = subprocess.run(
+        [sys.executable, "-m", "pytest", f"--confcutdir={Path(__file__).parent}", "-q", "-s", "-p", "no:cacheprovider", case],
+        cwd=repo, env=env, capture_output=True, text=True, timeout=3000,
+    )  # fmt: skip
+    assert r.returncode == 0, (r.stdout + r.stderr)[-3000:]
+    lines = [ln for ln in (r.stdout + r.stderr).splitlines() if "kv_row_writer_q" in ln]
+    compiles = [ln for ln in lines if "g++ compile cmd" in ln]
+    links = [ln for ln in lines if "g++ link cmd" in ln]
+    assert (
+        compiles and links
+    ), f"no compile / link command of kv_row_writer_q was logged ({len(lines)} lines mention it)"
+    for ln in compiles + links:
+        flags = ln.split()
+        assert "-O2" in flags and "-Os" not in flags, f"kv_row_writer_q is not built at -O2: {ln[:300]}"

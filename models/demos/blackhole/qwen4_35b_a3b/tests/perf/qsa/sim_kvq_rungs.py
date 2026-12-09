@@ -8,7 +8,11 @@ timeout, UB errors are findings).  Single chip.  One ``SUMMARY`` line per case (
                write outside the lanes' rows); the sparse query rows equal the control's (the q-row writers are shared); no NaN flag is raised on finite data
   Q2 w1_all    the same with the lanes' V columns carrying EVERY bf16 pattern (16 lanes x 256 per run, 16 runs = 65,536 patterns): NaN, inf, +-0, subnormal, tie and overflow classes reach the real kernel; the pool bytes equal the
                table; the flag word of each lane equals its NaN count (the byte 0x7F count of the row, V only: K stays finite)
+  Q4 w1_flagc  the flag CONTRACT (audit F1): the last flagged layer assigns word 0 (no sum), a clean layer changes nothing, the reset is global (all 32 lanes)
   Q3 w1_flag   the N1 guard: a NaN in the V (or K) of ONE lane raises exactly that lane's flag page (word 0 = the number of 0x7F bytes of its row, words 1..15 zero) and no other lane's; the flag is sticky (a clean step after it does not clear it)
+
+Builds (P2 M2 audit F2 / F3): the SHIPPING build is KQ_NAN_FLAG=0 (``flag=None``, production wires no flag), so Q1 and Q2 run on it as the main case; the flag build (``flag_build=True``) is the diagnostic one and is run once per rung where its
+flag words are checked (Q3 always).  Lane coverage: plain 32 lanes (both face pairs) in Q1, the flag pages of lanes 17 and 31 in Q3, the Q pad columns (``qc + 256:``) of the 576 layout in Q1.
 
 The mutants (``--broken NAME``) are one-line damages of ``kv_row_writer_q.cpp`` written next to it, used through ``qsa_q4.KV_ROW_WRITER_Q`` and removed afterwards; the committed kernel is never touched.  Each must make the rung named in ``BROKEN`` fail.
 """
@@ -158,10 +162,10 @@ def check_pool(rig, e4m3_pool, init, want_rows):
 
 
 # ------------------------------------------------------------------------------------------------------------------------------------ Q1
-def q1(mesh, lanes, k):
+def q1(mesh, lanes, k, flag_build=False):
     rig = Rig(mesh, lanes, k)
     ctl_pool, ctl_sq, _ = rig.stage(rig.y_host, "bf16")
-    flag = kv_pool.nan_flag_create(mesh)
+    flag = kv_pool.nan_flag_create(mesh) if flag_build else None  # None = the shipping build (KQ_NAN_FLAG=0)
     pool, sq, init = rig.stage(rig.y_host, "e4m3", flag=flag)
     ctl_rows = ctl_pool[rig.row_of_lane[:lanes]]
     rows_ok, rest_ok, bad_rows, bad_rest = check_pool(rig, pool, init, rig.expected_rows(ctl_rows))
@@ -173,13 +177,17 @@ def q1(mesh, lanes, k):
         pad_ok = bool((lane_rows[:, lay.k_col + lay.head_dim :] == 0).all())
     # the sparse query: the q part (columns k_col ..) is the control's, the rest zero in both
     qc = lay.k_col
-    sq_ok = bool(torch.equal(sq[..., qc : qc + 256], ctl_sq[..., qc : qc + 256])) and bool((sq[..., :qc] == 0).all())
-    flags = kv_pool.nan_flag_read(mesh, flag)
-    flag_ok = bool((flags == 0).all())
+    sq_ok = (
+        bool(torch.equal(sq[..., qc : qc + 256], ctl_sq[..., qc : qc + 256]))
+        and bool((sq[..., :qc] == 0).all())
+        and bool((sq[..., qc + 256 :] == 0).all())  # the Q pad columns of the 576 layout (empty for the plain 512)
+    )
+    flag_ok = True if flag is None else bool((kv_pool.nan_flag_read(mesh, flag) == 0).all())
     return summary(
         "Q1",
         rows_ok and rest_ok and ones_ok and pad_ok and sq_ok and flag_ok,
         kernel="kv_row_writer_q",
+        build="flag" if flag_build else "noflag",
         lanes=lanes,
         k=k,
         row_bytes=lay.row_bytes,
@@ -195,30 +203,35 @@ def q1(mesh, lanes, k):
 
 
 # ------------------------------------------------------------------------------------------------------------------------------------ Q2
-def q2(mesh, lanes, k, runs):
+def q2(mesh, lanes, k, runs, flag_build=False):
     rig = Rig(mesh, lanes, k, seed=5, stride=8)
     per_run = lanes * 256
     table = kq.quant_codes(np.arange(65536, dtype=np.uint16))
     bad = flag_bad = nan_total = 0
-    flag = kv_pool.nan_flag_create(mesh)
+    flag = kv_pool.nan_flag_create(mesh) if flag_build else None  # None = the shipping build (KQ_NAN_FLAG=0)
     for run in runs:
         pats = ((run * per_run + np.arange(per_run)) & 0xFFFF).astype(np.uint16)
         y = rig.set_v(pats)
-        kv_pool.nan_flag_reset(flag)
+        if flag is not None:
+            kv_pool.nan_flag_reset(flag)
         pool, _, init = rig.stage(y, "e4m3", flag=flag)
         got_v = pool[rig.row_of_lane[:lanes], :256]
         want_v = table[pats].reshape(lanes, 256)
         bad += int((got_v != want_v).sum())
         # K comes from the key cores (finite): the flag counts the V NaNs of each lane
         want_flag = (want_v == 0x7F).sum(axis=1)
-        got_flag = kv_pool.nan_flag_read(mesh, flag)[0, :lanes]
-        flag_bad += int((got_flag != want_flag).sum())
+        if (
+            flag is not None
+        ):  # non-zero iff the lane's row held a NaN (the value is the count of ONE layer here: a single stage)
+            got_flag = kv_pool.nan_flag_read(mesh, flag)[0, :lanes]
+            flag_bad += int((got_flag != want_flag).sum())
         nan_total += int(want_flag.sum())
     n = len(runs) * per_run
     return summary(
         "Q2",
         bad == 0 and flag_bad == 0,
         kernel="kv_row_writer_q",
+        build="flag" if flag_build else "noflag",
         lanes=lanes,
         k=k,
         patterns=n,
@@ -271,10 +284,53 @@ def q3(mesh, lanes, k, nan_lane, where):
     )
 
 
+# ------------------------------------------------------------------------------------------------------------------------------------ Q4
+def q4(mesh, lanes=32, k=0):
+    """The flag contract (audit F1, ``kv_pool`` CONTRACT): across layers a lane's word 0 is ASSIGNED by the last flagged layer (not summed), a clean layer changes nothing, ``nan_flag_reset`` zeroes all 32 lanes."""
+    flag = kv_pool.nan_flag_create(mesh)
+
+    def step(nan_at):  # nan_at: {lane: number of NaNs in its V}; a fresh pool + rig per "layer", the SAME flag tensor
+        rig = Rig(mesh, lanes, k, seed=9)
+        y = rig.y_host.clone()
+        for lane, n in nan_at.items():
+            for i in range(n):
+                y[0, 0, lane, V_COL + 5 + 7 * i] = float("nan")
+        rig.stage(y, "e4m3", flag=flag)
+        return kv_pool.nan_flag_read(mesh, flag)[0, :lanes].copy()
+
+    a = step({17: 2, 31: 1})
+    b = step({17: 1})
+    c = step({})
+    ok_a = int(a[17]) == 2 and int(a[31]) == 1 and int(a.sum()) == 3
+    ok_b = int(b[17]) == 1 and int(b[31]) == 1  # assigned (1), not summed (3); lane 31 kept
+    ok_c = bool((c == b).all())
+    kv_pool.nan_flag_reset(flag)
+    z = kv_pool.nan_flag_read(mesh, flag)[0, :lanes]
+    ok_z = bool((z == 0).all())  # global reset: lane 31's unread flag is gone too
+    return summary(
+        "Q4",
+        ok_a and ok_b and ok_c and ok_z,
+        kernel="kv_row_writer_q",
+        lanes=lanes,
+        k=k,
+        first_layer_17_31=f"{int(a[17])},{int(a[31])}",
+        second_layer_17_31=f"{int(b[17])},{int(b[31])}",
+        clean_layer_unchanged=int(ok_c),
+        reset_zeroes_all_lanes=int(ok_z),
+    )
+
+
 CASES = {
-    "Q1": [(q1, dict(lanes=l, k=k)) for l, k in [(4, 0), (4, 8), (2, 16), (8, 8), (16, 2)]],
-    "Q2": [(q2, dict(lanes=16, k=k, runs=list(range(16)))) for k in (0, 2)],
-    "Q3": [(q3, dict(lanes=4, k=k, nan_lane=n, where=w)) for k, n, w in [(0, 2, "v"), (8, 3, "v"), (8, 1, "k")]],
+    # the shipping build first (flag_build False), then the flag build once; plain 32 lanes = both face pairs of the real packer layout
+    "Q1": [(q1, dict(lanes=l, k=k)) for l, k in [(4, 0), (4, 8), (2, 16), (8, 8), (16, 2), (32, 0)]]
+    + [(q1, dict(lanes=l, k=k, flag_build=True)) for l, k in [(4, 8), (32, 0)]],
+    "Q2": [(q2, dict(lanes=16, k=k, runs=list(range(16)))) for k in (0, 2)]
+    + [(q2, dict(lanes=16, k=0, runs=list(range(16)), flag_build=True))],
+    "Q3": [
+        (q3, dict(lanes=lanes, k=k, nan_lane=n, where=w))
+        for lanes, k, n, w in [(4, 0, 2, "v"), (4, 8, 3, "v"), (4, 8, 1, "k"), (32, 0, 17, "v"), (32, 0, 31, "v")]
+    ],
+    "Q4": [(q4, dict(lanes=32, k=0))],
 }
 
 # ------------------------------------------------------------------------------------------------------------------------------------
@@ -286,8 +342,8 @@ CASES = {
 #   flag_wrong_page     the flag goes to page lane + 1                                             (expect Q3)
 #   flag_always         the flag page is written even when the row held no NaN (count 0)          (expect Q3 sticky: a clean step clears the flag)
 #   flag_count_dropped  the flag page carries 1 instead of the count                               (expect Q3 for two NaNs)
-#   skip_normalized_wait / skip_rotated_wait   the writer does not wait for the key cores' handoff semaphore (K tiles 8..15 may not be there yet)   (the sim runs ONE deterministic NoC schedule: it may not show the race;
-#                       the outcome is recorded in P2_M2_RESULT, an honest negative stays a negative and is the audit's / the silicon window's to cover)
+#   skip_normalized_wait / skip_rotated_wait   the writer does not wait for the key cores' handoff semaphore (K tiles 8..15 may not be there yet)   (the sim runs ONE deterministic NoC schedule: it does not show the race, both mutants
+#                       SURVIVE here.  They are KILLED at CPU level: ``test_kv_row_writer_q_no_device.py::test_the_cb_and_semaphore_protocol_is_the_one_of_the_ks_writer`` raises on the mutated text (audit B3 / N1).  The race itself is silicon's: window gate G3)
 #   none                control: the same copy, unmutated                                          (the rung passes: proves the path override works)
 BROKEN = {
     "none": (None, None, "Q1"),
@@ -326,7 +382,7 @@ def with_broken(name, run):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--rungs", default="Q1,Q2,Q3")
+    ap.add_argument("--rungs", default="Q1,Q2,Q3,Q4")
     ap.add_argument("--only", type=int, default=None, help="run only case i of each rung")
     ap.add_argument(
         "--runs", default=None, help="Q2: pattern runs 'a:b' (default every run 0..15 = all 65,536 patterns)"

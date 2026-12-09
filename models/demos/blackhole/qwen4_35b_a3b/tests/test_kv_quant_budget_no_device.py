@@ -109,8 +109,10 @@ def test_gate_c_w1_us_per_decode_step(asm, ks):
     _, _, n = run_probe(asm, ks, datasets()["gauss"], 5)
     us = LAYERS * n / (GHZ * 1e3)  # instructions at CPI 1.0, one core per lane, the 11 layers in sequence
     headroom = GATE_STEP_US / us
+    # F4 (P2 M2 audit): this is INSTRUCTIONS / 1.35 GHz at CPI 1.0, not a time.  The same count takes 1.35 / 1.2 times as long at AICLK 1.2 GHz and 1.35 times as long at 1.0 GHz (about 70 us and 84 us at the gate's 62 us); 256 L1 loads per row (3.4 % of the instructions) are the CPI-sensitive part.
+    # The real W1 time is a SILICON number (window gate G5); a miss there means "re-optimise W1", not "wrong bytes".
     print(
-        f"W1 {'K-split' if ks else 'plain'}: {n} instructions per row, {us:.1f} us per step at CPI 1.0, CPI headroom {headroom:.2f}x"
+        f"W1 {'K-split' if ks else 'plain'}: {n} instructions per row, {us:.1f} us per step at CPI 1.0 and 1.35 GHz ({us * GHZ / 1.2:.1f} us at 1.2 GHz, {us * GHZ / 1.0:.1f} us at 1.0 GHz), CPI headroom {headroom:.2f}x (instruction count only; silicon G5 measures the time)"
     )
     assert us <= GATE_STEP_US
     assert (
