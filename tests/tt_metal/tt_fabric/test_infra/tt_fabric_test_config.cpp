@@ -167,6 +167,10 @@ ParsedTrafficPatternConfig YamlConfigParser::parse_traffic_pattern_config(const 
         config.lap_period = parse_scalar<uint32_t>(pattern_yaml["lap_period"]);
         TT_FATAL(config.lap_period.value() > 0, "'lap_period' must be at least 1 cycle");
     }
+    if (pattern_yaml["gate_block"]) {
+        config.gate_block = parse_scalar<uint32_t>(pattern_yaml["gate_block"]);
+        TT_FATAL(config.gate_block.value() > 0, "'gate_block' must be at least 1 lap");
+    }
 
     return config;
 }
@@ -220,11 +224,20 @@ std::vector<ParsedStreamSegment> YamlConfigParser::parse_stream(const YAML::Node
                     detail::chip_send_type_mapper.from_string(parse_scalar<std::string>(field.second), "ftype");
             } else if (key == "destination") {
                 segment.destination = parse_destination_config(field.second);
+            } else if (key == "monitor") {
+                segment.monitor = parse_scalar<bool>(field.second);
+            } else if (key == "monitor_inject") {
+                segment.monitor_inject = parse_scalar<uint32_t>(field.second);
+            } else if (key == "monitor_block") {
+                segment.monitor_block = parse_scalar<uint32_t>(field.second);
+                TT_FATAL(
+                    segment.monitor_block.value() > 0, "A stream segment's 'monitor_block' must be at least 1 lap");
             } else {
                 TT_THROW(
                     "Unsupported stream segment field '{}'. A segment sets ntype, size, atomic_inc_val, flush, "
-                    "count, ftype and destination (all its packets must leave through the stream's one router); "
-                    "mcast_start_hops, lap_period and the packet count (repeat) apply to the whole stream",
+                    "count, ftype and destination (all its packets must leave through the stream's one router), and "
+                    "monitor, monitor_inject, monitor_block; mcast_start_hops, lap_period, gate_block and the packet "
+                    "count (repeat) apply to the whole stream",
                     key);
             }
         }
@@ -3312,6 +3325,7 @@ void TestConfigBuilder::expand_streams(ParsedTestConfig& test) {
             pattern.stream.reset();
             pattern.repeat.reset();
             pattern.lap_period.reset();
+            pattern.gate_block.reset();
             if (segment.ftype.has_value()) {
                 pattern.ftype = segment.ftype;
             }
@@ -3371,12 +3385,32 @@ void TestConfigBuilder::expand_streams(ParsedTestConfig& test) {
                 segment.count);
             pattern.num_packets = static_cast<uint32_t>(num_packets);
 
+            TT_FATAL(
+                segment.monitor || (!segment.monitor_inject.has_value() && !segment.monitor_block.has_value()),
+                "Test '{}': monitor_inject and monitor_block apply to a monitored segment (monitor: true)",
+                test.name);
+            if (segment.monitor) {
+                TT_FATAL(
+                    !program.monitor_segment.has_value(),
+                    "Test '{}': a stream monitors at most one segment",
+                    test.name);
+                TT_FATAL(
+                    type == NocSendType::NOC_UNICAST_ATOMIC_INC || type == NocSendType::NOC_FUSED_UNICAST_ATOMIC_INC,
+                    "Test '{}': a monitored segment must send an atomic increment (atomic_inc or fused_atomic_inc); "
+                    "its receivers watch that counter",
+                    test.name);
+                program.monitor_segment = static_cast<uint32_t>(segment_patterns.size());
+                program.monitor_inject = segment.monitor_inject.value_or(0);
+                program.monitor_block = segment.monitor_block.value_or(1);
+            }
+
             segment_patterns.push_back(std::move(pattern));
             program.counts.push_back(segment.count);
             idle_after.push_back(0);
         }
         TT_FATAL(
             !segment_patterns.empty(), "Test '{}': a stream needs at least one segment that sends packets", test.name);
+        program.gate_block = stream_pattern.gate_block.value_or(0);
         if (stream_pattern.lap_period.has_value()) {
             // Paced laps: the leading idle runs at the start of every lap, on the lap grid.
             TT_FATAL(

@@ -273,6 +273,7 @@ inline TrafficPatternType merge_patterns(const TrafficPatternType& base, const T
         merged.stream = specific.stream.has_value() ? specific.stream : base.stream;
         merged.repeat = specific.repeat.has_value() ? specific.repeat : base.repeat;
         merged.lap_period = specific.lap_period.has_value() ? specific.lap_period : base.lap_period;
+        merged.gate_block = specific.gate_block.has_value() ? specific.gate_block : base.gate_block;
     }
 
     // Special handling for nested destination

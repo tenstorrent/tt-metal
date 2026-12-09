@@ -26,6 +26,12 @@ constexpr bool STREAM_IDLE = STREAM_ARG >= 2;
 // Paced laps: lap k starts at loop start + k x lap_period (or at once after an overrun), so senders whose laps
 // differ stay in phase; a leading idle waits at each lap's start.
 constexpr bool STREAM_PACED = STREAM_ARG == 3;
+// Delivery metric (D1, experiment 07). Bit 0: one segment of the stream is monitored, and the sender stamps it each lap
+// (DeliveryStamps). Bit 1: the stream is gated: lap k sends only when (k / gate_block) is odd (ON), so a run starts and
+// ends OFF; OFF laps send nothing but keep the lap grid. Zero builds the stream loop exactly as before.
+constexpr uint32_t STREAM_D1_FLAGS = get_compile_time_arg_val(11);
+constexpr bool STREAM_MONITOR = (STREAM_D1_FLAGS & 1u) != 0;
+constexpr bool STREAM_GATED = (STREAM_D1_FLAGS & 2u) != 0;
 
 // Select the EDM sender adapter type based on VC_ID:
 // VC0/VC1 use WorkerToFabricEdmSender (stream ID 22), VC2 uses WorkerToFabricEdmSenderVC2 (stream ID 30)
@@ -46,6 +52,7 @@ static_assert(
 // A stream feeds one router.
 static_assert(!STREAM_MODE || NUM_FABRIC_CONNECTIONS == 1, "A stream sender has exactly one fabric connection");
 static_assert(!STREAM_IDLE || STREAM_MODE, "Idle segments belong to a stream");
+static_assert((!STREAM_MONITOR && !STREAM_GATED) || STREAM_MODE, "Monitoring and gating belong to a stream");
 
 // A single-pattern benchmark sender runs the stream loop as a one-segment stream.
 constexpr bool RUNS_STREAM_LOOP = STREAM_MODE;
@@ -129,6 +136,15 @@ void kernel_main() {
             stream_lap_period = get_local_arg_val<uint32_t>(local_args_idx++);
             stream_lead_idle = get_local_arg_val<uint32_t>(local_args_idx++);
         }
+    }
+    // D1: the monitored segment's index, and the gate's block length in laps.
+    [[maybe_unused]] uint32_t stream_monitor_segment = 0;
+    [[maybe_unused]] uint32_t stream_gate_block = 1;
+    if constexpr (STREAM_MONITOR) {
+        stream_monitor_segment = get_local_arg_val<uint32_t>(local_args_idx++);
+    }
+    if constexpr (STREAM_GATED) {
+        stream_gate_block = get_local_arg_val<uint32_t>(local_args_idx++);
     }
 
     // Build mux termination manager from local args (uses advanced local_args_idx)
@@ -248,12 +264,25 @@ void kernel_main() {
         }
 
         LapHistogram lap_hist(sender_config->get_result_buffer_address());
+        [[maybe_unused]] DeliveryStamps stamps(sender_config->get_result_buffer_address());
+        // Laps that sent their packets (all of them unless the stream is gated).
+        uint32_t laps_sent = stream_repeat;
         const uint64_t loop_start = get_timestamp();
-        if (lap_length <= MAX_FLAT_LAP) {
+        // A gated stream (an interferer, not scored) takes the nested loops, where skipping a lap is one branch.
+        if (lap_length <= MAX_FLAT_LAP && !STREAM_GATED) {
             // One lap's packets in order, so each packet is one local-memory lookup.
             uint32_t position = 0;
+            // D1: positions of the monitored segment's first and last packet in the lap.
+            [[maybe_unused]] uint32_t monitor_first = 0;
+            [[maybe_unused]] uint32_t monitor_last = 0;
             for (uint8_t segment = 0; segment < NUM_TRAFFIC_CONFIGS; segment++) {
                 const uint32_t header_address = (uint32_t)sender_config->traffic_config_ptrs[segment]->packet_header;
+                if constexpr (STREAM_MONITOR) {
+                    if (segment == stream_monitor_segment) {
+                        monitor_first = position;
+                        monitor_last = position + stream_counts[segment] - 1;
+                    }
+                }
                 for (uint32_t i = 0; i < stream_counts[segment]; i++) {
                     stream_lap_segment[position] = segment;
                     stream_lap_header[position] = header_address;
@@ -263,6 +292,8 @@ void kernel_main() {
                     position++;
                 }
             }
+            [[maybe_unused]] uint32_t lap = 0;
+            [[maybe_unused]] uint32_t t_first = 0;
             // The host keeps repeat x lap length within 32 bits.
             const uint32_t total_packets = stream_repeat * lap_length;
             position = 0;
@@ -273,7 +304,17 @@ void kernel_main() {
                 }
             }
             for (uint32_t packet = 0; packet < total_packets; packet++) {
+                if constexpr (STREAM_MONITOR) {
+                    if (position == monitor_first) {
+                        t_first = get_timestamp_32b();
+                    }
+                }
                 send_packet(stream_lap_segment[position], stream_lap_header[position]);
+                if constexpr (STREAM_MONITOR) {
+                    if (position == monitor_last) {
+                        stamps.record(lap, t_first, get_timestamp_32b());
+                    }
+                }
                 if constexpr (STREAM_IDLE) {
                     if (stream_lap_idle[position] != 0) {
                         idle_cycles += stream_idle_wait(stream_lap_idle[position]);
@@ -281,6 +322,9 @@ void kernel_main() {
                 }
                 if (position + 1 == lap_length) {
                     position = 0;
+                    if constexpr (STREAM_MONITOR) {
+                        lap++;
+                    }
                     lap_hist.lap_done();
                     if constexpr (STREAM_PACED) {
                         if (packet + 1 < total_packets) {
@@ -305,11 +349,29 @@ void kernel_main() {
                         idle_cycles += stream_idle_wait(stream_lead_idle);
                     }
                 }
+                if constexpr (STREAM_GATED) {
+                    if (((lap / stream_gate_block) & 1u) == 0) {  // OFF lap: nothing sent, the lap grid kept
+                        lap_hist.lap_done();
+                        laps_sent--;
+                        continue;
+                    }
+                }
                 for (uint8_t segment = 0; segment < NUM_TRAFFIC_CONFIGS; segment++) {
                     const uint32_t header_address =
                         (uint32_t)sender_config->traffic_config_ptrs[segment]->packet_header;
+                    [[maybe_unused]] uint32_t t_first = 0;
+                    if constexpr (STREAM_MONITOR) {
+                        if (segment == stream_monitor_segment) {
+                            t_first = get_timestamp_32b();
+                        }
+                    }
                     for (uint32_t i = 0; i < stream_counts[segment]; i++) {
                         send_packet(segment, header_address);
+                    }
+                    if constexpr (STREAM_MONITOR) {
+                        if (segment == stream_monitor_segment) {
+                            stamps.record(lap, t_first, get_timestamp_32b());
+                        }
                     }
                     if constexpr (STREAM_IDLE) {
                         if (stream_segment_idle[segment] != 0) {
@@ -328,7 +390,7 @@ void kernel_main() {
         *conn_l1 = local_conn;
 
         for (uint8_t segment = 0; segment < NUM_TRAFFIC_CONFIGS; segment++) {
-            sender_config->traffic_config_ptrs[segment]->num_packets_processed = stream_repeat * stream_counts[segment];
+            sender_config->traffic_config_ptrs[segment]->num_packets_processed = laps_sent * stream_counts[segment];
         }
         write_stream_counters(sender_config->get_result_buffer_address(), header_copies, slot_waits, busy_cycles);
     };

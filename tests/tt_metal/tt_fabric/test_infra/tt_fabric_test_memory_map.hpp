@@ -39,6 +39,15 @@ static constexpr uint32_t LAP_HIST_BINS = LAP_HIST_OCTAVES << LAP_HIST_MANTISSA_
 // Raw durations of the first LAP_LOG_CAPACITY laps (cycles), after the histogram.
 static constexpr uint32_t LAP_LOG_BASE_WORD_INDEX = 2048;
 static constexpr uint32_t LAP_LOG_CAPACITY = 2048;
+// Delivery stamps (D1, experiment 07), from word DLOG_BASE_WORD_INDEX. Header: two words per monitored config (laps
+// stamped, largest counter overshoot seen at a stamp). Data from DLOG_DATA_WORD_INDEX: a monitored stream sender writes
+// t_first and t_last for each lap (2 words); a receiver writes t_recv for each lap of each monitored config, from the
+// offset the host gives it. All stamps are the wall clock's low word. Must match the other copy of these constants.
+static constexpr uint32_t DLOG_BASE_WORD_INDEX = 4096;
+static constexpr uint32_t DLOG_HEADER_WORDS = 8;
+static constexpr uint32_t DLOG_DATA_WORD_INDEX = DLOG_BASE_WORD_INDEX + DLOG_HEADER_WORDS;
+static constexpr uint32_t DLOG_DATA_CAPACITY = 4096 - DLOG_HEADER_WORDS;
+static constexpr uint32_t DLOG_MAX_MONITORED_PER_RECEIVER = DLOG_HEADER_WORDS / 2;
 
 static_assert(sizeof(PerConfigResult) == 8, "PerConfigResult must be 8 bytes (2 words)");
 
@@ -98,14 +107,19 @@ struct DynamicMemoryRegion {
  */
 struct CommonMemoryMap {
     // Constants for memory region sizes
-    // 16KB: words 1024+ hold a stream sender's lap histogram, words 2048+ its raw lap log
-    static constexpr uint32_t RESULT_BUFFER_SIZE = 0x4000;
+    // 32KB: words 1024+ hold a stream sender's lap histogram, words 2048+ its raw lap log, words 4096+ delivery stamps
+    static constexpr uint32_t RESULT_BUFFER_SIZE = 0x8000;
     static_assert(
         LAP_HIST_BASE_WORD_INDEX + LAP_HIST_HEADER_WORDS + LAP_HIST_BINS <= LAP_LOG_BASE_WORD_INDEX,
         "The lap histogram must end before the lap log");
     static_assert(
         (LAP_LOG_BASE_WORD_INDEX + LAP_LOG_CAPACITY) * sizeof(uint32_t) <= RESULT_BUFFER_SIZE,
         "The lap log must fit in the result buffer");
+    static_assert(
+        LAP_LOG_BASE_WORD_INDEX + LAP_LOG_CAPACITY <= DLOG_BASE_WORD_INDEX, "The lap log must end before the stamps");
+    static_assert(
+        (DLOG_DATA_WORD_INDEX + DLOG_DATA_CAPACITY) * sizeof(uint32_t) <= RESULT_BUFFER_SIZE,
+        "The delivery stamps must fit in the result buffer");
     static constexpr uint32_t LOCAL_ARGS_BUFFER_SIZE = 0x8000;      // 32KB
     static constexpr uint32_t KERNEL_CONFIG_BUFFER_SIZE = 0x10000;  // 64KB (to accommodate big meshes)
     static constexpr uint32_t MUX_LOCAL_ADDRESSES_SIZE = 0x400;     // 1KB

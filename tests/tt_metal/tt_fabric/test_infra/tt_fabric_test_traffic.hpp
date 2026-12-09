@@ -301,6 +301,13 @@ struct TrafficParameters {
     tt::tt_fabric::Topology topology;
 };
 
+// Delivery metric (D1, experiment 07): a monitored stream segment's receivers stamp each lap's last arrival.
+struct DeliveryMonitor {
+    uint32_t laps = 0;
+    uint32_t inject_cycles = 0;  // calibration only: hold the stamp this long in laps where (lap / inject_block) is odd
+    uint32_t inject_block = 1;
+};
+
 struct TestTrafficConfig {
     TrafficParameters parameters;
     FabricNodeId src_node_id;
@@ -319,6 +326,8 @@ struct TestTrafficConfig {
     // Credit info (copied from pattern if populated by allocator)
     std::optional<SenderCreditInfo> sender_credit_info;
     std::optional<uint32_t> credit_return_batch_size;
+
+    std::optional<DeliveryMonitor> monitor;  // D1: set on a stream's monitored segment
 
     // TODO: add later
     // mode - BW, latency etc
@@ -400,6 +409,7 @@ struct TestTrafficReceiverConfig {
     // Host-only: the packets come from the host_rdma service, and the host paces them on this config's count of
     // checked packets.
     bool host_rdma = false;
+    std::optional<DeliveryMonitor> monitor;  // D1: this receiver stamps the flow's lap arrivals
 
     // sfpu_verify: this config's payloads are checked on the core's compute engine.
     std::vector<uint32_t> get_args(bool sfpu_verify = false) const;

@@ -183,6 +183,8 @@ public:
     void validate_results();
 
     void profile_results(const TestConfig& config);
+    // D1 (experiment 07): read monitored receivers' arrival stamps and log one DLOGR line per monitored config.
+    void report_delivery_stamps();
 
     void collect_latency_results();
 

@@ -140,6 +140,13 @@ struct ParsedStreamSegment {
     // sender can carry several flows. Every segment must still leave through the stream's one router.
     std::optional<ChipSendType> ftype;
     std::optional<ParsedDestinationConfig> destination;
+    // Delivery metric (D1, experiment 07): monitor this segment. The sender stamps it each lap and each of its receiver
+    // cores stamps the lap's last arrival. At most one per stream; benchmark mode; the segment must send an atomic
+    // increment. monitor_inject / monitor_block are for calibration only: the receivers hold their stamp
+    // monitor_inject cycles in laps where (lap / monitor_block) is odd.
+    bool monitor = false;
+    std::optional<uint32_t> monitor_inject;
+    std::optional<uint32_t> monitor_block;
 };
 
 // Upper bound on segments in one stream. Each segment becomes its own traffic config on the sender.
@@ -162,6 +169,8 @@ struct ParsedTrafficPatternConfig {
     // Paced laps: each lap starts lap_period cycles after the previous one (or at once if it overran), so
     // senders with different laps stay in phase. The lap metric is then each lap's work time, without the pad.
     std::optional<uint32_t> lap_period;
+    // Gated stream (D1 interferer): lap k sends only when (k / gate_block) is odd, so a run starts and ends OFF.
+    std::optional<uint32_t> gate_block;
 };
 
 // Send order for a sender built from a stream: each lap sends counts[i] packets of pattern i, in
@@ -175,6 +184,12 @@ struct StreamProgram {
     // is waited at the start of every lap instead of after its last packet.
     uint32_t lap_period = 0;
     uint32_t lead_idle = 0;
+    // D1: the monitored segment (an index into counts) and its receivers' calibration hold; the gate's block length
+    // (0: not gated).
+    std::optional<uint32_t> monitor_segment;
+    uint32_t monitor_inject = 0;
+    uint32_t monitor_block = 1;
+    uint32_t gate_block = 0;
 };
 
 struct ParsedSenderConfig {

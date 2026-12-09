@@ -110,6 +110,31 @@ static constexpr uint32_t LAP_HIST_OCTAVES = 16;  // up to 2^24 cycles
 static constexpr uint32_t LAP_HIST_BINS = LAP_HIST_OCTAVES << LAP_HIST_MANTISSA_BITS;
 static constexpr uint32_t LAP_LOG_BASE_WORD_INDEX = 2048;
 static constexpr uint32_t LAP_LOG_CAPACITY = 2048;
+// Delivery stamps (D1, experiment 07), from word DLOG_BASE_WORD_INDEX. Header: two words per monitored config (laps
+// stamped, largest counter overshoot seen at a stamp). Data from DLOG_DATA_WORD_INDEX: a monitored stream sender writes
+// t_first and t_last for each lap (2 words); a receiver writes t_recv for each lap of each monitored config, from the
+// offset the host gives it. All stamps are the wall clock's low word. Must match the other copy of these constants.
+static constexpr uint32_t DLOG_BASE_WORD_INDEX = 4096;
+static constexpr uint32_t DLOG_HEADER_WORDS = 8;
+static constexpr uint32_t DLOG_DATA_WORD_INDEX = DLOG_BASE_WORD_INDEX + DLOG_HEADER_WORDS;
+static constexpr uint32_t DLOG_DATA_CAPACITY = 4096 - DLOG_HEADER_WORDS;
+static constexpr uint32_t DLOG_MAX_MONITORED_PER_RECEIVER = DLOG_HEADER_WORDS / 2;
+
+// A monitored stream segment's per-lap stamps: t_first right before its first packet is offered to the router (slot
+// waits after that count), t_last right after its last packet is handed over. Laps past the capacity are not stamped.
+struct DeliveryStamps {
+    tt_l1_ptr uint32_t* data;
+
+    explicit DeliveryStamps(uint32_t result_buffer_base) :
+        data(reinterpret_cast<tt_l1_ptr uint32_t*>(result_buffer_base) + DLOG_DATA_WORD_INDEX) {}
+
+    FORCE_INLINE void record(uint32_t lap, uint32_t t_first, uint32_t t_last) {
+        if (2 * lap + 1 < DLOG_DATA_CAPACITY) {
+            data[2 * lap] = t_first;
+            data[2 * lap + 1] = t_last;
+        }
+    }
+};
 
 // Counts land in the result buffer (cleared by clear_test_results); min, max and sum stay local until finish().
 struct LapHistogram {

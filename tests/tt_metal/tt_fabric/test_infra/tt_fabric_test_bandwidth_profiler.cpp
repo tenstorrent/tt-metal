@@ -443,6 +443,41 @@ void BandwidthProfiler::read_performance_results(
                             lap.log.size(),
                             cycles);
                     }
+                    // D1 (experiment 07): the monitored segment's per-lap stamps (wall clock low word), keyed by
+                    // the flow id its receivers' DLOGR lines carry; and a gated stream's block length.
+                    namespace ft = tt::tt_fabric::fabric_tests;
+                    if (sender.stream_->monitor_segment.has_value()) {
+                        const uint32_t segment = sender.stream_->monitor_segment.value();
+                        const uint32_t laps = std::min<uint32_t>(sender.stream_->repeat, ft::DLOG_DATA_CAPACITY / 2);
+                        std::string first;
+                        std::string last;
+                        first.reserve(laps * 11);
+                        last.reserve(laps * 11);
+                        for (uint32_t k = 0; k < laps; k++) {
+                            const char* sep = k == 0 ? "" : ",";
+                            first += sep + std::to_string(core_data[ft::DLOG_DATA_WORD_INDEX + 2 * k]);
+                            last += sep + std::to_string(core_data[ft::DLOG_DATA_WORD_INDEX + 2 * k + 1]);
+                        }
+                        log_info(
+                            tt::LogTest,
+                            "DLOGS device={} core={} flow={} segment={} laps={} first={} last={}",
+                            device.device_node_id,
+                            core,
+                            sender.get_configs().at(segment).first.flow_uid,
+                            segment,
+                            laps,
+                            first,
+                            last);
+                    }
+                    if (sender.stream_->gate_block > 0) {
+                        log_info(
+                            tt::LogTest,
+                            "DGATE device={} core={} block={} laps={}",
+                            device.device_node_id,
+                            core,
+                            sender.stream_->gate_block,
+                            sender.stream_->repeat);
+                    }
                 } else {
                     log_debug(tt::LogTest, "{}", counters);
                 }

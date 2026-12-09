@@ -17,6 +17,26 @@ constexpr bool HAS_MUX_CONNECTIONS = get_compile_time_arg_val(5);
 constexpr uint8_t NUM_MUXES_TO_TERMINATE = get_compile_time_arg_val(6);
 // Sync tests: on entry, count this receiver in its chip's sync core (the start gate, TestContext::launch_programs)
 constexpr bool SIGNAL_READY = get_compile_time_arg_val(7);
+// Delivery metric (D1, experiment 07): how many of this core's configs are monitored. Benchmark mode only. The core
+// then polls each one's atomic counter and stamps the lap's last arrival (DLOG_* in tt_fabric_test_kernels_utils.hpp).
+constexpr uint32_t NUM_MONITORED = get_compile_time_arg_val(8);
+static_assert(NUM_MONITORED == 0 || BENCHMARK_MODE, "Delivery monitoring runs in benchmark mode only");
+static_assert(NUM_MONITORED <= DLOG_MAX_MONITORED_PER_RECEIVER, "Too many monitored configs on one receiver core");
+
+// One monitored config: lap k's last packet has landed when its counter reaches (k + 1) x the lap's increment
+// (packets of one flow arrive in order: one route, one VC). For calibration only, inject_cycles holds the stamp back in
+// laps where (lap / inject_block) is odd.
+struct MonitoredDelivery {
+    volatile tt_l1_ptr uint32_t* counter;
+    uint32_t lap_increment;
+    uint32_t laps;
+    tt_l1_ptr uint32_t* stamps;
+    uint32_t inject_cycles;
+    uint32_t inject_block;
+    uint32_t next_lap;
+    uint32_t target;
+    uint32_t max_overshoot;
+};
 
 using ReceiverKernelConfigType = ReceiverKernelConfig<NUM_TRAFFIC_CONFIGS, NUM_CREDIT_CONNECTIONS, IS_2D_FABRIC>;
 
@@ -99,6 +119,26 @@ void kernel_main() {
         const uint32_t sync_core_noc_encoding = get_local_arg_val<uint32_t>(local_args_idx++);
         const uint32_t receivers_ready_address = get_local_arg_val<uint32_t>(local_args_idx++);
         noc_semaphore_inc(get_noc_addr_helper(sync_core_noc_encoding, receivers_ready_address), 1);
+    }
+
+    // D1 monitored configs, after the ready-signal args: counter address, increment per lap, laps, stamp offset (words
+    // from DLOG_DATA_WORD_INDEX), injected cycles, injection block.
+    [[maybe_unused]] MonitoredDelivery monitored[NUM_MONITORED > 0 ? NUM_MONITORED : 1];
+    if constexpr (NUM_MONITORED > 0) {
+        auto* result_words = reinterpret_cast<tt_l1_ptr uint32_t*>(receiver_config->get_result_buffer_address());
+        for (uint32_t m = 0; m < NUM_MONITORED; m++) {
+            auto& flow = monitored[m];
+            flow.counter =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_local_arg_val<uint32_t>(local_args_idx++));
+            flow.lap_increment = get_local_arg_val<uint32_t>(local_args_idx++);
+            flow.laps = get_local_arg_val<uint32_t>(local_args_idx++);
+            flow.stamps = result_words + DLOG_DATA_WORD_INDEX + get_local_arg_val<uint32_t>(local_args_idx++);
+            flow.inject_cycles = get_local_arg_val<uint32_t>(local_args_idx++);
+            flow.inject_block = get_local_arg_val<uint32_t>(local_args_idx++);
+            flow.next_lap = 0;
+            flow.target = flow.lap_increment;
+            flow.max_overshoot = 0;
+        }
     }
 
     // Open credit connections (no-op if NUM_CREDIT_CONNECTIONS == 0)
@@ -261,6 +301,45 @@ void kernel_main() {
                     total_packets_received += traffic_config->metadata.num_packets;
                 }
             }
+        }
+    }
+
+    // D1: stamp each monitored config's lap arrivals until every lap has landed. Polls local L1 only (no NoC traffic).
+    if constexpr (NUM_MONITORED > 0) {
+        uint32_t flows_left = NUM_MONITORED;
+        while (flows_left != 0) {
+            invalidate_l1_cache();
+            for (uint32_t m = 0; m < NUM_MONITORED; m++) {
+                auto& flow = monitored[m];
+                if (flow.next_lap == flow.laps) {
+                    continue;
+                }
+                const uint32_t count = *flow.counter;
+                if (count < flow.target) {
+                    continue;
+                }
+                uint32_t now = get_timestamp_32b();
+                if (flow.inject_cycles != 0 && ((flow.next_lap / flow.inject_block) & 1u) != 0) {
+                    const uint32_t hold_start = now;
+                    while (now - hold_start < flow.inject_cycles) {
+                        now = get_timestamp_32b();
+                    }
+                }
+                const uint32_t overshoot = count - flow.target;
+                flow.max_overshoot = overshoot > flow.max_overshoot ? overshoot : flow.max_overshoot;
+                flow.stamps[flow.next_lap] = now;
+                flow.next_lap++;
+                flow.target += flow.lap_increment;
+                if (flow.next_lap == flow.laps) {
+                    flows_left--;
+                }
+            }
+        }
+        auto* header =
+            reinterpret_cast<tt_l1_ptr uint32_t*>(receiver_config->get_result_buffer_address()) + DLOG_BASE_WORD_INDEX;
+        for (uint32_t m = 0; m < NUM_MONITORED; m++) {
+            header[2 * m] = monitored[m].next_lap;
+            header[2 * m + 1] = monitored[m].max_overshoot;
         }
     }
 

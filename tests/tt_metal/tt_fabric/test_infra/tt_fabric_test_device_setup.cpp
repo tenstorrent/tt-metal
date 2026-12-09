@@ -1469,6 +1469,12 @@ void TestDevice::create_sender_kernels() {
         }
         uint8_t sender_vc_id = first_vc_id;
 
+        // D1 (experiment 07): bit 0, the stream has a monitored segment; bit 1, the stream is gated.
+        const uint32_t stream_d1_flags =
+            !sender.stream_.has_value()
+                ? 0u
+                : (sender.stream_->monitor_segment.has_value() ? 1u : 0u) | (sender.stream_->gate_block > 0 ? 2u : 0u);
+
         // Compile-time args (FLOW_CONTROL_ENABLED removed - now handled per-traffic-config)
         std::vector<uint32_t> ct_args = {
             is_2D_routing_enabled,
@@ -1484,7 +1490,8 @@ void TestDevice::create_sender_kernels() {
             !sender.stream_.has_value()          ? 0u            /* STREAM_MODE: 0 none, 1 stream, */
             : sender.stream_->lap_period > 0     ? 3u            /* 2 stream with idle segments, */
             : sender.stream_->idle_after.empty() ? 1u            /* 3 paced stream (idle + lap grid) */
-                                                 : 2u};
+                                                 : 2u,
+            stream_d1_flags}; /* STREAM_D1_FLAGS */
 
         // Runtime args with connection type information
         std::vector<uint32_t> rt_args = sender_memory_map_->get_memory_map_args();
@@ -1565,6 +1572,20 @@ void TestDevice::create_sender_kernels() {
             if (sender.stream_->lap_period > 0) {
                 local_args.push_back(sender.stream_->lap_period);
                 local_args.push_back(sender.stream_->lead_idle);
+            }
+            // D1 (experiment 07): the monitored segment, then the gate's block length.
+            if (sender.stream_->monitor_segment.has_value()) {
+                TT_FATAL(benchmark_mode_, "Core {}: delivery monitoring runs in benchmark mode only", core);
+                TT_FATAL(
+                    2 * sender.stream_->repeat <= DLOG_DATA_CAPACITY,
+                    "Core {}: a monitored stream stamps 2 words per lap; {} laps exceed the {} words of stamp space",
+                    core,
+                    sender.stream_->repeat,
+                    DLOG_DATA_CAPACITY);
+                local_args.push_back(sender.stream_->monitor_segment.value());
+            }
+            if (sender.stream_->gate_block > 0) {
+                local_args.push_back(sender.stream_->gate_block);
             }
         }
 
@@ -1796,6 +1817,10 @@ void TestDevice::create_sfpu_payload_verifier(
         {.src = default_payload_verify_kernel_src, .compute = true, .ct_args = verify_ct_args}, core, {});
 }
 
+// Local args per monitored config on a receiver core (D1): counter, increment per lap, laps, stamp offset,
+// injected cycles, injection block.
+constexpr size_t kMonitorArgsPerConfig = 6;
+
 void TestDevice::create_receiver_kernels() {
     const bool is_2D_routing_enabled = this->device_info_provider_->is_2D_routing_enabled();
 
@@ -1822,6 +1847,43 @@ void TestDevice::create_receiver_kernels() {
     }
 
     for (const auto& [core, receiver] : this->receivers_) {
+        // D1 (experiment 07): per monitored config, its counter, increment per lap, laps, stamp offset, and the
+        // calibration hold. Stamps are packed from DLOG_DATA_WORD_INDEX in config order (read back the same way).
+        std::vector<uint32_t> monitored_args;
+        uint32_t stamp_offset = 0;
+        for (const auto& [config, _] : receiver.configs_) {
+            if (!config.monitor.has_value()) {
+                continue;
+            }
+            const auto& monitor = config.monitor.value();
+            TT_FATAL(benchmark_mode_, "Core {}: delivery monitoring runs in benchmark mode only", core);
+            TT_FATAL(
+                config.atomic_inc_address.has_value() && monitor.laps > 0 &&
+                    config.parameters.num_packets % monitor.laps == 0,
+                "Core {}: a monitored config needs an atomic counter and a whole number of packets per lap",
+                core);
+            monitored_args.push_back(static_cast<uint32_t>(config.atomic_inc_address.value()));
+            monitored_args.push_back(
+                static_cast<uint32_t>(config.parameters.num_packets / monitor.laps) *
+                config.parameters.atomic_inc_val.value_or(1));
+            monitored_args.push_back(monitor.laps);
+            monitored_args.push_back(stamp_offset);
+            monitored_args.push_back(monitor.inject_cycles);
+            monitored_args.push_back(monitor.inject_block);
+            stamp_offset += monitor.laps;
+        }
+        TT_FATAL(
+            monitored_args.size() / kMonitorArgsPerConfig <= DLOG_MAX_MONITORED_PER_RECEIVER &&
+                stamp_offset <= DLOG_DATA_CAPACITY,
+            "Core {}: {} monitored configs with {} laps in all exceed a receiver's stamp space ({} configs, {} words)",
+            core,
+            monitored_args.size() / kMonitorArgsPerConfig,
+            stamp_offset,
+            DLOG_MAX_MONITORED_PER_RECEIVER,
+            DLOG_DATA_CAPACITY);
+
+        const auto num_monitored = static_cast<uint32_t>(monitored_args.size() / kMonitorArgsPerConfig);
+
         // Some configs' payloads are checked on the core's compute engine instead of by the receiver
         // (sfpu_verify_configs); the kernel follows each config's choice at runtime.
         const std::vector<bool> sfpu_configs = sfpu_verify_configs(receiver, benchmark_mode_);
@@ -1844,7 +1906,8 @@ void TestDevice::create_receiver_kernels() {
             (uint32_t)num_connections,                             /* NUM_CREDIT_CONNECTIONS */
             has_mux_connections ? 1u : 0u,                         /* HAS_MUX_CONNECTIONS */
             num_muxes_to_terminate,                                /* NUM_MUXES_TO_TERMINATE */
-            signal_ready ? 1u : 0u                                 /* SIGNAL_READY */
+            signal_ready ? 1u : 0u,                                /* SIGNAL_READY */
+            num_monitored                                          /* NUM_MONITORED */
         };
 
         // Runtime args: memory map args + credit connection args + traffic-to-connection mapping
@@ -1943,6 +2006,8 @@ void TestDevice::create_receiver_kernels() {
             local_args.push_back(sync_core_noc_encoding);
             local_args.push_back(sender_memory_map_->get_sync_receivers_ready_address());
         }
+        // D1 monitored configs, after the ready-signal args (tt_fabric_test_receiver.cpp reads them in this order).
+        local_args.insert(local_args.end(), monitored_args.begin(), monitored_args.end());
 
         receiver.create_kernel(
             coord_,

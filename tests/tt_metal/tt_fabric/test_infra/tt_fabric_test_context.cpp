@@ -461,10 +461,68 @@ void TestContext::reset_local_variables() {
     global_sync_ = false;
 }
 
+void TestContext::report_delivery_stamps() {
+    for (const auto& [device_coord, test_device] : test_devices_) {
+        std::vector<CoreCoord> cores;
+        for (const auto& [core, receiver] : test_device.get_receivers()) {
+            if (std::any_of(receiver.configs_.begin(), receiver.configs_.end(), [](const auto& entry) {
+                    return entry.first.monitor.has_value();
+                })) {
+                cores.push_back(core);
+            }
+        }
+        if (cores.empty()) {
+            continue;
+        }
+        const auto data = fixture_->read_buffer_from_cores(
+            device_coord,
+            cores,
+            receiver_memory_map_.get_result_buffer_address(),
+            receiver_memory_map_.get_result_buffer_size());
+        for (const auto& [core, words] : data) {
+            // Same order as create_receiver_kernels packs them: monitored configs in config order.
+            uint32_t m = 0;
+            uint32_t offset = 0;
+            for (const auto& [config, _] : test_device.get_receivers().at(core).configs_) {
+                if (!config.monitor.has_value()) {
+                    continue;
+                }
+                const uint32_t laps = config.monitor->laps;
+                const uint32_t stamped = words[tt::tt_fabric::fabric_tests::DLOG_BASE_WORD_INDEX + (2 * m)];
+                const uint32_t max_overshoot = words[tt::tt_fabric::fabric_tests::DLOG_BASE_WORD_INDEX + (2 * m) + 1];
+                std::string recv;
+                recv.reserve(static_cast<size_t>(laps) * 11);
+                for (uint32_t k = 0; k < std::min(stamped, laps); k++) {
+                    if (k != 0) {
+                        recv += ',';
+                    }
+                    recv += std::to_string(words[tt::tt_fabric::fabric_tests::DLOG_DATA_WORD_INDEX + offset + k]);
+                }
+                log_info(
+                    tt::LogTest,
+                    "DLOGR device={} core={} flow={} laps={} stamped={} max_overshoot={} inject={} inject_block={} "
+                    "recv={}",
+                    test_device.get_node_id(),
+                    core,
+                    config.flow_uid,
+                    laps,
+                    stamped,
+                    max_overshoot,
+                    config.monitor->inject_cycles,
+                    config.monitor->inject_block,
+                    recv);
+                m++;
+                offset += laps;
+            }
+        }
+    }
+}
+
 void TestContext::profile_results(const TestConfig& config) {
     TT_FATAL(bandwidth_profiler_ && bandwidth_results_manager_, "Bandwidth managers not initialized");
 
     bandwidth_profiler_->profile_results(config, test_devices_, sender_memory_map_);
+    report_delivery_stamps();
 
     if (telemetry_enabled_) {
         auto& telemetry_manager = get_telemetry_manager();
@@ -920,6 +978,15 @@ void TestContext::process_traffic_config(TestConfig& config) {
             if (dest.hops.has_value()) {
                 traffic_config.hops = dest.hops;
             }
+            // D1: the stream's patterns are its packet segments in order, so the monitored segment's index is this
+            // pattern's.
+            const auto pattern_index = static_cast<uint32_t>(&pattern - sender.patterns.data());
+            if (sender.stream.has_value() && sender.stream->monitor_segment == pattern_index) {
+                traffic_config.monitor = tt::tt_fabric::fabric_tests::DeliveryMonitor{
+                    .laps = sender.stream->repeat,
+                    .inject_cycles = sender.stream->monitor_inject,
+                    .inject_block = sender.stream->monitor_block};
+            }
             this->add_traffic_config(traffic_config);
         }
 
@@ -1007,7 +1074,8 @@ void TestContext::add_traffic_config(const TestTrafficConfig& traffic_config) {
         .atomic_inc_address = atomic_inc_address,
         .payload_buffer_size = payload_buffer_size,
         .link_id = traffic_config.link_id,
-        .flow_uid = flow_uid};
+        .flow_uid = flow_uid,
+        .monitor = traffic_config.monitor};
 
     if (traffic_config.host_rdma) {
         TT_FATAL(dst_node_ids.size() == 1, "A host_rdma flow has one destination, got {}", dst_node_ids.size());
