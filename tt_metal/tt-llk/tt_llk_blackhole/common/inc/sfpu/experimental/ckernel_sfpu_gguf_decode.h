@@ -204,7 +204,7 @@ inline void macro_init()
 // Points the SFPU at DEST tile dst_index plus `rows` rows (a page `rows` rows into a tile of several pages).
 inline void sfpu_gguf_decode_start(const std::uint32_t dst_index, const std::uint32_t rows)
 {
-    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, (dst_index << DstTileSizeLog2[DstTileShape::Tile32x32]) + rows + get_dest_buffer_base());
+    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, (dst_index << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)]) + rows + get_dest_buffer_base());
     TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
 }
 

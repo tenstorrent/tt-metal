@@ -514,6 +514,11 @@ tt::tt_metal::ProgramDescriptor TopKDeviceOperation::TopKMultiCoreProgramFactory
     writer_final_desc.core_ranges = final_cores_range_set;  // Runs only on final aggregation core
     writer_final_desc.compile_time_args = std::move(writer_final_compile_time_args);
     writer_final_desc.config = WriterConfigDescriptor{};
+    if (args.prefetcher_signal_addr.has_value()) {
+        // Only the final core writes the outputs, so its writer raises the signal once.
+        writer_final_desc.defines.emplace_back(
+            "TOPK_PREFETCHER_SIGNAL_ADDR", std::to_string(args.prefetcher_signal_addr.value()));
+    }
 
     // Local compute - Local Width Chunk Bitonic Sorting
     // Responsibility: Perform bitonic sort on assigned width chunk to extract local TopK

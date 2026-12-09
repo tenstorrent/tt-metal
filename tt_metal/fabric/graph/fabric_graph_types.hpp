@@ -78,6 +78,8 @@ struct LogicalEdge {
     ChannelIndex from = 0;
     ChannelIndex to = 0;
     Transport transport = Transport::Eth;
+    // eth edges: the far receiver also acks each packet's arrival upstream, on top of the completion ack
+    bool first_level_ack = false;
 };
 
 struct Ring {

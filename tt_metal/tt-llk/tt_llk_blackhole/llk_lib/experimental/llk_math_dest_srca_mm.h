@@ -29,7 +29,9 @@ inline void _llk_math_dest_srca_mm_init_()
 {
     static_assert(in0_rows == 8 || in0_rows == 16 || in0_rows == 32, "dest_srca_mm: in0_rows must be 8, 16 or 32");
     LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(true);
-    _llk_math_matmul_init_<math_fidelity>(in0_rows, ckernel::TILE_C_DIM, ckernel::TILE_R_DIM, ckernel::TILE_C_DIM, in0_rows == 8 /*partial_face*/);
+    // in0 is [in0_rows, 32]: 8 rows run as partial faces.
+    constexpr ckernel::TensorShape in0_shape = ckernel::make_tensor_shape(in0_rows < 16 ? in0_rows : 16, 16, in0_rows == 32 ? 2 : 1, 2);
+    _llk_math_matmul_init_<math_fidelity>(in0_shape, ckernel::DEFAULT_TENSOR_SHAPE);
 
     // MOVD2A and the zero-flag clears address DEST and SrcA directly.
     ckernel::addr_mod_t {
@@ -132,7 +134,7 @@ inline void _llk_math_dest_srca_mm_(const std::uint32_t src_index, const std::ui
     TTI_STALLWAIT(ckernel::p_stall::STALL_MATH, ckernel::p_stall::WAIT_SFPU | ckernel::p_stall::MATH | ckernel::p_stall::SRCA_VLD);
     TT_SETC16(
         DEST_TARGET_REG_CFG_MATH_Offset_ADDR32,
-        (src_index << ckernel::DstTileSizeLog2[ckernel::DstTileShape::Tile32x32]) + src_rows + ckernel::get_dest_buffer_base());
+        (src_index << ckernel::DstTileSizeLog2[ckernel::to_underlying(ckernel::DstTileShape::Tile32x32)]) + src_rows + ckernel::get_dest_buffer_base());
     ckernel::math::reset_counters(ckernel::p_setrwc::SET_ABD_F);
 #pragma GCC unroll 16
     for (std::uint32_t r = 0; r < 4 * ckernel::FACE_R_DIM; r += 4)

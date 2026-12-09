@@ -13,8 +13,8 @@
  * SFPMADs interleave and hide pipeline latency.
  *
  * The interleaved (non-parity) evaluator, the segment unroller and the piecewise_rational_eval entry
- * point are the Blackhole ones, for the ported erf / erfc / digamma kernels; only the reciprocal is
- * spelled the Quasar way. The Blackhole range-reduction variants still have no Quasar users.
+ * point are the Blackhole ones, for the ported digamma kernel; only the reciprocal is spelled the
+ * Quasar way. The Blackhole range-reduction variants still have no Quasar users.
  */
 
 #include <array>
