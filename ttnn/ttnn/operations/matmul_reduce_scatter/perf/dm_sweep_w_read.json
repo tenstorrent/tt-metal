@@ -1,0 +1,4 @@
+{"op": "matmul_reduce_scatter", "case": "perf-focus 640x2048x7168 per chip: W (bf8b, 1088 B tiles) streamed by the W-line senders of both 5x10 halves, read once per chip",
+ "work_bytes": 15597568, "top": 6, "max_l1_bytes": 262144,
+ "candidates": [{"name": "w_line_senders", "family": "dram_read", "placement": "interleaved", "bytes": 1088}],
+ "vary": {"cores": [10, 20], "batch": [4, 8, 16, 32], "noc": [0, 1, "split"]}}

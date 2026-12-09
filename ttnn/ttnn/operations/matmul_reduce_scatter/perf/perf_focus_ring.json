@@ -1,0 +1,52 @@
+{
+ "name": "matmul_reduce_scatter perf-focus (Kimi K2.7 o_proj) 640x2048x7168 on a 4-chip ring, QuietBox 2 (1x4, 2 links)",
+ "math": "out_r = (sum_g x_g @ W_g) scattered over the ring (scatter_dim -1)",
+ "shape": {
+  "M": 640,
+  "K": 2048,
+  "N": 7168,
+  "G": 4,
+  "scatter_dim": -1
+ },
+ "dtype": {
+  "x": "bf16",
+  "W": "bfp8_b",
+  "partials": "bf16",
+  "out": "bf16"
+ },
+ "hardware": {
+  "system": "bh_loudbox",
+  "mesh": [
+   1,
+   4
+  ],
+  "torus": "x",
+  "links": 2,
+  "max_payload": 14400
+ },
+ "hardware_about": "LoudBox's measured 4-chip ring (sync, sender floor, 32 GB/s) stands in for QuietBox 2; max_payload is the models' production router config (14 KiB + 64 B, eval/golden_tests/_ccl/mesh_fixtures.production_router_config).",
+ "constraints": {
+  "fidelity": "HiFi2",
+  "fp32_dest_acc": false
+ },
+ "must": {
+  "link_bytes": 27525120,
+  "dram_read_bytes": 72876032,
+  "matmul_tiles": 1146880
+ },
+ "packet": {
+  "tokens_per_chip": 640,
+  "block_tiles": [
+   20,
+   56
+  ],
+  "P_tiles_per_core": 14,
+  "max_payload": 14400,
+  "packet_tiles": 7,
+  "packet_tiles_default_fabric": 2,
+  "source": "feature_spec.py extras (the ttnn op's planner P and packet rule)"
+ },
+ "reference": {
+  "source": "feature_spec.py perf_focus LOOSE_CASE (bf16 x, bf8b W, HiFi2, fp32 DEST off)"
+ }
+}

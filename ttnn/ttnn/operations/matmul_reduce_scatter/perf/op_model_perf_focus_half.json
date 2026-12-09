@@ -1,0 +1,1612 @@
+{
+ "shortlist": [
+  {
+   "cycles": 44409.38193766275,
+   "us": 32.89583847234278,
+   "compute_us_max": 16.19276941370081,
+   "hottest": [
+    {
+     "resource": [
+      "link",
+      "0",
+      "0",
+      "11",
+      "1",
+      "11"
+     ],
+     "busy_us": 26.595555555555556
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "9",
+      "6",
+      "10",
+      "6"
+     ],
+     "busy_us": 23.905185185185186
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "9",
+      "8",
+      "10",
+      "8"
+     ],
+     "busy_us": 23.905185185185186
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "10",
+      "6",
+      "11",
+      "6"
+     ],
+     "busy_us": 23.905185185185186
+    }
+   ],
+   "senders": [
+    {
+     "last_read_us": 25.60175925925926,
+     "last_sent_us": 27.55064814814815,
+     "last_ack_us": 28.290648148148147,
+     "reservations": 8,
+     "sends": 8
+    },
+    {
+     "last_read_us": 25.226203703703703,
+     "last_sent_us": 26.408425925925926,
+     "last_ack_us": 27.09212962962963,
+     "reservations": 8,
+     "sends": 8
+    },
+    {
+     "last_read_us": 24.01064814814815,
+     "last_sent_us": 28.039794876663773,
+     "last_ack_us": 28.260535617404514,
+     "reservations": 8,
+     "sends": 8
+    },
+    {
+     "last_read_us": 24.466203703703705,
+     "last_sent_us": 28.13386895073785,
+     "last_ack_us": 28.354609691478586,
+     "reservations": 8,
+     "sends": 8
+    }
+   ],
+   "op": "matmul",
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 4,
+    "ksplit": 1,
+    "cores_per_band": 20,
+    "cores": 84,
+    "kb": 8,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   },
+   "l1_bytes": {
+    "worker": 219136,
+    "x sender": 163840
+   },
+   "warnings": [],
+   "dram_bytes": 11567104,
+   "noc_partial_bytes": 0,
+   "lower_bounds_us": {
+    "dram": 22.592,
+    "compute": 16.180324074074075
+   },
+   "rank": 1,
+   "vs_best": 1.0
+  },
+  {
+   "cycles": 44973.519958496094,
+   "us": 33.313718487774885,
+   "compute_us_max": 16.19276941370081,
+   "hottest": [
+    {
+     "resource": [
+      "link",
+      "0",
+      "0",
+      "11",
+      "1",
+      "11"
+     ],
+     "busy_us": 26.12148148148148
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "9",
+      "6",
+      "10",
+      "6"
+     ],
+     "busy_us": 23.597037037037037
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "10",
+      "6",
+      "11",
+      "6"
+     ],
+     "busy_us": 23.597037037037037
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "9",
+      "8",
+      "10",
+      "8"
+     ],
+     "busy_us": 23.502222222222223
+    }
+   ],
+   "senders": [
+    {
+     "last_read_us": 26.59004050925926,
+     "last_sent_us": 29.756276358145254,
+     "last_ack_us": 29.97109117296007,
+     "reservations": 8,
+     "sends": 8
+    },
+    {
+     "last_read_us": 23.70951099537037,
+     "last_sent_us": 26.05109117296007,
+     "last_ack_us": 26.568559027777777,
+     "reservations": 8,
+     "sends": 8
+    },
+    {
+     "last_read_us": 24.550992476851853,
+     "last_sent_us": 27.379980061848958,
+     "last_ack_us": 27.948868950737847,
+     "reservations": 8,
+     "sends": 8
+    },
+    {
+     "last_read_us": 23.41025173611111,
+     "last_sent_us": 28.27331918221933,
+     "last_ack_us": 28.631096959997105,
+     "reservations": 8,
+     "sends": 8
+    }
+   ],
+   "op": "matmul",
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 4,
+    "ksplit": 1,
+    "cores_per_band": 16,
+    "cores": 68,
+    "kb": 8,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   },
+   "l1_bytes": {
+    "worker": 219136,
+    "x sender": 163840
+   },
+   "warnings": [],
+   "dram_bytes": 11567104,
+   "noc_partial_bytes": 0,
+   "lower_bounds_us": {
+    "dram": 22.592,
+    "compute": 16.180324074074075
+   },
+   "rank": 2,
+   "vs_best": 1.0127031270470104
+  },
+  {
+   "cycles": 45279.320739746094,
+   "us": 33.54023758499711,
+   "compute_us_max": 16.19276941370081,
+   "hottest": [
+    {
+     "resource": [
+      "link",
+      "0",
+      "0",
+      "11",
+      "1",
+      "11"
+     ],
+     "busy_us": 27.922962962962963
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "11",
+      "8",
+      "12",
+      "8"
+     ],
+     "busy_us": 23.786666666666665
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "9",
+      "6",
+      "10",
+      "6"
+     ],
+     "busy_us": 23.703703703703702
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "9",
+      "8",
+      "10",
+      "8"
+     ],
+     "busy_us": 23.703703703703702
+    }
+   ],
+   "senders": [
+    {
+     "last_read_us": 28.655727719907407,
+     "last_sent_us": 29.73720920138889,
+     "last_ack_us": 30.280912905092592,
+     "reservations": 16,
+     "sends": 16
+    },
+    {
+     "last_read_us": 28.71720920138889,
+     "last_sent_us": 30.109801793981482,
+     "last_ack_us": 30.36535734953704,
+     "reservations": 16,
+     "sends": 16
+    },
+    {
+     "last_read_us": 28.409801793981483,
+     "last_sent_us": 29.660172164351852,
+     "last_ack_us": 30.023135127314816,
+     "reservations": 16,
+     "sends": 16
+    },
+    {
+     "last_read_us": 28.966838831018517,
+     "last_sent_us": 30.86956918221933,
+     "last_ack_us": 31.09030992296007,
+     "reservations": 16,
+     "sends": 16
+    }
+   ],
+   "op": "matmul",
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 4,
+    "ksplit": 1,
+    "cores_per_band": 20,
+    "cores": 84,
+    "kb": 4,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_spread",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   },
+   "l1_bytes": {
+    "worker": 119808,
+    "x sender": 81920
+   },
+   "warnings": [],
+   "dram_bytes": 11567104,
+   "noc_partial_bytes": 0,
+   "lower_bounds_us": {
+    "dram": 22.592,
+    "compute": 16.180324074074075
+   },
+   "rank": 3,
+   "vs_best": 1.0195890769951375
+  },
+  {
+   "cycles": 45462.519958496094,
+   "us": 33.67594070999711,
+   "compute_us_max": 16.19276941370081,
+   "hottest": [
+    {
+     "resource": [
+      "link",
+      "0",
+      "0",
+      "11",
+      "1",
+      "11"
+     ],
+     "busy_us": 27.922962962962963
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "14",
+      "3",
+      "15",
+      "3"
+     ],
+     "busy_us": 23.73925925925926
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "13",
+      "3",
+      "14",
+      "3"
+     ],
+     "busy_us": 23.674074074074074
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "11",
+      "6",
+      "12",
+      "6"
+     ],
+     "busy_us": 23.662222222222223
+    }
+   ],
+   "senders": [
+    {
+     "last_read_us": 25.655277777777776,
+     "last_sent_us": 28.803425925925925,
+     "last_ack_us": 29.113055555555555,
+     "reservations": 8,
+     "sends": 8
+    },
+    {
+     "last_read_us": 25.590833333333332,
+     "last_sent_us": 26.97331339518229,
+     "last_ack_us": 27.468128209997108,
+     "reservations": 8,
+     "sends": 8
+    },
+    {
+     "last_read_us": 24.78787037037037,
+     "last_sent_us": 30.439239321108218,
+     "last_ack_us": 30.65998006184896,
+     "reservations": 8,
+     "sends": 8
+    },
+    {
+     "last_read_us": 24.285648148148148,
+     "last_sent_us": 28.696276358145255,
+     "last_ack_us": 28.917017098885996,
+     "reservations": 8,
+     "sends": 8
+    }
+   ],
+   "op": "matmul",
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 4,
+    "ksplit": 1,
+    "cores_per_band": 20,
+    "cores": 84,
+    "kb": 8,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   },
+   "l1_bytes": {
+    "worker": 219136,
+    "x sender": 163840
+   },
+   "warnings": [],
+   "dram_bytes": 11567104,
+   "noc_partial_bytes": 0,
+   "lower_bounds_us": {
+    "dram": 22.592,
+    "compute": 16.180324074074075
+   },
+   "rank": 4,
+   "vs_best": 1.0237143138427738
+  },
+  {
+   "cycles": 45574.25693766276,
+   "us": 33.758708842713155,
+   "compute_us_max": 16.19276941370081,
+   "hottest": [
+    {
+     "resource": [
+      "link",
+      "0",
+      "0",
+      "11",
+      "1",
+      "11"
+     ],
+     "busy_us": 28.302222222222223
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "9",
+      "6",
+      "10",
+      "6"
+     ],
+     "busy_us": 23.905185185185186
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "9",
+      "8",
+      "10",
+      "8"
+     ],
+     "busy_us": 23.905185185185186
+    },
+    {
+     "resource": [
+      "link",
+      "0",
+      "10",
+      "6",
+      "11",
+      "6"
+     ],
+     "busy_us": 23.905185185185186
+    }
+   ],
+   "senders": [
+    {
+     "last_read_us": 24.627685185185186,
+     "last_sent_us": 28.625457175925927,
+     "last_ack_us": 28.982494212962962,
+     "reservations": 8,
+     "sends": 8
+    },
+    {
+     "last_read_us": 23.1425,
+     "last_sent_us": 26.87331339518229,
+     "last_ack_us": 27.140720802589698,
+     "reservations": 8,
+     "sends": 8
+    },
+    {
+     "last_read_us": 25.23435185185185,
+     "last_sent_us": 28.905165247034144,
+     "last_ack_us": 29.11998006184896,
+     "reservations": 8,
+     "sends": 8
+    },
+    {
+     "last_read_us": 23.946944444444444,
+     "last_sent_us": 28.87257265444155,
+     "last_ack_us": 29.087387469256367,
+     "reservations": 8,
+     "sends": 8
+    }
+   ],
+   "op": "matmul",
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 4,
+    "ksplit": 1,
+    "cores_per_band": 16,
+    "cores": 68,
+    "kb": 8,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   },
+   "l1_bytes": {
+    "worker": 219136,
+    "x sender": 163840
+   },
+   "warnings": [],
+   "dram_bytes": 11567104,
+   "noc_partial_bytes": 0,
+   "lower_bounds_us": {
+    "dram": 22.592,
+    "compute": 16.180324074074075
+   },
+   "rank": 5,
+   "vs_best": 1.0262303808153677
+  }
+ ],
+ "curve": [
+  {
+   "cores": 1,
+   "us": 921.928,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 1,
+    "ksplit": 1,
+    "cores_per_band": 1,
+    "cores": 1,
+    "kb": 2,
+    "in0": "dram",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 2,
+   "us": 462.254,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 1,
+    "ksplit": 1,
+    "cores_per_band": 2,
+    "cores": 2,
+    "kb": 2,
+    "in0": "dram",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 3,
+   "us": 462.762,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 1,
+    "ksplit": 1,
+    "cores_per_band": 2,
+    "cores": 3,
+    "kb": 2,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 4,
+   "us": 233.681,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 1,
+    "ksplit": 1,
+    "cores_per_band": 4,
+    "cores": 4,
+    "kb": 2,
+    "in0": "dram",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 5,
+   "us": 195.927,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 5,
+    "ksplit": 1,
+    "cores_per_band": 1,
+    "cores": 5,
+    "kb": 2,
+    "in0": "dram",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 6,
+   "us": 235.442,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 2,
+    "ksplit": 1,
+    "cores_per_band": 2,
+    "cores": 6,
+    "kb": 2,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 8,
+   "us": 120.236,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 2,
+    "ksplit": 1,
+    "cores_per_band": 4,
+    "cores": 8,
+    "kb": 2,
+    "in0": "dram",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 9,
+   "us": 134.351,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 1,
+    "ksplit": 1,
+    "cores_per_band": 8,
+    "cores": 9,
+    "kb": 2,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 10,
+   "us": 98.932,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 5,
+    "ksplit": 1,
+    "cores_per_band": 2,
+    "cores": 10,
+    "kb": 2,
+    "in0": "dram",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 12,
+   "us": 121.545,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 4,
+    "ksplit": 1,
+    "cores_per_band": 2,
+    "cores": 12,
+    "kb": 2,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 15,
+   "us": 98.82,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 5,
+    "ksplit": 1,
+    "cores_per_band": 2,
+    "cores": 15,
+    "kb": 2,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 16,
+   "us": 64.508,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 4,
+    "ksplit": 1,
+    "cores_per_band": 4,
+    "cores": 16,
+    "kb": 4,
+    "in0": "dram",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 17,
+   "us": 73.392,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 1,
+    "ksplit": 1,
+    "cores_per_band": 16,
+    "cores": 17,
+    "kb": 4,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_spread",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 18,
+   "us": 69.001,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 2,
+    "ksplit": 1,
+    "cores_per_band": 8,
+    "cores": 18,
+    "kb": 2,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 20,
+   "us": 62.372,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 4,
+    "ksplit": 1,
+    "cores_per_band": 4,
+    "cores": 20,
+    "kb": 2,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 24,
+   "us": 74.136,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 8,
+    "ksplit": 1,
+    "cores_per_band": 2,
+    "cores": 24,
+    "kb": 2,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 25,
+   "us": 51.102,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 5,
+    "ksplit": 1,
+    "cores_per_band": 4,
+    "cores": 25,
+    "kb": 2,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 30,
+   "us": 71.743,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 10,
+    "ksplit": 1,
+    "cores_per_band": 2,
+    "cores": 30,
+    "kb": 2,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 32,
+   "us": 81.37,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 8,
+    "ksplit": 1,
+    "cores_per_band": 4,
+    "cores": 32,
+    "kb": 4,
+    "in0": "dram",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 34,
+   "us": 41.212,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 2,
+    "ksplit": 1,
+    "cores_per_band": 16,
+    "cores": 34,
+    "kb": 4,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 36,
+   "us": 38.56,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 4,
+    "ksplit": 1,
+    "cores_per_band": 8,
+    "cores": 36,
+    "kb": 4,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 40,
+   "us": 57.364,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 8,
+    "ksplit": 1,
+    "cores_per_band": 4,
+    "cores": 40,
+    "kb": 2,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 45,
+   "us": 38.039,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 5,
+    "ksplit": 1,
+    "cores_per_band": 8,
+    "cores": 45,
+    "kb": 4,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 50,
+   "us": 68.771,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 10,
+    "ksplit": 1,
+    "cores_per_band": 4,
+    "cores": 50,
+    "kb": 2,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 64,
+   "us": 101.958,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 8,
+    "ksplit": 1,
+    "cores_per_band": 8,
+    "cores": 64,
+    "kb": 4,
+    "in0": "dram",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 68,
+   "us": 33.314,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 4,
+    "ksplit": 1,
+    "cores_per_band": 16,
+    "cores": 68,
+    "kb": 8,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 72,
+   "us": 51.208,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 8,
+    "ksplit": 1,
+    "cores_per_band": 8,
+    "cores": 72,
+    "kb": 2,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 80,
+   "us": 112.326,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 10,
+    "ksplit": 1,
+    "cores_per_band": 8,
+    "cores": 80,
+    "kb": 4,
+    "in0": "dram",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 84,
+   "us": 32.896,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 4,
+    "ksplit": 1,
+    "cores_per_band": 20,
+    "cores": 84,
+    "kb": 8,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 85,
+   "us": 36.581,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 5,
+    "ksplit": 1,
+    "cores_per_band": 16,
+    "cores": 85,
+    "kb": 8,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_spread",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 88,
+   "us": 46.52,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 8,
+    "ksplit": 1,
+    "cores_per_band": 10,
+    "cores": 88,
+    "kb": 2,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 90,
+   "us": 62.019,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 10,
+    "ksplit": 1,
+    "cores_per_band": 8,
+    "cores": 90,
+    "kb": 4,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 105,
+   "us": 35.794,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 5,
+    "ksplit": 1,
+    "cores_per_band": 20,
+    "cores": 105,
+    "kb": 8,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "contiguous",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  },
+  {
+   "cores": 110,
+   "us": 57.201,
+   "config": {
+    "Mt": 20,
+    "Kt": 64,
+    "Nt": 28,
+    "bands": 10,
+    "ksplit": 1,
+    "cores_per_band": 10,
+    "cores": 110,
+    "kb": 4,
+    "in0": "mcast",
+    "in1": "dram",
+    "n_assign": "bank_stride",
+    "coalesce": true,
+    "fidelity": "HiFi2",
+    "a_noc": 0,
+    "a_resident": false,
+    "a_linked": false,
+    "a_handshake": true,
+    "a_round": 1,
+    "a_window": null,
+    "b_noc": 0,
+    "c_noc": 1,
+    "c_mem": "dram",
+    "ablate": []
+   }
+  }
+ ],
+ "evaluated": 558,
+ "inputs": [
+  "read bank delay 126 cycles, write ack delay 22 cycles (empirical)",
+  "issue intervals and read admission from single-core probes",
+  "compute cycles per tile from tt-llk perf runs (matmul; element-wise add for the K-split combine)",
+  "assumed: a linked multicast transaction pays the path reservation once",
+  "measured: NoC atomic service time at the target, ATOMIC_CYCLES (hardware/test_mcast_handshake.py)",
+  "measured: per-hop latency of a path reservation's reply, RESERVE_REPLY_HOP (hardware/test_mcast_2d.py)",
+  "documented-latency issue time of a multicast round from its compiled loop (mcast_round_trace_bh.s)",
+  "documented: 2 broadcast virtual channels per link (BROADCAST_VCS); a path reservation waits for one on every link",
+  "assumed from hardware/test_mcast_2d.py: one broadcast transaction at a time into a core (EJECT_BROADCAST_VCS)"
+ ],
+ "not_modelled": [
+  "kernel launch / dispatch",
+  "thread handshakes beyond CB data dependencies and the multicast acks",
+  "semaphore poll (not documented)",
+  "reservation retries (randomized backoff) when broadcast trees on one NoC reach the same cores: such 2D designs are a lower bound (measured 1.3-2.1x above it, with a large spread)",
+  "sharded tensors",
+  "L1 bank conflicts"
+ ]
+}
