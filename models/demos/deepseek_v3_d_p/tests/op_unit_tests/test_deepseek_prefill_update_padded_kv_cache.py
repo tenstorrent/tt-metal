@@ -450,13 +450,20 @@ def test_update_padded_kv_cache_full_mesh_rejects_axis_topology(mesh_device, exp
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half): the cache's sequence is split over mesh axis 1.
+        # One 4x4 prefill stage (a Galaxy tray half): the cache's sequence is split over mesh axis 0.
         pytest.param(
             (4, 4),
             torus_x_device_params(),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(),
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -609,14 +616,21 @@ def test_update_padded_kv_cache_single_iteration_prefill(
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half), SP on mesh axis 1: chip (t, s) holds stripe s*tp + t,
-        # which the cache's row-major topology label does not describe.
+        # One 4x4 prefill stage (a Galaxy tray half), SP on mesh axis 0: chip (s, t) holds stripe s*tp + t,
+        # the cache's row-major order.
         pytest.param(
             (4, 4),
             torus_x_device_params(),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(),
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -626,7 +640,7 @@ def test_update_padded_kv_cache_tp_deduped_round_trip(mesh_device, device_params
     """KV dedup round trip: write consecutive chunks of known tokens into a TP-deduped cache with
     update_padded_kv_cache(tp_axis=...), read it back through striped_cache_to_host, undo the block-cyclic
     layout, and require every written row at its natural position, bit-exact. Writer and host reader then
-    agree on the stripe order for SP on either mesh axis; test_mla_chunked_prefill's tp_sharded rows check
+    agree on the stripe order; test_mla_chunked_prefill's tp_sharded rows check
     ring_mla's split-KV reads against the same writer."""
     tp_axis = 1 - sp_axis
     sp, tp = mesh_device.shape[sp_axis], mesh_device.shape[tp_axis]
@@ -730,9 +744,9 @@ def _rotated_chip_positions(kv_actual, sp, chunk_local):
         pytest.param(
             (8, 4), 0, marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"), id="8x4"
         ),
-        # One 4x4 prefill stage (a Galaxy tray half): the cache's sequence is split over mesh axis 1.
+        # One 4x4 prefill stage (a Galaxy tray half): the cache's sequence is split over mesh axis 0.
         pytest.param(
-            (4, 4), 1, marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"), id="4x4-sp1"
+            (4, 4), 0, marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"), id="4x4"
         ),
     ],
     indirect=["mesh_device"],
@@ -1568,7 +1582,28 @@ def test_update_padded_kv_cache_input_row_window_rejects(mesh_device, expect_err
 
 # KV dedup: the op gets a TP-REPLICATED input and each chip persists only its own 1/tp window, so the two
 # mesh axes linearize into one block-cyclic axis of sp*tp with per-chip chunk Cl = chunk_local/tp.
-@pytest.mark.parametrize("mesh_device", [(1, 4), (2, 2), (2, 4)], ids=["1x4", "2x2", "2x4"], indirect=True)
+# With fabric up the op runs one program for the mesh, else one per chip; both must match the reference.
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param((1, 4), {}, id="1x4"),
+        pytest.param((2, 2), {}, id="2x2"),
+        pytest.param((2, 4), {}, id="2x4"),
+        pytest.param(
+            (2, 4),
+            fabric2d_device_params(),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
+            id="fabric2d-2x4",
+        ),
+        pytest.param(
+            (8, 4),
+            torus_xy_device_params(),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
+            id="torus-xy-8x4",
+        ),
+    ],
+    indirect=True,
+)
 @pytest.mark.parametrize("dtype, layout", DTYPE_LAYOUT_CASES, ids=DTYPE_LAYOUT_IDS)
 @pytest.mark.parametrize(
     "config_name, num_users, num_layers, cl_tiles_per_dev, cache_tokens_per_dev",
@@ -1752,6 +1787,35 @@ def test_update_padded_kv_cache_tp_sharded(
             logger.info(f"  user {u} layer {l}: exact match")
 
     logger.info(f"program cache entries: {mesh_device.num_program_cache_entries()}")
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param(
+            (2, 4),
+            fabric2d_device_params(),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
+            id="fabric2d-2x4",
+        ),
+        pytest.param(
+            (8, 4),
+            torus_xy_device_params(),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
+            id="torus-xy-8x4",
+        ),
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize("dtype, layout", DTYPE_LAYOUT_CASES, ids=DTYPE_LAYOUT_IDS)
+@pytest.mark.timeout(0)
+def test_update_padded_kv_cache_on_offset_submesh(mesh_device, dtype, layout):
+    """Bottom half of the box: fabric chip ids are not the submesh's row-major order. Bit-exact."""
+    rows, cols = mesh_device.shape
+    submesh = mesh_device.create_submesh(ttnn.MeshShape(rows // 2, cols), offset=ttnn.MeshCoordinate(rows // 2, 0))
+    test_update_padded_kv_cache_tp_sharded(
+        submesh, "small", 2, 3, 2, 512, "padded_partial", dtype, layout, False, False
+    )
 
 
 @pytest.mark.parametrize("mesh_device", _full_mesh_update_cases(), indirect=True)

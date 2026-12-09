@@ -32,7 +32,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions, rot
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import allocate_dflash_kv_cache
-from tests.ttnn.utils_for_testing import comp_pcc
+from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 PCC_THRESHOLD = 0.999
 # PCC is scale-invariant, so a K off by a constant (e.g. a missing yarn cos/sin amplitude) still passes it.
@@ -48,7 +48,7 @@ MAX_SEQ_LEN = 11 * CHUNK_GLOBAL
 
 
 # The meshes the drafter runs on: the full Galaxy with SP on axis 0, and one 4x4 prefill stage (a Galaxy tray
-# half) with SP=4 on the axis-1 ring and TP=4 on the axis-0 line. The 4x4 row needs the Galaxy narrowed to one
+# half) with SP=4 on the axis-0 line and TP=4 on the axis-1 ring. The 4x4 row needs the Galaxy narrowed to one
 # tray half (tests/run_4x4_stage_tests.sh); unnarrowed, requires_mesh_topology skips it.
 MESHES = [
     pytest.param(
@@ -63,9 +63,17 @@ MESHES = [
         (4, 4),
         torus_x_device_params(fabric_payload_size=DeepSeekV3Config.FABRIC_PAYLOAD_SIZE),
         2,
-        1,
+        0,
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id="torus-x-4x4-sp1",
+        id="torus-x-4x4",
+    ),
+    pytest.param(
+        (4, 4),
+        torus_xy_device_params(fabric_payload_size=DeepSeekV3Config.FABRIC_PAYLOAD_SIZE),
+        2,
+        0,
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+        id="torus-xy-4x4",
     ),
 ]
 
