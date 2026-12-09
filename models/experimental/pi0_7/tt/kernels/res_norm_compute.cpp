@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Fused residual RMSNorm pair: compute. Core c holds tile column c of a, x (Mt tile rows).
+//   x' = x + a * rsqrt(mean(a^2) + eps) * w1            (post norm + residual add)
+//   h  = x' * rsqrt(mean(x'^2) + eps) * w2 + b2         (next pre norm, adaRMS scale / shift; if HAS2)
+// The mean over the full width needs every core: each core computes its row sums of squares as a row vector,
+// p = J @ (t^2)^T (J: ones in row 0, so row 0 of p holds the 32 row sums), the writer gathers row 0 of every core's p
+// into the reducer's gather tiles G (row c = core c; one spare row holds eps * W), and the reducer computes Jw @ G (Jw
+// = 1 / W: mean + eps over the cores, again as rows), transposes it to a column and applies rsqrt to the column faces
+// only. Consumers broadcast column 0. Compile-time args: Mt, NC, HAS2. Runtime args: is_reducer
+#include <cstdint>
+
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/bcast.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/matmul.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/transpose.h"
+
+constexpr uint32_t Mt = get_compile_time_arg_val(0);
+constexpr uint32_t NC = get_compile_time_arg_val(1);
+constexpr uint32_t HAS2 = get_compile_time_arg_val(2);
+constexpr uint32_t NT = NC / 32 + 1;  // gather tiles per tile row (always a spare row for eps)
+
+constexpr uint32_t cb_a = 0, cb_x = 1, cb_w1 = 2, cb_w2 = 3, cb_b2 = 4, cb_j = 5;
+constexpr uint32_t cb_g1 = 6, cb_g2 = 7, cb_r1 = 8, cb_r2 = 9, cb_jw = 10;
+constexpr uint32_t cb_xo = 16, cb_h = 17, cb_sq = 24, cb_p = 25, cb_s = 26, cb_rr = 27;
+
+template <EltwiseBinaryType op>
+FORCE_INLINE void row_bcast_reuse_init(uint32_t cb) {
+    UNPACK((llk_unpack_A_init<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false, false, cb)));
+    MATH((llk_math_eltwise_binary_init<op, BroadcastType::ROW, MATH_FIDELITY, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+        cb, cb, false)));
+}
+
+template <EltwiseBinaryType op>
+FORCE_INLINE void row_bcast_reuse_tile(uint32_t cb, uint32_t itile, uint32_t idst) {
+    UNPACK((llk_unpack_A<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb, itile)));
+    MATH((llk_math_eltwise_binary<
+          op,
+          BroadcastType::ROW,
+          DST_ACCUM_MODE,
+          MATH_FIDELITY,
+          EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb, cb, idst, true)));
+}
+
+// p = J @ (t^2)^T for the Mt tiles of cb_t
+FORCE_INLINE void partial(uint32_t cb_t) {
+    cb_reserve_back(cb_sq, Mt);
+    mul_tiles_init(cb_t, cb_t);
+    tile_regs_acquire();
+    for (uint32_t r = 0; r < Mt; ++r) {
+        mul_tiles(cb_t, cb_t, r, r, r);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t r = 0; r < Mt; ++r) {
+        pack_tile(r, cb_sq);
+    }
+    tile_regs_release();
+    cb_push_back(cb_sq, Mt);
+    cb_wait_front(cb_sq, Mt);
+
+    cb_reserve_back(cb_p, Mt);
+    matmul_init(cb_j, cb_sq, 1);
+    tile_regs_acquire();
+    for (uint32_t r = 0; r < Mt; ++r) {
+        matmul_tiles(cb_j, cb_sq, 0, r, r);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t r = 0; r < Mt; ++r) {
+        pack_tile(r, cb_p);
+    }
+    tile_regs_release();
+    cb_push_back(cb_p, Mt);
+    cb_pop_front(cb_sq, Mt);
+}
+
+// reducer: rr = rsqrt(transpose(Jw @ G)) = rsqrt(mean + eps) in column 0
+FORCE_INLINE void reduce(uint32_t cb_g) {
+    cb_wait_front(cb_g, Mt * NT);
+    cb_reserve_back(cb_s, Mt);
+    matmul_init(cb_jw, cb_g, 0);
+    tile_regs_acquire();
+    for (uint32_t r = 0; r < Mt; ++r) {
+        for (uint32_t t = 0; t < NT; ++t) {
+            matmul_tiles(cb_jw, cb_g, 0, r * NT + t, r);
+        }
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t r = 0; r < Mt; ++r) {
+        pack_tile(r, cb_s);
+    }
+    tile_regs_release();
+    cb_push_back(cb_s, Mt);
+    cb_pop_front(cb_g, Mt * NT);
+    cb_wait_front(cb_s, Mt);
+
+    cb_reserve_back(cb_rr, Mt);
+    transpose_init(cb_s);
+    tile_regs_acquire();
+    for (uint32_t r = 0; r < Mt; ++r) {
+        transpose_tile(cb_s, r, r);
+    }
+    rsqrt_tile_init();
+    for (uint32_t r = 0; r < Mt; ++r) {  // faces 0 and 2 (columns 0-15) only
+        MATH(SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_rsqrt,
+            (APPROX, 8, DST_ACCUM_MODE, false, false),
+            r,
+            VectorMode::C));
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t r = 0; r < Mt; ++r) {
+        pack_tile(r, cb_rr);
+    }
+    tile_regs_release();
+    cb_push_back(cb_rr, Mt);
+    cb_pop_front(cb_s, Mt);
+}
+
+void kernel_main() {
+    const bool red = get_arg_val<uint32_t>(0) == 1;
+    compute_kernel_hw_startup(cb_a, cb_a, cb_sq);
+    cb_wait_front(cb_j, 1);
+    if (red) {
+        cb_wait_front(cb_jw, 1);
+    }
+    cb_wait_front(cb_a, Mt);
+    cb_wait_front(cb_x, Mt);
+    cb_wait_front(cb_w1, 1);
+
+    // x' = x + a * r1 * w1
+    partial(cb_a);
+    if (red) {
+        reduce(cb_g1);
+    }
+    cb_wait_front(cb_r1, Mt);
+    cb_reserve_back(cb_xo, Mt);
+    for (uint32_t r = 0; r < Mt; ++r) {
+        tile_regs_acquire();
+        mul_bcast_cols_init_short(cb_a, cb_r1);
+        mul_tiles_bcast_cols(cb_a, cb_r1, r, r, 0);
+        row_bcast_reuse_init<EltwiseBinaryType::ELWMUL>(cb_w1);
+        row_bcast_reuse_tile<EltwiseBinaryType::ELWMUL>(cb_w1, 0, 0);
+        binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_x);
+        binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_x, r, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_xo);
+        tile_regs_release();
+    }
+    cb_push_back(cb_xo, Mt);
+    cb_pop_front(cb_r1, Mt);
+    if constexpr (!HAS2) {
+        return;
+    }
+
+    // h = x' * r2 * w2 + b2
+    cb_wait_front(cb_xo, Mt);
+    partial(cb_xo);
+    if (red) {
+        reduce(cb_g2);
+    }
+    cb_wait_front(cb_w2, 1);
+    cb_wait_front(cb_b2, 1);
+    cb_wait_front(cb_r2, Mt);
+    for (uint32_t r = 0; r < Mt; ++r) {
+        tile_regs_acquire();
+        mul_bcast_cols_init_short(cb_xo, cb_r2);
+        mul_tiles_bcast_cols(cb_xo, cb_r2, r, r, 0);
+        row_bcast_reuse_init<EltwiseBinaryType::ELWMUL>(cb_w2);
+        row_bcast_reuse_tile<EltwiseBinaryType::ELWMUL>(cb_w2, 0, 0);
+        row_bcast_reuse_init<EltwiseBinaryType::ELWADD>(cb_b2);
+        row_bcast_reuse_tile<EltwiseBinaryType::ELWADD>(cb_b2, 0, 0);
+        tile_regs_commit();
+        cb_reserve_back(cb_h, 1);
+        tile_regs_wait();
+        pack_tile(0, cb_h);
+        tile_regs_release();
+        cb_push_back(cb_h, 1);
+    }
+    cb_pop_front(cb_r2, Mt);
+}

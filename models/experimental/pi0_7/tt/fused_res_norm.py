@@ -1,0 +1,133 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Fused residual RMSNorm pair for the expert's width-sharded stream, in one ttnn.generic_op:
+
+    x' = x + rms_norm(a) * w1              (post norm, adaRMS gate folded into w1, + residual)
+    h  = rms_norm(x') * w2 + b2            (the next pre norm with adaRMS scale / shift; optional)
+
+Replaces rms_norm + add + rms_norm + to_memory_config (18.2 us traced on [64, 1280]). a, x and x' are width-sharded
+with one tile column per core; h is interleaved L1 for the next matmul. The mean over the width crosses cores: each
+core sends its row sums of squares (one 64-byte row per tile row) to a reducer core, which sums them with a ones matmul
+and multicasts rsqrt back (see kernels/res_norm_compute.cpp)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import torch
+import ttnn
+
+_K = Path(__file__).resolve().parent / "kernels"
+
+
+def _bf16_bits(v):
+    return int(torch.tensor([v], dtype=torch.bfloat16).view(torch.int16).item()) & 0xFFFF
+
+
+def fused_res_norm(x, a, w1, w2=None, b2=None, *, eps):
+    """-> (x', h) with h None when w2 is None. eps and the mean are over the full (padded) width."""
+    dev = x.device()
+    M, W = int(x.shape[-2]), int(x.shape[-1])
+    Mt, NC = M // 32, W // 32
+    has2 = w2 is not None
+    spec = x.memory_config().shard_spec
+    assert x.memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED and list(spec.shape) == [M, 32]
+    assert spec.orientation == ttnn.ShardOrientation.ROW_MAJOR
+    bb = spec.grid.bounding_box()
+    gx, gy = bb.end.x - bb.start.x + 1, bb.end.y - bb.start.y + 1
+    assert bb.start.x == 0 and bb.start.y == 0 and gx * gy == NC, (bb, NC)
+    cset = spec.grid
+
+    xo = ttnn.allocate_tensor_on_device(x.spec, dev)
+    h = (
+        ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, M, W]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG
+        )
+        if has2
+        else None
+    )
+    noc = lambda lx, ly: dev.worker_core_from_logical_core(ttnn.CoreCoord(lx, ly))  # noqa: E731
+    # multicast rectangles: runs of logical columns with contiguous NoC x (Blackhole's worker columns jump 7 -> 10)
+    runs, x0 = [], 0
+    for lx in range(1, gx + 1):
+        if lx == gx or noc(lx, 0).x != noc(lx - 1, 0).x + 1:
+            runs.append((x0, lx - 1))
+            x0 = lx
+    assert len(runs) <= 2, runs
+    rects = []
+    for i, (lx0, lx1) in enumerate(runs):
+        a0, a1 = noc(lx0, 0), noc(lx1, gy - 1)
+        rects += [a0.x, a0.y, a1.x, a1.y, (lx1 - lx0 + 1) * gy, int(i == 0)]  # the reducer (0, 0) is in run 0
+    red = noc(0, 0)
+
+    rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    w2a = w2.buffer_address() if has2 else 0
+    b2a = b2.buffer_address() if has2 else 0
+    for c in range(NC):
+        lx, ly = c % gx, c // gx
+        rd[lx][ly] = [w1.buffer_address(), w2a, b2a, c]
+        wr[lx][ly] = [h.buffer_address() if has2 else 0, c, red.x, red.y, len(runs), *rects]
+        cp[lx][ly] = [int(c == 0)]
+
+    tb = 2048
+
+    def cb(idx, n):
+        return ttnn.CBDescriptor(
+            total_size=n * tb,
+            core_ranges=cset,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=tb)],
+        )
+
+    nt = NC // 32 + 1  # gather tiles per tile row, with a spare row for eps
+    cbs = [
+        ttnn.cb_descriptor_from_sharded_tensor(0, a),
+        ttnn.cb_descriptor_from_sharded_tensor(1, x),
+        ttnn.cb_descriptor_from_sharded_tensor(16, xo),
+        cb(2, 1),
+        cb(5, 1),
+        cb(10, 1),
+        cb(6, Mt * nt),
+        cb(8, Mt),
+        cb(24, Mt),
+        cb(25, Mt),
+        cb(26, Mt),
+        cb(27, Mt),
+    ]
+    if has2:
+        cbs += [cb(3, 1), cb(4, 1), cb(7, Mt * nt), cb(9, Mt), cb(17, 2)]
+    ta = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+    desc = ttnn.ProgramDescriptor(
+        kernels=[
+            ttnn.KernelDescriptor(
+                kernel_source=str(_K / "res_norm_reader.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cset,
+                compile_time_args=[Mt, int(has2), _bf16_bits(1.0 / W) * 0x10001, *ta(w1)],
+                runtime_args=rd,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(_K / "res_norm_writer.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cset,
+                compile_time_args=[Mt, NC, int(has2), _bf16_bits(eps * W) * 0x10001, *ta(h if has2 else w1)],
+                runtime_args=wr,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(_K / "res_norm_compute.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cset,
+                compile_time_args=[Mt, NC, int(has2)],
+                runtime_args=cp,
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+                ),
+            ),
+        ],
+        cbs=cbs,
+        semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=cset, initial_value=0) for i in range(4)],
+    )
+    io = [x, a, w1, xo] + ([w2, b2, h] if has2 else [])
+    ttnn.generic_op(io, desc)
+    return xo, h

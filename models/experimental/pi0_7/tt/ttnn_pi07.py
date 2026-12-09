@@ -25,6 +25,7 @@ import ttnn
 
 from models.experimental.pi0_7.tt.fused_ex_attn import fused_ex_attn
 from models.experimental.pi0_7.tt.fused_geglu import fused_geglu
+from models.experimental.pi0_7.tt.fused_res_norm import fused_res_norm
 from models.experimental.pi0_7.tt.fused_qk_norm_rope import fused_qk_norm_rope, signed_sin
 
 from models.experimental.pi0_7.reference.torch_pi07 import (
@@ -134,6 +135,7 @@ class TtPi07:
         # (tt/fused_qk_norm_rope.py; 71.7 -> 15.5 us per layer in a traced micro-benchmark, PCC 0.99999 vs torch)
         self.fused_qk = os.environ.get("PI07_FUSED_QK", "1") == "1"
         self.fused_geglu = os.environ.get("PI07_FUSED_GEGLU", "1") == "1"  # tt/fused_geglu.py
+        self.fused_resnorm = os.environ.get("PI07_FUSED_RESNORM", "1") == "1"  # tt/fused_res_norm.py
         # expert QK^T + softmax + PV + head concat in one key-split kernel (tt/fused_ex_attn.py; 58 -> ~34 us per layer)
         self.fused_attn = os.environ.get("PI07_FUSED_ATTN", "1") == "1"
         self.ex_mm_cfg = _matmul_cfg(getattr(ttnn.MathFidelity, os.environ.get("PI07_EX_MM_FIDELITY", "LoFi")), True)
@@ -792,6 +794,8 @@ class TtPi07:
         xm = self.ex_ws if self.ex_shard else L1  # residual stream memory
         if self.ex_shard:
             x = ttnn.to_memory_config(x, xm)
+        if self.ex_shard and self.fused_resnorm:
+            return self._velocity_fused(x, step, kvs, inp)
         for j, (i, L) in enumerate(zip(self.ex_layers, self.ex)):
             m = self.mods[step][j]
             rope = inp["suffix_rope_fused" if self.fused_qk else "suffix_rope"][cfg.is_global(i)]
@@ -806,6 +810,30 @@ class TtPi07:
             return ttnn.to_memory_config(x, L1) if self.ex_shard else x
         sc, sh = self.final_mods[step]
         return self._linear(self._ex_norm(x, sc, sh), self.act_out_w, self.act_out_b)
+
+    def _velocity_fused(self, x, step, kvs, inp):
+        """velocity() with each post norm + residual add + the following pre norm in one kernel (tt/fused_res_norm.py):
+        x, h = x + norm(a) * g, norm(x + norm(a) * g) * sc + sh; h (interleaved L1) feeds the next matmul."""
+        cfg, mods = self.cfg, self.mods[step]
+        n = len(self.ex_layers)
+        h = self._ex_norm(x, *mods[0]["input_layernorm"][:2])
+        for j, (i, L) in enumerate(zip(self.ex_layers, self.ex)):
+            g = cfg.is_global(i)
+            rope = inp["suffix_rope_fused" if self.fused_qk else "suffix_rope"][g]
+            a, _ = self._attention(h, L, rope, inp["suffix_mask"][g], kv_prefix=kvs[j])
+            ffw = mods[j]["pre_feedforward_layernorm"]
+            x, h = fused_res_norm(x, a, mods[j]["input_layernorm"][2], *ffw[:2], eps=self.ex_eps)
+            f = self._mlp(h, L)
+            if j + 1 < n:
+                nxt = mods[j + 1]["input_layernorm"][:2]
+            elif self.has_act_out:
+                nxt = self.final_mods[step]
+            else:
+                nxt = (None, None)
+            x, h = fused_res_norm(x, f, ffw[2], *nxt, eps=self.ex_eps)
+        if not self.has_act_out:  # hidden state for the next pipeline stage: [1, 1, 64, ex_w] interleaved L1
+            return ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
+        return self._linear(h, self.act_out_w, self.act_out_b)
 
     def forward(self, inp):
         """-> actions [1,1,64,32] on device (first 50 rows valid)"""

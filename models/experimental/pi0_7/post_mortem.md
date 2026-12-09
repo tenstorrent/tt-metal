@@ -815,5 +815,43 @@ more expert weights in L1 (`PI07_L1_EXW=qkv,o,down` clashes with the kernel's ci
 Notes: `ttnn.fill_cache` needs input and cache in the same dtype (typecast the received K/V in L1 first); bf8 tiles are
 1088 B, bf4 576 B, so tile sizes come from the CB (`get_tile_size`) in every reader/writer.
 
-Remaining audit gaps: prefix norm outputs kept block-sharded into the next matmul (row 0), bf8 prefix matmul outputs,
-fp32 accumulation off on expert norms, RoPE tables in L1.
+
+### 2026-12-09: Fused residual norm pair for the expert (16-chip 65.1 -> 62.9 ms)
+
+Audit item "prefix norms kept block-sharded into the next matmul" measured first, on the 160-row prefix shapes (1 chip,
+traced): the norm with both layout conversions is 11.9 µs (each conversion ~3.7 µs). A 2D matmul that takes the
+block-sharded norm output directly is far slower than the tuned 1D one (qkv 68 vs 41 µs, gate/up 128 vs 80, down 132
+vs 120, o 37-41 vs 28.5); a width-sharded stream instead (1D matmul writing width-sharded, width-sharded norm, sharded
+add) costs the same as now (norm alone 11.1-12.3 µs). Dropped: worth ~0 ms. bf8 activations into the expert matmuls:
+0.2-1.5 µs per matmul (o already gets bf8 from the attention kernel), ~0.3 ms in total; not done.
+
+The expert's half-layer tail on the width-sharded stream, `rms_norm(a)` -> `add` -> `rms_norm(x)` (adaRMS scale /
+shift) -> `to_memory_config` (interleaved, for the next matmul), is 18.2 µs traced; each op is tiny (norm 7.1, add 6.2,
+conversion 3.3 µs), so it is mostly per-op cost. `tt/fused_res_norm.py` does it in one `generic_op` on the stream's 40
+cores (one tile column each), `PI07_FUSED_RESNORM` (default on):
+
+- per norm: each core's row sums of squares as a row vector, `J @ (t²)ᵀ` (J: ones in row 0); the writer sends row 0
+  (64 bytes per tile row) into row c of a reducer core's gather tiles; the reducer computes `Jw @ G` (Jw = 1/W in row 0;
+  a spare gather row holds eps·W, so the matmul gives mean + eps), transposes it to a column, applies rsqrt to the
+  column faces only (`VectorMode::C`) and multicasts it back (two rectangles: the NoC column gap); consumers broadcast
+  column 0
+- x' = x + a·r1·w1 written into the sharded output; h = x'·r2·w2 + b2 written interleaved; a stage's last layer runs
+  only the first half
+
+| Step | Traced µs |
+|---|---|
+| stock chain | 18.2 |
+| first version (full-tile mul + add + rsqrt on the reducer, ones tiles read from DRAM) | 13.7 |
+| 1/W and eps folded into the reducer matmul, rsqrt on the column faces only (reducer 2.6 -> 1.4 µs per norm) | 11.3 |
+| J / Jw built in each core's L1 (40 cores reading one DRAM ones tile took up to 3 µs) | **10.2** (one half: 5.9) |
+
+PCC vs torch fp32: x' 1.000000, h 0.999992 (stock chain 0.999988). Fast-approximate rsqrt: no gain.
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip | 65.1 ms (denoise 26.7) | **62.9 ms** (denoise 24.4) | 0.99921 (new noise 0.99933) |
+| throughput mode | 39.5 | 39.6 ms (row 0 bound) | |
+| 1×8 | 73.9 ms (step 6.86) | 71.7 ms (step 6.44) | 0.99954 |
+| 1 chip | 182.6 ms | 180.5 ms | 0.99952 |
+
+Remaining audit gaps: bf8 prefix matmul outputs, fp32 accumulation off on expert norms, RoPE tables in L1.
