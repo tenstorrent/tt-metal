@@ -52,11 +52,11 @@ tt-project/t1551/bean-off.was and remove it (the stage refuses while it exists; 
 the missing parity file); detached chain tt-project/t1551/chain1551.sh (stage -> parity clip -> parity
 file -> up --fresh; markers in /home/smarton/fasth3/data/t1551/); then C and D and the checks stage.
 
-## 19:45 EST 12-08: scoring chain started
+## 19:31 EST 12-08: scoring chain started (an earlier copy of this note said 19:45; the chain log says 19:31)
 - Harness commit 5b79c670: bin/fasth3_cpu_only.py, bin/fasth3-boxes-cpu-only.txt, `quad_ok()` asks it, test added (8 pass).
 - FYI notes queued to Quad (9813317d278ac67c) and tt-buddy (975177e268793b18). Ledger entry #8345 on yyz2-c31u02
   (undo: `ssh yyz2-c31u02 'rm -rf /mnt/raid/smarton/fasth3-score'`, expires 2026-12-15).
-- Chain: `ttp detach chain1551 ... bash tt-project/t1551/chain1551.sh yyz2-c31u02` at 19:45 EST.
+- Chain: `ttp detach chain1551 ... bash tt-project/t1551/chain1551.sh yyz2-c31u02` at 19:31 EST.
   Log /home/smarton/fasth3/data/t1551/chain.log; markers DONE / FAILED there; rc file
   tt-project/state/runs/5888/chain1551.rc. It saves and removes bean-off (the tool's stage refuses while it
   exists), stages, runs the parity clip, writes state/fasth3-score/bean-parity.yyz2-c31u02 when all three
