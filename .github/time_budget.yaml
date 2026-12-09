@@ -227,7 +227,7 @@ scaleout:
   sanity:
     wh_galaxy: 20
     wh_llmbox_civ2: 30
-    bh_quietbox_2: 15
+    bh_quietbox_2: 19
     bh_p300: 15
     wh_n300_perf: 5
     bh_p150_perf: 5
