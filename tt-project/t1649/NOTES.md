@@ -1,13 +1,13 @@
 # t1649: the proven stop path in the Beanfield lane bodies and drivers (t1588, t1593, t1594)
 
-State at 09:13 EST 12-09 (run 6277). No device job of this task; nothing reaches ltx-rt (`no_push`).
+State at 10:40 EST 12-09 (run 6311): all three lanes restaged; the task is finished. No device job of this task; nothing reaches ltx-rt (`no_push`).
 
 ## Per lane
 | lane (task folder) | ported | dry cases | restaged | on the box now (sha256, 12) | ledger |
 | --- | --- | --- | --- | --- | --- |
 | yyz2-c21u08 (t1593) | 610bb9728a6a | 7 of 7 pass | 09:08 EST 12-09 | bin/job1593.sh 9ebb27ee1693, in/drive_flash.py 9ca44728568c | #8697 |
 | yyz2-d26u08 (t1594) | 610bb9728a6a | 7 of 7 pass | 09:10 EST 12-09, files only, nothing on its device | bin/job1594.sh 494d96ce0cb5, in/drive_flash.py bd897b96d0a6 | #8696 |
-| yyz2-d30u08 (t1588) | 610bb9728a6a | 7 of 7 pass | queued: detached job `restage-yyz2-d30u08` of run 6277 waits on the lane lock | still the pre-port files | by the script |
+| yyz2-d30u08 (t1588) | 610bb9728a6a | 7 of 7 pass | 10:29 EST 12-09 (detached job `restage-yyz2-d30u08` of run 6277, rc 0, after 84 min on the lane lock) | bin/job1588.sh ace15c74cf10, in/drive_flash.py 9e5befdb7b27 | #8710 |
 
 The earlier files are beside the new ones on each box as `bin/job<n>.sh.pre-t1649` and `in/drive_flash.py.pre-t1649`;
 `ttp lock <lane> -- bash tt-project/t1649/restage1649.sh <lane> undo` puts them back; `restage1649.sh <lane> check` reads only.
@@ -48,9 +48,12 @@ The lane's own pair: `tt-project/t1593/job1593.sh` + `tt-project/t1593/drive_fla
 `t1588/job1588.sh` + `t1588/drive_flash1588.py` (yyz2-d30u08), `t1594/job1594.sh` + `t1594/drive_flash1594.py`
 (yyz2-d26u08); t1593's pair is the template for a new lane. Check a changed body with `t1649/dry1649.sh`.
 
-## Next (only if yyz2-d30u08 is not restaged yet)
-1. `harness/bin/ttp detach --check state/runs/6277/restage-yyz2-d30u08.rc`; read
-   /home/smarton/fasth3/data/t1649/stage-1588/RESULT (`RESTAGED yyz2-d30u08 ... ledger ok`) and the job's log beside the rc.
-2. rc 75 (lock wait gave up three times): start it again with the line in chain1649.sh's header plus
-   `--retry 3 --retry-rc 75 --retry-delay 300`. `ledger failed`: add the entry by hand as for #8696.
-3. `bash t1649/restage1649.sh yyz2-d30u08 check` must print `(new)` twice; then result.json `done`.
+## Read back at 10:35 EST 12-09 (run 6311)
+- `restage1649.sh <lane> check` on all three lanes: both files `(new)`, job.lock free, 2 `.pre-t1649` copies each.
+- Ledger: #8710 (yyz2-d30u08), #8697 (yyz2-c21u08), #8696 (yyz2-d26u08); the last two show under `ttp machines change list <alias> --all`
+  (their end has passed). The hand-off text of run 6277's wake ("c21u08 ledger failed, d26u08 not restaged") was wrong: the box check
+  and the ledger disprove it.
+- Normal-path check still open on every lane: the jobs that ran after the restage (yyz2-c21u08: tasks 1634 and 1644 and `d66-*`;
+  yyz2-d30u08: `dev1-152911`, `p48-153040-1`) ran their tasks' own bodies; none of their flash.log has the `T1205 gate` line.
+- Bodies in task folders that still have `trap 'true' TERM HUP INT` (by grep): t1526/arm1526d.sh, t1591/job1591.sh, t1597/job1597.sh,
+  t1612/job1612.sh, t1637/job1637.sh. A task that copies one of them gets the old stop behaviour: copy the lane's own pair instead.
