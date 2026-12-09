@@ -90,6 +90,22 @@ struct Footprint {
     bool map_aliased = false;  // Plan::map_aliased: the group map takes no L1 of its own
 };
 
+// The L1 the program's static CBs take on one core. Invariant: Plan::footprint (this, plus the optional second writer
+// output chunk plan_interleaved adds when it fits) equals, byte for byte, the sum of the CBs the program factory
+// allocates for the plan (an alias group counts once; a shard-backed CB counts zero, its bytes are the tensor's). An
+// undercount is not refused here: it shows up as a CB clash with a live L1 buffer at run time.
+// Each term and the args header cb:: ids it pays for:
+//   in_tile * in_pages     INPUT_RM (interleaved RM, D_RM * T) + the input ring INPUT_TILES / INPUT_KEEP / INPUT_F32
+//                          (one allocation; zero on a TILE shard) + RM_STAGE_IN / RM_STAGE_OUT (stage_pages)
+//   bf16 1 + W             NEG_ONE + GROUP_MAP (W; zero when map_aliased puts the map in GAMMA_ROWS)
+//   pilot_bytes            PILOT_ROWS (W pages, Float32 under the SFPU shift)
+//   amap_tile * amap_pages GAMMA_ROWS (W pages per affine tensor)
+//   out_ring               interleaved only: OUTPUT_TILES + OUTPUT_B (D_OUT chunks, one each) + OUT_SEQ_A + OUT_SEQ_B
+//   fp32 2 * W             SUM_ACC / CHAN_SCALE (alias) + SUMSQ_ACC / CHAN_WORK (alias), W each
+//   fp32 2 * R * NU        GATHERED_PARTIALS
+//   fp32 2 * NSEG          LOCAL_PARTIALS
+//   fp32 4 * NU + 2        STATS_OUT (2 * NU) + GROUP_STATS (2 * NU + 1) + GROUP_SHIFT (1)
+//   staging                AFFINE_STAGING (staging_bytes)
 int64_t footprint_bytes(const Footprint& f, const Formats& fmt) {
     const int64_t hg = f.has_gamma ? 1 : 0;
     const int64_t hb = f.has_beta ? 1 : 0;
@@ -116,6 +132,24 @@ int64_t footprint_bytes(const Footprint& f, const Formats& fmt) {
 }
 
 [[noreturn]] void gn_not_implemented(const std::string& msg) { throw PlanNotImplemented(msg); }
+
+// Preconditions of every solve and of the sharded work list (C / G, the core coordinates, the chunk bytes). The
+// caller validates the tensors first, so a failure here is a caller bug, not a refusal.
+void check_inputs(const PlanInputs& in) {
+    TT_FATAL(
+        in.N > 0 && in.HW > 0 && in.C > 0 && in.G > 0 && in.C % in.G == 0,
+        "group_norm planner: needs N, HW, C, G > 0 and C % G == 0 (N={}, HW={}, C={}, G={})",
+        in.N,
+        in.HW,
+        in.C,
+        in.G);
+    TT_FATAL(
+        in.grid_x > 0 && in.grid_y > 0 && in.fmt.in_tile > 0,
+        "group_norm planner: needs a non-empty grid and an input tile size (grid {}x{}, in_tile {})",
+        in.grid_x,
+        in.grid_y,
+        in.fmt.in_tile);
+}
 
 // ---------------- Interleaved ----------------
 
@@ -420,6 +454,7 @@ struct ShardGeom {
 
 // stop_at_lanes: return as soon as lanes_max is known, before its refusal (sharded_lanes_exceed).
 ShardGeom shard_geom(const PlanInputs& in, bool stop_at_lanes = false) {
+    check_inputs(in);
     ShardGeom s{
         in.N,
         in.HW,
@@ -713,6 +748,7 @@ bool map_alias_eligible(const PlanInputs& in) {
 }
 
 Plan solve_uncached(const PlanInputs& in) {
+    check_inputs(in);
     // The hi / lo moment combine runs for every input dtype: var = Q2/n - mean'^2 cancels by (var + mean'^2) / var,
     // and the pilot k is one sample, which can sit tens of std from its group's mean (conv outputs: image row 0 is
     // the border), so a tf32 combine leaves a bf16 group's variance ~2^-10 * mean'^2 / var off, or negative. Its
@@ -768,7 +804,7 @@ Plan solve_uncached(const PlanInputs& in) {
 uint64_t l1_cb_budget(const tt::tt_metal::IDevice* device, const tt::tt_metal::Buffer* exclude) {
     const auto& allocator = device->allocator();
     // The memory view's lowest allocated L1 block, which the allocator keeps without building the block table
-    // (this runs in the entry, on every call): an absolute address, the view's offsets are from the base.
+    // (this runs on every op call): an absolute address, the view's offsets are from the base.
     const std::optional<tt::tt_metal::DeviceAddr> lowest = device->lowest_occupied_compute_l1_address();
     if (!lowest.has_value()) {
         return allocator->get_statistics(tt::tt_metal::BufferType::L1).total_allocatable_size_bytes;
