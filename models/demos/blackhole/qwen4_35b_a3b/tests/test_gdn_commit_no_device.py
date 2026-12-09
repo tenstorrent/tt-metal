@@ -373,10 +373,10 @@ def test_validation_audit_hardening(faked, monkeypatch):
     twins[1].state.addr = twins[0].state.addr
     with pytest.raises(ValueError, match="share an address"):  # allow-pytest.raises: run with --noconftest
         gc.GdnCommit(twins, Mesh())
-    # L1: an address that does not fit the int32 table words
+    # L1: an address that does not fit the uint32 table words (2 GiB itself is legal since the paged-pool window: see test_addresses_from_2gib_to_4gib_...)
     wide = Shard(4)
-    wide.ring[0].addr = 1 << 31
-    with pytest.raises(ValueError, match="int32"):  # allow-pytest.raises: run with --noconftest
+    wide.state.addr = 1 << 32
+    with pytest.raises(ValueError, match="uint32"):  # allow-pytest.raises: run with --noconftest
         gc.GdnCommit([wide], Mesh())
     # L2: a sharded state that is not exactly the head-major layout
     other = Shard(4)
@@ -390,6 +390,168 @@ def test_validation_audit_hardening(faked, monkeypatch):
     shards[1].snap.addr += 0x40
     with pytest.raises(RuntimeError, match="moved"):  # allow-pytest.raises: run with --noconftest
         c.set_accept(np.array([1, 0, 1, 0]))
+
+
+# ---- addresses of 2 GiB and more (W-A window 1209: QWEN4_PAGED_KV_PAGES=12512 puts the later DRAM buffers, snap / w2, above 2^31 per bank) ----------
+def _words(c):
+    return c._host.view(np.uint32)
+
+
+def _layer_row(words, layer):
+    lo = gc.LANE_WORDS + gc.LAYER_WORDS * layer
+    return [int(x) for x in words[lo : lo + 7]]
+
+
+def _addresses(s):
+    return [r.addr for r in s.ring] + [s.w2.addr, s.snap.addr, s.state.addr]
+
+
+def _high_shards():
+    a, b = Shard(4), Shard(4)
+    a.w2.addr, a.snap.addr, a.state.addr = 1 << 31, (1 << 31) + 0x20000, (3 << 30) + 0x1234 * 0x40
+    b.w2.addr, b.snap.addr, b.state.addr = (3 << 30) + 0x100000, (1 << 32) - 0x40000, (1 << 32) - 0x20000
+    return [a, b]
+
+
+@pytest.mark.filterwarnings(
+    "error:NumPy will stop allowing conversion of out-of-bound Python integers:DeprecationWarning"
+)
+def test_addresses_from_2gib_to_4gib_go_through_table_construction(faked):
+    shards = _high_shards()
+    c = gc.GdnCommit(
+        shards, Mesh()
+    )  # a bare int32 assignment of these wraps with a numpy DeprecationWarning (OverflowError on numpy 2): the view must not
+    host = faked["tables"][0].host.reshape(-1).numpy()  # what ttnn.from_torch got (int32 words, uploaded as UINT32)
+    assert host.dtype == np.int32
+    for layer, s in enumerate(shards):
+        assert _layer_row(host.view(np.uint32), layer) == _addresses(s), "the same 32 bits, read as uint32"
+        assert _layer_row(_words(c), layer) == _addresses(s)
+    lo = gc.LANE_WORDS
+    assert host[lo + 4] < 0 and host[lo + 5] < 0 and host[lo + 6] < 0, "2 GiB and more are negative int32 words"
+    assert host[lo + 0] > 0 and host[lo + 1] > 0, "the L1 ring words are small and untouched"
+    assert c.max_address == (1 << 32) - 0x20000 == c.max_dram_address
+    # the flags are the only words that move; the high address words survive every upload
+    c.set_accept(np.array([1, 0, 1, 1]))
+    up = faked["copies"][-1].reshape(-1).numpy()
+    assert list(up[:4]) == [1, 0, 1, 1]
+    for layer, s in enumerate(shards):
+        assert _layer_row(up.view(np.uint32), layer) == _addresses(s)
+
+
+def test_table_readback_of_high_addresses(faked, monkeypatch):
+    c = gc.GdnCommit(_high_shards(), Mesh())
+    monkeypatch.setattr(ttnn, "ConcatMeshToTensor", lambda mesh, dim: None)
+
+    def device(arr):
+        monkeypatch.setattr(ttnn, "to_torch", lambda t, mesh_composer=None: torch.from_numpy(arr))
+
+    u32 = _words(c).copy()
+    for dtype in (np.uint32, np.int32):  # the device tensor may come back as either; the compare is on the 32 bits
+        device(np.stack([u32, u32]).astype(np.uint32).view(dtype))
+        assert c.table_matches() == [True, True], dtype
+    bad = u32.copy()
+    bad[gc.LANE_WORDS + 4] ^= (
+        1 << 31
+    )  # only the sign bit of one address word differs: a 31-bit mask would call this equal
+    device(np.stack([u32, bad]))
+    assert c.table_matches() == [True, False]
+    bad = u32.copy()
+    bad[gc.LANE_WORDS + 5] ^= 1  # and a low bit
+    device(np.stack([bad, u32]))
+    assert c.table_matches() == [False, True]
+
+
+def test_the_table_refuses_addresses_outside_uint32(faked):
+    for bad in (1 << 32, (1 << 32) + 0x40, -1):
+        s = Shard(4)
+        s.snap.addr = bad
+        with pytest.raises(ValueError, match="uint32 table words"):  # allow-pytest.raises: run with --noconftest
+            gc.GdnCommit([s], Mesh())
+    s = Shard(4)
+    s.snap.addr = 1 << 32
+    with pytest.raises(ValueError, match=r"max 0x100000000"):  # allow-pytest.raises: run with --noconftest
+        gc.GdnCommit([s], Mesh())  # the message carries the offending address
+    edge = Shard(4)
+    edge.snap.addr = (1 << 32) - 1
+    assert gc.GdnCommit([edge], Mesh()).max_address == (1 << 32) - 1
+
+
+def test_uniqueness_is_still_checked_above_2gib(faked):
+    twins = _high_shards()
+    twins[1].state.addr = twins[0].state.addr
+    with pytest.raises(ValueError, match="share an address"):  # allow-pytest.raises: run with --noconftest
+        gc.GdnCommit(twins, Mesh())
+    alias = Shard(4)
+    alias.w2.addr = alias.snap.addr = (
+        3 << 30
+    ) + 0x40  # two DRAM buffers of one layer at one high address: _validate's own check
+    with pytest.raises(ValueError, match="same buffer"):  # allow-pytest.raises: run with --noconftest
+        gc.GdnCommit([alias], Mesh())
+
+
+def test_low_address_words_are_byte_identical_to_the_int32_builder(faked):
+    shards = [Shard(4) for _ in range(3)]
+    c = gc.GdnCommit(shards, Mesh())
+    old = np.zeros(gc.table_words(3), dtype=np.int32)  # the pre-fix construction: plain int32 assignment
+    for layer, s in enumerate(shards):
+        old[gc.LANE_WORDS + 8 * layer : gc.LANE_WORDS + 8 * layer + 7] = _addresses(s)
+    assert c._host.tobytes() == old.tobytes()
+    assert faked["tables"][0].host.reshape(-1).numpy().tobytes() == old.tobytes()
+    assert (old >= 0).all() and c.max_address < 1 << 31
+
+
+def test_address_report(faked, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    c = gc.GdnCommit(_high_shards(), Mesh())
+    rep = (
+        c.address_report()
+    )  # the fake mesh has no allocator view: the addresses are still reported, the view is marked unavailable
+    assert rep["max_addr"] == hex((1 << 32) - 0x20000) == rep["max_dram_addr"] and "unavailable" in rep["dram_view"]
+    mv = SimpleNamespace(
+        total_bytes_allocated_per_bank=3 << 30,
+        total_bytes_free_per_bank=1 << 30,
+        largest_contiguous_bytes_free_per_bank=1 << 29,
+    )
+    monkeypatch.setattr(ttnn, "get_memory_view", lambda mesh, bt: mv)
+    monkeypatch.setattr(ttnn, "get_allocator_base_address", lambda mesh, bt: 0x100000)
+    rep = c.address_report()
+    assert rep["dram_hw_est"] == 0x100000 + (3 << 30) and rep["dram_free_per_bank"] == 1 << 30
+    assert rep["dram_largest_free_per_bank"] == 1 << 29 and rep["dram_base"] == 0x100000
+    json.dumps(rep)  # the phase line is JSON
+    odd = Shard(4)  # max_dram_address is the DRAM buffers only (an L1 ring address, however high, is not DRAM headroom)
+    odd.ring[0].addr = 0x70000000
+    c = gc.GdnCommit([odd], Mesh())
+    assert c.max_address == 0x70000000 and c.max_dram_address == max(odd.w2.addr, odd.snap.addr, odd.state.addr)
+
+
+def test_boot_check_reads_the_table_back(faked, monkeypatch):
+    c = gc.GdnCommit(_high_shards(), Mesh())
+    monkeypatch.setattr(ttnn, "ConcatMeshToTensor", lambda mesh, dim: None)
+    good = np.stack([_words(c)] * 4)  # a 1x4 mesh: the table is replicated on every device
+    monkeypatch.setattr(ttnn, "to_torch", lambda t, mesh_composer=None: torch.from_numpy(good))
+    rep = c.boot_check()
+    assert rep["table_ok"] is True and rep["max_addr"] == hex((1 << 32) - 0x20000)
+    bad = good.copy()
+    bad[2, gc.LANE_WORDS + 4] ^= 1 << 31  # device 2 holds a table whose high address lost its top bit
+    monkeypatch.setattr(ttnn, "to_torch", lambda t, mesh_composer=None: torch.from_numpy(bad))
+    with pytest.raises(RuntimeError, match=r"shard\(s\) \[2\]"):  # allow-pytest.raises: run with --noconftest
+        c.boot_check()
+
+    def boom(t, mesh_composer=None):
+        raise TypeError("no device")
+
+    monkeypatch.setattr(ttnn, "to_torch", boom)
+    assert c.boot_check()["table_ok"].startswith("unreadable")  # a readback that does not answer is reported, not fatal
+
+
+def test_mtp_v2_boot_prints_the_address_report():
+    src = (Path(gc.__file__).parents[2] / "mtp_v2.py").read_text()
+    i = src.index("self.committer = gdn_commit.GdnCommit(")
+    block = src[i : i + 1400]
+    assert "self.committer.boot_check()" in block and 'print(f"INFO gdn_commit table' in block
+    assert 'phase("gdn_commit_constructed", layers=self.committer.layers, **rep)' in block
 
 
 def test_table_readback(faked, monkeypatch):
