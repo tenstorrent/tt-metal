@@ -18,12 +18,10 @@ What must hold, bit for bit, after every chunk (two chunks, the second partial):
   computation as computing that KV in place. The consumer's own (unused) KV branch weights differ from the source's,
   so a consumer that ran its own stem would fail the output comparison.
 
-Rows: Mistral Large 4's attention without its indexer (direct Q, NoPE layers 35 -> 39, the bfloat8 TILE cache, TP-deduped
-as ML4 binds it), and a sparse GLM-5.3 layer with a kv_source schedule laid on top, on the scaled-FP8 cache Mistral
-Large 4 serves from (the record is the packed 656-byte row).
+The layer is a sparse GLM-5.3 layer with a kv_source schedule laid on top, on the scaled-FP8 cache Mistral Large 4
+serves from (the record is the packed 656-byte row). Mistral Large 4's own consumers (direct Q, NoPE, layers 39..71
+from layer 35's KV) are test_mistral_large_4_trace.py's, against the golden trace on the real weights.
 """
-
-import copy
 
 import pytest
 import torch
@@ -35,7 +33,7 @@ from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import random_mla_w
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
-from models.demos.deepseek_v3_d_p.tests.test_mla import _ML4_FABRIC_PAYLOAD, direct_q_config_weights
+from models.demos.deepseek_v3_d_p.tests.test_mla import _ML4_FABRIC_PAYLOAD
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
@@ -60,29 +58,6 @@ DEVICE_PARAMS = torus_x_device_params(
 )
 
 
-def _ml4_dense_case():
-    """ML4 layers 35 (source) and 39 (consumer), NoPE, direct Q, dense; the twin is layer 39 owning its KV."""
-    config, consumer = direct_q_config_weights("reduced", 39)
-    _, source = direct_q_config_weights("reduced", 35)
-    # direct_q_config_weights seeds every layer alike; give the source other values, so the consumer's own (unused)
-    # KV branch weights differ from the record's.
-    source = {name: (w.float() * 1.5 + 0.001).to(w.dtype) for name, w in source.items()}
-    assert config.kv_source_layers[39] == 35 and not config.no_rope_layers[39] and not config.no_rope_layers[35]
-    twin_config = copy.copy(config)
-    twin_config.kv_source_layers = [i for i in range(config.num_hidden_layers)]
-    twin = dict(consumer)
-    twin["kv_a_proj_with_mqa.weight"] = source["kv_a_proj_with_mqa.weight"]
-    twin["kv_a_layernorm.weight"] = source["kv_a_layernorm.weight"]
-    return dict(
-        config=config,
-        twin_config=twin_config,
-        layers=(35, 39, 39),
-        weights=(source, consumer, twin),
-        has_indexer=False,
-        cache_format=MlaKvCacheFormat.BFP8_TILE,
-    )
-
-
 def _glm_sparse_case():
     """GLM-5.3's sparse layer on the scaled-FP8 cache with a schedule laid on top: layer 1 attends to layer 0's KV;
     layer 2 is the twin (layer 1's weights, layer 0's KV branch). indexer_types is dropped so each layer runs its own
@@ -104,7 +79,7 @@ def _glm_sparse_case():
     )
 
 
-CASES = {"ml4-dense": _ml4_dense_case, "glm-sparse-scaled-fp8": _glm_sparse_case}
+CASES = {"glm-sparse-scaled-fp8": _glm_sparse_case}
 
 
 def _cache_rows(cache, mesh_device) -> torch.Tensor:
