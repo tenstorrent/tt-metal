@@ -233,3 +233,39 @@ for 768x1344), land 29a433ebbce3 with `ttp push --detach` if it passes; then the
   the full sha, reply to sulphur's note 656c1f82d69b4c04, serve file line 1 (backup `.bak-1209l`) + fasth3-serve-stale;
   (3) pins by the two rule files: picture rows off blx04, VBench through fasth3-score, pair videos table left /
   balanced right; a canvas lands only if every line holds on each seed, else rows and pairs go to the coordinator.
+
+## State at 14:06 EST 12-09 (run 6346, hand-off)
+
+Landed: 29a433ebbce3405096053c245a1bf10792c8193a on ltx-rt (warm-up compiles the balanced pins rung at 1536x672 too),
+pushed 14:03 EST. Landed note sent, sulphur told (reply 5c280fb82208f7cf to 656c1f82d69b4c04), serve file line 1 moved
+(backup .bak-1209l), fasth3-serve-stale run, o569 progress sent.
+
+Proof job c6-warm-1-s0 (yyz2-d30u08, tree 29a433ebbce3, label fl1661w5, load1 4.8-5.6): passes.
+- 1536x672 first request after warm-up: 342f5af56f2cd30f equal; call 29.27 s (audio 13.00 s: first clip of the process,
+  not canvas-specific), set-up 0.26, denoise 13.51, vae 1.49 (1633's once-slow clip: vae 6.67).
+- 1344x768: 1130b80fcce284ad equal, 15.38 s. 1536x672 again: equal, 16.06 s. text: c126f1c4565da800 equal, 14.96 s.
+- 768x1344 first 18.55 s, again 17.97 s (same hash b0ddc581d48fd283): no once-slow first request.
+
+Pins job c6-pins-1-s0 (yyz2-d30u08, one process, 303 s, rc 0, label fl1661a5), seeds 44/42/43, B = as served, BAL = balanced:
+- 768x1344: B call 18.22/17.74/17.51, denoise 14.79/14.86/14.87, load1 100/111/101; BAL call 17.14/16.98/16.96,
+  denoise 14.63/14.49/14.48, load1 78/63/47. Forward 2.44-2.457 against 2.397-2.399.
+- 1536x672: B call 15.71/15.40/15.30, denoise 13.54/13.59/13.54, load1 35/34/29; BAL call 14.90/14.90/14.89,
+  denoise 13.10/13.10/13.09, load1 23/18/16. Forward 2.234-2.237 against 2.159-2.163.
+- Host load fell during the job (B blocks under more load): trust the denoise and forward rows, not the call gain.
+- The two untimed -b clips left no record: BAL's seed 44 was that arm's first clip on each canvas (rule's untimed
+  clip per arm not met for BAL; a bias against BAL).
+- judge1661.py's "B RAN CLASS PINS" note is a false alarm: class_pin is true in both arms; the arms differ by entry
+  kind (BAL carries matmul_config). B twin ok on seed 44 on both canvases.
+
+Rule amendment 13:20 EST; first clip of either pins cell rendered after 13:36 EST: the amended rules stand.
+
+Running: detached chain t1661-qchain (run 6346; log and rc in that run folder): port/qchain1661.sh =
+fetch1661.sh push, then per canvas check, run (again on 7 or 75), get. Scripts are untested; the stop verb's pattern
+kill was removed. Results: /home/smarton/fasth3/data/t1661/post/fl1661a5/QUAL-bal-vs-tab-<canvas>.txt, look/*-pair.mp4.
+
+Next wake: read the chain's rc and log (fix and rerun the failing step if it broke); read both QUAL files per seed
+against RULE-1661-<canvas>.txt; VBench through fasth3-score on the raw exports (get <canvas> all); look at the pairs.
+A canvas with every line held on each seed: gate + test row (768x1344: add 82688 with its own canvas), device run on
+the landing head, ttp checks --target origin/ltx-rt, review lane, ttp push --detach, landed note, fasth3-gap-row,
+sulphur reply. A canvas that misses: rows and pairs to the coordinator as a proposal. Also fix the stale comment at
+pipeline_minimax_h3_flash.py:50-51.
