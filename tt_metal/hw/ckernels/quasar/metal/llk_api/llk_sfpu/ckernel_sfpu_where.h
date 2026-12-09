@@ -34,10 +34,10 @@ constexpr std::uint32_t WHERE_REPLAY_LEN   = 6;
  *
  * @tparam APPROXIMATION_MODE Unused for @c where; kept for API parity with
  *         other SFPU kernels.
- * @tparam ITERATIONS         SFPU row-pair count per face. Defaults to 8 for
- *         the standard 16-row face. Section base setup is owned by
- *         @c _llk_math_eltwise_ternary_sfpu_params_; the faces are walked here,
- *         so the body is recorded once per call.
+ * @tparam ITERATIONS         SFPU row-pair count per face; must be 8 (the
+ *         16-row face, static-asserted by the replay helper). Section base
+ *         setup is owned by @c _llk_math_eltwise_ternary_sfpu_params_; the
+ *         faces are walked here, so the body is recorded once per call.
  * @tparam TILE_SHAPE         Destination tile shape used to calculate operand
  *         offsets.
  *

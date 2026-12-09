@@ -127,9 +127,9 @@ inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_apply_vector_m
  * @brief Replays a recorded SFPU row body over the faces selected by @p vector_mode, for a kernel that records its
  *        body once per call and advances Dest with an ADDR_MOD auto-increment of 2 rows per replay.
  *
- * With ITERATIONS == 8 a face is exactly 8 replays, so RC and R are one run of replays with no face advance. C and
- * ITERATIONS < 8 advance per face with the carriage-return SETRWC used by
- * @ref _llk_math_eltwise_sfpu_apply_vector_mode_. Any other mode replays one face.
+ * ITERATIONS must be 8, so a face is exactly 8 replays and RC and R are one run of replays with no face advance. C
+ * advances per face with the carriage-return SETRWC used by @ref _llk_math_eltwise_sfpu_apply_vector_mode_. Any other
+ * mode replays one face.
  *
  * @note The caller's init must program the ADDR_MOD used by the recorded SFPSTORE with dest.incr == SFP_ROWS; this
  *       helper cannot check it.
@@ -142,10 +142,8 @@ inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_apply_vector_m
 template <int ITERATIONS, std::uint32_t REPLAY_START, std::uint32_t REPLAY_LEN>
 inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_replay_faces_(const VectorMode vector_mode)
 {
-    static_assert(ITERATIONS > 0, "at least one replay per face");
-    static_assert(ITERATIONS * SFP_ROWS <= FACE_R_DIM, "a replay group must stay inside one face");
-    constexpr bool faces_contiguous = (ITERATIONS * SFP_ROWS == FACE_R_DIM);
-    const auto replay_face          = [](const int replays)
+    static_assert(ITERATIONS * SFP_ROWS == FACE_R_DIM, "a face must be exactly ITERATIONS replays");
+    const auto replay_face = [](const int replays)
     {
 #pragma GCC unroll 8
         for (int d = 0; d < replays; d++)
@@ -156,19 +154,7 @@ inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_replay_faces_(
     if (vector_mode == VectorMode::RC || vector_mode == VectorMode::R)
     {
         const int faces = (vector_mode == VectorMode::RC) ? 4 : 2;
-        if constexpr (faces_contiguous)
-        {
-            replay_face(faces * ITERATIONS);
-        }
-        else
-        {
-#pragma GCC unroll 0
-            for (int face = 0; face < faces; face++)
-            {
-                replay_face(ITERATIONS);
-                _llk_math_eltwise_sfpu_inc_dst_face_addr_();
-            }
-        }
+        replay_face(faces * ITERATIONS);
     }
     else if (vector_mode == VectorMode::C)
     {
