@@ -763,6 +763,7 @@ def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_swit
     monkeypatch.delenv(policy.VAE_TILE_OVERLAP_ENV, raising=False)
     vae = MiniMaxH3Vae.__new__(MiniMaxH3Vae)
     vae.config, vae.tile_size, vae.tile_overlap = MiniMaxH3VaeConfig(), DEFAULT_TILE_SIZE, DEFAULT_TILE_OVERLAP
+    vae.decoder = SimpleNamespace(set_matmul_fidelity=lambda fidelity: None)
 
     def tiling():
         """The tile columns of a 1344x768 decode, and whether its stitch packs the spare mesh columns."""
@@ -849,6 +850,32 @@ def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_swit
     monkeypatch.setenv(policy.VAE_TILE_OVERLAP_ENV, "32")
     assert decode(anchors=()) == (6, True)
     assert released == []  # nor a first decode to release for: the load's warm-up ran at the switch's overlap
+
+
+def test_the_video_decoder_runs_at_hifi4_except_on_first_last_jobs_unless_the_switch_says(monkeypatch):
+    """Unset, a first+last-frame job keeps each decoder op's own math fidelity and every other job decodes at HiFi4;
+    `off` gives every job each op's own, and the VAE warm-up decodes once at each fidelity a job can ask for."""
+    key, hifi4 = policy.VAE_DECODER_FIDELITY_ENV, ttnn.MathFidelity.HiFi4
+    for anchors in (("first", "last"), ("first", "first_hold", "last")):
+        assert policy.vae_decoder_own_fidelity({}, anchors)
+        assert not policy.vae_decoder_own_fidelity({key: "hifi4"}, anchors)
+    for anchors in ((), ("first",), ("last",)):
+        assert not policy.vae_decoder_own_fidelity({}, anchors)
+        assert policy.vae_decoder_own_fidelity({key: "off"}, anchors)
+
+    calls = []
+    vae = SimpleNamespace(set_decoder_matmul_fidelity=calls.append, decode=lambda latents, output_type: calls.append(1))
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline._vae = vae
+    monkeypatch.delenv(key, raising=False)
+    assert (pipeline._decoder_fidelity(()), pipeline._decoder_fidelity(("first", "last"))) == (hifi4, None)
+    pipeline._warm_decode(None)
+    assert calls == [None, 1, hifi4, 1]
+    monkeypatch.setenv(key, "off")
+    assert pipeline._decoder_fidelity(()) is None
+    del calls[:]
+    pipeline._warm_decode(None)
+    assert calls == [None, 1]
 
 
 def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():

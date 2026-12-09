@@ -110,12 +110,9 @@ class MiniMaxH3ViTAttention(Module):
         self.mesh_device = mesh_device
 
         inner = num_heads * head_dim
-        # `matmul_fidelity` sets the math fidelity of both projections and of the SDPA.
-        matmul = _matmul_compute_config(mesh_device, matmul_fidelity)
-        self.to_qkv = Linear(
-            dim, 3 * inner, bias=True, mesh_device=mesh_device, dtype=dtype, compute_kernel_config=matmul
-        )
-        self.to_out = Linear(inner, dim, bias=True, mesh_device=mesh_device, dtype=dtype, compute_kernel_config=matmul)
+        self.to_qkv = Linear(dim, 3 * inner, bias=True, mesh_device=mesh_device, dtype=dtype)
+        self.to_out = Linear(inner, dim, bias=True, mesh_device=mesh_device, dtype=dtype)
+        self._own_matmul = self.to_qkv.compute_config
 
         # Both `attention_wan.py:120` and `attention_ltx.py:158` configure their SDPA; this
         # follows them -- HiFi2 with fp32 accumulation off is the standard SDPA setting
@@ -131,12 +128,7 @@ class MiniMaxH3ViTAttention(Module):
             exp_approx_mode=False,  # False is more correct, matching wan/ltx
             min_blocked_pack_tiles=2,
         )
-        self.sdpa_compute_kernel_config = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi2 if matmul_fidelity is None else matmul_fidelity,
-            math_approx_mode=False,
-            fp32_dest_acc_en=False,
-        )
+        self.set_matmul_fidelity(matmul_fidelity)
 
         self._ones_gate = bf16_tensor(torch.ones(1, 1, dim), device=mesh_device)
 
@@ -199,6 +191,18 @@ class MiniMaxH3ViTAttention(Module):
             compute_kernel_config=self.rope_compute_kernel_config,
         )
         return ttnn.reshape(out, (batch, heads, seq_len, head_dim)) if batch != 1 else out
+
+    def set_matmul_fidelity(self, fidelity: ttnn.MathFidelity | None) -> None:
+        """Math fidelity of both projections and of the SDPA from the next forward on; None gives each its own
+        (Linear's config, and the SDPA's HiFi2)."""
+        matmul = _matmul_compute_config(self.mesh_device, fidelity) or self._own_matmul
+        self.to_qkv.compute_config = self.to_out.compute_config = matmul
+        self.sdpa_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            self.mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2 if fidelity is None else fidelity,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+        )
 
     def forward(
         self,
@@ -289,7 +293,6 @@ class MiniMaxH3TransformerBlock(Module):
         # silently corrupt every FFN. Verified against ``diffusers.FeedForward``: the
         # first half is the value (out = W2(first * silu(second))), and the swapped
         # order does not reproduce the reference, so exactly one order is right.
-        matmul = _matmul_compute_config(mesh_device, matmul_fidelity)
         self.ff1 = Linear(
             dim,
             inner,
@@ -297,14 +300,21 @@ class MiniMaxH3TransformerBlock(Module):
             activation_fn="swiglu",
             mesh_device=mesh_device,
             dtype=dtype,
-            compute_kernel_config=matmul,
         )
-        self.ff2 = Linear(inner, dim, bias=True, mesh_device=mesh_device, dtype=dtype, compute_kernel_config=matmul)
+        self.ff2 = Linear(inner, dim, bias=True, mesh_device=mesh_device, dtype=dtype)
         self.mesh_device = mesh_device
+        self._own_matmul = self.ff1.compute_config
+        self.set_matmul_fidelity(matmul_fidelity)
         self._ones_gate = bf16_tensor(torch.ones(1, 1, dim), device=mesh_device)
         # LayerScale, initialised to zeros in the reference and trained.
         # No scale1/scale2 Parameters: LayerScale is folded into to_out / ff2 at load time
         # (see _prepare_torch_state), which is exact and saves two multiplies per layer.
+
+    def set_matmul_fidelity(self, fidelity: ttnn.MathFidelity | None) -> None:
+        """Math fidelity of the block's four projections and its SDPA from the next forward on (None: their own)."""
+        self.attn.set_matmul_fidelity(fidelity)
+        matmul = _matmul_compute_config(self.mesh_device, fidelity) or self._own_matmul
+        self.ff1.compute_config = self.ff2.compute_config = matmul
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         for index, name in ((0, "ff1"), (2, "ff2")):
@@ -443,6 +453,11 @@ class MiniMaxH3ViTDecoder3d(Module):
         cos, sin = self._rope_host
         state["rope_cos"] = cos
         state["rope_sin"] = sin
+
+    def set_matmul_fidelity(self, fidelity: ttnn.MathFidelity | None) -> None:
+        """Math fidelity of every block's matmuls and attention from the next forward on (None: each op's own)."""
+        for block in self.transformer_blocks:
+            block.set_matmul_fidelity(fidelity)
 
     def forward(self, tokens: ttnn.Tensor) -> ttnn.Tensor:
         """``(B, num_patches, in_channels)`` latent tokens to ``(B, seq_len, C*pt*p*p)``.

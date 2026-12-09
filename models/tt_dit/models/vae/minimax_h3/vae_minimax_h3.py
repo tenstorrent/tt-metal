@@ -382,6 +382,11 @@ class MiniMaxH3Vae:
         )
         self.modules = tuple(m for m in (self.decoder, self.image_encoder, self.video_encoder) if m is not None)
 
+    def set_decoder_matmul_fidelity(self, fidelity: ttnn.MathFidelity | None) -> None:
+        """Math fidelity of the decoder blocks' matmuls and attention from the next decode on (None: each op's own)."""
+        self.decoder_matmul_fidelity = fidelity
+        self.decoder.set_matmul_fidelity(fidelity)
+
     def set_decode_tile_overlap(self, overlap: int | None) -> None:
         """The decode's own tile overlap from the next decode on (the encoders keep `tile_overlap`; None: theirs).
         Set, the strip stitch also packs every spare mesh column: 1344 px wide at 32 px is 6 tile columns on 8
