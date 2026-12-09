@@ -46,15 +46,18 @@ exactly the frames that are not current and copies out after every pass, so noth
 Rows. The class is front-packed and holds no per-request state: a decode row is the batch row, its conversation is
 its page-table row; ``slot_remap`` / ``empty_slots`` / ``release_request`` have nothing to move or free.
 
-Sampling. The model's own choice is argmax (ids). With ``keep_logits`` in the model's arguments the pass's logits can
-be read ([8, vocab] from DRAM, about 9 ms more a pass) and vLLM's host sampler serves temperature, top_p, penalties,
-logprobs. Without it (the default) the model has no logits, and two things follow:
+Sampling. The model's own choice is argmax (ids). By default ``initialize_vllm_model`` builds with ``keep_logits=True``
+so the pass's logits can be read ([8, vocab] from DRAM) on host-sampled steps and vLLM's host sampler serves
+temperature, top_p, penalties, and logprobs from real logits. When explicitly built with ``keep_logits=False``
+(requiring the ``vllm-tt-plugin-hy4`` fork for ``greedy_tokens_only`` admission, or explicit ``HY4_VLLM_ONE_HOT=1``),
+the model has no logits, and two things follow:
   the class DECLARES it (``model_capabilities["greedy_tokens_only"]``, from HY4_VLLM_MODEL_ARGS: the plugin reads the
-      class before the model exists), and the plugin refuses at admission, with a 400 for that request alone, what
-      needs the model's logits on the host: logprobs / top_logprobs, logprob_token_ids, structured output, logit_bias,
-      bad_words, allowed_token_ids, min_tokens, the penalties, n > 1 (the plugin's docs/MODEL_CAPABILITIES.md).
-      A request with a temperature, top_p, top_k, min_p or a seed is NOT refused: it is answered with the model's
-      greedy tokens, as the serving class (generator_vllm_board.py with the plugin's loop) answers it;
+      class before the model exists), and the fork's plugin refuses at admission, with a 400 for that request alone,
+      what needs the model's logits on the host: logprobs / top_logprobs, logprob_token_ids, structured output,
+      logit_bias, bad_words, allowed_token_ids, min_tokens, the penalties, n > 1 (the plugin's
+      docs/MODEL_CAPABILITIES.md). A request with a temperature, top_p, top_k, min_p or a seed is NOT refused: it is
+      answered with the model's greedy tokens, as the serving class (generator_vllm_board.py with the plugin's loop)
+      answers it;
   a step the plugin still samples on the host gets ONE-HOT logits of the model's argmax (1e4 on the token, -1e4 on
       the others): a PREFILL step with an intermediate chunk in it (the plugin samples it on the host for greedy
       requests too), and a prefill or DECODE step with a request of the kind above in it (a temperature with top-k
@@ -152,29 +155,51 @@ def keeps_logits() -> bool:
 
 
 def _configured_prefill_grid() -> int:
-    """The configured prefill continuation grid from HY4_VLLM_MODEL_ARGS (default 4,096)."""
+    """The configured prefill continuation grid from HY4_VLLM_MODEL_ARGS / HY4_PREFILL_* (default 4,096)."""
     args = json.loads(os.environ.get(MODEL_ARGS_ENV, "{}"))
     if args.get("prefill_grid") is not None:
         return int(args["prefill_grid"])
-    if args.get("prefill_long") is False and args.get("prefill_short"):
-        short = args["prefill_short"]
-        if isinstance(short, str):
-            short = [int(v) for v in short.split(",") if v]
-        elif isinstance(short, (list, tuple)):
-            short = [int(v) for v in short]
+    short_raw = args.get("prefill_short")
+    prefill_long = args.get("prefill_long", True)
+    if short_raw is None:
+        env_short = os.environ.get("HY4_PREFILL_SHORT", "")
+        if env_short:
+            short_raw = env_short
+            prefill_long = os.environ.get("HY4_PREFILL_LONG", "1") != "0"
+    if not bool(prefill_long) and short_raw:
+        if isinstance(short_raw, str):
+            short = [int(v) for v in short_raw.split(",") if v and int(v)]
+        elif isinstance(short_raw, (list, tuple)):
+            short = [int(v) for v in short_raw if int(v)]
         else:
-            short = [int(short)]
-        return max(short)
+            short = [int(short_raw)]
+        if short:
+            return max(short)
     return 4096
 
 
-def _draft_loop_import_error() -> str | None:
-    """Return None if ``vllm_tt_plugin.hy4`` (required by ``_block_pass`` / ``_deal``) is importable, else reason."""
-    try:
-        importlib.import_module("models.experimental.hy4_preview.fused.serve.engine")
-    except ImportError as exc:
-        return str(exc)
-    return None
+def _hy4_fork_import_error() -> str | None:
+    """Return None if ``vllm_tt_plugin.hy4`` is available (without mutating ``sys.path``), else a reason string."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.find_spec("vllm_tt_plugin")
+    here = [Path(p).parent for p in (spec.submodule_search_locations or [])] if spec is not None else []
+    for src in here:
+        if (src / "vllm_tt_plugin" / "hy4" / "scheduler.py").is_file():
+            return None
+    tree = Path(__file__).resolve().parents[5]
+    env = os.environ.get("HY4_PLUGIN")
+    candidates = ([Path(env) / "src"] if env else []) + [
+        tree.parent / "vllm-tt-plugin-hy4" / "src",
+        tree.parent.parent / "vllm-tt-plugin-hy4" / "src",
+    ]
+    for src in candidates:
+        if (src / "vllm_tt_plugin" / "hy4" / "scheduler.py").is_file():
+            if "vllm_tt_plugin" in __import__("sys").modules:
+                return f"vllm_tt_plugin is already imported from {here} without vllm_tt_plugin.hy4"
+            return None
+    return "package vllm_tt_plugin.hy4 (from tenstorrent/vllm-tt-plugin-hy4) was not found"
 
 
 class HostSamplingRefused(RuntimeError):
@@ -193,10 +218,9 @@ class HYV4EngineForCausalLM:
         "supports_device_penalties": False,
         "supports_device_logprobs": False,
         "supports_device_grammar": False,
-        # a model built without keep_logits has its argmax and no logits: the plugin refuses at admission what needs
-        # them on the host (logprobs, penalties, token filters, structured output, n > 1) and a temperature is
-        # answered greedily (the module docstring: Sampling). Read from the launch's model arguments when this
-        # module is imported; the built model is held against it (__init__)
+        # default keep_logits=True sets greedy_tokens_only=False so standard vllm-tt-plugin serves real logits; an
+        # explicit keep_logits=False in HY4_VLLM_MODEL_ARGS sets greedy_tokens_only=True for vllm-tt-plugin-hy4
+        # admission (verified against the built model in __init__)
         "greedy_tokens_only": not keeps_logits(),
         "supports_async_decode": False,  # every decode carries the host's tokens, positions and page table
         "output_tokens_per_step": 1,
@@ -226,6 +250,12 @@ class HYV4EngineForCausalLM:
             max_seq_len <= self.max_positions
         ), f"--max-model-len {max_seq_len}: a conversation holds {self.max_positions}"
         assert FRAME % self.grid == 0 and self.chunk <= FRAME
+        declared_grid = _configured_prefill_grid()
+        if declared_grid % self.grid != 0:
+            raise ValueError(
+                f"HY4_VLLM engine class: get_prefill_chunk_alignment() declared {declared_grid}, which is not a "
+                f"multiple of the built model's prefill_grid {self.grid}."
+            )
         self.max_batch_size, self.max_seq_len = int(max_batch_size), int(max_seq_len)
         self.supports_logits = bool(getattr(getattr(model, "dm", None), "supports_logits", False))
         self.model_capabilities = dict(type(self).model_capabilities)
@@ -251,11 +281,11 @@ class HYV4EngineForCausalLM:
         # verify blocks: rows of the widest block (1: the model has no drafts)
         self.max_block = int(getattr(model, "max_block", 1))
         if self.max_block > 1:
-            draft_err = _draft_loop_import_error()
-            if draft_err is not None:
+            fork_err = _hy4_fork_import_error()
+            if fork_err is not None:
                 raise RuntimeError(
                     f"HYV4EngineForCausalLM with draft_steps (max_block={self.max_block}) requires "
-                    f"vllm_tt_plugin.hy4 (absent in this plugin installation): {draft_err}"
+                    f"vllm_tt_plugin.hy4 (absent in this plugin installation): {fork_err}"
                 )
         self._cap = (
             self.max_block - 1
@@ -304,9 +334,8 @@ class HYV4EngineForCausalLM:
         args.setdefault("max_positions", -(-int(max_seq_len) // FRAME) * FRAME)
         args.setdefault("pool_frames", frames)
         args.setdefault("keep_logits", True)
-        if not os.environ.get("HY4_KEY_SLOTS"):
-            args.setdefault("key_slots", "frame")
-        if not args["keep_logits"] and os.environ.get(ONE_HOT_ENV) != "1" and _draft_loop_import_error() is not None:
+        # Absence of vllm_tt_plugin.hy4 stands in for absence of the fork's greedy_tokens_only admission gate.
+        if not args["keep_logits"] and os.environ.get(ONE_HOT_ENV) != "1" and _hy4_fork_import_error() is not None:
             raise ValueError(
                 f"HY4_VLLM engine class: keep_logits=False requires a plugin with greedy_tokens_only admission "
                 f"(vllm-tt-plugin-hy4) or explicit {ONE_HOT_ENV}=1; leave keep_logits=True on standard vllm-tt-plugin "
@@ -345,10 +374,10 @@ class HYV4EngineForCausalLM:
             return SpecReject(
                 reason=f"the model is built without drafts ({MODEL_ARGS_ENV} has no draft_steps)", supported_k=()
             )
-        draft_err = _draft_loop_import_error()
-        if draft_err is not None:
+        fork_err = _hy4_fork_import_error()
+        if fork_err is not None:
             return SpecReject(
-                reason=f"draft_steps requires vllm_tt_plugin.hy4 (absent in this plugin installation): {draft_err}",
+                reason=f"draft_steps requires vllm_tt_plugin.hy4 (absent in this plugin installation): {fork_err}",
                 supported_k=(),
             )
         k = min(int(requested_k), 1 + int(steps))
@@ -419,7 +448,8 @@ class HYV4EngineForCausalLM:
                 raise ValueError(
                     f"HYV4EngineForCausalLM.get_kv_transfer_layout requires a frame-major {label} pool "
                     f"(slot_stride == 1), got slot_stride={store.geometry.slot_stride} "
-                    f"(slots={store.slots}, cap={store.cap})."
+                    f"(slots={store.slots}, cap={store.cap}). Pass key_slots='frame' in {MODEL_ARGS_ENV} "
+                    "or set HY4_KEY_SLOTS=frame for direct-DRAM KV transfer."
                 )
         layer_names = [name for g in kv_cache_config.kv_cache_groups for name in g.layer_names]
         if len(layer_names) != 1:

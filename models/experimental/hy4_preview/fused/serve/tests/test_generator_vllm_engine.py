@@ -688,8 +688,8 @@ def test_get_kv_cache_spec_declares_single_mla_logical_layer():
         HYV4EngineForCausalLM.get_kv_cache_spec(bad_config)
 
 
-def test_default_initialize_enables_real_logits_and_frame_major_keys(monkeypatch):
-    """initialize_vllm_model defaults keep_logits=True (real logprobs/sampling) and key_slots='frame'."""
+def test_default_initialize_enables_real_logits_and_keeps_auto_key_slots(monkeypatch):
+    """initialize_vllm_model defaults keep_logits=True and leaves key_slots unset (PrefillDecodeModel 'auto')."""
     from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import MODEL_ENV, POOL_ENV
 
     monkeypatch.delenv(MODEL_ARGS_ENV, raising=False)
@@ -707,7 +707,7 @@ def test_default_initialize_enables_real_logits_and_frame_major_keys(monkeypatch
         hf_config=None, mesh_device=None, max_batch_size=8, max_seq_len=WIDTH * FRAME
     )
     assert eng.supports_logits is True
-    assert eng.model.ignored.get("key_slots") == "frame"
+    assert "key_slots" not in eng.model.ignored
     # Host-sampled prefill returns real logits (10.0 vs 9.0 in ScriptedPoolModel), not synthetic +1e4/-1e4.
     prompt = rand(random.Random(303), 100)
     frames = [1]
@@ -726,7 +726,7 @@ def test_default_initialize_enables_real_logits_and_frame_major_keys(monkeypatch
     # Explicit keep_logits=False without vllm_tt_plugin.hy4 and without HY4_VLLM_ONE_HOT=1 is refused.
     monkeypatch.setenv(MODEL_ARGS_ENV, '{"keep_logits": false}')
     monkeypatch.setattr(
-        "models.experimental.hy4_preview.fused.serve.generator_vllm_engine._draft_loop_import_error",
+        "models.experimental.hy4_preview.fused.serve.generator_vllm_engine._hy4_fork_import_error",
         lambda: "missing vllm_tt_plugin.hy4",
     )
     with pytest.raises(ValueError, match="keep_logits=False"):
@@ -737,15 +737,29 @@ def test_default_initialize_enables_real_logits_and_frame_major_keys(monkeypatch
 
 def test_get_prefill_chunk_alignment_tracks_configured_grid(monkeypatch):
     monkeypatch.delenv(MODEL_ARGS_ENV, raising=False)
+    monkeypatch.delenv("HY4_PREFILL_SHORT", raising=False)
+    monkeypatch.delenv("HY4_PREFILL_LONG", raising=False)
     assert HYV4EngineForCausalLM.get_prefill_chunk_alignment(None) == 4096
     monkeypatch.setenv(MODEL_ARGS_ENV, '{"prefill_grid": 512}')
     assert HYV4EngineForCausalLM.get_prefill_chunk_alignment(None) == 512
+    # prefill_short with prefill_long=False or 0 (and via env vars).
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"prefill_long": false, "prefill_short": 1024}')
+    assert HYV4EngineForCausalLM.get_prefill_chunk_alignment(None) == 1024
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"prefill_long": 0, "prefill_short": "1024,2048"}')
+    assert HYV4EngineForCausalLM.get_prefill_chunk_alignment(None) == 2048
+    # A model whose real prefill_grid does not divide the declared alignment fails at __init__.
+    with pytest.raises(ValueError, match="2048.*4096"):
+        make()
+    monkeypatch.delenv(MODEL_ARGS_ENV, raising=False)
+    monkeypatch.setenv("HY4_PREFILL_SHORT", "1024")
+    monkeypatch.setenv("HY4_PREFILL_LONG", "0")
+    assert HYV4EngineForCausalLM.get_prefill_chunk_alignment(None) == 1024
 
 
 def test_draft_steps_rejected_without_hy4_fork(monkeypatch):
     """Draft builds fail loudly at spec_plan / __init__ when vllm_tt_plugin.hy4 is absent."""
     monkeypatch.setattr(
-        "models.experimental.hy4_preview.fused.serve.generator_vllm_engine._draft_loop_import_error",
+        "models.experimental.hy4_preview.fused.serve.generator_vllm_engine._hy4_fork_import_error",
         lambda: "missing vllm_tt_plugin.hy4",
     )
     monkeypatch.setenv(MODEL_ARGS_ENV, '{"draft_steps": 0}')
@@ -776,3 +790,38 @@ def test_note_kv_blocks_loaded_none_invalidates_workbench_conservatively():
     first_b = prefill(m, prompt_b, frames, slot=1, start=FRAME)
     assert m.count["copy_in"] == copy_in_before + 1
     assert generate(m, {1: (frames, prompt_b, first_b)}, 6)[1] == expected(prompt_b, 6)
+
+
+def test_topup_note_kv_blocks_loaded_invalidates_recorded_halves():
+    """HYV4EngineTopUp must not copy a lower half that an external KV connector overwrote."""
+    from models.experimental.hy4_preview.fused.serve.generator_vllm_topup import HYV4EngineTopUp
+
+    model = ScriptedPoolModel(max_positions=WIDTH * FRAME, pool_frames=40)
+    m = HYV4EngineTopUp(model, 8, WIDTH * FRAME, 40)
+    blocks = Blocks(40)
+    rng = random.Random(505)
+    prompt_a = rand(rng, 5000)
+    prompt_b = rand(rng, 5000)
+    frames = frames_for(blocks, len(prompt_a))
+
+    # 1. Local prefill of prompt A records lower half of frames[0].
+    prefill(m, prompt_a, frames, slot=0)
+    assert m.count["halves_recorded"] == 1 and m.count["topups"] == 0
+
+    # 2. External KV connector overwrites frames[0] with prompt B's tokens.
+    for pos in range(len(prompt_b)):
+        model.pool[frames[0]][pos] = prompt_b[pos]
+    m.note_kv_blocks_loaded([frames[0]])
+
+    # 3. Prompt C sharing prompt A's first 4,096 tokens must run the prefill stack, NOT top up from frames[0].
+    prompt_c = prompt_a[:CHUNK] + rand(rng, 900)
+    frames_c = blocks.take(1)
+    passes_before = m.count["prefill_passes"]
+    first_c = prefill(m, prompt_c, frames_c, slot=1)
+    assert m.count["topups"] == 0 and m.count["prefill_passes"] > passes_before
+    assert generate(m, {1: (frames_c, prompt_c, first_c)}, 6)[1] == expected(prompt_c, 6)
+
+    # 4. Conservative None invalidation clears _halves completely.
+    assert len(m._halves) > 0
+    m.note_kv_blocks_loaded(None)
+    assert len(m._halves) == 0

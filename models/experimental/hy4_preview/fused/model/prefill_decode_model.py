@@ -837,6 +837,9 @@ class PrefillDecodeModel:
                 )
             else:
                 pool_frames = int(pool_frames)
+                assert (
+                    pool_frames >= ROWS
+                ), f"key_slots='frame': pool_frames={pool_frames} must be at least {ROWS} (a frame per decode row)"
             keys = kv_frames.Store(idx, pool_frames, 1)  # (frame-major: a frame a slot)
         elif self.key_slots is not None:  # (K slots of max_positions: read through tables only)
             auto = pool_frames == "auto"
