@@ -304,3 +304,24 @@ Exact next step (a later run):
   with tp-commit; `ttp note` the corrected outcome; obligations o639 / o569 progress + receipt; remove
   /home/smarton/fasth3-f201/t1623 on f201, close ledger entries 8538 and 8549; write result.json (status done, the
   chat message with Step A's tables, the op table, this emulation, the settings list and the proposal; no device job).
+
+## Run 6187, 05:40 EST 12-09: the split run (bf16 in one place at a time) and the final read
+- `split.md`, `split.json` (f201 CPUs, rc 0, 05:31-05:35 EST; log `/home/smarton/fasth3/data/t1623/ops-out/split.log`).
+  Error at the op's output, % of the exact float32 op, block 0 / block 24 (the device's op: 2.241 / 2.502):
+  | bf16 only in | block 0 | block 24 |
+  | the running row sum, per K chunk | 1.612 | 1.468 |
+  | the running output, per K chunk | 1.163 | 1.111 |
+  | the logits (Q.K^T over the head dim's 4 tiles, max subtraction) | 0.946 | 1.261 |
+  | the 32-key tile steps inside a K chunk | 0.251 | 0.285 |
+  | the weights after the exp | 0.033 | 0.024 |
+  (fast exp alone 0.419 / 0.531; all bf16 places together 1.977 / 1.897.)
+- Read: no single place inside the op; three running quantities (row sum, output, logits) each give 0.9-1.6 %. All three
+  are what `fp32_dest_acc_en` turns to fp32, and that arm is Step A's: +18.4 s a clip, camera slides on 42 and 45.
+  Cosines with the device's own error stay under 0.3, so the emulation shows the size, not the device's exact pattern
+  (rounding mode, ring merge, HiFi4's multiply error are not modelled).
+- Stop condition (second half) applies: the only setting that closes the op's error costs far over 1 s a clip. No device
+  job. f201's device hold (chip 21, 05:24 EST) does not touch this: CPUs only.
+- Coordinator's update 05:35 EST: context of tasks 1617 / 1612 noted (HyperFlow 8-step holds the camera on the
+  start-picture clip where Flash moves it; a low-res first forward moves it on Flash): both point at Flash's few-step
+  take, not only at rounding.
+- Left: clean f201 (rm the task folder, close ledger entries 8538, 8549), obligations receipt, result.json (done).
