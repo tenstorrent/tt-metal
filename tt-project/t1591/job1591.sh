@@ -1,5 +1,5 @@
 #!/bin/bash
-# t1591, box side (yyz2-d30u08): task 1588's job1588.sh with task 1591's driver (in/drive1591.py: per-clip arms, -arm<X> plan
+# t1591, box side (yyz2-d30u08 or yyz2-c21u08, by where it is staged): task 1588's job1588.sh with task 1591's driver (in/drive1591.py: per-clip arms, -arm<X> plan
 # tokens), the transformer and the two step adapters required. One FastH3 device job as a direct run; no broker here: the caller
 # holds the shared lock, on blx04:
 #   ttp lock yyz2-d30u08 -- ssh -o BatchMode=yes yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/bin/job1591.sh \
@@ -9,10 +9,12 @@
 # the clips done and the caches stay), `timeout` ends it 25 s later, and only this job's own pid is ever signalled.
 set -uo pipefail
 MODE=${1:?flash or holders}; JOB=${2:-x}; BUDGET=${3:-570}; LABEL=${4:-flashon-d30}; PLAN=${5:-wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44}; MORE=${6:-}
-T=/mnt/raid/smarton/fasth3-d30u08; B=$T/build-f1d42f712847; W=$T/tree-ba296b215de6; O=$T/out
+T=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); B=$T/build-f1d42f712847; W=$T/tree-ba296b215de6; O=$T/out
 START=$(date +%s)
 say() { echo "job1591 $(TZ=America/Toronto date '+%H:%M:%S EST'): $*"; }
-[ "$(hostname -s)" = bh-glx-803-d30u08 ] || { echo "job1591: this is $(hostname -s), not yyz2-d30u08"; exit 2; }
+# a lane of bin/fasth3-lanes.txt this script was staged on: the box and its folder belong together
+case "$(hostname -s):$T" in bh-glx-803-d30u08:/mnt/raid/smarton/fasth3-d30u08|bh-glx-803-c21u08:/mnt/raid/smarton/fasth3-c21u08) ;;
+  *) echo "job1591: $(hostname -s) with $T is no lane of this script"; exit 2 ;; esac
 holders() {  # read only: a process with a chip open (same account: by open file), or a chip tool by its name
   local d p c
   for d in /proc/[0-9]*; do
@@ -60,6 +62,9 @@ exec 9> $T/job.lock
 flock -n 9 || { say "another FastH3 job holds $T/job.lock; nothing opened"; exit 75; }
 H=$(holders)
 if [ -n "$H" ]; then say "not started, the chips are held:"; echo "$H" | head -n 8; exit 75; fi
+# all 32 chips or no job (job1593.sh's rule): fewer is told to Quad by note, never reset or repaired by us
+N=$(ls /dev/tenstorrent 2> /dev/null | grep -c '^[0-9]')
+[ "$N" = 32 ] || { say "not started: $N of 32 chips in /dev/tenstorrent; nothing opened"; exit 4; }
 DL=$((START + BUDGET - 30))
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1205_${LABEL//-/_}_${JOB//-/_}.py
 cp $T/in/drive1591.py $DRV || exit 3

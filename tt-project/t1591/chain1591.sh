@@ -1,12 +1,17 @@
 #!/bin/bash
-# t1591 chain, blx04 side. Waits until the yyz2-d30u08 lane is READY and has the base transformer and the two step
+# t1591 chain, blx04 side. Waits until the lane (T1591_BOX, default yyz2-c21u08) is READY and has the base transformer and the two step
 # adapters, stages task 1591's tree, driver, job script and env files there (CPU and disk only), then sends the arm
-# jobs, each as its own direct run under `ttp lock yyz2-d30u08` (the lock is free for others between jobs): one model
+# jobs, each as its own direct run under `ttp lock <box>` (the lock is free for others between jobs): one model
 # load per job, at most 570 s, the as-served arm S beside the arms from the same noise. A job that stops on time is
 # sent again (clips done and leaves written stay). It judges nothing: the records come back to $D/out/<label>/.
 # Usage: ttp detach chain1591 --idle-ok "waits on yyz2-d30u08 jobs" -- tt-project/t1591/chain1591.sh
 set -uo pipefail
-P=/home/smarton/fasth3/tt-metal/tt-project; BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08
+P=/home/smarton/fasth3/tt-metal/tt-project; BOX=${T1591_BOX:-yyz2-c21u08}
+case $BOX in  # the lane: its folder and the script of its lane task that stages a tree there
+  yyz2-d30u08) T=/mnt/raid/smarton/fasth3-d30u08; STAGE=$P/t1588/stage1588.sh ;;
+  yyz2-c21u08) T=/mnt/raid/smarton/fasth3-c21u08; STAGE=$P/t1593/stage1593.sh ;;
+  *) echo "T1591_BOX: yyz2-d30u08 or yyz2-c21u08"; exit 2 ;;
+esac
 D=/home/smarton/fasth3/data/t1591; TREE=eb3e35f64706
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 RS=(nice -n 19 rsync -a --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH")
@@ -34,7 +39,7 @@ done
 say "lane: READY with the transformer and the adapters"
 
 # 2. the stage: the tree of the arms (models/ only against the lane's build), the driver, the job script, the env files
-$P/t1588/stage1588.sh tree $TREE > $D/chain/stage-tree.log 2>&1 \
+$STAGE tree $TREE > $D/chain/stage-tree.log 2>&1 \
   || { say "CHAIN_FAIL tree stage: $(tail -n 1 $D/chain/stage-tree.log | cut -c1-200)"; exit 4; }
 envf() { local f=$1; shift; printf '%s\n' T1588_TREE=tree-$TREE T1588_BUILD=1 "$@" > $D/tasks/$f; }
 envf t1591-hf.env T1205_FIRST=hyperflow
@@ -58,7 +63,7 @@ job() {  # job <tag> <label> <plan> [env file under tasks/]: 0 done, 7 stopped o
     say "$tag: the box or its lock is busy (75), try $n; again in 5 min"; sleep 300
   done
   say "$tag rc=$rc: $(grep -a . $D/chain/$tag.log | tail -n 1 | cut -c1-220)"
-  $P/harness/bin/ttp progress report result --key "t1591-$tag" "yyz2-d30u08 job $tag rc=$rc: $(grep -a . $D/chain/$tag.log | tail -n 1 | cut -c1-160)" > /dev/null 2>&1 || true
+  $P/harness/bin/ttp progress report result --key "t1591-$tag" "$BOX job $tag rc=$rc: $(grep -a . $D/chain/$tag.log | tail -n 1 | cut -c1-160)" > /dev/null 2>&1 || true
   return $rc
 }
 
