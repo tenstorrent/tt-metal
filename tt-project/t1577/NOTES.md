@@ -174,3 +174,37 @@ Draft of the answer (fill from blocks-table.md and local-table.md):
 4. Cost in seconds per clip: not known (no record of this kernel at HiFi4 on this request).
 5. Not known: one seed, one request; own error against amplification per block needs the replay (follow-up, on a
    yyz2 CPU host): the authors' single blocks in float32 on the device's own block input from the existing dumps.
+
+## Run 6021, 01:10 EST: hand-off `waiting`; what the next run does
+
+Updates of 01:04 EST (acked): the hand-off with the full table must say, from the inner rows, (1) whether the growth
+from device block 21 on enters in the attention residual (ares against n1 / the block's input) or in the feed-forward
+residual (out against ares), (2) whether it sits in the first-picture rows or in all rows, (3) which precision or op
+setting of ours differs there from the authors' bf16 run, and (4) the ONE lever to test first and its cost. No further
+device job; a fix task gets its own go/no-go. Order o634 (stop crowding blx04): this task has no queued or running
+device job (350 and 357 ended); nothing changed for it.
+
+Already known for (2), from the partial table (/home/smarton/fasth3/data/t1577/smoke/t2.md, columns video, audio,
+text, cond = first-picture rows, all): at device block 30 video 20.7 %, audio 11.6 %, text 28.5 %, first-picture
+rows 8.8 %. At block 20: 3.1 / 1.3 / 2.2 / 2.4 %. So the growth is in ALL rows; text rows grow fastest from block 25,
+the first-picture rows slowest. It is not a first-picture effect.
+
+Running, detached (both through fasth3-cpu, one at a time):
+- post1577 (rc tt-project/state/runs/5999/post1577.rc, log beside it): cmp1577.py over all 47 blocks ->
+  tt-project/t1577/blocks-table.md, blocks-rows.json, cmp1577.log; then sway-served.txt, sway-check.txt,
+  noise-check.txt, pairs1577.log.
+- local1577 (rc tt-project/state/runs/6021/local1577.rc, log beside it): blocks 0,20,24,27,30,34,38,46 ->
+  tt-project/t1577/local-table.md, local-rows.json (norm kernels' own error, error added per half, per frame, top
+  channels). Never run end to end: if its rc is not 0, read the last lines of its log, report that split as not
+  checked, do not rerun on blx04.
+
+Next run, in order (small reads only):
+1. `grep -n "block 2[1-9]\|block 3[0-9]\|block 4[0-6]\|v.pt\|va.pt\|First jump" tt-project/t1577/blocks-table.md | cut -c1-175`
+   For each block from 21: which step is larger, n1->ares (attention half) or ares->out (feed-forward half)? Note
+   that out < n1 inside a block is normal (the norm rows read higher than the stream rows).
+   Also device blocks 3, 5, 18 (authors' full-rank 3, 5, 19): a step up there?
+2. local-table.md: attn_half / ff_half `of_update` and `update_of_stream`, n1_own / n2_own.
+3. sway-check.txt, pairs1577.log against PASSLINE.md (the three-seed check; early read: arm O does not stop the slide).
+4. Write the answer (draft above) and result.json `done`, cells cpu-blocks, device-blocks, first-jump, op-inside
+   (as 'no single op' with the half that adds more), fix-named; `no_push`; `tp-commit --check`;
+   `ttp obligation receipt o569` only if the deliverable is whole.
