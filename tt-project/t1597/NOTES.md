@@ -187,3 +187,30 @@ ends 2026-12-23 01:14 EST; its undo is in the ledger entry). Touch only that fol
   (three records: both proof labels and the build label); 3. BYTES_EQUAL: PROOF.txt, `ready1597.sh put` (with the tip
   folders when DONE-tip is on the box), `ttp note "READY: f201 ..."`, lanes file line and coordinator rule in the
   harness repo, o634 and o639 receipts, the closing line to sulphur; BYTES_DIFFER: the FIRST line and the reply to Quad.
+
+## State at 04:17 EST 12-09 (run 6157)
+
+- Why run 6147's chains ended rc=4: leaf-build job b1c (broker job 457) loaded cold in 401.6 s (leaves built: transformer,
+  text encoder 110.8 s, audio decoder 51.5 s, VAE decoder 67.6 s, vision tower, VAE encoder; JIT cache 0 of 1386 hits), was
+  inside a load at its 570 s deadline, stopped cleanly on SIGTERM (test passed, `stopped` written, leaves kept), but
+  `timeout` returned 124 and job1597.sh called that FAILED and exited 6. No proof job was sent.
+- Fix: job1597.sh reads rc 124 with a `stopped` file and a passed test as STOPPED (exit 0, send it again). Installed on
+  f201 (`/home/smarton/fasth3-f201/bin/job1597.sh`, sha256 785983551707c829...).
+- The exit 6 made f201's broker run its own post-job gate (not ours): row 458 hold "device unverified: gate/post-job",
+  row 459 `tt-smi -glx_reset` (exit 0), row 460 fabric check (exit 0), row 461 "device RECOVERED, hold ended" at
+  04:15 EST. Chips 32 of 32 after it. gate1597.sh read the hold as BUSY (row 458), so no job could be sent into it.
+- Chain state file moved out of the tracked folder (coordinator, 04:13 and 04:15 EST): it is now
+  `/home/smarton/fasth3/data/t1597/chain/chain1597.state` (b1c..b3c of run 6147 are in it); the tracked copy is removed.
+- Coordinator update 04:15 EST: Quad's note 0c6b9d4c9b94fa3c (f201 failed tray-test full, a chip dropped in each of two
+  runs; Quad runs nothing more there, its runs ended 03:44 EST). Expect a chip to drop in some jobs: a job that fails by a
+  chip that does not read is a result: one line to Quad with `ttp note --reply 0c6b9d4c9b94fa3c "<chip address, time>
+  [Authored by AI]"`, never a reset, reboot or chip write of ours. READY needs the proof clip byte-equal twice in a row,
+  and READY's text must say: rows from f201 count only from jobs whose own first clip matches its twin.
+- Running: chain1597e (detached from run 6157 at 04:16 EST, `T1597_GEN=e`): leaf-build jobs b1e.. (label flashon-f201b),
+  proof p1e.. (flashon-f201), second proof q1e.. (flashon-f201r), then ROWS.txt. Log and rc:
+  `tt-project/state/runs/6157/chain1597e.log`, `.rc`. chain1597d.sh is not used any more.
+- wake1597.sh reads run 6157's chain1597e.rc (wakes when it ended, or when it is silent 15 min while the gate says GO).
+- tip1597 (run 6147, pid 1007753) still copies the tip tree and build; READY names them only if DONE-tip is on the box.
+- At the wake: as in "Update of 04:03 EST applied" above, with chain1597e's log; a FAILED job: read
+  `/home/smarton/fasth3/data/t1597/chain/<tag>.log` and the box's `jobs/<tag>/flash.log` first (last 20 lines, first
+  error line), and chips.log for a chip that dropped.

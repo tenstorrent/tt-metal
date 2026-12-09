@@ -119,8 +119,10 @@ say "end $JOB after $(($(date +%s) - START)) s, rc $rc, load $(cut -d' ' -f1 /pr
 if [ $rc = 0 ] && [ "$passed" -ge 1 ] && [ -e $ROOT/done ]; then
   say "DONE flash: $(cd $ROOT && ls $LABEL-*.json 2> /dev/null | tr '\n' ' ')"; fin DONE 0
 fi
-if [ $rc = 0 ] && [ "$passed" -ge 1 ]; then
-  say "STOPPED on time, send it again: $(head -c 300 $ROOT/stopped 2> /dev/null | tr '\n' ' ')"; fin STOPPED 0
+# rc 124: `timeout` had to end a driver that was inside a load at its deadline (job 457, b1c: leaves kept, test passed,
+# `stopped` written, yet 124 from timeout): that is a stop on time, not a failure
+if { [ $rc = 0 ] || { [ $rc = 124 ] && [ -e $ROOT/stopped ]; }; } && [ "$passed" -ge 1 ]; then
+  say "STOPPED on time (rc $rc), send it again: $(head -c 300 $ROOT/stopped 2> /dev/null | tr '\n' ' ')"; fin STOPPED 0
 fi
 say "FAILED rc $rc; first error lines, then the last 20 lines"; errs; tail -n 20 $J/flash.log | cut -c1-300
 fin "FAILED rc $rc" 6

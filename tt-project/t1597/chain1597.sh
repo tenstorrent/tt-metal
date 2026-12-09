@@ -31,7 +31,7 @@ if [ "${1:-}" = _job ]; then
   # inside the lock: one broker job, submitted and waited for through chainlib (the lock is kept until it has ended)
   shift; tag=$1; label=$2; more=${3:-}
   . $P/harness/templates/chain/chainlib.sh
-  CHAIN_STATE=$P/t1597/chain1597.state; CHAIN_LOG=$D/chain/chainlib.log; CHAIN_SSH="$SSH $BOX"
+  CHAIN_STATE=$D/chain/chain1597.state; CHAIN_LOG=$D/chain/chainlib.log; CHAIN_SSH="$SSH $BOX"
   CHAIN_SUBMIT_TRIES=3; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=1; CHAIN_LOST_MAX=24
   # users and Quad's run first (message id 4386): a new job is sent only while the gate says GO, read inside the lock;
   # a job already on record for this tag is adopted and never gated
@@ -121,7 +121,7 @@ job() {  # job <tag> <label> [env file under tasks/]: 0 done, 7 stopped on time,
     if [ $rc = 0 ]; then
       # the gate is read before the lock is asked for (no lock request while Quad's run or a user has the box) and
       # again inside it; a job already on record is adopted without it
-      if awk -F'\t' -v k="$tag" '$1 == k { f = 1 } END { exit !f }' $P/t1597/chain1597.state 2> /dev/null || g=$($P/t1597/gate1597.sh check); then
+      if awk -F'\t' -v k="$tag" '$1 == k { f = 1 } END { exit !f }' $D/chain/chain1597.state 2> /dev/null || g=$($P/t1597/gate1597.sh check); then
         $P/harness/bin/ttp lock --timeout 1500 $BOX -- $P/t1597/chain1597.sh _job $tag "$@" > $D/chain/$tag.log 2>&1; rc=$?
       else
         echo "GATE $g" > $D/chain/$tag.log; rc=77
