@@ -378,3 +378,67 @@ Next steps (a wake), in this order:
    read `started/FAILED` or `started/DEADLINE` and quote the job log's last 20 lines and first error line.
 4. Ledger: #8772 (yyz2-c31u02 folder, only outside Quad's window, after the row), #8728 (yyz2-c21u08 folder, after
    the HyperFlow fetch and read). Held: per-block compare (coordinator's written go), nothing on f201.
+
+### Run 6437, 18:50 EST 12-09: the bf16 row is read; the HyperFlow twin still renders
+
+- bf16 forward 1 of arm lxr-fl ended on yyz2-c31u02 at 18:45 EST (107.4 min, 24 threads) and was fetched at 18:46 EST
+  to `/home/smarton/fasth3/data/t1659/bf16-lxr-fl-s44/` (11 files; `forward00.pt`, `record.json`, `run.log`). It was a
+  bf16 run by its own log: 626 transformer tensors in bf16 (blocks, token refiner, context embedder, norm_out), 12 in
+  fp32 (the in/out projections and the time embedder), and the stream entering block 1 is bf16. Its x equals the fp32
+  run's x (PCC 1.000000, largest difference 0).
+- Row (`bf16/rowbf16.py` through `fasth3-cpu`; file `/home/smarton/fasth3/data/t1659/rowbf16.json`), velocity PCC of
+  forward 1 over the 72576 target rows:
+
+  | pool (latent frames) | device / fp32 | bf16 / fp32 | device / bf16 |
+  |---|---|---|---|
+  | 12-42 (the rule's)   | 0.7363 | 0.9605 | 0.7233 |
+  | 0-11                 | 0.9042 | 0.9829 | 0.8926 |
+  | 43-71                | 0.9386 | 0.9953 | 0.9347 |
+  | 0-3                  | 0.9873 | 0.9993 | 0.9861 |
+  | 68-71                | 0.9985 | 0.9997 | 0.9982 |
+  | relative rms, 12-42  | 0.728  | 0.280  | 0.746  |
+
+  Single frames, bf16 / fp32: 0: 1.0000, 4: 0.9946, 8: 0.9687, 12: 0.9526, 24: 0.9483, 36: 0.9851, 42: 0.9928,
+  54: 0.9952, 71: 0.9999. The script reproduces the device's recorded 0.7363 first.
+- Verdict by RULE-BF16.md (written before the run): 0.9605 is 0.95 or more, so bf16 arithmetic does not explain the
+  device's gap. The margin over the line is 0.0105 and frame 24 alone reads 0.948; by the rule's share formula the
+  bf16 run has 15% of the device's shortfall ((1 - 0.9605) / (1 - 0.7363)). The device is not nearer to the bf16 run
+  than to the fp32 run (0.7233 against 0.7363).
+- What it also shows: the middle of the clip is sensitive in forward 1. bf16 rounding alone moves v there by 28%
+  relative rms (4% in PCC), against under 2% in frames 0-11 and under 0.5% in 43-71. The device's difference has the
+  same shape over the frames and is 2.6 times as large. So a small numeric difference inside our forward can grow
+  there; which one is not known (the per-block compare would say where it starts).
+- FIRST: forward 1 of arm lxr-fl (seed 44), v over latent frames 12-42, PCC: device against fp32 0.7363, bf16 against
+  fp32 0.9605, device against bf16 0.7233: by the rule written before the run, bf16 arithmetic does not explain the
+  device's gap (0.95 or more; margin 0.0105, frame 24 alone 0.948). Side pools (device/fp32, bf16/fp32, device/bf16):
+  frames 0-11 0.9042 / 0.9829 / 0.8926; frames 43-71 0.9386 / 0.9953 / 0.9347 (erratum: the rule file's 0.9873 and
+  0.9985 are the device's pools of frames 0-3 and 68-71). Not known: one seed, one case, forward 1 only; the CPU's
+  bf16 kernels are not the device's.
+- Visible-defect line (from run 6398, unchanged): our device clip shows no picture defect against the reference's
+  frames (sharpness 87-104% of the reference's, no flicker, no artifact in frames 8, 24, 47, 120); the visible
+  difference is the motion: ours pushes in to a close two-shot in the middle of the clip and moves 3.2 times as much,
+  the reference stays wide; ours is 3-4 levels darker at frames 8-24 and 5 brighter at 47-144. Sheet:
+  `/home/smarton/fasth3/data/t1659/defect/sheet-ref-ours-lxr-fl.png`.
+- Sent: `ttp note` with the row at 18:49 EST; `ttp obligation progress o569`; `wake6420.bf16-read` touched.
+- yyz2-c31u02 at 18:50 EST: no process of ours (`pgrep` for our folder, guard and job names: none). The blx04 guard
+  ended `DONE: forward 1 was fetched before the look`, the host guard `DONE: forward 1 was kept before the look`
+  (18:46 EST; ledger #8779 ends by itself). No stop file. Nothing of ours runs there in Quad's 19:25-22:10 EST window.
+- Folder `/mnt/raid/smarton/fasth3-t1659` on yyz2-c31u02 (139 GB, ledger #8772, ends 12-12 16:45 EST) is KEPT, a
+  change of the plan above: the row says bf16 does not explain the gap, so the held per-block compare is the likely
+  next check, and its CPU side (fp32 forward 1 of arm lxr-fl with block saves) needs exactly this set-up (the venv,
+  the H3 parts, the LightX2V adapter; a restage is 13 min plus a 139 GB fetch). Remove it (undo of #8772, under
+  `ttp lock --shared yyz2-c31u02 --`, outside Quad's window) at the HyperFlow wake if the coordinator has given no go
+  for the per-block compare by then, or at the end of the task that uses it.
+- HyperFlow twin on yyz2-c21u08: chain `hf1659b` runs; forward 2, block 42 of 50 at 18:47 EST, 127-167 s a block
+  beside task 1668's device jobs (load 25-32), rss 139 GB. Left 308 blocks: about 11.5 h at 135 s, 13.7 h at 160 s,
+  then the decode and the fetch: likely about 07:00 EST 12-10, conservative 09:30 EST.
+
+Next steps (a wake), in this order:
+1. Wake check `bash tt-project/t1659/wake6437.sh` (exit 0 once chain hf1659b has ended either way).
+2. On `/home/smarton/fasth3/data/t1659/started/fetched`: read with `read1659.py` and `cmp1659.py` against
+   `/home/smarton/fasth3/data/t1524/hfr-fl/` by the rule at the top of this file (within 2 levels at frames 0, 8, 24;
+   written before the clip is opened), through `fasth3-cpu`. On rc 4 of `tt-project/state/runs/6420/hf1659b.rc` read
+   `started/FAILED` or `started/DEADLINE`, quote the job log's last 20 lines and first error line; if the chain died
+   with the project host (no FAILED, job alive on the box), relaunch the chain only (`go1659.sh` adopts the job).
+3. Ledger: #8728 (yyz2-c21u08 folder) after the fetch and read; #8772 (yyz2-c31u02 folder) as said above.
+4. Held: the per-block compare (coordinator's written go), nothing on f201.
