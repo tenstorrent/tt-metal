@@ -21,6 +21,11 @@ void kernel_main() {
 
     // ublocks size defined in tiles
     constexpr uint32_t onetile = 1;
+#ifdef LOG
+    constexpr uint32_t y_dy_passes = 1;
+#else
+    constexpr uint32_t y_dy_passes = 2;  // steps 3 and 4 of the compute kernel
+#endif
 
     const auto y_in = TensorAccessor(tensor::y);
     const auto dy_in = TensorAccessor(tensor::dy);
@@ -57,21 +62,23 @@ void kernel_main() {
             tile_idx += Wt;
         }
 
-        w_idx = curr_tile % Wt;
-        nc_idx = curr_tile / Wt;
-        tile_idx = nc_idx * Ht * Wt + w_idx;
-        for (uint32_t h = 0; h < Ht; h++) {
-            dfb_y_obj.reserve_back(onetile);
-            noc.async_read(y_in, dfb_y_obj, y_tile_bytes, {.page_id = tile_idx}, {.offset_bytes = 0});
-            noc.async_read_barrier();
-            dfb_y_obj.push_back(onetile);
+        for (uint32_t pass = 0; pass < y_dy_passes; ++pass) {
+            w_idx = curr_tile % Wt;
+            nc_idx = curr_tile / Wt;
+            tile_idx = nc_idx * Ht * Wt + w_idx;
+            for (uint32_t h = 0; h < Ht; h++) {
+                dfb_y_obj.reserve_back(onetile);
+                noc.async_read(y_in, dfb_y_obj, y_tile_bytes, {.page_id = tile_idx}, {.offset_bytes = 0});
+                noc.async_read_barrier();
+                dfb_y_obj.push_back(onetile);
 
-            dfb_dy_obj.reserve_back(onetile);
-            noc.async_read(dy_in, dfb_dy_obj, dy_tile_bytes, {.page_id = tile_idx}, {.offset_bytes = 0});
-            noc.async_read_barrier();
-            dfb_dy_obj.push_back(onetile);
+                dfb_dy_obj.reserve_back(onetile);
+                noc.async_read(dy_in, dfb_dy_obj, dy_tile_bytes, {.page_id = tile_idx}, {.offset_bytes = 0});
+                noc.async_read_barrier();
+                dfb_dy_obj.push_back(onetile);
 
-            tile_idx += Wt;
+                tile_idx += Wt;
+            }
         }
         curr_tile += 1;
     }

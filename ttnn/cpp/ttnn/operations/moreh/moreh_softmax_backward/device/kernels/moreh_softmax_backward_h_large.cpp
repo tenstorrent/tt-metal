@@ -10,6 +10,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"  // Exp
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/misc.hpp"  // Mask, Negative
 #include "ttnn/kernel/compute/moreh_common.hpp"
+#include "moreh_softmax_backward_dominant.hpp"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
@@ -111,21 +112,41 @@ void kernel_main() {
         ckl::reduce<PoolType::SUM, ReduceDim::REDUCE_COL, dfb::add, dfb::scaler, dfb::sum>(
             dfb_add_obj, dfb_scaler_obj, dfb_sum_obj, ckl::ReduceInputBlockShape::single());
 
-        // step 3, compute final result
+        // step 3, compute sum(non-dominant dx)
         for (uint32_t h = 0; h < Ht; ++h) {
             // dy - sum
             sub_tiles_bcast_rows_to_dfb<dfb::dy, dfb::sum, dfb::dy_m_sum>(
                 dfb_dy_obj, dfb_sum_obj, dfb_dy_m_sum_obj, 0, 0, /*pop0=*/1, /*pop1=*/0);
 
-#ifdef SOFTMAX
-            // (dy - sum) * y
-            mul_tiles_to_dfb<dfb::y, dfb::dy_m_sum, dfb::dx>(dfb_y_obj, dfb_dy_m_sum_obj, dfb_dx_obj);
-#else
-            // -(dy - sum) * y
-            mul_tiles_and_negative_to_dfb<dfb::y, dfb::dy_m_sum, dfb::dx>(dfb_y_obj, dfb_dy_m_sum_obj, dfb_dx_obj);
-#endif
+            non_dominant_dx_to_dfb<dfb::y, dfb::dy_m_sum, dfb::mask, dfb::ydy>(
+                dfb_y_obj, dfb_dy_m_sum_obj, dfb_mask_obj, dfb_ydy_obj, 0, /*mask_padding=*/h == Ht - 1, /*pop_y=*/1);
+
+            if (h == 0) {
+                copy_tile_to_dfb<dfb::ydy, dfb::add>(dfb_ydy_obj, dfb_add_obj);
+            } else {
+                add_tiles_to_dfb<dfb::add, dfb::ydy, dfb::add>(dfb_add_obj, dfb_ydy_obj, dfb_add_obj);
+            }
         }
 
+        static constexpr auto dfb_nd_sum_id = dfb::ydy;  // the y * dy buffer, reused to hold the sum
+        static constexpr auto dfb_nd_id = dfb::add;      // the add buffer, reused to hold non-dominant dx
+        ckl::reduce<PoolType::SUM, ReduceDim::REDUCE_COL, dfb::add, dfb::scaler, dfb_nd_sum_id>(
+            dfb_add_obj, dfb_scaler_obj, dfb_ydy_obj, ckl::ReduceInputBlockShape::single());
+
+        // step 4, compute final result
+        for (uint32_t h = 0; h < Ht; ++h) {
+            // dy - sum
+            sub_tiles_bcast_rows_to_dfb<dfb::dy, dfb::sum, dfb::dy_m_sum>(
+                dfb_dy_obj, dfb_sum_obj, dfb_dy_m_sum_obj, 0, 0, /*pop0=*/1, /*pop1=*/0);
+
+            non_dominant_dx_to_dfb<dfb::y, dfb::dy_m_sum, dfb::mask, dfb_nd_id>(
+                dfb_y_obj, dfb_dy_m_sum_obj, dfb_mask_obj, dfb_add_obj, 0, /*mask_padding=*/h == Ht - 1, /*pop_y=*/0);
+
+            dominant_dx_to_dfb<ckl::BroadcastDim::Row, dfb::y, dfb_nd_id, dfb_nd_sum_id, dfb::dx>(
+                dfb_y_obj, dfb_add_obj, dfb_ydy_obj, dfb_dx_obj, 0, 0, /*pop_y=*/1, /*pop_nd=*/1);
+        }
+
+        dfb_ydy_obj.pop_front(onetile);
         dfb_sum_obj.pop_front(onetile);
 #endif
     }

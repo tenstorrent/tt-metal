@@ -6,6 +6,7 @@
 
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
 #include "ttnn/kernel/compute/moreh_common.hpp"
+#include "moreh_softmax_backward_dominant.hpp"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
@@ -115,23 +116,35 @@ void kernel_main() {
             compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop>(
             dfb_ydy_obj, dfb_scaler_obj, dfb_sum_obj, compute_kernel_lib::ReduceInputBlockShape::col(Ht));
 
-        // step 3, compute final result
+        // step 3, compute non-dominant dx
         for (uint32_t h = 0; h < Ht; ++h) {
             // dy - sum
             sub_tiles_bcast_rows_to_dfb<dfb::dy, dfb::sum, dfb::dy_m_sum>(
                 dfb_dy_obj, dfb_sum_obj, dfb_dy_m_sum_obj, h, 0, /*pop0=*/0, /*pop1=*/0);
 
-#ifdef SOFTMAX
-            // (dy - sum) * y
-            mul_tiles_to_dfb<dfb::y, dfb::dy_m_sum, dfb::dx>(
-                dfb_y_obj, dfb_dy_m_sum_obj, dfb_dx_obj, h, 0, /*pop0=*/0, /*pop1=*/1);
-#else
-            // -(dy - sum) * y
-            mul_tiles_and_negative_to_dfb<dfb::y, dfb::dy_m_sum, dfb::dx>(
-                dfb_y_obj, dfb_dy_m_sum_obj, dfb_dx_obj, h, 0, /*pop0=*/0, /*pop1=*/1);
-#endif
+            non_dominant_dx_to_dfb<dfb::y, dfb::dy_m_sum, dfb::mask, dfb::ydy>(
+                dfb_y_obj, dfb_dy_m_sum_obj, dfb_mask_obj, dfb_ydy_obj, h, /*mask_padding=*/h == Ht - 1, /*pop_y=*/0);
         }
 
+        // step 4, compute sum(non-dominant dx)
+        static constexpr auto dfb_nd_sum_id = dfb::dy_m_sum;  // the dy - sum buffer, reused to hold the sum
+        compute_kernel_lib::reduce<
+            PoolType::SUM,
+            ReduceDim::REDUCE_COL,
+            dfb::ydy,
+            dfb::scaler,
+            dfb_nd_sum_id,
+            compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop>(
+            dfb_ydy_obj, dfb_scaler_obj, dfb_dy_m_sum_obj, compute_kernel_lib::ReduceInputBlockShape::col(Ht));
+
+        // step 5, compute final result
+        for (uint32_t h = 0; h < Ht; ++h) {
+            dominant_dx_to_dfb<compute_kernel_lib::BroadcastDim::Row, dfb::y, dfb::ydy, dfb_nd_sum_id, dfb::dx>(
+                dfb_y_obj, dfb_ydy_obj, dfb_dy_m_sum_obj, dfb_dx_obj, h, h, /*pop_y=*/0, /*pop_nd=*/0);
+        }
+
+        dfb_dy_m_sum_obj.pop_front(onetile);
+        dfb_ydy_obj.pop_front(Ht);
         dfb_sum_obj.pop_front(onetile);
         dfb_dy_obj.pop_front(Ht);
         dfb_y_obj.pop_front(Ht);

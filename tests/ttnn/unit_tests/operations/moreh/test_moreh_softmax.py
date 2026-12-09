@@ -227,3 +227,76 @@ def test_moreh_softmax_provided_output(device):
 def test_moreh_softmax_backward_provided_output(device):
     torch.manual_seed(0)
     run_moreh_softmax_backward_nan_pad_test([2, 32, 128], 2, BackwardStrategy.SMALL_W, device, provide_output=True)
+
+
+# Peaked rows: the dominant probability rounds to 1 in BF16, which cancels its gradient unless the kernel
+# reconstructs it from the others (https://github.com/tenstorrent/tt-metal/issues/66199).
+PEAKED_GAPS = [0, 2, 4, 6, 8, 10, 12, 16, 20, 24]
+
+
+def make_peaked_rows(width):
+    generator = torch.Generator().manual_seed(width)
+    positions = [0, width - 1, 31, 32, width // 2]
+    logits, dominant = [], []
+    for position in positions:
+        for gap in PEAKED_GAPS:
+            if gap == 0:
+                row = torch.empty(width, dtype=torch.float64).uniform_(-2, 2, generator=generator)
+            else:
+                row = -gap - torch.empty(width, dtype=torch.float64).uniform_(0, 3, generator=generator)
+                row[position] = 0
+            logits.append(row)
+            dominant.append(int(row.argmax()))
+    # Uniform rows fill the rest: no entry dominates, so none may be reconstructed.
+    while len(logits) % 32:
+        logits.append(torch.zeros(width, dtype=torch.float64))
+        dominant.append(0)
+    return torch.stack(logits), torch.tensor(dominant)
+
+
+@pytest.mark.merge_gate
+@pytest.mark.parametrize(
+    "dim, width, strategy",
+    [
+        (3, 64, BackwardStrategy.SMALL_W),
+        (3, 64, BackwardStrategy.LARGE_W),
+        (3, 2048, BackwardStrategy.LARGE_W),
+        (2, 64, BackwardStrategy.SMALL_H),
+        (2, 64, BackwardStrategy.LARGE_H),
+        (2, 2048, BackwardStrategy.LARGE_H),
+    ],
+    ids=["w_small", "w_large", "w_large_2048", "h_small", "h_large", "h_large_2048"],
+)
+@pytest.mark.parametrize("op", ["softmax", "softmin"])
+def test_moreh_softmax_backward_peaked_rows(dim, width, strategy, op, device):
+    logits, dominant = make_peaked_rows(width)
+    p = torch.softmax(logits, -1)
+    dy = torch.empty_like(p).uniform_(-1, 1, generator=torch.Generator().manual_seed(1)).bfloat16().double()
+
+    # Float64 reference from the logits, with the dominant entry in the stable form -sum of the others.
+    s = (p * dy).sum(-1, keepdim=True)
+    is_dominant = torch.nn.functional.one_hot(dominant, width).bool()
+    others = torch.where(is_dominant, 0, p * (dy - s))
+    magnitude = torch.where(is_dominant, 0, p * (dy.abs() + (p * dy.abs()).sum(-1, keepdim=True)))
+    dy_k = dy.gather(-1, dominant[:, None])
+    p_k = p.gather(-1, dominant[:, None])
+    expected = torch.where(
+        is_dominant, p_k * torch.where(is_dominant, 0, p * (dy_k - dy)).sum(-1, keepdim=True), others
+    )
+    magnitude = torch.where(
+        is_dominant, p_k * torch.where(is_dominant, 0, p * (dy_k.abs() + dy.abs())).sum(-1, keepdim=True), magnitude
+    )
+    tolerance = torch.where(is_dominant, 0.02, 0.1) * magnitude + 1e-30
+
+    # Rows run along the softmax dim: the last one, or the second-to-last after a transpose.
+    to_layout = (lambda t: t) if dim == 3 else (lambda t: t.transpose(-2, -1))
+    y_tt = create_ttnn_tilized_tensor(to_layout(p)[None, None].float().contiguous(), device, ttnn.bfloat16)
+    dy_tt = create_ttnn_tilized_tensor(to_layout(dy)[None, None].float().contiguous(), device, ttnn.bfloat16)
+    backward = ttnn.moreh_softmax_backward if op == "softmax" else ttnn.moreh_softmin_backward
+    actual = to_layout(ttnn.to_torch(backward(y_tt, dy_tt, dim, strategy=strategy))[0, 0]).double()
+    if op == "softmin":
+        actual = -actual
+
+    error = (actual - expected).abs()
+    assert not (error > tolerance)[is_dominant].any(), (error / tolerance)[is_dominant]
+    assert not (error > tolerance)[~is_dominant].any(), (error / tolerance)[~is_dominant].max()
