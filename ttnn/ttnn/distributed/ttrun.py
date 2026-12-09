@@ -15,15 +15,12 @@ import math
 import os
 import re
 import select
-import glob
 import shlex
 import shutil
 import signal
 import socket
-import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections import defaultdict
@@ -39,11 +36,13 @@ from pydantic import BaseModel, Field, ValidationError, ValidationInfo, field_va
 
 # tt-run also runs directly from a source checkout without importing TTNN's native extension.
 if __package__:
-    from ._ttrun_guard import Category, CheckpointState, LauncherGuard, RankReport, ReportCode
+    from .tt_run import prrte
+    from .tt_run.guard import Category, CheckpointState, LauncherGuard, RankReport, ReportCode
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
-        from _ttrun_guard import Category, CheckpointState, LauncherGuard, RankReport, ReportCode
+        from tt_run import prrte
+        from tt_run.guard import Category, CheckpointState, LauncherGuard, RankReport, ReportCode
     finally:
         sys.path.pop(0)
 
@@ -58,8 +57,6 @@ STOP_GRACE_S = 120.0
 KILL_GRACE_S = 10.0
 # fixed: one call of the signal tool (tt-run-guard --uri), which asks prterun to signal every rank.
 SIGNAL_HELPER_TIMEOUT_S = 5.0
-# fixed: an unmapped /dev/shm segment younger than this may be a starting job's, so the sweep leaves it.
-SHM_MIN_STALE_AGE_S = 30.0
 # fixed: how long tt-run waits for the launcher's stderr to drain after it exits.
 LAUNCHER_STDERR_DRAIN_S = 2.0
 # fixed: `mpirun --version`, run to tell Open MPI's major version.
@@ -101,10 +98,6 @@ LAUNCH_MPI_VERSION_ENV = "TT_RUN_LAUNCH_MPI"
 
 # Open MPI aborts a job that sees both a TCP include and exclude list (exit 14); the launch line's wins over the env's.
 _TCP_IF_PAIR = (("btl_tcp_if_include", "btl_tcp_if_exclude"), ("btl_tcp_if_exclude", "btl_tcp_if_include"))
-
-# The names a launcher's PRRTE session directory starts with: mpirun execs prterun, or prte when Open MPI was built
-# against an external PRRTE.
-PRRTE_LAUNCHERS = ("prterun", "prte")
 
 # Environment variable that carries the Factory System Descriptor (FSD) path. tt-run sets this per-rank from
 # --factory-system-descriptor (managed the same way as TT_METAL_MOCK_CLUSTER_DESC_PATH: set explicitly in
@@ -182,26 +175,6 @@ _STOP_LINE = re.compile(
 
 # tt-run-rank's hard warning when its host's Open MPI differs from the launch host's (TT_RUN_LAUNCH_MPI).
 _MPI_MISMATCH = "WARNING: this host runs Open MPI v"
-# prterun's banner after a rank's MPI_Abort; a prterun still up KILL_GRACE_S later is killed (openpmix/prrte#2815).
-_MPI_ABORT_BANNER = "MPI_ABORT was invoked"
-
-# prterun's banner when a host's daemon died: prterun still exits 0, so tt-run fails the job itself.
-_DAEMON_LOST_BANNER = "PRTE has lost communication with a remote daemon"
-
-# prterun's banner when a daemon came up but could not run the program there (the checkout, the environment or the
-# build is missing on that host).
-_EXEC_FAILED = re.compile(
-    r"unable to launch the specified application as it (lacked permissions to execute|could not access or execute)"
-    r" an executable: Executable: (\S+) Node: (\S+) while attempting to start process rank (\d+)"
-)
-# prted's own line when it cannot start on a host (a library or the binary missing there): shown instead of the
-# generic daemon-lost text, since no rank ever ran.
-_DAEMON_START_ERRORS = (
-    "error while loading shared libraries",
-    "command not found",
-    "No such file or directory",
-    "Permission denied",
-)
 
 
 def _pidfd_syscall(number: int, *args) -> int:
@@ -227,10 +200,6 @@ def _pidfd_send_signal(pidfd: int, sig: int) -> None:
     else:
         _pidfd_syscall(424, pidfd, int(sig), None, 0)  # SYS_pidfd_send_signal
 
-
-_KILLED_OTHERS = (
-    "the launcher then killed the other ranks (SIGTERM, then SIGKILL 250 ms later), so devices may be left unhealthy"
-)
 
 RANKFILE_LINE_PATTERN = re.compile(r"^\s*rank\s+\d+\s*=\s*([^\s]+)\s+slot\s*=.*$", re.IGNORECASE)
 # A Phase 1 rankfile slot that lists a rank's own cores ("0-7", "0,1"), not just its index on its host ("3").
@@ -374,48 +343,15 @@ class LaunchedJob:
     """Owns one MPI launcher for the life of a job: starts it in its own session, turns signals at tt-run into a
     graceful stop or passes them on, and on exit ends what the launcher left and sweeps its leftovers."""
 
-    @staticmethod
-    def _owned(path: str) -> bool:
-        """Whether ``path`` is this user's own entry, not a symlink: the only kind tt-run reads or removes in a shared
-        directory (/tmp, /dev/shm)."""
-        try:
-            st = os.lstat(path)
-        except OSError:
-            return False
-        return st.st_uid == os.getuid() and not stat.S_ISLNK(st.st_mode)
-
-    @staticmethod
-    def _host_names() -> List[str]:
-        """This host's names as PRRTE writes them in its session directory: without the domain (its default), and full."""
-        full = socket.gethostname()
-        return sorted({full.split(".")[0], full})
-
-    @staticmethod
-    def prterun_tool_uri(prterun_pid: int) -> Optional[str]:
-        """prterun's PMIx URI for tools (the first line of its rendezvous file), or None. Only this user's own
-        directory and file count, so another user cannot redirect the stop."""
-        uid = os.getuid()
-        found = []
-        for host in LaunchedJob._host_names():  # this host's: TMPDIR may be shared storage
-            for t in PRRTE_LAUNCHERS:
-                found += glob.glob(f"{tempfile.gettempdir()}/{t}.{host}.{prterun_pid}.{uid}/pmix.*.tool.{prterun_pid}")
-        for f in found:
-            if not (LaunchedJob._owned(os.path.dirname(f)) and LaunchedJob._owned(f)):
-                continue
-            try:
-                with open(f) as fh:
-                    uri = fh.readline().strip()
-            except OSError:
-                continue
-            if uri:
-                return uri
-        return None
+    prterun_tool_uri = staticmethod(prrte.prterun_tool_uri)
+    describe_rank_failure = staticmethod(prrte.describe_rank_failure)
+    remove_stale_launcher_leftovers = staticmethod(prrte.remove_stale_launcher_leftovers)
 
     @staticmethod
     def preset_env(cmd: List[str]) -> Dict[str, str]:
         """MPI_INIT_PRESET_ENV plus the launch host's MPI version (LAUNCH_MPI_VERSION_ENV) when the launcher says it."""
         env = dict(MPI_INIT_PRESET_ENV)
-        version = _get_openmpi_version_token(cmd[0])
+        version = _get_openmpi_version_token(cmd[0]) if prrte.is_mpi_launcher(cmd[0]) else ""
         if version:
             env[LAUNCH_MPI_VERSION_ENV] = version
         return env
@@ -451,126 +387,6 @@ class LaunchedJob:
     def _is_peer_failure(m: re.Match) -> bool:
         """A stop line whose reason is MPI reporting a failed peer: the consequence of another rank's death."""
         return "MPI_ERR_PROC_FAILED" in m["reason"]
-
-    @staticmethod
-    def describe_rank_failure(launcher_stderr: str, rc: int) -> Tuple[str, str]:
-        """(message, origin) for a job a rank failed, read from prterun's own banner (its line wrapping undone):
-        which rank, on which host when prterun says, how it ended, and what happened to the other ranks."""
-        t = re.sub(r"\s+", " ", launcher_stderr)
-        tail = f"{_KILLED_OTHERS} — run tt-smi -r on every host of the job. tt-run returns {rc}."
-        if _DAEMON_LOST_BANNER in t:
-            h = re.search(r"Remote daemon: \S+ on node (\S+)", t)
-            where = h.group(1) if h else "a remote host"
-            start_error = next(
-                (
-                    line.strip()
-                    for line in launcher_stderr.splitlines()
-                    if any(e in line for e in _DAEMON_START_ERRORS) and "[tt-run]" not in line
-                ),
-                None,
-            )
-            if start_error:
-                return (
-                    f"host {where} cannot take part: its MPI daemon could not start ({start_error!r}). No rank ran. "
-                    f"Install Open MPI and PMIx on {where} at the same version as the launch host, or fix PATH and "
-                    f"LD_LIBRARY_PATH for ssh logins there. tt-run returns {rc}.",
-                    f"daemon on {where}",
-                )
-            return (
-                f"the launcher lost its daemon on {where} and ended the job (the ranks there were stopped by their "
-                f"wrappers); {tail}",
-                f"daemon on {where}",
-            )
-        x = _EXEC_FAILED.search(t)
-        if x:
-            why, exe, node, rank = x.groups()
-            return (
-                f"host {node} cannot take part: the program could not be started there ({exe}: {why}) while starting "
-                f"rank {rank}. No rank ran there and the launcher stopped the job. Sync the checkout, the build "
-                f"(tt-run-rank) and the Python environment on {node}. tt-run returns {rc}.",
-                f"rank {rank} on {node}",
-            )
-        m = re.search(r"MPI_ABORT was invoked on rank (\d+) .*?Errorcode: (-?\d+)", t)
-        if m:
-            h = re.search(rf"process rank {m.group(1)} with PID \d+ on node (\S+) calling", t)
-            where = f" on {h.group(1)}" if h else ""
-            return (
-                f"rank {m.group(1)}{where} called MPI_Abort (error code {m.group(2)}); {tail}",
-                f"rank {m.group(1)}{where}",
-            )
-        m = re.search(r"process rank (\d+) with PID (\d+) on node (\S+) exited on signal (\d+)", t)
-        if m:
-            r, pid, host, n = m.groups()
-            try:
-                name = signal.Signals(int(n)).name
-            except ValueError:
-                name = "unknown signal"
-            return f"rank {r} on {host} (pid {pid}) was killed by signal {n} ({name}); {tail}", f"rank {r} on {host}"
-        m = re.search(r"process rank (\d+) with PID (\d+) on node (\S+) exiting improperly", t)
-        if m:
-            r, pid, host = m.groups()
-            return f"rank {r} on {host} (pid {pid}) exited without calling MPI_Finalize; {tail}", f"rank {r} on {host}"
-        m = re.search(r"The first process to do so was: Process name: \[[^\]]*,(\d+)\] Exit code: (-?\d+)", t)
-        if m:
-            return f"rank {m.group(1)} exited with code {m.group(2)}; {tail}", f"rank {m.group(1)}"
-        return (
-            f"a rank failed (launcher exit {rc}) but its banner was not recognised; see the launcher output above. "
-            f"tt-run returns {rc}.",
-            "",
-        )
-
-    @staticmethod
-    def remove_stale_launcher_leftovers() -> int:
-        """Remove this user's leftovers of a killed job: unmapped /dev/shm segments older than
-        SHM_MIN_STALE_AGE_S and PRRTE session directories whose launcher is gone."""
-        host, uid, removed, now = socket.gethostname(), os.getuid(), 0, time.time()
-        # Open MPI /dev/shm segments that no live process maps.
-        mine = glob.glob(f"/dev/shm/sm_segment.{host}.{uid}.*")
-        if mine:
-            mapped = set()
-            for d in os.listdir("/proc"):
-                if not d.isdigit():
-                    continue
-                try:
-                    with open(f"/proc/{d}/maps") as fh:
-                        for line in fh:
-                            if "sm_segment." in line:
-                                mapped.add(line.rsplit(" ", 1)[1].strip())
-                except OSError:
-                    continue
-            for seg in mine:
-                if seg in mapped or not LaunchedJob._owned(seg):
-                    continue
-                try:
-                    # Uncertain ownership: a just-created segment may be a concurrent same-user job's that has not
-                    # mapped it yet (shm_open and mmap are not atomic). Sweep only one that has sat unmapped past
-                    # SHM_MIN_STALE_AGE_S, i.e. long enough that it cannot be mid-startup — a genuine leak, not a race.
-                    if now - os.path.getmtime(seg) < SHM_MIN_STALE_AGE_S:
-                        continue
-                    os.unlink(seg)
-                    removed += 1
-                except OSError:
-                    pass
-        # PRRTE session directories whose launcher pid is dead (prterun.<host>.<pid>.<uid>).
-        tmp, hosts = tempfile.gettempdir(), LaunchedJob._host_names()
-        dirs = [d for t in PRRTE_LAUNCHERS for h in hosts for d in glob.glob(f"{tmp}/{t}.{h}.*.{uid}")]
-        for d in dirs:  # this host's only: TMPDIR may be shared storage, where another host's job is alive
-            if not LaunchedJob._owned(d) or not os.path.isdir(d):
-                continue
-            try:
-                pid = int(d.rsplit(".", 2)[-2])
-            except (ValueError, IndexError):
-                continue
-            if os.path.exists(f"/proc/{pid}"):
-                continue  # the launcher is still alive: a live job owns this directory
-            shutil.rmtree(d, ignore_errors=True)
-            if not os.path.exists(d):
-                removed += 1
-        if removed:
-            logger.info(
-                f"{TT_RUN_PREFIX} removed {removed} stale launcher leftover(s) of this user (shm segments / PRRTE session dirs)"
-            )
-        return removed
 
     @staticmethod
     def _wait_gone(pidfds: List[int], timeout_s: float, wake_fd: Optional[int] = None) -> None:
@@ -684,7 +500,7 @@ class LaunchedJob:
         # or "timeout" (tt-run's --job-timeout).
         self.stop_reason: Optional[str] = None
         self.job_timeout = job_timeout  # tt-run's --job-timeout: a graceful stop at this many seconds
-        if os.path.basename(self.cmd[0]).startswith(("mpirun", "prterun", "mpiexec")):
+        if prrte.is_mpi_launcher(self.cmd[0]):
             self.cmd = self.with_mpi_init_preset_env(self.cmd)
 
     def __enter__(self) -> "LaunchedJob":
@@ -692,7 +508,7 @@ class LaunchedJob:
         self._helper, self._helper_why = find_signal_helper()
         # A prterun launcher starts with SIGTERM blocked (it keeps it so; its ranks start with it unblocked): a SIGTERM
         # sent to every process at once must not start its kill path. tt-run forces it with SIGINT instead.
-        shield = os.path.basename(self.cmd[0]).startswith(("mpirun", "prterun", "mpiexec"))
+        shield = prrte.is_mpi_launcher(self.cmd[0])
         if shield and find_tt_run_rank_executable() is None:
             logger.warning(
                 f"{TT_RUN_PREFIX} no tt-run-rank: workloads run unwrapped and cannot report rank checkpoints"
@@ -799,7 +615,7 @@ class LaunchedJob:
                 del self._stderr_tail[:-400]
                 if self._guard.relay_checkpoint(line):
                     continue
-                if _MPI_ABORT_BANNER in line:
+                if prrte.MPI_ABORT_BANNER in line:
                     self._abort_seen = True
                     self._wake()
                 if "[rank " in line:
@@ -850,7 +666,7 @@ class LaunchedJob:
 
     def _start_guard(self) -> None:
         """Start tt-run-guard next to a prterun launcher, in its own session: it stops the job if tt-run dies."""
-        if not (self.direct or os.path.basename(self.cmd[0]).startswith(("mpirun", "prterun", "mpiexec"))):
+        if not (self.direct or prrte.is_mpi_launcher(self.cmd[0])):
             return
         check_startup = bool(self.launch_timeout and self.expected_ranks)
         guard = find_tt_run_guard_executable()
@@ -1319,7 +1135,7 @@ def run_launcher(
             f"unhealthy. Run tt-smi -r on every host of the job before the next run. tt-run returns {rc}."
         )
         outcome, cause = "forced", "--timeout"
-    elif rc != 0 or _DAEMON_LOST_BANNER in launcher_stderr:  # prterun exits 0 after losing a daemon
+    elif rc != 0 or prrte.DAEMON_LOST_BANNER in launcher_stderr:  # prterun exits 0 after losing a daemon
         rc = rc or 1
         message, origin = LaunchedJob.describe_rank_failure(launcher_stderr, rc)
         logger.error(f"{TT_RUN_PREFIX} {message}")
@@ -4235,7 +4051,7 @@ def legacy_flow(
             cwd=ORIGINAL_CWD,
             job_timeout=job_timeout,
             prrte_timeout=prrte_timeout is not None,
-            launch_timeout=launch_timeout,
+            launch_timeout=None if debug_gdbserver else launch_timeout,
             expected_ranks=len(config.rank_bindings),
         )
         if rc != 0:
@@ -4871,6 +4687,8 @@ def main(
     signal.signal(signal.SIGHUP, _hangup_outside_a_job)
     global ON_PEER_EXIT
     ON_PEER_EXIT = on_peer_exit
+    if not math.isfinite(launch_timeout):
+        raise click.BadParameter("must be a finite number of seconds", param_hint="--launch-timeout")
     if not math.isfinite(stop_grace):
         raise click.BadParameter("must be a finite number of seconds", param_hint="--stop-grace")
     if job_timeout is not None and not math.isfinite(job_timeout):

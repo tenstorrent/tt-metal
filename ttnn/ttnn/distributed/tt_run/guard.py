@@ -97,6 +97,9 @@ class RankReport:
         coded = re.match(r"E(\d+) ", m["reason"])
         code = int(coded[1]) if coded else ReportCode.PROGRAM_FAILED
         rank = int(m["rank"]) if m["rank"].isdigit() else -1
+        death = re.fullmatch(r"was killed by signal (\d+) \(SIG[^)]*\)", m["reason"])
+        if death:
+            return cls(ReportCode.PROGRAM_SIGNALED, rank, m["host"], int(m["code"]), int(death[1]), message=m["reason"])
         return cls(code, rank, m["host"], int(m["code"]), message=m["reason"])
 
 

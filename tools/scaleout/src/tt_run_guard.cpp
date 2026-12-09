@@ -89,7 +89,7 @@ unsigned long long start_time(pid_t pid) {
 }
 
 // prterun's PMIx server URI for tools: the first line of <tmpdir>/prterun.<host>.<pid>.<uid>/pmix.<host>.tool.<pid>
-// (prte.<host>... for a prte launcher; ttrun.py LaunchedJob.prterun_tool_uri), empty while it is not there. Only this
+// (prte.<host>... for a prte launcher; tt_run/prrte.py prterun_tool_uri), empty while it is not there. Only this
 // user's directory and file count (by name and by owner): another user cannot point the stop at a server of theirs.
 std::string tool_uri(pid_t pid) {
     const char* tmp = std::getenv("TMPDIR");
@@ -101,7 +101,7 @@ std::string tool_uri(pid_t pid) {
     std::string uri;
     glob_t found{};
     int globbed = GLOB_NOMATCH;
-    // mpirun execs prterun, or prte when Open MPI was built against an external PRRTE (ttrun.py PRRTE_LAUNCHERS)
+    // mpirun execs prterun, or prte when Open MPI was built against an external PRRTE (tt_run/prrte.py PRRTE_LAUNCHERS)
     for (const char* launcher : {"prterun", "prte"}) {
         for (const std::string& h : {short_name, full}) {
             const std::string pattern = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/" + launcher +
@@ -259,8 +259,16 @@ int guard(int argc, char** argv) {
             if (!parse_stop_grace(argv[i + 1], grace)) {
                 return 2;
             }
-        } else if (i + 1 < argc && std::strcmp(argv[i], "--launch-timeout") == 0) {
-            launch_timeout = std::atof(argv[i + 1]);
+        } else if (std::strcmp(argv[i], "--launch-timeout") == 0) {
+            const char* value = argv[i + 1] ? argv[i + 1] : "";
+            errno = 0;
+            launch_timeout = std::strtod(value, &end);
+            if (end == value || *end != '\0' || errno == ERANGE || !std::isfinite(launch_timeout) ||
+                launch_timeout < 0) {
+                std::fprintf(
+                    stderr, "tt-run-guard: --launch-timeout requires a finite nonnegative number of seconds\n");
+                return 2;
+            }
         } else if (i + 1 < argc && std::strcmp(argv[i], "--expected-ranks") == 0) {
             expected_ranks = std::atoi(argv[i + 1]);
         }
