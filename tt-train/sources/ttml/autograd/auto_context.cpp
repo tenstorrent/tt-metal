@@ -6,6 +6,7 @@
 
 #include <optional>
 #include <sstream>
+#include <tt-logger/tt-logger.hpp>
 
 #include "core/distributed/distributed.hpp"
 #include "core/tt_profiler.hpp"
@@ -92,6 +93,16 @@ void AutoContext::close_device() {
     // Its axes and sizes were derived from the mesh being closed.
     m_parallelism_context.reset();
     m_gradient_reduce_dtype = std::nullopt;
+    if (m_sub_device_split) {
+        // Closing must finish: a device left open with a manager loaded can wedge the next run.
+        try {
+            m_sub_device_split->unload(/* force */ true);
+        } catch (const std::exception& error) {
+            log_error(
+                tt::LogAlways, "Unloading the sub-device split failed while closing the device: {}", error.what());
+        }
+        m_sub_device_split = nullptr;
+    }
     m_device = nullptr;
     // Drop the process-global fabric config that open_device_mesh may have
     // installed via enable_fabric(). Without this, fabric stays armed for
@@ -151,6 +162,28 @@ core::TTProfiler& AutoContext::get_profiler() {
         m_profiler = std::make_unique<core::TTProfiler>();
     }
     return *m_profiler;
+}
+
+void AutoContext::load_sub_devices(std::vector<tt::tt_metal::CoreRangeSet> cores) {
+    if (!m_device) {
+        throw std::runtime_error("load_sub_devices needs an open device.");
+    }
+    if (m_sub_device_split) {
+        throw std::runtime_error("A sub-device split is already loaded; unload it first.");
+    }
+    m_sub_device_split = std::make_unique<core::SubDeviceSplit>(m_device->get_device(), std::move(cores));
+}
+
+void AutoContext::unload_sub_devices() {
+    if (!m_sub_device_split) {
+        return;
+    }
+    m_sub_device_split->unload(/* force */ false);
+    m_sub_device_split = nullptr;
+}
+
+core::SubDeviceSplit* AutoContext::get_sub_device_split() {
+    return m_sub_device_split.get();
 }
 
 [[nodiscard]] core::distributed::CCLResources& AutoContext::get_ccl_resources() {

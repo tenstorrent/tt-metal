@@ -37,6 +37,7 @@ NB_MAKE_OPAQUE(ttml::serialization::NamedParameters)
 #include "core/distributed/distributed.hpp"
 #include "core/distributed/socket_manager.hpp"
 #include "core/parameter_dtype.hpp"
+#include "core/sub_devices.hpp"
 #include "core/tt_profiler.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "ttnn_fixed/distributed/tt_metal.hpp"
@@ -185,6 +186,47 @@ void py_module(nb::module_& m) {
         "gradients, such as one registered from Python, calls this first.");
 
     {
+        // Sub-device placement: see core/sub_devices.hpp.
+        struct SubDeviceScopeContext {
+            uint8_t sub_device = 0;
+            std::unique_ptr<ttml::core::SubDeviceScope> scope;
+        };
+        nb::class_<SubDeviceScopeContext>(m, "SubDeviceScope")
+            .def(
+                "__enter__",
+                [](SubDeviceScopeContext& self) -> SubDeviceScopeContext& {
+                    if (self.scope) {
+                        throw std::runtime_error(
+                            "This sub-device scope is already open; make another with ttml.core.sub_device(i).");
+                    }
+                    self.scope =
+                        std::make_unique<ttml::core::SubDeviceScope>(tt::tt_metal::SubDeviceId{self.sub_device});
+                    return self;
+                },
+                nb::rv_policy::reference)
+            .def("__exit__", [](SubDeviceScopeContext& self, const nb::args&) {
+                self.scope.reset();
+                return false;
+            });
+        m.def(
+            "sub_device",
+            [](uint8_t sub_device) { return SubDeviceScopeContext{sub_device, nullptr}; },
+            nb::arg("sub_device"),
+            "A context manager that runs ttml's device work on this thread on the given sub-device of the loaded "
+            "split.");
+        m.def(
+            "sub_core_grids",
+            &ttml::core::sub_core_grids,
+            "The cores of the sub-device this thread's ttml work runs on, or None without a split. Pass it as "
+            "sub_core_grids to ttnn ops called from Python.");
+        m.def(
+            "split_last_columns",
+            &ttml::core::split_last_columns,
+            nb::arg("device"),
+            nb::arg("columns"),
+            "Core sets for load_sub_devices: every Tensix column of `device` but the last `columns`, then the last "
+            "`columns`.");
+
         auto py_distributed = static_cast<nb::module_>(m.attr("distributed"));
         py_distributed.def("enable_fabric", &ttnn_fixed::distributed::enable_fabric);
         py_distributed.def(
