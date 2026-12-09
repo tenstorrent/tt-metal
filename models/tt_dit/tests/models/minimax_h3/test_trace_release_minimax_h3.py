@@ -6,6 +6,7 @@
 denoise names its job and its steps to the Sol-Attn schedule and refuses the LCM sampler where its step is not valid."""
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -92,13 +93,13 @@ def _denoise_until_metadata(
         sequence_length=1000,
         digest=lambda: b"",
     )
-    scheduler = SimpleNamespace(timesteps=torch.zeros(steps))
+    scheduler = SimpleNamespace(timesteps=torch.zeros(steps), step_coefficient=lambda i: 0.0)
     with expect_error(*stops):
         pm.MiniMaxH3Pipeline._denoise(
             fake,
             fake._transformer,
             layout,
-            None,
+            MagicMock(),  # the prompt: read only past `_device_metadata`
             torch.zeros(condition_rows + 4, 1),
             torch.zeros(4, 1),
             scheduler,
@@ -137,23 +138,41 @@ def test_untraced_denoise_releases_nothing(monkeypatch, expect_error):
 
 def test_a_request_the_balanced_pins_gate_turns_down_on_a_warm_rung_runs_untraced_once(monkeypatch, expect_error):
     """The table's programs at the pinned rows are not the pins', and `block_stack` captures a new trace key with no
-    prep run: the first such request at a warm rung releases the denoise traces and runs untraced, as a cold rung."""
+    prep run: the first such request at a warm rung releases the denoise traces and runs untraced, as a cold rung.
+    Once its steps have run `_denoise` marks the table's key warm (`_BucketState.warm_table`): the next is traced."""
     monkeypatch.delenv(pm._RECAPTURE_KEEPS_AUDIO_ENV, raising=False)
+    monkeypatch.setattr(pm, "ttnn", MagicMock())
+    stub, flags, traced = MagicMock(), [], []
+
+    def log(message):
+        if message.startswith("denoise breakdown"):  # the line `_denoise` logs once its steps have run
+            raise LookupError("steps ran")
+
     fake = _fake_pipeline(trace_denoise=True)
-    state, flags = fake._request_state, []
-    state.warm = True
-    fake._balanced_pins_at = lambda rung, canvas: canvas == (48, 84)
-    fake._transformer.set_balanced_rows_pins = flags.append
-    for canvas, table_warm, released in (
-        ((48, 84), False, 0),
-        ((42, 96), False, 1),
-        ((42, 96), True, 1),
-        (None, True, 1),
-    ):
-        state.warm_table = table_warm
-        _denoise_until_metadata(fake, monkeypatch, expect_error, canvas=canvas)
-        assert fake._transformer.released == released
-    assert flags == [True, False, False, True]
+    fake._request_state = MagicMock(warm=True, warm_table=False, tile_rows=False)
+    transformer = fake._transformer = MagicMock(
+        side_effect=lambda **inputs: traced.append(inputs["traced"]) or (stub, stub),
+        set_balanced_rows_pins=flags.append,
+    )
+    stubbed = "_tt_cond_video _tt_video _tt_audio _tt_timestep _tt_logical_n _tt_video_out_idx _tt_audio_out_idx"
+    vars(fake).update(
+        dict.fromkeys(f"{stubbed} _pad_host_rows _logical_length _output_indices _before_step".split(), stub),
+        _balanced_pins_at=lambda rung, canvas: canvas == (48, 84),
+        _log=log,
+        mesh_device=None,
+        use_persistent_ccl_buffers=True,
+        _index_shape_key=None,
+        _adaln_segment=lambda *args: None,
+        _timestep_inputs=lambda levels: (stub, None),
+        _step_cache=lambda *args: (None, None),
+    )
+    for canvas in ((48, 84), (42, 96), (42, 96), None):
+        _denoise_until_metadata(
+            fake, monkeypatch, expect_error, canvas=canvas, steps=1, stops=(LookupError, "steps ran")
+        )
+    assert flags == [True, False, False, True], "the gate's answer reaches the transformer; no canvas: the pins"
+    assert traced == [True, False, True, True]
+    assert transformer.release_traces.call_count == 1
 
 
 def test_release_traces_still_drops_the_audio_tpad_masks():

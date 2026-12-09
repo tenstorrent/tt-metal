@@ -183,10 +183,9 @@ class ParallelFeedForward(Module):
         Return output fractured on columns.
 
         `ff1_compute_kernel_config` (ff1's compute config for this call), `default_block_size`, `force_transpose`, the
-        frozen `matmul_config` / `num_workers_per_link` /
-        `transpose_core_grid` and `persistent_buffer_rows` are forwarded to ff1 only, for callers that have
-        measured block sizes for their ff1 shape; ff2 keeps the generic path (and its exact-shape pairs: the
-        unfused reduce-scatter's intermediate must match the op's spec).
+        frozen `matmul_config` / `num_workers_per_link` / `transpose_core_grid` and `persistent_buffer_rows` are
+        forwarded to ff1 only, for callers that have measured block sizes for their ff1 shape; ff2 keeps the generic
+        path (and its exact-shape pairs: the unfused reduce-scatter's intermediate must match the op's spec).
         """
         ff1_out = self.ff1(
             x,
