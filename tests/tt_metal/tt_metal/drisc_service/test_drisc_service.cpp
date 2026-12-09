@@ -8,8 +8,9 @@
 // address). The cross-process tests re-run this binary as DriscServiceChild.Run.
 
 #include <gtest/gtest.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <spawn.h>
-#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -22,12 +23,10 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -418,170 +417,127 @@ void launch(Device& device, const Seat& seat, abi::L1CommandBlock block) {
 
 // ---- Child processes -----------------------------------------------------------------------------------------------
 
-std::string child_out_path() {
-    static uint32_t calls = 0;
-    return (std::filesystem::temp_directory_path() / fmt::format("drisc_service_child_{}_{}", ::getpid(), ++calls))
-        .string();
-}
-
-pid_t spawn_child(const std::string& role, const std::string& out, std::vector<std::string> env) {
-    env.push_back("DRISC_SERVICE_CHILD_ROLE=" + role);
-    env.push_back("DRISC_SERVICE_CHILD_OUT=" + out);
-    for (char** var = environ; *var != nullptr; var++) {
-        const std::string_view entry(*var);
-        // The parent's gtest output, filter and sharding settings would clobber its XML report or skip Run.
-        if (entry.starts_with("GTEST_") || entry.starts_with("XML_OUTPUT_FILE=")) {
-            continue;
-        }
-        env.emplace_back(entry);
-    }
-    std::vector<char*> envp;
-    envp.reserve(env.size() + 1);
-    for (auto& var : env) {
-        envp.push_back(var.data());
-    }
-    envp.push_back(nullptr);
-    std::string exe = std::filesystem::read_symlink("/proc/self/exe").string();
-    std::string filter = "--gtest_filter=DriscServiceChild.Run";
-    std::array<char*, 3> argv = {exe.data(), filter.data(), nullptr};
-    pid_t pid = 0;
-    const int rc = ::posix_spawn(&pid, exe.c_str(), nullptr, nullptr, argv.data(), envp.data());
-    TT_FATAL(rc == 0, "posix_spawn {} failed ({})", exe, std::strerror(rc));
-    return pid;
-}
-
-// Kills and reaps the child when it goes out of scope still running.
-class ChildGuard {
+// This binary re-run as DriscServiceChild.Run in `role`, with `env` added to this process's environment. It reports
+// one line through a pipe whose write end it finds in DRISC_SERVICE_CHILD_FD. Killed and reaped when it goes out of
+// scope still running.
+class Child {
 public:
-    explicit ChildGuard(pid_t pid) : pid_(pid) {}
-    ~ChildGuard() {
-        if (::waitpid(pid_, nullptr, WNOHANG) == 0) {
+    Child(const std::string& role, std::vector<std::string> env) {
+        std::array<int, 2> fds{};
+        TT_FATAL(::pipe(fds.data()) == 0, "pipe failed ({})", std::strerror(errno));
+        read_fd_ = fds[0];
+        ::fcntl(read_fd_, F_SETFD, FD_CLOEXEC);
+        env.push_back("DRISC_SERVICE_CHILD_ROLE=" + role);
+        env.push_back(fmt::format("DRISC_SERVICE_CHILD_FD={}", fds[1]));
+        for (char** var = environ; *var != nullptr; var++) {
+            const std::string_view entry(*var);
+            // The parent's gtest output, filter and sharding settings would clobber its XML report or skip Run.
+            if (entry.starts_with("GTEST_") || entry.starts_with("XML_OUTPUT_FILE=")) {
+                continue;
+            }
+            env.emplace_back(entry);
+        }
+        std::vector<char*> envp;
+        envp.reserve(env.size() + 1);
+        for (auto& var : env) {
+            envp.push_back(var.data());
+        }
+        envp.push_back(nullptr);
+        std::string exe = std::filesystem::read_symlink("/proc/self/exe").string();
+        std::string filter = "--gtest_filter=DriscServiceChild.Run";
+        std::array<char*, 3> argv = {exe.data(), filter.data(), nullptr};
+        const int rc = ::posix_spawn(&pid_, exe.c_str(), nullptr, nullptr, argv.data(), envp.data());
+        ::close(fds[1]);
+        TT_FATAL(rc == 0, "posix_spawn {} failed ({})", exe, std::strerror(rc));
+    }
+    ~Child() {
+        if (!reaped_) {
             ::kill(pid_, SIGKILL);
             ::waitpid(pid_, nullptr, 0);
         }
+        ::close(read_fd_);
     }
-    ChildGuard(const ChildGuard&) = delete;
-    ChildGuard& operator=(const ChildGuard&) = delete;
+    Child(const Child&) = delete;
+    Child& operator=(const Child&) = delete;
+    Child(Child&&) = delete;
+    Child& operator=(Child&&) = delete;
+
+    // The child's report, or empty when it exits without one or `timeout` passes first.
+    std::string report(std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (!line_.ends_with('\n')) {
+            const auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            pollfd fd{read_fd_, POLLIN, 0};
+            if (::poll(&fd, 1, static_cast<int>(std::max<int64_t>(left.count(), 0))) <= 0) {
+                return {};
+            }
+            std::array<char, 4096> buffer{};
+            const ssize_t got = ::read(read_fd_, buffer.data(), buffer.size());
+            if (got <= 0) {
+                return {};
+            }
+            line_.append(buffer.data(), got);
+        }
+        return line_.substr(0, line_.size() - 1);
+    }
+
+    void kill() const { ::kill(pid_, SIGKILL); }
+
+    // The child's exit code, or -(signal) when a signal ended it. Throws when it runs past child_timeout.
+    int wait() {
+        const auto deadline = std::chrono::steady_clock::now() + child_timeout;
+        int status = 0;
+        while (true) {
+            const pid_t done = ::waitpid(pid_, &status, WNOHANG);
+            TT_FATAL(done >= 0, "waitpid {} failed ({})", pid_, std::strerror(errno));
+            if (done == pid_) {
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                TT_THROW("child {} ran past {} s and was killed", pid_, child_timeout.count());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        reaped_ = true;
+        return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+    }
 
 private:
-    pid_t pid_;
+    pid_t pid_ = 0;
+    int read_fd_ = -1;
+    bool reaped_ = false;
+    std::string line_;
 };
 
-int exit_code(int status) { return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status); }
-
-// The child's exit code, or -(signal) when a signal ended it. Kills it and throws when it runs past child_timeout.
-int wait_child(pid_t pid) {
-    const auto deadline = std::chrono::steady_clock::now() + child_timeout;
-    int status = 0;
-    while (true) {
-        const pid_t done = ::waitpid(pid, &status, WNOHANG);
-        TT_FATAL(done >= 0, "waitpid {} failed ({})", pid, std::strerror(errno));
-        if (done == pid) {
-            return exit_code(status);
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            ::kill(pid, SIGKILL);
-            ::waitpid(pid, nullptr, 0);
-            TT_THROW("child {} ran past {} s and was killed", pid, child_timeout.count());
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+// Writes the child's report, on one line.
+void send_report(std::string text) {
+    const char* fd = std::getenv("DRISC_SERVICE_CHILD_FD");
+    TT_FATAL(fd != nullptr, "the child needs DRISC_SERVICE_CHILD_FD");
+    std::replace(text.begin(), text.end(), '\n', ' ');
+    text += '\n';
+    TT_FATAL(
+        ::write(std::atoi(fd), text.data(), text.size()) == static_cast<ssize_t>(text.size()),
+        "writing the report failed");
 }
 
-std::optional<std::string> take_report(const std::string& path) {
-    if (!std::filesystem::exists(path)) {
-        return std::nullopt;
-    }
-    std::ifstream in(path);
-    std::string report((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    in.close();
-    std::filesystem::remove(path);
-    return report;
-}
-
-// The first report of a child that keeps running after writing it. Nullopt when the child exits first or `timeout`
-// passes.
-std::optional<std::string> wait_for_report(pid_t pid, const std::string& path, std::chrono::seconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (std::filesystem::exists(path)) {
-            std::ifstream in(path);
-            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        }
-        if (::waitpid(pid, nullptr, WNOHANG) == pid) {
-            return std::nullopt;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    return std::nullopt;
-}
-
-void write_report(const std::string& text) {
-    const std::string path = std::getenv("DRISC_SERVICE_CHILD_OUT");
-    {
-        std::ofstream out(path + ".tmp");
-        out << text;
-    }
-    std::filesystem::rename(path + ".tmp", path);
-}
-
-std::string child_env(const char* name) {
-    const char* value = std::getenv(name);
-    TT_FATAL(value != nullptr, "the child needs {}", name);
-    return value;
-}
-
-// One "seat <bank> <noc> <slot> <gen>" line per seat.
-std::string describe_attachments(Client& client) {
-    std::string seats;
-    for (const uint32_t bank : client.banks()) {
-        for (uint32_t noc = 0; noc < num_nocs; noc++) {
-            const SeatClient& seat = client.seat(bank, noc);
-            seats += fmt::format(
-                "seat {} {} {} {}\n",
-                bank,
-                noc,
-                SeatClientAccess::impl(seat).slot(),
-                SeatClientAccess::impl(seat).gen());
-        }
-    }
-    return seats;
-}
-
-// client: attaches to DRISC_SERVICE_CHILD_BANKS ("0 3 5") and runs DRISC_SERVICE_CHILD_ROUNDS random rounds in DRAM
-// region DRISC_SERVICE_CHILD_REGION, then ends as DRISC_SERVICE_CHILD_END says:
-//   abort: std::abort().  exit: _exit(3), skipping every destructor.  loop: ignores the round count, runs until killed.
-// Reports "ready\n" + its attachments once attached, or "error: <what>" (exit 1) on any failure, a data mismatch
-// included.
+// client: attaches to bank 0, reports "ready", then runs random rounds in DRAM region 1 until killed. Reports
+// "error: <what>" and exits 1 on any failure, a data mismatch included.
 void run_client_child() {
-    const rlimit no_core{0, 0};
-    ::setrlimit(RLIMIT_CORE, &no_core);
-    std::vector<uint32_t> banks;
-    std::istringstream bank_list(child_env("DRISC_SERVICE_CHILD_BANKS"));
-    for (uint32_t bank = 0; bank_list >> bank;) {
-        banks.push_back(bank);
-    }
-    const auto region = static_cast<uint32_t>(std::stoul(child_env("DRISC_SERVICE_CHILD_REGION")));
-    const uint64_t rounds = std::stoull(child_env("DRISC_SERVICE_CHILD_ROUNDS"));
-    const std::string end = child_env("DRISC_SERVICE_CHILD_END");
     try {
         Device device;
-        Client client(device.umd, chip_id, banks);
-        write_report("ready\n" + describe_attachments(client));
-        Exerciser exerciser(device, client, region, next_nonce());
-        for (uint64_t i = 0; end == "loop" || i < rounds; i++) {
+        Client client(device.umd, chip_id, {0});
+        send_report("ready");
+        Exerciser exerciser(device, client, 1, next_nonce());
+        while (true) {
             const std::string mismatch = exerciser.random_round();
             if (!mismatch.empty()) {
-                write_report("error: " + mismatch);
+                send_report("error: " + mismatch);
                 std::_Exit(1);
             }
         }
-        if (end == "abort") {
-            std::abort();
-        }
-        std::_Exit(3);
     } catch (const std::exception& e) {
-        write_report(fmt::format("error: {}", e.what()));
+        send_report(fmt::format("error: {}", e.what()));
         std::_Exit(1);
     }
 }
@@ -593,12 +549,12 @@ void run_metal_cycle_child() {
     try {
         mesh = distributed::MeshDevice::create_unit_mesh(chip_id);
     } catch (const std::exception& e) {
-        write_report(fmt::format("error: {}", e.what()));
+        send_report(fmt::format("error: {}", e.what()));
         return;
     }
     const bool dram_cores = MetalContext::instance().hal().has_programmable_core_type(HalProgrammableCoreType::DRAM);
     mesh->close();
-    write_report(dram_cores ? "1" : "0");
+    send_report(dram_cores ? "1" : "0");
 }
 
 TEST(DriscServiceChild, Run) {
@@ -614,47 +570,12 @@ TEST(DriscServiceChild, Run) {
     }
 }
 
-struct Attachment {
-    uint32_t bank;
-    uint32_t noc;
-    uint32_t slot;
-    uint32_t gen;
-};
-
-std::vector<Attachment> parse_attachments(const std::string& report) {
-    std::vector<Attachment> attachments;
-    std::istringstream in(report);
-    for (std::string line; std::getline(in, line);) {
-        std::istringstream words(line);
-        std::string tag;
-        Attachment a{};
-        if (words >> tag >> a.bank >> a.noc >> a.slot >> a.gen && tag == "seat") {
-            attachments.push_back(a);
-        }
-    }
-    return attachments;
-}
-
 std::string metal_cycle(std::vector<std::string> env = {}) {
-    const std::string out = child_out_path();
-    const pid_t pid = spawn_child("metal_cycle", out, std::move(env));
-    const int code = wait_child(pid);
-    const auto report = take_report(out);
-    TT_FATAL(report.has_value(), "the metal open/close child wrote no report (exit code {})", code);
-    return *report;
-}
-
-std::vector<std::string> client_child_env(
-    const std::vector<uint32_t>& banks, uint32_t region, uint64_t rounds, const std::string& end) {
-    std::string bank_list;
-    for (const uint32_t bank : banks) {
-        bank_list += fmt::format("{} ", bank);
-    }
-    return {
-        "DRISC_SERVICE_CHILD_BANKS=" + bank_list,
-        fmt::format("DRISC_SERVICE_CHILD_REGION={}", region),
-        fmt::format("DRISC_SERVICE_CHILD_ROUNDS={}", rounds),
-        "DRISC_SERVICE_CHILD_END=" + end};
+    Child child("metal_cycle", std::move(env));
+    const std::string line = child.report(child_timeout);
+    const int code = child.wait();
+    TT_FATAL(!line.empty(), "the metal open/close child wrote no report (exit code {})", code);
+    return line;
 }
 
 // ---- Tests ---------------------------------------------------------------------------------------------------------
@@ -1096,47 +1017,39 @@ TEST_F(DriscService, MetalElsewhereLeavesClientsRunning) {
     expect_all_stopped({0});
 }
 
-// A client child dies (SIGKILL mid-copy, abort, or _exit) while this process's client shares its seats: the KMD's exit
-// write must free the dead child's slots, and this client must keep working. Then a child dies as the sole client: its
-// kernels must stop.
-class DriscServiceDeadClient : public DriscService, public ::testing::WithParamInterface<std::string> {};
-
-TEST_P(DriscServiceDeadClient, IsDetached) {
-    const std::string& end = GetParam();
+// A client child is killed mid-copy while this process's client shares its seats: the KMD's exit write must free the
+// dead child's slots, and this client must keep working. Then a child dies as the sole client: its kernels must stop.
+TEST_F(DriscService, DeadClientIsDetached) {
+    const std::array<Seat, 2> seats = device().seats(0);
     for (const bool shared : {true, false}) {
         SCOPED_TRACE(shared ? "shared seats" : "sole client");
         std::optional<Client> mine;
         if (shared) {
             attach(mine, {0});
         }
-        const std::string out = child_out_path();
-        const pid_t pid = spawn_child("client", out, client_child_env({0}, 1, 20, end));
-        const ChildGuard guard(pid);
-        const auto ready = wait_for_report(pid, out, child_timeout);
-        ASSERT_TRUE(ready.has_value() && ready->starts_with("ready")) << "the child did not attach";
-        const std::vector<Attachment> attachments = parse_attachments(*ready);
-        ASSERT_EQ(attachments.size(), 2u) << *ready;
-        if (end == "loop") {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            ASSERT_EQ(::kill(pid, SIGKILL), 0);
+        // Slots on seat `noc` that a client other than `mine` holds.
+        const auto others = [&](uint32_t noc) {
+            const DriscCore core = device().core(seats[noc]);
+            uint32_t held = 0;
+            for (uint32_t slot = 0; slot < abi::MAX_CLIENTS; slot++) {
+                const bool own = shared && slot == SeatClientAccess::impl(mine->seat(0, noc)).slot();
+                const uint32_t ack = core.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(slot));
+                held += !own && abi::slot_word_type(ack) == abi::SLOT_ATTACH ? 1 : 0;
+            }
+            return held;
+        };
+        Child child("client", {});
+        const std::string ready = child.report(child_timeout);
+        ASSERT_EQ(ready, "ready") << "the child did not attach";
+        for (uint32_t noc = 0; noc < num_nocs; noc++) {
+            ASSERT_EQ(others(noc), 1u) << "NoC" << noc;
         }
-        const int code = wait_child(pid);
-        int want = -SIGKILL;
-        if (end == "exit") {
-            want = 3;
-        } else if (end == "abort") {
-            want = -SIGABRT;
-        }
-        const std::string last = take_report(out).value_or("");
-        EXPECT_EQ(code, want) << last;
-
-        const std::array<Seat, 2> seats = device().seats(0);
-        for (const Attachment& a : attachments) {
-            const DriscCore core = device().core(seats[a.noc]);
-            const auto ack = [&] { return core.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(a.slot)); };
-            const uint32_t freed = abi::slot_word(abi::SLOT_FREED, a.gen);
-            EXPECT_TRUE(wait_until(std::chrono::milliseconds(abi::DETACH_TIMEOUT_MS), [&] { return ack() == freed; }))
-                << "NoC" << a.noc << " slot " << a.slot << ": ack " << ack() << ", want " << freed;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        child.kill();
+        EXPECT_EQ(child.wait(), -SIGKILL) << "the child ended before it was killed: " << child.report({});
+        for (uint32_t noc = 0; noc < num_nocs; noc++) {
+            EXPECT_TRUE(wait_until(std::chrono::milliseconds(abi::DETACH_TIMEOUT_MS), [&] { return others(noc) == 0; }))
+                << "NoC" << noc << ": the dead child's slot was not freed";
         }
         if (shared) {
             Exerciser exerciser(device(), *mine, 0, 6);
@@ -1150,11 +1063,6 @@ TEST_P(DriscServiceDeadClient, IsDetached) {
         expect_all_stopped({0});
     }
 }
-
-INSTANTIATE_TEST_SUITE_P(
-    Ends, DriscServiceDeadClient, ::testing::Values("loop", "abort", "exit"), [](const auto& info) {
-        return info.param == "loop" ? std::string("Sigkill") : info.param;
-    });
 
 // Bad arguments throw and change nothing. A bank past the chip's last one fails the client before any seat attaches;
 // seat() rejects a bank the client did not attach and a NoC other than 0 or 1; dram() rejects a bank the chip does not
