@@ -19,15 +19,12 @@
 #include "ttnn/mesh_device_operation_adapter.hpp"
 #include "ttnn/operations/experimental/ccl/all_gather_async/device/all_gather_async_device_operation.hpp"
 
-// The routing index and an all-gather in one program: the all-gather (minimal default, unchanged) on its worker and
-// mux cores in the last rows of the grid, the routing index on the rows above them. The two do not depend on each
-// other, so the index is computed while the rows travel (e.g. the expert input x, gathered over the ring that the
-// routing was gathered over before).
+// The routing index and an independent all-gather in one program: the all-gather on its worker and mux cores in the
+// last rows of the grid, the routing index on the rows above them.
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
-// The all-gather (all_gather_async's minimal default, unchanged) of x into gathered on its worker and mux cores in the
-// last rows of the compute grid, as the first descriptor of a merged program (its reader and writer are kernels 0 and
-// 1: kAllGatherKernels). Returns the descriptor and the rows of the grid above it, free for the fused op.
+// The all-gather as the first descriptor of a merged program (its reader and writer are kernels 0 and 1). Returns the
+// descriptor and the grid rows above it, free for the fused op.
 struct AllGatherPart {
     tt::tt_metal::ProgramDescriptor desc;
     uint32_t free_rows = 0;

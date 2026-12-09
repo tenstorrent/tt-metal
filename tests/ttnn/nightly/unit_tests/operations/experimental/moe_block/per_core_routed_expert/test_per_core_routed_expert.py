@@ -2,12 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""per_core_routed_expert_moe (each core runs whole experts), single chip, against a torch reference.
-
-Routings: top-k of the global experts per token with Zipf-skewed expert popularity, so some local experts are hot,
-some get a few rows and some none. Each case checks every routed row (PCC and RMSE / std against fp32 torch on the
-same bf16 inputs) and that rows outside the routed regions are left as they were (a pre-filled output).
-"""
+"""per_core_routed_expert_moe on one chip against a torch reference, with Zipf-skewed expert popularity."""
 
 import pytest
 import torch
@@ -20,8 +15,7 @@ from tt_py_test_utils_common.utility_functions import is_blackhole
 SINGLE_CHIP = [pytest.param(1, {"fabric_config": ttnn.FabricConfig.DISABLED}, id="single-chip")]
 PCC_BAR = 0.9999
 RMSE_BAR = 0.01
-# SiLU-GLU's hidden activations are not bounded like SwiGLU-OAI's, and rounding them to bf16 costs a little more:
-# measured 1.05-1.08 % RMSE / std at HiFi2 (SwiGLU-OAI 0.91-0.99 %)
+# SiLU-GLU's hidden activations are unbounded, so their bf16 rounding costs a little more than SwiGLU-OAI's.
 RMSE_BAR_SILU = 0.0125
 FILL = 7.0  # output rows no expert writes keep this value
 
@@ -213,7 +207,6 @@ def test_per_core_routed_expert(mesh_device, device_params, case, activation):
 @pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_per_core_routed_expert_program_cache(mesh_device, device_params):
-    """Two routings through one cached program: the second call reads its own counts and rows."""
     entries = []
     for seed in (1, 2):
         pcc, rmse, untouched = run_case(
@@ -237,8 +230,7 @@ def test_per_core_routed_expert_program_cache(mesh_device, device_params):
 @pytest.mark.parametrize("weight_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bf16", "bf8"])
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_per_core_routed_expert_l1_tensor_alive(mesh_device, device_params, weight_dtype):
-    """An L1 tensor alive across the call (as in the model): the op's circular buffers fit below it, before and
-    after it is freed (the unit size follows the free L1, so each gets its own program)."""
+    """The op's circular buffers must fit below an L1 tensor alive across the call."""
     bars = (PCC_BAR, RMSE_BAR) if weight_dtype == ttnn.bfloat16 else (0.999, 0.05)
     case = dict(experts=96, d=256, hidden=1280, tokens=4096, top_k=6, zipf=1.2, global_stride=2)
     act = ttnn.RoutedExpertActivation.SwiGluOai
@@ -256,7 +248,6 @@ def test_per_core_routed_expert_l1_tensor_alive(mesh_device, device_params, weig
 @pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_per_core_routed_expert_hidden_slices(mesh_device, device_params):
-    """Hidden slices [0, 384) and [384, 640) give partial rows that sum to the whole-hidden output."""
     gen = torch.Generator().manual_seed(4)
     experts, d, hidden, tokens, cap = 4, 128, 640, 256, 256
     ids = zipf_routing(tokens, experts, 2, 1.0, gen)
@@ -304,7 +295,6 @@ def test_per_core_routed_expert_hidden_slices(mesh_device, device_params):
 @pytest.mark.parametrize("d", [64, 256, 1024])
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_pack_rows(mesh_device, device_params, d):
-    """moe_pack_rows: the 2 KB pages hold the rows row-major, in order (each page's bytes as a row-major view)."""
     x = torch.randn(2, 3, 96, d, generator=torch.Generator().manual_seed(2)).bfloat16()
     x_tt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
     packed = ttnn.experimental.moe_block.moe_pack_rows(x_tt)
@@ -319,7 +309,6 @@ def test_moe_pack_rows(mesh_device, device_params, d):
 @pytest.mark.parametrize("shape, split", [((1, 3, 96, 256), 1), ((1, 3, 96, 256), 2), ((5, 64, 128), 3)])
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_pack_rows_split(mesh_device, device_params, shape, split):
-    """moe_pack_rows_split: moe_pack_rows's heads [0, split) and [split, H), as two tensors."""
     x = torch.randn(*shape, generator=torch.Generator().manual_seed(3)).bfloat16()
     x_tt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
     want = ttnn.to_torch(ttnn.experimental.moe_block.moe_pack_rows(x_tt))
@@ -332,7 +321,6 @@ def test_moe_pack_rows_split(mesh_device, device_params, shape, split):
 @pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_per_core_routed_expert_packed_x(mesh_device, device_params):
-    """x as moe_pack_rows's packed rows gives the same output as row-major x, bit for bit."""
     gen = torch.Generator().manual_seed(6)
     experts, d, hidden, tokens, cap = 8, 256, 512, 320, 320
     ids = zipf_routing(tokens, experts, 2, 1.0, gen)
@@ -371,9 +359,7 @@ def test_per_core_routed_expert_packed_x(mesh_device, device_params):
     for x_in, x_tail in ((dev(x[:101], ttnn.bfloat16), dev(x[101:], ttnn.bfloat16)), (first, second)):
         outs.append(
             ttnn.to_torch(
-                ttnn.experimental.moe_block.per_core_routed_expert_moe(
-                    x_in, *rest, **kw, dispatched_buffer_tail=x_tail
-                )
+                ttnn.experimental.moe_block.per_core_routed_expert_moe(x_in, *rest, **kw, dispatched_buffer_tail=x_tail)
             )
         )
     valid = torch.zeros(experts * cap, dtype=torch.bool)

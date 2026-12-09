@@ -16,10 +16,8 @@
 #include "ttnn/mesh_device_operation_adapter.hpp"
 #include "ttnn/operations/experimental/ccl/all_gather_async/device/all_gather_async_device_operation.hpp"
 
-// The router scores and an all-gather in one program: the all-gather (minimal default, unchanged) on its worker and
-// mux cores in the last rows of the grid, the router scores on the rows above them. The two do not depend on each
-// other, so rows travel while the scores are computed (e.g. a first part of the expert input x, whose rest travels
-// with the routing index).
+// The router scores and an independent all-gather in one program: the all-gather on its worker and mux cores in the
+// last rows of the grid, the router scores on the rows above them.
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 struct MoeRouterScoresAllGatherParams {

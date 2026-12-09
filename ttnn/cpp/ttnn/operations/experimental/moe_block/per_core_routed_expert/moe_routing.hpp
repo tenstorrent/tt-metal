@@ -14,15 +14,7 @@
 #include "ttnn/operations/ccl/ccl_host_types.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
-// The routing around per_core_routed_expert_moe, all on device (no host sync), transport kept out:
-//   moe_pack_rows      x -> its rows row-major in 2 KB tile pages, for a tile transport the expert op reads directly
-//   moe_router         x -> top-k expert ids and routing weights (exact fp32 logits)
-//   moe_routing_index  ids -> the expert op's counts, region offsets and x_row_index, and each pair's output row
-//   per_core_routed_expert_moe
-//   moe_routed_combine expert output rows -> per token sum of weight * row
-// The caller moves rows between devices (e.g. all-gather x and the ids before the index, reduce-scatter after the
-// combine). With ring balancing each device also holds its ring predecessor's experts and the index moves whole
-// overloaded experts to the successor per call.
+// The routing around per_core_routed_expert_moe, all on device (no host sync). The caller moves rows between devices.
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 // Row packing (Blackhole): x [..., rows, d] bf16 TILE (rows a multiple of 32, d a multiple of 32 dividing 1024) ->
@@ -147,18 +139,11 @@ ttnn::Tensor moe_routed_combine(
     const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
 
-// moe_routed_combine and a reduce-scatter of its output in one program (Blackhole), the way
-// matmul_reduce_scatter_async pairs a matmul with it: the combine's rows are num_batches equal batches ([B, 1, T, d],
-// T = rows / B, whole tiles per ring position), written batch after batch, and reduce_scatter_minimal_async's ring
-// kernels (on their own cores in the last grid rows) reduce-scatter each batch along T over cluster_axis while the next
-// is combined. Returns the reduce-scatter's output [B, 1, T / ring, d]; bit-identical to moe_routed_combine, then
-// ttnn.reduce_scatter of [1, B, T, d] along dim 2 (same ring kernels and reduction order).
-//
-// Semaphores (the caller's): multi_device_global_semaphore (3) and barrier_semaphore must be dedicated to this op:
-// created once (ttnn.create_global_semaphore on cores covering the whole compute grid, initial value 0) and passed to
-// every call of it, never to another op. The ring kernels count on them being 0 when a call starts (the start barrier
-// is what keeps a neighbour from writing into this device's intermediate while this device still runs the op before);
-// every call leaves them at 0, but another op's counts on the same addresses would not be.
+// moe_routed_combine and a reduce-scatter of its output in one program (Blackhole): the combine writes num_batches
+// batches ([B, 1, T, d]) and the reduce-scatter reduces each along T while the next is combined. Returns
+// [B, 1, T / ring, d], bit-identical to moe_routed_combine then ttnn.reduce_scatter.
+// The semaphores must be dedicated to this op (created once over the whole compute grid, initial value 0): the ring
+// kernels count on them being 0 when a call starts, which another op's counts on the same addresses would break.
 ttnn::Tensor moe_routed_combine_reduce_scatter(
     const std::vector<ttnn::Tensor>& expert_outputs,
     const ttnn::Tensor& combine_row_index,
