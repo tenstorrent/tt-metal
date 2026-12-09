@@ -40,3 +40,14 @@ Design of the chain (chain1633.sh a e):
 Next step (exact): finish chain1633.sh/gate1633.py/fetch1633.sh/post1633.sh, stage tree-e6b750851e27 + $T/t1633 + tasks/t1633-bal.env
 on yyz2-d30u08 (change ledger entries), `ttp detach chain1633 --idle-ok "waits on the yyz2-d30u08 lock and jobs" --
 tt-project/t1633/chain1633.sh a e`, then the FIRST: note from $D/post/SEC-a.txt and $D/GATE-a.txt.
+
+## 06:14 EST: chain launched
+- `ttp detach chain1633 --idle-ok ... -- tt-project/t1633/chain1633.sh a e`, pid 3902330, log and rc in
+  tt-project/state/runs/6208/chain1633.{log,rc}; retry_when: `ttp detach --check .../state/runs/6208/chain1633.rc`.
+- Box: yyz2-d30u08 (Quad's job held it since 06:08 EST, 0 waiting; c21u08 had 1 waiting behind task 1630). Staged there:
+  t1633/{job1633.sh,drive_flash1633.py}, tasks/t1633-bal.env; tree-e6b750851e27 was already there (tt_dit .py hash equal
+  to the commit). Change ledger #8560 (undo: rm of those and of out/fl1633{a0,a,e0,e}).
+- Files to read when it ends: /home/smarton/fasth3/data/t1633/GATE-a.txt (seconds gate), post/SEC-a.txt, post/RECON-a.txt,
+  chain/*.log (the `T1633 pins` lines per arm), STAGE-a.done, STAGE-e.done, POST-a.done, POST-e.done.
+- Left: qual1633.sh for the text cell (tx10 lines of the rule file) and its labels; then touch tt-project/t1633/QUAL-READY
+  or run `T1633_CASE=<case> bash qual1633.sh <arm label> <base label>` by hand through fasth3-cpu.

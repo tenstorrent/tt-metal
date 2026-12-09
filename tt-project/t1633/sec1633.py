@@ -55,7 +55,12 @@ def main(argv):
                 continue
             seen[r.get("job")] = seen.get(r.get("job"), 0) + 1
             arm = next(
-                (n for n, l, p in arms if l == label and r["clip"].startswith((p + "-ex4s", p + "-wex4s"))), None
+                (
+                    n
+                    for n, l, p in arms
+                    if l == label and r["clip"].startswith((p + "-ex4s", p + "-wex4s", p + "-mos", p + "-wmos"))
+                ),
+                None,
             )
             if arm is None:
                 continue

@@ -1,18 +1,18 @@
 #!/bin/bash
 # Chain driver, project host side: one direct device run per stage on the lane box ($BOX), each under `ttp lock $BOX`
 # (the lock is free for others between jobs), then post1633.sh for the stage, started beside the next stage's job so
-# a slow copy never holds the next job back. It judges nothing.
-#   o: one process, base block, H3_VAE_TILE_OVERLAP=32 block, base block again (plan tokens ov32, ov64 of drive_flash1633.py)
-#   q: two processes in one job: base, then MINIMAX_H3_QKV_MM_FIDELITY=LoFi (tasks/t1633-q.env)
-#   f: two processes in one job: base, then MINIMAX_H3_FF_UP_MM_FIDELITY=LoFi (tasks/t1633-f.env)
-#   r: stage o's blocks again on another lane, for the seconds when the first take saw a loaded host
-# Usage: ttp detach chain1633 --idle-ok "waits on the lane box's jobs" -- tt-project/t1633/chain1633.sh o [q] [f]
+# a slow copy never holds the next job back. It judges nothing but the seconds gate of the rule file.
+#   a: 10 s text, two processes in one job: base (label fl1633a0), then MINIMAX_H3_AGMM_MODE=balanced (fl1633a,
+#      tasks/t1633-bal.env). Then the gate (gate1633.py -> $D/GATE-a.txt: pass when the arm saves 0.10 s a clip or more).
+#   e: 10 s first + last, the same two processes (fl1633e0, fl1633e); sent only when the gate of stage a passed.
+# Usage: ttp detach chain1633 --idle-ok "waits on the lane box's lock and jobs" -- tt-project/t1633/chain1633.sh a e
 set -uo pipefail
-P=/home/smarton/fasth3/tt-metal/tt-project; BOX=${T1633_BOX:-yyz2-c21u08}; T=/mnt/raid/smarton/fasth3-${BOX#yyz2-}
+P=/home/smarton/fasth3/tt-metal/tt-project; BOX=${T1633_BOX:-yyz2-d30u08}; T=/mnt/raid/smarton/fasth3-${BOX#yyz2-}
 H=$(cd "$(dirname "$0")" && pwd)
 D=/home/smarton/fasth3/data/t1633
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 C4=wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,ex4s-n243-f6-e-s42,ex4s-n243-f6-e-s43
+CT=wmos-n243-f6-t-s44,mos-n243-f6-t-s44,mos-n243-f6-t-s42,mos-n243-f6-t-s43
 chain_say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
 
 if [ "${1:-}" = _job ]; then
@@ -24,7 +24,7 @@ if [ "${1:-}" = _job ]; then
   [ "$mv" = "$BOX" ] || { echo "job $tag: its stage runs on $mv, not on $BOX: nothing sent"; exit 91; }
   while [ $# -ge 4 ]; do
     n=$((n + 1)); more=$4; [ "$more" = - ] && more=
-    $SSH -o ServerAliveInterval=30 $BOX $T/bin/job1633.sh flash $tag-$n $1 $2 $3 $more; r=$?
+    $SSH -o ServerAliveInterval=30 $BOX $T/t1633/job1633.sh flash $tag-$n $1 $2 $3 $more; r=$?
     if [ $r = 255 ]; then
       for _ in $(seq 42); do sleep 15; $SSH $BOX "flock -n $T/job.lock true" && break; done
     fi
@@ -69,14 +69,19 @@ post() {  # post <stage>: the lean copy, the seconds table and the picture rows 
   nohup bash $H/post1633.sh $1 > $D/chain/post-$1.log 2>&1 &
 }
 
-for st in "${@:-o}"; do
+gate() {  # the seconds gate of stage a, from the records alone
+  bash $H/fetch1633.sh fl1633a0 > $D/chain/gate-fetch.log 2>&1; bash $H/fetch1633.sh fl1633a >> $D/chain/gate-fetch.log 2>&1
+  python3 -I $H/gate1633.py $D/out fl1633a0 fl1633a > $D/GATE-a.txt.new 2>&1; mv $D/GATE-a.txt.new $D/GATE-a.txt
+  chain_say "gate: $(grep -a '^GATE' $D/GATE-a.txt | head -n 1 | cut -c1-200)"
+}
+
+for st in "${@:-a}"; do
   case $st in
-    o) send_stage_jobs o 3 fl1633 570 fl1633 $C4,ov32,$C4,ov64,$C4 -; rc=$?; [ $rc = 0 ] && post o ;;
-    q) send_stage_jobs q 3 fl1633q0,fl1633q 230 fl1633q0 $C4 - 340 fl1633q $C4 t1633-q.env; rc=$?; [ $rc = 0 ] && post q ;;
-    f) send_stage_jobs f 3 fl1633f0,fl1633f 230 fl1633f0 $C4 - 340 fl1633f $C4 t1633-f.env; rc=$?; [ $rc = 0 ] && post f ;;
-    # r: arm O's seconds taken again on a box with a load of 16 or less (the first job saw 36-46): same blocks, no post step;
-    #    only the records are fetched (the picture rows of job o1 stand)
-    r) send_stage_jobs r 2 fl1633r 570 fl1633r $C4,ov32,$C4,ov64,$C4 -; rc=$? ;;
+    a) send_stage_jobs a 3 fl1633a0,fl1633a 230 fl1633a0 $CT - 340 fl1633a $CT t1633-bal.env; rc=$?
+       [ $rc = 0 ] && { gate; post a; } ;;
+    e) if grep -q '^GATE pass' $D/GATE-a.txt 2> /dev/null; then
+         send_stage_jobs e 3 fl1633e0,fl1633e 230 fl1633e0 $C4 - 340 fl1633e $C4 t1633-bal.env; rc=$?; [ $rc = 0 ] && post e
+       else chain_say "stage e not sent: the gate of stage a did not pass"; rc=0; fi ;;
     *) chain_say "unknown stage $st"; exit 2 ;;
   esac
   echo "rc=$rc $(TZ=America/Toronto date '+%H:%M:%S EST')" > $D/STAGE-$st.done
