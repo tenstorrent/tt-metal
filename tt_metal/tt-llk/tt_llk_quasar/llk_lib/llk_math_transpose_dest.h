@@ -98,6 +98,19 @@ inline void _llk_math_transpose_dest_emit_face_write_(
 // Replay buffer depth; the 32-bit face transpose needs 48 slots as one MOP on the 4-row arch.
 constexpr std::uint32_t TRANSPOSE_DEST_REPLAY_DEPTH = 32;
 
+// Replay slots of one face read or write block, and the 4-block F1/F2 swap (read, read, write, write) with its trailing F0 write.
+constexpr std::uint32_t TRANSPOSE_DEST_FACE_BLOCK_LEN        = 2 * (ckernel::FACE_R_DIM / ELTWISE_MATH_ROWS);
+constexpr std::uint32_t TRANSPOSE_DEST_SWAP_REPLAY_LEN       = 4 * TRANSPOSE_DEST_FACE_BLOCK_LEN;
+constexpr std::uint32_t TRANSPOSE_DEST_F0_WRITE_REPLAY_START = 3 * TRANSPOSE_DEST_FACE_BLOCK_LEN;
+static_assert(TRANSPOSE_DEST_SWAP_REPLAY_LEN <= TRANSPOSE_DEST_REPLAY_DEPTH, "transpose dest F1/F2 swap recording must fit the replay buffer");
+
+// True when the face transpose records only the F1/F2 swap and the RISC issues F0 and F3; selects the recording and the run path.
+template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
+constexpr bool transpose_dest_issue_from_risc_mode()
+{
+    return TRANSPOSE_OF_FACES && EN_32BIT_DEST && 3 * 2 * TRANSPOSE_DEST_FACE_BLOCK_LEN > TRANSPOSE_DEST_REPLAY_DEPTH;
+}
+
 // Set by init when the 32-bit face transpose is issued from the RISC (4-row arch only).
 inline bool transpose_dest_issue_from_risc = false;
 
@@ -128,10 +141,10 @@ inline void _llk_math_transpose_dest_mop_config_()
         temp.set_end_op(TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
         temp.program_bank0_sw_cntl(instrn_buffer);
     }
-    else if constexpr (EN_32BIT_DEST && 3 * face_replay_len > TRANSPOSE_DEST_REPLAY_DEPTH)
+    else if constexpr (transpose_dest_issue_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>())
     {
         // F1/F2 swap (read, read, write, write) fills the buffer; the F0 read is issued directly in _llk_math_transpose_dest_.
-        load_replay_buf<0, 8 * face_moves>(
+        load_replay_buf<0, TRANSPOSE_DEST_SWAP_REPLAY_LEN>(
             []
             {
                 _llk_math_transpose_dest_emit_face_read_<true>(0, 0, ADDR_MOD_0);
@@ -199,7 +212,7 @@ inline void _llk_math_transpose_dest_init_()
     _llk_math_transpose_dest_mop_config_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
     if constexpr (ELTWISE_MATH_ROWS == 4)
     {
-        transpose_dest_issue_from_risc = TRANSPOSE_OF_FACES && EN_32BIT_DEST;
+        transpose_dest_issue_from_risc = transpose_dest_issue_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
     }
 
     // Reset all counters
@@ -227,16 +240,13 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
         if (transpose_dest_issue_from_risc)
         {
             // Same stream as the MOP of the 8-row arch: F0, F1/F2 swap (replay), F3 as F0, then clear SrcB valid.
-            constexpr std::uint32_t face_moves   = ckernel::FACE_R_DIM / ELTWISE_MATH_ROWS;
-            constexpr std::uint32_t read_len     = 2 * face_moves;
-            constexpr std::uint32_t write0_start = 6 * face_moves;
             for (std::uint32_t face = 0; face < 2; face++)
             {
                 _llk_math_transpose_dest_emit_face_read_<true>(0, 0);
-                TTI_REPLAY(write0_start, read_len, 0, 0, 0, 0);
+                TTI_REPLAY(TRANSPOSE_DEST_F0_WRITE_REPLAY_START, TRANSPOSE_DEST_FACE_BLOCK_LEN, 0, 0, 0, 0);
                 if (face == 0)
                 {
-                    TTI_REPLAY(0, 8 * face_moves, 0, 0, 0, 0);
+                    TTI_REPLAY(0, TRANSPOSE_DEST_SWAP_REPLAY_LEN, 0, 0, 0, 0);
                 }
             }
             TTI_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0);
