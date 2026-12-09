@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <span>
@@ -14,7 +15,7 @@
 #include <vector>
 
 #include <tt-metalium/workload/specification/tensor_parameter.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt_stl/small_vector.hpp>
 #include <ttnn/distributed/distributed_configs.hpp>
 
@@ -78,6 +79,17 @@ std::vector<tt::tt_metal::distributed::MeshCoordinate> extract_tensor_coordinate
     tt::tt_metal::distributed::MeshDevice* mesh_device);
 
 /**
+ * The mesh ranges a launch creates programs on: the whole mesh when every tensor has uniform storage (or there is no
+ * tensor), else the coordinates of the tensors. On a mesh that several processes share, only the coordinates this
+ * process owns.
+ * Output placement keeps using the global coordinates of extract_tensor_coordinates_impl.
+ */
+tt::tt_metal::distributed::MeshCoordinateRangeSet launch_ranges_impl(
+    const std::vector<std::reference_wrapper<const ttnn::Tensor>>& tensors,
+    tt::tt_metal::distributed::MeshDevice* mesh_device,
+    bool uniform_storage);
+
+/**
  * Which of `tensors` are backed by the same MeshTensor: for each tensor, the position of the first
  * tensor holding the same MeshTensor (its own position if none precedes it). Returns an empty
  * vector when no two tensors share a MeshTensor, so the common case allocates nothing.
@@ -113,6 +125,26 @@ bool is_recording_command_list();
 // record time would be wrong.
 void throw_if_recording_command_list(std::string_view call_name);
 
+// Calls CommandListBuilder::mark_failed() on the builder recording on the calling thread, if any.
+void mark_command_list_recording_failed();
+
+// Marks the calling thread's recording failed if the enclosing scope exits by exception, even one the caller catches.
+// A composite op that fails partway has already recorded its earlier steps.
+class MarkCommandListRecordingFailedOnThrow {
+public:
+    MarkCommandListRecordingFailedOnThrow() = default;
+    MarkCommandListRecordingFailedOnThrow(const MarkCommandListRecordingFailedOnThrow&) = delete;
+    MarkCommandListRecordingFailedOnThrow& operator=(const MarkCommandListRecordingFailedOnThrow&) = delete;
+    ~MarkCommandListRecordingFailedOnThrow() {
+        if (std::uncaught_exceptions() > uncaught_exceptions_) {
+            mark_command_list_recording_failed();
+        }
+    }
+
+private:
+    int uncaught_exceptions_ = std::uncaught_exceptions();
+};
+
 // True while TTNN command-list parameter binds are pushed on the calling thread (ttnn/command_list_params.hpp).
 bool has_active_cmd_list_binds();
 
@@ -125,13 +157,13 @@ struct CmdListProgramBindings {
 };
 
 // Adds `workload` to the CommandListBuilder recording on the calling thread instead of enqueueing it, recording as
-// TTNN command-list parameters the active binds that match `programs`. `op_owned_tensors` are the tensors the
-// workload's factory allocated for itself; lists built from the recording keep them alive.
+// TTNN command-list parameters the active binds that match `programs`. `op_owned_resources` are what the
+// workload's factory allocated for itself (tensors, GlobalSemaphores); lists built from the recording keep them alive.
 void record_to_command_list(
     std::string_view operation_name,
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     tt::tt_metal::distributed::MeshWorkload& workload,
     std::span<const CmdListProgramBindings> programs = {},
-    std::span<const std::shared_ptr<const std::vector<tt::tt_metal::MeshTensor>>> op_owned_tensors = {});
+    std::span<const std::shared_ptr<const void>> op_owned_resources = {});
 
 }  // namespace ttnn::device_operation::detail

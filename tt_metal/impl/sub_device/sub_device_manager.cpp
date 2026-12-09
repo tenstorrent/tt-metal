@@ -2,20 +2,20 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt_stl/assert.hpp>
-#include <device.hpp>
-#include <host_api.hpp>
-#include <sub_device.hpp>
-#include <sub_device_types.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt_stl/span.hpp>
 #include <algorithm>
 #include <limits>
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "llrt/hal.hpp"
 #include "dispatch/dispatch_settings.hpp"
 #include <tt_stl/strong_type.hpp>
@@ -172,6 +172,20 @@ void SubDeviceManager::set_sub_device_stall_group(ttsl::Span<const SubDeviceId> 
 }
 
 void SubDeviceManager::reset_sub_device_stall_group() { this->set_sub_device_stall_group(sub_device_ids_); }
+
+void SubDeviceManager::reset_full_grid_sub_devices(ttsl::Span<const SubDevice> sub_devices) {
+    TT_FATAL(
+        local_l1_size_ == 0 && sub_device_allocators_.size() == 1,
+        "Only the default sub-device manager can be resized to the full grid");
+    sub_devices_.assign(sub_devices.begin(), sub_devices.end());
+    sub_device_ids_.clear();
+    num_cores_ = {};
+    has_noc_mcast_txns_.clear();
+    core_go_message_mapping_.clear();
+    this->populate_sub_device_ids();
+    this->populate_num_cores();
+    this->populate_noc_data();
+}
 
 uint8_t SubDeviceManager::get_sub_device_index(SubDeviceId sub_device_id) const {
     auto sub_device_index = *sub_device_id;

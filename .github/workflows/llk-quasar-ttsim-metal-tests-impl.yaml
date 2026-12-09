@@ -1,0 +1,200 @@
+name: "[internal] LLK Quasar ttsim metal tests impl"
+# Entry points: workflow_call only. Schedule / workflow_dispatch live in llk-quasar-ttsim-metal-tests.yaml.
+
+on:
+  workflow_call:
+    inputs:
+      docker-image:
+        required: true
+        type: string
+      build-artifact-name:
+        required: true
+        type: string
+      wheel-artifact-name:
+        required: true
+        type: string
+      enable-llk-asserts:
+        required: false
+        type: boolean
+        default: false
+      seed:
+        required: false
+        type: string
+        default: ""
+        description: "Test order seed (1-99999); empty picks a new one"
+    outputs:
+      seed:
+        description: "Test order seed the run used"
+        value: ${{ jobs.load-test-matrix.outputs.seed }}
+      passed-alone:
+        description: "How many failed tests passed when rerun alone"
+        value: ${{ jobs.unit-tests-llk.outputs.passed-alone }}
+
+permissions:
+  contents: read
+
+jobs:
+  load-test-matrix:
+    runs-on: ubuntu-slim
+    outputs:
+      matrix: ${{ steps.build-matrix.outputs.matrix }}
+      sim-libs: ${{ steps.build-matrix.outputs.sim-libs }}
+      seed: ${{ steps.seed.outputs.seed }}
+    env:
+      TESTS_YAML_PATH: ./tests/pipeline_reorg/llk_quasar_ttsim_metal_tests.yaml
+    steps:
+      - name: Pick test order seed
+        id: seed
+        shell: bash
+        env:
+          INPUT_SEED: ${{ inputs.seed }}
+        run: |
+          seed="${INPUT_SEED:-$(( (RANDOM * 32768 + RANDOM) % 99999 + 1 ))}"
+          echo "Test order seed: $seed"
+          echo "seed=$seed" >> "$GITHUB_OUTPUT"
+      - name: Checkout the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          sparse-checkout: |
+            .github
+            tests/pipeline_reorg
+          sparse-checkout-cone-mode: true
+      - name: Install dependencies
+        run: pip3 install PyYAML
+      # Matrix script from upstream main, not this branch (#57555, #57579);
+      # keep after the checkout above, whose clean would delete this.
+      - name: Checkout CI actions from main
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        timeout-minutes: 20
+        with:
+          repository: tenstorrent/tt-metal  # github.repository would be the fork
+          ref: main
+          path: ci-main
+          sparse-checkout: |
+            .github/actions
+            .github/scripts
+          sparse-checkout-cone-mode: true
+      - name: Build test matrix
+        id: build-matrix
+        uses: ./ci-main/.github/actions/prepare-test-matrix
+        with:
+          tests-yaml: ${{ env.TESTS_YAML_PATH }}
+          enabled-skus: "ALL_SKUS_IN_TESTS"
+          sku-config: ./.github/sku_config.yaml
+
+  fetch-ttsim:
+    needs: load-test-matrix
+    if: ${{ needs.load-test-matrix.outputs.sim-libs != '[]' }}
+    runs-on: ubuntu-slim
+    strategy:
+      fail-fast: false
+      matrix:
+        lib: ${{ fromJson(needs.load-test-matrix.outputs.sim-libs) }}
+    concurrency:
+      group: ttsim-lib-${{ github.run_id }}-${{ matrix.lib }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout fetch-ttsim action and pinned ttsim version
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          sparse-checkout: |
+            .github/actions/fetch-ttsim
+            tt_metal/ttsim-version
+          sparse-checkout-cone-mode: false
+      - name: ⬇️  Fetch ttsim
+        uses: ./.github/actions/fetch-ttsim
+        timeout-minutes: 10
+        with:
+          lib: ${{ matrix.lib }}
+
+  unit-tests-llk:
+    needs: [load-test-matrix, fetch-ttsim]
+    if: ${{ needs.load-test-matrix.outputs.matrix != '[]' && needs.fetch-ttsim.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        test-group: ${{ fromJson(needs.load-test-matrix.outputs.matrix) }}
+    name: ${{ matrix.test-group.name }}
+    runs-on: ${{ matrix.test-group.runs_on }}
+    outputs:
+      passed-alone: ${{ steps.summary.outputs.passed-alone }}
+    env:
+      SEED: ${{ needs.load-test-matrix.outputs.seed }}
+      LOG_FILE: generated/test_logs/run_quasar_regression.log
+    container:
+      image: ${{ inputs.docker-image || 'docker-image-unresolved!' }}
+      env:
+        TT_METAL_HOME: /work
+        ARCH_NAME: quasar
+        PYTHONPATH: /work
+        LD_LIBRARY_PATH: /work/build/lib
+        LOGURU_LEVEL: INFO
+      volumes:
+        - ${{ github.workspace }}/docker-job:/work
+      options: "--label runner-mode=sim"
+    defaults:
+      run:
+        shell: bash
+        working-directory: /work
+    steps:
+      - name: 🧬 Checkout Repository
+        uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
+        timeout-minutes: 20
+        with:
+          submodules: recursive
+          path: docker-job
+      - name: ⬇️  Setup Job
+        uses: ./docker-job/.github/actions/setup-job
+        timeout-minutes: 10
+        with:
+          build-artifact-name: ${{ inputs.build-artifact-name }}
+          wheel-artifact-name: ${{ inputs.wheel-artifact-name }}
+          enable-llk-asserts: ${{ inputs.enable-llk-asserts }}
+      - name: ⬇️  Setup TTSim
+        uses: ./docker-job/.github/actions/setup-ttsim
+        timeout-minutes: 5
+        with:
+          sku: ${{ matrix.test-group.sku }}
+      - name: ${{ matrix.test-group.name }}
+        timeout-minutes: ${{ matrix.test-group.timeout }}
+        uses: ./docker-job/.github/actions/run-with-log
+        with:
+          log-file: ${{ env.LOG_FILE }}
+          run: |
+            ${{ matrix.test-group.cmd }}
+      - name: Summarize results
+        id: summary
+        if: ${{ !cancelled() }}
+        run: |
+          passed_alone=""
+          if [[ -f "$LOG_FILE" ]]; then
+            passed_alone="$(sed -n 's/^  PASSED ALONE: \([0-9]*\).*/\1/p' "$LOG_FILE" | tail -n 1)"
+          fi
+          echo "passed-alone=${passed_alone:-0}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## ${{ matrix.test-group.name }} ($(tr -d '[:space:]' < tt_metal/ttsim-version))"
+            echo ""
+            echo "Test order seed: \`$SEED\` (run the workflow with this seed to repeat the order)"
+            echo ""
+            echo '```'
+            if [[ -f "$LOG_FILE" ]] && grep -q 'REGRESSION SUMMARY' "$LOG_FILE"; then
+              sed -n '/REGRESSION SUMMARY/,$p' "$LOG_FILE"
+            else
+              echo "No summary: the runner did not finish. See the job log."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: quasar-ttsim-unit-tests-llk-logs
+          path: ${{ github.workspace }}/docker-job/generated/test_logs/
+          if-no-files-found: warn
+      - uses: tenstorrent/tt-metal/.github/actions/cleanup@main
+        if: always()

@@ -8,7 +8,7 @@
 //   llk_lib/experimental/llk_unpack_A_top32_rm.h      _llk_unpack_A_top32_rm_init_ / _
 //   llk_lib/experimental/llk_math_top32_rm.h          _llk_math_top32_rm_init_ / _
 //   sfpu/experimental/ckernel_sfpu_deepseek_top32_rm.h
-//       _top32_rm_init_ (and _top32_rm_configure_addrmod_ through it),
+//       _top32_rm_init_,
 //       _bitonic_top32_phases_steps_, _bitonic_top32_merge_, _bitonic_top32_rebuild_
 // Before this file every one of them was uncalled from tests/sources -- the only occurrence
 // of _top32_rm_init_ in the test tree was inside a comment in sort_headers_coexist_test.cpp.
@@ -120,6 +120,8 @@ inline std::uint32_t chunk_num_faces(std::uint32_t first, std::uint32_t row_elem
 static constexpr std::uint32_t ELEMENTS_PER_TILE = 32 * 32;
 
 static constexpr bool PRE_SORTED_MODE = (TOP32_MODE == 1);
+// Held mode programs ADDR_MOD_6 once per row, so every SFPU step runs with own_addrmod = false.
+static constexpr bool OWN_ADDRMOD = !TOP32_HELD_ADDRMOD;
 
 // Through the Metal wrappers the unpack branch is the wrapper's choice (Int32 src to Dest, the
 // rest through SrcA) while the math thread branches on unpack_to_dest. For the non-Int32 formats
@@ -333,12 +335,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t chunk = 0; chunk < num_tile_chunks; chunk++)
                     {
-                        // transpose_init, per api/compute/transpose.h: transpose_of_faces always;
-                        // within-face 16x16 and acc_to_dest only on the non-32-bit path, where the
-                        // unpacker does the whole 32x32 by itself (acc_to_dest with unpack_to_dest is
-                        // static_asserted out in llk_unpack_A.h). Re-run per chunk to stay in step with
-                        // the math thread's own re-init.
-                        _llk_unpack_A_init_<BroadcastType::NONE, !unpack_to_dest /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
+                        // transpose_init, per api/compute/transpose.h: transpose_of_faces always, acc_to_dest
+                        // false, within-face 16x16 only on the non-32-bit path where the unpacker does the whole
+                        // 32x32 by itself. Re-run per chunk to stay in step with the math thread's own re-init.
+                        _llk_unpack_A_init_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
                             1 /* transpose_of_faces */,
                             unpack_to_dest ? 0 : 1 /* within_face_16x16_transpose */,
                             ckernel::DEFAULT_TENSOR_SHAPE,
@@ -454,10 +454,10 @@ static constexpr bool ASCENDING  = true;
 inline void top32_phases_steps(std::uint32_t dst_tile, bool direction)
 {
 #if TOP32_VIA_WRAPPERS
-    llk_math_deepseek_top32_rm_local_sort<false /* APPROXIMATE */, is_fp32_dest_acc_en>(dst_tile, static_cast<int>(direction));
+    llk_math_deepseek_top32_rm_local_sort<false /* APPROXIMATE */, is_fp32_dest_acc_en, OWN_ADDRMOD>(dst_tile, static_cast<int>(direction));
 #else
     _llk_math_eltwise_unary_sfpu_params_(
-        ckernel::sfpu::_bitonic_top32_phases_steps_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en>,
+        ckernel::sfpu::_bitonic_top32_phases_steps_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en, OWN_ADDRMOD>,
         dst_tile,
         VectorMode::RC_custom,
         static_cast<int>(direction));
@@ -480,10 +480,14 @@ inline void top32_merge(std::uint32_t dst_tile, bool across_tiles)
 inline void top32_rebuild(std::uint32_t dst_tile, bool direction, bool skip_second)
 {
 #if TOP32_VIA_WRAPPERS
-    llk_math_deepseek_top32_rm_rebuild<false /* APPROXIMATE */, is_fp32_dest_acc_en>(dst_tile, direction, skip_second);
+    llk_math_deepseek_top32_rm_rebuild<false /* APPROXIMATE */, is_fp32_dest_acc_en, OWN_ADDRMOD>(dst_tile, direction, skip_second);
 #else
     _llk_math_eltwise_unary_sfpu_params_(
-        ckernel::sfpu::_bitonic_top32_rebuild_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en>, dst_tile, VectorMode::RC_custom, direction, skip_second);
+        ckernel::sfpu::_bitonic_top32_rebuild_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en, OWN_ADDRMOD>,
+        dst_tile,
+        VectorMode::RC_custom,
+        direction,
+        skip_second);
 #endif
 }
 
@@ -495,10 +499,10 @@ template <bool top_min>
 inline void top32_pre_sorted_prep(std::uint32_t dst_tile)
 {
 #if TOP32_VIA_WRAPPERS
-    llk_math_deepseek_top32_of_1024_rm_pre_sorted_prep<false /* APPROXIMATE */, is_fp32_dest_acc_en, top_min>(dst_tile);
+    llk_math_deepseek_top32_of_1024_rm_pre_sorted_prep<false /* APPROXIMATE */, is_fp32_dest_acc_en, top_min, OWN_ADDRMOD>(dst_tile);
 #else
     _llk_math_eltwise_unary_sfpu_params_(
-        ckernel::sfpu::_bitonic_top32_of_1024_rm_pre_sorted_prep_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en, top_min>,
+        ckernel::sfpu::_bitonic_top32_of_1024_rm_pre_sorted_prep_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en, top_min, OWN_ADDRMOD>,
         dst_tile,
         VectorMode::RC_custom,
         dst_tile);
@@ -508,10 +512,10 @@ inline void top32_pre_sorted_prep(std::uint32_t dst_tile)
 inline void top32_pre_sorted_combine(std::uint32_t dst_tile)
 {
 #if TOP32_VIA_WRAPPERS
-    llk_math_deepseek_top32_of_1024_rm_pre_sorted_combine<false /* APPROXIMATE */, is_fp32_dest_acc_en>(dst_tile);
+    llk_math_deepseek_top32_of_1024_rm_pre_sorted_combine<false /* APPROXIMATE */, is_fp32_dest_acc_en, OWN_ADDRMOD>(dst_tile);
 #else
     _llk_math_eltwise_unary_sfpu_params_(
-        ckernel::sfpu::_bitonic_top32_of_1024_rm_pre_sorted_combine_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en>,
+        ckernel::sfpu::_bitonic_top32_of_1024_rm_pre_sorted_combine_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en, OWN_ADDRMOD>,
         dst_tile,
         VectorMode::RC_custom,
         dst_tile);
@@ -521,10 +525,10 @@ inline void top32_pre_sorted_combine(std::uint32_t dst_tile)
 inline void top32_pre_sorted_final(std::uint32_t dst_tile)
 {
 #if TOP32_VIA_WRAPPERS
-    llk_math_deepseek_top32_of_1024_rm_pre_sorted_final<false /* APPROXIMATE */, is_fp32_dest_acc_en>(dst_tile);
+    llk_math_deepseek_top32_of_1024_rm_pre_sorted_final<false /* APPROXIMATE */, is_fp32_dest_acc_en, OWN_ADDRMOD>(dst_tile);
 #else
     _llk_math_eltwise_unary_sfpu_params_(
-        ckernel::sfpu::_bitonic_top32_of_1024_rm_pre_sorted_final_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en>,
+        ckernel::sfpu::_bitonic_top32_of_1024_rm_pre_sorted_final_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en, OWN_ADDRMOD>,
         dst_tile,
         VectorMode::RC_custom,
         dst_tile);
@@ -572,6 +576,31 @@ inline void copy_chunk_to_dest(std::uint32_t dst_tile, std::uint32_t num_faces, 
     else
     {
         _llk_math_top32_rm_<DST_SYNC, is_fp32_dest_acc_en, false /* unpack_to_dest */>(dst_tile, src_format, dst_format, num_faces);
+    }
+}
+
+// Held mode: ADDR_MOD_6 is programmed once after the init and restored once at the end of the row.
+inline void top32_hold_addrmod()
+{
+    if constexpr (!OWN_ADDRMOD)
+    {
+#if TOP32_VIA_WRAPPERS
+        llk_math_deepseek_top32_rm_configure_addrmod();
+#else
+        ckernel::sfpu::_top32_rm_configure_addrmod_();
+#endif
+    }
+}
+
+inline void top32_release_addrmod()
+{
+    if constexpr (!OWN_ADDRMOD)
+    {
+#if TOP32_VIA_WRAPPERS
+        llk_math_deepseek_top32_rm_restore_addrmod();
+#else
+        ckernel::sfpu::_top32_rm_restore_addrmod_();
+#endif
     }
 }
 
@@ -675,10 +704,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_math_wait_for_dest_available_<DST_SYNC>();
                 }
 
-                // _top32_rm_init_ programs this family's ADDR_MODs, MOP and REPLAY buffer. It cannot
-                // coexist with _topk_xl_init_<K, fused>() in one kernel -- they overlap in all three
-                // (measured on BH p100a: the math thread hangs) -- which is why nothing here touches
-                // the topk_xl family.
+                // _top32_rm_init_ programs this family's ADDR_MODs (each execute sets and restores ADDR_MOD_6),
+                // MOP and REPLAY buffer. It cannot coexist with _topk_xl_init_<K, fused>() in one kernel -- they
+                // overlap in all three (measured on BH p100a: the math thread hangs) -- which is why nothing here
+                // touches the topk_xl family.
                 if constexpr (PRE_SORTED_MODE)
                 {
                     // Chunk 0 seeds the running top32. The transpose init is re-run before every
@@ -695,6 +724,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>();
         ckernel::sfpu::_top32_rm_init_();
 #endif
+        top32_hold_addrmod();
 
         top32_pre_sorted_prep<false /* top_min: descending */>(VALUE_TILE);
 
@@ -743,6 +773,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>();
                     ckernel::sfpu::_top32_rm_init_();
 #endif
+                    top32_hold_addrmod();
 
                     for (std::uint32_t first = 0; first < top32_row_elements; first += ELEMENTS_PER_CHUNK)
                     {
@@ -774,6 +805,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         top32_rebuild(VALUE_TILE, DESCENDING, true /* skip_second */);
                     }
                 }
+
+                top32_release_addrmod();
 
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
