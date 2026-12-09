@@ -149,3 +149,9 @@ o569 progress and receipt, result.json.
 - Exact next step: when `tt-project/t1552/land.shas` and `land1552.done` exist, check both hashes are on
   origin/ltx-rt, the four notes went out and the page README's landing lines are filled; commit the `land.*`
   files as notes; o569 progress and receipt; `bin/fasth3-notes-paths-check`; `tp-commit --check`; result.json.
+
+## State at 20:28 EST (12-08)
+- `tt-project/t1552/message.md` is the chat message for result.json's `message`; `@SQ@` and `@L15@` take the two full landed hashes from `tt-project/t1552/land.shas` ("<square sha> <15 s sha>").
+- self_check evidence: the head's trim test, run against origin/ltx-rt's policy.py (base 891bd27dc747), fails: `1 failed in 0.56s`, `AssertionError ... policy.chroma_ramp_trim(... 'image', 107, 1344, 768, ...)` is False (the 4 s check passes on the base; the first new shape the loop reaches fails). Reviewed diff and rebased diff: same patch-id 1042b2081f4cbe37.
+- The push got past the host's load gate at about 20:25 EST and runs its checks on yyz2-c31u02 (log line 1278: h3-host-tests.sh).
+- Exact next step: unchanged (see the state at 20:23 EST): when `land.shas` and `land1552.done` exist, verify, fill message.md, commit `land.*`, o569 receipt, the two checks, result.json.
