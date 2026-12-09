@@ -17,6 +17,7 @@
 
 #include <fmt/format.h>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
@@ -131,8 +132,6 @@ std::vector<Finding> find_direction_findings(
 // The record's routers the manifest doesn't have.
 std::vector<Finding> find_pairing_findings(const RankCapture& rank_capture);
 
-json make_finding_json(const Finding& finding);
-
 template <typename T>
 std::optional<Finding> find_unknown_enumerator_finding(std::string region_path, const RegionReads<T>& reads) {
     // enchantum cannot reflect std::byte, so it has no enumerators to name.
@@ -155,3 +154,15 @@ std::optional<Finding> find_unknown_enumerator_finding(std::string region_path, 
 }
 
 }  // namespace tt::tt_fabric::decode
+
+namespace tt::tt_fabric::visualizer {
+
+// A finding as { code, severity, origin, paths, message }. Its severity and origin are its code's, looked up while
+// writing rather than held, so they can't disagree with the code. Written only: nothing reads a decoded file's
+// findings back.
+template <>
+struct Serializer<decode::Finding> {
+    static SerializedJson to_json(const decode::Finding& finding);
+};
+
+}  // namespace tt::tt_fabric::visualizer
