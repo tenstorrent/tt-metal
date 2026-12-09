@@ -124,6 +124,9 @@ class TtPi07:
         # matmul accuracy: bf16 accumulation over K=2560/10240 is the main source of prefix K/V drift
         fid = getattr(ttnn.MathFidelity, os.environ.get("PI07_MM_FIDELITY", "HiFi2"))
         self.mm_cfg = _matmul_cfg(fid, os.environ.get("PI07_MM_FP32ACC", "1") == "1")
+        # PI07_EX_MM_FIDELITY: the expert's 64-row matmuls (weights, QK^T, PV). LoFi: denoise step 8.96 -> 8.80 ms,
+        # velocity PCC 0.9961 -> 0.9956 (these matmuls are per-core compute-bound, not DRAM-bound)
+        self.ex_mm_cfg = _matmul_cfg(getattr(ttnn.MathFidelity, os.environ.get("PI07_EX_MM_FIDELITY", "LoFi")), True)
         self.norm_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi4, True)
         self.norm_ex_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi2, True)
         self.sdpa_cfg = _matmul_cfg(getattr(ttnn.MathFidelity, os.environ.get("PI07_SDPA_FIDELITY", "HiFi4")), True)
@@ -490,7 +493,7 @@ class TtPi07:
             w,
             bias=b,
             program_config=pc,
-            compute_kernel_config=ck or self.mm_cfg,
+            compute_kernel_config=ck or (self.ex_mm_cfg if x.shape[-2] == SUFFIX_ROWS else self.mm_cfg),
             dtype=ttnn.bfloat16,
             memory_config=mc,
         )
@@ -620,9 +623,9 @@ class TtPi07:
             # run QK^T -> fused scale+mask softmax -> PV as batched matmuls (80 vs 114 us, same PCC)
             rep_ = cfg.num_heads // cfg.num_kv_heads
             qs = ttnn.reshape(q, (1, cfg.num_kv_heads, rep_ * q.shape[-2], cfg.head_dim))
-            sc = ttnn.matmul(qs, k, transpose_b=True, compute_kernel_config=self.mm_cfg, memory_config=mc)
+            sc = ttnn.matmul(qs, k, transpose_b=True, compute_kernel_config=self.ex_mm_cfg, memory_config=mc)
             sc = ttnn.transformer.attention_softmax_(sc, head_size=int(cfg.query_pre_attn_scalar), attention_mask=mask)
-            a = ttnn.matmul(sc, v, program_config=self._pc_pv(sc), compute_kernel_config=self.mm_cfg, memory_config=mc)
+            a = ttnn.matmul(sc, v, program_config=self._pc_pv(sc), compute_kernel_config=self.ex_mm_cfg, memory_config=mc)
             a = ttnn.reshape(a, (1, cfg.num_heads, q.shape[-2], cfg.head_dim))
             o = self._linear(ttnn.experimental.nlp_concat_heads(a, memory_config=mc), L["o"])
             return o, kv
