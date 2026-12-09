@@ -36,6 +36,9 @@ static constexpr uint32_t LAP_HIST_MANTISSA_BITS = 5;
 static constexpr uint32_t LAP_HIST_MIN_EXP = 8;
 static constexpr uint32_t LAP_HIST_OCTAVES = 16;
 static constexpr uint32_t LAP_HIST_BINS = LAP_HIST_OCTAVES << LAP_HIST_MANTISSA_BITS;
+// Raw durations of the first LAP_LOG_CAPACITY laps (cycles), after the histogram.
+static constexpr uint32_t LAP_LOG_BASE_WORD_INDEX = 2048;
+static constexpr uint32_t LAP_LOG_CAPACITY = 2048;
 
 static_assert(sizeof(PerConfigResult) == 8, "PerConfigResult must be 8 bytes (2 words)");
 
@@ -95,10 +98,14 @@ struct DynamicMemoryRegion {
  */
 struct CommonMemoryMap {
     // Constants for memory region sizes
-    static constexpr uint32_t RESULT_BUFFER_SIZE = 0x2000;  // 8KB: words 1024+ hold a stream sender's lap histogram
+    // 16KB: words 1024+ hold a stream sender's lap histogram, words 2048+ its raw lap log
+    static constexpr uint32_t RESULT_BUFFER_SIZE = 0x4000;
     static_assert(
-        (LAP_HIST_BASE_WORD_INDEX + LAP_HIST_HEADER_WORDS + LAP_HIST_BINS) * sizeof(uint32_t) <= RESULT_BUFFER_SIZE,
-        "The lap histogram must fit in the result buffer");
+        LAP_HIST_BASE_WORD_INDEX + LAP_HIST_HEADER_WORDS + LAP_HIST_BINS <= LAP_LOG_BASE_WORD_INDEX,
+        "The lap histogram must end before the lap log");
+    static_assert(
+        (LAP_LOG_BASE_WORD_INDEX + LAP_LOG_CAPACITY) * sizeof(uint32_t) <= RESULT_BUFFER_SIZE,
+        "The lap log must fit in the result buffer");
     static constexpr uint32_t LOCAL_ARGS_BUFFER_SIZE = 0x8000;      // 32KB
     static constexpr uint32_t KERNEL_CONFIG_BUFFER_SIZE = 0x10000;  // 64KB (to accommodate big meshes)
     static constexpr uint32_t MUX_LOCAL_ADDRESSES_SIZE = 0x400;     // 1KB

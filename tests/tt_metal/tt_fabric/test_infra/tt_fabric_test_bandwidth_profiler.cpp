@@ -12,12 +12,16 @@
 #include <tt-logger/tt-logger.hpp>
 #include "impl/context/metal_context.hpp"
 #include "tests/tt_metal/tt_fabric/test_infra/tt_fabric_test_constants.hpp"
+#include <algorithm>
 #include <cmath>
+#include <string>
 
 namespace {
 
 // Summary of a stream sender's lap-time histogram (LapHistogram in kernels/tt_fabric_test_kernels_utils.hpp), in
-// cycles. Percentiles interpolate linearly inside a bin; underflow and overflow laps count at the range edges.
+// cycles. When every lap fits in the raw lap log, percentiles are exact order statistics of the log (linear
+// between neighbours); otherwise they interpolate linearly inside a histogram bin, and underflow and overflow laps
+// count at the range edges.
 struct LapTimeStats {
     uint32_t laps = 0;
     uint32_t min = 0;
@@ -29,6 +33,8 @@ struct LapTimeStats {
     double p999 = 0;
     uint32_t underflow = 0;
     uint32_t overflow = 0;
+    bool from_log = false;
+    std::vector<uint32_t> log;  // raw lap durations, first min(laps, LAP_LOG_CAPACITY) laps
 };
 
 LapTimeStats lap_time_stats(const std::vector<uint32_t>& words) {
@@ -45,6 +51,27 @@ LapTimeStats lap_time_stats(const std::vector<uint32_t>& words) {
     stats.mean = static_cast<double>(sum) / stats.laps;
     stats.underflow = words[base + 5];
     stats.overflow = words[base + 6];
+    const size_t logged = std::min<size_t>(stats.laps, ft::LAP_LOG_CAPACITY);
+    if (words.size() >= ft::LAP_LOG_BASE_WORD_INDEX + logged) {
+        const auto first = words.begin() + ft::LAP_LOG_BASE_WORD_INDEX;
+        stats.log.assign(first, first + logged);
+    }
+    if (stats.log.size() == stats.laps) {
+        std::vector<uint32_t> sorted = stats.log;
+        std::sort(sorted.begin(), sorted.end());
+        const auto exact = [&](double q) {
+            const double rank = q * static_cast<double>(sorted.size() - 1);
+            const size_t low = static_cast<size_t>(rank);
+            const size_t high = std::min(low + 1, sorted.size() - 1);
+            return sorted[low] + (rank - static_cast<double>(low)) * (static_cast<double>(sorted[high]) - sorted[low]);
+        };
+        stats.from_log = true;
+        stats.p50 = exact(0.50);
+        stats.p90 = exact(0.90);
+        stats.p99 = exact(0.99);
+        stats.p999 = exact(0.999);
+        return stats;
+    }
     const uint32_t* bins = words.data() + base + ft::LAP_HIST_HEADER_WORDS;
     const auto bin_low = [](uint32_t bin) {
         const uint32_t exponent = ft::LAP_HIST_MIN_EXP + (bin >> ft::LAP_HIST_MANTISSA_BITS);
@@ -379,7 +406,8 @@ void BandwidthProfiler::read_performance_results(
                         log_info(
                             tt::LogTest,
                             "LAPHIST device={} core={} laps={} mhz={:.0f} min_us={:.3f} p50_us={:.3f} p90_us={:.3f} "
-                            "p99_us={:.3f} p999_us={:.3f} max_us={:.3f} mean_us={:.3f} underflow={} overflow={}",
+                            "p99_us={:.3f} p999_us={:.3f} max_us={:.3f} mean_us={:.3f} underflow={} overflow={} "
+                            "src={}",
                             device.device_node_id,
                             core,
                             lap.laps,
@@ -392,7 +420,24 @@ void BandwidthProfiler::read_performance_results(
                             us(lap.max),
                             us(lap.mean),
                             lap.underflow,
-                            lap.overflow);
+                            lap.overflow,
+                            lap.from_log ? "log" : "hist");
+                        // Raw lap durations in cycles, for offline analysis (exact means, time series).
+                        std::string cycles;
+                        cycles.reserve(lap.log.size() * 7);
+                        for (const uint32_t c : lap.log) {
+                            if (!cycles.empty()) {
+                                cycles += ',';
+                            }
+                            cycles += std::to_string(c);
+                        }
+                        log_info(
+                            tt::LogTest,
+                            "LAPLOG device={} core={} n={} cycles={}",
+                            device.device_node_id,
+                            core,
+                            lap.log.size(),
+                            cycles);
                     }
                 } else {
                     log_debug(tt::LogTest, "{}", counters);

@@ -100,16 +100,21 @@ inline void write_stream_counters(
 // last packet is handed to the router). Header words: laps, min, max, sum (u64), underflow, overflow, reserved; then
 // LAP_HIST_BINS counts. Bins are HDR style: octave [2^e, 2^(e+1)) for e in [LAP_HIST_MIN_EXP, +LAP_HIST_OCTAVES),
 // split into 2^LAP_HIST_MANTISSA_BITS equal bins (~2% wide). Must match tt_fabric_test_memory_map.hpp.
+// The bins are too coarse for sub-2% shifts, so the first LAP_LOG_CAPACITY lap durations (cycles) are also logged
+// raw from word LAP_LOG_BASE_WORD_INDEX; the host takes exact percentiles from the log when every lap fits.
 static constexpr uint32_t LAP_HIST_BASE_WORD_INDEX = 1024;
 static constexpr uint32_t LAP_HIST_HEADER_WORDS = 8;
 static constexpr uint32_t LAP_HIST_MANTISSA_BITS = 5;
 static constexpr uint32_t LAP_HIST_MIN_EXP = 8;   // 256 cycles
 static constexpr uint32_t LAP_HIST_OCTAVES = 16;  // up to 2^24 cycles
 static constexpr uint32_t LAP_HIST_BINS = LAP_HIST_OCTAVES << LAP_HIST_MANTISSA_BITS;
+static constexpr uint32_t LAP_LOG_BASE_WORD_INDEX = 2048;
+static constexpr uint32_t LAP_LOG_CAPACITY = 2048;
 
 // Counts land in the result buffer (cleared by clear_test_results); min, max and sum stay local until finish().
 struct LapHistogram {
     tt_l1_ptr uint32_t* words;
+    tt_l1_ptr uint32_t* log;
     uint64_t lap_start = 0;
     uint64_t sum = 0;
     uint32_t laps = 0;
@@ -119,7 +124,8 @@ struct LapHistogram {
     uint32_t overflow = 0;
 
     explicit LapHistogram(uint32_t result_buffer_base) :
-        words(reinterpret_cast<tt_l1_ptr uint32_t*>(result_buffer_base) + LAP_HIST_BASE_WORD_INDEX) {}
+        words(reinterpret_cast<tt_l1_ptr uint32_t*>(result_buffer_base) + LAP_HIST_BASE_WORD_INDEX),
+        log(reinterpret_cast<tt_l1_ptr uint32_t*>(result_buffer_base) + LAP_LOG_BASE_WORD_INDEX) {}
 
     FORCE_INLINE void start(uint64_t now) { lap_start = now; }
 
@@ -128,6 +134,9 @@ struct LapHistogram {
         const uint64_t elapsed = now - lap_start;
         lap_start = now;
         const uint32_t cycles = elapsed > 0xFFFFFFFFull ? 0xFFFFFFFF : static_cast<uint32_t>(elapsed);
+        if (laps < LAP_LOG_CAPACITY) {
+            log[laps] = cycles;
+        }
         laps++;
         sum += cycles;
         min = cycles < min ? cycles : min;
