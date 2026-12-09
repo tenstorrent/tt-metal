@@ -196,6 +196,7 @@ def test_free_prepared_frees_the_expander_matrices_too(monkeypatch):
     monkeypatch.setattr(ttnn, "deallocate", lambda t: freed.append(t))
     qp = object.__new__(qsa_prefill.QsaPrefill)
     qp._prep, qp._expm = {(0, 64): {"tp": 64}}, {512: "E512", 1024: "E1024"}
+    qp._store = qsa_prefill.PrepStore()  # P4: the rows path's per-chunk tables live in the store (empty here)
     qp.free_prepared()
     assert freed == ["E512", "E1024"] and qp._prep == {} and qp._expm == {}
 

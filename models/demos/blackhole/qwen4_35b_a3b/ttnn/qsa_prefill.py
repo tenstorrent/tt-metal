@@ -17,19 +17,47 @@ still written). ``forward`` raises beyond ``DENSE_CTX`` = 2051 unless ``sparse``
 """
 from __future__ import annotations
 
+import os
 import time
 
 import numpy as np
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_rows as rw
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import DTYPES, dm
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import DRAM, TILE, _rope
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import DRAM, TILE, _rope, _u32
 
 DENSE_CTX = 2051  # last context length whose selection is "everything"
 MASK_NEG = -1.0e9
 BIG = float(2**30)  # exactly representable in bf16
 BLK_COLS = 4096  # block-mask width: valid block ids < 4096 (ctx <= 16384); the sentinel 0xFFFFFFFF & 4095 lands on the unused column 4095
+ROWS_ENV = "QWEN4_PF_QSA_ROWS"  # P4: 1 = the sparse regime attends through ``sparse_sdpa`` index ROWS (ttnn/qsa_rows.py) instead of the composite mask (default 0 = the shipped composite)
+ROWS_SUB_ENV = "QWEN4_PF_ROWS_SUB"  # rows per score / top-k / sparse_sdpa call of the rows path (multiple of 32; default qsa_rows.choose_sub_rows)
+
+
+def rows_enabled() -> bool:
+    return os.environ.get(ROWS_ENV, "0") == "1"
+
+
+def rows_kwargs(keep_prep: bool) -> dict:
+    """``QsaPrefill`` kwargs of the P4 rows path from the environment ({} = off, the shipped composite): ``QWEN4_PF_QSA_ROWS=1`` [+ ``QWEN4_PF_ROWS_SUB``].  The rows tables are request-bound (the lane's pages): they are freed
+    with every chunk, so ``QWEN4_SP4_KEEP_PREP=1`` (tables kept across requests) is refused."""
+    if not rows_enabled():
+        return {}
+    if keep_prep:
+        raise ValueError(
+            f"{ROWS_ENV}=1 with QWEN4_SP4_KEEP_PREP=1: the rows tables are request-bound and cannot be kept across requests"
+        )
+    sub = int(os.environ.get(ROWS_SUB_ENV, "0") or 0)
+    if sub and (sub % TILE or sub < TILE):
+        raise ValueError(f"{ROWS_SUB_ENV}={sub} must be a multiple of {TILE}")
+    return {"rows": True, **({"sub_rows": sub} if sub else {})}
+
+
+def rows_sub_rows(tp: int, block_rows: int, sub: int | None = None) -> int:
+    """Rows per score / top-k / sparse_sdpa call of the rows path: the constructor value, else ``QWEN4_PF_ROWS_SUB``, else the score-budget choice (``qsa_rows.choose_sub_rows``)."""
+    return sub or int(os.environ.get(ROWS_SUB_ENV, "0") or 0) or rw.choose_sub_rows(tp, block_rows)
 
 
 def _dram(x):
@@ -120,17 +148,33 @@ def sparse_kvl(p0: int, t: int, ratio: int = 4) -> int:
     return _ceil(max((p0 + t) // ratio, (p0 - p0 % TILE) // ratio + 1), TILE)
 
 
-def chunk_violation(p0: int, t: int, ctx: int, ratio: int = 4, topk: int = 512) -> str | None:
+def chunk_violation(
+    p0: int, t: int, ctx: int, ratio: int = 4, topk: int = 512, rows: bool | None = None, sdpa_chunk: int = 256
+) -> str | None:
     """Host replay of every device-op precondition a QSA prefill chunk (positions p0 .. p0 + t - 1, pool of ``ctx`` rows) can break, as the C++ validations state them (None = the chunk is fine):
     ``prepare`` (pool bound, block-mask width, >= topk compressed rows) and, in the sparse regime, ``indexer_score_dsa`` (chunk_start tile-aligned, chunk_start < T * ratio, 0 < kv_len <= T, kv_len tile-aligned,
     chunk_start < kv_len * ratio: indexer_score_device_operation.cpp ``validate_chunk_start`` / ``validate_runtime_values``) and ``topk_large_indices`` (k % 16 == 0, 0 < valid_length <= row width).
     A violation is a TT_FATAL on the device (the whole EngineCore dies), so the server asks this before it touches a lane (``adapter.prefill_admissible``).
+    ``rows`` (P4, None = ``QWEN4_PF_QSA_ROWS``): the rows path has no block mask, so no 12-bit block-id bound; it needs a 32-aligned chunk start (``qsa_rows.rows_violation``).
     """
     if p0 + t > ctx - 1:
         return f"chunk positions {p0}..{p0 + t - 1} exceed the pool (ctx {ctx})"
     if p0 + t <= DENSE_CTX:
         return None  # dense regime: no indexer / topk
     block_rows = ctx // ratio + TILE  # T of the index cache (QsaShape.block_rows)
+    if rows_enabled() if rows is None else rows:
+        why = rw.rows_violation(p0, t, ctx)
+        if why:
+            return why
+        if topk % 16 or topk > block_rows:
+            return f"topk_large_indices k {topk}: multiple of 16 and <= the row width {block_rows} required"
+        tp = _ceil(t, sdpa_chunk) if t > sdpa_chunk else _ceil(t, TILE)
+        sub = rows_sub_rows(tp, block_rows)
+        if sub % TILE or sub < TILE:
+            return f"rows path: sub-block rows {sub} must be a multiple of {TILE}"
+        return rw.plan_violation(
+            p0, tp, sub, ctx
+        )  # every sparse sub-block starts at position >= 2048 (>= 512 complete blocks); the rest is the padded chunk against the pool end
     if block_rows >= BLK_COLS:
         return f"sparse regime: {block_rows} compressed rows do not fit the {BLK_COLS}-column block mask"
     kvl, start = sparse_kvl(p0, t, ratio), p0 - p0 % TILE
@@ -155,6 +199,10 @@ class PrepStore:
     def __init__(self):
         self.prep: dict = {}
         self.expm: dict = {}
+        self.rows: dict = (
+            {}
+        )  # P4: per-chunk tables of the rows path, keyed (p0, t, user, id(row map)): they depend on the REQUEST's pages, so they never outlive the chunk (KEEP_PREP is refused with rows)
+        self.rows_builds = self.rows_hits = 0
         self.sig = self.cos = self.sin = None
         self.builds = (
             self.hits
@@ -199,6 +247,8 @@ def sparse_table_bytes(p0: int, t: int, *, ctx: int, sdpa_chunk: int = 256, rati
 
 
 class QsaPrefill:
+    rows, sub_rows = False, None  # P4 class defaults (the instance values are set by ``__init__``)
+
     def __init__(
         self,
         dev,
@@ -220,6 +270,8 @@ class QsaPrefill:
         expand="matmul",
         glue="nlp",
         store: PrepStore | None = None,
+        rows: bool = False,
+        sub_rows: int | None = None,
     ):
         """``chain`` = the QsaChipStock whose pool this prefill fills; ``w`` = the chip's QsaWeights shard (same host weights the chain was built from);
         cos_tab / sin_tab [positions, rope] bf16 (the chain's StepInputs tables)."""
@@ -293,6 +345,10 @@ class QsaPrefill:
         )
         self.sdpa_chunk = sdpa_chunk
         self.sparse = sparse  # True: contexts beyond DENSE_CTX run the top-512-block selection (indexer_score_dsa + topk + scatter mask)
+        # P4: True = the sparse regime attends through sparse_sdpa index ROWS (no [tp, lk] composite tables, no 12-bit block ids, no history read-back); ``sub_rows`` = rows per score / top-k / sdpa call (None: qsa_rows.choose_sub_rows)
+        if sub_rows is not None and (sub_rows % TILE or sub_rows < TILE):
+            raise ValueError(f"sub_rows {sub_rows} must be a multiple of {TILE}")
+        self.rows, self.sub_rows = bool(rows) and bool(sparse), sub_rows
         self._store.claim(self._sig(), cos_tab, sin_tab)
         self.idx_kw = (
             {}
@@ -331,6 +387,8 @@ class QsaPrefill:
             self.sdpa_chunk,
             self.expand,
             self.sparse,
+            self.rows,
+            self.sub_rows,
             id(self.dev),
         )
 
@@ -386,7 +444,15 @@ class QsaPrefill:
         )
         sparse_mode = self.sparse and p0 + t > DENSE_CTX
         if (
-            p0 > 0 and not sparse_mode
+            sparse_mode and self.rows
+        ):  # P4: no composite tables at all; the index rows are built per sub-block from the top-k ids (``_rows_tables`` holds the request's tail / dense tables)
+            why = rw.rows_violation(p0, t, s.ctx)
+            if why:
+                raise ValueError(why)
+            prep["rows"] = True
+            sparse_mode = False
+        if (
+            p0 > 0 and not sparse_mode and not prep.get("rows")
         ):  # rectangular mask over the history keys (causal: key j visible to query i iff j <= p0 + i)
             lk = self.kv_rows(p0, t)
             qi = torch.arange(tp).reshape(-1, 1) + p0
@@ -515,6 +581,13 @@ class QsaPrefill:
             return ttnn.slice(ch.kv, (0, user, 0, 0), (1, user + 1, lk, self.kv_cols), memory_config=DRAM)
         return self._gather_rows(ch.kv, self.rm.read_rows(user, np.arange(lk)), self.kv_cols)
 
+    def free_rows(self):
+        """The rows path's per-chunk tables (request-bound: pages, user): freed with every chunk (``Sp4Ops.end_chunk``) and every ``free_prepared``, vision or not."""
+        for key in list(self._store.rows):
+            for v in self._store.rows.pop(key).values():
+                if isinstance(v, ttnn.Tensor):
+                    ttnn.deallocate(v)
+
     def free_prepared(self, vision_only: bool = False):
         """Free the lazily created per-(p0, t) tables and the per-key expander matrices (both are persistent device tensors created at the first use of a new chunk shape).
         ``vision_only``: only the request-specific tables of an image request (key of length 3)."""
@@ -522,6 +595,7 @@ class QsaPrefill:
             for v in self._prep.pop(key).values():
                 if isinstance(v, ttnn.Tensor):
                     ttnn.deallocate(v)
+        self.free_rows()
         if not vision_only:
             for v in self._expm.values():
                 ttnn.deallocate(v)
@@ -610,6 +684,7 @@ class QsaPrefill:
         s, T = self.s, self.t
         pr = self.prepare(p0, t, vision=vision)
         sparse_mode = "kvl" in pr
+        rows_mode = bool(pr.get("rows"))  # P4: sparse_sdpa index rows (``rows_attention``) instead of the composite
         tp, m, n, nb, b0, nbp = pr["tp"], pr["m"], pr["n"], pr["nb"], pr["b0"], pr["nbp"]
         rm, tile = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
         qh, hd, idm, ih = s.q_heads, s.head_dim, s.idx_dim, s.idx_heads
@@ -633,7 +708,7 @@ class QsaPrefill:
                 ttnn.deallocate(qkv_)
                 T["gate"] = sl(y, qd + 2 * hd, 2 * qd + 2 * hd)
                 T["rk"] = sl(y, 2 * qd + 2 * hd + ih * idm, 2 * qd + 2 * hd + (ih + 1) * idm)
-                if sparse_mode:
+                if sparse_mode or rows_mode:
                     T["iq"] = sl(y, 2 * qd + 2 * hd, 2 * qd + 2 * hd + ih * idm)
                 self._free("y")
                 return
@@ -645,7 +720,7 @@ class QsaPrefill:
             T["q8"] = ttnn.to_layout(q, tile, memory_config=DRAM)
             T["gate"] = ttnn.to_layout(ttnn.reshape(gt, (1, 1, tp, qd)), tile, memory_config=DRAM)
             T["k"], T["v"], T["rk"] = sl(y, o_k, o_v), sl(y, o_v, o_v + hd), sl(y, o_ik, o_qg)
-            if sparse_mode:
+            if sparse_mode or rows_mode:
                 T["iq"] = sl(y, 0, o_ik)
             for x in (qg, q, gt):
                 ttnn.deallocate(x)
@@ -766,15 +841,18 @@ class QsaPrefill:
             """Index queries of the chunk: 4 heads x 128, zero-centred rms_norm, RoPE at the token position (as the decode chain's index_q); ``r0`` zero rows
             in front put row 0 on a 32-aligned position."""
             r = ttnn.to_layout(T["iq"], rm, memory_config=DRAM)
-            if pr["sq"] != tp:
-                r = ttnn.pad(r, [(0, 0), (0, 0), (pr["r0"], pr["sq"] - tp - pr["r0"]), (0, 0)], 0.0, memory_config=DRAM)
-            r = ttnn.reshape(r, (1, pr["sq"], ih, idm))
+            sq_ = pr.get(
+                "sq", tp
+            )  # rows chunk: r0 = 0 (32-aligned chunk start), sq = tp, the index queries sit at the chunk's own positions
+            if sq_ != tp:
+                r = ttnn.pad(r, [(0, 0), (0, 0), (pr["r0"], sq_ - tp - pr["r0"]), (0, 0)], 0.0, memory_config=DRAM)
+            r = ttnn.reshape(r, (1, sq_, ih, idm))
             r = ttnn.permute(r, (0, 2, 1, 3), memory_config=DRAM)
             q4 = ttnn.to_layout(r, tile, memory_config=DRAM)
             n_ = ttnn.rms_norm(
                 q4, epsilon=self.eps, weight=ch.g_iq, memory_config=DRAM, compute_kernel_config=self.ckc_norm
             )
-            T["iqr"] = _rope(n_, pr["cos_i"], pr["sin_i"], ih, s.rope)
+            T["iqr"] = _rope(n_, pr.get("cos_i", pr["cos"]), pr.get("sin_i", pr["sin"]), ih, s.rope)
             for x in (r, q4, n_):
                 ttnn.deallocate(x)
             self._free("iq")
@@ -925,9 +1003,68 @@ class QsaPrefill:
                 ttnn.deallocate(x)
             self._free("rk")
 
+        def rows_attention():
+            """P4: the sparse regime through ``sparse_sdpa`` index rows, in sub-blocks of ``n`` rows: [dense rows: the host table of positions 0..p] | [score -> top-512 -> physical token rows + tail] -> sparse_sdpa over the
+            flat pool (no history read-back, no mask) -> the 8 live heads of the 32-head output; the blocks are concatenated back to [1,8,tp,256] TILE for ``gate_mul``.
+            """
+            q8 = T["q8r"]
+            rp = self._rows_tables(p0, t, user, tp)
+            plan = rp["plan"]
+            outs = []
+            for blk in plan:
+                qb = (
+                    q8
+                    if blk.n == tp
+                    else ttnn.slice(q8, (0, 0, blk.a, 0), (1, qh, blk.a + blk.n, hd), memory_config=DRAM)
+                )
+                sq = self._rows_query(qb, rp["q_zero", blk.n])
+                if qb is not q8:
+                    ttnn.deallocate(qb)
+                idx, owned = self._rows_index(T["iqr"], blk, p0, user, rp)
+                if "rows" in self.tap:
+                    self.dbg.setdefault("rows", []).append((blk, ttnn.to_torch(idx)))
+                att = ttnn.transformer.sparse_sdpa(
+                    sq,
+                    ch.kv_flat,
+                    idx,
+                    hd,
+                    kv_format=ttnn.transformer.SparseKVFormat.BF16,
+                    scale=hd**-0.5,
+                    k_chunk_size=rw.k_chunk(),
+                    compute_kernel_config=ch.ckc_sdpa,
+                )  # [1,32,n,hd] RM: rows of the 8 live heads + 24 zero-query heads
+                ttnn.deallocate(sq)
+                if owned:  # a dense block's rows are the chunk table (shared by the layers)
+                    ttnn.deallocate(idx)
+                a8 = ttnn.slice(att, (0, 0, 0, 0), (1, qh, blk.n, hd), memory_config=DRAM)
+                ttnn.deallocate(att)
+                outs.append(ttnn.to_layout(a8, tile, memory_config=DRAM))
+                ttnn.deallocate(a8)
+            T["att"] = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2, memory_config=DRAM)
+            if len(outs) > 1:
+                for x in outs:
+                    ttnn.deallocate(x)
+            if "att" in self.tap:
+                self.dbg["att"] = ttnn.to_torch(T["att"])
+            if "q8r" in self.tap:
+                self.dbg["q8r"] = ttnn.to_torch(q8)
+            self._free("q8r", "kr", "v", "iqr")
+
         sparse_steps = (
             [("index_q", index_q), ("score", score), ("topk", topk), ("block_mask", block_mask)] if sparse_mode else []
         )
+        if rows_mode:
+            return [
+                ("proj", proj),
+                ("qkv", qkv),
+                ("qk_norm_rope", qk_norm_rope),
+                ("kv_write", kv_write),
+                ("index_state", index_state),
+                ("index_q", index_q),
+                ("rows_attention", rows_attention),
+                ("gate_mul", gate_mul),
+                ("out_proj", out_proj),
+            ]
         return [
             ("proj", proj),
             ("qkv", qkv),
@@ -939,6 +1076,129 @@ class QsaPrefill:
             ("gate_mul", gate_mul),
             ("out_proj", out_proj),
         ]
+
+    # ------------------------------------------------------------------ P4: the rows path (sparse_sdpa index rows instead of the composite)
+    def _up_u32(self, a: np.ndarray):
+        """uint32 numpy [R, C] -> device u32 ROW_MAJOR [1,1,R,C] (replicated on a mesh)."""
+        t = _u32(torch.from_numpy(np.ascontiguousarray(a, dtype=np.int64)).reshape(1, 1, *a.shape))
+        return ttnn.from_torch(t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, memory_config=DRAM)
+
+    def _rows_tables(self, p0: int, t: int, user: int, tp: int) -> dict:
+        """The chunk's request-bound tables of the rows path, built by the first QSA layer and shared by the others through the store (``rows_builds`` / ``rows_hits``), freed by ``free_rows``:
+        ``plan`` (the sub-blocks), per dense block ``("dense", a)`` = the index rows of positions p0 + a .. (u32 [n, 2112]: the visible tokens, sentinels), per sparse block ``("tail", a)`` = the 64-wide tail rows
+        (<= 3 tokens of the open block + sentinels), per distinct height n: ``("q_zero", n)`` (the zero half of the sparse query), and for sparse heights ``("gate", n)`` (indexer gate), ``("offs", n)`` (u32 [n, 2048]: the
+        static lane base + 0..3 per token of a block) and, paged, ``("pt", n)`` (f32 [n, NPg]: the lane's page table, one copy per row, what the gather indexes).
+        """
+        self._check_rm()
+        key = (p0, t, user, id(self.rm))
+        st = self._store
+        if key in st.rows:
+            st.rows_hits += 1
+            return st.rows[key]
+        s = self.s
+        sub = rows_sub_rows(tp, s.block_rows, self.sub_rows)
+        why = rw.plan_violation(p0, tp, sub, s.ctx)
+        if why:
+            raise ValueError(why)
+        st.rows_builds += 1
+        plan = rw.plan_blocks(p0, tp, sub)
+        paged = self.rm is not None
+        row_of = rw.paged_row_of(self.rm, user) if paged else rw.static_row_of(user, s.ctx)
+        out: dict = {"plan": plan}
+        st.rows[key] = out  # registered first: a failure below still frees what was built
+        bf = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
+        heights = sorted({b.n for b in plan})
+        for n in heights:
+            out["q_zero", n] = ttnn.from_torch(torch.zeros(1, s.q_heads, n, self.kv_cols - s.head_dim).bfloat16(), **bf)
+        for b in plan:
+            if b.dense:
+                out["dense", b.a] = self._up_u32(rw.dense_ids(p0 + b.a, b.n, row_of))
+            else:
+                out["tail", b.a] = self._up_u32(rw.tail_ids(p0 + b.a + np.arange(b.n), row_of))
+        sparse = [b for b in plan if not b.dense]
+        base = 0 if paged else user * s.ctx
+        for n in sorted({b.n for b in sparse}):
+            out["gate", n] = ttnn.from_torch(torch.full((1, 1, n, s.idx_heads), s.idx_dim**-0.5).bfloat16(), **bf)
+            offs = base + np.tile(np.arange(s.ratio, dtype=np.int64), s.topk)
+            out["offs", n] = self._up_u32(np.broadcast_to(offs, (n, offs.size)))
+        if paged and sparse:
+            kvl = max(rw.score_rows(p0 + b.a, b.n, s.ctx) for b in sparse)
+            pt = rw.page_table_row(self.rm.pool, user, rw.page_table_width(kvl))
+            for n in sorted({b.n for b in sparse}):
+                out["pt", n] = ttnn.from_torch(
+                    torch.from_numpy(np.broadcast_to(pt, (n, pt.size)).copy()).reshape(1, 1, n, -1),
+                    dtype=ttnn.float32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.dev,
+                    memory_config=DRAM,
+                )
+        return out
+
+    def _rows_query(self, qb, zero):
+        """[1,8,n,256] roped query rows -> the sparse query [1,32,n,kv_cols] RM = [0 | Q] (the K half of the pool row carries the key; heads 8..31 are zero queries), as the decode chain's ``sparse_q``."""
+        c = ttnn.concat([zero, qb], dim=3, memory_config=DRAM)
+        r = ttnn.to_layout(c, ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
+        out = ttnn.pad(r, [(0, 0), (0, TILE - self.s.q_heads), (0, 0), (0, 0)], 0.0, memory_config=DRAM)
+        ttnn.deallocate(c)
+        ttnn.deallocate(r)
+        return out
+
+    def _rows_index(self, iqr, blk, p0: int, user: int, rp: dict):
+        """-> (index rows u32 RM [1,1,n,2112], owned).  Dense block: the chunk table (not owned).  Sparse block: score the n index queries over the lane's blocks, top-512 block ids -> physical token rows
+        (``_rows_body``) + the tail rows.  ``chunk_start`` / ``kv_len`` are runtime arguments: sub-blocks of equal height share one program.
+        """
+        s, ch = self.s, self.chain
+        if blk.dense:
+            return rp["dense", blk.a], False
+        start, kvl = p0 + blk.a, rw.score_rows(p0 + blk.a, blk.n, s.ctx)
+        whole = blk.a == 0 and blk.n == iqr.shape[2]
+        iq = (
+            iqr
+            if whole
+            else ttnn.slice(iqr, (0, 0, blk.a, 0), (1, s.idx_heads, blk.a + blk.n, s.idx_dim), memory_config=DRAM)
+        )
+        sc = ttnn.experimental.indexer_score_dsa(
+            iq,
+            ch.idx,
+            rp["gate", blk.n],
+            chunk_start_idx=start,
+            key_compression_ratio=s.ratio,
+            kv_len=kvl,
+            cache_batch_idx=user,
+            compute_kernel_config=self.ckc_idx,
+            **self.idx_kw,
+        )  # [1,1,n,block_rows] bf16 RM, only [0, kvl) written
+        if iq is not iqr:
+            ttnn.deallocate(iq)
+        ids = ttnn.experimental.topk_large_indices(
+            sc, k=s.topk, valid_length=kvl
+        )  # u32 RM [1,1,n,512]: >= 512 complete blocks, every pick is real
+        ttnn.deallocate(sc)
+        body = self._rows_body(ids, blk.n, rp)
+        ttnn.deallocate(ids)
+        idx = ttnn.concat([body, rp["tail", blk.a]], dim=3, memory_config=DRAM)
+        ttnn.deallocate(body)
+        return idx, True
+
+    def _rows_body(self, ids, n: int, rp: dict):
+        """Block ids u32 [1,1,n,512] -> the 2048 physical token rows of the selected blocks (``qsa_rows.body_device_math`` is the numpy twin): the decode chain's ``select_row`` ops, preceded (paged) by the page-table gather."""
+        if self.rm is None:  # static slab: row = 4 * id + user * ctx (+ 0..3 below)
+            b = ttnn.bitwise_left_shift(ids, 2, memory_config=DRAM)
+        else:  # paged: phys page = table[id >> 5]; row = phys * 128 + (id & 31) * 4
+            pg = ttnn.bitwise_right_shift(ids, rw.BLOCKS.bit_length() - 1, memory_config=DRAM)
+            g = ttnn.gather(rp["pt", n], 3, pg, memory_config=DRAM)
+            ph = ttnn.typecast(g, ttnn.uint32, memory_config=DRAM)
+            lo = ttnn.bitwise_and(ids, rw.BLOCKS - 1, memory_config=DRAM)
+            lo4 = ttnn.bitwise_left_shift(lo, 2, memory_config=DRAM)
+            hi = ttnn.bitwise_left_shift(ph, rw.PAGE.bit_length() - 1, memory_config=DRAM)
+            b = ttnn.add(hi, lo4, memory_config=DRAM)
+            for x in (pg, g, ph, lo, lo4, hi):
+                ttnn.deallocate(x)
+        rep = ttnn.repeat_interleave(b, repeats=self.s.ratio, dim=3, memory_config=DRAM)
+        ttnn.deallocate(b)
+        body = ttnn.add(rep, rp["offs", n], memory_config=DRAM)
+        ttnn.deallocate(rep)
+        return body
 
     def _mask(self, width: int):
         return None if self.write_mask is None else self.write_mask[width]
