@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import re
-from pathlib import Path
 
 import pandas as pd
 from loguru import logger
@@ -17,6 +16,7 @@ from ttexalens.tt_exalens_lib import read_words_from_device, write_words_to_devi
 
 from .chip_architecture import ChipArchitecture, get_chip_architecture
 from .device_layout import device_constants
+from .harness_files import harness_files_root
 from .llk_params import PerfRunType
 from .test_config import TestConfig
 
@@ -42,9 +42,9 @@ _TABLE_BANK_TO_HARNESS = {
     "L1": "L1",
 }
 
-# parents[2] is tests/: the device-side header whose layout this module mirrors.
+# The device-side header whose layout this module mirrors.
 LLK_COUNTERS_HEADER = (
-    Path(__file__).resolve().parents[2] / "helpers" / "include" / "counters.h"
+    harness_files_root() / "tests" / "helpers" / "include" / "counters.h"
 )
 
 _C_LITERAL = r"0[xX][0-9a-fA-F]+|\d+"
