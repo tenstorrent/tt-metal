@@ -48,3 +48,14 @@ def test_undecodable_byte_does_not_stall_the_stream():
     out = [detok.push(0x80)] + [detok.push(ord("a")) for _ in range(DEFAULT_MAX_HOLD_TOKENS)]
     assert "".join(out + [detok.flush()]).replace("\ufffd", "") == "a" * DEFAULT_MAX_HOLD_TOKENS
     assert out[-1] != "" or detok.flush() == ""
+
+
+def test_merged_tokens_keep_the_partial_suffix_after_making_progress():
+    class MergedByteTokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            chunks = (b"\xe9", b"\xbe\x98\xe9", b"\xbe\x98")
+            return b"".join(chunks[token] for token in token_ids).decode("utf-8", errors="replace")
+
+    detok = IncrementalDetokenizer(MergedByteTokenizer())
+    pieces = [detok.push(token) for token in [0] + [1] * DEFAULT_MAX_HOLD_TOKENS + [2]]
+    assert "".join(pieces) + detok.flush() == "龘" * (DEFAULT_MAX_HOLD_TOKENS + 1)

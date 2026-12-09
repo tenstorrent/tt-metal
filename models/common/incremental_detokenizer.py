@@ -22,20 +22,35 @@ class IncrementalDetokenizer:
         self._skip_special_tokens = skip_special_tokens
         self._max_hold_tokens = max_hold_tokens
         self._pending: list[int] = []
+        self._emitted_chars = 0
+        self._stalled_tokens = 0
 
     def push(self, token_id: int) -> str:
         """Add one token; return the newly completed text ("" while a character is incomplete)."""
         self._pending.append(int(token_id))
         text = self._tokenizer.decode(self._pending, skip_special_tokens=self._skip_special_tokens)
-        if text.endswith("\ufffd") and len(self._pending) <= self._max_hold_tokens:
-            return ""
-        self._pending.clear()
-        return text
+        if text.endswith("\ufffd"):
+            completed = text.rstrip("\ufffd")
+            new_text = completed[self._emitted_chars :]
+            if new_text:
+                self._emitted_chars = len(completed)
+                self._stalled_tokens = 0
+                return new_text
+            self._stalled_tokens += 1
+            if self._stalled_tokens <= self._max_hold_tokens:
+                return ""
+        return self._finish(text)
 
     def flush(self) -> str:
         """Return whatever is still held (an incomplete tail), e.g. at the end of generation."""
         if not self._pending:
             return ""
         text = self._tokenizer.decode(self._pending, skip_special_tokens=self._skip_special_tokens)
+        return self._finish(text)
+
+    def _finish(self, text: str) -> str:
+        remaining = text[self._emitted_chars :]
         self._pending.clear()
-        return text
+        self._emitted_chars = 0
+        self._stalled_tokens = 0
+        return remaining

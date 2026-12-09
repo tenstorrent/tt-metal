@@ -9,24 +9,6 @@ from typing import Iterable, List, NamedTuple, Tuple
 
 import torch
 from loguru import logger
-from tracy import signpost
-from transformers import AutoConfig
-
-import ttnn
-from models.common.incremental_detokenizer import IncrementalDetokenizer
-from models.common.model_capabilities import ModelCapabilitiesMixin
-from models.common.sampling.generator import (
-    SAMPLING_PARAM_FIELDS,
-    SamplingGenerator,
-    SamplingParams,
-    chunk_sampling_params,
-    format_sampling_params,
-)
-from models.common.warmup import WarmupForwardMixin
-from models.demos.deepseek_v3.tt.ccl import CCL
-from models.demos.deepseek_v3.tt.mla.mla2d import MLA2D
-from models.demos.deepseek_v3.tt.model.row_batched_model import RowBatchedModel
-from models.demos.deepseek_v3.tt.rope import RotarySetup
 from models.demos.deepseek_v3.utils.config_dataclass import KvCacheConfig
 from models.demos.deepseek_v3.utils.config_helpers import (
     DEFAULT_MAX_SEQ_LEN,
@@ -55,6 +37,24 @@ from models.demos.deepseek_v3.utils.signpost_names import (
 )
 from models.demos.deepseek_v3.utils.weight_config import get_weight_config
 from models.perf.benchmarking_utils import BenchmarkProfiler
+from tracy import signpost
+from transformers import AutoConfig
+
+import ttnn
+from models.common.incremental_detokenizer import IncrementalDetokenizer
+from models.common.model_capabilities import ModelCapabilitiesMixin
+from models.common.sampling.generator import (
+    SAMPLING_PARAM_FIELDS,
+    SamplingGenerator,
+    SamplingParams,
+    chunk_sampling_params,
+    format_sampling_params,
+)
+from models.common.warmup import WarmupForwardMixin
+from models.demos.deepseek_v3.tt.ccl import CCL
+from models.demos.deepseek_v3.tt.mla.mla2d import MLA2D
+from models.demos.deepseek_v3.tt.model.row_batched_model import RowBatchedModel
+from models.demos.deepseek_v3.tt.rope import RotarySetup
 
 
 def _build_verify_alias_page_table_host(
@@ -1897,8 +1897,8 @@ class DeepseekGenerator(ModelCapabilitiesMixin, WarmupForwardMixin):
         profiler: BenchmarkProfiler,
         token_trace: bool,
         early_print_first_user: bool,
+        first_user_detok: IncrementalDetokenizer,
     ) -> _MtpDecodeLoopResult:
-        first_user_detok = IncrementalDetokenizer(self.tokenizer, skip_special_tokens=True)
         use_interleaved = prompt_user_ids is not None and spec_user_ids is not None
         verify_offset_default = self.batch_size_per_row // 2
         verify_offset = verify_offset_default if use_interleaved else num_of_prompts
@@ -2118,9 +2118,6 @@ class DeepseekGenerator(ModelCapabilitiesMixin, WarmupForwardMixin):
                     accepted_committed_second_token,
                 )
             )
-
-        if early_print_first_user and self.tokenizer is not None:
-            print(first_user_detok.flush(), end="", flush=True)
 
         return _MtpDecodeLoopResult(
             mtp_accept_rate=mtp_accept_rate,
@@ -2549,6 +2546,7 @@ class DeepseekGenerator(ModelCapabilitiesMixin, WarmupForwardMixin):
                         profiler=profiler,
                         token_trace=token_trace,
                         early_print_first_user=early_print_first_user,
+                        first_user_detok=first_user_detok,
                     )
                     mtp_accept_rate = mtp_decode_result.mtp_accept_rate
                     mtp_accepts = mtp_decode_result.mtp_accepts
