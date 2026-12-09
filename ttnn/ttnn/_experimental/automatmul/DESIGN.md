@@ -6787,6 +6787,34 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   (tra pcn 1, il_head pcn 122 on d1). A row-level head-of-line term (a group's requests to its second door column pass
   the first column's turn router behind those turning there) does not move the replays (prototype `ntp_block_hol.py`).
   Open: the per-layout base rate below the fluid bound (with NTP-1).
+- **NTQ-1: the il read's per-layout rate and lagging group (NTP-1 / NTP-3 follow-up, 2026-12-09); NOT found, NOT
+  priced.** Branch price unchanged (§2.30). Data `fp_model/ntq/` (probe exabox **267071**, p01t06 d0 / d1 / d2, start /
+  end / trap resets rc 0; NTP's jobs re-analysed). Measured / established:
+  - **tra_m32's regression is not the read.** The in-replay period P of the new and old picks is equal (Galaxy a09u14
+    c0: p2 ibw 16 12.68 vs p2 ibw 8 12.65 us; QB2 d0: p1 ibw 16 14.06 vs p2 ibw 8 14.04); the sustained 10-call number
+    differs by the replay boundary E (12.8 vs 7.4 us; 8.1 vs 6.9). Open: what makes E depend on ibw (dispatch side).
+  - **The main-phase rate** (10-90 % of bytes, every coupled replay of il_head / il_q27) is 0.93-0.97 of the fluid bound
+    60.44 / f_L, except il_head pcn 122 on d1 / d2 (0.89-0.90; d0 0.96). tra's whole-span shortfall is ramp and tail:
+    its main phase is at the bound.
+  - **pcn 122's lag is an injection limit** of the 7 readers west of x 9 in one row (issue 44-58 cycles per request vs
+    39.5, an x gradient, x 7 fastest); the other 9 readers run issue-bound. It needs all three reader groups: any two
+    (9-12 readers) run equal, uninjected, at 0.92-0.94 of the bound, which the block model reproduces (+-3 %). Moved to
+    door-free rows 4 / 7 it persists (rows 7 / 8 with a different x pattern: x 2-3 unimpeded, x 1 / 4 starved).
+  - Ruled out: per-bank imbalance (122 columns spread every reader evenly over the banks; tra's single-bank readers run
+    at the bound in the main phase); a shared endpoint (the bank -> door table has 8 distinct doors); the door at the
+    row's turn router (door 5 at (9, 3)) holding the row's FIFO (the lag persists in rows without a door); a per-reader
+    in-flight window (Little closure: already in the block model, which fits the subsets); the row's request FIFO
+    coupling its two door columns (head-of-line lockstep per group: d0 moved-row spans to +-1 %, d1 unchanged, coupled
+    replays median -6.2 % vs -5.6 %); the spec's shared VC buffer (64 entries a port, 1 + 48 per VC) in ttsim's cycle
+    model (no change).
+  - ttsim's cycle model (`fp_model/drm/ilsim`) reproduces the coupled replays within -1..+5 % (d1 pcn 122 +0.8 %) but
+    not the lagging readers nor rows 7 / 8 (-11..-18 %). In it the loss is the binding doors' NIUs (one response at a
+    time, flits paced at the channel) losing cycles to the through responses at (0, 11) / (9, 11): links 85-92 % busy
+    with a response queue waiting. The closed form of that (door paced at c, per-flit round robin with the through
+    stream) fits the main-phase rates to 2.7 % with c 47.4 B/clk and 1 : 1, but is 9 % pessimistic with the measured
+    door 44.6 and the measured 2 : 1 through priority: not a validated rule.
+  - Next probe: the routers' per-VC output flit counters (BH, 0xFFB2_0500) along row 3 and columns 0 / 9 during the
+    pcn 122 replay, to see where the west group's requests wait and whether response VCs starve.
 - **DRM-2: the m128 tt in0 chain (§2.29).** Zone data per stage on dies 0 / 1; the price's credit-landing term and the
   per-page issue (34 vs 44 cycles) disagree with it, in opposite directions.
 - **TRC-4 (for MAIN): the contract's model-like number.** Add the 40-call timing to `vs_strong.py` (P = (40 u40 - 10
