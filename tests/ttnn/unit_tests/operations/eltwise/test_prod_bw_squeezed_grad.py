@@ -25,6 +25,10 @@ def test_prod_bw_squeezed_grad(input_shape, dim, grad_form, device):
     input_tensor = ttnn.from_torch(in_data.detach(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     grad_tensor = ttnn.from_torch(grad_data, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
 
+    golden = ttnn.get_golden_function(ttnn.prod_bw)
+    (golden_grad,) = golden(grad_data, in_data.detach(), dim=dim)
+    assert_with_pcc(in_data.grad, golden_grad, 0.99)
+
     result = ttnn.prod_bw(grad_tensor, input_tensor, dim=dim)
     result = ttnn.to_torch(result[0])
     assert_with_pcc(in_data.grad, result, 0.99)
