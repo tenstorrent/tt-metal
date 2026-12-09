@@ -258,3 +258,17 @@ Exact next step (the later wake):
 2. Copy `result-final.json` to `$TTP_RUN_DIR/result.json` (new run dir), `tp-commit` the two files, hand off.
 3. If the job failed: quote its last 20 log lines and first error line (`ttp devq` log of the id in
    chain1586.state key e.1), keep the message's "no row" block, hand off done with that said.
+
+### Added at 02:05 EST: the finish step is model-free
+- `finish1586.py` is written and tested (fail path on rows-splitlx.txt's Sol line, pass path on a synthetic line; test
+  outputs removed). `finish1586.py --interim` wrote `message-interim.md` and `result-interim.json`: the hand-off of run
+  6059 (`waiting`) carries that interim message.
+- The hand-off's `on_pass_cmd` runs it when the chain's rc file exists and writes `finish1586.out` here. The wake then:
+  `cat tt-project/t1586/finish1586.out`. If it says `wrote message-final-out.md and result-final.json (done)`: copy
+  `tt-project/t1586/result-final.json` to `$TTP_RUN_DIR/result.json`, tp-commit `message-final-out.md`,
+  `result-final.json` and `finish1586.out`, run `tp-commit --check`, end. If it says `needs a reader` (or the out file
+  is missing: run `finish1586.py` by hand once): hand off `waiting`, `retry_after_s` 0, `wake_tier` standard; that run
+  reads `chain1586.log`, `chain1586.results` and the job's log (id in `chain1586.state`, key e.1), quotes the last 20
+  log lines and the first error line if the job failed, and writes the message's block by hand from
+  `message-interim.md`.
+- No second job for a preempted or failed job e (the chain's cap is 5 ids); say so in the message instead.

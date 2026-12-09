@@ -1,0 +1,78 @@
+{
+ "status": "done",
+ "summary": "Split of the removed shortcuts on ltx-rt tip 632e733c6260 is complete (blx04 jobs 368, 370, 372, 375; 10 s 1344x768, warm, same noise per model). HyperFlow 8-step text: as served 19.64 s (sulphur 12-07: 20.0 s); low-res first stage alone 16.73 s, flicker 0.96x / 0.84x as served: passes; Sol-Attn alone 15.94 s (2.71x / 3.42x) and both on 14.44 s (2.42x / 3.05x): fail. LightX2V first + last: as served 12.32 s (sulphur: 12.5-12.7 s); Sol-Attn 1 dense 9.74 s (1.25x / 1.72x), 2 dense 10.52 s, LoFi matmuls alone 10.65 s (2.58x / 3.28x), LoFi + 1 dense 8.67 s (3.08x / 4.17x), LoFi + 2 dense 9.28 s: all fail the 1.05x line; LoFi is the larger flicker source. Neither model got slower in the tree, so tree 48f9f6a47a13 was not rendered (both as-served rows within 0.5 s of sulphur's), and four of the six cells were not measured on the tip (coordinator's update: split only, at most 4 jobs). The first clip after a switch was answered from code only and sent to sulphur (note 20edec9987baba62); no seconds per part. No default changed; the default-on change for the passing arm and the flicker fix are task #1591's (queued). Obligations: o636 milestone split-rows receipt recorded 01:10 EST; o634 and o636 have progress lines only (this task ran its four jobs on blx04 one at a time under the last-resort guard; the fix on ltx-rt is not this task's).",
+ "message": "Neither model got slower in the tree. On the ltx-rt tip ([632e733c6260](https://github.com/tenstorrent/tt-metal/commit/632e733c626087492d717b6d6af0542bfe0d98a1)) my as-served rows match sulphur's 12-07 rows, and turning the removed shortcuts back on gives the 12-01 rows back. The seconds were bought with flicker: every Sol-Attn arm and every LoFi arm fails the 1.05x line; only the low-res first stage on HyperFlow text passes. I changed no default.\n\nAll rows: blx04, 10 s 1344x768, warm clips, same start noise per model. Flicker is first.py's still-area number on the hedgehog ex4 seed 44 clip (sign text / leaves), as exported.\n\n**HyperFlow 8-step text** (blx04 jobs 368 and 370, mean of 2 warm clips; sulphur: 20.0 s on 12-07, 14.7 s on 12-01)\n\n| arm | forwards | seconds | against as served | flicker | against as served | 1.05x line |\n|---|---|---|---|---|---|---|\n| as served | dddddddd | 19.64 | | 0.24 / 0.19 | | |\n| low-res first stage alone | LLdddddd | 16.73 | -2.90 | 0.23 / 0.16 | 0.96x / 0.84x | passes |\n| Sol-Attn alone | dddsssss | 15.94 | -3.70 | 0.65 / 0.65 | 2.71x / 3.42x | fails |\n| both on (the 12-01 default) | LLdddsss | 14.44 | -5.20 | 0.58 / 0.58 | 2.42x / 3.05x | fails |\n\n- The 5 s: both on gives back 5.20 s. In that arm the two low-res forwards carry about 2.8 s (0.70 s each against 2.25 s, less 0.25 s more set-up) and the three sparse forwards about 2.25 s (1.50 s each against 2.25 s). Alone, low-res carries 2.90 s and Sol-Attn 3.70 s (five sparse forwards).\n- The flicker comes with Sol-Attn. The low-res first stage alone adds none. Its pass is on flicker only, one scene and seed: it was removed together with Sol-Attn (task #1129), so its detail rows need a look before it goes back on.\n\n**LightX2V first + last** (blx04 job 372, mean of 3 warm clips; sulphur: 12.5-12.7 s on 12-07, 10.0 s on 12-01; TT Console LightX2V: 16-17 s per 10 s start-picture clip)\n\n| arm | forwards | seconds | against as served | flicker | against as served | 1.05x line |\n|---|---|---|---|---|---|---|\n| as served | dddd | 12.32 | | 0.24 / 0.18 | | |\n| Sol-Attn, 1 dense forward | dsss | 9.74 | -2.58 | 0.30 / 0.31 | 1.25x / 1.72x | fails |\n| Sol-Attn preset, 2 dense forwards | ddss | 10.52 | -1.80 | 0.31 / 0.29 | 1.29x / 1.61x | fails |\n\n- The 2.5 s: Sol-Attn with 1 dense forward carries all of it alone (2.58 s; a sparse forward is 1.80 s against 2.60 s).\n**LightX2V first + last with the LoFi ring matmuls loaded** (blx04 job 375, mean of 3 warm clips; `MINIMAX_H3_SDPA_MM_FIDELITY=lofi`, a load-time key, so a job of its own; flicker against the as-served clip of job 372, same noise)\n\n| arm | forwards | seconds | against as served | flicker | against as served | 1.05x line |\n|---|---|---|---|---|---|---|\n| LoFi alone | dddd | 10.65 | -1.67 | 0.62 / 0.59 | 2.58x / 3.28x | fails |\n| LoFi + Sol-Attn, 1 dense forward (the tree's 12-01 default) | dsss | 8.67 | -3.65 | 0.74 / 0.75 | 3.08x / 4.17x | fails |\n| LoFi + Sol-Attn preset, 2 dense forwards | ddss | 9.28 | -3.04 | 0.78 / 0.68 | 3.25x / 3.78x | fails |\n\n- LoFi is the larger flicker source on LightX2V: alone it reads 2.6-3.3x as served, where Sol-Attn alone reads 1.25-1.72x. It takes 0.41 s off a dense forward (2.60 to 2.19 s) and 0.24 s off a sparse one (1.80 to 1.56 s).\n- Both on reads 8.67 s, 1.3 s under sulphur's 12-01 row (10.0 s) and under our own 11-28 records of the same two shortcuts (10.02-10.08 s, tasks #974 and #999): in that configuration the tip is about 1.3 s faster than those records. Sulphur's 10.0 s is also what Sol-Attn with 1 dense forward reads without LoFi tonight (9.74 s), so the 12-01 seconds can be had without LoFi, the worse of the two for flicker.\n\n**Stage split** (encodes + set-up + forwards + denoise other + decode + other = the call; 1-minute host load in brackets)\n\n- HyperFlow as served: 0.16 + 0.12 + 17.94 (8 x 2.24) + 0.01 + 1.32 + 0.08 = 19.64 s [64-65]\n- HyperFlow low-res alone: 0.07 + 0.38 + 14.92 (2 x 0.71 + 6 x 2.25) + 0.01 + 1.29 + 0.06 = 16.73 s [56-58]\n- HyperFlow Sol-Attn alone: 0.21 + 0.15 + 14.18 (3 x 2.24 + 5 x 1.49) + 0.01 + 1.31 + 0.07 = 15.94 s [34-35]\n- HyperFlow both on: 0.06 + 0.37 + 12.64 (2 x 0.70 + 3 x 2.25 + 3 x 1.50) + 0.01 + 1.28 + 0.08 = 14.44 s [39-41]\n- LightX2V as served: 0.39 + 0.10 + 10.42 (4 x 2.60) + 0.02 + 1.30 + 0.10 = 12.32 s [51-56]\n- LightX2V Sol-Attn 1 dense: 0.26 + 0.00 + 8.09 (first dense forward with its set-up 2.69 + 3 x 1.80) + 0.01 + 1.30 + 0.07 = 9.74 s [46-50]\n- LightX2V Sol-Attn 2 dense: 0.25 + 0.09 + 8.81 (2 x 2.61 + 2 x 1.80) + 0.01 + 1.28 + 0.07 = 10.52 s [50-54]\n- LightX2V LoFi alone: 0.38 + 0.08 + 8.76 (4 x 2.19) + 0.02 + 1.30 + 0.09 = 10.65 s (parts rounded) [50-59]\n- LightX2V LoFi + Sol-Attn 1 dense: 0.25 + 0.00 + 6.99 (first dense forward with its set-up 2.31 + 3 x 1.56) + 0.02 + 1.30 + 0.11 = 8.67 s [57-58]\n- LightX2V LoFi + Sol-Attn 2 dense: 0.25 + 0.12 + 7.51 (2 x 2.20 + 2 x 1.56) + 0.02 + 1.29 + 0.09 = 9.28 s [54-56]\n- The decode is the same in every arm: 1.28-1.32 s, of which 0.71-0.75 s on the device. Residue (\"other\"): 0.06-0.11 s. The host load was over 16 in every row (blx04 serves and builds); the forwards are device time and agree to 0.01 s between jobs.\n- Check against earlier A/Bs: task #1122, blx04 job 092, read HyperFlow both on 14.90 s against both off 20.21 s (5.31 s; tonight 5.20 s). The 12-01 LightX2V record read 1 dense 10.12 s against 2 dense 10.90 s (0.78 s; tonight 0.78 s). LoFi: task #1003 read first picture 10.21 s against 8.98 s (1.23 s a clip) and 0.26 s a forward on text; tonight first + last 1.07 s a clip with 1 dense forward, 0.24 s a sparse forward and 0.41 s a dense one. No profiler ran.\n\n**Why as served reads 0.24 on the sign text when main read 0.13-0.15:** the encode, not the model. The same as-served frames read 0.14 / 0.16 (HyperFlow) and 0.15 / 0.15 (LightX2V) when encoded as the earlier records were (lossless frames, x264 veryfast crf 17), and 0.24 / 0.19 in the tree's default export (x264 ultrafast crf 20), which tonight's clips are. Same scene and seed, same decoder default, same still-area code in first.py (12-07 added `-vsync 0` only). The 0.14-0.18 written first was text clips. The verdicts are the same on both encodes (at crf 17: low-res 1.00x / 0.81x, Sol-Attn alone 3.57x / 3.44x, both on 3.07x / 3.00x, LightX2V 1 dense 1.40x / 1.80x, 2 dense 1.40x / 1.67x, LoFi alone 3.27x / 3.27x, LoFi + 1 dense 3.73x / 4.13x, LoFi + 2 dense 4.00x / 3.73x).\n\n**Gap:** HyperFlow text: the passing arm (low-res alone) is 16.73 s: 2.0 s over the 12-01 row (14.7 s), 8.7 s over the 8.0 s stream target. LightX2V first + last: no shortcut passes, so 12.32 s stands: 2.3 s over the 12-01 row (10.0 s), 4.3 s over 8.0 s. Open cuts, measured: Sol-Attn 2.25-3.70 s on HyperFlow and 1.80-2.58 s on LightX2V, LoFi matmuls 1.07-1.67 s on LightX2V, each usable only if its flicker is fixed. Task #1591 (queued) has the fix and takes these rows.\n\n**Not measured:** the other four cells on the tip (HyperFlow first picture and first + last, LightX2V text and first picture): sulphur's 12-07 rows stand for them. Tree 48f9f6a47a13 was not rendered: both as-served rows are within 0.5 s of sulphur's. The first clip after a switch has no seconds per part.\n\n**First clip after a model switch** (from code, no device job; sent to sulphur): a weights switch releases the denoise traces and with them the audio vocoder's trace, marks every clip shape not warm, and drops the old transformer's weights and AdaLN tables. The first clip then runs its whole denoise without a trace (the trace is captured on the next clip of that shape, so the second clip pays too), runs the audio decode eager once and captures its trace again, and writes the new model's AdaLN tables. Denoise traces cannot be kept per model (a trace holds the device addresses of 62 GB of weights). The audio trace could be kept across a switch with a tree change; a warm of the one shape the next job uses, at switch time, would move the rest off the user's clip. I have no seconds per part.\n\n**Order o634 (stop crowding blx04):** the spec's exabox node gave way to blx04 for job 1 (coordinator: the as-served arm must sit beside the 12-01 blx04 records). Jobs 2-4 stayed there because no yyz2 lane was READY at 01:17 EST and none has a runner for this driver; each was submitted only when blx04 had no other FastH3 job and no user job waiting, one model load per job, 600 s at most.\n\nTable: `/home/smarton/fasth3/private/h3-warm-seconds/SPLIT-hyperflow.txt` and `SPLIT-lightx2v.txt`. Clips, each with its difference video under the colour video: `/home/smarton/fasth3/private/h3-warm-seconds/clips/`.",
+ "no_push": "measurement and notes only",
+ "outcome": "kept",
+ "artifacts": [
+  "/home/smarton/fasth3/private/h3-warm-seconds/TABLE.txt",
+  "/home/smarton/fasth3/private/h3-warm-seconds/SPLIT-hyperflow.txt",
+  "/home/smarton/fasth3/private/h3-warm-seconds/SPLIT-lightx2v.txt",
+  "/home/smarton/fasth3/private/h3-warm-seconds/clips/",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1586/message-final.md",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1586/NOTES.md",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1586/switch-note.txt",
+  "commit 6c734f0550cf on fasth3-opt (tt-project/t1586 notes and final message)"
+ ],
+ "metrics": {
+  "hyperflow8_text_as_served_s": 19.64,
+  "hyperflow8_text_lowres_alone_s": 16.73,
+  "hyperflow8_text_sol_alone_s": 15.94,
+  "hyperflow8_text_both_s": 14.44,
+  "lightx2v_fl_as_served_s": 12.32,
+  "lightx2v_fl_sol_1dense_s": 9.74,
+  "lightx2v_fl_sol_2dense_s": 10.52,
+  "lightx2v_fl_lofi_alone_s": 10.65,
+  "lightx2v_fl_lofi_sol_1dense_s": 8.67,
+  "lightx2v_fl_lofi_sol_2dense_s": 9.28,
+  "flicker_ratio_lowres_alone": "0.96x / 0.84x",
+  "flicker_ratio_lofi_alone": "2.58x / 3.28x",
+  "blx04_jobs": "368, 370, 372, 375"
+ },
+ "cells": {
+  "split-hyperflow-text": "as served 19.64 s; low-res alone 16.73 s (0.96x / 0.84x, passes); Sol-Attn alone 15.94 s (2.71x / 3.42x, fails); both on 14.44 s (2.42x / 3.05x, fails)",
+  "split-lightx2v-fl": "as served 12.32 s; Sol-Attn 1 dense 9.74 s (1.25x / 1.72x, fails); 2 dense 10.52 s (1.29x / 1.61x, fails); LoFi alone 10.65 s (2.58x / 3.28x, fails); LoFi + 1 dense 8.67 s (3.08x / 4.17x, fails); LoFi + 2 dense 9.28 s (3.25x / 3.78x, fails)",
+  "tip-as-served": "HyperFlow 8-step text 19.64 s (sulphur 12-07: 20.0 s); LightX2V first + last 12.32 s (sulphur 12-07: 12.5-12.7 s); both within 0.5 s",
+  "switch-note": "sent to sulphur as note 20edec9987baba62 (tt-project/t1586/switch-note.txt); from code only",
+  "old-rows": "TABLE.txt: sulphur's 12-01 and 12-07 rows, FastH3's own 11-28 to 12-07 records, the TT Console row (16-17 s)",
+  "warm-tip": "two of the six cells, as the coordinator's update of message id 4361 narrowed it: HyperFlow text 19.64 s, LightX2V first + last 12.32 s; the other four cells were not measured",
+  "slower-cells": "none slower in the tree: the 12-07 rows are the shortcuts being off; no commit range to name",
+  "switch-first-clip": "answered from code (no device job, per the update): the denoise runs without a trace, the audio trace and AdaLN tables are rebuilt; no seconds per part"
+ },
+ "cells_unrunnable": {
+  "warm-48f9": "dropped by the coordinator's update (message id 4361, item 2): tree 48f9f6a47a13 is rendered only if the tip row differs from sulphur's 12-07 row by over 0.5 s; both rows are within 0.5 s"
+ },
+ "tried": [
+  {
+   "title": "HyperFlow 8-step text: low-res first stage alone (MINIMAX_H3_LOWRES_STEPS=2)",
+   "outcome": "kept",
+   "result": "16.73 s against 19.64 s; flicker 0.96x / 0.84x as served: passes the 1.05x line (one scene and seed; default-on is task #1591's)"
+  },
+  {
+   "title": "HyperFlow 8-step text: Sol-Attn alone and with low-res (H3_SOL_ATTN=1)",
+   "outcome": "shelved",
+   "result": "15.94 s and 14.44 s; flicker 2.4-3.4x as served: fails"
+  },
+  {
+   "title": "LightX2V first + last: Sol-Attn with 1 or 2 dense forwards",
+   "outcome": "shelved",
+   "result": "9.74 s and 10.52 s against 12.32 s; flicker 1.25-1.72x: fails"
+  },
+  {
+   "title": "LightX2V first + last: LoFi ring matmuls (MINIMAX_H3_SDPA_MM_FIDELITY=lofi), alone and with Sol-Attn",
+   "outcome": "shelved",
+   "result": "10.65 s alone, 8.67 s and 9.28 s with Sol-Attn; flicker 2.6-4.2x: fails"
+  }
+ ],
+ "context_gaps": [
+  "Whether sulphur had the LoFi matmuls loaded for its 12-01 LightX2V row (10.0 s): the records I read do not say; tonight 1 dense without LoFi reads 9.74 s and with LoFi 8.67 s.",
+  "The four cells the update dropped (HyperFlow first picture and first + last, LightX2V text and first picture) have no tip row of ours tonight."
+ ],
+ "followups": [
+  {
+   "title": "for task #1591 (already queued): HyperFlow 8-step text low-res first stage back on by default",
+   "kind": "code",
+   "spec": "Not a new task if task #1591 covers it: fold into task #1591. Task #1586 measured on ltx-rt tip 632e733c6260 (blx04 job 368, 10 s 1344x768 text, same noise): low-res first stage alone (request key MINIMAX_H3_LOWRES_STEPS=2, scale 2/3, forwards LLdddddd) 16.73 s against 19.64 s as served, still-area flicker 0.23 / 0.16 against 0.24 / 0.19 (0.96x / 0.84x): passes the 1.05x line on hedgehog ex4 seed 44 only. Default-on change: cell HyperFlow 8-step text 10 s 1344x768; setting MINIMAX_H3_LOWRES_STEPS=2 as the default for that cell; off switch MINIMAX_H3_LOWRES_STEPS=0 per request. Before it lands: seeds 42 and 43, the first-frames luma and sharpness rows, and its row on the background-stability sheet (background: the arm against dense full-resolution steps on the same seeds on the background-stability measure, beside the speed; a cell that swims does not land). Sol-Attn and the LoFi ring matmuls fail the line as they are (rows in /home/smarton/fasth3/private/h3-warm-seconds/SPLIT-hyperflow.txt and SPLIT-lightx2v.txt); LoFi is the larger flicker source on LightX2V (2.58x / 3.28x alone). gap: clip time against the 12-01 rows (HyperFlow text 14.7 s, LightX2V first + last 10.0 s) and the 8.0 s stream target; each shortcut with seconds per clip, measured; the gap left."
+  }
+ ]
+}
