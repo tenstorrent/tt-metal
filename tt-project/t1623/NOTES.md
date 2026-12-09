@@ -60,3 +60,39 @@
    tt-project/t1623/firstpass1623.py flasho10 flashofp10`; bgstab row (t990/bgstab.py, dense = flasho10, arm = flashofp10);
    `FIRST:` note for Step A; obligation progress o639, o569.
 3. Step B read: cmp1577.py + table1608.py + census (meta.json key `t1623_jobs`), `FIRST:` note, stop condition, hand-off.
+
+## State at 03:42 EST 12-09 (run 6123): Step A complete, Step B waits on the blx04 broker
+- Pairs made (03:38 EST): `/home/smarton/fasth3/private/flash/camera-fp32/` holds pair-s42/43/45.mp4 (arm O left, fp32
+  attention right, colour over its difference video x8, labelled, 1344 px wide, 243 frames), crops-s<seed>-<arm>.png,
+  README.txt, bgstab/ pictures. Looked at: pair-s45 frame at 5 s (layout right; arm O's sign edges light up in the
+  difference, fp32's are dimmer) and the seed-45 crops (fp32: the sign text still drifts left by about 10 px from frame 0
+  to 242; arm O about 40 px). So seed 45 slides with fp32 by xc and by the crops; sway.py's 0 px under-reads it.
+- First pass, fp32 arm against arm O, same noise (`firstpass-flashofp10.json`): PSNR mean 25.64 / 22.02 / 18.30 dB,
+  frame 0 46.4 / 42.8 / 42.5 dB, last frame 22.2 / 18.7 / 14.0 dB, PCC last frame 0.899 / 0.770 / 0.345, audio cosine
+  0.705 / 0.518 / 0.617 (seeds 42 / 43 / 45). The arms diverge over the clip: a first-pass miss if arm O were the
+  reference; reported, not a drop (the reference for the camera is the authors' CPU run, not arm O).
+- Background stability (t990/bgstab.py, dense = arm O, arm = fp32; `bgstab-rows.jsonl`): swim mean arm O 0.110 / 0.051 /
+  0.139, fp32 0.116 / 0.035 / 0.092; ratio 1.05 / 0.69 / 0.66; camera px a frame-pair 0.111 / 0.029 / 0.196 against
+  0.112 / 0.002 / 0.050. No added swim.
+- VBench: `ttp detach vb1623` runs `fasth3-score --list tt-project/t1623/vb.list` (6 clips, subject_consistency,
+  background_consistency, imaging_quality) on yyz2-c31u02; logs `/home/smarton/fasth3/data/t1623/vb/<arm>-s<seed>.log`
+  (line `VB {json}`); rc `tt-project/state/runs/6123/vb1623.rc`.
+- Step B: `ttp detach chain1623b` (chain `ffB`, label flashofp32ffrefp) launched 03:37 EST; the submit is refused while
+  another FastH3 job runs or waits on blx04 (broker jobs 416 running, 417 queued at 03:39 EST; not ours); the chain
+  retries by itself. `ttp detach post1623` waits on the chain's rc and then writes `ffB-lines.txt`, `ffB-census.txt`,
+  `same-input.txt`, `blocks-table.md`, `blocks-rows.json`, `cmp1623.log`, `ffB-vs-base.md`, `post1623.log`;
+  rc `tt-project/state/runs/6123/post1623.rc`.
+- Obligation progress recorded for o639 and o569 at 03:40 EST. `FIRST:` note for Step A written.
+
+## Next step (exact, for the wake)
+1. `cat tt-project/t1623/post1623.log; tail -3 tt-project/t1623/ffB.log; cat tt-project/t1623/ffB-vs-base.md;
+   head -40 tt-project/t1623/ffB-census.txt`. A failed job: quote the last 20 lines of
+   `/home/smarton/fasth3/data/t1623/dev/flashofp32ffrefp/run.log` and its first error line.
+2. Velocity error against 4.13 % (task 1608's attention-alone arm: 6.25 %; base arm 9.60 %), blocks 20/30/38, the
+   14-row table; census: which matmul-family calls had fp32 off, what was forced, any refusal with its exact error.
+3. `ttp note "FIRST: Step B, ..."`. Stop condition: above 4.13 % with both and 2 of 3 seeds slide (Step A) -> stop, no
+   Step B camera clips, hand off the pairs and the choice as a proposal. At or below 4.13 %: Step B's camera clips
+   (forcing added to drive_clips1623.py, label flashofpff10, one job with arm O) before the hand-off.
+4. VBench rows: `grep -h '^VB' /home/smarton/fasth3/data/t1623/vb/*.log`.
+5. Hand-off: result.json with `message` (chat), cells camA-s42, camA-s43, camA-s45, ffB-f0, no_push, obligation
+   receipt o639 (and o569), tp-commit, `tp-commit --check`.
