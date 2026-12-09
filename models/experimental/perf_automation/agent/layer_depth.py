@@ -237,6 +237,25 @@ def token_window(coverage_depth) -> int:
     return max(MIN_TOKEN_WINDOW, n)
 
 
+def apply_profile_env(env, overlay) -> dict:
+    """Lay the depth bridge's profile env (`overlay`) over a profiled run's `env`, never WIDENING the
+    token window something earlier already narrowed.
+
+    Both windows are upper bounds on the same capture: the bridge's is token_window(coverage depth),
+    and an earlier one (measure._capacity_scaled_osl, or an explicit smaller TOKENS_ENV) is sized off
+    the op count the model's own coverage probe measured. A plain update let the bridge's 4 replace the
+    capacity bound's 2 on GLM-5.3-Flash, doubling the decode passes in a capture already too large to
+    record. The smaller of two numeric windows wins; any other key, or a window that is not a number on
+    either side, is overlaid exactly as before.
+    """
+    overlay = dict(overlay or {})
+    cur, new = str(env.get(TOKENS_ENV, "")).strip(), str(overlay.get(TOKENS_ENV, "")).strip()
+    if cur.isdigit() and new.isdigit() and int(cur) > 0:
+        overlay[TOKENS_ENV] = str(min(int(cur), int(new)))
+    env.update(overlay)
+    return env
+
+
 def window_depth(cov) -> int:
     """The ONE depth a single knob must carry so every stack still reaches its deepest new op.
 

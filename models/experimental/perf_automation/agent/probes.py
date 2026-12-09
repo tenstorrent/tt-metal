@@ -2482,7 +2482,9 @@ def make_run_profiled(
         _prof = os.environ.get("PERF_MCP_PROFILE_ENV")
         if _prof:
             try:
-                env.update(json.loads(_prof))
+                from .layer_depth import apply_profile_env
+
+                apply_profile_env(env, json.loads(_prof))
             except (ValueError, TypeError):
                 pass
         # THE LAST POINT AT WHICH "NO CAP ARRIVED" IS STILL FIXABLE. Every earlier route that carries

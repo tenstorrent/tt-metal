@@ -151,3 +151,27 @@ def priced_on_blackhole(tmp_path, monkeypatch):
     manifest.write_text(_json.dumps({"env": facts}))
     monkeypatch.setenv("PERF_MCP_MANIFEST", str(manifest))
     return facts
+
+
+# A make_run_profiled harness with no board: one collected test, no thermal wait, every chip visible.
+# Shared so each test that drives a profiled run does not carry its own copy of the same stubs.
+@_pytest.fixture
+def one_collected_test():
+    import subprocess as _sp
+
+    def _collect(cmd, cwd, env=None, capture_output=None, text=None, timeout=None):
+        return _sp.CompletedProcess(cmd, 0, "t.py::test_full[S128]\n1 test collected in 0.1s\n", "")
+
+    return _collect
+
+
+@_pytest.fixture
+def quiet_profiler_probes(monkeypatch):
+    from agent import device_recovery as _dr
+    from agent import probes as _probes
+
+    _probes._NODE_ID_CACHE.clear()
+    monkeypatch.setattr(_probes, "_await_cool", lambda *a, **k: None)
+    monkeypatch.setenv(_dr.DEVICES_ENV, "all")
+    yield _probes
+    _probes._NODE_ID_CACHE.clear()
