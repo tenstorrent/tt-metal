@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """dense2 (opt2), full 4x8 mesh: the decode router with DSV41_ROUTER_RBANK (bank-paged gate weight, one 16 KB packet per block, every block in
 flight) vs the stock reader, as deployed: T <= 16 router + shared expert as one program (DSV41_ROUTER_SHARED_SEQ=1), T = 24 the router alone
-(chained split-K, DSV41_ROUTER_T24_CHAIN) then SkinnyShared.
+(chained split-K, DSV41_ROUTER_T24_CHAIN; the shared expert at that row count is not SkinnyShared).
 
 Per T: shared-expert partial, router weights and router ids of every chip compared bit for bit (off vs on), then the unprofiled wall per call of a
 trace of D2R_N back-to-back calls (median of D2R_R replays), off / on alternated D2R_ALT times. Gate weights of layer D2R_LAYER (2) from the
@@ -101,8 +101,9 @@ def test_d2_router(mesh_device):
             if got is not None:
                 part, (w, i) = got
                 return part, w, i
-            w, i = gate._forward_fused2(h)  # T = 24: the router alone, then the shared expert
-            return sk(h, T), w, i
+            # T = 24: the router alone (chained split-K); the shared expert of that row count is not SkinnyShared (T <= 16)
+            w, i = gate._forward_fused2(h)
+            return w, i
 
         got = {}
         for on in (False, True):
@@ -113,7 +114,9 @@ def test_d2_router(mesh_device):
             for t in outs:
                 ttnn.deallocate(t)
         eq = [_same(a, b) for a, b in zip(got[False], got[True])]
-        ok &= all(eq)
+        if len(eq) == 2:
+            eq = [None] + eq  # no shared-expert partial at T > 16
+        ok &= all(e is not False for e in eq)
 
         def loop():
             for t in call():
