@@ -64,7 +64,7 @@ class ErgoAttention:
             mesh_mapper=mesh_config.column_parallel(mesh_device),
             cache_file_name=get_cache_file_name(cache_path, "wqkv"),
         )
-        self.wo = ttnn.as_tensor(
+        wo = ttnn.as_tensor(
             wo,
             device=mesh_device,
             dtype=ttnn.bfloat8_b,
@@ -73,6 +73,8 @@ class ErgoAttention:
             mesh_mapper=mesh_config.row_parallel(mesh_device),
             cache_file_name=get_cache_file_name(cache_path, "wo"),
         )
+        # The fused Wo takes a (K, N) weight.
+        self.wo = ttnn.reshape(wo, (wo.shape[-2], wo.shape[-1]))
         self.q_norm, self.k_norm = (
             ttnn.as_tensor(
                 t,
@@ -106,13 +108,7 @@ class ErgoAttention:
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
-        self.wo_compute = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi2,
-            math_approx_mode=False,
-            fp32_dest_acc_en=True,
-            packer_l1_acc=True,
-        )
+        self.wo_compute = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi2)
 
     def __call__(
         self,
@@ -208,6 +204,15 @@ class ErgoAttention:
         q.deallocate(True)
         heads = concat_heads(out)
         out.deallocate(True)
-        partial = ttnn.matmul(heads, self.wo, dtype=ttnn.bfloat16, compute_kernel_config=self.wo_compute)
+        out = ttnn.experimental.matmul_reduce_scatter_prefill(
+            heads,
+            self.wo,
+            cluster_axis=self.mesh_config.tp_axis,
+            scatter_dim=-1,
+            topology=self.ccl.topology,
+            num_links=self.ccl.num_links,
+            compute_kernel_config=self.wo_compute,
+            use_column_major_ccl=True,
+        )
         heads.deallocate(True)
-        return self.mesh_config.reduce_scatter(partial, self.ccl, axis=self.mesh_config.tp_axis)
+        return out
