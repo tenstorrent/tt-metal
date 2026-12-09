@@ -648,3 +648,37 @@ Re-checked here (traced): 1 chip 211.7 -> 192.3 ms, 1×8 104.8 -> 84.4 ms, 16-ch
 39.1 ms, denoise 40.0 ms). Actions PCC 0.99951 / 0.99951 / 0.99921 (new noise 0.99933), vs 0.99953 / 0.99953 / 0.99921
 before; the per-layer prefix K/V PCCs match the earlier runs to the third decimal. 1×8 stages: vision 12.8, vision +
 embed 13.4, prefix 27.2, denoise step 8.8, forward 84.2 ms.
+
+### 2026-12-09: Next round: expert ops, 2 chips per camera, bf4 prefix weights (16-chip 79.1 -> 77.0 ms)
+
+Kept:
+
+| Change | Effect |
+|---|---|
+| Expert attention: `scale_mask_softmax_in_place` instead of `attention_softmax_` (same math) | QKᵀ/softmax/PV block 62.4 -> 57.1 µs |
+| qkv weights in L1 on the denoise chips (`PI07_L1_EXW`, default `qkv`) | qkv matmul 18 -> 12 µs |
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip | 79.1 ms (denoise 40.0) | **77.0 ms** (denoise 37.9) | 0.99920 (new noise 0.99932) |
+| 1×8 | 84.4 ms | 83.3 ms | 0.99952 |
+| 1 chip | 192.3 ms | 191.4 ms | 0.99951 |
+
+Measured and dropped:
+
+| Try | Result |
+|---|---|
+| qkv + o + down all in L1 (5-layer chips) | does not fit next to the L1 K/V (CB clash); down in L1 alone gains nothing |
+| Expert matmuls with more cores (qkv 64, up\|gate 72/96) | flat or slower. Time scales with K (down 27, o 14, qkv 12.6 µs): the 1D multicast's in0 path is the limit, not cores or weight placement |
+| in0 width-sharded 1D matmul | worse as shards grow (each core multicasts in turn); down at 8 shards 27.6 -> 23.1 µs alone, not worth the reshards |
+| DRAM-sharded matmul | only supports a 32-row in0 (we have 64) |
+| Fused SDPA for the expert (q32/64 × k64..576, LoFi/HiFi4) | 127-191 µs vs 57 µs |
+| MLP: separate up/gate matmuls with fused GELU, or GELU fused into the multiply | within 2 µs of `geglu`; not worth it |
+| **Vision on 2 chips per camera** (sequence parallel, K/V exchange between neighbour chips) | `ttnn.point_to_point` is 0.9 ms per pairwise exchange of 1.2 MB (1.8 ms for 2.4 MB; the L1 variant once returned wrong data). 27 exchanges would cost more than the ~6 ms the split saves. All-gather moves 4× the needed data; sockets (~14 GB/s) would leave ~1-2 ms net at large complexity |
+| SigLIP fast-approximate GELU (`PI0_SIGLIP_GELU=erf PI0_SIGLIP_GELU_APPROX=1`) | FC1 94 -> 64 µs (−1.7 ms per camera), but image tokens PCC 0.981 -> 0.967, mid prefix K/V 0.83 -> 0.74-0.78, actions 0.99951 -> 0.99934 |
+| SigLIP SDPA HiFi2 | 127 -> 123 µs |
+| bf4 backbone MLP weights | prefix 27.18 -> 27.03 ms only (not weight-bandwidth bound), actions 0.99952 -> 0.99871 |
+
+The prefix weights were already bf8 (the `w_dtype` default). With stock ops the denoise layer is now ~210 µs of kernel time
+per layer; what's left needs custom fused kernels (π0.5-style), ring attention for the prefix K/V gather, or a
+throughput-mode pipeline (row 0 and row 1 are balanced at 39 / 38 ms).
