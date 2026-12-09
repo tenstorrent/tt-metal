@@ -4,11 +4,12 @@
 
 #include "softmax_device_operation.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/tile.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
 
 #include "ttnn/device_operation.hpp"
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::tt_metal;
 
@@ -60,23 +61,17 @@ void SoftmaxDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(!a.is_sharded(), "Quasar softmax does not support sharded input.");
     TT_FATAL(!operation_attributes.output_mem_config.is_sharded(), "Quasar softmax does not support sharded output.");
     TT_FATAL(
-        a.dtype() == DataType::BFLOAT16,
-        "Quasar softmax: input must be BFLOAT16 (no BFLOAT8_B on Quasar; FLOAT32 not implemented), got: {}",
+        a.dtype() == DataType::BFLOAT16 || is_mx(a.dtype()),
+        "Quasar softmax: input must be BFLOAT16 or an MX format (no BFLOAT8_B on Quasar; FLOAT32 not implemented), "
+        "got: {}",
         a.dtype());
     TT_FATAL(
         a.tensor_spec().tile() == Tile{},
         "Quasar softmax requires standard 32x32 tiles, got {}x{}",
         a.tensor_spec().tile().get_height(),
         a.tensor_spec().tile().get_width());
-    // Both reductions run over every physical tile of the row (no padding mask yet), so the softmax dimension
-    // must be tile-aligned with no padded columns; the factory schedules the input's physical rows, so the
-    // other dims must not be padded beyond the last logical tile either.
-    TT_FATAL(
-        a.logical_shape()[-1] % tt::constants::TILE_WIDTH == 0 && a.padded_shape()[-1] == a.logical_shape()[-1],
-        "Quasar softmax: the last dimension ({}) must be a multiple of {} with no padded columns (padded {})",
-        a.logical_shape()[-1],
-        tt::constants::TILE_WIDTH,
-        a.padded_shape()[-1]);
+    // The factory schedules the input's physical tiles, so no dim may be padded beyond its last logical tile.
+    // Padded columns in the last tile of a row are masked to -inf by the kernels.
     TT_FATAL(
         softmax_is_minimally_tile_padded(a),
         "Quasar softmax does not support padding beyond the last logical tile (logical {}, padded {})",
@@ -91,7 +86,7 @@ TensorSpec SoftmaxDeviceOperation::compute_output_specs(
     const auto& in_layout = input.tensor_spec().tensor_layout();
     return TensorSpec(
         input.logical_shape(),
-        TensorLayout(
+        tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
             input.dtype(),
             in_layout.get_page_config(),
             operation_attributes.output_mem_config,

@@ -9,6 +9,7 @@
 #include "moe_routing_remap_device_operation.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 namespace ttnn::operations::data_movement {
 
@@ -16,12 +17,24 @@ void MoeRoutingRemapDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     const auto& input_routing_weights = tensor_args.input_routing_weights;
     TT_FATAL(
+        input_routing_weights.dtype() == tt::tt_metal::DataType::BFLOAT16 ||
+            input_routing_weights.dtype() == tt::tt_metal::DataType::FLOAT32,
+        "input tensor expected to be bfloat16 or float32, got {}",
+        input_routing_weights.dtype());
+    TT_FATAL(
         input_routing_weights.layout() == tt::tt_metal::Layout::ROW_MAJOR, "input tensor expected to be row major");
 
     const auto& input_routing_weights_shape = input_routing_weights.logical_shape();
     TT_FATAL(
         input_routing_weights_shape.rank() == 2 && input_routing_weights_shape[0] == 1, "expected input shape [1,E]");
     const auto num_cluster_experts = input_routing_weights_shape[1];
+    // The kernels index experts with uint16_t, so more experts would wrap onto the wrong ones.
+    TT_FATAL(num_cluster_experts <= 65536, "Number of experts ({}) must be at most 65536", num_cluster_experts);
+    // The writer writes the whole row as one page, which holds only for interleaved tensors.
+    TT_FATAL(!input_routing_weights.memory_config().is_sharded(), "routing_weights_tensor must be interleaved");
+    TT_FATAL(
+        !operation_attributes.output_mem_config.value_or(input_routing_weights.memory_config()).is_sharded(),
+        "The output memory configuration must be interleaved");
 
     // A zero count reaches the factory as non_zero_per_device == 0, which builds the c_1 index CB
     // with a zero page size and total size instead of failing here.
@@ -75,7 +88,7 @@ MoeRoutingRemapDeviceOperation::spec_return_value_t MoeRoutingRemapDeviceOperati
     const auto& old_spec = routing_weights.tensor_spec();
     return tt::tt_metal::TensorSpec(
         old_spec.logical_shape(),
-        TensorLayout(
+        tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
             old_spec.tensor_layout().get_data_type(),
             old_spec.tensor_layout().get_page_config(),
             mem_config,
