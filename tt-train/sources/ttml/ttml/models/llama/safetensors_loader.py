@@ -487,7 +487,6 @@ def export_hf_checkpoint(
 ) -> Path:
     """Write the Llama in the dcp checkpoint at *ckpt_dir*, built from *config*, as a HuggingFace model directory,
     on the host with no device (``ttml.models.hf.export_hf_from_checkpoint``)."""
-    from ttml.distributed_checkpointing import read_index
-
-    names = [key[len("model/") :] for key in read_index(str(ckpt_dir)).entries if key.startswith("model/")]
-    return export_hf_from_checkpoint(ckpt_dir, hf_layout(config, names), out_dir, hf_source_dir, max_shard_size, dtype)
+    return export_hf_from_checkpoint(
+        ckpt_dir, lambda names: hf_layout(config, names), out_dir, hf_source_dir, max_shard_size, dtype
+    )

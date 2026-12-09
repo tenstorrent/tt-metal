@@ -185,6 +185,10 @@ def unpermute_proj_rows(w: np.ndarray, n_heads: int) -> np.ndarray:
 def permute_proj_rows(w: np.ndarray, n_heads: int) -> np.ndarray:
     """Reorder axis 0 from TTML's interleaved RoPE pairs back to HF's per-head ``[first_half, second_half]``:
     the inverse of :func:`unpermute_proj_rows`. Other axes are unchanged."""
+    if w.ndim < 1:
+        raise RuntimeError(f"expected at least a 1-D array, got shape {w.shape}")
+    if n_heads <= 0:
+        raise RuntimeError(f"n_heads must be positive, got {n_heads}")
     rows = w.shape[0]
     if rows % n_heads != 0:
         raise RuntimeError(f"rows {rows} not divisible by n_heads {n_heads}")

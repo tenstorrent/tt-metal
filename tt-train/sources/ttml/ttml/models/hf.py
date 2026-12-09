@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -43,6 +44,12 @@ class HfTensor:
     name: str  # as HF names it, e.g. "model.layers.0.self_attn.q_proj.weight"
     shape: tuple[int, ...]  # its HF shape: 1-D for norm weights and biases, [out, in] otherwise
 
+    def __post_init__(self) -> None:
+        if len(self.shape) not in (1, 2):
+            raise ValueError(f"{self.name}: expected a 1-D or 2-D HF tensor shape, got {self.shape}")
+        if any(dim <= 0 for dim in self.shape):
+            raise ValueError(f"{self.name}: HF tensor shape dims must be positive, got {self.shape}")
+
     @property
     def rows(self) -> int:
         """The rows it fills in the parameter: a 1-D tensor is part of one row."""
@@ -61,15 +68,40 @@ class HfTensors:
     inverse: BlockTransform | None = None
 
     def __post_init__(self) -> None:
+        if not self.tensors:
+            raise ValueError("HfTensors requires at least one HfTensor")
         if (self.transform is None) != (self.inverse is None):
             raise ValueError(f"{[t.name for t in self.tensors]}: a transform needs its inverse, to export it back")
         if len({len(t.shape) for t in self.tensors}) > 1:
             raise ValueError(f"{[t.name for t in self.tensors]}: a parameter holds 1-D or 2-D tensors, not both")
+        if not self.is_row_vector and len({t.shape[1] for t in self.tensors}) > 1:
+            raise ValueError(
+                f"{[t.name for t in self.tensors]}: 2-D tensors stacked by rows must share one column count"
+            )
 
     @property
     def is_row_vector(self) -> bool:
         """Whether the tensors are 1-D, laid side by side in the parameter's one row."""
         return len(self.tensors[0].shape) == 1
+
+    @property
+    def expected_2d_shape(self) -> tuple[int, int]:
+        """The 2-D canonical shape ``(rows, cols)`` this parameter must hold."""
+        if self.is_row_vector:
+            return 1, sum(tensor.shape[0] for tensor in self.tensors)
+        return sum(tensor.rows for tensor in self.tensors), self.tensors[0].shape[1]
+
+
+def _check_canonical_shape(name: str, held: HfTensors, canonical_shape: Sequence[int]) -> None:
+    """Validate a parameter's canonical shape against *held* before anything is written."""
+    shape = tuple(int(dim) for dim in canonical_shape)
+    if len(shape) > 2:
+        if any(dim != 1 for dim in shape[:-2]):
+            raise RuntimeError(f"{name}: the leading dims of {shape} must be 1")
+        shape = shape[-2:]
+    expected = held.expected_2d_shape
+    if len(shape) != 2 or shape != expected:
+        raise RuntimeError(f"{name}: canonical shape {tuple(canonical_shape)} does not match expected 2-D {expected}")
 
 
 def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray]:
@@ -90,12 +122,22 @@ def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray
         blocks = np.split(array.reshape(-1), np.cumsum(sizes)[:-1])
     else:
         rows = [tensor.rows for tensor in held.tensors]
+        cols = held.tensors[0].shape[1]
         if array.ndim != 2 or array.shape[0] != sum(rows):
             raise RuntimeError(f"{names}: need a 2-D array of {sum(rows)} rows, got {array.shape}")
+        if array.shape[1] != cols:
+            raise RuntimeError(f"{names}: need a 2-D array of shape {(sum(rows), cols)}, got {array.shape}")
         blocks = np.split(array, np.cumsum(rows)[:-1])
     if held.inverse is not None:
         blocks = held.inverse(*blocks)
-    return {tensor.name: block.reshape(tensor.shape).copy() for tensor, block in zip(held.tensors, blocks)}
+    if len(blocks) != len(held.tensors):
+        raise RuntimeError(f"{names}: inverse returned {len(blocks)} blocks, expected {len(held.tensors)}")
+    result: dict[str, np.ndarray] = {}
+    for tensor, block in zip(held.tensors, blocks, strict=True):
+        if block.shape != tensor.shape:
+            raise RuntimeError(f"{tensor.name}: block has shape {block.shape}, expected {tensor.shape}")
+        result[tensor.name] = block.copy()
+    return result
 
 
 def check_fused_layout(name: str, held: HfTensors, transform: Any, tp_split: Sequence[int]) -> None:
@@ -117,6 +159,9 @@ def check_fused_layout(name: str, held: HfTensors, transform: Any, tp_split: Seq
     from ttml.distributed_checkpointing._layouts import fused_segments
 
     ndim = len(tp_split)
+    min_ndim = 1 if held.is_row_vector else 2
+    if ndim < min_ndim:
+        raise ValueError(f"{name}: expected at least {min_ndim}-D tp_split, got {tuple(tp_split)}")
     if held.is_row_vector:  # side by side in the parameter's one row
         dim, sizes = ndim - 1, tuple(int(tensor.shape[0]) for tensor in held.tensors)
     else:
@@ -205,13 +250,33 @@ def write_hf(
     ``model.safetensors.index.json``, the shards following *layout*'s order. A shard is written as soon as its tensors
     are in, so the host holds about one shard when the parameters come in *layout*'s order. The config and tokenizer
     files of *hf_source_dir* (the checkpoint the model was loaded from) are copied alongside, so the directory loads
-    with ``AutoModelForCausalLM.from_pretrained``. Files of an earlier export in *out_dir* are removed first.
+    with ``AutoModelForCausalLM.from_pretrained``. Output files are staged and moved into *out_dir* only after all
+    shards succeed, replacing any earlier export's weights.
     """
     from huggingface_hub import split_state_dict_into_shards_factory
     from safetensors.numpy import save_file
 
-    written = np.dtype(dtype)
-    shapes = {tensor.name: tensor.shape for held in layout.values() for tensor in held.tensors}
+    written = _export_dtype(dtype, set())
+    if not layout:
+        raise ValueError("layout must map at least one parameter")
+    shapes: dict[str, tuple[int, ...]] = {}
+    for held in layout.values():
+        for tensor in held.tensors:
+            if tensor.name in shapes:
+                raise ValueError(f"duplicate HF tensor name in layout: {tensor.name}")
+            shapes[tensor.name] = tensor.shape
+
+    out_path = Path(out_dir)
+    if out_path.exists() and not out_path.is_dir():
+        raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
+    source_dir: Path | None = None
+    if hf_source_dir is not None:
+        source_dir = Path(hf_source_dir)
+        if not source_dir.is_dir():
+            raise FileNotFoundError(f"hf_source_dir does not exist or is not a directory: {source_dir}")
+        if out_path.resolve() == source_dir.resolve():
+            raise ValueError(f"out_dir and hf_source_dir must be different directories: {out_path}")
+
     split = split_state_dict_into_shards_factory(
         shapes,
         get_storage_size=lambda shape: int(np.prod(shape)) * written.itemsize,
@@ -219,44 +284,58 @@ def write_hf(
         max_shard_size=max_shard_size,
     )
 
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    # A previous export's shards would be loaded alongside these.
-    stale = [out_path / WEIGHTS_NAME, out_path / WEIGHTS_INDEX_NAME, *out_path.glob("model-*-of-*.safetensors")]
-    for path in stale:
-        path.unlink(missing_ok=True)
+    resolved_out = out_path.resolve()
+    staging_parent = resolved_out if resolved_out.is_dir() else resolved_out.parent
+    staging_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=staging_parent, prefix=".hf_export_") as staging:
+        staging_path = Path(staging)
+        shards = iter(split.filename_to_tensors.items())
+        shard = next(shards, None)
+        pending: dict[str, np.ndarray] = {}
+        seen: set[str] = set()
+        for name, array in parameters:
+            if name not in layout:
+                raise NotImplementedError(f"{name}: no HF tensor to write it to, and the export would drop it")
+            if name in seen:
+                raise RuntimeError(f"{name}: given twice")
+            seen.add(name)
+            for hf_name, value in split_hf_tensors(array, layout[name]).items():
+                pending[hf_name] = value.astype(written, copy=False)
+            # A shard is complete once all of its tensors are in.
+            while shard is not None and all(tensor in pending for tensor in shard[1]):
+                filename, names = shard
+                tensors = {tensor: pending.pop(tensor) for tensor in names}
+                save_file(tensors, str(staging_path / filename), metadata={"format": "pt"})
+                shard = next(shards, None)
+        if missing := sorted(set(layout) - seen):
+            raise RuntimeError(f"no values were given for {missing}")
+        if shard is not None or pending:
+            raise RuntimeError(f"incomplete shard write: remaining shard={shard}, pending={sorted(pending)}")
+        if split.is_sharded:
+            index = {
+                "metadata": {
+                    "total_parameters": sum(int(np.prod(shape)) for shape in shapes.values()),
+                    **split.metadata,
+                },
+                "weight_map": split.tensor_to_filename,
+            }
+            (staging_path / WEIGHTS_INDEX_NAME).write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
+        if source_dir is not None:
+            for file_name in HF_CONFIG_FILES:
+                source = source_dir / file_name
+                if source.is_file():
+                    shutil.copy2(source, staging_path / file_name)
 
-    shards = iter(split.filename_to_tensors.items())
-    shard = next(shards, None)
-    pending: dict[str, np.ndarray] = {}
-    seen: set[str] = set()
-    for name, array in parameters:
-        if name not in layout:
-            raise NotImplementedError(f"{name}: no HF tensor to write it to, and the export would drop it")
-        if name in seen:
-            raise RuntimeError(f"{name}: given twice")
-        seen.add(name)
-        for hf_name, value in split_hf_tensors(array, layout[name]).items():
-            pending[hf_name] = value.astype(written, copy=False)
-        # A shard is complete once all of its tensors are in.
-        while shard is not None and all(tensor in pending for tensor in shard[1]):
-            filename, names = shard
-            tensors = {tensor: pending.pop(tensor) for tensor in names}
-            save_file(tensors, str(out_path / filename), metadata={"format": "pt"})
-            shard = next(shards, None)
-    if missing := sorted(set(layout) - seen):
-        raise RuntimeError(f"no values were given for {missing}")
-    if split.is_sharded:
-        index = {
-            "metadata": {"total_parameters": sum(int(np.prod(shape)) for shape in shapes.values()), **split.metadata},
-            "weight_map": split.tensor_to_filename,
-        }
-        (out_path / WEIGHTS_INDEX_NAME).write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
-    if hf_source_dir is not None:
-        for file_name in HF_CONFIG_FILES:
-            source = Path(hf_source_dir) / file_name
-            if source.is_file():
-                shutil.copy2(source, out_path / file_name)
+        out_path.mkdir(parents=True, exist_ok=True)
+        staged_files = list(staging_path.iterdir())
+        new_names = {staged_file.name for staged_file in staged_files}
+        # A previous export's shards would be loaded alongside these.
+        stale = [out_path / WEIGHTS_NAME, out_path / WEIGHTS_INDEX_NAME, *out_path.glob("model-*-of-*.safetensors")]
+        for staged_file in staged_files:
+            os.replace(staged_file, out_path / staged_file.name)
+        for path in stale:
+            if path.name not in new_names:
+                path.unlink(missing_ok=True)
     return out_path
 
 
@@ -271,24 +350,31 @@ def export_hf(
     """Write the parameters of the live *model* as a HuggingFace model directory (``write_hf``).
 
     Each parameter is gathered to the host and put in canonical layout first (``canonical_parameters``), so a model
-    sharded over DP, FSDP or TP exports the same files as on one device. The weights are written as *dtype* (float32,
-    float16, or bfloat16; by default the dtype the parameters are stored in).
+    sharded over DP, FSDP or TP exports the same files as on one device. Intended for single-process (or rank-0)
+    export; for multi-host or multi-rank jobs, save a dcp checkpoint and use ``export_hf_from_checkpoint``. The weights
+    are written as *dtype* (float32, float16, or bfloat16; by default the dtype the parameters are stored in).
 
     Raises, before anything is written:
         NotImplementedError: the model has a parameter *layout* does not map: the export would drop it.
+        RuntimeError: *layout* names a parameter the model lacks, or a parameter's canonical shape disagrees with
+            *layout*.
         ValueError: *dtype* is not float32, float16, or bfloat16; or it was left unset and the parameters are
             stored as more than one dtype, or as a dtype this export cannot write; or a fused parameter's declared
             segments disagree with the HF tensors *layout* cuts it into (``check_fused_layout``).
     """
     from ttml.distributed_checkpointing import canonical_parameters
-    from ttml.distributed_checkpointing._state_dict import collect_model
+    from ttml.distributed_checkpointing._state_dict import MODEL_PREFIX, collect_model, reshard_fsdp_modules
 
+    reshard_fsdp_modules(model)
     parameters = model.parameters()
     _refuse_unmapped(parameters, layout)
-    infos = {live.key[len("model/") :]: live.info for live in collect_model(model) if live.info.role == "param"}
+    if missing := sorted(set(layout) - set(parameters)):
+        raise RuntimeError(f"the model has no parameters {missing}")
+    infos = {live.key[len(MODEL_PREFIX) :]: live.info for live in collect_model(model) if live.info.role == "param"}
     for name in parameters:
-        if name in layout:
-            check_fused_layout(name, layout[name], infos[name].transform, infos[name].tp_split)
+        held = layout[name]
+        check_fused_layout(name, held, infos[name].transform, infos[name].tp_split)
+        _check_canonical_shape(name, held, infos[name].canonical_shape)
     stored: set[np.dtype] = set()
     if dtype is None:
         for name in layout:
@@ -300,7 +386,7 @@ def export_hf(
             stored.add(numpy_dtype)
     written = _export_dtype(dtype, stored)
     # In the order canonical_parameters gives them, so each shard is written as soon as it is complete.
-    ordered = {name: layout[name] for name in parameters if name in layout}
+    ordered = {name: layout[name] for name in parameters}
     return write_hf(
         canonical_parameters(model, names=ordered), ordered, out_dir, written, hf_source_dir, max_shard_size
     )
@@ -308,7 +394,7 @@ def export_hf(
 
 def export_hf_from_checkpoint(
     ckpt_dir: str | os.PathLike,
-    layout: Mapping[str, HfTensors],
+    layout: Mapping[str, HfTensors] | Callable[[Iterable[str]], Mapping[str, HfTensors]],
     out_dir: str | os.PathLike,
     hf_source_dir: str | os.PathLike | None = None,
     max_shard_size: int | str = "5GB",
@@ -316,27 +402,30 @@ def export_hf_from_checkpoint(
 ) -> Path:
     """Write the model parameters of the dcp checkpoint at *ckpt_dir* as a HuggingFace model directory, on the host
     with no device: the offline counterpart of ``export_hf``, for a run sharded over many devices or hosts. *layout*
-    is the model's, built from its config. By default the weights keep the dtype they were saved in. A fused
-    parameter's segments, as the checkpoint recorded them, must agree with *layout* (``check_fused_layout``)."""
+    is the model's, built from its config (either a mapping or a callable ``parameter_names -> layout``). By default
+    the weights keep the dtype they were saved in. A fused parameter's segments, as the checkpoint recorded them, must
+    agree with *layout* (``check_fused_layout``)."""
     from ttml.distributed_checkpointing import iter_canonical, read_index
+    from ttml.distributed_checkpointing._state_dict import MODEL_PREFIX
 
-    prefix = "model/"
     params = {
-        key[len(prefix) :]: entry
+        key[len(MODEL_PREFIX) :]: entry
         for key, entry in read_index(str(ckpt_dir)).entries.items()
-        if key.startswith(prefix) and entry.role == "param"
+        if key.startswith(MODEL_PREFIX) and entry.role == "param"
     }
-    _refuse_unmapped(params, layout)
-    if missing := sorted(set(layout) - set(params)):
+    resolved_layout = layout(params) if callable(layout) else layout
+    _refuse_unmapped(params, resolved_layout)
+    if missing := sorted(set(resolved_layout) - set(params)):
         raise RuntimeError(f"the checkpoint has no parameters {missing}")
-    for name, held in layout.items():
+    for name, held in resolved_layout.items():
         check_fused_layout(name, held, params[name].transform, params[name].tp_split)
+        _check_canonical_shape(name, held, params[name].canonical_shape)
     stored: set[np.dtype] = set()
     if dtype is None:
-        for name in layout:
+        for name in resolved_layout:
             if (numpy_dtype := _CHECKPOINT_DTYPES.get(params[name].dtype)) is None:
                 raise ValueError(f"{name}: saved as {params[name].dtype}; pass dtype to export it")
             stored.add(numpy_dtype)
     written = _export_dtype(dtype, stored)
-    ordered = {name: layout[name] for name in sorted(layout)}  # iter_canonical gives the keys sorted
+    ordered = {name: resolved_layout[name] for name in sorted(resolved_layout)}  # iter_canonical gives the keys sorted
     return write_hf(iter_canonical(str(ckpt_dir)), ordered, out_dir, written, hf_source_dir, max_shard_size)
