@@ -1070,7 +1070,7 @@ static_assert(
 // trailing SFPENCC of every comparator). One exception: a float-mode store16 flushes fp32
 // denormals to zero, so keeping them in LREGs across phases can change their tie order
 // against zeros (the values themselves are unchanged).
-// One straight-line body per phase range, picked per column (bitonic_topk_pick_ph0_to_3_group):
+// One straight-line body per phase range, dispatched per column (bitonic_topk_run_ph0_to_3_group):
 // the group loop is RISC-issue-bound, so it carries no runtime phase-range branches.
 // `record` is set on the first group of a column; see the slot note above.
 template <bool STABLE_SORT, bool FUSED, TopkTieOrder TIE_ORDER, int PH_LO, int PH_HI>
@@ -1118,21 +1118,24 @@ template <bool STABLE_SORT, bool FUSED, TopkTieOrder TIE_ORDER, int PH_LO, int P
     }
 }
 
-using topk_group_fn = void (*)(bool, bool);
-
+// Direct calls only: a table of function addresses lands in .rodata as one absolute R_RISCV_32
+// per entry, kernel ELFs are linked with -Wl,--emit-relocs, and the loader rejects any segment
+// that still carries relocations (tt_metal/llrt/tt_memory.cpp). A switch of direct calls lowers
+// to a PC-relative jump table, which the loader accepts. Wormhole hit this (#69088, fixed by
+// #69109); the lowering is identical on every Tensix target, so keep this form.
 template <bool STABLE_SORT, bool FUSED, TopkTieOrder TIE_ORDER>
-inline topk_group_fn bitonic_topk_pick_ph0_to_3_group(int ph_lo, int ph_hi) {
+inline void bitonic_topk_run_ph0_to_3_group(int ph_lo, int ph_hi, bool dir, bool record) {
     switch (ph_lo * 4 + ph_hi) {
-        case 0: return &bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 0, 0>;
-        case 1: return &bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 0, 1>;
-        case 2: return &bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 0, 2>;
-        case 3: return &bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 0, 3>;
-        case 5: return &bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 1, 1>;
-        case 6: return &bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 1, 2>;
-        case 7: return &bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 1, 3>;
-        case 10: return &bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 2, 2>;
-        case 11: return &bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 2, 3>;
-        default: return &bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 3, 3>;
+        case 0: bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 0, 0>(dir, record); break;
+        case 1: bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 0, 1>(dir, record); break;
+        case 2: bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 0, 2>(dir, record); break;
+        case 3: bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 0, 3>(dir, record); break;
+        case 5: bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 1, 1>(dir, record); break;
+        case 6: bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 1, 2>(dir, record); break;
+        case 7: bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 1, 3>(dir, record); break;
+        case 10: bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 2, 2>(dir, record); break;
+        case 11: bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 2, 3>(dir, record); break;
+        default: bitonic_topk_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER, 3, 3>(dir, record); break;
     }
 }
 
@@ -1260,11 +1263,10 @@ inline void _bitonic_topk_phases_steps(
                 // Phases 0..3 run back to back in LREGs per 16-datum group (see
                 // bitonic_topk_ph0_to_3_group): one load16/store16 per group instead of one per phase.
                 const int ph_hi = (i_end_phase < 3) ? i_end_phase : 3;
-                const topk_group_fn group = bitonic_topk_pick_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER>(ph, ph_hi);
                 TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
                 // The step passes below reuse slots 16..31, so every column re-records the
                 // ph2/ph3 bodies on its first group.
-                group(dir, true /*record*/);
+                bitonic_topk_run_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER>(ph, ph_hi, dir, true /*record*/);
                 ph = 4;
             }
             for (; ph <= i_end_phase; ph++) {
