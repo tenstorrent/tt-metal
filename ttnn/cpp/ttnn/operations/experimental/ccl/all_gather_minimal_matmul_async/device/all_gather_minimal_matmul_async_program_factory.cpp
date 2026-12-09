@@ -4,12 +4,12 @@
 
 #include "all_gather_minimal_matmul_async_device_operation.hpp"
 #include "all_gather_minimal_matmul_async_program_factory.hpp"
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/operations/cb_utils.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
@@ -19,7 +19,7 @@
 #include "ttnn/operations/common/hash_without_rows.hpp"
 #include <algorithm>
 #include <bit>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -283,6 +283,7 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     const std::optional<ttnn::GlobalSemaphore>& barrier_semaphore,
     //    bool using_persistent_buffers,
     const bool transpose_core_grid,
+    const bool mcast,
     const uint32_t num_workers_per_link,
     const uint32_t num_buffers_per_channel,
     uint32_t N_chunks,
@@ -299,7 +300,10 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     const std::vector<ttnn::GlobalSemaphore>& fsdp_semaphore,
     ttnn::ccl::Topology fsdp_topology,
     bool fuse_swiglu = false,
-    const std::optional<ttnn::MeshCoordinate>& linear_far_end_coord = std::nullopt) {
+    const std::optional<ttnn::MeshCoordinate>& linear_far_end_coord = std::nullopt,
+    bool gather_in1 = false,
+    bool transpose_b = false,
+    bool swiglu_last_chunk = false) {
     tt::tt_metal::ProgramDescriptor desc;
     auto* device = input_tensor.device();
 
@@ -358,6 +362,11 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     uint32_t K = in0_tensor_shape[-1];
     uint32_t M = ttnn::operations::common::folded_rows(input_tensor);
     uint32_t N = in1_tensor_shape[-1];
+    if (gather_in1) {
+        // The slots hold in1 and in0 (see agmm_m): M is in1's N and N is in0's rows.
+        M = input_tensor.padded_shape()[transpose_b ? -2 : -1];
+        N = ttnn::operations::common::folded_rows(weight_tensor);
+    }
 
     uint32_t M_tiles = M / tt::constants::TILE_HEIGHT;
     uint32_t K_tiles = K / tt::constants::TILE_WIDTH;
@@ -380,6 +389,9 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
      */
     uint32_t subblock_h = config.has_value() ? config.value().subblock_h : default_subblock_h;
     uint32_t subblock_w = config.has_value() ? config.value().subblock_w : default_subblock_w;
+    if (gather_in1 && !config.has_value() && subblock_h < subblock_w) {
+        std::swap(subblock_h, subblock_w);
+    }
 
     uint32_t M_block_tiles = config.has_value() ? config.value().M_block_size : default_M_block_tiles;
     uint32_t K_block_tiles = config.has_value() ? config.value().K_block_size : default_K_block_tiles;
@@ -459,6 +471,28 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
             N_block_tiles);
     }
 
+    // Fabric2D / TorusXY: the kernels route by fabric node (chip, mesh) with HybridMeshPacketHeader instead of
+    // by hop count. get_forward_backward_line_unicast_configuration already returns (mesh, chip) on 2D.
+    const bool fabric_2d = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*device));
+    // Grouped N split (swiglu_last_chunk): per core, the N range is virtual, [A part | B part]; the kernels map it to
+    // the physical columns (grp_phys_n).
+    const bool grouped_n = swiglu_last_chunk;
+    ttnn::experimental::prim::AgmmGroupedNSplit grp;
+    if (grouped_n) {
+        grp = ttnn::experimental::prim::agmm_grouped_n_split(
+            chunk_sizes,
+            transpose_core_grid,
+            fabric_2d,
+            mcast,
+            topology == ttnn::ccl::Topology::Linear,
+            M_tiles,
+            M_block_tiles,
+            N_block_tiles,
+            in0_parallel_axis_cores,
+            in1_parallel_axis_cores);
+    }
+    const auto [grp_a_tiles, grp_a_pc, grp_b_pc] = grp;
+
     log_debug(tt::LogOp, "N_tiles_per_core: {}", N_tiles_per_core);
     log_debug(tt::LogOp, "N_blocks_per_core: {}", N_blocks_per_core);
 
@@ -484,19 +518,13 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     // SwiGLU writes half the N tiles per block (one per gate/up pair); the intermediate
     // still holds the full (2N) block.
     uint32_t out_cb_num_tiles = fuse_swiglu ? (out_block_num_tiles / 2) : out_block_num_tiles;  // single-buffered
-    // Fabric2D / TorusXY: the kernels route by fabric node (chip, mesh) with HybridMeshPacketHeader instead of
-    // by hop count. get_forward_backward_line_unicast_configuration already returns (mesh, chip) on 2D.
-    const bool fabric_2d = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig());
     // Fabric2D Linear: the 1D path's one-way ring (each rank sends to rank - 1, rank 0 to the last rank), routed by
     // fabric node. The two ends of the line reach each other through it (linear_far_end_coord).
     const bool linear_2d = fabric_2d && topology == ttnn::ccl::Topology::Linear;
-    // Fabric2D (the KDA Galaxy path): input blocks reach a whole row or column of the matmul grid in one multicast
-    // write instead of hopping core to core. Every other configuration keeps the core-to-core relay.
-    const bool mcast = fabric_2d && !transpose_core_grid;
-    // Multicast path: the last K block packs straight to the output over its FP32 partials. Needs a plain output (no
+    // Direct output: the last K block packs straight to the output over its FP32 partials. Needs a plain output (no
     // bias, ternary, SwiGLU or activation), 1-tile-high subblocks, whole subblocks per N block.
-    const bool direct_out = mcast && !fuse_swiglu && !use_bias && !use_fused_ternary && !fused_activation.has_value() &&
-                            subblock_h == 1 && fp32_dest_acc_en && K_blocks > 1 &&
+    const bool direct_out = !gather_in1 && !fuse_swiglu && !grouped_n && !use_bias && !use_fused_ternary &&
+                            !fused_activation.has_value() && subblock_h == 1 && fp32_dest_acc_en && K_blocks > 1 &&
                             N_tiles_per_core % N_block_tiles == 0 && N_block_tiles % subblock_w == 0;
     // With direct output, a core whose only output block is this one has it packed and written a row at a time, so one
     // row of output buffer is enough; frees M_block - 1 rows of L1 for larger K blocks.
@@ -811,6 +839,12 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     if (fuse_swiglu) {
         defines["FUSE_SWIGLU"] = "1";
     }
+    if (gather_in1) {
+        defines["GATHER_IN1"] = "1";
+        if (transpose_b) {
+            defines["TRANSPOSE_B"] = "1";
+        }
+    }
     if (use_fused_ternary) {
         defines["FUSE_TERNARY"] = "1";
 
@@ -864,9 +898,9 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     const auto full_tile = [](const tt::tt_metal::Tile& tile) {
         return tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH;
     };
-    const bool row_mop = mcast && device->arch() == tt::ARCH::BLACKHOLE &&
-                         full_tile(input_tensor.tensor_spec().tile()) && full_tile(weight_tensor.tensor_spec().tile());
-    // Multicast path options, read by the kernels as constexprs.
+    const bool row_mop = device->arch() == tt::ARCH::BLACKHOLE && full_tile(input_tensor.tensor_spec().tile()) &&
+                         full_tile(weight_tensor.tensor_spec().tile());
+    // Kernel options, read as constexprs.
     const tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs agmm_named_args = {
         {"mcast", mcast},
         {"row_mop", row_mop},
@@ -874,6 +908,30 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
         {"in1_chunk_w", in1_chunk_w},
         {"out_piece_w", direct_out ? subblock_w : N_block_tiles},
         {"in0_cb_blocks", double_buffer_factor}};
+    if (grouped_n) {
+        defines["GROUPED_N"] = "1";
+        defines["GRP_A_TILES"] = std::to_string(grp_a_tiles);
+        defines["GRP_A_PER_CORE"] = std::to_string(grp_a_pc);
+        defines["GRP_B_PER_CORE"] = std::to_string(grp_b_pc);
+        // Every (M, N) block accumulates K in the forward order, as the separate QKV and MLP-in ops do (each has one
+        // N block per core, so it never reaches the ring's per-N-block K reversal), at the cost of the in0 reuse
+        // between N blocks.
+        defines["K_FORWARD_ONLY"] = "1";
+        // Output-space chunk table for the writers: the SwiGLU chunk is half as wide as its weight columns.
+        std::string w_out, o_out = "0";
+        uint32_t run = 0;
+        for (uint32_t c = 0; c < N_chunks; c++) {
+            uint32_t w = chunk_sizes[c] / tt::constants::TILE_WIDTH;
+            if (c + 1 == N_chunks) {
+                w /= 2;
+            }
+            w_out += (c == 0 ? "" : ",") + std::to_string(w);
+            run += w;
+            o_out += "," + std::to_string(run);
+        }
+        defines["CHUNK_TILE_WIDTHS_OUT"] = w_out;
+        defines["CHUNK_TILE_OFFSETS_OUT"] = o_out;
+    }
 
     in0_defines = defines;
     in0_defines["READ_FROM_LOCAL_INPUT"] = "1";
@@ -1846,7 +1904,8 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
              {"in1_chain_increasing", in1_noc == tt::tt_metal::NOC::NOC_0}});
     }
 
-    // in1 down each column from row 0, in0 along each row from x = 0; without multicast the channels are absent.
+    // Each block goes from its sender core across its row or column of the grid (in1 down the columns, in0 along the
+    // rows; the other way round on a transposed grid); without multicast the channels are absent.
     std::array<std::reference_wrapper<tt::tt_metal::KernelDescriptor>, 2> in1_targets{
         desc.kernels[kIn1SenderKernelIdx], desc.kernels[kIn1ReceiverKernelIdx]};
     std::array<std::reference_wrapper<tt::tt_metal::KernelDescriptor>, 3> in0_targets{
@@ -1868,30 +1927,31 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
         }
         return desc;
     }
-    const auto column_mcast = [&](bool handshake) {
+    const auto pipe = [&](tt::tt_metal::NOC noc, bool along_columns, bool handshake) {
         return ttnn::kernel_lib::host::Mcast(
             *device,
-            ttnn::kernel_lib::host::McastConfig{.noc = in1_noc, .handshake = handshake},
+            ttnn::kernel_lib::host::McastConfig{.noc = noc, .handshake = handshake},
             tt::tt_metal::CoreRangeSet(core_grid),
-            grid_size.y,
+            along_columns ? grid_size.y : grid_size.x,
             ttnn::kernel_lib::host::McastFixedSenderConfig{},
-            ttnn::kernel_lib::host::McastCoreOrder::ColumnMajor);
+            along_columns ? ttnn::kernel_lib::host::McastCoreOrder::ColumnMajor
+                          : ttnn::kernel_lib::host::McastCoreOrder::RowMajor);
     };
-    auto in1_mcast = column_mcast(/*handshake=*/true);
-    in1_mcast.attach(desc, "in1_mcast", in1_targets, next_semaphore_id);
+    // The pipes' ids go above every id already in the program: on Fabric1D the mux clients' semaphores are allocated
+    // per core (find_available_semaphore_id) past the grid ones, on cores the pipes also span.
+    uint32_t first_mcast_semaphore_id = next_semaphore_id;
+    for (const auto& semaphore : desc.semaphores) {
+        first_mcast_semaphore_id = std::max(first_mcast_semaphore_id, semaphore.id + 1);
+    }
+    auto in1_mcast = pipe(in1_noc, !transpose_core_grid, /*handshake=*/true);
+    in1_mcast.attach(desc, "in1_mcast", in1_targets, first_mcast_semaphore_id);
     uint32_t mcast_semaphore_id = in1_mcast.next_semaphore_id();
     for (const auto& channel : in1_chunk_channels) {
-        auto in1_chunk_mcast = column_mcast(/*handshake=*/false);
+        auto in1_chunk_mcast = pipe(in1_noc, !transpose_core_grid, /*handshake=*/false);
         in1_chunk_mcast.attach(desc, channel, in1_targets, mcast_semaphore_id);
         mcast_semaphore_id = in1_chunk_mcast.next_semaphore_id();
     }
-    ttnn::kernel_lib::host::Mcast in0_mcast(
-        *device,
-        ttnn::kernel_lib::host::McastConfig{.noc = in0_noc},
-        tt::tt_metal::CoreRangeSet(core_grid),
-        grid_size.x,
-        ttnn::kernel_lib::host::McastFixedSenderConfig{},
-        ttnn::kernel_lib::host::McastCoreOrder::RowMajor);
+    auto in0_mcast = pipe(in0_noc, transpose_core_grid, /*handshake=*/true);
     in0_mcast.attach(desc, "in0_mcast", in0_targets, mcast_semaphore_id);
 
     return desc;
@@ -1904,6 +1964,53 @@ namespace ttnn::experimental::prim {
 std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t> default_block_sizes(
     uint32_t M, uint32_t K, uint32_t N, bool fp32_dest_acc_en) {
     return ::detail::determine_default_block_sizes(M, K, N, fp32_dest_acc_en);
+}
+
+AgmmGroupedNSplit agmm_grouped_n_split(
+    const std::vector<uint32_t>& chunk_sizes,
+    bool transpose_core_grid,
+    bool fabric_2d,
+    bool mcast,
+    bool linear,
+    uint32_t M_tiles,
+    uint32_t M_block_tiles,
+    uint32_t N_block_tiles,
+    uint32_t in0_parallel_axis_cores,
+    uint32_t in1_parallel_axis_cores) {
+    TT_FATAL(transpose_core_grid, "swiglu_last_chunk needs the transposed core grid (M > N or force_transpose)");
+    TT_FATAL(!(fabric_2d || mcast || linear), "swiglu_last_chunk is proven on the 1D fabric Ring unicast path only");
+    AgmmGroupedNSplit split;
+    for (size_t c = 0; c + 1 < chunk_sizes.size(); c++) {
+        TT_FATAL(
+            (chunk_sizes[c] / tt::constants::TILE_WIDTH) % N_block_tiles == 0,
+            "swiglu_last_chunk: chunk {} width must be a multiple of N_block {}",
+            c,
+            N_block_tiles);
+        split.a_tiles += chunk_sizes[c] / tt::constants::TILE_WIDTH;
+    }
+    const uint32_t b_tiles = chunk_sizes.back() / tt::constants::TILE_WIDTH;
+    TT_FATAL(
+        split.a_tiles % in1_parallel_axis_cores == 0 && b_tiles % in1_parallel_axis_cores == 0,
+        "swiglu_last_chunk: group widths A {} / B {} tiles must split evenly over the {} N cores",
+        split.a_tiles,
+        b_tiles,
+        in1_parallel_axis_cores);
+    split.a_per_core = split.a_tiles / in1_parallel_axis_cores;
+    split.b_per_core = b_tiles / in1_parallel_axis_cores;
+    TT_FATAL(
+        N_block_tiles % 2 == 0 && split.a_per_core % N_block_tiles == 0 && split.b_per_core % N_block_tiles == 0,
+        "swiglu_last_chunk: N_block {} must be even and divide both per-core group widths A {} / B {}",
+        N_block_tiles,
+        split.a_per_core,
+        split.b_per_core);
+    // A SwiGLU (B) block takes half an output block, an A block a whole one read contiguously: an odd B block count
+    // per core leaves the next M block's first A block reading past the end of the one-block output buffer.
+    TT_FATAL(
+        (split.b_per_core / N_block_tiles) % 2 == 0 ||
+            agmm_single_m_block(M_tiles, M_block_tiles, in0_parallel_axis_cores),
+        "swiglu_last_chunk: {} SwiGLU blocks per core (odd) need a single M block per core",
+        split.b_per_core / N_block_tiles);
+    return split;
 }
 
 tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(
@@ -1926,6 +2033,7 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(
     const std::optional<ttnn::GlobalSemaphore>& barrier_semaphore,
     // bool using_persistent_buffers,
     const bool transpose_core_grid,
+    const bool mcast,
     const uint32_t num_workers_per_link,
     const uint32_t num_buffers_per_channel,
     uint32_t N_chunks,
@@ -1941,7 +2049,10 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(
     const std::vector<ttnn::GlobalSemaphore>& fsdp_semaphore,
     ttnn::ccl::Topology fsdp_topology,
     bool fuse_swiglu,
-    const std::optional<MeshCoordinate>& linear_far_end_coord) {
+    const std::optional<MeshCoordinate>& linear_far_end_coord,
+    bool gather_in1,
+    bool transpose_b,
+    bool swiglu_last_chunk) {
     return ::detail::all_gather_minimal_matmul_async_factory_helper(
         input_tensor,
         weight_tensor,
@@ -1962,6 +2073,7 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(
         barrier_semaphore,
         // using_persistent_buffers,
         transpose_core_grid,
+        mcast,
         num_workers_per_link,
         num_buffers_per_channel,
         N_chunks,
@@ -1977,7 +2089,10 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(
         fsdp_semaphore,
         fsdp_topology,
         fuse_swiglu,
-        linear_far_end_coord);
+        linear_far_end_coord,
+        gather_in1,
+        transpose_b,
+        swiglu_last_chunk);
 }
 
 tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
@@ -1997,8 +2112,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
     // Fabric2D Linear: the two ends of the line send to each other (factory helper, linear_far_end_coord).
     std::optional<MeshCoordinate> linear_far_end_coord;
     if (attributes.topology == ttnn::ccl::Topology::Linear &&
-        tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig()) && attributes.ring_size > 1 &&
-        (device_index == 0 || device_index == attributes.ring_size - 1)) {
+        tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*tensor_args.input_tensor.device())) &&
+        attributes.ring_size > 1 && (device_index == 0 || device_index == attributes.ring_size - 1)) {
         const int far_end_offset = static_cast<int>(attributes.ring_size) - 1;
         linear_far_end_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
             tensor_args.input_tensor,
@@ -2025,8 +2140,9 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
     const auto& weight_tensor = tensor_args.weight_tensor;
     const auto& bias_tensor = tensor_args.bias_tensor;
     const auto& ag_output_tensor = output_tensor.at(0);
-    const uint32_t M = operations::common::folded_rows(act_tensor);
-    const bool transpose_core_grid = resolve_transpose_core_grid(attributes, M, weight_tensor.padded_shape()[-1]);
+    const uint32_t M = agmm_m(attributes, act_tensor);
+    const bool transpose_core_grid =
+        resolve_transpose_core_grid(attributes, M, agmm_n(attributes, weight_tensor), *act_tensor.device());
 
     // Output layout: [ag_output, (optional: persistent_weight_buffer), chunks...]
     // Strip ag_output (always) and persistent_weight_buffer (if FSDP) from mm_output_tensors.
@@ -2056,6 +2172,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         attributes.barrier_semaphore,
         // attributes.using_persistent_buffers,
         transpose_core_grid,
+        attributes.use_mcast,
         attributes.num_workers_per_link,
         attributes.num_buffers_per_channel,
         attributes.chunks,
@@ -2071,7 +2188,10 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         attributes.fsdp_semaphore,
         attributes.fsdp_topology,
         attributes.fuse_swiglu,
-        linear_far_end_coord);
+        linear_far_end_coord,
+        attributes.gather_in1,
+        attributes.transpose_b,
+        attributes.swiglu_last_chunk);
 }
 
 AllGatherMinimalMatmulAsyncProgramFactory::cached_mesh_workload_t
@@ -2146,7 +2266,7 @@ void AllGatherMinimalMatmulAsyncProgramFactory::override_runtime_arguments(
     const uint32_t sem_forward = operation_attributes.semaphore.at(1).address();
     const uint32_t barrier_sem =
         operation_attributes.barrier_semaphore.has_value() ? operation_attributes.barrier_semaphore->address() : 0u;
-    const uint32_t M_tiles = operations::common::folded_rows(tensor_args.input_tensor) / tt::constants::TILE_HEIGHT;
+    const uint32_t M_tiles = agmm_m(operation_attributes, tensor_args.input_tensor) / tt::constants::TILE_HEIGHT;
 
     uint32_t ternary_a_addr = 0;
     uint32_t ternary_b_addr = 0;
