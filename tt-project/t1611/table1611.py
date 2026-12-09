@@ -1,5 +1,5 @@
 """Task 1611: SHAPES-72.txt from shapes72.json (tokens1611.py) and the renders on record (RENDERED below, read
-from tasks 1488, 1526, 1560, 1574, 1584 and 1603 at 02:51 EST 12-09). Run: python3 -I table1611.py <out file>"""
+from tasks 1488, 1526, 1560, 1574, 1584 and 1603 at 02:51 EST 12-09, task 1630 at 06:45 EST 12-09). Run: python3 -I table1611.py <out file>"""
 import json
 import sys
 from pathlib import Path
@@ -19,7 +19,7 @@ RENDERED = {
     ("text", 14, "1536x672"): "seed 44 only (task 1584): every row inside; no further seed planned",
     ("text", 10, "1344x768"): "YES seeds 44, 42, 43 (task 1574): landed on these",
     ("text", 10, "768x1344"): "seed 44 only (task 1603, lane yyz2-c21u08): every row inside, no new artifact by eye",
-    ("text", 10, "1536x672"): "YES seeds 44, 42, 43 (task 1603, lane yyz2-c21u08): every deciding line holds on the three-seed mean (flicker text x1.026, leaves x0.992, hitch x1.032, kept_min -0.004); background row posted, not read cleanly on this scene (1 seed not measurable, 1 outside the tool's range, 1 at 1.056)",
+    ("text", 10, "1536x672"): "YES seeds 44, 42, 43 (task 1603, lane yyz2-c21u08): every deciding line holds on the three-seed mean (flicker text x1.026, leaves x0.992, hitch x1.032, kept_min -0.004); background row not read cleanly on the tracking shot (1 seed not measurable, 1 outside the tool's range, 1 at 1.056); read on the still-background scene sc1, seeds 42, 43, 44 (task 1630, lane yyz2-c21u08): HOLDS, bgstab ratio_own 0.992 / 1.000 / 1.003, mean 0.998 against 1.10, three valid seeds, none outside; held frames 0, no new artifact by eye; pulse has no read on either scene",
     ("text", 9, "1344x768"): "NO, never rendered (rung only with a 2879-3008-token prompt)",
     ("text", 9, "1536x672"): "NO, never rendered (rung only with a 2879-3008-token prompt)",
     ("text", 9, "768x1344"): "NO, never rendered (rung only with a 2879-3008-token prompt)",
@@ -122,7 +122,8 @@ L += [
     "",
     "NEVER RENDERED ON AGAINST OFF, yet taking a rung at the tip:",
     "   (text 10 s 1536x672, rung 73728, is no longer here: task 1603 rendered seeds 44, 42, 43 on lane yyz2-c21u08; every deciding line",
-    "    holds on the three-seed mean. Its background row is posted and not read cleanly on the tracking shot; no still-background pair yet.)",
+    "    holds on the three-seed mean. Its background row, not read cleanly on the tracking shot, holds on the still-background scene sc1",
+    "    (task 1630, seeds 42, 43, 44: ratio_own mean 0.998 against 1.10, three valid seeds, none outside).)",
     "   (text 10 s 768x1344, rung 73728, is no longer here: task 1603 rendered one seed-44 pair on lane yyz2-c21u08, every row inside.)",
     "   text         9 s 1344x768, 1536x672, 768x1344 (rung 73728) only with a prompt of 2879-3008 tokens: no pair.",
     "   first+last  10 s and 15 s at 1536x672 and 768x1344 (rungs 77824, 113664): no pair found on record.",
@@ -145,7 +146,8 @@ L += [
     "",
     "Renders on record were read from: task 1488 (first + last rungs), tasks 1526 and 1560 (109568 at 15 s 1344x768),",
     "task 1574 (73728 at 10 s 1344x768), task 1584 (/home/smarton/fasth3/private/flash/text-rung-shapes/TABLE.txt),",
-    "task 1603 (tt-project/t1603/chain1603.results and chain1603p.results at 02:51 EST).",
+    "task 1603 (tt-project/t1603/chain1603.results and chain1603p.results at 02:51 EST), task 1630 (TABLE.txt section 6, part 2:",
+    "the sc1 pairs at 10 s 1536x672, 06:45 EST 12-09).",
 ]
 assert used == set(RENDERED), set(RENDERED) ^ used
 out = Path(sys.argv[1])
