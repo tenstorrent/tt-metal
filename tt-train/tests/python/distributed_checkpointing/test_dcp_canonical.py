@@ -107,13 +107,13 @@ def test_iter_canonical_opens_each_data_file_once(tmp_path, monkeypatch):
     tensors = {f"model/w{i}": (arange((1, 1, 32, 32)) + i, TP2_ROWS, Identity(), (1, 1, 32, 32)) for i in range(4)}
     path = _write(tmp_path, tensors)
     opened = []
-    real_open = canonical_module._open_data_file
+    real_open = canonical_module.open_data_file
 
-    def counting(ckpt_dir, index, file_index):
-        opened.append(file_index)
-        return real_open(ckpt_dir, index, file_index)
+    def counting(ckpt_dir, record):
+        opened.append(record.path)
+        return real_open(ckpt_dir, record)
 
-    monkeypatch.setattr(canonical_module, "_open_data_file", counting)
+    monkeypatch.setattr(canonical_module, "open_data_file", counting)
     out = dict(dcp.iter_canonical(path))
     assert len(out) == 4
     assert len(opened) == len(set(opened))  # each data file opened once across all four entries

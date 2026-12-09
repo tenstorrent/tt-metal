@@ -23,7 +23,6 @@ Arrays keep the rank and dtype the tensor has in ttml (a linear weight is ``[1, 
 from __future__ import annotations
 
 import os
-import struct
 import zlib
 from collections.abc import Iterable, Iterator, Mapping
 from math import prod
@@ -37,7 +36,7 @@ from ttml.autograd.numpy_assign import _NUMPY_DTYPES as _ASSIGN_DTYPES
 
 from ._boxes import Box, boxes_tile
 from ._errors import CheckpointError, CoverageError, IncompleteCheckpointError, LayoutError, MissingKeyError
-from ._index import Entry, Index, read_index
+from ._index import Entry, Index, open_data_file, read_index
 from ._layouts import Identity
 from ._planner import _checked_groups
 from ._safetensors import ITEMSIZE, pread_all
@@ -61,11 +60,13 @@ def to_canonical(device: np.ndarray, transform, canonical_shape) -> np.ndarray:
     Every element of the canonical array must be written by exactly the pieces the transform returns; a transform
     that leaves a gap is a ``LayoutError`` rather than an array with garbage in it."""
     canonical_shape = tuple(int(n) for n in canonical_shape)
+    expected = transform.canonical_shape(device.shape)
+    if expected != canonical_shape:
+        raise LayoutError(
+            f"{type(transform).__name__} maps a {list(device.shape)} array to canonical {list(expected)}, not "
+            f"{list(canonical_shape)}"
+        )
     if isinstance(transform, Identity):
-        if tuple(device.shape) != canonical_shape:
-            raise LayoutError(
-                f"Identity holds a {list(device.shape)} array, not a canonical {list(canonical_shape)} array"
-            )
         return device
     out = np.empty(canonical_shape, dtype=device.dtype)
     written = 0
@@ -189,14 +190,17 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
         info = lt.info
         dtype = lt.tensor.dtype()
         if dtype not in _ASSIGN_DTYPES:
-            raise CheckpointError(f"{name}: assign_canonical supports FLOAT32 and BFLOAT16 parameters, not {dtype}")
+            supported = ", ".join(sorted(str(d) for d in _ASSIGN_DTYPES))
+            raise CheckpointError(f"{name}: assign_canonical supports {supported} parameters, not {dtype}")
         arr = np.asarray(array)
-        if arr.ndim > len(info.canonical_shape):
+        if (
+            arr.ndim > len(info.canonical_shape)
+            or (1,) * (len(info.canonical_shape) - arr.ndim) + arr.shape != info.canonical_shape
+        ):
             raise LayoutError(f"{name}: a {list(arr.shape)} array for a canonical {list(info.canonical_shape)}")
-        padded = (1,) * (len(info.canonical_shape) - arr.ndim) + arr.shape
-        if padded != info.canonical_shape:
-            raise LayoutError(f"{name}: a {list(arr.shape)} array for a canonical {list(info.canonical_shape)}")
-        if arr.dtype != ml_dtypes.bfloat16 and not (np.issubdtype(arr.dtype, np.number) or arr.dtype == np.bool_):
+        if arr.dtype != ml_dtypes.bfloat16 and not (
+            np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_
+        ):
             raise CheckpointError(f"{name}: cannot convert array of dtype {arr.dtype} to {dtype}")
         canonical[name] = arr.reshape(info.canonical_shape)
     for state in fsdp_states:
@@ -208,33 +212,6 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
         ttml.autograd.assign_numpy(
             tensor, device, layout=value.layout, mapper=ttml.Sharding.from_tensor(tensor).derive_mapper()
         )
-
-
-def _open_data_file(ckpt_dir: str, index: Index, file_index: int) -> tuple[int, int, str]:
-    """Open one safetensors data file, verify its size and header length, and return ``(fd, data_start, path)``."""
-    record = index.files[file_index]
-    path = os.path.join(ckpt_dir, record.path)
-    if not os.path.isfile(path):
-        raise CheckpointError(f"data file {path} listed in the index is missing")
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        size = os.fstat(fd).st_size
-        if size != record.nbytes:
-            raise IncompleteCheckpointError(
-                f"data file {path} is {size} bytes but the index records {record.nbytes}; the checkpoint is "
-                "truncated or corrupt"
-            )
-        if size < 8:
-            raise IncompleteCheckpointError(f"data file {path} is {size} bytes; too short for a safetensors header")
-        (length,) = struct.unpack("<Q", pread_all(fd, 8, 0))
-        if 8 + length > size:
-            raise IncompleteCheckpointError(
-                f"data file {path} declares a {length}-byte header but is {size} bytes; the checkpoint is corrupt"
-            )
-        return fd, 8 + length, path
-    except BaseException:
-        os.close(fd)
-        raise
 
 
 def _read_chunks(ckpt_dir: str, index: Index, entry: Entry, files: dict[int, tuple[int, int, str]]) -> np.ndarray:
@@ -259,7 +236,7 @@ def _read_chunks(ckpt_dir: str, index: Index, entry: Entry, files: dict[int, tup
                 f"{entry.key}: chunk at {list(chunk.box.offsets)} has negative data_offset {chunk.data_offset}"
             )
         if chunk.file not in files:
-            files[chunk.file] = _open_data_file(ckpt_dir, index, chunk.file)
+            files[chunk.file] = open_data_file(ckpt_dir, index.files[chunk.file])
         fd, data_start, path = files[chunk.file]
         try:
             raw = pread_all(fd, chunk.nbytes, data_start + chunk.data_offset)

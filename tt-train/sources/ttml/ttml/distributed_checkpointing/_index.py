@@ -30,6 +30,7 @@ import os
 import re
 import secrets
 import shutil
+import struct
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -38,6 +39,7 @@ from typing import Any, Iterator, Sequence
 from ._boxes import Box
 from ._errors import CheckpointError, IncompleteCheckpointError, LayoutError, VersionError
 from ._layouts import Transform, transform_from_json
+from ._safetensors import pread_all
 from ._topology import Label
 
 FORMAT = "ttml-dcp"
@@ -637,3 +639,30 @@ def read_user_header(directory: str) -> dict:
 def data_file_name(world_rank: int, mesh_id: int, coord: Sequence[int]) -> str:
     """``data/w000_m0_d1-2.safetensors`` for world rank 0, mesh 0, coordinate (1, 2)."""
     return f"{DATA_DIR}/w{int(world_rank):03d}_m{int(mesh_id)}_d{'-'.join(str(int(c)) for c in coord)}.safetensors"
+
+
+def open_data_file(ckpt_dir: str, record: FileRecord) -> tuple[int, int, str]:
+    """Open one safetensors data file, verify its size and header length, and return ``(fd, data_start, path)``."""
+    path = os.path.join(ckpt_dir, record.path)
+    if not os.path.isfile(path):
+        raise CheckpointError(f"data file {path} listed in the index is missing")
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        size = os.fstat(fd).st_size
+        if size != record.nbytes:
+            raise IncompleteCheckpointError(
+                f"data file {path} is {size} bytes but the index records {record.nbytes}; the checkpoint is "
+                "truncated or corrupt"
+            )
+        if size < 8:
+            raise IncompleteCheckpointError(f"data file {path} is {size} bytes; too short for a safetensors header")
+        # The data section starts after the 8-byte header length and the header, which readers do not need to parse.
+        (length,) = struct.unpack("<Q", pread_all(fd, 8, 0))
+        if 8 + length > size:
+            raise IncompleteCheckpointError(
+                f"data file {path} declares a {length}-byte header but is {size} bytes; the checkpoint is corrupt"
+            )
+        return fd, 8 + length, path
+    except BaseException:
+        os.close(fd)
+        raise
