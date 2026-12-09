@@ -30,16 +30,38 @@ namespace ttnn::operations::aten_pool {
 namespace {
 
 // kernel_size, stride, padding, dilation and output_size as the call gave them: a sequence of ints, or None.
-// The Python op's _int_seq refused a bool element (bool is an int subclass, so _is_int excludes it), while nanobind's
-// int64 caster takes one in its converting pass through PyNumber_Long; this type's caster refuses it.
+// The Python op's _int_seq took only entries _is_int accepts (is_python_int), while nanobind's int64 caster takes
+// anything its converting pass reads through PyNumber_Index (a bool, a 0-d integer tensor); this type's caster refuses
+// what _is_int refused.
 struct IntListArg {
     std::optional<std::vector<int64_t>> ints;
 };
 
-// divisor_override as the call gave it: an int, or None; a bool refused as above.
+// divisor_override as the call gave it: an int, or None; refused as above when _is_int refused it.
 struct IntArg {
     std::optional<int64_t> integer;
 };
+
+// The Python op's _is_int: an instance of numbers.Integral that is not a bool. numpy's integers are (numbers registers
+// them); an object that only converts through __index__ (a 0-d torch or numpy integer tensor) is not. An exact int
+// takes the first test, so the usual call never looks up numbers.Integral. Runs during argument conversion (GIL held).
+bool is_python_int(PyObject* value) noexcept {
+    if (PyLong_CheckExact(value)) {
+        return true;
+    }
+    if (PyBool_Check(value)) {
+        return false;
+    }
+    PyObject* numbers = PyImport_ImportModule("numbers");
+    PyObject* integral = numbers != nullptr ? PyObject_GetAttrString(numbers, "Integral") : nullptr;
+    const int is_integral = integral != nullptr ? PyObject_IsInstance(value, integral) : -1;
+    Py_XDECREF(integral);
+    Py_XDECREF(numbers);
+    if (is_integral < 0) {
+        PyErr_Clear();
+    }
+    return is_integral == 1;
+}
 
 }  // namespace
 
@@ -47,14 +69,16 @@ struct IntArg {
 
 namespace nanobind::detail {
 
-// nanobind's list caster (stl/detail/nb_list.h) with int64 entries, taking None as absent and refusing a bool entry.
-// Like the Python op's _int_seq, it takes a list or a tuple only (nanobind's caster takes any sequence: a range, an
-// array). A refused value fails the overload, so a call with one raises TypeError, as nanobind does for a float entry.
+// nanobind's list caster (stl/detail/nb_list.h) with int64 entries, taking None as absent. Like the Python op's
+// _int_seq, it takes a list or a tuple only (nanobind's caster takes any sequence: a range, an array) whose entries
+// _is_int accepts (is_python_int). A refused value fails the overload, so a call with one raises TypeError, as nanobind
+// does for a float entry.
 template <>
 struct type_caster<ttnn::operations::aten_pool::IntListArg> {
     NB_TYPE_CASTER(
         ttnn::operations::aten_pool::IntListArg,
-        io_name("collections.abc.Sequence", "list") + const_name("[") + make_caster<int64_t>::Name + const_name("]"))
+        const_name("list[") + make_caster<int64_t>::Name + const_name("] | tuple[") + make_caster<int64_t>::Name +
+            const_name(", ...]"))
 
     bool from_python(handle src, uint8_t flags, cleanup_list* cleanup) noexcept {
         if (src.is_none()) {
@@ -74,7 +98,8 @@ struct type_caster<ttnn::operations::aten_pool::IntListArg> {
             make_caster<int64_t> caster;
             const uint8_t entry_flags = flags_for_local_caster<int64_t>(flags);
             for (PyObject* item : std::span<PyObject* const>(items, size)) {
-                if (isinstance<bool_>(handle(item)) || !caster.from_python(handle(item), entry_flags, cleanup)) {
+                if (!ttnn::operations::aten_pool::is_python_int(item) ||
+                    !caster.from_python(handle(item), entry_flags, cleanup)) {
                     success = false;
                     break;
                 }
@@ -89,7 +114,7 @@ struct type_caster<ttnn::operations::aten_pool::IntListArg> {
     }
 };
 
-// nanobind's int64 caster, taking None as absent and refusing a bool.
+// nanobind's int64 caster, taking None as absent and refusing what _is_int refused (is_python_int).
 template <>
 struct type_caster<ttnn::operations::aten_pool::IntArg> {
     NB_TYPE_CASTER(ttnn::operations::aten_pool::IntArg, make_caster<int64_t>::Name)
@@ -99,7 +124,7 @@ struct type_caster<ttnn::operations::aten_pool::IntArg> {
             value.integer.reset();
             return true;
         }
-        if (isinstance<bool_>(src)) {
+        if (!ttnn::operations::aten_pool::is_python_int(src.ptr())) {
             return false;
         }
         make_caster<int64_t> caster;
