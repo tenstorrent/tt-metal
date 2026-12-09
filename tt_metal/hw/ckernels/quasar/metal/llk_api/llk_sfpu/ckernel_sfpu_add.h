@@ -10,6 +10,7 @@
 
 #include "ckernel_sfpu_conversions.h"
 #include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_load_macro.h"
 #include "ckernel_sfpu_srcs.h"
 #include "ckernel_instr_params.h"
 #include "ckernel_ops.h"
@@ -201,19 +202,16 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
     static constexpr bool hw_clears_valids = true;
     static constexpr bool split_release = true;
 
-    // Load Macro slot byte, high to low: bit 7 VB is VD (else VC is VD; on a store slot it has no effect while bit 6
-    // is set), bit 6 STG (the staging register), bits 5:3 issue delay, bits 2:0 template (4 + i, 3 = plain store).
-    // Word layout: [MAD | SIMPLE] low half, [STORE | ROUND] high half; SIMPLE and ROUND are unused.
-    static constexpr std::uint32_t SLOT_VB_IS_VD = 0x80;
-    static constexpr std::uint32_t SLOT_STG = 0x40;
     static constexpr std::uint32_t MAD_TEMPLATE_BASE = 4;  // instr regs 4/5: the SFPADD of sequence 0/1
     static constexpr std::uint32_t STORE_TEMPLATE = 6;     // instr reg 6: the SFPSTORE
     static constexpr std::uint32_t MAD_DELAY = 0;
     static constexpr std::uint32_t STORE_DELAY = 2;
-    static constexpr std::uint32_t STORE_SLOT = SLOT_VB_IS_VD | SLOT_STG | (STORE_DELAY << 3) | STORE_TEMPLATE;
+    static constexpr std::uint32_t STORE_SLOT =
+        loadmacro_slot(LOADMACRO_SLOT_VB_IS_VD | LOADMACRO_SLOT_STG, STORE_DELAY, STORE_TEMPLATE);
     static constexpr std::uint32_t mad_slot(const std::uint32_t seq) {
-        return SLOT_STG | (MAD_DELAY << 3) | (MAD_TEMPLATE_BASE + seq);
+        return loadmacro_slot(LOADMACRO_SLOT_STG, MAD_DELAY, MAD_TEMPLATE_BASE + seq);
     }
+    // SIMPLE and ROUND are unused (0).
     static constexpr std::uint32_t MAD_SIMPLE_WORD0 = mad_slot(0) << 8;
     static constexpr std::uint32_t MAD_SIMPLE_WORD1 = mad_slot(1) << 8;
     static constexpr std::uint32_t STORE_ROUND_WORD = STORE_SLOT << 8;
