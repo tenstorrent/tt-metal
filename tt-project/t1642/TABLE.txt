@@ -1,0 +1,264 @@
+TABLE: Flash 15 s first keyframe, arm 1c against the clip of the author's own branch (task 1642, 2026-12-09)
+
+Cell: hedgehog ex4 start picture, Flash, first keyframe only, 362 frames (15 s), 1344x768, 6 forwards,
+seeds 44, 42, 43, the same request and the same start noise in every arm (noise sha256 video: seed 44 90d326430d7c,
+seed 42 fdcacd2d9898, seed 43 75971e76033c; valid.txt: all three seeds VALID).
+
+ARMS AND CLIPS
+  A  (author)  label flasha-r1: pshah/hyperflow-flash at 4bf18ea1f153 over tt-metal main 87a83b29395d, the author's own
+               code path. Rendered 2026-12-09 07:35-07:41 EST on blx04 (g15blx04, the project host) through its broker:
+               job 466 (seeds 44, 42), job 468 (seed 43).
+  1a (served)  label flashoff-f1a-r2: ltx-rt tree 0d5718737a0f, rung 111616, block-table floor off (as served).
+               Rendered 2026-12-09 03:42 EST on lane yyz2-c21u08, job t1573-1a-2-082620 (task 1573).
+  1c           label flashon-f1c-r2: ltx-rt tree 0d5718737a0f, rung at the author's length 111360 with the block-table
+               floor. Rendered 2026-12-09 05:07 EST on lane yyz2-c21u08, job t1573-1c-2-100049 (task 1573).
+  One encode for every clip (the raw frames of each arm encoded the same way by qual1573.sh).
+  Seconds of the calls are no result of this table (different boxes and host loads): A 30.9 / 30.6 / 28.9 s at host
+  load 31.6 / 35.2 / 56.2 on blx04; 1c 28.0 / 27.8 / 27.7 s at load 42.2 / 43.8 / 41.6 on the lane;
+  1a 29.4 / 29.2 / 29.1 s at load 29.2 / 30.0 / 31.6 on the lane.
+
+RESULT (rule below, written and committed before the author's clips existed: commit e529d1388b6a)
+  1c is NOT at least like the author's clip on every line, so the cell stays as served.
+  line 1  sign-text flicker   1c 0.565 / A 0.528 = 1.07x (limit 1.03x)  MISSES on the mean, from seed 44 only
+                              (seed 42 1.02x, seed 43 0.61x); seed 44 has a cut, see SAME TAKE
+  line 2  leaves flicker      1c 0.805 / A 0.600                         MISSES on the mean, from seed 44 only
+                              (seed 42 0.95x, seed 43 0.70x)
+  line 3  fur detail fr. 120  1c 2.62 / A 2.73, -0.11 (limit 0.10)       MISSES (seed 44 equal, seeds 42, 43 lower)
+  line 4  luma                within 0.4 grey level on every seed        HOLDS; contrast slope 0.985 against 0.990:
+                                                                         a small contrast loss against A, posted
+  line 5  frame 0 vs picture  1c 36.23 / A 35.85 dB                      HOLDS
+  line 6  pulse               still pixels 0.0377 / 0.0339, fur window 0.638 / 0.165, sign window 0.245 / -0.001
+                              MISSES (seeds 42+43 alone: fur 0.478 / 0.317, sign 0.078 / 0.074)
+  line 7  background (bgstab) ratio 1c over A 0.886, 0.967, 1.005        HOLDS
+  line 8  VBench              subject 0.9455 / 0.9373 HOLDS; background 0.9624 / 0.9641 and imaging 0.7800 / 0.7815
+                              are 0.002 below A: a MISS by the letter (the rule has no margin on this line)
+  line 9  audio               LUFS, clipped share, noise floor           HOLDS
+  line 10 by eye              no seam, tile seam, banding, colour shift, ghost or flash seen in 1c that A lacks;
+                              see BY EYE for what was looked at and what was not
+  Misses that do not rest on seed 44's cut: fur detail, pulse, VBench background and imaging.
+  The served arm 1a against A: flicker (mean) and pulse miss too, background ratio is outside on seed 42 (1.112),
+  fur detail holds (2.79 / 2.73).
+
+SAME TAKE (decided from the stills and the frames PCC before the rows were read)
+  seed 42: same take (frames PCC 1c vs A 0.941; stills at frames 0, 120, 240, last match; no cut in either clip)
+  seed 43: same take (frames PCC 0.912; stills match)
+  seed 44: same take by the rule's letter (frames PCC 0.731 >= 0.70; same start scene), but every arm CUTS to a
+           close-up after 5.3-5.5 s: A at frame 131, 1a at frame 129, 1c at frame 128 (cut1642.py: one-frame luma
+           change 58.7 / 57.6 / 56.7 against a median of 1.7-2.5). After the cut the "still" sign and leaves windows
+           hold other content, and the close-ups differ in detail between the arms. So seed 44's flicker and pulse
+           rows measure a clip with a cut, not the flicker of a still sign. Seed 42 has no cut (largest step 4.7).
+
+CAMERA (coordinator's order of 07:15 EST; task 1623's sign-shift measure sway.py, cross-check xc.py; reading only)
+  sign shift, px                 A (author)        1a (served)       1c
+  seed 44  sway max / xc max     268 / 305         310 / 324         301 / 325     a cut, not a slide (see above)
+           slide before the cut  about 21-26       about 21          about 20      (sway at 4 s: (-21,-7) (-21,-8) (-20,-7))
+           largest 4-frame step  385               494               495
+  seed 42  sway max / xc max     4 / 3             2 / 3             4 / 4
+  seed 43  sway max / xc max     4 / 4             0 / 0             0 / 0
+  Reading: on this 15 s cell the author's branch does not hold the camera better than ours: 3-4 px on seeds 42 and 43
+  (ours 0-4 px), and on seed 44 the same slide and the same cut. This cell does not show the slide seen on 10 s
+  start-picture clips (33 / 4 / 46 px on seeds 42 / 43 / 45), so it does not say whether the author's branch on the
+  device holds the camera there; that 10 s cell was not rendered with the author's branch.
+
+VBENCH (fasth3-score; A scored on yyz2-c31u02, 1a and 1c by task 1573)
+  dimension                 arm   s44      s42      s43      mean
+  subject_consistency       A     0.8652   0.9707   0.9761   0.9373
+                            1a    0.8956   0.9717   0.9790   0.9488
+                            1c    0.8865   0.9721   0.9778   0.9455
+  background_consistency    A     0.9230   0.9831   0.9861   0.9641
+                            1a    0.9295   0.9822   0.9854   0.9657
+                            1c    0.9264   0.9757   0.9851   0.9624
+  imaging_quality           A     0.7663   0.7884   0.7897   0.7815
+                            1a    0.7545   0.7889   0.7897   0.7777
+                            1c    0.7637   0.7887   0.7875   0.7800
+
+BY EYE (line 10; stills and crops only)
+  Looked at: the 2x crops (start picture / A / 1c at frames 8, 24, 120) of sign text, leaves and fur on seed 44, fur on
+  seeds 42 and 43; the stills sheets of the three seeds; stills of the pair with its difference videos (x8) at frames
+  100, 128, 131, 200 on seed 44 and at frames 60, 180, 240, 330 on seeds 42 and 43.
+  Seen: seed 44 sign text equally sharp in A and 1c; fur equally detailed (2.83 both). Seed 42 at frame 120: 1c's chest
+  fur a little softer than A's (2.40 against 2.63). Seed 43 at frame 120: very close, a softness of 1c is not clear at
+  this scale (2.62 against 2.72). Seeds 42 and 43: the difference stills are dark over the sign and the leaves in both
+  arms and bright only on the moving characters, as the equal flicker numbers say. Seed 44: the cut, one arm 3 frames
+  before the other.
+  NOT watched in motion: any clip. The pulse rows (line 6) show only in motion and are quoted as measured, not
+  confirmed by eye. The sound was not listened to. Three seeds of one prompt, the author's clips from another box
+  than ours: what other scenes do is not known.
+
+FILES in this folder (author left, 1c right unless the name says otherwise; pairs 1280 px wide, colour on top,
+difference video x8 below)
+  s<seed>-author-left-1c-right.mp4, s<seed>-author-left-1c-right-full.mp4, s<seed>-1a-left-1c-right.mp4
+  s<seed>-{signtext,leaves,fur}-start-author-{1c,1a}.png   rows: start picture / author / arm; frames 8, 24, 120
+  stills-s<seed>.png                                        frames 0, 120, 240, last of A, 1a, 1c
+  s44-cut-sheet-author-left-1c-right.png                    pair stills at frames 100, 128, 131, 200
+  s42-diff-sheet-author-left-1c-right.png, s43-diff-sheet-author-left-1c-right.png   pair stills at 60, 180, 240, 330
+
+ROWS, 1c against A (qual1573.sh of task 1573, unchanged; "arm" = 1c, "A" = the author's clip)
+QUAL-1573 flashon-f1c-r2 against flasha-r1 (A = author), ex4s-n362-f6-a, seeds 44 42 43; spread arm none; 2026-12-09 07:49 EST
+files: /home/smarton/fasth3/data/t1642/qroot/out/pairs-1573/flashon-f1c-r2-vs-flasha-r1 (pair), /home/smarton/fasth3/data/t1642/qroot/out/pairs-1573/m (per clip)
+seed 44: start noise the same; buckets arm 111360 / A None; calls 27.984 / 30.945 s
+seed 42: start noise the same; buckets arm 111360 / A None; calls 27.754 / 30.584 s
+seed 43: start noise the same; buckets arm 111360 / A None; calls 27.74 / 28.912 s
+
+row                                              s44 arm/A          s42 arm/A          s43 arm/A    mean arm    mean A   line of the rule                             verdict                            spread |A - 1d|
+FIRST PASS frames PSNR dB (arm vs A)                 18.93              25.22              23.60      22.58          -  posted, decides nothing alone                posted                             -
+FIRST PASS frames PCC (steps1429)                   0.73050            0.94110            0.91170    0.86110          -  posted, decides nothing alone                posted                             -
+FIRST PASS latent PCC                               0.86918            0.98114            0.96985    0.94006          -  posted, decides nothing alone                posted                             -
+FIRST PASS audio cosine                             0.47823            0.45554            0.53834    0.49070          -  posted, decides nothing alone                posted                             -
+FLICKER sign text (method static_text)          1.220/1.024        0.333/0.326        0.143/0.233      0.565      0.528  mean <= 1.03 x A                            MISS                               no spread arm
+FLICKER leaves (method static_leaves)           2.040/1.357        0.250/0.264        0.125/0.178      0.805      0.600  mean <= 1.03 x A                            MISS                               no spread arm
+FUR DETAIL frame 120 (perframe)                   2.83/2.83          2.40/2.63          2.62/2.72       2.62       2.73  mean not lower than A by 0.10 or more       MISS                               no spread arm
+LUMA mean Y frame 0 (dark)                      123.1/122.8        123.4/123.0        123.7/123.4      123.4      123.1  mean within 1.0 grey level of A             PASS                               no spread arm
+LUMA mean Y frame 8 (dark)                      122.1/122.0        121.9/121.9        121.7/122.0      121.9      122.0  mean within 1.0 grey level of A             PASS                               no spread arm
+LUMA mean Y frame 24 (dark)                     121.5/121.5        121.5/121.4        121.0/121.2      121.3      121.4  mean within 1.0 grey level of A             PASS                               no spread arm
+LUMA mean Y frame 120 (dark)                    123.2/122.8        121.3/121.1        120.7/121.1      121.7      121.7  mean within 1.0 grey level of A             PASS                               no spread arm
+  contrast: Y slope frame 8 vs frame 0          0.975/0.985        0.990/0.992        0.990/0.992      0.985      0.990  posted: under A's = contrast loss, a defect posted                             no spread arm
+  contrast: Y slope frame 24 vs frame 0         0.977/0.987        0.988/0.991        0.990/0.992      0.985      0.990  posted: under A's = contrast loss, a defect posted                             no spread arm
+  contrast: Y slope frame 120 vs frame 0        0.971/0.983        0.987/0.990        0.989/0.989      0.982      0.987  posted: under A's = contrast loss, a defect posted                             no spread arm
+  frame 0 vs start picture dB                   35.82/35.51        36.31/35.81        36.56/36.24      36.23      35.85  mean not over 1.0 dB under A                PASS                               no spread arm
+PULSE still pixels amp (pulse1432)                      n/a      0.0391/0.0344      0.0364/0.0334     0.0377     0.0339  mean not higher than A's                    MISS (2 of 3 seeds)                no spread arm
+PULSE fur window amp (pulse1432)             0.9590/-0.1399      0.6741/0.3324      0.2810/0.3025     0.6380     0.1650  mean not higher than A's                    MISS                               no spread arm
+PULSE sign window amp (pulse1432)            0.5808/-0.1503      0.1091/0.0717      0.0461/0.0761     0.2453    -0.0008  mean not higher than A's                    MISS                               no spread arm
+AUDIO LUFS (audio1526)                        -20.20/-19.50      -13.60/-14.10      -14.70/-14.80     -16.17     -16.13  mean within 2 LU of A                       PASS                               no spread arm
+AUDIO clipped share % (audio1526)         0.000000/0.000000  0.000000/0.000000  0.000000/0.000000   0.000000   0.000000  mean not above A's                          PASS                               no spread arm
+AUDIO noise floor dB (audio1526)              -65.03/-64.67      -57.01/-56.71      -53.30/-56.78     -58.45     -59.39  mean at most 3 dB over A's                  PASS                               no spread arm
+BACKGROUND ratio_own (bgstab)                         0.886              0.967              1.005      0.953      1.000  at most 1.10 on every seed (* outside)       PASS                               no spread arm
+    s44: camera 0.36/0.18 px a frame, static share 0.55/0.48
+    s42: camera 0.02/0.02 px a frame, static share 0.77/0.79
+    s43: camera 0.01/0.02 px a frame, static share 0.82/0.80
+
+
+ROWS, 1a (as served) against A ("arm" = 1a)
+QUAL-1573 flashoff-f1a-r2 against flasha-r1 (A = author), ex4s-n362-f6-a, seeds 44 42 43; spread arm none; 2026-12-09 07:52 EST
+files: /home/smarton/fasth3/data/t1642/qroot/out/pairs-1573/flashoff-f1a-r2-vs-flasha-r1 (pair), /home/smarton/fasth3/data/t1642/qroot/out/pairs-1573/m (per clip)
+seed 44: start noise the same; buckets arm 111616 / A None; calls 29.449 / 30.945 s
+seed 42: start noise the same; buckets arm 111616 / A None; calls 29.152 / 30.584 s
+seed 43: start noise the same; buckets arm 111616 / A None; calls 29.097 / 28.912 s
+
+row                                              s44 arm/A          s42 arm/A          s43 arm/A    mean arm    mean A   line of the rule                             verdict                            spread |A - 1d|
+FIRST PASS frames PSNR dB (arm vs A)                 18.13              25.57              23.14      22.28          -  posted, decides nothing alone                posted                             -
+FIRST PASS frames PCC (steps1429)                   0.63460            0.94520            0.90600    0.82860          -  posted, decides nothing alone                posted                             -
+FIRST PASS latent PCC                               0.83903            0.98281            0.96809    0.92998          -  posted, decides nothing alone                posted                             -
+FIRST PASS audio cosine                             0.51767            0.54605            0.42310    0.49561          -  posted, decides nothing alone                posted                             -
+FLICKER sign text (method static_text)          1.107/1.024        0.453/0.326        0.148/0.233      0.569      0.528  mean <= 1.03 x A                            MISS                               no spread arm
+FLICKER leaves (method static_leaves)           1.805/1.357        0.299/0.264        0.126/0.178      0.743      0.600  mean <= 1.03 x A                            MISS                               no spread arm
+FUR DETAIL frame 120 (perframe)                   3.12/2.83          2.53/2.63          2.73/2.72       2.79       2.73  mean not lower than A by 0.10 or more       PASS                               no spread arm
+LUMA mean Y frame 0 (dark)                      123.3/122.8        123.4/123.0        123.4/123.4      123.4      123.1  mean within 1.0 grey level of A             PASS                               no spread arm
+LUMA mean Y frame 8 (dark)                      121.7/122.0        121.7/121.9        122.1/122.0      121.8      122.0  mean within 1.0 grey level of A             PASS                               no spread arm
+LUMA mean Y frame 24 (dark)                     121.4/121.5        121.3/121.4        120.9/121.2      121.2      121.4  mean within 1.0 grey level of A             PASS                               no spread arm
+LUMA mean Y frame 120 (dark)                    122.9/122.8        121.1/121.1        120.8/121.1      121.6      121.7  mean within 1.0 grey level of A             PASS                               no spread arm
+  contrast: Y slope frame 8 vs frame 0          0.979/0.985        0.990/0.992        0.994/0.992      0.988      0.990  posted: under A's = contrast loss, a defect posted                             no spread arm
+  contrast: Y slope frame 24 vs frame 0         0.981/0.987        0.988/0.991        0.992/0.992      0.987      0.990  posted: under A's = contrast loss, a defect posted                             no spread arm
+  contrast: Y slope frame 120 vs frame 0        0.976/0.983        0.987/0.990        0.991/0.989      0.985      0.987  posted: under A's = contrast loss, a defect posted                             no spread arm
+  frame 0 vs start picture dB                   36.03/35.51        36.34/35.81        36.33/36.24      36.23      35.85  mean not over 1.0 dB under A                PASS                               no spread arm
+PULSE still pixels amp (pulse1432)                      n/a      0.0436/0.0344      0.0367/0.0334     0.0401     0.0339  mean not higher than A's                    MISS (2 of 3 seeds)                no spread arm
+PULSE fur window amp (pulse1432)             0.4398/-0.1399      0.4752/0.3324      0.2728/0.3025     0.3959     0.1650  mean not higher than A's                    MISS                               no spread arm
+PULSE sign window amp (pulse1432)            0.0044/-0.1503      0.0331/0.0717      0.0492/0.0761     0.0289    -0.0008  mean not higher than A's                    MISS                               no spread arm
+AUDIO LUFS (audio1526)                        -19.00/-19.50      -14.30/-14.10      -13.40/-14.80     -15.57     -16.13  mean within 2 LU of A                       PASS                               no spread arm
+AUDIO clipped share % (audio1526)         0.000000/0.000000  0.000000/0.000000  0.000000/0.000000   0.000000   0.000000  mean not above A's                          PASS                               no spread arm
+AUDIO noise floor dB (audio1526)              -64.98/-64.67      -57.75/-56.71      -56.00/-56.78     -59.58     -59.39  mean at most 3 dB over A's                  PASS                               no spread arm
+BACKGROUND ratio_own (bgstab)                         0.955             1.112*              0.903      0.990      1.000  at most 1.10 on every seed (* outside)       MISS: the cell swims on seed 42    no spread arm
+    s44: camera 0.31/0.18 px a frame, static share 0.60/0.48
+    s42: camera 0.03/0.02 px a frame, static share 0.79/0.79
+    s43: camera 0.01/0.02 px a frame, static share 0.80/0.80
+
+
+ROWS, 1c against 1a (task 1573's table; "arm" = 1c)
+QUAL-1573 flashon-f1c-r2 against flashoff-f1a-r2 (1a), ex4s-n362-f6-a, seeds 44 42 43; spread arm none; 2026-12-09 06:27 EST
+files: /home/smarton/fasth3/data/t1573/lane-yyz2-c21u08/out/pairs-1573/flashon-f1c-r2-vs-flashoff-f1a-r2 (pair), /home/smarton/fasth3/data/t1573/lane-yyz2-c21u08/out/pairs-1573/m (per clip)
+seed 44: start noise the same; buckets arm 111360 / 1a 111616; calls 27.984 / 29.449 s
+seed 42: start noise the same; buckets arm 111360 / 1a 111616; calls 27.754 / 29.152 s
+seed 43: start noise the same; buckets arm 111360 / 1a 111616; calls 27.74 / 29.097 s
+
+row                                              s44 arm/1a         s42 arm/1a         s43 arm/1a   mean arm    mean 1a  line of the rule                             verdict                            spread |1a - 1d|
+FIRST PASS frames PSNR dB (arm vs 1a)                 18.60              24.28              26.80      23.23          -  posted, decides nothing alone                posted                             -
+FIRST PASS frames PCC (steps1429)                   0.72150            0.91880            0.96080    0.86703          -  posted, decides nothing alone                posted                             -
+FIRST PASS latent PCC                               0.87016            0.97631            0.98674    0.94440          -  posted, decides nothing alone                posted                             -
+FIRST PASS audio cosine                             0.63077            0.56260            0.48837    0.56058          -  posted, decides nothing alone                posted                             -
+FLICKER sign text (method static_text)          1.220/1.107        0.333/0.453        0.143/0.148      0.565      0.569  mean <= 1.03 x 1a                            PASS                               no spread arm
+FLICKER leaves (method static_leaves)           2.040/1.805        0.250/0.299        0.125/0.126      0.805      0.743  mean <= 1.03 x 1a                            MISS                               no spread arm
+FUR DETAIL frame 120 (perframe)                   2.83/3.12          2.40/2.53          2.62/2.73       2.62       2.79  mean not lower than 1a by 0.10 or more       MISS                               no spread arm
+LUMA mean Y frame 0 (dark)                      123.1/123.3        123.4/123.4        123.7/123.4      123.4      123.4  mean within 1.0 grey level of 1a             PASS                               no spread arm
+LUMA mean Y frame 8 (dark)                      122.1/121.7        121.9/121.7        121.7/122.1      121.9      121.8  mean within 1.0 grey level of 1a             PASS                               no spread arm
+LUMA mean Y frame 24 (dark)                     121.5/121.4        121.5/121.3        121.0/120.9      121.3      121.2  mean within 1.0 grey level of 1a             PASS                               no spread arm
+LUMA mean Y frame 120 (dark)                    123.2/122.9        121.3/121.1        120.7/120.8      121.7      121.6  mean within 1.0 grey level of 1a             PASS                               no spread arm
+  contrast: Y slope frame 8 vs frame 0          0.975/0.979        0.990/0.990        0.990/0.994      0.985      0.988  posted: under 1a's = contrast loss, a defect posted                             no spread arm
+  contrast: Y slope frame 24 vs frame 0         0.977/0.981        0.988/0.988        0.990/0.992      0.985      0.987  posted: under 1a's = contrast loss, a defect posted                             no spread arm
+  contrast: Y slope frame 120 vs frame 0        0.971/0.976        0.987/0.987        0.989/0.991      0.982      0.985  posted: under 1a's = contrast loss, a defect posted                             no spread arm
+  frame 0 vs start picture dB                   35.82/36.03        36.31/36.34        36.56/36.33      36.23      36.23  mean not over 1.0 dB under 1a                PASS                               no spread arm
+PULSE still pixels amp (pulse1432)                      n/a      0.0391/0.0436      0.0364/0.0367     0.0377     0.0401  mean not higher than 1a's                    PASS (2 of 3 seeds)                no spread arm
+PULSE fur window amp (pulse1432)              0.9590/0.4398      0.6741/0.4752      0.2810/0.2728     0.6380     0.3959  mean not higher than 1a's                    MISS                               no spread arm
+PULSE sign window amp (pulse1432)             0.5808/0.0044      0.1091/0.0331      0.0461/0.0492     0.2453     0.0289  mean not higher than 1a's                    MISS                               no spread arm
+AUDIO LUFS (audio1526)                        -20.20/-19.00      -13.60/-14.30      -14.70/-13.40     -16.17     -15.57  mean within 2 LU of 1a                       PASS                               no spread arm
+AUDIO clipped share % (audio1526)         0.000000/0.000000  0.000000/0.000000  0.000000/0.000000   0.000000   0.000000  mean not above 1a's                          PASS                               no spread arm
+AUDIO noise floor dB (audio1526)              -65.03/-64.98      -57.01/-57.75      -53.30/-56.00     -58.45     -59.58  mean at most 3 dB over 1a's                  PASS                               no spread arm
+BACKGROUND ratio_own (bgstab)                         0.928              0.870             1.114*      0.971      1.000  at most 1.10 on every seed (* outside)       MISS: the cell swims on seed 43    no spread arm
+    s44: camera 0.36/0.31 px a frame, static share 0.55/0.60
+    s42: camera 0.02/0.03 px a frame, static share 0.77/0.79
+    s43: camera 0.01/0.01 px a frame, static share 0.82/0.80
+
+
+start picture mean Y: 126.6
+
+THE RULE (tt-project/t1642/RULE-1c-vs-author.txt, commit e529d1388b6a; never rewritten)
+RULE-1c-vs-author (task 1642): Flash 15 s first keyframe, arm 1c against the clip the author's own branch makes
+Written 2026-12-09 07:20 EST, before any clip of the author's branch for this cell is rendered, listed, exported or
+opened by this task. Not rewritten after that. RULE-port-add-1573.txt (task 1573's rule) is read as it is.
+Known when this was written: task 1573's rows of 1c against 1a (the 1c-against-1a table of 06:27 EST 12-09 and its
+VBench table), and that our own two arms from the same noise differ by frames PSNR 18.6, 24.3, 26.8 dB, frames PCC
+0.72, 0.92, 0.96 and latent PCC 0.87, 0.98, 0.99 (seeds 44, 42, 43). No picture row of the author's branch on this
+cell is known.
+
+CELL: HyperFlow Flash, hedgehog ex4 start picture (first keyframe, no last one), 15 s, 6 forwards; frame count and
+  size as the request files of task 1573's clips give them; seeds 44, 42, 43; the start noise of task 1573's clips.
+BASE = A: the author's branch pshah/hyperflow-flash at commit 4bf18ea1f153, rendered from that noise.
+ARM = 1c: task 1573's clips, label flashon-f1c-r2 (rung 111360, block-table floor on, land head 81b0eafe1701).
+BESIDE IT = 1a: task 1573's clips, label flashoff-f1a-r2 (as served). Its rows against A are posted under the same
+  lines; they decide nothing about 1c.
+VALID BASE: A's record must show the same request (frame count, size, forwards, start picture) and the same noise
+  sha256 as 1c's, or the job log must show the noise file of that seed was read. Else the seed gives no row.
+
+WHAT "AT LEAST LIKE THE AUTHOR'S" MEANS ON A LINE. The measures, tools and margins are those of task 1573's table
+(qual1573.sh, vb1573.py), with A in the place of 1a. On a line 1c
+  HOLDS               when it is not worse than A beyond the margin on the three-seed mean and on each seed,
+  HOLDS ON THE MEAN   when the mean is not worse beyond the margin and a seed is (the seeds are named),
+  MISSES              when the three-seed mean is worse than A beyond the margin.
+No spread arm exists for A, so no miss is called tolerated.
+
+LINES (1c against A):
+  0  first pass: frames PSNR, frames PCC, latent PCC (only if A's driver keeps the latent), audio cosine.
+     Posted, decides nothing alone.
+  1  flicker, sign text (method.py static_text): 1c at most 1.03 x A.
+  2  flicker, leaves (method.py static_leaves): 1c at most 1.03 x A.
+  3  fur detail at frame 120 (perframe.py, fur window): 1c not lower than A by 0.10 or more.
+  4  luma, mean Y at frames 0, 8, 24, 120 (dark.py): worse means farther from the start picture's mean Y than A is,
+     by more than 1.0 grey level. The table's own two-sided line (within 1.0 of the base) is printed as it is; a
+     frame where 1c differs from A by more than 1.0 but is nearer the start picture is "differs, not worse".
+     Contrast slopes at frames 8, 24, 120: posted; under A's is contrast loss, a defect, and is said.
+  5  frame 0 against the start picture (dB): 1c not more than 1.0 dB under A.
+  6  pulse (pulse1432): still pixels, fur window, sign window: 1c not higher than A's. No margin, as in the table.
+  7  background, bgstab ratio_own of 1c over A: at most 1.10 on every seed. A seed outside: 1c swims against A.
+  8  VBench subject_consistency, background_consistency, imaging_quality (fasth3-score): 1c not below A's.
+  9  audio, each arm's own quality: LUFS within 2 LU of A's, clipped share not above A's, noise floor at most 3 dB
+     over A's. If the author's branch gives no sound, the line is n/a against A and said so.
+  10 by eye: the side-by-side pair and the difference videos under it, and 2x crops of the sign text, the leaves and
+     the fur: no seam, tile seam, banding, colour shift, ghost, flash or pulse in 1c that A does not have. A number
+     of lines 1 to 8 is quoted only after the difference videos and the crops show the same thing.
+
+SAME TAKE, decided per seed before the rows are read: A and 1c are the same take when the stills at frames 0, 120,
+  240 and the last frame show the same pose of the animal, the same framing and the same camera position, and the
+  frames PCC of 1c against A is at least 0.70 (the lowest of our own two arms from the same noise is 0.72).
+  Otherwise the seed is a different take: lines 1, 2, 6 and 7 then compare two scenes on that seed; they are posted
+  with the words "different take" and decide nothing alone. Lines 3, 4, 5, 8, 9 and 10 are read all the same.
+  If every seed is a different take, the answer rests on lines 3, 4, 5, 8, 9 and 10, and that is said in the table.
+
+ANSWER: if 1c misses a line that decides, the cell stays as served, and the line is named with its numbers. If 1c
+  holds every deciding line, that is said; landing 1c is the coordinator's decision. Nothing lands from this task.
+  Three seeds of one prompt on one box: what was not watched in motion and what is not known is said.
+
+CAMERA RULE (tt-project/t1642/RULE-camera.txt, commit 758992d8b884)
+camera read: sign shift in px per seed, reading only
+
+Written 2026-12-09 07:20 EST, before any author clip exists or is opened (task 1642, coordinator update of 07:16 EST).
+One row per seed (44, 42, 43): author / 1a / 1c, with the sign-shift measure of task 1623 (its script copied unchanged into this folder).
+No pass line: the rows decide nothing in RULE-1c-vs-author.txt, which is not changed.
