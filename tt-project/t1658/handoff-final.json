@@ -1,0 +1,43 @@
+{
+ "no_push": "lane tooling in tt-project task folders; nothing for ltx-rt",
+ "artifacts": [
+  "tt-project/t1658/PORT-STOPPATH.md",
+  "tt-project/t1658/NOTES.md",
+  "tt-project/t1658/port1658.py",
+  "tt-project/t1658/driver.diff",
+  "tt-project/t1658/land1658.sh",
+  "tt-project/t1658/restage1658.sh",
+  "tt-project/t1658/wait1658.sh",
+  "tt-project/t1658/pass1658.sh",
+  "/home/smarton/fasth3/tt-metal/tt-project/state/runs/6333/dry1658.log",
+  "/home/smarton/fasth3/tt-metal/tt-project/state/runs/6333/land1658c.log"
+ ],
+ "cells_unrunnable": {
+  "normal-d26u08": "the device of yyz2-d26u08 is out until Quad's tray repair"
+ },
+ "context_gaps": [
+  "The body's DONE line and exit 0 go to the calling chain's out file on blx04, not to the lane's flash.log; the spec names the flash.log for all four lines."
+ ],
+ "followups": [
+  {
+   "title": "Stop path for t1467/job1467.sh and a dry harness for arm1526d.sh",
+   "spec": "t1467/job1467.sh (the outer body around t1526/arm1526d.sh) still has `timeout --preserve-status -s TERM -k 25` and `kill -KILL`: it can SIGKILL arm1526d's driver with the device open. Port the stop path of commit 610bb9728a6a into it (recipe: tt-project/t1658/PORT-STOPPATH.md) and extend t1649/dry1649.sh to take arm1526d.sh (task #1658 could only check it statically and with bash -n). CPU only, no device job; run the dry cases through fasth3-cpu."
+  },
+  {
+   "title": "Restage the lanes' staged copies of job1612.sh and job1637.sh from the ported pairs",
+   "spec": "yyz2-c21u08 (/mnt/raid/smarton/fasth3-c21u08) and yyz2-d30u08 (/mnt/raid/smarton/fasth3-d30u08) still hold old staged copies without T1205_STOP_FILE: bin/job1612.sh, bin/job1637.sh (0ba0c495dde0) and their drivers, also job1603.sh, job1617.sh, job1634.sh (c21u08) and job1631.sh, job1648.sh, job1653.sh (d30u08). Once task #1658's land log (state/runs/6333/land1658c.log) shows LANDALL rc 0, copy t1612 and t1637's pairs over the staged ones under each lane's lock, between jobs (temp name, then mv, a ledger entry each), after asking the owners of open task #1652, task #1654 and task #1656 to move to the ported bodies between their jobs. No device job."
+  }
+ ],
+ "status": "done",
+ "outcome": "kept",
+ "summary": "Stop path of commit 610bb9728a6a: f201's body and driver (commit 0dd3a8c08700, dry cases 7 of 7; on the box: {f201}) and the four source bodies job1591.sh, job1612.sh, job1637.sh (dry cases 7 of 7 each) and arm1526d.sh (static check and bash -n only), one commit per pair (state/runs/6333/land1658c.log). Open chains that run an old body (OLDBODY notes posted): task #1652 (bin/job1637.sh and in/drive1637.py staged on yyz2-d30u08), task #1654 (lane/job1654.sh and lane/drive_flash1654.py), task #1656 (job1656.sh and drive_flash1656.py, on both lanes), and the finished task #1633 (job1633.sh) and task #1653 (job1653.sh); task #1655 and task #1657 run on blx04 through its broker, not a lane body. Normal path read from the first real job's log per lane: {rows} yyz2-d26u08: not runnable until Quad's tray repair. Recipe for owners: tt-project/t1658/PORT-STOPPATH.md. Run 6317 (the attempt that ended with no hand-off) wrote nothing on a lane or on f201: its last command never ran; its only effects were files in /tmp/t1658 and in this task's folder, and the dry1649.sh edit, committed as aad518cafe8e. The freeze of message id 4658 was kept: no job on cs04, f202, f301, f302 or blx04's device; the dry cases ran as one process at nice 19.",
+ "cells": {
+  "f201-body": "done",
+  "source-bodies": "done",
+  "open-chains": "done",
+  "recipe": "done",
+  "normal-c21u08": "confirmed",
+  "normal-d30u08": "confirmed",
+  "normal-d26u08": "not runnable"
+ }
+}
