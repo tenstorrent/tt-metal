@@ -5,7 +5,8 @@
 * ``plan``: the integer arithmetic the kernels do (segments per tier, the user's clamped bound, live columns per segment, chunk counts, the empty / ragged / partial segment rows, the reader's read ranges never leave the row page or the live columns, strided dealing);
 * the ranking model: the two-stage result equals the single-stage result exactly under the ascending tie rule and agrees in values / set / cut ties under the descending one (the device rule is pinned by the silicon planted-ties fixture);
 * the kernels: the verbatim GLM copies are pinned by SHA-256, the ``TK2:``-tagged hunks of the reader / writer and the compile-time proofs (fused rows only, phantom code 0) by source;
-* the wrapper: the compile-time / common / runtime argument lists it builds, cross-checked with the kernels' indexing (fake ``ttnn``)."""
+* the wrapper: the compile-time / common / runtime argument lists it builds, cross-checked with the kernels' indexing (fake ``ttnn``).
+"""
 
 import hashlib
 import re
@@ -49,12 +50,18 @@ def test_segments_per_tier(expect_error):
     assert {t: pl.n_segments(w) for t, w in TIERS.items()} == {131072: 3, 262144: 5, 524288: 9, 1048576: 17}
     assert pl.n_segments(4064) == 1 and pl.n_segments(8256) == 1
     assert pl.n_segments(16384) == 1 and pl.n_segments(16385) == 2
-    with expect_error(AssertionError):
+    with expect_error(ValueError):
         pl.n_segments(1 << 20, seg=32768)  # 64 chunks: the classic (phantom) body is out of scope
+    with expect_error(ValueError):
+        pl.n_segments(511)  # a row narrower than K
 
 
-def test_user_len_clamp():
+def test_user_len_clamp(expect_error):
     w = 262208
+    for bad in (-1, 1 << 32):  # the kernel reads valid as u32: int32 -1 would be W there and 512 here (audit A-6)
+        with expect_error(ValueError):
+            pl.user_len(bad, w)
+    assert pl.user_len(0xFFFFFFFF, w) == w
     assert [pl.user_len(v, w) for v in (0, 1, 511, 512, 513, w - 1, w, w + 1, 1 << 31)] == [
         512,
         512,
@@ -205,6 +212,132 @@ def test_minus_inf_survivors_are_sentinels_and_finite_neg_is_not():
     assert (ids != SENT).all() and np.array_equal(ids, np.arange(512))
 
 
+def _ids_of(row, valid, picks):
+    """An answer = the given picks (column ids) padded with SENT to 512."""
+    return np.array(list(picks) + [SENT] * (512 - len(picks)), dtype=np.int64)
+
+
+def test_strict_gates_accept_the_model_under_either_rule():
+    w = 32832
+    for rule in pl.TIE_RULES:
+        for name, row in rows_for(w, 4).items():
+            for v in (512, 513, 16385, w):
+                _, ids = pl.tk2(row, v, rule=rule)
+                r = pl.check_topk_strict(row, v, ids)
+                assert r["a1"] and r["a2"], (name, v, rule, r)
+
+
+def test_strict_gates_canonicalize_signed_zero_and_subnormals():
+    """B-1a: the device flushes bf16 subnormals to zero and keeps +0 / -0 apart: an answer that picks zeros where torch.topk has subnormals (or the reverse) is correct."""
+    w = 4064
+    rng = np.random.default_rng(9)
+    row = np.zeros(w)
+    row[:100] = 1.0 + np.arange(100)  # 100 distinct positives
+    row[100:400] = 9.2e-41  # 300 positive subnormals
+    row[400:600] = -0.0
+    row[600:700] = -9.2e-41
+    row[700:] = -1.0
+    truth = pl.single_stage(row, w, "asc")[1]
+    assert (row[truth] > 0).sum() == 400  # the float top-512 = 100 positives + 300 subnormals + 112 of the zero class
+    zeros = np.flatnonzero(
+        (np.abs(row) < 2.0**-126) & (np.arange(w) < 700)
+    )  # columns 100..699: the zero class (sub-normals and +-0)
+    pick = np.concatenate([np.arange(100)[::-1], rng.permutation(zeros)[:412]])
+    r = pl.check_topk_strict(row, w, _ids_of(row, w, pick))
+    assert r["a1"] and r["a2"], r
+    old = pl.check_topk(
+        row, w, row[pick], _ids_of(row, w, pick)
+    )  # the superseded gate compares floats: false FAIL on the same answer
+    assert old[0] is False
+
+
+def test_strict_gates_reject_what_the_old_comparator_accepted():
+    w = 4064
+    row = np.full(w, -np.inf)
+    row[:300] = np.arange(300, 0, -1, dtype=np.float64)  # 300 finite, strictly decreasing along the columns
+    good = _ids_of(row, w, range(300))
+    assert pl.check_topk_strict(row, w, good)["a2"]
+    bad = good.copy()
+    bad[300] = 3000  # a REAL id on a -inf score in place of a sentinel: same value multiset, wrong ids
+    r = pl.check_topk_strict(row, w, bad)
+    assert r["a1"] and not r["sent_ok"] and not r["a2"], r
+    short = good.copy()
+    short[299] = SENT  # a finite score dropped for a sentinel: the count is off and the value multiset too
+    r = pl.check_topk_strict(row, w, short)
+    assert not r["sent_ok"] and not r["a1"] and not r["a2"], r
+    swapped = good.copy()
+    swapped[[0, 1]] = swapped[[1, 0]]  # same set, same multiset, not in rank order
+    r = pl.check_topk_strict(row, w, swapped)
+    assert r["a1"] and r["set_ok"] and not r["ordered"] and not r["a2"], r
+
+
+def test_strict_gates_reject_bad_ids_and_accept_any_tie_class_member():
+    w = 32832
+    row = rows_for(w)["all_equal"]
+    for rule in pl.TIE_RULES:
+        assert pl.check_topk_strict(row, w, pl.tk2(row, w, rule=rule)[1])["a2"]
+    rng = np.random.default_rng(1)
+    assert pl.check_topk_strict(row, w, rng.permutation(w)[:512])["a2"]  # any 512 distinct columns of an all-equal row
+    ids = np.arange(512)
+    dup = ids.copy()
+    dup[7] = dup[8]
+    assert not pl.check_topk_strict(row, w, dup)["distinct"]
+    far = ids.copy()
+    far[5] = w  # beyond the live prefix
+    assert not pl.check_topk_strict(row, 700, far)["ids_ok"]
+    assert (
+        pl.check_topk_strict(row, 700, ids)["ids_ok"]
+        and not pl.check_topk_strict(row, 700, np.arange(512) + 200)["ids_ok"]
+    )
+    low = rows_for(w, 6)["random"]
+    _, got = pl.tk2(low, w)
+    worse = got.copy()
+    worse[0] = np.argmin(low)  # the best element replaced by the worst: values and set both fail
+    r = pl.check_topk_strict(low, w, worse)
+    assert not r["values_ok"] and not r["set_ok"]
+
+
+def test_strict_gates_each_flag_has_its_own_witness():
+    """One answer per flag, every other flag still true: a gate that stops looking at its own condition is seen (host mutants of the strict gates)."""
+    w = 4064
+    # (1) a REAL id on a -inf score with the sentinel COUNT unchanged (one finite pick traded for a sentinel): only sent_ok's first clause sees the real id
+    row = np.full(w, -np.inf)
+    row[:300] = np.arange(300, 0, -1, dtype=np.float64)
+    good = _ids_of(row, w, range(300))
+    trade = good.copy()
+    trade[299], trade[300] = SENT, 3000  # last finite out, a -inf column in: the SENT count is still 212
+    r = pl.check_topk_strict(row, w, trade)
+    assert not r["sent_ok"] and not r["a2"] and r["ordered"] and r["ids_ok"] and r["distinct"], r
+    # (2) heavy ties: a tie class at the cut with room to swap
+    tie = rows_for(w, 2)["heavy_ties"].copy()
+    tie[:10] = 9.0 + np.arange(
+        10
+    )  # ten distinct ids strictly above the tie class (value 5, ~680 members) that holds the cut
+    ids = pl.single_stage(tie, w, "asc")[1].copy()
+    cut = np.sort(tie)[::-1][511]
+    top = int(np.flatnonzero(tie > cut)[0])  # an id strictly above the cut
+    spare_tied = [int(i) for i in np.flatnonzero(tie == cut) if int(i) not in set(ids.tolist())]
+    below = [int(i) for i in np.flatnonzero(tie < cut)]
+    assert spare_tied and below and pl.check_topk_strict(tie, w, ids)["a2"]
+    k = int(np.flatnonzero(ids == top)[0])
+    dropped_above = ids.copy()
+    dropped_above[k] = spare_tied[0]  # an above-cut id replaced by a tied one: only `above <= picked` sees it
+    r = pl.check_topk_strict(tie, w, dropped_above)
+    assert not r["set_ok"] and r["distinct"] and r["ids_ok"], r
+    off_class = ids.copy()
+    off_class[-1] = below[0]  # a tie-class member replaced by a below-cut id: only `picked <= above | tied` sees it
+    r = pl.check_topk_strict(tie, w, off_class)
+    assert not r["set_ok"] and r["distinct"] and r["ids_ok"], r
+    short = ids.copy()
+    short[-1] = SENT  # one tied pick traded for a sentinel: every id is in the class, only the count is wrong
+    r = pl.check_topk_strict(tie, w, short)
+    assert not r["set_ok"] and r["distinct"] and r["ids_ok"], r
+    # (3) a row narrower than K: the true top-k list is padded with -inf
+    narrow = np.arange(300, 0, -1, dtype=np.float64)
+    r = pl.check_topk_strict(narrow, 300, _ids_of(narrow, 300, range(300)))
+    assert r["a1"] and r["a2"], r
+
+
 def test_translate_offsets_each_segment():
     ids1 = np.full(3 * 512, SENT, dtype=np.int64)
     ids1[[0, 512, 1024]] = [7, 8, 9]
@@ -297,6 +430,10 @@ class _T:
     def __init__(self, name, shape, page_bytes, aligned=None, dtype=None):
         self.name, self.shape, self._p, self._a = name, shape, page_bytes, aligned or page_bytes
         self.layout, self.dtype = "RM", dtype
+        self.mc = NS(buffer_type="DRAM", memory_layout="INTERLEAVED")
+
+    def memory_config(self):
+        return self.mc
 
     def buffer_address(self):
         return {"scores": 0x1000, "valid": 0x2000, "ids1": 0x3000, "vals1": 0x4000, "out": 0x5000, "cand": 0x6000}[
@@ -328,6 +465,8 @@ def _fake_ttnn(calls):
         float32="f32",
         uint32="u32",
         ROW_MAJOR_LAYOUT="RM",
+        BufferType=NS(DRAM="DRAM"),
+        TensorMemoryLayout=NS(INTERLEAVED="INTERLEAVED"),
         typecast=lambda t, dt: calls.append(("typecast", t.name, dt)) or _T("cand", t.shape, t.shape[-1] * 2, dtype=dt),
         deallocate=lambda t: calls.append(("deallocate", t.name)),
     )
@@ -414,7 +553,7 @@ def test_stage_one_arguments(monkeypatch):
 
 def test_stage_two_arguments(monkeypatch):
     op, calls = _stages(monkeypatch)
-    (io, prog) = calls[1]
+    io, prog = calls[1]
     assert [t.name for t in io] == ["cand", "ids1", "out"]
     rd, cp, wr = prog.kernels
     assert cp.kernel_source.endswith("compute_topk_rows.cpp")
@@ -476,8 +615,10 @@ def test_runtime_args_are_the_dealt_rows(monkeypatch):
 
 
 def test_wrapper_refuses_a_candidate_row_beyond_the_fused_body(expect_error):
-    with expect_error(AssertionError):
+    with expect_error(ValueError):
         tk.TopkTwoStage(None, width=33 * 16384)
+    with expect_error(ValueError):
+        tk.TopkTwoStage(None, width=2113, seg=1024)  # W * 2 bytes must be a 64 B aligned DRAM page (audit A-7)
 
 
 def test_kernel_arg_indices_match_the_wrapper():
@@ -525,6 +666,44 @@ def test_defaults_and_the_call_order(monkeypatch):
         "bf16",
     )  # the candidate VALUES (fp32) are rounded back to bf16 for stage 2: exact, they came from bf16
     assert [t.name for t in calls[2][0]] == ["cand", "ids1", "out"] and calls[3] == ("deallocate", "cand")
+
+
+def test_call_refuses_bad_tensors_with_explicit_errors(monkeypatch, expect_error):
+    """Audit A-7: the guards are ``raise ValueError`` (they survive ``python -O``): dtype, shape, one-row pages, u32 ``valid``, INTERLEAVED DRAM."""
+    op, calls = _stages(monkeypatch)
+    w, S = op.width, op.S
+    op.ids1, op.vals1 = _T("ids1", [32, 1, 1, S * 512], S * 2048), _T("vals1", [32, 1, 1, S * 512], S * 2048)
+    mk = lambda: (
+        _T("scores", [32, 1, 1, w], w * 2, dtype="bf16"),
+        _T("valid", [32, 1], 4, 64, dtype="u32"),
+        _T("out", [32, 1, 1, 512], 2048, dtype="u32"),
+    )
+    assert op(*mk()).name == "out"
+    scores, valid, out = mk()
+    scores.dtype = "f32"
+    with expect_error(ValueError):
+        op(scores, valid, out)
+    scores, valid, out = mk()
+    scores._p = 4 * w * 2  # a re-paged row: the in-place segment reads would address the wrong bytes
+    with expect_error(ValueError):
+        op(scores, valid, out)
+    scores, valid, out = mk()
+    valid.dtype = "i32"
+    with expect_error(ValueError):
+        op(scores, valid, out)
+    scores, valid, out = mk()
+    out.shape = [32, 1, 1, 256]
+    with expect_error(ValueError):
+        op(scores, valid, out)
+    for victim in range(3):
+        t = list(mk())
+        t[victim].mc = NS(buffer_type="L1", memory_layout="INTERLEAVED")
+        with expect_error(ValueError):
+            op(*t)
+    t = list(mk())
+    t[1].mc = NS(buffer_type="DRAM", memory_layout="HEIGHT_SHARDED")
+    with expect_error(ValueError):
+        op(*t)
 
 
 def test_seg_parameter_flows_through_the_wrapper(monkeypatch):

@@ -34,7 +34,10 @@ class TopkTwoStage:
         self.device, self.width, self.users, self.strided = device, int(width), int(users), strided
         self.seg = int(seg)  # production 16384; the ttsim rung runs a toy segment width
         self.S = n_segments(self.width, self.seg)
-        assert self.S <= FUSED_MAX_CHUNKS, f"stage 2 over {self.S} candidate chunks would leave the fused body"
+        if self.S > FUSED_MAX_CHUNKS:
+            raise ValueError(f"stage 2 over {self.S} candidate chunks would leave the fused body")
+        if self.width % 32:  # the DRAM page of a row (W * 2 bytes) must be 64 B aligned for the in-place segment reads
+            raise ValueError(f"row width {self.width} is not a multiple of 32 columns (64 B aligned DRAM page)")
         grid = device.compute_with_storage_grid_size()
         self.cores = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]  # row-wise
         self.core_set = ttnn.CoreRangeSet(
@@ -162,19 +165,25 @@ class TopkTwoStage:
     def __call__(self, scores: ttnn.Tensor, valid: ttnn.Tensor, out: ttnn.Tensor) -> ttnn.Tensor:
         """scores [users, 1, 1, W] bf16 ROW_MAJOR DRAM (the scorer's masked rows); valid [users, 1] u32 RM DRAM; out [users, 1, 1, 512] u32 RM DRAM (pre-allocated, -inf survivor = 0xFFFFFFFF)."""
         u, W = self.users, self.width
-        assert (
+        if not (
             scores.layout == ttnn.ROW_MAJOR_LAYOUT
             and scores.dtype == ttnn.bfloat16
             and list(scores.shape) == [u, 1, 1, W]
-        ), (scores.layout, scores.dtype, scores.shape)
-        assert scores.buffer_page_size() == W * 2, (scores.buffer_page_size(), W)
-        assert valid.layout == ttnn.ROW_MAJOR_LAYOUT and valid.dtype == ttnn.uint32 and list(valid.shape) == [u, 1], (
-            valid.shape,
-            valid.dtype,
-        )
-        assert (
-            out.layout == ttnn.ROW_MAJOR_LAYOUT and out.dtype == ttnn.uint32 and list(out.shape) == [u, 1, 1, K]
-        ), out.shape
+            and scores.buffer_page_size() == W * 2
+        ):
+            raise ValueError(
+                f"scores must be bf16 ROW_MAJOR [{u}, 1, 1, {W}] with one row per page, got {scores.layout} {scores.dtype} {scores.shape}"
+            )
+        if not (valid.layout == ttnn.ROW_MAJOR_LAYOUT and valid.dtype == ttnn.uint32 and list(valid.shape) == [u, 1]):
+            raise ValueError(
+                f"valid must be uint32 ROW_MAJOR [{u}, 1] (u32: a negative int32 would read as a huge bound), got {valid.dtype} {valid.shape}"
+            )
+        if not (out.layout == ttnn.ROW_MAJOR_LAYOUT and out.dtype == ttnn.uint32 and list(out.shape) == [u, 1, 1, K]):
+            raise ValueError(f"out must be uint32 ROW_MAJOR [{u}, 1, 1, {K}], got {out.dtype} {out.shape}")
+        for name, t in (("scores", scores), ("valid", valid), ("out", out)):
+            mc = t.memory_config()
+            if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+                raise ValueError(f"{name} must be INTERLEAVED DRAM, got {mc.buffer_type} / {mc.memory_layout}")
         self._program(scores, self.ids1, valid=valid, vals=self.vals1, seg_rows=self.S)
         cand = ttnn.typecast(self.vals1, ttnn.bfloat16)  # exact: the candidates came from bf16
         self._program(cand, out, ids1=self.ids1, translate=True)

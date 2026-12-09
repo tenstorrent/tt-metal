@@ -26,13 +26,18 @@ TIE_RULES = (
 
 def n_segments(width: int, seg: int = SEG) -> int:
     """Segments of a ``width``-column row (the last one is ragged: 64 columns at every tier >= 128K, W = tier // 4 + 64)."""
-    assert width >= K and seg % K == 0 and seg // K <= FUSED_MAX_CHUNKS, (width, seg)
+    if not (width >= K and seg % K == 0 and seg // K <= FUSED_MAX_CHUNKS):
+        raise ValueError(
+            f"width {width} / segment {seg}: need width >= {K} and a segment of at most {FUSED_MAX_CHUNKS} chunks of {K}"
+        )
     return -(-width // seg)
 
 
 def user_len(valid: int, width: int) -> int:
     """The reader's per-user bound: ``min(max(valid, min(K, width)), width)`` (kernel ``tk2_user_len``, cap = the row width)."""
     cap = int(width)
+    if not 0 <= int(valid) <= SENT:  # the kernel reads ``valid`` as u32: an int32 -1 would be W there, 512 here
+        raise ValueError(f"valid {valid} is not a u32")
     return min(max(int(valid), min(K, cap)), cap)
 
 
@@ -131,8 +136,65 @@ def single_stage(row, valid: int, rule: str = "asc"):
     return rank(np.asarray(row[:n], dtype=np.float64), np.arange(n), K, rule)
 
 
+TINY = (
+    2.0**-126
+)  # the smallest normal bf16 / fp32: the device ranks everything below it (zeros of both signs, subnormals) as zero
+
+
+def canon(x):
+    """Scores as the device ranks them: |x| < 2^-126 -> +0.0 (it flushes bf16 subnormals and keeps +0 / -0 as distinct keys; neither is a ranking difference a gate may assume)."""
+    x = np.asarray(x, dtype=np.float64)
+    return np.where(np.abs(x) < TINY, 0.0, x)
+
+
+def check_topk_strict(row, valid: int, ids, k: int = K):
+    """Gates A1 / A2 of P5_TK2_PLAN v2 (audit B-1) for ONE output row of ids; returns ``dict(a1, a2, values_ok, set_ok, sent_ok, ordered, ids_ok, distinct)``.
+
+    All comparisons on ``canon`` values (B-1a).  values_ok (A1): the multiset of the scores at the picked ids (a SENT pick is -inf) equals the true top-k of the live prefix.
+    A2 = set_ok (every id strictly above the cut present, the rest distinct members of the tied class, count right) AND sent_ok (a SENT pick iff its score is -inf, the SENT count is exactly
+    k - min(k, finite live scores): no real id on a -inf score) AND ordered (scores non-increasing along the output) AND ids_ok (< the live length) AND distinct.
+    """
+    w = len(row)
+    n = user_len(valid, w)
+    live = canon(np.asarray(row, dtype=np.float64)[:n])
+    if np.isnan(live).any():
+        raise ValueError("NaN in the live prefix: the ranking is undefined")
+    ids = np.asarray(ids, dtype=np.int64)
+    if ids.shape != (k,):
+        raise ValueError(f"expected {k} ids, got shape {ids.shape}")
+    fin = ids != SENT
+    ids_ok = bool((ids[fin] < n).all())
+    safe = fin & (ids < n)
+    got = np.where(safe, live[np.where(safe, ids, 0)], -np.inf)
+    got_ids = [int(x) for x in ids[fin]]
+    distinct = len(set(got_ids)) == len(got_ids)
+    tv = np.sort(live)[::-1][:k]
+    tv = np.concatenate([tv, np.full(k - len(tv), -np.inf)])
+    values_ok = bool(np.array_equal(np.sort(got)[::-1], tv))
+    n_fin = int(np.isfinite(live).sum())
+    sent_ok = (not np.isneginf(got[fin]).any()) and int((~fin).sum()) == k - min(k, n_fin)
+    ordered = bool((got[:-1] >= got[1:]).all())
+    cut = tv[-1]
+    above = set(np.flatnonzero(live > cut).tolist())
+    tied = set(np.flatnonzero(live == cut).tolist()) if np.isfinite(cut) else set()
+    gs = set(got_ids)
+    set_ok = above <= gs and gs <= (above | tied) and len(gs) == min(k, n_fin)
+    a2 = bool(set_ok and sent_ok and ordered and ids_ok and distinct)
+    return dict(
+        a1=values_ok,
+        a2=a2,
+        values_ok=values_ok,
+        set_ok=bool(set_ok),
+        sent_ok=bool(sent_ok),
+        ordered=ordered,
+        ids_ok=ids_ok,
+        distinct=distinct,
+    )
+
+
 def check_topk(row, valid: int, vals, ids, k: int = K):
-    """Acceptance of one (values, ids) answer against the live prefix: (values_ok, set_ok, exact_asc, exact_desc).
+    """SUPERSEDED by ``check_topk_strict`` (audit B-1: it compares +-0 / subnormals as floats, accepts a real id on a -inf score and ignores the output order); kept for the R0 / R2 history.
+    Acceptance of one (values, ids) answer against the live prefix: (values_ok, set_ok, exact_asc, exact_desc).
 
     values_ok: the answer's value multiset equals the true top-k values (bitwise as bf16-representable floats); set_ok: every id strictly above the cut value
     is present and the ids at the cut value are distinct members of the tied class (ties may resolve either way); exact_*: the id sequence equals the
