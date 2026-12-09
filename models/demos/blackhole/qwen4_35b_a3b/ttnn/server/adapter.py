@@ -839,6 +839,10 @@ class Qwen4MTPForCausalLM:
                 restore=lambda b: self.prefix.restore(h, b),
                 on_chunk=lambda b, end: self.prefix.on_chunk(h, end, b),
             )
+        if reserve is not None:
+            kw[
+                "reserve_rows"
+            ] = reserve  # B-1: the driver grows the lane to the hold's rows, not to the whole slot (the gate's books are for the hold)
         try:
             res = self.driver.prefill_forward(ids, tag, user=lane, **kw)
         except Exception:

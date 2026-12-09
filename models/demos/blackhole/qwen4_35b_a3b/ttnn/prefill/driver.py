@@ -438,12 +438,15 @@ class PrefillDriver:
         start: int = 0,
         restore: Callable | None = None,
         on_chunk: Callable | None = None,
+        reserve_rows: int | None = None,
     ) -> PrefillResult:
         """``vision`` = ``vision.VisionPrompt`` of an image request (its ``n`` must be the prompt length); the PLE rows are looked up on the RAW ids, placeholders included.
 
         Prefix cache (P3): ``start`` = resume position (a multiple of ``ALIGN``, < n; tokens [0, start) are served by the lane's cached pages and a record): the plan is the cold plan's tail from ``start``, the PLE n-gram
         history (host rows and the backend's) is seeded from ``prompt[start - 2 : start]``, ``restore(binding)`` runs right after ``backend.begin`` (it copies the record into the fresh carries) and
         ``on_chunk(binding, chunk_end)`` after every chunk (the cache snapshots the carries at record positions).  An image request cannot resume.  ``start == 0`` is the call as it was before the cache.
+        ``reserve_rows`` (ADM-2, B-1): the rows the lane's pages are grown to (the admission hold's ``tokens``; the caller already reserved them, so this is a no-op there); None = the whole slot.  The padded end of
+        a chunk may lie past it: a prefill writes only the real rows (``qsa_prefill`` slices to ``t`` before ``_write_kv``) and a read past the mapped pages is the zero row (``kv_rows``).
         """
         prompt = np.asarray(prompt_ids, dtype=np.int64)
         if vision is not None and vision.n != prompt.size:
@@ -456,8 +459,8 @@ class PrefillDriver:
         if self.pages is not None:
             try:
                 self.pages.reserve(
-                    binding.user, self.slots.slot_rows
-                )  # before any chunk writes a row (the padded end of the last chunk is inside the slot)
+                    binding.user, self.slots.slot_rows if reserve_rows is None else reserve_rows
+                )  # before any chunk writes a row (no ``reserve_rows``: the padded end of the last chunk is inside the slot)
             except BaseException:
                 self.slots.release(binding)
                 raise

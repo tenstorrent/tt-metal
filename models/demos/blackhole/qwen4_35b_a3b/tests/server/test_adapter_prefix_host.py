@@ -63,13 +63,18 @@ class PDriver(fk.FakeDriver):
         super().__init__(model)
         self.st, self.ran, self.fail_at, self.events, self.vlog = {}, [], None, [], []
 
-    def prefill_forward(self, ids, tag, user=None, start=0, restore=None, on_chunk=None, vision=None):
+    def prefill_forward(
+        self, ids, tag, user=None, start=0, restore=None, on_chunk=None, vision=None, reserve_rows=None
+    ):
         if user in self.bound.values():
             raise RuntimeError(f"SlotBusy: lane {user}")
         self.events.append(("prefill", user, start))
         if vision is not None:
             self.vlog.append((user, vision))
         pg, n, b = self.model.paged, len(ids), SimpleNamespace(user=user)
+        pg.reserve(
+            user, CONTEXT + 128 if reserve_rows is None else reserve_rows
+        )  # the real driver's reservation (driver.py, slot_rows = context + 128): the whole slot unless the caller says how many rows
         pair, u = pg.where(user)
         if start:
             self.st[user] = None
