@@ -160,3 +160,32 @@ Left (in order):
   At or over 1.5 s: picture pair on a Beanfield box by chain1667.sh with head 88aa69b23bb0 (dated addendum to
   RULE-1667.txt for the tip f45ee407c95d), then the rung landing (see the section above).
   FAILED: read /home/smarton/fasth3/data/t1667/f201/t1667-tm-b<n>.log, last 20 lines and first error line, fix, T1667_GEN=c.
+
+## Run 6404 (about 16:40-17:00 EST, 12-09): f201 out, timing row and pair moved to yyz2-d30u08
+
+- Updates: yyz2-c21u08 out (chip off PCIe; start nothing there at all), yyz2-d26u08 not READY, f201 out since about
+  16:36 EST (outage record, a hook refuses ssh there; ledger #8760/#8761 stay, renew them, never reach the box).
+- Stopped chain `t1667-f201b` by its name (`ttp detach --stop`); it had sent no job (f201 was held by task 15564).
+- Scripts (root commit 928f3dd3981b): `job1667.sh` takes arm `timing` (drive1667.py's both-rungs-in-one-job mode, 4
+  steps each); `chain1667.sh` runs `timing` before `old` and `new`, fetches `out/timing/{rows.jsonl,done}` to
+  `/home/smarton/fasth3/data/t1667/out/timing/`, and ends with `CHAIN1667 DONE: timing only (...)` when the saving is
+  under 0.5 s a step or the two arms did not run the same request (no pair then). The landing still needs 1.5 s.
+- yyz2-d30u08 has transformer_ref (62 G), the HyperFlow adapter, tree-c1c2bd5c8ad3 and build a29b7b89691c, 20 T free,
+  no HyperFlow transformer_ref leaf: job timing-1 builds it (457 s on f201) and exits 7, timing-2 measures.
+- Ledger: #8773 (yyz2-d30u08, t1667's files, ends 12-17), #8774 (yyz2-c31u02, /mnt/raid/smarton/fasth3-t1667).
+- Chain launched 16:56 EST: `ttp detach t1667-chain ... chain1667.sh 88aa69b23bb02b1d58d4e553064782b46ffa4a54`
+  (pid 1943584), log `tt-project/state/runs/6404/t1667-chain.log`, rc file beside it, state
+  `/home/smarton/fasth3/data/t1667/chain/state`. At launch the lock was Quad's (task 15516) with 2 waiting.
+  A relaunch of the same command resumes from the state file (a step in it is never sent again).
+
+### Next step (a wake)
+1. `tail -n 30 tt-project/state/runs/6404/t1667-chain.log`; `cat /home/smarton/fasth3/data/t1667/out/timing/done`.
+   Timing done: `ttp note "FIRST: ..."` with old/new steady mean s a step, the saving, load, job tag. Under 1.5 s a
+   step: nothing lands (stop rule b), hand off the rows as a proposal (with the pair if the chain ran it).
+2. Chain still on the pair: hand off `waiting` on `ttp detach --check <rc file>`.
+3. `CHAIN1667 DONE`: read `/home/smarton/fasth3/data/t1667/out/measure.json` by RULE-1667.txt, look at the
+   difference video and crops on yyz2-c31u02 (`/mnt/raid/smarton/fasth3-t1667/pair/out`) before any number is quoted.
+   Pass and saving >= 1.5: land the rung from the land-rung branch (head 88aa69b23bb0; check origin/ltx-rt is still
+   f45ee407c95d, else cherry-pick again and check the build key): tests by id on yyz2-c31u02, `ttp checks`, opus
+   ponytail review, `ttp push --detach`, `landed:` note, note to sulphur, LTX-RT-SERVE.txt line 1 (backup .bak-1209p).
+4. `CHAIN1667 FAILED: <step>`: quote the job's last 20 lines and first error line (`$D/chain/<tag>.log`), fix, relaunch.
