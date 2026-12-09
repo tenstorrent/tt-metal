@@ -206,3 +206,32 @@ def test_plus_one_sharded_sub_core_grid_mismatch_raises(device, expect_error):
     )
     with expect_error(RuntimeError, "shard grid"):
         ttnn.plus_one(input_tensor, sub_core_grids=sub_grid)
+
+
+def test_plus_one_empty_sub_core_grids(device, expect_error):
+    input_tensor = ttnn.from_torch(torch.randint(32000, (8,)), dtype=ttnn.int32, device=device)
+    with expect_error(RuntimeError, "sub_core_grids must contain at least one core"):
+        ttnn.plus_one(input_tensor, sub_core_grids=ttnn.CoreRangeSet([]))
+
+
+@pytest.mark.parametrize(
+    "memory_layout, shard_shape, error",
+    [
+        (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (2, 32), "shard shape"),
+        (ttnn.TensorMemoryLayout.WIDTH_SHARDED, (8, 8), "only HEIGHT_SHARDED"),
+    ],
+)
+def test_plus_one_rejects_unsupported_shard_geometry(device, expect_error, memory_layout, shard_shape, error):
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))])
+    config = ttnn.MemoryConfig(
+        memory_layout, ttnn.BufferType.L1, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+    tensor = ttnn.from_torch(
+        torch.randint(32000, (8, 32)),
+        dtype=ttnn.int32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=config,
+    )
+    with expect_error(RuntimeError, error):
+        ttnn.plus_one(tensor)
