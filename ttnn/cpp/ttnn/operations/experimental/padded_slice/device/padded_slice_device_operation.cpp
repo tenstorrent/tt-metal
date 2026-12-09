@@ -78,6 +78,11 @@ void PaddedSliceDeviceOperation::validate_on_program_cache_miss(
             "Preallocated output tensor must have layout {}, but got {}",
             output_spec_required.layout(),
             out_tensor.layout());
+        TT_FATAL(
+            out_tensor.memory_config() == output_spec_required.memory_config(),
+            "Preallocated output tensor must have memory config {}, but got {}",
+            output_spec_required.memory_config(),
+            out_tensor.memory_config());
     }
 }
 
