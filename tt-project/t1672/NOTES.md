@@ -1,4 +1,4 @@
-# Task 1672 notes (state of 16:42 EST 12-09)
+# Task 1672 notes (state of 16:45 EST 12-09)
 
 Goal: Flash 10 s text, our ltx-rt tip (f45ee407c95d, build key a29b7b89691c) against the author's
 branch (4bf18ea1f153 over main 87a83b29395d), both on one box inside one lock hold. Table and notes only.
@@ -20,8 +20,14 @@ branch (4bf18ea1f153 over main 87a83b29395d), both on one box inside one lock ho
   task 1642's records only: its arms.txt and flash-*.log parts have seen no real file yet).
 
 ## Running (detached, holds no worker place)
-- `ttp detach chain1672`: log tt-project/state/runs/6392/chain1672.log, rc file
-  tt-project/state/runs/6392/chain1672.rc. Its own files: /home/smarton/fasth3/data/t1672/chain/
+- `ttp detach chain1672b` (second launch, 16:43 EST): log tt-project/state/runs/6392/chain1672b.log, rc file
+  tt-project/state/runs/6392/chain1672b.rc. The first launch (chain1672) ended rc 6 at 16:40 EST before any
+  device job: the collect check of his tree died with a bus error (rc 135) because build_Release/lib/_ttnncpp.so
+  on the lane was a 60 MiB partial file (source 90537528 bytes) that a dropped rsync left and the next rsync,
+  though it ended rc 0, did not replace. Copied again at 16:41 EST; then his main, its compiler folder, his tree
+  and our tree were compared by checksum with the lane (rsync -c --dry-run: no file differs; verify.log and
+  verify2.log in the chain folder). Lesson: after a dropped rsync, rc 0 of the next one is no proof; compare by
+  checksum before the DONE marker. Its own files: /home/smarton/fasth3/data/t1672/chain/
   (stage.log, prepare.log, TREES-READY, jobs-t1672-j<n>.log, job-<n>.result, back.log, DONE).
 - Steps: prepare (drivers and job body to the lane, collect check; `prepare failed` ends it with rc 6
   before any device job), then three jobs, ONE LOCK HOLD EACH (`ttp lock --step test yyz2-d30u08`):
