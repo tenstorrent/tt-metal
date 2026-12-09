@@ -407,12 +407,21 @@ def _check(layer: int, measured: dict) -> None:
 
 # Every layer over three chunks (the cross-chunk path through the caches).
 _CHUNKS = 3
+# The dev loop's layers (``-m "not slow"``): one layer per family, plus the last layer. Dense 0; MoE RoPE with its own
+# indexer 1; MoE RoPE with the shared indexer 17; MoE NoPE with its own indexer 35, also the KV source; MoE NoPE KV
+# consumer 71, also the last layer, whose output is what prefill hands to decode. Within a family the code path is the
+# same and only the weights differ, so the other layers are ``slow`` and run when the work is promoted or closed.
+_DEV_LOOP_LAYERS = (0, 1, 17, 35, 71)
+_LAYERS = [
+    pytest.param(layer, marks=() if layer in _DEV_LOOP_LAYERS else pytest.mark.slow, id=f"L{layer}-chunks{_CHUNKS}")
+    for layer in range(MistralLarge4Config.NUM_LAYERS)
+]
 
 
 @_ML4_STAGE_4X4
 @needs_checkpoint
 @needs_trace
-@pytest.mark.parametrize("layer", range(MistralLarge4Config.NUM_LAYERS), ids=lambda layer: f"L{layer}-chunks{_CHUNKS}")
+@pytest.mark.parametrize("layer", _LAYERS)
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(900)
 def test_ml4_layer_vs_trace(mesh_device, device_params, layer):
