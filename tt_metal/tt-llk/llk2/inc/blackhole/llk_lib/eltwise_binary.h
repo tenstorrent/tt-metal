@@ -50,10 +50,20 @@
 // zeroed Dest. mul with .accumulate skips the zeroing, so the phases add the product to what Dest already holds:
 // Dest = Dest + in0 * in1 (SDPA: P V, then the correction factor times the previous output added into it).
 //
-// Ported from: llk_math_eltwise_binary.h (the standard path: no Dest reuse, no accumulation; its ELWMUL fidelity
-// loop).
+// in0 in Dest (llk2.ext.dest_operand: 1.0's *_reuse_dest_tiles<DEST_TO_SRCA>). in0 is the output tile itself
+// (resolver/eltwise_binary.h). Before a tile's instructions, math waits for the SrcA bank (the unpacker hands it over
+// cleared: unpack.h, bank-only stream) and moves the tile's 64 Dest rows into it, 16 MOVD2As of 4 rows, row r of
+// Dest to row r of SrcA: faces 0..3 land where an unpacked in0 would. The values take SrcA's format (implied by the
+// bank: in1's register format), so an FP32 Dest value goes in as BF16 (truncated) when in1 is BF16, as in 1.0.
+// The tile is then computed as any other: in place is safe because the whole tile is in SrcA before the first
+// instruction writes Dest. mul zeroes the tile between the moves and its ELWMULs. 1.0 does this one face at a time
+// (MOVD2A of 16 rows, ZEROACC of the face, two instructions, both Src banks released per face); here one tile per
+// Src bank, as the rest of this file. The results are the same: each output datum is in0's converted datum <op> in1's.
 //
-// Not HAL: nothing.
+// Ported from: llk_math_eltwise_binary.h (the standard path: no Dest reuse, no accumulation; its ELWMUL fidelity
+// loop; the Dest reuse path's DEST_TO_SRCA move, cmath_common.h move_d2a_fixed_face).
+//
+// Not HAL: the MOVD2As (llk_lib/platform/move_dest_to_srca.h; the HAL has no Dest to SrcA move).
 
 #pragma once
 
@@ -65,6 +75,7 @@
 #include "hal/replay.h"
 #include "hal/tensix_counters.h"
 #include "llk_lib/math_common.h"
+#include "llk_lib/platform/move_dest_to_srca.h"
 #include "llk_lib/thread.h"
 #include "resolver/plan.h"
 #include "resolver/work_counts.h"
@@ -90,6 +101,7 @@ struct eltwise_binary_params
     bool dest_fp32;           ///< 32-bit Dest mode
     DataFormat src_a_format;  ///< the format in SrcA
     DataFormat src_b_format;  ///< the format in SrcB
+    bool src_a_from_dest;     ///< SrcA is moved in from the output tile in Dest (in0 is acc), not unpacked
 };
 
 /// The operand of a Plan that the unpackers write to `where`.
@@ -113,6 +125,7 @@ constexpr eltwise_binary_params eltwise_binary_params_from(const Plan& plan)
         .dest_fp32     = plan.math.dest_fp32,
         .src_a_format  = eltwise_binary_operand_in(plan, Where::SrcA).writes,
         .src_b_format  = eltwise_binary_operand_in(plan, Where::SrcB).writes,
+        .src_a_from_dest = plan.math.src_a_from_dest,
     };
 }
 
@@ -215,6 +228,8 @@ inline __attribute__((always_inline)) void eltwise_binary_configure()
     static_assert(P.function == BinaryFunction::Mul || P.math_fidelity == 0, "ELWADD and ELWSUB run one fidelity phase (LoFi)");
     static_assert(P.function == BinaryFunction::Mul || !P.accumulate, "accumulate: mul only (ELWMUL adds to Dest)");
     static_assert(P.math_fidelity == 0 || (P.math_fidelity >= 2 && P.math_fidelity <= 4), "fidelity is LoFi (0) or HiFi2..4 (2..4 phases)");
+    static_assert(
+        !P.src_a_from_dest || (P.broadcast == Broadcast::None && !P.accumulate), "in0 in Dest: no broadcast, no accumulate (resolver/eltwise_binary.h)");
     using namespace hal::counters::rwc;
     constexpr bool hifi = eltwise_hifi(P);
 
@@ -261,7 +276,7 @@ inline __attribute__((always_inline)) void eltwise_binary_configure()
         // Dest to 0: every tile has its own math Dest offset.
         set_addr_mod<eltwise_pass_end, counter_clear, counter_clear, counter_clear, next_fidelity_phase>();
     }
-    set_hold_addr_mod(); // mul's ZEROACCs before each tile name it
+    set_hold_addr_mod(); // mul's ZEROACCs before each tile name it, and a Dest in0's MOVD2As
 
     // One tile: faces 0, 1 (top), then 2, 3 (bottom), two instructions each. With one phase the last releases both
     // Src banks; with HiFi that waits until after the last phase.
@@ -285,6 +300,32 @@ inline __attribute__((always_inline)) void eltwise_binary_configure()
 
 // ---- execute --------------------------------------------------------------------------------------------------------
 
+/// in0 in Dest: the 64 Dest rows of the current tile (from the math Dest offset plus the Dest row counter) into SrcA
+/// rows 0..63, once the unpacker has handed the bank over. The moves name addr_mod_hold: no counter moves, so the SrcA
+/// counter stays 0 and the Dest counter on the tile's first row for the instructions that follow.
+template <eltwise_binary_params P>
+inline __attribute__((always_inline)) void eltwise_move_dest_to_srca()
+{
+    static_assert(dest_rows_per_tile(P) == 64, "the moves below cover one 32x32 tile: 16 moves of 4 rows");
+    platform::move_dest_to_srca_wait();
+    platform::move_dest_to_srca_four_rows<0, 0, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<4, 4, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<8, 8, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<12, 12, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<16, 16, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<20, 20, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<24, 24, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<28, 28, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<32, 32, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<36, 36, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<40, 40, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<44, 44, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<48, 48, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<52, 52, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<56, 56, addr_mod_hold>();
+    platform::move_dest_to_srca_four_rows<60, 60, addr_mod_hold>();
+}
+
 /// mul: marks the 4 faces of the output tile at Dest row tile_row (absolute) zero, so the ELWMULs' sums start from 0
 /// (zero_dest_faces, math_common.h: the math Dest offset is left on the tile's Dest half; execute points it at the
 /// tile next).
@@ -303,6 +344,10 @@ inline __attribute__((always_inline)) void eltwise_execute_walking(std::uint32_t
     set_math_dest_tile<P>(dest_row, 0);
     for (std::uint32_t tile = 0; tile < wrapper::value(tiles); tile++)
     {
+        if constexpr (P.src_a_from_dest)
+        {
+            eltwise_move_dest_to_srca<P>(); // the Dest row counter is on this tile's first row
+        }
         if constexpr (eltwise_hifi(P))
         {
             // Every phase but the last from the replay; the last one's final instruction ends the tile instead
@@ -333,6 +378,12 @@ inline __attribute__((always_inline)) void eltwise_execute_zeroing(std::uint32_t
 {
     for (std::uint32_t tile = 0; tile < wrapper::value(tiles); tile++)
     {
+        if constexpr (P.src_a_from_dest)
+        {
+            // in0 is this tile: into SrcA before the zeroing below (the Dest row counter is 0 in this form).
+            set_math_dest_tile<P>(dest_row, tile);
+            eltwise_move_dest_to_srca<P>();
+        }
         eltwise_zero_tile<P>(dest_row + tile * dest_rows_per_tile(P)); // ELWMUL adds to Dest
         set_math_dest_tile<P>(dest_row, tile);
         // The 8 instructions once per fidelity phase, then (HiFi) both Src banks back to the unpackers.

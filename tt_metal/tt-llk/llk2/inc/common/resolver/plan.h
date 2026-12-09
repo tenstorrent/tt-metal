@@ -175,6 +175,10 @@ struct UnpackPlan
     std::uint32_t per_tile;   ///< tiles the address moves after each streamed tile (inside a run)
     std::uint32_t per_run;    ///< tiles the address moves from one run to the next
     std::uint32_t per_step;   ///< tiles the address moves from one step to the next
+    /// The operand is already in Dest (an eltwise binary in0 that is acc itself: 1.0's reuse_dest): the unpacker reads
+    /// no L1, it clears its Src bank and hands it to math once per streamed tile, in `writes` (the format math then
+    /// moves the Dest tile into the bank in: MOVD2A). Its address steps are 0.
+    bool bank_only = false;
 };
 
 /// The order the unpackers walk their operands, for every op:
@@ -221,6 +225,7 @@ struct MathPlan
     ReduceKind reduce     = ReduceKind::Max;      ///< reduce: max or sum; read by reduce only
     bool by_product       = false;                ///< reduce: the sum as a product with the scaler (a 32-bit Dest), not by pooling
     bool accumulate       = false;                ///< matmul, mul, reduce: fold the result into what Dest holds instead of overwriting it
+    bool src_a_from_dest  = false;                ///< eltwise binary: SrcA is moved in from the output tile in Dest (in0 is acc), not unpacked
 };
 
 /// What the packer does.

@@ -41,6 +41,15 @@
 // row of S, a run-time number of tiles, minus the row's one m tile with Broadcast::Col). work names the count's
 // source and plan names the walk's loops after the Work's counts; nothing else in the Plan depends on the count.
 //
+// in0 in Dest (llk2.ext.dest_operand; 1.0's *_reuse_dest_tiles<DEST_TO_SRCA> and deepseek_binary_dest_reuse_tiles).
+// in0 may be the acc tensor itself, already in Dest: y = acc <function> in1, in place. Math moves each tile of acc
+// into SrcA (MOVD2A, in the SrcA format in1 has: a Float16_b in1 truncates an FP32 Dest value to BF16, as 1.0 does,
+// because 1.0 configures SrcA from the L1 operand's CB) and then runs the same 8 instructions per tile; mul zeroes the
+// tile between the move and the ELWMULs. Unpacker 0 reads no L1: it hands math a cleared SrcA bank per tile
+// (UnpackPlan::bank_only), as 1.0's unpack_A does for reuse_dest. Only in place (in0's rows are acc's, checked at run
+// time by the Compute API), only without a broadcast and without .accumulate, and only in0: a Dest in1 (1.0's
+// DEST_TO_SRCB) is not ported (no model kernel uses it; add and mul can swap their operands).
+//
 // Not ported: integer formats, tiles other than 32x32, .accumulate for add and sub (ELWADD and ELWSUB can add to
 // Dest; llk-lib issues them as overwrite).
 
@@ -109,11 +118,26 @@ constexpr std::uint32_t eltwise_binary_in1_per_run(Broadcast b, const Spec& in1)
     return b == Broadcast::None || b == Broadcast::Col ? tile_row_step(in1.shape) : 0;
 }
 
+/// in0 is an operand already in Dest (llk2.ext.dest_operand): see the file comment.
+constexpr bool eltwise_binary_in0_in_dest(const Spec& in0)
+{
+    return in0.storage == Storage::Dest;
+}
+
+/// A Dest in0 is accepted: no broadcast, no .accumulate, a size known at compile time, in the kernel's Dest format.
+constexpr bool eltwise_binary_dest_in0_ok(const Spec& in0, const eltwise_binary_modifiers& mods, const KernelSettings& settings)
+{
+    return mods.bcast == Broadcast::None && !mods.accumulate && !has_runtime_size(in0) &&
+           in0.format == eltwise_binary_dest_format(in0.format, settings.dest_fp32);
+}
+
 /// accepts: see the file comment. F is the op's BinaryFunction.
 template <BinaryFunction F>
 constexpr Accepts eltwise_binary_accepts(const Spec& in0, const Spec& in1, const eltwise_binary_modifiers& mods, const KernelSettings& settings)
 {
-    const bool storage = in0.storage == Storage::L1 && in1.storage == Storage::L1;
+    // in1 in L1; in0 in L1, or in Dest as the file comment says (llk2.ext.dest_operand).
+    const bool in0_ok  = in0.storage == Storage::L1 || (eltwise_binary_in0_in_dest(in0) && eltwise_binary_dest_in0_ok(in0, mods, settings));
+    const bool storage = in0_ok && in1.storage == Storage::L1;
     const bool tiles   = has_default_tiles(in0.shape) && has_default_tiles(in1.shape);
     const bool shapes  = eltwise_binary_is_in1_shape(in0, in1, mods.bcast);                // the table at the top of this file
     const bool layout  = has_dense_tile_rows(in0.shape) && has_dense_tile_rows(in1.shape); // either may be a window: plan reads tile_row_step
@@ -136,11 +160,15 @@ constexpr Accepts eltwise_binary_accepts(const Spec& in0, const Spec& in1, const
 
 /// options: in0 to SrcA, in1 to SrcB, the result in Dest with in0's shape. ELWADD and ELWSUB run one fidelity phase
 /// whatever the kernel's fidelity is; ELWMUL runs the kernel's (F is the op's BinaryFunction).
+/// A Dest in0 is read from Dest (moved into SrcA by math) in in1's SrcA format, as 1.0 configures SrcA from the L1
+/// operand's CB.
 template <BinaryFunction F>
 constexpr OpConfig eltwise_binary_options(const Spec& in0, const Spec& in1, const eltwise_binary_modifiers&, const KernelSettings& settings)
 {
+    const bool in0_dest = eltwise_binary_in0_in_dest(in0);
     return {
-        .in0           = {.where = Where::SrcA, .format = src_register_format(in0.format, settings.dest_fp32)},
+        .in0           = {.where = in0_dest ? Where::Dest : Where::SrcA,
+                          .format = src_register_format(in0_dest ? in1.format : in0.format, settings.dest_fp32)},
         .in1           = {.where = Where::SrcB, .format = src_register_format(in1.format, settings.dest_fp32)},
         .math_fidelity = F == BinaryFunction::Mul ? settings.math_fidelity : math_fidelity_lofi,
         .result        = laid_out(in0.shape.sizes, eltwise_binary_dest_format(in0.format, settings.dest_fp32), Storage::Dest),
@@ -162,19 +190,23 @@ constexpr Plan eltwise_binary_plan(const Spec& in0, const Spec& in1, const eltwi
     const std::uint32_t next_tile_row = tile_row_step(in0.shape); // in0's tiles from (r, c) to (r + 1, c): tile_cols, or more for a window
     const std::uint32_t no_step       = 0;                        // the walk has one step
 
+    // A Dest in0: unpacker 0 only hands math a cleared SrcA bank per tile, with in1's formats (the bank's implied
+    // SrcA format, which MOVD2A converts the Dest values to); its address never moves.
+    const bool in0_dest = eltwise_binary_in0_in_dest(in0);
     const UnpackPlan in0_plan {
         .to              = Where::SrcA,
-        .reads           = in0.format,
+        .reads           = in0_dest ? in1.format : in0.format,
         .writes          = config.in0.format,
         .face_r_dim      = work.face_r_dim,
         .num_faces       = work.num_faces,
-        .tile_bytes      = tile_bytes(in0),
+        .tile_bytes      = in0_dest ? tile_bytes(in1) : tile_bytes(in0),
         .layout          = Layout::Tilized,
         .broadcast       = Broadcast::None,
         .transpose_faces = false,
-        .per_tile        = next_tile,
-        .per_run         = next_tile_row,
+        .per_tile        = in0_dest ? no_step : next_tile,
+        .per_run         = in0_dest ? no_step : next_tile_row,
         .per_step        = no_step,
+        .bank_only       = in0_dest,
     };
     const UnpackPlan in1_plan {
         .to              = Where::SrcB,
@@ -206,6 +238,7 @@ constexpr Plan eltwise_binary_plan(const Spec& in0, const Spec& in1, const eltwi
         .transpose_faces = false,
         .binary          = F,
         .accumulate      = mods.accumulate,
+        .src_a_from_dest = in0_dest,
     };
     return {.in0 = in0_plan, .in1 = in1_plan, .walk = walk, .math = math, .pack = {}, .work = work};
 }
