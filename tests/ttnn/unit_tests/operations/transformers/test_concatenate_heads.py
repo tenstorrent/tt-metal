@@ -201,14 +201,25 @@ def test_concatenate_heads_sharded_input_interleaved_output(device):
     assert_with_pcc(torch_output_tensor, output, 0.9999)
 
 
-def test_concatenate_heads_empty_input(device):
-    torch_input_tensor = torch.rand((1, 8, 32, 0), dtype=torch.bfloat16)
+@pytest.mark.parametrize(
+    "shape,memory_config",
+    [
+        ((1, 8, 32, 0), None),
+        ((0, 8, 32, 64), ttnn.DRAM_MEMORY_CONFIG),
+        ((1, 8, 0, 64), ttnn.L1_MEMORY_CONFIG),
+    ],
+)
+@pytest.mark.parametrize("runtime_rows", [False, True])
+def test_concatenate_heads_empty_input(device, shape, memory_config, runtime_rows):
+    torch_input = torch.empty(shape, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    output = ttnn.transformer.concatenate_heads(input_tensor, memory_config=memory_config, runtime_rows=runtime_rows)
+    assert tuple(output.shape) == (shape[0], shape[2], shape[1] * shape[3])
+    assert output.memory_config() == (memory_config or input_tensor.memory_config())
 
-    golden_function = ttnn.get_golden_function(ttnn.transformer.concatenate_heads)
-    torch_output_tensor = golden_function(torch_input_tensor)
-    assert list(torch_output_tensor.shape) == [1, 32, 0]
 
-    input_tensor = ttnn.from_torch(torch_input_tensor, layout=ttnn.TILE_LAYOUT, device=device)
-    output = ttnn.transformer.concatenate_heads(input_tensor)
-    output = ttnn.to_torch(output)
-    assert list(output.shape) == [1, 32, 0]
+def test_concatenate_heads_empty_interleaved_rejects_sharded_output(device, expect_error):
+    input_tensor = ttnn.from_torch(torch.empty((1, 8, 32, 0)), layout=ttnn.TILE_LAYOUT, device=device)
+    output_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1)
+    with expect_error(RuntimeError, "Output memory config layout must be INTERLEAVED"):
+        ttnn.transformer.concatenate_heads(input_tensor, memory_config=output_config)

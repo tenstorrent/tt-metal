@@ -45,14 +45,14 @@ ttnn::Tensor concatenate_heads(
             : input_tensor;
 
     if (actual_input.logical_volume() == 0) [[unlikely]] {
-        TT_FATAL(
-            actual_input.dtype() == DataType::FLOAT32 || actual_input.dtype() == DataType::BFLOAT16 ||
-                actual_input.dtype() == DataType::BFLOAT8_B,
-            "Unsupported data format");
-        TT_FATAL(
-            actual_input.layout() == Layout::TILE,
-            "Input tensor layout must be TILE but got {}",
-            actual_input.layout());
+        // The sharded program derives its output shard shape from nonempty input tiles.
+        TT_FATAL(!actual_input.is_sharded(), "Empty concatenate_heads requires an interleaved output");
+        using Op = ttnn::experimental::prim::NLPConcatHeadsDeviceOperation;
+        const Op::operation_attributes_t args{.output_mem_config = resolved_mem_config, .runtime_rows = runtime_rows};
+        Op::validate_on_program_cache_miss(args, actual_input);
+        if (runtime_rows) {
+            Op::validate_on_program_cache_hit(args, actual_input);
+        }
         const auto& input_shape = actual_input.logical_shape();
         ttnn::Shape output_logical_shape({input_shape[0], input_shape[2], input_shape[1] * input_shape[3]});
         return create_device_tensor(

@@ -20,7 +20,7 @@ any Quasar cell that is not yet `✓`. Over time the WH and Quasar columns conve
 | Quasar cell | Meaning |
 |---|---|
 | `✓` | Supported — present at all 3 layers with an explicit Quasar branch **and it compiles**. |
-| `✓*` | Supported **and sim-certified** on the QSR simulator (craq-sim). |
+| `✓*` | Supported **and sim-certified** on the QSR simulator (craq-sim before 2026-11-10, ttsim after). |
 | `✓!` | LLK primitive **compiles**, but the op is **runtime-wrong** end-to-end on the `binary_ng` DFB path (see Caveats). NOT a working claim. |
 | `bridge` | **Tier-1, cheap.** The Quasar ckernel **and** `SfpuType` slot already exist; only the layer-1 compute-API gate and/or the layer-2 `calculate_<op>` bridge is missing. |
 | `kernel` | **Tier-2, real LLK work.** No Quasar `_calculate_<op>_` ckernel and/or no `SfpuType` slot. |
@@ -74,14 +74,14 @@ Dtype is called out in the Quasar cell where it differs (bf16 is the model-relev
 | `sub` | FPU (bf16) · SFPU (fp32/int) | ✓ | `✓*` bf16 · `kernel` int32 · `✓*` fp32 | bf16/fp32 sim-certified via `binary_ng`'s no-bcast AND tensor-scalar suites; fp32 `sub_binary_tile` (Quasar branch) + `calculate_sfpu_binary` SUB; int32 `sub_int_sfpu.h` WH-only |
 | `mul` | FPU (bf16) · SFPU | ✓ | `✓*` bf16 · `✓*` fp32 · `✓!` int32 | bf16/fp32 sim-certified via `binary_ng`'s no-bcast AND tensor-scalar suites; `mul_binary_tile` (Quasar branch); int32 `ckernel_sfpu_mul_int32.h` compiles but is silent-wrong on the DFB compute path — see Caveats |
 | `div` | SFPU | ✓ | `✓*` bf16/fp32 · `kernel` int32 | bf16/fp32 also sim-certified via the tensor-scalar suite; `div_binary_tile` ✓; `div_int32_tile` unported |
-| `rsub` | FPU+`NEG` (bf16) · SFPU | ✓ | `kernel` | bf16 blocked by `NEG` (Tier-2 activation); fp32/int SFPU rsub gated |
+| `rsub` | FPU+`NEG` (bf16) · SFPU | ✓ | `✓*` bf16 · `✓*` fp32 | bf16 `NEG` then the FPU add; fp32 `rsub_binary_tile`. Sim-certified on ttsim v1.17.0 by `test_native_op_chains_match_the_model` (exact). int32 not checked |
 
 ### Comparison
 | Op | Route | WH | Quasar | Evidence / to-close |
 |---|---|:--:|---|---|
-| `gt` | SFPU (int) / post-`GTZ` | ✓ | `kernel` float/bf16 · `bridge` int32 | int `gt_int` wrapper exists; float-compare ckernel absent |
-| `lt` `le` `ge` | SFPU (int) / post-`{L,LE,GE}TZ` | ✓ | `kernel` float/bf16 · `bridge` int32 | int ckernel `ckernel_sfpu_binary_comp.h` exists; add `lt/le/ge_int` wrappers |
-| `eq` `ne` | SFPU (fp) / post-`{EQ,NE}Z` | ✓ | `kernel` | float `eq/ne` unported; int path routes `sub_int` (also unported) |
+| `gt` | SFPU (int) / post-`GTZ` | ✓ | `✓*` float/bf16 · `bridge` int32 | float/bf16: `gt_binary_tile`, sim-certified on ttsim v1.17.0 by `test_native_op_chains_match_the_model` (exact); int `gt_int` wrapper exists |
+| `lt` `le` `ge` | SFPU (int) / post-`{L,LE,GE}TZ` | ✓ | `✓*` float/bf16 · `bridge` int32 | float/bf16: `lt/le/ge_binary_tile`, sim-certified on ttsim v1.17.0 by `test_native_op_chains_match_the_model` (exact); int ckernel `ckernel_sfpu_binary_comp.h` exists; add `lt/le/ge_int` wrappers |
+| `eq` `ne` | SFPU (fp) / post-`{EQ,NE}Z` | ✓ | `✓*` float/bf16 · `kernel` int | float/bf16: `eq/ne_binary_tile`, sim-certified on ttsim v1.17.0 by `test_native_op_chains_match_the_model` (exact); int path routes `sub_int` (unported) |
 
 ### Integer arithmetic (int32; uint16/uint32 → `format`)
 | Op | Route | WH | Quasar | Evidence / to-close |
@@ -103,9 +103,9 @@ Dtype is called out in the Quasar cell where it differs (bf16 is the model-relev
 ### Transcendental / misc binary (fp32 SFPU)
 | Op | Route | WH | Quasar | Evidence / to-close |
 |---|---|:--:|---|---|
-| `power` | SFPU | ✓ | `kernel` | `power_binary_tile` gated |
+| `power` | SFPU | ✓ | `✓*` bf16/fp32 | sim-certified on ttsim by `test_native_op_chains_match_the_model` (bf16 1 ULP, fp32 3 ULP from `torch.pow`) |
 | `xlogy` | SFPU | ✓ | `kernel` | no XLOGY branch in Quasar `calculate_sfpu_binary` (needs the `log` helper) |
-| `atan2` | SFPU | ✓ | `kernel` | |
+| `atan2` | SFPU | ✓ | `✓*` bf16/fp32 | sim-certified on ttsim v1.17.0 by `test_native_op_chains_match_the_model` (bf16 2 ULP, fp32 3 ULP from `torch.atan2`) |
 | `isclose` | SFPU | ✓ | `kernel` | |
 
 ### Quantization
