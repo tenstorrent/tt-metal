@@ -84,3 +84,47 @@ Task 1517 kept no per-block outputs (only whole-forward dumps), so both sides ar
   write `FIRST: ...`; if a block jumps and a job is left, one inner dump (`chain1577.sh c1577b flashorefp <block> - 1`, with
   FASTH3_BLX04_REASON set); read `sway-served.txt` (0 px on HyperFlow 8-step seeds 44/42/43; Flash seed 43 207 px, seed 45 58 px),
   then `sway-check.txt` against PASSLINE.md; if the check clips came after post1577 ran: `fasth3-cpu bash post1577.sh check`.
+
+## Run 6021 (00:30-01:10 EST 12-09): partial block read, the three-seed check, the local read queued
+
+Partial per-block table (smoke1577.py on the blocks the CPU forward had finished; device arm O with the CPU prompt rows,
+blx04 job 350, against the authors' float32 forward 0; video rows, relative L2; scratch tables in
+/home/smarton/fasth3/data/t1577/smoke/t.md, t2.md):
+- Entry is clean: temb 5.6e-05, indices, rotary, noise and prompt rows equal; hidden entering block 0: video 0.58 %, audio 0.48 %.
+- Block 0: in 0.58 % -> n1 0.65 % -> ares 1.79 % -> n2 1.58 % -> out 2.14 %.
+- Flat 1.5-3.1 % through device block 20 (01 1.51, 02 1.87, 05 2.01, 10 1.91, 20 3.14 %).
+- Then steady growth, no single jump (largest step x1.39): 21 3.31, 22 3.69, 23 4.02, 24 5.09, 25 5.96, 26 7.33, 27 10.21,
+  28 13.25, 29 17.08, 30 20.74 (PCC 0.9786; audio 11.6 %), 38 39.24 % (PCC 0.923; audio 22.7 %).
+  Device blocks 20-30 are the authors' 23-33; device 38 is the authors' 41.
+- This is the spec's stop case ('no single block'): no further device job in this task. cmp1577.py's own first-jump rule
+  will name block 0 (x3.68 over hidden-in); that is 0.58 -> 2.14 %, which then stays flat for 20 blocks.
+
+Three-seed check (blx04 job 357; 10 s 1344x768 first-picture ex4, seeds 42/43/45, as served `flashs10` against arm O
+`flasho10`, same start noise per seed: noise_sha256 equal in the clip records): arm O does not stop the slide.
+- Sign-crop shift at the end of the clip, as served / arm O: seed 42 33 / 33 px, seed 43 6 / 4 px, seed 45 45 / 46 px
+  (gradient cross-correlation, smoke/xc.py, and the crops smoke/crops/pair-s4{2,3,5}.jpg show the same).
+- sway.py reads 30 / 0 / 49 px (served) and 32 / 0 / 50 px (arm O): it under-reads the slow small drift of seed 43
+  (a static peak at 0 competes). By PASSLINE.md arm O fails (not 0 px on seed 45; seed 43 drifts in both arms).
+- Ran as short direct scripts at nice 19 on cores 16-23 (sway, series, xc, crops, two partial compares), outside
+  fasth3-cpu. The last direct try (local1577.py on block 0, 2 threads) hit the tool's 2-minute limit with load 77 and
+  wrote nothing; from then on only detached runs through fasth3-cpu.
+
+Local read queued: `ttp detach local1577` (rc tt-project/state/runs/6021/local1577.rc, log beside it) runs
+`local1577.py` on device blocks 0,20,24,27,30,34,38,46 through fasth3-cpu (4 threads), behind cpu1577 and post1577 on
+the task's lock. It writes tt-project/t1577/local-table.md and local-rows.json: (1) the device's norm kernels against
+the authors' formula on the device's own input (RMS norm with a learned weight, times (1 + scale row) plus shift row:
+diffusers transformer_minimax_h3.py:336-374 in /home/smarton/fasth3/data/t1124/venv-ref; the weight is fitted on the
+CPU dump and checked on held-out rows), (2) the error the attention half and the feed-forward half each add, beside the
+half's update and the bf16 storage floor, (3) the output error by latent frame and in the 1 % strongest channels.
+Untested end to end: if it fails, report the split as not checked.
+
+State at 01:10 EST: cpu1577 at authors' block 48/50 (load on blx04 about 95; the forward is left to end where it is,
+update of message id 4357); post1577 waits behind it. Any further CPU render or check suite goes to yyz2-c31u02 or a
+lane box's host CPUs, not blx04.
+
+Exact next step on wake (both rc files present): read blocks-table.md (inner rows of blocks 21-46, the final v / va
+rows), local-table.md, sway-served.txt (the sway.py copy must read 0 px on HyperFlow's 8-step seeds), sway-check.txt,
+noise-check.txt, pairs1577.log and one pair per seed; then write the answer: 'no single block' with the curve, the
+likely lever, the named fix and its test, what is not known; result.json with message, cells and no_push.
+Follow-up to name: replay single authors' blocks in float32 on the device's own block input (existing dumps) on a
+yyz2 CPU host, to split the device's own error per block and op from what the model amplifies.
