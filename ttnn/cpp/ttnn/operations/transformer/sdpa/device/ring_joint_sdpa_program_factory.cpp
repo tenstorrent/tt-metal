@@ -2533,7 +2533,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             "fixed_max needs bf16 Q and output, and bf16 or bf8 K / V");
         TT_FATAL(c >= 0.0f && c < 88.0f, "fixed_max {} is out of range [0, 88)", c);
         defines["SDPA_FIXED_MAX"] = std::to_string(std::bit_cast<uint32_t>(c));
-        defines["SDPA_FIXED_MAX_SINK_FACTOR"] = std::to_string(std::bit_cast<uint32_t>(std::exp(-c)));
+        defines["SDPA_FIXED_MAX_SINK_OFFSET"] =
+            std::to_string(std::bit_cast<uint32_t>(c / std::bit_cast<float>(scale_packed & 0xFFFF0000u)));
     }
     // MATH_FIDELITY is not defined on the unpack TRISC, and all three must agree on how P.V is set up.
     if (math_fidelity == MathFidelity::LoFi) {

@@ -582,8 +582,13 @@ void sdpa_fixed_max_salad_add(
     uint32_t out_in_cb, uint32_t sum_in_cb, uint32_t out_out_cb, uint32_t sum_out_cb, uint32_t sum_q_subblock) {
     constexpr uint32_t tiles_per_row = sbh_t;
     constexpr uint32_t tiles_per_column = sbw_t;
-    constexpr uint32_t col_batch = (dst_size / sbh_t < sbw_t) ? dst_size / sbh_t : sbw_t;
-    static_assert(tiles_per_column % col_batch == 0, "fixed-max SALAD add: whole column batches");
+    constexpr uint32_t col_batch = [] {
+        uint32_t b = (dst_size / sbh_t < sbw_t) ? dst_size / sbh_t : sbw_t;
+        while (sbw_t % b != 0) {
+            b--;
+        }
+        return b;
+    }();
     constexpr bool can_fuse_last = (col_batch * sbh_t + sbh_t <= dst_size);
     const uint32_t sum_row_base = sum_q_subblock * tiles_per_row;
     constexpr uint32_t write_row_base = 0;
