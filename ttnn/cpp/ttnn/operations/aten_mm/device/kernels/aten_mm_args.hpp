@@ -6,8 +6,8 @@
 #include <cstdint>
 
 // Circular buffers, kernels and argument slots of the aten_mm kernels; the host and the kernels index through these
-// names. Addresses that are the same on every core (A / B on the reader, OUT / A on the writer) are common runtime
-// args; everything else stays per core in the Python's order.
+// names. Addresses that are the same on every core (A / B / bias on the reader, OUT / A on the writer) are common
+// runtime args; everything else stays per core in the Python's order.
 namespace aten_mm_args {
 
 // The generic op's ids, unchanged (5 was op_design's cb_partial_handoff, never allocated).

@@ -28,15 +28,20 @@ def torch_dtype(dtype):
 
 
 def cfg():
-    return ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
-                                            fp32_dest_acc_en=True, packer_l1_acc=False, dst_full_sync_en=False)
+    return ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+        dst_full_sync_en=False,
+    )
 
 
 def ulp_bf16(v):
     """ULP of bfloat16 value(s) v (float64 tensor)."""
     import torch
 
-    a = v.abs().clamp(min=2.0 ** -126)
+    a = v.abs().clamp(min=2.0**-126)
     e = torch.floor(torch.log2(a))
     return torch.pow(2.0, e - 7)
 
@@ -44,7 +49,7 @@ def ulp_bf16(v):
 def ulp_f32(v):
     import torch
 
-    a = v.abs().clamp(min=2.0 ** -126)
+    a = v.abs().clamp(min=2.0**-126)
     e = torch.floor(torch.log2(a))
     return torch.pow(2.0, e - 23)
 
@@ -103,8 +108,9 @@ def run(dev, name):
     x, w, b = make(shape, dtype, values)
     if not affine:
         w = b = None
-    ref, mean, rstd = torch.native_group_norm(x.double(), None if w is None else w.double(),
-                                              None if b is None else b.double(), N, C, HW, G, eps)
+    ref, mean, rstd = torch.native_group_norm(
+        x.double(), None if w is None else w.double(), None if b is None else b.double(), N, C, HW, G, eps
+    )
     # term magnitude: |(x - m) * rstd * w| + |b|
     xn = ((x.double().reshape(N, G, -1) - mean.reshape(N, G, 1)) * rstd.reshape(N, G, 1)).reshape(N, C, HW)
     ww = (w.double() if w is not None else torch.ones(C, dtype=torch.float64)).reshape(1, C, 1)
@@ -116,17 +122,34 @@ def run(dev, name):
     kw = {}
     if pad == "nan":
         kw = dict(pad_value=float("nan"), preserve_nan_values=True)
-    tx = ttnn.from_torch(xc, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                         **kw)
+    tx = ttnn.from_torch(
+        xc, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw
+    )
     tw = tb = None
     if affine:
+
         def pack(v):
             p = ttnn.create_group_norm_weight_bias_rm(v.float(), C, 1)
-            return ttnn.from_torch(p.to(torch_dtype(dtype)), dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
-                                   memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            return ttnn.from_torch(
+                p.to(torch_dtype(dtype)),
+                dtype=dtype,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
         tw, tb = pack(w), pack(b)
-    out = E.gen_group_norm(tx, num_groups=G, epsilon=eps, weight=tw, bias=tb, core_grid=ttnn.CoreGrid(x=1, y=1),
-                           inplace=False, output_layout=ttnn.TILE_LAYOUT, compute_kernel_config=cfg())
+    out = E.gen_group_norm(
+        tx,
+        num_groups=G,
+        epsilon=eps,
+        weight=tw,
+        bias=tb,
+        core_grid=ttnn.CoreGrid(x=1, y=1),
+        inplace=False,
+        output_layout=ttnn.TILE_LAYOUT,
+        compute_kernel_config=cfg(),
+    )
     a = ttnn.to_torch(out).double().reshape(-1)
     padded = out.cpu().to_torch_with_padded_shape()
     inside = torch.zeros(padded.shape, dtype=torch.bool)
@@ -138,20 +161,26 @@ def run(dev, name):
     ac, ec = a - a.mean(), e - e.mean()
     pcc = float((ac * ec).sum() / (ac.norm() * ec.norm()))
     relrms = float((a - e).pow(2).mean().sqrt() / e.std())
-    msg = (f"{name}: shape={tuple(xc.shape)} G={G} nonfinite={int((~finite).sum())} pad_nonzero={pad_nonzero}/{padv.numel()}"
-           f" pcc={pcc:.7f} relrms={relrms:.5f} max_abs={float(err.max()):.3e} p999_abs={float(torch.quantile(err[:1000000].float(), 0.999)):.3e}")
+    msg = (
+        f"{name}: shape={tuple(xc.shape)} G={G} nonfinite={int((~finite).sum())} pad_nonzero={pad_nonzero}/{padv.numel()}"
+        f" pcc={pcc:.7f} relrms={relrms:.5f} max_abs={float(err.max()):.3e} p999_abs={float(torch.quantile(err[:1000000].float(), 0.999)):.3e}"
+    )
     if dtype == ttnn.bfloat16:
         u = err / ulp_bf16(e)
         exact = float((err == 0).double().mean())
-        msg += (f" exact={exact:.4f} >1ulp={int((u > 1).sum())} >2ulp={int((u > 2).sum())} maxulp={float(u.max()):.2f}"
-                f" max_err/terms={float((err / terms).max()):.3e} p999_err/terms={float(torch.quantile((err / terms)[:1000000].float(), 0.999)):.3e}")
+        msg += (
+            f" exact={exact:.4f} >1ulp={int((u > 1).sum())} >2ulp={int((u > 2).sum())} maxulp={float(u.max()):.2f}"
+            f" max_err/terms={float((err / terms).max()):.3e} p999_err/terms={float(torch.quantile((err / terms)[:1000000].float(), 0.999)):.3e}"
+        )
         # torch-tt check: rtol 1.6e-2 atol 1e-5
         ttfail = int((err > 1e-5 + 1.6e-2 * e.abs()).sum())
         msg += f" torchtt_fail={ttfail}/{e.numel()}"
     else:
         rel = err / e.abs().clamp(min=1e-30)
-        msg += (f" max_rel={float(rel.max()):.3e} p999_rel={float(torch.quantile(rel[:1000000].float(), 0.999)):.3e}"
-                f" max_err/terms={float((err / terms).max()):.3e} maxulp32={float((err / ulp_f32(e)).max()):.1f}")
+        msg += (
+            f" max_rel={float(rel.max()):.3e} p999_rel={float(torch.quantile(rel[:1000000].float(), 0.999)):.3e}"
+            f" max_err/terms={float((err / terms).max()):.3e} maxulp32={float((err / ulp_f32(e)).max()):.1f}"
+        )
         ttfail = int((err > 1e-5 + 1.3e-6 * e.abs()).sum())
         msg += f" torchtt_fail={ttfail}/{e.numel()}"
     print("PROBE", msg, flush=True)
@@ -168,8 +197,6 @@ def main():
                 print("PROBE", n, "ERROR", type(ex).__name__, str(ex).replace("\n", " | ")[:600], flush=True)
     finally:
         ttnn.close_device(dev)
-
-
 
 
 # ---------------- timing (device kernel time via the real-time profiler) ----------------
@@ -193,22 +220,27 @@ class RT:
 
     def __enter__(self):
         import ttnn as _t
+
         self.active = _t.device.IsProgramRealtimeProfilerActive()
 
         def cb(batch):
             for r in batch.records:
-                self.records.append(((r.end_timestamp - r.start_timestamp) / r.frequency, int(r.core_count),
-                                     int(r.runtime_id)))
+                self.records.append(
+                    ((r.end_timestamp - r.start_timestamp) / r.frequency, int(r.core_count), int(r.runtime_id))
+                )
+
         self.handle = _t.device.RegisterProgramRealtimeProfilerCallback(cb)
         return self
 
     def __exit__(self, *a):
         import ttnn as _t
+
         _t.device.UnregisterProgramRealtimeProfilerCallback(self.handle)
 
 
 def timeit(dev, fn, reps=5):
     import time
+
     out = fn()  # compile + first run
     ttnn.synchronize_device(dev)
     ttnn.deallocate(out if not isinstance(out, tuple) else out[0])
@@ -233,34 +265,55 @@ def perf(dev, name, mode):
     g = torch.Generator().manual_seed(0)
     if mode in ("engine_aff", "engine_none"):
         xc = (torch.randn((N, 1, HW, C), generator=g) * 2 + 0.5).to(torch.bfloat16)
-        tx = ttnn.from_torch(xc, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
-                             memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        tx = ttnn.from_torch(
+            xc, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
         tw = tb = None
         if mode == "engine_aff":
+
             def pack(v):
                 p = ttnn.create_group_norm_weight_bias_rm(v.float(), C, 1)
-                return ttnn.from_torch(p.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
-                                       device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                return ttnn.from_torch(
+                    p.to(torch.bfloat16),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=dev,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+
             tw, tb = pack(torch.randn(C, generator=g)), pack(torch.randn(C, generator=g))
-        fn = lambda: E.gen_group_norm(tx, num_groups=G, epsilon=eps, weight=tw, bias=tb,  # noqa: E731
-                                      core_grid=ttnn.CoreGrid(x=1, y=1), inplace=False,
-                                      output_layout=ttnn.TILE_LAYOUT, compute_kernel_config=cfg())
+        fn = lambda: E.gen_group_norm(
+            tx,
+            num_groups=G,
+            epsilon=eps,
+            weight=tw,
+            bias=tb,  # noqa: E731
+            core_grid=ttnn.CoreGrid(x=1, y=1),
+            inplace=False,
+            output_layout=ttnn.TILE_LAYOUT,
+            compute_kernel_config=cfg(),
+        )
     elif mode == "permute_nchw_nhwc":
         x = (torch.randn(shape, generator=g) * 2 + 0.5).to(torch.bfloat16)
-        tx = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
-                             memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        tx = ttnn.from_torch(
+            x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
         fn = lambda: ttnn.permute(tx, (0, 2, 3, 1))  # noqa: E731
     elif mode == "permute_nhwc_nchw":
         xc = (torch.randn((N, shape[2], shape[3], C), generator=g) * 2 + 0.5).to(torch.bfloat16)
-        tx = ttnn.from_torch(xc, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
-                             memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        tx = ttnn.from_torch(
+            xc, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
         fn = lambda: ttnn.permute(tx, (0, 3, 1, 2))  # noqa: E731
     else:
         raise ValueError(mode)
     d, cores, active = timeit(dev, fn)
     med = d[len(d) // 2] / 1000 if d else float("nan")
-    print(f"PERF {name} {mode} median_us={med:.1f} all_us={[round(v / 1000, 1) for v in d]} cores={sorted(set(cores))} "
-          f"rt_active={active}", flush=True)
+    print(
+        f"PERF {name} {mode} median_us={med:.1f} all_us={[round(v / 1000, 1) for v in d]} cores={sorted(set(cores))} "
+        f"rt_active={active}",
+        flush=True,
+    )
 
 
 def perf_main(args):

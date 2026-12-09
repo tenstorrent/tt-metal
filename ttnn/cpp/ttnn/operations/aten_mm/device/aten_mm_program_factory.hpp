@@ -16,11 +16,8 @@ namespace ttnn::operations::aten_mm {
 // One program per call (reader, writer, compute; kernel indices in kernels/aten_mm_args.hpp, kernel::*).
 //   create_descriptor          cache miss: looks up the memoized plan (aten_mm_planner.hpp, solve_plan), lays out the
 //                              work split, CBs, multicast channels, semaphores and every kernel argument.
-//   override_runtime_arguments cache hit: writes only the tensor addresses — reader common A / B, writer common OUT /
-//   A,
-//                              and the reader's per-core BIAS_ADDR slot on every core that has args. The key
-//                              (attributes
-//                              + tensor specs) pins everything else.
+//   override_runtime_arguments cache hit: writes only the tensor addresses, all common runtime args (reader A / B /
+//                              bias, writer OUT / A). The key (attributes + tensor specs) pins everything else.
 struct AtenMmProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const AtenMmParams& attrs, const AtenMmInputs& t, Tensor& output);
