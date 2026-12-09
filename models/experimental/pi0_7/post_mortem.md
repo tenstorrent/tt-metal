@@ -1469,3 +1469,22 @@ Follow-up: RoPE and the norm weight commute with the per-row rstd, so the kernel
 the partials are exchanged and ends with out = y * rstd (one column-broadcast multiply). Zones: matmul 13 µs (h
 multicast bound), then x^2 + partials 0.6, x * w + RoPE 1.6, (exchange wait ~0), rstd 1.3, out 0.2 µs. Chain
 57.1 -> 56.3 µs, q PCC vs torch 0.99997; 16-chip **48.1 -> 48.0 ms** (denoise 18.0), actions PCC 0.99924.
+
+### 2026-12-09: Expert qkv kernel: h multicast to 2 rectangles instead of 4 (16-chip 48.0 -> 47.4 ms)
+
+Zones in `fused_mm64_qk` showed the matmul phase bound by the h multicast, not compute (LoFi and HiFi2 equally fast):
+the sender has read all of h after 4.2 µs, but the 64 cores get their last chunk at 12-15.8 µs. Its 64 cores
+(columns 8-11 + rows 5-7 of columns 0-7) needed 4 multicast rectangles, because logical x 6 -> 7 is a NoC column
+jump, so one core pushed each 160 KB h through its NoC interface 4 times. The cores are now columns 8-11 (rows 0-9) and
+columns 0-5 of rows 5-8: 2 rectangles, still outside the residual-stream grid and the socket cores (row 9,
+(0-1, 0-1)). `PI07_MM64_CORES2=0` restores the old set (also used by `fused_mm64` and the qkv prefetches).
+
+| 1 chip, traced chain (up\|gate + down + qkv) | µs |
+|---|---|
+| fused_mm64_qk, 4 rectangles | 56.3 |
+| + h multicast split over both NoCs of the sender (reader + writer) | 52.0 |
+| 2 rectangles, both NoCs | 48.9 |
+
+Both NoCs (`PI07_MM64_DUAL=1`) hung inside the 16-chip pipeline (the second multi-sender multicast to hang there
+while passing alone), so the model uses 2 rectangles from one NoC: 16-chip **48.0 -> 47.4 ms** (denoise 18.0 ->
+17.5), actions PCC 0.99924 (new noise 0.99936), throughput mode 30.4 ms.

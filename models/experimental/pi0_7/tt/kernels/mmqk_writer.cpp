@@ -7,7 +7,8 @@
 // j of the 4 head cores' cb_all (same L1 address everywhere), count arrivals in semaphore 2, then hand cb_all to
 // compute. Output tile (r, c) goes to page dst0 + r * Ht + c * Ht/2 of q (mode 0) or the K/V buffer (mode 1 / 2).
 // Compile-time args: Mt, Kt, KC, Ht, TensorAccessorArgs(h), (q), (kv).
-// Runtime args: h_addr, is_sender, mode, j, dst_addr, dst0, then 4 x (noc x, noc y) of the head's cores
+// Runtime args: h_addr, is_sender, mode, j, dst_addr, dst0, 4 x (noc x, noc y) of the head's cores, then on the
+// sender: n_rects, per rect: noc x0, y0, x1, y1, n_cores, includes_sender (its multicast share, never the sender's own)
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
 
@@ -33,6 +34,8 @@ void kernel_main() {
         const auto acc_h = TensorAccessor(ta_h, get_arg_val<uint32_t>(0), th);
         volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
         const uint32_t base = get_write_ptr(cb_h);
+        const uint32_t n_rects = get_arg_val<uint32_t>(14);
+        const uint32_t ready_addr = get_semaphore(1), sem0 = get_semaphore(0);
         for (uint32_t c = 0; c < Kt / KC; ++c) {
             for (uint32_t k = c * KC; k < (c + 1) * KC; ++k) {
                 for (uint32_t r = 0; r < Mt; ++r) {
@@ -40,8 +43,25 @@ void kernel_main() {
                 }
             }
             noc_async_read_barrier();
+            noc_async_writes_flushed();  // the last semaphore multicast has read `ready` before it changes
             *ready = c + 1;
+            // this kernel's share of the multicasts (NOC1; the reader does the others on NOC0): chunk c, then
+            // the receivers' semaphore 0 <- c + 1 from `ready`
+            const uint32_t off = c * KC * Mt * th, len = KC * Mt * th;
+            for (uint32_t q = 0; q < n_rects; ++q) {
+                const uint32_t a = 15 + 6 * q;
+                const uint32_t x0 = get_arg_val<uint32_t>(a), y0 = get_arg_val<uint32_t>(a + 1);
+                const uint32_t x1 = get_arg_val<uint32_t>(a + 2), y1 = get_arg_val<uint32_t>(a + 3);
+                const uint32_t n = get_arg_val<uint32_t>(a + 4);
+                const uint64_t md = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, base + off)
+                                                   : get_noc_multicast_addr(x1, y1, x0, y0, base + off);
+                const uint64_t ms = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, sem0)
+                                                   : get_noc_multicast_addr(x1, y1, x0, y0, sem0);
+                noc_async_write_multicast(base + off, md, len, n, true);
+                noc_semaphore_set_multicast(ready_addr, ms, n);
+            }
         }
+        noc_async_write_barrier();
     }
     if (mode < 2) {
         const uint32_t tp = get_tile_size(cb_part);

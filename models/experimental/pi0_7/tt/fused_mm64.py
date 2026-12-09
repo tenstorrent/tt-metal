@@ -8,11 +8,13 @@ the 64 cores accumulates its NCOL output columns in DST over all of K. The weigh
 DRAM (shard_cols: one contiguous block per core, round-robin over the banks) into a landing CB that both programs list
 at the same position, so this kernel finds them at the same L1 address (see fused_down.prefetch_plan).
 
-The 64 cores are outside the 8 x 5 grid of the residual stream and its norm kernel: columns 8-11 and rows 5-7 of
-columns 0-7, so a norm program could prefetch onto them too."""
+The 64 cores are outside the 8 x 5 grid of the residual stream and its norm kernel, so a norm program can prefetch
+onto them too: columns 8-11 and rows 5-8 of columns 0-5 (two NoC-contiguous multicast rectangles; the old rows 5-7 of
+columns 0-7 crossed the NoC column jump and took 4)."""
 
 from __future__ import annotations
 
+import os
 import struct
 from pathlib import Path
 
@@ -21,12 +23,20 @@ import ttnn
 
 _K = Path(__file__).resolve().parent / "kernels"
 NCOL = 2
+_CORES2 = os.environ.get("PI07_MM64_CORES2", "1") == "1"
+# PI07_MM64_DUAL=1: fused_mm64_qk multicasts h on both NoCs (reader + writer of the sender core): 1 chip 52.0 vs
+# 56.3 us chain, but it hangs inside the 16-chip pipeline (like the earlier multi-sender multicasts), so off
+_DUAL = os.environ.get("PI07_MM64_DUAL", "0") == "1"
 
 
 def mm64_cores(dev):
     """the 64 logical cores, in output-column order (core i owns columns i * NCOL ..)"""
     g = dev.compute_with_storage_grid_size()
     assert (g.x, g.y) == (12, 10), (g.x, g.y)
+    if (
+        _CORES2
+    ):  # two NoC-contiguous rectangles (logical x 6 -> 7 is a NoC column jump): 2 multicasts per h chunk, not 4
+        return [(x, y) for y in range(10) for x in range(8, 12)] + [(x, y) for y in range(5, 9) for x in range(6)]
     return [(x, y) for y in range(10) for x in range(8, 12)] + [(x, y) for y in range(5, 8) for x in range(8)]
 
 
@@ -327,6 +337,10 @@ def fused_mm64_qk(
         n = (x1 - x0 + 1) * (y1 - y0 + 1)
         rects.append([a0.x, a0.y, a1.x, a1.y, n, int(x0 <= sender[0] <= x1 and y0 <= sender[1] <= y1)])
     assert sum(r[4] for r in rects) == len(cores)
+    # the reader multicasts on NOC0 to the sender's rectangle (loopback) and every other one after it, the writer on
+    # NOC1 to the rest, so the two NoC interfaces of the sender core share the h chunks' multicast volume
+    rects.sort(key=lambda r: -r[5])
+    r_rects, w_rects = (rects[0::2], rects[1::2]) if _DUAL else (rects, [])
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for i, (x, y) in enumerate(cores):
         hd, j = divmod(i, Q)
@@ -334,7 +348,7 @@ def fused_mm64_qk(
         s = (x, y) == sender
         nw = q_w if mode == 0 else k_w
         rd[x][y] = [nw.buffer_address(), cos.buffer_address(), sin_signed.buffer_address(), j, mode, int(s)] + (
-            [len(rects), *[v for r in rects for v in r]] if s else []
+            [len(r_rects), *[v for r in r_rects for v in r]] if s else []
         )
         if mode == 0:
             dst, d0 = q, hd * Mt * ht + j
@@ -342,7 +356,9 @@ def fused_mm64_qk(
             kh = hd - n_q - (0 if mode == 1 else n_kv)
             dst, d0 = (k_out if mode == 1 else v_out), (kh * rt + ro) * ht + j
         peers = [v for p in range(Q) for c in [noc(*cores[hd * Q + p])] for v in (c.x, c.y)]
-        wr[x][y] = [h.buffer_address(), int(s), mode, j, dst.buffer_address(), d0, *peers]
+        wr[x][y] = [h.buffer_address(), int(s), mode, j, dst.buffer_address(), d0, *peers] + (
+            [len(w_rects), *[v for r in w_rects for v in r]] if s else []
+        )
         cp[x][y] = [mode]
     cset = core_set(cores)
 
