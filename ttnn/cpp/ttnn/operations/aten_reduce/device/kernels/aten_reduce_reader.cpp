@@ -63,12 +63,13 @@
 #include "api/semaphore.h"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
-#include "ttnn/ttnn/operations/aten_reduce/kernels/aten_reduce_tile_mask.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_reduce/device/kernels/aten_reduce_args.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_reduce/device/kernels/aten_reduce_tile_mask.hpp"
 
 namespace {
 
-constexpr uint32_t MAX_AXES = 8;  // aten_reduce_program_descriptor.MAX_STREAM_AXES
-constexpr uint32_t GATHER_SIGNAL_FLAGS = 1;  // aten_reduce_program_descriptor.GATHER_SIGNAL_*
+constexpr uint32_t MAX_AXES = aten_reduce::MAX_STREAM_AXES;
+constexpr uint32_t GATHER_SIGNAL_FLAGS = aten_reduce::gather_signal::FLAGS;
 constexpr uint8_t MASK_COLS = 1;
 constexpr uint8_t MASK_ROWS = 2;
 
@@ -81,9 +82,9 @@ constexpr uint8_t MASK_ROWS = 2;
 // faces 2 / 3; selections and folds: compute's select mask), exactly as the NaN-poisoned DRAM padding is.
 // The read size is set where the H digit moves (once per OT when H is kept, in advance() when reduced), not compared
 // per tile: measured, a per-tile compare lengthened the issue loop enough to delay compute's first tile.
-constexpr uint32_t FACE_SPARSE_OFF = 0;
-constexpr uint32_t FACE_SPARSE_OT = 1;   // H kept: OT axis n_ot - fs_axis
-constexpr uint32_t FACE_SPARSE_RED = 2;  // H reduced: reduction axis fs_axis
+constexpr uint32_t FACE_SPARSE_OFF = aten_reduce::face_sparse::OFF;
+constexpr uint32_t FACE_SPARSE_OT = aten_reduce::face_sparse::OT;    // H kept: OT axis n_ot - fs_axis
+constexpr uint32_t FACE_SPARSE_RED = aten_reduce::face_sparse::RED;  // H reduced: reduction axis fs_axis
 
 // Mixed-radix cursor over a core's range of the stream (see the file head). Reads its geometry from RT args.
 template <uint32_t fs_kind, uint32_t fs_axis>
@@ -99,8 +100,8 @@ struct StreamCursor {
     uint32_t red_ext[MAX_AXES];
     uint32_t red_stride[MAX_AXES];
     uint32_t red_digit[MAX_AXES];
-    uint32_t red_off;  // x tile-id offset of the current stream tile from unit_base
-    uint32_t ot_base;  // x tile id of the current OT's origin
+    uint32_t red_off;                      // x tile-id offset of the current stream tile from unit_base
+    uint32_t ot_base;                      // x tile id of the current OT's origin
     [[maybe_unused]] uint32_t full_bytes;  // face_sparse_read: x's page size
     [[maybe_unused]] uint32_t read_size;   // face_sparse_read: the current tile's read size
 
@@ -129,19 +130,19 @@ struct StreamCursor {
         uint32_t /*rot*/,
         uint32_t page_bytes) {
         full_bytes = page_bytes;
-        n_ot = get_arg_val<uint32_t>(arg++);
+        n_ot = get_common_arg_val<uint32_t>(arg++);
         for (uint32_t i = 0; i < n_ot; ++i) {
-            ot_ext[i] = get_arg_val<uint32_t>(arg++);
-            ot_stride[i] = get_arg_val<uint32_t>(arg++);
+            ot_ext[i] = get_common_arg_val<uint32_t>(arg++);
+            ot_stride[i] = get_common_arg_val<uint32_t>(arg++);
         }
-        out_h = get_arg_val<uint32_t>(arg++);
-        out_w = get_arg_val<uint32_t>(arg++);
-        rs = get_arg_val<uint32_t>(arg++);
-        cs = get_arg_val<uint32_t>(arg++);
-        n_red = get_arg_val<uint32_t>(arg++);
+        out_h = get_common_arg_val<uint32_t>(arg++);
+        out_w = get_common_arg_val<uint32_t>(arg++);
+        rs = get_common_arg_val<uint32_t>(arg++);
+        cs = get_common_arg_val<uint32_t>(arg++);
+        n_red = get_common_arg_val<uint32_t>(arg++);
         for (uint32_t i = 0; i < n_red; ++i) {
-            red_ext[i] = get_arg_val<uint32_t>(arg++);
-            red_stride[i] = get_arg_val<uint32_t>(arg++);
+            red_ext[i] = get_common_arg_val<uint32_t>(arg++);
+            red_stride[i] = get_common_arg_val<uint32_t>(arg++);
         }
         for (uint32_t i = n_ot; i-- > 0;) {
             ot_digit[i] = ot_start % ot_ext[i];
@@ -252,15 +253,16 @@ struct RowCursor {
         uint32_t stream_tiles,
         uint32_t rot,
         uint32_t /*page_bytes*/) {
-        const uint32_t n_ot = get_arg_val<uint32_t>(arg);
-        w_tiles = get_arg_val<uint32_t>(arg + 1 + 2 * n_ot + 4 + 1);  // red axis 0's extent
+        const uint32_t n_ot = get_common_arg_val<uint32_t>(arg);
+        w_tiles = get_common_arg_val<uint32_t>(arg + 1 + 2 * n_ot + 4 + 1);  // red axis 0's extent
         core_w = stream_tiles < w_tiles - s0 ? stream_tiles : w_tiles - s0;
         row_page = ot_start * w_tiles + s0;
         w = rot;  // < core_w (host)
         walked = 0;
         w_last = w_tiles - 1 - s0 < core_w ? w_tiles - 1 - s0 : core_w;
         if constexpr (face_sparse) {
-            h_tiles = get_arg_val<uint32_t>(arg + 1 + 2 * (n_ot - 2));  // OT axis n_ot - 2: the output's (x's) Ht
+            h_tiles =
+                get_common_arg_val<uint32_t>(arg + 1 + 2 * (n_ot - 2));  // OT axis n_ot - 2: the output's (x's) Ht
             row_in_image = ot_start % h_tiles;
         }
     }
@@ -303,48 +305,48 @@ struct RowCursor {
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_gathered_partials = get_compile_time_arg_val(1);
-    constexpr uint32_t read_batch_tiles = get_compile_time_arg_val(2);    // pages per block / per push
-    constexpr uint32_t input_buffer_depth = get_compile_time_arg_val(3);  // blocks in flight (= transaction ids)
-    constexpr uint32_t cores_per_row = get_compile_time_arg_val(4);       // G (CT max group size)
-    constexpr uint32_t sem_gather_id = get_compile_time_arg_val(5);
-    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t mask_w_cols = get_compile_time_arg_val(7);     // W mod 32 if W is reduced, else 0 (no mask)
-    constexpr uint32_t mask_h_rows = get_compile_time_arg_val(8);     // H mod 32 if H is reduced, else 0 (no mask)
-    constexpr uint32_t h_axis = get_compile_time_arg_val(9);          // reduction-axis index of H (when reduced)
-    constexpr uint32_t identity_bits = get_compile_time_arg_val(10);  // the op's identity (0.0f for sum / mean)
-    constexpr uint32_t row_cursor = get_compile_time_arg_val(11);     // 1: the last-dim variant's RowCursor
-    constexpr uint32_t gather_signal = get_compile_time_arg_val(12);  // GATHER_SIGNAL_* (G >= 2)
-    constexpr uint32_t sem_flag_base = get_compile_time_arg_val(13);  // contributor k's flag semaphore - (k - 1)
-    constexpr uint32_t cb_gathered_indices = get_compile_time_arg_val(14);  // R4: members' index partials
-    constexpr uint32_t with_indices = get_compile_time_arg_val(15);         // R4: index-carrying ops (G >= 2)
-    constexpr bool face_sparse = get_compile_time_arg_val(16) != 0;         // R6: face_sparse_read (RowCursor)
-    constexpr bool row_packed = get_compile_time_arg_val(17) != 0;          // R8: row_packed_read
-    constexpr uint32_t cb_row_landing = get_compile_time_arg_val(18);       // R8: row_packed landing sub-blocks
-    constexpr uint32_t landing_slots = get_compile_time_arg_val(19);        // R8: 0 = two direct reads per tile
-    constexpr uint32_t landing_rows = get_compile_time_arg_val(20);         // R8: rows per landing sub-block
-    constexpr uint32_t fs_kind =
-        get_compile_time_arg_val(21);  // Perf 1: general-stream face_sparse_read (FACE_SPARSE_*)
-    constexpr uint32_t fs_axis = get_compile_time_arg_val(22);
-    constexpr uint32_t sum_per_page = get_compile_time_arg_val(23);  // Perf 1: compacted sum / mean gather pages (> 1)
-    constexpr auto x_args = TensorAccessorArgs<24>();
+    using namespace aten_reduce;
+    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(reader_ct::CB_INPUT_TILES);
+    constexpr uint32_t cb_gathered_partials = get_compile_time_arg_val(reader_ct::CB_GATHERED_PARTIALS);
+    constexpr uint32_t read_batch_tiles = get_compile_time_arg_val(reader_ct::READ_BATCH_TILES);
+    constexpr uint32_t input_buffer_depth = get_compile_time_arg_val(reader_ct::INPUT_BUFFER_DEPTH);
+    constexpr uint32_t cores_per_row = get_compile_time_arg_val(reader_ct::CORES_PER_ROW);  // G
+    constexpr uint32_t sem_gather_id = get_compile_time_arg_val(reader_ct::SEM_GATHER_ID);
+    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(reader_ct::X_PAGE_BYTES);
+    constexpr uint32_t mask_w_cols = get_compile_time_arg_val(reader_ct::MASK_W_COLS);  // W mod 32 if reduced, else 0
+    constexpr uint32_t mask_h_rows = get_compile_time_arg_val(reader_ct::MASK_H_ROWS);  // H mod 32 if reduced, else 0
+    constexpr uint32_t h_axis = get_compile_time_arg_val(reader_ct::H_AXIS);
+    constexpr uint32_t identity_bits = get_compile_time_arg_val(reader_ct::IDENTITY_BITS);
+    constexpr uint32_t row_cursor = get_compile_time_arg_val(reader_ct::ROW_CURSOR);  // 1: the RowCursor
+    constexpr uint32_t gather_signal = get_compile_time_arg_val(reader_ct::GATHER_SIGNAL);
+    constexpr uint32_t sem_flag_base = get_compile_time_arg_val(reader_ct::SEM_FLAG_BASE);
+    constexpr uint32_t cb_gathered_indices = get_compile_time_arg_val(reader_ct::CB_GATHERED_INDICES);
+    constexpr uint32_t with_indices = get_compile_time_arg_val(reader_ct::WITH_INDICES);
+    constexpr bool face_sparse = get_compile_time_arg_val(reader_ct::FACE_SPARSE) != 0;
+    constexpr bool row_packed = get_compile_time_arg_val(reader_ct::ROW_PACKED) != 0;
+    constexpr uint32_t cb_row_landing = get_compile_time_arg_val(reader_ct::CB_ROW_LANDING);
+    constexpr uint32_t landing_slots = get_compile_time_arg_val(reader_ct::LANDING_SLOTS);
+    constexpr uint32_t landing_rows = get_compile_time_arg_val(reader_ct::LANDING_ROWS);
+    constexpr uint32_t fs_kind = get_compile_time_arg_val(reader_ct::FS_KIND);
+    constexpr uint32_t fs_axis = get_compile_time_arg_val(reader_ct::FS_AXIS);
+    constexpr uint32_t sum_per_page = get_compile_time_arg_val(reader_ct::SUM_PER_PAGE);
+    constexpr auto x_args = TensorAccessorArgs<reader_ct::COUNT>();
     using Cursor = std::conditional_t<row_cursor != 0, RowCursor<face_sparse>, StreamCursor<fs_kind, fs_axis>>;
     static_assert(!face_sparse || row_cursor != 0, "CT face_sparse is the RowCursor's (StreamCursor: fs_kind)");
     static_assert(input_buffer_depth >= 1 && input_buffer_depth <= NOC_MAX_TRANSACTION_ID, "one trid per block");
     constexpr bool masking = mask_w_cols != 0 || mask_h_rows != 0;
     static_assert(!row_packed || (!masking && read_batch_tiles == 1), "row_packed_read: one packed page per block");
 
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t ot_start = get_arg_val<uint32_t>(1);
-    const uint32_t u0 = get_arg_val<uint32_t>(2);
-    const uint32_t s0 = get_arg_val<uint32_t>(3);
-    const uint32_t stream_tiles = get_arg_val<uint32_t>(4);  // L
-    const uint32_t is_root = get_arg_val<uint32_t>(5);
-    const uint32_t gather_pages = get_arg_val<uint32_t>(6);  // cb_gathered_partials pages the root publishes
-    const uint32_t gather_count = get_arg_val<uint32_t>(7);  // semaphore increments the root waits for
-    const uint32_t read_rotation = get_arg_val<uint32_t>(8);  // RowCursor bank_stagger start (0: plain walk)
-    constexpr uint32_t geometry_arg = 9;
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(reader_common::X_ADDR);
+    const uint32_t ot_start = get_arg_val<uint32_t>(reader_rt::OT_START);
+    const uint32_t u0 = get_arg_val<uint32_t>(reader_rt::U0);
+    const uint32_t s0 = get_arg_val<uint32_t>(reader_rt::S0);
+    const uint32_t stream_tiles = get_arg_val<uint32_t>(reader_rt::STREAM_TILES);  // L
+    const uint32_t is_root = get_arg_val<uint32_t>(reader_rt::IS_ROOT);
+    const uint32_t gather_pages = get_arg_val<uint32_t>(reader_rt::GATHER_PAGES);    // pages the root publishes
+    const uint32_t gather_count = get_arg_val<uint32_t>(reader_rt::GATHER_COUNT);    // increments the root waits for
+    const uint32_t read_rotation = get_arg_val<uint32_t>(reader_rt::READ_ROTATION);  // RowCursor bank_stagger start
+    constexpr uint32_t geometry_arg = reader_common::GEOMETRY;                       // common args
 
     // ---- stream_slice_block ----
     // Zones (perf_instrumentation.hpp, permanent): reader_stream = the whole x stream (issue, barriers, masking,

@@ -45,7 +45,8 @@
 #include "api/semaphore.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
-#include "ttnn/ttnn/operations/aten_reduce/kernels/aten_reduce_tile_mask.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_reduce/device/kernels/aten_reduce_args.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_reduce/device/kernels/aten_reduce_tile_mask.hpp"
 
 // =====================================================================================================================
 // GENERAL DIMS (R2): output-tile assembly.
@@ -77,12 +78,12 @@
 // compute walks the chunk heads in member order and zeroes the combined tile's padding.
 // =====================================================================================================================
 
-constexpr uint32_t GATHER_SIGNAL_FLAGS = 1;  // aten_reduce_program_descriptor.GATHER_SIGNAL_*
-constexpr uint32_t PLACE_DIRECT = 0;         // aten_reduce_program_descriptor.PLACE_*
-constexpr uint32_t PLACE_COL_TO_COL = 1;
-constexpr uint32_t PLACE_COL_TO_ROW = 2;
-constexpr uint32_t PLACE_ROW_TO_ROW = 3;
-constexpr uint32_t PLACE_POINT = 4;
+constexpr uint32_t GATHER_SIGNAL_FLAGS = aten_reduce::gather_signal::FLAGS;
+constexpr uint32_t PLACE_DIRECT = aten_reduce::place::DIRECT;
+constexpr uint32_t PLACE_COL_TO_COL = aten_reduce::place::COL_TO_COL;
+constexpr uint32_t PLACE_COL_TO_ROW = aten_reduce::place::COL_TO_ROW;
+constexpr uint32_t PLACE_ROW_TO_ROW = aten_reduce::place::ROW_TO_ROW;
+constexpr uint32_t PLACE_POINT = aten_reduce::place::POINT;
 
 // The output-tile cursor: page index and the digits that fix its valid region and unit grid.
 struct OutputTileCursor {
@@ -256,17 +257,18 @@ template <
     typename OutArgs,
     typename IdxArgs>
 FORCE_INLINE void general_dims_writer(const OutArgs& out_args, const IdxArgs& idx_args) {
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t ot_start = get_arg_val<uint32_t>(1);
-    const uint32_t u0 = get_arg_val<uint32_t>(2);       // first unit (row-major inside its OT)
-    const uint32_t n_units = get_arg_val<uint32_t>(3);  // unit results compute hands over
-    const uint32_t is_root = get_arg_val<uint32_t>(4);
-    const uint32_t member = get_arg_val<uint32_t>(5);
-    const uint32_t root_x = get_arg_val<uint32_t>(6);
-    const uint32_t root_y = get_arg_val<uint32_t>(7);
+    using namespace aten_reduce;
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(writer_common::OUT_ADDR);
+    const uint32_t ot_start = get_arg_val<uint32_t>(writer_general_rt::OT_START);
+    const uint32_t u0 = get_arg_val<uint32_t>(writer_general_rt::U0);            // first unit (row-major inside its OT)
+    const uint32_t n_units = get_arg_val<uint32_t>(writer_general_rt::N_UNITS);  // unit results compute hands over
+    const uint32_t is_root = get_arg_val<uint32_t>(writer_general_rt::IS_ROOT);
+    const uint32_t member = get_arg_val<uint32_t>(writer_general_rt::MEMBER);
+    const uint32_t root_x = get_arg_val<uint32_t>(writer_general_rt::ROOT_X);
+    const uint32_t root_y = get_arg_val<uint32_t>(writer_general_rt::ROOT_Y);
     OutputTileCursor o;
-    o.init(ot_start, 8);
-    const uint32_t idx_addr = get_arg_val<uint32_t>(14);  // the indices output (R4 index ops)
+    o.init(ot_start, writer_general_rt::OUT_TILE_ROWS);
+    const uint32_t idx_addr = get_arg_val<uint32_t>(writer_general_rt::IDX_ADDR);  // the indices output
     constexpr bool grouped = cores_per_row > 1;
     // Perf 1, the value-only selection's writer twin (value_direct, PLACE_COL_TO_COL only): compute zeroed every lane
     // of the unit tile but column 0, which already sits at its output place, so the page is stored / sent as it is (no
@@ -275,7 +277,7 @@ FORCE_INLINE void general_dims_writer(const OutArgs& out_args, const IdxArgs& id
     static_assert(!value_direct || placement == PLACE_COL_TO_COL, "the writer twin is COL_TO_COL only");
     constexpr bool assemble = placement != PLACE_DIRECT && !value_direct;
     constexpr uint32_t direct_w_valid = value_direct ? 0 : out_w_valid;  // columns 1..31: compute zeroed them
-    constexpr bool values_in = emit_values || grouped;  // compute hands over value / key tiles
+    constexpr bool values_in = emit_values || grouped;                   // compute hands over value / key tiles
     // R5: a row split's unit tiles are final values in the output's dtype (stored as they are); a group's are float32
     // sums / Int32 keys (unit_page_bytes), whatever the output's dtype (the root's combined tile is the output's).
     static_assert(grouped || !emit_values || unit_page_bytes == out_page_bytes, "row split: unit tile = output page");
@@ -519,37 +521,38 @@ FORCE_INLINE void general_dims_writer(const OutArgs& out_args, const IdxArgs& id
 }
 
 void kernel_main() {
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_collapsed_partial = get_compile_time_arg_val(1);  // Perf 2: a last-dim member's row sums
-    constexpr uint32_t cb_gathered_partials = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(3);
-    constexpr uint32_t cores_per_row = get_compile_time_arg_val(4);
-    constexpr uint32_t sem_gather_id = get_compile_time_arg_val(5);
-    constexpr uint32_t out_page_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t partial_page_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t h_valid_rows = get_compile_time_arg_val(8);  // H mod 32; 0: tile-aligned H, nothing to zero
-    constexpr uint32_t general_dims = get_compile_time_arg_val(9);  // 1: the GENERAL DIMS variant
-    constexpr uint32_t cb_unit_results = get_compile_time_arg_val(10);
-    constexpr uint32_t cb_assembly_scratch = get_compile_time_arg_val(11);
-    constexpr uint32_t placement = get_compile_time_arg_val(12);        // PLACE_* (general dims)
-    constexpr uint32_t out_h_valid = get_compile_time_arg_val(13);      // OH mod 32 (general dims, PLACE_DIRECT)
-    constexpr uint32_t out_w_valid = get_compile_time_arg_val(14);      // OW mod 32 (general dims, PLACE_DIRECT)
-    constexpr uint32_t gather_signal = get_compile_time_arg_val(15);    // GATHER_SIGNAL_* (last dim, G >= 2)
-    constexpr uint32_t sem_flag_source = get_compile_time_arg_val(16);  // the flag value's local source word
-    constexpr uint32_t sem_flag_base = get_compile_time_arg_val(17);    // contributor k's flag: base + k - 1
-    constexpr bool emit_values = get_compile_time_arg_val(18) != 0;     // R4: values are an output (not argmax)
-    constexpr bool with_indices = get_compile_time_arg_val(19) != 0;    // R4: indices are an output
-    constexpr uint32_t cb_unit_indices = get_compile_time_arg_val(20);
-    constexpr uint32_t cb_index_scratch = get_compile_time_arg_val(21);
-    constexpr uint32_t cb_gathered_indices = get_compile_time_arg_val(22);
-    constexpr uint32_t cb_output_indices = get_compile_time_arg_val(23);
-    constexpr uint32_t unit_page_bytes = get_compile_time_arg_val(24);  // general: cb_unit_results' page (R5)
-    constexpr uint32_t idx_page_bytes = get_compile_time_arg_val(25);   // every index tile (Int32)
+    using namespace aten_reduce;
+    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(writer_ct::CB_OUTPUT_TILES);
+    constexpr uint32_t cb_collapsed_partial = get_compile_time_arg_val(writer_ct::CB_COLLAPSED_PARTIAL);
+    constexpr uint32_t cb_gathered_partials = get_compile_time_arg_val(writer_ct::CB_GATHERED_PARTIALS);
+    constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(writer_ct::CB_REDUCE_SCALER);
+    constexpr uint32_t cores_per_row = get_compile_time_arg_val(writer_ct::CORES_PER_ROW);
+    constexpr uint32_t sem_gather_id = get_compile_time_arg_val(writer_ct::SEM_GATHER_ID);
+    constexpr uint32_t out_page_bytes = get_compile_time_arg_val(writer_ct::OUT_PAGE_BYTES);
+    constexpr uint32_t partial_page_bytes = get_compile_time_arg_val(writer_ct::PARTIAL_PAGE_BYTES);
+    constexpr uint32_t h_valid_rows = get_compile_time_arg_val(writer_ct::H_VALID_ROWS);  // H mod 32; 0: aligned
+    constexpr uint32_t general_dims = get_compile_time_arg_val(writer_ct::GENERAL_DIMS);
+    constexpr uint32_t cb_unit_results = get_compile_time_arg_val(writer_ct::CB_UNIT_RESULTS);
+    constexpr uint32_t cb_assembly_scratch = get_compile_time_arg_val(writer_ct::CB_ASSEMBLY_SCRATCH);
+    constexpr uint32_t placement = get_compile_time_arg_val(writer_ct::PLACEMENT);
+    constexpr uint32_t out_h_valid = get_compile_time_arg_val(writer_ct::OUT_H_VALID);
+    constexpr uint32_t out_w_valid = get_compile_time_arg_val(writer_ct::OUT_W_VALID);
+    constexpr uint32_t gather_signal = get_compile_time_arg_val(writer_ct::GATHER_SIGNAL);
+    constexpr uint32_t sem_flag_source = get_compile_time_arg_val(writer_ct::SEM_FLAG_SOURCE);
+    constexpr uint32_t sem_flag_base = get_compile_time_arg_val(writer_ct::SEM_FLAG_BASE);
+    constexpr bool emit_values = get_compile_time_arg_val(writer_ct::EMIT_VALUES) != 0;
+    constexpr bool with_indices = get_compile_time_arg_val(writer_ct::WITH_INDICES) != 0;
+    constexpr uint32_t cb_unit_indices = get_compile_time_arg_val(writer_ct::CB_UNIT_INDICES);
+    constexpr uint32_t cb_index_scratch = get_compile_time_arg_val(writer_ct::CB_INDEX_SCRATCH);
+    constexpr uint32_t cb_gathered_indices = get_compile_time_arg_val(writer_ct::CB_GATHERED_INDICES);
+    constexpr uint32_t cb_output_indices = get_compile_time_arg_val(writer_ct::CB_OUTPUT_INDICES);
+    constexpr uint32_t unit_page_bytes = get_compile_time_arg_val(writer_ct::UNIT_PAGE_BYTES);
+    constexpr uint32_t idx_page_bytes = get_compile_time_arg_val(writer_ct::IDX_PAGE_BYTES);
     // R7: a group root zeroes its combined OT's padding even when assembled (all's post turns uncovered lanes into
     // true; an int32 selection's identity is a real key, and its uncovered indices carry the marker -1)
-    constexpr bool zero_root_padding = get_compile_time_arg_val(26) != 0;
-    constexpr bool point_gather = get_compile_time_arg_val(27) != 0;  // R8: one 16-B chunk per member
-    constexpr auto out_args = TensorAccessorArgs<31>();
+    constexpr bool zero_root_padding = get_compile_time_arg_val(writer_ct::ZERO_ROOT_PADDING) != 0;
+    constexpr bool point_gather = get_compile_time_arg_val(writer_ct::POINT_GATHER) != 0;
+    constexpr auto out_args = TensorAccessorArgs<writer_ct::COUNT>();
     // the indices output's accessor (sum / mean: the output's, unused)
     constexpr auto idx_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 
@@ -585,20 +588,20 @@ void kernel_main() {
             gather_signal,
             sem_flag_source,
             sem_flag_base,
-            get_compile_time_arg_val(28),  // Perf 1: rows [0, R) a sum / mean member ships (0: whole tiles)
-            get_compile_time_arg_val(29),  // Perf 1: members per gather page (compacted if > 1)
-            get_compile_time_arg_val(30) != 0>(out_args, idx_args);  // Perf 1: value-only COL_TO_COL direct store
+            get_compile_time_arg_val(writer_ct::SUM_ROWS),      // rows [0, R) a sum / mean member ships
+            get_compile_time_arg_val(writer_ct::SUM_PER_PAGE),  // members per gather page (compacted if > 1)
+            get_compile_time_arg_val(writer_ct::VALUE_DIRECT) != 0>(out_args, idx_args);  // COL_TO_COL direct store
         return;
     }
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t out_tile_start = get_arg_val<uint32_t>(1);
-    const uint32_t num_out_tiles = get_arg_val<uint32_t>(2);
-    const uint32_t is_root = get_arg_val<uint32_t>(3);
-    const uint32_t member = get_arg_val<uint32_t>(4);
-    const uint32_t root_x = get_arg_val<uint32_t>(5);
-    const uint32_t root_y = get_arg_val<uint32_t>(6);
-    const uint32_t h_tiles = get_arg_val<uint32_t>(7);  // Ht: tile rows per image
-    uint32_t row_in_image = get_arg_val<uint32_t>(8);   // out_tile_start mod Ht
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(writer_common::OUT_ADDR);
+    const uint32_t out_tile_start = get_arg_val<uint32_t>(writer_last_dim_rt::OT_START);
+    const uint32_t num_out_tiles = get_arg_val<uint32_t>(writer_last_dim_rt::NUM_OUT_TILES);
+    const uint32_t is_root = get_arg_val<uint32_t>(writer_last_dim_rt::IS_ROOT);
+    const uint32_t member = get_arg_val<uint32_t>(writer_last_dim_rt::MEMBER);
+    const uint32_t root_x = get_arg_val<uint32_t>(writer_last_dim_rt::ROOT_X);
+    const uint32_t root_y = get_arg_val<uint32_t>(writer_last_dim_rt::ROOT_Y);
+    const uint32_t h_tiles = get_arg_val<uint32_t>(writer_last_dim_rt::H_TILES);      // Ht: tile rows per image
+    uint32_t row_in_image = get_arg_val<uint32_t>(writer_last_dim_rt::ROW_IN_IMAGE);  // out_tile_start mod Ht
 
     // ---- send_partial_block (contributor of a W-split group) ----
     if constexpr (cores_per_row > 1) {
