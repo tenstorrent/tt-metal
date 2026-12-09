@@ -15,6 +15,7 @@ One trace on the prefix mesh (vision + prefix + K/V send) and one trace per deno
 Sockets need one eager round before they can be captured, so build() runs everything eagerly once first.
 """
 
+import os
 import time
 
 import ttnn
@@ -22,6 +23,7 @@ import ttnn
 from models.experimental.pi0_7.tt.ttnn_pi07 import TtPi07
 
 SPLITS = (4, 4, 5, 5, 4, 4, 4, 4)  # expert layers per denoise chip (34); the end stages also run the action heads
+KV_CONNS = int(os.environ.get("PI07_KV_CONNS", "2"))
 _FIFO = 4096 * 4  # socket FIFO: direct-write sockets use it only for the handshake
 
 
@@ -116,7 +118,15 @@ class Pi07Pipeline16:
         for c, (m, st) in enumerate(zip(self.dmeshes, self.stages)):
             n = len(st.ex)
             # sender/receiver cores on row 9, away from the compute grid's busy corner (pi0.5 does the same)
-            self.kv_socks.append([_pair(self.pmesh, ttnn.MeshCoordinate(0, c), m, [((w, 9), (w, 9))]) for w in (0, 1)])
+            # PI07_KV_CONNS sender/receiver core pairs per K/V socket: the send splits its pages over them, one
+            # fabric link each (1 connection: ~7 GB/s per socket, the K/V sends cost 2.5 ms at the end of row 0)
+            nc = KV_CONNS
+            self.kv_socks.append(
+                [
+                    _pair(self.pmesh, ttnn.MeshCoordinate(0, c), m, [((w * nc + k, 9), (w * nc + k, 9)) for k in range(nc)])
+                    for w in (0, 1)
+                ]
+            )
             spec = lambda shape, bt=ttnn.BufferType.DRAM: ttnn.TensorSpec(  # noqa: E731
                 shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, ttnn.TensorMemoryLayout.INTERLEAVED, None, bt
             )
