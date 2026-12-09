@@ -173,9 +173,8 @@ class AdmissionGate:
             x = self.holds.pop(rid, None)
             if x is not None:
                 if x.pin is not None:
-                    self.cache.unpin(
-                        x.pin
-                    )  # idempotent: ``begin(pin=)`` gave it back already when the bind got that far
+                    # idempotent: ``begin(pin=)`` gave it back already when the bind got that far
+                    self.cache.unpin(x.pin)
                 self.S["released"] += 1
 
     def take(self, rid: str) -> Hold | None:

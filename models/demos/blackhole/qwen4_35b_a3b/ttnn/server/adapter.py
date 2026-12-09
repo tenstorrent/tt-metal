@@ -769,9 +769,8 @@ class Qwen4MTPForCausalLM:
             p = pick_pair([r for r, _ in info], usable, lane // h)
             if p is None or p == lane // h:
                 continue
-            self._release_lane(
-                lane
-            )  # a re-prefill of this slot's previous request: its lane goes to the slot that takes the label
+            # a re-prefill of this slot's previous request: its lane goes to the slot that takes the label
+            self._release_lane(lane)
             self.lanes.to_lane(slots[i], free[p][0])
             claimed.discard(lane)
             claimed.add(free[p][0])

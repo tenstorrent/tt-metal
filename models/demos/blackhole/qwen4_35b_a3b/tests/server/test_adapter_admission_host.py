@@ -88,7 +88,9 @@ def test_a_held_request_reserves_its_hold_not_the_whole_context_and_the_hold_is_
     adm = a.admit_request("r1", p, 64, ())
     assert (adm.verdict, adm.pair, adm.hit_tokens) == (ADMIT, 0, 0) and a.gate.holds["r1"].tokens == 1064
     call(a, [p], slots=[3], request_ids=["r1"])
-    assert pair_of(a, 3) == 0 and a.lanes.lane[3] // H == adm.pair  # the slot's own lane was on pair 0 too
+    assert (
+        pair_of(a, 3) == 0 and a.lanes.lane[3] == 3
+    )  # the slot's own lane was on pair 0 too: no relabel without a reason
     assert mapped(a, 3) == pages_needed(1064 + 2) == 9 and not a.gate.holds  # 9 pages, not 33
     assert a.gate.S["bound"] == 1 and a.gate.S["released"] == 1 and not a.gate.blocked
     assert a._occupied_lanes() == [a.lanes.lane[3]]
@@ -144,14 +146,84 @@ def test_rows_swap_lanes_with_each_other_and_four_rows_move_to_one_pair(monkeypa
     idle(a, pg)
 
 
-def test_a_row_without_a_hold_takes_the_inline_path_next_to_rows_with_one(monkeypatch):
+def test_a_row_without_a_hold_takes_the_inline_path_and_its_lane_is_not_taken_by_a_mover(monkeypatch):
     a, model, drv, pg = gated(monkeypatch)
     A, B = prompt(1, 700), prompt(2, 800)
-    a.admit_request("a", A, 64, ())
-    res = call(a, [A, B], slots=[0, 1], request_ids=["a", "never-asked"])
+    assert a.admit_request("a", A, 64, ()).pair == 0
+    res = call(
+        a, [A, B], slots=[4, 0], request_ids=["a", "never-asked"]
+    )  # slot 4 must move to pair 0; slot 0 (no hold) sits on lane 0 there
     assert first(res) == [cold_first(A), cold_first(B)]
-    assert mapped(a, 0) == pages_needed(700 + 64 + 2) and mapped(a, 1) == pages_needed(CONTEXT + 2)
-    for s in (0, 1):
+    assert (a.lanes.lane[4], a.lanes.lane[0]) == (1, 0)
+    assert mapped(a, 4) == pages_needed(700 + 64 + 2) and mapped(a, 0) == pages_needed(CONTEXT + 2)
+    for s in (0, 4):
+        a.release_request(s)
+    idle(a, pg)
+
+
+def test_a_row_on_its_pair_keeps_its_lane_and_the_mover_takes_another_one(monkeypatch):
+    a, model, drv, pg = gated(monkeypatch)
+    P = prompt(3, 1000)
+    go(a, "c", P, slot=0)
+    a.release_request(0)
+    rows = [P[:900] + prompt(40, 100), P[:900] + prompt(41, 100)]
+    ads = [a.admit_request(f"h{k}", rows[k], 64, ()) for k in range(2)]
+    assert [(x.pair, x.hit_tokens) for x in ads] == [(0, 768)] * 2
+    res = call(a, rows, starts=[768, 768], slots=[0, 4], request_ids=["h0", "h1"])
+    assert first(res) == [cold_first(r) for r in rows]
+    assert (a.lanes.lane[0], a.lanes.lane[4]) == (
+        0,
+        1,
+    )  # the stayer kept lane 0, the mover got the lowest other lane of the pair
+    for s in (0, 4):
+        a.release_request(s)
+    idle(a, pg)
+
+
+def test_a_moved_row_never_takes_a_live_lane(monkeypatch):
+    a, model, drv, pg = gated(monkeypatch)
+    go(a, "live0", prompt(1, 700), slot=0)  # lane 0 of pair 0 is live
+    go(a, "live1", prompt(3, 700), slot=4)  # and lane 4 of pair 1: three free lanes on each pair
+    N = prompt(2, 800)
+    adm = a.admit_request("n", N, 64, ())
+    assert adm.pair == 0
+    res = call(
+        a, [N], slots=[5], request_ids=["n"]
+    )  # slot 5 sits on pair 1 and moves to pair 0: lane 1, not the live lane 0
+    assert first(res) == [cold_first(N)] and a.lanes.lane[5] == 1 and a.lanes.lane[0] == 0
+    assert sorted(a._tags) == [0, 1, 4]
+    for s in (0, 4, 5):
+        a.release_request(s)
+    idle(a, pg)
+
+
+def test_a_reprefill_of_a_live_slot_into_another_pair_releases_its_old_lane(monkeypatch):
+    a, model, drv, pg = gated(monkeypatch)
+    go(a, "old", prompt(1, 700), slot=0)  # pair 0, lane 0 live
+    N = prompt(2, 800)
+    adm = a.admit_request("new", N, 64, ())
+    assert adm.pair == 1  # three free lanes on pair 0, four on pair 1
+    res = call(
+        a, [N], slots=[0], request_ids=["new"]
+    )  # the plugin re-prefills slot 0 without a release_request: its old request is gone
+    assert first(res) == [cold_first(N)] and pair_of(a, 0) == 1
+    assert a._occupied_lanes() == [a.lanes.lane[0]] and list(a._tags) == [a.lanes.lane[0]]
+    a.release_request(0)
+    idle(a, pg)
+
+
+def test_a_hold_whose_pair_has_no_idle_lane_is_a_request_error_and_nothing_leaks(monkeypatch, expect_error):
+    a, model, drv, pg = gated(monkeypatch)
+    P = prompt(1, 700)
+    assert a.admit_request("r", P, 64, ()).pair == 0
+    for s in range(
+        4
+    ):  # a gate bug in miniature: the four lanes of pair 0 fill up behind the hold's back (rows without ids)
+        call(a, [prompt(10 + s, 300)], slots=[s])
+    with expect_error(ad.Qwen4RequestError, "no idle lane on pair 0"):
+        call(a, [P], slots=[4], request_ids=["r"])
+    assert not a.gate.holds and sorted(a._tags) == [0, 1, 2, 3] and mapped(a, 4) == 0
+    for s in range(4):
         a.release_request(s)
     idle(a, pg)
 

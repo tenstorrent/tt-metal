@@ -254,6 +254,42 @@ def test_wait_for_pages_changes_no_book_and_blocks_the_pairs_for_the_rest_of_the
     r.gate.check()
 
 
+def test_a_request_passes_a_waiting_one_on_the_other_pair_but_never_on_its_pair():
+    r = Rig()
+    r.cached(P(1))  # pair 0 holds the chain
+    r.bound = {2: "x"}  # one live lane on pair 1: both pairs have the same free lanes after the next hold
+    r.gate.begin_pass()
+    assert r.ask("h0", P(5)).pair == 0 and r.gate._lanes_free() == [1, 1]  # 33 of pair 0's 80 pages promised
+    r.gate.begin_pass()
+    w = r.ask("w", P(1), max_tokens=6092)  # a hit on pair 0 that needs 48 fresh pages there: 15 are left
+    assert (w.verdict, w.reason) == (WAIT, "pages")
+    c = r.ask("c", toks((4, 4), tail=88), max_tokens=10)  # 5 pages: fits pair 0 too, but w is ahead of it there
+    assert (c.verdict, c.pair) == (ADMIT, 1)
+    r.gate.check()
+
+
+def test_a_taken_hold_stays_counted_and_is_never_expired_until_it_is_released():
+    r = Rig(ttl=100.0)
+    r.ask("r1", P(1))
+    x = r.gate.take("r1")
+    assert x is r.gate.holds["r1"] and x.taken and r.gate.S["bound"] == 1
+    assert r.gate.take("r1") is x and r.gate.S["bound"] == 1 and r.gate.take("nobody") is None
+    assert r.gate._lanes_free() == [1, 2] and r.gate._promised() == [33, 0]  # still counted: the bind is under way
+    r.now = 1000.0
+    r.gate.begin_pass()
+    assert "r1" in r.gate.holds and r.gate.S["expired"] == 0
+    r.gate.check()
+    r.gate.release("r1")
+    assert not r.gate.holds and r.gate._lanes_free() == [2, 2]
+
+
+def test_the_mtp_rows_are_part_of_the_pages_a_hold_promises():
+    r = Rig()
+    t = P(1)  # 4146 tokens
+    r.ask("a", t, max_tokens=128 * 33 - 1 - len(t))  # 4223 rows + the 2 MTP rows = 4225: 34 pages (33 without them)
+    assert r.gate.holds["a"].tokens == 4223 and r.gate.holds["a"].pages == 34
+
+
 def test_admit_promises_but_evicts_nothing_and_the_bind_evicts_what_it_needs():
     r = Rig()
     r.cached(P(9))

@@ -179,9 +179,8 @@ class PrefixCache:
             hit = self._lookup(pair, keys, n, start_pos)
             led = self._ledger(pair, keys, n, hit)
             self.kv.reserve_shared(lane, [nd.page for nd in hit.nodes], reserve_tokens)
-            if (
-                pin is not None
-            ):  # the lane owns its references now: the admission hold's are given back (a refused reservation keeps the pin: the caller releases the hold)
+            # the lane owns its references now: the hold's pin is given back (a refused reservation keeps it: the caller releases the hold)
+            if pin is not None:
                 self.unpin(pin)
             if hit.rkey is not None:
                 self.arena.pin(hit.rkey)
