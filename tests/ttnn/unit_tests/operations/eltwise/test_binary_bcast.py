@@ -5263,6 +5263,7 @@ def test_binary_ng_no_bcast_interleaved_rotated_start_outer_dims(device, a_shape
     assert torch.equal(ttnn.to_torch(ttnn.add(a, b)), torch_a + torch_b)
 
 
+@pytest.mark.requires_grid_size((5, 5))
 def test_binary_ng_no_bcast_interleaved_rotated_start_sub_core_grids(device):
     torch.manual_seed(0)
     grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(1, 1), ttnn.CoreCoord(4, 4))])
