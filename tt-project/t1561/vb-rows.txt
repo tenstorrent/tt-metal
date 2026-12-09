@@ -1,0 +1,12 @@
+VBench, Flash 15 s first + last, 1344x768, 362 frames, seeds 44 / 42 / 43 (task 1561)
+ON  = extra cores on (112 cores, Q 256 / K 512): job 283's clips, byte-equal (cmp) to task 1510's flashq256_15, rows reused from /home/smarton/fasth3/data/t1510/vb/
+OFF = extra cores off (110 cores, Q 192 / K 512): job 277's clips, byte-equal (cmp) to task 1510's flashq192_15, rows reused
+spread = |LD15 - OFF15| 3-seed means of task 1488 (its NOTES.md, run 5616; its clips and logs are gone from blx04); it scored three dimensions
+a second run of the ON setting (task 1510's flashq256b_15) gave the same bytes on all 3 seeds: the spread is between two dense settings, not run to run
+
+dimension                ON s44/s42/s43             OFF s44/s42/s43             ON mean OFF mean      diff   spread  verdict
+subject_consistency      0.9694 / 0.9749 / 0.9760   0.9697 / 0.9758 / 0.9751    0.97345  0.97353  -0.00009  0.00056  tolerated miss (inside the spread)
+background_consistency   0.9779 / 0.9863 / 0.9820   0.9818 / 0.9829 / 0.9826    0.98206  0.98243  -0.00037  0.00057  tolerated miss (inside the spread)
+motion_smoothness        0.9950 / 0.9955 / 0.9954   0.9948 / 0.9955 / 0.9953    0.99529  0.99519  +0.00011        -  holds
+dynamic_degree           0.0000 / 1.0000 / 0.0000   0.0000 / 1.0000 / 0.0000    0.33333  0.33333  +0.00000        -  holds
+imaging_quality          0.7905 / 0.7842 / 0.7865   0.7916 / 0.7836 / 0.7862    0.78708  0.78712  -0.00004  0.00077  tolerated miss (inside the spread)
