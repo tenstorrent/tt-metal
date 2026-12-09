@@ -99,7 +99,8 @@ def test_block_agmm_mode_on_blackhole(monkeypatch, adaln_curve, flag, expected):
     balanced = expected == AgmmMode.BALANCED
     assert attn["agmm_mode"] == expected
     assert (block._ff1_pins is not None) == balanced
-    assert ff["ff1_compute_kernel_config"].fp32_dest_acc_en != balanced
+    ff1 = block._ff1_kwargs(SimpleNamespace(padded_shape=(1, 1, 9728, 1)))
+    assert ff1["ff1_compute_kernel_config"].fp32_dest_acc_en != balanced
     assert ff["ff2_compute_kernel_config"].fp32_dest_acc_en
 
 

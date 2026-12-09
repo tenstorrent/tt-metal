@@ -155,6 +155,7 @@ class MiniMaxH3Attention(Module):
         norm_row_capacity: int | None = None,
         agmm_mode: AgmmMode | str | None = None,
         agmm_table_floor_rows: Collection[int] = (),
+        agmm_balanced_rows: Collection[int] = (),
         sdpa_matmul_fidelity: ttnn.MathFidelity | None = None,
         qkv_matmul_fidelity: ttnn.MathFidelity | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
@@ -162,9 +163,11 @@ class MiniMaxH3Attention(Module):
         """`dynamic_length` freezes every length-keyed choice at construction (one program per op for every
         length); `norm_row_capacity` (per-device rows) sizes the fused QK norms' program on that path, and
         `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`), read with the block table's floor at the
-        per-device `agmm_table_floor_rows`. `qkv_matmul_fidelity` is the to_qkv matmul's (None: HiFi2)."""
+        per-device `agmm_table_floor_rows` and BALANCED's at the `agmm_balanced_rows` (`agmm_pins`).
+        `qkv_matmul_fidelity` is the to_qkv matmul's (None: HiFi2)."""
         super().__init__()
         self.agmm_table_floor_rows = agmm_table_floor_rows
+        self.balanced_rows_pins = True  # the transformer's `set_balanced_rows_pins`
 
         self.kv_gather_capacity = kv_gather_capacity
         self.use_persistent_ccl_buffers = use_persistent_ccl_buffers
@@ -297,6 +300,7 @@ class MiniMaxH3Attention(Module):
                 compute_kernel_config=self.mm_compute_kernel_config,
                 mode=agmm_mode,
                 dynamic_length=dynamic_length,
+                balanced_rows=agmm_balanced_rows,
             )
             self._qkv_pins = agmm_pins(
                 hidden_size,
@@ -979,7 +983,9 @@ class MiniMaxH3Attention(Module):
         compute_kernel_config = compute_kernel_config or self.mm_compute_kernel_config
         if not self.use_fused_agmm:
             return {"compute_kernel_config": compute_kernel_config}
-        return agmm_kwargs(pins, k, n, x.padded_shape[-2], compute_kernel_config, self.agmm_table_floor_rows)
+        return agmm_kwargs(
+            pins, k, n, x.padded_shape[-2], compute_kernel_config, self.agmm_table_floor_rows, self.balanced_rows_pins
+        )
 
     def _ring_sdpa_program_config(self, seq_local: int) -> ttnn.SDPAProgramConfig:
         """The per-device length's class pin on the dynamic-length path, else the length-keyed table."""

@@ -513,6 +513,8 @@ class _BucketState:
     adaln_tile_map: StateTensor = field(default_factory=StateTensor)
     adaln_expanded: StateTensor = field(default_factory=StateTensor)
     warm: bool = False
+    # Warm with the swept table at the rows `agmm_balanced_rows` pins too (a request `_balanced_pins_at` turns down).
+    warm_table: bool = False
     shape_key: tuple | None = None
     tile_rows: bool = False
     # The rung's VSA pre-pass; each request writes its geometry into it in place, so the rung's trace replays.
@@ -2078,6 +2080,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """`_table_floor_rungs` as the transformer reads them: token rows per device."""
         return frozenset(rung // self.sp_factor for rung in self._table_floor_rungs())
 
+    def _balanced_pin_rows(self) -> frozenset[int]:
+        """The token rows per device whose fused matmuls run the BALANCED pins in another mode (`agmm_pins`): none."""
+        return frozenset()
+
+    def _balanced_pins_at(self, rung: int, canvas: tuple[int, int]) -> bool:
+        """Whether a request at `rung` on the latent `canvas` (height, width) runs `_balanced_pin_rows`' pins."""
+        return True
+
     def _own_ladder_rungs(self) -> tuple[int, ...]:
         """The rungs this model adds to the ladder it is given: its table-floor rungs."""
         return self._table_floor_rungs()
@@ -2114,6 +2124,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             dynamic_length=self.dynamic_length,
             agmm_mode=self.agmm_mode,
             agmm_table_floor_rows=self._table_floor_rows(),
+            agmm_balanced_rows=self._balanced_pin_rows(),
             pruned_speed_defaults=self.transformer_file is None
             or self.transformer_file.stem not in PRUNED_SPEED_DEFAULTS_OFF,
             ff1_output_dtype=self.ff1_output_dtype,
@@ -3295,6 +3306,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 sampler_noise=sampler_noise,
                 vsa_grid=vsa_grid,
                 keep_prompt=refine is not None,
+                canvas=(latent_height, latent_width),
             )
             if refine is not None:
                 video_rows = self._denoise_refine(
@@ -3313,6 +3325,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     on_event=on_event,
                     vsa_grid=vsa_grid,
                     keep_color=keep_color,
+                    canvas=(latent_height, latent_width),
                 )
                 ttnn.deallocate(prompt_embeds)
 
@@ -4216,7 +4229,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if schedule != self._sol_schedule:
             self._release_denoise_traces()
             for state in (*self._buckets.values(), self._request_state):
-                state.warm = False
+                state.warm = state.warm_table = False
         if sol is None:
             transformer.set_sol_request(None)
         else:
@@ -4686,6 +4699,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         sampler_noise: torch.Generator | None = None,
         vsa_grid: tuple[int, int, int] | None = None,
         keep_prompt: bool = False,
+        canvas: tuple[int, int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Denoise in place. `video_rows` is `[condition rows | target rows]`, cond first, as the
         reference's `latents` is; `num_condition_video_rows` is 0 for `t2va`. `audio_rows` is the same
@@ -4758,6 +4772,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         else:
             rung = self._padded_length(layout.sequence_length)
         self.last_seq_len = SeqLen(padded=rung, logical=layout.sequence_length)
+        # The full-size passes say their canvas; a low-res stage's rung has no pins by rows.
+        rows_pins = canvas is None or self._balanced_pins_at(rung, canvas)
+        transformer.set_balanced_rows_pins(rows_pins)
         self._log(
             f"packed sequence {layout.sequence_length} -> bucket {rung}, "
             f"{rung // self.sp_factor} rows/device, {num_cond} condition rows"
@@ -4807,8 +4824,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
         if lcm and sampler_noise is None:
             raise ValueError("the LCM step needs `sampler_noise`: torch's global generator is not the request's")
-        traced = self.trace_denoise and state.warm
-        if self.trace_denoise and not state.warm:
+        # The table's programs at the pinned rows are not the pins': the first request `_balanced_pins_at` turns down
+        # at a warm rung compiles them untraced, as a cold rung does, before `block_stack` captures its trace key.
+        warm = state.warm if rows_pins else state.warm_table
+        traced = self.trace_denoise and warm
+        if self.trace_denoise and not warm:
             if os.environ.get(_RECAPTURE_KEEPS_AUDIO_ENV, "1") == "0":
                 self.release_traces()
             else:
@@ -5155,7 +5175,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 if step_cache is not None:
                     step_cache.release()
                     ttnn.deallocate(valid_rows)
-            state.warm = True
+            if rows_pins:
+                state.warm = True
+            else:
+                state.warm_table = True
             if step_cache is not None:
                 self._log(f"step cache: reused {len(step_cache.cached_steps)} of {len(timesteps)} steps")
             steady_steps = max(len(timesteps) - 1, 1)

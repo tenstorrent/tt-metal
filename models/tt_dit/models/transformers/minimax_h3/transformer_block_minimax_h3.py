@@ -90,6 +90,7 @@ class MiniMaxH3TransformerBlock(Module):
         norm_row_capacity: int | None = None,
         agmm_mode: AgmmMode | str | None = None,
         agmm_table_floor_rows: Collection[int] = (),
+        agmm_balanced_rows: Collection[int] = (),
         pruned_speed_defaults: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
@@ -106,6 +107,7 @@ class MiniMaxH3TransformerBlock(Module):
         pruned = adaln_curve and pruned_speed_defaults
         agmm_mode = resolve_agmm_mode(agmm_mode, full_grid=grid, pruned=pruned)
         self.agmm_table_floor_rows = agmm_table_floor_rows
+        self.balanced_rows_pins = True  # the transformer's `set_balanced_rows_pins`
         # A pruned (10Eros) checkpoint with its speed defaults runs the FF up and to_qkv matmuls at LoFi on Blackhole
         # unless their flags say otherwise: theirs is the only output checked at LoFi on these two. Every other
         # checkpoint keeps HiFi2.
@@ -165,6 +167,7 @@ class MiniMaxH3TransformerBlock(Module):
             norm_row_capacity=norm_row_capacity,
             agmm_mode=agmm_mode,
             agmm_table_floor_rows=agmm_table_floor_rows,
+            agmm_balanced_rows=agmm_balanced_rows,
             # MINIMAX_H3_QKV_MM_FIDELITY sets the to_qkv matmul's fidelity alone, in the DiT blocks only.
             qkv_matmul_fidelity=math_fidelity_from_env("MINIMAX_H3_QKV_MM_FIDELITY", ff_up_qkv_fidelity),
             # Pruned (10Eros) checkpoints with their speed defaults run the ring QK^T / softmax @ V matmuls at LoFi
@@ -211,14 +214,10 @@ class MiniMaxH3TransformerBlock(Module):
                 compute_kernel_config=self.ff1_compute_kernel_config,
                 mode=agmm_mode,
                 dynamic_length=dynamic_length,
+                balanced_rows=agmm_balanced_rows,
             )
         if dynamic_length and self.tp_factor > 1 and ccl_manager.topology == ttnn.Topology.Ring:
             self._mmrs_pin = pinned_mmrs_config(ffn_dim // self.tp_factor, hidden_size, grid)
-        # ff1 runs its pins' compute config (its own, with their Dst accumulation; the same in every length class),
-        # ff2 the block's.
-        ff1_compute_kernel_config = self.ff1_compute_kernel_config
-        if self._ff1_pins is not None:
-            ff1_compute_kernel_config = next(iter(self._ff1_pins.values())).compute_kernel_config
         # The reference's SwiGLU is `up, gate = proj(x).chunk(2); up * silu(gate)`, which is the
         # `gate_is_first=False` layout `ColParallelLinear` already assumes for activation_fn="swiglu".
         self.ff = ParallelFeedForward(
@@ -230,7 +229,7 @@ class MiniMaxH3TransformerBlock(Module):
             mesh_axis=self.tp_mesh_axis,
             fsdp_mesh_axis=fsdp_mesh_axis,
             ccl_manager=ccl_manager,
-            ff1_compute_kernel_config=ff1_compute_kernel_config,
+            ff1_compute_kernel_config=self.ff1_compute_kernel_config,
             ff2_compute_kernel_config=self.mm_compute_kernel_config,
             ff1_output_dtype=ff1_output_dtype,
         )
@@ -578,17 +577,18 @@ class MiniMaxH3TransformerBlock(Module):
         return ttnn.addcmul(residual, ff_out, modulation(_GATE_MLP))
 
     def _ff1_kwargs(self, normed: ttnn.Tensor) -> dict:
-        """ff1's blocking kwargs on the fused all-gather matmul (class pin, else the length-keyed swept table); none
-        on the unfused path, whose matmul overruns L1 with the swept blockings at long sequence lengths. Its compute
-        config is set at construction."""
+        """ff1's blocking kwargs on the fused all-gather matmul (its pin, else the length-keyed swept table) with the
+        compute config of that choice; none on the unfused path, whose matmul overruns L1 with the swept blockings at
+        long sequence lengths."""
         if not self.use_fused_agmm:
             return {}
         kwargs = agmm_kwargs(
             self._ff1_pins,
             *self._ff1_kn,
             normed.padded_shape[-2],
-            self.mm_compute_kernel_config,
+            self.ff1_compute_kernel_config,
             self.agmm_table_floor_rows,
+            self.balanced_rows_pins,
         )
-        del kwargs["compute_kernel_config"]
+        kwargs["ff1_compute_kernel_config"] = kwargs.pop("compute_kernel_config")
         return kwargs

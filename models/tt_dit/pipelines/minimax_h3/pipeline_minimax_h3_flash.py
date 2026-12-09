@@ -39,6 +39,13 @@ FLASH_TEXT_RUNGS = {("t2va", 4, 8): (73728, 109568)}
 # The shortest packed request a text rung serves. A 9 s request with a prompt of 2879 tokens or more also fits under
 # 73728, and no clip was rendered there, so it keeps 76800. Only 14 s and 15 s reach 109568: it needs none.
 FLASH_TEXT_RUNG_MIN_TOKENS = {73728: 73386}
+# The floor rungs, by the same key, whose to_qkv and ff1 fused matmuls run the BALANCED pins while no all-gather matmul
+# mode is asked (the `agmm_mode` argument or MINIMAX_H3_AGMM_MODE; `accurate` there keeps the table on every request).
+# 77824 was measured on 10 s first + last clips at 1344x768: 0.48 s a call saved with the picture held on three seeds.
+# Text clips missed flicker, pulse and luma with these pins, so no text rung is here. 1536x672 and 768x1344 pack to
+# the same rung: 1536x672 missed flicker on its one pair and 768x1344 was not rendered, so those keep the table.
+FLASH_BALANCED_RUNGS = {("t2va", 4, 8): (77824,)}
+FLASH_BALANCED_CANVAS = (768, 1344)
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
@@ -251,6 +258,18 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
 
     def _table_floor_rungs(self) -> tuple[int, ...]:
         return _own_rungs(self, FLASH_TABLE_FLOOR_RUNGS)
+
+    def _balanced_pin_rows(self) -> frozenset[int]:
+        if self.agmm_mode is not None or os.environ.get("MINIMAX_H3_AGMM_MODE"):
+            return frozenset()
+        return frozenset(rung // self.sp_factor for rung in _own_rungs(self, FLASH_BALANCED_RUNGS))
+
+    def _balanced_pins_at(self, rung: int, canvas: tuple[int, int]) -> bool:
+        """Off only at a rung of `FLASH_BALANCED_RUNGS` on another canvas than the measured one, so a rung without
+        these pins keeps one trace for every canvas."""
+        ratio = self.vae_config.spatial_compression_ratio
+        pixels = (canvas[0] * ratio, canvas[1] * ratio)
+        return rung // self.sp_factor not in self._balanced_pin_rows() or pixels == FLASH_BALANCED_CANVAS
 
     def _own_ladder_rungs(self) -> tuple[int, ...]:
         return self._table_floor_rungs() + _own_rungs(self, FLASH_TEXT_RUNGS)

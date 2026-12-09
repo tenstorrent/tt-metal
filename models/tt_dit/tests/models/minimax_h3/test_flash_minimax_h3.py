@@ -386,7 +386,7 @@ def test_flash_refuses_other_step_counts(tmp_path, expect_error):
         pipeline._build_schedulers(51)
 
 
-def _one_block_transformer(monkeypatch, floor_rows):
+def _one_block_transformer(monkeypatch, floor_rows, balanced_rows=()):
     """Built with no device: two patched names upload at construction, and the SDPA config's arguments differ between
     builds."""
     monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
@@ -404,6 +404,7 @@ def _one_block_transformer(monkeypatch, floor_rows):
         ccl_manager=SimpleNamespace(topology=ttnn.Topology.Ring, num_links=2),
         parallel_config=SimpleNamespace(tensor_parallel=tp, sequence_parallel=sp),
         agmm_table_floor_rows=frozenset(floor_rows),
+        agmm_balanced_rows=frozenset(balanced_rows),
     )
 
 
@@ -430,6 +431,67 @@ def test_a_request_s_keyframes_reach_the_rung_choice_and_the_floor_rows_each_fus
         qkv, out = attn._agmm_kwargs(attn._qkv_pins, *to_qkv, x), attn._agmm_kwargs(attn._out_pins, *to_out, x)
         read = [kwargs["default_block_size"] for kwargs in (block._ff1_kwargs(x), qkv, out)]
         assert read == [(*layer, rows == floor_rows) for layer in (ff1, to_qkv, to_out)]
+
+
+def test_flash_s_10_s_first_last_rung_alone_runs_the_balanced_pins_and_a_mode_asked_at_load_turns_them_off(monkeypatch):
+    monkeypatch.setattr(pf, "is_blackhole", lambda: True)
+    monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+    monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
+    pipeline = _built_base_pipeline()
+    pipeline.agmm_mode = None
+    assert pipeline._balanced_pin_rows() == frozenset(), "every model but Flash keeps its mode's pins"
+    pipeline.__class__ = MiniMaxH3FlashPipeline
+    # 77824 tokens over 8 devices: not the 15 s first + last rung (14208 rows) and no text rung.
+    assert pipeline._balanced_pin_rows() == frozenset({9728})
+    monkeypatch.setenv("MINIMAX_H3_AGMM_MODE", "accurate")
+    assert pipeline._balanced_pin_rows() == frozenset(), "the off value: a mode asked in the environment"
+    monkeypatch.delenv("MINIMAX_H3_AGMM_MODE")
+    pipeline.agmm_mode = agmm_config.AgmmMode.ACCURATE
+    assert pipeline._balanced_pin_rows() == frozenset(), "or by the argument"
+
+    # The transformer hands those rows down: there to_qkv and ff1 run BALANCED's blocking with its Dst accumulation,
+    # at the 10 s text rung's rows they read the table as before, and to_out, which BALANCED does not pin, always does.
+    block = _one_block_transformer(monkeypatch, {9728}, balanced_rows={9728}).transformer_blocks[0]
+    attn = block.attn
+    for rows, pinned in ((9728, True), (73728 // 8, False)):
+        x = SimpleNamespace(padded_shape=(1, 1, rows, 1))
+        ff1, qkv = block._ff1_kwargs(x), attn._agmm_kwargs(attn._qkv_pins, 5376, 5376, x)
+        configs = (ff1["ff1_compute_kernel_config"], qkv["compute_kernel_config"])
+        assert [config.fp32_dest_acc_en for config in configs] == [not pinned] * 2
+        assert [("matmul_config" in kwargs, "default_block_size" in kwargs) for kwargs in (ff1, qkv)] == [
+            (pinned, not pinned)
+        ] * 2
+        assert "default_block_size" in attn._agmm_kwargs(attn._out_pins, 7168, 1344, x)
+    assert (ff1_pin := block._ff1_pins[9728].matmul_config).M_block_size == 8 and ff1_pin.N_block_size == 16
+
+
+def test_flash_s_balanced_pins_run_on_the_measured_canvas_alone_and_off_the_pinned_rows_read_the_table(monkeypatch):
+    monkeypatch.setattr(pf, "is_blackhole", lambda: True)
+    monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+    monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
+    pipeline = _built_base_pipeline()
+    pipeline.agmm_mode, pipeline.vae_config = None, SimpleNamespace(spatial_compression_ratio=16)
+    # Latent (height, width) of 1344x768, 1536x672 and 768x1344: the three pack to the one rung, 77824.
+    canvases = {(48, 84): True, (42, 96): False, (84, 48): False}
+    assert all(pipeline._balanced_pins_at(77824, canvas) for canvas in canvases), "every model but Flash: no gate"
+    pipeline.__class__ = MiniMaxH3FlashPipeline
+    assert {canvas: pipeline._balanced_pins_at(77824, canvas) for canvas in canvases} == canvases
+    assert all(pipeline._balanced_pins_at(73728, canvas) for canvas in canvases), "a rung without the pins: one trace"
+    monkeypatch.setenv("MINIMAX_H3_AGMM_MODE", "accurate")
+    assert all(pipeline._balanced_pins_at(77824, canvas) for canvas in canvases), "the off value leaves no rows to gate"
+    monkeypatch.delenv("MINIMAX_H3_AGMM_MODE")
+
+    # Off, to_qkv and ff1 read the table at the pinned rows too, with their own compute config; on puts the pins back.
+    transformer = _one_block_transformer(monkeypatch, {9728}, balanced_rows={9728})
+    block, x = transformer.transformer_blocks[0], SimpleNamespace(padded_shape=(1, 1, 9728, 1))
+    for on in (False, True):
+        transformer.set_balanced_rows_pins(on)
+        ff1, qkv = block._ff1_kwargs(x), block.attn._agmm_kwargs(block.attn._qkv_pins, 5376, 5376, x)
+        configs = (ff1["ff1_compute_kernel_config"], qkv["compute_kernel_config"])
+        assert [config.fp32_dest_acc_en for config in configs] == [not on] * 2
+        assert [("matmul_config" in kwargs, "default_block_size" in kwargs) for kwargs in (ff1, qkv)] == [
+            (on, not on)
+        ] * 2
 
 
 @pytest.mark.parametrize(

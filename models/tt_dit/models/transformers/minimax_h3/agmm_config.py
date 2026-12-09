@@ -234,15 +234,18 @@ def agmm_pins(
     compute_kernel_config: ttnn.WormholeComputeKernelConfig,
     mode: AgmmMode | str | None = None,
     dynamic_length: bool = True,
-) -> dict[str, AgmmPin] | None:
+    balanced_rows: Collection[int] = (),
+) -> dict[str | int, AgmmPin] | None:
     """The AGMM program of a `(K, N)` layer per length class in `mode` (`resolve_agmm_mode`): the mode's
     dynamic-length pin for the layer, else its ACCURATE pin. `compute_kernel_config` is the caller's, with the pin's
     Dst accumulation. Classes with the same blocking share one pin.
 
     With `dynamic_length` off (the bucketed path) only the mode's own `bucketed` pin applies; None without one,
-    and the layer keeps the length-keyed table (`agmm_kwargs`)."""
+    and the layer keeps the length-keyed table (`agmm_kwargs`). There a mode without one takes BALANCED's at the
+    per-device `balanced_rows` alone, keyed by those rows: a model lists the lengths it measured that pin at."""
     device_grid = compute_grid_key(full_grid)
     mode = resolve_agmm_mode(mode, full_grid=full_grid)
+    by_rows = False
     if dynamic_length:
         if device_grid not in AGMM_PINS:
             raise ValueError(f"dynamic_length has no pinned AGMM blockings for the {device_grid} compute grid")
@@ -253,7 +256,11 @@ def agmm_pins(
         if layer is None:
             raise ValueError(f"dynamic_length has no pinned AGMM blocking for (K, N)={(k, n)}; TP=4 layouts only")
     else:
-        layer = AGMM_PINS.get(device_grid, {}).get(mode, {}).get((k, n))
+        pins_by_mode = AGMM_PINS.get(device_grid, {})
+        layer = pins_by_mode.get(mode, {}).get((k, n))
+        by_rows = bool(balanced_rows) and (layer is None or not layer.bucketed)
+        if by_rows:
+            layer = pins_by_mode.get(AgmmMode.BALANCED, {}).get((k, n))
         if layer is None or not layer.bucketed:
             return None
     layer = _pin_override(k, n, layer)
@@ -280,24 +287,28 @@ def agmm_pins(
                 compute_with_storage_grid_size=grid,
             )
             pins[blocking] = AgmmPin(config, workers, layer.transpose_core_grid, compute_kernel_config)
+    if by_rows:
+        return {rows: pins[layer.blockings[length_class(rows).name]] for rows in balanced_rows}
     return {name: pins[blocking] for name, blocking in layer.blockings.items()}
 
 
 def agmm_kwargs(
-    pins: dict[str, AgmmPin] | None,
+    pins: dict[str | int, AgmmPin] | None,
     k: int,
     n: int,
     rows: int,
     compute_kernel_config: ttnn.WormholeComputeKernelConfig,
     table_floor_rows: Collection[int] = (),
+    rows_pins: bool = True,
 ) -> dict:
-    """The linear's blocking and compute kwargs for a `(K, N)` layer at `rows` per-device rows: the length class's
-    pin, else (legacy path) the length-keyed swept table with `compute_kernel_config`, read with its floor at the
-    `table_floor_rows`."""
-    if pins is None:
+    """The linear's blocking and compute kwargs for a `(K, N)` layer at `rows` per-device rows: the pin of those
+    rows (unless `rows_pins` is off) or of their length class, else (legacy path) the length-keyed swept table with
+    `compute_kernel_config`, read with its floor at the `table_floor_rows`."""
+    pin = None if pins is None else (rows_pins and pins.get(rows)) or pins.get(length_class(rows).name)
+    if pin is None:
         block_size = agmm_block_size(k, n, rows, floor=rows in table_floor_rows)
         return {"compute_kernel_config": compute_kernel_config, "default_block_size": block_size}
-    return pins[length_class(rows).name]._asdict()
+    return pin._asdict()
 
 
 # Largest swept per-core tile count whose blocking is sized for a short walk (M_block 2).

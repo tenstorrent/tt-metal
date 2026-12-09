@@ -33,7 +33,7 @@ def _audio_decoder():
 
 
 def _fake_pipeline(*, trace_denoise):
-    transformer = SimpleNamespace(released=0)
+    transformer = SimpleNamespace(released=0, set_balanced_rows_pins=lambda on: None)
     transformer.release_traces = lambda: setattr(transformer, "released", transformer.released + 1)
     fake = SimpleNamespace(
         arena_caps=SimpleNamespace(
@@ -133,6 +133,27 @@ def test_untraced_denoise_releases_nothing(monkeypatch, expect_error):
     _denoise_until_metadata(fake, monkeypatch, expect_error)
     assert fake._transformer.released == 0
     assert fake._audio_decoder.decoder._tpad_mask_cache == {(256, 49, "bf16"): ("M", "inv")}
+
+
+def test_a_request_the_balanced_pins_gate_turns_down_on_a_warm_rung_runs_untraced_once(monkeypatch, expect_error):
+    """The table's programs at the pinned rows are not the pins', and `block_stack` captures a new trace key with no
+    prep run: the first such request at a warm rung releases the denoise traces and runs untraced, as a cold rung."""
+    monkeypatch.delenv(pm._RECAPTURE_KEEPS_AUDIO_ENV, raising=False)
+    fake = _fake_pipeline(trace_denoise=True)
+    state, flags = fake._request_state, []
+    state.warm = True
+    fake._balanced_pins_at = lambda rung, canvas: canvas == (48, 84)
+    fake._transformer.set_balanced_rows_pins = flags.append
+    for canvas, table_warm, released in (
+        ((48, 84), False, 0),
+        ((42, 96), False, 1),
+        ((42, 96), True, 1),
+        (None, True, 1),
+    ):
+        state.warm_table = table_warm
+        _denoise_until_metadata(fake, monkeypatch, expect_error, canvas=canvas)
+        assert fake._transformer.released == released
+    assert flags == [True, False, False, True]
 
 
 def test_release_traces_still_drops_the_audio_tpad_masks():
