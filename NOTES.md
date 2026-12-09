@@ -276,3 +276,34 @@ Done in this segment:
    /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt (o635), `ttp obligation receipt o569`.
    Text misses: no landing; rows and pairs to the coordinator.
 4. A lane READY before s2 has run: s2 may stay on blx04 (pairs with b2 by bytes) only in turn; do not add jobs there.
+
+## Run 6057, state at 01:50 EST 12-09 (hand-off: done, nothing landed, continue follow-up)
+
+Tables at the tip (ltx-rt ba296b215de6, blx04 jobs 366 and 371, one box): /home/smarton/fasth3/data/t1526/tip1574/
+- Text, 2c ON 73728 (`flashon-x1574t`) against 2a OFF 76800 (`flashon-b21574`): 14.341 against 14.726 s a call,
+  0.385 s under, line 0.30: PASS (host load1 44-66). Steady forward 2.04 against 2.11.
+- Picture lines: all hold but one. BGSTAB ratio_own per seed 1.119, 0.825, 1.125 (mean 1.023) against my own line
+  of RULE-port-add-1574 (1.10 on every seed): MISS on seeds 44 and 43. Mean line of RULE-port-add-1526 (1.10 on the
+  mean, no seed over 1.3) would hold. First pass PSNR 19 dB: ON and OFF are two samples of the prompt.
+  By eye (crop sheets s43 centre, s44 ground): equally sharp, nothing in ON that OFF lacks.
+- The rule's TOLERATED MISS / MISS BEYOND THE SPREAD needs the spread arm DENSE2 (`flashld-s1574b2`, s2): not run
+  yet, chain1574b still waits for blx04's turn (one FastH3 job at a time there).
+- VBench at the tip: not scored. yyz2-c31u02 does not answer (rc 255), yyz2-d30u08 has no parity clip. My retry
+  job vb1574tip was stopped; stage B of post1574b scores the same list again.
+- UNCHANGED: R/BYTES-1574b.txt is 4 of 4 SAME; copied to tip1574/BYTES-1574.txt, where verdict1574.py reads it.
+- First keyframe: no landing (old base: 0.086 s against line 0.10, VBench under). 2f never rendered.
+- Land branch rebased onto origin/ltx-rt c86b8d40dded: head aad77ef5d77627d75a595d3c5709ead70a8e6a4b
+  (was 6b6766eff046), 38 CPU tests pass on it. Not pushed.
+- Still running, detached: chain1574b (pid 932295) and post1574b (pid 1070828). They submit s2 once (at most 600 s,
+  blx04 in turn) and write tip1574/STAGE-B.done with the final TIME, QUAL and VERDICT tables.
+
+## Exact next step (the continue follow-up)
+
+1. Wait for `test -e /home/smarton/fasth3/data/t1526/tip1574/STAGE-B.done`.
+2. Read tip1574/VERDICT-1574.txt, QUAL-1574.txt (bgstab of DENSE2 against OFF per seed) and the VBench rows.
+3. Text lands only if the bgstab miss is a TOLERATED MISS, or a MISS BEYOND THE SPREAD that meets its three
+   conditions (no swim, pairs clean, within 3x the spread), and VBench means are not under OFF's beyond the spread.
+   Then in ../t1574-land: `git fetch origin ltx-rt && git rebase origin/ltx-rt`, `ttp slop --diff origin/ltx-rt..HEAD`,
+   `ttp push --detach --land`, `ttp note "landed: <full sha> ..."`, `bin/fasth3-gap-row`, the note to sulphur,
+   `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt`, `ttp obligation receipt o569`.
+4. Else: no landing; the rows and pairs (tip1574/pairs1574/) are with the coordinator.
