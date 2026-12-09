@@ -259,6 +259,8 @@ class ModelOptions:
     ar_pack: bool = field(default_factory=lambda: os.environ.get("QWEN4_AR_PACK", "0") == "1")
     # ---- P1 (LONG_CONTEXT_PLAN 4.3): the paged KV pool (``paged_kv.PagedKV``; env QWEN4_PAGED_KV=1 builds it, ``paged_kv.from_options``); None = the static slab.  One object for every layer and chip of the build.
     paged: object = field(default=None, repr=False, compare=False)
+    # ---- IDX: the paged index pool (``paged_idx.PagedIdx``; env QWEN4_PAGED_IDX=1 builds it, needs ``paged``); None = the static per-lane index slab.  One object for every layer and chip
+    pidx: object = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if self.mtp_k not in (1, 2, 3):
@@ -282,6 +284,13 @@ class ModelOptions:
                 raise ValueError(
                     f"paged KV needs {va_mod.ENV}=0 or 1: level 2 builds the QSA lane tables on device with static user * ctx rows (no page-table path); export {va_mod.ENV}=0 (the lever default is 2)"
                 )
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_idx
+
+        paged_idx.check_options(
+            self
+        )  # QWEN4_PAGED_IDX(_V2): every refusal at option time (a no-op with the flags unset)
+        if self.pidx is None and paged_idx.enabled():
+            self.pidx = paged_idx.PagedIdx(self.paged)
 
     def pack_users(self) -> int | None:
         """B when the packed all-reduce payload applies (``ar_pack``, B | 16, plain decode), else None."""

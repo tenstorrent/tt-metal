@@ -305,6 +305,7 @@ class QsaPrefill:
         )
         self.ckc_idx = chain.ckc_idx
         self.rowmaps = None  # None | [``kv_rows.PagedRows`` per DP pair] of a paged pool
+        # IDX: ``self.pidx`` (a read-only property below, ``getattr(chain, 'pidx')``): the ``paged_idx.PagedIdx`` of the decode chain, None = the static index slab
         self.rm = None  # ``kv_rows.PagedRows`` of the OWNER pair for this request (``Sp4Ops.mixer`` sets it around ``forward``): the pool is paged (flat [1,1,rows,kv_cols]); None = the static slab [1,U,ctx,kv_cols]
         self.write_mask = None  # None (default: every device writes) | {row width: (own, keep)} per-device 0/1 [1,1,1,width] TILE rows: pool writes of devices with own = 0 are no-ops
         self.op_times = None  # dict -> block_mask per-op us (bench only)
@@ -980,6 +981,13 @@ class QsaPrefill:
         update_rows(ch.idx_flat, slab, user * s.block_rows + ba, self._mask(s.idx_dim))
         for x in tmp:
             ttnn.deallocate(x)
+
+    @property
+    def pidx(self):
+        """``paged_idx.PagedIdx`` of the decode chain this prefill writes into (QWEN4_PAGED_IDX); None = the static per-lane index slab (``chain.idx`` / ``chain.idx_flat``).  With it set ``chain.idx`` is the
+        pool ``[pages, 1, 32, 128]`` and ``chain.idx_flat`` is None: the slab paths of ``index_state`` / ``_write_blocks`` / ``score`` must not run.
+        """
+        return getattr(self.chain, "pidx", None)
 
     def close(self):
         self.free_prepared()

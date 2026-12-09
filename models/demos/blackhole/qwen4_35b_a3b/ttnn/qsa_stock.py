@@ -818,6 +818,7 @@ class QsaChipStock:
 
     _paged = None
     _paged_frozen = False
+    pidx = None  # ``paged_idx.PagedIdx`` (QWEN4_PAGED_IDX: ``idx`` is the paged index pool, ``idx_flat`` None) or None = the static per-lane slab; set by ``__init__`` / ``PagedIdx.attach``
 
     @property
     def paged(self):
