@@ -45,7 +45,9 @@ images are out of scope; their outputs (subtask text, subgoal images) are treate
 
 Earlier 3-camera (832-token) numbers: 1 chip 185.4 ms, 1×4 mesh 131.7 ms, PCC 0.9994.
 
-Paper: 38 ms minimal / 127 ms worst case on one H100. Open items: MEM history frames, subgoal images, real weights, and
+Paper (App. A-D), one H100: 38 ms for the minimal variant (3 cameras, 5 steps, training-time RTC); 127 ms worst case
+with the MEM history encoder and subgoal images. Our runs use 4 cameras (1,088 tokens), so they are not the same
+config as the 38 ms. Open items: MEM history frames, subgoal images, real weights, and
 making the 16-chip layout pay off in latency (see the 16-chip entry in the log).
 
 ## 2. Sources
@@ -1152,3 +1154,59 @@ tilized on the device into the buffer the trace reads; tokens and state are writ
 
 Host tilizing in `from_torch` (no device) is the trap here: 17.6 ms for the 8 sharded cameras (8.1 ms from bf16),
 0.04 ms row-major.
+
+### 2026-12-09: Expert down matmul split over K, weights prefetched by the up|gate kernel (16-chip 55.5 -> 53.7 ms)
+
+The expert's [64, 4608] x [4608, 1280] down matmul took 25.5 us per layer (stock 1D multicast on 40 cores, weights
+in DRAM). Now it is `tt/fused_down.py` (`kernels/down_*.cpp`), and `fused_upgate_geglu` reads its weights into L1
+while it runs (`PI07_FUSED_DOWN=0` turns it off; 16-chip denoise chips only, where the fused up|gate kernel runs):
+
+- **Split over K on the whole 12 x 10 grid:** three groups of 40 cores (group 0 = the 8 x 5 output grid). Core j of a
+  group computes output column j over a third of K, so it needs a third of h. Groups 1 and 2 send fp32 partials to
+  group 0, which adds them in DST (`binary_dest_reuse_tiles`) and packs straight into the width-sharded output.
+- **h:** the up|gate kernel now leaves its output where it computes it (bf8, width-sharded on its 72 cores). One sender
+  per group gathers the group's 24 shards and multicasts them in 4-shard chunks.
+- **Weights:** `shard_down` lays the weight out so each core's 48 tiles are contiguous in one DRAM bank (round-robin
+  over the 8 banks). The up|gate program lists a 52 KB "landing" CB first and reads those tiles into it; `fused_down`
+  lists its weight CB first with the same size, so it sits at the same L1 address and the tiles are already there
+  (nothing runs between the two programs). No L1 buffer is allocated for it.
+
+What did not work, and the numbers that decided it:
+
+| Try | Result |
+|---|---|
+| Every h source multicasts its own tiles to its group (72 senders, 2 KB multicasts into overlapping rectangles) | correct, 145 us: the multicasts serialize (per-sender 4.6 to 130 us) |
+| Every core reads its group's 24 shards itself (8 KB reads) | 120 us: all shards live in rows 0-5, so ~23 MB crosses a few row links. Staggering the start source: no change |
+| One sender per group (shipped) | in0 distribution done in 8-12 us (bf16), less with bf8 |
+| Weights interleaved / bank-local, read in the down program | 30.8-34.5 us: the DRAM read alone is 20-28 us |
+| ttnn's DRAM-sharded matmul at M = 32, as a bandwidth reference | 111-164 GB/s for the expert shapes, not a way out |
+
+Raw DRAM read bandwidth, 120 cores x 52 KB each (one contiguous read per core):
+
+| Bank mapping | NOC0 | NOC1 | half on each |
+|---|---|---|---|
+| round-robin (core index % 8) | 365 GB/s | 223 GB/s | **397 GB/s** |
+| nearest bank to each core | 257 GB/s | 194 GB/s | |
+
+So the stock expert matmuls with DRAM weights (qkv, o, down) ran at ~220-250 GB/s, about the NOC1 number. With the
+prefetch split over both NoCs and started on the up|gate cores only once h has arrived (earlier, the reads slowed
+the sender's h reads on NOC1 and the kernel went 17 -> 27 us), the 48 cores outside the up|gate kernel prefetch
+from the start:
+
+| Traced micro-benchmark (1 chip) | µs |
+|---|---|
+| up\|gate alone | 17.0 |
+| up\|gate + prefetch (sharded bf8 output) | 21.2 |
+| fused_down, weights already in L1: h bf16 / bf8 | 14.5 / 11.1 |
+| **chain up\|gate + down: stock / fused** | **41.9 / 31.8** (PCC vs torch 0.999905 / 0.999853, the bf8 intermediate) |
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip | 55.5 ms (denoise 23.4) | **53.7 ms** (denoise 21.6) | 0.99918 (new noise 0.99931), unchanged |
+| throughput mode | 32.5 ms | 32.5 ms (row 0 bound) | |
+
+Next with the same trick: qkv (DRAM, ~19 us) prefetched by the previous kernel, and the group senders' gather (most
+of fused_down's remaining 10.6 us).
+
+Also checked: receiving all 8 K/V layers of a stage before any `fill_cache` (row 0's sends wait on each receiver)
+changed nothing (55.5 ms).

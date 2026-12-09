@@ -26,6 +26,7 @@ import ttnn
 from models.experimental.pi0_7.tt.fused_ex_attn import fused_ex_attn
 from models.experimental.pi0_7.tt.fused_geglu import fused_geglu
 from models.experimental.pi0_7.tt.fused_upgate_geglu import fused_upgate_geglu, shard_upgate
+from models.experimental.pi0_7.tt.fused_down import fused_down, shard_down
 from models.experimental.pi0_7.tt.fused_res_norm import fused_res_norm
 from models.experimental.pi0_7.tt.fused_qk_norm_rope import fused_qk_norm_rope, signed_sin
 
@@ -142,6 +143,9 @@ class TtPi07:
         self.fused_geglu = os.environ.get("PI07_FUSED_GEGLU", "1") == "1"  # tt/fused_geglu.py
         # tt/fused_upgate_geglu.py: [up | gate] matmul + geglu in one kernel on core-local weight shards (L1 only)
         self.fused_ugg = expert_l1_mlp and os.environ.get("PI07_FUSED_UGG", "1") == "1"
+        # tt/fused_down.py: the expert down matmul split over K on the whole grid, its weights read into L1 by the
+        # fused up|gate kernel just before it (both NoCs, round-robin banks), from a per-core DRAM layout
+        self.fused_down = self.fused_ugg and self.ex_shard and os.environ.get("PI07_FUSED_DOWN", "1") == "1"
         self.fused_resnorm = os.environ.get("PI07_FUSED_RESNORM", "1") == "1"  # tt/fused_res_norm.py
         # bf8 inputs to the 160-row prefix o / down matmuls (their in0 multicast, not the weights, bounds them)
         self.sp_act_dtype = (
@@ -246,8 +250,14 @@ class TtPi07:
             "gate": None if ada else self._lin(w[p + "mlp.gate_proj.weight"], shard_dim=col),
             "up": None if ada else self._lin(w[p + "mlp.up_proj.weight"], shard_dim=col),
             "upgate": None,  # expert: set below
-            "down": self._lin(pout(w[p + "mlp.down_proj.weight"]), shard_dim=row, mem=exw("down")),
+            "down": None,  # set below
         }
+        if ada and self.fused_down:
+            L["down_sd"] = shard_down(
+                pout(w[p + "mlp.down_proj.weight"]).T.contiguous(), self.device, dtype=self.w_dtype
+            )
+        else:
+            L["down"] = self._lin(pout(w[p + "mlp.down_proj.weight"]), shard_dim=row, mem=exw("down"))
         if ada:  # expert: one [up | gate] matmul feeding geglu (= up * gelu(gate)), fused into one kernel if in L1
             ug = pin(torch.cat([w[p + "mlp.up_proj.weight"], w[p + "mlp.gate_proj.weight"]], 0))
             if self.fused_ugg:
@@ -806,6 +816,11 @@ class TtPi07:
 
     def _mlp(self, x, L):
         mc = self._mc(x)
+        if "down_sd" in L:  # the up|gate kernel also reads the down weights into the CB fused_down then uses
+            hs = fused_upgate_geglu(
+                x, L["upgate_sh"], sharded_out=True, out_dtype=ttnn.bfloat8_b, prefetch=L["down_sd"]
+            )
+            return fused_down(hs, L["down_sd"], self.ex_ws, prefetched=True)
         if "upgate_sh" in L:
             return self._linear(fused_upgate_geglu(x, L["upgate_sh"], memory_config=mc), L["down"], ex_mm=True)
         if L["upgate"] is not None:

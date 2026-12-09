@@ -6,14 +6,17 @@
 // this kernel multicasts it to each rectangle and sets the rectangles' semaphores to c + 1; every core pushes chunk c
 // once its semaphore reaches c + 1, so compute starts on the first chunk. No per-block handshakes (the stock 1D
 // matmul's in0 multicast is what limits it at 64 rows).
-// Compile-time args: Mt, Kt, KC (chunk, in K tiles)
-// Runtime args: is_sender, then on senders: n_rects, per rect: noc x0, y0, x1, y1, n_cores, includes_sender
+// With PF_H1 > 0, non-sender cores, once h is in, also read the first PF_H1 tiles of their share of the next down
+// matmul's weights into CB 7 on this NoC (the writer reads the rest on the other NoC; see ugg_writer.cpp). Compile-time
+// args: Mt, Kt, KC (chunk, in K tiles), PF_H1 Runtime args: is_sender, then on senders: n_rects, per rect: noc x0, y0,
+// x1, y1, n_cores, includes_sender; on the others (with PF_H1): pf_addr, pf_bank, pf_offset
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
     constexpr uint32_t Mt = get_compile_time_arg_val(0);
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
     constexpr uint32_t KC = get_compile_time_arg_val(2);
+    constexpr uint32_t PF_H1 = get_compile_time_arg_val(3);
     const uint32_t sender = get_arg_val<uint32_t>(0);
     const uint32_t n_rects = sender ? get_arg_val<uint32_t>(1) : 0;
     constexpr uint32_t cb_h = 0;
@@ -53,5 +56,15 @@ void kernel_main() {
     }
     if (sender) {
         noc_async_write_barrier();
+    }
+    if constexpr (PF_H1 > 0) {
+        if (!sender) {  // after h: on this NoC the reads would delay the h multicast (ugg 17 -> 27 us)
+            noc_async_read(
+                get_noc_addr_from_bank_id<true>(
+                    get_arg_val<uint32_t>(2), get_arg_val<uint32_t>(1) + get_arg_val<uint32_t>(3)),
+                get_write_ptr(7),
+                PF_H1 * get_tile_size(7));
+            noc_async_read_barrier();
+        }
     }
 }

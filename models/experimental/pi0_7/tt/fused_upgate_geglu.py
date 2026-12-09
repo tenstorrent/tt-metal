@@ -35,8 +35,23 @@ def shard_upgate(w, device, ncol=2, dtype=ttnn.bfloat8_b):
     return ttnn.from_torch(ws, dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
 
 
-def fused_upgate_geglu(h, w, *, kc=8, fidelity=ttnn.MathFidelity.LoFi, memory_config=None):
-    """h [1,1,M,K] bf16 tile interleaved, w from shard_upgate -> [1,1,M,F] bf16 interleaved."""
+def upgate_out_config(M, F, w):
+    """width-sharded output on the kernel's own cores: core i's [M, 32 * ncol] result stays where it is computed"""
+    spec = w.memory_config().shard_spec
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(spec.grid, [M, int(spec.shape[1]) // 2], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+
+
+def fused_upgate_geglu(
+    h, w, *, kc=8, fidelity=ttnn.MathFidelity.LoFi, memory_config=None, sharded_out=False, out_dtype=None, prefetch=None
+):
+    """h [1,1,M,K] bf16 tile interleaved, w from shard_upgate -> [1,1,M,F] (bf16 interleaved by default).
+    sharded_out: width-sharded on the kernel's cores instead (upgate_out_config), as fused_down takes it.
+    prefetch: a fused_down weight (shard_down): every core also reads its tiles of it into the landing CB that the
+    fused_down call right after this one finds at the same address (fused_down(..., prefetched=True))."""
     dev = h.device()
     M, K = int(h.shape[-2]), int(h.shape[-1])
     spec = w.memory_config().shard_spec
@@ -45,9 +60,15 @@ def fused_upgate_geglu(h, w, *, kc=8, fidelity=ttnn.MathFidelity.LoFi, memory_co
     Mt, Kt, Ft = M // 32, K // 32, F // 32
     n = Ft // ncol
     assert int(w.shape[-2]) == K and Kt % kc == 0 and Mt * 2 * ncol <= 8 and spec.grid.num_cores() == n
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1, M, F]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, memory_config or ttnn.L1_MEMORY_CONFIG
-    )
+    out_dtype = out_dtype or ttnn.bfloat16
+    omc = upgate_out_config(M, F, w) if sharded_out else memory_config or ttnn.L1_MEMORY_CONFIG
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, M, F]), out_dtype, ttnn.TILE_LAYOUT, dev, omc)
+    pf_tiles, pf_args, pf_cb = 0, {}, []
+    if prefetch is not None:
+        from models.experimental.pi0_7.tt.fused_down import prefetch_plan
+
+        pf_tiles, pf_args, pf_cb = prefetch_plan(dev, prefetch)
+        pf_tb = {ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048}[prefetch.dtype]
     g = dev.compute_with_storage_grid_size()
     core_set = spec.grid
     # h multicast rectangles over the cores' rows, split where Blackhole's NoC columns jump (logical 6 -> 7); core 0
@@ -69,8 +90,10 @@ def fused_upgate_geglu(h, w, *, kc=8, fidelity=ttnn.MathFidelity.LoFi, memory_co
     rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for i in range(n):
         x, y = i % g.x, i // g.x
-        rd[x][y] = [int(i == 0), len(rects), *[v for r in rects for v in r]] if i == 0 else [0]
-        wr[x][y] = [out.buffer_address(), i * ncol, int(i == 0), h.buffer_address()]
+        rd[x][y] = (
+            [int(i == 0), len(rects), *[v for r in rects for v in r]] if i == 0 else [0, *pf_args.get((x, y), [])]
+        )
+        wr[x][y] = [out.buffer_address(), i * ncol, int(i == 0), h.buffer_address(), *pf_args.get((x, y), [0, 0, 0])]
 
     def cb(idx, tiles, dt):
         tb = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088}[dt]
@@ -81,41 +104,69 @@ def fused_upgate_geglu(h, w, *, kc=8, fidelity=ttnn.MathFidelity.LoFi, memory_co
         )
 
     ta = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=str(_K / "ugg_reader.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core_set,
+            compile_time_args=[Mt, Kt, kc, pf_tiles // 2],
+            runtime_args=rd,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=str(_K / "ugg_writer.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core_set,
+            compile_time_args=[Mt, Kt, Ft, ncol, kc, int(sharded_out), pf_tiles, pf_tiles // 2, *ta(out), *ta(h)],
+            runtime_args=wr,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=str(_K / "ugg_compute.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core_set,
+            compile_time_args=[Mt, Kt, ncol, kc],
+            runtime_args=ttnn.RuntimeArgs(),
+            config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=fidelity, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+            ),
+        ),
+    ]
+    if pf_tiles:
+        own = {(i % g.x, i // g.x) for i in range(n)}
+        rest = [xy for xy in pf_args if xy not in own]
+        prt = ttnn.RuntimeArgs()
+        for x, y in rest:
+            prt[x][y] = pf_args[(x, y)]
+        rcores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in rest])
+        h1 = pf_tiles // 2
+        prt1 = ttnn.RuntimeArgs()
+        for x, y in rest:
+            a, b_, o = pf_args[(x, y)]
+            prt1[x][y] = [a, b_, o + h1 * pf_tb]
+        for cta, rta, cfg in (
+            ([h1, 0], prt, ttnn.ReaderConfigDescriptor()),
+            ([pf_tiles - h1, h1], prt1, ttnn.WriterConfigDescriptor()),
+        ):
+            kernels.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=str(_K / "dram_prefetch.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=rcores,
+                    compile_time_args=cta,
+                    runtime_args=rta,
+                    config=cfg,
+                )
+            )
     desc = ttnn.ProgramDescriptor(
-        kernels=[
-            ttnn.KernelDescriptor(
-                kernel_source=str(_K / "ugg_reader.cpp"),
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=core_set,
-                compile_time_args=[Mt, Kt, kc],
-                runtime_args=rd,
-                config=ttnn.ReaderConfigDescriptor(),
-            ),
-            ttnn.KernelDescriptor(
-                kernel_source=str(_K / "ugg_writer.cpp"),
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=core_set,
-                compile_time_args=[Mt, Kt, Ft, ncol, kc, *ta(out), *ta(h)],
-                runtime_args=wr,
-                config=ttnn.WriterConfigDescriptor(),
-            ),
-            ttnn.KernelDescriptor(
-                kernel_source=str(_K / "ugg_compute.cpp"),
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=core_set,
-                compile_time_args=[Mt, Kt, ncol, kc],
-                runtime_args=ttnn.RuntimeArgs(),
-                config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=fidelity, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
-                ),
-            ),
-        ],
+        kernels=kernels,
         cbs=[
+            *pf_cb,  # first, so it lands where fused_down's weight CB will be
             cb(0, Mt * Kt, h.dtype),
             ttnn.cb_descriptor_from_sharded_tensor(1, w),
-            cb(16, Mt * ncol, ttnn.bfloat16),
+            ttnn.cb_descriptor_from_sharded_tensor(16, out) if sharded_out else cb(16, Mt * ncol, out_dtype),
         ],
         semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in (0, 1)],
     )
-    ttnn.generic_op([h, w, out], desc)
+    ttnn.generic_op([h, w, out] + ([prefetch] if pf_tiles else []), desc)
     return out
