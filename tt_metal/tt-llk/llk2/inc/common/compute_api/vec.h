@@ -205,29 +205,29 @@ inline __attribute__((always_inline)) auto vec_recip(const Tensor<Dst, RD>& acc)
 }
 
 /// 1 / sqrt(x), in place; returns acc as the SFPU's. +-0 -> +-inf, +inf -> 0, x < 0 -> NaN.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_rsqrt(const Tensor<D, RD>& acc)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_rsqrt(const Tensor<Dst, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Rsqrt, Mods}>(acc);
 }
 
 /// x * x, in place; returns acc as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_square(const Tensor<D, RD>& acc)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_square(const Tensor<Dst, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Square, Mods}>(acc);
 }
 
 /// x * scalar. scalar is an FP32 bit pattern (1 / N: 0x394ccccd for N = 5120), in place; returns acc as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_mul_scalar(const Tensor<D, RD>& acc, std::uint32_t scalar)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_mul_scalar(const Tensor<Dst, RD>& acc, std::uint32_t scalar)
 {
     return detail::vec<vec_call {VecFunction::MulScalar, Mods}>(acc, scalar);
 }
 
 /// x + scalar. scalar is an FP32 bit pattern (eps: 0x358637bd for 1e-6), in place; returns acc as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_add_scalar(const Tensor<D, RD>& acc, std::uint32_t scalar)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_add_scalar(const Tensor<Dst, RD>& acc, std::uint32_t scalar)
 {
     return detail::vec<vec_call {VecFunction::AddScalar, Mods}>(acc, scalar);
 }

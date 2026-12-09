@@ -49,8 +49,8 @@ namespace llk
 namespace detail
 {
 /// The body every two-operand vec_ call shares: out = f(a, b), tile by tile, returned as the SFPU's.
-template <vec_binary_call Call, const auto& A, class RA, const auto& B, class RB, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_binary(const Tensor<A, RA>& a, const Tensor<B, RB>& b, const Tensor<D, RD>& out)
+template <vec_binary_call Call, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_binary(const Tensor<A, RA>& a, const Tensor<B, RB>& b, const Tensor<Dst, RD>& out)
 {
     constexpr vec_modifiers Mods = Call.mods;
     constexpr const Accepts& ok  = accepted_parts<vec_binary_op, A, B, Call>;
@@ -62,16 +62,16 @@ inline __attribute__((always_inline)) auto vec_binary(const Tensor<A, RA>& a, co
         ok.modifiers,
         "the two-operand vec_ calls have the Exact form only, no input scale, and run on region All or TopFaces, from the math or the pack thread");
     static_assert(ok.runtime, "the two-operand vec_ calls take a run-time size as tile rows, or as the tile columns of one tile row");
-    static_assert(D.storage == Storage::Dest, "out is a Dest tensor");
+    static_assert(Dst.storage == Storage::Dest, "out is a Dest tensor");
 
     constexpr const Resolved& r = resolved<vec_binary_op, A, B, Call>;
     static_assert(
-        equal(r.config.result.shape.sizes, D.shape.sizes) && same_runtime_size(r.config.result, D) && r.config.result.format == D.format,
+        equal(r.config.result.shape.sizes, Dst.shape.sizes) && same_runtime_size(r.config.result, Dst) && r.config.result.format == Dst.format,
         "out has a's shape and format");
 
     llk_lib::acquire<Mods.thread, Exu::Sfpu, A>();
     llk_lib::acquire<Mods.thread, Exu::Sfpu, B>();
-    llk_lib::acquire<Mods.thread, Exu::Sfpu, D>();
+    llk_lib::acquire<Mods.thread, Exu::Sfpu, Dst>();
     LLK_ASSERT(same_runtime_count(a, b) && same_runtime_count(a, out), "a, b and out hold different run-time sizes");
     const auto counts = work_counts<r.work>(a, b); // the Work's run-time counts; empty when every size is compile time
     llk_lib::vec_binary<Mods.thread, r.plan, Call.function>(counts, a.address, b.address, out.address);
@@ -80,43 +80,43 @@ inline __attribute__((always_inline)) auto vec_binary(const Tensor<A, RA>& a, co
 } // namespace detail
 
 /// out = a + b (1.0's add_binary_tile); returns out as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_add(const Tensor<A, RA>& a, const Tensor<B, RB>& b, const Tensor<D, RD>& out)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_add(const Tensor<A, RA>& a, const Tensor<B, RB>& b, const Tensor<Dst, RD>& out)
 {
     return detail::vec_binary<vec_binary_call {VecBinaryFunction::Add, Mods}>(a, b, out);
 }
 
 /// out = a - b (1.0's sub_binary_tile); returns out as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_sub(const Tensor<A, RA>& a, const Tensor<B, RB>& b, const Tensor<D, RD>& out)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_sub(const Tensor<A, RA>& a, const Tensor<B, RB>& b, const Tensor<Dst, RD>& out)
 {
     return detail::vec_binary<vec_binary_call {VecBinaryFunction::Sub, Mods}>(a, b, out);
 }
 
 /// out = a * b (1.0's mul_binary_tile); returns out as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_mul(const Tensor<A, RA>& a, const Tensor<B, RB>& b, const Tensor<D, RD>& out)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_mul(const Tensor<A, RA>& a, const Tensor<B, RB>& b, const Tensor<Dst, RD>& out)
 {
     return detail::vec_binary<vec_binary_call {VecBinaryFunction::Mul, Mods}>(a, b, out);
 }
 
 /// out = max(a, b) in the sign-magnitude order (1.0's binary_max_tile); returns out as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_max(const Tensor<A, RA>& a, const Tensor<B, RB>& b, const Tensor<D, RD>& out)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_max(const Tensor<A, RA>& a, const Tensor<B, RB>& b, const Tensor<Dst, RD>& out)
 {
     return detail::vec_binary<vec_binary_call {VecBinaryFunction::Max, Mods}>(a, b, out);
 }
 
 /// out = in (1.0's copy_dest_values(in, out)); returns out as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& A, class RA, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_copy(const Tensor<A, RA>& in, const Tensor<D, RD>& out)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& A, class RA, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_copy(const Tensor<A, RA>& in, const Tensor<Dst, RD>& out)
 {
     return detail::vec_binary<vec_binary_call {VecBinaryFunction::Copy, Mods}>(in, in, out);
 }
 
 /// out = silu(gate) * up (1.0's silu_glu_tile(gate, up, out)); returns out as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_silu_glu(const Tensor<A, RA>& gate, const Tensor<B, RB>& up, const Tensor<D, RD>& out)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_silu_glu(const Tensor<A, RA>& gate, const Tensor<B, RB>& up, const Tensor<Dst, RD>& out)
 {
     return detail::vec_binary<vec_binary_call {VecBinaryFunction::SiluGlu, Mods}>(gate, up, out);
 }
