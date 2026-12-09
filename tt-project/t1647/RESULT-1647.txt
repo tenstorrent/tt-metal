@@ -1,4 +1,4 @@
-RESULT of task 1647 (FastH3): Flash LoFi attention on a middle forward. Written 09:25 EST 2026-12-09.
+RESULT of task 1647 (FastH3): Flash LoFi attention on a middle forward. Written 09:22 EST 2026-12-09.
 Rule: RULE-1647.txt (commit 34e18f5fdce1, written before any clip). Tools and raw tables: this folder and results/.
 
 OUTCOME
@@ -60,7 +60,7 @@ PAIRS (unset left, arm right, frame-to-frame difference x8 below, labelled, 1280
   /home/smarton/fasth3/data/t1647/post/still10-mid/<lf2|lf3|lfm>/pair-still10-mid-<arm>-sts-n243-f6-t-s<44|42|43>.mp4
   Raw clips and records: /home/smarton/fasth3/data/t1647/lane/still10-mid/
 
-CLEANUP (09:19-09:21 EST, rm at nice 19, idle io class; no process used the tree; clip counts on the lanes matched
+CLEANUP (09:17 EST, rm at nice 19, idle io class; no process used the tree; clip counts on the lanes matched
 the copies on the project host first)
   yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08: tree-8704eb7f1ed9, bin/job1635.sh, bin/job1647.sh, tasks/t1635.env,
     tasks/t1647.env, in/drive_flash1635.py, in/export1635.py, in/drive_flash1647.py, in/export1647.py,
