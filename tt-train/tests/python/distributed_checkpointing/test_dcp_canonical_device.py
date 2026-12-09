@@ -195,6 +195,9 @@ def test_assign_canonical_writes_each_device_its_piece(tp_mesh, expect_error):
     with expect_error(dcp.LayoutError, "canonical"):
         dcp.assign_canonical(model, {inp: np.zeros(shapes[inp], np.float32), head: transposed_head})
     np.testing.assert_array_equal(_shards(params[inp])[0], arrays[inp])
+    with expect_error(dcp.CheckpointError, "cannot convert"):
+        dcp.assign_canonical(model, {inp: np.zeros(shapes[inp], np.float32), head: np.full(shapes[head], "bad")})
+    np.testing.assert_array_equal(_shards(params[inp])[0], arrays[inp])
     with expect_error(dcp.MissingKeyError, "nope"):
         dcp.assign_canonical(model, {"nope": arrays[inp]})
 
