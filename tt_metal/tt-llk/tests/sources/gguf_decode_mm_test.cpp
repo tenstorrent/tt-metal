@@ -164,7 +164,7 @@ inline void page_post(const std::uint32_t page, const std::uint32_t dec)
 {
     if constexpr (BFP)
     {
-        _llk_math_dest_srca_mm_codes_post_(page, (dec << DstTileSizeLog2[DstTileShape::Tile32x32]) + 2 * get_dest_buffer_base());
+        _llk_math_dest_srca_mm_codes_post_(page, (dec << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)]) + 2 * get_dest_buffer_base());
     }
     else
     {

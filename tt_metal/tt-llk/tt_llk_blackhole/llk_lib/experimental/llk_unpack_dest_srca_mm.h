@@ -37,7 +37,7 @@ inline void _llk_unpack_dest_srca_mm_(const std::uint32_t in0_address)
     // SrcA zeroed and marked valid without an unpack: MOVD2A fills it on the math thread.
     TTI_STALLWAIT(ckernel::p_stall::STALL_UNPACK, ckernel::p_stall::UNPACK);
     TTI_UNPACR_NOP(
-        ckernel::SrcA,
+        ckernel::p_srcs::SrcA,
         0 /*Stream_Id*/,
         0 /*Msg_Clr_Cnt*/,
         ckernel::p_unpacr_nop::SET_DVALID,
@@ -55,7 +55,7 @@ inline void _llk_unpack_dest_srca_mm_(const std::uint32_t in0_address)
     ckernel::semaphore_post(ckernel::semaphore::UNPACK_SYNC);
     TTI_STALLWAIT(ckernel::p_stall::STALL_UNPACK, ckernel::p_stall::TRISC_CFG);
     TTI_UNPACR(
-        ckernel::SrcB,
+        ckernel::p_srcs::SrcB,
         0 /*AddrMode*/,
         0 /*CfgContextCntInc*/,
         0 /*CfgContextId*/,
@@ -122,7 +122,7 @@ inline void _llk_unpack_dest_srca_mm_codes_page_(
     ckernel::unpacker::wait_for_dest_available();
     TTI_STALLWAIT(ckernel::p_stall::STALL_UNPACK, ckernel::p_stall::TRISC_CFG);
     TTI_UNPACR(
-        ckernel::SrcA,
+        ckernel::p_srcs::SrcA,
         0 /*AddrMode*/,
         0 /*CfgContextCntInc*/,
         0 /*CfgContextId*/,
@@ -185,7 +185,7 @@ inline void _llk_unpack_dest_srca_mm_codes_page_(
     }
     TTI_STALLWAIT(ckernel::p_stall::STALL_UNPACK, ckernel::p_stall::TRISC_CFG);
     TTI_UNPACR(
-        ckernel::SrcA,
+        ckernel::p_srcs::SrcA,
         0 /*AddrMode*/,
         0 /*CfgContextCntInc*/,
         0 /*CfgContextId*/,
