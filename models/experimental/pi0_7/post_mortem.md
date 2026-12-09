@@ -624,3 +624,27 @@ batched-matmul attention (205 us, PCC 0.968); HiFi2 SDPA and LoFi gate/up (-0.13
 K/V gathers 5.5 ms (bandwidth-bound on 2 links), SDPA 5.1 ms, head split/merge 2.0, norms 1.9, RoPE 1.1, K/V trim
 slices 0.9. Next levers: overlap the K/V gather with compute (CCL on its own sub-device, or ring attention), and the
 denoise row (58.8 ms) is now the larger half of the 16-chip pipeline.
+
+### 2026-12-09: gtobarTT/pi07-bh-glx-opt cherry-picked (16-chip 103.3 -> 79.1 ms)
+
+Twelve commits from `gtobarTT/pi07-bh-glx-opt` (each verified on its own there), cherry-picked cleanly and re-checked
+here on all three configs.
+
+| Change | Stage effect (their measurement) |
+|---|---|
+| Expert norms HiFi4 -> HiFi2 | denoise step 12.26 -> 11.89 ms |
+| Head split/merge over heads (`QWEN_NLP_*_HEAD_SPLIT`, `PI0_MQA_HEAD_SPLIT`, π0.5's settings) | 11.89 -> 10.34 ms |
+| Fused q/k RoPE (`rotary_embedding_fused_qk`) | 10.34 -> 9.95 ms |
+| Expert residual stream width-sharded on 8×5 (1216 zero-padded to 1280; RMSNorm eps × 1216/1280, weights × √(1216/1280) undo the pad exactly) | 9.95 -> 8.96 ms |
+| Expert matmuls LoFi (`PI07_EX_MM_FIDELITY`, compute-bound at 64 rows) | 8.96 -> 8.80 ms |
+| Prefix norms HiFi4 -> HiFi2 | prefix 29.20 -> 27.22 ms |
+| K/V sockets over 2 fabric links (`PI07_KV_CONNS`: one link was ~7 GB/s, the K/V sends cost 2.5 ms at the end of row 0) | 16-chip 103.41 -> 81.11 ms |
+| Per-layer K/V sends straight from the prefix K/V (no 8-chip concat, no receiver slice) | 81.11 -> 80.36 ms |
+| Row 0 computes only the last prefix layer's K/V (`need_x=False`) | 80.36 -> 79.85 ms |
+| SigLIP QKV writes L1 interleaved, O-proj reads concat heads directly (`PI0_SIGLIP_QKV_IL`, opt-in for π0.5) | vision 14.48 -> 13.33 ms |
+| Expert K/V as `[prefix | suffix]` L1 buffers, `ttnn.fill_cache` of the 64 suffix rows per step (`PI07_KV_FILL`) | 16-chip 79.85 -> 79.18 ms |
+
+Re-checked here (traced): 1 chip 211.7 -> 192.3 ms, 1×8 104.8 -> 84.4 ms, 16-chip 103.3 -> 79.1 ms (row 0 done at
+39.1 ms, denoise 40.0 ms). Actions PCC 0.99951 / 0.99951 / 0.99921 (new noise 0.99933), vs 0.99953 / 0.99953 / 0.99921
+before; the per-layer prefix K/V PCCs match the earlier runs to the third decimal. 1×8 stages: vision 12.8, vision +
+embed 13.4, prefix 27.2, denoise step 8.8, forward 84.2 ms.

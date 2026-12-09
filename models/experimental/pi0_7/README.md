@@ -45,17 +45,19 @@ Knobs: `PI07_MM_FIDELITY` / `PI07_MM_FP32ACC` (matmul accuracy, default HiFi2 + 
 `PI07_CCL_LINKS` (default 2), `PI07_RESID=fp32`, `PI07_L1_MLP` / `PI07_L1_KV` (16-chip: expert up|gate weights and
 prefix K/V in L1, default on), `PI07_PREFIX_PAR=seq|tp` (prefix layout on a mesh, default sequence parallel),
 `PI07_SP_L1` (sequence-parallel activations in L1, default on), `PI07_KV_WORKERS` (K/V gather workers per link, default 2),
-`PI07_MLP_FIDELITY` / `PI07_SDPA_FIDELITY`. The SigLIP tower's knobs (`PI0_SIGLIP_*`) are set by the model.
+`PI07_MLP_FIDELITY` / `PI07_SDPA_FIDELITY`, `PI07_EX_MM_FIDELITY` (expert matmuls, default LoFi), `PI07_EX_SHARD`
+(width-sharded expert stream, default on), `PI07_KV_CONNS` (16-chip K/V socket links, default 2), `PI07_KV_FILL`
+(16-chip `[prefix|suffix]` K/V buffers, default on). The SigLIP tower's knobs (`PI0_SIGLIP_*`) are set by the model.
 
-## Results (traced, BH Galaxy, 2026-12-08)
+## Results (traced, BH Galaxy, 2026-12-09)
 
 4 cameras at 448 px + 63 text tokens + state = 1,088 prefix tokens; 50×32 actions, 5 denoise steps.
 PCC is against `reference/torch_pi07.py` with the same weights (real Gemma3-4B, seeded random expert and heads).
 
 | | 1 chip | 1×8 mesh | 16-chip socket pipeline |
 |---|---|---|---|
-| Full forward | 211.7 ms | 104.8 ms | 103.3 ms |
-| Actions PCC vs reference | 0.99953 | 0.99953 | 0.99921 (new noise 0.99935) |
+| Full forward | 192.3 ms | 84.4 ms | 79.1 ms |
+| Actions PCC vs reference | 0.99951 | 0.99951 | 0.99921 (new noise 0.99933) |
 
 On a mesh the language-model prefix is **sequence parallel**: every chip holds the full Gemma3-4B weights and 160 of
 the prompt rows, and the only per-layer collective is the K/V all-gather the expert needs anyway (62.1 -> 29.2 ms vs
@@ -67,21 +69,21 @@ tensor parallel; details in `post_mortem.md`).
 
 | Stage | Time | How it runs |
 |---|---|---|
-| Vision tower | 14.0 ms | SigLIP So400m at 448 px (1,024 patches), one camera per chip; chips 4-7 run padding cameras |
-| Vision + embed prefix | 14.4 ms | + 2×2 pool, projector, text embedding, state, all-gather of image tokens |
-| Language-model prefix | 29.2 ms | Gemma3-4B, 34 layers, 1,088 tokens, sequence parallel (160 rows per chip, K/V all-gather per layer) |
-| One denoise step | 12.3 ms | 34 expert layers on 64 rows (50 actions + pad), every chip |
-| Full forward | 104.8 ms | vision + prefix + 5 steps |
+| Vision tower | 12.8 ms | SigLIP So400m at 448 px (1,024 patches), one camera per chip; chips 4-7 run padding cameras |
+| Vision + embed prefix | 13.4 ms | + 2×2 pool, projector, text embedding, state, all-gather of image tokens |
+| Language-model prefix | 27.2 ms | Gemma3-4B, 34 layers, 1,088 tokens, sequence parallel (160 rows per chip, K/V all-gather per layer) |
+| One denoise step | 8.8 ms | 34 expert layers on 64 rows (50 actions + pad), every chip; residual stream width-sharded (padded to 1280) |
+| Full forward | 84.2 ms | vision + prefix + 5 steps |
 
 16-chip pipeline (`test_pcc_pi07_pipeline16.py`, one traced run, timed per row):
 
 | Stage | Time | How it runs |
 |---|---|---|
-| Row 0: vision + prefix + K/V send | 44.5 ms | as above on the 1×8 row; K/V concat + socket send ≈ 1 ms |
-| Row 1: 5 denoise steps | 58.9 ms | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 11.8 ms/step) |
-| End to end | 103.3 ms | |
+| Row 0: vision + prefix + K/V send | 39.1 ms | as above on the 1×8 row; per-layer K/V socket sends over 2 fabric links |
+| Row 1: 5 denoise steps | 40.0 ms | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 8.0 ms/step) |
+| End to end | 79.1 ms | |
 
 **Reading it:** the denoise step is a 34-layer chain whatever the chip count, and its ops are kernel-bound at 64 rows, so
-moving the expert to its own row gives only ~1 ms over the 1×8 mesh today. The 16-chip layout pays off for throughput
-(row 0 can start the next inference while row 1 denoises). The denoise (≈ 59 ms) is now the bigger half; see
+moving the expert to its own row gives ~5 ms over the 1×8 mesh today. The 16-chip layout pays off for throughput
+(row 0 can start the next inference while row 1 denoises). The denoise (≈ 40 ms) is still the bigger half; see
 `post_mortem.md` for the per-op profiles.
