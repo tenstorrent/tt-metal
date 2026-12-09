@@ -29,6 +29,8 @@ void kernel_main() {
     constexpr auto ta_q = TensorAccessorArgs<9>();
     constexpr auto ta_v = TensorAccessorArgs<ta_q.next_compile_time_args_offset()>();
     constexpr auto ta_o = TensorAccessorArgs<ta_v.next_compile_time_args_offset()>();
+    // V's head index = kv head + VH0 (VH0 > 0: K and V in one [1, 2 * n_kv, S, Dh] tensor, V in the upper heads)
+    constexpr uint32_t VH0 = get_compile_time_arg_val(ta_o.next_compile_time_args_offset());
     constexpr uint32_t CPR = Ht / NJ, NCOMB = RQ * CPR;  // combiners per row, per block
 
     uint32_t a = 0;
@@ -82,7 +84,7 @@ void kernel_main() {
     const auto acc_v = TensorAccessor(ta_v, v_addr, tbv);
     cb_reserve_back(cb_v, KC * Ht);
     {
-        const uint32_t n = KC * Ht, base = (h * St + kt0) * Ht, pv = get_write_ptr(cb_v);
+        const uint32_t n = KC * Ht, base = ((h + VH0) * St + kt0) * Ht, pv = get_write_ptr(cb_v);
         uint32_t i = rot % n;
         for (uint32_t k = 0; k < n; ++k) {
             noc_async_read_page(base + i, acc_v, pv + i * tbv);

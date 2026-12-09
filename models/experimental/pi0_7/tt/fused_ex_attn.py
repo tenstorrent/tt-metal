@@ -104,6 +104,7 @@ def fused_ex_attn(
     out_dtype=ttnn.bfloat16,
     fidelity=ttnn.MathFidelity.HiFi2,
     exp_approx=True,
+    v_head0=0,
     memory_config=None,
 ):
     """q [1, n_q, M, Dh], k / v [1, n_kv, S, Dh] (bf16 or bf8), mask [1, 1, (n_q/n_kv)*M or M, S] additive (rows of the
@@ -116,7 +117,9 @@ def fused_ex_attn(
     """
     dev = q.device()
     _, n_q, M, D = (int(x) for x in q.shape)
-    n_kv, S = int(k.shape[1]), int(k.shape[2])
+    # v_head0 > 0: k and v are one [1, 2 * n_kv, S, Dh] tensor (K heads first, V from head v_head0 = n_kv)
+    n_kv, S = (v_head0 or int(k.shape[1])), int(k.shape[2])
+    assert not v_head0 or (k is v and int(k.shape[1]) == 2 * v_head0)
     rep, mt, ht, st = n_q // n_kv, M // 32, D // 32, S // 32
     rows = rep * mt
     rq = rows // split
@@ -176,7 +179,7 @@ def fused_ex_attn(
             _desc(
                 "ex_attn_writer.cpp",
                 cset,
-                [kc, ht, st, C, nj, rq, 0, 1, rows, *_ta(q), *_ta(v), *_ta(out)],
+                [kc, ht, st, C, nj, rq, 0, 1, rows, *_ta(q), *_ta(v), *_ta(out), v_head0],
                 wr,
                 ttnn.WriterConfigDescriptor(),
             ),

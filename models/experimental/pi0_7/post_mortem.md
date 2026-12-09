@@ -1104,3 +1104,32 @@ for the K/V gather (`PI07_KV_CHUNKS`, 0 = op default).
 What's left in the gather: merging K and V into one gather would save ~12 us per layer (0.4 ms) but needs head
 offsets in the fused q/k/RoPE kernel and the attention kernel. The bandwidth part can only be hidden, not cut, and
 the layer's chain (qkv -> K/V -> attention -> MLP -> next layer's qkv) leaves nothing independent to overlap with.
+
+### 2026-12-09: K and V in one all-gather (16-chip 56.0 -> 55.5 ms, row 0 32.6 -> 32.1)
+
+The fused q/k norm + RoPE kernel can now write K and V into one [1, 8, 160, 256] tensor (V in heads 4-7; the host
+just computes different destination pages), so the prefix gathers [K | V] in one all-gather (113 us vs 2 × 62.6 us
+with `chunks_per_sync=4`, from the sweep above). The prefix attention kernel reads V from heads `v_head0..` of the same
+tensor (one compile-time offset in `ex_attn_writer.cpp`); the expert's trimmed K / V for the 16-chip sends are the
+same two DRAM slices as before, now taken from the merged tensor. `PI07_KV_MERGED=0` restores two gathers.
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip end to end | 56.0 ms | **55.5 ms** | 0.99918 (new noise 0.99930), unchanged |
+| 16-chip row 0 | 32.6 ms | **32.1 ms** | |
+| 16-chip throughput mode | 33.7 ms | 33.7 ms | |
+| 1×8 | 64.9 ms | **64.5 ms** | 0.99949, per-layer K/V PCC identical |
+
+Checked and dropped this round:
+
+| Try | Result |
+|---|---|
+| **Vision on 2 chips per camera, revisited** with direct-write sockets inside the row-0 mesh (`SigLIPPairSP`, kept in `pi07_logs/vision_pair_sp_2026-12-09/`): chip i owns half i % 2 of camera i // 2 (512 patches), the pair swaps its bf8 LN1 output (0.6 MB) every layer, each chip attends 512 queries over [own \| partner] keys (key order is irrelevant without a position bias, so all chips run one program), 2×2 pooling stays inside each half and the image-token all-gather then yields the 4 cameras in order | correct and slightly more accurate than one camera per chip (image tokens vs HF 0.968-0.975 vs 0.952-0.969), but **14.0 vs 13.8 ms**: compute drops to 11.1 ms, the swap costs 2.9 ms (53.6 us per direction; only 2 fabric links between neighbours, 3 connections are refused). The two directions run one after the other because each send waits for its receiver's buffer advertisement and one mesh queue orders the ops (the reverse order deadlocks). At 512 rows the matmuls do not halve (FC2 57 -> 44 us, SDPA 127 -> 95). A combined send + receive op could overlap the directions (~1.2-1.5 ms net), but both directions would then share the fabric worker channels |
+| Custom head split / concat (`generic_op` tile permutes on 120 cores) for SigLIP | exact, 47 -> 16 / 17 -> 7 us against the stock ops as π0.5 runs them, but pi0.7 already sets the head-split knobs (`QWEN_NLP_CREATE_HEADS_HEAD_SPLIT` ...): stock is 18 / 8 us there, so 3 us per layer. Archived next to the prototype above. (The earlier SigLIP profile without those knobs overstated the head split.) |
+| SigLIP SDPA: fast exp; chunks 32 × {128, 256, 512, 1024}, 64 × {128, 1024} | exp no change (not exp-bound); every chunk choice slower than 64 / 256 (32-row chunks +3.5 ms) |
+| Early K/V sends on their own sub-device (cores (0..3, 9)) | the first full-grid op already fails (`Programs must be executed on a single sub-device`: the vision position-embedding add, then many 120-core ops in shared π0.5 code). Events, which could order the send after its producer, are refused during trace capture, so the send kernel would also need a global-semaphore wait |
+
+16-chip device profile (raw `cpp_device_perf_report.csv`; tracy's op report can't place the single-device socket ops):
+the row-0 chips run 31.4 ms of kernels in a 32.3 ms span (kernel-bound); denoise stage 0 waits 32.3 ms for its first
+K/V, then takes 8 more receives of ~70 us + `fill_cache` 10.5 us each (0.65 ms) before step 0; one expert layer is
+~118 us of kernels; a hop between stages is ~80 us all in.

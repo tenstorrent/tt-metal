@@ -152,6 +152,8 @@ class TtPi07:
         # sequence-parallel prefix attention with the same kernel on the gathered (untrimmed) K/V, exact exp
         # (tt/fused_ex_attn.py; 152 -> 74 us per layer with the head concat, PCC vs torch 0.99977 -> 0.99994)
         self.fused_pattn = os.environ.get("PI07_FUSED_PATTN", "1") == "1"
+        # K and V of the sequence-parallel prefix in one tensor, gathered by one all-gather (needs the fused kernels)
+        self.kv_merged = self.sp and self.fused_qk and self.fused_pattn and os.environ.get("PI07_KV_MERGED", "1") == "1"
         # PI07_PREFIX_KV_BF8=1: the sequence-parallel prefix writes its K/V in bf8: the gather, the attention and the
         # 16-chip K/V sends move half the bytes (16-chip 60.3 -> 59.3 ms, actions PCC 0.99920 -> 0.99921)
         self.prefix_kv_dtype = ttnn.bfloat8_b if os.environ.get("PI07_PREFIX_KV_BF8", "1") == "1" else ttnn.bfloat16
@@ -682,8 +684,13 @@ class TtPi07:
                 head_dim=cfg.head_dim,
                 eps=cfg.eps,
                 kv_dtype=self.prefix_kv_dtype,
+                kv_merged=self.kv_merged,
             )
-            kv, (kg, vg) = self._gather_kv(k, v, untrimmed=True)
+            if self.kv_merged:  # k is v: one [1, 2 * n_kv, 160, Dh] tensor, gathered in one op
+                kv, kg = self._gather_kv_merged(k)
+                vg = kg
+            else:
+                kv, (kg, vg) = self._gather_kv(k, v, untrimmed=True)
             if kv_only:
                 return None, kv
             kt = -(-self.prefix_len // (12 * 32)) * 12  # attended key tiles: 12 chunks over the real keys (36 of 40)
@@ -700,6 +707,7 @@ class TtPi07:
                     nj=4,
                     exp_approx=False,
                     out_dtype=self.sp_act_dtype,
+                    v_head0=cfg.num_kv_heads if self.kv_merged else 0,
                     memory_config=mc,
                 )
                 return self._linear(a, L["o"]), kv
@@ -781,6 +789,16 @@ class TtPi07:
         end = lambda t: (1, t.shape[1], self.prefix_len, t.shape[3])  # noqa: E731
         trimmed = tuple(ttnn.slice(t, (0, 0, 0, 0), end(t), memory_config=dram) for t in kv)
         return (trimmed, kv) if untrimmed else trimmed
+
+    def _gather_kv_merged(self, kv):
+        """_gather_kv(untrimmed=True) for K and V in one [1, 2 * n_kv, rows, Dh] tensor: one all-gather instead of two
+        (113 vs 2 x 63 us on 1x8). Returns ((K, V) trimmed to the prefix in DRAM, the gathered [K | V] tensor)."""
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        gm = ttnn.L1_MEMORY_CONFIG if os.environ.get("PI07_KV_GATHER_L1", "1") == "1" else dram
+        g = ttnn.all_gather(kv, 2, memory_config=gm, **_ccl_kwargs("kv"))
+        n, d = self.cfg.num_kv_heads, self.cfg.head_dim
+        trimmed = tuple(ttnn.slice(g, (0, h, 0, 0), (1, h + n, self.prefix_len, d), memory_config=dram) for h in (0, n))
+        return trimmed, g
 
     def _geglu(self, x, mc):
         """up * gelu(gate) from the expert's [up | gate] matmul output"""

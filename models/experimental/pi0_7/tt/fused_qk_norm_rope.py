@@ -44,19 +44,27 @@ def fused_qk_norm_rope(
     v_out=None,
     row_off=0,
     kv_dtype=ttnn.bfloat16,
+    kv_merged=False,
 ):
     """qkv [1,1,M,(n_q+2*n_kv)*head_dim] (tile, interleaved) -> q [1,n_q,M,head_dim], k, v [1,n_kv,M,head_dim].
 
     q_w / k_w: [1,1,head_dim] norm weights (row 0 of each tile is used). cos / sin_signed: [1,1,M,head_dim].
     k_out / v_out: optional [1,n_kv,R,head_dim] buffers (bf16 or bf8) written at rows [row_off, row_off + M) (row_off % 32 == 0);
-    otherwise new L1 tensors of kv_dtype. Returns (q, k, v)."""
+    otherwise new L1 tensors of kv_dtype. kv_merged: K and V go to one new [1, 2*n_kv, M, head_dim] tensor (V in heads
+    n_kv..), returned as both k and v. Returns (q, k, v)."""
     dev = qkv.device()
     M, W = int(qkv.shape[-2]), int(qkv.shape[-1])
     assert W == (n_q + 2 * n_kv) * head_dim and M % 32 == 0 and head_dim % 64 == 0 and row_off % 32 == 0
     mt, ht, nt = M // 32, head_dim // 32, W // 32
     L1 = ttnn.L1_MEMORY_CONFIG
     q = ttnn.allocate_tensor_on_device(ttnn.Shape([1, n_q, M, head_dim]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, L1)
-    if k_out is None:
+    if kv_merged:
+        assert k_out is None
+        k_out = v_out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 2 * n_kv, M, head_dim]), kv_dtype, ttnn.TILE_LAYOUT, dev, L1
+        )
+        row_off = 0
+    elif k_out is None:
         k_out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, n_kv, M, head_dim]), kv_dtype, ttnn.TILE_LAYOUT, dev, L1)
         v_out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, n_kv, M, head_dim]), kv_dtype, ttnn.TILE_LAYOUT, dev, L1)
         row_off = 0
@@ -91,7 +99,8 @@ def fused_qk_norm_rope(
             wr[x][y] = [q.buffer_address(), (h * mt + r) * ht, 0]
         else:
             dst = k_out if mode == 1 else v_out
-            wr[x][y] = [dst.buffer_address(), (h * rt + ro + r) * ht, mode]
+            hd = h + n_kv if kv_merged and mode == 2 else h
+            wr[x][y] = [dst.buffer_address(), (hd * rt + ro + r) * ht, mode]
         cp[x][y] = [mode]
 
     def cb(idx, n, dtype=ttnn.bfloat16):
