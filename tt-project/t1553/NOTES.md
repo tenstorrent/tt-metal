@@ -69,17 +69,53 @@ are the hedgehog start picture, static camera).
 So HyperFlow has it too, on one seed of three; base H3 at 50 steps on 4 clips of 6 (one more has the 4-frame
 pattern instead); Flash on every clip (13 of 13 at 243 frames, always frames 52 + 24k).
 
-## Authors' own clips (job `step1553d`, running)
+## Authors' own clips (job `step1553d`, rc 0)
 
-No authors'-code CPU clip with a pan exists here. The model card's sample videos do: 14 mp4 in
+No authors'-code CPU clip with a pan exists here. The model card's sample videos: 14 mp4 in
 `MiniMaxAI/MiniMax-H3` `assets/` (made by the authors, 24 fps, 243 / 192 / 124 frames, 1344x768 and 2560x1440),
-fetched to `/home/smarton/fasth3/data/t1553/authors/assets/`. `step1553d` runs `fold1553.py` (frame-difference
-series folded by 24, needs no steady pan; five of our clips first as known yes and no cases) and `step1553.py`
-on the 768p ones. Outputs: `/home/smarton/fasth3/data/t1553/fold.json`, `/home/smarton/fasth3/data/t1553/authors.json`,
+fetched to `/home/smarton/fasth3/data/t1553/authors/assets/`. None has a steady pan (median step 0.05-0.3 px;
+r2va 1.6 px), so `step1553.py` cannot read them; `fold1553.py` (frame-difference ratio r folded by 24) can.
+Outputs: `/home/smarton/fasth3/data/t1553/fold.json`, `/home/smarton/fasth3/data/t1553/authors.json`,
 log `tt-project/state/runs/5899/step1553d.log`.
 
-## Next
+| clip | frames | top phase, median r, frames over 1.25 | next phase r | read |
+| --- | --- | --- | --- | --- |
+| ours FLsc1O45 (known yes) | 243 | 4, 1.31, 8/9 (52 ... 220) | 1.01 | yes |
+| ours HF8mo243s43 (known yes) | 243 | 21, 1.44, 9/10 (45 ... 237) | | yes |
+| ours H50cam1s0 (known yes) | 243 | 9, 1.49, 8/9 (57 ... 225) | | yes |
+| ours HF8mo243s44, H50cam1s17 (known no) | 243 | 1.05 and 1.15, 0 frames | | no |
+| A_t2va, A_t2va_2k | 243 | 1.05 and 1.04, 1/10 and 0/10 | 1.02 | no |
+| A_h3_direct_768p | 243 | 17, 1.28, 5/10 | 1.08 | weaker yes: r at 65, 89, ..., 209 = 1.16, 1.34, 1.23, 1.33, 1.63, 1.76, 1.43; clean before frame 65 |
+| A_h3_direct_2k | 243 | 0, 1.08, 1/10 | 1.06 | no (phase 17: only 137 and 209 stand out) |
+| A_i2va, A_i2va_2k, A_fl2va (one scene) | 192 | every 4th frame high (1.4-1.85), the one after it 0.13-0.2 | | a 4-frame pattern, not a 24-frame one |
+| A_i2va_direct_768p, _2k | 192 | 1.18 and 1.22, 3/8 and 3/7 | 1.17 | no clear phase |
+| A_r2va, _2k, _direct, A_ref2va | 124 | 1.07-1.17, at most 2/5 | 1.05-1.16 | too short and slow to tell |
 
-- Read `step1553d` (rc file `tt-project/state/runs/5899/step1553d.rc`). If an authors' clip shows a 24-frame
-  long step: the base model's weights make it, on their code too. If none has a pan or a clear fold: say so.
-- Step 4: name the stage, write result.json, `ttp obligation receipt o569`.
+`region1553.py` on A_h3_direct_768p (a person on a ship's bridge, light streaks in the window, no pan): at frame
+161 the ratio is 1.9-2.2 in 9 of 12 cells of a 3x4 grid, at 209 1.25-2.2 in all 12, at 185 uneven (0.8-6.6).
+Strip: `/home/smarton/fasth3/data/t1553/authors-h3direct768-f183-186.jpg`. A hint that the authors' code makes
+it too (same period, same clean first 2.5 s), not a proof: the scene's own light pulses could do it.
+
+## Step 4, the stage
+
+No stage of our pipeline loses a frame. The doubled step is in the motion the transformer generates:
+- the lossless decoded frames have it exactly as the mp4 (all nine clips), the mp4 has 243 frames at even stamps;
+- nothing in the pipeline has a 24-frame period (17 frames per 5 latents, decode chunks of 17 frames, rotary
+  time without a period), and the long steps sit off the chunk grid and off the latent grid;
+- base H3 at 50 steps has it on 4 of 6 pan clips, HyperFlow 8 on 1 of 4, through the same packing, transformer
+  code, decode and export, with a phase that changes with seed and prompt; other clips of theirs are clean;
+- Flash has it on 13 of 13 clips at 243 frames, always at 52 + 24k (60, 84, 108 at 124 frames), dense and with
+  the speed defaults alike;
+- LightX2V 4: clean on the one 5 s clip that exists; no 10 s pan clip of it exists.
+Posted as the `FIRST:` note at 20:13 EST 12-08.
+
+Not settled: whether the weights make it under the authors' code too (likely: one authors' sample shows a
+weaker form) or our transformer port adds it. Not explained: why the first 2 s are always clean, why Flash's
+phase is fixed. Untested guess for the cause: training video converted from 25 to 24 frames a second by
+dropping one frame each second.
+
+## Next (a task of its own)
+
+A CPU reference render with the authors' code of a text-alone pan prompt (Flash 6, the "mo" or sc1 prompt,
+5 s = 124 frames is enough: ours shows 60, 84, 108 there), read with `step1553.py` and `fold1553.py`.
+Has it: nothing to fix in our port. Clean: compare our transformer with it forward by forward.
