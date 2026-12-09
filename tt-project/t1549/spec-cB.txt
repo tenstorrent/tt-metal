@@ -1,0 +1,7 @@
+ID=t1549-cB
+TASK=t1549
+CONFIG=t1549-B
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1549
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1549/tt-project/t1549/run1549b.sh B 570 warmvae,ref:off:1:h,ref:default:1:h,o:off:1:h,o:default:1:h,render,st:off:2,st:default:2,m10:off:3:h,m10:default:3:h,ref:sdpa:1,ref:attn:1,ref:ff:1 -

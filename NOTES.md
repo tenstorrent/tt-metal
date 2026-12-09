@@ -212,3 +212,28 @@
      `landed: <full sha>`, one note to sulphur (commit, key, off value, requests covered, seconds), obligation
      receipt o569. Miss: land nothing, proposal with rows, seconds and pairs.
   5. Write-ups: darker read (partial arms name the op group or say not known), accuracy method.
+
+## State 23:30 EST 12-08 (run 5989) — read this first
+
+- The blx04 pause is off (box-health passed 23:18 EST; the coordinator's chat line of 23:17 EST lifts the hold).
+- ltx-rt had moved to 14036f3c9c2f (chroma_ramp.py + one test in test_decode_order_minimax_h3.py). Land head rebased:
+  `812a786166db5ae973c5f24864285547a5bfd3d8` on branch `ttp/t1549-land` (worktree `../t1549-land`), NOT on origin/ltx-rt.
+  Same patch (patch-id 3ba4d7543c968b05, the one the review passed). CPU tests: 209 passed (the 3 files; log
+  state/runs/5989/out/clip-1.log). Tree copy `/home/smarton/fasth3/data/t1549/tree-812a786166db`; run1549b.sh and
+  chain1549b.sh point at it (commit fcfb72d14f16).
+- Job B = chain cB, submitted 23:20 EST: blx04 broker job 341 (preemptable, 600 s), behind jobs 338-340 of other
+  FastH3 tasks. Detached as `chain1549b`: rc file `state/runs/5989/chain1549b.rc`, log `state/runs/5989/chain1549b.log`;
+  chain state `tt-project/t1549/cB.{state,log,results,ran,done}`. Output `/home/smarton/fasth3/data/t1549/out/B/`.
+  This was the task's second and last device job (cap 2).
+- `ttp checks --detach --target origin/ltx-rt` started on 812a786166db in ../t1549-land (runs on the spill host):
+  result with `ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/5989`.
+- Next steps, in order (steps 2-5 of the 21:30 EST list above stand):
+  1. `ttp detach --check state/runs/5989/chain1549b.rc`; read `tt-project/t1549/cB.results` and out/B/*.json:
+     L1 crcs (ref off 02a7562c, default d1e73dfa; o off e9df60f2, default 68f6c408), warmvae.json, render.json
+     (decode.programs_added 0), m10 seconds, the three partial arms (darker read).
+  2. st rows: `TTP_TASK_ID=1549 tt-project/harness/bin/fasth3-cpu python_env/bin/python -I
+     tt-project/worktrees/t1549/tt-project/t1549/post1549.py st dir=/home/smarton/fasth3/data/t1549/out/B
+     what="Mystic, static camera, seed 44, 4 s"` (from the project root; add still=X,Y,192 if no window is found).
+  3. Judge L1-L3. Hold: in ../t1549-land `ttp push --detach` (rebase first if ltx-rt moved; the patch is one commit),
+     then `ttp note "landed: <full sha> ..."`, the note to sulphur, `ttp obligation receipt o569`, result.json with
+     `no_push` (the code went through the land branch) and the `message` for the chat. Miss: land nothing, proposal.
