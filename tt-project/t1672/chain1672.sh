@@ -150,6 +150,11 @@ job() { # <n> <tag> <budget> <arms>
     fi
     break
   done
+  if ! grep -q "job $tag starts" $D/jobs-$tag.log 2> /dev/null; then
+    # the lock was never taken (a stop or a host reboot during the wait): nothing ran, so no record
+    say "job $n: ended rc $r before the lock was taken: not on record"
+    return 9
+  fi
   echo "tag=$tag arms=$4 rc=$r start=$s end=$(date +%s) last=$(tail -n 1 $D/jobs-$tag.log | cut -c1-200)" > $D/job-$n.result.tmp
   mv -f $D/job-$n.result.tmp $D/job-$n.result
   say "job $n ($tag, $4) rc $r"
@@ -166,10 +171,13 @@ end() {
 }
 job 1 t1672-j1 570 h
 r=$?
+[ $STOP = 0 ] || { say "stop asked: the chain ends here (a job not on record runs at the next launch)"; exit 7; }
 case $r in 0 | 7) ;; *) end "job 1 ended $r: no further job" 6 ;; esac
 job 2 t1672-j2 570 oh
 r=$?
+[ $STOP = 0 ] || { say "stop asked: the chain ends here (a job not on record runs at the next launch)"; exit 7; }
 case $r in 0 | 7) ;; *) end "job 2 ended $r: no further job" 6 ;; esac
 job 3 t1672-j3 570 ho
 r=$?
+[ $STOP = 0 ] || { say "stop asked: the chain ends here (a job not on record runs at the next launch)"; exit 7; }
 case $r in 0 | 7) end "DONE three jobs" 0 ;; *) end "job 3 ended $r" 6 ;; esac

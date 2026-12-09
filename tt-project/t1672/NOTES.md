@@ -56,3 +56,16 @@ branch (4bf18ea1f153 over main 87a83b29395d), both on one box inside one lock ho
 5. result.json: `message` under 800 characters, cells rule, trees-ready, jobs, table, differences,
    no_push "a table and notes only"; `ttp obligation receipt o569`; close ledger #8768 if the lane files
    are removed, else leave it to expire; `tp-commit --check` clean.
+
+## Run 6414 (17:11 EST 12-09, after the project host's reboot at 17:02 EST)
+- chain1672b died with the reboot while it waited for the yyz2-d30u08 lock: no device job had run. Its
+  job-1.result (rc 143, lock wait) and log are set aside in /home/smarton/fasth3/data/t1672/chain/cut-by-reboot/.
+- chain1672.sh changed: a job whose lock was never taken leaves no record (return 9, or exit 7 on a stop), and a
+  stop ends the chain instead of running through to "DONE three jobs".
+- Relaunched 17:12 EST: `ttp detach chain1672c --resumable` (log tt-project/state/runs/6414/chain1672c.log,
+  rc tt-project/state/runs/6414/chain1672c.rc). The lane did not reboot (up 22 h, 32 chips); prepare and the
+  import check passed again (17:13 EST).
+- 17:13 EST: the chain got the lock at once, but the job body refused to open (exit 75, nothing opened): the chips
+  were held by a process of Quad's tray test (/mnt/raid/smarton/traytest-land-9af668cd-d30u08-1209T2031, job.sh
+  since 15:34 EST, its reliability.sh --stop started 17:13 EST). The chain tries again every 60 s (3 h limit).
+- Next: as in "Next" above, with the log and rc of run 6414.
