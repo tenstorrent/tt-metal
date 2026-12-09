@@ -11,7 +11,7 @@ C=$(git -C $G rev-parse --verify "${1:?our commit}^{commit}") || exit 3
 HIS=/home/smarton/fasth3/data/t1445/tree-4bf18ea1f153; MAIN=/home/smarton/fasth3/data/t1642/main-87a83b29395d
 JIT=/home/smarton/fasth3/data/t1642/jit-a
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
-RS=(nice -n 19 ionice -c2 -n7 rsync -a --partial --timeout=120 --rsync-path="nice -n 19 ionice -c2 -n7 rsync" -e "$SSH")
+RS=(nice -n 19 ionice -c2 -n7 rsync -az --partial --timeout=120 --rsync-path="nice -n 19 ionice -c2 -n7 rsync" -e "$SSH")
 # the lane's one shared connection stalls now and then (16:04 EST 12-09: broken pipe in the first minute): three tries
 rs() { local i; for i in 1 2 3; do "${RS[@]}" "$@" && return 0; say "rsync try $i failed (rc $?)"; sleep 20; done; return 1; }
 say() { echo "[stage1672] $(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
@@ -27,14 +27,19 @@ rs $W $A:$F/ || { say "our tree: rsync failed"; exit 3; }
 say "our tree $TR is on $A"
 rs $HIS $A:$F/t1672/ || { say "his tree: rsync failed"; exit 3; }
 say "his tree is on $A"
-rs --exclude=/.git --exclude=/docs --exclude=/tech_reports $MAIN $A:$F/t1672/ || { say "main: rsync failed"; exit 3; }
+# main without what his tree brings (models, tests) and what no run reads; the compiler folder apart, with the lane's
+# own copy of it as the base for every file that is the same (the two differ: 1464 files against 1432)
+X=(); for d in .git docs tech_reports models tests tt-train infra .github runtime/sfpi; do X+=(--exclude=/main-87a83b29395d/$d); done
+rs "${X[@]}" $MAIN $A:$F/t1672/ || { say "main: rsync failed"; exit 3; }
+rs --copy-dest=$F/build-a29b7b89691c/runtime/sfpi/ $MAIN/runtime/sfpi/ $A:$F/t1672/main-87a83b29395d/runtime/sfpi/ ||
+  { say "main's compiler folder: rsync failed"; exit 3; }
 say "his prebuilt main is on $A"
-rs -z --compress-choice=zstd $JIT/ $A:$F/t1672/jit/ || { say "kernel cache: rsync failed"; exit 3; }
-say "his kernel cache is on $A"
+# his kernel cache (6.9 G, 47,795 files) is not copied: the lane's one connection gave 0.26 MiB/s at 16:16 EST 12-09.
+# His tree compiles its kernels on the lane in the first job (TT_METAL_CACHE=<lane>/t1672/jit, empty at the start).
 $SSH $A "set -e; cd $F/t1672/dit/minimax-h3
 for l in text_encoder vae_decoder_t7_h16_w16_pxdenorm audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3 \
   transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9 vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44; do
   test -e $F/cache/dit/minimax-h3/\$l; ln -sfn $F/cache/dit/minimax-h3/\$l \$l; done
-cat $F/t1672/tree-4bf18ea1f153/COMMIT | cut -c1-12; ls $F/t1672/jit; du -sh $F/t1672/main-87a83b29395d $F/t1672/jit | tr '\n' ' '
+cat $F/t1672/tree-4bf18ea1f153/COMMIT | cut -c1-12; du -sh $F/t1672/main-87a83b29395d | tr '\n' ' '; nproc
 date > $F/t1672/DONE-stage1672" < /dev/null || { say "the links or the listing failed"; exit 3; }
 say "DONE"
