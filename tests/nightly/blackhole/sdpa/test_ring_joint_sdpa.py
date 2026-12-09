@@ -7746,6 +7746,7 @@ def run_ring_joint_non_causal(
     k_chunk_size,
     kv_dtype=ttnn.bfloat16,
     use_attention_sink=False,
+    sink_range=(-4.0, 12.0),
     program_config_kwargs=None,
     inputs=None,
     check_rows=None,
@@ -7755,7 +7756,7 @@ def run_ring_joint_non_causal(
     sp, tp = mesh_config.sp_size, mesh_config.tp_size
     nh, sq = heads_per_chip * tp, local_seq * sp
     logical_n = sq - pad_rows
-    head_dim = 128
+    head_dim = 128 if inputs is None else inputs[0].shape[-1]
     mesh_device = runtime.mesh_device
     torch.manual_seed(1234)
     if inputs is None:
@@ -7763,7 +7764,7 @@ def run_ring_joint_non_causal(
     Q, K, V = inputs
     sink = None
     if use_attention_sink:
-        sink = torch.linspace(-4.0, 12.0, nh).reshape(1, nh, 1, 1) / head_dim**-0.5  # the op takes sink / scale
+        sink = torch.linspace(*sink_range, nh).reshape(1, nh, 1, 1) / head_dim**-0.5  # the op takes sink / scale
 
     tp_dim = 1 if tp > 1 else None
 
@@ -7929,6 +7930,37 @@ def test_ring_joint_attention_fixed_max_accuracy(
         run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"fixed_max": float(c)}, **case)
         with expect_error(RuntimeError, "out of range"):
             run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"fixed_max": 100.0}, **case)
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+@pytest.mark.parametrize(
+    "head_dim, qk_value, sink_range",
+    ci_cases([{"d192": (192, None, (-4.0, 12.0)), "sink_overflow": (128, 2.734375, (89.1, 89.1))}], set()),
+)
+def test_ring_joint_attention_fixed_max_edge_cases(head_dim, qk_value, sink_range):
+    """sink_overflow: every scaled score is 84.6 (c = 85) and scale * sink = 89.1, past the exp range."""
+    nh, sq = 4 * MESH_CONFIG.tp_size, 1024 * MESH_CONFIG.sp_size
+    torch.manual_seed(1234)
+    q, k, v = (torch.randn(1, nh, sq, head_dim) for _ in range(3))
+    if qk_value is not None:
+        q, k = torch.full_like(q, qk_value), torch.full_like(k, qk_value)
+        v = torch.randn(1, nh, 1, head_dim).expand_as(v).contiguous()
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        run_ring_joint_non_causal(
+            runtime,
+            MESH_CONFIG,
+            heads_per_chip=4,
+            local_seq=1024,
+            pad_rows=0,
+            q_chunk_size=128,
+            k_chunk_size=512,
+            use_attention_sink=True,
+            sink_range=sink_range,
+            program_config_kwargs={"fixed_max": float(math.ceil(score_bound(q, k)))},
+            inputs=(q, k, v),
+        )
     finally:
         close_ring_joint_sdpa_runtime(runtime)
 
