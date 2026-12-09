@@ -13,7 +13,7 @@
 // A core visits seg0_count pages from seg0_page, then seg1_count pages from seg1_page; each segment starts run_pos
 // pages into its group run. Two segments cover a contiguous run rotated by a bank-stagger offset ([start + offset,
 // end) then [start, start + offset)), or a run that crosses from one group into the next. The host
-// (aten_typecast_program_descriptor.py -> core_segments) guarantees seg0_count >= 1.
+// (aten_typecast_planner.cpp -> core_segments) guarantees seg0_count >= 1.
 //
 // group and skip are core-uniform compile-time args ("walk_group" / "walk_skip"), so the contiguous walk (skip 0)
 // compiles to a plain page increment: no run bookkeeping on the 1-tile-per-core latency path.
@@ -23,6 +23,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "aten_typecast_args.hpp"
 
 namespace aten_typecast {
 
@@ -31,17 +32,17 @@ class PageWalk {
     static_assert(group >= 1, "a bank group holds at least one bank");
 
 public:
-    // The walk words, at runtime-arg indices [first_arg, first_arg + NUM_ARGS) in both kernels:
-    // seg0_page, seg0_count, seg0_run_pos, seg1_page, seg1_count, seg1_run_pos.
-    static constexpr uint32_t NUM_ARGS = 6;
+    // The walk words, at runtime-arg indices [first_arg, first_arg + NUM_ARGS) in both kernels, in walk_word order
+    // (aten_typecast_args.hpp, the slots the program factory writes).
+    static constexpr uint32_t NUM_ARGS = walk_word::COUNT;
 
     explicit PageWalk(uint32_t first_arg) :
-        page_(get_arg_val<uint32_t>(first_arg)),
-        left_(get_arg_val<uint32_t>(first_arg + 1)),
-        run_pos_(get_arg_val<uint32_t>(first_arg + 2)),
-        next_page_(get_arg_val<uint32_t>(first_arg + 3)),
-        next_left_(get_arg_val<uint32_t>(first_arg + 4)),
-        next_run_pos_(get_arg_val<uint32_t>(first_arg + 5)) {
+        page_(get_arg_val<uint32_t>(first_arg + walk_word::SEG0_PAGE)),
+        left_(get_arg_val<uint32_t>(first_arg + walk_word::SEG0_COUNT)),
+        run_pos_(get_arg_val<uint32_t>(first_arg + walk_word::SEG0_RUN_POS)),
+        next_page_(get_arg_val<uint32_t>(first_arg + walk_word::SEG1_PAGE)),
+        next_left_(get_arg_val<uint32_t>(first_arg + walk_word::SEG1_COUNT)),
+        next_run_pos_(get_arg_val<uint32_t>(first_arg + walk_word::SEG1_RUN_POS)) {
         ASSERT(left_ >= 1 && run_pos_ < group && next_run_pos_ < group);
     }
 

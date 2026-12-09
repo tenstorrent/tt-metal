@@ -52,7 +52,6 @@ void kernel_main() {
     constexpr uint32_t walk_group = get_named_compile_time_arg_val(WALK_GROUP_NAME);
     constexpr uint32_t walk_skip = get_named_compile_time_arg_val(WALK_SKIP_NAME);
     using Walk = aten_typecast::PageWalk<walk_group, walk_skip>;
-    static_assert(Walk::NUM_ARGS == walk_word::COUNT, "walk words out of sync with aten_typecast_args.hpp");
     constexpr uint32_t walk_first_arg = reader_rt::WALK;  // per-core runtime args: num_blocks, walk
     const Noc noc;                                        // this RISC's default NoC: the one the page reads issue on
 
@@ -77,7 +76,7 @@ void kernel_main() {
         // else: block 0, trid 1, at the CB region start.
         const uint32_t cb_start = get_write_ptr(cb_input_tiles);  // before any push: the CB region's start
         dataflow_kernel_lib::set_read_trid(noc, 1);               // tags every read below until changed
-        read_page(get_arg_val<uint32_t>(walk_first_arg), cb_start);
+        read_page(get_arg_val<uint32_t>(walk_first_arg + walk_word::SEG0_PAGE), cb_start);
 
         num_blocks = get_arg_val<uint32_t>(reader_rt::NUM_BLOCKS);
         block_tiles = get_common_arg_val<uint32_t>(reader_common::BLOCK_TILES);

@@ -58,6 +58,13 @@ void validate_output_spec(const AtenTypecastParams& attrs, const AtenTypecastInp
         expected);
 }
 
+// The program runs on x's device with the output's address in it; the cache key holds no device, so a hit checks too.
+void validate_output_device(const AtenTypecastInputs& t) {
+    TT_FATAL(
+        !t.output.has_value() || t.output->device() == t.input.device(),
+        "aten_typecast: output_tensor must be on x's device");
+}
+
 // Each core reads page p of x before it writes page p of out (reader -> compute -> writer on one core, the same walk),
 // so sharing x's buffer is safe only when a page of out is exactly the page of x (equal page sizes).
 void validate_in_place(const AtenTypecastInputs& t) {
@@ -102,12 +109,14 @@ AtenTypecastDeviceOperation::program_factory_t AtenTypecastDeviceOperation::sele
 void AtenTypecastDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     check_tile_layout(tensor_args.input);
+    validate_output_device(tensor_args);
     validate_output_spec(attrs, tensor_args);
     validate_in_place(tensor_args);
 }
 
 void AtenTypecastDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& /*attrs*/, const tensor_args_t& tensor_args) {
+    validate_output_device(tensor_args);
     validate_in_place(tensor_args);
 }
 
