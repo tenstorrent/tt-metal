@@ -36,26 +36,16 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /workspace
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: LD_LIBRARY_PATH
-        value: /workspace/build/lib
-      - name: TEST_DATA_DIR
-        value: /workspace/data
-      - name: ENABLE_CI_ONLY_TT_TRAIN_TESTS
-        value: '1'
-      - name: GTEST_TOTAL_SHARDS
-        value: '4'
-      - name: GTEST_SHARD_INDEX
-        value: '0'
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /workspace
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      LD_LIBRARY_PATH: /workspace/build/lib
+      TEST_DATA_DIR: /workspace/data
+      ENABLE_CI_ONLY_TT_TRAIN_TESTS: '1'
+      GTEST_TOTAL_SHARDS: '4'
+      GTEST_SHARD_INDEX: '0'
     steps:
       - id: extract
         kind: shell
@@ -106,26 +96,16 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /workspace
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: LD_LIBRARY_PATH
-        value: /workspace/build/lib
-      - name: TEST_DATA_DIR
-        value: /workspace/data
-      - name: ENABLE_CI_ONLY_TT_TRAIN_TESTS
-        value: '1'
-      - name: GTEST_TOTAL_SHARDS
-        value: '4'
-      - name: GTEST_SHARD_INDEX
-        value: '1'
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /workspace
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      LD_LIBRARY_PATH: /workspace/build/lib
+      TEST_DATA_DIR: /workspace/data
+      ENABLE_CI_ONLY_TT_TRAIN_TESTS: '1'
+      GTEST_TOTAL_SHARDS: '4'
+      GTEST_SHARD_INDEX: '1'
     steps:
       - id: extract
         kind: shell
@@ -176,26 +156,16 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /workspace
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: LD_LIBRARY_PATH
-        value: /workspace/build/lib
-      - name: TEST_DATA_DIR
-        value: /workspace/data
-      - name: ENABLE_CI_ONLY_TT_TRAIN_TESTS
-        value: '1'
-      - name: GTEST_TOTAL_SHARDS
-        value: '4'
-      - name: GTEST_SHARD_INDEX
-        value: '2'
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /workspace
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      LD_LIBRARY_PATH: /workspace/build/lib
+      TEST_DATA_DIR: /workspace/data
+      ENABLE_CI_ONLY_TT_TRAIN_TESTS: '1'
+      GTEST_TOTAL_SHARDS: '4'
+      GTEST_SHARD_INDEX: '2'
     steps:
       - id: extract
         kind: shell
@@ -246,26 +216,16 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /workspace
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: LD_LIBRARY_PATH
-        value: /workspace/build/lib
-      - name: TEST_DATA_DIR
-        value: /workspace/data
-      - name: ENABLE_CI_ONLY_TT_TRAIN_TESTS
-        value: '1'
-      - name: GTEST_TOTAL_SHARDS
-        value: '4'
-      - name: GTEST_SHARD_INDEX
-        value: '3'
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /workspace
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      LD_LIBRARY_PATH: /workspace/build/lib
+      TEST_DATA_DIR: /workspace/data
+      ENABLE_CI_ONLY_TT_TRAIN_TESTS: '1'
+      GTEST_TOTAL_SHARDS: '4'
+      GTEST_SHARD_INDEX: '3'
     steps:
       - id: extract
         kind: shell
