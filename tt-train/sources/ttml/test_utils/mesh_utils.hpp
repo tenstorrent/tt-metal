@@ -34,8 +34,19 @@ inline ::testing::AssertionResult check_mesh_suite_name(const tt::tt_metal::dist
         return ::testing::AssertionSuccess();
     }
     const std::string suite = info->test_suite_name();
-    const std::string expected = shape.dims() == 2 ? fmt::format("Mesh{}x{}", shape[0], shape[1]) : std::string("Mesh");
-    if (suite.starts_with(expected) || suite.starts_with("Galaxy")) {
+    if (suite.starts_with("Galaxy")) {
+        return ::testing::AssertionSuccess();
+    }
+    // Only a 2D mesh has a Mesh<rows>x<cols> name, so any other mesh can run only on Galaxy.
+    if (shape.dims() != 2) {
+        return ::testing::AssertionFailure() << fmt::format(
+                   "Suite {} opens a {} mesh, which is not 2D, so its name must start with Galaxy for a multi-device CI "
+                   "job to run it",
+                   suite,
+                   shape);
+    }
+    const std::string expected = fmt::format("Mesh{}x{}", shape[0], shape[1]);
+    if (suite.starts_with(expected)) {
         return ::testing::AssertionSuccess();
     }
     return ::testing::AssertionFailure() << fmt::format(
