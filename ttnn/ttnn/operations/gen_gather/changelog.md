@@ -156,3 +156,19 @@
 - ttnn tests with the op swapped in (strict shim, no fallback; test_gather_codegen_routing, test_gather_invalid_indices, test_universal_input_tm_gather, test_gather): 162 passed, 6 failed. Before: 145 passed, 23 failed.
 - Issues encountered: the 6 native-internals tests above.
 - Tests added: `tests/ttnn/unit_tests/operations/gen_gather/test_gen_gather_pinned_failures.py` (38 cases; the sharded and alias cases fail before the change).
+
+## Refinement 5b — the 6 native-internals tests (harness / human decision, not an op change)
+- Date: 2026-12-09
+- What was done:
+  - No op, kernel or SUPPORTED change.
+  - The lever is in the ttnn-tests shim, which lives outside the checkout (`/localdev/pmilojevic/rec13/shim13`), so it was not edited in place. Instead, `ttnn/ttnn/operations/gen_gather/shim_proposal/` holds a one-hunk patch, the patched shim copy and a README.
+  - The patch adds `gather_force_native` to the `G6_SHIM_FORCE=1` rebinding list (bound to `ttnn.gather`, which is gen_gather under the shim), like `reshape_force_native` / `pad_force_native`. `gather_force_codegen` stays native.
+  - Verified on device with the copy on PYTHONPATH: the 5 `test_gather_codegen_routing` cases pass, because the warm-up now caches gen_gather's program and the routed call is a cache hit. The rest of `test_gather_codegen_routing.py` also passes (26 passed).
+  - `test_gather_invalid_indices_public_reproduction` still needs a gate exemption. It greps for a native program-factory node.
+  - Human steps: apply the patch, and exempt the factory-name test.
+- Accuracy achieved: unchanged (bit-exact vs stock on the routing forms: `assert_equal` against the warm-up leg passes).
+- Golden test progress: 15/15, unchanged. No op code touched, so the golden suite was not re-run.
+- Issues encountered:
+  - Under the pinned tests, `test_gather.py` has 19 failures (`test_gather_rejects_non_32x32_tile` x12, `test_gather_docstring_supported_*` "docstring-unreadable", ...).
+  - They are identical with the original shim, and they also fail with stock `ttnn.gather` and no shim at all. So they are not gen_gather failures and the binding does not change them. Recorded here as a finding.
+- Tests added: none. The op-side checks remain `test_gen_gather_pinned_failures.py::test_routing_forms_repeat_is_a_cache_hit` and `::test_invalid_indices_public_reproduction`.

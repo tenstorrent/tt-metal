@@ -121,7 +121,7 @@ Pick and verify the split from `ttnn/ttnn/operations/examples/master.md` (`split
   - `test_gather_invalid_indices_public_reproduction` asserts a `GatherCodegenProgramFactoryInterleaved` node in the graph capture.
 - In the op's own terms both hold: a repeat of the same call form is a gen_gather cache hit, and valid positions match stock (pinned in `test_gen_gather_pinned_failures.py`). See Refinement 5b.
 
-### [ ] Refinement 5b — the 6 native-internals tests (harness / human decision, not an op change)
+### [x] Refinement 5b — the 6 native-internals tests (harness / human decision, not an op change)
 
 **Type**: bug fix
 
@@ -132,3 +132,8 @@ Pick and verify the split from `ttnn/ttnn/operations/examples/master.md` (`split
 No Python-side lever exists in the op. ttnn exposes no per-dispatch cache bypass (only `disable_and_clear_program_cache`, which would wipe the user's cache), and calling a native op is forbidden. An agent attempt cannot finish this. It needs the shim change or an exemption in the gate.
 
 **Done when**: the shim binds `gather_force_native` to the op (routing tests pass) and the factory-name test is exempted, or both are accepted as exempt.
+
+**Outcome**: no op change. The agent side is done; two human steps remain: (1) apply `shim_proposal/g6_shim_gather_force_native.patch` to the external shim (outside the checkout, so the agent could not write it), and (2) exempt `test_gather_invalid_indices_public_reproduction` in the gate.
+- With the patched shim (strict, no fallback, `G6_SHIM_FORCE=1`), all 5 `test_gather_codegen_routing` cases and the rest of that file pass on device.
+- The factory-name test still fails, as expected: it can pass only with a native op.
+- `test_gather.py` + `test_universal_input_tm_gather.py`: 241 passed, 19 failed. The same 19 fail with the original shim and with stock and no shim, so they are unrelated to gen_gather and to this binding.

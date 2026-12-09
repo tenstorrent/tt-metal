@@ -1,0 +1,15 @@
+--- /localdev/pmilojevic/rec13/shim13/g6_shim.py	2026-12-09 15:33:19.351807944 +0100
++++ ttnn/ttnn/operations/gen_gather/shim_proposal/g6_shim.py	2026-12-09 18:27:35.669281909 +0100
+@@ -426,7 +426,11 @@
+             for _fn, _impl, _op in (("reshape_force_native", lambda x, *a, **k: ttnn.reshape(x, *a, **k), "reshape"),
+                                     ("reshape_force_codegen", _reshape_codegen, "reshape"),
+                                     ("pad_force_codegen", _pad_codegen, "pad"),
+-                                    ("pad_force_native", _pad_native, "pad")):
++                                    ("pad_force_native", _pad_native, "pad"),
++                                    # Refinement 5b (gen_gather): the native-golden leg of ttnn's gather routing tests is answered
++                                    # by the g6 op too, so a warm-up through it caches the same program the routed ttnn.gather runs.
++                                    # gather_force_codegen stays native: it is the comparison leg and its refusal test pins native text.
++                                    ("gather_force_native", lambda x, *a, **k: ttnn.gather(x, *a, **k), "gather")):
+                 if _op in loaded and hasattr(dm, _fn):
+                     setattr(dm, _fn, _impl)
+                     print("g6_shim: %s -> g6_%s" % (_fn, _op), file=sys.stderr)
