@@ -39,7 +39,7 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
-from helpers.test_config import BootMode
+from helpers.test_config import BootMode, TestConfig
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -329,6 +329,21 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
         boot_mode=boot_mode,
     )
     if is_perf:
+        if pool_type == ReducePool.Max:
+            # PerfConfig never writes the stimuli, so GMPOOL would read a zero SrcB scaler.
+            write_runtimes_to_L1 = configuration.write_runtimes_to_L1
+
+            def write_runtimes_and_stimuli():
+                write_runtimes_to_L1()
+                configuration.variant_stimuli.write(TestConfig.TENSIX_LOCATION)
+
+            configuration.write_runtimes_to_L1 = write_runtimes_and_stimuli
+            # the patched callable has a per-process address, so keep it out of the variant hash
+            configuration.VARIANT_HASH_SKIP = (
+                *configuration.VARIANT_HASH_SKIP,
+                "write_runtimes_to_L1",
+                "VARIANT_HASH_SKIP",
+            )
         configuration.run(perf_report)
         return
 
