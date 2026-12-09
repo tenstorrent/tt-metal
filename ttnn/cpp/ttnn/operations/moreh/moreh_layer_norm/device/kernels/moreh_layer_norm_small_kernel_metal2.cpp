@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "moreh_layer_norm_stats.hpp"
+#include "experimental/kernel_args.h"
 
 __attribute__((noinline)) uint32_t ln_var_acc(uint32_t cb, uint32_t n, uint32_t level_tiles) {
     const bool two_level = !kFp32Dest && n > level_tiles;
@@ -35,57 +36,94 @@ __attribute__((noinline)) uint32_t ln_var_acc(uint32_t cb, uint32_t n, uint32_t 
 }
 
 void kernel_main() {
-    constexpr uint32_t num_rows_per_core = get_compile_time_arg_val(0);
-    constexpr uint32_t origin_H = get_compile_time_arg_val(1);
-    constexpr uint32_t origin_W = get_compile_time_arg_val(2);
-    constexpr uint32_t num_inner = get_compile_time_arg_val(3);
-    constexpr uint32_t block_size = get_compile_time_arg_val(4);
-    constexpr bool gamma_has_value = get_compile_time_arg_val(5) == 1;
-    constexpr bool beta_has_value = get_compile_time_arg_val(6) == 1;
-    constexpr bool mean_has_value = get_compile_time_arg_val(7) == 1;
-    constexpr bool rstd_has_value = get_compile_time_arg_val(8) == 1;
-    constexpr bool is_lastdim_layernorm = get_compile_time_arg_val(9) == 1;
-    constexpr bool is_groupnorm = get_compile_time_arg_val(10) == 1;
+    constexpr uint32_t num_rows_per_core = get_arg(args::num_rows_per_core);
+    constexpr uint32_t origin_H = get_arg(args::origin_H);
+    constexpr uint32_t origin_W = get_arg(args::origin_W);
+    constexpr uint32_t num_inner = get_arg(args::num_inner);
+    constexpr uint32_t block_size = get_arg(args::block_size);
+    constexpr bool gamma_has_value = get_arg(args::gamma_has_value) == 1;
+    constexpr bool beta_has_value = get_arg(args::beta_has_value) == 1;
+    constexpr bool mean_has_value = get_arg(args::mean_has_value) == 1;
+    constexpr bool rstd_has_value = get_arg(args::rstd_has_value) == 1;
+    constexpr bool is_lastdim_layernorm = get_arg(args::is_lastdim_layernorm) == 1;
+    constexpr bool is_groupnorm = get_arg(args::is_groupnorm) == 1;
 
-    compute_kernel_hw_startup(tt::CBIndex::c_0, tt::CBIndex::c_0, tt::CBIndex::c_16);
+    compute_kernel_hw_startup(dfb::x, dfb::x, dfb::out);
 
-    constexpr auto cb_x = tt::CBIndex::c_0;
+    constexpr auto cb_x = dfb::x;
     DataflowBuffer dfb_x_obj(cb_x);  // input
-    constexpr auto cb_scaler = tt::CBIndex::c_1;
+    constexpr auto cb_scaler = dfb::scaler;
     DataflowBuffer dfb_scaler_obj(cb_scaler);  // scaler
-    constexpr auto cb_eps = tt::CBIndex::c_2;
+    constexpr auto cb_eps = dfb::eps;
     DataflowBuffer dfb_eps_obj(cb_eps);  // epsilon
-    constexpr auto cb_gamma = tt::CBIndex::c_3;
+    // An optional DFB is bound only on its path. Off it, its name aliases a bound DFB, and every use
+    // sits behind a gate that is false there (gamma_has_value, do_mask_h, mean_has_value, ...).
+#ifdef GAMMA_HAS_VALUE
+    constexpr auto cb_gamma = dfb::gamma;
     DataflowBuffer dfb_gamma_obj(cb_gamma);
-    constexpr auto cb_beta = tt::CBIndex::c_4;
+#else
+    constexpr auto cb_gamma = dfb::x;
+    auto& dfb_gamma_obj = dfb_x_obj;
+#endif
+#ifdef BETA_HAS_VALUE
+    constexpr auto cb_beta = dfb::beta;
     DataflowBuffer dfb_beta_obj(cb_beta);
-    constexpr auto cb_mask_h = tt::CBIndex::c_5;
+#else
+    constexpr auto cb_beta = dfb::x;
+    auto& dfb_beta_obj = dfb_x_obj;
+#endif
+#ifdef DO_MASK_H
+    constexpr auto cb_mask_h = dfb::mask_h;
     DataflowBuffer dfb_mask_h_obj(cb_mask_h);  // mask_h
-    constexpr auto cb_mask_w = tt::CBIndex::c_6;
+#else
+    constexpr auto cb_mask_h = dfb::x;
+    auto& dfb_mask_h_obj = dfb_x_obj;
+#endif
+#ifdef DO_MASK_W
+    constexpr auto cb_mask_w = dfb::mask_w;
     DataflowBuffer dfb_mask_w_obj(cb_mask_w);  // mask_w
+#else
+    constexpr auto cb_mask_w = dfb::x;
+    auto& dfb_mask_w_obj = dfb_x_obj;
+#endif
 
-    constexpr auto cb_out = tt::CBIndex::c_16;
+    constexpr auto cb_out = dfb::out;
     DataflowBuffer dfb_out_obj(cb_out);
-    static constexpr auto cb_mean = tt::CBIndex::c_17;
+#ifdef MEAN_HAS_VALUE
+    static constexpr auto cb_mean = dfb::mean;
     DataflowBuffer dfb_mean_obj(cb_mean);
-    static constexpr auto cb_rstd = tt::CBIndex::c_18;
+#else
+    static constexpr auto cb_mean = dfb::out;
+    auto& dfb_mean_obj = dfb_out_obj;
+#endif
+#ifdef RSTD_HAS_VALUE
+    static constexpr auto cb_rstd = dfb::rstd;
     DataflowBuffer dfb_rstd_obj(cb_rstd);
+#else
+    static constexpr auto cb_rstd = dfb::out;
+    auto& dfb_rstd_obj = dfb_out_obj;
+#endif
 
-    static constexpr auto cb_ex = tt::CBIndex::c_24;
+    static constexpr auto cb_ex = dfb::ex;
     DataflowBuffer dfb_ex_obj(cb_ex);  // E[x]
-    constexpr auto cb_xmm = tt::CBIndex::c_25;
+    constexpr auto cb_xmm = dfb::xmm;
     DataflowBuffer dfb_xmm_obj(cb_xmm);  // x - E[x]
-    constexpr auto cb_xmm2 = tt::CBIndex::c_26;
+    constexpr auto cb_xmm2 = dfb::xmm2;
     DataflowBuffer dfb_xmm2_obj(cb_xmm2);
-    constexpr auto cb_xmm2sum = tt::CBIndex::c_27;
+    constexpr auto cb_xmm2sum = dfb::xmm2sum;
     DataflowBuffer dfb_xmm2sum_obj(cb_xmm2sum);
-    constexpr auto cb_var = tt::CBIndex::c_28;
+    constexpr auto cb_var = dfb::var;
     DataflowBuffer dfb_var_obj(cb_var);
-    static constexpr auto cb_recip_std = tt::CBIndex::c_29;
+    static constexpr auto cb_recip_std = dfb::recip_std;
     DataflowBuffer dfb_recip_std_obj(cb_recip_std);  // 1.0/(sqrt(Var[x] + eps))
-    constexpr auto cb_gamma_beta = tt::CBIndex::c_30;
+#if defined(GAMMA_HAS_VALUE) || defined(BETA_HAS_VALUE)
+    constexpr auto cb_gamma_beta = dfb::gamma_beta;
     DataflowBuffer dfb_gamma_beta_obj(cb_gamma_beta);
-    constexpr auto cb_xsum = tt::CBIndex::c_31;
+#else
+    constexpr auto cb_gamma_beta = dfb::out;
+    auto& dfb_gamma_beta_obj = dfb_out_obj;
+#endif
+    constexpr auto cb_xsum = dfb::xsum;
     DataflowBuffer dfb_xsum_obj(cb_xsum);
     constexpr uint32_t kXmmCap = kFp32Dest ? 4u : 8u;
 
@@ -140,7 +178,7 @@ void kernel_main() {
     constexpr uint32_t origin_Ht = (origin_H + TILE_H - 1) / TILE_H;
     constexpr uint32_t origin_Wt = (origin_W + TILE_W - 1) / TILE_W;
 
-    constexpr auto cb_zero = tt::CBIndex::c_8;
+    constexpr auto cb_zero = dfb::zero;
     DataflowBuffer dfb_zero_obj(cb_zero);
     tile_regs_acquire();
     ln_zero_slot(0);
@@ -166,7 +204,7 @@ void kernel_main() {
         ckl::InputTileMapping::Scalar,
         kDataFormatReconfig,
         ckl::TileAddressing::Offset);
-    constexpr uint32_t kTileMeanBits = get_compile_time_arg_val(11);
+    constexpr uint32_t kTileMeanBits = get_arg(args::tile_mean_bits);
     constexpr uint32_t kLevel = ln_level_tiles(num_inner);
     auto ln_masked = [](uint32_t w) {
         return (do_mask_h && need_to_do_mask_h(w, origin_Ht, origin_Wt)) || (do_mask_w && ((w + 1) % origin_Wt == 0));
