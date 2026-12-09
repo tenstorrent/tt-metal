@@ -489,7 +489,7 @@ def test_every_floor_rung_sdpa_chunk_pair_sits_at_a_flash_floor_rung():
 @pytest.mark.parametrize(
     ("cls", "flag", "added"),
     [
-        (MiniMaxH3FlashPipeline, None, (77824, 113664)),
+        (MiniMaxH3FlashPipeline, None, (73728, 77824, 113664)),
         (MiniMaxH3FlashPipeline, "0", ()),
         # Every other model keeps the very tuple it was given, whatever the flag says.
         (MiniMaxH3Pipeline, None, ()),
@@ -520,11 +520,41 @@ def test_a_ladder_gains_the_table_floor_rungs_it_lacks_and_is_itself_without_any
     for anchors in ((), ("first",), ("first", "first_hold"), ("last",)):
         assert [pipeline._select_bucket(n, anchors) for n in tokens] == [76800, 82688, 82688, 82688, 82688]
         assert [pipeline._select_bucket(n, anchors) for n in tokens_15s] == [111616, 120320, 120320, 120320]
-    assert pipeline._request_ladder(()) == served and pipeline._request_ladder(FIRST_LAST) == ladder
+    for anchors in (("first",), ("first", "first_hold"), ("last",)):
+        assert pipeline._request_ladder(anchors) == served
+    assert pipeline._request_ladder(()) == tuple(sorted(served + (73728,)))
+    assert pipeline._request_ladder(FIRST_LAST) == tuple(sorted(served + (77824, 113664)))
     pipeline._force_bucket = 77824
     assert pipeline._select_bucket(1000) == 77824, "warm-up reaches the rung with any request"
     pipeline._force_bucket = None
     # Nothing to add: the rung is there already, or it is not under the top rung (the admission cap stays).
     assert pipeline._ladder_with_floor_rungs(ladder) is ladder
-    short = tuple(rung for rung in served if rung < 77824)
+    short = tuple(rung for rung in served if rung < 73728)
     assert pipeline._ladder_with_floor_rungs(short) is short
+
+
+def _flash_on_the_served_ladder(monkeypatch, flag):
+    monkeypatch.setattr(pf, "is_blackhole", lambda: True)
+    monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+    if flag is not None:
+        monkeypatch.setenv(TABLE_FLOOR_FLAG, flag)
+    pipeline = _built_base_pipeline()
+    pipeline.__class__ = MiniMaxH3FlashPipeline
+    pipeline.bucket_ladder = pipeline._ladder_with_floor_rungs(pipeline.bucket_ladder)
+    return pipeline
+
+
+# 10 s (243 frames) at 1344x768 packs to 73386 tokens and the prompt's; a keyframe picture adds 2024.
+PACKED_10S, KEYFRAME_TOKENS = 73386, 2024
+
+
+@pytest.mark.parametrize(("flag", "rung"), [(None, 73728), ("0", 76800)])
+def test_a_10s_text_request_pads_to_the_text_rung_while_its_prompt_fits(monkeypatch, flag, rung):
+    pipeline = _flash_on_the_served_ladder(monkeypatch, flag)
+    # The measured prompts have 89 and 126 tokens; 342 is the longest that fits.
+    by_prompt = [pipeline._select_bucket(PACKED_10S + prompt) for prompt in (89, 126, 342, 343)]
+    assert by_prompt == [rung, rung, rung, 76800]
+    # Measured on text clips only: a keyframe request of that length keeps the rung it had.
+    for anchors in (("first",), ("first", "first_hold"), ("last",), FIRST_LAST):
+        assert pipeline._select_bucket(PACKED_10S + 89, anchors) == 76800
+    assert 73728 // 8 not in pipeline._table_floor_rows(), "a plain rung: it reads no floor row"
