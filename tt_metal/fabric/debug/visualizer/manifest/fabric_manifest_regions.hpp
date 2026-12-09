@@ -25,6 +25,7 @@
 #include <tt_stl/reflection.hpp>
 
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
@@ -66,12 +67,16 @@ void visit_optional_region(std::string_view path, const std::optional<Region>& r
 template <typename OnRegion>
 void for_each_router_region(const Router& router, OnRegion&& on_region) {
     for (const CreditCounterArray array : enchantum::values<CreditCounterArray>) {
-        const std::string path = fmt::format("credit_counters/{}", visualizer::lower_enum_name(array));
+        const std::string path = fmt::format(
+            "{}/{}", visualizer::get_member_name<&Router::credit_counters>(), visualizer::lower_enum_name(array));
         on_region(std::string_view(path), router.credit_counters.get(array));
     }
-    const auto visit_channel = [&](const auto& channel, const RegionPathChannel& where) {
+    const auto visit_channel = [&]<typename Channel>(const Channel& channel, const RegionPathChannel& where) {
         const std::string channel_path = format_channel_region_path(where);
-        detail::visit_optional_region(channel_path + "/ring_buffer", channel.ring_buffer, on_region);
+        detail::visit_optional_region(
+            fmt::format("{}/{}", channel_path, visualizer::get_member_name<&Channel::ring_buffer>()),
+            channel.ring_buffer,
+            on_region);
         detail::visit_typed_field_regions(channel_path, channel.fields, on_region);
     };
     for (uint32_t vc = 0; vc < router.channels.senders.size(); ++vc) {
@@ -93,7 +98,8 @@ void for_each_router_region(const Router& router, OnRegion&& on_region) {
         }
     }
     detail::visit_typed_field_regions("", router.fields, on_region);
-    detail::visit_optional_region("leftover_l1", router.leftover_l1, on_region);
+    detail::visit_optional_region(
+        visualizer::get_member_name<&Router::leftover_l1>(), router.leftover_l1, on_region);
 }
 
 // Calls `on_area(name, area)` for every area the architecture has, in ArchAreas' member order, which is the order the

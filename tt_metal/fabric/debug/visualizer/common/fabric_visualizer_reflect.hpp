@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <type_traits>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -62,6 +63,46 @@ nlohmann::ordered_json make_struct_members_json(const T& value, MakeMemberJson&&
         },
         value);
     return out;
+}
+
+namespace detail {
+
+// An object of type T that's never built or read: get_member_name takes its members' addresses at compile time, as
+// reflect does to read member names.
+template <typename T>
+extern const T member_lookup_object{};
+
+// The struct a pointer to member is a member of.
+template <typename MemberPointer>
+struct MemberPointerClass;
+template <typename Class, typename Member>
+struct MemberPointerClass<Member Class::*> {
+    using type = Class;
+};
+
+}  // namespace detail
+
+// The reflected name of the member `Member` points to, such as "senders" for &RouterChannels::senders: the key the
+// serializer writes the member under. Code that needs a member's key names the member rather than spelling its key, so
+// a rename fails to compile there, and once fixed, the key follows the member.
+template <auto Member>
+consteval std::string_view get_member_name() {
+    using T = typename detail::MemberPointerClass<decltype(Member)>::type;
+    const T& object = detail::member_lookup_object<T>;
+    const void* const member_address = &(object.*Member);
+    const std::string_view name = [&]<std::size_t... Index>(std::index_sequence<Index...>) {
+        std::string_view found;
+        static_cast<void>(
+            ((static_cast<const void*>(&reflect::get<Index>(object)) == member_address &&
+              (found = reflect::member_name<Index, T>(), true)) ||
+             ...));
+        return found;
+    }(std::make_index_sequence<reflect::size<T>()>{});
+    if (name.empty()) {
+        // Not a constant expression, so a member reflection doesn't see, such as a base class's, fails the build.
+        throw "get_member_name: reflection doesn't see the member";
+    }
+    return name;
 }
 
 // A range's elements as a list, in order, each written by make_element_json(element).

@@ -38,7 +38,9 @@ So a member added to a type is written and read with no serializer edit, as long
 type no rule covers fails the build rather than being written wrongly.
 
 Rules 5 and 7 write through `make_range_elements_json` and `make_struct_members_json` in
-`fabric_visualizer_reflect.hpp`.
+`fabric_visualizer_reflect.hpp`. Code that needs a member's key, such as a path into the JSON, takes it from the same
+header with `get_member_name<&T::member>()`, so its key and the serializer's are one name, and a rename fails to compile
+where the member is named.
 
 ## A `Serializer`
 

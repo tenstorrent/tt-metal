@@ -15,6 +15,16 @@
 namespace tt::tt_fabric::manifest {
 namespace {
 
+// The keys of the members each path goes through, by the model's member names.
+constexpr std::string_view k_meshes_key = visualizer::get_member_name<&ManifestFacts::meshes>();
+constexpr std::string_view k_chips_key = visualizer::get_member_name<&Mesh::chips>();
+constexpr std::string_view k_local_key = visualizer::get_member_name<&Chip::local>();
+constexpr std::string_view k_routers_key = visualizer::get_member_name<&LocalChip::routers>();
+constexpr std::string_view k_channels_key = visualizer::get_member_name<&Router::channels>();
+constexpr std::string_view k_senders_key = visualizer::get_member_name<&RouterChannels::senders>();
+constexpr std::string_view k_receivers_key = visualizer::get_member_name<&RouterChannels::receivers>();
+constexpr std::string_view k_edges_key = visualizer::get_member_name<&Router::intra_chip_downstream_edges>();
+
 // `path`'s parts, between its slashes.
 std::vector<std::string_view> split_path(std::string_view path) {
     std::vector<std::string_view> parts;
@@ -58,7 +68,7 @@ std::string sender_channel_path(const SenderChannelRef& channel) {
 SenderChannelRef parse_sender_channel_path(std::string_view path) {
     const auto parts = split_path(path);
     TT_FATAL(
-        parts.size() == 7 && parts[3] == "channels" && parts[4] == "senders",
+        parts.size() == 7 && parts[3] == k_channels_key && parts[4] == k_senders_key,
         "Fabric manifest: {} is not a sender channel path, such as M0/C7/E0/channels/senders/vc0/ch1",
         path);
     return {
@@ -70,15 +80,16 @@ SenderChannelRef parse_sender_channel_path(std::string_view path) {
 
 std::string format_channel_region_path(const RegionPathChannel& channel) {
     return fmt::format(
-        "channels/{}/{}/{}",
-        channel.is_receiver ? "receivers" : "senders",
+        "{}/{}/{}/{}",
+        k_channels_key,
+        channel.is_receiver ? k_receivers_key : k_senders_key,
         vc_key(channel.vc),
         channel_key(channel.channel));
 }
 
 std::optional<RegionPathChannel> find_region_path_channel(std::string_view path) {
     const auto parts = split_path(path);
-    if (parts.size() < 4 || parts[0] != "channels" || (parts[1] != "senders" && parts[1] != "receivers")) {
+    if (parts.size() < 4 || parts[0] != k_channels_key || (parts[1] != k_senders_key && parts[1] != k_receivers_key)) {
         return std::nullopt;
     }
     const std::optional<uint32_t> vc = find_key_number(parts[2], "vc");
@@ -86,16 +97,16 @@ std::optional<RegionPathChannel> find_region_path_channel(std::string_view path)
     if (!vc.has_value() || !channel.has_value()) {
         return std::nullopt;
     }
-    return RegionPathChannel{.is_receiver = parts[1] == "receivers", .vc = *vc, .channel = *channel};
+    return RegionPathChannel{.is_receiver = parts[1] == k_receivers_key, .vc = *vc, .channel = *channel};
 }
 
 std::string format_edge_region_path(const RegionPathEdge& edge) {
-    return fmt::format("intra_chip_downstream_edges/{}/{}", vc_key(edge.vc), edge_key(edge.number));
+    return fmt::format("{}/{}/{}", k_edges_key, vc_key(edge.vc), edge_key(edge.number));
 }
 
 std::optional<RegionPathEdge> find_region_path_edge(std::string_view path) {
     const auto parts = split_path(path);
-    if (parts.size() < 3 || parts[0] != "intra_chip_downstream_edges") {
+    if (parts.size() < 3 || parts[0] != k_edges_key) {
         return std::nullopt;
     }
     const std::optional<uint32_t> vc = find_key_number(parts[1], "vc");
@@ -107,24 +118,25 @@ std::optional<RegionPathEdge> find_region_path_edge(std::string_view path) {
 }
 
 std::string format_fields_member_region_path(std::string_view owner_path, size_t erisc, std::string_view member) {
-    const std::string fields_path = fmt::format("fields/{}/{}", erisc_key(erisc), member);
+    const std::string fields_path = fmt::format("{}/{}/{}", k_fields_member_name, erisc_key(erisc), member);
     return owner_path.empty() ? fields_path : fmt::format("{}/{}", owner_path, fields_path);
 }
 
 std::optional<uint32_t> find_region_path_erisc(std::string_view path) {
     const auto parts = split_path(path);
-    if (parts.size() < 3 || parts[parts.size() - 3] != "fields") {
+    if (parts.size() < 3 || parts[parts.size() - 3] != k_fields_member_name) {
         return std::nullopt;
     }
     return find_key_number(parts[parts.size() - 2], "erisc");
 }
 
 std::string chip_node_pointer(FabricNodeId node) {
-    return fmt::format("/meshes/{}/chips/{}", mesh_key(node.mesh_id), chip_key(node.chip_id));
+    return fmt::format("/{}/{}/{}/{}", k_meshes_key, mesh_key(node.mesh_id), k_chips_key, chip_key(node.chip_id));
 }
 
 std::string router_node_pointer(const RouterRef& router) {
-    return fmt::format("{}/local/routers/{}", chip_node_pointer(router.node), router_key(router.key));
+    return fmt::format(
+        "{}/{}/{}/{}", chip_node_pointer(router.node), k_local_key, k_routers_key, router_key(router.key));
 }
 
 }  // namespace tt::tt_fabric::manifest

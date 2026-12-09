@@ -10,12 +10,23 @@
 #include <string>
 #include <string_view>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 // One part of the manifest refers to a router or a sender channel elsewhere by its path, e.g. "M0/C7/E0": its mesh,
 // chip and router keys (fabric_manifest_names.hpp). The writer writes each path below and the reader parses it back,
-// so each pair must stay inverses.
+// so each pair must stay inverses. A path's fixed parts, such as "channels/senders", are the model's member names
+// (visualizer::get_member_name), so they're the keys the serializer writes those members under.
 namespace tt::tt_fabric::manifest {
+
+// The key of every typed fields block: the member name a router's, a sender or receiver channel's and an edge's
+// `fields` share. Region paths and the manifest's field sets find the blocks by it.
+inline constexpr std::string_view k_fields_member_name = visualizer::get_member_name<&Router::fields>();
+static_assert(
+    visualizer::get_member_name<&SenderChannel::fields>() == k_fields_member_name &&
+        visualizer::get_member_name<&ReceiverChannel::fields>() == k_fields_member_name &&
+        visualizer::get_member_name<&DownstreamEdge::fields>() == k_fields_member_name,
+    "Every fields block has the same key, which region paths and the manifest's field sets find it by");
 
 // Paths: the reference strings stored as values in the manifest. A router's is its mesh, chip and router keys, e.g.
 // "M0/C7/E0"; a chip's is the first two of those, e.g. "M0/C7"; a sender channel's is its router's path, then
