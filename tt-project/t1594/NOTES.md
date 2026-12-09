@@ -93,3 +93,15 @@ Next steps:
 2. Start it as `chain1594e` (probe1594.sh names it), post the ROWS line (CPU only so far), hand off `waiting`.
 3. On the wake: read `/home/smarton/fasth3/data/t1594/ROWS.txt`, judge, write PROOF.txt, `ready1594.sh put`,
    post `READY: yyz2-d26u08`, `ttp obligation receipt o634`.
+
+## Hand-off of run 6024 at 01:20 EST 12-09: waiting
+
+- Detached `chain1594e` (run folder tt-project/state/runs/6024; started with T1594_REMIND_AT=1796798700, 01:45 EST):
+  reads the chips under the lock every 2 minutes (`job1594.sh chips` now counts the chips whose firmware answers;
+  01:17 EST: PCI 32, device nodes 32, firmware answers on 1), sends Quad the text of
+  /home/smarton/fasth3/data/t1594/REMIND.txt once after 01:45 EST (log chain/remind.log there), gives up after 5 h
+  (exit 6), and once 32 answer builds the Flash leaves (exit 4 on failure) and renders the proof clip (exit 5).
+- Wait probe: tt-project/t1594/probe1594.sh (the chain's end, or a reminder that was not sent).
+- Last 20 log lines of the failed job b1-060759: tt-project/t1594/b1-060759-tail.txt.
+- Still open at the wake: `adapters1594.rc` and DONE-adapters; ROWS, PROOF.txt, `ready1594.sh put`, the READY
+  post, `ttp obligation receipt o634`. First job after READY: task 1561's checks (coordinator, 01:10 EST).
