@@ -1,4 +1,53 @@
-# Task 1656 notes (state of 2026-12-09 12:26 EST, run 6342). Read this first.
+# Task 1656 notes (state of 2026-12-09 13:17 EST, end of run 6342). Read this first.
+
+## STATE 13:17 EST (this section wins over the older ones below)
+Done on the device (yyz2-d30u08, tree 6cee4bafa804, first + last hedgehog ex4, 1344x768, 243 frames, seeds 44 42 43):
+- c1 job k1656c11-172001 12:20:00-12:26:43 EST rc 0: base + fac. Seconds in post/SEC-c1.txt (call, 1-min load):
+  base 14.958 / 14.732 / 14.822 s (load 36-44), fac 14.551 / 14.292 / 14.316 s (load 17-18); mean 14.837 -> 14.386 =
+  0.45 s saved; forward 2.133/2.152/2.158 -> 2.069/2.084/2.086 s. Loads differ between the arms: say so.
+- c2 jobs k1656c21-180000 (wide, 146 s, rc 0) and k1656c22-180406 (ff1): the ssh route dropped during both ff1 runs
+  (rc 255 = "ssh: connect to host 127.0.0.1 port 2251: Connection refused", route down), but the ff1 job ran on on
+  the lane: wide and ff1 clips of all three seeds exist on the lane and are packed (pack-c2.log PACK_END rc=0);
+  their json records are on blx04. No SEC-c2.txt yet (the chain was stopped before post).
+- Twin: fl1656t-base seed 44 on yyz2-c21u08 (job k1656t1-172823) equals fl1656c-base seed 44 of yyz2-d30u08 on all
+  five sha256 (post/TWIN-t.txt: MATCH). yyz2-c21u08 is OUT for device jobs until the coordinator says it is back
+  (update 13:12 EST, Quad's tray test, about 4 h from 13:00 EST).
+- No fur row yet. Why: the yyz2 tunnel gives about 0.25 MB/s a stream (ten or more streams share it) and drops;
+  a clip's frames are 156 MB and the old route moved each twice (lane -> blx04 -> yyz2-c31u02). c1's seed 44 frames
+  failed to arrive after 3 tries (12:59 EST).
+Route change (commit 4dbc43afe19c, drivers): picture rows run IN PLACE on the lane under its exclusive lock, frames
+never leave the lane. `rowslane1656.sh <lane> <ARM> <BASE> <case>` (exit 7 = run again, 75 = occupancy says stay
+off); chain option `INPLACE1656=1` (no pack, only small files fetched, pic = rows in place). d30u08 has no checks
+venv: the lane's own venv python is used; ffmpeg is pushed once from blx04's cache
+(/home/smarton/fasth3/data/t1656/rows1656/ffmpeg, 194 MB) into /mnt/raid/smarton/fasth3-t1656 on the lane.
+The in-place mode has NOT finished a run yet: the hold timeout, --stop and the ordered fetch are unproven.
+
+RUNNING (detached, run dir /home/smarton/fasth3/tt-metal/tt-project/state/runs/6342):
+- `rl1656fac3`: rowslane1656.sh yyz2-d30u08 fl1656c-fac fl1656c-base ex4s-n243-f6-e (--retry 3 --retry-rc 7); at
+  13:15 EST pushing ffmpeg (5 rsync streams). Log also in
+  /home/smarton/fasth3/data/t1656/rows1656/fl1656c-fac-vs-fl1656c-base.lane/rows.log.
+  Result: post/QUAL-fl1656c-fac-vs-fl1656c-base.txt + post/fl1656c-fac-vs-fl1656c-base/ (look pages).
+- `c1656b`: after1656.sh waits for rl1656fac3.rc (at most 40 min), then
+  `INPLACE1656=1 BOX1656=yyz2-d30u08 chain1656.sh c2 pic c3 pic` (c2's clips exist -> records, SEC-c2.txt; rows of
+  fac, wide, ff1 in place; c3 = qkv job about 150 s; its rows).
+  retry_when: ttp detach --check <run dir>/c1656b.rc
+- Stopped by me at 13:13 EST: `c1656` (old route, was fetching 936 MB of c2 frames) and `r1656fac`.
+
+ON WAKE (in order):
+1. `fasth3-run-state` if compacted; `cat <run dir>/rl1656fac3.rc c1656b.rc`; tail both logs (cut -c1-250).
+   A failed in-place run: read its last 20 lines and first error; fix rowslane1656.sh/rows1656.sh (mv a temp over),
+   relaunch the pair by hand. If the lane's lock wait passes 15 min: f201 route of the 13:12 EST update (twin first).
+2. Per pair (fac, wide, ff1; qkv): chest crops by eye per seed FIRST (post/<pair>/ look pages: softer/same/sharper
+   at f8, f24, written down), then `tt-project/t1656/scatter1656.py --allow tt-project/t1656/ALLOW-rule.json
+   post/QUAL-<arm>-vs-fl1656c-base.txt`; rule 4 of PICTURE-RULE.txt.
+3. One `ttp note "FIRST: ..."`: fur f8, f24 per arm against the rule (0.11 / 0.03 a seed), seconds per arm with the
+   1-min load (SEC-c1.txt, SEC-c2.txt).
+4. Arm that holds -> six seeds both cells on yyz2-d30u08 with INPLACE1656=1 (RUN-1656.txt line 4), seconds rows both
+   arms in one job; then land from the fold branch (sizes: fac 314, ff1 346, wide 431 added lines; over 400 needs a
+   `why this size:` line the spec lacks -> note + blocked, or trim). None holds -> proposal with pairs, name the layer.
+5. Cleanup step 7 (c21u08 only when it is back; d30u08: undo1656.sh + rm /mnt/raid/smarton/fasth3-t1656 there;
+   c31u02: /mnt/raid/smarton/fasth3-t1656 and close its ledger entry). `ttp obligation progress o569` every 2 h.
+
 
 ## RUNNING NOW (launched 12:11 EST, run 6342)
 - Cheap checks chain on yyz2-d30u08 (yyz2-c21u08 was held by task 1660): detached `c1656`,
