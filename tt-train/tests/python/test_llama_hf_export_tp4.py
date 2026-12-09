@@ -12,7 +12,7 @@ mesh open for theirs.
 
 import ml_dtypes
 import pytest
-from test_llama_safetensors_loader import (
+from llama_safetensors_helpers import (
     VOCAB,
     assert_same_tensors,
     e2e_config,
