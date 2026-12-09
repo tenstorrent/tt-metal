@@ -31,7 +31,7 @@
 #include "tt_metal/fabric/physical_system_discovery.hpp"
 #include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/experimental/fabric/physical_grouping_descriptor.hpp>
+#include "tt_metal/fabric/physical_grouping_descriptor.hpp"
 #include "tt_metal/fabric/physical_descriptor_builder.hpp"
 #include <yaml-cpp/yaml.h>
 #include "tt_metal/fabric/fabric_host_utils.hpp"
