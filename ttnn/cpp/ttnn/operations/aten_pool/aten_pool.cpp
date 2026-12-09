@@ -11,14 +11,12 @@
 #include <fmt/format.h>
 
 #include "device/aten_pool_device_operation.hpp"
-#include "device/aten_pool_planner.hpp"
 
 namespace ttnn {
 
 namespace {
 
 using operations::aten_pool::AtenPoolParams;
-using operations::aten_pool::pooled_size;
 using operations::aten_pool::PoolMode;
 
 [[noreturn]] void value_error(const std::string& message) { throw std::invalid_argument(message); }
@@ -36,6 +34,16 @@ std::string join_values(const Values& values) {
 std::string seq(const std::vector<int64_t>& v) { return fmt::format("({})", join_values(v)); }
 
 std::vector<uint32_t> to_u32(const std::vector<int64_t>& v) { return {v.begin(), v.end()}; }
+
+// Python's `_out_size(n, k, s, p, d, ceil_mode) >= 1` on the caller's int64 values. Python's ints are unbounded, so the
+// sum is taken in 128 bits: in int64, d (k - 1) and n + 2 p overflow on values the caster takes. The size is
+// (n + 2 p - d (k - 1) - 1 [+ s - 1 in ceil mode]) // s + 1 with s >= 1, at least 1 exactly when that numerator is
+// >= 0; ceil mode's correction ((o - 1) s >= n + p: o - 1) never takes a size of 1 to 0, as n >= 1 and p >= 0.
+bool has_output(int64_t n, int64_t k, int64_t s, int64_t p, int64_t d, bool ceil_mode) {
+    const __int128 numerator = static_cast<__int128>(n) + (2 * static_cast<__int128>(p)) -
+                               (static_cast<__int128>(d) * (k - 1)) - 1 + (ceil_mode ? s - 1 : 0);
+    return numerator >= 0;
+}
 
 PoolMode parse_mode(const std::string& mode) {
     if (mode == "max") {
@@ -175,7 +183,7 @@ void resolve_geometry(
     if (windowed) {
         for (size_t i = 0; i < nd; ++i) {
             const int64_t n = x_shape[rank - nd + i];
-            if (pooled_size(n, kernel[i], stride_t[i], padding_t[i], dilation_t[i], ceil_mode) < 1) {
+            if (!has_output(n, kernel[i], stride_t[i], padding_t[i], dilation_t[i], ceil_mode)) {
                 value_error(fmt::format(
                     "aten_pool: output size is too small for x {} and geometry ({}, {}, {}, {}, {})",
                     seq(x_shape),

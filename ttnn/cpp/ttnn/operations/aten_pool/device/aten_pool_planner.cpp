@@ -762,10 +762,6 @@ AtenPoolPlan solve(const PlanKey& key) {
 
 }  // namespace planner_detail
 
-int64_t pooled_size(int64_t n, int64_t k, int64_t s, int64_t p, int64_t d, bool ceil_mode) {
-    return planner_detail::out_size(n, k, s, p, d, ceil_mode);
-}
-
 std::vector<uint32_t> pool_output_shape(const std::vector<uint32_t>& x_shape, const AtenPoolParams& attrs) {
     const std::vector<int64_t> shape = planner_detail::output_shape_i64(
         x_shape,

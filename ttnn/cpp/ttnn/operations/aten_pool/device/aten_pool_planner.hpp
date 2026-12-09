@@ -17,9 +17,6 @@
 // it reads no tensor and no device, so its result is memoized on PlanKey.
 namespace ttnn::operations::aten_pool {
 
-// torch's pooling_output_shape for one pooled dim (Python _out_size); may be < 1 on a geometry the entry refuses.
-int64_t pooled_size(int64_t n, int64_t k, int64_t s, int64_t p, int64_t d, bool ceil_mode);
-
 // The output shape torch gives (Python output_shape): x's leading dims, then one size per pooled dim.
 std::vector<uint32_t> pool_output_shape(const std::vector<uint32_t>& x_shape, const AtenPoolParams& attrs);
 
