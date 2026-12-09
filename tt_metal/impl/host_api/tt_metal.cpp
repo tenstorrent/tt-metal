@@ -363,7 +363,7 @@ void DispatchCompiledProgram(
         // them (matches LaunchProgram and the non-emule path below).
         ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
         WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
-        emule::execute_program_emulated(device, program);
+        emule::execute_program_emulated(device, program, kernel_config_buffer);
         return;
     }
 #endif

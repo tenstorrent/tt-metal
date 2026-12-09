@@ -428,7 +428,6 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
 
 #ifdef TT_METAL_USE_EMULE
     if (this->get_target_device_type() == tt::TargetDevice::Emule) {
-        TT_FATAL(kernel_config_buffer == nullptr, "A kernel config buffer is not supported on emulated devices");
         // Co-schedule every program in this workload in one fiber run so cross-chip sender/receiver
         // programs co-run in one scheduler generation and the teleport's fiber wake reaches the
         // parked receiver. Register all (deferred) sequentially (not the thread pool, to avoid a
@@ -449,7 +448,9 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
         tt::tt_metal::emule::MeshDispatchLock dispatch_lock;
         tt::tt_metal::emule::begin_mesh_dispatch();
         for (auto& [coord_range, program] : range_program_map) {
-            dispatch_program(coord_range, program, /*blocking=*/false);  // register only (defer)
+            // Register only (defer).
+            dispatch_program(
+                coord_range, program, /*blocking=*/false, /*per_device_runtime_args=*/nullptr, kernel_config_buffer);
         }
         if (tt::tt_metal::emule::deferred_mesh_dispatch_enabled() && !blocking) {
             // Leave the programs registered so a peer queue's workload can join this generation;

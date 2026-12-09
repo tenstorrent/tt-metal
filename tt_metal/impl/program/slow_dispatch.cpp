@@ -193,8 +193,6 @@ void ConfigureDeviceWithProgram(
     // The block goes in each core type's KERNEL_CONFIG window, except the Tensix kernel binaries when they run from a
     // kernel config buffer. Checked before the allocations below, so a program that does not fit fails without
     // changing allocator or program state.
-    TT_FATAL(
-        kernel_config_buffer == nullptr || !is_emulated, "A kernel config buffer is not supported on emulated devices");
     program.impl().check_kernel_config_fits(&device, kernel_config_buffer);
 
     try {
@@ -368,7 +366,7 @@ void ConfigureDeviceWithProgram(
     }
 #ifdef TT_METAL_USE_EMULE
     if (is_emulated) {
-        emule::write_kernel_text(&device, program);
+        emule::write_kernel_text(&device, program, kernel_config_buffer);
     }
 #endif
 }
@@ -499,7 +497,7 @@ void LaunchProgramAsync(
     if (metal_ctx.get_cluster().get_target_device_type() == tt::TargetDevice::Emule) {
         // Emulated mode always executes synchronously (slow dispatch only): all kernels complete before this
         // function returns.
-        emule::execute_program_emulated(&device, program);
+        emule::execute_program_emulated(&device, program, kernel_config_buffer);
         return;
     }
 #endif
