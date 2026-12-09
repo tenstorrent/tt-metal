@@ -66,14 +66,15 @@ template <
     BroadcastType src_b_bcast_type      = BroadcastType::NONE,
     bool is_int_fpu_en                  = false,
     PackMode pack_mode /*maybe_unused*/ = PackMode::Default,
-    bool acc_to_dest                    = false>
+    bool acc_to_dest                    = false,
+    bool exact_col_bcast                = false>
 inline void _llk_math_eltwise_unary_datacopy_init_wrapper_(
     const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE, const std::uint32_t dst_format = 255)
 {
     static_assert(
         pack_mode == PackMode::Default || pack_mode == PackMode::Untilize || pack_mode == PackMode::Tilize,
         "Wormhole B0 LLK tests: math datacopy init wrapper accepts PackMode::Default, PackMode::Untilize, or PackMode::Tilize (tilize is ignored on WH)");
-    _llk_math_eltwise_unary_datacopy_init_<type, is_fp32_dest_acc_en, src_b_bcast_type, is_int_fpu_en, acc_to_dest>(tensor_shape, dst_format);
+    _llk_math_eltwise_unary_datacopy_init_<type, is_fp32_dest_acc_en, src_b_bcast_type, is_int_fpu_en, acc_to_dest, exact_col_bcast>(tensor_shape, dst_format);
 }
 
 template <bool is_fp32_dest_acc_en /*maybe_unused*/, bool transpose_of_faces = true, bool is_32bit = false>
@@ -112,14 +113,16 @@ template <
     BroadcastType src_b_bcast_type = BroadcastType::NONE,
     bool is_int_fpu_en             = false,
     PackMode pack_mode             = PackMode::Default,
-    bool acc_to_dest               = false>
+    bool acc_to_dest               = false,
+    bool exact_col_bcast           = false>
 inline void _llk_math_eltwise_unary_datacopy_init_wrapper_(
     const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE, const std::uint32_t dst_format = 255)
 {
     static_assert(
         pack_mode == PackMode::Default || pack_mode == PackMode::Tilize,
         "Blackhole LLK tests: math datacopy init wrapper supports PackMode::Default or PackMode::Tilize");
-    _llk_math_eltwise_unary_datacopy_init_<type, is_fp32_dest_acc_en, src_b_bcast_type, is_int_fpu_en, pack_mode, acc_to_dest>(tensor_shape, dst_format);
+    _llk_math_eltwise_unary_datacopy_init_<type, is_fp32_dest_acc_en, src_b_bcast_type, is_int_fpu_en, pack_mode, acc_to_dest, exact_col_bcast>(
+        tensor_shape, dst_format);
 }
 
 template <bool is_fp32_dest_acc_en, bool transpose_of_faces = true, bool is_32bit = false>

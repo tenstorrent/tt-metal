@@ -20,6 +20,10 @@ from loguru import logger
 
 import ttnn
 
+from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.topk_two_level_reference import (
+    block_maxima,
+    normalize,
+)
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_indexer_score import (
     assert_indexer_match,
     to_device,
@@ -775,12 +779,19 @@ def test_indexer_score_ring4_fused_window_past_short_prefix(case_id, heads):
 
 
 @pytest.mark.parametrize("k_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bf16", "bfp8"])
-def test_indexer_score_ring4_fused_program_cache_reuse(k_dtype):
+@pytest.mark.parametrize("q_chunk_size", [64, 32], ids=["one_group_phase", "two_group_phases"])
+@pytest.mark.parametrize("k_chunk_size", [256, 320], ids=["one_maxima_tile", "two_maxima_tiles"])
+def test_indexer_score_ring4_fused_program_cache_reuse(k_dtype, q_chunk_size, k_chunk_size):
     """Two dispatches, identical shapes but different chunk_start/kv_len on the SAME device (2nd is a cache
     hit). chunk_start/kv_len and fused-AG semaphore identity are hash-excluded, so
     override_runtime_arguments must re-apply them; if not, the 2nd dispatch reuses the 1st's frozen offset or
     semaphore addresses. Regression guard for the program-cache stale-runtime-argument bugs (every other test
-    dispatches cold). Both bf16 and production bfp8_b K."""
+    dispatches cold). Both bf16 and production bfp8_b K.
+
+    Each call also writes the block maxima (block_max_output) into its own poisoned buffer, from a valid length of
+    2 * CHUNK_GLOBAL: the first call's (below it) stays untouched, the second's holds the maxima of its returned
+    scores over the valid prefix, and nothing past it. A 32-query chunk gives each core two query groups in turn;
+    compute pools 8 k-tiles' maxima per tile, so a 320 k-chunk spans two (the second partly filled)."""
     heads = 16  # the scalar re-patch is head-independent, so one head count suffices (both dtypes kept)
     t_alloc = 4 * CHUNK_GLOBAL  # room for both chunks' causal windows (global block == CHUNK_GLOBAL)
     submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
@@ -795,7 +806,23 @@ def test_indexer_score_ring4_fused_program_cache_reuse(k_dtype):
         ccl_crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
         alternate_semaphores = [ttnn.create_global_semaphore(submesh, ccl_crs, 0) for _ in range(2)]
 
-        def _score(chunk_start, kv_len, semaphores):  # identical shapes each call -> 2nd is a program-cache hit
+        # Poisoned maxima buffers, one per call: [B, 1, Sq, T/32] per device, SP-sharded like the scores.
+        poison = float(torch.tensor(1e30, dtype=torch.bfloat16))
+        maxima_shape = (q_g.shape[0], 1, q_g.shape[2], t_alloc // 32)
+
+        def _maxima_buffer():
+            return ttnn.from_torch(
+                torch.full(maxima_shape, poison, dtype=torch.bfloat16),
+                device=submesh,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                dtype=ttnn.bfloat16,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensorToMesh(submesh, dim=2),
+            )
+
+        maxima = [_maxima_buffer(), _maxima_buffer()]
+
+        def _score(chunk_start, kv_len, semaphores, block_max):  # identical shapes -> 2nd is a program-cache hit
             out = ttnn.experimental.ring_indexer_score_dsa(
                 q_dev,
                 k_gathered,
@@ -810,18 +837,23 @@ def test_indexer_score_ring4_fused_program_cache_reuse(k_dtype):
                 block_cyclic_sp_axis=SP_AXIS,
                 block_cyclic_chunk_local=QB_SQ,
                 kv_len=kv_len,
-                program_config=glx_config(heads),
+                program_config=ttnn.IndexerScoreProgramConfig(
+                    q_chunk_size=q_chunk_size, k_chunk_size=k_chunk_size, head_group_size=0
+                ),
+                block_max_output=block_max,
+                block_max_from_length=2 * CHUNK_GLOBAL,
             )
             ttnn.synchronize_device(submesh, sub_device_ids=stall_group)
             return ttnn.to_torch(out, mesh_composer=ttnn.ConcatMeshToTensor(submesh, dim=2))
 
         # chunk@0 (cache miss/build) then chunk@CHUNK_GLOBAL (cache HIT -- must re-apply chunk_start + kv_len).
-        out0 = _score(chunk_start=0, kv_len=CHUNK_GLOBAL, semaphores=ccl_semaphores)
+        out0 = _score(chunk_start=0, kv_len=CHUNK_GLOBAL, semaphores=ccl_semaphores, block_max=maxima[0])
         entries_after_first = submesh.num_program_cache_entries()
         out1 = _score(
             chunk_start=CHUNK_GLOBAL,
             kv_len=2 * CHUNK_GLOBAL,
             semaphores=alternate_semaphores,
+            block_max=maxima[1],
         )
         assert (
             submesh.num_program_cache_entries() == entries_after_first
@@ -830,6 +862,13 @@ def test_indexer_score_ring4_fused_program_cache_reuse(k_dtype):
         ref1 = _per_sp_ref(q_g, k_nat[:, :, : 2 * CHUNK_GLOBAL, :], w_g, RING, CHUNK_GLOBAL)
         assert_indexer_match(out0[:, :, :, :CHUNK_GLOBAL], ref0, CHUNK_GLOBAL, CHUNK_GLOBAL, check_neg=True)
         assert_indexer_match(out1[:, :, :, : 2 * CHUNK_GLOBAL], ref1, CHUNK_GLOBAL, 2 * CHUNK_GLOBAL, check_neg=True)
+        got = [ttnn.to_torch(m, mesh_composer=ttnn.ConcatMeshToTensor(submesh, dim=2)).float() for m in maxima]
+        assert (got[0] == poison).all(), "maxima written below block_max_from_length"
+        valid_blocks = 2 * CHUNK_GLOBAL // 32
+        assert torch.equal(
+            normalize(got[1][..., :valid_blocks]), block_maxima(out1, 2 * CHUNK_GLOBAL)
+        ), "maxima differ from the returned scores'"
+        assert (got[1][..., valid_blocks:] == poison).all(), "maxima written past the valid length"
         logger.info(
             f"ring4 fused program-cache reuse (heads={heads}): 2nd chunk_start and semaphore pair re-applied on cache hit"
         )

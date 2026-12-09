@@ -6,6 +6,9 @@
 
 #include <algorithm>
 #include <set>
+#include <tuple>
+
+#include <enchantum/enchantum.hpp>
 
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
@@ -30,6 +33,17 @@ const FabricStaticSizedChannelsAllocator& stock_allocator(const FabricContext& f
     const auto* allocator = dynamic_cast<const FabricStaticSizedChannelsAllocator*>(cfg.channel_allocator.get());
     TT_FATAL(allocator != nullptr, "fabric graph: stock router config has no static-sized channel allocator");
     return *allocator;
+}
+
+void throw_if_any(const char* what, const std::vector<std::string>& problems) {
+    if (problems.empty()) {
+        return;
+    }
+    std::string all;
+    for (const auto& p : problems) {
+        all += "\n  " + p;
+    }
+    TT_THROW("fabric graph: {} {} problem(s):{}", problems.size(), what, all);
 }
 
 std::map<MeshId, ExpressAxis> express_axes(const ControlPlane& control_plane) {
@@ -68,6 +82,41 @@ void check_link_peers(const PhysicalGraph& graph, const ControlPlane& control_pl
     }
 }
 
+// The fabric's inter-domain perimeter ports (unused links leaving the domain), with the planes
+// TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES takes down marked untrained. Where VC2 forwards, the domain's VC2-only
+// links are not perimeter.
+std::vector<PerimeterPort> fabric_perimeter(const FabricContext& fabric_context, bool vc2_forwards) {
+    const auto& rtoptions = fabric_context.get_rtoptions();
+    const auto& control_plane = fabric_context.get_control_plane();
+    const auto& mesh_graph = control_plane.get_mesh_graph();
+    // the mesh graph's ports and, where VC2 forwards, the domain's VC2-only links are not perimeter
+    auto taken = ports_from_mesh_graph(mesh_graph, express_axes(control_plane));
+    if (vc2_forwards) {
+        for (const auto& p : ports_from_domain_links(fabric_context.get_inter_domain_mesh().vc2_links, taken, mesh_graph)) {
+            taken.push_back(p.port);
+        }
+    }
+    auto perimeter = perimeter_ports(
+        unused_links(
+            control_plane,
+            fabric_context.get_cluster(),
+            rtoptions.has_factory_system_descriptor_path() ? rtoptions.get_factory_system_descriptor_path() : ""),
+        taken,
+        mesh_graph,
+        fabric_context.get_fabric_topology());
+    const auto& down_planes = rtoptions.get_fabric_inter_domain_down_planes();
+    for (auto& p : perimeter) {
+        if (p.link_trained && down_planes.contains(p.plane)) {
+            log_warning(
+                tt::LogFabric, "fabric graph: perimeter link {} chan {} plane {} taken down", p.node, p.eth_chan, p.plane);
+            p.link_trained = false;
+        }
+    }
+    // the links taken down move past the live ones
+    number_live_planes_first(perimeter);
+    return perimeter;
+}
+
 }  // namespace
 
 GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) {
@@ -94,25 +143,65 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     // logical: topology and turns
     const auto mgd_ports = ports_from_mesh_graph(control_plane.get_mesh_graph(), express_axis);
     auto ports = with_live_planes(mgd_ports, control_plane);
+    std::vector<ChannelPort> domain_ports;
     if (inter_domain) {
-        perimeter_ = perimeter_ports(
-            unused_links(
-                control_plane,
-                fabric_context.get_cluster(),
-                rtoptions.has_factory_system_descriptor_path() ? rtoptions.get_factory_system_descriptor_path() : ""),
-            mgd_ports,
-            control_plane.get_mesh_graph(),
-            topology);
-        const auto down =
-            std::count_if(perimeter_.begin(), perimeter_.end(), [](const auto& p) { return !p.link_trained; });
-        log_info(tt::LogFabric, "fabric graph: {} perimeter ports, {} untrained", perimeter_.size(), down);
-        for (const auto& p : perimeter_) {
-            if (*p.direction == RoutingDirection::Z) {
-                log_warning(
-                    tt::LogFabric, "fabric graph: no inter-domain router on Z yet: {} chan {}", p.node, p.eth_chan);
+        TT_FATAL(
+            is_2D_topology(topology),
+            "fabric graph: inter-domain needs a 2D fabric, got {}",
+            enchantum::to_string(topology));
+        const bool vc2_forwards = fabric_context.get_builder_context().get_intermesh_vc_config().vc2_forwards;
+        if (vc2_forwards) {
+            domain_ports = ports_from_domain_links(
+                fabric_context.get_inter_domain_mesh().vc2_links, mgd_ports, control_plane.get_mesh_graph());
+            for (const auto& p : domain_ports) {
+                ports.push_back(p.port);
             }
         }
-        const auto open_ports = ports_from_perimeter(perimeter_);
+        perimeter_ = fabric_perimeter(fabric_context, vc2_forwards);
+        const auto down =
+            std::count_if(perimeter_.begin(), perimeter_.end(), [](const auto& p) { return !p.link_trained; });
+        log_info(
+            tt::LogFabric,
+            "fabric graph: {} perimeter ports, {} untrained, {} VC2-only ports",
+            perimeter_.size(),
+            down,
+            domain_ports.size());
+        // a landing feeds its own plane's routers: none on a plane where the chip has other routers but none there (a
+        // chip without routers is its whole domain: a landing only delivers)
+        std::map<FabricNodeId, std::set<uint32_t>> planes;
+        for (const auto& p : ports) {
+            planes[p.node].insert(p.plane);
+        }
+        const bool z_ports_get_routers =
+            stock_z_boundary_router_fits(fabric_context.get_builder_context().get_intermesh_vc_config());
+        const auto is_unroutable_z_port = [&](const PerimeterPort& p) {
+            return *p.direction == RoutingDirection::Z && !z_ports_get_routers;
+        };
+        for (const auto& p : perimeter_) {
+            if (is_unroutable_z_port(p)) {
+                log_warning(
+                    tt::LogFabric,
+                    "fabric graph: no inter-domain router on Z port {} chan {} plane {}: it would reuse the stock "
+                    "inter-mesh boundary router, which needs VC1 or intermesh_vc_disabled",
+                    p.node,
+                    p.eth_chan,
+                    p.plane);
+            }
+        }
+        // a down link keeps its router (it relays, #65596) where its plane has routers on the chip
+        std::vector<PerimeterPort> with_routers;
+        std::copy_if(perimeter_.begin(), perimeter_.end(), std::back_inserter(with_routers), [&](const auto& p) {
+            if (is_unroutable_z_port(p)) {
+                return false;
+            }
+            const auto it = planes.find(p.node);
+            return it == planes.end() || it->second.contains(p.plane);
+        });
+        const auto open_ports = ports_from_perimeter(with_routers);
+        std::set<std::tuple<FabricNodeId, RoutingDirection, uint32_t>> routed;
+        for (const auto& p : open_ports) {
+            routed.emplace(p.node, *p.direction, p.plane);
+        }
         ports.insert(ports.end(), open_ports.begin(), open_ports.end());
         std::vector<internal::InterDomainPort> api_ports;
         api_ports.reserve(perimeter_.size());
@@ -123,17 +212,35 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
                 .direction = *p.direction,
                 .plane = p.plane,
                 .link_trained = p.link_trained,
-                .has_router = p.link_trained && *p.direction != RoutingDirection::Z,
+                .has_router = routed.contains({p.node, *p.direction, p.plane}),
                 .peer_asic = p.peer_asic,
                 .peer_chan = p.peer_chan});
         }
         fabric_context.get_builder_context().set_inter_domain_ports(std::move(api_ports));
     }
-    const WiringOptions options{
+    WiringOptions options{
         .topology = topology,
         .vc_config = fabric_context.get_builder_context().get_intermesh_vc_config(),
         .express_axis = express_axis,
         .wrap_around_meshes = wrap_around_meshes};
+    if (options.vc_config.vc2_forwards) {
+        const auto& domain = fabric_context.get_inter_domain_mesh();
+        check_vc2_planes(ports, domain);
+        options.vc2_directions = vc2_directions(ports, domain);
+        for (const auto& [node, chip] : domain.domain_chip) {
+            log_info(tt::LogFabric, "fabric graph: VC2 domain chip {} is {}", chip, node);
+        }
+        for (const auto& p : domain_ports) {
+            log_info(
+                tt::LogFabric,
+                "fabric graph: VC2-only {} {} plane {} chan {} to {}",
+                p.port.node,
+                enchantum::to_string(*p.port.direction),
+                p.port.plane,
+                p.eth_chan,
+                p.port.peer);
+        }
+    }
     const auto rules = stock_wiring_rules(ports, options);
     auto logical = lower_to_logical(ports, *rules);
     validate(logical, *rules, ValidationLimits{});
@@ -144,6 +251,28 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     mark_ring_entries(channels, options, [&control_plane](const FabricNodeId& node) {
         return make_protected_ring_queries(control_plane, node);
     });
+    // as the router builder decides them
+    const auto deadlock_avoidance = [&](RouterIndex r) {
+        const auto& port = channels.logical.routers[r].port;
+        return port.capability != EdgeCapability::INTERMESH &&
+               fabric_context.need_deadlock_avoidance_support(
+                   control_plane, port.node, control_plane.routing_direction_to_eth_direction(*port.direction));
+    };
+    const auto runs_bubble_flow_control = [&](RouterIndex r, uint32_t vc) {
+        return deadlock_avoidance(r) && builder_config::bubble_flow_control_enabled_on_vc(vc, topology);
+    };
+    // first-level ACKs run exactly where bubble flow control does (ENABLE_FIRST_LEVEL_ACK_VC0 / _VC1)
+    mark_first_level_acks(channels.logical, runs_bubble_flow_control);
+    const auto vc_runs_bubble_flow_control = [&](uint32_t vc) {
+        return builder_config::bubble_flow_control_enabled_on_vc(vc, topology);
+    };
+    throw_if_any(
+        "first-level ACK",
+        first_level_ack_problems(
+            channels.logical, channels.enters_ring, runs_bubble_flow_control, vc_runs_bubble_flow_control));
+    throw_if_any(
+        "bubble flow control",
+        bubble_flow_control_problems(channels.logical, channels.enters_ring, vc_runs_bubble_flow_control));
 
     // physical: addresses from the stock allocator, then the legacy link pairings
     const auto& reference = stock_allocator(fabric_context);
@@ -158,6 +287,13 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     for (const auto& p : perimeter_) {
         perimeter_chans[{p.node, *p.direction}].push_back(p.eth_chan);
     }
+    for (const auto& p : domain_ports) {
+        perimeter_chans[{p.port.node, *p.port.direction}].push_back(p.eth_chan);
+    }
+    throw_if_any(
+        "channel buffer",
+        buffer_overlaps(
+            *graph_, fabric_context.get_builder_context().get_fabric_router_config().channel_buffer_size_bytes));
     graph_->eth_chans = bind_eth_channels(graph_->logical, [&](const FabricNodeId& node, RoutingDirection d) {
         const auto it = perimeter_chans.find({node, d});
         return it != perimeter_chans.end() ? it->second

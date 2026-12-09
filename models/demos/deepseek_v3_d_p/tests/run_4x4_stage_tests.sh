@@ -3,8 +3,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# Run the 4x4-stage test rows on one BH Galaxy tray half: a single [4,4] mesh with SP on the axis-1
-# ring and TP on the axis-0 line, the layout of each 4x4 prefill stage.
+# Run the 4x4-stage test rows on one BH Galaxy tray half: a single [4,4] mesh with a line on axis 0 and a
+# ring on axis 1, the mesh of each 4x4 prefill stage (SP on axis 0, TP on the ring).
 #
 # The rows (ids containing "4x4") need the Galaxy narrowed to one tray half: TT_VISIBLE_DEVICES set to
 # that half's 16 chips and TT_MESH_GRAPH_DESC_PATH naming the [LINE, RING] 4x4 descriptor, which is what
@@ -33,7 +33,7 @@ case "$HALF" in
 esac
 
 TOPO=models/demos/common/prefill/runners/topology_configuration
-BINDING="$TOPO/pipeline_prefill_request_intragalaxy_2rank_4x4_sp1.$(hostname).yaml"
+BINDING="$TOPO/pipeline_prefill_request_intragalaxy_2rank_4x4.$(hostname).yaml"
 if [[ ! -f "$BINDING" ]]; then
   python3 models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py --layout 4x4
 fi
@@ -51,7 +51,7 @@ echo "4x4 stage, $HALF half: TT_VISIBLE_DEVICES=$TT_VISIBLE_DEVICES"
 T=models/demos/deepseek_v3_d_p/tests
 # The [RING, RING] carve's rows (ROWS_SELECTOR of run_subtorus_4x4_tests.sh) request a TorusXY fabric, which this
 # [LINE, RING] tray half cannot bring up, so the default suite leaves them out.
-RING_RING_ROWS="torus-xy-4x4 or 4x4-torus-xy or SP4xTP4-torus-xy or torusxy-mesh-4x4 or -xy4 or xy4- or _xy4 or ring_ring_4x4"
+RING_RING_ROWS="torus-xy-4x4 or 4x4-torus-xy or SP4xTP4-torus-xy or torusxy-mesh-4x4 or -xy4 or xy4- or _xy4 or ring_ring_4x4 or 4x4-subtorus"
 # Test paths given after -- replace the default suite; bare options (-rA, -x, ...) add to it. pytest keeps
 # only the last -k, so a user's -k is pulled out and put back last: as given with test paths, and merged
 # with the 4x4 filter for the default suite.

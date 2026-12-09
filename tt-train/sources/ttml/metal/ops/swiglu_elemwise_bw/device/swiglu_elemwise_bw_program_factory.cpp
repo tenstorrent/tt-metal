@@ -39,9 +39,6 @@ constexpr auto kGateCbIndex = tt::CBIndex::c_1;
 constexpr auto kDLProdCbIndex = tt::CBIndex::c_2;
 constexpr auto kDLLinear1CbIndex = tt::CBIndex::c_3;
 constexpr auto kDLGateCbIndex = tt::CBIndex::c_4;
-constexpr auto kSigmoidCbIndex = tt::CBIndex::c_5;
-constexpr auto kScratchCbIndex = tt::CBIndex::c_6;
-constexpr auto kSiluGradCbIndex = tt::CBIndex::c_7;
 
 }  // namespace
 
@@ -77,9 +74,6 @@ tt::tt_metal::ProgramDescriptor SwigluElemwiseBwProgramFactory::create_descripto
     program.cbs.push_back(make_cb_descriptor(all_cores, kDLProdCbIndex, data_format, tile_size_bytes, twice_block));
     program.cbs.push_back(make_cb_descriptor(all_cores, kDLLinear1CbIndex, data_format, tile_size_bytes, twice_block));
     program.cbs.push_back(make_cb_descriptor(all_cores, kDLGateCbIndex, data_format, tile_size_bytes, twice_block));
-    program.cbs.push_back(make_cb_descriptor(all_cores, kSigmoidCbIndex, data_format, tile_size_bytes, twice_block));
-    program.cbs.push_back(make_cb_descriptor(all_cores, kScratchCbIndex, data_format, tile_size_bytes, twice_block));
-    program.cbs.push_back(make_cb_descriptor(all_cores, kSiluGradCbIndex, data_format, tile_size_bytes, twice_block));
 
     auto* const linear1_buf = linear1.buffer();
     auto* const gate_buf = gate.buffer();
@@ -101,13 +95,14 @@ tt::tt_metal::ProgramDescriptor SwigluElemwiseBwProgramFactory::create_descripto
         make_writer_kernel_descriptor(all_cores, writer_ct_args, {}, kWriterKernelPath));
 
     std::vector<uint32_t> compute_g1_args = {num_rows_g1, block_size, Wt};
-    program.kernels.push_back(
-        make_compute_kernel_descriptor(core_group_1, compute_g1_args, {}, kComputeKernelPath, true));
+    // BF16 DEST: swiglu_gate_bw_block's swiglu_gate_bw_tile evaluates a BF16 DEST (see swiglu_gate_bw_compute.hpp).
+    program.kernels.push_back(make_compute_kernel_descriptor(
+        core_group_1, compute_g1_args, {}, kComputeKernelPath, /*fp32_dest_acc_en=*/false));
 
     if (!core_group_2.ranges().empty()) {
         std::vector<uint32_t> compute_g2_args = {num_rows_g2, block_size, Wt};
-        program.kernels.push_back(
-            make_compute_kernel_descriptor(core_group_2, compute_g2_args, {}, kComputeKernelPath, true));
+        program.kernels.push_back(make_compute_kernel_descriptor(
+            core_group_2, compute_g2_args, {}, kComputeKernelPath, /*fp32_dest_acc_en=*/false));
     }
 
     // Buffers are passed as Buffer*, never as raw addresses; on a cache hit override_runtime_arguments() rewrites
