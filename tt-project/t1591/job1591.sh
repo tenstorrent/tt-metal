@@ -38,7 +38,7 @@ fi
 case $JOB in ''|*[!A-Za-z0-9_-]*) echo "job tag: letters, digits, _ and - only"; exit 2 ;; esac
 case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; exit 2 ;; esac
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; exit 2; }
-case $LABEL in ''|*[!a-z0-9-]*) echo "label: a-z, 0-9 and -"; exit 2 ;; esac
+case $LABEL in ''|*[!A-Za-z0-9-]*) echo "label: letters, 0-9 and -"; exit 2 ;; esac
 case $PLAN in ''|*[!A-Za-z0-9,-]*) echo "plan: tokens of letters, 0-9 and -, joined by commas"; exit 2 ;; esac
 case $MORE in *..*|/*|*[!A-Za-z0-9_./-]*) echo "more: a file under $T/tasks"; exit 2 ;; esac
 for f in DONE-small DONE-build DONE-venv DONE-check DONE-flash DONE-base in/drive1591.py in/cases.json \

@@ -107,5 +107,37 @@ done; done
 if [ -s $D/vb/list.txt ]; then
   $P/harness/bin/fasth3-score --list $D/vb/list.txt > $D/chain/score.log 2>&1; say "score rc=$?: $(cat $D/vb/*.log 2> /dev/null | grep -c '^VB') VB lines of $(wc -l < $D/vb/list.txt)"
 fi
+# 5. the VBench table (per seed, mean, the as-served arm's seed spread) and playable pairs for the look: as served
+# left, low-res right, labelled, 1280 px wide; CPU only, one fasth3-cpu command at a time
+/home/smarton/fasth3/tt-metal/python_env/bin/python - $D/vb > $D/vb/table.txt 2>&1 <<'PYEOF'
+import glob, json, re, statistics as st, sys
+r = {}
+for f in glob.glob(sys.argv[1] + "/*.log"):
+    for l in open(f, errors="replace"):
+        if l.startswith("VB "):
+            d = json.loads(l[3:]); m = re.search(r"-s(\d+)-arm(\w)$", d["tag"]); r[(m[2], int(m[1]))] = d
+dims = ["subject_consistency", "background_consistency", "imaging_quality"]
+print("arm seed " + " ".join(dims))
+for a in "SL":
+    for s in (44, 42, 43):
+        d = r.get((a, s)); print(a, s, *("%.4f" % d[k] if d else "-" for k in dims))
+for k in dims:
+    S = [r[("S", s)][k] for s in (44, 42, 43) if ("S", s) in r]; L = [r[("L", s)][k] for s in (44, 42, 43) if ("L", s) in r]
+    if len(S) == 3 == len(L):
+        print("%s: mean S %.4f, L %.4f, L-S %+.4f; S seed spread max-min %.4f, sd %.4f" % (k, st.mean(S), st.mean(L), st.mean(L) - st.mean(S), max(S) - min(S), st.stdev(S)))
+    else:
+        print("%s: incomplete (S %d of 3, L %d of 3)" % (k, len(S), len(L)))
+PYEOF
+PD=/home/smarton/fasth3/private/h3-warm-seconds/t1591; mkdir -p $PD
+lab() { echo "scale=640:-2,drawtext=text='$1':x=8:y=8:fontsize=20:fontcolor=white:box=1:boxcolor=black@0.5"; }
+for k in hfT3:hmos-n243-f8-t hfP3:hex4s-n243-f8-a; do l=t1591-${k%%:*}; c=${k#*:}
+  for s in 44 42 43; do a=$D/out/$l/$l-$c-s$s-armS.mp4; b=$D/out/$l/$l-$c-s$s-armL.mp4
+    [ -e $a ] && [ -e $b ] && [ ! -s $PD/pair-$l-s$s.mp4 ] || continue
+    $P/harness/bin/fasth3-cpu ffmpeg -nostdin -loglevel error -y -i $a -i $b -filter_complex \
+      "[0:v]$(lab 'as served')[l];[1:v]$(lab 'low-res first 2')[r];[l][r]hstack" -an -c:v libx264 -preset veryfast -crf 17 \
+      -pix_fmt yuv420p $PD/pair-$l-s$s.mp4.tmp.mp4 > $D/chain/pair-$l-s$s.log 2>&1 && mv $PD/pair-$l-s$s.mp4.tmp.mp4 $PD/pair-$l-s$s.mp4
+  done
+done
+say "pairs: $(ls $PD | grep -c '^pair-.*[0-9]\.mp4$') of 6 in $PD; table: $(grep -c 'mean S' $D/vb/table.txt) of 3 dims"
 say "CHAIN_DONE fails=$FAILS"
 [ $FAILS = 0 ]
