@@ -292,15 +292,24 @@ struct NoOp {
 };
 
 /**
- * @brief The VectorMode that covers exactly the DST rows a reduce writes, for SFPU ops on its result
+ * @brief The VectorMode and SFPU ITERATIONS that cover exactly the DST rows a reduce writes, for SFPU ops on its result
  *
- * A REDUCE_ROW writes faces 0 and 2 (the tile's left column of faces) and nothing else. The other DST rows still hold
- * an earlier tile's data on silicon: ZEROACC only clears their valid bits, which SFPLOAD ignores. REDUCE_COL and
- * REDUCE_SCALAR write only the first rows of a face, which no VectorMode selects on its own, so they keep RC.
+ * The other DST rows still hold an earlier tile's data on silicon: ZEROACC only clears their valid bits, which SFPLOAD
+ * ignores. A REDUCE_ROW writes faces 0 and 2 (VectorMode::C, every iteration). A REDUCE_COL pools rows 0-3 of faces 0
+ * and 1 (VectorMode::R, 2 iterations), and a REDUCE_SCALAR rows 0-3 of face 0 (VectorMode::None, 2 iterations). The
+ * SFPU ops on Quasar run every iteration of a face, so there COL and SCALAR cover their faces whole.
  */
 template <ReduceDim reduce_dim>
-inline constexpr VectorMode reduce_output_vector_mode =
-    reduce_dim == ReduceDim::REDUCE_ROW ? VectorMode::C : VectorMode::RC;
+inline constexpr VectorMode reduce_output_vector_mode = reduce_dim == ReduceDim::REDUCE_ROW   ? VectorMode::C
+                                                        : reduce_dim == ReduceDim::REDUCE_COL ? VectorMode::R
+                                                                                              : VectorMode::None;
+
+template <ReduceDim reduce_dim>
+#ifdef ARCH_QUASAR
+inline constexpr int reduce_output_iterations = 8;
+#else
+inline constexpr int reduce_output_iterations = reduce_dim == ReduceDim::REDUCE_ROW ? 8 : 2;
+#endif
 
 // =============================================================================
 // Main Reduce Function
