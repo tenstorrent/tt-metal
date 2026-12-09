@@ -2356,9 +2356,10 @@ class Gemma4Model:
         host_cache = {}
         new_last = [None] * len(page_tables_per_layer)
         # A device buffer shared by the layers of one KV-cache group slot is written once per update, from the
-        # slot's first layer; every other layer of the slot must carry that table (the same object, or equal
-        # content: the plugin pads per layer when its shapes miss the warmup's), or the grouping assumption is
-        # wrong and the call fails loudly instead of reallocating under the captured traces.
+        # slot's first layer; every other layer of the slot must carry that table (the same object: the plugin hands
+        # the layers of one kv-cache group one tensor, padded or not, vllm-tt-plugin#397; or equal content, from a
+        # plugin that still pads per layer), or the grouping assumption is wrong and the call fails loudly instead of
+        # reallocating under the captured traces.
         written: dict = {}
         # The layers of one kv-cache group are handed the same host tensor: pad it,
         # compare it with the last upload and snapshot it once per distinct

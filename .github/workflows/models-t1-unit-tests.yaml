@@ -20,6 +20,7 @@ on:
           - qwen3.6-35b-a3b
           - gpt-oss-120b
           - minimax-m3
+          - kimi-k3.1
           - multimedia-store
           - deepseek-v3
           - whisper

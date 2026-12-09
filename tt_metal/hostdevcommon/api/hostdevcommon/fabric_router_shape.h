@@ -1,0 +1,56 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// The fabric router's shape: how many sender channels and downstream connections it has, and which VCs and modes it
+// runs. The builder decides it (FabricEriscDatamoverBuilder::get_router_shape) and passes it to the router as named
+// compile-time args. Every other user reads it back from those args with read_router_shape, the one place that maps
+// args to the shape.
+//
+// The router's runtime args are sized by the shape (fabric_router_runtime_args.h).
+
+#include <cstdint>
+
+namespace tt::tt_fabric {
+
+struct RouterShape {
+    // Sender channel positions: the length of each per-sender-channel runtime-arg block.
+    uint32_t max_sender_channels;
+    // Downstream routers this router forwards to, per VC: the size of that VC's downstream block. VC0 always has a
+    // block, possibly with no downstreams.
+    uint32_t downstreams_vc0;
+    uint32_t downstreams_vc1;
+    uint32_t downstreams_vc2;
+    // The router has VC1 sender channels, and then VC1's downstream block.
+    bool has_vc1;
+    // VC2 forwards, and then has VC2's downstream block. A router can have VC2 channels that only deliver (neighbour
+    // exchange).
+    bool vc2_forwards;
+    // UDM mode: the router has the relay block.
+    bool udm_mode;
+    // An inter-domain router whose link is down: it relays what it sends into a live router's relay sender, and has
+    // the inter-domain relay block.
+    bool inter_domain_relay;
+};
+
+// The shape, read from the router's named compile-time args. `read(name)` returns an arg's value and `has(name)`
+// whether the router was given it.
+template <typename ReadArg, typename HasArg>
+constexpr RouterShape read_router_shape(const ReadArg& read, const HasArg& has) {
+    RouterShape shape{};
+    shape.max_sender_channels = read("MAX_NUM_SENDER_CHANNELS");
+    shape.downstreams_vc0 = read("NUM_DOWNSTREAM_SENDERS_VC0");
+    shape.downstreams_vc1 = read("NUM_DOWNSTREAM_SENDERS_VC1");
+    shape.has_vc1 = read("ACTUAL_VC1_SENDER_CHANNELS") > 0;
+    // VC2 forwards when the builder emits VC2_DOWNSTREAM_EDM_SIZE, and only then NUM_DOWNSTREAM_SENDERS_VC2.
+    shape.vc2_forwards = has("VC2_DOWNSTREAM_EDM_SIZE");
+    shape.downstreams_vc2 = shape.vc2_forwards ? read("NUM_DOWNSTREAM_SENDERS_VC2") : 0;
+    shape.udm_mode = read("UDM_MODE") != 0;
+    // only a relaying router is given INTER_DOMAIN_RELAY
+    shape.inter_domain_relay = has("INTER_DOMAIN_RELAY") && read("INTER_DOMAIN_RELAY") != 0;
+    return shape;
+}
+
+}  // namespace tt::tt_fabric
