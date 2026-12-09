@@ -35,6 +35,7 @@ transport accepts it without changes.
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import logging
 import os
@@ -48,10 +49,11 @@ import ttml
 from ttml.checkpointing import load_checkpoint
 from ttml.common.config import DeviceConfig, TransformerConfig
 from ttml.common.utils import apply_precision, build_mesh
-from ttml.models import RunnerType, WeightTyingType
+from ttml.models import EmbeddingPlacement, RunnerType, WeightTyingType
 from ttml.models.llama import Llama, LlamaConfig, compute_swiglu_intermediate_size, load_from_safetensors
 from ttml.models.qwen3 import Qwen3, create_qwen3_config_from_hf
 from ttml.models.qwen3.weights import load_weights_from_hf
+from ttml.parallel import TPStrategy
 
 from .distributed import resolve_batch_layout
 
@@ -145,14 +147,14 @@ def setup_ttml_model(
 def open_device(model_kind: str, device_config: DeviceConfig, num_command_queues: int = 1) -> Any:
     """Open the device and return the ``ttnn.MeshDevice``.
 
-    Llama opens the ``AutoContext`` device directly; Qwen3 opens a named mesh
-    so an ``"fsdp"`` axis exists. Tests may override this to reuse an
-    already-open device.
+    Llama without TP opens the ``AutoContext`` device directly; Qwen3 and TP
+    Llama open a named mesh so an ``"fsdp"`` or ``"tp"`` axis exists. Tests may
+    override this to reuse an already-open device.
 
-    Llama leaves an already-set fabric config alone: in a 2-rank job both ranks
+    Both leave an already-set fabric config alone: in a 2-rank job both ranks
     pin it before opening devices, and setting it again on one rank deadlocks.
     """
-    if model_kind == "llama":
+    if model_kind == "llama" and not device_config.enable_tp:
         if device_config.total_devices() > 1 and ttnn.get_fabric_config() == ttnn.FabricConfig.DISABLED:
             ttml.core.distributed.enable_fabric(device_config.total_devices())
         autograd_ctx = ttml.autograd.AutoContext.get_instance()
@@ -183,12 +185,13 @@ def _build_llama(
     )
     if len(tokenizer) > llama_cfg.vocab_size:
         raise ValueError(f"the tokenizer has {len(tokenizer)} tokens but the checkpoint embeds {llama_cfg.vocab_size}")
+    if device_config.enable_tp:
+        llama_cfg = _tp_llama_config(llama_cfg, device_config)
 
     tt_model = Llama(llama_cfg)
     apply_precision(tt_model, precision)  # before the weights or a trainer checkpoint load
 
     if device_config.enable_ddp:
-        # NOTE: TP is intentionally disabled here. cross_entropy_loss assumes full-vocab logits.
         autograd_ctx.initialize_parallelism_context(ttml.autograd.DistributedConfig(enable_ddp=True, enable_tp=False))
 
     checkpoint_path = os.path.join(model_source, CHECKPOINT_FILE)
@@ -202,10 +205,29 @@ def _build_llama(
     return tt_model, tokenizer
 
 
+def _tp_llama_config(llama_cfg: LlamaConfig, device_config: DeviceConfig) -> LlamaConfig:
+    """``llama_cfg`` split over the ``"tp"`` mesh axis, with a vocab-parallel embedding when tied."""
+    if device_config.enable_ddp:
+        raise ValueError("setup_ttml_model: TP together with DDP is not supported")
+    tp = ttml.mesh().axis_size("tp")
+    if llama_cfg.vocab_size % (ttnn.TILE_SIZE * tp) != 0:
+        raise ValueError(
+            f"setup_ttml_model: TP needs a vocab that is a multiple of {ttnn.TILE_SIZE * tp}, "
+            f"got {llama_cfg.vocab_size}; a padded vocab would change the exported weight shapes"
+        )
+    placement = llama_cfg.embedding_placement
+    if llama_cfg.weight_tying == WeightTyingType.Enabled:
+        placement = EmbeddingPlacement.VocabParallel
+    return dataclasses.replace(llama_cfg, tp_strategy=TPStrategy.TENSOR, embedding_placement=placement)
+
+
 def _build_qwen3(
     tf_config: TransformerConfig, device_config: DeviceConfig, model_source: str, precision: Optional[dict]
 ) -> Tuple[Any, Any]:
     from transformers import AutoConfig, AutoTokenizer
+
+    if device_config.enable_tp:
+        raise ValueError("setup_ttml_model: TP is supported for Llama only")
 
     fsdp_enabled = resolve_batch_layout().fsdp_enabled
 
@@ -266,8 +288,33 @@ def _fully_shard(tt_model: Any, replicate: list[str]) -> None:
 
 
 def weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
-    """HF-keyed on-device export of a ttml Llama or Qwen3 for tt-transformers'
-    ``Transformer.update_weights(hf_state_dict, hf_rope=False)``."""
+    """Export ``model``'s weights as HF-keyed tensors on the training mesh, for
+    tt-transformers' ``Transformer.update_weights(hf_state_dict, hf_rope=False)``
+    and the weight bridges. The format (tt-train/docs/WEIGHT_TRANSFER.md §3):
+
+    - Keys: the model's HF safetensors keys (``3 + 9 * num_hidden_layers`` for Llama).
+    - Values: one ``ttnn.Tensor`` per key on the training mesh, the mesh that
+      ``device_config.mesh_shape`` opens: ``[1, 1]``, ``[1, N]`` with DDP, ``[1, tp]``
+      with TP. A value has one buffer on each device of that mesh. bf16, TILE,
+      DRAM-interleaved, 4D: the HF shape after two leading 1s.
+    - ``value.shape`` is the shape of one device's buffer, not of the whole tensor.
+      Each value is either replicated or sharded, as ``value.tensor_topology()`` says:
+      - Replicated: every device holds the whole tensor, so ``value.shape`` is the HF
+        shape. On one device and with DDP every value is replicated; with TP only the
+        norms are.
+      - Sharded (TP only): device ``(0, d)`` holds the ``d``-th of ``tp`` equal chunks of
+        the tensor along one dim, so ``value.shape`` is the HF shape with that dim
+        divided by ``tp``; the label is ``[Replicate, Shard(dim)]``. q/k/v_proj,
+        gate/up_proj, lm_head and embed_tokens are sharded on dim 2, the rows of the HF
+        ``(out, in)`` matrix (output features; the vocab for lm_head and embed_tokens).
+        o_proj and down_proj are sharded on dim 3, the columns (input features).
+        Joining the buffers along that dim in device order gives the HF tensor.
+
+    The rollout side must run with the same TP degree: the bridges and
+    ``update_weights`` place each device's chunk on the device with the same
+    coordinate and never re-split a weight. Qwen3 values are always
+    replicated: GRPO refuses Qwen3 with TP.
+    """
     if isinstance(model, Qwen3):
         return _qwen3_weights_ref_hf_dict(model)
     if isinstance(model, Llama):
@@ -288,11 +335,7 @@ def push_weights(client: Any, model: Any, version: int) -> float:
 
 
 def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
-    """Export this ttml model's parameters as an HF-keyed dict of on-device
-    ``ttnn.Tensor`` handles, shaped for tt-transformers'
-    ``Transformer.update_weights(hf_state_dict, hf_rope=False)`` (HF
-    safetensors dot-keys; HF shapes wrapped in two leading unit dims;
-    bf16, TILE, DRAM-interleaved, replicated).
+    """The Llama case of ``weights_ref_hf_dict``, which describes the format.
 
     Q/K row order: both ttml and TTT store Meta-permuted rows for
     Llama-3.2-1B, so the consumer uses ``hf_rope=False`` (no permutation).
@@ -307,13 +350,20 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
     stores Q, K and V as one ``qkv_linear/weight`` (rows Q, then K, then V)
     and gate/up as one ``w_gate_up/weight`` (rows gate, then up), so
     q/k/v_proj and gate/up_proj are ``ttnn.slice`` copies (newly allocated,
-    ~1.2 GB in total for Llama-3.2-1B-Instruct; freed with the dict).
+    ~1.2 GB per device for Llama-3.2-1B-Instruct without TP, 1 / tp of that
+    with TP; freed with the dict).
 
-    Single-device assumption: parameters must be replicated across the mesh
-    (no DDP/TP shard mapper). The grpo single-device config satisfies this;
-    DDP/TP would need a host-side per-parameter concat first, and under TP
-    the fused weights are per-rank interleaved, which plain row slices do
-    not undo. The shape checks below reject a TP-sharded model.
+    Fused projections under TP: on each device, ``qkv_linear/weight`` holds
+    that device's rows in the order Q, K, V, and ``w_gate_up/weight`` its
+    rows in the order gate, up: all rows without TP, ``[Q_d; K_d; V_d]`` and
+    ``[gate_d; up_d]`` on device d with TP. So the slices cut each device's
+    buffer at per-device sizes (``n_heads * head_dim / tp`` rows for Q), which
+    gives chunk d of each HF tensor on device d. The shape checks below use
+    the same per-device sizes.
+
+    Tied embeddings under TP: ``fc`` is vocab-parallel, so lm_head and
+    embed_tokens are the same sharded handle; the model build refuses a vocab
+    that is not a multiple of ``32 * tp``, so the chunks are not padded.
     """
     cfg = model.config
     assert cfg.weight_tying == WeightTyingType.Enabled, (
@@ -329,6 +379,8 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
     intermediate = cfg.intermediate_size
     if intermediate is None:
         intermediate = compute_swiglu_intermediate_size(H)
+    tp = ttml.mesh().axis_size("tp") if cfg.tp_strategy.tensor_parallel else 1
+    q_rows, kv_rows, mlp_rows = H // tp, kv_dim // tp, intermediate // tp
 
     params = model.parameters()
 
@@ -365,21 +417,21 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
 
         qkv = get(f"{p}/attention/qkv_linear/weight")
         qkv_shape = tuple(qkv.shape)
-        assert qkv_shape == (1, 1, H + 2 * kv_dim, H), (
-            f"qkv_linear shape mismatch at layer {i}: got {qkv_shape}, " f"expected (1, 1, {H + 2 * kv_dim}, {H})"
+        assert qkv_shape == (1, 1, q_rows + 2 * kv_rows, H), (
+            f"qkv_linear shape mismatch at layer {i}: got {qkv_shape}, " f"expected (1, 1, {q_rows + 2 * kv_rows}, {H})"
         )
-        out[f"model.layers.{i}.self_attn.q_proj.weight"] = rows(qkv, 0, H)
-        out[f"model.layers.{i}.self_attn.k_proj.weight"] = rows(qkv, H, H + kv_dim)
-        out[f"model.layers.{i}.self_attn.v_proj.weight"] = rows(qkv, H + kv_dim, H + 2 * kv_dim)
+        out[f"model.layers.{i}.self_attn.q_proj.weight"] = rows(qkv, 0, q_rows)
+        out[f"model.layers.{i}.self_attn.k_proj.weight"] = rows(qkv, q_rows, q_rows + kv_rows)
+        out[f"model.layers.{i}.self_attn.v_proj.weight"] = rows(qkv, q_rows + kv_rows, q_rows + 2 * kv_rows)
         out[f"model.layers.{i}.self_attn.o_proj.weight"] = get(f"{p}/attention/out_linear/weight")
 
         gate_up = get(f"{p}/mlp/w_gate_up/weight")
         gate_up_shape = tuple(gate_up.shape)
-        assert gate_up_shape == (1, 1, 2 * intermediate, H), (
-            f"w_gate_up shape mismatch at layer {i}: got {gate_up_shape}, " f"expected (1, 1, {2 * intermediate}, {H})"
+        assert gate_up_shape == (1, 1, 2 * mlp_rows, H), (
+            f"w_gate_up shape mismatch at layer {i}: got {gate_up_shape}, " f"expected (1, 1, {2 * mlp_rows}, {H})"
         )
-        out[f"model.layers.{i}.mlp.gate_proj.weight"] = rows(gate_up, 0, intermediate)
-        out[f"model.layers.{i}.mlp.up_proj.weight"] = rows(gate_up, intermediate, 2 * intermediate)
+        out[f"model.layers.{i}.mlp.gate_proj.weight"] = rows(gate_up, 0, mlp_rows)
+        out[f"model.layers.{i}.mlp.up_proj.weight"] = rows(gate_up, mlp_rows, 2 * mlp_rows)
         out[f"model.layers.{i}.mlp.down_proj.weight"] = get(f"{p}/mlp/w2/weight")
 
     return out

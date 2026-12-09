@@ -77,7 +77,8 @@ from ttml.trainers.grpo_trainer.remote_rollout import (
 from ttml.trainers.grpo_trainer.remote_rollout.async_remote_rollout_batch_source import AsyncRemoteRolloutBatchSource
 from ttml.trainers.grpo_trainer.remote_rollout.rollout_queue import RolloutQueue
 from ttml.trainers.grpo_trainer.remote_rollout.sync_remote_rollout_batch_source import SyncRemoteRolloutBatchSource
-from ttml.trainers.grpo_trainer.remote_rollout.transport import _torch_save_bytes, send_frame
+from ttml.trainers.grpo_trainer.remote_rollout.transport import send_frame
+from ttml.trainers.grpo_trainer.remote_rollout.weight_wire import torch_save_bytes
 from ttml.trainers.grpo_trainer.remote_rollout.weight_bridge import TTML_RANK, TTT_RANK
 from ttml.trainers.grpo_trainer.rollout_batch_source import (
     InProcessRolloutBatchSource,
@@ -386,7 +387,7 @@ def _assert_same_parameters(a, b):
 
 @pytest.mark.requires_device
 def test_weights_ref_hf_dict_matches_the_transfer_format(patch_llama_weight_loading):
-    """Checks the contract in LLAMA_WEIGHT_TRANSFER.md section 3 on a tiny Llama."""
+    """Checks the contract in WEIGHT_TRANSFER.md section 3 on a tiny Llama."""
     model, _ = grpo_ttml_model.setup_ttml_model(TINY_TRANSFORMER_CONFIG, DEVICE_CONFIG, HF_MODEL_ID)
     cfg = model.config
     with torch.device("meta"):
@@ -1122,7 +1123,7 @@ def _run_train_loop_on_host(monkeypatch, num_batches=1, source=None, **config_ov
         self.model = SimpleNamespace(get_run_mode=lambda: RunMode.TRAIN)
         self.tokenizer = _IdsTokenizer()
         self._batch_layout = SimpleNamespace(
-            fsdp_enabled=False, ddp_context_enabled=False, ddp_enabled=False, composer=None
+            fsdp_enabled=False, ddp_context_enabled=False, ddp_enabled=False, composer=None, to_torch=lambda t: t
         )
         self._optimizer = optimizer
         self._lr_scheduler = SimpleNamespace(step=lambda: setattr(optimizer, "lr", optimizer.lr / 2))
@@ -1140,7 +1141,7 @@ def _run_train_loop_on_host(monkeypatch, num_batches=1, source=None, **config_ov
     monkeypatch.setattr(
         GRPOTrainer,
         "_compute_policy_nlog_probs",
-        lambda self, inputs, targets: SimpleNamespace(to_numpy=lambda *a, **k: np.zeros(inputs.shape, np.float32)),
+        lambda self, inputs, targets: SimpleNamespace(get_value=lambda: torch.zeros(inputs.shape)),
     )
     monkeypatch.setattr(grpo_trainer_module, "save_checkpoint", fake_save_checkpoint)
 
@@ -1539,6 +1540,58 @@ def test_validate_remote_inputs_rejects(tmp_path, expect_error, model_type, enab
         )
 
 
+@pytest.mark.parametrize(
+    "enable_tp, mesh_shape, tensor_parallel, message",
+    [
+        (True, [1, 2], 2, None),
+        (False, [1, 2], 1, None),
+        (True, [1, 2], 1, "must equal the training TP size 2"),
+        (False, [1, 2], 2, "must equal the training TP size 1"),
+        (True, [1, 4], 2, "must equal the training TP size 4"),
+    ],
+)
+def test_validate_remote_inputs_checks_the_rollout_tp_size(
+    expect_error, enable_tp, mesh_shape, tensor_parallel, message
+):
+    remote = RemoteRolloutConfig(
+        mesh_shape=mesh_shape, max_batch_size=1, max_seq_len=64, tensor_parallel=tensor_parallel
+    )
+    args = (
+        _remote_grpo_config(remote_rollout=remote),
+        SimpleNamespace(model_type="llama"),
+        DeviceConfig({"device_config": {"enable_tp": enable_tp, "mesh_shape": mesh_shape}}),
+        HF_MODEL_ID,
+    )
+    if message is None:
+        grpo_trainer_module._validate_remote_inputs(*args)
+        return
+    with expect_error(ValueError, message):
+        grpo_trainer_module._validate_remote_inputs(*args)
+
+
+@pytest.mark.parametrize(
+    ("key", "dim", "message"),
+    [
+        ("model.layers.0.self_attn.q_proj.weight", 2, None),
+        ("model.layers.0.mlp.down_proj.weight", 3, None),
+        ("model.norm.weight", None, None),
+        ("model.layers.0.self_attn.o_proj.weight", 2, "'model.layers.0.self_attn.o_proj.weight' is sharded on dim 2"),
+        ("model.layers.0.self_attn.q_proj.weight", None, "is replicated, expected sharded on dim 2"),
+        ("model.layers.0.input_layernorm.weight", 3, "is sharded on dim 3, expected replicated"),
+    ],
+)
+def test_check_tp_placements_refuses_wrong_placement(expect_error, key, dim, message):
+    from ttml.trainers.grpo_trainer.remote_rollout import ttt_rollout_sampler
+
+    placements = [ttnn.PlacementReplicate()] + ([] if dim is None else [ttnn.PlacementShard(dim)])
+    tensor = SimpleNamespace(tensor_topology=lambda: SimpleNamespace(placements=lambda: placements))
+    if message is None:
+        ttt_rollout_sampler._check_tp_placements({key: tensor})
+        return
+    with expect_error(ValueError, message):
+        ttt_rollout_sampler._check_tp_placements({key: tensor})
+
+
 def test_register_hub_config_downloads_only_unregistered_names(monkeypatch, tmp_path):
     from ttml.trainers.grpo_trainer.remote_rollout import ttt_rollout_sampler
 
@@ -1934,25 +1987,27 @@ def test_threaded_weight_bridge_receiver_waits_for_the_cq0_reads_before_the_next
     monkeypatch.setattr(ttnn, "end_trace_capture", threaded_weight_bridge._end_trace_capture)
     monkeypatch.setattr(ttnn, "allocate_tensor_on_device", lambda *a, **k: "pad")
     monkeypatch.setattr(ttnn, "from_torch", lambda *a, **k: "host")
+    monkeypatch.setattr(ttnn, "TensorTopology", lambda *a: None)
+    monkeypatch.setattr(ttnn, "from_local_host_shards", lambda shards, mesh, topology: "host")
     monkeypatch.setattr(ttnn, "copy_host_to_device_tensor", lambda host, pad, cq_id: calls.append(("write", cq_id)))
     monkeypatch.setattr(ttnn, "record_event", lambda mesh, cq_id: calls.append(("record", cq_id)) or f"E{cq_id}")
     monkeypatch.setattr(ttnn, "wait_for_event", lambda cq_id, event: calls.append(("wait", cq_id, event)))
     queues = collections.defaultdict(queue.Queue)
     monkeypatch.setattr(threaded_weight_bridge, "duplicate_distributed_context", lambda: _LoopbackContext(queues))
     trainer = _LoopbackContext(queues)
-    receiver = threaded_weight_bridge.ThreadedWeightBridge.receiver(peer_rank=TTML_RANK, submeshes=["submesh"])
+    receiver = threaded_weight_bridge.ThreadedWeightBridge.receiver(peer_rank=TTML_RANK, submeshes=[_HOST_MESH])
     receiver.connect()
 
     def send(blob, len_tag, body_tag):
         send_frame(trainer.send, blob, TTT_RANK, len_tag, body_tag)
 
     def receive_two_versions():
-        entry = {"key": "w", "shape": [1], "dtype": "BFLOAT16", "layout": "TILE"}
+        entry = {"key": "w", "placement": "replicated", "shape": [1], "dtype": "BFLOAT16", "layout": "TILE"}
         for version in (1, 2):
-            manifest = json.dumps({"weight_version": version, "entries": [entry]}).encode()
+            manifest = json.dumps({"weight_version": version, "mesh_shape": [1, 1], "entries": [entry]}).encode()
             send(manifest, threaded_weight_bridge._TAG_MANIFEST_LEN, threaded_weight_bridge._TAG_MANIFEST_BODY)
             send(
-                _torch_save_bytes(torch.zeros(1)),
+                torch_save_bytes(torch.zeros(1)),
                 threaded_weight_bridge._TAG_WEIGHT_LEN,
                 threaded_weight_bridge._TAG_WEIGHT_BODY,
             )
@@ -1965,28 +2020,6 @@ def test_threaded_weight_bridge_receiver_waits_for_the_cq0_reads_before_the_next
 
     one_version = [("write", 1), ("record", 1), ("wait", 0, "E1"), ("record", 0)]
     assert calls == one_version + [("wait", 1, "E0")] + one_version
-
-
-def test_threaded_weight_bridge_sender_reads_device_0_on_cq1_without_blocking(monkeypatch):
-    calls = []
-    monkeypatch.setattr(ttnn, "get_device_tensors", lambda pad: [f"{pad}/device0"])
-    monkeypatch.setattr(
-        ttnn,
-        "from_device",
-        lambda tensor, blocking, queue_id: calls.append(("from_device", tensor, blocking, queue_id)) or "host",
-    )
-    monkeypatch.setattr(ttnn, "record_event", lambda mesh, cq_id: calls.append(("record", mesh, cq_id)) or "E1")
-    monkeypatch.setattr(ttnn, "event_synchronize", lambda event: calls.append(("synchronize", event)))
-    monkeypatch.setattr(ttnn, "to_torch", lambda tensor: calls.append(("to_torch", tensor)) or "torch")
-    sender = threaded_weight_bridge.ThreadedWeightBridge.sender(peer_rank=TTT_RANK, mesh_device="mesh")
-
-    assert sender._read_device0("pad") == "torch"
-    assert calls == [
-        ("from_device", "pad/device0", False, 1),
-        ("record", "mesh", 1),
-        ("synchronize", "E1"),
-        ("to_torch", "host"),
-    ]
 
 
 class _ScriptedBridge:
@@ -2190,6 +2223,18 @@ class _HostPad:
     def memory_config(self):
         return ttnn.DRAM_MEMORY_CONFIG
 
+    def tensor_topology(self):
+        return SimpleNamespace(placements=lambda: [ttnn.PlacementReplicate()])
+
+    def cpu_shards(self, coords, blocking, cq_id):
+        return [self] * len(coords)
+
+    def device(self):
+        return _HOST_MESH
+
+
+_HOST_MESH = SimpleNamespace(shape=[1, 1])
+
 
 class _CountingSampler(_EchoSampler):
     def __init__(self):
@@ -2247,13 +2292,13 @@ def _patch_host_ttnn(monkeypatch):
     monkeypatch.setattr(ttnn, "copy", lambda src, dst: setattr(dst, "value", src.value.clone()))
     monkeypatch.setattr(ttnn, "record_event", lambda mesh, cq_id: None)
     monkeypatch.setattr(ttnn, "wait_for_event", lambda cq_id, event: None)
-    monkeypatch.setattr(ttnn, "from_device", lambda pad, blocking, queue_id: pad)
     monkeypatch.setattr(ttnn, "event_synchronize", lambda event: None)
     monkeypatch.setattr(ttnn, "to_torch", lambda pad: pad.value.clone())
-    monkeypatch.setattr(ttnn, "get_device_tensors", lambda pad: [pad])
     monkeypatch.setattr(ttnn, "from_torch", lambda tensor, **k: tensor)
+    monkeypatch.setattr(ttnn, "TensorTopology", lambda *a: None)
+    monkeypatch.setattr(ttnn, "from_local_host_shards", lambda shards, mesh, topology: next(iter(shards.values())))
     monkeypatch.setattr(ttnn, "copy_host_to_device_tensor", lambda host, pad, cq_id: setattr(pad, "value", host))
-    monkeypatch.setattr(threaded_weight_bridge, "_validate_source_tensor", lambda key, tensor: None)
+    monkeypatch.setattr(threaded_weight_bridge, "validate_source_tensor", lambda key, tensor: None)
     return deallocated
 
 
@@ -2261,7 +2306,7 @@ def test_threaded_weight_bridge_sender_close_deallocates_the_pads(monkeypatch, t
     deallocated = _patch_host_ttnn(monkeypatch)
     queues = collections.defaultdict(queue.Queue)
     monkeypatch.setattr(threaded_weight_bridge, "duplicate_distributed_context", lambda: _LoopbackContext(queues))
-    sender = threaded_weight_bridge.ThreadedWeightBridge.sender(peer_rank=TTT_RANK, mesh_device="mesh")
+    sender = threaded_weight_bridge.ThreadedWeightBridge.sender(peer_rank=TTT_RANK, mesh_device=_HOST_MESH)
     sender.connect()
     sender.send_weights({"a": _HostPad([1]), "b": _HostPad([2])}, version=0)
     pads = list(sender._pads.values())
@@ -2293,13 +2338,13 @@ def async_rollout_over_blocking_sends(request, monkeypatch, thread_errors):
     producer = RolloutQueue.producer(peer_rank=TTML_RANK, capacity=request.param, num_generations=1)
     consumer = RolloutQueue.consumer(peer_rank=TTT_RANK, capacity=request.param, num_generations=1)
     server = _async_rollout_server(
-        threaded_weight_bridge.ThreadedWeightBridge.receiver(peer_rank=TTML_RANK, submeshes=["submesh"]),
+        threaded_weight_bridge.ThreadedWeightBridge.receiver(peer_rank=TTML_RANK, submeshes=[_HOST_MESH]),
         producer,
         sampler,
         [_zero_reward],
     )
     client = async_rollout.AsyncRolloutClient(
-        bridge=threaded_weight_bridge.ThreadedWeightBridge.sender(peer_rank=TTT_RANK, mesh_device="mesh"),
+        bridge=threaded_weight_bridge.ThreadedWeightBridge.sender(peer_rank=TTT_RANK, mesh_device=_HOST_MESH),
         queue=consumer,
     )
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)

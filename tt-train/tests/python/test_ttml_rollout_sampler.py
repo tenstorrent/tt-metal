@@ -249,8 +249,7 @@ def _teacher_forced_logprobs(model, sampler: TTMLRolloutSampler, batch: RolloutB
     layout = sampler._batch_layout
     with run_mode(model, RunMode.EVAL), no_grad():
         nlog = policy_nlog_probs(model, inputs, targets, mapper=layout.mapper, temperature=temperature)
-        teacher = -np.asarray(nlog.to_numpy(ttnn.DataType.FLOAT32, composer=layout.composer), dtype=np.float32)
-        teacher = teacher.reshape(B, Tp)
+        teacher = -layout.to_torch(nlog.get_value()).float().numpy().reshape(B, Tp)
     ttml.autograd.AutoContext.get_instance().reset_graph()
     sampled = -place_old_nlog_probs(batch.prompts, batch.completions, batch.logprobs, Tp)
     return teacher, sampled, mask
@@ -324,5 +323,19 @@ def test_rollout_logprobs_match_teacher_forced_on_two_devices(fresh_device_mesh,
             device_config,
             temperature=0.0,
             completions_per_prompt=2,
+        )
+    _assert_rows_match_teacher_forced(rows)
+
+
+@pytest.mark.requires_device
+@pytest.mark.slow
+@pytest.mark.parametrize("temperature", [0.0, 1.0], ids=["greedy", "t1"])
+def test_rollout_logprobs_match_teacher_forced_on_tp(fresh_device_mesh, temperature):
+    """Llama with TP on a [1, 2] mesh: every device holds all rows and its shard of the weights."""
+    device_config = DeviceConfig({"device_config": {"enable_tp": True, "mesh_shape": [1, 2]}})
+    mesh = build_mesh(device_config)
+    with fresh_device_mesh(mesh.shape, mesh.axis_names, what="rollout with TP on two devices"):
+        rows = _rollout_vs_teacher_forced(
+            LLAMA_1B_TRANSFORMER_CONFIG, HF_LLAMA_MODEL_ID, {}, device_config, temperature
         )
     _assert_rows_match_teacher_forced(rows)

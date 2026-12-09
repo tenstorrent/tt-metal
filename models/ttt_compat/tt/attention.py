@@ -657,7 +657,7 @@ class Attention(LightweightModule):
     ) -> None:
         """In-place replace the on-device attention weights via ``ttnn.copy``.
 
-        HF-format input contract (see ``LLAMA_WEIGHT_TRANSFER.md``): required
+        HF-format input contract (see ``WEIGHT_TRANSFER.md``): required
         ``self_attn.{q,k,v,o}_proj.weight`` plus optional biases/QK-norm gammas,
         as HF Linear shapes wrapped in two leading unit dims, bf16, TILE,
         DRAM-interleaved, replicated.
@@ -668,12 +668,12 @@ class Attention(LightweightModule):
         for Llama-3.2-1B-Instruct). When it disagrees with ``self.use_hf_rope``
         an HF<->Meta row permutation is required; not implemented (raises).
 
-        Conversion (single-device only): transpose each proj (mirrors the
-        constructor's ``torch.transpose``), concat Q/K/V along the output dim,
-        then ``_update_wqkv``/``_update_wo`` ``ttnn.copy`` into existing buffers,
+        Conversion: transpose each proj (mirrors the constructor's
+        ``torch.transpose``), concat Q/K/V along the output dim, then
+        ``_update_wqkv``/``_update_wo`` ``ttnn.copy`` into existing buffers,
         preserving buffer addresses (so captured traces and the prefetcher's
-        recorded addresses stay valid). The multi-device per-device
-        chunk-transpose-concat is not yet implemented.
+        recorded addresses stay valid). On a 1 x N TP mesh each input holds the
+        device's chunk, so the same ops build each device's buffer.
 
         Raises ``ValueError`` when optional inputs don't match construction-time
         presence (e.g. biases passed but the module has no QKV bias).
@@ -685,13 +685,6 @@ class Attention(LightweightModule):
                 "Permute Q/K rows on the caller side, or extend update() with the "
                 "on-device row-permutation kernel."
             )
-        if self.num_devices_per_group != 1:
-            raise NotImplementedError(
-                "Attention.update for num_devices_per_group > 1 is not yet "
-                "implemented; the multi-device path needs the constructor's "
-                "per-device chunk-transpose-concat (see __init__'s qkv_list loop)."
-            )
-
         q_t = ttnn.transpose(q_proj, -2, -1)
         k_t = ttnn.transpose(k_proj, -2, -1)
         v_t = ttnn.transpose(v_proj, -2, -1)

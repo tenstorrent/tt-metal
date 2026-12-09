@@ -165,6 +165,7 @@ def build_rollout_sampler(
             top_k=remote_rollout.top_k,
             top_p=remote_rollout.top_p,
             dummy_weights=True,
+            tensor_parallel=remote_rollout.tensor_parallel,
         )
     raise ValueError(f"unknown rollout sampler {source!r}")
 
@@ -180,6 +181,8 @@ class RemoteRolloutConfig:
     top_p: float = 1.0
     # ttt_remote_async: scored batches buffered on each rank.
     rollout_queue_capacity: int = 2
+    # Devices per tt-transformers model; must equal the training TP size (1 without TP).
+    tensor_parallel: int = 1
 
 
 @dataclass
@@ -991,7 +994,7 @@ def policy_nlog_probs(
     if temperature > 0 and temperature != 1.0:
         logits = logits * (1.0 / temperature)
     tgt = ttml.autograd.Tensor.from_numpy(targets, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32, mapper)
-    nlog = ttml.ops.loss.cross_entropy_loss(logits, tgt, ttml.ops.ReduceType.NONE)
+    nlog = ttml.parallel.cross_entropy_loss(logits, tgt, ttml.ops.ReduceType.NONE)
     return ttml.ops.reshape.reshape(nlog, [B_local, Tp])
 
 
@@ -1093,6 +1096,12 @@ def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_
         raise ValueError(
             f"GRPOTrainer: rollout_backend={config.rollout_backend!r} does not support FSDP: "
             "the weight push needs replicated parameters."
+        )
+    training_tp = device_config.total_devices() if getattr(device_config, "enable_tp", False) else 1
+    if config.remote_rollout.tensor_parallel != training_tp:
+        raise ValueError(
+            f"GRPOTrainer: remote_rollout_config.tensor_parallel={config.remote_rollout.tensor_parallel} must equal "
+            f"the training TP size {training_tp}: the weight push does not re-split the weights."
         )
     if os.path.exists(model_source):
         raise ValueError(
@@ -1613,7 +1622,7 @@ class GRPOTrainer:
             old_np = place_old_nlog_probs(p, c, batch.logprobs[rows], Tp)
             nlog_new = self._compute_policy_nlog_probs(inputs, targets)
             self._compute_loss_and_backward(nlog_new, mask_np, old_np, advantages_np[rows], global_len)
-            new_np = nlog_new.to_numpy(ttnn.DataType.FLOAT32, composer=self._batch_layout.composer)
+            new_np = self._batch_layout.to_torch(nlog_new.get_value()).float().numpy()
             deallocate_tensors([nlog_new])
             micro_batch_logprobs.append((old_np, new_np, mask_np, advantages_np[rows]))
         self._record_clipping_stats(micro_batch_logprobs)

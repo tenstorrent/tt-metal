@@ -13,6 +13,7 @@ world_size == 2; self-skips otherwise. Run it on two P150 cards with:
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import sys
@@ -34,6 +35,10 @@ import ttnn  # noqa: E402
 
 from ttml.trainers.grpo_trainer.remote_rollout.threaded_weight_bridge import ThreadedWeightBridge  # noqa: E402
 from ttml.trainers.grpo_trainer.remote_rollout.weight_bridge import TTML_RANK, TTT_RANK  # noqa: E402
+from weight_bridge import _tp_weights  # noqa: E402
+
+# Pin fabric FABRIC_2D before either rank opens a device (both ranks must match).
+pytestmark = pytest.mark.usefixtures("_set_fabric_2d")
 
 _SPECS = {"weight.alpha": (1, 1, 32, 64), "weight.beta": (1, 1, 64, 32)}
 _VERSIONS = (0, 1, 2)
@@ -93,13 +98,51 @@ def _receiver_side() -> None:
     assert received == list(_VERSIONS)
 
 
-def test_threaded_weight_bridge_sends_versions_then_closes() -> None:
+@functools.cache
+def _init_distributed() -> None:
     if not ttnn.distributed_context_is_initialized():
         ttnn.init_distributed_context()
     ttml.autograd.AutoContext.get_instance().initialize_distributed_context(*sys.argv)
+
+
+def test_threaded_weight_bridge_sends_versions_then_closes() -> None:
+    _init_distributed()
     if _MPI_RANK == TTML_RANK:
         _sender_side()
     elif _MPI_RANK == TTT_RANK:
         _receiver_side()
     else:
         raise RuntimeError(f"Unexpected MPI rank {_MPI_RANK} (world_size={_WORLD_SIZE}).")
+
+
+def test_threaded_weight_bridge_sends_tp_shards() -> None:
+    """Each device of the [1, N] sender mesh sends its chunk to the same device of rank 1, for every version."""
+    _init_distributed()
+    n = _tp_weights.num_visible_devices()
+    mesh = _tp_weights.open_mesh(num_command_queues=2)
+    try:
+        if _MPI_RANK == TTML_RANK:
+            bridge = ThreadedWeightBridge.sender(peer_rank=TTT_RANK, mesh_device=mesh)
+            bridge.connect()
+            try:
+                for version in _VERSIONS:
+                    bridge.send_weights(_tp_weights.upload(mesh, version), version)
+            finally:
+                bridge.close()
+        else:
+            bridge = ThreadedWeightBridge.receiver(peer_rank=TTML_RANK, submeshes=[mesh])
+            bridge.connect()
+            received = []
+            try:
+                while True:
+                    with bridge.receive_weights(block=True) as got:
+                        if got is None:
+                            break
+                        version, (pads,) = got
+                        _tp_weights.check(pads, version, num_devices=n)
+                        received.append(version)
+            finally:
+                bridge.close()
+            assert received == list(_VERSIONS)
+    finally:
+        ttnn.close_mesh_device(mesh)

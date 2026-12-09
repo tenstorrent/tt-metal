@@ -28,8 +28,36 @@ from ttml.common.utils import repeat_interleave
 
 from ..grpo_trainer import RolloutBatch, RolloutSampler
 from ..rollout_batch_source import pad_logprobs, validate_rollout_batch
+from .weight_wire import shard_dim
 
 OptimizationsFn = Callable[[int, str], Any]
+
+# The tensor dim tensor parallelism shards for each HF weight name; every other weight is replicated.
+_TP_SHARD_DIM = {
+    "q_proj": 2,
+    "k_proj": 2,
+    "v_proj": 2,
+    "gate_proj": 2,
+    "up_proj": 2,
+    "lm_head": 2,
+    "embed_tokens": 2,
+    "o_proj": 3,
+    "down_proj": 3,
+}
+
+
+def _placement_name(dim: Optional[int]) -> str:
+    return "replicated" if dim is None else f"sharded on dim {dim}"
+
+
+def _check_tp_placements(hf_dict: dict) -> None:
+    for key, tensor in hf_dict.items():
+        want = _TP_SHARD_DIM.get(key.rsplit(".", 2)[-2])
+        got = shard_dim(key, tensor)
+        if got != want:
+            raise ValueError(
+                f"TTTRolloutSampler.update_weights: {key!r} is {_placement_name(got)}, expected {_placement_name(want)}"
+            )
 
 
 def _register_hub_config(model_source: str) -> None:
@@ -67,6 +95,7 @@ class TTTRolloutSampler(RolloutSampler):
         paged_block_size: int = 32,
         min_num_blocks: int = 1024,
         dummy_weights: bool = False,
+        tensor_parallel: int = 1,
     ) -> None:
         self.parent_mesh: Any = mesh_device
         self._dtype: Any = ttnn.bfloat16
@@ -76,8 +105,14 @@ class TTTRolloutSampler(RolloutSampler):
         self._max_completion_length: int = int(max_completion_length)
         self._weight_version: int = -1 if dummy_weights else 0
 
-        # one [1,1] submesh per device of the parent mesh
-        self._data_parallel: int = mesh_device.get_num_devices()
+        # one [1, tensor_parallel] submesh per data-parallel group of the parent mesh
+        num_devices = mesh_device.get_num_devices()
+        if tensor_parallel > 1 and list(mesh_device.shape)[0] != 1:
+            raise ValueError(f"tensor_parallel={tensor_parallel} needs a [1, N] mesh, got {list(mesh_device.shape)}")
+        if num_devices % tensor_parallel != 0:
+            raise ValueError(f"tensor_parallel={tensor_parallel} does not divide the {num_devices} devices of the mesh")
+        self._tensor_parallel: int = int(tensor_parallel)
+        self._data_parallel: int = num_devices // self._tensor_parallel
         self.submeshes: List[Any] = create_submeshes(mesh_device, self._data_parallel)
         if len(self.submeshes) != self._data_parallel:
             raise RuntimeError(f"expected {self._data_parallel} submeshes, got {len(self.submeshes)}")
@@ -474,6 +509,9 @@ class TTTRolloutSampler(RolloutSampler):
             )
         if len(weights) != len(self.models):
             raise RuntimeError(f"update_weights got {len(weights)} dicts but sampler has {len(self.models)} submeshes")
+        if self._tensor_parallel > 1:
+            for hf_dict in weights:
+                _check_tp_placements(hf_dict)
         for model, hf_dict in zip(self.models, weights):
             model.update_weights(hf_dict)
         self._weight_version = version

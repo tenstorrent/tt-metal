@@ -178,17 +178,13 @@ class LMHead(LightweightModule):
         but on device: optional ``ttnn.pad`` to ``padded_vocab_size``,
         ``ttnn.transpose``, contiguous per-chunk ``ttnn.slice``, then
         ``copy_to_buffer`` reshards into the DRAM-sharded dest (preserving
-        addresses). Single-device only; multi-device per-device gather not
-        implemented.
+        addresses). On a 1 x N TP mesh ``weight`` holds the device's vocab rows,
+        so the pad, transpose and slices work on each device's chunk.
 
         Tile-alignment caveat: ``ttnn.slice`` on TILE requires offsets aligned
         to TILE_SIZE (32); the default Llama configs satisfy this, but assert it
         rather than silently miscompile slices.
         """
-        assert self.num_devices == 1, (
-            "LMHead.update for num_devices > 1 is not yet implemented; "
-            "the multi-device path needs a per-device interleaved gather."
-        )
         tile_size = 32
         assert all(s % tile_size == 0 for s in self.split_sizes_dram_sharded), (
             f"LMHead.update requires every split in self.split_sizes_dram_sharded "
@@ -198,8 +194,9 @@ class LMHead(LightweightModule):
         )
 
         padded = weight
-        if self.vocab_size < self.padded_vocab_size:
-            pad_amount = self.padded_vocab_size - self.vocab_size
+        rows_per_device = self.padded_vocab_size // self.num_devices
+        if weight.shape[-2] < rows_per_device:
+            pad_amount = rows_per_device - weight.shape[-2]
             padded = ttnn.pad(padded, [(0, 0), (0, 0), (0, pad_amount), (0, 0)], value=0.0)
 
         permuted = ttnn.transpose(padded, -2, -1)
@@ -221,7 +218,7 @@ class LMHead(LightweightModule):
     def update(self, *, weight: ttnn.Tensor) -> None:
         """In-place replace the on-device LM-head weights via ``ttnn.copy``.
 
-        HF-format input (see ``LLAMA_WEIGHT_TRANSFER.md``): ``weight`` is
+        HF-format input (see ``WEIGHT_TRANSFER.md``): ``weight`` is
         ``lm_head.weight``, shape ``(1, 1, vocab_size, hidden_size)``, bf16, TILE,
         DRAM-interleaved, replicated.
 
