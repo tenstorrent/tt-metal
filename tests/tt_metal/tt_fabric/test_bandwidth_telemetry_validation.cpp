@@ -18,7 +18,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/discovery/cluster.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/fabric/fabric_telemetry.hpp>
+#include "tt_metal/fabric/fabric_telemetry.hpp"
 #include "tt_metal/fabric/fabric_telemetry_reader.hpp"
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
