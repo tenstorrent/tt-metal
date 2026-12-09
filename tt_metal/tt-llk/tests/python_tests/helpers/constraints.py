@@ -140,6 +140,17 @@ def get_valid_math_fidelities(format, operation=None, PERF_RUN: bool = False):
         ):
             return [MathFidelity.LoFi]
 
+    else:
+        # Wormhole/Blackhole: the SrcA layout is narrower than Quasar's, so the caps differ.
+        # Integer and block-float inputs are already exact at LoFi, Float16_b reaches full
+        # precision at HiFi2, and Float32 needs the high phases (HiFi3/HiFi4).
+        if format.input == DataFormat.Int8 or format.input.is_block_float():
+            return [MathFidelity.LoFi]
+        if format.input == DataFormat.Float16_b:
+            return [MathFidelity.LoFi, MathFidelity.HiFi2]
+        if format.input == DataFormat.Float32:
+            return [MathFidelity.HiFi3, MathFidelity.HiFi4]
+
     # HiFi2 will multiply BFP8 and BFP8_b in full precision, skip HiFi3 and HiFi4
     if PERF_RUN and format.input in [DataFormat.Bfp8_b, DataFormat.Bfp8]:
         return [MathFidelity.LoFi, MathFidelity.HiFi2]
@@ -156,19 +167,12 @@ def get_valid_math_fidelities(format, operation=None, PERF_RUN: bool = False):
     return list(ALL_MATH_FIDELITIES)
 
 
-def get_valid_eltwise_binary_math_fidelities(formats, math_op=None):
-    if math_op is not None and math_op != MathOperation.Elwmul:
-        return [MathFidelity.LoFi]
-    input_format = formats.input_format
-    if input_format == DataFormat.Int8:
-        return [MathFidelity.LoFi]
-    if input_format.is_block_float():
-        return [MathFidelity.LoFi]
-    elif input_format == DataFormat.Float16_b:
-        return [MathFidelity.LoFi, MathFidelity.HiFi2]
-    elif input_format == DataFormat.Float32:
-        return [MathFidelity.HiFi3, MathFidelity.HiFi4]
-    return list(ALL_MATH_FIDELITIES)
+# Elementwise FPU binary operations that support reuse_dest, shared by WH/BH and Quasar.
+REUSE_DEST_MATH_OPS = [
+    MathOperation.Elwadd,
+    MathOperation.Elwsub,
+    MathOperation.Elwmul,
+]
 
 
 def get_perf_math_operations():
@@ -336,7 +340,7 @@ _QUASAR_PACK_OUTPUTS = {
 }
 
 
-def _quasar_sfpu_hardware_format(fmt: DataFormat) -> DataFormat:
+def quasar_sfpu_hardware_format(fmt: DataFormat) -> DataFormat:
     """Map an SFPU-visible logical format to its Quasar hardware encoding."""
     return DataFormat.Int16 if fmt == DataFormat.UInt16 else fmt
 
@@ -344,7 +348,7 @@ def _quasar_sfpu_hardware_format(fmt: DataFormat) -> DataFormat:
 def _quasar_dest_hardware_format(fmt: DataFormat) -> DataFormat:
     if fmt == DataFormat.Tf32:
         return DataFormat.Float32
-    return _quasar_sfpu_hardware_format(fmt)
+    return quasar_sfpu_hardware_format(fmt)
 
 
 def _quasar_effective_sfpu_format(fmt: DataFormat) -> DataFormat:
@@ -355,7 +359,7 @@ def _quasar_effective_sfpu_format(fmt: DataFormat) -> DataFormat:
         return DataFormat.Float16
     if fmt == DataFormat.Tf32:
         return DataFormat.Float32
-    return _quasar_sfpu_hardware_format(fmt)
+    return quasar_sfpu_hardware_format(fmt)
 
 
 def _quasar_fpu_source_format(fmt: DataFormat) -> DataFormat:
@@ -366,7 +370,7 @@ def _quasar_fpu_source_format(fmt: DataFormat) -> DataFormat:
         return DataFormat.Float16_b
     if fmt == DataFormat.Fp8_e4m3:
         return DataFormat.Float16
-    return _quasar_sfpu_hardware_format(fmt)
+    return quasar_sfpu_hardware_format(fmt)
 
 
 def _quasar_dest_format_matches_mode(
@@ -389,7 +393,7 @@ def is_valid_quasar_unpack_to_dest(
     That layout is accepted only for SFPU typecast, which reads the
     narrow representation and overwrites it with the converted result.
     """
-    l1_input_format = _quasar_sfpu_hardware_format(input_format)
+    l1_input_format = quasar_sfpu_hardware_format(input_format)
     unpack_out_format = _quasar_dest_hardware_format(unpack_output_format)
 
     # Check whether the unpacker supports the requested conversion.
@@ -420,11 +424,11 @@ def is_valid_quasar_fpu_path(
         return False
 
     # L1 input format.
-    hardware_input = _quasar_sfpu_hardware_format(input_format)
+    hardware_input = quasar_sfpu_hardware_format(input_format)
     # SrcA/B format, also used as the math format.
-    hardware_unpack_output = _quasar_sfpu_hardware_format(unpack_output_format)
+    hardware_unpack_output = quasar_sfpu_hardware_format(unpack_output_format)
     # Dest format, also used as the SFPU and packer input format.
-    hardware_dest = _quasar_sfpu_hardware_format(dest_format)
+    hardware_dest = quasar_sfpu_hardware_format(dest_format)
 
     return (
         hardware_unpack_output
@@ -439,8 +443,8 @@ def is_valid_quasar_packer_conversion(
     pack_input_format: DataFormat, output_format: DataFormat
 ) -> bool:
     """Validate a Dest -> L1 conversion against the Tensix packer table."""
-    hardware_input = _quasar_sfpu_hardware_format(pack_input_format)
-    hardware_output = _quasar_sfpu_hardware_format(output_format)
+    hardware_input = quasar_sfpu_hardware_format(pack_input_format)
+    hardware_output = quasar_sfpu_hardware_format(output_format)
     return hardware_output in _QUASAR_PACK_OUTPUTS.get(hardware_input, set())
 
 
