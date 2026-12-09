@@ -26,6 +26,7 @@
 #include "ttnn/operations/normalization/kernel_util/generic/bit.h"
 #include "ttnn/operations/normalization/kernel_util/generic/blocked_range.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "layernorm_compute_utils.h"
 
 namespace generic = norm::kernel_util::generic;
 
@@ -436,11 +437,6 @@ void kernel_main() {
 #else
     constexpr bool fp32_sfpu_finalizer = false;
 #endif
-#ifdef FP32_SFPU_AFFINE
-    constexpr bool fp32_sfpu_affine = true;
-#else
-    constexpr bool fp32_sfpu_affine = false;
-#endif
 #ifdef FUSED_PRE_ADD_REPLAY
     constexpr bool fused_pre_add_replay = true;
 #else
@@ -832,7 +828,8 @@ void kernel_main() {
         // with dfb_in so the next NCHt statistics iteration reads from the correct SRAM offset after CB wrap.
 
         const auto apply_affine = [&](const auto& block) __attribute__((always_inline)) {
-            if constexpr (fp32_sfpu_affine && (do_gamma == 1 || do_beta == 1)) {
+#ifdef FP32_SFPU_AFFINE
+            if constexpr (do_gamma == 1 || do_beta == 1) {
                 dfb_xmm_obj.wait_front(static_cast<uint16_t>(block.full_block_size()));
                 if constexpr (do_gamma == 1) {
                     dfb_gamma_obj.wait_front(static_cast<uint16_t>(block.full_block_size()));
@@ -842,95 +839,16 @@ void kernel_main() {
                 }
                 pack_reconfig_data_format(dfb_out);
                 dfb_out_obj.reserve_back(static_cast<uint16_t>(block.full_block_size()));
+                const auto param_index = [](uint32_t tile_in_block) { return tile_in_block; };
                 if constexpr (do_gamma == 1 && do_beta == 1) {
-                    constexpr uint32_t data_dst = 0;
-                    constexpr uint32_t gamma_dst = 1;
-                    constexpr uint32_t beta_dst = 2;
-                    for (auto tile_in_block : block.local()) {
-                        tile_regs_acquire();
-                        reconfig_data_format_srca(dfb_xmm);
-                        copy_init(dfb_xmm);
-                        copy_tile(dfb_xmm, tile_in_block, data_dst);
-                        reconfig_data_format_srca(dfb_xmm, dfb_gamma);
-                        copy_init(dfb_gamma);
-                        copy_tile(dfb_gamma, tile_in_block, gamma_dst);
-                        reconfig_data_format_srca(dfb_gamma, dfb_beta);
-                        copy_init(dfb_beta);
-                        copy_tile(dfb_beta, tile_in_block, beta_dst);
-                        sfpu_mul_bcast_row_init();
-                        sfpu_mul_bcast_row(data_dst, gamma_dst);
-                        sfpu_add_bcast_row(data_dst, beta_dst);
-                        tile_regs_commit();
-                        tile_regs_wait();
-                        pack_tile(data_dst, dfb_out);
-                        tile_regs_release();
-                    }
+                    apply_fp32_sfpu_gamma_beta_affine_block(
+                        dfb_xmm, dfb_gamma, dfb_beta, dfb_out, block.local().size(), param_index);
                 } else if constexpr (do_gamma == 1) {
-                    constexpr uint32_t data0_dst = 0;
-                    constexpr uint32_t data1_dst = 1;
-                    constexpr uint32_t gamma0_dst = 2;
-                    constexpr uint32_t gamma1_dst = 3;
-                    for (std::uint32_t tile_in_block = 0; tile_in_block < block.local().size(); tile_in_block += 2) {
-                        const bool has_second_tile = tile_in_block + 1 < block.local().size();
-                        tile_regs_acquire();
-                        reconfig_data_format_srca(dfb_xmm);
-                        copy_init(dfb_xmm);
-                        copy_tile(dfb_xmm, tile_in_block, data0_dst);
-                        if (has_second_tile) {
-                            copy_tile(dfb_xmm, tile_in_block + 1, data1_dst);
-                        }
-                        reconfig_data_format_srca(dfb_xmm, dfb_gamma);
-                        copy_init(dfb_gamma);
-                        copy_tile(dfb_gamma, tile_in_block, gamma0_dst);
-                        if (has_second_tile) {
-                            copy_tile(dfb_gamma, tile_in_block + 1, gamma1_dst);
-                        }
-                        sfpu_mul_bcast_row_init();
-                        sfpu_mul_bcast_row(data0_dst, gamma0_dst);
-                        if (has_second_tile) {
-                            sfpu_mul_bcast_row(data1_dst, gamma1_dst);
-                        }
-                        tile_regs_commit();
-                        tile_regs_wait();
-                        pack_tile(data0_dst, dfb_out);
-                        if (has_second_tile) {
-                            pack_tile(data1_dst, dfb_out);
-                        }
-                        tile_regs_release();
-                    }
+                    apply_fp32_sfpu_single_affine_block<true>(
+                        dfb_xmm, dfb_gamma, dfb_out, block.local().size(), param_index);
                 } else {
-                    constexpr uint32_t data0_dst = 0;
-                    constexpr uint32_t data1_dst = 1;
-                    constexpr uint32_t beta0_dst = 2;
-                    constexpr uint32_t beta1_dst = 3;
-                    for (std::uint32_t tile_in_block = 0; tile_in_block < block.local().size(); tile_in_block += 2) {
-                        const bool has_second_tile = tile_in_block + 1 < block.local().size();
-                        tile_regs_acquire();
-                        reconfig_data_format_srca(dfb_xmm);
-                        copy_init(dfb_xmm);
-                        copy_tile(dfb_xmm, tile_in_block, data0_dst);
-                        if (has_second_tile) {
-                            copy_tile(dfb_xmm, tile_in_block + 1, data1_dst);
-                        }
-                        reconfig_data_format_srca(dfb_xmm, dfb_beta);
-                        copy_init(dfb_beta);
-                        copy_tile(dfb_beta, tile_in_block, beta0_dst);
-                        if (has_second_tile) {
-                            copy_tile(dfb_beta, tile_in_block + 1, beta1_dst);
-                        }
-                        sfpu_add_bcast_row_init();
-                        sfpu_add_bcast_row(data0_dst, beta0_dst);
-                        if (has_second_tile) {
-                            sfpu_add_bcast_row(data1_dst, beta1_dst);
-                        }
-                        tile_regs_commit();
-                        tile_regs_wait();
-                        pack_tile(data0_dst, dfb_out);
-                        if (has_second_tile) {
-                            pack_tile(data1_dst, dfb_out);
-                        }
-                        tile_regs_release();
-                    }
+                    apply_fp32_sfpu_single_affine_block<false>(
+                        dfb_xmm, dfb_beta, dfb_out, block.local().size(), param_index);
                 }
                 dfb_xmm_obj.pop_front(static_cast<uint16_t>(block.full_block_size()));
                 if constexpr (do_gamma == 1) {
@@ -942,6 +860,7 @@ void kernel_main() {
                 dfb_out_obj.push_back(static_cast<uint16_t>(block.full_block_size()));
                 return;
             }
+#endif
             if constexpr (do_gamma == 1) {
                 // Multiply by gamma
                 reconfig_data_format(dfb_xmm, dfb_gamma);
