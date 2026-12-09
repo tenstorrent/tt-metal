@@ -12,20 +12,27 @@
 # t1658 added the bodies that jobs really run: t1597/job1597.sh (f201; its exit code is 0 for all but FAILED, so its
 # verdict is read from jobs/<tag>/result), t1591/job1591.sh, t1612/job1612.sh and t1637/job1637.sh.
 # DRY_BODY=<file> checks a candidate file in place of t<n>/job<n>.sh.
-# Run: tt-project/harness/bin/fasth3-cpu bash tt-project/t1649/dry1649.sh <1588|1593|1594|1597|1591|1612|1637> [cases, default "A B C D E G F"]
+# Run: tt-project/harness/bin/fasth3-cpu bash tt-project/t1649/dry1649.sh <1588|1593|1594|1597|1591|1612|1637|1603|1622|1644|1633|1654|1660|1653> [cases, default "A B C D E G F"]
 set -uo pipefail
-n=${1:?1588, 1593, 1594, 1597, 1591, 1612 or 1637}; CASES=${2:-A B C D E G F}
-TREE=tree-ba296b215de6; DRVIN=in/drive_flash.py   # the lane's checkout and the staged driver the body copies
+n=${1:?1588, 1593, 1594, 1597, 1591, 1612, 1637, 1603, 1622, 1644, 1633, 1654, 1660 or 1653}; CASES=${2:-A B C D E G F}
+TREE=tree-ba296b215de6; DRVIN=in/drive_flash.py; BODYDEF=t$n/job$n.sh   # the lane's checkout and the staged driver the body copies
 case $n in
   1588) DIFFS=3:1 ;;
   1593|1594|1597) DIFFS=4:1 ;;
   1591) DIFFS=5:1; DRVIN=in/drive1591.py ;;
   1612) DIFFS=3:1; TREE=tree-a29b7b89691c; DRVIN=in/drive1612.py ;;
   1637) DIFFS=3:1; TREE=tree-e6b750851e27; DRVIN=in/drive1637.py ;;
-  *) echo "1588, 1593, 1594, 1597, 1591, 1612 or 1637"; exit 2 ;;
+  # t1666: the bodies left in finished tasks' folders (1603, 1622, 1644, 1653) and on finished tasks' branches only
+  # (1633, 1654, 1660: their ported pairs are in t1666/ported/)
+  1603|1622) DIFFS=4:1; DRVIN=in/drive_flash$n.py; BODYDEF=t$n/lane/job$n.sh ;;
+  1644) DIFFS=3:1; DRVIN=in/drive_flash$n.py; BODYDEF=t$n/lane/job$n.sh ;;
+  1654|1660) DIFFS=3:1; DRVIN=in/drive_flash$n.py; BODYDEF=t1666/ported/job$n.sh ;;
+  1633) DIFFS=3:1; TREE=tree-e6b750851e27; DRVIN=t1633/drive_flash1633.py; BODYDEF=t1666/ported/job$n.sh ;;
+  1653) DIFFS=3:1; DRVIN=in/drive1653.py ;;
+  *) echo "1588, 1593, 1594, 1597, 1591, 1612, 1637, 1603, 1622, 1644, 1633, 1654, 1660 or 1653"; exit 2 ;;
 esac
-P=/home/smarton/fasth3/tt-metal/tt-project; D=/home/smarton/fasth3/data/t1649/dry-$n; BODY=${DRY_BODY:-$P/t$n/job$n.sh}
-case $n in 1588|1593|1594|1597|1591|1612|1637) rm -rf /home/smarton/fasth3/data/t1649/dry-$n ;; esac
+P=/home/smarton/fasth3/tt-metal/tt-project; D=/home/smarton/fasth3/data/t1649/dry-$n; BODY=${DRY_BODY:-$P/$BODYDEF}
+case $n in 1588|1593|1594|1597|1591|1612|1637|1603|1622|1644|1633|1654|1660|1653) rm -rf /home/smarton/fasth3/data/t1649/dry-$n ;; esac
 echo "DRY: $n body $BODY sha256 $(sha256sum < $BODY | cut -c1-12)"
 miss=0
 # static: nothing in the body can send SIGKILL, and the driver is signalled in two places only (TERM, USR1)
@@ -34,17 +41,18 @@ elif [ "$(grep -cE 'kill -(TERM|USR1) \$PID' $BODY)" != 2 ]; then miss=1; echo "
 else echo "DRY: ok $n static: no SIGKILL, no timeout, the driver gets TERM and USR1 only"; fi
 for w in $TREE tt-metal; do mkdir -p $D/$w/models/tt_dit/tests/models/minimax_h3 || exit 3; echo ${TREE#tree-}0000 > $D/$w/COMMIT; done
 echo a29b7b89691c > $D/$TREE/BUILD
-mkdir -p $D/bin $D/in/frames $D/models/minimax-h3 $D/models/flash/fl2va_bf16 $D/models/lightx2v-h3-turbo $D/venv/bin $D/tasks \
+mkdir -p $D/bin $D/in/frames $(dirname $D/$DRVIN) $D/models/minimax-h3 $D/models/flash/fl2va_bf16 $D/models/lightx2v-h3-turbo $D/venv/bin $D/tasks \
   $D/build-f1d42f712847/ttnn/ttnn $D/build-f1d42f712847/build_Release/lib $D/build-a29b7b89691c/ttnn/ttnn $D/tt-metal/ttnn/ttnn || exit 3
 for b in build-f1d42f712847 build-a29b7b89691c tt-metal; do echo stub > $D/$b/ttnn/ttnn/_ttnn.so; done
 # 1591: its own lane check (two lines) goes; 1612 and 1637 pick the lane folder by host name: any other host gets the dry folder
 sed -E -e "s#^T=[^;]*;#T=$D;#" -e '/^\[ "\$\(hostname -s( \| tr A-Z a-z)?\)" = /d' -e '/not started, the chips are held:/d' \
   -e '/^\[ "\$N" = 32 \] \|\| /d' -e '/^n=\$\(chips\); \[ "\$n" -ge 32 \] \|\| /d' \
   -e '/^case "\$\(hostname -s\):\$T" in /d' -e '/is no lane of this script/d' \
+  -e "s#^HOST=\\\$\(hostname -s\); T=[^;]*;#HOST=dry; T=$D;#" -e '/^case \$HOST in bh-glx-803-/d' \
   -e "s#^ *\*\) echo \"job[0-9]+: this is .*#*) T=$D; LOAD_S=30 ;;#" $BODY > $D/bin/job$n.sh
 gone=$(diff $BODY $D/bin/job$n.sh | grep -c '^<'); new=$(diff $BODY $D/bin/job$n.sh | grep -c '^>')
 case $gone:$new in $DIFFS) ;; *) echo "DRY: miss $n the copy differs by $gone/$new lines, not $DIFFS"; exit 1 ;; esac
-for f in DONE-small DONE-tree DONE-build DONE-build-a29b7b89691c DONE-venv DONE-check DONE-flash DONE-base DONE-transformer \
+for f in DONE-small DONE-tree DONE-build DONE-build-a29b7b89691c DONE-venv DONE-check DONE-check-a29b7b89691c DONE-flash DONE-base DONE-transformer \
   in/cases.json in/prof1637.py in/frames/ex4-first.png in/frames/ex4-last.png models/minimax-h3/model_index.json \
   models/flash/fl2va_bf16/config.json models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors \
   models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors; do : > $D/$f; done

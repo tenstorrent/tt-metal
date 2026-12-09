@@ -39,6 +39,61 @@ HEIGHT, WIDTH = 768, 1344
 RUNS = 5
 STATE = {"mesh": None, "on": False, "kind": ""}
 
+# Stop path (t1649: taken from drive_flash1598.py of commit 8382d9212763, proven on a galaxy by task 1639,
+# `STOPPATH: ok ecd815daadbf`; it came after job 526 on f202: a SIGTERM that never reached this handler, then a
+# SIGKILL with the device open). A stop must end in the device close of the fixture's teardown, never in a kill:
+# - the handlers are set at import and only record until the test body arms them, so a stop that lands while the
+#   fixture opens the device is kept and the open is not torn;
+# - outside the test body a signal raises nothing, so the close itself is never interrupted;
+# - the job body's stop file is read by a thread and handed to the main thread without a kernel signal (the route
+#   that does not depend on what the launcher or a library did to the signal table);
+# - SIGUSR1 dumps every thread's stack to the log (the job body asks for it when a stop is not taken).
+import _thread  # noqa: E402
+import signal  # noqa: E402
+import faulthandler  # noqa: E402
+import sys  # noqa: E402
+import threading  # noqa: E402
+
+from loguru import logger  # noqa: E402
+
+_STOP = {"why": None, "armed": False, "raised": 0.0, "at": []}
+STOP_FILE = Path(os.environ.get("T1205_STOP_FILE") or (ROOT / "stop-request"))
+RETRY_S = 0.5  # a stop that did not reach the test body is raised again after this long (job 464: 3 s lost 9 s)
+
+
+def _term(signum, frame):
+    now = time.time()
+    if _STOP["why"] is None:
+        _STOP["why"] = f"signal {signum}"
+    if _STOP["armed"] and now - _STOP["raised"] >= RETRY_S:
+        _STOP["raised"] = now
+        if frame is not None and len(_STOP["at"]) < 40:  # where each raise went in: the log names the ones that were lost
+            _STOP["at"].append(f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno} {frame.f_code.co_name}")
+        raise KeyboardInterrupt(_STOP["why"])
+
+
+def _watch_stop_file():
+    while True:
+        if STOP_FILE.exists() and (_STOP["why"] is None or _STOP["armed"]):
+            try:
+                _thread.interrupt_main(signal.SIGTERM)
+            except TypeError:  # Python < 3.10: only SIGINT can be simulated
+                _thread.interrupt_main()
+            time.sleep(RETRY_S)
+        time.sleep(0.1)
+
+
+for _s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(_s, _term)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGUSR1})
+faulthandler.register(signal.SIGUSR1, file=sys.__stderr__, all_threads=True)
+threading.Thread(target=_watch_stop_file, name="t1205-stop-file", daemon=True).start()
+
+
+class OutOfTime(RuntimeError):  # this driver has no deadline; the name is kept for the shared test body
+    pass
+
+
 _orig_load_model = cache.load_model
 
 
@@ -244,9 +299,7 @@ def _instrument(tower_cls, encoder_cls):
     tower_cls.forward, encoder_cls.forward = tower_forward, encoder_forward
 
 
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
-def test_t1205(mesh_device):
-    ROOT.mkdir(parents=True, exist_ok=True)
+def _run(mesh_device):
     STATE["mesh"] = mesh_device
     cache.load_model = _load_model
     t0 = time.perf_counter()
@@ -288,3 +341,43 @@ def test_t1205(mesh_device):
     for kind in kinds:  # the pipeline still encodes after the traces are released
         _say(f"stage {kind} after the traces: {encode(kind):.4f} s")
     (ROOT / "done").write_text(JOB + "\n")
+
+
+@pytest.fixture(autouse=True)
+def _stop_gate():
+    # set up before mesh_device (autouse fixtures come first in a scope): a stop that is already there ends the job
+    # before the device open
+    why = _STOP["why"] or (STOP_FILE.read_text().strip()[:200] if STOP_FILE.exists() else None)
+    if why:
+        ROOT.mkdir(parents=True, exist_ok=True)
+        (ROOT / "stopped").write_text(f"stop before the device open: {why}\n")
+        logger.warning(f"T1205 stopped before the device open: {why}")
+        pytest.skip(f"stopped before the device open: {why}")
+    logger.info("T1205 gate: no stop, the device opens next")
+    yield
+
+
+@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
+def test_t1205(mesh_device):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    (ROOT / "stopped").unlink(missing_ok=True)
+    logger.info("T1205 body: the device is open")
+    try:
+        try:
+            _STOP["armed"] = True
+            if _STOP["why"] is not None:
+                raise KeyboardInterrupt(f"{_STOP['why']} before the test body")
+            _run(mesh_device)
+        except (OutOfTime, KeyboardInterrupt) as e:
+            _STOP["armed"] = False
+            (ROOT / "stopped").write_text(f"{type(e).__name__}: {e}\n")
+            logger.warning(f"T1205 stopped: {type(e).__name__}: {e}")
+        finally:
+            _STOP["armed"] = False
+    except KeyboardInterrupt as e:  # a second raise that came in before the first one's disarm
+        _STOP["armed"] = False
+        (ROOT / "stopped").write_text(f"KeyboardInterrupt: {e}\n")
+        logger.warning(f"T1205 stopped: KeyboardInterrupt (second raise): {e}")
+    if _STOP["at"]:
+        logger.info(f"T1205 stop raised {len(_STOP['at'])} time(s), at: {' | '.join(_STOP['at'])}")
+    logger.info("T1205 body ends: the fixture closes the device")

@@ -126,27 +126,27 @@ grp_left() {  # the pids still in the command's process group
   done 2> /dev/null
   return 0
 }
-reap() {  # TERM to each pid left (by pid, never to a process group), KILL to what is still there some seconds later
+reap() {  # TERM to each pid left (by pid, never to a process group); what is still there some seconds later is named, never killed
   local L p n lim
   L=$(grp_left); [ -n "$L" ] || return 0
   say "left by the command: $(for p in $L; do echo "$p $(tr '\0' ' ' < /proc/$p/cmdline 2> /dev/null | cut -c1-70);"; done | tr '\n' ' ')"
   kill -TERM $L 2> /dev/null
   lim=$((START + BUDGET - $(date +%s) - 5)); [ $lim -le 8 ] || lim=8
   for ((n = 0; n < lim; n++)); do sleep 1; L=$(grp_left); [ -n "$L" ] || return 0; done
-  kill -KILL $L 2> /dev/null; sleep 1
-  L=$(grp_left); [ -z "$L" ] || say "still there after KILL: $(echo $L)"
+  say "still there $lim s after TERM, no KILL from here (it may hold the device): $(echo $L)"
   return 0
 }
 [ -z "$TERMED" ] || { say "asked to stop before its start; nothing opened"; refuse 75; }
 
 left=$((START + BUDGET - $(date +%s)))
-# the command stops by itself 60 s before the end; TERM 35 s before it, KILL 10 s before it
+# the command stops by itself 60 s before the end; TERM 35 s before it. No KILL from this script (stop path of commit
+# 610bb9728a6a, t1666): a driver that holds the device closes it itself, and only the broker's own limit ends the job.
 if [ $MODE = own ]; then
   say "own job $JOB: budget $BUDGET s, script tasks/$ARG, chips $(ls /dev/tenstorrent | wc -l)"
   cd $J || refuse 3
   env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=$O/home TMPDIR=$T/tmp/job LANG=C.UTF-8 T1467_T=$T T1467_JOB=$JOB \
     T1467_JOBDIR=$J T1467_DEADLINE=$((START + BUDGET - 60)) taskset -c $CPUL \
-    timeout --preserve-status -s TERM -k 25 $((left - 35)) bash $T/tasks/$ARG > $J/run.log 2>&1 9>&- &
+    timeout --preserve-status -s TERM $((left - 35)) bash $T/tasks/$ARG > $J/run.log 2>&1 9>&- &
 else
   ENVV=(PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$O/home TMPDIR=$T/tmp/job LANG=C.UTF-8
     LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1
@@ -169,7 +169,7 @@ else
   # an earlier job's clip error would count as "nothing missing" in the driver: it moves to that job's folder
   for f in $R/*.error; do [ -e "$f" ] && mv "$f" "$J/$(basename "$f").before"; done
   env -i "${ENVV[@]}" T1422_ROOT=$R T1422_DEADLINE=$((START + BUDGET - 60)) taskset -c $CPUL \
-    timeout --preserve-status -s TERM -k 25 $((left - 35)) $PY -sv --timeout=$((left - 12)) "$DRV" -k test_t1422 > $J/run.log 2>&1 9>&- &
+    timeout --preserve-status -s TERM $((left - 35)) $PY -sv --timeout=$((left - 12)) "$DRV" -k test_t1422 > $J/run.log 2>&1 9>&- &
 fi
 CPID=$!
 [ -z "$TERMED" ] || kill -TERM $CPID 2> /dev/null  # a stop that came between the check above and the start

@@ -31,3 +31,29 @@ or run it. f201 part skipped (outage, update of 16:55 EST; ledger entry 8745 cov
 5. `bash tt-project/t1658/wait1658.sh pick <alias> <folder>` for both boxes; result.json (no_push).
 
 Left to report: t1486's author1486.sh, port1486.sh, prof1486.sh carry the old trap (not in the spec's list).
+
+## State at 18:33 EST (2026-12-09), run 6431 after the 4th compaction
+
+Done since the first commit (82623a698aaf):
+- Ported copies are now in place over the tracked files: t1603/lane/job1603.sh + t1603/drive_flash1603.py,
+  t1622/lane/job1622.sh + t1622/drive_flash1622.py, t1644/lane/job1644.sh + t1644/drive_flash1644.py,
+  t1653/job1653.sh + t1653/drive1653.py (hand port, unproven on a device), t1467/job1467.sh (bash -n only),
+  t1467/flashtask1467.sh + t1467/drive_flash1467.py (were untracked in the root; the untracked original
+  driver was replaced by its ported form, the original flashtask1467.sh is in t1666/scratch/old/).
+- Branch-only bodies of finished tasks 1633, 1654, 1660: ported pairs in t1666/ported/.
+- t1649/dry1649.sh: case sets for 1603, 1622, 1644, 1633, 1654, 1660, 1653. t1666/dry1666.sh runs them in a
+  row; detached as `dry1666` (log and rc in state/runs/6431/). 1603: all ok (8 ok, 0 miss).
+- Not ported (anchors missing): t1486's author1486.sh, port1486.sh, prof1486.sh; branch-only job1617.sh,
+  job1634.sh, job1648.sh (originals in scratch/old/). Their staged copies get moved aside.
+- Undo scripts of tasks 1634 and 1656 copied to scratch/undo/. Calls:
+  `undo1634c.sh yyz2-c21u08 /mnt/raid/smarton/fasth3-c21u08 941295c29c7f`, `undo1656.sh yyz2-c21u08`.
+- yyz2-c21u08 read at 18:29 EST (read-c21.sh): job.lock free; one `_factored_ec86e9a3` cache folder under
+  cache/dit/minimax-h3/; old bin: job1603.sh job1612.sh job1617.sh job1634.sh job1637.sh.
+
+Next, in this order:
+1. Read dry1666.log; fix a failing case set and rerun that number only.
+2. c21u08 under `ttp detach <name> --lock yyz2-c21u08`: clean-up of 1634/1656 (follow-up 17776), restage
+   job1603/1612/1637 with drivers, move aside job1617.sh and job1634.sh; ledger entry; close 8583.
+3. d30u08 the same way: restage job1612/1637, move aside job1631/1648/1653; never job1667.sh; ledger entry.
+4. `wait1658.sh pick` for both lanes; f201 skipped (outage; ledger entry 8745 covers its files).
+5. Notes, `tp-commit --check`, result.json (no_push).
