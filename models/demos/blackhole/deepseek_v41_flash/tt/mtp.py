@@ -1250,19 +1250,23 @@ class DSparkDrafter:
             xn = _DF.row_norm(xb, self.norm_w, R, [(0, 160, 16)])[0]
         else:
             xn = ttnn.rms_norm(xb, weight=self.norm_w, epsilon=1e-20)
-        logits = ttnn.matmul(
-            xn,
-            self.head.head_w if self.head_w_d is None else self.head_w_d,
-            compute_kernel_config=self.head.ckc if self.head_w_d is None else self.ckc,
-            dtype=ttnn.float32,
-        )  # [1,1,R,V/cols]
+        hw_d = self.head.head_w if self.head_w_d is None else self.head_w_d
+        ckc_d = self.head.ckc if self.head_w_d is None else self.ckc
+        rm_mode = os.environ.get("DSV41_DRAFT_SAMPLE_RM", "1") == "1"
+        lrm = None
+        if rm_mode and self.stop != "head" and os.environ.get("DSV41_XMM_DRAFT_HEAD", "0") == "1":
+            # DSV41_XMM_DRAFT_HEAD=1 (default off, bit-identical): the exact skinny matmul writes the row-major logits directly (no to_layout)
+            lrm = _DF.xmm_matmul("draft_head", xn, hw_d, ckc_d, ttnn.float32, out_rm=True)
+        if lrm is not None:
+            logits = lrm
+        else:
+            logits = ttnn.matmul(xn, hw_d, compute_kernel_config=ckc_d, dtype=ttnn.float32)  # [1,1,R,V/cols]
         if self.stop == "head":
             return {"tokens": [], "logits": [], "conf": logits}
         toks, lgs, mes = [], [], []
         tok = ttnn.slice(tok_rows, [0, 0], [U, 1])  # t_u
-        rm_mode = os.environ.get("DSV41_DRAFT_SAMPLE_RM", "1") == "1"
         conf_rm = os.environ.get("DSV41_DRAFT_CONF_RM", "1") == "1"
-        if rm_mode:
+        if rm_mode and lrm is None:
             lrm = ttnn.to_layout(
                 logits, ttnn.ROW_MAJOR_LAYOUT
             )  # untilize once; the 5 steps slice / add / argmax in row-major

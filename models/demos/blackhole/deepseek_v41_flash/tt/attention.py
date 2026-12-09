@@ -405,7 +405,17 @@ class DSV41Attention:
             int(x.shape[-2]) > 32
         ):  # spec verify with > 32 rows (DSV41_SPEC_ROWS): the tuned 1D configs are per_core_M = 1 (<= 32 rows)
             return ttnn.linear(x, w, compute_kernel_config=ckc, core_grid=ttnn.CoreGrid(y=8, x=8), **kw)
-        return ttnn.linear(x, w, compute_kernel_config=ckc, **self._proj[name], **kw)
+        pk = self._proj[name]
+        if os.environ.get("DSV41_XMM_LIN", "0") == "1" and "program_config" in pk and set(kw) <= {"dtype"}:
+            # DSV41_XMM_LIN=1 (default off, bit-identical): projections with a 1D config run the exact skinny matmul (draft_fused.xmm)
+            from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+            o = _DF.xmm_matmul(
+                f"lin_{name}", x, w, ckc, kw.get("dtype") or x.dtype, program_config=pk["program_config"]
+            )
+            if o is not None:
+                return o
+        return ttnn.linear(x, w, compute_kernel_config=ckc, **pk, **kw)
 
     def _rope_rows(self, x, c, s, name="SW"):
         """x [..., 512] (any leading dims): x * C + (x @ P) * S with full-width tables broadcast over rows."""

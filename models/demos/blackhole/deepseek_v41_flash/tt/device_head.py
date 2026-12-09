@@ -301,15 +301,22 @@ class DSV41DeviceHead:
                 if getattr(self, "_norm_rows", None) is None:  # (first call: the eager warm-up, outside any trace)
                     self._norm_rows = ttnn.repeat(self.norm_w, [1, 1, 32, 1])
                 # the add / rsqrt / multiply / multiply / typecast below as one program
-                return ttnn.matmul(
-                    _DF.head_norm_apply(x, ms, self._norm_rows, self.eps),
-                    self.head_w,
-                    compute_kernel_config=self.ckc,
-                    dtype=ttnn.float32,
-                )
+                return self.logits(_DF.head_norm_apply(x, ms, self._norm_rows, self.eps))
         x = ttnn.typecast(
             ttnn.multiply(ttnn.multiply(x, ttnn.rsqrt(ttnn.add(ms, self.eps))), self.norm_w), ttnn.bfloat16
         )
+        return self.logits(x)
+
+    def logits(self, x, tag="head"):
+        """x [1,1,T,dim] bf16 -> fp32 logits shard. DSV41_XMM_HEAD=1 (default off, bit-identical): T <= 32 rows run the exact skinny matmul
+        (draft_fused.xmm: the stock accumulation, x multicast once, the head streamed with transaction ids in flight).
+        """
+        if os.environ.get("DSV41_XMM_HEAD", "0") == "1":
+            from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+            o = _DF.xmm_matmul(tag, x, self.head_w, self.ckc, ttnn.float32)
+            if o is not None:
+                return o
         return ttnn.matmul(x, self.head_w, compute_kernel_config=self.ckc, dtype=ttnn.float32)
 
     def sample(self, logits, mesh_config, ccl):

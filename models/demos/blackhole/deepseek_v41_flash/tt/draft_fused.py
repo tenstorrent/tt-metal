@@ -1589,3 +1589,211 @@ def markov_final(pair, embed_m, shard, cols, U, T, drafts):
     )
     ttnn.generic_op([pair, embed_m, drafts], prog)
     return drafts
+
+
+# ---- exact skinny matmul (DSV41_XMM) -------------------------------------------------------------------------------
+# out [1,1,T,N] = x [1,1,T,K] @ w [1,1,K,N] for T <= 32 rows (one tile row), bit-identical to the stock 1D-multicast matmul
+# with the given in0_block_w / compute config: every output tile sees the stock block accumulation (xmm_compute.cpp).
+# The data movement differs: x is multicast once to every core (resident, KT tiles), w streams per core in chunks with
+# D NoC transaction ids in flight, instead of the stock per-block in0 multicast handshake and two-block in1 buffer.
+_XMM_FAIL = set()
+
+
+def _xmm_int(name, default):
+    return int(os.environ.get(name, str(default)))
+
+
+def _xmm_tb(dt):
+    return {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088, ttnn.float32: 4096}.get(dt)
+
+
+def _xmm_plan(mesh, K, N, wdt, fp32, out_dt, nt=None):
+    """-> dict of the program geometry, or None when it does not fit."""
+    grid = mesh.compute_with_storage_grid_size()
+    gx, gy = int(grid.x), int(grid.y)
+    KT, NTILES = K // 32, N // 32
+    NT = int(nt or _xmm_int("DSV41_XMM_NT", 0) or -(-NTILES // (gx * gy)))
+    C = -(-NTILES // NT)
+    if C > gx * gy:
+        return None
+    rows = -(-C // gx)
+    TB = _xmm_tb(wdt)
+    dst = 4 if fp32 else 8
+    SW = max(d for d in range(1, min(NT, dst) + 1) if NT % d == 0)
+    return dict(gx=gx, rows=rows, C=C, NT=NT, SW=SW, KT=KT, NTILES=NTILES, TB=TB)
+
+
+def xmm_ok(x, w, bw, out_dtype=ttnn.float32, fp32=True):
+    try:
+        if len(x.shape) != 4 or len(w.shape) != 4 or int(x.shape[0]) * int(x.shape[1]) != 1:
+            return False
+        if int(w.shape[0]) * int(w.shape[1]) != 1 or int(x.shape[3]) != int(w.shape[2]):
+            return False
+        if x.layout != ttnn.TILE_LAYOUT or w.layout != ttnn.TILE_LAYOUT or x.dtype != ttnn.bfloat16:
+            return False
+        if w.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or out_dtype not in (ttnn.float32, ttnn.bfloat16):
+            return False
+        if x.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+            return False
+        if w.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+            return False
+        if w.memory_config().buffer_type != ttnn.BufferType.DRAM:
+            return False
+        T, K, N = int(x.shape[2]), int(x.shape[3]), int(w.shape[3])
+        if T > 32 or K % 32 or N % 32 or (K // 32) % bw:
+            return False
+        if (K // 32) * 2048 > _xmm_int("DSV41_XMM_IN0_KB", 352) * 1024:
+            return False
+        return _xmm_plan(x.device(), K, N, w.dtype, fp32, out_dtype) is not None
+    except Exception:
+        return False
+
+
+def xmm(x, w, bw, fidelity, fp32=True, l1acc=True, out_dtype=ttnn.float32, out_rm=False, memory_config=None, nt=None):
+    """x [1,1,T,K] bf16 TILE (T <= 32), w [1,1,K,N] bf16 / bfp8 TILE (DRAM interleaved) -> [1,1,T,N] (``out_dtype`` TILE,
+    or fp32 ROW_MAJOR with ``out_rm``): the stock ``ttnn.matmul(x, w, program_config=<1D mcast, in0_block_w=bw>,
+    compute_kernel_config=<fidelity, fp32_dest_acc_en=fp32, packer_l1_acc=l1acc>, dtype=out_dtype)`` bit for bit.
+    """
+    mesh = x.device()
+    T, K, N = int(x.shape[2]), int(x.shape[3]), int(w.shape[3])
+    p = _xmm_plan(mesh, K, N, w.dtype, fp32, out_dtype, nt)
+    KT, NT, SW, TB, C, gx, rows, NTILES = (p[k] for k in ("KT", "NT", "SW", "TB", "C", "gx", "rows", "NTILES"))
+    NB = KT // bw
+    L1ACC = int(bool(l1acc) and NB > 1)
+    part_dt = (ttnn.float32 if fp32 else ttnn.bfloat16) if L1ACC else (ttnn.float32 if fp32 else out_dtype)
+    if out_rm:
+        assert out_dtype == ttnn.float32
+    cdt = out_dtype
+    chunk_b = _xmm_int("DSV41_XMM_CHUNK_KB", 16) * 1024
+    KC = bw
+    for kc in range(bw, KT + 1, bw):
+        if KT % kc == 0 and kc * NT * TB <= chunk_b:
+            KC = kc
+    D = max(1, min(14, _xmm_int("DSV41_XMM_DEPTH", 8), KT // KC))
+    RING = D + 2
+    S = max(1, min(_xmm_int("DSV41_XMM_SENDERS", 4), C, KT))
+    S = -(-KT // -(-KT // S))  # every sender holds at least one page
+    cores = [(cx, cy) for cy in range(rows) for cx in range(gx)]
+    NC = len(cores)
+    core_set = _crs(cores)
+    mem = memory_config or ttnn.DRAM_MEMORY_CONFIG
+    if out_rm:
+        out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, N]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, mem)
+    else:
+        out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, N]), out_dtype, ttnn.TILE_LAYOUT, mesh, mem)
+    c0 = mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, 0))
+    c1 = mesh.worker_core_from_logical_core(ttnn.CoreCoord(gx - 1, rows - 1))
+    per = -(-KT // S)
+    rt_r, rt_w, rt_c = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for i, (cx, cy) in enumerate(cores):
+        n0 = i * NT
+        nv = max(0, min(NT, NTILES - n0)) if i < C else 0
+        s_on = i < S
+        p0 = i * per if s_on else 0
+        npg = max(0, min(per, KT - p0)) if s_on else 0
+        rt_r[cx][cy] = [n0, nv]
+        rt_w[cx][cy] = [i + 1 if s_on else 0, p0, npg, c0.x, c0.y, c1.x, c1.y, n0, nv]
+        rt_c[cx][cy] = [nv]
+    IN0, IN1, PART, OUT = 0, 1, 2, 3
+    ptb = _xmm_tb(part_dt)
+    otb = _xmm_tb(cdt)
+    cbs = [
+        _cb(core_set, IN0, KT, 2048, ttnn.bfloat16),
+        _cb(core_set, IN1, RING * KC * NT, TB, w.dtype),
+        _cb(core_set, PART, NT, ptb, part_dt),
+        _cb(core_set, OUT, NT, otb, cdt),
+    ]
+    reader = _kernel(
+        f"{KDIR}/xmm_reader.cpp",
+        core_set,
+        [IN1, KT, KC, NT, NTILES, TB, D, RING] + _acc(w),
+        rt_r,
+        ttnn.ReaderConfigDescriptor(),
+        [w.buffer_address()],
+    )
+    writer = _kernel(
+        f"{KDIR}/xmm_writer.cpp",
+        core_set,
+        [IN0, OUT, KT, NT, S, NC, otb, int(bool(out_rm)), T, N * 4] + _acc(x) + _acc(out),
+        rt_w,
+        ttnn.WriterConfigDescriptor(),
+        [x.buffer_address(), out.buffer_address()],
+    )
+    cc = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=bool(fp32), math_approx_mode=False)
+    if fp32 and part_dt == ttnn.float32:
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[PART] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cc.unpack_to_dest_mode = modes
+    compute = _kernel(
+        f"{KDIR}/xmm_compute.cpp", core_set, [IN0, IN1, PART, OUT, bw, KT, KC, NT, SW, L1ACC], rt_c, cc, []
+    )
+    prog = ttnn.ProgramDescriptor(
+        kernels=[reader, writer, compute],
+        semaphores=[ttnn.SemaphoreDescriptor(id=s, core_ranges=core_set, initial_value=0) for s in range(S)],
+        cbs=cbs,
+    )
+    prog.custom_program_hash = _hash(
+        0xD14,
+        T,
+        K,
+        N,
+        bw,
+        str(fidelity),
+        int(bool(fp32)),
+        L1ACC,
+        str(out_dtype),
+        int(bool(out_rm)),
+        str(w.dtype),
+        NT,
+        SW,
+        KC,
+        D,
+        S,
+        NC,
+        tuple(_acc(x)),
+        tuple(_acc(w)),
+        tuple(_acc(out)),
+    )
+    ttnn.generic_op([x, w, out], prog)
+    return out
+
+
+def xmm_try(tag, x, w, bw, fidelity, fp32=True, l1acc=True, out_dtype=ttnn.float32, out_rm=False):
+    """xmm() if it applies and has not failed before for ``tag`` (the first call of a site is the eager compile pass: a program that
+    cannot be built there, e.g. its circular buffers clash with live L1 tensors, is remembered and the caller falls back), else None.
+    """
+    if tag in _XMM_FAIL or not xmm_ok(x, w, bw, out_dtype, fp32):
+        return None
+    try:
+        return xmm(x, w, bw, fidelity, fp32, l1acc, out_dtype, out_rm)
+    except Exception as e:  # noqa: BLE001
+        _XMM_FAIL.add(tag)
+        print(f"DSV41_XMM {tag}: falling back to ttnn.matmul ({type(e).__name__}: {str(e)[:200]})", flush=True)
+        return None
+
+
+def xmm_matmul(tag, x, w, ckc, dtype=ttnn.float32, out_rm=False, program_config=None):
+    """Drop-in for ``ttnn.matmul(x, w, compute_kernel_config=ckc, dtype=dtype[, program_config=program_config])`` (out_rm: followed by
+    ``to_layout(ROW_MAJOR)``) via xmm_try, or None (the caller runs the stock op). Without a program config the stock op picks the 1D
+    in0-multicast config of a narrow single-tile-row matmul, in0_block_w = 2 for an even K tile count, else 1."""
+    T, K, N = int(x.shape[-2]), int(x.shape[-1]), int(w.shape[-1])
+    if program_config is not None:
+        if (
+            not isinstance(program_config, ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig)
+            or not program_config.mcast_in0
+        ):
+            return None
+        if int(program_config.per_core_M) != 1 or program_config.fused_activation is not None:
+            return None
+        bw = int(program_config.in0_block_w)
+    else:
+        if T > 32 or N < 288:  # (narrow: width / height > 8 tiles)
+            return None
+        bw = 2 if (K // 32) % 2 == 0 else 1
+    try:
+        fid, fp32, l1acc = ckc.math_fidelity, bool(ckc.fp32_dest_acc_en), bool(ckc.packer_l1_acc)
+        if ckc.math_approx_mode or getattr(ckc, "dst_full_sync_en", False):
+            return None
+    except AttributeError:
+        return None
+    return xmm_try(tag, x, w, bw, fid, fp32, l1acc, dtype, out_rm)

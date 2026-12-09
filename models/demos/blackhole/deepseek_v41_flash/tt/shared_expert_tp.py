@@ -11,6 +11,8 @@ reduce_scatter over mesh axis 1 of the MoE block (tt/moe_block.py), so no extra 
 Weights are bfp8 like the replicated version: per chip 1/8 of the bytes (4.7 MB instead of 37.6 MB per layer).
 """
 
+import os
+
 import torch
 
 import ttnn
@@ -93,7 +95,16 @@ class DSV41SharedExpertColTP:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             **({"program_config": pc} if pc else {}),
         )
-        gu = ttnn.linear(h, self.w01, **kw(self.pc1, self.mid_dtype))
+        xmm = os.environ.get("DSV41_XMM_SHARED", "0") == "1" and self.pc1 is not None
+        gu = None
+        if (
+            xmm
+        ):  # DSV41_XMM_SHARED=1 (default off, bit-identical): the exact skinny matmul (draft_fused.xmm) for the two 1D-config linears
+            from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+            gu = _DF.xmm_matmul("sh_w01", h, self.w01, self.ckc, self.mid_dtype, program_config=self.pc1)
+        if gu is None:
+            gu = ttnn.linear(h, self.w01, **kw(self.pc1, self.mid_dtype))
         if _sg.enabled() and _sg.applies(gu, self.ic, self.mid_dtype):
             act = _sg.swiglu_glue(
                 gu, self.ic, self.limit
@@ -108,4 +119,8 @@ class DSV41SharedExpertColTP:
                 dtype=self.mid_dtype,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
+        if xmm:
+            o = _DF.xmm_matmul("sh_w2", act, self.w2, self.ckc, self.out_dtype, program_config=self.pc2)
+            if o is not None:
+                return o
         return ttnn.linear(act, self.w2, **kw(self.pc2, self.out_dtype))

@@ -15,7 +15,8 @@ mchain (DSV41_DRAFT_MCHAIN): the drafter's 5 markov steps. Stock per step: bias 
 Comparison: integer views (catches -0.0 vs +0.0). Time (device only, D2_SIM unset): each variant captured D2_K times in one trace, D2_REPS
 replays (median of 3) -> ms per call.
 Run: pytest on a device (mesh_device (1, 1)), or ``python tests/test_draft2_one_chip.py`` under ttsim (opens a 1x1 mesh itself, no trace).
-Env: D2_ONLY (comma list of sgreedy / sfin / mchain), D2_K (default 16), D2_REPS (default 20), D2_OUT (json results file), D2_SIM=1 (no timing).
+xmm (DSV41_XMM): the exact skinny matmul vs ttnn.matmul / ttnn.linear (D2_XMM_CFG, see _xmm_cfgs).
+Env: D2_ONLY (comma list of sgreedy / sfin / mchain / xmm), D2_K (default 16), D2_REPS (default 20), D2_OUT (json results file), D2_SIM=1 (no timing).
 """
 
 import json
@@ -33,7 +34,7 @@ from ttnn import _ttnn
 
 K = int(os.environ.get("D2_K", "16"))
 REPS = int(os.environ.get("D2_REPS", "20"))
-ONLY = os.environ.get("D2_ONLY", "sgreedy,sfin,mchain").split(",")
+ONLY = os.environ.get("D2_ONLY", "sgreedy,sfin,mchain,xmm").split(",")
 OUT = os.environ.get("D2_OUT", "")
 SIM = os.environ.get("D2_SIM", "0") == "1"
 V8 = 16160
@@ -446,7 +447,125 @@ def case_mchain(md):
     return ok_all
 
 
-CASES = {"sgreedy": case_sgreedy, "sfin": case_sfin, "mchain": case_mchain}
+# ---- xmm (DSV41_XMM): the exact skinny matmul vs the stock 1D-multicast matmul ----------------------------------------
+def _xmm_cfgs():
+    """D2_XMM_CFG: ';'-separated mode:T:K:N:wdt[:max_cores]; mode head (auto config, HiFi2, packer L1 acc, fp32 out = the LM head call),
+    headrm (the same + row-major fp32 output = the drafter head's untilized logits), lin (1D config of attention._cfg_1d(K, N, max_cores),
+    HiFi4, fp32 accumulation, no L1 acc, bf16 out = the drafter's attention projections), sh (the same with shared_expert_v2._cfg1d,
+    sh:T:K:N:wdt:per_core_N:in0_block_w = the shared-expert linears)."""
+    d = "head:8:5120:1024:bfp8;headrm:10:5120:1024:bfp8;lin:10:5120:1792:bfp8:64;lin:10:1280:2048:bfp8:32;head:4:128:256:bfp8;head:4:64:256:bf16;head:6:96:320:bfp8;lin:5:512:512:bf16:8"
+    out = []
+    for part in [p for p in os.environ.get("D2_XMM_CFG", d).split(";") if p]:
+        f = part.split(":")
+        out.append((f[0], int(f[1]), int(f[2]), int(f[3]), f[4], tuple(int(v) for v in f[5:]) or (0,)))
+    return out
+
+
+def case_xmm(md):
+    from models.demos.blackhole.deepseek_v41_flash.tt.attention import _cfg_1d
+
+    g = torch.Generator().manual_seed(7)
+    ok_all = True
+    for mode, T, Kd, N, wdt, mc in _xmm_cfgs():
+        wt = {"bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}[wdt]
+        x_h = torch.randn(1, 1, T, Kd, generator=g).to(torch.bfloat16)
+        w_h = (torch.randn(1, 1, Kd, N, generator=g) / (Kd**0.5)).to(torch.bfloat16)
+        x = _up(md, x_h, ttnn.bfloat16)
+        w = ttnn.from_torch(
+            w_h,
+            device=md,
+            dtype=wt,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+        )
+        if mode in ("head", "headrm"):
+            fid, l1acc, odt = ttnn.MathFidelity.HiFi2, True, ttnn.float32
+            ckc = ttnn.init_device_compute_kernel_config(
+                md.arch(), math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+            )
+            bw = 2 if (Kd // 32) % 2 == 0 else 1
+            stock = lambda: ttnn.matmul(x, w, compute_kernel_config=ckc, dtype=ttnn.float32)  # noqa: E731
+            if mode == "headrm":
+                s0 = stock
+                stock = lambda: ttnn.to_layout(s0(), ttnn.ROW_MAJOR_LAYOUT)  # noqa: E731
+        else:
+            fid, l1acc, odt = ttnn.MathFidelity.HiFi4, False, ttnn.bfloat16
+            ckc = ttnn.init_device_compute_kernel_config(
+                md.arch(), math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+            )
+            if mode == "sh":  # shared_expert_tp's 1D configs: sh:T:K:N:wdt:per_core_N:in0_block_w
+                from models.demos.blackhole.deepseek_v41_flash.tt.shared_expert_v2 import _cfg1d
+
+                pc = _cfg1d((12, 8), N // 32, mc[0], Kd // 32, mc[1])
+            else:
+                pc = _cfg_1d(Kd, N, mc[0])
+            bw = int(pc.in0_block_w)
+            stock = lambda: ttnn.linear(x, w, compute_kernel_config=ckc, program_config=pc)  # noqa: E731
+        ok = DF.xmm_ok(x, w, bw, odt, True)
+        row = {"mode": mode, "T": T, "K": Kd, "N": N, "wdt": wdt, "bw": bw, "xmm_ok": ok}
+        if not ok:
+            ok_all = False
+            _save("xmm", row)
+            continue
+        fused = lambda: DF.xmm(x, w, bw, fid, True, l1acc, odt, out_rm=(mode == "headrm"))  # noqa: E731
+        skip = os.environ.get(
+            "D2_XMM_SKIP", ""
+        )  # debug: "fused" / "stock" runs only the other one (compared with itself)
+        if skip == "fused":
+            fused = stock
+        elif skip == "stock":
+            stock = fused
+        _log(f"xmm {mode} T{T} K{Kd} N{N}: fused")
+        b = _host(fused())
+        _log(f"xmm {mode} T{T} K{Kd} N{N}: stock")
+        a = _host(stock())
+        a, b = a[..., :T, :N], b[..., :T, :N]
+        eq, txt = _cmp(a, b)
+        ref = (x_h.float() @ ttnn.to_torch(ttnn.get_device_tensors(w)[0]).float())[..., :T, :N]
+        row.update(bitexact=eq, cmp=txt, max_abs_vs_torch=float((b.float() - ref).abs().max()))
+        if not eq:
+            d = (_bits(a) != _bits(b)).nonzero()[:5].tolist()
+            row["first_diffs"] = d
+        ms_s, pg_s = _trace_ms(md, stock)
+        ms_f, pg_f = _trace_ms(md, fused)
+        row.update(stock_ms=ms_s, stock_progs=pg_s, fused_ms=ms_f, fused_progs=pg_f)
+        ok_all = ok_all and eq
+        _save("xmm", row)
+        # D2_XMM_SWEEP="depth:chunk_kb:nt:senders;...": the same call timed (and bit-checked) with other xmm geometries (0 = default)
+        for sw in [v for v in os.environ.get("D2_XMM_SWEEP", "").split(";") if v and not SIM]:
+            keys = ("DSV41_XMM_DEPTH", "DSV41_XMM_CHUNK_KB", "DSV41_XMM_NT", "DSV41_XMM_SENDERS")
+            old_env = {k: os.environ.get(k) for k in keys}
+            for k, v in zip(keys, sw.split(":")):
+                if v != "0":
+                    os.environ[k] = v
+            try:
+                eq2, _ = _cmp(a, _host(fused())[..., :T, :N])
+                ms2, _ = _trace_ms(md, fused)
+                _save(
+                    "xmm_sweep",
+                    {
+                        "mode": mode,
+                        "T": T,
+                        "K": Kd,
+                        "N": N,
+                        "geom": sw,
+                        "bitexact": eq2,
+                        "fused_ms": ms2,
+                        "stock_ms": ms_s,
+                    },
+                )
+                ok_all = ok_all and eq2
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+    return ok_all
+
+
+CASES = {"sgreedy": case_sgreedy, "sfin": case_sfin, "mchain": case_mchain, "xmm": case_xmm}
 
 
 def _run_all(md):
