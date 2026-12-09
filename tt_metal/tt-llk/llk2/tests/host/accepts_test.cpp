@@ -72,7 +72,12 @@ REFUSED(runtime, matmul_op, a24, cols_b43, matmul_modifiers {}); // a run-time N
 // add, sub, mul
 ACCEPTED(add_op, a24, a24, E {});
 ACCEPTED(mul_op, a24, a24, E {.accumulate = true});
-REFUSED(storage, add_op, d24, a24, E {});
+// in0 in Dest (llk2.ext.dest_operand, 1.0's reuse_dest DEST_TO_SRCA): acc itself, no broadcast, no .accumulate
+ACCEPTED(add_op, d24, a24, E {});
+ACCEPTED(mul_op, d24, a24, E {});
+REFUSED(storage, add_op, a24, d24, E {});                          // in1 in Dest (DEST_TO_SRCB): not ported
+REFUSED(storage, add_op, d24, r14, E {.bcast = Broadcast::Row});   // a Dest in0 with a broadcast: not ported
+REFUSED(storage, mul_op, d24, a24, E {.accumulate = true});        // a Dest in0 is updated in place: no .accumulate
 REFUSED(shapes, add_op, a24, t11, E {});
 REFUSED(formats, add_op, a24_f16, a24, E {});
 REFUSED(formats, add_op, a24_i32, a24_i32, E {});

@@ -152,6 +152,7 @@ struct unpack_stream
     std::uint32_t per_run;    ///< address step from one run to the next
     std::uint32_t per_step;   ///< address step from one walk step to the next
     bool to_dest;             ///< write Dest instead of SrcA (unpacker 0 only, 32-bit formats)
+    bool bank_only;           ///< read no L1: clear the Src bank and hand it to math per tile (UnpackPlan::bank_only)
 };
 
 /// Parameters of one unpack operation, for any op. configure and execute take the same struct.
@@ -180,6 +181,7 @@ constexpr unpack_stream unpack_stream_from(const UnpackPlan& u)
         .per_run    = u.per_run * tile_words,
         .per_step   = u.per_step * tile_words,
         .to_dest    = u.to == Where::Dest,
+        .bank_only  = u.bank_only,
     };
 }
 
@@ -435,7 +437,19 @@ inline __attribute__((always_inline)) void unpack_tile_to_dest()
         .transfer<hal::unpack::Transfer {.increments = {.channel1 = {.z = next_dest_tile}}, .handoff = hal::unpack::SrcHandoff::Keep}>();
 }
 
-/// Unpacks one tile of a stream: to Dest (unpack_tile_to_dest), or to Src with one UNPACR. The UNPACR is the same for
+/// A bank-only stream's tile (UnpackPlan::bank_only: the operand is in Dest and math moves it into the bank): no L1
+/// read; one UNPACR_NOP waits for the unpacker's bank like an UNPACR, clears it to 0 and hands it to math. The bank's
+/// implied format is the unpacker's configured output format (ISA: SrcASrcB.md, implied data format), which math's
+/// MOVD2A converts the Dest values to. 1.0: llk_unpack_A's reuse_dest dummy unpack (dest_reuse_dummy_unpack), there
+/// once per face, here once per tile (math takes a whole tile per bank).
+template <unpacker Un>
+inline __attribute__((always_inline)) void unpack_bank_only()
+{
+    hal::unpack::Unpacker {Un.engine}.clear<hal::unpack::Clear {
+        .value = hal::unpack::ClearValue::Zero, .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid, .wait = hal::unpack::ClearWait::UnpackerBank}>();
+}
+
+/// Unpacks one tile of a stream: to Dest (unpack_tile_to_dest), to Src with one UNPACR, or (bank only) no data. The UNPACR is the same for
 /// every broadcast; how much of the tile it covers is the X counter's end, which configure sets (unpack_x_end):
 ///   None  one UNPACR covers the whole tile (the X counter runs to unpack_x_end): faces 0..3 land in Src rows 0..63.
 ///   Row   one UNPACR covers the top face row only (unpack_x_end stops after faces 0 and 1): Src rows 0..15 hold face 0 and
@@ -451,9 +465,14 @@ template <unpacker Un, unpack_stream St>
 inline __attribute__((always_inline)) void unpack_tile()
 {
     static_assert(!(St.to_dest && St.broadcast != Broadcast::None), "unpack to Dest takes whole tiles: no broadcast");
+    static_assert(!(St.bank_only && (St.to_dest || St.broadcast != Broadcast::None)), "a bank-only stream hands over a whole Src bank");
     if constexpr (St.to_dest)
     {
         unpack_tile_to_dest<Un, St>();
+    }
+    else if constexpr (St.bank_only)
+    {
+        unpack_bank_only<Un>();
     }
     else
     {
@@ -467,8 +486,15 @@ inline __attribute__((always_inline)) void unpack_tile()
 template <unpacker Un, unpack_stream St>
 inline __attribute__((always_inline)) void unpack_tile_and_step()
 {
-    hal::unpack::Unpacker {Un.engine}
-        .transfer<hal::unpack::Transfer {.increments = unpack_tile_post_increments(St), .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
+    if constexpr (St.bank_only)
+    {
+        unpack_bank_only<Un>(); // no address: nothing to step
+    }
+    else
+    {
+        hal::unpack::Unpacker {Un.engine}
+            .transfer<hal::unpack::Transfer {.increments = unpack_tile_post_increments(St), .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
+    }
 }
 
 // ---- configure ------------------------------------------------------------------------------------------------------
@@ -818,7 +844,7 @@ inline __attribute__((always_inline)) void unpack_rewind_stream_counters()
 template <unpack_params P, std::uint32_t Context>
 inline __attribute__((always_inline)) void unpack_set_context_base_addresses(std::uint32_t src_a_base, std::uint32_t src_b_base)
 {
-    if constexpr (P.src_a.active)
+    if constexpr (P.src_a.active && !P.src_a.bank_only) // a bank-only stream reads no L1: no address
     {
         cfg::write<cfg::Access::MMIO, unpack_base_address_field(Context), unpacker0.section>(src_a_base);
     }
@@ -854,7 +880,7 @@ inline __attribute__((always_inline)) void unpack_step(
     {
         const std::uint32_t src_a_base = src_a_step_base + run * P.src_a.per_run;
         const std::uint32_t src_b_base = src_b_step_base + run * P.src_b.per_run;
-        if constexpr (P.src_a.active)
+        if constexpr (P.src_a.active && !P.src_a.bank_only)
         {
             LLK_ASSERT(platform::l1::is_valid_word_address(src_a_base), "unpacker 0's address (the SrcA or Dest operand) is outside L1");
         }
