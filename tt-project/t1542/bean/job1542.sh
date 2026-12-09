@@ -2,17 +2,17 @@
 # job1542.sh: on a Beanfield CPU host, the CPU clip of the authors' ref2va code with LightX2V ref2v v1.0 and our anchored
 # first + last pictures of ex4, seed 44, 243 frames (task 1542): the text stage once, then the 4 forwards and the decode.
 # Host CPUs only: no device is opened, nothing is reset. Everything lives under this folder (T). The render runs at
-# nice 19 on CPUS (default 16-31, 16 threads; device lane 3 of that box has 0,3,32,35,42-47 and 60-63).
+# nice 19 on CPUS (default 40-63, 24 threads: the highest-numbered CPUs of yyz2-c21u08's 64).
 # It resumes: a forward saved as forwardNN.pt is read back and a block checkpoint goes on inside a forward.
 # Exit: 0 done; 75 the rig left after a saved state because the stop file exists; 3-6 a set-up refusal.
 set -uo pipefail
-T=$(cd "$(dirname "$0")/.." && pwd); OUT=$T/ref-lxr-fl-s44; CPUS=${CPUS:-16-31}; THREADS=${THREADS:-16}
-L=${LANE:-/mnt/raid/smarton/fasth3-dev1452}   # device lane 3's folder: its weights are read, never written
+T=$(cd "$(dirname "$0")/.." && pwd); OUT=$T/ref-lxr-fl-s44; CPUS=${CPUS:-40-63}; THREADS=${THREADS:-24}
+L=${LANE:-/mnt/raid/smarton/fasth3-c21u08}   # FastH3's lane folder on this box (task 1593): its weights are read, never written
 export PATH=/usr/local/bin:/usr/bin:/bin
 PARTS="audio_scheduler audio_vae processor scheduler tokenizer vae text_encoder transformer_ref"
 LX=minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors; NEED_GB=${NEED_GB:-240}
 say() { echo "[1542 $(date -u +%FT%TZ)] $*"; }
-case $T in /mnt/raid/smarton/fasth3-t1542) ;; *) say "STOP: this is $T, not the task's folder"; exit 3 ;; esac
+case $T in /mnt/raid/smarton/fasth3-c21u08/cpu1542) ;; *) say "STOP: this is $T, not the task's folder"; exit 3 ;; esac
 mkdir -p $T/home $T/run $T/model $OUT; cd $T/run
 if [ ! -e $T/setup.ok ]; then
   (cd $T && nice -n 19 sha256sum -c --quiet MANIFEST.sha256) || { say "STOP: the staged files differ from the manifest"; exit 3; }
@@ -43,6 +43,9 @@ if [ ! -e $T/setup.ok ]; then
     say "LightX2V ref2v adapter: the lane's copy hashes to the list"
   else
     W=$T/dl-lx; say "LightX2V ref2v adapter: the lane's copy is absent or differs: fetching into $W"
+  fi
+  if [ $M = $T/dl-minimax-h3 ] || [ $W = $T/dl-lx ]; then  # the fetch takes about 140 GB; 100 GB of the disk stays free
+    [ "$(df -BG --output=avail $T | tail -n 1 | tr -dc 0-9)" -ge 250 ] || { say "STOP: under 250 GB free on the disk of $T: no fetch"; exit 6; }
   fi
   H="env -i PATH=/usr/bin:/bin HOME=$T/home HF_HOME=$T/hf-home HF_HUB_DISABLE_IMPLICIT_TOKEN=1 HF_HUB_DISABLE_TELEMETRY=1 LANG=C.UTF-8"
   if [ $M = $T/dl-minimax-h3 ]; then

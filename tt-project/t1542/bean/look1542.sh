@@ -11,7 +11,7 @@ ref=0; big=
 for d in /proc/[0-9]*; do
   c=$( { tr "\\0" " " < $d/cmdline; } 2> /dev/null) || continue
   [ -n "$c" ] || continue
-  case $c in *fasth3-t1542*) continue ;; esac
+  case $c in *fasth3-t1542*|*cpu1542*) continue ;; esac
   w=$(readlink $d/cwd 2> /dev/null)
   if [[ $c =~ ref1[0-9]{3}\.py ]] || [[ "$c $w" =~ /mnt/raid/smarton/fasth3-(t|ref)[0-9]+ ]]; then ref=$((ref + 1)); fi
   rss=$(awk '/^VmRSS:/ {print $2}' $d/status 2> /dev/null)
@@ -20,4 +20,12 @@ for d in /proc/[0-9]*; do
   n=$(cat $d/comm 2> /dev/null); case $n in weka*) continue ;; esac
   big="$big${d#/proc/}:$n "
 done
-echo "host=$(hostname -s) raid=$r mem=${mem:-0} disk=${disk:-0} otherref=$ref cpus=$(nproc --all) big=[$big]"
+# soak: Quad's soak unit is active. chip: processes outside FastH3's folders that hold a chip file. load: the 1-minute
+# load (read before the render starts).
+soak=0; [ "$(systemctl is-active tray-reliability 2> /dev/null)" = active ] && soak=1
+chip=0
+for p in $(find /proc/[0-9]*/fd -maxdepth 1 -lname '/dev/tenstorrent*' 2> /dev/null | cut -d/ -f3 | sort -u); do
+  case "$(tr "\\0" " " < /proc/$p/cmdline 2> /dev/null) $(readlink /proc/$p/cwd 2> /dev/null)" in */mnt/raid/smarton/fasth3-*) ;; *) chip=$((chip + 1)) ;; esac
+done
+load=$(awk '{print int($1)}' /proc/loadavg)
+echo "host=$(hostname -s) raid=$r mem=${mem:-0} disk=${disk:-0} otherref=$ref cpus=$(nproc --all) soak=$soak chip=$chip load=$load big=[$big]"

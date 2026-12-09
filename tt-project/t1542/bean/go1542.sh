@@ -14,12 +14,12 @@ STAGE=$D/stage/fasth3-t1542
 F=$D/ref-lxr-fl-s44
 M=$D/started
 LOG=$D/go1542.log
-T=/mnt/raid/smarton/fasth3-t1542
-CAND=${CAND:-"yyz2-d30u08 yyz2-c31u02"}  # the two hosts left after user msg 4245 (18:06 EST 12-08)
+T=${T:-/mnt/raid/smarton/fasth3-c21u08/cpu1542}  # coordinator, 00:45 EST 12-09: on yyz2-c21u08, under FastH3's lane folder there
+CAND=${CAND:-"yyz2-c21u08"}  # coordinator, 00:45 EST 12-09: this host now, not the wait for yyz2-d30u08 or yyz2-c31u02
 # user msg 4245: these ten boxes go to a customer; nothing of ours starts on them, whatever CAND or a marker says
 GONE="yyz2-b20u08 yyz2-c28u02 yyz2-c31u08 yyz2-d27u08 yyz2-c21u02 yyz2-d30u20 yyz2-b20u20 yyz2-d35u08 yyz2-d26u02 yyz2-c28u08"
-MEM_GB=${MEM_GB:-240}; DISK_GB=${DISK_GB:-200}  # the render peaks at about 190 GB; the weights fetched there take about 140 GB
-CPUS=${CPUS:-16-31}; THREADS=${THREADS:-16}
+MEM_GB=${MEM_GB:-240}; DISK_GB=${DISK_GB:-260}  # the render peaks at about 190 GB; the weights fetched there take about 140 GB, and 100 GB of the disk stays free
+CPUS=${CPUS:-40-63}; THREADS=${THREADS:-24}  # at most 24 threads on the highest-numbered CPUs (of 64)
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
 mkdir -p "$M" "$F"
 say() { echo "[$(date -u +%FT%TZ)] $*" >> "$LOG"; }
@@ -41,7 +41,7 @@ look() {  # $1 alias: one read-only look at the host (look1542.sh)
   timeout 90 $SSH "$1" bash -s < "$R/tt-project/t1542/bean/look1542.sh"
 }
 free() {  # $1 alias: 0 when every free rule holds now; the reason is left in $why
-  local a=$1 l mem disk
+  local a=$1 l mem disk row
   UPD=
   case " $GONE " in *" $a "*) why="$a: withdrawn (user msg 4245)"; return 1 ;; esac
   "$TTP" config FastH3 machines.allowed 2> /dev/null | grep -q "\"$a\"" || { why="$a: not in machines.allowed"; return 1; }
@@ -50,9 +50,17 @@ free() {  # $1 alias: 0 when every free rule holds now; the reason is left in $w
   [ "$a" != yyz2-c31u02 ] || [ -e "$D/turn-$a" ] || { why="$a: FastH3's queue on this host (tasks 1536, 1495, then 1542): not our turn (no file turn-$a)"; return 1; }
   l=$(python3 -I "$R/tt-project/t1446/boxok1446.py" "$a" 2>&1 | tail -n 1)
   UPD=$(echo "$l" | sed -n 's/.*tsv \[[^]]*updated=\([^];]*\).*/\1/p'); l=$(echo "$l" | cut -c1-200)
-  case $l in ok:*) ;; *) why="$a: box rows: $l"; return 1 ;; esac
+  row=$l
   l=$(look "$a") || { why="$a: no route (ssh failed)"; return 1; }
   why="$a: $l"
+  # the coordinator's rule for yyz2-c21u08 (00:45 EST 12-09): Quad's row free, or no soak of theirs runs (the soak unit
+  # is not active and no process outside FastH3's folders holds a chip); such a look counts as a write of its own
+  case $row in ok:*) ;; *)
+    if [ "$a" = yyz2-c21u08 ] && echo "$l" | grep -q 'soak=0 chip=0 '; then UPD="look $(date +%s)"
+    else why="$a: box rows: $row | $l"; return 1; fi ;;
+  esac
+  # another owner's load over half the CPUs: the box cannot take it now (read before our render starts)
+  [ "$(echo "$l" | sed -n 's/.* load=\([0-9]*\) .*/\1/p')" -le $(( $(echo "$l" | sed -n 's/.* cpus=\([0-9]*\) .*/\1/p') / 2 )) ] || return 1
   echo "$l" | grep -q -- "host=[a-z0-9-]*-${a#yyz2-} " || return 1
   echo "$l" | grep -q 'raid=1 ' || return 1
   echo "$l" | grep -q 'otherref=0 ' || return 1
@@ -72,7 +80,7 @@ waitfree() {  # $1 the aliases to try; the alias is left in $A. A host is taken 
       if free "$a"; then
         f1=$(grep -s '|' "$D/go1542.free.$a" | head -n 1); now=$(date +%s); n=1
         if [ -z "$f1" ]; then echo "$now|$UPD" > "$D/go1542.free.$a"
-        elif [ "${f1#*|}" != "$UPD" ] && [ $((now - ${f1%%|*})) -ge 180 ]; then n=2; fi
+        elif [ "${f1#*|}" != "$UPD" ] && [ $((now - ${f1%%|*})) -ge ${LOOK_GAP_S:-180} ]; then n=2; fi
       else n=0; rm -f "$D/go1542.free.$a"; fi
       [ "$why" != "$(cat "$D/go1542.last.$a" 2> /dev/null)" ] && { say "look: $why (free looks $n; Quad's row written ${UPD:-?})"; echo "$why" > "$D/go1542.last.$a"; }
       last=$why
@@ -83,7 +91,7 @@ waitfree() {  # $1 the aliases to try; the alias is left in $A. A host is taken 
 }
 if [ "${1:-}" = --probe ]; then  # the task's wake check (coordinator update of 18:26 EST 12-08): one look, starts nothing
   for a in $CAND; do free "$a" && { echo "task 1542: $a reads free now: relaunch the chain to stage the render there"; exit 0; }; echo "$why" > "$D/go1542.probe.$a"; done
-  echo "task 1542: waits for yyz2-d30u08 or yyz2-c31u02 to read free (Quad's row, memory, disk, no other render)"; exit 1
+  echo "task 1542: waits for $CAND to read free (no soak or chip holder of another owner, memory, disk, load, no other render)"; exit 1
 fi
 launch() {
   timeout 60 $SSH "$A" "mkdir -p $T/detach && cd $T/detach && rm -f bean-ref.rc && { setsid nohup bash -c 'env CPUS=$CPUS THREADS=$THREADS NEED_GB=$MEM_GB bash $T/bin/job1542.sh >> bean-ref.log 2>&1; echo \$? > bean-ref.rc' > /dev/null 2>&1 < /dev/null & }" < /dev/null
@@ -100,8 +108,8 @@ fi
 case " $GONE " in *" $A "*) fail "the host marker names $A, a box withdrawn by user msg 4245: move $M aside first" ;; esac
 BOX=$(echo "$A" | sed 's/^yyz2-/bh-glx-803-/')
 if [ ! -e "$M/told" ]; then
-  txt="FYI, no action needed: FastH3 task 1542 starts one host-CPU-only render on $A ($BOX) at $(est): the authors' H3 reference-pictures code with the LightX2V adapter, one 10 s clip, about 17 hours, $THREADS threads on CPUs $CPUS at nice 19, up to 190 GB of memory and about 150 GB under $T (public weights fetched there without a token), no chip access and no reset. It ends by itself and its folder is removed after the fetch. To pause it: touch $T/stop (it leaves within about 25 minutes, after its next saved state). It also writes that stop file itself when a process that is not FastH3's holds a chip. Tell FastH3 if it is in your way. [Authored by AI]"
-  for p in Quad tt-buddy sulphur; do "$TTP" note --to "$p" "$txt" >> "$LOG" 2>&1 || say "note to $p not filed (rc $?)"; done
+  txt="FYI, no action needed: FastH3 task 1542 starts one host-CPU-only render on $A ($BOX) at $(est): the authors' H3 reference-pictures code with the LightX2V adapter, one 10 s clip, under a day, $THREADS threads pinned to CPUs $CPUS at nice 19, folder $T, up to 190 GB of memory and about 150 GB under $T (public weights fetched there without a token), no chip access and no reset. It ends by itself and its folder is removed after the fetch. To pause it: touch $T/stop (it leaves within about 25 minutes, after its next saved state). It also writes that stop file itself when a process that is not FastH3's holds a chip. Say stop and we stop at the saved state. [Authored by AI]"
+  for p in Quad; do "$TTP" note --to "$p" "$txt" >> "$LOG" 2>&1 || say "note to $p not filed (rc $?)"; done
   : > "$M/told"
 fi
 if [ ! -e "$M/ledger" ]; then
