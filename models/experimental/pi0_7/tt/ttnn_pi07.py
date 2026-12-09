@@ -23,6 +23,7 @@ import os
 import torch
 import ttnn
 
+from models.experimental.pi0_7.tt.fused_ex_attn import fused_ex_attn
 from models.experimental.pi0_7.tt.fused_geglu import fused_geglu
 from models.experimental.pi0_7.tt.fused_qk_norm_rope import fused_qk_norm_rope, signed_sin
 
@@ -133,6 +134,8 @@ class TtPi07:
         # (tt/fused_qk_norm_rope.py; 71.7 -> 15.5 us per layer in a traced micro-benchmark, PCC 0.99999 vs torch)
         self.fused_qk = os.environ.get("PI07_FUSED_QK", "1") == "1"
         self.fused_geglu = os.environ.get("PI07_FUSED_GEGLU", "1") == "1"  # tt/fused_geglu.py
+        # expert QK^T + softmax + PV + head concat in one key-split kernel (tt/fused_ex_attn.py; 58 -> ~34 us per layer)
+        self.fused_attn = os.environ.get("PI07_FUSED_ATTN", "1") == "1"
         self.ex_mm_cfg = _matmul_cfg(getattr(ttnn.MathFidelity, os.environ.get("PI07_EX_MM_FIDELITY", "LoFi")), True)
         self.norm_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi2, True)
         self.norm_ex_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi2, True)
@@ -682,6 +685,9 @@ class TtPi07:
             elif kv_prefix is not None:
                 k = ttnn.concat([kv_prefix[0], k], dim=2, memory_config=mc)
                 v = ttnn.concat([kv_prefix[1], v], dim=2, memory_config=mc)
+        if kv_prefix is not None and self.fused_attn and k.shape[2] % (12 * 32) == 0:  # 12 key chunks of whole tiles
+            a = fused_ex_attn(q, k, v, mask, scale=cfg.query_pre_attn_scalar**-0.5, memory_config=mc)
+            return self._linear(a, L["o"], ex_mm=True), kv
         if kv_prefix is not None:
             # expert: 64 query rows can't spread SDPA over cores; stack each KV head's 2 query heads as 128 rows and
             # run QK^T -> fused scale+mask softmax -> PV as batched matmuls (80 vs 114 us, same PCC)
