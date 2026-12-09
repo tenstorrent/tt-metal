@@ -210,3 +210,50 @@ def test_l1_sharded_cached_program_rebinds_shard(device):
     gen_fill(b, 2.0, output_tensor=b)
     assert torch.equal(ttnn.to_torch(a), torch.full(shape, 1.0, dtype=torch.bfloat16))
     assert torch.equal(ttnn.to_torch(b), torch.full(shape, 2.0, dtype=torch.bfloat16))
+
+
+# Refinement 4: the three test_zeros_like_non_default_tile_keeps_neighbors[l1-*] ids.
+# Those ttnn tests call ttnn.zeros_like(target, optional_tensor=target), which is ttnn's C++ op and never
+# reaches ttnn.fill / gen_fill (the shim records 0 fill calls for them). The fill they stand for is the
+# in-place zero fill below, made in both call forms, with guards in the default tile and in the target's
+# own tile on both sides, so an over- or under-run of any page of the target lands in a guard.
+@pytest.mark.parametrize("guard_tile", ["default", "same"])
+@pytest.mark.parametrize("form", ["in_place", "new"])
+@pytest.mark.parametrize("tile_shape", TILES, ids=lambda s: f"tile_{s[0]}x{s[1]}")
+def test_zeros_like_l1_non_default_tile_keeps_neighbors(device, tile_shape, form, guard_tile):
+    shape = (1, 1, 96, 128)
+    mc = ttnn.L1_MEMORY_CONFIG
+    gtile = None if guard_tile == "default" else ttnn.Tile(tile_shape)
+    guards = []
+
+    def guard(i):
+        g = torch.full(shape, float(i + 2), dtype=torch.bfloat16)
+        kw = {} if gtile is None else {"tile": gtile}
+        guards.append(
+            (g, ttnn.from_torch(g, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc, **kw))
+        )
+
+    guard(0)
+    target = ttnn.from_torch(
+        torch.full(shape, 5.0, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=mc,
+        tile=ttnn.Tile(tile_shape),
+    )
+    if form == "in_place":
+        guard(1)
+        guard(2)
+        out = gen_fill(target, 0.0, output_tensor=target)
+        assert torch.equal(ttnn.to_torch(target), torch.zeros(shape, dtype=torch.bfloat16))
+    else:
+        out = gen_fill(target, 0.0, memory_config=mc)  # the output is allocated between target and the guards after it
+        guard(1)
+        guard(2)
+        out = gen_fill(target, 0.0, output_tensor=out)  # refill once the neighbours exist
+        assert torch.equal(ttnn.to_torch(target), torch.full(shape, 5.0, dtype=torch.bfloat16))
+    # In place the output is the target (its own tile); a new output takes ttnn.fill's default 32x32 tile.
+    assert out.tile.tile_shape == (list(tile_shape) if form == "in_place" else [32, 32])
+    assert torch.equal(ttnn.to_torch(out), torch.zeros(shape, dtype=torch.bfloat16))
+    _check_guards(guards)

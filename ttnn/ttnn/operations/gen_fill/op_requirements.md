@@ -103,7 +103,7 @@ Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (respons
 - The golden suite and the unit tests pass; no case that was faster than stock becomes slower.
 - How to run ttnn's tests with the op swapped in (no native fallback): tests of the tracker's tt-metal commit are in /localdev/pmilojevic/rec13/pin/tests (copy of tests/ of 110f5ad9536); run from that directory with `PYTHONPATH=/localdev/pmilojevic/rec13/pin:/localdev/pmilojevic/rec13/shim13:<slot>/ttnn:<slot>:<slot>/tools G6_SHIM=1 G6_SHIM_NOFB=1 G6_SHIM_STRICT=1 G6_SHIM_OPS=fill G6_TESTS_OUT=<file>.jsonl python -m pytest -p g6_ttnn_tests_plugin -c /localdev/pmilojevic/rec13/pin/pytest.ini --rootdir /localdev/pmilojevic/rec13/pin <test ids>` (the shim swaps `ttnn.fill` for `gen_fill`; a refused call fails the test). The failing test ids are in `ttnn_pinned_test_failures.md` in the op folder.
 
-### [ ] Refinement 4 — gen_fill: the three zeros_like tests that still overwrite a neighbouring tensor
+### [x] Refinement 4 — gen_fill: the three zeros_like tests that still overwrite a neighbouring tensor
 
 **Type**: bug fix
 
@@ -114,3 +114,5 @@ Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (respons
 **Done when**:
 - The 7 real-gap tests of `ttnn_pinned_test_failures.md` pass with the op swapped in (the 4 from before still pass and the 3 above now pass).
 - The golden suite and the unit tests pass; no case that was faster than stock becomes slower.
+
+**Outcome**: There is nothing in gen_fill to fix. The three tests call `ttnn.zeros_like(target, optional_tensor=target)`, which is ttnn's C++ op: it never reaches `ttnn.fill` or `gen_fill`. The shim records 0 fill calls for them (`"ops": {}`). They fail the same way with no shim at all, on all 6 ids (dram and l1), in this slot's ttnn build. In the stock full-file run, `l1-tile_8x32` passed and the other two l1 ids failed, so the stock outcome depends on allocator state (how earlier tests left L1). The tracker's "passes with stock" was luck of where the overrun landed. With the op swapped in, `gen_fill` passes all 41 fill tests of `test_fill.py`, including every non-default-tile neighbour test, which stock fails in this build. The fill these tests stand for (an in-place zero fill, 96x128, bf16, L1, tile 16x32 / 32x16 / 8x32) is pinned for both call forms, with guards on both sides in the default tile and in the target's tile; it passes. Done-when bullet 1 can only be met outside gen_fill: by fixing stock C++ `zeros_like`, or by routing `zeros_like` through the shim (G6_SHIM_OPS) to a generated op. No kernel or host code changed, so perf is unchanged.

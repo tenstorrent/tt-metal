@@ -107,3 +107,17 @@
 - Perf (Blackhole, device kernel ns, gen_fill / stock, one fresh-cache run): height-sharded 64 cores (1,1,4096,1024) bf16 2541 / 6141; DRAM 16x32 tiles (1,1,1024,1024) 7736 / 22164; L1 8x32 tiles (1,1,256,256) 841 / 1816; height-sharded 16x32 tiles (1,1,64,256) 636 / stock refuses. No case is slower than stock.
 - Issues encountered: `cb_descriptor_from_sharded_tensor` segfaults when given a tensor created with only an ND shard spec unless `core_ranges` is passed. The descriptor cache missed the tile shape (fixed).
 - Tests added: `tests/ttnn/unit_tests/operations/gen_fill/test_gen_fill_pinned_failures.py` (86 cases). Before this change it fails at the tile assertion, the int8 text and the sharded refusals. `probes/perf_r3.py` is the gen/stock profiling probe (run by path with `--profile`).
+
+## Refinement 4 — gen_fill: the three zeros_like tests that still overwrite a neighbouring tensor
+- Date: 2026-12-09
+- What was done: Diagnosis only; no op code changed.
+  - The three `test_zeros_like_non_default_tile_keeps_neighbors[l1-*]` tests reach the op through neither path: they call `ttnn.zeros_like(target, optional_tensor=target)`, which is ttnn's C++ op. It never calls Python `ttnn.fill`, so it never calls `gen_fill`. The shim's per-test record for them is `"ops": {}` (0 fill calls).
+  - In this slot's build, stock `zeros_like` overruns the target's pages for non-default tiles. All 6 ids (dram and l1) fail when run alone with no shim at all.
+  - In the stock full-file run, `l1-tile_8x32` passed and the other two l1 ids failed. Whether the overrun lands in a guard depends on how earlier tests left L1, which is why the tracker saw the l1 ids "pass with stock".
+  - With `G6_SHIM_OPS=fill`, `gen_fill` passes 41/41 of the fill tests in `test_fill.py`. That includes all 24 `test_fill_non_default_tile_keeps_neighbors` and all 6 height-sharded neighbour tests; stock fails 30 of those in this build.
+  - `gen_fill` already writes exactly the target's pages for 16x32 / 32x16 / 8x32 tiles in L1, as the new pinned test checks.
+  - Side finding: the new-output form `gen_fill(t, v)` returns a 32x32-tile tensor for a non-default-tile input. Stock `ttnn.fill` does the same (checked on device), so it is kept.
+- Accuracy achieved: bit-exact (torch.equal) on (1,1,96,128) bf16 L1 with tiles 16x32 / 32x16 / 8x32, in place and as a new output.
+- Golden test progress: not re-run; no op code changed (19/19 at Refinement 3).
+- Issues encountered: Done-when bullet 1 (the 3 zeros_like ids pass with the op swapped in) cannot be met from gen_fill. It needs stock C++ `zeros_like` fixed, or `zeros_like` routed to a generated op by the shim.
+- Tests added: `test_gen_fill_pinned_failures.py::test_zeros_like_l1_non_default_tile_keeps_neighbors`. It covers 3 tiles × {in_place, new} × guards in the {default, same} tile, with guards on both sides of the output. It passes before and after, since there was no gen_fill fault to fix. Unit dir: 273 passed.
