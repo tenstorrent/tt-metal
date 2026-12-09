@@ -202,3 +202,22 @@ per shape here, so every "three-seed mean" of the rule is a one-seed read and is
 start or last picture: not applicable. My earlier next-step words "luma on against off within 1.0 grey level at
 frames 0, 8, 24, 120" were line 6, which does not apply to a text cell; a darkening or colour shift is read under
 line 9 on the side-by-side pair, and the luma numbers are posted beside it.
+
+## State 2026-12-09 01:25 EST (run 6027)
+
+- Chain ended 00:54 EST: blx04 jobs 359 (on15), 361 (off15), 362 (on14), 363 (off14), all exit 0, 4 of 4, nothing of
+  this task queued or running on blx04. Order o634 (stop crowding blx04) arrived 01:04 EST: no further blx04 job.
+- Seconds: `/home/smarton/fasth3/private/flash/text-rung-shapes/rows-15.txt` and `rows-14.txt` (written by after1584.sh).
+  on / off call seconds: 15 s 1536x672 26.36 / 28.21; 15 s 768x1344 27.59 / 29.70; 14 s 1344x768 25.34 / 27.31;
+  14 s 1536x672 25.40 / 27.32; 14 s 768x1344 26.48 / 28.24. Host load1 37-68 during the rows (blx04 busy): forwards
+  are device time (3.98 / 4.29 s at 15 s, 3.84 / 4.15 s at 14 s), VAE and other host parts were read under load.
+- Rule rows (CPU, one seed): `look-<tok>.txt` beside the pairs, raw outputs under `look/`; driver
+  `tt-project/t1584/look1584.sh` + `look1584.py` (a subagent wrote them; steps1429's own code with width and height
+  overridden, checked equal to steps1429.py on three 1344x768 clips).
+  ON/OFF: line 3 held 0.0/0.0 everywhere; line 8 hitch 1.415/1.335, 1.968/1.942 (15 s wide, tall), 1.881/1.894,
+  1.299/1.330, 1.447/1.373 (14 s 1344x768, tall, wide): all within 1.25 x OFF; kept_min 0.212/0.088, 0.296/0.214,
+  0.062/0.265 (lower by 0.203), 0.199/0.240 (lower by 0.041), 0.176/0.090; bgstab ratio_own 0.713, 0.929, 1.074,
+  0.806, 0.828 (all valid, all under 1.10); line 1 windows outside 1.03 on one window in three shapes
+  (15 s wide text 1.078, 15 s tall leaves 1.097, 14 s 1344x768 text 1.046); line 2 n/a (tool: under 2000 still px).
+- Next: line 9 by eye on the five pairs (a subagent reads sheets, spike frames and crops into look/eye/), then
+  ROWS notes per shape, TABLE.txt, the note to sulphur, obligation o569, result.json.
