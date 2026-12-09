@@ -124,8 +124,8 @@ WelfordReducePlan WelfordReduceDeviceOperation::WelfordReduceProgramFactory::sel
                 continue;
             }
             // Replayed input plus a common anchor, two local state tiles, the gathered pairs and the output.
-            const auto pages = static_cast<std::uint64_t>(plan.Wt / shards) + 1 + 2 + 2 * shards + 1;
-            if (pages * plan.input_tile_size < usable_l1) {
+            const auto fp32_pages = static_cast<std::uint64_t>(plan.Wt / shards) + 1 + 2 + 2 * shards;
+            if (fp32_pages * plan.input_tile_size + plan.output_tile_size < usable_l1) {
                 plan.width_shards = shards;
                 plan.use_l1_replay = true;
                 break;

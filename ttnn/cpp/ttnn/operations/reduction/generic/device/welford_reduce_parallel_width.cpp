@@ -29,14 +29,18 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_parallel_width
     const std::string kernel_dir = "ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/";
     ProgramSpec spec;
     spec.name = "welford_reduce_parallel_width";
-    for (const auto& [name, count] :
-         {std::pair{in, shard_tiles + 1}, {partial, 2u}, {gathered, 2 * shards}, {out, 1u}}) {
+    for (const auto& [name, count] : {std::pair{in, shard_tiles + 1}, {partial, 2u}, {gathered, 2 * shards}}) {
         spec.dataflow_buffers.push_back(DataflowBufferSpec{
             .unique_id = name,
             .entry_size = plan.input_tile_size,
             .num_entries = count,
             .data_format_metadata = tt::DataFormat::Float32});
     }
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = out,
+        .entry_size = plan.output_tile_size,
+        .num_entries = 1,
+        .data_format_metadata = plan.output_format});
     spec.semaphores.push_back(SemaphoreSpec{.unique_id = ready, .target_nodes = all_cores});
     spec.tensor_parameters = {
         {.unique_id = src, .spec = input.tensor_spec()}, {.unique_id = dst, .spec = output.tensor_spec()}};

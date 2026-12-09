@@ -27,6 +27,7 @@ import torch
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_numeric_metrics, merge_gate_subset
+from tests.ttnn.unit_tests.operations.reduce.reduction_graph_utils import assert_width_shard_placement
 from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0
 
 
@@ -471,3 +472,4 @@ def test_var_width_shard_cache_reuse_across_scalars(device, isolate_program_cach
             result = ttnn.var(tensor, dim=-1, keepdim=True, correction=False, scalar=scalar)
         torch.testing.assert_close(ttnn.to_torch(result).double(), reference * scalar**2, rtol=1e-5, atol=1e-7)
     assert device.cache_entries_counter.total == 1
+    assert_width_shard_placement(device, tensor, 8, ttnn.var)
