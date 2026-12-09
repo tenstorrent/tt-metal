@@ -51,6 +51,15 @@ PARTIAL_TAIL = 48
 
 FABRIC_CONFIG = ttnn.FabricConfig.FABRIC_2D_TORUS_XY
 
+# Each model's production fabric packet payload in bytes: what models/demos/deepseek_v3_d_p/tests/fabric_profiles.py's
+# model_fabric_payload gives it (its MoE block's). Inlined: ttnn unit tests do not import the model packages.
+MODEL_FABRIC_PAYLOAD = {"kimi_k3_1": 7232, "glm_5_3": 6208}
+
+
+def model_fabric_payload(model):
+    return MODEL_FABRIC_PAYLOAD[model]
+
+
 # Mesh axes each 2D fabric wraps (0 = rows / Y, 1 = cols / X): a Ring along any other axis is not what the
 # fabric was opened for (models/demos/deepseek_v3_d_p/tt/tt_ccl.py per_axis_topology).
 FABRIC_WRAP_AXES = {
