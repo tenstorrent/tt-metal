@@ -1,6 +1,6 @@
 #!/bin/bash
 # t1588, box side (yyz2-d30u08): venv, import check, sha256 checks. CPU and disk only: opens no device, takes no lock.
-# Usage: box1588.sh venv | check | fetch flash|base|transformer | sha <list under in/> <folder under the lane> <marker> [regex of the list's lines]
+# Usage: box1588.sh venv | check [tree-<12 hex> <build key>] | fetch flash|base|transformer | sha <list under in/> <folder under the lane> <marker> [regex of the list's lines]
 set -uo pipefail
 T=/mnt/raid/smarton/fasth3-d30u08; B=$T/build-f1d42f712847; W=$T/tree-ba296b215de6
 [ "$(hostname -s)" = bh-glx-803-d30u08 ] || { echo "box1588: this is $(hostname -s), not yyz2-d30u08"; exit 2; }
@@ -16,12 +16,16 @@ venv)
   $T/venv/bin/python -I -c 'import torch, numpy, pytest; print("VENV_OK torch", torch.__version__)' && touch $T/DONE-venv
   ;;
 check)
+  # check [tree-<12 hex> <build key>]: another staged tree with a build of its own; its marker is DONE-check-<build key>
+  M=DONE-check
+  if [ -n "${2:-}" ]; then W=$T/$2; B=$T/build-${3:?build key}; M=DONE-check-$3; fi
+  [ -s $W/COMMIT ] && [ -e $B/ttnn/ttnn/_ttnn.so ] || { echo "check: no $W/COMMIT or no $B/ttnn/ttnn/_ttnn.so"; exit 3; }
   mkdir -p $T/tmp/check/jit
   $LOW env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp LANG=C.UTF-8 TT_VISIBLE_DEVICES= \
     W=$W B=$B LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/tmp/check/jit \
     $T/venv/bin/python -I -B $T/bin/imp.py > $T/tmp/check/imp.log 2>&1
   rc=$?; grep -a IMPORT_OK $T/tmp/check/imp.log | cut -c1-200 || tail -n 12 $T/tmp/check/imp.log | cut -c1-240
-  [ $rc = 0 ] && grep -aq IMPORT_OK $T/tmp/check/imp.log && touch $T/DONE-check
+  [ $rc = 0 ] && grep -aq IMPORT_OK $T/tmp/check/imp.log && touch $T/$M
   exit $rc
   ;;
 fetch)

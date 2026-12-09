@@ -51,6 +51,12 @@ fi
 # another staged tree of the same build (stage1588.sh tree <commit>): a line T1588_TREE=tree-<12 hex> in the tasks/ file
 for l in "${EXTRA[@]}"; do case $l in T1588_TREE=tree-[0-9a-f]*) W=$T/${l#T1588_TREE=} ;; esac; done
 [ -s $W/COMMIT ] || { say "no staged tree $W"; exit 3; }
+# a staged tree whose commit needs a build of its own (stage1588.sh tree <commit> <build key>) names it in its BUILD file
+if [ -s $W/BUILD ]; then
+  K=$(head -c 40 $W/BUILD | tr -d '\n'); case $K in ''|*[!0-9a-f]*) say "bad BUILD file in $W"; exit 3 ;; esac
+  B=$T/build-$K
+  [ -e $T/DONE-check-$K ] || { say "missing: DONE-check-$K (the build of $W); nothing opened"; exit 3; }
+fi
 J=$T/jobs/$JOB; ROOT=$O/$LABEL
 mkdir -p $J $ROOT $T/home $T/tmp/job $T/cache/jit $T/cache/dit || exit 3
 exec 9> $T/job.lock
@@ -63,7 +69,7 @@ cp $T/in/drive_flash.py $DRV || exit 3
 cd $O || exit 3
 rm -f $ROOT/stopped $ROOT/done
 left=$((DL - $(date +%s)))
-say "start $JOB: label $LABEL, plan $PLAN, $left s to the deadline, tree $(cut -c1-12 $W/COMMIT), load $(cut -d' ' -f1 /proc/loadavg)"
+say "start $JOB: label $LABEL, plan $PLAN, $left s to the deadline, tree $(cut -c1-12 $W/COMMIT), build ${B##*/build-}, load $(cut -d' ' -f1 /proc/loadavg)"
 trap 'true' TERM HUP INT
 # TT_METAL_KERNEL_PATH: the build copy has no models/, the tree's own kernels (models/tt_dit/.../kernels/*.cpp) are in $W
 env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \

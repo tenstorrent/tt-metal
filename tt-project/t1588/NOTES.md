@@ -112,25 +112,46 @@ Obligation o634: progress recorded 00:47 EST; the chain reports each job (`ttp p
 - Coordinator 01:10 EST: READY text names the lane's first job (task 1574's Flash 10 s lengths): line added to READY.tmpl.
 - Order o634 addition of 01:10 EST (user msg #4386, f201 and ltxserver): does not touch this lane; nothing changed for it.
 
-## Next step (a wake after `ready1588` ends)
-0. `cat tt-project/state/runs/6038/ready1588.rc; tail -n 2 tt-project/state/runs/6038/ready1588.log`.
-   READY_OK: copy /home/smarton/fasth3/data/t1588/READY to tt-project/t1588/READY (tp-commit), post
-   `ttp note "ROWS: ..."` from ROWS.txt, `ttp obligation receipt o634 "<evidence>"`, then steps 4 and 5 below.
-   READY_NO: steps 1 to 3 below by hand.
-1. `cat tt-project/state/runs/6038/chain1588.rc; tail -n 5 tt-project/state/runs/6038/chain1588.log`.
-   rc 0: read /home/smarton/fasth3/data/t1588/ROWS.txt. rc 3: markers or import check (tmp/check.out on the box).
-   rc 4 or 5: read the last /home/smarton/fasth3/data/t1588/chain/<tag>.log (first error line + last 20 lines).
-2. ROWS: twin is blx04 job 343 on tree 14036f3c9c2f (two commits before the tip; look once under
-   /home/smarton/fasth3/data/t1526/out/ for a record of ex4s-n243-f6-e-s44 with tree ba296b215de6 and the as-served
-   env). BYTES_EQUAL -> `ttp note "ROWS: ..."`. BYTES_DIFFER -> the picture rows of the Flash rule file
-   (tt-project/t1584/NOTES.md line 52 on, correction at line 143; rows by tt-project/t1526/qual1526.sh through fasth3-cpu on blx04) beside the twin's. The proof clip's call_s only with the box's 1-minute load from the
-   job's start line (`load a b c`); over 16: one more proof job. Never beside blx04 seconds.
-3. READY: write the text (commit ba296b215de6, tree + build f1d42f712847, weights and markers, leaves built, proof
-   row, the command line below, exit codes 0/7/75/6, out/<label>/, jobs/<tag>/flash.log, tasks/<file> with KEY=VALUE
-   lines, `T1588_TREE=tree-<12 hex>` after `stage1588.sh tree <commit>`, the box rules) to tt-project/t1588/READY
-   (tp-commit) and scp it to /mnt/raid/smarton/fasth3-d30u08/READY; `ttp note "READY: yyz2-d30u08 ..."`;
-   `ttp obligation receipt o634 "<evidence>"`.
-   Command line: `ttp lock yyz2-d30u08 -- ssh -o BatchMode=yes yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/bin/job1588.sh flash <tag> <150..570> <label> <plan> [<env file under tasks/>]`
-4. `weights1588c.rc` 0 (DONE-transformer DONE-adapters on the box): `ttp note "WEIGHTS: hyperflow-8step, lightx2v on
-   yyz2-d30u08"` (their cache leaves are built on the box by the first jobs that load them, with T1588_BUILD=1).
-5. result.json: `message` with the whole chat answer, no_push "set-up and notes only", cells state/set-up/proof-clip/ready.
+## State (03:20 EST 12-09, run 6118) — replaces the earlier "Next step"
+- READY is written (03:14 EST): /mnt/raid/smarton/fasth3-d30u08/READY on the box = /home/smarton/fasth3/data/t1588/READY
+  = tt-project/t1588/READY (sha256 6a87a611d0cda320...). Notes READY, ROWS, WEIGHTS and the update ack posted 03:15 EST;
+  o634 receipt filed.
+- Proof: the build-label job b1-061004 (01:10-01:13 EST, rc 0, every leaf read from disk) rendered the proof request;
+  its clip is byte-equal to blx04's twin (job 343, tree 14036f3c9c2f) in noise, latent, frames and audio. Rows:
+  /home/smarton/fasth3/data/t1588/ROWS-b1.txt (call_s 15.251 at load1 10.27: this box's own row, never beside blx04's).
+- Why the chain's own proof job p1-061357 (label flashon-d30, no leaf-writer switch) has not run: the chain (alive,
+  pid 3333868) waits since 01:13:57 EST at lock yyz2-d30u08, held since 01:13 EST by Quad task #15399 (run 44802,
+  detached job b2chain7, one long `yyz2-landing-smoke --run d30u08 ... offline`). One note to Quad asks when it yields
+  (0bbb812f656b3535). Nothing preempted, nothing gone around.
+- When p1 ends, the follower `ready1588` (run 6038; gives up 4 h after its start, about 05:13 EST, rc 3) writes READY
+  again from READY.tmpl with p1's row and posts the READY note again.
+- Tip (ltx-rt b3c81d4fdda5, build key a29b7b89691c, C++ change in the ring joint SDPA op): `tipstage1588`
+  (run 6118, detached) copies blx04's finished build /home/smarton/fasth3/data/builds/a29b7b89691c (read only) to
+  build-a29b7b89691c on the box, the tree to tree-b3c81d4fdda5 (its BUILD file names the key), runs the CPU import check
+  (DONE-check-a29b7b89691c) and writes tasks/tip-a29b7b89691c.env. job1588.sh, box1588.sh and stage1588.sh know a tree's
+  own build since this run (a tree with a BUILD file uses build-<key> and needs DONE-check-<key>).
+- `tip1588` (run 6118, detached): waits for tipstage rc 0 and for the chain's rc file, then sends the proof request with
+  tasks/tip-a29b7b89691c.env (label flashon-d30t, tags t<i>-<hhmmss>, at most 8 jobs of 570 s, each its own lock) and
+  writes /home/smarton/fasth3/data/t1588/ROWS-tip.txt. Last log line: `TIP: BYTES_EQUAL ...` (rc 0) or `TIP_NO: ...`
+  (rc 3 staging, 4 chain not ended after 8 h, 5 a job failed, 6 no record, 7 bytes differ, 90 occupancy check).
+- Write area of this task: tt-project/t1588, /home/smarton/fasth3/data/t1588, /mnt/raid/smarton/fasth3-d30u08 on the
+  box, /tmp/t1588-*, the run folders. Nothing under /home/smarton/fasth3/data/builds/ was changed (rsync source and
+  `git diff --quiet` only).
+
+## Next step (a wake after the chain's proof job, or after `tip1588`)
+1. `R=tt-project/state/runs; cat $R/6038/chain1588.rc $R/6038/ready1588.rc; tail -n 2 $R/6038/chain1588.log
+   $R/6038/ready1588.log; tail -n 1 /home/smarton/fasth3/data/t1588/ROWS.txt`.
+   chain rc 0 + READY_OK: copy /home/smarton/fasth3/data/t1588/READY over tt-project/t1588/READY (tp-commit) and post
+   `ttp note "ROWS: ..."` with p1's row (call_s only with its load1; over 16: say so, one more job only if the lock is free).
+   ready1588 rc 3 (it gave up after 4 h) with chain rc 0 and BYTES_EQUAL: run `tt-project/t1588/ready1588.sh` again by hand.
+   chain rc 5: read the last /home/smarton/fasth3/data/t1588/chain/p*.log (first error line + last 20 lines); READY of
+   03:14 EST stays as it is (its proof is job b1).
+   BYTES_DIFFER on p1: the leaf-writer switch changes bytes: say so in READY at once (tp-commit + scp) and compare
+   p1 with b1 (the picture rows of tt-project/t1584/NOTES.md line 52 on).
+2. `cat $R/6118/tip1588.rc; tail -n 3 $R/6118/tip1588.log; cat /home/smarton/fasth3/data/t1588/ROWS-tip.txt`.
+   Not ended: hand off `waiting`, light, `retry_when` `ttp detach --check <abs>/runs/6118/tip1588.rc`.
+   `TIP: BYTES_EQUAL`: add a line `TIP: ...` here and to READY (the tip paragraph: a clip matched on build-a29b7b89691c,
+   job, tree; drop the "no device job has run" sentence), scp READY to the box, `ttp note "TIP: ..."`.
+   `TIP_NO` rc 5: first error line + last 20 lines of /home/smarton/fasth3/data/t1588/chain/t*.log and of the box's
+   jobs/<tag>/flash.log; if the t1526 driver does not fit the tip tree, say which call failed; READY keeps its sentence.
+3. result.json: `message` with the whole chat answer, no_push "set-up and notes only", cells state/set-up/proof-clip/ready.

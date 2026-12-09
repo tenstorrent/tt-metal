@@ -1,6 +1,6 @@
 #!/bin/bash
 # t1588, blx04 side: the small stage for yyz2-d30u08 (tree of the tip, driver, cases, frames, lists) and its send.
-# Usage: stage1588.sh small|build|tree <commit>|weights|more   (CPU and disk only: no device, no lock)
+# Usage: stage1588.sh small|build [<build key>]|tree <commit> [<build key>]|weights|more   (CPU and disk only: no device, no lock)
 set -eo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; G=/home/smarton/fasth3/tt-metal
 S=/home/smarton/fasth3/data/t1588/stage; SHA=ba296b215de653fbed0076d0a75e3e1915e176db
@@ -35,22 +35,32 @@ small)
   ;;
 tree)
   # another commit's Python tree beside the tip's, for jobs with T1588_TREE=tree-<12 hex>: only when the build serves it
+  # With a build key (a finished fasth3-build folder on blx04, sent with `build <key>`) the tree carries a BUILD file
+  # and job1588.sh runs it on build-<key>; then on the box: bin/box1588.sh check tree-<12 hex> <key>.
   C=$(git -C $G rev-parse --verify "${2:?commit}^{commit}"); W=$S/tree-${C:0:12}
-  git -C $B0 diff --quiet $C -- ttnn tt_metal || { echo "tree: $C changes ttnn or tt_metal against the build f1d42f712847: it needs its own build"; exit 3; }
+  K=${3:-f1d42f712847}; BK=/home/smarton/fasth3/data/builds/$K
+  case $K in *[!0-9a-f]*) echo "tree: bad build key"; exit 2 ;; esac
+  [ -e $BK/.fh-build-ok ] || { echo "tree: no finished build $BK"; exit 3; }
+  git -C $BK diff --quiet $C -- ttnn tt_metal || { echo "tree: $C changes ttnn or tt_metal against the build $K: it needs its own build"; exit 3; }
   if [ ! -e $W/COMMIT ]; then
     rm -rf $W.new; mkdir -p $W.new
     git -C $G archive $C models tests tt_py_test_utils_common conftest.py pytest.ini | tar -x -C $W.new
+    [ $K = f1d42f712847 ] || echo $K > $W.new/BUILD
     echo $C > $W.new/COMMIT; mv $W.new $W
   fi
   "${RS[@]}" $W $BOX:$T/
-  $SSH $BOX "cat $T/tree-${C:0:12}/COMMIT"
+  $SSH $BOX "cat $T/tree-${C:0:12}/COMMIT; cat $T/tree-${C:0:12}/BUILD 2> /dev/null || true"
   ;;
 build)
+  # build [<build key>]: a finished fasth3-build folder of blx04 (read only here), copied to build-<key> on the box
+  K=${2:-f1d42f712847}; BK=/home/smarton/fasth3/data/builds/$K; M=DONE-build; [ $K = f1d42f712847 ] || M=DONE-build-$K
+  case $K in *[!0-9a-f]*) echo "build: bad build key"; exit 2 ;; esac
+  [ -e $BK/.fh-build-ok ] || { echo "build: no finished build $BK"; exit 3; }
   "${RS[@]}" --exclude=/.git --exclude=/.cpmcache --exclude=/tech_reports --exclude=/docs --exclude=/tt-train \
     --exclude=/models --exclude=/tests --exclude=/tt-project --exclude=/build_Release/_deps \
     --exclude=/build_Release/CMakeFiles --exclude='__pycache__' \
-    $B0/ $BOX:$T/build-f1d42f712847/
-  $SSH $BOX "cd $T/build-f1d42f712847 && ls ttnn/ttnn/_ttnn.so build_Release/lib | head -3 && du -sh . | cut -f1 && touch $T/DONE-build"
+    $BK/ $BOX:$T/build-$K/
+  $SSH $BOX "cd $T/build-$K && ls ttnn/ttnn/_ttnn.so build_Release/lib | head -3 && du -sh . | cut -f1 && touch $T/$M"
   ;;
 weights)
   # Flash and the base parts a Flash clip loads: fetched on the box from public Hugging Face, checked against blx04's lists
