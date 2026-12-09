@@ -7,5 +7,5 @@ set -u
 R=/home/smarton/fasth3/tt-metal; D=/home/smarton/fasth3/data/t1659; MB=$D/bf16-started; RC1=${1:?the rc file of the bf16 chain}
 while [ ! -e "$MB/fetched" ] && [ ! -e "$MB/FAILED" ] && [ ! -e "$MB/DEADLINE" ] && [ ! -e "$RC1" ]; do sleep 60; done
 echo "[$(date -u +%FT%TZ)] gohf1659: the bf16 chain ended ($(ls "$MB" | tr '\n' ' ')); the HyperFlow chain starts with DISK_GB=20" >> "$D/go1659.log"
-rm -f "$D/go1659.host-deadline" "$D"/go1659.free.*
-cd "$R" && exec env LOOK_GAP_S=60 DISK_GB=20 HOST_WAIT_S=172800 bash tt-project/t1659/bean/go1659.sh
+rm -f "$D/go1659.host-deadline" "$D/go1659.render-deadline" "$D"/go1659.free.*
+cd "$R" && exec env YIELD_TOLD=1 LOOK_GAP_S=600 DISK_GB=20 HOST_WAIT_S=172800 bash tt-project/t1659/bean/go1659.sh

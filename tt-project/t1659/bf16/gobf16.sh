@@ -9,8 +9,12 @@ R=/home/smarton/fasth3/tt-metal; TTP=$R/tt-project/harness/bin/ttp; D=/home/smar
 STAGE=$D/stage/fasth3-bf16; F=$D/bf16-lxr-fl-s44; M=$D/bf16-started; LOG=$D/gobf16.log
 A=yyz2-c21u08; BOX=bh-glx-803-c21u08; T=/mnt/raid/smarton/fasth3-c21u08/cpubf16
 MEM_GB=${MEM_GB:-200}; DISK_GB=${DISK_GB:-20}; CPUS=${CPUS:-40-63}; THREADS=${THREADS:-24}
-# Quad holds the host for a tray test for about 4 hours from 13:00 EST 12-09 (its note 2acc6f239058ab01): no start before that window's end
-NOT_BEFORE=${NOT_BEFORE:-$(date -d '2026-12-09T22:00:00Z' +%s)}
+# Quad holds the host for a tray test for about 4 hours from 13:00 EST 12-09 (its note 2acc6f239058ab01), and the coordinator's
+# word (13:12 EST) is: start again "once I say the box is back". That word is the file $BACK (a wake of task 1659 or the
+# coordinator writes it): with it, two free looks 3 minutes apart start the job. Without it nothing starts before 18:00 EST
+# (the window's end plus an hour), and then only after 30 minutes of unbroken free looks (no chip holder that is not ours).
+BACK=$D/box-back-$A
+NOT_BEFORE=${NOT_BEFORE:-$(date -d '2026-12-09T23:00:00Z' +%s)}
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
 mkdir -p "$M" "$F"
 say() { echo "[$(date -u +%FT%TZ)] $*" >> "$LOG"; }
@@ -44,14 +48,15 @@ free() {  # 0 when every free rule holds now (the rules of go1659.sh, with this 
   return 0
 }
 waitfree() {  # returns after two free looks in a row, at least 3 minutes apart and from two writes of Quad's row (or two looks of ours)
-  local n f1 now last=
-  while [ "$(date +%s)" -lt "$NOT_BEFORE" ]; do sleep 120; done
+  local n f1 now gap last=
+  while [ ! -e "$BACK" ] && [ "$(date +%s)" -lt "$NOT_BEFORE" ]; do sleep 120; done
   while :; do
     deadline "$D/gobf16.host-deadline" "${HOST_WAIT_S:-129600}" "$A did not read free in the wait ($last)"
+    gap=${LOOK_GAP_S:-180}; [ -e "$BACK" ] || gap=${QUIET_S:-1800}
     if free; then
       f1=$(grep -s '|' "$D/gobf16.free" | head -n 1); now=$(date +%s); n=1
       if [ -z "$f1" ]; then echo "$now|$UPD" > "$D/gobf16.free"
-      elif [ "${f1#*|}" != "$UPD" ] && [ $((now - ${f1%%|*})) -ge ${LOOK_GAP_S:-180} ]; then n=2; fi
+      elif [ "${f1#*|}" != "$UPD" ] && [ $((now - ${f1%%|*})) -ge $gap ]; then n=2; fi
     else n=0; rm -f "$D/gobf16.free"; fi
     [ "$why" != "$(cat "$D/gobf16.last" 2> /dev/null)" ] && { say "look: $why (free looks $n; Quad's row written ${UPD:-?})"; echo "$why" > "$D/gobf16.last"; }
     last=$why
@@ -87,7 +92,7 @@ before_start() {  # once the host reads free: the note to Quad, the ledger entry
 [ -e "$M/fetched" ] && { say "already fetched"; exit 0; }
 [ -e "$M/FAILED" ] || [ -e "$M/DEADLINE" ] && { say "an end marker is in $M: a worker reads it first"; exit 0; }
 [ -s "$STAGE/MANIFEST.sha256" ] || fail "the local stage $STAGE is missing: run stagebf16.sh first"
-say "chain start: waits for $A (no start before $(TZ=America/Toronto date -d "@$NOT_BEFORE" '+%H:%M %Z %m-%d'))"
+say "chain start: waits for $A (the file $BACK, or $(TZ=America/Toronto date -d "@$NOT_BEFORE" '+%H:%M %Z %m-%d') and 30 minutes of free looks)"
 if [ ! -e "$M/staged" ]; then waitfree; before_start; fi
 
 gone=0; zero=0

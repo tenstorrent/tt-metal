@@ -162,8 +162,9 @@ while :; do
   rm -f "$D/go1659.gone"
   case $rc in
     0) sleep 60 ;;  # ended: the next look reads DONE
-    75) y=$(( $(cat "$M/yields" 2> /dev/null || echo 0) + 1 )); echo $y > "$M/yields"
-        tell "ref-hfr-fl-s44-yield$y" "t1659: the CPU reference render on $A left after a saved state at $(est) with $fwd of 8 forwards kept (stop file: a process that is not FastH3's holds a chip, or an owner paused it); it starts again from the saved state once the host reads free twice"
+    75) if [ -n "${YIELD_TOLD:-}" ]; then YIELD_TOLD=; say "the yield before this chain's start was told by the chain before it"; else
+        y=$(( $(cat "$M/yields" 2> /dev/null || echo 0) + 1 )); echo $y > "$M/yields"
+        tell "ref-hfr-fl-s44-yield$y" "t1659: the CPU reference render on $A left after a saved state at $(est) with $fwd of 8 forwards kept (stop file: a process that is not FastH3's holds a chip, or an owner paused it); it starts again from the saved state once the host reads free twice"; fi
         while timeout 30 $SSH "$A" "[ -e $T/stop ] && [ ! -s $T/stop ]" < /dev/null; do  # an owner's pause (an empty stop file) holds until they remove it
           deadline "$D/go1659.render-deadline" "${RENDER_WAIT_S:-172800}" "an owner's stop file on $A held the render in the wait (forwards kept: $noted of 8)"; sleep 240; done
         waitfree "$A"; launch || say "relaunch: ssh failed"; say "started again on $A after yield $y"; sleep 120 ;;
