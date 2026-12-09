@@ -6,3 +6,4 @@
 {"event":"idea","slug":"column_major_placement","verdict":"NULL","note":"skew drops to stock level (105-139 cyc) but kernel time mixed: Q2197 +3.5% (regression), Q2221 -1.3%, rest noise; reverted","ts":"2026-12-09T23:47:53+01:00"}
 {"event":"idea","slug":"fewer_cores","verdict":"REGRESSION","tpc1":"Q2194 993 Q2206 1022 Q2212 1099 Q2232 1075","tpc2":"1039 1119 1174 1141","tpc4":"1230 1299 1336 1290","ts":"2026-12-09T23:48:45+01:00"}
 {"event":"graduation","slug":"tile_writer_ep_split_carveout","domain":"R1 whole-tile + split writers; ep split only when DRAM writes/bank >= 14","golden":"71 passed","sweep":"64/65 above stock, Q2206 parity 0.999/1.019/1.010","ts":"2026-12-10T00:06:59+01:00"}
+{"event":"commit","sha":"8649c763ab2","golden":"post-format rerun","ts":"2026-12-10T00:09:47+01:00"}
