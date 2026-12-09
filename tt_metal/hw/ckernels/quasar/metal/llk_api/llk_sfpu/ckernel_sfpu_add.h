@@ -135,10 +135,6 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
     // The last SFPLOAD/SFPSTORE `done` bits hand both SrcS banks back.
     static constexpr bool hw_clears_valids = true;
 
-    static constexpr std::uint32_t srcs_addr(const int slot) {
-        return ckernel::math::SFPU_SRCS_BASE_ADDR + static_cast<std::uint32_t>(slot) * ckernel::math::SFP_ROWS;
-    }
-
     // Two-phase release: SFPLOAD done on the very last load hands the SrcS read bank back (so the unpack of slice g+2
     // may start there), SFPSTORE done on the very last store hands the write bank to the packer. The done bit goes on
     // the final load and final store of a slice only: an earlier load done would let the unpacker overwrite in1 slots
@@ -154,14 +150,14 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
                  Layout::sfpmem,
                  sfpi::SFPLOAD_ADDR_MODE_NOINC,
                  0 /*done*/,
-                 srcs_addr(Layout::input(0) + static_cast<int>(K)))),
+                 Layout::srcs_addr(Layout::input(0) + static_cast<int>(K)))),
              ...);
             ((TTI_SFPLOAD(
                  IN1_LREG_BASE + K,
                  Layout::sfpmem,
                  sfpi::SFPLOAD_ADDR_MODE_NOINC,
                  (K == N - 1) ? 1 : 0 /*done*/,
-                 srcs_addr(Layout::input(1) + static_cast<int>(K)))),
+                 Layout::srcs_addr(Layout::input(1) + static_cast<int>(K)))),
              ...);
         }(std::make_index_sequence<N>{});
     }
@@ -176,7 +172,7 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
                  Layout::sfpmem,
                  sfpi::SFPSTORE_ADDR_MODE_NOINC,
                  (K == N - 1) ? 1 : 0 /*done*/,
-                 srcs_addr(Layout::out + static_cast<int>(K)))),
+                 Layout::srcs_addr(Layout::out + static_cast<int>(K)))),
              ...);
         }(std::make_index_sequence<N>{});
     }
@@ -204,10 +200,6 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
 
     static constexpr bool hw_clears_valids = true;
     static constexpr bool split_release = true;
-
-    static constexpr std::uint32_t srcs_addr(const int slot) {
-        return ckernel::math::SFPU_SRCS_BASE_ADDR + static_cast<std::uint32_t>(slot) * ckernel::math::SFP_ROWS;
-    }
 
     // Load Macro slot byte, high to low: bit 7 VB is VD (else VC is VD; on a store slot it has no effect while bit 6
     // is set), bit 6 STG (the staging register), bits 5:3 issue delay, bits 2:0 template (4 + i, 3 = plain store).
@@ -268,14 +260,14 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
                      Layout::sfpmem,
                      sfpi::SFPLOAD_ADDR_MODE_NOINC,
                      0 /*done*/,
-                     srcs_addr(Layout::input(0) + k));
+                     Layout::srcs_addr(Layout::input(0) + k));
                  TTI_SFPLOADMACRO(
                      k & 1 /*seq_id*/,
                      k & 3 /*lreg_ind_lo*/,
                      Layout::sfpmem,
                      sfpi::SFPLOAD_ADDR_MODE_NOINC,
                      0 /*done*/,
-                     srcs_addr(Layout::input(1) + k) >> 1,
+                     Layout::srcs_addr(Layout::input(1) + k) >> 1,
                      1 /*lreg_ind_hi: loaded in1 in LREG4-7*/);
              }()),
              ...);
@@ -285,13 +277,13 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
             Layout::sfpmem,
             sfpi::SFPLOAD_ADDR_MODE_NOINC,
             0 /*done*/,
-            srcs_addr(Layout::input(0) + LAST));
+            Layout::srcs_addr(Layout::input(0) + LAST));
         TTI_SFPLOAD(
             IN1_LREG_BASE + (LAST & 3),
             Layout::sfpmem,
             sfpi::SFPLOAD_ADDR_MODE_NOINC,
             1 /*done: read bank*/,
-            srcs_addr(Layout::input(1) + LAST));
+            Layout::srcs_addr(Layout::input(1) + LAST));
     }
 
     // The scheduled stores land by themselves; the last row pair is added and stored here (done: write bank).
@@ -302,7 +294,7 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
             Layout::sfpmem,
             sfpi::SFPSTORE_ADDR_MODE_NOINC,
             1 /*done: write bank*/,
-            srcs_addr(Layout::out + LAST));
+            Layout::srcs_addr(Layout::out + LAST));
     }
 };
 
