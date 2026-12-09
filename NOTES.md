@@ -81,3 +81,21 @@ Left (in order):
   (job1667.sh with f201 paths, hostname om-f2-gbh01, the stop path of 610bb9728a6a as job1597.sh has it), a submit (same gate
   and broker call as tt-project/t1597/submit1597.sh), the rung head's tree on f201 (`stage1597.sh tree <commit>`), `in/t1667/`.
 - Nothing sent to a device yet. No land branch yet.
+
+## Run 6381, 15:37 EST: resize landed; f201 timing job being built
+
+- Cell 2 (resize) LANDED: ltx-rt f45ee407c95dc6400ca714e15b36277108b3f2db (cherry-pick of 0fb9fdc8bf9c on 29a433ebbce3).
+  `ttp checks` 4 passed, ponytail pass (run 6381 ponytail.json), exact-id tests on yyz2-c31u02 (8 cases pass).
+  Done after it: `landed:` note, note to sulphur cd734e5052ff4256, LTX-RT-SERVE.txt line 1 (backup .bak-1209m),
+  off key added to its line 2 (MINIMAX_H3_REFERENCE_RESIZE_THREADS=1).
+- Stop rule first, on f201 (coordinator update 14:53 EST): root files `tt-project/t1667/drive1667.py`
+  (new arm `T1667_ARM=timing`: one process, OLD then NEW ladder, `T1667_TIMING_STEPS` steps each, the step event
+  raises to end the call; writes `$T1667_ROOT/timing/{rows.jsonl,done,stopped}`) and `tt-project/t1667/job1667f.sh`
+  (job1597.sh for this driver; args `flash <tag> <budget> <label> timing <tasks file>`). Untested on a device.
+- Still to do for the f201 job: `submit1667f.sh` (submit1597.sh calling bin/job1667f.sh), `chain1667f.sh`
+  (occupancy, `ttp lock --timeout 1500 f201 --` around submit + verdict wait, new tag on STOPPED), stage on f201:
+  `in/t1667/{drive1667.py,ref.mp4,prompt.txt}`, `bin/job1667f.sh`, `tree-f70f9cc2bc0e` (copy of tree-2b2e9aef9905 +
+  files that differ), `tasks/t1667.env` (T1597_TREE=tree-f70f9cc2bc0e, T1597_BUILD=build-a29b7b89691c,
+  T1667_TIMING_STEPS=4); ledger entry; then `ttp detach t1667-f201 --idle-ok "waits on the f201 broker" -- bash chain1667f.sh`.
+- Then: `FIRST:` note with OLD/NEW seconds a step; under 1.5 s saved: nothing lands. Else the picture pair on a
+  Beanfield box (chain1667.sh) and the rung landing from its own land branch (cherry-pick f70f9cc2bc0e).
