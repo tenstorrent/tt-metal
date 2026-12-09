@@ -217,6 +217,41 @@ def test_sampling_top_k_constrained(mesh_device, reset_seeds):
 
 
 @parametrize_mesh_with_fabric(mesh_shapes=[(1, 4), (1, 8)])
+def test_device_grammar_mask_keeps_draws_inside_the_allowed_tokens(mesh_device, reset_seeds):
+    """A grammar mask over the sharded vocab: greedy picks the best allowed token and top-k draws only allowed ones.
+
+    The two allowed tokens are the coldest hot tokens and sit on different shards, so the mask must remove the
+    better hot tokens on every device before the cross-device top-k.
+    """
+    args = _make_sampling_args(mesh_device)
+    logits_cpu, hot_tokens = _make_hot_logits(BATCH_SIZE, mesh_device)
+    allowed = hot_tokens[-2:]
+    mask = torch.zeros(BATCH_SIZE, VOCAB_SIZE // 32, dtype=torch.int64)
+    for tok in allowed:
+        mask[:, tok // 32] |= 1 << (tok % 32)
+    mask = mask.to(torch.int32)
+
+    sampling = SamplingGenerator(args=args, mesh_device=mesh_device, tt_ccl=None)
+    sampling.enable_device_grammar()
+    logits_tt = _shard_logits(logits_cpu, mesh_device)
+
+    tt_tokens, _ = sampling.sample(logits_tt, enable_trace=False, grammar_bitmask=mask)
+    assert _extract_tokens(tt_tokens, BATCH_SIZE) == [allowed[0]] * BATCH_SIZE
+
+    # The mask is added to the logits in place; sample unmasked logits so this stage tests the mask itself.
+    logits_tt = _shard_logits(logits_cpu, mesh_device)
+    params = format_sampling_params(SamplingParams(temperature=1.0, top_k=MAX_TOP_K, top_p=1.0), BATCH_SIZE)
+    sampling.reset_sampling_params(params)
+    sampling.seed_manager.reset_seed(None, list(range(BATCH_SIZE)))
+    seen = set()
+    for _ in range(8):
+        sampling.seed_manager.get_new_values()
+        tt_tokens, _ = sampling.sample(logits_tt, enable_trace=False, grammar_bitmask=mask)
+        seen.update(_extract_tokens(tt_tokens, BATCH_SIZE))
+    assert seen <= set(allowed), f"drew {sorted(seen - set(allowed))} outside the allowed tokens {allowed}"
+
+
+@parametrize_mesh_with_fabric(mesh_shapes=[(1, 4), (1, 8)])
 def test_sampling_top_p_constrained(mesh_device, reset_seeds):
     """Top-p (nucleus) sampling keeps every drawn token inside the reference nucleus.
 
