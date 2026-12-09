@@ -89,8 +89,8 @@ void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
         granule,
         2 * tt::constants::TILE_WIDTH);
     TT_FATAL(
-        op.hidden_size > 0 && op.hidden_offset % granule == 0 && op.hidden_size % granule == 0 &&
-            op.hidden_offset + op.hidden_size <= hidden,
+        op.hidden_offset <= hidden && op.hidden_size > 0 && op.hidden_offset % granule == 0 &&
+            op.hidden_size % granule == 0 && op.hidden_size <= hidden - op.hidden_offset,
         "hidden slice [{}, {}) must lie in [0, {}) with offset and size multiples of {}",
         op.hidden_offset,
         op.hidden_offset + op.hidden_size,

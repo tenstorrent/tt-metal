@@ -760,8 +760,14 @@ ProgramDescriptor routed_combine_descriptor(
         return at;
     };
     const uint32_t routing_column_tiles = tt::div_up(3 * top_k, TILE_DIM);
+    // routing tiles a 32-token unit touches: heads of weights_rows (T) rows each, padded to whole tiles
+    const uint32_t routing_t = t.weights.logical_shape()[-2];
+    const uint32_t routing_tiles = routing_t % TILE_DIM == 0 ? 1
+                                   : routing_t > TILE_DIM    ? 3
+                                                          : std::min(TILE_DIM, tt::div_up(TILE_DIM - 1, routing_t) + 1);
     const uint32_t o_index = region(TILE_DIM * ROW_STRIDE);
-    const uint32_t o_weight = region(packed_weights ? 2 * routing_column_tiles * BF16_TILE : TILE_DIM * 2 * ROW_STRIDE);
+    const uint32_t o_weight =
+        region(packed_weights ? routing_tiles * routing_column_tiles * BF16_TILE : TILE_DIM * 2 * ROW_STRIDE);
     const uint32_t o_pairs = region(3 * TILE_DIM * top_k * 4);
     const uint32_t o_zero = region(ZERO_BYTES);
     const uint32_t scratch_bytes = bytes;

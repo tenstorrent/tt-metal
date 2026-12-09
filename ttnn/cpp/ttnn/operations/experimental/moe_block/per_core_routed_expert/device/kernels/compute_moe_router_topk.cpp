@@ -4,8 +4,8 @@
 
 // moe_router top-k, compute: per unit (half row tile; from the reader and the writer in turn: cb_selected,
 // cb_selected_odd) the top_k selected scores s_j (one fp32 tile each, column 0) ->
-// weights w_j = s_j * route_scale / sum_j s_j (fp32 SFPU adds in top-k order). Softmax routing: s_j = exp(l_j - l_0)
-// of the selected logits first (l_0, the first choice, as the shift).
+// weights w_j = s_j * route_scale / sum_j s_j (fp32 SFPU adds in top-k order). Softmax routing: s_j = exp(l_j - m)
+// of the selected logits first, m the largest of them.
 
 #include <cstdint>
 
@@ -14,6 +14,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/binary_max_min.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
@@ -62,10 +63,21 @@ void kernel_main() {
         CircularBuffer cbsel(cb_sel);
         cbsel.wait_front(top_k);
         if constexpr (softmax) {
+            cbscale.reserve_back(1);
+            tile_regs_acquire();
+            copy_to(cb_sel, 0, 0);
+            for (uint32_t j = 1; j < top_k; ++j) {
+                copy_to(cb_sel, j, 1);
+                binary_max_tile_init();
+                binary_max_tile(0, 1, 0);
+            }
+            pack_to(0, cb_scale);
+            cbscale.push_back(1);
+            cbscale.wait_front(1);
             cbexp.reserve_back(top_k);
             for (uint32_t j = 0; j < top_k; ++j) {
                 tile_regs_acquire();
-                copy_to(cb_sel, 0, 0);
+                copy_to(cb_scale, 0, 0);
                 copy_to(cb_sel, j, 1);
                 sub_binary_tile_init();
                 sub_binary_tile(1, 0, 1);
@@ -74,6 +86,7 @@ void kernel_main() {
                 pack_to(1, cb_exp);
             }
             cbexp.push_back(top_k);
+            cbscale.pop_front(1);
             cbexp.wait_front(top_k);
         }
 

@@ -118,11 +118,12 @@ def test_moe_router(mesh_device, device_params, case):
     assert err < 2e-6, err
 
 
+@pytest.mark.parametrize("top_k", ci_subset([3, 16], {3}))
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
-def test_moe_router_ties(mesh_device, device_params):
+def test_moe_router_ties(mesh_device, device_params, top_k):
     """Exact ties go to the lower expert: experts 2 m and 2 m + 1 have the same gate column and bias, so their
-    biased scores are equal; top-3 must take the best pair in order, then the lower expert of the next."""
-    heads, tokens, d, experts, top_k = 1, 64, 128, 64, 3
+    biased scores are equal; top-k must take the best pairs in order, then (odd k) the lower expert of the next."""
+    heads, tokens, d, experts = 1, 64, 128, 64
     gen = torch.Generator().manual_seed(3)
     x = (torch.randn(heads, tokens, d, generator=gen) * 2).bfloat16()
     gate = (torch.randn(heads, d, experts // 2, generator=gen) * d**-0.5).repeat_interleave(2, dim=-1)
@@ -477,7 +478,14 @@ def test_moe_end_to_end_ring_mesh(mesh_device, device_params):
 
 @pytest.mark.parametrize(
     "heads, tokens, top_k",
-    ci_subset([pytest.param(2, 300, 6, id="top6"), pytest.param(1, 64, 10, id="top10")], {"top6"}),
+    ci_subset(
+        [
+            pytest.param(2, 300, 6, id="top6"),
+            pytest.param(1, 64, 10, id="top10"),
+            pytest.param(3, 37, 1, id="heads3_t37_top1"),
+        ],
+        {"top6"},
+    ),
 )
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_router_packed(mesh_device, device_params, heads, tokens, top_k):

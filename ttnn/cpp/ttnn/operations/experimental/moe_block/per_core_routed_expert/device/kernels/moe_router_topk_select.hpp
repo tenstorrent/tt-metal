@@ -115,7 +115,8 @@ FORCE_INLINE void select_unit(
     bool biased_read = false;
     for (uint32_t i = 0; i < 16; ++i) {
         uint32_t id[top_k];
-        if (values[i * 16 + top_k - 1] == values[i * 16 + top_k]) {  // a tie across the cut: select again
+        // a tie across the cut: select again (top_k 16: the next value is not read, always)
+        if (top_k == 16 || values[i * 16 + top_k - 1] == values[i * 16 + top_k]) {
             if (!biased_read) {
                 for (uint32_t t = 0; t < ET; ++t) {
                     noc.async_read(
