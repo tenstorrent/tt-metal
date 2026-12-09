@@ -289,3 +289,20 @@ Exact next step:
   and plan2 `wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44`; expected frames hashes: first + last 1344x768 `1130b80fcce284ad`,
   text `c126f1c4565da800`, 1536x672 (table) `342f5af56f2cd30f`, off value `2d24fdb520f8f854`;
   (4) `ttp checks --target origin/ltx-rt --detach` and `ttp push --detach` in the land worktree; (5) the 09:55 landing steps.
+
+### Run 6293, 10:25 EST: final land head a3bcb6465a02, ponytail pass, proof and checks running
+
+- Ponytail failed e6bede01bf41 once more (the ff1 config pick at construction was dead since `_ff1_kwargs` passes the
+  config per call). Head **a3bcb6465a02** drops the pick and `test_block_agmm_mode_on_blackhole` asserts on
+  `_ff1_kwargs`. +199/-36, 10 files. 7 CPU test files: 543 passed, 2 skipped (run 6293 `out/clip-6.log`).
+  Ponytail on a3bcb6465a02: **pass** (`$TTP_RUN_DIR/ponytail.json`; one note left: no test covers the
+  `warm_table = True` write, as none covers the `warm = True` write).
+- Staged tree-a3bcb6465a02 on yyz2-d30u08 and yyz2-c21u08 (ledger #8708, #8709); tree-e3dc761aa98c removed there.
+- Proof job, detached as `proof3` (run 6293: `proof3.log`, `proof3.rc`), takes the first free lane of
+  yyz2-c21u08 and yyz2-d30u08 (`T1633_BOXES`); labels fl1633p (land env: first + last 1344x768, text, first + last
+  1536x672) and fl1633po (off value). Check when it ends:
+  `T1633_HEAD=a3bcb6465a02 python3 -I tt-project/t1633/check1633land.py /home/smarton/fasth3/data/t1633/out fl1633p-ex4s-n243-f6-e-s44=1130b80fcce284ad fl1633p-mos-n243-f6-t-s44=c126f1c4565da800 fl1633p-ex4s-n243-f6-e-s44-c1536x672=342f5af56f2cd30f fl1633po-ex4s-n243-f6-e-s44=2d24fdb520f8f854`
+- `ttp checks --target origin/ltx-rt --detach` started in the land worktree at 10:21 EST (run 6293 `checks.out`, `checks.rc`).
+- Then: `ttp push --detach` in the land worktree; after it reports S: serve file line 1 (backup `.bak-1209g`),
+  `fasth3-serve-stale`, `landed:` note, note to sulphur, `bin/fasth3-gap-row`, FLASH-BEYOND rows 3 and 5,
+  ledger undo and close (#8560, #8577, #8651, #8652, #8708, #8709), result.json.

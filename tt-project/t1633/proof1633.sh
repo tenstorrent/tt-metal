@@ -15,7 +15,7 @@ labels=; a=("$@"); for ((i = 1; i < ${#a[@]}; i += 4)); do labels="$labels ${a[$
 mkdir -p $D/chain; rc=75
 for try in $(seq 120); do
   box=
-  for b in yyz2-d30u08; do
+  for b in ${T1633_BOXES:-yyz2-d30u08}; do
     $P/harness/bin/ttp lock --probe $b > /dev/null 2>&1 && $SSH $b "test -e /mnt/raid/smarton/fasth3-${b#yyz2-}/$W/COMMIT" && { box=$b; break; }
   done
   [ -n "$box" ] || { sleep 20; continue; }
