@@ -104,9 +104,7 @@ def test_iter_canonical_reads_the_names_asked_for(tmp_path, expect_error):
 
 
 def test_iter_canonical_opens_each_data_file_once(tmp_path, monkeypatch):
-    tensors = {
-        f"model/w{i}": (arange((1, 1, 32, 32)) + i, TP2_ROWS, Identity(), (1, 1, 32, 32)) for i in range(4)
-    }
+    tensors = {f"model/w{i}": (arange((1, 1, 32, 32)) + i, TP2_ROWS, Identity(), (1, 1, 32, 32)) for i in range(4)}
     path = _write(tmp_path, tensors)
     opened = []
     real_open = canonical_module._open_data_file
