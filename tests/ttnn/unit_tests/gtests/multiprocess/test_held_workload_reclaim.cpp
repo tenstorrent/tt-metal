@@ -13,12 +13,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <variant>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
@@ -96,6 +98,22 @@ tt::tt_metal::WorkloadDescriptor make_empty_workload(
     return workload;
 }
 
+std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> make_competing_semaphore_buffer(
+    tt::tt_metal::distributed::MeshDevice* mesh_device) {
+    const CoreRangeSet cores{CoreRange(kCore)};
+    auto shard_parameters =
+        tt::tt_metal::ShardSpecBuffer(cores, {1, 1}, tt::tt_metal::ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    return tt::tt_metal::distributed::MeshBuffer::create(
+        tt::tt_metal::distributed::ReplicatedBufferConfig{.size = sizeof(uint32_t)},
+        tt::tt_metal::distributed::DeviceLocalBufferConfig{
+            .page_size = sizeof(uint32_t),
+            .buffer_type = tt::tt_metal::BufferType::L1,
+            .sharding_args = tt::tt_metal::BufferShardingArgs(
+                std::move(shard_parameters), tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED),
+        },
+        mesh_device);
+}
+
 struct EmptyNoAllocFactory {
     static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
         const Attrs& /*attrs*/,
@@ -103,6 +121,16 @@ struct EmptyNoAllocFactory {
         Tensor& /*output*/,
         const ttnn::MeshCoordinateRangeSet& tensor_coords) {
         return make_empty_workload(tensor_coords, kCore);
+    }
+};
+
+struct EmptyOnOtherCoreFactory {
+    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+        const Attrs& /*attrs*/,
+        const Args& /*args*/,
+        Tensor& /*output*/,
+        const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+        return make_empty_workload(tensor_coords, kOtherCore);
     }
 };
 
@@ -322,6 +350,45 @@ TEST_F(MultiHostHeldWorkloadReclaimTest, GatedWorkloadStaysHeldAcrossHostsUntilG
     tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
     EXPECT_EQ(num_pending(), 0u);
     EXPECT_LT(l1_allocated(), held_l1);
+}
+
+// The first uncached no-op on SD0 stamps a completion event on the still-gated workload, so the periodic multi-host
+// watermark all_reduce(MIN) must see event_completed() == false and keep the workload and its semaphore held.
+TEST_F(MultiHostHeldWorkloadReclaimTest, StampedRunningWorkloadStaysHeldAcrossHostsUntilGateOpens) {
+    if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
+        GTEST_SKIP() << "Fast-dispatch stamped-event polling requires fast dispatch";
+    }
+    mesh_device_->disable_and_clear_program_cache();
+    const GlobalSemaphore gate =
+        ttnn::global_semaphore::create_global_semaphore(mesh_device_.get(), CoreRangeSet(CoreRange(kCore)), 0);
+    const Args args = input();
+    owned_semaphore_address_ = 0;
+
+    (void)ttnn::device_operation::launch<TestOp<GatedParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
+    const auto owned_addr = owned_semaphore_address_;
+    const size_t held_l1 = l1_allocated();
+    EXPECT_EQ(num_pending(), 1u);
+
+    // The dispatcher stalls on the first stamped event until the gate opens, so every launch below stays queued.
+    for (std::size_t i = 0; i < kSustainedLoopIterations; ++i) {
+        (void)ttnn::device_operation::launch<TestOp<EmptyOnOtherCoreFactory>>(Attrs{}, args);
+    }
+
+    EXPECT_EQ(num_pending(), 1u + kSustainedLoopIterations)
+        << "The stamped, still-running gated workload must hold back the SD0 watermark on every host";
+    EXPECT_GE(l1_allocated(), held_l1);
+
+    {
+        auto competing = make_competing_semaphore_buffer(mesh_device_.get());
+        EXPECT_NE(competing->address(), owned_addr)
+            << "The gated workload's semaphore address must not be reused while it is still running at the gate";
+    }
+
+    open_local_gates(gate);
+    tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
+    EXPECT_EQ(num_pending(), 0u);
+    EXPECT_LT(l1_allocated(), held_l1);
+    EXPECT_EQ(read_local_words(owned_addr), std::vector<uint32_t>(mesh_device_->get_device_ids().size(), 1u));
 }
 
 // A gated uncached workload on SD0 must stay alive across periodic multi-host watermark all_reduce(MIN) passes, while
