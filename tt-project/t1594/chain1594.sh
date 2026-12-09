@@ -18,7 +18,7 @@ if [ "${1:-}" = _job ]; then
   # inside the lock: the job itself; after a lost ssh the lock is kept until the job has ended on the box (it ends by
   # itself inside its budget), so the other side never starts on chips our job still holds
   shift
-  $SSH -o ServerAliveInterval=30 $BOX $T/bin/job1594.sh flash "$@"; rc=$?
+  $SSH -o ServerAliveInterval=30 $BOX $T/bin/job1594.sh flash "$1" "$2" "$3" "$PLAN" "${@:4}"; rc=$?   # tag, budget, label, plan, [env file]
   if [ $rc = 255 ]; then
     for _ in $(seq 42); do sleep 15; $SSH $BOX "flock -n $T/job.lock true" && break; done
   fi
