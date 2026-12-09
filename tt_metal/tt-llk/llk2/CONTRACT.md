@@ -543,3 +543,413 @@ the others. Tests via `vec_where` (Float16_b, Float32, Int32): `test_llk2_vec_te
 
 SFPU function bodies (ranks 24+) except as the vehicles named above; REDUCE_COL/SCALAR; integer FPU eltwise; tiny
 tiles; mid-kernel Dest-mode change; kernels (`kernels/*.cpp`) and the TTNN switch.
+
+---------------------------------------------------------------------------------------------------------------
+## 6. SFPU functions, ops ranked 24–52 (appended freeze; supersedes §5 "SFPU function bodies (ranks 24+)" for these ops)
+Ops: OP-SFPU-MUL, RSQRT, EXP, SIGMOID, RECIP, ADD, SILU, FILL, SUB, MAX, COMPARE, TOPK-LOCAL-SORT, TOPK-MERGE,
+TOPK-REBUILD, SOFTPLUS, ROUND, SQUARE, NEGATIVE, ABS, MIN, WHERE, REDUCE, TYPECAST, RAND, TOPK-ADD-LSB-INDICES,
+TOPK-SEPARATE-INDICES, TOPK-CANONICALIZE-NEGZERO-VALUES, TOPK-MARK-NEGINF-INDICES, TRIANGLE-SOLVE. Sections 1–5 are
+unchanged; every rule of OP-VEC-CORE / OP-VEC-FORMATS / D-08..D-10 holds unless a deviation below says otherwise.
+Paths in 6.3: H = tt_metal/hw/inc/api/compute, K = tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu, Q =
+ttnn/cpp/ttnn/operations.
+### 6.0 Shared rules for ops 24–52 (extension of OP-VEC-CORE / OP-VEC-FORMATS / D-09 / D-10)
+
+```cpp
+enum class CompareOp : std::uint8_t { None, Eq, Ne, Lt, Gt, Le, Ge };                 // NEW
+enum class RoundMode : std::uint8_t { None, Floor, Ceil, Trunc, Nearest };            // NEW
+struct vec_modifiers { VecForm form = VecForm::Exact; VecRegion region = VecRegion::All;
+                       Thread thread = Thread::Math; std::uint32_t input_scale = vec_fp32_one;
+                       CompareOp compare = CompareOp::None;                          // NEW: vec_compare only
+                       RoundMode round = RoundMode::None;                            // NEW: vec_round only
+                       TopkOrder topk_order = TopkOrder::None; bool topk_stable = false;
+                       std::uint32_t topk_k = 0;                                     // NEW: topk (6.2)
+                       DataFormat to = DataFormat::Invalid; ReduceKind reduce_kind = ReduceKind::None;
+                       ReduceDim reduce_dim = ReduceDim::None; bool l_negated = false; };   // NEW: 6.3
+enum class VecFunction : std::uint32_t { None, Exp, Add, Sub, Mul, Where,             // frozen (OP-VEC-CORE)
+    Rsqrt, Sigmoid, Recip, Silu, Fill, Max, Min, Compare, Softplus, Round, Square, Negative, Abs,   // 6.1
+    TopkLocalSort, TopkMerge, TopkRebuild, TopkCanonicalizeNegzeroValues,
+    TopkAddLsbIndices, TopkSeparateIndices, TopkMarkNeginfIndices,                                  // 6.2
+    Typecast, Rand, Reduce, TriangleSolve };                                                        // 6.3
+template <auto V> struct ct;   // compile-time scalar: llk::ct<0x3F800000u>{}
+```
+- Field order is the declaration order above (designated initializers). Each added field has an "unused" default.
+  `accepts.modifiers` refuses a non-default field on a function that does not own it. It also refuses
+  `.input_scale` on anything but exp and `LeftFacesEvenColumns` on anything but exp, both as today.
+- The refusal uses the OP-VEC-CORE modifiers sentence. Its tail becomes `..., with .input_scale for exp only,
+  .compare for vec_compare, .round for vec_round, .topk_order / .topk_stable for the bitonic topk calls, .topk_k for
+  the TopK-XL calls, .to for vec_typecast, .reduce_kind / .reduce_dim for vec_reduce, .l_negated for
+  vec_triangle_solve`. The tests match only its frozen head, `the SFPU functions (the vec_ calls)
+  are driven from the math or the pack thread`.
+- One function per op. Form is Exact only (D-08); there are no `_fast`, `_approx`, `_int32` or `_pack` variants. The
+  format comes from acc's spec (D-14), and the thread from `.thread`.
+- **Scalars** (D-13): each scalar is a `std::uint32_t` run-time bit pattern (FP32 bits for a float Dest tensor; the
+  integer for Int32 / UInt32 / UInt16) or a compile-time `llk::ct<V>`.
+  - Anything else (a `float`, a missing or extra scalar) is refused (runtime part) with the new sentence `the SFPU
+    functions (the vec_ calls) take the scalars of their signature, as std::uint32_t bit patterns or llk::ct<V>`.
+- **Scalar and Dest forms** (D-13): `vec_mul / vec_add / vec_sub / vec_max / vec_min (acc, x)` dispatch on x. A
+  `Tensor` x is the D-09 two-Dest-operand form, refused when x is not acc's shape and format in Dest (sentence `a
+  two-operand vec_ call takes other of acc's shape and format, in Dest`). A scalar x is LLK1's `*_unary_tile(idst,
+  bits)`.
+- Every function returns `as_owned<Mods.thread, Exu::Sfpu>(acc)` and works in place. Formats are checked
+  per function from the `resolver/vec.h` table below, with the OP-VEC-FORMATS sentence (`the SFPU functions (the
+  vec_ calls) take a Dest tensor in Float16_b, or in Float32 with a 32-bit Dest, or in an integer format the
+  function has a body for (Int32, UInt32 with a 32-bit Dest; UInt16)`).
+- **Numerics:** ULP is measured against a torch fp32 golden of the function's definition on the input as the
+  format holds it (subnormals flushed), rounded to the output format.
+  - The declared bound is per op × format (column "ULP"; 0 = the exact rule). The global PCC floor applies too.
+  - G-13: for non-finite inputs and -0.0, LLK2 must equal LLK1. Where LLK1 differs from IEEE, the test is a
+    strict xfail that names the LLK1 finding (table "LLK1 findings", below).
+- LLK1 reproduced: `<fn>_tile_init()` + `<fn>_tile(idst[, scalars])` inside `tile_regs_acquire..commit`, with
+  APPROX = false and DST_ACCUM_MODE taken from the Dest mode. The helper is
+  `llk2/tests/helpers/llk1_ref_sfpu_ops.h` (the `SFPU_UNARY_CALL` / `SFPU_BINARY_CALL` entry points of
+  tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu).
+- Tests: one `test_llk2_sfpu_<op>.py` per op, generated from a UnarySpec / BinarySpec by `llk2_sfpu_common.py`.
+  - Sources: `llk2_sfpu_unary_test.cpp`, `llk2_sfpu_binary_test.cpp`, and `llk2_sfpu_where_test.cpp` (the
+    fill_pad chain).
+  - Variants: llk1 / hybrid / llk2, with the variant in the test id.
+  - Test kinds: positive (shapes `tiles x blocks`), region (All / TopFaces / LeftFaces), pack thread, ct scalar,
+    nonfinite.
+  - Negative controls: `negctl_not_applied` (golden = input), `negctl_one_datum` (one datum of the golden moved by
+    the bound + 1), and `negctl_swapped` (binary: operands swapped).
+  - Host must-not-compile: `test_llk2_host_sfpu.py` / `host/must_not_compile_sfpu.cpp`, 20 cases + a positive
+    control in both Dest modes.
+
+### 6.1 Element-wise functions (ranks 24–34, 38–44)
+
+| op (rank) | LLK 2.0 signature (`Mods` = `vec_modifiers`, default `{}`) | formats (Dest) | ULP bf16 / bf16-in-32 / fp32 / int | LLK 1.0 reproduced (Qwen call sites) |
+|---|---|---|---|---|
+| OP-SFPU-MUL (24) | `vec_mul<Mods>(acc, other)`; `vec_mul<Mods>(acc, s)` | Float16_b, Float32. **Integer not in this freeze** (D-16) | Dest form: 0 / 1 / 0; scalar: 1 / 1 / 0 | `mul_binary_tile(i0, i1, i0)` (chunk_gdn_prep, sdpa_flash_decode, eltwise_binary_sfpu_no_bcast); `mul_unary_tile(idst, bits(1/W))` (layernorm*, reduce.cpp post-mul, eltwise_binary_sfpu_scalar) |
+| OP-SFPU-RSQRT (25) | `vec_rsqrt<Mods>(acc)` | Float16_b, Float32 | 1 / 1 / 2 | `rsqrt_tile_init(); rsqrt_tile(idst)`. layernorm_sharded uses `VectorMode::C` → `.region = LeftFaces`. Also layernorm*, sigmoid_gated_rms_norm, chunk_gdn_prep (ckl `Rsqrt<Approx::Exact>`) |
+| OP-SFPU-EXP (26) | `vec_exp<Mods>(acc)`; `.input_scale` = FP32 bits of the scale | Float16_b, Float32 | 1 / 1 / 2 | `exp_tile_init<false>(); exp_tile<false>(idst)`. Qwen sampling `exp_tile<true>` and sdpa `exp_tile<true,false,InputClamping::None>` with the scale passed in the init (LLK1 takes the scale as bf16, `p0 >> 16`) → Exact (D-08, D-17). `exp_packthread_tile` → `.thread = Pack` |
+| OP-SFPU-SIGMOID (27) | `vec_sigmoid<Mods>(acc)` | Float16_b, Float32 | 1 / 1 / 4 | `sigmoid_tile<VectorMode::RC, false>` (eltwise_sfpu_metal2, sigmoid_gated_rms_norm); `sigmoid_tile_pack` → `.thread = Pack` |
+| OP-SFPU-RECIP (28) | `vec_recip<Mods>(acc)` | Float16_b, Float32 | 1 / 1 / 2 | `recip_tile_init(); recip_tile(idst)` with defaults (sampling, sdpa, sdpa_flash_decode) |
+| OP-SFPU-ADD (29) | `vec_add<Mods>(acc, other)`; `vec_add<Mods>(acc, s)` | Float16_b, Float32, Int32, UInt32, UInt16 (Dest form); Float16_b, Float32 (scalar) | 1 / 1 / 0 / 0 | `add_binary_tile` (chunk_gdn_prep, sdpa_flash_decode); `add_int_tile<fmt>` (eltwise_binary_sfpu_no_bcast); `add_unary_tile(idst, bits)` (chunk_gdn) |
+| OP-SFPU-SILU (30) | `vec_silu<Mods>(acc)` | Float16_b, Float32 | 1 / 1 / 4 | `silu_tile_init(); silu_tile(idst)`; qkv_causal_conv1d_silu `silu_tile_pack<false>` → `.thread = Pack` |
+| OP-SFPU-FILL (31) | `vec_fill<Mods>(acc, value)`; value = acc format's bit pattern (D-15) | Float16_b, Float32, Int32, UInt32, UInt16 | 0 (exact) | `fill_tile_bitcast(idst, fp32 bits)` (float), `fill_tile_int<fmt>(idst, v)` (int) (fill_pad_compute, eltwise_sfpu_metal2) |
+| OP-SFPU-SUB (32) | `vec_sub<Mods>(acc, other)`; `vec_sub<Mods>(acc, s)` | Float16_b, Float32, Int32 (Dest form); Float16_b, Float32 (scalar) | 1 / 1 / 0 / 0 | `sub_binary_tile` (chunk_gdn_prep, sdpa_flash_decode); `sub_int_tile`; `sub_unary_tile` |
+| OP-SFPU-MAX (33) | `vec_max<Mods>(acc, other)`; `vec_max<Mods>(acc, s)` | Float16_b, Float32, Int32, UInt32 (Dest form); Float16_b, Float32, Int32 (scalar) | 0 (exact) | `binary_max_tile` (sdpa via ckl reduce helpers), `binary_max_int32_tile`; `unary_max_tile(j, CLAMP_BITS)` (topk_route_prep_untilize_clamp) |
+| OP-SFPU-COMPARE (34) | `vec_compare<Mods>(acc, other)`, with `.compare` required. acc := 1 where true, else 0 (in acc's format) | Float16_b, Float32, Int32, UInt16 | 0 (exact) | `eq_int_tile<Int32>` (eltwise_binary_sfpu); `eq_binary_tile`, `lt_binary_tile` (eltwise_binary_sfpu_col_bcast); `{eq,ne,lt,gt,le,ge}_{binary,int}_tile` |
+| OP-SFPU-SOFTPLUS (38) | `vec_softplus<Mods>(acc, beta, beta_reciprocal, threshold)` (FP32 bits) | Float16_b, Float32 | 2 / 2 / 4096 | `softplus_tile(idst, beta, beta_recip, threshold)` (eltwise_binary_sfpu_no_bcast); LLK1 fp32 error measured at ≤ 2294 ULP, bound declared at 4096 (D-18) |
+| OP-SFPU-ROUND (39) | `vec_round<Mods>(acc)`; `vec_round<Mods>(acc, decimals)` (Nearest only); `.round` required | Float16_b, Float32 | Floor / Ceil / Trunc 0; Nearest 1 | `floor_tile` after `rand_tile` (sampling); `ceil_tile`, `trunc_tile`, `round_tile(idst, decimals)` |
+| OP-SFPU-SQUARE (40) | `vec_square<Mods>(acc)` | Float16_b, Float32 | 1 / 1 / 1 | `square_tile` (layernorm_large_tensor via ckl) |
+| OP-SFPU-NEGATIVE (41) | `vec_negative<Mods>(acc)` | Float16_b, Float32, Int32 | 0 (exact; -0.0 kept) | `negative_tile`, `negative_tile_int32` (chunk_gdn_prep) |
+| OP-SFPU-ABS (42) | `vec_abs<Mods>(acc)` | Float16_b, Float32, Int32 | 0 (exact) | `abs_tile`, `abs_tile_int32` (eltwise_sfpu_metal2) |
+| OP-SFPU-MIN (43) | `vec_min<Mods>(acc, other)`; `vec_min<Mods>(acc, s)` | Float16_b, Float32, Int32, UInt32 (Dest form); Float16_b, Float32 (scalar) | 0 (exact) | `binary_min_int32_tile` (reduce.cpp), `binary_min_tile`; `unary_min_tile` |
+| OP-SFPU-WHERE (44) | `vec_where<Mods>(cond, on_true, on_false)` (D-10). Result in place of cond, with cond != 0 → on_true | Float16_b, Float32, Int32, UInt32 | 0 (exact) | fill_pad_compute: `copy_tile` data→0, mask→2, `fill_tile_bitcast`/`fill_tile_int<fmt>`(1, pad), `where_tile<FILL_PAD_DATA_FMT>(2, 1, 0, 2)`; the corner tile adds `where_tile<fmt>(3, 1, 2, 3)` |
+
+Sentences added by 6.1 (`accepts` part in brackets; parts are checked in G-8 order):
+- [modifiers] `vec_compare takes .compare = CompareOp::Eq, Ne, Lt, Gt, Le or Ge`
+- [modifiers] `vec_round takes .round = RoundMode::Floor, Ceil, Trunc or Nearest`
+- [runtime] `vec_round takes decimals with RoundMode::Nearest only`
+- [runtime] `the SFPU functions (the vec_ calls) take the scalars of their signature, as std::uint32_t bit patterns
+  or llk::ct<V>`
+
+Every other refusal reuses an OP-VEC-* sentence:
+- storage: `... take a Dest tensor and write it`;
+- formats: OP-VEC-FORMATS;
+- modifiers: OP-VEC-CORE;
+- two-operand / three-operand: D-09 / D-10.
+
+The host cases are listed in `test_llk2_host_sfpu.py::MUST_NOT_COMPILE`:
+- 1: integer `vec_mul`;
+- 2 and 3: `exp` / `rsqrt` on an integer format;
+- 4–6: `.compare`, `.round`, `.input_scale` set on the wrong function;
+- 7 and 8: `.compare` / `.round` missing;
+- 9: decimals with Floor;
+- 10 and 11: other of the wrong shape, other in L1;
+- 12: `where` with on_false in another format;
+- 13–15 and 19: a float scalar, a missing scalar, an extra scalar;
+- 16: `LeftFacesEvenColumns` on sigmoid;
+- 17: abs on an L1 tensor;
+- 18: softplus on UInt16;
+- 20: `.compare` on negative.
+
+Usage-scoped semantics, where LLK1 and IEEE differ (G-13; LLK2 must equal LLK1; recorded as strict xfails):
+
+| finding | ops / formats |
+|---|---|
+| A Float16_b NaN does not come out NaN after SFPU arithmetic: it becomes ±inf, 0, or the other operand. `where` passes a bf16 NaN through unchanged, so the copy is lossless and the change happens in the arithmetic path | rsqrt, exp, sigmoid, recip, silu, softplus, round, square, negative, abs, mul, add, sub, max, min (bf16, 16- and 32-bit Dest) |
+| `exp_tile(NaN)` = +inf (bf16, 16-bit Dest) / 0 (bf16, 32-bit Dest) | exp |
+| `sigmoid_tile(NaN)` is not NaN (fp32) | sigmoid |
+| `recip_tile(NaN)` = 0 (fp32). `recip(-0.0)` = +inf in a 16-bit Dest and -inf in fp32 (and likewise rsqrt(-0.0)) | recip, rsqrt |
+| `silu_tile(-inf)` = +inf, and `silu(x ≤ -88)` underflows to 0 (fp32) | silu |
+| `binary_min_tile(NaN, y)` / `(x, NaN)` and `unary_min_tile(NaN, s)` return the non-NaN operand (fp32) | min |
+| `where_tile<Float16_b>` on a 32-bit Dest reads garbage. LLK1 callers must pass Dest's format (Qwen fill_pad never runs bf16 with a 32-bit Dest). LLK2 takes the format from acc's spec, so this misuse cannot be written (D-14) | where |
+
+Tests and LLK1 results are in `evidence/phase1/tests/ops-24-52.md`.
+
+### 6.2 Topk family (ranks 35–37, 48–51)
+
+#### Shared topk types — extension of `vec_modifiers` / `VecFunction` (`inc/common/resolver/vec_function.h`, `compute_api/vec.h`)
+
+```cpp
+enum class TopkOrder : std::uint8_t { None, Descending, Ascending };     // NEW
+struct vec_modifiers { VecForm form = VecForm::Exact; VecRegion region = VecRegion::All;
+                       Thread thread = Thread::Math; std::uint32_t input_scale = vec_fp32_one;
+                       TopkOrder topk_order = TopkOrder::None;          // NEW: bitonic family only; "unused" = None
+                       bool topk_stable = false;                        // NEW: bitonic family only; "unused" = false
+                       std::uint32_t topk_k = 0; };                     // NEW: TopK-XL family only; "unused" = 0
+enum class VecFunction : std::uint32_t { ..., TopkLocalSort, TopkMerge, TopkRebuild, TopkCanonicalizeNegzeroValues,
+                                         TopkAddLsbIndices, TopkSeparateIndices, TopkMarkNeginfIndices };
+template <class V, class I> struct TopkTensors { V values; I indices; };   // NEW (D-23)
+template <const auto& Part, const auto& G, class RG>
+auto dest_part(const Tensor<G, RG>& group, std::uint32_t first_tile);       // NEW (D-20)
+```
+Field order is the declaration order above (designated initializers). `accepts.modifiers` refuses a non-default
+`.topk_order` / `.topk_stable` on any function but TopkLocalSort / TopkMerge / TopkRebuild, and a non-default
+`.topk_k` on any function but TopkAddLsbIndices / TopkSeparateIndices / TopkMarkNeginfIndices, with the OP-VEC-CORE
+modifiers sentence (`the SFPU functions (the vec_ calls) are driven from the math or the pack thread, ...`; its
+tail gains `, with .topk_order / .topk_stable for the bitonic topk calls, .topk_k for the TopK-XL calls`).
+TopkCanonicalizeNegzeroValues owns no topk field. Every topk function is in the Exact form, region All, from the
+math or the pack thread. The Resolver is queried `(values, values)` (one-operand slot); the second Dest operand
+(`indices`) is checked by the Compute API, as D-10's third operand. Each scalar is `std::uint32_t` (rt) or
+`llk::ct<V>` (ct). Every topk function returns `TopkTensors{as_owned<Mods.thread, Exu::Sfpu>(values),
+as_owned<Mods.thread, Exu::Sfpu>(indices)}` (D-23) except canonicalize and add_lsb_indices (one operand: the
+re-owned acc, as OP-VEC-CORE) and mark_neginf_indices (returns the TopkTensors pair too: values re-owned, untouched).
+
+`dest_part<Part>(group, first_tile)` (D-20): a Dest tensor of spec `Part` at `group.address + first_tile * dest
+rows per tile` (64 in both Dest modes as LLK1 counts Dest tiles), owned like `group`; refuses (`dest_part takes a
+part that fits in the group: first_tile plus the part's tiles is at most the group's tiles, same Dest format class`)
+when it does not fit. Used to put values and indices into one Dest-ring group (the LLK1 [v0, v1, i0, i1] layout).
+
+#### OP-SFPU-TOPK-LOCAL-SORT (rank 35), OP-SFPU-TOPK-MERGE (rank 36), OP-SFPU-TOPK-REBUILD (rank 37) — bitonic topk
+
+```cpp
+template <vec_modifiers Mods, ...> auto vec_topk_local_sort(const Tensor<V,RV>& values, const Tensor<I,RI>& indices, K k);
+template <vec_modifiers Mods, ...> auto vec_topk_merge     (values, indices, M m_iter, K k);
+template <vec_modifiers Mods, ...> auto vec_topk_rebuild   (values, indices, M m_iter, K k, S skip_second);
+// K, M, S: std::uint32_t or llk::ct<V>; Mods.topk_order = Descending required
+```
+Operands: `values` `[32, 64]` Float16_b and `indices` `[32, 64]` UInt16, both in a 16-bit Dest, indices 128 Dest
+rows after values (`LLK_ASSERT "vec_topk_* take indices 128 Dest rows after values (the LLK1 [v0, v1, i0, i1] group)"`).
+In Dest coordinates every Dest column c holds a 64-long sequence j = t * 32 + r (tile t = 0, 1 of values; the
+index at the same place of indices). Rank: larger value in sign-magnitude order first (+0/-0 one class), on equal
+values lower index first when `.topk_stable` (else ties in any order, values and (value, index) pairing exact).
+- local_sort(k), k in {2, 4, ..., 64} (LLK1 `topk_local_sort(idst, idir = 0, i_end_phase = log2(k) - 1)`): each run
+  of k is sorted; even runs best first, odd runs worst first (bitonic alternation).
+- merge(m_iter, k) (LLK1 `topk_merge(idst, m_iter, k)`), k = 32: position r keeps the better of sequence[r],
+  sequence[r + 32] in tile 0 and the other in tile 1 (half-cleaner), m_iter 0 and 1 alike on one group.
+- rebuild(m_iter, k, skip_second) (LLK1 `topk_rebuild(idst, idir = false, m_iter, k, log2(k), skip_second)`),
+  k = 32: run 0..31 sorted best first; without skip_second run 32..63 sorted worst first.
+Qwen iteration (sampling.cpp): canonicalize, local_sort(32), merge(0, 32), rebuild(0, 32, 1): tile 0 = the 32 best
+of 64, best first (torch.topk stable semantics). Index tracking and the replay state are set per call (D-22): no
+init function. Sentences: order `vec_topk_local_sort, vec_topk_merge and vec_topk_rebuild take .topk_order =
+TopkOrder::Descending. Not ported: Ascending`; operands `vec_topk_local_sort, vec_topk_merge and vec_topk_rebuild take
+values [32, 64] and UInt16 indices [32, 64] in Dest`; formats: OP-VEC-FORMATS (the function table lists Float16_b
+values only, 16-bit Dest); storage: OP-VEC-CORE. Usage scope D-24. LLK1 reproduced: `topk_tile_init`, `topk_local_sort`,
+`topk_merge`, `topk_rebuild` (<stable_sort, DST_ACCUM_MODE, fused = false, rank_stamped = false,
+TopkTieOrder::Descending>). Tests: `test_llk2_sfpu_topk_{local_sort,merge,rebuild}.py` (source
+`llk2_sfpu_topk_test.cpp`). LLK1 finding (G-13): a Float16_b NaN reaches the 16-bit Dest as -inf through the copy and
+sorts last (strict xfail `test_llk2_sfpu_topk_local_sort_nan`).
+
+#### OP-SFPU-TOPK-CANONICALIZE-NEGZERO-VALUES (rank 50)
+
+```cpp
+template <vec_modifiers Mods = {}, ...> auto vec_topk_canonicalize_negzero_values(const Tensor<V,RV>& values);
+```
+Every -0.0 of `values` becomes +0.0, every other datum bit-exact. Formats: Float16_b (16-bit Dest; the copy already
+canonicalises: a no-op there), Float32 (32-bit Dest). Shape: any whole number of tiles (Qwen: [32, 64]). LLK1
+reproduced: `topk_canonicalize_negzero_values(idst)` (values tiles only; RC_custom over 2 tiles = the tensor's tiles).
+Tests: `test_llk2_sfpu_topk_canonicalize_negzero_values.py` (Float32 / 32-bit Dest: the tiles past the values keep
+their -0.0).
+
+#### OP-SFPU-TOPK-ADD-LSB-INDICES (rank 48), OP-SFPU-TOPK-SEPARATE-INDICES (rank 49), OP-SFPU-TOPK-MARK-NEGINF-INDICES (rank 51) — TopK-XL epilogue / stamp
+
+```cpp
+template <vec_modifiers Mods, ...> auto vec_topk_add_lsb_indices   (const Tensor<W,RW>& keys, C chunk_id);          // C: ct<V> or uint32_t
+template <vec_modifiers Mods, ...> auto vec_topk_separate_indices  (keys, const Tensor<I,RI>& indices, std::uint32_t chunk_base);
+template <vec_modifiers Mods, ...> auto vec_topk_mark_neginf_indices(const Tensor<W,RW>& values, indices);
+// Mods.topk_k in {512, 1024, 2048}
+```
+Words: Float32 or UInt32 (32-bit Dest), handled bitwise (D-25). Shape: `[32, 32]` (K = 512, 1024) or `[32, 64]`
+(K = 2048) for keys / values / indices; indices `topk_tiles(K) * 64` Dest rows after keys (LLK_ASSERT). The sequence
+covers rows 0..15 of tile 0 (K = 512), tile 0 (1024), tiles 0, 1 (2048); words outside it are untouched.
+- add_lsb_indices: word |= (chunk_id << 11) | (col * 64 + tile * 32 + row) (column-major stamp). chunk_id < 32
+  (ct: refused; rt: `LLK_ASSERT "vec_topk_add_lsb_indices takes a chunk id below 32"`; LLK1 masks to 5 bits).
+- separate_indices: key word &= 0xFFFF0000; index word at the same place = chunk_base | decode(raw), raw = the key's
+  low 16 bits, decode = col_lo4 | row_lo4 << 4 | col_hi << 8 | row_hi << 9 | (K = 2048: tile << 10) (bits 15:11
+  dropped). chunk_base explicit (D-21; LLK1: LREG12 state, init_static<0,0> + advance_chunk_base<K> per chunk).
+- mark_neginf_indices: index word = 0xFFFFFFFF where the value word is exactly 0xFF800000 (bitwise: not +inf, NaN,
+  -FLT_MAX, -0.0).
+Sentences: `vec_topk_add_lsb_indices, vec_topk_separate_indices and vec_topk_mark_neginf_indices take .topk_k = 512,
+1024 or 2048`; `vec_topk_add_lsb_indices, vec_topk_separate_indices and vec_topk_mark_neginf_indices take Dest
+tensors of [32, 32] (K = 512, 1024) or [32, 64] (K = 2048)`; `vec_topk_add_lsb_indices takes a chunk id below 32`;
+`vec_topk_separate_indices takes chunk_base as a std::uint32_t`; formats: OP-VEC-FORMATS (table: Float32, UInt32).
+LLK1 reproduced: `topk_xl_add_lsb_indices_init`, `topk_xl_add_lsb_indices<K, core_id>`,
+`topk_xl_add_lsb_indices_rt<K>`, `topk_xl_separate_indices_row_major_{init_static, reinit, advance_chunk_base}`,
+`topk_xl_separate_indices_row_major<K>`, `topk_large_indices_mark_neginf_indices{_init,}<K>` (Qwen
+topk_large_indices compute.cpp; ckernel_sfpu_topk_xl.h:3006-3240, 3331-3447, 3852-3877). Tests:
+`test_llk2_sfpu_topk_{add_lsb_indices,separate_indices,mark_neginf_indices}.py` (source `llk2_sfpu_topk_xl_test.cpp`,
+UInt32 transport), host `test_llk2_host_topk.py` / `host/must_not_compile_topk.cpp`.
+
+### 6.3 Typecast, rand, reduce, triangle solve (ranks 45–47, 52)
+
+#### Shared special-function types — extension of `vec_modifiers` / `VecFunction` (`inc/common/resolver/vec_function.h`, `compute_api/vec.h`)
+
+```cpp
+enum class ReduceKind : std::uint8_t { None, Sum, Max, Min };   // Min APPENDED if ReduceKind already exists (D-33)
+enum class ReduceDim  : std::uint8_t { None, Row, Col };        // reuse the FPU reduce enum if it has Row / Col
+struct vec_modifiers { /* ... existing fields, then: */
+    DataFormat to          = DataFormat::Invalid;   // NEW: Typecast only; "unused" = Invalid
+    ReduceKind reduce_kind = ReduceKind::None;      // NEW: Reduce only;   "unused" = None
+    ReduceDim  reduce_dim  = ReduceDim::None;       // NEW: Reduce only;   "unused" = None
+    bool       l_negated   = false;                 // NEW: TriangleSolve only; "unused" = false
+};
+enum class VecFunction : std::uint32_t { ..., Typecast, Rand, Reduce, TriangleSolve };
+```
+Fields are appended in the order above (designated initializers keep declaration order). `accepts.modifiers` refuses
+a non-default `.to` on any function but Typecast, `.reduce_kind` / `.reduce_dim` on any function but Reduce, and
+`.l_negated` on any function but TriangleSolve, with the OP-VEC-CORE modifiers sentence (`the SFPU functions (the
+vec_ calls) are driven from the math or the pack thread, ...`; its tail gains `, with .to for vec_typecast,
+.reduce_kind / .reduce_dim for vec_reduce, .l_negated for vec_triangle_solve`). Rand owns no field. All four are
+Exact form, region All, math or pack thread.
+
+#### OP-SFPU-TYPECAST — `vec_typecast<vec_modifiers{.to = F}>(acc)`
+
+```cpp
+template <vec_modifiers Mods, const auto& D, class RD> auto vec_typecast(const Tensor<D, RD>& acc);
+// returns as_owned<Mods.thread, Exu::Sfpu>(Tensor<D', RD>(acc.address)), D' = D with format Mods.to (Float32 when
+// .to = Float16_b in a 32-bit Dest: see D-30)
+```
+Semantics: converts every datum of the Dest tensor in place, from D's format to `.to`.
+- float → Int32 / UInt32: truncate toward zero, saturate to the target range. float → UInt16: round half up
+  (floor(x + 0.5)), saturate to [0, 65535].
+- Int32 / UInt32 / UInt16 → Float16_b: round to nearest, ties away from zero (measured: 257 → 258, 6608 → 6624).
+- → Float32: RNE. Float32 → Float16_b: RNE.
+- UInt32 → UInt16: saturate. UInt16 → Int32 / UInt32: zero-extend.
+- NaN and ±inf are LLK1's (G-13; measured on ttsim): bf16→fp32 NaN → -inf, fp32→bf16 NaN → +inf,
+  bf16/fp32→Int32 NaN → INT32_MIN / INT32_MAX. These are reproduced, not IEEE.
+
+LLK1 / Qwen usage: `typecast_tile_init<IN, OUT>()` + `typecast_tile<IN, OUT>(idst)` (H/eltwise_unary/typecast.h:123-456,
+479-538), reached from Qwen through the unary-op typecast (Q/eltwise/unary/common/unary_op_utils.cpp:707) with
+`(IN, OUT)` among the pairs below. A 16-bit Dest UInt16 ↔ Float16_b run needs `pack_src = OUT` and
+`is_int_fpu_en = false` on the copy (tt-llk test_eltwise_unary_typecast.py).
+
+| accepts part | refused when | sentence |
+|---|---|---|
+| storage | acc not in Dest | OP-VEC-CORE storage sentence |
+| formats | D's format has no body | OP-VEC-FORMATS sentence |
+| modifiers | `.to` is Invalid, a block float (Bfp*), equal to D's format, or a pair with no LLK1 conversion (Int32 ↔ UInt32) | `vec_typecast takes .to = Float16_b, Float32, Int32, UInt32 or UInt16, a format it has a conversion to from the tensor's format` |
+| modifiers | `.to` on another function | OP-VEC-CORE modifiers sentence |
+
+Formats (pairs accepted): Float16_b ↔ Float32, Float16_b ↔ Int32, Float32 ↔ Int32, Float16_b ↔ UInt32, Float32 ↔ UInt32,
+UInt32 → UInt16, UInt16 → Int32 / UInt32 (32-bit Dest); Float16_b ↔ UInt16 (both Dest modes). Int32 in Dest and L1
+is two's complement.
+
+#### OP-SFPU-RAND — `vec_rand(acc, seed, from, scale)` — STATEFUL (D-31)
+
+```cpp
+template <vec_modifiers Mods = {}, const auto& D, class RD, class S0, class S1, class S2>
+auto vec_rand(const Tensor<D, RD>& acc, S0 seed, S1 from, S2 scale);   // S*: std::uint32_t or llk::ct<V>
+// returns as_owned<Mods.thread, Exu::Sfpu>(acc)
+```
+Semantics: overwrites acc with uniform draws `from + scale * u`, `u` in [0, 1], `from` and `scale` FP32 bit
+patterns. The draw stream is the SFPU PRNG, which is hardware state:
+- **Stateful contract.** `seed != 0` reseeds the PRNG first (LLK1 `rand_tile_init(seed)`, K/ckernel_sfpu_rand.h:26).
+  `seed == 0` continues the stream left by the previous vec_rand of this kernel launch. Nothing else in LLK 2.0 may
+  touch the PRNG. A block call equals per-tile calls in tile order. Same seed, same calls → same bits
+  (bitwise-reproducible against LLK1; deterministic on ttsim).
+- In a 16-bit Dest only datum rows 0..7 of each face are draws; rows 8..15 keep the earlier Dest contents (D-32).
+
+LLK1 / Qwen usage: Qwen sampling (Q/reduction/sampling/device/kernels/compute/sampling.cpp:40-60):
+`if (seed != 0) rand_tile_init(seed); rand_tile(0, /*from=*/0, /*scale=*/0x437FFFFF); rounding_op_tile_init();
+floor_tile(0);`. In LLK 2.0: `vec_round<vec_modifiers{.round = RoundMode::Floor}>(vec_rand(acc, seed, 0u, 0x437FFFFFu))`.
+
+| accepts part | refused when | sentence |
+|---|---|---|
+| storage | acc not in Dest | OP-VEC-CORE storage sentence |
+| formats | acc not Float16_b / Float32 | OP-VEC-FORMATS sentence |
+| runtime | seed, from or scale not `std::uint32_t` / `llk::ct` | `vec_rand takes seed, from and scale as std::uint32_t bit patterns or llk::ct values` |
+| modifiers | any special field set | OP-VEC-CORE modifiers sentence |
+
+#### OP-SFPU-REDUCE — `vec_reduce<vec_modifiers{.reduce_kind, .reduce_dim}>(acc)` (D-33)
+
+```cpp
+template <vec_modifiers Mods, const auto& D, class RD> auto vec_reduce(const Tensor<D, RD>& acc);  // one 32x32 tile
+// returns as_owned<Mods.thread, Exu::Sfpu>(acc)
+```
+Semantics: reduces the tile in place. Col: column c's result in datum (0, c). Row: row r's result in datum (r, 0).
+Every other datum is unspecified. Sum of Int32 wraps modulo 2^32 (two's complement); UInt32 sum wraps.
+Max / Min are exact. Float32 sum is in the SFPU's add order: within (n-1)·2^-24·Σ|x| of the exact sum (n = 32).
+
+LLK1 / Qwen usage: `sfpu_reduce_init<pool, fmt>()` + `sfpu_reduce<pool, fmt, dim>(idst, /*ct_dim=*/1, /*rt_dim=*/1)`
+(K/ckernel_sfpu_reduce.h; formats K/ckernel_sfpu_reduce.h:1339). Reached from Qwen's generic reduce
+(is_sfpu_reduce_path: Int32 / UInt32 Sum / Max / Min, Float16_b Min, accurate Float32), and from SDPA
+`sfpu_reduce<PoolType::MAX, DataFormat::Float32, ReduceDim::REDUCE_ROW>(max_dst_idx)`
+(Q/transformer/sdpa/device/kernels/compute/compute_common.hpp:340).
+Not covered: `sfpu_sum_int_col/row` (H/eltwise_unary/sfpu_int_sum.h:14-20) is used only by moreh_sum
+(Q/moreh/moreh_sum/.../moreh_int_sum_h.cpp:47), not by Qwen. AVG is not ported.
+
+| accepts part | refused when | sentence |
+|---|---|---|
+| storage | acc not in Dest | OP-VEC-CORE storage sentence |
+| formats | not Float32 / Int32 / UInt32 (32-bit Dest), UInt16, Float16_b | OP-VEC-FORMATS sentence |
+| modifiers / tiles | `.reduce_kind` or `.reduce_dim` None, or acc not one 32x32 tile | `vec_reduce takes .reduce_kind (Sum, Max, Min) and .reduce_dim (Row, Col) on one 32x32 tile` |
+| modifiers | the fields on another function | OP-VEC-CORE modifiers sentence |
+
+#### OP-SFPU-TRIANGLE-SOLVE — `vec_triangle_solve<vec_modifiers{.l_negated}>(l, rhs, x)` (D-34)
+
+```cpp
+template <vec_modifiers Mods = {}, const auto& LS, class RL, const auto& D, class RD, const auto& X, class RX>
+auto vec_triangle_solve(const Tensor<LS, RL>& l, const Tensor<D, RD>& rhs, const Tensor<X, RX>& x);
+// l: one 32x32 tile in L1, owned by Unpack (a buffer front); rhs, x: different Dest tiles
+// returns as_owned<Mods.thread, Exu::Sfpu>(x)
+```
+Semantics: solves L X = RHS by forward substitution: `X[r] = RHS[r] - Σ_{c<r} L[r][c]·X[c]`, per column.
+- L is unit lower-triangular. The tile's diagonal and upper part are never read.
+- `.l_negated`: the tile holds -L below the diagonal.
+- The math RISC reads L in place from L1. Unpack waits on the MATH → UNPACK release mailbox before the tile may be
+  popped or overwritten.
+- Error ≤ γ32·|L⁻¹||L||X| componentwise, plus the pack rounding.
+
+LLK1 / Qwen usage: chunked delta-rule
+`triangle_solve_tile<DataFormat::Float32, true /*L_NEGATED*/>(negN, 0, DST_RHS, DST_X)`
+(Q/transformer/chunk_gated_delta_rule/device/kernels/compute/chunk_gdn_math.hpp:722), after `triangle_solve_tile_init()`,
+with fp32_dest_acc_en (H/triangle_solve.h static_assert).
+
+| accepts part | refused when | sentence |
+|---|---|---|
+| storage / formats / tiles | 16-bit Dest; l not one 32x32 L1 tile in Float32 / Float16_b; rhs or x not a 32x32 Float32 Dest tile; rhs == x | `vec_triangle_solve takes L as one 32x32 tile in L1 in Float32 or Float16_b, and rhs and x as different 32x32 Dest tiles in Float32 with a 32-bit Dest` |
+| modifiers | `.l_negated` on another function | OP-VEC-CORE modifiers sentence |
+
+### 6.4 Deviation register, continued (D-13..D-35; same columns as §4)
+
+| id | Deviation | Why | Op |
+|---|---|---|---|
+| D-13 | SFPU scalars are `std::uint32_t` bit patterns (rt) or `llk::ct<V>` (ct). `vec_mul/add/sub/max/min(acc, x)` choose between the scalar form and the Dest (D-09) form from x's type. | One function per op (no `*_unary_tile` / `*_binary_tile` pairs). The value is passed as LLK1 passes it, so results match bit for bit. ct lets the compiler fold constants such as 1/W. | MUL, ADD, SUB, MAX, MIN, FILL, SOFTPLUS, ROUND |
+| D-14 | One function per op: no `_int32`, `_pack`, `<DataFormat>` or `<approx>` variants. The format comes from acc's spec and the thread from `.thread`. | The generic API (R-051). LLK1's `where_tile<Float16_b>` on a 32-bit Dest is a silent misuse (finding); deriving the format makes it impossible to write. | all of 6.1 |
+| D-15 | `vec_fill(acc, value)` takes value as the bit pattern of acc's format. LLK1's `fill_tile(float)` form is not ported. | It unifies `fill_tile_bitcast` and `fill_tile_int<fmt>`, which are Qwen's two forms (fill_pad). | FILL |
+| D-16 | Integer `vec_mul` (`mul_int_tile`, `mul_int32_tile`) is not in this freeze and is refused by OP-VEC-FORMATS. | No Qwen kernel binds the integer multiply on its decode/prefill paths. It needs its own exactness rules (wrap, 16x16 partial products). | MUL |
+| D-17 | `vec_exp` is Exact only. Qwen's `exp_tile<true>` (sampling) and the sdpa `exp_tile<true, false, InputClamping::None>` become Exact. `.input_scale` is FP32 bits, where LLK1 takes the scale as bf16 (`p0 >> 16`); Qwen's scales are bf16-exact, so nothing changes for them. | D-08 (no fast variants). The approx envelope is kept as an LLK1-only reference test (`test_llk2_sfpu_exp_qwen_approx_envelope`, PCC ≥ 0.999). | EXP |
+| D-18 | The ULP bounds are declared per op and format in §6.1. The softplus fp32 bound (4096) reflects LLK1's measured error (≤ 2294 ULP): its polynomial is not fp32-accurate. | run.yaml's ULP rule needs a bound per op. LLK2 must not be less accurate than LLK1 on Qwen's path. | all of 6.1 |
+| D-19 | Comparison and rounding mode are `vec_modifiers` fields (`.compare`, `.round`; required on their function, refused elsewhere). `vec_compare` writes 1 / 0 in acc's format. LLK1 has a separate function per mode (`eq_binary_tile`, `floor_tile`, ...). | One function per op, with the mode as a modifier (G-7). | COMPARE, ROUND |
+| D-20 | `dest_part<Part>(group, first_tile)`: a typed Dest sub-tensor of one Dest-ring group (views of Dest stay refused). | topk works on one group holding two operands of different formats ([v0, v1, i0, i1]); a ring of one spec cannot express it. | OP-DEST-RING, topk |
+| D-21 | `vec_topk_separate_indices` takes `chunk_base` as an explicit rt argument; no LREG12 chunk-base state, no `advance_chunk_base` / `init_static` / `init_upper`. | Hidden SFPU state across calls breaks the stateless vec_ form; compute.cpp's base is b * K, computable by the caller. | OP-SFPU-TOPK-SEPARATE-INDICES |
+| D-22 | No topk init / reinit functions: each call sets index tracking (SFPU_CONTROL_REG), replay and ADDR_MODs it needs. | Init/execute pairing is absorbed by the generic vec_ form (R-022); LLK1 `topk_tile_init` state is global. | all 7 |
+| D-23 | Two-operand topk calls return `TopkTensors{values, indices}` (both re-owned). | Both operands are written; the D-09 form returns acc only. | bitonic, separate, mark_neginf |
+| D-24 | Bitonic usage scope: Float16_b values + UInt16 indices in a 16-bit Dest, k = 32 (merge / rebuild), Descending tie order; direction = `.topk_order` per call (LLK1 idir always 0). Not ported: fused, rank_stamped, Ascending, row-major / remove_msb / global separate, fp32 bitonic. | Qwen sampling.cpp binds exactly this; the rest has no Qwen caller. | bitonic |
+| D-25 | TopK-XL words accepted as Float32 or UInt32 (bitwise), keys / values / indices alike. | compute.cpp's survivor is Float32 values + UInt32 (or raw Float32) indices; the ops are bitwise. | XL |
+| D-26..D-29 | reserved (unused) | numbering blocks per group | — |
+
+D-30..D-35 (6.3):
+
+- **D-30 (typecast targets).** vec_typecast converts only between Dest formats. A block-float target (Bfp8_b,
+  Bfp4_b) is the packer's conversion (TB-TYPECAST-PACK-ONLY): pack the Float16_b tensor to a Bfp L1 tensor. In a
+  32-bit Dest, `.to = Float16_b` leaves the result spec Float32 holding values on the bf16 grid (RNE), as LLK1 leaves
+  Dest. Int32 ↔ UInt32 is refused: LLK1's typecast has no such branch (H/eltwise_unary/typecast.h:123-456).
+- **D-31 (rand state).** The PRNG is hardware state kept between vec_rand calls of one kernel launch. This is an
+  exception to R-060 (no saved state between ops): `seed != 0` reseeds, `seed == 0` continues.
+  The signature is `vec_rand(acc, seed, from, scale)`; LLK1 had rand_tile_init(seed) and rand_tile separate.
+- **D-32 (rand in a 16-bit Dest).** LLK1 rand stores FP32: store row r lands at 16-bit row 2·(r & ~7) + (r & 7), so
+  only rows 0..7 of each face are draws and rows 8..15 keep stale Dest. Reproduced and specified as
+  "unspecified" (ttsim and silicon agree; tt-llk test_sfpu_rand_stale_addrmod.py). Finding: Qwen's sampling rand
+  tile (16-bit Dest) is half stale Dest, recorded as strict xfail test_llk2_sfpu_rand_dest16_full_tile.
+- **D-33 (sfpu reduce).** `ReduceKind::Min` appended, plus the `.reduce_kind` / `.reduce_dim` fields. One tile per
+  call (LLK1 ct_dim = rt_dim = 1 at Qwen's call sites). Datums other than the result row/column are unspecified.
+  AVG and sfpu_sum_int_* are not ported (not on a Qwen path).
+- **D-34 (triangle solve operands).** An L1 operand to a vec_ call, read by the math RISC. Unpack keeps the tile
+  until the release mailbox. 32-bit Dest only. L Float32 (Qwen) or Float16_b.
+- **D-35 (LLK1 reference for the triangle solve).** llk_math_triangle_solve_sfpu_entry.h pulls tt-metal firmware
+  headers (internal/tt-1xx/risc_common.h → noc_overlay_parameters.h, sanitizer/api.h) that the LLK test build lacks.
+  llk1_ref::triangle_solve expands the entry verbatim from the headers it uses: L_CACHED = true toggles the L1 data
+  cache CSR 0x7c0 as risc_common.h:149-178 does, and SAN_HOOK is dropped.
