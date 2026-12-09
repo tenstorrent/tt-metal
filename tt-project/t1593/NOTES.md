@@ -45,8 +45,27 @@ coordinator, 00:55 EST): soak stopped 00:38 EST, 32 of 32 chips read 00:40 EST, 
 - Follower: `ttp detach ready1593 --idle-ok "waits on the chain" -- tt-project/t1593/ready1593.sh <chain rc file>`: on rc 0 and
   BYTES_EQUAL posts ROWS, writes READY (box and /home/smarton/fasth3/data/t1593/READY) and posts it; prints READY_OK or READY_NO.
 
+## State (01:35 EST 12-09, run 6048)
+- The chain of run 6023 ended rc=4: job b1-061140 (538 s) built the transformer (38 G), text encoder (50 G) and audio
+  decoder leaves and stopped on time; job b2-062042 built the VAE decoder, vision tower and VAE encoder leaves and
+  failed at warm-up. First error line of /home/smarton/fasth3/data/t1593/chain/b2-062042.log:
+  `TT_THROW: Kernel file models/tt_dit/layers/kernels/aa_snake_reader.cpp doesn't exist in any of the searched paths!`
+  Cause: the build copy on the box has no models/ and the job's cwd is out/ (the fault task 1588 had).
+- Fix: `TT_METAL_KERNEL_PATH=$W` in job1593.sh's env (commit 958b37b9cd8b), staged with `stage1593.sh small`
+  (sha check passed, the kernels are in tree-ba296b215de6/models/tt_dit/layers/kernels).
+- Preflight 01:31 EST: 32 chips, holders none, load 27.8 (task 1542's CPU render and check shards run there),
+  /mnt/raid 365 G free. The lock showed a shared hold by ttproject's post-land process (pid 1222780 on blx04): the chain
+  waits on 75 by itself (5 min a try, 24 tries).
+- Chain and follower restarted in run 6048: rc files tt-project/state/runs/6048/chain1593.rc and ready1593.rc, logs
+  beside them. All six Flash leaves are on disk: job b1 loads them, warms and renders; the proof job p1 follows.
+- more1593 (run 6023): `SHA_OK transformer: 16 files equal blx04's list`, DONE-transformer on the box; the two adapters
+  (4 G from blx04) were still copying at 01:33 EST: tt-project/state/runs/6023/more1593.rc.
+- Update 01:20 EST (writes outside the folders): nothing of task 1526 was written by this task; its twin record under
+  data/t1526/out/flashon-b21574 is only read (its files carry job 366's own write time, 01:01 EST). Write area:
+  tt-project/t1593, /home/smarton/fasth3/data/t1593, the lane folder on the box, /tmp/t1593-*.
+
 ## Next steps, in order
-1. Read chain1593.rc / ready1593.rc and their logs in the run folder that started them (run 6023).
+1. Read chain1593.rc / ready1593.rc and their logs in the run folder that started them (run 6048; more1593 in run 6023).
 2. READY_OK: check the READY file on the box, `ttp obligation receipt o634 "<evidence>"`, hand off done. If the box's load at
    the proof clip was over 16 (task 1542's CPU render runs there), the seconds row is to be taken again: one more proof job
    with a new label when the load is 16 or under, or say plainly that it is owed.
