@@ -7,11 +7,16 @@
 batch slot so that ``all_prompts`` covers the full rotation the demo later
 walks. The per-user target length, however, is indexed by batch slot, so the
 replicated index has to wrap at ``batch``. These tests pin that contract.
+
+From the repository root, run the host tests without the hardware conftests:
+
+    python -m pytest --noconftest models/demos/llama3_70b_galaxy/tests/test_demo_load_inputs.py
 """
 
 import importlib.abc
 import importlib.machinery
 import json
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -43,17 +48,6 @@ class _StubFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
 
     def exec_module(self, module):
         pass
-
-
-@pytest.fixture
-def text_demo_load_inputs(monkeypatch):
-    """``text_demo.load_inputs`` with the ttnn runtime stubbed out."""
-    monkeypatch.setattr(sys, "meta_path", [_StubFinder()] + sys.meta_path)
-    for name in [n for n in sys.modules if n == "ttnn" or n.startswith("ttnn.")]:
-        monkeypatch.delitem(sys.modules, name, raising=False)
-    import models.demos.llama3_70b_galaxy.demo.text_demo as text_demo
-
-    return text_demo
 
 
 class _Response:
@@ -122,10 +116,20 @@ def test_advanced_loader_keeps_file_max_length_for_single_user(tmp_path, context
     assert in_prompt[0].startswith("```" + "x" * 42 + "```")
 
 
-def test_text_demo_loader_indexes_per_user_length_by_batch_slot(tmp_path, monkeypatch, text_demo_load_inputs):
-    text_demo = text_demo_load_inputs
+def test_text_demo_loader_indexes_per_user_length_by_batch_slot(tmp_path):
+    subprocess.run(
+        [sys.executable, "-m", "models.demos.llama3_70b_galaxy.tests.test_demo_load_inputs", str(tmp_path)],
+        cwd=REPO_ROOT,
+        check=True,
+    )
+
+
+def _check_text_demo_loader(tmp_path):
+    sys.meta_path.insert(0, _StubFinder())
+    import models.demos.llama3_70b_galaxy.demo.text_demo as text_demo
+
     body = "x" * 300000
-    monkeypatch.setattr(text_demo.requests, "get", lambda url: _Response(body))
+    text_demo.requests.get = lambda url: _Response(body)
     len_per_batch = [534, 1008, 1111 * 4, 3333 * 4] * 8
     entries = [
         {"prompt": "p", "context": "https://example.com/a.txt", "max_length": 16000},
@@ -137,3 +141,7 @@ def test_text_demo_loader_indexes_per_user_length_by_batch_slot(tmp_path, monkey
     assert len(all_prompts) == len(entries) * len(len_per_batch)
     for slot in range(len(len_per_batch)):
         assert in_prompt[slot] == "```" + body[: len_per_batch[slot]] + "```\n\n" + entries[slot % 2]["prompt"]
+
+
+if __name__ == "__main__":
+    _check_text_demo_loader(Path(sys.argv[1]))
