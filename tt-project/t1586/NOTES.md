@@ -76,3 +76,31 @@ The new plan (update 00:37 EST, it wins over the spec):
    cheaper on our side (cached traces per model), sent to sulphur as one note (`ttp note --to sulphur`), and in the hand-off.
 7. Obligations: o634 and o636 (milestone split-rows due 02:45 EST 12-09: the ROWS line in chat); a progress line every 2 h.
    New cells: split-hyperflow-text, split-lightx2v-fl, tip-as-served, switch-note.
+
+## 00:52 EST 12-09: FIRST posted from records; run 6007 hands off here (8 compactions), nothing submitted, nothing running
+
+- The two shortcuts: Sol attention on the last three forwards (`H3_SOL_ATTN=0` turns it off) and two low-res first forwards
+  (`MINIMAX_H3_LOWRES_STEPS=0` turns them off). Off by default for HyperFlow since ltx-rt 81d383b479ef (task 1129, landed
+  23:24 PST 12-01: "HyperFlow runs full attention at full resolution unless a request asks"). Records: `t1122/NOTES.md` lines 33-38
+  (arms a LLdddsss, b LLdddddd, c dddddddd; job 092), `t1129/NOTES.md` (14.90 s against 20.21 s),
+  `/home/smarton/fasth3/private/hyperflow-default/`. The four switches of message id 2483 (`t1150/NOTES.md` line 9) are matmul
+  fidelity keys, not these two. `FIRST:` went out as a note at 00:50 EST; TABLE.txt has sulphur's rows, the Console row and these.
+- Next run, in order:
+  1. `git show 81d383b479ef` (and `t1122/drive_t1122.py` `served_env`, arm a's "request switches"): how a REQUEST turns each
+     shortcut on, so all four arms of a model run in one process (one model load a job). Same for LightX2V (what its 12-01
+     default pattern was, and which keys give it on the tip).
+  2. Split jobs on the tip only (`run1586.sh`/`drive1586.py` need an arm field in the plan tokens, or a label per arm if a key is
+     load-time): job 1 HyperFlow 8: arms as served / both on / Sol alone / low-res alone; per arm one text clip (scene mo, seed 42,
+     for the seconds; a warm-up clip of each arm first, AdaLN rows: 9 a step) and one hedgehog ex4 clip seed 44 for the flicker
+     windows (sign text 1150,300,192 and leaves 0,270,192). Job 2 LightX2V first + last on ex4 seed 44, the same four arms. At
+     most 4 jobs; each `TIMEOUT=600`, budget 570, preemptable. Budget of clips: HyperFlow dense about 20-23 s a clip, load 60 s.
+  3. `chain1586.sh`: drop the `gate` call in `submit()`, set `FASTH3_BLX04_REASON` to the update's `blx04 reason:` line, ARMS to
+     the split jobs; launch with `ttp detach chain1586 --idle-ok "waits on the blx04 broker" -- bash .../t1586/chain1586.sh`.
+  4. Flicker: the first.py method (`t1122/measure1122.sh`, `first.py`), difference video under the colour video; CPU work through
+     `harness/bin/fasth3-cpu`. Table script `time1586.py` is not written: per clip from `results.jsonl` (`marks`, `step_t`,
+     `call_s`, `export_s`): text encode, picture encode, set-up = first step end - one steady forward, forwards, audio, VAE
+     decode (device and joining from run.log's `device (dispatch)` and `blend` lines), other = call_s - the sum.
+  5. `ROWS` when the split is read (obligation o636 milestone split-rows, due 02:45 EST), then the tip-as-served row against
+     sulphur's 12-07 row (48f9f6a47a13 only if they differ by over 0.5 s).
+  6. The switch note to sulphur (one paragraph from code: can the audio trace and image encoder build after a switch be made
+     cheaper on our side, cached traces per model), also in the hand-off.
