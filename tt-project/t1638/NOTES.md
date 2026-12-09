@@ -82,6 +82,23 @@ preemptable, at most 600 s, FASTH3_BLX04_REASON set in the chain.
   places reaches the same error; its seconds; whether the camera holds then (it still slides on seeds 42 and 45 with
   the full fp32 arm).
 
+## Run 6234 (06:50-07:05 EST 12-09): read, stop condition, answer
+- first1638 sent the FIRST note ("note rc 0"). Replay: run-b00.rc 0, run-b24.rc 0; layout fit 0.166 / 0.167 % (right
+  mapping). Table `tt-project/t1638/ops-table-fp32.md`, JSONs `ops-fp32-b00.json`, `ops-fp32-b24.json` (copies of
+  `/home/smarton/fasth3/data/t1638/ops-out/ops-bNN.json`).
+- Op d own error, base / fp32 / authors' bf16: block 0 2.246 / 0.928 / 0.170 %; block 24 2.499 / 1.515 / 0.169 %.
+  Not under 0.5 % = the stop condition holds: the kernel route is answered (no), nothing further started.
+- Video rows, adds at the half's output (base / fp32 / bf16): block 0 d 1.690 / 0.451 / 0.044, e 0.576 / 0.575 /
+  0.335, half 1.779 / 0.912 / 0.451; block 24 d 0.651 / 0.389 / 0.036, e 0.377 / 0.375 / 0.228, half 0.773 / 0.638 /
+  0.265. Share of the fp32 arm's extra over bf16: d 46.6 / 63.0 %, e 50.5 / 37.3 %.
+- Kernel code fact (tree 632e733c6260, `ring_joint_sdpa_program_factory.cpp:2525-2532, 2599-2606`): under
+  `fp32_dest_acc_en` only `sum_df` (cb_sum) and `qk_im_df` (cb_qk_im) are Float32; `im_df` (cb_out_im_A/B) and
+  `stats_df` (cb_max, cb_exp_max_diff) stay Float16_b. So the fp32 arm = fp32 row sum + fp32 logits + exact exp + other
+  kernel + q chunk 128; the running output is still bf16 (task 1623's emulation: bf16 only there 1.163 / 1.111 %).
+- The answer as sent: `tt-project/t1638/ANSWER.md`.
+- Clean-up: f201 folder removed and ledger entry 8561 closed in this run (see the hand-off). The 11 G dump stays in
+  `/home/smarton/fasth3/data/t1638/dev/flashofp32refpops/blocks` (untracked data; delete when no follow-up needs it).
+
 ## Next steps
 0. `cat /home/smarton/fasth3/data/t1638/first.txt; tail -3 tt-project/state/runs/6213/first1638.log;
    cut -c1-200 tt-project/state/runs/6213/replay1638b.log | tail -5`. first1638 rc 4 = the replay pipeline failed:
