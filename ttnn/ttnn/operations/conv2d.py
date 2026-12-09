@@ -44,7 +44,7 @@ def prepare_conv_transpose2d_weights(*args, **kwargs):
     The exact format of the weights and bias tensors depends on the input tensor parameters and the sharding scheme.
 
     Args:
-        *args: Positional arguments forwarded to the C++ op as keyword arguments.
+        *args: Must be empty. The C++ op accepts keyword arguments only.
         **kwargs: Keyword arguments forwarded to the C++ op as keyword arguments.
 
     The following arguments are forwarded to the C++ op as keyword arguments:
@@ -86,11 +86,11 @@ def prepare_conv_transpose2d_bias(*args, **kwargs):
     The exact format of the weights and bias tensors depends on the input tensor parameters and the sharding scheme.
 
     Args:
-        *args: Positional arguments forwarded to the C++ op as keyword arguments.
+        *args: Must be empty. The C++ op accepts keyword arguments only.
         **kwargs: Keyword arguments forwarded to the C++ op as keyword arguments.
 
     The following arguments are forwarded to the C++ op as keyword arguments:
-        - bias (ttnn.Tensor): the bias tensor in PyTorch Conv2d format.
+        - bias_tensor (ttnn.Tensor): the bias tensor in PyTorch Conv2d format.
         - input_memory_config (ttnn.MemoryConfig): the memory configuration for the input tensor.
         - input_layout (ttnn.Layout): the layout of the input tensor.
         - in_channels (int): number of input channels.
@@ -125,7 +125,7 @@ def prepare_conv_weights(*args, **kwargs):
     The exact format of the weights and bias tensors depends on the input tensor parameters and the sharding scheme.
 
     Args:
-        *args: Positional arguments forwarded to the C++ op as keyword arguments.
+        *args: Must be empty. The C++ op accepts keyword arguments only.
         **kwargs: Keyword arguments forwarded to the C++ op as keyword arguments.
 
     The following arguments are forwarded to the C++ op as keyword arguments:
@@ -165,11 +165,11 @@ def prepare_conv_bias(*args, **kwargs):
     The exact format of the weights and bias tensors depends on the input tensor parameters and the sharding scheme.
 
     Args:
-        *args: Positional arguments forwarded to the C++ op as keyword arguments.
+        *args: Must be empty. The C++ op accepts keyword arguments only.
         **kwargs: Keyword arguments forwarded to the C++ op as keyword arguments.
 
     The following arguments are forwarded to the C++ op as keyword arguments:
-        - bias (ttnn.Tensor): the bias tensor in PyTorch Conv2d format.
+        - bias_tensor (ttnn.Tensor): the bias tensor in PyTorch Conv2d format.
         - input_memory_config (ttnn.MemoryConfig): the memory configuration for the input tensor.
         - input_layout (ttnn.Layout): the layout of the input tensor.
         - in_channels (int): number of input channels.
