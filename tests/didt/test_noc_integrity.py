@@ -30,7 +30,10 @@ Cases (the `case` parameter):
               and north): a chain over every router hop between neighbours, through harvested and non-worker
               columns (SYS-5241); the four corners to the whole grid, their own row and column, and the opposite
               row and column. All 16 multicast transaction types, burst 1. Every core that receives is read back.
-The eth cases need TT_METAL_SLOW_DISPATCH_MODE=1. Destinations: every Tensix core (rows limited by
+  eth_mcast   multicast from every Ethernet core, idle and active, to the whole Tensix grid (down its own column, then
+              along every row: the only multicast traffic on the links under an Ethernet tile, harvested columns
+              included), one Ethernet core at a time per chip; the 8 types without loopback, burst 1.
+The eth and multicast cases need TT_METAL_SLOW_DISPATCH_MODE=1. Destinations: every Tensix core (rows limited by
 NOC_TEST_TENSIX_ROWS, which limits the tensix_all sources too), the free L1 of every Ethernet core, and every DRAM bank
 (addressed by bank through the firmware's per-NOC bank table). Each source writes to its own slot in every destination;
 when the sources' slots do not all fit in Ethernet L1, sources run in waves that reuse the slots.
@@ -155,6 +158,8 @@ ALL_TXNS = (1 << NUM_TXNS) - 1
 # Multicast types 16-31 (NOC_TXN_MCAST): linked and 64 B as for unicast, bit 0 VC 5 instead of VC 4, bit 1 loopback
 TXN_MCAST, TXN_MCAST_VC5, TXN_LOOPBACK, MCAST_VC = 0x10, 0x1, 0x2, 4
 MCAST_TXNS = ALL_TXNS << NUM_TXNS
+# eth_mcast: no loopback types, since an Ethernet sender is never inside a Tensix rectangle
+MCAST_ETH_TXNS = sum(1 << t for t in range(NUM_TXNS, 2 * NUM_TXNS) if not t & TXN_LOOPBACK)
 NUM_ANY_TXNS, ANY_TXNS = 2 * NUM_TXNS, ALL_TXNS | MCAST_TXNS  # a record's failing-types word: unicast or multicast
 # Multicast entry flags in x, and the poison of the slots that must not receive (noc_integrity_types.hpp NOC_MCAST_*)
 MCAST_INSIDE, MCAST_SELF, MCAST_LEAK, MCAST_FIRST, MCAST_POISON = 0x40000, 0x80000, 0x100000, 0x200000, 0x5A5A5A5A
@@ -165,6 +170,7 @@ CASES = {
     "eth_txns": {"sources": "eth", "txns": "all", "burst": 1},
     "tensix_all": {"sources": "tensix_all", "txns": "all", "burst": 1},
     "tensix_mcast": {"sources": "mcast", "txns": "mcast", "burst": 1},
+    "eth_mcast": {"sources": "eth_mcast", "txns": "mcast_eth", "burst": 1},
 }
 STATUS_STALE = 0xBAD0BAD0  # written over every result before a pass: a kernel that never starts cannot pass on old data
 PATTERNS = ["WalkingOnes", "WalkingZeroes", "Checkerboard", "CheckerboardInv", "Address", "PRBS"]
@@ -177,6 +183,9 @@ MAX_DESTS = 64  # destinations per kernel launch (Ethernet kernels are limited i
 # Multicast destination slots by role (tensix_mcast): 2 for the hops a core receives (one per direction), then one per
 # corner's fan-out. Per NOC when both NOCs run at once.
 MCAST_ROLE_SLOTS = 6
+# eth_mcast: an Ethernet kernel takes far more runtime args than the 341-word floor (its kernel-config size, about
+# 29 KiB on Blackhole), so an Ethernet sender reads its whole grid back in one launch
+MCAST_ETH_MAX_DESTS = 256
 ALIGN = 64
 UNUSED_GALAXY_ETH_CHANNELS = (10, 11)  # unused by design on a Blackhole Galaxy: failures there are only warnings
 MAX_LOGGED_FAILURES = 40
@@ -395,7 +404,7 @@ class NocIntegrityTest(OpTestBase):
         super().__init__(mesh_device, *args, **kwargs)
         self.case = case
         self.every_tensix = env_int("NOC_TEST_EVERY_TENSIX", 0) == 1
-        self.mcast = CASES[case]["sources"] == "mcast"  # every Tensix core already sends there
+        self.mcast = CASES[case]["sources"] in ("mcast", "eth_mcast")  # every core of its kind already sends there
         self.sources_kind = "every_tensix" if self.every_tensix and not self.mcast else CASES[case]["sources"]
         self.p = {
             "iterations": env_int("NOC_TEST_ITERATIONS", 1),
@@ -424,7 +433,9 @@ class NocIntegrityTest(OpTestBase):
         assert self.p["burst"] >= 1, "NOC_TEST_BURST must be at least 1"
         assert 0 <= self.p["vc"] < 4, "NOC_TEST_VC must be a unicast VC (0-3)"
         # The eth/tensix cases keep the original screen: one transaction type (NOC_TEST_VC, unlinked, full packet)
-        default_mask = {"all": ALL_TXNS, "mcast": MCAST_TXNS}.get(CASES[case]["txns"], 1 << self.p["vc"])
+        default_mask = {"all": ALL_TXNS, "mcast": MCAST_TXNS, "mcast_eth": MCAST_ETH_TXNS}.get(
+            CASES[case]["txns"], 1 << self.p["vc"]
+        )
         self.txn_mask = env_int("NOC_TEST_TXN_MASK", default_mask)
         case_txns = MCAST_TXNS if self.mcast else ALL_TXNS  # the multicast types are the multicast case's only
         assert self.txn_mask and not self.txn_mask & ~case_txns, f"NOC_TEST_TXN_MASK must select from {case_txns:#x}"
@@ -450,9 +461,10 @@ class NocIntegrityTest(OpTestBase):
         self.l1_ecc_halt_addr = None  # where tt-metal's L1 ECC halt record is on a Tensix core (_l1_ecc_halt_addr)
         self.blackhole_galaxy = ttnn.get_arch_name() == "blackhole" and ttnn.distributed.get_num_devices() == 32
         self._plan()
-        # A launch's worst case: every destination of a batch timing out once per pattern pass
+        # A launch's worst case: every destination of its largest batch timing out once per pattern pass
+        largest = max(w.size for windows in self.windows for w in windows)
         self.wait_s = float(
-            os.environ.get("NOC_TEST_WAIT_S") or MAX_DESTS * self.p["iterations"] * self.p["timeout_ms"] / 1000 + 30
+            os.environ.get("NOC_TEST_WAIT_S") or largest * self.p["iterations"] * self.p["timeout_ms"] / 1000 + 30
         )
         try:  # names a device by /dev/tenstorrent index too, the name UMD and tt-smi use
             from tt_py_test_utils_common.aiclk_control import metal_id_to_pci_index
@@ -512,7 +524,7 @@ class NocIntegrityTest(OpTestBase):
             device_id = md.get_device_id(coord)
             eth = ttnn.experimental.ethernet.get_cores(md, coord)
             sources = []
-            if self.sources_kind == "eth":
+            if self.sources_kind in ("eth", "eth_mcast"):
                 sources += [
                     Source("eth", e["logical"], e["virtual"], e["active"], e["channel"])
                     for e in eth
@@ -538,7 +550,7 @@ class NocIntegrityTest(OpTestBase):
                                 eth_dests_only=self.sources_kind == "tensix_all" and (x, y) not in corners,
                             )
                         )
-            if self.mcast:  # every Tensix core in the rows under test sends; the corners fan out too
+            if self.sources_kind == "mcast":  # every Tensix core in the rows under test sends; the corners fan out too
                 sources += [
                     Source("tensix", ttnn.CoreCoord(x, y), virt[(x, y)]) for y in range(rows) for x in range(grid.x)
                 ]
@@ -559,8 +571,11 @@ class NocIntegrityTest(OpTestBase):
         for chip in self.chips.values():  # room for a slot per source, before any waves
             if self.mcast:
                 chip["extra"], chip["golden"] = [], []
-                for s in chip["sources"]:
-                    s.mcast = [self._mcast_entries(grid, rows, s, noc, virt) for noc in (0, 1)]
+                for i, s in enumerate(chip["sources"]):
+                    if s.kind == "eth":  # its own slot in every Tensix core: one Ethernet sender per launch
+                        s.mcast = [self._eth_mcast_entries(grid, rows, noc, virt, i) for noc in (0, 1)]
+                    else:
+                        s.mcast = [self._mcast_entries(grid, rows, s, noc, virt) for noc in (0, 1)]
                 continue
             chip["extra"], chip["golden"] = self._extra_dests(chip["coord"], max_sources * self.p["slice_size"])
         if self.mcast:
@@ -586,14 +601,23 @@ class NocIntegrityTest(OpTestBase):
         # The multicast cases run each launch's NOC0 and NOC1 kernels at once, as the 2D matmul multicasts on both: the
         # no-shared-router rule is per NOC. Each NOC then has its own progress block, buffers and slots.
         self.nocs_together = (
-            self.mcast and env_int("NOC_TEST_NOCS_TOGETHER", 1) == 1 and len(self.windows[0]) == len(self.windows[1])
+            self.mcast
+            and env_int("NOC_TEST_NOCS_TOGETHER", 1) == 1
+            and len(self.windows[0]) == len(self.windows[1])
+            # an Ethernet core takes both NOCs at once only on two RISCs (single-ERISC mode: one, on NOC1)
+            and all(
+                self._eth_risc_noc(s.active, 0)[0] != self._eth_risc_noc(s.active, 1)[0]
+                for c in self.chips.values()
+                for s in c["sources"]
+                if s.kind == "eth"
+            )
         )
         nocs = 2 if self.nocs_together else 1
 
         # Each source owns a slot in every destination. When they do not all fit in Ethernet L1 (the smallest
         # destination region), sources run in waves that reuse the slots.
         if self.mcast:  # destination slots by role (MCAST_ROLE_SLOTS), per NOC; s.slot only seeds its patterns
-            self.role_slots = MCAST_ROLE_SLOTS
+            self.role_slots = max_sources if self.sources_kind == "eth_mcast" else MCAST_ROLE_SLOTS
             self.num_slots, self.num_waves = self.role_slots * nocs, 1
             for chip in self.chips.values():
                 for i, s in enumerate(chip["sources"]):
@@ -662,7 +686,17 @@ class NocIntegrityTest(OpTestBase):
         first = next(iter(self.chips.values()))["sources"]
         n_eth = sum(1 for s in first if s.kind == "eth")
         types = f"transaction types: {txns_str(self.txn_mask, self.txn_mask, self.p['packet_size'])}"
-        if self.mcast:
+        if self.sources_kind == "eth_mcast":
+            logger.info(
+                f"NOC integrity: case {self.case}, every Ethernet core ({len(first)} per chip) multicasts to the whole "
+                f"Tensix grid ({self.max_dests} cores read back per source and NOC), one Ethernet core at a time per "
+                f"chip so no two multicasts of a launch pass through one router of a NOC; per pass "
+                f"{len(self.windows[0])} launches on NOC0 and {len(self.windows[1])} on NOC1"
+                + (", both NOCs at once" if self.nocs_together else "")
+                + f"; slice {slice_size} B, packets {self.p['packet_size']} and {SMALL_PACKET} B, burst "
+                f"{self.p['burst']}, {types}, {self.p['iterations']} pattern pass(es) per pair"
+            )
+        elif self.mcast:
             fans = len({c for w in self.windows[0] if w.senders and not w.label.startswith("hops") for c in w.senders})
             hop_counts = [sum(1 for w in ws if w.label.startswith("hops")) for ws in self.windows]
             logger.info(
@@ -732,6 +766,25 @@ class NocIntegrityTest(OpTestBase):
             group(shape, cores, leak, 2 + corner)
         return entries
 
+    def _eth_mcast_entries(self, grid, rows, noc, virt, slot):
+        """The cores an Ethernet sender reads back after its multicasts on noc (eth_mcast): the whole Tensix grid of the
+        rows under test, from its Ethernet tile (down its own column, then along every row), in its own slot. Never
+        inside the rectangle: no self entry, an ack from every core, no loopback types. With fewer rows than the grid,
+        the first core of the next row must keep its poison. virt: logical -> virtual."""
+        cores = sorted(((x, y) for y in range(rows) for x in range(grid.x)), key=lambda c: (c[1], c[0]))
+        lo, hi = virt[cores[0]], virt[cores[-1]]
+        rect = (lo.x, lo.y, hi.x, hi.y)
+        members = [(c, "grid", 0) for c in cores]
+        if rows < grid.y:
+            members.append(((0, rows), "grid leak", MCAST_LEAK))
+        entries = []
+        for k, (c, shape, role) in enumerate(members):
+            v = virt[c] if c in virt else self.mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(*c))
+            label = f"tensix [logical {c[0]}-{c[1]}, virtual {v.x}-{v.y}]"
+            flags = role | (MCAST_FIRST if k == 0 else 0)
+            entries.append(McastEntry(v.x, v.y, label, rect, len(cores), flags, shape, slot))
+        return entries
+
     def _mcast_slot(self, e, noc):
         """Where multicast entry e's group lands on noc: its role slot, among that NOC's slots when both NOCs run
         at once."""
@@ -747,9 +800,22 @@ class NocIntegrityTest(OpTestBase):
     def _launch_nocs(self, noc):
         return (0, 1) if self.nocs_together else (noc,)
 
+    @staticmethod
+    def _sender_key(s):
+        """How a launch window names a sender: logical (x, y) for Tensix, ("eth", channel) for Ethernet (an Ethernet
+        core's logical coordinate, (0, channel), would collide with a Tensix core's)."""
+        return (s.logical.x, s.logical.y) if s.kind == "tensix" else ("eth", s.channel)
+
     def _mcast_windows(self, grid, rows, noc):
-        """tensix_mcast's launches on noc (noc_mcast_schedule.mcast_windows). Every source's entries are its hops first,
-        as many for every core, then a corner's fan-out: each launch reads the same offset of every sender's list."""
+        """The multicast cases' launches on noc. eth_mcast: each Ethernet sender alone per chip, its whole list in one
+        launch (its grid multicast crosses every router). tensix_mcast: noc_mcast_schedule.mcast_windows; every source's
+        entries are its hops first, as many for every core, then a corner's fan-out, so each launch reads the same
+        offset of every sender's list."""
+        if self.sources_kind == "eth_mcast":
+            n = max(len(s.mcast[noc]) for c in self.chips.values() for s in c["sources"])
+            assert n <= MCAST_ETH_MAX_DESTS, f"an Ethernet sender reads {n} cores back, more than {MCAST_ETH_MAX_DESTS}"
+            keys = sorted({self._sender_key(s) for c in self.chips.values() for s in c["sources"]}, key=lambda k: k[1])
+            return [Window(0, n, frozenset([k]), f"eth ch {k[1]}") for k in keys]
         hops = len(hop_targets(0, 0, grid.x, rows, noc))
         fanout = {}
         for chip in self.chips.values():
@@ -861,7 +927,7 @@ class NocIntegrityTest(OpTestBase):
             (s, n)
             for s in chip["sources"]
             if s.wave == wave
-            and (w.senders is None or (s.logical.x, s.logical.y) in w.senders)
+            and (w.senders is None or self._sender_key(s) in w.senders)
             and (n := len(self._batch_dests(s, noc, batch)))
         ]
 
@@ -1437,7 +1503,7 @@ class NocIntegrityTest(OpTestBase):
     indirect=["mesh_device"],
 )
 def test_noc_integrity(mesh_device, case, didt_workload_iterations, determinism_check_interval):
-    if CASES[case]["sources"] == "eth" and not SLOW_DISPATCH:
+    if CASES[case]["sources"] in ("eth", "eth_mcast") and not SLOW_DISPATCH:
         pytest.skip("Ethernet sources need TT_METAL_SLOW_DISPATCH_MODE=1 (kernels on active Ethernet cores)")
     if CASES[case]["sources"] == "mcast" and not SLOW_DISPATCH:
         pytest.skip("Multicast needs TT_METAL_SLOW_DISPATCH_MODE=1: fast dispatch multicasts on VC 5 itself")
