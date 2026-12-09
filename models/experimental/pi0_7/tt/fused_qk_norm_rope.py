@@ -16,6 +16,7 @@ import torch
 import ttnn
 
 _K = Path(__file__).resolve().parent / "kernels"
+_TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088}  # 32x32 tile (bf8: 1024 mantissas + 64 exponents)
 
 
 def _f32_bits(v: float) -> int:
@@ -32,7 +33,7 @@ def fused_qk_norm_rope(qkv, q_w, k_w, cos, sin_signed, *, n_q, n_kv, head_dim, e
     """qkv [1,1,M,(n_q+2*n_kv)*head_dim] (tile, interleaved) -> q [1,n_q,M,head_dim], k, v [1,n_kv,M,head_dim].
 
     q_w / k_w: [1,1,head_dim] norm weights (row 0 of each tile is used). cos / sin_signed: [1,1,M,head_dim].
-    k_out / v_out: optional [1,n_kv,R,head_dim] buffers written at rows [row_off, row_off + M) (row_off % 32 == 0);
+    k_out / v_out: optional [1,n_kv,R,head_dim] buffers (bf16 or bf8) written at rows [row_off, row_off + M) (row_off % 32 == 0);
     otherwise new L1 tensors. Returns (q, k, v)."""
     dev = qkv.device()
     M, W = int(qkv.shape[-2]), int(qkv.shape[-1])
@@ -51,6 +52,7 @@ def fused_qk_norm_rope(qkv, q_w, k_w, cos, sin_signed, *, n_q, n_kv, head_dim, e
     rt = int(k_out.shape[-2]) // 32  # tile rows per kv head in the destination
     ro = row_off // 32
     assert q_w.memory_config() == k_w.memory_config() and k_out.memory_config() == v_out.memory_config()
+    assert k_out.dtype == v_out.dtype
 
     # (mode, head, tile row): mode 0 = q, 1 = k, 2 = v
     units = [(0, h, r) for h in range(n_q) for r in range(mt)]
@@ -81,16 +83,16 @@ def fused_qk_norm_rope(qkv, q_w, k_w, cos, sin_signed, *, n_q, n_kv, head_dim, e
             wr[x][y] = [dst.buffer_address(), (h * rt + ro + r) * ht, mode]
         cp[x][y] = [mode]
 
-    tb = 2048
-
-    def cb(idx, n):
+    def cb(idx, n, dtype=ttnn.bfloat16):
+        page = _TILE_BYTES[dtype]
         return ttnn.CBDescriptor(
-            total_size=n * tb,
+            total_size=n * page,
             core_ranges=core_set,
-            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=tb)],
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=page)],
         )
 
-    cbs = [cb(0, ht), cb(1, ht), cb(2, ht), cb(3, ht), cb(4, 1), cb(16, 2), cb(24, ht), cb(25, 1), cb(26, ht)]
+    cbs = [cb(0, ht), cb(1, ht), cb(2, ht), cb(3, ht), cb(4, 1), cb(16, 2), cb(17, 2, k_out.dtype)]
+    cbs += [cb(24, ht), cb(25, 1), cb(26, ht)]
     ta = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     desc = ttnn.ProgramDescriptor(
         kernels=[

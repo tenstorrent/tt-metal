@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Fused expert attention: compute. Core (h, c) = kv head h (4 query tile rows: 2 q heads x 64 rows), key chunk c.
+// Fused expert attention: compute. Core = kv head h, RQ of its 4 query tile rows (2 q heads x 64 rows), key chunk c.
 // Partial, per query tile row over the core's KC key tiles:
 //   s = q @ K^T + mask ;  m = rowmax(s) ;  P = exp(scale * (s - m)) ;  l = rowsum(P) ;  O = P @ V   (O unnormalized)
-// Combine (the row's 8 combiner cores, one per (query tile row, half of head_dim)), over the C chunks:
+// Combine (the block's combiner cores, one per (query tile row, NJ output tiles)), over the C chunks:
 //   M = max_c m_c ;  a_c = exp(scale * (m_c - M)) ;  out = sum_c(a_c * O_c) / sum_c(a_c * l_c)
 // The sums over chunks use the FPU's ELWMUL, which accumulates into DST (Dst += A * B; DST is zero after each pack).
-// Compile-time args: KC, Ht, C, NJ, scale (fp32 bits). Runtime args: is_combiner
+// Compile-time args: KC, Ht, C, NJ, scale (fp32 bits), RQ. Runtime args: is_combiner
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
@@ -18,14 +18,14 @@
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/matmul.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
 
 constexpr uint32_t BLK = 4;  // fp32 DST holds 4 tiles
 
-template <uint32_t KC, uint32_t Ht, uint32_t scale_f32>
+template <uint32_t KC, uint32_t Ht, uint32_t RQ, uint32_t scale_f32>
 FORCE_INLINE void partial() {
-    constexpr uint32_t RQ = 4;
     constexpr uint32_t cb_q = 0, cb_k = 1, cb_v = 2, cb_mask = 3, cb_ones = 4, cb_zero = 5;
     constexpr uint32_t cb_o = 16, cb_mo = 17, cb_lo = 18, cb_s = 24, cb_m = 25, cb_p = 26;
     cb_wait_front(cb_ones, 1);
@@ -39,12 +39,14 @@ FORCE_INLINE void partial() {
         for (uint32_t k0 = 0; k0 < KC; k0 += BLK) {
             const uint32_t n = (KC - k0 < BLK) ? KC - k0 : BLK;
             tile_regs_acquire();
+            reconfig_data_format(cb_k, cb_q);  // K / V may be bf8, the mask bf4 (matmul: in1 -> SrcA, in0 -> SrcB)
             matmul_init(cb_q, cb_k, 1);
             for (uint32_t t = 0; t < n; ++t) {
                 for (uint32_t j = 0; j < Ht; ++j) {
                     matmul_tiles(cb_q, cb_k, r * Ht + j, (k0 + t) * Ht + j, t);
                 }
             }
+            reconfig_data_format(cb_zero, cb_mask);
             add_tiles_init(cb_zero, cb_mask, true);
             for (uint32_t t = 0; t < n; ++t) {
                 add_tiles(cb_zero, cb_mask, 0, r * KC + k0 + t, t);
@@ -58,6 +60,7 @@ FORCE_INLINE void partial() {
         }
         cb_push_back(cb_s, KC);
         cb_wait_front(cb_s, KC);
+        reconfig_data_format(cb_s, cb_ones);
 
         // m = rowmax(s)
         cb_reserve_back(cb_m, 1);
@@ -120,6 +123,7 @@ FORCE_INLINE void partial() {
         }
         for (uint32_t j0 = 0; j0 < Ht; j0 += BLK) {
             tile_regs_acquire();
+            reconfig_data_format_srca(cb_v);
             matmul_init(cb_p, cb_v, 0);
             for (uint32_t t = 0; t < BLK; ++t) {
                 for (uint32_t kt = 0; kt < KC; ++kt) {
@@ -129,9 +133,11 @@ FORCE_INLINE void partial() {
             tile_regs_commit();
             cb_reserve_back(cb_o, BLK);
             tile_regs_wait();
+            pack_reconfig_data_format(cb_o);  // partial O travels as bf8
             for (uint32_t t = 0; t < BLK; ++t) {
                 pack_tile(t, cb_o);
             }
+            pack_reconfig_data_format(cb_s);
             tile_regs_release();
             cb_push_back(cb_o, BLK);
         }
@@ -201,6 +207,7 @@ FORCE_INLINE void combine() {
     // t_j = sum_c a_c * O_c,j   (a_c broadcast along columns)
     cb_wait_front(cb_o, C * NJ);
     cb_reserve_back(cb_t, NJ);
+    reconfig_data_format(cb_o, cb_m);  // partial O is bf8
     mul_bcast_cols_init_short(cb_o, cb_m);
     for (uint32_t j = 0; j < NJ; ++j) {
         tile_regs_acquire();
@@ -217,6 +224,7 @@ FORCE_INLINE void combine() {
     // out_j = t_j / l
     cb_wait_front(cb_t, NJ);
     cb_wait_front(cb_rl, 1);
+    reconfig_data_format(cb_t, cb_rl);
     mul_bcast_cols_init_short(cb_t, cb_rl);
     for (uint32_t j = 0; j < NJ; ++j) {
         tile_regs_acquire();
@@ -242,12 +250,14 @@ void kernel_main() {
     constexpr uint32_t C = get_compile_time_arg_val(2);
     constexpr uint32_t NJ = get_compile_time_arg_val(3);
     constexpr uint32_t scale_f32 = get_compile_time_arg_val(4);
+    constexpr uint32_t RQ = get_compile_time_arg_val(5);
     const uint32_t is_combiner = get_arg_val<uint32_t>(0);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 24);
-    partial<KC, Ht, scale_f32>();
+    partial<KC, Ht, RQ, scale_f32>();
 
     if (is_combiner) {
+        reconfig_data_format(6, 6);
         combine<C, NJ, scale_f32>();
     }
 }

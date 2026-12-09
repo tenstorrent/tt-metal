@@ -362,11 +362,15 @@ class TtPi07:
         }
 
     @staticmethod
-    def upload(t, dev):
-        """torch -> device (tile layout bf16), recursing through lists/tuples"""
+    def upload(t, dev, dtype=ttnn.bfloat16):
+        """torch -> device (tile layout, bf16 by default), recursing through lists/tuples"""
         if isinstance(t, (list, tuple)):
-            return type(t)(TtPi07.upload(x, dev) for x in t)
-        return ttnn.from_torch(t, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+            return type(t)(TtPi07.upload(x, dev, dtype) for x in t)
+        return ttnn.from_torch(t, dtype, layout=ttnn.TILE_LAYOUT, device=dev)
+
+    def input_dtype(self, key):
+        """The fused expert attention reads the additive suffix mask as bf4 (0 and -1e9 survive block floats)."""
+        return ttnn.bfloat4_b if key == "suffix_mask" and self.fused_attn else ttnn.bfloat16
 
     def _shard_rows(self, t):
         """[1, 1, tp*sp_rows, n] host tensor -> chip c holds rows [c*sp_rows, (c+1)*sp_rows) (bf16, tile layout)."""
@@ -406,7 +410,9 @@ class TtPi07:
         h = self.host_inputs(images, tokens, token_mask, state, noise)
         dev = self.device
         sp_keys = ("prefix_mask", "prefix_rope") if self.sp else ()
-        out = {k: self.upload(v, dev) for k, v in h.items() if k not in ("pixels", "tokens", *sp_keys)}
+        out = {
+            k: self.upload(v, dev, self.input_dtype(k)) for k, v in h.items() if k not in ("pixels", "tokens", *sp_keys)
+        }
         if self.sp:
             out.update(self._sp_inputs(h))
         out["pixels"] = self._pixels(h["pixels"])

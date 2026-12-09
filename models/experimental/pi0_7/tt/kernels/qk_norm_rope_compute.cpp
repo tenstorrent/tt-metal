@@ -45,12 +45,14 @@ void kernel_main() {
     const uint32_t mode = get_arg_val<uint32_t>(0);
 
     constexpr uint32_t cb_x = 0, cb_w = 1, cb_cos = 2, cb_sin = 3, cb_scaler = 4;
-    constexpr uint32_t cb_out = 16, cb_sq = 24, cb_rstd = 25, cb_xn = 26;
+    constexpr uint32_t cb_sq = 24, cb_rstd = 25, cb_xn = 26;
+    const uint32_t cb_out = mode == 0 ? 16 : 17;  // q / k, v (k, v in the K/V buffer's dtype, e.g. bf8)
 
-    compute_kernel_hw_startup(cb_x, cb_x, cb_out);
+    compute_kernel_hw_startup(cb_x, cb_x, cb_sq);
     cb_wait_front(cb_x, Ht);
 
     if (mode == 2) {
+        pack_reconfig_data_format(cb_out);
         copy_tile_init(cb_x);
         for (uint32_t j = 0; j < Ht; ++j) {
             tile_regs_acquire();
@@ -135,6 +137,7 @@ void kernel_main() {
     // RoPE: out_j = xn_j * cos_j + xn_{(j + HALF) % Ht} * sin'_j
     cb_wait_front(cb_cos, Ht);
     cb_wait_front(cb_sin, Ht);
+    pack_reconfig_data_format(cb_out);
     for (uint32_t j = 0; j < Ht; ++j) {
         tile_regs_acquire();
         mul_tiles_init(cb_xn, cb_cos);

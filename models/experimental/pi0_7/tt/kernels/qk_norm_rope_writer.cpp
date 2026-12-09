@@ -16,7 +16,7 @@ void kernel_main() {
     const uint32_t dst_tile0 = get_arg_val<uint32_t>(1);
     const uint32_t mode = get_arg_val<uint32_t>(2);
 
-    constexpr uint32_t cb_out = 16;
+    const uint32_t cb_out = mode == 0 ? 16 : 17;  // k / v tiles come in the K/V buffer's dtype
     const uint32_t tb = get_tile_size(cb_out);
     const auto acc_q = TensorAccessor(ta_q, dst_addr, tb);
     const auto acc_kv = TensorAccessor(ta_kv, dst_addr, tb);

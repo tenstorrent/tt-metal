@@ -1,17 +1,18 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Fused expert attention: writer (NOC0). Core (h, c): kv head h, key chunk c; each head's C cores form one rectangle
-// inside a contiguous run of NoC columns (Blackhole's worker columns jump 7 -> 10; a multicast spanning the gap hangs).
-//   1. reads its V chunk; core c = 0 also reads the head's q rows and multicasts them to the rectangle (itself
-//      included)
-//   2. sends each query tile row's partials to the row's combiner cores, straight into their L1 circular buffers:
-//      O tiles [jh*NJ, jh*NJ + NJ) -> combiner (qr, jh) slot c; m and l -> both combiners of qr; then bumps their
-//      arrival semaphore
-//   3. combiner cores (k = qr*2 + jh < 8): wait for all C chunks, hand them to compute, write the merged NJ tiles
+// Fused expert attention: writer (NOC0). A block of C cores handles RQ query tile rows (from qr0) of kv head h, one
+// core per key chunk c. The block is one rectangle inside a contiguous run of NoC columns (Blackhole's worker columns
+// jump 7 -> 10; a multicast spanning the gap hangs).
+//   1. core c = 0 reads the block's q rows and multicasts them to the rectangle (itself included); every core then
+//      reads its V chunk
+//   2. sends each query tile row's partials to the block's combiner cores, straight into their L1 circular buffers:
+//      O tiles [jq*NJ, jq*NJ + NJ) of row r -> combiner k = r*(Ht/NJ) + jq, slot c; m and l -> every combiner of row r;
+//      then bumps the combiners' arrival semaphore
+//   3. combiner cores (k < NCOMB = RQ*Ht/NJ): wait for all C chunks, hand them to compute, write the merged NJ tiles
 //      into the concatenated-heads output
-// Runtime args: q_addr, v_addr, out_addr, h, c, kt0, rot, mc_x0, mc_y0, mc_x1, mc_y1, comb_k (or 0xff), out_tile0,
-//               then (x, y) NoC coordinates of the row's 8 combiners
+// Runtime args: q_addr, v_addr, out_addr, h, qr0, c, kt0, rot, mc_x0, mc_y0, mc_x1, mc_y1, comb_k (or 0xff),
+//               out_tile0, then (x, y) NoC coordinates of the block's NCOMB combiners
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
 
@@ -20,19 +21,21 @@ void kernel_main() {
     constexpr uint32_t Ht = get_compile_time_arg_val(1);
     constexpr uint32_t St = get_compile_time_arg_val(2);
     constexpr uint32_t C = get_compile_time_arg_val(3);
-    constexpr uint32_t NJ = get_compile_time_arg_val(4);  // output tiles per combiner (Ht / 2)
-    constexpr uint32_t sem_q_id = get_compile_time_arg_val(5);
-    constexpr uint32_t sem_p_id = get_compile_time_arg_val(6);
-    constexpr auto ta_q = TensorAccessorArgs<7>();
+    constexpr uint32_t NJ = get_compile_time_arg_val(4);  // output tiles per combiner
+    constexpr uint32_t RQ = get_compile_time_arg_val(5);  // query tile rows per block
+    constexpr uint32_t sem_q_id = get_compile_time_arg_val(6);
+    constexpr uint32_t sem_p_id = get_compile_time_arg_val(7);
+    constexpr auto ta_q = TensorAccessorArgs<8>();
     constexpr auto ta_v = TensorAccessorArgs<ta_q.next_compile_time_args_offset()>();
     constexpr auto ta_o = TensorAccessorArgs<ta_v.next_compile_time_args_offset()>();
-    constexpr uint32_t RQ = 4, NCOMB = 8;
+    constexpr uint32_t CPR = Ht / NJ, NCOMB = RQ * CPR;  // combiners per row, per block
 
     uint32_t a = 0;
     const uint32_t q_addr = get_arg_val<uint32_t>(a++);
     const uint32_t v_addr = get_arg_val<uint32_t>(a++);
     const uint32_t o_addr = get_arg_val<uint32_t>(a++);
     const uint32_t h = get_arg_val<uint32_t>(a++);
+    const uint32_t qr0 = get_arg_val<uint32_t>(a++);
     const uint32_t c = get_arg_val<uint32_t>(a++);
     const uint32_t kt0 = get_arg_val<uint32_t>(a++);
     const uint32_t rot = get_arg_val<uint32_t>(a++);
@@ -50,28 +53,18 @@ void kernel_main() {
 
     constexpr uint32_t cb_q = 0, cb_v = 2, cb_o = 16, cb_mo = 17, cb_lo = 18;
     constexpr uint32_t cb_cm = 6, cb_cl = 7, cb_co = 8, cb_out = 19;
-    const uint32_t tb = get_tile_size(cb_v);
+    const uint32_t tb = get_tile_size(cb_mo), tbv = get_tile_size(cb_v), tbo = get_tile_size(cb_o);  // V, O may be bf8
     const uint32_t sem_q = get_semaphore(sem_q_id), sem_p = get_semaphore(sem_p_id);
     // combiner buffers sit at the same L1 address on every core of the program and are untouched until filled
     const uint32_t cm_base = get_write_ptr(cb_cm), cl_base = get_write_ptr(cb_cl), co_base = get_write_ptr(cb_co);
 
-    // 1. V chunk (rotated start, see ex_attn_reader.cpp) and q
-    const auto acc_v = TensorAccessor(ta_v, v_addr, tb);
-    cb_reserve_back(cb_v, KC * Ht);
-    {
-        const uint32_t n = KC * Ht, base = (h * St + kt0) * Ht, pv = get_write_ptr(cb_v);
-        uint32_t i = rot % n;
-        for (uint32_t k = 0; k < n; ++k) {
-            noc_async_read_page(base + i, acc_v, pv + i * tb);
-            i = (i + 1 == n) ? 0 : i + 1;
-        }
-    }
+    // 1. q first (QK^T needs it; V is only needed for PV), then the V chunk (rotated start, see ex_attn_reader.cpp)
     cb_reserve_back(cb_q, RQ * Ht);
     const uint32_t pq = get_write_ptr(cb_q);
     if (c == 0) {
         const auto acc_q = TensorAccessor(ta_q, q_addr, tb);
         for (uint32_t i = 0; i < RQ * Ht; ++i) {
-            noc_async_read_page(4 * h * Ht + i, acc_q, pq + i * tb);
+            noc_async_read_page((4 * h + qr0) * Ht + i, acc_q, pq + i * tb);
         }
         noc_async_read_barrier();
         // the rectangle includes this core: write its own q in place (same address) and set its own flag too.
@@ -84,25 +77,34 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_q);
         *s = 1;
         noc_semaphore_set_multicast_loopback_src(sem_q, ms, C);
-    } else {
-        noc_async_read_barrier();
+    }
+    const auto acc_v = TensorAccessor(ta_v, v_addr, tbv);
+    cb_reserve_back(cb_v, KC * Ht);
+    {
+        const uint32_t n = KC * Ht, base = (h * St + kt0) * Ht, pv = get_write_ptr(cb_v);
+        uint32_t i = rot % n;
+        for (uint32_t k = 0; k < n; ++k) {
+            noc_async_read_page(base + i, acc_v, pv + i * tbv);
+            i = (i + 1 == n) ? 0 : i + 1;
+        }
     }
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_q), 1);
-    cb_push_back(cb_v, KC * Ht);
     cb_push_back(cb_q, RQ * Ht);
+    noc_async_read_barrier();
+    cb_push_back(cb_v, KC * Ht);
 
     // 2. partials to the combiners
     for (uint32_t r = 0; r < RQ; ++r) {
         for (uint32_t j = 0; j < Ht; ++j) {
-            const uint32_t k = r * 2 + j / NJ;
+            const uint32_t k = r * CPR + j / NJ;
             cb_wait_front(cb_o, 1);
-            noc_async_write(get_read_ptr(cb_o), get_noc_addr(cx[k], cy[k], co_base + (c * NJ + j % NJ) * tb), tb);
+            noc_async_write(get_read_ptr(cb_o), get_noc_addr(cx[k], cy[k], co_base + (c * NJ + j % NJ) * tbo), tbo);
             noc_async_writes_flushed();
             cb_pop_front(cb_o, 1);
         }
         cb_wait_front(cb_mo, 1);
         cb_wait_front(cb_lo, 1);
-        for (uint32_t k = r * 2; k < r * 2 + 2; ++k) {
+        for (uint32_t k = r * CPR; k < (r + 1) * CPR; ++k) {
             noc_async_write(get_read_ptr(cb_mo), get_noc_addr(cx[k], cy[k], cm_base + c * tb), tb);
             noc_async_write(get_read_ptr(cb_lo), get_noc_addr(cx[k], cy[k], cl_base + c * tb), tb);
         }
@@ -124,10 +126,10 @@ void kernel_main() {
         cb_push_back(cb_cm, C);
         cb_push_back(cb_cl, C);
         cb_push_back(cb_co, C * NJ);
-        const auto acc_o = TensorAccessor(ta_o, o_addr, tb);
+        const auto acc_o = TensorAccessor(ta_o, o_addr, get_tile_size(cb_out));
         for (uint32_t j = 0; j < NJ; ++j) {
             cb_wait_front(cb_out, 1);
-            noc_async_write_page(out_tile0 + j, acc_o, get_read_ptr(cb_out));
+            noc_async_write_page(out_tile0 + j, acc_o, get_read_ptr(cb_out));  // cb_out: bf16
             noc_async_writes_flushed();
             cb_pop_front(cb_out, 1);
         }

@@ -28,6 +28,9 @@ KV_CONNS = int(os.environ.get("PI07_KV_CONNS", "2"))
 # PI07_KV_FILL=1: the L1 K/V the expert reads are [prefix | suffix] buffers; each step fills its suffix rows in place
 # (ttnn.fill_cache) instead of concatenating the whole prefix K/V per layer per step
 KV_FILL = os.environ.get("PI07_KV_FILL", "1") == "1"
+# PI07_KV_BF8=1: the denoise chips keep the prefix K/V (and each step's suffix K/V) in bf8: half the L1 and half the
+# attention kernel's K/V reads (actions PCC unchanged); the received bf16 K/V are typecast once per inference
+KV_BF8 = os.environ.get("PI07_KV_BF8", "1") == "1"
 _FIFO = 4096 * 4  # socket FIFO: direct-write sockets use it only for the handshake
 
 
@@ -60,6 +63,8 @@ class Pi07Pipeline16:
         ]
         self.dt = -1.0 / cfg.num_steps
         self.l1_kv = l1_kv
+        # bf8 needs the fused q/k kernel, which writes the suffix K/V rows in the buffer's dtype
+        self.kv_dtype = ttnn.bfloat8_b if (KV_BF8 and l1_kv and KV_FILL and self.stages[0].fused_qk) else ttnn.bfloat16
         self._built = False
 
     # ------------------------------------------------------------ inputs
@@ -70,8 +75,11 @@ class Pi07Pipeline16:
         if not self._built:
             self.inp = self.prefix.prepare_inputs(images, tokens, token_mask, state, noise)
             self.sinp = [
-                {k: TtPi07.upload(h[k], m) for k in ("suffix_mask", "suffix_rope", "suffix_rope_fused")}
-                for m in self.dmeshes
+                {
+                    k: TtPi07.upload(h[k], m, st.input_dtype(k))
+                    for k in ("suffix_mask", "suffix_rope", "suffix_rope_fused")
+                }
+                for m, st in zip(self.dmeshes, self.stages)
             ]
             self.x_t = ttnn.from_torch(
                 x0, ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.dmeshes[0], memory_config=ttnn.L1_MEMORY_CONFIG
@@ -119,7 +127,10 @@ class Pi07Pipeline16:
                 for w in (0, 1):
                     ttnn.experimental.recv_direct_async(self.kv_recv[c][j][w], self.kv_socks[c][w][1])
                     if self.l1_kv and KV_FILL:
-                        ttnn.fill_cache(self.kvs[c][j][w], self.kv_recv[c][j][w], 0, update_idx=0)
+                        src = self.kv_recv[c][j][w]
+                        if self.kv_dtype != ttnn.bfloat16:  # fill_cache needs matching dtypes
+                            src = ttnn.typecast(src, self.kv_dtype, memory_config=ttnn.L1_MEMORY_CONFIG)
+                        ttnn.fill_cache(self.kvs[c][j][w], src, 0, update_idx=0)
                     elif self.l1_kv:
                         ttnn.copy(self.kv_recv[c][j][w], self.kvs[c][j][w])
 
@@ -156,8 +167,8 @@ class Pi07Pipeline16:
                     for w in (0, 1)
                 ]
             )
-            spec = lambda shape, bt=ttnn.BufferType.DRAM: ttnn.TensorSpec(  # noqa: E731
-                shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, ttnn.TensorMemoryLayout.INTERLEAVED, None, bt
+            spec = lambda shape, bt=ttnn.BufferType.DRAM, dt=ttnn.bfloat16: ttnn.TensorSpec(  # noqa: E731
+                shape, dt, ttnn.TILE_LAYOUT, ttnn.TensorMemoryLayout.INTERLEAVED, None, bt
             )
             # the socket writes the receive buffer with the sender's (DRAM) layout; the per-layer copies the
             # denoise steps read can live in L1
@@ -167,7 +178,10 @@ class Pi07Pipeline16:
             if self.l1_kv:
                 self.kvs.append(
                     [
-                        tuple(ttnn.allocate_tensor_on_device(spec(kv_l1, ttnn.BufferType.L1), m) for _ in (0, 1))
+                        tuple(
+                            ttnn.allocate_tensor_on_device(spec(kv_l1, ttnn.BufferType.L1, self.kv_dtype), m)
+                            for _ in (0, 1)
+                        )
                         for _ in range(n)
                     ]
                 )
