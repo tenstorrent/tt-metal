@@ -2,7 +2,7 @@
 
 Order o634, user msgs 4379 / 4386. Users always come first on this box. Nothing of sulphur's is changed.
 
-## State (04:20 EST 12-09, run 6139): set-up chain running, HOLD until 05:30 EST, no device job yet
+## State (03:57 EST 12-09, run 6139): set-up chain running, HOLD until 05:30 EST, no device job yet
 
 - Sulphur answered (a)-(e) in its task 9933 record (reply note ca7717b46be2a521; permission note c2cd9d8bcfab41ac):
   folder `/srv/ltx/smarton/fasth3-f202` (300 G cap); weights read in place, read-only, from
@@ -15,13 +15,13 @@ Order o634, user msgs 4379 / 4386. Users always come first on this box. Nothing 
 - Set-up chain `setup1598.sh` (detached under `ttp lock f202`, started 03:48 EST; log
   `tt-project/state/runs/6139/setup1598.log`, rc `tt-project/state/runs/6139/setup1598.rc`): small stage 78 s, build
   copy + venv done at 232 s, IMPORT_OK (ttnn from the copied build), links 9 of 9 Flash files and 80 of 80 base files
-  (0 of the lists missing), `SHA_OK flash: 9 files`. At 04:20 EST it was on the base sha256 (text encoder, nice 19, idle
+  (0 of the lists missing), `SHA_OK flash: 9 files`. At 03:57 EST it was on the base sha256 (text encoder, nice 19, idle
   io class); then ROUTE, `SETUP_PROOF_READY`, the base transformer's sha256, `SETUP_OK`. Each step has its DONE marker
   on the box: a second start resumes. Exit codes: 2 small, 3 build or venv, 4 import, 5 link, 6 sha, 7 route, 8
   transformer sha.
 - HOLD (coordinator update 03:51 EST, sulphur's note 67fc3142407c9bc7): no broker submit on f202 or f302 before
   05:30 EST 12-09 (its boxes hold ErosMax warm for the owner's stream fix and proof). `tt-project/t1598/HOLD` (line 1
-  epoch 1796812200, line 2 why) makes `submit1598.sh check` and `submit` read BUSY until then. At 04:05 EST f202's
+  epoch 1796812200, line 2 why) makes `submit1598.sh check` and `submit` read BUSY until then. At 03:53 EST f202's
   broker held no FastH3 job (none was ever submitted); its only row was ltx-host's worker 525.
 - New this run: `setup1598.sh`, `chain1598.sh` (the proof batch as one detached chain, modelled on t1599's; `bash -n`
   and `ttp killscan` clean), the HOLD check in `submit1598.sh`, sulphur's rules in `READY.tmpl`.
