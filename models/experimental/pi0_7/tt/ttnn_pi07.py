@@ -477,14 +477,14 @@ class TtPi07:
             )
         return self._pc_cache[key]
 
-    def _linear(self, x, w, b=None, act=None, ck=None):
+    def _linear(self, x, w, b=None, act=None, ck=None, ex_mm=False):
         """act: a ttnn.UnaryOpType fused into the matmul (only on the sequence-parallel prefix shapes)."""
         pc = None
         kn = (w.shape[-2], w.shape[-1])
         mc = self._mc(x)
-        if x.shape[-2] == SUFFIX_ROWS and b is None and self.ex_shard and w.shape[-1] == self.ex_w:
+        if ex_mm and b is None and self.ex_shard and w.shape[-1] == self.ex_w:
             pc, mc = self._pc64(w.shape[-2], w.shape[-1], 40, grid=(8, 5)), self.ex_ws  # o / down: sharded stream
-        elif x.shape[-2] == SUFFIX_ROWS and b is None:  # weights read from L1 like more cores (48 vs 40)
+        elif ex_mm and b is None:  # weights read from L1 like more cores (48 vs 40)
             l1 = w.memory_config().buffer_type == ttnn.BufferType.L1
             pc = self._pc64(w.shape[-2], w.shape[-1], 48 if l1 else 40)
         elif self.sp and x.shape[-2] == self.sp_rows and b is None and kn in _SP_MM:
@@ -494,7 +494,7 @@ class TtPi07:
             w,
             bias=b,
             program_config=pc,
-            compute_kernel_config=ck or (self.ex_mm_cfg if x.shape[-2] == SUFFIX_ROWS else self.mm_cfg),
+            compute_kernel_config=ck or (self.ex_mm_cfg if ex_mm else self.mm_cfg),
             dtype=ttnn.bfloat16,
             memory_config=mc,
         )
@@ -596,7 +596,8 @@ class TtPi07:
 
     def _attention(self, x, L, rope, mask, kv_prefix=None, kv_only=False):
         cfg = self.cfg
-        qkv = self._linear(x, L["qkv"])
+        is_ex = kv_prefix is not None
+        qkv = self._linear(x, L["qkv"], ex_mm=is_ex)
         mc = self._mc(x)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             qkv,
@@ -636,7 +637,7 @@ class TtPi07:
             sc = ttnn.transformer.attention_softmax_(sc, head_size=int(cfg.query_pre_attn_scalar), attention_mask=mask)
             a = ttnn.matmul(sc, v, program_config=self._pc_pv(sc), compute_kernel_config=self.ex_mm_cfg, memory_config=mc)
             a = ttnn.reshape(a, (1, cfg.num_heads, q.shape[-2], cfg.head_dim))
-            o = self._linear(ttnn.experimental.nlp_concat_heads(a, memory_config=mc), L["o"])
+            o = self._linear(ttnn.experimental.nlp_concat_heads(a, memory_config=mc), L["o"], ex_mm=True)
             return o, kv
         sdpa = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=self.device.compute_with_storage_grid_size(),
@@ -669,7 +670,9 @@ class TtPi07:
     def _mlp(self, x, L):
         mc = self._mc(x)
         if L["upgate"] is not None:
-            return self._linear(ttnn.geglu(self._linear(x, L["upgate"]), memory_config=mc), L["down"])
+            return self._linear(
+                ttnn.geglu(self._linear(x, L["upgate"], ex_mm=True), memory_config=mc), L["down"], ex_mm=True
+            )
         g = self._linear(x, L["gate"], act=ttnn.UnaryOpType.GELU_TANH, ck=self.mlp_cfg)  # Gemma3: gelu_pytorch_tanh
         d = self._linear(ttnn.multiply(g, self._linear(x, L["up"], ck=self.mlp_cfg), memory_config=mc), L["down"])
         return self._all_reduce(d) if L["tp"] > 1 else d
