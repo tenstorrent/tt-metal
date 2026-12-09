@@ -2,10 +2,7 @@ name: "(SC4) Health check & Fabric Test"
 
 on:
   schedule:
-    - cron: "0 5 * * *" # 05:00 UTC daily: SC4 + SC1
-    # SC1 only (fabric ubench perf), so SC1 runs every 4h together with the 05:00 slot.
-    # Keep in sync with the sc4 job's `if:` below.
-    - cron: "0 1,9,13,17,21 * * *"
+    - cron: "0 5 * * *" # Runs every day at 5:00 AM UTC
   workflow_dispatch:
     inputs:
       sp-config:
@@ -46,7 +43,7 @@ jobs:
   fabric-sc4-tests:
     name: "SC4 Fabric Tests"
     needs: build-artifact
-    if: ${{ !cancelled() && needs.build-artifact.result == 'success' && contains(fromJSON('["", "all", "sc4"]'), inputs.sp-config || '') && (github.event_name != 'schedule' || github.event.schedule == '0 5 * * *') }}
+    if: ${{ !cancelled() && needs.build-artifact.result == 'success' && contains(fromJSON('["", "all", "sc4"]'), inputs.sp-config || '') }}
     secrets: inherit
     uses: ./.github/workflows/fabric-multihost-exabox-impl.yaml
     with:
