@@ -69,8 +69,15 @@ What is judged: HyperFlow Flash (VideoRebirthAI/hyperflow-h3-flash, fl2va_bf16) 
   on14 `flashon-t1584-14`, off14 `flashoff-t1584-14`: 14 s 1344x768, 768x1344, 1536x672 (1 job an arm; start only
   with 2 jobs left). 4 jobs in all; a job stopped by a preempt or kill with no new row clip does not count (twice).
 - `run1584.sh ... check` passed for both plans; the off label shows MINIMAX_H3_AGMM_TABLE_FLOOR=0 in its load keys.
-- Broker read 00:26 EST: nothing running or queued (task 1577's jobs 350 and 357 ended).
-- Chain: `ttp detach chain1584 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1584/chain1584.sh 632e733c6260`;
+- Broker read about 00:24 EST: nothing running or queued (task 1577's jobs 350 and 357 ended).
+- First launch (detach name chain1584) was refused at the submit by `bin/fasth3-blx04-last-resort` (rc 75: blx04 is
+  the last resort, set FASTH3_BLX04_REASON). One exabox read at about 00:26 EST (bh_wan_machines: 5 nodes drained,
+  2 allocated, 1 idle, 10 jobs pending, 1 running) agreed with the coordinator's 00:13 EST order, so the chain sets
+  FASTH3_BLX04_REASON (line 15) and was started again as detach name `chain1584r` (pid 233703); I stopped my own
+  first chain by pid (its `chain1584.rc` reads 143).
+- blx04 job 359 (arm on15) submitted 00:27 EST. Wait check:
+  `ttp detach --check tt-project/state/runs/6003/chain1584r.rc`.
+- Chain: `ttp detach chain1584r --idle-ok "waits on the blx04 broker" -- bash tt-project/t1584/chain1584.sh 632e733c6260`;
   log `tt-project/t1584/chain1584.log`, jobs `chain1584.results`, end file
   `/home/smarton/fasth3/data/t1526/RESULT-1584.txt` (last line `CHAIN1584 DONE`).
 

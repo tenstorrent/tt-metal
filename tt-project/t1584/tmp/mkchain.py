@@ -93,5 +93,12 @@ rep(
     """  echo "jobs counted: $(ran_all) of $CAP; not counted (no new clip): $(free | grep -vx none | paste -sd' ' -)"
 """,
 )
+rep(
+    "set -o pipefail\n",
+    """set -o pipefail
+# blx04 is the last resort (bin/fasth3-blx04-last-resort): why these jobs run here and not on exabox.
+export FASTH3_BLX04_REASON="${FASTH3_BLX04_REASON:-coordinator order of 00:13 EST 12-09 (turn 6005.7): exabox bh_wan_machines has no free node; read about 00:26 EST: 5 drained, 2 allocated, 1 idle with 10 jobs pending}"
+""",
+)
 open(sys.argv[2], "w").write(s)
 print("ok")

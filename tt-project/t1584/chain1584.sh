@@ -11,6 +11,8 @@
 # /home/smarton/fasth3/data/t1526/RESULT-1584.txt, last line `CHAIN1584 DONE`.
 #   ttp detach chain1584 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1584/chain1584.sh 632e733c6260
 set -o pipefail
+# blx04 is the last resort (bin/fasth3-blx04-last-resort): why these jobs run here and not on exabox.
+export FASTH3_BLX04_REASON="${FASTH3_BLX04_REASON:-coordinator order of 00:13 EST 12-09 (turn 6005.7): exabox bh_wan_machines has no free node; read about 00:26 EST: 5 drained, 2 allocated, 1 idle with 10 jobs pending}"
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1526; P=/home/smarton/fasth3/tt-metal/tt-project
 N=chain1584; MAXJOBS=2; CAP=${CHAIN1584_CAP:-4}; OPT=-; PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 HEAD=$(cat $R/tree-$(echo "${1:?head commit}" | cut -c1-12)/COMMIT 2>/dev/null)
