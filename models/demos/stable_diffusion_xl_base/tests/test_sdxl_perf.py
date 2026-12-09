@@ -129,25 +129,24 @@ DEVICE_PERF_EXPECTATIONS = {
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "vae_decode_1024x1024": {
-        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (561.13M..561.89M), after #67892
-        # (Welford group_norm normalizes all groups in a tile at once); was 643.67M
+        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (561.13M..561.89M)
         "wormhole": 561_509_000,
-        # mean of 2 scheduled bh_p150 runs 2026-12-08..12-09 on 2 VMs (207.91M..208.01M), after #67892; was 250.56M
+        # mean of 2 scheduled bh_p150 runs 2026-12-08..12-09 on 2 VMs (207.91M..208.01M)
         "blackhole": 207_959_000,
     },
     "vae_decode_512x512": {
-        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (137.484M..137.484M), after #67892; was 158.90M
+        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (137.484M..137.484M)
         "wormhole": 137_484_000,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "vae_encode_1024x1024": {
-        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (265.39M..265.66M), after #67892; was 316.52M
+        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (265.39M..265.66M)
         "wormhole": 265_525_000,
-        # mean of 2 scheduled bh_p150 runs 2026-12-08..12-09 on 2 VMs (109.15M..109.16M), after #67892; was 134.87M
+        # mean of 2 scheduled bh_p150 runs 2026-12-08..12-09 on 2 VMs (109.15M..109.16M)
         "blackhole": 109_156_000,
     },
     "vae_encode_512x512": {
-        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (63.76M..63.84M), after #67892; was 77.04M
+        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (63.76M..63.84M)
         "wormhole": 63_800_000,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },

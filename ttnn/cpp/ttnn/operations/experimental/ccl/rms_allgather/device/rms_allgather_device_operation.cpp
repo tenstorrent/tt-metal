@@ -244,7 +244,7 @@ tt::tt_metal::TensorSpec RMSAllGatherDeviceOperation::compute_output_specs(
     // Keep the input's padded width even when the output shard grid is wider than the tensor (e.g. 24 x 96 over
     // 2048): that grid padding is not tensor padding, and consumers such as the gather_in0 ring matmul derive it from
     // the shard spec. Since tensor_layout_from_padded_shape keeps a 2D-sharded TILE tensor's given width padding,
-    // padding to shard width x cores here made the output's padded K (2304) disagree with the weight's (2048).
+    // padding to shard width x cores here would make the output's padded K (2304) disagree with the weight's (2048).
 
     auto mem_config = args.output_mem_config;
 
