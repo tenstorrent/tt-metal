@@ -86,6 +86,8 @@ PLAN = [x for x in os.environ.get("T1205_PLAN", "e").split(",") if x]
 CASES = json.loads(Path(os.environ["T1205_CASES"]).read_text())
 FRAMES = 243  # each clip sets REQUEST["num_frames"] from its plan token
 REQUEST = dict(num_frames=FRAMES, height=768, width=1344)
+CANVAS = (REQUEST["width"], REQUEST["height"])  # (width, height) of a plan token that names no canvas
+RUNG_E243 = 77824  # the rung of a 243-frame first + last clip at 1344x768: a canvas of as many tokens reads the same
 SEEDS = (44,)
 TIMES = ROOT / "times.json"
 ATTRS = (
@@ -109,14 +111,18 @@ ATTRS = (
 )
 
 
-TOKEN = re.compile(r"(w)?(h|l)?(ex4|mo|sc1)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44|45)")
+TOKEN = re.compile(
+    r"(w)?(h|l)?(ex4|mo|sc1)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44|45)"
+    r"(?:-c(\d+)x(\d+))?"  # t1633: an optional canvas, -c<width>x<height>; without it 1344x768 and every name as before
+)
 COLD_S = {107: 60.0, 124: 70.0, 243: 110.0, 362: 170.0}  # time a first clip of its kind must still have
 WARM_S = {107: 14.0, 124: 16.0, 243: 30.0, 362: 50.0}
 
 
 def _plan():
     """One dict per plan token: a clip (scene, frame count, forwards, `e`, seed, joined by dashes; a leading `w` marks
-    its warm-up, a leading `h` the HyperFlow clip) or a swap (swaph, swapf, ov32, ov64)."""
+    its warm-up, a leading `h` the HyperFlow clip; a trailing -c<width>x<height> its canvas, e.g.
+    wex4s-n243-f6-e-s44-c1536x672) or a swap (swaph, swapf, ov32, ov64)."""
     todo, arm = [], ""
     for tok in PLAN:
         if tok in ("ov32", "ov64"):  # t1633: the decode's tile overlap from here on; the clips after it carry the arm
@@ -139,7 +145,13 @@ def _plan():
             mode=m.group(6),
             seed=int(m.group(7)),
             name=f"{MODEL}{arm}-{tok}",
+            canvas=(int(m.group(8)), int(m.group(9))) if m.group(8) else None,  # (width, height); None: 1344x768
+            cv=f"-c{m.group(8)}x{m.group(9)}" if m.group(8) else "",  # in the names of the clip's noise and time
         )
+        if c["canvas"]:  # the tree snaps a canvas it does not keep to another one without a word
+            cw, ch = c["canvas"]
+            kept = pm.resolve_canvas_size(cw, ch)  # (height, width)
+            assert kept == (ch, cw), f"{tok}: the tree makes {kept[1]}x{kept[0]} of this canvas"
         ok = {
             "hyperflow": c["forwards"] == 8,
             "lightx2v": c["forwards"] == 4,
@@ -489,11 +501,23 @@ def _save_noise(seed, out, kw, kind):
     return sums
 
 
+def _cover(picture, canvas):
+    """A picture for a plan token's canvas (width, height): scaled to cover it and centre-cropped (LANCZOS), in memory,
+    with the sizes the tree's own cover crop takes. No canvas, or a picture of the canvas's size: the picture itself."""
+    if picture is None or canvas is None or picture.size == tuple(canvas):
+        return picture
+    w, h = canvas
+    k = max(w / picture.width, h / picture.height)
+    big = picture.resize((max(w, round(picture.width * k)), max(h, round(picture.height * k))), Image.LANCZOS)
+    left, top = (big.width - w) // 2, (big.height - h) // 2
+    return big.crop((left, top, left + w, top + h))
+
+
 def _render(pipeline, c, req, image, first, last):
     seed, name, mode, scene, forwards = c["seed"], c["name"], c["mode"], c["scene"], c["forwards"]
     req.clear()
     req["seed"] = seed
-    req["kind"] = f"{scene}{mode}"
+    req["kind"] = f"{scene}{mode}{c['cv']}"  # a canvas has its own noise files: the same numbers in another shape
     steps, marks = [], {}
     t = time.perf_counter()
 
@@ -517,6 +541,25 @@ def _render(pipeline, c, req, image, first, last):
     video = out.video
     video = video.result() if hasattr(video, "result") else video
     video = np.ascontiguousarray(video)
+    canvas = None
+    if c["canvas"]:  # t1633: the clip is on the token's canvas and, with 1344x768's token count, in its rung
+        cw, ch = c["canvas"]
+        rung = (req.get("buckets") or [None])[-1]
+        assert video.shape[1:] == (ch * 3 // 2, cw), f"{name}: frames {video.shape}, not {cw}x{ch} yuv420p"
+        if (cw // 32) * (ch // 32) == (CANVAS[0] // 32) * (CANVAS[1] // 32) and mode == "e" and not LADDER:
+            assert c["frames"] != 243 or rung == RUNG_E243, f"{name}: rung {rung}, not {RUNG_E243}"
+        fitted = {} if mode == "t" else {"start": image} if mode == "a" else {"start": image, "last": last}
+        canvas = {
+            "width": cw,
+            "height": ch,
+            "pictures": "scaled to cover the canvas and centre-cropped (LANCZOS) by the driver, in memory",
+            "sha256_of_rgb": {part: hashlib.sha256(pic.tobytes()).hexdigest() for part, pic in fitted.items()},
+        }
+        if not c["warm"]:  # the pictures as the model got them, beside the clip: the measures read against these
+            for part, pic in fitted.items():
+                pic.save(ROOT / f"{name}.{part}.tmp.png")
+                os.replace(ROOT / f"{name}.{part}.tmp.png", ROOT / f"{name}.{part}.png")
+            canvas["files"] = {part: f"{name}.{part}.png" for part in fitted}
     wave = out.audio[0]
     rec = {
         "clip": name,
@@ -571,6 +614,8 @@ def _render(pipeline, c, req, image, first, last):
         "frames_sha256": hashlib.sha256(video.tobytes()).hexdigest(),
         "host": _host(),
     }
+    if canvas:  # a key of canvas tokens only: the record of a token without one is as before
+        rec["canvas"] = canvas
     (ROOT / "frames").mkdir(exist_ok=True)
     if not c["warm"]:  # a warm-up clip is no row: its lossless frames are not kept
         video.tofile(ROOT / "frames" / f"{name}.yuv.tmp")
@@ -662,7 +707,8 @@ def _run_plan(mesh_device):
     )
 
     image = Image.open(FRAME).convert("RGB")
-    assert image.size == (REQUEST["width"], REQUEST["height"]), f"{FRAME}: {image.size}"
+    plain = any(not c["swap"] and not c["canvas"] for c in todo)  # a canvas token fits the pictures itself (_cover)
+    assert not plain or image.size == (REQUEST["width"], REQUEST["height"]), f"{FRAME}: {image.size}"
     req = {}
     draw0 = pm.draw_request_latents
 
@@ -678,7 +724,7 @@ def _run_plan(mesh_device):
     last = None
     if any(c.get("mode") == "e" for c in todo):
         last = Image.open(END).convert("RGB")
-        assert last.size == (REQUEST["width"], REQUEST["height"]), f"{END}: {last.size}"
+        assert not plain or last.size == (REQUEST["width"], REQUEST["height"]), f"{END}: {last.size}"
     decode0 = pipeline._decode_video
     held = {}
 
@@ -726,7 +772,8 @@ def _run_plan(mesh_device):
                 seen.clear()  # the traces went with the old transformer
                 grids.clear()
                 continue
-            frames, kind = c["frames"], (c["model"], c["scene"], c["mode"], c["frames"], c["forwards"])
+            # t1633: the canvas is part of the kind, so a new canvas has its own warm-up clip and first-of-kind mark
+            frames, kind = c["frames"], (c["model"], c["scene"], c["mode"], c["frames"], c["forwards"], c["canvas"])
             assert c["model"] == live, f"{name}: the live model is {live}"
             if c["warm"]:
                 # rendered again in every process, before the first row clip of its kind that is still to make
@@ -734,14 +781,16 @@ def _run_plan(mesh_device):
                 for x in todo[i + 1 :]:
                     if x["swap"]:
                         break
-                    if not x["warm"] and (x["model"], x["scene"], x["mode"], x["frames"], x["forwards"]) == kind:
+                    xk = (x["model"], x["scene"], x["mode"], x["frames"], x["forwards"], x["canvas"])
+                    if not x["warm"] and xk == kind:
                         later.append(x)
                 if kind in seen or all((ROOT / f"{x['name']}.mp4").exists() for x in later):
                     continue
             elif (ROOT / f"{name}.mp4").exists():
                 continue
             REQUEST["num_frames"] = frames
-            key = f"clip_s_{SHORT[c['model']]}n{frames}_f{c['forwards']}_{c['mode']}"
+            REQUEST["width"], REQUEST["height"] = c["canvas"] or CANVAS
+            key = f"clip_s_{SHORT[c['model']]}n{frames}_f{c['forwards']}_{c['mode']}{c['cv'].replace('-', '_')}"
             # the first clip of a process compiles or loads every program: it starts with whatever time is left
             need = (
                 40.0
@@ -753,7 +802,7 @@ def _run_plan(mesh_device):
             if _left() < need:
                 raise OutOfTime(f"{name}: {_left():.0f} s left, the clip needs about {need:.0f} s")
             c["first_of_kind"], c["first_of_grid"] = kind not in seen, (c["model"], c["forwards"]) not in grids
-            clip_s = _render(pipeline, c, req, image, rendered == 0, last)
+            clip_s = _render(pipeline, c, req, _cover(image, c["canvas"]), rendered == 0, _cover(last, c["canvas"]))
             rendered += 1
             if not (c["warm"] or c["first_of_kind"]):
                 _set_time(key, clip_s)

@@ -37,12 +37,19 @@
 # In the code SP is the ARM and DN the BASE (names kept from qual1488.sh). One fasth3-cpu process at a time. A rerun
 # skips every output that is there; a failed tool logs "FAILED <what>" and the script goes on (exit 1 at the end).
 # Warm clips (w*) are never read. No VBench here: fasth3-score.
+# T1633_CANVAS=c1536x672 (fl10 only): the clips of a plan token with that canvas suffix, <prefix>-<case>-s<seed>-c1536x672.
+# The tools then run through canvas1633.py beside this file (frame size and boxes follow the canvas: its header has the
+# reading of every line), the pictures are the ones the clips were given (<clip>.start.png, .last.png of the base arm's
+# folder, else fitted here from the 1344x768 ones), and every output carries the suffix: <root>/view-<canvas>/,
+# <root>/post/<ARM>-vs-<BASE>-<canvas>/, QUAL-<ARM>-vs-<BASE>-<canvas>.txt. Unset: nothing changes.
 # Launch: T1633_CASE=mos-n243-f6-t ttp detach --cores 4 qual1633a -- bash tt-project/t1633/qual1633.sh fl1633a fl1633a0
 set -u
 [ $# -ge 2 ] || { echo "usage: [T1633_CASE=ex4s-n243-f6-e|mos-n243-f6-t] qual1633.sh <ARM label> <BASE label>   (or <name>=<label>[/<clip prefix>]:<f4|f6|f8> for each)"; exit 2; }
 CASE=${T1633_CASE:-ex4s-n243-f6-e}
 [[ $CASE =~ ^(ex4s-(n243|n124|n362)-(f[468])-e|mos-(n243|n124|n362)-(f[468])-t)$ ]] || { echo "T1633_CASE: ex4s-n243-f6-e (fl10) or mos-n243-f6-t (tx10), not $CASE"; exit 2; }
 SCN=${CASE%%-*}; KIND=${CASE##*-}; N=${BASH_REMATCH[2]}${BASH_REMATCH[4]}; CF=${BASH_REMATCH[3]}${BASH_REMATCH[5]}
+CANVAS=${T1633_CANVAS:-}; CS=${CANVAS:+-$CANVAS}
+[ -z "$CANVAS" ] || { [[ $CANVAS =~ ^c[1-9][0-9]*x[1-9][0-9]*$ ]] && [ "$KIND" = e ]; } || { echo "T1633_CANVAS: c<width>x<height> (the fl10 cell only), not $CANVAS"; exit 2; }
 H=$(cd "$(dirname "$0")" && pwd)
 spec() { case $1 in *=*) echo "$1" ;; *) echo "$1=$1:$CF" ;; esac; }     # a label alone: its own name and prefix, the case's forwards
 arm() { [[ $1 =~ ^[a-z][a-z0-9]*=[a-z0-9-]+(/[a-z0-9-]+)?:f[468]$ ]] || { echo "arm: <label> (letters and digits) or <name>=<label>[/<clip prefix>]:<f4|f6|f8>, not $1"; exit 2; }; }
@@ -64,12 +71,14 @@ M5=$T/t1345/measure1345.py
 PULSE=$T/t1438/pulse1432.py                  # task 1432's file (same sha256 as its branch); its worktree is gone
 FR=/home/smarton/fasth3/data/t1444/frames    # ex4-first.png, ex4-last.png: the pictures the jobs were given
 ROOT=${T1633_ROOT:-/home/smarton/fasth3/data/t1633}
-OUT=$ROOT/view
-R=$ROOT/post/$SP-vs-$DN
-TAB=$ROOT/post/QUAL-$SP-vs-$DN.txt
+OUT=$ROOT/view$CS
+R=$ROOT/post/$SP-vs-$DN$CS
+TAB=$ROOT/post/QUAL-$SP-vs-$DN$CS.txt
 F=fx
 ONLY=${QUAL_ONLY:-}
 BOX=100,330,320,240
+P1=$FR/ex4-first.png; P2=$FR/ex4-last.png; RUN=("$PY" -I)   # the two pictures and the way a tool is run: T1633_CANVAS replaces them below
+SHEETS="quills:240,280,240,90 eyes:280,340,180,90 chest:280,480,180,110"
 FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 X8='lutrgb=r=min(val*8\,255):g=min(val*8\,255):b=min(val*8\,255),format=yuv420p'
 DIFF="format=gbrp,tblend=all_mode=difference,$X8"
@@ -80,7 +89,7 @@ case $N in n124) TF=8,24,60,120 ;; n243) TF=8,24,60,120,180,235 ;; *) TF=8,24,60
 for a in "$SP=$SPL" "$DN=$DNL"; do
     nm=${a%%=*}; lf=${a#*=}; lp=${lf%%:*}; lb=${lp%%/*}; px=${lp#*/}; f=${lf##*:}; mkdir -p "$OUT/$nm/frames"   # px = lb without a /
     for s in 44 42 43; do
-        b=$px-$SCN-$N-$f-$KIND-s$s; dst=$nm-$SCN-$N-$F-$KIND-s$s
+        b=$px-$SCN-$N-$f-$KIND-s$s$CS; dst=$nm-$SCN-$N-$F-$KIND-s$s
         for e in json rows.npy mp4; do [ -e "$ROOT/out/$lb/$b.$e" ] && ln -sfn "$ROOT/out/$lb/$b.$e" "$OUT/$nm/$dst.$e"; done
         for e in yuv audio.npy; do [ -e "$ROOT/out/$lb/frames/$b.$e" ] && ln -sfn "$ROOT/out/$lb/frames/$b.$e" "$OUT/$nm/frames/$dst.$e"; done
     done
@@ -90,6 +99,20 @@ exec 8>&-    # give an inherited fasth3-cpu lock back: each command below takes 
 mkdir -p "$R"/{clips,fr,first,steps,method,cadence,pf-fur,bands,dark,flicker,pulse,pulsew,crisp,bg,bgviz,sway,look,log,tmp/exp} "$(dirname "$TAB")" || exit 3
 fail=0
 qual_log() { echo "$(TZ=America/Toronto date '+%F %T') $*" | tee -a "$R/log/qual.log"; }
+if [ -n "$CANVAS" ]; then   # the tools through canvas1633.py, the pictures as the clips were given them
+    CV=("$PY" -I "$H/canvas1633.py" "$CANVAS"); RUN=("${CV[@]}" run); mkdir -p "$R/pic" || exit 3
+    "${CV[@]}" boxes > "$R/tmp/canvas.json" && mv "$R/tmp/canvas.json" "$R/canvas.json" || { echo "canvas1633.py: no boxes for $CANVAS"; exit 2; }
+    SHEETS=$("${CV[@]}" sheets)
+    lp=${DNL%%:*}; lb=${lp%%/*}; px=${lp#*/}
+    for w in start:first last:last; do
+        o=$R/pic/${w%%:*}.png; [ -s "$o" ] && continue
+        src=$(ls "$ROOT/out/$lb/$px-$SCN-$N-"*"-$KIND-s"[0-9]*"$CS.${w%%:*}.png" 2> /dev/null | head -n 1)
+        if [ -n "$src" ]; then cp "$src" "$o" && qual_log "picture ${w%%:*}: the driver's $src"
+        else "${CV[@]}" fit "$FR/ex4-${w#*:}.png" "$o" && qual_log "picture ${w%%:*}: fitted here from $FR/ex4-${w#*:}.png (none of the driver's in $ROOT/out/$lb)"; fi
+    done
+    P1=$R/pic/start.png; P2=$R/pic/last.png; PIC=$P1
+    [ -s "$P1" ] && [ -s "$P2" ] || { echo "no pictures for $CANVAS in $R/pic"; exit 3; }
+fi
 
 # so <kind> <out> <command...>: the command's stdout is the output.
 # fo <kind> <out> <command...>: the command writes the file itself, at the argument that holds @TMP@.
@@ -112,7 +135,7 @@ fo() {
 raw() {  # raw <clip name>: the one export line of every clip (measure1345.py export --arms raw) -> clips/<name>-raw.mp4
     local n=$1 t=$SECONDS
     [ -s "$R/clips/$n-raw.mp4" ] && return 0
-    "$CPU" "$PY" -I "$M5" export "$R/fr/$n.yuv" "$FR/ex4-first.png" "$R/tmp/exp" --arms raw >> "$R/log/export.log" 2>&1 </dev/null \
+    "$CPU" "${RUN[@]}" "$M5" export "$R/fr/$n.yuv" "$P1" "$R/tmp/exp" --arms raw >> "$R/log/export.log" 2>&1 </dev/null \
         && [ -s "$R/tmp/exp/$n-raw.mp4" ] && mv "$R/tmp/exp/$n-raw.mp4" "$R/clips/$n-raw.mp4" && { qual_log "ok export $n $((SECONDS - t))s"; return 0; }
     rm -f "$R/tmp/exp/$n-raw.mp4"; qual_log "FAILED export $n"; fail=1; return 1
 }
@@ -176,24 +199,24 @@ for s in 44 42 43; do
     for a in "$DN" "$SP"; do ln -sf "$OUT/$a/frames/$a-$k.yuv" "$R/fr/$a-$k.yuv"; ln -sf "$OUT/$a/frames/$a-$k.audio.npy" "$R/fr/$a-$k.aud.npy"; done
     so first "$R/first/$k.json" "$CPU" "$PY" -I -c "$FIRST" "$OUT/$DN/$d" "$OUT/$SP/$p"
     # frame steps (line 8's hitch), frame 0 and the last frame against the pictures (line 7); D against itself, sparse against D
-    first=$FR/ex4-first.png; last=-
-    case $req in *-t) first=- ;; *-e) last=$FR/ex4-last.png ;; esac
-    fo steps "$R/steps/$d.json" "$CPU" "$PY" -I "$T/t1429/steps1429.py" rows @TMP@ "$R/fr/$d.yuv" "$R/fr/$d.yuv" "$first" "$last"
-    fo steps "$R/steps/$p.json" "$CPU" "$PY" -I "$T/t1429/steps1429.py" rows @TMP@ "$R/fr/$d.yuv" "$R/fr/$p.yuv" "$first" "$last"
+    first=$P1; last=-
+    case $req in *-t) first=- ;; *-e) last=$P2 ;; esac
+    fo steps "$R/steps/$d.json" "$CPU" "${RUN[@]}" "$T/t1429/steps1429.py" rows @TMP@ "$R/fr/$d.yuv" "$R/fr/$d.yuv" "$first" "$last"
+    fo steps "$R/steps/$p.json" "$CPU" "${RUN[@]}" "$T/t1429/steps1429.py" rows @TMP@ "$R/fr/$d.yuv" "$R/fr/$p.yuv" "$first" "$last"
     raw "$d" && raw "$p" || continue
     cd=$R/clips/$d-raw.mp4; cp=$R/clips/$p-raw.mp4
     for n in "$d" "$p"; do
         c=$R/clips/$n-raw.mp4
         echo "$n|HyperFlow Flash ${n%%-*}|$(fw "${n%%-*}")|$c" > "$R/tmp/pulse.$n.list"
-        fo pulse "$R/pulse/$n.jsonl" "$CPU" "$PY" -I "$PULSE" read @TMP@ "$R/tmp/pulse.$n.list"
+        fo pulse "$R/pulse/$n.jsonl" "$CPU" "${RUN[@]}" "$PULSE" read @TMP@ "$R/tmp/pulse.$n.list"
         case $req in
             ex4s-*)
-                fo method "$R/method/$n-raw.json" "$CPU" "$PY" -I "$CHAT/method.py" "$PIC" @TMP@ "$c"
+                fo method "$R/method/$n-raw.json" "$CPU" "${RUN[@]}" "$CHAT/method.py" "$PIC" @TMP@ "$c"
                 so cadence "$R/cadence/$n-raw.txt" env T1419=1 "$CPU" "$PY" -I "$CHAT/cadence.py" "$c"
-                so pf-fur "$R/pf-fur/$n-raw.txt" env BOX=$BOX MARGIN=16 "$CPU" "$PY" -I "$CHAT/perframe.py" "$PIC" "$c"
+                so pf-fur "$R/pf-fur/$n-raw.txt" env BOX=$BOX MARGIN=16 "$CPU" "${RUN[@]}" "$CHAT/perframe.py" "$PIC" "$c"
                 so bands "$R/bands/$n-raw.txt" env MARGIN=16 "$CPU" "$PY" -I "$CHAT/bands.py" "$PIC" "$c"
                 so dark "$R/dark/$n-raw.txt" env T1419=1 "$CPU" "$PY" -I "$CHAT/dark.py" "$PIC" "$c"
-                so sway "$R/sway/$n-raw.txt" "$CPU" "$PY" -I "$T/t1577/sway.py" "$c" ;;
+                so sway "$R/sway/$n-raw.txt" "$CPU" "${RUN[@]}" "$T/t1577/sway.py" "$c" ;;
             mos-*)   # tx10: the pulse on the whole frame, held frames, the frame mean luma (dark.py's mean Y line; the picture it is given is not read)
                 fo pulsew "$R/pulsew/$n.json" "$CPU" "$PY" -I "$H/pulse1633.py" "$(dirname "$PULSE")" @TMP@ "$c"
                 so cadence "$R/cadence/$n-raw.txt" env T1419=1 "$CPU" "$PY" -I "$CHAT/cadence.py" "$c"
@@ -203,7 +226,7 @@ for s in 44 42 43; do
     case $req in
         ex4s-*) echo "$k $cd $cp" > "$R/tmp/bg.$k.pairs"
             fo bg "$R/bg/$k.jsonl" "$CPU" "$PY" -I "$T/t990/bgstab.py" --pairs "$R/tmp/bg.$k.pairs" --out @TMP@ --viz "$R/bgviz"
-            fo crisp "$R/crisp/$k.jsonl" "$CPU" "$PY" -I "$SC/crisp.py" "$PIC" @TMP@ "D=$cd" "P=$cp" ;;
+            fo crisp "$R/crisp/$k.jsonl" "$CPU" "${RUN[@]}" "$SC/crisp.py" "$PIC" @TMP@ "D=$cd" "P=$cp" ;;
         *)  echo "$k $cd $cp" > "$R/tmp/bg.$k.pairs"
             fo bg "$R/bg/$k.jsonl" "$CPU" "$PY" -I "$T/t990/bgstab.py" --pairs "$R/tmp/bg.$k.pairs" --out @TMP@ --viz "$R/bgviz"
             # tx10's flicker line: each clip on its own still area (the measure of t1538/flicker_own.py), base first
@@ -221,8 +244,8 @@ for s in 44 42 43; do
             fo page "$R/look/$k-page.mp4" "$CPU" ffmpeg -v error -y -threads 4 -i "$R/look/$k-pair.mp4" -i "$R/look/$d-diff.mp4" \
                 -i "$R/look/$p-diff.mp4" -filter_complex "[1:v][2:v]hstack=inputs=2,scale=1280:-2[x];[0:v][x]vstack=inputs=2" $X264 -an @TMP@
         case $req in
-            ex4s-*) for w in quills:240,280,240,90 eyes:280,340,180,90 chest:280,480,180,110; do
-                    fo crops "$R/look/$k-${w%%:*}.png" "$CPU" "$PY" -I "$SC/crops.py" @TMP@ "${w#*:}" 8,24,120 "start picture=$FR/ex4-first.png" "$(txtof "$DN")=$cd" "$(txtof "$SP")=$cp"
+            ex4s-*) for w in $SHEETS; do
+                    fo crops "$R/look/$k-${w%%:*}.png" "$CPU" "${RUN[@]}" "$SC/crops.py" @TMP@ "${w#*:}" 8,24,120 "start picture=$P1" "$(txtof "$DN")=$cd" "$(txtof "$SP")=$cp"
                 done ;;
             *)  for w in centre:576,264,192,240 left:150,250,240,200 right:950,250,240,200 ground:500,560,300,160; do
                     fo crops "$R/look/$k-${w%%:*}.png" "$CPU" "$PY" -I "$SC/crops.py" @TMP@ "${w#*:}" "$TF" "$(txtof "$DN")=$cd" "$(txtof "$SP")=$cp"
@@ -260,6 +283,7 @@ def text(p):
     except Exception:
         return ""
 
+CV = jload(f"{R}/canvas.json")   # T1633_CANVAS: canvas1633.py's boxes (None: the 1344x768 clips, nothing changes)
 CACHE = {}
 MISSED = {}   # seed -> the rows it misses
 LINES = {}    # rule line -> seed -> the HOLD / MISS / n/a of each of its rows
@@ -271,7 +295,7 @@ def clip(label, k):
         return CACHE[n]
     r = {}
     m = jload(f"{R}/method/{n}-raw.json") or {}
-    r["text"], r["leaves"] = m.get("static_text"), m.get("static_leaves")
+    r["text"], r["leaves"], r["still"] = m.get("static_text"), m.get("static_leaves"), m.get("static_still")
     pu = jlines(f"{R}/pulse/{n}.jsonl")
     if pu:
         r["pulse"] = (pu[-1].get("still") or {}).get("amp")
@@ -302,7 +326,7 @@ def clip(label, k):
         r[key] = s.get(key)
     for row in jlines(f"{R}/crisp/{k}.jsonl"):   # crisp.py: band c 'all' = frames 1..end (as crisprows.py)
         if row.get("label") == ("P" if label == SP else "D"):
-            for w in ("eyes", "quill", "head"):
+            for w in ("eyes", "quill", "head") if not CV else [x for x in ("eyes", "quill", "head", "frame") if x in row["win"]]:
                 v = [x for x in row["win"][w]["c"][1:] if x == x]
                 r["crisp_" + w] = sum(v) / len(v) if v else None
     for line in text(f"{R}/bands/{n}-raw.txt").splitlines():   # chat-run bands.py: finest = hair scale, mid = edge scale
@@ -314,7 +338,7 @@ def clip(label, k):
     return r
 
 FIRSTP = {os.path.basename(p)[:-5]: jload(p) for p in glob.glob(f"{R}/first/*.json")}
-WHY = {"text": "no method.py output", "leaves": "no method.py output", "pulse": "no pulse1432.py output", "held": "no cadence.py output",
+WHY = {"text": "no method.py output", "leaves": "no method.py output", "still": "no method.py output", "pulse": "no pulse1432.py output", "held": "no cadence.py output",
        "flick_own": "no flicker1633.py output", "flick_on_base": "no flicker1633.py output", "pulse_whole": "no pulse1633.py output",
        "max_over_median": "no steps1429.py output", "psnr_first_vs_start_picture": "no start picture in this request",
        "psnr_last_vs_last_picture": "no last picture in this request"}
@@ -421,18 +445,24 @@ def pulse(req):
     emit("2 PULSE still amp (pulse1432)", val(req, "pulse"), 4, "le", None, thr="seed not higher than B's", g="2 PULSE")
 
 def hedgehog(req, last):
-    emit("1 FLICKER static_text (method)", val(req, "text"), 3, "ratio", 1.03, thr="seed <= 1.03 x B", g="1 FLICKER")
-    emit("1 FLICKER static_leaves (method)", val(req, "leaves"), 3, "ratio", 1.03, thr="seed <= 1.03 x B", g="1 FLICKER")
+    if CV and not CV.get("text"):   # the two windows are not inside this canvas: each clip on its own still pixels
+        emit("1 FLICKER own still area (method)", val(req, "still"), 3, "ratio", 1.03, thr="seed <= 1.03 x B", g="1 FLICKER")
+    else:
+        emit("1 FLICKER static_text (method)", val(req, "text"), 3, "ratio", 1.03, thr="seed <= 1.03 x B", g="1 FLICKER")
+        emit("1 FLICKER static_leaves (method)", val(req, "leaves"), 3, "ratio", 1.03, thr="seed <= 1.03 x B", g="1 FLICKER")
     pulse(req)
     emit("3 HELD FRAMES % (cadence)", val(req, "held"), 1, "le", None, thr="seed not higher than B's", g="3 HELD FRAMES")
     for f in (8, 24, 120):
-        emit(f"4 FUR DETAIL frame {f} (perframe)", val(req, f"fur{f}"), 2, "gt", 0.10, thr="seed not lower than B by 0.10 or more", g="4 FUR DETAIL f8/f24/f120")
+        emit(f"4 DETAIL whole frame f{f} (perframe)" if CV and not CV.get("fur") else f"4 FUR DETAIL frame {f} (perframe)", val(req, f"fur{f}"), 2, "gt", 0.10, thr="seed not lower than B by 0.10 or more", g="4 FUR DETAIL f8/f24/f120")
     for nm, lab in (("hair", "hair scale (bands finest)"), ("edge", "edge scale (bands mid)")):
         for f in (8, 24, 120):
             emit(f"4 beside: {lab} f{f}", val(req, f"{nm}{f}"), 2, thr="posted: whole frame, 1.00 = start picture")
-    emit("5 THIN LINES eyes (crisp c, all)", val(req, "crisp_eyes"), 3, "gt", 0.10, thr="seed not lower than B by 0.10 or more", g="5 THIN LINES eyes")
-    emit("5 beside: quill (crisp c, all)", val(req, "crisp_quill"), 3)
-    emit("5 beside: head (crisp c, all)", val(req, "crisp_head"), 3)
+    if CV and not CV.get("eyes"):
+        emit("5 THIN LINES whole frame (crisp c, all)", val(req, "crisp_frame"), 3, "gt", 0.10, thr="seed not lower than B by 0.10 or more", g="5 THIN LINES whole frame")
+    else:
+        emit("5 THIN LINES eyes (crisp c, all)", val(req, "crisp_eyes"), 3, "gt", 0.10, thr="seed not lower than B by 0.10 or more", g="5 THIN LINES eyes")
+        emit("5 beside: quill (crisp c, all)", val(req, "crisp_quill"), 3)
+        emit("5 beside: head (crisp c, all)", val(req, "crisp_head"), 3)
     for f in (0, 8, 24, 120):
         emit(f"6 LUMA mean Y frame {f} (dark)", val(req, f"Y{f}"), 1, "abs", 1.0, thr="seed within 1.0 grey level of B", g="6 LUMA f0/f8/f24/f120")
     emit("7 LAST FRAME vs last picture dB", val(req, "psnr_last_vs_last_picture"), 2, "ge", 1.0, thr="seed not over 1.0 dB under B", g="7 LAST FRAME and frame 0")
@@ -497,6 +527,8 @@ if TEXT:
     print("Rule: /home/smarton/fasth3/private/flash/RULE-add-1633.txt (its tx10 lines with B = the base arm: still-area flicker of each clip on its own still area, pulse on the whole frame, held frames, frame mean luma; the background line; line 9 is by eye).")
 else:
     print("Rule: /home/smarton/fasth3/private/flash/RULE-add-1633.txt (lines 1-7 of RULE.txt with B = the base arm in the place of served, the background line, the known defects KD; line 9 is by eye).")
+if CV:
+    print(f"Canvas {CV['canvas'][0]}x{CV['canvas'][1]} (T1633_CANVAS; pictures: {R}/pic/): {CV['note']}")
 print("Cells are arm/base (B = the base arm). Every line is read per seed: '*' = that seed breaks the threshold against B's value of the same seed. The last column is the row's verdict")
 print("(MISS = 2 or 3 seeds break it; OPEN = too few seeds measured to say) and its three seeds. A rule line is all its rows: the LINES block under the rows has the per-seed read and the verdict of each line, and the arm's.")
 print("n/a = not computed, the reason at the end of its row ('pair not measured' = the case is missing in an arm or its first pass failed: the log).")

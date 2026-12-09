@@ -182,3 +182,42 @@ Next, in order:
 6. `ttp checks --target origin/ltx-rt`, `ttp push --detach`, `landed:` note, gap row, note to sulphur.
 7. Read the BALF results; land or table. FLASH-BEYOND rows 3 and 5; ledger #8560, #8577; o569; result.json.
 Lanes at 08:06 EST: c21u08 held by task 1634 (0 waiting), d30u08 held by Quad 15500 (0 waiting), f201 free.
+
+## Run 6252, state at the hand-off (08:45 EST 12-09, 8 compactions)
+
+Land head: 4b4bad81c4ce on `ttp/t1633-flash-linear-pins-balanced-matmul-pins-a-land` (worktree
+`/home/smarton/fasth3/data/t1633/land`, off origin/ltx-rt e6b750851e27, +93/-23, one commit).
+- Done on that head: CPU tests 84 passed; new test fails on the base (`1 failed`, AttributeError
+  `_balanced_pin_rows`, log `data/t1633/chain/failbase.log`); ponytail pass
+  (`state/runs/6252/ponytail.json`); `ttp slop --diff origin/ltx-rt..HEAD`: adds none.
+- Off value: `MINIMAX_H3_AGMM_MODE=accurate` at load. Serving reloads the Flash transformer and
+  re-warms the 77824 trace; no build.
+- Staged on both lanes (ledger #8651 yyz2-d30u08, #8652 yyz2-c21u08): `tree-4b4bad81c4ce`,
+  `tasks/t1633-land.env`, `tasks/t1633-landoff.env`.
+
+Proof job (update step 3): detached `proof1633` (run 6252, pid 1760654) took yyz2-c21u08 at
+08:41 EST; job log `data/t1633/chain/l91-134135.log`; rc file `state/runs/6252/proof1633.rc`.
+Check when it ended with rc 0:
+`python3 -I tt-project/t1633/check1633land.py /home/smarton/fasth3/data/t1633/out fl1633l-ex4s-n243-f6-e-s44=1130b80fcce284ad fl1633l-mos-n243-f6-t-s44=c126f1c4565da800 fl1633lo-ex4s-n243-f6-e-s44=2d24fdb520f8f854`
+(`PROOF pass` = first + last on equals the measured arm, text equals base, off value equals base).
+
+Open, in order:
+1. Read the proof (above). A fail: read the record lines, do not push.
+2. Canvases (update step 2): the selection takes 1536x672 and 768x1344 too (same rung 77824).
+   rsync the new `tt-project/t1633/drive_flash1633.py` to `<box>:/mnt/raid/smarton/fasth3-<short>/t1633/`
+   (box copies are the old driver), then one detached job a canvas:
+   `ttp detach canvA --idle-ok "waits on the lane lock" -- tt-project/t1633/proof1633.sh c 285 fl1633c wex4s-n243-f6-e-s44-c1536x672,ex4s-n243-f6-e-s44-c1536x672 t1633-land.env 285 fl1633co wex4s-n243-f6-e-s44-c1536x672,ex4s-n243-f6-e-s44-c1536x672 t1633-landoff.env`
+   (tag letter d for 768x1344 with labels fl1633d / fl1633do; proof1633.sh's own fetch uses the
+   default seeds, so fetch again: `T1633_BOX=<box> T1633_SEEDS=44 T1633_CANVAS=c1536x672 bash fetch1633.sh fl1633c fl1633c`
+   and the same for fl1633co), then `T1633_CANVAS=c1536x672 bash qual1633.sh fl1633c fl1633co`
+   -> `data/t1633/post/QUAL-fl1633c-vs-fl1633co-c1536x672.txt`. A canvas is in only if no rule line
+   misses; a canvas that misses or does not render: limit the selection (new head, new ponytail,
+   new proof) or leave it out by a follow-up. Untested: whether the pipeline renders these canvases.
+3. `ttp checks --target origin/ltx-rt --detach` in the land worktree, then `ttp push --detach`,
+   `ttp note "landed: ..."`, `bin/fasth3-gap-row`, `ttp note --to sulphur ...`.
+4. FLASH-BEYOND.txt rows 3 and 5; close ledger #8560, #8577, #8651, #8652 after the undo.
+
+Split arm BALF (yyz2-c21u08, loads 35-42): text 13.917 -> 13.665 s (0.252 s), first + last
+15.312 -> 15.081 s (0.230 s). Lands on neither cell: text misses line 2 pulse and line 6 luma on
+seeds 44, 42, 43; first + last misses line 2 on seeds 44 and 42. Pairs `fl1633b-*` / `fl1633b0-*`
+and `fl1633f-*` / `fl1633f0-*` under `data/t1633/out/`.
