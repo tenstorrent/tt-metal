@@ -158,9 +158,9 @@ inline void _llk_math_eltwise_binary_broadcast_scalar_phase_major_(const MathFid
     addr_mod_t {.srca = {.incr = ELTWISE_MATH_ROWS}, .srcb = {.incr = 0}, .dest = {.incr = ELTWISE_MATH_ROWS}, .fidelity = {.incr = 0, .clr = 0}}.set(ADDR_MOD_0);
     addr_mod_t {.srca = {.clr = 1}, .srcb = {.clr = 1}, .dest = {.clr = 1}, .fidelity = {.incr = fidelity.phase_increment, .clr = 0}}.set(ADDR_MOD_3);
 
-    constexpr std::uint32_t step_acc  = TT_OP_ELWMUL(p_elwise::CLR_NONE, 1, BCAST, ADDR_MOD_0, 0);
-    constexpr std::uint32_t phase_acc = TT_OP_ELWMUL(p_elwise::CLR_NONE, 1, BCAST, ADDR_MOD_3, 0);
-    constexpr std::uint32_t last      = TT_OP_ELWMUL(p_elwise::CLR_SRCAB_VLD, 1, BCAST, ADDR_MOD_3, 0);
+    constexpr std::uint32_t step_acc  = TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*dest_accum_en*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+    constexpr std::uint32_t phase_acc = TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*dest_accum_en*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
+    constexpr std::uint32_t last      = TT_OP_ELWMUL(p_elwise::CLR_SRCAB_VLD, 1 /*dest_accum_en*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
 
     if (acc_to_dest)
     {
@@ -181,12 +181,12 @@ inline void _llk_math_eltwise_binary_broadcast_scalar_phase_major_(const MathFid
 #pragma GCC unroll 8
                 for (std::uint32_t g = 0; g < GROUPS - 1; ++g)
                 {
-                    TTI_ELWMUL(p_elwise::CLR_NONE, 0, BCAST, ADDR_MOD_0, 0);
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*dest_accum_en*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
                 }
-                TTI_ELWMUL(p_elwise::CLR_NONE, 0, BCAST, ADDR_MOD_3, 0);
+                TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*dest_accum_en*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
             });
         ckernel_template temp(1, GROUPS, step_acc);
-        temp.set_start_op(TT_OP_REPLAY(0, GROUPS, 0, 0, 0, 0));
+        temp.set_start_op(TT_OP_REPLAY(0 /*start_idx*/, GROUPS, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
         temp.set_last_outer_loop_instr(last);
         temp.program_bank0_sw_cntl(instrn_buffer);
         return;
@@ -198,17 +198,18 @@ inline void _llk_math_eltwise_binary_broadcast_scalar_phase_major_(const MathFid
 #pragma GCC unroll 8
             for (std::uint32_t g = 0; g < GROUPS - 1; ++g)
             {
-                TTI_ELWMUL(p_elwise::CLR_NONE, 0, BCAST, ADDR_MOD_0, 0);
+                TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*dest_accum_en*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
             }
-            TTI_ELWMUL(p_elwise::CLR_NONE, 0, BCAST, ADDR_MOD_3, 0);
+            TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*dest_accum_en*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
 #pragma GCC unroll 8
             for (std::uint32_t g = 0; g < GROUPS - 1; ++g)
             {
-                TTI_ELWMUL(p_elwise::CLR_NONE, 1, BCAST, ADDR_MOD_0, 0);
+                TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*dest_accum_en*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
             }
         });
-    ckernel_template temp(1, fidelity.phase_count - 1, TT_OP_REPLAY(GROUPS, GROUPS - 1, 0, 0, 0, 0), phase_acc);
-    temp.set_start_op(TT_OP_REPLAY(0, GROUPS, 0, 0, 0, 0));
+    ckernel_template temp(
+        1, fidelity.phase_count - 1, TT_OP_REPLAY(GROUPS, GROUPS - 1, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/), phase_acc);
+    temp.set_start_op(TT_OP_REPLAY(0 /*start_idx*/, GROUPS, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
     temp.set_last_outer_loop_instr(last);
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
@@ -249,10 +250,10 @@ inline void _llk_math_eltwise_binary_broadcast_row_col_phase_major_(const MathFi
     addr_mod_t {.srca = {.incr = ELTWISE_MATH_ROWS}, .srcb = {.incr = 0, .clr = COL}, .dest = {.incr = ELTWISE_MATH_ROWS}, .fidelity = {.incr = 0, .clr = 1}}
         .set(ADDR_MOD_2);
 
-    constexpr std::uint32_t step     = TT_OP_ELWMUL(p_elwise::CLR_NONE, 1, BCAST, ADDR_MOD_0, 0);
-    constexpr std::uint32_t turn     = TT_OP_ELWMUL(p_elwise::CLR_NONE, 1, BCAST, ADDR_MOD_3, 0);
-    constexpr std::uint32_t face_end = TT_OP_ELWMUL(p_elwise::CLR_SRCB_VLD, 1, BCAST, ADDR_MOD_2, 0);
-    constexpr std::uint32_t tile_end = TT_OP_ELWMUL(p_elwise::CLR_SRCAB_VLD, 1, BCAST, ADDR_MOD_2, 0);
+    constexpr std::uint32_t step     = TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*dest_accum_en*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+    constexpr std::uint32_t turn     = TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*dest_accum_en*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
+    constexpr std::uint32_t face_end = TT_OP_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*dest_accum_en*/, BCAST, ADDR_MOD_2, 0 /*dst*/);
+    constexpr std::uint32_t tile_end = TT_OP_ELWMUL(p_elwise::CLR_SRCAB_VLD, 1 /*dest_accum_en*/, BCAST, ADDR_MOD_2, 0 /*dst*/);
 
     ckernel_template temp(num_faces, fidelity.phase_count, step, turn);
     if (!acc_to_dest)
@@ -260,11 +261,11 @@ inline void _llk_math_eltwise_binary_broadcast_row_col_phase_major_(const MathFi
         load_replay_buf<0, 2>(
             []
             {
-                TTI_ELWMUL(p_elwise::CLR_NONE, 0, BCAST, ADDR_MOD_0, 0);
-                TTI_ELWMUL(p_elwise::CLR_NONE, 0, BCAST, ADDR_MOD_3, 0);
+                TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*dest_accum_en*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+                TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*dest_accum_en*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
             });
         temp.set_inner_loop_len(fidelity.phase_count - 1);
-        temp.set_start_op(TT_OP_REPLAY(0, 2, 0, 0, 0, 0));
+        temp.set_start_op(TT_OP_REPLAY(0 /*start_idx*/, 2 /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
     }
     temp.set_last_inner_loop_instr(face_end);
     temp.set_last_outer_loop_instr(tile_end);
