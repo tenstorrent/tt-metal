@@ -421,13 +421,19 @@ class Llama(AbstractModuleBase):
         return ttml.autograd.create_tensor(self._tp_vocab_pad_bias, requires_grad=False)
 
 
-from .safetensors_loader import load_from_safetensors
+from ..hf import HfTensor, HfTensors
+from .safetensors_loader import export_hf_checkpoint, export_hf_model, hf_layout, load_from_safetensors
 from .flops import calculate_flops_per_token
 
 __all__ = [
+    "HfTensor",
+    "HfTensors",
     "Llama",
     "LlamaConfig",
     "LlamaRopeScalingConfig",
     "calculate_flops_per_token",
+    "export_hf_checkpoint",
+    "export_hf_model",
+    "hf_layout",
     "load_from_safetensors",
 ]

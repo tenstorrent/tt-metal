@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Load HuggingFace Llama safetensors weights into a Python Llama model."""
+"""Load HuggingFace Llama safetensors weights into a Python Llama model, and export them back."""
 
 from __future__ import annotations
 
@@ -11,16 +11,17 @@ from contextlib import ExitStack
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, Sequence
+from typing import Iterable, Iterator, Sequence
 
 import numpy as np
 from safetensors import safe_open
 
 import ttnn
 import ttml
-from ttml.common.utils import resolve_padded_load_shape, unpermute_proj_rows
+from ttml.common.utils import permute_proj_rows, resolve_padded_load_shape, unpermute_proj_rows
 
 from .. import WeightTyingType
+from ..hf import BlockTransform, HfTensor, HfTensors, export_hf, export_hf_from_checkpoint
 from . import Llama, LlamaConfig, compute_swiglu_intermediate_size
 
 # TTML stores a weight as 4-D (1, 1, out_features, in_features).
@@ -186,18 +187,23 @@ class _Rule:
 
     param: str
     sources: tuple[str, ...]
-    # (arrays) -> blocks of the same shapes, when the checkpoint layout is not what the parameter wants.
-    transform: Callable[..., list[np.ndarray]] | None = None
     # What the assembled sources must measure when the parameter is tile-padded above them (the
     # vocab); None means they must match the parameter exactly.
     source_shape: tuple[int, int] | None = None
     # The rows each source must have, for a fused parameter: a short block next to a long one still
     # fills the parameter. None for a single source, whose rows the parameter's shape already fixes.
     block_rows: tuple[int, ...] | None = None
+    # The checkpoint's blocks -> the parameter's, when the checkpoint layout is not what the parameter wants.
+    # A LoRA adapter's B is mapped by it too, so on an adapted layer it must act on rows alone, whatever the columns.
+    transform: BlockTransform | None = None
+    # The parameter's blocks -> the checkpoint's: the inverse of `transform`, for export.
+    inverse: BlockTransform | None = None
 
     def __post_init__(self) -> None:
         if len(self.sources) > 1 and len(self.block_rows or ()) != len(self.sources):
             raise ValueError(f"{self.param}: a fused rule needs block_rows for each of its {len(self.sources)} sources")
+        if (self.transform is None) != (self.inverse is None):
+            raise ValueError(f"{self.param}: a transform needs its inverse, to export the parameter back")
 
 
 def _load_plan(
@@ -234,11 +240,19 @@ def _rules(config: LlamaConfig, parameter_names: set[str]) -> Iterator[_Rule]:
     q_rows, kv_rows = config.num_attention_heads * head_dim, config.num_key_value_heads * head_dim
     intermediate_size = config.intermediate_size or compute_swiglu_intermediate_size(config.hidden_size)
 
+    # HF's half-split RoPE rows <-> TTML's interleaved pairs, for q and k; V is not rotated.
     def rope_unpermute(q: np.ndarray, k: np.ndarray, v: np.ndarray) -> list[np.ndarray]:
         return [
             unpermute_proj_rows(q, config.num_attention_heads),
             unpermute_proj_rows(k, config.num_key_value_heads),
-            v,  # V is not rotated
+            v,
+        ]
+
+    def rope_permute(q: np.ndarray, k: np.ndarray, v: np.ndarray) -> list[np.ndarray]:
+        return [
+            permute_proj_rows(q, config.num_attention_heads),
+            permute_proj_rows(k, config.num_key_value_heads),
+            v,
         ]
 
     for layer in range(config.num_hidden_layers):
@@ -249,8 +263,9 @@ def _rules(config: LlamaConfig, parameter_names: set[str]) -> Iterator[_Rule]:
         yield _Rule(
             f"{param}/attention/qkv_linear/weight",
             tuple(f"{hf}.self_attn.{p}_proj.weight" for p in ("q", "k", "v")),
-            transform=rope_unpermute,
             block_rows=(q_rows, kv_rows, kv_rows),
+            transform=rope_unpermute,
+            inverse=rope_permute,
         )
         yield _Rule(f"{param}/attention/out_linear/weight", (f"{hf}.self_attn.o_proj.weight",))
         # Block order is the contract with swiglu_packed, which reads [gate | up].
@@ -388,3 +403,91 @@ def load_from_safetensors(model: Llama, safetensors_path: str | os.PathLike) -> 
         left_at_init=tuple(sorted(_biases(parameter_names))),
         unused=tuple(sorted(name for name in unused if not name.endswith(_NOT_WEIGHTS))),
     )
+
+
+def _hf_name(canonical: str) -> str:
+    return canonical if canonical == "lm_head.weight" else f"model.{canonical}"
+
+
+def _hf_shapes(config: LlamaConfig) -> dict[str, tuple[int, ...]]:
+    """Every tensor of an HF Llama checkpoint built from *config*, by canonical name, as HF shapes it."""
+    hidden, vocab = config.hidden_size, config.vocab_size
+    head_dim = hidden // config.num_attention_heads
+    q_rows, kv_rows = config.num_attention_heads * head_dim, config.num_key_value_heads * head_dim
+    intermediate = config.intermediate_size or compute_swiglu_intermediate_size(hidden)
+    shapes: dict[str, tuple[int, ...]] = {
+        "embed_tokens.weight": (vocab, hidden),
+        "lm_head.weight": (vocab, hidden),
+        "norm.weight": (hidden,),
+    }
+    for layer in range(config.num_hidden_layers):
+        hf = f"layers.{layer}"
+        shapes.update(
+            {
+                f"{hf}.input_layernorm.weight": (hidden,),
+                f"{hf}.post_attention_layernorm.weight": (hidden,),
+                f"{hf}.self_attn.q_proj.weight": (q_rows, hidden),
+                f"{hf}.self_attn.k_proj.weight": (kv_rows, hidden),
+                f"{hf}.self_attn.v_proj.weight": (kv_rows, hidden),
+                f"{hf}.self_attn.o_proj.weight": (hidden, q_rows),
+                f"{hf}.mlp.gate_proj.weight": (intermediate, hidden),
+                f"{hf}.mlp.up_proj.weight": (intermediate, hidden),
+                f"{hf}.mlp.down_proj.weight": (hidden, intermediate),
+            }
+        )
+    return shapes
+
+
+def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None) -> dict[str, HfTensors]:
+    """Map each parameter of a Llama built from *config* to the HF tensors its rows hold, in order.
+
+    The table ``load_from_safetensors`` loads by, read the other way: a fused parameter holds several tensors
+    (``qkv_linear`` q, k and v; ``w_gate_up`` gate and up), q and k rows are in TTML's RoPE order, and a tied
+    embedding appears once. Shapes are HF's, which a canonical parameter matches: no TP interleave, no vocab padding.
+    No model is needed, so the layout serves a dcp checkpoint as well as a live model. *parameter_names* only decides
+    which of the tied names (``Llama/fc/weight``, ``Llama/tok_emb/weight``) the embedding goes by; by default the
+    model's own.
+    """
+    names = set(parameter_names) if parameter_names is not None else {_TIED_NAMES[0]}
+    shapes = _hf_shapes(config)
+    return {
+        rule.param: HfTensors(
+            tuple(HfTensor(_hf_name(source), shapes[source]) for source in rule.sources),
+            transform=rule.transform,
+            inverse=rule.inverse,
+        )
+        for rule in _rules(config, names)
+    }
+
+
+def export_hf_model(
+    model: Llama,
+    out_dir: str | os.PathLike,
+    hf_source_dir: str | os.PathLike | None = None,
+    max_shard_size: int | str = "5GB",
+    dtype: np.dtype | type | None = None,
+) -> Path:
+    """Write *model* as a HuggingFace Llama model directory, the inverse of ``load_from_safetensors``.
+
+    q/k rows are permuted back, fused parameters split, vocab padding dropped, and a tied embedding written once; the
+    files are laid out by ``ttml.models.hf.export_hf``, which has the arguments and what it raises. The model may be
+    sharded over DP, FSDP or TP: each parameter is gathered and put in canonical layout first. A parameter with no HF
+    tensor to write it to (an attention bias) fails the export instead of being dropped.
+    """
+    return export_hf(model, hf_layout(model.config, model.parameters()), out_dir, hf_source_dir, max_shard_size, dtype)
+
+
+def export_hf_checkpoint(
+    ckpt_dir: str | os.PathLike,
+    config: LlamaConfig,
+    out_dir: str | os.PathLike,
+    hf_source_dir: str | os.PathLike | None = None,
+    max_shard_size: int | str = "5GB",
+    dtype: np.dtype | type | None = None,
+) -> Path:
+    """Write the Llama in the dcp checkpoint at *ckpt_dir*, built from *config*, as a HuggingFace model directory,
+    on the host with no device (``ttml.models.hf.export_hf_from_checkpoint``)."""
+    from ttml.distributed_checkpointing import read_index
+
+    names = [key[len("model/") :] for key in read_index(str(ckpt_dir)).entries if key.startswith("model/")]
+    return export_hf_from_checkpoint(ckpt_dir, hf_layout(config, names), out_dir, hf_source_dir, max_shard_size, dtype)
