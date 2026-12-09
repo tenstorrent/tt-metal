@@ -1856,7 +1856,7 @@ def _fused_recurrent_gdn_time_ns(heads, kt, vt, tokens, nv, cores, units_on_core
         + state_tiles * 25 // 2
         + 75 * cores
     )
-    return max(core, 2000 + state_tiles * 25)
+    return min(max(core, 2000 + state_tiles * 25), 2**64 - 1)  # saturates, as the op's uint64
 
 
 def _fused_recurrent_gdn_unit_l1_bytes(kt, vs, s_nbuf, bf16_out, bf16_in, blk_page_bytes):

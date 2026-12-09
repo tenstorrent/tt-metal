@@ -256,6 +256,20 @@ def test_geometry_unit_ids(batch_size, num_value_heads, num_slices):
     assert repr(geo).startswith("FusedRecurrentGdnGeometry(num_slices=")
 
 
+@pytest.mark.parametrize(
+    "num_tokens, key_dim, expect",
+    [(63_000_000, 32, "above int64"), (2**32 - 1, 2**32 - 32, "saturated")],
+    ids=["above_int64", "saturated"],
+)
+def test_geometry_estimate_bounds(num_tokens, key_dim, expect):
+    """The estimate is exact up to uint64's max and saturates there; the helper equals the mirror at both."""
+    kwargs = dict(batch_size=1, num_value_heads=1, value_dim=2**32 - 32, num_tokens=num_tokens, key_dim=key_dim)
+    geo = helper(**kwargs, grid_size=ttnn.CoreCoord(1, 1), program_config=Config(num_slices=1))
+    ns = mirror(**kwargs, grid_size=(1, 1), num_slices=1)["predicted_time_ns"]
+    assert geo.predicted_time_ns == ns
+    assert (2**63 < ns < 2**64 - 1) if expect == "above int64" else ns == 2**64 - 1
+
+
 # (B, HV, V) -> the op's pick of NV on the 110-core grid of a p150: four slices up to 72 cores, two while they fit the
 # grid, else whole heads; NV divides V / 32.
 PICKS = [
