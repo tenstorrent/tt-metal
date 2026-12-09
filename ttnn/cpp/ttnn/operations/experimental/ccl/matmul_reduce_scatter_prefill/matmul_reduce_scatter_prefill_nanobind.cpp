@@ -9,6 +9,7 @@
 #include "ttnn/operations/experimental/ccl/matmul_reduce_scatter_prefill/device/matmul_reduce_scatter_prefill_program_factory.hpp"
 #include "ttnn/operations/experimental/ccl/matmul_reduce_scatter_prefill/matmul_reduce_scatter_prefill.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
+#include <tt_stl/assert.hpp>
 
 namespace ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill {
 
@@ -20,7 +21,7 @@ const char* schedule_name(detail::ScheduleKind kind) {
         case detail::ScheduleKind::RingUnbalanced: return "ring_unbalanced";
         case detail::ScheduleKind::RingBalanced: return "ring_balanced";
     }
-    return "line";
+    TT_THROW("Unknown schedule kind");
 }
 
 const char* half_split_name(detail::HalfSplit split) {
@@ -29,7 +30,7 @@ const char* half_split_name(detail::HalfSplit split) {
         case detail::HalfSplit::N: return "n";
         case detail::HalfSplit::M: return "m";
     }
-    return "k";
+    TT_THROW("Unknown half split");
 }
 
 // The regime / schedule / grid the last call used ({} before any call); a debugging aid, not part of the op's API.
@@ -94,6 +95,8 @@ void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
             l1_headroom (int, optional): bytes of each core's L1 the plan always leaves free. Defaults to 64 KiB.
                 The plan also stays below every L1 tensor live at the call (L1 operands, resident tensors) and leaves
                 room for an L1 output it allocates.
+            use_column_major_ccl (bool, optional): put the CCL port cores in the last grid column instead of the first
+                row, so the matmul keeps every row. Defaults to False.
 
         Returns:
             ttnn.Tensor: bfloat16 TILE output, the scattered dim divided by the group size.
@@ -113,7 +116,8 @@ void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("memory_config") = nb::none(),
         nb::arg("output_tensor") = nb::none(),
-        nb::arg("l1_headroom") = nb::none());
+        nb::arg("l1_headroom") = nb::none(),
+        nb::arg("use_column_major_ccl") = false);
 
     mod.def(
         "_matmul_reduce_scatter_prefill_last_plan",
