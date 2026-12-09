@@ -665,7 +665,11 @@ void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& c) {
     }
 
     if (!c.use_welford) {
-        add_dfb(spec, SCALER, sizes.in2_dfb_size, c.bfloat16_tile_size, tt::DataFormat::Float16_b);
+        // After the all-gather the compute kernel reduces the gathered statistics with the global
+        // scaler alone, so that stage has no per-core scaler.
+        if (!c.is_post_all_gather) {
+            add_dfb(spec, SCALER, sizes.in2_dfb_size, c.bfloat16_tile_size, tt::DataFormat::Float16_b);
+        }
 
         // The pre-all-gather compute kernel folds epsilon into the post-all-gather stage instead, so
         // it never reads an epsilon tile.
@@ -1034,11 +1038,8 @@ void bind_writer_resources(m2::KernelSpec& kernel, const SpecConfig& c) {
     }
 
     if (!c.use_welford) {
-        if (c.is_post_all_gather) {
-            // After the all-gather the compute kernel reduces the gathered statistics with the global
-            // scaler alone, so the per-core scaler the writer still generates is never drained.
-            bind_self_loop(kernel, SCALER, "scaler");
-        } else {
+        // The post-all-gather stage has no per-core scaler (see add_dfb_specs).
+        if (!c.is_post_all_gather) {
             bind_dfb(kernel, SCALER, "scaler", m2::DFBEndpointType::PRODUCER);
         }
         bind_dfb(kernel, EPS, "eps", m2::DFBEndpointType::PRODUCER);
@@ -1080,9 +1081,9 @@ void add_writer_defines(m2::KernelSpec& kernel, const SpecConfig& c) {
     if (!c.writes_back) {
         kernel.compiler_options.defines.emplace("SKIP_WRITE_BACK", "1");
     }
-    // Matches bind_writer_resources: after the all-gather the writer holds both ends of the scaler DFB.
+    // Matches bind_writer_resources: after the all-gather there is no per-core scaler to generate.
     if (c.is_post_all_gather && !c.use_welford) {
-        kernel.compiler_options.defines.emplace("SCALER_SELF_LOOP", "1");
+        kernel.compiler_options.defines.emplace("SKIP_LOCAL_SCALER", "1");
     }
     if (c.do_col_mask) {
         kernel.compiler_options.defines.emplace("DO_COL_MASK", "1");
