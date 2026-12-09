@@ -27,11 +27,6 @@ pytest --disable-warnings --input-path="<address_to_your_json_file.json>" models
 pytest --disable-warnings models/demos/vision/generative/stable_diffusion/wormhole/tests/test_demo.py::test_demo_sd_db
 ```
 
-- If you wish to run for `num_prompts` samples and `num_inference_steps` denoising steps:
-```sh
-pytest --disable-warnings models/demos/vision/generative/stable_diffusion/wormhole/demo/demo.py::test_demo_diffusiondb[<num_prompts>-<num_inference_steps>]
-```
-
 ## Details
 Note: ttnn stable diffusion utilizes `PNDMScheduler` and requires `num_inference_steps to be greater than or equal to 4`. [Reference](https://arxiv.org/pdf/2202.09778)
 
