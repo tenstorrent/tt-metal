@@ -1,0 +1,8 @@
+{
+  "properties": {
+    "multi_core": {
+      "value": true,
+      "source": "declared"
+    }
+  }
+}

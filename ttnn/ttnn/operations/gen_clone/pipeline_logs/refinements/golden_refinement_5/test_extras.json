@@ -1,0 +1,22 @@
+{
+  "eval/golden_tests/gen_clone/test_golden.py::test_op_loose[16x12x128x128-dtype=FLOAT32-layout=TILE]": {
+    "gate": "exact"
+  },
+  "eval/golden_tests/gen_clone/test_golden.py::test_op_loose[8x12x128x128-dtype=FLOAT32-layout=TILE]": {
+    "gate": "exact"
+  },
+  "eval/golden_tests/gen_clone/test_golden.py::test_op_loose[1x512x5120-dtype=BFLOAT16-layout=TILE]": {
+    "gate": "exact"
+  },
+  "eval/golden_tests/gen_clone/test_golden.py::test_op_loose[1x1x32x62080-dtype=BFLOAT16-layout=TILE]": {
+    "gate": "exact"
+  },
+  "eval/golden_tests/gen_clone/test_golden.py::test_op_loose[1x1-dtype=FLOAT32-layout=TILE]": {
+    "gate": "exact",
+    "poison_padding": NaN
+  },
+  "eval/golden_tests/gen_clone/test_golden.py::test_op_loose[1x1x1x62080-dtype=BFLOAT16-layout=TILE]": {
+    "gate": "exact",
+    "poison_padding": NaN
+  }
+}
