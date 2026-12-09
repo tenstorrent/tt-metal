@@ -19,7 +19,7 @@ Tensor typecast(
     const std::optional<MemoryConfig>& memory_config_arg = std::nullopt,
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
-    bool runtime_shapes = false);
+    const std::optional<Layout>& output_layout = std::nullopt);
 
 Tensor typecast(
     const Tensor& input_tensor,
@@ -28,6 +28,6 @@ Tensor typecast(
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
-    bool runtime_shapes = false);
+    const std::optional<Layout>& output_layout = std::nullopt);
 
 }  // namespace ttnn

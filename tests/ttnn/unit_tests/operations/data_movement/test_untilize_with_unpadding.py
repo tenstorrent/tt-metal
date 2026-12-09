@@ -1766,66 +1766,51 @@ def test_untilize_with_unpadding_rank_5_empty_crop_of_folded_dim(device):
     assert output.layout == ttnn.ROW_MAJOR_LAYOUT
 
 
+# HEIGHT_SHARDED writers map each core's slabs linearly across all input batch slices and do not
+# remap or skip cropped leading dimensions, so changing any leading dim before [-2:] must raise
+# rather than silently corrupting adjacent slices or writing past the output buffer.
 @pytest.mark.parametrize(
-    "shapes",
+    "shape, shard_shape, num_cores, output_end",
     [
-        # FLUX.2's VAE decoder takes [1, h*w/16, 128], [1, h/4, w/2, C] and [1,
-        # 2h, 4w, 3] over the latent sizes, whole tiles first, as the warm size
-        # is.
-        [(1, 1024, 128), (1, 1014, 128), (1, 1380, 128), (1, 2835, 128)],
-        [(1, 32, 64, 32), (1, 12, 169, 32), (1, 24, 115, 32), (1, 90, 45, 32)],
-        [(1, 32, 64, 512), (1, 12, 169, 512), (1, 24, 115, 512)],
-        [(1, 64, 128, 3), (1, 24, 338, 3), (1, 84, 270, 3)],
-        # These cases have fewer tile rows than cores.
-        [(1, 1, 50, 64), (1, 1, 100, 64), (1, 2, 40, 64)],
+        ((2, 3, 32, 32), (96, 32), 2, [1, 1, 31, 31]),  # inner leading-dim crop
+        ((2, 3, 32, 32), (96, 32), 2, [0, 2, 31, 31]),  # outer leading-dim crop
+        ((2, 3, 20, 32), (96, 32), 2, [1, 1, 19, 31]),  # unaligned H with inner leading-dim crop
+        ((2, 2, 2, 32, 32), (128, 32), 2, [1, 1, 0, 31, 31]),  # rank-5 inner leading-dim crop
     ],
 )
-def test_untilize_with_unpadding_runtime_shapes_one_program(device, shapes):
-    # With runtime_shapes the multi-core interleaved program runs on the whole
-    # grid and takes every count at run time, so one program serves every shape
-    # with the same last dim, whole tiles or not.
-    entries = None
-    for shape in shapes:
-        torch_input = torch.randn(shape, dtype=torch.bfloat16)
-        x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
-        end = [d - 1 for d in shape]
-        output = ttnn.to_torch(ttnn.untilize_with_unpadding(x, end, runtime_shapes=True))
-        assert torch.equal(output, torch_input), shape
-        if entries is None:
-            entries = device.num_program_cache_entries()
-        assert device.num_program_cache_entries() == entries, shape
+@pytest.mark.parametrize("output_sharded", [False, True], ids=["interleaved", "height_sharded"])
+def test_untilize_with_unpadding_height_sharded_leading_dim_crop_raises(
+    device, expect_error, shape, shard_shape, num_cores, output_end, output_sharded
+):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, num_cores - 1))})
+    in_mem = ttnn.create_sharded_memory_config(
+        shape=shard_shape,
+        core_grid=grid,
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    tilized = ttnn.from_torch(
+        torch.rand(shape, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=in_mem,
+    )
 
+    kwargs = {}
+    if output_sharded:
+        out_h = 1
+        for dim_end in output_end[:-1]:
+            out_h *= dim_end + 1
+        out_h //= num_cores
+        kwargs["memory_config"] = ttnn.create_sharded_memory_config(
+            shape=(out_h, output_end[-1] + 1),
+            core_grid=grid,
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
 
-def test_untilize_with_unpadding_without_runtime_shapes_keeps_one_program_per_shape(device):
-    entries = []
-    for shape in [(1, 24, 115, 32), (1, 42, 135, 32)]:
-        torch_input = torch.randn(shape, dtype=torch.bfloat16)
-        x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
-        end = [d - 1 for d in shape]
-        assert torch.equal(ttnn.to_torch(ttnn.untilize_with_unpadding(x, end)), torch_input)
-        entries.append(device.num_program_cache_entries())
-    assert entries[1] == entries[0] + 1
-
-
-def test_untilize_with_unpadding_runtime_shapes_crops_outer_dims(device):
-    # A crop of an outer dim is outside the shape-free program, which keeps
-    # padding to the last two dims; with runtime_shapes such a call still runs,
-    # on a program of its own.
-    torch_input = torch.randn((64, 4, 32, 32), dtype=torch.bfloat16)
-    x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
-    output = ttnn.to_torch(ttnn.untilize_with_unpadding(x, [63, 1, 20, 30], runtime_shapes=True))
-    assert torch.equal(output, torch_input[:, :2, :21, :31])
-
-
-def test_untilize_with_unpadding_runtime_shapes_sub_core_grids(device):
-    sub_core_grids = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(1, 1), ttnn.CoreCoord(3, 2))])
-    entries = None
-    for shape in [(1, 12, 169, 32), (1, 24, 115, 32), (1, 1, 50, 32)]:
-        torch_input = torch.randn(shape, dtype=torch.bfloat16)
-        x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
-        end = [d - 1 for d in shape]
-        output = ttnn.untilize_with_unpadding(x, end, sub_core_grids=sub_core_grids, runtime_shapes=True)
-        assert torch.equal(ttnn.to_torch(output), torch_input), shape
-        if entries is None:
-            entries = device.num_program_cache_entries()
-        assert device.num_program_cache_entries() == entries, shape
+    with expect_error(RuntimeError, "must equal output shape"):
+        ttnn.untilize_with_unpadding(tilized, ttnn.Shape(output_end), **kwargs)

@@ -59,21 +59,12 @@ ttsl::hash::hash_t ReshapeViewDeviceOperation::compute_program_hash(
                                               ? reshape_rm_num_dest_write_slots(operation_attributes, tensor_args)
                                               : 0u;
 
-    if (std::holds_alternative<ReshapeViewTiledRowsProgramFactory>(program_factory) &&
-        reshape_view_tiled_rows_is_shape_free(operation_attributes, tensor_args.input)) {
-        // The row counts and tile ranges are runtime args, and the program runs
-        // on the whole grid; the key keeps the row (dtype and last dim) and the
-        // buffers.
-        const auto& input = tensor_args.input;
-        return tt::tt_metal::operation::hash_operation<ReshapeViewDeviceOperation>(
-            program_factory.index(),
-            operation_attributes.output_mem_config,
-            input.dtype(),
-            input.memory_config(),
-            input.logical_shape()[-1],
-            input.padded_shape()[-1],
-            input.tensor_spec().tile());
-    }
+    // On Quasar the tiled program's pair count can depend on the L1 free at build time, so two calls with the same
+    // specs can need different programs.
+    const uint32_t tiled_num_pairs =
+        std::holds_alternative<ReshapeViewTiledProgramFactory>(program_factory)
+            ? ReshapeViewTiledProgramFactory::num_pairs(operation_attributes, tensor_args.input)
+            : 0u;
 
     // don't hash on operation_attributes_t::recreate_mapping_tensor
     return tt::tt_metal::operation::hash_operation<ReshapeViewDeviceOperation>(
@@ -85,7 +76,8 @@ ttsl::hash::hash_t ReshapeViewDeviceOperation::compute_program_hash(
         operation_attributes.sub_core_grid.has_value() ? operation_attributes.sub_core_grid.value()
                                                        : CoreRangeSet(CoreRange({0, 0}, {0, 0})),
         tensor_args,
-        program_factory.index());
+        program_factory.index(),
+        tiled_num_pairs);
 }
 
 ttnn::Tensor reshape_view(

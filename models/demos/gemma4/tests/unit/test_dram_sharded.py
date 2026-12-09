@@ -331,7 +331,8 @@ def test_pipeline_outliers_accuracy_time(mesh_device, device_params, case, monke
 )
 @pytest.mark.parametrize("M", [32, 2016, 2560, 4096], ids=["m32", "m2016", "m2560", "m4096"])
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=True)
-def test_prefill_fp32_acc_fits_l1(mesh_device, device_params, K, N, M):
+def test_prefill_fp32_acc_fits_l1(mesh_device, device_params, K, N, M, monkeypatch):
+    from models.demos.gemma4.tt import prefill_matmul as pm
     from models.demos.gemma4.tt.compute_config import prefill_linear_compute_kernel_config
 
     if not can_dram_shard(K, N, dtype=ttnn.bfloat8_b):
@@ -351,6 +352,10 @@ def test_prefill_fp32_acc_fits_l1(mesh_device, device_params, K, N, M):
     print(f"[K{K} N{N} M{M}] fp32-acc prefill slab {slab} rows, pcc vs torch {pcc:.6f}")
     assert torch.isfinite(got).all()
     assert pcc > 0.9995, f"pcc vs torch {pcc}"
+    # the planned config (GEMMA4_PREFILL_MM_PLAN, keep mode: the caller's K block) is bitwise the unplanned one
+    monkeypatch.setenv(pm.PREFILL_MM_PLAN_ENV, "0")
+    unplanned = ttnn.to_torch(lin(tx, compute_kernel_config=ckc, prefill=True)).float()
+    assert torch.equal(got, unplanned), f"planned vs unplanned max |diff| {(got - unplanned).abs().max()}"
 
 
 # ===== GEMMA4_PREFILL_WIDE_GRID: the wide short-row 2D config (grid width over
@@ -491,6 +496,13 @@ def test_prefill_wide_progcfg_host(monkeypatch):
         (2816, 2048, 2048, False): (4096, 11, 10, 11),  # 26B wqkv (sliding)
         (2816, 1088, 2048, False): (4096, 12, 10, 11),  # 26B shared gate_up
         (544, 2816, 2048, False): (2048, 11, 10, 17),  # 26B shared down
+        (5376, 10752, 1088, True): (2048, 12, 10, 2),  # 31B gate_up TP=4
+        (5376, 5376, 1088, True): (2048, 12, 10, 12),  # 31B down TP=4 / gate_up TP=8
+        (5376, 4096, 1088, True): (2048, 8, 10, 8),  # 31B wqkv TP=4 (sliding)
+        (2048, 5376, 1088, True): (2048, 12, 10, 8),  # 31B o_proj TP=4 (sliding)
+        (2688, 5376, 1088, True): (2048, 12, 10, 12),  # 31B down TP=8
+        (5376, 2048, 1088, True): (4096, 8, 10, 8),  # 31B wqkv TP=8 (sliding)
+        (1024, 5376, 1088, True): (2048, 12, 10, 8),  # 31B o_proj TP=8 (sliding)
     }
     for (k, n, wtb, exact), want in measured.items():
         p = pm.plan(4096, k, n, (12, 10), wtb, True, budget, exact)
@@ -500,5 +512,17 @@ def test_prefill_wide_progcfg_host(monkeypatch):
         assert (not exact) or (n // TILE_SIZE) % cols == 0
     kw = dict(grid=(12, 10), weight_tile_bytes=1088, fp32_acc=True, budget=budget, exact_n=True)
     assert pm.planned_linear(None, None, 512, 3840, 7680, compute_kernel_config=None, memory_config=None, **kw) is None
+    # on by default for Blackhole, off elsewhere; GEMMA4_PREFILL_MM_PLAN overrides both ways
+    monkeypatch.delenv(pm.PREFILL_MM_PLAN_ENV, raising=False)
+    monkeypatch.setattr(pm, "is_blackhole", lambda: True)
+    assert pm.prefill_mm_plan_enabled()
+    monkeypatch.setattr(pm, "is_blackhole", lambda: False)
+    assert not pm.prefill_mm_plan_enabled()
+    monkeypatch.setenv(pm.PREFILL_MM_PLAN_ENV, "1")
+    assert pm.prefill_mm_plan_enabled()
+    monkeypatch.setattr(pm, "is_blackhole", lambda: True)
+    monkeypatch.setenv(pm.PREFILL_MM_PLAN_ENV, "0")
+    assert not pm.prefill_mm_plan_enabled()
+    monkeypatch.delenv(pm.PREFILL_MM_PLAN_ENV)
     monkeypatch.setenv(PREFILL_WIDE_GRID_ENV, "1")
     assert prefill_wide_grid_default(mesh, 5376, 10752) is True

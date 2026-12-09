@@ -71,6 +71,11 @@ def test_batched_decode_rejects_a_single_chunk_record(expect_error):
         decode_forward_metadata(words[:1] + [5] + words[2:], 2)
     with expect_error(ValueError, "record 1 past num_chunks=1"):
         decode_forward_metadata(words[:5] + [2, 0, 0], 2)
+    # A record the header declares real must name a non-empty range; it is never read as an empty position.
+    two = as_int32_words(pack_forward_metadata([PrefillChunk(0, 0, C), PrefillChunk(1, 0, C)], 2))
+    for start, end in ((64, 64), (C, 0)):
+        with expect_error(ValueError, "record 1 of num_chunks=2 .* a real chunk needs end > start"):
+            decode_forward_metadata(two[:6] + [start, end], 2)
     # The 12 B record of a producer still at one chunk per forward, read by a runner at four.
     one_chunk = as_int32_words(pack_forward_metadata([PrefillChunk(3, C, 2 * C)], 1))
     with expect_error(ValueError, "outside|reserved|past num_chunks"):

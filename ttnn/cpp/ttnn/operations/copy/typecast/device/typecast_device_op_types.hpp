@@ -19,9 +19,8 @@ struct TypecastParams {
     const bool preserve_fp32_precision = false;
     const bool bfp8_pack_precise = false;
     const std::optional<CoreRangeSet> sub_core_grids = std::nullopt;
-    // A row-major program serves every row count of the same row width and
-    // rank, and a hit rewrites its per-core args (see typecast_rm_chunked_is_shape_free).
-    const bool runtime_shapes = false;
+    // Unset keeps the input layout.
+    const std::optional<tt::tt_metal::Layout> output_layout = std::nullopt;
 };
 
 struct TypecastInputs {
