@@ -46,6 +46,7 @@ job() {  # job <tag>: 0 done, 7 stopped on time, 255 ssh lost, else failed
     say "$tag: the box or its lock is busy (75), try $n; again in 5 min"; sleep 300
   done
   say "$tag rc=$rc: $(grep -a . $D/chain/$tag.log | tail -n 1 | cut -c1-220)"
+  $P/harness/bin/ttp progress report result --key "d30-$tag" "yyz2-d30u08 job $tag rc=$rc: $(grep -a . $D/chain/$tag.log | tail -n 1 | cut -c1-160)" > /dev/null 2>&1 || true
   return $rc
 }
 
@@ -88,6 +89,7 @@ if [ -e $D/out/$L/ref-off.yuv ] && [ -e $D/out/$L/ref-hifi4.yuv ] && [ -e $D/out
   TTP_TASK_ID=1592 $P/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I $HERE/rows1592.py \
     $D/out/$L $ROWS > $D/chain/rows.log 2>&1 || { say "rows: rc=$?: $(tail -n 1 $D/chain/rows.log | cut -c1-200)"; FAIL=${FAIL/0/7}; }
   grep -aE '^(off|hifi4|attn) ' $D/chain/rows.log | cut -c1-200
+  $P/harness/bin/ttp progress report result --key rows1592 "rule-clip rows of served, all-HiFi4 and attention-only: $ROWS/rows/rule-clip-ref.json" > /dev/null 2>&1 || true
 fi
 [ "$FAIL" = 0 ] && say "CHAIN_DONE" || say "CHAIN_END with a failure ($FAIL)"
 exit $FAIL
