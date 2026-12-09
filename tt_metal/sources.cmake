@@ -52,7 +52,6 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/fabric/mesh_graph.hpp
     api/tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp
     api/tt-metalium/experimental/fabric/pipeline_builder.hpp
-    api/tt-metalium/experimental/fabric/routing_table_generator.hpp
     api/tt-metalium/experimental/cb_descriptor_options.hpp
     api/tt-metalium/experimental/forge_backdoor/global_semaphore.hpp
     api/tt-metalium/experimental/global_circular_buffer.hpp
