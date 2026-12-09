@@ -839,3 +839,38 @@ No raw LLK was graduated. Both graduated paths use the dataflow_api NoC calls an
 - Golden test progress: 65/65 passing (full suite, inline precompile; also via the harness's standalone collector command, then the graded pass).
 - Issues encountered: the board was wedged by the plugin hang, not by gen_reshape.
 - Tests added: tests/ttnn/unit_tests/operations/gen_reshape/test_gen_reshape_trace_via_helper.py. It drives an eager call and a traced replay through a helper. Under a precompile run it pins the plugin guard, and in the real pass it checks that the replay is bit-exact. Unit dir: 709 passed, 1 skipped.
+
+## Refinement 11 — gen_reshape: no program compiled inside a trace capture
+- Date: 2026-12-09
+- What was done:
+  - Reproduced (a) with the given shim command (no `G6_SHIM_FORCE`): `!is_capturing_trace` TT_FATAL.
+  - Cause: the test's call before the capture is `ttnn._ttnn.operations.data_movement.reshape_force_codegen`, ttnn's
+    internal codegen leg. Without FORCE the shim does not rebind it, so it compiles native's program, not
+    gen_reshape's. The `ttnn.reshape` call inside the capture is then gen_reshape's first call of that form and has
+    to compile. Nothing the op could do avoids this: hitting native's cache entry means running native's program
+    (forbidden: no native op inside the op), and an uncached program cannot load its binaries during a capture
+    (mesh_workload.cpp TT_FATAL).
+  - Checked for the case the refinement asks about, a key that moves between two calls of the op. The program key is
+    generic_op's hash of the descriptor content (addresses are runtime args only). The host descriptor cache can
+    re-plan under a changed free-L1 budget, but it builds the same descriptor whenever the fitted block is
+    unchanged. The sweep found no form whose second call compiles.
+  - With `G6_SHIM_FORCE=1` (the force entries are answered by the op too) (a) passes, as does (b).
+  - (b) `test_reshape_codegen_demoted_case_runs_native`:
+    - What it asserts: after `reshape_force_native` compiled native's program, `ttnn.reshape` adds no cache entry,
+      i.e. auto routing ran native's program.
+    - Listed: a replacing op's one program is necessarily a second entry there.
+    - The op leaves at most the entries stock leaves: on every form, from an empty cache, gen_reshape adds no more
+      program-cache entries than stock `ttnn.reshape` (1 vs 1 on copies, 0 vs 0 on views, 1 vs several on bf8
+      copies), and a repeat call adds none.
+  - No change to the op, kernels or conftest (golden L1-capture exemptions untouched).
+- Accuracy achieved: bit-exact (copy op); every traced replay equals ttnn.reshape on fresh data.
+- Golden test progress: not re-run (no op code changed); 65/65 at Refinement 10.
+- ttnn tests with the shim: (a) and (b) pass with `G6_SHIM_FORCE=1`. Without it (a) fails (`!is_capturing_trace`) and
+  (b) fails (`2 == 1`), for the reason above.
+- Issues encountered: the refinement's premise ("the test makes a call [of the op] before the capture") holds only
+  with FORCE.
+- Tests added: tests/ttnn/unit_tests/operations/gen_reshape/test_gen_reshape_trace_capture.py, 116 cases:
+  - `test_warm_call_traces` on 58 forms;
+  - sub_core_grids, pad_value, and L1 pressure with DRAM and L1 outputs;
+  - `test_cache_entries_at_most_stock` on 58 forms.
+  It passes before and after: there was no op-side bug for it to catch.
