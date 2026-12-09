@@ -21,13 +21,16 @@ H=$(cat $D/go1573.head) || exit 3; TR=tree-${H:0:12}
 "${SSH[@]}" $A "test -e $F/READY" < /dev/null || { say "$A: no READY marker in $F"; exit 75; }
 JS=$("${SSH[@]}" $A "ls $F/bin/job1[0-9][0-9][0-9].sh | head -n 1" < /dev/null)
 [ -n "$JS" ] || { say "$A: no job script in $F/bin"; exit 3; }
-say "lane $A (lock $LK, folder $F, job script $JS), head $H, arms: $ARMS"
+# each lane's copy names its own switches (job1593.sh reads T1593_TREE, its driver T1588_BUILD): read both names there
+read -r TREEV BUILDV < <("${SSH[@]}" $A "grep -o 'T1[0-9]*_TREE' $JS | head -n 1; grep -o 'T1[0-9]*_BUILD' $F/in/drive_flash.py | head -n 1" < /dev/null | tr '\n' ' ')
+[ -n "$TREEV" ] && [ -n "$BUILDV" ] || { say "$A: no tree or build switch name in $JS and in/drive_flash.py"; exit 3; }
+say "lane $A (lock $LK, folder $F, job script $JS, switches $TREEV $BUILDV), head $H, arms: $ARMS"
 
 # staging: the head's Python tree (the build f1d42f712847 serves it) and one switch file an arm
 git -C $B0 diff --quiet $H -- ttnn tt_metal || { say "$H changes ttnn or tt_metal against the build: it needs its own build"; exit 3; }
 [ "$(cat $R/$TR/COMMIT 2> /dev/null)" = "$H" ] || { say "no tree copy $R/$TR"; exit 3; }
 armenv() {  # the switches of an arm, as run1573.sh sets them by label
-  echo "T1588_TREE=$TR"; echo T1588_BUILD=1
+  echo "$TREEV=$TR"; echo "$BUILDV=1"
   case $1 in
   1a) echo MINIMAX_H3_AGMM_TABLE_FLOOR=0 ;;
   1b) echo MINIMAX_H3_AGMM_TABLE_FLOOR=0; echo T1488_LADDER=111360 ;;
@@ -82,6 +85,9 @@ for a in $ARMS; do
     say "$a try $k: label $lb, tag $tag, lane load $ld"
     ttp lock $LK -- "${SSH[@]}" $A $JS flash $tag 570 $lb $PLAN t1573-$a.env < /dev/null > $D/lane/$tag.out 2>&1; rc=$?
     tail -n 6 $D/lane/$tag.out | cut -c1-240
+    if { [ $rc = 0 ] || [ $rc = 7 ]; } && ! grep -q "tree ${H:0:12}," $D/lane/$tag.out; then
+      echo "$a $lb $tag wrong-tree" >> $ST; say "$a: the job did not run tree ${H:0:12}: $(grep -m1 ' start ' $D/lane/$tag.out | cut -c1-200)"; exit 6
+    fi
     case $rc in
     0)
       fetch $lb; m=$(maxload $lb)
