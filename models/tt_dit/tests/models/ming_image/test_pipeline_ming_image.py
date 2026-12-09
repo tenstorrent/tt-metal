@@ -126,7 +126,7 @@ def test_ming_image_pipeline(mesh_device: ttnn.MeshDevice) -> None:
             failed.append(f"p{i}: CLIP {score:.2f} < floor {floor}")
 
         # reported only: closeness to the reference run (12 bf16 steps: not expected to match closely)
-        ref_lat = MING_REF_PIPELINE / f"p{i}_final_latents.pt"
+        ref_lat = MING_REF_PIPELINE / f"p{i}_final_latent.pt"
         if ref_lat.exists():
             p, r = _metrics(torch.load(ref_lat).float(), pipe.last_latents)
             _result(f"p{i}_final_latents_vs_reference", f"pcc={p:.5f}|rrmse={r * 100:.2f}%")
