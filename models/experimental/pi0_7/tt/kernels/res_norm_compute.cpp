@@ -47,35 +47,43 @@ FORCE_INLINE void row_bcast_reuse_tile(uint32_t cb, uint32_t itile, uint32_t ids
           EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb, cb, idst, true)));
 }
 
+constexpr uint32_t DB = 4;  // tiles per DST block (fp32 dest, double-buffered); Mt may be larger (160 rows: 5)
+
 // p = J @ (t^2)^T for the Mt tiles of cb_t
 FORCE_INLINE void partial(uint32_t cb_t) {
     cb_reserve_back(cb_sq, Mt);
     mul_tiles_init(cb_t, cb_t);
-    tile_regs_acquire();
-    for (uint32_t r = 0; r < Mt; ++r) {
-        mul_tiles(cb_t, cb_t, r, r, r);
+    for (uint32_t r0 = 0; r0 < Mt; r0 += DB) {
+        const uint32_t n = Mt - r0 < DB ? Mt - r0 : DB;
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < n; ++i) {
+            mul_tiles(cb_t, cb_t, r0 + i, r0 + i, i);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < n; ++i) {
+            pack_tile(i, cb_sq);
+        }
+        tile_regs_release();
     }
-    tile_regs_commit();
-    tile_regs_wait();
-    for (uint32_t r = 0; r < Mt; ++r) {
-        pack_tile(r, cb_sq);
-    }
-    tile_regs_release();
     cb_push_back(cb_sq, Mt);
     cb_wait_front(cb_sq, Mt);
 
     cb_reserve_back(cb_p, Mt);
     matmul_init(cb_j, cb_sq, 1);
-    tile_regs_acquire();
-    for (uint32_t r = 0; r < Mt; ++r) {
-        matmul_tiles(cb_j, cb_sq, 0, r, r);
+    for (uint32_t r0 = 0; r0 < Mt; r0 += DB) {
+        const uint32_t n = Mt - r0 < DB ? Mt - r0 : DB;
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < n; ++i) {
+            matmul_tiles(cb_j, cb_sq, 0, r0 + i, i);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < n; ++i) {
+            pack_tile(i, cb_p);
+        }
+        tile_regs_release();
     }
-    tile_regs_commit();
-    tile_regs_wait();
-    for (uint32_t r = 0; r < Mt; ++r) {
-        pack_tile(r, cb_p);
-    }
-    tile_regs_release();
     cb_push_back(cb_p, Mt);
     cb_pop_front(cb_sq, Mt);
 }
@@ -85,44 +93,50 @@ FORCE_INLINE void reduce(uint32_t cb_g) {
     cb_wait_front(cb_g, Mt * NT);
     cb_reserve_back(cb_s, Mt);
     matmul_init(cb_jw, cb_g, 0);
-    tile_regs_acquire();
-    for (uint32_t r = 0; r < Mt; ++r) {
-        for (uint32_t t = 0; t < NT; ++t) {
-            matmul_tiles(cb_jw, cb_g, 0, r * NT + t, r);
+    for (uint32_t r0 = 0; r0 < Mt; r0 += DB) {
+        const uint32_t n = Mt - r0 < DB ? Mt - r0 : DB;
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < n; ++i) {
+            for (uint32_t t = 0; t < NT; ++t) {
+                matmul_tiles(cb_jw, cb_g, 0, (r0 + i) * NT + t, i);
+            }
         }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < n; ++i) {
+            pack_tile(i, cb_s);
+        }
+        tile_regs_release();
     }
-    tile_regs_commit();
-    tile_regs_wait();
-    for (uint32_t r = 0; r < Mt; ++r) {
-        pack_tile(r, cb_s);
-    }
-    tile_regs_release();
     cb_push_back(cb_s, Mt);
     cb_pop_front(cb_g, Mt * NT);
     cb_wait_front(cb_s, Mt);
 
     cb_reserve_back(cb_rr, Mt);
-    transpose_init(cb_s);
-    tile_regs_acquire();
-    for (uint32_t r = 0; r < Mt; ++r) {
-        transpose_tile(cb_s, r, r);
+    for (uint32_t r0 = 0; r0 < Mt; r0 += DB) {
+        const uint32_t n = Mt - r0 < DB ? Mt - r0 : DB;
+        transpose_init(cb_s);
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < n; ++i) {
+            transpose_tile(cb_s, r0 + i, i);
+        }
+        rsqrt_tile_init();
+        for (uint32_t i = 0; i < n; ++i) {  // faces 0 and 2 (columns 0-15) only
+            MATH(SFPU_UNARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                calculate_rsqrt,
+                (APPROX, 8, DST_ACCUM_MODE, false, false),
+                i,
+                VectorMode::C));
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < n; ++i) {
+            pack_tile(i, cb_rr);
+        }
+        tile_regs_release();
     }
-    rsqrt_tile_init();
-    for (uint32_t r = 0; r < Mt; ++r) {  // faces 0 and 2 (columns 0-15) only
-        MATH(SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_rsqrt,
-            (APPROX, 8, DST_ACCUM_MODE, false, false),
-            r,
-            VectorMode::C));
-    }
-    tile_regs_commit();
-    tile_regs_wait();
-    for (uint32_t r = 0; r < Mt; ++r) {
-        pack_tile(r, cb_rr);
-    }
-    tile_regs_release();
     cb_push_back(cb_rr, Mt);
     cb_pop_front(cb_s, Mt);
 }

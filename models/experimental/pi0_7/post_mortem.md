@@ -955,3 +955,50 @@ The K/V sends are now link-bound (~18 GB/s over the 2 links between the rows): e
 still stall row 0 by ~0.56 ms per stage (row 0 39.0 ms, end to end 59.4 ms, throughput mode 46.4 ms), so they stay off.
 
 Remaining audit gaps: bf8 prefix matmul outputs, fp32 accumulation off on expert norms, RoPE tables in L1.
+
+### 2026-12-09: Fused expert up|gate matmul + geglu (16-chip 59.1 -> 57.9 ms)
+
+The expert's [64, 1280] × [1280, 9216] up|gate matmul (26-30 µs) and the geglu after it (7.3 µs) are now one
+`ttnn.generic_op` (`tt/fused_upgate_geglu.py`, `kernels/ugg_*.cpp`), used when the expert weights are in L1 (16-chip
+denoise chips; `PI07_FUSED_UGG=0` turns it off):
+
+- `shard_upgate` stores each core's weight columns (up j, j+1 and the matching gate columns) as its own L1 shard on
+  72 cores: no scattered weight reads (72 cores reading interleaved L1 at once ran at ~7 GB/s each).
+- h (64 × 1280, 160 KB) is multicast once, in K chunks of 8 tiles, from core 0 to two rectangles (split where the NoC
+  columns jump). One semaphore per core counts chunks: no per-block handshakes, which is what bounds the stock 1D
+  matmul at 64 rows. Core 0's writer kernel reads h on the other NoC while its reader multicasts.
+- Each core accumulates its up and gate tiles in one fp32 DST block (`dst_full_sync_en`, 8 tiles), applies tanh GELU
+  and the product there and packs [64, 64]: the [64, 9216] intermediate never exists.
+
+| Traced micro-benchmark (1 chip) | µs | PCC vs torch |
+|---|---|---|
+| stock: 1D mcast matmul + fused geglu | 29.5 | 0.999803 |
+| fused, h read by the multicasting reader | 18.9 | 0.999806 |
+| fused, h read by the writer (other NoC) | **16.9** | 0.999806 |
+
+Device profile of the fused kernel: matmul ≈ 4.5 µs of math but finishes at ~10 µs (waiting on the h chunks), GELU +
+product 6.5 µs.
+
+L1 cost: an L1 buffer takes the same address range on every core, so the 174 KB per layer shard costs 174 KB of address
+space per core, where the interleaved weight cost ~104 KB. With qkv also in L1 the 4-layer chips came up 62 KB short
+(`static circular buffer region ends at 329472`, L1 buffer at 267328). The fused kernel's default therefore keeps qkv in
+DRAM (`PI07_L1_EXW` defaults to `none` with it): qkv 12 -> 18 µs per layer, still ~8 µs per layer net. Capping the
+down matmul's in0 block at 8 or 12 tiles (to shrink its CBs instead) cost more than it saved.
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip | 59.1 ms (denoise 24.6) | **57.9 ms** (denoise 23.4) | 0.99920 (new noise 0.99932) |
+| throughput mode | 35.6 ms | 35.6 ms | |
+
+Bugs found on the way:
+
+- **Semaphore source reuse.** The sender wrote `sem = c + 1` while the previous semaphore multicast could still be
+  reading it as its source, so a receiver could see c + 2 before chunk c + 1 arrived (garbage on the far rectangle,
+  first launch, 1-tile chunks). Fixed with `noc_async_writes_flushed()` before the update.
+- **One sender per rectangle** (14.8 µs alone) hung when h was read on the multicast NoC, even on one chip. With the
+  reads on the other NoC it passed repeated runs on 5 chips, but still hung inside the 16-chip pipeline (eager
+  build, after `glx_reset`). Parked: worth ~0.36 ms end to end.
+
+Also fixed: `fused_res_norm` at 160 rows (Mt = 5) overflowed DST and returned inf; its partial / reduce passes now run in
+blocks of 4 tiles (only the prefix trial used that shape). The fused prefix residual norm itself measured 19.9 µs +
+4.7 µs reshard vs 27.0 µs stock per call: marginal, parked.

@@ -25,6 +25,7 @@ import ttnn
 
 from models.experimental.pi0_7.tt.fused_ex_attn import fused_ex_attn
 from models.experimental.pi0_7.tt.fused_geglu import fused_geglu
+from models.experimental.pi0_7.tt.fused_upgate_geglu import fused_upgate_geglu, shard_upgate
 from models.experimental.pi0_7.tt.fused_res_norm import fused_res_norm
 from models.experimental.pi0_7.tt.fused_qk_norm_rope import fused_qk_norm_rope, signed_sin
 
@@ -135,6 +136,8 @@ class TtPi07:
         # (tt/fused_qk_norm_rope.py; 71.7 -> 15.5 us per layer in a traced micro-benchmark, PCC 0.99999 vs torch)
         self.fused_qk = os.environ.get("PI07_FUSED_QK", "1") == "1"
         self.fused_geglu = os.environ.get("PI07_FUSED_GEGLU", "1") == "1"  # tt/fused_geglu.py
+        # tt/fused_upgate_geglu.py: [up | gate] matmul + geglu in one kernel on core-local weight shards (L1 only)
+        self.fused_ugg = expert_l1_mlp and os.environ.get("PI07_FUSED_UGG", "1") == "1"
         self.fused_resnorm = os.environ.get("PI07_FUSED_RESNORM", "1") == "1"  # tt/fused_res_norm.py
         # expert QK^T + softmax + PV + head concat in one key-split kernel (tt/fused_ex_attn.py; 58 -> ~34 us per layer)
         self.fused_attn = os.environ.get("PI07_FUSED_ATTN", "1") == "1"
@@ -220,7 +223,9 @@ class TtPi07:
         pin, pout = (self._pad, lambda t: self._pad(t, 0)) if ada else (lambda t: t, lambda t: t)
         # PI07_L1_EXW (comma list of qkv,o,down): with expert_l1_mlp, also keep these in L1 (4-5 layers per denoise chip)
         # qkv in L1: 18 -> 12 us per layer; qkv + o + down do not fit next to the L1 K/V on the 5-layer chips
-        l1w = os.environ.get("PI07_L1_EXW", "qkv").split(",") if ada and self.expert_l1_mlp else []
+        # the fused up|gate kernel's per-core weight shards take that L1, so its default keeps qkv in DRAM
+        dflt = "none" if self.fused_ugg else "qkv"
+        l1w = os.environ.get("PI07_L1_EXW", dflt).split(",") if ada and self.expert_l1_mlp else []
         exw = lambda n: ttnn.L1_MEMORY_CONFIG if n in l1w else None  # noqa: E731
         L = {
             "tp": tp,
@@ -230,17 +235,15 @@ class TtPi07:
             "k_norm": self._vec(1 + w[a + "k_norm.weight"]),
             "gate": None if ada else self._lin(w[p + "mlp.gate_proj.weight"], shard_dim=col),
             "up": None if ada else self._lin(w[p + "mlp.up_proj.weight"], shard_dim=col),
-            # expert: one [up | gate] matmul feeding ttnn.geglu (= up * gelu(gate))
-            "upgate": (
-                self._lin(
-                    pin(torch.cat([w[p + "mlp.up_proj.weight"], w[p + "mlp.gate_proj.weight"]], 0)),
-                    mem=ttnn.L1_MEMORY_CONFIG if self.expert_l1_mlp else None,
-                )
-                if ada
-                else None
-            ),
+            "upgate": None,  # expert: set below
             "down": self._lin(pout(w[p + "mlp.down_proj.weight"]), shard_dim=row, mem=exw("down")),
         }
+        if ada:  # expert: one [up | gate] matmul feeding geglu (= up * gelu(gate)), fused into one kernel if in L1
+            ug = pin(torch.cat([w[p + "mlp.up_proj.weight"], w[p + "mlp.gate_proj.weight"]], 0))
+            if self.fused_ugg:
+                L["upgate_sh"] = shard_upgate(ug.T.contiguous(), self.device, dtype=self.w_dtype)
+            else:
+                L["upgate"] = self._lin(ug, mem=ttnn.L1_MEMORY_CONFIG if self.expert_l1_mlp else None)
         if not ada:  # the expert's post norms carry its adaRMS gate, so they live in self.mods
             L["post_attn"] = self._vec(1 + w[p + "post_attention_layernorm.weight"])
             L["post_ffw"] = self._vec(1 + w[p + "post_feedforward_layernorm.weight"])
@@ -778,6 +781,8 @@ class TtPi07:
 
     def _mlp(self, x, L):
         mc = self._mc(x)
+        if "upgate_sh" in L:
+            return self._linear(fused_upgate_geglu(x, L["upgate_sh"], memory_config=mc), L["down"], ex_mm=True)
         if L["upgate"] is not None:
             return self._linear(self._geglu(self._linear(x, L["upgate"], ex_mm=True), mc), L["down"], ex_mm=True)
         g = self._linear(x, L["gate"], act=ttnn.UnaryOpType.GELU_TANH, ck=self.mlp_cfg)  # Gemma3: gelu_pytorch_tanh
