@@ -134,8 +134,9 @@ L1_OP_BUDGET = 1347776
 # Refinement 7: the budget a plan is fitted to is min(L1_OP_BUDGET, the L1 free on the device) (a caller may hold most
 # of L1, e.g. ttnn's L1-pressure tests); set by gen_reshape around planning, None outside it.
 _active_l1_budget = None
-# L1 left free beside a plan's CBs when the budget is capped by the device's free L1.
-L1_FREE_MARGIN = 16 * 1024
+# L1 left free beside a plan's CBs when the budget is capped by the device's free L1. Refinement 12: 0, the free L1
+# is measured exactly (below the lowest L1 buffer, the output included), so the plan fits wherever native's does.
+L1_FREE_MARGIN = 0
 # Plans up to this many bytes of L1 per core skip the free-L1 query on a cache hit (it costs ~2.5 us of host time).
 L1_CHECK_BYTES = 64 * 1024
 
@@ -588,6 +589,11 @@ class _CoreRangesMixin:
         return ttnn.CoreRangeSet(ranges)
 
     @property
+    def movers(self):
+        """Movers per core: MOVERS_PER_CORE, or 1 where L1 holds no two-mover plan (_fit_movers)."""
+        return len(self.roles)
+
+    @property
     def stage_bytes(self):
         return STAGE_DEPTH * self.stage_slot_bytes
 
@@ -623,7 +629,7 @@ class _Plan(_CoreRangesMixin):
 
     @property
     def l1_bytes_per_core(self):
-        return _core_bytes(self.stage_slot_bytes, self.image_slot_bytes, self.plan_bytes)
+        return _core_bytes(self.stage_slot_bytes, self.image_slot_bytes, self.plan_bytes, self.movers)
 
     @property
     def out_pages(self):
@@ -680,12 +686,13 @@ def _bfp8_regions(max_copies, trs, face_row_bytes, dram_align):
     return max_copies * (face_row_bytes + dram_align), 2 * trs * face_row_bytes
 
 
-def _core_bytes(stage_slot, image_slot, plan):
+def _core_bytes(stage_slot, image_slot, plan, movers=None):
     """L1 per core: every mover's staging and image at their buffer depths, plus its plan."""
-    return MOVERS_PER_CORE * (STAGE_DEPTH * stage_slot + IMAGE_DEPTH * image_slot + plan)
+    movers = MOVERS_PER_CORE if movers is None else movers
+    return movers * (STAGE_DEPTH * stage_slot + IMAGE_DEPTH * image_slot + plan)
 
 
-def _split_atoms(atoms_total, cores, two_halves=None, atoms_share_tiles=False, min_core_atoms=1):
+def _split_atoms(atoms_total, cores, two_halves=None, atoms_share_tiles=False, min_core_atoms=1, movers=None):
     """Atoms [0, atoms_total) over min(max_cores, atoms_total) cores taken in order from `cores`, each
     core's range split over its movers. Returns (num_cores, roles per mover, max atoms of any mover).
 
@@ -694,9 +701,10 @@ def _split_atoms(atoms_total, cores, two_halves=None, atoms_share_tiles=False, m
     half m. Carve-outs, each measured: atoms with one half (W_out % 32 in 1..16, only the last tile column, i.e.
     the core's last atom) would idle mover 1 (f120 +14%); with one atom per output tile (dst H <= atom_rows) and
     several atoms per core, both movers would walk every tile of the core (q364 +13%)."""
+    movers = MOVERS_PER_CORE if movers is None else movers
     max_cores = len(cores) if MAX_CORES is None else min(MAX_CORES, len(cores))
     num_cores = max(1, min(max_cores, -(-atoms_total // min_core_atoms)))
-    roles = [[] for _ in range(MOVERS_PER_CORE)]
+    roles = [[] for _ in range(movers)]
     max_mover_atoms = 0
     for i in range(num_cores):
         begin = i * atoms_total // num_cores
@@ -704,7 +712,7 @@ def _split_atoms(atoms_total, cores, two_halves=None, atoms_share_tiles=False, m
         xy = cores[i]
         if (
             two_halves is not None
-            and MOVERS_PER_CORE == 2
+            and movers == 2
             and count > 0
             and two_halves(begin + count - 1)
             and (count == 1 or atoms_share_tiles)
@@ -713,32 +721,33 @@ def _split_atoms(atoms_total, cores, two_halves=None, atoms_share_tiles=False, m
                 roles[m].append((xy, begin, count, m, m + 1))
             max_mover_atoms = max(max_mover_atoms, count)
             continue
-        for m in range(MOVERS_PER_CORE):
-            share = count // MOVERS_PER_CORE + (1 if m < count % MOVERS_PER_CORE else 0)
+        for m in range(movers):
+            share = count // movers + (1 if m < count % movers else 0)
             roles[m].append((xy, begin, share) + ((0, 2) if two_halves is not None else ()))
             begin += share
             max_mover_atoms = max(max_mover_atoms, share)
     return num_cores, tuple(tuple(r) for r in roles), max_mover_atoms
 
 
-def _split_units(atoms_total, cores, two_halves):
+def _split_units(atoms_total, cores, two_halves, movers=None):
     """TILE_UNIT_SPLIT: one (atom, face-column half) unit per mover, units in atom order over cores taken row-major.
     Returns (num_cores, roles, 1), or None (the atom split applies). A mover left without a unit
     (odd unit count) gets an empty range."""
+    movers = MOVERS_PER_CORE if movers is None else movers
     units = []
     for a in range(atoms_total):
         units += [(a, 0, 1), (a, 1, 2)] if two_halves(a) else [(a, 0, 2)]
     max_cores = len(cores) if MAX_CORES is None else min(MAX_CORES, len(cores))
     # Only where the atom split would stack atoms on a core (measured: (1,185)->(1,1,185,1), 12 atoms, 5.7 us on 12
     # cores vs 6.2 us on 6 under the unit split), and only while every mover can take one unit.
-    if atoms_total <= max_cores or len(units) > max_cores * MOVERS_PER_CORE:
+    if atoms_total <= max_cores or len(units) > max_cores * movers:
         return None
-    num_cores = -(-len(units) // MOVERS_PER_CORE)
-    roles = [[] for _ in range(MOVERS_PER_CORE)]
+    num_cores = -(-len(units) // movers)
+    roles = [[] for _ in range(movers)]
     for i in range(num_cores):
         xy = cores[i]
-        for m in range(MOVERS_PER_CORE):
-            u = i * MOVERS_PER_CORE + m
+        for m in range(movers):
+            u = i * movers + m
             a, lo, hi = units[u] if u < len(units) else (0, 0, 2)
             roles[m].append((xy, a, int(u < len(units)), lo, hi))
     return num_cores, tuple(tuple(r) for r in roles), 1
@@ -748,27 +757,47 @@ def _l1_budget():
     return L1_OP_BUDGET if _active_l1_budget is None else min(L1_OP_BUDGET, _active_l1_budget)
 
 
-def _fit_block_atoms(max_mover_atoms, slot_bytes_fn):
+class _L1DoesNotFit(RuntimeError):
+    """No block of the plan fits the L1 budget."""
+
+
+def _fit_block_atoms(max_mover_atoms, slot_bytes_fn, movers=None):
     """The coarsest block (≤ the largest mover's share, ≤ MAX_BLOCK_ATOMS) whose CB_ALIGN-rounded
     footprint fits L1_OP_BUDGET. slot_bytes_fn(atoms) -> unrounded (stage slot, image slot, plan) bytes,
     linear in atoms. Returns (block_atoms, rounded slot bytes)."""
-    bytes_per_atom = _core_bytes(*slot_bytes_fn(1))
     budget = _l1_budget()
+    # The CB_ALIGN-rounded one-atom footprint: the smallest plan there is.
+    one_atom = _core_bytes(*(_round_up(b, CB_ALIGN) for b in slot_bytes_fn(1)), movers)
+    if one_atom > budget:
+        raise _L1DoesNotFit(f"gen_reshape: one atom needs {one_atom} B of L1 per core, more than the {budget} B free")
+    bytes_per_atom = _core_bytes(*slot_bytes_fn(1), movers)
     l1_cap_atoms = budget // bytes_per_atom
-    if l1_cap_atoms < 1:
-        raise RuntimeError(f"gen_reshape: one atom needs more than {budget} B of L1 per core")
     block_atoms = max(1, min(max_mover_atoms, l1_cap_atoms))
     if MAX_BLOCK_ATOMS is not None:
         block_atoms = max(1, min(block_atoms, MAX_BLOCK_ATOMS))
     while True:
         slots = tuple(_round_up(b, CB_ALIGN) for b in slot_bytes_fn(block_atoms))
-        total = _core_bytes(*slots)
+        total = _core_bytes(*slots, movers)
         if total <= budget or block_atoms == 1:
             break
         block_atoms -= 1
     if total > budget:
-        raise RuntimeError(f"gen_reshape: {total} B of L1 per core exceeds the {budget} B budget")
+        raise _L1DoesNotFit(f"gen_reshape: {total} B of L1 per core exceeds the {budget} B budget")
     return block_atoms, slots
+
+
+def _fit_movers(split_fn, slot_bytes_fn):
+    """Refinement 12: the work split and block over MOVERS_PER_CORE movers per core, or, only where L1 holds no
+    block of that plan (a caller holding nearly all of L1), over one mover: a single mover's buffers are the
+    smallest plan there is. split_fn(movers) -> (num_cores, roles, max mover atoms).
+    Returns (num_cores, roles, max mover atoms, block_atoms, rounded slot bytes)."""
+    for movers in sorted({MOVERS_PER_CORE, 1}, reverse=True):
+        num_cores, roles, max_mover_atoms = split_fn(movers)
+        try:
+            return (num_cores, roles, max_mover_atoms, *_fit_block_atoms(max_mover_atoms, slot_bytes_fn, movers))
+        except _L1DoesNotFit:
+            if movers == 1:
+                raise
 
 
 def _make_plan(in_shape, out_shape, elem, cores, dram_align, bfp8=False, sharded=False, pad_bits=None):
@@ -796,15 +825,21 @@ def _make_plan(in_shape, out_shape, elem, cores, dram_align, bfp8=False, sharded
 
     read_lanes = _read_lanes(bfp8, sharded)
     two_halves = lambda a: dst.W - TILE * (a // atoms_per_col) > FACE
-    split = _split_units(atoms_total, cores, two_halves) if TILE_UNIT_SPLIT["bfp8" if bfp8 else "other"] else None
-    if split is None:
-        split = _split_atoms(atoms_total, cores, two_halves=two_halves, atoms_share_tiles=dst.H > atom_rows)
-    num_cores, roles, max_mover_atoms = split
+
+    def split_fn(movers):
+        split = None
+        if TILE_UNIT_SPLIT["bfp8" if bfp8 else "other"]:
+            split = _split_units(atoms_total, cores, two_halves, movers)
+        if split is None:
+            split = _split_atoms(
+                atoms_total, cores, two_halves=two_halves, atoms_share_tiles=dst.H > atom_rows, movers=movers
+            )
+        return split
 
     # Unrounded footprint is linear in atoms, so one atom gives the BB-05 cap on block_atoms.
     pad_fill = pad_bits is not None
-    block_atoms, (stage_slot, image_slot, plan_bytes) = _fit_block_atoms(
-        max_mover_atoms,
+    num_cores, roles, _, block_atoms, (stage_slot, image_slot, plan_bytes) = _fit_movers(
+        split_fn,
         lambda n: _slot_bytes(n, atom_rows, s_bound, face_row_bytes, dram_align, bfp8, read_lanes, pad_fill),
     )
     # Pad fill: one face of the pad value after the plan proper (CB_ALIGN-rounded, so NoC-aligned).
@@ -885,7 +920,7 @@ class _RmPlan(_CoreRangesMixin):
 
     @property
     def l1_bytes_per_core(self):
-        return _core_bytes(self.stage_slot_bytes, self.image_slot_bytes, self.plan_bytes)
+        return _core_bytes(self.stage_slot_bytes, self.image_slot_bytes, self.plan_bytes, self.movers)
 
     def mover_runtime_args(self, mover, core_index):
         """[atom_begin, atom_count] (+ [core_begin, core_count, role] under the shared read). Role: 0 waits for
@@ -895,10 +930,10 @@ class _RmPlan(_CoreRangesMixin):
         (x, y), begin, count = self.roles[mover][core_index]
         if not self.shared_read:
             return [begin, count]
-        shares = [self.roles[m][core_index] for m in range(MOVERS_PER_CORE)]
+        shares = [self.roles[m][core_index] for m in range(self.movers)]
         core_begin = shares[0][1]
         core_count = sum(share[2] for share in shares)
-        reader = (x + y) % MOVERS_PER_CORE
+        reader = (x + y) % self.movers
         if shares[reader][2] == 0:
             reader = 0
         partner_waits = any(share[2] > 0 for m, share in enumerate(shares) if m != reader)
@@ -943,16 +978,16 @@ def _make_rm_plan(in_shape, out_shape, elem, cores, dram_align, l1_banks=False):
         slot_fn = lambda n: (n * w_out * elem + dram_align, 0, 0)
     else:
         slot_fn = lambda n: _rm_slot_bytes(n, s_bound, dram_align, read_gap, RM_FOLD == "linear")
-    num_cores, roles, max_mover_atoms = _split_atoms(
-        atoms_total, cores, min_core_atoms=max(1, -(-RM_PAGE_RUNS_MIN_CORE_BYTES // (w_out * elem))) if page_runs else 1
+    min_core_atoms = max(1, -(-RM_PAGE_RUNS_MIN_CORE_BYTES // (w_out * elem))) if page_runs else 1
+    num_cores, roles, max_mover_atoms, block_atoms, (stage_slot, image_slot, plan_bytes) = _fit_movers(
+        lambda movers: _split_atoms(atoms_total, cores, min_core_atoms=min_core_atoms, movers=movers), slot_fn
     )
-    block_atoms, (stage_slot, image_slot, plan_bytes) = _fit_block_atoms(max_mover_atoms, slot_fn)
     # The shared read stages the core's whole range (every mover's single block) in one CB.
     shared_read = (
         not page_runs
         and RM_SHARED_READ
         and RM_FOLD == "linear"
-        and MOVERS_PER_CORE > 1
+        and len(roles) > 1
         and STAGE_DEPTH == 1
         and block_atoms >= max_mover_atoms
     )
@@ -1149,7 +1184,7 @@ def _store_direct(plan):
 
 def _rm_compile_args(plan, cb_stage, cb_image, cb_plan, mover):
     # Under the shared read the staging slot is the core's: every mover's slot, pooled in one CB.
-    stage_slot_bytes = plan.stage_slot_bytes * (MOVERS_PER_CORE if plan.shared_read else 1)
+    stage_slot_bytes = plan.stage_slot_bytes * (plan.movers if plan.shared_read else 1)
     return [
         plan.elem,
         plan.w_in,
@@ -1172,7 +1207,7 @@ def _rm_compile_args(plan, cb_stage, cb_image, cb_plan, mover):
         SHARED_READ_SEM,
         int(plan.bank_split),
         mover,
-        MOVERS_PER_CORE,
+        plan.movers,
         int(plan.l1_banks),
         int(plan.page_runs),
     ]
@@ -1194,11 +1229,11 @@ def _build_descriptor(plan, input_tensor, output_tensor):
     semaphores = []
     if shared_read:
         semaphores.append(ttnn.SemaphoreDescriptor(id=SHARED_READ_SEM, core_ranges=core_ranges, initial_value=0))
-    for mover in range(MOVERS_PER_CORE):
+    for mover in range(plan.movers):
         (cb_stage, cb_image, cb_plan), processor = MOVERS[mover]
         noc = MOVER_NOCS[mover]
         stage_cb = MOVERS[0][0][0] if shared_read else cb_stage
-        stage_bytes = (MOVERS_PER_CORE * plan.stage_bytes if mover == 0 else 0) if shared_read else plan.stage_bytes
+        stage_bytes = (plan.movers * plan.stage_bytes if mover == 0 else 0) if shared_read else plan.stage_bytes
         compile_args = [*compile_args_fn(plan, stage_cb, cb_image, cb_plan, mover), *in_accessor, *out_accessor]
         runtime_args = ttnn.RuntimeArgs()
         for i, ((x, y), *role_args) in enumerate(plan.roles[mover]):
@@ -1256,8 +1291,16 @@ def _cache_key(input_tensor, req, out_mc, cores, pad_bits):
 
 def _free_l1_budget(device):
     """None when L1 holds the whole L1_OP_BUDGET free; else the free L1 per bank less L1_FREE_MARGIN (the CBs of a
-    plan must fit under the L1 buffers the caller holds)."""
-    free = ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
+    plan must fit under the L1 buffers the caller holds).
+
+    Refinement 12: the CBs occupy L1 from the allocator base up, so the room is the free block at the base, i.e. the
+    lowest allocated L1 address (block addresses are base-relative), not the largest free block anywhere: a hole
+    freed above a small buffer at the bottom is no room for CBs."""
+    view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+    free = min(
+        (int(block["address"]) for block in view.block_table if block["allocated"] == "yes"),
+        default=view.total_bytes_per_bank,
+    )
     if free >= L1_OP_BUDGET + L1_FREE_MARGIN:
         return None
     return max(0, free - L1_FREE_MARGIN)
@@ -1357,6 +1400,14 @@ def gen_reshape(
     cores = _worker_cores(device, sub_core_grids)
     key = _cache_key(input_tensor, req, out_mc, cores, pad_bits)
     entry = _DESCRIPTOR_CACHE.get(key)
+    # Refinement 12: the output is allocated before L1 is measured, so an L1 output's own pages are not counted as
+    # room for the plan's CBs (exact, no margin).
+    output_tensor = ttnn.allocate_tensor_on_device(
+        ttnn.TensorSpec(
+            ttnn.Shape(list(out_shape)), input_tensor.dtype, input_tensor.layout, out_mc, tile=input_tensor.tile
+        ),
+        device,
+    )
     budget = None
     if entry is None or entry[1] > L1_CHECK_BYTES:
         # A plan this large may not fit beside the L1 the caller holds: fit it to the free L1 instead.
@@ -1370,15 +1421,12 @@ def gen_reshape(
         global _active_l1_budget
         _active_l1_budget = budget
         try:
-            plan = _plan_for(input_tensor, req, out_mc, cores, pad_bits)  # refuses before anything is allocated
+            plan = _plan_for(input_tensor, req, out_mc, cores, pad_bits)
+        except Exception:
+            ttnn.deallocate(output_tensor)  # a refusal leaves nothing allocated
+            raise
         finally:
             _active_l1_budget = None
-    output_tensor = ttnn.allocate_tensor_on_device(
-        ttnn.TensorSpec(
-            ttnn.Shape(list(out_shape)), input_tensor.dtype, input_tensor.layout, out_mc, tile=input_tensor.tile
-        ),
-        device,
-    )
     if req.kind != "reshape":
         # Native returns a view here, which keeps the input's tensor topology.
         output_tensor.update_tensor_topology(input_tensor.tensor_topology())
@@ -1411,7 +1459,7 @@ def describe_plan(
     out_mc = _output_memory_config(input_tensor, out_shape, memory_config)
     plan = _plan_for(input_tensor, req, out_mc, _worker_cores(input_tensor.device(), sub_core_grids))
     roles = []
-    for mover in range(MOVERS_PER_CORE):
+    for mover in range(plan.movers):
         _, processor = MOVERS[mover]
         noc = MOVER_NOCS[mover]
         for xy, begin, count, *halves in plan.roles[mover]:

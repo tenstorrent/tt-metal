@@ -370,7 +370,7 @@ Bullet 3 FAIL: golden responsible cells 0/59 below majority threshold.
 - The golden suite and the unit tests pass; no case that was faster than stock becomes slower.
 **Outcome**: No op change: the op's program key does not move between a warm-up call and a captured call of the same form. 58 forms were checked, each warmed up with its output kept alive: every model form, ttnn's tile-rows/LCM/demoted forms, RM DRAM/L1, unaligned TILE, sub_core_grids, pad_value, and L1 pressure with the frontier moving. All trace with no cache entry added and replay bit-exact (`test_gen_reshape_trace_capture.py`). Why (a) fails under the given command (no `G6_SHIM_FORCE`): its warm-up is ttnn's internal `reshape_force_codegen`, which compiles *native's* program. So the call inside the capture is gen_reshape's *first* call, and it must compile. The only ways around that are to run native's program (forbidden: no native op inside) or to load binaries during capture (TT_FATAL). With `G6_SHIM_FORCE=1` the warm-up is the op: (a) and (b) pass. (b) is listed: after native's forced entry has compiled native's program, the op's own single program is a second entry. From an empty cache the op leaves no more entries than stock on every form (`test_cache_entries_at_most_stock`), and none on a repeat call. Perf: no kernel/plan/descriptor change, device time unchanged.
 
-### [ ] Refinement 12 — gen_reshape: run with as little free L1 as ttnn's own reshape runs with
+### [x] Refinement 12 — gen_reshape: run with as little free L1 as ttnn's own reshape runs with
 
 **Type**: bug fix
 
@@ -381,3 +381,4 @@ Bullet 3 FAIL: golden responsible cells 0/59 below majority threshold.
 **Done when**:
 - The four listed tests pass with the op swapped in.
 - The golden suite and the unit tests pass; no case that was faster than stock becomes slower.
+**Outcome**: fixed both halves. (1) The measure: free L1 was the largest free block less a 16 KiB margin, so at native's floor (5120 / 10496 / 9216 / 832 B free for tile_rows / mapped / lcm / rm) the budget was 0. It is now the free block at the allocator base (the lowest allocated L1 address from the memory view's block table, where the CBs go), measured after the output is allocated, with no margin. (2) The plan: the TILE forms' one-atom plans (1280 / 2048 / 1024 B) fit at that edge; the rm form's two-mover one-atom plan (1152 B) does not fit in 832 B, so `_fit_movers` falls back to one mover (576 B), only where the two-mover plan does not fit. The four pinned tests pass with the op swapped in. Unconstrained plans are unchanged, so device time is unchanged where L1 is not tight.

@@ -180,4 +180,7 @@ bfloat8_b keep 1, so their CBs are unchanged). No CB added; two existing buffers
 - **Page copies** (relabel / shrink): the `rm_page_runs` buffers (`cb_src_stage_m{0,1}` only), with page = one input
   page. Each input page of the output's extent crosses once, each output page once.
 - **Budget**: `_fit_block_atoms` fits to `_l1_budget()` = min(`L1_OP_BUDGET`, free L1 per bank - `L1_FREE_MARGIN`
-  = 16 KiB) when the device holds less than the budget free.
+  = 0) when the device holds less than the budget free. Free L1 = the lowest allocated L1 address relative to the
+  allocator base (the CB region's room), measured after the output is allocated (Refinement 12; was the largest free
+  block less 16 KiB). Smallest plan: one atom, single-buffered, on one mover (`_fit_movers`, used only where the
+  two-mover one-atom plan does not fit): e.g. rm [64,97]->[97,64] bf16 576 B vs 1152 B on two movers.

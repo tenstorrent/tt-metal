@@ -874,3 +874,44 @@ No raw LLK was graduated. Both graduated paths use the dataflow_api NoC calls an
   - sub_core_grids, pad_value, and L1 pressure with DRAM and L1 outputs;
   - `test_cache_entries_at_most_stock` on 58 forms.
   It passes before and after: there was no op-side bug for it to catch.
+
+## Refinement 12 — gen_reshape: run with as little free L1 as ttnn's own reshape runs with
+- Date: 2026-12-09
+- What was done:
+  - Reproduced all four `test_reshape_codegen_runs_at_native_l1_floor` cases with the op swapped in
+    ("one atom needs more than 0 B").
+  - Native's floor, found by the test's own bisection (probe_048): tile_rows 5120 B, mapped 10496 B, lcm 9216 B,
+    rm 832 B free per bank.
+  - The op's smallest (one-atom) plans: 1280, 2048, 1024 and 1152 B.
+  - Cause 1, the measure: the budget was free L1 less `L1_FREE_MARGIN` = 16 KiB, so it was 0 at every floor.
+    The free figure was also the largest free block anywhere. The CBs grow from the allocator base, and a hole
+    above a small buffer is no room for them (probe_049 shows 1.45 MB reported with only 5056 B at the base).
+  - Fix 1: `_free_l1_budget` takes the lowest allocated L1 address, which is base-relative in the block table.
+    The output is allocated before the measure (a refusal deallocates it), so an L1 output is counted exactly.
+    `L1_FREE_MARGIN` = 0.
+  - Cause 2, the plan: rm [64,97]->[97,64] needs 2 x 576 B on two movers, more than 832 B.
+  - Fix 2: `_fit_movers` fits the split and block over `MOVERS_PER_CORE` movers. Only when no block of that plan
+    fits does it fall back to one mover per core, the smallest plan there is.
+    - The mover count is now `len(plan.roles)` (`plan.movers`), used by the descriptor, the rm compile args
+      (`kMovers`), the shared read and `describe_plan`.
+    - The one-mover kernels are the paths already pinned by the `one_mover` knob tests.
+  - `_fit_block_atoms` raises `_L1DoesNotFit` (a RuntimeError) with the one-atom byte count.
+  - Reused: the existing planners, kernels and the `MOVERS_PER_CORE=1` kernel path.
+    Added: `_fit_movers`, a `movers` parameter on `_split_atoms`, `_split_units`, `_core_bytes` and
+    `_fit_block_atoms`, and the exact free-L1 measure.
+- Accuracy achieved: bit-exact (copy op) on the four floor forms at native's edge, and on [1,1,512,2048]->[1,1,2048,512]
+  under fragmented L1 and [1,256,4096]->[1,256,32,128] into L1 under pressure.
+- Golden test progress: not run. `eval/golden_tests/gen_reshape/` holds no test files in this checkout, and
+  golden_phase0's junit reports 0 tests.
+- ttnn tests with the shim (`G6_SHIM=1 G6_SHIM_NOFB=1 G6_SHIM_STRICT=1 G6_SHIM_OPS=reshape`): 4/4 of
+  `test_reshape_codegen_runs_at_native_l1_floor` pass (each call was answered by the op). Before the change: 0/4.
+- Unit: test_gen_reshape, _row_major, _trace_capture, _ttnn_calls, _sharded_copy, _pinned_failures: 487 passed.
+- Perf: when L1 is not tight, the plans are byte-identical (the budget is `None` as before), so device time does not
+  change. Under pressure the budget is now at least the old one, so blocks are as coarse or coarser. One mover is
+  used only where two would not fit.
+- Issues encountered: the `L1_CHECK_BYTES` shortcut stays. A cache hit whose plan is at most 64 KiB skips the L1
+  query, so a form first run unconstrained and then rerun under a hog that leaves less than its plan can still clash.
+  This is the existing host-time trade-off, and the pinned tests do not hit it: they clear the program cache, and
+  the op's first call is a miss.
+- Tests added: tests/ttnn/unit_tests/operations/gen_reshape/test_gen_reshape_native_l1_floor.py, 6 cases: the four
+  floor forms, the fragmented-L1 measure and the L1 output. All 6 fail before the change and pass after.

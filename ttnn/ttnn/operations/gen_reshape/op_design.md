@@ -353,5 +353,7 @@ Helpers considered and rejected:
   range:
   - the half past the last valid column: the half-0 mover;
   - the rows past an image's last row: the atom holding that row.
-- **L1**: plans are fitted to min(`L1_OP_BUDGET`, free L1 - `L1_FREE_MARGIN`), queried on a cache miss or for plans
-  above `L1_CHECK_BYTES`.
+- **L1**: plans are fitted to min(`L1_OP_BUDGET`, free L1 - `L1_FREE_MARGIN` (0)), queried on a cache miss or for
+  plans above `L1_CHECK_BYTES`. Free L1 is the free block at the allocator base (the lowest allocated L1 address, the
+  output already allocated), where the CBs go. Where no block of the `MOVERS_PER_CORE`-mover plan fits, the plan falls
+  back to one mover per core (`_fit_movers`; Refinement 12).
