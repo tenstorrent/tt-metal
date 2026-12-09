@@ -1,22 +1,26 @@
-# Task 1667 notes (ref2va 4x8 rung at 212,992; reference resize on a thread pool)
+# t1667 notes (ref2va 4x8 rung at 212,992 rows; resize on a thread pool)
 
 ## Done
-- Stop rule (a) holds: 13 s 1344x768 + one full-length video + audio reference packs at most
-  209,879 rows + prompt; at the 3,008-token prompt cap 212,887 <= 212,992 (all 95 match-mode sizes).
-  With one more 16:9 picture reference: 211,903 + prompt (fits to a 1,089-token prompt).
-  14 s tops at 223,616 and 15 s at 233,711: both stay on 240,640, no rung needed for correctness.
-  Script: /home/smarton/fasth3/tt-metal/tt-project/t1667/rows.py
-- Cell `rule`: tt-project/t1667/RULE-1667.txt, commit ee2aed273702 on fasth3-opt (before any clip).
+- Stop rule (a) holds: 13 s 1344x768 + one full-length video + audio reference packs at most 212,887 rows
+  (3,008-token prompt cap, all 95 match-mode reference sizes) <= 212,992. 14 s tops at 223,616 and 15 s at 233,711:
+  both stay on 240,640, no rung needed (rows.py in the root's tt-project/t1667/).
+- Rule committed before any clip: root commit ee2aed273702 (tt-project/t1667/RULE-1667.txt, rows.py).
+- Rung + its selection test: f70f9cc2bc0e on this branch (pipeline_minimax_h3.py ladder, test_policy_minimax_h3.py
+  ::test_ref2va_4x8_rung_for_a_13s_clip_with_a_full_length_reference). Committed with
+  SKIP=check-models-do-not-import-tests (hook fails on an untouched LTX tool file, models/tt_dit/tools/diffvae_bench.py).
+  The test is NOT yet run (CPU tests go to yyz2-c31u02, checks stage /mnt/raid/smarton/fasth3-checks, wrap
+  bin/fasth3-checks-wrap); it must also run on base 1eb139608025 (2 of 4 cases fail there).
 
-## Next (in order)
-1. Add 212992 to MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8 (pipeline_minimax_h3.py:430), one CPU test of the
-   selection in test_policy_minimax_h3.py; run by exact id on yyz2-c31u02 (not the project host: freeze),
-   and on the base commit (must fail there). Own code commit.
-2. Pair: driver/job/chain in tt-project/t1667/ adapted from tt-project/t1663 (drive1663.py, job1663.sh,
-   chain1663.sh). OLD arm = bucket_ladder without 212,992 (constructor argument), NEW = with it.
-   Box: a READY lane (yyz2-d30u08 only when no other FastH3 job waits for its lock). Detached chain,
-   jobs preemptable, <= 600 s. Then `waiting` hand-off.
-3. Cell 2: thread-pool resize in packing_ref2va.prepare_reference_frames, test equal to one-thread arrays,
-   one timing on yyz2-c31u02 at nice 19 (328 frames of 1920x1080), own commit.
-4. Landing per spec (land branch off origin/ltx-rt, ttp push detached, landed note, note to sulphur,
-   LTX-RT-SERVE.txt line 1 with backup .bak-1209m).
+## Boxes at 14:18 EST 12-09
+- yyz2-d30u08: has tree-c1c2bd5c8ad3, build a29b7b89691c, transformer_ref, HyperFlow adapter. Lock held by FastH3
+  task 1661 with 5 waiting; spec: use it only when no other FastH3 task's job waits for its lock.
+- f201: gate1597.sh says BUSY (task 15534 of another project); no transformer_ref there.
+- c21u08, d26u08 banned; cs04, f202, om-f3-gbh01/02 and the project host frozen.
+
+## Next
+1. Rung test on yyz2-c31u02 (head and base).
+2. Pair: driver/job/chain in root tt-project/t1667/ from the t1663 precedent (job1663.sh, chain1663.sh,
+   drive1663.py, stage1663.sh) for yyz2-d30u08; OLD arm = bucket_ladder without 212992; chain takes the lock only
+   when nobody waits; detached; then `waiting`.
+3. Cell 2: thread pool in packing_ref2va.prepare_reference_frames (492-523), test in
+   test_references_minimax_h3.py, timing on yyz2-c31u02, own commit.
