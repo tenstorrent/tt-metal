@@ -104,6 +104,7 @@ tests/scripts/single_card/test_run_bh_tensor_prefetcher_mpfe_tune.py @tt-asaigal
 tests/scripts/t3000/run_t3000_profiler_tests.sh @mo-tenstorrent @akerteszTT @yusufbashiTT @tenstorrent/metalium-developers-infra
 tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh @Riddy21 @p1-0tr @aliuTT @cfjchu @tt-asaigal
 tests/scripts/multihost/run_teardown_multihost_tests.sh @tenstorrent/metalium-developers-infra @Riddy21 @p1-0tr
+tests/scripts/multihost/run_mpi_transport_tests.sh @tenstorrent/metalium-developers-infra @Riddy21
 tests/pipeline_reorg/fabric_cpu_only_unit_tests.yaml @tenstorrent/metalium-developers-infra @Riddy21 @p1-0tr
 tests/pipeline_reorg/fabric_multihost_exabox_tests.yaml @tenstorrent/metalium-developers-infra @Riddy21 @p1-0tr
 tests/tt_metal/distributed/multiprocess/run_visible_devices_mp_tests.sh @cfjchu @tenstorrent/metalium-developers-infra
@@ -338,7 +339,10 @@ tests/tt_metal/tt_metal/api/metal2_host_api/ @tenstorrent/metalium-api-owners
 tests/tt_metal/tt_metal/api/tensor/ @akerteszTT @riverwuTT @aliaksei-sala @obacherikovTT
 
 tests/tt_metal/multihost/ @tenstorrent/metalium-developers-metal-distributed
+tests/tt_metal/multihost/mpi_transport/ @tenstorrent/metalium-developers-metal-distributed @Riddy21
 tests/tt_metal/multihost/**/CMakeLists.txt @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-developers-infra
+tests/tt_metal/multihost/CMakeLists.txt @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-developers-infra @Riddy21
+tests/tt_metal/multihost/mpi_transport/CMakeLists.txt @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-developers-infra @Riddy21
 tests/tt_metal/tools/profiler/ @mo-tenstorrent @akerteszTT @yusufbashiTT
 tests/tt_metal/tools/**/CMakeLists.txt @mo-tenstorrent @akerteszTT @yusufbashiTT @tenstorrent/metalium-developers-infra
 tests/tt_metal/tools/profiler/**/CMakeLists.txt @mo-tenstorrent @akerteszTT @yusufbashiTT @tenstorrent/metalium-developers-infra

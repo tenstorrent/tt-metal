@@ -25,6 +25,8 @@ from loguru import logger
 
 from . import TT_RUN_PREFIX, prrte
 from .guard import Category, LauncherGuard, RankReport, ReportCode
+from . import transport as transports
+from .transport import RoceTransport
 
 # --- timeouts --------------------------------------------------------------------------------------------------------
 # default 120, override TT_RUN_STOP_GRACE_S: how long the ranks get to exit after a stop before tt-run forces the job
@@ -224,6 +226,17 @@ class LaunchedJob:
         env = _child_environment(base)
         for key, value in LaunchedJob.preset_env(cmd).items():  # with -x on the line: both are needed (tt-metal #64717)
             env.setdefault(key, value)
+        env["LD_LIBRARY_PATH"] = transports.active.library_path(
+            env.get("LD_LIBRARY_PATH", "")
+        )  # --roce-home's, for mpirun
+        for key in ("pml", "btl"):  # tt-run's --transport puts them on the line; the environment does not override it
+            var = f"OMPI_MCA_{key}"
+            if prrte.has_mca_param(cmd, key) and var in env:
+                logger.warning(
+                    f"{TT_RUN_PREFIX} {var}={env[var]} in the environment is ignored: the launch line sets {key} "
+                    "(tt-run --transport, or --mpi-args)"
+                )
+                env.pop(var)
         for on_line, opposite in _TCP_IF_PAIR:
             var = f"OMPI_MCA_{opposite}"
             if prrte.has_mca_param(cmd, on_line) and var in env:
@@ -511,6 +524,12 @@ class LaunchedJob:
             self.stop_sent = True
             if self.proc is not None and self.proc.poll() is not None:
                 return  # read after the launcher exited (the drain): the job is already over
+            if RankReport.from_stop_line(m).category is Category.ROCE and isinstance(transports.active, RoceTransport):
+                logger.info(
+                    f"{TT_RUN_PREFIX} {m['host']} cannot carry RoCE ({m['reason']}): its rank stopped the RoCE launch "
+                    "before any program ran; the job runs again over TCP"
+                )
+                return
             logger.warning(
                 f"{TT_RUN_PREFIX} rank {m['rank']} on {m['host']} stopped the job ({m['reason']}): its wrapper sends "
                 f"SIGTERM to every rank; waiting up to {self.grace:g} s for them to exit (Ctrl-C to force)"
@@ -945,6 +964,15 @@ def run_launcher(
     # say it once, and end with one summary line every run has.
     elapsed, origin, message = time.monotonic() - job.t0, "", ""
     launcher_stderr = job.launcher_stderr()  # drained first: a rank's stop line may be the last thing it wrote
+    roce = [r for r in job.reports if r.category is Category.ROCE]
+    # A stop at tt-run or a launch/job deadline takes priority over the RoCE fallback.
+    if (
+        roce
+        and not job.forwarded
+        and job.stop_reason not in ("launch", "timeout")
+        and isinstance(transports.active, RoceTransport)
+    ):
+        raise RoceTransport.Unusable("; ".join(sorted({f"{r.host}: {r.message}" for r in roce})))
     if job.stop_reason == "launch":
         rc, cause = LAUNCH_TIMEOUT_EXIT_CODE, "launch-timeout"
         outcome = "forced" if job.forced_why else "stopped"

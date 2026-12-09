@@ -360,7 +360,11 @@ if(ENABLE_DISTRIBUTED)
             NO_CACHE
         )
     endif()
-    add_executable(tt-run-rank src/tt_run_rank.cpp)
+    add_executable(
+        tt-run-rank
+        src/tt_run_rank.cpp
+        src/tt_run_rank_checks.cpp
+    )
     add_executable(tt-run-guard src/tt_run_guard.cpp)
     # Build both launcher tools when building the rank wrapper explicitly.
     add_dependencies(tt-run-rank tt-run-guard)

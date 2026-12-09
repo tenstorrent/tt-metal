@@ -24,6 +24,7 @@
 // Without PMIx the wrapper still passes signals on, stops a rank whose daemon died and prints the stop line, but leaves
 // ending the job to the launcher.
 #include "tt_run_common.hpp"
+#include "tt_run_rank_checks.hpp"
 #include "tt_run/mpi_rank_report.hpp"
 #ifdef TT_RUN_RANK_HAS_PMIX
 #include <pmix.h>
@@ -38,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -211,6 +213,8 @@ struct Job {
     bool origin = false;                      // this rank failed first-hand (not a report of a failed peer)
     int reported = 0;                         // the code its stop line gave
     pid_t daemon = -1;                        // the launcher's daemon that started this rank
+    std::string pmix_rank;                    // Restored for the child after a pre-fork host check.
+    std::optional<RankHostChecks> host_checks;
     std::mutex mu;
     std::vector<char> ended;  // the ranks whose program has ended
 #ifdef TT_RUN_RANK_HAS_PMIX
@@ -249,6 +253,9 @@ int Job::peer_exit_signal(pid_t child, int rank, int code, int sig, const std::s
 }
 
 void Job::on_peer(const std::string& what) {
+    if (host_checks && host_checks->on_peer(what)) {
+        return;
+    }
     char kind[16] = {};
     int rank = -1, code = 0, sig = 0, used = 0;
     if (std::sscanf(what.c_str(), "%15s %d %d %d %n", kind, &rank, &code, &sig, &used) < 3 || rank < 0) {
@@ -295,6 +302,7 @@ void connect_tool(pid_t daemon) {
     const auto uri = read_tool_uri(file);
     g_job.nspace = ns;
     const std::string rank_env = std::getenv("PMIX_RANK") != nullptr ? std::getenv("PMIX_RANK") : "";
+    g_job.pmix_rank = rank_env;
     ::unsetenv("PMIX_NAMESPACE");  // a tool, not a second client for the rank
     ::unsetenv("PMIX_RANK");
     char tool_ns[PMIX_MAX_NSLEN + 1];  // unique across hosts (pids repeat across containers)
@@ -384,8 +392,10 @@ void stop_job() {
 }
 
 // This rank's program failed: say so (tt-run reads the line), tell the other wrappers, and stop the job unless notify.
-void report(const std::string& how, int code, int sig, pid_t pid) {
-    RankReport what{sig != 0 ? RankReportCode::PROGRAM_SIGNALED : RankReportCode::PROGRAM_FAILED, host_name(), how};
+void report(const std::string& how, int code, int sig, pid_t pid, RankReport what = {}) {
+    if (what.code == RankReportCode::NONE) {  // the program's own failure
+        what = {sig != 0 ? RankReportCode::PROGRAM_SIGNALED : RankReportCode::PROGRAM_FAILED, host_name(), how};
+    }
     what.rank = g_job.me;
     what.exit_code = code;
     what.signal = sig;
@@ -623,6 +633,23 @@ int main(int argc, char** argv) {
         const auto size = static_cast<size_t>(std::atoi(n));
         g_job.ended.assign(size, 0);
     }
+    if (RankHostChecks::required()) {
+        auto& checks = g_job.host_checks.emplace(g_job.me, g_job.ended.size());
+        connect_tool(daemon);
+        const bool passed = checks.passed(
+            rank_name(),
+            g_job.tool,
+            [](const std::string& message) { tell(message); },
+            [](const std::string& reason, const RankReport& failure) { report(reason, 1, 0, ::getpid(), failure); });
+        if (!passed) {
+            disconnect();
+            return 1;
+        }
+        if (g_job.tool) {
+            ::setenv("PMIX_NAMESPACE", g_job.nspace.c_str(), 1);
+            ::setenv("PMIX_RANK", g_job.pmix_rank.c_str(), 1);
+        }
+    }
     const pid_t child = ::fork();
     if (child < 0) {
         std::perror("tt-run-rank: fork");
@@ -641,6 +668,7 @@ int main(int argc, char** argv) {
         if (::getppid() != wrapper) {
             ::_exit(128 + SIGKILL);  // the wrapper is already gone
         }
+        raise_ucx_memlock_limit();
         // Without O_CLOEXEC, so the program inherits them; never a variable inherited from outside, pointing at
         // nothing.
         for (const auto& [var, end] :
@@ -674,7 +702,9 @@ int main(int argc, char** argv) {
         ::fcntl(events_pipe[1], F_SETFL, O_NONBLOCK);  // a program that never reads them never blocks this wrapper
     }
     g_job.events_fd = events_pipe[1];
-    connect_tool(daemon);
+    if (!g_job.host_checks) {
+        connect_tool(daemon);
+    }
     // Wait for the program, reading what it writes on TT_RUN_RANK_FD as it writes it. A crash still writing its core
     // dump is ended after 10 s, at once when the job is stopping. A program still running the stop grace after a stop
     // reached it (or after it reported its own failure) is killed. A program whose daemon is

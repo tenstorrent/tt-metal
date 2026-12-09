@@ -31,13 +31,15 @@ from pydantic import BaseModel, Field, ValidationError, ValidationInfo, field_va
 
 # tt-run also runs directly from a source checkout without importing TTNN's native extension.
 if __package__:
-    from .tt_run import TT_RUN_PREFIX, launcher, prrte
+    from .tt_run import TT_RUN_PREFIX, launcher, log_once, prrte, transport as transports
     from .tt_run.guard import Category, CheckpointState, RankReport, ReportCode
+    from .tt_run.transport import RoceTransport, TcpTransport, Transport
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
-        from tt_run import TT_RUN_PREFIX, launcher, prrte
+        from tt_run import TT_RUN_PREFIX, launcher, log_once, prrte, transport as transports
         from tt_run.guard import Category, CheckpointState, RankReport, ReportCode
+        from tt_run.transport import RoceTransport, TcpTransport, Transport
     finally:
         sys.path.pop(0)
 
@@ -274,51 +276,9 @@ class RankfileSyntax(Enum):
     MCA_RMAPS_RANKFILE_PATH = "mca_rmaps_rankfile_path"  # -mca rmaps_rankfile_path <path> (fallback)
 
 
-def _plain_mpirun_beside(launcher: str) -> Optional[str]:
-    """Return the ``mpirun`` executable installed beside ``launcher`` (after resolving symlinks), or ``None``.
-
-    ``mpirun-ulfm`` is a symlink to the ULFM-capable ``mpirun`` (tenstorrent/ompi .deb and current Docker
-    images), but older Docker images shipped it as a shell wrapper that execs the sibling ``mpirun`` with
-    ``--with-ft ulfm``. In both layouts the plain launcher of that Open MPI installation is ``<resolved dir>/mpirun``.
-    """
-    try:
-        resolved = Path(launcher).resolve(strict=True)
-    except OSError:
-        return None
-    candidate = resolved.with_name("mpirun")
-    if candidate.is_file() and os.access(candidate, os.X_OK):
-        return str(candidate)
-    return None
-
-
 def get_mpi_launcher() -> str:
-    """Get the MPI launcher executable for the current PATH.
-
-    ``mpirun-ulfm`` on ``PATH`` locates the ULFM-capable Open MPI installation that tt-metal links against, but
-    the launcher returned is that installation's plain ``mpirun``, never the ``mpirun-ulfm`` wrapper itself.
-
-    Such a wrapper adds ``--with-ft ulfm``, which makes PRRTE treat the job as recoverable: a rank killed by a
-    signal (SIGABRT from ``TT_FATAL``, SIGSEGV, ...) no longer aborts the job, surviving ranks keep waiting, and
-    ``mpirun`` can exit 0 even when every rank crashed, so a failing CI step reports success
-    (https://github.com/tenstorrent/tt-metal/issues/57698). Nothing later on the command line can turn that
-    mode off again. Programs that recover from rank failures themselves can opt in with
-    ``--mpi-args "--with-ft ulfm"``.
-
-    Falls back to ``mpirun-ulfm`` itself when no sibling ``mpirun`` exists, and to ``mpirun`` when neither is found.
-    """
-    ulfm_launcher = shutil.which("mpirun-ulfm")
-    if not ulfm_launcher:
-        logger.warning(f"{TT_RUN_PREFIX} mpirun-ulfm not found in PATH, falling back to mpirun")
-        return "mpirun"
-
-    plain_launcher = _plain_mpirun_beside(ulfm_launcher)
-    if plain_launcher is None:
-        logger.warning(
-            f"{TT_RUN_PREFIX} No mpirun found next to {ulfm_launcher}; launching with it directly. "
-            "If it enables ULFM (--with-ft ulfm), crashed ranks may not be reflected in tt-run's exit code."
-        )
-        return ulfm_launcher
-    return plain_launcher
+    """Use the selected transport's mpirun when it supplies one."""
+    return transports.active.launcher() or prrte.default_mpi_launcher()
 
 
 def rankfile_path_for_mpi_cli(rankfile: Union[str, Path], cwd: Optional[Path] = None) -> str:
@@ -1479,62 +1439,10 @@ def validate_network_interface(interface: str, verbose: bool = False) -> None:
         logger.info(f"{TT_RUN_PREFIX} Network interface '{interface}' found on local host")
 
 
-_LOGGED_ONCE: set = set()
-
-
-def _log_once(log, message: str) -> None:
-    """Log a message once per tt-run run: Phase 1 and Phase 2 make the same choice and would say it twice."""
-    if message not in _LOGGED_ONCE:
-        _LOGGED_ONCE.add(message)
-        log(message)
-
-
 def default_multihost_mpi_args(tcp_interface: Optional[str], mpi_args: Optional[List[str]] = None) -> List[str]:
-    """The MCA arguments tt-run adds for multi-host TCP, for Phase 1 and Phase 2 alike (unless --bare); the caller puts
-    them before --mpi-args. Each is added only when nothing else already chose it, in this order of precedence:
-    --mpi-args, then --tcp-interface, then the environment (a site profile exporting OMPI_MCA_btl_tcp_if_include, as
-    the exabox hosts do), then the default: exclude docker0 and lo. Warns when one choice replaces another."""
-    user = list(mpi_args or [])
-    args = [] if has_mca_param(user, "btl") else ["--mca", "btl", "self,tcp"]
-    if not has_mca_param(user, "btl_tcp_eager_limit"):
-        args += ["--mca", "btl_tcp_eager_limit", "262144"]  # #67692: the 64 KiB default costs multi-host bandwidth
-    user_chose = [k for k in ("btl_tcp_if_include", "btl_tcp_if_exclude") if has_mca_param(user, k)]
-    env_chose = {
-        k: os.environ[f"OMPI_MCA_{k}"]
-        for k in ("btl_tcp_if_include", "btl_tcp_if_exclude")
-        if os.environ.get(f"OMPI_MCA_{k}")
-    }
-    if user_chose and tcp_interface:
-        _log_once(
-            logger.warning,
-            f"{TT_RUN_PREFIX} Ignoring --tcp-interface={tcp_interface} because --mpi-args already "
-            "specifies btl_tcp_if_include or btl_tcp_if_exclude.",
-        )
-    if not user_chose and tcp_interface:
-        args += ["--mca", "btl_tcp_if_include", tcp_interface]
-    line_sets = user_chose or (["btl_tcp_if_include"] if tcp_interface else [])
-
-    def line_value(k: str) -> Optional[str]:
-        if not user_chose:
-            return tcp_interface
-        for i, a in enumerate(user):
-            if a in ("--mca", "-mca") and i + 2 < len(user) and user[i + 1] == k:
-                return user[i + 2]
-        return None
-
-    for k in line_sets:  # the same parameter on the line silently wins; the opposite one is dropped by launch_env
-        if k in env_chose and line_value(k) != env_chose[k]:  # the same value replaces nothing
-            _log_once(
-                logger.warning,
-                f"{TT_RUN_PREFIX} the launch line's {k} replaces the environment's OMPI_MCA_{k}={env_chose[k]}",
-            )
-    if not line_sets:
-        if env_chose:
-            env_text = ", ".join(f"OMPI_MCA_{k}" for k in env_chose)
-            _log_once(logger.info, f"{TT_RUN_PREFIX} TCP interface selection left to the environment ({env_text})")
-        else:
-            args += ["--mca", "btl_tcp_if_exclude", "docker0,lo"]
-    return args
+    """The MCA arguments tt-run adds for the transport (transports.active.mpi_args), for Phase 1 and Phase 2 alike (unless
+    --bare); the caller puts them before --mpi-args."""
+    return transports.active.mpi_args(tcp_interface, list(mpi_args or []))
 
 
 class RankBinding(BaseModel):
@@ -2062,6 +1970,9 @@ def get_rank_environment(
     # Rank-specific overrides last (higher precedence). TT_METAL_CLUSTER_ID arrives here from the
     # phase-1 rank binding; a value exported in the parent environment is on ENV_BLOCKLIST.
     env.update({k: os.path.expandvars(v) for k, v in binding.env_overrides.items()})
+    # The transport's own settings last: every rank of the job must run the same one (an override of UCX_TLS on one
+    # rank would skip its RoCE check while the others wait for it), and --roce-home's libraries stay first.
+    env.update(transports.active.rank_env(env.get("LD_LIBRARY_PATH", "")))
 
     if extra_env:
         env.update(extra_env)
@@ -2307,12 +2218,16 @@ def peer_failure_mca_args(mpi_args: Optional[List[str]], rank_wrapper: Optional[
     """--mca mpi_ft_enable 1 when ranks run in the wrapper (unless set): a peer's lost socket is then an
     error the survivor sees, not an abort before the stop reaches it."""
     args = mpi_args or []
-    if rank_wrapper is None or any(
-        a in ("--mca", "-mca") and i + 2 < len(args) and args[i + 1] == "pml" and args[i + 2] != "ob1"
-        for i, a in enumerate(args)
+    if (
+        rank_wrapper is None
+        or not transports.active.ulfm  # ULFM crashes the UCX PML (a segfault in MPI_Init)
+        or any(
+            a in ("--mca", "-mca") and i + 2 < len(args) and args[i + 1] == "pml" and args[i + 2] != "ob1"
+            for i, a in enumerate(args)
+        )
     ):
         if ON_PEER_EXIT == "notify":
-            _log_once(
+            log_once(
                 logger.warning,
                 f"{TT_RUN_PREFIX} --on-peer-exit notify needs tt-run-rank and the ob1 pml: without them a failed rank "
                 "ends the whole job",
@@ -2971,6 +2886,7 @@ def _log_new_mode_phase2_rerun_command(
             else "mca"
         )
         phase2_parts.extend(["--rankfile-syntax", syntax_name])
+    phase2_parts.extend(transports.active.cli_args())
     mpi_launcher = get_mpi_launcher()
     rankfile_args = inject_rankfile_mpi_args(
         rankfile_path,
@@ -3289,6 +3205,19 @@ def new_mode_flow(
     )
 
 
+def run_flow(flow: Callable[[], None], transport: Transport) -> None:
+    """Run a launch flow (Phase 1 and the job) on transport, which becomes transports.active. When a host turns out unable to
+    carry RoCE (its rank reports a RoCE code before any program starts: RoceTransport.Unusable), transports.active becomes TCP
+    and the whole flow runs again, with a warning; RoCE and TCP ranks cannot share a job."""
+    transports.active = transport
+    try:
+        flow()
+    except RoceTransport.Unusable as unusable:
+        RoceTransport.warn_fallback(str(unusable))
+        transports.active = TcpTransport()
+        flow()
+
+
 @click.command(
     context_settings=dict(
         ignore_unknown_options=True,
@@ -3398,6 +3327,22 @@ def new_mode_flow(
     help="Network interface for MPI TCP communication (e.g., 'eth0', 'cnx1'). Uses btl_tcp_if_include instead of default exclusions.",
 )
 @click.option(
+    "--transport",
+    type=click.Choice(["auto", "roce", "tcp"]),
+    default="auto",
+    help="MPI transport between hosts. 'auto' (default) uses RoCE (Open MPI UCX PML over RC verbs) when the launch "
+    "host has an ACTIVE RDMA port and UCX, else TCP; 'roce' leaves every host to its rank's check. A host that cannot "
+    "carry RoCE stops the job before any program starts and tt-run runs it again over TCP with a warning naming it; "
+    "'tcp' keeps the TCP defaults. Ignored with --bare.",
+)
+@click.option(
+    "--roce-home",
+    type=click.Path(path_type=Path, resolve_path=True),  # absolute: ranks may run in another directory
+    envvar="TT_RUN_ROCE_HOME",
+    help="Directory of a separate RoCE Open MPI install (holds ompi-ucx/ and ucx/). Default: $TT_RUN_ROCE_HOME; "
+    "if unset, the installed Open MPI is used when it was built with the UCX PML.",
+)
+@click.option(
     "--rankfile-syntax",
     type=click.Choice(["auto", "rankfile", "map-by", "mca"]),
     default="auto",
@@ -3478,6 +3423,8 @@ def main(
     skip_mgd_check: bool,
     bare: bool,
     tcp_interface: Optional[str],
+    transport: str,
+    roce_home: Optional[Path],
     rankfile_syntax: str,
     force_rediscovery: bool,
     tracy_args: Optional[str],
@@ -3526,6 +3473,8 @@ def main(
         raise click.BadParameter("must be a finite number of seconds", param_hint="--stop-grace")
     if job_timeout is not None and not math.isfinite(job_timeout):
         raise click.BadParameter("must be a finite number of seconds", param_hint="--job-timeout")
+
+    chosen = TcpTransport() if bare else Transport.resolve(transport, roce_home, mpi_args, on_peer_exit=on_peer_exit)
 
     if rank_binding is not None and rank_bindings_mapping is not None:
         raise click.ClickException("Specify at most one of --rank-binding and --rank-bindings-mapping (not both).")
@@ -3578,24 +3527,27 @@ def main(
             logger.warning(
                 f"{TT_RUN_PREFIX} --hosts is ignored in legacy mode (--rank-binding). " "Use -m/-M to enable new mode."
             )
-        legacy_flow(
-            ctx,
-            rank_binding=rank_binding,
-            rank_bindings_mapping=rank_bindings_mapping,
-            dry_run=dry_run,
-            verbose=verbose,
-            mpi_args=mpi_args,
-            debug_gdbserver=debug_gdbserver,
-            mock_cluster_rank_binding=mock_cluster_rank_binding,
-            skip_executable_check=skip_executable_check,
-            skip_mgd_check=skip_mgd_check,
-            bare=bare,
-            tcp_interface=tcp_interface,
-            rankfile_syntax=_parse_rankfile_syntax_option(rankfile_syntax),
-            tracy_args=tracy_args,
-            factory_system_descriptor=factory_system_descriptor,
-            job_timeout=job_timeout,
-            launch_timeout=launch_timeout or None,
+        run_flow(
+            lambda: legacy_flow(
+                ctx,
+                rank_binding=rank_binding,
+                rank_bindings_mapping=rank_bindings_mapping,
+                dry_run=dry_run,
+                verbose=verbose,
+                mpi_args=mpi_args,
+                debug_gdbserver=debug_gdbserver,
+                mock_cluster_rank_binding=mock_cluster_rank_binding,
+                skip_executable_check=skip_executable_check,
+                skip_mgd_check=skip_mgd_check,
+                bare=bare,
+                tcp_interface=tcp_interface,
+                rankfile_syntax=_parse_rankfile_syntax_option(rankfile_syntax),
+                tracy_args=tracy_args,
+                factory_system_descriptor=factory_system_descriptor,
+                job_timeout=job_timeout,
+                launch_timeout=launch_timeout or None,
+            ),
+            chosen,
         )
         return
 
@@ -3613,27 +3565,30 @@ def main(
                 "provided."
             )
 
-        new_mode_flow(
-            ctx,
-            mesh_input,
-            mgd_is_mapping_yaml=mg_new_is_mapping,
-            hosts=hosts,
-            dry_run=dry_run,
-            verbose=verbose,
-            mpi_args=mpi_args,
-            debug_gdbserver=debug_gdbserver,
-            mock_cluster_rank_binding=mock_cluster_rank_binding,
-            skip_executable_check=skip_executable_check,
-            skip_mgd_check=skip_mgd_check,
-            bare=bare,
-            tcp_interface=tcp_interface,
-            rankfile_syntax=_parse_rankfile_syntax_option(rankfile_syntax),
-            force_rediscovery=force_rediscovery,
-            tracy_args=tracy_args,
-            factory_system_descriptor=factory_system_descriptor,
-            offline=offline,
-            job_timeout=job_timeout,
-            launch_timeout=launch_timeout or None,
+        run_flow(
+            lambda: new_mode_flow(
+                ctx,
+                mesh_input,
+                mgd_is_mapping_yaml=mg_new_is_mapping,
+                hosts=hosts,
+                dry_run=dry_run,
+                verbose=verbose,
+                mpi_args=mpi_args,
+                debug_gdbserver=debug_gdbserver,
+                mock_cluster_rank_binding=mock_cluster_rank_binding,
+                skip_executable_check=skip_executable_check,
+                skip_mgd_check=skip_mgd_check,
+                bare=bare,
+                tcp_interface=tcp_interface,
+                rankfile_syntax=_parse_rankfile_syntax_option(rankfile_syntax),
+                force_rediscovery=force_rediscovery,
+                tracy_args=tracy_args,
+                factory_system_descriptor=factory_system_descriptor,
+                offline=offline,
+                job_timeout=job_timeout,
+                launch_timeout=launch_timeout or None,
+            ),
+            chosen,
         )
         return
 

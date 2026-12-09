@@ -207,3 +207,14 @@
   budget_type: unit
   arch: wormhole_b0
   owner_id: U08RRAU5E15 # Ridvan Song
+
+- id: fabric-cpu-mpi-transport
+  name: MPI transport — data over tcp / ucx / roce (CPU)
+  cmd: ./tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh --group mpi-transport
+  skus:
+    cpu_medium:
+      timeout: 10
+  team: scaleout
+  budget_type: unit
+  arch: wormhole_b0
+  owner_id: U08RRAU5E15 # Ridvan Song
