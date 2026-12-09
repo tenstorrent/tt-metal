@@ -46,8 +46,10 @@ unpack and math for unary unpack paths. Multiply it by `LOOP_FACTOR`.
   `UNPACK_TO_DEST` semaphore. Unary unpack-to-dest posts no source dvalids,
   but on Blackhole a broadcast with 32-bit input also posts one SrcB dvalid
   per tile, which math's broadcast datacopy consumes.
-  - `UNPACK_ISOLATE`: math keeps its real unpack-to-dest path (the block
-    helper, no source wait) as the stand-in.
+  - `UNPACK_ISOLATE`: on Wormhole, with a 32-bit input, the math stand-in
+    does only the Dest handshake per tile (`math_unpack_to_dest_math_ready`,
+    `set_dst_write_addr`, `math_unpack_to_dest_tile_ready`). On Blackhole
+    math keeps its real unpack-to-dest datacopy as the stand-in.
   - `MATH_ISOLATE`: a plain unpack-to-dest copy has no math stage to
     measure; leave that run type out, or report it as empty. A broadcast
     does real `MOVD2B`/`MOVB2D` work: measure it with an unpack stand-in that
@@ -82,10 +84,10 @@ work unless the measured operation itself requires it.
   `FACE_R_DIM * FACE_C_DIM * num_faces`, not `TILE_WIDTH * TILE_HEIGHT`. On
   Wormhole, `_llk_pack_mop_config_` asserts four faces when `num_tiles > 1`;
   on Blackhole it ignores `num_tiles`, so there is no multi-tile pack MOP. On
-  both, a two-face pack issues one tile per call, as `pack_dest_bank_test.cpp`
+  both, a two-face pack issues one tile per call, as `pack_l1_acc_test.cpp`
   does.
 
-## Measured relations (pack dest bank, Wormhole)
+## Measured relations (pack L1 accumulate, Wormhole)
 
 These are examples of healthy numbers, not limits:
 
