@@ -132,9 +132,7 @@ protected:
                     .location = capture::CoreLocation::FOUND},
                 {},
                 make_full_read(k_z0_edge_free_slots_address, edge_count, edge_t_ns)));
-            const capture::FinishedBin finished = writer.finish();
-            record.bin_size_bytes = finished.size_bytes;
-            record.bin_blake3 = finished.blake3;
+            record.bin = writer.finish();
         }
         loaded_.emplace(std::move(record), bin_path);
         const capture::ChipRecord& chip_record = loaded_->get_record().chips[0];
