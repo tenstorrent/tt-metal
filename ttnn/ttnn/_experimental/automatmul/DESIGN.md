@@ -6815,6 +6815,46 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     door 44.6 and the measured 2 : 1 through priority: not a validated rule.
   - Next probe: the routers' per-VC output flit counters (BH, 0xFFB2_0500) along row 3 and columns 0 / 9 during the
     pcn 122 replay, to see where the west group's requests wait and whether response VCs starve.
+- **NTQ-2: il_head_m32 on p01t06 d1, router counters and op zones (2026-12-09); NOT priced.** Data `fp_model/ntq/`
+  (exabox 267094 router counters, 267128 op zones; QB2 p01t06 d1 with d0 as control; start / end / trap resets rc 0).
+  Probe: `il_probe.cpp` mode 9 (each reader reads its own router's per-VC output packet counters and status words by
+  MMIO every 4 blocks) + `il_ctr.cpp` (a sampler core on NoC 1 reads the counters of 12 door-row / door-column routers
+  every 40 k cycles, NOC_NODE_ID-checked); op zones from `ntq_cap.py` (forced AMM_1D configs, HRV job F's reader zones).
+  - **The counters count packets.** Requests ride VC 1 (VC 9 after the x dateline), responses VC 6 / 7 (14 / 15 after
+    it). On (0, 11) -> (1, 11) the door's own responses and the wrapped through responses share VCs 14 / 15; on
+    (9, 11) -> (10, 11) the door uses 6 / 7 and the through 14 / 15.
+  - **The binding links run at 90-95 %, not 100 %** (packets x 18 flits, 27.5 k-cycle windows): d1 pcn 122, all 16
+    readers: (0, 11) 89-91 %, (9, 11) 94-95 % (coupled 89-93 / 87-94 %); d0: (9, 11) 94-96 %, (0, 11) 73-77 %. Door
+    rates 33-35 responses / k-cycle on d1 (36-38 B/clk; fluid 40.2). A paced door (the measured 44.6 B/clk) under
+    per-packet flit round robin with ONE through packet predicts these door rates within 1-3 % from the measured through
+    shares; with the 2 : 1 of two through packets it is 7 % low. The flags show both through VCs held about half the
+    time, so neither share is established. As a price (with the fluid's shares and the head-of-line rule below) it
+    moves the coupled replays from a median -4.6 % to +1.7 % but is 3-12 % pessimistic on d0 and up to +23 % on 2-row
+    subsets (mean |error| 5.5 % vs 6.6 %): not priced.
+  - **Where the west group waits:** row 3's eastbound request VC 1 is held (and flagged blocked) at x 4-7 in 83-94 % of
+    samples, and column 9's request VC into door 4 ((9, 10) -> (9, 11)) in 92 %; in every 2-group subset neither. The
+    west group's single FIFO carries both columns' requests through the column-9 turn into that backed-up column, so its
+    column-0 requests wait behind its column-9 ones (head-of-line); the other groups' column-9 requests reach (9, 3) on
+    their own FIFOs (the dateline VC, the column). With the measured door rate, the block model with that lockstep
+    reproduces the west group finishing last (d1 free replay -2.5 %, coupled +0.2 %); with the fluid rate it does not.
+  - **The op (zones):** d1 pcn 122 ibw 2: every core's block period is 17.15 k cycles; 13 of 16 readers wait 4-5 k
+    cycles a block for a free in1 slot, the west readers x 2-3 never: the op runs at the west group's in-op read
+    (replay 15.3 k). d0: 15.2 k, read-bound. Compute per block, measured: 61 subblocks (1 x 2) at 214 cycles = 13.1 k
+    + ~0.4 k, against the price's 9.25 k (pair_cycles 36.1 x 244 + c_blk 330 + 100): at kdepth 2 the pack of each
+    subblock's 2 tiles (C_PACK 128 cycles) overlaps the 4-pair math only partly. pcn 122 at ibw 4 / 8 does not fit L1 (2
+    in1 slots x ibw x 122 x 1088 B) and fell back to a 2D plan (pcn 89, 11 cores: 948 / 885 us d1 / d0).
+  - Sustained, us (d1 / d0): pcn 122 ibw 2 1022.2 / 957.5, pcn 20 ibw 8 907.2 / 871.6, pcn 45 ibw 1 909.4 / 859.1.
+  - **tra_m32 on the a09u14 harvest (DSP §2.31: P 12.80 vs 12.65 us, p2 ibw 16 vs 8)**: the price ranks them 13.14 vs
+    15.03. Its block timeline (simulate tl, columns 1, 3-7, 10-15): ibw 8 lands a block every 1.55-1.6 us, latency-bound
+    by the 2 in1 slots and one block in flight per reader (as the QB2 d0 replay: 2.2 k cycles a block); ibw 16 lands
+    one every 2.35 us, i.e. 128 requests a bank at 44 B/clk with the issue hidden, where the QB2 d0 replay takes 4.2 k
+    cycles (3.1 us) a block. The 2.4 us the price gives ibw 16 is its block read, ~0.9 k cycles a block short (DSP-1's
+    late first block is the same size). Tra's readers each hit two fixed banks (Nt % 8 = 0). Mechanism not identified.
+  - The Galaxy lead (readers in row 11) does not apply: on the 12 x 10 Galaxy grid pcn 18 and pcn 20 both use physical
+    rows 2-10 (`mk_ntq3.py` prints the rows). The Galaxy replay that separates depth from layout (pcn 18 / 20 x ibw 20 /
+    10, and tra p1 / p2 x ibw 8 / 16, chip 0 and the first chip with a09u14's harvest: `ntq3_glx.sh`) is staged in
+    /data/tcheda/ntqx/scripts but did not run: a07u14's /scratch failed at staging (job 267159, no device work, exit
+    reset rc 0), then bh_110a_sc16 stayed ~15 jobs deep (267163 / 267175 / 267228 cancelled while pending).
 - **DRM-2: the m128 tt in0 chain (§2.29).** Zone data per stage on dies 0 / 1; the price's credit-landing term and the
   per-page issue (34 vs 44 cycles) disagree with it, in opposite directions.
 - **TRC-4 (for MAIN): the contract's model-like number.** Add the 40-call timing to `vs_strong.py` (P = (40 u40 - 10
