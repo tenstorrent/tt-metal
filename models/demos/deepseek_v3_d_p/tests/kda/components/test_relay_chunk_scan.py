@@ -47,7 +47,7 @@ _PROGRAM_CONFIG = kimi_k3_program_config(active_seq_len_local=_ROWS, tp_ccl_topo
 _MATH_FIDELITY = _PROGRAM_CONFIG.affine_prefix_math_fidelity
 
 
-# SP takes mesh axis 0, except on a 4x4 stage, whose SP ring is its X-wrapped axis 1 (run_4x4_stage_tests.sh).
+# SP takes mesh axis 0.
 _MESH = pytest.mark.parametrize(
     "mesh_device,device_params",
     [
@@ -69,7 +69,7 @@ _MESH = pytest.mark.parametrize(
 
 
 def _sp_axis(mesh_device) -> int:
-    return 1 if tuple(mesh_device.shape) == (4, 4) else 0
+    return 0
 
 
 def _sp_tp(mesh_device) -> tuple[int, int]:
@@ -613,7 +613,7 @@ def _perf_case(shape: tuple[int, int], topology: str, case_id: str, reference_us
 
 
 # Device-time references in us, with K3's payload and its output gate, two-sided (faster fails too: re-centre it):
-# Galaxy on TorusXY and a 4x4 stage on its X ring. LoudBox and QuietBox (TorusY) report until a CI run gives their
+# Galaxy on TorusXY and a 4x4 stage (SP on its axis-0 line; the X ring is TP's). LoudBox and QuietBox (TorusY) report until a CI run gives their
 # references.
 _PERF_CASES = [
     _perf_case((8, 4), "mesh-8x4", "SP8xTP4", 203.0, 0.05),
