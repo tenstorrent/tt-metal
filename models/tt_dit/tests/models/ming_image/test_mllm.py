@@ -43,6 +43,15 @@ NUM_QUERY = 256
 # bf16 stage bars
 PCC = 0.9999
 RMSE = 0.01
+# largest share of tokens whose expert set may differ from the reference's in one layer fed the reference input
+ROUTING_MISMATCH_MAX = 0.05
+# Full-depth outputs (hs[20] and what derives from it) do not meet the stage bars even for the reference itself:
+# its bf16 result differs from its fp32 result by 5.7-6.4 % (hs20 text), 19-20 % (query_final), 2.7-2.8 %
+# (directvlm), and a bf16 rerun of the same reference code differs from the saved bf16 tensors by as much. These are
+# checked against that floor instead (the device must be no further from fp32 than the bf16 reference is, with
+# FLOOR_MARGIN), and flagged for a person: the floor is below the lowest bar a stage may set (0.9998 / 2 %).
+FLOOR_CHECKED = ("hs20_text", "query_final", "directvlm_out")
+FLOOR_MARGIN = 1.10
 
 
 def ref(prompt: int, name: str) -> torch.Tensor:
@@ -75,6 +84,22 @@ class Checks:
         if not ok:
             self.failures.append(f"{name}: PCC {p:.6f} RMSE/std {r * 100:.3f} %")
         return p, r
+
+    def floor(self, name: str, fp32: torch.Tensor, reference: torch.Tensor, found: torch.Tensor) -> None:
+        """Device vs fp32 no worse than the bf16 reference vs fp32 (times FLOOR_MARGIN)."""
+        p_dev, r_dev = measure(fp32, found)
+        p_ref, r_ref = measure(fp32, reference)
+        ok = r_dev <= r_ref * FLOOR_MARGIN and (1 - p_dev) <= (1 - p_ref) * FLOOR_MARGIN
+        logger.info(
+            f"METRIC floor-check {name}: device vs fp32 PCC {p_dev:.6f} RMSE/std {r_dev * 100:.3f} %; bf16 reference vs "
+            f"fp32 PCC {p_ref:.6f} RMSE/std {r_ref * 100:.3f} % (margin {FLOOR_MARGIN}){'' if ok else '  FAIL'}"
+        )
+        self.rows.append(
+            {"name": f"floor-check {name}", "pcc": p_dev, "rmse_rel": r_dev, "pcc_bar": 1 - (1 - p_ref) * FLOOR_MARGIN,
+             "rmse_bar": r_ref * FLOOR_MARGIN, "pass": ok}
+        )
+        if not ok:
+            self.failures.append(f"floor-check {name}: device {r_dev * 100:.3f} % vs reference {r_ref * 100:.3f} %")
 
     def finish(self) -> None:
         assert not self.failures, "; ".join(self.failures)
@@ -141,7 +166,9 @@ def test_mllm_layer(*, mesh_device: ttnn.MeshDevice, layer: int) -> None:
                 f"{name}: routing differs from the reference on {mism}/{seq_len} tokens; "
                 f"expert rows per device {r.stats['rows_per_device']} (dense {r.stats['dense_rows_per_device']})"
             )
-            assert mism <= 0.01 * seq_len
+            # near-ties: the reference's own bf16-vs-fp32 routing differs on 13-15 tokens at layer 1 and a
+            # bf16 rerun of the reference on 12-17 (RUN/reference/cpu-mllm/floor.json)
+            assert mism <= ROUTING_MISMATCH_MAX * seq_len
             out_f, _, _ = model.forward_layers(x, inputs, layers=[layer], forced_routing={layer: ref_idx})
             checks(f"{name} reference routing forced", hs[layer + 1].float(), host(out_f, seq_len))
     checks.finish()
@@ -198,7 +225,10 @@ def test_mllm_prefill(*, mesh_device: ttnn.MeshDevice) -> None:
             "directvlm_out": ref(prompt, "directvlm_out")[0],
         }
         for k in found:
-            checks(f"prefill {k} {tag}", expected[k].float(), found[k])
+            if k in FLOOR_CHECKED:  # stage bar logged, not asserted: see FLOOR_CHECKED
+                checks(f"prefill {k} {tag} (stage bar, needs review)", expected[k].float(), found[k], pcc=None)
+            else:
+                checks(f"prefill {k} {tag}", expected[k].float(), found[k])
         checks(f"prefill hs20 all rows {tag}", ref(prompt, "mllm_hidden_states_all")[20].float(), host(out.hidden_states[20], seq_len), pcc=None)
 
         ref_topk = ref(prompt, "moe_topk_idx")
@@ -218,12 +248,13 @@ def test_mllm_prefill(*, mesh_device: ttnn.MeshDevice) -> None:
             checks(f"prefill (reference routing forced) {k} {tag}", expected[k].float(), t, pcc=None)
 
         fp32 = load_fp32(prompt)
-        if fp32 is not None:
-            for k in found:
+        assert fp32 is not None, f"no fp32 reference at {MING_REFERENCE_FP32} (run reference/ming_mllm_fp32_floor.py)"
+        for k in found:
+            if k in FLOOR_CHECKED:
+                checks.floor(f"{k} {tag}", fp32[k].float(), expected[k].float(), found[k])
+            else:
                 checks(f"prefill {k} vs fp32 reference {tag}", fp32[k].float(), found[k], pcc=None)
                 checks(f"floor: bf16 reference vs fp32 reference {k} {tag}", fp32[k].float(), expected[k].float(), pcc=None)
-        else:
-            logger.info(f"no fp32 reference at {MING_REFERENCE_FP32}")
 
         if prompt == 0:
             # warm timing of the whole prefill + directvlm (host routing round trips included)
@@ -234,6 +265,12 @@ def test_mllm_prefill(*, mesh_device: ttnn.MeshDevice) -> None:
                 o = model.encode(inputs=inputs)
                 ttnn.synchronize_device(mesh_device)
                 times.append(time.time() - t)
+                route_wait = sum(r.stats["route_wait_s"] for r in o.routing.values())
+                plan_s = sum(r.stats["plan_s"] for r in o.routing.values())
+                logger.info(
+                    f"TIMING run {len(times)}: {times[-1] * 1000:.1f} ms, of which waiting for the router read-backs "
+                    f"{route_wait * 1000:.1f} ms and host routing tables (build + upload) {plan_s * 1000:.1f} ms"
+                )
                 del o
             logger.info(
                 f"TIMING MLLM prefill + proj_directvlm S={seq_len}: warm {min(times) * 1000:.1f} ms "

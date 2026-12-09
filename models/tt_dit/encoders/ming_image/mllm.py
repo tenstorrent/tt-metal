@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -354,9 +355,11 @@ class MingMllmDecoderLayer:
         h = self.norms.post_attention_layernorm.forward(x, compute_kernel_config=ckc)
         if not self.is_moe:
             return ttnn.add(x, self.mlp.forward(h)), None
-        routing = self._route(h, image_mask, seq_len, forced_indices)
+        t0 = time.perf_counter()
+        routing = self._route(h, image_mask, seq_len, forced_indices)  # waits for the device up to the router
+        t1 = time.perf_counter()
         plan = self.experts.plan(routing.indices, routing.weights, h.shape[2])
-        routing.stats = plan.stats
+        routing.stats = dict(plan.stats, route_wait_s=t1 - t0, plan_s=time.perf_counter() - t1)
         return ttnn.add(x, self.experts.forward(h, plan)), routing
 
 
