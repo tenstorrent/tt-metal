@@ -136,7 +136,7 @@ from loguru import logger
 import ttnn
 from tt_py_test_utils_common.op_test_base import OpParameter, OpTestBase
 
-from tests.didt.noc_mcast_schedule import Window, fanout_groups, hop_targets, mcast_windows
+from tests.didt.noc_mcast_schedule import Window, corners, fanout_groups, hop_targets, mcast_windows
 
 KERNEL = "tests/tt_metal/tt_metal/deployment/kernels/noc_integrity_kernel.cpp"
 
@@ -174,6 +174,9 @@ DEST_READ_ONLY = 0x10000  # x flag: only read, compared with golden words after 
 DEST_UNLINKED = 0x20000  # x flag: only the unlinked transaction types (X280)
 
 MAX_DESTS = 64  # destinations per kernel launch (Ethernet kernels are limited in runtime args)
+# Multicast destination slots by role (tensix_mcast): 2 for the hops a core receives (one per direction), then one per
+# corner's fan-out. Per NOC when both NOCs run at once.
+MCAST_ROLE_SLOTS = 6
 ALIGN = 64
 UNUSED_GALAXY_ETH_CHANNELS = (10, 11)  # unused by design on a Blackhole Galaxy: failures there are only warnings
 MAX_LOGGED_FAILURES = 40
@@ -299,21 +302,28 @@ def l1_ecc_halt_note(halts):
     return f"; L1 ECC halt on src {', '.join(str(s) for s in halts)}" if halts else ""
 
 
-def core_layout(base, max_dests, slice_size, num_slots):
-    """Addresses on a source/destination core: progress, results (both NOCs), source pattern, readback, destination
-    slots (one per source of the chip)."""
+def core_layout(base, max_dests, slice_size, num_slots, slot_bytes=None, nocs=1):
+    """Addresses on a source/destination core: per NOC kernel a progress block, a source pattern and a readback buffer
+    ("progress", "src" and "readback" are indexed by NOC: the same address for both unless nocs is 2, when both NOCs'
+    kernels run at once), the result records of both NOCs, and num_slots destination slots of slot_bytes each
+    (default slice_size)."""
+    slot_bytes = slot_bytes or slice_size
     progress = align(base)
-    results = progress + ALIGN
+    results = progress + nocs * ALIGN
     src = align(results + 2 * max_dests * RESULT_WORDS * 4)
-    readback = src + slice_size
-    dest = readback + slice_size
+    readback = src + nocs * slice_size
+    dest = align(readback + nocs * slot_bytes)
+
+    def per_noc(start, size):
+        return [start + (noc if nocs > 1 else 0) * size for noc in (0, 1)]
+
     return {
-        "progress": progress,
+        "progress": per_noc(progress, ALIGN),
         "results": results,
-        "src": src,
-        "readback": readback,
+        "src": per_noc(src, slice_size),
+        "readback": per_noc(readback, slot_bytes),
         "dest": dest,
-        "end": dest + num_slots * slice_size,
+        "end": dest + num_slots * slot_bytes,
     }
 
 
@@ -354,12 +364,13 @@ class Dest:
 
 class McastEntry(Dest):
     """A core read back after a multicast (tensix_mcast), at its virtual x and y: the group's rectangle (virtual, NoC0
-    order), its acks (the cores in it other than the sender), the MCAST_* flags, and the shape, e.g. "row" ("row self"
-    for the sender's own slot, "row leak" for the core outside that must keep its poison)."""
+    order), its acks (the cores in it other than the sender), the MCAST_* flags, the shape, e.g. "row" ("row self"
+    for the sender's own slot, "row leak" for the core outside that must keep its poison), and its group's slot."""
 
-    def __init__(self, x, y, label, rect, acks, flags, shape):
+    def __init__(self, x, y, label, rect, acks, flags, shape, slot):
         super().__init__("mcast", x, y, label)
         self.rect, self.acks, self.flags, self.shape = rect, acks, flags, shape
+        self.slot = slot  # its group's destination slot (MCAST_ROLE_SLOTS), the same address in every core
         self.via = f" by {shape}"
 
     def words(self, addr):
@@ -571,27 +582,44 @@ class NocIntegrityTest(OpTestBase):
         ]
         self.num_batches = len(self.windows[0])
         slice_size = self.p["slice_size"]
+        self.slot_bytes = slice_size
+        # The multicast cases run each launch's NOC0 and NOC1 kernels at once, as the 2D matmul multicasts on both: the
+        # no-shared-router rule is per NOC. Each NOC then has its own progress block, buffers and slots.
+        self.nocs_together = (
+            self.mcast and env_int("NOC_TEST_NOCS_TOGETHER", 1) == 1 and len(self.windows[0]) == len(self.windows[1])
+        )
+        nocs = 2 if self.nocs_together else 1
 
         # Each source owns a slot in every destination. When they do not all fit in Ethernet L1 (the smallest
         # destination region), sources run in waves that reuse the slots.
-        capacity = (eth_end - core_layout(eth_start, self.max_dests, slice_size, 0)["dest"]) // slice_size
-        if self.mcast:  # no Ethernet core takes part: every sender's slot fits in Tensix L1
-            capacity = max_sources
-        assert capacity > 0, f"NOC_TEST_SLICE_SIZE {slice_size} leaves no room for a destination slot in Ethernet L1"
-        self.num_slots = min(max_sources, capacity)
-        self.num_waves = math.ceil(max_sources / self.num_slots)
-        for chip in self.chips.values():
-            for i, s in enumerate(chip["sources"]):
-                s.slot, s.wave = i % self.num_slots, i // self.num_slots
+        if self.mcast:  # destination slots by role (MCAST_ROLE_SLOTS), per NOC; s.slot only seeds its patterns
+            self.role_slots = MCAST_ROLE_SLOTS
+            self.num_slots, self.num_waves = self.role_slots * nocs, 1
+            for chip in self.chips.values():
+                for i, s in enumerate(chip["sources"]):
+                    s.slot, s.wave = i, 0
+        else:
+            capacity = (eth_end - core_layout(eth_start, self.max_dests, slice_size, 0)["dest"]) // slice_size
+            assert (
+                capacity > 0
+            ), f"NOC_TEST_SLICE_SIZE {slice_size} leaves no room for a destination slot in Ethernet L1"
+            self.num_slots = min(max_sources, capacity)
+            self.num_waves = math.ceil(max_sources / self.num_slots)
+            for chip in self.chips.values():
+                for i, s in enumerate(chip["sources"]):
+                    s.slot, s.wave = i % self.num_slots, i // self.num_slots
 
-        # Ethernet L1 has no allocator: use the free range every Ethernet core leaves to kernels.
-        self.eth_layout = core_layout(eth_start, self.max_dests, slice_size, self.num_slots)
-        assert self.mcast or self.eth_layout["end"] <= eth_end, (
+        # Ethernet L1 has no allocator: use the free range every Ethernet core leaves to kernels. No Ethernet core
+        # receives a multicast, so it has no slots in the multicast cases.
+        self.eth_layout = core_layout(
+            eth_start, self.max_dests, slice_size, 0 if self.mcast else self.num_slots, self.slot_bytes, nocs
+        )
+        assert self.eth_layout["end"] <= eth_end, (
             f"Ethernet L1 layout needs {self.eth_layout['end'] - eth_start} B, only {eth_end - eth_start} B free; "
             "lower NOC_TEST_SLICE_SIZE"
         )
         # Tensix L1 and DRAM come from the allocator, through tensors that stay alive for the whole test.
-        tensix_bytes = core_layout(0, self.max_dests, slice_size, self.num_slots)["end"]
+        tensix_bytes = core_layout(0, self.max_dests, slice_size, self.num_slots, self.slot_bytes, nocs)["end"]
         grid_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
         shard_rows = align(tensix_bytes) // ALIGN
         l1_config = ttnn.MemoryConfig(
@@ -601,7 +629,7 @@ class NocIntegrityTest(OpTestBase):
         )
         self.tensix_tensor = self._zeros([grid.x * grid.y * shard_rows, ALIGN // 4], l1_config)
         self.tensix_layout = core_layout(
-            self.tensix_tensor.buffer_address(), self.max_dests, slice_size, self.num_slots
+            self.tensix_tensor.buffer_address(), self.max_dests, slice_size, self.num_slots, self.slot_bytes, nocs
         )
         dram_rows = num_banks * self.num_slots * slice_size // ALIGN
         self.dram_tensor = self._zeros([dram_rows, ALIGN // 4], ttnn.DRAM_MEMORY_CONFIG)
@@ -610,9 +638,8 @@ class NocIntegrityTest(OpTestBase):
         # Destination lists per chip and source: everything but the source itself.
         for chip in self.chips.values():
             for s in chip["sources"]:
-                if self.mcast:  # the same slot address in every core, the sender's own included
-                    addr = self.tensix_layout["dest"] + s.slot * slice_size
-                    s.dests, s.extra = [], [[(e, addr) for e in entries] for entries in s.mcast]
+                if self.mcast:  # a group's slot is the same address in every core, the sender's own included
+                    s.dests, s.extra = [], [[(e, self._mcast_slot(e, noc)) for e in s.mcast[noc]] for noc in (0, 1)]
                     continue
                 dests = []
                 if not s.eth_dests_only:
@@ -643,8 +670,10 @@ class NocIntegrityTest(OpTestBase):
                 f"its next core in each NOC's direction, and {fans} corners fan out to the grid, their own row and "
                 f"column and the opposite ones; up to {self.max_dests} cores read back per source and NOC, "
                 f"{self.num_slots} slots; per pass {len(self.windows[0])} launches on NOC0 and "
-                f"{len(self.windows[1])} on NOC1: the hop chains in {hop_counts[0]} and {hop_counts[1]} whose senders "
-                f"share no router, then each corner alone, so no two multicasts of a launch pass through one router; "
+                f"{len(self.windows[1])} on NOC1"
+                + (", both NOCs at once" if self.nocs_together else "")
+                + f": the hop chains in {hop_counts[0]} and {hop_counts[1]} whose senders share no router, then each "
+                f"corner alone, so no two multicasts of a launch pass through one router of a NOC; "
                 f"slice {slice_size} B, "
                 f"packets {self.p['packet_size']} and {SMALL_PACKET} B, burst {self.p['burst']}, {types}, "
                 f"{self.p['iterations']} pattern pass(es) per pair"
@@ -659,10 +688,14 @@ class NocIntegrityTest(OpTestBase):
                 f"{self.p['packet_size']} and {SMALL_PACKET} B, burst {self.p['burst']}, {types}, "
                 f"{self.p['iterations']} pattern pass(es) per pair"
             )
-        # programs[noc][wave][batch]: None where no source of the wave has a destination in that batch
+        # programs[noc][wave][batch]: None where no source of the wave has a destination in that batch. Both NOCs at
+        # once: programs[0] holds each launch's kernels for both NOCs, and programs[1] stays empty.
         self.programs = [
             [
-                [self._mesh_program(noc, wave, batch) for batch in range(len(self.windows[noc]))]
+                [
+                    self._mesh_program(self._launch_nocs(noc), wave, batch) if noc in self._pass_nocs() else None
+                    for batch in range(len(self.windows[noc]))
+                ]
                 for wave in range(self.num_waves)
             ]
             for noc in (0, 1)
@@ -676,7 +709,7 @@ class NocIntegrityTest(OpTestBase):
         lx, ly, gx = s.logical.x, s.logical.y, grid.x
         entries = []
 
-        def group(shape, cores, leak=None):
+        def group(shape, cores, leak, slot):
             inside = (lx, ly) in cores
             lo = virt[(min(x for x, _ in cores), min(y for _, y in cores))]
             hi = virt[(max(x for x, _ in cores), max(y for _, y in cores))]
@@ -689,13 +722,30 @@ class NocIntegrityTest(OpTestBase):
                 v = virt[c]
                 label = f"tensix [logical {c[0]}-{c[1]}, virtual {v.x}-{v.y}]"
                 first = MCAST_FIRST if k == 0 else 0
-                entries.append(McastEntry(v.x, v.y, label, rect, acks, flags | role | first, name))
+                entries.append(McastEntry(v.x, v.y, label, rect, acks, flags | role | first, name, slot))
 
-        for shape, c in hop_targets(lx, ly, gx, rows, noc):
-            group(shape, {c})
+        # Slots by role, not by sender: a core receives one hop from each direction and each corner's fan-out
+        for k, (shape, c) in enumerate(hop_targets(lx, ly, gx, rows, noc)):
+            group(shape, {c}, None, k)
+        corner = corners(gx, rows).index((lx, ly)) if (lx, ly) in corners(gx, rows) else 0
         for shape, cores, leak in fanout_groups(lx, ly, gx, rows):
-            group(shape, cores, leak)
+            group(shape, cores, leak, 2 + corner)
         return entries
+
+    def _mcast_slot(self, e, noc):
+        """Where multicast entry e's group lands on noc: its role slot, among that NOC's slots when both NOCs run
+        at once."""
+        return (
+            self.tensix_layout["dest"]
+            + (e.slot + (noc * self.role_slots if self.nocs_together else 0)) * self.slot_bytes
+        )
+
+    def _pass_nocs(self):
+        """The NOCs whose launches start a pass's loop: NOC0 alone when both NOCs run at once."""
+        return (0,) if self.nocs_together else (0, 1)
+
+    def _launch_nocs(self, noc):
+        return (0, 1) if self.nocs_together else (noc,)
 
     def _mcast_windows(self, grid, rows, noc):
         """tensix_mcast's launches on noc (noc_mcast_schedule.mcast_windows). Every source's entries are its hops first,
@@ -757,10 +807,10 @@ class NocIntegrityTest(OpTestBase):
         p = self.p
         inject = self.inject_txn != INJECT_ANY and self.inject_chip in (-1, device_id)
         return [
-            layout["progress"],
+            layout["progress"][noc],
             results,
-            layout["src"],
-            layout["readback"],
+            layout["src"][noc],
+            layout["readback"][noc],
             p["slice_size"],
             p["iterations"],
             p["timeout_ms"],
@@ -824,18 +874,21 @@ class NocIntegrityTest(OpTestBase):
         label = self.windows[noc][batch].label
         return f"batch {batch + 1}/{len(self.windows[noc])}" + (f" ({label})" if label else "")
 
-    def _mesh_program(self, noc, wave, batch):
+    def _mesh_program(self, nocs, wave, batch):
+        """One launch: each chip's kernels for batch of wave on nocs (both NOCs at once: a kernel per NOC on each
+        core, on that NOC's processor)."""
         mesh_program = ttnn.MeshProgramDescriptor()
         empty = True
         for device_id, chip in self.chips.items():
-            groups = {}  # one kernel per (core kind, active) group
-            for s, _ in self._batch_sources(chip, noc, wave, batch):
-                groups.setdefault((s.kind, s.active), []).append(s)
+            groups = {}  # one kernel per (NOC, core kind, active) group
+            for noc in nocs:
+                for s, _ in self._batch_sources(chip, noc, wave, batch):
+                    groups.setdefault((noc, s.kind, s.active), []).append(s)
             if not groups:
                 continue
             empty = False
             kernels = []
-            for (kind, active), sources in groups.items():
+            for (noc, kind, active), sources in groups.items():
                 rt_args = ttnn.RuntimeArgs()
                 for s in sources:
                     batch_dests = self._batch_dests(s, noc, batch)
@@ -891,17 +944,22 @@ class NocIntegrityTest(OpTestBase):
         if os.environ.get("NOC_TEST_DRY_RUN") == "1":  # self-check: launch nothing, every pair must fail
             return None
         self.passes += 1
-        for noc in (0, 1):
+        for noc in self._pass_nocs():
+            nocs = self._launch_nocs(noc)
             for wave in range(self.num_waves):
                 for batch in range(len(self.windows[noc])):
                     if self.programs[noc][wave][batch] is None:
                         continue
-                    logger.debug(f"NOC integrity: launch pass {self.passes} noc {noc} wave {wave} batch {batch}")
-                    self._launch(noc, wave, batch)
-                    self._wait_launch(noc, wave, batch)
+                    logger.debug(
+                        f"NOC integrity: launch pass {self.passes} noc {'+'.join(map(str, nocs))} wave {wave} "
+                        f"batch {batch}"
+                    )
+                    self._launch(nocs, wave, batch)
+                    for n in nocs:
+                        self._wait_launch(n, wave, batch)
         return None
 
-    def _launch(self, noc, wave, batch):
+    def _launch(self, nocs, wave, batch):
         """generic_op under a watchdog. In slow dispatch the launch goes chip by chip and waits for each chip to take
         it, so a chip whose earlier kernels never finished blocks it forever, inside C++, before any per-chip wait of
         ours runs. If the launch has not returned after the wait limit, the watchdog names the first chip whose sources
@@ -912,17 +970,18 @@ class NocIntegrityTest(OpTestBase):
         def watch():
             if done.wait(self.wait_s):
                 return
-            where = self._where(noc, wave, batch)
+            where = self._where(nocs, wave, batch)
             # A chip with a source that aborted on a timeout earlier is what blocks the launch: name it first
             stuck = next((d for d in self.device_ids if d in self.aborted), None)
             unreadable = False
             for device_id in [] if stuck is not None else self.device_ids:
                 chip = self.chips[device_id]
-                offset = (noc * self.max_dests + self.windows[noc][batch].offset) * RESULT_WORDS * 4
                 try:
-                    for s, n in self._batch_sources(chip, noc, wave, batch)[:1]:
-                        if self._read_l1(chip, s, self._layout(s)["results"] + offset, 4)[0] == STATUS_STALE:
-                            stuck = device_id
+                    for noc in nocs:
+                        offset = (noc * self.max_dests + self.windows[noc][batch].offset) * RESULT_WORDS * 4
+                        for s, n in self._batch_sources(chip, noc, wave, batch)[:1]:
+                            if self._read_l1(chip, s, self._layout(s)["results"] + offset, 4)[0] == STATUS_STALE:
+                                stuck = device_id
                 except Exception:
                     stuck, unreadable = device_id, True  # a read that fails names the chip as well
                 if stuck is not None:
@@ -946,9 +1005,9 @@ class NocIntegrityTest(OpTestBase):
             for s, text in halts.items():
                 logger.error(f"NOC hang: {self._chip(stuck)} src {s}: its BRISC is {text}")
             logger.error(
-                f"NOC FAILURE SUMMARY: wedged chips: {self._chip(stuck)} noc {noc} "
+                f"NOC FAILURE SUMMARY: wedged chips: {self._chip(stuck)} noc {'+'.join(map(str, nocs))} "
                 + (f"wave {wave + 1}/{self.num_waves} " if self.num_waves > 1 else "")
-                + f"{self._batch_str(noc, batch)} (pass {self.passes}): the launch never reached it"
+                + f"{self._batch_str(nocs[0], batch)} (pass {self.passes}): the launch never reached it"
                 + l1_ecc_halt_note(halts)
             )
             self._exit_wedged(stuck, force=True)
@@ -956,14 +1015,18 @@ class NocIntegrityTest(OpTestBase):
         watchdog = threading.Thread(target=watch, name="noc-launch-watchdog", daemon=True)
         watchdog.start()
         try:
-            ttnn.generic_op([self.tensix_tensor, self.dram_tensor], self.programs[noc][wave][batch])
+            ttnn.generic_op([self.tensix_tensor, self.dram_tensor], self.programs[nocs[0]][wave][batch])
         finally:
             done.set()
 
     def _where(self, noc, wave, batch):
+        """ "pass <p> NOC<n> batch <b>" (noc: one NOC, or the NOCs of a launch that runs both, "NOC0+1")."""
+        nocs = noc if isinstance(noc, tuple) else (noc,)
         waves = f" wave {wave + 1}/{self.num_waves}" if self.num_waves > 1 else ""
-        label = self.windows[noc][batch].label
-        return f"pass {self.passes} NOC{noc}{waves} batch {batch}" + (f" ({label})" if label else "")
+        label = self.windows[nocs[0]][batch].label
+        return f"pass {self.passes} NOC{'+'.join(map(str, nocs))}{waves} batch {batch}" + (
+            f" ({label})" if label else ""
+        )
 
     def _wait_launch(self, noc, wave, batch):
         """Wait for one launch device by device, so a chip that hangs is named (see the module docstring): each
@@ -1114,7 +1177,7 @@ class NocIntegrityTest(OpTestBase):
                 continue
             try:
                 heartbeat, state, d, pattern, iteration, txn = self._read_l1(
-                    chip, s, self._layout(s)["progress"], PROGRESS_WORDS * 4
+                    chip, s, self._layout(s)["progress"][noc], PROGRESS_WORDS * 4
                 )[:6]
             except Exception as e:
                 logger.error(f"{head}: progress unreadable: {(str(e).splitlines() or [repr(e)])[0]}")
@@ -1143,11 +1206,11 @@ class NocIntegrityTest(OpTestBase):
             tensix = [s for s in chip["sources"] if s.kind == "tensix"]
             for s in sorted(tensix, key=lambda s: s in stuck)[:4]:
                 try:
-                    words = self._read_l1(chip, s, self._layout(s)["progress"], PROGRESS_WORDS * 4)
+                    words = self._read_l1(chip, s, self._layout(s)["progress"][0], PROGRESS_WORDS * 4)
                 except Exception:
                     break
                 state, addr = words[1], words[PROGRESS_WORDS - 1]
-                if state in PROGRESS_STATE and 0 < addr < self.tensix_layout["progress"] and addr % 4 == 0:
+                if state in PROGRESS_STATE and 0 < addr < self.tensix_layout["progress"][0] and addr % 4 == 0:
                     self.l1_ecc_halt_addr = addr
                     break
         return self.l1_ecc_halt_addr
