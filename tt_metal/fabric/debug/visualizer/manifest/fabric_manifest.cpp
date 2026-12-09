@@ -16,6 +16,7 @@
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_json_reader.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_time.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_describe.hpp"
@@ -227,9 +228,7 @@ json make_manifest_json(const manifest::ManifestFacts& facts, FieldsLayout field
     // The walker writes the facts whole; only the envelope around them is written here.
     json facts_json = visualizer::write_json(facts);
 
-    json out;
-    out["manifest_version"] = visualizer::k_manifest_version;
-    out["file_kind"] = std::string(visualizer::k_manifest_file_kind);
+    json out = visualizer::write_json(manifest::ManifestHeader{});
     out["vocabulary"] = make_vocabulary_json();
     out["field_categories"] = make_field_categories_json();
     // Every fields block is written where it is. Under SHARED, each is then swapped for its id in field_sets, which
@@ -250,8 +249,11 @@ manifest::ManifestFacts parse_manifest_json(const json& manifest_json) {
     const json inlined = inline_fields_blocks(manifest_json);
     const manifest::ManifestFacts parsed =
         visualizer::JsonValueReader(inlined, "Fabric manifest").read_object([](visualizer::JsonObjectReader& top) {
-            top.check("file_kind", std::string(visualizer::k_manifest_file_kind));
-            top.check("manifest_version", visualizer::k_manifest_version);
+            // The kind first, so another kind of file fails as that rather than on its version.
+            using manifest::ManifestHeader;
+            const ManifestHeader header;
+            top.check(visualizer::get_member_name<&ManifestHeader::file_kind>(), header.file_kind);
+            top.check(visualizer::get_member_name<&ManifestHeader::manifest_version>(), header.manifest_version);
             top.check("vocabulary", make_vocabulary_json());
             top.check("field_categories", make_field_categories_json());
             // Every other key is a member of the facts, which the walker reads whole.
