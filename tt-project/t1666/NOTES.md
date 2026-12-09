@@ -1,0 +1,33 @@
+# t1666 notes (run 6431, 2026-12-09)
+
+Goal: no FastH3 job body with the old trap (`trap 'true' TERM HUP INT` + `timeout -k`) left where a new chain can copy
+or run it. f201 part skipped (outage, update of 16:55 EST; ledger entry 8745 covers the files there).
+
+## Done so far (all in `tt-project/t1666/scratch/`, nothing on a box changed yet)
+- Ported by `t1658/port1658.py 1612`: job1603.sh, job1622.sh, job1644.sh, job1633.sh, job1654.sh, job1660.sh
+  (task 1660 ended without porting; 1661 and 1652 were ported by their own tasks).
+- job1653.sh: `scratch/old/job1653.norm.sh` (joblog -> say, grep anchor) then port1658.py 1612 with number 1588.
+- flashtask1467.sh: `port1467task.py` (sets 4 lines to the arm1526d anchors, runs port1658.py 1526d, sets them back).
+- job1467.sh: `port1467job.py` (timeout loses `-k 25`; reap() names what is left, no KILL). `bash -n` only.
+- Drivers: drive_flash1603/1622/1644/1660.py by `patch` of t1658/driver.diff; drive_flash1633/1654/1467.py hunk 1 by
+  patch, hunk 2 by `hunk2.py`; drive1653.py by `port1653drv.py` (hand port, unproven on a device).
+- `scratch/old/`: the originals (branch-only ones too: 1617, 1634, 1648 miss anchors, not ported).
+- Ledger chore 7235 (blx04) renewed to 2026-12-16 18:14 EST.
+
+## Box state read about 18:15 EST (read again before any change)
+- yyz2-c21u08 `/mnt/raid/smarton/fasth3-c21u08` bin old: job1603.sh job1612.sh job1617.sh job1634.sh job1637.sh.
+- yyz2-d30u08 `/mnt/raid/smarton/fasth3-d30u08` bin old: job1612.sh job1631.sh job1637.sh job1648.sh job1653.sh
+  (job1667.sh is open task 1667's: not touched).
+
+## Next steps, in order
+1. Copy scratch ports over the tracked files (t1603/lane, t1622/lane, t1644/lane, t1653, t1467) and add the
+   branch-only pairs (1633, 1654, 1660) under `t1666/ported/`; tp-commit.
+2. Case sets in `t1649/dry1649.sh` (1603, 1622: DIFFS 4:1; 1644, 1633, 1654, 1660: 3:1; 1653: extra sed rules and
+   DONE-check-a29b7b89691c); run through fasth3-cpu, detached.
+3. Boxes, under `ttp lock <alias>` and only while job.lock is free: replace job1603.sh, job1612.sh, job1637.sh from
+   the ported tracked copies, move the rest aside as `.pre-stoppath`; one ledger entry per box, 7 d.
+4. c21u08 clean-up of tasks 1634 and 1656 (undo1634c.sh, `undo1656.sh yyz2-c21u08`, the two `_factored_<hash>`
+   cache folders of prime job k1634p1-121529, the `*factor*` find), close ledger entry 8583.
+5. `bash tt-project/t1658/wait1658.sh pick <alias> <folder>` for both boxes; result.json (no_push).
+
+Left to report: t1486's author1486.sh, port1486.sh, prof1486.sh carry the old trap (not in the spec's list).
