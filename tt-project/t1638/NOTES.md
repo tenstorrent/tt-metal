@@ -53,12 +53,46 @@ preemptable, at most 600 s, FASTH3_BLX04_REASON set in the chain.
   (no gain), 17 2.95 -> 2.26, 20 3.14 -> 2.35, 30 20.74 -> 13.58, 38 39.24 -> 31.52, end 9.60 -> 6.25 % against
   4.13 % of the authors' bf16. Kernel facts and the emulation split: `tt-project/t1623/NOTES.md` lines 248-320.
 
+- 06:21 EST: `first1638.sh` launched detached as `first1638` (model-free tail): waits for replay1638b.rc, then writes
+  `/home/smarton/fasth3/data/t1638/ops-table-fp32.md` (mktable1638.py), `first.txt` (the FIRST line) and sends it with
+  `ttp note` (output in `first.note.out`, "note rc N" in `tt-project/state/runs/6213/first1638.log`).
+  Run 6213 handed off `waiting` on `ttp detach --check .../runs/6213/first1638.rc` (expected about 06:40 EST).
+
+## Answer ingredients (fixed facts, from task 1623's records)
+- Base arm op d own-output error 2.246 % (block 0) / 2.499 % (block 24); authors' bf16 0.170 / 0.169 %.
+- Kernels (tree 632e733c6260, `ring_joint_sdpa_program_factory.cpp:1904` `use_streaming_compute = !fp32_dest_acc_en`):
+  the base arm and serving run the streaming kernel (fast approximate exp hard-coded, bf16 intermediates); the fp32 arm
+  runs the other kernel (`compute_common.hpp:420-458`: exact exp, row sum and Q.K^T in fp32) and here with q chunk 128
+  (256x512 refused: circular buffers do not fit L1). So this arm = fp32 accumulation + exact exp + other kernel +
+  smaller q chunk together; the dump does not split them.
+- CPU emulation of the op (task 1623, error at the op's output, block 0 / 24): device's op 2.241 / 2.502; fast exp alone
+  0.419 / 0.531; bf16 accumulation alone 1.977 / 1.897; bf16 only in the running row sum 1.612 / 1.468, only in the
+  running output 1.163 / 1.111, only in the logits 0.946 / 1.261; 32-key tile steps 0.251 / 0.285.
+- Whole model, forward 0 video velocity error: 9.60 % base -> 6.25 % fp32 arm, authors' bf16 4.13 % (audio 6.13 -> 6.23).
+  By block (base -> fp32): 00 2.14 -> 1.45; 02-16 1.9-2.0 -> 2.0-2.2 (no gain); 20 3.14 -> 2.35; 24 5.09 -> 3.45;
+  30 20.74 -> 13.58; 38 39.24 -> 31.52; 46 20.06 -> 13.91 (`tt-project/t1623/ffB-vs-base.md`).
+- Camera (10 s start-picture clip 1344x768, sign shift px, seeds 42/43/45): base 33/4/46, fp32 arm 34/0/12; authors'
+  bf16 on CPU 0.05 px on seed 42 (4 s clip, task 1536). Tasks 1617/1612: HyperFlow 8-step holds the camera where Flash
+  moves it, a low-res first forward moves it on Flash: Flash's few-step take is part of it, not only rounding.
+- Seconds a 10 s clip: full fp32 arm +18.4 measured (22.21 -> 40.61 s); exact exp on the streaming kernel about +2
+  (1-3) estimated, 2 lines; fp32 accumulators (row sum, output, logits) on the streaming path: not measured, L1 room
+  not known (the fp32 arm already needed q chunk 128 to fit).
+- Not known: blocks other than 0 and 24, forwards 1-5, other seeds; every 8th row only; the split of the fp32 arm's
+  gain between fp32 accumulation, exact exp and chunking; whether a streaming-path kernel with fp32 only in the three
+  places reaches the same error; its seconds; whether the camera holds then (it still slides on seeds 42 and 45 with
+  the full fp32 arm).
+
 ## Next steps
-1. When `ops-out/ops-b00.md` and `ops-b24.md` exist: read the line "Error at each op's own output" (d att device)
-   and the q, k layout fit (about 0.166 % = right mapping). `ttp note "FIRST: ..."` with op d's own error of the fp32
-   arm at blocks 0 and 24 beside the base arm's 2.246 / 2.499 % and the authors' bf16 0.170 / 0.169 %.
-2. Stop condition: not under 0.5 % at both blocks = the kernel route is answered, say so.
-3. `tt-project/t1638/ops-table-fp32.md` from mktable1638.py; copy ops-b00.json, ops-b24.json to
+0. `cat /home/smarton/fasth3/data/t1638/first.txt; tail -3 tt-project/state/runs/6213/first1638.log;
+   cut -c1-200 tt-project/state/runs/6213/replay1638b.log | tail -5`. first1638 rc 4 = the replay pipeline failed:
+   quote its first error line and last lines, fix, relaunch (resumable: stage.done, rsync --partial; remove a stale
+   `out/run-bNN.started` on f201 first). "note rc" not 0 or no first.note.out: send the FIRST line with `ttp note`.
+1. Check the q, k layout fit (about 0.166 % = right mapping) and read op d's row of each block.
+2. Stop condition: op d not under 0.5 % at both blocks = the kernel route is answered, say so.
+3. `cp /home/smarton/fasth3/data/t1638/ops-table-fp32.md tt-project/t1638/`; copy ops-out/ops-b00.json, ops-b24.json to
    `tt-project/t1638/ops-fp32-bNN.json`; tp-commit with NOTES.md.
-4. Remove f201's folder, close ledger entry 8561; `ttp obligation receipt o569 "<evidence>"`; result.json
-   (message = the full answer; cells dump, replay, answer; no_push).
+4. Write the answer (table beside the base arm, op d against the bf16 level, the op or block that holds the rest,
+   yes or no on the kernel change, not known, seconds estimate).
+5. `ssh f201 rm -rf /home/smarton/fasth3-f201/t1638`, `ttp machines change close 8561`; `tp-commit --check`;
+   `ttp obligation receipt o569 "<evidence>"`; result.json (message = the full answer; cells dump, replay, answer;
+   no_push).
