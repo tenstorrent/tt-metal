@@ -275,18 +275,22 @@ class Qwen4MTPForCausalLM:
             mesh_chips=RING_CHIPS,
         )  # device_feed / early_positions off: the round feeds x | d from the host
 
-    VISION = False  # the image-capable subclass (server/vlm.py) sets True: the host tower is loaded once at build
+    VISION = False  # the image-capable subclass (server/vlm.py) sets True: the tower (device by default, host by QWEN4_VISION_TOWER=host) is loaded once at build
 
     @classmethod
     def _make_vision(cls, mesh=None):
         """``vision`` object of an image-capable entry (PLUGIN_INTERFACE.md section 8): ``encode(pixel_values, grid_thw) -> bf16 [N, 2048]``, ``build(ids, grids, features, context=) -> VisionPrompt``.
-        ``QWEN4_VISION_TOWER=device`` (V3, default OFF = the host tower V2) runs the tower on ``mesh``: weights + every row bucket's programs are loaded here, at build, before any decode capture (D-177).
+        ``QWEN4_VISION_TOWER`` (D-419): unset or ``device`` = the V3 device tower, which runs on ``mesh`` (weights + every row bucket's programs are loaded here, at build, before any decode capture, D-177; its defaults are the validated
+        configuration C1, see vision_device.py); ``host`` = the host tower V2 (the explicit opt-out).  This is the one place the TIS / vLLM catalog entry reads the choice (it does not go through launch.py).
         """
         if not cls.VISION:
             return None
         from models.demos.blackhole.qwen4_35b_a3b import vision
 
-        if os.environ.get("QWEN4_VISION_TOWER", "host") == "device":
+        tower = os.environ.get("QWEN4_VISION_TOWER", "device")
+        if tower not in ("host", "device"):
+            raise ValueError(f"QWEN4_VISION_TOWER is 'device' (default) or 'host', got {tower!r}")
+        if tower == "device":
             from models.demos.blackhole.qwen4_35b_a3b.vision_device import DeviceVisionEncoder
 
             return SimpleNamespace(

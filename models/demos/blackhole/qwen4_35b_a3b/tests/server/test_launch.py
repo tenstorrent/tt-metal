@@ -303,9 +303,17 @@ def test_modelconfig_accepts_runner_generate_when_the_adapter_is_the_registered_
 
 
 def test_the_vlm_entry_differs_from_the_text_entry_only_in_class_vision_root_and_mm_flags():
-    """qwen4_vlm_b4 (``launch --vlm``): the lever catalog (VA 0, every lever listed) is the text entry's; only the class the bare arch resolves to, the tower's checkpoint dir and the processor flags change."""
-    t, v = launch.serve_env(4), launch.serve_env(4, vlm=True)
+    """qwen4_vlm_b4 (``launch --vlm``): the lever catalog (VA 0, every lever listed) is the text entry's; only the class the bare arch resolves to, the tower's checkpoint dir and the processor flags change
+    (plus, with the default device tower of D-419, its two exports; ``--vision-tower=host`` = none)."""
+    t, v = launch.serve_env(4), launch.serve_env(4, vlm=True, vision_tower="host")
     assert {k for k in v if v[k] != t.get(k)} == {"TT_MODEL_CLASS_OVERRIDES", "QWEN4_VISION_ROOT"}
+    d = launch.serve_env(4, vlm=True)
+    assert {k for k in d if d[k] != t.get(k)} == {
+        "TT_MODEL_CLASS_OVERRIDES",
+        "QWEN4_VISION_ROOT",
+        "QWEN4_VISION_TOWER",
+        "QWEN4_VISION_SDPA_CHUNK",
+    }
     assert (
         v["TT_MODEL_CLASS_OVERRIDES"] == f"{launch.ARCH}={launch.VLM_ADAPTER}"
         and v["QWEN4_VISION_ROOT"] == launch.VISION_ROOT

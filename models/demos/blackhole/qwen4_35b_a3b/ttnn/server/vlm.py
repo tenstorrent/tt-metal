@@ -52,7 +52,7 @@ def declare_multimodal_class(base, api=None):
     bases = (base,) + ((api.SupportsMultiModal,) if api is not None else ())
 
     class Qwen4MTPForConditionalGeneration(*bases):
-        VISION = True  # the adapter's `_build` loads the host tower (`QWEN4_VISION_ROOT`) and hands it to the instance
+        VISION = True  # the adapter's `_build` loads the tower (`QWEN4_VISION_ROOT`; device by default, `QWEN4_VISION_TOWER=host` = the host tower) and hands it to the instance
         supports_multimodal = True
         supports_multimodal_raw_input_only = False
         supports_encoder_tp_data = False

@@ -3,7 +3,7 @@
 """The server launch of one tier (env + ``vllm serve`` argv) in one place, so a window runs the command that the CPU test checked.
 
 ``python -m models.demos.blackhole.qwen4_35b_a3b.ttnn.server.launch 4`` prints ``export`` lines and the command for B = 4 (any of 4 / 8 / 16);
-``--off`` prints the all-levers-off bisect entry, ``--va`` the verdict-advance catalog entry (S4, not S1-S3), ``--vlm`` the image entry (qwen4_vlm_b4; ``--vision-tower=device`` its V3 device tower, default the host tower V2).
+``--off`` prints the all-levers-off bisect entry, ``--va`` the verdict-advance catalog entry (S4, not S1-S3), ``--vlm`` the image entry (qwen4_vlm_b4; its V3 device tower by default, ``--vision-tower=host`` the host tower V2).
 S4 options: ``--max-model-len=N`` (the context tier, N <= adapter.max_servable_context() = 16000; the width buckets follow), ``--interleave-prefill-steps=K`` (plugin decode interleave).
 tests/server/test_launch.py feeds it through vLLM's own parser and engine-config build (mock cluster, no chips).
 """
@@ -30,8 +30,8 @@ ADAPTER = (
     "models.demos.blackhole.qwen4_35b_a3b.ttnn.server.adapter:Qwen4MTPForCausalLM"  # = vllm_metadata.json "main_class"
 )
 VLM_ADAPTER = "models.demos.blackhole.qwen4_35b_a3b.ttnn.server.vlm:Qwen4MTPForConditionalGeneration"  # the image entry (qwen4_vlm_b4): same adapter + SupportsMultiModal + the Qwen3-VL processor
-VISION_ROOT = "/home/ttuser/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/849378c8db0d4537b7c6731738147378729d8920"  # HF snapshot dir: config + the shards that hold model.visual.* (host tower V2)
-VISION_DEVICE_SDPA_CHUNK = "128"  # V3 (device tower) q / k chunk of its windowed SDPA, exported with --vision-tower=device (audit F1; 64 is the fallback)
+VISION_ROOT = "/home/ttuser/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/849378c8db0d4537b7c6731738147378729d8920"  # HF snapshot dir: config + the shards that hold model.visual.* (both towers)
+VISION_DEVICE_SDPA_CHUNK = "128"  # V3 (device tower) q / k chunk of its windowed SDPA, exported by the default (device) image entry (audit F1; 64 is the fallback)
 MM_LIMITS = {"image": 1, "video": 0}  # D-326: one image per prompt, no video
 MM_PROCESSOR_KWARGS = {
     "size": {"longest_edge": 1048576, "shortest_edge": 65536}
@@ -73,7 +73,7 @@ def serve_env(
     va: bool = False,
     vlm: bool = False,
     max_model_len: int = MAX_MODEL_LEN,
-    vision_tower: str = "host",
+    vision_tower: str = "device",
 ) -> dict:
     """Everything the server process needs from the environment; every lever explicit (D-330 5), VA 0 unless ``va``."""
     if B not in ADMITTED_B:
@@ -111,8 +111,10 @@ def serve_env(
     if vlm:
         env["QWEN4_VISION_ROOT"] = VISION_ROOT
         if vision_tower not in ("host", "device"):
-            raise ValueError(f"vision_tower is 'host' (V2, default) or 'device' (V3), got {vision_tower!r}")
-        if vision_tower == "device":  # V3 flag: OFF by default, the launch lines of every other entry are unchanged
+            raise ValueError(f"vision_tower is 'device' (V3, default) or 'host' (V2), got {vision_tower!r}")
+        if (
+            vision_tower == "device"
+        ):  # D-419: the default; 'host' = the old launch line (neither export), the launch lines of every other entry are unchanged
             env["QWEN4_VISION_TOWER"] = "device"
             # V3 audit F1 (D-372): the tower's stock 256 / 256 windowed SDPA (rows >= 2048) has static CBs ending at 1,239,040 B, above the decode persistent L1 floor 873,216 B/bank (TT_THROW 'static circular buffers clash' at the prewarm of
             # bucket 2048, i.e. at boot).  128 / 128 ends at 550,912 B, 64 / 64 at 305,152 B (mock P150, which reproduces the silicon CB numbers to the byte).  64 is the fallback if the V3 cell shows 128 too thin or numerically off.
@@ -157,7 +159,7 @@ def serve_argv(
 
 def shell_lines(B: int, **kw) -> list:
     env_kw = {k: kw.pop(k) for k in ("off", "va", "weights_root") if k in kw}
-    vlm, tower = kw.get("vlm", False), kw.pop("vision_tower", "host")
+    vlm, tower = kw.get("vlm", False), kw.pop("vision_tower", "device")
     return [
         f"export {k}={shlex.quote(v)}"
         for k, v in serve_env(
@@ -176,7 +178,7 @@ if __name__ == "__main__":
             for a in sys.argv[1:]
             if a.startswith(("--max-model-len=", "--interleave-prefill-steps="))
         }
-        tower = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--vision-tower=")), "host")
+        tower = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--vision-tower=")), "device")
         lines = shell_lines(
             int(args[0]), off="--off" in sys.argv, va="--va" in sys.argv, vlm="--vlm" in sys.argv, vision_tower=tower,
             **({"max_model_len": opt["--max-model-len"]} if "--max-model-len" in opt else {}),

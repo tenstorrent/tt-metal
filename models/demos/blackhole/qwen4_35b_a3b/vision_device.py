@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""V3 (D-363): the image tower on the device, behind the host tower's ``encode`` interface (flag ``QWEN4_VISION_TOWER=device``, default OFF; ON = HiFi4 linears + fp32 residual stream, D-413, each overridable by its own env).
+"""V3 (D-363): the image tower on the device, behind the host tower's ``encode`` interface (``QWEN4_VISION_TOWER``: DEFAULT = this device tower, D-419; ``host`` = the host tower V2; the tower's defaults = the validated configuration C1: windowed SDPA chunk 128, HiFi4 linears, flash attention, fp32 residual stream, each overridable by its own env).
 
 qwen38_flash_next's ``VisionTower`` (the SAME 27-block tower: hidden 1152, 16 x 72 heads, GELU-tanh MLP, 2x2 merger; existing ttnn ops only: linear, layer_norm, nlp_create_qkv_heads, rotary_embedding_llama, windowed SDPA, nlp_concat_heads)
 with this checkpoint's config (merger out 2048 = 4 dies x 512 columns).  Placement: every die runs the whole tower on the same replicated input (no collectives: no L1_SMALL semaphores, the ring is not touched); only the merger's fc2 is column-sharded, the host
@@ -33,10 +33,13 @@ LADDER = (512, 1024, 2048, 4096, 8192, 16384)
 
 # QWEN4_VISION_FIDELITY (D-389; D-413: default HiFi4 = the opt-in setting, C1 with the fp32 residual below), the math fidelity of the tower's LINEARS (qkv, proj, fc1, fc2, merger, patch embed): HiFi2 = the qwen38 tower's own config (the pre-D-413 default), HiFi4 = its EXACT_COMPUTE (same fp32 dest acc / packer_l1_acc, 4 math passes).  Dump cell run_dump_1208_1520Z: HiFi4 cut the PCC deficit vs HF fp32 of 7 of 8 images (I 4.89e-3 -> 0.73e-3) at the same wall time.
 _LINEAR_FIDELITY = {"HiFi2": tower_module.LINEAR_COMPUTE, "HiFi4": tower_module.EXACT_COMPUTE}
+_STOCK_CHUNK = (
+    tower_module.sdpa_chunk_size
+)  # the import-time chunk function: an explicit QWEN4_VISION_SDPA_CHUNK=0 restores it
 
 
 def _chunk_cap(cap: int):
-    """``sdpa_chunk_size`` OVERRIDDEN by ``cap`` (halved until it divides the rows).  L1 lever, shipped ON by ``launch --vision-tower=device`` at 128 (fallback 64): the stock chunk is 64 below 2048 rows and 256 from 2048 rows, and a 256 / 256 windowed SDPA
+    """``sdpa_chunk_size`` OVERRIDDEN by ``cap`` (halved until it divides the rows).  L1 lever, ON by default at 128 (D-419; ``launch --vlm`` exports it too; fallback 64, 0 = the stock chunks): the stock chunk is 64 below 2048 rows and 256 from 2048 rows, and a 256 / 256 windowed SDPA
     (hd 96) has static CBs ending at 1,239,040 B, above the decode model's persistent L1 floor 873,216 B/bank (audit F1, the same failure as D-337): TT_THROW at the prewarm of bucket 2048.  Mock CB ends: 128 / 128 550,912 B, 64 / 64 305,152 B.
     An override, not a cap: it also raises the 512 / 1024 buckets from the stock 64 to ``cap``."""
 
@@ -55,9 +58,9 @@ class DeviceVisionEncoder:
         self.config = config
         self.mesh = mesh
         self.tower = tower or VisionTower(mesh, state, config)
-        cap = int(os.environ.get("QWEN4_VISION_SDPA_CHUNK", "0"))
-        if cap:  # lever, default OFF: the module-level chunk function is read at every call
-            tower_module.sdpa_chunk_size = _chunk_cap(cap)
+        cap = int(os.environ.get("QWEN4_VISION_SDPA_CHUNK", "128"))
+        # D-419: default 128 (the launch exports it too, but the TIS catalog entry sets no tower env, and the stock 256 / 256 would clash at the prewarm of bucket 2048); 0 = the stock chunks; the module-level chunk function is read at every call
+        tower_module.sdpa_chunk_size = _chunk_cap(cap) if cap else _STOCK_CHUNK
         fid = os.environ.get(
             "QWEN4_VISION_FIDELITY", "HiFi4"
         )  # D-413: HiFi4 by default (an explicit HiFi2 restores the old config); the module global `_linear` reads at every call

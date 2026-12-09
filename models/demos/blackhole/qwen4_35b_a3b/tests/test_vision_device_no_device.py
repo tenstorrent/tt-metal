@@ -5,7 +5,7 @@
 * the device path == the host tower (``VisionTowerReference`` fp32) on random weights (PCC 0.9999+ with attention small, > 0.98 with attention x4, where a missing rotary or a wrong window drops it to 0.4-0.5; mutants run by hand, see the commit): a tiny tower and the real dims (hidden 1152, 16 x 72 padded to 96, MLP 4304 -> 4320, merger 4608 -> 2048 sharded 4 x 512), 1 and 2 images;
 * padding invariance: one image through two buckets gives bit-identical features (the padded patches attend only among themselves);
 * a bucket per image, an image above the ladder is a ValueError and never reaches the device; prewarm runs both window forms of every bucket;
-* ``load`` order: weights, THEN the programs (before any capture), the checkpoint read through ``Qwen4Checkpoint`` names; the SDPA chunk lever is default OFF.
+* ``load`` order: weights, THEN the programs (before any capture), the checkpoint read through ``Qwen4Checkpoint`` names; the SDPA chunk lever defaults to 128 (D-419, so that the TIS entry, which exports no tower variable, never meets the stock 256 / 256 clash).
 
 What this does NOT prove: the kernels' numerics, the DRAM / L1 footprint, the time (V3_DEVICE_TOWER.md, the silicon cell).
 """
@@ -49,6 +49,10 @@ def state_of(config, seed=0, attn=1.0):
 def dev(monkeypatch):
     ttnn, mesh, rec = fake.make()
     monkeypatch.setattr(tower_module, "ttnn", ttnn)
+    for g in ("sdpa_chunk_size", "LINEAR_COMPUTE", "ATTENTION", "RESIDUAL", "MATH_ROWS", "MATH_MAX_ROWS"):
+        monkeypatch.setattr(
+            tower_module, g, getattr(tower_module, g)
+        )  # an encoder assigns these module globals: restored after each test
     return mesh, rec
 
 
@@ -168,18 +172,20 @@ def test_load_uploads_the_weights_then_compiles_the_programs_and_reads_the_check
     )
 
 
-def test_the_sdpa_chunk_lever_is_off_by_default_and_overrides_the_chunk_when_set(dev, monkeypatch, expect_error):
-    stock = tower_module.sdpa_chunk_size
+def test_the_sdpa_chunk_lever_defaults_to_128_and_an_explicit_value_overrides_it(dev, monkeypatch, expect_error):
+    stock = VD._STOCK_CHUNK
+    assert tower_module.sdpa_chunk_size is stock and [stock(r) for r in (4096, 2048, 1024, 512)] == [256, 256, 64, 64]
     monkeypatch.delenv("QWEN4_VISION_SDPA_CHUNK", raising=False)
+    encoder(
+        dev, TINY, (64,)
+    )  # D-419: nothing set = 128 (the launch exports the same value; the TIS catalog entry exports nothing)
+    assert [tower_module.sdpa_chunk_size(r) for r in (4096, 2048, 512, 1024, 192, 64)] == [128, 128, 128, 128, 64, 64]
+    monkeypatch.setenv("QWEN4_VISION_SDPA_CHUNK", "64")  # the documented fallback
     encoder(dev, TINY, (64,))
-    assert tower_module.sdpa_chunk_size is stock and stock(4096) == 256
-    monkeypatch.setenv("QWEN4_VISION_SDPA_CHUNK", "128")
-    monkeypatch.setattr(tower_module, "sdpa_chunk_size", stock)  # restored by monkeypatch after the test
+    assert [tower_module.sdpa_chunk_size(r) for r in (4096, 2048, 512)] == [64, 64, 64]
+    monkeypatch.setenv("QWEN4_VISION_SDPA_CHUNK", "0")  # explicit 0 = the stock chunks, in the same process
     encoder(dev, TINY, (64,))
-    assert [tower_module.sdpa_chunk_size(r) for r in (4096, 2048, 192, 64)] == [128, 128, 64, 64]
-    assert [tower_module.sdpa_chunk_size(r) for r in (512, 1024)] == [128, 128] and stock(
-        512
-    ) == 64  # an override: it also raises the small buckets
+    assert tower_module.sdpa_chunk_size is stock
 
 
 def test_the_fidelity_lever_defaults_to_the_exact_linears_and_an_explicit_hifi2_restores_the_old_config(
