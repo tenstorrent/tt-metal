@@ -66,4 +66,16 @@ if [ ! -e $S/DONE-check ]; then
   echo $MAIN > $S/COMMIT.build
   touch $S/DONE-check; say "check done"
 fi
+
+# the kernel cache of task 1445's author jobs (same build), as a copy of our own: new programs of the 362-frame clip
+# are written to the copy, never into task 1445's folder (btrfs: the copy shares its blocks)
+if [ ! -e $S/DONE-caches ]; then
+  J45=/home/smarton/fasth3/data/t1445/jit-a
+  [ -d $J45/tt-metal-cache ] || die "no kernel cache at $J45"
+  if [ ! -d $R/jit-a ]; then
+    rm -rf $R/jit-a.part
+    cp -a --reflink=auto $J45 $R/jit-a.part && mv $R/jit-a.part $R/jit-a || die "kernel cache copy failed"
+  fi
+  touch $S/DONE-caches; say "caches done"
+fi
 say "ready: $B"
