@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -301,6 +301,7 @@ class MiniMaxH3Transformer3DModel(Module):
         agmm_balanced_rows: Collection[int] = (),
         pruned_speed_defaults: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
+        factored_ranks: Sequence[tuple[int, int]] = (),
         # VSA: when set, bind a geometry's pre-pass with `set_vsa_prepass` and feed the sequence in its tile order.
         vsa_config: MiniMaxH3VSAConfig | None = None,
     ) -> None:
@@ -309,7 +310,9 @@ class MiniMaxH3Transformer3DModel(Module):
         the all-gather matmul pins (`resolve_agmm_mode`), read with the block table's floor at the per-device
         `agmm_table_floor_rows` and BALANCED's at the `agmm_balanced_rows`. `pruned_speed_defaults` False gives a pruned
         checkpoint's blocks the defaults of a full one. `ff1_output_dtype` is the blocks' feed-forward intermediate
-        dtype (None: bfloat16)."""
+        dtype (None: bfloat16). `factored_ranks` is, per block, the padded ranks at which its ff1 and to_qkv stay the
+        checkpoint's low-rank pairs (0: dense; empty: every block dense); the pairs take the TP-fractured input of a
+        ring mesh."""
         super().__init__()
 
         self.hidden_size = hidden_size
@@ -412,6 +415,11 @@ class MiniMaxH3Transformer3DModel(Module):
         )
 
         # 4. The block stack. `_sol_dense_step`: see `set_sol_dense_step`; `_balanced_rows_pins`: its setter too.
+        if factored_ranks and (ccl_manager.topology != ttnn.Topology.Ring or self.tp_factor == 1 or is_fsdp):
+            raise ValueError(
+                "factored linears need a ring mesh with TP > 1 and FSDP off: any other gathers their input, or "
+                "their weights along the rank, first"
+            )
         self._sol_dense_step = False
         self._balanced_rows_pins = True
         self._sol_constants: dict = {}  # rows per device -> SolRouteConstants, shared by the blocks
@@ -440,9 +448,10 @@ class MiniMaxH3Transformer3DModel(Module):
                     agmm_balanced_rows=agmm_balanced_rows,
                     pruned_speed_defaults=pruned_speed_defaults,
                     ff1_output_dtype=ff1_output_dtype,
+                    factored_ranks=factored_ranks[i] if factored_ranks else (0, 0),
                     vsa_config=vsa_config,
                 )
-                for _ in range(num_layers)
+                for i in range(num_layers)
             ]
         )
 

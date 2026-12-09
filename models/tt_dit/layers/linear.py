@@ -850,6 +850,46 @@ class RowParallelLinear(Module):
         return output
 
 
+class LowRankColParallelLinear(Module):
+    """A biasless `ColParallelLinear` kept as its low-rank pair, `up @ down`, at a rank zero-padded to `rank`.
+
+    It takes the column-fractured input the dense layer gathers: `down` is row-parallel (each device multiplies its
+    own input columns and a reduce-scatter sums them), the rank-wide result is all-gathered, and `up` is a local
+    matmul on each device's shard of the output. `activation_fn` and `chunks` are the dense layer's, so the output is
+    laid out as the dense layer's; the other kwargs go to both halves.
+    """
+
+    def __init__(
+        self, in_features, out_features, rank, *, mesh_axis, ccl_manager, activation_fn=None, chunks=None, **kwargs
+    ):
+        super().__init__()
+        self.rank, self.mesh_axis, self.ccl_manager = rank, mesh_axis, ccl_manager
+        kwargs |= {"bias": False, "mesh_axis": mesh_axis, "ccl_manager": ccl_manager}
+        self.down = RowParallelLinear(in_features, rank, **kwargs)
+        self.up = ColParallelLinear(rank, out_features, activation_fn=activation_fn, chunks=chunks, **kwargs)
+
+    def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
+        if "down.weight" in state and "up.weight" in state:
+            pad = self.rank - state["down.weight"].shape[0]
+            assert pad >= 0, f"a pair of rank {self.rank - pad} does not fit the layer's {self.rank}"
+            state["down.weight"] = torch.nn.functional.pad(state["down.weight"], (0, 0, 0, pad))
+            state["up.weight"] = torch.nn.functional.pad(state["up.weight"], (0, pad))
+
+    def forward(self, x: ttnn.Tensor, *, parallel_config, dtype=None, **_) -> ttnn.Tensor | list[ttnn.Tensor]:
+        """`_` is the dense layer's all-gather-matmul kwargs (blocking, workers, buffers, compute config): none
+        applies to these ops, which run the compute config given at construction and own their intermediates."""
+        z = self.down(x, use_persistent_buffer=False)
+        gathered = self.ccl_manager.all_gather(
+            z, dim=3, mesh_axis=self.mesh_axis, use_hyperparams=True, use_persistent_buffer=False
+        )
+        ttnn.deallocate(z)
+        out = self.up(
+            gathered, parallel_config=parallel_config, force_transpose=False, use_persistent_buffer=False, dtype=dtype
+        )
+        ttnn.deallocate(gathered)
+        return out
+
+
 # Up to here the 1D multicast kernel is faster than the 2D one on most encoder linears, measured on
 # Wormhole.
 MAX_1D_MATMUL_ROWS = 128
