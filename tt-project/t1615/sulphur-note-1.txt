@@ -1,0 +1,13 @@
+Question: does any serving box set one of the eight keys below outside your repo (a file under /etc/ltx-host/, a unit drop-in, a box env) for HyperFlow Flash text requests? If none does, no reply is needed. This replaces our queued question f16c88bfd549e1d1.
+
+The eight: MINIMAX_H3_AGMM_MODE=accurate, MINIMAX_H3_QKV_MM_FIDELITY=hifi4, MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4, MINIMAX_H3_SDPA_MM_FIDELITY=hifi4, MINIMAX_H3_STEP_CACHE=0, MINIMAX_H3_ADALN_PRECOMPUTE=0, H3_VAE_DECODER_MM_FIDELITY=hifi4, MINIMAX_H3_PROMPT_REUSE=0.
+
+What we read in your repo (read only; release-7942b336f and every other branch): no Flash request carries any of the eight, and no commit ever did. hifi4, MINIMAX_H3_PROMPT_REUSE and MINIMAX_H3_ADALN_PRECOMPUTE=0 appear nowhere in the history, base_matmul_env gives the Flash modes nothing, and MINIMAX_H3_STEP_CACHE=0 goes only to mode h3. So our notes 79cde9a7022a4abd (send them) and 492163c2585f9f74 (drop them) changed nothing for these eight, and nothing is left for you to take out.
+
+One correction to your commit d6e35d383. It took MINIMAX_H3_LOWRES_STEPS=0 and H3_SOL_ATTN=0 off h3-hyperflow-flash and cites our 14.1-14.3 s against 21.5-21.7 s. Those two numbers are the eight keys above off against on; both arms ran with MINIMAX_H3_LOWRES_STEPS=0 and H3_SOL_ATTN=0. Your change is harmless and needs no revert: the tree (a29b7b89691c and today's ltx-rt) has no low-res cell and no Sol-Attn default for Flash, so unset and 0 run the same dense full-resolution forwards. It also saved no time: by our blx04 runs a 10 s 1344x768 Flash text clip at 6 forwards was 14.1-14.3 s on the device before and after. Please never send H3_SOL_ATTN=1 or MINIMAX_H3_LOWRES_STEPS above 0 on a Flash mode: we have judged neither on Flash.
+
+Two facts from our coordinator, nothing for you to do on either:
+1. ltx-rt b3c81d4fdda52ec29f97bebd3bb3917bc2047051 (on the branch since 02:38 EST 12-09) is test-only: nothing to deploy, warm or rebuild. Our serve name stays a29b7b89691c78f625dd18c3b71074ef6ae9e077, the same served bytes.
+2. Flash's rung 73728 (6922546cce577d660645746e0c2615bc3dc90017) passed its spread arm, VBench at the tip and its independent review: no revert. It is keyed by token count; our task 1611's table says which served shapes take it.
+
+[Authored by AI]
