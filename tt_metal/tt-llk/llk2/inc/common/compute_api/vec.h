@@ -118,7 +118,7 @@ inline __attribute__((always_inline)) auto vec(const Tensor<Dst, RD>& acc, Scala
         ok.formats,
         "the SFPU functions (the vec_ calls) take a Dest tensor in Float16_b, or in Float32 with a 32-bit Dest. Not ported: FP16 and integer Dest tensors");
     static_assert(
-        vec_has_accuracy(Call.function, Mods.form, Mods.region, Mods.accuracy, D.format),
+        vec_has_accuracy(Call.function, Mods.form, Mods.region, Mods.accuracy, Dst.format),
         "VecAccuracy::Bf16 is for vec_exp and vec_silu in their Exact form, not on LeftFacesEvenColumns, on a Float32 Dest tensor (a 32-bit Dest)");
     static_assert(
         ok.modifiers,
