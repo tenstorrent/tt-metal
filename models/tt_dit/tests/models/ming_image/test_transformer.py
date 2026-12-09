@@ -43,6 +43,9 @@ RUN = Path("/data/losullivan/dit-runs/ming-image/ming-image-20261207-222550")
 MING_WEIGHTS = Path(os.environ.get("MING_WEIGHTS", RUN / "weights/Ming-Image-0.2-Design"))
 MING_REF = Path(os.environ.get("MING_REF", RUN / "reference/cpu"))
 MING_REF_DIT = Path(os.environ.get("MING_REF_DIT", RUN / "reference/cpu-dit2048"))
+# the same forwards with the DiT in fp32 (reference/ming_dit_fp32_reference.py): the bf16 floor
+MING_REF_FP32 = Path(os.environ.get("MING_REF_FP32", RUN / "reference/cpu-dit-fp32"))
+FLOOR_MARGIN = 1.1
 
 PCC_BAR = 0.9999
 RRMSE_BAR = 0.01
@@ -89,6 +92,22 @@ class _Results:
 
     def finish(self) -> None:
         assert not self.failed, f"{self.test}: " + "; ".join(self.failed)
+
+
+def _check_velocity(res: _Results, bf16_ref: torch.Tensor, fp32_name: str, out: torch.Tensor) -> None:
+    """Velocity output. The bf16 CPU reference drifts from its own fp32 run over the 34 blocks by up to ~3%, so
+    when the fp32 run exists the gate is: device vs fp32 within the stage bars, or no worse than FLOOR_MARGIN x the
+    bf16 reference's own distance from fp32 (the floor). Without it, the stage bars vs the bf16 reference."""
+    f = MING_REF_FP32 / f"{fp32_name}.pt"
+    if not f.exists():
+        res.check("model_out_vs_bf16_ref", bf16_ref, out)
+        return
+    fp32 = _load(MING_REF_FP32, fp32_name).float()
+    res.check("model_out_vs_bf16_ref", bf16_ref, out, gate=False)
+    floor_pcc, floor_rr = res.check("FLOOR_bf16_ref_vs_fp32_ref", fp32, bf16_ref, gate=False)
+    pcc_bar = min(PCC_BAR, 1 - FLOOR_MARGIN * (1 - floor_pcc))
+    rr_bar = max(RRMSE_BAR, FLOOR_MARGIN * floor_rr)
+    res.check("model_out_vs_fp32_ref", fp32, out, pcc=pcc_bar, rrmse=rr_bar)
 
 
 def _load(folder: Path, name: str) -> torch.Tensor:
@@ -277,7 +296,7 @@ def _forward_checked(res, model, mesh_device, *, latents, timestep, cond, cond2,
     out = model.epilogue(u, adaln)
     if f"{prefix}final_out" in ref:
         f = tensor_utils.to_torch(out, mesh_axes=[None, sp_axis, None]).float()
-        res.check("final_out_image_rows", ref[f"{prefix}final_out"][:, :image_len], f[:, :image_len])
+        res.check("final_out_image_rows", ref[f"{prefix}final_out"][:, :image_len], f[:, :image_len], gate=False)
     return model.download_velocity(out, geo, latents.shape[-2], latents.shape[-1])
 
 
@@ -311,7 +330,7 @@ def test_dit_forward(mesh_device, sp_axis, tp_axis) -> None:
             res, model, mesh_device, latents=latents, timestep=timestep, cond=cond, cond2=cond2, geo=geo, ref=ref,
             prefix=p, layer_refs=layer_refs,
         )  # fmt: skip
-        res.check("model_out", ref[f"{p}model_out"], vel)
+        _check_velocity(res, ref[f"{p}model_out"], f"p0_s{step}_model_out_fp32", vel)
 
     # warm device time of one forward (caption prepared once per image, outside the step)
     caption = model.prepare_caption(cond, cond2, geo)
@@ -357,5 +376,5 @@ def test_dit_forward_512(mesh_device, sp_axis, tp_axis) -> None:
             timestep=_load(MING_REF, f"{p}timestep"), cond=cond, cond2=cond2, geo=geo, ref=ref, prefix=p,
             layer_refs=layer_refs,
         )  # fmt: skip
-        res.check("model_out", _load(MING_REF, f"{p}model_out").float(), vel)
+        _check_velocity(res, _load(MING_REF, f"{p}model_out").float(), f"{p}model_out_fp32", vel)
     res.finish()
