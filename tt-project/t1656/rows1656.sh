@@ -252,6 +252,7 @@ if [ -n "$LANE" ]; then   # in place: the table and tool outputs, then the look 
     V='\.(mp4|mkv|mov|avi|webm|y4m|yuv)$'; I='\.(png|jpg)$'
     grep -vE "$V|$I" "$ST/get" > "$ST/geta"; grep -E "$I" "$ST/get" > "$ST/getb"; grep -E "$V" "$ST/get" > "$ST/getc"
     for x in a b c; do
+        [ "$x" = c ] && [ -e "$ROOT/rows1656/NOVID" ] && { say "part c ($(wc -l < "$ST/getc") videos) stays on the lane: $ROOT/rows1656/NOVID exists; run again without it to fetch them"; continue; }
         split "$ST/get$x" "$ST/get$x"; par "$ST/get$x" "$HOST:$RD/data/post/" "$ROOT/post/" || say "not every output came back (run again to resume)"
         say "fetched part $x: $(wc -l < "$ST/get$x") files, $(awk '{ b += $1 } END { printf "%d MB", b / 1e6 }' "$ST/get$x"), $((SECONDS - t)) s"
     done
@@ -264,5 +265,6 @@ say "fetched in $((SECONDS - t))s: $(wc -l < "$ST/get") files, $(awk '{ b += $1 
 [ -s "$TAB" ] || { say "NO TABLE: $TAB (remote log: $ST/remote.log)"; exit 1; }
 say "table: $TAB"
 say "look pages: $ROOT/post/$PAIR/look/"
+[ -n "$LANE" ] && [ -e "$ROOT/rows1656/NOVID" ] && ! grep -q "^skipped or failed in the log" "$TAB" && exit 0
 complete || { say "the table lists a failed or skipped tool, or a seed's pair or page is not there"; exit 9; }
 exit 0

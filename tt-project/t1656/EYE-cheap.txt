@@ -1,0 +1,9 @@
+TASK 1656: chest fur by eye (rule 3b), written per pair BEFORE that pair's fur numbers are opened.
+Sheets: /home/smarton/fasth3/data/t1656/post/<arm>-vs-fl1656c-base/look/ex4s-n243-fx-e-s<seed>-chest.png
+(rows start picture / base / arm; frames 8, 24, 120). softer / same / sharper = the arm against the base.
+
+fl1656c-fac (both layers factored) against fl1656c-base, read 13:36 EST 12-09, before the numbers:
+  seed 44: f8 slightly softer (centre strands smoother)   f24 softer (base has defined clumps, arm smoothed)
+  seed 42: f8 slightly softer                             f24 slightly softer
+  seed 43: f8 same                                        f24 slightly softer
+  -> softer on every seed at f24: a miss of 3b for the both-layers arm (as task 1634 read it).
