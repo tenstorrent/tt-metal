@@ -129,18 +129,37 @@ last recorded 08:02 EST). no_push: renders, rows and notes only.
   33 device nodes, 362 G memory available, /dev/shm empty, host load (1 min) 283 at 09:27 EST (task 1542's CPU
   reference render at 19 cores and task 1634's packing on the same host). Kernel log not readable to us. Cause of the
   bus error not known. ON clips s45-s47 are on the lane (`out/flashon-t1644-fl10-768x1344/`); a rerun skips them.
+- Try 3 (`wide1644c`, 09:29 EST): rc 6 in 0.5 s, no clip. First error line: `RuntimeError: Query mappings failed on
+  device 0 (0000:01:00.0): No such device`. Task 1633's job d66-142844-1 (09:28 EST) failed there with the same line.
+  So chip 0 of yyz2-c21u08 does not open since the bus error of try 2 (about 09:25 EST). Read-only look at 09:33 EST:
+  lspci 32 chips, 33 device nodes, chip 0's link 32 GT/s x1, enable=1, driver bound. Nothing reset. Told: coordinator
+  (high notify, 09:39 EST) and Quad, the box's recovery owner (note 5dbdfec43c56b0e1). A reboot would end task 1542's
+  CPU render on that host: not asked by this task. No further try on yyz2-c21u08.
+- Code read (origin/ltx-rt `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py`): `_request_ladder(self,
+  keyframe_anchors, seq_len)` gives the floor rungs `FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 113664)}` to
+  every first + last request whatever its canvas (comment: measured at 1344x768). Smallest change to name (not made):
+  pass the request's canvas to `_request_ladder` and let a first + last request use a floor rung only on the canvases
+  it was measured on. Cost = OFF - ON seconds a call: 10 s 768x1344 +1.09/+1.10/+1.46 (mean +1.22 s), 10 s 1536x672
+  +1.32/+1.34/+1.22 (+1.29 s), 15 s 768x1344 about +1.89 s, 15 s 1536x672 about +1.96 s.
+- Nine-seed look moves to lane yyz2-d30u08 (`/mnt/raid/smarton/fasth3-d30u08`, READY, tree-b3c81d4fdda5 with
+  build-a29b7b89691c, Flash weights; cache leaves there were built for 10 s 1344x768 only): the scripts take
+  `LANE1644_BOX` and `LANE1644_DIR`. Seeds 45-50 both arms are rendered afresh there (both arms of a seed on one box).
 
 ## Next step
-1. Nine-seed chain, try 3: `ttp detach wide1644c --idle-ok "waits on the yyz2-c21u08 lock" -- bash tt-project/t1644/wide1644.sh`
-   (rc file `tt-project/state/runs/<run>/wide1644c.rc`, last log line `WIDE1644 DONE rc=<n>`). When over: read
-   `/home/smarton/fasth3/data/t1644/post/wide/QUICK.txt` and `sheet-s<seed>.png` there, check rung and noise, count
-   repaints per arm by the committed rule, send `ROWS fl10-768x1344-wide:`. A second bus error: stop, note it for the
-   coordinator and the lane's owner, do not send a fourth try.
+1. Nine-seed chain on yyz2-d30u08: stage (`in/drive_flash1644.py`, `bin/job1644.sh`, `tasks/t1644-{on,off}.env`,
+   `in/frames/ex4-{first,last}-z768x1344.png`), ledger entry for that box, then
+   `LANE1644_BOX=yyz2-d30u08 LANE1644_DIR=/mnt/raid/smarton/fasth3-d30u08 ttp detach wide1644d --idle-ok "waits on
+   the yyz2-d30u08 lock" -- bash tt-project/t1644/wide1644.sh` (rc file `tt-project/state/runs/<run>/wide1644d.rc`,
+   last log line `WIDE1644 DONE rc=<n>`). When over: read `/home/smarton/fasth3/data/t1644/post/wide/QUICK.txt` and
+   `sheet-s<seed>.png` there, check rung and noise, count repaints per arm by the committed rule, send
+   `ROWS fl10-768x1344-wide:`. If it cannot run there in this run: hand off waiting on its rc file, or name the
+   follow-up.
 2. Three-seed verdicts per shape (draft in this file's results above), TABLE.txt new section in place
    (`/home/smarton/fasth3/private/flash/firstlast-rung-shapes/TABLE.txt`) + tracked copy `tt-project/t1644/TABLE-1644.txt`,
    final `ROWS` note (say plainly: the swim-ratio line is OUT on 3 of 3 seeds at 10 s 768x1344 and 2 of 3 at
    10 s 1536x672, which the 08:10 EST note did not count; the eye sees a repaint at seed 44 only).
 3. Close-out after the chain: `tt-project/t1644/undo1644.sh yyz2-c21u08 /mnt/raid/smarton/fasth3-c21u08`,
-   `ttp machines change close 8643`, `ttp obligation receipt o569`, `tp-commit --check`, result.json (ten cells,
-   message for chat c3897f6, no_push, every folder incl. `data/t1644/tmp` and `post/swim`, `post/wide`, the pid 4033705
-   line, context gaps: no ffmpeg on the spec's CPU route; first wide try lost to my seed list; the bus error).
+   `ttp machines change close 8643` (and the same for yyz2-d30u08's entry), remove `/tmp/t1644-flash.py`,
+   `ttp obligation receipt o569`, `tp-commit --check`, result.json (ten cells, message for chat c3897f6, no_push,
+   every folder incl. `data/t1644/tmp` and `post/swim`, `post/wide`, the pid 4033705 line, context gaps: no ffmpeg on
+   the spec's CPU route; first wide try lost to my seed list; the bus error and chip 0 of yyz2-c21u08).
