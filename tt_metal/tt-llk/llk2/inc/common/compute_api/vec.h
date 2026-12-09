@@ -161,8 +161,8 @@ inline __attribute__((always_inline)) auto vec_relu_max(const Tensor<Dst, RD>& a
 /// max(x, 0) as 1.0's relu_tile: only the negative lanes (and -0.0) are written, with +0.0; every other datum keeps
 /// its bits (positive denormals, NaNs), in place; returns acc as the SFPU's. Not vec_relu_max(acc, +inf), which
 /// rewrites every lane (flushing denormals, +NaN -> +inf).
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_relu(const Tensor<D, RD>& acc)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_relu(const Tensor<Dst, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Relu, Mods}>(acc);
 }
