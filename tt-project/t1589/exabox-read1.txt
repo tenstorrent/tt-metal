@@ -1,0 +1,72 @@
+read at 2026-12-09T05:34:00Z
+== check --mode build
+[fh-submit] our jobs now: 266823/PENDING/ 266813/PENDING/ 265994/PENDING/ on 3 node(s) (limit 4 nodes)
+bh-glx-120-b02u02: on the keep-off list (DIIM-913, until the data centre repairs it)
+bh-glx-120-b02u08: on the keep-off list (DIIM-963, until the data centre repairs it)
+bh-glx-120-b03u02: on the keep-off list (DIIM-912, until the data centre repairs it)
+bh-glx-120-b03u08: staged: not cleared yet (no /data/smarton/fasth3/nodes/bh-glx-120-b03u08.ok: its stage job has not ended rc 0)
+bh-glx-120-b04u02: staged: not cleared yet (no /data/smarton/fasth3/nodes/bh-glx-120-b04u02.ok: its stage job has not ended rc 0)
+bh-glx-120-b04u08: staged: not cleared yet (no /data/smarton/fasth3/nodes/bh-glx-120-b04u08.ok: its stage job has not ended rc 0)
+bh-glx-120-b05u02: staged: not cleared yet (no /data/smarton/fasth3/nodes/bh-glx-120-b05u02.ok: its stage job has not ended rc 0)
+bh-glx-120-b05u08: staged: not cleared yet (no /data/smarton/fasth3/nodes/bh-glx-120-b05u08.ok: its stage job has not ended rc 0)
+== sinfo
+bh-glx-120-b02u02 drained diim-913-bus-bar
+bh-glx-120-b02u08 drained diim-963-bus-bar : Not responding
+bh-glx-120-b03u02 drained 82:00.0 reset soak, 40x glx_reset
+bh-glx-120-b03u08 drained system-lid-closing-hritwik : Not responding
+bh-glx-120-b04u02 allocated none
+bh-glx-120-b04u08 allocated none
+bh-glx-120-b05u02 drained diim-1207-smarton-bus-bar
+bh-glx-120-b05u08 idle none
+== squeue partition
+266624 nwoodall PENDING klein-w18-c4m  (ReqNodeNotAvail, UnavailableNodes:bh-glx-120-b02u08,bh-glx-120-b03u08) 4:20:00 2026-12-09T03:11:57
+266080 nwoodall PENDING klein-w3-a1fix2  (ReqNodeNotAvail, UnavailableNodes:bh-glx-120-b02u08,bh-glx-120-b03u08) 10:25:00 2026-12-09T03:07:58
+265930 nwoodall PENDING klein-w13-a4fix6  (ReqNodeNotAvail, UnavailableNodes:bh-glx-120-b02u08,bh-glx-120-b03u08) 7:00:00 2026-12-09T04:28:34
+265923 nwoodall PENDING klein-w12-gnfp32v2  (job requeued in held state) 18:15:00 2026-12-09T04:27:54
+265309 nwoodall PENDING klein-w13-a4fix5  (JobHeldUser) 6:30:00 2026-12-08T18:14:51
+266823 smarton PENDING t11328-optb-batch  (ReqNodeNotAvail, UnavailableNodes:bh-glx-120-b02u08,bh-glx-120-b03u08) 1:30:00 2026-12-09T05:07:59
+266813 smarton PENDING t11182-full1  (ReqNodeNotAvail, UnavailableNodes:bh-glx-120-b02u08,bh-glx-120-b03u08) 1:30:00 2026-12-09T05:03:01
+265994 smarton PENDING t11182-full1  (ReqNodeNotAvail, UnavailableNodes:bh-glx-120-b02u08,bh-glx-120-b03u08) 1:30:00 2026-12-08T20:05:39
+265347 nwoodall PENDING klein-w1-diskprobe  (Resources) 3:00 2026-12-08T17:38:22
+253511 nwoodall PENDING klein-w4-canvasdeep  (JobHeldUser) 7:45:00 2026-12-03T17:08:35
+261394 cglagovich RUNNING cg_glx_hold bh-glx-120-b04u02 bh-glx-120-b04u02 5-09:50:24 2026-12-07T15:24:24
+== nodes records
+-rw-rw-r-- 1 smarton smarton  164 2026-12-07T10:32:32+0000 bh-glx-120-b04u02.txt
+-rw-rw-r-- 1 smarton smarton  462 2026-12-08T01:21:38+0000 bh-glx-120-b04u08.bad
+-rw-rw-r-- 1 smarton smarton  337 2026-12-08T01:21:38+0000 bh-glx-120-b04u08.txt
+-rw-rw-r-- 1 smarton smarton  192 2026-11-28T18:33:22+0000 bh-glx-120-b05u02.bad
+-rw-rw-r-- 1 smarton smarton  167 2026-11-28T18:33:22+0000 bh-glx-120-b05u02.txt
+-rw-rw-r-- 1 smarton smarton 1562 2026-12-09T05:21:59+0000 bh-glx-120-b05u08.bad
+-rw-rw-r-- 1 smarton smarton  932 2026-12-09T05:12:27+0000 bh-glx-120-b05u08.txt
+== bad tails
+/data/smarton/fasth3/nodes/bh-glx-120-b04u08.bad:
+2026-11-28T18:35:35Z job=243188 only 0 MiB of hugepages free (the weights' pin ring needs 1024)
+2026-12-08T01:21:38Z job=263087 8 of 33 chips read 0xffffffff (clock, id or firmware; clocks as found: 24x800 8x4294967295 ): the board needs a reset by the cluster's admins
+/data/smarton/fasth3/nodes/bh-glx-120-b05u02.bad:
+2026-11-28T02:23:17Z job=242346 only 0 MiB of hugepages free (the weights' pin ring needs 1024)
+2026-11-28T18:33:22Z job=243184 only 0 MiB of hugepages free (the weights' pin ring needs 1024)
+/data/smarton/fasth3/nodes/bh-glx-120-b05u08.bad:
+2026-12-08T16:59:41Z job=265230 8 of 33 chips read 0xffffffff (clock, id or firmware; clocks as found: 24x800 8x4294967295 ): the board needs a reset by the cluster's admins
+2026-12-09T05:21:59Z job=266835 device open failed (Query mappings failed on device 0 (0000:01:00.0): No such device); in jobs 266829, 266833 and 266835 no chip answered a clock or firmware read (33 entries in /dev/tenstorrent, aiclk_as_found empty): chips that do not answer need a look by the cluster's admins (record added by hand, FastH3 task 1557; the two pre-checks passed before fh_reads exist
+/data/smarton/fasth3/nodes/bh-glx-120-b09u02.bad:
+2026-11-28T02:24:26Z job=242351 only 0 MiB of hugepages free (the weights' pin ring needs 1024)
+/data/smarton/fasth3/nodes/bh-glx-120-b09u08.bad:
+2026-11-28T02:25:38Z job=242357 only 0 MiB of hugepages free (the weights' pin ring needs 1024)
+== built stamps
+/data/smarton/fasth3/trees/.t1451.built 4fdc728bdeb9 2026-12-08 04:49:59
+/data/smarton/fasth3/trees/.t764tip.built bb82109aee38 2026-11-28 03:14:19
+/data/smarton/fasth3/trees/.t767.built 94edc1c0f93e 2026-11-27 10:34:36
+/data/smarton/fasth3/trees/.t769.built a99e1d624c86 2026-11-27 09:57:43
+/data/smarton/fasth3/trees/.t772.built bb82109aee38 2026-11-27 11:15:50
+/data/smarton/fasth3/trees/.t847.built bb82109aee38 2026-11-27 17:53:23
+/data/smarton/fasth3/trees/.t871.built f8599578004a 2026-11-28 03:10:34
+== trees
+/data/smarton/fasth3/trees/t1451/
+/data/smarton/fasth3/trees/t764tip/
+/data/smarton/fasth3/trees/t767/
+/data/smarton/fasth3/trees/t769/
+/data/smarton/fasth3/trees/t772/
+/data/smarton/fasth3/trees/t847/
+/data/smarton/fasth3/trees/t871/
+== df
+8155G
