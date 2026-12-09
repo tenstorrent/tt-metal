@@ -52,6 +52,7 @@ using m2::test_helpers::BindTensorParameterToKernel;
 using m2::test_helpers::MakeMinimalDFB;
 using m2::test_helpers::MakeMinimalGen1DMKernel;
 using m2::test_helpers::MakeMinimalWorkUnit;
+using ::testing::AllOf;
 using ::testing::Contains;
 using ::testing::HasSubstr;
 using ::testing::Not;
@@ -1931,8 +1932,9 @@ TEST_F(CommandListTest, RefusesAProgramWhoseSemaphoreReachesAnotherSubDevice) {
         CommandListBuilder builder(*mesh_device_);
         EXPECT_THAT(
             [&] { builder.add(cq, workload); },
-            ThrowsMessage<std::runtime_error>(
-                HasSubstr("in sub-device 1, outside sub-device 0 where its kernels run")));
+            ThrowsMessage<std::runtime_error>(AllOf(
+                HasSubstr("Programs must be executed on a single sub-device"),
+                HasSubstr(": semaphore 0 on {[3-3 - 3-3]})"))));
     }
     mesh_device_->clear_loaded_sub_device_manager();
     mesh_device_->remove_sub_device_manager(split);

@@ -236,8 +236,8 @@ def _spiller(spilled, cores, variant=0):
 @pytest.mark.skipif(is_quasar(), reason="Quasar rejects the legacy kernels this test builds its programs from")
 @pytest.mark.parametrize("spilled", ["semaphore", "circular_buffer"])
 def test_a_program_cannot_spill_its_objects_into_a_program_running_on_another_sub_device(device, spilled, expect_error):
-    """A program on sub-device 0 that places a semaphore or circular buffer on sub-device 1 (the last column) is refused
-    before it can overwrite the kernel config of the program running there."""
+    """A program with kernels on sub-device 0 and a semaphore or circular buffer on sub-device 1 (the last column) is
+    on both, so it is refused before it can overwrite the kernel config of the program running on sub-device 1."""
     grid = device.compute_with_storage_grid_size()
     last, rows = grid.x - 1, grid.y
     sub_device_0, sub_device_1 = _cores((0, 0, last - 1, rows - 1)), _cores((last, 0, last, rows - 1))
@@ -263,9 +263,11 @@ def test_a_program_cannot_spill_its_objects_into_a_program_running_on_another_su
 
     manager = device.create_sub_device_manager([ttnn.SubDevice([sub_device_0]), ttnn.SubDevice([sub_device_1])], 0)
     device.load_sub_device_manager(manager)  # fresh kernel-config rings: both programs take their first slot
+    refusal = "Programs must be executed on a single sub-device, but this workload is on sub-device 0"
+    stray = {"semaphore": "semaphore 0", "circular_buffer": "circular buffer (indices 0)"}[spilled]
     try:
         ttnn.generic_op(io, watcher)
-        with expect_error(RuntimeError, "in sub-device 1, outside sub-device 0 where its kernels run"):
+        with expect_error(RuntimeError, refusal) as error:
             try:
                 ttnn.generic_op(io, _spiller(spilled, spill))
             finally:  # report an overwritten kernel config ahead of a missing refusal
@@ -275,8 +277,10 @@ def test_a_program_cannot_spill_its_objects_into_a_program_running_on_another_su
                 assert (
                     not changed
                 ), f"sub-device 1's program saw its kernel config overwritten (row, [kind, index, value]): {changed}"
+        # The refusal names what the program has on sub-device 1.
+        assert f": {stray} on {{[{last}-0 - {last}-{rows - 1}]}})" in str(error.value)
         for _ in range(2):  # a new program, built under the manager, is refused every time
-            with expect_error(RuntimeError, "outside sub-device 0 where its kernels run"):
+            with expect_error(RuntimeError, refusal):
                 ttnn.generic_op(io, _spiller(spilled, spill, variant=1))
         # Cores of the kernels' sub-device that run no kernel are fine.
         ttnn.generic_op(io, _spiller(spilled, _cores((0, 0, 1, 1))))

@@ -410,8 +410,9 @@ TEST_F(MeshSubDeviceTestSuite, AProgramWhoseSemaphoreReachesAnotherSubDeviceRefu
     for (int attempt = 0; attempt < 2; ++attempt) {
         EXPECT_THAT(
             [&] { EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), workload, false); },
-            ::testing::ThrowsMessage<std::runtime_error>(
-                ::testing::HasSubstr("in sub-device 1, outside sub-device 0 where its kernels run")));
+            ::testing::ThrowsMessage<std::runtime_error>(::testing::AllOf(
+                ::testing::HasSubstr("Programs must be executed on a single sub-device"),
+                ::testing::HasSubstr(": semaphore 0 on {[3-3 - 3-3]})"))));
     }
     Finish(mesh_device_->mesh_command_queue());
     mesh_device_->clear_loaded_sub_device_manager();

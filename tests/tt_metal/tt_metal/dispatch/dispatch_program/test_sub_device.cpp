@@ -1111,8 +1111,9 @@ static SubDeviceManagerId create_split_manager(distributed::MeshDevice& mesh_dev
         k_local_l1_size);
 }
 
-// Objects reaching another sub-device are refused under the manager, every time; without it the program runs. Idle
-// cores of the kernels' sub-device and worker cores in no sub-device are fine.
+// An object reaching another sub-device puts the program on both, so it is refused under the manager, every time;
+// without it the program runs. Idle cores of the kernels' sub-device and worker cores in no sub-device are fine, and
+// a program without kernels is on its objects' sub-device.
 TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceProgramObjectsStayOffOtherSubDevices) {
     using ::testing::AllOf;
     using ::testing::HasSubstr;
@@ -1126,22 +1127,21 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceProgramObjectsStayOffOthe
     const std::vector<ProgramObject> objects = {
         ProgramObject::semaphore, ProgramObject::circular_buffer, ProgramObject::dataflow_buffer};
     const CoreRangeSet into_sub_device_1(std::vector{CoreRange({0, 0}, {0, 0}), CoreRange({3, 3}, {3, 3})});
-    const auto refused = [](ProgramObject object) {
-        return ThrowsMessage<std::runtime_error>(AllOf(
-            HasSubstr(object_name(object)), HasSubstr("in sub-device 1, outside sub-device 0 where its kernels run")));
-    };
     for (const ProgramObject object : objects) {
         SCOPED_TRACE(object_name(object));
+        Program program = program_with(*mesh_device, object, into_sub_device_1);
+        // The refusal says what the program has on each sub-device.
+        const auto refused = ThrowsMessage<std::runtime_error>(AllOf(
+            HasSubstr("Programs must be executed on a single sub-device"),
+            HasSubstr(fmt::format("sub-device 1 (program {}: {}", program.impl().get_id(), object_name(object))),
+            HasSubstr("on {[3-3 - 3-3]})")));
         distributed::MeshWorkload workload;
-        workload.add_program(device_range_, program_with(*mesh_device, object, into_sub_device_1));
+        workload.add_program(device_range_, std::move(program));
         distributed::EnqueueMeshWorkload(cq, workload, false);
         distributed::Finish(cq);
         mesh_device->load_sub_device_manager(split);
-        for (int attempt = 0; attempt < 2; ++attempt) {  // a refusal leaves nothing cached
-            EXPECT_THAT([&] { distributed::EnqueueMeshWorkload(cq, workload, false); }, refused(object));
-            EXPECT_THAT(
-                [&] { (void)workload.get_sem_base_addr(mesh_device, CoreCoord{0, 0}, CoreType::WORKER); },
-                refused(object));
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            EXPECT_THAT([&] { distributed::EnqueueMeshWorkload(cq, workload, false); }, refused);
         }
         mesh_device->clear_loaded_sub_device_manager();
         distributed::EnqueueMeshWorkload(cq, workload, false);
@@ -1157,13 +1157,19 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceProgramObjectsStayOffOthe
                 *mesh_device, object, CoreRangeSet(std::vector{CoreRange({0, 0}, {2, 2}), CoreRange({5, 5}, {5, 5})})));
         distributed::EnqueueMeshWorkload(cq, workload, false);
     }
+    Program without_kernels = CreateProgram(*mesh_device);
+    CreateSemaphore(without_kernels, CoreRange({3, 3}, {3, 3}), 0);
+    EXPECT_EQ(without_kernels.impl().determine_sub_device_ids(mesh_device.get()), std::vector{SubDeviceId{1}});
+    distributed::MeshWorkload workload_without_kernels;
+    workload_without_kernels.add_program(device_range_, std::move(without_kernels));
+    distributed::EnqueueMeshWorkload(cq, workload_without_kernels, false);
     distributed::Finish(cq);
     mesh_device->clear_loaded_sub_device_manager();
     mesh_device->remove_sub_device_manager(split);
 }
 
-// The first compile drops sub-devices derived earlier, under every manager, so objects added after a lookup are
-// still checked.
+// The first compile drops sub-devices derived earlier, under every manager, so objects added after a lookup still
+// count.
 TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceIdsAreDerivedFromTheCompiledProgram) {
     if (arch_ == tt::ARCH::QUASAR) {
         GTEST_SKIP() << "Quasar rejects legacy kernels, and only a legacy program takes objects after it is created";
@@ -1185,16 +1191,15 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceIdsAreDerivedFromTheCompi
     program.impl().compile(mesh_device.get());  // its first compile, under another manager
     mesh_device->load_sub_device_manager(split);
     EXPECT_THAT(
-        [&] { program.impl().determine_sub_device_ids(mesh_device.get()); },
-        ::testing::ThrowsMessage<std::runtime_error>(
-            ::testing::HasSubstr("outside sub-device 0 where its kernels run")));
+        program.impl().determine_sub_device_ids(mesh_device.get()),
+        ::testing::UnorderedElementsAre(SubDeviceId{0}, SubDeviceId{1}));
     mesh_device->clear_loaded_sub_device_manager();
     mesh_device->remove_sub_device_manager(split);
     mesh_device->remove_sub_device_manager(whole);
 }
 
-// A Metal 2.0 program is placed when its workload is built, so it is refused then.
-TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceSemaphoreSpecOnAnotherSubDeviceIsRefusedWhenBuilt) {
+// A Metal 2.0 workload can be built under a manager it does not fit. It is refused when enqueued under that manager.
+TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceSemaphoreSpecOnAnotherSubDeviceIsRefusedWhenEnqueued) {
     if (arch_ == tt::ARCH::QUASAR) {
         GTEST_SKIP() << "The kernel below is configured for Wormhole and Blackhole";
     }
@@ -1218,11 +1223,16 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceSemaphoreSpecOnAnotherSub
         .work_units = {WorkUnitSpec{.name = "main", .kernels = {kernel}, .target_nodes = NodeCoord{0, 0}}},
     };
     mesh_device->load_sub_device_manager(split);
+    distributed::MeshWorkload workload(*mesh_device, spec);
+    auto& cq = mesh_device->mesh_command_queue();
     EXPECT_THAT(
-        [&] { const distributed::MeshWorkload workload(*mesh_device, spec); },
-        ::testing::ThrowsMessage<std::runtime_error>(
-            ::testing::HasSubstr("in sub-device 1, outside sub-device 0 where its kernels run")));
+        [&] { distributed::EnqueueMeshWorkload(cq, workload, false); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::AllOf(
+            ::testing::HasSubstr("Programs must be executed on a single sub-device"),
+            ::testing::HasSubstr(": semaphore 0 on {[3-3 - 3-3]})"))));
     mesh_device->clear_loaded_sub_device_manager();
+    distributed::EnqueueMeshWorkload(cq, workload, false);
+    distributed::Finish(cq);
     mesh_device->remove_sub_device_manager(split);
 }
 

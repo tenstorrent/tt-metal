@@ -9,6 +9,7 @@
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/observability/capture_hooks.hpp>
 #include <enchantum/enchantum.hpp>
+#include <fmt/ranges.h>
 #include "tt_metal/detail/reports/memory_reporter.hpp"
 #include "impl/buffers/semaphore.hpp"
 #include <numeric>
@@ -3238,95 +3239,25 @@ uint32_t& detail::ProgramImpl::get_program_config_size(uint32_t programmable_cor
 
 namespace {
 
-[[noreturn]] void refuse_object_in_another_sub_device(
-    const IDevice& device,
-    ProgramId program_id,
-    SubDeviceId own,
-    std::string_view object,
-    std::string_view written,
-    const CoreRangeSet& object_cores) {
-    std::string reached;
-    for (uint32_t i = 0; i < device.num_sub_devices(); ++i) {
-        const SubDeviceId other{static_cast<uint8_t>(i)};
-        if (other == own) {
-            continue;
-        }
-        const CoreRangeSet there =
-            object_cores.intersection(device.worker_cores(HalProgrammableCoreType::TENSIX, other));
-        if (!there.empty()) {
-            reached += fmt::format("{}{} in sub-device {}", reached.empty() ? "" : " and ", there.str(), i);
-        }
-    }
-    TT_THROW(
-        "Program {}: its {} on {} reaches {}, outside sub-device {} where its kernels run. Fast dispatch would "
-        "write its {} over the configs of the programs running there. Keep it within sub-device {} ({}).",
-        program_id,
-        object,
-        object_cores.str(),
-        reached,
-        *own,
-        written,
-        *own,
-        device.worker_cores(HalProgrammableCoreType::TENSIX, own).str());
-}
-
-// Fast dispatch writes each WORKER semaphore's initial value and each circular or dataflow buffer's config into the
-// kernel-config ring of every core the object is on, ordered only against the kernels' sub-device. On another
-// sub-device's cores, that overwrites the configs of whatever runs there. Idle cores of the kernels' own sub-device are
-// safe, since its ring slots are reused only once the whole sub-device is done, and so are worker cores in no
-// sub-device, where nothing runs. Dispatch cores are not checked, with or without a manager.
-void check_objects_in_sub_device(const detail::ProgramImpl& program, const IDevice& device, SubDeviceId sub_device) {
-    CoreRangeSet others;
-    for (uint32_t i = 0; i < device.num_sub_devices(); ++i) {
-        const SubDeviceId other{static_cast<uint8_t>(i)};
-        if (other != sub_device) {
-            others = others.merge(device.worker_cores(HalProgrammableCoreType::TENSIX, other));
-        }
-    }
-    if (others.empty()) {
-        return;
-    }
+// The objects whose configs fast dispatch writes to the kernel-config ring of every core they are on: WORKER
+// semaphores (it writes no ETH ones) and circular and dataflow buffers. Calls visit(cores, name) for each, where
+// name() describes the object for an error message.
+template <typename Visit>
+void for_each_dispatched_object(const detail::ProgramImpl& program, Visit&& visit) {
     for (const Semaphore& semaphore : program.semaphores()) {
-        if (semaphore.core_type() != CoreType::WORKER) {
-            continue;  // fast dispatch writes no ETH semaphores
-        }
-        const CoreRangeSet semaphore_cores = semaphore.core_range_set();
-        if (others.intersects(semaphore_cores)) {
-            refuse_object_in_another_sub_device(
-                device,
-                program.get_id(),
-                sub_device,
-                fmt::format("semaphore {}", semaphore.id()),
-                "initial value",
-                semaphore_cores);
+        if (semaphore.core_type() == CoreType::WORKER) {
+            visit(semaphore.core_range_set(), [&] { return fmt::format("semaphore {}", semaphore.id()); });
         }
     }
     for (const auto& circular_buffer : program.circular_buffers()) {
-        if (others.intersects(circular_buffer->core_ranges())) {
-            std::string indices;
-            for (const uint32_t index : std::set<uint32_t>(
-                     circular_buffer->buffer_indices().begin(), circular_buffer->buffer_indices().end())) {
-                indices += fmt::format("{}{}", indices.empty() ? "" : ", ", index);
-            }
-            refuse_object_in_another_sub_device(
-                device,
-                program.get_id(),
-                sub_device,
-                fmt::format("circular buffer (indices {})", indices),
-                "config",
-                circular_buffer->core_ranges());
-        }
+        visit(circular_buffer->core_ranges(), [&] {
+            const auto& indices = circular_buffer->buffer_indices();
+            return fmt::format(
+                "circular buffer (indices {})", fmt::join(std::set<uint32_t>(indices.begin(), indices.end()), ", "));
+        });
     }
     for (const auto& dataflow_buffer : program.dataflow_buffers()) {
-        if (others.intersects(dataflow_buffer->core_ranges)) {
-            refuse_object_in_another_sub_device(
-                device,
-                program.get_id(),
-                sub_device,
-                fmt::format("dataflow buffer {}", dataflow_buffer->id),
-                "config",
-                dataflow_buffer->core_ranges);
-        }
+        visit(dataflow_buffer->core_ranges, [&] { return fmt::format("dataflow buffer {}", dataflow_buffer->id); });
     }
 }
 
@@ -3389,15 +3320,50 @@ const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(co
         };
         find_sub_device_ids(HalProgrammableCoreType::TENSIX);
         find_sub_device_ids(HalProgrammableCoreType::ACTIVE_ETH);
-        // A program whose kernels span sub-devices, or that has none, is refused when its workload is enqueued.
-        if (used_sub_device_ids.size() == 1) {
-            check_objects_in_sub_device(*this, *device, *used_sub_device_ids.begin());
-        }
+        // Objects place the program too: their configs are ordered only against the program's own sub-device, so on
+        // another sub-device's cores they would overwrite the configs of whatever runs there. Unlike kernels, objects
+        // may sit on worker cores in no sub-device, where nothing runs.
+        for_each_dispatched_object(*this, [&](const CoreRangeSet& cores, const auto& /*name*/) {
+            for (size_t i = 0; i < device->num_sub_devices(); ++i) {
+                const SubDeviceId sub_device_id{static_cast<unsigned char>(i)};
+                if (cores.intersects(device->worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id))) {
+                    used_sub_device_ids.insert(sub_device_id);
+                }
+            }
+        });
+        // A program on several sub-devices, or on none, is refused when its workload is dispatched.
         auto [sub_device_ids, _] = sub_device_ids_map.insert_or_assign(
             sub_device_manager_id, std::vector<SubDeviceId>(used_sub_device_ids.begin(), used_sub_device_ids.end()));
         return sub_device_ids->second;
     }
     return sub_device_ids->second;
+}
+
+std::string detail::ProgramImpl::describe_on_sub_device(const IDevice* device, SubDeviceId sub_device_id) {
+    const auto& hal = MetalContext::instance(context_id_).hal();
+    std::vector<std::string> placed;
+    for (const auto core_type : {HalProgrammableCoreType::TENSIX, HalProgrammableCoreType::ACTIVE_ETH}) {
+        const auto core_type_index = hal.get_programmable_core_type_index(core_type);
+        if (core_type_index == -1) {
+            continue;
+        }
+        CoreRangeSet kernel_cores;
+        for (const auto& kg : this->get_kernel_groups(core_type_index)) {
+            kernel_cores = kernel_cores.merge(kg->core_ranges);
+        }
+        kernel_cores = kernel_cores.intersection(device->worker_cores(core_type, sub_device_id));
+        if (!kernel_cores.empty()) {
+            placed.push_back(fmt::format("{} kernels on {}", enchantum::to_string(core_type), kernel_cores.str()));
+        }
+    }
+    for_each_dispatched_object(*this, [&](const CoreRangeSet& cores, const auto& name) {
+        const CoreRangeSet cores_there =
+            cores.intersection(device->worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id));
+        if (!cores_there.empty()) {
+            placed.push_back(fmt::format("{} on {}", name(), cores_there.str()));
+        }
+    });
+    return fmt::format("{}", fmt::join(placed, ", "));
 }
 
 void detail::ProgramImpl::allocate_kernel_bin_buf_on_device(IDevice* device) {
