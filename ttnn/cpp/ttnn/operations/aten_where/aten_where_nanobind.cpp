@@ -126,9 +126,11 @@ void bind_aten_where_operation(nb::module_& mod) {
             UnsupportedAxisValue: inputs outside SUPPORTED (a non-TILE layout, an output larger than every operand).
         )doc",
         &ttnn::aten_where,
-        nb::arg("cond"),
-        nb::arg("a"),
-        nb::arg("b"),
+        // .none(): nanobind's dispatch refuses None for an argument without it (TypeError) before any caster runs;
+        // the Python contract refuses a None cond, a or b with ValueError, so None must reach ForeignArgument.
+        nb::arg("cond").none(),
+        nb::arg("a").none(),
+        nb::arg("b").none(),
         nb::kw_only(),
         nb::arg("dtype") = nb::none(),
         nb::arg("memory_config") = nb::none(),
