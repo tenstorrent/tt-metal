@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_record.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_findings.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_inputs.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router.hpp"
@@ -35,22 +36,18 @@ struct DecodeIdentity {
     std::string decoded_at;
 };
 
-// Where the decoded file's values came from: the inputs with their hashes, the capture, and decode itself.
+// The files decode read: the manifest and the capture record, and the capture's .bin as its record gives it.
+struct DecodeInputFiles {
+    visualizer::FileDigest manifest;
+    visualizer::FileDigest capture_record;
+    visualizer::FileDigest bin;
+};
+
+// Where the decoded file's values came from: the inputs with their hashes, the capture, and decode itself. Each member
+// is the decoded file's top-level block of its name.
 struct DecodeProvenance {
-    std::string manifest_file;
-    std::string manifest_blake3;
-    std::string capture_record_file;
-    std::string capture_record_blake3;
-    std::string bin_file;
-    uint64_t bin_size_bytes = 0;
-    std::string bin_blake3;
-    std::string capture_id;
-    std::string capture_git_sha;
-    std::optional<std::string> cluster_id;
-    std::string capture_started_at;
-    std::string capture_finished_at;
-    capture::RoundOptions round_options;
-    std::vector<capture::DiscoverySkippedCore> discovery_skipped_cores;
+    DecodeInputFiles inputs;
+    capture::CaptureMetadata capture;
     DecodeIdentity decode;
 };
 
