@@ -1484,6 +1484,8 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
     unreferenced = []
     missing_golden = []
     local_layers = []
+    # A KV-sharing consumer's slot holds its source's record, which the trace stores under the source only.
+    golden_layers = {layer: golden_kvpe_layer(ADAPTER.model_config, layer) for layer in range(NUM_LAYERS)}
     for layer in range(NUM_LAYERS):
         # A hybrid attention stack writes a KV slab on only some layers, so the table publishes rows
         # for only those. Decide from the MODEL, not from what is on disk: a shared or dense-variant
@@ -1492,8 +1494,7 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
         if layer not in expected_slabs:
             unreferenced.append(layer)
             continue
-        # A KV-sharing consumer's slot holds its source's record, which the trace stores under the source only.
-        if not kvpe_golden_present(trace_dir, golden_kvpe_layer(ADAPTER.model_config, layer)):
+        if not kvpe_golden_present(trace_dir, golden_layers[layer]):
             missing_golden.append(layer)
             continue
         loc0 = table.lookup(layer, 0, slot_id)
@@ -1526,7 +1527,7 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
             except Exception as exc:  # diagnostics must never fail the gate
                 logger.warning(f"[producer] KV dump for layer {layer} failed: {exc}")
 
-        golden_layer = golden_kvpe_layer(ADAPTER.model_config, layer)
+        golden_layer = golden_layers[layer]
         golden = _load_golden_kv_post(trace_dir, golden_layer, cmp_len, start=golden_offset)
         device_kv, golden = _visible_rows(device_kv, available, golden, f"layer {layer} KVPE")
         # Re-base the pe half only if the model rotates it. Kimi-K3 is NoPE (`mla_use_nope`): its 64
