@@ -207,3 +207,29 @@ then hand off `waiting` on its rc file. On wake: the first job's flash.log must 
 opens next`, `T1205 body ends: the fixture closes the device`, `1 passed`. Judge the proof (hashes 342f5af56f2cd30f
 both 1536x672 renders, 1130b80fcce284ad, c126f1c4565da800; step_t of the first 1536x672 clip against its -r2; same
 for 768x1344), land 29a433ebbce3 with `ttp push --detach` if it passes; then the pairs by the rule files.
+
+## State at 13:37 EST 12-09 (run 6346, after its 6th compaction)
+
+- Chain `t1661-chain5` (tag c5, 13:23 EST) ended at 13:24 EST with `CHAIN_END no lane staged`, rc 3, no clip: the
+  stage hash differed because the lane's `tree-c1c2bd5c8ad3` carries a file `BUILD` (it names build a29b7b89691c, the
+  one job1661.sh uses). `stage1661.sh` now leaves `./BUILD` out of the hash (commit de55248fc4a5). A second try failed
+  once on the shared ssh connection (`Session open refused by peer`, too many sessions at once), the third staged:
+  `STAGED tree-29a433ebbce3 29a433ebbce3 tree=ff54245a94d37ff0` at 13:35 EST.
+- Chain `t1661-chain6` launched 13:36 EST from `/home/smarton/fasth3/data/t1661` (tag c6, `--retry 2 --retry-rc 3`):
+  `chain1661.sh c6 29a433ebbce3`, lane yyz2-d30u08 only (yyz2-c21u08 is out until the coordinator says it is back),
+  each take queues with `ttp lock --timeout 900`, up to 12 rounds. Jobs: `warm` (label fl1661w5, proof of the warm-up
+  change and the 768x1344 first-request check) and `pins` (label fl1661a5, both canvases, both arms, one process).
+  State file `/home/smarton/fasth3/data/t1661/chain-c6.state`, log `$TTP_RUN_DIR/t1661-chain6.log` (run 6346),
+  records fetched to `/home/smarton/fasth3/data/t1661/out/<label>/results.jsonl`.
+  Wake check: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6346/t1661-chain6.rc`.
+- Judge: `python3 -I tt-project/t1661/judge1661.py /home/smarton/fasth3/data/t1661/out fl1661w5 fl1661a5` prints the
+  proof rows (hash beside PROOF-land2.txt, set-up and forward seconds, first request beside its `-r2`) and the pins
+  rows per canvas and seed (B beside BAL, load1, twin check, class pins at the rung's rows). Not yet run on records.
+- f201 was not ported (its body runs a fixed driver, not mine); picture-only jobs stay on yyz2-d30u08.
+- Next wake, in order: (1) first job's log on the lane (`$T/jobs/c6-warm-1-s0/flash.log`) must show `T1205 gate: no
+  stop, the device opens next`, `T1205 body ends: the fixture closes the device`, `1 passed`; (2) run the judge; proof
+  passes (three hashes equal, 1536x672 first request no slower than its `-r2` beyond noise) -> `ttp push --detach` of
+  29a433ebbce3 (checks.log and ponytail.json of run 6346 are on that head; a new run must redo both), landed note with
+  the full sha, reply to sulphur's note 656c1f82d69b4c04, serve file line 1 (backup `.bak-1209l`) + fasth3-serve-stale;
+  (3) pins by the two rule files: picture rows off blx04, VBench through fasth3-score, pair videos table left /
+  balanced right; a canvas lands only if every line holds on each seed, else rows and pairs go to the coordinator.
