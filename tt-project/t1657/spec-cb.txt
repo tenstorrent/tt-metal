@@ -1,4 +1,4 @@
-# blx04 reason: the ErosMax weight file and its caches exist only on blx04 (40 GB; a lane copy at under 3.4 MB/s is hours), and the twin clips are job 485's, rendered there.
+# blx04 reason: ErosMax's weights, leaves and the builds of both trees exist only on the project host (40 GB at under 2 MB/s to a Beanfield box; f201 busy).
 ID=t1657-cb
 TASK=t1657
 CONFIG=t1657-cb

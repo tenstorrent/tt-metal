@@ -12,7 +12,7 @@ CHAIN_STATE=${CHAIN_STATE:-$D/chain1657b.state}; CHAIN_LOG=$D/chain1657b.log
 CHAIN_SSH=   # empty: local (blx04 is the project host)
 SUB=$D/blx04-submit.sh
 # device-lint asks why this job goes to blx04 and not to a lane (correction #4346).
-export FASTH3_BLX04_REASON=${FASTH3_BLX04_REASON:-"the ErosMax weight file, its caches and the twin clips of job 485 exist only on blx04"}
+export FASTH3_BLX04_REASON=${FASTH3_BLX04_REASON:-"ErosMax's weights, leaves and the builds of both trees exist only on the project host (40 GB at under 2 MB/s to a Beanfield box; f201 busy)."}
 trap 'echo $? > "$M"' EXIT
 
 chain_job cb.1 $SUB "$D/spec-cb.txt"
@@ -23,6 +23,8 @@ if [ ! -e "$O/done-K-S7-S9-T7" ]; then
   echo "chain1657b: cb.2 job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT" | tee -a "$CHAIN_LOG"
 fi
 [ -e "$O/done-K-S7-S9-T7" ]
+# the rule is the one committed before the job (coordinator, 12:07 EST 12-09: never rewritten)
+git -C /home/smarton/fasth3/tt-metal diff --quiet f45b9449f667 -- tt-project/t1657/RULE-cb.md
 /home/smarton/fasth3/tt-metal/python_env/bin/python "$D/judge1657b.py" | tee "$D/judge1657b.out"
 first=$(grep -m1 '^FIRST:' "$D/judge1657b.out" || true)
 [ -z "$first" ] || ttp note "$first" || true
