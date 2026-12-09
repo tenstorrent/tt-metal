@@ -244,13 +244,13 @@ NEXT (on wake, `ttp detach --check .../runs/6156/lanex1603.rc` passes)
    A miss on the three-seed mean: report the row and the pair, change no code (spec), and name the choice (key rung
    73728 to 1344x768 and 768x1344 only, costing 0.29 s a call at 1536x672) as the one decision.
 
-## State 04:42 EST 12-09 (run 6171): seeds 42 and 43 of 10 s 1536x672 rendered; CPU rows running
+## State 04:34 EST 12-09 (run 6171): seeds 42 and 43 of 10 s 1536x672 rendered; CPU rows running
 
 - The rebalance update (move not-started jobs to yyz2-d30u08) had nothing to move: chain lanex1603 (run 6156) took the
   yyz2-c21u08 lock at 04:27 EST, ON rc 0 after 140 s (job t1603-on-..., label flashon-t1603-x10), OFF rc 0 (job
   t1603-off-092714, label flashoff-t1603-x10), one hold of 278 s, released 04:31:52 EST. Both arms, both seeds on
   yyz2-c21u08, as seed 44. Acked with an `update:` note.
-- At 04:40 EST the chain was in its fetch step (rsync from the lane to /home/smarton/fasth3/data/t1526/out/<label>/);
+- At 04:33 EST the chain was in its fetch step (rsync from the lane to /home/smarton/fasth3/data/t1526/out/<label>/);
   after it afterx1603.sh writes rows-x10.txt, runs cpu1603.sh on yyz2-c31u02 (look rows, pairs, stills, 2x crops) and
   means1603.py -> t1603-mp4/w10/means-w10.txt. Last log line AFTER1603X DONE rc=<n>
   (tt-project/state/runs/6156/lanex1603.log, rc file lanex1603.rc).
