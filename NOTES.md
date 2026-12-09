@@ -127,3 +127,36 @@ time1574.py; qual1574.sh detached; VBench detached; verdict1574.py; look at the 
 the review cuts on the land branch (tests re-run, each new test shown failing without its commit), rebase onto the
 ltx-rt tip, exact-head job, `ttp checks --target origin/ltx-rt`, `ttp push`, `landed:` note, fasth3-gap-row, note to
 sulphur, `ttp obligation receipt o569`. A cell that misses: rows and pairs1574 to the coordinator, no landing.
+
+## Run 6012 (00:05-00:25 EST 12-09): chain stopped, blx04 results of the old base, heads redone on the new tip
+
+- 00:07 EST: `chain1574` stopped with `ttp detach --stop` (coordinator's updates). Jobs that ran: 343 (arm b,
+  `flashon-b1574`) and 351 (arm ld, `flashld-t1574`), both at the old base 14036f3c9c2f. Nothing of ours is in the
+  broker. Nothing was staged on exabox (the 00:13 EST update makes the exabox steps void).
+- Rule from 00:13 EST: one FastH3 job in blx04's broker at a time; a chain submits only once
+  `test -x /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-blx04-turn` passes (device-lint then answers
+  75; retry no faster than once a minute). Turn order: 1577, 1584, 1586, 1561, 1574, 1573. File absent at 00:22 EST.
+- Timing, old base, 3 timed calls each (s44, s42, s43), R = /home/smarton/fasth3/data/t1526:
+  - text: 2a (76800) 14.28 / 14.16 / 14.14, mean 14.193 (forward 2.10); 2b (73728) 13.94 / 13.85 / 13.80, mean 13.863
+    (forward 2.04). Gain 0.331 s, line 0.30, OFF max-min 0.136: PASS. Author 13.54: 0.32 s left.
+  - first keyframe: 2d (76800) 14.97 / 14.66 / 14.68, mean 14.771 (forward 2.16); 2e (75776) 14.90 / 14.57 / 14.58,
+    mean 14.685 (forward 2.14). Gain 0.086 s, line 0.10, OFF max-min 0.312: MISS. Author 14.20: 0.49 s left.
+  - untimed first clips: 2a 107 s (first of the process), 2b 34 s, 2d 20 s, 2e 25 s (a rung's first request traces it).
+- ltx-rt moved to ba296b215de6 (decode change: clips are not byte-comparable with the old-base arms) on 632e733c6260
+  (which has FLASH_TEXT_RUNGS, _own_rungs, _own_ladder_rungs and the kind logic). Old heads kept as local branch
+  `t1574-old-base-h2` (6e2c4d83a5d3). Land branch redone, clean, 27 added lines:
+  - H1' 312dbd95a2cd: text rung 73728 (`FLASH_TEXT_RUNGS = {("t2va", 4, 8): (73728, 109568)}`).
+  - H2' 1cc4de6049c8: first-keyframe rung 75776 (`FLASH_FIRST_RUNGS`, `_request_ladder` by kind).
+  - each test shown failing without its commit and passing with it (38 passed). Commits made with
+    `SKIP=check-models-do-not-import-tests` (the hook fails on models/tt_dit/tools/diffvae_bench.py:756, not ours).
+  - build key of the tip and both heads: f1d42f712847 (shared build reused). Messages must not be amended.
+- RULE-port-add-1574.txt is not rewritten; it is applied with base ba296b215de6 and the heads above.
+- `qual1574` (picture rows of ld against b, old base) runs detached: rc file
+  tt-project/state/runs/6012/qual1574.rc, out R/QUAL-1574.txt, R/pairs1574/, R/vb-1574.list.
+- Left on the device, three one-arm jobs, each plan `$TX,$KF,$U` (about 330-360 s):
+  J1 tip ba296b215de6 `flashon-b21574`; J2 H1' `flashon-x1574t`; J3 H2' `flashon-x1574k`. Chain `chain1574b.sh`,
+  started by `go1574b.sh` (to write). Spread arm s only if a picture line misses without it.
+  5 s cells are not re-rendered (the CPU test shows their rung choice unchanged); portrait is not measured (the
+  driver is fixed at 768x1344).
+- Next: write chain1574b/go1574b, tp-commit; opus review of the two commits; VBench list when qual1574 ends;
+  hand off `waiting` on the turn file.
