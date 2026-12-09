@@ -269,6 +269,16 @@ def _remember(key_shape, dtype, layout, memory_config, out_scheme):
 #     memo (Refinement 1) are unchanged.
 #   * every other spelling (positional arguments, omitted defaults) — the
 #     ttnn.empty contract above, with the same results and error kinds.
+#
+# Refinement 3 narrows the spec form to the spec's own domain: a plain
+# ``list`` / ``tuple`` shape (the type the spec's signature declares) with the
+# spec's dtype/layout cell (bfloat16, TILE) — exactly the requests the spec's
+# Validation section, the acceptance test and the golden refusals talk about.
+# Every other all-keyword call (a ttnn.Shape / torch.Size shape, any other
+# dtype or layout, in any keyword order) takes the ttnn.empty contract, so
+# e.g. gen_empty(ttnn.Shape([50]), dtype=, layout=, device=, memory_config=)
+# answers like ttnn.empty. ``_shape_dims`` is the one shape normalisation of
+# every ttnn.empty-contract path.
 # ---------------------------------------------------------------------------
 
 _UNSET = object()
@@ -339,13 +349,32 @@ def _validate_ttnn_form(shape, dtype, layout, device, memory_config):
     return ttnn.TensorSpec(dims, dtype, layout, memory_config)
 
 
+_SPEC_DTYPE = ttnn.bfloat16
+_SPEC_LAYOUT = ttnn.TILE_LAYOUT
+
+
+def _is_ttnn_form(shape, args, dtype, layout, device, memory_config):
+    """True unless the call is the spec form: shape + all four keywords, the
+    shape a plain list/tuple, dtype bfloat16 and layout TILE (the spec's cell,
+    where its Validation ValueErrors are pinned)."""
+    t = type(shape)
+    return (
+        args
+        or device is _UNSET
+        or memory_config is _UNSET
+        or dtype is not _SPEC_DTYPE
+        or layout is not _SPEC_LAYOUT
+        or (t is not tuple and t is not list)
+    )
+
+
 def validate(shape, *args, dtype=_UNSET, layout=_UNSET, device=_UNSET, memory_config=_UNSET):
     """Spec form (shape + all four keywords): raise ValueError for a malformed
     request, then UnsupportedAxisValue / ExcludedCell per the registry. Any
     other spelling: the ttnn.empty contract (_validate_ttnn_form). On success,
     return the TensorSpec of the allocation (the parameters validation
     derived)."""
-    if args or dtype is _UNSET or layout is _UNSET or device is _UNSET or memory_config is _UNSET:
+    if _is_ttnn_form(shape, args, dtype, layout, device, memory_config):
         return _validate_ttnn_form(shape, *_bind_ttnn_form(args, dtype, layout, device, memory_config))
     return _validate_spec(shape, dtype, layout, device, memory_config)
 
@@ -430,7 +459,15 @@ def gen_empty(shape, *args, dtype=_UNSET, layout=_UNSET, device=_UNSET, memory_c
     """gen_empty(shape, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device,
     memory_config=ttnn.DRAM_MEMORY_CONFIG) — every call form of ttnn.empty
     (positional or keyword, defaults applied). See the Refinement 2 block."""
-    if args or dtype is _UNSET or layout is _UNSET or device is _UNSET or memory_config is _UNSET:
+    t = type(shape)
+    if (
+        args
+        or device is _UNSET
+        or memory_config is _UNSET
+        or dtype is not _SPEC_DTYPE
+        or layout is not _SPEC_LAYOUT
+        or (t is not tuple and t is not list)
+    ):  # == _is_ttnn_form(...), inlined on the host hot path
         # validate() for a ttnn.empty spelling (bind once, then the same gate)
         bound = _bind_ttnn_form(args, dtype, layout, device, memory_config)
         spec = _validate_ttnn_form(shape, *bound)

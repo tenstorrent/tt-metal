@@ -92,7 +92,7 @@ The op now beats the "bound" because the bound itself pays the wrapper and the T
 - **Spec conflict:** for the spec spelling (shape + all four keywords), the spec's Validation ValueErrors stay: rank ≠ 4, a zero dim, and a placement other than DRAM interleaved / L1 width-sharded. Stock answers these calls, but the immutable acceptance test (`test_gen_empty_malformed_refused`) and the golden refusal loose cases (rank3, l1_interleaved) pin the ValueError. Every other spelling of the same request matches stock. Aligning the spec form fully needs a human edit to the spec, golden suite and acceptance test (a finding, not a follow-up).
 - Host µs/call on the spec form stays ≤ stock (c1 9.35 vs 9.40, c3 23.40 vs 23.88).
 
-### [ ] Refinement 3 — ttnn.empty: every call style with a ttnn.Shape, every rank, mesh devices
+### [x] Refinement 3 — ttnn.empty: every call style with a ttnn.Shape, every rank, mesh devices
 
 **Type**: bug fix
 
@@ -104,3 +104,10 @@ The op now beats the "bound" because the bound itself pays the wrapper and the T
 - The grid passes: no call that stock answers is refused.
 - The golden suite and the unit tests pass; the op still launches no program.
 - How to run ttnn's tests with the op swapped in: tests of the tracker's tt-metal commit are in /localdev/pmilojevic/rec13/pin/tests; run from /localdev/pmilojevic/rec13/pin with `PYTHONPATH=/localdev/pmilojevic/rec13/pin:/localdev/pmilojevic/rec13/shim13:<slot>/ttnn:<slot>:<slot>/tools G6_SHIM=1 G6_SHIM_NOFB=1 G6_SHIM_STRICT=1 G6_SHIM_OPS=empty G6_TESTS_OUT=<file>.jsonl python -m pytest -p g6_ttnn_tests_plugin -c /localdev/pmilojevic/rec13/pin/pytest.ini --rootdir /localdev/pmilojevic/rec13/pin <test ids>` (a refused call fails the test).
+
+**Outcome**: Fixed. The refusal came from the all-keyword spelling: every call with shape plus `dtype=`, `layout=`, `device=` and `memory_config=` went to the Phase 0 gate (`shape: list/tuple of 4 ints`), whatever the shape type, dtype or layout. That spec form now applies only to the spec's own cell: a plain `list`/`tuple` shape with bfloat16 and TILE (`_is_ttnn_form`, inlined in the entry point). Every other all-keyword call goes to the ttnn.empty contract (`_shape_dims`, the single shape normalisation, then the registry walk and the TensorSpec). That includes a ttnn.Shape or torch.Size shape, any keyword order, shape passed as `shape=`, and any other dtype or layout.
+- `test_gen_empty_call_styles.py` checks 7 call styles × 4 shape types × 9 shapes (ranks 1–6, zero volume) × 4 dtypes × 2 layouts × DRAM/L1, plus sharded ttnn.Shape calls, against `ttnn.empty`. It fails 14/30 before the change and passes 30/30 after.
+- The device is a MeshDevice (`ttnn.Device` is the same class), and the result topology equals stock's.
+- With the shim on (flock, chip 2), ttnn tests answered 35 `empty` calls through gen_empty with 0 refusals. The tests run were the docs `test_empty`, test_creation `test_empty` and `test_empty_multi_device`, test_squeeze, test_losses and test_fusion_deferred_bindings. The 15 test_losses failures are binary_ng TT_FATALs and "DID NOT RAISE" inside the loss op; the tracker's native run shows the same errors.
+- Unit dir 197/197, golden 22/22, 0 programs. Host µs/call is still at or below stock: c1 9.10 vs 9.34, c3 22.94 vs 23.47.
+- **Remaining spec conflict (finding, needs a human edit):** in the spec cell (list/tuple, bf16, TILE, all four keywords), rank ≠ 4, a zero dim, L1 interleaved and a non-covering width shard still raise the spec's ValueError, where stock answers. `test_gen_empty_malformed_refused` and the golden refusal loose cases (rank3, l1_interleaved, shard_not_covering) pin that ValueError. That is 102 of the 3024 probe calls. None of the ttnn tests runnable on this board uses that spelling. Closing it needs the spec, `feature_spec.LOOSE_CASES` and the acceptance test changed together.

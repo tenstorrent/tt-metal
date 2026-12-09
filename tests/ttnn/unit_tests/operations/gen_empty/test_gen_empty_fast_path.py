@@ -75,14 +75,19 @@ def test_fast_path_matches_generic(device, name):
     for seed in ("c1", "c3"):
         s_shape, s_dtype, s_layout, s_mc = REQUESTS[seed]
         mod.validate(s_shape, dtype=s_dtype, layout=s_layout, device=device, memory_config=s_mc)
-    generic = _verdict(mod._validate_generic, shape, dtype, layout, device, mc)
+    if mod._is_ttnn_form(shape, (), dtype, layout, device, mc):
+        # Refinement 3: outside the spec's cell (non list/tuple shape, other
+        # dtype/layout) the all-keyword call takes the ttnn.empty contract.
+        generic = _verdict(mod._validate_ttnn_form, shape, dtype, layout, device, mc)
+    else:
+        generic = _verdict(mod._validate_generic, shape, dtype, layout, device, mc)
     # twice: first sight (inlined checks) and second sight (memo hit)
     for _ in range(2):
         fast = _verdict(mod.validate, shape, dtype=dtype, layout=layout, device=device, memory_config=mc)
         assert fast == generic
     if generic[0] == "ok":
         spec = mod.validate(shape, dtype=dtype, layout=layout, device=device, memory_config=mc)
-        assert spec == ttnn.TensorSpec(tuple(shape), dtype, layout, mc)
+        assert spec == ttnn.TensorSpec(tuple(int(d) for d in shape), dtype, layout, mc)
 
 
 @pytest.mark.parametrize("bad_device", [None, "device", 0])
