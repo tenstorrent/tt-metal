@@ -195,13 +195,9 @@ json make_analysis_json(const DecodedRank& rank) {
     vocabulary["action_2d"] = make_vocabulary_list_json<Routing2DCodec::ActionBit>();
     vocabulary["path_end"] = make_vocabulary_list_json<PathEnd>();
     vocabulary["credit_mode"] = make_vocabulary_list_json<CreditMode>();
-    json findings = json::array();
-    for (const Finding& finding : rank.findings) {
-        findings.push_back(make_finding_json(finding));
-    }
     json out;
     out["vocabulary"] = std::move(vocabulary);
-    out["findings"] = std::move(findings);
+    out["findings"] = visualizer::write_json(rank.findings);
     return out;
 }
 

@@ -5,11 +5,14 @@
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_findings.hpp"
 
 #include <cstddef>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <variant>
+#include <vector>
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/overloaded.hpp>
 
@@ -122,18 +125,32 @@ std::vector<Finding> find_direction_findings(
     if (!directions.has_value()) {
         return findings;
     }
+    // The directions by name, such as "east, north".
+    const auto name_directions = [](const std::vector<eth_chan_directions>& listed) {
+        std::vector<std::string> names;
+        for (const eth_chan_directions direction : listed) {
+            names.push_back(visualizer::lower_enum_name(direction));
+        }
+        return fmt::format("{}", fmt::join(names, ", "));
+    };
     for (const VcDirections& vc : *directions) {
-        if (const auto bits = static_cast<uint8_t>(vc.connected & ~vc.live); bits != 0) {
+        if (!vc.connected_not_live.empty()) {
             findings.push_back(make_finding(
                 FindingCode::CONNECTED_NOT_LIVE,
                 router_path,
-                fmt::format("vc{} is connected to directions {:#04x} it never forwards to", vc.vc, bits)));
+                fmt::format(
+                    "vc{} is connected to {}, which it never forwards to",
+                    vc.vc,
+                    name_directions(vc.connected_not_live))));
         }
-        if (const auto bits = static_cast<uint8_t>(vc.live & ~vc.connected); bits != 0) {
+        if (!vc.live_not_connected.empty()) {
             findings.push_back(make_finding(
                 FindingCode::LIVE_NOT_CONNECTED,
                 router_path,
-                fmt::format("vc{} forwards to directions {:#04x} with no sibling", vc.vc, bits)));
+                fmt::format(
+                    "vc{} forwards to {}, which it has no sibling for",
+                    vc.vc,
+                    name_directions(vc.live_not_connected))));
         }
     }
     return findings;
@@ -200,14 +217,18 @@ std::vector<Finding> find_pairing_findings(const RankCapture& rank_capture) {
     return findings;
 }
 
-json make_finding_json(const Finding& finding) {
-    json out;
-    out["code"] = visualizer::lower_enum_name(finding.code);
-    out["severity"] = visualizer::lower_enum_name(get_finding_severity(finding.code));
-    out["origin"] = visualizer::lower_enum_name(get_finding_origin(finding.code));
-    out["paths"] = finding.paths;
-    out["message"] = finding.message;
+}  // namespace tt::tt_fabric::decode
+
+namespace tt::tt_fabric::visualizer {
+
+SerializedJson Serializer<decode::Finding>::to_json(const decode::Finding& finding) {
+    SerializedJson out;
+    out["code"] = write_json(finding.code);
+    out["severity"] = write_json(decode::get_finding_severity(finding.code));
+    out["origin"] = write_json(decode::get_finding_origin(finding.code));
+    out["paths"] = write_json(finding.paths);
+    out["message"] = write_json(finding.message);
     return out;
 }
 
-}  // namespace tt::tt_fabric::decode
+}  // namespace tt::tt_fabric::visualizer
