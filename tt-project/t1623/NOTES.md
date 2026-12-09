@@ -98,3 +98,10 @@
    receipt o639 (and o569), tp-commit, `tp-commit --check`.
 
 - 03:41 EST: chain ffB submitted blx04 broker job 419 (behind running job 418, not ours). Hand-off `waiting` on post1623.rc written at 03:42 EST.
+
+## VBench (read 03:44 EST 12-09; list vb1623 on yyz2-c31u02, rc 0; rows in vbench-rows.txt)
+subject_consistency / background_consistency / imaging_quality, seeds 42, 43, 45:
+- arm O:          0.9697 / 0.9784 / 0.7866;  0.9745 / 0.9815 / 0.7909;  0.9681 / 0.9762 / 0.7891  (means 0.9707 / 0.9787 / 0.7889)
+- fp32 attention: 0.9676 / 0.9786 / 0.7857;  0.9754 / 0.9829 / 0.7897;  0.9707 / 0.9785 / 0.7920  (means 0.9713 / 0.9800 / 0.7891)
+Not worse than dense on the means (largest single drop: subject seed 42, -0.0020).
+Left for the wake: only Step B's read (steps 1-3 and 5 of "Next step"); step 4 (VBench) is done.

@@ -1,0 +1,6 @@
+VB {"tag": "flasho10-s42", "subject_consistency": 0.9696618010682508, "background_consistency": 0.9783888780627369, "imaging_quality": 0.7866476252049576}
+VB {"tag": "flasho10-s43", "subject_consistency": 0.9745050227839099, "background_consistency": 0.9815285762479483, "imaging_quality": 0.7908788293281209}
+VB {"tag": "flasho10-s45", "subject_consistency": 0.9680683121454617, "background_consistency": 0.976240981216273, "imaging_quality": 0.7891036990444356}
+VB {"tag": "flashofp10-s42", "subject_consistency": 0.9676440446829992, "background_consistency": 0.9785842747727701, "imaging_quality": 0.7856743684619542}
+VB {"tag": "flashofp10-s43", "subject_consistency": 0.9754375948393641, "background_consistency": 0.9828921354506627, "imaging_quality": 0.7896779051729681}
+VB {"tag": "flashofp10-s45", "subject_consistency": 0.9707155673464468, "background_consistency": 0.9785303302293966, "imaging_quality": 0.7919612727538058}
