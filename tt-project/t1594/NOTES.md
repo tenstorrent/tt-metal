@@ -202,3 +202,33 @@ Next steps:
   write the reading to a file, one note to Quad only if a chip is named, final hand-off `done` (not
   READY). 75 or 7: send the job again once (same `ttp detach` line as in this run, a new tag) and wait again. 6:
   quote the first error line and the last 20 lines of the job's flash.log.
+
+## Run 6119 (03:08 EST 12-09): the diagnostic job is read; the box is not READY; the wait for Quad's chip work
+
+- Diagnostic job x1-073331 (03:04-03:07 EST, 133 s, rc 0, host load 8.1), read by `tt-project/t1594/diagread1594.sh`
+  into /home/smarton/fasth3/data/t1594/DIAG.txt: two renders of one request in one process get the same noise, prompt
+  rows and keyframe rows on all 32 chips, and the 32-chip self-test gives one sum in 3 passes. The first difference is
+  in the video and audio rows after forward 1, on all 32 chips (the rows are copies of each other across the chips, so
+  our diagnostic can name no chip). Frames, latent and audio of the two renders differ.
+- Every render of ours on this box (b-jobs 01:55-02:12, proof job p1-071202 02:14-02:16, diagnostic 03:04-03:07 EST)
+  ran after Quad's own glx_reset of 01:54 EST (Quad task 15476; coordinator update of 03:14 EST: no reset ask, no
+  further question to Quad, queue on the lock). No re-render is owed for the before/after question.
+- Other boxes: yyz2-d35u08 (task 1467) and yyz2-c21u08 (task 1593, job p1-072602, tree ba296b215de6) give the bytes
+  of blx04 job 366; blx04 repeats its bytes in 8 jobs. So the tree and the request are fine; this box is the odd one.
+- Build: this box's tree was compiled on the box (clang++-20 20.1.8, Release), blx04's build f1d42f712847 with the same
+  compiler version, flags, OS (Ubuntu 22.04.5, glibc 2.35) and sfpi 7.95.0. A copied-build arm was not run (it needs
+  a cold JIT compile of 10+ min under the lock and the facts above make the build an unlikely cause).
+- The likely cause is on Quad's record: `ttp task Quad show 15473` names "bh-glx-803-d26u08 05:00.0 (tray 1 ASIC 5,
+  NOC data fault)" and runs tray-test `run.sh --auto-workaround` (a vdd_min step for that chip) since 03:07 EST under
+  the lock (detached job d26aw6, run 44864; ledger #8501, its vdd_min/Gen4 changes go in through bin/aw-ledger).
+  Quad also formatted the spare NVMe and mounted it at /mnt/raid (ledger #8499, #8500); our lane stays on the root disk.
+- Decision: no READY marker of any kind (tasks pick a lane by the file alone). No device job in this run: a render
+  before Quad's workaround is in would repeat the six that differ.
+- Hand-off: `waiting`. `retry_when` `tt-project/t1594/gate1594.sh` (read-only: passes once Quad task 15473 has ended
+  or the ledger shows a vdd_min/Gen4 entry above #8501, and the lock is free). `on_pass_cmd`
+  `tt-project/t1594/reproof1594.sh`: two plain proof jobs under one lock hold (labels flashon-d26r, flashon-d26s),
+  each row clip set beside blx04 job 366. Both byte-equal: PROOF.txt, the READY marker (ready1594.sh put), the ROWS
+  and READY notes, the receipt of o634, the done hand-off at $TTP_RESULT, exit 0. Anything else: exit non-zero, which
+  wakes a worker with the rows in $D/REPROOF.txt to judge.
+- After READY (coordinator's order): rebuild the box's tree at ltx-rt tip a29b7b89691c at nice 19 with a low job
+  count (task 1588's tipstage1588.sh and tip1588.sh do this on yyz2-d30u08), then name the new build in READY.
