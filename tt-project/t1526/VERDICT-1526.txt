@@ -1,0 +1,66 @@
+VERDICT (task 1526, cell floor-15s-text), written 20:35 EST 12-08 by run 5912, by the rule written first
+(/home/smarton/fasth3/private/flash/RULE-port-add-1526.txt, 11:45 EST 12-08, not rewritten).
+
+NOT PUSHED. Head f56c19aae289 (branch ttp/t1526-continue-flash-table-floor-for-the-15-s--land, on c7a9095bf2e8)
+stays ready: 4 checks passed, review pass with 2 nits, chain1526c on the exact head 11 of 11 SAME.
+
+GAIN LINE: PASS. 15 s from text, 1344x768, 6 forwards, blx04 warm, three-seed means: ON 26.13 s against OFF 28.01 s
+(1.874 s saved); second scene 26.16 against 27.91 s. On the rebased head: ON 26.269 / 26.121 / 26.093 s, OFF 28.110 /
+27.942 / 27.992 s.
+PICTURE LINES 1, 3, 8, 9 and the background row (1.02 against 1.10): HOLD. Line 2 (pulse): not read by its tool (a
+text clip has under 2000 still pixels); the whole-frame read stays inside the dense spread. AUDIO: HOLD.
+UNCHANGED: 11 of 11 clips byte-identical (15 s first keyframe, 15 s first + last, 10 s first + last, 10 s text, 5 s text).
+VBENCH LINE: MISS beyond 3 times the dense spread on subject_consistency, both scenes (table below). By the rule's
+MISS BEYOND THE SPREAD line nothing is pushed and the pairs go to the user with the per-seed table.
+
+scene mo (tracking shot); columns: subject_consistency / background_consistency / imaging_quality
+  OFF     seed 44: 0.8338 / 0.9013 / 0.6480
+  OFF     seed 42: 0.8853 / 0.9191 / 0.6593
+  OFF     seed 43: 0.8407 / 0.9329 / 0.7184
+  OFF     mean   : 0.8533 / 0.9178 / 0.6752
+  ON      seed 44: 0.8273 / 0.8994 / 0.6478
+  ON      seed 42: 0.8800 / 0.9398 / 0.6490
+  ON      seed 43: 0.8287 / 0.9366 / 0.7236
+  ON      mean   : 0.8453 / 0.9253 / 0.6735
+  DENSE2  seed 44: 0.8275 / 0.8909 / 0.6488
+  DENSE2  seed 42: 0.8796 / 0.9267 / 0.6624
+  DENSE2  seed 43: 0.8513 / 0.9391 / 0.7188
+  DENSE2  mean   : 0.8528 / 0.9189 / 0.6767
+  subject_consistency: ON - OFF -0.0079; spread |OFF - DENSE2| 0.0005; 3x 0.0014: MISS beyond 3 times the spread
+  background_consistency: ON - OFF +0.0075; spread |OFF - DENSE2| 0.0011; 3x 0.0034: HOLD
+  imaging_quality: ON - OFF -0.0018; spread |OFF - DENSE2| 0.0014; 3x 0.0043: MISS beyond the spread, within 3 times it
+
+scene sc1 (still textured background); columns: subject_consistency / background_consistency / imaging_quality
+  OFF     seed 43: 0.8964 / 0.8918 / 0.7700
+  OFF     seed 44: 0.8596 / 0.9082 / 0.7948
+  OFF     seed 45: 0.8943 / 0.8671 / 0.7668
+  OFF     mean   : 0.8834 / 0.8890 / 0.7772
+  ON      seed 43: 0.9009 / 0.9022 / 0.7701
+  ON      seed 44: 0.8516 / 0.8973 / 0.7910
+  ON      seed 45: 0.8799 / 0.8661 / 0.7710
+  ON      mean   : 0.8775 / 0.8885 / 0.7774
+  DENSE2  seed 43: 0.8895 / 0.9023 / 0.7632
+  DENSE2  seed 44: 0.8744 / 0.8856 / 0.7929
+  DENSE2  seed 45: 0.8835 / 0.8287 / 0.7652
+  DENSE2  mean   : 0.8825 / 0.8722 / 0.7738
+  subject_consistency: ON - OFF -0.0060; spread |OFF - DENSE2| 0.0010; 3x 0.0029: MISS beyond 3 times the spread
+  background_consistency: ON - OFF -0.0005; spread |OFF - DENSE2| 0.0168; 3x 0.0505: MISS, tolerated (inside the dense spread)
+  imaging_quality: ON - OFF +0.0002; spread |OFF - DENSE2| 0.0034; 3x 0.0103: HOLD
+
+VBENCH LINE: a miss beyond 3 times the dense spread: nothing is pushed; the pairs go to the user
+
+Per seed, subject_consistency: ON - OFF is -0.0065 / -0.0053 / -0.0120 (mo) and +0.0045 / -0.0080 / -0.0144 (sc1);
+DENSE2 - OFF (two dense lengths) is -0.0063 / -0.0057 / +0.0106 (mo) and -0.0069 / +0.0148 / -0.0108 (sc1). The
+per-seed scatter between two dense lengths is as large as ON's; the spread of the three-seed means is small because
+its signs cancel. That is a read, not a line of the rule: the rule's verdict stands.
+
+PAIRS (OFF left, ON right), kept until 2026-12-15 12:26 EST (machine change 8240, then removed by its undo):
+/home/smarton/fasth3/data/t1526/post/flashon-mo-vs-flashoff-mo/look/mos-n362-f6-t-s{44,42,43}-flashoff-mo-left-flashon-mo-right.mp4
+/home/smarton/fasth3/data/t1526/post/flashon-sc1-vs-flashoff-sc1/look/sc1s-n362-f6-t-s{43,44,45}-flashoff-sc1-left-flashon-sc1-right.mp4
+Rows: /home/smarton/fasth3/data/t1526/RESULT-c.txt, BYTES-c.txt, post/VB.txt, post/QUAL-*.txt, post/AUDIO.txt.
+
+IF THE USER SAYS GO: ltx-rt moved from c7a9095bf2e8 to 891bd27dc747 (6 commits, among them tt_metal kernel_prewarm
+and models/tt_dit/utils/cache.py). Rebase the land branch, build the new key through fasth3-build, CPU tests,
+ttp checks --target origin/ltx-rt, a blx04 re-run of the ON block and the byte compare against
+/home/smarton/fasth3/data/t1526/out (runtime files changed), then ttp push, the landed note, the note to sulphur
+(draft in the task branch's NOTES.md) and the nits patch scratch/nits-f56c19aae289.patch.
