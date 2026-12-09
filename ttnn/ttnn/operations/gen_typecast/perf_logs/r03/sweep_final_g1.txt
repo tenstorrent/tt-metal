@@ -1,0 +1,40 @@
+case      impl   progs/call launches  median_ns(launch 2..N)   min_ns   max_ns
+Q2185     stock           1       12                  33779    32771    35353
+Q2185     gen             1       12                  16964    16758    17593
+Q2185     stock/gen = 1.991
+Q2186     stock           1       12                  17165    16937    17645
+Q2186     gen             1       12                   8970     8651     9188
+Q2186     stock/gen = 1.914
+Q2187     stock           1       12                   8267     8156     8838
+Q2187     gen             1       12                   7392     7246     7876
+Q2187     stock/gen = 1.118
+Q2188     stock           1       12                   2617     2457     2692
+Q2188     gen             1       12                   1490     1421     1546
+Q2188     stock/gen = 1.756
+Q2189     stock           1       12                   2276     2237     2328
+Q2189     gen             1       12                    741      722      812
+Q2189     stock/gen = 3.072
+Q2190     stock           1       12                   9464     9224    10016
+Q2190     gen             1       12                   4899     4524     5136
+Q2190     stock/gen = 1.932
+Q2191     stock           1       12                   1196     1174     1281
+Q2191     gen             1       12                    951      935     1017
+Q2191     stock/gen = 1.258
+Q2192     stock           1       12                   2050     1914     2139
+Q2192     gen             1       12                   1207     1180     1236
+Q2192     stock/gen = 1.698
+Q2193     stock           1       12                   1098     1087     1155
+Q2193     gen             1       12                    968      933     1022
+Q2193     stock/gen = 1.134
+Q2194     stock           1       12                    996      987     1038
+Q2194     gen             1       12                    995      974     1018
+Q2194     stock/gen = 1.001
+Q2195     stock           1       12                    976      948      999
+Q2195     gen             1       12                    883      868      920
+Q2195     stock/gen = 1.105
+Q2196     stock           1       12                    899      875      944
+Q2196     gen             1       12                    512      503      564
+Q2196     stock/gen = 1.756
+Q2197     stock           1       12                    959      939     1007
+Q2197     gen             1       12                    910      892      956
+Q2197     stock/gen = 1.054

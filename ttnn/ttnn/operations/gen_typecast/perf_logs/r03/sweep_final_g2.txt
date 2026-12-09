@@ -1,0 +1,40 @@
+case      impl   progs/call launches  median_ns(launch 2..N)   min_ns   max_ns
+Q2198     stock           1       12                    919      906      924
+Q2198     gen             1       12                    886      861      910
+Q2198     stock/gen = 1.037
+Q2199     stock           1       12                    887      870      927
+Q2199     gen             1       12                    499      497      521
+Q2199     stock/gen = 1.778
+Q2200     stock           1       12                    997      987     1062
+Q2200     gen             1       12                    980      967     1027
+Q2200     stock/gen = 1.017
+Q2201     stock           1       12                    973      950      981
+Q2201     gen             1       12                    895      867      970
+Q2201     stock/gen = 1.087
+Q2202     stock           1       12                    894      876      956
+Q2202     gen             1       12                    504      496      616
+Q2202     stock/gen = 1.774
+Q2203     stock           1       12                   1239     1222     1248
+Q2203     gen             1       12                   1184     1173     1470
+Q2203     stock/gen = 1.046
+Q2204     stock           1       12                   1130     1086     1215
+Q2204     gen             1       12                    944      935      976
+Q2204     stock/gen = 1.197
+Q2205     stock           1       12                    915      899      923
+Q2205     gen             1       12                    530      530      533
+Q2205     stock/gen = 1.726
+Q2206     stock           1       12                   1044     1024     1079
+Q2206     gen             1       12                   1045     1016     1078
+Q2206     stock/gen = 0.999
+Q2207     stock           1       12                    979      956      993
+Q2207     gen             1       12                    907      899      944
+Q2207     stock/gen = 1.079
+Q2208     stock           1       12                    893      884      902
+Q2208     gen             1       12                    526      510      555
+Q2208     stock/gen = 1.698
+Q2209     stock           1       12                   3051     2920     3247
+Q2209     gen             1       12                   2533     2387     2586
+Q2209     stock/gen = 1.205
+Q2210     stock           1       12                   1536     1467     1595
+Q2210     gen             1       12                   1080     1063     1088
+Q2210     stock/gen = 1.422

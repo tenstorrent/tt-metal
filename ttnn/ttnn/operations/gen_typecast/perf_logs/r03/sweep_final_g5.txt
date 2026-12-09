@@ -1,0 +1,40 @@
+case      impl   progs/call launches  median_ns(launch 2..N)   min_ns   max_ns
+F317      stock           1       12                3645867  3643884  3649119
+F317      gen             1       12                 311230   308280   315053
+F317      stock/gen = 11.714
+F318      stock           1       12                   1595     1559     1615
+F318      gen             1       12                   1339     1313     1358
+F318      stock/gen = 1.191
+F319      stock           1       12                   1926     1900     1946
+F319      gen             1       12                   1836     1798     1897
+F319      stock/gen = 1.049
+F320      stock           1       12                   1776     1740     2007
+F320      gen             1       12                   1453     1426     1492
+F320      stock/gen = 1.222
+F321      stock           1       12                    896      872      981
+F321      gen             1       12                    494      490      517
+F321      stock/gen = 1.814
+F322      stock           1       12               14615115 14601956 14628054
+F322      gen             1       12                1206602  1187793  1212553
+F322      stock/gen = 12.113
+F323      stock           1       12                   1620     1587     1645
+F323      gen             1       12                   1373     1342     1425
+F323      stock/gen = 1.180
+F324      stock           1       12                   1773     1753     1794
+F324      gen             1       12                   1453     1446     1468
+F324      stock/gen = 1.220
+P22       stock           1       12                   2484     2457     2535
+P22       gen             1       12                   2224     2185     2268
+P22       stock/gen = 1.117
+P31       stock           1       12                   7262     7224     7424
+P31       gen             1       12                   4993     4795     5353
+P31       stock/gen = 1.454
+P39       stock           1       12                  25781    25737    25897
+P39       gen             1       12                  17329    16196    20125
+P39       stock/gen = 1.488
+P46       stock           1       12                   4192     4111     4334
+P46       gen             1       12                   3065     3001     3230
+P46       stock/gen = 1.368
+P50       stock           1       12                  13575    13492    13741
+P50       gen             1       12                   9336     8789    11993
+P50       stock/gen = 1.454
