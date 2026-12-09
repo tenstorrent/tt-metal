@@ -745,8 +745,8 @@ def keyslots(eng, label):
     key = model.pool[1][1]
     cap, slots, pool = key.cap, key.slots, model.pool_frames
     steps = int(os.environ.get("HY4_BE_KS_STEPS", "12"))
-    per = 3 if cap == 1 else min(cap, 3)  # frames of the conversation: forced steps cross into its last frame
-    assert per >= 2 and pool >= 2 * per, (cap, pool)
+    per = min(model.bench_frames, 3) if cap == 1 else min(cap, model.bench_frames, 3)
+    assert per >= 2 and pool >= 2 * per, (cap, model.bench_frames, pool)
     n = (per - 1) * FRAME - steps // 2
     long = TD.golden_of(3000)
     ids_l, N_l = [int(t) for t in long["input_ids"]], long["meta"]["prompt_len"]

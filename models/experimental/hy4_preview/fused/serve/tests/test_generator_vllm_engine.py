@@ -723,8 +723,9 @@ def test_default_initialize_enables_real_logits_and_keeps_auto_key_slots(monkeyp
     top2 = torch.topk(torch.log_softmax(logits[0, 0], dim=-1), 2).values.tolist()
     assert top2[0] > -5.0 and top2[1] > -5.0 and abs((top2[0] - top2[1]) - 1.0) < 1e-4
 
-    # Explicit keep_logits=False without vllm_tt_plugin.hy4 and without HY4_VLLM_ONE_HOT=1 is refused.
+    # Explicit keep_logits=False without vllm_tt_plugin.hy4 is refused even with HY4_VLLM_ONE_HOT=1.
     monkeypatch.setenv(MODEL_ARGS_ENV, '{"keep_logits": false}')
+    monkeypatch.setenv(ONE_HOT_ENV, "1")
     monkeypatch.setattr(
         "models.experimental.hy4_preview.fused.serve.generator_vllm_engine._hy4_fork_import_error",
         lambda: "missing vllm_tt_plugin.hy4",
@@ -733,6 +734,80 @@ def test_default_initialize_enables_real_logits_and_keeps_auto_key_slots(monkeyp
         HYV4EngineForCausalLM.initialize_vllm_model(
             hf_config=None, mesh_device=None, max_batch_size=8, max_seq_len=WIDTH * FRAME
         )
+
+    # Device-sampled logprobs=0 (enable_log_probs=[True]) returns (token_ids, sampled_logprobs) on prefill and decode.
+    from types import SimpleNamespace
+
+    sp = SimpleNamespace(enable_log_probs=[True])
+    pf_out = eng.prefill_forward(
+        tokens=torch.tensor([prompt], dtype=torch.int32),
+        start_pos=np.array([0]),
+        prompt_lens=np.array([len(prompt)]),
+        page_table=page([frames]),
+        empty_slots=[0],
+        sampling_params=sp,
+        next_token_ids=torch.tensor([-1], dtype=torch.int64),
+    )
+    assert isinstance(pf_out, tuple) and len(pf_out) == 2
+    pf_ids, pf_lp = pf_out
+    assert int(pf_ids[0]) == expected(prompt, 1)[0]
+    assert abs(float(pf_lp[0]) - top2[0]) < 1e-4
+
+    B = 8
+    dec_tokens = torch.zeros(B, 1, dtype=torch.int32)
+    dec_pos = torch.full((B,), -1, dtype=torch.int32)
+    dec_tokens[0, 0], dec_pos[0] = int(pf_ids[0]), len(prompt)
+    dec_tables = [[] for _ in range(B)]
+    dec_tables[0] = frames
+    dec_out = eng.decode_forward(
+        tokens=dec_tokens,
+        start_pos=dec_pos,
+        page_table=page(dec_tables),
+        sampling_params=SimpleNamespace(enable_log_probs=[True] + [False] * (B - 1)),
+    )
+    assert isinstance(dec_out, tuple) and len(dec_out) == 2
+    dec_ids, dec_lp = dec_out
+    assert int(dec_ids[0]) == expected(prompt, 2)[1]
+    assert abs(float(dec_lp[0]) - top2[0]) < 1e-4
+
+
+def test_initialize_checks_draft_steps_before_build_and_closes_on_init_failure(monkeypatch):
+    """draft_steps fails before factory runs; if __init__ raises after build, model.close() runs."""
+    from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import MODEL_ENV, POOL_ENV
+
+    built = []
+
+    def tracking_factory(mesh_device, **kw):
+        m = ScriptedPoolModel(mesh_device=mesh_device, **kw)
+        built.append(m)
+        return m
+
+    monkeypatch.setattr(
+        "models.experimental.hy4_preview.fused.serve.scripted_pool.ScriptedPoolModel.on_mesh",
+        staticmethod(tracking_factory),
+    )
+    monkeypatch.setenv(MODEL_ENV, "models.experimental.hy4_preview.fused.serve.scripted_pool:ScriptedPoolModel.on_mesh")
+    monkeypatch.setenv(POOL_ENV, "40")
+    monkeypatch.setattr(
+        "models.experimental.hy4_preview.fused.serve.generator_vllm_engine._hy4_fork_import_error",
+        lambda: "missing vllm_tt_plugin.hy4",
+    )
+
+    # 1. draft_steps=0 fails BEFORE factory is called.
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"draft_steps": 0}')
+    with pytest.raises(RuntimeError, match="vllm_tt_plugin.hy4"):
+        HYV4EngineForCausalLM.initialize_vllm_model(
+            hf_config=None, mesh_device=None, max_batch_size=8, max_seq_len=WIDTH * FRAME
+        )
+    assert len(built) == 0
+
+    # 2. If __init__ fails after factory constructs the model (e.g. max_batch_size > 8), close() runs.
+    monkeypatch.delenv(MODEL_ARGS_ENV, raising=False)
+    with pytest.raises(AssertionError, match="max-num-seqs"):
+        HYV4EngineForCausalLM.initialize_vllm_model(
+            hf_config=None, mesh_device=None, max_batch_size=16, max_seq_len=WIDTH * FRAME
+        )
+    assert len(built) == 1 and built[0].closed == 1
 
 
 def test_get_prefill_chunk_alignment_tracks_configured_grid(monkeypatch):

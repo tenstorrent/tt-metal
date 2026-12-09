@@ -202,6 +202,18 @@ def _hy4_fork_import_error() -> str | None:
     return "package vllm_tt_plugin.hy4 (from tenstorrent/vllm-tt-plugin-hy4) was not found"
 
 
+def _wants_logprobs(sampling_params) -> bool:
+    """Whether ``sampling_params`` asks the model for sampled-token logprobs (e.g. ``logprobs=0``)."""
+    flags = getattr(sampling_params, "enable_log_probs", None)
+    if flags is None:
+        return False
+    if isinstance(flags, torch.Tensor):
+        return bool(flags.any().item())
+    if isinstance(flags, (list, tuple)):
+        return any(bool(v) for v in flags)
+    return bool(flags)
+
+
 class HostSamplingRefused(RuntimeError):
     """The strict form (HY4_VLLM_ONE_HOT=0): a decode step asked for logits (host sampling) and the model has none
     (built without keep_logits)."""
@@ -334,24 +346,36 @@ class HYV4EngineForCausalLM:
         args.setdefault("max_positions", -(-int(max_seq_len) // FRAME) * FRAME)
         args.setdefault("pool_frames", frames)
         args.setdefault("keep_logits", True)
-        # Absence of vllm_tt_plugin.hy4 stands in for absence of the fork's greedy_tokens_only admission gate.
-        if not args["keep_logits"] and os.environ.get(ONE_HOT_ENV) != "1" and _hy4_fork_import_error() is not None:
+        fork_err = _hy4_fork_import_error()
+        # Absence of vllm_tt_plugin.hy4 stands in for absence of the fork's greedy_tokens_only admission gate:
+        # require real logits on standard vllm-tt-plugin so logprobs and stochastic sampling never get fake scores.
+        if not args["keep_logits"] and fork_err is not None:
             raise ValueError(
-                f"HY4_VLLM engine class: keep_logits=False requires a plugin with greedy_tokens_only admission "
-                f"(vllm-tt-plugin-hy4) or explicit {ONE_HOT_ENV}=1; leave keep_logits=True on standard vllm-tt-plugin "
-                "so logprobs and stochastic sampling use real logits."
+                "HY4_VLLM engine class: keep_logits=False requires a plugin with greedy_tokens_only admission "
+                "(vllm-tt-plugin-hy4); leave keep_logits=True on standard vllm-tt-plugin so logprobs and "
+                "stochastic sampling use real logits."
+            )
+        if args.get("draft_steps") is not None and fork_err is not None:
+            raise RuntimeError(
+                f"HYV4EngineForCausalLM with draft_steps={args['draft_steps']} requires "
+                f"vllm_tt_plugin.hy4 (absent in this plugin installation): {fork_err}"
             )
         if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH") and MODEL_ENV not in os.environ:
             args.setdefault("stores", mock_bench(mesh_device, int(args.get("layers", 78)), args["max_positions"]))
             args["shared_layers"] = ()  # (the mock loads no shared expert tensors)
         t0 = time.perf_counter()
         model = factory(mesh_device, **args)
-        logger.info(
-            f"HY4_VLLM engine class: model built in {time.perf_counter() - t0:.0f} s: pool {model.pool_frames} frames, "
-            f"workbench {model.bench_frames} frames, {model.max_positions} positions a conversation, arguments "
-            f"{ {k: v for k, v in args.items() if k != 'stores'} }"
-        )
-        return cls(model, int(max_batch_size), int(max_seq_len), frames)
+        try:
+            logger.info(
+                f"HY4_VLLM engine class: model built in {time.perf_counter() - t0:.0f} s: pool {model.pool_frames} frames, "
+                f"workbench {model.bench_frames} frames, {model.max_positions} positions a conversation, arguments "
+                f"{ {k: v for k, v in args.items() if k != 'stores'} }"
+            )
+            return cls(model, int(max_batch_size), int(max_seq_len), frames)
+        except BaseException:
+            if callable(getattr(model, "close", None)):
+                model.close()
+            raise
 
     @classmethod
     def get_max_tokens_all_users(
@@ -865,6 +889,12 @@ class HYV4EngineForCausalLM:
                 self._dealt = None  # (a conversation joins: the rows are dealt again at the next block pass)
         self.count["prefill_steps"] += 1
         on_device = sampling_params is not None
+        want_lp = on_device and _wants_logprobs(sampling_params)
+        if want_lp and not self.supports_logits:
+            raise HostSamplingRefused(
+                "HY4_VLLM engine class: device-sampled prefill requested logprobs (enable_log_probs) on a model "
+                "built without keep_logits."
+            )
         ids, logits = {}, None
         if firsts:
             if not on_device and not self.supports_logits:
@@ -874,13 +904,20 @@ class HYV4EngineForCausalLM:
                     "temperature) and the model was built without keep_logits: a prompt's first token of such a "
                     "step is returned as one-hot logits of the model's argmax (the greedy token)",
                 )
-            ids, logits = self._step(firsts, not on_device)
+            ids, logits = self._step(firsts, (not on_device) or want_lp)
             self.count["first_token_passes"] += 1
         self.busy_s["prefill_call"] += time.perf_counter() - t_call
         self._write_stats()
         if on_device:
             assert all(final), "a device-sampled prefill step with an intermediate chunk"
-            return torch.tensor([ids[slots[i]] for i in range(B)], dtype=torch.int32)
+            out_ids = torch.tensor([ids[slots[i]] for i in range(B)], dtype=torch.int32)
+            if want_lp:
+                out_lp = torch.tensor(
+                    [float(torch.log_softmax(logits[slots[i]], dim=-1)[ids[slots[i]]]) for i in range(B)],
+                    dtype=torch.float32,
+                )
+                return out_ids, out_lp
+            return out_ids
         out = torch.zeros(B, 1, self._vocab(), dtype=torch.float32)
         for i in range(B):
             if final[i]:
@@ -923,9 +960,15 @@ class HYV4EngineForCausalLM:
             steps[row] = (self._frames(page_table[row], position // FRAME + 1), int(tokens[row, 0]), position)
         assert steps, "a decode without a live row"
         on_device = sampling_params is not None or spec_mode is not None
+        want_lp = (sampling_params is not None) and _wants_logprobs(sampling_params)
+        if want_lp and not self.supports_logits:
+            raise HostSamplingRefused(
+                "HY4_VLLM engine class: device-sampled decode requested logprobs (enable_log_probs) on a model "
+                "built without keep_logits."
+            )
         if not on_device:
             self._host_sampled_decode()
-        if self._drafting(steps, on_device):
+        if not want_lp and self._drafting(steps, on_device):
             given = {}
             if spec_mode is not None:
                 counts = _ints(num_valid_drafts, B)
@@ -955,7 +998,7 @@ class HYV4EngineForCausalLM:
         for row in steps:  # (a plain pass: no drafts are taken from it; the drafter's entries go on through it,
             self._kept[row] = None  # the tail runs on every live row of every pass)
         self._dealt = None
-        ids, logits = self._step(steps, not on_device)
+        ids, logits = self._step(steps, (not on_device) or want_lp)
         self.count["decode_steps"] += 1
         self.busy_s["decode_call"] += time.perf_counter() - t_call
         self._write_stats()
@@ -973,6 +1016,11 @@ class HYV4EngineForCausalLM:
             out = torch.zeros(B, dtype=torch.int32)
             for row, token in ids.items():
                 out[row] = token
+            if want_lp:
+                out_lp = torch.zeros(B, dtype=torch.float32)
+                for row, token in ids.items():
+                    out_lp[row] = float(torch.log_softmax(logits[row], dim=-1)[token])
+                return out, out_lp
             return out
         out = torch.zeros(B, 1, self._vocab(), dtype=torch.float32)
         for row in ids:
