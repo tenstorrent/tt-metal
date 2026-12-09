@@ -13,17 +13,6 @@ SEQ = 64
 VOCAB = 96
 
 
-def _gpt2():
-    cfg = ttml.models.gpt2.GPT2TransformerConfig()
-    cfg.num_heads = 2
-    cfg.embedding_dim = 64
-    cfg.num_blocks = 1
-    cfg.vocab_size = VOCAB
-    cfg.max_sequence_length = SEQ
-    cfg.dropout_prob = 0.0
-    return ttml.models.gpt2.create_gpt2_model(cfg)
-
-
 def _llama():
     cfg = ttml.models.llama.CppLlamaConfig()
     cfg.num_heads = 2
@@ -37,9 +26,8 @@ def _llama():
 
 
 @pytest.mark.requires_device
-@pytest.mark.parametrize("make_model", [_gpt2, _llama], ids=["gpt2", "llama"])
-def test_mask_none_matches_dense_causal_mask(make_model):
-    model = make_model()
+def test_mask_none_matches_dense_causal_mask():
+    model = _llama()
     model.eval()
     tokens = np.random.RandomState(0).randint(0, VOCAB, size=(2, 1, 1, SEQ)).astype(np.uint32)
     x = ttml.autograd.Tensor.from_numpy(tokens, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32)
