@@ -5,7 +5,8 @@
 // Matmul's OpApi on Blackhole. in0 [M, K] unpacks to SrcB, in1 [K, N] to SrcA, as tt-llk does; the FPU accumulates
 // tile_rows x tile_cols output tiles in Dest over k_tiles K steps.
 //
-//   accepts   in0 [M, K] and in1 [K, N] in L1 in 32x32 tiles, each contiguous or a window of a wider tile grid,
+//   accepts   in0 [M, K] and in1 [K, N] in L1 in 32x32 tiles (in0 may be one row of 1x32 tiles: tiny tiles, below),
+//             each contiguous or a window of a wider tile grid,
 //             formats the unpacker can write to Src, both float or both integer (integers need the 32-bit Dest),
 //             adding into acc (.accumulate)
 //   options   in0 to SrcB, in1 to SrcA, the kernel's fidelity, the [M, N] result in Dest
@@ -29,8 +30,17 @@
 // counts. No address step depends on either: they are strides, which stay compile time (moving down in0's column or
 // in1's column is the tensor's tile-row step, a view's parent's).
 //
-// Not ported: tiles other than 32x32; a matmul that overwrites acc (.accumulate = false: MVMUL adds into Dest, so it
-// would zero acc's tiles first, a ZEROACC per output tile that the ring's zeroed sections make unnecessary).
+// Tiny tiles (llk2.ext.tiny_tiles, the ql2 decode matvec): in0 may be one tile row of 1x32 tiles (a row vector,
+// [1, K] tiles of one datum row each) times in1 [K, N] of 32x32 tiles. The result is a Dest tensor of 32x32 tiles, as
+// tt-llk's partial-face matmul writes it: each output tile's row 0 is the product and rows 1..31 are don't-care
+// (math reads in0 from a cleared SrcB, so they hold acc's rows plus zero). pack writes row 0 to a 1x32 L1 tile
+// (resolver/pack.h). The unpacker writes in0's two one-row faces to SrcB rows 0 and 16, and math runs 4 MVMULs per
+// output tile instead of 16 (llk_lib/matmul.h, llk_lib/unpack.h). in0 is then always the held operand (one tile row).
+// Not with transpose_in1, and not of a block-float format.
+//
+// Not ported: other tile sizes (tiny in1, a tiny in0 of more than one tile row or of other heights); a matmul that
+// overwrites acc (.accumulate = false: MVMUL adds into Dest, so it would zero acc's tiles first, a ZEROACC per output
+// tile that the ring's zeroed sections make unnecessary).
 
 #pragma once
 
@@ -43,11 +53,26 @@
 namespace llk
 {
 
+/// in0 of tiny tiles as matmul takes them (file comment): one tile row of 1x32 tiles.
+constexpr bool matmul_tiny_in0(const Shape& in0)
+{
+    return tile_height(in0) == 1 && tile_width(in0) == default_tile_dim && in0.sizes[TileY] == 1;
+}
+
+/// A tiny in0 matmul accepts: matmul_tiny_in0 in a format that is not block float. A 1x32 block-float tile's exponent
+/// section does not match tt-metal's 1x32 layout (LLK 1.0 misses it too), and pack refuses block-float 1x32 tiles.
+constexpr bool matmul_accepts_tiny_in0(const Spec& in0)
+{
+    return matmul_tiny_in0(in0.shape) && !llk::is_bfp(in0.format);
+}
+
 /// Sizes of the product [M, N] of in0 [M, K] and in1 [K, N]: the tile rows and the tile's height from in0's sizes a,
-/// the tile columns and the tile's width from in1's sizes b.
+/// the tile columns and the tile's width from in1's sizes b. A tiny in0 (matmul_tiny_in0) gives full 32x32 Dest tiles
+/// whose row 0 is the product: the tile's height is then in1's.
 constexpr Dims matmul_product_sizes(const Dims& a, const Dims& b)
 {
-    return {a[TileY], b[TileX], a[FaceY], b[FaceX], a[DatumY], b[DatumX]};
+    const bool tiny = a[DatumY] == 1 && a[FaceY] == 1;
+    return {a[TileY], b[TileX], tiny ? b[FaceY] : a[FaceY], b[FaceX], tiny ? b[DatumY] : a[DatumY], b[DatumX]};
 }
 
 /// The Dest format matmul accumulates into: Int32 for integer inputs (needs the 32-bit Dest mode), else FP32 or BF16.
@@ -64,7 +89,7 @@ constexpr DataFormat matmul_dest_format(DataFormat in, bool dest_fp32)
 constexpr Accepts matmul_accepts(const Spec& in0, const Spec& in1, const matmul_modifiers& mods, const KernelSettings& settings)
 {
     const bool storage = in0.storage == Storage::L1 && in1.storage == Storage::L1;
-    const bool tiles   = has_default_tiles(in0.shape) && has_default_tiles(in1.shape);
+    const bool tiles   = (has_default_tiles(in0.shape) || (matmul_accepts_tiny_in0(in0) && !mods.transpose_in1)) && has_default_tiles(in1.shape);
     const bool shapes  = in0.shape.sizes[TileX] == in1.shape.sizes[TileY]; // K matches
     const bool layout  = has_dense_tile_rows(in0.shape) && has_dense_tile_rows(in1.shape); // either may be a window: plan reads tile_row_step
     const bool formats = src_register_format(in0.format, settings.dest_fp32) != DataFormat::Invalid &&

@@ -141,6 +141,9 @@ using F = decltype(copy(v<Tensor<in_spec>>(), v<AccV>())); // a fixed-size op in
 using F = decltype(add(v<Tensor<in_spec>>(), v<Tensor<in_spec>>(), v<AccV>())); // fixed-size add into a run-time view
 #elif EXPECT_FAIL == 8
 using F = decltype(matmul(v<Tensor<l1_spec<32, 2 * 32, bf16>>>(), v<Tensor<l1_spec<2 * 32, 4 * 32, bf16>>>(), v<AccV>())); // fixed-size matmul
+#elif EXPECT_FAIL == 10
+// a block-float tiny (1x32) in0: refused by matmul's tiles part (unit U15, verification F1)
+using F = decltype(matmul(v<Tensor<l1_spec<1, 2 * 32, DataFormat::Bfp8_b, 1, 32>>>(), v<Tensor<l1_spec<2 * 32, 4 * 32, bf16>>>(), v<Tensor<dst_spec<32, 4 * 32, kernel_dest_format>>>()));
 #elif EXPECT_FAIL == 9
 // reduce of [2 x 4] tiles writes 2 tiles (one per tile row): not into a view holding a run-time number of tile rows
 using F = decltype(reduce(

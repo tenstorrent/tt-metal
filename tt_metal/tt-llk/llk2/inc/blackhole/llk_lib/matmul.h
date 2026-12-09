@@ -33,6 +33,15 @@
 // With HiFi, the 16 MVMULs run once per fidelity phase. The tile's last MVMUL also releases the streamed Src bank;
 // after the last tile of a reused one, the reused bank is released.
 //
+// A tiny in0 (one row of 1x32 tiles, resolver/matmul.h): the unpacker put in0's two one-row faces in SrcB rows 0 and
+// 16 of a cleared bank (llk_lib/unpack.h), so an MVMUL's 8 SrcB rows are in0's row and 7 zero rows. A tile is then 4
+// MVMULs, as tt-llk's partial-face matmul (in0 16x32, partial_face): in0 face 0 (SrcB row 0) times in1 faces 0 and 1
+// into output faces 0 and 1 (Dest rows 0 and 16 of the tile), then in0 face 1 (SrcB row 16) times in1 faces 2 and 3
+// into the same two. The output tile is a full 32x32 Dest tile, whose row 0 holds the product. Two slots change:
+//   matmul_next_in1_face  SrcA on by one face; SrcB stays; Dest on by one face (16 rows): output face 1
+//   matmul_second_k_half  SrcA on by one face (to in1's face 2); SrcB on to row 16 (in0 face 1); Dest back to its CR
+// and the tile ends as a full tile does (matmul_tile_end, matmul_phase_end).
+//
 // Transposed in1 (matmul_modifiers::transpose_in1): each in1 tile t is used as its transpose. The unpacker has
 // already transposed inside each face (Haloize_mode, unpack.h), so SrcA holds faces f0', f1', f2', f3' (' = face
 // transposed) in rows 0, 16, 32, 48. t's transpose is the 2 x 2 face grid f0', f2' / f1', f3': its face 1 is f2' and
@@ -68,8 +77,9 @@ namespace cfg = hal::cfg;
 /// Parameters of matmul on the math thread. configure and execute take the same struct.
 struct matmul_params
 {
-    std::uint32_t face_r_dim;    ///< rows per face, both operands
-    std::uint32_t num_faces;     ///< faces per tile, both operands
+    std::uint32_t face_r_dim;    ///< rows per face of in1 and of the output tile in Dest (a full 32x32 tile)
+    std::uint32_t num_faces;     ///< faces per tile of in1 and of the output tile in Dest
+    std::uint32_t in0_face_r_dim; ///< rows per face of in0: face_r_dim, or 1 for a tiny in0 (one row of 1x32 tiles)
     bool transpose;              ///< in1 tiles transposed: the unpacker transposed inside each face, math reads faces 1 and 2 swapped
     bool reuse_in0;              ///< in0 (SrcB) is held while in1 streams; from the Resolver's unpack walk
     std::uint32_t tile_rows;     ///< output tiles along y
@@ -85,8 +95,9 @@ struct matmul_params
 constexpr matmul_params matmul_params_from(const Plan& plan)
 {
     return {
-        .face_r_dim    = plan.work.face_r_dim,
-        .num_faces     = plan.work.num_faces,
+        .face_r_dim    = plan.in1.face_r_dim,
+        .num_faces     = plan.in1.num_faces,
+        .in0_face_r_dim = plan.in0.face_r_dim,
         .transpose     = plan.math.transpose_faces,
         .reuse_in0     = plan.walk.held == Where::SrcB,
         .tile_rows     = plan.work.tile_rows,
@@ -116,11 +127,26 @@ constexpr std::uint32_t matmul_phases(const matmul_params& params)
     return params.math_fidelity != 0 ? params.math_fidelity : 1;
 }
 
-/// The replay slots of one tile: 16 MVMULs (4 output faces x 2 MVMULs of 8 rows x 2 K halves).
-inline constexpr hal::replay::BufferRange matmul_tile_replay {matmul_replay_start, 16};
+/// in0 is tiny (one row of 1x32 tiles): see the file comment.
+constexpr bool matmul_tiny_in0(const matmul_params& params)
+{
+    return params.in0_face_r_dim < max_face_rows;
+}
+
+/// MVMULs of one output tile: 16 (4 output faces x 2 MVMULs of 8 rows x 2 K halves), or 4 with a tiny in0 (2 output
+/// faces x 2 K halves, one MVMUL each).
+constexpr std::uint32_t matmul_mvmuls_per_tile(const matmul_params& params)
+{
+    return matmul_tiny_in0(params) ? 4 : 16;
+}
+
+/// The replay slots of one tile of P.
+template <matmul_params P>
+inline constexpr hal::replay::BufferRange matmul_tile_replay {matmul_replay_start, matmul_mvmuls_per_tile(P)};
 
 /// The tile's MVMULs but the last: the last fidelity phase plays these, then the MVMUL that ends the tile.
-inline constexpr hal::replay::BufferRange matmul_tile_replay_but_last {matmul_replay_start, matmul_tile_replay.count - 1};
+template <matmul_params P>
+inline constexpr hal::replay::BufferRange matmul_tile_replay_but_last {matmul_replay_start, matmul_mvmuls_per_tile(P) - 1};
 
 /// Dest rows from one output tile of a run to the next: output tiles are row-major, a run streams along a row when
 /// in0 is held and down a column when in1 is.
@@ -146,7 +172,10 @@ inline __attribute__((always_inline)) void matmul_configure()
     using namespace hal::counters::rwc;
     static_assert(
         P.num_faces == faces_per_full_tile && P.face_r_dim == max_face_rows, "32x32 tiles only, for now: the address modifiers below assume four 16-row faces");
+    static_assert(P.in0_face_r_dim == max_face_rows || P.in0_face_r_dim == 1, "in0: 32x32 tiles, or 1x32 tiles (tiny)");
+    static_assert(!matmul_tiny_in0(P) || (P.reuse_in0 && P.tile_rows == 1 && !P.transpose), "a tiny in0 is one held tile row, without transpose");
     constexpr bool hifi = P.math_fidelity != 0;
+    constexpr bool tiny = matmul_tiny_in0(P);
 
     configure_math_formats<P.dest_fp32, P.src_a_format, P.src_b_format>();
 
@@ -163,6 +192,7 @@ inline __attribute__((always_inline)) void matmul_configure()
     // SrcA's two face steps; a transposed in1 swaps them (faces 1 and 2 trade places).
     constexpr counter_step in1_next_face {.incr = P.transpose ? one_face_row : one_face};            // to the next output face column's in1 face
     constexpr counter_step in1_second_half {.incr = P.transpose ? one_face : one_face_row, .cr = 1}; // CR to in1's second K half
+    constexpr counter_step one_face_on {.incr = one_face};                                            // tiny in0: SrcA, SrcB and Dest one face on
     constexpr counter_step in0_next_face_row {.incr = one_face_row, .cr = 1};
     constexpr counter_step in0_second_half {.incr = one_face_row_and_1, .cr = 1};
     constexpr counter_step down_one_mvmul {.incr = rows_per_fpu_op};
@@ -171,12 +201,22 @@ inline __attribute__((always_inline)) void matmul_configure()
     constexpr std::uint32_t next_fidelity_phase = hifi ? 1u : 0u;
     // matmul_next_rows: SrcB and Dest on by one MVMUL, to the second half of the faces
     set_addr_mod<matmul_next_rows, counter_stay, down_one_mvmul, down_one_mvmul>();
-    // matmul_next_in1_face: SrcA to in1's next face; SrcB back to the start of its face; Dest on to the next output face
-    set_addr_mod<matmul_next_in1_face, in1_next_face, counter_to_cr, down_one_mvmul>();
-    // matmul_next_in0_face: SrcA back to its CR face; SrcB (and its CR) one face row down; Dest on to the bottom output faces
-    set_addr_mod<matmul_next_in0_face, counter_to_cr, in0_next_face_row, down_one_mvmul>();
-    // matmul_second_k_half: SrcA to in1 face 2 (transposed: Src face 1), SrcB to in0 face 1 (both through CR); Dest back to the tile's first row
-    set_addr_mod<matmul_second_k_half, in1_second_half, in0_second_half, counter_to_cr>();
+    if constexpr (tiny)
+    {
+        // matmul_next_in1_face: SrcA to in1's next face; SrcB stays on in0's face; Dest on to output face 1 (16 rows)
+        set_addr_mod<matmul_next_in1_face, one_face_on, counter_stay, one_face_on>();
+        // matmul_second_k_half: SrcA to in1 face 2; SrcB to in0 face 1 (row 16); Dest back to the tile's first row
+        set_addr_mod<matmul_second_k_half, one_face_on, one_face_on, counter_to_cr>();
+    }
+    else
+    {
+        // matmul_next_in1_face: SrcA to in1's next face; SrcB back to the start of its face; Dest on to the next output face
+        set_addr_mod<matmul_next_in1_face, in1_next_face, counter_to_cr, down_one_mvmul>();
+        // matmul_next_in0_face: SrcA back to its CR face; SrcB (and its CR) one face row down; Dest on to the bottom output faces
+        set_addr_mod<matmul_next_in0_face, counter_to_cr, in0_next_face_row, down_one_mvmul>();
+        // matmul_second_k_half: SrcA to in1 face 2 (transposed: Src face 1), SrcB to in0 face 1 (both through CR); Dest back to the tile's first row
+        set_addr_mod<matmul_second_k_half, in1_second_half, in0_second_half, counter_to_cr>();
+    }
     // matmul_phase_end: SrcA and SrcB to 0, Dest back to the tile's first row (its CR), and the next fidelity phase
     set_addr_mod<matmul_phase_end, counter_clear, counter_clear, counter_to_cr, next_fidelity_phase>();
     // matmul_tile_end: SrcA and SrcB to 0, Dest's CR (and Dest) on to the run's next output tile, the fidelity phase to 0
@@ -188,29 +228,45 @@ inline __attribute__((always_inline)) void matmul_configure()
     constexpr auto release_streamed = hifi ? hal::fpu::SourceRelease::None : (P.reuse_in0 ? hal::fpu::SourceRelease::SrcA : hal::fpu::SourceRelease::SrcB);
     constexpr std::uint32_t k_halves_per_tile = faces_per_face_row; // in0's two K faces (in1's two K face rows)
     constexpr std::uint32_t mvmuls_per_tile   = P.num_faces * (P.face_r_dim / rows_per_fpu_op) * k_halves_per_tile;
-    static_assert(mvmuls_per_tile == matmul_tile_replay.count, "the replay below records 16 MVMULs: 4 output faces x 2 MVMULs of 8 rows x 2 K halves");
-    hal::replay::record<matmul_tile_replay>(
-        []
-        {
-            // First K half: output faces 0, 1 (top), then 2, 3 (bottom), two MVMULs (16 rows) each.
-            matmul_mvmul<matmul_next_rows>();
-            matmul_mvmul<matmul_next_in1_face>();
-            matmul_mvmul<matmul_next_rows>();
-            matmul_mvmul<matmul_next_in0_face>();
-            matmul_mvmul<matmul_next_rows>();
-            matmul_mvmul<matmul_next_in1_face>();
-            matmul_mvmul<matmul_next_rows>();
-            matmul_mvmul<matmul_second_k_half>();
-            // Second K half, accumulated onto the same four faces.
-            matmul_mvmul<matmul_next_rows>();
-            matmul_mvmul<matmul_next_in1_face>();
-            matmul_mvmul<matmul_next_rows>();
-            matmul_mvmul<matmul_next_in0_face>();
-            matmul_mvmul<matmul_next_rows>();
-            matmul_mvmul<matmul_next_in1_face>();
-            matmul_mvmul<matmul_next_rows>();
-            matmul_mvmul<last_recorded, release_streamed>();
-        });
+    if constexpr (tiny)
+    {
+        // A tiny in0: in0 face 0 times in1 faces 0, 1, then in0 face 1 times in1 faces 2, 3 (file comment).
+        static_assert(matmul_tile_replay<P>.count == faces_per_face_row * k_halves_per_tile, "the replay below records 4 MVMULs: 2 output faces x 2 K halves");
+        hal::replay::record<matmul_tile_replay<P>>(
+            []
+            {
+                matmul_mvmul<matmul_next_in1_face>();
+                matmul_mvmul<matmul_second_k_half>();
+                matmul_mvmul<matmul_next_in1_face>();
+                matmul_mvmul<last_recorded, release_streamed>();
+            });
+    }
+    else
+    {
+        static_assert(mvmuls_per_tile == matmul_tile_replay<P>.count, "the replay below records 16 MVMULs: 4 output faces x 2 MVMULs of 8 rows x 2 K halves");
+        hal::replay::record<matmul_tile_replay<P>>(
+            []
+            {
+                // First K half: output faces 0, 1 (top), then 2, 3 (bottom), two MVMULs (16 rows) each.
+                matmul_mvmul<matmul_next_rows>();
+                matmul_mvmul<matmul_next_in1_face>();
+                matmul_mvmul<matmul_next_rows>();
+                matmul_mvmul<matmul_next_in0_face>();
+                matmul_mvmul<matmul_next_rows>();
+                matmul_mvmul<matmul_next_in1_face>();
+                matmul_mvmul<matmul_next_rows>();
+                matmul_mvmul<matmul_second_k_half>();
+                // Second K half, accumulated onto the same four faces.
+                matmul_mvmul<matmul_next_rows>();
+                matmul_mvmul<matmul_next_in1_face>();
+                matmul_mvmul<matmul_next_rows>();
+                matmul_mvmul<matmul_next_in0_face>();
+                matmul_mvmul<matmul_next_rows>();
+                matmul_mvmul<matmul_next_in1_face>();
+                matmul_mvmul<matmul_next_rows>();
+                matmul_mvmul<last_recorded, release_streamed>();
+            });
+    }
 
     reset_math_counters();
 }
@@ -256,14 +312,14 @@ inline __attribute__((always_inline)) void matmul_k_step(std::uint32_t dest_row,
 #pragma GCC unroll 4
                 for (std::uint32_t phase = 0; phase + 1 < matmul_phases(P); phase++)
                 {
-                    hal::replay::run<matmul_tile_replay>();
+                    hal::replay::run<matmul_tile_replay<P>>();
                 }
-                hal::replay::run<matmul_tile_replay_but_last>();
+                hal::replay::run<matmul_tile_replay_but_last<P>>();
                 matmul_mvmul<matmul_tile_end, release_streamed>();
             }
             else
             {
-                hal::replay::run<matmul_tile_replay>(); // its last MVMUL is the tile's last
+                hal::replay::run<matmul_tile_replay<P>>(); // its last MVMUL is the tile's last
             }
         }
         // The reused tile is done: release its bank. After the K step's last run Dest and its CR go back to 0.

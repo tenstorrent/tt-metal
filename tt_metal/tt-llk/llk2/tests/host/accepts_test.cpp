@@ -170,6 +170,37 @@ REFUSED(storage, pack_op, a24, a24, pack_modifiers {});
 REFUSED(shapes, pack_op, d24, r14, pack_modifiers {});
 REFUSED(modifiers, pack_op, d24, a24, pack_modifiers {.untilize = true});
 
+// tiny tiles (llk2.ext.tiny_tiles, unit U15): matmul of one row of 1x32 in0 tiles by 32x32 in1, into 32x32 Dest tiles;
+// pack of 32x32 Dest tiles to 1x32 L1 tiles (row 0)
+inline constexpr const auto& v14     = l1_spec<1, 128, DataFormat::Float16_b, 1, 32>; // [1, 4] tiles of 1x32
+inline constexpr const auto& v24     = l1_spec<2, 128, DataFormat::Float16_b, 1, 32>; // [2, 4]: two tile rows
+inline constexpr const auto& v14_4r  = l1_spec<4, 128, DataFormat::Float16_b, 4, 32>; // [1, 4] tiles of 4x32
+inline constexpr const auto& w43t    = l1_spec<4, 96, DataFormat::Float16_b, 1, 32>;  // [4, 3] tiles of 1x32
+inline constexpr const auto& o13t    = l1_spec<1, 96, DataFormat::Float16_b, 1, 32>;  // [1, 3] tiles of 1x32
+inline constexpr const auto& o12t    = l1_spec<1, 64, DataFormat::Float16_b, 1, 32>;  // [1, 2]
+inline constexpr const auto& v14_b8  = l1_spec<1, 128, DataFormat::Bfp8_b, 1, 32>;    // block-float 1x32
+inline constexpr const auto& v14_b4  = l1_spec<1, 128, DataFormat::Bfp4_b, 1, 32>;
+inline constexpr const auto& o13t_b8 = l1_spec<1, 96, DataFormat::Bfp8_b, 1, 32>;
+inline constexpr const auto& d13     = dst_spec<32, 96, kernel_dest_format>;            // [1, 3] Dest tiles
+inline constexpr const auto& d13t    = dst_spec<1, 96, kernel_dest_format, 1, 32>;      // [1, 3] tiny Dest tiles
+inline constexpr const auto& cols_v14 = runtime_cols<v14>;
+inline constexpr const auto& rows_b43 = runtime_rows<b43>;
+ACCEPTED(matmul_op, v14, b43, matmul_modifiers {});
+ACCEPTED(matmul_op, cols_v14, rows_b43, matmul_modifiers {}); // a run-time K
+static_assert(equal(resolved<matmul_op, v14, b43, matmul_modifiers {}>.config.result.shape.sizes, d13.shape.sizes), "a tiny in0 gives 32x32 Dest tiles");
+REFUSED(tiles, matmul_op, v14, b43, matmul_modifiers {.transpose_in1 = true});
+REFUSED(tiles, matmul_op, v24, b43, matmul_modifiers {});    // tiny in0 of two tile rows
+REFUSED(tiles, matmul_op, v14_4r, b43, matmul_modifiers {}); // 4x32 tiles
+REFUSED(tiles, matmul_op, a24, w43t, matmul_modifiers {});   // tiny in1
+REFUSED(tiles, matmul_op, v14_b8, b43, matmul_modifiers {}); // block-float tiny in0 (verification F1)
+REFUSED(tiles, matmul_op, v14_b4, b43, matmul_modifiers {});
+ACCEPTED(pack_op, d13, o13t, pack_modifiers {});
+ACCEPTED(pack_op, d13, o13t, pack_modifiers {.relu = true});
+REFUSED(modifiers, pack_op, d13, o13t, pack_modifiers {.l1_acc = Toggle::On});
+REFUSED(tiles, pack_op, d13, o13t_b8, pack_modifiers {}); // block float 1x32
+REFUSED(tiles, pack_op, d13t, o13t, pack_modifiers {});   // tiny Dest tiles
+REFUSED(shapes, pack_op, d13, o12t, pack_modifiers {});   // another tile grid
+
 // read_value: its rule is an accepts without an OpApi (no unit runs, so no OpConfig, Work or Plan).
 inline constexpr const auto& front = owned_by<t11, Thread::Unpack, Exu::Unpacker>; // a tensor at a buffer's front
 static_assert(read_value_accepts<std::uint32_t>(front).all());

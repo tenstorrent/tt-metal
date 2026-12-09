@@ -18,7 +18,8 @@
 //                                                        // the same two, chosen by the argument
 //
 // Packs every tile of src: tile i of src (row-major) to tile i of dst. src and dst have the same shape (tile grid
-// and 32x32 tiles); dst is dense in L1 and its address is the byte address of its first tile. The packer converts
+// and 32x32 tiles), or dst has 1x32 tiles and takes row 0 of each of src's 32x32 tiles (tiny tiles, resolver/pack.h);
+// dst is dense in L1 and its address is the byte address of its first tile. The packer converts
 // from the Dest format to dst's format; which conversions it can do, and which formats L1 can accumulate in
 // (Float32, Float16_b, Float16), are checked at compile time (resolver/pack.h).
 //
@@ -72,14 +73,15 @@ inline __attribute__((always_inline)) auto pack(const Tensor<Dst, RD>& src, cons
 {
     constexpr const Accepts& ok = accepted_parts<pack_op, Dst, O, Mods>;
     static_assert(ok.storage, "pack reads Dest and writes L1");
-    static_assert(ok.tiles, "pack takes 32x32 tiles. Not ported: other tile sizes");
+    static_assert(ok.tiles, "pack takes 32x32 tiles, or 32x32 Dest tiles to 1x32 L1 tiles (row 0, a 16- or 32-bit format). Not ported: other tile sizes");
     static_assert(ok.shapes, "pack takes src and dst of the same shape; with sum_tiles dst is one tile");
     static_assert(ok.layout, "pack takes a whole Dest tensor and a dense L1 tensor. Not ported: a window of a wider tensor as dst");
     static_assert(
         ok.formats,
         "pack takes a Dest format of the kernel's Dest mode (Float32 or Int32 with a 32-bit Dest, else Float16_b, Float16 or UInt16) and an L1 format the "
         "packer can convert it to");
-    static_assert(ok.modifiers, "pack adds into L1 (l1_acc On or Runtime, or sum_tiles) only in Float32, Float16_b or Float16. Not ported: untilize");
+    static_assert(
+        ok.modifiers, "pack adds into L1 (l1_acc On or Runtime, or sum_tiles) only in Float32, Float16_b or Float16, and not into 1x32 tiles. Not ported: untilize");
     static_assert(
         ok.runtime,
         "pack takes a run-time size as tile rows, or as the tile columns of one tile row: src's, as the op that wrote it returned it, and then also dst's "

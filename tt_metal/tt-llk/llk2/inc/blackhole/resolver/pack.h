@@ -25,7 +25,12 @@
 // Dest: the harness passes the block format (Bfp8_b), pack passes what Dest holds (Float16_b). Both are conversions
 // the packer supports.
 //
-// Not ported: untilize, tiles other than 32x32, a window of a wider tile grid as dst (several tile rows of some of a
+// Tiny tiles (llk2.ext.tiny_tiles: the ql2 matvec's 1x32 output tiles). dst may be of 1x32 tiles while src keeps
+// 32x32 Dest tiles, as a matmul of a tiny in0 writes them (resolver/matmul.h): each Dest tile's row 0 goes to its L1
+// tile (faces 0 and 1, one row each), the other rows are not read. The same tile grid; dst in a format of 16 or 32
+// bits (no block float), no L1 accumulation and no sum_tiles.
+//
+// Not ported: untilize, other tile sizes, a window of a wider tile grid as dst (several tile rows of some of a
 // tensor's tile columns: PackPlan has no tile-row step).
 
 #pragma once
@@ -144,21 +149,36 @@ constexpr Dims pack_sum_sizes(Dims d)
     return d;
 }
 
+/// dst takes row 0 of each 32x32 Dest tile of src: dst of 1x32 tiles (file comment, "Tiny tiles").
+constexpr bool pack_tiny_shape(const Spec& src, const Spec& dst)
+{
+    return has_default_tiles(src.shape) && tile_height(dst.shape) == 1 && tile_width(dst.shape) == default_tile_dim;
+}
+
+/// A tiny dst pack accepts: pack_tiny_shape, in a format of 16 or 32 bits (no block float).
+constexpr bool pack_tiny_dst(const Spec& src, const Spec& dst)
+{
+    return pack_tiny_shape(src, dst) && datum_bits(dst.format) >= 16 && !llk::is_bfp(dst.format);
+}
+
 /// accepts: see the file comment.
 constexpr Accepts pack_accepts(const Spec& src, const Spec& dst, const pack_modifiers& mods, const KernelSettings& settings)
 {
     const bool storage = src.storage == Storage::Dest && dst.storage == Storage::L1;
-    const bool tiles   = has_default_tiles(src.shape);
+    const bool tiny    = pack_tiny_shape(src, dst);
+    const bool tiles   = has_default_tiles(src.shape) && (has_default_tiles(dst.shape) || pack_tiny_dst(src, dst));
     // The same tile grid and tile geometry: Dest tile i (row-major) goes to L1 tile i. With sum_tiles dst is one tile
-    // of that geometry, and every Dest tile goes to it.
-    const bool shapes = mods.sum_tiles ? equal(pack_sum_sizes(src.shape.sizes), dst.shape.sizes) : equal(src.shape.sizes, dst.shape.sizes);
+    // of that geometry, and every Dest tile goes to it. A tiny dst: the same tile grid.
+    const bool same_grid = src.shape.sizes[TileY] == dst.shape.sizes[TileY] && src.shape.sizes[TileX] == dst.shape.sizes[TileX];
+    const bool shapes    = tiny ? same_grid : mods.sum_tiles ? equal(pack_sum_sizes(src.shape.sizes), dst.shape.sizes) : equal(src.shape.sizes, dst.shape.sizes);
     // Dest tiles in Dest's layout and dst dense, both from offset 0.
     const bool layout   = equal(src.shape.strides, dest_strides(src.shape.sizes)) && is_contiguous(dst.shape) && src.shape.offset == 0 && dst.shape.offset == 0;
     const DataFormat in = pack_in_format(src.format, dst.format, settings.dest_fp32);
     const bool formats  = fits_dest_mode(src.format, settings.dest_fp32) && datum_bits(dst.format) != 0 && pack_converts(in, dst.format);
     // sum_tiles adds every tile but the first into L1 whatever l1_acc says, so it needs a format L1 can add as well.
     // untilize: not ported.
-    const bool modifiers = ((mods.l1_acc == Toggle::Off && !mods.sum_tiles) || pack_l1_accumulates(dst.format)) && !mods.untilize;
+    // A tiny dst: neither (not ported).
+    const bool modifiers = ((mods.l1_acc == Toggle::Off && !mods.sum_tiles) || (pack_l1_accumulates(dst.format) && !tiny)) && !mods.untilize;
     // A run-time size (resolver/work_counts.h): tile rows, or the tile columns of one tile row (Dest tile i goes to L1
     // tile i). src, as the op that wrote it returned it, and dst mark the same size; a src that marks none is a whole
     // Dest section of which dst's count is packed. With sum_tiles the count is src's (dst is one tile).
@@ -199,8 +219,8 @@ constexpr Plan pack_plan(const Spec& src, const Spec& dst, const pack_modifiers&
 {
     const PackPlan pack {
         .writes     = dst.format,
-        .face_r_dim = work.face_r_dim,
-        .num_faces  = work.num_faces,
+        .face_r_dim = dst.shape.sizes[DatumY], // dst's tile: src's, or a tiny dst's 1x32 (Dest tiles stay 32x32)
+        .num_faces  = faces_per_tile(dst.shape),
         .tile_bytes = tile_bytes(dst),
         .relu       = mods.relu,
         .l1_acc     = mods.l1_acc,

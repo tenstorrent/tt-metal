@@ -80,6 +80,7 @@ _MUST_NOT_COMPILE = {
     7: "an op of a compile-time size writes a Dest tensor of that size",  # add
     8: "an op of a compile-time size writes a Dest tensor of that size",  # matmul
     9: "reduce writes one tile per tile row of in, a compile-time count",
+    10: "or in0 of one row of 1x32 tiles not of a block-float format",  # matmul, Bfp8_b 1x32 in0 (U15 F1)
 }
 
 _OBJDUMP = _TESTS / "sfpi/compiler/bin/riscv-tt-elf-objdump"

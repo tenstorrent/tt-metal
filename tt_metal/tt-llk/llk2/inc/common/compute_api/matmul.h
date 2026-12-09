@@ -40,7 +40,7 @@ inline __attribute__((always_inline)) auto matmul(const Tensor<A, RA>& in0, cons
     static_assert(Dst.storage == Storage::Dest, "matmul writes Dest");
     constexpr const Accepts& ok = accepted_parts<matmul_op, A, B, Mods>;
     static_assert(ok.storage, "matmul reads in0 and in1 from L1");
-    static_assert(ok.tiles, "matmul takes 32x32 tiles. Not ported: other tile sizes");
+    static_assert(ok.tiles, "matmul takes 32x32 tiles, or in0 of one row of 1x32 tiles not of a block-float format (no transpose_in1). Not ported: other tile sizes");
     static_assert(ok.shapes, "matmul takes in0 [M, K] and in1 [K, N]: in0's tile columns are in1's tile rows");
     static_assert(ok.layout, "matmul takes in0 and in1 contiguous, or as windows of a wider tile grid");
     static_assert(ok.formats, "matmul takes formats the unpacker can write to Src, both float or both integer");
