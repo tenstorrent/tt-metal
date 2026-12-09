@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only check that the SmolVLA vision loader does not silently leave the tower at random init."""
+"""CPU-only check that the SmolVLA vision loader does not silently leave the tower at random init.
+
+Run from the repository root without TTNN:
+    python -m pytest --confcutdir=models/experimental/smolvla/tests models/experimental/smolvla/tests/test_smol_vla_weight_loading.py
+"""
 
 import importlib
 import sys
@@ -41,6 +45,12 @@ def load_vision_weights_strict():
             if not have_ttnn:
                 # Imported against stubs: drop it so later tests never see a module bound to mocks.
                 sys.modules.pop(target, None)
+
+
+@pytest.fixture
+def expect_error():
+    # Standalone runs omit the repository conftest and its fixture.
+    return lambda error, message: pytest.raises(error, match=message)  # allow-pytest.raises: isolated CPU tests
 
 
 PREFIX = "model.vlm_with_expert.vlm.model.vision_model."
