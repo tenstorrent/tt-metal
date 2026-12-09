@@ -43,6 +43,12 @@
 #include "../adaptive_chunk.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/unified_routed_expert_ffn/device/kernels/weight_runs.hpp"
 
+// Under HYB_NS this body is one pass of the hybrid op's merged kernel
+// (hybrid_routed_expert_ffn/device/kernels/hybrid_*.cpp); the namespace keeps the two passes apart.
+#ifdef HYB_NS
+namespace HYB_NS {
+#endif
+
 constexpr uint32_t TILE_HEIGHT = 32;  // allow-redefined-helper: verbatim Quasar copy of the original op
 
 void kernel_main() {
@@ -481,3 +487,7 @@ void kernel_main() {
     // worker multicast and no NoC-1 atomics), so no extra NoC-1 drain is needed
     // here — which is exactly why it is safe beside the fabric CCL ops.
 }
+
+#ifdef HYB_NS
+}  // namespace HYB_NS
+#endif

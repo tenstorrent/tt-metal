@@ -53,10 +53,6 @@ ttnn::Tensor hybrid_routed_expert_moe(
             down_biases->size());
     }
 
-    TT_FATAL(
-        hybrid_token_threshold == 0,
-        "hybrid_token_threshold ({}) must be 0: this copy runs every expert on the unified half",
-        hybrid_token_threshold);
     // A count can never exceed the expert's own region, so a threshold at or above the allocated
     // rows would leave the unified half an empty band -- the op would read the counts and
     // skip every expert. Reject it rather than silently compute nothing.
@@ -70,8 +66,11 @@ ttnn::Tensor hybrid_routed_expert_moe(
     const uint32_t m_tiles = (max_dispatched_tokens_per_expert + 31) / 32;
 
     // x and the output are separate accessors, so the TILE path writes back into x and the ROW_MAJOR path into
-    // a bfloat8_b TILE buffer, without seeding the output with a copy of x -- a second dispatch.
+    // a bfloat8_b TILE buffer, without seeding the output with a copy of x -- a second dispatch. The fused pass
+    // refuses to write into its own activations -- its readers can overlap the output writeback -- so whenever it
+    // runs, the TILE path takes a distinct output too and both passes read the pristine x.
     const bool x_is_row_major = dispatched_buffer.layout() == tt::tt_metal::Layout::ROW_MAJOR;
+    const bool fused_pass_runs = hybrid_token_threshold > 0;
     ttnn::Tensor output = dispatched_buffer;
     if (x_is_row_major) {
         output = ttnn::empty(
@@ -80,6 +79,23 @@ ttnn::Tensor hybrid_routed_expert_moe(
             tt::tt_metal::Layout::TILE,
             dispatched_buffer.device(),
             tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM});
+    } else if (fused_pass_runs) {
+        output = ttnn::empty(
+            dispatched_buffer.logical_shape(),
+            dispatched_buffer.dtype(),
+            dispatched_buffer.layout(),
+            dispatched_buffer.device(),
+            dispatched_buffer.memory_config());
+    }
+
+    // The L1 both passes' DFBs are laid over when the fused pass runs, reserved on every worker core for this call
+    // and released when it returns, after the program is enqueued.
+    std::optional<tt::tt_metal::experimental::SRAMArena> l1_arena;
+    if (fused_pass_runs) {
+        l1_arena.emplace(tt::tt_metal::experimental::SRAMArena::allocate(
+            *dispatched_buffer.device(),
+            tt::tt_metal::experimental::LockstepSRAMArenaProperties{
+                .per_bank_size = hybrid_l1_arena_bytes(*dispatched_buffer.device())}));
     }
 
     using OperationType = HybridRoutedExpertFfnDeviceOperation;
@@ -92,7 +108,9 @@ ttnn::Tensor hybrid_routed_expert_moe(
             .fuse_bias = has_bias,
             .compute_kernel_config = compute_kernel_config.has_value()
                                          ? std::optional<ttnn::DeviceComputeKernelConfig>(*compute_kernel_config)
-                                         : std::nullopt},
+                                         : std::nullopt,
+            .hybrid_token_threshold = hybrid_token_threshold,
+            .l1_arena = l1_arena.has_value() ? &*l1_arena : nullptr},
         OperationType::tensor_args_t{
             .x = dispatched_buffer,
             .gate_projs = gate_projs,

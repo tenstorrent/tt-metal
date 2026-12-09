@@ -23,10 +23,11 @@ void bind_hybrid_routed_expert_ffn(nb::module_& mod) {
     ttnn::bind_function<"hybrid_routed_expert_moe", "ttnn.experimental.quasar.deepseek_prefill.">(
         mod,
         R"doc(
-        The routed expert on the unified implementation, in ONE dispatch.
+        The routed expert in ONE dispatch, on both implementations.
 
-        hybrid_token_threshold must be 0: this copy runs every expert on the unified half and
-        rejects the fused half.
+        hybrid_token_threshold is the model's measured split, applied per expert against the
+        device-resident token counts: at or below it an expert runs on moe_fused_swiglu, above it on
+        the unified implementation. Zero leaves every expert on the unified one.
         )doc",
         &hybrid_routed_expert_moe,
         nb::arg("dispatched_buffer").noconvert(),
