@@ -332,13 +332,15 @@ struct Routing2DCodec {
     // One-hot per output port; bits 0..4 intentionally match eth_chan_directions so the action bit
     // for a direction is (1 << direction). Bit 5 requests local delivery at the current chip.
     // Bits 6..7 are reserved and remain zero in codec-generated maps.
-    static constexpr uint8_t ACTION_EAST = 0b00000001;
-    static constexpr uint8_t ACTION_WEST = 0b00000010;
-    static constexpr uint8_t ACTION_NORTH = 0b00000100;
-    static constexpr uint8_t ACTION_SOUTH = 0b00001000;
-    static constexpr uint8_t ACTION_Z = 0b00010000;
-    static constexpr uint8_t ACTION_LOCAL_DELIVER = 0b00100000;
-    static constexpr uint8_t ACTION_ETH_MASK = 0b00011111;
+    enum ActionBit : uint8_t {
+        ACTION_EAST = 0b00000001,
+        ACTION_WEST = 0b00000010,
+        ACTION_NORTH = 0b00000100,
+        ACTION_SOUTH = 0b00001000,
+        ACTION_Z = 0b00010000,
+        ACTION_LOCAL_DELIVER = 0b00100000,
+    };
+    static constexpr uint8_t ACTION_ETH_MASK = ACTION_EAST | ACTION_WEST | ACTION_NORTH | ACTION_SOUTH | ACTION_Z;
 
     static constexpr uint8_t action_bit(eth_chan_directions dir) { return static_cast<uint8_t>(1u << dir); }
 
