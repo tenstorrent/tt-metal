@@ -33,6 +33,12 @@ Coordinator update of 19:15 EST 12-08: yyz2-c31u02 counts as usable for CPU-only
   (undo `ssh yyz2-c31u02 rm -rf /mnt/raid/smarton/fasth3-t1536`, expires in 3 d), stages, launches, notes each
   kept forward and fetches the clip to `/home/smarton/fasth3/data/t1536/ref-bf16-s42`.
 
+- 19:26 EST: staged and launched on yyz2-c31u02; ledger entry #8342; notes to Quad, tt-buddy and sulphur queued;
+  the chain wrote `FIRST: render on yyz2-c31u02 since 19:26 EST 12-08, cores 16-31 ..., ETA 23:56 EST 12-08`.
+  At 19:28 EST the set-up had built its venv, fetched the H3 parts and was fetching the Flash weights.
+- Hand-off `waiting`, `retry_when` `bash tt-project/t1536/probe1536.sh
+  /home/smarton/fasth3/tt-metal/tt-project/state/runs/5891/go1536.rc`.
+
 ### If the box is taken for the repair
 
 The chain ends with `started/FAILED` (job gone without an exit code, or no route). Then: fetch what forwards can
