@@ -20,7 +20,10 @@ void kernel_main() {
     Noc noc;
     Semaphore<> ready(sem::ready);
     partial.wait_front(2);
-    // Identical per-core DFB placement; each peer owns one disjoint pair on the root.
+    // One work unit binds this DFB across all cores at a common L1 address. Each launch starts
+    // with an empty gather and publishes it exactly once; reserve_back waits for space, it does
+    // not allocate or move it. Peers can fill their disjoint slots before the root reserves.
+    // The next launch on this ordered sub-device cannot GO until the previous workers finish.
     if (shard == 0) {
         gathered.reserve_back(2 * shards);
     }

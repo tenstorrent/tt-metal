@@ -11,6 +11,7 @@ import ttnn
 from tests.ttnn.utils_for_testing import assert_numeric_metrics
 from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0
 from tests.ttnn.unit_tests.operations.reduce.test_reduction import enabled_program_cache
+from tests.ttnn.unit_tests.operations.reduce.reduction_graph_utils import assert_width_shard_placement
 
 
 @pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16, ttnn.bfloat8_b])
@@ -132,6 +133,7 @@ def test_fp32_width_shard_statistics(device, enabled_program_cache, shards):
     data = ttnn.from_torch(values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
     one_core = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
     for torch_op, tt_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
+        assert_width_shard_placement(device, data, shards, tt_op)
         for correction in (False, True):
             for scalar in (1.0, -1.5):
                 kwargs = dict(dim=-1, keepdim=True, correction=correction, scalar=scalar)
@@ -154,6 +156,7 @@ def test_fp32_width_shard_var_std_outlier_position(device, width, base):
         values[row::4, col] = 0
     data = ttnn.from_torch(values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
     for torch_op, tt_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
+        assert_width_shard_placement(device, data, 8, tt_op)
         ref = torch_op(values.double(), dim=-1, keepdim=True, correction=0)
         actual = ttnn.to_torch(tt_op(data, dim=-1, keepdim=True, correction=False)).double()
         torch.testing.assert_close(actual, ref, rtol=2e-5, atol=0)
