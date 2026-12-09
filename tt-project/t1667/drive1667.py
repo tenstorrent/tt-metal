@@ -8,7 +8,7 @@ video-with-sound reference, seed 44, bucketed (MINIMAX_H3_DYNAMIC_LENGTH=0 comes
   arm new = the tree's ladder:                                                            rung 212992
 The arm counts only if the pipeline's own log line "packed sequence N -> bucket R" shows that rung.
 
-Run by job1667.sh (copied next to the tree's MiniMax-H3 tests). Environment: T1667_ROOT, T1667_ARM (old|new),
+Run by job1667.sh (copied next to the tree's MiniMax-H3 tests). Environment: T1667_ROOT, T1667_ARM (old|new|timing),
 T1667_SHA, T1667_DEADLINE (epoch), T1667_STOP_FILE, T1667_EX (ref.mp4, prompt.txt), T1667_ADAPTERS,
 T1667_BROKER_JOB; optional T1667_BUILD (1: a missing weight leaf is converted and written, resumably, and that job
 renders nothing), T1667_NEED (seconds that must be left before the clip starts).
@@ -21,6 +21,7 @@ opens. No warm-up clip; between steps this file only appends one tuple to a list
 
 import _thread
 import faulthandler
+import gc
 import hashlib
 import json
 import os
@@ -245,6 +246,95 @@ def _sections(events, t_call):
     return total, marks
 
 
+TIMING_STEPS = int(os.environ.get("T1667_TIMING_STEPS", "4"))
+
+
+class _Enough(Exception):
+    """Raised from the step event once an arm of the timing job has its steps: the call ends there."""
+
+
+def _timing(mesh_device, pipeline, prompt, ref, out, tree_ladder):
+    """T1667_ARM=timing: both rungs in one process of one job. The first TIMING_STEPS denoise steps of the same
+    request, the old rung first, then the new one; the arm is switched by the pipeline's ladder, which is read at
+    each call. Nothing is decoded: the step event ends the call. A row per arm is written as soon as it is read."""
+    pat = r"packed sequence (\d+) -> bucket (\d+)"
+    ladders = {"old": tuple(r for r in tree_ladder if r != NEW_RUNG), "new": tuple(tree_ladder)}
+    draw0, rows = pm.draw_request_latents, []
+    for arm in ("old", "new"):
+        left = DEADLINE - time.time() if DEADLINE else None
+        if rows and left is not None and left < rows[0]["whole_s"] + 25:
+            why = f"arm new needs about {rows[0]['whole_s']:.0f} s, {left:.0f} s left: one arm only, send the job again"
+            _write_json(out / "stopped", {"when": time.strftime("%F %T"), "note": why})
+            logger.warning(f"T1667 timing stopped: {why}")
+            return
+        pipeline.bucket_ladder = ladders[arm]
+        st, lines, events = {}, [], []
+
+        def sink_fn(m):
+            s = m.record["message"] if hasattr(m, "record") else str(m)
+            if "T1667 " not in s and len(lines) < 60 and any(k in s for k in ("packed sequence", "ref2va", "bucket")):
+                lines.append(s.rstrip()[:300])
+
+        def draw(*a, **kw):
+            res = draw0(*a, **kw)
+            cond, video, audio = res
+            st["noise_sha256"] = {"condition": _sha(cond), "video": _sha(video), "audio": _sha(audio)}
+            return res
+
+        def on_event(ev):
+            kind = type(ev).__name__
+            events.append((kind, getattr(ev, "name", None) or getattr(ev, "step", None), time.time()))
+            if kind == "DenoiseStep" and sum(k == "DenoiseStep" for k, _, _ in events) >= TIMING_STEPS:
+                raise _Enough()
+
+        sink = logger.add(sink_fn, level="INFO")
+        pm.draw_request_latents = draw
+        entries0, load_start = mesh_device.num_program_cache_entries(), _load1()
+        logger.info(f"T1667 timing {arm} starts: rung {RUNGS[arm]}, {TIMING_STEPS} steps, load {load_start}")
+        t_call = time.time()
+        try:
+            pipeline(prompt, seed=SEED, on_event=on_event, num_frames=FRAMES, height=HEIGHT, width=WIDTH, references=[ref])
+            raise RuntimeError(f"T1667 timing: arm {arm} ran a whole clip, the step event did not end the call")
+        except _Enough:
+            pass
+        finally:
+            pm.draw_request_latents = draw0
+            logger.remove(sink)
+        t_end = time.time()
+        gc.collect()
+        step_t = [t for kind, _, t in events if kind == "DenoiseStep"]
+        den0 = next((t for kind, what, t in events if kind == "SectionStart" and what == "denoising"), None)
+        steps = [] if den0 is None else [round(b - a, 3) for a, b in zip([den0] + step_t[:-1], step_t)]
+        packed = [[int(g) for g in m.groups()] for s in lines for m in [re.search(pat, s)] if m]
+        steady = steps[1:]
+        why = []
+        if len(steps) != TIMING_STEPS:
+            why.append(f"{len(steps)} step times, {TIMING_STEPS} expected (denoising start seen: {den0 is not None})")
+        if not packed or any(p[1] != RUNGS[arm] for p in packed):
+            why.append(f"rung {packed}, the arm's is {RUNGS[arm]}")
+        row = {"kind": "timing", "rung_arm": arm, "rung_expected": RUNGS[arm], "packed_lines": packed, "steps_s": steps,
+               "step1_s": steps[0] if steps else None, "steady_n": len(steady),
+               "steady_mean_s": round(sum(steady) / len(steady), 4) if steady else None,
+               "before_denoise_s": None if den0 is None else round(den0 - t_call, 2), "whole_s": round(t_end - t_call, 2),
+               "load1_start": load_start, "load1_end": _load1(),
+               "program_cache_entries": [entries0, mesh_device.num_program_cache_entries()],
+               "noise_sha256": st.get("noise_sha256"), "commit": SHA, "seed": SEED, "num_frames": FRAMES,
+               "counts": not why, "why_not": why, "lines": lines[:12]}  # fmt: skip
+        _append("rows.jsonl", row)
+        logger.info(f"T1667 timing {arm}: " + json.dumps(row, default=str)[:1200])
+        if why:
+            raise RuntimeError(f"T1667 timing arm {arm} does not count: {why}")
+        rows.append(row)
+    old, new = rows
+    same = old["packed_lines"][0][0] == new["packed_lines"][0][0] and old["noise_sha256"] == new["noise_sha256"]
+    saving = round(old["steady_mean_s"] - new["steady_mean_s"], 4)
+    keys = ("steps_s", "step1_s", "steady_mean_s", "steady_n", "packed_lines", "load1_start", "load1_end", "whole_s")
+    done = {"kind": "timing", "commit": SHA, "broker_job": BROKER_JOB, "steps": TIMING_STEPS, "same_request": same,
+            "saving_s_a_step": saving, "old": {k: old[k] for k in keys}, "new": {k: new[k] for k in keys}}  # fmt: skip
+    _write_json(out / "done", done)
+    logger.info("T1667 timing done: " + json.dumps(done, default=str))
+
+
 def _run(mesh_device):
     out = _out()
     adapter = ADAPTERS / ADAPTER_FILE
@@ -329,7 +419,7 @@ def _run(mesh_device):
         ("audio shift", float(pipeline.audio_shift) != AUDIO_SHIFT),
         ("task", pipeline.task != "ref2va"),
         ("dynamic length is on", bool(pipeline.dynamic_length)),
-        ("the arm's ladder", (NEW_RUNG in ladder) != (ARM == "new") or not set(tree_ladder) - {NEW_RUNG} <= set(ladder))) if bad]  # fmt: skip
+        ("the arm's ladder", (NEW_RUNG in ladder) != (ARM != "old") or not set(tree_ladder) - {NEW_RUNG} <= set(ladder))) if bad]  # fmt: skip
     if wrong:
         raise RuntimeError(f"T1667 the loaded pipeline is not the rule's: {wrong}")
     built = [c["subfolder"] for c in cached if c.get("cache") == "miss"]
@@ -344,6 +434,9 @@ def _run(mesh_device):
         _write_json(out / "stopped", {"when": time.strftime("%F %T"), "build_s": build_s, "note": why})
         logger.warning(f"T1667 {ARM} stopped: {why}")
         return
+
+    if ARM == "timing":
+        return _timing(mesh_device, pipeline, prompt, ref, out, tree_ladder)
 
     # --- the clip, once
     st, lines, events = {}, [], []
@@ -500,8 +593,8 @@ def _stop_gate():
     if COLLECT:
         yield
         return
-    if ARM not in RUNGS:
-        pytest.fail(f"T1667_ARM must be old or new, got {ARM!r}")
+    if ARM not in (*RUNGS, "timing"):
+        pytest.fail(f"T1667_ARM must be old, new or timing, got {ARM!r}")
     if (_out() / "done").exists():
         logger.info(f"T1667 done already: arm {ARM} has its `done`; the device is not opened")
         pytest.skip(f"arm {ARM} is done already")
