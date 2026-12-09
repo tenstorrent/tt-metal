@@ -1,0 +1,43 @@
+RULE of FastH3 task #1661 for one cell: the balanced all-gather matmul pins (to_qkv and ff1) on HyperFlow Flash,
+10 s (243 frames) first + last picture (hedgehog ex4), 6 forwards, dense attention, bucketed path, canvas 768x1344,
+rung 82688 (10336 rows). Written 2026-12-09 13:05 EST, before any job of this cell was submitted by this task.
+No clip of this cell exists: 1633's job for it failed at device open. If BAL shows no class pins at 10336 rows,
+building them is in scope and this rule judges the built pins the same way.
+This file is not rewritten; a change comes as a dated addendum below. It takes RULE-add-1633.txt
+(/home/smarton/fasth3/private/flash/) as its base and differs in one thing: every line is read PER SEED, never as
+a three-seed mean.
+
+JOB. Tree 29a433ebbce3 (ltx-rt 1eb139608025 plus this task's warm-up change; the pins code is ltx-rt's), one lane
+box, both arms in one job under one take of the box's lock, each arm a process of its own, at most 570 s together.
+Seeds 44, 42, 43; one untimed clip first in each arm. Same start noise per seed (noise_sha256 equal; a seed whose
+noise differs is not a row).
+  B   = as served: MINIMAX_H3_AGMM_MODE unset. The gate turns this canvas down, so it reads the table pins.
+  BAL = MINIMAX_H3_AGMM_MODE=balanced: class pins on to_qkv and ff1 (the pins a landed gate would give this cell;
+        each arm logs its pins, and BAL counts only if its log shows class pins at 10336 rows).
+
+GAIN LINE. Call seconds of the timed clips, BAL against B of the same job, per seed and as their mean: the cell
+lands only with 0.10 s or more saved a clip on the mean and no seed slower than B. Each seconds row carries the
+1-minute host load.
+
+PICTURE LINES, BAL against B's clip of the same seed, one export for both (raw x264 veryfast crf 17 mbtree=0 from
+the job's lossless frames), at RULE.txt's thresholds as RULE-add-1633.txt gives them for fl10:
+  1 flicker (static_text and static_leaves) at most 1.03 x B;   2 pulse not higher than B;
+  3 held frames not higher than B;   4 fur at frames 8, 24, 120 not lower by 0.10 or more;
+  5 eyes not lower by 0.10 or more;   6 luma within 1.0 grey of B at frames 0, 8, 24, 120;
+  7 last frame and frame 0 PSNR not more than 1.0 dB under B.
+  BACKGROUND: bgstab.py ratio_own of BAL over B (B = dense full-resolution steps, the same seed) at most 1.100.
+  KNOWN DEFECTS: camera sway max shift not more than 2 px over B's; luma against the start picture at frames 8, 24,
+  120 not more than 1.0 grey darker than B.
+  BY EYE (line 9): the pair (table pins left, balanced right, labelled, about 1280 px wide) with the difference
+  video: a seam, tile step, ghost, double subject, haze or repaint that B does not show fails the seed.
+  A crop or mask made for 1344x768 is scaled to this canvas by the same fractions of width and height; a measure
+  that cannot be read on this canvas is said so, and the cell does not land without it.
+VBENCH (through fasth3-score, per seed): subject_consistency and background_consistency of BAL not below B's value
+of the same seed by more than B's seed spread (largest minus smallest of B's three seeds). Read only if every line
+above holds.
+FIRST PASS (posted, decides nothing alone): luma PSNR, latent PCC and audio cosine of BAL against B per seed.
+
+PER SEED. The cell lands only if the gain line holds and every picture, background, known-defect and VBench line
+holds on each of the three seeds. One seed that misses one line: the cell is not landed and keeps the table pins;
+its per-seed table and playable pairs go to the coordinator as a proposal. A cell that lands does so alone, in
+its own commit (gate and test row), after a device run on the landing head; off value MINIMAX_H3_AGMM_MODE=accurate.
