@@ -203,6 +203,16 @@ void require_on_device(const ttnn::Tensor& t, const char* name, const ttnn::Tens
     TT_FATAL(t.device() == q.device(), "{}: {} must be on the same device as q", kOp, name);
 }
 
+// A view has its own Buffer at its owner's address: compare the allocations that own the memory.
+bool same_allocation(const ttnn::Tensor& a, const ttnn::Tensor& b) {
+    const auto& sa = a.device_storage();
+    const auto& sb = b.device_storage();
+    if (!sa.is_root_allocated() || !sb.is_root_allocated()) {
+        return a.buffer() == b.buffer();
+    }
+    return sa.get_root_mesh_buffer().unique_id() == sb.get_root_mesh_buffer().unique_id();
+}
+
 // The kernels find pages from the logical shape. Checked on every call: the program hash ignores tile transposes.
 void require_plain_tiles(const ttnn::Tensor& t, const char* name) {
     TT_FATAL(t.layout() == Layout::TILE, "{}: {} must be TILE layout", kOp, name);
@@ -340,7 +350,7 @@ uint32_t check_rules(
         require_plain_tiles(*output_tensor, "output_tensor");
         // o's shape can be the state's (T = HV = K): its rows would land in state tiles other units still read.
         TT_FATAL(
-            !initial_state.has_value() || output_tensor->buffer() != initial_state->buffer(),
+            !initial_state.has_value() || !same_allocation(*output_tensor, *initial_state),
             "{}: output_tensor must not share initial_state's buffer",
             kOp);
     }
@@ -381,8 +391,7 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
     (void)Bs;
     // o in q's or k's buffer: a slice could read rows another slice of the head has overwritten, so heads stay whole.
     auto config = program_config;
-    if (output_tensor.has_value() &&
-        (output_tensor->buffer() == q_in.buffer() || output_tensor->buffer() == k_in.buffer())) {
+    if (output_tensor.has_value() && (same_allocation(*output_tensor, q_in) || same_allocation(*output_tensor, k_in))) {
         const uint32_t asked_num_slices = config ? config->num_slices.value_or(1u) : 1u;
         TT_FATAL(
             asked_num_slices == 1,
