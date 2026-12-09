@@ -90,7 +90,7 @@ def run(device, gate_t, up_t, variant, reps):
             config=ttnn.WriterConfigDescriptor(),
         ),
         ttnn.KernelDescriptor(
-            kernel_source="tests/tt_metal/tt_metal/test_kernels/compute/routed_expert_glu_sweep.cpp",
+            kernel_source="tests/ttnn/nightly/unit_tests/operations/experimental/moe_block/per_core_routed_expert/kernels/routed_expert_glu_sweep.cpp",
             core_ranges=core,
             compile_time_args=[num_tiles, reps],
             defines=[] if variant == "default" else [("GLU_EXP_DEG", variant[0]), ("GLU_NEWTON", variant[1])],

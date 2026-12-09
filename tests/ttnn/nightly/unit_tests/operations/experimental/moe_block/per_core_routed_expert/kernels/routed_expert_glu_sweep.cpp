@@ -12,7 +12,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/circular_buffer.h"
 
-#include "../../../../../ttnn/cpp/ttnn/operations/experimental/moe_block/per_core_routed_expert/device/kernels/routed_expert_glu.hpp"
+#include "ttnn/operations/experimental/moe_block/per_core_routed_expert/device/kernels/routed_expert_glu.hpp"
 
 void kernel_main() {
     constexpr uint32_t num_tiles = get_compile_time_arg_val(0);
