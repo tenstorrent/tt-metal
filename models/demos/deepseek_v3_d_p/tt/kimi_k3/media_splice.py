@@ -36,21 +36,22 @@ def media_rows_of(reader, hidden: int, refs) -> Callable:
 
     One ``fetch_batch`` for the forward's keys. Each value is copied out before the function
     returns: a reader's view may point into a buffer the next fetch overwrites. Every ref's token
-    count is checked against its value before any device work.
+    count is checked against its value before the copy and before any device work.
     """
-    keys = list(dict.fromkeys(ref.media_key for ref in refs))
-    bufs = reader.fetch_batch([FetchRequest(key) for key in keys])
+    by_key = {}
+    for ref in refs:
+        by_key.setdefault(ref.media_key, []).append(ref)
+    bufs = reader.fetch_batch([FetchRequest(key) for key in by_key])
     values = {}
-    for key, buf in zip(keys, bufs, strict=True):
+    for (key, key_refs), buf in zip(by_key.items(), bufs, strict=True):
         if isinstance(buf, BaseException):
             raise buf
         Header.read(buf)  # validates the kind; image and video blocks have the same row format
-        values[key] = np.copy(embeddings(buf, hidden))
-    for ref in refs:
-        if len(values[ref.media_key]) != ref.num_tokens:
-            raise ValueError(
-                f"{ref}: stored value has {len(values[ref.media_key])} tokens, the ref names {ref.num_tokens}"
-            )
+        rows = embeddings(buf, hidden)
+        for ref in key_refs:
+            if len(rows) != ref.num_tokens:
+                raise ValueError(f"{ref}: stored value has {len(rows)} tokens, the ref names {ref.num_tokens}")
+        values[key] = np.copy(rows)
     return lambda ref: values[ref.media_key]
 
 

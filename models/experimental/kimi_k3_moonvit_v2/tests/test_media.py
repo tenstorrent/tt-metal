@@ -549,7 +549,7 @@ def test_stub_encode_writes_a_video_value_prefill_reads(media, num_frames):
     first = 0
     for count in counts:
         block = memoryview(bytes(buf[:header]) + bytes(buf[header + first * row : header + (first + count) * row]))
-        assert media_format.Header.read(block).kind == "video"
+        assert media_format.Header.read(block).kind == "video" and bytes(block[:16]) == bytes([1]) + bytes(15)
         np.testing.assert_array_equal(media_format.embeddings(block, TEXT_HIDDEN), expected[first : first + count])
         first += count
     assert header + first * row == len(buf)
