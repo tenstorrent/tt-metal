@@ -13,6 +13,9 @@
 #include "api/compute/experimental/sdpa_sub_custom.h"
 #endif
 #include "api/compute/eltwise_binary_sfpu.h"
+#ifdef SDPA_SOFTMAX_SHIFT
+#include "api/compute/eltwise_unary/relu.h"
+#endif
 #include "api/dataflow/circular_buffer.h"
 #include "api/debug/kernel_profiler.hpp"
 
@@ -60,6 +63,22 @@ ALWI void sdpa_pv_mm_setup(
         sdpa_mm_reinit(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim);
     }
 }
+
+#ifdef SDPA_SOFTMAX_SHIFT
+// Init for a plain copy_tile of `cbid` to DST: sdpa_reduce_copy_tile_to_dst_init_short without its transpose within
+// a face. Not copy_init: that sets the Src zero flag to keep, and the no-mop matmul init and reinit that follow do
+// not set it back (the max reduce and the custom subtract, both gone here, used to).
+ALWI void sdpa_copy_tile_to_dst_init_short(uint32_t cbid) {
+    UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+        0 /*transpose*/, false /*transpose within 16x16 face*/, cbid)));
+    MATH((llk_math_eltwise_unary_datacopy_init<
+          DataCopyType::A2D,
+          DST_ACCUM_MODE,
+          BroadcastType::NONE,
+          false,  // is_int_fpu_en
+          PackMode::Default>(cbid)));
+}
+#endif
 
 ALWI void sdpa_matmul_block_no_mop(
     uint32_t in0_cb,
@@ -293,7 +312,7 @@ template <uint32_t sbh_t, uint32_t sbw_t, uint32_t dst_size>
 void salad_correct_fused(
     uint32_t out_in_cb,
     uint32_t sum_in_cb,
-    uint32_t bcast_cb,
+    [[maybe_unused]] uint32_t bcast_cb,
     uint32_t out_out_cb,
     uint32_t sum_out_cb,
     uint32_t ob_q_subblock,
@@ -311,11 +330,19 @@ void salad_correct_fused(
     const uint32_t sum_row_base = sum_q_subblock * tiles_per_row;
     const uint32_t write_row_base = write_q_subblock * tiles_per_row;
 
+    // SDPA_SOFTMAX_SHIFT (see compute_streaming.hpp): no correction factor, so bcast_cb is never filled or read and
+    // the previous output and sum are copied and L1-accumulated as they are.
+#ifdef SDPA_SOFTMAX_SHIFT
+    sdpa_copy_tile_to_dst_init_short(out_in_cb);
+#else
     mul_bcast_cols_init(out_in_cb, bcast_cb);
+#endif
 
     CircularBuffer(out_in_cb).wait_front((ob_q_subblock + 1) * tiles_per_row * tiles_per_column);
     CircularBuffer(sum_in_cb).wait_front((sum_q_subblock + 1) * tiles_per_row);
+#ifndef SDPA_SOFTMAX_SHIFT
     CircularBuffer(bcast_cb).wait_front((ob_q_subblock + 1) * tiles_per_row);
+#endif
 
     constexpr uint32_t last_batch_rem = tiles_per_column % col_batch;
     for (uint32_t col_base = 0; col_base < tiles_per_column; col_base += col_batch) {
@@ -329,12 +356,20 @@ void salad_correct_fused(
         for (uint32_t i = 0; i < tiles_per_row; i++) {
             for (uint32_t j = 0; j < cur_cols; j++) {
                 uint32_t in0_tile_index = (ob_row_base + i) * tiles_per_column + col_base + j;
+#ifdef SDPA_SOFTMAX_SHIFT
+                copy_tile(out_in_cb, in0_tile_index, dst_index++);
+#else
                 mul_tiles_bcast_cols(out_in_cb, bcast_cb, in0_tile_index, ob_row_base + i, dst_index++);
+#endif
             }
         }
         if (fuse_sum_here) {
             for (uint32_t i = 0; i < tiles_per_row; i++) {
+#ifdef SDPA_SOFTMAX_SHIFT
+                copy_tile(sum_in_cb, sum_row_base + i, dst_index++);
+#else
                 mul_tiles_bcast_cols(sum_in_cb, bcast_cb, sum_row_base + i, ob_row_base + i, dst_index++);
+#endif
             }
         }
         tile_regs_commit();
@@ -353,7 +388,11 @@ void salad_correct_fused(
     if constexpr (!can_fuse_last) {
         tile_regs_acquire();
         for (uint32_t i = 0; i < tiles_per_row; i++) {
+#ifdef SDPA_SOFTMAX_SHIFT
+            copy_tile(sum_in_cb, sum_row_base + i, i);
+#else
             mul_tiles_bcast_cols(sum_in_cb, bcast_cb, sum_row_base + i, ob_row_base + i, i);
+#endif
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -484,6 +523,13 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
                 add_binary_tile_init();
                 add_binary_tile(0, 1, 0);
             }
+#ifdef SDPA_SOFTMAX_SHIFT
+            // A row whose logits are all far below the shift sums to exactly 0 (padded Q rows can), and 0 * (1/0)
+            // would be NaN. Lift the sum to a tiny positive value first, so such a row comes out as zeros; real rows
+            // sum to at least about e^-60 and are untouched. 0x0DA24260 is 1e-30f.
+            relu_min_tile_init();
+            relu_min_tile(0 /*dst_index*/, 0x0DA24260u);
+#endif
 #ifdef ARCH_BLACKHOLE
             recip_tile_init();
             MATH((recip_tile(0 /*dst_index*/, VectorMode::C)));

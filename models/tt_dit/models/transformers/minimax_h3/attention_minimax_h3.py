@@ -266,7 +266,11 @@ class MiniMaxH3Attention(Module):
         full_grid = mesh_device.compute_with_storage_grid_size()
         self.full_grid = full_grid
         self.sdpa_worker_grid = (full_grid.x - 1, full_grid.y)  # reserve last column for CCL
-        self._sdpa_program_configs: dict[tuple[int, bool, bool], ttnn.SDPAProgramConfig] = {}
+        self._sdpa_program_configs: dict[tuple, ttnn.SDPAProgramConfig] = {}
+        # Dense ring SDPA only: softmax with this constant shift instead of the row max (SDPAProgramConfig's
+        # `softmax_shift`, with its bound on every row's largest scaled logit). None keeps the row-max pass. Per
+        # block instance: whoever sets it holds the bound for this block's weights.
+        self.softmax_shift: float | None = None
         # QK^T and softmax @ V fidelity: the env flag, else the caller's `sdpa_matmul_fidelity` (None keeps the
         # op's HiFi2). Only the ring joint SDPA path honours it: the exp ring path does not pass it.
         self.sdpa_matmul_fidelity = math_fidelity_from_env("MINIMAX_H3_SDPA_MM_FIDELITY", sdpa_matmul_fidelity)
@@ -494,7 +498,9 @@ class MiniMaxH3Attention(Module):
 
     # ------------------------------------------------------------------ helpers
 
-    def _sdpa_program_config(self, seq_local: int, *, ring: bool, windowed: bool = False) -> ttnn.SDPAProgramConfig:
+    def _sdpa_program_config(
+        self, seq_local: int, *, ring: bool, windowed: bool = False, softmax_shift: float | None = None
+    ) -> ttnn.SDPAProgramConfig:
         """Ring SDPA chunk sizes for a given per-device sequence length.
 
         Measured points come from the sweep in
@@ -522,7 +528,7 @@ class MiniMaxH3Attention(Module):
 
         `windowed` caps k at 256 so the on-device mask CB fits in L1.
         """
-        key = (seq_local, ring, windowed)
+        key = (seq_local, ring, windowed, softmax_shift)
         if key not in self._sdpa_program_configs:
             tile = ttnn.TILE_SIZE
             measured = self.measured_sdpa_chunk_sizes.get(seq_local)
@@ -554,6 +560,7 @@ class MiniMaxH3Attention(Module):
                 exp_approx_mode=False,  # NOTE: False is more correct
                 min_blocked_pack_tiles=2,
                 matmul_math_fidelity=self.sdpa_matmul_fidelity if ring else None,
+                softmax_shift=softmax_shift,
             )
         return self._sdpa_program_configs[key]
 
@@ -983,6 +990,23 @@ class MiniMaxH3Attention(Module):
 
     def _ring_sdpa_program_config(self, seq_local: int) -> ttnn.SDPAProgramConfig:
         """The per-device length's class pin on the dynamic-length path, else the length-keyed table."""
+        shift = self.softmax_shift
         if self._ring_sdpa_configs is None:
-            return self._sdpa_program_config(seq_local, ring=True)
-        return self._ring_sdpa_configs[length_class(seq_local).name]
+            return self._sdpa_program_config(seq_local, ring=True, softmax_shift=shift)
+        name = length_class(seq_local).name
+        pin = self._ring_sdpa_configs[name]
+        if shift is None:
+            return pin
+        # The class pin with the shift added, built once per (class, shift).
+        key = (name, shift)
+        if key not in self._sdpa_program_configs:
+            self._sdpa_program_configs[key] = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=pin.compute_with_storage_grid_size,
+                q_chunk_size=pin.q_chunk_size,
+                k_chunk_size=pin.k_chunk_size,
+                exp_approx_mode=False,
+                min_blocked_pack_tiles=2,
+                matmul_math_fidelity=self.sdpa_matmul_fidelity,
+                softmax_shift=shift,
+            )
+        return self._sdpa_program_configs[key]

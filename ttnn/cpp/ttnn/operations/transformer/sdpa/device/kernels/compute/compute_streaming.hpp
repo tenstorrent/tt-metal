@@ -30,10 +30,36 @@ namespace ring_joint = ttnn::operations::transformer::sdpa::ring_joint;
 // reduce_trigger uses a packer->unpacker semaphore handshake to start the reduce early and skip the
 // input CB wait. Quasar has no such handshake, so it stays disabled there and the normal CB
 // synchronization is kept (see can_reduce_trigger below).
-#ifdef ARCH_QUASAR
+// It serves the max reduce alone, so it is off with SDPA_SOFTMAX_SHIFT too, which has no reduce.
+#if defined(ARCH_QUASAR) || defined(SDPA_SOFTMAX_SHIFT)
 constexpr bool reduce_trigger_supported = false;
 #else
 constexpr bool reduce_trigger_supported = true;
+#endif
+
+// SDPA_SOFTMAX_SHIFT (ring joint SDPA, SDPAProgramConfig::softmax_shift; the float's bit pattern): softmax with a
+// constant shift instead of the row max. The kernel computes exp(scale*q.k - shift) for every logit, so there is no
+// max reduce, no rescale of the running sum and output between K chunks, and no early-reduce handshake. The max CBs
+// keep their reserve/push/pop flow with tiles nobody reads, so the reader and the writer do not change.
+#ifdef SDPA_SOFTMAX_SHIFT
+#ifndef ARCH_BLACKHOLE
+#error "SDPA_SOFTMAX_SHIFT is Blackhole only"
+#endif
+// The approximate exp is i = A*scale*x + (B - C) with A = 256/ln2 (LREG12) and B - C (LREG13), loaded by the exp
+// init in tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_exp.h. Folding the shift into the bias,
+// LREG13 = (B - C) - A*shift, gives exp(scale*x - shift) at no cost per tile. Same three instructions as that init;
+// it must follow every exp_packthread_tile_init of the softmax exp.
+ALWI void sdpa_softmax_shift_load_exp_bias() {
+#ifdef TRISC_PACK
+    constexpr float A = 256.0f * 1.4426950408889634f;
+    constexpr float B_minus_C = 32500.818359375f;
+    constexpr float shift = __builtin_bit_cast(float, static_cast<uint32_t>(SDPA_SOFTMAX_SHIFT));
+    constexpr uint32_t bias = __builtin_bit_cast(uint32_t, B_minus_C - A * shift);
+    TTI_SFPLOADI(0, 0xA, bias & 0xFFFF);
+    TTI_SFPLOADI(0, 0x8, bias >> 16);
+    TTI_SFPCONFIG(0, 13, 0);
+#endif
+}
 #endif
 
 // Each includer of sdpa_streaming_common.hpp sets its own blocked-pack threshold before including it.
@@ -340,7 +366,7 @@ void reduce_c_row_group(
 template <bool profiling_enabled, uint32_t scale_fp32>
 void sub_exp_block_bcast_cols(
     uint32_t inout_cb,
-    uint32_t max_cb,
+    [[maybe_unused]] uint32_t max_cb,
     uint32_t reduce_cb,
     uint32_t cols_in_row,
     uint32_t q_subblock,
@@ -354,11 +380,21 @@ void sub_exp_block_bcast_cols(
 
     {
         MaybeDeviceZoneScopedN(profiling_enabled, "SUB_EXP_BLOCK_INIT");
+#ifdef SDPA_SOFTMAX_SHIFT
+        // No subtract: the logits go to DST as they are and the exp bias carries the shift.
+        sdpa_copy_tile_to_dst_init_short(inout_cb);
+#else
         sub_bcast_cols_init_short_custom(inout_cb, max_cb, tiles_per_column);
+#endif
     }
 
+#ifdef SDPA_SOFTMAX_SHIFT
+    // The max reduce used to wait for this row group; without it the wait is here.
+    CircularBuffer(inout_cb).wait_front((q_subblock + 1) * tiles_per_row * cols_in_row);
+#else
     // inout_cb assumed ready (max_cb was already computed from it)
     CircularBuffer(max_cb).wait_front((q_subblock + 1) * tiles_per_row);
+#endif
 
     tile_regs_acquire();
     {
@@ -366,8 +402,14 @@ void sub_exp_block_bcast_cols(
         uint32_t dst_index = 0;
         for (uint32_t i = 0; i < tiles_per_row; i++) {
             uint32_t in0_tile_index = (max_row_base + i) * cols_in_row + global_col_base;
+#ifdef SDPA_SOFTMAX_SHIFT
+            for (uint32_t j = 0; j < tiles_per_column; j++) {
+                copy_tile(inout_cb, in0_tile_index + j, dst_index + j);
+            }
+#else
             sub_tiles_bcast_cols_custom(
                 inout_cb, max_cb, in0_tile_index, max_row_base + i, dst_index, tiles_per_column);
+#endif
             dst_index += tiles_per_column;
         }
     }
@@ -995,6 +1037,9 @@ static void sdpa_inner_loop_step(
     uint32_t kt_index_offset = 0;
 
     exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
+#ifdef SDPA_SOFTMAX_SHIFT
+    sdpa_softmax_shift_load_exp_bias();
+#endif
 
     // Use KT_stride for cb_qkt_im layout to keep CB pointers aligned across iterations
     CircularBuffer(cb_qkt_im).reserve_back(Sq_chunk_t * KT_stride);
@@ -1197,6 +1242,7 @@ static void sdpa_inner_loop_step(
             MaybeDeviceZoneScopedN(profiling_enabled, "Reduce max");
             CircularBuffer(cur.max).reserve_back(qkt_subblock_h);
             configure_single_tile_pack(cur.max);
+#ifndef SDPA_SOFTMAX_SHIFT
             // Use reduce_trigger to enable early reduce start (before all matmul output is ready).
             // When reduce_trigger=true, the packer signals the unpacker via semaphore after partial output.
             reduce_c_row_group<cb_qkt_im, cb_identity_scale_in, KT_stride>(
@@ -1209,6 +1255,15 @@ static void sdpa_inner_loop_step(
                 reduce_trigger,
                 save_max_cb,
                 overlap_first_half);
+#else
+            // No max is computed: the pushes below hand on tiles nobody reads. The reduce's wait on the previous max
+            // stays, so the pop after this step never runs ahead of whoever fills that CB.
+            if (!is_first_iter) {
+                CircularBuffer(prev.max).wait_front((q_subblock + 1) * qkt_subblock_h);
+            }
+            // The reduce's init also put the Src zero flag back after a mask copy (copy_init sets it to keep).
+            MATH((ckernel::math::_configure_default_zero_flag_state_()));
+#endif
             CircularBuffer(cur.max).push_back(qkt_subblock_h);
             if (save_max_cb != INVALID_CB) {
                 CircularBuffer(save_max_cb).push_back(qkt_subblock_h);
@@ -1460,7 +1515,9 @@ static void sdpa_inner_loop_step(
                         prev.out, prev.sum, cb_exp_max_diff, out_cb, cur.sum, 0, salad_row, w_salad);
                 }
             }
+#ifndef SDPA_SOFTMAX_SHIFT
             CircularBuffer(cb_exp_max_diff).pop_front(sbh);
+#endif
             CircularBuffer(prev.out).pop_front(sbh * vDHt);
             PACK((llk_pack_reconfig_l1_acc(0)));
         };
@@ -1469,7 +1526,11 @@ static void sdpa_inner_loop_step(
         // When Sq_chunk_t is not divisible by qktv_h, the last iteration handles the
         // remainder row(s) with a smaller V matmul height.
         constexpr uint32_t total_v_row_groups = qktv_q_num_subblocks + (has_qktv_remainder ? 1 : 0);
+        // With SDPA_SOFTMAX_SHIFT every K chunk has the same shift, so there is no exp(prev_max - cur_max): the
+        // sub_exp_first_col_blocks calls below go, and salad_correct_fused adds the previous accumulators as they are.
+#ifndef SDPA_SOFTMAX_SHIFT
         exp_packthread_tile_init<EXP_APPROX_MODE>();
+#endif
         for (uint32_t q_subblock = 1; q_subblock < total_v_row_groups; ++q_subblock) {
             MaybeDeviceZoneScopedN(profiling_enabled, "Softmax(Q@KT)@V");
             const bool is_remainder_iter = has_qktv_remainder && (q_subblock == qktv_q_num_subblocks);
@@ -1483,12 +1544,14 @@ static void sdpa_inner_loop_step(
                 is_remainder_iter ? (qktv_q_num_subblocks - pushed_rows) * qktv_h : (q_subblock - pushed_rows);
 
             // SALAD for previous group (always a full group, h=qktv_h)
+#ifndef SDPA_SOFTMAX_SHIFT
             if (!is_first_iter) {
                 CircularBuffer(cb_exp_max_diff).reserve_back(qktv_h);
                 sub_exp_first_col_blocks<profiling_enabled, scale_fp32>(
                     prev.max, cur.max, cb_exp_max_diff, salad_row, qktv_h);
                 CircularBuffer(cb_exp_max_diff).push_back(qktv_h);
             }
+#endif
 
             // V matmul for current row group — cur_h adapts for remainder
             if (is_remainder_iter) {
@@ -1540,10 +1603,12 @@ static void sdpa_inner_loop_step(
                     const uint32_t drain_salad_row =
                         has_qktv_remainder ? (qktv_q_num_subblocks * qktv_h) : (qktv_q_num_subblocks - 1);
 
+#ifndef SDPA_SOFTMAX_SHIFT
                     CircularBuffer(cb_exp_max_diff).reserve_back(drain_h);
                     sub_exp_first_col_blocks<profiling_enabled, scale_fp32>(
                         prev.max, cur.max, cb_exp_max_diff, drain_salad_row, drain_h);
                     CircularBuffer(cb_exp_max_diff).push_back(drain_h);
+#endif
 
                     salad_correct_row(salad_row, w_salad, qktv_h);
                     if (is_last_iter) {
@@ -1594,10 +1659,12 @@ static void sdpa_inner_loop_step(
                 // perform the full SALAD correction (sub_exp + correct) here.
                 if (!is_first_iter) {
                     constexpr uint32_t drain_salad_row = 0;
+#ifndef SDPA_SOFTMAX_SHIFT
                     CircularBuffer(cb_exp_max_diff).reserve_back(drain_h);
                     sub_exp_first_col_blocks<profiling_enabled, scale_fp32>(
                         prev.max, cur.max, cb_exp_max_diff, drain_salad_row, drain_h);
                     CircularBuffer(cb_exp_max_diff).push_back(drain_h);
+#endif
                     salad_correct_row(drain_salad_row, 0, drain_h);
                 }
                 if (is_last_iter) {
