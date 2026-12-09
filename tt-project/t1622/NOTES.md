@@ -80,3 +80,32 @@ Step 4: table (t1584/SHAPES.txt row style), t1611/table1611.py RENDERED map + re
    the 1-minute load from times.json / the job's start line; gap, reconcile and conclusion lines of the spec.
 4. Per-shape table in 1584's row style, RENDERED map of tt-project/t1611/table1611.py + rebuild of SHAPES-72.txt, ROWS note,
    one note to sulphur, obligation receipt o569, undo and close change ledger 8521.
+
+## Run 6243 (woken 07:10 EST 12-09): renders and measures are done; table and notes are left
+
+Done: chain lane1622b (LANE1622 DONE rc=0, 06:53 EST) and post1622 (POST1622 DONE rc=0, 07:10 EST). All four pairs valid
+(expected rungs seen, same start noise). QUAL tables, side-by-side pairs, difference videos and crops are in
+/home/smarton/fasth3/private/flash/firstlast-rung-shapes/ (QUAL-<cell>.txt; times in them are PST). VBench logs:
+/home/smarton/fasth3/data/t1622/post/vb/<cell>-{on,off}.log. Clip JSONs (seconds): /home/smarton/fasth3/data/t1622/out/.
+Looked at every pair by eye (sheets under /home/smarton/fasth3/data/t1622/tmp/eye/). Obligation progress o569 sent 07:25 EST.
+
+Results (OFF/ON, seed 44, box yyz2-c21u08, build a29b7b89691c, tree b3c81d4fdda5):
+- fl10-1536x672: not a hold by the written lines: bgstab ratio_own 1.223 (line 1.10) MISS; held frames 9.0/11.0 tolerated miss.
+  By eye the same clip in both arms, no swim (0.068/0.083 px a frame). call 16.894/15.578 s, fwd 2.435/2.213 s.
+- fl10-768x1344: MISS. With the rung on the background is repainted mid-clip (shop sign gone at frames 60-180):
+  kept_min 0.634/0.212, ratio_own 3.862, flicker text 3.771/4.093, leaves 1.782/2.068. call 17.651/16.558 s.
+- fl15-1536x672: not a hold: flicker text 0.199/0.212, leaves 0.241/0.261 (outside by 0.007 and 0.012). Both arms darken
+  about 37 grey levels by frame 60 (130.8 -> 94.1/93.4 at f120), back at the last frame. call 30.293/28.310 s.
+- fl15-768x1344: MISS rows (leaves 0.883/1.871, fur f120 6.57/5.38, luma f120 105.4/113.4) lie inside a scene cut that
+  BOTH arms have at frames 120-180 (kept_min 0.040/0.132). call 31.256/29.317 s.
+- VBench subj/bg/img: fl10-1536x672 off .9792/.9689/.7797 on .9796/.9676/.7796; fl10-768x1344 off .8859/.9229/.7512 on
+  .8757/.9358/.7536; fl15-1536x672 off .9725/.9688/.7722 on .9713/.9662/.7720; fl15-768x1344 off .8335/.9148/.7580 on
+  .8400/.9209/.7614.
+- Job seconds (load1 at start): fl10-1536x672 on 127 (33.5) off 139 (37.3); fl10-768x1344 on 131 (38.7) off 123 (35.8);
+  fl15-1536x672 on 225 (29.8) off 154 (33.6); fl15-768x1344 on 145 (30.3) off 147 (30.3).
+
+Exact next step: (1) tt-project/t1622/table1622.py -> /home/smarton/fasth3/private/flash/firstlast-rung-shapes/TABLE.txt
+(1584's row style: seconds with reconcile and gap lines, the look rows, VBench, by eye, conclusion per shape), `ttp note ROWS`;
+(2) the four RENDERED entries and the NEVER RENDERED line of tt-project/t1611/table1611.py, rebuild SHAPES-72.txt;
+(3) one `ttp note --to sulphur`; (4) `ttp obligation receipt o569`; (5) change ledger 8521 (close or say why open);
+(6) tp-commit, `tp-commit --check`, result.json (cells, message, no_push, followups: canvas key / seeds 42, 43).
