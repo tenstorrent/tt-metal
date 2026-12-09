@@ -16,7 +16,7 @@ blocks: snapshots at the on-grid chunk ends, the hit confirmation, the attach of
 on shared pages, the release, the LRU reuse of unpinned entries, and the fallbacks to a prefill from 0. Image input
 (GLM53_STACK_MM): the generator's per-chunk staging + id remap into the mock's extra embedding rows, image prompts kept
 out of the batched / packed replays, ``GLM53StackForConditionalGeneration`` (declaration with / without vLLM, the 0.31 /
-0.30 processor module, the plugin's per-row image items routed to the generator through a fake encoder: the feature cache (keyed by content, bounded in bytes: identical images of 16 requests encode once), an off-grid continuation re-run from 0, a failed image request ending on a stop token beside served rows, image requests kept out of the prefix cache; the device tower's L1 plan and encoder selection) and, with a
+0.30 processor module, the plugin's per-row image items routed to the generator through a fake encoder: the feature cache (keyed by content, bounded in bytes: identical images of 16 requests encode once), an off-grid continuation re-run from 0, a failed image request ending on a stop token beside served rows, image requests on the prefix cache under keys salted with their items; the device tower's L1 plan and encoder selection) and, with a
 vLLM interpreter (``GLM53_VLLM_PYTHON``, a subprocess: this process stays vLLM- and ttnn-free) and the checkpoint, the
 real processor the class registers run on the demo image.
 
@@ -1246,7 +1246,7 @@ def test_prefix_cache_snapshot_confirm_attach_release(monkeypatch):
     assert ad.confirm_prefix_cache_hit(b, [], 256) == 256  # the same prompt confirmed again
     assert e256.readers == 0 and pc.store.entries[pc.store.key(a, 128)].readers == 0  # pure: nothing held
     assert ad.confirm_prefix_cache_hit(b, [], 0) == 0 and ad.confirm_prefix_cache_hit(b, [], 64) == 0
-    assert ad.confirm_prefix_cache_hit(b, [("img", 3, 4, "image")], 256) == 0  # text only
+    assert ad.confirm_prefix_cache_hit(b, [("img", 3, 4, "image")], 256) == 0  # an image item at 3 salts every key
     assert ad.confirm_prefix_cache_hit(_prompt(300, 33), [], 256) == 0  # another prefix
     # ---- B: admitted at 256 in plugin slot 2 (vLLM's cached blocks first in its row) -> generator slot 0
     row_b = row_a[:4] + _blocks(1, len(b))[4:]
@@ -2726,81 +2726,431 @@ class _MockMMPrefixBackend(_MockPrefixBackend):
             )
 
 
-def test_image_requests_take_no_prefix_snapshot_or_hit(monkeypatch):
-    """GLM53_STACK_PREFIX on the multimodal class: the store's key hashes token ids, which carry no pixels (every image
-    row is the same <|image|> id), so an image request neither snapshots its on-grid chunk ends nor attaches -- confirm
-    refuses its mm items, and a new image request vLLM admitted at start > 0 all the same (a text document's snapshot
-    matches its first 128 tokens) re-runs from 0 with its image staged; a text request on the same adapter snapshots,
-    is confirmed and attaches as on the text class."""
+class _MockMMPrefixCutBackend(_MockPrefixCutBackend, _MockMMPrefixBackend):
+    """the in-replay cut mock whose pages hold the slot's state (image rows included); a larger snapshot pool"""
+
+    snapshot_entries = 8
+
+
+def test_image_requests_snapshot_and_attach_under_image_keys(monkeypatch):
+    """GLM53_STACK_PREFIX on the multimodal class: the token-id key carries no pixels (every image row is the same
+    <|image|> id), so an image request's keys are salted with its image items (vLLM's identifier and placeholder
+    range: prefix_cache.mm_key). An image prompt snapshots its on-grid chunk ends; its next turn -- the same image,
+    whose pixels vLLM strips inside the cached prefix -- is confirmed and attaches with no encoder call; the same text
+    with another image, an item without an identifier and a video are refused. A hit that cannot attach (its entry was
+    evicted after the confirmation) runs from 0 with the image rows from the feature cache, or fails its request (stop
+    token, its snapshot dropped) when those features are gone. A prefix that ends before the image keeps its token-id
+    key, so a text document's snapshot serves an image question about it. Exact split: an image prompt's last chunk
+    takes the snapshot only as the in-pass cut (GLM53_STACK_PREFIX_CUT), never the head-less split or on an
+    intermediate chunk; a held chunk end snapshots under the image key too."""
+    from models.autoports.zai_org_glm_5_3_flash.tt.prefix_cache import mm_key
+
     monkeypatch.setattr(gvs, "PREFIX_CACHE", True)
     ad, backend, gen, kv, encoded = _mm_adapter(backend=_MockMMPrefixBackend(B))
     pc = ad.prefix
-    assert pc is not None and pc.grid == 128 and gen.shared_pages
+    assert pc is not None and pc.grid == 128 and gen.shared_pages and not pc.cut
     none = dict(
         pixel_values=[None], image_grid_thw=[None], mm_placeholder_offsets=[None], mm_placeholder_lengths=[None]
     )
 
-    def steps(prompt, slot, ends, row, **kw):
+    def steps(a, prompt, slot, ends, row, **kw):
         start = 0
         for end in ends:
-            out = ad.prefill_forward(_history([prompt[:end]]), page_table=_table([row[: -(-end // BLOCK_SIZE)]], 1),
-                                     kv_cache=kv, prompt_lens=[end], start_pos=[start], empty_slots=[slot],
-                                     sampling_params=_greedy(1) if end == len(prompt) else None, **kw)  # fmt: skip
+            out = a.prefill_forward(_history([prompt[:end]]), page_table=_table([row[: -(-end // BLOCK_SIZE)]], 1),
+                                    kv_cache=a.kv_cache, prompt_lens=[end], start_pos=[start], empty_slots=[slot],
+                                    sampling_params=_greedy(1) if end == len(prompt) else None, **kw)  # fmt: skip
             start = end
         return out
 
-    # an image prompt in three engine steps: its chunk ends 128 / 256 are on the grid, neither is snapshotted
+    def stripped(lo, n, ident):  # one row whose one item lies inside the cached prefix: vLLM strips its pixels
+        return dict(pixel_values=[[None]], image_grid_thw=[[None]], mm_placeholder_offsets=[[lo]],
+                    mm_placeholder_lengths=[[n]], mm_identifiers=[[ident]])  # fmt: skip
+
+    # turn 1: an image prompt in three engine steps snapshots its on-grid chunk ends 128 / 256 under image keys
     lo, n_img = 80, 32
     img = _mm_prompt(300, lo, lo + n_img, 9)
+    ia = (("img-a", lo, n_img),)
+    k128, k256 = (mm_key(pc.store.key(img, n), ia, n) for n in (128, 256))
+    assert len({k128, k256, pc.store.key(img, 128), pc.store.key(img, 256)}) == 4
+    hs, late = pc.store.hashes(img), (("img-x", 200, 16),)  # (an item from 200 on: the 128 key stays the token-id key)
+    assert pc.mm_hashes(hs, ia, 128) == [k128, k256] == [mm_key(h, ia, (j + 1) * 128) for j, h in enumerate(hs)]
+    assert pc.mm_hashes(hs, late, 128) == [hs[0], mm_key(hs[1], late, 256)] and hs[1] != mm_key(hs[1], late, 256)
     n0 = len(backend.state_io)
-    steps(img, 0, [128, 256, 300], _blocks(0, 300), **_items(lo, n_img, ident="img-a"))
-    assert [io[3] for io in backend.state_io[n0:]] == [None] * 3 and kv.state[ad._alias[0]] == _ledger(img, lo, lo + 32)
-    assert pc.stats["snapshots"] == 0 and pc.stats["mm_excluded"] == 2 and not pc.store.entries and encoded == [[32]]
+    steps(ad, img, 0, [128, 256, 300], _blocks(0, 300), **_items(lo, n_img, ident="img-a"))
+    assert [io[3] for io in backend.state_io[n0:]] == [0, 1, None] and set(pc.store.entries) == {k128, k256}
+    assert kv.state[ad._alias[0]] == _ledger(img, lo, lo + n_img) and kv.state[B + 1] == _ledger(img, lo, lo + 32)[:256]
+    assert pc.stats["mm_snapshots"] == 2 and pc.stats["mm_excluded"] == 0 and encoded == [[32]]
     ad.release_request(0)
-    assert ad.confirm_prefix_cache_hit(img, [("img-a", lo, n_img, "image")], 256) == 0
-    # a text document on the same adapter: a snapshot at 128, confirmed and attached for another question
+    # the scheduler's confirmation of the next turn: the same image hits (memoized); another image, an item without an
+    # identifier, a video and the bare token-id key do not
+    a2 = img + _prompt(40, 60)
+    calls, mmh = [], pc.mm_hashes
+    pc.mm_hashes = lambda *a: calls.append(1) or mmh(*a)  # (the memo: one salted list for both confirmations)
+    for _ in range(2):
+        assert ad.confirm_prefix_cache_hit(a2, [("img-a", lo, n_img, "image")], 256) == 256
+    assert len(calls) == 1
+    pc.mm_hashes = mmh
+    for bad in ([("img-z", lo, n_img, "image")], [(None, lo, n_img, "image")], [("img-a", lo, n_img, "video")], []):
+        assert ad.confirm_prefix_cache_hit(a2, bad, 256) == 0
+    assert pc.stats["confirmed_mm"] == 2 and len(pc._mm_memo) == 2
+    # the next turn, admitted at 256 with the image's pixels stripped: attaches the 256 snapshot, nothing encoded
+    row_a2 = _blocks(0, 300)[:4] + _blocks(1, len(a2))[4:]
+    n0 = len(backend.state_io)
+    out = ad.prefill_forward(_history([a2]), page_table=_table([row_a2], 1), kv_cache=kv, prompt_lens=[len(a2)],
+                             start_pos=[256], empty_slots=[1], sampling_params=_greedy(1),
+                             **stripped(lo, n_img, "img-a"))  # fmt: skip
+    g1 = ad._alias[1]
+    assert backend.state_io[n0:] == [(g1, 256, pc.store.entries[k256].device_entry, None)] and not pc._held
+    assert kv.state[g1] == _ledger(a2, lo, lo + n_img) and int(out[0][0, 0]) == (a2[-1] + 1) % VOCAB
+    assert encoded == [[32]] and pc.stats["mm_attaches"] == pc.stats["attaches"] == 1
+    ad.release_request(1)
+    # a turn that adds a second image: A stripped inside the cached prefix (attach at 128), E at [160, 192) encoded
+    # once; the snapshot at 256 carries both items
+    ae = img[:128] + _mm_prompt(150, 32, 64, 21)
+    two = (("img-a", lo, n_img), ("img-e", 160, 32))
+    hae = pc.store.hashes(ae)
+    assert pc.mm_hashes(hae, two, 128) == [mm_key(h, two, (j + 1) * 128) for j, h in enumerate(hae)]
+    assert ad.confirm_prefix_cache_hit(ae, [("img-a", lo, n_img, "image"), ("img-e", 160, 32, "image")], 256) == 128
+    kwe = _items(160, 32, ident="img-e", fill=4.0)
+    kw2 = dict(pixel_values=[[None, kwe["pixel_values"][0][0]]], image_grid_thw=[[None, kwe["image_grid_thw"][0][0]]],
+               mm_placeholder_offsets=[[lo, 160]], mm_placeholder_lengths=[[n_img, 32]],
+               mm_identifiers=[["img-a", "img-e"]])  # fmt: skip
+    row_ae = _blocks(0, 300)[:2] + _blocks(1, len(ae))[2:]
+    n0, e0 = len(backend.state_io), len(encoded)
+    ad.prefill_forward(_history([ae[:256]]), page_table=_table([row_ae[:4]], 1), kv_cache=kv, prompt_lens=[256],
+                       start_pos=[128], empty_slots=[1], sampling_params=None, **kw2)  # fmt: skip
+    ad.prefill_forward(_history([ae]), page_table=_table([row_ae], 1), kv_cache=kv, prompt_lens=[len(ae)],
+                       start_pos=[256], empty_slots=[1], sampling_params=_greedy(1), **kw2)  # fmt: skip
+    g1 = ad._alias[1]
+    kae = pc.store.entries[mm_key(pc.store.key(ae, 256), two, 256)]
+    assert backend.state_io[n0] == (g1, 128, pc.store.entries[k128].device_entry, kae.device_entry)
+    assert kv.state[g1] == [("img", i) if lo <= i < lo + n_img or 160 <= i < 192 else t for i, t in enumerate(ae)]
+    assert encoded[e0:] == [[32]] and pc.stats["mm_attaches"] == 2
+    ad.release_request(1)
+    # a confirmed hit whose entry is evicted before the prefill: runs from 0, the stripped image from the feature cache
+    a3 = img + _prompt(20, 70)
+    assert ad.confirm_prefix_cache_hit(a3, [("img-a", lo, n_img, "image")], 256) == 256
+    pc.store.evict(k256)
+    n0, r0, e0 = len(backend.state_io), ad.mm_stats["restarts"], len(encoded)
+    out = ad.prefill_forward(_history([a3]), page_table=_table([_blocks(2, len(a3))], 1), kv_cache=kv,
+                             prompt_lens=[len(a3)], start_pos=[256], empty_slots=[2], sampling_params=_greedy(1),
+                             **stripped(lo, n_img, "img-a"))  # fmt: skip
+    g2 = ad._alias[2]
+    assert [io[1:3] for io in backend.state_io[n0:]] == [(0, None), (128, None), (256, None)]  # (128-token pieces)
+    assert pc.stats["fallbacks"] == 1
+    assert kv.state[g2] == _ledger(a3, lo, lo + n_img) and int(out[0][0, 0]) == (a3[-1] + 1) % VOCAB
+    assert len(encoded) == e0 and ad.mm_stats["restarts"] == r0 + 1  # (no encoder call: the feature cache)
+    ad.release_request(2)
+    # ... and one whose stripped image is in no cache (another identifier): its request fails on the stop token and
+    # does not run -- a run from 0 as text would write placeholder KV over the shared blocks of turn 1 (vLLM's hit) --
+    # the snapshot planned at its on-grid end (384) is dropped, its own blocks stay unwritten
+    a4 = img[:256] + _prompt(128, 77)
+    row_a4 = _blocks(0, 300)[:4] + _blocks(3, len(a4))[4:]
+    pages0 = dict(kv.pages)  # (every page the mock holds, turn 1's shared ones included)
+    n_entries, f0, n_io = len(pc.store.entries), ad.mm_stats["failed"], len(backend.state_io)
+    free0, s_mm0 = len(pc.store.free_device), pc.stats["mm_snapshots"]
+    ids, _ = ad.prefill_forward(_history([a4]), page_table=_table([row_a4], 1), kv_cache=kv, prompt_lens=[len(a4)],
+                                start_pos=[256], empty_slots=[3], sampling_params=_greedy(1),
+                                **stripped(lo, n_img, "img-q"))  # fmt: skip
+    assert int(ids[0, 0]) == STOP and ad.mm_stats["failed"] == f0 + 1 and len(backend.state_io) == n_io
+    assert kv.pages == pages0  # (nothing written: a run from 0 would put placeholder KV in turn 1's pages)
+    assert set(row_a4[4:6]) <= ad._unwritten and ad._alias[3] not in ad._mm_failed
+    assert len(pc.store.entries) == n_entries and not pc._pending
+    assert pc.stats["mm_snapshots"] == s_mm0 + 1 and len(pc.store.free_device) == free0  # (planned, then returned)
+    # vLLM still decodes it when it ignores the stop token (ignore_eos): an idle row, the step goes on -- also after a
+    # gather moves it (plugin slot 3 -> 2), the mask pure (a deferred step's second pass gives the same rows); its
+    # generator slot stays reserved while it lives, and released it is forgotten (the end of this test: an inactive row
+    # of no dropped request still raises)
+    g_dead = ad._alias[3]
+    assert ad._dead_g == {g_dead} and g_dead not in gen.live_slots(kv)
+    _decode(ad, kv, [0, 0, 0, STOP], [-1, -1, -1, len(a4)], [[], [], [], row_a4], read=True)
+    swap, pos = torch.tensor([0, 1, 3, 2], dtype=torch.int32), torch.tensor([-1, -1, len(a4), -1], dtype=torch.int32)
+    assert ad._mask_dead_rows(pos, swap).tolist() == ad._mask_dead_rows(pos, swap).tolist() == [-1] * 4
+    _decode(ad, kv, [0, 0, STOP, 0], [-1, -1, len(a4), -1], [[], [], row_a4, []], remap=[0, 1, 3, 2], read=True)
+    assert ad.mm_stats["dead_rows"] == 4 and ad._alias[2] == g_dead and ad._dead_g == {g_dead}  # (2 + 2 direct)
+    # a failed image request at a hit whose snapshot is there (a video item after the hit: images only) attaches it and
+    # runs its own chunk as text: the slot stays consistent, its decode is an ordinary row
+    a7 = img[:128] + _prompt(100, 79)
+    kw7 = dict(pixel_values=[[None, None]], image_grid_thw=[[None, None]],
+               pixel_values_videos=[[None, torch.zeros(256, 4)]], video_grid_thw=[[None, torch.tensor([[2, 8, 16]])]],
+               mm_placeholder_offsets=[[lo, 160]], mm_placeholder_lengths=[[n_img, 32]],
+               mm_identifiers=[["img-a", "vid-1"]])  # fmt: skip
+    row_a7 = _blocks(0, 300)[:2] + _blocks(3, len(a7))[2:]
+    n0, s_mm0 = len(backend.state_io), pc.stats["mm_snapshots"]
+    ids, _ = ad.prefill_forward(_history([a7]), page_table=_table([row_a7], 1), kv_cache=kv, prompt_lens=[len(a7)],
+                                start_pos=[128], empty_slots=[3], sampling_params=_greedy(1), **kw7)  # fmt: skip
+    g7 = ad._alias[3]
+    assert int(ids[0, 0]) == STOP and backend.state_io[n0][:3] == (g7, 128, pc.store.entries[k128].device_entry)
+    assert kv.state[g7][128:] == a7[128:] and pc.stats["mm_snapshots"] == s_mm0 and g7 in ad._mm_failed
+    assert g7 != g_dead and ad._alias[2] == g_dead  # (the dead request's slot is reserved)
+    d0 = ad.mm_stats["dead_rows"]
+    _decode(ad, kv, [0, 0, STOP, STOP], [-1, -1, len(a4), len(a7)], [[], [], row_a4, row_a7], read=True)
+    assert ad.mm_stats["dead_rows"] == d0 + 1  # (the dead row only; a7 decodes as an ordinary row)
+    ad.release_request(2)
+    assert not ad._dead_g
+    ad.release_request(3)
+    # the same failure on an intermediate chunk [256, 384): dropped (its head is discarded), so the request's next chunk
+    # arrives as a new request at 384 -- it fails again while the image is in no cache (stop token, nothing written),
+    # and runs from 0 (its image restaged) once the feature cache holds it
+    a5 = img[:256] + _prompt(256, 78)
+    for slot, cached in ((3, False), (2, True)):
+        row_a5 = _blocks(0, 300)[:4] + _blocks(slot, len(a5))[4:]
+        n_io = len(backend.state_io)
+        ad.prefill_forward(_history([a5[:384]]), page_table=_table([row_a5[:6]], 1), kv_cache=kv, prompt_lens=[384],
+                           start_pos=[256], empty_slots=[slot], sampling_params=None, next_token_ids=[a5[384]],
+                           **stripped(lo, n_img, "img-r"))  # fmt: skip
+        assert len(backend.state_io) == n_io and set(row_a5[4:6]) <= ad._unwritten
+        assert ad._alias[slot] not in gen.live_slots(kv) and ad._alias[slot] not in ad._mm_failed
+        if cached:  # (the image reaches the feature cache, e.g. through another request)
+            ad._mm_features(MMItem("image", torch.full((128, 4), 8.0), torch.tensor([[1, 8, 16]]), lo, n_img), "img-r")
+        ids, _ = ad.prefill_forward(_history([a5]), page_table=_table([row_a5], 1), kv_cache=kv, prompt_lens=[len(a5)],
+                                    start_pos=[384], empty_slots=[slot], sampling_params=_greedy(1),
+                                    next_token_ids=[-1], **stripped(lo, n_img, "img-r"))  # fmt: skip
+        g5 = ad._alias[slot]
+        if cached:
+            assert backend.state_io[n_io][1] == 0 and kv.state[g5] == _ledger(a5, lo, lo + n_img)
+            assert int(ids[0, 0]) == (a5[-1] + 1) % VOCAB and not set(row_a5) & ad._unwritten
+        else:
+            assert int(ids[0, 0]) == STOP and len(backend.state_io) == n_io and set(row_a5[4:8]) <= ad._unwritten
+        ad.release_request(slot)
+    # a text document's snapshot at 128 (the token-id key) serves an image question about it: the image starts at 136
     doc = _prompt(128, 5)
-    t1, t2 = doc + _prompt(40, 50), doc + _prompt(30, 20)
+    t1 = doc + _prompt(40, 50)
     row1 = _blocks(1, len(t1))
-    steps(t1, 1, [128, len(t1)], row1, **none)
-    assert pc.stats["snapshots"] == 1 and [e.n_tokens for e in pc.store.entries.values()] == [128]
+    steps(ad, t1, 1, [128, len(t1)], row1, **none)
     e128 = pc.store.entries[pc.store.key(t1, 128)]
     ad.release_request(1)
+    t2 = doc + _prompt(30, 20)  # a text request on the multimodal class attaches as on the text class
     assert ad.confirm_prefix_cache_hit(t2, [], 128) == 128
-    out = ad.prefill_forward(_history([t2]), page_table=_table([row1[:2] + _blocks(2, len(t2))[2:]], 1), kv_cache=kv,
-                             prompt_lens=[len(t2)], start_pos=[128], empty_slots=[2], sampling_params=_greedy(1),
-                             **none)  # fmt: skip
-    g2 = ad._alias[2]
-    assert backend.state_io[-1] == (g2, 128, e128.device_entry, None) and kv.state[g2] == t2
-    assert int(out[0][0, 0]) == (t2[-1] + 1) % VOCAB and pc.stats["attaches"] == 1
-    # an image request behind the same document: its first 128 tokens match the text snapshot, but the hit is refused
+    ad.prefill_forward(_history([t2]), page_table=_table([row1[:2] + _blocks(3, len(t2))[2:]], 1), kv_cache=kv,
+                       prompt_lens=[len(t2)], start_pos=[128], empty_slots=[3], sampling_params=_greedy(1), **none)  # fmt: skip
+    assert backend.state_io[-1] == (ad._alias[3], 128, e128.device_entry, None) and kv.state[ad._alias[3]] == t2
+    ad.release_request(3)
     i2 = doc + _mm_prompt(64, 8, 40, 7)  # the image at [136, 168) (positions below 256: exact in the mock's bf16 rows)
-    assert ad.confirm_prefix_cache_hit(i2, [("img-b", 136, 32, "image")], 128) == 0
-    # ... and admitted at 128 all the same (in plugin slot 3): re-run from 0, the image staged, no attach, no snapshot
+    assert ad.confirm_prefix_cache_hit(i2, [("img-b", 136, 32, "image")], 128) == 128
     n0 = len(backend.state_io)
-    ids, _ = ad.prefill_forward(_history([i2]), page_table=_table([row1[:2] + _blocks(3, len(i2))[2:]], 1),
-                                kv_cache=kv, prompt_lens=[len(i2)], start_pos=[128], empty_slots=[3],
+    ids, _ = ad.prefill_forward(_history([i2]), page_table=_table([row1[:2] + _blocks(2, len(i2))[2:]], 1),
+                                kv_cache=kv, prompt_lens=[len(i2)], start_pos=[128], empty_slots=[2],
                                 sampling_params=_greedy(1), **_items(136, 32, ident="img-b", fill=1.0))  # fmt: skip
-    g3 = ad._alias[3]
-    assert [io[1:] for io in backend.state_io[n0:]] == [(0, None, None), (128, None, None)]
-    assert kv.state[g3] == _ledger(i2, 136, 168) and int(ids[0, 0]) == (i2[-1] + 1) % VOCAB
-    assert encoded == [[32], [32]] and ad.mm_stats["restarts"] == 1
-    assert pc.stats["attaches"] == 1 and pc.stats["snapshots"] == 1 and pc.stats["mm_excluded"] == 2
-    # GLM53_STACK_PREFIX_EXACT on the class (every call carries the image kwargs, a text batch pixel_values=[None]): a
-    # text prompt's last chunk ending off the grid is split at its last 128 boundary and snapshotted there, as on the
-    # text class (the 1M profile's warm turns attach at that snapshot); an image prompt's is never split
+    g = ad._alias[2]
+    assert backend.state_io[n0:] == [(g, 128, e128.device_entry, None)] and kv.state[g] == _ledger(i2, 136, 168)
+    assert int(ids[0, 0]) == (i2[-1] + 1) % VOCAB and encoded[-1] == [32] and pc.stats["mm_attaches"] == 4
+    ad.release_request(2)
+    # a failed image request at the text document's hit whose snapshot is gone: no image lies below its start, so it
+    # runs from 0 as text (the same KV for the document's shared blocks)
+    pc.store.evict(pc.store.key(t1, 128))
+    kw8 = dict(pixel_values=[[None]], image_grid_thw=[[None]], pixel_values_videos=[[torch.zeros(128, 4)]],
+               video_grid_thw=[[torch.tensor([[1, 8, 16]])]], mm_placeholder_offsets=[[136]],
+               mm_placeholder_lengths=[[32]], mm_identifiers=[["vid-2"]])  # fmt: skip
+    n0 = len(backend.state_io)
+    ids, _ = ad.prefill_forward(_history([i2]), page_table=_table([row1[:2] + _blocks(2, len(i2))[2:]], 1),
+                                kv_cache=kv, prompt_lens=[len(i2)], start_pos=[128], empty_slots=[2],
+                                sampling_params=_greedy(1), **kw8)  # fmt: skip
+    assert int(ids[0, 0]) == STOP and [io[1:3] for io in backend.state_io[n0:]] == [(0, None), (128, None)]
+    assert kv.state[ad._alias[2]] == i2  # (as text: raw image ids)
+    ad.release_request(2)
+    # an image request without item keys (no identifiers from the plugin): neither snapshots nor attaches; admitted at
+    # 256 all the same, it re-runs from 0 with its image staged
+    n0, x0, r0, n_entries = (
+        len(backend.state_io),
+        pc.stats["mm_excluded"],
+        ad.mm_stats["restarts"],
+        len(pc.store.entries),
+    )
+    steps(ad, img, 2, [128, 256, 300], _blocks(2, 300), **_items(lo, n_img, fill=5.0))
+    assert [io[3] for io in backend.state_io[n0:]] == [None] * 3 and pc.stats["mm_excluded"] == x0 + 2
+    assert len(pc.store.entries) == n_entries and kv.state[ad._alias[2]] == _ledger(img, lo, lo + n_img)
+    ad.release_request(2)
+    n0 = len(backend.state_io)
+    ad.prefill_forward(_history([img]), page_table=_table([_blocks(3, 300)], 1), kv_cache=kv, prompt_lens=[300],
+                       start_pos=[256], empty_slots=[3], sampling_params=_greedy(1), **_items(lo, n_img, fill=5.0))  # fmt: skip
+    assert [io[1:3] for io in backend.state_io[n0:]] == [(0, None), (128, None), (256, None)]
+    assert ad.mm_stats["restarts"] == r0 + 1 and kv.state[ad._alias[3]] == _ledger(img, lo, lo + n_img)
+    ad.release_request(3)
+    bad_rows = dict(mm_placeholder_offsets=[[1, 9]], mm_placeholder_lengths=[[4, 4]], mm_identifiers=[["x"]])
+    assert ad._mm_keys(bad_rows, 0) is None and ad._mm_keys(none, 0) == ()
+    assert ad._mm_keys(_items(lo, n_img, ident="img-a"), 0) == ia
+    # GLM53_STACK_PREFIX_EXACT without the cut: a text prompt's last chunk is split at its last 128 boundary and
+    # snapshotted there, as on the text class (the 1M profile's warm turns attach at that snapshot); an image prompt's
+    # is not split (the head-less inner call carries no image input)
+    pc.exact, pc.exact_min = True, 64
+    s0 = pc.stats["exact_splits"]
+    t3 = _prompt(200, 33)
+    steps(ad, t3, 2, [200], _blocks(0, 200), **none)
+    assert (
+        pc.stats["exact_splits"] == s0 + 1
+        and pc.store.key(t3, 128) in pc.store.entries
+        and kv.state[ad._alias[2]] == t3
+    )
+    i3, s_mm0 = _mm_prompt(200, 20, 52, 11), pc.stats["mm_snapshots"]
+    steps(ad, i3, 3, [200], _blocks(3, 200), **_items(20, 32, ident="img-c", fill=2.0))
+    assert pc.stats["exact_splits"] == s0 + 1 and kv.state[ad._alias[3]] == _ledger(i3, 20, 52)
+    assert (
+        pc.stats["mm_snapshots"] == s_mm0
+        and mm_key(pc.store.key(i3, 128), (("img-c", 20, 32),), 128) not in pc.store.entries
+    )
     ad.release_request(2)
     ad.release_request(3)
-    pc.exact, pc.exact_min = True, 64
-    t3 = _prompt(200, 33)
-    steps(t3, 2, [200], _blocks(0, 200), **none)
-    assert pc.stats["exact_splits"] == 1 and pc.stats["snapshots"] == 2 and kv.state[ad._alias[2]] == t3
-    assert sorted(e.n_tokens for e in pc.store.entries.values()) == [128, 128]
-    i3 = _mm_prompt(200, 20, 52, 11)
-    steps(i3, 3, [200], _blocks(3, 200), **_items(20, 32, ident="img-c", fill=2.0))
-    assert (
-        pc.stats["exact_splits"] == 1 and pc.stats["snapshots"] == 2 and kv.state[ad._alias[3]] == _ledger(i3, 20, 52)
+    # vLLM registers a held tail's full blocks as computed before any call writes them: C's snapshot at 256, then H (the
+    # same prompt) holds [128, 200), its block [128, 192) unwritten; B's hit at 256 shares that block (vLLM keeps the
+    # first registered copy) -- B is prefilled from 0 instead of attaching over it; H's next chunk resumes as before
+    hp = _mm_prompt(300, 20, 52, 81)
+    kwh = _items(20, 32, ident="img-h", fill=7.0)
+    row_c = _blocks(0, 300)
+    steps(ad, hp, 0, [128, 256, 300], row_c, **kwh)
+    ad.release_request(0)
+    row_h, u0 = _blocks(2, 300), set(ad._unwritten)
+    ad.prefill_forward(_history([hp[:200]]), page_table=_table([row_h[:4]], 1), kv_cache=kv, prompt_lens=[200],
+                       start_pos=[0], empty_slots=[2], sampling_params=None, next_token_ids=[hp[200]], **kwh)  # fmt: skip
+    gh = ad._alias[2]
+    assert ad._held == {gh: 200} and ad._unwritten - u0 == {row_h[2]}
+    hb = hp + _prompt(30, 83)
+    row_b = row_c[:2] + [row_h[2]] + row_c[3:4] + _blocks(3, len(hb))[4:]
+    assert ad.confirm_prefix_cache_hit(hb, [("img-h", 20, 32, "image")], 256) == 256
+    n0, u0 = len(backend.state_io), pc.stats.get("unwritten_refused", 0)
+    ad.prefill_forward(_history([hb]), page_table=_table([row_b], 1), kv_cache=kv, prompt_lens=[len(hb)],
+                       start_pos=[256], empty_slots=[3], sampling_params=_greedy(1), **stripped(20, 32, "img-h"))  # fmt: skip
+    assert backend.state_io[n0][1:3] == (0, None) and pc.stats["unwritten_refused"] == u0 + 1
+    assert kv.state[ad._alias[3]] == _ledger(hb, 20, 52) and row_h[2] not in ad._unwritten  # (B wrote it)
+    ad.prefill_forward(_history([hp]), page_table=_table([row_h], 1), kv_cache=kv, prompt_lens=[300], start_pos=[200],
+                       empty_slots=[2], sampling_params=_greedy(1), **kwh)  # fmt: skip
+    assert kv.state[gh] == _ledger(hp, 20, 52) and not set(row_h[:4]) & ad._unwritten
+    # a failed image request (a video: images only) runs as text from 0: its blocks hold text KV under vLLM's image
+    # hashes, so they join the unwritten set
+    vid = _mm_prompt(256, 20, 52, 85)
+    row_v = _blocks(1, 256)
+    ids, _ = ad.prefill_forward(_history([vid]), page_table=_table([row_v], 1), kv_cache=kv, prompt_lens=[256],
+                                start_pos=[0], empty_slots=[1], sampling_params=_greedy(1),
+                                pixel_values_videos=[[torch.zeros(256, 4)]],
+                                video_grid_thw=[[torch.tensor([[2, 8, 16]])]])  # fmt: skip
+    assert int(ids[0, 0]) == STOP and set(row_v[:4]) <= ad._unwritten
+    # with GLM53_STACK_PREFIX_CUT: an image prompt's intermediate chunk is held on the grid and snapshots its end (128)
+    # under its image key, no cut; its final chunk takes the in-pass cut at 256; the next turn attaches the cut
+    monkeypatch.setattr(gvs, "PREFIX_CUT", True)
+    ad, backend, gen, kv, encoded = _mm_adapter(backend=_MockMMPrefixCutBackend(B))
+    pc = ad.prefix
+    assert pc.cut
+    pc.exact, pc.exact_min = True, 32
+    i4 = _mm_prompt(300, 20, 52, 13)
+    i4k = (("img-d", 20, 32),)
+    kw = _items(20, 32, ident="img-d", fill=3.0)
+    ad.prefill_forward(_history([i4[:200]]), page_table=_table([_blocks(0, 200)], 1), kv_cache=kv, prompt_lens=[200],
+                       start_pos=[0], empty_slots=[0], sampling_params=None, next_token_ids=[i4[200]], **kw)  # fmt: skip
+    g = ad._alias[0]
+    k4 = mm_key(pc.store.key(i4, 128), i4k, 128)
+    assert pc.stats["exact_splits"] == 0 and not backend.cuts and kv.state[g] == _ledger(i4[:128], 20, 52)
+    assert set(pc.store.entries) == {k4} and ad._held == {g: 200}
+    ad.prefill_forward(_history([i4]), page_table=_table([_blocks(0, 300)], 1), kv_cache=kv, prompt_lens=[300],
+                       start_pos=[200], empty_slots=[0], sampling_params=_greedy(1), next_token_ids=[-1], **kw)  # fmt: skip
+    k256 = mm_key(pc.store.key(i4, 256), i4k, 256)
+    e256 = pc.store.entries[k256]
+    assert backend.cuts == [(g, 128, 128, 256, e256.device_entry)]  # (the piece [128, 256) carries the cut)
+    assert kv.state[B + e256.device_entry] == _ledger(i4, 20, 52)[:256]
+    assert kv.state[g] == _ledger(i4, 20, 52) and pc.stats["exact_cuts"] == 1
+    ad.release_request(0)
+    i5 = i4 + _prompt(30, 40)
+    assert ad.confirm_prefix_cache_hit(i5, [("img-d", 20, 32, "image")], 256) == 256
+    ad.prefill_forward(_history([i5]), page_table=_table([_blocks(0, 300)[:4] + _blocks(1, len(i5))[4:]], 1),
+                       kv_cache=kv, prompt_lens=[len(i5)], start_pos=[256], empty_slots=[1], sampling_params=_greedy(1),
+                       next_token_ids=[-1], **stripped(20, 32, "img-d"))  # fmt: skip
+    assert backend.state_io[-1][:3] == (ad._alias[1], 256, e256.device_entry) and kv.state[ad._alias[1]] == _ledger(
+        i5, 20, 52
     )
+    assert encoded == [[32]] and pc.stats["mm_attaches"] == 1
+    ad.release_request(1)
+    # a hit that cannot attach and whose stripped image is in no cache, with the cut at 256 planned: the request fails,
+    # the cut is never written and its device entry is returned
+    i4q = i4[:256] + _prompt(44, 43)
+    free0, c0, n_io = len(pc.store.free_device), len(backend.cuts), len(backend.state_io)
+    ids, _ = ad.prefill_forward(_history([i4q]), page_table=_table([_blocks(2, 300)], 1), kv_cache=kv, prompt_lens=[300],
+                                start_pos=[128], empty_slots=[2], sampling_params=_greedy(1), next_token_ids=[-1],
+                                **stripped(20, 32, "img-q"))  # fmt: skip
+    assert int(ids[0, 0]) == STOP and len(backend.cuts) == c0 and len(pc.store.free_device) == free0 and not pc._pending
+    assert len(backend.state_io) == n_io  # (the failed hit did not run)
+    ad.release_request(2)
+    # an image request admitted at the hit with an intermediate chunk: attaches 256 and holds its tail at 384 (the
+    # snapshot there under its image key)
+    i6 = i4[:256] + _prompt(250, 41)
+    row6 = _blocks(0, 300)[:4] + _blocks(1, len(i6))[4:]
+    assert ad.confirm_prefix_cache_hit(i6, [("img-d", 20, 32, "image")], 256) == 256
+    n0 = len(backend.state_io)
+    ad.prefill_forward(_history([i6[:400]]), page_table=_table([row6[:7]], 1), kv_cache=kv, prompt_lens=[400],
+                       start_pos=[256], empty_slots=[1], sampling_params=None, next_token_ids=[i6[400]],
+                       **stripped(20, 32, "img-d"))  # fmt: skip
+    g6 = ad._alias[1]
+    e384 = pc.store.entries[mm_key(pc.store.key(i6, 384), i4k, 384)]
+    assert backend.state_io[n0] == (g6, 256, e256.device_entry, e384.device_entry) and ad._held == {g6: 400}
+    assert kv.state[g6] == _ledger(i6[:384], 20, 52)
+    # its next intermediate chunk [400, 430) has no grid position past 384: idle, beside a new image prompt whose
+    # snapshot at 256 is keyed by ITS item (the idle call's remapped rows)
+    i7 = _mm_prompt(256, 30, 62, 17)
+    kwf = _items(30, 32, ident="img-f", fill=6.0)
+    kw2 = dict(pixel_values=[[None], kwf["pixel_values"][0]], image_grid_thw=[[None], kwf["image_grid_thw"][0]],
+               mm_placeholder_offsets=[[20], [30]], mm_placeholder_lengths=[[32], [32]],
+               mm_identifiers=[["img-d"], ["img-f"]])  # fmt: skip
+    out = ad.prefill_forward(_history([i6[:430], i7]), page_table=_table([row6[:7], _blocks(2, 256)], 2), kv_cache=kv,
+                             prompt_lens=[430, 256], start_pos=[400, 0], empty_slots=[1, 2], sampling_params=None,
+                             next_token_ids=[i6[430], -1], **kw2)  # fmt: skip
+    assert ad._held[g6] == 430 and kv.state[g6] == _ledger(i6[:384], 20, 52) and float(out[0].abs().sum()) == 0.0
+    kf = mm_key(pc.store.key(i7, 256), (("img-f", 30, 32),), 256)
+    assert kf in pc.store.entries and kv.state[ad._alias[2]] == _ledger(i7, 30, 62)
+    ad.release_request(2)
+    # a new request at the hit whose first chunk [256, 290) has no aligned position past 256 waits whole (idle, not
+    # admitted); its next chunk -- arriving in another plugin slot (the plugin's slots move) -- starts off the grid and
+    # resumes at its longest snapshot (256: found by its tokens and image), held by the call, and holds its tail at 384
+    i9 = i4[:256] + _prompt(200, 61)
+    row9 = _blocks(0, 300)[:4] + _blocks(3, len(i9))[4:]
+    out = ad.prefill_forward(_history([i9[:290]]), page_table=_table([row9[:5]], 1), kv_cache=kv, prompt_lens=[290],
+                             start_pos=[256], empty_slots=[3], sampling_params=None, next_token_ids=[i9[290]],
+                             **stripped(20, 32, "img-d"))  # fmt: skip
+    assert float(out.abs().sum()) == 0.0 and ad.mm_stats["idle"] >= 1 and ad._alias[3] not in gen.live_slots(kv)
+    assert pc.resume_point(torch.tensor(i9), 290, i4k) == 256 and pc.resume_point(torch.tensor(i9), 290, ()) == 0
+    n0, held_seen = len(backend.state_io), []
+    hold = pc.holding
+    pc.holding = lambda rows: held_seen.append(dict(rows)) or hold(rows)
+    ad.prefill_forward(_history([i9[:400]]), page_table=_table([row9[:7]], 1), kv_cache=kv, prompt_lens=[400],
+                       start_pos=[290], empty_slots=[2], sampling_params=None, next_token_ids=[i9[400]],
+                       **stripped(20, 32, "img-d"))  # fmt: skip
+    pc.holding = hold
+    g9 = ad._alias[2]
+    assert [{p: r[0] for p, r in h.items()} for h in held_seen] == [{2: 256}] and ad._resume_at == {2: (290, 256)}
+    assert backend.state_io[n0][:3] == (g9, 256, e256.device_entry) and ad._held == {g6: 430, g9: 400}
+    assert kv.state[g9] == _ledger(i9[:384], 20, 52)
+    ad.release_request(2)
+    # an idle call (A waits again) beside a new image hit that cannot attach (its entry evicted): the inner call of the
+    # idle split gets the kept row's image lists, so the row runs from 0 with its stripped image from the feature cache
+    i10 = i7 + _prompt(40, 66)
+    pc.store.evict(kf)
+    kw3 = dict(pixel_values=[[None], [None]], image_grid_thw=[[None], [None]], mm_placeholder_offsets=[[20], [30]],
+               mm_placeholder_lengths=[[32], [32]], mm_identifiers=[["img-d"], ["img-f"]])  # fmt: skip
+    r0 = ad.mm_stats["restarts"]
+    ad.prefill_forward(_history([i6[:440], i10]), page_table=_table([row6[:7], _blocks(2, len(i10))], 2), kv_cache=kv,
+                       prompt_lens=[440, len(i10)], start_pos=[430, 256], empty_slots=[1, 2], sampling_params=None,
+                       next_token_ids=[i6[440], -1], **kw3)  # fmt: skip
+    assert ad._held[g6] == 440 and ad.mm_stats["restarts"] == r0 + 1
+    assert kv.state[ad._alias[2]] == _ledger(i10, 30, 62)
+    # a waited request whose hit entry (256) is evicted during the wait resumes at its longest snapshot below (128)
+    i11 = i4[:256] + _prompt(120, 71)
+    row11 = _blocks(0, 300)[:4] + _blocks(3, len(i11))[4:]
+    ad.prefill_forward(_history([i11[:300]]), page_table=_table([row11[:5]], 1), kv_cache=kv, prompt_lens=[300],
+                       start_pos=[256], empty_slots=[3], sampling_params=None, next_token_ids=[i11[300]],
+                       **stripped(20, 32, "img-d"))  # fmt: skip
+    pc.store.evict(k256)
+    assert pc.resume_point(torch.tensor(i11), 300, i4k) == 128 and k4 in pc.store.entries
+    n0, held_seen = len(backend.state_io), []
+    pc.holding = lambda rows: held_seen.append(dict(rows)) or hold(rows)
+    ad.prefill_forward(_history([i11]), page_table=_table([row11], 1), kv_cache=kv, prompt_lens=[len(i11)],
+                       start_pos=[300], empty_slots=[0], sampling_params=_greedy(1), next_token_ids=[-1],
+                       **stripped(20, 32, "img-d"))  # fmt: skip
+    pc.holding = hold
+    g11 = ad._alias[0]
+    assert [{p: r[0] for p, r in h.items()} for h in held_seen] == [{0: 128}]
+    assert backend.state_io[n0][:3] == (g11, 128, pc.store.entries[k4].device_entry)
+    assert kv.state[g11] == _ledger(i11, 20, 52)
+    # the decode guard is only for dropped requests: a decode row of an inactive slot no drop recorded still raises
+    assert not ad._dead_g and ad._alias[3] not in gen.live_slots(kv)
+    with expect_error(ValueError, "slot"):
+        _decode(ad, kv, [0, 0, 0, 1], [-1, -1, -1, 70], [[], [], [], _blocks(3, 128)], read=True)
 
 
 # the HF reference prompt of demo/sample_prompts/shapes_hello.png + the question (doc/vision/multimodal.md: 286 tokens,
