@@ -1967,3 +1967,48 @@ link both ways at once (40 one-hop flows, each its own sender / receiver core), 
 - WL5_WHY at M 0 (one-way, placed): the group NCRISCs are busy ~0.38 ms of 6.3; idle on mux space 2.0-4.3 ms and on
   downstream credits 0.1-2.5 ms on every chip: the mux -> router path paces the lanes at ~21 GB/s a link direction
   (85% of 25), where the forwarding ring (test_fr2, test_fr_best) and the raw fabric reach 23.5-24.0 (94-96%).
+
+### Combine: where the time goes (2026-12-09, c02u08 hold 260722, 130 W; G 4, EP4_OSIDE 2, uniform)
+Method: tests/test_ep4_layer EP4_COMBVAR runs the combine + home pass again on the layer's O per knob set
+(ep4_layer.comb_knobs, EP4_COMB), y checked bit-identical to the layer's; port stamps (e4_comb_port.cpp words 10-22:
+router-space wait, idle passes, flush, header / send / credit cycles, passes), per-chip spans and a per-chip timeline.
+Run dirs jobs/run/devbox/20261209-12*-comb1 .. 20261209-131854-comb11.
+- Before (302K): 5.42 ms, ~1.9x SOL. Heavy port (the side carrying its opposite-chip partials, 9175 rows): loop 4.54
+  ms = router-space wait 1.4-1.6, header 0.375, send issue 0.905, credit writes 0.806, scan ~0.9, idle 0.05, flush
+  0.045 (~330 ns of RISC a row). Light ports (4582 rows) idle 1.3 ms. Router channel: 6 slots of 15328 B.
+- Ablations at 302K (combine ms):
+| variant | combine | note |
+|---|---|---|
+| base | 5.42 | |
+| ports send nothing (nosend) | 3.38 | adder floor in core order; per mesh column 3.0 / 3.1 / 3.27 / 3.38 |
+| synthetic rows first (syn 4590 a home, tight loop) | heavy port 9180 rows in 3.65 ms (19.4 GB/s, router-space 2.3 ms); light 4590 in 2.35 | same into L1 as into DRAM, any PIPE |
+| port scans only its feeders (now default) | 5.42 | the scan was not the limit |
+| PIPE 6 / NB retire + PIPE 8 / NBUF 12 | 5.38-5.44 | |
+| split | 5.13 | |
+| split + aperm 1 | 3.65-3.67 | every chip 3.55-3.67 |
+| aperm 1 alone | 3.73 | |
+| split + aperm 2 (ranges reversed) | 5.16 | the per-column pattern mirrored |
+- The cause was placement, not the fabric: the combine's per-chip time followed the mesh column, 3.6 / 4.1 / 4.95 /
+  5.1 ms (split) on c 0 / 1 / 2 / 3 of every row, and even without sends 3.0 -> 3.38. Adder ranges are contiguous in
+  group tokens, so the chip's own-token adders (posted local P writes, no port) are one block of grid rows and the port
+  feeders the rest - a different block on each column; on the slow columns the ports sat idle 0.8-1.5 ms waiting on
+  adders. aperm 1 (core i takes range (i % 4) NA / 4 + i // 4: each home's ranges spread over the grid) makes every
+  chip's load the same; reversing the order (aperm 2) mirrored the columns.
+- One fabric connection takes 7.7-KB packets at ~20 GB/s (synthetic, router-limited); the link takes ~24.5 (a light
+  link carried its own synthetic rows plus forwarded ones at that rate). split: the opposite chip's partials (two hops
+  either way on the 4-ring) go half each way (token bit 1; the source's X action in the route flipped, every other chip
+  keeps the table's), so all four connections inject 3/4 of a chip's 1-hop load (6870-6885 rows each) instead of 1
+  and 1/2; link loads unchanged.
+- Two rows a packet is not possible on Blackhole: the router's max payload is 15232 B (EP4_PAYLOAD 15424 skips the test).
+- Layer (comb11, devrun --reset; y min PCC 0.99987-0.99988 every chip, two layers bit-identical):
+| | combine 302K | layer 302K | combine 1M | layer 1M |
+|---|---|---|---|---|
+| before (split 0, aperm 0) | 5.39-5.42 | 20.9 | 17.74 | 63.76 |
+| after (split 1, aperm 1: defaults) | 3.65 | 19.12 | 12.06 | 58.07 |
+| SOL (2 x 25 GB/s a direction) | 2.81 | | 9.30 | |
+- Left (1.30x SOL at both lengths): adders without sends take 3.05 ms at 302K (aperm 1): O is in 6 of 8 banks
+  (OSIDE 2), ~145 MB a bank plus the P writes, ~2.8 ms at 64 GB/s a bank; the adders now wait on their reads (compute
+  waits on input ~1.3 ms, credits ~0.04). The port's RISC work (~330 ns a row: header 41, send issue 99, credit write
+  88 ns, scan) and the connection's ~20 GB/s sit just under that. Next levers: O across all 8 banks for the combine
+  (an experts trade), credits every other row (2 slots an adder, feeder-indexed ring), the port's adder-facing work on
+  its idle BRISC.

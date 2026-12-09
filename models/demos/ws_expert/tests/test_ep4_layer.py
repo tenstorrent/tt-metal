@@ -821,6 +821,7 @@ def test_ep4_layer(mesh_device, routing):
         if it < 2:
             ys.append(per_chip(y_t))
     same = all(torch.equal(a.view(torch.int16), b.view(torch.int16)) for a, b in zip(ys[0], ys[1]))
+    comb_variants(mesh, lc, res, louts, O, P, cnt_t, fence, T, G, ph_home, y_t, ys[1], clk)
     # the ttnn ops alone, traced (stateless)
     dev_ms["exchange"] = [traced(mesh, ph_exch, warm=5, meas=5)]
     dev_ms["dispatch"] = [traced(mesh, ph_disp, warm=5, meas=5)]
@@ -851,6 +852,81 @@ def test_ep4_layer(mesh_device, routing):
         f"{max(dev_ms['combine:adders']):.3f} / {max(dev_ms['combine:ports']):.3f}; aiclk {clk} -> {clk2} MHz"
     )
     assert same and min(pccs.values()) > 0.999
+
+
+def port_diag(pst, ci, clk):
+    """Per live port of chip ci: rows sent, us loop / router-space wait / idle passes / retiring / synthetic rows /
+    their router-space wait, the router channel's slots and slot bytes (e4_comb_port.cpp stamps)."""
+    sp = (ttnn.to_torch(ttnn.get_device_tensors(pst)[ci]).to(torch.int64) & 0xFFFFFFFF).reshape(-1, 8 * 64)
+    sp = sp[sp[:, 63] != 0]
+    us = lambda c: [round(float(v) / clk, 1) for v in sp[:, c]]
+    return dict(
+        rows=sp[:, 10].tolist(), loop=us(12), space=us(11), idle=us(15), ret=us(16), syn=us(13), syn_space=us(14),
+        slots=sp[:, 17].tolist(), slot_b=sp[:, 18].tolist(), hdr=us(19), send=us(20), cred=us(21),
+        passes=sp[:, 22].tolist(),
+    )
+
+
+def comb_timeline(ast, pst, ci, clk):
+    """Chip ci, us from the first adder start: adders' first / last start and last end; each live port's start, end."""
+    g = lambda t: (ttnn.to_torch(ttnn.get_device_tensors(t)[ci]).to(torch.int64) & 0xFFFFFFFF).reshape(-1, 8 * 64)
+    sa, sp = g(ast), g(pst)
+    sa, sp = sa[sa[:, 63] != 0], sp[sp[:, 63] != 0]
+    ref = int(sa[:, 0].min())
+    rel = lambda v: round(float(((v - ref + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)) / clk, 1)
+    return dict(
+        a_start=[rel(sa[:, 0].min()), rel(sa[:, 0].max())], a_end=rel(sa[:, 63].max()),
+        p_start=[rel(v) for v in sp[:, 0]], p_end=[rel(v) for v in sp[:, 63]],
+    )
+
+
+def adder_diag(ast, ci, clk):
+    """Chip ci's adders, mean / max us: credit wait, row wait, O reads wait, CB space wait, compute in / out waits."""
+    sa = (ttnn.to_torch(ttnn.get_device_tensors(ast)[ci]).to(torch.int64) & 0xFFFFFFFF).reshape(-1, 8 * 64).double()
+    mm = lambda c: [round(float(sa[:, c].mean()) / clk, 1), round(float(sa[:, c].max()) / clk, 1)]
+    return dict(cred=mm(7), row=mm(8), reads=mm(5), cb=mm(6), cin=mm(1), cout=mm(2))
+
+
+def comb_variants(mesh, lc, res, louts, O, P, cnt_t, fence, T, G, ph_home, y_t, y_ref, clk):
+    """EP4_COMBVAR "spec;spec;...": each spec (ep4_layer.comb_knobs "k=v,...", "base" the defaults) runs the combine
+    and the home pass EP4_COMBVAR_N times on the layer's O; per spec: combine ms (max over chips, each run), the port
+    diagnostics of chips 0 / 1, y bit-identical to the layer's on chips 0-3 and 28-31."""
+    from models.demos.ws_expert.ep4_layer import comb_knobs
+
+    specs = [s_.strip() for s_ in os.environ.get("EP4_COMBVAR", "").split(";") if s_.strip()]
+    nrep = int(os.environ.get("EP4_COMBVAR_N", "2"))
+    N = mesh.get_num_devices()
+    sides = expert_side_masks(mesh, T, G) if lc.oside else None
+    chk = [0, 1, 2, 3, N - 4, N - 3, N - 2, N - 1]
+    for spec in specs:
+        kn = comb_knobs("" if spec == "base" else spec)
+        ms, same = [], True
+        for it in range(nrep):
+            ttnn.synchronize_device(mesh)
+            b = build_combine(mesh, lc, res, louts, O, P, cnt_t, fence, sides=sides, knobs=kn)
+            run_free(b, keep=[cnt_t, b[2], b[3]])
+            ttnn.synchronize_device(mesh)
+            per = [span_us([b[2], b[3]], ci, clk) / 1e3 for ci in range(N)]
+            ms.append(round(max(per), 3))
+            pa = round(max(span_us([b[2]], ci, clk) for ci in range(N)) / 1e3, 3)
+            if it == nrep - 1:
+                slow = max(range(N), key=lambda ci: per[ci])
+                diags = {ci: port_diag(b[3], ci, clk) for ci in (0, slow)}
+                adiag = adder_diag(b[2], slow, clk)
+                logger.info(
+                    f"EP4 combvar [{spec}] per chip ms {[round(v, 2) for v in per]}; slowest {slow}: "
+                    f"{comb_timeline(b[2], b[3], slow, clk)}"
+                )
+            ttnn.deallocate(b[2])
+            ttnn.deallocate(b[3])
+            sts, _ = ph_home()
+            ttnn.synchronize_device(mesh)
+            for t_ in sts:
+                ttnn.deallocate(t_)
+            yt = ttnn.get_device_tensors(y_t)
+            same &= all(torch.equal(ttnn.to_torch(yt[ci]).view(torch.int16), y_ref[ci].view(torch.int16)) for ci in chk)
+        logger.info(f"EP4 combvar [{spec}] combine ms {ms} (adders {pa}); y same {same}; ports chip 0 {diags[0]}")
+        logger.info(f"EP4 combvar [{spec}] ports chip {slow} {diags[slow]}; adders chip {slow} {adiag}")
 
 
 @pytest.mark.parametrize("mesh_device", [MESH], indirect=True)

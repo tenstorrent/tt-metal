@@ -16,7 +16,8 @@
 //     adder), 9 port ends (L1, 16 B an adder), 10 credits (L1 here, 16 B a port), 11 S5, 12 scratch (L1, 16 B a port
 //     + 16), then TensorAccessorArgs(P), (fence).
 // RT: 0 me, 1 a, 2 nt, 3 CS, 4 P addr, 5 fence addr, 6 stamps (7 credit wait cycles, 8 row wait cycles), 7 + 2 h + l
-//     the port index for home h on link l (0xFF: none), 15 + p port p's NoC x | y << 8.
+//     the port index for home h on link l (0xFF: none), 15 + p port p's NoC x | y << 8, 23 + 2 h + l the port the
+//     other way round the ring for home h on link l (0xFF: none; the tokens with bit 1 set go there).
 #include "api/dataflow/dataflow_api.h"
 
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
@@ -74,7 +75,9 @@ void kernel_main() {
             noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(src, ps.get_noc_addr(t * S5 + CS), row_bytes);
             noc_async_posted_writes_flushed();
         } else {
-            const uint32_t pi = get_arg_val<uint32_t>(7 + 2 * home + (g & 1));
+            // (the opposite chip's rows: every other pair of tokens to the port the other way round the ring, if any)
+            const uint32_t alt = get_arg_val<uint32_t>(23 + 2 * home + (g & 1));
+            const uint32_t pi = alt != 0xFF && ((g >> 1) & 1) ? alt : get_arg_val<uint32_t>(7 + 2 * home + (g & 1));
             const uint32_t n = seq[pi];
             s0 = wall();
             while (n >= NSL && w(cred + pi * 16) + NSL <= n) {

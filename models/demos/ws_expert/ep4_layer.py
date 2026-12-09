@@ -426,6 +426,28 @@ S5 = C_EP + 1  # P slots a token: one a row chip, then the shared expert's
 COMB_NBUF = 8  # adder: O rows in flight
 COMB_NSL = 1  # adder slots a port
 SLOTB = 7744  # a port slot: the row (7680 B), its descriptor, 64 B aligned
+COMB_PIPE = 3  # port: packets in flight
+COMB_NB = 0  # port: 1 retires each packet by the NoC's sent-write counter (no blocking flush)
+# 1: the opposite chip's partials (two hops either way on the 4-ring) half each way (token bit 1), so every X connection
+# injects 3/4 of a chip's 1-hop load instead of 1 / 1/2 (the fabric's tie split sends them all one way; one connection
+# takes 7.7-KB packets at ~20 GB/s)
+COMB_SPLIT = 1
+# adders' token ranges: 0 in core order, 1 each home's spread over the grid, 2 reversed. In core order the adders of the
+# chip's own tokens (local posted writes, no port) are one block of grid rows and the port feeders the rest, a different
+# block on every mesh column: the slowest columns' adders set the phase. Spread, every chip's load is the same.
+COMB_APERM = 1
+
+
+def comb_knobs(spec=None):
+    """Combine knobs from "k=v,k=v" (EP4_COMB by default): pipe, nb (the port's retire), split, nbuf (an adder's O
+    rows in flight), aperm; diagnostics (e4_comb_port.cpp): syn, synl1, nosend."""
+    spec = os.environ.get("EP4_COMB", "") if spec is None else spec
+    out = dict(pipe=COMB_PIPE, nb=COMB_NB, split=COMB_SPLIT, nbuf=COMB_NBUF, aperm=COMB_APERM, syn=0, synl1=0, nosend=0)
+    for item in filter(None, (s.strip() for s in spec.split(","))):
+        k, v = item.split("=")
+        assert k in out, k
+        out[k] = int(v)
+    return out
 
 
 def p_tensor(mesh, lc: EP4Cfg):
@@ -486,10 +508,10 @@ def expert_side_masks(mesh, T, G):
     return out
 
 
-def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None):
+def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None, knobs=None):
     """generic_op mesh program of the pre-sum and its sends (kernels e4_comb_*.cpp; one program a chip): adders on every
-    core but the X ports (each a range of the group's tokens), the ports' fabric sends into the home chips' P.
-    Returns (mesh program, io, stamps of the adders, stamps of the ports)."""
+    core but the X ports (each a range of the group's tokens), the ports' fabric sends into the home chips' P; knobs
+    (comb_knobs) the ports' settings. Returns (mesh program, io, stamps of the adders, stamps of the ports)."""
     from models.demos.ws_expert.bench_util import cb, crs, kpath, stamps_tensor
     from models.demos.ws_expert.ws_end import end_cores, token_ranges
     from models.demos.ws_expert.ws_expert import noc, sharded_l1
@@ -503,7 +525,14 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None):
     acores = [c for c in end_cores(mesh) if c not in pcores]
     NA = len(acores)
     G = lc.C * lc.TX
+    kn = comb_knobs() if knobs is None else knobs
     rng = token_ranges(G, NA)
+    if kn["aperm"] == 1:  # (each home's ranges spread over the grid: core i takes range (i % C) NA / C + i // C)
+        q = NA // lc.C
+        order = [(i % lc.C) * q + i // lc.C for i in range(q * lc.C)] + list(range(q * lc.C, NA))
+        rng = [rng[j] for j in order]
+    elif kn["aperm"] == 2:
+        rng = rng[::-1]
     ntmax = max(n for _, n in rng)
     U, RM = ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT
     rb = lc.H * 2
@@ -512,31 +541,72 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None):
     tab_flag = tab.buffer_address() + ntmax * 128
     cred = a16(acores, 4 * 8)
     scr = a16(acores, 4 * 9)
-    rows_l1 = sharded_l1(mesh, acores, [COMB_NBUF * 4 * 32, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    NBUF = kn["nbuf"]
+    rows_l1 = sharded_l1(mesh, acores, [NBUF * 4 * 32, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
+
+    def port_index(c):
+        """{(home, link): port index} on chip column c: the fabric's first hop toward home (on a ring it splits the tie
+        itself), link li."""
+        pidx = {}
+        for pi, (d, li, _, _, _) in enumerate(ports[(0, c)]):
+            for h in range(Cn):
+                if h != c and hops[(0, c, 0, h)] == d:
+                    pidx[(h, li)] = pi
+        return pidx
+
+    def alt_index(c):
+        """kn split: {(home, link): port index} of the port the other way round the ring, for the opposite chip."""
+        if not kn["split"] or Cn != 4:
+            return {}
+        pl0, h = ports[(0, c)], (c + 2) % Cn
+        other = {"X+": "X-", "X-": "X+"}[hops[(0, c, 0, h)]]
+        return {(h, li): pi for pi, (d, li, _, _, _) in enumerate(pl0) if d == other}
+
+    def feeders(c):
+        """Per port of chip column c: the adders whose token range sends it rows (the port scans only these)."""
+        pidx, alt = port_index(c), alt_index(c)
+        out = [[] for _ in ports[(0, c)]]
+        for me, (a, nt) in enumerate(rng):
+            hit = set()
+            for h in range(Cn):  # (the range's tokens of home h, both parities once it has two, both ways if split)
+                g0, g1 = max(a, h * lc.TX), min(a + nt, (h + 1) * lc.TX)
+                if h != c and g1 > g0:
+                    hit |= {pidx[(h, g & 1)] for g in range(g0, min(g1, g0 + 2))}
+                    hit |= {alt[(h, g & 1)] for g in range(g0, min(g1, g0 + 4)) if (h, g & 1) in alt}
+            for pi in sorted(hit):
+                out[pi].append(me)
+        return out
+
+    feed_c = {c: feeders(c) for c in range(Cn)}
     ring = sharded_l1(mesh, pcores, [NA * COMB_NSL * SLOTB // 4 // 16, 16], U, RM, torch.int32)
     pfl = a16(pcores, 4 * NA)
     pend = a16(pcores, 4 * NA)
     for t in (tab, rows_l1, ring, pfl, pend, scr):
         assert t.buffer_address() % 64 == 0
+    hdrs = a16(pcores, (4 * kn["pipe"] + 1) * 64 + 3 * NA)  # (the ports' header rings, 256 B a header; scan state)
+    syn_l1 = a16(pcores, rb // 4) if kn["synl1"] else None
+    pt_defs = [("E4C_PIPE", str(kn["pipe"])), ("E4C_NB", str(kn["nb"])), ("E4C_HDR", str(hdrs.buffer_address()))]
+    pt_defs += [("E4C_TX", str(lc.TX)), ("E4C_SYN", str(kn["syn"])), ("E4C_NOSEND", str(kn["nosend"]))]
+    pt_defs.append(("E4C_MESH_Y", str(R)))
+    if syn_l1 is not None:
+        pt_defs.append(("E4C_SYN_L1", str(syn_l1.buffer_address())))
     ast = stamps_tensor(mesh, acores)
     pst = stamps_tensor(mesh, pcores)
     ta = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     xy = lambda c: noc(mesh, *c)[0] | noc(mesh, *c)[1] << 8
     gx = xy(gate_core(mesh))
     aset = crs(acores)
-    rd_ct = [COMB_NBUF, tab.buffer_address(), tab_flag, rb, COMB_NBUF * 2048] + ta(louts["runs"]) + ta(O)
+    rd_ct = [NBUF, tab.buffer_address(), tab_flag, rb, NBUF * 2048] + ta(louts["runs"]) + ta(O)
     cp_ct = [tab.buffer_address(), tab_flag]
     mpd = ttnn.MeshProgramDescriptor()
     for r in range(R):
         for c in range(Cn):
             pl = ports[(r, c)]
             NP = len(pl)
-            # port of (home, link): the fabric's first hop toward home (on a ring it splits the tie itself), link li
-            pidx = {}
-            for pi, (d, li, _, _, _) in enumerate(pl):
-                for h in range(Cn):
-                    if h != c and hops[(r, c, r, h)] == d:
-                        pidx[(h, li)] = pi
+            assert [p_[:2] for p_ in pl] == [p_[:2] for p_ in ports[(0, c)]]
+            assert all(hops[(r, c, r, h)] == hops[(0, c, 0, h)] for h in range(Cn) if h != c)
+            pidx, alt = port_index(c), alt_index(c)
+            feed = feed_c[c]
             wr_ct = [lc.TX, rb, tab.buffer_address(), tab_flag, NP, COMB_NSL, SLOTB, ring.buffer_address()]
             wr_ct += [pfl.buffer_address(), pend.buffer_address(), cred.buffer_address(), S5, scr.buffer_address()]
             wr_ct += ta(P) + ta(fence)
@@ -549,6 +619,7 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None):
                 args = [me, a, nt, c, P.buffer_address(), fence.buffer_address(), ast.buffer_address()]
                 args += [pidx.get((h, l), 0xFF) for h in range(4) for l in range(2)]
                 wr_rt[x][y] = args + [xy(p[2]) for p in pl] + [0] * (8 - NP)
+                wr_rt[x][y].extend([alt.get((h, l), 0xFF) for h in range(4) for l in range(2)])
             kernels = [
                 ttnn.KernelDescriptor(
                     kernel_source=kpath("e4_comb_rd.cpp"),
@@ -587,13 +658,13 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None):
                     core_ranges=crs(mycores),
                     compile_time_args=pt_ct,
                     runtime_args=pt_rt,
-                    defines=FAB_DEFS,
+                    defines=FAB_DEFS + pt_defs,
                     config=dm(1),
                 )
             )
             cbs = [
                 ttnn.cb_descriptor_from_sharded_tensor(0, rows_l1),
-                cb(1, ttnn.bfloat16, COMB_NBUF, aset),
+                cb(1, ttnn.bfloat16, NBUF, aset),
                 cb(16, ttnn.bfloat16, 2 * 4, aset),
                 cb(17, ttnn.bfloat16, 1, aset),
             ]
@@ -610,9 +681,16 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None):
                         worker_core=ttnn.CoreCoord(x, y),
                     )
                 )
+                hm = sum(1 << h for (h, l_), q in pidx.items() if q == pi)
+                flip = sum(1 << h for (h, l_), q in alt.items() if q == pi)
+                p.kernels[3].runtime_args[x][y].extend(
+                    [hm, li, xy((x, y)), len(feed[pi])] + feed[pi] + [0] * (NA - len(feed[pi])) + [flip]
+                )
             mc = ttnn.MeshCoordinate(r, c)
             mpd[ttnn.MeshCoordinateRange(mc, mc)] = p
-    io = [louts["runs"], O, P, cnt_t, fence, tab, cred, scr, rows_l1, ring, pfl, pend, ast, pst]
+    io = [louts["runs"], O, P, cnt_t, fence, tab, cred, scr, rows_l1, ring, pfl, pend, hdrs, ast, pst]
+    if syn_l1 is not None:
+        io.insert(-2, syn_l1)
     return mpd, io, ast, pst
 
 
