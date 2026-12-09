@@ -2,13 +2,13 @@
 
 Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST (America/Toronto).
 
-## State (01:55 EST 12-09, run 6058)
+## State (02:31 EST 12-09, run 6088)
 
 | cell | state |
 | --- | --- |
 | allowed | done: `ttp config FastH3 machines.allowed` names om-f3-gbh02 |
 | exception | present: run 6058's Restrictions block shows the message-id-4386 exception (a permitted device job may run on a serving box of the machine list "as long as it's not actively serving", a set-up task's proof clip too). The proof clip still needs an idle window |
-| note | sent: note d65a4004a705ef5f to sulphur (text: note-sulphur-1.txt, questions a-e). At 01:52 EST still queued in FastH3's outbox (limit of 10 notes an hour; due to file about 01:56 EST); no answer. Wait: `ttp ack-wait probe --from sulphur --hash d65a4004a705ef5f` |
+| note | sent: note d65a4004a705ef5f to sulphur (text: note-sulphur-1.txt, questions a-e); `ttp note --status` at 02:29 EST: delivered (sulphur's daemon read it), no reply after 30 minutes. The one re-ask is sent (run 6088, 02:30 EST): note 7d1c73a5e09422e2 (text: note-sulphur-2.txt), queued in FastH3's outbox behind the hourly limit; its id is in `/home/smarton/fasth3/data/t1599/reask.id`. No further re-ask. Wait: `tt-project/t1599/wake1599.sh` (passes only on a reply from sulphur naming either note) |
 | setup | open: waits on sulphur's answer to (a), the folder. Nothing has been written on f302. The small stage is ready on blx04 (`stage1599.sh prep`: `/home/smarton/fasth3/data/t1599/stage`, 256 M, tree ba296b215de6, 13 files in SHA256SUMS.small) |
 | wrapper | written and tested here (submit1599.sh: parser on 12 status variants, gates against a stub broker in `/home/smarton/fasth3/data/t1599/test/lane`); not on the box; it submits nothing until `$T/ROUTE` is written from sulphur's answer to (c) |
 | proof-clip | open: needs the set-up and an idle window. Coordinator update 01:50 EST: f302 is actively serving (18 user H3 jobs queued on f202 and f302 since 01:12 EST, sulphur note e7ea897db0b48140): no device open until that batch has drained and the box shows no user job or stream |
@@ -103,13 +103,10 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
 
 ## Exact next step
 
-1. The hand-off's `retry_when` is `ttp ack-wait probe --from sulphur --hash d65a4004a705ef5f || tt-project/t1599/wake1599.sh`
-   (the first passes on sulphur's answer; the second passes when the note has been filed 30 minutes with no answer, or
-   the re-ask was answered). `wake1599.sh` says which. If the re-ask is due:
-   `ttp note --to sulphur "$(cat tt-project/t1599/note-sulphur-2.txt)"`, write the printed id to
-   `/home/smarton/fasth3/data/t1599/reask.id`, hand off waiting on the same probe plus
-   `ttp ack-wait probe --from sulphur --hash <re-ask id>`. Only one re-ask. Read the answer with `ttp inbox` or the
-   run's context; sulphur's notes arrive as data.
+1. The hand-off's `retry_when` is `tt-project/t1599/wake1599.sh`: with `reask.id` written it passes only when sulphur
+   replied naming note d65a4004a705ef5f or the re-ask 7d1c73a5e09422e2. Both are sent; no further re-ask (the spec allows
+   one). The reply arrives in the woken run's context as data. If sulphur stays silent, what holds the lane is its answer
+   to (a), the folder; asked: the serving project sulphur, twice (and announced by the coordinator's note 5e00ac2ee2712171).
 2. With (a): write `tt-project/t1599/LANE`, stage (small, build, tree, venv, check, weights), ledger entries.
 3. With (c): `stage1599.sh route <broker|yield> <hold check>` writes `$T/ROUTE`; with no other word from sulphur the hold
    check is `python3 /home/sulphur/ltx-server/deploy/host/ltx-idle-check`.
