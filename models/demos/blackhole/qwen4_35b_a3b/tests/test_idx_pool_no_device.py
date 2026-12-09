@@ -6,6 +6,7 @@
     env -u TT_VISIBLE_DEVICES TT_METAL_MOCK_CLUSTER_DESC_PATH=<umd descriptors>/blackhole_P150.yaml python -m pytest --confcutdir=tests tests/test_idx_pool_no_device.py
 """
 
+import difflib
 import hashlib
 from pathlib import Path
 
@@ -370,6 +371,104 @@ def test_w1_tile_ids_vector_is_exactly_32_entries(expect_error):
     ):
         with expect_error(ValueError, "tile_ids must be"):
             _check_tile_ids(ttnn, bad, 8)
+
+
+# ------------------------------------------------------------------------------------------------------------------ S1.v2: the per-lane chunk bound (c-idx/IDX_S1V2.md)
+S1V2_LANE_KERNELS = {  # lane kernel -> audited S1 kernel it is a copy of; the CODE diff (comments / blank lines dropped) is pinned, so any further edit fails here
+    "idx_score_lane_reader.cpp": (
+        "idx_score_reader.cpp",
+        "44e790bdb9761a869d8051ae3764067cd8a1bee43491890021ea288dc341998d",
+    ),
+    "idx_score_lane_compute.cpp": (
+        "idx_score_compute.cpp",
+        "58d99792542edf926a5d502517155179b08f6d1e7de6d85637d16cc35eeda0b1",
+    ),
+    "idx_score_lane_writer.cpp": (
+        "idx_score_writer.cpp",
+        "8739221d7b0ba059e0abd2a4a2ea330c2501608d6b27a46d51044619d0bc4ac8",
+    ),
+}
+
+
+def _code_diff(name):
+    audited, _ = S1V2_LANE_KERNELS[name]
+    a, b = _code((KDIR / audited).read_text()).splitlines(), _code((KDIR / name).read_text()).splitlines()
+    return "\n".join(difflib.unified_diff(a, b, lineterm="", n=0))
+
+
+@pytest.mark.parametrize("name", sorted(S1V2_LANE_KERNELS))
+def test_s1v2_lane_kernels_differ_from_the_audited_ones_only_by_the_listed_edits(name):
+    """S1.v2 (audit brief c-idx/AUDIT_BRIEF_IDX_S1V2.md): the three lane kernels are the audited S1 kernels plus a pinned code diff; the audited files are untouched (S1_COPIES / the S1 tests above)."""
+    assert "PROVENANCE:" in "\n".join((KDIR / name).read_text().splitlines()[:6]), name
+    assert hashlib.sha256(_code_diff(name).encode()).hexdigest() == S1V2_LANE_KERNELS[name][1], _code_diff(name)
+
+
+def test_s1v2_lane_kernels_have_one_bound_protocol():
+    """No scalar bound tensor left; the reader / writer derive the chunk count from valid_rows[b] with the same two header functions, the compute pops ONE mailbox page per item INSIDE the item loop."""
+    rd, cp, wr = [(KDIR / f"idx_score_lane_{k}.cpp").read_text() for k in ("reader", "compute", "writer")]
+    for text in (rd, wr):
+        assert "bound_args" not in text and "bound_acc" not in text and "bounded" not in text
+    assert rd.count("index_score_live_chunks(word[0], Tt, KC)") == 1 and rd.count("valid_acc.get_noc_addr(b)") == 1
+    assert (
+        wr.count("index_score_live_chunks(valid, total_chunks * KC, KC)") == 1
+        and wr.count("valid_acc.get_noc_addr(b)") == 1
+    )
+    assert rd.count("cb_push_back(cb_bound, 1)") == 1 and rd.count("cb_reserve_back(cb_bound, 1)") == 1
+    loop = cp.index("for (uint32_t it = 0; it < n_items; ++it) {")
+    assert (
+        cp.count("cb_wait_front(cb_bound, 1)") == 1
+        and cp.count("cb_pop_front(cb_bound, 1)") == 1
+        and cp.index("cb_pop_front(cb_bound, 1)") > loop
+    )
+    audited = (KDIR / "idx_score_bound.hpp").read_text()
+    assert hashlib.sha256(audited.encode()).hexdigest().startswith("4c363dde18b5")  # the header is the audited one
+
+
+def test_s1v2_lane_reference_is_v1_without_the_dead_chunks():
+    """score_paged_lanes: every lane over its own chunks.  Against the v1 reference with the scalar bound = the longest lane: the written columns of v2 are a subset, equal where both are finite, and every column
+    v1 writes beyond a short lane's last live chunk is the finite NEG; a lane of 0 blocks scores ONE chunk of NEG."""
+    rng = np.random.default_rng(3)
+    p = ip.IdxPool(40)
+    p.k[:] = rng.standard_normal(p.k.shape).astype(np.float32)
+    width, lanes = 4096, 6
+    table = rng.integers(1, 40, size=(lanes, width // 32))
+    q, g = rng.standard_normal((lanes, 4, 128)), rng.random(4)
+    valid = [4000, 300, 5, 0, 256, 257]
+    v2 = ip.score_paged_lanes(p, table, q, g, valid, width)
+    bound = max(valid)
+    for lane in range(lanes):
+        v1 = ip.score_paged(p, table[lane], q[lane], g, valid[lane], width, min_cols=bound, bounded=True)
+        w2 = ~np.isnan(v2[lane])
+        assert w2.sum() == min(max(1, -(-valid[lane] // 256)), width // 256) * 256
+        assert np.array_equal(v1[w2], v2[lane][w2])  # both written: identical
+        extra = ~np.isnan(v1) & ~w2
+        assert (v1[extra] == ip.NEG).all()  # what v1 streamed and scored beyond the lane's own chunks is all masked
+        assert np.isnan(v2[lane][~w2]).all()
+    assert (v2[3][:256] == ip.NEG).all() and np.isnan(v2[3][256:]).all()
+
+
+def test_s1v2_lane_plan_streams_exactly_the_useful_chunks():
+    """s1_lane_plan: streamed == useful (no dead chunk), never more than v1 (lanes x longest), equal lanes == v1; the busiest core does at most ceil(longest live / n_bands) chunks; items stay <= cores."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import qsa_q4
+
+    rng = np.random.default_rng(5)
+    for cores in (110, 120, 130):
+        for lanes in (1, 2, 4, 8, 16, 32):
+            for tc in (16, 64, 256, 1024):
+                for _ in range(12):
+                    valid = [int(rng.integers(0, tc * 256 + 400)) for _ in range(lanes)]
+                    pl = qsa_q4.s1_lane_plan(lanes, tc, cores, valid)
+                    assert pl["streamed"] == pl["useful"] <= pl["v1_streamed"]
+                    assert pl["items"] <= cores and 0 < pl["balance"] <= 1.0
+                    assert pl["max_work"] <= -(-max(pl["live_chunks"]) // pl["n_bands"])
+                eq = qsa_q4.s1_lane_plan(lanes, tc, cores, [tc * 256 - 1] * lanes)
+                assert (
+                    eq["streamed"] == eq["v1_streamed"] and eq["balance"] == qsa_q4.s1_plan(lanes, tc, cores)["balance"]
+                )  # equal lanes: the v1 floor split
+    one_long = qsa_q4.s1_lane_plan(
+        8, 1024, 120, [262144] + [25600] * 7
+    )  # AgentX shape: one 1M lane, seven 100k lanes (blocks = tokens / 4)
+    assert one_long["useful"] == 1024 + 7 * 100 and one_long["v1_streamed"] == 8 * 1024
 
 
 def _s1_plan():

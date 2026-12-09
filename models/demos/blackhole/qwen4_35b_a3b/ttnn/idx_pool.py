@@ -122,6 +122,17 @@ def check_table_rows(table, lane_pages, *, row0: int):
             raise ValueError(f"lane {b}: table row {row0 + b} does not hold its pages{hint}")
 
 
+def score_paged_lanes(pool: IdxPool, table, q, gate, valid, width: int, *, row0: int = 0):
+    """S1.v2 reference (``index_score_paged(lane_bound=True)``): lane l = ``score_paged`` over ITS OWN live chunks (``live = valid[l]``, no scalar bound, no 512-column floor): rows ``[lanes, width]``;
+    ``table`` rows ``row0 + l`` (the global-row table of S1), ``q`` [lanes, H, d] (the lane's H heads), ``gate`` [H]."""
+    return np.stack(
+        [
+            score_paged(pool, np.asarray(table)[row0 + lane], q[lane], gate, int(v), width, min_cols=0, bounded=True)
+            for lane, v in enumerate(valid)
+        ]
+    )
+
+
 def topk_ref(row, valid: int, k: int):
     v = min(max(int(valid), k), len(row))
     cols = np.arange(v)

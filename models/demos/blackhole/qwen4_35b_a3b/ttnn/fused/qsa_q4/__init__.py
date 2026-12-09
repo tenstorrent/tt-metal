@@ -416,6 +416,11 @@ def idx_page_gather(pool, table, out):
 IDX_SCORE_READER = fp.kernel_source("qsa_q4", "idx_score_reader.cpp")
 IDX_SCORE_COMPUTE = fp.kernel_source("qsa_q4", "idx_score_compute.cpp")
 IDX_SCORE_WRITER = fp.kernel_source("qsa_q4", "idx_score_writer.cpp")
+IDX_SCORE_LANE_READER = fp.kernel_source(
+    "qsa_q4", "idx_score_lane_reader.cpp"
+)  # S1.v2: every lane scored over its OWN live chunks (c-idx/IDX_S1V2.md)
+IDX_SCORE_LANE_COMPUTE = fp.kernel_source("qsa_q4", "idx_score_lane_compute.cpp")
+IDX_SCORE_LANE_WRITER = fp.kernel_source("qsa_q4", "idx_score_lane_writer.cpp")
 IDX_SCORE_KC = 8  # key tiles (= pool pages) per scorer chunk: 8 pages = 256 score columns
 IDX_SCORE_FIDELITY = (
     qb.ttnn.MathFidelity.HiFi4
@@ -448,6 +453,33 @@ def s1_plan(lanes: int, total_chunks: int, cores: int, live_chunks=None):
     )
 
 
+def s1_lane_plan(lanes: int, total_chunks: int, cores: int, valid, kc: int = 8):
+    """The work of ``index_score_paged(lane_bound=True)`` (S1.v2; pure python, mirrors idx_score_bound.hpp): lane b scores ``live_b = clamp(ceil(valid[b] / (32 kc)), 1, total_chunks)`` chunks, split over
+    the SAME ``n_bands`` bands as the static plan (``per_band = ceil(live_b / n_bands)``; a band that starts past ``live_b`` is empty); item i = (lane i // n_bands, band i % n_bands) goes to core
+    ``i % n_cores``.  ``streamed`` = chunks read in total (= ``useful``: no dead chunk is touched; S1 v1 streams ``lanes * max(live_b)``), ``max_work`` = chunks of the busiest core (the makespan in
+    chunks), ``balance`` = mean / max over the used cores."""
+    plan = s1_plan(lanes, total_chunks, cores)
+    n_bands, items, n_cores = plan["n_bands"], plan["items"], plan["n_cores"]
+    chunk = 32 * kc
+    live = [min(max(1, -(-int(v) // chunk)), total_chunks) for v in valid]
+    work = [0] * n_cores
+    for it in range(items):
+        b, band = divmod(it, n_bands)
+        per = -(-live[b] // n_bands)
+        work[it % n_cores] += max(0, min(band * per + per, live[b]) - band * per)
+    return dict(
+        n_bands=n_bands,
+        items=items,
+        n_cores=n_cores,
+        live_chunks=live,
+        streamed=sum(work),
+        useful=sum(live),
+        max_work=max(work),
+        balance=(sum(work) / n_cores) / max(work),
+        v1_streamed=lanes * max(live),
+    )
+
+
 def index_score_paged(
     iqr,
     gate,
@@ -460,8 +492,10 @@ def index_score_paged(
     row0: int = 0,
     segments: int = 1,
     bound=None,
+    lane_bound: bool = False,
     kc: int = IDX_SCORE_KC,
     fidelity=None,
+    _max_cores: int = 0,
 ):
     """IDX S1: the decode scorer of the paged index pool, per lane, no key gather (port of GLM ``index_score_decode``, c-idx/IDX_DESIGN.md s2.5).
     ``out[lane * segments + s, 0, 0, c] = score of block s * seg_cols + c`` of lane ``lane`` = sum_h gate[h] * relu(iqr[h, row0 + lane] . key[block]), the lane's keys read
@@ -469,6 +503,9 @@ def index_score_paged(
     lies in a scored chunk is OVERWRITTEN with the finite NEG 0xFF7F (a NaN or stale key under the mask never survives). With ``bound`` ([1, 1] uint32 ROW_MAJOR, columns in use this step,
     one value per chip) only the first ceil(bound / 256) chunks (at least one) of every lane's row are read and written: the columns beyond stay untouched, the caller guarantees
     ``bound >= valid_rows[lane]`` for every lane and ``bound >= IDX_SCORE_MIN_COLS`` unless the row is shorter. Without ``bound`` the whole row is scored.
+    ``lane_bound=True`` (S1.v2, the per-lane chunk bound; excludes ``bound``): every lane is scored over its OWN ceil(valid_rows[lane] / 256) chunks (at least one, capped at the row width): the columns beyond
+    a lane's last live chunk are untouched, no dead chunk is read, computed or written (S1 v1 streams ``lanes x bound``); the caller bounds every consumer of the row by the same ``valid_rows``.
+    ``_max_cores`` (> 0) caps the work grid: a test hook (more than one item per core).
     ``iqr`` [1, H, 32, 128] bf16 TILE (the index_tail4 query output; row = lane row, H = the chip's index heads), ``gate`` [1, 1, 32, H] bf16 TILE (the stock ``index_gate``: row 0 is the
     head weights), ``pool`` [P, 1, 32, 128] bf16 TILE, ``table`` uint32 ROW_MAJOR [1, 1, R, N] (R >= row0 + lanes, N % 16 == 0, N >= W / 32; the lane rows of the host-staged table),
     ``valid_rows`` [lanes, 1] uint32 ROW_MAJOR (complete blocks per lane), ``out`` [lanes * segments, 1, 1, W / segments] bf16 ROW_MAJOR with W / segments a multiple of 256
@@ -541,6 +578,8 @@ def index_score_paged(
         )
     if vs != (lanes, 1) or valid_rows.dtype != ttnn.uint32 or valid_rows.layout != ttnn.ROW_MAJOR_LAYOUT:
         raise ValueError(f"valid_rows must be uint32 ROW_MAJOR [{lanes}, 1], got {vs} {valid_rows.dtype}")
+    if lane_bound and bound is not None:
+        raise ValueError("lane_bound (per-lane chunk bound from valid_rows) excludes the scalar bound")
     bounded = bound is not None
     if bounded and (
         tuple(bound.shape) != (1, 1) or bound.dtype != ttnn.uint32 or bound.layout != ttnn.ROW_MAJOR_LAYOUT
@@ -548,7 +587,8 @@ def index_score_paged(
         raise ValueError(f"bound must be uint32 ROW_MAJOR [1, 1], got {tuple(bound.shape)} {bound.dtype}")
     mesh = pool.device()
     grid = mesh.compute_with_storage_grid_size()
-    plan = s1_plan(lanes, total_chunks, grid.x * grid.y)
+    n_grid = min(grid.x * grid.y, _max_cores) if _max_cores > 0 else grid.x * grid.y
+    plan = s1_plan(lanes, total_chunks, n_grid)
     n_bands, band_chunks, items, n_cores = plan["n_bands"], plan["band_chunks"], plan["items"], plan["n_cores"]
     cores = [ttnn.CoreCoord(c // grid.y, c % grid.y) for c in range(n_cores)]
     core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
@@ -576,13 +616,30 @@ def index_score_paged(
     acc = fp.accessor_args
     bound_t = bound if bounded else iqr  # placeholder accessor when unbounded (never read)
     bound_rt = [bound.buffer_address(), bound.buffer_aligned_page_size()] if bounded else [0, 64]
-    reader_ct = (
-        [dt, kc, tt, tile, heads, int(bounded), ps[0]] + acc(iqr) + acc(pool) + acc(gate) + acc(table) + acc(bound_t)
-    )
-    compute_ct = [dt, kc, int(bounded)]
-    writer_ct = (
-        [kc] + acc(out) + [seg_cols, segments] + acc(valid_rows) + [int(bounded)] + acc(bound if bounded else out)
-    )
+    if (
+        lane_bound
+    ):  # S1.v2: the fifth reader accessor / runtime pair is valid_rows (no scalar bound tensor), the writer has no bound pair
+        valid_rt = [valid_rows.buffer_address(), valid_rows.buffer_aligned_page_size()]
+        if valid_rt[1] > 64:  # the reader / writer land one valid_rows page in a 64 B scratch CB page (cb 7 / 8)
+            raise ValueError(f"valid_rows page {valid_rt[1]} B exceeds the 64 B scratch page of the lane kernels")
+        reader_ct = (
+            [dt, kc, tt, tile, heads, 1, ps[0]] + acc(iqr) + acc(pool) + acc(gate) + acc(table) + acc(valid_rows)
+        )
+        compute_ct = [dt, kc, 1]
+        writer_ct = [kc] + acc(out) + [seg_cols, segments] + acc(valid_rows)
+    else:
+        reader_ct = (
+            [dt, kc, tt, tile, heads, int(bounded), ps[0]]
+            + acc(iqr)
+            + acc(pool)
+            + acc(gate)
+            + acc(table)
+            + acc(bound_t)
+        )
+        compute_ct = [dt, kc, int(bounded)]
+        writer_ct = (
+            [kc] + acc(out) + [seg_cols, segments] + acc(valid_rows) + [int(bounded)] + acc(bound if bounded else out)
+        )
     reader_rt, compute_rt, writer_rt = [], [], []
     for c, core in enumerate(cores):
         n_items = (items - c + n_cores - 1) // n_cores
@@ -600,7 +657,7 @@ def index_score_paged(
                     band_chunks,
                     total_chunks,
                 ]
-                + bound_rt
+                + (valid_rt if lane_bound else bound_rt)
                 + [table.buffer_address(), table.buffer_page_size(), row0],
             )
         )
@@ -610,13 +667,18 @@ def index_score_paged(
                 core,
                 [c, n_items, n_cores, out.buffer_address(), out_row_bytes, n_bands, band_chunks, total_chunks]
                 + [valid_rows.buffer_address(), valid_rows.buffer_aligned_page_size()]
-                + bound_rt,
+                + ([] if lane_bound else bound_rt),
             )
         )
+    src = (
+        (IDX_SCORE_LANE_READER, IDX_SCORE_LANE_COMPUTE, IDX_SCORE_LANE_WRITER)
+        if lane_bound
+        else (IDX_SCORE_READER, IDX_SCORE_COMPUTE, IDX_SCORE_WRITER)
+    )
     kernels = [
-        fp.reader_kernel(IDX_SCORE_READER, core_set, reader_ct, reader_rt),
-        fp.compute_kernel(IDX_SCORE_COMPUTE, core_set, compute_ct, compute_rt, fidelity=fidelity or IDX_SCORE_FIDELITY),
-        fp.writer_kernel(IDX_SCORE_WRITER, core_set, writer_ct, writer_rt),
+        fp.reader_kernel(src[0], core_set, reader_ct, reader_rt),
+        fp.compute_kernel(src[1], core_set, compute_ct, compute_rt, fidelity=fidelity or IDX_SCORE_FIDELITY),
+        fp.writer_kernel(src[2], core_set, writer_ct, writer_rt),
     ]
     io = [iqr, gate, pool, table, valid_rows] + ([bound] if bounded else []) + [out]
     return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs))
