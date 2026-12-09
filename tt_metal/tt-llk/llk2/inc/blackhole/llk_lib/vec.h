@@ -95,6 +95,7 @@
 #include "llk_lib/vec/hardtanh.h"
 #include "llk_lib/vec/mul_scalar.h"
 #include "llk_lib/vec/recip.h"
+#include "llk_lib/vec/relu.h"
 #include "llk_lib/vec/relu_max.h"
 #include "llk_lib/vec/rsqrt.h"
 #include "llk_lib/vec/selu.h"
@@ -216,6 +217,10 @@ inline __attribute__((always_inline, flatten)) void vec_function_init()
     {
         vec_relu_max_init<fast, fp32>();
     }
+    else if constexpr (P.function == VecFunction::Relu)
+    {
+        vec_relu_init<fast, fp32>();
+    }
     else if constexpr (P.function == VecFunction::Sigmoid)
     {
         vec_sigmoid_init<fast, fp32>();
@@ -327,6 +332,10 @@ inline __attribute__((always_inline)) void vec_function_face([[maybe_unused]] Sc
     else if constexpr (P.function == VecFunction::ReluMax)
     {
         vec_relu_max_iterations<fast, fp32, n>(scalars...);
+    }
+    else if constexpr (P.function == VecFunction::Relu)
+    {
+        vec_relu_iterations<fast, fp32, n>();
     }
     else if constexpr (P.function == VecFunction::Sigmoid)
     {

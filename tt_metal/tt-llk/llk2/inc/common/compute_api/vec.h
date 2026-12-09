@@ -13,6 +13,7 @@
 // The calls, with their scalars:
 //   vec_silu(acc)                vec_tanh(acc)               vec_gelu(acc)              vec_gelu_tanh(acc)
 //   vec_sigmoid(acc)             vec_hardsigmoid(acc)        vec_relu_max(acc, max)     vec_hardtanh(acc, min, max)
+//   vec_relu(acc)
 //   vec_selu(acc, scale, alpha)  vec_softplus(acc, beta, beta_reciprocal, threshold)
 //   vec_exp(acc)                 vec_recip(acc)
 //   vec_rsqrt(acc)               vec_square(acc)             vec_mul_scalar(acc, s)     vec_add_scalar(acc, s)
@@ -155,6 +156,15 @@ template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
 inline __attribute__((always_inline)) auto vec_relu_max(const Tensor<D, RD>& acc, std::uint32_t max)
 {
     return detail::vec<vec_call {VecFunction::ReluMax, Mods}>(acc, max);
+}
+
+/// max(x, 0) as 1.0's relu_tile: only the negative lanes (and -0.0) are written, with +0.0; every other datum keeps
+/// its bits (positive denormals, NaNs), in place; returns acc as the SFPU's. Not vec_relu_max(acc, +inf), which
+/// rewrites every lane (flushing denormals, +NaN -> +inf).
+template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
+inline __attribute__((always_inline)) auto vec_relu(const Tensor<D, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::Relu, Mods}>(acc);
 }
 
 /// sigmoid(x), in place; returns acc as the SFPU's.

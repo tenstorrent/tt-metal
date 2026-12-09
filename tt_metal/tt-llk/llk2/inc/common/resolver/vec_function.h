@@ -33,7 +33,8 @@ enum class VecFunction : std::uint32_t
     Rsqrt,       ///< 1 / sqrt(x)
     Square,      ///< x * x
     MulScalar,   ///< x * scalar, the scalar an FP32 bit pattern given at run time
-    AddScalar    ///< x + scalar, the scalar an FP32 bit pattern given at run time
+    AddScalar,   ///< x + scalar, the scalar an FP32 bit pattern given at run time
+    Relu         ///< max(x, 0); only the negative lanes are written (1.0's relu_tile), the others keep their bits
 };
 
 /// Which of a function's algorithms runs. Every function has Exact; the Resolver says which others it has.
