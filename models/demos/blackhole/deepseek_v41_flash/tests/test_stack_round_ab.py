@@ -23,7 +23,8 @@ stock / set alternate STACK_ALT times from the same restored state:
 Results: FD_OUT/stack_ab.json and STACK_ARM / STACK_AB lines.
 Env: STACK_SETS ('name:FLAG,FLAG=V;...'), STACK_BASE (comma list), STACK_ALT (default 3), STACK_SEEDS (route draws, default 3), STACK_WALLS
 (default M,A), STACK_BUDGET_S (no new set or draw after this many seconds from the test start; 0 = no limit), STACK_HOSTS_FILE / STACK_AGENT
-(TIMED start / end lines around the timing loops), MB_ROUTES, plus the FD_* variables of test_fusedec_round_prof.py except FD_ROUTES.
+(TIMED start / end lines around the timing loops), STACK_NONEXACT (comma list of set names that are not bit-exact by design: the checks of their ON
+arms are reported but do not fail the run; their OFF arms must still match stock), MB_ROUTES, plus the FD_* variables of test_fusedec_round_prof.py except FD_ROUTES.
 """
 
 import hashlib
@@ -65,6 +66,7 @@ def _sets():
 
 
 SETS = _sets()
+NONEXACT = set(_parse(os.environ.get("STACK_NONEXACT", "")))
 BASE = _parse(os.environ.get("STACK_BASE", ""))
 ALL_FLAGS = sorted({f.partition("=")[0] for _, fl in SETS for f in fl} | {f.partition("=")[0] for f in BASE})
 _ORIG = {k: os.environ.get(k) for k in ALL_FLAGS}
@@ -465,7 +467,7 @@ def test_stack_round_ab(mesh_device):
                                 pack2_equal=_eq(p2, rk[2]),
                             )
                             chk["pass"] = chk["logits_bitexact"] and chk["pack1_equal"] and chk["pack2_equal"]
-                            ok_all &= chk["pass"]
+                            ok_all &= chk["pass"] or (name in NONEXACT and v == "on")
                         chk["sha"] = _digest(lg)
                         checks.append(chk)
                         fresh()

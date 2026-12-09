@@ -31,6 +31,11 @@ def enabled():
     return os.environ.get("DSV41_AF_MINBYTE", "0") == "1"
 
 
+def build():
+    """upload the stage-A weight copy: DSV41_AF_MINBYTE, or DSV41_AF_MINBYTE_BUILD alone (round A/B: the path is then a call-time switch)"""
+    return enabled() or os.environ.get("DSV41_AF_MINBYTE_BUILD", "0") == "1"
+
+
 def mb_weight(md, w):
     """w [1, 1, DIM, 1792] ([in, out], torch) -> the stage-A copy: on chip column c, bank t (< 7) holds column tile 7c + t (160 K tiles in
     K order), bank 7 zeros. Format as the streamed copies (AF_WDT)."""

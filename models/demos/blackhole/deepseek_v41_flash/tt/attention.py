@@ -220,7 +220,7 @@ class DSV41Attention:
             )
             from models.demos.blackhole.deepseek_v41_flash.tt import af_minbyte as _MB
 
-            if _MB.enabled() and self.af_split == 1:
+            if _MB.build() and self.af_split == 1:
                 # DSV41_AF_MINBYTE: the stage-A copy of wqkv (chip column c streams only the 7 tiles of bank core c)
                 self.af_w1mb = _MB.mb_weight(
                     md, torch.cat([w["wq_a"].T, w["wkv"].T], dim=1).reshape(1, 1, DIM, Q_LORA + HEAD_DIM)
