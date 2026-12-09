@@ -527,6 +527,7 @@ class QsaChipStock:
         tail_fuse=False,
         one_index=False,
         kv_fmt="bf16",
+        nan_flag=None,
     ):
         self.dev, self.s, self.row0, self.chunk, self.idx_gather = dev, s, row0, sdpa_chunk, idx_gather
         # lane = (user, row): rows_per_user = 2 (MTP k=1) puts a user's rows n, n+1 on the adjacent lanes row0 + 2u, row0 + 2u + 1; ``s.users`` stays the number
@@ -590,6 +591,10 @@ class QsaChipStock:
         # P2: every width / offset of the pool row and the sparse query row comes from ``kv_layout`` (bf16: 544 K-split / 512 plain, as before; e4m3: 576 / 512)
         self.layout = kv_layout.KvLayout(kv_fmt, bool(self.ks), s.head_dim)
         kv_pool.check_ready(self.layout, "decode")
+        # P2 N1 insertion guard: the optional per-lane NaN flag tensor of the e4m3 decode writer (``kv_pool.nan_flag_create``; one per device, shared by every layer's chain)
+        if nan_flag is not None and self.layout.fmt != "e4m3":
+            raise ValueError("nan_flag is the e4m3 decode writer's guard; the bf16 writers never emit 0x7F")
+        self.nan_flag = nan_flag
         if self.layout.fmt != "bf16" and not (fused and kv_mode == "row"):
             raise ValueError(
                 f"the {self.layout.fmt} KV pool needs the fused chain with kv_mode 'row' (the 32-row slab writer and the unfused qsa_block chain are bf16-only)"
@@ -1168,6 +1173,8 @@ class QsaChipStock:
                     lanes=range(self.row0, self.row0 + self.nl),
                     v_first=f_v,
                     ks=self.ks is not None,
+                    fmt=self.layout.fmt,
+                    nan_flag=self.nan_flag,
                 )
                 return (T["y"], T["y"], T["y"], self.g_q, self.g_k, I["cos"], I["sin"], self.sq_buf), dict(
                     live=(self.row0, self.row0 + self.nl),
@@ -1290,6 +1297,8 @@ class QsaChipStock:
                         lanes=range(self.row0, self.row0 + self.nl),
                         v_first=f_v,
                         ks=self.ks is not None,
+                        fmt=self.layout.fmt,
+                        nan_flag=self.nan_flag,
                     )
                     T["sq"] = qsa_q4.main_tail(
                         T["y"],

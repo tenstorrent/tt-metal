@@ -183,8 +183,12 @@ def _kernel(
     )
 
 
-def reader_kernel(source, cores, compile_time_args, runtime_args, defines=(), named=()) -> ttnn.KernelDescriptor:
-    return _kernel(source, cores, compile_time_args, runtime_args, defines, ttnn.ReaderConfigDescriptor(), named)
+def reader_kernel(
+    source, cores, compile_time_args, runtime_args, defines=(), named=(), opt_level=None
+) -> ttnn.KernelDescriptor:
+    return _kernel(
+        source, cores, compile_time_args, runtime_args, defines, ttnn.ReaderConfigDescriptor(), named, opt_level
+    )
 
 
 def writer_kernel(source, cores, compile_time_args, runtime_args, defines=(), named=()) -> ttnn.KernelDescriptor:
