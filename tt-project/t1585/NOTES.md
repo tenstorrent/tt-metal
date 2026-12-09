@@ -38,6 +38,7 @@ yyz2-c21u08; no note to sulphur (the coordinator sent it 21:12 PST); no device j
   `git worktree add --detach /home/smarton/fasth3/data/t1585/ltxrt-tip-ba296b2 ba296b215de653fbed0076d0a75e3e1915e176db`
   then
   `ttp detach build1585 --idle-ok "waits on the exabox broker" -- tt-project/exabox/submit.sh /home/smarton/fasth3/data/t1585/ltxrt-tip-ba296b2 --build-only --node <node> --name build-ltxrt-tip --purpose "shared build of ltx-rt tip ba296b215de6"`,
-  then `ttp machines change add exabox "tree /data/smarton/fasth3/trees/ltxrt-tip-ba296b2: shared build of ltx-rt tip ba296b215de6" --undo "<rm -rf of that folder over fasth3-exabox-conn ssh>" --expires "2026-12-13 10:00 EST"`.
-- Hand-off: `done` with the follow-up `continue: shared build of the ltx-rt tip on exabox`; o634 progress
-  recorded, receipt still owed (no exabox node can take a FastH3 job tonight).
+  then `ttp machines change add exabox "tree /data/smarton/fasth3/trees/ltxrt-tip-ba296b2: shared build of ltx-rt tip ba296b215de6" --undo "<rm -rf of that folder over fasth3-exabox-conn ssh>" --expires 2026-12-13T10:00-05:00` (an ISO time: "2026-12-13 10:00 EST" is refused).
+- Hand-off written 00:32 EST 12-09 (run 6006 `result.json`): `done` with the follow-up `continue: shared build of
+  the ltx-rt tip on exabox`; o634 progress recorded twice, receipt still owed (no exabox node can take a FastH3
+  job tonight).
