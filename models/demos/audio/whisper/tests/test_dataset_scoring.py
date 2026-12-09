@@ -9,13 +9,13 @@ from transformers.models.whisper.english_normalizer import EnglishTextNormalizer
 
 def test_dataset_scoring_normalizes_and_counts_only_complete_batches(monkeypatch, tmp_path):
     audio = {"sampling_rate": 16000, "array": [0.0]}
-    dataset = [{"audio": audio, "text": text} for text in ("Hello!", "one two three", "skipped")]
+    dataset = [{"audio": audio, "text": text} for text in ("Hello!", "bright red fox", "skipped")]
     messages = []
     batches = []
 
     def infer(batch, **kwargs):
         batches.append(batch)
-        return ["hello", "one two tree"], None, None
+        return ["hello", "bright red fix"], None, None
 
     processor = SimpleNamespace(tokenizer=SimpleNamespace(normalize=EnglishTextNormalizer({})))
     monkeypatch.setattr(demo.AutoProcessor, "from_pretrained", lambda *args: processor)
@@ -32,4 +32,4 @@ def test_dataset_scoring_normalizes_and_counts_only_complete_batches(monkeypatch
     assert [len(batch) for batch in batches] == [2]
     assert "Scored 2 of 3 utterances" in messages
     assert "Word Error Rate: 0.2500" in messages
-    assert "Character Error Rate: 0.0556" in messages
+    assert "Character Error Rate: 0.0526" in messages
