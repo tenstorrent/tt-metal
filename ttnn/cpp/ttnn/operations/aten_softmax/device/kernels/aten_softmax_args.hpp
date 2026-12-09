@@ -61,7 +61,8 @@ enum : uint32_t {
 }  // namespace exchange_cb
 
 // The exchange CB ids, in the order every kernel receives them as positional compile-time args (exchange_cb order).
-constexpr uint32_t EXCHANGE_CB_IDS[exchange_cb::COUNT] = {
+// Unsized, so a list that is one role short is rejected below rather than zero-filled.
+constexpr uint32_t EXCHANGE_CB_IDS[] = {
     cb::LANE_MAX,
     cb::LANE_SUM,
     cb::STATS_LOCAL,
@@ -74,6 +75,8 @@ constexpr uint32_t EXCHANGE_CB_IDS[exchange_cb::COUNT] = {
     cb::GLOBAL_NORM,
     cb::STATS_LANDING,
     cb::STATS_STAGE};
+constexpr uint32_t NUM_EXCHANGE_CBS = sizeof(EXCHANGE_CB_IDS) / sizeof(EXCHANGE_CB_IDS[0]);
+static_assert(NUM_EXCHANGE_CBS == exchange_cb::COUNT, "aten_softmax: EXCHANGE_CB_IDS needs one id per exchange slot");
 // The list above is positional: each exchange_cb slot must hold the CB of the same name.
 static_assert(
     EXCHANGE_CB_IDS[exchange_cb::LANE_MAX] == cb::LANE_MAX && EXCHANGE_CB_IDS[exchange_cb::LANE_SUM] == cb::LANE_SUM &&
@@ -88,7 +91,6 @@ static_assert(
         EXCHANGE_CB_IDS[exchange_cb::STATS_LANDING] == cb::STATS_LANDING &&
         EXCHANGE_CB_IDS[exchange_cb::STATS_STAGE] == cb::STATS_STAGE,
     "aten_softmax: EXCHANGE_CB_IDS is out of exchange_cb order");
-constexpr uint32_t NUM_EXCHANGE_CBS = sizeof(EXCHANGE_CB_IDS) / sizeof(EXCHANGE_CB_IDS[0]);
 
 // Mode ids (compute CT mode_id, compared against the MODE table the host passes).
 namespace mode_id {
