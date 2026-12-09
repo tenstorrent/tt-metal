@@ -36,6 +36,8 @@ class GLM54Adapter(GLM53Adapter):
     builds_missing_weight_cache = False
     # GLM-5.3's budget plus the damp gate's two collectives (its norm's stats all_gather and its own all_gather of the
     # normed input), each an all_gather multicast program at two 16 B/bank semaphores; both gates share the programs.
+    # On the MoE block, one runtime holding every GLM-5.4 layer role (dense, MoE block, both gates, pass 2) compiles
+    # and runs in it on one 8x4 mesh (test_glm54_stack_free_running_on_device, 2026-12-09).
     l1_small_size = GLM53Adapter.l1_small_size + 2 * 2 * 16
     # The loop runs per chunk: TtGlm54Transformer runs no packed forward.
     supports_packed_forward = False

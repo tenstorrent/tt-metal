@@ -82,17 +82,20 @@ BARS = {
     #   little above the measured error (2026-11-30): L0 0.2375 / L1 0.174 / L2 0.154 / gate 1 0.0038 / L1 pass 2 0.174
     #   / L2 pass 2 0.150 / gate 2 0.0010 / L3 0.143. Gain as the component bars (0.03 layers, 0.003 gates). Measured
     #   gain: L0 0.962 (PCC 0.996 at 512 rows, 0.972 here, falling with position; a 3.8% shortfall along the reference
-    #   plus uncorrelated error fits its NRMSE as well, so scale vs decorrelation is not established); MoE sites 1.016
-    #   (+1.6% along the reference, stable across sites and context). Both open, filed as the layer-0 long-context and
-    #   MoE-site magnitude issue. L0's gain fails its 0.03 bar until it is resolved (EXPECTED_FAILURES).
+    #   plus uncorrelated error fits its NRMSE as well, so scale vs decorrelation is not established; open, filed as
+    #   the layer-0 long-context issue). MoE sites were 1.016 on TtMoe (+1.6% along the reference); on the MoE block,
+    #   GLM-5.4's MoE (2026-12-09), they are 0.989 .. 0.995, NRMSE 0.138 .. 0.170, every other site and tap inside the
+    #   bars below unchanged. L0's gain fails its 0.03 bar until it is resolved (EXPECTED_FAILURES).
     # * Taps: the reference's drift with every site at its noise level (--seeds 5, spread <= 0.001): worst seed - 0.02
-    #   PCC, + 0.04 NRMSE, gain within 0.02 of the seeds' mean gain. Device vs worst seed (PCC / NRMSE): L0 0.9715 /
-    #   0.237 vs 0.9678 / 0.260; pass 1 0.8423 / 0.569 vs 0.8415 / 0.567; gate 1 0.9444 / 0.332 vs 0.9423 / 0.346;
-    #   pass 2 0.8218 / 0.606 vs 0.8293 / 0.586; gate 2 0.8270 / 0.598 vs 0.8348 / 0.577; coda 0.7908 / 0.658 vs
-    #   0.8003 / 0.633. Device gain vs the seeds': L0 0.962 vs 1.000 and gate 1 0.939 vs 0.970 FAIL (layer 0's gain,
-    #   carried into gate 1; EXPECTED_FAILURES), the rest within 0.013. Pass 2, gate 2 and coda sit below the worst
-    #   seed (PCC by 0.0075 / 0.0078 / 0.0095) with every site under its level: additive noise under-predicts the
-    #   composed drift, and they pass on the margin.
+    #   PCC, + 0.04 NRMSE, gain within 0.02 of the seeds' mean gain (the floor run on the 2026-11-30 TtMoe site levels).
+    #   Device on the MoE block (2026-12-09) vs worst seed (PCC / NRMSE): L0 0.9715 / 0.238 vs 0.9678 / 0.260; pass 1
+    #   0.8412 / 0.565 vs 0.8415 / 0.567; gate 1 0.9446 / 0.331 vs 0.9423 / 0.346; pass 2 0.8213 / 0.599 vs 0.8293 /
+    #   0.586; gate 2 0.8266 / 0.591 vs 0.8348 / 0.577; coda 0.7907 / 0.648 vs 0.8003 / 0.633. Device gain vs the
+    #   seeds': L0 0.962 vs 1.000 and gate 1 0.935 vs 0.970 FAIL (layer 0's gain, carried into gate 1;
+    #   EXPECTED_FAILURES); pass 1 0.845 vs 0.852, pass 2 0.823 vs 0.835, gate 2 0.831 vs 0.841, coda 0.794 vs 0.804
+    #   (within 0.012 of the 0.02 bar; on TtMoe they were within 0.013, about 0.02 higher). Pass 1, pass 2, gate 2 and
+    #   coda sit below the worst seed (PCC by 0.0003 / 0.0080 / 0.0082 / 0.0096) with every site under its level:
+    #   additive noise under-predicts the composed drift, and they pass on the margin.
     # Faults through the same reference: the last chunk on empty caches (cross-chunk state lost) drops every tap to
     # PCC <= 0.665 (caught); a skipped gate 2 (coda 0.9963) or a zeroed window carry (0.9998) is far inside the noise,
     # so those stay with the step checks (loop_accuracy) of the same test.
