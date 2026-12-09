@@ -72,6 +72,9 @@ FLASH_DEFAULT_FORWARDS = 6
 FACTORED_FLAG = "MINIMAX_H3_FLASH_FACTORED"
 _FACTORED_LAYERS = {"ff1": (("ff.net.0.proj",), 1664), "to_qkv": (("attn.to_q", "attn.to_k", "attn.to_v"), 1024)}
 _FACTORED_RANK_STEP = 128
+# `1` carries a kept layer's rank-wide intermediate from its first half to its second in float32, where it is bfloat16
+# with `0`, empty or unset; any other value is refused at load. The weights on the device are the same either way.
+FACTORED_WIDE_FLAG = "MINIMAX_H3_FLASH_FACTORED_WIDE"
 
 _FLASH_CONFIG_KEYS = ("hyperflow_gate", "dropped_blocks", "lowrank_ranks", "quantization", "auto_map")
 _BLOCK_KEY = re.compile(r"^transformer_blocks\.(\d+)\.(.*)$")
@@ -91,6 +94,7 @@ class MiniMaxH3FlashLayout:
     # Per kept block, the padded rank its (ff1, to_qkv) are kept as a low-rank pair at, 0 for a dense one. Empty with
     # `FACTORED_FLAG` off, no pair of its layers within the limits, a task other than t2va, or weights sharded over SP.
     factored: tuple[tuple[int, ...], ...] = ()
+    factored_wide: bool = False  # `FACTORED_WIDE_FLAG`
 
     @classmethod
     def from_config(cls, config: dict) -> MiniMaxH3FlashLayout:
@@ -103,6 +107,9 @@ class MiniMaxH3FlashLayout:
         raw = os.environ.get(FACTORED_FLAG) or "0"
         if raw not in ("0", "1", *_FACTORED_LAYERS):
             raise ValueError(f"{FACTORED_FLAG} must be 0, 1, {' or '.join(_FACTORED_LAYERS)}, got {raw!r}")
+        wide = os.environ.get(FACTORED_WIDE_FLAG) or "0"
+        if wide not in ("0", "1"):
+            raise ValueError(f"{FACTORED_WIDE_FLAG} must be 0 or 1, got {wide!r}")
         stored = config.get("lowrank_ranks") or {}
         factored = []
         for block in (b for b in range(num_layers) if raw != "0" and b not in dropped):
@@ -119,6 +126,7 @@ class MiniMaxH3FlashLayout:
             time_embed_dim=int(config["time_embed_dim"]),
             # No pair within the limits is the dense load, under the dense load's cache name.
             factored=tuple(factored) if any(map(any, factored)) else (),
+            factored_wide=wide == "1",
         )
 
     @property
@@ -142,6 +150,7 @@ class MiniMaxH3FlashLayout:
         base["temb_from_host"] = True
         if self.factored:
             base["factored_ranks"] = self.factored
+            base["factored_wide"] = self.factored_wide
         return base
 
 
@@ -418,7 +427,8 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             self.flash_layout = replace(self.flash_layout, factored=())
         if self.flash_layout.factored:
             ff1, qkv = self.flash_layout.factored_blocks
-            logger.info(f"Flash factored: ff1 {ff1} blocks, to_qkv {qkv} blocks")
+            between = "float32" if self.flash_layout.factored_wide else "bfloat16"
+            logger.info(f"Flash factored: ff1 {ff1} blocks, to_qkv {qkv} blocks, {between} between a pair's halves")
         return super()._build_transformer()
 
     def _read_safetensors(self, subfolder: str) -> dict[str, torch.Tensor]:
@@ -483,6 +493,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
 
 __all__ = [
     "FACTORED_FLAG",
+    "FACTORED_WIDE_FLAG",
     "FLASH_DEFAULT_FORWARDS",
     "FLASH_PATH_ENV",
     "FLASH_SIGMA_GRIDS",

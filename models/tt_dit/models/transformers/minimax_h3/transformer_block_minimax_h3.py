@@ -94,6 +94,7 @@ class MiniMaxH3TransformerBlock(Module):
         pruned_speed_defaults: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
         factored_ranks: tuple[int, int] = (0, 0),
+        factored_wide: bool = False,
         vsa_config: MiniMaxH3VSAConfig | None = None,
     ) -> None:
         """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so no
@@ -102,7 +103,8 @@ class MiniMaxH3TransformerBlock(Module):
         `adaln_curve`), read with the block table's floor at the `agmm_table_floor_rows`. `pruned_speed_defaults` False
         leaves a pruned checkpoint the pins and matmul fidelities of a full one, flags aside. `ff1_output_dtype` is the
         dtype of the feed-forward's ff1 -> ff2 intermediate (None: bfloat16). `factored_ranks` keeps ff1 and the
-        attention's to_qkv as the checkpoint's low-rank pairs, at those padded ranks (0: dense)."""
+        attention's to_qkv as the checkpoint's low-rank pairs, at those padded ranks (0: dense), with the intermediate
+        between a pair's halves in float32 under `factored_wide`."""
         super().__init__()
 
         grid = mesh_device.compute_with_storage_grid_size()
@@ -177,6 +179,7 @@ class MiniMaxH3TransformerBlock(Module):
             # time per step). The other checkpoints keep HiFi2.
             sdpa_matmul_fidelity=ttnn.MathFidelity.LoFi if pruned else None,
             qkv_rank=factored_ranks[1],
+            qkv_wide=factored_wide,
             vsa_config=vsa_config,
         )
         self.norm2 = DistributedRMSNorm(
@@ -247,6 +250,7 @@ class MiniMaxH3TransformerBlock(Module):
                 fsdp_mesh_axis=fsdp_mesh_axis,
                 ccl_manager=ccl_manager,
                 compute_kernel_config=self.ff1_compute_kernel_config,
+                wide=factored_wide,
             )
         self.adaln_proj = ColParallelLinear(
             time_embed_dim,

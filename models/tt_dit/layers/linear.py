@@ -857,13 +857,28 @@ class LowRankColParallelLinear(Module):
     own input columns and a reduce-scatter sums them), the rank-wide result is all-gathered, and `up` is a local
     matmul on each device's shard of the output. `activation_fn` and `chunks` are the dense layer's, so the output is
     laid out as the dense layer's; the other kwargs go to both halves.
+
+    `wide` carries the rank-wide result in float32 from `down`'s matmul, through the reduce-scatter and the all-gather,
+    into `up`'s matmul, in place of the input's dtype; the output's dtype is the one it has without `wide`. It widens
+    what `down` accumulates in float32 (its compute config's `fp32_dest_acc_en`), and both collectives move tiles of
+    twice the bytes.
     """
 
     def __init__(
-        self, in_features, out_features, rank, *, mesh_axis, ccl_manager, activation_fn=None, chunks=None, **kwargs
+        self,
+        in_features,
+        out_features,
+        rank,
+        *,
+        mesh_axis,
+        ccl_manager,
+        activation_fn=None,
+        chunks=None,
+        wide: bool = False,
+        **kwargs,
     ):
         super().__init__()
-        self.rank, self.mesh_axis, self.ccl_manager = rank, mesh_axis, ccl_manager
+        self.rank, self.mesh_axis, self.ccl_manager, self.wide = rank, mesh_axis, ccl_manager, wide
         kwargs |= {"bias": False, "mesh_axis": mesh_axis, "ccl_manager": ccl_manager}
         self.down = RowParallelLinear(in_features, rank, **kwargs)
         self.up = ColParallelLinear(rank, out_features, activation_fn=activation_fn, chunks=chunks, **kwargs)
@@ -878,7 +893,9 @@ class LowRankColParallelLinear(Module):
     def forward(self, x: ttnn.Tensor, *, parallel_config, dtype=None, **_) -> ttnn.Tensor | list[ttnn.Tensor]:
         """`_` is the dense layer's all-gather-matmul kwargs (blocking, workers, buffers, compute config): none
         applies to these ops, which run the compute config given at construction and own their intermediates."""
-        z = self.down(x, use_persistent_buffer=False)
+        if self.wide and dtype is None:
+            dtype = x.get_dtype()  # `up` would return its float32 input's dtype
+        z = self.down(x, use_persistent_buffer=False, dtype=ttnn.float32 if self.wide else None)
         gathered = self.ccl_manager.all_gather(
             z, dim=3, mesh_axis=self.mesh_axis, use_hyperparams=True, use_persistent_buffer=False
         )

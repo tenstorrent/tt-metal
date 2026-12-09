@@ -159,6 +159,7 @@ class MiniMaxH3Attention(Module):
         sdpa_matmul_fidelity: ttnn.MathFidelity | None = None,
         qkv_matmul_fidelity: ttnn.MathFidelity | None = None,
         qkv_rank: int = 0,
+        qkv_wide: bool = False,
         vsa_config: MiniMaxH3VSAConfig | None = None,
     ) -> None:
         """`dynamic_length` freezes every length-keyed choice at construction (one program per op for every
@@ -167,7 +168,7 @@ class MiniMaxH3Attention(Module):
         per-device `agmm_table_floor_rows` and BALANCED's at the `agmm_balanced_rows` (`agmm_pins`).
         `qkv_matmul_fidelity` is the to_qkv matmul's (None: HiFi2). `qkv_rank` keeps to_qkv as the checkpoint's
         low-rank q, k and v pairs, stacked at that padded rank (0: dense); the pairs run no all-gather matmul, so no
-        pin and no table row is theirs."""
+        pin and no table row is theirs. `qkv_wide` carries the intermediate between the pairs' halves in float32."""
         super().__init__()
         self.agmm_table_floor_rows = agmm_table_floor_rows
         self.balanced_rows_pins = True  # the transformer's `set_balanced_rows_pins`
@@ -303,6 +304,7 @@ class MiniMaxH3Attention(Module):
                 fsdp_mesh_axis=fsdp_mesh_axis,
                 ccl_manager=ccl_manager,
                 compute_kernel_config=self.qkv_compute_kernel_config,
+                wide=qkv_wide,
             )
         # Pins per length class, resolved once: no table scan and no orientation flip per call. The bucketed path
         # has them only where the mode pins it too (`agmm_pins`), and never for a replicated sequence (the token
