@@ -137,6 +137,9 @@ struct TensorSpec
     Storage storage;         ///< L1 or Dest
     Thread thread;           ///< the owner: its thread
     Exu exu;                 ///< the owner: its unit
+    /// L1 only: the buffer is configured to unpack straight to Dest (tt-metal's UnpackToDestFp32 for its CB; L1Format).
+    /// A copy of a 32-bit tensor with a 32-bit Dest then keeps every bit; otherwise it goes through SrcA (FP32 -> TF32).
+    bool unpack_to_dest = false;
 };
 
 /// The shape and the spec of every tensor in the stack: tensor_rank dims, the only rank there is.
@@ -383,14 +386,58 @@ constexpr Spec make_spec(Storage storage)
     return laid_out(tiled(Height / TileH, Width / TileW, TileH, TileW), F, storage);
 }
 
-/// The spec of an L1 tensor of Height x Width datums in format F, in tiles of TileH x TileW datums (default: min(dim, 32)).
+/// An L1 buffer's format and how the unpacker reads it: what a kernel's build knows of each buffer (tt-metal:
+/// LLK2_CB_ID_FORMAT). Converts to its DataFormat; l1_spec takes either.
+struct L1Format
+{
+    DataFormat format;           ///< the datum format in L1
+    bool unpack_to_dest = false; ///< the buffer unpacks straight to Dest (UnpackToDestFp32): TensorSpec::unpack_to_dest
+
+    /// The datum format.
+    constexpr operator DataFormat() const
+    {
+        return format;
+    }
+};
+
+/// The datum format of an l1_spec format argument: a DataFormat or an L1Format.
+constexpr DataFormat l1_datum_format(DataFormat f)
+{
+    return f;
+}
+
+constexpr DataFormat l1_datum_format(L1Format f)
+{
+    return f.format;
+}
+
+/// Whether an l1_spec format argument unpacks straight to Dest: only an L1Format that says so.
+constexpr bool l1_unpacks_to_dest(DataFormat)
+{
+    return false;
+}
+
+constexpr bool l1_unpacks_to_dest(L1Format f)
+{
+    return f.unpack_to_dest;
+}
+
+/// s, unpacking straight to Dest when u2d is set.
+constexpr Spec with_unpack_to_dest(Spec s, bool u2d)
+{
+    s.unpack_to_dest = u2d;
+    return s;
+}
+
+/// The spec of an L1 tensor of Height x Width datums in format F (a DataFormat, or an L1Format), in tiles of
+/// TileH x TileW datums (default: min(dim, 32)).
 template <
     std::uint32_t Height,
     std::uint32_t Width,
-    DataFormat F,
+    auto F,
     std::uint32_t TileH = min_u32(Height, default_tile_dim),
     std::uint32_t TileW = min_u32(Width, default_tile_dim)>
-inline constexpr Spec l1_spec = make_spec<Height, Width, F, TileH, TileW>(Storage::L1);
+inline constexpr Spec l1_spec = with_unpack_to_dest(make_spec<Height, Width, l1_datum_format(F), TileH, TileW>(Storage::L1), l1_unpacks_to_dest(F));
 
 /// The spec of a Dest tensor of Height x Width datums in format F, in tiles of TileH x TileW datums (default: min(dim, 32)).
 template <
@@ -450,7 +497,7 @@ inline __attribute__((always_inline)) void release(const Tensor<S, R>& t)
 template <
     std::uint32_t Height,
     std::uint32_t Width,
-    DataFormat F,
+    auto F,
     std::uint32_t TileH = min_u32(Height, default_tile_dim),
     std::uint32_t TileW = min_u32(Width, default_tile_dim)>
 constexpr auto l1_tensor(std::uint32_t address)

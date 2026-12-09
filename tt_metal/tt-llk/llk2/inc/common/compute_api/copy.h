@@ -16,8 +16,10 @@
 // inside copy. It takes src over for the unpackers and acc for the FPU first (compute_api/sync.h).
 //
 // Resolver and llk-lib. copy_op (resolver/copy.h); llk-lib's unpack (TRISC0) and copy (TRISC1). The Resolver decides
-// whether the tiles go through SrcA (math moves them to Dest) or straight to Dest (32-bit data with a 32-bit Dest);
-// both threads follow the Plan. copy has one input: the Resolver's second operand is src again, and is not read.
+// whether the tiles go through SrcA (math moves them to Dest) or straight to Dest (32-bit data with a 32-bit Dest, from
+// a buffer configured to unpack to Dest: src's spec says so, l1_spec of an L1Format with unpack_to_dest; in tt-metal
+// LLK2_CB_ID_FORMAT carries the CB's UnpackToDestFp32). FP32 from any other buffer goes through SrcA as TF32, as in
+// LLK 1.0. Both threads follow the Plan. copy has one input: the Resolver's second operand is src again, and is not read.
 // copy takes no run-time size: its counts are always empty.
 
 #pragma once

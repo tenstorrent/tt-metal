@@ -7,8 +7,16 @@
 //
 //   LLK2_CB_ID_FORMAT(cb)   the L1 data format of circular buffer `cb` (a compile-time CB index, e.g. tt::CBIndex::c_0),
 //                           as its CircularBufferConfig set it: tt-metal's generated unpack_src_format[] (every CB's L1
-//                           format, input or output, on all three TRISCs). No named compile-time args needed:
+//                           format, input or output, on all three TRISCs), with the CB's unpack-to-Dest mode, as an
+//                           llk::L1Format (converts to DataFormat). No named compile-time args needed:
 //                             inline constexpr auto& x_spec = llk::l1_spec<32, 32, LLK2_CB_ID_FORMAT(tt::CBIndex::c_0)>;
+//   LLK2_CB_ID_UNPACK_TO_DEST(cb)
+//                           the ComputeConfig's unpack_to_dest_mode of CB `cb` (UnpackToDestFp32): true when the JIT
+//                           unpacks its Float32 tiles straight to Dest, i.e. unpack_dst_format[cb] is Float32 for a
+//                           Float32 CB (any other mode gives TF32 / FP16 there). The spec then copies a Float32 CB
+//                           exactly, else through SrcA as TF32, as LLK 1.0 does for the same CB (llk-regen TI-5).
+//                           unpack_dst_format[] is generated on unpack and math only: on pack it is false, where no
+//                           unpack happens and the copy's Dest format is FP32 either way.
 //   LLK2_CB_FORMAT("cb")    the named compile-time arg "cb_format" (#66965's kernels/kernel_args.h form), for a factory
 //                           that passes formats by name
 //   LLK2_DEST_FP32 / LLK2_MATH_FIDELITY
@@ -24,8 +32,20 @@
 #include "chlkc_descriptors.h"
 #endif
 #include "tensix_types.h"  // DataFormat
+#include "tensor/tensor.h"  // llk::L1Format
 
-#define LLK2_CB_ID_FORMAT(cb) static_cast<DataFormat>(unpack_src_format[static_cast<std::uint32_t>(cb)])
+#if defined(UCK_CHLKC_PACK) || !__has_include("chlkc_descriptors.h")
+#define LLK2_CB_ID_UNPACK_TO_DEST(cb) false
+#else
+#define LLK2_CB_ID_UNPACK_TO_DEST(cb)                                                                            \
+    (static_cast<DataFormat>(unpack_src_format[static_cast<std::uint32_t>(cb)]) == DataFormat::Float32 &&      \
+     static_cast<DataFormat>(unpack_dst_format[static_cast<std::uint32_t>(cb)]) == DataFormat::Float32)
+#endif
+
+#define LLK2_CB_ID_FORMAT(cb)                                                                \
+    (llk::L1Format{                                                                          \
+        static_cast<DataFormat>(unpack_src_format[static_cast<std::uint32_t>(cb)]),          \
+        LLK2_CB_ID_UNPACK_TO_DEST(cb)})
 
 #ifndef LLK2_CB_FORMAT
 #define LLK2_CB_FORMAT(name) static_cast<DataFormat>(get_named_compile_time_arg_val(name "_format"))
