@@ -138,6 +138,9 @@ class TtPi07:
         self.fused_resnorm = os.environ.get("PI07_FUSED_RESNORM", "1") == "1"  # tt/fused_res_norm.py
         # expert QK^T + softmax + PV + head concat in one key-split kernel (tt/fused_ex_attn.py; 58 -> ~34 us per layer)
         self.fused_attn = os.environ.get("PI07_FUSED_ATTN", "1") == "1"
+        # sequence-parallel prefix attention with the same kernel on the gathered (untrimmed) K/V, exact exp
+        # (tt/fused_ex_attn.py; 152 -> 74 us per layer with the head concat, PCC vs torch 0.99977 -> 0.99994)
+        self.fused_pattn = os.environ.get("PI07_FUSED_PATTN", "1") == "1"
         self.ex_mm_cfg = _matmul_cfg(getattr(ttnn.MathFidelity, os.environ.get("PI07_EX_MM_FIDELITY", "LoFi")), True)
         self.norm_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi2, True)
         self.norm_ex_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi2, True)
@@ -374,11 +377,11 @@ class TtPi07:
         """The fused expert attention reads the additive suffix mask as bf4 (0 and -1e9 survive block floats)."""
         return ttnn.bfloat4_b if key == "suffix_mask" and self.fused_attn else ttnn.bfloat16
 
-    def _shard_rows(self, t):
-        """[1, 1, tp*sp_rows, n] host tensor -> chip c holds rows [c*sp_rows, (c+1)*sp_rows) (bf16, tile layout)."""
+    def _shard_rows(self, t, dtype=ttnn.bfloat16):
+        """[1, 1, tp*sp_rows, n] host tensor -> chip c holds rows [c*sp_rows, (c+1)*sp_rows) (tile layout)."""
         return ttnn.from_torch(
             t,
-            ttnn.bfloat16,
+            dtype,
             layout=ttnn.TILE_LAYOUT,
             device=self.device,
             mesh_mapper=ttnn.ShardTensorToMesh(self.device, dim=2),
@@ -389,13 +392,17 @@ class TtPi07:
         at prefix_len because the gathered K/V are trimmed before attention), then give each chip its query rows."""
         P, S = self.tp * self.sp_rows, self.prefix_len
         out = {}
-        masks = []
+        masks, fa = [], []
         for m in h["prefix_mask"]:  # [1,1,S,S] additive
             full = torch.empty((1, 1, P, S), dtype=m.dtype)
             full[:, :, :S] = m
             full[:, :, S:] = m[:, :, :1]
             masks.append(self._shard_rows(full))
+            if self.fused_pattn:  # keys over the whole gather (P), padding keys hidden; bf4 (0 / NEG survive)
+                fa.append(self._shard_rows(torch.nn.functional.pad(full, (0, P - S), value=NEG), ttnn.bfloat4_b))
         out["prefix_mask"] = masks
+        if self.fused_pattn:
+            out["prefix_mask_fa"] = fa
         ropes = []
         for cos, sin in h["prefix_rope"]:  # [1,1,S,d]
             pad = lambda t: torch.cat([t, t[:, :, -1:].expand(-1, -1, P - S, -1)], 2)
@@ -659,9 +666,23 @@ class TtPi07:
                 head_dim=cfg.head_dim,
                 eps=cfg.eps,
             )
-            kv = self._gather_kv(k, v)
+            kv, (kg, vg) = self._gather_kv(k, v, untrimmed=True)
             if kv_only:
                 return None, kv
+            if self.fused_pattn and kg.shape[2] == 10 * 128 and q.shape[2] == 5 * 32:  # 10 key chunks x 2 row blocks
+                a = fused_ex_attn(
+                    q,
+                    kg,
+                    vg,
+                    mask,
+                    scale=cfg.query_pre_attn_scalar**-0.5,
+                    C=10,
+                    split=2,
+                    nj=4,
+                    exp_approx=False,
+                    memory_config=mc,
+                )
+                return self._linear(a, L["o"]), kv
             k, v = kv
         else:
             q, k, v = ttnn.experimental.nlp_create_qkv_heads(
@@ -730,13 +751,14 @@ class TtPi07:
         o = self._linear(ttnn.experimental.nlp_concat_heads(a, memory_config=mc), L["o"])
         return (self._all_reduce(o) if L["tp"] > 1 else o), kv
 
-    def _gather_kv(self, k, v):
+    def _gather_kv(self, k, v, untrimmed=False):
         """Sequence-parallel prefix: all-gather K and V over the sequence (bandwidth-bound: merging K and V into one
-        op or sending bf8 didn't help, see post_mortem.md)."""
+        op or sending bf8 didn't help, see post_mortem.md). untrimmed: also return the gathered K/V with the padding."""
         dram = ttnn.DRAM_MEMORY_CONFIG  # 34 layers of gathered K/V (~180 MB) live in DRAM
-        kv = (ttnn.all_gather(t, 2, memory_config=dram, **_ccl_kwargs("kv")) for t in (k, v))
+        kv = tuple(ttnn.all_gather(t, 2, memory_config=dram, **_ccl_kwargs("kv")) for t in (k, v))
         # drop the padding keys (rows past prefix_len) before attention; the expert reads these K/V as they are
-        return tuple(ttnn.slice(t, (0, 0, 0, 0), (1, t.shape[1], self.prefix_len, t.shape[3])) for t in kv)
+        trimmed = tuple(ttnn.slice(t, (0, 0, 0, 0), (1, t.shape[1], self.prefix_len, t.shape[3])) for t in kv)
+        return (trimmed, kv) if untrimmed else trimmed
 
     def _geglu(self, x, mc):
         """up * gelu(gate) from the expert's [up | gate] matmul output"""
@@ -756,7 +778,8 @@ class TtPi07:
         L, rd = self.lm[i], self.resid_dtype
         rope = inp["prefix_rope_fused" if self.sp and self.fused_qk else "prefix_rope"][self.cfg.is_global(i)]
         g = self.cfg.is_global(i)
-        a, kv = self._attention(self._norm(x, L["in_norm"]), L, rope, inp["prefix_mask"][g], kv_only=kv_only)
+        mask = inp["prefix_mask_fa" if "prefix_mask_fa" in inp else "prefix_mask"][g]
+        a, kv = self._attention(self._norm(x, L["in_norm"]), L, rope, mask, kv_only=kv_only)
         if kv_only:
             return None, kv
         x = ttnn.add(x, self._norm(a, L["post_attn"]), dtype=rd, memory_config=self._mc(x))

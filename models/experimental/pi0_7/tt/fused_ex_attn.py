@@ -58,25 +58,52 @@ def _desc(name, cores, ct, rt, cfg):
     )
 
 
-def _compute_cfg():
-    return ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
-    )
+def _compute_cfg(fidelity):
+    return ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
 
 
-def _blocks(split):
-    """Core blocks (x0, y0, w, h) of 12 cores, each inside logical columns whose NoC columns are contiguous (Blackhole
-    13x10 worker grid minus harvesting: logical columns 0-6 -> NoC 1-7, 7-11 -> NoC 10-14)."""
-    left = [(0, 2 * i, 6, 2) for i in range(5)]
-    right = [(7, 3 * i, 4, 3) for i in range(3)]
-    return (left + right)[: 4 * split]
+def _blocks(dev, C, n):
+    """n core blocks (x0, y0, w, h) of C cores, each inside a run of logical columns whose NoC columns are contiguous
+    (Blackhole: logical columns 0-6 -> NoC 1-7, 7-11 -> NoC 10-14); per run, the block shape that fits the most."""
+    g = dev.compute_with_storage_grid_size()
+    nx = [dev.worker_core_from_logical_core(ttnn.CoreCoord(x, 0)).x for x in range(g.x)]
+    runs, x0 = [], 0
+    for x in range(1, g.x + 1):
+        if x == g.x or nx[x] != nx[x - 1] + 1:
+            runs.append((x0, x - x0))
+            x0 = x
+    out = []
+    for x0, rw in runs:
+        shapes = [(w, C // w) for w in range(1, rw + 1) if C % w == 0 and C // w <= g.y]
+        if not shapes:
+            continue
+        w, h = max(shapes, key=lambda s: (rw // s[0]) * (g.y // s[1]))
+        out += [(x0 + i * w, j * h, w, h) for j in range(g.y // h) for i in range(rw // w)]
+    assert len(out) >= n, (C, n, out)
+    return out[:n]
 
 
-def fused_ex_attn(q, k, v, mask, *, scale, split=2, nj=2, o_dtype=ttnn.bfloat8_b, memory_config=None):
-    """q [1, n_q, M, Dh] (M = 64), k / v [1, n_kv, S, Dh] (bf16 or bf8), mask [1, 1, (n_q/n_kv)*M, S] additive (rows of
-    the stacked query heads). Returns softmax(scale * q k^T + mask) v as [1, 1, M, n_q*Dh] (tile, bf16).
-    split: core blocks per kv head (each takes 4 / split of the head's query tile rows); nj: output tiles per combiner;
-    o_dtype: format of the partial O tiles sent to the combiners. The mask may be bf4 (0 / -1e9 survive block floats).
+def fused_ex_attn(
+    q,
+    k,
+    v,
+    mask,
+    *,
+    scale,
+    split=2,
+    nj=2,
+    C=12,
+    o_dtype=ttnn.bfloat8_b,
+    fidelity=ttnn.MathFidelity.HiFi2,
+    exp_approx=True,
+    memory_config=None,
+):
+    """q [1, n_q, M, Dh], k / v [1, n_kv, S, Dh] (bf16 or bf8), mask [1, 1, (n_q/n_kv)*M or M, S] additive (rows of the
+    stacked query heads, or one copy shared by them). Returns softmax(scale * q k^T + mask) v as [1, 1, M, n_q*Dh]
+    (tile, bf16). C: key chunks (cores per block); split: core blocks per kv head (each takes 1 / split of the head's
+    stacked query tile rows); nj: output tiles per combiner; o_dtype: format of the partial O tiles sent to the
+    combiners; fidelity / exp_approx: matmul fidelity and fast approximate exp. The mask may be bf4 (0 / -1e9 survive
+    block floats).
     """
     dev = q.device()
     _, n_q, M, D = (int(x) for x in q.shape)
@@ -84,15 +111,15 @@ def fused_ex_attn(q, k, v, mask, *, scale, split=2, nj=2, o_dtype=ttnn.bfloat8_b
     rep, mt, ht, st = n_q // n_kv, M // 32, D // 32, S // 32
     rows = rep * mt
     rq = rows // split
-    C = 12
     cpr = ht // nj  # combiners per query tile row
     ncomb = rq * cpr
-    assert rows == 4 and n_kv == 4 and st % C == 0 and ncomb <= C and ht % nj == 0
-    assert (int(mask.shape[2]), int(mask.shape[3])) == (rep * M, S), mask.shape
+    assert rows % split == 0 and st % C == 0 and ncomb <= C and ht % nj == 0, (rows, split, st, C, ncomb)
+    assert int(mask.shape[2]) in (rep * M, M) and int(mask.shape[3]) == S, mask.shape
+    mr = int(mask.shape[2]) // 32
     kc = st // C
     mc = memory_config or ttnn.L1_MEMORY_CONFIG
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, M, n_q * D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
-    blocks = _blocks(split)
+    blocks = _blocks(dev, C, n_kv * split)
     cset = ttnn.CoreRangeSet(
         [ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x0 + w - 1, y0 + hh - 1)) for x0, y0, w, hh in blocks]
     )
@@ -133,15 +160,17 @@ def fused_ex_attn(q, k, v, mask, *, scale, split=2, nj=2, o_dtype=ttnn.bfloat8_b
     sc = _f32_bits(scale)
     p = ttnn.ProgramDescriptor(
         kernels=[
-            _desc("ex_attn_reader.cpp", cset, [kc, ht, st, rq, *_ta(k), *_ta(mask)], rd, ttnn.ReaderConfigDescriptor()),
+            _desc(
+                "ex_attn_reader.cpp", cset, [kc, ht, st, rq, mr, *_ta(k), *_ta(mask)], rd, ttnn.ReaderConfigDescriptor()
+            ),
             _desc(
                 "ex_attn_writer.cpp",
                 cset,
-                [kc, ht, st, C, nj, rq, 0, 1, *_ta(q), *_ta(v), *_ta(out)],
+                [kc, ht, st, C, nj, rq, 0, 1, rows, *_ta(q), *_ta(v), *_ta(out)],
                 wr,
                 ttnn.WriterConfigDescriptor(),
             ),
-            _desc("ex_attn_compute.cpp", cset, [kc, ht, C, nj, sc, rq], cp, _compute_cfg()),
+            _desc("ex_attn_compute.cpp", cset, [kc, ht, C, nj, sc, rq, int(exp_approx)], cp, _compute_cfg(fidelity)),
         ],
         cbs=[
             _cb(0, rq * ht, cset),

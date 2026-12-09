@@ -25,7 +25,8 @@ void kernel_main() {
     constexpr uint32_t Ht = get_compile_time_arg_val(1);  // head_dim / 32
     constexpr uint32_t St = get_compile_time_arg_val(2);  // key tiles in K / mask
     constexpr uint32_t RQ = get_compile_time_arg_val(3);  // query tile rows per core
-    constexpr auto ta_k = TensorAccessorArgs<4>();
+    constexpr uint32_t MR = get_compile_time_arg_val(4);  // mask tile rows (stacked rows mod MR: shared by the heads)
+    constexpr auto ta_k = TensorAccessorArgs<5>();
     constexpr auto ta_m = TensorAccessorArgs<ta_k.next_compile_time_args_offset()>();
 
     const uint32_t k_addr = get_arg_val<uint32_t>(0);
@@ -63,7 +64,7 @@ void kernel_main() {
     cb_reserve_back(cb_k, KC * Ht);
     // each query tile row's mask chunk is KC consecutive pages; the K chunk KC * Ht
     for (uint32_t r = 0; r < RQ; ++r) {
-        read_rotated(acc_m, (qr0 + r) * St + kt0, KC, get_write_ptr(cb_mask) + r * KC * tb, tb, rot);
+        read_rotated(acc_m, ((qr0 + r) % MR) * St + kt0, KC, get_write_ptr(cb_mask) + r * KC * tb, tb, rot);
     }
     read_rotated(acc_k, (h * St + kt0) * Ht, KC * Ht, get_write_ptr(cb_k), tbk, rot);
     noc_async_read_barrier();

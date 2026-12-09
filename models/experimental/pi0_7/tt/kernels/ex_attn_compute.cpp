@@ -7,7 +7,7 @@
 // Combine (the block's combiner cores, one per (query tile row, NJ output tiles)), over the C chunks:
 //   M = max_c m_c ;  a_c = exp(scale * (m_c - M)) ;  out = sum_c(a_c * O_c) / sum_c(a_c * l_c)
 // The sums over chunks use the FPU's ELWMUL, which accumulates into DST (Dst += A * B; DST is zero after each pack).
-// Compile-time args: KC, Ht, C, NJ, scale (fp32 bits), RQ. Runtime args: is_combiner
+// Compile-time args: KC, Ht, C, NJ, scale (fp32 bits), RQ, exp_approx. Runtime args: is_combiner
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
@@ -24,7 +24,22 @@
 
 constexpr uint32_t BLK = 4;  // fp32 DST holds 4 tiles
 
-template <uint32_t KC, uint32_t Ht, uint32_t RQ, uint32_t scale_f32>
+// exp(scale * t): fast approximate (scale folded into the init) or exact (scale as a bf16 argument)
+template <bool EXA, uint32_t scale_f32>
+FORCE_INLINE void exp_init() {
+    exp_tile_init<EXA, scale_f32>();
+}
+
+template <bool EXA, uint32_t scale_f32>
+FORCE_INLINE void exp_scaled(uint32_t t, VectorMode vm = VectorMode::RC) {
+    if constexpr (EXA) {
+        exp_tile<true, true>(t, vm);
+    } else {
+        exp_tile<false, true>(t, vm, scale_f32 >> 16);
+    }
+}
+
+template <uint32_t KC, uint32_t Ht, uint32_t RQ, uint32_t scale_f32, bool EXA>
 FORCE_INLINE void partial() {
     constexpr uint32_t cb_q = 0, cb_k = 1, cb_v = 2, cb_mask = 3, cb_ones = 4, cb_zero = 5;
     constexpr uint32_t cb_o = 16, cb_mo = 17, cb_lo = 18, cb_s = 24, cb_m = 25, cb_p = 26;
@@ -83,13 +98,13 @@ FORCE_INLINE void partial() {
         // P = exp(scale * (s - m))
         cb_reserve_back(cb_p, KC);
         sub_bcast_cols_init_short(cb_s, cb_m);
-        exp_tile_init<true, scale_f32>();
+        exp_init<EXA, scale_f32>();
         for (uint32_t k0 = 0; k0 < KC; k0 += BLK) {
             const uint32_t n = (KC - k0 < BLK) ? KC - k0 : BLK;
             tile_regs_acquire();
             for (uint32_t t = 0; t < n; ++t) {
                 sub_tiles_bcast_cols(cb_s, cb_m, k0 + t, 0, t);
-                exp_tile<true, true>(t);
+                exp_scaled<EXA, scale_f32>(t);
             }
             tile_regs_commit();
             tile_regs_wait();
@@ -149,7 +164,7 @@ FORCE_INLINE void partial() {
     cb_pop_front(cb_mask, RQ * KC);
 }
 
-template <uint32_t C, uint32_t NJ, uint32_t scale_f32>
+template <uint32_t C, uint32_t NJ, uint32_t scale_f32, bool EXA>
 FORCE_INLINE void combine() {
     constexpr uint32_t cb_m = 6, cb_l = 7, cb_o = 8, cb_out = 19, cb_mx = 27, cb_t = 28, cb_rl = 29;
     cb_wait_front(cb_m, C);
@@ -174,11 +189,11 @@ FORCE_INLINE void combine() {
 
     // a_c = exp(scale * (m_c - M)), in place of m_c (the C-tile ring comes back round in chunk order)
     sub_tiles_init(cb_m, cb_mx);
-    exp_tile_init<true, scale_f32>();
+    exp_init<EXA, scale_f32>();
     for (uint32_t c = 0; c < C; ++c) {
         tile_regs_acquire();
         sub_tiles(cb_m, cb_mx, 0, 0, 0);
-        exp_tile<true, true>(0, VectorMode::C);
+        exp_scaled<EXA, scale_f32>(0, VectorMode::C);
         tile_regs_commit();
         cb_pop_front(cb_m, 1);
         cb_reserve_back(cb_m, 1);
@@ -251,13 +266,14 @@ void kernel_main() {
     constexpr uint32_t NJ = get_compile_time_arg_val(3);
     constexpr uint32_t scale_f32 = get_compile_time_arg_val(4);
     constexpr uint32_t RQ = get_compile_time_arg_val(5);
+    constexpr bool EXA = get_compile_time_arg_val(6) == 1;  // fast approximate exp
     const uint32_t is_combiner = get_arg_val<uint32_t>(0);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 24);
-    partial<KC, Ht, RQ, scale_f32>();
+    partial<KC, Ht, RQ, scale_f32, EXA>();
 
     if (is_combiner) {
         reconfig_data_format(6, 6);
-        combine<C, NJ, scale_f32>();
+        combine<C, NJ, scale_f32, EXA>();
     }
 }

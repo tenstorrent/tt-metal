@@ -25,7 +25,8 @@ void kernel_main() {
     constexpr uint32_t RQ = get_compile_time_arg_val(5);  // query tile rows per block
     constexpr uint32_t sem_q_id = get_compile_time_arg_val(6);
     constexpr uint32_t sem_p_id = get_compile_time_arg_val(7);
-    constexpr auto ta_q = TensorAccessorArgs<8>();
+    constexpr uint32_t ROWS = get_compile_time_arg_val(8);  // stacked query tile rows per kv head
+    constexpr auto ta_q = TensorAccessorArgs<9>();
     constexpr auto ta_v = TensorAccessorArgs<ta_q.next_compile_time_args_offset()>();
     constexpr auto ta_o = TensorAccessorArgs<ta_v.next_compile_time_args_offset()>();
     constexpr uint32_t CPR = Ht / NJ, NCOMB = RQ * CPR;  // combiners per row, per block
@@ -64,7 +65,7 @@ void kernel_main() {
     if (c == 0) {
         const auto acc_q = TensorAccessor(ta_q, q_addr, tb);
         for (uint32_t i = 0; i < RQ * Ht; ++i) {
-            noc_async_read_page((4 * h + qr0) * Ht + i, acc_q, pq + i * tb);
+            noc_async_read_page((ROWS * h + qr0) * Ht + i, acc_q, pq + i * tb);
         }
         noc_async_read_barrier();
         // the rectangle includes this core: write its own q in place (same address) and set its own flag too.

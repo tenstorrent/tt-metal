@@ -854,4 +854,42 @@ PCC vs torch fp32: x' 1.000000, h 0.999992 (stock chain 0.999988). Fast-approxim
 | 1×8 | 73.9 ms (step 6.86) | 71.7 ms (step 6.44) | 0.99954 |
 | 1 chip | 182.6 ms | 180.5 ms | 0.99952 |
 
+
+### 2026-12-09: Prefix attention on the expert's key-split kernel (16-chip 62.9 -> 61.0 ms, row 0 38.4 -> 36.5)
+
+Fresh per-op profile of a prefix layer on the 1×8 row (device kernels, per chip, ~763 µs): matmuls ~360 (gate with
+fused GELU 101, up 77, down 117, qkv 38, o 27), K and V all-gathers 2 × 80, SDPA 125, K/V trim slices 2 × 13.5,
+norms 4 × 6 + 8 × 2 conversions, fused q/k norm + RoPE 22.
+
+K/V all-gather, measured again (1×8, traced, `[1, h, 160, 256]` per chip, 2 links × 2 workers): 1 head 44 µs, 2 heads
+48, 4 heads 84, 8 heads 157; bf8 79 vs bf16 84 µs at 4 heads; 1 worker or 1 link is slower. ~40 µs is fixed and the
+rest does not follow bytes (bf8), so it looks per-packet bound; not pursued further.
+
+`fused_ex_attn` generalized: q page index per kv head (`ROWS`) and mask rows shared by the stacked heads (`MR`) as
+compile-time args, core blocks of any C cores per contiguous NoC column run, C / fidelity / exact-or-approximate exp
+as arguments. On the prefix (1 chip, traced; q [8, 160, 256], gathered K/V [4, 1280, 256] in DRAM with the padding keys
+masked, so no trim needed for attention; mask bf4, 160 rows shared by both stacked heads):
+
+| Variant (C = 10 key chunks, 2 row blocks per kv head, 80 cores, nj = 4) | µs | PCC vs torch fp32 |
+|---|---|---|
+| stock SDPA (HiFi4, exact exp, q 32 / k 64 chunks) + `nlp_concat_heads`, 1088 keys | 151.6 | 0.99977 |
+| fused, approximate exp, HiFi2, bf8 partials | 49.3 | 0.99944 |
+| + bf16 partials | 49.5 | 0.99947 |
+| + HiFi4 | 58.0 | 0.99951 |
+| exact exp (HiFi2, bf8 partials): **used** (`PI07_FUSED_PATTN`, default on) | **73.8** | 0.99994 |
+| exact exp + HiFi4 + bf16 partials | 82.8 | 0.99999 |
+
+The approximate exp is nearly all of the error. C = 20 / split 1 (64.4 µs) and C = 5 / nj 8 (62-85 µs) were slower
+than C = 10 at approximate exp. The trims stay (the expert reads the 1,088-key K/V).
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip | 62.9 ms (row 0 38.4) | **61.0 ms** (row 0 36.5) | 0.99925 (new noise 0.99935) |
+| throughput mode | 39.6 | **37.7 ms** (26.5/s) | |
+| 1×8 | 71.7 ms (prefix 26.6) | 69.7 ms (prefix 24.5) | 0.99951 |
+| 1 chip (prefix not sequence parallel: unchanged) | 180.5 ms | 180.3 ms | 0.99952 |
+
+Next on row 0: the gate matmul's fused GELU (+24 µs over the up matmul), the K/V trim slices (27 µs per layer), and the
+exact exp in the prefix attention (~20 exp tiles per core).
+
 Remaining audit gaps: bf8 prefix matmul outputs, fp32 accumulation off on expert norms, RoPE tables in L1.
