@@ -201,6 +201,10 @@ DIGAMMA_RTOL = {
     DataFormat.Float32: (2.0**-19, 2.0**-11),
 }
 
+# Largest Float16_b ULP error of digamma against the golden over the whole tile (measured 1 with one
+# or two Newton steps on the bf16 table's reciprocal, 2 with none).
+DIGAMMA_MAX_ULP = {DataFormat.Float16_b: 1}
+
 
 def _erf_erfc_atol(mathop, approx_mode, formats):
     if (
@@ -2459,6 +2463,15 @@ def run_eltwise_unary_sfpu_quasar(
         assert bool(
             ok.all()
         ), f"Digamma inputs {x[~ok].tolist()}: got {got[~ok].tolist()}, want {want[~ok].tolist()}"
+        if formats.output_format in DIGAMMA_MAX_ULP:
+            dtype = ulp_dtype(formats.output_format)
+            worst = int(
+                ulp_distance(golden_tensor.to(dtype), res_tensor.to(dtype)).max()
+            )
+            budget = DIGAMMA_MAX_ULP[formats.output_format]
+            assert (
+                worst <= budget
+            ), f"digamma is {worst} ULP from the golden (budget {budget})"
 
     if mathop == MathOperation.Mish:
         values = _mish_large_negatives(src_A.dtype)
