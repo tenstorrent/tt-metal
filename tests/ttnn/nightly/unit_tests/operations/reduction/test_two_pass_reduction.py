@@ -226,8 +226,9 @@ def test_std_var_w_h_output_padding_is_zero(device, ttnn_op, torch_op, dtype, di
 @pytest.mark.parametrize(
     "shape,dim",
     [
-        ((32, 8192), -1),
-        ((32, 16384), -1),
+        # Odd tile counts keep these on the ordinary W replay and streaming paths.
+        ((32, 8192 - 32), -1),
+        ((32, 16384 - 32), -1),
         ((4096, 32), -2),
         ((4097, 32), -2),
         ((12289, 32), -2),
@@ -325,9 +326,10 @@ def test_std_var_fp32_w_l1_replay_respects_occupied_l1(device, enabled_program_c
 
 @pytest.mark.skipif(not is_blackhole(), reason="The near-capacity reservation is calibrated for Blackhole L1")
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 1024 * 1024}], indirect=True)
-def test_std_var_fp32_w_l1_replay_preserves_l1_small(device, enabled_program_cache):
+@pytest.mark.parametrize("width", [8192, 32768], ids=["single_core", "width_shards"])
+def test_std_var_fp32_w_l1_replay_preserves_l1_small(device, enabled_program_cache, width):
     torch.manual_seed(20260910)
-    torch_input = torch.randn((1, 1, 32, 8192), dtype=torch.float32)
+    torch_input = torch.randn((1, 1, 32, width), dtype=torch.float32)
     tt_input = ttnn.from_torch(
         torch_input,
         dtype=ttnn.float32,
@@ -336,14 +338,16 @@ def test_std_var_fp32_w_l1_replay_preserves_l1_small(device, enabled_program_cac
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
 
-    # Warm the cache while L1_SMALL is empty. Its reserved region must still be
-    # excluded from the CB budget: this row would otherwise use 1 MiB of replay.
+    core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    # Ignoring the reservation would admit 1 MiB of one-core replay at 8192,
+    # or 592 KiB per core for eight shards at 32768. Neither fits ordinary L1.
+    kwargs = dict(dim=-1, keepdim=True, correction=True, sub_core_grids=core_grid if width == 8192 else None)
+    # Warm the cache while L1_SMALL is empty, before allocating the sentinel.
     for ttnn_op in (ttnn.var, ttnn.std):
-        warm_output = ttnn_op(tt_input, dim=-1, keepdim=True, correction=True)
+        warm_output = ttnn_op(tt_input, **kwargs)
         ttnn.synchronize_device(device)
         warm_output.deallocate(force=True)
 
-    core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
     sentinel_memory_config = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
         ttnn.BufferType.L1_SMALL,
@@ -361,7 +365,7 @@ def test_std_var_fp32_w_l1_replay_preserves_l1_small(device, enabled_program_cac
     for _ in range(2):
         for torch_op, ttnn_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
             reference = torch_op(torch_input.to(torch.float64), dim=-1, keepdim=True, correction=1)
-            actual = ttnn.to_torch(ttnn_op(tt_input, dim=-1, keepdim=True, correction=True))
+            actual = ttnn.to_torch(ttnn_op(tt_input, **kwargs))
             assert_numeric_metrics(reference, actual, rtol=1e-3, atol=1e-3, frobenius_threshold=2e-3, check_pcc=False)
             torch.testing.assert_close(ttnn.to_torch(sentinel), sentinel_reference, rtol=0, atol=0)
 

@@ -128,6 +128,26 @@ ALWI void two_pass_stats_finish_shifted_mean(std::uint32_t reciprocal_bits) {
     MATH((llk_math_two_pass_sfpu_finish_shifted_mean<dual_sum, retain_anchor>(reciprocal_bits)));
 }
 
+#ifndef ARCH_QUASAR
+/** @brief Finish the shifted sum as a mean offset and retain its anchor for anchored M2 accumulation. */
+ALWI void two_pass_stats_finish_mean_offset(std::uint32_t reciprocal_bits) {
+    MATH((llk_math_two_pass_sfpu_finish_mean_offset(reciprocal_bits)));
+}
+
+/** @brief Accumulate (input - anchor - mean_offset)^2 over a full transposed input tile. */
+ALWI void two_pass_stats_accumulate_anchored_m2_tile(std::uint32_t input_dst_idx) {
+    MATH((llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(input_dst_idx)));
+}
+
+/**
+ * @brief Fold both accumulators into a running total using one scratch DST tile.
+ * The first block skips the scratch read; the last leaves the total in the primary accumulator.
+ */
+ALWI void two_pass_stats_fold_accumulator_block(std::uint32_t scratch_dst_idx, bool first, bool last) {
+    MATH((llk_math_two_pass_sfpu_fold_accumulator_block(scratch_dst_idx, first, last)));
+}
+#endif
+
 /** @brief Clears the two-pass mean, sum, and M2 accumulator registers. */
 ALWI void two_pass_stats_clear() { MATH((llk_math_two_pass_sfpu_clear_stats())); }
 

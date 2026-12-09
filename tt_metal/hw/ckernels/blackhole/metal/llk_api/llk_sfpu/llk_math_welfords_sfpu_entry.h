@@ -83,6 +83,21 @@ inline void llk_math_two_pass_sfpu_finish_shifted_mean(std::uint32_t reciprocal_
     ckernel::sfpu::_two_pass_finish_shifted_mean_<dual_sum, retain_anchor>(reciprocal_bits);
 }
 
+inline void llk_math_two_pass_sfpu_finish_mean_offset(std::uint32_t reciprocal_bits) {
+    SAN_HOOK(unsupported());
+    ckernel::sfpu::_two_pass_finish_mean_offset_(reciprocal_bits);
+}
+
+inline void llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(std::uint32_t input_dst_idx) {
+    SAN_HOOK(unsupported());
+    _llk_math_welfords_sfpu_params_(ckernel::sfpu::_two_pass_accumulate_anchored_m2_tile_, input_dst_idx);
+}
+
+inline void llk_math_two_pass_sfpu_fold_accumulator_block(std::uint32_t scratch_dst_idx, bool first, bool last) {
+    SAN_HOOK(unsupported());
+    _llk_math_welfords_sfpu_params_(ckernel::sfpu::_two_pass_fold_accumulator_block_, scratch_dst_idx, first, last);
+}
+
 /** @brief Clear the active mean, shifted-sum, and M2 register state. */
 inline void llk_math_two_pass_sfpu_clear_stats() {
     SAN_HOOK(unsupported());

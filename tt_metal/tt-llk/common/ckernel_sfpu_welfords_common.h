@@ -752,6 +752,39 @@ sfpi_inline void _two_pass_store_split_mean_var_to_dst_row_(std::uint32_t recipr
     TTI_SFPSTORE(ckernel::p_sfpu::LREG7, sfpi::SFPSTORE_MOD0_FMT_SRCB, WELFORD_SFPU_DST_ADDR_MOD, WELFORD_SFPU_M2_TILE_OFFSET + offset3);
 }
 
+/** Finish a shard's mean offset without rounding it back onto the common anchor. */
+sfpi_inline void _two_pass_finish_mean_offset_(std::uint32_t reciprocal_bits)
+{
+    TTI_SFPMOV(0, ckernel::p_sfpu::LREG4, ckernel::p_sfpu::LREG0, 0);
+    TTI_SFPLOADI(ckernel::p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_FLOATB, 0);
+    _two_pass_finish_shifted_mean_<true>(reciprocal_bits);
+    TTI_SFPMOV(0, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG7, 0);
+}
+
+template <std::uint32_t I, std::uint32_t J>
+sfpi_inline void _two_pass_accumulate_anchored_m2_block_()
+{
+    _welfords_load_block_<I, J>();
+    // Subtract the shared anchor first. The dual-M2 helper then subtracts the shard's mean offset in LREG4.
+    TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG0, 0);
+    TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG1, ckernel::p_sfpu::LREG1, 0);
+    TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG2, ckernel::p_sfpu::LREG2, 0);
+    TTI_SFPMAD(ckernel::p_sfpu::LREG11, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG3, ckernel::p_sfpu::LREG3, 0);
+    _two_pass_accumulate_m2_dual_block_();
+}
+
+sfpi_inline void _two_pass_accumulate_anchored_m2_tile_()
+{
+    _two_pass_accumulate_anchored_m2_block_<0, 0>();
+    _two_pass_accumulate_anchored_m2_block_<0, 1>();
+    _two_pass_accumulate_anchored_m2_block_<0, 2>();
+    _two_pass_accumulate_anchored_m2_block_<0, 3>();
+    _two_pass_accumulate_anchored_m2_block_<1, 0>();
+    _two_pass_accumulate_anchored_m2_block_<1, 1>();
+    _two_pass_accumulate_anchored_m2_block_<1, 2>();
+    _two_pass_accumulate_anchored_m2_block_<1, 3>();
+}
+
 /**
  * Fold one block's two accumulation chains (shifted sum or M2) into a running
  * total at raw offset zero of the current scratch tile. The first block does

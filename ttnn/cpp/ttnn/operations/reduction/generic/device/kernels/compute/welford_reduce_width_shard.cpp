@@ -3,51 +3,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <cstdint>
 
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/sqrt.h"
+#include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose.h"
 #include "api/compute/transpose_dest.h"
 #include "api/compute/welford.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/compute/reduce_compute_common.hpp"
-
-#ifdef TRISC_MATH
-namespace ckernel::sfpu {
-// Keep the leaf mean relative to the shared anchor. Adding the anchor back here can
-// round away the differences between leaves before the root has combined them.
-inline void finish_width_shard_mean(uint32_t inv_count) {
-    TTI_SFPMOV(0, p_sfpu::LREG4, p_sfpu::LREG0, 0);
-    TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_FLOATB, 0);
-    _two_pass_finish_shifted_mean_<true>(inv_count);
-    TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG7, 0);
-}
-
-template <uint32_t I, uint32_t J>
-sfpi_inline void accumulate_width_shard_block() {
-    _welfords_load_block_<I, J>();
-    // LREG7 is the shared anchor, LREG4 is this leaf's mean offset.
-    TTI_SFPMAD(p_sfpu::LREG11, p_sfpu::LREG7, p_sfpu::LREG0, p_sfpu::LREG0, 0);
-    TTI_SFPMAD(p_sfpu::LREG11, p_sfpu::LREG7, p_sfpu::LREG1, p_sfpu::LREG1, 0);
-    TTI_SFPMAD(p_sfpu::LREG11, p_sfpu::LREG7, p_sfpu::LREG2, p_sfpu::LREG2, 0);
-    TTI_SFPMAD(p_sfpu::LREG11, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG3, 0);
-    _two_pass_accumulate_m2_dual_block_();
-}
-
-inline void accumulate_width_shard_m2() {
-    accumulate_width_shard_block<0, 0>();
-    accumulate_width_shard_block<0, 1>();
-    accumulate_width_shard_block<0, 2>();
-    accumulate_width_shard_block<0, 3>();
-    accumulate_width_shard_block<1, 0>();
-    accumulate_width_shard_block<1, 1>();
-    accumulate_width_shard_block<1, 2>();
-    accumulate_width_shard_block<1, 3>();
-}
-}  // namespace ckernel::sfpu
-#endif
 
 // Each of the two FP32 accumulation chains sees at most 128 samples before
 // folding. This bounds rounding both when summing shifts from an outlying
@@ -66,13 +35,12 @@ inline void accumulate_width_shard(DataflowBuffer& input) {
             if constexpr (phase == TwoPassAccumulation::ShiftedSum) {
                 two_pass_stats_update_shifted_rows<phase>(0, 0, 32);
             } else {
-                MATH((_llk_math_welfords_sfpu_params_(sfpu::accumulate_width_shard_m2, 0)));
+                two_pass_stats_accumulate_anchored_m2_tile(0);
             }
         }
         if constexpr (tiles > width_block_tiles) {
             // The anchor is live in the SFPU, so DST tile 1 is free for the running total.
-            MATH((
-                _llk_math_welfords_sfpu_params_(sfpu::_two_pass_fold_accumulator_block_, 1, begin == 0, end == tiles)));
+            two_pass_stats_fold_accumulator_block(1, begin == 0, end == tiles);
         }
     }
 }
@@ -90,8 +58,7 @@ void kernel_main() {
     transpose_tile(dfb::in, 0, 1);
     two_pass_stats_update_shifted_rows<TwoPassAccumulation::ShiftedSum, TwoPassAnchor::Initialise>(1, 0, 1);
     accumulate_width_shard<TwoPassAccumulation::ShiftedSum, tiles>(input);
-    MATH((
-        _llk_math_welfords_sfpu_params_(sfpu::finish_width_shard_mean, 1, __builtin_bit_cast(uint32_t, 1.0f / count))));
+    two_pass_stats_finish_mean_offset(__builtin_bit_cast(uint32_t, 1.0f / count));
     accumulate_width_shard<TwoPassAccumulation::CentredM2, tiles>(input);
     input.pop_front(tiles + 1);
     two_pass_stats_save_state<(tiles <= width_block_tiles)>(0);
