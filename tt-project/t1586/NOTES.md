@@ -272,3 +272,7 @@ Exact next step (the later wake):
   log lines and the first error line if the job failed, and writes the message's block by hand from
   `message-interim.md`.
 - No second job for a preempted or failed job e (the chain's cap is 5 ids); say so in the message instead.
+
+### Run 6095 (light wake, 02:40 EST 12-09)
+- chain1586e ended rc 0 (blx04 job 391 completed, 9 clips under splitlx2); `finish1586.out` says done.
+- `result-final.json` copied to run 6095's result.json unchanged; nothing else is left for this task.
