@@ -141,28 +141,6 @@ def load_hf_visual(hf_model_dir, hf_config, dtype=torch.float32):
     return vis.to(dtype).eval()
 
 
-def build_vision(mesh, hf_model_dir, hf_config, max_seq_len, vision_precision="full", log=print):
-    """The vision tower alone (``DropInVisionTransformer``, weights replicated on every device of ``mesh``)."""
-    from models.demos.qwen3_vl.tt.model import DropInVisionTransformer
-    from models.demos.qwen3_vl.tt.model_config import VisionModelArgs, vision_optimizations
-
-    t0 = time.time()
-    hf_visual = load_hf_visual(hf_model_dir, hf_config)
-    opt, wdtype = vision_optimizations(vision_precision, hf_config.vision_config.depth, hf_model_dir)
-    vargs = VisionModelArgs(
-        mesh, max_batch_size=1, max_seq_len=max_seq_len, optimizations=opt, vision_precision=vision_precision
-    )
-    vision = DropInVisionTransformer(hf_visual, vargs, dtype=wdtype, debug=False)
-    log(f"Qwen3-VL vision tower ({vision_precision}) built in {time.time() - t0:.0f}s")
-    return vision
-
-
-def encode_images(vision, pixel_values, image_grid_thw):
-    """-> image embeddings [N, H] and the deepstack features [N, H] each, on host (float32)."""
-    assert bool((image_grid_thw[:, 0] == 1).all()), "video / multi-frame grids are not supported"
-    return vision.forward_to_host(pixel_values, image_grid_thw)
-
-
 # ---------------------------------------------------------------------------------------------------------
 # Device prefill
 # ---------------------------------------------------------------------------------------------------------
@@ -249,14 +227,29 @@ class Qwen3VLPrefill:
     def vision(self):
         """DropInVisionTransformer on the same mesh (weights replicated on every device), built on first use."""
         if self._vision is None:
-            self._vision = build_vision(
-                self.mesh, self.hf_model_dir, self.hf_config, self.max_seq_len, self.vision_precision, self.log
+            from models.demos.qwen3_vl.tt.model import DropInVisionTransformer
+            from models.demos.qwen3_vl.tt.model_config import VisionModelArgs, vision_optimizations
+
+            t0 = time.time()
+            hf_visual = load_hf_visual(self.hf_model_dir, self.hf_config)
+            opt, wdtype = vision_optimizations(
+                self.vision_precision, self.hf_config.vision_config.depth, self.hf_model_dir
             )
+            vargs = VisionModelArgs(
+                self.mesh,
+                max_batch_size=1,
+                max_seq_len=self.max_seq_len,
+                optimizations=opt,
+                vision_precision=self.vision_precision,
+            )
+            self._vision = DropInVisionTransformer(hf_visual, vargs, dtype=wdtype, debug=False)
+            self.log(f"Qwen3VLPrefill: vision tower ({self.vision_precision}) built in {time.time() - t0:.0f}s")
         return self._vision
 
     def encode_images(self, pixel_values, image_grid_thw):
         """-> image embeddings [N, H] and the deepstack features [N, H] each, on host (float32)."""
-        return encode_images(self.vision, pixel_values, image_grid_thw)
+        assert bool((image_grid_thw[:, 0] == 1).all()), "video / multi-frame grids are not supported"
+        return self.vision.forward_to_host(pixel_values, image_grid_thw)
 
     # --- prefill ---
     def prefill(self, prompt_ids, pixel_values=None, image_grid_thw=None, image_embeds=None, n_prefill=None):

@@ -17,17 +17,22 @@ Table configs (id order is the prefill <-> decode contract, tt-blaze ``blaze.mod
     08..15  v head 0..7    Kv        same
     16      slot_params    Snapshot  chunk 32, 64 B: one per TP chip       rows: layers 0..35
 
-Config 16 is the request's per-slot record (:func:`write_slot_params`): word 0 the int32 M-RoPE position offset decode
-applies after the prompt, word 1 the fp32 presence penalty (unused by the Qwen3-VL ring). One page per (layer, slot)
-on each chip, window 128 = one 32-position chunk per chip (tt-blaze ``blaze.models.qwen35_9b.slot_params``).
+Config 16 is the per-slot record decode reads (word 0 the int32 M-RoPE position offset decode applies after the
+prompt, word 1 the fp32 presence penalty, unused by the Qwen3-VL ring). One page per (layer, slot) on each chip,
+window 128 = one 32-position chunk per chip (tt-blaze ``blaze.models.qwen35_9b.slot_params``). It stays in the table
+because the KV manager pairs this table with decode's by config name and id, and decode's has it. A text prompt's
+offset is 0, so the record is the zeros it is allocated with and the runtime never writes it.
+
+Model-specific because no shared builder covers it: the common runner helpers (``migration.KvCacheStage``,
+``serialize_prebuilt_kv_chunk_table``, ``validate_stage_layout_contiguous``, ``get_num_dram_banks``,
+``kv_bank_alignment``) are used below; the per-head walk with 2 KV heads per chip and the Snapshot slot record are
+this model's (MiniMax-M3's builder maps one head per TP column, Llama's has no slot record).
 """
 
 from __future__ import annotations
 
-import socket
 from dataclasses import dataclass
 
-NUM_BANKS_BH = 8
 CHUNK_TOKENS = 32
 BF8_TILE_BYTES = 1088
 NUM_KV_HEADS = 8
@@ -96,8 +101,9 @@ def allocate(mesh_device, *, num_layers, num_users, max_seq_len, head_dim, kv_he
 
     import ttnn
     from models.demos.common.prefill.runners.kv_bank_alignment import check_kv_bank_aligned
+    from models.demos.common.prefill.runners.migration import get_num_dram_banks
 
-    banks = mesh_device.dram_grid_size().x
+    banks = get_num_dram_banks(mesh_device)
     check_kv_bank_aligned(max_seq_len, max_seq_len, banks)
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(b, 0), ttnn.CoreCoord(b, 0)) for b in range(banks)})
     mc = ttnn.MemoryConfig(
@@ -136,29 +142,6 @@ def allocate(mesh_device, *, num_layers, num_users, max_seq_len, head_dim, kv_he
     )
 
 
-def slot_record(rope_delta: int, presence_penalty: float = 0.0):
-    import torch
-
-    r = torch.zeros(SLOT_WORDS, dtype=torch.int32)
-    r[0] = int(rope_delta)
-    r[1] = torch.tensor([float(presence_penalty)], dtype=torch.float32).view(torch.int32)[0]
-    return r
-
-
-def write_slot_params(mesh_device, caches: Qwen3VLKvCaches, slot: int, rope_delta: int, host, presence_penalty=0.0):
-    """``slot``'s record into every layer's page (``host`` [num_layers * num_users, 16] int32 is kept by the caller and
-    updated in place); one small host -> device copy, before the request's first layer completion."""
-    import ttnn
-
-    rec = slot_record(rope_delta, presence_penalty)
-    for layer in range(caches.num_layers):
-        host[layer * caches.num_users + slot] = rec
-    h = ttnn.from_torch(
-        host, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device)
-    )
-    ttnn.copy_host_to_device_tensor(h, caches.slot_params)
-
-
 def migration_stages(caches: Qwen3VLKvCaches):
     """One ``KvCacheStage`` per kind (k, v, slot_params), all on the model's layer axis."""
     from models.demos.common.prefill.runners.migration import KvCacheStage
@@ -167,28 +150,6 @@ def migration_stages(caches: Qwen3VLKvCaches):
         KvCacheStage(int(caches.k.buffer_address()), 0, caches.num_layers),
         KvCacheStage(int(caches.v.buffer_address()), 0, caches.num_layers),
         KvCacheStage(int(caches.slot_params.buffer_address()), 0, caches.num_layers),
-    ]
-
-
-def local_layouts(mesh_device, caches: Qwen3VLKvCaches, num_banks: int = NUM_BANKS_BH):
-    """Single-rank stage layouts (the shape the runner's all-gather returns), one per kind."""
-    import ttnn
-
-    rows, cols = tuple(mesh_device.shape)
-    fnids = [[mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(r, c)) for c in range(cols)] for r in range(rows)]
-    host = socket.gethostname()
-    return [
-        [
-            {
-                "first_layer": s.first_layer,
-                "count": s.count,
-                "base_addr": s.base_addr,
-                "num_banks": num_banks,
-                "host_name": host,
-                "fnids": fnids,
-            }
-        ]
-        for s in migration_stages(caches)
     ]
 
 
@@ -202,13 +163,18 @@ def build_table(
     num_kv_heads: int = NUM_KV_HEADS,
     disagg=None,
 ):
-    """The KV chunk address table. ``stage_layouts``: one gathered layout per kind (``local_layouts`` single-rank).
-    ``disagg`` defaults to ``ttnn.experimental.disaggregation`` (tests pass a recorder)."""
+    """The KV chunk address table. ``stage_layouts``: one gathered layout per kind (k, v, slot_params), as the runner's
+    ``setup_kv_chunk_table`` passes them. ``disagg`` defaults to ``ttnn.experimental.disaggregation`` (tests pass a
+    recorder)."""
     if disagg is None:
         import ttnn
 
         disagg = ttnn.experimental.disaggregation
+    from models.demos.common.prefill.runners.migration import validate_stage_layout_contiguous
+
     assert len(stage_layouts) == 3, "one layout per kind: k, v, slot_params"
+    for layout in stage_layouts:
+        assert validate_stage_layout_contiguous(layout) == num_layers, (num_layers, layout)
     assert max_seq_len % CHUNK_TOKENS == 0
     specs = config_specs(num_kv_heads)
 
