@@ -50,13 +50,15 @@ visualizer::FileDigest describe_file(const std::filesystem::path& path) {
 
 DecodeProvenance make_provenance(const DecodeRequest& request, const DecodeInputs& inputs, DecodeIdentity identity) {
     const capture::CaptureRecord& record = inputs.capture.get_record();
-    visualizer::FileDigest manifest = describe_file(inputs.manifest.path);
-    // The manifest's hash is of the bytes decode parsed, which read_manifest_file hashed as it read them.
-    manifest.blake3 = inputs.manifest.blake3;
     return DecodeProvenance{
         .inputs =
             DecodeInputFiles{
-                .manifest = std::move(manifest),
+                // The manifest's hash is of the bytes decode parsed, which read_manifest_file hashed as it read them.
+                .manifest =
+                    visualizer::FileDigest{
+                        .file = inputs.manifest.path.filename().string(),
+                        .size_bytes = std::filesystem::file_size(inputs.manifest.path),
+                        .blake3 = inputs.manifest.blake3},
                 .capture_record = describe_file(request.capture_record_path),
                 .bin = record.bin,
             },
@@ -73,28 +75,6 @@ json make_vocabulary_list_json() {
         names.push_back(visualizer::lower_enum_name(value));
     }
     return names;
-}
-
-// How much of the rank decode has values for.
-json make_coverage_json(const DecodedRank& rank) {
-    const auto count_status = [&](RouterReadStatus status) {
-        return std::ranges::count_if(
-            rank.routers, [&](const DecodedRouter& router) { return router.capture.status == status; });
-    };
-    size_t num_regions = 0;
-    size_t num_regions_unread = 0;
-    for (const DecodedRouter& router : rank.routers) {
-        num_regions += router.capture.regions.decoded + router.capture.regions.inactive + router.capture.regions.unread;
-        num_regions_unread += router.capture.regions.unread;
-    }
-    json out;
-    out["num_routers"] = rank.routers.size();
-    out["num_routers_complete"] = count_status(RouterReadStatus::COMPLETE);
-    out["num_routers_partial"] = count_status(RouterReadStatus::PARTIAL);
-    out["num_routers_not_read"] = count_status(RouterReadStatus::NOT_READ);
-    out["num_regions"] = num_regions;
-    out["num_regions_unread"] = num_regions_unread;
-    return out;
 }
 
 // Puts `analysis`, a conclusion about one region, on the region's node at `region_path` below the router's `node`.
@@ -203,10 +183,25 @@ json make_analysis_json(const DecodedRank& rank) {
 
 }  // namespace
 
+RankCoverage count_rank_coverage(std::span<const DecodedRouter> routers) {
+    RankCoverage coverage{.num_routers = routers.size()};
+    for (const DecodedRouter& router : routers) {
+        switch (router.capture.status) {
+            case RouterReadStatus::COMPLETE: ++coverage.num_routers_complete; break;
+            case RouterReadStatus::PARTIAL: ++coverage.num_routers_partial; break;
+            case RouterReadStatus::NOT_READ: ++coverage.num_routers_not_read; break;
+        }
+        const RegionCounts& regions = router.capture.regions;
+        coverage.num_regions += regions.decoded + regions.inactive + regions.unread;
+        coverage.num_regions_unread += regions.unread;
+    }
+    return coverage;
+}
+
 bool DecodedRank::is_complete() const {
-    const bool all_routers_complete = std::ranges::all_of(routers, [](const DecodedRouter& router) {
-        return router.capture.status == RouterReadStatus::COMPLETE && router.capture.regions.unread == 0;
-    });
+    const RankCoverage coverage = count_rank_coverage(routers);
+    const bool all_routers_complete =
+        coverage.num_routers_complete == coverage.num_routers && coverage.num_regions_unread == 0;
     const bool no_errors = std::ranges::none_of(
         findings, [](const Finding& finding) { return get_finding_severity(finding.code) == FindingSeverity::ERROR; });
     return all_routers_complete && no_errors;
@@ -254,7 +249,7 @@ json make_decoded_json(const DecodedRank& rank, const manifest::ManifestFacts& f
     out["inputs"] = visualizer::write_json(rank.provenance.inputs);
     out["capture"] = visualizer::write_json(rank.provenance.capture);
     out["decode"] = visualizer::write_json(rank.provenance.decode);
-    out["coverage"] = make_coverage_json(rank);
+    out["coverage"] = visualizer::write_json(count_rank_coverage(rank.routers));
     // The manifest within, as its writer wrote it, but for its own version and kind, which are above.
     for (const auto& [key, value] : manifest_json.items()) {
         if (key != "manifest_version" && key != "file_kind") {
