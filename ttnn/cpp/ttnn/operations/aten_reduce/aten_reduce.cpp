@@ -136,7 +136,7 @@ std::vector<uint32_t> canonical_dims(uint32_t rank, const std::optional<std::vec
 
 std::variant<Tensor, std::tuple<Tensor, Tensor>> aten_reduce(
     const Tensor& x,
-    const std::optional<std::variant<int32_t, std::vector<int32_t>>>& dims_arg,
+    const std::optional<std::variant<int32_t, std::vector<int32_t>>>& dims,
     const std::string& op,
     bool keepdim,
     const std::optional<std::string>& src,
@@ -144,7 +144,7 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> aten_reduce(
     const std::optional<Tensor>& output_tensor,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors) {
     namespace ar = operations::aten_reduce;
-    const std::optional<std::vector<int32_t>> dims = dims_list(dims_arg);
+    const std::optional<std::vector<int32_t>> listed_dims = dims_list(dims);
     // 1. op
     const auto* op_it = std::find_if(kOps.begin(), kOps.end(), [&](const auto& e) { return e.first == op; });
     if (op_it == kOps.end()) {
@@ -182,14 +182,15 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> aten_reduce(
         }
     }
     // 5. dims
-    std::vector<uint32_t> red = canonical_dims(shape.rank(), dims);
+    std::vector<uint32_t> red = canonical_dims(shape.rank(), listed_dims);
     // 6. / 7. index-returning ops take one dim
-    if ((reduce_op == ReduceOp::MAX || reduce_op == ReduceOp::MIN) && (!dims.has_value() || red.size() != 1)) {
-        throw std::invalid_argument(
-            fmt::format("aten_reduce: {} takes exactly one dim (values and indices), got {}", op, dims_text(dims)));
+    if ((reduce_op == ReduceOp::MAX || reduce_op == ReduceOp::MIN) && (!listed_dims.has_value() || red.size() != 1)) {
+        throw std::invalid_argument(fmt::format(
+            "aten_reduce: {} takes exactly one dim (values and indices), got {}", op, dims_text(listed_dims)));
     }
-    if ((reduce_op == ReduceOp::ARGMAX || reduce_op == ReduceOp::ARGMIN) && dims.has_value() && red.size() > 1) {
-        throw std::invalid_argument(fmt::format("aten_reduce: {} takes one dim or None, got {}", op, dims_text(dims)));
+    if ((reduce_op == ReduceOp::ARGMAX || reduce_op == ReduceOp::ARGMIN) && listed_dims.has_value() && red.size() > 1) {
+        throw std::invalid_argument(
+            fmt::format("aten_reduce: {} takes one dim or None, got {}", op, dims_text(listed_dims)));
     }
     // 8. torch raises for these
     const bool integral = *src_dtype == SrcDtype::BOOL || is_integer_src(*src_dtype);
