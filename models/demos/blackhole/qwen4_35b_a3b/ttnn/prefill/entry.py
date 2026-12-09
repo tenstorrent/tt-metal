@@ -28,6 +28,7 @@ import numpy as np
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import lockstep
 
 PREFILL_ENV, STRICT_ENV = "QWEN4_PREFILL", "QWEN4_PREFILL_STRICT"
+RESERVE_EXTRA_ENV = "QWEN4_DEMO_RESERVE_EXTRA"  # paged pool, demo / perf callers: rows reserved per lane = the plan's padded end + this (decode rows); unset = the whole slot
 MODES = ("decode", "sp4", "auto")
 DEFAULT_MODE = (
     "decode"  # the product flip (after the chip gates) is this constant: "sp4" (the user's directive) or "auto"
@@ -140,12 +141,26 @@ def prefill_batch(
     model.reset_state()
     _sync(io)
     tags = [f"{rid}{u}" for u in range(len(prompts))]
+
+    def reserve(
+        n,
+    ):  # paged pool: the pages the lane needs (padded end of its plan + decode rows), not its whole slot; None = the driver's default (whole slot)
+        if driver.pages is None or not os.environ.get(RESERVE_EXTRA_ENV):
+            return None
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill.driver import plan_chunks as driver_plan
+
+        end = max(c.padded_end for c in driver_plan(n, driver.chunk, driver.slots.slot_rows)) + int(
+            os.environ[RESERVE_EXTRA_ENV]
+        )
+        return min(-(-end // 128) * 128, driver.slots.slot_rows)
+
     try:
         first = [
             driver.prefill_forward(
                 list(x) if v2 else list(x[:p]),
                 tags[u],
                 user=u,
+                reserve_rows=reserve(lens[u]),
                 **({"vision": vision[u]} if vision and vision[u] is not None else {}),
             ).first_token
             for u, x in enumerate(prompts)

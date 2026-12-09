@@ -34,9 +34,9 @@ BODY = ksp.BODY  # 2048 token rows of the selected blocks
 TAIL = ksp.TAIL  # 64 columns: the (<= ratio - 1) tail tokens + sentinels
 ROW_W = BODY + TAIL  # 2112 = QsaShape.pad_to of the fast decode chain
 SENT = ksp.SENT
-# the largest max_model_len the rows path is cleared for (``adapter.max_servable_context``): the probed tier (P5.0: the score / top-k ops ran to 1M, the rows path itself is silicon-proven at 16K only):
-# raise it in the commit that lands the window of the next tier (131072 -> 262144 -> ... -> 1 << 20, the program's full context)
-PROBED_CONTEXT = 1 << 17
+# the largest max_model_len the rows path serves (``adapter.max_servable_context``).  LIFTED to the program's full 1M on the user's order (2026-12-09, D-627: "1M support is first") BEFORE the rows path has a silicon window above 16K
+# (P5.0: the score / top-k ops ran to 1M; the rows path itself is silicon-proven at 16K only; the W4 tier windows 256K / 512K / 1M are the evidence still owed).  A tier that fails its window is lowered here again.
+PROBED_CONTEXT = 1 << 20
 DENSE_CTX = 2051  # qsa_prefill.DENSE_CTX: p + 1 <= 2051 -> dense regime (no indexer)
 DENSE_ROWS = BODY  # positions below it: every visible token selected, the row is a host table
 SUB_ROWS_MAX = (
