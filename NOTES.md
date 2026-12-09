@@ -41,3 +41,16 @@ All times EST (America/Toronto).
 
 ## Next step
 See the end of this file ("State now").
+
+## State now (01:21 EST 12-09, after the 5th compaction)
+
+- Landed on ltx-rt: 6277c21c0798 (follow-up 16559), c86b8d40dded (follow-up 16599).
+- On the task branch, not landed: 4d95a9387816 (`attn` value, opt-in). It lands only with step 4.
+- yyz2-d30u08 lane: no READY marker at 01:20 EST (DONE-base/build/check/flash/small/transformer/venv exist). exabox had
+  no usable bh_wan_machines node at 01:12 EST. blx04: last resort only (order o634).
+- Not written yet: `tt-project/t1592/drive_t1592.py` (from `tmp/ref1549/drive_t1549b.py`, decode only, modes off / hifi4 /
+  attn through the env key, pipeline built as the lane's Flash driver does) and `tt-project/t1592/job1592.sh` (from
+  `tt-project/t1588/job1588.sh`, same job.lock and holders check, plus `H3_VAE_TILE_OVERLAP=32`).
+- Next step: write both, compile-check, commit as notes; when READY exists: read it, `ttp occupancy yyz2-d30u08 --step
+  test`, stage tree 4d95a9387816 (`stage1588.sh tree`), driver, job script and the two latents under in/t1592/, run one
+  job of at most 570 s under `ttp lock yyz2-d30u08 -- ssh ...` (detached), then rows with partialclip1549's measures.
