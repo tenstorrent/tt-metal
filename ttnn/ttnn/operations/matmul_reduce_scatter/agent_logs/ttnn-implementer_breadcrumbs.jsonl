@@ -1,0 +1,4 @@
+{"event":"tool_use","tool":"Skill","skill":"debug-ttnn-op","args":"","ts":"2026-12-09T09:24:03+00:00"}
+{"event":"test_run","status":"fail","class":"hang","test":"test_shapes_linear[single_k_tile-Linear-axis1-sd-1-w_bf16]","note":"after fixing 2 compile errors (missing circular_buffer.h)","ts":"2026-12-09T09:24:03+00:00"}
+{"event":"device_print_observation","core":"2,0 dev4","expected":"writer lands 6 fwd arrivals before exit","actual":"writer exited after popping 8 slots with landed f=4; compute unpack stuck at cb_land_fwd wait","ts":"2026-12-09T09:30:44+00:00"}
+{"event":"fix_applied","what":"writer loop also waits for all expected arrivals to land; compute PACK thread pushes empty-item pads without waiting on landing (UNPACK-only wait)","ts":"2026-12-09T09:30:44+00:00"}

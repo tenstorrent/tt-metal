@@ -101,7 +101,10 @@ void kernel_main() {
     uint32_t landed_fwd = 0, landed_bwd = 0;  // arrivals pushed into cb_landing_*
     uint32_t sig = 0, popped = 0;             // items handed off / stored, items popped
     uint32_t acked_fwd = 0, acked_bwd = 0;
-    while (popped < NI) {
+    // Exit only when every item is popped AND every arrival has landed: the compute's landing waits run on its
+    // UNPACK thread while its cb_finished pads are pushed by its PACK thread, so an empty item's slot can appear
+    // (and be popped) before that item's arrival landed. Leaving early would strand the unpacker on cb_landing_*.
+    while (popped < NI || landed_fwd < n_arr_fwd || landed_bwd < n_arr_bwd) {
         invalidate_l1_cache();
         // land_piece (D_land = every arrival of the call: the reserve never blocks)
         if (landed_fwd < n_arr_fwd && *arr_fwd >= landed_fwd + 1) {
