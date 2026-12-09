@@ -383,14 +383,19 @@ std::vector<DataFormat> get_pack_src_formats(
     bool fp32_dest_acc_en,
     bool bfp8_pack_precise,
     bool int_fpu_en,
-    tt::ARCH arch) {
+    tt::ARCH arch,
+    const std::vector<bool>& bfp8_pack_precise_per_buffer) {
+    TT_FATAL(
+        bfp8_pack_precise_per_buffer.empty() || bfp8_pack_precise_per_buffer.size() >= data_formats.size(),
+        "bfp8_pack_precise_per_buffer has {} entries for {} buffers",
+        bfp8_pack_precise_per_buffer.size(),
+        data_formats.size());
     std::vector<DataFormat> pack_src_formats;
     pack_src_formats.reserve(data_formats.size());
-    DataFormat pack_src_format;
-    for (auto src_format : data_formats) {
-        pack_src_format = get_single_pack_src_format(
-            src_format, unpack_conditional_dst_format, fp32_dest_acc_en, bfp8_pack_precise, int_fpu_en, arch);
-        pack_src_formats.push_back(pack_src_format);
+    for (size_t i = 0; i < data_formats.size(); ++i) {
+        const bool precise = bfp8_pack_precise_per_buffer.empty() ? bfp8_pack_precise : bfp8_pack_precise_per_buffer[i];
+        pack_src_formats.push_back(get_single_pack_src_format(
+            data_formats[i], unpack_conditional_dst_format, fp32_dest_acc_en, precise, int_fpu_en, arch));
     }
 
     return pack_src_formats;

@@ -302,6 +302,31 @@ void ValidateSfpuPipelineDfbs(const KernelSpec& kernel) {
     check_side(config_2xx.sfpu_pipeline_produced_dfbs, DFBEndpointType::PRODUCER, "sfpu_pipeline_produced_dfbs");
 }
 
+// bfp_pack_precision_overrides is set only on a compute kernel, and every entry names a DFB the kernel packs into.
+void ValidateBfpPackPrecisionOverrides(const KernelSpec& kernel) {
+    const auto& overrides = kernel.advanced_options.bfp_pack_precision_overrides;
+    if (overrides.empty()) {
+        return;
+    }
+    TT_FATAL(
+        kernel.is_compute_kernel(),
+        "Kernel '{}' sets bfp_pack_precision_overrides, which applies only to compute kernels",
+        kernel.unique_id);
+    std::unordered_set<DFBSpecName> produced_dfbs;
+    for (const auto& binding : kernel.dfb_bindings) {
+        if (binding.endpoint_type == DFBEndpointType::PRODUCER) {
+            produced_dfbs.insert(binding.dfb_spec_name);
+        }
+    }
+    for (const auto& [dfb_name, precision] : overrides) {
+        TT_FATAL(
+            produced_dfbs.contains(dfb_name),
+            "Kernel '{}' bfp_pack_precision_overrides entry references DFB '{}', which the kernel does not produce",
+            kernel.unique_id,
+            dfb_name);
+    }
+}
+
 }  // namespace
 
 void ValidateKernelHardwareConfig(const KernelSpec& kernel, const ValidationContext& ctx, tt::ARCH arch) {
@@ -309,6 +334,7 @@ void ValidateKernelHardwareConfig(const KernelSpec& kernel, const ValidationCont
     ValidateUnpackModes(kernel, ctx.collected, arch);
     ValidateImplicitSyncOptOuts(kernel);
     ValidateSfpuPipelineDfbs(kernel);
+    ValidateBfpPackPrecisionOverrides(kernel);
 }
 
 }  // namespace tt::tt_metal

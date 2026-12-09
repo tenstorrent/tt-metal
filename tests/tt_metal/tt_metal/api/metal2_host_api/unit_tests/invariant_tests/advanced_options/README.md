@@ -7,7 +7,8 @@ are structural and live in `../program_spec/`.
 ## Listed invariants
 
 `DFBAdvancedOptions` as declared in `advanced_options.hpp`.
-`KernelAdvancedOptions` and `ProgramAdvancedOptions` list only their fabric connection fields.
+`KernelAdvancedOptions` lists only its fabric connection and BFP pack precision fields; `ProgramAdvancedOptions` lists
+only its fabric connection fields.
 Listings for the other advanced options remain to be added.
 
 ```cpp
@@ -32,7 +33,7 @@ struct DFBAdvancedOptions {
 };
 
 struct KernelAdvancedOptions {
-    // (Fields other than the fabric connection bindings are not listed yet.)
+    // (Fields other than the fabric connection bindings and BFP pack precision overrides are not listed yet.)
 
     struct FabricConnectionBinding {
         FabricConnectionsSpecName fabric_connections_spec_name;
@@ -46,6 +47,11 @@ struct KernelAdvancedOptions {
     // - Must be empty if the kernel is a compute kernel.
     // - Gen2: must be empty (not supported yet).
     Group<FabricConnectionBinding> fabric_connection_bindings;
+
+    // Invariant:
+    // - Must be empty if the kernel is not a compute kernel.
+    // - Each key names a DFB the kernel produces.
+    Table<DFBSpecName, Precision> bfp_pack_precision_overrides;
 };
 
 struct ProgramAdvancedOptions {

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Local invariants of KernelAdvancedOptions (advanced_options.hpp): tensor binding sequences,
-// per-node vararg counts and PrefetcherPipe bindings.
+// per-node vararg counts, PrefetcherPipe bindings and BFP pack precision overrides.
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
@@ -184,6 +184,38 @@ TEST_F(PrefetcherPipeSpecTestQuasar, CPU_ComputeKernelBindingPipeFails) {
     KernelNamed(spec, "compute").advanced_options.prefetcher_pipe_bindings.push_back(BindPipe());
     EXPECT_SPEC_REJECTED(
         spec, "Kernel 'compute' binds PrefetcherPipeParameter(s) (accessor 'weights') but is a compute kernel");
+}
+
+TEST_F(ProgramSpecTestGen1, CPU_BfpPackPrecisionOverrideOnConsumedDFBFails) {
+    // The compute kernel only consumes dfb_0, so it never packs into it.
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    KernelNamed(spec, "compute_kernel").advanced_options.bfp_pack_precision_overrides = {
+        {DFBSpecName{"dfb_0"}, Precision::Precise}};
+    EXPECT_THAT(
+        [&] { Program(*mesh_device_, spec); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr(
+            "Kernel 'compute_kernel' bfp_pack_precision_overrides entry references DFB 'dfb_0', which the kernel "
+            "does not produce")));
+}
+
+TEST_F(ProgramSpecTestGen1, CPU_BfpPackPrecisionOverrideOnDataMovementKernelFails) {
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    KernelNamed(spec, "dm_kernel").advanced_options.bfp_pack_precision_overrides = {
+        {DFBSpecName{"dfb_0"}, Precision::Precise}};
+    EXPECT_THAT(
+        [&] { Program(*mesh_device_, spec); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr(
+            "Kernel 'dm_kernel' sets bfp_pack_precision_overrides, which applies only to compute kernels")));
+}
+
+TEST_F(ProgramSpecTestGen1, CPU_BfpPackPrecisionOverrideOnProducedDFBSucceeds) {
+    // Reverse dfb_0 so the compute kernel packs into it and the data-movement kernel reads it.
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    KernelNamed(spec, "dm_kernel").dfb_bindings = {ConsumerOf(DFBSpecName{"dfb_0"}, "output_dfb")};
+    KernelSpec& compute = KernelNamed(spec, "compute_kernel");
+    compute.dfb_bindings = {ProducerOf(DFBSpecName{"dfb_0"}, "output_dfb")};
+    compute.advanced_options.bfp_pack_precision_overrides = {{DFBSpecName{"dfb_0"}, Precision::Precise}};
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
 }  // namespace

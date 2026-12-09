@@ -40,6 +40,7 @@ public:
     bool fp32_dest_acc_en{};
     std::vector<UnpackToDestMode> unpack_to_dest_mode;
     bool bfp8_pack_precise{};
+    std::vector<bool> bfp8_pack_precise_per_dfb;
 
     bool dst_full_sync_en{};
 
