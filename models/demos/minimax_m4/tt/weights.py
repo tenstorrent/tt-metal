@@ -1,0 +1,111 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""MiniMax-M4 prefill weights from the shared synthetic reference (m4ref), in prefill's layouts.
+
+Latent column order: prefill stores the shared KV latent as [V192 | rope64] (rope in split-half order), so
+`ttnn.transformer.sparse_sdpa` reads V as the leading 192 columns. Q heads get the same permutation, which
+leaves q.k unchanged. Decode stores [rope64 interleaved | V192]; the KV hand-off converts between them.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from functools import lru_cache
+from types import SimpleNamespace
+
+import torch
+
+from m4ref import M4Config, SyntheticM4Weights
+
+
+def latent_perm(head_dim: int = 256, rotary_dim: int = 64) -> torch.Tensor:
+    """Logical [rope | V] -> prefill [V | rope]."""
+    return torch.cat((torch.arange(rotary_dim, head_dim), torch.arange(rotary_dim)))
+
+
+def m3_hf_config(cfg: M4Config) -> SimpleNamespace:
+    """The hf_config attributes M3's DenseMLP / MLP / TopKRouter read."""
+    return SimpleNamespace(
+        hidden_size=cfg.hidden,
+        intermediate_size=cfg.moe_inter,
+        shared_intermediate_size=cfg.moe_inter,
+        num_local_experts=cfg.n_experts,
+        num_experts_per_tok=cfg.topk_experts,
+        n_shared_experts=1,
+        scoring_func="sigmoid",
+        routed_scaling_factor=cfg.routed_scale,
+        swiglu_alpha=cfg.swiglu_alpha,
+        swiglu_limit=cfg.swiglu_limit,
+        rms_norm_eps=cfg.eps,
+        moe_layer_freq=list(cfg.moe_layers),
+        norm_topk_prob=True,
+    )
+
+
+class _LazyExperts(Mapping):
+    """experts.{e}.w{1,3,2}.weight in HF [out, in] layout, generated on demand (all 384 is ~84 GB bf16)."""
+
+    def __init__(self, w: SyntheticM4Weights, layer: int, n: int):
+        self.w, self.layer, self.n = w, layer, n
+        self._keys = [f"{e}.{k}.weight" for e in range(n) for k in ("w1", "w3", "w2")]
+
+    @lru_cache(maxsize=2)
+    def _expert(self, e: int):
+        gate, up, down = self.w.ffn_expert(self.layer, "routed_", e)
+        return {"w1": gate.T.contiguous(), "w3": up.T.contiguous(), "w2": down.T.contiguous()}
+
+    def __getitem__(self, key):
+        e, k, _ = key.split(".")
+        return self._expert(int(e))[k]
+
+    def __iter__(self):
+        return iter(self._keys)
+
+    def __len__(self):
+        return len(self._keys)
+
+
+class _Prefixed(Mapping):
+    """A flat view {prefix + key: value} over a nested mapping, so M3's substate() finds the experts."""
+
+    def __init__(self, base: dict, prefix: str, nested: Mapping):
+        self.base, self.prefix, self.nested = base, prefix, nested
+
+    def __getitem__(self, key):
+        if key in self.base:
+            return self.base[key]
+        if key.startswith(self.prefix):
+            return self.nested[key[len(self.prefix) :]]
+        raise KeyError(key)
+
+    def __iter__(self):
+        yield from self.base
+        for k in self.nested:
+            yield self.prefix + k
+
+    def __len__(self):
+        return len(self.base) + len(self.nested)
+
+
+def ffn_norm_gain(w: SyntheticM4Weights, layer: int) -> torch.Tensor:
+    return w.ffn_gamma(layer)
+
+
+def dense_state_dict(w: SyntheticM4Weights, layer: int) -> dict:
+    """M3 DenseMLP keys (gate_proj/up_proj/down_proj, HF [out, in])."""
+    gate, up, down = w.ffn_expert(layer, "")
+    return {"gate_proj.weight": gate.T.contiguous(), "up_proj.weight": up.T.contiguous(), "down_proj.weight": down.T.contiguous()}
+
+
+def moe_state_dict(w: SyntheticM4Weights, layer: int, cfg: M4Config) -> Mapping:
+    """M3 MLP keys: gate.weight [E,H], e_score_correction_bias [E], shared_experts.*, experts.{e}.w1/w3/w2."""
+    router, bias = w.router(layer)  # [H, E], [E]
+    sg, su, sd = w.ffn_expert(layer, "shared_")
+    base = {
+        "gate.weight": router.T.contiguous(),
+        "e_score_correction_bias": bias,
+        "shared_experts.gate_proj.weight": sg.T.contiguous(),
+        "shared_experts.up_proj.weight": su.T.contiguous(),
+        "shared_experts.down_proj.weight": sd.T.contiguous(),
+    }
+    return _Prefixed(base, "experts.", _LazyExperts(w, layer, cfg.n_experts))
