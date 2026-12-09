@@ -100,6 +100,8 @@ elif args and args[0].endswith("ttrun.py"):
         os.environ["TEST_RUNNER_LOGS"] = mpi_args[mpi_args.index("--output-filename") + 1]
     # Explicit bindings do not produce discovery artifacts in real tt-run.
     if "--rank-binding" not in args:
+        # Phase 1: tt-run's own discovery mpirun, before it writes the rankfile and launches the ranks.
+        time.sleep(float(os.environ.get("TEST_TTRUN_PHASE1_SECS", "0")))
         rankfile = Path.cwd() / "generated/ttrun/test/rankfile"
         rankfile.parent.mkdir(parents=True, exist_ok=True)
         if args[args.index("--mesh-graph-descriptor") + 1].endswith("4x4_sp1_mgd.textproto"):
@@ -156,6 +158,26 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_runner"):
             time.sleep(0.05)
     if crash != "bringup":
         Path(os.environ["PREFILL_MIGRATION_TABLE_PATH"]).touch()
+        # Every rank's entry into its request loop, which a perf-only leg waits for instead of the table. The
+        # --output-filename layout is OpenMPI's: rank.N/stderr on some builds, flat <prefix>.<job>@1.N.err files on the
+        # SC4 runners; "none" writes no rank log at all.
+        layout = os.environ.get("TEST_RANKLOG_LAYOUT", "nested")
+        for rank in range(int(os.environ.get("TEST_READY_RANKS", "4")) if layout != "none" else 0):
+            if layout == "flat":
+                log = Path(os.environ["TEST_RUNNER_LOGS"] + ".prterun-stub-2471@1.%d.err" % rank)
+                log.parent.mkdir(parents=True, exist_ok=True)
+                log.with_suffix(".out").write_text("stdout\n")
+            else:
+                log = Path(os.environ["TEST_RUNNER_LOGS"]) / "1" / ("rank.%d" % rank) / "stderr"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open("a") as f:
+                f.write("[pp rank %d] setup complete, entering request loop\n" % rank)
+                # The last rank's output check (output_check.py), when the leg asks for it: TEST_OUTPUT_CHECK picks
+                # its verdict, "none" writes none.
+                verdict = os.environ.get("TEST_OUTPUT_CHECK", "ok")
+                last = int(os.environ.get("TEST_READY_RANKS", "4")) - 1
+                if os.environ.get("PREFILL_CHECK_OUTPUT_FINITE") == "1" and rank == last and verdict != "none":
+                    f.write("[pp rank %d] OUTPUT_FINITE_CHECK %s nonfinite_rows=0 rows=1\n" % (rank, verdict))
     if crash:
         # Rank 1's device times out: it leaves a traceback and an Inspector dump, then hangs in
         # teardown, as in run 40947298596. Only the watchdog's kill ends it. Mid-request, as there,
@@ -184,6 +206,10 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_runner"):
     sys.exit(int(os.environ.get("TEST_RUNNER_RC", "0")))
 elif args[:1] == ["-m"] and args[1].endswith("prefill_producer"):
     record("producer")
+    if os.environ.get("PREFILL_PRODUCER_DRAIN_ACKS") == "1":
+        # A perf-only leg's producer: no verdicts, it only feeds and drains.
+        (root / "producer_done").touch()
+        sys.exit(0)
     if os.environ.get("TEST_RUNNER_CRASH") or os.environ.get("TEST_PRODUCER_HANG"):
         # Blocked on layer completions that never come; exits only when its launcher is killed.
         (root / "producer_started").touch()
@@ -219,6 +245,9 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_producer"):
         filename_rank = num_ranks if rank == last and mode == "wrong_rank" else rank
         (verdict_dir / ("rank%d.json" % filename_rank)).write_text(json.dumps(verdict))
     (root / "producer_done").touch()
+elif args and args[0].endswith("summarize_ci_run.py") and ("--ready-ranks" in args or "--output-check" in args):
+    # The launcher's readiness check and the perf-only output gate run the real lookup.
+    os.execv(os.environ["TEST_REAL_PYTHON"], [os.environ["TEST_REAL_PYTHON"], *args])
 elif args and args[0].endswith("summarize_ci_run.py"):
     record("summary")
     if os.environ.get("TEST_TPS"):
@@ -291,6 +320,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "glm53_4x4_packed.json",
             "glm53_mtp_kv_share.json",
             "glm53_mtp_kv_share_packed.json",
+            "glm54.json",
         ):
             shutil.copyfile(REPO / MANIFESTS / name, manifest_dir / name)
         checkpoint = root / "checkpoint"
@@ -320,6 +350,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         perf_gate = metal / "models/demos/common/prefill/runners/ci/perf_gate.py"
         perf_gate.parent.mkdir(parents=True)
         shutil.copyfile(HARNESS.with_name("perf_gate.py"), perf_gate)
+        shutil.copyfile(HARNESS.with_name("summarize_ci_run.py"), perf_gate.with_name("summarize_ci_run.py"))
         ci_failure = metal / "models/common/ci_failure.py"
         ci_failure.parent.mkdir(parents=True)
         shutil.copyfile(HARNESS.parents[6] / "tt_py_test_utils_common/ci_failure.py", ci_failure)
@@ -354,9 +385,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "TEST_VERDICT": verdict,
             "TEST_RUNNER_RC": str(runner_rc),
         }
-        # K3.1 and every variant demand a throughput measurement (PREFILL_REQUIRE_TPS defaults to 1 for them), so
-        # their runs report one unless a test says otherwise.
-        if model == "kimi_k3_1" or "--variant" in args:
+        # K3.1, GLM-5.4 and every variant demand a throughput measurement (PREFILL_REQUIRE_TPS defaults to 1 for them),
+        # so their runs report one unless a test says otherwise.
+        if model in ("kimi_k3_1", "glm54") or "--variant" in args:
             env["TEST_TPS"] = "1000"
         # The harness has no perf_baselines.json, so K3's, K3.1's and GLM-5.3's legs (which fail without a baseline)
         # are run without that requirement unless a test asks for it.
@@ -401,6 +432,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "PREFILL_PRODUCER_CHECK_PCC": "1",
         }.items():
             self.assertEqual(producer[key], value, key)
+        self.assertNotIn("PREFILL_PRODUCER_DRAIN_ACKS", producer)
         self.assertEqual(producer["TEST_MPI_HOST"], "worker:4")
         producer_mpi = [
             record for record in records if record["kind"] == "mpi" and "prefill_producer" in record["args"][-1]
@@ -1071,7 +1103,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
             },
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("KV table not published within 5s", result.stdout)
+        self.assertIn("runner not ready within 5s: publishing the KV table", result.stdout)
         self.assertLess(time.monotonic() - start, 120)
 
     def test_every_4x4_leg_probes_the_cache_for_sp_on_mesh_axis_0(self):
@@ -1166,6 +1198,117 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(f"{model} does not support config '{config}'", result.stderr)
                 self.assertFalse(records)
+
+    def test_glm54_sc4_is_a_perf_only_run_of_four_8x4_stages_with_mtp(self):
+        result, records = self.run_harness("glm54")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        launch = self.one_record(records, "runner_launch")["args"]
+        self.assertTrue(launch[launch.index("--mesh-graph-descriptor") + 1].endswith("ci/sc4_mgd.textproto"))
+        runner = self.one_record(records, "runner")["env"]
+        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54.json"))
+        # The production split is the runner's default over the 106 passes: no layer counts, no 4x4 layout.
+        for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
+            self.assertNotIn(key, runner, key)
+        self.assertEqual(runner["PREFILL_D2D_TIMING"], "1")
+        # Slots are the manifest's (32), as GLM-5.3's are glm53.json's: the launcher does not override them.
+        self.assertNotIn("PREFILL_NUM_USERS", runner)
+        # One stock producer process on runner rank 0's host: it feeds and drains acks, no PCC, no validators.
+        producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
+        self.assertEqual(len(producer_mpi), 1)
+        self.assertEqual(producer_mpi[0]["args"][producer_mpi[0]["args"].index("-np") + 1], "1")
+        producer = self.one_record(records, "producer")["env"]
+        self.assertEqual(producer["TEST_MPI_HOST"], "worker0:1,worker1:1,worker2:1,worker3:1")
+        self.assertEqual(producer["PREFILL_PRODUCER_CHECK_PCC"], "0")
+        self.assertEqual(producer["PREFILL_PRODUCER_DRAIN_ACKS"], "1")
+        self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], str(1044480 // 5120))
+        self.assertEqual(producer["PREFILL_NUM_USERS"], "1")
+        self.assertTrue(producer["PREFILL_TRACE_DIR"].endswith("golden_traces/glm53-1020k-last5120"))
+        # GLM-5.3's production MTP settings, on both sides.
+        for env in (runner, producer):
+            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
+        # GLM-5.3's MTP cache tree, read only (the stub records no TT_GLM53_* env, so read the rank's command).
+        self.assertIn("export TT_GLM53_MTP_TTNN_CACHE=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/", launch[-1])
+        summary = self.one_record(records, "summary")["args"]
+        # 5k, 50k, 100k, 255k, 510k and 1020k into the 204-chunk request.
+        self.assertEqual(summary[summary.index("--probe-chunks") + 1], "0,9,19,50,101,203")
+        self.assertEqual(summary[summary.index("--summary-name") + 1], "glm54_sc4")
+        self.assertIn("PCC GATE SKIPPED", result.stdout)
+        self.assertNotIn("PCC GATE PASS", result.stdout)
+
+    def test_glm54_waits_for_all_four_ranks_and_has_no_table_to_wait_for(self):
+        result, records = self.run_harness("glm54", extra_env={"TEST_READY_RANKS": "3", "TABLE_WAIT_SECS": "10"})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("runner not ready within 10s: all 4 ranks entered the request loop", result.stdout)
+        self.assertFalse([record for record in records if record["kind"] == "producer"])
+
+    def test_glm54_reads_flat_rank_logs_by_content(self):
+        # The SC4 runners' layout, which run 45402728033's name-based search missed (0/4 ready while all 4 served).
+        result, records = self.run_harness("glm54", extra_env={"TEST_RANKLOG_LAYOUT": "flat"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("runner ready after", result.stdout)
+        self.one_record(records, "producer")
+
+    def test_glm54_fails_fast_when_a_live_runner_writes_no_rank_log(self):
+        result, records = self.run_harness("glm54", extra_env={"TEST_RANKLOG_LAYOUT": "none"})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(
+            result.stdout, r"120s since tt-run launched the ranks, but no rank log under \S+: their logs land"
+        )
+        self.assertNotIn("runner not ready within", result.stdout)
+        self.assertFalse([record for record in records if record["kind"] == "producer"])
+
+    def test_glm54_fail_fast_grace_starts_after_ttrun_phase_1(self):
+        # A slow discovery (Phase 1) writes no rank log; the grace counts only from its rankfile.
+        result, _ = self.run_harness("glm54", extra_env={"TEST_RANKLOG_LAYOUT": "none", "TEST_TTRUN_PHASE1_SECS": "3"})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        waited = re.search(r"runner alive for (\d+)s, 120s since tt-run launched the ranks", result.stdout)
+        self.assertIsNotNone(waited, result.stdout)
+        self.assertGreater(int(waited.group(1)), 120)
+
+    def test_glm54_names_phase_1_when_ttrun_never_launches_the_ranks(self):
+        result, _ = self.run_harness(
+            "glm54", extra_env={"TEST_RANKLOG_LAYOUT": "none", "TEST_TTRUN_PHASE1_SECS": "5", "TABLE_WAIT_SECS": "10"}
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("runner not ready within 10s", result.stdout)
+        self.assertIn("tt-run never wrote its rankfile: Phase 1 discovery did not finish", result.stdout)
+
+    def test_glm54_gates_the_last_ranks_output_check(self):
+        # A perf-only leg still gates something: the runner is asked for the output check, and the leg passes only on
+        # the last rank's ok verdict.
+        result, records = self.run_harness("glm54")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.one_record(records, "runner")["env"]["PREFILL_CHECK_OUTPUT_FINITE"], "1")
+        self.assertIn("OUTPUT GATE PASS: rank 3 output check ok", result.stdout)
+
+    def test_glm54_fails_on_non_finite_output(self):
+        # Fault control: the last rank found non-finite rows.
+        result, _ = self.run_harness("glm54", extra_env={"TEST_OUTPUT_CHECK": "FAIL"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("OUTPUT GATE FAIL: rank 3 output check FAIL", result.stdout)
+
+    def test_glm54_fails_when_the_output_check_did_not_run(self):
+        # A leg whose last rank never reported its check cannot pass green.
+        result, _ = self.run_harness("glm54", extra_env={"TEST_OUTPUT_CHECK": "none"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("OUTPUT GATE FAIL: rank 3 output check missing", result.stdout)
+
+    def test_gated_legs_do_not_run_the_output_check(self):
+        # Legs with a golden gate their PCC verdicts; the runner is not asked for the output check.
+        _, records = self.run_harness("glm53")
+        self.assertNotIn("PREFILL_CHECK_OUTPUT_FINITE", self.one_record(records, "runner")["env"])
+
+    def test_glm54_demands_a_measurement(self):
+        result, _ = self.run_harness("glm54", extra_env={"TEST_TPS": ""})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
+
+    def test_glm54_runs_sc4_only(self):
+        result, records = self.run_harness("glm54", config="sc1")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("glm54 does not support config 'sc1'", result.stderr)
+        self.assertFalse(records)
 
     def test_runner_failure_after_successful_producer_fails(self):
         result, records = self.run_harness("mistral4", runner_rc=17)
