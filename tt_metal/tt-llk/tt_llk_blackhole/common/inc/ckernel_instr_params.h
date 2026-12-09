@@ -415,6 +415,7 @@ struct p_sfpu
     constexpr static std::uint32_t LTILEID = 15;
 
     constexpr static std::uint32_t kCONST_1_FP16B  = 0x3F80;
+    constexpr static std::uint32_t kCONST_1_FP32   = 0x3F800000;
     constexpr static std::uint32_t kCONST_1_FP16A  = 0x3C00;
     constexpr static std::uint32_t kCONST_0        = 0x0000;
     constexpr static std::uint32_t kCONST_Exp_8Bit = 0;

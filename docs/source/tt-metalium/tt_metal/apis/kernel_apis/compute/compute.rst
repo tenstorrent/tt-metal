@@ -94,6 +94,7 @@ Exponential and logarithmic functions
 .. toctree::
 
   exp_tile
+  exp_scaled_tile
   exp2_tile
   expm1_tile
   log_tile

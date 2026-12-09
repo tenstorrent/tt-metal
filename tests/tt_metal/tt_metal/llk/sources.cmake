@@ -35,6 +35,7 @@ set(UNIT_TESTS_LLK_SRC
     test_sfpu_binary_int32_after_fpu_init.cpp
     test_sfpu_compute.cpp
     test_sfpu_exp_fp32_replay.cpp
+    test_sfpu_exp_scaled.cpp
     test_sfpu_reduce.cpp
     test_single_core_binary_compute.cpp
     test_single_core_matmul_compute.cpp
