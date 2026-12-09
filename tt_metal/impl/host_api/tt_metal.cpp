@@ -563,6 +563,8 @@ void KernelPrewarmSetCaptureOnly(bool enabled) { kernel_prewarm::set_capture_onl
 
 bool SetProgramBuildOnly(bool enabled) { return kernel_prewarm::set_program_build_only(enabled); }
 
+bool SetProgramCompileOnly(bool enabled) { return kernel_prewarm::set_program_compile_only(enabled); }
+
 bool KernelPrewarmColdStartNeeded() { return kernel_prewarm::cold_start_needed(); }
 
 std::size_t KernelPrewarmOfflineCompile() {

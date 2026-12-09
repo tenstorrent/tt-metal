@@ -82,6 +82,9 @@ std::atomic<bool> g_capture_only{env_truthy("TT_METAL_KERNEL_CAPTURE_ONLY")};
 // Build-only warm-up flag (see program_build_only() in the header).
 std::atomic<bool> g_program_build_only{env_truthy("TT_METAL_PROGRAM_BUILD_ONLY")};
 
+// Compile-only warm-up flag (see program_compile_only() in the header).
+std::atomic<bool> g_program_compile_only{env_truthy("TT_METAL_PROGRAM_COMPILE_ONLY")};
+
 // out_kernel_root is "<cache_root>/<build_key>/kernels/"; the manifest lives at the cache root so a
 // single file serves every build_key (arch + compile config) on this machine -- entries are
 // build_key-tagged and filtered on read. The cache root already moves with TT_METAL_CACHE, so this is
@@ -1094,6 +1097,12 @@ void set_capture_only(bool enabled) { g_capture_only.store(enabled, std::memory_
 bool program_build_only() { return g_program_build_only.load(std::memory_order_acquire); }
 
 bool set_program_build_only(bool enabled) { return g_program_build_only.exchange(enabled, std::memory_order_acq_rel); }
+
+bool program_compile_only() { return g_program_compile_only.load(std::memory_order_acquire); }
+
+bool set_program_compile_only(bool enabled) {
+    return g_program_compile_only.exchange(enabled, std::memory_order_acq_rel);
+}
 
 bool capture_only_skip_gcc(const std::string& kernel_base_name) {
     // Device-init (cq_/fabric) kernels are compiled + loaded during CreateDevice/fabric bring-up via

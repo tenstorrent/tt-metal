@@ -69,6 +69,16 @@ void set_capture_only(bool enabled);
 bool program_build_only();
 bool set_program_build_only(bool enabled);
 
+// Compile-only warm-up: EnqueueMeshWorkload compiles the program (gcc on a kernel-cache miss) and caches it,
+// then returns before its binaries are allocated or uploaded, so it neither allocates device memory nor
+// writes the device. The next real enqueue of the cached program allocates and uploads its binaries like a
+// first enqueue. Safe while other traces stay live, which build-only is not: its binaries could land in a
+// live trace's intermediate region and be overwritten by a replay. Outputs stay undefined. Fast dispatch
+// only, ignored while a trace is being captured. Initial value is TT_METAL_PROGRAM_COMPILE_ONLY;
+// set_program_compile_only() returns the previous value.
+bool program_compile_only();
+bool set_program_compile_only(bool enabled);
+
 // True iff capture_only() AND |kernel_base_name| (Kernel::name()) is NOT a device-init (cq_/fabric)
 // kernel. Device-init kernels always compile for real (the device can't come up otherwise); only
 // model kernels are captured-not-compiled. Use this to gate the gcc skip in ProgramImpl::compile.

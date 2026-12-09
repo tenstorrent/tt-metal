@@ -139,6 +139,11 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
         if (kernel_prewarm::capture_only()) {
             return;
         }
+        // Compile-only warm-up: the program is compiled and cached; its binaries are allocated and uploaded by
+        // its first real enqueue, so nothing here touches device memory. Never while recording a trace.
+        if (kernel_prewarm::program_compile_only() && !mesh_cq.trace_id().has_value()) {
+            return;
+        }
         // Build-only warm-up: a program already built (binaries uploaded, in flight or committed) is a hit and
         // does nothing; a new one is built below and not enqueued, so nothing runs on the device. Never while
         // recording a trace: a skipped node would be missing from it.

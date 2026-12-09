@@ -23,6 +23,11 @@ void KernelPrewarmSetCaptureOnly(bool enabled);
 // kernel_prewarm::program_build_only().
 bool SetProgramBuildOnly(bool enabled);
 
+// Flip compile-only warm-up at runtime: programs are compiled and cached, but their binaries are neither
+// allocated nor uploaded and nothing is enqueued, so outputs are undefined. Returns the previous setting. See
+// kernel_prewarm::program_compile_only().
+bool SetProgramCompileOnly(bool enabled);
+
 // True iff the in-process cold-start is worth running for the current build_key (cold cache / new
 // build_key with capture armed and no in-run batch launched). Query after device init, before warmup.
 bool KernelPrewarmColdStartNeeded();

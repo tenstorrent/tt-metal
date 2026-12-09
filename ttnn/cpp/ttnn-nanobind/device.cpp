@@ -395,6 +395,18 @@ void device_module(nb::module_& m_device) {
         )doc");
 
     m_device.def(
+        "set_program_compile_only",
+        &tt::tt_metal::SetProgramCompileOnly,
+        nb::arg("enabled"),
+        R"doc(
+            Compile-only warm-up. While enabled, a program-cache miss compiles the program and caches it,
+            but its binaries are neither allocated nor uploaded and nothing is enqueued; the next real
+            enqueue uploads them. Unlike build-only it leaves device memory alone, so it is safe beside
+            live traces. Outputs are undefined. Ignored while a trace is being captured. Returns the
+            previous setting. Weight loads that run device ops must switch it off first.
+        )doc");
+
+    m_device.def(
         "kernel_prewarm_cold_start_needed",
         &tt::tt_metal::KernelPrewarmColdStartNeeded,
         R"doc(
