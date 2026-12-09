@@ -269,3 +269,30 @@ Left (in order):
    and the soak's log; if the soak is gone or holds the lock again, launch the same command again.
    Any other FAILED: last 20 lines and first error line of `/home/smarton/fasth3/data/t1667/chain/<tag>.log`, fix, again.
 3. DONE: as in "Next step" of the run 6411 section (FIRST note, difference video and crops, rule, then land or proposal).
+
+## Run 6440 (from 18:53 EST 12-09): timing row and both pair clips done on yyz2-d30u08; copy and measure sent again
+- chain5 did: leaf build (timing-1, 413 s, rc 7), timing-2 (one arm only fitted, rc 7), timing-3 rc 0, old-1 rc 0,
+  new-1 rc 0. It failed at `stream old`: yyz2-c31u02 rebooted at about 18:53 EST (up again 18:54 EST, the raid folder
+  kept arm.json, audio.f32 and a 449 MB frames.raw.part of the old arm).
+- Timing row (job timing-3, one process, 4 steps an arm, same request 210,063 rows, load 6.65 -> 6.25 -> 5.70):
+  old 240,640: steps 18.967 16.781 16.785 16.762 (steady 16.776); new 212,992: 19.709 14.176 14.165 14.121 (steady
+  14.154); saving 2.622 s a step.
+- Pair arms (jobs old-1 18:40 EST load 12.04 -> 4.72, new-1 18:44 EST load 3.96 -> 4.70; seed 44, same noise sha256
+  on condition, video and audio; packed 210,063 both):
+  old: steps 18.821 16.629 16.723 16.729 16.707 16.696 16.691 16.680, mean 2-8 16.6936; denoise 135.721 s
+  new: steps 16.324 14.064 14.108 14.101 14.091 14.091 14.075 14.068, mean 2-8 14.0854; denoise 114.938 s
+  gain line: 2.608 s a step (>= 1.5: holds); denoise 20.78 s a clip less.
+  stages old / new: reference file decode 2.72 / 2.70, reference prepare 2.08 / 1.68, text encode 5.235 / 5.182,
+  reference VAE encode 12.47 / 12.293, audio decode 59.976 / 4.729 (old-1 was the first process to decode sound at
+  this shape: a cold kernel compile, not the rung), video decode 2.871 / 2.485, whole call 219.566 / 142.533.
+  One-time compile of the new shape: program cache denoising 88 entries against 87; first step extra 2.239 s
+  (old 2.127 s): no extra compile seconds seen beyond the usual first step.
+- chain6 launched 18:54 EST (`ttp detach t1667-chain6 ... chain1667.sh 4ffa7ad671bf...`, log and rc in
+  `tt-project/state/runs/6440/`): resumes at `stream old`, then `stream new`, then measure1667.py on yyz2-c31u02.
+
+### Next step
+1. `tail -n 20 tt-project/state/runs/6440/t1667-chain6.log`; DONE: `/home/smarton/fasth3/data/t1667/out/measure.json`.
+2. Fetch pair.mp4 frames and crops from yyz2-c31u02:/mnt/raid/smarton/fasth3-t1667/pair/out, read them by eye
+   (line 6), VBench through fasth3-score if line 1 is under 40 dB.
+3. Rule passes: `ttp push --detach` from the land-rung branch (head 4ffa7ad671bf = origin/ltx-rt f45ee407c95d + 1),
+   landed note, note to sulphur, LTX-RT-SERVE.txt line 1 (backup .bak-1209m exists already: use the next free letter).
