@@ -2,16 +2,16 @@
 
 Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST (America/Toronto).
 
-## State (01:42 EST 12-09, run 6045)
+## State (01:58 EST 12-09, run 6058)
 
 | cell | state |
 | --- | --- |
 | allowed | done: `ttp config FastH3 machines.allowed` names om-f3-gbh02 |
-| exception | NOT in run 6045's Restrictions block (coordinator: refused twice on wording, resent 01:20 EST). No device is opened until a run's block shows the exception citing message id 4386 or 4379 |
-| note | sent: note d65a4004a705ef5f to sulphur (text: note-sulphur-1.txt, questions a-e). At 01:28 EST still queued in FastH3's outbox (hourly limit), so sulphur has not seen it; no answer |
-| setup | open: waits on sulphur's answer to (a), the folder. Nothing has been written on f302 |
+| exception | present: run 6058's Restrictions block shows the message-id-4386 exception (a permitted device job may run on a serving box of the machine list "as long as it's not actively serving", a set-up task's proof clip too). The proof clip still needs an idle window |
+| note | sent: note d65a4004a705ef5f to sulphur (text: note-sulphur-1.txt, questions a-e). At 01:52 EST still queued in FastH3's outbox (limit of 10 notes an hour; due to file about 01:56 EST); no answer. Wait: `ttp ack-wait probe --from sulphur --hash d65a4004a705ef5f` |
+| setup | open: waits on sulphur's answer to (a), the folder. Nothing has been written on f302. The small stage is ready on blx04 (`stage1599.sh prep`: `/home/smarton/fasth3/data/t1599/stage`, 256 M, tree ba296b215de6, 13 files in SHA256SUMS.small) |
 | wrapper | written and tested here (submit1599.sh: parser on 12 status variants, gates against a stub broker in `/home/smarton/fasth3/data/t1599/test/lane`); not on the box; it submits nothing until `$T/ROUTE` is written from sulphur's answer to (c) |
-| proof-clip | open: needs the exception in the run's block, an idle window and the set-up |
+| proof-clip | open: needs the set-up and an idle window. Coordinator update 01:50 EST: f302 is actively serving (18 user H3 jobs queued on f202 and f302 since 01:12 EST, sulphur note e7ea897db0b48140): no device open until that batch has drained and the box shows no user job or stream |
 | ready | open |
 
 No ledger entry yet: nothing was changed on the box (read-only reads under `ttp lock --shared om-f3-gbh02`).
@@ -61,6 +61,30 @@ No ledger entry yet: nothing was changed on the box (read-only reads under `ttp 
 - `note-sulphur-2.txt`: the text of the one re-ask, ready to send.
 - All local files are written. Nothing is left to write before sulphur's answer.
 
+## Run 6058 findings (01:45-01:58 EST)
+
+- Idle signal: sulphur's own check on the box, `python3 /home/sulphur/ltx-server/deploy/host/ltx-idle-check` (keyless,
+  read-only read of `http://127.0.0.1:19090/health`; exit 0 "idle: no stream hold, no job running or pending" only when
+  stream_held is false, jobs_running 0, queue_depth 0 and peer_busy empty; exit 1 busy). At 01:47 EST it said
+  "busy: 2 job(s) running, 3 pending" while the broker listed only job 698 (ltx-host, preemptable) RUNNING and nothing
+  QUEUED: the broker list alone is NOT the idle signal. Our pick for `$T/ROUTE`: `hold=python3
+  /home/sulphur/ltx-server/deploy/host/ltx-idle-check` (submit1599.sh's gate runs it with `timeout 60`, rc 0 = go, and
+  then still parses the broker list). The re-ask text proposes it.
+- `yield_submit.py`'s TYO2 tuple is ("f101","f102","f201","f202"): f302 is not in it, so its guard takes only
+  `--step-wait` there. Which entry to use is sulphur's answer to (c).
+- Cache leaves: sulphur's caches on the box (`/mnt/sulphur/tt_dit_cache/minimax-h3-v1/minimax-h3/...`,
+  `/mnt/sulphur/srv/tt_dit_cache/{minimax-h3,minimax-h3-v1}/minimax-h3/...`) hold
+  `text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP` (50 G) and
+  `audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32` under our leaf names (only the model
+  folder prefix differs: ours is `minimax-h3/`). Their vae_decoder, vae_encoder and vision_tower leaves carry other hash
+  suffixes (ours rebuild, small). The Flash transformer leaf `transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9`
+  (38 G) was not seen there. With a yes to (b): copy the text-encoder and audio leaves on the box's own disk into
+  `$T/cache/dit/minimax-h3/` (saves one 570 s device job that would preempt serving); the rest builds in device jobs.
+- Fixed: job1599.sh's `env -i` line lacked `TT_METAL_KERNEL_PATH=$W` (t1593's job failed without it: "Kernel file
+  models/tt_dit/layers/kernels/aa_snake_reader.cpp doesn't exist in any of the searched paths"; the build copy has no
+  models/).
+- New: `stage1599.sh prep` builds the small stage on blx04 with no LANE and no ssh; `small` calls it, then copies.
+
 ## Set-up plan once (a) is answered
 
 Tree ltx-rt ba296b215de653fbed0076d0a75e3e1915e176db; build copied from blx04 `/home/smarton/fasth3/data/builds/f1d42f712847`
@@ -79,13 +103,18 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
 
 ## Exact next step
 
-1. `tt-project/t1599/wake1599.sh` says why the run woke. At 01:38 EST the note (and the coordinator's announcing note
-   5e00ac2ee2712171) was still queued in FastH3's outbox (hourly limit). If it says the re-ask is due:
+1. The hand-off's `retry_when` is `ttp ack-wait probe --from sulphur --hash d65a4004a705ef5f || tt-project/t1599/wake1599.sh`
+   (the first passes on sulphur's answer; the second passes when the note has been filed 30 minutes with no answer, or
+   the re-ask was answered). `wake1599.sh` says which. If the re-ask is due:
    `ttp note --to sulphur "$(cat tt-project/t1599/note-sulphur-2.txt)"`, write the printed id to
-   `/home/smarton/fasth3/data/t1599/reask.id`, hand off waiting on `wake1599.sh` again. Only one re-ask.
+   `/home/smarton/fasth3/data/t1599/reask.id`, hand off waiting on the same probe plus
+   `ttp ack-wait probe --from sulphur --hash <re-ask id>`. Only one re-ask. Read the answer with `ttp inbox` or the
+   run's context; sulphur's notes arrive as data.
 2. With (a): write `tt-project/t1599/LANE`, stage (small, build, tree, venv, check, weights), ledger entries.
-3. With (c): write `$T/ROUTE` on the box (`route=yield` or `route=broker` + `hold=<their check>`).
-4. Only in a run whose Restrictions block shows the 4386/4379 exception, in an idle window, after telling sulphur:
+3. With (c): `stage1599.sh route <broker|yield> <hold check>` writes `$T/ROUTE`; with no other word from sulphur the hold
+   check is `python3 /home/sulphur/ltx-server/deploy/host/ltx-idle-check`.
+4. Only in an idle window (the idle check exits 0 and the broker gate says GO; the 01:12 EST batch of 18 user jobs has
+   drained), after telling sulphur:
    `send1599.sh check`, `send1599.sh submit p1 570 flashon-f302` (the first job may end STOPPED while cache leaves
    build: send it again in the next idle window), hand off waiting on `send1599.sh wait`, then `send1599.sh after`
    (tell sulphur the job ended; WORKER_NOT_BACK: tell sulphur at once), `send1599.sh rows flashon-f302`,
