@@ -37,7 +37,7 @@ def _tagged(rows, cols, base):
     return tags.repeat_interleave(32, 0).repeat_interleave(32, 1)
 
 
-def _layout(E, H, I, banks, nd, np_, nu):
+def _layout(E, H, I, banks, nd, np_, nu, ungated=False):
     """A plan's layout facts for a small synthetic split (the fields flat_weight_regions reads)."""
     it, ht = I // 32, H // 32
     ngrp = 2 * it // nu if nu else it // np_
@@ -48,6 +48,7 @@ def _layout(E, H, I, banks, nd, np_, nu):
         for p in pcds
     )
     return dict(
+        ungated=ungated,
         gate_up_weight_slots=banks,
         column_groups_per_weight_slot=ngrp // banks,
         gate_up_pairs_per_core=np_,
@@ -61,21 +62,27 @@ def _layout(E, H, I, banks, nd, np_, nu):
     )
 
 
-@pytest.mark.parametrize("units", [False, True], ids=["pairs", "units"])
-def test_flat_weight_regions_places_every_tile(units):
+@pytest.mark.parametrize(
+    "units, ungated", [(False, False), (True, False), (False, True)], ids=["pairs", "units", "ungated"]
+)
+def test_flat_weight_regions_places_every_tile(units, ungated):
     E, H, I, banks = 2, 256, 1024 if not units else 1536, 8
-    lay = _layout(E, H, I, banks, nd=4, np_=0 if units else 1, nu=3 if units else 0)
+    lay = _layout(E, H, I, banks, nd=4, np_=0 if units else 1, nu=3 if units else 0, ungated=ungated)
     W = [
-        (_tagged(H, I, 1e6 * (3 * e + 1)), _tagged(H, I, 1e6 * (3 * e + 2)), _tagged(I, H, 1e6 * (3 * e + 3)))
+        (
+            None if ungated else _tagged(H, I, 1e6 * (3 * e + 1)),
+            _tagged(H, I, 1e6 * (3 * e + 2)),
+            _tagged(I, H, 1e6 * (3 * e + 3)),
+        )
         for e in range(E)
     ]
     regions, dregs = weights_py.flat_weight_regions(W, lay)
     assert len(regions) == lay["gate_up_weight_slots"] and len({r.shape for r in regions}) == 1
     assert len(dregs) == lay["down_core_count"] * banks and len({r.shape for r in dregs}) == 1
-    if not units:  # whole tiles: every gate / up tile once, every tile uniform
+    if not units:  # whole tiles: every gate / up tile once (ungated: every up tile), every tile uniform
         got = torch.cat(regions)
         assert bool((got == got[:, :1, :1]).all())
-        want = torch.cat([torch.cat([w[0], w[1]], 1)[::32, ::32].flatten() for w in W])
+        want = torch.cat([torch.cat([m_ for m_ in w[:2] if m_ is not None], 1)[::32, ::32].flatten() for w in W])
         assert sorted(got[:, 0, 0].tolist()) == sorted(want.tolist())
     else:  # 16-column units: every gate / up column half once (faces 16 wide)
         got = torch.cat(regions)

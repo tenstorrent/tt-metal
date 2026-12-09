@@ -129,6 +129,8 @@ class FlatCase:
     stage: str  # flat_cases.STAGES key: the mesh the per-chip load is taken from
     chunk: int  # tokens a chunk (the capacity per expert: an expert can take every token)
     routing: str  # ROUTINGS key
+    pin: int = 1  # (Ergo's pinned down ring does not fit L1)
+    down_fp32: bool = False  # (fp32 down accumulation, as Ergo runs)
     perf_margin: float = 0.05  # (over the baseline in FLAT_US)
     seed: int = 1
     marks: tuple = field(default=())
@@ -156,6 +158,8 @@ CASES = [
     FlatCase("glm53_flash", "8x4", 5120, "uniform"),
     FlatCase("k27", "8x4", 5120, "uniform"),
     FlatCase("m3", "8x4", 5120, "uniform"),
+    # ungated ReLU^2 (Amazon Ergo)
+    *(FlatCase("ergo", "8x4", 5120, r, pin=0, down_fp32=True) for r in ("uniform", "edges")),
 ]
 # (the perf test runs the uniform and hot loads; the other routings are accuracy / determinism shapes)
 PERF_ROUTINGS = ("uniform", "hot", "zipf")
@@ -219,7 +223,7 @@ def _setup(case, device):
         gids=[gids],
         n_global=md["E"],
         act=md["act"],
-        pin=1,
+        pin=case.pin,
     )
     args = (_rm(x, ttnn.bfloat16, device), _rm(c_, ttnn.uint32, device), _rm(r_, ttnn.uint32, device))
     logger.info(f"{case.id}: {len(gids)} experts, rows {[c for _, c in spans]} (total {sum(c for _, c in spans)})")
@@ -241,7 +245,7 @@ def test_flat_expert_accuracy(device, case):
     _skip_unless_supported(device)
     md = cases.MODELS[case.model]
     op, args, (x, spans), wsets = _setup(case, device)
-    y = ttnn.to_torch(op(*args)).float()
+    y = ttnn.to_torch(op(*args, down_fp32=case.down_fp32)).float()
     q = lambda w: ttnn.to_torch(ttnn.from_torch(w, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)).float()  # noqa: E731
     wq = [tuple(q(w) for w in ws) for ws in wsets]
     worst = (1.0, None)
@@ -273,7 +277,7 @@ def test_flat_expert_determinism(device, case):
     # zero: compare those tiles; the rest of y is whatever its allocation held)
     tiles = [(o, o + -(-c // 32) * 32) for o, c in spans if c]
     for _ in range(CALLS):
-        y = op(*args)
+        y = op(*args, down_fp32=case.down_fp32)
         det.add({f"r{a}": ttnn.slice(y, [a, 0], [b, y.shape[-1]]) for a, b in tiles})
         ttnn.deallocate(y)
     det.assert_identical(f"flat expert {case.id}")
@@ -286,11 +290,11 @@ def test_flat_expert_determinism(device, case):
 def test_flat_expert_perf(device, case):
     _skip_unless_supported(device)
     op, args, _, _ = _setup(case, device)
-    ttnn.deallocate(op(*args))  # (warm: program build)
+    ttnn.deallocate(op(*args, down_fp32=case.down_fp32))  # (warm: program build)
 
     def run():
         for _ in range(PERF_RUNS):
-            ttnn.deallocate(op(*args))
+            ttnn.deallocate(op(*args, down_fp32=case.down_fp32))
 
     times = op_device_times(device, run, FLAT_OPS)
     t, other = times["flat_routed_expert"], times["other"]
