@@ -198,6 +198,7 @@ GatherDeviceOperation::spec_return_value_t GatherDeviceOperation::compute_output
         std::optional<ShardSpec> derived;
         if (index.is_sharded() && index.memory_config().shard_spec().has_value() &&
             index.memory_config().memory_layout() == output_mem_config.memory_layout() &&
+            index.memory_config().buffer_type() == output_mem_config.buffer_type() &&
             index.logical_shape().rank() == output_shape.rank()) {
             auto adjusted = ttnn::operations::data_movement::transpose::adjust_shard_spec_to_shape(
                 *index.memory_config().shard_spec(), index.logical_shape(), output_shape);
@@ -218,7 +219,11 @@ GatherDeviceOperation::spec_return_value_t GatherDeviceOperation::compute_output
                 orientation_hint = index.shard_spec()->orientation;
             }
             derived = ttnn::operations::data_movement::transpose::generate_transpose_shard_spec(
-                tensor_args.input_tensor, output_shape, output_mem_config.memory_layout(), orientation_hint);
+                tensor_args.input_tensor,
+                output_shape,
+                output_mem_config.memory_layout(),
+                output_mem_config.buffer_type(),
+                orientation_hint);
         }
         output_mem_config = MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), derived);
     }
