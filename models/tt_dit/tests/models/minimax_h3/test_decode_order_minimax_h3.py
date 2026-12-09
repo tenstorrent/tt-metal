@@ -166,8 +166,9 @@ def test_a_job_sets_the_decode_tile_overlap_before_its_video_decode(monkeypatch)
     attention only, on every matmul under `hifi4`, and each op's own under `off`."""
     key, attention = pipeline_minimax_h3.VAE_DECODER_FIDELITY_ENV, pipeline_minimax_h3.ATTENTION_HIFI4
     monkeypatch.delenv(key, raising=False)
-    for value, fidelity in ((None, attention), ("attn", attention), ("hifi4", ttnn.MathFidelity.HiFi4), ("off", None)):
-        if value:
+    hifi4 = ttnn.MathFidelity.HiFi4
+    for value, fidelity in ((None, attention), ("", attention), ("attn", attention), ("hifi4", hifi4), ("off", None)):
+        if value is not None:
             monkeypatch.setenv(key, value)
         calls = []
         pipeline = _pipeline(True, calls)
