@@ -99,10 +99,27 @@ blx04 job); D = which layer owns ErosMax colour. no_push: read and measure only.
   clips: new+hold = new, nothing stacks. Follow-ups to name: our dither unbiased under stride-2 sampling; a
   default or a rule that sees the export (coordinator queues it); reviewer findings 4, 5, 7 for the commit's owner.
 
+- sheets1565 ended 21:49 EST (SHEETS DONE 5). Extra rows asked by the 21:43 update (colour/picture at frames 0,
+  8, 24, 120, last; JSONs in `/home/smarton/fasth3/private/erosmax-colour/t1565/rows-sheets/`):
+  - 10 s 1344x768 s42: off 1.053 1.111 1.102 1.112 1.118; off+exp 1.000 1.000 0.995 0.995 0.993; new+exp 1.000
+    0.964 0.957 0.967 0.972; new (= new+hold) 1.000 1.001 0.993 1.002 1.007; off+hold 0.995 1.001 0.995 1.003 1.009
+  - 10 s 1344x768 s43: off 1.057 1.111 1.109 1.110 1.118; off+exp 1.000 1.000 0.993 0.993 1.000; new+exp 1.000
+    0.969 0.969 0.970 0.974; new 1.000 1.000 0.999 0.999 1.006; off+hold 0.997 1.000 0.992 0.992 0.999
+  - 8 s 768x768 s44 (last 191): off 1.053 1.037 1.019 0.978 1.020; off+exp 1.000 0.983 0.962 0.884 0.953; new+exp
+    1.000 0.957 0.940 0.879 0.951; new 1.000 1.000 0.983 0.943 0.983; off+hold 0.993 0.985 0.965 0.931 0.974
+  - 15 s 1344x768 s43 (last 361): off 1.053 1.090 1.104 1.095 1.099; off+exp 1.000 0.987 0.991 0.982 0.973;
+    old+exp 1.000 0.970 0.977 0.968 0.970; new+exp 1.000 0.974 0.977 0.968 0.970; new 1.000 1.000 1.013 1.005
+    1.008; off+hold 0.995 1.003 1.007 0.998 1.001
+- Sheets looked at (run 5942): `fourway-ex4s-10-1344x768-s42.png`: off map red over the still background, off+exp
+  near grey, old+exp and new+exp bluish over the whole still background at frames 8, 24, 120, 242: agrees with the
+  rows. `fourway-ex4s-8-768x768-s44.png`: the camera pans from the start (the sign is already shifted at frame 8,
+  gone by frame 120), so the maps show scene change from frame 24 on; only frame 8 compares with the picture
+  (off mixed, off+exp slightly blue, old+exp/new+exp bluer: agrees with 1.037, 0.983, 0.942, 0.957).
+  Still to look at: `fourway-ex4s-10-1344x768-s43.png`, `fourway-ex4s-15-1344x768-s43.png`.
+
 ## Next step
-1. When `sheets1565.rc` exists: look at the four `fourway-*.png` sheets (frames 8, 24, 120, last; columns off,
-   off+exp, old+exp, new+exp) and read the rows from `rows-sheets/*.json` (key `rows`, arms off+exp and new+exp).
-2. The pick (what serving and ltx-rt each must change; what is not known); short note to sulphur only if the pick
-   changed from note 2b17618408feab2f.
+1. Look at the two sheets not yet looked at (above).
+2. Pick unchanged from note 2b17618408feab2f unless those sheets disagree: export hold owns colour on served
+   jobs, trim off there. No second note to sulphur needed then.
 3. result.json (cells pairs-on-tip, commit-read, export-cause, layer-options; no_push; message for the user);
    `tp-commit --check`.
