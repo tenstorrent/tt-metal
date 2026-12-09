@@ -331,6 +331,48 @@ TEST(GroupNormPlanner, FallbacksAreTakenInOrderAsL1Shrinks) {
     }
 }
 
+// A candidate with fewer chunks per core than the stream depth needs less L1 resident than streaming: the first
+// choice (two gathered rows) must be kept at a budget only the resident plan fits.
+TEST(GroupNormPlanner, ResidentFitKeepsTheFirstChoice) {
+    planner::PlanInputs in = interleaved(70016);
+    in.HW = 1024;
+    in.C = 32;
+    in.G = 1;
+    in.has_gamma = false;
+    in.has_beta = false;
+    in.grid_y = 4;
+    const planner::Plan plan = planner::solve_plan(in);
+    EXPECT_EQ(plan.gather_rows, 2u);
+    EXPECT_FALSE(plan.stream);
+    check_plan(in, plan);
+}
+
+// An L1 interleaved output takes its per-bank bytes off the budget: tiles on TILE, whole sticks on ROW_MAJOR.
+TEST(GroupNormPlanner, L1OutputReservesItsBankBytes) {
+    planner::PlanInputs in = interleaved(1 * MiB);
+    in.HW = 32;
+    in.C = 2048;
+    in.out_l1 = true;
+    in.l1_num_banks = 64;
+    // 64 tiles over 64 banks: one 2 KiB tile per bank.
+    EXPECT_EQ(planner::solve_plan(in).l1_budget, (1 * MiB) - 2048);
+    // 32 sticks of 2048 bf16 over 64 banks: one 4 KiB stick per bank.
+    in.is_rm = true;
+    EXPECT_EQ(planner::solve_plan(in).l1_budget, (1 * MiB) - 4096);
+}
+
+// An output larger than the free window below the lowest live buffer cannot be allocated inside it, so the window
+// stays the CBs' budget.
+TEST(GroupNormPlanner, L1OutputLargerThanTheWindowLeavesTheBudget) {
+    planner::PlanInputs in = interleaved(256 * KiB);
+    in.HW = 65536;
+    in.out_l1 = true;
+    in.l1_num_banks = 64;  // 2048 x 10 tiles over 64 banks: 640 KiB per bank
+    const planner::Plan plan = planner::solve_plan(in);
+    EXPECT_EQ(plan.l1_budget, 256 * KiB);
+    EXPECT_LE(plan.footprint, plan.l1_budget);
+}
+
 TEST(GroupNormPlanner, NoL1IsRefused) {
     EXPECT_THROW(planner::solve_plan(interleaved(0)), PlanNotImplemented);
     EXPECT_FALSE(planner::try_solve_plan(interleaved(0)).has_value());
