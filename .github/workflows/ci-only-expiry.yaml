@@ -1,6 +1,6 @@
 name: CI-only expiry
 
-# Daily sweep of ci-only/pr-<N> branches (DSCI-150). Guide: .github/CI_ONLY.md.
+# Daily sweep of ci-only/<branch> branches (DSCI-150). Guide: .github/CI_ONLY.md.
 # Must stay uneditable: CI-jailor's Vault role is bound to this file on main.
 
 on:
@@ -42,8 +42,8 @@ jobs:
           github-token: tenstorrent--tt-metal--ci-only
 
       # CI-jailor's activity is the state: its latest event on a branch must be the branch's current head, and
-      # its latest branch_creation there is the time added. PR checks run first, so closed PRs are cleaned up
-      # even if the activity read fails.
+      # its latest branch_creation there is the time added. ci-only/<branch> belongs to the open PR from <branch>
+      # into main. PR checks run first, so branches without one are cleaned up even if the activity read fails.
       - name: Delete expired, closed-PR and unrecognized branches
         env:
           APP_TOKEN: ${{ steps.app.outputs.token }}
@@ -73,31 +73,25 @@ jobs:
           while read -r ref sha <&3; do
             [ -n "$ref" ] || continue
             branch="${ref#refs/heads/}"
-            if ! [[ "$branch" =~ ^ci-only/pr-([0-9]+)$ ]]; then
-              echo "::warning::Unexpected branch ${branch}; only ci-only/pr-<N> is managed here"
+            head="${branch#ci-only/}"
+            if ! [[ "$head" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "::warning::Unexpected branch ${branch}; /ci-test never creates this name"
               continue
             fi
-            pr="${BASH_REMATCH[1]}"
 
-            if ! pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}")"; then
-              echo "::error::Could not read PR #${pr}; ${branch} left in place"
+            # Newest first; filtered again here because the head filter is loose.
+            head_q="$(jq -rn --arg h "${GITHUB_REPOSITORY_OWNER}:${head}" '$h | @uri')"
+            if ! prs="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${head_q}&base=main&state=all&per_page=100" |
+                          jq -c --arg h "$head" --arg r "$GITHUB_REPOSITORY" \
+                            '[.[] | select(.head.ref == $h and .head.repo.full_name == $r) | {number, state}]')"; then
+              echo "::error::Could not look up the PR for ${branch}; left in place"
               status=1
               continue
             fi
-            if [ "$(jq -r .state <<< "$pr_json")" != "open" ]; then
-              bash "$teardown" "$pr" "the PR was closed" || status=1
-              continue
-            fi
-
-            head_path="$(jq -r '.head.ref | split("/") | map(@uri) | join("/")' <<< "$pr_json")"
-            if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${head_path}" --silent 2>"$err"; then
-              if grep -q "HTTP 404" "$err"; then
-                bash "$teardown" "$pr" "the PR's branch was deleted" || status=1
-              else
-                cat "$err" >&2
-                echo "::error::Could not read the branch of PR #${pr}; ${branch} left in place"
-                status=1
-              fi
+            pr="$(jq -r 'map(select(.state == "open")) | .[0].number // empty' <<< "$prs")"
+            if [ -z "$pr" ]; then
+              last="$(jq -r '.[0].number // empty' <<< "$prs")"
+              bash "$teardown" "$branch" "$last" "there is no open PR from ${head} into main" || status=1
               continue
             fi
 
@@ -107,9 +101,9 @@ jobs:
             added="$(jq -r --arg r "$ref" \
                        'map(select(.ref == $r and .activity_type == "branch_creation")) | .[0].timestamp // ""' "$events")"
             if [ -z "$added" ] || [ "$last_type" = branch_deletion ] || [ "$last_sha" != "$sha" ]; then
-              bash "$teardown" "$pr" "it was not set up by /ci-test" || status=1
+              bash "$teardown" "$branch" "$pr" "it was not set up by /ci-test" || status=1
             elif jq -en --arg t "$added" '($t | fromdateiso8601) <= now - 7 * 86400' >/dev/null; then
-              bash "$teardown" "$pr" "it expired 7 days after it was added" || status=1
+              bash "$teardown" "$branch" "$pr" "it expired 7 days after it was added" || status=1
             fi
           done 3<<< "$refs"
           exit "$status"

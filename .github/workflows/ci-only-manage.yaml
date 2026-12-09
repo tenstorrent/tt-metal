@@ -25,7 +25,8 @@ jobs:
       pull-requests: write
     outputs:
       command: ${{ steps.parse.outputs.command }}
-      sha: ${{ steps.snapshot.outputs.sha }}
+      sha: ${{ steps.pr.outputs.sha }}
+      branch: ${{ steps.pr.outputs.branch }}
     env:
       GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ github.event.issue.number }}
@@ -73,26 +74,16 @@ jobs:
             exit 1
           fi
 
-      - name: "Update: ci-only/pr-<N> exists"
-        if: steps.parse.outputs.command == 'update'
-        run: |
-          set -euo pipefail
-          err="$RUNNER_TEMP/err"
-          if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/ci-only/pr-${PR_NUMBER}" --silent 2>"$err"; then
-            cat "$err" >&2
-            echo "::error::ci-only/pr-${PR_NUMBER} does not exist; use /ci-test add."
-            exit 1
-          fi
-
+      # Check 2 runs for every command: it makes this PR the only one that owns ci-only/<head branch>.
       # Every later check uses only this SHA.
-      - name: "Check 2: same-repo PR into main; take the snapshot"
-        id: snapshot
-        if: steps.parse.outputs.command == 'add' || steps.parse.outputs.command == 'update'
+      - name: "Check 2: open same-repo PR into main; take the snapshot"
+        id: pr
         run: |
           set -euo pipefail
           pr="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
           state="$(jq -r .state <<< "$pr")"
           head_repo="$(jq -r .head.repo.full_name <<< "$pr")"
+          head_ref="$(jq -r .head.ref <<< "$pr")"
           base_ref="$(jq -r .base.ref <<< "$pr")"
           sha="$(jq -r .head.sha <<< "$pr")"
           if [ "$state" != "open" ]; then
@@ -107,17 +98,36 @@ jobs:
             echo "::error::The PR must target main, not ${base_ref}"
             exit 1
           fi
+          # Keeps the branch name safe in API paths and comments.
+          if ! [[ "$head_ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Branch names may only use letters, digits, '.', '_', '/' and '-'; rename ${head_ref}"
+            exit 1
+          fi
           if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Could not read the PR head SHA"
             exit 1
           fi
+          echo "branch=ci-only/${head_ref}" >> "$GITHUB_OUTPUT"
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
           echo "Snapshot: ${sha}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Update: the ci-only/ branch exists"
+        if: steps.parse.outputs.command == 'update'
+        env:
+          BRANCH: ${{ steps.pr.outputs.branch }}
+        run: |
+          set -euo pipefail
+          err="$RUNNER_TEMP/err"
+          if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${BRANCH}" --silent 2>"$err"; then
+            cat "$err" >&2
+            echo "::error::${BRANCH} does not exist; use /ci-test add."
+            exit 1
+          fi
 
       - name: "Check 3: every changed path is under .github/"
         if: steps.parse.outputs.command == 'add' || steps.parse.outputs.command == 'update'
         env:
-          SHA: ${{ steps.snapshot.outputs.sha }}
+          SHA: ${{ steps.pr.outputs.sha }}
         run: |
           set -euo pipefail
           paths="$RUNNER_TEMP/paths"
@@ -189,6 +199,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ github.event.issue.number }}
       SHA: ${{ needs.parse.outputs.sha }}
+      BRANCH: ${{ needs.parse.outputs.branch }}
     steps:
       - id: app
         uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
@@ -196,33 +207,30 @@ jobs:
           role: tenstorrent--tt-metal--ci-only
           github-token: tenstorrent--tt-metal--ci-only
 
-      - name: Create ci-only/pr-${{ github.event.issue.number }} at the snapshot
+      - name: Create the ci-only/ branch at the snapshot
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
-          branch="ci-only/pr-${PR_NUMBER}"
           err="$RUNNER_TEMP/err"
           if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-                 -f ref="refs/heads/${branch}" -f sha="${SHA}" --silent 2>"$err"; then
+                 -f ref="refs/heads/${BRANCH}" -f sha="${SHA}" --silent 2>"$err"; then
             cat "$err" >&2
             if grep -q "Reference already exists" "$err"; then
-              echo "::error::${branch} already exists; use /ci-test update."
+              echo "::error::${BRANCH} already exists; use /ci-test update."
             else
-              echo "::error::Could not create ${branch}"
+              echo "::error::Could not create ${BRANCH}"
             fi
             exit 1
           fi
-          echo "Created ${branch} at ${SHA}"
+          echo "Created ${BRANCH} at ${SHA}"
 
-      - name: Label and report on the PR
+      - name: Report on the PR
         run: |
           set -euo pipefail
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" \
-            -f "labels[]=ci-only" --silent || true
           gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --silent -f body="$(cat <<EOF
-          \`ci-only/pr-${PR_NUMBER}\` is in CI-testing at ${SHA}.
-          Workflows whose \`push\` trigger matches \`ci-only/**\` run now. Run others with \`gh workflow run <workflow> --ref ci-only/pr-${PR_NUMBER}\`.
+          \`${BRANCH}\` is in CI-testing at ${SHA}.
+          Workflows whose \`push\` trigger matches \`ci-only/**\` run now. Run others with \`gh workflow run <workflow> --ref ${BRANCH}\`.
           New commits need \`/ci-test update\`. It is deleted after 7 days or once this PR closes.
           EOF
           )"
@@ -243,6 +251,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ github.event.issue.number }}
       SHA: ${{ needs.parse.outputs.sha }}
+      BRANCH: ${{ needs.parse.outputs.branch }}
     steps:
       - id: app
         uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
@@ -251,13 +260,13 @@ jobs:
           github-token: tenstorrent--tt-metal--ci-only
 
       # Force: the PR branch may have been rebased. A move to the same SHA fires no push, so it is skipped.
-      - name: Move ci-only/pr-${{ github.event.issue.number }} to the snapshot
+      - name: Move the ci-only/ branch to the snapshot
         id: move
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
-          branch="ci-only/pr-${PR_NUMBER}"
+          branch="$BRANCH"
           err="$RUNNER_TEMP/err"
           current="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${branch}" --jq .object.sha)"
           if [ "$current" = "$SHA" ]; then
@@ -285,11 +294,11 @@ jobs:
           else
             moved="is already at ${SHA}, so nothing new runs; re-run with \`gh workflow run\`"
           fi
-          added_at="$(gh api "repos/${GITHUB_REPOSITORY}/activity?ref=refs/heads/ci-only/pr-${PR_NUMBER}&activity_type=branch_creation&per_page=1" \
+          added_at="$(gh api "repos/${GITHUB_REPOSITORY}/activity?ref=refs/heads/${BRANCH}&activity_type=branch_creation&per_page=1" \
                         --jq '.[0].timestamp // empty')" || true
           added_at="${added_at:-it was added}"
           gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --silent -f body="$(cat <<EOF
-          \`ci-only/pr-${PR_NUMBER}\` ${moved}. It still expires 7 days after ${added_at}.
+          \`${BRANCH}\` ${moved}. It still expires 7 days after ${added_at}.
           EOF
           )"
 
@@ -317,9 +326,10 @@ jobs:
           role: tenstorrent--tt-metal--ci-only
           github-token: tenstorrent--tt-metal--ci-only
 
-      - name: Delete ci-only/pr-${{ github.event.issue.number }}
+      - name: Delete the ci-only/ branch
         env:
           APP_TOKEN: ${{ steps.app.outputs.token }}
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.issue.number }}
-        run: bash .github/scripts/ci-only/teardown.sh "$PR_NUMBER" "removed by the PR author"
+          BRANCH: ${{ needs.parse.outputs.branch }}
+        run: bash .github/scripts/ci-only/teardown.sh "$BRANCH" "$PR_NUMBER" "removed by the PR author"
