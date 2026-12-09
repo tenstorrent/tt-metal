@@ -9,7 +9,9 @@ and the docs under models/demos/deepseek_v3_b1), while ``parse_rankfile`` accept
 ``extract_rankfile_hosts`` feeds ``normalize_rankfile_mpi_args``, which injects ``--host`` when a
 rankfile is present, so a spelling it cannot read silently drops the host list.
 
-Loaded by path so these tests run without a built ttnn extension.
+Run from the repository root without a built ttnn extension:
+
+    python -m pytest --noconftest tests/ttnn/distributed/test_ttrun_rankfile_host_inference.py
 """
 
 import importlib.util
