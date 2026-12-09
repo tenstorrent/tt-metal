@@ -549,11 +549,11 @@ budget left) and started the clip; the box's idle signal still read idle at that
 `harness/bin/fasth3-lanes.txt` is not added yet (only after READY): `f202 f202 /srv/ltx/smarton/fasth3-f202`, with a
 comment like f302's that names `tt-project/t1598/submit1598.sh submit <tag> <budget> <label> [<plan>]` as the only way in.
 
-## READY (task 1639, run 6270, 08:40 EST 12-09): the lane is done
+## READY (task 1639, run 6270, 08:32 EST 12-09): the lane is done
 
 - Chain `chain1598` ended rc 0 at 08:29:28 EST. Job 544 (tag p2, f202's broker, preemptable, limit 590 s): 08:21:30 to
   08:28:46 EST, 436.0 s, exit 0, RESULT DONE (both clips), device closed by the driver. No user job or stream came while
-  it ran. sulphur's worker was back as job 545 at about 08:29 EST and was loading its model (idle signal rc 1) at 08:31 EST.
+  it ran. sulphur's worker was back as job 545 at about 08:29 EST and was loading its model (idle signal rc 1) at 08:30 EST.
 - Proof clip (Flash 10 s 1344x768 first + last, hedgehog ex4, seed 44, 6 forwards, tree ba296b215de6) against blx04 job
   366: BYTES_EQUAL: noise, latent 9e4ba95f7a2ecf18, frames 0b9816e082610250, audio. `/home/smarton/fasth3/data/t1598/CMP.txt`.
   f202 warm seconds: encoder 0.39, start-picture encode 0.16, denoise 13.32 (6 x 2.209 + 0.07 set-up), audio 0.06,
@@ -562,7 +562,7 @@ comment like f302's that names `tt-project/t1598/submit1598.sh submit <tag> <bud
   `/home/smarton/fasth3/data/t1598/READY`). HOLD stays open (line 1 in the past); close it when sulphur asks.
 - Lane line `f202 f202 /srv/ltx/smarton/fasth3-f202` in harness `bin/fasth3-lanes.txt` (harness commits dbd3a7e1,
   80cecd6a; `test_lanes_file` passes). The only way in: `tt-project/t1598/submit1598.sh submit <tag> <budget> ...`.
-- The one lane-ready note to sulphur: f6dd178d625d3ff9 (08:36 EST; job id, times, box given back, no reply needed).
+- The one lane-ready note to sulphur: f6dd178d625d3ff9 (08:32 EST, read by its daemon; job id, times, box given back, no reply needed).
   Text: `/home/smarton/fasth3/data/t1598/note-sulphur-ready.txt`. No further note from this task.
 - Clean-up: copy helper `bin/lanpull1598.py` removed from the lane folder, ledger #8639 closed. Open ledger entries of
   ours on f202: #8524 (lane folder), #8614 (leaves); both are the lane itself. Tags used on f202: p1, p2.
