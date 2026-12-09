@@ -9,7 +9,7 @@ set -eo pipefail
 S=${1:?spec}; P=/home/smarton/fasth3/tt-metal/tt-project; R=$P/harness
 get() { sed -n "s/^$1=//p" "$S" | head -1; }
 WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(get NEEDS); TASK=$(get TASK); ID=$(get ID)
-# <runTASKID.sh> ends every job itself before its limit: 600 s, never more (user msg #945).
+# run1581.sh ends every job itself before its limit: 600 s, never more (user msg #945).
 # The device lock ranks the chains (fasth3-blx04-locked-run, inside the lock, refuses with exit 75 while a chain of
 # a better rank waits), and the broker itself is first in, first out. Nothing here goes around the lock.
 CAP=600

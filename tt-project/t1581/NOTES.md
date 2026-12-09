@@ -49,3 +49,13 @@ requests). Timing then: sparse 13.77 / 13.45 / 13.47 s against dense 16.74 / 16.
   data/t1510/jit with jit.copied, cases.json from data/t1510), chain1581.sh (chain_job, at most 2 jobs),
   qual1581.sh, the check and collect modes of run1581.sh, device-lint, then
   `ttp detach chain1581 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1581/chain1581.sh`.
+- 2026-12-08 23:20 EST: the pause of blx04 was lifted (coordinator update 23:17 EST); fasth3-box-health passed,
+  device-lint passed (rc 0), the check and collect modes of run1581.sh passed. Data folder
+  /home/smarton/fasth3/data/t1581 made by prep1581.sh (ledger entry #8431). Chain launched:
+  `ttp detach chain1581 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1581/chain1581.sh 2cb1d70adf65...`;
+  blx04 job 339 submitted 23:19 EST, queued behind job 338 (task 1560's, 10 min).
+  The chain ends by writing /home/smarton/fasth3/data/t1581/RESULT.txt (last line `CHAIN1581 DONE`) and
+  tt-project/t1581/chain1581.done (its exit code); the clips go to /home/smarton/fasth3/data/t1581/out/flashsol125.
+  Next: read each record (sol_dense_blocks must say 47 blocks, dense [0, 1, 45, 46], tau 1.25; noise_sha256 equal
+  to dense), the seconds table against data/t1581/out/flashq256_10 (a symlink to task 1510's dense clips), the
+  `FIRST:` note, the picture rows (qual1581.sh), the pairs into /home/smarton/fasth3/private/flash/sol-tau125/.
