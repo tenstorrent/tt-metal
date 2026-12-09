@@ -44,12 +44,12 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
-@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat16], ids=["bf8", "bf16"])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat16, ttnn.float32], ids=["bf8", "bf16", "fp32"])
 @pytest.mark.parametrize("lead", [(), (2,)], ids=["2d", "lead2"])
 def test_tile_pair_interleave(mesh_device, dtype, lead):
     """The fused GLU's gate|up weight, interleaved on device, equals the host interleave of the same device weights bit
-    for bit: whole tiles only change places, so a block-float weight is not requantized differently. Leading dims are
-    kept."""
+    for bit: whole tiles only change places, so a block-float weight is not requantized differently and an fp32 one is
+    not rounded. Leading dims are kept."""
     torch.manual_seed(0)
     k, h = 256, 384
     rows = k * (lead[0] if lead else 1)

@@ -60,8 +60,11 @@ def tile_pair_interleave(gate: ttnn.Tensor, up: ttnn.Tensor) -> ttnn.Tensor:
     tiles = h // ttnn.TILE_SIZE
     rows = gate.logical_volume() // h  # the leading dims folded into K's rows, restored at the end
     halves = []
+    # Block-float has no ROW_MAJOR form: such a weight goes through bf16, which holds every block-float value exactly.
+    # Others (bf16, fp32) move as they are.
+    via_bf16 = dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b)
     for weight in (gate, up):
-        if weight.dtype != ttnn.bfloat16:
+        if via_bf16:
             weight = ttnn.typecast(weight, ttnn.bfloat16)
         weight = ttnn.to_layout(weight, ttnn.ROW_MAJOR_LAYOUT)
         halves.append(ttnn.reshape(weight, (rows, tiles, 1, ttnn.TILE_SIZE)))
@@ -70,7 +73,7 @@ def tile_pair_interleave(gate: ttnn.Tensor, up: ttnn.Tensor) -> ttnn.Tensor:
         ttnn.deallocate(half)
     interleaved = ttnn.to_layout(ttnn.reshape(pairs, (*lead, k, 2 * h)), ttnn.TILE_LAYOUT, memory_config=memory_config)
     ttnn.deallocate(pairs)
-    if dtype != ttnn.bfloat16:
+    if via_bf16:
         interleaved = ttnn.typecast(interleaved, dtype, memory_config=memory_config)
     return interleaved
 
