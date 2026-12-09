@@ -38,6 +38,7 @@ from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MM_THROTTLE,
     NUM_FACES,
     PERF_RUN_TYPE,
     THROTTLE_LEVEL,
@@ -68,16 +69,6 @@ EXP_GOLDEN = {
     "exp2": torch.exp2,
     "exp_with_base": lambda x: torch.exp(EXP_WITH_BASE_SCALE * x),
 }
-
-
-@dataclass
-class MM_THROTTLE_DEFINE(TemplateParameter):
-    """MM_THROTTLE as ttnn defines it for a throttled matmul kernel."""
-
-    level: int = 0
-
-    def convert_to_cpp(self) -> str:
-        return f"#define MM_THROTTLE {self.level}" if self.level else ""
 
 
 @parametrize(
@@ -150,7 +141,7 @@ def test_exp_between_matmul(formats, math_fidelity, dims, variant, throttle):
             PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
             DEST_SYNC(),
             THROTTLE_LEVEL(throttle),
-            MM_THROTTLE_DEFINE(throttle),
+            *([MM_THROTTLE(throttle)] if throttle else []),
             EXP_VARIANT(*variant),
         ],
         runtimes=[
