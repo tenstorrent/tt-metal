@@ -11,6 +11,8 @@ M=$D/chain1657b.done; rm -f "$M"
 CHAIN_STATE=${CHAIN_STATE:-$D/chain1657b.state}; CHAIN_LOG=$D/chain1657b.log
 CHAIN_SSH=   # empty: local (blx04 is the project host)
 SUB=$D/blx04-submit.sh
+# device-lint asks why this job goes to blx04 and not to a lane (correction #4346).
+export FASTH3_BLX04_REASON=${FASTH3_BLX04_REASON:-"the ErosMax weight file, its caches and the twin clips of job 485 exist only on blx04"}
 trap 'echo $? > "$M"' EXIT
 
 chain_job cb.1 $SUB "$D/spec-cb.txt"
