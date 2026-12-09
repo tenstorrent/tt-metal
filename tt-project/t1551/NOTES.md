@@ -88,3 +88,26 @@ Exact next steps, in order:
    left after weka (0-3,32-35) and after pinned processes of the account (the render's 16-31, a checks shard's
    4-5,36-41): within 6-15,42-63. Checks: 4-5,36-41.
 4. result.json with HOSTS:, SCORING:, CHECKS-OVERFLOW: lines; second host yyz2-d30u08 when Quad's row reads free.
+
+## 19:48 EST 12-08: final state (hand-off)
+
+Times above marked 19:42 for the checks stage were early: stage started 19:39, STAGE_OK 19:41 EST.
+
+- Scoring: ON. yyz2-c31u02 staged 19:37 EST (/mnt/raid/smarton/fasth3-score, ledger #8345). Parity clip passed 19:40 EST:
+  subject 0.97586, background 0.98628, imaging 0.78508, each diff 0.000000 against blx04; 181 s on the host.
+  `fasth3-score-bean up --fresh` -> route beanfield, host yyz2-c31u02, usable, rc 0. bean-off is gone (text kept in bean-off.was).
+- Checks overflow: READY. Stage /mnt/raid/smarton/fasth3-checks STAGE_OK 19:41 EST (ledger #8347). `fasth3-checks-stage` makes no
+  git seed: checks-finish.sh cloned ltx-rt from public GitHub into <stage>/seed.git (no token). Mirror
+  ~/.tt-project/check-mirrors/ca47aa50289a6761.git on the box has base 84df873aec96 (ledger #8356). Full pre-check rc 0 at 19:42 EST.
+- Dry run (t1476/dry-run.sh yyz2-c31u02, 19:44 EST, ltx-rt 84df873aec96, under the wrap, cores 4-5,36-41, nice 19):
+  ltx-unit-tests 1 failed / 198 passed / 2 skipped in 25 s; ltx-ref-tests 126 passed in 16 s; h3-host-tests 805 passed / 3 skipped
+  in 16 s. The one failure, test_ltx_encoder_trace_control.py::EncoderTraceTests::test_pipeline_captures_encoder_after_dit_and_gemma
+  (AttributeError: SimpleNamespace has no `_emit`), fails the same on blx04 at that commit: commit 908f02e36f72 (19:10 EST 12-08)
+  added `self._emit(SectionStart("warmup:capture"))` to `_capture_warmup_traces` and the test's stand-in pipe has no `_emit`.
+  It is ltx-rt's failure, not the host's. Marker $D/CHECKS_DRY_RAN (CHECKS_FAILED removed).
+- No real spilled harness run on the box yet at 19:47 EST (`FASTH3_CHECKS_HOST=yyz2-c31u02 fasth3-checks-spill-ran`).
+- Harness commits: 5b79c670 (score route takes a CPU-only box), 4da684d7 (checks pre/wrap/stage take one), e0f876d8 (spill-ran host switch).
+
+Left for follow-ups: read the first real spilled run; make spill-ran / spill-ready read the host from the setting; fix the broken
+unit test on ltx-rt; by 2026-12-15 or when the CPU-only decision ends, undo ledger #8345, #8347, #8356 and the list line in
+bin/fasth3-boxes-cpu-only.txt; yyz2-d30u08 as second host when Quad's row reads free.
