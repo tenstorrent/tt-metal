@@ -47,7 +47,7 @@ coexist with `enable_tp` on a 2D mesh (see
 
 ### 2. Wrap the model before creating the optimizer
 
-In your training script (the nano_gpt example does this for you, gated on
+In your training script (`train.py` does this for you, gated on
 `device_config.enable_fsdp`):
 
 ```python
