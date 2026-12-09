@@ -79,7 +79,9 @@ def test_two_images_in_prompt_order():
     assert kw["image_grid_thw"].tolist() == [[1, 4, 4], [1, 2, 8]]
     embeds, deepstack = kw["image_embeds"]
     assert torch.equal(embeds, torch.cat([b1[0], b2[0]]))
-    assert len(deepstack) == 3 and all(torch.equal(d, torch.cat([b1[j + 1], b2[j + 1]])) for j, d in enumerate(deepstack))
+    assert len(deepstack) == 3 and all(
+        torch.equal(d, torch.cat([b1[j + 1], b2[j + 1]])) for j, d in enumerate(deepstack)
+    )
 
 
 @pytest.mark.parametrize(
@@ -95,3 +97,48 @@ def test_bad_refs(refs, spans, match):
     v1, _ = value((1, 4, 4), 1)
     with pytest.raises(MediaError, match=match):
         runtime({key(1): v1})._media_inputs(refs, prompt(spans, 40), 0, 40)
+
+
+class RecordingSink:
+    def __init__(self):
+        self.events = []
+
+    def layers_completed(self, layer_start, layer_end, slot_id, actual_start, actual_end):
+        self.events.append(("layers", layer_start, layer_end, slot_id, actual_start, actual_end))
+
+    def chunk_failed(self, slot_id, pos_start, pos_end):
+        self.events.append(("failed", slot_id, pos_start, pos_end))
+
+
+def failing_chunk(rt, sink_setter):
+    ids = prompt([(5, 9)], 40)
+    rt._host_ids = (object(), ids[None])
+    sink = RecordingSink()
+    sink_setter(rt, sink)
+    rt._history[0] = (ids.clone(), [])
+    kv = SimpleNamespace(num_layers=36)
+    out = rt.prefill_chunk(
+        rt._host_ids[0], kv, slot_id=0, actual_start=0, actual_end=40, media_refs=[MediaRef(0, 5, 9, key(9))]
+    )
+    return out, sink
+
+
+def test_unservable_media_fails_only_its_request():
+    rt = runtime({})
+    out, sink = failing_chunk(rt, lambda rt, s: rt.set_layer_completion_sink(s))
+    # the request fails, every layer of the chunk is still reported, nothing is computed, the slot's history goes
+    assert out is None
+    assert sink.events == [("failed", 0, 0, 40), ("layers", 0, 36, 0, 0, 40)]
+    assert 0 not in rt._history
+
+
+def test_failure_sink_without_layer_sink():
+    rt = runtime({})
+    out, sink = failing_chunk(rt, lambda rt, s: rt.set_chunk_failure_sink(s))
+    assert out is None and sink.events == [("failed", 0, 0, 40)]
+
+
+def test_media_error_raises_without_a_sink():
+    rt = runtime({})
+    with pytest.raises(MediaError, match="Missing"):
+        failing_chunk(rt, lambda rt, s: None)

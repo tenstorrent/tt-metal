@@ -41,13 +41,19 @@ class Qwen3VLPrefillAdapter(PrefillModelAdapter):
     supports_media = True
     media_reader = None  # injected by tests; else opened from PREFILL_MEDIA_STORE_* in build_runtime
 
+    @property
+    def hf_model_path(self) -> str:
+        return _model_path()
+
     def load_hf_config(self):
         from transformers import AutoConfig
 
         cfg = AutoConfig.from_pretrained(_model_path())
         return getattr(cfg, "text_config", cfg)
 
-    def weight_cache_path(self, mesh_shape: tuple) -> Optional[Path]:
+    def weight_cache_path(self, mesh_shape: tuple, sp_axis: int = 0) -> Optional[Path]:
+        if sp_axis != 0:
+            raise ValueError(f"qwen3_vl_8b prefill runs SP=1 on one (1, 4) column; sp_axis {sp_axis} is not supported")
         root = os.environ.get("TT_CACHE_PATH")
         return Path(root) if root else None
 

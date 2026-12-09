@@ -14,7 +14,9 @@ the last whole ``kv_block_size`` block below the prompt end).
 Images: the engine lists, per chunk, the media items it holds (``media_refs``: ``MediaRef(chunk_index, start_pos,
 end_pos, media_key)``). Each item's value (:mod:`models.demos.qwen3_vl.multimodal.format`: grid, embeddings, deepstack
 features), written by the media service, is read from the media embedding store in one batch and spliced into the
-prompt at its ``<|image_pad|>`` run; the rope delta of the grids goes into the slot record for decode.
+prompt at its ``<|image_pad|>`` run; the rope delta of the grids goes into the slot record for decode. A chunk whose
+media cannot be served fails its request only (``chunk_failed`` on the layer sink, or on the failure sink the runner
+registers when layer acks go over D2H); its layers are still reported and nothing is computed or migrated for it.
 
 A chunk may start past 0 (``actual_start > 0``): the engine asks for ``[matched, end)`` when the decode already holds
 the prompt's first ``matched`` positions (prefix reuse). Those positions came from this prefill's previous request on
@@ -66,6 +68,7 @@ class TtQwen3VLPrefillRuntime:
         self.warm_lengths = tuple(warm_lengths)
         self.block = prefill.block_size
         self._sink = None
+        self._failure_sink = None
         self._host_ids = None
         self._slot_host = None
         self._history = {}  # slot -> (prompt ids [0, end) int32, media refs of [0, end))
@@ -102,7 +105,11 @@ class TtQwen3VLPrefillRuntime:
         return dev
 
     def set_layer_completion_sink(self, sink) -> None:
-        self._sink = sink
+        self._sink = self._failure_sink = sink
+
+    def set_chunk_failure_sink(self, sink) -> None:
+        """Where ``chunk_failed`` goes when the layer acks do not travel through ``set_layer_completion_sink``."""
+        self._failure_sink = sink
 
     def prefill_chunk(
         self,
@@ -122,6 +129,20 @@ class TtQwen3VLPrefillRuntime:
         if unused:
             raise NotImplementedError(f"qwen3_vl_8b prefill: unsupported chunk inputs {sorted(unused)}")
         s, n = int(actual_start), int(actual_end)
+        try:
+            return self._prefill_chunk(input_tensor, kv_cache, slot_id, s, n, media_refs)
+        except MediaError as e:
+            if self._failure_sink is None:
+                raise
+            self._history.pop(slot_id, None)
+            logger.error(f"[qwen3_vl_8b] failing slot {slot_id} chunk [{s}, {n}): {e}")
+            self._failure_sink.chunk_failed(slot_id, actual_start, actual_end)
+            if self._sink is not None:
+                self._sink.layers_completed(0, kv_cache.num_layers, slot_id, actual_start, actual_end)
+            return None
+
+    def _prefill_chunk(self, input_tensor, kv_cache, slot_id, s, n, media_refs):
+        actual_start, actual_end = s, n
         t0 = time.perf_counter()
         new_ids = self._ids_for(input_tensor, n - s)[0]
         refs = list(media_refs)
