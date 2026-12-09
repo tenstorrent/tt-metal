@@ -90,7 +90,7 @@ Checks:
 | 38 (41) | feed-forward | 57.63 | 66.05 | 0.35 | 0.31 | 1.13 | 65.98 | 1.00 | 0.003 | +0.20 | 0.68 | 0.60 | 0.43 |
 | 38 (41) | whole block | 67.24 | 66.05 | 1.57 | 0.44 | 3.58 | 65.94 | 1.02 | 0.056 | +0.06 | 3.83 | 1.07 | 1.63 |
 
-## Reading (03:40 EST 12-09, written before the bf16 curve was in)
+## Reading (03:33 EST 12-09, written before the bf16 curve was in)
 
 Video rows, in % of the float32 output of that half:
 

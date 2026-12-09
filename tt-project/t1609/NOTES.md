@@ -73,3 +73,36 @@ Exact next step, once it passes:
 5. f201 clean-up: remove `site-ref`, `src`, `dev`, `cpu`, `f32` from `/home/smarton/fasth3-f201/t1609`; keep `bf16`
    (the per-block dump the spec orders) and `out`; close #8504, and bring #8502 to the kept folder.
 6. `ttp obligation receipt o639`, the final result.json with cells block0, block24, block30, block38, bf16-curve.
+
+## 03:35 EST 12-09 (run 6129): the four blocks are read; the bf16 curve still runs
+
+Done:
+- `out/halves-b00, b24, b30, b38.json` fetched (rc 0 of both stages; float32 forward on f201 against blx04's: velocity
+  7.7e-04 %, audio 4.8e-04 % off; the float32 halves on the float32 run's own inputs give its outputs exactly).
+- `halves-table.md` (the table) and `reading.md` (what it means; included in the table file) committed: dce5e5a0fe88.
+  `results/` holds the JSON rows (out/ is ignored by git).
+- Reading: the device's attention half adds 0.8-1.8 % of its own in all four blocks (2.9-4.4x the authors' bf16 on
+  the same input); the feed-forward half is at bf16's level (1.0-1.4x); blocks 24, 30, 38's output error is 95-99.8 %
+  error they are given, which the float32 block itself multiplies by 1.1-1.4.
+- Expectation written before the curve (in reading.md): the authors' bf16 forward at about a third of the device's
+  curve (video rows: 1.5-2 % at block 24, 6-8 % at block 30, 11-15 % at block 38).
+
+Running: job `replay1609` on f201, stage fwd16 (bf16 forward 0 with a dump per block), block 7 of 47 at 03:32 EST,
+about 31 s a block: ends about 03:55 EST, then `halves` (skips, on disk) and `curve` (a few minutes).
+
+Wake check: `tt-project/harness/bin/ttp detach --check --host f201 /home/smarton/fasth3-f201/t1609/replay1609`
+(1 while it runs, 0 once it ended with rc 0, 4 once it failed).
+
+Exact next step:
+1. `tt-project/t1609/fetch1609.sh tt-project/t1577/blocks-table.md` (fetches `out/curve-rows.json`, `fwd16.json`;
+   writes the curve section into task 1577's table). rc 4: the log's last 20 lines and first error line; start again
+   with `ttp detach --remote f201 --dir /home/smarton/fasth3-f201/t1609 replay1609b -- ./run1609.sh` (resumes).
+2. Set the curve beside the expectation above; add a section `### The bf16 curve` to `reading.md` (holds / does not
+   hold, the numbers at blocks 0, 16, 24, 30, 38, 46 and the final velocity); `python3 table1609.py --curve
+   tt-project/t1577/blocks-table.md` again; `cp out/curve-rows.json out/fwd16.json results/`.
+3. tp-commit `tt-project/t1609/` files and `tt-project/t1577/blocks-table.md`; `tp-commit --check`.
+4. `tt-project/t1609/clean1609.sh` (removes site-ref, src, dev, cpu, f32 on f201; keeps bf16 and out). Close ledger
+   entry #8504 (`ttp machines change close 8504`); close #8502 and add one entry for the kept folder (bf16 dump and
+   out, undo `ssh f201 rm -rf /home/smarton/fasth3-f201/t1609`, expires 2026-12-16).
+5. `ttp obligation receipt o639 "<commit, table path>"`; result.json `done`, `no_push`, cells block0, block24, block30,
+   block38, bf16-curve.

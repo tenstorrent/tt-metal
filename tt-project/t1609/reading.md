@@ -1,4 +1,4 @@
-## Reading (03:40 EST 12-09, written before the bf16 curve was in)
+## Reading (03:33 EST 12-09, written before the bf16 curve was in)
 
 Video rows, in % of the float32 output of that half:
 
