@@ -123,6 +123,9 @@ coordinator, 00:55 EST): soak stopped 00:38 EST, 32 of 32 chips read 00:40 EST, 
   itself. On a pass it moves tasks/t1593-tip.env to tree-77a54c85f2b5 (`stage1593.sh bin tree-77a54c85f2b5`), appends
   a "tip tree since" line to the READY builds block (the old block is kept as data/t1593/READY.block.b3c8) and posts a
   `READY:` note. At 03:40 EST the lock was held by task 1573 with 5 waiting: the clip may start late.
+- 03:42 EST: tree-77a54c85f2b5 is on the box and imports on build-a29b7b89691c (IMPORT_OK, grids [4, 6, 8]); the
+  first send is tag x1-084209 (data/t1593/chain/x1-084209.log), 6th in the lock's queue. o639 progress recorded.
+  Run 6133 hands off `waiting` on `ttp detach --check tt-project/state/runs/6133/text1593.rc`.
 - Results land in data/t1593/: TEXT.row (one JSON line: job, bucket, buckets_seen, call_s, load1, hashes, pass,
   equal_to_blx04_job_371), TEXT.line (the log's `T1205 clip` line, the line that names the rung), TEXT.tag,
   TEXT.first (only on a fail), CMP-text.txt (beside blx04's job 371, data/t1526/out/flashon-x1574t, read only: rung
