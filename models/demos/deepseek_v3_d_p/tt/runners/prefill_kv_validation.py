@@ -111,6 +111,15 @@ def _load_golden_kv_post(trace_dir, layer_idx: int, total_len: int, start: int =
     return _load_rows(root / f"layer_{layer_idx}.safetensors", root / f"layer_{layer_idx}", key, start, total_len)
 
 
+def golden_kvpe_layer(model_config, layer_idx: int) -> int:
+    """The golden layer a device KVPE slot of ``layer_idx`` is scored against: the layer itself, or for a KV-sharing
+    consumer (Mistral Large 4's 39, 43, ..., 71) its source. A consumer writes its source's record into its own slot
+    (tt/mla/kv_sharing.py) and a trace writes no stream for it. ``model_config`` is the adapter's model-constants
+    class; one without a ``kv_source_layers`` schedule maps every layer to itself."""
+    schedule = getattr(model_config, "kv_source_layers", None)
+    return layer_idx if schedule is None else schedule()[layer_idx]
+
+
 def kvpe_golden_present(trace_dir, layer_idx: int) -> bool:
     """True when ``trace_dir`` carries a KVPE golden for this layer.
 
@@ -208,6 +217,40 @@ def _load_golden_index_k(
     return _rebase_index_k_rope(golden, hf_config, start if position0 is None else position0)
 
 
+def kvpe_cache_to_host(kvpe_cache, mesh_device, cfg):
+    """Read the engine-owned KVPE cache back to the host once, in either cache format, and return a function giving
+    one cache row (``slot * num_layers + local_layer``, the user-major layout) as [max_seq_len, kv_lora + rope]
+    float32 in natural token order (the block-cyclic stripes un-rotated). ``cfg`` is the runtime's config.
+
+    The persistent representation is gathered and scaled FP8 reconstructed on the host only, so no BF16 copy of the
+    cache is allocated on device."""
+    from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
+    from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import is_tp_deduped_kv_cache, striped_cache_to_host
+
+    # Deduped: every (row, col) chip holds a distinct stripe, so reassemble in linear chip order.
+    kv_dedup = is_tp_deduped_kv_cache(kvpe_cache.storage, cfg.mesh_shape)
+    if kv_dedup:
+        # [slots, 1, seq_len_cache, row] in linear chip order
+        host = striped_cache_to_host(kvpe_cache.storage, mesh_device, cfg.sp_axis).unsqueeze(1)
+    else:
+        # TP-replicated: the SP shards concatenate on the sequence dim and only one TP replica is read back.
+        host = ttnn.to_torch(
+            kvpe_cache.storage, mesh_composer=get_sp_mesh_composer(mesh_device, cfg.sp_axis, concat_dim=2)
+        )
+    cache_full = kvpe_cache.unpack_host(host).to(torch.float32)
+    p = blockcyclic_positions(
+        cfg.sp_factor * cfg.tp_factor if kv_dedup else cfg.sp_factor, cfg.chunk_size, cfg.max_seq_len
+    )
+
+    def natural(batch_idx: int) -> "torch.Tensor":
+        nat = torch.empty(cfg.max_seq_len, cache_full.shape[-1], dtype=torch.float32)
+        nat[p] = cache_full[batch_idx, 0]  # un-rotate block-cyclic -> natural order
+        return nat
+
+    return natural
+
+
 def kv_cache_pcc_check(
     pipeline: "TtPrefillRuntime",
     kvpe_cache,
@@ -246,27 +289,18 @@ def kv_cache_pcc_check(
 
     import torch
 
-    from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
     from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     cfg = pipeline.config
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
-    from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
-    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import is_tp_deduped_kv_cache, striped_cache_to_host
 
     assert not resolve_has_indexer(pipeline.hf_config), (
         "kv_cache_pcc_check checks the KVPE cache only, so a sparse/DSA model's index-key cache would go "
         "unchecked. Validate such a cache with the producer's device-less read-back instead of "
         "PREFILL_STANDALONE_PCC / PREFILL_VALIDATE_MIGRATION."
     )
-    mesh_device = pipeline.mesh_device
-    sp = cfg.sp_factor
-    tp = cfg.tp_factor
-    # Deduped: every (row, col) chip holds a distinct stripe, so reassemble in linear chip order.
-    kv_dedup = is_tp_deduped_kv_cache(kvpe_cache.storage, cfg.mesh_shape)
     chunk_size = cfg.chunk_size
     num_layers = cfg.num_layers
-    seq_len_cache = cfg.max_seq_len
     total_len = n_chunks * chunk_size
     # Compare only the REAL tokens. With a partial last chunk (prompt not a multiple of chunk_size),
     # total_len = n_chunks*chunk_size overshoots the prompt by the padding; real_len (the last chunk's
@@ -302,30 +336,14 @@ def kv_cache_pcc_check(
     threshold = float(os.environ.get("PREFILL_STANDALONE_CHUNKED_PCC", "0.88"))
     record_only = os.environ.get("PREFILL_STANDALONE_CHUNKED_RECORD_ONLY", "0") == "1"
     kv_lora = pipeline.hf_config.kv_lora_rank
-    kvpe_dim = pipeline.hf_config.qk_rope_head_dim + kv_lora
-
-    # Gather the persistent representation and reconstruct scaled FP8 only on the host. This keeps
-    # validation compatible with both cache formats without allocating a BF16 cache on device.
-    def _to_host(tensor):
-        if kv_dedup:
-            # [slots, 1, seq_len_cache, row] in linear chip order
-            return striped_cache_to_host(tensor, mesh_device, cfg.sp_axis).unsqueeze(1)
-        # TP-replicated: the SP shards concatenate on the sequence dim and only one TP replica is read back.
-        return ttnn.to_torch(tensor, mesh_composer=get_sp_mesh_composer(mesh_device, cfg.sp_axis, concat_dim=2))
-
-    cache_full = kvpe_cache.unpack_host(_to_host(kvpe_cache.storage)).to(torch.float32)
-
-    p = blockcyclic_positions(sp * tp if kv_dedup else sp, chunk_size, seq_len_cache)
+    natural_layer = kvpe_cache_to_host(kvpe_cache, pipeline.mesh_device, cfg)
     logger.info(f"[kv-pcc] device KV cache vs golden kv_post_transform (slot={slot_id}, per layer):")
     min_pcc = 1.0
     failures = []
     for i in range(num_layers):
         # user-major slot layout: cache batch index = slot_id * num_layers + local_layer_idx
-        batch_idx = slot_id * num_layers + i
         global_layer = first_layer_idx + i  # golden trace is indexed by global layer (PP rank offset)
-        nat = torch.empty(seq_len_cache, kvpe_dim, dtype=torch.float32)
-        nat[p] = cache_full[batch_idx, 0]  # un-rotate block-cyclic -> natural order
-        dev_cache = nat[:compare_len]
+        dev_cache = natural_layer(slot_id * num_layers + i)[:compare_len]
 
         if kv_pt is not None:
             # ref_kvpe_list[global_layer] = ref_cache.key_cache[global_layer] from HF's DynamicCache

@@ -11,6 +11,7 @@ config's rules.
 
 import json
 import os
+import re
 import types
 from pathlib import Path
 
@@ -173,8 +174,8 @@ def test_adapter_defaults_are_its_own(monkeypatch):
     adapter = get_adapter("mistral_large_4")
     assert adapter.hf_model_default == "/mnt/models/mistralai/Mistral-Large-4-1T-A52B"
     assert adapter.hf_repo_id == "mistralai/Mistral-Large-4-1T-A52B"
-    # Tests read the vLLM debug trace; serving has no default golden (its token_ids are the prompt alone).
-    assert adapter.prefill_trace_default is None
+    # Tests read the vLLM debug trace; serving reads the golden derived from it (token_ids over every KV row).
+    assert adapter.prefill_trace_default.endswith("/Mistral-Large-4-Cache/golden_traces/vllm-97854ebb-8192tok-serving")
     assert adapter.test_prefill_trace_default.endswith("/debug_traces/mistral_large_4/vllm-97854ebb-8193tok")
     assert adapter.prefill_trace_layout == "chunked_group_a_v1"
     # No weight cache directory is named, so none is created under another model's cache root.
@@ -511,3 +512,35 @@ def test_direct_q_weight_names():
     direct = ttMLA.weight_names(direct_q=True)
     assert "q_proj" in direct and not set(direct) & set(ttMLA.Q_LORA_WEIGHT_NAMES)
     assert set(direct) - {"q_proj"} == set(ttMLA.MLA_WEIGHT_NAMES) - set(ttMLA.Q_LORA_WEIGHT_NAMES)
+
+
+def test_serving_golden_covers_every_kv_slot(expect_error):
+    """The serving golden names exactly the tokens whose KV it holds (the producer replays its token_ids, the KV gate
+    reads its rows over the span load_trace_golden_span gives), and every layer's KV slot has a golden: a KV-sharing
+    consumer's is its source's, since its slot holds that record and the trace writes no stream for it."""
+    from models.demos.common.prefill.runners.runner_utils import load_trace_golden_span, load_trace_token_ids
+    from models.demos.deepseek_v3_d_p.tt.runners.prefill_kv_validation import (
+        _load_golden_kv_post,
+        golden_kvpe_layer,
+        kvpe_golden_present,
+    )
+
+    adapter = get_adapter("mistral_large_4")
+    golden, trace = Path(adapter.prefill_trace_default), Path(adapter.test_prefill_trace_default)
+    if not (golden / "metadata.json").is_file():
+        pytest.skip(f"no serving golden at {golden}")
+    token_ids = load_trace_token_ids(golden)
+    source = json.loads((trace / "metadata.json").read_text())
+    rows = 8192  # 60 prompt tokens + 8132 of the 8133 completion tokens: the last one is never fed back
+    assert len(token_ids) == rows and load_trace_golden_span(golden) == (0, rows)
+    assert token_ids == (source["token_ids"] + source["completion_token_ids"])[:rows]
+    assert _load_golden_kv_post(golden, 0, rows).shape == (rows, 576)
+    with expect_error(FileNotFoundError, re.escape(f"shards cover only {rows} of rows [0,{rows + 1})")):
+        _load_golden_kv_post(golden, 0, rows + 1)
+
+    consumers = [39, 43, 47, 51, 55, 59, 63, 67, 71]
+    assert [golden_kvpe_layer(MistralLarge4Config, layer) for layer in consumers] == [35] * len(consumers)
+    assert [layer for layer in range(72) if not kvpe_golden_present(golden, layer)] == consumers
+    assert all(kvpe_golden_present(golden, golden_kvpe_layer(MistralLarge4Config, layer)) for layer in range(72))
+    # A model without a KV-sharing schedule scores every slot against its own layer.
+    assert golden_kvpe_layer(types.SimpleNamespace(), 39) == 39
