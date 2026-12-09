@@ -702,3 +702,39 @@ launching row 1 for N+1. Latency per inference is unchanged.
 Also checked and dropped this round: ring attention for the prefix (`ring_joint_scaled_dot_product_attention` only does
 non-causal attention with trailing padding, or fully causal attention; our prefix mixes bidirectional image tokens with
 causal text + state and Gemma3's sliding window).
+
+### 2026-12-09: First custom kernels: fused q/k norm + RoPE, fused geglu (16-chip 77.0 -> 70.8 ms)
+
+Two `ttnn.generic_op` kernels (reader / compute / writer C++ in `tt/kernels/`, Python wrappers in `tt/`):
+
+- **`fused_qk_norm_rope`**: from the qkv matmul output, one core per (head, 32-row tile row) does head split, RMSNorm over
+  head_dim, × weight, and split-half RoPE (`sin` with its first half negated on the host, so `rotate_half` becomes a tile
+  swap). v heads are copied. k and v can be written straight into the `[prefix | suffix]` K/V buffers at row 1088, which
+  also replaces the two `fill_cache`. Replaces 6 ops per expert layer. The sequence-parallel prefix uses it too
+  (16 heads × 5 tile rows = 80 cores); the 1-chip prefix (544 units) keeps the stock ops.
+- **`fused_geglu`**: `up * gelu_tanh(gate)` from the `[up | gate]` matmul output, 3 output tiles per core. Replaces 2 slices +
+  fast-approximate GELU + multiply, and uses the tanh GELU the expert is defined with.
+
+| Micro-benchmark (traced, one chip) | stock | fused | PCC vs torch (stock / fused) |
+|---|---|---|---|
+| head split + q/k norm + RoPE + 2 fill_cache | 71.5 µs | 14.2 µs | 0.99998 / 0.99999 |
+| geglu on [64, 9216] | 23.8 µs | 8.1 µs | 0.999978 / 0.999995 |
+
+Lesson: build the kernel's core set with `ttnn.num_cores_to_corerangeset` (merged rectangles). With one `CoreRange` per
+core, binaries and CB configs go out per core and cost ~0.43 µs per core (geglu on 96 cores: 41.7 vs 8.1 µs).
+
+| Traced | before | + fused q/k (expert) | + prefix | + geglu | Actions PCC |
+|---|---|---|---|---|---|
+| 16-chip | 77.0 | 72.3 | 71.6 | **70.8 ms** (row 0 38.4, denoise 32.4) | 0.99919 |
+| throughput mode | 41.7 | 40.2 | 39.5 | **39.5 ms** | 0.99919 |
+| 1×8 | 83.3 | 79.6 | 79.0 | **78.4 ms** | 0.99953 |
+| 1 chip | 191.4 | 187.7 | — | **187.1 ms** | 0.99952 |
+
+In place the gains are ~1/3 to 1/2 of the micro-benchmark's (the stock chain overlaps better in the real trace).
+
+Dropped: `[prefix | suffix]` K/V buffers on the 1×8 / 1-chip path (82.1 vs 79.0 ms: all 34 layers' buffers only fit in
+DRAM, and QKᵀ / PV reading K/V from DRAM costs more than the concats into L1 save); K stored pre-transposed for QKᵀ
+(23.5 vs 23.6 µs); 1D configs for QKᵀ (slower).
+
+Denoise stage profile now: ~180 µs of kernels per layer (real ~190 µs incl. hops, so kernel-bound): weight matmuls 73,
+attention (QKᵀ 22 + softmax 15 + PV 18) 55, 4 RMSNorms 27, the two fused kernels 20, misc 7 µs.
