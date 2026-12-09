@@ -87,3 +87,18 @@ proof1633.sh, qual1633.sh (its picture rows run on blx04: under the freeze they 
 /home/smarton/fasth3/data/t1633/post/QUAL-fl1633c-vs-fl1633co-c1536x672.txt.
 
 Next step: write (B) + its CPU test on the land branch (worktree t1661, at 1eb139608025), then the lean cuts.
+
+## State at 11:59 EST (run 6329, after the 7th compaction)
+- Land branch `ttp/t1661-flash-balanced-pins-on-the-other-first-l-land` (worktree t1661) head 68a82269c1e7, on ltx-rt tip 1eb139608025:
+  - 7533114d221e: cold-once-warmup. `_table_key_request` (base None; Flash: the request at FLASH_TABLE_CANVAS 1536x672 when
+    the rung is in `_balanced_pin_rows()`), run in `_warm_denoise_buckets` and `_capture_denoise`; `_rung_captured(rung, rows_pins)`.
+    CPU test `test_warmup_runs_a_balanced_pins_rung_on_the_table_canvas_too` passes; mutation proof: each of the three
+    conditions removed makes it fail.
+  - 68a82269c1e7: follow-up 17657's three lean cuts (`_pixels` helper, one-line vsa_geometry, comment).
+  - T + test_trace_release: 74 passed. Diff to ltx-rt: 69 added lines.
+- Finding: `trace_denoise` is a quad-only preset; at 4x8 no denoise trace exists by default, so 1633's 20.98 s first
+  1536x672 call (15.69 s after) is compile time, not a trace release. The device proof checks time and hashes, not "traced".
+- Next: t1661 driver copy of 1633's drive_flash1633.py (pipeline warm-up on, repeated token allowed, rung 82688 for
+  -c768x1344), stage 68a82269c1e7 on a free lane, job A (1536x672 f+l, 1344x768 f+l, 1536x672 again, text) and job B
+  (768x1344 f+l twice), each <= 570 s under the lane lock, detached. Then checks, ponytail on the exact head, `ttp push --detach`,
+  landed note, reply to sulphur 656c1f82d69b4c04, serve line. Pins cells (rule first) not started.
