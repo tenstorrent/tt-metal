@@ -102,11 +102,8 @@ def test_nonliteral_dynamic_import_is_ignored():
     assert statements("__import__(name)", _TTNN) == []
 
 
-def test_pins_are_the_two_recorded_files():
-    assert chk.PINS == {
-        ("ttnn/ttnn/operations/pool.py", "tests"): 5,
-        ("ttnn/tutorials/basic_python/ttnn_tracer_model.py", "models"): 2,
-    }
+def test_pins_are_empty():
+    assert chk.PINS == {}
 
 
 def test_symlink_stays_in_the_tree_that_contains_it():

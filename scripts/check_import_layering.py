@@ -5,7 +5,6 @@
 """Reject reverse imports between ttnn, models, and tests.
 
 ttnn must not import models or tests. models must not import tests.
-Recorded files may keep the imports they already have. A higher count fails.
 """
 
 import ast
@@ -18,11 +17,8 @@ _FORBIDDEN = {
     "ttnn": frozenset({"models", "tests"}),
     "models": frozenset({"tests"}),
 }
-# Allowance for imports already in the tree. Every other file has an allowance of zero.
-PINS = {
-    ("ttnn/ttnn/operations/pool.py", "tests"): 5,
-    ("ttnn/tutorials/basic_python/ttnn_tracer_model.py", "models"): 2,
-}
+# No recorded exceptions. Every file has an allowance of zero.
+PINS = {}
 _HEADER = "ttnn/ must not import models or tests, and models/ must not import tests:"
 
 
@@ -173,7 +169,7 @@ def main(argv):
         for violation in violations:
             print(violation)
         return 1
-    print("No cross-layer imports above the recorded pins under ttnn/ or models/.")
+    print("No cross-layer imports under ttnn/ or models/.")
     return 0
 
 
