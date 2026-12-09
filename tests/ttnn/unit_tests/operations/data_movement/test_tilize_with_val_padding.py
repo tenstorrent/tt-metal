@@ -143,17 +143,21 @@ def test_run_tilize_with_val_padding_test(input_shapes, tilize_with_val_padding_
         device=device,
         memory_config=tilize_with_val_padding_args["input_mem_config"][0],
     )
-    tt_output = ttnn.tilize_with_val_padding(
-        tt_input,
-        output_tensor_shape,
-        pad_value,
-        memory_config=tilize_with_val_padding_args["output_mem_config"],
-        use_multicore=use_multicore,
-    )
-    torch_output = tt_output.cpu().to_torch_with_padded_shape()
-
-    torch_golden = pytorch_tilize_with_val_padding(torch_input, output_tensor_shape, pad_value)
-    assert_equal(torch_golden, torch_output)
+    # Reuse the same CB layout after writing nonzero padding, so stale L1 cannot mask a missed zero fill.
+    # The pad value is part of the program key; a second zero call also exercises the cached zero-fill program.
+    pads = (3.5, 0.0, 0.0) if pad_value == 0.0 else (pad_value,)
+    for pad in pads:
+        tt_output = ttnn.tilize_with_val_padding(
+            tt_input,
+            output_tensor_shape,
+            pad,
+            memory_config=tilize_with_val_padding_args["output_mem_config"],
+            use_multicore=use_multicore,
+        )
+        torch_output = tt_output.cpu().to_torch_with_padded_shape()
+        torch_golden = pytorch_tilize_with_val_padding(torch_input, output_tensor_shape, pad)
+        assert_equal(torch_golden, torch_output)
+        tt_output.deallocate()
 
 
 @pytest.mark.parametrize("input_shape", [(32, 15916), (16, 5210112), (48, 5210112), (180, 5210116)])
