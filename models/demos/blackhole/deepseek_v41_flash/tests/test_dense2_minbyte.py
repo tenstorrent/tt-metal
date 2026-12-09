@@ -253,6 +253,11 @@ def test_d2_mbfused(mesh_device):
                     rr.append(all(_cmp(a_, b_, T)["identical"] for a_, b_ in zip(gf, g2)))
                 r["rerun_identical"] = rr
                 print("D2F " + json.dumps(r), flush=True)
+                # both landing instances of the 3-program form into the program cache (each instance is its own program; the
+                # traces below alternate them)
+                mbyte(0)
+                mbyte(1)
+                ttnn.synchronize_device(md)
                 walls = {"prod": [], "minbyte": [], "fused": []}
                 for _ in range(ALT):
                     walls["prod"].append(_wall(md, prod))

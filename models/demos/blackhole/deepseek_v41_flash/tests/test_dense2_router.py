@@ -45,11 +45,19 @@ DIM = 5120
 
 
 def _wall(md, fn):
+    """median unprofiled us per call of ``fn`` (N calls per trace, R replays). Every program fn issues must already be in the program
+    cache after one eager call; if one is not, the capture is closed before the error goes up (an open capture blocks every later
+    write and the device close)."""
     fn()
     ttnn.synchronize_device(md)
     tid = ttnn.begin_trace_capture(md, cq_id=0)
-    for _ in range(N):
-        fn()
+    try:
+        for _ in range(N):
+            fn()
+    except Exception:
+        ttnn.end_trace_capture(md, tid, cq_id=0)
+        ttnn.release_trace(md, tid)
+        raise
     ttnn.end_trace_capture(md, tid, cq_id=0)
     ttnn.execute_trace(md, tid, cq_id=0, blocking=True)
     ws = []
