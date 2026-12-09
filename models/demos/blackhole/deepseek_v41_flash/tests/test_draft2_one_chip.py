@@ -454,7 +454,8 @@ def _xmm_cfgs():
     """D2_XMM_CFG: ';'-separated mode:T:K:N:wdt[:max_cores]; mode head (auto config, HiFi2, packer L1 acc, fp32 out = the LM head call),
     headrm (the same + row-major fp32 output = the drafter head's untilized logits), lin (1D config of attention._cfg_1d(K, N, max_cores),
     HiFi4, fp32 accumulation, no L1 acc, bf16 out = the drafter's attention projections), sh (the same with shared_expert_v2._cfg1d,
-    sh:T:K:N:wdt:per_core_N:in0_block_w = the shared-expert linears)."""
+    sh:T:K:N:wdt:per_core_N:in0_block_w = the shared-expert linears), conf / gate / wkv (xmm_spill vs the drafter's spill-path matmuls, see
+    case_xmm)."""
     d = "head:8:5120:1024:bfp8;headrm:10:5120:1024:bfp8;lin:10:5120:1792:bfp8:64;lin:10:1280:2048:bfp8:32;head:4:128:256:bfp8;head:4:64:256:bf16;head:6:96:320:bfp8;lin:5:512:512:bf16:8"
     out = []
     for part in [p for p in os.environ.get("D2_XMM_CFG", d).split(";") if p]:
@@ -481,7 +482,27 @@ def case_xmm(md):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ReplicateTensorToMesh(md),
         )
-        if mode in ("head", "headrm"):
+        spill = None
+        if mode in ("conf", "gate", "wkv"):
+            # xmm_spill vs the drafter's spill-path matmuls (HiFi4 / fp32 / no L1 acc): conf_x (auto config, 1 output tile), the MoE gate
+            # (core_grid 1x4, fp32 out in L1, in0_block_w 40), wkv_cat (core_grid 2x8, bf16 out, in0_block_w 10); xmm uses its own block width
+            fid, l1acc = ttnn.MathFidelity.HiFi4, False
+            odt = ttnn.bfloat16 if mode == "wkv" else ttnn.float32
+            ckc = ttnn.init_device_compute_kernel_config(
+                md.arch(), math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+            )
+            kw = {}
+            if mode == "gate":
+                x = ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
+                kw = dict(core_grid=ttnn.CoreGrid(y=1, x=4), memory_config=ttnn.L1_MEMORY_CONFIG)
+            elif mode == "wkv":
+                kw = dict(core_grid=ttnn.CoreGrid(y=2, x=8))
+            bw = max(d for d in range(1, 9) if (Kd // 32) % d == 0)
+            stock = lambda: ttnn.matmul(x, w, compute_kernel_config=ckc, dtype=odt, **kw)  # noqa: E731
+            spill = lambda: DF.xmm_spill(  # noqa: E731
+                f"test_{mode}", x, w, ckc, odt, memory_config=kw.get("memory_config")
+            )
+        elif mode in ("head", "headrm"):
             fid, l1acc, odt = ttnn.MathFidelity.HiFi2, True, ttnn.float32
             ckc = ttnn.init_device_compute_kernel_config(
                 md.arch(), math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
@@ -510,7 +531,7 @@ def case_xmm(md):
             ok_all = False
             _save("xmm", row)
             continue
-        fused = lambda: DF.xmm(x, w, bw, fid, True, l1acc, odt, out_rm=(mode == "headrm"))  # noqa: E731
+        fused = spill or (lambda: DF.xmm(x, w, bw, fid, True, l1acc, odt, out_rm=(mode == "headrm")))  # noqa: E731
         skip = os.environ.get(
             "D2_XMM_SKIP", ""
         )  # debug: "fused" / "stock" runs only the other one (compared with itself)

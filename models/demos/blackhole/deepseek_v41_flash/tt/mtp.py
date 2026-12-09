@@ -186,14 +186,19 @@ class DraftGate:
         mc = ttnn.L1_MEMORY_CONFIG
         U, UT = ttnn.UnaryWithParam, ttnn.UnaryOpType
         acts = [U(UT.SOFTPLUS, 1.0, 20.0), U(UT.SQRT)]
-        logits = ttnn.matmul(
-            tt_x,
-            self._w,
-            compute_kernel_config=self.ckc,
-            dtype=ttnn.float32,
-            core_grid=ttnn.CoreGrid(y=1, x=4),
-            memory_config=mc,
-        )
+        logits = None
+        if _DF.flag("DSV41_XMM_GATE"):
+            # (default off, bit-identical: HiFi4 / fp32 / no L1 acc is the spill path, the same fp32 sum for any K blocking; see draft_fused.xmm_spill)
+            logits = _DF.xmm_spill("draft_gate", tt_x, self._w, self.ckc, ttnn.float32, memory_config=mc)
+        if logits is None:
+            logits = ttnn.matmul(
+                tt_x,
+                self._w,
+                compute_kernel_config=self.ckc,
+                dtype=ttnn.float32,
+                core_grid=ttnn.CoreGrid(y=1, x=4),
+                memory_config=mc,
+            )
         if _DF.flag("DSV41_DRAFT_ROUTER_PRE") and _DF.router_pre_ok(logits, self._zero, self._bias):
             score, rank = _DF.router_pre(
                 logits, self._zero, self._bias, beta=1.0, threshold=20.0
@@ -967,6 +972,18 @@ class DSparkDrafter:
             use_height_and_width_as_shard_shape=True,
         )
 
+    def _wkv(self, main_x):
+        """main_x [1,1,T,5120] bf16 -> the kv rows of the 3 stages [1,1,T,1536] bf16. DSV41_XMM_WKV=1 (default off, bit-identical): the exact
+        skinny matmul over all 48 column tiles (HiFi4 / fp32 / no L1 acc = the spill path, see draft_fused.xmm_spill).
+        """
+        if _DF.flag("DSV41_XMM_WKV"):
+            o = _DF.xmm_spill("draft_wkv", main_x, self.wkv_cat, self.ckc, ttnn.bfloat16)
+            if o is not None:
+                return o
+        return ttnn.matmul(
+            main_x, self.wkv_cat, compute_kernel_config=self.ckc, core_grid=ttnn.CoreGrid(y=2, x=8), dtype=ttnn.bfloat16
+        )
+
     def _main_proj(self, hidden):
         """main_proj of the verify taps [1,1,M,15360] -> [1,1,M,5120] bf16. DSV41_DRAFT_MAINPROJ_SHARD=1: the 84 MB weight is split over the 8 mesh columns (10.5 MB per device) and the
         [M,640] slices are all-gathered (the replicated matmul reads all 84 MB on every device)."""
@@ -998,9 +1015,7 @@ class DSparkDrafter:
         M, U = int(hidden.shape[2]), self.U
         mp = self._main_proj(hidden)
         main_x = ttnn.rms_norm(mp, weight=self.main_norm, epsilon=1e-20)
-        kvc = ttnn.matmul(
-            main_x, self.wkv_cat, compute_kernel_config=self.ckc, core_grid=ttnn.CoreGrid(y=2, x=8), dtype=ttnn.bfloat16
-        )
+        kvc = self._wkv(main_x)
         ttnn.deallocate(mp)
         ttnn.deallocate(main_x)
         st = self.state
@@ -1112,9 +1127,7 @@ class DSparkDrafter:
             main_x = _DF.row_norm(mp, self.main_norm, T, [(0, 160, 16)])[0]
         else:
             main_x = ttnn.rms_norm(mp, weight=self.main_norm, epsilon=1e-20)
-        kvc = ttnn.matmul(
-            main_x, self.wkv_cat, compute_kernel_config=self.ckc, core_grid=ttnn.CoreGrid(y=2, x=8), dtype=ttnn.bfloat16
-        )
+        kvc = self._wkv(main_x)
         kvs = None
         if norms and _DF.row_norm_ok(kvc, T):
             kvs = _DF.row_norm(kvc, self._kv_gamma(), T, [(16 * s, 16, 4) for s in range(len(self.attn))])
@@ -1381,8 +1394,11 @@ class DSparkDrafter:
                 me_all = ttnn.concat([me_all, self.me_pad], dim=2)  # [1,1,R,256]: same row count as xb
         if confbf:
             cx, cm = self._conf_bf()
+            cxo = (
+                _DF.xmm_spill("draft_conf", xb, cx, self.ckc, ttnn.float32) if _DF.flag("DSV41_XMM_CONF") else None
+            )  # (default off, bit-identical: the one-core spill-path matmul, its weight streamed with transaction ids in flight)
             conf = ttnn.add(
-                ttnn.matmul(xb, cx, compute_kernel_config=self.ckc, dtype=ttnn.float32),
+                cxo if cxo is not None else ttnn.matmul(xb, cx, compute_kernel_config=self.ckc, dtype=ttnn.float32),
                 ttnn.matmul(me_all, cm, compute_kernel_config=self.ckc, dtype=ttnn.float32),
             )
         else:

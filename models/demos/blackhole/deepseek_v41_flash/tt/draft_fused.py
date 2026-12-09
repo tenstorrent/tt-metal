@@ -1697,6 +1697,24 @@ def _xmm_plan(mesh, K, N, wdt, fp32, out_dt, nt=None):
     return dict(gx=gx, rows=rows, C=C, NT=NT, SW=SW, KT=KT, NTILES=NTILES, TB=TB)
 
 
+def xmm_spill(tag, x, w, ckc, dtype=ttnn.float32, memory_config=None):
+    """Drop-in for a single-tile-row ``ttnn.matmul(x, w, compute_kernel_config=ckc, dtype=dtype[, core_grid=..., memory_config=...])``
+    whose config accumulates through the SPILL path (fp32_dest_acc_en, no packer L1 accumulation): each K block's fp32 partial is
+    packed to an fp32 buffer and unpacked back into DST (UnpackToDestFp32) before the next block, both exact, so the result is the
+    same sequential fp32 sum over the K tiles for ANY in0_block_w (and any core grid that keeps K on one core). xmm then uses the
+    largest block width <= 8 that divides K / 32. Returns None (the caller runs the stock op) where that does not hold.
+    """
+    try:
+        fid, fp32, l1acc = ckc.math_fidelity, bool(ckc.fp32_dest_acc_en), bool(ckc.packer_l1_acc)
+        if ckc.math_approx_mode or getattr(ckc, "dst_full_sync_en", False) or not fp32 or l1acc:
+            return None
+    except AttributeError:
+        return None
+    KT = int(x.shape[-1]) // 32
+    bw = max(d for d in range(1, 9) if KT % d == 0)
+    return xmm_try(tag, x, w, bw, fid, True, False, dtype, False, memory_config=memory_config)
+
+
 def xmm_ok(x, w, bw, out_dtype=ttnn.float32, fp32=True):
     try:
         if len(x.shape) != 4 or len(w.shape) != 4 or int(x.shape[0]) * int(x.shape[1]) != 1:
@@ -1832,14 +1850,14 @@ def xmm(x, w, bw, fidelity, fp32=True, l1acc=True, out_dtype=ttnn.float32, out_r
     return out
 
 
-def xmm_try(tag, x, w, bw, fidelity, fp32=True, l1acc=True, out_dtype=ttnn.float32, out_rm=False):
+def xmm_try(tag, x, w, bw, fidelity, fp32=True, l1acc=True, out_dtype=ttnn.float32, out_rm=False, memory_config=None):
     """xmm() if it applies and has not failed before for ``tag`` (the first call of a site is the eager compile pass: a program that
     cannot be built there, e.g. its circular buffers clash with live L1 tensors, is remembered and the caller falls back), else None.
     """
     if tag in _XMM_FAIL or not xmm_ok(x, w, bw, out_dtype, fp32):
         return None
     try:
-        return xmm(x, w, bw, fidelity, fp32, l1acc, out_dtype, out_rm)
+        return xmm(x, w, bw, fidelity, fp32, l1acc, out_dtype, out_rm, memory_config=memory_config)
     except Exception as e:  # noqa: BLE001
         _XMM_FAIL.add(tag)
         print(f"DSV41_XMM {tag}: falling back to ttnn.matmul ({type(e).__name__}: {str(e)[:200]})", flush=True)
