@@ -187,3 +187,22 @@ ltx-rt 632e733c6260. Seed 44 is task 1584's (blx04). Verdict per shape by the fi
   `("text", 10, "1536x672")` and line 124 of table1611.py, regenerate SHAPES-72.txt, tp-commit; one `ROWS` note;
   a short second note to sulphur; `ttp obligation progress o569`; result.json `done` (the `message` text of run
   6134's result.json plus the w10 rows).
+
+## State 03:52 EST 12-09 (run 6134, after its 3rd compaction)
+- Miss size, two readings (found by reading tt-project/t1526/VERDICT-1526.txt lines 27-48): my labels count the part
+  past each line's own allowance; task 1526 set the whole ON - OFF difference against the spread (on VBench lines,
+  which have no allowance). Whole-difference reading: 15 s 768x1344 flicker leaves 0.594 > 3 x 0.300 (beyond 3 times
+  the spread); 14 s 1344x768 kept_min 0.026 > 0.023 (just beyond, within 3x); 14 s 768x1344 0.069 < 0.070.
+  Written into TABLE.txt section 6 ("TWO READINGS" + the verdict lines), table1611.py (commit e73ba5f9dda8,
+  SHAPES-72.txt regenerated, 211 lines), one "ROWS correction" note, a second note to sulphur (248ab68a31953f07).
+- result.json of run 6134: `waiting` on lanew1603 (the 10 s 1536x672 seed-44 pair, lane yyz2-c21u08), with the whole
+  answer for the user in `message` (verdict per shape, both readings, the question on the two portrait shapes).
+- NEXT at the wake (the rc file tt-project/state/runs/6134/lanew1603.rc exists):
+  1. rc 0? `grep -c . t1603-mp4/w10/rows-w10.txt`; ON bucket 73728 / OFF 76800, same noise. If after1603w.sh did not
+     run (no w10/look-*.txt), run it: `tt-project/t1603/after1603w.sh` (rows + look on yyz2-c31u02, nice 19).
+  2. Read w10/look-mos-z1536x672-n243-f6-t-s44.txt; by-eye read of w10/stills through a subagent.
+  3. Add the rows under section 6 of TABLE.txt; table1611.py entry ("text", 10, "1536x672") and summary line 124;
+     regenerate SHAPES-72.txt; tp-commit; one ROWS note; short note to sulphur ([Authored by AI]);
+     `ttp obligation progress o569 "<evidence>"`; result.json `done` (message: the w10 rows only, short).
+  4. A failed lane job (rc not 0): quote its last 20 log lines and first error line; resubmit once with
+     `ttp detach lanew1603b --idle-ok "waits on the yyz2-c21u08 lock, then on the CPU host" -- bash tt-project/t1603/lanew1603.sh`.
