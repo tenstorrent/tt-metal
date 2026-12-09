@@ -1,2 +1,2 @@
-1796812200
-sulphur's note 67fc3142407c9bc7 (coordinator update of 03:51 EST 12-09): f202 and f302 hold ErosMax warm for the owner's stream fix and stream proof; no FastH3 submit before 05:30 EST 12-09
+1796816700
+sulphur's notes d5b42ce215252d3b, 8f87da30dff21360, 89873ce2fd76d25b (coordinator update of 05:31 EST 12-09): f202 rolls an update about 05:05-06:45 EST; its idle check reads idle while the worker starts or reloads; no FastH3 submit before 06:45 EST 12-09 and none until the worker is loaded
