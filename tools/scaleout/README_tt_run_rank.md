@@ -53,7 +53,6 @@ For shutdown, pass `--stop-grace <seconds>` to tt-run or either native tool. The
 An explicit argument takes precedence. tt-run and a directly launched tt-run-rank also accept
 `TT_RUN_STOP_GRACE_S` as a fallback. tt-run passes the full interval to the guard and a shorter interval
 to the rank wrappers so they can report a stuck rank before the whole job is forced down.
-Older `tt-run-rank --guard` and `tt-run-rank --uri` commands execute the sibling guard for compatibility.
 
 ## Behaviour
 
@@ -68,6 +67,7 @@ tt-run relays program startup and MPI initialization checkpoints to the guard. O
 (120 seconds by default, `0` disables it) begins at launch and covers both starting every rank program and
 finishing any pending TT-Metal `MPI_Init_thread` call. If startup exceeds that budget, the guard reports the
 affected ranks and tt-run stops the job with exit code 242. The job can keep running after startup completes.
+A workload that calls MPI without reporting entry into initialization is covered only through program startup.
 
 The second line names the host's own libmpi and PMIx. When `TT_RUN_LAUNCH_MPI` (the launch host's Open
 MPI version, set by tt-run) differs from the wrapper's version, a third line warns that the mixed install is

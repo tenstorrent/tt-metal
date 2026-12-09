@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 """tt-run's connection to the native launcher guard and its rank report protocol."""
@@ -68,9 +68,12 @@ class RankReport:
     def from_json(cls, line: str) -> Optional["RankReport"]:
         try:
             d = json.loads(line)
-            if not isinstance(d, dict) or d.get("version", 1) != 1:
+            if not isinstance(d, dict):
                 return None
-            code = int(d["code"])
+            integer_fields = ("version", "code", "rank", "exit_code", "signal", "checkpoint_state")
+            if any(type(d[key]) is not int for key in integer_fields if key in d) or d.get("version", 1) != 1:
+                return None
+            code = d["code"]
             checkpoint_id = d.get("checkpoint_id")
             if "checkpoint_id" in d and (
                 code != ReportCode.APPLICATION_CHECKPOINT
@@ -80,10 +83,10 @@ class RankReport:
                 return None
             return cls(
                 code,
-                int(d["rank"]),
+                d["rank"],
                 str(d["host"]),
-                int(d.get("exit_code", 1)),
-                int(d.get("signal", 0)),
+                d.get("exit_code", 1),
+                d.get("signal", 0),
                 str(d.get("detail", "")),
                 str(d.get("message", "")),
                 CheckpointState(d["checkpoint_state"]) if code // 100 == Category.CHECKPOINT else None,
