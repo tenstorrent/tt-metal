@@ -543,8 +543,9 @@ constexpr bool pack_sum_switches_l1_acc(const pack_params& params)
 //   - P is reusable (pack_config_reusable) only when execute leaves configure's state as it found it: not with a
 //     Toggle::Runtime l1_acc or a sum that switches Pack_L1_Acc (execute writes the bit), and not with a run-time MOP
 //     (execute programs the MOP with its count). Those configure on every call and leave the record at 0.
-//   - The key holds every field of P that configure reads (pack_config_key); two P with the same key program the
-//     packer identically.
+//   - The key holds every field of P that configure reads (pack_config_key), the formats as raw DataFormat values;
+//     two P with the same key program the packer identically. Its structured binding names every member of
+//     pack_params, so a new field does not compile until it is keyed or named as ignored.
 // A hit keeps configure's packer-idle STALLWAIT (execute relies on it: the WRCFGs of the Dest offset and the L1
 // address must not overtake an earlier pack's PACRs) and its address counter reset, and skips the rest.
 
@@ -554,27 +555,39 @@ constexpr bool pack_config_reusable(const pack_params& params)
     return params.l1_acc != Toggle::Runtime && !pack_sum_switches_l1_acc(params) && !pack_runtime_mop(params);
 }
 
-/// pack_programmed_for's "nothing known" value: no key is 0 (pack_config_key sets bit 31).
-inline constexpr std::uint32_t pack_unknown_configuration = 0;
+/// pack_programmed_for's "nothing known" value: no key is 0 (pack_config_key sets bit 63).
+inline constexpr std::uint64_t pack_unknown_configuration = 0;
 
-// A field added to pack_params must be added to pack_config_key too (or shown not to be read by configure), or two
-// different configurations would share a key: this assert fires on any change of the struct to make that a decision.
-static_assert(sizeof(pack_params) == 28, "pack_params changed: extend pack_config_key with the new field, then update this size");
-
-/// The configuration key of P: every field configure reads, packed into one word (bit 31 always set, so never 0).
-/// tile_words is not in it: only execute reads it.
-constexpr std::uint32_t pack_config_key(const pack_params& params)
+/// The configuration key of P: every field of pack_params but tile_words (only execute reads it), one byte each, in
+/// one 64-bit word with bit 63 set (never 0). Two P have the same key only if they have the same values in every
+/// field configure reads, so the formats go in as their raw DataFormat values: format_id() keeps only the low 4 bits,
+/// under which Int8 and UInt8 (and Lf8 / Fp8_e4m3, Int32 / UInt32) are one value, and configure tells them apart
+/// (Read_unsigned, the FP8 path).
+/// Every member is named in the structured binding below: a field added to (or removed from) pack_params does not
+/// compile here until it is either added to the key or named as ignored, whatever the struct's padding.
+constexpr std::uint64_t pack_config_key(const pack_params& params)
 {
-    return (1u << 31) | format_id(params.in_format) | (format_id(params.out_format) << 5) | (static_cast<std::uint32_t>(params.dest_fp32) << 10) |
-           (static_cast<std::uint32_t>(params.relu) << 11) | (static_cast<std::uint32_t>(params.l1_acc) << 12) |
-           (static_cast<std::uint32_t>(params.sum_tiles) << 14) | (static_cast<std::uint32_t>(params.runtime_tiles) << 15) |
-           (static_cast<std::uint32_t>(params.untilize) << 16) | ((params.num_faces - 1) << 17) | ((params.face_r_dim - 1) << 19) |
-           (params.tiles << 24);
+    const auto& [in_format, out_format, dest_fp32, face_r_dim, num_faces, tiles, tile_words, relu, l1_acc, untilize, sum_tiles, runtime_tiles] =
+        params;
+    static_cast<void>(tile_words); // execute's: the L1 address step
+    const auto byte = [](std::uint64_t value, unsigned slot) { return value << (8 * slot); };
+    return (1ull << 63) | byte(static_cast<std::uint8_t>(in_format), 0) | byte(static_cast<std::uint8_t>(out_format), 1) | byte(tiles, 2) |
+           byte(face_r_dim, 3) | byte(num_faces, 4) | byte(static_cast<std::uint8_t>(l1_acc), 5) |
+           byte(static_cast<std::uint64_t>(dest_fp32) | static_cast<std::uint64_t>(relu) << 1 | static_cast<std::uint64_t>(untilize) << 2 |
+                    static_cast<std::uint64_t>(sum_tiles) << 3 | static_cast<std::uint64_t>(runtime_tiles) << 4,
+                6);
+}
+
+/// Whether every field of P fits its byte of pack_config_key (the formats and l1_acc are one-byte types).
+constexpr bool pack_config_key_fits(const pack_params& params)
+{
+    static_assert(sizeof(DataFormat) == 1 && sizeof(Toggle) == 1, "pack_config_key: a format or the Toggle no longer fits one byte");
+    return params.tiles < 256 && params.face_r_dim < 256 && params.num_faces < 256;
 }
 
 /// Pack thread, this kernel launch: the key of the P the packer is programmed for, or pack_unknown_configuration.
 /// In .bss: unknown at every launch.
-inline std::uint32_t pack_programmed_for = pack_unknown_configuration;
+inline std::uint64_t pack_programmed_for = pack_unknown_configuration;
 
 /// For pack-thread code that writes a register pack_configure writes: the next pack configures again.
 inline __attribute__((always_inline)) void pack_forget_configuration()
@@ -589,11 +602,8 @@ inline __attribute__((always_inline)) void pack_configure_once()
 {
     if constexpr (pack_config_reusable(P))
     {
-        static_assert(
-            format_id(P.in_format) < 32 && format_id(P.out_format) < 32 && static_cast<std::uint32_t>(P.l1_acc) < 4 && P.num_faces >= 1 &&
-                P.num_faces <= 4 && P.face_r_dim >= 1 && P.face_r_dim <= 32 && P.tiles < 128,
-            "pack_config_key: a field does not fit its bits");
-        constexpr std::uint32_t key = pack_config_key(P);
+        static_assert(pack_config_key_fits(P), "pack_config_key: a field does not fit its byte");
+        constexpr std::uint64_t key = pack_config_key(P);
         if (pack_programmed_for == key)
         {
             // configure's one wait for the packer (see pack_configure), then its counter reset.
