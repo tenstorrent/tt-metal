@@ -283,6 +283,8 @@ def _timing(mesh_device, pipeline, prompt, ref, out, tree_ladder):
 
         def on_event(ev):
             kind = type(ev).__name__
+            if kind == "DenoiseStep" or (kind == "SectionStart" and ev.name == "denoising"):
+                ttnn.synchronize_device(mesh_device)  # a step's time is its execution, not its dispatch
             events.append((kind, getattr(ev, "name", None) or getattr(ev, "step", None), time.time()))
             if kind == "DenoiseStep" and sum(k == "DenoiseStep" for k, _, _ in events) >= TIMING_STEPS:
                 raise _Enough()
