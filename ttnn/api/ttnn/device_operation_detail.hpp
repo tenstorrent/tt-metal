@@ -79,8 +79,9 @@ std::vector<tt::tt_metal::distributed::MeshCoordinate> extract_tensor_coordinate
     tt::tt_metal::distributed::MeshDevice* mesh_device);
 
 /**
- * The mesh ranges a launch creates programs on: the whole mesh when every tensor has uniform storage, else the
- * coordinates of the tensors. On a mesh that several hosts share, only the coordinates this process owns.
+ * The mesh ranges a launch creates programs on: the whole mesh when every tensor has uniform storage (or there is no
+ * tensor), else the coordinates of the tensors. On a mesh that several processes share, only the coordinates this
+ * process owns.
  * Output placement keeps using the global coordinates of extract_tensor_coordinates_impl.
  */
 tt::tt_metal::distributed::MeshCoordinateRangeSet launch_ranges_impl(

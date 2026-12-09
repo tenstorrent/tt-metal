@@ -443,6 +443,13 @@ tt::tt_metal::WorkloadDescriptor DeepseekMoEReduceScatterMeshWorkloadFactory::cr
 
         uint32_t device_index = ttnn::ccl::get_linearized_index_from_physical_coord(
             tensor_args.input_tensors.at(0), coord, operation_attributes.cluster_axis);
+        // The writer switch only sets NoC addresses for slices 0..7. A chip id outside that range wraps
+        // once and then indexes a case that does not exist, leaving the scatter addresses uninitialized.
+        TT_FATAL(
+            device_index < kRingSize,
+            "deepseek_moe_reduce_scatter: device index {} is outside the writer slice switch (0..{})",
+            device_index,
+            kRingSize - 1);
         log_debug(tt::LogOp, "Device index for {} is {}", coord, device_index);
 
         workload_descriptor.programs.push_back(

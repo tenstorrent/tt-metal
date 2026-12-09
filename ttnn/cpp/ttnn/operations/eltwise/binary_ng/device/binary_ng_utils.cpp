@@ -70,6 +70,7 @@ BinaryNgKernelConfig::BinaryNgKernelConfig(SubtileBroadcastType subtile_broadcas
             compute_kernel = KernelName::ComputeBcast;
             bcast_input = 1;
             break;
+        default: TT_THROW("Unsupported subtile broadcast type");
     }
 }
 
@@ -986,6 +987,7 @@ bool is_native_L1_sharding(
             case SubtileBroadcastType::ROW_A_COL_B:
             case SubtileBroadcastType::ROW_B_COL_A:
             case SubtileBroadcastType::NONE: break;
+            default: TT_THROW("Unsupported subtile broadcast type");
         }
     }
 

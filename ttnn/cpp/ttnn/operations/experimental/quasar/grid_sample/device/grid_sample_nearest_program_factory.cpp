@@ -29,12 +29,6 @@ ttnn::device_operation::ProgramArtifacts GridSampleNearestProgramFactory::create
     const auto& output_mesh_tensor = output_tensor.mesh_tensor();
     const bool is_sharded = grid_tensor.is_sharded();
 
-    // Data formats and device
-    const auto [input_dfb_data_format, grid_dfb_data_format, output_dfb_data_format] = std::make_tuple(
-        tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype()),
-        tt::tt_metal::datatype_to_dataformat_converter(grid_tensor.dtype()),
-        tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype()));
-
     // Shape and dimensions
     const auto& [input_shape, grid_shape, output_shape] =
         std::tie(input_tensor.padded_shape(), grid_tensor.padded_shape(), output_tensor.padded_shape());
@@ -74,62 +68,34 @@ ttnn::device_operation::ProgramArtifacts GridSampleNearestProgramFactory::create
     }
 
     // ---- Resource names ----
+    // No DFBs: the writers are the only kernels, and on Quasar a data-movement kernel cannot bind a DFB as
+    // both producer and consumer. Each writer writes its output shard in place (LocalTensorAccessor), reads
+    // a sharded grid in place the same way, and keeps its own private scratchpads for the zeroed fill stick
+    // and, when the grid is interleaved, the grid stick it is working on.
     const TensorParamName INPUT{"input"};
     const TensorParamName GRID{"grid"};
     const TensorParamName OUTPUT{"output"};
-    const DFBSpecName GRID_0{"grid_0"};  // grid sticks for writer 0 (and writer 1 too, when the grid is sharded)
-    const DFBSpecName GRID_1{"grid_1"};  // grid sticks for writer 1 when the grid is interleaved
-    const DFBSpecName FILL{"fill"};      // a zeroed stick copied in for out-of-range samples
-    const DFBSpecName OUT_DFB{"out"};
+    const ScratchpadSpecName FILL_0{"fill_0"};
+    const ScratchpadSpecName FILL_1{"fill_1"};
+    const ScratchpadSpecName GRID_STICK_0{"grid_stick_0"};
+    const ScratchpadSpecName GRID_STICK_1{"grid_stick_1"};
     const KernelSpecName WRITER_0{"writer_0"};
     const KernelSpecName WRITER_1{"writer_1"};
 
-    // Create DFBs
     // Sharded grid rows are stored at the buffer's aligned page size, so stride by the aligned stick size too.
     const uint32_t grid_stick_size = get_aligned_stick_size(grid_shape, grid_tensor);
-    const uint32_t grid_dfb_num_pages0 = is_sharded ? grid_nsticks_per_core : 1;
-    std::vector<DataflowBufferSpec> dfbs;
-    dfbs.push_back(DataflowBufferSpec{
-        .unique_id = GRID_0,
-        .entry_size = grid_stick_size,
-        .num_entries = grid_dfb_num_pages0,
-        .data_format_metadata = grid_dfb_data_format,
-        .borrowed_from = is_sharded ? std::optional<TensorParamName>{GRID} : std::nullopt,
-    });
-
-    // Nearest mode has support for DRAM interleaved grid and sharded output
-    const bool has_grid_1 = enable_split_reader && !is_sharded;
-    if (has_grid_1) {
-        dfbs.push_back(DataflowBufferSpec{
-            .unique_id = GRID_1,
-            .entry_size = grid_stick_size,
-            .num_entries = 1,
-            .data_format_metadata = grid_dfb_data_format,
-        });
-    }
-
-    const uint32_t output_dfb_page_size =
-        static_cast<uint32_t>(static_cast<float>(output_shape[-1]) * output_tensor.element_size());
-    const uint32_t output_dfb_pages = output_nsticks_per_core;
-
-    // Fill DFB - single page to hold pre-filled stick
-    dfbs.push_back(DataflowBufferSpec{
-        .unique_id = FILL,
-        .entry_size = output_dfb_page_size,
-        .num_entries = 1,
-        .data_format_metadata = output_dfb_data_format,
-    });
-
-    dfbs.push_back(DataflowBufferSpec{
-        .unique_id = OUT_DFB,
-        .entry_size = output_dfb_page_size,
-        .num_entries = output_dfb_pages,
-        .data_format_metadata = output_dfb_data_format,
-        .borrowed_from = OUTPUT,
-    });
-
-    // Prepare stick size arguments with proper names
     const uint32_t input_stick_size = get_aligned_stick_size(input_shape, input_tensor);
+
+    std::vector<ScratchpadSpec> scratchpads;
+    auto writer_scratchpads = [&](const ScratchpadSpecName& fill, const ScratchpadSpecName& grid_stick) {
+        scratchpads.push_back(ScratchpadSpec{.unique_id = fill, .size_per_node = input_stick_size});
+        Group<KernelSpec::ScratchpadBinding> bindings = {{.scratchpad_spec_name = fill, .accessor_name = "fill"}};
+        if (!is_sharded) {
+            scratchpads.push_back(ScratchpadSpec{.unique_id = grid_stick, .size_per_node = grid_stick_size});
+            bindings.push_back({.scratchpad_spec_name = grid_stick, .accessor_name = "grid_stick"});
+        }
+        return bindings;
+    };
 
     // Writer for nearest mode with sharded grid - matches sharded reader argument structure
     KernelSpec::CompileTimeArgs writer_compile_time_args = {
@@ -150,107 +116,42 @@ ttnn::device_operation::ProgramArtifacts GridSampleNearestProgramFactory::create
     };
 
     // When the grid is interleaved the writers read it page by page through the grid tensor; when it
-    // is sharded they read it in place from the grid DFB (borrowed from the grid shard) instead.
+    // is sharded they read their local shard of it in place.
     KernelSpec::CompilerOptions::Defines writer_defines;
-    Group<TensorBinding> writer_tensor_bindings = {
-        TensorBinding{
-            .tensor_parameter_name = INPUT,
-            .accessor_name = "input",
-        },
-    };
     if (!is_sharded) {
         writer_defines.emplace("GRID_INTERLEAVED", "1");
-        writer_tensor_bindings.push_back(TensorBinding{
-            .tensor_parameter_name = GRID,
-            .accessor_name = "grid",
-        });
     }
+    const Group<TensorBinding> writer_tensor_bindings = {
+        TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"},
+        TensorBinding{.tensor_parameter_name = GRID, .accessor_name = "grid"},
+        TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"},
+    };
     const Group<std::string> writer_runtime_arg_names =
         is_sharded ? Group<std::string>{"global_grid_stick_start"} : Group<std::string>{"start_page_id"};
 
-    // The two writers split the work between them (alternating grid points) on every node. The fill and
-    // output DFBs, and the grid DFB when it is the shared grid shard, are touched by both without FIFO ops,
-    // so writer 0 binds them as producer and writer 1 as consumer. With a single writer (or a grid DFB of
-    // its own) a writer binds the DFB both ways.
-    auto shared_dfb_bindings = [&](const DFBSpecName& dfb_name, const std::string& accessor, bool is_writer_0) {
-        Group<DFBBinding> bindings;
-        if (is_writer_0 || !enable_split_reader) {
-            bindings.push_back(DFBBinding{
-                .dfb_spec_name = dfb_name,
-                .accessor_name = accessor,
-                .endpoint_type = DFBEndpointType::PRODUCER,
-            });
-        }
-        if (!is_writer_0 || !enable_split_reader) {
-            bindings.push_back(DFBBinding{
-                .dfb_spec_name = dfb_name,
-                .accessor_name = accessor,
-                .endpoint_type = DFBEndpointType::CONSUMER,
-            });
-        }
-        return bindings;
-    };
-    auto self_loop_bindings = [&](const DFBSpecName& dfb_name, const std::string& accessor) {
-        return Group<DFBBinding>{
-            DFBBinding{
-                .dfb_spec_name = dfb_name,
-                .accessor_name = accessor,
-                .endpoint_type = DFBEndpointType::PRODUCER,
-            },
-            DFBBinding{
-                .dfb_spec_name = dfb_name,
-                .accessor_name = accessor,
-                .endpoint_type = DFBEndpointType::CONSUMER,
-            },
-        };
-    };
-    auto append = [](Group<DFBBinding>& to, Group<DFBBinding> from) {
-        for (auto& b : from) {
-            to.push_back(std::move(b));
-        }
-    };
-
+    // With a split reader the two writers alternate grid points on every node.
     std::vector<KernelSpec> kernels;
-    {
-        Group<DFBBinding> writer0_dfb_bindings;
-        if (is_sharded) {
-            append(writer0_dfb_bindings, shared_dfb_bindings(GRID_0, "grid", true));
-        } else {
-            append(writer0_dfb_bindings, self_loop_bindings(GRID_0, "grid"));
-        }
-        append(writer0_dfb_bindings, shared_dfb_bindings(FILL, "fill", true));
-        append(writer0_dfb_bindings, shared_dfb_bindings(OUT_DFB, "out", true));
-        auto writer0_compile_time_args = writer_compile_time_args;
-        kernels.push_back(KernelSpec{
-            .unique_id = WRITER_0,
-            .source = "ttnn/cpp/ttnn/operations/experimental/quasar/grid_sample/device/kernels/dataflow/"
-                      "writer_grid_sample_nearest_sharded.cpp",
-            .compiler_options = {.defines = writer_defines},
-            .dfb_bindings = std::move(writer0_dfb_bindings),
-            .tensor_bindings = writer_tensor_bindings,
-            .compile_time_args = std::move(writer0_compile_time_args),
-            .runtime_arg_schema = {.runtime_arg_names = writer_runtime_arg_names},
-            // BRISC on NOC 0 (neither the reader nor the writer default).
-            .hw_config =
-                DataMovementHardwareConfig{
-                    .config_1xx =
-                        DataMovementHardwareConfig::DataMovement1XXConfig{
-                            .processor = DataMovementProcessor::RISCV_0,
-                            .noc = NOC::RISCV_0_default,
-                        },
-                },
-        });
-    }
+    kernels.push_back(KernelSpec{
+        .unique_id = WRITER_0,
+        .source = "ttnn/cpp/ttnn/operations/experimental/quasar/grid_sample/device/kernels/dataflow/"
+                  "writer_grid_sample_nearest_sharded.cpp",
+        .compiler_options = {.defines = writer_defines},
+        .scratchpad_bindings = writer_scratchpads(FILL_0, GRID_STICK_0),
+        .tensor_bindings = writer_tensor_bindings,
+        .compile_time_args = writer_compile_time_args,
+        .runtime_arg_schema = {.runtime_arg_names = writer_runtime_arg_names},
+        // BRISC on NOC 0 (neither the reader nor the writer default).
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0,
+                        .noc = NOC::RISCV_0_default,
+                    },
+            },
+    });
 
     if (enable_split_reader) {
-        Group<DFBBinding> writer1_dfb_bindings;
-        if (is_sharded) {
-            append(writer1_dfb_bindings, shared_dfb_bindings(GRID_0, "grid", false));
-        } else {
-            append(writer1_dfb_bindings, self_loop_bindings(GRID_1, "grid"));
-        }
-        append(writer1_dfb_bindings, shared_dfb_bindings(FILL, "fill", false));
-        append(writer1_dfb_bindings, shared_dfb_bindings(OUT_DFB, "out", false));
         auto writer1_compile_time_args = writer_compile_time_args;
         writer1_compile_time_args["reader_id"] = 1U;
         kernels.push_back(KernelSpec{
@@ -258,7 +159,7 @@ ttnn::device_operation::ProgramArtifacts GridSampleNearestProgramFactory::create
             .source = "ttnn/cpp/ttnn/operations/experimental/quasar/grid_sample/device/kernels/dataflow/"
                       "writer_grid_sample_nearest_sharded.cpp",
             .compiler_options = {.defines = writer_defines},
-            .dfb_bindings = std::move(writer1_dfb_bindings),
+            .scratchpad_bindings = writer_scratchpads(FILL_1, GRID_STICK_1),
             .tensor_bindings = writer_tensor_bindings,
             .compile_time_args = std::move(writer1_compile_time_args),
             .runtime_arg_schema = {.runtime_arg_names = writer_runtime_arg_names},
@@ -326,7 +227,7 @@ ttnn::device_operation::ProgramArtifacts GridSampleNearestProgramFactory::create
     ProgramSpec spec{
         .name = "grid_sample_nearest",
         .kernels = std::move(kernels),
-        .dataflow_buffers = std::move(dfbs),
+        .scratchpads = std::move(scratchpads),
         .tensor_parameters =
             {
                 TensorParameter{.unique_id = INPUT, .spec = input_mesh_tensor.tensor_spec()},
