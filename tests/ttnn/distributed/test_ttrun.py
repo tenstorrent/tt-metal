@@ -16,6 +16,7 @@ from unittest.mock import patch
 import pytest
 from click.testing import CliRunner
 
+from ttnn.distributed.tt_run import _LOGGED_ONCE
 from ttnn.distributed.ttrun import (
     main,
     parse_binding_config,
@@ -66,7 +67,7 @@ def _no_rank_wrapper(monkeypatch):
     monkeypatch.setattr(ttrun_module, "find_tt_run_rank_executable", lambda: None)
     monkeypatch.setattr(ttrun_module, "find_tt_run_guard_executable", lambda: None)
     monkeypatch.delenv("TT_RUN_STOP_GRACE_S", raising=False)
-    ttrun_module._LOGGED_ONCE.clear()  # each test sees the TCP choice's messages
+    _LOGGED_ONCE.clear()  # each test sees the TCP choice's messages
 
 
 def _require_built(path, name):
@@ -3346,14 +3347,13 @@ class TestRoceTransport:
         (sys_ / "mlx5_0" / "ports" / "1" / "state").write_text("1: DOWN\n")
         assert detect() is None
 
-    def test_notify_mode_keeps_the_job_on_tcp(self, monkeypatch):
+    def test_notify_mode_keeps_the_job_on_tcp(self):
         from ttnn.distributed import ttrun as m
 
-        monkeypatch.setattr(m, "ON_PEER_EXIT", "notify")
         a, b = self._rdma(m)
         with a, b:
-            assert m.Transport.resolve("auto") == m.TcpTransport()
-            t, warned = self._warned(lambda: m.Transport.resolve("roce"))
+            assert m.Transport.resolve("auto", on_peer_exit="notify") == m.TcpTransport()
+            t, warned = self._warned(lambda: m.Transport.resolve("roce", on_peer_exit="notify"))
         assert t == m.TcpTransport() and "on-peer-exit notify" in warned, warned
 
     @pytest.mark.parametrize("choice", ["auto", "roce"])
