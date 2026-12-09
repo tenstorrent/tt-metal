@@ -454,8 +454,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     const bool k_uses_batch_chain = ring_joint::uses_shared_k_batch_chain(gqa_grouped_kv, NHK);
     const bool use_head_chain =
         ring_joint::uses_v_head_chain(args.kv_chains, gqa_grouped_kv, /*v_shares_k_buffer=*/false);
-    // GQA: units in (K/V head, Q block, query head of the group) order, so a core's consecutive units are the group's
-    // query heads on one Q block and the reader streams each kept K/V piece once for all of them. 1 for MHA.
+    // GQA: (K/V head, Q block, query head) unit order, so the reader streams each kept K/V piece once per group.
     const uint32_t gqa_group = NH / NHK;
     TT_FATAL(gqa_group == 1 || !balancing.on, "SparseRingSDPA: GQA runs without load balancing");
 
@@ -1524,7 +1523,6 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         {"plan_header_words", plan_header_words},
         // Group delivery by multicast (see group_mcast above).
         {"group_mcast", group_mcast ? 1u : 0u},
-        // Head-group K/V chains (args.kv_chains).
         {"kv_chains", use_head_chain ? 1u : 0u},
         // Query heads per K/V head, the innermost unit order (see gqa_group above).
         {"gqa_group", gqa_group},

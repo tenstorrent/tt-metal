@@ -388,9 +388,8 @@ def test_balance_perf(bench, results_file, rows, structure, pooled):
     time_mask(bench, results_file, rows, make, FAMILY_K_CHUNK, pooled, structure=f"balance_{structure}")
 
 
-# Local-window attention with a few global queries: every query block keeps the key blocks within WINDOW_TOKENS of it
-# (in sequence order), and the last GLOBAL_TOKENS queries of the sequence (on the last device) keep every key.
-# LOCAL_ROWS rows per device, LOCAL_HEADS query heads per device, LOCAL_KV_HEADS K / V heads under GQA.
+# Each query block keeps the key blocks within WINDOW_TOKENS of it; with the global queries, the sequence's last
+# GLOBAL_TOKENS queries keep every key.
 LOCAL_ROWS = 16384
 LOCAL_HEADS, LOCAL_KV_HEADS = 8, 2
 WINDOW_TOKENS = 1024
@@ -410,8 +409,6 @@ LOCAL_VARIANTS = {
 
 
 class LocalBench:
-    """Inputs of the local-window shape, uploaded once; K / V both per query head (MHA) and per K / V head (GQA)."""
-
     def __init__(self, rt):
         self.rt = rt
         self.geo = {b: Geometry(LOCAL_ROWS, LOCAL_ROWS * MESH_CONFIG.sp_size, 256, block=b) for b in (64, 128)}
@@ -429,8 +426,7 @@ class LocalBench:
         self.kv_mha = tuple(case._upload(x.repeat_interleave(case.group, dim=1), case.seq_dims) for x in (k, v))
 
     def mask(self, block, glob):
-        """[S, H, nb_pad, S * nb_pad] window mask; with glob, the last device's last GLOBAL_TOKENS queries keep every
-        block."""
+        """[S, H, nb_pad, S * nb_pad] window mask."""
         geo, S, H = self.geo[block], MESH_CONFIG.sp_size, self.case.H
         nb, nb_pad = geo.nb(), geo.nb_pad()
         w = WINDOW_TOKENS // block
@@ -488,8 +484,6 @@ def local_bench(runtime):
 
 @pytest.mark.parametrize("variant", list(LOCAL_VARIANTS))
 def test_local_window_perf(local_bench, results_file, variant):
-    """Local-window attention, with or without global queries: MHA with K/V chains against no chains, 128-token
-    blocks, GQA and smaller K pieces."""
     fn, tensors = local_bench.call(variant)
     try:
         times = traced_ms(local_bench.rt.mesh_device, fn)

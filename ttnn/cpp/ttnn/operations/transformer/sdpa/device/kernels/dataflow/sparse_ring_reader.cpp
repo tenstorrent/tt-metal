@@ -350,8 +350,7 @@ void kernel_main() {
     }();
 
     constexpr uint32_t q_heads_per_k = NH / NHK;
-    // GQA: units in (K/V head, Q block, query head) order; a head segment is one K/V head's units, which share every
-    // streamed piece. 1 for MHA (segments by query head).
+    // GQA unit order is (K/V head, Q block, query head); 1 for MHA.
     constexpr uint32_t gqa_group = get_named_compile_time_arg_val("gqa_group");
     static_assert(gqa_group == q_heads_per_k, "GQA groups are the K/V heads' query heads");
     static_assert(gqa_group == 1 || (!enable_kv_chains && !balance && !use_zigzag_balancing), "GQA runs unchained");
