@@ -134,3 +134,16 @@ Mine: 10 s seed 44 sign f8, leaves f24, the seed 44 sheet, and 8 s seed 44 corne
    commit; rerun the two tests; `$TTP_RUN_DIR/ponytail.json` on that head; `ttp checks --target origin/ltx-rt`;
    `ttp push --detach`; `ttp note "landed: <sha> ..."`.
 2. One note to sulphur (questions first), then result.json.
+
+## Landed (22:39 EST) and the note to sulphur (22:40 EST)
+- Land branch `ttp/t1572-erosmax-chroma-ramp-trim-a-dither-that-r-land` = 5c9369c8e26e + one commit
+  14036f3c9c2fbe6a4714c31fae2e84a71e4cf26c (squash of 828ec9e4c52e and fe7fa82d5d38, same models tree as
+  fe7fa82d5d38). `ttp checks --target origin/ltx-rt`: 4 checks passed on it. `ttp push --detach` pushed it:
+  origin/ltx-rt = 14036f3c9c2fbe6a4714c31fae2e84a71e4cf26c (ls-remote). Marker
+  tt-project/state/pushes/t1572-20261209-033747-3230965.json. The tip had not moved (no rebase, no rerun of rows).
+- ponytail.json in run 5960 names that head, verdict pass.
+- `landed:` note written; `ttp obligation progress` and `receipt` on o569 recorded.
+- Note to sulphur: 1de5d73014a30912 (3528 characters): the two stride questions, the rows, the commit, the
+  per-request trim-off is theirs to drop on a tree with it, the two findings on the hold (luma moves by 1-2 grey
+  levels through its match mask; one-code Cb step per luma band), the unsent commit-read findings on 5c9369c8e26e.
+- Left: result.json only. Follow-up 16402 (a one-layer request key) is not needed for this fault.
