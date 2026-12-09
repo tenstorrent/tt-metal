@@ -277,3 +277,23 @@ Later in run 6030 (01:00 EST 12-09):
   Wait check now: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/6030/bean1542d.rc`.
 - To check at the wake: the size of the box folder (the coordinator's limit is 150 G; weights about 140 G
   plus the environment).
+
+## State (2026-12-09 10:00 EST, run 6300): read after Quad's chip resets; the render is in its decode
+
+Coordinator update of 09:53 EST 12-09: Quad reset chips on yyz2-c21u08 at 09:24-09:26 and 09:45 EST (host not
+rebooted); one read-only look ordered. Looks at 09:56 EST (ssh, read-only: `bin/status1542.sh`, `ps`, `/proc`):
+- Process alive: pid 2445088 (`ref1542.py --stage run`), nice 19, 71 threads, 24 busy (11982 CPU ticks in 5 s),
+  RSS 152 GB, peak 174 GB. Host up 10 h 11 min (no reboot since the 00:56 EST start), 1-minute load 27.0.
+- All 4 forwards kept: forward 1 03:16, 2 05:22, 3 07:31, 4 09:34 EST (about 125 min each; `forward03.pt` written
+  14:34:01 UTC, x std 0.8306 after forward 4). Since 09:34 EST the pipeline is in the CPU VAE decode; no frame
+  and no DONE yet.
+- Folder 139 G (limit 150 G), /mnt/raid 164 G free (lane task 1593's files took the rest; 100 G must stay free).
+- Chain `bean1542d` (run dir 6030) still runs and needs no change: it looks every 4 minutes, ends with
+  `started/FAILED` when the process is gone without an exit code on 4 looks, and fetches the clip otherwise.
+  If the decode dies, the forwards are on disk: `ref1542.py` has a replay stage for "a run killed in its decode"
+  (see its `--stage` help) instead of a new 8 h render.
+
+Wait check (unchanged): `tt-project/harness/bin/ttp detach --check tt-project/state/runs/6030/bean1542d.rc`.
+Next step at the wake: as in the 00:54 EST section (`started/fetched`: steps 2 and 3, the framing update with
+`read1542.py`, the reply to sulphur ab375718822603d0, box folder removed with the undo of ledger entry 8476 and
+the entry closed, o569 receipt; `FAILED`/`DEADLINE`: read the marker and the logs first).
