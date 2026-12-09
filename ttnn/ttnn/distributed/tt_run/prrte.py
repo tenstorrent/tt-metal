@@ -19,6 +19,32 @@ from typing import List, Optional, Tuple
 from loguru import logger
 
 
+def has_mca_param(mpi_args: List[str], param_name: str) -> bool:
+    """Return True if --mca/-mca specifies a given MCA parameter."""
+    i = 0
+    while i < len(mpi_args):
+        arg = mpi_args[i]
+
+        if arg in ("--mca", "-mca"):
+            if i + 1 < len(mpi_args):
+                mca_key = mpi_args[i + 1]
+                if mca_key == param_name or mca_key.startswith(f"{param_name}="):
+                    return True
+                i += 3
+                continue
+            i += 1
+            continue
+
+        if arg.startswith("--mca=") or arg.startswith("-mca="):
+            mca_key = arg.split("=", 1)[1]
+            if mca_key == param_name or mca_key.startswith(f"{param_name}="):
+                return True
+
+        i += 1
+
+    return False
+
+
 def is_mpi_launcher(executable: str) -> bool:
     return os.path.basename(executable).startswith(("mpirun", "prterun", "mpiexec"))
 

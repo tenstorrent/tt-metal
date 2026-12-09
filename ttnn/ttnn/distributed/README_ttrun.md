@@ -13,6 +13,11 @@ Use `tt-run --stop-grace SECONDS` to set the shutdown grace (default 120 seconds
 The launcher passes the resolved grace intervals as command arguments. See the
 [native launcher tools guide](../../../tools/scaleout/README_tt_run_rank.md) for direct invocation.
 
+The CLI in [ttrun.py](ttrun.py) builds the two launch phases. Each phase uses
+[launcher.py](tt_run/launcher.py) to start one job, supervise its processes and signals, and collect its exit status.
+[guard.py](tt_run/guard.py) exchanges reports with the native guard. Python callers can continue importing
+`run_launcher` and `LaunchedJob` from `ttnn.distributed.ttrun`.
+
 ## Auto allocation mode (Mesh Graph Descriptor)
 
 In auto allocation mode (new mode), you provide **exactly one** mesh-graph input:
