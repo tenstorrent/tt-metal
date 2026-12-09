@@ -61,3 +61,23 @@ Symbols: `block_pages = min(max x pages per core, floor(L1_BUDGET_BYTES / (PAGE_
 Footprint: page_replicate `2 * 8 * 2048 = 32 KiB` (bf16 TILE), `64 KiB` (fp32 TILE); tile_gather `11 * slot` = 22.5 KiB (bf16) / 45 KiB (fp32 / int32).
 
 Data movement: page_replicate reads each x page once per core whose unit range touches it (`<= num_x_pages + num_cores` reads), writes each out page once. tile_gather reads at most 9 x tiles per out tile (cached across neighbours), writes each out page once (or once per row band).
+
+## Refinement 2: sharded x / out
+
+Sharded buffers are addressed through `TensorAccessor` (its compile-time args carry the shard spec; the cache key
+holds the full memory configs). Three changes to the page_replicate footprint and plans; the two other regimes are
+unchanged.
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_pages` (page_replicate, spread / shard-stationary) | `depth * block_pages`, slot = `round_up(max(x row, widened out row or x stick when the writer widens, x_row_pages * x_seg_stride if > 1, out_row_pages * out_seg_stride if > 1), max(DRAM, L1 align))`; `depth` = `PAGE_BUFFER_DEPTH` (1 under L1 pressure) | as Refinement 1 | as Refinement 1, plus `W (ROW_MAJOR width-cut shard): spans → x_row_pages pages at an aligned pitch, compacted / spread in place` | `x.dtype` | `gen_repeat_page_reader` | `gen_repeat_page_writer` | as Refinement 1 | A row spanning several shard pages is staged, compacted and spread inside the same slot (no staging CB). |
+| (none) page_replicate_sharded_out | 0 | — | out pages: the resident out shard itself is the destination | — | `gen_repeat_shard_gather` (NCRISC + BRISC, half of every shard each) | — | — | Zero-copy: the x pages are read straight into the out shard's L1 slots. No CB exists. |
+
+Wide ROW_MAJOR plans (widened-stick CB > `LIVE_L1_CHECK_BYTES` = 256 KiB) size the CB to the L1 free at dispatch
+(CB base up to the lowest L1 buffer) instead of `L1_BUDGET_BYTES`, falling back to the writer widening (slot = one x
+stick) and then to one slot set.
+
+Data movement (sharded out, gather): every out page is written exactly once, by a NoC read into its own core; each
+x page is read once per out page that repeats it (`rep_w` reads per ROW_MAJOR out row). No DRAM crossings when x and
+out are both L1-sharded. Shard-stationary (x height-sharded in L1 on <= 8 shards): x pages are read locally by
+their own core, then stored as in Refinement 1.

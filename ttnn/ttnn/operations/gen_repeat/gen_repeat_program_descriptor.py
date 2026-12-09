@@ -39,6 +39,9 @@ KERNEL_DIR = Path(__file__).parent / "kernels"
 REPEAT_BUFFER_DEPTH = 1
 # L1 the model leaves to the op on every core (BB-05).
 L1_BUDGET_BYTES = 1347776
+# page_replicate, ROW_MAJOR: a plan whose stick CB would take more than this sizes it to the L1 free at dispatch
+# (below the lowest L1 buffer) rather than to L1_BUDGET_BYTES, falling back to widening on write and a single slot.
+LIVE_L1_CHECK_BYTES = 256 * 1024
 # Upper bound on block_width_tiles; None means the L1 cap alone.
 MAX_BLOCK_WIDTH_TILES = None
 # Upper bound on active cores; None means the full compute-with-storage grid.
@@ -47,6 +50,26 @@ MAX_NUM_CORES = None
 PAGE_BUFFER_DEPTH = 2
 # page_replicate: upper bound on x pages per block; None means the L1 cap alone.
 MAX_PAGE_BLOCK = 8
+# page_replicate, ROW_MAJOR reps[-1] > 1: the writer stores the x stick reps[-1] times at its offsets in the out (parked
+# off: measured no faster than the L1 widen on the Refinement 2 shapes; a live knob for a write-bound case)
+# page (no widened copy in L1) whenever those offsets keep the out buffer's NoC alignment.
+WIDEN_ON_WRITE = False
+# page_replicate with an out sharded in L1: every out core fills its own shards in place by reading the x pages
+# they repeat (gen_repeat_shard_gather.cpp) instead of the split reader + writer storing over the NoC.
+SHARD_GATHER = True
+# ... while it stays balanced: a gather RISC's reads <= GATHER_BALANCE x the units a core of the spread split gets
+# (a few small out shards are filled faster by the whole grid storing into them), or always once the out holds at
+# least GATHER_MIN_BYTES (the grid storing into a few shard cores then makes them a write hotspot).
+GATHER_BALANCE = 4
+GATHER_MIN_BYTES = 256 * 1024
+# Data-movement RISCs the sharded-out gather spreads every shard's pages over (1: NCRISC; 2: NCRISC + BRISC).
+GATHER_RISCS = 2
+# page_replicate: a height-sharded L1 x is worked on by its own shard cores (local reads, no read hotspot).
+SHARD_STATIONARY = True
+# ... when x sits on at most this many shards (more shards are no read hotspot; the whole grid is faster) and, for a
+# ROW_MAJOR x, is at least STATIONARY_MIN_RM_BYTES (small sticks: per-stick costs favour more cores).
+STATIONARY_MAX_SHARDS = 8
+STATIONARY_MIN_RM_BYTES = 64 * 1024
 # tile_gather: upper bound on the row bands an out tile is split into (1, 2 or 4) to spread a
 # few out tiles over more cores; the plan uses the largest that keeps units <= cores.
 MAX_GATHER_ROW_PARTS = 4
@@ -54,6 +77,7 @@ MAX_GATHER_ROW_PARTS = 4
 REGIME = "column_split_row_broadcast"
 REGIME_PAGES = "page_replicate"
 REGIME_GATHER = "tile_gather"
+REGIME_SHARD_GATHER = "page_replicate_sharded_out"
 
 CB_REPEAT_TILES = 0
 CB_PAGES = 0
@@ -153,6 +177,7 @@ def merge_page_dims(dims, reps):
 
 def _cache_key(input_tensor, output_tensor, in_shape, reps):
     device = input_tensor.device()
+    live = _live_cb_budget(input_tensor, in_shape, reps)
     grid = device.compute_with_storage_grid_size()
     in_mc = input_tensor.memory_config()
     out_mc = output_tensor.memory_config()
@@ -163,17 +188,27 @@ def _cache_key(input_tensor, output_tensor, in_shape, reps):
         input_tensor.layout,
         tuple(input_tensor.tile.tile_shape),
         tuple(input_tensor.tile.face_shape),
+        live,  # the free L1 a wide ROW_MAJOR plan is sized to (None: not consulted)
         str(in_mc),  # placement incl. shard spec: sharded TensorAccessor args are compile-time
         str(out_mc),
         _device_key(device),
         (grid.x, grid.y),
         REPEAT_BUFFER_DEPTH,
         L1_BUDGET_BYTES,
+        LIVE_L1_CHECK_BYTES,
         MAX_BLOCK_WIDTH_TILES,
         MAX_NUM_CORES,
         PAGE_BUFFER_DEPTH,
         MAX_PAGE_BLOCK,
         MAX_GATHER_ROW_PARTS,
+        SHARD_STATIONARY,
+        WIDEN_ON_WRITE,
+        SHARD_GATHER,
+        GATHER_BALANCE,
+        GATHER_MIN_BYTES,
+        GATHER_RISCS,
+        STATIONARY_MAX_SHARDS,
+        STATIONARY_MIN_RM_BYTES,
     )
 
 
@@ -326,6 +361,7 @@ class PagePlan:
     all_cores: object
     core_ranges: tuple  # ((CoreCoord, unit_first, unit_count, page_first, page_count), ...)
     dims: tuple  # merged ((D_k, R_k), ...) of the x page grid
+    units: int  # (x page, repetition) work units
     rep_total: int
     rep_w: int  # ROW_MAJOR stick widening (1 for TILE)
     x_page_size: int
@@ -336,6 +372,7 @@ class PagePlan:
     block_pages: int
     buffer_depth: int
     widen_by_noc: int
+    write_reps: int  # > 1: the writer stores each x stick this many times along the out row (no L1 widening)
     x_row_pages: int  # pages one ROW_MAJOR row spans (a width-cut shard), 1 else
     x_seg_bytes: int
     x_seg_stride: int
@@ -350,6 +387,24 @@ def _noc_alignment(tensor):
     return int(ttnn.get_l1_alignment())
 
 
+def _live_cb_budget(input_tensor, in_shape, reps):
+    """L1 free for CBs at dispatch (from the CB base up to the lowest L1 buffer), for a ROW_MAJOR call whose
+    widened-stick CB would take more than LIVE_L1_CHECK_BYTES; None otherwise (small plans skip the buffer list)."""
+    if input_tensor.layout != ttnn.ROW_MAJOR_LAYOUT:
+        return None
+    out_stick = int(in_shape[-1]) * int(reps[-1]) * int(input_tensor.element_size())
+    if PAGE_BUFFER_DEPTH * out_stick < LIVE_L1_CHECK_BYTES:
+        return None
+    device = input_tensor.device()
+    info = ttnn._ttnn.reports.get_device_info(device)
+    base = int(info.address_at_first_l1_cb_buffer)
+    lowest = None
+    for buf in ttnn._ttnn.reports.get_buffers(device):
+        if buf.buffer_type == ttnn.BufferType.L1 and int(buf.address) >= base:
+            lowest = int(buf.address) if lowest is None else min(lowest, int(buf.address))
+    return int(info.cb_limit) if lowest is None else lowest - base
+
+
 def _row_segments(tensor, row_bytes):
     """(pages per row, bytes of a full page, aligned slot pitch of a page) of a ROW_MAJOR row of row_bytes.
 
@@ -359,6 +414,41 @@ def _row_segments(tensor, row_bytes):
     if tensor.layout != ttnn.ROW_MAJOR_LAYOUT or not tensor.is_sharded() or page_bytes >= row_bytes:
         return 1, row_bytes, row_bytes
     return _div_up(row_bytes, page_bytes), page_bytes, _round_up(page_bytes, _noc_alignment(tensor))
+
+
+def _shard_stationary_split(input_tensor, num_x_pages, rep_total):
+    """page_replicate split of a height-sharded L1 x: every shard's core takes the units of its own pages, so the
+    reads are local and the shard cores are not a read hotspot for the whole grid. None when x is not cut that way
+    (its shards are not contiguous runs of x pages)."""
+    mc = input_tensor.memory_config()
+    spec = mc.shard_spec
+    if mc.memory_layout != ttnn.TensorMemoryLayout.HEIGHT_SHARDED or mc.buffer_type != ttnn.BufferType.L1:
+        return None
+    if spec is None or int(spec.shape[1]) != int(input_tensor.padded_shape[-1]):
+        return None
+    if input_tensor.layout == ttnn.TILE_LAYOUT:
+        tile_h, tile_w = (int(v) for v in input_tensor.tile.tile_shape)
+        pages_per_shard = (int(spec.shape[0]) // tile_h) * _div_up(int(spec.shape[1]), tile_w)
+    else:
+        pages_per_shard = int(spec.shape[0])
+    if pages_per_shard < 1:
+        return None
+    num_shards = _div_up(num_x_pages, pages_per_shard)
+    if num_shards > STATIONARY_MAX_SHARDS:
+        return None
+    if input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT:
+        if num_x_pages * int(input_tensor.buffer_aligned_page_size()) < STATIONARY_MIN_RM_BYTES:
+            return None
+    cores = ttnn.corerange_to_cores(spec.grid, row_wise=spec.orientation == ttnn.ShardOrientation.ROW_MAJOR)
+    ranges = []
+    for k, core in enumerate(cores):
+        page_first = k * pages_per_shard
+        if page_first >= num_x_pages:
+            break
+        pages = min(pages_per_shard, num_x_pages - page_first)
+        ranges.append((core, page_first * rep_total, pages * rep_total))
+    used = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core, _, _ in ranges])
+    return len(ranges), used, ranges
 
 
 def _make_page_plan(input_tensor, output_tensor, in_shape, reps) -> PagePlan:
@@ -389,7 +479,8 @@ def _make_page_plan(input_tensor, output_tensor, in_shape, reps) -> PagePlan:
     num_x_pages = _prod(d for d, _ in dims)
     rep_total = _prod(r for _, r in dims)
     units = num_x_pages * rep_total
-    num_cores, all_cores, unit_ranges = _grid_split(device, units)
+    stationary = _shard_stationary_split(input_tensor, num_x_pages, rep_total) if SHARD_STATIONARY else None
+    num_cores, all_cores, unit_ranges = stationary if stationary else _grid_split(device, units)
 
     core_ranges = []
     max_pages = 0
@@ -402,16 +493,35 @@ def _make_page_plan(input_tensor, output_tensor, in_shape, reps) -> PagePlan:
 
     x_row_pages, x_seg_bytes, x_seg_stride = _row_segments(input_tensor, x_page_bytes)
     out_row_pages, out_seg_bytes, out_seg_stride = _row_segments(output_tensor, out_page_bytes)
-    slot_bytes = _round_up(
-        max(out_page_bytes, x_page_bytes, x_row_pages * x_seg_stride, out_row_pages * out_seg_stride, 1), align
-    )
-    block_cap = L1_BUDGET_BYTES // (PAGE_BUFFER_DEPTH * slot_bytes)
+    can_widen_on_write = rep_w > 1 and out_row_pages == 1 and x_page_bytes % _noc_alignment(output_tensor) == 0
+    budget = L1_BUDGET_BYTES
+    live = _live_cb_budget(input_tensor, in_shape, reps)
+    if live is not None:
+        budget = min(budget, live)
+
+    # Bytes a row occupies when staged page by page at an aligned pitch (only a width-cut shard has > 1 page).
+    x_staged = x_row_pages * x_seg_stride if x_row_pages > 1 else 0
+    out_staged = out_row_pages * out_seg_stride if out_row_pages > 1 else 0
+
+    def slot_for(write_reps):
+        widened_bytes = out_page_bytes if write_reps == 1 else x_page_bytes
+        return _round_up(max(widened_bytes, x_page_bytes, x_staged, out_staged, 1), align)
+
+    # Preferred plan first; under L1 pressure the stick is widened by the writer (one x stick per slot), then the
+    # CB drops to a single slot set.
+    plans = [(rep_w if WIDEN_ON_WRITE and can_widen_on_write else 1, PAGE_BUFFER_DEPTH)]
+    if can_widen_on_write:
+        plans.append((rep_w, PAGE_BUFFER_DEPTH))
+    plans += [(w, 1) for w, _ in list(plans)]
+    for write_reps, depth in plans:
+        slot_bytes = slot_for(write_reps)
+        block_cap = budget // (depth * slot_bytes)
+        if block_cap >= 1:
+            break
+    else:
+        raise ValueError(f"gen_repeat: a slot of {slot_bytes} B exceeds the free L1 of {budget} B")
     if MAX_PAGE_BLOCK is not None:
         block_cap = min(block_cap, int(MAX_PAGE_BLOCK))
-    if block_cap < 1:
-        raise ValueError(
-            f"gen_repeat: {PAGE_BUFFER_DEPTH} slots of {slot_bytes} B exceed the L1 budget of {L1_BUDGET_BYTES} B"
-        )
     block_pages = max(1, min(max_pages, block_cap))
 
     return PagePlan(
@@ -420,6 +530,7 @@ def _make_page_plan(input_tensor, output_tensor, in_shape, reps) -> PagePlan:
         all_cores=all_cores,
         core_ranges=tuple(core_ranges),
         dims=tuple(dims),
+        units=units,
         rep_total=rep_total,
         rep_w=rep_w,
         x_page_size=x_page_size,
@@ -428,8 +539,9 @@ def _make_page_plan(input_tensor, output_tensor, in_shape, reps) -> PagePlan:
         out_page_bytes=out_page_bytes,
         slot_bytes=slot_bytes,
         block_pages=block_pages,
-        buffer_depth=PAGE_BUFFER_DEPTH,
+        buffer_depth=depth,
         widen_by_noc=int(x_page_bytes % int(ttnn.get_l1_alignment()) == 0),
+        write_reps=write_reps,
         x_row_pages=x_row_pages,
         x_seg_bytes=x_seg_bytes,
         x_seg_stride=x_seg_stride,
@@ -454,7 +566,7 @@ def _build_page_descriptor(plan: PagePlan, input_tensor, output_tensor) -> ttnn.
         plan.x_page_size,
         plan.x_page_bytes,
         plan.slot_bytes,
-        plan.rep_w,
+        plan.rep_w // plan.write_reps,  # the reader widens only what the writer does not
         plan.widen_by_noc,
         plan.x_row_pages,
         plan.x_seg_bytes,
@@ -474,6 +586,7 @@ def _build_page_descriptor(plan: PagePlan, input_tensor, output_tensor) -> ttnn.
         plan.out_row_pages,
         plan.out_seg_bytes,
         plan.out_seg_stride,
+        plan.write_reps,
     ]
     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
@@ -508,6 +621,128 @@ def _build_page_descriptor(plan: PagePlan, input_tensor, output_tensor) -> ttnn.
         config=ttnn.WriterConfigDescriptor(),
     )
     return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=[cb_pages])
+
+
+# ---------------------------------------------------------------------------
+# page_replicate, sharded out: out-stationary gather into the resident shards
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ShardGatherPlan:
+    regime: str
+    num_cores: int
+    all_cores: object
+    core_ranges: tuple  # ((CoreCoord, shard_first, shard_step, shard_count), ...)
+    dims: tuple
+    x_page_size: int
+    out_page_size: int
+    stick_bytes: int
+    rep_w: int
+    num_parts: int  # data-movement RISCs per core
+
+
+def _out_shards(output_tensor):
+    """((core, shard_first, shard_step, shard_count), ...) of an out sharded in L1: the shard ids (row-major over the
+    shard grid of the distribution spec) each core holds."""
+    mc = output_tensor.memory_config()
+    nd = mc.nd_shard_spec
+    shard_shape = [int(d) for d in nd.shard_shape]
+    shape = [int(d) for d in output_tensor.padded_shape]
+    while len(shape) > len(shard_shape):  # a lower-rank spec folds the leading dims into its first one
+        shape[1] *= shape[0]
+        shape.pop(0)
+    shape = [1] * (len(shard_shape) - len(shape)) + shape
+    if output_tensor.layout == ttnn.TILE_LAYOUT:
+        tile_h, tile_w = (int(v) for v in output_tensor.tile.tile_shape)
+        shape[-2], shape[-1] = _round_up(shape[-2], tile_h), _round_up(shape[-1], tile_w)
+    counts = [_div_up(t, d) for t, d in zip(shape, shard_shape)]
+    num_shards = _prod(counts)
+    row_wise = nd.orientation == ttnn.ShardOrientation.ROW_MAJOR
+    if "GRID_2D" in str(nd.shard_distribution_strategy):
+        rows, cols = _prod(counts[:-1]), counts[-1]
+        start = list(nd.grid.ranges())[0].start
+        out = []
+        for r in range(rows):
+            for c in range(cols):
+                dx, dy = (c, r) if row_wise else (r, c)
+                out.append((ttnn.CoreCoord(start.x + dx, start.y + dy), r * cols + c, 1, 1))
+        return out
+    cores = ttnn.corerange_to_cores(nd.grid, row_wise=row_wise)
+    step = len(cores)
+    return [(core, k, step, _div_up(num_shards - k, step)) for k, core in enumerate(cores) if k < num_shards]
+
+
+def _out_pages_per_shard(output_tensor):
+    shard_shape = [int(d) for d in output_tensor.memory_config().nd_shard_spec.shard_shape]
+    if output_tensor.layout == ttnn.TILE_LAYOUT:
+        tile_h, tile_w = (int(v) for v in output_tensor.tile.tile_shape)
+        lead = _prod(shard_shape[:-2]) if len(shard_shape) > 2 else 1
+        h = shard_shape[-2] if len(shard_shape) > 1 else 1
+        return lead * _div_up(h, tile_h) * _div_up(shard_shape[-1], tile_w)
+    return _prod(shard_shape[:-1]) if len(shard_shape) > 1 else 1
+
+
+def _shard_gather_eligible(page_plan, input_tensor, output_tensor):
+    mc = output_tensor.memory_config()
+    if not SHARD_GATHER or not mc.is_sharded() or mc.buffer_type != ttnn.BufferType.L1 or mc.nd_shard_spec is None:
+        return False
+    if page_plan.x_row_pages != 1 or page_plan.out_row_pages != 1:
+        return False
+    if input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT and page_plan.rep_w > 1:
+        # The stick lands at offsets c * stick in the out page: they must keep the NoC alignment of both buffers.
+        align = max(_noc_alignment(input_tensor), _noc_alignment(output_tensor))
+        if page_plan.x_page_bytes % align or page_plan.out_page_size % align:
+            return False
+    if output_tensor.buffer_num_pages() * page_plan.out_page_size >= GATHER_MIN_BYTES:
+        return True
+    grid = output_tensor.device().compute_with_storage_grid_size()
+    spread_units = _div_up(page_plan.units, min(page_plan.units, grid.x * grid.y))
+    gather_reads = max(count for _, _, _, count in _out_shards(output_tensor)) * _out_pages_per_shard(output_tensor)
+    return gather_reads * page_plan.rep_w <= GATHER_BALANCE * GATHER_RISCS * spread_units
+
+
+def _make_shard_gather_plan(page_plan, output_tensor) -> ShardGatherPlan:
+    shards = _out_shards(output_tensor)
+    all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core, _, _, _ in shards])
+    return ShardGatherPlan(
+        regime=REGIME_SHARD_GATHER,
+        num_cores=len(shards),
+        all_cores=all_cores,
+        core_ranges=tuple(shards),
+        dims=page_plan.dims,
+        x_page_size=page_plan.x_page_size,
+        out_page_size=page_plan.out_page_size,
+        stick_bytes=page_plan.x_page_bytes,
+        rep_w=page_plan.rep_w,
+        num_parts=max(1, min(2, int(GATHER_RISCS))),
+    )
+
+
+def _build_shard_gather_descriptor(plan: ShardGatherPlan, input_tensor, output_tensor) -> ttnn.ProgramDescriptor:
+    accessor_ct = ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()
+    accessor_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+    common = [input_tensor.buffer_address(), output_tensor.buffer_address()]
+    for d, r in plan.dims:
+        common.extend([d, r])
+    kernels = []
+    configs = (ttnn.ReaderConfigDescriptor, ttnn.WriterConfigDescriptor)
+    for part in range(plan.num_parts):
+        rt = ttnn.RuntimeArgs()
+        for core, first, step, count in plan.core_ranges:
+            rt[core.x][core.y] = [first, step, count]
+        ct = [plan.x_page_size, plan.out_page_size, plan.stick_bytes, plan.rep_w, len(plan.dims), plan.num_parts, part]
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "gen_repeat_shard_gather.cpp"),
+                core_ranges=plan.all_cores,
+                compile_time_args=ct + list(accessor_ct),
+                runtime_args=rt,
+                common_runtime_args=list(common),
+                config=configs[part](),
+            )
+        )
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[])
 
 
 # ---------------------------------------------------------------------------
@@ -628,6 +863,8 @@ def _get_plan(input_tensor, output_tensor, in_shape, reps, key=None):
             plan = _make_plan(input_tensor, in_shape, reps)
         elif regime == REGIME_PAGES:
             plan = _make_page_plan(input_tensor, output_tensor, in_shape, reps)
+            if _shard_gather_eligible(plan, input_tensor, output_tensor):
+                plan = _make_shard_gather_plan(plan, output_tensor)
         else:
             plan = _make_gather_plan(input_tensor, in_shape, reps)
         _PLAN_CACHE[key] = plan
@@ -638,6 +875,7 @@ _BUILDERS = {
     REGIME: _build_descriptor,
     REGIME_PAGES: _build_page_descriptor,
     REGIME_GATHER: _build_gather_descriptor,
+    REGIME_SHARD_GATHER: _build_shard_gather_descriptor,
 }
 
 
@@ -673,6 +911,16 @@ def plan_report(input_tensor, output_tensor, in_shape, reps) -> dict:
             "cores": [
                 {"core": (core.x, core.y), "role": "repeat", "start_tile_col": start, "core_w_tiles": w}
                 for core, start, w in plan.core_ranges
+            ],
+        }
+    if plan.regime == REGIME_SHARD_GATHER:
+        return {
+            "regime": plan.regime,
+            "num_cores": plan.num_cores,
+            "dims": plan.dims,
+            "cores": [
+                {"core": (core.x, core.y), "role": "shard gather", "shard_first": f, "shard_step": st, "shards": n}
+                for core, f, st, n in plan.core_ranges
             ],
         }
     if plan.regime == REGIME_PAGES:

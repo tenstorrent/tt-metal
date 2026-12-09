@@ -34,7 +34,10 @@ void kernel_main() {
     constexpr uint32_t out_row_pages = get_compile_time_arg_val(6);
     constexpr uint32_t out_seg_bytes = get_compile_time_arg_val(7);
     constexpr uint32_t out_seg_stride = get_compile_time_arg_val(8);
-    constexpr auto out_args = TensorAccessorArgs<9>();
+    // > 1: the slot holds one x stick and each out page gets it write_reps times along the row.
+    constexpr uint32_t write_reps = get_compile_time_arg_val(9);
+    constexpr uint32_t stick_bytes = out_page_bytes / write_reps;
+    constexpr auto out_args = TensorAccessorArgs<10>();
     static_assert(num_dims >= 1 && num_dims <= MAX_DIMS, "num_dims out of range");
 
     // Common args: x_addr, out_addr, R_tot, then per dim (D_k, R_k, S_k, D_k * S_k).
@@ -82,7 +85,12 @@ void kernel_main() {
             for (uint32_t p = 0; p < n; ++p) {
                 // Units of this x page in the core's range: up to the end of R or of the range.
                 while (units_left > 0) {
-                    if constexpr (out_row_pages == 1) {
+                    if constexpr (write_reps > 1) {
+                        const uint32_t page = base + jterm;
+                        for (uint32_t c = 0; c < write_reps; ++c) {
+                            noc_async_write(slot, out_accessor.get_noc_addr(page, c * stick_bytes), stick_bytes);
+                        }
+                    } else if constexpr (out_row_pages == 1) {
                         noc_async_write(slot, out_accessor.get_noc_addr(base + jterm), out_page_bytes);
                     } else {
                         const uint32_t first = (base + jterm) * out_row_pages;

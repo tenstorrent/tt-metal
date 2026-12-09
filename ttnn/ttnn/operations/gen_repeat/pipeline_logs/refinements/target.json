@@ -1,0 +1,19 @@
+{
+  "dtype": [
+    "BFLOAT16",
+    "FLOAT32",
+    "INT32",
+    "UINT32",
+    "UINT16",
+    "BFLOAT8_B"
+  ],
+  "layout": [
+    "TILE",
+    "ROW_MAJOR"
+  ],
+  "alignment": [
+    "tile_aligned",
+    "h_non_aligned",
+    "w_non_aligned"
+  ]
+}
