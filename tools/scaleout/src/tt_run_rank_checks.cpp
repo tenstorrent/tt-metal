@@ -165,10 +165,10 @@ bool RankHostChecks::required() {
 RankHostChecks::RankHostChecks(int rank, std::size_t world_size) :
     rank_(rank), local_(run_checks()), checks_(world_size), heard_(world_size), have_all_(world_size) {}
 
-bool RankHostChecks::on_peer(const std::string& what) {
+bool RankHostChecks::on_peer(const std::string& message) {
     int rank = -1, code = 0, used = 0;
-    if (std::sscanf(what.c_str(), "check %d %d %n", &rank, &code, &used) == 2) {
-        const std::string rest = what.substr(static_cast<size_t>(used));
+    if (std::sscanf(message.c_str(), "check %d %d %n", &rank, &code, &used) == 2) {
+        const std::string rest = message.substr(static_cast<size_t>(used));
         const size_t space = rest.find(' ');
         std::lock_guard<std::mutex> lock(mutex_);
         if (rank >= 0 && rank < static_cast<int>(checks_.size())) {
@@ -181,7 +181,7 @@ bool RankHostChecks::on_peer(const std::string& what) {
         heard_more_.notify_all();
         return true;
     }
-    if (std::sscanf(what.c_str(), "have-all %d", &rank) == 1) {
+    if (std::sscanf(message.c_str(), "have-all %d", &rank) == 1) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (rank >= 0 && rank < static_cast<int>(have_all_.size())) {
             have_all_[rank] = 1;
