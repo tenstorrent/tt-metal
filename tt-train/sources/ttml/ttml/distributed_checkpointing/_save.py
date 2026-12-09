@@ -428,6 +428,8 @@ def save(
             if not group.is_coordinator:
                 return None
             parts = [group.incoming(p, PlanPart) for p in gathered]
+            if trainable_only and not any(info.role == "param" for part in parts for info in part.infos):
+                raise CheckpointError("trainable_only: no parameter of the model requires a gradient")
             return group.outgoing(merge_plan_parts(parts), "the owner election")
 
         election = group.incoming(group.broadcast(group.phase("merging the plan parts", merge_parts)), Election)
