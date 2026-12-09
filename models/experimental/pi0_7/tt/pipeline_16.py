@@ -18,6 +18,7 @@ Sockets need one eager round before they can be captured, so build() runs everyt
 import os
 import time
 
+import torch
 import ttnn
 
 from models.experimental.pi0_7.tt.ttnn_pi07 import SUFFIX_ROWS, TtPi07
@@ -79,6 +80,24 @@ class Pi07Pipeline16:
             ttnn.copy(new[k], self.inp[k])
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(x0, ttnn.float32, layout=ttnn.TILE_LAYOUT), self.x_t)
 
+    def _prefix_inputs(self, images, tokens, state):
+        """Row 0's per-inference inputs only (masks / RoPE stay: same prompt padding as at build)."""
+        p = self.prefix
+        new = {
+            "pixels": p._pixels(images[0].float()),
+            "tokens": ttnn.from_torch(
+                tokens.to(torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.pmesh
+            ),
+            "state": TtPi07.upload(state.float()[:, None, None], self.pmesh),
+        }
+        for k, t in new.items():
+            ttnn.copy(t, self.inp[k])
+
+    def _noise(self, noise):
+        x0 = torch.zeros(1, 1, SUFFIX_ROWS, self.cfg.action_dim)
+        x0[:, 0, : self.cfg.action_horizon] = noise
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(x0, ttnn.float32, layout=ttnn.TILE_LAYOUT), self.x_t)
+
     # ------------------------------------------------------------ prefix row
     def _prefix_and_send(self):
         p = self.prefix
@@ -125,7 +144,12 @@ class Pi07Pipeline16:
             nc = KV_CONNS
             self.kv_socks.append(
                 [
-                    _pair(self.pmesh, ttnn.MeshCoordinate(0, c), m, [((w * nc + k, 9), (w * nc + k, 9)) for k in range(nc)])
+                    _pair(
+                        self.pmesh,
+                        ttnn.MeshCoordinate(0, c),
+                        m,
+                        [((w * nc + k, 9), (w * nc + k, 9)) for k in range(nc)],
+                    )
                     for w in (0, 1)
                 ]
             )
@@ -221,6 +245,36 @@ class Pi07Pipeline16:
         ttnn.synchronize_device(self.dmeshes[0])
         t_end = time.perf_counter()
         return (t_row0 - t) * 1000, (t_end - t) * 1000
+
+    def stream(self, inputs):
+        """Throughput mode: row 0 runs inference i+1 while row 1 denoises inference i.
+
+        inputs: list of (images, tokens, state, noise), with the prompt padding the pipeline was built with. Row 0's
+        K/V sends for i+1 wait until row 1 receives them at the start of i+1, and each mesh runs its queue in order,
+        so no buffer is overwritten while it is still read. Returns (actions per input, ms per inference after the
+        first result)."""
+        launch_rows1 = lambda: [
+            ttnn.execute_trace(m, t, cq_id=0, blocking=False) for m, t in zip(self.dmeshes, self.dtraces)
+        ]  # noqa: E731
+        images, tokens, state, noise = inputs[0]
+        self._prefix_inputs(images, tokens, state)
+        self._noise(noise)
+        ttnn.execute_trace(self.pmesh, self.ptrace, cq_id=0, blocking=False)
+        launch_rows1()
+        outs, t0 = [], None
+        for i in range(1, len(inputs) + 1):
+            if i < len(inputs):
+                images, tokens, state, noise = inputs[i]
+                self._prefix_inputs(images, tokens, state)
+                ttnn.execute_trace(self.pmesh, self.ptrace, cq_id=0, blocking=False)
+            outs.append(self.actions())  # waits for inference i-1
+            if t0 is None:
+                t0 = time.perf_counter()
+            if i < len(inputs):
+                self._noise(noise)
+                launch_rows1()
+        ms = (time.perf_counter() - t0) * 1000 / max(1, len(inputs) - 1)
+        return outs, ms
 
     def actions(self):
         return ttnn.to_torch(self.x_t)[0, 0, : self.cfg.action_horizon].float()

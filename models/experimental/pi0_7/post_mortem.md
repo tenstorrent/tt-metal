@@ -682,3 +682,23 @@ Measured and dropped:
 The prefix weights were already bf8 (the `w_dtype` default). With stock ops the denoise layer is now ~210 µs of kernel time
 per layer; what's left needs custom fused kernels (π0.5-style), ring attention for the prefix K/V gather, or a
 throughput-mode pipeline (row 0 and row 1 are balanced at 39 / 38 ms).
+
+### 2026-12-09: Throughput mode on the 16-chip pipeline (41.7 ms per inference)
+
+`Pi07Pipeline16.stream(inputs)`: row 0 runs inference N+1 while row 1 denoises N. Only host ordering changes; per
+iteration: upload N+1's pixels / tokens / state and launch the row 0 trace, read N's actions (waits for row 1), reseed
+`x_t` with N+1's noise, launch the row 1 traces. Row 0's K/V sends for N+1 wait until row 1 receives them, and each mesh
+runs its queue in order, so nothing is overwritten while still read. Masks and RoPE are not re-uploaded (same prompt
+padding as at build).
+
+| 16-chip, traced | ms per inference | inferences/s | Actions PCC |
+|---|---|---|---|
+| one at a time (`replay`) | 77.0 | 13.0 | 0.99920 |
+| throughput mode (`stream`, 20 inferences, alternating noise) | **41.7** | **24.0** | ≥ 0.99920 for all 20 |
+
+The floor is the slower row (row 0, 39.1 ms); the other ~2.6 ms is the host turnaround between reading N's actions and
+launching row 1 for N+1. Latency per inference is unchanged.
+
+Also checked and dropped this round: ring attention for the prefix (`ring_joint_scaled_dot_product_attention` only does
+non-causal attention with trailing padding, or fully causal attention; our prefix mixes bidirectional image tokens with
+causal text + state and Gemma3's sliding window).

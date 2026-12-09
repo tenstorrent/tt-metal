@@ -76,10 +76,15 @@ def test_pi07_pipeline16():
             for m in [pipe.pmesh, *pipe.dmeshes]:
                 ttnn.synchronize_device(m)
             split.append(pipe.replay_timed())
+        # throughput mode: alternate the two noises so a mixed-up result order would show in the PCCs
+        n = 20
+        outs, per = pipe.stream([(images, tokens, state, (noise, noise2)[i % 2]) for i in range(n)])
+        res["stream actions (min of 20)"] = min(pcc(o, (want, want2)[i % 2]) for i, o in enumerate(outs))
         for k, v in res.items():
             print(f"  {k:28s} PCC {v:.5f}")
         print(f"  traced e2e {statistics.median(ts):.1f} ms (median of 20; min {min(ts):.1f})")
         r0, end = (statistics.median(x) for x in zip(*split))
         print(f"  row 0 (vision + prefix + K/V send) done at {r0:.1f} ms; denoise after that {end - r0:.1f} ms")
+        print(f"  throughput mode: {per:.1f} ms per inference ({1000 / per:.1f} inferences/s)")
         pipe.close()
     assert min(res.values()) > 0.95, res

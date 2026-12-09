@@ -32,7 +32,7 @@ On a Galaxy, run `tt-smi -glx_reset` after any killed or hung run before startin
 | 1-chip PCC + latency | `TT_VISIBLE_DEVICES=0 pytest -s models/experimental/pi0_7/tests/pcc/test_pcc_pi07_tt.py` | PCC per stage (image tokens, prefix K/V, velocity, actions), eager and traced ms |
 | 1×8 PCC + latency | `PI07_TP=8 TT_VISIBLE_DEVICES=$ROW0 pytest -s models/experimental/pi0_7/tests/pcc/test_pcc_pi07_tt.py` | same, on one 8-chip row |
 | Stage breakdown (1 chip or 1×8) | `PI07_TP=8 TT_VISIBLE_DEVICES=$ROW0 python models/experimental/pi0_7/tests/perf/bench_pi07_stages.py` | traced ms: vision tower, vision + embed, prefix, one denoise step, full forward |
-| 16-chip PCC, latency and split | `TT_METAL_OPERATION_TIMEOUT_SECONDS=120 pytest -s models/experimental/pi0_7/tests/pcc/test_pcc_pi07_pipeline16.py` | actions PCC (eager / traced / new noise), traced e2e, when row 0 finishes, denoise time after it |
+| 16-chip PCC, latency and split | `TT_METAL_OPERATION_TIMEOUT_SECONDS=120 pytest -s models/experimental/pi0_7/tests/pcc/test_pcc_pi07_pipeline16.py` | actions PCC (eager / traced / new noise), traced e2e, when row 0 finishes, denoise time after it, throughput-mode ms per inference |
 
 - **16 chips:** leave `TT_VISIBLE_DEVICES` unset. The test opens rows 0-1 of the Galaxy, picked as in π0.5's 16-chip
   pipeline (chip addresses cached in `~/.cache/tt-metal/pi05/decode16_visible_devices.json`).
@@ -83,6 +83,7 @@ tensor parallel; details in `post_mortem.md`).
 | Row 0: vision + prefix + K/V send | 39.1 ms | as above on the 1×8 row; per-layer K/V socket sends over 2 fabric links |
 | Row 1: 5 denoise steps | 37.9 ms | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 7.6 ms/step); qkv and up\|gate weights in L1 |
 | End to end | 77.0 ms | |
+| Throughput mode (`Pi07Pipeline16.stream`) | 41.7 ms per inference (24/s) | row 0 runs inference N+1 while row 1 denoises N; printed by the 16-chip test |
 
 **Reading it:** the denoise step is a 34-layer chain whatever the chip count, and its ops are kernel-bound at 64 rows, so
 moving the expert to its own row gives ~6 ms over the 1×8 mesh today. The 16-chip layout pays off for throughput
