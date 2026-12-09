@@ -521,3 +521,30 @@
   budget_type: e2e
   sp_config: sc4
   release_ready: false
+
+# ============================================================================
+# SC1 (single BH Galaxy) fabric perf
+# ============================================================================
+# Same ubench as the LB / QB2 entries in fabric_perf_tests.yaml. Gates on
+# golden_*_summary_blackhole_galaxy.csv (a missing golden is skipped). The
+# summary CSVs are copied into $PIPELINE_DIR so the "Upload logs" artifact
+# carries them for (re)generating goldens.
+- name: "Fabric ubench BW && Latency (SC1)"
+  cmd: |
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      cd "${TT_METAL_HOME:-/home/user/tt-metal}"
+      rc=0
+      TT_METAL_CLEAR_L1=1 TT_METAL_DEVICE_PROFILER=0 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
+        --test_config ./tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_ubench_at_least_2x2_mesh.yaml || rc=$?
+      mkdir -p "${PIPELINE_DIR}/fabric-perf-csv"
+      cp generated/fabric/*.csv "${PIPELINE_DIR}/fabric-perf-csv/" || true
+      exit $rc
+    '
+  skus:
+    bh_sc1:
+      timeout: 15
+  owner_id: U08FXFFH7L0 # Abhishek Agarwal
+  team: scaleout
+  budget_type: e2e
+  sp_config: sc1
+  release_ready: false
