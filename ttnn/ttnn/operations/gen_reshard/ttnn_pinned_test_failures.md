@@ -1,0 +1,30 @@
+# ttnn tests that fail with gen_reshard swapped in (tests of tt-metal 110f5ad9536, run of 2026-12-09, shim with fallback off)
+
+These pass with ttnn's own op (checked). 24 tests. First error of each kind, then every test id.
+
+## 24 tests: ttnn.operations._op_contract.UnsupportedAxisValue: gen_reshard: layout=Layout.ROW_MAJOR not in SUPPORTED [Layout.TILE]
+
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.L1-channels=1]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.L1-channels=2]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.L1-channels=3]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.L1-channels=4]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.L1-channels=5]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.L1-channels=6]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.L1-channels=7]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.L1-channels=9]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.L1-channels=10]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.L1-channels=17]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.L1-channels=33]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.L1-channels=65]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.DRAM-channels=1]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.DRAM-channels=2]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.DRAM-channels=3]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.DRAM-channels=4]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.DRAM-channels=5]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.DRAM-channels=6]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.DRAM-channels=7]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.DRAM-channels=9]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.DRAM-channels=10]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.DRAM-channels=17]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.DRAM-channels=33]
+- tests/ttnn/nightly/unit_tests/operations/data_movement/test_reshard.py::test_reshard_unaligned_height_sharded_scratch_race[input_buffer_type=BufferType.DRAM-channels=65]
