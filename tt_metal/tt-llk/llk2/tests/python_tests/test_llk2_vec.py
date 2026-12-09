@@ -41,7 +41,6 @@ VEC_FUNCTIONS = {
     "gelu": ("Gelu", MathOperation.Gelu),
     "gelu_tanh": ("GeluTanh", MathOperation.GeluTanh),
     "relu_max": ("ReluMax", MathOperation.ReluMax),
-    "relu": ("Relu", MathOperation.Relu),  # llk-regen U09 TI-3
     "sigmoid": ("Sigmoid", MathOperation.Sigmoid),
     "hardsigmoid": ("Hardsigmoid", MathOperation.Hardsigmoid),
     "hardtanh": ("Hardtanh", MathOperation.Hardtanh),
@@ -456,3 +455,66 @@ def run_vec_exp_recip(
     assert passed_test(
         golden, res_tensor, formats.output_format, custom_atol=atol, custom_rtol=rtol
     ), f"Assert against golden failed (atol={atol:g}, rtol={rtol:g})"
+
+
+# ---- relu (llk-regen U09 TI-3): 1.0's relu_tile, bit for bit ----
+
+RELU_SPECIALS_FP32 = [0.0, -0.0, float("inf"), float("-inf"), float("nan"), -float("nan"), 1e-40, -1e-40, 1e-30, -1e-30,
+                      3.0e38, -3.0e38, 1.0, -1.0, 2.5, -2.5]
+
+
+def _relu_golden_bits(x):
+    """relu_tile: lanes below +0.0 (negatives, -0.0, -inf, negative denormals, -NaN) become +0.0; every other
+    datum keeps its bits. Computed on the bit patterns so NaN payloads and denormals are compared exactly."""
+    bits = x.view(torch.int32) if x.dtype == torch.float32 else x.view(torch.int16)
+    return torch.where(bits < 0, torch.zeros_like(x), x)
+
+
+@parametrize(
+    format_and_dest=FORMATS_AND_DEST,
+    thread=list(VEC_THREADS),
+    input_dimensions=[[32, 32], [64, 64]],
+)
+def test_llk2_vec_relu(format_and_dest, thread, input_dimensions):
+    formats, dest_acc = format_and_dest
+    data_format = formats.input_format
+    tiles = input_dimensions[0] * input_dimensions[1] // TILE_DATUMS
+    n = tiles * TILE_DATUMS
+    torch.manual_seed(0)
+    x = torch.empty(n).normal_(0.0, 3.0)
+    if data_format == DataFormat.Float32:
+        # fp32 straight to a 32-bit Dest: the specials (denormals, NaNs) reach the SFPU unchanged.
+        x[: len(RELU_SPECIALS_FP32)] = torch.tensor(RELU_SPECIALS_FP32)
+    src_A = x.to(format_dict[data_format])
+    src_B = torch.zeros_like(src_A)
+    golden = _relu_golden_bits(src_A)
+
+    configuration = TestConfig(
+        cpp_source("llk2_vec_compute_api_test.cpp"),
+        formats,
+        templates=[
+            DEST_SYNC(),
+            LLK2_VEC("Relu", "Exact", VEC_THREADS[thread], input_dimensions[0], input_dimensions[1]),
+        ],
+        runtimes=[],
+        variant_stimuli=StimuliConfig(
+            src_A,
+            formats.input_format,
+            src_B,
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tiles,
+            tile_count_B=tiles,
+            tile_count_res=tiles,
+        ),
+        dest_acc=dest_acc,
+        unpack_to_dest=data_format.is_32_bit() and dest_acc == DestAccumulation.Yes,
+        compile_time_formats=True,
+        include_dirs=include_dirs(),
+    )
+    res = configuration.run().result
+    assert len(res) == len(golden), "Result tensor and golden tensor are not of the same length"
+    res_tensor = torch.tensor(res, dtype=format_dict[formats.output_format])
+    view = torch.int32 if data_format == DataFormat.Float32 else torch.int16
+    diff = res_tensor.view(view) != golden.view(view)
+    assert not diff.any(), f"relu: {int(diff.sum())} datums differ in bits, first at {int(diff.nonzero()[0])}"
