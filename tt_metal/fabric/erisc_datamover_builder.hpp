@@ -159,6 +159,8 @@ struct FabricEriscDatamoverConfig {
     static constexpr std::size_t eth_channel_sync_size = 16;
     std::size_t handshake_addr = 0;
     std::size_t inter_domain_ctrl_address = 0;
+    // the control block's size, from the HAL (fabric_telemetry::InterDomainRouterControl); 0 without inter-domain
+    std::size_t inter_domain_ctrl_size = 0;
     std::size_t edm_channel_ack_addr = 0;
     std::size_t termination_signal_address = 0;  // pad extra bytes to match old EDM so handshake logic will still work
     std::size_t edm_local_sync_address = 0;

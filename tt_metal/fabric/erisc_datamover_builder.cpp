@@ -199,7 +199,7 @@ void validate_router_resources(
         local.push_back(
             {"inter-domain control",
              config.inter_domain_ctrl_address,
-             config.inter_domain_ctrl_address + sizeof(InterDomainRouterControl)});
+             config.inter_domain_ctrl_address + config.inter_domain_ctrl_size});
     }
     local.push_back(
         {"sender bookkeeping", config.sender_channels_bookkeeping_start, config.sender_channels_bookkeeping_end});
@@ -421,7 +421,10 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(const FabricContext& fabr
             is_fabric_two_erisc_enabled(fabric_context),
             "inter-domain fabric needs two-ERISC routers (Blackhole, 2-ERISC mode on)");
         this->inter_domain_ctrl_address = next_l1_addr;
-        next_l1_addr += tt::align(sizeof(tt::tt_fabric::InterDomainRouterControl), eth_word_l1_alignment);
+        this->inter_domain_ctrl_size =
+            hal.get_fabric_telemetry_factory(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH)
+                .size_of<fabric_telemetry::InterDomainRouterControl>();
+        next_l1_addr += tt::align(this->inter_domain_ctrl_size, eth_word_l1_alignment);
     }
 
     // issue: https://github.com/tenstorrent/tt-metal/issues/29073. TODO: Re-enable after hang is resolved.

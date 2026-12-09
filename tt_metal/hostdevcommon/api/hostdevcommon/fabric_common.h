@@ -1118,46 +1118,11 @@ struct RouterStateManager {
     }
 };
 
-enum class InterDomainCommand : std::uint32_t {
-    NONE = 0,
-    CONNECT = 1,
-    DISCONNECT = 2,
-    FORCE_DISCONNECT = 3,
-    ABORT = 4,
-};
-
-enum class InterDomainState : std::uint32_t {
-    RESET = 0,
-    LOCAL_HANDSHAKE = 1,
-    DRAIN = 2,
-    CONNECT = 3,
-    HANDLE_CONNECT_FAIL = 4,
-    SERVICE_TRAFFIC = 5,
-    DISCONNECT = 6,
-    WAIT_PEER_MARKER = 7,
-    // the link is down: the router relays all it sends through a same-side router on another plane, for its lifetime
-    RELAY = 8,
-};
-
-struct InterDomainRouterControl {
-    InterDomainCommand command;
-    InterDomainState state;
-    uint32_t local_domain_id;
-    uint32_t peer_domain_id;
-    uint32_t peer_vc2_receiver_addr;
-    uint32_t peer_vc2_receiver_slots;
-    uint32_t peer_max_packet_size_bytes;
-    uint32_t connect_failures;
-    uint32_t drained_packets;
-    uint32_t connects;
-    // a router owning a plane with a same-side aux router (scenario 3): nonzero while it splits onto the aux router,
-    // which the host sets when the aux router connects and clears before it disconnects
-    uint32_t split_enabled;
-    uint32_t padding0[1];
-    uint32_t peer_marker;
-    uint32_t padding1[3];
-    uint32_t marker[4];
-};
+// An inter-domain router's control block and its command and state codes: defined in the HAL codegen schema
+// (fabric_telemetry_msgs.h), through which the host reads and writes the block.
+using ::InterDomainCommand;
+using ::InterDomainRouterControl;
+using ::InterDomainState;
 static_assert(sizeof(InterDomainRouterControl) == 80);
 static_assert(offsetof(InterDomainRouterControl, peer_marker) % 16 == 0);
 static_assert(offsetof(InterDomainRouterControl, marker) % 16 == 0);
