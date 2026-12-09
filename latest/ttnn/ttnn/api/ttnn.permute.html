@@ -435,7 +435,8 @@ supported for any rank. Swapping N and C of a rank-4 tensor, and the identity pe
 Every other permutation, including rank &gt; 4, requires interleaved input and output (sharded MX tensors are
 rejected; convert with <code class="docutils literal notranslate"><span class="pre">ttnn.to_memory_config</span></code> first); it is done in BFLOAT16 (staged in DRAM) and the
 result is converted back to the input’s MX format.</p>
-<p><code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> input values must not be NaN when <code class="docutils literal notranslate"><span class="pre">dims</span></code> moves the last dimension.</p>
+<p>On Quasar, <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> input values must not be NaN when <code class="docutils literal notranslate"><span class="pre">dims</span></code> moves the last dimension, and <code class="docutils literal notranslate"><span class="pre">-0.0</span></code>
+can come out as <code class="docutils literal notranslate"><span class="pre">0.0</span></code> (<a class="reference external" href="https://github.com/tenstorrent/tt-metal/issues/67719">https://github.com/tenstorrent/tt-metal/issues/67719</a>).</p>
 </div>
 <dl class="simple">
 <dt>Memory Support:</dt>

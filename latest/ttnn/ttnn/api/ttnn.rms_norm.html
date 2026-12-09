@@ -383,7 +383,23 @@ See <a class="reference external" href="https://arxiv.org/pdf/1910.07467">Root M
 <li><p><span class="tt-api-param-name"><strong>bias</strong> (<em>ttnn.Tensor</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Defaults to <cite>None</cite>.</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>residual_input_tensor</strong> (<em>ttnn.Tensor</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Defaults to <cite>None</cite>.</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>program_config</strong> (<em>ttnn.ProgramConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Defaults to <cite>None</cite>.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>compute_kernel_config</strong> (<em>ttnn.DeviceComputeKernelConfig</em>)</span><span class="tt-api-param-desc">Defaults to <cite>None</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>compute_kernel_config</strong> (<em>ttnn.DeviceComputeKernelConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc"><p>Defaults to <cite>None</cite>, which uses
+<code class="xref py py-func docutils literal notranslate"><span class="pre">ttnn.rmsnorm_default_compute_config()</span></code> (math_approx_mode=False, fp32_dest_acc_en=True; HiFi3 on
+Wormhole, HiFi4 elsewhere). It uses HiFi4, math_approx_mode=True, fp32_dest_acc_en=False in two cases:
+with a ROW_MAJOR weight or bias, and with a sharded program_config whose subblock_w is above 4. A TILE
+weight or bias keeps fp32 accumulation.
+<a class="reference internal" href="ttnn.rms_norm_pre_all_gather.html#ttnn.rms_norm_pre_all_gather" title="ttnn.rms_norm_pre_all_gather"><code class="xref py py-func docutils literal notranslate"><span class="pre">ttnn.rms_norm_pre_all_gather()</span></code></a> and <a class="reference internal" href="ttnn.rms_norm_post_all_gather.html#ttnn.rms_norm_post_all_gather" title="ttnn.rms_norm_post_all_gather"><code class="xref py py-func docutils literal notranslate"><span class="pre">ttnn.rms_norm_post_all_gather()</span></code></a> default to
+math_approx_mode=True, fp32_dest_acc_en=False; pass the same config to all three for matching results.
+Fields that trade accuracy for speed:</p>
+<ul>
+<li><p>fp32_dest_acc_en: True accumulates in FP32 (more accurate, can be slower). False accumulates in
+BFLOAT16, which loses accuracy as the row gets wider.</p></li>
+<li><p>math_fidelity: HiFi4 is the most accurate, LoFi the least, except on Wormhole with
+fp32_dest_acc_en=True, where a hardware bug can make HiFi4 less accurate than HiFi3.
+<code class="xref py py-func docutils literal notranslate"><span class="pre">ttnn.init_device_compute_kernel_config()</span></code> defaults it to LoFi.</p></li>
+<li><p>math_approx_mode: True uses an approximate rsqrt.</p></li>
+</ul>
+</span></p></li>
 </ul>
 </dd>
 <dt class="field-odd">Returns<span class="colon">:</span>

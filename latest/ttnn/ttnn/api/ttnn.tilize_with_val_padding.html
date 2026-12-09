@@ -405,7 +405,7 @@
 <dt class="field-odd">Returns<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
-<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the output tensor, in TILE layout with 32x32 tiles. Its shape is the input’s, and its padded shape is <cite>output_tensor_shape</cite>. For an input with no elements, <cite>output_tensor_shape</cite> must have no elements either, and it is the output’s shape.</span></p>
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the output tensor, in TILE layout with 32x32 tiles. Its logical shape is the input’s. Its padded shape is <cite>output_tensor_shape</cite>, except that zero-sized input dimensions remain zero for empty tensors.</span></p>
 </dd>
 </dl>
 <div class="admonition note">
