@@ -24,3 +24,32 @@
    when nobody waits; detached; then `waiting`.
 3. Cell 2: thread pool in packing_ref2va.prepare_reference_frames (492-523), test in
    test_references_minimax_h3.py, timing on yyz2-c31u02, own commit.
+
+## State at hand-off of run 6361 (2026-12-09 14:55 EST): nothing landed, no device job ran
+
+Done:
+- Rung: f70f9cc2bc0e (code + test). Test on yyz2-c31u02 through fasth3-checks-wrap: head 4 passed; base 1eb139608025
+  with the head's test file 2 failed (211183 and 212887 select 240640), 2 passed.
+- Resize: 0fb9fdc8bf9c (thread pool, cap MINIMAX_H3_REFERENCE_RESIZE_THREADS, default 8, 1 = old loop; one log line
+  `ref2va: reference prepare N s` in the pipeline). Timing on yyz2-c31u02 (8 of 64 CPUs, nice 19, load 6-15),
+  328 frames 1920x1080 -> 1344x768: one thread min 11.5 s / median 12.2 s; 8 threads min 2.23 s / median 2.43 s;
+  same array (sha256 equal). Its test file is SKIPPED as shipped there (importorskip of the minimax-h3 diffusers
+  branch); with stand-in modules (tt-project/t1667/t1667_ref_stubs.py, run only) the 8 new cases pass on head and base.
+- Root commit 372e7961c7cb: tt-project/t1667/ pair scripts (drive1667.py, job1667.sh, stage1667.sh, chain1667.sh,
+  mkref1667.sh, prompt.txt, README-pair.md), measure1667.py + mktest1667.py (tested on synthetic arms on
+  yyz2-c31u02: 46 s for 328 frames 1344x768), time_resize.py, run_tests.sh. Written by subagents; syntax-checked
+  and killscan-clean, NOT reviewed line by line by me and never launched.
+- origin/ltx-rt was 29a433ebbce3; build key of the head a29b7b89691c (staged on yyz2-d30u08 already).
+
+Left (in order):
+1. Review job1667.sh / drive1667.py / chain1667.sh against t1663's precedent (stop path, flock, holders, 570 s
+   budget, `packed sequence N -> bucket R` check, OLD arm = bucket_ladder without 212992).
+2. Reference clip: no own clip with sound was found; make one (1920x1080, 24 fps, >= 14 s, with sound) with
+   mkref1667.sh from an own H3 clip with audio, fit prompt.txt to it.
+3. Box: yyz2-d30u08 only when `ttp lock --probe yyz2-d30u08` exits 0 and `ttp occupancy yyz2-d30u08 --step test`
+   is free. The box has no HyperFlow `transformer_ref` weight leaf at 13 s: job old-1 builds it (about 6.5 min)
+   and exits 7; old-2 renders. Launch: see README-pair.md (`ttp detach t1667-chain --idle-ok ...`).
+4. Read the pair by RULE-1667.txt (measure.json, pair.mp4, crops), `FIRST:` note, verdict.
+5. Land: rung alone (only if saving >= 1.5 s a step and the rule passes), resize alone, each from a land branch off
+   origin/ltx-rt; ttp checks, ponytail review, ttp push detached; landed note, sulphur note, LTX-RT-SERVE.txt line 1.
+   The resize's own test needs an environment where test_references_minimax_h3.py is not skipped.
