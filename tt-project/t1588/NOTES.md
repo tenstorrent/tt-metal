@@ -138,20 +138,19 @@ Obligation o634: progress recorded 00:47 EST; the chain reports each job (`ttp p
   box, /tmp/t1588-*, the run folders. Nothing under /home/smarton/fasth3/data/builds/ was changed (rsync source and
   `git diff --quiet` only).
 
-## Next step (a wake after the chain's proof job, or after `tip1588`)
-1. `R=tt-project/state/runs; cat $R/6038/chain1588.rc $R/6038/ready1588.rc; tail -n 2 $R/6038/chain1588.log
-   $R/6038/ready1588.log; tail -n 1 /home/smarton/fasth3/data/t1588/ROWS.txt`.
-   chain rc 0 + READY_OK: copy /home/smarton/fasth3/data/t1588/READY over tt-project/t1588/READY (tp-commit) and post
-   `ttp note "ROWS: ..."` with p1's row (call_s only with its load1; over 16: say so, one more job only if the lock is free).
-   ready1588 rc 3 (it gave up after 4 h) with chain rc 0 and BYTES_EQUAL: run `tt-project/t1588/ready1588.sh` again by hand.
-   chain rc 5: read the last /home/smarton/fasth3/data/t1588/chain/p*.log (first error line + last 20 lines); READY of
-   03:14 EST stays as it is (its proof is job b1).
-   BYTES_DIFFER on p1: the leaf-writer switch changes bytes: say so in READY at once (tp-commit + scp) and compare
-   p1 with b1 (the picture rows of tt-project/t1584/NOTES.md line 52 on).
-2. `cat $R/6118/tip1588.rc; tail -n 3 $R/6118/tip1588.log; cat /home/smarton/fasth3/data/t1588/ROWS-tip.txt`.
-   Not ended: hand off `waiting`, light, `retry_when` `ttp detach --check <abs>/runs/6118/tip1588.rc`.
-   `TIP: BYTES_EQUAL`: add a line `TIP: ...` here and to READY (the tip paragraph: a clip matched on build-a29b7b89691c,
-   job, tree; drop the "no device job has run" sentence), scp READY to the box, `ttp note "TIP: ..."`.
-   `TIP_NO` rc 5: first error line + last 20 lines of /home/smarton/fasth3/data/t1588/chain/t*.log and of the box's
-   jobs/<tag>/flash.log; if the t1526 driver does not fit the tip tree, say which call failed; READY keeps its sentence.
-3. result.json: `message` with the whole chat answer, no_push "set-up and notes only", cells state/set-up/proof-clip/ready.
+## State (04:05 EST 12-09, run 6148): finished
+- Chain of run 6038 ended rc 0 at 03:46 EST: proof job p1-061357 (label flashon-d30, no leaf-writer switch) is
+  byte-equal to blx04 job 343, as b1-061004 was. Follower ready1588 rc 0 (READY rewritten 03:46 EST).
+- Tip: tipstage1588 rc 0 (03:30 EST), tip1588 rc 0 (03:58 EST): job t1-084652 on tree-b3c81d4fdda5 with
+  build-a29b7b89691c is byte-equal to blx04 job 343. ltx-rt tip at 03:59 EST is 2b2e9aef9905, build key still
+  a29b7b89691c (`fasth3-build --key`), so the box's build covers it; a task stages its head with
+  `stage1588.sh tree <commit> a29b7b89691c`.
+- Seconds from the jobs' own logs (no speed measurement): b1 15.251 s a call at load1 10.3 (the one valid row);
+  p1 15.296 s at 22.5 and t1 15.505 s at 24.8 are over 16, so no seconds rows. Not taken again: the lane was busy
+  with tasks 1620, 1612 and 1592 and the host load was 20 at 04:00 EST. A seconds row on the tip build at a load of
+  16 or less is not known.
+- READY final: sha256 52dd4c3d14c4c13f, the same file on the box, in /home/smarton/fasth3/data/t1588/READY and in
+  tt-project/t1588/READY; READY.tmpl has the same tip paragraph. Notes ROWS, TIP and READY posted 04:02 EST.
+- The lane is in use: out/fl1620f0, out/t1612-flash, out/dec1592 on the box; job1620.sh ran there at 03:58 EST.
+- Ledger: change #8450 (folder, undo `ssh yyz2-d30u08 rm -rf /mnt/raid/smarton/fasth3-d30u08`, ends 2026-12-15).
+- Nothing of this task runs any more (every rc file of runs 6014, 6038, 6118 is written).

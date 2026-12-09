@@ -9,4 +9,5 @@ models/minimax-h3 text_encoder vae audio_vae processor tokenizer scheduler audio
 models/minimax-h3/transformer (base H3, for HyperFlow 8-step and LightX2V) | 62 G | Hugging Face, no token | same list | DONE-transformer
 models/lightx2v-h3-turbo (minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16, minimax_h3_hyperflow_8step_v1.0) | 4 G | blx04 rsync | SHA256SUMS.adapters | DONE-adapters
 cache/dit/minimax-h3 leaves (flash transformer, text_encoder, vae_decoder, audio_decoder, vae_encoder) | about 88 G | built on the box inside device jobs (T1588_BUILD=1) | the proof clip's bytes against the blx04 twin | out/flashon-d30b/done
+build-a29b7b89691c (the build from ltx-rt a29b7b89691c on: ring joint SDPA C++ change) + tree-b3c81d4fdda5 with its BUILD file, tasks/tip-a29b7b89691c.env | 2.7 G + 256 M | blx04 /home/smarton/fasth3/data/builds/a29b7b89691c (read only), rsync by tipstage1588.sh | box1588.sh check (IMPORT_OK) and the proof clip's bytes again (job t1-084652) | DONE-build-a29b7b89691c, DONE-check-a29b7b89691c
 # not on the box: .git, tests data, any token or login, old Eros, the sulphur variants' files
