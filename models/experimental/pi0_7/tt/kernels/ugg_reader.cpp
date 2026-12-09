@@ -3,9 +3,10 @@
 //
 // Fused [up | gate] matmul + geglu: reader. h (Mt x Kt tiles, small) goes to every core in K chunks: on the sender core
 // the writer kernel reads chunk c into the CB (k-major: tile (r, k) at k * Mt + r, same address on every core) and
-// this kernel multicasts it to each rectangle and sets the rectangles' semaphores to c + 1; every
-// core pushes chunk c once its semaphore reaches c + 1, so compute starts on the first chunk. No per-block handshakes
-// (the stock 1D matmul's in0 multicast is what limits it at 64 rows). Compile-time args: Mt, Kt, KC (chunk, in K tiles)
+// this kernel multicasts it to each rectangle and sets the rectangles' semaphores to c + 1; every core pushes chunk c
+// once its semaphore reaches c + 1, so compute starts on the first chunk. No per-block handshakes (the stock 1D
+// matmul's in0 multicast is what limits it at 64 rows).
+// Compile-time args: Mt, Kt, KC (chunk, in K tiles)
 // Runtime args: is_sender, then on senders: n_rects, per rect: noc x0, y0, x1, y1, n_cores, includes_sender
 #include "api/dataflow/dataflow_api.h"
 
