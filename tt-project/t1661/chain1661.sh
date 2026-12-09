@@ -12,7 +12,8 @@ now() { TZ=America/Toronto date '+%H:%M:%S EST'; }
 mkdir -p $D/out; touch $ST
 BOXES=""
 for box in ${T1661_BOXES:-yyz2-c21u08 yyz2-d30u08}; do
-  if $H/stage1661.sh $box $commit | tail -n 1 | grep -q '^STAGED'; then BOXES="$BOXES $box"; else echo "CHAIN $(now): $box not staged, left out"; fi
+  out=$($H/stage1661.sh $box $commit 2>&1); echo "STAGE $box rc=$? $(now): $(echo "$out" | tail -n 6 | tr '\n' ' ' | cut -c1-400)"
+  if echo "$out" | grep -q '^STAGED'; then BOXES="$BOXES $box"; else echo "CHAIN $(now): $box not staged, left out"; fi
 done
 [ -n "$BOXES" ] || { echo "CHAIN_END no lane staged $(now)"; exit 3; }
 state() { $SSH $1 "for l in $2; do if [ -e $3/out/\$l/done ]; then echo \$l done; elif [ -e $3/out/\$l/stopped ]; then echo \$l stopped; else echo \$l open; fi; done" 2> /dev/null; }
