@@ -90,8 +90,9 @@ std::vector<bool> sfpu_payload_configs(
     std::vector<bool> sfpu(sender.configs_.size(), false);
 
     // SFPU not used in benchmark mode as no payloads are generated there. We also don't use SFPU if we can't fit
-    // the number of sender configs into the SFPU.
-    if (benchmark_mode || sender.configs_.size() > SFPU_PAYLOAD_MAX_CONFIGS) {
+    // the number of sender configs into the SFPU. A stream sender sends its segments in stream order, not the strict
+    // round-robin order the generator produces pages in, so it fills its own payloads.
+    if (benchmark_mode || sender.stream_.has_value() || sender.configs_.size() > SFPU_PAYLOAD_MAX_CONFIGS) {
         return sfpu;
     }
     uint32_t page_tiles = 0;

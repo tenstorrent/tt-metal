@@ -324,6 +324,15 @@ void kernel_main() {
         }
     };
 
+    auto send_packets_stateful = [&]() {
+        auto* traffic_config = sender_config->traffic_config_ptrs[0];
+        auto* conn = static_cast<EdmSenderType*>(traffic_config->connection_ptr_);
+        const uint32_t num_packets = traffic_config->metadata.num_packets;
+        const uint32_t num_warmup = conn->num_buffers_per_channel;
+
+        traffic_config->template send_packets_stateful<BENCHMARK_MODE>(num_packets, num_warmup);
+    };
+
     PERF_HOT(perf_hot_calibrate();)
     // Round-robin packet sending: send one packet from each config per iteration
     uint64_t start_timestamp = get_timestamp();

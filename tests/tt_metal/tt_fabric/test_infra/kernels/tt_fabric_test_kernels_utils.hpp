@@ -1517,6 +1517,37 @@ struct SenderKernelTrafficConfig {
 
     bool has_packets_to_send() const { return num_packets_processed < metadata.num_packets; }
 
+    FORCE_INLINE void setup_credit_update_noc_state(const EdmSenderT& adapter, uint8_t noc) {
+        auto packed_val = pack_value_for_inc_on_write_stream_reg_write(-1);
+        const uint64_t noc_sem_addr =
+            get_noc_addr(adapter.edm_noc_x, adapter.edm_noc_y, adapter.edm_buffer_remote_free_slots_update_addr, noc);
+        noc_inline_dw_write_set_state<false /*posted*/, true /*set_val*/>(
+            noc_sem_addr, packed_val, 0xf, adapter.sync_noc_cmd_buf, noc);
+    }
+
+    template <bool BENCHMARK_MODE>
+    FORCE_INLINE void send_packets_stateful(const uint32_t num_packets, const uint32_t num_warmup) {
+        ASSERT(connection_ptr_ != nullptr);
+        // The stateful path holds NOC state for one connection, so it cannot fan a packet out to
+        // several. Only benchmark flows take it, and those are unicast.
+        ASSERT(num_connections_ == 1);
+        auto* conn = static_cast<EdmSenderT*>(connection_ptr_);
+
+        // Perform stateful noc send by filling buffers with headers, first, then performing credit-only NOC sends
+        // Phase 1: Warmup — send actual headers to fill all buffer slots
+        const uint32_t warmup_end = (num_packets < num_warmup) ? num_packets : num_warmup;
+        for (uint32_t pkt = 0; pkt < warmup_end; pkt++) {
+            this->template send_one_packet<BENCHMARK_MODE, false>();
+        }
+
+        setup_credit_update_noc_state(*conn, get_fabric_worker_noc());
+
+        // Phase 2: Steady state — credit-only sends with stateful NOC
+        for (uint32_t pkt = warmup_end; pkt < num_packets; pkt++) {
+            this->template send_one_packet<BENCHMARK_MODE, true>();
+        }
+    }
+
     // Send exactly one packet per call (round-robin scheduling)
     // Returns: true if packet was sent, false if blocked (no credits)
     template <bool BENCHMARK_MODE, bool STATEFUL_NOC = false>
