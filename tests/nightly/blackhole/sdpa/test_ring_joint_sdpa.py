@@ -7878,7 +7878,6 @@ def test_ring_joint_attention_non_causal_sink_and_bf8_kv_accuracy(
 
 
 def ring_joint_worker_cores(runtime, ccl_column_start):
-    """The SDPA rectangle plus the CCL column's cores from row ccl_column_start down (program_config.sub_core_grids)."""
     cols, rows = runtime.sdpa_compute_grid
     return ttnn.CoreRangeSet(
         {
@@ -7897,8 +7896,6 @@ def ring_joint_worker_cores(runtime, ccl_column_start):
 def test_ring_joint_attention_extra_worker_cores_accuracy(
     local_seq, pad_rows, q_chunk_size, k_chunk_size, use_attention_sink, expect_error
 ):
-    """Worker cores past the SDPA rectangle (the CCL column's cores the all-gather leaves free) give the same accuracy;
-    a worker core on the all-gather's cores is rejected."""
     runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
     try:
         case = dict(
@@ -7934,7 +7931,6 @@ def test_ring_joint_attention_extra_worker_cores_accuracy(
     ids=["h6_n7232", "h10_n9472"],
 )
 def test_ring_joint_attention_extra_worker_cores_perf(heads_per_chip, local_seq, pad_rows, q_chunk_size, k_chunk_size):
-    """Time per call with and without the extra worker cores, alternated, same inputs (with an attention sink)."""
     runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
     try:
         nh, sq = heads_per_chip * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size

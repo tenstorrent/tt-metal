@@ -1419,8 +1419,7 @@ RingJointQWorkPlan build_q_work_plan(
     return plan;
 }
 
-// The cores of program_config.sub_core_grids outside the grid rectangle, row-major. Their worker indices follow the
-// rectangle's.
+// Row-major; their worker indices follow the rectangle's.
 std::vector<CoreCoord> extra_worker_cores(
     const std::optional<ttnn::operations::transformer::SDPAProgramConfig>& program_config, CoreCoord grid_size) {
     std::vector<CoreCoord> extra;
@@ -1435,7 +1434,6 @@ std::vector<CoreCoord> extra_worker_cores(
     return extra;
 }
 
-// Logical core of worker index i: the rectangle row-major, then the extra cores.
 CoreCoord worker_core(uint32_t i, CoreCoord grid_size, const std::vector<CoreCoord>& extra_cores) {
     const uint32_t rect = grid_size.x * grid_size.y;
     return i < rect ? CoreCoord{i % grid_size.x, i / grid_size.x} : extra_cores.at(i - rect);
@@ -2717,8 +2715,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
 
     // Per-core Q work split and the per-head store-and-forward chains (build_q_work_plan). The reader's multicast
     // flag is compile-time, so dynamic_local_n keeps the chains unicast at every length it serves.
-    // Extra worker cores: only the static per-head store-and-forward chains, which follow the worker index order; the
-    // row-wide multicast families, the K split and the runtime-patched paths assume the rectangle.
+    // The row-wide multicast families, the K split and the runtime-patched paths assume the rectangle.
     TT_FATAL(
         extra_cores.empty() || (use_head_chain && build_kv_chains && ksplit_count == 1 && !dynamic_local_n &&
                                 !has_sliding_window && !kv_pad_rotation_enabled && !args.has_indexed_kv_cache() &&
