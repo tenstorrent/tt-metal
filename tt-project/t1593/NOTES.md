@@ -64,6 +64,11 @@ coordinator, 00:55 EST): soak stopped 00:38 EST, 32 of 32 chips read 00:40 EST, 
   data/t1526/out/flashon-b21574 is only read (its files carry job 366's own write time, 01:01 EST). Write area:
   tt-project/t1593, /home/smarton/fasth3/data/t1593, the lane folder on the box, /tmp/t1593-*.
 
+- 01:36 EST: chain job b1-063134 waits inside `ttp lock yyz2-c21u08`: ttproject's post-land check (pid 1222780 on blx04,
+  shared hold since 01:29 EST, a check shard on the box's CPUs) holds the lock. Not ours: leave it; the chain goes on by
+  itself when it ends (24 tries of 5 min if the lock answers busy). Run 6048 handed off `waiting` on
+  `ttp detach --check tt-project/state/runs/6048/ready1593.rc`.
+
 ## Next steps, in order
 1. Read chain1593.rc / ready1593.rc and their logs in the run folder that started them (run 6048; more1593 in run 6023).
 2. READY_OK: check the READY file on the box, `ttp obligation receipt o634 "<evidence>"`, hand off done. If the box's load at
