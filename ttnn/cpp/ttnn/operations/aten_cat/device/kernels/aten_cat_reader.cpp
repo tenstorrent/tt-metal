@@ -82,16 +82,13 @@
 #include "api/dataflow/noc.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
-#include "ttnn/ttnn/operations/aten_cat/kernels/aten_cat_common.hpp"
-#include "ttnn/ttnn/operations/aten_cat/kernels/aten_cat_w_compose.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_cat/device/kernels/aten_cat_args.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_cat/device/kernels/aten_cat_common.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_cat/device/kernels/aten_cat_w_compose.hpp"
 
 namespace {
 
 using namespace aten_cat;
-
-constexpr uint32_t REGIME_TILE_RUNS = 0;
-constexpr uint32_t REGIME_ASSEMBLE_H = 1;
-constexpr uint32_t REGIME_ASSEMBLE_W = 2;
 
 using ReaderAssembleWalker = AssembleWalker<0>;  // the reader's common args start with the geometry
 
@@ -102,14 +99,14 @@ struct RunWalker {
     uint32_t k;
     uint32_t i;
 
-    uint32_t addr() const { return get_common_arg_val<uint32_t>(COMMON_ARG_TABLE + TABLE_STRIDE * k); }
-    uint32_t run() const { return get_common_arg_val<uint32_t>(COMMON_ARG_TABLE + TABLE_STRIDE * k + 1); }
+    uint32_t addr() const { return get_common_arg_val<uint32_t>(tile_runs_arg::TABLE + TABLE_STRIDE * k); }
+    uint32_t run() const { return get_common_arg_val<uint32_t>(tile_runs_arg::TABLE + TABLE_STRIDE * k + 1); }
 
     // Positioned at output page `start` = g·run_out + prefix_k + i.
     static RunWalker from_start(uint32_t start) {
-        const uint32_t run_out = get_common_arg_val<uint32_t>(COMMON_ARG_RUN_OUT);
+        const uint32_t run_out = get_common_arg_val<uint32_t>(tile_runs_arg::RUN_OUT);
         const DivMod group = divmod(start, run_out);
-        RunWalker w{get_common_arg_val<uint32_t>(COMMON_ARG_N_INPUTS), group.q, 0, group.r};
+        RunWalker w{get_common_arg_val<uint32_t>(common_arg::N_INPUTS), group.q, 0, group.r};
         while (w.i >= w.run()) {
             w.i -= w.run();
             ++w.k;
@@ -655,42 +652,44 @@ FORCE_INLINE void tile_runs_pipeline(
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t elem_bytes = get_compile_time_arg_val(3);
-    constexpr uint32_t mask_padding = get_compile_time_arg_val(4);
-    constexpr uint32_t regime = get_compile_time_arg_val(5);
-    constexpr uint32_t cb_staging_tiles = get_compile_time_arg_val(6);
-    constexpr uint32_t staging_tiles = get_compile_time_arg_val(7);
+    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(reader_ct::CB_OUTPUT_TILES);
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(reader_ct::BLOCK_TILES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(reader_ct::TILE_BYTES);
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(reader_ct::ELEM_BYTES);
+    constexpr uint32_t mask_padding = get_compile_time_arg_val(reader_ct::MASK_PADDING);
+    constexpr uint32_t variant = get_compile_time_arg_val(reader_ct::REGIME);
+    constexpr uint32_t cb_staging_tiles = get_compile_time_arg_val(reader_ct::CB_STAGING_TILES);
+    constexpr uint32_t staging_tiles = get_compile_time_arg_val(reader_ct::STAGING_TILES);
     // the writer issues the whole-face-row padding zeros (assemble_h; tile_runs with the mask on: see tile_runs_blocks)
-    constexpr bool writer_zeros = get_compile_time_arg_val(8) != 0;
+    constexpr bool writer_zeros = get_compile_time_arg_val(reader_ct::WRITER_ZEROS) != 0;
     // assemble, every core holding one block: the writer shares each tile's assembly (assemble_h: it reads the odd
     // contributions; assemble_w: it assembles tile rows 16..31 and writes each tile as soon as it is done)
-    constexpr bool writer_shares = get_compile_time_arg_val(9) != 0;
-    constexpr uint32_t cb_depth_blocks = get_compile_time_arg_val(10);  // tile_runs: cb_output_tiles depth in blocks
-    constexpr uint32_t handshake_tiles = get_compile_time_arg_val(11);  // tile_runs: pages per reader -> writer push
-    constexpr uint32_t read_ahead = get_compile_time_arg_val(12);       // tile_runs: sub-blocks (trids) in flight
-    constexpr bool bank_split = get_compile_time_arg_val(13) != 0;      // tile_runs: the bank-affine split
-    constexpr auto in_args = TensorAccessorArgs<14>();
+    constexpr bool writer_shares = get_compile_time_arg_val(reader_ct::WRITER_SHARES) != 0;
+    // tile_runs: cb_output_tiles depth in blocks
+    constexpr uint32_t cb_depth_blocks = get_compile_time_arg_val(reader_ct::CB_DEPTH_BLOCKS);
+    // tile_runs: pages per reader -> writer push
+    constexpr uint32_t handshake_tiles = get_compile_time_arg_val(reader_ct::HANDSHAKE_TILES);
+    constexpr uint32_t read_ahead = get_compile_time_arg_val(reader_ct::READ_AHEAD);   // tile_runs: trids in flight
+    constexpr bool bank_split = get_compile_time_arg_val(reader_ct::BANK_SPLIT) != 0;  // tile_runs: bank-affine split
+    constexpr auto in_args = TensorAccessorArgs<reader_ct::COUNT>();
     static_assert(tile_bytes == TILE_DIM * TILE_DIM * elem_bytes, "aten_cat: a page is one 32x32 tile");
     static_assert(
-        regime == REGIME_TILE_RUNS || regime == REGIME_ASSEMBLE_H || regime == REGIME_ASSEMBLE_W,
+        variant == regime::TILE_RUNS || variant == regime::ASSEMBLE_H || variant == regime::ASSEMBLE_W,
         "aten_cat: unknown reader regime");
     static_assert(block_tiles <= 256 && staging_tiles >= 1, "aten_cat: staging records pack the tile index in 8 bits");
     static_assert(
-        regime != REGIME_ASSEMBLE_W || block_tiles <= wcompose::MAX_BLOCK_TILES,
+        variant != regime::ASSEMBLE_W || block_tiles <= wcompose::MAX_BLOCK_TILES,
         "aten_cat: assemble_w gives each tile of a block its own read transaction id");
-    static_assert(regime == REGIME_TILE_RUNS || !bank_split, "aten_cat: the bank-affine split serves tile_runs");
+    static_assert(variant == regime::TILE_RUNS || !bank_split, "aten_cat: the bank-affine split serves tile_runs");
     // tile_runs with the mask on: the default schedule reads masked tiles' valid rows only and the writer zeroes the
     // rest (CT writer_zeros); the parked pipeline reads them whole and masks itself, so the writer must not zero
     static_assert(
-        regime != REGIME_TILE_RUNS || mask_padding == 0 ||
+        variant != regime::TILE_RUNS || mask_padding == 0 ||
             writer_zeros == (handshake_tiles == block_tiles && read_ahead == 1),
         "aten_cat: tile_runs masked reads need the writer's zeros, the pipeline excludes them");
-    static_assert(!writer_shares || regime != REGIME_TILE_RUNS, "aten_cat: writer_shares serves assemble");
+    static_assert(!writer_shares || variant != regime::TILE_RUNS, "aten_cat: writer_shares serves assemble");
 
-    if constexpr (regime == REGIME_TILE_RUNS) {
+    if constexpr (variant == regime::TILE_RUNS) {
         // No per-core runtime args: the core's pages derive from its logical index (contiguous or bank-affine split).
         const auto pages = out_pages<0, bank_split, bank_split>();
         RunWalker walker = RunWalker::from_start(pages.page);
@@ -714,7 +713,7 @@ void kernel_main() {
                 read_ahead,
                 mask_padding != 0>(in_args, walker, mask, pages, cb_output_tiles, get_write_ptr(cb_output_tiles));
         }
-    } else if constexpr (regime == REGIME_ASSEMBLE_W) {
+    } else if constexpr (variant == regime::ASSEMBLE_W) {
         // aten_cat_w_compose.hpp: zeros first, direct base reads, staged column segments (NoC / RISC column engine),
         // valid positions only; with writer_shares this kernel owns tile rows 0..15 and pushes tile by tile
         const CoreAssignment assignment = core_assignment<0>();  // no per-core runtime args: from the core index

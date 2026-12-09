@@ -4,8 +4,8 @@
 """aten_cat: ``torch.cat(tensors, dim)`` on TILE, interleaved device tensors as one program per call, bit-exact.
 
 Registry model (eval/op_template.py): INPUT_TAGGERS (copied verbatim from the prompt), SUPPORTED, EXCLUSIONS and
-validate(). The entry point calls validate() first, drops the inputs with no elements, allocates a new output buffer
-and dispatches exactly one ``ttnn.generic_op`` whose program the descriptor module builds (see op_design.md).
+validate(). The entry point is the native C++ operation ``ttnn.aten_cat``: it checks the same contract, drops the
+inputs with no elements, allocates the output (or takes ``output_tensor``) and launches one cached program.
 """
 
 from __future__ import annotations
@@ -15,8 +15,6 @@ import math
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
-
-from .aten_cat_program_descriptor import create_program_descriptor
 
 # ---------------------------------------------------------------------------
 # 1. INPUT_TAGGERS (verbatim from eval/prompts/aten_cat.txt)
@@ -177,30 +175,6 @@ def validate(tensors, dim, *, memory_config=None):
 # ---------------------------------------------------------------------------
 
 
-def aten_cat(tensors, dim: int, *, memory_config: ttnn.MemoryConfig = None) -> ttnn.Tensor:
-    """``torch.cat(tensors, dim)`` on device: one program, a new output buffer, zeros in its tile padding."""
-    axes = validate(tensors, dim, memory_config=memory_config)
-
-    kept = [t for t in tensors if _has_elements(t)]
-    rank = len(kept[0].shape)
-    d = dim % rank
-    out_shape = list(kept[0].shape)
-    out_shape[d] = sum(int(t.shape[d]) for t in kept)
-
-    output = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(out_shape),
-        kept[0].dtype,
-        ttnn.TILE_LAYOUT,
-        kept[0].device(),
-        memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG,
-    )
-
-    descriptor = create_program_descriptor(kept, d, output, axes)
-
-    # Each distinct input buffer once (an input passed twice is read twice through the RT table), output last.
-    io_tensors, seen = [], set()
-    for t in kept:
-        if t.buffer_address() not in seen:
-            seen.add(t.buffer_address())
-            io_tensors.append(t)
-    return ttnn.generic_op([*io_tensors, output], descriptor)
+# aten_cat(tensors, dim, *, memory_config=None, output_tensor=None): the native C++ operation
+# (ttnn/cpp/ttnn/operations/aten_cat), which checks this contract and refuses with the same exceptions.
+aten_cat = ttnn.aten_cat

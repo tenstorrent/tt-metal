@@ -115,7 +115,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
-#include "ttnn/ttnn/operations/aten_cat/kernels/aten_cat_common.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_cat/device/kernels/aten_cat_common.hpp"
 
 namespace aten_cat::wcompose {
 
