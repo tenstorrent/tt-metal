@@ -179,3 +179,24 @@ Obligation o634: progress recorded 00:47 EST; the chain reports each job (`ttp p
   x 6 + stages = whole call, residue named) and the gap line (13.54 s for Flash 10 s text, 8.0 s for the 10 s stream
   clip; open cuts from /home/smarton/fasth3/private/flash-cuts/FLASH-CUTS-1606.txt; this box's seconds are never set
   beside blx04's), bring READY's tip paragraph (all three copies) up to date, tp-commit, hand off done.
+
+## Run 6162 (2026-12-09 04:22 EST): tip 2b2e9aef9905 device check ended, finished
+- Chain tip2b1588 rc 0 (04:21 EST), one job v1-091632 (04:16-04:21 EST) on tree-2b2e9aef9905 with build-a29b7b89691c.
+  Rows: /home/smarton/fasth3/data/t1588/ROWS-tip2b.txt; records /home/smarton/fasth3/data/t1588/out/flashon-d30v/.
+- (a) Proof request (Flash 10 s first + last, seed 44): noise, latent 9e4ba95f7a2ecf18, frames 0b9816e082610250 and audio
+  b0a8bb3af139fae6 equal to blx04 job 343. Decoder path: each op's own (`decoder_fidelity` null), as the code says.
+  Call 15.494 = 6 x 2.239 + decode 1.284 + rest 0.776 (encode 0.397, set-up 0.080, audio 0.058, other 0.241), load 8.9.
+- (b) Flash 10 s text 1344x768 seed 44, as served, warm, twice (decoder path `attn`, rung 73728):
+  14.275 = 6 x 2.062 + decode 1.401 + rest 0.503 (encode 0.194, set-up 0.164, audio 0.057, other 0.088), load 6.7;
+  14.019 = 6 x 2.060 + decode 1.389 + rest 0.271 (encode 0.003, set-up 0.138, audio 0.057, other 0.073), load 6.3.
+  Both clips have the same latent (73e4c51f503360d3) and frames (c126f1c4565da800). Reconcile residue: under 0.001 s
+  (rest is the call minus forwards and decode; `other` 0.07-0.09 s is the part with no name).
+- Beside task 1612's row on tree a29b7b89691c on this box (job 1612f1-083830, load 14-28): 14.21 = 6 x 2.04 + decode 1.75
+  + rest 0.22. Decode 1.75 -> 1.40 s (-0.35 s; fidelity off 1.27 s). The call moved only 14.21 -> 14.15 (mean) / 14.02
+  (encode reused): this job's forwards read 0.02 s each higher (+0.12 s) and its first call paid a 0.19 s encode. Two
+  jobs, not one A/B job: the decode difference is the finding, the call difference is inside job-to-job spread.
+- Gap: 10 s text 14.15 s against 13.54 s = +0.61 s (+0.48 s with the encode reused); 10 s first + last 15.49 s against
+  8.0 s = +7.5 s. Open cuts: FLASH-CUTS-1606.txt rows 2, 3, 4, 10, 11, 12, 14 (row 8 is this landing, row 9 landed).
+- READY: tip sentence added in all three copies (box, data/t1588, tt-project/t1588), sha256 a05b63db7e7b6aee;
+  READY.tmpl has it too. Box at 04:30 EST: load 4.65, 20 T free under /mnt/raid, no job of this task running.
+- Nothing left to do in this task. Nothing under /home/smarton/fasth3/data/builds/ was changed.
