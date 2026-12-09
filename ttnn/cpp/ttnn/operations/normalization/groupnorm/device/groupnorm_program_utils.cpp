@@ -516,16 +516,13 @@ GroupNormShardedStaticCbSizes compute_sharded_gn_static_cb_sizes(
     const uint32_t group_size = W / num_groups;
     const uint32_t num_shards_r = H / per_core_M;
     const uint32_t num_shards_c = W / per_core_N;
-    // Groups that span channel cores (#40280): a core's segments start wherever the core edge cuts the groups, so one
-    // can span more tiles than a group laid out from the core's left edge. Size for the wider of the two.
+    // Groups that span channel cores (#40280): the factory sizes the kernel blocks from the widest segment of the split
+    // layout alone, so the circular buffers must use exactly that width.
     const bool split_groups = groupnorm_sharded_splits_groups(W, per_core_N, num_groups, per_core_N == W);
-    uint32_t block_wt = find_max_tile_span(per_core_N, group_size).first;
-    if (split_groups) {
-        block_wt = std::max(
-            block_wt,
-            make_groupnorm_split_layout(num_shards_c, per_core_N, group_size, num_groups, tile_width)
-                .block_width_tiles);
-    }
+    const uint32_t block_wt =
+        split_groups ? make_groupnorm_split_layout(num_shards_c, per_core_N, group_size, num_groups, tile_width)
+                           .block_width_tiles
+                     : find_max_tile_span(per_core_N, group_size).first;
 
     const uint32_t num_batches_per_core = num_batches > num_shards_r ? num_batches / num_shards_r : 1;
     const uint32_t num_groups_per_core = num_groups > num_shards_c ? num_groups / num_shards_c : 1;
