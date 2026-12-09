@@ -1,0 +1,54 @@
+RULE-1c-vs-author (task 1642): Flash 15 s first keyframe, arm 1c against the clip the author's own branch makes
+Written 2026-12-09 07:20 EST, before any clip of the author's branch for this cell is rendered, listed, exported or
+opened by this task. Not rewritten after that. RULE-port-add-1573.txt (task 1573's rule) is read as it is.
+Known when this was written: task 1573's rows of 1c against 1a (the 1c-against-1a table of 06:27 EST 12-09 and its
+VBench table), and that our own two arms from the same noise differ by frames PSNR 18.6, 24.3, 26.8 dB, frames PCC
+0.72, 0.92, 0.96 and latent PCC 0.87, 0.98, 0.99 (seeds 44, 42, 43). No picture row of the author's branch on this
+cell is known.
+
+CELL: HyperFlow Flash, hedgehog ex4 start picture (first keyframe, no last one), 15 s, 6 forwards; frame count and
+  size as the request files of task 1573's clips give them; seeds 44, 42, 43; the start noise of task 1573's clips.
+BASE = A: the author's branch pshah/hyperflow-flash at commit 4bf18ea1f153, rendered from that noise.
+ARM = 1c: task 1573's clips, label flashon-f1c-r2 (rung 111360, block-table floor on, land head 81b0eafe1701).
+BESIDE IT = 1a: task 1573's clips, label flashoff-f1a-r2 (as served). Its rows against A are posted under the same
+  lines; they decide nothing about 1c.
+VALID BASE: A's record must show the same request (frame count, size, forwards, start picture) and the same noise
+  sha256 as 1c's, or the job log must show the noise file of that seed was read. Else the seed gives no row.
+
+WHAT "AT LEAST LIKE THE AUTHOR'S" MEANS ON A LINE. The measures, tools and margins are those of task 1573's table
+(qual1573.sh, vb1573.py), with A in the place of 1a. On a line 1c
+  HOLDS               when it is not worse than A beyond the margin on the three-seed mean and on each seed,
+  HOLDS ON THE MEAN   when the mean is not worse beyond the margin and a seed is (the seeds are named),
+  MISSES              when the three-seed mean is worse than A beyond the margin.
+No spread arm exists for A, so no miss is called tolerated.
+
+LINES (1c against A):
+  0  first pass: frames PSNR, frames PCC, latent PCC (only if A's driver keeps the latent), audio cosine.
+     Posted, decides nothing alone.
+  1  flicker, sign text (method.py static_text): 1c at most 1.03 x A.
+  2  flicker, leaves (method.py static_leaves): 1c at most 1.03 x A.
+  3  fur detail at frame 120 (perframe.py, fur window): 1c not lower than A by 0.10 or more.
+  4  luma, mean Y at frames 0, 8, 24, 120 (dark.py): worse means farther from the start picture's mean Y than A is,
+     by more than 1.0 grey level. The table's own two-sided line (within 1.0 of the base) is printed as it is; a
+     frame where 1c differs from A by more than 1.0 but is nearer the start picture is "differs, not worse".
+     Contrast slopes at frames 8, 24, 120: posted; under A's is contrast loss, a defect, and is said.
+  5  frame 0 against the start picture (dB): 1c not more than 1.0 dB under A.
+  6  pulse (pulse1432): still pixels, fur window, sign window: 1c not higher than A's. No margin, as in the table.
+  7  background, bgstab ratio_own of 1c over A: at most 1.10 on every seed. A seed outside: 1c swims against A.
+  8  VBench subject_consistency, background_consistency, imaging_quality (fasth3-score): 1c not below A's.
+  9  audio, each arm's own quality: LUFS within 2 LU of A's, clipped share not above A's, noise floor at most 3 dB
+     over A's. If the author's branch gives no sound, the line is n/a against A and said so.
+  10 by eye: the side-by-side pair and the difference videos under it, and 2x crops of the sign text, the leaves and
+     the fur: no seam, tile seam, banding, colour shift, ghost, flash or pulse in 1c that A does not have. A number
+     of lines 1 to 8 is quoted only after the difference videos and the crops show the same thing.
+
+SAME TAKE, decided per seed before the rows are read: A and 1c are the same take when the stills at frames 0, 120,
+  240 and the last frame show the same pose of the animal, the same framing and the same camera position, and the
+  frames PCC of 1c against A is at least 0.70 (the lowest of our own two arms from the same noise is 0.72).
+  Otherwise the seed is a different take: lines 1, 2, 6 and 7 then compare two scenes on that seed; they are posted
+  with the words "different take" and decide nothing alone. Lines 3, 4, 5, 8, 9 and 10 are read all the same.
+  If every seed is a different take, the answer rests on lines 3, 4, 5, 8, 9 and 10, and that is said in the table.
+
+ANSWER: if 1c misses a line that decides, the cell stays as served, and the line is named with its numbers. If 1c
+  holds every deciding line, that is said; landing 1c is the coordinator's decision. Nothing lands from this task.
+  Three seeds of one prompt on one box: what was not watched in motion and what is not known is said.
