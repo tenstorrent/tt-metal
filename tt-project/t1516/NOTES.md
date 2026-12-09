@@ -480,3 +480,16 @@ Coordinator update: the driver of run 5699 submitted a pre-check about every 6 m
 - rc 0: check tt-project/t1516/match.md, commit it, `ttp note` each Slurm job (cluster, job id, node, start, end,
   purpose), post `ROWS` with the two byte pairs at once, AUTOMOVE-FIRST from tmp/t1516/submit-sacct.txt.
 - The points of run 6010's next step on b04u08 and on the other partition still hold.
+
+## Run 6066 (task 1557, 12-09 01:50-01:56 EST): spec update only; nothing submitted
+
+- Woken by a spec change: the Flash text rung follow-up (seeds 42 and 43 of four shapes) that the daemon folded in at
+  01:36 EST is task 1603's. Nothing done for it here (acked by `ttp note`).
+- No new cluster read by this run (exabox is a bonus now, message id 4379: one read a wake). The model-free probe's own
+  read of 01:43:24 EST (tmp/t1516/probe-idle.last): no node idle. bh-glx-120-b05u08 now reads `drained` (after Quad's
+  job 266878); b02u02, b02u08, b03u02, b03u08, b05u02 drained; b04u02 and b04u08 allocated to others. probe-idle.sh
+  exit 1 at 01:51 EST.
+- Tracked files: `tp-commit --check` lists none of this task (probe-idle.sh and wait1516.sh were committed in
+  0b2b06ff8993).
+- Next step unchanged: the light wake on probe-idle.sh, then the one detach of wait1516.sh (section of run 6042).
+  A drained b05u08 is never targeted; it comes back only when Slurm shows it idle and not drained.
