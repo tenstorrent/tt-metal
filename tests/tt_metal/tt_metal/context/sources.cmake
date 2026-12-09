@@ -10,3 +10,10 @@ set(UNIT_TESTS_CONTEXT_SMOKE_SOURCES
     test_seat_lock.cpp
     test_simulator_termination.cpp
 )
+
+if(TT_UMD_BUILD_GRENDEL_JTAG)
+    set(UNIT_TESTS_GRENDEL_EMU_SOURCES
+        grendel_emu_gate.cpp
+        test_dram_chiplet_emu.cpp
+    )
+endif()

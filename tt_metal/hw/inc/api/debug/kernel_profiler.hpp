@@ -80,7 +80,7 @@ constexpr bool DO_SUM = false;
 #endif
 // Accumulate mode: all worker RISCs (BRISC/NCRISC/TRISC) record main zones at the growing wIndex; erisc excluded.
 #if (PROFILE_KERNEL & PROFILER_OPT_DO_ACCUMULATE) && !defined(DISPATCH_KERNEL) && !defined(COMPILE_FOR_ERISC) && \
-    !defined(COMPILE_FOR_IDLE_ERISC) && !defined(COMPILE_FOR_AERISC)
+    !defined(COMPILE_FOR_IDLE_ERISC) && !defined(COMPILE_FOR_AERISC) && !defined(COMPILE_FOR_DRISC)
 constexpr bool DO_ACCUMULATE = true;
 #else
 constexpr bool DO_ACCUMULATE = false;
@@ -223,8 +223,8 @@ inline __attribute__((always_inline)) bool bufferHasRoom(uint32_t additional_slo
 
 #if defined(ARCH_QUASAR)
 inline __attribute__((always_inline)) uint64_t quasar_read_wall_clock_64() {
-#if defined(COMPILE_FOR_DISPATCH_ENGINE)
-    // Dispatch engines don't have Neos, so they can't read a Neo wall clock.
+#if defined(COMPILE_FOR_DISPATCH_ENGINE) || defined(COMPILE_FOR_DRISC)
+    // Dispatch engines and the DRAM chiplet CCEs have no Neo, so they can't read a Neo wall clock.
     return get_timestamp();
 #else
 #if defined(COMPILE_FOR_TRISC)
@@ -1093,7 +1093,7 @@ __attribute__((noinline)) void trace_only_init() {
 // Pick accumulating scope (workers) vs fixed-slot guaranteed scope (erisc/dispatch) for main/main-child zones; same
 // gate as DO_ACCUMULATE.
 #if (PROFILE_KERNEL & PROFILER_OPT_DO_ACCUMULATE) && !defined(DISPATCH_KERNEL) && !defined(COMPILE_FOR_ERISC) && \
-    !defined(COMPILE_FOR_IDLE_ERISC) && !defined(COMPILE_FOR_AERISC)
+    !defined(COMPILE_FOR_IDLE_ERISC) && !defined(COMPILE_FOR_AERISC) && !defined(COMPILE_FOR_DRISC)
 #define PROFILER_MAIN_SCOPE kernel_profiler::profileScopeMainAccumulate
 #else
 #define PROFILER_MAIN_SCOPE kernel_profiler::profileScopeGuaranteed
