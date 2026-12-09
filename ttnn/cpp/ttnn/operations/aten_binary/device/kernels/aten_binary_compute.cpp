@@ -8,14 +8,15 @@
 // soon as the reader pushes it. Both inputs and the output use PerBlockSize lifecycles with Block mapping. The chain
 // clamps the block to its DEST capacity (chain_max_block_v: 2 for the 2-slot chains, 1 for the 3-slot alpha chains,
 // at fp32 DEST, half sync), so CB wait/pop and reserve/push run once per DEST group; the per-block totals match the
-// reader's and the writer's. The host sizes CB rings against its own per-variant COMPUTE_SYNC_QUANTUM (CT arg 5);
+// reader's and the writer's. The host sizes CB rings against its own per-variant COMPUTE_SYNC_QUANTUM (SYNC_QUANTUM);
 // a static_assert below ties it to the helper's chain_max_block_v of the exact chain this variant runs, so a chain
 // change that alters the DEST group fails to compile instead of hanging.
 //
-// Chain variants (op_design.md "Block Operation Realization"). The dtype comes from the CB format (the single
-// source of truth, set on the host from a.dtype); `has_alpha` (CT arg 6) selects the fused-alpha chain:
+// Chain variants (op_design.md "Block Operation Realization"; arg names: aten_binary_args.hpp's compute_ct /
+// compute_common slots). The dtype comes from the CB format (the single source of truth, set on the host from
+// a.dtype); `has_alpha` (HAS_ALPHA) selects the fused-alpha chain:
 //   alpha == 1, float:  CopyTile a->D0, CopyTile b->D1, OpElem(D0,D1->D0), [Typecast fp32->bf16 RNE], PackTile D0
-//   alpha == 1, bf16 add/sub/mul with fused_rne (CT arg 9; host BF16_FUSED_RNE, on):
+//   alpha == 1, bf16 add/sub/mul with fused_rne (FUSED_RNE; host BF16_FUSED_RNE, on):
 //                       CopyTile a->D0, CopyTile b->D1, BinaryRneBf16<op>(D0,D1->D0), PackTile D0
 //                       (the op and the RNE in one SFPU pass, bit-identical to OpElem + Typecast; SFPLOADMACRO-
 //                       pipelined since Perf 2, aten_binary_sfpu.h)
@@ -28,22 +29,23 @@
 //                       (alpha_eff * 1.0 is exact, so the result is ONE fused MAD alpha_eff*b + a: torch's fmadd)
 //   alpha != 1, int32:  CopyTile a->D0, CopyTile b->D1, FillInt(alpha_eff)->D2, MulIntBinary(D1*D2->D1),
 //                       AddIntBinary(D0+D1->D0), PackTile D0   (all mod 2^32: torch's wraparound)
-// alpha_eff = alpha for add, -alpha for sub (host-folded, compute RT arg 1: float32 bits / int32 two's complement).
+// alpha_eff = alpha for add, -alpha for sub (host-folded, common arg ALPHA_BITS: float32 bits / int32 two's
+// complement).
 //
-// b operand (CT arg 7 `b_is_scalar`; op_design.md "Regimes"):
+// b operand (B_IS_SCALAR `b_is_scalar`; op_design.md "Regimes"):
 //   tensor b, no intra-tile broadcast (stream_none / stream_bcast_index): `CopyTile b->D1` from cb_b_tiles, one b
 //     tile per a tile.
-//   tensor b, stream_bcast_expanded (CT arg 10 b_bcast = Col / Row / Scalar): `UnaryBcast<b_bcast> b->D1` — the
+//   tensor b, stream_bcast_expanded (B_BCAST b_bcast = Col / Row / Scalar): `UnaryBcast<b_bcast> b->D1` — the
 //     reader delivers b's RAW page (only the bytes this unpack consumes) and the unpacker broadcasts column 0 / row 0 /
 //     element (0,0) into D1. Exact for every dtype on Blackhole (bf16 through srcB; fp32 / int32 by unpack-to-DEST plus
-//     an in-DEST broadcast). ROW: one b page per a tile (paged). COL / SCALAR: held b (CT args 11 b_held / 12
+//     an in-DEST broadcast). ROW: one b page per a tile (paged). COL / SCALAR: held b (B_HELD b_held / RING_PAGES
 //     ring_pages, per-core run_pos0, common run_len) — the reader pushes one b page per run of run_len flat tiles that
 //     share it (COL: an a tile row; SCALAR: an image times the innermost lead dims b broadcasts over, a one-element b
 //     the whole tensor; ROW under the reader's column walk, Perf 2: a tile column) and combine_with_b's run loop holds
 //     it across the run. Refinement 5 (COL) and Perf 1 (ROW,
 //     SCALAR); this replaced the reader's RISC-V expansion of b.
 //   Python-number b (scalar_arg): `FillBitcast<D1>` (float) / `FillInt<Int32, D1>` (int32) of the host's 32-bit word
-//     (compute RT arg 2) replaces the CopyTile; there is no cb_b_tiles. Same op element, so scalar div is true
+//     (common arg B_SCALAR_BITS) replaces the CopyTile; there is no cb_b_tiles. Same op element, so scalar div is true
 //     division (DivFast), never a reciprocal multiply. The host folds int32 alpha into the word (alpha*b mod 2^32),
 //     so int32 scalar_arg always runs the plain binary chain; float alpha keeps the fused Addcmul with D1 = the fill.
 //
@@ -128,7 +130,7 @@ constexpr ckernel::BinaryOp sfpu_binop_for() {
                : (op_code == args::op_code::SUB ? ckernel::BinaryOp::SUB : ckernel::BinaryOp::MUL);
 }
 
-// BinaryRneBf16<op>: D0 = RNE_bf16(D0 op D1) in ONE SFPU pass (CT arg 9; host BF16_FUSED_RNE). Bit-identical to
+// BinaryRneBf16<op>: D0 = RNE_bf16(D0 op D1) in ONE SFPU pass (FUSED_RNE; host BF16_FUSED_RNE). Bit-identical to
 // AddBinary / SubBinary / MulBinary followed by RneToBf16 — the same fp32 SFPU op (in0 + in1, in0 - in1, in0 * in1)
 // and the same integer RNE ((bits + 0x7FFF + bit16) & 0xFFFF0000, float32_to_bf16_rne) — but the result stays in an
 // LREG between the two, so the tile pays one SFPU pass, one init and one DEST load/store round instead of two. On
@@ -280,11 +282,11 @@ struct BRuns {
 // Bind the b operand (tensor CB or scalar fill) and run combine_block. A template, so only the selected b source
 // is instantiated (cb_b_tiles does not exist in scalar_arg).
 //
-// Held b (b_held, CT arg 11; COL / SCALAR): the reader pushes ONE raw b page per run (the flat tiles sharing that b
+// Held b (b_held, B_HELD; COL / SCALAR): the reader pushes ONE raw b page per run (the flat tiles sharing that b
 // page) and compute holds it across the run. The b input waits for it once per chain call (Upfront) and reads slot 0
 // for every tile (Scalar mapping) but never pops (PopPolicy::None hands the pop to this caller, the helper's documented
 // caller-managed lifecycle); the loop pops it when the run ends. The chain addresses a DEST group's tiles contiguously
-// from the CB front, so a group must not straddle the end of the a / out CB ring (ring_pages, CT arg 12): a run that
+// from the CB front, so a group must not straddle the end of the a / out CB ring (ring_pages, RING_PAGES): a run that
 // starts at a DEST-group-aligned ring position is one chain call (its groups tile the ring), and only a run starting
 // misaligned (after an odd-length run) is split where it crosses the ring's end.
 template <
