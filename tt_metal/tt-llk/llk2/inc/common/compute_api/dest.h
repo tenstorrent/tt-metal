@@ -41,6 +41,9 @@
 //   - At most LLK2_DEST_SECTIONS tensors reserved and not released at once: one more and math waits forever for a
 //     release later in the same kernel body. Release in reserve order. Both are LLK_ASSERTs (ENABLE_LLK_ASSERT).
 //   - Release once per section, on any tensor that shares the section (an op's result shares its output's release).
+//     A section may be released with nothing written or packed (reserve, then release): pack's release waits until
+//     math has reserved it. A section math wrote must have its last write read by a pack (or handed to the pack
+//     thread) before the release: the release orders the zeroing after the packer, not after math's own writes.
 //   - A view's tensor must fit one section: with two sections, 512 rows (8 tiles of 32x32) with a 16-bit Dest, 256
 //     rows (4 tiles) with a 32-bit Dest; twice that with one. Its format must match the kernel's Dest mode
 //     (kernel_settings.h). Both are checked at compile time.

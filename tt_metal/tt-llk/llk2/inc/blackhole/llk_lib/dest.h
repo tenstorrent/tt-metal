@@ -22,8 +22,9 @@
 //   ring_count_reserve<P>()    every thread: count a reserve and return the first row of the section it takes. The
 //                              Compute API calls it in front of ring_reserve, so its LLK_ASSERT catches a reserve
 //                              that would wait forever
-//   ring_release<Pack, P>()    pack: wait for the packer to finish, zero the oldest reserved section, give it back
-//                              (SEMGET)
+//   ring_release<Pack, P>()    pack: wait until math has reserved the section (SEMWAIT while the count is 0), wait
+//                              for the packer to finish, zero the oldest reserved section, give it back (SEMGET). So
+//                              a section released with nothing packed (reserve then release) cannot lose the SEMGET
 //   ring_count_release()       every thread: count a release; called once per release, after ring_release
 //
 // How the threads agree on the section. There is no shared section register. Each TRISC counts its own reserves and
@@ -40,7 +41,8 @@
 //   - a release without a reserve, or a release out of reserve order (compute_api/dest.h checks the section)
 //
 // No init call. dest_ring_sync is set up inside math's first ring_reserve, value 0, maximum Sections
-// (semaphore_setup_once, semaphores.h). The pack thread touches it only in ring_release, after math has posted it.
+// (semaphore_setup_once, semaphores.h). The pack thread touches it only in ring_release, and waits there until math
+// has posted it.
 // Every view of a kernel has the same Sections, so the first reserve sets the right maximum whichever view it is.
 //
 // Dest contents. ring_release zeroes the section after the packer has read it, as 1.0's
@@ -168,6 +170,15 @@ inline __attribute__((always_inline)) void ring_release()
     static_assert(On == Thread::Pack, "only the pack thread frees a Dest section");
     if constexpr (runs_on<On>)
     {
+        // First wait until math has reserved this section (its SEMPOST in ring_reserve): dest_ring_sync counts sections
+        // math reserved and pack has not released, so it is nonzero once math's matching reserve has posted. Nothing
+        // else orders this release after that reserve when the section was never packed (pack's hand-off waits on
+        // math_pack_sync, which math posts after its reserve). Without the wait, the pack thread can reach the SEMGET
+        // before math's SEMINIT or SEMPOST; a SEMGET at 0 is lost on silicon (SEMGET.md, NonContractualBehavior), and
+        // a one-section ring then waits forever at math's next reserve. 1.0's pack thread does the same wait
+        // (_llk_packer_wait_for_math_done_) before _llk_pack_dest_section_done_. Holds ZEROACC (Math) and the SEMGET
+        // (Sync, B1: the SEMGET changes the semaphore this SEMWAIT reads).
+        hal::sync::wait::semaphore<StallTarget::Math | StallTarget::Sync, SemaphoreCondition::WhileZero, dest_ring_sync>();
         // ZEROACC is a matrix-unit instruction: hold it until the packer is idle. The SEMGET behind it waits too.
         hal::sync::wait::stall<StallTarget::Math, StallCondition::PackerIdle>();
         constexpr hal::dst::DestWidth width = P.dest_fp32 ? hal::dst::DestWidth::Bits32 : hal::dst::DestWidth::Bits16;
