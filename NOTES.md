@@ -143,3 +143,12 @@ a call, picture held on seeds 44/42/43, bg ratio 1.065); text keeps today's pins
 - Next: finish the edit + one CPU test (fails on base), commit, stage the head on the freer lane, detached proof job
   (<= 600 s), ponytail, checks, `ttp push --detach`, landed note, note to sulphur. BALF chain: rc files
   `tt-project/state/runs/6239/{chain1633b,qual1633bf}.rc` not written yet at 07:53 EST.
+
+### Run 6252, state at 07:59 EST 12-09 (4th compaction)
+- Land worktree `/home/smarton/fasth3/data/t1633/land` (branch `...-land` off e6b750851e27): 7 source files edited,
+  uncommitted (agmm_config, feedforward, block, attention, transformer, pipeline, pipeline_flash).
+- Open in code: `by_rows = False` before `if dynamic_length:` in `agmm_pins`; the one new test in
+  `models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py` (`_one_block_transformer` gets `balanced_rows=()`).
+- Then: CPU tests through `ttp clip --`, fail-on-base proof, commit, stage tree on the freer lane, detached proof job
+  (first + last s44 frames 1130b80fcce284ad with no mode env; text s44 frames c126f1c4565da800), ponytail, checks, push.
+- Off value: `MINIMAX_H3_AGMM_MODE=accurate` at load. Canvas scope (1536x672, 768x1344 first + last) still open.
