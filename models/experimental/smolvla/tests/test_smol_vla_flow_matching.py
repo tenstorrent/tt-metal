@@ -9,12 +9,17 @@ Run with:
 """
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from models.experimental.smolvla.tt.smol_vla import SmolVLAActionHeads, get_timestep_embedding
+from models.experimental.smolvla.tt.smol_vla import (
+    SmolVLAActionHeads,
+    SmolVLAForActionPrediction,
+    get_timestep_embedding,
+)
 
 EXPERT_DIM = 720
 MIN_PERIOD = 4e-3
@@ -62,3 +67,43 @@ def test_embed_suffix_depends_on_time():
         early = heads(None, None, noisy_actions, torch.tensor([0.05]))
         late = heads(None, None, noisy_actions, torch.tensor([0.95]))
     assert (early - late).abs().max() > 1e-3
+
+
+def test_predict_action_integrates_from_gaussian_noise():
+    steps = 4
+    velocity = 2.0
+    action_shape = (1, 3, 2)
+    observed_actions = []
+    observed_times = []
+
+    def project_actions(actions):
+        observed_actions.append(actions.clone())
+        return actions
+
+    def embed_suffix(actions, timestep):
+        observed_times.append(timestep.item())
+        return actions
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(chunk_size=3, max_action_dim=2, text_hidden_size=4, num_expert_layers=1),
+        processor=lambda **kwargs: {},
+        _build_prefix_embeddings=lambda vision, inputs: vision,
+        compute_vlm_kv_cache=lambda prefix, num_layers: {},
+        ttnn_device=None,
+        action_heads=SimpleNamespace(
+            project_actions=project_actions,
+            embed_suffix=embed_suffix,
+            predict_velocity=lambda actions: torch.full_like(actions, velocity),
+        ),
+        expert_layers=lambda actions, vlm_kv_cache: actions,
+    )
+
+    seed = 42
+    expected_noise = torch.randn(action_shape, generator=torch.Generator().manual_seed(seed))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        result = SmolVLAForActionPrediction.predict_action(model, [], num_inference_steps=steps, action_dim=2)
+
+    torch.testing.assert_close(observed_actions[0], expected_noise)
+    assert observed_times == [1.0, 0.75, 0.5, 0.25]
+    torch.testing.assert_close(torch.from_numpy(result), expected_noise[0] - velocity)

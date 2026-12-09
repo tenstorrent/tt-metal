@@ -9,7 +9,7 @@ the PyTorch (CPU) implementation within acceptable tolerances.
 
 Tests:
 1. CPU vs TT PCC comparison (full trajectory)
-2. TT determinism (5 runs with seed set once)
+2. TT determinism (5 runs with the same seed)
 
 Usage:
     python models/experimental/smolvla/tests/test_smol_vla_verification.py
@@ -176,18 +176,17 @@ def run_verification(pcc_threshold: float = 0.90, num_inference_steps: int = 10)
             print(f"  {name:<8} {cpu_step0[i]:>10.4f} {tt_step0[i]:>10.4f} {diff:>10.4f}")
 
         # ============================================================
-        # TEST B: TT Determinism (stronger - no reseed inside loop)
+        # TEST B: TT determinism with the same initial noise
         # ============================================================
         print("\n" + "=" * 80)
-        print("RESULT B: TT DETERMINISM (5 runs, seed set ONCE before loop)")
+        print("RESULT B: TT DETERMINISM (5 runs, same seed each run)")
         print("=" * 80)
 
         print("[5/5] Running determinism test...")
 
         tt_actions = []
-        torch.manual_seed(42)  # Set ONCE before all runs
-
         for run in range(5):
+            torch.manual_seed(42)
             with torch.no_grad():
                 action = model_tt.predict_action(
                     images=[workspace],
@@ -212,7 +211,7 @@ def run_verification(pcc_threshold: float = 0.90, num_inference_steps: int = 10)
 
         print(f"\n  Max variance across runs: {max_var:.8f}")
         if all_identical:
-            print("  ✅ ALL 5 RUNS IDENTICAL (truly deterministic, no reseed)")
+            print("  ✅ ALL 5 RUNS IDENTICAL (same initial noise)")
         else:
             print("  ⚠️ Some variance detected (model may have internal randomness)")
 
