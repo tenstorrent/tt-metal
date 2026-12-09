@@ -183,17 +183,36 @@ struct math_for<op::Xielu, LAYOUT> {
 };
 
 // xIELU of a Dest span in place; param0 / param1 are alpha_p / alpha_n as fp32 bit patterns. Call xielu_init first.
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = 8,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_xielu(const std::uint32_t param0, const std::uint32_t param1) {
     using Math = XieluMath<is_fp32_dest_acc_en>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     const auto setup = math_setup<Math>(param0, param1);
-    // Own loop, not SfpuDestOp: the row is long and the shared Dest loop would unroll it.
+    // Own loop: the row is long and the shared Dest loop would unroll it.
     for (int d = 0; d < ITERATIONS; d++) {
         calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief Dest xIELU op type: the loop of @ref calculate_xielu, which is not unrolled. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<XieluMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<XieluMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { XieluMath<IS_FP32>::init_op(); }
+    static void calculate(const std::uint32_t param0, const std::uint32_t param1) {
+        calculate_xielu<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>(param0, param1);
+    }
+};
 
 template <bool APPROXIMATION_MODE>
 void xielu_init() {

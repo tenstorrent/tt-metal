@@ -14,7 +14,10 @@
 
 namespace ckernel::sfpu {
 
-// isclose math policy: out = (|a - b| <= atol + rtol * |b|) ? 1.0f : 0.0f. EQUAL_NAN as in torch.isclose.
+// isclose math policy: out = (|a - b| <= atol + rtol * |b|) ? 1.0f : 0.0f. EQUAL_NAN as in torch.isclose:
+//   false: a NaN in either input gives 0
+//   true:  NaN in both inputs gives 1, NaN in one gives 0
+// Float inputs only: the caller promotes an Int32 tensor to Float32 first (invoke_binary_ng_isclose).
 template <bool EQUAL_NAN>
 struct IscloseMath {
     using value_type = sfpi::vFloat;

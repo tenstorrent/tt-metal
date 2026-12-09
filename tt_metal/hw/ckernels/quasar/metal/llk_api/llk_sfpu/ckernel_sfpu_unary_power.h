@@ -22,6 +22,14 @@ namespace sfpu {
 
 // base ** pow by exp_21f of Moroz et al. 2022, Section 5 (https://doi.org/10.1109/MSP.2022.3157460), rounded to bf16.
 // Reads vConstFloatPrgm0 = 1 / ln(2), vConstFloatPrgm1 = -127, vConstFloatPrgm2 = NaN (UnaryPowerMath::init_op).
+// IS_POSITIVE_EXPONENT states pow >= 0 and picks the zero-base case. Special cases, also of the fp32 body below:
+//   base = 0, pow > 0: 0 (IS_POSITIVE_EXPONENT)
+//   base = 0, pow = 0: 1
+//   base = 0, pow < 0: NaN (not IS_POSITIVE_EXPONENT)
+//   base < 0, integer pow: signed result (negative for an odd pow)
+//   base < 0, non-integer pow: NaN
+//   underflow: clamped (pow * log2(base) is held at -127 or above)
+//   overflow: the fp32 body saturates to +inf; this body has no explicit saturation
 template <bool IS_POSITIVE_EXPONENT>
 sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat pow) {
     // The algorithm works in two steps:
@@ -301,7 +309,7 @@ template <bool IS_FP32, bool IS_POSITIVE_EXPONENT>
 struct UnaryPowerMath {
     using value_type = sfpi::vFloat;
 
-    // The same type for both signs of the exponent: one setup serves a run-time choice between the two.
+    // The same type for both signs of the exponent.
     using Setup = UnaryPowerSetup;
 
     static void init_op() {
@@ -311,7 +319,12 @@ struct UnaryPowerMath {
     }
 
     // exponent: the exponent as an fp32 bit pattern.
-    sfpi_inline static Setup setup(const std::uint32_t exponent) { return {Converter::as_float(exponent)}; }
+    sfpi_inline static Setup setup(const std::uint32_t exponent) {
+        LLK_ASSERT(
+            (Converter::as_float(exponent) >= 0.0f) == IS_POSITIVE_EXPONENT,
+            "UnaryPowerMath: IS_POSITIVE_EXPONENT must match the sign of the exponent");
+        return {Converter::as_float(exponent)};
+    }
 
     sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat base) {
         if constexpr (IS_FP32) {
@@ -335,22 +348,23 @@ inline void power_init() {
 }
 
 // base ** exponent over a Dest span, in place; exponent is an fp32 bit pattern. Call sfpu_unary_pow_init first.
-// Own loops, not SfpuDestOp: one setup serves both signs of the exponent.
+// Own loops, not SfpuDestOp: the sign of the exponent picks the math at run time.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_unary_power(const std::uint32_t exponent) {
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
     using PositiveMath = UnaryPowerMath<is_fp32_dest_acc_en, true /*IS_POSITIVE_EXPONENT*/>;
     using NegativeMath = UnaryPowerMath<is_fp32_dest_acc_en, false /*IS_POSITIVE_EXPONENT*/>;
     const float pow_scalar = Converter::as_float(exponent);
-    const auto setup = math_setup<PositiveMath>(exponent);
 
     if (pow_scalar >= 0.0f) {
+        const auto setup = math_setup<PositiveMath>(exponent);
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             calculate_operands<PositiveMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
             sfpi::dst_reg++;
         }
     } else {
+        const auto setup = math_setup<NegativeMath>(exponent);
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             calculate_operands<NegativeMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});

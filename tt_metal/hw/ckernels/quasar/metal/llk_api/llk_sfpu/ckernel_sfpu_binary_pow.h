@@ -23,7 +23,14 @@ namespace ckernel {
 namespace sfpu {
 
 // base ** pow by exp_21f (https://doi.org/10.1109/MSP.2022.3157460); reads vConstFloatPrgm0 = 1 / ln(2), Prgm1 = -127.
-// The parity test converts pow through vSMag16 (saturates at +-32767): a negative base with a larger |pow| gives NaN.
+// Special cases:
+//   base = 0, pow > 0: 0
+//   base = 0, pow < 0: NaN
+//   base < 0, integer pow: signed result (negative for an odd pow)
+//   base < 0, non-integer pow: NaN
+//   overflow / underflow: clamped
+// Parity limit: the parity test converts pow through vSMag16, which saturates at +-32767, so a larger |pow| reads as
+// non-integer and a negative base gives NaN where the true result is finite: (-1) ** 40000 gives NaN, not 1.
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat pow) {
     // The algorithm works in two steps:
@@ -147,8 +154,20 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
     return y;
 }
 
-// base ** pow on a 32-bit register, also for calculate_rpow (scalar as base). The zero-base block is fp32-only: the
-// bf16 body still returns +0 for pow(0, NaN) and NaN for pow(0, pow < 0) (#53922). Parity limit as in the bf16 body.
+// base ** pow on a 32-bit register. Also the body of calculate_rpow, which passes its scalar as base: ttnn.rpow(y, 0.0)
+// is pow(0, y) and takes the zero-base cases below. The zero-base block is fp32-only: the bf16 body still returns +0
+// for pow(0, NaN) and NaN for pow(0, pow < 0) (#53922, deferred there on tt-llk#675).
+// Special cases:
+//   base = +-0, pow > 0: +-0 for a finite pow, with the base sign only for an odd integer pow; pow = +inf gives +0
+//   base = +-0, pow < 0: +-inf for a finite pow, with the base sign only for an odd integer pow; pow = -inf gives +inf
+//   base = +-0, pow = +-0: 1
+//   base = +-0, pow = NaN: NaN
+//   base < 0, integer pow: signed result (negative for an odd pow)
+//   base < 0, non-integer pow: NaN
+//   overflow / underflow: clamped
+// Parity limit as in the bf16 body. Here it also costs the zero-base sign: a -0 base loses it for an odd pow in
+// 32767 < |pow| < 2**24, because the saturated pow reads as non-integer and the negative-base branch overwrites y with
+// a positive NaN before the zero-base fills copy its sign. A +0 base is unaffected; the magnitude stays correct.
 sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat pow) {
     // The algorithm works in two steps:
     // 1) Compute log2(base)

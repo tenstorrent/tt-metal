@@ -163,12 +163,27 @@ inline constexpr bool srcs_has_loadmacro = false;
 template <sfpi::DataLayout LAYOUT>
 inline constexpr sfpi::DataLayout srcs_math_layout = LAYOUT == sfpi::DataLayout::I32 ? sfpi::DataLayout::SM32 : LAYOUT;
 
+/**
+ * @brief SrcS layout the result of @p OP on @p MATH_LAYOUT is stored with. An Int32 result is sign-magnitude in SrcS:
+ *        the op must state it as SM32 (an I32 math would store two's-complement words the packer misreads).
+ */
+template <typename OP, sfpi::DataLayout MATH_LAYOUT>
+struct srcs_out_layout_of {
+    static constexpr sfpi::DataLayout stated = op_out_layout<OP, MATH_LAYOUT>;
+    static_assert(
+        stated != sfpi::DataLayout::I32 || detail::out_is_word_of<math_for<OP, MATH_LAYOUT>>,
+        "an Int32 result in SrcS is sign-magnitude: state it as SM32");
+    static constexpr sfpi::DataLayout value = register_layout<stated>;
+};
+template <typename OP, sfpi::DataLayout MATH_LAYOUT>
+inline constexpr sfpi::DataLayout srcs_out_layout = srcs_out_layout_of<OP, MATH_LAYOUT>::value;
+
 /** @brief The SrcS op type of an op tag on a layout. I32 slices are sign-magnitude, see @ref srcs_math_layout. */
 template <
     typename OP,
     sfpi::DataLayout LAYOUT,
     SfpuImpl IMPL = SfpuImpl::Sfpi,
-    sfpi::DataLayout OUT_LAYOUT = register_layout<op_out_layout<OP, srcs_math_layout<LAYOUT>>>>
+    sfpi::DataLayout OUT_LAYOUT = srcs_out_layout<OP, srcs_math_layout<LAYOUT>>>
 using srcs_op_t = SfpuSrcsOp<
     math_for_t<OP, srcs_math_layout<LAYOUT>>,
     LAYOUT,
@@ -214,7 +229,6 @@ struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT,
 
 /** @brief The @ref SfpuSrcsDestOp of an op tag; the result is stored with @ref op_out_layout of the op. */
 template <typename OP, sfpi::DataLayout LAYOUT, sfpi::DataLayout DEST_LAYOUT>
-using srcs_dest_op_t =
-    SfpuSrcsDestOp<math_for_t<OP, LAYOUT>, LAYOUT, DEST_LAYOUT, register_layout<op_out_layout<OP, LAYOUT>>>;
+using srcs_dest_op_t = SfpuSrcsDestOp<math_for_t<OP, LAYOUT>, LAYOUT, DEST_LAYOUT, srcs_out_layout<OP, LAYOUT>>;
 
 }  // namespace ckernel::sfpu

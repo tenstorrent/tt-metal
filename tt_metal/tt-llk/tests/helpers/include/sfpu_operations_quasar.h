@@ -2565,6 +2565,37 @@ constexpr ckernel::sfpu::QuantVariant quant_variant_of()
 }
 
 /**
+ * @brief Op tag of a quant-family op. Quant states the encoding of its Int32 result; Requant and Dequant take it
+ *        from the layout of their Int32 operand (@ref quant_op_layout).
+ */
+template <ckernel::BinaryOp OP, bool SIGN_MAGNITUDE_FORMAT>
+constexpr auto quant_op_tag()
+{
+    namespace op = ckernel::op;
+    if constexpr (OP == ckernel::BinaryOp::QUANT)
+    {
+        return op::Quant<SIGN_MAGNITUDE_FORMAT ? sfpi::DataLayout::SM32 : sfpi::DataLayout::I32> {};
+    }
+    else if constexpr (OP == ckernel::BinaryOp::REQUANT)
+    {
+        return op::Requant {};
+    }
+    else if constexpr (OP == ckernel::BinaryOp::DEQUANT)
+    {
+        return op::Dequant {};
+    }
+    else
+    {
+        static_assert(unhandled_op<OP>, "quant_op_tag: unhandled quant BinaryOp");
+    }
+}
+
+/** @brief Layout of operand A of a quant-family op type: F32 for Quant, Int32 (I32 or SM32) for Requant and Dequant. */
+template <ckernel::BinaryOp OP, bool SIGN_MAGNITUDE_FORMAT>
+inline constexpr sfpi::DataLayout quant_op_layout =
+    OP == ckernel::BinaryOp::QUANT ? sfpi::DataLayout::F32 : (SIGN_MAGNITUDE_FORMAT ? sfpi::DataLayout::SM32 : sfpi::DataLayout::I32);
+
+/**
  * @brief Op tag (`ckernel::op::<Name>`, ckernel_sfpu_ops.h) of a binary op on a float Dest; no_op_tag when it has none.
  *
  * ADD is not here: call_binary_sfpu_operation_quasar names its op type itself. SUB and RSUB round to bf16 in
@@ -2662,7 +2693,7 @@ constexpr auto binary_float_op_tag()
 
 /**
  * @brief Op tag of a binary op on an Int32 Dest; no_op_tag when it has none. Int32 fmod / remainder / max / min
- *        and the quant family (two input layouts) keep their named kernels.
+ *        keep their named kernels. The quant family has two input layouts and its own tags, @ref quant_op_tag.
  */
 template <ckernel::BinaryOp OP>
 constexpr auto binary_int32_op_tag()
@@ -2859,8 +2890,17 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
     }
     else if constexpr (quasar_binary_op_is_quant(OP))
     {
-        // One op-templated quant kernel; DEQUANT's caller passes bits of -zero_point.
-        quant_family_init<quant_variant_of<OP>(), SIGN_MAGNITUDE_FORMAT>(zero_point);
+        // DEQUANT's caller passes bits of -zero_point.
+        if constexpr (kComputeApiKernels)
+        {
+            // The kernel quant_tile / requant_tile / dequant_tile call.
+            quant_family_init<quant_variant_of<OP>(), SIGN_MAGNITUDE_FORMAT>(zero_point);
+        }
+        else
+        {
+            // The op type: its math programs the zero point, init_op() takes no values.
+            ckernel::sfpu::math_for_t<decltype(quant_op_tag<OP, SIGN_MAGNITUDE_FORMAT>()), quant_op_layout<OP, SIGN_MAGNITUDE_FORMAT>>::init(zero_point);
+        }
     }
     // The 8-bit quantization.h entry points, through the *_tile_init wrappers' init macro. The function
     // reference drops requant_init's default arguments, so out_zero_point is passed explicitly.
@@ -3492,16 +3532,24 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
     }
     else if constexpr (quasar_binary_op_is_quant(OP))
     {
-        SFPU_BINARY_CALL_TINY_TILE(
-            DST_SYNC,
-            is_fp32_dest_acc_en,
-            TILE_SHAPE,
-            quant_family,
-            (quant_variant_of<OP>(), ITERATIONS, SIGN_MAGNITUDE_FORMAT),
-            src0_tile,
-            src1_tile,
-            dst_tile,
-            vector_mode);
+        if constexpr (kComputeApiKernels)
+        {
+            SFPU_BINARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                quant_family,
+                (quant_variant_of<OP>(), ITERATIONS, SIGN_MAGNITUDE_FORMAT),
+                src0_tile,
+                src1_tile,
+                dst_tile,
+                vector_mode);
+        }
+        else
+        {
+            ckernel::sfpu::dest_op_t<decltype(quant_op_tag<OP, SIGN_MAGNITUDE_FORMAT>()), quant_op_layout<OP, SIGN_MAGNITUDE_FORMAT>, ITERATIONS, TILE_SHAPE>::
+                template run<DST_SYNC, is_fp32_dest_acc_en>(src0_tile, src1_tile, dst_tile, vector_mode);
+        }
     }
     // The 8-bit quantization.h entry points, as each *_tile wrapper calls them. UInt8 output shares
     // the Int32 kernels; OUTPUT_FORMAT only changes the init.

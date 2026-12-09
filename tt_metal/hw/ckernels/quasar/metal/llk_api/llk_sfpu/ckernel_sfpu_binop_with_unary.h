@@ -59,6 +59,12 @@ void calculate_binop_with_scalar(std::uint32_t param) {
         param);
 }
 
+// x * scalar on a Dest span in place; param: the scalar as an fp32 bit pattern.
+template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
+void calculate_mul(std::uint32_t param) {
+    calculate_binop_with_scalar<APPROXIMATION_MODE, MUL, ITERATIONS, is_fp32_dest_acc_en>(param);
+}
+
 /** @brief Int32 x + scalar or x - scalar math policy; a sign-magnitude operand is cast around it, the scalar never. */
 template <int BINOP_MODE, bool SIGN_MAGNITUDE_FORMAT = false>
 struct BinopWithScalarIntMath {

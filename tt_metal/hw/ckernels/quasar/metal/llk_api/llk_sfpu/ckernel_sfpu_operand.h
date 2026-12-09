@@ -129,6 +129,13 @@ template <typename MATH_FOR, sfpi::DataLayout LAYOUT>
 inline constexpr sfpi::DataLayout out_layout_of<MATH_FOR, LAYOUT, std::void_t<decltype(MATH_FOR::out_layout)>> =
     MATH_FOR::out_layout;
 
+// math_for<OP, LAYOUT>::out_is_word when the specialization declares it: an I32 result that is a raw word, not an
+// Int32 value.
+template <typename MATH_FOR, typename = void>
+inline constexpr bool out_is_word_of = false;
+template <typename MATH_FOR>
+inline constexpr bool out_is_word_of<MATH_FOR, std::void_t<decltype(MATH_FOR::out_is_word)>> = MATH_FOR::out_is_word;
+
 }  // namespace detail
 
 /** @brief SFPI vector type a register @p LAYOUT loads into and stores from. */

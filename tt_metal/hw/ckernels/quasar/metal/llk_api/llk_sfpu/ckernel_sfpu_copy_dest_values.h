@@ -56,7 +56,8 @@ struct math_for<op::CopyDestValue, LAYOUT> {
 };
 
 // Bit-exact copy of one Dest tile onto another (may alias). DATA_FORMAT names the SFPLOAD/SFPSTORE mode: DEFAULT would
-// load a narrow-integer payload as float. (in, out, unused) is the Blackhole argument order.
+// load a narrow-integer payload as float. It must be the format actually in Dest (for float data, Float32 when Dest
+// is 32-bit), and Int32 keeps the INT32 mode (TEN-4674). (in, out, unused) is the Blackhole argument order.
 template <
     DataFormat DATA_FORMAT,
     [[maybe_unused]] bool APPROXIMATION_MODE,

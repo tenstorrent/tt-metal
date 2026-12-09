@@ -86,14 +86,14 @@ struct math_for<op::Logsigmoid, LAYOUT> {
 };
 
 // Logsigmoid of Dest tile in0 = x with in1 = exp(-x); call logsigmoid_init first, and again after any other SFPU init.
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_logsigmoid(
     const std::uint32_t dst_index_in0,  // Index for input (x)
     const std::uint32_t dst_index_in1,  // Index for exp(-x)
     const std::uint32_t dst_index_out)  // Index for output
 {
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
     const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
     const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
@@ -104,6 +104,23 @@ inline void calculate_logsigmoid(
         sfpi::dst_reg++;
     }
 }
+
+/** @brief Dest logsigmoid op type: the loop of @ref calculate_logsigmoid, which is not unrolled; Tile32x32 only. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS>
+struct SfpuDestOp<LogsigmoidMath, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>
+    : SfpuDestOpBase<SfpuDestOp<LogsigmoidMath, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>, 2 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = trisc::DstTileShape::Tile32x32;
+
+    static void init_op() { LogsigmoidMath::init_op(); }
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        calculate_logsigmoid<false /*APPROXIMATION_MODE*/, ITERATIONS, LAYOUT>(
+            dst_index_in0, dst_index_in1, dst_index_out);
+    }
+};
 
 template <bool APPROXIMATION_MODE>
 void logsigmoid_init() {

@@ -76,6 +76,7 @@ inline __attribute__((always_inline)) sfpi::vBool _zero_comp_pred_(sfpi::vInt v,
 }
 
 // True for gtez: the result defaults to 1 and 0 is written on ltz, one SFPU op fewer than an OR-combine.
+// +-0 is not in the strict-negative set, so gtez(+-0) keeps the default 1, as in IEEE.
 template <SfpuType COMP_MODE>
 inline constexpr bool _zero_comp_writes_zero_() {
     return COMP_MODE == SfpuType::greater_than_equal_zero;

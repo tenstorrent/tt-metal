@@ -18,7 +18,12 @@
 namespace ckernel {
 namespace sfpu {
 
-// atan2(y, x) of one row, quadrant-resolved, IEEE corner cases; 7-term polynomial on a 32-bit Dest, else 3-term.
+// atan2(y, x) of one row, quadrant-resolved, IEEE corner cases (|x| == |y|, both zero, negative x including -0.0, NaN).
+// Dest width and APPROXIMATION_MODE select independent pieces:
+//   polynomial: 7-term on a 32-bit Dest, else 3-term; APPROXIMATION_MODE does not select it
+//   store rounding: round-to-nearest bf16 on a 16-bit Dest only; a 32-bit Dest keeps the full-width result
+//   reciprocal: LUT seed only when APPROXIMATION_MODE or a 16-bit Dest; LUT seed plus two Newton-Raphson steps for a
+//               32-bit Dest without APPROXIMATION_MODE
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_atan2_(sfpi::vFloat y, sfpi::vFloat x) {
     // Reciprocal only: LUT seed is bf16-accurate; two Newton steps are used solely on
@@ -131,7 +136,8 @@ struct math_for<op::Atan2<APPROXIMATION_MODE>, LAYOUT> {
     using type = Atan2Math<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// atan2(in0, in1) over two Dest tiles into a third; call calculate_sfpu_atan2_init with the same arguments first.
+// atan2(in0, in1) over two Dest tiles into a third, which may be either input; call calculate_sfpu_atan2_init with
+// the same arguments first.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,

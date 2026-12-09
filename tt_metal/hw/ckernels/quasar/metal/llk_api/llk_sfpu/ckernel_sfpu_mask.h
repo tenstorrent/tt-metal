@@ -29,11 +29,12 @@ struct MaskFloatMath {
 
     template <typename Input0, typename Input1, typename Output>
     sfpi_inline static void apply(const Input0& input0, const Input1& input1, const Output& output, const int index) {
+        // The mask is loaded before the copy: the output may be the mask tile.
+        vFloat mask = input1.load(index);
         if constexpr (!IN_PLACE) {
             output.store_noinc(index, input0.load(index));
         }
         constexpr float fill = POSINF ? std::numeric_limits<float>::infinity() : 0.0f;
-        vFloat mask = input1.load(index);
         v_if(_sfpu_is_fp16_zero_(mask)) { output.store(index, fill); }
         v_endif;
     }
@@ -47,10 +48,11 @@ struct MaskIntMath {
 
     template <typename Input0, typename Input1, typename Output>
     sfpi_inline static void apply(const Input0& input0, const Input1& input1, const Output& output, const int index) {
+        // The mask is loaded before the copy: the output may be the mask tile.
+        vInt mask = input1.load(index);
         if constexpr (!IN_PLACE) {
             output.store_noinc(index, input0.load(index));
         }
-        vInt mask = input1.load(index);
         if constexpr (SIGN_MAGNITUDE_FORMAT) {
             // The cast turns -0 (0x80000000) into the word 0 that mask == 0 tests.
             mask = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(mask));

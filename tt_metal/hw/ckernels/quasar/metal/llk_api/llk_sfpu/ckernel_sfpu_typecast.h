@@ -287,24 +287,27 @@ inline constexpr DataFormat _typecast_format_() {
 }
 
 // Math of op::Typecast<TO> on Dest and SrcS: from the format of LAYOUT to the format of TO, stored with TO. SM32 on
-// either end marks every Int32 end sign-magnitude. A 32-bit input layout (F32, I32, SM32) says the register is
-// 32-bit: TO = SM8 / U8 is then stored as a whole I32 word.
+// either end marks every Int32 end sign-magnitude, so there is no math between I32 and SM32 (it would be a raw
+// copy). A 32-bit input layout (F32, I32, SM32) says the register is 32-bit: TO = SM8 / U8 is then stored as a
+// whole I32 word (out_is_word).
 template <sfpi::DataLayout TO, sfpi::DataLayout LAYOUT>
 struct math_for<op::Typecast<TO>, LAYOUT> {
     static constexpr DataFormat src_format = _typecast_format_<LAYOUT>();
     static constexpr DataFormat dst_format = _typecast_format_<TO>();
     static constexpr bool is_32bit =
         LAYOUT == sfpi::DataLayout::F32 || LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32;
+    static constexpr bool is_int32_recode = (LAYOUT == sfpi::DataLayout::I32 && TO == sfpi::DataLayout::SM32) ||
+                                            (LAYOUT == sfpi::DataLayout::SM32 && TO == sfpi::DataLayout::I32);
     using type = std::conditional_t<
-        src_format == DataFormat::Invalid || dst_format == DataFormat::Invalid,
+        src_format == DataFormat::Invalid || dst_format == DataFormat::Invalid || is_int32_recode,
         NoMath,
         TypecastMath<
             src_format,
             dst_format,
             LAYOUT == sfpi::DataLayout::SM32 || TO == sfpi::DataLayout::SM32,
             _typecast_is_word_int8_<dst_format, is_32bit>()>>;
-    static constexpr sfpi::DataLayout out_layout =
-        _typecast_is_word_int8_<dst_format, is_32bit>() ? sfpi::DataLayout::I32 : TO;
+    static constexpr bool out_is_word = _typecast_is_word_int8_<dst_format, is_32bit>();
+    static constexpr sfpi::DataLayout out_layout = out_is_word ? sfpi::DataLayout::I32 : TO;
 };
 
 /** @brief Dest typecast op type for two's-complement Int32: the ADDR_MOD_6 loop, see @ref calculate_typecast. */
