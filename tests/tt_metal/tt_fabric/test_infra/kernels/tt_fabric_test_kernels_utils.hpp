@@ -116,8 +116,8 @@ struct LapHistogram {
     tt_l1_ptr uint32_t* words;
     tt_l1_ptr uint32_t* log;
     uint32_t lap_start = 0;  // wall clock low word: laps are timed with wrap-safe 32-bit deltas (< 2^32 cycles)
-    uint32_t last_lap_start = 0;  // start of the lap lap_done() last recorded, for pace()
-    uint32_t overruns = 0;        // paced laps whose work took longer than the lap period
+    uint32_t next_grid = 0;  // paced laps: the next grid point, origin + k x period (fixed origin: loop start)
+    uint32_t overruns = 0;   // paced laps that started after their grid point (the previous lap overran)
     uint64_t sum = 0;
     uint32_t laps = 0;
     uint32_t min = 0xFFFFFFFF;
@@ -129,13 +129,15 @@ struct LapHistogram {
         words(reinterpret_cast<tt_l1_ptr uint32_t*>(result_buffer_base) + LAP_HIST_BASE_WORD_INDEX),
         log(reinterpret_cast<tt_l1_ptr uint32_t*>(result_buffer_base) + LAP_LOG_BASE_WORD_INDEX) {}
 
-    FORCE_INLINE void start(uint32_t now) { lap_start = now; }
+    FORCE_INLINE void start(uint32_t now) {
+        lap_start = now;
+        next_grid = now;
+    }
 
     // The low word alone: a 64-bit get_timestamp() read can tear at the low-word wrap (see stream_idle_wait).
     FORCE_INLINE void lap_done() {
         const uint32_t now = get_timestamp_32b();
         const uint32_t cycles = now - lap_start;
-        last_lap_start = lap_start;
         lap_start = now;
         if (laps < LAP_LOG_CAPACITY) {
             log[laps] = cycles;
@@ -156,21 +158,23 @@ struct LapHistogram {
         }
     }
 
-    // Paced laps: wait until the lap that just ended is `period` cycles old and start the next lap on that grid
-    // point; a lap that overran counts and the next starts now. Returns the cycles waited.
+    // Paced laps on a fixed grid (origin = loop start): the next lap starts at its grid point, origin + k x period.
+    // If that point has already passed (the previous lap overran), the lap starts now and counts as an overrun, but
+    // the grid does not move, so the sender falls back into phase as soon as its laps fit again (an overrun must
+    // not re-anchor one sender's grid against the others'). Returns the cycles waited.
     FORCE_INLINE uint32_t pace(uint32_t period) {
-        const uint32_t deadline = last_lap_start + period;
+        next_grid += period;
         uint32_t now = get_timestamp_32b();
-        if (static_cast<int32_t>(now - deadline) > 0) {
+        if (static_cast<int32_t>(now - next_grid) > 0) {
             overruns++;
             lap_start = now;
             return 0;
         }
         const uint32_t wait_start = now;
-        while (static_cast<int32_t>(now - deadline) < 0) {
+        while (static_cast<int32_t>(now - next_grid) < 0) {
             now = get_timestamp_32b();
         }
-        lap_start = deadline;
+        lap_start = next_grid;
         return now - wait_start;
     }
 

@@ -224,11 +224,12 @@ void kernel_main() {
                 free_slots = conn->get_num_free_write_slots();
                 if (free_slots == 0) {
                     slot_waits++;
-                    const uint64_t wait_start = get_timestamp();
+                    // 32-bit wrap-safe delta: a 64-bit get_timestamp() read can tear (see stream_idle_wait).
+                    const uint32_t wait_start = get_timestamp_32b();
                     do {
                         free_slots = conn->get_num_free_write_slots();
                     } while (free_slots == 0);
-                    wait_cycles += get_timestamp() - wait_start;
+                    wait_cycles += get_timestamp_32b() - wait_start;
                 }
             }
             free_slots--;
