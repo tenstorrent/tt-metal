@@ -2,7 +2,9 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import pytest
+import re
 import torch
 import math
 
@@ -12,7 +14,19 @@ from tt_py_test_utils_common.perf.benchmarking_utils import BenchmarkProfiler
 from tracy import signpost
 
 from tests.ttnn.utils_for_testing import assert_equal, assert_allclose, assert_with_pcc, assert_with_ulp
-from tt_py_test_utils_common.utility_functions import skip_for_slow_dispatch, run_for_blackhole
+from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+    check_readable,
+    docstring_dtype_conversion_params,
+    docstring_dtype_layout_params,
+    docstring_interleaved_buffer_type_params,
+    interleaved_memory_config,
+)
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_exact,
+    convertible_input,
+    full_range_input,
+)
+from tt_py_test_utils_common.utility_functions import skip_for_slow_dispatch, run_for_blackhole, is_blackhole, is_quasar
 
 shapes = [[[1, 1, 32, 32]], [[3, 1, 320, 384]], [[1, 1, 128, 7328]]]
 
@@ -108,6 +122,36 @@ def test_tilize_height_sharded_to_interleaved(device, tensor_shape, num_cores):
     assert tt_output.layout == ttnn.TILE_LAYOUT
     assert tt_output.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
     assert_equal(torch_input, ttnn.to_torch(tt_output))
+
+
+@pytest.mark.parametrize(
+    "tensor_shape, shard_height, num_cores",
+    [
+        ([1, 1, 1312, 128], 1280, 2),  # partial last shard: 32 of 1280 rows
+        ([1, 1, 1568, 256], 768, 3),  # partial last shard: 32 of 768 rows
+        ([1, 1, 2560, 128], 1280, 2),  # control: shards cover the height exactly
+    ],
+)
+def test_tilize_height_sharded_partial_shard_to_interleaved(device, tensor_shape, shard_height, num_cores):
+    # A HEIGHT_SHARDED input whose last shard is partial must not write tiles past the end of the
+    # interleaved L1 output. The overrun lands in the L1 buffer allocated just above the output.
+    torch.manual_seed(0)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_cores - 1, 0))})
+    shard_spec = ttnn.ShardSpec(grid, [shard_height, tensor_shape[-1]], ttnn.ShardOrientation.ROW_MAJOR)
+    input_mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    torch_input = torch.rand(tensor_shape, dtype=torch.bfloat16)
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=input_mem_config
+    )
+    torch_sentinel = torch.full([1, 1, 1024, 1024], 7.0, dtype=torch.bfloat16)
+    tt_sentinel = ttnn.from_torch(
+        torch_sentinel, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    tt_output = ttnn.tilize(tt_input, memory_config=ttnn.L1_MEMORY_CONFIG)
+    assert tt_output.layout == ttnn.TILE_LAYOUT
+    assert tt_output.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+    assert_equal(torch_input, ttnn.to_torch(tt_output))
+    assert_equal(torch_sentinel, ttnn.to_torch(tt_sentinel))
 
 
 @pytest.mark.parametrize("api", ["tilize", "to_layout"])
@@ -554,10 +598,6 @@ def test_tilize_width_sharded_dram_input_45331(device, shard_shape):
 
 
 def test_tilize_width_sharded_dram_input_to_l1_sharded_output_49107(device):
-    # RuntimeError: No core coordinate found at location: (8, 0, TENSIX, LOGICAL)
-    # DRAM grid x-size (9 on BH) exceeds the valid Tensix logical core range on this board.
-    # Tracked in: https://github.com/tenstorrent/tt-metal/issues/50689
-    pytest.skip("Skipping: DRAM grid x-size maps outside valid Tensix logical cores — #50689")
     torch.manual_seed(0)
     num_cores = device.dram_grid_size().x
     shard_shape = (32, 64)
@@ -757,6 +797,149 @@ def test_tilize_fp32_lossless_via_to_layout(device):
     output_tensor = ttnn.to_torch(tt_output)
 
     assert torch.equal(input_tensor, output_tensor)
+
+
+def _make_int32_precision_tensor(shape):
+    """Full-range int32 values, with the extremes and values wider than 24 bits in the first row."""
+    torch.manual_seed(35303)
+    t = torch.randint(-(2**31), 2**31 - 1, shape, dtype=torch.int32)
+    precision_values = torch.tensor(
+        [
+            2**31 - 1,
+            -(2**31),
+            -(2**31) + 1,
+            2**24 + 1,  # not representable in a 24-bit mantissa
+            -(2**24 + 1),
+            0x12345678,
+            -0x12345678,
+            1,
+            -1,
+            0,
+        ],
+        dtype=torch.int32,
+    )
+    n = min(precision_values.numel(), t.shape[-1])
+    t.view(-1, t.shape[-1])[0, :n] = precision_values[:n]
+    return t
+
+
+@pytest.mark.parametrize("shape", [(32, 32), (64, 128), (64, 1280)])
+@pytest.mark.parametrize("use_multicore", [False, True])
+def test_tilize_int32_lossless(device, shape, use_multicore):
+    """Tilize must preserve int32 values exactly."""
+    input_tensor = _make_int32_precision_tensor(shape)
+
+    tt_input = ttnn.from_torch(input_tensor, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    tt_output = ttnn.tilize(tt_input, use_multicore=use_multicore)
+    output_tensor = ttnn.to_torch(tt_output)
+
+    assert torch.equal(input_tensor, output_tensor)
+
+
+# (48, 1264) pads to 40 tiles per row, which takes the block-interleaved factory when multicore.
+@pytest.mark.parametrize("shape", [(48, 80), (33, 65), (48, 1264)])
+@pytest.mark.parametrize("use_multicore", [False, True])
+def test_tilize_with_val_padding_int32_lossless(device, shape, use_multicore):
+    """tilize_with_val_padding must preserve the int32 data region exactly."""
+    input_tensor = _make_int32_precision_tensor(shape)
+    H, W = shape
+    padded_H = math.ceil(H / 32) * 32
+    padded_W = math.ceil(W / 32) * 32
+
+    tt_input = ttnn.from_torch(input_tensor, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    tt_output = ttnn.tilize_with_val_padding(tt_input, [padded_H, padded_W], 7, use_multicore=use_multicore)
+    output_tensor = ttnn.to_torch(tt_output)
+
+    assert torch.equal(input_tensor, output_tensor[:H, :W])
+
+
+def test_tilize_int32_lossless_via_to_layout(device):
+    """to_layout (host→device tilize path) must be bit-exact for int32."""
+    input_tensor = _make_int32_precision_tensor((64, 128))
+
+    tt_input = ttnn.from_torch(input_tensor, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    tt_output = ttnn.to_layout(tt_input, ttnn.TILE_LAYOUT)
+    output_tensor = ttnn.to_torch(tt_output)
+
+    assert torch.equal(input_tensor, output_tensor)
+
+
+@pytest.mark.parametrize(
+    "memory_layout, tensor_shape, grid_shape",
+    [
+        (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, [1, 1, 128, 64], (4, 1)),
+        (ttnn.TensorMemoryLayout.WIDTH_SHARDED, [1, 1, 32, 128], (1, 4)),
+        (ttnn.TensorMemoryLayout.BLOCK_SHARDED, [1, 1, 128, 128], (2, 2)),
+    ],
+)
+def test_tilize_sharded_int32_lossless(device, memory_layout, tensor_shape, grid_shape):
+    """Sharded tilize must preserve int32 values exactly."""
+    n_y, n_x = grid_shape
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(n_x - 1, n_y - 1))})
+    H, W = tensor_shape[-2], tensor_shape[-1]
+    shard_shape = [H // n_y, W // n_x]
+    shard_spec = ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    mem_cfg = ttnn.MemoryConfig(memory_layout, ttnn.BufferType.L1, shard_spec)
+    input_tensor = _make_int32_precision_tensor(tensor_shape)
+
+    tt_input = ttnn.from_torch(
+        input_tensor, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=mem_cfg
+    )
+    tt_output = ttnn.tilize(tt_input, memory_config=mem_cfg)
+
+    assert torch.equal(input_tensor, ttnn.to_torch(tt_output))
+
+
+def test_tilize_with_val_padding_width_sharded_int32_lossless(device):
+    """WIDTH_SHARDED tilize_with_val_padding (the sharded factory) must preserve the int32 data region exactly."""
+    num_cores = 2
+    height_in, height_out, width = 50, 64, 128
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_cores - 1, 0))})
+    input_shard_spec = ttnn.ShardSpec(shard_grid, (height_in, width // num_cores), ttnn.ShardOrientation.ROW_MAJOR)
+    input_mem_cfg = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, input_shard_spec)
+    output_shard_spec = ttnn.ShardSpec(shard_grid, (height_out, width // num_cores), ttnn.ShardOrientation.ROW_MAJOR)
+    output_mem_cfg = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, output_shard_spec)
+    input_tensor = _make_int32_precision_tensor((1, height_in, width))
+
+    tt_input = ttnn.from_torch(
+        input_tensor, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=input_mem_cfg
+    )
+    tt_output = ttnn.tilize_with_val_padding(tt_input, [1, height_out, width], 7, memory_config=output_mem_cfg)
+    output_tensor = ttnn.to_torch(tt_output)
+
+    assert torch.equal(input_tensor, output_tensor[:, :height_in, :])
+
+
+@pytest.mark.parametrize("input_tile, output_tile", [(None, [16, 32]), ([16, 32], [32, 32]), ([32, 32], [16, 32])])
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.int32])
+def test_tilize_32bit_tiny_tile_rejected_on_quasar(device, dtype, input_tile, output_tile, expect_error):
+    """Quasar tilizes FLOAT32 and INT32 through DEST, which handles 32x32 tiles only (input_tile = retile)."""
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip("Quasar-only validation")
+    torch_dtype = torch.float32 if dtype == ttnn.float32 else torch.int32
+    layout = ttnn.ROW_MAJOR_LAYOUT if input_tile is None else ttnn.TILE_LAYOUT
+    tile = None if input_tile is None else ttnn.Tile(input_tile)
+    tt_input = ttnn.from_torch(
+        torch.zeros((32, 32), dtype=torch_dtype), dtype=dtype, layout=layout, tile=tile, device=device
+    )
+    with expect_error(RuntimeError, "is not supported on Quasar"):
+        ttnn.tilize(tt_input, tile=ttnn.Tile(output_tile))
+
+
+@pytest.mark.parametrize("output_dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize("op", ["tilize", "tilize_with_val_padding"])
+def test_tilize_int32_to_float_rejected_on_quasar(device, op, output_dtype, expect_error):
+    """Quasar's packer cannot convert Int32 in DEST to a float format."""
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip("Quasar-only validation")
+    tt_input = ttnn.from_torch(
+        torch.zeros((32, 32), dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "is not supported on Quasar"):
+        if op == "tilize":
+            ttnn.tilize(tt_input, dtype=output_dtype)
+        else:
+            ttnn.tilize_with_val_padding(tt_input, [32, 64], 0, dtype=output_dtype)
 
 
 @pytest.mark.parametrize(
@@ -999,6 +1182,7 @@ def test_tilize_block_sharded_shapes(device, tensor_shape, grid_shape, dtype):
     "tensor_shape, shard_layout",
     [
         ([1, 1, 128, 256], None),  # Interleaved input/output.
+        ([1, 1, 32, 2048], None),  # Wide interleaved row: selects the block factory.
         ([1, 1, 32, 1024], ttnn.TensorMemoryLayout.WIDTH_SHARDED),
         ([1, 1, 1024, 32], ttnn.TensorMemoryLayout.HEIGHT_SHARDED),
         ([1, 1, 256, 256], ttnn.TensorMemoryLayout.BLOCK_SHARDED),
@@ -1286,3 +1470,308 @@ def test_tilize_uint8_tall_narrow_program_cache_addr_change(device, shape):
 
     assert entries == 1, "tilize should build exactly one program for a fixed config"
     device.disable_and_clear_program_cache()
+
+
+def _docstring_tile_heights():
+    """The tile heights the ``tile`` line of the ttnn.tilize docstring lists."""
+    line = next(line for line in ttnn.tilize.__doc__.splitlines() if line.strip().startswith("tile ("))
+    return [int(height) for height in re.findall(r"\d+", line.split("height of", 1)[1].split(".", 1)[0])]
+
+
+def _architecture_xfail(dtype, buffer_type, tile_height):
+    """None for an input the ttnn.tilize docstring supports on this architecture, else (reason, run) for an xfail.
+
+    The docstring's architecture rules: on Blackhole, BFLOAT16, UINT16 and UINT8 inputs need a tile height of 2 or
+    more, and a UINT8 input must be in DRAM; on Quasar, the input must be BFLOAT16, FLOAT32 or INT32, and FLOAT32 and
+    INT32 inputs need a tile height of 32. An input outside a rule runs and is expected to fail, except a UINT8 input in
+    L1 on Blackhole and an input outside the Quasar rule, which don't run.
+    """
+    if is_blackhole():
+        if dtype == ttnn.uint8 and buffer_type != ttnn.BufferType.DRAM:
+            return "the docstring asks for UINT8 inputs in DRAM on Blackhole", False
+        if dtype in (ttnn.bfloat16, ttnn.uint16, ttnn.uint8) and tile_height < 2:
+            return f"the docstring asks for a tile height of 2 or more for {dtype} inputs on Blackhole", True
+    if is_quasar():
+        if dtype not in (ttnn.bfloat16, ttnn.float32, ttnn.int32):
+            return "the docstring lists only BFLOAT16, FLOAT32 and INT32 inputs on Quasar", False
+        if dtype in (ttnn.float32, ttnn.int32) and tile_height != 32:
+            return f"the docstring asks for a tile height of 32 for {dtype} inputs on Quasar", False
+    return None
+
+
+@pytest.mark.parametrize("tile_height", _docstring_tile_heights())
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.tilize))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.tilize))
+@pytest.mark.parametrize("shape", [(2, 3, 64, 96), (1, 1, 64, 2048)], ids=["default", "wide"])
+def test_tilize_docstring_supported_inputs(shape, dtype, layout, buffer_type, tile_height, device, request):
+    """Runs every dtype, layout and interleaved buffer type the ttnn.tilize docstring lists, with each tile height its
+    ``tile`` line lists.
+
+    BFLOAT16 inputs leave out NaN, as the docstring requires, and -0.0 as well. An input that the docstring's
+    architecture rules leave out is an xfail on that architecture (see ``_architecture_xfail``).
+    """
+    check_readable(dtype, layout, buffer_type)
+    xfail = _architecture_xfail(dtype, buffer_type, tile_height)
+    if xfail:
+        reason, run = xfail
+        if not run:
+            pytest.xfail(reason)
+        request.applymarker(pytest.mark.xfail(reason=reason, strict=False))
+    memory_config = interleaved_memory_config(buffer_type)
+    input_tensor = ttnn.from_torch(
+        full_range_input(shape, dtype, nan=dtype != ttnn.bfloat16, negative_zero=dtype != ttnn.bfloat16),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=memory_config,
+    )
+    output = ttnn.tilize(input_tensor, tile=ttnn.Tile((tile_height, 32)))
+
+    assert output.layout == ttnn.TILE_LAYOUT
+    assert output.dtype == dtype
+    assert list(output.tile.tile_shape) == [tile_height, 32]
+    assert output.memory_config() == memory_config
+    assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize(
+    "dtype, shape",
+    [
+        (ttnn.bfloat16, (1, 1, 1024, 1056)),
+        (ttnn.bfloat16, (1, 1, 1024, 2048)),
+        (ttnn.bfloat16, (1, 1, 2048, 2048)),
+        (ttnn.bfloat16, (1, 8, 1024, 2048)),
+        (ttnn.bfloat16, (1, 1, 1024, 3840)),
+        (ttnn.bfloat16, (1, 1, 128, 4096)),
+        (ttnn.float32, (1, 1, 1024, 2048)),
+        (ttnn.int32, (1, 1, 1024, 2048)),
+    ],
+)
+def test_tilize_wide_rows_multicore(device, dtype, shape):
+    torch.manual_seed(0)
+    if dtype == ttnn.int32:
+        torch_input = torch.randint(-(2**31), 2**31 - 1, shape, dtype=torch.int32)
+    else:
+        torch_input = torch.randn(shape, dtype=torch.float32 if dtype == ttnn.float32 else torch.bfloat16)
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    tt_output = ttnn.tilize(tt_input, memory_config=ttnn.DRAM_MEMORY_CONFIG, use_multicore=True)
+    assert_equal(torch_input, ttnn.to_torch(tt_output))
+
+
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["row_major", "tile"])
+@pytest.mark.parametrize("shape", [(1, 1, 0, 32), (1, 1, 32, 32)], ids=["empty", "non_empty"])
+def test_tilize_rejects_deallocated_input(shape, layout, device, expect_error):
+    """A deallocated input raises the device op's error instead of crashing.
+
+    Its device() is null, and the zero-volume branch and the buffer sizing both read it before the op launches.
+    """
+    tensor = ttnn.from_torch(
+        torch.zeros(shape, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=layout, device=device
+    )
+    ttnn.deallocate(tensor)
+    with expect_error(RuntimeError, "Operands to tilize need to be allocated in buffers on device"):
+        ttnn.tilize(tensor)
+
+
+@pytest.mark.parametrize("input_dtype, output_dtype", docstring_dtype_conversion_params(ttnn.tilize, "input", "output"))
+def test_tilize_docstring_dtype_conversions(input_dtype, output_dtype, device):
+    """Runs each output dtype the ttnn.tilize docstring lists for an input of another dtype, with values that both
+    dtypes hold exactly and no NaN or -0.0. An output that the docstring's Quasar rule leaves out
+    is an xfail on Quasar, without running."""
+    check_readable(input_dtype, output_dtype)
+    if is_quasar() and output_dtype not in (ttnn.bfloat16, ttnn.float32, ttnn.int32):
+        pytest.xfail("the docstring lists only BFLOAT16, FLOAT32 and INT32 outputs on Quasar")
+    if is_quasar() and os.getenv("TT_METAL_SIMULATOR") and (input_dtype, output_dtype) == (ttnn.bfloat16, ttnn.float32):
+        pytest.skip("Quasar ttsim does not model the BFLOAT16 to FLOAT32 packer conversion")
+    shape = (2, 3, 64, 96)
+    input_tensor = ttnn.from_torch(
+        convertible_input(shape, input_dtype, output_dtype),
+        dtype=input_dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+    )
+    output = ttnn.tilize(input_tensor, dtype=output_dtype)
+
+    assert output.dtype == output_dtype
+    assert output.layout == ttnn.TILE_LAYOUT
+    assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output))
+
+
+def _retile_input(tensor_shape, dtype):
+    torch.manual_seed(0)
+    if dtype == ttnn.uint32:
+        return torch.randint(0, 2**31 - 1, tensor_shape, dtype=torch.int32)
+    return torch.randn(tensor_shape, dtype=torch.float32 if dtype == ttnn.float32 else torch.bfloat16)
+
+
+_RETILE_GRIDS = {
+    "default": None,
+    "one_core": [((0, 0), (0, 0))],
+    "two_ranges": [((0, 0), (3, 0)), ((0, 1), (3, 1))],
+}
+
+
+# Each outer slice (N * C) of a tiled tensor is padded to its own tile height, on the input side to the input tile
+# height and on the output side to the output tile height. When the height is not a multiple of both, the slices'
+# rows on the two sides don't line up as one flattened matrix, so the retile work has to be split per slice.
+@pytest.mark.parametrize(
+    "input_tile_height, output_tile_height", [(32, 16), (16, 32), (32, 8), (8, 32)], ids=lambda h: str(h)
+)
+@pytest.mark.parametrize("tensor_shape", [[2, 1, 16, 128], [3, 2, 40, 64], [2, 1, 8, 32], [5, 1, 72, 96]], ids=str)
+@pytest.mark.parametrize(
+    "grid_name",
+    ["default", "one_core", pytest.param("two_ranges", marks=pytest.mark.requires_grid_size((4, 2)))],
+)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.uint32], ids=str)
+def test_tilize_retile_outer_slices(device, input_tile_height, output_tile_height, tensor_shape, grid_name, dtype):
+    if is_quasar() and dtype == ttnn.float32:
+        pytest.skip("Quasar rejects a FLOAT32 retile; test_tilize_32bit_tiny_tile_rejected_on_quasar covers that")
+    torch_input = _retile_input(tensor_shape, dtype)
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, tile=ttnn.Tile([input_tile_height, 32])
+    )
+    grid_ranges = _RETILE_GRIDS[grid_name]
+    grid = (
+        None
+        if grid_ranges is None
+        else ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(*lo), ttnn.CoreCoord(*hi)) for (lo, hi) in grid_ranges})
+    )
+    tt_output = ttnn.tilize(tt_input, tile=ttnn.Tile([output_tile_height, 32]), sub_core_grids=grid)
+
+    assert tt_output.layout == ttnn.TILE_LAYOUT
+    assert tt_output.tile.tile_shape == [output_tile_height, 32]
+    assert_equal(torch_input, ttnn.to_torch(tt_output))
+
+
+def test_tilize_retile_outer_slices_program_cache(device):
+    """A cache hit reuses the per-slice split, so a second call with new data in the same shape is still exact."""
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    tensor_shape = [3, 2, 40, 64]
+    for seed in range(2):
+        torch.manual_seed(seed)
+        torch_input = torch.randn(tensor_shape, dtype=torch.bfloat16)
+        tt_input = ttnn.from_torch(
+            torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, tile=ttnn.Tile([32, 32])
+        )
+        tt_output = ttnn.tilize(tt_input, tile=ttnn.Tile([16, 32]))
+        assert_equal(torch_input, ttnn.to_torch(tt_output))
+        if seed == 0:
+            entries = device.num_program_cache_entries()
+        else:
+            assert device.num_program_cache_entries() == entries, "retile must reuse the cached program on a hit"
+    device.disable_and_clear_program_cache()
+
+
+def _height_sharded_retile_input(device, tensor_shape, input_tile_height, shard_height, spare_cores=0):
+    torch.manual_seed(0)
+    torch_input = torch.randn(tensor_shape, dtype=torch.bfloat16)
+    padded_height = -(-tensor_shape[-2] // input_tile_height) * input_tile_height
+    num_cores = padded_height * math.prod(tensor_shape[:-2]) // shard_height + spare_cores
+    grid = ttnn.num_cores_to_corerangeset(num_cores, device.compute_with_storage_grid_size(), row_wise=True)
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [shard_height, tensor_shape[-1]], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_input = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        tile=ttnn.Tile([input_tile_height, 32]),
+        memory_config=memory_config,
+    )
+    return torch_input, tt_input, memory_config
+
+
+# The sharded retile works shard by shard on one flattened matrix, so it can't move rows across outer slices whose
+# padded height changes. Those inputs raise instead of returning one slice's padding in the next. An interleaved
+# output pads each slice to the output tile; a sharded one keeps the input's padded height, rounded up to the output
+# tile, so only a taller output tile changes it.
+@pytest.mark.parametrize(
+    "tensor_shape, input_tile_height, output_tile_height, shard_height, output_sharded",
+    [
+        ([2, 1, 16, 128], 32, 16, 32, False),
+        ([4, 1, 40, 64], 32, 16, 64, False),
+        ([2, 1, 48, 64], 16, 32, 32, False),
+        ([2, 1, 48, 64], 16, 32, 32, True),
+    ],
+    ids=str,
+)
+def test_tilize_retile_sharded_outer_slices_rejected(
+    device, tensor_shape, input_tile_height, output_tile_height, shard_height, output_sharded, expect_error
+):
+    # A sharded output takes the input's shard grid; a spare core lets the taller padded output fit it, so the retile's
+    # own check is what rejects it.
+    _, tt_input, memory_config = _height_sharded_retile_input(
+        device, tensor_shape, input_tile_height, shard_height, spare_cores=1 if output_sharded else 0
+    )
+    output_memory_config = memory_config if output_sharded else ttnn.L1_MEMORY_CONFIG
+    with expect_error(RuntimeError, "Retile of a sharded tensor with more than one outer slice"):
+        ttnn.tilize(tt_input, tile=ttnn.Tile([output_tile_height, 32]), memory_config=output_memory_config)
+
+
+@pytest.mark.parametrize(
+    "tensor_shape, input_tile_height, output_tile_height, shard_height",
+    [
+        ([2, 1, 16, 128], 32, 16, 32),
+        ([4, 1, 40, 64], 32, 16, 64),
+    ],
+    ids=str,
+)
+def test_tilize_retile_sharded_to_sharded_keeps_padded_height(
+    device, tensor_shape, input_tile_height, output_tile_height, shard_height
+):
+    """A sharded output keeps the input's padded height when the shorter output tile divides it, so each slice keeps its
+    rows and the retile needs no rows from another slice."""
+    torch_input, tt_input, memory_config = _height_sharded_retile_input(
+        device, tensor_shape, input_tile_height, shard_height
+    )
+    tt_output = ttnn.tilize(tt_input, tile=ttnn.Tile([output_tile_height, 32]), memory_config=memory_config)
+
+    assert tt_output.memory_config().is_sharded()
+    assert list(tt_output.padded_shape) == list(tt_input.padded_shape)
+    assert_equal(torch_input, ttnn.to_torch(tt_output))
+
+
+def test_tilize_retile_sharded_outer_slices_same_padded_height(device):
+    """Outer slices whose height is a multiple of both tile heights still retile shard by shard."""
+    torch_input, tt_input, _ = _height_sharded_retile_input(device, [2, 1, 32, 64], 32, 32)
+    tt_output = ttnn.tilize(tt_input, tile=ttnn.Tile([16, 32]), memory_config=ttnn.L1_MEMORY_CONFIG)
+    assert_equal(torch_input, ttnn.to_torch(tt_output))
+
+
+@pytest.mark.parametrize(
+    "tensor_shape, input_tile_height, output_tile_height, shard_height",
+    [
+        ([1, 1, 16, 128], 32, 16, 1024),  # shrink: 1 real output tile-row, 32 input tile-rows in the shard
+        ([1, 1, 64, 128], 16, 32, 512),  # grow: 2 real output tile-rows, 16 in the shard
+    ],
+    ids=str,
+)
+def test_tilize_retile_padded_shard_to_interleaved(
+    device, tensor_shape, input_tile_height, output_tile_height, shard_height
+):
+    """A shard far taller than the tensor retiles into an interleaved output: only its real rows reach the output."""
+    torch.manual_seed(0)
+    torch_input = torch.randn(tensor_shape, dtype=torch.bfloat16)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [shard_height, tensor_shape[-1]], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_input = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        tile=ttnn.Tile([input_tile_height, 32]),
+        memory_config=memory_config,
+    )
+    tt_output = ttnn.tilize(tt_input, tile=ttnn.Tile([output_tile_height, 32]), memory_config=ttnn.L1_MEMORY_CONFIG)
+    assert tt_output.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+    assert_equal(torch_input, ttnn.to_torch(tt_output))

@@ -127,3 +127,22 @@ def test_point_to_point_same_device_distinct_then_alias(mesh_device):
         ttnn.from_torch(c, **common), coord, coord, topology=ttnn.Topology.Linear, output_tensor=out_c
     )
     assert torch.equal(ttnn.to_torch(r3, mesh_composer=comp), c), "distinct output stale after alias call"
+
+
+# Regression for #68767: a ROW_MAJOR DRAM page that is L1-aligned (16 B) but not DRAM-aligned (WH 32 B, BH 64 B).
+# Each core copies several pages, so the second slot of the reader->writer buffer is used; it must be padded to the
+# DRAM alignment, or the DRAM read into it is misaligned.
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+def test_point_to_point_same_device_row_major_unaligned_row(mesh_device):
+    coord = ttnn.MeshCoordinate(0, 0)
+    torch_input = torch.randn((1, 1, 1024, 8), dtype=torch.bfloat16)  # 16 B rows, 1024 pages
+    input_tensor = ttnn.from_torch(
+        torch_input,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    result = ttnn.point_to_point(input_tensor, coord, coord, topology=ttnn.Topology.Linear)
+    result_torch = ttnn.to_torch(result, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+    assert torch.equal(result_torch, torch_input), "same-device point_to_point output != input"

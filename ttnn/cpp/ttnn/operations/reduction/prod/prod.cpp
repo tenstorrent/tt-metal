@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "prod.hpp"
+#include "ttnn/operations/reduction/reduce_op_validation.hpp"
 #include "device/prod_nc_op.hpp"
 #include "device/prod_op_all.hpp"
 
@@ -67,16 +68,16 @@ Tensor prod_impl(
     const std::optional<int64_t> dim,
     const bool keepdim,
     const std::optional<MemoryConfig>& memory_config) {
+    ttnn::prim::validate_reduce_op_default_tile(input_a, "ttnn.prod", "the input");
     auto output_mem_config = memory_config.value_or(input_a.memory_config());
     const bool needs_padding =
-        input_a.layout() == Layout::TILE && input_a.logical_shape().rank() >= 2 &&
-        (input_a.logical_shape()[-2] % tt::constants::TILE_HEIGHT != 0 ||
-         input_a.logical_shape()[-1] % tt::constants::TILE_WIDTH != 0);
+        input_a.layout() == Layout::TILE && (input_a.logical_shape()[-2] % tt::constants::TILE_HEIGHT != 0 ||
+                                             input_a.logical_shape()[-1] % tt::constants::TILE_WIDTH != 0);
     const Tensor input_a_padded = needs_padding ? ttnn::fill_implicit_tile_padding(
                                                       ttnn::clone(
                                                           input_a,
                                                           /*dtype=*/std::nullopt,
-                                                          memory_config,
+                                                          /*memory_config=*/std::nullopt,
                                                           /*compute_kernel_config=*/std::nullopt),
                                                       1.0f)
                                                 : input_a;
@@ -224,16 +225,19 @@ Tensor prod_nc_impl(
     const Tensor& output,
     ttsl::SmallVector<int64_t>& dims,
     const std::optional<MemoryConfig>& memory_config) {
+    ttnn::prim::validate_reduce_op_default_tile(input, "ttnn.prod", "the input");
+    if (!dims.empty()) {
+        ttnn::prim::validate_reduce_op_default_tile(output, "ttnn.prod", "the output");
+    }
     auto mem_cfg = memory_config.value_or(input.memory_config());
     const bool needs_padding =
-        input.layout() == Layout::TILE && input.logical_shape().rank() >= 2 &&
-        (input.logical_shape()[-2] % tt::constants::TILE_HEIGHT != 0 ||
-         input.logical_shape()[-1] % tt::constants::TILE_WIDTH != 0);
+        input.layout() == Layout::TILE && (input.logical_shape()[-2] % tt::constants::TILE_HEIGHT != 0 ||
+                                           input.logical_shape()[-1] % tt::constants::TILE_WIDTH != 0);
     const Tensor input_padded = needs_padding ? ttnn::fill_implicit_tile_padding(
                                                     ttnn::clone(
                                                         input,
                                                         /*dtype=*/std::nullopt,
-                                                        mem_cfg,
+                                                        /*memory_config=*/std::nullopt,
                                                         /*compute_kernel_config=*/std::nullopt),
                                                     1.0f)
                                               : input;

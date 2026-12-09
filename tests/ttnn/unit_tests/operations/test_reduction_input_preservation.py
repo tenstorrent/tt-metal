@@ -167,7 +167,8 @@ def test_gather_preserves_input_bits(device, shape):
 
 @pytest.mark.parametrize("shape", [(1, 1, 7, 33), (1, 1, 33, 40), (1, 2, 33, 40)])
 @pytest.mark.parametrize("with_residual", [False, True])
-def test_norm_pre_all_gather_preserves_input_bits(device, shape, with_residual):
+@pytest.mark.parametrize("norm", [ttnn.layer_norm_pre_all_gather, ttnn.rms_norm_pre_all_gather])
+def test_norm_pre_all_gather_preserves_input_bits(device, shape, with_residual, norm):
     torch.manual_seed(0)
     values = torch.randn(shape, dtype=torch.bfloat16)
     values.view(torch.int16).flatten()[:3] = torch.tensor(TRAP_BITS, dtype=torch.int16)
@@ -191,7 +192,7 @@ def test_norm_pre_all_gather_preserves_input_bits(device, shape, with_residual):
     before_input = _read_padded_bits(tensor_input)
     residual_tensor = ttnn.from_torch(residual, device=device, layout=ttnn.TILE_LAYOUT) if with_residual else None
     before_residual = _read_padded_bits(residual_tensor) if with_residual else None
-    ttnn.layer_norm_pre_all_gather(
+    norm(
         tensor_input,
         residual_input_tensor=residual_tensor,
         dtype=ttnn.bfloat16,
@@ -201,3 +202,15 @@ def test_norm_pre_all_gather_preserves_input_bits(device, shape, with_residual):
     assert torch.equal(_read_padded_bits(tensor_input), before_input)
     if with_residual:
         assert torch.equal(_read_padded_bits(residual_tensor), before_residual)
+
+
+@pytest.mark.parametrize("shape", [(7,), (2, 7, 33)])
+def test_prod_with_private_padding_matches_reference(device, shape):
+    values = torch.ones(shape, dtype=torch.bfloat16)
+    values[..., 0] = 2
+    tensor = ttnn.from_torch(values, device=device, layout=ttnn.TILE_LAYOUT)
+    before = _read_padded_bits(tensor)
+    result = ttnn.prod(tensor, dim=-1)
+    expected = torch.prod(values, dim=-1)
+    torch.testing.assert_close(ttnn.to_torch(result).reshape(expected.shape), expected, rtol=0, atol=0)
+    assert torch.equal(_read_padded_bits(tensor), before)

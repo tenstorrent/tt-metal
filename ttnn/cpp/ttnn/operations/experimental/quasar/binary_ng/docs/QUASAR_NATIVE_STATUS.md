@@ -12,10 +12,130 @@
 *Slide-style status deck. Each `---` is a slide. Keep slides to one screen.*
 ***Chronological: newest week first.***
 
-Two platforms, and the distinction runs through everything below.** *craq-sim* is a fast functional
-simulator (~15 s/run, deterministic) with no transfer latency and no contention — it is where all development
-happens. The *hardware emulator* is the closest thing to real behaviour we can get; it is available but far
-less accessible, so it is spent deliberately and rarely. **Never mix numbers from the two.**
+**Two platforms, and the distinction runs through everything below.** *ttsim*, the release that
+`tt_metal/ttsim-version` pins, is a fast functional simulator (deterministic) with no transfer latency and no
+contention. All development has run on it since 2026-11-10. Its cycles count simulator steps, not time. Results
+before 2026-11-10 ran on *craq-sim*, a fork of ttsim with the same limits, unless they name ttsim. The owner
+retired craq-sim on 2026-11-13. The *hardware emulator* is the closest thing to real behaviour we can get; it is
+available but far less accessible, so it is spent deliberately and rarely. **Never mix numbers from the simulator
+and the emulator.**
+
+# ► Week of 2026-11-30 — where with two tensors and one scalar runs native
+
+## 1. TL;DR
+
+- **`ttnn.experimental.quasar.where` is new.** It takes the arguments of `ttnn.where`. `where(c, s, t)` (WHERE_TST)
+  and `where(c, t, s)` (WHERE_TTS), two tensors and one scalar, run the native factory. The form of three tensors
+  and the form of one tensor and two scalars call the mainline `ttnn.where`, which runs them on Quasar. The OFT
+  `test_where` calls the entry for all three forms, so its tensor-scalar-tensor case (tt-metal#66119) runs on Quasar.
+- **The native gate admits where for a bf16 condition, tensor value and output of one shape**, in 32x32 tiles, each
+  interleaved in L1 or DRAM, with no activation. It refuses every other where with a scalar with "not supported":
+  fp32, block floats, mixed dtypes, a subtile or outer-dim broadcast, a shard and row-major. The entry does no
+  typecast of the condition. As the mainline where does, the output takes `memory_config`, else the tensor value's
+  memory config.
+- **The SFPU kernel has a where branch** under its own defines (`WHERE_TST`, `WHERE_TTS`). It copies c into DST
+  slot 3i and t into 3i + 2 (TST) or 3i + 1 (TTS), fills the scalar into the other slot (`fill_tile_bitcast`), and
+  runs `where_tile(3i, 3i + 1, 3i + 2, 3i)`. The code of every other op is the same. The branch does not compile
+  beside a tail ring, a broadcast mode or an activation, which the gate refuses for where.
+- **The batch rule counts DST slots per tile**: 1 on the FPU kernel, 2 on the SFPU kernel, 3 on its where branch. So
+  where runs a DM batch and a compute batch of 2 in a 16-bit DST, and a set `TTNN_QSR_TILES_PER_CYCLE` above 2 is
+  refused. Every other op keeps its batch.
+- **The host rounds the scalar to bf16, to nearest even** (`bfloat16(float)`, torch's result for a Python scalar
+  beside a bf16 tensor), and passes it to the compute kernel as fp32 bits in a runtime arg. The scalar stays in the
+  program hash, because a cache hit sets only the tensor bindings again.
+- **The oracle is exact**: `torch.where` on the device operands, with the scalar rounded to bf16. where selects a
+  value and computes none.
+- **One known defect, D1, predicted.** Quasar's where LLK (`calculate_where_operands`, which the mainline where runs
+  too) reads a -0 or negative-subnormal condition as true and a positive-subnormal one as false, and the copy into DST
+  flushes a subnormal value to the zero of its sign. torch reads -0 as false and every subnormal as true. The
+  special-value cases differ from torch on exactly the predicted elements (945 of 4,096 for TST and 1,575 for TTS,
+  measured on ttsim v1.17.0 with the mainline where), and are strict expected failures that assert that set.
+  tt-metal#56522 reports the -0 part, and PR #65600 fixes it in the Quasar LLK; when it merges, the prediction
+  follows.
+
+---
+
+# ► Week of 2026-11-16 — native binary_ng at parity with the Metal 2.0 factory, which is fenced on Quasar
+
+## 1. TL;DR
+
+- **Every class that the Metal 2.0 factory ran correctly on Quasar runs native.** A census of 500 cases at
+  `5a3f5aece3a` found 140 such cases. Three stages moved them, each in the native gate:
+  - the OpConfig chain ops: rsub, bias_gelu and hypot in bf16; the logical ops, ldexp, logaddexp, logaddexp2,
+    squared_difference and pow in bf16 and fp32; divide in fast and approximate mode; and remainder with a scalar b;
+  - the other output format: fp32 in with a bf16 out (a TYPECAST post activation rounds to nearest even), and bf16 in
+    with an fp32 out (a 32-bit DST) for the ops whose chain is validated with it;
+  - the MX classes: an activation on a, b or the result, fp32 at either end, another MX format out, and a bf16 or fp32
+    scalar with an MX output.
+- **The Metal 2.0 factory is fenced on Quasar.** `matches_metal_v2_slice` returns false there unless
+  `TTNN_QSR_NATIVE=0`. So a program that the native gate refuses raises "not supported". `TTNN_QSR_NATIVE=0` still
+  selects it, as the reference arm. WH and BH do not change.
+- **What raises now.** The classes that it computed wrong or could not build on Quasar: fmod, isclose, xlogy and
+  remainder beside a tensor b (no build); fp32 hypot and bias_gelu, and logaddexp, logaddexp2 and bias_gelu with an
+  fp32 output from bf16 (wrong). On Quasar the composite nextafter raises in every format, and floor_div with an
+  fp32 operand raises (wrong results; floor_div's depend on the kernels that ran before it). `QUASAR_PARITY_GAPS.md`
+  lists them.
+- **After the rebase onto main `b8af3ccc3fc` (2026-11-30).** Main added the compares, atan2 and fp32 rsub to the
+  Quasar SFPU, so the Metal 2.0 factory now passes 72 more census cases: the compares in bf16 and fp32, atan2, fp32
+  rsub, and nextafter and floor_div in bf16, which call the compares. The native gate admits them (nextafter raises in
+  its composite, below). Each
+  compare and fp32 rsub is exact; atan2 is within 2 ULP of `torch.atan2` in bf16 and 3 ULP in fp32 (measured on ttsim
+  v1.17.0). In fp32 the native factory also runs them beside a ROW, COL or SCALAR b, which the Metal 2.0 factory
+  refuses.
+- **Two kernel changes.** The native SFPU kernel includes `binary_remainder.h` and `atan2.h`.
+- **The oracles are exact.** Each new case but divide, pow and atan2 compares at 0 ULP with a model of the kernel's
+  rounding, built from the device's operands. An approximate SFPU step (exp, log, sqrt, reciprocal, GELU) takes its
+  value from the device's unary op. Divide keeps production's bound (bf16 1 ULP; fp32 2 ULP, measured), and pow and
+  atan2 their measured bounds (pow: bf16 1 ULP, fp32 3 ULP; atan2: bf16 2 ULP, fp32 3 ULP).
+- **Two defects found, on the Metal 2.0 factory too.** A narrowing output flushes the fp32 subnormal 0x80400000 to
+  zero, and the MX packer rounds 16 fp32 values beside a tie in the mxfp8_e4m3 subnormal range down. Each is a strict
+  expected failure on its measured set.
+- **Census after (at `5a3f5aece3a`, ttsim v1.16.0):** the 140 scope cases run native with the census verdict that they
+  had on the Metal 2.0 factory, and no case binds it. Of the 123 other cases that bound it before, 110 raise "not
+  supported" now, and 13 run native with the same max ULP, error count and PCC (the census measures them against exact
+  math). `compare_census.py`: `PARITY_PROBLEMS=0`.
+- **Census after the rebase (at `b8af3ccc3fc`, ttsim v1.17.0):** 283 cases pass on the Metal 2.0 factory, and each
+  runs native with a verdict no worse than it had there (`PARITY_PROBLEMS=0`). The 72 new ones have the same max ULP
+  and error count on both factories. 24 fp32 cases beside a ROW, COL or SCALAR b, which the Metal 2.0 factory refuses,
+  run native exact (atan2 within its bound). nextafter (8 cases) and fp32 floor_div (4 cases) gave wrong results, so
+  their composites now raise on Quasar. The census scored bf16 nextafter as passing: its result is a, which is within
+  the 1-ULP band that any nextafter result is in.
+- **Census of a broadcast of a (at `b8af3ccc3fc`, ttsim v1.17.0).** The first two censuses broadcast only b. 208 more
+  cases (every census op in bf16 and fp32 beside a ROW, COL or SCALAR a, and add and multiply in two MX formats): 76
+  pass on both factories with the same verdict, 27 pass only native (the Metal 2.0 factory refuses them), and none
+  passes only on the Metal 2.0 factory.
+- **Verified on ttsim v1.16.0.** Each of the four stages passes its evidence gate (10 of 10 checks): red, then green,
+  a planted defect per check, and the native module, the six suites, the composite and MX suites, 22 model callers,
+  the formatters and clang-tidy on the final code of the stage.
+
+---
+
+# ► Week of 2026-11-09 — MX formats run native
+
+## 1. TL;DR
+
+- **The native gate admits MX.** a and b in one MX format with that format or bf16 out, and bf16 a and b with an MX
+  out, for add, subtract, multiply, divide, maximum and minimum, on the FPU and the SFPU kernel. The gate uses one
+  predicate, `is_mx()`, for the eight MX formats.
+- **What stays out.** For MX, the gate refuses a scalar, a subtile broadcast and an activation on a, on b or on the
+  result. It also refuses fp32 at either end, two MX formats, MX beside bf16, and an MX output in another format than
+  the input's. A refused op raises an error or runs on the deprecated Metal 2.0 factory, as before. An outer-dim
+  broadcast stays admitted.
+- **No kernel change.** The unpacker converts MX to Float16_b and the packer converts Float16_b to MX, so an MX
+  program has the 16-bit DST of bf16. The factory adds two guards from the Metal 2.0 factory: no fused TYPECAST when
+  MX is in or out, and Float16_b activation rings for an MX operand.
+- **98 new exact MX cases**, each of which also checks which factory ran the op: the 48 conversion
+  cases (8 MX formats, 3 directions, 2 shapes), the SFPU kernel (multiply), the three MX tile sizes (1,056, 544 and
+  288 B) at five placements, an outer-dim broadcast, two program-cache sequences, the special codes of all 8 MX
+  formats in both directions, and 14 gate refusals: 11 classes, and 3 cases that only the MX rule refuses.
+- **The oracle shares no code with ttnn's codec.** A reference codec, written from the format's spec, decodes each
+  MX operand and encodes each MX result. The kernel's bf16 model (§6.1 of the design doc) computes in between. The
+  compare is exact: 0 differing elements.
+- **Green on ttsim v1.16.0:** 98 of 98 passed.
+- **The planted defects were caught.** At least one defect per check was planted in the gate, the factory or the
+  kernels (11 plants on 7 checks), and each failed the cases that it was predicted to fail.
+
+---
 
 # ► Week of 2026-11-02 — maximum and minimum run native, and the Metal 2.0 factory is deprecated on Quasar
 
