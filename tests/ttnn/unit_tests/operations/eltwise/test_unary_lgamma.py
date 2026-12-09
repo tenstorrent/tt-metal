@@ -20,6 +20,7 @@ import pytest
 import torch
 
 import ttnn
+from tests.ttnn.utils_for_testing import assert_allclose
 
 # (boundary, the neighbour just inside the bridge it belongs to)
 _BOUNDARIES = [
@@ -49,3 +50,37 @@ def test_lgamma_bridge_boundary_is_no_worse_than_the_bridge(device, z, inside):
         f"{err_inside:.4e} ({err_boundary / err_inside:.1f}x). The boundary is being sent to "
         f"the Stirling arm instead of the bridge it belongs to."
     )
+
+
+# For x < 0.5 lgamma needs log|sin(pi * x)|. Next to a negative integer that sine is about
+# pi * (distance to the integer), so the kernel has to keep that distance precise on both sides.
+def _lgamma_and_reference(device, values, dtype):
+    padded = torch.zeros((1, 1, 32, 32), dtype=torch.float32)
+    padded.view(-1)[: values.numel()] = values
+    tt_in = ttnn.from_torch(padded, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    got = ttnn.to_torch(ttnn.lgamma(tt_in)).view(-1)[: values.numel()].double()
+    return got, torch.lgamma(values.double())
+
+
+@pytest.mark.parametrize("pole", [-1.0, -2.0, -3.0, -5.0])
+def test_lgamma_float32_next_to_negative_integers(device, pole):
+    """The 64 float32 values closest to the pole on each side. Measured max |err|/|ref| is 1.7e-7."""
+    bits = torch.tensor(pole, dtype=torch.float32).view(torch.int32)
+    steps = torch.arange(1, 65, dtype=torch.int32)
+    # For a negative float32 the bit pattern grows with the magnitude: -steps is above the pole, +steps below.
+    values = torch.cat([bits - steps, bits + steps]).view(torch.float32)
+
+    got, ref = _lgamma_and_reference(device, values, ttnn.float32)
+    assert_allclose(ref, got, rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("pole, step", [(-1.0, 2.0**-8), (-2.0, 2.0**-7)])
+def test_lgamma_bfloat16_just_above_negative_integers(device, pole, step):
+    """The 8 bfloat16 values just above the pole, `step` apart.
+
+    Measured max |err|/|ref| is 3.5e-3, about one rounding of the result to bfloat16.
+    """
+    values = pole + step * torch.arange(1, 9, dtype=torch.float32)
+
+    got, ref = _lgamma_and_reference(device, values, ttnn.bfloat16)
+    assert_allclose(ref, got, rtol=1e-2, atol=0)
