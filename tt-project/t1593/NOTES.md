@@ -94,13 +94,27 @@ coordinator, 00:55 EST): soak stopped 00:38 EST, 32 of 32 chips read 00:40 EST, 
 - Write area unchanged: tt-project/t1593, /home/smarton/fasth3/data/t1593, the lane folder on the box, /tmp/t1593-*.
   Nothing under task 1526's outputs was changed (its twin record is only read).
 
+## State (03:08 EST 12-09, run 6098, at the hand-off)
+- The tip chain runs detached as `tip1593b` (pid 1790864 on blx04; the first start `tip1593` ended rc 126 at once: the
+  script had no execute bit; fixed in 02f6905d51d1). Its rc and log: tt-project/state/runs/6098/tip1593b.rc and
+  tip1593b.log. 03:04 EST BUILD_NONE on the box; 03:05 EST blx04's build of key a29b7b89691c is finished and the send
+  to the box started. After it: tree of the tip, import check, check clip (label flashon-c21t) under the lock,
+  compare, READY amended, `READY:` note, all by the chain itself.
+- READY on the box since 03:03 EST: the 02:38 EST text (data/t1593/READY.base, sha 11042c23509e982f) plus the interim
+  "builds on this box" block (sha 7a9840ea2bc89634).
+- o634: receipt filed at 03:06 EST (READY since 02:38 EST, bytes equal; task 1616's device job
+  t1616-flashon-t1616a-075425 ran on the lane 02:54-02:57 EST, 1 passed, ledger entry 8512).
+- Run 6098 hands off `waiting` on `ttp detach --check tt-project/state/runs/6098/tip1593b.rc` (update of 03:02 EST:
+  no polling inside the run).
+
 ## Next steps, in order
-1. If not yet done in run 6098: `tt-project/t1593/stage1593.sh bin` (BIN_OK), `cp data/t1593/READY data/t1593/READY.base`,
-   interim builds block appended to READY and sent to the box, then from the project root
-   `ttp detach tip1593 --idle-ok "waits on a build and on yyz2-c21u08 jobs" -- tt-project/t1593/tip1593.sh`.
-2. Read tip1593.rc and tip1593.log in the run folder that started it (run 6098).
-   rc 0: check the READY file on the box, hand off done. rc 8: say the tip clip differs, read CMP-tip.txt for the first
-   stage that differs, follow-up for a blx04 twin at the tip. Other rc: the log's TIP_FAIL line names the step.
-3. `ttp obligation receipt o634 "<evidence>"` (READY on the box, bytes equal, READY note 11042c23509e982f; whether task
-   1573's device job ran on the lane: `ls $T/jobs/t1573-*`).
-4. Seconds row at load 16 or under: owed while task 1542's render runs on the box; a follow-up.
+1. Read tt-project/state/runs/6098/tip1593b.rc and the last lines of tip1593b.log.
+   rc 0 (TIP_DONE): check the READY file on the box has the final builds block (`ssh yyz2-c21u08 'tail -n 12
+   /mnt/raid/smarton/fasth3-c21u08/READY'`), hand off done with the tip clip's rows (data/t1593/CMP-tip.txt).
+   rc 8: the tip clip's bytes differ from the proof clip: read CMP-tip.txt for the first stage that differs, say so,
+   follow-up for a blx04 twin at the tip (READY keeps the interim block: tip jobs wait). Other rc: the log's TIP_FAIL
+   line names the step (3 inputs/ssh, 4 no importing build, 5 job failed, 6 no record, 7 READY not sent); for a failed
+   device job quote the last 20 lines of data/t1593/chain/t<i>-*.log and its first error line.
+2. If the chain compiled on the box (its log says "compile"): the ledger entry it added closes by its probe; check
+   `ttp machines change list yyz2-c21u08`.
+3. Seconds row at load 16 or under: owed while task 1542's render runs on the box; a follow-up.
