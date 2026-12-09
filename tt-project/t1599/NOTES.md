@@ -2,7 +2,7 @@
 
 Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST (America/Toronto).
 
-## State (05:43 EST 12-09, run 6200): lane proven, kept shut until sulphur's note that f302 is free
+## State (05:43 EST 12-09, run 6200): lane proven, kept shut until sulphur's note that f302 is free; newest state: section "Run 6274" near the end
 
 - Woke at 05:33 EST (the 05:30 stay-off time passed). Sulphur's notes of 05:26 EST (data): 89873ce2fd76d25b (no FastH3
   job on f302 before its rollout, task 9942, and the stream proof after it are done, about 06:00-07:30 EST, "even if the
@@ -234,16 +234,50 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
     files the receipts.
 - Never write a line `STOPPATH: ok <hex>` in a note of this task: the probe would take it for the proof.
 
+## Run 6274 (08:30-08:55 EST 12-09): the proven stop loop in our job body, sulphur books f302 until about 10:30 EST
+
+- The probe passed at 08:30 EST only because its late time was over. Sulphur's newest note (1c4ee809ab2e3bf6, message
+  17423, 08:10 EST): f302 is booked this morning (ErosMax stream standby, f301's update, its Flash proof on f302, f302's
+  own update), expected free about 10:30 EST 12-09. An expected time is not a free note (coordinator update 08:20 EST):
+  the lane stays shut, nothing was sent to the box, no ssh, no job, no note to sulphur in this run.
+- The stop-path proof passed (task 1639, commit ecd815daadbf = the content of 8382d9212763; driver sha256 prefix
+  29b9e26977ce5f12; body loop job1598b4.sh): the device closed and exit 0 at all 8 stop points, 3.9-9.0 s. Bound: a
+  stop in the first 0.3 s of the device open takes 10.2 s, so the idle check and the worker's ready-and-idle read run
+  right before the driver starts and again right before the device open (the driver's `_stop_gate`).
+  `open1599.sh open` passes its checks on that commit: job1598.sh is the same at BASE 0d5b8ccc61fb and at ecd815daadbf.
+- job1599.sh now carries the proven loop (gaps against job1598.sh that this run closed):
+  - SIGTERM (4 s after the stop file) and SIGUSR1 (8 s) only while the driver catches them (`caught <pid> <mask>`
+    reads SigCgt; an uncaught one would kill it with the chips open);
+  - the hold check runs as `timeout 20 <hold> & wait $!` (`holdck`), so a hung check no longer holds up the broker's
+    SIGTERM, and once before the driver starts (busy: `STOPPED users first before the start`, exit 0, nothing opened);
+  - one busy read stops the job while flash.log has no `T1205 body: the device is open` line (the driver's gate then
+    skips the open), two in a row after it;
+  - the driver must have `_stop_gate` (else `FAILED driver without the stop gate`, exit 3); stage1599.sh checks it too;
+  - a shell with masked chips (TT_VISIBLE_DEVICES set and empty) ends with `FAILED chips masked, not a broker job`,
+    exit 3, before anything opens; `env -i` passes the broker's TT_VISIBLE_DEVICES on to the driver.
+- stoptest1599.sh, stub driver, no device, 08:40-08:41 EST, 7 of 7 as wanted: masked (rc 3, driver never started), term
+  (stop file at once, driver ended 2.3 s later, rc 0), deaf (SIGTERM at 4 s, SIGUSR1 at 8-9 s, no kill, the driver's own
+  end at 11.2 s, rc 0), hold (two busy reads after the open, rc 0), early (one busy read before the open, rc 0), pre
+  (nothing started, rc 0), slow (SIGTERM during a hung hold check: stop file at once, driver ended 2.3 s later, rc 0).
+  The test runs the cases on a copy of the body without the one masked-chips line (worker shells are masked) and
+  tests that line in case `masked`; it never unsets or overrides the mask.
+- Decision: no confirm job of the final body on f302. The proof clip is done and byte-equal, each guest job makes
+  sulphur's monitor wait 300 s before it reloads the users' model, and the body's failure paths end with nothing opened
+  or with the driver's own close. The READY note and the hand-off say plainly that this body and driver have not run a
+  job on f302 yet (the same driver ran f202's proof clip, job 544, byte-equal).
+- `open1599.sh ask`: one reply to sulphur's note 1c4ee809ab2e3bf6 asking whether f302 is free; only at or after 10:30
+  EST 12-09, never twice (file /home/smarton/fasth3/data/t1599/asked). result1599.py's waiting text follows it.
+
 ## Exact next step (a light wake after the probe passes)
 
-1. `tt-project/harness/bin/ttp said --notes --days 1 -n 8 f302`: read sulphur's notes newer than message 17291.
-2. One says f302 is free for FastH3 (its hold for f302's rollout is over): `tt-project/t1599/open1599.sh open <that
-   note's id>`. It checks the STOPPATH line, stages the fixed job body and driver to the box, writes READY
+1. `tt-project/harness/bin/ttp said --notes --days 1 -n 8 f302`: read sulphur's notes newer than message 17423.
+2. One says f302 is free for FastH3 (not only an expected time): `tt-project/t1599/open1599.sh open <that note's id>`.
+   It checks the STOPPATH line, stages the fixed job body and the proven driver to the box, writes READY
    (send1599.sh ready), moves HOLD and READY.held aside, reads the gate once, sends the READY note, files the receipts
    on o634 and o639 and writes the done hand-off to $TTP_RUN_DIR/result.json. Then `tp-commit --check`.
-3. None does, or `open` exits 4 or 3: `tt-project/t1599/open1599.sh rewait <id of the newest note read> 120` (progress
-   on o634 and o639, a new late time, the waiting hand-off). Exit 5: `rewait <id> 30` and ask for `wake_tier` standard
-   (the body must be ported again from the proven commit, then `stoptest1599.sh`).
-   Past 10:30 EST with sulphur's tasks 9870 and 9990 done and no note: ask sulphur once, as a reply to its newest
-   note, whether f302 is free (`ttp note --reply <id> "... [Authored by AI]"`).
+3. None does: `tt-project/t1599/open1599.sh ask` (it sends nothing before 10:30 EST 12-09 and nothing a second time),
+   then `tt-project/t1599/open1599.sh rewait <message id of the newest note read> 60` (progress on o634 and o639, a
+   new late time, the waiting hand-off). `open` exits 3 (staging; the box busy): `rewait <id> 30`. Exit 5:
+   `rewait <id> 30` and ask for `wake_tier` standard (port the body again from the proven commit, then
+   `stoptest1599.sh`).
 4. Send no job and no proof clip: the proof is done and byte-equal (f302 job 704 against blx04 job 366).

@@ -19,6 +19,7 @@ driver() {  # the driver at the commit of task 1598's proven stop path (tt-proje
   git -C $G show $c:tt-project/t1598/drive_flash1598.py > $S/in/drive_flash.py.new
   grep -q T1205_STOP_FILE $S/in/drive_flash.py.new
   grep -q '# READY1205' $S/in/drive_flash.py.new
+  grep -q '_stop_gate' $S/in/drive_flash.py.new   # the gate that reads the stop file before the device open (job1599.sh refuses a driver without it)
   python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' $S/in/drive_flash.py.new
   mv $S/in/drive_flash.py.new $S/in/drive_flash.py
 }

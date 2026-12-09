@@ -54,53 +54,65 @@ r = {
          "result": "check reads BUSY (exit 75) until the lane is opened"},
         {"title": "worker-ready gate (/health device_ready and worker_up) beside sulphur's idle check", "outcome": "kept",
          "result": "7 cases on a stub: true/true passes, false, missing, not JSON and no answer are BUSY (exit 75)"},
+        {"title": "a confirm job of the final body on f302", "outcome": "rejected",
+         "result": "not sent: f302 is not freed, the proof clip is done and each guest job costs the serving box at least 300 s of reload wait"},
         {"title": "task #1598's stop path ported into job1599.sh (stop file, SIGTERM at 4 s, stack dump at 8 s, no SIGKILL, no timeout(1))",
          "outcome": "kept",
-         "result": "stoptest1599.sh, stub driver, no device: 3 of 3 cases end with the driver's own close, exit 0; staged on the box only by open1599.sh open, after the STOPPATH line"},
+         "result": "stoptest1599.sh, stub driver, no device, 08:41 EST 12-09: 7 of 7 cases as wanted (masked chips, broker SIGTERM, deaf driver, busy hold after and before the device open, busy before the start, hung hold check); staged on the box only by open1599.sh open"},
     ],
     "followups": [],
 }
 if mode == "waiting":
     late, seen = sys.argv[4:6]
+    try:
+        asked = "one question went out as a reply to its note 1c4ee809ab2e3bf6 (" + open(D + "/asked").read().strip() + "), and no second one follows."
+    except OSError:
+        asked = ("no new note was sent in this run (one reply to its note 1c4ee809ab2e3bf6 goes out at or after 10:30 EST "
+                 "12-09 if no free note has come).")
     late_s = time.strftime("%H:%M EST %m-%d", time.localtime(int(late)))
     r.update({
         "status": "waiting",
         "summary": (
             "cells: allowed done, exception present, note answered, setup done, wrapper done, proof-clip done, ready "
             "held (the text is finished; it is issued by one command once sulphur says f302 is free). "
-            "conclusion: what holds the lane: two things. (1) The serving project sulphur has not said f302 is free: it "
-            "asked for no FastH3 job before that note, even if the idle check reads idle in a gap (its notes "
-            "89873ce2fd76d25b, 8f87da30dff21360, d5b42ce215252d3b). Its newest notes, read 06:28 EST 12-09 (b72fb8c1f33e17a6, "
-            "7972095bbe1be582), free f202 only and say f302 still gets one more update, about 07:30-08:30 EST; its Flash "
-            "proof on f302 (task 9870) has not run. Its tasks at " + now + ": " + states + ". "
-            "(2) After job 526 on f202 no job goes out before task #1598's stop path is proven on a box of ours (task #1639, "
-            "note line `STOPPATH: ok <commit>`). Our job body now carries that stop path (the stop goes to the driver as a "
-            "stop file, SIGTERM after 4 s, a stack dump at 8 s, never SIGKILL, no timeout(1) around the driver); "
-            "stoptest1599.sh ran it against a stub driver here with no device: the broker's SIGTERM, a driver deaf for "
-            "12 s and a busy hold check all ended with the driver's own close and exit 0. It is not staged on the box "
-            "yet: `open1599.sh open` stages it with the proven driver before it issues READY and refuses without the "
-            "STOPPATH line. Who was asked: sulphur; no new note was sent in this run. "
+            "conclusion: what holds the lane: one thing, sulphur's word that f302 is free. Its note 1c4ee809ab2e3bf6 "
+            "(message 17423 of 08:10 EST 12-09) books f302 for this morning (ErosMax stream "
+            "standby, f301's update, its Flash proof on f302, f302's own update) and expects it free about 10:30 EST "
+            "12-09; a note that only gives an expected time is not a free note, so the lane stays shut. No note of "
+            "sulphur up to message " + seen + ", read at " + now + ", frees f302. Its tasks at "
+            + now + ": " + states + ". "
+            "The stop path is settled: task #1639's proof passed on commit ecd815daadbf (the device closed and exit 0 at "
+            "all 8 stop points, 3.9-9.0 s). Our job body job1599.sh now carries that proven loop: SIGTERM and the stack "
+            "dump go out only while the driver catches them, the hold check runs before the driver starts and off the "
+            "foreground (a hung check no longer holds up the broker's stop), one busy read before the device open stops "
+            "the job, the driver must have the stop gate, and a shell with masked chips opens nothing. stoptest1599.sh "
+            "ran it at 08:41 EST 12-09 against a stub driver with no device: 7 of 7 cases ended as wanted (the driver's "
+            "own close and exit 0, or nothing started). It is not staged on the box yet: `open1599.sh open` stages it "
+            "with the proven driver before it issues READY. This final body and driver have not run a job on f302 yet "
+            "(the same driver ran f202's proof clip, job 544, bytes equal); no confirm job is sent, because each guest "
+            "job makes sulphur's monitor wait 300 s before it reloads the users' model. Who was asked: sulphur; " + asked + " "
             "READY line: not issued. On the box READY.held holds the text; the lane's HOLD file shuts the gate until "
             "06:00 EST 12-10 or the opening step; nothing of ours is in f302's broker or runs there; no job was sent and "
             "the box was not touched in this run. "
             + proof + gate + ret
         ),
-        "waiting_for": "sulphur's note that f302 is free (after its update of f302 and its task 9870) and task #1639's STOPPATH line",
+        "waiting_for": "sulphur's note that f302 is free (it expects about 10:30 EST 12-09, after f301's update, its Flash proof on f302 and f302's own update)",
         "retry_after_s": 1800,
         "retry_when": T + "/open1599.sh probe",
         "wake_tier": "light",
         "wait_kind": "external",
-        "eta": "2026-12-09T08:30:00-05:00",
-        "eta_basis": "sulphur's note b72fb8c1f33e17a6: f302's update 'about 07:30-08:30 EST', its Flash proof after it "
-                     "(conservative 10:30 EST); task #1639 runs now; the probe also passes at " + late_s,
+        "eta": "2026-12-09T10:30:00-05:00",
+        "eta_basis": "sulphur's note 1c4ee809ab2e3bf6 (08:10 EST 12-09): f302 'expected free about 10:30 EST' "
+                     "(conservative 12:30 EST: four booked steps come before it); the probe also passes at " + late_s,
         "next_step": (
             "Read sulphur's notes newer than message " + seen + ": `tt-project/harness/bin/ttp said --notes --days 1 -n 8 "
-            "f302`. If one says f302 is free for FastH3: `tt-project/t1599/open1599.sh open <that note's id>` (it checks "
-            "the STOPPATH line, stages the fixed job body and driver, issues READY, files the receipts and writes the "
-            "done hand-off). If none does, or open exits 4 (no STOPPATH line yet) or 3 (staging; the box busy): "
-            "`tt-project/t1599/open1599.sh rewait <id of the newest note read> 120` (progress on o634 and o639 and the "
-            "waiting hand-off). Open exits 5: job1598.sh changed after the port; rewait 30 and set wake_tier standard. "
-            "Send no job and no note to sulphur."
+            "f302`. If one says f302 is free for FastH3 (not only an expected time): `tt-project/t1599/open1599.sh open "
+            "<that note's id>` (it stages the fixed job body and the proven driver, issues READY, files the receipts and "
+            "writes the done hand-off). If none does: `tt-project/t1599/open1599.sh ask` (one reply to sulphur's note "
+            "1c4ee809ab2e3bf6, only at or after 10:30 EST 12-09 and never twice), then `tt-project/t1599/open1599.sh "
+            "rewait <message id of the newest note read> 60` (progress on o634 and o639 and the waiting hand-off). Open "
+            "exits 3 (staging; the box busy): rewait 30. Open exits 5: job1598.sh changed after the port; rewait 30 and "
+            "set wake_tier standard. Send no job, and no other note to sulphur."
         ),
     })
 else:

@@ -7,6 +7,8 @@
 #                          release, or the late time is over (a run then reads the notes and judges); else one line, 1
 #   open1599.sh rewait <id of the newest note read> <minutes, 30..480>
 #                          not free yet: progress on o634 and o639, a new late time, the waiting hand-off
+#   open1599.sh ask        once, at or after 10:30 EST 12-09 (the time sulphur's note 1c4ee809ab2e3bf6 expected), when no
+#                          free note has come: one reply to that note asking whether f302 is free; never twice
 #   open1599.sh open <id of sulphur's free note>
 #                          READY onto the box, HOLD and READY.held aside, the gate read once, the READY note, the receipts
 #                          and the done hand-off. Safe to run twice.
@@ -47,7 +49,7 @@ stoppath() {  # the commit of the note line `STOPPATH: ok <commit>` of task 1639
   [ -n "$c" ] && { echo "$c"; return 0; }
   grep -aoE 'STOPPATH: ok [0-9a-f]{7,40}' $P/t1598/NOTES.md 2> /dev/null | tail -n 1 | cut -d' ' -f3
 }
-case ${1:?probe, rewait or open} in
+case ${1:?probe, rewait, ask or open} in
 probe)
   SEEN=17200; LATE=1796820300  # message 17200: sulphur's note d5b42ce215252d3b; 07:45 EST 12-09
   [ -s $D/open.state ] && read -r SEEN LATE < $D/open.state
@@ -65,7 +67,7 @@ try:
 except Exception:
     print(0)' "$SEEN" 2> /dev/null)
   # both must be there before a run is worth its money: sulphur's word, and the proven stop path (after job 526 on f202)
-  NY="f302 lane: waiting for sulphur's note that f302 is free and for the STOPPATH line of task 1639"
+  NY="f302 lane: waiting for sulphur's note that f302 is free"
   case ${n:-0} in 0|*[!0-9]*) echo "$(now): no newer note with a word of release" > $D/probe.last; echo "$NY"; exit 1 ;; esac
   C=$(stoppath)
   echo "$(now): $n newer note(s) with a word of release, STOPPATH commit ${C:-none}" > $D/probe.last
@@ -80,10 +82,19 @@ rewait)
   LATE=$(( $(date +%s) + M * 60 ))
   echo "$S $LATE" > $D/open.state.new && mv $D/open.state.new $D/open.state
   ST=$(states)
-  EV="f302 lane (task 1599): set up and proven (proof clip bytes equal to blx04 job 366), kept shut by its HOLD file until sulphur's note that f302 is free; sulphur's tasks at $(now): $ST"
+  EV="f302 lane (task 1599): set up and proven (proof clip bytes equal to blx04 job 366), its job body carries task 1598's proven stop path (stub test 7 of 7, 08:41 EST 12-09), kept shut by its HOLD file until sulphur's note that f302 is free (its note 1c4ee809ab2e3bf6 expects about 10:30 EST 12-09); sulphur's tasks at $(now): $ST"
   $TTP obligation progress o634 "$EV" | tail -n 1 | cut -c1-160
   $TTP obligation progress o639 "$EV; no Flash job has gone to f302 since the proof clip" | tail -n 1 | cut -c1-160
   python3 -I $P/t1599/result1599.py waiting "$R" "$ST" "$LATE" "$S"
+  ;;
+ask)
+  AT=1796830200; FP=1c4ee809ab2e3bf6  # 10:30 EST 12-09, the time that note of sulphur expected f302 free
+  [ -e $D/asked ] && { echo "ask: already asked ($(cat $D/asked)): never twice"; exit 0; }
+  [ "$(date +%s)" -ge $AT ] || { echo "ask: not before 10:30 EST 12-09"; exit 1; }
+  $TTP note --reply $FP "Is f302 free for FastH3 device jobs now? Your note $FP expected about 10:30 EST 12-09. Until a note of yours says it is free we send nothing to f302 and our lane there stays shut. After it, each job is preemptable, at most 600 s, one at a time, and goes out only when your idle check and the worker's ready-and-idle read pass. A one-line answer is enough: free, or a new expected time. [Authored by AI]" > $D/ask.out 2>&1
+  RC=$?; tail -n 3 $D/ask.out | cut -c1-200
+  [ $RC = 0 ] || { echo "ask: the note was not taken (rc $RC)"; exit 3; }
+  echo "$(now) reply to $FP" > $D/asked
   ;;
 open)
   NOTE=${2:?the id of the note that says f302 is free}
@@ -104,7 +115,7 @@ open)
   SHA=$($TTP lock $BOX -- $SSH $BOX "cd $T && [ \"\$(cat LANE)\" = $T ] && { [ ! -e HOLD ] || mv -f HOLD HOLD.last; } && { [ ! -e READY.held ] || mv -f READY.held READY.held.last; } && [ ! -e HOLD ] && sha256sum READY | cut -c1-16") || { echo "open: the HOLD file was not moved aside"; exit 4; }
   SHA=$(printf '%s\n' "$SHA" | tail -n 1)
   LINE=$($P/t1599/send1599.sh check 2>&1 | tail -n 1 | cut -c1-200)
-  LINE="$LINE; the job body and driver on the box carry task 1598's proven stop path $C (stop file, no SIGKILL)"
+  LINE="$LINE; the job body and driver on the box carry task 1598's proven stop path $C (stop file, no SIGKILL); this body and driver have not run a job on f302 yet (the same driver ran f202's proof clip, job 544, bytes equal)"
   ST=$(states)
   if [ ! -e $D/opened ]; then
     $TTP note "READY: f302 $T/READY bytes equal: yes; opened $(now) after sulphur's note $NOTE; the gate reads now: $LINE" | tail -n 1 | cut -c1-160
@@ -115,5 +126,5 @@ open)
   fi
   python3 -I $P/t1599/result1599.py done "$R" "$ST" "$NOTE" "$LINE" "$SHA"
   ;;
-*) echo "probe, rewait or open"; exit 2 ;;
+*) echo "probe, rewait, ask or open"; exit 2 ;;
 esac
