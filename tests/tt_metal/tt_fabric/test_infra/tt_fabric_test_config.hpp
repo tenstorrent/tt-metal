@@ -23,13 +23,13 @@
 
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
-#include <umd/device/types/cluster_descriptor_types.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
 
 #include "tt_fabric_test_interfaces.hpp"
 #include "tt_fabric_test_common_types.hpp"
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 #include <llrt/tt_cluster.hpp>
 
 namespace tt::tt_fabric::fabric_tests {
@@ -81,6 +81,16 @@ static const StringEnumMapper<NocSendType> noc_send_type_mapper({
     {"fused_atomic_inc", NocSendType::NOC_FUSED_UNICAST_ATOMIC_INC},
     {"unicast_scatter_write", NocSendType::NOC_UNICAST_SCATTER_WRITE},
 });
+
+// Name used in parametrized test names: the YAML ntype name, plus each non-default option
+// (e.g. "unicast_scatter_write_atomic_inc_flush", "unicast_scatter_write_chunks_4").
+inline std::string noc_send_type_spec_name(const NocSendTypeSpec& spec) {
+    std::string name = noc_send_type_mapper.to_string(spec.type, "NocSendType");
+    for (const auto& tag : noc_send_type_option_tags(spec)) {
+        name += "_" + tag;
+    }
+    return name;
+}
 
 static const StringEnumMapper<RoutingDirection> routing_direction_mapper({
     {"N", RoutingDirection::N},
@@ -134,6 +144,11 @@ static const StringEnumMapper<MeshTrafficScope> mesh_scope_mapper({
     {"all", MeshTrafficScope::ALL},
     {"intra_mesh", MeshTrafficScope::INTRA_MESH},
     {"inter_mesh", MeshTrafficScope::INTER_MESH},
+});
+
+static const StringEnumMapper<TrafficSource> traffic_source_mapper({
+    {"device", TrafficSource::Device},
+    {"host_rdma", TrafficSource::HostRdma},
 });
 
 // Optimized string concatenation utility to avoid multiple allocations
@@ -251,6 +266,7 @@ inline TrafficPatternType merge_patterns(const TrafficPatternType& base, const T
     merged.atomic_inc_val = specific.atomic_inc_val.has_value() ? specific.atomic_inc_val : base.atomic_inc_val;
     merged.mcast_start_hops = specific.mcast_start_hops.has_value() ? specific.mcast_start_hops : base.mcast_start_hops;
     merged.vc_id = specific.vc_id.has_value() ? specific.vc_id : base.vc_id;
+    merged.source = specific.source.has_value() ? specific.source : base.source;
 
     // Special handling for nested destination
     if (specific.destination.has_value()) {
@@ -323,6 +339,8 @@ private:
     template <typename T>
     std::vector<T> get_elements_in_range(T start, T end);
     ParametrizationOptionsMap parse_parametrization_params(const YAML::Node& params_yaml);
+    NocSendTypeSpec parse_noc_send_type_spec(const YAML::Node& ntype_yaml);
+    std::vector<NocSendTypeSpec> parse_noc_send_type_specs(const YAML::Node& ntype_yaml);
     HighLevelPatternConfig parse_high_level_pattern_config(const YAML::Node& pattern_yaml);
 };
 
@@ -489,7 +507,10 @@ private:
 
     std::vector<ParsedTestConfig> expand_parametrizations(const ParsedTestConfig& raw_config);
 
-    void validate_pattern(const TrafficPatternConfig& pattern, const TestConfig& test) const;
+    void validate_pattern(
+        const TrafficPatternConfig& pattern, const SenderConfig& sender, const TestConfig& test) const;
+    void validate_host_rdma_pattern(
+        const TrafficPatternConfig& pattern, const SenderConfig& sender, const TestConfig& test) const;
     void validate_chip_unicast(
         const TrafficPatternConfig& pattern, const SenderConfig& sender, const TestConfig& test) const;
     void validate_chip_multicast(
@@ -622,6 +643,7 @@ private:
 
     static std::string to_string(ChipSendType ftype);
     static std::string to_string(NocSendType ntype);
+    static void to_yaml(YAML::Emitter& out, const NocSendTypeSpec& spec);
     static std::string to_string(RoutingDirection dir);
     static std::string to_string(FabricTensixConfig ftype);
     static std::string to_string(FabricReliabilityMode mode);

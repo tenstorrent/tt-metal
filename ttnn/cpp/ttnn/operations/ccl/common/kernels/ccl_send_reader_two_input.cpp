@@ -6,9 +6,9 @@
 //       that don't require macros to function
 
 #include "api/dataflow/dataflow_api.h"
-#include <tt-metalium/buffer_types.hpp>
+#include "api/buffer_types.hpp"
 #include "ttnn/operations/ccl/shared_with_host/hetergeneous_data_structs.hpp"
-#include <tt-metalium/buffer_types.hpp>
+#include "api/buffer_types.hpp"
 #include "ttnn/operations/ccl/shared_with_host/sharded_tensor_addr_gen.hpp"
 
 #include "ttnn/operations/ccl/common/kernels/command_processor.hpp"
@@ -668,6 +668,7 @@ FORCE_INLINE void write_payload_then_advance_read_address(
                 l1_read_addr, safe_get_noc_addr(dest_noc_xy.x, dest_noc_xy.y, dest_addr), payload_size_bytes);
             l1_read_addr += payload_size_bytes;
         } break;
+        default: ASSERT(false); break;
     }
 }
 

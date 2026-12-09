@@ -2,26 +2,36 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/sub_device.hpp>
-#include <tt-metalium/sub_device_types.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <random>
+#include <string>
+#include <unordered_map>
+#include <vector>
 #include "gmock/gmock.h"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
+#include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
+#include <tt-metalium/experimental/pinned_memory.hpp>
+#include <tt-metalium/experimental/sockets/d2h_socket.hpp>
+#include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include "tt_metal/fabric/fabric_host_utils.hpp"
+#include "tt_metal/llrt/tt_cluster.hpp"
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/hw/inc/hostdev/socket.h"
 #include "tt_metal/test_utils/stimulus.hpp"
 #include "tt_metal/distributed/mesh_socket_utils.hpp"
 #include "tt_metal/distributed/mesh_socket_serialization.hpp"
-#include <tt-metalium/system_mesh.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
 #include <cstring>
-#include <tt-metalium/tt_align.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <distributed/mesh_device_impl.hpp>
 
 namespace tt::tt_metal::distributed {
@@ -175,7 +185,7 @@ void test_single_connection_single_device_socket(
 
     WriteShard(md0->mesh_command_queue(), sender_data_buffer, src_vec, MeshCoordinate(0, 0));
 
-    auto send_recv_program = CreateProgram();
+    auto send_recv_program = CreateProgram(*md0);
     CreateKernel(
         send_recv_program,
         "tests/tt_metal/tt_metal/test_kernels/misc/socket/sender.cpp",
@@ -367,7 +377,7 @@ void test_single_device_socket_with_workers(
 
     WriteShard(md0->mesh_command_queue(), sender_data_buffer, src_vec, MeshCoordinate(0, 0));
 
-    auto send_recv_program = CreateProgram();
+    auto send_recv_program = CreateProgram(*md0);
 
     auto sender_cb_index = tt::CBIndex::c_0;
     auto sender_cb_config = CircularBufferConfig(data_size, {{sender_cb_index, tt::DataFormat::UInt32}})
@@ -633,7 +643,7 @@ void test_single_connection_multi_device_socket(
     std::iota(src_vec.begin(), src_vec.end(), 0);
     WriteShard(md0->mesh_command_queue(), sender_data_buffer, src_vec, MeshCoordinate(0, 0));
 
-    auto sender_program = CreateProgram();
+    auto sender_program = CreateProgram(*md0);
     auto sender_kernel = CreateKernel(
         sender_program,
         "tests/tt_metal/tt_metal/test_kernels/misc/socket/fabric_sender.cpp",
@@ -650,11 +660,11 @@ void test_single_connection_multi_device_socket(
 
     std::vector<uint32_t> sender_rtas;
     tt_fabric::append_fabric_connection_rt_args(
-        sender_fabric_node_id, recv_fabric_node_id, 0, sender_program, {sender_logical_coord}, sender_rtas);
+        *md0, sender_fabric_node_id, recv_fabric_node_id, 0, sender_program, {sender_logical_coord}, sender_rtas);
 
     tt_metal::SetRuntimeArgs(sender_program, sender_kernel, sender_logical_coord, sender_rtas);
 
-    auto recv_program = CreateProgram();
+    auto recv_program = CreateProgram(*md1);
 
     KernelHandle recv_kernel;
     if (use_cbs) {
@@ -724,7 +734,7 @@ void test_single_connection_multi_device_socket(
 
     std::vector<uint32_t> recv_rtas;
     tt_fabric::append_fabric_connection_rt_args(
-        recv_fabric_node_id, sender_fabric_node_id, 0, recv_program, {recv_logical_coord}, recv_rtas);
+        *md1, recv_fabric_node_id, sender_fabric_node_id, 0, recv_program, {recv_logical_coord}, recv_rtas);
     tt_metal::SetRuntimeArgs(recv_program, recv_kernel, recv_logical_coord, recv_rtas);
 
     auto sender_mesh_workload = MeshWorkload();
@@ -805,7 +815,7 @@ void test_single_connection_multi_device_socket_with_workers(
 
     WriteShard(md0->mesh_command_queue(), sender_data_buffer, src_vec, MeshCoordinate(0, 0));
 
-    auto sender_program = CreateProgram();
+    auto sender_program = CreateProgram(*md0);
     auto sender_kernel = CreateKernel(
         sender_program,
         "tests/tt_metal/tt_metal/test_kernels/misc/socket/fabric_sender.cpp",
@@ -822,11 +832,11 @@ void test_single_connection_multi_device_socket_with_workers(
 
     std::vector<uint32_t> sender_rtas;
     tt_fabric::append_fabric_connection_rt_args(
-        sender_fabric_node_id, recv_fabric_node_id, 0, sender_program, {sender_logical_coord}, sender_rtas);
+        *md0, sender_fabric_node_id, recv_fabric_node_id, 0, sender_program, {sender_logical_coord}, sender_rtas);
 
     tt_metal::SetRuntimeArgs(sender_program, sender_kernel, sender_logical_coord, sender_rtas);
 
-    auto recv_program = CreateProgram();
+    auto recv_program = CreateProgram(*md1);
 
     CoreRangeSet recv_worker_crs =
         CoreRangeSet(std::array{CoreRange(recv_logical_coord), CoreRange(worker_logical_coord)}).merge_ranges();
@@ -869,7 +879,7 @@ void test_single_connection_multi_device_socket_with_workers(
 
     std::vector<uint32_t> recv_rtas;
     tt_fabric::append_fabric_connection_rt_args(
-        recv_fabric_node_id, sender_fabric_node_id, 0, recv_program, {recv_logical_coord}, recv_rtas);
+        *md1, recv_fabric_node_id, sender_fabric_node_id, 0, recv_program, {recv_logical_coord}, recv_rtas);
     tt_metal::SetRuntimeArgs(recv_program, recv_kernel, recv_logical_coord, recv_rtas);
 
     auto worker_kernel = CreateKernel(
@@ -930,7 +940,7 @@ std::shared_ptr<Program> create_sender_program(
     const auto recv_fabric_node_id = control_plane.get_fabric_node_id_from_physical_chip_id(recv_physical_device_id);
 
     auto fabric_max_packet_size = tt_fabric::get_tt_fabric_max_payload_size_bytes();
-    auto sender_program = std::make_shared<Program>();
+    auto sender_program = std::make_shared<Program>(CreateProgram(*sender_socket.get_mesh_device()));
     auto sender_kernel = CreateKernel(
         *sender_program,
         "tests/tt_metal/tt_metal/test_kernels/misc/socket/fabric_sender.cpp",
@@ -947,6 +957,7 @@ std::shared_ptr<Program> create_sender_program(
 
     std::vector<uint32_t> sender_rtas;
     tt_fabric::append_fabric_connection_rt_args(
+        *sender_socket.get_mesh_device(),
         sender_fabric_node_id,
         recv_fabric_node_id,
         sender_link_idx,
@@ -989,7 +1000,7 @@ std::shared_ptr<Program> create_split_reduce_program(
     auto recv_virtual_coord_1 = recv_data_buffer->device()->worker_core_from_logical_core(recv_logical_coord_1);
     auto reduce_virtual_core = recv_data_buffer->device()->worker_core_from_logical_core(reduce_logical_coord);
 
-    auto recv_program = std::make_shared<Program>();
+    auto recv_program = std::make_shared<Program>(CreateProgram(*recv_socket_0.get_mesh_device()));
 
     auto config_cb_config0 =
         CircularBufferConfig(sizeof(receiver_socket_md), {{config0_cb_index, tt::DataFormat::UInt32}})
@@ -1084,6 +1095,7 @@ std::shared_ptr<Program> create_split_reduce_program(
     std::vector<uint32_t> recv_rtas_1;
 
     tt_fabric::append_fabric_connection_rt_args(
+        *recv_socket_0.get_mesh_device(),
         recv_fabric_node_id,
         sender0_fabric_node_id,
         sender0_link_idx,
@@ -1091,6 +1103,7 @@ std::shared_ptr<Program> create_split_reduce_program(
         {recv_logical_coord_0},
         recv_rtas_0);
     tt_fabric::append_fabric_connection_rt_args(
+        *recv_socket_0.get_mesh_device(),
         recv_fabric_node_id,
         sender1_fabric_node_id,
         sender1_link_idx,
@@ -1108,7 +1121,7 @@ std::shared_ptr<Program> create_reduce_program(
     const MeshSocket& recv_socket_0,
     const MeshSocket& recv_socket_1,
     const MeshSocket& send_socket_2,
-    const std::shared_ptr<MeshDevice>& /*reducer*/,
+    const std::shared_ptr<MeshDevice>& reducer,
     std::size_t page_size,
     std::size_t data_size,
     const CoreCoord& reduce_logical_coord,
@@ -1131,7 +1144,7 @@ std::shared_ptr<Program> create_reduce_program(
     const auto reducer_fabric_node_id =
         control_plane.get_fabric_node_id_from_physical_chip_id(reducer_physical_device_id);
 
-    auto reduce_program = std::make_shared<Program>();
+    auto reduce_program = std::make_shared<Program>(CreateProgram(*reducer));
 
     auto output_cb_config = CircularBufferConfig(2 * page_size, {{out_cb_index, tt::DataFormat::UInt32}})
                                 .set_page_size(out_cb_index, page_size);
@@ -1170,6 +1183,7 @@ std::shared_ptr<Program> create_reduce_program(
     std::vector<uint32_t> recv_rtas;
 
     tt_fabric::append_fabric_connection_rt_args(
+        *recv_socket_0.get_mesh_device(),
         reducer_fabric_node_id,
         sender0_fabric_node_id,
         sender0_link_idx,
@@ -1177,6 +1191,7 @@ std::shared_ptr<Program> create_reduce_program(
         reduce_logical_coord,
         recv_rtas);
     tt_fabric::append_fabric_connection_rt_args(
+        *recv_socket_0.get_mesh_device(),
         reducer_fabric_node_id,
         sender1_fabric_node_id,
         sender1_link_idx,
@@ -1188,7 +1203,13 @@ std::shared_ptr<Program> create_reduce_program(
 
     std::vector<uint32_t> send_rtas;
     tt_fabric::append_fabric_connection_rt_args(
-        reducer_fabric_node_id, recv_fabric_node_id, recv_link_idx, *reduce_program, reduce_logical_coord, send_rtas);
+        *send_socket_2.get_mesh_device(),
+        reducer_fabric_node_id,
+        recv_fabric_node_id,
+        recv_link_idx,
+        *reduce_program,
+        reduce_logical_coord,
+        send_rtas);
     tt_metal::SetRuntimeArgs(*reduce_program, send_kernel, reduce_logical_coord, send_rtas);
 
     return reduce_program;
@@ -1212,7 +1233,7 @@ std::shared_ptr<Program> create_recv_program(
 
     auto output_virtual_coord = output_data_buffer->device()->worker_core_from_logical_core(output_logical_coord);
 
-    auto recv_program = std::make_shared<Program>();
+    auto recv_program = std::make_shared<Program>(CreateProgram(*recv_socket.get_mesh_device()));
 
     CoreRangeSet recv_crs = CoreRangeSet(std::array{CoreRange(recv_logical_coord)}).merge_ranges();
 
@@ -1235,7 +1256,13 @@ std::shared_ptr<Program> create_recv_program(
     std::vector<uint32_t> recv_rtas;
 
     tt_fabric::append_fabric_connection_rt_args(
-        recv_fabric_node_id, sender_fabric_node_id, recv_link_idx, *recv_program, {recv_logical_coord}, recv_rtas);
+        *recv_socket.get_mesh_device(),
+        recv_fabric_node_id,
+        sender_fabric_node_id,
+        recv_link_idx,
+        *recv_program,
+        {recv_logical_coord},
+        recv_rtas);
 
     tt_metal::SetRuntimeArgs(*recv_program, recv_kernel, recv_logical_coord, recv_rtas);
 
@@ -1793,11 +1820,15 @@ TEST_F(MeshSocketTest, MultiConnectionSingleDeviceConfig) {
     EXPECT_EQ(sender_config_bytes.size(), sender_page_size * sender_logical_coords.size());
     EXPECT_EQ(recv_configs.size(), recv_logical_coords.size());
 
-    const auto& sender_core_to_core_id =
-        send_socket.get_config_buffer()->get_backing_buffer()->get_buffer_page_mapping()->core_to_core_id;
+    const auto& sender_core_to_core_id = send_socket.get_config_buffer()
+                                             ->get_device_buffer(MeshCoordinate(0, 0))
+                                             ->get_buffer_page_mapping()
+                                             ->core_to_core_id;
 
-    const auto& recv_core_to_core_id =
-        recv_socket.get_config_buffer()->get_backing_buffer()->get_buffer_page_mapping()->core_to_core_id;
+    const auto& recv_core_to_core_id = recv_socket.get_config_buffer()
+                                           ->get_device_buffer(MeshCoordinate(0, 0))
+                                           ->get_buffer_page_mapping()
+                                           ->core_to_core_id;
 
     const uint32_t max_num_downstreams = 1;
     const auto l1_alignment = MetalContext::instance().hal().get_alignment(HalMemType::L1);
@@ -1884,11 +1915,15 @@ TEST_F(MeshSocketTest2DFabric, MultiConnectionMultiDeviceTest) {
     auto [send_socket_l1, recv_socket_l1] = MeshSocket::create_socket_pair(md0, md1, socket_config_l1);
     auto [send_socket_dram, recv_socket_dram] = MeshSocket::create_socket_pair(md0, md1, socket_config_dram);
 
-    const auto& sender_core_to_core_id =
-        send_socket_l1.get_config_buffer()->get_backing_buffer()->get_buffer_page_mapping()->core_to_core_id;
+    const auto& sender_core_to_core_id = send_socket_l1.get_config_buffer()
+                                             ->get_device_buffer(MeshCoordinate(0, 0))
+                                             ->get_buffer_page_mapping()
+                                             ->core_to_core_id;
 
-    const auto& recv_core_to_core_id =
-        recv_socket_l1.get_config_buffer()->get_backing_buffer()->get_buffer_page_mapping()->core_to_core_id;
+    const auto& recv_core_to_core_id = recv_socket_l1.get_config_buffer()
+                                           ->get_device_buffer(MeshCoordinate(0, 0))
+                                           ->get_buffer_page_mapping()
+                                           ->core_to_core_id;
 
     std::unordered_map<MeshCoordinate, std::vector<uint8_t>> sender_bytes_per_dev_coord;
     std::unordered_map<MeshCoordinate, std::vector<receiver_socket_md>> recv_configs_per_dev_coord;
@@ -2004,7 +2039,7 @@ TEST_F(MeshSocketTest2DFabric, SocketsOnSubDevice) {
     md1->clear_loaded_sub_device_manager();
 }
 
-TEST_F(MeshSocketTest, AssertOnDuplicateRecvCores) {
+TEST_F(MeshSocketTest1DFabric, AssertOnDuplicateRecvCores) {
     auto [coord0, coord1] = get_random_mesh_coordinates(mesh_device_->shape());
     auto md0 = mesh_device_->create_submesh(MeshShape(1, 1), coord0);
     auto md1 = mesh_device_->create_submesh(MeshShape(1, 1), coord1);
@@ -2341,6 +2376,172 @@ TEST_F(MeshSocketTest, PerCoreAllocationRejectsMultipleReceiverCores) {
     SocketMemoryConfig mem_config(BufferType::L1, 1024, std::nullopt, std::nullopt, /*per_core_allocation=*/true);
     SocketConfig socket_config(connections, mem_config);
     EXPECT_THROW(MeshSocket::create_socket_pair(md0, md0, socket_config), std::exception);
+}
+
+// ================== Per-Core Allocation Placement (HYBRID) ==================
+// Needs TT_METAL_ALLOCATOR_MODE_HYBRID=1 set before the binary starts; skipped otherwise. Each test puts a socket on
+// one device of the mesh and checks which cores' L1 it takes. A lockstep buffer takes the same bytes on every core of
+// every device; a per-core buffer takes bytes on its own core only.
+
+namespace {
+
+// Occupied L1 bytes on each core of each device.
+using L1Bytes = std::unordered_map<MeshCoordinate, std::unordered_map<CoreCoord, DeviceAddr>>;
+
+L1Bytes occupied_l1_bytes(const MeshDevice& mesh_device) {
+    L1Bytes bytes;
+    for (const auto& coord : MeshCoordinateRange(mesh_device.shape())) {
+        for (const auto& [core, ranges] :
+             experimental::per_core_allocation::get_l1_occupied_ranges(mesh_device, coord)) {
+            DeviceAddr& total = bytes[coord][core];
+            for (const auto& [start, end] : ranges) {
+                total += end - start;
+            }
+        }
+    }
+    return bytes;
+}
+
+// Checks that a socket created between `before` and `after` took L1 per core only on `per_core_cores` of
+// `endpoint_device`. Returns the bytes it took on every core alike: its lockstep buffers, 0 if it has none.
+DeviceAddr expect_per_core_l1_only_on(
+    const L1Bytes& before,
+    const L1Bytes& after,
+    const MeshCoordinate& endpoint_device,
+    const std::vector<CoreCoord>& per_core_cores) {
+    // Read the lockstep part off a core of another device, where no per-core buffer of the socket can be.
+    const MeshCoordinate other_device(0, 0);
+    EXPECT_NE(endpoint_device, other_device);
+    const auto& [reference_core, reference_bytes] = *after.at(other_device).begin();
+    const DeviceAddr lockstep = reference_bytes - before.at(other_device).at(reference_core);
+    for (const auto& [coord, cores] : after) {
+        for (const auto& [core, bytes] : cores) {
+            const DeviceAddr gained = bytes - before.at(coord).at(core);
+            const bool per_core = coord == endpoint_device &&
+                                  std::find(per_core_cores.begin(), per_core_cores.end(), core) != per_core_cores.end();
+            if (per_core) {
+                EXPECT_GT(gained, lockstep) << "device " << coord << " core " << core.str();
+            } else {
+                EXPECT_EQ(gained, lockstep) << "device " << coord << " core " << core.str();
+            }
+        }
+    }
+    return lockstep;
+}
+
+// Why H2D/D2H sockets can't be placed here, or nullopt when they can.
+std::optional<std::string> host_socket_skip_reason(MeshDevice& mesh_device) {
+    if (!MetalContext::instance().rtoptions().get_allocator_mode_hybrid()) {
+        return "Per-core allocation requires TT_METAL_ALLOCATOR_MODE_HYBRID=1.";
+    }
+    if (!experimental::GetMemoryPinningParameters(mesh_device).can_map_to_noc) {
+        return "Mapping host memory to NOC is not supported on this system";
+    }
+    return std::nullopt;
+}
+
+// A device other than (0, 0) that the host can reach over PCIe, as a host socket endpoint needs.
+std::optional<MeshCoordinate> mmio_device_other_than_first(MeshDevice& mesh_device) {
+    const auto& cluster = MetalContext::instance().get_cluster();
+    for (const auto& coord : MeshCoordinateRange(mesh_device.shape())) {
+        const auto device_id = mesh_device.impl().get_device(coord)->id();
+        if (coord != MeshCoordinate(0, 0) && cluster.get_associated_mmio_device(device_id) == device_id) {
+            return coord;
+        }
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+// A per-core socket takes L1 only on its endpoint cores: the receiver core (FIFO and receiver config) and the sender
+// core (sender config). Every other core of every device is untouched, and closing the socket frees it.
+TEST_F(MeshSocketTest, PerCoreSocketAllocatesOnlyOnEndpointDevice) {
+    if (!MetalContext::instance().rtoptions().get_allocator_mode_hybrid()) {
+        GTEST_SKIP() << "Per-core socket allocation requires TT_METAL_ALLOCATOR_MODE_HYBRID=1.";
+    }
+    // Not the first device, so the check does not pass by landing on the mesh's reference device.
+    const MeshCoordinate endpoint_device(0, 1);
+    const CoreCoord sender_core(0, 0);
+    const CoreCoord receiver_core(0, 1);
+    constexpr uint32_t fifo_size = 4096;
+
+    const auto before = occupied_l1_bytes(*mesh_device_);
+    {
+        SocketConnection connection(
+            MeshCoreCoord(endpoint_device, sender_core), MeshCoreCoord(endpoint_device, receiver_core));
+        SocketMemoryConfig mem_config(
+            BufferType::L1, fifo_size, std::nullopt, std::nullopt, /*per_core_allocation=*/true);
+        auto [send_socket, recv_socket] =
+            MeshSocket::create_socket_pair(mesh_device_, mesh_device_, SocketConfig({connection}, mem_config));
+
+        const auto after = occupied_l1_bytes(*mesh_device_);
+        EXPECT_EQ(expect_per_core_l1_only_on(before, after, endpoint_device, {sender_core, receiver_core}), 0u);
+        EXPECT_GE(
+            after.at(endpoint_device).at(receiver_core) - before.at(endpoint_device).at(receiver_core), fifo_size);
+
+        // Both configs point at the FIFO.
+        const DeviceAddr fifo_addr = experimental::per_core_allocation::get_per_core_address(
+            *recv_socket.get_data_buffer(), endpoint_device, receiver_core);
+        std::vector<receiver_socket_md> recv_config;
+        ReadShard(mesh_device_->mesh_command_queue(), recv_config, recv_socket.get_config_buffer(), endpoint_device);
+        ASSERT_EQ(recv_config.size(), 1u);
+        EXPECT_EQ(recv_config[0].fifo_addr, fifo_addr);
+
+        std::vector<uint8_t> sender_config;
+        ReadShard(mesh_device_->mesh_command_queue(), sender_config, send_socket.get_config_buffer(), endpoint_device);
+        ASSERT_GE(sender_config.size(), sizeof(sender_socket_md));
+        sender_socket_md sender_md{};
+        std::memcpy(&sender_md, sender_config.data(), sizeof(sender_socket_md));
+        EXPECT_EQ(sender_md.downstream_fifo_addr, fifo_addr);
+        EXPECT_EQ(sender_md.downstream_bytes_sent_addr, recv_socket.get_config_buffer_address());
+    }
+    EXPECT_EQ(occupied_l1_bytes(*mesh_device_), before);
+}
+
+// An H2D socket's per-core FIFO takes L1 only on the receiver core of the receiver device. Its config buffer is
+// lockstep, so it takes the same bytes on every core.
+TEST_F(MeshSocketTest, PerCoreH2DSocketAllocatesOnlyOnReceiverDevice) {
+    if (auto reason = host_socket_skip_reason(*mesh_device_)) {
+        GTEST_SKIP() << *reason;
+    }
+    const auto endpoint_device = mmio_device_other_than_first(*mesh_device_);
+    if (!endpoint_device) {
+        GTEST_SKIP() << "No MMIO-mapped device other than (0, 0) in the mesh";
+    }
+    const MeshCoreCoord recv_core(*endpoint_device, CoreCoord(0, 1));
+    const uint32_t fifo_size = 4 * MetalContext::instance().hal().get_alignment(HalMemType::HOST);
+
+    const auto before = occupied_l1_bytes(*mesh_device_);
+    {
+        H2DSocket socket(mesh_device_, recv_core, BufferType::L1, fifo_size, H2DMode::HOST_PUSH);
+        const auto after = occupied_l1_bytes(*mesh_device_);
+        const DeviceAddr lockstep = expect_per_core_l1_only_on(before, after, *endpoint_device, {recv_core.core_coord});
+        const auto& recv = recv_core.core_coord;
+        EXPECT_GE(after.at(*endpoint_device).at(recv) - before.at(*endpoint_device).at(recv) - lockstep, fifo_size);
+    }
+    EXPECT_EQ(occupied_l1_bytes(*mesh_device_), before);
+}
+
+// A D2H socket has no per-core buffer: its FIFO is in host memory and its config buffer is lockstep, so it takes the
+// same L1 on every core of every device.
+TEST_F(MeshSocketTest, D2HSocketHasNoPerCoreL1) {
+    if (auto reason = host_socket_skip_reason(*mesh_device_)) {
+        GTEST_SKIP() << *reason;
+    }
+    const auto endpoint_device = mmio_device_other_than_first(*mesh_device_);
+    if (!endpoint_device) {
+        GTEST_SKIP() << "No MMIO-mapped device other than (0, 0) in the mesh";
+    }
+    const MeshCoreCoord sender_core(*endpoint_device, CoreCoord(0, 1));
+    const uint32_t fifo_size = 4 * MetalContext::instance().hal().get_alignment(HalMemType::HOST);
+
+    const auto before = occupied_l1_bytes(*mesh_device_);
+    {
+        D2HSocket socket(mesh_device_, sender_core, fifo_size);
+        EXPECT_GT(expect_per_core_l1_only_on(before, occupied_l1_bytes(*mesh_device_), *endpoint_device, {}), 0u);
+    }
+    EXPECT_EQ(occupied_l1_bytes(*mesh_device_), before);
 }
 
 }  // namespace tt::tt_metal::distributed

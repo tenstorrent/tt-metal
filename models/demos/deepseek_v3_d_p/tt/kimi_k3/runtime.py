@@ -8,9 +8,6 @@
 * the transformer it drives is `TtKimiK3Transformer` (the `MODEL_CLS` seam), because only 24 of
   Kimi-K3's 93 layers write a KV slab and its residual is block-structured, so it cannot reuse the
   shared block; and
-* the KDA carries must be zeroed at the head of a request. A carry summarises the whole prefix
-  behind it, so leaving the previous request's carry in place is not a small error — it conditions
-  every token of the new one on text it never saw; and
 * the chunk start must be 32-token aligned for KDA; the end may be any real length. Host bounds
   are checked before execution; device-only trace metadata must satisfy the same contract on
   every replay.
@@ -23,6 +20,8 @@ import inspect
 from loguru import logger
 
 import ttnn
+from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.prefill_chunk import MediaRef, validate_chunks, validate_media_refs
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import validate_kda_bounds
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
@@ -31,6 +30,14 @@ from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 
 class TtKimiK3Runtime(TtPrefillRuntime):
     MODEL_CLS = TtKimiK3Transformer
+
+    def __init__(self, mesh_device, hf_config, state_dict, config, media_embedding_reader=None):
+        """media_embedding_reader: the first rank's EmbeddingReader, or None when this run splices no images. The
+        model's splice reads it, and release_trace closes it."""
+        super().__init__(mesh_device, hf_config, state_dict, config)
+        self.media_embedding_reader = media_embedding_reader
+        if media_embedding_reader is not None:
+            self.model.media_embedding_reader = media_embedding_reader
 
     def _build_model(self, state_dict: dict) -> None:
         # The shared build starts GLM-5.3's MTP predictor before MODEL_CLS runs, so reject here.
@@ -49,6 +56,47 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         """
         return 1 + self.config.first_layer_idx // KimiK3Config.ATTN_RES_BLOCK_SIZE
 
+    def _pack_activation(self, hidden, partial):
+        """The drafter partial rides the handoff as one more plane after the AttnRes ones: the payload is
+        already [1, planes, rows, H], and widening it to 2H would double every sealed plane too."""
+        packed = ttnn.concat([hidden, partial], dim=1)
+        ttnn.deallocate(hidden)
+        ttnn.deallocate(partial)
+        return packed
+
+    def _unpack_activation(self, packed):
+        """Inverse of `_pack_activation`: every plane but the last is the AttnRes payload, the last is the partial."""
+        hidden_planes = packed.shape[1] - 1
+        hidden = ttnn.slice(packed, [0, 0, 0, 0], [1, hidden_planes, packed.shape[2], packed.shape[3]])
+        partial = ttnn.slice(packed, [0, hidden_planes, 0, 0], list(packed.shape))
+        return hidden, partial
+
+    def make_placeholder_activation(self, dflash_packed=True):
+        """Under DSpark the packed form is built the way it is sent: the AttnRes planes plus the partial's."""
+        if not (self.config.dflash_enabled and dflash_packed):
+            return super().make_placeholder_activation(dflash_packed)
+        return self._pack_activation(super().make_placeholder_activation(False), self._make_partial_placeholder())
+
+    def _make_partial_placeholder(self):
+        """One plane at the hidden's width: the partial alone, without the AttnRes planes beside it."""
+        hidden = super().make_placeholder_activation(dflash_packed=False)
+        partial = ttnn.slice(hidden, [0, 0, 0, 0], [1, 1, hidden.shape[2], hidden.shape[3]])
+        ttnn.deallocate(hidden)
+        return partial
+
+    def _dflash_tap_layer(self, target_layer_idx: int) -> int:
+        """DSpark taps target t at layer t+1's attention input, so tap 23 belongs to the rank starting at 24."""
+        return target_layer_idx + 1
+
+    @property
+    def _has_index_cache(self) -> bool:
+        """Whether the full-attention layers are DSA layers with an indexer key cache (Kimi-K3.1): the table
+        then carries it as config 1. Read from the config, not the caches, so every rank agrees, including
+        one with no MLA layer and hence no caches to look at."""
+        from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
+
+        return resolve_has_indexer(self.hf_config)
+
     def _my_mla_layer_ids(self):
         """The GLOBAL model layers in this rank's slice that own a KV slab."""
         first = int(self.config.first_layer_idx)
@@ -63,31 +111,113 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         return KimiK3LayerSchedule.build(KimiK3Config, first, count)
 
     def compile(self, kv_caches) -> None:
-        """Bind the engine-owned KDA state slabs to the model's carries, then warm up as usual.
+        """Hand the engine-owned KDA state slabs to the model, then warm up as usual.
 
-        The binding must precede the first forward: under trace `compile()` runs `_prepare_trace`,
-        whose warm pass is the first time a commit executes, and every commit from then on also
-        exports into the slabs. Binding later would leave the capture without the export.
+        The slabs are the KDA carries' only store, so they must be on the model before the first
+        forward: under trace `compile()` runs `_prepare_trace`, whose warm pass is the first time a
+        KDA layer loads and stores, and the capture bakes the slab addresses in. The shared runtime
+        passes the model only `kv_caches.kvpe`, which is why this is an attribute and not a forward
+        argument.
         """
-        self._bind_kda_states(kv_caches)
-        super().compile(kv_caches)
-
-    def _bind_kda_states(self, kv_caches) -> None:
         slabs = getattr(kv_caches, "kda_states", None)
-        carries = getattr(self.model, "kda_states", None)
-        if slabs is None and carries is None:
-            return
-        if slabs is None or carries is None:
+        has_kda_layers = self.model.has_kda_layers
+        if (slabs is not None) != has_kda_layers:
             raise RuntimeError(
                 "Kimi-K3 KDA state is split: the engine allocated "
-                f"{'no' if slabs is None else 'the'} slabs and the model built "
-                f"{'no' if carries is None else 'its'} carries; allocate_kv_cache and build_runtime "
+                f"{'the' if slabs is not None else 'no'} slabs and the model has "
+                f"{'its' if has_kda_layers else 'no'} KDA layers; allocate_kv_cache and build_runtime "
                 "disagree on which layers are KDA"
             )
-        carries.bind_slabs(slabs)
+        if slabs is not None:
+            self._check_kda_slabs(slabs, self.model.schedule.rank_kda_layer_ids())
+        self.model.kda_states = slabs
+        self._enable_traced_media()
+        super().compile(kv_caches)
+        self._warm_media()
+
+    def _traces_media(self) -> bool:
+        """Whether this rank splices media under trace: a traced packed forward on the first rank with a reader."""
+        cfg = self.config
+        if getattr(self, "media_embedding_reader", None) is None:
+            return False
+        return bool(cfg.use_trace and cfg.is_first_rank)
+
+    def _enable_traced_media(self) -> None:
+        """Allocate the traced splice's buffers before the shared compile() warms and prepares the capture, which
+        then records the splice in every traced forward. Packed forwards only: a single-chunk traced runner stages
+        the H2D metadata (with the refs) into the runtime's fixed-size record, which does not fit it."""
+        if not self._traces_media():
+            return
+        cfg = self.config
+        if cfg.forward_chunks < 2:
+            raise ValueError(
+                "a traced Kimi media splice needs packed forwards (PREFILL_FORWARD_TOKENS_BUDGET over the chunk size)"
+            )
+        # The model's reader is what the traced splice fetches through; keep it the runtime's.
+        self.model.media_embedding_reader = self.media_embedding_reader
+        traced = self.model.enable_traced_media(cfg.forward_chunks * cfg.chunk_size)
+        logger.info(
+            f"Kimi media splice traced: one {traced.height}-row table per chip, staged in place before each replay"
+        )
+
+    def _arm_media(self, media_refs) -> bool:
+        """Publish this forward's refs on the model for its one embed. Empty refs publish nothing: returns False."""
+        if not media_refs:
+            return False
+        if not self.config.is_first_rank:
+            raise ValueError("media is spliced on the first rank only; a non-first rank must not be given media refs")
+        if self.media_embedding_reader is None:
+            raise ValueError("media refs need a media_embedding_reader")
+        if self.config.use_trace:
+            raise ValueError(
+                "traced media refs need the traced splice's buffers (TtKimiK3Runtime.compile, packed forwards); "
+                "this traced runtime has none"
+            )
+        self.model.media_refs_hook = tuple(media_refs)
+        return True
+
+    def _warm_media(self) -> None:
+        """Compile the eager splice once, at the largest load, as MiniMax-M3's runtime does: one image per chunk over
+        the first SP rank's positions of that chunk, so that rank's table holds every position it has. The rows are
+        zeros, so the store need not be reachable at compile time. The splice's buffers stay allocated for serving. A
+        traced runtime has one fixed table, which compile()'s warm passes already ran."""
+        cfg = self.config
+        if self.media_embedding_reader is None or not cfg.is_first_rank:
+            return
+        if cfg.use_trace:
+            return
+        n = cfg.chunk_size // cfg.sp_factor
+        refs = [MediaRef(k, 0, n, stub_media_key(n, k)) for k in range(cfg.forward_chunks)]
+        self.model.warm_media(refs, cfg.chunk_size, cfg.forward_chunks)
+        logger.info(
+            f"Kimi media splice warmed at the largest load: {cfg.forward_chunks} x {n} image rows on one SP rank"
+        )
+
+    def release_trace(self) -> None:
+        """The runner's pre-close hook: the shared release, then close the media embedding reader. Idempotent.
+        A failed close is logged, not raised, so it cannot abort device teardown."""
+        try:
+            super().release_trace()
+        finally:
+            model = getattr(self, "model", None)
+            traced = getattr(model, "traced_media", None)
+            try:
+                if traced is not None:
+                    model.traced_media = None
+                    traced.release()
+            finally:
+                reader, self.media_embedding_reader = self.media_embedding_reader, None
+                if reader is not None:
+                    try:
+                        reader.close()
+                    except Exception:
+                        logger.exception("[kimi_k3] closing the media embedding reader")
 
     def kv_migration_stages(self, kv_caches, first_layer_idx=None, num_my_layers=None):
-        """Three stages, always, in table-config order: kvpe, KDA recurrent, KDA convolution.
+        """One stage per table config, always, in config order: kvpe, the DSA index cache when the model has
+        an indexer (Kimi-K3.1), KDA recurrent, KDA convolution. Under DSpark the drafter's K and V follow, as
+        in the shared runtime. The index cache shares the kvpe cache's slabs, so its stage is numbered the
+        same way.
 
         Kimi-K3 writes a KV slab on 24 of its 93 layers, so a 12-layer rank owns 3. The shared
         implementation reports the rank's LAYER span, which disagrees with the cache it describes
@@ -111,11 +241,12 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         first_kda = sum(1 for layer in KimiK3Config.kda_layer_ids() if layer < first_layer_idx)
         my_kda = list(schedule.rank_kda_layer_ids())
 
-        if kv_caches.index is not None:
-            raise RuntimeError("Kimi-K3 has no DSA index cache; a merged table here is unexpected")
-        if self.config.dflash_enabled:
-            raise RuntimeError("Kimi-K3 declares its own three migration stages; DFlash stages are not supported")
-
+        if (kv_caches.index is not None) != (self._has_index_cache and kv_caches.kvpe is not None):
+            raise RuntimeError(
+                f"the index cache is {'present' if kv_caches.index is not None else 'absent'} but the model "
+                f"{'has' if self._has_index_cache else 'has no'} DSA indexer and the kvpe cache is "
+                f"{'present' if kv_caches.kvpe is not None else 'absent'}; allocate_kv_cache disagrees with the runtime"
+            )
         # An empty stage still sits at this rank's slot offset: the merged table requires the gathered
         # stages to tile [0, total), and one at 0 would break that on any later rank.
         null_kda = KvCacheStage(0, first_kda, 0)
@@ -124,31 +255,46 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         if kv_caches.kvpe is None:
             if my_slots:
                 raise RuntimeError(f"no KVPE cache allocated but layers {my_slots} own MLA slabs")
-            kvpe_stage = KvCacheStage(0, first_slot, 0)
+            token_stages = [KvCacheStage(0, first_slot, 0)] * (1 + self._has_index_cache)
         else:
-            slabs_per_user = kv_caches.kvpe.storage.shape[0] // self.config.num_users
+            # The KVPE cache also holds a traced packed forward's scratch slot (cache_num_users); the KDA slabs do not.
+            slabs_per_user = kv_caches.kvpe.storage.shape[0] // self.config.cache_num_users
             if slabs_per_user != len(my_slots):
                 raise RuntimeError(
                     f"KVPE cache holds {slabs_per_user} slabs per slot but layers "
                     f"[{first_layer_idx}, {last}) own {len(my_slots)} MLA layers "
                     f"({my_slots}); the table cannot place them unless the cache is sized to the stage"
                 )
-            kvpe_stage = KvCacheStage(self._kvpe_base_address(kv_caches), first_slot, len(my_slots))
+            token_stages = [KvCacheStage(self._kvpe_base_address(kv_caches), first_slot, len(my_slots))]
+            if self._has_index_cache:
+                # Every DSA layer owns its indexer, so the index cache has the kvpe cache's slabs.
+                token_stages.append(KvCacheStage(int(kv_caches.index.buffer_address()), first_slot, len(my_slots)))
 
         kda = getattr(kv_caches, "kda_states", None)
         if kda is None:
             if my_kda:
                 raise RuntimeError(f"no KDA state slabs allocated but layers {my_kda} are KDA layers")
-            return [kvpe_stage, null_kda, null_kda]
-        if tuple(kda.layer_ids) != tuple(my_kda):
-            raise RuntimeError(f"KDA slabs cover layers {kda.layer_ids} but this stage owns {my_kda}")
-        if kda.num_slots != self.config.num_users:
-            raise RuntimeError(f"KDA slabs hold {kda.num_slots} slots but the runtime serves {self.config.num_users}")
+            return [*token_stages, null_kda, null_kda, *self._dflash_stages(last)]
+        self._check_kda_slabs(kda, my_kda)
         return [
-            kvpe_stage,
+            *token_stages,
             KvCacheStage(int(kda.recurrent.buffer_address()), first_kda, len(my_kda)),
             KvCacheStage(int(kda.convolution.buffer_address()), first_kda, len(my_kda)),
+            *self._dflash_stages(last),
         ]
+
+    def _check_kda_slabs(self, slabs, layer_ids) -> None:
+        """The slabs must hold exactly `layer_ids` and every slot the runtime admits: the copies skip an
+        out-of-range slot on device without an error."""
+        if tuple(slabs.layer_ids) != tuple(layer_ids):
+            raise RuntimeError(f"KDA slabs cover layers {slabs.layer_ids} but the runtime owns {tuple(layer_ids)}")
+        if slabs.num_slots != self.config.num_users:
+            raise RuntimeError(f"KDA slabs hold {slabs.num_slots} slots but the runtime serves {self.config.num_users}")
+
+    def _dflash_stages(self, end_layer: int):
+        """The drafter's K and V after the model's stages. Their rows continue the model's layer axis (93..97 on
+        the tail), where the drafter's layer completions are numbered too."""
+        return self._dflash_migration_stages(end_layer) if self.config.dflash_enabled else []
 
     def kv_table_layer_rows(self, stage_layouts):
         """Publish slab i at its model layer, so table rows stay on the layer axis.
@@ -177,18 +323,19 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         num_my_layers=None,
         stage_layouts=None,
     ) -> str:
-        """One merged table over kvpe (config "00") and the KDA slabs (configs "01" and "02").
+        """One merged table over kvpe (config "00"), the DSA index cache when the model has one (K3.1,
+        "01"), and the KDA slabs (the next two configs: "01"/"02" on K3, "02"/"03" on K3.1).
 
         `stage_layouts` is one gathered layout per stage of `kv_migration_stages`, in order; None
-        (single-rank / tests) gathers them here. Only the kvpe layout goes to the shared builder as a
-        block-cyclic stage; the KDA layouts travel inside `KdaTableSpec`, since their configs sit on
+        (single-rank / tests) gathers them here. The kvpe and index layouts go to the shared builder as
+        block-cyclic stages, both published on the model's layer axis (the index cache sits on the MLA
+        layers, as GLM's on its full-indexer layers); the KDA layouts travel inside `KdaTableSpec`, since their configs sit on
         the contract's synthetic position axis, not the token axis. Under pipeline parallelism rank 0
         builds the table and may hold different KDA layers than a stage it describes, which is why the
         spec carries the geometry and the gathered layouts rather than only this rank's tensors.
         """
         from models.demos.common.prefill.runners.migration import allgather_kv_stage_layout
-        from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_kda_config
-        from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry
+        from models.demos.deepseek_v3_d_p.tt.kimi_k3.kda_geometry import kimi_k3_kda_geometry
         from models.demos.deepseek_v3_d_p.tt.runners.kv_chunk_table import (
             KdaTableSpec,
             build_and_serialize_kv_chunk_table,
@@ -206,12 +353,17 @@ class TtKimiK3Runtime(TtPrefillRuntime):
                 )
                 for stage in self.kv_migration_stages(kv_caches, first_layer_idx, num_my_layers)
             ]
-        if len(stage_layouts) != 3:
+        n_model_stages = 3 + self._has_index_cache
+        stage_layouts, dflash_caches, dflash_spec, dflash_first_layer = self._dflash_table_args(
+            stage_layouts, n_model_stages
+        )
+        if len(stage_layouts) != n_model_stages:
             raise RuntimeError(
-                f"Kimi-K3 declares three migration stages (kvpe, KDA recurrent, KDA convolution) but "
-                f"{len(stage_layouts)} layouts were gathered; the caller must gather one per stage"
+                f"Kimi-K3 declares {n_model_stages} migration stages but {len(stage_layouts)} "
+                "layouts were gathered; the caller must gather one per stage of kv_migration_stages"
             )
-        kvpe_layout, recurrent_layout, convolution_layout = stage_layouts
+        *token_layouts, recurrent_layout, convolution_layout = stage_layouts
+        kvpe_layout = token_layouts[0]
 
         # The gathered kvpe stage is authoritative for this rank's slab range (compacted MLA-slot space),
         # not the caller's model-layer span. Mirrors the shared implementation.
@@ -224,12 +376,9 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         kda = None
         if sum(stage["count"] for stage in recurrent_layout) > 0:
             slabs = getattr(kv_caches, "kda_states", None)
-            geometry = KdaContractGeometry.from_kda_config(
-                kimi_k3_kda_config(),
-                mesh_shape=tuple(self.config.mesh_shape),
-                sp_axis=self.config.sp_axis,
-                tp_axis=self.config.tp_axis,
-            )
+            # The one K3 geometry builder, shared with the slab allocation, so the published layout is the
+            # one the slabs were allocated with.
+            geometry = kimi_k3_kda_geometry(self.config.mesh_shape, self.config.sp_axis, self.config.tp_axis)
             if slabs is not None and slabs.geometry != geometry:
                 raise RuntimeError(f"KDA slab geometry {slabs.geometry} != runtime geometry {geometry}")
             kda = KdaTableSpec(
@@ -241,6 +390,7 @@ class TtKimiK3Runtime(TtPrefillRuntime):
                 layer_rows=self.kda_table_layer_rows(recurrent_layout),
             )
 
+        mla_rows = self.kv_table_layer_rows([kvpe_layout])
         return build_and_serialize_kv_chunk_table(
             mesh_device=self.mesh_device,
             kvpe_cache=kv_caches.kvpe,
@@ -250,54 +400,88 @@ class TtKimiK3Runtime(TtPrefillRuntime):
             sp_axis=self.config.sp_axis,
             tp_axis=self.config.tp_axis,
             num_users=self.config.num_users,
+            # The KVPE cache also holds a traced packed forward's scratch slot, which the table does not publish.
+            cache_num_users=self.config.cache_num_users,
             chunk_size_global=self.config.chunk_size,
             path=path,
             first_layer_idx=first_layer_idx,
             num_my_layers=num_my_layers,
-            stage_layouts=[kvpe_layout],
-            layer_rows=self.kv_table_layer_rows([kvpe_layout]),
+            stage_layouts=token_layouts,
+            layer_rows=mla_rows,
+            index_kv_cache=kv_caches.index,
+            index_layer_ids=mla_rows if self._has_index_cache else None,  # the index cache shares kvpe's slabs
             kda=kda,
+            dflash_caches=dflash_caches,
+            dflash_spec=dflash_spec,
+            dflash_first_layer=dflash_first_layer,
         )
 
-    def warmup_ack_count(self) -> int:
-        """One record per KV-WRITING layer, not per layer.
-
-        `capture_trace()`'s warm pass fires the ack from `zero_pad_and_ack`, which a block only calls
-        when its attention wrote a KV slab. Kimi-K3 is hybrid: a 24-layer rank owns 6 MLA layers and
-        69 of the model's 93 layers are KDA and ack nothing. The shared implementation reports the
-        rank's LAYER count, so the runner's drain loop asked the FIFO for 24 records when 6 exist and
-        blocked on the seventh -- every traced 4-rank run hung after capture, before the request loop,
-        spinning at ~76% CPU with no log line after "layer-completion routing up".
-        """
-        if not self.config.use_trace or self._trace_d2h_service is None:
-            return 0
-        return len(self._my_mla_layer_ids())
-
     def prefill_chunk(self, *args, **kwargs):
-        """Reset the KDA carries at the start of a request, then defer to the shared runtime.
+        """Validate the KDA bounds, then defer to the shared runtime.
 
-        `actual_start == 0` is the head of a request, and it is the only safe moment to zero: the
-        reset is a device copy from a held zero tensor rather than a reallocation, so it must not
-        land inside a captured region, which would re-zero on every replay and destroy the carry
-        the trace exists to advance.
+        ``media_refs`` is popped before bind_partial: the shared signature does not name it, and the
+        runner passes it whenever the forward has images. The model reads it from a one-shot hook.
         """
+        media_refs = kwargs.pop("media_refs", ())
         # Bound from the real signature rather than by counting positions: `actual_start` is the
-        # fourth positional parameter, and reading the third instead would take `slot_id` — which is
-        # 0 on every chunk of a single-user run, so the carries would be zeroed at every chunk
-        # boundary and multi-chunk prefill would silently lose its recurrence.
+        # fourth positional parameter, and the third is `slot_id`.
         bound = inspect.signature(TtPrefillRuntime.prefill_chunk).bind_partial(self, *args, **kwargs)
-        actual_start = bound.arguments.get("actual_start")
-        # Validate before resetting carries or replaying a trace. Device-only
-        # metadata must satisfy the same aligned-start, nonempty-interval contract.
-        validate_kda_bounds(actual_start, bound.arguments.get("actual_end"))
-        if actual_start == 0:
-            states = getattr(self.model, "kda_states", None)
-            if states is not None:
-                # This slot only. Zeroing every slot would wipe the in-flight carries of any OTHER
-                # user mid-prefill, and a recurrent carry cannot be rebuilt from the chunk in front
-                # of it -- the remaining chunks would be conditioned on nothing and the run would
-                # return a plausible answer computed from the wrong history, with no error.
-                slot_id = bound.arguments.get("slot_id", 0)
-                states.reset(slot_id)
-                logger.debug(f"KDA carries reset for slot {slot_id} at request head")
-        return super().prefill_chunk(*args, **kwargs)
+        # Validate before replaying a trace. Device-only metadata must satisfy the same
+        # aligned-start, nonempty-interval contract.
+        validate_kda_bounds(bound.arguments.get("actual_start"), bound.arguments.get("actual_end"))
+        armed = self._arm_media(media_refs)
+        try:
+            return super().prefill_chunk(*args, **kwargs)
+        finally:
+            if armed:  # the forward takes the hook; this covers a failure before it does
+                self.model.media_refs_hook = None
+
+    def prefill_forward(self, input_tensor, kv_caches, chunks, *args, **kwargs):
+        """Validate the chunks, pop ``media_refs`` (the shared signature does not take them), then run it.
+
+        The chunks are checked against the shared chunk rules (validate_chunks) and each non-empty chunk against the
+        KDA bounds contract (32-aligned start, end past it), all before any device work. A chunk at
+        `actual_start == 0` starts its request from zero KDA state on device: each chunk position's start scalar is
+        the `zero_fill_at_zero` of its state import (#62926), so no host reset is needed, traced or eager.
+        """
+        cfg = self.config
+        validate_chunks(
+            chunks,
+            chunk_size=cfg.chunk_size,
+            forward_chunks=cfg.forward_chunks,
+            num_users=cfg.num_users,
+            max_seq_len=cfg.max_seq_len,
+        )
+        for c in chunks:
+            if not c.is_empty:
+                validate_kda_bounds(c.actual_start, c.actual_end)
+        media_refs = kwargs.pop("media_refs", ())
+        traced_media = self.model.traced_media if cfg.use_trace else None
+        if traced_media is not None:
+            if media_refs:
+                validate_media_refs(media_refs, chunks)
+            self._check_traced_media_metadata(kwargs.get("metadata_msg"))
+            # Every forward, refs or not: a refless one clears what the previous forward staged. After the chunk
+            # and ref checks, so a refused forward leaves the buffers as the last replay read them.
+            traced_media.stage(chunks, media_refs)
+            return super().prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
+        armed = self._arm_media(media_refs)
+        try:
+            return super().prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
+        finally:
+            if armed:  # the forward takes the hook; this covers a failure before it does
+                self.model.media_refs_hook = None
+
+    def _check_traced_media_metadata(self, metadata_msg) -> None:
+        """A traced packed forward copies metadata_msg into the fixed-size record its D2D send forwards. The first
+        rank's received H2D metadata also carries the media refs and is longer; the runner passes the forward's chunk
+        metadata alone, in its pre-allocated record (prefill_runner._ack_metadata). Refuse a longer record here, on
+        host, rather than let the copy fail on device."""
+        record = getattr(self, "trace_metadata_msg", None)
+        if metadata_msg is None or record is None or metadata_msg is record:
+            return
+        if tuple(metadata_msg.shape) != tuple(record.shape):
+            raise ValueError(
+                f"traced media: the forward's metadata {tuple(metadata_msg.shape)} is not the chunk record "
+                f"{tuple(record.shape)}; the runner passes a traced first rank's chunk metadata without the refs"
+            )

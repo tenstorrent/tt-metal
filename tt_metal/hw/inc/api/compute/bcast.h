@@ -34,11 +34,21 @@ template <BroadcastType bcast_type>
 constexpr DataCopyType unary_bcast_data_copy_type =
     (bcast_type == BroadcastType::NONE) ? DataCopyType::A2D : DataCopyType::B2D;
 
-template <BroadcastType bcast_type, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+// exact_col_bcast: COL keeps -0.0 and NaN in a 16-bit DEST (MOVB2D, slower than ELWADD).
+// keep_zero_sign = false: -0.0 and subnormals land in DEST as +0.0, for SFPU ops that mishandle them.
+template <
+    BroadcastType bcast_type,
+    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
+    bool exact_col_bcast = false,
+    bool keep_zero_sign = true>
 ALWI void unary_bcast_init(uint32_t icb) {
-    // NOTE: no call_line parameter here — a defaulted call_line would make this 1-arg overload
-    // ambiguous with the [[deprecated]] (icb, ocb) full init below. The sentinel still tracks the
-    // operand; only the source line for this specific call is attributed to bcast.h.
+    static_assert(
+        !exact_col_bcast || bcast_type == BroadcastType::COL, "exact_col_bcast applies only to COL broadcast");
+    static_assert(keep_zero_sign || !exact_col_bcast, "exact_col_bcast keeps -0.0");
+    // NOTE: no call_line parameter here — a defaulted call_line would let a stale 2-arg
+    // unary_bcast_init(icb, ocb) call (the removed full init) compile with ocb silently taken as
+    // call_line. The sentinel still tracks the operand; only the source line for this specific call
+    // is attributed to bcast.h.
     state_configure(icb, __builtin_LINE());
 
 #ifndef ARCH_QUASAR
@@ -56,39 +66,30 @@ ALWI void unary_bcast_init(uint32_t icb) {
     } else {
         UNPACK((llk_unpack_A_init<bcast_type, false, EltwiseBinaryReuseDestType::NONE, false>(
             false, false /*transpose within 16x16 face*/, icb)));
-        MATH((llk_math_eltwise_unary_datacopy_init<unary_bcast_data_copy_type<bcast_type>, is_fp32_dest_acc_en, bcast_type>(
-            icb)));
+        MATH((llk_math_eltwise_unary_datacopy_init<
+              unary_bcast_data_copy_type<bcast_type>,
+              is_fp32_dest_acc_en,
+              bcast_type,
+              false /*is_int_fpu_en*/,
+              PackMode::Default,
+              false /*acc_to_dest*/,
+              exact_col_bcast>(icb)));
+        if constexpr (bcast_type != BroadcastType::COL || exact_col_bcast || !keep_zero_sign) {
+            // Same Src zero-flag policy as copy_init; otherwise MOVB2D flushes bf16 -0.0 to +0.0.
+            MATH((ckernel::math::_configure_copy_zero_flag_state_(dst_format, keep_zero_sign)));
+        }
     }
 #endif
 #else
 #if defined(TRISC_UNPACK) || defined(TRISC_MATH)
-    // 32bit formats require the A2D unpack-to-dest path (SrcB is only 19 bits wide), which is not
-    // implemented for Quasar yet; only the B2D path is supported here.
-    const std::uint32_t dst_format = get_operand_dst_format(icb);
-    const bool enable_unpack_to_dest =
-        (dst_format == (std::uint32_t)DataFormat::Float32) || (dst_format == (std::uint32_t)DataFormat::Int32);
-    LLK_ASSERT(!enable_unpack_to_dest, "32-bit unary broadcast (unpack-to-dest) not supported on Quasar");
-    UNPACK((llk_unpack_A_init<
-            bcast_type,
-            false /*acc_to_dest*/,
-            EltwiseBinaryReuseDestType::NONE,
-            false /*unpack_to_dest*/>(false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
-    MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type>(icb)));
+    // With UnpackToDestEn, operands that fit DEST (32-bit on a 32-bit DEST, 16-bit on a 16-bit one) broadcast from
+    // DEST; the rest broadcast from SrcB (B2D).
+    UNPACK((llk_unpack_A_init<bcast_type, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+        false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
+    MATH((
+        llk_math_eltwise_unary_datacopy_init<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type, UnpackToDestEn>(icb)));
 #endif
 #endif
-}
-
-// Deprecated full init: fused hardware startup + op-specific short init. Superseded by the
-// compute_kernel_hw_startup(icb, ocb) + unary_bcast_init(icb) programming model, mirroring the
-// matmul (#46346) / transpose (#23835) / eltwise (#22943) cleanups under umbrella #22219.
-template <BroadcastType bcast_type>
-[[deprecated(
-    "Use compute_kernel_hw_startup(icb, ocb) once at the top of the kernel, then unary_bcast_init(icb). "
-    "The unary_bcast_init(icb, ocb) full init will be removed after September 20th, 2026.")]]
-ALWI void unary_bcast_init(uint32_t icb, uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
-    state_configure<Operand::SRCA, Operand::PACK>(icb, ocb, call_line);
-    compute_kernel_hw_startup(icb, ocb);
-    unary_bcast_init<bcast_type>(icb);
 }
 
 template <BroadcastType bcast_type, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
@@ -116,15 +117,13 @@ ALWI void unary_bcast(uint32_t icb, uint32_t in_tile_index, uint32_t dst_tile_in
 #endif
 #else
 #if defined(TRISC_UNPACK) || defined(TRISC_MATH)
-    // Broadcast mode and B2D vs A2D are fixed in unary_bcast_init; pass logical operand ids through to LLK.
-    // 32bit formats would require the A2D unpack-to-dest path (SrcB is only 19 bits wide), which is not
-    // implemented for Quasar yet; only the B2D path is supported here.
-    const std::uint32_t dst_format = get_operand_dst_format(icb);
-    const bool enable_unpack_to_dest =
-        (dst_format == (std::uint32_t)DataFormat::Float32) || (dst_format == (std::uint32_t)DataFormat::Int32);
-    LLK_ASSERT(!enable_unpack_to_dest, "32-bit unary broadcast (unpack-to-dest) not supported on Quasar");
-    UNPACK((llk_unpack_A<bcast_type, false, EltwiseBinaryReuseDestType::NONE, false>(icb, in_tile_index)));
-    MATH((llk_math_eltwise_unary_datacopy<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type, false>(
+    // Broadcast mode is fixed in unary_bcast_init. A DEST operand is unpacked under a loan from MATH and broadcast by
+    // math after the return; with UnpackToDestEn false the borrow and return do nothing.
+    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+    UNPACK((llk_unpack_A<bcast_type, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+        icb, in_tile_index, dst_tile_index)));
+    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+    MATH((llk_math_eltwise_unary_datacopy<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type, UnpackToDestEn>(
         dst_tile_index, icb)));
 #endif
 #endif
@@ -154,46 +153,6 @@ ALWI void unary_bcast_uninit(uint32_t icb) {
     MATH((llk_math_eltwise_unary_datacopy_uninit<bcast_type>()));
 #endif
 }
-
-#ifndef ARCH_QUASAR
-template <BroadcastType old_bcast_type, BroadcastType new_bcast_type, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-[[deprecated(
-    "Switch broadcast operands with the generic reconfig_data_format_srca / reconfig_data_format_srcb + "
-    "pack_reconfig_data_format, then unary_bcast_init(new_icb). This will be removed after September 15th, "
-    "2026.")]] void
-reconfigure_unary_bcast(uint32_t old_icb, uint32_t new_icb, uint32_t old_ocb, uint32_t new_ocb) {
-#if defined(TRISC_MATH) || defined(TRISC_UNPACK)
-    // Pass through uses A2D and potentially direct unpack to dest.
-    constexpr DataCopyType data_copy_type = unary_bcast_data_copy_type<new_bcast_type>;
-    constexpr bool enable_unpack_to_dest = (data_copy_type == DataCopyType::A2D);
-    const std::uint32_t new_operand_id = get_operand_id(new_icb);
-    const std::uint32_t old_operand_id = get_operand_id(old_icb);
-    bool unpacker_src_format_change = unpack_src_format[new_operand_id] != unpack_src_format[old_operand_id];
-    bool unpacker_dst_format_change = unpack_dst_format[new_operand_id] != unpack_dst_format[old_operand_id];
-    bool bcast_type_change = (old_bcast_type != new_bcast_type);
-
-    if (unpacker_src_format_change || unpacker_dst_format_change) {
-        // Will configure A & B in similar way
-        UNPACK((llk_unpack_hw_configure<is_fp32_dest_acc_en>(new_icb)));
-    }
-
-    if (unpacker_src_format_change || unpacker_dst_format_change || bcast_type_change) {
-        UNPACK((llk_unpack_A_init<new_bcast_type, false, EltwiseBinaryReuseDestType::NONE, enable_unpack_to_dest>(
-            false, false /*transpose within 16x16 face*/, new_icb)));
-    }
-
-    if (unpacker_dst_format_change) {
-        MATH((llk_math_hw_configure<is_fp32_dest_acc_en>(new_icb, new_icb)));
-    }
-
-    if (unpacker_dst_format_change || bcast_type_change) {
-        MATH((llk_math_eltwise_unary_datacopy_init<data_copy_type, is_fp32_dest_acc_en, new_bcast_type>(new_icb)));
-    }
-#endif
-
-    PACK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(old_ocb, new_ocb)));
-}
-#endif
 
 /**
  * Shorthand template instantiation of sub_tiles_bcast.
@@ -317,50 +276,6 @@ ALWI void add_tiles_bcast_scalar(uint32_t icb0, uint32_t icb1, uint32_t itile0, 
           MathFidelity::LoFi,
           EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
     UNPACK((llk_unpack_AB<BroadcastType::SCALAR>(icb0, icb1, itile0, itile1)));
-}
-
-// clang-format off
-/**
- * Associated init function that must be called before calling a bcast op.
- *
- * Return value: None
- *
- *
- * | Argument       | Description                                                   | Type          | Valid Range | Required |
- * |----------------|---------------------------------------------------------------|---------------|-------------|----------|
- * | icb0           | The identifier of the circular buffer (CB) containing A       | uint32_t      | 0 to 31     | True     |
- * | icb1           | The identifier of the circular buffer (CB) containing B       | uint32_t      | 0 to 31     | True     |
- * | ocb            | The identifier of the circular buffer (CB) containing output  | uint32_t      | 0 to 31     | False    |
- */
-// clang-format on
-template <EltwiseBinaryType tBcastOp, BroadcastType tBcastDim, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-[[deprecated(
-    "Use compute_kernel_hw_startup(icb0, icb1, ocb) once at kernel start, then "
-    "bcast_init<tBcastOp, tBcastDim>(icb0, icb1). This will be removed after September 15th, 2026.")]] void
-init_bcast(uint32_t icb0, uint32_t icb1, uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
-    state_configure(icb0, icb1, ocb, call_line);
-    MATH((llk_math_eltwise_binary_init<tBcastOp, tBcastDim, MATH_FIDELITY>(icb0, icb1)));
-#ifndef ARCH_QUASAR
-    UNPACK((llk_unpack_hw_configure<is_fp32_dest_acc_en>(icb0, icb1)));
-    UNPACK((llk_unpack_AB_init<tBcastDim>(icb0, icb1)));
-
-    PACK((llk_pack_hw_configure<is_fp32_dest_acc_en>(ocb)));
-    PACK((llk_pack_init(ocb)));
-    PACK((llk_pack_dest_init<is_fp32_dest_acc_en, PackMode::Default>(ocb)));
-
-    MATH((llk_math_pack_sync_init<is_fp32_dest_acc_en>()));
-    MATH((llk_math_hw_configure<is_fp32_dest_acc_en>(icb0, icb1)));
-#else
-    UNPACK((llk_unpack_hw_configure(icb0, icb1)));
-    UNPACK((llk_unpack_AB_init<tBcastDim>(icb0, icb1)));
-
-    PACK((llk_pack_hw_configure<is_fp32_dest_acc_en>(ocb)));
-    PACK((llk_pack_init(ocb)));
-    PACK((llk_pack_dest_init()));
-
-    MATH((llk_math_pack_sync_init()));
-    MATH((llk_math_hw_configure<is_fp32_dest_acc_en>(icb0, icb1)));
-#endif
 }
 
 /*
@@ -517,13 +432,27 @@ ALWI void mul_tiles_bcast_scalar(uint32_t icb0, uint32_t icb1, uint32_t itile0, 
     UNPACK((llk_unpack_AB<BroadcastType::SCALAR>(icb0, icb1, itile0, itile1)));
 }
 
+// clang-format off
 /**
  * Performs a first-call or switch-from-another-op tile hw reconfiguration step needed for mul_bcast_cols to be executed
  * correctly.
+ *
+ * With acc_to_dest, every following *mul_tiles_bcast_cols* accumulates into its destination tile rather than
+ * overwriting it: DST[idst] += A * column 0 of B. That makes a column-broadcast multiply a MAC, so a weighted sum over
+ * several input tiles lands in one DST tile without an intermediate CB.
+ *
+ * | Argument    | Description                                                          | Type     | Valid Range | Required |
+ * |-------------|----------------------------------------------------------------------|----------|-------------|----------|
+ * | icb0        | CB whose tile is unpacked into SrcA (operand A)                      | uint32_t | 0 to 31     | True     |
+ * | icb1        | CB whose tile is unpacked into SrcB (operand B, column 0 broadcast)  | uint32_t | 0 to 31     | True     |
+ * | acc_to_dest | If true, operation = A * B + dst_tile_idx of mul_tiles_bcast_cols    | bool     | 0,1         | False    |
  */
-ALWI void mul_bcast_cols_init(uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
+// clang-format on
+ALWI void mul_bcast_cols_init(
+    uint32_t icb0, uint32_t icb1, bool acc_to_dest = false, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL, MATH_FIDELITY>(icb0, icb1)));
+    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL, MATH_FIDELITY>(
+        icb0, icb1, acc_to_dest)));
     // FIXME: API Update needed in compute kernel?
     UNPACK((llk_unpack_AB_init<BroadcastType::COL>(icb0, icb1)));
 }
@@ -583,57 +512,6 @@ ALWI void bcast_init(uint32_t icb0, uint32_t icb1, uint32_t call_line = __builti
     state_configure(icb0, icb1, call_line);
     MATH((llk_math_eltwise_binary_init<tBcastOp, tBcastDim, MATH_FIDELITY>(icb0, icb1)));
     UNPACK((llk_unpack_AB_init<tBcastDim>(icb0, icb1)));
-}
-
-// =====================================================================================================================
-// Deprecated broadcast init API
-// New model: compute_kernel_hw_startup(icb0, icb1, ocb) once at MAIN start, then the per-op broadcast
-// init (add_bcast_rows_init / mul_bcast_cols_init / ... , or the generic bcast_init<OP, DIM>). The
-// forwarders below preserve the old *_init_short names; init_bcast (above) is the deprecated full-config init.
-// =====================================================================================================================
-[[deprecated("Renamed to add_bcast_rows_init(). This will be removed after September 15th, 2026.")]] ALWI void add_bcast_rows_init_short(
-    uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
-    add_bcast_rows_init(icb0, icb1, call_line);
-}
-
-[[deprecated("Renamed to add_bcast_cols_init(). This will be removed after September 15th, 2026.")]] ALWI void add_bcast_cols_init_short(
-    uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
-    add_bcast_cols_init(icb0, icb1, call_line);
-}
-
-[[deprecated("Renamed to add_bcast_scalar_init(). This will be removed after September 15th, 2026.")]] ALWI void add_bcast_scalar_init_short(
-    uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
-    add_bcast_scalar_init(icb0, icb1, call_line);
-}
-
-[[deprecated("Renamed to sub_bcast_rows_init(). This will be removed after September 15th, 2026.")]] ALWI void sub_bcast_rows_init_short(
-    uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
-    sub_bcast_rows_init(icb0, icb1, call_line);
-}
-
-[[deprecated("Renamed to sub_bcast_cols_init(). This will be removed after September 15th, 2026.")]] ALWI void sub_bcast_cols_init_short(
-    uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
-    sub_bcast_cols_init(icb0, icb1, call_line);
-}
-
-[[deprecated("Renamed to sub_bcast_scalar_init(). This will be removed after September 15th, 2026.")]] ALWI void sub_tiles_bcast_scalar_init_short(
-    uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
-    sub_bcast_scalar_init(icb0, icb1, call_line);
-}
-
-[[deprecated("Renamed to mul_bcast_rows_init(). This will be removed after September 15th, 2026.")]] ALWI void mul_bcast_rows_init_short(
-    uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
-    mul_bcast_rows_init(icb0, icb1, call_line);
-}
-
-[[deprecated("Renamed to mul_bcast_cols_init(). This will be removed after September 15th, 2026.")]] ALWI void mul_bcast_cols_init_short(
-    uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
-    mul_bcast_cols_init(icb0, icb1, call_line);
-}
-
-[[deprecated("Renamed to mul_bcast_scalar_init(). This will be removed after September 15th, 2026.")]] ALWI void mul_tiles_bcast_scalar_init_short(
-    uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
-    mul_bcast_scalar_init(icb0, icb1, call_line);
 }
 
 }  // namespace ckernel

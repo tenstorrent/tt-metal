@@ -13,6 +13,7 @@ transformation followed by top-k selection to assign tokens to experts.
 import torch
 
 import ttnn
+from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 from models.experimental.ops.quasar.gpt_oss.utils.general_utils import get_cache_file_name
 
 
@@ -24,6 +25,9 @@ def topk_router(g, experts_per_token, use_throughput_experts, softmax_compute_co
         g = ttnn.typecast(g, dtype=ttnn.bfloat16)
 
     expert_weights, expert_indices = ttnn.topk(g, k=experts_per_token, dim=-1, sorted=True)
+    # ttnn.scatter needs input and src in one dtype and the weights are bfloat16, so take the zeros from the bfloat16 g.
+    # zeros_like(g, dtype=...) on a bfloat8_b g would fill on host and write to device, which trace capture rejects.
+    dense_zeros = None if use_throughput_experts else ttnn.zeros_like(g)
     if typecast_needed:
         g.deallocate(True)
         g = g_og
@@ -41,7 +45,7 @@ def topk_router(g, experts_per_token, use_throughput_experts, softmax_compute_co
     if use_throughput_experts:
         return expert_indices, expert_weights
     else:
-        return expert_indices, ttnn.scatter(ttnn.zeros_like(g), dim=1, index=expert_indices, src=expert_weights)
+        return expert_indices, ttnn.scatter(dense_zeros, dim=1, index=expert_indices, src=expert_weights)
 
 
 class TopKRouter:
@@ -97,6 +101,13 @@ class TopKRouter:
         else:
             self._bias_torch = None
 
+        # Move the weight to the prefetch layout once, here, so no forward call moves it, and so its ring is
+        # reserved before the pipes are made. The fused router reads the original weight, which then stays too.
+        self.prefetched_weight = prefetch.prepare_dense_weight(self.weight)
+        if self.prefetched_weight is not self.weight and not self.use_fused_op:
+            self.weight.deallocate(True)
+            self.weight = self.prefetched_weight
+
     def _init_fused_op(self, device, B):
         """Lazily initialize fused op tensors (bias broadcast + output pre-alloc)."""
         mesh_mapper = ttnn.ReplicateTensorToMesh(device) if isinstance(device, ttnn.MeshDevice) else None
@@ -132,9 +143,9 @@ class TopKRouter:
         # Use L1 for decode (small tensors), DRAM for prefill (large sequences)
         is_decode = actual_tokens <= 128
         mem_config = ttnn.L1_MEMORY_CONFIG if is_decode else ttnn.DRAM_MEMORY_CONFIG
-        router_logits = ttnn.linear(
+        router_logits = prefetch.experimental_linear(
             hidden_states,
-            self.weight,
+            self.prefetched_weight,
             bias=self.bias,
             memory_config=mem_config,
             compute_kernel_config=self.compute_config,

@@ -6,9 +6,9 @@
 
 #include <algorithm>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include "ttnn/operations/data_movement/common/common.hpp"
 
@@ -20,10 +20,9 @@ uint32_t normalize_dim(int32_t dim, uint32_t ndim) {
     return static_cast<uint32_t>(dim >= 0 ? dim : dim + static_cast<int32_t>(ndim));
 }
 
-uint32_t page_alignment(const MemoryConfig& memory_config) {
+uint32_t page_alignment(const tt::tt_metal::MetalDeviceProperties& props, const MemoryConfig& memory_config) {
     using tt::tt_metal::BufferType;
-    return memory_config.buffer_type() == BufferType::L1 ? tt::tt_metal::hal::get_l1_alignment()
-                                                         : tt::tt_metal::hal::get_dram_alignment();
+    return memory_config.buffer_type() == BufferType::L1 ? props.node_local_mem_alignment() : props.dram_alignment();
 }
 
 }  // namespace
@@ -34,9 +33,10 @@ RmCbBudget rm_cb_budget(const Tensor& input, const std::optional<MemoryConfig>& 
     const MemoryConfig& out_config = output_mem_config.value_or(input.memory_config());
     // Reader and writer each page a whole stick through the same slot, so the slot has to satisfy
     // the stricter of the two sides' page alignments.
+    const auto props = tt::tt_metal::experimental::get_device_properties(*input.device());
     const uint32_t slot_stride = std::max(
-        tt::round_up(stick_size, page_alignment(input.memory_config())),
-        tt::round_up(stick_size, page_alignment(out_config)));
+        tt::round_up(stick_size, page_alignment(props, input.memory_config())),
+        tt::round_up(stick_size, page_alignment(props, out_config)));
 
     // get_max_l1_space() measures down from the lowest occupied compute L1 address when there is
     // one, so the budget excludes L1 already held by resident buffers instead of assuming everything
@@ -51,7 +51,7 @@ bool supported_by_codegen(
     // three -- Tensor::is_sharded() is false off-device and memory_config() reads the spec, not a
     // buffer. Reject up front so a host tensor takes native's own validation rather than tripping
     // over Tensor::device() in rm_cb_budget() or a null buffer in the program factory.
-    if (input.storage_type() != StorageType::DEVICE || input.buffer() == nullptr) {
+    if (input.storage_type() != StorageType::DEVICE || !input.is_allocated()) {
         return false;
     }
 
@@ -93,9 +93,18 @@ bool supported_by_codegen(
         return false;
     }
 
-    // The dtypes the port is swept and certified against.
+    // bfloat16/float32/int32 are swept against the generator; bfloat8_b is admitted for TILE outer
+    // dims on the strength of the dedicated exactness test. bfloat4_b is not admitted: it has not
+    // been exercised on this path.
     const DataType dtype = input.dtype();
-    if (dtype != DataType::BFLOAT16 && dtype != DataType::FLOAT32 && dtype != DataType::INT32) {
+    if (dtype != DataType::BFLOAT16 && dtype != DataType::FLOAT32 && dtype != DataType::INT32 &&
+        dtype != DataType::BFLOAT8_B) {
+        return false;
+    }
+    // A bfloat8_b tile carries its shared exponents inside the page, so only whole-page replication
+    // is a lossless copy. Block floats exist only in TILE; this guards the ROW_MAJOR branch, which
+    // sizes sticks by element_size().
+    if (dtype == DataType::BFLOAT8_B && input.layout() != Layout::TILE) {
         return false;
     }
 
@@ -112,8 +121,22 @@ bool supported_by_codegen(
             tile.get_transpose_within_face() || tile.get_transpose_of_faces()) {
             return false;
         }
+        // The page map counts tiles from the logical shape, so a buffer padded past tile rounding
+        // (tilize_with_val_padding, a view) holds pages the map does not know about and the reader
+        // would replicate padding tiles in place of data.
+        const auto& padded = input.padded_shape();
+        for (uint32_t i = 0; i + 2 < ndim; ++i) {
+            if (padded[i] != shape[i]) {
+                return false;
+            }
+        }
+        if (padded[ndim - 2] != tt::round_up(shape[ndim - 2], tt::constants::TILE_HEIGHT) ||
+            padded[ndim - 1] != tt::round_up(shape[ndim - 1], tt::constants::TILE_WIDTH)) {
+            return false;
+        }
         // The last two dims subdivide a 32x32 tile, and the reader replicates whole tile pages:
-        // page replication is not torch's element-level interleave along H or W.
+        // page replication is not torch's element-level interleave along H or W. bfloat8_b relies on
+        // this exclusion: an element-level interleave would re-block its shared exponents.
         return nd < ndim - 2;
     }
 

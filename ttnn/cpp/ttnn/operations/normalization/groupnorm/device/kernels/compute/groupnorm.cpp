@@ -23,6 +23,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"
 #include "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/groupnorm_constants.hpp"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 namespace ckl = compute_kernel_lib;
 
@@ -85,12 +86,12 @@ void kernel_main() {
     //       Local Reduce:
     //           First we apply an input mask
     //           This is where we sum up our core's subtensor
-    //           After summing up, we pass our scalar tile to cb_ex_partial_id
+    //           After summing up, we pass our scalar tile to dfb_ex_partial_id
     //           The reader kernels then aggregate all of the local scalars into a single tile
     //       Global Reduce:
-    //           This single tile (cb_ex_external_id) is a tile that contains each partial reduce from all the other cores
+    //           This single tile (dfb_ex_external_id) is a tile that contains each partial reduce from all the other cores
     //           Only the core designated as the sender reduces this tile to produce the global scalar reduce value.
-    //           The reader core then sends this data out to all other cores as cb_ex_global_id
+    //           The reader core then sends this data out to all other cores as dfb_ex_global_id
     //
     //     Variance Calc: ∑(x-E[x])^2
     //     This follows the same pattern as the average calculation
@@ -98,15 +99,15 @@ void kernel_main() {
     //           First we subtract each value from our core's subtensor by the average value
     //           We next apply our input mask to zero our the values we wish to ignore
     //           Next we square our residuals to obtain the squared residuals
-    //           After summing up, we pass our scalar tile to cb_ex2_partial_id
+    //           After summing up, we pass our scalar tile to dfb_ex2_partial_id
     //           The reader kernels then aggregate all of the local scalars into a single tile
     //       Global Reduce:
-    //           This single tile (cb_ex_external_id) is a tile that contains each partial reduce from all the other cores
+    //           This single tile (dfb_ex_external_id) is a tile that contains each partial reduce from all the other cores
     //           Only the core designated as the sender reduces this tile to produce the global scalar reduce value.
-    //           The reader core then sends this data out to all other cores as cb_ex2_global_id
+    //           The reader core then sends this data out to all other cores as dfb_ex2_global_id
     //
-    //     cb_ex2pe_id Calculation:
-    //       First we add cb_ex2_global_id with cb_eps_id
+    //     dfb_ex2pe_id Calculation:
+    //       First we add dfb_ex2_global_id with dfb_eps_id
     //       Then we take the sqrt
     //       Lastly we take the reciprocal and he have the denominator of our calculation
     //     Final Val Calc:
@@ -123,43 +124,50 @@ void kernel_main() {
     //   Start LABEL or End Label
     //   Ex: Start Local Reduce or End Local Reduce
     // clang-format on
-    constexpr bool is_mcast_sender = get_named_compile_time_arg_val("is_mcast_sender") == 1;
-    constexpr bool do_gamma = get_named_compile_time_arg_val("do_gamma") == 1;
-    constexpr bool do_beta = get_named_compile_time_arg_val("do_beta") == 1;
-    constexpr std::uint32_t num_cores_per_mcast_group = get_named_compile_time_arg_val("num_cores_per_mcast_group");
+    constexpr bool is_mcast_sender = get_arg(args::is_mcast_sender) == 1;
+#ifdef FUSE_GAMMA
+    constexpr bool do_gamma = true;
+#else
+    constexpr bool do_gamma = false;
+#endif
+#ifdef FUSE_BETA
+    constexpr bool do_beta = true;
+#else
+    constexpr bool do_beta = false;
+#endif
+    constexpr std::uint32_t num_cores_per_mcast_group = get_arg(args::num_cores_per_mcast_group);
     // True when a reconfig-relevant operand is fp32: the per-group reconfig_data_format calls below
     // are then required. All-bf16 compiles them out (no-ops). See program factory.
-    constexpr bool enable_fp32_reconfig = get_named_compile_time_arg_val("enable_fp32_reconfig") != 0;
+    constexpr bool enable_fp32_reconfig = get_arg(args::enable_fp32_reconfig) != 0;
 
-    constexpr std::uint32_t batch = get_named_compile_time_arg_val("batch");
-    constexpr std::uint32_t group = get_named_compile_time_arg_val("group");
+    constexpr std::uint32_t batch = get_arg(args::batch);
+    constexpr std::uint32_t group = get_arg(args::group);
 
-    constexpr std::uint32_t block_h = get_named_compile_time_arg_val("block_h");
-    constexpr std::uint32_t block_w = get_named_compile_time_arg_val("block_w");
-    constexpr std::uint32_t block_hw = get_named_compile_time_arg_val("block_hw");
+    constexpr std::uint32_t block_h = get_arg(args::block_h);
+    constexpr std::uint32_t block_w = get_arg(args::block_w);
+    constexpr std::uint32_t block_hw = get_arg(args::block_hw);
 
-    constexpr std::uint32_t subblock_w = get_named_compile_time_arg_val("subblock_w");
-    constexpr std::uint32_t num_subblocks_w = get_named_compile_time_arg_val("num_subblocks_w");
+    constexpr std::uint32_t subblock_w = get_arg(args::subblock_w);
+    constexpr std::uint32_t num_subblocks_w = get_arg(args::num_subblocks_w);
 
-    constexpr std::uint32_t per_core_M = get_named_compile_time_arg_val("per_core_M");
-    constexpr std::uint32_t per_core_N = get_named_compile_time_arg_val("per_core_N");
-    constexpr std::uint32_t per_core_MN = get_named_compile_time_arg_val("per_core_MN");
+    constexpr std::uint32_t per_core_M = get_arg(args::per_core_M);
+    constexpr std::uint32_t per_core_N = get_arg(args::per_core_N);
+    constexpr std::uint32_t per_core_MN = get_arg(args::per_core_MN);
 
-    constexpr std::uint32_t per_core_N_tile_bytes = get_named_compile_time_arg_val("per_core_N_tile_bytes");
-    constexpr std::uint32_t num_groups_per_reset = get_named_compile_time_arg_val("num_groups_per_reset");
+    constexpr std::uint32_t per_core_N_tile_bytes = get_arg(args::per_core_N_tile_bytes);
+    constexpr std::uint32_t num_groups_per_reset = get_arg(args::num_groups_per_reset);
 
-    constexpr std::uint32_t single_tile_size_bytes = get_named_compile_time_arg_val("single_tile_size_bytes");
+    constexpr std::uint32_t single_tile_size_bytes = get_arg(args::single_tile_size_bytes);
 
-    constexpr std::uint32_t num_tiles_input_mask = get_named_compile_time_arg_val("num_tiles_input_mask");
-    constexpr std::uint32_t num_cols_per_group = get_named_compile_time_arg_val("num_cols_per_group");
+    constexpr std::uint32_t num_tiles_input_mask = get_arg(args::num_tiles_input_mask);
+    constexpr std::uint32_t num_cols_per_group = get_arg(args::num_cols_per_group);
 
-    constexpr std::uint32_t block_w_last = get_named_compile_time_arg_val("block_w_last");
-    constexpr bool GROUP_SIZE_IS_POWER_OF_2 = get_named_compile_time_arg_val("GROUP_SIZE_IS_POWER_OF_2") == 1;
-    constexpr bool GROUP_SIZE_SMALLER_THAN_TILE_W =
-        get_named_compile_time_arg_val("GROUP_SIZE_SMALLER_THAN_TILE_W") == 1;
-    constexpr std::uint32_t group_row_offset = get_named_compile_time_arg_val("group_row_offset");
-    constexpr std::uint32_t num_out_blocks = get_named_compile_time_arg_val("num_out_blocks");
-    constexpr std::uint32_t tile_width = get_named_compile_time_arg_val("TILE_WIDTH");
+    constexpr std::uint32_t block_w_last = get_arg(args::block_w_last);
+    constexpr bool GROUP_SIZE_IS_POWER_OF_2 = get_arg(args::GROUP_SIZE_IS_POWER_OF_2) == 1;
+    constexpr bool GROUP_SIZE_SMALLER_THAN_TILE_W = get_arg(args::GROUP_SIZE_SMALLER_THAN_TILE_W) == 1;
+    constexpr std::uint32_t group_row_offset = get_arg(args::group_row_offset);
+    constexpr std::uint32_t num_out_blocks = get_arg(args::num_out_blocks);
+    constexpr std::uint32_t tile_width = get_arg(args::tile_width);
 
     // Non-tile-aligned H*W: the tile-padding rows are excluded from both accumulation passes by
     // switching to a second, row-masked set of mask tiles on the batch's final row-tile. The writer
@@ -167,9 +175,9 @@ void kernel_main() {
     // unconditional. The divisor is corrected separately, in the reduce scaler.
     // logical_hw / padded_hw are carried only so two shapes padding to the same size cannot share a
     // cached program; has_row_mask is what this kernel branches on.
-    constexpr std::uint32_t logical_hw [[maybe_unused]] = get_named_compile_time_arg_val("logical_hw");
-    constexpr std::uint32_t padded_hw [[maybe_unused]] = get_named_compile_time_arg_val("padded_hw");
-    constexpr bool has_row_mask = get_named_compile_time_arg_val("has_row_mask") == 1;
+    constexpr std::uint32_t logical_hw [[maybe_unused]] = get_arg(args::logical_hw);
+    constexpr std::uint32_t padded_hw [[maybe_unused]] = get_arg(args::padded_hw);
+    constexpr bool has_row_mask = get_arg(args::has_row_mask) == 1;
     constexpr std::uint32_t mask_tiles_per_group = has_row_mask ? 2 * block_w : block_w;
     constexpr std::uint32_t last_row_tile = block_h - 1;
 
@@ -181,47 +189,59 @@ void kernel_main() {
     constexpr std::uint32_t dst0 = 0;
     constexpr std::uint32_t scaler0 = 0;
 
-    // input cbs
-    constexpr std::uint32_t dfb_in0_id = tt::CBIndex::c_0;
-    constexpr std::uint32_t dfb_in_id = tt::CBIndex::c_29;
+    // input dfbs
+    constexpr std::uint32_t dfb_in0_id = dfb::in0;
+    constexpr std::uint32_t dfb_in_id = dfb::in;
 #ifdef TILIZE_IN
     // Holds the whole per-core group, tilized once and kept in L1 for all three passes.
-    constexpr std::uint32_t dfb_in_resident_id = tt::CBIndex::c_17;
+    constexpr std::uint32_t dfb_in_resident_id = dfb::in_resident;
 #endif
-    constexpr std::uint32_t dfb_scaler_id = tt::CBIndex::c_2;
-    constexpr std::uint32_t dfb_scaler_global_id = tt::CBIndex::c_4;
-    constexpr std::uint32_t dfb_eps_id = tt::CBIndex::c_3;
-    constexpr std::uint32_t dfb_gamma_id = tt::CBIndex::c_5;
-    constexpr std::uint32_t dfb_beta_id = tt::CBIndex::c_6;
-    constexpr std::uint32_t dfb_input_mask_id = tt::CBIndex::c_28;
+    constexpr std::uint32_t dfb_scaler_id = dfb::scaler;
+    constexpr std::uint32_t dfb_scaler_global_id = dfb::scaler_global;
+    constexpr std::uint32_t dfb_eps_id = dfb::eps;
+#ifdef FUSE_GAMMA
+    constexpr std::uint32_t dfb_gamma_id = dfb::gamma;
+#endif
+#ifdef FUSE_BETA
+    constexpr std::uint32_t dfb_beta_id = dfb::beta;
+#endif
+    constexpr std::uint32_t dfb_input_mask_id = dfb::input_mask;
 
-    // interm cbs
-    constexpr std::uint32_t dfb_repack_id = tt::CBIndex::c_26;
-    constexpr std::uint32_t dfb_repack_out_id = tt::CBIndex::c_31;
-    constexpr std::uint32_t dfb_x_id = tt::CBIndex::c_24;
-    constexpr std::uint32_t dfb_xmm_id = tt::CBIndex::c_25;
-    constexpr std::uint32_t dfb_ex_partial_id = tt::CBIndex::c_8;
-    constexpr std::uint32_t dfb_ex2_partial_id = tt::CBIndex::c_21;
-    constexpr std::uint32_t dfb_ex_id = tt::CBIndex::c_9;
-    constexpr std::uint32_t dfb_ex2_id = tt::CBIndex::c_13;
-    constexpr std::uint32_t dfb_ex_external_id = tt::CBIndex::c_10;
-    constexpr std::uint32_t dfb_ex_global_id = tt::CBIndex::c_15;
-    constexpr std::uint32_t dfb_ex2_global_id = tt::CBIndex::c_14;
-    constexpr std::uint32_t dfb_ex2pe_id = tt::CBIndex::c_27;
+    // interm dfbs
+#ifdef READER_REPACK
+    constexpr std::uint32_t dfb_repack_id = dfb::repack;
+    constexpr std::uint32_t dfb_repack_out_id = dfb::repack_out;
+#endif
+    constexpr std::uint32_t dfb_x_id = dfb::x;
+    constexpr std::uint32_t dfb_xmm_id = dfb::xmm;
+    constexpr std::uint32_t dfb_ex_partial_id = dfb::ex_partial;
+    constexpr std::uint32_t dfb_ex2_partial_id = dfb::ex2_partial;
+    constexpr std::uint32_t dfb_ex_id = dfb::ex;
+    constexpr std::uint32_t dfb_ex2_id = dfb::ex2;
+    constexpr std::uint32_t dfb_ex_external_id = dfb::ex_external;
+    constexpr std::uint32_t dfb_ex_global_id = dfb::ex_global;
+    constexpr std::uint32_t dfb_ex2_global_id = dfb::ex2_global;
+    constexpr std::uint32_t dfb_ex2pe_id = dfb::ex2pe;
+    // Where the mcast sender writes the combined statistic. With more than one core per group the
+    // sender reader copies it from dfb_ex / dfb_ex2 into dfb_ex_global / dfb_ex2_global (locally and to
+    // the receivers), so the reader is their only filler on every core. With one core per group there
+    // is no reader copy and compute writes the global buffer itself.
+    constexpr std::uint32_t dfb_ex_sender_out_id = num_cores_per_mcast_group > 1 ? dfb_ex_id : dfb_ex_global_id;
+    constexpr std::uint32_t dfb_ex2_sender_out_id = num_cores_per_mcast_group > 1 ? dfb_ex2_id : dfb_ex2_global_id;
 
-    // interm cbs reuse
+    // interm dfbs reuse
     constexpr std::uint32_t dfb_fusion_id = dfb_xmm_id;
-    constexpr std::uint32_t dfb_reread_out_id = tt::CBIndex::c_23;
-    constexpr std::uint32_t dfb_reread_write_out_id = tt::CBIndex::c_22;
+    constexpr std::uint32_t dfb_reread_out_id = dfb::reread_out;
+    constexpr std::uint32_t dfb_reread_write_out_id = dfb::reread_write_out;
 #ifdef UNTILIZE_OUT
-    // Scratch for the row-major output reread; tilized into c_23 below.
-    constexpr std::uint32_t dfb_reread_rm_id = tt::CBIndex::c_20;
+    // Scratch for the row-major output reread; tilized into reread_out below.
+    constexpr std::uint32_t dfb_reread_rm_id = dfb::reread_rm;
 #endif
 
-    // output cb
-    constexpr std::uint32_t dfb_out0_id = tt::CBIndex::c_16;
+    // output dfb
+    constexpr std::uint32_t dfb_out0_id = dfb::out0;
 #ifdef UNTILIZE_OUT
-    constexpr std::uint32_t dfb_out_id = tt::CBIndex::c_30;
+    constexpr std::uint32_t dfb_out_id = dfb::out_rm;
 #else
     constexpr std::uint32_t dfb_out_id = (do_gamma or do_beta) ? dfb_out0_id : dfb_reread_write_out_id;
 #endif
@@ -256,14 +276,17 @@ void kernel_main() {
 #endif
 #endif
 
+#ifdef FUSE_BETA
     DataflowBuffer dfb_beta(dfb_beta_id);
+#endif
     DataflowBuffer dfb_eps(dfb_eps_id);
-    DataflowBuffer dfb_ex(dfb_ex_id);
-    DataflowBuffer dfb_ex2(dfb_ex2_id);
+    DataflowBuffer dfb_ex2_global(dfb_ex2_global_id);
     DataflowBuffer dfb_ex2pe(dfb_ex2pe_id);
     DataflowBuffer dfb_ex_global(dfb_ex_global_id);
-    DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
+    const DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
+#ifdef FUSE_GAMMA
     DataflowBuffer dfb_gamma(dfb_gamma_id);
+#endif
 #ifdef TILIZE_IN
     DataflowBuffer dfb_in_resident(dfb_in_resident_id);
 #endif
@@ -274,6 +297,8 @@ void kernel_main() {
     DataflowBuffer dfb_outgamma(dfb_outgamma_id);
     DataflowBuffer dfb_reread_out(dfb_reread_out_id);
     DataflowBuffer dfb_reread_write_out(dfb_reread_write_out_id);
+    DataflowBuffer dfb_scaler(dfb_scaler_id);
+    DataflowBuffer dfb_scaler_global(dfb_scaler_global_id);
     DataflowBuffer dfb_x(dfb_x_id);
     DataflowBuffer dfb_xmm(dfb_xmm_id);
 
@@ -326,6 +351,7 @@ void kernel_main() {
         ckl::InputTileMapping::Col,
         ckl::DataFormatReconfig::Disabled,
         ckl::TileAddressing::Strided);
+#ifdef FUSE_GAMMA
     constexpr auto gamma_scalar_offset_input = ckl::input(
         dfb_gamma_id,
         ckl::WaitPolicy::None,
@@ -333,6 +359,8 @@ void kernel_main() {
         ckl::InputTileMapping::Scalar,
         ckl::DataFormatReconfig::Disabled,
         ckl::TileAddressing::Offset);
+#endif
+#ifdef FUSE_BETA
     constexpr auto beta_scalar_offset_input = ckl::input(
         dfb_beta_id,
         ckl::WaitPolicy::None,
@@ -340,6 +368,7 @@ void kernel_main() {
         ckl::InputTileMapping::Scalar,
         ckl::DataFormatReconfig::Disabled,
         ckl::TileAddressing::Offset);
+#endif
     constexpr auto reread_write_out_strided_output = ckl::output(
         dfb_reread_write_out_id,
         ckl::ReservePolicy::None,
@@ -486,14 +515,10 @@ void kernel_main() {
                     ReduceDim::REDUCE_SCALAR,
                     dfb_ex_external_id,
                     dfb_scaler_global_id,
-                    dfb_ex_global_id,
+                    dfb_ex_sender_out_id,
                     compute_kernel_lib::ReduceInputPolicy::WaitAndPopPerTile,
                     compute_kernel_lib::ReduceDataFormatReconfigMode::NONE>(
                     compute_kernel_lib::ReduceInputBlockShape::col(dfb_ex_external_tiles_required));
-                if constexpr (num_cores_per_mcast_group > 1) {
-                    dfb_ex.reserve_back(1);
-                    dfb_ex.push_back(1);
-                }
             }
             // End Global Reduce
             // End Average Calc
@@ -534,12 +559,14 @@ void kernel_main() {
                             ckl::WaitPolicy::None,
                             ckl::PopPolicy::None,
                             ckl::DataFormatReconfig::Disabled)>{
+                        dfb_in_resident,
+                        dfb_ex_global,
                         ckl::StridedTileRange{out_block_index * out_block_hw_normal, block_w}},
                     ckl::PackTile<ckl::output(
                         dfb_xmm_id,
                         ckl::ReservePolicy::Upfront,
                         ckl::PushPolicy::AtEnd,
-                        ckl::DataFormatReconfig::Disabled)>{});
+                        ckl::DataFormatReconfig::Disabled)>{dfb_xmm});
 #else
                 ckl::sub<
                     ckl::input(
@@ -558,14 +585,17 @@ void kernel_main() {
                         ckl::ReservePolicy::Upfront,
                         ckl::PushPolicy::AtEnd,
                         ckl::DataFormatReconfig::Disabled)>(
-                    ckl::IterationShape::grid(out_block_h_actual, block_w).block_size(subblock_w));
+                    ckl::IterationShape::grid(out_block_h_actual, block_w).block_size(subblock_w),
+                    dfb_in0,
+                    dfb_ex_global,
+                    dfb_xmm);
 #endif
                 if (extra_out_block && (out_block_index == (num_out_blocks_padded - 1))) {
 #ifndef TILIZE_IN
                     dfb_in0.pop_front(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
 #endif
-                    dfb_xmm.reserve_back(out_block_hw_normal - out_block_hw_last);
-                    dfb_xmm.push_back(out_block_hw_normal - out_block_hw_last);
+                    dfb_xmm.reserve_back(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
+                    dfb_xmm.push_back(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
                 }
 
                 // zero out the garbage values by mult mask again
@@ -623,11 +653,11 @@ void kernel_main() {
                         ckl::ReservePolicy::Upfront,
                         ckl::PushPolicy::AtEnd,
                         ckl::DataFormatReconfig::Disabled)>(
-                    ckl::IterationShape::grid(out_block_h_actual, block_w).block_size(subblock_w));
+                    ckl::IterationShape::grid(out_block_h_actual, block_w).block_size(subblock_w), dfb_x, dfb_xmm);
                 if (extra_out_block && (out_block_index == (num_out_blocks_padded - 1))) {
-                    dfb_x.pop_front(out_block_hw_normal - out_block_hw_last);
-                    dfb_xmm.reserve_back(out_block_hw_normal - out_block_hw_last);
-                    dfb_xmm.push_back(out_block_hw_normal - out_block_hw_last);
+                    dfb_x.pop_front(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
+                    dfb_xmm.reserve_back(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
+                    dfb_xmm.push_back(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
                 }
 
                 // Partial-Var(x)
@@ -643,14 +673,10 @@ void kernel_main() {
                     ReduceDim::REDUCE_SCALAR,
                     dfb_ex_external_id,
                     dfb_scaler_global_id,
-                    dfb_ex2_global_id,
+                    dfb_ex2_sender_out_id,
                     compute_kernel_lib::ReduceInputPolicy::WaitAndPopPerTile,
                     compute_kernel_lib::ReduceDataFormatReconfigMode::NONE>(
                     compute_kernel_lib::ReduceInputBlockShape::col(dfb_ex_external_tiles_required));
-                if constexpr (num_cores_per_mcast_group > 1) {
-                    dfb_ex2.reserve_back(1);
-                    dfb_ex2.push_back(1);
-                }
             }
             // End Global Reduce
 
@@ -676,13 +702,14 @@ void kernel_main() {
                         ckl::PopPolicy::PerTile,
                         ckl::DataFormatReconfig::Disabled),
                     ckl::input(
-                        dfb_eps_id, ckl::WaitPolicy::None, ckl::PopPolicy::None, ckl::DataFormatReconfig::Disabled)>{},
+                        dfb_eps_id, ckl::WaitPolicy::None, ckl::PopPolicy::None, ckl::DataFormatReconfig::Disabled)>{
+                    dfb_ex2_global, dfb_eps},
                 ckl::Rsqrt<ckl::Approx::Exact, ckl::Dst::D0>{},
                 ckl::PackTile<ckl::output(
                     dfb_ex2pe_id,
                     ckl::ReservePolicy::PerTile,
                     ckl::PushPolicy::PerTile,
-                    ckl::DataFormatReconfig::Disabled)>{});
+                    ckl::DataFormatReconfig::Disabled)>{dfb_ex2pe});
             // End Variance Calc
 
             const bool start_copy_or_add = copy_or_add;
@@ -720,12 +747,14 @@ void kernel_main() {
                             ckl::WaitPolicy::None,
                             ckl::PopPolicy::None,
                             ckl::DataFormatReconfig::Disabled)>{
+                        dfb_in_resident,
+                        dfb_ex_global,
                         ckl::StridedTileRange{out_block_index * out_block_hw_normal, block_w}},
                     ckl::PackTile<ckl::output(
                         dfb_xmm_id,
                         ckl::ReservePolicy::Upfront,
                         ckl::PushPolicy::AtEnd,
-                        ckl::DataFormatReconfig::Disabled)>{});
+                        ckl::DataFormatReconfig::Disabled)>{dfb_xmm});
 #else
                 ckl::sub<
                     ckl::input(
@@ -744,14 +773,17 @@ void kernel_main() {
                         ckl::ReservePolicy::Upfront,
                         ckl::PushPolicy::AtEnd,
                         ckl::DataFormatReconfig::Disabled)>(
-                    ckl::IterationShape::grid(out_block_h_actual, block_w).block_size(subblock_w));
+                    ckl::IterationShape::grid(out_block_h_actual, block_w).block_size(subblock_w),
+                    dfb_in0,
+                    dfb_ex_global,
+                    dfb_xmm);
 #endif
                 if (extra_out_block && (out_block_index == (num_out_blocks_padded - 1))) {
 #ifndef TILIZE_IN
                     dfb_in0.pop_front(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
 #endif
-                    dfb_xmm.reserve_back(out_block_hw_normal - out_block_hw_last);
-                    dfb_xmm.push_back(out_block_hw_normal - out_block_hw_last);
+                    dfb_xmm.reserve_back(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
+                    dfb_xmm.push_back(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
                 }
 
                 // zero out the garbage values by mult mask again
@@ -775,12 +807,15 @@ void kernel_main() {
                         ckl::ReservePolicy::Upfront,
                         ckl::PushPolicy::AtEnd,
                         ckl::DataFormatReconfig::Disabled)>(
-                    ckl::IterationShape::grid(out_block_h_actual, block_w).block_size(subblock_w));
+                    ckl::IterationShape::grid(out_block_h_actual, block_w).block_size(subblock_w),
+                    dfb_xmm,
+                    dfb_input_mask,
+                    dfb_x);
                 if (extra_out_block && (out_block_index == (num_out_blocks_padded - 1))) {
-                    dfb_xmm.wait_front(out_block_hw_normal - out_block_hw_last);
+                    dfb_xmm.wait_front(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
                     dfb_xmm.pop_front(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
-                    dfb_x.reserve_back(out_block_hw_normal - out_block_hw_last);
-                    dfb_x.push_back(out_block_hw_normal - out_block_hw_last);
+                    dfb_x.reserve_back(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
+                    dfb_x.push_back(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
                 }
 
                 dfb_ex2pe.wait_front(1);
@@ -809,12 +844,15 @@ void kernel_main() {
                         ckl::ReservePolicy::Upfront,
                         ckl::PushPolicy::AtEnd,
                         ckl::DataFormatReconfig::Disabled)>(
-                    ckl::IterationShape::grid(out_block_h_actual, block_w).block_size(subblock_w));
+                    ckl::IterationShape::grid(out_block_h_actual, block_w).block_size(subblock_w),
+                    dfb_x,
+                    dfb_ex2pe,
+                    dfb_xmm);
                 if (extra_out_block && (out_block_index == (num_out_blocks_padded - 1))) {
-                    dfb_x.wait_front(out_block_hw_normal - out_block_hw_last);
-                    dfb_x.pop_front(out_block_hw_normal - out_block_hw_last);
-                    dfb_xmm.reserve_back(out_block_hw_normal - out_block_hw_last);
-                    dfb_xmm.push_back(out_block_hw_normal - out_block_hw_last);
+                    dfb_x.wait_front(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
+                    dfb_x.pop_front(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
+                    dfb_xmm.reserve_back(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
+                    dfb_xmm.push_back(static_cast<uint16_t>(out_block_hw_normal - out_block_hw_last));
                 }
                 dfb_xmm.wait_front(static_cast<uint16_t>(out_block_hw_normal));
 
@@ -841,19 +879,19 @@ void kernel_main() {
                 dfb_reread_out.wait_front(static_cast<uint16_t>(out_block_hw_normal));
                 dfb_reread_write_out.reserve_back(static_cast<uint16_t>(out_block_hw_normal));
                 for (std::uint32_t w = 0; w < block_w_curr; ++w) {
-                    const ckl::StridedTileRange input_range{w, block_w};
-                    const ckl::StridedTileRange output_range{w, block_w_curr};
+                    const ckl::StridedTileRange input_range{.base = w, .row_stride = block_w};
+                    const ckl::StridedTileRange output_range{.base = w, .row_stride = block_w_curr};
                     if (copy_or_add) {
                         ckl::eltwise_chain(
                             ckl::IterationShape::col(out_block_h_actual),
-                            ckl::CopyTile<xmm_strided_col_input>{input_range},
-                            ckl::PackTile<reread_write_out_strided_output>{output_range});
+                            ckl::CopyTile<xmm_strided_col_input>{dfb_xmm, input_range},
+                            ckl::PackTile<reread_write_out_strided_output>{dfb_reread_write_out, output_range});
                     } else {
                         ckl::eltwise_chain(
                             ckl::IterationShape::col(out_block_h_actual),
                             ckl::BinaryFpu<ckl::BinaryFpuOp::Add, reread_out_strided_col_input, xmm_strided_col_input>{
-                                output_range, input_range},
-                            ckl::PackTile<reread_write_out_strided_output>{output_range});
+                                dfb_reread_out, dfb_xmm, output_range, input_range},
+                            ckl::PackTile<reread_write_out_strided_output>{dfb_reread_write_out, output_range});
                     }
 
                     // update group tile offset
@@ -883,6 +921,7 @@ void kernel_main() {
                 dfb_reread_write_out.push_back(static_cast<uint16_t>(out_block_hw_normal));
 
                 // Start Optional Gamma:
+#ifdef FUSE_GAMMA
                 if constexpr (do_gamma) {
                     dfb_outgamma.reserve_back(static_cast<uint16_t>(out_block_hw_normal));
                     dfb_gamma.wait_front(per_core_N);
@@ -900,22 +939,29 @@ void kernel_main() {
                                     ckl::BinaryFpuOp::Mul,
                                     reread_write_out_strided_col_input,
                                     ckl::input(gamma_scalar_offset_input, ckl::BroadcastDim::Row)>{
-                                    ckl::StridedTileRange{j, block_w_curr}, j + index_g_offset},
-                                ckl::PackTile<outgamma_strided_output>{ckl::StridedTileRange{j, block_w_curr}});
+                                    dfb_reread_write_out,
+                                    dfb_gamma,
+                                    ckl::StridedTileRange{.base = j, .row_stride = block_w_curr},
+                                    j + index_g_offset},
+                                ckl::PackTile<outgamma_strided_output>{
+                                    dfb_outgamma, ckl::StridedTileRange{.base = j, .row_stride = block_w_curr}});
                         } else {
                             ckl::eltwise_chain(
                                 ckl::IterationShape::col(out_block_h_actual),
                                 ckl::CopyTile<reread_write_out_strided_col_input>{
-                                    ckl::StridedTileRange{j, block_w_curr}},
-                                ckl::PackTile<outgamma_strided_output>{ckl::StridedTileRange{j, block_w_curr}});
+                                    dfb_reread_write_out, ckl::StridedTileRange{.base = j, .row_stride = block_w_curr}},
+                                ckl::PackTile<outgamma_strided_output>{
+                                    dfb_outgamma, ckl::StridedTileRange{.base = j, .row_stride = block_w_curr}});
                         }
                     }
                     dfb_outgamma.push_back(static_cast<uint16_t>(out_block_hw_normal));
                     dfb_reread_write_out.pop_front(static_cast<uint16_t>(out_block_hw_normal));
                 }
+#endif
                 // End Optional Gamma
                 //
                 // Start Optional Beta
+#ifdef FUSE_BETA
                 if constexpr (do_beta) {
                     dfb_outbeta.reserve_back(static_cast<uint16_t>(out_block_hw_normal));
                     dfb_beta.wait_front(per_core_N);
@@ -937,18 +983,25 @@ void kernel_main() {
                                     ckl::BinaryFpuOp::Add,
                                     inbeta_strided_col_input,
                                     ckl::input(beta_scalar_offset_input, ckl::BroadcastDim::Row)>{
-                                    ckl::StridedTileRange{j, block_w_curr}, j + index_g_offset},
-                                ckl::PackTile<outbeta_strided_output>{ckl::StridedTileRange{j, block_w_curr}});
+                                    dfb_inbeta,
+                                    dfb_beta,
+                                    ckl::StridedTileRange{.base = j, .row_stride = block_w_curr},
+                                    j + index_g_offset},
+                                ckl::PackTile<outbeta_strided_output>{
+                                    dfb_outbeta, ckl::StridedTileRange{.base = j, .row_stride = block_w_curr}});
                         } else {
                             ckl::eltwise_chain(
                                 ckl::IterationShape::col(out_block_h_actual),
-                                ckl::CopyTile<inbeta_strided_col_input>{ckl::StridedTileRange{j, block_w_curr}},
-                                ckl::PackTile<outbeta_strided_output>{ckl::StridedTileRange{j, block_w_curr}});
+                                ckl::CopyTile<inbeta_strided_col_input>{
+                                    dfb_inbeta, ckl::StridedTileRange{.base = j, .row_stride = block_w_curr}},
+                                ckl::PackTile<outbeta_strided_output>{
+                                    dfb_outbeta, ckl::StridedTileRange{.base = j, .row_stride = block_w_curr}});
                         }
                     }
                     dfb_outbeta.push_back(static_cast<uint16_t>(out_block_hw_normal));
                     dfb_inbeta.pop_front(static_cast<uint16_t>(out_block_hw_normal));
                 }
+#endif
                 // End Optional Beta
 
 #ifdef UNTILIZE_OUT
@@ -1010,21 +1063,27 @@ void kernel_main() {
     // above; pop them here so they are left balanced. The scaler waits are not present in this
     // file: compute_kernel_lib::reduce waits one page on the buffer it is given as the scaler and
     // leaves it unpopped so that one pushed tile serves all of this kernel's reduce calls.
-    DataflowBuffer(dfb_scaler_id).pop_front(1);
-    if constexpr (is_mcast_sender) {
-        // The global-reduce scaler is waited only by the global reductions on the mcast sender;
-        // pop it under the same guard that gated those reductions.
-        DataflowBuffer(dfb_scaler_global_id).pop_front(1);
-    }
+    dfb_scaler.pop_front(1);
+    // The writer pushes one global-reduce scaler tile on every core, but only the global reductions
+    // on the mcast sender wait on it. Wait and pop it on every core so the buffer is left balanced;
+    // otherwise the writer's exit drain on Quasar waits forever for the unread tile.
+    dfb_scaler_global.wait_front(1);
+    // Quasar needs an unpacker op between a wait and its pop (TEN-4746); this reads nothing.
+    dummy_unpack(dfb_scaler_global_id);
+    dfb_scaler_global.pop_front(1);
     // The epsilon tile is pushed once by the reader and re-waited on every group, so it is
     // popped once here to balance the buffer.
     dfb_eps.pop_front(1);
     // Gamma and beta are each one row of per_core_N tiles pushed once by the reader and re-waited on
     // every output block, so they are popped once here.
+#ifdef FUSE_GAMMA
     if constexpr (do_gamma) {
         dfb_gamma.pop_front(per_core_N);
     }
+#endif
+#ifdef FUSE_BETA
     if constexpr (do_beta) {
         dfb_beta.pop_front(per_core_N);
     }
+#endif
 }

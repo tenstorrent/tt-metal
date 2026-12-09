@@ -4,10 +4,10 @@
 
 #include "ttnn_ops.hpp"
 
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <umd/device/cluster.hpp>
+#include <tt-umd-workload/cluster.hpp>
 
 #include "autograd/auto_context.hpp"
 #include "core/compute_kernel_config.hpp"
@@ -17,12 +17,14 @@
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 #include "ttnn/operations/ccl/mesh_partition/mesh_partition.hpp"
+#include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/experimental/ccl/all_gather_async/all_gather_async.hpp"
 #include "ttnn/operations/experimental/ccl/all_reduce_async/all_reduce_async.hpp"
 #include "ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/reduce_scatter_minimal_async.hpp"
 #include "ttnn/operations/reduction/generic/generic_reductions.hpp"
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttml::ttnn_fixed::distributed {
 
@@ -40,8 +42,8 @@ tt::tt_fabric::FabricType get_fabric_type_from_config(tt::tt_fabric::FabricConfi
 
 // Helper function to determine if a cluster axis is a ring (has wraparound connections)
 // cluster_axis: 0 = Y axis (rows, N-S direction), 1 = X axis (columns, E-W direction)
-bool is_cluster_axis_ring(uint32_t cluster_axis) {
-    auto fabric_config = tt::tt_fabric::GetFabricConfig();
+bool is_cluster_axis_ring(const ttnn::distributed::MeshDevice& mesh_device, uint32_t cluster_axis) {
+    auto fabric_config = tt::tt_fabric::GetFabricConfig(mesh_device);
     auto fabric_type = get_fabric_type_from_config(fabric_config);
 
     if (cluster_axis == 0) {
@@ -58,9 +60,9 @@ bool is_cluster_axis_ring(uint32_t cluster_axis) {
 // The options are Linear, Ring, based on where the fabric was initialized with
 // wrap around connections along the axis.
 ttnn::ccl::Topology get_topology(const std::optional<uint32_t>& cluster_axis) {
+    const auto& mesh_device = ttml::autograd::ctx().get_device();
     if (!cluster_axis.has_value()) {
-        auto* mesh_device = &ttml::autograd::ctx().get_device();
-        const auto& mesh_shape = mesh_device->shape();
+        const auto& mesh_shape = mesh_device.shape();
 
         TT_FATAL(
             mesh_shape.is_line_topology(),
@@ -71,7 +73,7 @@ ttnn::ccl::Topology get_topology(const std::optional<uint32_t>& cluster_axis) {
         // Find the only non-trivial axis (dimension > 1)
         for (size_t i = 0; i < mesh_shape.dims(); ++i) {
             if (mesh_shape[i] > 1) {
-                return is_cluster_axis_ring(i) ? ttnn::ccl::Topology::Ring : ttnn::ccl::Topology::Linear;
+                return is_cluster_axis_ring(mesh_device, i) ? ttnn::ccl::Topology::Ring : ttnn::ccl::Topology::Linear;
             }
         }
         // All dimensions are 1 (single device case) - use Linear
@@ -79,7 +81,8 @@ ttnn::ccl::Topology get_topology(const std::optional<uint32_t>& cluster_axis) {
     }
 
     // cluster_axis is specified - check if that axis has ring connectivity
-    return is_cluster_axis_ring(cluster_axis.value()) ? ttnn::ccl::Topology::Ring : ttnn::ccl::Topology::Linear;
+    return is_cluster_axis_ring(mesh_device, cluster_axis.value()) ? ttnn::ccl::Topology::Ring
+                                                                   : ttnn::ccl::Topology::Linear;
 }
 
 }  // namespace
@@ -188,9 +191,32 @@ ttnn::Tensor reduce_scatter(const ttnn::Tensor& tensor, const int dim, const std
 }
 
 ttnn::Tensor mesh_partition(const ttnn::Tensor& tensor, const int dim, const std::optional<uint32_t> cluster_axis) {
-    // ttnn::mesh_partition already returns the input unchanged when the axis size is 1,
-    // so no single-device guard is needed here.
-    return ttnn::mesh_partition(tensor, dim, cluster_axis, /* memory_config */ std::nullopt);
+    // Works around https://github.com/tenstorrent/tt-metal/issues/64626: ttnn::mesh_partition gives every device but
+    // the first the wrong elements when a device's share of a TILE tensor ends inside a tile, so such shares are cut in
+    // ROW_MAJOR. Remove this once the issue is fixed.
+    const auto& shape = tensor.logical_shape();
+    const int rank = static_cast<int>(shape.rank());
+    const int normalized_dim = dim < 0 ? dim + rank : dim;
+    TT_FATAL(
+        tensor.device() != nullptr,
+        "mesh_partition needs a tensor allocated on a device mesh (got a host or deallocated tensor)");
+    const auto mesh_shape = tensor.device()->shape();
+    const uint32_t parts = cluster_axis.has_value() ? mesh_shape[*cluster_axis] : mesh_shape.mesh_size();
+    const bool in_tile_dims = normalized_dim >= rank - 2 && normalized_dim < rank;
+    const uint32_t tile_extent = normalized_dim == rank - 1 ? tt::constants::TILE_WIDTH : tt::constants::TILE_HEIGHT;
+    if (tensor.layout() != ttnn::Layout::TILE || parts == 1 || !in_tile_dims ||
+        (shape[normalized_dim] / parts) % tile_extent == 0) {
+        return ttnn::mesh_partition(tensor, dim, cluster_axis, /* memory_config */ std::nullopt);
+    }
+    // A block float would need a round trip through BFLOAT16, which can change its values.
+    TT_FATAL(
+        !tt::tt_metal::is_block_float(tensor.dtype()),
+        "mesh_partition cuts a share that ends inside a tile in ROW_MAJOR, which cannot hold {}",
+        tensor.dtype());
+    return ttnn::to_layout(
+        ttnn::mesh_partition(
+            ttnn::to_layout(tensor, ttnn::Layout::ROW_MAJOR), dim, cluster_axis, /* memory_config */ std::nullopt),
+        ttnn::Layout::TILE);
 }
 
 ttnn::Tensor ring_shift(
@@ -204,25 +230,39 @@ ttnn::Tensor ring_shift(
     TT_FATAL(
         (cluster_axis.has_value() && cluster_axis.value() < mesh_shape.dims() && cluster_axis.value() >= 0) ||
             (!cluster_axis.has_value() &&
-             (tt::tt_fabric::GetFabricConfig() == tt::tt_fabric::FabricConfig::FABRIC_1D ||
-              tt::tt_fabric::GetFabricConfig() == tt::tt_fabric::FabricConfig::FABRIC_1D_RING)),
+             (tt::tt_fabric::GetFabricConfig(*mesh_device_ptr) == tt::tt_fabric::FabricConfig::FABRIC_1D ||
+              tt::tt_fabric::GetFabricConfig(*mesh_device_ptr) == tt::tt_fabric::FabricConfig::FABRIC_1D_RING)),
         "cluster_axis must be either >= 0 and < {} for 2D mesh or nullopt for 1D mesh and linear topology",
         mesh_shape.dims());
 
     const uint32_t cluster_axis_value = cluster_axis.has_value() ? cluster_axis.value() : 0;
     const uint32_t ring_size = mesh_shape[cluster_axis_value];
-    TT_FATAL(ring_size % 2 == 0, "ring_shift requires an even number of devices in the ring, got {}", ring_size);
-
-    if (ring_size <= 1U) {
+    if (ring_size == 1U) {
         return tensor;
     }
+    TT_FATAL(ring_size % 2 == 0, "ring_shift requires an even number of devices in the ring, got {}", ring_size);
+    // ring_shift requires tensors of the same page size (see #64664).
+    TT_FATAL(
+        tensor.layout() == ttnn::Layout::TILE &&
+            (tensor.dtype() == ttnn::DataType::BFLOAT16 || tensor.dtype() == ttnn::DataType::FLOAT32),
+        "ring_shift requires TILE bf16/fp32 tensors");
 
-    auto output_tensor = ttnn::empty_like(tensor);
+    // Every device sends once per shift. A device without the tensor would not, and the neighbour receiving from it
+    // would wait forever.
+    TT_FATAL(tensor.device() == mesh_device_ptr.get(), "ring_shift requires a tensor on the context's mesh device");
+    TT_FATAL(
+        tensor.device_storage().is_uniform_storage(),
+        "ring_shift requires a tensor on every device of the {} mesh, got one on {} devices",
+        mesh_shape,
+        tensor.device_storage().get_coords().size());
+
+    // The direct sends below lay the data out as in `tensor`, so the output is allocated from its exact spec.
+    auto output_tensor = ttnn::create_device_tensor(tensor.tensor_spec(), tensor.device(), tensor.tensor_topology());
 
     const uint32_t num_devices = mesh_shape.mesh_size();
 
-    // Build connections for even->odd and odd->even transfers separately
-    // This two-phase approach avoids deadlock since send is blocking
+    // Build connections for even->odd and odd->even transfers separately, so that in each phase a device either
+    // sends or receives.
     const auto send_recv_core = tt::tt_metal::CoreCoord(0, 0);
     std::vector<tt::tt_metal::distributed::SocketConnection> even_to_odd_connections;
     std::vector<tt::tt_metal::distributed::SocketConnection> odd_to_even_connections;
@@ -245,19 +285,21 @@ ttnn::Tensor ring_shift(
 
     // For intra-mesh, we use same distributed context and rank (same host)
     const core::distributed::InterHostParameters inter_host_params{distributed_ctx, distributed_ctx->rank()};
+    using core::distributed::IntraMeshTransport;
 
-    tt::tt_metal::distributed::Synchronize(*mesh_device_ptr, std::nullopt, std::vector<tt::tt_metal::SubDeviceId>());
+    // Direct sockets: a send writes straight into its peer's output tensor.
+    // No host sync needed: the two-phase exchange below is deadlock-free.
     // Phase 1: Even positions send, odd positions receive
-    const core::distributed::IntraMeshParameters even_to_odd_params{even_to_odd_connections};
+    const core::distributed::IntraMeshParameters even_to_odd_params{
+        even_to_odd_connections, IntraMeshTransport::Direct};
     socket_manager.send(tensor, inter_host_params, even_to_odd_params);
     output_tensor = socket_manager.recv(output_tensor, inter_host_params, even_to_odd_params);
 
     // Phase 2: Odd positions send, even positions receive
-    const core::distributed::IntraMeshParameters odd_to_even_params{odd_to_even_connections};
+    const core::distributed::IntraMeshParameters odd_to_even_params{
+        odd_to_even_connections, IntraMeshTransport::Direct};
     socket_manager.send(tensor, inter_host_params, odd_to_even_params);
     output_tensor = socket_manager.recv(output_tensor, inter_host_params, odd_to_even_params);
-
-    tt::tt_metal::distributed::Synchronize(*mesh_device_ptr, std::nullopt, std::vector<tt::tt_metal::SubDeviceId>());
 
     return output_tensor;
 }
