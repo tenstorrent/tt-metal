@@ -3,10 +3,11 @@
 
 Usage: summarize.py OUT_DIR [--json-only] [--no-json]
 
-Reads deployment.log (or deployment_<host>_<ts>.log), out.json, act_local_*.json,
-dram_retention/*.json, didt/LOG_*/status.json and tt-smi-before/after.json from
-OUT_DIR. Prints one row per chip (one column per test step) and writes
-OUT_DIR/summary.json. Any missing file or key gives "n/a" in that cell; the
+Reads deployment.log (or deployment_<host>_<ts>.log), the files the runner keeps
+beside it (eth_gtest_*.log, dram_gtest_*.log, pcie_links_*.txt, pcie_aer_*.txt),
+out.json, act_local_*.json, dram_retention/*.json, didt/LOG_*/status.json and
+tt-smi-before/after.json from OUT_DIR. Prints one row per chip (one column per
+test step) and writes OUT_DIR/summary.json. Any missing file or key gives "n/a" in that cell; the
 script only exits non-zero when OUT_DIR itself cannot be read.
 """
 import argparse
@@ -41,12 +42,15 @@ def load_json(path):
 
 
 def read_log(out_dir):
-    """Return [(ts, text)] for the run log: ANSI stripped, CR progress collapsed,
-    and every leading 'HH:MM:SS ' prefix (tee wrapper and/or runner) removed."""
+    """Return [(ts, text)] for the run log (see read_text_lines)."""
     cands = [os.path.join(out_dir, "deployment.log")] + sorted(glob.glob(os.path.join(out_dir, "deployment_*.log")))
     path = next((p for p in cands if os.path.isfile(p)), None)
-    if not path:
-        return []
+    return read_text_lines(path) if path else []
+
+
+def read_text_lines(path):
+    """Return [(ts, text)] for a log file: ANSI stripped, CR progress collapsed,
+    and every leading 'HH:MM:SS ' prefix (tee wrapper and/or runner) removed."""
     out = []
     with open(path, errors="replace") as fh:
         for raw in fh:
@@ -55,6 +59,38 @@ def read_log(out_dir):
             segs = [s for s in line.split("\r") if s.strip()] or [""]
             text = re.sub(r"^(?:\d{2}:\d{2}:\d{2} )+", "", segs[-1])
             out.append((m.group(1) if m else None, text))
+    return out
+
+
+SIDE_LOGS = (("eth_gtest_*.log", "Ethernet tests"), ("dram_gtest_*.log", "DRAM tests"))
+
+
+def snapshot_label(path):
+    """'baseline', 'iteration3' or 'after_didt' from pcie_links_<label>.txt / pcie_aer_<label>.txt."""
+    return os.path.basename(path).split("_", 2)[-1].rsplit(".", 1)[0]
+
+
+def snapshot_order(path):
+    """Sort key that puts the snapshots in run order: baseline, iteration1..N, after_didt."""
+    label = snapshot_label(path)
+    m = re.match(r"iteration(\d+)$", label)
+    return (0, 0) if label == "baseline" else (1, int(m.group(1))) if m else (2, 0)
+
+
+def read_side_logs(out_dir):
+    """[(None, text)] from the files the runner keeps beside the log, in the form the line parsers expect:
+    each gtest log behind its step title (so an L1 halt in it is keyed to that step), each PCIe link table
+    behind a 'PCIe link state (<label>)' line, the AER tables in run order."""
+    out = []
+    for pat, title in SIDE_LOGS:
+        for path in sorted(glob.glob(os.path.join(out_dir, pat))):
+            out.append((None, title))
+            out += read_text_lines(path)
+    for path in sorted(glob.glob(os.path.join(out_dir, "pcie_links_*.txt")), key=snapshot_order):
+        out.append((None, f"PCIe link state ({snapshot_label(path)})"))
+        out += read_text_lines(path)
+    for path in sorted(glob.glob(os.path.join(out_dir, "pcie_aer_*.txt")), key=snapshot_order):
+        out += read_text_lines(path)
     return out
 
 
@@ -102,7 +138,7 @@ def parse_run(lines):
         m = re.match(r"^(NOC tests|DIDT tests):\s{2,}(passed|failed)\s*$", t)  # summary block only
         if m:
             steps[m.group(1)] = m.group(2)
-        m = re.match(r"^([A-Z][\w ]+ tests?):\s+(passed|failed)\s*$", t)
+        m = re.match(r"^([A-Z][\w ]+ tests?):\s+(passed|failed)(?: in \d+:\d\d)?\s*$", t)
         if m:
             live[m.group(1)][0 if m.group(2) == "passed" else 1] += 1
         m = re.match(r"^ITERATION (\d+) (PASSED|FAILED)", t)
@@ -404,16 +440,24 @@ def parse_didt(out_dir):
         steps.append({"key": s.get("key"), "status": s.get("status"), "reason": s.get("reason"),
                       "devices": [d.get("dev") for d in s.get("devices") or [] if isinstance(d, dict)],
                       "fallbacks": [{"name": f.get("name"), "status": f.get("status"), "reason": f.get("reason")} for f in fbs]})
+        named = set()
         for d in s.get("devices") or []:
             if not isinstance(d, dict) or not d.get("bdf"):
                 continue
-            tag = f"HANG:{short}" if d.get("hung") else f"ND:{short}:{fmt_cores(d.get('cores'))}"
-            per[d["bdf"]].append(tag + (" " + ",".join(fb_txt) if fb_txt else ""))
-        for f in fbs:
+            named.add(d["bdf"])
+            per[d["bdf"]].append(didt_tag(d, short) + (f" ({', '.join(fb_txt)})" if fb_txt else ""))
+        for f in fbs:  # a chip only the fallback caught
             for d in f.get("devices") or []:
-                if isinstance(d, dict) and d.get("bdf"):
-                    per[d["bdf"]].append(f"{f.get('name')}:{'HANG' if d.get('hung') else 'ND'}:{short}:{fmt_cores(d.get('cores'))}")
-    return st, steps, {b: "; ".join(v) for b, v in per.items()}, {"status_json": found[-1]}
+                if isinstance(d, dict) and d.get("bdf") and d["bdf"] not in named:
+                    per[d["bdf"]].append(f"{didt_tag(d, short)} (found by {f.get('name')})")
+    return st, steps, {b: ", ".join(v) for b, v in per.items()}, {"status_json": found[-1]}
+
+
+def didt_tag(device, step):
+    """'HANG <step>' or 'ND <step> (x,y)...' for one failing chip of a DIDT step."""
+    if device.get("hung"):
+        return f"HANG {step}"
+    return f"ND {step} {fmt_cores(device.get('cores'))}".rstrip()
 
 
 def build_identity(st, eth_ident, out_dir):
@@ -446,12 +490,13 @@ def summarize(out_dir):
     dram = parse_dram(out_dir, tables, dev2bdf)
     act, act_meta = parse_act(out_dir, dev2bdf)
     ret, ret_meta = parse_retention(out_dir, dev2bdf)
-    edc, edc_raw = parse_edc(lines)
+    lines_with_files = lines + read_side_logs(out_dir)
+    edc, edc_raw = parse_edc(lines_with_files)
     pcie, minids = parse_pcie(lines)
-    link, link_raw = parse_link(lines)
-    aer, aer_raw, klog = parse_aer(lines)
+    link, link_raw = parse_link(lines_with_files)
+    aer, aer_raw, klog = parse_aer(lines_with_files)
     reset = parse_reset(lines)
-    l1 = parse_l1_halts(lines)
+    l1 = parse_l1_halts(lines_with_files)
     for src in (eth_cells, dram, act, ret, edc, link, aer, didt_cells):  # chips seen only in a sub-source
         for bdf in src:
             if BDF_RE.fullmatch(str(bdf)) and bdf not in chips:
@@ -566,6 +611,7 @@ def collect_failures(rows, steps, run, started=None):
                 found.append({"subsystem": name, "dev": r["dev"], "bdf": r["bdf"], "tray": r["tray"],
                               "asic": r["asic"], "signature": sig})
     chip_subsys = {f["subsystem"] for f in found}
+    explained_by = {"DRAM": {"DRAM", "EDC"}}  # the DRAM step also fails on an EDC error
     step_subsys = {"Board resets": "RESET", "Ethernet tests": "ETH", "DRAM tests": "DRAM", "DRAM ACT test": "ACT",
                    "DRAM retention": "RET", "PCIe read test": "PCIe", "PCIe write test": "PCIe",
                    "PCIe link check": "LINK", "NOC tests": "NOC", "DIDT tests": "DIDT"}
@@ -581,7 +627,7 @@ def collect_failures(rows, steps, run, started=None):
         if failed and step == "PCIe link check" and started is not None and "PCIe write test" not in started:
             run["not_run"].append(step)
             continue
-        if failed and sub not in chip_subsys:
+        if failed and not (explained_by.get(sub, {sub}) & chip_subsys):
             sig = f"{v['passed']}/{v['total']} iterations passed" if isinstance(v, dict) else "failed"
             if sub == "PCIe":
                 mins = {d: (p or {}).get("min_dev_id") for d, p in run.get("pcie", {}).items()}
