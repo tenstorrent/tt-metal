@@ -30,7 +30,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from enum import Enum
-from typing import Callable, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import click
 import yaml
@@ -204,33 +204,28 @@ _DAEMON_START_ERRORS = (
 )
 
 
-def _pidfd_open(pid: int) -> int:
-    """os.pidfd_open, or the raw syscall when this Python was built without the wrapper (the kernel has it)."""
-    if hasattr(os, "pidfd_open"):
-        return os.pidfd_open(pid)
+def _pidfd_syscall(number: int, *args) -> int:
+    """Fallback for Python builds without the Linux pidfd wrappers (x86-64 and aarch64)."""
     import ctypes
 
-    libc = ctypes.CDLL(None, use_errno=True)
-    fd = libc.syscall(434, ctypes.c_int(pid), ctypes.c_uint(0))  # SYS_pidfd_open, x86-64 and aarch64
-    if fd < 0:
+    result = ctypes.CDLL(None, use_errno=True).syscall(number, *args)
+    if result < 0:
         errno = ctypes.get_errno()
-        raise (ProcessLookupError if errno == 3 else OSError)(errno, os.strerror(errno))
-    return fd
+        raise OSError(errno, os.strerror(errno))
+    return result
+
+
+def _pidfd_open(pid: int) -> int:
+    if hasattr(os, "pidfd_open"):
+        return os.pidfd_open(pid)
+    return _pidfd_syscall(434, pid, 0)  # SYS_pidfd_open
 
 
 def _pidfd_send_signal(pidfd: int, sig: int) -> None:
-    """signal.pidfd_send_signal, or the raw syscall when this Python has no wrapper for it."""
     if hasattr(signal, "pidfd_send_signal"):
         signal.pidfd_send_signal(pidfd, sig)
-        return
-    import ctypes
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    if (
-        libc.syscall(424, ctypes.c_int(pidfd), ctypes.c_int(int(sig)), None, ctypes.c_uint(0)) < 0
-    ):  # SYS_pidfd_send_signal
-        errno = ctypes.get_errno()
-        raise (ProcessLookupError if errno == 3 else OSError)(errno, os.strerror(errno))
+    else:
+        _pidfd_syscall(424, pidfd, int(sig), None, 0)  # SYS_pidfd_send_signal
 
 
 _KILLED_OTHERS = (
@@ -763,7 +758,7 @@ class LaunchedJob:
     def _launcher_left_running(self, exc_type) -> None:
         """tt-run failed with the job running: hand it to the guard (a graceful stop), else force the
         launcher (SIGINT, then SIGKILL KILL_GRACE_S later)."""
-        if self._guard.input_fd is not None:
+        if self._guard.input is not None:
             logger.error(
                 f"{TT_RUN_PREFIX} tt-run failed ({exc_type.__name__}) with the job still running; its guard stops the "
                 f"job: SIGTERM to every rank, then the force after {self.grace:g} s"
