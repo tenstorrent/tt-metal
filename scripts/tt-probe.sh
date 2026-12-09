@@ -44,8 +44,19 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TRIAGE_SCRIPT="${REPO_DIR}/tools/tt-triage.py"
 TRIAGE_OUT_DIR="${REPO_DIR}/generated/tt-triage"
 TRIAGE_REPORT="${TRIAGE_OUT_DIR}/triage.txt"
-LOCK_FILE="/tmp/tt-device.lock"
-DIRTY_FLAG="/tmp/tt-device.dirty"
+# Per-card isolation. With TT_VISIBLE_DEVICES set (e.g. "1"), this process sees
+# only that card, so it takes that card's lock, keeps that card's dirty flag and
+# resets only that card: two runs on two cards of one box neither queue on each
+# other nor reset each other's card. Unset: one lock for the box, and a reset
+# resets every card, as before.
+TT_CARD_TAG="${TT_VISIBLE_DEVICES:+-card${TT_VISIBLE_DEVICES//,/-}}"
+LOCK_FILE="/tmp/tt-device${TT_CARD_TAG}.lock"
+DIRTY_FLAG="/tmp/tt-device${TT_CARD_TAG}.dirty"
+TT_RESET_TARGETS=()
+if [[ -n "${TT_VISIBLE_DEVICES:-}" ]]; then
+    IFS=',' read -ra _tt_cards <<< "$TT_VISIBLE_DEVICES"
+    for _tt_card in "${_tt_cards[@]}"; do TT_RESET_TARGETS+=("/dev/tenstorrent/${_tt_card}"); done
+fi
 TRIAGE_LOG="/tmp/tt-probe-triage-$$.log"
 
 # --- Device-lock contention profiling (see run_safe_pytest.sh for details) ---
@@ -217,7 +228,7 @@ if [[ "$SIM_MODE" == false ]]; then
 
     if [[ -f "$DIRTY_FLAG" ]]; then
         echo "TT_PROBE: Device dirty from previous run, resetting..."
-        if ! tt-smi -r; then
+        if ! tt-smi -r ${TT_RESET_TARGETS[@]+"${TT_RESET_TARGETS[@]}"}; then
             echo "TT_PROBE_ERROR: Device reset failed"
             exit 3
         fi
@@ -286,7 +297,7 @@ fi
 # --- Reset device (hardware only) ---
 if [[ "$SIM_MODE" == false ]]; then
     echo "TT_PROBE: Resetting device..."
-    if tt-smi -r; then
+    if tt-smi -r ${TT_RESET_TARGETS[@]+"${TT_RESET_TARGETS[@]}"}; then
         sleep 2
         rm -f "$DIRTY_FLAG"
         echo "TT_PROBE: Device reset complete"

@@ -90,8 +90,19 @@ DISPATCH_TIMEOUT="${SAFE_PYTEST_DISPATCH_TIMEOUT:-5}"
 TRIAGE_SCRIPT="${REPO_DIR}/tools/tt-triage.py"
 WATCHER_LOG="${REPO_DIR}/generated/watcher/watcher.log"
 TRIAGE_OUT_DIR="${REPO_DIR}/generated/tt-triage"
-LOCK_FILE="/tmp/tt-device.lock"
-DIRTY_FLAG="/tmp/tt-device.dirty"
+# Per-card isolation. With TT_VISIBLE_DEVICES set (e.g. "1"), this process sees
+# only that card, so it takes that card's lock, keeps that card's dirty flag and
+# resets only that card: two runs on two cards of one box neither queue on each
+# other nor reset each other's card. Unset: one lock for the box, and a reset
+# resets every card, as before.
+TT_CARD_TAG="${TT_VISIBLE_DEVICES:+-card${TT_VISIBLE_DEVICES//,/-}}"
+LOCK_FILE="/tmp/tt-device${TT_CARD_TAG}.lock"
+DIRTY_FLAG="/tmp/tt-device${TT_CARD_TAG}.dirty"
+TT_RESET_TARGETS=()
+if [[ -n "${TT_VISIBLE_DEVICES:-}" ]]; then
+    IFS=',' read -ra _tt_cards <<< "$TT_VISIBLE_DEVICES"
+    for _tt_card in "${_tt_cards[@]}"; do TT_RESET_TARGETS+=("/dev/tenstorrent/${_tt_card}"); done
+fi
 TRIAGE_LOG="/tmp/safe-pytest-triage-$$.log"
 TRIAGE_REPORT="${TRIAGE_OUT_DIR}/triage.txt"
 PROFILE_REPORTS_DIR="${REPO_DIR}/generated/profiler/reports"
@@ -498,7 +509,7 @@ if [[ "$SIM_MODE" == false ]]; then
     # --- Check if device needs reset from previous hang ---
     if [[ -f "$DIRTY_FLAG" ]]; then
         echo "SAFE_PYTEST: Device marked dirty from previous hang, resetting..."
-        if ! tt-smi -r; then
+        if ! tt-smi -r ${TT_RESET_TARGETS[@]+"${TT_RESET_TARGETS[@]}"}; then
             echo "SAFE_PYTEST_ERROR: Device reset (tt-smi -r) failed"
             exit 3
         fi
@@ -833,7 +844,7 @@ fi
 _clear_dirty_flag() {
     if [[ "$ETH_STUCK" == true ]]; then
         echo "SAFE_PYTEST: Active Ethernet cores stuck after the run, resetting device..."
-        if tt-smi -r; then
+        if tt-smi -r ${TT_RESET_TARGETS[@]+"${TT_RESET_TARGETS[@]}"}; then
             sleep 2
             rm -f "$DIRTY_FLAG"
             echo "SAFE_PYTEST: Device reset complete"
@@ -892,7 +903,7 @@ fi
 if [[ "$IS_HANG" == true ]]; then
     if [[ "$SIM_MODE" == false ]]; then
         echo "SAFE_PYTEST: Resetting device..."
-        if tt-smi -r; then
+        if tt-smi -r ${TT_RESET_TARGETS[@]+"${TT_RESET_TARGETS[@]}"}; then
             sleep 2
             rm -f "$DIRTY_FLAG"
             echo "SAFE_PYTEST: Device reset complete"
