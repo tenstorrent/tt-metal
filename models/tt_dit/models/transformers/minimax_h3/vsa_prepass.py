@@ -188,7 +188,7 @@ class VSAPrepass:
         assert self.topk_ratios is not None and self._geometry is not None, "update() binds a cube request first"
         if topk_ratio != self._topk_ratio:
             self._topk_ratio = topk_ratio
-            self.routing.update(self._request(self._geometry, topk_ratio), traced=traced)
+            self.routing.update(self._request(self._geometry, topk_ratio), traced=traced, geometry=False)
 
     def __call__(
         self,

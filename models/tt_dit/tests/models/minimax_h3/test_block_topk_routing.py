@@ -320,12 +320,12 @@ def test_route_cube(
         k = compute_cube_topk(ratio, candidates)
         request = vsa_routing_request(geometry, nb, k)
         plain.update(request, traced=False)
-        cube.update(request, traced=True)
+        cube.update(request, traced=True, geometry=ratio == ratios[0])  # later steps write only k and rows
         expected = (_routed_mask(case, plain) != 0) | diagonal
         assert torch.equal(_routed_mask(case, cube) != 0, expected), f"ratio {ratio}: forced diagonal"
         logger.info(f"ratio {ratio}: k {k} of {candidates}, {int((expected & ~diagonal).sum())} off-diagonal kept")
 
-    cube.update(vsa_routing_request(geometry, nb, 1, dense=True), traced=True)
+    cube.update(vsa_routing_request(geometry, nb, 1, dense=True), traced=True, geometry=False)
     mask = _routed_mask(case, cube) != 0
     real = (case.request.counts > 0)[:, None, :, None].expand_as(mask)
     real_cols = (case.request.counts > 0).reshape(1, 1, 1, -1).expand_as(mask)

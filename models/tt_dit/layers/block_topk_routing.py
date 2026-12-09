@@ -218,8 +218,9 @@ class BlockTopKRouting:
 
     # ------------------------------------------------------------------ per-request constants
 
-    def update(self, request: RoutingRequest, *, traced: bool) -> None:
-        """Write one request's geometry and ``k`` into the persistent buffers (in place when ``traced``)."""
+    def update(self, request: RoutingRequest, *, traced: bool, geometry: bool = True) -> None:
+        """Write one request's geometry and ``k`` into the persistent buffers (in place when ``traced``).
+        ``geometry=False`` writes only the row bias and ``k``, for a request whose geometry is already bound."""
         S, nb_pad, nbg = self.sp_factor, self.nb_pad, self.n_blocks_pad
         assert request.counts.shape == (S, nb_pad), (request.counts.shape, S, nb_pad)
         assert 1 <= request.k <= min(self.k_max, int(request.candidate.sum())), (request.k, self.k_max)
@@ -241,17 +242,19 @@ class BlockTopKRouting:
             state.update(from_torch(x, device=device, dtype=dtype, layout=layout, mesh_axes=mesh_axes), traced=traced)
 
         rm = ttnn.ROW_MAJOR_LAYOUT
-        upload(self.pool_counts, counts.reshape(S, 1, 1, nb_pad), mesh_axes=sharded, dtype=ttnn.uint32, layout=rm)
-        upload(self.block_counts, counts.reshape(1, 1, 1, nbg), dtype=ttnn.uint32, layout=rm)
-        upload(self.cand_t, cand_bias.reshape(1, 1, nbg, 1).expand(1, 1, nbg, TILE).contiguous())
-        upload(self.col_bias, col_bias.reshape(1, 1, 1, nbg).expand(1, 1, TILE, nbg).contiguous())
-        upload(self.pad_row, pad_bias.reshape(1, 1, 1, nbg).expand(1, 1, TILE, nbg).contiguous())
         upload(
             self.row_bias,
             row_bias.reshape(S, 1, nb_pad, 1).expand(S, 1, nb_pad, TILE).contiguous(),
             mesh_axes=sharded,
         )
         upload(self.kth_index, kth_index, dtype=ttnn.uint32, layout=rm)
+        if not geometry:
+            return
+        upload(self.pool_counts, counts.reshape(S, 1, 1, nb_pad), mesh_axes=sharded, dtype=ttnn.uint32, layout=rm)
+        upload(self.block_counts, counts.reshape(1, 1, 1, nbg), dtype=ttnn.uint32, layout=rm)
+        upload(self.cand_t, cand_bias.reshape(1, 1, nbg, 1).expand(1, 1, nbg, TILE).contiguous())
+        upload(self.col_bias, col_bias.reshape(1, 1, 1, nbg).expand(1, 1, TILE, nbg).contiguous())
+        upload(self.pad_row, pad_bias.reshape(1, 1, 1, nbg).expand(1, 1, TILE, nbg).contiguous())
 
     # ------------------------------------------------------------------ program helpers
 
