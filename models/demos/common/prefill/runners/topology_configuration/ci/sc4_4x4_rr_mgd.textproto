@@ -5,7 +5,7 @@
 #     trays of host k+1 (mesh 7 closes the ring to h0). Two hosts, mesh_host_rank 0 on host k, 1 on host k+1.
 # Each Galaxy holds one in-Galaxy torus and two seam halves, so neighbouring stages share 8 links.
 #
-# Inside a mesh both axes are rings: SP on mesh axis 1, TP on axis 0, FABRIC_2D_TORUS_XY. Stage chain
+# Inside a mesh both axes are rings: SP on mesh axis 0, TP on axis 1, FABRIC_2D_TORUS_XY. Stage chain
 # 0 -> 1 -> ... -> 7 (no 7 -> 0 connection: prefill does not close the ring).
 #
 # Intra-mesh channels are STRICT 2: every torus edge of the pod must have 2 links.
@@ -95,7 +95,7 @@ top_level_instance { graph { graph_descriptor: "G0" graph_id: 0 } }
 
 # --- Pinnings ---------------------------------------------------------------
 # Per-board-revision corner pinnings: each 4x4 corner is locked to one Galaxy tray, which fixes the torus
-# orientation (no rotation, folding or reflection) so SP is mesh axis 1 and TP axis 0 on every stage. Even
+# orientation (no rotation, folding or reflection) so the mesh axes match on every stage. Even
 # meshes take the asic-3 column; odd meshes the asic-2 column, whose rows 0-1 and 2-3 sit on the two hosts.
 # Rev A/B and Rev C swap trays 2/3, so each corner pin names its revision.
 # Middle column (even meshes, asic 3)
