@@ -12,7 +12,7 @@ from helpers.llk_params import (
     ReduceDimension,
     ReducePool,
 )
-from helpers.param_config import parametrize, quasar_mx_smoke
+from helpers.param_config import parametrize, quasar_dest_sync_modes, quasar_mx_smoke
 from helpers.reduce_perf_matrix import (
     BLOCK_LENGTH_REPRESENTATIVE,
     BLOCK_LENGTH_TILE_COUNTS,
@@ -28,7 +28,6 @@ from helpers.reduce_perf_matrix import (
 )
 from quasar.test_reduce_quasar import (
     reduce_dest_acc_modes,
-    reduce_dest_sync_modes,
     reduce_is_reduce_to_one_modes,
     reduce_tile_dimensions,
 )
@@ -45,7 +44,7 @@ REDUCE_PERF_FORMATS = (
 )
 
 PERF_MEASUREMENT = dict(
-    dest_sync_mode=lambda: reduce_dest_sync_modes(is_perf=True),
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=True),
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
@@ -61,11 +60,11 @@ def _run_reduce_quasar_perf(
     pool_type,
     math_fidelity,
     is_reduce_to_one,
-    dest_sync_mode,
+    dest_sync,
     run_types,
     loop_factor,
     is_perf,
-    tile_count=PERF_TILE_COUNT,
+    tile_cnt=PERF_TILE_COUNT,
 ):
     run_reduce_quasar(
         formats,
@@ -75,12 +74,12 @@ def _run_reduce_quasar_perf(
         pool_type,
         math_fidelity,
         is_reduce_to_one,
-        dest_sync_mode,
+        dest_sync,
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,
         perf_report=perf_report,
-        input_dimensions=perf_input_dimensions(tile_dimensions, tile_count),
+        input_dimensions=perf_input_dimensions(tile_dimensions, tile_cnt),
     )
 
 
@@ -110,7 +109,7 @@ def test_perf_reduce_quasar(
     pool_type,
     math_fidelity,
     is_reduce_to_one,
-    dest_sync_mode,
+    dest_sync,
     run_types,
     loop_factor,
     is_perf,
@@ -124,7 +123,7 @@ def test_perf_reduce_quasar(
         pool_type,
         math_fidelity,
         is_reduce_to_one,
-        dest_sync_mode,
+        dest_sync,
         run_types,
         loop_factor,
         is_perf,
@@ -149,7 +148,7 @@ def test_perf_reduce_scalar_quasar(
     math_fidelity,
     tile_dimensions,
     is_reduce_to_one,
-    dest_sync_mode,
+    dest_sync,
     run_types,
     loop_factor,
     is_perf,
@@ -163,7 +162,7 @@ def test_perf_reduce_scalar_quasar(
         pool_type,
         math_fidelity,
         is_reduce_to_one,
-        dest_sync_mode,
+        dest_sync,
         run_types,
         loop_factor,
         is_perf,
@@ -179,7 +178,7 @@ def test_perf_reduce_scalar_quasar(
     math_fidelity=[MathFidelity.HiFi4],
     tile_dimensions=CORE_TILE_DIMENSIONS,
     is_reduce_to_one=[False],
-    tile_count=BLOCK_LENGTH_TILE_COUNTS,
+    tile_cnt=BLOCK_LENGTH_TILE_COUNTS,
     **PERF_MEASUREMENT,
 )
 def test_perf_reduce_block_length_quasar(
@@ -191,8 +190,8 @@ def test_perf_reduce_block_length_quasar(
     math_fidelity,
     tile_dimensions,
     is_reduce_to_one,
-    tile_count,
-    dest_sync_mode,
+    tile_cnt,
+    dest_sync,
     run_types,
     loop_factor,
     is_perf,
@@ -206,11 +205,11 @@ def test_perf_reduce_block_length_quasar(
         pool_type,
         math_fidelity,
         is_reduce_to_one,
-        dest_sync_mode,
+        dest_sync,
         run_types,
         loop_factor,
         is_perf,
-        tile_count=tile_count,
+        tile_cnt=tile_cnt,
     )
 
 
@@ -238,7 +237,7 @@ def test_perf_reduce_block_length_quasar(
     reduce_dim=[ReduceDimension.Column],
     pool_type=[ReducePool.Sum, ReducePool.Average],
     math_fidelity=lambda formats: get_valid_math_fidelities(formats),
-    dest_sync_mode=lambda: reduce_dest_sync_modes(is_perf=True),
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=True),
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
@@ -251,7 +250,7 @@ def test_perf_reduce_quasar_mxfp4_2x_gapool(
     reduce_dim,
     pool_type,
     math_fidelity,
-    dest_sync_mode,
+    dest_sync,
     run_types,
     loop_factor,
     is_perf,
@@ -263,7 +262,7 @@ def test_perf_reduce_quasar_mxfp4_2x_gapool(
         reduce_dim,
         pool_type,
         math_fidelity,
-        dest_sync_mode,
+        dest_sync,
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,

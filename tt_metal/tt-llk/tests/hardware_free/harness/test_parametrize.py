@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from helpers.llk_params import DestAccumulation, DestSync
 from helpers.param_config import (
+    RUNTIME_AXES_MARK,
     CircularDependencyError,
     UnknownDependenciesError,
     _compute_dependency_map,
@@ -12,7 +14,31 @@ from helpers.param_config import (
     _param_dependencies,
     _params_solve_dependencies,
     _verify_dependency_map,
+    max_dest_tiles,
+    parametrize,
+    runtime,
 )
+
+
+def _runtime_axes_mark(test_function):
+    return next(m for m in test_function.pytestmark if m.name == RUNTIME_AXES_MARK)
+
+
+def test_runtime_axes_mark_names_the_runtime_axes():
+    """The consumer names these when an id finds no ELF, so they must match the kwargs."""
+
+    @parametrize(
+        relu_type=runtime(["NoRelu", "ZeroRelu"]),
+        dest_sync=[DestSync.Half],
+        combo=[(1, runtime(2)), (3, runtime(4))],
+    )
+    def sweep(relu_type, dest_sync, combo):
+        pass
+
+    assert _runtime_axes_mark(sweep).kwargs["runtime_axes"] == (
+        "relu_type",
+        "combo[1]",
+    )
 
 
 def test_param_dependencies_constant():
@@ -407,3 +433,31 @@ def test_params_solve_dependencies_multiple_chain_constraints_shuffled():
 
     assert len(result) == len(expected)
     assert set(result) == set(expected)
+
+
+@pytest.mark.parametrize(
+    "dest_acc, dest_sync, expected",
+    [
+        (DestAccumulation.No, DestSync.Half, 8),
+        (DestAccumulation.Yes, DestSync.Half, 4),
+        (DestAccumulation.No, DestSync.Full, 16),
+        (DestAccumulation.Yes, DestSync.Full, 8),
+        (False, DestSync.Half, 8),
+        (True, DestSync.Full, 8),
+    ],
+)
+def test_max_dest_tiles(dest_acc, dest_sync, expected):
+    assert max_dest_tiles(dest_acc, dest_sync) == expected
+
+
+def test_max_dest_tiles_defaults_to_half_sync():
+    assert max_dest_tiles(DestAccumulation.Yes) == 4
+
+
+@pytest.mark.parametrize("bad", [1, 0, None, "Yes"])
+def test_max_dest_tiles_rejects_non_flags(bad):
+    """DestAccumulation.No is truthy, so the flag is never read with bool()."""
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        TypeError
+    ):
+        max_dest_tiles(bad)

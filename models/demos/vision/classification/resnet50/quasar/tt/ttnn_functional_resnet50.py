@@ -169,6 +169,15 @@ _CONV_ON_DEVICE = {"stem": True, "conv1": True, "conv2": True, "conv3": True, "d
 _MAXPOOL_ON_DEVICE = True
 
 
+# Free each conv's prepared (device) weights/bias right after the conv. Opt-in for eager runs only: the model's bf16
+# conv weights total ~47 MB (+4 MB fc), which does not fit the emulator's single 43 MB DRAM bank, so keeping them all
+# resident OOMs partway through layer4 (layer4_module2.conv2's 4.5 MB weights). With it on, each conv uploads its
+# weights, runs, and frees them, at the cost of a weight re-prepare on every forward. Leave it off for traced runs:
+# trace capture cannot upload the host weights again. Read per call so a test can set it after import.
+def _free_device_conv_weights():
+    return os.environ.get("TT_METAL_QSR_RESNET_FREE_CONV_WEIGHTS", "0") == "1"
+
+
 def _host_conv2d(
     input_tensor,
     weight_tensor,
@@ -232,7 +241,7 @@ def _conv2d_or_host(
     is the per-conv conv_kwargs dict (in_channels/out_channels/batch_size/input_height/input_width/
     kernel_size/stride/padding/dilation/groups/device/conv_config)."""
     if on_device:
-        return ttnn.experimental.quasar.conv2d(
+        out, out_dims, [dev_weight, dev_bias] = ttnn.experimental.quasar.conv2d(
             input_tensor=input_tensor,
             weight_tensor=weight_tensor,
             bias_tensor=bias_tensor,
@@ -242,6 +251,13 @@ def _conv2d_or_host(
             return_weights_and_bias=True,
             **conv2d_kwargs,
         )
+        if not _free_device_conv_weights():
+            return out, out_dims, [dev_weight, dev_bias]
+        # Free the prepared device copies and hand back the caller's tensors, so the next forward prepares again.
+        for dev_t, orig_t in ((dev_weight, weight_tensor), (dev_bias, bias_tensor)):
+            if dev_t is not None and dev_t is not orig_t and ttnn.is_tensor_storage_on_device(dev_t):
+                ttnn.deallocate(dev_t)
+        return out, out_dims, [weight_tensor, bias_tensor]
     logger.warning(f"[QSR] conv '{name}' HOST bypass (on_device=False)")
     return _host_conv2d(
         input_tensor,
@@ -843,10 +859,7 @@ class resnet50:
         n = batch_size
         h += kernel_size * 2
         w += kernel_size * 2
-        # Quasar aligns fold channels to 8 (bf16 row-major 16B shard-width); the first-conv weights are
-        # folded to groups*8 input channels (see custom_preprocessing), so the direct fold's aligned
-        # groups*8 output feeds conv1 with no per-group padding strip. WH/BH keep alignment 4.
-        C = _nearest_y(c, 8 if is_quasar() else 4)
+        C = _nearest_y(c, 4)
         self.fold_pad_c = C - c
         self.fold_pad_h = kernel_size
         self.fold_pad_w = kernel_size
@@ -986,32 +999,15 @@ class resnet50:
         logger.debug(f"==== fold on device")
 
         # run fold
-        if is_quasar():
-            # Direct data-movement fold. Input arrives channels-last (NHWC), host-padded to the aligned
-            # width (see setup_input); the transpose-chain fold has no Quasar kernel. output_shape
-            # C == groups*C_aligned (== fold_output_shape[3]) so c_keep == c_aligned -> the fold skips the
-            # per-group padding strip and returns the aligned groups*C_aligned width directly, which conv1
-            # consumes (its weights are folded to groups*C_aligned input channels with zero pad channels).
-            fold_output_tensor = ttnn.experimental.quasar.fold(
-                input_tensor,
-                self.fold_stride_h,
-                self.fold_stride_w,
-                use_transpose_as_fold=False,
-                padding=[self.fold_pad_h, self.fold_pad_h, self.fold_pad_w, self.fold_pad_w, 0, self.fold_pad_c],
-                grid_size=self.fold_compute_grid_size,
-                input_is_nhwc=True,
-                output_shape=ttnn.Shape(list(self.fold_output_shape)),
-            )
-        else:
-            fold_output_tensor = ttnn.experimental.quasar.fold(
-                input_tensor,
-                self.fold_stride_h,
-                self.fold_stride_w,
-                use_transpose_as_fold=True,
-                padding=[self.fold_pad_h, self.fold_pad_h, self.fold_pad_w, self.fold_pad_w, 0, self.fold_pad_c],
-                grid_size=self.fold_compute_grid_size,
-                override_memory_config=self.override_fold_mem_config,
-            )
+        fold_output_tensor = ttnn.experimental.quasar.fold(
+            input_tensor,
+            self.fold_stride_h,
+            self.fold_stride_w,
+            use_transpose_as_fold=True,
+            padding=[self.fold_pad_h, self.fold_pad_h, self.fold_pad_w, self.fold_pad_w, 0, self.fold_pad_c],
+            grid_size=self.fold_compute_grid_size,
+            override_memory_config=self.override_fold_mem_config,
+        )
         n, c, h, w = fold_output_tensor.shape
         fold_output_tensor = ttnn.experimental.quasar.reshape(fold_output_tensor, (1, 1, n * c * h, w))
         fold_output_tensor = _log_op("fold", fold_output_tensor)

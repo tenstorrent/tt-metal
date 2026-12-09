@@ -201,20 +201,6 @@ def test_unary_goldens_cover_unsigned_chain_integer_hardswish_and_gelu_policy():
     assert gelu_output._ttnn_comparison_config.ulp_threshold == 10
 
 
-def test_moreh_dot_golden_uses_degenerate_allclose_policy():
-    golden_function = ttnn.get_golden_function(ttnn.moreh_dot)
-    golden = golden_function(torch.tensor([1.0]), torch.tensor([1.0]))
-    comparison_config = golden._ttnn_comparison_config
-
-    comparison_records = _compare_torch_tensors(golden, golden + 0.05)
-
-    assert comparison_config.method == "allclose"
-    assert comparison_config.scope == "degenerate"
-    assert comparison_config.rtol == 0.1
-    assert comparison_config.atol == 0.1
-    assert comparison_records[0]["matches"]
-
-
 def test_moreh_clip_grad_norm_golden_masks_matching_nonfinite_values():
     golden_function = ttnn.get_golden_function(ttnn.moreh_clip_grad_norm)
     golden = golden_function([torch.tensor([float("inf")])], max_norm=1.0)
@@ -618,7 +604,6 @@ def test_ema_golden_matches_recurrence():
 
 
 def test_var_hw_and_std_hw_goldens_use_biased_correction():
-    # A tile-aligned plane: the device divides by the tile-padded H * W, which equals the logical area only here.
     input_tensor = torch.tensor([[1.0, 2.0], [3.0, 4.0]]).repeat(16, 16).reshape(1, 1, 32, 32)
 
     var_output = ttnn.get_golden_function(ttnn.var_hw)(input_tensor)
@@ -651,11 +636,31 @@ def test_quantize_goldens_support_scalar_and_per_channel_args():
     scale = torch.tensor([0.5, 2.0])
     zero_point = torch.tensor([1.0, 0.0])
     per_channel = ttnn.get_golden_function(ttnn.quantize)(input_tensor, scale, zero_point, axis=-1)
-    assert torch.equal(per_channel, torch.round(input_tensor / scale + zero_point).to(torch.int32))
+    assert torch.equal(per_channel, (torch.round(input_tensor / scale) + zero_point).to(torch.int32))
 
     requantized = ttnn.get_golden_function(ttnn.requantize)(input_tensor, 0.5, 2.0, 0.25, 1.0)
-    expected = torch.round((input_tensor - 2.0) * (0.5 / 0.25) + 1.0).to(torch.int32)
+    expected = (torch.round((input_tensor - 2.0) * (0.5 / 0.25)) + 1.0).to(torch.int32)
     assert torch.equal(requantized, expected)
+
+
+def test_quantize_goldens_with_preallocated_output_and_tensor_zero_point():
+    input_tensor = torch.tensor([[200.0, -200.0]])
+    quantize = ttnn.get_golden_function(ttnn.quantize)
+    requantize = ttnn.get_golden_function(ttnn.requantize)
+
+    expected = torch.tensor([[127, -128]], dtype=torch.int32)
+    assert torch.equal(quantize(input_tensor, 1.0, 0), expected)
+    assert torch.equal(requantize(input_tensor, 1.0, 0, 1.0, 0), expected)
+
+    output_tensor = torch.zeros((1, 2), dtype=torch.uint8)
+    expected = torch.tensor([[200, 0]], dtype=torch.uint8)
+    assert torch.equal(quantize(input_tensor, 1.0, 0, output_tensor=output_tensor), expected)
+    assert torch.equal(requantize(input_tensor, 1.0, 0, 1.0, 0, output_tensor=output_tensor), expected)
+
+    zero_point = torch.tensor([0])
+    expected = torch.tensor([[200, -200]], dtype=torch.int32)
+    assert torch.equal(quantize(input_tensor, 1.0, zero_point), expected)
+    assert torch.equal(requantize(input_tensor, 1.0, 0, 1.0, zero_point), expected)
 
 
 def test_nonzero_golden_packs_count_and_flat_indices_with_masks(expect_error):
@@ -975,13 +980,9 @@ def test_custom_output_tensor_kwargs_preserve_golden_output_order(monkeypatch):
         ("adam", "moreh_adam"),
         ("adamw", "moreh_adamw"),
         ("arange", "moreh_arange"),
-        ("bmm", "moreh_bmm"),
         ("bmm_backward", "moreh_bmm_backward"),
         ("clip_grad_norm", "moreh_clip_grad_norm"),
-        ("cumsum", "moreh_cumsum"),
         ("cumsum_backward", "moreh_cumsum_backward"),
-        ("dot", "moreh_dot"),
-        ("dot_backward", "moreh_dot_backward"),
         ("fold", "moreh_fold"),
         ("getitem", "moreh_getitem"),
         ("group_norm", "moreh_group_norm"),

@@ -7,10 +7,11 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
 
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -522,7 +523,7 @@ DramReadPlan get_dram_read_plan(
 }
 
 std::optional<UnaryShardSpecs> get_shard_specs(
-    const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec) {
+    const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec, uint32_t l1_alignment) {
     const bool input_sharded = input_spec.memory_config().is_sharded();
     const bool output_sharded = output_spec.memory_config().is_sharded();
 
@@ -540,12 +541,11 @@ std::optional<UnaryShardSpecs> get_shard_specs(
     // Each shard row is its own page, padded up to the L1 alignment, so the dense tile pages the
     // borrowed DFB walks only line up with the buffer when that padding is zero.
     if (input_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR) {
-        auto fits_borrowed_dfb = [](const tt::tt_metal::TensorSpec& spec) {
+        auto fits_borrowed_dfb = [l1_alignment](const tt::tt_metal::TensorSpec& spec) {
             const auto& shard = *get_shard_spec(spec);
             const auto tile_hw = spec.tile().get_tile_hw();
             const uint64_t shard_elements = static_cast<uint64_t>(shard.shape[0]) * shard.shape[1];
-            return shard_elements % tile_hw == 0 &&
-                   spec.compute_page_size_bytes() % tt::tt_metal::hal::get_l1_alignment() == 0;
+            return shard_elements % tile_hw == 0 && spec.compute_page_size_bytes() % l1_alignment == 0;
         };
 
         if ((input_sharded && !fits_borrowed_dfb(input_spec)) || (output_sharded && !fits_borrowed_dfb(output_spec))) {
@@ -604,6 +604,8 @@ namespace {
 // tensor with few pages runs on part of the grid. Per cost class, the pages per core below are the most at which part
 // of the grid still matched the whole grid's device time in trace replay. Never fewer than 8 cores, as fewer were not
 // faster, and a power of two, so few distinct grids and cached programs arise. L1 tensors keep their grid.
+// On Wormhole (N150, N300) more than a page per core cost device time: up to twice the kernel time, and slower trace
+// replay for most ops. There part of the grid only drops the cores that the whole grid would leave idle.
 tt::tt_metal::CoreRangeSet small_tensor_grid(
     const std::vector<EltwiseUnaryWithParam>& op_chain,
     const Tensor& input_tensor,
@@ -622,8 +624,9 @@ tt::tt_metal::CoreRangeSet small_tensor_grid(
     const OpCost cost = chain_cost(op_chain);
     const bool height_sharded =
         input_tensor.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED;
-    const uint64_t pages_per_core = cost == OpCost::Light ? 4 : cost <= OpCost::Mid ? 2 : 1;
-    const uint64_t pages_per_core_above_32_cores = cost == OpCost::Light ? (height_sharded ? 4 : 3) : 1;
+    const bool wormhole = input_tensor.device()->arch() == tt::ARCH::WORMHOLE_B0;
+    const uint64_t pages_per_core = wormhole ? 1 : cost == OpCost::Light ? 4 : cost <= OpCost::Mid ? 2 : 1;
+    const uint64_t pages_per_core_above_32_cores = wormhole ? 1 : cost == OpCost::Light ? (height_sharded ? 4 : 3) : 1;
     const uint64_t pages = input_tensor.physical_volume() / input_tensor.tensor_spec().tile().get_tile_hw();
     if (pages >= pages_per_core * workers.num_cores()) {
         return workers;
@@ -742,6 +745,7 @@ tt::tt_metal::ShardSpec generate_output_shard_spec(
             static_cast<uint64_t>(padded_out_shape[-1]),
             compute_grid_size,
             memory_layout,
+            tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
             ttnn::operations::data_movement::common::RmPageAlignmentMode::Lenient);
     }
     log_debug(tt::LogOp, "Unary: Generated shard spec over {} populated cores", spec.grid.num_cores());
@@ -752,7 +756,8 @@ void require_buffer_distribution_matches_spec(
     const Tensor& tensor,
     const std::optional<tt::tt_metal::BufferDistributionSpec>& spec_distribution,
     const char* slot) {
-    const auto& buffer_distribution = tensor.buffer()->buffer_distribution_spec();
+    const auto& buffer_distribution =
+        tensor.mesh_buffer().device_local_config().sharding_args.buffer_distribution_spec();
     if (buffer_distribution.has_value() && spec_distribution.has_value() &&
         buffer_distribution->shard_shape_in_pages() == spec_distribution->shard_shape_in_pages() &&
         buffer_distribution->cores() == spec_distribution->cores()) {

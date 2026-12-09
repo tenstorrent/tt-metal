@@ -155,11 +155,11 @@ void kernel_main() {
 #endif
     DataflowBuffer dfb_xmm(dfb_xmm_id);
 #ifndef RMSNORM
-    const DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
+    DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
     DataflowBuffer dfb_ex(dfb_ex_id);
     DataflowBuffer dfb_ex_external(dfb_ex_external_id);
 #endif
-    const DataflowBuffer dfb_ex_partial2(dfb_ex_partial2_id);
+    DataflowBuffer dfb_ex_partial2(dfb_ex_partial2_id);
     // The combined Var[x] goes into ex2_local on the cores that turn it into 1/sqrt(Var[x] + eps): they read
     // it back here, so it never leaves this kernel. With a two-stage reduce the other cores leave it in ex2 for
     // the reader, which hands it to the second-stage reduce; ex2 exists only then. A single object for whichever
@@ -207,6 +207,12 @@ void kernel_main() {
     constexpr uint32_t dfb_in_id = dfb_in0;
 #endif
     DataflowBuffer dfb_in(dfb_in_id);
+    // Interleaved input: the writer reads this core's block into in0 instead of it being the resident shard. Wait
+    // for all of it once; it is then read by tile index exactly like a resident shard, and popped at the end.
+    constexpr bool in0_streamed = get_arg(args::in0_streamed) == 1;
+    if constexpr (in0_streamed) {
+        dfb_in.wait_front(num_tiles_per_block);
+    }
     constexpr uint32_t dfb_im_no_gamma_id = do_beta ? dfb_fusion_id : dfb_out_id;
     constexpr uint32_t dfb_im_id = do_gamma ? dfb_x : dfb_im_no_gamma_id;
     DataflowBuffer dfb_im(dfb_im_id);
@@ -287,8 +293,10 @@ void kernel_main() {
     dfb_mask_scratch.wait_front(num_tiles_per_block);
     reconfig_data_format_srcb(dfb_col_mask_packed_id, dfb_scaler_id);
     constexpr uint32_t dfb_ex_reduce_input = dfb_mask_scratch_id;
+    auto& dfb_ex_reduce_input_buf = dfb_mask_scratch;
 #else
     constexpr uint32_t dfb_ex_reduce_input = dfb_in_id;
+    auto& dfb_ex_reduce_input_buf = dfb_in;
 #endif
     // E[x],
     // Quasar: pack_reconfig_data_format only reprograms the packer format gasket; the packer's L1
@@ -305,6 +313,9 @@ void kernel_main() {
         dfb_ex_partial_id,
         compute_kernel_lib::ReduceInputPolicy::NoWaitNoPop,
         compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT>(
+        dfb_ex_reduce_input_buf,
+        dfb_scaler,
+        dfb_ex_partial,
         compute_kernel_lib::ReduceInputBlockShape::of(block_h, num_reduce_tiles_per_block_h, 1),
         compute_kernel_lib::ReduceInputMemoryLayout::with_row_stride(block_w));
 #ifdef DO_COL_MASK
@@ -478,6 +489,9 @@ void kernel_main() {
         dfb_ex_partial2_id,
         compute_kernel_lib::ReduceInputPolicy::NoWaitNoPop,
         compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT>(
+        dfb_xmm2,
+        dfb_scaler,
+        dfb_ex_partial2,
         compute_kernel_lib::ReduceInputBlockShape::of(block_h, num_reduce_tiles_per_block_h, 1),
         compute_kernel_lib::ReduceInputMemoryLayout::with_row_stride(block_w));
     reconfig_data_format(dfb_xmm2_id, dfb_scaler_id);
@@ -541,7 +555,11 @@ void kernel_main() {
                 add_tiles(dfb_ex2_local_id, dfb_eps, i, 0, dst0);
                 tile_regs_wait();
                 rsqrt_tile_init();
+#ifdef ARCH_WORMHOLE
+                rsqrt_tile(dst0, VectorMode::C);
+#else
                 rsqrt_tile(dst0);
+#endif
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile(dst0, dfb_ex2pe_id);
@@ -735,6 +753,9 @@ void kernel_main() {
     dfb_eps_obj.wait_front(1);
     dummy_unpack(dfb_eps);
     dfb_eps_obj.pop_front(1);
+    if constexpr (in0_streamed) {
+        dfb_in.pop_front(num_tiles_per_block);
+    }
 #ifdef OUT_SELF_LOOP
     // Without a write-back the output buffer has no reader: this kernel is its only producer and consumer.
     // Pop what it pushed so the buffer is left balanced.

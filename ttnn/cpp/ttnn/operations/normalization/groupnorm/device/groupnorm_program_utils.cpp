@@ -9,7 +9,7 @@
 #include <limits>
 #include <algorithm>
 
-#include <tt-metalium/tt_backend_api_types.hpp>  // tt::DataFormat, tt::tile_size
+#include <tt-metalium/data_formats/data_format.hpp>  // tt::DataFormat, tt::tile_size
 #include <ttnn/tensor/types.hpp>                 // tt::tt_metal::datatype_to_dataformat_converter
 
 namespace ttnn::prim {
@@ -311,6 +311,7 @@ void split_and_form_rectangle_grids(
         mcast_group_last.push_back(mcast_group_mid.back());
         mcast_group_mid.pop_back();
     }
+    std::reverse(mcast_group_last.begin(), mcast_group_last.end());
 }
 
 std::pair<uint32_t, uint32_t> find_max_tile_span(uint32_t W, uint32_t group_size, uint32_t tile_width) {
@@ -367,7 +368,10 @@ uint32_t GroupNormShardedStaticCbSizes::total(const GroupNormShardedCbFlags& fla
     if (!flags.use_welford) {
         t += single_tile_size;  // c_10 ex_external
     }
-    t += ex_global_CB_size;  // c_9/c_15
+    t += ex_global_CB_size;  // c_15 (c_9 aliases it under Welford)
+    if (!flags.use_welford) {
+        t += single_tile_size;  // c_9 ex, its own tile
+    }
     t += ex2pe_CB_size;      // c_17
     t += scalar_tile_size;   // c_26 ones
     if (flags.pad_correction_active) {
