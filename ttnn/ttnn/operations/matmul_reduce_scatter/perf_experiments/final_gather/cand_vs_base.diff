@@ -1,0 +1,217 @@
+Binary files base_op/__pycache__/__init__.cpython-310.pyc and cand_op/__pycache__/__init__.cpython-310.pyc differ
+Binary files base_op/__pycache__/matmul_reduce_scatter.cpython-310.pyc and cand_op/__pycache__/matmul_reduce_scatter.cpython-310.pyc differ
+Binary files base_op/__pycache__/matmul_reduce_scatter_program_descriptor.cpython-310.pyc and cand_op/__pycache__/matmul_reduce_scatter_program_descriptor.cpython-310.pyc differ
+diff -ru base_op/kernels/matmul_reduce_scatter_reader.cpp cand_op/kernels/matmul_reduce_scatter_reader.cpp
+--- base_op/kernels/matmul_reduce_scatter_reader.cpp	2026-12-09 15:22:50.320971000 +0000
++++ cand_op/kernels/matmul_reduce_scatter_reader.cpp	2026-12-09 15:23:17.736699000 +0000
+@@ -121,7 +121,177 @@
+     }
+ }
+
+-#else  // worker: port (1) or final (2)
++#elif MRS_ROLE == 2
++// final_gather candidate: the final's own-tile gather with (1) one NoC read per contiguous run of a core's slot (a
++// core's whole share when its tiles fill the slot rows, wv == nt), split only at CB batch boundaries, and (2) two
++// batches in flight (transaction ids 1 / 2): batch b is issued before batch b-1 is waited for, so the NoC read queue
++// never drains between batches. `done` goes to a core after the barrier of the batch its last read was issued in.
++void kernel_main() {
++    constexpr uint32_t cb_own = get_compile_time_arg_val(0);
++    constexpr uint32_t PK = get_compile_time_arg_val(4);
++    constexpr uint32_t L = get_compile_time_arg_val(5);
++    constexpr uint32_t BATCH = get_compile_time_arg_val(8);
++    constexpr uint32_t sem_done = get_compile_time_arg_val(9);
++    constexpr uint32_t sem_ready[4] = {
++        get_compile_time_arg_val(10),
++        get_compile_time_arg_val(11),
++        get_compile_time_arg_val(12),
++        get_compile_time_arg_val(13)};
++    constexpr uint32_t sem_base[2] = {get_compile_time_arg_val(14), get_compile_time_arg_val(15)};
++    constexpr uint32_t TB = mrs::TB;
++    constexpr uint32_t MAX_PENDING = 64;
++
++    const uint32_t n_items = get_arg_val<uint32_t>(0);
++    if (n_items == 0) {
++        return;
++    }
++    const uint32_t link = get_arg_val<uint32_t>(5);
++    constexpr size_t items_idx = 8;
++
++    mrs::LaneGeo lanes[mrs::MAX_LANES];
++    mrs::parse_lanes(lanes);
++
++    uint32_t slot_base[2] = {0, 0};
++    uint32_t ready_cnt[2] = {0, 0};
++    uint32_t pkts_own = 0;  // packets pushed (batch alignment)
++    const uint32_t fifo_limit = get_local_cb_interface(cb_own).fifo_limit;
++    const uint32_t fifo_size = get_local_cb_interface(cb_own).fifo_size;
++    MaybeDeviceZoneScope("wk-rd");
++
++    // batch slots: [0] = previous (in flight, issued), [1] = current (being issued)
++    uint32_t b_tiles[2] = {0, 0}, b_pk[2] = {0, 0}, b_trid[2] = {1, 2};
++    uint32_t pend_x[2][MAX_PENDING], pend_y[2][MAX_PENDING], npend[2] = {0, 0};
++    bool b_live[2] = {false, false};
++    auto flush_list = [&](uint32_t s) {
++        for (uint32_t i = 0; i < npend[s]; ++i) {
++            noc_semaphore_inc(get_noc_addr(pend_x[s][i], pend_y[s][i], get_semaphore(sem_done)), 1);
++        }
++        npend[s] = 0;
++    };
++    // retire batch slot s: wait for its reads, `done` to its cores, hand its packets to the compute
++    auto retire = [&](uint32_t s) {
++        if (!b_live[s]) {
++            return;
++        }
++        noc_async_read_barrier_with_trid(b_trid[s]);
++        flush_list(s);
++        cb_push_back(cb_own, b_pk[s] * PK);
++        pkts_own += b_pk[s];
++        b_live[s] = false;
++    };
++
++    for (uint32_t it = 0; it < n_items; ++it) {
++        const uint32_t w0 = get_arg_val<uint32_t>(items_idx + 2 * it);
++        const uint32_t n = get_arg_val<uint32_t>(items_idx + 2 * it + 1);
++        const uint32_t lane = w0 & 1;
++        const uint32_t k = (w0 >> 1) & 0x7FF;
++        const mrs::LaneGeo& g = lanes[lane];
++        const mrs::Piece p = g.piece(k);
++        if (slot_base[lane] == 0) {
++            volatile tt_l1_ptr uint32_t* bp =
++                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_base[lane]));
++            noc_semaphore_wait_min(bp, 1);
++            slot_base[lane] = *bp;
++        }
++        {
++            const uint32_t par = ready_cnt[lane] & 1;
++            volatile tt_l1_ptr uint32_t* rp =
++                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ready[2 * lane + par]));
++            noc_semaphore_wait_min(rp, mrs::share_cores(g, link, L) * (ready_cnt[lane] / 2 + 1));
++            ready_cnt[lane]++;
++        }
++        const uint32_t slot = slot_base[lane] + (k & 1) * g.P * TB;
++        const uint32_t npk = (n + PK - 1) / PK;
++        uint32_t pos = 0;       // tiles issued in this item
++        uint32_t jn = 0;        // next packet index of this item to open a batch at
++        uint32_t cap_end = 0;   // tile index where the current batch ends
++        uint32_t wp = 0;        // L1 address of tile `pos` in the current batch
++        // open a new current batch (slot 1); the previous current becomes slot 0 after the older one is retired
++        auto open_batch = [&]() {
++            retire(0);
++            if (b_live[1]) {
++                b_tiles[0] = b_tiles[1];
++                b_pk[0] = b_pk[1];
++                b_live[0] = true;
++                const uint32_t t = b_trid[0];
++                b_trid[0] = b_trid[1];
++                b_trid[1] = t;
++                for (uint32_t i = 0; i < npend[1]; ++i) {
++                    pend_x[0][i] = pend_x[1][i];
++                    pend_y[0][i] = pend_y[1][i];
++                }
++                npend[0] = npend[1];
++                npend[1] = 0;
++            }
++            const uint32_t inflight_pk = b_live[0] ? b_pk[0] : 0;
++            uint32_t bs = BATCH - (pkts_own + inflight_pk) % BATCH;
++            bs = (npk - jn) < bs ? (npk - jn) : bs;
++            cb_reserve_back(cb_own, (inflight_pk + bs) * PK);
++            uint32_t a = get_write_ptr(cb_own) + inflight_pk * PK * TB;
++            if (a >= fifo_limit) {
++                a -= fifo_size;
++            }
++            wp = a;
++            b_pk[1] = bs;
++            b_tiles[1] = 0;
++            b_live[1] = true;
++            noc_async_read_set_trid(b_trid[1]);
++            jn += bs;
++            cap_end = jn * PK < n ? jn * PK : n;
++        };
++        auto read_run = [&](uint32_t cx, uint32_t cy, uint32_t src, uint32_t len) {
++            while (len > 0) {
++                if (pos == cap_end) {
++                    open_batch();
++                }
++                const uint32_t room = cap_end - pos;
++                const uint32_t m = len < room ? len : room;
++                noc_async_read(get_noc_addr(cx, cy, src), wp, m * TB);
++                wp += m * TB;
++                src += m * TB;
++                len -= m;
++                pos += m;
++            }
++        };
++        const uint32_t ncores = g.gm * g.gn;
++        for (uint32_t q = link; q < ncores; q += L) {
++            const uint32_t gi = q / g.gn, gj = q - (q / g.gn) * g.gn;
++            const uint32_t hv = mrs::clamp_extent(p.h, gi * g.mt, g.mt);
++            const uint32_t wv = mrs::clamp_extent(p.w, gj * g.nt, g.nt);
++            const uint32_t cx = g.core_x(gi, gj), cy = g.core_y(gi, gj);
++            if (wv > 0 && hv > 0) {
++                if (wv == g.nt) {
++                    read_run(cx, cy, slot, hv * wv);  // the core's rows are contiguous in its slot
++                } else {
++                    for (uint32_t a = 0; a < hv; ++a) {
++                        read_run(cx, cy, slot + a * g.nt * TB, wv);
++                    }
++                }
++            }
++            // the core's last read went into the current batch (or none: `done` with the current batch anyway)
++            if (npend[1] == MAX_PENDING) {
++                noc_async_read_barrier();
++                flush_list(0);
++                flush_list(1);
++            }
++            pend_x[1][npend[1]] = cx;
++            pend_y[1][npend[1]] = cy;
++            ++npend[1];
++        }
++        // drain: older batch, then the current one (a core list with no live batch is flushed after a full barrier)
++        retire(0);
++        if (b_live[1]) {
++            retire(1);
++        } else {
++            noc_async_read_barrier();
++            flush_list(1);
++        }
++    }
++    noc_async_read_set_trid(0);
++    noc_async_atomic_barrier();
++}
++
++#else  // worker: port (1); the final (2) is above
+
+ void kernel_main() {
+     constexpr uint32_t cb_own = get_compile_time_arg_val(0);
+diff -ru base_op/matmul_reduce_scatter_program_descriptor.py cand_op/matmul_reduce_scatter_program_descriptor.py
+--- base_op/matmul_reduce_scatter_program_descriptor.py	2026-12-09 15:22:50.309752000 +0000
++++ cand_op/matmul_reduce_scatter_program_descriptor.py	2026-12-09 15:23:42.277408000 +0000
+@@ -33,6 +33,7 @@
+ HANDOFF_SLOTS = 2  # bf16 pieces per matmul core (fixed: the consumers' slot addressing assumes 2)
+ PKT_BATCH = 4  # packets per worker-reader barrier (gather + arrival reads)
+ PKT_DEPTH = 2 * PKT_BATCH  # packets per worker CB
++FINAL_BATCH = 4  # final_gather: packets per final-reader batch (two batches in flight; CB_OWN holds 2 x FINAL_BATCH)
+ INC_EVERY = 4  # fused write + arrival increment on every INC_EVERY-th packet of an item (and its last)
+ L1_BUDGET = 1_300_000  # bytes of CBs per matmul core
+ MAX_DEST_TILES = 4  # fp32 DEST, half sync
+@@ -735,8 +736,10 @@
+
+         # ---------------- workers
+         wk_cbs_tiles = PKT_DEPTH * PK
++        assert FINAL_BATCH % PKT_BATCH == 0
+         for idx_cb in (CB_OWN, CB_ARR_A, CB_ARR_B, CB_SEND):
+-            cbs.append(_cb(idx_cb, wk_cbs_tiles, TB, ttnn.bfloat16, worker_crs))
++            t = 2 * FINAL_BATCH * PK if idx_cb == CB_OWN else wk_cbs_tiles
++            cbs.append(_cb(idx_cb, t, TB, ttnn.bfloat16, worker_crs))
+         for sid in SEM_READY + SEM_BASE:
+             sems.append(ttnn.SemaphoreDescriptor(id=sid, core_ranges=worker_crs, initial_value=0))
+
+@@ -840,7 +843,7 @@
+                 ttnn.KernelDescriptor(
+                     kernel_source=READER,
+                     core_ranges=crs_,
+-                    compile_time_args=wk_ct + s_ct,
++                    compile_time_args=(wk_ct[:8] + [FINAL_BATCH] + wk_ct[9:] if r_ == ROLE_FINAL else wk_ct) + s_ct,
+                     runtime_args=_subset_rt(rd_rt, cells_),
+                     common_runtime_args=common,
+                     defines=role(r_),

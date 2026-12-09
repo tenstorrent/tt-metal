@@ -1,0 +1,37 @@
+--- matmul_reduce_scatter_program_descriptor.py	2026-12-09 15:14:57.289201000 +0000
++++ perf_experiments/w_prefetch/op_cand/matmul_reduce_scatter_program_descriptor.py	2026-12-09 15:21:43.047632000 +0000
+@@ -30,6 +30,10 @@
+ # ---- knobs (single source of truth) ----
+ MAX_KB = 64  # K tiles per K-block (largest divisor of Kt <= MAX_KB that fits L1): few multicast rounds per piece
+ W_DEPTH = 2  # W K-blocks in flight
++# w_prefetch: matmul-reader operand order per K-block. "both" = one barrier for A and W, A multicast first (baseline);
++# "w" = W path (reserve, read, barrier, multicast, push) before the A path; "streamed" = W first only when A is
++# resident and W streams (the resident operand's re-push waits for the previous piece's matmul to end).
++ORDER_MODE = "streamed"
+ HANDOFF_SLOTS = 2  # bf16 pieces per matmul core (fixed: the consumers' slot addressing assumes 2)
+ PKT_BATCH = 4  # packets per worker-reader barrier (gather + arrival reads)
+ PKT_DEPTH = 2 * PKT_BATCH  # packets per worker CB
+@@ -276,6 +280,14 @@
+     return None
+
+
++def _w_first(lane):
++    if ORDER_MODE == "w":
++        return True
++    if ORDER_MODE == "streamed":
++        return bool(lane.a_res) and not lane.w_res
++    return False
++
++
+ def _subblock(mt, nt):
+     best = (1, 1)
+     for h in range(1, mt + 1):
+@@ -681,7 +693,7 @@
+                         compile_time_args=[ROLE_MM, a_send, w_send] + reader_ct_tail,
+                         runtime_args=rt,
+                         common_runtime_args=[len(tab)] + tab_words,
+-                        defines=plan_key + [("MRS_ROLE", "0")],
++                        defines=plan_key + [("MRS_ROLE", "0"), ("MRS_W_FIRST", str(int(_w_first(lane))))],
+                         config=dm("RISCV_1", "NOC_0"),
+                     )
+                 )

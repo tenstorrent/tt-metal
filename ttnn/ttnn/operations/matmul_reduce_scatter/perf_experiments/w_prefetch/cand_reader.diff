@@ -1,0 +1,127 @@
+--- kernels/matmul_reduce_scatter_reader.cpp	2026-12-09 15:20:04.276739000 +0000
++++ perf_experiments/w_prefetch/op_cand/kernels/matmul_reduce_scatter_reader.cpp	2026-12-09 15:21:54.764738000 +0000
+@@ -66,6 +66,69 @@
+         const bool load_a = !a_res || k == 0;
+         const bool load_w = !w_res || k == 0;
+         for (uint32_t b = 0; b < nkb; ++b) {
++            auto read_a = [&](uint32_t a_dst) {
++                for (uint32_t a = 0; a < hv; ++a) {
++                    const uint32_t page = (row0 + a) * Kt + b * kb;
++                    for (uint32_t kk = 0; kk < kb; ++kk) {
++                        noc_async_read(A.get_noc_addr(page + kk), a_dst + (a * kb + kk) * ta, ta);
++                    }
++                }
++            };
++            auto read_w = [&](uint32_t w_dst) {
++                for (uint32_t kk = 0; kk < kb; ++kk) {
++                    const uint32_t page = (b * kb + kk) * Nt + col0;
++                    for (uint32_t c = 0; c < wv; ++c) {
++                        noc_async_read(W.get_noc_addr(page + c), w_dst + (kk * nt + c) * tw, tw);
++                    }
++                }
++            };
++            auto mcast_a = [&](uint32_t a_dst) {
++                if constexpr (a_send) {
++                    auto pipe = mc_a.sender(noc);
++                    pipe.send(a_dst, a_dst, mt * kb * ta);
++                } else {
++                    auto pipe = mc_a.receiver(noc);
++                    pipe.receive();
++                }
++            };
++            auto mcast_w = [&](uint32_t w_dst) {
++                if constexpr (w_send) {
++                    auto pipe = mc_w.sender(noc);
++                    pipe.send(w_dst, w_dst, kb * nt * tw);
++                } else {
++                    auto pipe = mc_w.receiver(noc);
++                    pipe.receive();
++                }
++            };
++#if MRS_W_FIRST
++            // w_prefetch: A is resident (its re-push waits for the previous piece's matmul to pop it), W streams:
++            // read + multicast + push W first, so the next piece's W lands under the current piece's matmul.
++            // A and W are pushed in the same K-block order as before (compute waits A then W per block).
++            cb_reserve_back(cb_w, kb * nt);
++            {
++                const uint32_t w_dst = get_write_ptr(cb_w);
++                if (load_w) {
++                    if constexpr (w_send) {
++                        read_w(w_dst);
++                        noc_async_read_barrier();
++                    }
++                    mcast_w(w_dst);
++                }
++            }
++            cb_push_back(cb_w, kb * nt);
++            cb_reserve_back(cb_act, mt * kb);
++            {
++                const uint32_t a_dst = get_write_ptr(cb_act);
++                if (load_a) {
++                    if constexpr (a_send) {
++                        read_a(a_dst);
++                        noc_async_read_barrier();
++                    }
++                    mcast_a(a_dst);
++                }
++            }
++            cb_push_back(cb_act, mt * kb);
++#else
+             cb_reserve_back(cb_act, mt * kb);
+             cb_reserve_back(cb_w, kb * nt);
+             const uint32_t a_dst = get_write_ptr(cb_act);
+@@ -74,23 +137,13 @@
+             bool any = false;
+             if constexpr (a_send) {
+                 if (load_a) {
+-                    for (uint32_t a = 0; a < hv; ++a) {
+-                        const uint32_t page = (row0 + a) * Kt + b * kb;
+-                        for (uint32_t kk = 0; kk < kb; ++kk) {
+-                            noc_async_read(A.get_noc_addr(page + kk), a_dst + (a * kb + kk) * ta, ta);
+-                        }
+-                    }
++                    read_a(a_dst);
+                     any = true;
+                 }
+             }
+             if constexpr (w_send) {
+                 if (load_w) {
+-                    for (uint32_t kk = 0; kk < kb; ++kk) {
+-                        const uint32_t page = (b * kb + kk) * Nt + col0;
+-                        for (uint32_t c = 0; c < wv; ++c) {
+-                            noc_async_read(W.get_noc_addr(page + c), w_dst + (kk * nt + c) * tw, tw);
+-                        }
+-                    }
++                    read_w(w_dst);
+                     any = true;
+                 }
+             }
+@@ -98,25 +151,14 @@
+                 noc_async_read_barrier();
+             }
+             if (load_a) {
+-                if constexpr (a_send) {
+-                    auto pipe = mc_a.sender(noc);
+-                    pipe.send(a_dst, a_dst, mt * kb * ta);
+-                } else {
+-                    auto pipe = mc_a.receiver(noc);
+-                    pipe.receive();
+-                }
++                mcast_a(a_dst);
+             }
+             cb_push_back(cb_act, mt * kb);
+             if (load_w) {
+-                if constexpr (w_send) {
+-                    auto pipe = mc_w.sender(noc);
+-                    pipe.send(w_dst, w_dst, kb * nt * tw);
+-                } else {
+-                    auto pipe = mc_w.receiver(noc);
+-                    pipe.receive();
+-                }
++                mcast_w(w_dst);
+             }
+             cb_push_back(cb_w, kb * nt);
++#endif
+         }
+     }
+ }

@@ -8,3 +8,9 @@
 {"event":"result","details":"split correct on 14,16,0,7,15,16L; LOSS: c0 241.8->363.3us (+50%), c16 181.2->189.1 (+4.4%), c16L 205.6->223.8 (+8.8%), c14 flat, c15 flat, c7 77.4->74.8 (-3.3%). zone run produced no CSV (perf_measure env disables file dump). budget exhausted","ts":"2026-12-09T14:22:48+00:00"}
 {"event":"evidence","details":"ablation DS-V3 chip0: final items ~15us each; nowrite/noadd no change; no arrival DRAM reads -> items ~9.5us, span 247->231us. Final is NCRISC-bound on arrival reads. Candidate: move final arrival reads to BRISC (NoC1)","ts":"2026-12-09T14:27:14+00:00"}
 {"event":"result","details":"WIN: final arrival reads on BRISC. fastest-chip us base->cand: c0 242.4->230.7, c16 181.3->174.0, c11 218.6->206.6, c2(Linear) 310.4->296.2, c7 77.6->73.9, c15(Linear) 404.5->390.3; all golden PASS","ts":"2026-12-09T14:37:03+00:00"}
+{"event":"setup","details":"w_prefetch: copied op into op_base/op_cand, harness from mm_reader_split","ts":"2026-12-09T15:21:30+00:00"}
+{"event":"check","details":"w,s,s3 golden check pass on c14,c17,c15","ts":"2026-12-09T15:22:57+00:00"}
+{"event":"perf_run_1","details":"c14 base 247.30 w 252.19 s 252.18 s3 252.19; c17 base 235.82 s 237.07 s3 237.09 w 239.29 (us fastest chip). W-first regresses c14 by 2%; hypothesis: matmul phase paced by handoff/worker pipeline, not W fetch","ts":"2026-12-09T15:28:53+00:00"}
+{"event":"test_run","details":"final_gather smoke c7 PASS all variants; base 73.7 cand 74.5 b8 76.6; running sweep 0,16,11,2","ts":"2026-12-09T15:30:03+00:00"}
+{"event":"done","details":"verdict NULL/regression: c14 +2.0%, c15 +1.1%, c0 +0.2%, c9 -1.3% (s), s3 c9 +1.2%; diffs saved","ts":"2026-12-09T15:35:41+00:00"}
+{"event":"result","details":"final_gather NULL/REGRESSION: coalesced+2-in-flight gather +0.4..0.8%, 8-pkt batches +1.5..2%; zones DS-V3 chip0: final 3 items, last piece ready ~217, gather 9-10us, writer ends ~232; no-write ablation -3us","ts":"2026-12-09T15:49:51+00:00"}

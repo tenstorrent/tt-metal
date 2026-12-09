@@ -79,3 +79,31 @@ MiMo o_proj 181.1 -> 173.9, MiMo MLP down 241.0 -> 236.4. No case regressed.
 opgraph.py); no dm_estimates entry.
 
 ### Helper bypasses — none
+
+## Perf 2
+
+**Reference** (= Perf 1's whole-op result, same build, `perf_measure.py`, 5 experiments, fastest chip, us): DS-V3 o_proj
+230.8, DFlash fc 247.4, MiMo MLP down 236.4, GLM FFN 207.6, K3 o_proj (L) 264.7, GLM q_a rows 73.7.
+**Breakdown** (`generated/solo_perf/breakdown_perf2.txt`, zones chip 0): matmul phase ends ~205-213 (o_proj), ~219-235
+(DFlash), ~212-223 (MiMo MLP); finals end 20-30 us later. Per-piece reader zones on DFlash (temporary): W-line sender
+DRAM read barrier 0.9 us, W multicast (handshake) 2.8 us, CB reserve wait 2.9 us per piece; 24 pieces ~9 us each vs
+2.7 us of math — the resident-A re-push is ordered before the W load in each K-block, so the reader cannot prefetch
+the next piece's W under the current piece's matmul.
+
+**Portfolio** (2 ideas, perf-part-optimizer each, eval.ccl_perf 5 experiments, fastest chip, base and variants back to
+back in one session):
+
+| Idea | Kind | Verdict | Before -> after (us) | Domain / evidence |
+|------|------|---------|----------------------|-------------------|
+| `w_prefetch`: per K-block do the W read + multicast before the (resident) A re-push, so the next piece's W loads under the current matmul; variants W_DEPTH 3 and "W first only when A resident and W streamed" | local (matmul reader) | **null** (small loss) | DFlash 247.3 -> 252.2 (+2.0 %, all variants); DFlash Linear 323.3 -> 326.7; o_proj 231.0 -> 231.5; K3 FFN 515.3 -> 508.5 (s) / 521.3 (s3); MiMo MLP 235.8 -> 237.1 | the reader is not the pace setter: its 2.9 us reserve wait is back-pressure from the 2-slot handoff the workers drain |
+| `final_gather`: coalesced whole-run reads + two read batches in flight (transaction ids) in the final's own-tile gather; variant with 8-packet batches | OVERLAP (post-exchange chain) | **null** (small loss) | o_proj 230.8 -> 231.9 / 235.0; MiMo o_proj 173.8 -> 174.3 / 177.9; GLM FFN 206.4 -> 207.3 / 211.3; K3 o_proj (L) 265.1 -> 266.7 / 269.5 | per-item zones: each final piece is ready only after the previous gather (2 handoff slots); an item moves ~100 tiles in ~10 us through reader + add + writer — the per-core chain throughput binds, not the read pattern |
+
+**Graduated**: nothing. All ideas measured; 0 graduated, 2 null. **Op unchanged** (Perf 1's numbers stand: DS-V3
+o_proj 230.8 us fastest chip, DFlash fc 247.4, MiMo MLP down 236.4).
+**Guard**: op unchanged since Perf 1's golden 85/85; final golden below.
+**Next levers (for a later run)**: the worker chain throughput (~10 tiles/us per worker core) back-pressures the
+matmul through the 2-slot handoff on every case: (1) split each link's share over 2 worker cores (ports and finals),
+(2) a 3-slot handoff, (3) workers on idle matmul-grid cells for the last step. The Ring per-hop relay cost is not
+dominant (ports finish before the matmul's last piece), so the direct-send fallback is not indicated.
+
+### Helper bypasses — none

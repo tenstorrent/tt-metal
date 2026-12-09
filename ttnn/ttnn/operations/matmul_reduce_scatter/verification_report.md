@@ -35,3 +35,12 @@ Gate (helpers.TOLERANCES, bf8b weights): PCC >= 0.998, rel RMS <= 0.03.
 
 Perf, in order (changelog `## Perf candidates`): split the matmul reader (W path on the writer RISC), the worker tail
 (last relay + final), the Line schedule, port placement under the Ethernet cores.
+
+## After the perf tournament (final, `generated/solo_golden/matmul_reduce_scatter/final`)
+
+Golden 85/85; verify_supported: supported_pass 82, supported_fail 0, xfail_expected 0, xpass_drift 0,
+xfail_wrong_mode 0, no_axes_found 3 (regression tests, passing). SUPPORTED unchanged and honest.
+Perf 1 graduated two changes (final arrival reads on the writer RISC; alternating Line schedule); Perf 2 was all
+null. Best measured (fastest chip): DS-V3 o_proj 230.8 us (SOL 123.6; ttnn matmul_reduce_scatter_prefill ~200 us
+with bf16 x), DFlash fc 247.4, MiMo MLP down 236.4, GLM FFN 207.6, K3 o_proj (Linear) 264.7. Remaining lever: worker
+chain throughput (changelog `## Perf 2`).

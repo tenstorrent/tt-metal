@@ -55,6 +55,9 @@ Measured (Stage 3, `eval/golden_tests/matmul_reduce_scatter/perf_measure.py`, 5 
 | mimo_v26_flash_o_proj (HiFi4) | 70.6 | 74 | 181.1 |
 | glm53_dense_ffn_down_packed4 | 317.8 | — | 700.3 |
 
+After the perf tournament (Perf 1 graduated two changes, Perf 2 null): DS-V3 o_proj 230.8, DFlash fc 247.4,
+GLM q_a rows 73.7, MiMo o_proj 173.9, GLM FFN packed4 650.0 (changelog `## Perf 1` / `## Perf 2`).
+
 Stage breakdown (zones, chip 0): the matmul phase (reader + matmul) ends at 200-218 us on o_proj / dflash and is
 reader-bound where P is small (one W-line sender reads and multicasts each piece's W serially with the A path);
 then a 25-40 us worker tail (last relay + final add + write).
@@ -188,7 +191,7 @@ for (item) { per packet of PK tiles: gather own tiles from matmul L1 slots; [rel
 | Per-core work | mt x nt tiles per piece (orientation searched: piece rows on y or on x) |
 | Remainder | ceil; the last core row/col computes padded tiles; consumers read only valid tiles (per-piece valid extent from the chunk index) |
 | Ring schedule | lane l = direction (0 East: owner `s-1-t`, 1 West: owner `s+1+t`), t = 0..G-1, chunks inner; t < G-1 -> port (d, link), t = G-1 -> final (lane, link) |
-| Line schedule | per lane, pieces sorted by depth (East piece depth s, West piece depth G-1-s, own block last), owners farthest-first, chunks inner |
+| Line schedule | per lane, a lock-step per-piece list schedule (`_line_schedule`): East / West pieces farthest owner first, a piece only after its upstream piece, alternating the two ports; own pieces when no port piece is ready (Perf 1) |
 | Link split | a piece's matmul cores q (lane-linear index) go to link q % L |
 
 ## L1 ledger

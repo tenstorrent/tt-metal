@@ -1,0 +1,77 @@
+Binary files base_op/__pycache__/__init__.cpython-310.pyc and zone_op/__pycache__/__init__.cpython-310.pyc differ
+Binary files base_op/__pycache__/matmul_reduce_scatter.cpython-310.pyc and zone_op/__pycache__/matmul_reduce_scatter.cpython-310.pyc differ
+Binary files base_op/__pycache__/matmul_reduce_scatter_program_descriptor.cpython-310.pyc and zone_op/__pycache__/matmul_reduce_scatter_program_descriptor.cpython-310.pyc differ
+diff -ru base_op/kernels/matmul_reduce_scatter_compute.cpp zone_op/kernels/matmul_reduce_scatter_compute.cpp
+--- base_op/kernels/matmul_reduce_scatter_compute.cpp	2026-12-09 15:22:50.316951000 +0000
++++ zone_op/kernels/matmul_reduce_scatter_compute.cpp	2026-12-09 15:43:36.399902000 +0000
+@@ -68,6 +68,7 @@
+         const uint32_t mode = word & 3;
+         const uint32_t n = word >> 4;
+         const uint32_t npk = (n + PK - 1) / PK;
++        DeviceZoneScopedN("tz-add-item");
+         for (uint32_t j = 0; j < npk; ++j) {
+             if (mode == 0) {
+                 copy<input(cb_own), output(cb_send)>(shape, own, send);
+diff -ru base_op/kernels/matmul_reduce_scatter_reader.cpp zone_op/kernels/matmul_reduce_scatter_reader.cpp
+--- base_op/kernels/matmul_reduce_scatter_reader.cpp	2026-12-09 15:22:50.320971000 +0000
++++ zone_op/kernels/matmul_reduce_scatter_reader.cpp	2026-12-09 15:43:36.386632000 +0000
+@@ -200,12 +200,18 @@
+             slot_base[lane] = *bp;
+         }
+         {
++#if MRS_ROLE == 2
++            DeviceZoneScopedN("tz-rd-wait");
++#endif
+             const uint32_t par = ready_cnt[lane] & 1;
+             volatile tt_l1_ptr uint32_t* rp =
+                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ready[2 * lane + par]));
+             noc_semaphore_wait_min(rp, mrs::share_cores(g, link, L) * (ready_cnt[lane] / 2 + 1));
+             ready_cnt[lane]++;
+         }
++#if MRS_ROLE == 2
++        DeviceZoneScopedN("tz-rd-gather");
++#endif
+         const uint32_t slot = slot_base[lane] + (k & 1) * g.P * TB;
+         const uint32_t npk = (n + PK - 1) / PK;
+         // Packets go in batches of up to BATCH under one barrier; a batch never crosses a BATCH boundary of any CB it
+diff -ru base_op/kernels/matmul_reduce_scatter_writer.cpp zone_op/kernels/matmul_reduce_scatter_writer.cpp
+--- base_op/kernels/matmul_reduce_scatter_writer.cpp	2026-12-09 15:22:50.324905000 +0000
++++ zone_op/kernels/matmul_reduce_scatter_writer.cpp	2026-12-09 15:43:36.393266000 +0000
+@@ -204,6 +204,7 @@
+         const mrs::LaneGeo& g = lanes[w0 & 1];
+         const mrs::Piece p = g.piece((w0 >> 1) & 0x7FF);
+         const uint32_t npk = (n + PK - 1) / PK;
++        DeviceZoneScopedN("tz-fw-item");
+         uint32_t next_issue = 0, pushed = 0, pending = 0;
+         // issue the next group of arrival packets (aligned to ABATCH in the CBs, so a reservation never wraps)
+         auto issue_group = [&]() {
+@@ -268,7 +269,9 @@
+                         cb_wait_front(cb_send, PK);
+                         rp = get_read_ptr(cb_send);
+                     }
++#ifndef FG_NOWRITE
+                     noc_async_write(rp + in_pkt * TB, O.get_noc_addr(row * out_cols + col0 + b), TB);
++#endif
+                     ++pos;
+                     if (pos % PK == 0 || pos == n) {
+                         noc_async_writes_flushed();  // the tiles have left L1; the barrier is once per item
+diff -ru base_op/matmul_reduce_scatter_program_descriptor.py zone_op/matmul_reduce_scatter_program_descriptor.py
+--- base_op/matmul_reduce_scatter_program_descriptor.py	2026-12-09 15:22:50.309752000 +0000
++++ zone_op/matmul_reduce_scatter_program_descriptor.py	2026-12-09 15:43:36.407909000 +0000
+@@ -33,6 +33,7 @@
+ HANDOFF_SLOTS = 2  # bf16 pieces per matmul core (fixed: the consumers' slot addressing assumes 2)
+ PKT_BATCH = 4  # packets per worker-reader barrier (gather + arrival reads)
+ PKT_DEPTH = 2 * PKT_BATCH  # packets per worker CB
++FG_NOWRITE = False  # ablation: final writer skips the output writes
+ INC_EVERY = 4  # fused write + arrival increment on every INC_EVERY-th packet of an item (and its last)
+ L1_BUDGET = 1_300_000  # bytes of CBs per matmul core
+ MAX_DEST_TILES = 4  # fp32 DEST, half sync
+@@ -874,7 +875,7 @@
+                 compile_time_args=wk_ct + o_ct + s_ct,
+                 runtime_args=_subset_rt(wr_rt, final_cells),
+                 common_runtime_args=common,
+-                defines=role(ROLE_FINAL),
++                defines=role(ROLE_FINAL) + ([("FG_NOWRITE", "1")] if FG_NOWRITE else []),
+                 config=dm("RISCV_0", "NOC_1"),
+             )
+         )
