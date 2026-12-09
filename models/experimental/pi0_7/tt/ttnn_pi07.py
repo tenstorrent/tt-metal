@@ -152,6 +152,8 @@ class TtPi07:
         # before it; PI07_QKV_PF_FRAC of each core's tiles by fused_down, the rest by the norm
         self.fused_qkv = self.fused_down and self.fused_resnorm and os.environ.get("PI07_FUSED_QKV", "1") == "1"
         self.ugg_bf8_h = self.fused_ugg and os.environ.get("PI07_UGG_BF8_H", "1") == "1"
+        # set by the 16-chip pipeline on chips whose layer-0 qkv weights it prefetches (prefetch_qkv0) before the hop
+        self.qkv0_pf = False
         self.qkv_pf_frac = float(os.environ.get("PI07_QKV_PF_FRAC", "0.75"))
         # bf8 inputs to the 160-row prefix o / down matmuls (their in0 multicast, not the weights, bounds them)
         self.sp_act_dtype = (
@@ -584,8 +586,9 @@ class TtPi07:
             memory_config=self._mc(x),
         )
 
-    def _ex_norm(self, x, weight, bias=None, sharded_out=False):
-        """Expert RMSNorm on the width-sharded stream; interleaved L1 output (for the next matmul) unless sharded_out."""
+    def _ex_norm(self, x, weight, bias=None, sharded_out=False, dtype=None):
+        """Expert RMSNorm on the width-sharded stream; interleaved L1 output (for the next matmul, in dtype if given)
+        unless sharded_out."""
         if not self.ex_shard:
             return self._norm(x, weight, bias)
         y = ttnn.rms_norm(
@@ -597,7 +600,7 @@ class TtPi07:
             program_config=self.ex_lnpc,
             memory_config=self.ex_ws,
         )
-        return y if sharded_out else ttnn.to_memory_config(y, ttnn.L1_MEMORY_CONFIG)
+        return y if sharded_out else ttnn.to_memory_config(y, ttnn.L1_MEMORY_CONFIG, dtype=dtype)
 
     def _norm_sharded(self, x, weight):
         """Sequence-parallel prefix: interleaved RMSNorm on 160 rows uses one core per tile row (5 cores, 32 us);
@@ -899,17 +902,22 @@ class TtPi07:
         sc, sh = self.final_mods[step]
         return self._linear(self._ex_norm(x, sc, sh), self.act_out_w, self.act_out_b)
 
+    def prefetch_qkv0(self):
+        """read layer 0's qkv weights into the fused_mm64 landing CB (see qkv0_pf)"""
+        fused_mm64.prefetch(self.ex[0]["qkv_sd"])
+
     def _velocity_fused(self, x, step, kvs, inp):
         """velocity() with each post norm + residual add + the following pre norm in one kernel (tt/fused_res_norm.py):
         x, h = x + norm(a) * g, norm(x + norm(a) * g) * sc + sh; h (interleaved L1) feeds the next matmul."""
         cfg, mods = self.cfg, self.mods[step]
         n = len(self.ex_layers)
-        h = self._ex_norm(x, *mods[0]["input_layernorm"][:2])
+        pf0 = self.fused_qkv and self.qkv0_pf  # layer 0's qkv weights prefetched: bf8 h for fused_mm64
+        h = self._ex_norm(x, *mods[0]["input_layernorm"][:2], dtype=ttnn.bfloat8_b if pf0 else None)
         for j, (i, L) in enumerate(zip(self.ex_layers, self.ex)):
             g = cfg.is_global(i)
             rope = inp["suffix_rope_fused" if self.fused_qk else "suffix_rope"][g]
             a, _ = self._attention(
-                h, L, rope, inp["suffix_mask"][g], kv_prefix=kvs[j], qkv_prefetched=j > 0 and self.fused_qkv
+                h, L, rope, inp["suffix_mask"][g], kv_prefix=kvs[j], qkv_prefetched=self.fused_qkv and (j > 0 or pf0)
             )
             ffw = mods[j]["pre_feedforward_layernorm"]
             hdt = dict(h_dtype=ttnn.bfloat8_b) if self.ugg_bf8_h else {}  # the up|gate kernel multicasts less

@@ -1265,3 +1265,25 @@ Tried, no gain: cos / sin read by the idle writer RISC in parallel with x (8.9 u
 | 5-layer stage velocity (1 chip) | 592 us | 571.5 us | |
 | 16-chip | 53.0 ms (denoise 20.9, row 0 32.1) | **52.0 ms** (denoise 20.1, row 0 31.9) | 0.99916 (new noise 0.99930) |
 | throughput mode | 32.5-33.1 ms | 32.3 ms | |
+
+### 2026-12-09: Layer 0's qkv weights prefetched while each denoise chip waits for its hop (16-chip 52.0 -> 51.7 ms)
+
+The denoise chips run one after another within a step, so chips 1-7 sit idle until the previous stage's hidden state
+arrives. `pipeline_16._step` now enqueues `fused_mm64.prefetch` (a program that only reads layer 0's qkv weights into
+the landing CB on the 64 cores) right before each hop receive. The receive (cores (0,1), (1,1)) and the stage's first
+norm (8 x 5 grid) do not touch those cores' L1, so layer 0 also runs `fused_mm64`. That norm now writes bf8 h
+(`_ex_norm(dtype=)`, a free cast in its sharded-to-interleaved copy). Chip 0 keeps the stock qkv: it runs the action
+input projection and time embedding first, whose cores are not checked. `PI07_QKV0_PF=0` turns it off.
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip | 52.0 ms (denoise 20.1) | **51.7 ms** (denoise 19.9) | 0.99915 (new noise 0.99930) |
+
+Expert attention experiments (no gain, reverted). A zone profile of `fused_ex_attn` (96 cores, 24.6-25.3 us on the
+slowest core, ~20 us median) shows q arriving late on some blocks (the multicast from each block's first core
+completes at 7 us median, 9.6 us worst) and the K chunk reads taking 5-6.6 us:
+- V reads issued only after q arrives (less contention during the q read): median 20.9 -> 19.5 us, slowest core
+  24.7 -> 27.7 us.
+- q height-sharded by `fused_qk_norm_rope` onto each block's first core: 27.2 -> 29.1 us. Reading 16 tiles from one
+  core's L1 is slower than 16 pages spread over 16 banks. Multicasting straight from the shard (no read): 30.3 us.
+So where q lives is not the lever. The K / V traffic (all 96 cores reading interleaved L1 at once) is.

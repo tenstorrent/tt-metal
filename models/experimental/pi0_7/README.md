@@ -56,7 +56,8 @@ up|gate, comma list of qkv,o,down, default qkv), `PI07_FUSED_QK` / `PI07_FUSED_G
 denoise chips: up|gate + geglu kernel, and the split-K down kernel whose weights it prefetches, `tt/fused_upgate_geglu.py`
 and `tt/fused_down.py`, default on), `PI07_FUSED_QKV` / `PI07_QKV_PF_FRAC` / `PI07_UGG_BF8_H` (16-chip denoise
 chips: qkv of layers 1.. on weights prefetched by fused_down and the norm after it, `tt/fused_mm64.py`, default on /
-0.75 / on; bf8 h into the up|gate kernel), `PI07_KV_BF8` (16-chip: bf8
+0.75 / on; bf8 h into the up|gate kernel), `PI07_QKV0_PF` (16-chip denoise chips 1-7: layer 0's qkv weights
+prefetched while waiting for the hop, default on), `PI07_KV_BF8` (16-chip: bf8
 `[prefix|suffix]` K/V on the denoise chips, default on), `PI07_KV_GATHER_L1` (prefix K/V gathered into L1 for the
 fused prefix attention, trimmed copies in DRAM, default on), `PI07_PREFIX_KV_BF8` (sequence-parallel prefix K/V
 in bf8, default on). The SigLIP tower's knobs (`PI0_SIGLIP_*`) are set by the model.
@@ -68,7 +69,7 @@ PCC is against `reference/torch_pi07.py` with the same weights (real Gemma3-4B, 
 
 | | 1 chip | 1×8 mesh | 16-chip socket pipeline |
 |---|---|---|---|
-| Full forward | 180.3 ms | 64.5 ms | 52.0 ms |
+| Full forward | 180.3 ms | 64.5 ms | 51.7 ms |
 | Actions PCC vs reference | 0.99952 | 0.99949 | 0.99918 (new noise 0.99930) |
 
 On a mesh the language-model prefix is **sequence parallel**: every chip holds the full Gemma3-4B weights and 160 of
@@ -92,8 +93,8 @@ tensor parallel; details in `post_mortem.md`).
 | Stage | Time | How it runs |
 |---|---|---|
 | Row 0: vision + prefix + K/V send | 32.1 ms | as above on the 1×8 row; per-layer bf8 K/V socket sends over 2 fabric links (4 tiles per packet) |
-| Row 1: 5 denoise steps | ≈20.1 ms (end to end minus row 0) | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 4.0 ms/step); up\|gate matmul + geglu is one kernel on per-core L1 weight shards, which also prefetches the down weights for a split-K down kernel and part of the next layer's qkv weights (the norm after it reads the rest); K/V in bf8 |
-| End to end | 52.0 ms | |
+| Row 1: 5 denoise steps | ≈19.9 ms (end to end minus row 0) | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 4.0 ms/step); up\|gate matmul + geglu is one kernel on per-core L1 weight shards, which also prefetches the down weights for a split-K down kernel and part of the next layer's qkv weights (the norm after it reads the rest); K/V in bf8 |
+| End to end | 51.7 ms | |
 | Throughput mode (`Pi07Pipeline16.stream`) | 32.5 ms per inference (30.8/s) | row 0 runs inference N+1 while row 1 denoises N; printed by the 16-chip test |
 
 **Reading it:** the denoise step is a 34-layer chain whatever the chip count, and its ops are kernel-bound at 64 rows, so

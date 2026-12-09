@@ -28,6 +28,8 @@ KV_CONNS = int(os.environ.get("PI07_KV_CONNS", "2"))
 # PI07_KV_FILL=1: the L1 K/V the expert reads are [prefix | suffix] buffers; each step fills its suffix rows in place
 # (ttnn.fill_cache) instead of concatenating the whole prefix K/V per layer per step
 KV_FILL = os.environ.get("PI07_KV_FILL", "1") == "1"
+# chips 1-7: layer 0's qkv weights read into L1 while waiting for the hop, so layer 0 runs fused_mm64 too
+QKV0_PF = os.environ.get("PI07_QKV0_PF", "1") == "1"
 # PI07_KV_BF8=1: the denoise chips keep the prefix K/V (and each step's suffix K/V) in bf8: half the L1 and half the
 # attention kernel's K/V reads (actions PCC unchanged); the received bf16 K/V are typecast once per inference
 KV_BF8 = os.environ.get("PI07_KV_BF8", "1") == "1"
@@ -146,6 +148,9 @@ class Pi07Pipeline16:
         x = self.stages[0].velocity(ttnn.typecast(self.x_t, ttnn.bfloat16), s, self.kvs[0], self.sinp[0])
         for c in range(1, len(self.stages)):
             ttnn.experimental.send_direct_async(x, self.hops[c][0])
+            if self.stages[c].fused_qkv and QKV0_PF:  # while waiting for the hop: layer 0's qkv weights into L1
+                self.stages[c].prefetch_qkv0()
+                self.stages[c].qkv0_pf = True
             ttnn.experimental.recv_direct_async(self.hop_buf[c], self.hops[c][1])
             x = self.stages[c].velocity(self.hop_buf[c], s, self.kvs[c], self.sinp[c])
         ttnn.experimental.send_direct_async(x, self.wrap[0])

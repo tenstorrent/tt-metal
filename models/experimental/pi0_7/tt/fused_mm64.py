@@ -167,6 +167,18 @@ def _rects(dev, cores, noc):
 _PREFETCH_DUMMY = 52224  # fused_down's own weight CB (48 bf8 tiles), listed before the landing CB there
 
 
+def prefetch(w):
+    """A program that only reads w (from shard_cols) into the landing CB, for a fused_mm64 that runs later with no
+    program in between touching the 64 cores' L1 (16-chip denoise chips 1-7: while waiting for the previous stage,
+    before the hop receive and the stage's first norm, which run on other cores)."""
+    dev = w.device()
+    tiles, cbd = landing_cb(dev, w, 1)
+    desc = ttnn.ProgramDescriptor(
+        kernels=prefetch_kernels(dev, w, 0, tiles, 1), cbs=[placeholder_cb(dev, w, 7), cbd], semaphores=[]
+    )
+    ttnn.generic_op([w, w], desc)  # needs an "output": w itself, untouched
+
+
 def fused_mm64(h, w, *, prefetched=True, kc=8, fidelity=ttnn.MathFidelity.LoFi, memory_config=None, lead_bytes=None):
     """h [1,1,64,K] bf16 tile interleaved, w from shard_cols -> [1,1,64,N] bf16 (L1 interleaved by default).
     prefetched: w is already in the landing CB (fused_down(..., prefetch=w) ran right before); otherwise the writer
