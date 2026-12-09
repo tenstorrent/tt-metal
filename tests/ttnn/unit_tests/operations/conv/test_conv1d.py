@@ -1039,14 +1039,20 @@ def test_conv1d_depthwise_subblock_deadlock(device):
     )
 
 
-def run_conv1d_depthwise_explicit_shard(device, shard_layout):
+def run_conv1d_depthwise_explicit_shard(device, shard_layout, memory_config=None, reshard=False):
     """Run the #66774 repro: depthwise conv1d (groups == C, no bias) with an explicit shard layout."""
     C, L, K = 64, 64, 3
     torch.manual_seed(0)
     torch_input_nlc = torch.randn(1, L, C, dtype=torch.bfloat16)
     torch_weight = torch.randn(C, 1, K, dtype=torch.bfloat16)
-    ttnn.conv1d(
-        input_tensor=ttnn.from_torch(torch_input_nlc, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device),
+    result = ttnn.conv1d(
+        input_tensor=ttnn.from_torch(
+            torch_input_nlc,
+            ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG,
+        ),
         weight_tensor=ttnn.from_torch(torch_weight, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT),
         in_channels=C,
         out_channels=C,
@@ -1057,9 +1063,11 @@ def run_conv1d_depthwise_explicit_shard(device, shard_layout):
         batch_size=1,
         input_length=L,
         groups=C,
-        conv_config=ttnn.Conv1dConfig(shard_layout=shard_layout),
+        conv_config=ttnn.Conv1dConfig(shard_layout=shard_layout, reshard_if_not_optimal=reshard),
         return_output_dim=True,
-    )
+    )[0]
+    expected = torch.nn.functional.conv1d(torch_input_nlc.transpose(1, 2), torch_weight, padding=1, groups=C)
+    assert_with_pcc(expected.transpose(1, 2), ttnn.to_torch(result).reshape(1, L, C), 0.99)
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
@@ -1098,6 +1106,25 @@ def test_conv1d_depthwise_height_sharded_and_auto(device, shard_layout):
         groups=C,
         shard_layout=shard_layout,
     )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
+@pytest.mark.parametrize(
+    "strategy, grid",
+    [
+        (ttnn.ShardStrategy.BLOCK, ttnn.CoreGrid(x=2, y=2)),
+        (ttnn.ShardStrategy.WIDTH, ttnn.CoreGrid(x=2, y=1)),
+        (ttnn.ShardStrategy.HEIGHT, ttnn.CoreGrid(x=2, y=1)),
+    ],
+)
+def test_conv1d_depthwise_pre_sharded_input(device, expect_error, strategy, grid):
+    memory_config = ttnn.create_sharded_memory_config((1, 1, 64, 64), grid, strategy, ttnn.ShardOrientation.ROW_MAJOR)
+    if strategy == ttnn.ShardStrategy.HEIGHT:
+        run_conv1d_depthwise_explicit_shard(device, None, memory_config)
+    else:
+        with expect_error(RuntimeError, "HEIGHT_SHARDED"):
+            run_conv1d_depthwise_explicit_shard(device, None, memory_config)
+        run_conv1d_depthwise_explicit_shard(device, ttnn.TensorMemoryLayout.HEIGHT_SHARDED, memory_config, reshard=True)
 
 
 @pytest.mark.slow
