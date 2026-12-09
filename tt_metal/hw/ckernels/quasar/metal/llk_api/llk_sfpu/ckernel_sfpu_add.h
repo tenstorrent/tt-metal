@@ -226,7 +226,7 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
         TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::MACRO_CAPTURE_INSTR4, 0);
         TTI_SFPADD(p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::MACRO_CAPTURE_INSTR5, 0);
 
-        // Instr reg 6: ST[in1 address + STORE_OFFSET] <- STG; the done bit comes from the SFPLOADMACRO
+        // Instr reg 6: ST[in1 address + STORE_OFFSET] <- STG
         constexpr std::uint32_t store_offset =
             static_cast<std::uint32_t>((Layout::out - Layout::input(1)) * ckernel::math::SFP_ROWS);
         TTI_SFPSTORE(p_sfpu::MACRO_CAPTURE_INSTR6, Layout::sfpmem, sfpi::SFPSTORE_ADDR_MODE_NOINC, 0, store_offset);
