@@ -72,7 +72,7 @@ def kda_tiers(
 
     ``e2``, ``yy``, ``xy``: per output row ``[rows]`` FP64 Σe², Σyy, Σxy. ``state_sums``: ``[snapshots, heads, 3]``
     FP64 (Σe², Σyy, Σxy) per state snapshot and head, the snapshots taken at rows ``state_ends``. ``floor``: the
-    golden's per-row NRMSE floor (``windowed_errors.golden_floor`` over every row of the golden)."""
+    golden's per-row NRMSE floor (``windowed_errors.nrmse_floor`` over every row of the golden)."""
     rows = e2.shape[0]
     if not (rows and yy.shape == xy.shape == (rows,)):
         raise ValueError(f"expected per-row sums of equal length, got {[tuple(t.shape) for t in (e2, yy, xy)]}")

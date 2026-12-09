@@ -30,6 +30,7 @@
 #include <unordered_set>
 #include <llrt/tt_cluster.hpp>
 #include <llrt/llrt.hpp>
+#include "impl/profiler/host_capture.hpp"
 #include <distributed/mesh_device_impl.hpp>
 #ifdef TT_METAL_USE_EMULE
 #include <thread>
@@ -244,6 +245,10 @@ void SDMeshCommandQueue::wait_for_cores_idle() {
         for (const auto& [device_id, logical_cores] : logical_cores_for_previous_workload_) {
             tt::llrt::internal_::wait_for_idle(context, device_id, logical_cores);
         }
+        // Windows close after the last wait, so one device's closing reads do not run while another device still works.
+        for (const auto& [device_id, logical_cores] : logical_cores_for_previous_workload_) {
+            tt::tt_metal::host_capture::end_pending(context, device_id);
+        }
         logical_cores_for_previous_workload_.clear();
     }
 }
@@ -290,6 +295,7 @@ void SDMeshCommandQueue::dispatch_program(
 
         if (need_wait) {
             tt::llrt::internal_::wait_for_idle(context, device_id, cores_to_wait);
+            tt::tt_metal::host_capture::end_pending(context, device_id);
         }
 
         local_devices.push_back(device);
@@ -352,24 +358,46 @@ void SDMeshCommandQueue::dispatch_program(
         return;
     }
 
-    // First device: full launch (compiles, finalizes, allocates CBs, dispatches)
-    apply_per_device_args(0);
-    tt_metal::slow_dispatch::LaunchProgramAsync(
-        *local_devices[0], program, /*force_slow_dispatch=*/false, kernel_config_buffer);
+    if (tt_metal::host_capture::enabled(context.rtoptions())) {
+        // A host capture opens its window of every device between the writes that prepare the devices and the go
+        // signals, so a device's snapshot never runs while an earlier device already works and no device starts later
+        // than another by a snapshot.
+        tt_metal::slow_dispatch::PrepareProgram(*local_devices[0], program);
+        std::vector<bool> staged;
+        for (size_t i = 0; i < local_devices.size(); i++) {
+            apply_per_device_args(i);
+            staged.push_back(
+                tt_metal::slow_dispatch::StageCompiledProgram(local_devices[i], program, kernel_config_buffer));
+        }
+        tt_metal::host_capture::begin_programs(context, local_devices, program);
+        for (size_t i = 0; i < local_devices.size(); i++) {
+            if (staged[i]) {
+                tt_metal::slow_dispatch::SendCompiledProgramGo(local_devices[i], program, kernel_config_buffer);
+            }
+        }
+    } else {
+        // First device: full launch (compiles, finalizes, allocates CBs, dispatches)
+        apply_per_device_args(0);
+        tt_metal::slow_dispatch::LaunchProgramAsync(
+            *local_devices[0], program, /*force_slow_dispatch=*/false, kernel_config_buffer);
 
-    // Remaining devices: dispatch pre-compiled binary only.
-    // TODO: This loop can be parallelized with a inner thread loop
-    // since 1 program can span multiple devices on different PCIe links.
-    // For 1:1 program-to-device mapping, this loop is empty.
-    for (size_t i = 1; i < local_devices.size(); i++) {
-        apply_per_device_args(i);
-        tt_metal::slow_dispatch::DispatchCompiledProgram(local_devices[i], program, kernel_config_buffer);
+        // Remaining devices: dispatch pre-compiled binary only.
+        // TODO: This loop can be parallelized with a inner thread loop
+        // since 1 program can span multiple devices on different PCIe links.
+        // For 1:1 program-to-device mapping, this loop is empty.
+        for (size_t i = 1; i < local_devices.size(); i++) {
+            apply_per_device_args(i);
+            tt_metal::slow_dispatch::DispatchCompiledProgram(local_devices[i], program, kernel_config_buffer);
+        }
     }
 
     if (blocking) {
         // Can be parallelized: wait across all devices
         for (auto* device : local_devices) {
-            tt_metal::slow_dispatch::WaitProgramDone(*device, program);
+            tt::llrt::internal_::wait_for_idle(context, device->id(), program_cores);
+        }
+        for (auto* device : local_devices) {
+            tt_metal::host_capture::program_done(context, device->id(), program);
             tt_metal::detail::ReadDeviceProfilerResults(device);
         }
     } else {

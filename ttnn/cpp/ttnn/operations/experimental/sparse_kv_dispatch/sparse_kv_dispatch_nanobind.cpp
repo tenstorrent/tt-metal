@@ -167,7 +167,7 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
         R"doc(
             Whether ``sparse_kv_dispatch`` (and the plan it reads) can serve a cache of ``max_rows`` rows in blocks of
             ``stripe_chunk`` rows on ``mesh_device`` with ``num_links`` links: a 2D fabric (FABRIC_2D or a torus on
-            either or both axes) on a local 2D mesh of 2 to 8 chips an axis that every chip can route on with
+            either or both axes) on a 2D mesh of 2 to 8 chips an axis that every chip can route on with
             ``num_links`` links, every chip reaching distinct neighbours, a cache geometry the plan fits, and
             ``max_rows`` a whole number of slabs (chips x stripe_chunk).
         )doc",

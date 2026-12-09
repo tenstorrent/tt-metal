@@ -8,6 +8,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "api/kernel_thread_globals.h"
 #include "experimental/kernel_args.h"
 
 void kernel_main() {
@@ -38,8 +39,11 @@ void kernel_main() {
         // Base address of the row of elements we are going to be writing.
         uint32_t base_l1_read_addr = dfb_out.get_read_ptr();
 
-        // Process each row of elements in the input block
-        for (uint32_t j = 0; j < tile_height; ++j) {
+        // Process each row of elements in the input block that this thread owns. A kernel with several threads
+        // has every thread wait for and pop every block (ALL consumer pattern), and thread t writes the rows j
+        // with j % num_threads == t. On WH/BH both calls are the constants 0 and 1, and they are called here and
+        // not held in locals because only this form compiles to the binary the plain row loop gave.
+        for (uint32_t j = get_my_thread_id(); j < tile_height; j += get_num_threads()) {
             uint32_t current_l1_read_addr = base_l1_read_addr + j * num_cols_per_input_block * output_element_size;
 
             // Output page_id that we are going to be writing to
