@@ -1,9 +1,23 @@
 #!/bin/bash
-# CPU only: the picture rows of this task's rule file (private/flash, the RULE-add file of task 1633) for an arm
-# against the base arm B of its own job, same start noise, 10 s first + last picture (scene ex4s, 243 frames, seeds
-# 44 42 43). A copy of qual1616.sh, changed in:
+# CPU only: the picture rows of this task's rule file (/home/smarton/fasth3/private/flash/RULE-add-1633.txt) for an arm
+# against the base arm B of its own job, same start noise, 243 frames, seeds 44 42 43, one cell of the rule a run:
+#   fl10  T1633_CASE=ex4s-n243-f6-e (the default): 10 s first + last picture, hedgehog ex4. Lines 1-7 of RULE.txt, the
+#         background line, the known defects (sway, luma against the start picture).
+#   tx10  T1633_CASE=mos-n243-f6-t: 10 s text only, scene mo. No start picture, so only the rule's tx10 lines:
+#         still-area flicker (flicker1633.py beside this file: the measure of t1538/flicker_own.py, each clip on its
+#         own still area) at most 1.03 x B, pulse and held frames not higher than B, frame mean luma within 1.0 grey of
+#         B at frames 0, 8, 24, 120 (dark.py's mean Y; its fits against a picture are not read), the background line.
+#         The pulse is read on the whole frame (pulse1633.py beside this file: pulse1432.py's measure without its
+#         still mask), as scene mo has no pixel that stays put: pulse1432.py's still amp is n/a there, posted beside.
+# Both cells: the first pass (luma PSNR, latent PCC, audio cosine: posted), every line read per seed, and for looking
+# look/<k>-page.mp4 = the pair (base left, arm right, labelled, 1280 px wide) over the two difference videos.
+#   [T1633_CASE=<case>] qual1633.sh <ARM label> <BASE label>     e.g. T1633_CASE=mos-n243-f6-t qual1633.sh fl1633a fl1633a0
+# A label is the folder, the clip prefix and the name in the table; its forwards are the case's. The longer spec of
+# qual1620.sh still works: <name>=<label>[/<clip prefix>]:<f>.
+# A copy of qual1620.sh (the tx10 cell, the labels as arguments and T1633_CASE are new here), itself a copy of
+# qual1616.sh changed in:
 #   - the root (/home/smarton/fasth3/data/t1633, T1633_ROOT) and the arm spec: a clip prefix beside the label;
-#   - the labels drawn on the clips (o, q, f; bo, bq, bf, b2 = base);
+#   - the labels drawn on the clips (fl1633a, fl1633e = balanced pins; fl1633a0, fl1633e0 = base);
 #   - the verdicts follow the rule file: every line is read per seed (HOLD/MISS for 44, 42, 43 against B's value of
 #     that seed) and a line missed on 2 or 3 seeds ends the arm, where qual1616.sh judged lines 1-4, 6, 7 on the
 #     three-seed mean and line 5 and the known defects on every seed. The thresholds themselves are the same;
@@ -14,30 +28,32 @@
 #     sha256 and decode / fidelity settings are read in the first pass;
 #   - a LINES block (per seed and verdict per rule line) and the ARM verdict replace the PER SEED block;
 #   - look/<k>-absdiff.mp4: |arm - base| x8 of the two raw exports, beside the pair.
-#   qual1633.sh <ARM name>=<label>[/<clip prefix>]:<f> <BASE name>=<label>[/<clip prefix>]:<f>
-#   e.g. qual1633.sh o=fl1633/fl1633o:f6 bo=fl1633/fl1633:f6
 # An arm is the clips <root>/out/<label>/<prefix>-<case>-s<seed>.{json,rows.npy,mp4} and
-# <root>/out/<label>/frames/<prefix>-<case>-s<seed>.{yuv,audio.npy}, <case> being scene, frame count, <f> and `e`
-# joined by dashes; the prefix is the label when not given;
+# <root>/out/<label>/frames/<prefix>-<case>-s<seed>.{yuv,audio.npy}, <case> being the scene, frame count and last
+# letter of T1633_CASE with the arm's <f>; the prefix is the label when not given;
 # <root> = /home/smarton/fasth3/data/t1633 (T1633_ROOT replaces it). The script links them under <root>/view/<name>/
 # with one case name (fx) for both arms and writes only <root>/view, <root>/post/<ARM>-vs-<BASE>/ and the table
 # <root>/post/QUAL-<ARM>-vs-<BASE>.txt.
 # In the code SP is the ARM and DN the BASE (names kept from qual1488.sh). One fasth3-cpu process at a time. A rerun
 # skips every output that is there; a failed tool logs "FAILED <what>" and the script goes on (exit 1 at the end).
 # Warm clips (w*) are never read. No VBench here: fasth3-score.
-# Launch: ttp detach --cores 4 qual1633o -- bash tt-project/t1633/qual1633.sh o=fl1633/fl1633o:f6 bo=fl1633/fl1633:f6
+# Launch: T1633_CASE=mos-n243-f6-t ttp detach --cores 4 qual1633a -- bash tt-project/t1633/qual1633.sh fl1633a fl1633a0
 set -u
-[ $# -ge 2 ] || { echo "usage: qual1633.sh <ARM name>=<label>[/<clip prefix>]:<f4|f6|f8> <BASE name>=<label>[/<clip prefix>]:<f4|f6|f8>"; exit 2; }
-N=n243
-arm() { [[ $1 =~ ^[a-z][a-z0-9]*=[a-z0-9-]+(/[a-z0-9-]+)?:f[468]$ ]] || { echo "arm: <name>=<label>[/<clip prefix>]:<f4|f6|f8>, not $1"; exit 2; }; }
-arm "$1"; arm "$2"
-SP=${1%%=*}; DN=${2%%=*}; SPL=${1#*=}; DNL=${2#*=}
+[ $# -ge 2 ] || { echo "usage: [T1633_CASE=ex4s-n243-f6-e|mos-n243-f6-t] qual1633.sh <ARM label> <BASE label>   (or <name>=<label>[/<clip prefix>]:<f4|f6|f8> for each)"; exit 2; }
+CASE=${T1633_CASE:-ex4s-n243-f6-e}
+[[ $CASE =~ ^(ex4s-(n243|n124|n362)-(f[468])-e|mos-(n243|n124|n362)-(f[468])-t)$ ]] || { echo "T1633_CASE: ex4s-n243-f6-e (fl10) or mos-n243-f6-t (tx10), not $CASE"; exit 2; }
+SCN=${CASE%%-*}; KIND=${CASE##*-}; N=${BASH_REMATCH[2]}${BASH_REMATCH[4]}; CF=${BASH_REMATCH[3]}${BASH_REMATCH[5]}
+H=$(cd "$(dirname "$0")" && pwd)
+spec() { case $1 in *=*) echo "$1" ;; *) echo "$1=$1:$CF" ;; esac; }     # a label alone: its own name and prefix, the case's forwards
+arm() { [[ $1 =~ ^[a-z][a-z0-9]*=[a-z0-9-]+(/[a-z0-9-]+)?:f[468]$ ]] || { echo "arm: <label> (letters and digits) or <name>=<label>[/<clip prefix>]:<f4|f6|f8>, not $1"; exit 2; }; }
+A1=$(spec "$1"); A2=$(spec "$2")
+arm "$A1"; arm "$A2"
+SP=${A1%%=*}; DN=${A2%%=*}; SPL=${A1#*=}; DNL=${A2#*=}
+[ "$SP" != "$DN" ] || { echo "arm and base have one name: $SP"; exit 2; }
 fw() { local lf; [ "$1" = "$SP" ] && lf=$SPL || lf=$DNL; echo "${lf##*:f}"; }     # forwards of an arm name
 txtof() {   # the label drawn on an arm's clip
-    case $1 in o) echo "decode tile overlap 32" ;; q) echo "to_qkv LoFi" ;; f) echo "feed-forward up LoFi" ;;
-        bo|bq|bf|b2) echo "base" ;; *) echo "$1" ;; esac
+    case $1 in fl1633a|fl1633e) echo "balanced pins" ;; fl1633a0|fl1633e0) echo "base" ;; *) echo "$1" ;; esac
 }
-case $N in n243|n124|n362) ;; *) echo "frames: n243, n124 or n362, not $N"; exit 2 ;; esac
 T=/home/smarton/fasth3/tt-metal/tt-project
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 CPU=$T/harness/bin/fasth3-cpu
@@ -64,14 +80,14 @@ case $N in n124) TF=8,24,60,120 ;; n243) TF=8,24,60,120,180,235 ;; *) TF=8,24,60
 for a in "$SP=$SPL" "$DN=$DNL"; do
     nm=${a%%=*}; lf=${a#*=}; lp=${lf%%:*}; lb=${lp%%/*}; px=${lp#*/}; f=${lf##*:}; mkdir -p "$OUT/$nm/frames"   # px = lb without a /
     for s in 44 42 43; do
-        b=$px-ex4s-$N-$f-e-s$s; dst=$nm-ex4s-$N-$F-e-s$s
+        b=$px-$SCN-$N-$f-$KIND-s$s; dst=$nm-$SCN-$N-$F-$KIND-s$s
         for e in json rows.npy mp4; do [ -e "$ROOT/out/$lb/$b.$e" ] && ln -sfn "$ROOT/out/$lb/$b.$e" "$OUT/$nm/$dst.$e"; done
         for e in yuv audio.npy; do [ -e "$ROOT/out/$lb/frames/$b.$e" ] && ln -sfn "$ROOT/out/$lb/frames/$b.$e" "$OUT/$nm/frames/$dst.$e"; done
     done
 done
 [ -d "$OUT/$SP" ] && [ -d "$OUT/$DN" ] || { echo "no $OUT/$SP or no $OUT/$DN"; exit 2; }
 exec 8>&-    # give an inherited fasth3-cpu lock back: each command below takes it itself
-mkdir -p "$R"/{clips,fr,first,steps,method,cadence,pf-fur,bands,dark,bgkept,pulse,crisp,bg,bgviz,sway,look,log,tmp/exp} "$(dirname "$TAB")" || exit 3
+mkdir -p "$R"/{clips,fr,first,steps,method,cadence,pf-fur,bands,dark,flicker,pulse,pulsew,crisp,bg,bgviz,sway,look,log,tmp/exp} "$(dirname "$TAB")" || exit 3
 fail=0
 qual_log() { echo "$(TZ=America/Toronto date '+%F %T') $*" | tee -a "$R/log/qual.log"; }
 
@@ -119,7 +135,7 @@ ld, ls = rd.get("latent_sha256"), rp.get("latent_sha256")
 out.update(latent_dense=ld, latent_sparse=ls, latent_equal=(ld == ls) if ld and ls else None)
 for k, r in (("dense", rd), ("sparse", rp)):
     out[k] = {x: r.get(x) for x in ("job", "tree", "sol_schedule", "vsa_sparsity", "dynamic_length", "forwards", "call_s", "noise_error",
-                                    "overlap_env", "decode_tile_overlap", "qkv_env", "ff_up_env")}
+                                    "overlap_env", "decode_tile_overlap", "qkv_env", "ff_up_env", "agmm_mode_env")}
 sh = rd.get("frames_shape") or [0, 1152, 1344]
 W, H = int(sh[2]), int(sh[1]) * 2 // 3
 fs = W * H * 3 // 2
@@ -147,8 +163,8 @@ for key, ext, f in (("pcc_latent", ".rows.npy", lambda p, e: p + e), ("audio_cos
 print(json.dumps(out))
 EOF
 
-qual_log "qual start: sparse $SP against dense $DN, $N $F${ONLY:+, only $ONLY}"
-for req in ex4s-$N-$F-e; do
+qual_log "qual start: sparse $SP against dense $DN, $SCN $N $F $KIND${ONLY:+, only $ONLY}"
+for req in $SCN-$N-$F-$KIND; do
 for s in 44 42 43; do
     k=$req-s$s; d=$DN-$k; p=$SP-$k
     # shellcheck disable=SC2254
@@ -178,7 +194,10 @@ for s in 44 42 43; do
                 so bands "$R/bands/$n-raw.txt" env MARGIN=16 "$CPU" "$PY" -I "$CHAT/bands.py" "$PIC" "$c"
                 so dark "$R/dark/$n-raw.txt" env T1419=1 "$CPU" "$PY" -I "$CHAT/dark.py" "$PIC" "$c"
                 so sway "$R/sway/$n-raw.txt" "$CPU" "$PY" -I "$T/t1577/sway.py" "$c" ;;
-            mos-*) so bgkept "$R/bgkept/$n-raw.json" "$CPU" "$PY" -I "$CHAT/bgkept.py" "$c" ;;
+            mos-*)   # tx10: the pulse on the whole frame, held frames, the frame mean luma (dark.py's mean Y line; the picture it is given is not read)
+                fo pulsew "$R/pulsew/$n.json" "$CPU" "$PY" -I "$H/pulse1633.py" "$(dirname "$PULSE")" @TMP@ "$c"
+                so cadence "$R/cadence/$n-raw.txt" env T1419=1 "$CPU" "$PY" -I "$CHAT/cadence.py" "$c"
+                so dark "$R/dark/$n-raw.txt" env T1419=1 "$CPU" "$PY" -I "$CHAT/dark.py" "$PIC" "$c" ;;
         esac
     done
     case $req in
@@ -186,7 +205,9 @@ for s in 44 42 43; do
             fo bg "$R/bg/$k.jsonl" "$CPU" "$PY" -I "$T/t990/bgstab.py" --pairs "$R/tmp/bg.$k.pairs" --out @TMP@ --viz "$R/bgviz"
             fo crisp "$R/crisp/$k.jsonl" "$CPU" "$PY" -I "$SC/crisp.py" "$PIC" @TMP@ "D=$cd" "P=$cp" ;;
         *)  echo "$k $cd $cp" > "$R/tmp/bg.$k.pairs"
-            fo bg "$R/bg/$k.jsonl" "$CPU" "$PY" -I "$T/t990/bgstab.py" --pairs "$R/tmp/bg.$k.pairs" --out @TMP@ --viz "$R/bgviz" ;;
+            fo bg "$R/bg/$k.jsonl" "$CPU" "$PY" -I "$T/t990/bgstab.py" --pairs "$R/tmp/bg.$k.pairs" --out @TMP@ --viz "$R/bgviz"
+            # tx10's flicker line: each clip on its own still area (the measure of t1538/flicker_own.py), base first
+            fo flicker "$R/flicker/$k.json" "$CPU" "$PY" -I "$H/flicker1633.py" "$T/t1538" @TMP@ "$cd" "$cp" ;;
     esac
     if true; then   # for looking: dense left, sparse right; the difference videos; |sparse - dense| x8; the page; the crops
         for n in "$d" "$p"; do
@@ -208,14 +229,15 @@ for s in 44 42 43; do
                 done ;;
         esac
     fi
-    log "measured $k"
+    qual_log "measured $k"
 done
 done
 
 # the rows table: one row per rule line and request; cells are sparse/dense
-QSPL=$SPL QDNL=$DNL "$CPU" "$PY" -I - "$R" "$SP" "$DN" "$N" "$F" > "$R/tmp/QUAL.txt" 2>> "$R/log/table.err" <<'EOF' && mv "$R/tmp/QUAL.txt" "$TAB" || { qual_log "FAILED table"; fail=1; }
+QSPL=$SPL QDNL=$DNL "$CPU" "$PY" -I - "$R" "$SP" "$DN" "$N" "$F" "$SCN-$N-$F-$KIND" > "$R/tmp/QUAL.txt" 2>> "$R/log/table.err" <<'EOF' && mv "$R/tmp/QUAL.txt" "$TAB" || { qual_log "FAILED table"; fail=1; }
 import glob, json, os, re, sys, time
-R, SP, DN, N, F = sys.argv[1:6]
+R, SP, DN, N, F, REQ = sys.argv[1:7]
+TEXT = REQ.startswith("mos")   # the tx10 cell: text only, no start picture
 SEEDS = ("44", "42", "43")
 os.environ["TZ"] = "America/Toronto"; time.tzset()
 
@@ -268,9 +290,9 @@ def clip(label, k):
     sw = re.search(r"max shift (\d+) px", text(f"{R}/sway/{n}-raw.txt"))
     if sw:
         r["sway"] = float(sw.group(1))
-    b = jlines(f"{R}/bgkept/{n}-raw.json")
-    if b:
-        r["kept_min"] = b[-1].get("kept_min")
+    r["pulse_whole"] = ((jload(f"{R}/pulsew/{n}.json") or {}).get("whole") or {}).get("amp")   # pulse1633.py
+    fl = (jload(f"{R}/flicker/{k}.json") or {}).get("arm" if label == SP else "base") or {}   # flicker1633.py: one file a pair
+    r["flick_own"], r["flick_on_base"] = fl.get("on_own_mask"), fl.get("on_base_mask")
     for line in text(f"{R}/dark/{n}-raw.txt").splitlines():
         if "mean Y" in line:
             for f, y in re.findall(r"f(\d+) ([\d.]+)/", line):
@@ -293,7 +315,8 @@ def clip(label, k):
 
 FIRSTP = {os.path.basename(p)[:-5]: jload(p) for p in glob.glob(f"{R}/first/*.json")}
 WHY = {"text": "no method.py output", "leaves": "no method.py output", "pulse": "no pulse1432.py output", "held": "no cadence.py output",
-       "kept_min": "no bgkept.py output", "max_over_median": "no steps1429.py output", "psnr_first_vs_start_picture": "no start picture in this request",
+       "flick_own": "no flicker1633.py output", "flick_on_base": "no flicker1633.py output", "pulse_whole": "no pulse1633.py output",
+       "max_over_median": "no steps1429.py output", "psnr_first_vs_start_picture": "no start picture in this request",
        "psnr_last_vs_last_picture": "no last picture in this request"}
 
 def notrow(fp):
@@ -416,6 +439,18 @@ def hedgehog(req, last):
     emit("7 frame 0 vs start picture dB", val(req, "psnr_first_vs_start_picture"), 2, "ge", 1.0, thr="seed not over 1.0 dB under B", g="7 LAST FRAME and frame 0")
     print("9 NO NEW ARTIFACT BY EYE: n/a [by eye: the pairs, the absdiff and difference videos and the crops named at the end; no number]")
 
+def textcell(req):
+    """RULE-add-1633.txt, tx10 (no start picture): still-area flicker of each clip on its own still area, pulse, held
+    frames, frame mean luma. Lines 4, 5, 7 of RULE.txt and the known defects need the start picture: not on this cell.
+    The pulse is read on the whole frame: scene mo has no pixel that stays put, so pulse1432's still amp is n/a"""
+    emit("1 FLICKER still area, own (flicker1633)", val(req, "flick_own"), 4, "ratio", 1.03, thr="seed <= 1.03 x B", g="1 FLICKER still area")
+    emit("1 beside: flicker on B's still area", val(req, "flick_on_base"), 4, thr="posted: both on B's stillest 10%")
+    emit("2 PULSE whole frame amp (pulse1633)", val(req, "pulse_whole"), 4, "le", None, thr="seed not higher than B's", g="2 PULSE whole frame")
+    emit("2 beside: still amp (pulse1432)", val(req, "pulse"), 4, thr="posted: n/a where no pixel stays put")
+    emit("3 HELD FRAMES % (cadence)", val(req, "held"), 1, "le", None, thr="seed not higher than B's", g="3 HELD FRAMES")
+    for f in (0, 8, 24, 120):
+        emit(f"6 LUMA mean Y frame {f} (dark)", val(req, f"Y{f}"), 1, "abs", 1.0, thr="seed within 1.0 grey level of B", g="6 LUMA f0/f8/f24/f120")
+
 def background(req):
     rows = {s: (jlines(f"{R}/bg/{req}-s{s}.jsonl") or [None])[-1] for s in SEEDS}
     cells, vals, why = [], [], None
@@ -452,19 +487,22 @@ def info(arm):
     for fp in FIRSTP.values():
         if fp and fp.get(arm):
             i = fp[arm]
-            return (f"job {i.get('job')}, tree {str(i.get('tree'))[:12]}, sol_schedule {i.get('sol_schedule')}, vsa {i.get('vsa_sparsity')}, dynamic_length {i.get('dynamic_length')}, forwards {i.get('forwards')}, "
+            return (f"job {i.get('job')}, tree {str(i.get('tree'))[:12]}, MINIMAX_H3_AGMM_MODE {i.get('agmm_mode_env')}, sol_schedule {i.get('sol_schedule')}, vsa {i.get('vsa_sparsity')}, dynamic_length {i.get('dynamic_length')}, forwards {i.get('forwards')}, "
                     f"decode_tile_overlap {i.get('decode_tile_overlap')} (H3_VAE_TILE_OVERLAP {i.get('overlap_env')}), MINIMAX_H3_QKV_MM_FIDELITY {i.get('qkv_env')}, MINIMAX_H3_FF_UP_MM_FIDELITY {i.get('ff_up_env')}")
     return "no record read"
 
-print(f"QUAL rows, task 1633: arm {SP} ({os.environ.get('QSPL')}) against base {DN} ({os.environ.get('QDNL')}) from the same start noise, {N}, first + last picture. Written {time.strftime('%Y-%m-%d %H:%M %Z')} by tt-project/t1633/qual1633.sh.")
+print(f"QUAL rows, task 1633: arm {SP} ({os.environ.get('QSPL')}) against base {DN} ({os.environ.get('QDNL')}) from the same start noise, {N}, {'cell tx10: text only, no start picture' if TEXT else 'cell fl10: first + last picture'}. Written {time.strftime('%Y-%m-%d %H:%M %Z')} by tt-project/t1633/qual1633.sh.")
 print(f"arm  {SP}: {info('sparse')}\nbase {DN}: {info('dense')}")
-print("Rule: /home/smarton/fasth3/private/flash/RULE-add-1633.txt (lines 1-7 of RULE.txt with B = the base arm in the place of served, the background line, the known defects KD; line 9 is by eye).")
+if TEXT:
+    print("Rule: /home/smarton/fasth3/private/flash/RULE-add-1633.txt (its tx10 lines with B = the base arm: still-area flicker of each clip on its own still area, pulse on the whole frame, held frames, frame mean luma; the background line; line 9 is by eye).")
+else:
+    print("Rule: /home/smarton/fasth3/private/flash/RULE-add-1633.txt (lines 1-7 of RULE.txt with B = the base arm in the place of served, the background line, the known defects KD; line 9 is by eye).")
 print("Cells are arm/base (B = the base arm). Every line is read per seed: '*' = that seed breaks the threshold against B's value of the same seed. The last column is the row's verdict")
 print("(MISS = 2 or 3 seeds break it; OPEN = too few seeds measured to say) and its three seeds. A rule line is all its rows: the LINES block under the rows has the per-seed read and the verdict of each line, and the arm's.")
 print("n/a = not computed, the reason at the end of its row ('pair not measured' = the case is missing in an arm or its first pass failed: the log).")
 print("First-pass rows decide nothing. The crops and difference videos are opened first.")
 print(f"Tool outputs and log: {R}/ (log/qual.log)\n")
-REQS = [(f"ex4s-{N}-{F}-e", "STREAM REQUEST (hedgehog ex4, first + last picture, 10 s)")]
+REQS = [(REQ, "TEXT REQUEST (scene mo, text only, no start picture, 10 s)" if TEXT else "STREAM REQUEST (hedgehog ex4, first + last picture, 10 s)")]
 for req, title in REQS:
     print(f"== {title}: {req}-s44/42/43")
     if not any(k.startswith(req + "-s") for k in FIRSTP):
@@ -479,10 +517,7 @@ for req, title in REQS:
         for f in (8, 24, 120):
             emit(f"KD luma f{f} vs start picture (dark)", val(req, f"Y{f}"), 1, "ge", 1.0, thr="worse = seed over 1.0 grey darker than B", g="KD luma f8/f24/f120")
     else:
-        if req.startswith("mos"):
-            emit("8 PAN hitch: max step / median", val(req, "max_over_median"), 3, "ratio", 1.25, thr="seed <= 1.25 x B", g="8 PAN")
-            emit("8 PAN background kept_min (bgkept)", val(req, "kept_min"), 3, "ge", 0.02, thr="seed not lower than B by over 0.02", g="8 PAN")
-        pulse(req)
+        textcell(req)
         background(req)
         print("9 NO NEW ARTIFACT BY EYE: n/a [by eye: the pairs, the absdiff and difference videos and the crops named at the end; no number]")
     print()
@@ -505,16 +540,16 @@ if ended:
 elif opened or not LINES or not BG:
     print(f"ARM {SP}: OPEN, not read on enough seeds to say: " + ("; ".join(opened) or "nothing measured") + ".")
 else:
-    print(f"ARM {SP}: no line of this table ends the arm (lines 1-7, the background line, the known defects). Still to read: line 9 by eye, VBench, the gain line.")
+    print(f"ARM {SP}: no line of this table ends the arm ({'the tx10 lines: flicker, pulse, held frames, luma; the background line' if TEXT else 'lines 1-7, the background line, the known defects'}). Still to read: line 9 by eye, VBench, the gain line.")
 print("rows missed, per seed:")
 for s in SEEDS:
     print(f"  seed {s}: " + ("; ".join(MISSED[s]) if MISSED.get(s) else "none of the measured rows"))
-print("\nNot in this table: VBench (fasth3-score only), the largest absolute difference at the tile borders (arm o), the audio's own quality, the TT Console row, the gain line.")
+print("\nNot in this table: VBench (fasth3-score only), the audio's own quality, the TT Console row, the gain line.")
 run = text(f"{R}/log/qual.log").rsplit(" qual start: ", 1)[-1].splitlines()[1:]   # this run's lines only
 fails = [x.strip() for x in run if " FAILED " in x or " skip " in x]
 if fails:
     print("skipped or failed in the log (last 12):\n  " + "\n  ".join(fails[-12:]))
-print("\nFor looking, each seed (pair = base left, arm right; absdiff = |arm - base| x8 of the same frame; page = the pair over its frame-to-frame difference videos; crop sheets 2x, rows start picture / base / arm):")
+print(f"\nFor looking, each seed (pair = base left, arm right; absdiff = |arm - base| x8 of the same frame; page = the pair over its frame-to-frame difference videos; crop sheets 2x, rows {'base / arm' if TEXT else 'start picture / base / arm'}):")
 for req, s in [(r, s) for r, _ in REQS for s in SEEDS]:
     k = f"{req}-s{s}"
     got = [p for p in [f"{R}/look/{k}-pair.mp4", f"{R}/look/{k}-absdiff.mp4", f"{R}/look/{k}-page.mp4", f"{R}/look/{DN}-{k}-diff.mp4", f"{R}/look/{SP}-{k}-diff.mp4"]

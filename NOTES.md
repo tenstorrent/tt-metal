@@ -51,3 +51,31 @@ tt-project/t1633/chain1633.sh a e`, then the FIRST: note from $D/post/SEC-a.txt 
   chain/*.log (the `T1633 pins` lines per arm), STAGE-a.done, STAGE-e.done, POST-a.done, POST-e.done.
 - Left: qual1633.sh for the text cell (tx10 lines of the rule file) and its labels; then touch tt-project/t1633/QUAL-READY
   or run `T1633_CASE=<case> bash qual1633.sh <arm label> <base label>` by hand through fasth3-cpu.
+
+## 06:40 EST: stage a done (gate passed), stage e running, picture rows detached
+
+- Stage a (10 s text, job a1-111331 on yyz2-d30u08, both arms in one job): base 13.846 s a clip (forward
+  2030.3 ms, load1 4.3-4.4), balanced 13.492 s (forward 1973.3 ms, load1 8.2-10.2): saved 0.353 s a clip,
+  57.0 ms a forward. Per seed -0.324 / -0.319 / -0.417 s; decode equal (1.38-1.39 s). `FIRST:` note posted.
+  Files: /home/smarton/fasth3/data/t1633/GATE-a.txt, post/SEC-a.txt, post/RECON-a.json (RECON-a.txt is empty:
+  fasth3-reconcile printed nothing; do the per-step sum by hand from RECON-a.json).
+- Pins in the logs: base to_qkv (4,6,16), ff1 (4,3,16), to_out (6,8,8), fp32 acc on; balanced to_qkv class pin
+  M8 K7 N12 and ff1 class pin M8 K6 N16 on 12x9 with fp32 acc off (rows9216 only; the rows5120 lines stay on the
+  table blocks). ff2 fused op in both arms: 12x8, M6 K4 N8, subblock 2x2, 5 workers a link = the pinned blocking:
+  the fused ff2 pin is what the tip runs, 0 s by identity, no arm.
+- Stage e (first + last, job e1-112107) was sent at 06:21 EST; base process ended rc 0 at 06:34 EST, arm running.
+  Check in GATE-e (post/GATE-e.txt) whether the balanced class pins also apply at rows9728 (first + last rung).
+- qual1633.sh now handles both cells (`T1633_CASE`), helpers flicker1633.py and pulse1633.py (subagent; tx10
+  tested on 1617 clips, fl10 on one seed of 1620). tx10 pulse row: whole-frame measure (pulse1432 finds no still
+  pixels on scene mo), the still amp posted beside it: say so with the table.
+- Detached `qualall1633` (06:39 EST; log and rc in state/runs/6208/): tx10 rows, waits for POST-e.done, fl10
+  rows, then `fasth3-score --list post/vb.list` for a cell whose table says "no line of this table ends the arm".
+  Tables: post/QUAL-fl1633a-vs-fl1633a0.txt, post/QUAL-fl1633e-vs-fl1633e0.txt; pairs under post/<a>-vs-<b>/.
+
+Next step (next run): `ttp detach --check` on chain1633.rc and qualall1633.rc; read GATE-e, SEC-e, both QUAL
+tables (last 25 lines each), look at the pairs (line 9, by eye, a few frames via look1633.py), VBench logs in
+post/vb/. `ROWS` note. If every line holds on both cells: code change (Flash defaults to the balanced pins, off
+key MINIMAX_H3_AGMM_MODE=accurate), a CPU test that fails on the base, -land branch from origin/ltx-rt, ponytail
+review, `ttp checks --target origin/ltx-rt`, `ttp push --detach`, `landed:` note, fasth3-gap-row, note to
+sulphur. Else: table and pairs in the hand-off, split arms (to_qkv alone / ff1 alone) as a follow-up. Then
+FLASH-BEYOND.txt rows 3 and 5, ledger #8560, `ttp obligation receipt o569`, result.json with `message`.
