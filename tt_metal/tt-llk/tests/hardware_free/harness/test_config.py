@@ -37,7 +37,7 @@ import pytest
 from helpers import variant_collapse_check
 from helpers.llk_params import DestSync, PackerReluType, PerfRunType
 from helpers.perf.core import PerfConfig, PerfReport
-from helpers.test_config import BuildMode, TestConfig
+from helpers.test_config import BuildMode, CoverageBuild, TestConfig
 from helpers.test_variant_parameters import (
     COMPRESSED_META,
     DEST_SYNC,
@@ -649,7 +649,7 @@ def build_trisc(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(TestConfig, "TESTS_WORKING_DIR", tmp_path, raising=False)
 
-    def build(variant, build_h, prelude="", use="0", files=(), flags=()):
+    def build(variant, build_h, prelude="", use="0", files=(), flags=(), part=False):
         (tmp_path / "prelude.h").write_text(prelude)
         (tmp_path / "unit.cpp").write_text(
             '#include "prelude.h"\n#include "build.h"\n'
@@ -665,7 +665,11 @@ def build_trisc(tmp_path, monkeypatch):
         command += ["-c", "-x", "c++", "-", "-o", str(elf)]
         config = TestConfig.__new__(TestConfig)
         config.test_name, config.variant_id = "test", variant
-        config._compile_kernel_part_once(command, '#include "unit.cpp"\n')
+        config.coverage_build = CoverageBuild.No
+        if part:
+            config._compile_kernel_part("trisc", command, '#include "unit.cpp"\n')
+        else:
+            config._compile_kernel_part_once(command, '#include "unit.cpp"\n')
         subprocess.run(
             command[:-1] + [str(tmp_path / "fresh.o")],
             cwd=tmp_path,
@@ -768,6 +772,41 @@ def build_trisc(tmp_path, monkeypatch):
         ),
         pytest.param(
             "",
+            lambda v: "constexpr int B = 1 +" + (" \\\n", "  ")[v - 1] + "2;\n"
+            "constexpr int A = __LINE__;",
+            "A",
+            id="line-after-continuation",
+        ),
+        pytest.param(
+            "",
+            lambda v: "constexpr int B = 1 +" + (" \\\n", "  ")[v - 1] + "2;\n"
+            "constexpr int A = __builtin_LINE();",
+            "A",
+            id="builtin-line-after-continuation",
+        ),
+        pytest.param(
+            "#define STR(...) #__VA_ARGS__",
+            "constexpr const char* T = STR(\nconstexpr char P = ')';\n"
+            "constexpr int B = {v};\n);",
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="bracket-in-char-literal",
+        ),
+        pytest.param(
+            "#define STR(...) #__VA_ARGS__",
+            "constexpr const char* T = STR( /* ) */\nconstexpr int Q = 0;\n"
+            "constexpr int B = {v};\n);",
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="bracket-in-comment",
+        ),
+        pytest.param(
+            "",
+            'constexpr const char* T = R"x( )\nconstexpr int Q = 0;\n'
+            'constexpr int B = {v};\n)x";',
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="raw-string-unbalanced",
+        ),
+        pytest.param(
+            "",
             lambda v: f"constexpr int B = {'__COUNTER__' if v == 2 else 0};\n"
             "constexpr int A = __COUNTER__;",
             "A",
@@ -839,3 +878,33 @@ def test_a_constant_no_trisc_uses_reuses_the_trisc(build_trisc, tmp_path):
             variant, f"constexpr int A = {value}; // A\nconstexpr int B = 3;", "", "B"
         )
     assert len(list((tmp_path / "artefacts" / "trisc").glob("*.elf"))) == 1
+
+
+@pytest.mark.parametrize(
+    "mode, options, reuse, reused",
+    [
+        (BuildMode.PRODUCE, "", "1", True),
+        (BuildMode.DEFAULT, "", "1", True),
+        (BuildMode.CONSUME, "", "1", False),
+        (BuildMode.PRODUCE, "-save-temps=obj", "1", False),
+        (BuildMode.PRODUCE, "", "0", False),
+    ],
+)
+def test_reuse_runs_only_where_it_is_on(
+    build_trisc, tmp_path, monkeypatch, mode, options, reuse, reused
+):
+    monkeypatch.delenv("LLK_OBJ_CACHE", raising=False)
+    monkeypatch.setattr(TestConfig, "BUILD_MODE", mode)
+    monkeypatch.setattr(TestConfig, "OPTIONS_ALL", options)
+    monkeypatch.setenv("LLK_TRISC_REUSE", reuse)
+    build_trisc("first", "constexpr int A = 1;", "", "A", part=True)
+    assert any((tmp_path / "artefacts" / "trisc").glob("*.elf")) == reused
+
+
+def test_an_unknown_reuse_value_fails(build_trisc, monkeypatch):
+    monkeypatch.delenv("LLK_OBJ_CACHE", raising=False)
+    monkeypatch.setenv("LLK_TRISC_REUSE", "Check")
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        ValueError, match="LLK_TRISC_REUSE"
+    ):
+        build_trisc("first", "constexpr int A = 1;", "", "A", part=True)

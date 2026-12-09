@@ -1938,6 +1938,8 @@ class TestConfig:
     def _compile_kernel_part(self, name, compile_command, source):
         cache = os.environ.get("LLK_OBJ_CACHE")
         if not cache:
+            if os.environ.get("LLK_TRISC_REUSE", "1") not in ("0", "1", "check"):
+                raise ValueError("LLK_TRISC_REUSE must be 0, 1 or check")
             if (
                 TestConfig.BUILD_MODE in (BuildMode.PRODUCE, BuildMode.DEFAULT)
                 and self.coverage_build == CoverageBuild.No
@@ -2101,7 +2103,13 @@ class TestConfig:
                     if name in names or words[i] & macros.keys():
                         kept.add(i)
                         todo.append(words[i])
-        if 'R"' in header or {"__LINE__", "__COUNTER__"} & seen.union(*words):
+        literal = any(
+            re.search(r"""["']|/\*|\*/""", text)
+            for _, text in constants
+            if not text.lstrip().startswith(("#", "%:"))
+        )
+        lines = {"__LINE__", "__COUNTER__", "__builtin_LINE"} & seen.union(*words)
+        if 'R"' in header or literal or lines:
             fixed += header
         fixed += "".join(
             t if not n or i in kept else "\n" * t.count("\n")
