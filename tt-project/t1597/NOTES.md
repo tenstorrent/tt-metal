@@ -214,3 +214,24 @@ ends 2026-12-23 01:14 EST; its undo is in the ledger entry). Touch only that fol
 - At the wake: as in "Update of 04:03 EST applied" above, with chain1597e's log; a FAILED job: read
   `/home/smarton/fasth3/data/t1597/chain/<tag>.log` and the box's `jobs/<tag>/flash.log` first (last 20 lines, first
   error line), and chips.log for a chip that dropped.
+
+## State at 04:25 EST 12-09 (run 6161, hand-off `waiting`)
+
+- chain1597e ended rc=4: its leaf-build job b1e (broker job 462, 04:16:28-04:18:42 EST) FAILED after 109 s.
+  First error line (`f201:/home/smarton/fasth3-f201/jobs/b1e/flash.log:675`):
+  `TT_THROW: Kernel file models/tt_dit/layers/kernels/aa_snake_reader.cpp doesn't exist in any of the searched paths!`
+  Cause, host side, no chip involved: the build copy `build-f1d42f712847` has no `models/`, and the job ran with
+  `TT_METAL_HOME=$B` and cwd `$O`, so the tree's own kernel sources were not found. Loads before it were warm (35.4 s).
+- Fix: `job1597.sh` exports `TT_METAL_KERNEL_PATH=$W` (the same fix as t1588's job1588.sh). Installed on f201
+  (`bin/job1597.sh`, sha256 prefix 83e090098eab930a on both sides).
+- New in `job1597.sh`: a tasks/ file line `T1597_BUILD=build-<12 hex>` picks the build folder, so the tip tree
+  (`T1597_TREE=tree-2b2e9aef9905`, `T1597_BUILD=build-a29b7b89691c`, `DONE-tip` is on the box) runs on its own build.
+- The exit 6 of job 462 made f201's broker run its own post-job check (hold row 463, reset and fabric check of the
+  broker's own, not ours); it had ended by 04:22 EST. Chips 32 of 32 at 04:22:32 EST, load 9.03.
+- chain1597f (pid 2531114, `T1597_GEN=f`) started 04:22 EST: log `tt-project/state/runs/6161/chain1597f.log`, rc file
+  `tt-project/state/runs/6161/chain1597f.rc`. It submitted b1f (broker job 467) at 04:22:43 EST; then p1f (proof) and
+  q1f (second proof), then `/home/smarton/fasth3/data/t1597/ROWS.txt`.
+- `wake1597.sh` reads run 6161's chain1597f.
+- At the wake: the steps of "Update of 04:03 EST applied" above (ROWS.txt, then READY or the FIRST line). A chain
+  rc=4 or 5 again: read `f201:/home/smarton/fasth3-f201/jobs/<tag>/flash.log` first error line before anything else;
+  a chip that does not read goes to Quad as one line (`ttp note --reply 0c6b9d4c9b94fa3c`), no reset of ours.

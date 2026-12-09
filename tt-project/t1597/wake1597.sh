@@ -1,5 +1,5 @@
 #!/bin/bash
-# t1597: the retry_when probe of the wait on the f201 chain of run 6157: chain1597e (leaf builds, then the proof
+# t1597: the retry_when probe of the wait on the f201 chain of run 6161: chain1597f (leaf builds, then the proof
 # clip as two jobs, then ROWS.txt with both).
 # The chain itself honours other owners of f201: every 2 minutes it reads gate1597.sh check (the holders of f201, the
 # broker's job rows, Quad's processes, sulphur's idle check, all live) and sends nothing and asks for no lock while
@@ -11,9 +11,9 @@
 # exit 0 = the wait is over, 1 = not yet.
 set -uo pipefail
 cd /home/smarton/fasth3/tt-metal || exit 1
-TTP=tt-project/harness/bin/ttp; R=tt-project/state/runs/6157
+TTP=tt-project/harness/bin/ttp; R=tt-project/state/runs/6161
 since=0
-for N in chain1597e; do
+for N in chain1597f; do
   RC=$R/$N.rc; LOG=$R/$N.log
   out=$($TTP detach --check $RC 2>&1); rc=$?
   case $rc in

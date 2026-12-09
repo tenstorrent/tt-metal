@@ -75,6 +75,9 @@ fi
 # another commit's Python tree on the same build (stage1597.sh tree <commit>): a line T1597_TREE=tree-<12 hex> in the tasks/ file
 for l in "${EXTRA[@]}"; do case $l in T1597_TREE=tree-[0-9a-f]*) W=$T/${l#T1597_TREE=} ;; esac; done
 [ -s $W/COMMIT ] || { say "no checkout $W"; fin "REFUSED no tree $W" 0; }
+# a tree whose commit needs a build of its own names it: a line T1597_BUILD=build-<12 hex> in the tasks/ file
+for l in "${EXTRA[@]}"; do case $l in T1597_BUILD=build-[0-9a-f]*) B=$T/${l#T1597_BUILD=} ;; esac; done
+[ -d $B/build_Release/lib ] || { say "no build $B"; fin "REFUSED no build $B" 0; }
 n=$(chips); [ "$n" -ge 32 ] || { say "CHIPS $n of 32: no device job (told to Quad, never reset by us); nothing opened"; fin "REFUSED chips $n of 32" 0; }
 exec 9> $T/job.lock
 flock -n 9 || { say "another FastH3 job holds $T/job.lock; nothing opened"; fin "REFUSED busy job.lock" 0; }
@@ -90,8 +93,10 @@ say "start $JOB: label $LABEL, plan $PLAN, $left s to the deadline, tree $(cut -
 trap 'true' TERM HUP INT
 # the model's switches start from a clean slate (whatever the broker's environment carries), then this job's own
 for v in $(compgen -e | grep -E '^(MINIMAX_H3_|H3_|T1[0-9][0-9][0-9]_|LTX_|TT_DIT_)|^(CI|SLURM_JOB_ID|PYTHONPATH|PYTHONHOME|VIRTUAL_ENV)$'); do unset "$v"; done
+# TT_METAL_KERNEL_PATH: the build copy has no models/, the tree's own kernels (models/tt_dit/.../kernels/*.cpp) are in $W
+# (job 462, b1e, failed on aa_snake_reader.cpp without it; the same fix as t1588's)
 export PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
-  LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
+  LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B TT_METAL_KERNEL_PATH=$W PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
   HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit \
   MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 MINIMAX_H3_FLASH_PATH=$T/models/flash MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 \
