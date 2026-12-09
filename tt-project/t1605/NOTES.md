@@ -32,3 +32,16 @@ See the end of this file (updated at each checkpoint).
   and at host load 31-44, so no seconds row under load 16 can be taken now.
 - Next step: read rows.json, write `/home/smarton/fasth3/private/sol-vs-flash/TABLE.txt`, hand off done with the
   table as the chat message and a `continue:` follow-up for the quiet-box seconds batch on a READY lane.
+
+## 02:14 EST 12-09 (run 6067)
+- Fixed the author's-length mapping: Flash at the author's lengths is text 73728 (`flashon-x1574t`, job 371) and start
+  picture 75776 (`flashld-t1574`, job 351). Job 377 (`flashld-s1574b2`, 74752 / 76288) is task 1574's spread arm; its rows
+  stay in rows.json as `flash-spread/*`, its private files are renamed `flash-spread-*`. The step-1 table's "76288" is wrong.
+- Detached, run 6067: `measure1605b` (phases 1-2 done, 8 pairs made; bgstab phase running), `vb1605` (12 text clips on
+  yyz2-c31u02 through fasth3-score --list /home/smarton/fasth3/data/t1605/vb.list; VB lines in /home/smarton/fasth3/data/t1605/vb/*.log).
+- Seconds with stage split: 8-step arms from /home/smarton/fasth3/private/h3-warm-seconds/SPLIT-hyperflow.txt (task 1586);
+  Flash from /home/smarton/fasth3/data/t1526/tip1574/TIME-1574.txt (served text 14.73 = enc 0.07 + f1 2.19 + 5 x 2.11 +
+  audio 0.06 + decode 1.79 + residue 0.09; 73728 text 14.34 = 0.07 + 2.13 + 5 x 2.04 + 0.06 + 1.79 + 0.08).
+- No lane READY at 02:10 EST, blx04 paused and at load 33-43: no quiet-box seconds batch started.
+- Next: read rows.json (flash-authorlen pic rows, bg), write /home/smarton/fasth3/private/sol-vs-flash/TABLE.txt, ROWS note,
+  obligation receipt, result.json with the table as `message`; follow-up `continue:` for the quiet-box seconds batch.

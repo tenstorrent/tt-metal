@@ -25,13 +25,16 @@ X264 = ("-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params "
         "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframes=0:mbtree=0 -r 24").split()
 STACK = ("[%d:v]split[a%d][b%d];[a%d]format=yuv420p[c%d];[b%d]format=gbrp,tblend=all_mode=difference,"
          "lutrgb=r=min(val*8\\,255):g=min(val*8\\,255):b=min(val*8\\,255),format=yuv420p[d%d];[c%d][d%d]vstack=inputs=2")
-# arm -> (folder, start-picture stem, text stem); {s} is the seed
+# arm -> (start-picture folder, start-picture stem, text folder, text stem); {s} is the seed.
+# Flash at the author's padded lengths (task 1574): text 73728 (job 371, head d055588528e0), start picture 75776
+# (job 351, tree 14036f3c9c2f). Job 377's clips (74752 / 76288, task 1574's spread arm) stay in rows.json as flash-spread.
+H1, H2, F = D / "t1586/out/splithf1", D / "t1586/out/splithf2", D / "t1526/out"
 ARMS = {
-    "hf8-served": (D / "t1586/out/splithf1", "splithf1-hex4s-n243-f8-a-s{s}-armS", "splithf1-hmos-n243-f8-t-s{s}-armS"),
-    "hf8-lowres": (D / "t1586/out/splithf1", "splithf1-hex4s-n243-f8-a-s{s}-armL", "splithf1-hmos-n243-f8-t-s{s}-armL"),
-    "hf8-sol": (D / "t1586/out/splithf2", "splithf2-hex4s-n243-f8-a-s{s}-armA", "splithf2-hmos-n243-f8-t-s{s}-armA"),
-    "flash-served": (D / "t1526/out/flashon-b21574", "flashon-b21574-ex4s-n243-f6-a-s{s}", "flashon-b21574-mos-n243-f6-t-s{s}"),
-    "flash-authorlen": (D / "t1526/out/flashld-s1574b2", "flashld-s1574b2-ex4s-n243-f6-a-s{s}", "flashld-s1574b2-mos-n243-f6-t-s{s}"),
+    "hf8-served": (H1, "splithf1-hex4s-n243-f8-a-s{s}-armS", H1, "splithf1-hmos-n243-f8-t-s{s}-armS"),
+    "hf8-lowres": (H1, "splithf1-hex4s-n243-f8-a-s{s}-armL", H1, "splithf1-hmos-n243-f8-t-s{s}-armL"),
+    "hf8-sol": (H2, "splithf2-hex4s-n243-f8-a-s{s}-armA", H2, "splithf2-hmos-n243-f8-t-s{s}-armA"),
+    "flash-served": (F / "flashon-b21574", "flashon-b21574-ex4s-n243-f6-a-s{s}", F / "flashon-b21574", "flashon-b21574-mos-n243-f6-t-s{s}"),
+    "flash-authorlen": (F / "flashld-t1574", "flashld-t1574-ex4s-n243-f6-a-s{s}", F / "flashon-x1574t", "flashon-x1574t-mos-n243-f6-t-s{s}"),
 }
 REF = "hf8-served"
 SEEDS = {"pic": [44, 42, 43], "text": [42, 43, 44]}
@@ -112,14 +115,14 @@ def main():
         tmp.rename(cache)
 
     # 1. one encode + first.py + colour over difference
-    for kind, idx in (("pic", 1), ("text", 2)):
+    for kind, idx in (("pic", 0), ("text", 2)):
         for seed in SEEDS[kind]:
             for arm, spec in ARMS.items():
                 key = "%s/%s/s%d" % (arm, kind, seed)
-                stem = spec[idx].format(s=seed)
+                folder, stem = spec[idx], spec[idx + 1].format(s=seed)
                 row = rows.setdefault(key, {})
-                row.update(arm=arm, kind=kind, seed=seed, stem=stem, **record(spec[0], stem))
-                clip = crf17(spec[0], stem)
+                row.update(arm=arm, kind=kind, seed=seed, stem=stem, **record(folder, stem))
+                clip = crf17(folder, stem)
                 if clip is None:
                     row["clip"] = None
                     save()
@@ -132,6 +135,12 @@ def main():
                     row["look"] = str(look) if look else None
                 save()
                 print("ROW", key, (row.get("first") or {}).get("line", "")[-150:], flush=True)
+    vb = ROOT / "vb.list"
+    (ROOT / "vb").mkdir(exist_ok=True)
+    vb.write_text("".join("%s vb1605-%s %s %s\n" % (r["clip"], r["stem"], "subject_consistency,background_consistency,imaging_quality",
+                                                    ROOT / "vb" / (r["stem"] + ".log"))
+                          for k, r in sorted(rows.items()) if r["kind"] == "text" and r["arm"] in ARMS and r.get("clip")))
+    print("VBLIST", vb, flush=True)
     # 2. pairs against the 8-step as served (left) on the first seed of each clip, colour over difference
     for kind in ("pic", "text"):
         seed = SEEDS[kind][0]
@@ -147,9 +156,9 @@ def main():
             print("PAIR", out.name, bool(pair), flush=True)
     # 3. background stability against the 8-step as served, same seed
     todo = []
-    for key, row in sorted(rows.items()):
+    for key, row in sorted(rows.items(), key=lambda kv: (kv[1]["seed"] != SEEDS[kv[1]["kind"]][0], kv[0])):
         ref = rows.get("%s/%s/s%d" % (REF, row["kind"], row["seed"]), {}).get("clip")
-        if row["arm"] != REF and ref and row.get("clip") and "bg" not in row:
+        if row["arm"] in ARMS and row["arm"] != REF and ref and row.get("clip") and "bg" not in row:
             todo.append((key, ref, row["clip"]))
     for key, ref, clip in todo:
         label = key.replace("/", "_")
