@@ -71,6 +71,12 @@ def test_expected_rows_are_the_rows_of_the_sparse_chunks():
     assert ts.expected_rows(a) == list(range(16383))
     assert ts.expected_rows(b) == list(range(1024, 16383))  # the 1024 dense chunk runs plain dense attention
     assert ts.expected_rows([1024, 1024]) == []
+    assert ts.expected_rows([2051]) == [] and ts.expected_rows([2052]) == list(
+        range(2052)
+    )  # the dense regime ends at DENSE_CTX = 2051
+    assert ts.expected_rows([1024, 1028]) == list(
+        range(1024, 2052)
+    )  # a chunk that ENDS beyond 2051 runs the sparse regime, dense rows included
 
 
 def _blocks_for(plan_rows, u, p0, cap, n, a=0):
@@ -92,6 +98,16 @@ def test_rows_sets_keep_real_rows_and_positions_above_16_bits():
             got[u, p0 + i], _row(p0 + i)
         )  # sorted, lane base removed, sentinels dropped, nothing wrapped
     assert got[u, p0].max() > 65535
+
+
+def test_rows_sets_drop_the_sentinel_of_a_signed_index_tensor():
+    """ttnn.to_torch hands the uint32 index rows back as int32: the sentinel 0xFFFFFFFF reads as -1 and must still be dropped."""
+    cap, u, p0 = 33024, 1, 28672
+    ((blk, ix),) = _blocks_for(range(32), u, p0, cap, 32)
+    got = ts.rows_sets(u, p0, 32, cap, [(blk, (ix - (ix >> 31 << 32)).to(torch.int32))])
+    assert sorted(got) == [(u, p0 + i) for i in range(32)]
+    for i in range(32):
+        assert np.array_equal(got[u, p0 + i], _row(p0 + i))  # the -1 padding is gone, nothing else changed
 
 
 def test_rows_sets_second_sub_block_offsets_the_rows():
@@ -157,10 +173,17 @@ def test_compare_sets_is_exact_row_by_row_across_plans():
 def test_compare_sets_jaccard_of_one_swapped_block():
     p = 9000
     x = _row(p).astype(np.uint32)
-    y = np.sort(np.concatenate([x[x >= 4], np.arange(4, dtype=np.uint32)])) if x[0] >= 4 else x
+    y = np.sort(
+        np.concatenate([x[4:], np.arange(4, dtype=np.uint32)])
+    )  # the first selected block (4 tokens) swapped for block 0
     plan = [p + 1]
     got = ts.compare_sets(plan, 0, {(0, p): x}, plan, 0, {(0, p): y})
-    assert got["n_common"] == 1 and got["exact_frac_all"] == 0.0 and 0.99 < got["mean_jaccard"] < 1.0
+    assert got["n_common"] == 1 and got["exact_frac_all"] == 0.0
+    inter = np.intersect1d(x, y).size
+    assert (inter, x.size, y.size) == (x.size - 4, x.size, x.size)
+    assert got["mean_jaccard"] == pytest.approx(
+        inter / (x.size + y.size - inter), abs=1e-6
+    )  # |A n B| / |A u B|, not |A n B| / |A|
 
 
 def test_pcc_streams_like_a_one_shot_correlation():
