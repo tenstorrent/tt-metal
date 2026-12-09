@@ -111,6 +111,26 @@ def test_glm54_runs_the_moe_block_as_glm53(monkeypatch):
     assert moe_impl_of(GLM53Config) == "block"
 
 
+# The device tests' reduced config is a class no adapter declares, so its models name GLM-5.4's MoE (GLM54_MOE_IMPL)
+# and open at the runner's payload for it: the MoE block at GLM-5.3's split row, half a 6144-wide bf16 row plus the
+# combine's 32 B trailer, 64-B aligned (6144 + 32 -> 6208 B).
+def test_glm54_reduced_config_runs_the_production_moe(monkeypatch):
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
+    from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
+    from models.demos.deepseek_v3_d_p.tests.glm54_weights import GLM54_MOE_IMPL, GLM54ReducedConfig
+    from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled, moe_block_fabric_payload_size, moe_impl_of
+
+    monkeypatch.delenv("MOE_IMPL", raising=False)
+    monkeypatch.delenv("MOE_BLOCK_SPLIT_ROWS", raising=False)
+    assert GLM54_MOE_IMPL == moe_impl_of(GLM54Config) == "block"
+    assert moe_impl_of(GLM54ReducedConfig) == "ttmoe"  # (the fallback the tests' moe_impl overrides)
+    assert moe_block_enabled(GLM54ReducedConfig, GLM54_MOE_IMPL)
+    # the runner's payload (prefill_runner._FABRIC_PAYLOAD_SIZE), the tests' meshes' and the reduced models' agree
+    runner = moe_block_fabric_payload_size(GLM54Adapter.model_config, GLM54Adapter().fabric_payload_size())
+    reduced = moe_block_fabric_payload_size(GLM54ReducedConfig, 0, GLM54_MOE_IMPL)
+    assert model_fabric_payload("glm_5_4") == runner == reduced == 6208
+
+
 def test_adapter_gates_are_the_synthetic_seed_gates():
     from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED, synthetic_gates
 

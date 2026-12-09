@@ -52,7 +52,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4 import (
     pass1_indices,
 )
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.loop import ffn_weight_kwargs, mla_weights_with_indexer
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import (
     BARS,
     LAYER0_GAIN_GAP,
@@ -71,12 +71,13 @@ from models.demos.deepseek_v3_d_p.tests.glm54.stack_floor import (
     step_names,
     teacher_forced,
 )
-from models.demos.deepseek_v3_d_p.tests.glm54_weights import GLM54ReducedConfig
+from models.demos.deepseek_v3_d_p.tests.glm54_weights import GLM54_MOE_IMPL, GLM54ReducedConfig
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
@@ -211,6 +212,7 @@ def _build(mesh_device, device_params, num_links, config, weights, max_seq: int)
         mesh_device=mesh_device,
         config=config,
         model_cfg=GLM54ReducedConfig,
+        moe_impl=GLM54_MOE_IMPL,
         state_dict={**weights.state_dict, "loop_gates": weights.gates},
         num_layers=n,
         seq_len=CHUNK,
@@ -329,7 +331,7 @@ def loop_accuracy(config, weights, dev: dict) -> list[str]:
         pytest.param(
             (8, 4),
             torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM54ReducedConfig), l1_small_size=GLM53Adapter.l1_small_size
+                fabric_payload_size=model_fabric_payload("glm_5_4"), l1_small_size=GLM54Adapter.l1_small_size
             ),
             2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),

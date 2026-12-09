@@ -45,9 +45,10 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import damp_gate_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule, stage_indexer_types
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
+    GLM54_MOE_IMPL,
     GLM54ReducedConfig,
     glm54_reduced_config,
     glm54_tier1_weights,
@@ -150,6 +151,7 @@ class _Rig:
                 capacity_factor=8,
                 gate_fallback_mode=GateComputeMode.DEVICE_FP32,
                 model_cfg=GLM54ReducedConfig,
+                moe_impl=GLM54_MOE_IMPL,
                 routing_use_l1_small_for_semaphores=GLM53Adapter.routing_use_l1_small_for_semaphores,
                 sparse_kv_cache_format=FORMAT,
                 use_trace=use_trace,
@@ -230,7 +232,7 @@ def _record(rt, slot, start, end):
         pytest.param(
             (8, 4),
             torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM54ReducedConfig), l1_small_size=GLM54Adapter.l1_small_size
+                fabric_payload_size=model_fabric_payload("glm_5_4"), l1_small_size=GLM54Adapter.l1_small_size
             ),
             2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
