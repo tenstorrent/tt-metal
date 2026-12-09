@@ -16,14 +16,6 @@ _LAZY = {
     "KVLatent": "attention",
     "ml4_attention": "attention",
     "ml4_attention_state": "attention",
-    "ml4_dense_ffn": "ffn",
-    "ml4_final_logits": "ffn",
-    "ml4_moe": "ffn",
-    "ml4_route": "ffn",
-    "LayerResult": "block",
-    "ml4_decoder_layer": "block",
-    "ml4_decoder_layer_state": "block",
-    "ml4_layer_streamed_forward": "block",
 }
 
 __all__ = ["ML4Dims", *_LAZY]
