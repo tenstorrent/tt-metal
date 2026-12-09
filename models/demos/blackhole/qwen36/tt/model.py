@@ -11,16 +11,16 @@ import os
 
 import torch
 from loguru import logger
+from models.common.rmsnorm import RMSNorm
+from models.tt_transformers.tt.common import Mode, get_block_size, num_blocks_in_seq
 from tqdm import tqdm
 from ttnn.tools import trace_allocation_tracker
 
 import ttnn
-from models.common.rmsnorm import RMSNorm
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.layer import Qwen36DecoderLayer
 from models.demos.blackhole.qwen36.tt.model_config import Qwen36ModelArgs
 from models.demos.blackhole.qwen36.tt.rope import Qwen36RoPESetup
-from models.tt_transformers.tt.common import Mode, get_block_size, num_blocks_in_seq
 
 
 def spec_kv_write_conflicts(page_tables, positions, T, block_size):
@@ -3253,8 +3253,8 @@ class Qwen36Model:
         # The chunk-replay loops + the masked tail then slice this sequence-indexed table by chunk
         # position, and decode offsets by the stored rope_delta. (The num_full==0 short path below
         # re-stages it inside prefill_masked_bucket; that is idempotent.)
-        self._build_request_rope(token_ids[:, :actual_len], vision_tokens)
         self._check_vision_row_count(token_ids[:, :actual_len], vision_tokens)
+        self._build_request_rope(token_ids[:, :actual_len], vision_tokens)
 
         # Short prompt (no full chunks): route the whole prompt through the SAME masked
         # fixed-bucket path the long-prompt tail uses. chunk_start=0 makes prefill_masked_bucket

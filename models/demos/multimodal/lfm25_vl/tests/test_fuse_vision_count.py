@@ -79,3 +79,14 @@ def test_count_check_can_be_skipped_for_a_partial_prompt(e2e_cls):
     # Only checks that the count guard is skipped; which feature rows a partial prompt receives is not asserted here.
     out = _fuse(e2e_cls, tokens, torch.arange(12, dtype=torch.float32).reshape(3, 4) + 1, check_counts=False)
     assert out.shape == (1, 4, 4)
+
+
+def test_warmup_can_encode_image_rows_without_text_placeholders(e2e_cls):
+    rows = torch.ones(1, 3, 4)
+    pixels = torch.zeros(1, 3, 32, 32)
+    encode_image = mock.Mock(return_value=rows)
+    model = object.__new__(e2e_cls)
+    model.encode_vision_embeddings_from_pixels = encode_image
+    actual = e2e_cls.prepare_prefill_vision_embeddings(model, 1, pixel_values=[pixels])
+    torch.testing.assert_close(actual, rows)
+    assert encode_image.call_args.args[0] is pixels
