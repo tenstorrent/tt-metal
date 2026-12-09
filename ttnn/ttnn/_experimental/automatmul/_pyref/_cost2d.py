@@ -563,12 +563,19 @@ def pack_sub_cycles(tiles, dst16=False):
     return tab[max(1, min(max(tab), tiles))]
 
 
+def cmo_enabled():
+    """CMO debug hook AMM_DEBUG=CMO=0 (C++ and _pyref): the price before CMO, A / B only."""
+    from . import _debug
+    return _debug.get("CMO") != "0"
+
+
 def sub_cycles(dtype, sh, sw, fid, w_tb, kdepth, dst16=False):
     """CMO (DESIGN.md 2.32): one subblock's period in the kernel's steady state. Math and pack overlap through the two
     Dst halves (half sync), so the period is the slower of the math (sh sw kdepth pairs at pair_cycles: unpack or
     MVMUL bound, plus its per-call cost) and the pack thread (pack_sub_cycles). At few K tiles per block the pack
     binds: 1x2 at 1 K tile 111 vs 80 math, 1x3 151 vs 112, 1x4 192 vs 144."""
-    return max(sh * sw * kdepth * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth), pack_sub_cycles(sh * sw, dst16))
+    m = sh * sw * kdepth * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth)
+    return max(m, pack_sub_cycles(sh * sw, dst16)) if cmo_enabled() else m
 
 
 def eff_pair_cycles(dtype, sh, sw, fid, w_tb, kdepth, dst16=False):
@@ -582,6 +589,8 @@ def handshake_cycles(dtype, sh, sw, fid, w_tb, kdepth, nsub, dst16=False):
     the next block. The pops run while the subblocks still in flight drain: 2 periods when the math binds (the math's
     current subblock and the unpacker's queued one), 4 when the pack binds (also the two committed Dst halves);
     only the pops beyond that window delay the next block. c_blk keeps the drain-and-restart itself."""
+    if not cmo_enabled():
+        return 0.0
     M = sh * sw * kdepth * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth)
     P = pack_sub_cycles(sh * sw, dst16)
     T = max(M, P)

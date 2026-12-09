@@ -6,6 +6,7 @@
 // cpp-op/parity (cost trace replay of estimate / lower_bound / candidates / plan).
 
 #include "cost2d.hpp"
+#include "../amm_debug.hpp"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -154,10 +155,13 @@ double pack_sub_cycles(int64_t tiles, bool dst16) {
 }
 
 // CMO: one subblock's steady-state period: the slower of the math (pair_cycles per pair) and the pack thread
+// CMO debug hook AMM_DEBUG=CMO=0 (C++ and _pyref): the price before CMO (math only per subblock, no handshake), A / B only
+bool cmo_enabled() { return debug::get_or("CMO", "") != "0"; }
+
 double sub_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth,
                   bool dst16) {
-    return std::max(double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth),
-                    pack_sub_cycles(sh * sw, dst16));
+    const double m = double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth);
+    return cmo_enabled() ? std::max(m, pack_sub_cycles(sh * sw, dst16)) : m;
 }
 
 double eff_pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
@@ -169,6 +173,9 @@ double eff_pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const s
 // of the subblocks still in flight (2 periods math-bound, 4 pack-bound) delay the next block
 double handshake_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
                         int64_t kdepth, int64_t nsub, bool dst16) {
+    if (!cmo_enabled()) {
+        return 0.0;
+    }
     const double M = double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth);
     const double P = pack_sub_cycles(sh * sw, dst16);
     const double T = std::max(M, P);
