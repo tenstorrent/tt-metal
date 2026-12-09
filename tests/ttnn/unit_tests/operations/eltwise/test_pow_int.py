@@ -116,6 +116,7 @@ LLK_ASSERT_KERNEL_CONFIG_SIZE = 100 * 1024
 def llk_assert_device_params():
     if not is_llk_assert_enabled():
         return {}
+    # These size the device that is about to open, so there is no device to ask yet.
     return {"worker_l1_size": ttnn.device.get_max_worker_l1_unreserved_size() - LLK_ASSERT_KERNEL_CONFIG_SIZE}
 
 
