@@ -27,7 +27,7 @@ _MGD_WARNING = """
 
   Common MGD files (relative to $TT_METAL_HOME):
       tt-train/configs/mgd/bh_1_8_line_line.textproto
-      tt-train/configs/mgd/bh_galaxy_8_4_torus_x.textproto
+      tt-train/configs/mgd/bh_galaxy_4_8_ring_ring.textproto
 
   See: https://github.com/tenstorrent/tt-metal/blob/main/tt-train/docs/DISTRIBUTED_TRAINING.md#setting-mgd-files-via-environment-variable
 ================================================================================

@@ -215,7 +215,7 @@ Common MGD files (relative to `$TT_METAL_HOME`):
 | Topology | MGD file |
 |----------|----------|
 | LoudBox 1×8 | `tt-train/configs/mgd/bh_1_8_line_line.textproto` |
-| Galaxy 8×4 | `tt-train/configs/mgd/bh_galaxy_8_4_torus_x.textproto` |
+| Galaxy 4×8 | `tt-train/configs/mgd/bh_galaxy_4_8_ring_ring.textproto` |
 
 If `TT_MESH_GRAPH_DESC_PATH` is **not** set, `enable_fabric` will attempt
 automatic selection for 8 or 32 devices, but this may not match your hardware.
