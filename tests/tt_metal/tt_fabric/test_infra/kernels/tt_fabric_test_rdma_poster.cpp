@@ -7,17 +7,23 @@
 // write barrier, then the channel's `produced` count. The service polls only its own L1, so it cannot tell the two
 // posters apart.
 //
-// Schedule: `burst` requests at the start of every `burst_period`-th lap, for `laps` laps; with a gate, only in laps
-// where (lap / gate_block) is odd. Laps follow a beacon (a paced stream sender's live lap count, read over the NoC), as
-// the host poster does, or the kernel's own clock when there is no beacon.
+// Schedule: `burst` requests in every `burst_period`-th lap, for `laps` laps; with a gate, only in laps where
+// (lap / gate_block) is odd. Laps follow a beacon (a paced stream sender on this chip: its live count of laps started,
+// read over the NoC), as the host poster does, or the kernel's own clock when there is no beacon. Lap k's burst is due
+// at lap k's start on the lap grid (origin: when the beacon first shows lap 0 started; same chip, same clock) plus a
+// phase offset (k mod phases) x phase_step, so bursts sample every part of the model's lap (exp 09 phase B).
+// Gate cutoff (with a beacon and a gate): a burst whose ON block has already ended when it comes due is not posted;
+// one marker request (16 B, carrying the whole burst's counter increment) goes in its place, so the receiver's counter
+// and per-burst stamps stay aligned with the schedule. Marker bursts are flagged in the results.
 //
 // Must run on the NoC whose NIU on the service core is in stream mode (the routers' credit NoC): the queue is addressed
 // at its plain L1 address, which on a DRAM core's NOC2AXI NIU would be GDDR (host_rdma.hpp, DevicePostingChannel).
 //
 // Runtime args: {local args address, result buffer address, scratch address (64 B aligned)}.
 // Local args: POSTER_ARG_WORDS words (kernels/tt_fabric_test_pattern.hpp).
-// Results: status; word count = requests posted; delivery-stamp header word 0 = bursts posted, data = each burst's post
-// time (wall clock low word).
+// Results: status; word count = requests posted (markers included); delivery-stamp header word 0 = bursts posted,
+// word 1 = marker bursts; data = each burst's post time (wall clock low word), and from POSTER_MARKER_FLAGS_OFFSET one
+// word per burst, 1 for a marker.
 
 #include <cstddef>
 #include <cstdint>
@@ -57,9 +63,17 @@ void kernel_main() {
 
     // The encoded request at the scratch base (a 64 B queue slot's worth), then one word for remote reads.
     auto* request = reinterpret_cast<tt_l1_ptr uint32_t*>(scratch_address);
+    const uint32_t phases = args[11];
+    const uint32_t phase_step = args[12];
     for (uint32_t i = 0; i < POSTER_REQUEST_WORDS; i++) {
-        request[i] = args[11 + i];
+        request[i] = args[POSTER_REQUEST_ARG_INDEX + i];
     }
+    // The marker request (gate cutoff): the same request with a 16 B payload and the whole burst's increment.
+    const uint32_t marker_address = scratch_address + 2 * sizeof(sabi::Request);
+    auto* marker = reinterpret_cast<tt_l1_ptr sabi::Request*>(marker_address);
+    *marker = *reinterpret_cast<const tt_l1_ptr sabi::Request*>(scratch_address);
+    marker->size = 16;
+    marker->completion_inc = marker->completion_inc * burst;
     // A NoC read lands at the same offset within a 16 B block as its source, so the landing word follows the source's
     // low address bits (exp 09: reading `consumed`, at offset 8, into an aligned word returned `active`).
     const uint32_t read_block_address = scratch_address + sizeof(sabi::Request);
@@ -78,11 +92,33 @@ void kernel_main() {
 
     auto* stamp_header = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(result_buffer_address) + DLOG_BASE_WORD_INDEX;
     auto* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(result_buffer_address) + DLOG_DATA_WORD_INDEX;
+    auto* marker_flags = stamps + POSTER_MARKER_FLAGS_OFFSET;
 
     uint32_t produced = 0;
     uint32_t consumed = 0;
     uint32_t bursts = 0;
-    const uint32_t start = get_timestamp_32b();
+    uint32_t markers = 0;
+    // Queues `count` copies of the request at `source` (64 B each) and publishes them. A run longer than the queue
+    // publishes what is queued before waiting for room, so the service can drain it.
+    const auto post_requests = [&](uint32_t source, uint32_t count) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (produced - consumed >= sabi::QUEUE_DEPTH) {
+                noc_async_write_barrier();
+                noc_inline_dw_write(produced_noc, produced);
+                while (produced - consumed >= sabi::QUEUE_DEPTH) {
+                    consumed = read_remote(consumed_noc);
+                }
+            }
+            noc_async_write(
+                source, queue_base + (produced % sabi::QUEUE_DEPTH) * sizeof(sabi::Request), sizeof(sabi::Request));
+            produced++;
+        }
+        // The requests land before the count that publishes them.
+        noc_async_write_barrier();
+        noc_inline_dw_write(produced_noc, produced);
+    };
+    // Lap grid origin: lap 0's start (with a beacon, when it first shows lap 0 started; the read adds well under 1 us).
+    uint32_t grid_origin = get_timestamp_32b();
     for (uint32_t lap = 0; lap < laps; lap++) {
         // Lap `lap` begins once the beacon sender has started its lap `lap` (its laps-started count exceeds `lap`;
         // lap 0 included, so nothing is posted before the model runs), or at its point on the kernel's own grid.
@@ -92,41 +128,41 @@ void kernel_main() {
                 while (get_timestamp_32b() - t < 256) {
                 }
             }
-        } else {
-            while (static_cast<int32_t>(get_timestamp_32b() - (start + lap * lap_period)) < 0) {
+            if (lap == 0) {
+                grid_origin = get_timestamp_32b();
             }
         }
         if (lap % burst_period != 0 || (gate_block != 0 && ((lap / gate_block) & 1u) == 0)) {
             continue;
         }
-        const uint32_t post_time = get_timestamp_32b();
-        for (uint32_t i = 0; i < burst; i++) {
-            if (produced - consumed >= sabi::QUEUE_DEPTH) {
-                // A burst longer than the queue: publish what is queued so the service can drain it, then wait for
-                // room (without this, a burst > QUEUE_DEPTH waits forever on requests the service cannot see).
-                noc_async_write_barrier();
-                noc_inline_dw_write(produced_noc, produced);
-                while (produced - consumed >= sabi::QUEUE_DEPTH) {
-                    consumed = read_remote(consumed_noc);
-                }
+        // Gate cutoff: the beacon sender's current lap (laps started - 1) is past this burst's ON block.
+        if (beacon_addr != 0 && gate_block != 0 && (read_remote(beacon_noc) - 1) / gate_block != lap / gate_block) {
+            const uint32_t post_time = get_timestamp_32b();
+            post_requests(marker_address, 1);
+            if (bursts < POSTER_MARKER_FLAGS_OFFSET) {
+                stamps[bursts] = post_time;
+                marker_flags[bursts] = 1;
             }
-            noc_async_write(
-                scratch_address,
-                queue_base + (produced % sabi::QUEUE_DEPTH) * sizeof(sabi::Request),
-                sizeof(sabi::Request));
-            produced++;
+            bursts++;
+            markers++;
+            continue;
         }
-        // The requests land before the count that publishes them.
-        noc_async_write_barrier();
-        noc_inline_dw_write(produced_noc, produced);
-        if (bursts < DLOG_DATA_CAPACITY) {
+        // Due at the lap's start on the grid plus its phase offset (32-bit wrap-safe: a run is < 2^31 cycles).
+        const uint32_t due = grid_origin + lap * lap_period + (lap % phases) * phase_step;
+        while (static_cast<int32_t>(get_timestamp_32b() - due) < 0) {
+        }
+        const uint32_t post_time = get_timestamp_32b();
+        post_requests(scratch_address, burst);
+        if (bursts < POSTER_MARKER_FLAGS_OFFSET) {
             stamps[bursts] = post_time;
+            marker_flags[bursts] = 0;
         }
         bursts++;
     }
     noc_async_full_barrier();
 
     stamp_header[0] = bursts;
+    stamp_header[1] = markers;
     results[TT_FABRIC_WORD_CNT_INDEX] = produced;
     results[TT_FABRIC_STATUS_INDEX] = TT_FABRIC_STATUS_PASS;
 }

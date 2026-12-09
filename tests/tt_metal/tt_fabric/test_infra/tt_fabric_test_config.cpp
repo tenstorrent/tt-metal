@@ -192,6 +192,8 @@ ParsedTrafficPatternConfig YamlConfigParser::parse_traffic_pattern_config(const 
                 schedule.burst_period = parse_scalar<uint32_t>(field.second);
             } else if (key == "gate_block") {
                 schedule.gate_block = parse_scalar<uint32_t>(field.second);
+            } else if (key == "phases") {
+                schedule.phases = parse_scalar<uint32_t>(field.second);
             } else if (key == "service_core") {
                 const auto xy = field.second.as<std::vector<uint32_t>>();
                 TT_FATAL(xy.size() == 2, "'schedule.service_core' is a Tensix logical core [x, y]");
@@ -204,6 +206,18 @@ ParsedTrafficPatternConfig YamlConfigParser::parse_traffic_pattern_config(const 
             schedule.laps > 0 && schedule.lap_period > 0 && schedule.burst > 0 && schedule.burst_period > 0,
             "'schedule' needs laps, lap_period, burst and burst_period of at least 1");
         TT_FATAL(schedule.bursts() > 0, "'schedule' posts no burst in its {} laps", schedule.laps);
+        TT_FATAL(
+            schedule.phases >= 1 && schedule.phases <= schedule.lap_period,
+            "'schedule.phases' is between 1 and lap_period, got {}",
+            schedule.phases);
+        TT_FATAL(
+            schedule.phases == 1 || schedule.poster == RdmaPoster::Tensix,
+            "'schedule.phases' > 1 needs the Tensix poster (the host cannot place sub-lap offsets)");
+        TT_FATAL(
+            static_cast<uint64_t>(schedule.laps) * schedule.lap_period < (1ull << 31),
+            "'schedule' runs {} x {} cycles: the poster's 32-bit lap grid needs under 2^31",
+            schedule.laps,
+            schedule.lap_period);
         config.rdma_schedule = schedule;
         config.num_packets = schedule.bursts() * schedule.burst;
     }

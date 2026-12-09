@@ -478,21 +478,30 @@ void TestContext::report_delivery_stamps() {
                 sender_memory_map_.get_result_buffer_size());
             const auto& words = data.at(core);
             const uint32_t bursts = words[tt::tt_fabric::fabric_tests::DLOG_BASE_WORD_INDEX];
+            const uint32_t markers = words[tt::tt_fabric::fabric_tests::DLOG_BASE_WORD_INDEX + 1];
             std::string posts;
-            for (uint32_t k = 0; k < std::min(bursts, tt::tt_fabric::fabric_tests::DLOG_DATA_CAPACITY); k++) {
-                posts +=
-                    (k == 0 ? "" : ",") + std::to_string(words[tt::tt_fabric::fabric_tests::DLOG_DATA_WORD_INDEX + k]);
+            std::string marker_bursts;
+            for (uint32_t k = 0; k < std::min(bursts, tt::tt_fabric::fabric_tests::POSTER_MARKER_FLAGS_OFFSET); k++) {
+                const uint32_t data = tt::tt_fabric::fabric_tests::DLOG_DATA_WORD_INDEX + k;
+                posts += (k == 0 ? "" : ",") + std::to_string(words[data]);
+                if (words[data + tt::tt_fabric::fabric_tests::POSTER_MARKER_FLAGS_OFFSET] != 0) {
+                    marker_bursts += (marker_bursts.empty() ? "" : ",") + std::to_string(k);
+                }
             }
             log_info(
                 tt::LogTest,
-                "PLOGT device={} core={} flow={} bursts={} burst={} posted={} post={}",
+                "PLOGT device={} core={} flow={} bursts={} burst={} posted={} post={} markers={} marker_bursts={} "
+                "phases={}",
                 test_device.get_node_id(),
                 core,
                 stimulus.flows_[0].flow_uid,
                 bursts,
                 stimulus.flows_[0].schedule->burst,
                 words[TT_FABRIC_WORD_CNT_INDEX],
-                posts);
+                posts,
+                markers,
+                marker_bursts,
+                stimulus.flows_[0].schedule->phases);
         }
     }
     for (const auto& [device_coord, test_device] : test_devices_) {
@@ -1315,12 +1324,24 @@ void TestContext::start_host_traffic_services() {
                 }
             }
             if (beacon.has_value()) {
+                const uint32_t beacon_period =
+                    test_devices_.at(pending.flow.src_coord).get_senders().at(beacon.value()).stream_->lap_period;
+                TT_FATAL(
+                    beacon_period == pending.flow.schedule->lap_period,
+                    "host_rdma flow {}: schedule lap_period {} differs from its beacon sender's {} (the poster's lap "
+                    "grid and phase offsets assume the model's period)",
+                    pending.flow.flow_uid,
+                    pending.flow.schedule->lap_period,
+                    beacon_period);
                 log_info(
                     tt::LogTest,
-                    "host_rdma flow {}: follows the lap beacon of stream sender {} on its source chip; its schedule's "
-                    "lap_period is not used",
+                    "host_rdma flow {}: follows the lap beacon of stream sender {} on its source chip (period {} "
+                    "cycles, "
+                    "{} phases)",
                     pending.flow.flow_uid,
-                    beacon.value().str());
+                    beacon.value().str(),
+                    beacon_period,
+                    pending.flow.schedule->phases);
                 pending.flow.beacon_core = fixture_->get_virtual_core_from_logical_core(beacon.value());
                 pending.flow.beacon_addr = sender_memory_map_.get_result_buffer_address() +
                                            (tt::tt_fabric::fabric_tests::LAP_HIST_BASE_WORD_INDEX * sizeof(uint32_t));

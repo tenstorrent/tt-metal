@@ -54,10 +54,14 @@ inline constexpr uint32_t STIMULUS_ABORT = 0xFFFFFFFF;
 // requests it writes into the host_rdma service's queue itself instead of the host. Local-arg words, in order:
 // {laps, lap period (cycles), burst (requests), burst period (laps), gate block (laps, 0: not gated),
 //  beacon x, beacon y, beacon address (0: pace on the kernel's own clock), service x, service y,
-//  channel L1 address, then the encoded request (POSTER_REQUEST_WORDS words)}.
+//  channel L1 address, phases (>= 1), phase step (cycles), then the encoded request (POSTER_REQUEST_WORDS words)}.
 // The host writes them once the service has handed the channel over, before the programs launch.
 inline constexpr uint32_t POSTER_REQUEST_WORDS = 16;
-inline constexpr uint32_t POSTER_ARG_WORDS = 11 + POSTER_REQUEST_WORDS;
+inline constexpr uint32_t POSTER_REQUEST_ARG_INDEX = 13;
+inline constexpr uint32_t POSTER_ARG_WORDS = POSTER_REQUEST_ARG_INDEX + POSTER_REQUEST_WORDS;
+// Poster results: per-burst marker flags start this many words after the post stamps (so at most this many bursts
+// are logged).
+inline constexpr uint32_t POSTER_MARKER_FLAGS_OFFSET = 2040;
 
 // Payloads on the compute engine are split into Int32 tiles (word w of a payload is word w % 1024 of tile w / 1024), at
 // most SFPU_PAYLOAD_MAX_TILES of them, as many as half of dest holds in 32-bit mode. That covers every fabric packet

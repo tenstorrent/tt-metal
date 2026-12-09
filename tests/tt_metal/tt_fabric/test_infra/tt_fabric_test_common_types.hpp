@@ -161,6 +161,8 @@ struct HostRdmaSchedule {
     uint32_t burst = 1;
     uint32_t burst_period = 1;
     uint32_t gate_block = 0;
+    // Tensix poster: lap k's burst is due (k mod phases) x (lap_period / phases) cycles after lap k starts (exp 09).
+    uint32_t phases = 1;
     // The service's core: unset = a DRAM core (as in tt-d-gen); set = this Tensix logical core, in the test's program.
     std::optional<std::pair<uint32_t, uint32_t>> service_core;
     bool posts_in(uint32_t lap) const {

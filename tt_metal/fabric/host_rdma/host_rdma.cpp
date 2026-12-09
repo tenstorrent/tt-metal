@@ -352,7 +352,8 @@ uint32_t HostRdmaService::channel_on(chan_id_t eth_chan) {
         channel_addr(ch.entry) + l1_noc_offset_);
     barrier_service_core();
     publish_word(channel_addr(ch.entry) + offsetof(sabi::Channel, active), 1);
-    log_debug(
+    // Info level (exp 09): runs record which link each host_rdma flow binds and its packet size.
+    log_info(
         tt::LogFabric,
         "host_rdma: service on chip {} serves {} eth chan {} as entry {} ({} slots, {} B payload per packet)",
         chip_,

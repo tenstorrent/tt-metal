@@ -132,7 +132,9 @@ void HostRdmaDriver::start_services(tt_metal::distributed::MeshDevice& mesh_devi
             flow.beacon_addr,
             static_cast<uint32_t>(posting.service_virtual_core.x),
             static_cast<uint32_t>(posting.service_virtual_core.y),
-            posting.channel_l1_addr};
+            posting.channel_l1_addr,
+            s.phases,
+            s.lap_period / s.phases};
         static_assert(sizeof(posting.request) == POSTER_REQUEST_WORDS * sizeof(uint32_t));
         std::vector<uint32_t> request(POSTER_REQUEST_WORDS);
         std::memcpy(request.data(), &posting.request, sizeof(posting.request));
