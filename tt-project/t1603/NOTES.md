@@ -143,3 +143,20 @@ ltx-rt 632e733c6260. Seed 44 is task 1584's (blx04). Verdict per shape by the fi
 - Then: verdict per shape on three-seed means (means1603.py), TABLE.txt new section, ROWS notes (4 + 1), note to
   sulphur, obligation o569 receipt, result.json. Wait probe: bash tt-project/t1603/wake1603.sh (needs a rewrite if
   the p10 pair runs under another name than after1603p).
+
+## State 03:02 EST 12-09 (run 6096, after the 4th compaction)
+- The Update's 10 s 768x1344 seed-44 pair runs on lane yyz2-c21u08 (READY since 02:38 EST), not blx04:
+  detached job `lanep1603` (run 6096; log and rc in tt-project/state/runs/6096/lanep1603.{log,rc}) =
+  `lanep1603.sh`: holds of at most 570 s under `ttp lock yyz2-c21u08` (`lanehold1603.sh`: ON then OFF, tree
+  6922546cce57, env files tasks/t1603-on.env and t1603-off.env, labels flashon-t1603-p10 / flashoff-t1603-p10),
+  then fetches json, mp4, rows.npy, logs and noise records to /home/smarton/fasth3/data/t1526/out/<label>/ and runs
+  `after1603p.sh` (rows + look rows + pair + 2x crops on yyz2-c31u02) -> t1603-mp4/p10/. Last line `AFTER1603P DONE rc=<n>`.
+- Lane files of ours (ledger entry made 03:01 EST): bin/job1603.sh (sed copy of the lane's deployed bin/job1593.sh,
+  runs in/drive_flash1603.py; copy in lane/), in/drive_flash1603.py, tasks/t1603-{on,off}.env, tree-6922546cce57.
+  in/drive_flash.py (t1593's, shared) is untouched: it rejects z<size> tokens.
+- At 02:57 EST the lane lock was held by task 1616 with 1 waiting: the pair waits its turn.
+- after1603 (run 6055) still measures seeds 42/43 on yyz2-c31u02 (at the 15 s 768x1344 seed 43 token at 02:52 EST).
+- wake1603.sh now waits on 6055/after1603.rc and 6096/lanep1603.rc.
+- NEXT once both ended: read t1603-mp4/{means.txt,rows-15.txt,rows-14.txt}, p10/{rows-p10.txt,look-*.txt,pair-*.txt};
+  by-eye read through a subagent; verdict per shape; TABLE.txt new section; 4 + 1 `ROWS` notes; note to sulphur;
+  `ttp obligation receipt o569`; result.json (message for the chat).
