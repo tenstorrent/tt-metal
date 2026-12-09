@@ -496,6 +496,10 @@ CHROMA_RAMP_TRIM: Mapping[str, tuple[tuple[int, int, int, int, int, int, int], .
         (4, 1344, 768, 8, 896, 512, 3),
         (6, 1344, 768, 8, 896, 512, 3),
         (8, 1344, 768, 8, 896, 512, 3),
+        (4, 768, 768, 8, 512, 512, 3),
+        (8, 768, 768, 8, 512, 512, 3),
+        (10, 768, 768, 8, 512, 512, 3),
+        (15, 768, 768, 8, 512, 512, 3),
     ),
 }
 #: The chroma gains at frame 8, lowest and the bound above, that `CHROMA_RAMP_TRIM` jobs are trimmed at. A clip that
