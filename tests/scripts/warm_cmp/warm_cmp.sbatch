@@ -33,7 +33,11 @@ for side in ours llk; do
     fi
     echo "$side: $(git -C "$wt" log -1 --format='%h %s')"
     if [ "${SKIP_BUILD:-0}" != 1 ]; then
-        (cd "$wt" && git submodule update --init --recursive && ./build_metal.sh)
+        # tt_ops_code_gen (llk_helper_library) is private and neither the build nor the tests use it: skip it, or a
+        # failed clone stops the update halfway with the other submodules at the wrong commits.
+        (cd "$wt" && git submodule update --init --recursive -- \
+            $(git config -f .gitmodules --get-regexp '\.path$' | awk '$2 !~ /tt_ops_code_gen/ {print $2}') &&
+            ./build_metal.sh)
         [ -x "$wt/python_env/bin/python" ] || (cd "$wt" && env -u PYTHON_ENV_DIR ./create_venv.sh)
     fi
 done
