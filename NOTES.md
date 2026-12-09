@@ -122,3 +122,36 @@ See the end of this file ("State now").
 - 03:00 EST: staged on c21u08 (stage1592c rc 0; sha256 prefixes ref 4a13ecb0e821, m10 b02876cda1aa equal local), all 15
   required paths present. Both chains started in run 6112; c21u08's read READY and waits on `ttp lock yyz2-c21u08`
   (held by task 1616, 4 waiting). d30u08's waits for READY. No decode job has run yet: no rows, no seconds.
+
+## State at 03:40 EST 12-09 (run 6130): the c21u08 three-arm job is read (first read, load 39-47)
+
+Job a1-080022 on yyz2-c21u08, tree 4d95a9387816, 03:24-03:27 EST, 177 s, rc 0. Records:
+`/home/smarton/fasth3/data/t1592/c21u08/out/dec1592/`, rows `/home/smarton/fasth3/private/mystic-ref/decode-1592/c21u08/`.
+
+10 s 1344x768 decode (m10), wall seconds, two blocks of 4 per arm, each block's first dropped, 0 programs added:
+
+| arm | block a | block b | mean | over off | crc32 |
+|---|---|---|---|---|---|
+| off | 1.127 1.137 1.146 | 1.159 1.153 1.131 | 1.142 | - | d85c31bf (= blx04 served) |
+| hifi4 | 1.553 1.547 1.549 | 1.542 1.552 1.546 | 1.548 | +0.41 | 34c70de1 (= blx04 all-HiFi4) |
+| attn | 1.235 1.229 1.271 | 1.244 1.238 1.236 | 1.242 | +0.10 | 6d1f16c8 |
+
+The added time sits in readback_join (the wait on the device; device not synced): off 0.55+0.40, hifi4 0.57+0.77,
+attn 0.59+0.47 (device + readback_join). Host parts unchanged.
+
+Rule clip (ref, 4 s), rows1592.py:
+
+| arm | text | leaves | sharp | luma | wall | wall / served |
+|---|---|---|---|---|---|---|
+| off | 0.4205 | 0.2555 | 169.80 | 118.84 | 0.2422 | 1 |
+| hifi4 | 0.3990 | 0.2515 | 167.23 | 118.65 | 0.2487 | 1.0266 |
+| attn | 0.3924 | 0.2500 | 165.68 | 118.71 | 0.2496 | 1.0305 |
+
+Task 1546's four rows hold for attn and hifi4, not for off. The wall patch is over served x 1.005 for both (hifi4
+landed with it in task 1549); attn is 1.0036 x hifi4 there. ref crcs: off 02a7562c, hifi4 d1e73dfa (both = blx04),
+attn d5e8b1e8.
+
+Open: the retake at load <= 16 (chain1592-d30u08, pid 1098506, run 6112's folder; waits on `ttp lock yyz2-d30u08`,
+held by Quad task 15399 since 01:13 EST). A default lands only after it (update of 02:50 EST).
+Stream clip: task 1549 saved none; task 1066 has first + last Mystic 10 s latents
+(`/home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-10s-c4-s42.lat.npy`, (74592, 96): 2016 condition rows first).
