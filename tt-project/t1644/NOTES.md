@@ -95,18 +95,52 @@ last recorded 08:02 EST). no_push: renders, rows and notes only.
   values and marks, 0 differ). Test outputs in `/home/smarton/fasth3/data/t1644/tmp/` (TABLE-test.txt,
   TABLE-now.txt, check1644.py, TABLE-fake3.txt, fake/).
 
+## Run 6286 (started 09:11 EST 12-09, 120 min wall; third compaction at 09:27 EST)
+- Update 08:20 EST: tenth cell `wide-10s-768x1344`: a second look at 10 s 768x1344 over nine seeds (44, 42, 43,
+  45-50) by `RULE-fl10-768x1344-wide.txt` (commit 9271588fa09a, before any new clip); scripts `wide1644.sh`,
+  `lanehold1644w.sh`, `quick1644.py` (commit 4b8ead98bf08). Note `ROWS fl10-768x1344-wide:` with the per-seed
+  table, the two counts and the verdict by the rule; this task queues nothing from it.
+- pid 4033705 (updates 08:02 and 09:14 EST): second look 09:17 EST, note sent. The harness's shared ssh
+  connection master to yyz2-c21u08 (ControlPersist 600), not a `ttp detach` job; the lane chains need it; left running.
+- Three-seed table complete (all 12 cell x seed pairs valid): `/home/smarton/fasth3/data/t1644/tmp/TABLE-3seed.txt`
+  (393 lines, `python_env/bin/python -I tt-project/t1644/table1644.py --out <file>`). Rule lines OUT per seed (s44 | s42 | s43):
+  - fl10-768x1344: 7 | 1 | 5 of 18. bg swim ratio 3.862 | 1.124 | 1.910 (line 1.10: OUT 3 of 3); kept_min off/on
+    0.634/0.212 | 0.736/0.747 | 0.719/0.741 (repaint 1 of 3, seed 44). Seconds a call off/on 17.65/16.56, 17.61/16.51, 17.32/15.86.
+  - fl10-1536x672: 1 | 2 | 0 of 18. swim ratio 1.223 | 1.149 | 1.100 (OUT 2 of 3); kept_min equal; PSNR 26-28.6 dB;
+    seconds 16.89/15.58, 16.84/15.51, 16.50/15.28.
+  - fl15-768x1344: 3 | 3 | 2 of 17; every background line in on 3 of 3; both arms cut to another scene on all three
+    seeds (kept_min off/on 0.040/0.132, 0.048/0.037, 0.118/0.101); seconds 31.26/29.32, 31.67/29.81, 30.94/29.06.
+  - fl15-1536x672: 2 | 7 | 5 of 17-18; swim ratio 1.028 | 1.134 | 0.951; kept_min 0.745-0.780 both arms (no cut);
+    darkening f120 - f0 off/on -36.7/-37.4 | -2.3/-2.0 | -8.1/-5.3; seconds 30.29/28.31, 30.15/28.20, 29.74/27.81.
+- The look rule A6 asks: `swimmap1644.py` / `swimmap1644.sh` (time-average of each arm's difference panel over each
+  quarter of the clip; maps `/home/smarton/fasth3/data/t1644/post/swim/<cell>-s<seed>.png`). Read with the stills
+  sheets `post/quickraw/<cell>/sheet-s<seed>.png` (two subagents, pictures only):
+  - fl10-768x1344: s44 ON repaints (flower shelves at stills 60-182), OFF holds; s42 both alike, no background glow in
+    either arm; s43 both alike in the stills, one faint lit band left of the hedgehog reaching the frame edge in ON's
+    third quarter only (stills do not show what it is).
+  - fl10-1536x672: all three seeds both alike, no background glow in either arm, no repaint.
+  - fl15-768x1344: all three seeds both arms cut to another scene (about stills 90/135 to 316) and come back at 361.
+  - fl15-1536x672: all three seeds both alike, no repaint; s44 middle stills darker in both arms; s42, s43 no darkening seen.
+- Nine-seed chain: try 1 (`wide1644`, 09:13 EST) rc 6, no clip: my driver's seed list stopped at 45
+  (`AssertionError: unknown clip ...-s46`); fixed in commit 679f12bb45bd, restaged on the lane (sha256 faf536dcd8d1ca7f).
+  Try 2 (`wide1644b`, lock got 09:21 EST): ON job t1644-on-w142152 rendered warm-up, s45, s46, s47, then
+  `Fatal Python error: Bus error` at forward 3 of 6 of seed 48 (09:24:32 EST, `pipeline_minimax_h3.py:5138 in _denoise`),
+  hung until the timeout's kill (rc 137 after 330 s), chain rc 6. Lane read after it (read-only): 32 chips on lspci,
+  33 device nodes, 362 G memory available, /dev/shm empty, host load (1 min) 283 at 09:27 EST (task 1542's CPU
+  reference render at 19 cores and task 1634's packing on the same host). Kernel log not readable to us. Cause of the
+  bus error not known. ON clips s45-s47 are on the lane (`out/flashon-t1644-fl10-768x1344/`); a rerun skips them.
+
 ## Next step
-Handed off `waiting` on post1644's end (`ttp detach --check tt-project/state/runs/6254/post1644.rc`).
-On the wake:
-1. Last lines and rc files of lane1644, fetch1644, post1644 (a failed job: last 20 log lines and first
-   error line before any cause). Each cell valid only with the expected rung per arm and equal noise.
-2. Rows per seed and shape by the rule file: `.../firstlast-rung-shapes/s<seed>/QUAL-<cell>.txt`; look at the
-   pairs and difference videos (stills) before quoting numbers; 1280 px portrait pairs; VBench rows from
-   `post/vb/`; seconds a call with host load, reconcile and gap lines.
-3. Both 15 s shapes per seed and arm: luma at 0, 60, 120, 240, last and scene cut (kept_min, stills) from
-   `post/quick/<cell>/QUICK.txt` and `post/quickraw/`.
-4. Verdict per shape alone (2 of 3 seeds repaint or swim: name the smallest code change and its seconds,
-   as a follow-up only). TABLE.txt new section in place + tracked copy here. Final `ROWS` note.
-5. `undo1644.sh yyz2-c21u08 /mnt/raid/smarton/fasth3-c21u08`, `ttp machines change close 8643`,
-   `ttp obligation receipt o569`, `tp-commit --check`, result.json (nine cells, message for chat c3897f6,
-   no_push, every folder, the pid 4033705 line, context gap: no ffmpeg on the spec's CPU route).
+1. Nine-seed chain, try 3: `ttp detach wide1644c --idle-ok "waits on the yyz2-c21u08 lock" -- bash tt-project/t1644/wide1644.sh`
+   (rc file `tt-project/state/runs/<run>/wide1644c.rc`, last log line `WIDE1644 DONE rc=<n>`). When over: read
+   `/home/smarton/fasth3/data/t1644/post/wide/QUICK.txt` and `sheet-s<seed>.png` there, check rung and noise, count
+   repaints per arm by the committed rule, send `ROWS fl10-768x1344-wide:`. A second bus error: stop, note it for the
+   coordinator and the lane's owner, do not send a fourth try.
+2. Three-seed verdicts per shape (draft in this file's results above), TABLE.txt new section in place
+   (`/home/smarton/fasth3/private/flash/firstlast-rung-shapes/TABLE.txt`) + tracked copy `tt-project/t1644/TABLE-1644.txt`,
+   final `ROWS` note (say plainly: the swim-ratio line is OUT on 3 of 3 seeds at 10 s 768x1344 and 2 of 3 at
+   10 s 1536x672, which the 08:10 EST note did not count; the eye sees a repaint at seed 44 only).
+3. Close-out after the chain: `tt-project/t1644/undo1644.sh yyz2-c21u08 /mnt/raid/smarton/fasth3-c21u08`,
+   `ttp machines change close 8643`, `ttp obligation receipt o569`, `tp-commit --check`, result.json (ten cells,
+   message for chat c3897f6, no_push, every folder incl. `data/t1644/tmp` and `post/swim`, `post/wide`, the pid 4033705
+   line, context gaps: no ffmpeg on the spec's CPU route; first wide try lost to my seed list; the bus error).
