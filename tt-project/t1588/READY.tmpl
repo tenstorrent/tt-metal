@@ -1,0 +1,13 @@
+READY: yyz2-d30u08 (bh-glx-803-d30u08) runs FastH3 device jobs. Written @WHEN@ by FastH3 task 1588.
+commit: ltx-rt ba296b215de653fbed0076d0a75e3e1915e176db (Python tree tree-ba296b215de6; build build-f1d42f712847, copied from blx04, its ttnn and tt_metal equal that commit's).
+weights, sha256 equal to blx04's lists: models/flash/fl2va_bf16 (HyperFlow Flash, 26 G); models/minimax-h3 text_encoder, vae, audio_vae, processor, tokenizer, scheduler, audio_scheduler and the index files (73 G). The base H3 transformer and the LightX2V and HyperFlow 8-step adapters are in only once DONE-transformer and DONE-adapters exist in the folder.
+cache leaves: cache/dit/minimax-h3, built on this box for the Flash 10 s 1344x768 first + last clip. Another model or shape builds its leaves in its first jobs: name the env file build.env (T1588_BUILD=1) or put that line in your own.
+proof: @PROOF@
+one device job, from blx04 (a direct run under the shared lock, no reset, 150 to 570 s, it ends by itself):
+  ttp lock yyz2-d30u08 -- ssh -o BatchMode=yes yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/bin/job1588.sh flash <tag> <budget s> <label> <plan> [<env file under tasks/>]
+  example: ... job1588.sh flash t1574-a 570 flashon-t1574 wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44
+  exit 0 done; 7 stopped on time, send it again with a new tag and the same label; 75 busy (another FastH3 job or a held chip, nothing opened); 6 failed (first error and last 20 log lines printed).
+  results: out/<label>/<label>-<clip>.json and the clip files; log: jobs/<tag>/flash.log; the job's first line gives the 1-minute host load.
+  switches: a file tasks/<name> of KEY=VALUE lines (rsync it there), named as the last argument. Another head: on blx04 `tt-project/t1588/stage1588.sh tree <commit>` (only a head whose ttnn and tt_metal equal the build's), then the line T1588_TREE=tree-<12 hex> in that file.
+  the driver is in/drive_flash.py (tt-project/t1588/drive_flash1588.py: t1526's driver plus the leaf writer), cases in/cases.json, frames in/frames/ex4-first.png and ex4-last.png.
+rules of this box (Quad's, borrowed until 2026-12-15): one lock for both sides, never a reset, power-cycle, chip write or sudo; only /mnt/raid/smarton/fasth3-d30u08; device jobs of 600 s at most; no CPU reference render here; the 1-minute host load beside every seconds row, the row taken again if it was over 16; seconds read here are never set beside blx04's rows; a chip that does not read: stop and tell Quad by note.
