@@ -1,0 +1,14 @@
+1536x672: VALID  noise video b8e992a4ab32c9dd (ours b8e992a4ab32c9dd)  forwards 6  frames [362, 1008, 1536]  mode start + last frame (image=, last_image=)  call 89.941 s (ours off 30.293 s, on 28.31 s)  tree 4bf18ea1f153  job 476
+LUMA 1536x672 author: frames 362; mean Y at 0 / 60 / 120 / 240 / last: 130.3 / 98.1 / 98.7 / 96.6 / 128.5; lowest 96.2 at frame 223; largest step between two frames 1.9 at frame 22
+LUMA 1536x672 ours rung off: frames 362; mean Y at 0 / 60 / 120 / 240 / last: 130.8 / 93.3 / 94.0 / 92.3 / 128.9; lowest 91.7 at frame 223; largest step between two frames 2.5 at frame 22
+LUMA 1536x672 ours rung on: frames 362; mean Y at 0 / 60 / 120 / 240 / last: 130.8 / 92.7 / 93.4 / 91.5 / 128.9; lowest 90.9 at frame 223; largest step between two frames 2.9 at frame 22
+KEPT 1536x672 author: {"clip": "flasha-fl15-ex4s-z1536x672-n362-f6-e-s44-raw.mp4", "frames": 362, "kept_25": 0.841, "kept_50": 0.817, "kept_75": 0.766, "kept_100": 0.777, "kept_min": 0.766}
+KEPT 1536x672 ours rung off: {"clip": "flashoff-t1622-fl15-1536x672-ex4s-z1536x672-n362-f6-e-s44-raw.mp4", "frames": 362, "kept_25": 0.858, "kept_50": 0.8, "kept_75": 0.748, "kept_100": 0.777, "kept_min": 0.748}
+KEPT 1536x672 ours rung on: {"clip": "flashon-t1622-fl15-1536x672-ex4s-z1536x672-n362-f6-e-s44-raw.mp4", "frames": 362, "kept_25": 0.844, "kept_50": 0.856, "kept_75": 0.745, "kept_100": 0.777, "kept_min": 0.745}
+768x1344: VALID  noise video 43f3029d66c88e9e (ours 43f3029d66c88e9e)  forwards 6  frames [362, 2016, 768]  mode start + last frame (image=, last_image=)  call 41.309 s (ours off 31.256 s, on 29.317 s)  tree 4bf18ea1f153  job 476
+LUMA 768x1344 author: frames 362; mean Y at 0 / 60 / 120 / 240 / last: 124.2 / 123.0 / 111.1 / 115.8 / 124.0; lowest 105.9 at frame 156; largest step between two frames 12.6 at frame 70
+LUMA 768x1344 ours rung off: frames 362; mean Y at 0 / 60 / 120 / 240 / last: 124.7 / 122.9 / 105.3 / 121.2 / 124.3; lowest 102.4 at frame 137; largest step between two frames 18.3 at frame 197
+LUMA 768x1344 ours rung on: frames 362; mean Y at 0 / 60 / 120 / 240 / last: 124.6 / 122.6 / 113.3 / 120.9 / 124.0; lowest 108.6 at frame 139; largest step between two frames 10.4 at frame 70
+KEPT 768x1344 author: {"clip": "flasha-fl15-ex4s-z768x1344-n362-f6-e-s44-raw.mp4", "frames": 362, "kept_25": 0.17, "kept_50": 0.128, "kept_75": 0.129, "kept_100": 0.992, "kept_min": 0.128}
+KEPT 768x1344 ours rung off: {"clip": "flashoff-t1622-fl15-768x1344-ex4s-z768x1344-n362-f6-e-s44-raw.mp4", "frames": 362, "kept_25": 0.097, "kept_50": 0.121, "kept_75": 0.04, "kept_100": 0.991, "kept_min": 0.04}
+KEPT 768x1344 ours rung on: {"clip": "flashon-t1622-fl15-768x1344-ex4s-z768x1344-n362-f6-e-s44-raw.mp4", "frames": 362, "kept_25": 0.158, "kept_50": 0.233, "kept_75": 0.132, "kept_100": 0.991, "kept_min": 0.132}
