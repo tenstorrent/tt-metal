@@ -1,0 +1,8 @@
+# blx04 reason: the ErosMax weight file and its caches exist only on blx04 (40 GB; a lane copy at under 3.4 MB/s is hours), and the twin clips are job 485's, rendered there.
+ID=t1657-cb
+TASK=t1657
+CONFIG=t1657-cb
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1657
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1657/run1657b.sh 570 48f9f6a47a132eb8f95c11758282dfad0ab946db:K,S7,S9,T7

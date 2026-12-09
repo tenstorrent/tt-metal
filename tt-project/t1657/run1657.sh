@@ -2,12 +2,13 @@
 # t1657: one blx04 device job of the timed A/B. Usage: run1657.sh <budget s | check | collect> <sha>:<arms> [<sha>:<arms>]
 # Each <sha>:<arms> is one process: the tree copy of that commit (Python only; both trees run on build t1442-build)
 # renders its arms as blocks (drive_t1657.py). Served load keys as in t1490/run1490.sh. Ends itself before the budget;
-# finished blocks are skipped on a rerun. Exit 0 all done, 7 resumable, 6 test failure, 3 bad input.
+# finished blocks are skipped on a rerun. Exit 0 all done, 7 resumable, 6 test failure, 3 bad input. T1657_OUT: the
+# output folder, when not out/ (the job with the serving callbacks writes out2/).
 set -o pipefail
 START=$(date +%s)
 BUDGET=${1:?budget}; shift
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1657; C=/home/smarton/fasth3/data/t1431; D=$P/t1657
-B=$P/worktrees/t1442-build; BUILD=$(cat $P/t1442/COMMIT.build 2>/dev/null); JIT=$C/jit; O=$R/out; DRIVER=$D/drive_t1657.py
+B=$P/worktrees/t1442-build; BUILD=$(cat $P/t1442/COMMIT.build 2>/dev/null); JIT=$C/jit; O=${T1657_OUT:-$R/out}; DRIVER=$D/drive_t1657.py
 [ "$(cat $P/t1442/build1442.done 2>/dev/null)" = 0 ] && [ -n "$BUILD" ] || { echo "T1657_INPUT build t1442 is not done"; exit 3; }
 [ $# -ge 1 ] || { echo "T1657_INPUT no <sha>:<arms>"; exit 3; }
 for pa in "$@"; do

@@ -4,12 +4,20 @@
 One process renders the arms of one tree as blocks: an untimed clip opens each block (two at the start of the
 process), then seeds 44, 42, 43. Arms: A and A2 as served, K with MINIMAX_H3_CHROMA_RAMP_TRIM=0 on the request,
 B as served (the older tree). A finished block is skipped on a rerun; an unfinished block is rendered whole again.
+Arms S7, S9 and T7 hand the decode's frames to the serving project's own frames callback (StreamedEncode.feed of one
+ltx_server release, built as its H3PipelineAdapter._stream builds it for this job; ffmpeg is replaced by cat, so the
+queue and the writer thread are real and the encode is not): S7 the release of 12-07 (f24efa8d53ce) with the trim off,
+S9 the release of 12-09 (7e905fb9e66c) with the trim off, as that release's request_env sets it where its band hold
+runs, T7 the tree's trim around the 12-07 callback.
 Env: T1657_ROOT (output dir), T1657_ARMS (e.g. "A,K"), T1657_DEADLINE (epoch), T1657_JOB, T1657_COMMIT.
 """
 import hashlib
+import inspect
 import json
 import os
 import signal
+import subprocess
+import sys
 import time
 
 import numpy as np
@@ -38,7 +46,11 @@ REQUEST = {
     "MINIMAX_H3_LOWRES_UPSCALE": "learned",
     "MINIMAX_H3_REFINE_STEPS": "3",
 }
-ARM_ENV = {"A": {}, "A2": {}, "B": {}, "K": {"MINIMAX_H3_CHROMA_RAMP_TRIM": "0"}}
+TRIM_OFF = {"MINIMAX_H3_CHROMA_RAMP_TRIM": "0"}
+ARM_ENV = {"A": {}, "A2": {}, "B": {}, "K": TRIM_OFF, "S7": TRIM_OFF, "S9": TRIM_OFF, "T7": {}}
+SERVER_ROOT = "/home/smarton/fasth3/data/t1657/srv"  # git archive copies of ltx_server: old f24efa8d53ce, new 7e905fb9e66c
+ARM_SERVER = {"S7": "old", "S9": "new", "T7": "old"}
+MODE = "h3-10eros-max"
 REQUEST_KEYS = sorted(set(REQUEST) | {k for e in ARM_ENV.values() for k in e})
 KEEP = ("adaLN tables", "program cache misses", "denoise breakdown", "VAE decode profile", "device (dispatch)", "blend",
         "low-res", "lowres", "refine", "upscale", "one pass", "does not run", "chroma", "recaptur", "sampler", "keyframe")
@@ -94,8 +106,55 @@ def _numbers(profile):
     return {str(k): round(float(v), 4) for k, v in profile.items() if isinstance(v, (int, float))}
 
 
-def _clip(pipeline, vae, prompt, image, arm, seed, kind):
-    steps, marks, lines = [], {}, []
+def _server(release):
+    """h3 and h3_stream of one ltx_server release; the other release's modules leave sys.modules first."""
+    for name in [m for m in sys.modules if m.split(".")[0] == "ltx_server"]:
+        del sys.modules[name]
+    sys.path.insert(0, os.path.join(SERVER_ROOT, release))
+    try:
+        from ltx_server import h3, h3_stream
+    finally:
+        sys.path.pop(0)
+    return h3, h3_stream
+
+
+def _cat(cmd, **kw):
+    """Stands in for each ffmpeg of the encode: reads all it is fed, writes nothing to disk."""
+    kw.setdefault("stdout", subprocess.DEVNULL)
+    return subprocess.Popen(["cat"], **kw)
+
+
+def _encode(server, image):
+    """The release's own wiring of H3PipelineAdapter._stream for this job: sharpen 0 (two passes), no stream."""
+    h3, h3_stream = server
+    vf = h3.video_filter(MODE, 0.0)
+    luma, pin = h3.luma_wanted(MODE, False), h3.pins_start(False, False)
+    if "pinned" in inspect.signature(h3.tone_hold).parameters:
+        tone = h3.tone_hold(MODE, image, False, luma, pin, None)
+    else:
+        tone = h3.tone_hold(MODE, image, False, luma)
+    fix = None
+    if luma or tone is not None or pin:
+        fix = h3.StartFix(image, luma=luma, tone=tone, pin=pin, undo_sharpen=h3.sharpen_amount(vf))
+    enc = h3_stream.StreamedEncode(1344, 768, fps=h3.FPS, pin=fix, each=fix, late=None, nice=0, vf=vf,
+                                   fragmented=False, keep=False, bands=1, popen=_cat)
+    assert enc.broken is None, enc.broken
+    return enc, bool(getattr(tone, "_match", False))
+
+
+def _clip(pipeline, vae, prompt, image, arm, seed, kind, server=None):
+    steps, marks, lines, feeds, kw, enc = [], {}, [], [], {}, None
+    if server is not None:
+        t = time.perf_counter()
+        enc, band_hold = _encode(server, image)
+        setup_s = time.perf_counter() - t
+
+        def on_video_frames(run):  # on the decode's hand-out thread, as in serving
+            t = time.perf_counter()
+            enc.feed(run)
+            feeds.append(time.perf_counter() - t)
+
+        kw["on_video_frames"] = on_video_frames
 
     def on_event(event):
         now, name = time.perf_counter(), type(event).__name__
@@ -119,10 +178,15 @@ def _clip(pipeline, vae, prompt, image, arm, seed, kind):
     t = time.perf_counter()
     try:
         out = pipeline(prompt, seed=seed, on_event=on_event, num_inference_steps=9,
-                       num_frames=policy.get_num_frames(10), height=768, width=1344, image=image)
+                       num_frames=policy.get_num_frames(10), height=768, width=1344, image=image, **kw)
         end = time.perf_counter()
     finally:
         logger.remove(sid)
+        if enc is not None:
+            broken = enc.broken
+            enc.end_input()
+            enc._writer.join(60)
+            enc.abort()
         for k in REQUEST_KEYS:
             os.environ.pop(k, None)
     start = marks.get("denoising", [t])[0]
@@ -139,6 +203,9 @@ def _clip(pipeline, vae, prompt, image, arm, seed, kind):
         "log": lines[:80],
     }
     rec.update(host)
+    if enc is not None:
+        rec.update(server=ARM_SERVER[arm], band_hold=band_hold, feed_s=round(sum(feeds), 4), feed_calls=len(feeds),
+                   first_feed_s=round(feeds[0], 4) if feeds else None, encode_setup_s=round(setup_s, 4), broken=broken)
     try:
         rec["video_sha"] = _sha(out.video)
         rec["audio_sha"] = _sha(out.audio)
@@ -189,6 +256,7 @@ def test_t1657(mesh_device):
 
     first = True
     for arm in todo:
+        server = _server(ARM_SERVER[arm]) if arm in ARM_SERVER else None
         warm = 2 if first else 1
         need = (FIRST_CLIP_S + CLIP_S if first else CLIP_S) + len(SEEDS) * CLIP_S
         if time.time() + need > DEADLINE:
@@ -196,7 +264,7 @@ def test_t1657(mesh_device):
             return
         rows = []
         for seed, kind in [(SEEDS[0], "warm")] * warm + [(s, "timed") for s in SEEDS]:
-            rec = _clip(pipeline, vae, prompt, image, arm, seed, kind)
+            rec = _clip(pipeline, vae, prompt, image, arm, seed, kind, server)
             two_pass = any("refine" in m for m in rec["log"]) and len(rec["step_end_s"]) == 11
             rec["two_pass"] = two_pass
             rows.append(rec)
