@@ -478,7 +478,14 @@ def test_moe_end_to_end_ring_mesh(mesh_device, device_params):
 
 @pytest.mark.parametrize(
     "heads, tokens, top_k",
-    ci_subset([pytest.param(2, 300, 6, id="top6"), pytest.param(1, 64, 10, id="top10")], {"top6"}),
+    ci_subset(
+        [
+            pytest.param(2, 300, 6, id="top6"),
+            pytest.param(1, 64, 10, id="top10"),
+            pytest.param(3, 37, 1, id="heads3_t37_top1"),
+        ],
+        {"top6"},
+    ),
 )
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_router_packed(mesh_device, device_params, heads, tokens, top_k):

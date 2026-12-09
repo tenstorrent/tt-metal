@@ -50,7 +50,7 @@ constexpr uint32_t I_T_TILES = (I_T + 31) / 32;
 constexpr bool I_FACES = I_TILED && I_T % 32 == 0;
 // scratch layout (bytes)
 constexpr uint32_t O_INDEX = get_named_compile_time_arg_val("o_index");    // 32 combine_row_index rows
-constexpr uint32_t O_WEIGHT = get_named_compile_time_arg_val("o_weight");  // 32 weight rows, or 2 routing tile rows
+constexpr uint32_t O_WEIGHT = get_named_compile_time_arg_val("o_weight");  // 32 weight rows, or the routing tiles
 constexpr uint32_t O_PAIRS = get_named_compile_time_arg_val("o_pairs");    // the pairs' rows, W positions
 constexpr uint32_t O_ZERO = get_named_compile_time_arg_val("o_zero");
 constexpr uint32_t ZERO_BYTES = get_named_compile_time_arg_val("zero_bytes");
@@ -102,25 +102,26 @@ void kernel_main() {
         const uint32_t u = (n / count) * UB + start + n % count;
         const uint32_t t0 = u * 32;
         const uint32_t tokens = N - t0 < 32 ? N - t0 : 32;
-        // routing tiles: the (at most two) tiles of the token rows, whole column tiles each
-        uint32_t w_page0 = 0;
+        // routing tiles: every tile the token rows touch (heads of T rows each), whole column tiles each
+        uint8_t w_slot[32];
         if constexpr (W_TILED) {
-            const auto w_page = [](uint32_t row) {
-                return ((row / W_T) * W_T_TILES + (row % W_T) / 32) * W_COLUMN_TILES;
-            };
-            w_page0 = w_page(t0);
-            const uint32_t w_page1 = w_page(t0 + tokens - 1);
-            for (uint32_t c = 0; c < W_COLUMN_TILES; ++c) {
-                noc.async_read(
-                    weight_acc, CoreLocalMem<uint32_t>(base + O_WEIGHT + c * 2048), 2048, {.page_id = w_page0 + c}, {});
-                if (w_page1 != w_page0) {
-                    noc.async_read(
-                        weight_acc,
-                        CoreLocalMem<uint32_t>(base + O_WEIGHT + (W_COLUMN_TILES + c) * 2048),
-                        2048,
-                        {.page_id = w_page1 + c},
-                        {});
+            uint32_t slots = 0, last = 0xFFFFFFFF;
+            for (uint32_t i = 0; i < tokens; ++i) {
+                const uint32_t row = t0 + i;
+                const uint32_t page = ((row / W_T) * W_T_TILES + (row % W_T) / 32) * W_COLUMN_TILES;
+                if (page != last) {
+                    for (uint32_t c = 0; c < W_COLUMN_TILES; ++c) {
+                        noc.async_read(
+                            weight_acc,
+                            CoreLocalMem<uint32_t>(base + O_WEIGHT + (slots * W_COLUMN_TILES + c) * 2048),
+                            2048,
+                            {.page_id = page + c},
+                            {});
+                    }
+                    last = page;
+                    ++slots;
                 }
+                w_slot[i] = slots - 1;
             }
         }
         if constexpr (I_FACES) {
@@ -170,9 +171,8 @@ void kernel_main() {
             const uint32_t* index = reinterpret_cast<const uint32_t*>(base + O_INDEX + i * ROW_STRIDE);
             const auto weight = [&](uint32_t j) -> uint32_t {
                 if constexpr (W_TILED) {
-                    const uint32_t row = t0 + i, r = row % W_T % 32;
-                    const uint32_t slot =
-                        (((row / W_T) * W_T_TILES + (row % W_T) / 32) * W_COLUMN_TILES == w_page0) ? 0 : W_COLUMN_TILES;
+                    const uint32_t r = (t0 + i) % W_T % 32;
+                    const uint32_t slot = w_slot[i] * W_COLUMN_TILES;
                     const auto half = [&](uint32_t c) -> uint32_t {
                         const uint16_t* tile =
                             reinterpret_cast<const uint16_t*>(base + O_WEIGHT + (slot + c / 32) * 2048);
