@@ -147,6 +147,15 @@ def test_overlapping_chunks_are_refused(tmp_path, expect_error):
 def test_missing_or_truncated_data_file_raises_checkpoint_error(tmp_path, expect_error):
     canonical = arange((1, 1, 64, 32))
     path = _write(tmp_path, {"model/w": (canonical, TP2_ROWS, Identity(), canonical.shape)})
+    index_path = tmp_path / "index.json"
+    saved_index = index_path.read_text()
+    index_json = json.loads(saved_index)
+    index_json["state"]["model/w"]["chunks"]["data_offset"][0] = -1
+    index_path.write_text(json.dumps(index_json))
+    with expect_error(IncompleteCheckpointError, "negative data_offset"):
+        list(dcp.iter_canonical(path))
+    index_path.write_text(saved_index)
+
     data_file = sorted((tmp_path / "data").rglob("*.safetensors"))[0]
     data_file.write_bytes(data_file.read_bytes()[:-16])
     with expect_error(IncompleteCheckpointError, "truncated"):

@@ -184,8 +184,7 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
         lt = live[name]
         info = lt.info
         dtype = lt.tensor.dtype()
-        target_dtype = _ASSIGN_DTYPES.get(dtype)
-        if target_dtype is None:
+        if dtype not in _ASSIGN_DTYPES:
             raise CheckpointError(
                 f"{name}: assign_canonical supports FLOAT32 and BFLOAT16 parameters, not {dtype}"
             )
@@ -195,10 +194,10 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
         padded = (1,) * (len(info.canonical_shape) - arr.ndim) + arr.shape
         if padded != info.canonical_shape:
             raise LayoutError(f"{name}: a {list(arr.shape)} array for a canonical {list(info.canonical_shape)}")
-        try:
-            np.asarray(arr.reshape(-1)[:0], dtype=target_dtype)
-        except (TypeError, ValueError) as err:
-            raise CheckpointError(f"{name}: cannot convert array of dtype {arr.dtype} to {dtype}: {err}") from err
+        if arr.dtype != np.dtype(ml_dtypes.bfloat16) and not (
+            np.issubdtype(arr.dtype, np.number) or arr.dtype == np.bool_
+        ):
+            raise CheckpointError(f"{name}: cannot convert array of dtype {arr.dtype} to {dtype}")
         canonical[name] = arr.reshape(info.canonical_shape)
     for state in fsdp_states:
         state._cached_shards.clear()
@@ -256,6 +255,10 @@ def _read_chunks(
             raise CheckpointError(
                 f"{entry.key}: chunk at {list(chunk.box.offsets)} records {chunk.nbytes} bytes, expected "
                 f"{expected_nbytes} for shape {list(chunk.box.sizes)} of {entry.dtype}"
+            )
+        if chunk.data_offset < 0:
+            raise IncompleteCheckpointError(
+                f"{entry.key}: chunk at {list(chunk.box.offsets)} has negative data_offset {chunk.data_offset}"
             )
         if chunk.file not in files:
             files[chunk.file] = _open_data_file(ckpt_dir, index, chunk.file)
