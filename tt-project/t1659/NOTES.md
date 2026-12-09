@@ -247,3 +247,39 @@ at 47-144".
   on 24 threads at host load 30. Forward 1 is expected about 18:35 EST, by 20:30 EST if the host is loaded.
 - Nothing lost by the reboot. Next step at the wake: as in section 'Run 6398' (steps 1-5), with the rc of
   run 6408.
+
+## Run 6417, 17:20 EST 12-09: the forward's expected end, and the guard for Quad's 19:25 EST window
+
+Order: coordinator's update of 17:10 EST 12-09 with Quad's answer (its note 9a7802e0d17737fe, data): the forward on
+yyz2-c31u02 is fine now; Quad's soak there ends about 19:25 EST, then its diagnose comparison runs until about
+22:00 EST (device resets, maybe a power cycle); the forward is done or paused by 19:25 EST; no other CPU job of ours
+on that host in that window; Quad never touches our stop file.
+
+- Survived the reboot: checked at 17:12 EST. Chain `bf16c31-1659` (run 6408, pid 94925) alive; the job on the box
+  alive (`alive: 1` at 17:11 EST), no stop file.
+- Expected end of forward 1: block 5 of 50 done at 17:09:00 EST; 122 s a block over blocks 2-5, 142.5 s for block 5
+  (host load 50-62). 45 more blocks: about 18:41 EST at 122 s, 18:56 EST at 142 s; then the chain's next look (every
+  300 s) and the fetch: the rc file about 19:00 EST. Only at 180 s a block or more would it pass 19:25 EST.
+  So it ends inside Quad's limit: it goes on.
+- Guard, in case the soak slows it: `c31/guard1925.sh` (commit 0951410b5b53), detached as `guard1925-1659` in run
+  6417 (pid 886548). One look at 19:08 EST: if forward 1 is not kept and the end worked out from the last two block
+  lines is after 19:25 EST, it sets our empty stop file `$T/stop` on the box; the job leaves with 75 after its next
+  saved state (every 5 blocks) and the chain waits while the file is there. From block 45 on no stop check is left, so
+  it sets none then. Verdict in `/home/smarton/fasth3/data/t1659/guard1925.out` (`DONE`, `SKIP`, `RUNS-ON`,
+  `STOPPED`, `STOP-FAILED`), log `guard1925.log` beside it. `touch /home/smarton/fasth3/data/t1659/guard1925.skip`
+  before 19:08 EST turns it off (only if Quad answers that the extra minutes are fine).
+- Quad told at 17:17 EST in reply note 2c5eff9ed9958859 (expected end, the guard, nothing else of ours in its window).
+
+Next step at the wake:
+1. `guard1925.out` starts with `STOPPED`: the forward is paused at a saved block state on the box's disk (it survives a
+   power cycle). Do nothing on the box until the coordinator passes Quad's word that its comparison ended (about
+   22:00 EST). Then, under `ttp lock --shared yyz2-c31u02 --`, `ssh yyz2-c31u02 rm -f
+   /mnt/raid/smarton/fasth3-t1659/cpubf16/stop`; the chain (if alive: `ps -p 94925`; else relaunch it with the same
+   `ttp detach bf16c31-1659 ...` command) starts the job again from the saved state. Say in the hand-off how many
+   blocks were kept.
+2. Marker `bf16c31-started/fetched` is there: the row and the `FIRST:` line as in section 'Run 6398', step 1.
+3. Clean-up of the box folder (undo of ledger #8772) only outside Quad's window: before 19:25 EST, or after the
+   coordinator passes Quad's word that the comparison ended. Not during it. If it has to wait, hand off `waiting` for
+   that and keep ledger #8772 open.
+4. Steps 4 and 5 of section 'Run 6398' unchanged (HyperFlow twin only on yyz2-c21u08 after Quad's word; no per-block
+   compare before the coordinator's written go). Nothing on f201.
