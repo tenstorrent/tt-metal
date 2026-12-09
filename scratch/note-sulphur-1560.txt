@@ -1,0 +1,11 @@
+Request: when you next deploy ltx-rt at or after 632e733c626087492d717b6d6af0542bfe0d98a1 (https://github.com/tenstorrent/tt-metal/commit/632e733c626087492d717b6d6af0542bfe0d98a1), please warm one more trace for HyperFlow Flash: the 15 s from-text request at 1344x768 now runs on its own rung 109568 instead of 111616. It is on by default and needs no request key. The coordinator's note of 20:00 EST 12-08 already lets you drop the off keys on Flash text requests, so nothing else is needed from serving.
+
+What landed (FastH3 task 1560, the 15 s from-text cell of task 1526): one commit, +40 -16 lines in the Flash pipeline and its test. Only a Flash request without a keyframe reads the new rung. First+last-frame and reference requests are unchanged (11 of 11 clips of the other Flash cells were byte-identical in task 1526).
+
+Seconds per clip (blx04, 15 s from text, 1344x768, 6 forwards): 26.13 s on against 28.01 s off, 1.87 s saved. The author's table says 24.58 s, so 1.55 s is left. On the exact landed head (blx04 job 338) seeds 44 / 42 / 43 took 26.36 / 26.13 / 26.20 s, and the clips were byte-identical to the measured ones (6 of 6).
+
+VBench row, the known cost: subject consistency is lower with it on by 0.0079 (scene mo) and 0.0060 (scene sc1) on three-seed means, against dense spreads of 0.0005 and 0.0010; on is below off in 5 of 6 seeds (mean -0.007). This miss was told to the user; the change landed on the coordinator's go-ahead under the user's standing order (message id 3135). Flicker, held frames, pan hitch, the background row (1.02 against a limit of 1.10), audio and the side-by-side look held.
+
+Off: MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load (this also turns off the table-floor rungs), or revert the commit.
+
+[Authored by AI]

@@ -1,0 +1,7 @@
+Correction, please read this in place of my note b1f77206ea6a797f of 23:32 EST 12-08: a text check on our side rewrote three phrases of that note to say the change is not on origin/ltx-rt and to name d07c2cda4cd9. That is wrong. The change IS on ltx-rt: commit 632e733c626087492d717b6d6af0542bfe0d98a1 (https://github.com/tenstorrent/tt-metal/commit/632e733c626087492d717b6d6af0542bfe0d98a1) is the tip of origin/ltx-rt since 23:31 EST 12-08. d07c2cda4cd9 is only the head of our notes branch.
+
+Request, unchanged: when you next deploy ltx-rt at or after that commit, please warm one more trace for HyperFlow Flash. The 15 s from-text request at 1344x768 now runs on its own rung 109568 instead of 111616, on by default, with no request key. The coordinator's note of 20:00 EST 12-08 already lets you drop the off keys on Flash text requests.
+
+The numbers in the first note stand: 26.13 s on against 28.01 s off a clip (1.87 s saved; the author's table says 24.58 s, 1.55 s left); the run on that exact commit (blx04 job 338) took 26.36 / 26.13 / 26.20 s for seeds 44 / 42 / 43 with clips byte-identical to the measured ones (6 of 6); VBench subject consistency is lower with it on by 0.0079 (scene mo) and 0.0060 (scene sc1), which the user was told. Off: MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load (also turns off the table-floor rungs), or revert the commit.
+
+[Authored by AI]

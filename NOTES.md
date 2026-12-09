@@ -1,5 +1,17 @@
 # Task 1560: land Flash 15 s from text on its own rung 109568 (cell floor-15s-text of task 1526)
 
+FINISHED at 23:40 EST 12-08 (run 5990): LANDED. Nothing is left to do for this task.
+- On origin/ltx-rt: 632e733c626087492d717b6d6af0542bfe0d98a1 (pushed 23:31 EST by `ttp push` from
+  tt-project/worktrees/t1560-land after 4 of 4 checks on that head; `git ls-remote origin refs/heads/ltx-rt` reads it).
+  It is the exact head of blx04 job 338 (6 of 6 clips byte-identical; 26.359 / 26.134 / 26.195 s).
+- Notes sent: `ttp note "landed: ..."`; sulphur note b1f77206ea6a797f, whose text the landed-claim check of
+  `ttp note` garbled (it read this notes branch's head d07c2cda4cd9 and wrote "not landed" into three phrases), and
+  its correction ef16d3c8e6bfa630 (scratch/note-sulphur-1560*.txt). Upstream follow-up named in the hand-off.
+- `ttp task FastH3 superseded 1526 632e733c6260...` recorded; obligation o569 receipt recorded.
+- No fasth3-gap-row: the gap table has no row for this cell.
+
+Earlier state, kept for the record:
+
 State at 23:32 EST 12-08 (run 5990).
 - Landing head 632e733c626087492d717b6d6af0542bfe0d98a1 = the one code commit on origin/ltx-rt 14036f3c9c2f
   (rebased by go1560.sh; range-diff: unchanged against the reviewed 8cf1c0d10456).
