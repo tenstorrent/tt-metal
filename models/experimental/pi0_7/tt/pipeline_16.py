@@ -20,10 +20,13 @@ import time
 
 import ttnn
 
-from models.experimental.pi0_7.tt.ttnn_pi07 import TtPi07
+from models.experimental.pi0_7.tt.ttnn_pi07 import SUFFIX_ROWS, TtPi07
 
 SPLITS = (4, 4, 5, 5, 4, 4, 4, 4)  # expert layers per denoise chip (34); the end stages also run the action heads
 KV_CONNS = int(os.environ.get("PI07_KV_CONNS", "2"))
+# PI07_KV_FILL=1: the L1 K/V the expert reads are [prefix | suffix] buffers; each step fills its suffix rows in place
+# (ttnn.fill_cache) instead of concatenating the whole prefix K/V per layer per step
+KV_FILL = os.environ.get("PI07_KV_FILL", "1") == "1"
 _FIFO = 4096 * 4  # socket FIFO: direct-write sockets use it only for the handshake
 
 
@@ -93,7 +96,9 @@ class Pi07Pipeline16:
             for j in range(len(st.ex)):
                 for w in (0, 1):
                     ttnn.experimental.recv_direct_async(self.kv_recv[c][j][w], self.kv_socks[c][w][1])
-                    if self.l1_kv:
+                    if self.l1_kv and KV_FILL:
+                        ttnn.fill_cache(self.kvs[c][j][w], self.kv_recv[c][j][w], 0, update_idx=0)
+                    elif self.l1_kv:
                         ttnn.copy(self.kv_recv[c][j][w], self.kvs[c][j][w])
 
     # ------------------------------------------------------------ denoise row
@@ -131,10 +136,11 @@ class Pi07Pipeline16:
             # denoise steps read can live in L1
             recv = [tuple(ttnn.allocate_tensor_on_device(spec(kv_shape(1)), m) for _ in (0, 1)) for _ in range(n)]
             self.kv_recv.append(recv)
+            kv_l1 = (1, cfg.num_kv_heads, S + SUFFIX_ROWS if KV_FILL else S, cfg.head_dim)
             if self.l1_kv:
                 self.kvs.append(
                     [
-                        tuple(ttnn.allocate_tensor_on_device(spec(kv_shape(1), ttnn.BufferType.L1), m) for _ in (0, 1))
+                        tuple(ttnn.allocate_tensor_on_device(spec(kv_l1, ttnn.BufferType.L1), m) for _ in (0, 1))
                         for _ in range(n)
                     ]
                 )

@@ -618,7 +618,13 @@ class TtPi07:
         kv = (k, v)
         if kv_only:
             return None, kv
-        if kv_prefix is not None:
+        if kv_prefix is not None and kv_prefix[0].shape[2] == self.prefix_len + k.shape[2]:
+            # [prefix | suffix] K/V buffers (16-chip pipeline, PI07_KV_FILL): write this step's suffix rows in place
+            # instead of concatenating the prefix K/V every step (2 x 3.8 vs 2 x 6.2 us per layer)
+            for buf, t in zip(kv_prefix, (k, v)):
+                ttnn.fill_cache(buf, t, 0, update_idx=self.prefix_len)
+            k, v = kv_prefix
+        elif kv_prefix is not None:
             k = ttnn.concat([kv_prefix[0], k], dim=2, memory_config=mc)
             v = ttnn.concat([kv_prefix[1], v], dim=2, memory_config=mc)
         if kv_prefix is not None:
