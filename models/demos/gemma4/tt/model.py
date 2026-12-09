@@ -287,6 +287,9 @@ class _LaneSamplingGenerator(SamplingGenerator):
 
 
 class Gemma4Model:
+    # Extraction distinguishes padding from an active one-token prompt at index 0.
+    batched_prefill_extraction_padding_idx = -1
+
     # Generator-interface flag. PLI models (E2B/E4B) recompute host per-layer
     # inputs from the token every step, so their decode-trace input buffers
     # must be restaged every replay. Non-PLI models (12B/26B/31B) keep this

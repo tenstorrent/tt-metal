@@ -185,6 +185,7 @@ def test_prefill_routes_tokens_pages_and_output_by_the_same_rows(
         mesh_device=object(),
     )
     if sample:
+        model.batched_prefill_extraction_padding_idx = -1
         sampler = SimpleNamespace(
             tt_sampling=SimpleNamespace(
                 max_batch_size=32,
@@ -198,9 +199,12 @@ def test_prefill_routes_tokens_pages_and_output_by_the_same_rows(
 
         def extract(hidden, last, padded_batch, seq_len, target_batch, slot_map=None):
             assert slot_map == ([31, 4, 17] if compact else None)
+            active_rows = [0, 1, 2] if compact else [31, 4, 17]
+            assert [i for i, last_idx in enumerate(last) if last_idx != -1] == sorted(active_rows)
             output = torch.zeros(target_batch, 1, dtype=torch.long)
             for row, slot in enumerate(slot_map if slot_map is not None else range(padded_batch)):
-                output[slot] = hidden[row, 0, last[row], 0]
+                if last[row] != -1:
+                    output[slot] = hidden[row, 0, last[row], 0]
             return output
 
         model.sampling = sampler
@@ -252,6 +256,7 @@ def test_prefill_routes_tokens_pages_and_output_by_the_same_rows(
     assert packed.shape == (4 if compact else 32, padded_len)
     assert packed[rows, prompt_len - 1].tolist() == [11, 22, 33]
     assert args["user_id"] == rows
+    assert all(args["last_token_idx"][row] == 0 for row in range(packed.shape[0]) if row not in rows)
     prepared = args["page_tables_per_layer"][0]
     assert prepared.shape[1] * 64 >= packed.shape[1]
     assert prepared[rows, :owned_blocks].tolist() == owned_pages
