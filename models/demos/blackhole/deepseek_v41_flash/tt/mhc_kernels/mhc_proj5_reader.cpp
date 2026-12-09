@@ -47,6 +47,132 @@ void kernel_main() {
     experimental::CB cbx(cb_x), cbw(cb_w);
 
     DeviceZoneScopedN("PR_ALL");
+#if defined(MHC_XFIRST)
+    // DSV41_MHC_XFIRST: the x rows of every group first, then the weights. The collapse+norm cores need only x (and
+    // pre_in), so their chain no longer queues behind the 64 KB weight stream of each projection core, and the
+    // projection compute finds x in place when its weights land. Same bytes into the same L1 places, same compute
+    // order: bit-identical to the stock order. DSV41_MHC_WBANK (MHC_WBANK): this core's 4*TPJ weight tiles sit in ONE
+    // DRAM bank, contiguous there (host layout mhc.DSV41MHC._wt_bank: page wp0 + NB*n holds tile n), and are read as 16
+    // KB packets instead of 4 KB pages spread over all banks.
+    cbx.reserve_back(NGRP * TPJ);
+    cbw.reserve_back(4 * TPJ);
+    // absent token rows first: on this arch the zero fill is a loopback read and its barrier waits for every read in
+    // flight, so it completes before any DRAM read is issued
+    for (uint32_t g = 0; g < NGRP; ++g) {
+        const uint32_t nv = get_arg_val<uint32_t>(1 + g);
+        for (uint32_t j = 0; j < TPJ; ++j) {
+            const uint32_t tb = (g * TPJ + j) * TILE;
+            for (uint32_t q = 0; q < 2; ++q) {
+                const int32_t left = (int32_t)nv - 4 * (int32_t)q;
+                const uint32_t nvq = (q * 4 < TG && left > 0) ? (left < 4 ? (uint32_t)left : 4u) : 0u;
+                if (nvq == 0) {
+                    noc.async_write_zeros(cbx, 2048, {.offset_bytes = tb + q * 2048});
+                } else if (nvq < 4) {
+                    noc.async_write_zeros(cbx, 1024 - nvq * 256, {.offset_bytes = tb + q * 2048 + nvq * 256});
+                    noc.async_write_zeros(cbx, 1024 - nvq * 256, {.offset_bytes = tb + q * 2048 + 1024 + nvq * 256});
+                }
+            }
+        }
+    }
+    noc.write_zeros_l1_barrier();
+    {
+        DeviceZoneScopedN("PR_zerodone");
+    }
+    for (uint32_t g = 0; g < NGRP; ++g) {
+        const uint32_t nv = get_arg_val<uint32_t>(1 + g);
+        for (uint32_t j = 0; j < TPJ; ++j) {
+            for (uint32_t tl = 0; tl < nv; ++tl) {
+                const uint32_t page = (g * TG + tl) * NT + r * TPJ + j;
+                const uint32_t dst = (g * TPJ + j) * TILE;
+                noc.async_read<NocOptions::TXN_ID>(
+                    x_acc,
+                    cbx,
+                    256,
+                    {.page_id = page, .offset_bytes = 0},
+                    {.offset_bytes = dst + RO(4 * tl)},
+                    {.trid = 2 + g});
+                noc.async_read<NocOptions::TXN_ID>(
+                    x_acc,
+                    cbx,
+                    256,
+                    {.page_id = page, .offset_bytes = 1024},
+                    {.offset_bytes = dst + 1024 + RO(4 * tl)},
+                    {.trid = 2 + g});
+            }
+        }
+    }
+    {
+        DeviceZoneScopedN("PR_Xissued");
+    }
+#if defined(MHC_WBANK)
+    {
+        constexpr uint32_t NVA = NGRP > 2 ? NGRP : 2;
+        const uint32_t wp0 = get_arg_val<uint32_t>(1 + NVA);
+        constexpr uint32_t PER = 4;  // tiles per packet: 16 KB
+        static_assert((4 * TPJ) % PER == 0, "weight tiles per core must be a multiple of the packet");
+        for (uint32_t n = 0; n < 4 * TPJ; n += PER) {
+            noc.async_read<NocOptions::TXN_ID>(
+                w_acc,
+                cbw,
+                PER * TILE,
+                {.page_id = wp0 + NUM_DRAM_BANKS * n, .offset_bytes = 0},
+                {.offset_bytes = n * TILE},
+                {.trid = 1});
+        }
+    }
+#else
+    for (uint32_t n = 0; n < 4 * TPJ; ++n) {
+        noc.async_read<NocOptions::TXN_ID>(
+            w_acc, cbw, TILE, {.page_id = r * 4 * TPJ + n, .offset_bytes = 0}, {.offset_bytes = n * TILE}, {.trid = 1});
+    }
+#endif
+    {
+        DeviceZoneScopedN("PR_Wissued");
+    }
+    experimental::CB cbf(cb_fx);
+    const uint32_t xb = cbx.get_write_ptr();
+    const uint32_t fxb = cbf.get_write_ptr();
+    for (uint32_t g = 0; g < NGRP; ++g) {
+        noc.async_read_barrier<NocOptions::TXN_ID>({.trid = 2 + g});
+        cbx.push_back(TPJ);
+        const uint32_t nv = get_arg_val<uint32_t>(1 + g);
+        const uint32_t nq = (nv + 3) >> 2;
+        for (uint32_t j = 0; j < TPJ; ++j) {
+            const uint32_t jg = r * TPJ + j;
+            const uint32_t k = jg / GPC;
+            const uint32_t gi = jg - k * GPC;
+            const uint32_t cx = MX0 + (k % MW);
+            const uint32_t cy = MY0 + (k / MW);
+            for (uint32_t q = 0; q < nq; ++q) {
+                const uint32_t qg = g * (TG >> 2) + q;
+                const uint32_t src = xb + (g * TPJ + j) * TILE + q * 2048;
+                const uint32_t dst = fxb + (gi * GG + (qg >> 1)) * TILE + (qg & 1) * 2048;
+                noc_async_write(src, get_noc_addr(cx, cy, dst), 1024);
+                noc_async_write(src + 1024, get_noc_addr(cx, cy, dst + 1024), 1024);
+            }
+        }
+        noc_async_writes_flushed();
+        for (uint32_t j = 0; j < TPJ; ++j) {
+            const uint32_t jg = r * TPJ + j;
+            const uint32_t k = jg / GPC;
+            const uint32_t cx = MX0 + (k % MW);
+            const uint32_t cy = MY0 + (k / MW);
+            for (uint32_t q = 0; q < nq; ++q) {
+                noc_semaphore_inc(get_noc_addr(cx, cy, get_semaphore(SEM2)), 1);
+            }
+        }
+    }
+    {
+        DeviceZoneScopedN("PR_Xfwd");
+    }
+    noc.async_read_barrier<NocOptions::TXN_ID>({.trid = 1});
+    cbw.push_back(4 * TPJ);
+    {
+        DeviceZoneScopedN("PR_Wdone");
+    }
+    noc_async_atomic_barrier();
+    noc_async_write_barrier();
+#else
     cbx.reserve_back(NGRP * TPJ);
     cbw.reserve_back(4 * TPJ);
     // weights first (transaction id 1), then the x rows of group g (transaction id 2 + g): the compute of group g
@@ -161,4 +287,5 @@ void kernel_main() {
     }
     noc_async_atomic_barrier();
     noc_async_write_barrier();
+#endif
 }

@@ -40,7 +40,7 @@ from models.demos.blackhole.deepseek_v41_flash.tt.mhc_expand3 import mhc_expand3
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_lane import lane_ok, mhc_expand_front
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_mixes import mhc_post, mhc_proj
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_mixes2 import mhc_post2, mhc_proj2, proj_plan
-from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import mhc_mixes_cn
+from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import mhc_front_wbank, mhc_mixes_cn
 
 
 def _flag(name, default="0"):
@@ -167,6 +167,33 @@ class DSV41MHC:
             )  # first call per T class must be outside a trace
         return wt
 
+    def _wt_bank(self, plan, nb=8):
+        """DSV41_MHC_WBANK: the tiles of _wt(plan) re-paged so that projection core r = (bank b, slot k) = (r % nb, r // nb) finds its
+        4*TPJ tiles in ONE DRAM bank, contiguous there: an interleaved page p lives in bank p % nb at offset p // nb, so tile n of core r
+        goes to page nb * (k * 4*TPJ + n) + b. Same tile data, only the page order differs."""
+        key = ("bank", plan.S, plan.TPJ, nb)
+        wt = self._wts.get(key)
+        if wt is None:
+            S, TPJ, n, C = plan.S, plan.TPJ, self.n, self.dim
+            assert S % nb == 0, (S, nb)
+            fT = self._fn.t().contiguous().reshape(n, C // 32, 32, self.mix_col)
+            w = torch.zeros(S, n, TPJ, 32, 32)
+            w[..., : self.mix_col] = fT.reshape(n, S, TPJ, 32, self.mix_col).permute(1, 0, 2, 3, 4)
+            tiles = w.reshape(S, n * TPJ, 32, 32)  # tile n of core r = tiles[r, n] (the order of _wt)
+            per = n * TPJ
+            out = torch.zeros(S * per, 32, 32)
+            for r in range(S):
+                b, k = r % nb, r // nb
+                for t in range(per):
+                    out[nb * (k * per + t) + b] = tiles[r, t]
+            wt = self._wts[key] = self._up(out.reshape(1, 1, S * per * 32, 32))
+        return wt
+
+    @staticmethod
+    def wbank_first_page(plan, r, nb=8):
+        """first page of projection core r's weight block in the _wt_bank layout"""
+        return nb * ((r // nb) * 4 * plan.TPJ) + r % nb
+
     def mixes(self, x):
         """x [T,1,n,C] fp32 -> (pre [T,1,1,n], post [T,1,n,1], comb [T,1,n,n]) fp32."""
         T = x.shape[0]
@@ -230,11 +257,12 @@ class DSV41MHC:
         tg = 4 if Ti >= 8 and os.environ.get("DSV41_MHC_MIXES_T4", "1") == "1" else 8
         plan = proj_plan(Ti, self.dim, self.device, tg, T, shared=Ti > 8)
         w4 = self._norm_weight(w, T)
+        wbank = mhc_front_wbank(plan)
         pre, post, comb, h, rm = mhc_mixes_cn(
             x,
             pre_in,
             w4,
-            self._wt(plan),
+            self._wt_bank(plan) if wbank else self._wt(plan),
             self.consts9,
             plan,
             self.mix_col,
@@ -245,6 +273,7 @@ class DSV41MHC:
             emit_rm,
             self.post_fidelity,
             defer=defer,
+            wbank=wbank,
         )
         return ((pre, post, comb), h, rm) if emit_rm else ((pre, post, comb), h)
 

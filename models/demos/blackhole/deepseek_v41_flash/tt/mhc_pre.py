@@ -49,6 +49,24 @@ def _merged_set(cores):
     )
 
 
+def mhc_front_xfirst():
+    """DSV41_MHC_XFIRST=1 (call time, FRONT_FAST path): the projection readers issue the x rows of every token group before their weight
+    tiles, so the collapse+norm chain (x and pre_in only) no longer waits behind the weight stream. Same data, same compute: bit-identical.
+    """
+    return os.environ.get("DSV41_MHC_XFIRST", "0") == "1"
+
+
+def mhc_front_wbank(plan):
+    """DSV41_MHC_WBANK=1 (with XFIRST): every projection core reads its weight block from ONE DRAM bank as 16 KB packets (the caller
+    passes the bank-paged weights, mhc.DSV41MHC._wt_bank). Needs S % 8 == 0 and 4*TPJ % 4 == 0."""
+    return (
+        mhc_front_xfirst()
+        and os.environ.get("DSV41_MHC_WBANK", "0") == "1"
+        and plan.S % 8 == 0
+        and (4 * plan.TPJ) % 4 == 0
+    )
+
+
 def mhc_mixes_cn(
     x,
     pre_in,
@@ -64,6 +82,7 @@ def mhc_mixes_cn(
     emit_rm=False,
     fidelity=ttnn.MathFidelity.HiFi4,
     defer=False,
+    wbank=False,
 ):
     """-> (pre [T,1,1,4], post [T,1,4,1], comb [T,1,4,4], h bf16 [1,1,T,D] (norm applied), rm bf16 [T,1,1,D] or None)
     ``defer``: comb is written by a later program (tt/comb_defer.py: the caller flushes before reading it)."""
@@ -99,6 +118,8 @@ def mhc_mixes_cn(
         os.environ.get("DSV41_MHC_LANEPAR", "0") == "1"
     )  # lane-parallel switch: the unfused front takes the FRONT_FAST path too (the fused expand + front is mhc_lane.py)
     ff = os.environ.get("DSV41_MHC_FRONT_FAST", "0") == "1" or lp
+    xf = ff and mhc_front_xfirst()  # DSV41_MHC_XFIRST: x rows before the weights (proj5 reader)
+    assert not wbank or xf, "DSV41_MHC_WBANK needs the FRONT_FAST + XFIRST reader"
     TILE = 4096
     merged = ff or os.environ.get("DSV41_MHC_RANGES", "0") == "1"
     cs = (
@@ -154,7 +175,9 @@ def mhc_mixes_cn(
     rrt, wrt, crt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for r, (cx, cy) in enumerate(pcores):
         nvs = [max(0, min(TG, plan.tv - g * TG)) for g in range(max(G, 2))]
-        rrt[cx][cy] = [r] + nvs
+        rrt[cx][cy] = (
+            [r] + nvs + ([8 * ((r // 8) * 4 * TPJ) + r % 8] if wbank else [])
+        )  # WBANK: first page of the block (mhc._wt_bank)
         if par:
             wrt[cx][cy] = [r // PPT, (r % PPT) * TG] + [int(v) for q in pns for v in (q.x, q.y)]
         else:
@@ -173,19 +196,22 @@ def mhc_mixes_cn(
         _cb(p_set, P, 1, TILE, f32),
     ]
     NCONST = int(consts.shape[0])
+    proj_reader = _kernel(
+        "mhc_proj5_reader.cpp" if ff else "mhc_proj3_reader.cpp",
+        p_set,
+        [X, W, TG, plan.NJ, TPJ, G]
+        + ([FX, SEM2, gpc, GG, int(p0.x), int(p0.y), GX] if ff else [])
+        + _acc(x)
+        + _acc(wt),
+        rrt,
+        None,
+        ttnn.ReaderConfigDescriptor(),
+        common=[x.buffer_address(), wt.buffer_address()],
+    )
+    if xf:
+        proj_reader.defines = [("MHC_XFIRST", "1")] + ([("MHC_WBANK", "1")] if wbank else [])
     kernels += [
-        _kernel(
-            "mhc_proj5_reader.cpp" if ff else "mhc_proj3_reader.cpp",
-            p_set,
-            [X, W, TG, plan.NJ, TPJ, G]
-            + ([FX, SEM2, gpc, GG, int(p0.x), int(p0.y), GX] if ff else [])
-            + _acc(x)
-            + _acc(wt),
-            rrt,
-            None,
-            ttnn.ReaderConfigDescriptor(),
-            common=[x.buffer_address(), wt.buffer_address()],
-        ),
+        proj_reader,
         _kernel(
             "mhc_proj4_writer.cpp" if par else "mhc_proj3_writer.cpp",
             p_set,
@@ -351,6 +377,8 @@ def mhc_mixes_cn(
         tuple(_acc(rm_t)),
         int(defer),
         tuple(_acc(skin)) if defer else (),
+        int(xf),
+        int(wbank),
     )
     ttnn.generic_op([x, pre_in, w4, wt, consts, pre, post, comb, h] + ([skin] if defer else []) + [rm_t], prog)
     if defer:
