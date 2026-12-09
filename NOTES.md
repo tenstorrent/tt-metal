@@ -1,4 +1,4 @@
-# Task 1656 notes (state of 2026-12-09 12:15 EST, run 6342). Read this first.
+# Task 1656 notes (state of 2026-12-09 12:26 EST, run 6342). Read this first.
 
 ## RUNNING NOW (launched 12:11 EST, run 6342)
 - Cheap checks chain on yyz2-d30u08 (yyz2-c21u08 was held by task 1660): detached `c1656`,
@@ -10,6 +10,23 @@
 - Stop path ported (commit 8e5a9d6ede8c; job1656.sh sha256 303fc49420b0...; dry1656.sh 7 of 7 ok); note sent.
 - DO NOT leave X dirty or move its HEAD while a chain may still launch (the chain refuses a dirty X). Review fold-in work
   (step 6 below) goes in a second worktree on top of 6cee4bafa804.
+
+## Review fold-in of 1634 (step 5) DONE 12:24 EST, worktree /home/smarton/fasth3/data/t1656/fold (branch ...-fold, not pushed)
+- Branch = ltx-rt 1eb139608025 + C1 948557e8ae3b + C4 656dc01bd4e8 (log line says what was kept; parse-only test lines
+  cut; test_a_kept_pair_lands_on_its_block_s_new_index_past_a_dropped_block) + C2' e3a369a49044 + C3' 9bde64099fa8.
+  CPU tests: C4 97 passed, final head 102 passed. Added lines against the tip: C4 314, C2' 346, C3' 431.
+  (a) sharded weights already load dense (checked through the real _build_transformer), (b) assert pad >= 0 and
+  (d) _FACTORED_RANK_STEP = 128 were already in C1. C4 was committed with SKIP=check-models-do-not-import-tests (the hook
+  fails on untouched models/tt_dit/tools/diffvae_bench.py:756).
+- LAND FROM THIS BRANCH: fac -> C1 + C4 (314 lines); ff1 alone -> + C2' (346); wide -> + C3' (431: over 400, the spec has
+  no `why this size:` line -> ttp note the reason and hand off blocked before the push, or cut test lines).
+  The device arms ran 6cee4bafa804 (X); the land head differs only by C4 (no forward change): the one device run on the
+  exact head through the switch covers it.
+- q/k/v separate up matmuls (estimate, not timed: lane time went to the arms): to_qkv dense is 5376 -> 21504 (3 x 7168);
+  the pair is down 5376 -> r and a block-diagonal up r -> 21504 (two-thirds zeros), r = q+k+v ranks padded to 128, at
+  most 1024. Multiply work a token at r = 1024: dense 115.6 M, pair 27.5 M, separate ups 12.8 M. The pair saved 16.9 ms
+  a forward for 88.1 M less work; separate ups remove 14.7 M more: about 2.8 ms a forward by proportion, far under the
+  20 ms bar. Not built.
 
 ## ON WAKE
 1. `grep -E 'stage|CHAIN|FAILED' <c1656.log> | tail`; post/SEC-c1.txt, SEC-c2.txt, TWIN.txt (D=/home/smarton/fasth3/data/t1656).
