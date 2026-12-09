@@ -2,6 +2,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// Top-K XL on Quasar: the SFPU bitonic sort, merge and rebuild for K = 512, 1024 and 2048, and the index stamp and
+// split phases around them. The Public API section at the bottom holds the entry points the
+// llk_math_eltwise_unary_sfpu_topk_xl_* wrappers call; the topk_xl namespace above it holds their helpers.
+//
+// A fused word is [bf16 value | u16 index]. The stamp key-encodes it so the two's-complement SFPSWAP compare orders it
+// as sign-magnitude; the split phases and remove_msb_values decode it again. An unfused sequence holds FP32 values
+// and, one sequence further on, INT32 indices.
+
 #pragma once
 
 #include <cstdint>
@@ -18,34 +26,6 @@
 
 namespace ckernel {
 namespace sfpu {
-
-/** @brief Phase run by @ref calculate_topk_xl. */
-enum class TopkXlOp : std::uint32_t {
-    LocalSort,                          // arg = ascending
-    LocalSortEarlyExit,                 // arg = ascending; K >= 1024
-    Merge,                              // arg unused
-    Rebuild,                            // arg = ascending
-    RebuildColumns,                     // arg = ascending; K == 1024, fused
-    Stamp,                              // TPARAM = core_id (column-major)
-    StampRowMajor,                      // TPARAM = core_id (row-major numbering)
-    StampRt,                            // arg = chunk_id (< 32)
-    SeparateIndices,                    // TPARAM = group_id (shift in LREG12)
-    SeparateIndicesRowMajor,            // chunk base in LREG12
-    SeparateIndicesRowMajorGlobal,      // field mask in LREG12
-    SeparateIndicesRowMajorGlobalBase,  // arg = seg_base
-    AdvanceChunkBase,                   // dst_index unused; LREG12 += K
-    RemoveMsbValues,
-    MarkNegInfIndices,
-    MoveSegmentResult,  // K == 2048
-};
-
-/** @brief State programmed by @ref init_topk_xl. */
-enum class TopkXlInit : std::uint32_t {
-    Sort,                           // no-op beyond the base SFPU init
-    SeparateIndices,                // arg = group_id_bit_shift -> LREG12
-    SeparateIndicesRowMajor,        // arg = chunk_base -> LREG12; LREG13 = 0xF; LREG14 = 1
-    SeparateIndicesRowMajorGlobal,  // LREG12 = 0xF800; LREG13 = 0xF; LREG14 = 1
-};
 
 namespace topk_xl {
 
@@ -917,182 +897,6 @@ inline bool local_sort_head(const bool ascending) {
 }
 
 // =============================================================================
-//  Sort phases
-// =============================================================================
-
-template <std::uint32_t K, EarlyExit EARLY_EXIT>
-inline void local_sort(const bool ascending) {
-    static_assert(EARLY_EXIT == EarlyExit::No || K >= 1024, "the early exit needs K >= 1024");
-    constexpr std::uint32_t rsf = Geometry<K>::rsf;
-    set_addr_mod6<SORT_ADDR_MOD6_INC>();
-    set_sfpu_ctrl<sort_sfpu_ctrl<Fused::Yes>()>();
-    set_dest_rwc<0>();
-
-    const bool dir = local_sort_head<K, EARLY_EXIT>(ascending);
-    if constexpr (EARLY_EXIT == EarlyExit::No) {
-        sort_transposed_column_pairs<rsf, WindowSize::FOUR, Stride::TWO>(dir);
-        set_lane_flip<LaneFlip::EVERY_2_LANES>();
-        canonical_big_block_columns<rsf>(dir);
-        clear_lane_flip();
-
-        sort_transposed_column_pairs<rsf, WindowSize::EIGHT, Stride::FOUR>(dir);
-        set_lane_flip<LaneFlip::EVERY_4_LANES>();
-        canonical_big_block_columns<rsf>(dir);
-        clear_lane_flip();
-
-        sort_transposed_column_pairs<rsf, WindowSize::THIRTY_TWO, Stride::EIGHT>(dir);
-        canonical_big_block_columns<rsf>(dir);
-
-        TTI_CLEARDVALID(
-            p_cleardvalid::CLR_SRCB_VLD,
-            0 /*cleardvalid_S*/,
-            0 /*dest_dvalid_reset*/,
-            0 /*dest_dvalid_client_bank_reset*/,
-            0 /*dest_pulse_last*/,
-            0 /*reset*/);  // consume the dummy SrcB valid
-    }
-    set_sfpu_ctrl<0>();
-}
-
-template <std::uint32_t K, Fused FUSED>
-inline void merge() {
-    using geometry = Geometry<K>;
-    constexpr std::uint32_t distance = (FUSED == Fused::Yes ? TILE_ROWS : 2 * TILE_ROWS) * geometry::tps;
-    [[maybe_unused]] constexpr std::uint32_t idx = geometry::indices_offset;
-    constexpr std::uint32_t n_iters = (FUSED == Fused::Yes ? 2 : 4) * geometry::rsf;
-    constexpr std::uint32_t fold = FUSED == Fused::Yes ? FACE_INC : HALF_FACE_INC;
-    constexpr std::uint32_t body_len =
-        FUSED == Fused::Yes
-            ? 8 + window_sort_len<WindowSize::THIRTY_TWO, Stride::SIXTEEN, Stride::SIXTEEN>() + 4
-            : 8 + window_sort_len<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::EIGHT, Transposes::BOTH, Fused::No>() +
-                  8;
-    static_assert(body_len <= REPLAY_BANK_DEPTH, "the merge body must fit 32 slots");
-
-    set_addr_mod6<fold>();
-    set_sfpu_ctrl<sort_sfpu_ctrl<FUSED>()>();
-    set_dest_rwc<0>();
-    if constexpr (FUSED == Fused::Yes) {
-        load_replay_buf<0, body_len>([] {
-            load16_rows_x2<distance>();
-            window_sort<WindowSize::THIRTY_TWO, Stride::SIXTEEN, Stride::SIXTEEN, Order::DESCENDING>();
-            store4_rows_top_only<FACE_INC, fold>();
-        });
-    } else {
-        load_replay_buf<0, body_len>([] {
-            load8_rows_x2_unfused<idx, distance>();
-            window_sort<
-                WindowSize::THIRTY_TWO,
-                Stride::EIGHT,
-                Stride::EIGHT,
-                Order::DESCENDING,
-                Transposes::BOTH,
-                Fused::No>();
-            store8_rows_x2_unfused<idx, distance, HALF_FACE_INC, fold>();
-        });
-    }
-    for (std::uint32_t col = 0; col < 2; col++) {
-        reset_dest_rwc(col * ODD_COLUMN_RWC);
-        for (std::uint32_t i = 0; i < n_iters; i++) {
-            replay<0, body_len>();
-        }
-    }
-    set_dest_rwc<0>();
-    set_sfpu_ctrl<0>();
-}
-
-template <std::uint32_t K, Fused FUSED>
-inline void rebuild(const bool dir) {
-    using geometry = Geometry<K>;
-    constexpr std::uint32_t rsf = geometry::rsf;
-    constexpr std::uint32_t n_iters_column_pairs = 2 * rsf;
-    set_addr_mod6<SORT_ADDR_MOD6_INC>();
-    set_sfpu_ctrl<sort_sfpu_ctrl<FUSED>()>();
-    set_dest_rwc<0>();
-
-    if constexpr (FUSED == Fused::Yes) {
-        transpose_faces<n_iters_column_pairs, Fused::Yes, 0>();
-        sort_column_pairs(n_iters_column_pairs, dir);
-        set_dest_rwc<0>();
-        transpose_faces<n_iters_column_pairs, Fused::Yes, 0>();
-        canonical_big_block_columns<rsf>(dir);
-    } else {
-        constexpr IndicesOffset indices = geometry::tps == 2 ? IndicesOffset::TWO_TILES : IndicesOffset::ONE_TILE;
-        constexpr std::uint32_t idx = static_cast<std::uint32_t>(indices);
-        transpose_faces<n_iters_column_pairs, Fused::No, idx>();
-
-        window_sort_rows<
-            WindowSize::THIRTY_TWO,
-            Stride::EIGHT,
-            Stride::ONE,
-            GroupOffset::HALF_FACE,
-            DstAdvance::ONE_FACE,
-            Fused::No,
-            indices>(n_iters_column_pairs, dir);
-        set_dest_rwc<ODD_COLUMN_RWC>();
-        window_sort_rows<
-            WindowSize::THIRTY_TWO,
-            Stride::EIGHT,
-            Stride::ONE,
-            GroupOffset::HALF_FACE,
-            DstAdvance::ONE_FACE,
-            Fused::No,
-            indices,
-            ReplayMode::REPLAY>(n_iters_column_pairs, dir);
-        set_dest_rwc<0>();
-
-        transpose_faces<n_iters_column_pairs, Fused::No, idx>();
-
-        for (std::uint32_t col = 0; col < 2; col++) {
-            const std::uint32_t col_rwc = col * ODD_COLUMN_RWC;
-            if constexpr (rsf >= 4) {
-                window_sort_rows<
-                    WindowSize::THIRTY_TWO,
-                    Stride::EIGHT,
-                    Stride::EIGHT,
-                    GroupOffset::FOUR_FACES,
-                    DstAdvance::HALF_FACE,
-                    Fused::No,
-                    indices>(8 /*iterations*/, dir);
-                reset_dest_rwc(col_rwc);
-            }
-            if constexpr (rsf >= 2) {
-                unfused_step_groups<indices, GroupOffset::TWO_FACES>(rsf >> 1, dir);
-                reset_dest_rwc(col_rwc);
-            }
-            unfused_step_groups<indices, GroupOffset::ONE_FACE>(rsf, dir);
-            reset_dest_rwc(col_rwc);
-            window_sort_rows<
-                WindowSize::THIRTY_TWO,
-                Stride::EIGHT,
-                Stride::ONE,
-                GroupOffset::HALF_FACE,
-                DstAdvance::ONE_FACE,
-                Fused::No,
-                indices>(n_iters_column_pairs, dir);
-            reset_dest_rwc(ODD_COLUMN_RWC - col_rwc);  // next column's base; 0 after the odd column
-        }
-    }
-
-    TTI_CLEARDVALID(
-        p_cleardvalid::CLR_SRCB_VLD,
-        0 /*cleardvalid_S*/,
-        0 /*dest_dvalid_reset*/,
-        0 /*dest_dvalid_client_bank_reset*/,
-        0 /*dest_pulse_last*/,
-        0 /*reset*/);  // consume the dummy SrcB valid
-    set_sfpu_ctrl<0>();
-}
-
-template <std::uint32_t K>
-inline void rebuild_columns(const bool ascending) {
-    static_assert(K == 1024, "the column rebuild sorts the 64-row columns of one K = 1024 tile");
-    set_addr_mod6<SORT_ADDR_MOD6_INC>();
-    set_sfpu_ctrl<sort_sfpu_ctrl<Fused::Yes>()>();
-    canonical_big_block_columns<Geometry<K>::rsf>(ascending);
-    set_sfpu_ctrl<0>();
-}
-
-// =============================================================================
 //  Index stamp
 // =============================================================================
 
@@ -1204,7 +1008,6 @@ inline void stamp(LoadId load_id) {
 //  Index extraction
 // =============================================================================
 
-// Load a fused word and decode it: LREG1 = value word (bf16 << 16), LREG0 = raw u16 index.
 // Instruction counts of the split helpers, for the replay bodies below. Each is asserted against the
 // emitted stream by the replay-length static_asserts; keep them in step when a helper changes.
 constexpr std::uint32_t SPLIT_FUSED_WORD_LEN = 5;
@@ -1217,6 +1020,7 @@ constexpr std::uint32_t decode_row_major_len() {
     return K == 2048 ? 23 : 18;
 }
 
+// Load a fused word and decode it: LREG1 = value word (bf16 << 16), LREG0 = raw u16 index.
 inline void split_fused_word() {
     TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
     TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, p_sfpu::sfp_sfpcast_mod::TWO_SC_TO_SM);  // key -> [bf16 | u16]
@@ -1271,41 +1075,10 @@ inline void decode_row_major() {
     TTI_SFPMOV(p_sfpu::LREG2, p_sfpu::LREG0, SFPMOV_MOD1_COPY);
 }
 
-template <std::uint32_t K, std::uint32_t GROUP_ID>
-inline void separate_indices() {
-    using geometry = Geometry<K>;
-    constexpr std::uint32_t body_len = 10;
-    set_addr_mod6<EIGHTH_FACE_INC>();
-    set_dest_rwc<0>();
-    load_replay_buf<0, body_len>([] {
-        split_fused_word();
-        TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_USHORT, GROUP_ID);
-        TTI_SFPSHFT(0 /*imm12_math*/, PROG_LREG12, p_sfpu::LREG2, SFPSHFT_MOD1_REG_LOGICAL);  // group_id << LREG12
-        TTI_SFPOR(p_sfpu::LREG2, p_sfpu::LREG0);
-        store_split_word<geometry::indices_offset>();
-    });
-    for (std::uint32_t i = 0; i < geometry::row_pair_iterations; i++) {
-        replay<0, body_len>();
-    }
-}
-
-template <std::uint32_t K>
-inline void separate_indices_row_major() {
-    using geometry = Geometry<K>;
-    constexpr std::uint32_t body_len =
-        SPLIT_FUSED_WORD_LEN + decode_row_major_len<K>() + 1 /*chunk-base OR*/ + STORE_SPLIT_WORD_LEN;
-    static_assert(body_len <= REPLAY_BANK_DEPTH, "the row-major split body must fit the replay bank");
-    set_addr_mod6<EIGHTH_FACE_INC>();
-    set_dest_rwc<0>();
-    load_replay_buf<0, body_len>([] {
-        split_fused_word();
-        decode_row_major<K>();
-        TTI_SFPOR(PROG_LREG12, p_sfpu::LREG0);  // + chunk base
-        store_split_word<geometry::indices_offset>();
-    });
-    for (std::uint32_t i = 0; i < geometry::row_pair_iterations; i++) {
-        replay<0, body_len>();
-    }
+// LREG13 / LREG14 masks of decode_row_major.
+inline void load_row_decode_masks() {
+    load_config32<p_sfpconfig::PROG_CONST_LREG13, 0, ROW_DECODE_MASK4>();
+    load_config32<p_sfpconfig::PROG_CONST_LREG14, 0, ROW_DECODE_BIT_MASK1>();
 }
 
 template <std::uint32_t K, bool OR_SEGMENT_BASE>
@@ -1352,16 +1125,314 @@ inline void separate_indices_global() {
     }
 }
 
+}  // namespace topk_xl
+
+// =============================================================================
+//  Public API
+// =============================================================================
+//
+//  Entry points of the llk_math_eltwise_unary_sfpu_topk_xl_* wrappers. Each runs once on the whole sequence at the
+//  Dest section base its wrapper opened, and owns ADDR_MOD_6 and the replay buffer for the call.
+
+// =============================================================================
+//  Sort phases
+// =============================================================================
+
+// With early_exit_K64 each 64-row Dest column is sorted on its own and nothing crosses a column; only the full sort
+// consumes a dummy SrcB valid.
+template <std::uint32_t K, bool early_exit_K64 = false>
+inline void _topk_xl_local_sort_generic_(const bool ascending) {
+    using namespace topk_xl;
+    static_assert(!early_exit_K64 || K >= 1024, "the early exit needs K >= 1024");
+    constexpr EarlyExit EARLY_EXIT = early_exit_K64 ? EarlyExit::Yes : EarlyExit::No;
+    constexpr std::uint32_t rsf = Geometry<K>::rsf;
+    set_addr_mod6<SORT_ADDR_MOD6_INC>();
+    set_sfpu_ctrl<sort_sfpu_ctrl<Fused::Yes>()>();
+    set_dest_rwc<0>();
+
+    const bool dir = local_sort_head<K, EARLY_EXIT>(ascending);
+    if constexpr (!early_exit_K64) {
+        sort_transposed_column_pairs<rsf, WindowSize::FOUR, Stride::TWO>(dir);
+        set_lane_flip<LaneFlip::EVERY_2_LANES>();
+        canonical_big_block_columns<rsf>(dir);
+        clear_lane_flip();
+
+        sort_transposed_column_pairs<rsf, WindowSize::EIGHT, Stride::FOUR>(dir);
+        set_lane_flip<LaneFlip::EVERY_4_LANES>();
+        canonical_big_block_columns<rsf>(dir);
+        clear_lane_flip();
+
+        sort_transposed_column_pairs<rsf, WindowSize::THIRTY_TWO, Stride::EIGHT>(dir);
+        canonical_big_block_columns<rsf>(dir);
+
+        TTI_CLEARDVALID(
+            p_cleardvalid::CLR_SRCB_VLD,
+            0 /*cleardvalid_S*/,
+            0 /*dest_dvalid_reset*/,
+            0 /*dest_dvalid_client_bank_reset*/,
+            0 /*dest_pulse_last*/,
+            0 /*reset*/);  // consume the dummy SrcB valid
+    }
+    set_sfpu_ctrl<0>();
+}
+
 template <std::uint32_t K>
-inline void advance_chunk_base() {
+inline void _topk_xl_local_sort_(const bool ascending) {
+    _topk_xl_local_sort_generic_<K, false>(ascending);
+}
+
+// Bitonic-merge the descending run at the section base with the ascending run one sequence further on (fused) or
+// past the value and index regions (unfused): the merged top K replaces the first run, the second run's slots die.
+template <std::uint32_t K, bool fused>
+inline void _topk_xl_merge_() {
+    using namespace topk_xl;
+    constexpr Fused FUSED = fused ? Fused::Yes : Fused::No;
+    using geometry = Geometry<K>;
+    constexpr std::uint32_t distance = (fused ? TILE_ROWS : 2 * TILE_ROWS) * geometry::tps;
+    [[maybe_unused]] constexpr std::uint32_t idx = geometry::indices_offset;
+    constexpr std::uint32_t n_iters = (fused ? 2 : 4) * geometry::rsf;
+    constexpr std::uint32_t fold = fused ? FACE_INC : HALF_FACE_INC;
+    constexpr std::uint32_t body_len =
+        fused
+            ? 8 + window_sort_len<WindowSize::THIRTY_TWO, Stride::SIXTEEN, Stride::SIXTEEN>() + 4
+            : 8 + window_sort_len<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::EIGHT, Transposes::BOTH, Fused::No>() +
+                  8;
+    static_assert(body_len <= REPLAY_BANK_DEPTH, "the merge body must fit 32 slots");
+
+    set_addr_mod6<fold>();
+    set_sfpu_ctrl<sort_sfpu_ctrl<FUSED>()>();
+    set_dest_rwc<0>();
+    if constexpr (fused) {
+        load_replay_buf<0, body_len>([] {
+            load16_rows_x2<distance>();
+            window_sort<WindowSize::THIRTY_TWO, Stride::SIXTEEN, Stride::SIXTEEN, Order::DESCENDING>();
+            store4_rows_top_only<FACE_INC, fold>();
+        });
+    } else {
+        load_replay_buf<0, body_len>([] {
+            load8_rows_x2_unfused<idx, distance>();
+            window_sort<
+                WindowSize::THIRTY_TWO,
+                Stride::EIGHT,
+                Stride::EIGHT,
+                Order::DESCENDING,
+                Transposes::BOTH,
+                Fused::No>();
+            store8_rows_x2_unfused<idx, distance, HALF_FACE_INC, fold>();
+        });
+    }
+    for (std::uint32_t col = 0; col < 2; col++) {
+        reset_dest_rwc(col * ODD_COLUMN_RWC);
+        for (std::uint32_t i = 0; i < n_iters; i++) {
+            replay<0, body_len>();
+        }
+    }
+    set_dest_rwc<0>();
+    set_sfpu_ctrl<0>();
+}
+
+template <std::uint32_t K, bool fused>
+inline void _topk_xl_rebuild_(const bool ascending) {
+    using namespace topk_xl;
+    constexpr Fused FUSED = fused ? Fused::Yes : Fused::No;
+    using geometry = Geometry<K>;
+    constexpr std::uint32_t rsf = geometry::rsf;
+    constexpr std::uint32_t n_iters_column_pairs = 2 * rsf;
+    set_addr_mod6<SORT_ADDR_MOD6_INC>();
+    set_sfpu_ctrl<sort_sfpu_ctrl<FUSED>()>();
+    set_dest_rwc<0>();
+
+    if constexpr (fused) {
+        transpose_faces<n_iters_column_pairs, Fused::Yes, 0>();
+        sort_column_pairs(n_iters_column_pairs, ascending);
+        set_dest_rwc<0>();
+        transpose_faces<n_iters_column_pairs, Fused::Yes, 0>();
+        canonical_big_block_columns<rsf>(ascending);
+    } else {
+        constexpr IndicesOffset indices = geometry::tps == 2 ? IndicesOffset::TWO_TILES : IndicesOffset::ONE_TILE;
+        constexpr std::uint32_t idx = static_cast<std::uint32_t>(indices);
+        transpose_faces<n_iters_column_pairs, Fused::No, idx>();
+
+        window_sort_rows<
+            WindowSize::THIRTY_TWO,
+            Stride::EIGHT,
+            Stride::ONE,
+            GroupOffset::HALF_FACE,
+            DstAdvance::ONE_FACE,
+            Fused::No,
+            indices>(n_iters_column_pairs, ascending);
+        set_dest_rwc<ODD_COLUMN_RWC>();
+        window_sort_rows<
+            WindowSize::THIRTY_TWO,
+            Stride::EIGHT,
+            Stride::ONE,
+            GroupOffset::HALF_FACE,
+            DstAdvance::ONE_FACE,
+            Fused::No,
+            indices,
+            ReplayMode::REPLAY>(n_iters_column_pairs, ascending);
+        set_dest_rwc<0>();
+
+        transpose_faces<n_iters_column_pairs, Fused::No, idx>();
+
+        for (std::uint32_t col = 0; col < 2; col++) {
+            const std::uint32_t col_rwc = col * ODD_COLUMN_RWC;
+            if constexpr (rsf >= 4) {
+                window_sort_rows<
+                    WindowSize::THIRTY_TWO,
+                    Stride::EIGHT,
+                    Stride::EIGHT,
+                    GroupOffset::FOUR_FACES,
+                    DstAdvance::HALF_FACE,
+                    Fused::No,
+                    indices>(8 /*iterations*/, ascending);
+                reset_dest_rwc(col_rwc);
+            }
+            if constexpr (rsf >= 2) {
+                unfused_step_groups<indices, GroupOffset::TWO_FACES>(rsf >> 1, ascending);
+                reset_dest_rwc(col_rwc);
+            }
+            unfused_step_groups<indices, GroupOffset::ONE_FACE>(rsf, ascending);
+            reset_dest_rwc(col_rwc);
+            window_sort_rows<
+                WindowSize::THIRTY_TWO,
+                Stride::EIGHT,
+                Stride::ONE,
+                GroupOffset::HALF_FACE,
+                DstAdvance::ONE_FACE,
+                Fused::No,
+                indices>(n_iters_column_pairs, ascending);
+            reset_dest_rwc(ODD_COLUMN_RWC - col_rwc);  // next column's base; 0 after the odd column
+        }
+    }
+
+    TTI_CLEARDVALID(
+        p_cleardvalid::CLR_SRCB_VLD,
+        0 /*cleardvalid_S*/,
+        0 /*dest_dvalid_reset*/,
+        0 /*dest_dvalid_client_bank_reset*/,
+        0 /*dest_pulse_last*/,
+        0 /*reset*/);  // consume the dummy SrcB valid
+    set_sfpu_ctrl<0>();
+}
+
+template <std::uint32_t K>
+inline void _topk_xl_rebuild_columns_(const bool ascending) {
+    using namespace topk_xl;
+    static_assert(K == 1024, "the column rebuild sorts the 64-row columns of one K = 1024 tile");
+    set_addr_mod6<SORT_ADDR_MOD6_INC>();
+    set_sfpu_ctrl<sort_sfpu_ctrl<Fused::Yes>()>();
+    canonical_big_block_columns<Geometry<K>::rsf>(ascending);
+    set_sfpu_ctrl<0>();
+}
+
+// =============================================================================
+//  Index stamp
+// =============================================================================
+
+template <std::uint32_t K, std::uint32_t core_id, bool row_major = false>
+inline void _topk_xl_add_lsb_indices_() {
+    using namespace topk_xl;
+    static_assert(core_id < CHUNK_ID_LIMIT, "core_id must fit the 5-bit id field");
+    stamp<K, row_major>([] { TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_USHORT, core_id); });
+}
+
+template <std::uint32_t K>
+inline void _topk_xl_add_lsb_indices_rt_(const std::uint32_t chunk_id) {
+    using namespace topk_xl;
+    LLK_ASSERT(chunk_id < CHUNK_ID_LIMIT, "chunk_id must fit the 5-bit id field");
+    stamp<K, false>([chunk_id] { TT_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_USHORT, chunk_id); });
+}
+
+// =============================================================================
+//  Index extraction
+// =============================================================================
+
+inline void _topk_xl_separate_indices_init_(const std::uint32_t group_id_bit_shift) {
+    using namespace topk_xl;
+    LLK_ASSERT(
+        group_id_bit_shift <= MAX_GROUP_ID_SHIFT, "group_id_bit_shift must keep a 16-bit group_id inside 32 bits");
+    load_config32<p_sfpconfig::PROG_CONST_LREG12>(0 /*upper16*/, group_id_bit_shift & 0xFFFF);
+}
+
+template <std::uint32_t K, std::uint32_t group_id>
+inline void _topk_xl_separate_indices_() {
+    using namespace topk_xl;
+    static_assert(group_id <= MAX_GROUP_ID, "group_id must fit 16 bits");
+    using geometry = Geometry<K>;
+    constexpr std::uint32_t body_len = 10;
+    set_addr_mod6<EIGHTH_FACE_INC>();
+    set_dest_rwc<0>();
+    load_replay_buf<0, body_len>([] {
+        split_fused_word();
+        TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_USHORT, group_id);
+        TTI_SFPSHFT(0 /*imm12_math*/, PROG_LREG12, p_sfpu::LREG2, SFPSHFT_MOD1_REG_LOGICAL);  // group_id << LREG12
+        TTI_SFPOR(p_sfpu::LREG2, p_sfpu::LREG0);
+        store_split_word<geometry::indices_offset>();
+    });
+    for (std::uint32_t i = 0; i < geometry::row_pair_iterations; i++) {
+        replay<0, body_len>();
+    }
+}
+
+inline void _topk_xl_separate_indices_row_major_init_(const std::uint32_t chunk_base) {
+    using namespace topk_xl;
+    load_config32<p_sfpconfig::PROG_CONST_LREG12>(chunk_base >> 16, chunk_base & 0xFFFF);
+    load_row_decode_masks();
+}
+
+template <std::uint32_t K>
+inline void _topk_xl_separate_indices_row_major_() {
+    using namespace topk_xl;
+    using geometry = Geometry<K>;
+    constexpr std::uint32_t body_len =
+        SPLIT_FUSED_WORD_LEN + decode_row_major_len<K>() + 1 /*chunk-base OR*/ + STORE_SPLIT_WORD_LEN;
+    static_assert(body_len <= REPLAY_BANK_DEPTH, "the row-major split body must fit the replay bank");
+    set_addr_mod6<EIGHTH_FACE_INC>();
+    set_dest_rwc<0>();
+    load_replay_buf<0, body_len>([] {
+        split_fused_word();
+        decode_row_major<K>();
+        TTI_SFPOR(PROG_LREG12, p_sfpu::LREG0);  // + chunk base
+        store_split_word<geometry::indices_offset>();
+    });
+    for (std::uint32_t i = 0; i < geometry::row_pair_iterations; i++) {
+        replay<0, body_len>();
+    }
+}
+
+template <std::uint32_t K>
+inline void _topk_xl_separate_indices_row_major_advance_chunk_base_() {
+    using namespace topk_xl;
     TTI_SFPMOV(PROG_LREG12, p_sfpu::LREG0, SFPMOV_MOD1_COPY);
     TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_USHORT, K);
     TTI_SFPIADD(0 /*imm12_math*/, p_sfpu::LREG2, p_sfpu::LREG0, SFPIADD_MOD1_REG_NO_CC);
     config_from_lreg0<p_sfpconfig::PROG_CONST_LREG12>();
 }
 
+inline void _topk_xl_separate_indices_row_major_global_init_() {
+    using namespace topk_xl;
+    load_config32<p_sfpconfig::PROG_CONST_LREG12, 0, CHUNK_ID_FIELD_MASK>();
+    load_row_decode_masks();
+}
+
 template <std::uint32_t K>
-inline void remove_msb_values() {
+inline void _topk_xl_separate_indices_row_major_global_() {
+    topk_xl::separate_indices_global<K, false>();
+}
+
+template <std::uint32_t K>
+inline void _topk_xl_separate_indices_row_major_global_base_(const std::uint32_t seg_base) {
+    using namespace topk_xl;
+    LLK_ASSERT(seg_base % ((1u << CHUNK_INDEX_BITS) * K) == 0, "seg_base must be a multiple of 32 * K");
+    TT_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_UPPER, seg_base >> 16);
+    TT_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_LOWER, seg_base & 0xFFFF);
+    separate_indices_global<K, true>();
+}
+
+template <std::uint32_t K>
+inline void _topk_xl_remove_msb_values_() {
+    using namespace topk_xl;
     constexpr std::uint32_t body_len = 4;
     set_addr_mod6<EIGHTH_FACE_INC>();
     set_dest_rwc<0>();
@@ -1376,8 +1447,13 @@ inline void remove_msb_values() {
     }
 }
 
+// =============================================================================
+//  Survivor epilogue
+// =============================================================================
+
 template <std::uint32_t K>
-inline void mark_neginf_indices() {
+inline void _topk_large_indices_mark_neginf_indices_() {
+    using namespace topk_xl;
     using geometry = Geometry<K>;
     set_addr_mod6<EIGHTH_FACE_INC>();
     set_dest_rwc<0>();
@@ -1398,7 +1474,8 @@ inline void mark_neginf_indices() {
     }
 }
 
-inline void move_segment_result() {
+inline void _topk_large_indices_move_segment_result_() {
+    using namespace topk_xl;
     constexpr std::uint32_t destination_offset = MOVE_SEGMENT_TILES * TILE_ROWS;
     constexpr std::uint32_t iterations = MOVE_SEGMENT_TILES * TILE_ROWS / EIGHTH_FACE_INC;
     set_addr_mod6<EIGHTH_FACE_INC>();
@@ -1415,108 +1492,6 @@ inline void move_segment_result() {
     });
     for (std::uint32_t i = 0; i < iterations / pairs_per_body; i++) {
         replay<0, body_len>();
-    }
-}
-
-}  // namespace topk_xl
-
-/**
- * @brief Program the LREG12-14 constants a Top-K XL index split reads.
- *
- * @tparam INIT: State to program, values = <Sort/SeparateIndices/SeparateIndicesRowMajor/SeparateIndicesRowMajorGlobal>
- * @tparam K: Elements per sequence, values = <512/1024/2048>; Sort only
- * @tparam FUSED: Fused or unfused layout; Sort only
- * @param arg: group_id_bit_shift (SeparateIndices, <= 16) or chunk_base (SeparateIndicesRowMajor)
- * @note Call after the base SFPU init. Sort programs nothing: every sort phase programs its own ADDR_MOD_6 and
- *       SFPU control register.
- */
-template <TopkXlInit INIT, std::uint32_t K = 512, bool FUSED = true>
-inline void init_topk_xl(const std::uint32_t arg = 0) {
-    static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024 or 2048");
-    static_assert(INIT == TopkXlInit::Sort || (K == 512 && FUSED), "K and FUSED select nothing outside the Sort init");
-    using namespace topk_xl;
-    if constexpr (INIT == TopkXlInit::SeparateIndices) {
-        LLK_ASSERT(arg <= MAX_GROUP_ID_SHIFT, "group_id_bit_shift must keep a 16-bit group_id inside 32 bits");
-        load_config32<p_sfpconfig::PROG_CONST_LREG12>(0 /*upper16*/, arg & 0xFFFF);
-    } else if constexpr (INIT == TopkXlInit::SeparateIndicesRowMajor) {
-        load_config32<p_sfpconfig::PROG_CONST_LREG12>(arg >> 16, arg & 0xFFFF);
-        load_config32<p_sfpconfig::PROG_CONST_LREG13, 0, ROW_DECODE_MASK4>();
-        load_config32<p_sfpconfig::PROG_CONST_LREG14, 0, ROW_DECODE_BIT_MASK1>();
-    } else if constexpr (INIT == TopkXlInit::SeparateIndicesRowMajorGlobal) {
-        load_config32<p_sfpconfig::PROG_CONST_LREG12, 0, CHUNK_ID_FIELD_MASK>();
-        load_config32<p_sfpconfig::PROG_CONST_LREG13, 0, ROW_DECODE_MASK4>();
-        load_config32<p_sfpconfig::PROG_CONST_LREG14, 0, ROW_DECODE_BIT_MASK1>();
-    }
-}
-
-/**
- * @brief Run one Top-K XL phase in place on the K-element sequence at the current Dest section base.
- *
- * Fused words are `[bf16 value | u16 index]`, key-encoded between a Stamp and a Separate / RemoveMsbValues so the
- * two's-complement SFPSWAP compare orders them as sign-magnitude. Unfused sequences hold FP32 values and, one sequence
- * further on, INT32 indices.
- *
- * @tparam OP: Phase to run, see @ref TopkXlOp
- * @tparam K: Elements per sequence, values = <512/1024/2048>
- * @tparam FUSED: Fused or unfused layout; Merge and Rebuild only, values = <true/false>
- * @tparam TPARAM: core_id (Stamp / StampRowMajor, <= 31) or group_id (SeparateIndices, <= 0xFFFF)
- * @param dst_index: Unused; the params layer has set the section base to this tile
- * @param arg: ascending (LocalSort*, Rebuild*), chunk_id (StampRt, < 32) or seg_base (...GlobalBase)
- * @note Owns ADDR_MOD_6 and the replay buffer for the call. Rebuild ends ascending when `arg` is set and descending
- *       otherwise; Merge writes the descending top half into the first run and leaves the second run's slots dead.
- *       LocalSort and Rebuild consume one dummy SrcB valid, which the unpack thread must post per call.
- */
-template <TopkXlOp OP, std::uint32_t K, bool FUSED = true, std::uint32_t TPARAM = 0>
-inline void calculate_topk_xl(
-    [[maybe_unused]] const std::uint32_t dst_index, [[maybe_unused]] const std::uint32_t arg = 0) {
-    using namespace topk_xl;
-    static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024 or 2048");
-    constexpr bool takes_fused = OP == TopkXlOp::Merge || OP == TopkXlOp::Rebuild;
-    static_assert(takes_fused || FUSED, "only Merge and Rebuild have an unfused form");
-    constexpr bool takes_tparam =
-        OP == TopkXlOp::Stamp || OP == TopkXlOp::StampRowMajor || OP == TopkXlOp::SeparateIndices;
-    static_assert(takes_tparam || TPARAM == 0, "TPARAM is used by Stamp, StampRowMajor and SeparateIndices only");
-    constexpr Fused fused = static_cast<Fused>(FUSED);
-
-    if constexpr (OP == TopkXlOp::LocalSort) {
-        local_sort<K, EarlyExit::No>(arg != 0);
-    } else if constexpr (OP == TopkXlOp::LocalSortEarlyExit) {
-        static_assert(K >= 1024, "the early-exit local sort needs K >= 1024");
-        local_sort<K, EarlyExit::Yes>(arg != 0);
-    } else if constexpr (OP == TopkXlOp::Merge) {
-        merge<K, fused>();
-    } else if constexpr (OP == TopkXlOp::Rebuild) {
-        rebuild<K, fused>(arg != 0);
-    } else if constexpr (OP == TopkXlOp::RebuildColumns) {
-        rebuild_columns<K>(arg != 0);
-    } else if constexpr (OP == TopkXlOp::Stamp || OP == TopkXlOp::StampRowMajor) {
-        static_assert(TPARAM < CHUNK_ID_LIMIT, "core_id must fit the 5-bit id field");
-        stamp<K, OP == TopkXlOp::StampRowMajor>(
-            [] { TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_USHORT, TPARAM); });
-    } else if constexpr (OP == TopkXlOp::StampRt) {
-        LLK_ASSERT(arg < CHUNK_ID_LIMIT, "chunk_id must fit the 5-bit id field");
-        stamp<K, false>([arg] { TT_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_USHORT, arg); });
-    } else if constexpr (OP == TopkXlOp::SeparateIndices) {
-        static_assert(TPARAM <= MAX_GROUP_ID, "group_id must fit 16 bits");
-        separate_indices<K, TPARAM>();
-    } else if constexpr (OP == TopkXlOp::SeparateIndicesRowMajor) {
-        separate_indices_row_major<K>();
-    } else if constexpr (OP == TopkXlOp::SeparateIndicesRowMajorGlobal) {
-        separate_indices_global<K, false>();
-    } else if constexpr (OP == TopkXlOp::SeparateIndicesRowMajorGlobalBase) {
-        LLK_ASSERT(arg % ((1u << CHUNK_INDEX_BITS) * K) == 0, "seg_base must be a multiple of 32 * K");
-        TT_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_UPPER, arg >> 16);
-        TT_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_LOWER, arg & 0xFFFF);
-        separate_indices_global<K, true>();
-    } else if constexpr (OP == TopkXlOp::AdvanceChunkBase) {
-        advance_chunk_base<K>();
-    } else if constexpr (OP == TopkXlOp::RemoveMsbValues) {
-        remove_msb_values<K>();
-    } else if constexpr (OP == TopkXlOp::MarkNegInfIndices) {
-        mark_neginf_indices<K>();
-    } else if constexpr (OP == TopkXlOp::MoveSegmentResult) {
-        static_assert(K == 2048, "the segment-result move is a K = 2048 operation");
-        move_segment_result();
     }
 }
 
