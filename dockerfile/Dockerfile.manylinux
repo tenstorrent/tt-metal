@@ -1,4 +1,4 @@
-# syntax=ghcr.io/tenstorrent/tt-metal/tt-metalium/tools/dockerfile-frontend:1.25
+# syntax=ghcr.io/tenstorrent/tt-metal/tt-metalium/tools/dockerfile-frontend:1.25-3dbfe338cb70
 # (docker/dockerfile:1.25, the latest release, re-hosted on our own ghcr.io - see
 # dockerfile/Dockerfile's syntax line for why)
 # ManyLinux Dockerfile
