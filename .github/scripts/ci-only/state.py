@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""State store client for ci-only/pr-<N> branches (DSCI-150). Fails closed (exit 2) until a backend is set.
+"""State of ci-only/pr-<N> branches (DSCI-150), kept in protected tags ci-only-state/pr-<N>.
 
-Record: {pr, ref, author, sha, added_at, updated_at, run_url}. update never changes added_at.
+Each tag is an annotated tag pointing at a JSON blob {pr, ref, author, sha, added_at, updated_at, run_url}.
+Only the CI-only app can write these tags (ruleset on refs/tags/ci-only-state/**). update never changes added_at.
+Needs APP_TOKEN and GITHUB_REPOSITORY. Exit 2 on any API error.
 
     state.py put --pr N --author LOGIN --sha SHA --run-url URL
     state.py update --pr N --sha SHA --run-url URL   exit 1 if no record
@@ -13,13 +15,17 @@ Record: {pr, ref, author, sha, added_at, updated_at, run_url}. update never chan
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 BRANCH_PREFIX = "ci-only/pr-"
+TAG_PREFIX = "ci-only-state/pr-"
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -27,23 +33,81 @@ class StoreError(Exception):
     pass
 
 
-class UnconfiguredStore:
-    def _refuse(self, *_args, **_kwargs):
-        raise StoreError("CI_ONLY_STATE_BACKEND is not set")
+class TagStore:
+    def __init__(self):
+        self.token = os.environ.get("APP_TOKEN", "")
+        self.repo = os.environ.get("GITHUB_REPOSITORY", "")
+        self.api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+        if not self.token or not self.repo:
+            raise StoreError("APP_TOKEN and GITHUB_REPOSITORY must be set")
 
-    put = get = delete = records = _refuse
+    def request(self, method, path, body=None, ok=(200, 201, 204)):
+        """Returns (status, json, next page URL). A status not in ok raises StoreError."""
+        url = path if path.startswith(self.api) else f"{self.api}/repos/{self.repo}/{path}"
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Authorization", f"Bearer {self.token}")
+        req.add_header("Accept", "application/vnd.github+json")
+        req.add_header("X-GitHub-Api-Version", "2022-11-28")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                status, raw, link = resp.status, resp.read(), resp.headers.get("Link", "")
+        except urllib.error.HTTPError as error:
+            status, raw, link = error.code, error.read(), ""
+        except urllib.error.URLError as error:
+            raise StoreError(f"{method} {path}: {error.reason}") from None
+        if status not in ok:
+            raise StoreError(f"{method} {path}: HTTP {status}")
+        next_url = re.search(r'<([^>]+)>;\s*rel="next"', link or "")
+        return status, json.loads(raw) if raw else None, next_url and next_url.group(1)
 
+    def put(self, record):
+        name = f"{TAG_PREFIX}{record['pr']}"
+        content = json.dumps(record, sort_keys=True)
+        _, blob, _ = self.request("POST", "git/blobs", {"content": content, "encoding": "utf-8"})
+        # A blob target keeps the tag out of `git describe` (setuptools_scm).
+        tag_body = {
+            "tag": name,
+            "message": f"CI-only state for PR #{record['pr']}",
+            "object": blob["sha"],
+            "type": "blob",
+        }
+        _, tag, _ = self.request("POST", "git/tags", tag_body)
+        status, _, _ = self.request("POST", "git/refs", {"ref": f"refs/tags/{name}", "sha": tag["sha"]}, ok=(201, 422))
+        if status == 422:
+            self.request("PATCH", f"git/refs/tags/{name}", {"sha": tag["sha"], "force": True})
 
-# A backend implements put(record), get(pr) -> dict | None, delete(pr) and records() -> list[dict].
-BACKENDS = {"": UnconfiguredStore}
+    def get(self, pr):
+        # git/ref/ matches the exact name; matching-refs would also match pr-<N>0.
+        status, ref, _ = self.request("GET", f"git/ref/tags/{TAG_PREFIX}{pr}", ok=(200, 404))
+        if status == 404:
+            return None
+        if ref["object"]["type"] != "tag":
+            raise StoreError(f"{TAG_PREFIX}{pr} is not an annotated tag")
+        _, tag, _ = self.request("GET", f"git/tags/{ref['object']['sha']}")
+        if tag["object"]["type"] != "blob":
+            raise StoreError(f"{TAG_PREFIX}{pr} does not point at a blob")
+        _, blob, _ = self.request("GET", f"git/blobs/{tag['object']['sha']}")
+        try:
+            record = json.loads(base64.b64decode(blob["content"]))
+        except ValueError:
+            raise StoreError(f"{TAG_PREFIX}{pr} holds invalid JSON") from None
+        if not isinstance(record, dict) or record.get("pr") != pr:
+            raise StoreError(f"{TAG_PREFIX}{pr} does not hold the record of PR {pr}")
+        return record
 
+    def delete(self, pr):
+        self.request("DELETE", f"git/refs/tags/{TAG_PREFIX}{pr}", ok=(204, 404, 422))
 
-def open_store():
-    name = os.environ.get("CI_ONLY_STATE_BACKEND", "")
-    backend = BACKENDS.get(name)
-    if backend is None:
-        raise StoreError(f"unknown CI_ONLY_STATE_BACKEND {name!r}")
-    return backend()
+    def records(self):
+        prs, page = [], f"git/matching-refs/tags/{TAG_PREFIX}?per_page=100"
+        while page:
+            _, refs, page = self.request("GET", page)
+            for ref in refs:
+                match = re.fullmatch(rf"refs/tags/{re.escape(TAG_PREFIX)}([0-9]+)", ref["ref"])
+                if match:
+                    prs.append(int(match.group(1)))
+        return [record for record in map(self.get, prs) if record is not None]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -72,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command in ("put", "update") and not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise StoreError(f"not a full commit SHA: {args.sha!r}")
-        store = open_store()
+        store = TagStore()
         now = datetime.now(timezone.utc).strftime(TIME_FORMAT)
         if args.command == "put":
             store.put(

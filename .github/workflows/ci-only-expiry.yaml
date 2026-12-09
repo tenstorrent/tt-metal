@@ -1,7 +1,7 @@
 name: CI-only expiry
 
 # Daily sweep of ci-only/pr-<N> branches (DSCI-150). Guide: .github/CI_ONLY.md.
-# Must stay uneditable: the bot's Vault role is bound to this file on main.
+# Must stay uneditable: the CI-only app's Vault role is bound to this file on main.
 
 on:
   schedule:
@@ -14,9 +14,6 @@ concurrency:
   group: ci-only-expiry
   cancel-in-progress: false
 
-env:
-  CI_ONLY_STATE_BACKEND: ${{ vars.CI_ONLY_STATE_BACKEND }}
-
 jobs:
   expire:
     if: github.repository == 'tenstorrent/tt-metal' && github.ref == 'refs/heads/main'
@@ -25,13 +22,16 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts/ci-only
 
-      - id: bot
+      - id: app
         uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--ci-only
@@ -39,7 +39,7 @@ jobs:
 
       - name: Delete branches added 7 or more days ago
         env:
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
           expired="$(python3 .github/scripts/ci-only/state.py expired --days 7)"
@@ -49,11 +49,11 @@ jobs:
           done
           exit "$status"
 
-      # PR checks first, so closed PRs are cleaned up even if the store is down.
-      - name: Delete branches whose PR closed or merged, or that have no state record
+      # PR checks first, so closed PRs are cleaned up even if the state tags can't be read.
+      - name: Delete branches whose PR closed or merged, or that have no state tag
         if: ${{ !cancelled() }}
         env:
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
           teardown=.github/scripts/ci-only/teardown.sh
@@ -96,8 +96,8 @@ jobs:
             set -e
             case "$found" in
               0) ;;
-              1) bash "$teardown" "$pr" "it had no state record" || status=1 ;;
-              *) echo "::error::State store error for ${branch}; left in place"; status=1 ;;
+              1) bash "$teardown" "$pr" "it had no state tag" || status=1 ;;
+              *) echo "::error::Could not read the state tag of ${branch}; left in place"; status=1 ;;
             esac
           done
           exit "$status"

@@ -2,17 +2,14 @@ name: CI-only entry
 run-name: "CI-only command on #${{ github.event.issue.number }}"
 
 # /ci-only add | update | remove on a PR (DSCI-150). Guide: .github/CI_ONLY.md.
-# Must stay uneditable: the bot's Vault role is bound to this file on main.
+# Must stay uneditable: the CI-only app's Vault role is bound to this file on main.
+# The app token only creates, moves and deletes ci-only/** branches and ci-only-state/** tags; the rest uses GITHUB_TOKEN.
 
 on:
   issue_comment:
     types: [created]
 
 permissions: {}
-
-env:
-  CI_EDITORS_TEAM: ci-editors
-  CI_ONLY_STATE_BACKEND: ${{ vars.CI_ONLY_STATE_BACKEND }}
 
 jobs:
   parse:
@@ -146,52 +143,23 @@ jobs:
           fi
           echo "${count} changed paths, all under .github/"
 
+  # Check 4. PREDICTED interface: OSPO's team check is not released yet. Assumed to match
+  # org-member-check plus a `team` input; pin the release commit SHA once it exists.
   membership:
     needs: parse
     if: needs.parse.outputs.command == 'add' || needs.parse.outputs.command == 'update'
-    runs-on: ubuntu-latest # ubuntu-slim can't join the tailnet
-    timeout-minutes: 10
     permissions:
       id-token: write
-    outputs:
-      editor: ${{ steps.check.outputs.editor }}
-    steps:
-      - id: bot
-        uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
-        with:
-          role: tenstorrent--tt-metal--ci-only
-          github-token: tenstorrent--tt-metal--ci-only
+    uses: tenstorrent/.github/.github/workflows/org-team-check.yml@main
+    with:
+      team: ci-only-maintainers
+    secrets:
+      user-id: ${{ github.event.issue.user.id }}
 
-      - name: "Check 4: the PR author is in CI-Editors"
-        id: check
-        env:
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
-          AUTHOR: ${{ needs.parse.outputs.author }}
-        run: |
-          set -euo pipefail
-          err="$RUNNER_TEMP/err"
-          if state="$(gh api "orgs/${GITHUB_REPOSITORY_OWNER}/teams/${CI_EDITORS_TEAM}/memberships/${AUTHOR}" \
-                       --jq .state 2>"$err")"; then
-            :
-          elif grep -q "HTTP 404" "$err"; then
-            state=none
-          else
-            cat "$err" >&2
-            echo "::error::Could not read ${CI_EDITORS_TEAM} membership"
-            exit 1
-          fi
-          if [ "$state" = "active" ]; then
-            echo "editor=true" >> "$GITHUB_OUTPUT"
-            echo "${AUTHOR} is in ${CI_EDITORS_TEAM}: no approval needed"
-          else
-            echo "editor=false" >> "$GITHUB_OUTPUT"
-            echo "${AUTHOR} is not in ${CI_EDITORS_TEAM}: waiting for a CI-Editors approval"
-          fi
-
-  # The only way past check 4; CI-Editors are the required reviewers.
+  # The only way past check 4; ci-only-maintainers are the required reviewers.
   approve:
     needs: [parse, membership]
-    if: needs.membership.outputs.editor == 'false'
+    if: needs.membership.outputs.member == 'false'
     runs-on: ubuntu-slim
     timeout-minutes: 5
     environment: ci-only-approve
@@ -201,7 +169,7 @@ jobs:
         env:
           SHA: ${{ needs.parse.outputs.sha }}
           AUTHOR: ${{ needs.parse.outputs.author }}
-        run: echo "CI-Editors approved ${AUTHOR}'s snapshot ${SHA}" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: echo "ci-only-maintainers approved ${AUTHOR}'s snapshot ${SHA}" | tee -a "$GITHUB_STEP_SUMMARY"
 
   add:
     needs: [parse, membership, approve]
@@ -210,7 +178,7 @@ jobs:
       && needs.parse.result == 'success'
       && needs.parse.outputs.command == 'add'
       && needs.membership.result == 'success'
-      && (needs.membership.outputs.editor == 'true' || needs.approve.result == 'success')
+      && (needs.membership.outputs.member == 'true' || needs.approve.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -219,7 +187,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     env:
+      GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ github.event.issue.number }}
       SHA: ${{ needs.parse.outputs.sha }}
       AUTHOR: ${{ needs.parse.outputs.author }}
@@ -230,7 +200,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts/ci-only
 
-      - id: bot
+      - id: app
         uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--ci-only
@@ -238,7 +208,7 @@ jobs:
 
       - name: Create ci-only/pr-${{ github.event.issue.number }} at the snapshot
         env:
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
           branch="ci-only/pr-${PR_NUMBER}"
@@ -255,10 +225,10 @@ jobs:
           fi
           echo "Created ${branch} at ${SHA}"
 
-      # Without a record nothing expires the branch, so delete it.
-      - name: Record the branch in the state store
+      # Without a state tag nothing expires the branch, so delete it.
+      - name: Write the state tag
         env:
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
           if ! python3 .github/scripts/ci-only/state.py put \
@@ -268,8 +238,6 @@ jobs:
           fi
 
       - name: Label and report on the PR
-        env:
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
         run: |
           set -euo pipefail
           gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" \
@@ -288,7 +256,7 @@ jobs:
       && needs.parse.result == 'success'
       && needs.parse.outputs.command == 'update'
       && needs.membership.result == 'success'
-      && (needs.membership.outputs.editor == 'true' || needs.approve.result == 'success')
+      && (needs.membership.outputs.member == 'true' || needs.approve.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -297,7 +265,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     env:
+      GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ github.event.issue.number }}
       SHA: ${{ needs.parse.outputs.sha }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -307,15 +277,15 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts/ci-only
 
-      - id: bot
+      - id: app
         uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--ci-only
           github-token: tenstorrent--tt-metal--ci-only
 
-      - name: Check the state record
+      - name: Check the state tag
         env:
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
           set +e
@@ -325,13 +295,13 @@ jobs:
           case "$found" in
             0) ;;
             1) echo "::error::PR #${PR_NUMBER} is not in CI-testing; use /ci-only add."; exit 1 ;;
-            *) echo "::error::Could not read the state store"; exit 1 ;;
+            *) echo "::error::Could not read the state tag"; exit 1 ;;
           esac
 
       # Force: the PR branch may have been rebased.
       - name: Move ci-only/pr-${{ github.event.issue.number }} to the snapshot
         env:
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
           branch="ci-only/pr-${PR_NUMBER}"
@@ -344,9 +314,9 @@ jobs:
           fi
           echo "Moved ${branch} to ${SHA}"
 
-      - name: Update the state record
+      - name: Update the state tag
         env:
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
           if ! python3 .github/scripts/ci-only/state.py update \
@@ -357,7 +327,7 @@ jobs:
 
       - name: Report on the PR
         env:
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
           added_at="$(python3 .github/scripts/ci-only/state.py get --pr "$PR_NUMBER" | jq -r .added_at)" \
@@ -378,13 +348,14 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts/ci-only
 
-      - id: bot
+      - id: app
         uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--ci-only
@@ -392,6 +363,7 @@ jobs:
 
       - name: Delete ci-only/pr-${{ github.event.issue.number }}
         env:
-          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.issue.number }}
         run: bash .github/scripts/ci-only/teardown.sh "$PR_NUMBER" "removed by the PR author"
