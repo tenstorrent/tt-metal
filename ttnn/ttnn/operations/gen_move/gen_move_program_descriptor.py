@@ -81,11 +81,11 @@ class CachedProgram:
         self.common_args = common_args
         self._desc = None
         self._patch = None
+        self._src = self._dst = None  # the addresses last patched into _desc
 
-    def _build(self):
-        desc = ttnn.ProgramDescriptor(kernels=list(self.kernels), semaphores=list(self.semaphores), cbs=list(self.cbs))
-        desc.custom_program_hash = ttnn.compute_program_descriptor_hash(desc)
-        handles = [k.common_runtime_args for k in desc.kernels]  # references into desc, not copies
+    def _bind(self, desc):
+        """Point the patcher at `desc`'s common runtime args (references into desc, not copies)."""
+        handles = [k.common_runtime_args for k in desc.kernels]
         if self.common_args is None:
 
             def patch(src, dst):
@@ -102,11 +102,21 @@ class CachedProgram:
                         h[i] = v
 
         self._desc, self._patch = desc, patch
+        self._src = self._dst = None
+
+    def _build(self):
+        desc = ttnn.ProgramDescriptor(kernels=list(self.kernels), semaphores=list(self.semaphores), cbs=list(self.cbs))
+        desc.custom_program_hash = ttnn.compute_program_descriptor_hash(desc)
+        self._bind(desc)
 
     def descriptor(self, src_addr: int, dst_addr: int) -> ttnn.ProgramDescriptor:
+        # Perf 2: _desc is only ever written by _patch, so when the allocator hands back the same
+        # address pair (the steady state of a repeated call) the args already hold it.
         if self._desc is None:
             self._build()
-        self._patch(src_addr, dst_addr)
+        if src_addr != self._src or dst_addr != self._dst:
+            self._patch(src_addr, dst_addr)
+            self._src, self._dst = src_addr, dst_addr
         return self._desc
 
 
