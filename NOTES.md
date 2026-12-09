@@ -16,7 +16,12 @@
   (14:17 EST) did not confirm them for qkv seed 42. The reads over-call; verdicts rest on the numbers.
 - Code kept, not landed: local tags archive/t1656-flash-factored-exp-6cee4bafa804 and
   archive/t1656-flash-factored-fold-9bde64099fa8 (worktrees /home/smarton/fasth3/data/t1656/exp and fold).
-- Cleanup: yyz2-c31u02 folder removed, ledger 8738 closed. yyz2-d30u08: see the hand-off of run 6365.
+- Cleanup: yyz2-c31u02 folder removed, ledger 8738 closed. yyz2-d30u08 done 14:24 EST under its lock (clean1656.sh,
+  rc 0): 20 mp4 fetched to blx04 /home/smarton/fasth3/data/t1656/vid; removed /mnt/raid/smarton/fasth3-d30u08/t1656,
+  /mnt/raid/smarton/fasth3-t1656 and the three weight-cache folders ..._914cbb9c38f9_factored_{ec86e9a3,e5c8d25c,204a9518}.
+- Published: task branch pushed to origin under its own name (head bfa8f11c107c at that time) so the links resolve.
+- Exact next step: none for this task (ended by the stop condition). Follow-ups in result.json of run 6365: six seeds
+  of to_qkv only; the yyz2-c21u08 clean-up once the box is back.
   yyz2-c21u08 (task 1634's files, ledger 8583; undo1634c.sh, undo1656.sh) is OUT until the coordinator says it is
   back: left as a follow-up.
 - Next step if anyone resumes: only the follow-up of the hand-off (six seeds of to_qkv only), as a new task.
