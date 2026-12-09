@@ -5,6 +5,8 @@
 #   a: 10 s text, two processes in one job: base (label fl1633a0), then MINIMAX_H3_AGMM_MODE=balanced (fl1633a,
 #      tasks/t1633-bal.env). Then the gate (gate1633.py -> $D/GATE-a.txt: pass when the arm saves 0.10 s a clip or more).
 #   e: 10 s first + last, the same two processes (fl1633e0, fl1633e); sent only when the gate of stage a passed.
+#   b, f: the same for the split arm BALF of RULE-add-1633b.txt (balanced blockings, fp32 dest accumulation on:
+#      tasks/t1633-balf.env), text (fl1633b0, fl1633b; gate -> $D/GATE-b.txt) and first + last (fl1633f0, fl1633f).
 # Usage: ttp detach chain1633 --idle-ok "waits on the lane box's lock and jobs" -- tt-project/t1633/chain1633.sh a e
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; BOX=${T1633_BOX:-yyz2-d30u08}; T=/mnt/raid/smarton/fasth3-${BOX#yyz2-}
@@ -69,19 +71,25 @@ post() {  # post <stage>: the lean copy, the seconds table and the picture rows 
   nohup bash $H/post1633.sh $1 > $D/chain/post-$1.log 2>&1 &
 }
 
-gate() {  # the seconds gate of stage a, from the records alone
-  bash $H/fetch1633.sh fl1633a0 > $D/chain/gate-fetch.log 2>&1; bash $H/fetch1633.sh fl1633a >> $D/chain/gate-fetch.log 2>&1
-  python3 -I $H/gate1633.py $D/out fl1633a0 fl1633a > $D/GATE-a.txt.new 2>&1; mv $D/GATE-a.txt.new $D/GATE-a.txt
-  chain_say "gate: $(grep -a '^GATE' $D/GATE-a.txt | head -n 1 | cut -c1-200)"
+gate() {  # gate <text stage a|b>: the seconds gate of that stage, from the records alone
+  local g=${1:-a}
+  bash $H/fetch1633.sh fl1633${g}0 > $D/chain/gate-fetch-$g.log 2>&1; bash $H/fetch1633.sh fl1633$g >> $D/chain/gate-fetch-$g.log 2>&1
+  python3 -I $H/gate1633.py $D/out fl1633${g}0 fl1633$g > $D/GATE-$g.txt.new 2>&1; mv $D/GATE-$g.txt.new $D/GATE-$g.txt
+  chain_say "gate $g: $(grep -a '^GATE' $D/GATE-$g.txt | head -n 1 | cut -c1-200)"
 }
 
 for st in "${@:-a}"; do
   case $st in
     a) send_stage_jobs a 3 fl1633a0,fl1633a 230 fl1633a0 $CT - 340 fl1633a $CT t1633-bal.env; rc=$?
-       [ $rc = 0 ] && { gate; post a; } ;;
+       [ $rc = 0 ] && { gate a; post a; } ;;
     e) if grep -q '^GATE pass' $D/GATE-a.txt 2> /dev/null; then
          send_stage_jobs e 3 fl1633e0,fl1633e 230 fl1633e0 $C4 - 340 fl1633e $C4 t1633-bal.env; rc=$?; [ $rc = 0 ] && post e
        else chain_say "stage e not sent: the gate of stage a did not pass"; rc=0; fi ;;
+    b) send_stage_jobs b 3 fl1633b0,fl1633b 230 fl1633b0 $CT - 340 fl1633b $CT t1633-balf.env; rc=$?
+       [ $rc = 0 ] && { gate b; post b; } ;;
+    f) if grep -q '^GATE pass' $D/GATE-b.txt 2> /dev/null; then
+         send_stage_jobs f 3 fl1633f0,fl1633f 230 fl1633f0 $C4 - 340 fl1633f $C4 t1633-balf.env; rc=$?; [ $rc = 0 ] && post f
+       else chain_say "stage f not sent: the gate of stage b did not pass"; rc=0; fi ;;
     *) chain_say "unknown stage $st"; exit 2 ;;
   esac
   echo "rc=$rc $(TZ=America/Toronto date '+%H:%M:%S EST')" > $D/STAGE-$st.done

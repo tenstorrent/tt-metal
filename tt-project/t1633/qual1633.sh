@@ -52,7 +52,7 @@ SP=${A1%%=*}; DN=${A2%%=*}; SPL=${A1#*=}; DNL=${A2#*=}
 [ "$SP" != "$DN" ] || { echo "arm and base have one name: $SP"; exit 2; }
 fw() { local lf; [ "$1" = "$SP" ] && lf=$SPL || lf=$DNL; echo "${lf##*:f}"; }     # forwards of an arm name
 txtof() {   # the label drawn on an arm's clip
-    case $1 in fl1633a|fl1633e) echo "balanced pins" ;; fl1633a0|fl1633e0) echo "base" ;; *) echo "$1" ;; esac
+    case $1 in fl1633a|fl1633e) echo "balanced pins" ;; fl1633b|fl1633f) echo "balanced blocks fp32 on" ;; fl1633[aebf]0) echo "base" ;; *) echo "$1" ;; esac
 }
 T=/home/smarton/fasth3/tt-metal/tt-project
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python

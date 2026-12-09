@@ -87,3 +87,37 @@ balanced 14.911 s (forward 2165.0 ms, load1 5.3-6.1): saved 0.477 s a clip, 80.0
 pins apply at rows9728 too (to_qkv and ff1 class_pin true, fp32 acc off); ff2 fused blocking equal in both arms.
 Device work of this task is over unless split arms are needed; hand-off `waiting` on chain1633.rc and
 qualall1633.rc (state/runs/6208).
+
+## 07:20 EST (run 6239): arm BAL judged, split arm BALF started
+- ROWS note posted about 07:08 EST. Arm BAL (MINIMAX_H3_AGMM_MODE=balanced): saves 0.353 s a 10 s text clip (13.846 ->
+  13.492 s, loads 4.3-4.4 / 8.2-10.2, job a1-111331) and 0.477 s first+last (15.388 -> 14.911 s, job e1-112107).
+  Picture: fl10 holds every line and VBench; tx10 misses lines 1 (flicker, seeds 42 and 43), 2 (pulse, all three) and
+  6 (luma, 44 and 42): ARM ENDED, no landing. Tables $D/post/QUAL-fl1633a-vs-fl1633a0.txt and QUAL-fl1633e-vs-fl1633e0.txt,
+  pairs $D/post/fl1633{a,e}-vs-fl1633{a,e}0/look/*-s{44,42,43}-pair.mp4. In tx10 the arm is another clip (latent PCC
+  0.83-0.92), so the strict lines compare different content: named as a context gap, rule not loosened.
+- ff2 fused pin: 0 s by identity (both arms already run 12x8, M6 K4 N8, 2x2, 5 workers a link). No arm.
+- Base against task 1588's tip row (14.15 s): 0.30 s lower (forwards -0.18, decode -0.02, rest -0.12: this driver
+  reuses the prompt encode across seeds).
+- Split arm BALF = balanced blockings with fp32 dest accumulation ON, by keys only (tasks/t1633-balf.env):
+  MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_AGMM_PIN_5376_5376=8,7,12,2,2 MINIMAX_H3_AGMM_PIN_5376_7168=8,6,16,2,2.
+  Rule addendum /home/smarton/fasth3/private/flash/RULE-add-1633b.txt (07:11 EST, read-only, sha256 376358742fe0...),
+  written before any BALF clip. Valid only if the arm's log shows these blockings with fp32_dest_acc_en True.
+- Box: yyz2-c21u08 (d30u08 held by Quad; c21u08 by task 1634, 0 waiting). Staged there: t1633/{job1633.sh,
+  drive_flash1633.py}, tasks/t1633-balf.env; ledger #8577 (undo: rm of those and out/fl1633{b0,b,f0,f}). Ledger #8560
+  (d30u08) still open. Host load on c21u08 was 26 (another FastH3 task's CPU job): both arms share it; say so.
+- Detached 07:17 EST: `ttp detach chain1633b ... env T1633_BOX=yyz2-c21u08 chain1633.sh b f` (stage b text, labels
+  fl1633b0/fl1633b; gate b; stage f first+last only if GATE-b passes, labels fl1633f0/fl1633f) and
+  `ttp detach --step none qual1633bf ... env T1633_CHAIN_RC=<run>/chain1633b.rc T1633_WAIT_N=540 bash qualall1633.sh b f`
+  (picture rows per cell after its post step, VBench for a cell with no ending line). rc files:
+  tt-project/state/runs/6239/{chain1633b,qual1633bf}.rc (qualall1633b.rc = 126 is a dead first try, ignore).
+- Read when they end: $D/GATE-b.txt, $D/post/SEC-{b,f}.txt, RECON-{b,f}.json, $D/post/QUAL-fl1633b-vs-fl1633b0.txt,
+  QUAL-fl1633f-vs-fl1633f0.txt, $D/post/vb-bf.out and vb/; the arm's pin lines in the job log on the box
+  (/mnt/raid/smarton/fasth3-c21u08/out/fl1633b/*.log) or $D/chain/b1-*.log.
+- If BALF saves >= 0.10 s and holds every line on both cells: land it as Flash's default on the bucketed path
+  (design below), CPU test by exact id, opus ponytail review, `ttp checks --target origin/ltx-rt`, -land branch off
+  origin/ltx-rt, `ttp push`, landed: note, bin/fasth3-gap-row, note to sulphur. Else: table and pairs in the hand-off;
+  possible further arms by key: QF (to_qkv fp32 off 8,7,12,4,2 + ff1 fp32 on) and FQ (the reverse).
+- Landing design: agmm_config.py gets a third mode (bucketed path only: BALANCED's M8 blockings on the transposed grid
+  with subblock 2x2 and fp32 on; on the dynamic path it falls to ACCURATE like any bucketed pin); the Flash pipeline
+  (pipeline_minimax_h3_flash.py) takes it when neither the kwarg nor MINIMAX_H3_AGMM_MODE is set; off key
+  MINIMAX_H3_AGMM_MODE=accurate. Other checkpoints keep their defaults (their picture rows were not run here).
