@@ -70,7 +70,7 @@ Detached jobs of run 6014: `chain1588` (rc file tt-project/state/runs/6014/chain
 logs /home/smarton/fasth3/data/t1588/chain/*.log), `weights1588c` (rc file weights1588c.rc).
 Obligation o634: progress recorded 00:47 EST; the chain reports each job (`ttp progress report result --key d30-<tag>`).
 
-## State (01:02 EST 12-09)
+## State (01:00 EST 12-09)
 - 00:58 EST: set-up markers 6 of 6 (import check of the copied build passed on the box: DONE-check; SHA_OK base:
   45 files equal blx04's list). Sizes read on the box: tree 256 M, venv 3.0 G, build 2.7 G, models/flash 26 G,
   models/minimax-h3 base parts 73 G.
@@ -87,6 +87,13 @@ Obligation o634: progress recorded 00:47 EST; the chain reports each job (`ttp p
   when the record's host.load1 is 16 or under), writes /home/smarton/fasth3/data/t1588/READY and
   /mnt/raid/smarton/fasth3-d30u08/READY and posts the READY note; prints READY_OK. Anything else: READY_NO and a
   non-zero rc (4 chain failed, 5 bytes differ, 7 the file did not reach the box) for a worker to judge.
+
+- 01:00 EST: job b1 built the Flash transformer leaf (36 G) in 122 s and went on to the text encoder (50.3 GB cold
+  load); the transformer fetch ended (135 G in models/minimax-h3), its sha check and the adapters copy follow in
+  `weights1588c`.
+- The draft of the chat answer is the `message` of tt-project/state/runs/6014/result.json (read it, write the new one
+  in the new run's folder): bring its lines on the proof clip, READY, the transformer and adapters and the cache jobs
+  up to date.
 
 ## Next step (a wake after `ready1588` ends)
 0. `cat tt-project/state/runs/6014/ready1588.rc; tail -n 2 tt-project/state/runs/6014/ready1588.log`.
