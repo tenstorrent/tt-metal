@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import dataclass
 from typing import List
 
 import pytest
@@ -48,11 +49,23 @@ from helpers.test_variant_parameters import (
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
+    TemplateParameter,
     generate_input_dim,
 )
 from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
+
+
+@dataclass
+class COPY_BLOCK(TemplateParameter):
+    """Math calls the block-shaped datacopy once per block (the production copy_block call shape) instead of once per tile."""
+
+    copy_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool COPY_BLOCK = {str(self.copy_block).lower()};"
+
 
 # The shared sizes run on the tiles the WH/BH sweep uses (the 1-row tiles would make them 1000+ tiles),
 # once per format and Dest mode: srcA and Half sync are what that sweep exercises.
@@ -237,6 +250,7 @@ def test_eltwise_unary_datacopy_quasar(
     *,
     is_perf=False,
     perf_report=None,
+    copy_block=False,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
 
@@ -285,6 +299,7 @@ def test_eltwise_unary_datacopy_quasar(
                 else UnpackerEngine.UnpA
             ),
             DEST_SYNC(dest_sync),
+            COPY_BLOCK(copy_block),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),

@@ -69,6 +69,7 @@ DB_SCHEMA = [
     Column("approx_mode", "string", True, "configuration"),
     Column("block_ct_dim", "int64", True, "configuration"),
     Column("block_rt_dim", "int64", True, "configuration"),
+    Column("copy_block", "bool", True, "configuration"),
     Column("broadcast_type", "string", True, "configuration"),
     Column("c_dimm", "int64", True, "configuration"),
     Column("data_copy_type", "string", True, "configuration"),

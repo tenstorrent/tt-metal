@@ -155,6 +155,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
+        void datacopy_tiles(std::uint32_t dst_index, std::uint32_t ntiles); // defined after the pack kernel to keep the perf zone lines
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
@@ -180,9 +181,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                    for (std::uint32_t i = 0; i < (COPY_BLOCK ? 1U : tiles_in_block); ++i)
                     {
-                        _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
+                        datacopy_tiles(DST_INDEX + i, tiles_in_block);
                     }
                 }
             }
@@ -193,9 +194,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                    for (std::uint32_t i = 0; i < (COPY_BLOCK ? 1U : tiles_in_block); ++i)
                     {
-                        _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
+                        datacopy_tiles(DST_INDEX + i, tiles_in_block);
                     }
                     _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
                 }
@@ -204,7 +205,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 }
-
 #endif
 
 #ifdef LLK_TRISC_PACK
@@ -280,6 +280,24 @@ void run_kernel(RUNTIME_PARAMETERS params)
             }
         }
         PROFILER_SYNC();
+    }
+}
+#endif
+
+#ifdef LLK_TRISC_MATH
+// Per-tile route, or with COPY_BLOCK one call per block, the call shape of llk_math_eltwise_unary_datacopy_block_route.
+__attribute__((always_inline)) inline void datacopy_tiles(const std::uint32_t dst_index, [[maybe_unused]] const std::uint32_t ntiles)
+{
+    if constexpr (COPY_BLOCK)
+    {
+        for (std::uint32_t i = 0; i < ntiles; i++)
+        {
+            _llk_math_eltwise_unary_datacopy_(dst_index + i);
+        }
+    }
+    else
+    {
+        _llk_math_eltwise_unary_datacopy_(dst_index);
     }
 }
 #endif
