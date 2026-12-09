@@ -1329,4 +1329,3 @@ def create_directories(dirs: list[Path]):
     with lock:
         for dir in dirs:
             os.makedirs(dir, exist_ok=True)
-

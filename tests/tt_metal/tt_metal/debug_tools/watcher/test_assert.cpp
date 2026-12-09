@@ -456,7 +456,7 @@ TEST_P(WatcherAssertTest, TestWatcherAssert) {
         GTEST_SKIP() << "HW Fault tests only run on Quasar";
     }
     if (params.assert_type == dev_msgs::DebugAssertHwFault &&
-        MetalContext::instance().rtoptions().get_simulator_enabled()) {
+        MetalContext::instance().rtoptions().is_ttsim_simulator()) {
         GTEST_SKIP() << "ttsim stops at the first hardware fault by design";
     }
     this->RunTestOnDevice(

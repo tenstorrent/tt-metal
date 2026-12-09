@@ -156,12 +156,13 @@
     for k in 0 1 2 3; do
     awk -v k=$k 'NR % 4 == k' generated/debug_tools_tests.txt | while read -r t; do
     TT_METAL_LOGS_PATH=$PWD/generated/debug_tools_$k TT_METAL_CACHE=$PWD/generated/debug_tools_cache_$k
+    GTEST_OUTPUT=xml:$PWD/generated/test_reports/debug_tools_$k/
     timeout 600 $b --gtest_filter="$t" > generated/debug_tools_$k.log 2>&1 || { cat generated/debug_tools_$k.log; echo "FAILED: $t" | tee -a generated/debug_tools_failed.txt; };
     done & done; wait;
     test ! -s generated/debug_tools_failed.txt
   skus:
     sim_quasar:
-      timeout: 30
+      timeout: 15
   owner_id: U08PR765YJ1 # Matt Craighead
   team: ttsim
   budget_type: sanity

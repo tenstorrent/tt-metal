@@ -803,7 +803,6 @@ def test_tilize_with_val_padding_unaligned_row_width(device, input_shape, output
 # path corrupts odd rows when the block is a single column tile (ct_dim == 1), so that
 # case is rejected by the op guard (tt-llk narrow 8-bit tilize bug).
 # Uses the multicore reader (production path); the single-core reader is broken legacy.
-# Runs on Blackhole only: it is a Blackhole-specific path.
 @pytest.mark.skipif(not is_blackhole(), reason="FP8_E4M3 tilize runs only on Blackhole")
 def test_tilize_with_val_padding_fp8_unaligned_row_width(device):
     """FP8_E4M3 tilize_with_val_padding where the row byte size (width × 1) is not a

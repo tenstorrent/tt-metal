@@ -99,7 +99,7 @@ TEST_F(MeshWatcherFixture, QuasarTriscReturnsFromErrorHandlerWithAliasedMret) {
     if (MetalContext::instance().hal().get_arch() != tt::ARCH::QUASAR) {
         GTEST_SKIP() << "Quasar only";
     }
-    if (MetalContext::instance().rtoptions().get_simulator_enabled()) {
+    if (MetalContext::instance().rtoptions().is_ttsim_simulator()) {
         GTEST_SKIP() << "ttsim stops at the first hardware fault by design";
     }
     this->RunTestOnDevice(RunTriscIrqMretAliasTest, this->devices_[0]);
