@@ -1,0 +1,19 @@
+{
+  "spec": {
+    "name": "matmul_reduce_scatter deepseek_v3_o_proj",
+    "hyperparams": {"M": {"value": 640, "meaning": "rows per chip"}, "K": {"value": 4096, "meaning": "contraction, per-chip slice"},
+                    "N": {"value": 7168, "meaning": "output columns"}, "G": {"value": 4, "meaning": "chips in the TP ring (cluster_axis=1)"}},
+    "math": "out_r[m, n] = sum_g sum_k A_g[m, k] * W_g[k, 1792*r + n]",
+    "tensors": {
+      "A": {"dir": "in", "axes": ["m", "k"], "shape": [640, 4096], "dtype": "bfp8_b", "page": {"bytes": 1088, "is": "tile"}, "where": "dram", "banks": "interleaved", "chips": "none"},
+      "W": {"dir": "in", "axes": ["k", "n"], "shape": [4096, 7168], "dtype": "bfp8_b", "page": {"bytes": 1088, "is": "tile"}, "where": "dram", "banks": "interleaved", "chips": "none"},
+      "out": {"dir": "out", "axes": ["m", "n"], "shape": [640, 1792], "dtype": "bf16", "page": {"bytes": 2048, "is": "tile"}, "where": "dram", "banks": "interleaved", "chips": {"n": 1}}
+    },
+    "constraints": {"fidelity": "HiFi2", "fp32_dest_acc": true, "approx": false},
+    "hardware": {"system": "bh_loudbox", "mesh": [1, 4], "torus": "x", "links": 2},
+    "reference": {"sol_ns": 123570, "measured_ns": 200500, "source": "sol.py (QuietBox 2); ttnn matmul_reduce_scatter_prefill CI (bf16 x)"}
+  },
+  "pipeline": null,
+  "pipeline_note": "pipeline_spec.py refuses this design (a ring on the send axis with relays across several chips). The design is ranked with opgraph_examples/mrs_ring.py + mrs_sweep.py --strips (see op_design.md Structure); the W stream with estimate.py sweep (dm_estimates.json, phase Planner).",
+  "knobs": {"chunks": [1, 2, 4, 7, 14]}
+}

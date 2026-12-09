@@ -1,0 +1,219 @@
+{
+ "entries": [
+  {
+   "id": "dc0d409b",
+   "kind": "sweep",
+   "utc": "2026-12-09T11:37:05.771951+00:00",
+   "phase": "Planner",
+   "label": "sweep",
+   "schedule": {
+    "op": "matmul_reduce_scatter",
+    "case": "deepseek_v3_o_proj W stream (4096x7168 bf8b, line senders)",
+    "work_bytes": 31195136,
+    "top": 4,
+    "max_l1_bytes": 262144,
+    "candidates": [
+     {
+      "name": "w_line_senders",
+      "family": "dram_read",
+      "placement": "interleaved"
+     }
+    ],
+    "vary": {
+     "cores": [
+      10,
+      11,
+      12,
+      22
+     ],
+     "bytes": [
+      1088,
+      4352,
+      8704
+     ],
+     "batch": [
+      4,
+      8,
+      16
+     ],
+     "noc": [
+      0,
+      1
+     ]
+    }
+   },
+   "result": {
+    "op": "matmul_reduce_scatter",
+    "case": "deepseek_v3_o_proj W stream (4096x7168 bf8b, line senders)",
+    "work_bytes": 31195136,
+    "stats": {
+     "evaluated": 72,
+     "estimated": 72,
+     "refused": 0,
+     "over_l1_cap": 0,
+     "shortlisted": 4,
+     "wall_s": 48.44
+    },
+    "groups": [
+     {
+      "name": "w_line_senders batch=4 bytes=8704 cores=22 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 71017.4074074074,
+      "details": {
+       "pass_cycles": 95873.5,
+       "steady_cycles_per_pass": 95492.5,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 95489.0,
+        "dram_channel": 82984.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 22
+      },
+      "steady_ns_per_pass": 70735.18518518518,
+      "rank": 1,
+      "candidate_id": "a2ac135ad22ca88e",
+      "padding_pct": 0.6696428571428603,
+      "l1_bytes_per_core": 34816,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "batch": 4,
+       "bytes": 8704,
+       "cores": 22,
+       "noc": 0,
+       "name": "w_line_senders batch=4 bytes=8704 cores=22 noc=0",
+       "pages_per_core": 164
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "w_line_senders batch=8 bytes=8704 cores=11 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 71048.14814814815,
+      "details": {
+       "pass_cycles": 95915.0,
+       "steady_cycles_per_pass": 95488.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 95489.0,
+        "dram_channel": 82984.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 11
+      },
+      "steady_ns_per_pass": 70731.85185185185,
+      "rank": 2,
+      "candidate_id": "84f1f722629149bb",
+      "padding_pct": 0.6696428571428603,
+      "l1_bytes_per_core": 69632,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "batch": 8,
+       "bytes": 8704,
+       "cores": 11,
+       "noc": 0,
+       "name": "w_line_senders batch=8 bytes=8704 cores=11 noc=0",
+       "pages_per_core": 328
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "w_line_senders batch=8 bytes=4352 cores=22 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 71540.0,
+      "details": {
+       "pass_cycles": 96579.0,
+       "steady_cycles_per_pass": 96186.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 96186.0,
+        "dram_channel": 82984.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 22
+      },
+      "steady_ns_per_pass": 71248.88888888889,
+      "rank": 3,
+      "candidate_id": "ac000128aa78d5d1",
+      "padding_pct": 0.6696428571428603,
+      "l1_bytes_per_core": 34816,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "batch": 8,
+       "bytes": 4352,
+       "cores": 22,
+       "noc": 0,
+       "name": "w_line_senders batch=8 bytes=4352 cores=22 noc=0",
+       "pages_per_core": 328
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "w_line_senders batch=16 bytes=4352 cores=11 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 71625.18518518518,
+      "details": {
+       "pass_cycles": 96694.0,
+       "steady_cycles_per_pass": 96147.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 96186.0,
+        "dram_channel": 82984.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 11
+      },
+      "steady_ns_per_pass": 71220.0,
+      "rank": 4,
+      "candidate_id": "6b1d736aafaa6ea9",
+      "padding_pct": 0.6696428571428603,
+      "l1_bytes_per_core": 69632,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "batch": 16,
+       "bytes": 4352,
+       "cores": 11,
+       "noc": 0,
+       "name": "w_line_senders batch=16 bytes=4352 cores=11 noc=0",
+       "pages_per_core": 656
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {},
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "8300e0e3443a9fb1",
+   "measurements": []
+  }
+ ]
+}
