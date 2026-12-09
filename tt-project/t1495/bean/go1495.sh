@@ -201,7 +201,8 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be); RO
   cv() { echo "$cu" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -n 1; }
   [ "$(cv n)" -gt 0 ] 2> /dev/null && [ "$(cv avg)" -le 10 ] 2> /dev/null && [ -z "$(cv hot)" ] ||
     { ROWOK=0; echo "the cores $CP are not idle now (${cu:-no answer})"; return; }
-  FACTS="$f; cores $CP idle ($cu); Quad's row: $st, until ${un:-open}, read $up; tt-buddy: $bl"
+  # on the shared box no row of Quad's or tt-buddy's is read (st, un, up and bl are unset there: run 6064, 22:52 PST 12-08)
+  FACTS="$f; cores $CP idle ($cu); Quad's row: ${st:-not read (shared box)}, until ${un:-open}, read ${up:-never}; tt-buddy: ${bl:-not read (shared box)}"
 }
 # FIND_S: seconds a chain looks for a box (default 3 h); WAITW_S: seconds arm N waits for arm W's start (default 6 h)
 FIND_S=${FIND_S:-10800}; WAITW_S=${WAITW_S:-21600}
