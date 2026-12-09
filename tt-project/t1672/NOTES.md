@@ -69,3 +69,16 @@ branch (4bf18ea1f153 over main 87a83b29395d), both on one box inside one lock ho
   were held by a process of Quad's tray test (/mnt/raid/smarton/traytest-land-9af668cd-d30u08-1209T2031, job.sh
   since 15:34 EST, its reliability.sh --stop started 17:13 EST). The chain tries again every 60 s (3 h limit).
 - Next: as in "Next" above, with the log and rc of run 6414.
+
+### Run 6414, hand-off state (17:20 EST 12-09)
+- No device job of this task has opened a chip yet; no clip is timed.
+- chain1672c (pid 628491, `--resumable`) waits on the yyz2-d30u08 lock; at 17:16 EST the lock was held by task 1669
+  (chain1669-pic) since 17:13 EST: it took the lock in the minute after job 1's first try was refused (75, chips held by
+  Quad's tray test). The chain tries again every 60 s (3 h limit).
+- Lane host at 17:16 EST: 1-minute load 43-53 on 60 CPUs (two weka client threads at 100%, Quad's suite-pool stub runs,
+  task 1669's CPU work). Every row carries its load; the rule gives a verdict only where the two arms' mean loads are
+  within 5 inside a repetition. Read the loads first at the wake.
+- `wait1672.sh` now probes `state/runs/6414/chain1672c.rc`: passes when the chain ended, or when `job-2.result` exists
+  and `/home/smarton/fasth3/data/t1672/chain/FIRST-noted` does not (touch it after the `FIRST:` note). No f201 fallback.
+- At the wake for job 2: `table1672.py --first`, `ttp note "FIRST: ..."`, `touch .../chain/FIRST-noted`, hand off `waiting`
+  again on the same probe if job 3 is still due. At the chain's end: the "Next" section above.
