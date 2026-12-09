@@ -6,6 +6,7 @@ first prefill chunk, inside the prefill failure handling; flag OFF = the old seq
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fake_mtp as fk  # noqa: E402
@@ -53,6 +54,11 @@ def make(monkeypatch, paged=True, pages=None, ksplit=False):
     f = drv.prefill_forward
 
     def prefill(ids, tag, user=None, **kw):
+        hook = kw.pop(
+            "on_reserve", None
+        )  # the driver's admission hook: after the pages are mapped, before the first chunk (``PrefillDriver.prefill_forward``)
+        if hook is not None:
+            hook(SimpleNamespace(user=user), pg.take_fresh(user))
         ev.append(("prefill", user))
         return f(ids, tag, user=user, **kw)
 
