@@ -6,7 +6,8 @@ dfly2_device_spec.md WP5): no device is opened, but run with TT_METAL_MOCK_CLUST
 pytest of this work (spec section 6).
 
   pack        control.latent_pack against the host model of the append's FP8 rows (fused/layer_attn/tests/
-              host_fp8_rows.py store) in both modes, the reader's flush of subnormals, latent_scale on k_pass only
+              host_fp8_rows.py store) in both modes (equal, but for "nearest" ties: one step away from zero, the
+              append's half step + cut, where host_fp8_rows rounds them to even), the reader's flush of subnormals, latent_scale on k_pass only
   hooks       reference forward_layers(latents=, count=): None is the reference as it was, the hook's rows are the
               ones the store holds and the block's later rows read, count stops behind that many layers
   block       section.block_words: the BLOCK page's words (src 0 .. 7, NONE as 0xFFFFFFFF, start 8 .. 15)
@@ -56,15 +57,49 @@ def host_store():
     return SimpleNamespace(e4m3=space["e4m3"], store=space["store"])
 
 
+def e4m3_step(a: torch.Tensor) -> torch.Tensor:
+    a = a.abs().double()
+    return torch.where(
+        a < 2.0**-6, torch.full_like(a, 2.0**-9), 2.0 ** (torch.floor(torch.log2(a.clamp(min=2.0**-6))) - 3)
+    )
+
+
+def check_nearest(got: torch.Tensor, host: torch.Tensor, v: torch.Tensor) -> int:
+    """``got`` (control.e4m3 "nearest" of v) against ``host`` (host_fp8_rows' e4m3 "nearest": ties to even): equal
+    off the ties; on a tie (v exactly half way between two e4m3 values) one step AWAY from zero, as the append's
+    half step + cut rounds (attn_append_compute.cpp calculate_e4m3_half_step). Returns the ties seen."""
+    a = v.abs().double()
+    step = e4m3_step(a)
+    tie = (a / step - torch.floor(a / step)) == 0.5
+    assert torch.equal(got[~tie], host[~tie])
+    away = torch.sign(v[tie]).double() * ((torch.floor(a[tie] / step[tie]) + 1) * step[tie]).clamp(max=448.0)
+    assert torch.equal(got[tie].double(), away)
+    return int(tie.sum())
+
+
 @pytest.mark.parametrize("mode", ["truncate", "nearest"])
 def test_pack_is_the_append_host_model(mode):
     HF = host_store()
     r = rows()
     want = HF.store(r, "trunc" if mode == "truncate" else "nearest")
     got = C.latent_pack(mode, flush=False)(r)
-    assert torch.equal(got, want)
-    for v in torch.linspace(-500, 500, 4001)[None]:
-        assert torch.equal(C.e4m3(v, mode), HF.e4m3(v, "trunc" if mode == "truncate" else "nearest"))
+    v = torch.linspace(-500, 500, 4001)  # (step 0.25: ties at 8.5, 9.5, .. and 17, 19, .. )
+    if mode == "truncate":
+        assert torch.equal(got, want)
+        assert torch.equal(C.e4m3(v, mode), HF.e4m3(v, "trunc"))
+        return
+    # nearest: the RoPE part and the values off the ties as host_fp8_rows has them; a tie one step away from zero
+    assert torch.equal(got[:, 512:], want[:, 512:])
+    p = r[:, :512].to(torch.bfloat16).float().reshape(-1, 4, 128)
+    scale = torch.pow(2.0, torch.ceil(torch.log2(p.abs().amax(-1, keepdim=True).clamp(min=1e-4) / 448.0)))
+    q = p / scale
+    ties = check_nearest((got[:, :512].reshape(-1, 4, 128) / scale), (want[:, :512].reshape(-1, 4, 128) / scale), q)
+    assert ties > 0, "the rows hold ties (1 in 16 BF16 values)"
+    assert check_nearest(C.e4m3(v, mode), HF.e4m3(v, "nearest"), v) > 0
+    # the half-away rule itself on a few values (8.5 -> 9, 9.5 -> 10, -8.5 -> -9, 2^-9 * 1.5 -> 2^-9 * 2)
+    probe = torch.tensor([8.5, 9.5, -8.5, 1.5 * 2.0**-9, 0.5 * 2.0**-9, 8.25, 447.0])
+    want_p = torch.tensor([9.0, 10.0, -9.0, 2.0 * 2.0**-9, 2.0**-9, 8.0, 448.0])
+    assert torch.equal(C.e4m3(probe, "nearest"), want_p)
 
 
 def test_pack_flush_scale_rope():
@@ -92,6 +127,49 @@ def test_pack_flush_scale_rope():
     assert torch.allclose(s[:, :512], t[:, :512] * 1.043) and torch.equal(s[:, 512:], t[:, 512:])
     with pytest.raises(AssertionError):  # allow-pytest.raises: a host assertion, no device
         C.latent_pack("nearest", latent_scale=1.043)
+
+
+def packed_bytes(r: torch.Tensor, mode: str) -> torch.Tensor:
+    """uint8 [n, 656]: rows [n, 576] packed as the append stores them (512 e4m3 codes, unflushed | 4 fp32
+    power-of-two scales | 64 BF16 RoPE values), from latent_pack's own arithmetic."""
+    p = r[:, :512].float().to(torch.bfloat16).float().reshape(-1, 4, 128)
+    scale = torch.pow(2.0, torch.ceil(torch.log2(p.abs().amax(-1, keepdim=True).clamp(min=1e-4) / C.E4M3_MAX)))
+    code = C.e4m3(p / scale, mode).reshape(-1, 512)
+    fp8 = code.to(torch.float8_e4m3fn)
+    assert torch.equal(fp8.float(), code), "an e4m3 value the fp8 type does not hold"
+    parts = [
+        fp8.view(torch.uint8),
+        scale.reshape(-1, 4).float().contiguous().view(torch.uint8),
+        r[:, 512:].float().to(torch.bfloat16).contiguous().view(torch.uint8),
+    ]
+    out = torch.cat(parts, dim=1)
+    assert out.shape[1] == SE.ROW_BYTES
+    return out
+
+
+@pytest.mark.parametrize("mode, latent_scale", [("nearest", None), ("truncate", None), ("truncate", 1.043)])
+def test_image_rows_is_the_pack(mode, latent_scale):
+    """section.image_rows (store_rows' decode of the store's bytes, read through the mesh composer on the board)
+    against control.latent_pack (the host control's rows): byte layout, chip / stripe row of a position, the
+    reader's flush of subnormal codes, the scales, latent_scale on the latent values only, RoPE BF16."""
+    from models.experimental.hy4_preview.fused.kv_store import frames as fr
+
+    positions = [0, 1, 127, 128, 129, 4095, 4096, 4223, 5000, 8191, 8192, 2099, 2100, 16383]
+    r = rows(len(positions), seed=3)
+    chips, slots, R = fr.CHIPS, 3, 16384 // fr.CHIPS
+    image = torch.zeros(chips, slots, R, SE.ROW_BYTES, dtype=torch.uint8)
+    slot = 2
+    packed = packed_bytes(r, mode)
+    for k, p in enumerate(positions):
+        image[fr.chip_of(p), slot, fr.stripe_row(p)] = packed[k]
+    got = SE.image_rows(image, slot, positions, latent_scale)
+    want = C.latent_pack(mode, latent_scale=latent_scale)(r)
+    assert torch.equal(got, want)
+    # another slot holds nothing; the order of the positions is the caller's
+    assert not SE.image_rows(image, 1, positions).any()
+    back = list(reversed(range(len(positions))))
+    assert torch.equal(SE.image_rows(image, slot, [positions[k] for k in back], latent_scale), want[back])
+    assert SE.image_rows(image, slot, []).shape == (0, 576)
 
 
 # ---------------------------------------------------------------------------------------------------------- hooks

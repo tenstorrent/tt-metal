@@ -22,7 +22,10 @@ broadcast, z to DRAM), x host-fed, the BLOCK page host-written. The mechanical c
         root's DRAM copy) against the host control (control.py:
         the stored formats, the FP8 pack of the scratch rows, the history rows as the store holds them, the draft
         layers' eps): PCC >= 0.999 on every row, and against the fp32 reference >= 0.997; the three PCCs and the
-        scratch rows against the control's packed rows reported; the drop counter 0 on every chip. Mock: L1 a core,
+        scratch rows against the control's packed rows reported; the drop counter 0 on every chip. The history and
+        every device read run once BEFORE the host control's load (136 s): the latent store is read whole through the
+        mesh composer (section.store_image; one read a block, behind Z), the only host read of an fp8_e4m3 tensor;
+        its history rows must not be zeros. Mock: L1 a core,
         the lowest L1 tensor and the largest program buffer set of a pass with the section, on the draft ring.
   test_e1                   the verify pass behind the draft section gives logits bit-equal to the same pass of a model
         WITHOUT a drafter, at contexts below and above 2,048 and across a frame boundary (8,192), every pass compared
@@ -96,16 +99,17 @@ def _have_weights():
 weights = pytest.mark.skipif(not _have_weights(), reason="HY4_DFLY2_WEIGHTS (a conversion) and HY4_DFLY_SHARD")
 
 
-def build(mesh_device, drafter=True, keep=False, count=None):
+def build(mesh_device, drafter=True, keep=False, count=None, max_positions=MAX_POSITIONS):
     """The bench form: DecodeModel(dfly=True, feed=False: the host writes the pass's inputs, so that the section's
     rows run at the pass's own positions) with the draft section and the drafter's state (the snapshots; ``keep``:
-    and the keep). Returns (model, ds)."""
+    and the keep). ``max_positions``: MAX_POSITIONS (E1 crosses the first frame), test_section one frame (its
+    positions stay below HISTORY + sum(BLOCKS): every whole-store read half the bytes). Returns (model, ds)."""
     from models.experimental.hy4_preview.fused.model.decode_model import DecodeModel
 
     model = DecodeModel(
         mesh_device,
         layers=LAYERS,
-        max_positions=MAX_POSITIONS,
+        max_positions=max_positions,
         trace=False,
         mlp_split=SPLIT,
         tables=True,
@@ -124,6 +128,23 @@ def build(mesh_device, drafter=True, keep=False, count=None):
     ds = S.DraftState(model, stream, layers=paired)
     assert ds.attach() == list(paired), (paired, model.full)
     return model, ds
+
+
+_HOST_CONTROL = {}  # str(source.path) -> (ref, ctrl, folded): loaded once for test_section's two variants (141 s)
+
+
+def host_control(source):
+    """(the fp32 reference, control_model of it, D.Folded of it) of the drafter's source; kept for the next
+    variant (none of the three is written by test_section: z_control runs under no_grad on copies of the stores)."""
+    key = str(source.path)
+    if key not in _HOST_CONTROL:
+        from models.experimental.hy4_preview.fused.projections import prepare as PP
+
+        ref = D.Hy4Dfly2.from_shard(source.path, source.cfg)
+        ctrl = C.control_model(ref)
+        (embedding,) = PP.checkpoint_tensors(["model.embed_tokens.weight"])
+        _HOST_CONTROL[key] = (ref, ctrl, D.Folded(ref, embedding))
+    return _HOST_CONTROL[key]
 
 
 def close(model):
@@ -181,6 +202,8 @@ def pcc(a, b) -> float:
 
 # ---------------------------------------------------------------------------------------------------------------
 BLOCKS = (1, 4, 7, 2)  # test_section's blocks; the source rows of their sections: 0, 0, 3, 6
+# test_section's model: one frame (8,192 positions) while its positions (HISTORY + the blocks) fit in it
+SECTION_POSITIONS = 8192 if HISTORY + sum(BLOCKS) <= 8192 else MAX_POSITIONS
 
 
 @galaxy
@@ -190,7 +213,7 @@ BLOCKS = (1, 4, 7, 2)  # test_section's blocks; the source rows of their section
 @pytest.mark.parametrize("count", ["1", "all"])
 def test_section(mesh_device, count):
     n_wanted = 1 if count == "1" else None
-    model, ds = build(mesh_device, keep=is_mock(), count=n_wanted)
+    model, ds = build(mesh_device, keep=is_mock(), count=n_wanted, max_positions=SECTION_POSITIONS)
     dr = model.drafter
     label = f"[{LAYERS} layers, {dr.n} draft layer(s) on {list(dr.paired)}]"
     assert dr.l1_added == 0, f"the draft section allocated {dr.l1_added} B of L1 a core (spec R6)"
@@ -212,18 +235,37 @@ def test_section(mesh_device, count):
         close(model)
         return
     # ---- the board: z of blocks of 1, 4, 7 rows against the host control
-    source = dr.source
-    t0 = __import__("time").perf_counter()
-    ref = D.Hy4Dfly2.from_shard(source.path, source.cfg)
-    ctrl = C.control_model(ref)
-    from models.experimental.hy4_preview.fused.projections import prepare as PP
-
-    (embedding,) = PP.checkpoint_tensors(["model.embed_tokens.weight"])
-    folded = D.Folded(ref, embedding)
-    logger.info(f"HY4_DF5 host control loaded in {__import__('time').perf_counter() - t0:.0f} s")
-    pack = C.latent_pack(model.st.a.append, model.st.a.latent_scale)
-    mask = source.cfg.mask_token_id
+    # First the history and every device read the comparison makes, once (the latent store through the mesh
+    # composer, the snapshots, h, z, the BLOCK page, the drop counter): a read that fails then fails before the host
+    # control's load (136 s at 6 layers), not behind it.
+    T = __import__("time").perf_counter
+    t0 = T()
     bonus = history(model, prompt, HISTORY)
+    t_hist = T() - t0
+    t0 = T()
+    image = SE.store_image(model)
+    rows0 = SE.store_rows(model, 0, dr.paired[0], range(HISTORY), image=image)
+    del image
+    picks0 = [ds.snapshots.selection(list(ds.snapshots.layers).index(l), row=0) for l in dr.paired]
+    h0 = model.read_hidden()[0].float()
+    z0, block0, drops0 = dr.read_z(), dr.read_block(model.root), dr.drops()
+    assert tuple(rows0.shape) == (HISTORY, 576) and tuple(z0.shape) == (ROWS, 6144) and len(block0) == 16
+    assert tuple(h0.shape) == (6144,) and len(drops0) == mesh_device.get_num_devices(), (tuple(h0.shape), drops0)
+    logger.info(
+        f"HY4_DF5 {label}: history of {HISTORY} in {t_hist:.0f} s; the device reads in {T() - t0:.1f} s (the store's "
+        f"rows of layer {dr.paired[0]}: {int(torch.isfinite(rows0).all(dim=1).sum())} of {HISTORY} finite, "
+        f"{int((rows0 != 0).any(dim=1).sum())} not zero; the source row's picks {[len(p) for p in picks0]}; drop "
+        f"counter {sorted(set(drops0))})"
+    )
+    # (every history position of the paired layer's slot was appended by the backbone: a row of zeros would say
+    # store_rows reads another place than the append wrote; checked here, before the control's load)
+    zero = [p for p in range(HISTORY) if not bool((rows0[p] != 0).any())]
+    assert not zero, f"the store's rows of layer {dr.paired[0]} at positions {zero[:8]} .. ({len(zero)}) are zeros"
+    source = dr.source
+    t0 = T()
+    ref, ctrl, folded = host_control(source)
+    logger.info(f"HY4_DF5 host control loaded in {T() - t0:.0f} s")
+    pack = C.latent_pack(model.st.a.append, model.st.a.latent_scale)
     a, src, failed = HISTORY, 0, []
     topk = source.cfg.target_index_topk
     for W in BLOCKS:
@@ -233,22 +275,32 @@ def test_section(mesh_device, count):
         x = torch.zeros(ROWS, 6144)
         x[:W] = folded.block_input(bonus, h, W)
         x = C.bf16(x)
-        scratch = {}
+        scratch, stores = {}, []
 
         def after(name):
-            if name == "z":  # (the scratch rows as the draft layers left them, before the verify rewrites them)
+            # behind Z, before the verify rewrites the block's positions: ONE read of the store (the whole latent
+            # store, through the mesh composer: store_image) gives the scratch rows as the draft layers left them and
+            # the history rows 0 .. a - 1 the draft layers read (the verify behind writes positions a .. a + W - 1
+            # only)
+            if name == "z":
+                image = SE.store_image(model)
                 for i, layer in enumerate(dr.paired):
-                    scratch[i] = SE.store_rows(model, 0, layer, range(a, a + W))
+                    scratch[i] = SE.store_rows(model, 0, layer, range(a, a + W), image=image)
+                    s = torch.full((a + W, 576), float("nan"))
+                    s[:a] = SE.store_rows(model, 0, layer, range(a), image=image)
+                    stores.append(s)
 
         drafts = tokens_of(W - 1, 100 + a)
         ids, acc = block_pass(model, bonus, a, drafts, section=(x, src), after=after)
+        # (a probed pass: DecodeModel._check_pass reads no status behind it; read here, a block at a time)
+        st_ = model.status()
+        if st_:
+            failed.append(f"W {W} at {a}: status {str(st_)[:200]}")
+        if len(stores) != dr.n:
+            failed.append(f"W {W} at {a}: no probe behind Z (the section did not run)")
+            break
         z_dev = dr.read_z()[:W]
         positions = torch.arange(a, a + W)
-        stores = []
-        for i, layer in enumerate(dr.paired):
-            s = torch.full((a + W, 576), float("nan"))
-            s[:a] = SE.store_rows(model, 0, layer, range(a))
-            stores.append(s)
         indices = D.block_indices(source.cfg, picks, a, W)  # (one list a draft layer: spec 1.4)
         rec = []
         z_ctrl = C.z_control(ctrl, x[:W], positions, [s.clone() for s in stores], indices, pack, dr.n, rec)
@@ -364,12 +416,16 @@ def test_timing(mesh_device):
     n = dr.n
     t_row = (times[8] - times[1]) / (7 * n)
     t_layer = (times[1] - t_z) / n - t_row
+    # (every wait of these kernels is bounded: a replay whose counts do not balance leaves a status and a wrong time)
+    status, drops = model.status(), dr.drops()
     logger.info(
         f"HY4_DF5 timing [{LAYERS} layers, {n} draft layers]: the section {times[8]:.3f} ms with 8 live rows, "
         f"{times[1]:.3f} ms with 1; Z alone {t_z:.3f} ms -> t_layer {t_layer:.4f} ms, t_row {t_row:.5f} ms; "
-        f"t_snap {t_snap:.4f} ms (spec 3.9: t_layer <= 0.24, t_row 0.0135, t_snap ~0.04)"
+        f"t_snap {t_snap:.4f} ms (spec 3.9: t_layer <= 0.24, t_row 0.0135, t_snap ~0.04); drop counter {drops}; "
+        f"status {str(status)[:200] or 'at rest'}"
     )
     close(model)
+    assert not status and not any(drops), f"drops {drops}, status {str(status)[:300]}"
 
 
 # ---------------------------------------------------------------------------------------------------------------

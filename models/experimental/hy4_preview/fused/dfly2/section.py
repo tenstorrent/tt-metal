@@ -513,34 +513,69 @@ class Drafter:
 # ---------------------------------------------------------------------------------------------------------------
 # Host helpers of the proofs (the board tests'): the store as the draft layers read it
 # ---------------------------------------------------------------------------------------------------------------
-def store_rows(model, row: int, layer: int, positions) -> torch.Tensor:
-    """[len(positions), 576] fp32: the latent rows of ``positions`` of token row ``row``'s conversation in layer slot
-    ``layer``, as the device's row reader takes them (the store's FP8 codes times their scales, FP8 subnormals
-    flushed to zero as the reader's unpacker does; RoPE BF16). Through the row's identity table of a slot-major
-    store (DecodeModel(tables=True) with its own stores and identity_frames bound)."""
-    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheGeometry, unpack_scaled_fp8_kv_cache
+ROW_BYTES = 656  # a packed latent row: 512 e4m3 codes | 4 fp32 scales | 64 BF16 RoPE values
+
+
+def store_image(model) -> torch.Tensor:
+    """uint8 [chips, slots, R, 656]: the bytes of the model's latent store (``model.kv``, fp8_e4m3 ROW_MAJOR, per chip
+    [slots, 1, R, 656]) on every chip, chips in linear order (get_device_tensors' order). ONE host read of the whole
+    mesh tensor through a mesh composer: the only host read ttnn has for an fp8_e4m3 tensor (ttnn.to_torch of ONE
+    chip's fp8 tensor throws "FP8_E4M3 single-device to_torch is not supported"; the board-proven reads of the same
+    store: serve/tests/test_board_engine.py pool_content, kv_store/tests/test_frames_device.py, model/tests/
+    test_real.py all_rows). The whole store: 16 MiB a chip at 6 layers and 16,384 positions, 210 MiB at 78, so a
+    caller reads it once and takes every row it needs from the image (``store_rows(.., image=)``)."""
+    ttnn.synchronize_device(model.mesh)
+    chips = model.mesh.get_num_devices()
+    raw = ttnn.to_torch(model.kv, mesh_composer=ttnn.ConcatMeshToTensor(model.mesh, dim=0))
+    raw = raw.contiguous().view(torch.uint8)  # (the fp8 tensor's bytes; the scales and RoPE are not fp8 values)
+    assert raw.shape[-1] == ROW_BYTES and raw.shape[0] % chips == 0, tuple(raw.shape)
+    return raw.reshape(chips, raw.shape[0] // chips, raw.shape[-2], ROW_BYTES)
+
+
+def image_rows(image: torch.Tensor, slot: int, positions, latent_scale=None) -> torch.Tensor:
+    """[len(positions), 576] fp32 of ``store_image``'s bytes: the rows of ``positions`` in store slot ``slot`` of a
+    slot-major store under its identity table (position p: chip (p // 128) % 32, stripe row (p // 4096) * 128 +
+    p % 128; kv_store frames.py chip_of / stripe_row), as the device's row reader takes them: the e4m3 codes, FP8
+    subnormals (|code| < 2^-6) flushed to zero as the reader's unpacker does (sparse_mla tests/test_read_rows.py),
+    times the 4 power-of-two scales of the row (one a 128 values), ``latent_scale`` (AttnLayer(latent_scale=), folded
+    into w_k and w_v: on the 512 latent values, not on the RoPE part; None: 1); the RoPE part BF16. The host model of
+    this read is control.latent_pack (tests/test_section_host.py holds the two equal)."""
     from models.experimental.hy4_preview.fused.kv_store import frames as fr
 
-    ttnn.synchronize_device(model.mesh)
     positions = [int(p) for p in positions]
-    lat = model.lat_store
-    assert lat.geometry.frame_stride == 1, "a slot-major store (the model's own)"
-    out = torch.zeros(len(positions), 576)
-    by_chip = {}
-    for k, p in enumerate(positions):
-        by_chip.setdefault(fr.chip_of(p), []).append((k, p))
-    geometry = MlaKvCacheGeometry(latent_dim=512, rope_dim=64)
-    slot = row * model.cache_layers + layer
-    for chip, items in by_chip.items():
-        t = ttnn.to_torch(ttnn.get_device_tensors(model.kv)[chip])  # [slots, 1, R, 656]: the FP8 tensor's bytes
-        t = t.contiguous().view(torch.uint8)
-        raw = torch.stack([t[slot, 0, fr.stripe_row(p)] for _, p in items]).reshape(1, 1, len(items), -1)
-        code, scale, rope = unpack_scaled_fp8_kv_cache(raw.view(torch.float8_e4m3fn), geometry)
-        code = code.reshape(len(items), 512)
-        code = torch.where(code.abs() < 2.0**-6, torch.zeros_like(code), code)  # (the reader flushes subnormals)
-        scale = scale.float().reshape(len(items), -1)
-        value = code * scale.repeat_interleave(512 // scale.shape[1], dim=1)
-        full = torch.cat([value, rope.float().reshape(len(items), 64)], dim=1)
-        for (k, _), v in zip(items, full):
-            out[k] = v
-    return out
+    if not positions:
+        return torch.zeros(0, 576)
+    chips = torch.tensor([fr.chip_of(p) for p in positions], dtype=torch.long)
+    rows = torch.tensor([fr.stripe_row(p) for p in positions], dtype=torch.long)
+    assert int(chips.max()) < image.shape[0] and int(rows.max()) < image.shape[2], (tuple(image.shape), max(positions))
+    raw = image[chips, int(slot), rows].contiguous()  # [n, 656] uint8
+    n = raw.shape[0]
+    code = raw[:, :512].contiguous().view(torch.float8_e4m3fn).float()
+    code = torch.where(code.abs() < 2.0**-6, torch.zeros_like(code), code)  # (the reader flushes subnormals)
+    scale = raw[:, 512:528].contiguous().view(torch.float32).reshape(n, 4)
+    value = code * scale.repeat_interleave(128, dim=1)
+    if latent_scale is not None:
+        value = value * float(latent_scale)
+    rope = raw[:, 528:].contiguous().view(torch.bfloat16).float().reshape(n, 64)
+    return torch.cat([value, rope], dim=1)
+
+
+def store_rows(model, row: int, layer: int, positions, image=None) -> torch.Tensor:
+    """[len(positions), 576] fp32: the latent rows of ``positions`` of token row ``row``'s conversation in layer slot
+    ``layer``, as the device's row reader takes them (image_rows: FP8 codes, subnormals flushed, times their scales
+    and the model's latent_scale; RoPE BF16). Through the row's identity table of a slot-major store
+    (DecodeModel(tables=True) with its own stores and identity_frames bound). ``image``: store_image(model) read
+    once by the caller (None: read here, the whole store)."""
+    # (Store.geometry is slot-major for a frame-major pool too: what the image's slot / stripe row arithmetic needs
+    # is the model's own store of 8 slots with ``row`` bound to the frames of its own slot)
+    bound = getattr(model, "_bound", None)
+    assert (
+        model.own_stores
+        and bound is not None
+        and bound[row] is not None
+        and [int(f) for f in bound[row]] == [int(f) for f in model.identity_frames(row)]
+    ), "store_rows: the model's own slot-major store with row bound to its identity frames"
+    assert model.lat_store.kind.layers == model.cache_layers, (model.lat_store.kind.layers, model.cache_layers)
+    image = store_image(model) if image is None else image
+    assert (row + 1) * model.cache_layers <= image.shape[1], (tuple(image.shape), row, model.cache_layers)
+    return image_rows(image, row * model.cache_layers + layer, positions, model.st.a.latent_scale)

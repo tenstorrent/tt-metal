@@ -91,13 +91,16 @@ E4M3_MAX, E4M3_MIN_NORMAL = 448.0, 2.0**-6
 
 def e4m3(v: torch.Tensor, mode: str) -> torch.Tensor:
     """e4m3 values of ``v`` (already divided by its scale): "truncate" toward zero (the prefill stack's pack, the
-    append's append="truncate"), "nearest" (append="nearest"); clamped at 448; the subnormal step 2^-9 below 2^-6.
-    fused/layer_attn/tests/host_fp8_rows.py e4m3 (the host model the append's FP8 rows were measured against;
-    tests/test_section_host.py holds the two equal)."""
+    append's append="truncate"), "nearest" (append="nearest": the append adds half a step of the value's binade to
+    its magnitude and the packer cuts, layer_attn/kernels/attn_append_compute.cpp calculate_e4m3_half_step, i.e.
+    round half AWAY from zero; a BF16 value has 4 bits below e4m3's mantissa, so 1 in 16 is a tie); clamped at 448;
+    the subnormal step 2^-9 below 2^-6. fused/layer_attn/tests/host_fp8_rows.py e4m3 (the host model the append's
+    FP8 rows were measured against) is the same in "truncate" and differs at the ties in "nearest" (it rounds them
+    to even); tests/test_section_host.py holds both."""
     a = v.abs().double()
     e = torch.floor(torch.log2(a.clamp(min=E4M3_MIN_NORMAL)))
     step = torch.where(a < E4M3_MIN_NORMAL, torch.full_like(a, 2.0**-9), 2.0 ** (e - 3))
-    q = (torch.floor(a / step) if mode == "truncate" else torch.round(a / step)) * step
+    q = (torch.floor(a / step) if mode == "truncate" else torch.floor(a / step + 0.5)) * step
     return (torch.sign(v).double() * q.clamp(max=E4M3_MAX)).float()
 
 

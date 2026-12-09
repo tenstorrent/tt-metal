@@ -454,7 +454,8 @@ def test_d_in(mesh_device, monkeypatch):
     for r in range(2, 6):
         if not torch.equal(x1[r], mask_row):
             failed.append(f"host-written pass: x of DRAFT row {r} is not E[120009]")
-    stored = [WT.half_operand(C.stored_right(w, "bfp8"), ch) for ch in range(WT.CHIPS)]
+    s_ = C.stored_right(w, "bfp8")  # (once: about 1 s a call on this host)
+    stored = [WT.half_operand(s_, ch) for ch in range(WT.CHIPS)]
     control = S.host_kept(h, stored, EPS)
     mag = sum((h[:, ch * 192 : (ch + 1) * 192].abs() @ stored[ch].abs()) for ch in range(WT.CHIPS))
     r_h = torch.rsqrt(h.double().pow(2).mean(-1) + EPS).float()
@@ -546,6 +547,11 @@ def test_behind_prefill_and_copies(mesh_device, monkeypatch):
         kw["pool_frames"] = 16
     else:
         kw["pool_frames"] = "auto"
+        # at 78 layers the pool needs layers on one copy of the experts (HY4_PDM_SHARED, as test_state_board.py
+        # build_serving; dfly_b7_survives_L78b.log ran with 1 .. 45)
+        shared = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
+        if shared:
+            kw["shared_layers"] = shared
     PrefillDecodeModel.on_decode_built = staticmethod(built)
     try:
         pdm = PrefillDecodeModel(mesh_device, **kw)
@@ -613,12 +619,17 @@ def test_behind_prefill_and_copies(mesh_device, monkeypatch):
         if not torch.equal(rec["f"][3], src_kept[5]):
             failed.append("F of the first row is not the source pass's kept row 5")
         c = model.walk_stats()
+        # (the passes are probed: DecodeModel._check_pass reads no status behind them; read here)
+        status, drops = model.status(), dr.drops()
+        if any(drops) or status:
+            failed.append(f"drops {drops}, status {str(status)[:200]}")
         logger.info(
             f"HY4_DF6 behind a prefill pass and KV copies {label}: T' in the decode range {lo <= address < hi}; the "
             f"host-written pass (rows 3 .. 6 at 2, src 5): BLOCK {blk}; F of row 3 == the source pass's kept row 5 "
             f"{torch.equal(rec['f'][3], src_kept[5])}; snapshot rows of src 5 as the source pass's {snap_same}; "
             f"behind P1[d0] stream 0 == stream 0 + F within {rec.get('x_ulps')} ulp; "
-            f"accepted {a}; passes {c}; L1 {made['l1']}"
+            f"accepted {a}; passes {c}; L1 {made['l1']}; drop counter {drops}; status "
+            f"{str(status)[:200] or 'at rest'}"
         )
         assert lo <= address < hi and not failed, "; ".join(failed)
     finally:
@@ -658,9 +669,13 @@ def test_t_in(mesh_device, monkeypatch):
         for k, (io, desc) in enumerate(model.ein.programs(model.ids_out, model.feed.force, step=model.sin, walk=pages))
     ]
     t_in2 = dr.time(20, "in2", programs=form2)
+    # (every wait of these kernels is bounded: a replay whose counts do not balance leaves a status and a wrong time)
+    status, drops = model.status(), dr.drops()
     logger.info(
         f"HY4_DF6 t_in [{LAYERS} layers]: D-in (gather with the walk and the 128-B broadcast, spread, post-mix, "
         f"restore) {t_in:.4f} ms; the verify's IN in the feed form {t_feed:.4f} ms; the form-2 IN (walk + gather + spread, a "
-        f"pass without a section) {t_in2:.4f} ms; spec 3.9: t_in ~0.10 ms"
+        f"pass without a section) {t_in2:.4f} ms; spec 3.9: t_in ~0.10 ms; drop counter {drops}; status "
+        f"{str(status)[:200] or 'at rest'}"
     )
     close(model)
+    assert not status and not any(drops), f"drops {drops}, status {str(status)[:300]}"
