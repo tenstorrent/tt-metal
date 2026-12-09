@@ -54,6 +54,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 
 USERS = 32  # one tile row of decode users
+PAGED_IDX_ENV_NAME = "QWEN4_PAGED_IDX"  # == paged_idx.ENV (a test pins it; model.py imports paged_idx lazily)
 
 
 # ------------------------------------------------------------------------------------------------ options, positions, stages
@@ -152,6 +153,8 @@ def apply_lever_defaults(live: int | None = None, v2: bool = False, ring: bool =
     for name, value in LEVER_DEFAULTS:
         if (name in K1_LEVERS and not k1) or (name == "QWEN4_GDN_TAPS_PACKED" and env.get("QWEN4_GDN_P3", "1") != "1"):
             continue
+        if name == "QWEN4_QSA_TAILFUSE" and env.get(PAGED_IDX_ENV_NAME) == "1":
+            continue  # IDX (paged_idx.ENV): the fused tail program has no tile_ids writer, so the lever default is not applied under the flag (an explicit TAILFUSE=1 is refused by paged_idx.check_options)
         env.setdefault(name, value)
     depth = env.get("QWEN4_GDN_DEPTH_IN_ITEMS") == "1"
     if live <= HC_MAX_LIVE and depth:

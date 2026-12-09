@@ -70,6 +70,31 @@ def test_option_refusals(monkeypatch):
         pi.check_options(o)
 
 
+def test_lever_default_tailfuse_is_not_applied_under_the_flag():
+    """``apply_lever_defaults`` sets QWEN4_QSA_TAILFUSE=1 (a D-148 lever default) in the demo / server path, and ``check_options`` refuses TAILFUSE with the paged index (the fused tail program has no ``tile_ids``
+    writer): under the flag the DEFAULT is skipped (an explicit =1 stays refused).  Flag off: unchanged (the default is applied).
+    """
+    import os
+    from unittest import mock
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model
+
+    assert model.PAGED_IDX_ENV_NAME == pi.ENV  # the literal in model.py is pinned to the flag name
+    base = {n: v for n, v in os.environ.items() if not n.startswith("QWEN4_")}
+    with mock.patch.dict(os.environ, base, clear=True):
+        model.apply_lever_defaults(8, v2=True, ring=True)
+        assert os.environ["QWEN4_QSA_TAILFUSE"] == "1"
+        assert os.environ["QWEN4_GDN_SNAPOUT"] == "1"  # the other defaults are applied as before
+    with mock.patch.dict(os.environ, base | {pi.ENV: "1"}, clear=True):
+        model.apply_lever_defaults(8, v2=True, ring=True)
+        assert "QWEN4_QSA_TAILFUSE" not in os.environ and os.environ["QWEN4_GDN_SNAPOUT"] == "1"
+    with mock.patch.dict(os.environ, base | {pi.ENV: "1", "QWEN4_QSA_TAILFUSE": "1"}, clear=True):
+        model.apply_lever_defaults(8, v2=True, ring=True)
+        assert os.environ["QWEN4_QSA_TAILFUSE"] == "1"  # explicit: left alone here, refused by check_options
+        with expect(ValueError, "TAILFUSE"):
+            pi.check_options(SimpleNamespace(paged=object(), mtp_k=1))
+
+
 def test_flag_default_off(monkeypatch):
     monkeypatch.delenv(pi.ENV, raising=False)
     monkeypatch.delenv(pi.V2_ENV, raising=False)

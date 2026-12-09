@@ -92,7 +92,7 @@ def check_options(o) -> None:
         )
     if qsa_flag.tailfuse_on() or qsa_flag.one_index_on():
         raise ValueError(
-            f"{ENV}=1: {qsa_flag.ENV_TAILFUSE} / {qsa_flag.ENV_ONE_INDEX} are not wired to the paged index writer (tile_ids) yet"
+            f"{ENV}=1: {qsa_flag.ENV_TAILFUSE} / {qsa_flag.ENV_ONE_INDEX} are not wired to the paged index writer (tile_ids) yet: run with QWEN4_QSA_TAILFUSE=0 (apply_lever_defaults skips that default under the flag; an explicit =1 is refused)"
         )
     if o.mtp_k != 1:
         raise ValueError(f"{ENV}=1 needs MTP k = 1, got {o.mtp_k}")
