@@ -1,4 +1,4 @@
-# t1657: the rule for the job with the serving callbacks (written 2026-12-09 12:15 EST, before the job)
+# t1657: the rule for the job with the serving callbacks (written 2026-12-09 about 12:00 EST and committed 12:01 EST in f45b9449f667, before the job; the heading first said 12:15, a wrong clock reading)
 
 Job: ErosMax two passes (8 small + 3 full), 10 s, 1344x768, start picture ex4, tree 48f9f6a47a13, one process on
 blx04's device, arms as blocks (an untimed clip opens each block, two open the process), then seeds 44, 42, 43:
