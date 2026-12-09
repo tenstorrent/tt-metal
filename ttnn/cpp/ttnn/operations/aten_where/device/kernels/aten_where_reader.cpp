@@ -380,17 +380,15 @@ void kernel_main() {
                                NOC_MAX_TRANSACTION_ID_COUNT,
         "a head id's reads exceed the per-trid counter");
 
-    const uint32_t cond_addr = get_arg_val<uint32_t>(reader_rt::COND_ADDR);
-    const uint32_t a_addr = get_arg_val<uint32_t>(reader_rt::A_ADDR);
-    const uint32_t b_addr = get_arg_val<uint32_t>(reader_rt::B_ADDR);
+    const uint32_t cond_addr = get_common_arg_val<uint32_t>(reader_common::COND_ADDR);
+    const uint32_t a_addr = get_common_arg_val<uint32_t>(reader_common::A_ADDR);
+    const uint32_t b_addr = get_common_arg_val<uint32_t>(reader_common::B_ADDR);
     using Lead = LeadMap<num_lead, lead_ct_base>;
     using Cur = Cursor<walk_order, tensor_mat, tensor_ht, tensor_wt, Lead>;
     Cur pos{
         {get_arg_val<uint32_t>(reader_rt::M), get_arg_val<uint32_t>(reader_rt::H), get_arg_val<uint32_t>(reader_rt::W)},
         {}};
     const uint32_t core_tiles = get_arg_val<uint32_t>(reader_rt::CORE_TILES);
-    // bank-stagger rotation of the stream issue order (0: none)
-    const uint32_t issue_rot = get_arg_val<uint32_t>(reader_rt::ISSUE_ROT);
     pos.lead.init(reader_rt::LEAD_DIGITS);
 
     const Noc noc;
@@ -420,32 +418,21 @@ void kernel_main() {
             a_op.issue_heads(block_start, extent, push_tiles, bcast);
             b_op.issue_heads(block_start, extent, push_tiles, bcast);
 
-            // (2) every stream read of the block, one transaction id per push group. Bank stagger: the slots are issued
-            // from `r` to the end, then from 0 to `r` (same reads, same L1 slots).
-            const uint32_t r = issue_rot % extent;
-            auto issue = [&](Cur& p, uint32_t slot_begin, uint32_t slot_end) {
-                uint32_t trid = 0;
-                for (uint32_t slot = slot_begin; slot < slot_end; ++slot) {
-                    const uint32_t slot_trid = rd_trid(slot / push_tiles);
-                    if (slot_trid != trid) {
-                        trid = slot_trid;
-                        dataflow_kernel_lib::set_read_trid(noc, trid);
-                    }
-                    const uint32_t page = p.pos.page_id();
-                    cond_op.issue_stream(page, slot);
-                    a_op.issue_stream(page, slot);
-                    b_op.issue_stream(page, slot);
-                    p.advance();
+            // (2) every stream read of the block in walk order, one transaction id per push group (the host's bank
+            // stagger, STAGGER_BANKS, is off: no issue rotation). Leaves `pos` at the next block's first position.
+            uint32_t trid = 0;
+            for (uint32_t slot = 0; slot < extent; ++slot) {
+                const uint32_t slot_trid = rd_trid(slot / push_tiles);
+                if (slot_trid != trid) {
+                    trid = slot_trid;
+                    dataflow_kernel_lib::set_read_trid(noc, trid);
                 }
-            };
-            Cur rotated = block_start;
-            for (uint32_t i = 0; i < r; ++i) {
-                rotated.advance();
+                const uint32_t page = pos.pos.page_id();
+                cond_op.issue_stream(page, slot);
+                a_op.issue_stream(page, slot);
+                b_op.issue_stream(page, slot);
+                pos.advance();
             }
-            issue(rotated, r, extent);  // leaves `rotated` at the next block's first position
-            Cur head_part = block_start;
-            issue(head_part, 0, r);
-            pos = rotated;
         }
 
         {

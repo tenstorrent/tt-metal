@@ -4,7 +4,6 @@
 #pragma once
 
 #include <optional>
-#include <string>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
@@ -20,13 +19,14 @@ namespace ttnn {
 //   memory_config  output placement (interleaved; default DRAM interleaved)
 //   output_tensor  preallocated output; must match the spec the op would allocate, never an input's buffer
 //
-// Contract violations throw std::invalid_argument (Python ValueError); inputs outside SUPPORTED throw
-// UnsupportedAxisValue (ttnn.operations._op_contract.UnsupportedAxisValue).
+// Contract violations throw std::invalid_argument (Python ValueError), arguments of a type the contract refuses
+// (ForeignArgument, OutOfRangeInt) included; inputs outside SUPPORTED throw UnsupportedAxisValue
+// (ttnn.operations._op_contract.UnsupportedAxisValue).
 Tensor aten_where(
-    const Tensor& cond,
+    const operations::aten_where::CondArgument& cond,
     const operations::aten_where::Operand& a,
     const operations::aten_where::Operand& b,
-    const std::optional<std::string>& dtype = std::nullopt,
+    const std::optional<operations::aten_where::DtypeArgument>& dtype = std::nullopt,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& output_tensor = std::nullopt);
 

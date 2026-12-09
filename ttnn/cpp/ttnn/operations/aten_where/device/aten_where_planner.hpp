@@ -18,7 +18,7 @@ enum class Kind : uint32_t { NUMBER, NONE, BATCH, SCALAR, ROW, COL };
 
 // Translation of aten_where_program_descriptor.py's planner (create_program_descriptor up to the CBs), with its
 // knobs collapsed to the values the source uses: MIN_TILES_PER_CORE 1, CB_L1_BUDGET_BYTES 1 MiB, PUSH_TILES 1,
-// DEST_BLOCK_TILES 1, DST_FULL_SYNC false, STAGGER_BANKS false (issue_rot 0), SPREAD_REMAINDER true,
+// DEST_BLOCK_TILES 1, DST_FULL_SYNC false, STAGGER_BANKS false (in-order issue), SPREAD_REMAINDER true,
 // DECLUSTER_STARTS true, BANK_AFFINITY true, AFFINITY_EXTRA_CORES false, AFFINITY_SLACK_TILES 1,
 // SPLIT_READS true.
 

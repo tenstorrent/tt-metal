@@ -3,7 +3,9 @@
 
 #include "aten_where_nanobind.hpp"
 
+#include <cstdint>
 #include <exception>
+#include <string>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
@@ -13,6 +15,68 @@
 #include "device/aten_where_device_operation_types.hpp"
 #include "aten_where.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
+
+namespace ttnn::operations::aten_where {
+
+namespace {
+
+// repr(o) as text, for an error message; a repr that raises (an int past Python's digit limit) gives a placeholder.
+std::string repr_text(nb::handle o) noexcept {
+    try {
+        return nb::repr(o).c_str();
+    } catch (const std::exception&) {
+        return "<object without a repr>";
+    }
+}
+
+}  // namespace
+
+}  // namespace ttnn::operations::aten_where
+
+// The contract's argument types are exact Python types (the Python's _is_number: type(v) in (bool, int, float)), and
+// an argument of any other type is a ValueError, not a TypeError. Each argument variant lists the exact types first
+// (nanobind's variant caster tries every alternative without implicit conversion before any with it) and
+// ForeignArgument last, which takes any object: so a numpy scalar, None or a torch tensor reaches the entry as a
+// ForeignArgument instead of being converted or failing the call.
+namespace nanobind::detail {
+
+// An exact Python int that the int64 and uint64 alternatives before it did not hold.
+template <>
+struct type_caster<ttnn::operations::aten_where::OutOfRangeInt> {
+    NB_TYPE_CASTER(ttnn::operations::aten_where::OutOfRangeInt, const_name("int"))
+
+    bool from_python(handle src, uint8_t /*flags*/, cleanup_list* /*cleanup*/) noexcept {
+        if (!src.type().is(nanobind::int_(0).type())) {  // type(v) is int: no subclass, as _is_number
+            return false;
+        }
+        value.repr = ttnn::operations::aten_where::repr_text(src);
+        return true;
+    }
+
+    // An argument-only type: never returned to Python.
+    static handle from_cpp(const Value& /*src*/, rv_policy /*policy*/, cleanup_list* /*cleanup*/) noexcept {
+        return none().release();
+    }
+};
+
+// Any Python object, described for the contract's ValueError.
+template <>
+struct type_caster<ttnn::operations::aten_where::ForeignArgument> {
+    NB_TYPE_CASTER(ttnn::operations::aten_where::ForeignArgument, const_name("object"))
+
+    bool from_python(handle src, uint8_t /*flags*/, cleanup_list* /*cleanup*/) noexcept {
+        value.type_name = ttnn::operations::aten_where::repr_text(src.type());
+        value.repr = ttnn::operations::aten_where::repr_text(src);
+        return true;
+    }
+
+    // An argument-only type: never returned to Python.
+    static handle from_cpp(const Value& /*src*/, rv_policy /*policy*/, cleanup_list* /*cleanup*/) noexcept {
+        return none().release();
+    }
+};
+
+}  // namespace nanobind::detail
 
 namespace ttnn::operations::aten_where {
 
@@ -57,7 +121,8 @@ void bind_aten_where_operation(nb::module_& mod) {
             ttnn.Tensor: the result, TILE layout, of the broadcast shape.
 
         Raises:
-            ValueError: inputs that do not fit the contract (dtypes, devices, shapes, numbers, sharding).
+            ValueError: inputs that do not fit the contract (argument types: numbers are exact Python bool / int /
+                float; dtypes, devices, shapes, numbers, sharding).
             UnsupportedAxisValue: inputs outside SUPPORTED (a non-TILE layout, an output larger than every operand).
         )doc",
         &ttnn::aten_where,

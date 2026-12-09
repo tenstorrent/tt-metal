@@ -24,11 +24,18 @@ namespace {
 
 namespace aw = ::aten_where;
 
-// Budget for the streaming CBs (caps block_tiles), the per-trid counter, the remainder spread and the affine
-// split's slack: the Python planner's knobs at the values it uses.
+// Choice (the Python planner's CB_L1_BUDGET_BYTES): L1 bytes per core the streaming CBs may take with two blocks in
+// flight; caps block_tiles.
 constexpr uint32_t CB_L1_BUDGET_BYTES = 1U << 20U;
+// Choice (PUSH_TILES): output tiles per CB handoff inside a block, so compute and the writer start on a block's first
+// tile while its later reads are still in flight.
 constexpr uint32_t PUSH_TILES = 1;
+// Hardware fact, not a knob: the NoC's per-transaction-id outstanding-read counter tops out at 255 (the kernels'
+// NOC_MAX_TRANSACTION_ID_COUNT, a device-side define the reader static_asserts against); a push group's reads share
+// one id, so it bounds push_tiles.
 constexpr uint32_t NOC_MAX_TRANSACTION_ID_COUNT = 255;
+// Choice (AFFINITY_SLACK_TILES): tiles the bank-affine split may add to the plain split's per-core maximum when no
+// affine split fits at it.
 constexpr uint32_t AFFINITY_SLACK_TILES = 1;
 
 struct DramAnchors {
@@ -172,6 +179,7 @@ std::vector<uint32_t> noc1_operands(
             }
         }
         std::vector<int> neg;
+        neg.reserve(moved.size());
         for (uint32_t x : moved) {
             neg.push_back(-static_cast<int>(x));
         }
@@ -310,6 +318,7 @@ std::optional<Split> affine_split_at(
         }
     }
     std::vector<std::pair<int64_t, uint32_t>> order;
+    order.reserve(owner.size());
     for (const auto& [ci, j] : owner) {
         order.emplace_back(cost(seg_bank[j], cores[ci]), ci);
     }
@@ -334,6 +343,7 @@ std::optional<Split> affine_split_at(
         }
     }
     std::vector<CoreRange> ranges;
+    ranges.reserve(owner.size());
     for (const auto& [ci, j] : owner) {
         ranges.emplace_back(cores[ci], cores[ci]);
     }

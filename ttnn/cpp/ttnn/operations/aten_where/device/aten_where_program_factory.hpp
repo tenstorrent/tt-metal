@@ -34,8 +34,8 @@ struct AtenWhereProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const AtenWhereParams& attrs, const AtenWhereInputs& t, Tensor& output);
 
-    // Rewrites the reader's per-core COND/A/B_ADDR slots, the writer's common addresses and the compute
-    // common WORD_A / WORD_B (left out of the key); skips writing when they equal the last hit's.
+    // Rewrites the reader's and the writer's common addresses and the compute common WORD_A / WORD_B (left out of
+    // the key); writes nothing when every one of them already holds the call's value.
     static void override_runtime_arguments(
         tt::tt_metal::Program& program,
         const AtenWhereParams& attrs,
