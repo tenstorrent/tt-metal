@@ -31,10 +31,10 @@ def test_auto_config_a_batch_broadcast(device):
 
 
 def test_unified_config_rejects_a_batch_broadcast(device, expect_error):
-    """An explicit MatmulUnifiedProgramConfig names the batch broadcast it does not support."""
+    """An explicit MatmulUnifiedProgramConfig is rejected for a batch broadcast of A, which it does not do."""
     a = torch.randn(1, 1, 32, 512).bfloat16()
     b = torch.randn(1, 4, 512, 1024).bfloat16()
-    with expect_error(RuntimeError, "broadcasting A's batch"):
+    with expect_error(RuntimeError, "batch dimension 1 mismatch: a=1 vs b=4"):
         ttnn.experimental.quasar.matmul(
             _dram(a, device),
             _dram(b, device),
