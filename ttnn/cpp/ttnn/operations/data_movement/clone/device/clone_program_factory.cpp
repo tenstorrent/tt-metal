@@ -11,6 +11,7 @@
 #include "ttnn/operations/math.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 namespace ttnn::operations::data_movement::clone {
 
@@ -214,10 +215,13 @@ ttnn::device_operation::ProgramArtifacts CloneProgramFactory::create_program_art
     // ---------------------------------------------------------------------
     if (convert_dtype) {
         auto compute_hw = ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config);
-        // Metal 2.0 requires an explicit unpack_modes entry when a compute kernel consumes a
-        // Float32 DFB with a 32-bit dest register. Legacy ComputeConfigDescriptor left
-        // unpack_to_dest_mode default (== UnpackToSrc); mirror that value faithfully.
-        if (input.device()->arch() != tt::ARCH::QUASAR) {
+        // fp32 -> bf16 forces a 32-bit DEST so the packer rounds, overriding the user's fp32_dest_acc_en.
+        // Every other case keeps the user's config and only sets unpack_modes when Metal 2.0 needs it.
+        if (datacopy_rounds_fp32_to_bf16(input.device()->arch(), input_data_format, output_data_format)) {
+            // 32-bit DEST keeps fp32 through copy_tile so the packer narrows to bf16 (round to nearest).
+            compute_hw.enable_32_bit_dest = true;
+            compute_hw.unpack_modes = ComputeHardwareConfig::ComputeUnpackModes{{SRC, UnpackMode::UnpackToSrc}};
+        } else if (input.device()->arch() != tt::ARCH::QUASAR) {
             if (input_data_format == tt::DataFormat::Float32 && compute_hw.enable_32_bit_dest) {
                 compute_hw.unpack_modes = ComputeHardwareConfig::ComputeUnpackModes{{SRC, UnpackMode::UnpackToSrc}};
             }
