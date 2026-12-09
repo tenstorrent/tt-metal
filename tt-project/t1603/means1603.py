@@ -95,9 +95,12 @@ for cell, name, pat in SHAPES:
     a, b = R["kept"]["on_mean"], R["kept"]["off_mean"]
     L["8 kept_min"] = None if a is None else {"diff": a - b, "hold": a >= b - 0.02}
     val = [s for s in have if per[s].get("valid", {}).get("on_s") == "valid" and per[s].get("valid", {}).get("off_s") == "valid"]
-    outside = [s for s in have if not per[s].get("valid", {}).get("read", "").startswith("not outside")]
+    # a seed the tool cannot measure in either arm (n/a: no textured static background) is unmeasured, not outside
+    unmeas = [s for s in have if per[s].get("valid", {}).get("read", "").startswith("n/a")]
+    outside = [s for s in have if s not in unmeas and not per[s].get("valid", {}).get("read", "").startswith("not outside")]
     bgm = mean([per[s]["bg"]["on"] for s in val if "bg" in per[s]])
-    L["background"] = None if bgm is None else {"ratio_own_mean": bgm, "valid_seeds": val, "outside_seeds": outside, "hold": bgm <= 1.10 and not outside and len(val) >= 2}
+    L["background"] = None if bgm is None else {"ratio_own_mean": bgm, "valid_seeds": val, "outside_seeds": outside, "unmeasured_seeds": unmeas,
+                                               "hold": bgm <= 1.10 and not outside and len(val) >= 2}
     r["pulse"] = [per[s].get("pulse", {}).get("on_s") for s in have]
     r["first_pass"] = {s: (per[s].get("psnr"), per[s].get("pcc"), per[s].get("noise")) for s in have}
     r["full"] = full
@@ -121,7 +124,7 @@ for cell, r in res.items():
         v = L.get(key) if key else None
         rd = ""
         if v:
-            q = "x%.3f" % v["ratio"] if "ratio" in v else ("%+.3f" % v["diff"] if "diff" in v else "valid seeds %s, outside %s" % (v["valid_seeds"], v["outside_seeds"] or "none"))
+            q = "x%.3f" % v["ratio"] if "ratio" in v else ("%+.3f" % v["diff"] if "diff" in v else "valid seeds %s, outside %s, not measurable %s" % (v["valid_seeds"], v["outside_seeds"] or "none", v["unmeasured_seeds"] or "none"))
             rd = "  %s (%s)" % ("HOLD" if v["hold"] else "MISS", q)
         print(" %-28s %-52s mean %-16s%s" % (lab, seeds, m, rd))
     print(" 2 pulse: %s" % ", ".join(str(x) for x in r["pulse"]))
