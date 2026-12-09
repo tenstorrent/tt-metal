@@ -162,18 +162,20 @@ ALWI bool sfpu_is_first_tile(uint32_t axis_index, const AccumulateT& accumulate)
 // Post-reduce scalar multiply. mul_unary_tile is fp32-only, so Int32/UInt32 are bracketed with typecasts
 // (truncates toward zero on the way back). For UInt32 a negative product becomes 0. All other formats use
 // plain mul_unary_tile.
+// vector_mode limits the multiply to the rows the reduce wrote (reduce_output_vector_mode); the typecasts have no
+// vector mode and still cover the whole tile.
 template <DataFormat reduce_format>
-ALWI void reduce_post_mul_tile(uint32_t dst, uint32_t scaler_bits) {
+ALWI void reduce_post_mul_tile(uint32_t dst, uint32_t scaler_bits, VectorMode vector_mode = VectorMode::RC) {
     if constexpr (is_int_reduce_format(reduce_format)) {
         typecast_tile_init<(uint32_t)reduce_format, (uint32_t)DataFormat::Float32>();
         typecast_tile<(uint32_t)reduce_format, (uint32_t)DataFormat::Float32>(dst);
         binop_with_scalar_tile_init();
-        mul_unary_tile(dst, scaler_bits);
+        mul_unary_tile(dst, scaler_bits, vector_mode);
         typecast_tile_init<(uint32_t)DataFormat::Float32, (uint32_t)reduce_format>();
         typecast_tile<(uint32_t)DataFormat::Float32, (uint32_t)reduce_format>(dst);
     } else {
         binop_with_scalar_tile_init();
-        mul_unary_tile(dst, scaler_bits);
+        mul_unary_tile(dst, scaler_bits, vector_mode);
     }
 }
 

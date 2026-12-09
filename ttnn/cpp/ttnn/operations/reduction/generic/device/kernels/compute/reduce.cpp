@@ -58,7 +58,8 @@ void kernel_main() {
             // DataflowBuffer object: DataflowBuffer's constructor is not constexpr, so no such object
             // is usable in a constant expression.
             constexpr auto reduce_format = static_cast<DataFormat>(unpack_src_format[dfb::in0]);
-            compute_kernel_lib::detail::reduce_post_mul_tile<reduce_format>(dst_idx, post_mul_scaler_bits);
+            compute_kernel_lib::detail::reduce_post_mul_tile<reduce_format>(
+                dst_idx, post_mul_scaler_bits, compute_kernel_lib::reduce_output_vector_mode<REDUCE_DIM>);
         }
 #else
         compute_kernel_lib::NoOp{}

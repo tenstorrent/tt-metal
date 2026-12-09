@@ -283,7 +283,8 @@ void kernel_main() {
                 DataflowBuffer pack_obj(pack_id);
                 if (final_iter) {
                     binop_with_scalar_tile_init();
-                    mul_unary_tile(dst0, generic::bit_cast<uint32_t>(1.0f / W));
+                    // Faces 0 and 2: the rows the REDUCE_ROW wrote.
+                    mul_unary_tile(dst0, generic::bit_cast<uint32_t>(1.0f / W), VectorMode::C);
                 }
                 reduce_uninit();
                 tile_regs_commit();
@@ -369,7 +370,8 @@ void kernel_main() {
             if (final_iter) {
                 // Divide by W
                 binop_with_scalar_tile_init();
-                mul_unary_tile(dst0, generic::bit_cast<uint32_t>(1.0f / W));
+                // Faces 0 and 2: the rows the REDUCE_ROW wrote.
+                mul_unary_tile(dst0, generic::bit_cast<uint32_t>(1.0f / W), VectorMode::C);
             }
 
             reduce_uninit();
