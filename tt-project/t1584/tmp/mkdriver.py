@@ -52,6 +52,23 @@ R = [
         '            REQUEST["width"], REQUEST["height"] = (int(v) for v in c["size"].split("x"))\n'
         '            key = f"clip_s_{SHORT[c[\'model\']]}n{frames}_f{c[\'forwards\']}_{c[\'mode\']}" + ("" if c["size"] == SIZE0 else f"_z{c[\'size\']}")\n',
     ),
+    (
+        "    seen, grids = set(), set()\n",
+        "    seen, grids, late_s = set(), set(), {}  # late_s: seconds of a new kind's first clip later in this process, by frames\n",
+    ),
+    (
+        "            need = 40.0 if rendered == 0 else COLD_S[frames] if kind not in seen else _times().get(key, WARM_S[frames]) + 15\n",
+        "            # t1584: once a later new kind of this length was measured in this process, the next one needs that + 25 s\n"
+        "            cold = late_s[frames] + 25 if frames in late_s else COLD_S[frames]\n"
+        "            need = 40.0 if rendered == 0 else cold if kind not in seen else _times().get(key, WARM_S[frames]) + 15\n",
+    ),
+    (
+        "            clip_s = _render(pipeline, c, req, image, rendered == 0, last)\n            rendered += 1\n",
+        "            clip_s = _render(pipeline, c, req, image, rendered == 0, last)\n"
+        "            if rendered > 0 and c[\"first_of_kind\"]:\n"
+        "                late_s[frames] = max(late_s.get(frames, 0.0), clip_s)\n"
+        "            rendered += 1\n",
+    ),
 ]
 for old, new in R:
     assert src.count(old) == 1, f"{src.count(old)} matches: {old[:70]!r}"

@@ -449,7 +449,7 @@ def _run(mesh_device):
     pipeline._select_bucket = select
     pm.draw_request_latents = draw
     rendered = 0
-    seen, grids = set(), set()
+    seen, grids, late_s = set(), set(), {}  # late_s: seconds of a new kind's first clip later in this process, by frames
     try:
         for i, c in enumerate(todo):
             name = c["name"]
@@ -482,11 +482,15 @@ def _run(mesh_device):
             REQUEST["width"], REQUEST["height"] = (int(v) for v in c["size"].split("x"))
             key = f"clip_s_{SHORT[c['model']]}n{frames}_f{c['forwards']}_{c['mode']}" + ("" if c["size"] == SIZE0 else f"_z{c['size']}")
             # the first clip of a process compiles or loads every program: it starts with whatever time is left
-            need = 40.0 if rendered == 0 else COLD_S[frames] if kind not in seen else _times().get(key, WARM_S[frames]) + 15
+            # t1584: once a later new kind of this length was measured in this process, the next one needs that + 25 s
+            cold = late_s[frames] + 25 if frames in late_s else COLD_S[frames]
+            need = 40.0 if rendered == 0 else cold if kind not in seen else _times().get(key, WARM_S[frames]) + 15
             if _left() < need:
                 raise OutOfTime(f"{name}: {_left():.0f} s left, the clip needs about {need:.0f} s")
             c["first_of_kind"], c["first_of_grid"] = kind not in seen, (c["model"], c["forwards"]) not in grids
             clip_s = _render(pipeline, c, req, image, rendered == 0, last)
+            if rendered > 0 and c["first_of_kind"]:
+                late_s[frames] = max(late_s.get(frames, 0.0), clip_s)
             rendered += 1
             if not (c["warm"] or c["first_of_kind"]):
                 _set_time(key, clip_s)

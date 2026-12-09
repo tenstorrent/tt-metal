@@ -60,7 +60,26 @@ What is judged: HyperFlow Flash (VideoRebirthAI/hyperflow-h3-flash, fl2va_bf16) 
   S = the ltx-rt port as it would be served (its speed defaults named in every row);
   O = the ltx-rt port with each speed default of ours off.
 
+## State at 00:30 EST 12-09 (chain built, launched)
+- Files: `run1584.sh` (t1560's runner with this task's driver), `blx04-submit.sh` (t1560's copy), `chain1584.sh`
+  (written by `tmp/mkchain.py` from t1560's chain), `drive_flash1584.py` (written by `tmp/mkdriver.py`; a new kind
+  later in a process needs the measured seconds of the last such kind + 25 s once one was measured, else COLD_S).
+- Arms and labels (outputs `/home/smarton/fasth3/data/t1526/out/<label>/`), commit 632e733c6260, seed 44, mo:
+  on15 `flashon-t1584-15`, off15 `flashoff-t1584-15`: 15 s 768x1344 then 15 s 1536x672 (2 jobs an arm at most);
+  on14 `flashon-t1584-14`, off14 `flashoff-t1584-14`: 14 s 1344x768, 768x1344, 1536x672 (1 job an arm; start only
+  with 2 jobs left). 4 jobs in all; a job stopped by a preempt or kill with no new row clip does not count (twice).
+- `run1584.sh ... check` passed for both plans; the off label shows MINIMAX_H3_AGMM_TABLE_FLOOR=0 in its load keys.
+- Broker read 00:26 EST: nothing running or queued (task 1577's jobs 350 and 357 ended).
+- Chain: `ttp detach chain1584 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1584/chain1584.sh 632e733c6260`;
+  log `tt-project/t1584/chain1584.log`, jobs `chain1584.results`, end file
+  `/home/smarton/fasth3/data/t1526/RESULT-1584.txt` (last line `CHAIN1584 DONE`).
+
 ## Exact next step
-(2026-12-09 00:20 EST) Write run1584.sh and chain1584.sh, run the `check` mode and device-lint, tp-commit, read the
-broker status once, launch `ttp detach chain1584 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1584/chain1584.sh`,
-hand off waiting on it.
+1. When the chain has ended: read RESULT-1584.txt and each label's `results.jsonl`, `progress.jsonl`, `noise/*.json`.
+2. Rows per shape: seconds on and off as task 1560 counted (forwards x seconds + VAE + other = call_s), tokens, rung,
+   job ids, host load; the same-noise check (noise sha256 on = off); the warm-up clip of each kind is not a row.
+3. Pairs: off left, on right, labelled, the x8 frame-difference video below; lossless frames, x264 veryfast crf 17, no
+   sharpen (adapt `tt-project/t1526/qual1526.sh`; run through `fasth3-cpu`); the look by the rule lines above;
+   pairs and TABLE.txt to `/home/smarton/fasth3/private/flash/text-rung-shapes/`.
+4. `ttp note "ROWS ..."` one line per shape; note to sulphur (checked shapes with seconds, unchecked ones; its answer
+   to a8e78dfbf7cf6e75); `ttp obligation receipt o569`; result.json with `message`, `no_push`.
