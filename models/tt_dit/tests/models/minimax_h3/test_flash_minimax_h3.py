@@ -435,6 +435,40 @@ def test_a_request_s_keyframes_reach_the_rung_choice_and_the_floor_rows_each_fus
         assert read == [(*layer, rows == floor_rows) for layer in (ff1, to_qkv, to_out)]
 
 
+def test_flash_s_softmax_shift_runs_at_the_10_s_text_rung_on_the_measured_canvas_alone(monkeypatch):
+    monkeypatch.setattr(pf, "is_blackhole", lambda: True)
+    monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+    monkeypatch.delenv(pf.FLASH_SOFTMAX_SHIFT_FLAG, raising=False)
+    monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
+    pipeline = _built_base_pipeline()
+    pipeline.agmm_mode, pipeline.vae_config = None, SimpleNamespace(spatial_compression_ratio=16)
+    pipeline.__class__ = MiniMaxH3FlashPipeline
+    pipeline.flash_layout = MiniMaxH3FlashLayout.from_config(FL2VA_CONFIG)
+    canvases = {(48, 84): True, (84, 48): False}  # latent (height, width) of 1344x768 and of its portrait twin
+
+    # The transformer Flash builds: each listed block of the checkpoint, at its place among the kept ones.
+    transformer = _one_block_transformer(monkeypatch, ())
+    blocks = [SimpleNamespace(attn=SimpleNamespace(softmax_shift=None)) for _ in pipeline.flash_layout.kept_blocks]
+    blocks[6].attn = attn = transformer.transformer_blocks[0].attn  # block 7: block 6 is dropped
+    monkeypatch.setattr(
+        MiniMaxH3Pipeline, "_build_transformer", lambda self: SimpleNamespace(transformer_blocks=blocks)
+    )
+    assert pipeline._build_transformer().transformer_blocks is blocks
+    assert sum(block.attn.softmax_shift is not None for block in blocks) == 26
+    assert (attn.softmax_shift, attn.softmax_shift_rows, blocks[7].attn.softmax_shift) == (48.0, {9216}, None)
+
+    # The shift reaches the ring SDPA's config at that rung's rows alone, and only on the measured canvas.
+    monkeypatch.setattr(ttnn, "SDPAProgramConfig", lambda **kwargs: SimpleNamespace(**kwargs))
+    assert {canvas: pipeline._balanced_pins_at(73728, canvas) for canvas in canvases} == canvases
+    for rows, on, shift in ((9216, True, 48.0), (9728, True, None), (9216, False, None)):
+        transformer.set_balanced_rows_pins(on)
+        assert getattr(attn._ring_sdpa_program_config(rows), "softmax_shift", None) == shift, (rows, on)
+
+    monkeypatch.setenv(pf.FLASH_SOFTMAX_SHIFT_FLAG, "0")  # the off value: the row-max pass, one trace for every canvas
+    assert all(pipeline._balanced_pins_at(73728, canvas) for canvas in canvases)
+    assert pipeline._build_transformer().transformer_blocks[6].attn.softmax_shift_rows == frozenset()
+
+
 def test_flash_s_balanced_pins_run_at_the_10_s_first_last_rung_on_the_measured_canvas_alone(monkeypatch):
     monkeypatch.setattr(pf, "is_blackhole", lambda: True)
     monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
@@ -448,7 +482,7 @@ def test_flash_s_balanced_pins_run_at_the_10_s_first_last_rung_on_the_measured_c
     # 77824 tokens over 8 devices: not the 15 s first + last rung (14208 rows) and no text rung.
     assert pipeline._balanced_pin_rows() == frozenset({9728})
     assert {canvas: pipeline._balanced_pins_at(77824, canvas) for canvas in canvases} == canvases
-    assert all(pipeline._balanced_pins_at(73728, canvas) for canvas in canvases), "a rung without the pins: one trace"
+    assert all(pipeline._balanced_pins_at(109568, canvas) for canvas in canvases), "a rung without the pins: one trace"
     monkeypatch.setenv("MINIMAX_H3_AGMM_MODE", "accurate")
     assert pipeline._balanced_pin_rows() == frozenset(), "the off value: a mode asked in the environment"
     assert all(pipeline._balanced_pins_at(77824, canvas) for canvas in canvases), "leaves no rows to gate"
@@ -480,6 +514,7 @@ def test_flash_s_balanced_pins_run_at_the_10_s_first_last_rung_on_the_measured_c
 def test_warmup_runs_a_balanced_pins_rung_on_the_table_canvas_too(monkeypatch):
     monkeypatch.setattr(pf, "is_blackhole", lambda: True)
     monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+    monkeypatch.delenv(pf.FLASH_SOFTMAX_SHIFT_FLAG, raising=False)
     monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
     pipeline = _built_base_pipeline()
     pipeline.agmm_mode, pipeline.vae_config = None, SimpleNamespace(spatial_compression_ratio=16)
@@ -496,16 +531,20 @@ def test_warmup_runs_a_balanced_pins_rung_on_the_table_canvas_too(monkeypatch):
     monkeypatch.setattr(pipeline, "_run_forced", run_forced)
     monkeypatch.setattr(pm, "_is_host_rank", lambda: False)
     request = dict(num_frames=124, height=768, width=1344)
-    # Every model but Flash walks the ladder once. Flash runs its pinned rung a second time, at 1536x672: the gate
-    # turns that canvas down, so its first request would compile the table's programs there.
-    for cls, table in ((MiniMaxH3Pipeline, []), (MiniMaxH3FlashPipeline, [(77824, 1536, 672)])):
+    # Every model but Flash walks the ladder once. Flash runs its pinned rung and its softmax shift rung a second time,
+    # at 1536x672: the gate turns that canvas down, so its first request would compile the other programs there.
+    flash = {77824: [(77824, 1536, 672)], 73728: [(73728, 1536, 672)]}
+    for cls, table in ((MiniMaxH3Pipeline, {}), (MiniMaxH3FlashPipeline, flash)):
         pipeline.__class__, pipeline._buckets = cls, {}
         ran.clear()
         for _ in range(2):  # the second warmup finds every program made
             pipeline._warm_denoise_buckets("prompt", request, {})
-        assert ran == [(82688, 1344, 768), (77824, 1344, 768), *table, (73728, 1344, 768)]
+        walk = [(82688, 1344, 768), (77824, 1344, 768), *table.get(77824, []), (73728, 1344, 768)]
+        assert ran == walk + table.get(73728, [])
     monkeypatch.setenv("MINIMAX_H3_AGMM_MODE", "accurate")
     assert pipeline._table_key_request(77824, request) is None, "the off value leaves the rung one key"
+    monkeypatch.setenv(pf.FLASH_SOFTMAX_SHIFT_FLAG, "0")
+    assert pipeline._table_key_request(73728, request) is None, "the off value leaves the rung one key"
 
 
 @pytest.mark.parametrize(

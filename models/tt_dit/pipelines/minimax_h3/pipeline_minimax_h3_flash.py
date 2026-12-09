@@ -51,10 +51,26 @@ FLASH_TEXT_RUNG_MIN_TOKENS = {73728: 73386}
 # the same rung: 1536x672 missed flicker on its one pair and 768x1344 was not rendered, so those keep the table.
 FLASH_BALANCED_RUNGS = {("t2va", 4, 8): (77824,)}
 FLASH_BALANCED_CANVAS = (768, 1344)
-# The other served canvas whose 10 s first + last request packs to that rung, where it reads the table: warmup runs the
-# rung on it as well, so its first request finds those programs made.
+# The other served canvas whose 10 s request packs to a rung gated to `FLASH_BALANCED_CANVAS` (first + last reads the
+# table there, text keeps the row-max pass): warmup runs the rung on it as well, so its first request finds those
+# programs made.
 FLASH_TABLE_CANVAS = (672, 1536)
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
+# The dense ring SDPA's softmax with a constant shift per block instead of the kernel's row-max pass, at the rungs and
+# on the canvas (`FLASH_BALANCED_CANVAS`) it was measured on. A block's shift is the bound its QK norm puts on a scaled
+# logit, sqrt(head_dim) * max|g_q| * max|g_k| of the fl2va weights, rounded up to a multiple of 4 (one kernel a value).
+# A block is listed when no row's largest logit was read more than 50 below its shift (the kernel's exp holds to -88);
+# the others keep the row-max pass. Blocks are numbered as in the checkpoint. The flag at 0 keeps the pass everywhere.
+FLASH_SOFTMAX_SHIFT_FLAG = "MINIMAX_H3_FLASH_SOFTMAX_SHIFT"
+FLASH_SOFTMAX_SHIFT_RUNGS = {("t2va", 4, 8): (73728,)}
+FLASH_SOFTMAX_SHIFTS = {
+    28.0: (0,),
+    40.0: (4, 17, 24, 25, 26),
+    44.0: (10, 13, 15, 16, 18, 23, 29, 30),
+    48.0: (2, 5, 7, 11, 20, 31, 34),
+    52.0: (14, 27, 28, 32),
+    56.0: (33,),
+}
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
 
@@ -277,16 +293,31 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             return frozenset()
         return frozenset(rung // self.sp_factor for rung in _own_rungs(self, FLASH_BALANCED_RUNGS))
 
+    def _softmax_shift_rows(self) -> frozenset[int]:
+        if os.environ.get(FLASH_SOFTMAX_SHIFT_FLAG) == "0":
+            return frozenset()
+        return frozenset(rung // self.sp_factor for rung in _own_rungs(self, FLASH_SOFTMAX_SHIFT_RUNGS))
+
     def _balanced_pins_at(self, rung: int, canvas: tuple[int, int]) -> bool:
-        """Off only at a rung of `FLASH_BALANCED_RUNGS` on another canvas than the measured one, so a rung without
-        these pins keeps one trace for every canvas."""
-        return rung // self.sp_factor not in self._balanced_pin_rows() or self._pixels(canvas) == FLASH_BALANCED_CANVAS
+        """Off only at a rung of `FLASH_BALANCED_RUNGS` or `FLASH_SOFTMAX_SHIFT_RUNGS` on another canvas than the
+        measured one, so a rung without these pins and shifts keeps one trace for every canvas."""
+        gated = self._balanced_pin_rows() | self._softmax_shift_rows()
+        return rung // self.sp_factor not in gated or self._pixels(canvas) == FLASH_BALANCED_CANVAS
 
     def _table_key_request(self, rung: int, request: dict) -> dict | None:
-        if rung // self.sp_factor not in self._balanced_pin_rows():
+        if rung // self.sp_factor not in self._balanced_pin_rows() | self._softmax_shift_rows():
             return None
         height, width = FLASH_TABLE_CANVAS
         return dict(request, height=height, width=width)
+
+    def _build_transformer(self):
+        transformer = super()._build_transformer()
+        rows, kept = self._softmax_shift_rows(), self.flash_layout.kept_blocks
+        for shift, blocks in FLASH_SOFTMAX_SHIFTS.items():
+            for block in blocks:
+                attn = transformer.transformer_blocks[kept.index(block)].attn
+                attn.softmax_shift, attn.softmax_shift_rows = shift, rows
+        return transformer
 
     def _own_ladder_rungs(self) -> tuple[int, ...]:
         return self._table_floor_rungs() + _own_rungs(self, FLASH_TEXT_RUNGS)

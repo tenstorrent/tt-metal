@@ -274,6 +274,8 @@ class MiniMaxH3Attention(Module):
         # `softmax_shift`, with its bound on every row's largest scaled logit). None keeps the row-max pass. Per
         # block instance: whoever sets it holds the bound for this block's weights.
         self.softmax_shift: float | None = None
+        # The per-device rows the shift runs at, while `balanced_rows_pins` is on (the canvas it was measured on).
+        self.softmax_shift_rows: frozenset[int] = frozenset()
         # QK^T and softmax @ V fidelity: the env flag, else the caller's `sdpa_matmul_fidelity` (None keeps the
         # op's HiFi2). Only the ring joint SDPA path honours it: the exp ring path does not pass it.
         self.sdpa_matmul_fidelity = math_fidelity_from_env("MINIMAX_H3_SDPA_MM_FIDELITY", sdpa_matmul_fidelity)
@@ -996,7 +998,7 @@ class MiniMaxH3Attention(Module):
 
     def _ring_sdpa_program_config(self, seq_local: int) -> ttnn.SDPAProgramConfig:
         """The per-device length's class pin on the dynamic-length path, else the length-keyed table."""
-        shift = self.softmax_shift
+        shift = self.softmax_shift if seq_local in self.softmax_shift_rows and self.balanced_rows_pins else None
         if self._ring_sdpa_configs is None:
             return self._sdpa_program_config(seq_local, ring=True, softmax_shift=shift)
         name = length_class(seq_local).name
