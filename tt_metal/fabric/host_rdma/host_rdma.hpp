@@ -13,7 +13,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "hostdev/fabric_common.h"  // chan_id_t
+#include <tt-metalium/experimental/fabric/control_plane.hpp>  // FabricConnectionInfo
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>  // chan_id_t
 #include "tt_metal/fabric/hw/inc/edm_fabric/host_rdma_service_abi.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
