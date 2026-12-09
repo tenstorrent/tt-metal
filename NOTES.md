@@ -1,9 +1,15 @@
 # Task 1560: land Flash 15 s from text on its own rung 109568 (cell floor-15s-text of task 1526)
 
-State at 21:41 EST 12-08 (run 5952, a light wake from the under-use alarm of the detached build; nothing new to do).
-Run 5952 read: the build left the package fetch and compiles (step 2 of 1687 at 21:40 EST, pid 4118065 alive, no
-marker yet); `fasth3-box-health blx04` still reports FastH3's pause (broker up, device not held). No device job.
-The next wake is a standard run: it starts the device chain (go1560.sh), which a light run must not do.
+State at 21:50 EST 12-08 (run 5953, standard wake: the probe said the shared build ended without its marker).
+- The build of key f1d42f712847 had failed at step 1051 of 1687: `bfloat2.cpp:11: fatal error: 'simde/x86/avx2.h'
+  file not found`. Cause: the first try (another task's, stopped in its package fetch) left
+  .cpmcache/simd-everywhere/b3b426f7... with only a .git; CPM read it as a dirty cache and skipped the clone
+  (log line 136: `fatal: ambiguous argument 'v0.8.2'`). Failed log: run 5953 f1d42f712847.second-try.log.
+- Fix: removed that one clone dir and restarted: `ttp detach build1560b --cores 8 -- fasth3-build --tree
+  8cf1c0d104564db6f0b3999436898b28ba454e56` (pid 2377949; rc tt-project/state/runs/5953/build1560b.rc). simde
+  cloned fine this time; at 21:48 EST it compiled step 96 of 651.
+- `fasth3-box-health blx04` at 21:46 EST: FastH3's pause still on (broker up, device not held). No device job.
+- origin/ltx-rt is still 5c9369c8e26e; the land branch is its one commit 8cf1c0d10456 on top.
 Before that: run 5946; the fold-in is done, only device steps are left.
 
 ## Done
@@ -31,12 +37,10 @@ Before that: run 5946; the fold-in is done, only device steps are left.
 
 ## Open waits
 - Shared build key f1d42f712847 (/home/smarton/fasth3/data/builds/f1d42f712847; also the key of 8cf1c0d10456).
-  The other task's first try ended without the marker (log saved: run 5946 f1d42f712847.first-try.log, stopped in
-  the package fetch with no error line). Restarted from run 5946 at 21:22 EST:
-  `ttp detach build1560 --cores 8 -- fasth3-build --tree 792fc47a7c2d...` (pid 4118065; rc file
-  tt-project/state/runs/5946/build1560.rc; build log /home/smarton/fasth3/data/builds/f1d42f712847.log).
-  At 21:30 EST it was fetching packages (24 of about 38), slow, not hung. Finished marker: .fh-build-ok.
-  If it ends without the marker, go1560.sh exits 4 and prints the build command.
+  Third try runs since 21:46 EST (see the state lines above; build log
+  /home/smarton/fasth3/data/builds/f1d42f712847.log). Finished marker: .fh-build-ok.
+  If it ends without the marker again: read the first `FAILED:` / `fatal` line of the log before restarting
+  (go1560.sh exits 4 and prints the build command).
 - blx04 hold (coordinator updates 21:07, 21:15 and 21:21 EST): no device job until `fasth3-box-health blx04` passes
   (sulphur's estimate about 22:20 EST, 23:00 EST at the latest).
 
