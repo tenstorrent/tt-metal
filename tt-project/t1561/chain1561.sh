@@ -1,7 +1,7 @@
 #!/bin/bash
 # chain1561.sh (no arguments): the device test on the head to be pushed, after that head's build ends
 # Task 1561's copy of task 1540's chain1540h.sh: names and paths changed, and one arm added in front (optest).
-# Head f23fef0f8623 (origin/ltx-rt 5c9369c8e26e + the extra-cores commit), its tree copy and its own keyed build.
+# Head fb85a8cecb11 (origin/ltx-rt 5c9369c8e26e + the extra-cores commit), its tree copy and its own keyed build.
 # Arm optest first: the op test of the extra worker cores (optest1561.sh), one job.
 # Then arm head10 (the UNCHANGED check): a Flash 10 s first + last clip and the served 8-step HyperFlow clip, to be
 # byte-equal to the base's (task 1510's head10l and servedbase rows). Then arm flashonhead_15: the Flash 15 s first +
@@ -14,8 +14,8 @@
 set -o pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1561; P=/home/smarton/fasth3/tt-metal/tt-project
 N=chain1561; MAXJOBS=3; ARMS="optest head10 flashonhead_15"
-SHA=$(cat /home/smarton/fasth3/data/t1561/tree-f23fef0f8623/COMMIT 2>/dev/null)
-[ -n "$SHA" ] || { echo "$N: no tree copy at /home/smarton/fasth3/data/t1561/tree-f23fef0f8623"; exit 3; }
+SHA=$(cat /home/smarton/fasth3/data/t1561/tree-fb85a8cecb11/COMMIT 2>/dev/null)
+[ -n "$SHA" ] || { echo "$N: no tree copy at /home/smarton/fasth3/data/t1561/tree-fb85a8cecb11"; exit 3; }
 FP15=wex4s-n362-f6-e-s44,ex4s-n362-f6-e-s44
 FP10H=wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,whmos-n124-f8-t-s44,hmos-n124-f8-t-s44
 # One driver: a second call finds the first, waits for it to end and keeps its result: never two on one state file.
@@ -87,7 +87,7 @@ for a in $ARMS; do
   SUMMARY="$SUMMARY $a=$AFAIL"; [ $AFAIL = 0 ] || FAIL=$AFAIL
 done
 T=$R/HEADCHECK.txt.tmp
-{ echo "Head check 1561: head $SHA on its own build $(cat $R/tree-f23fef0f8623/BUILD)"
+{ echo "Head check 1561: head $SHA on its own build $(cat $R/tree-fb85a8cecb11/BUILD)"
   echo "want (first 16 of frames_sha256): Flash 10 s first + last s44 0b9816e082610250 and HyperFlow 8-step s44 e3cfdbb1a5528bec"
   echo "(task 1510's head10l and servedbase rows: the base's bytes); Flash 15 s first + last s44 8adfa694a6742f08 (arm flashon112_15)"
   python3 - $R $ARMS <<'PY' 2>&1
