@@ -163,10 +163,8 @@ def _cache_key(input_tensor, output_tensor, in_shape, reps):
         input_tensor.layout,
         tuple(input_tensor.tile.tile_shape),
         tuple(input_tensor.tile.face_shape),
-        in_mc.memory_layout,
-        in_mc.buffer_type,
-        out_mc.memory_layout,
-        out_mc.buffer_type,
+        str(in_mc),  # placement incl. shard spec: sharded TensorAccessor args are compile-time
+        str(out_mc),
         _device_key(device),
         (grid.x, grid.y),
         REPEAT_BUFFER_DEPTH,
@@ -338,6 +336,29 @@ class PagePlan:
     block_pages: int
     buffer_depth: int
     widen_by_noc: int
+    x_row_pages: int  # pages one ROW_MAJOR row spans (a width-cut shard), 1 else
+    x_seg_bytes: int
+    x_seg_stride: int
+    out_row_pages: int
+    out_seg_bytes: int
+    out_seg_stride: int
+
+
+def _noc_alignment(tensor):
+    if tensor.memory_config().buffer_type == ttnn.BufferType.DRAM:
+        return int(ttnn.get_dram_alignment())
+    return int(ttnn.get_l1_alignment())
+
+
+def _row_segments(tensor, row_bytes):
+    """(pages per row, bytes of a full page, aligned slot pitch of a page) of a ROW_MAJOR row of row_bytes.
+
+    A sharded ROW_MAJOR tensor's page is one shard-width piece of a row; interleaved (or a shard as wide as the
+    row) holds the row in one page."""
+    page_bytes = int(tensor.buffer_page_size())
+    if tensor.layout != ttnn.ROW_MAJOR_LAYOUT or not tensor.is_sharded() or page_bytes >= row_bytes:
+        return 1, row_bytes, row_bytes
+    return _div_up(row_bytes, page_bytes), page_bytes, _round_up(page_bytes, _noc_alignment(tensor))
 
 
 def _make_page_plan(input_tensor, output_tensor, in_shape, reps) -> PagePlan:
@@ -379,7 +400,11 @@ def _make_page_plan(input_tensor, output_tensor, in_shape, reps) -> PagePlan:
         max_pages = max(max_pages, page_count)
         core_ranges.append((core, unit_first, unit_count, page_first, page_count))
 
-    slot_bytes = _round_up(max(out_page_bytes, x_page_bytes, 1), align)
+    x_row_pages, x_seg_bytes, x_seg_stride = _row_segments(input_tensor, x_page_bytes)
+    out_row_pages, out_seg_bytes, out_seg_stride = _row_segments(output_tensor, out_page_bytes)
+    slot_bytes = _round_up(
+        max(out_page_bytes, x_page_bytes, x_row_pages * x_seg_stride, out_row_pages * out_seg_stride, 1), align
+    )
     block_cap = L1_BUDGET_BYTES // (PAGE_BUFFER_DEPTH * slot_bytes)
     if MAX_PAGE_BLOCK is not None:
         block_cap = min(block_cap, int(MAX_PAGE_BLOCK))
@@ -405,6 +430,12 @@ def _make_page_plan(input_tensor, output_tensor, in_shape, reps) -> PagePlan:
         block_pages=block_pages,
         buffer_depth=PAGE_BUFFER_DEPTH,
         widen_by_noc=int(x_page_bytes % int(ttnn.get_l1_alignment()) == 0),
+        x_row_pages=x_row_pages,
+        x_seg_bytes=x_seg_bytes,
+        x_seg_stride=x_seg_stride,
+        out_row_pages=out_row_pages,
+        out_seg_bytes=out_seg_bytes,
+        out_seg_stride=out_seg_stride,
     )
 
 
@@ -425,9 +456,25 @@ def _build_page_descriptor(plan: PagePlan, input_tensor, output_tensor) -> ttnn.
         plan.slot_bytes,
         plan.rep_w,
         plan.widen_by_noc,
+        plan.x_row_pages,
+        plan.x_seg_bytes,
+        plan.x_seg_stride,
+        plan.out_row_pages,
+        plan.out_seg_bytes,
+        plan.out_seg_stride,
     ]
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
-    writer_ct = [CB_PAGES, plan.block_pages, plan.out_page_size, plan.out_page_bytes, plan.slot_bytes, len(plan.dims)]
+    writer_ct = [
+        CB_PAGES,
+        plan.block_pages,
+        plan.out_page_size,
+        plan.out_page_bytes,
+        plan.slot_bytes,
+        len(plan.dims),
+        plan.out_row_pages,
+        plan.out_seg_bytes,
+        plan.out_seg_stride,
+    ]
     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
     # Out page strides of the merged grid (row-major over D_k * R_k).

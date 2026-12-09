@@ -29,7 +29,12 @@ void kernel_main() {
     constexpr uint32_t out_page_bytes = get_compile_time_arg_val(3);  // bytes of one out page that are written
     constexpr uint32_t slot_bytes = get_compile_time_arg_val(4);
     constexpr uint32_t num_dims = get_compile_time_arg_val(5);
-    constexpr auto out_args = TensorAccessorArgs<6>();
+    // A ROW_MAJOR out sharded across its width: an out row is out_row_pages pages of out_seg_bytes
+    // (the last one partial), each staged at an out_seg_stride pitch in the slot by the reader.
+    constexpr uint32_t out_row_pages = get_compile_time_arg_val(6);
+    constexpr uint32_t out_seg_bytes = get_compile_time_arg_val(7);
+    constexpr uint32_t out_seg_stride = get_compile_time_arg_val(8);
+    constexpr auto out_args = TensorAccessorArgs<9>();
     static_assert(num_dims >= 1 && num_dims <= MAX_DIMS, "num_dims out of range");
 
     // Common args: x_addr, out_addr, R_tot, then per dim (D_k, R_k, S_k, D_k * S_k).
@@ -77,7 +82,18 @@ void kernel_main() {
             for (uint32_t p = 0; p < n; ++p) {
                 // Units of this x page in the core's range: up to the end of R or of the range.
                 while (units_left > 0) {
-                    noc_async_write(slot, out_accessor.get_noc_addr(base + jterm), out_page_bytes);
+                    if constexpr (out_row_pages == 1) {
+                        noc_async_write(slot, out_accessor.get_noc_addr(base + jterm), out_page_bytes);
+                    } else {
+                        const uint32_t first = (base + jterm) * out_row_pages;
+                        for (uint32_t s = 0; s < out_row_pages; ++s) {
+                            const uint32_t left = out_page_bytes - s * out_seg_bytes;
+                            noc_async_write(
+                                slot + s * out_seg_stride,
+                                out_accessor.get_noc_addr(first + s),
+                                left < out_seg_bytes ? left : out_seg_bytes);
+                        }
+                    }
                     --units_left;
                     // Odometer over j; a full wrap means this x page is done.
                     int32_t k = num_dims - 1;

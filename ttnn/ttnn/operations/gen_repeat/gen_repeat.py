@@ -4,11 +4,13 @@
 """gen_repeat: out = x.repeat(reps), materialized bit for bit in one device program.
 
 Contract (every call form ttnn.repeat takes in ttnn's own tests): x of any rank on a device,
-INTERLEAVED in DRAM or L1, TILE or ROW_MAJOR, dtype bfloat16 / float32 / int32 / uint32 /
+interleaved or sharded (height / width / block / ND) in DRAM or L1, TILE or ROW_MAJOR, dtype bfloat16 / float32 / int32 / uint32 /
 uint16 (both layouts) or bfloat8_b (TILE); reps a list / tuple / ttnn.Shape of non-negative
 ints. A reps shorter than x's rank is padded with 1s at the front, a longer one adds leading
-dims. Keywords: memory_config (interleaved DRAM or L1; None keeps x's) and
-optional_output_tensor (the out shape, dtype and layout).
+dims. Keywords: memory_config (interleaved or sharded, DRAM or L1; a sharded one without a shard
+spec gets one derived as ttnn.repeat derives it; None keeps x's placement, a sharded x's shard spec
+rescaled or re-derived for the out shape) and optional_output_tensor (the out shape, dtype and
+layout; any placement).
 
 Returns what ttnn.repeat returns: an empty out (a 0 in reps or in x's shape) is allocated with
 no program; every rep 1 with x's placement returns x itself (same rank) or a view of its buffer
@@ -87,11 +89,18 @@ def _refuse(message):
 
 
 _PLACEMENTS = (ttnn.BufferType.DRAM, ttnn.BufferType.L1)
+_MEMORY_LAYOUTS = (
+    ttnn.TensorMemoryLayout.INTERLEAVED,
+    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+    ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+    ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+    ttnn.TensorMemoryLayout.ND_SHARDED,
+)
 
 
 def _check_placement(what, mc):
-    if mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED or mc.buffer_type not in _PLACEMENTS:
-        _refuse(f"{what} must be interleaved in DRAM or L1, got {mc.memory_layout} in {mc.buffer_type}")
+    if mc.memory_layout not in _MEMORY_LAYOUTS or mc.buffer_type not in _PLACEMENTS:
+        _refuse(f"{what} must be interleaved or sharded in DRAM or L1, got {mc.memory_layout} in {mc.buffer_type}")
 
 
 def _check_contract(input_tensor, reps, memory_config=None):
@@ -151,14 +160,180 @@ def validate(input_tensor, reps, memory_config=None):
 # ---------------------------------------------------------------------------
 
 
-def _check_output_tensor(output_tensor, out_shape, input_tensor):
+def _check_output_tensor(output_tensor, out_shape, input_tensor, memory_config):
     if list(output_tensor.shape) != list(out_shape):
         _refuse(f"optional_output_tensor has shape {list(output_tensor.shape)}, the out shape is {out_shape}")
     if output_tensor.dtype != input_tensor.dtype or output_tensor.layout != input_tensor.layout:
         _refuse("optional_output_tensor must have the input's dtype and layout")
     if not ttnn.is_tensor_storage_on_device(output_tensor):
         _refuse("optional_output_tensor must be on a device")
-    _check_placement("optional_output_tensor", output_tensor.memory_config())
+    out_mc = output_tensor.memory_config()
+    _check_placement("optional_output_tensor", out_mc)
+    if output_tensor.volume() > 0 and output_tensor.buffer_address() == input_tensor.buffer_address():
+        raise RuntimeError("gen_repeat: optional_output_tensor must not alias the input buffer")
+    if memory_config is not None and (memory_config.is_sharded() or out_mc.is_sharded()):
+        # The request must describe the placement of the tensor it lands in (ttnn.repeat's checks).
+        if memory_config.buffer_type != out_mc.buffer_type or memory_config.is_sharded() != out_mc.is_sharded():
+            raise RuntimeError(
+                f"gen_repeat: memory_config {memory_config} must match optional_output_tensor's {out_mc}"
+            )
+        if memory_config.shard_spec is not None:  # a legacy 2D spec (an ND one may ride along)
+            if memory_config.shard_spec != out_mc.shard_spec:
+                raise RuntimeError(
+                    "gen_repeat: memory_config shard_spec must match optional_output_tensor's "
+                    f"({memory_config.shard_spec} vs {out_mc.shard_spec})"
+                )
+        elif memory_config.nd_shard_spec is not None:
+            if memory_config.nd_shard_spec != out_mc.nd_shard_spec:
+                raise RuntimeError(
+                    "gen_repeat: memory_config nd_shard_spec must match optional_output_tensor's "
+                    f"({memory_config.nd_shard_spec} vs {out_mc.nd_shard_spec})"
+                )
+        if _has_shard_spec(memory_config):
+            if _lockstep(memory_config) != _lockstep(out_mc):
+                raise RuntimeError("gen_repeat: memory_config allocation mode must match optional_output_tensor's")
+
+
+def _has_shard_spec(mc):
+    return mc.shard_spec is not None or mc.nd_shard_spec is not None
+
+
+def _lockstep(mc):
+    return "range_lockstep_allocation=1" in str(mc)
+
+
+# --- output placement: the shard spec ttnn.repeat gives an out it derives itself ----------------------------------------
+# Black-box rules of ttnn.repeat (public API probes, op_requirements Refinement 2):
+#  - memory_config None on a sharded x: x's spec rescaled when the repeat keeps every shard whole (TILE: any
+#    layout repeated along W; a width-sharded x repeated above W; ROW_MAJOR: a height-sharded x repeated along W;
+#    x evenly sharded and, TILE, tile-aligned), else derived for the out shape as below, in x's memory layout.
+#  - a sharded memory_config without a spec: x's spec rescaled as above when x has that same memory layout, else
+#    derived on the compute grid: HEIGHT div_up(H, cores) rows, WIDTH div_up(W, cores) cols, BLOCK div_up over
+#    grid rows / cols (TILE: rounded up to the tile; ROW_MAJOR WIDTH: widened to an L1-aligned divisor of W, or
+#    interleaved when none exists; ROW_MAJOR BLOCK: tile-sized shards when the direct split is unaligned or uneven).
+#    The grid shrinks to the shards the out fills; x's orientation is kept.
+#  - an empty out of a sharded placement is interleaved in the same buffer type.
+
+
+def _flat_hw(shape, layout):
+    """(height, width) of a shape flattened to 2D the way a 2D shard spec cuts it."""
+    shape = [int(d) for d in shape]
+    if len(shape) == 1:
+        shape = [1] + shape
+    outer = 1
+    for d in shape[:-2]:
+        outer *= d
+    h, w = shape[-2], shape[-1]
+    if layout == ttnn.TILE_LAYOUT:
+        h, w = -(-h // TILE_DIM) * TILE_DIM, -(-w // TILE_DIM) * TILE_DIM
+    return outer * h, w
+
+
+def _round_up(a, b):
+    return -(-a // b) * b
+
+
+def _rescaled_spec(input_tensor, shape, reps):
+    """x's legacy shard spec rescaled for the out, or None when ttnn.repeat re-derives it."""
+    in_mc = input_tensor.memory_config()
+    spec = in_mc.shard_spec
+    if spec is None:
+        return None
+    layout = input_tensor.layout
+    sh, sw = (int(v) for v in spec.shape)
+    hp, wp = _flat_hw(shape, layout)
+    if hp % sh or wp % sw:
+        return None
+    if layout == ttnn.TILE_LAYOUT and (shape[-1] % TILE_DIM or (len(shape) > 1 and shape[-2] % TILE_DIM)):
+        return None
+    upper = 1
+    for r in reps[:-1]:
+        upper *= int(r)
+    r_w = int(reps[-1])
+    ml = in_mc.memory_layout
+    if upper > 1:
+        if ml != ttnn.TensorMemoryLayout.WIDTH_SHARDED:
+            return None
+        sh *= upper
+    if r_w > 1:
+        if layout == ttnn.ROW_MAJOR_LAYOUT and ml != ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+            return None
+        sw *= r_w
+    return ttnn.MemoryConfig(ml, in_mc.buffer_type, ttnn.ShardSpec(spec.grid, (sh, sw), spec.orientation))
+
+
+def _derived_spec(memory_layout, buffer_type, out_shape, input_tensor):
+    """The shard spec ttnn.repeat derives on the compute grid; an interleaved config when it finds none."""
+    device = input_tensor.device()
+    grid = device.compute_with_storage_grid_size()
+    num_cores = grid.x * grid.y
+    layout = input_tensor.layout
+    in_spec = input_tensor.memory_config().shard_spec if input_tensor.is_sharded() else None
+    orientation = in_spec.orientation if in_spec is not None else ttnn.ShardOrientation.ROW_MAJOR
+    row_wise = orientation == ttnn.ShardOrientation.ROW_MAJOR
+    tile = layout == ttnn.TILE_LAYOUT
+    ho, wo = _flat_hw(out_shape, layout)
+    elem = int(input_tensor.element_size())
+    align = int(ttnn.get_l1_alignment())
+    interleaved = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, buffer_type)
+
+    def cut(extent, parts):
+        size = -(-extent // parts)
+        return _round_up(size, TILE_DIM) if tile else size
+
+    if memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+        sh = cut(ho, num_cores)
+        shard, used = (sh, wo), -(-ho // sh)
+        cores = ttnn.num_cores_to_corerangeset(used, grid, row_wise)
+    elif memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED:
+        sw = cut(wo, num_cores)
+        if not tile:
+            while sw <= wo and ((sw * elem) % align or wo % sw):
+                sw += 1
+            if sw > wo:
+                return interleaved
+        shard, used = (ho, sw), -(-wo // sw)
+        cores = ttnn.num_cores_to_corerangeset(used, grid, row_wise)
+    elif memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED:
+        sh, sw = cut(ho, grid.y), cut(wo, grid.x)
+        if not tile and ((sw * elem) % align or wo % sw):
+            sh, sw = _round_up(sh, TILE_DIM), _round_up(-(-wo // grid.x), TILE_DIM)
+        nx, ny = -(-wo // sw), -(-ho // sh)
+        end = ttnn.CoreCoord(nx - 1, ny - 1) if row_wise else ttnn.CoreCoord(ny - 1, nx - 1)
+        shard = (sh, sw)
+        cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), end)})
+    else:
+        _refuse(f"a {memory_layout} memory_config needs a shard spec")
+    return ttnn.MemoryConfig(memory_layout, buffer_type, ttnn.ShardSpec(cores, shard, orientation))
+
+
+def resolve_output_memory_config(input_tensor, shape, reps, out_shape, memory_config):
+    """The out placement of a call without optional_output_tensor (shape / reps canonical)."""
+    in_mc = input_tensor.memory_config()
+    if memory_config is not None and (not memory_config.is_sharded() or _has_shard_spec(memory_config)):
+        return memory_config
+    if memory_config is None and not in_mc.is_sharded():
+        return in_mc
+    if 0 in out_shape:
+        buffer_type = in_mc.buffer_type if memory_config is None else memory_config.buffer_type
+        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, buffer_type)
+    if memory_config is None:
+        if all(int(r) == 1 for r in reps):
+            return in_mc
+        layout, buffer_type = in_mc.memory_layout, in_mc.buffer_type
+        if in_mc.shard_spec is None:  # ND-only x: no 2D spec to rescale or derive in its layout
+            return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, buffer_type)
+    else:
+        layout, buffer_type = memory_config.memory_layout, memory_config.buffer_type
+    if in_mc.is_sharded() and in_mc.memory_layout == layout and in_mc.buffer_type == buffer_type:
+        if all(int(r) == 1 for r in reps):
+            return in_mc
+        rescaled = _rescaled_spec(input_tensor, shape, reps)
+        if rescaled is not None:
+            return rescaled
+    if buffer_type != ttnn.BufferType.L1:
+        _refuse(f"a sharded {buffer_type} memory_config needs a shard spec")
+    return _derived_spec(layout, buffer_type, out_shape, input_tensor)
 
 
 def gen_repeat(input_tensor, reps=None, *, repeat_dims=None, memory_config=None, optional_output_tensor=None):
@@ -176,10 +351,10 @@ def gen_repeat(input_tensor, reps=None, *, repeat_dims=None, memory_config=None,
     out_shape = [d * r for d, r in zip(shape, reps)]
 
     if optional_output_tensor is not None:
-        _check_output_tensor(optional_output_tensor, out_shape, input_tensor)
+        _check_output_tensor(optional_output_tensor, out_shape, input_tensor, memory_config)
         output_mc = optional_output_tensor.memory_config()
     else:
-        output_mc = memory_config if memory_config is not None else input_tensor.memory_config()
+        output_mc = resolve_output_memory_config(input_tensor, shape, reps, out_shape, memory_config)
 
     if 0 in out_shape:
         # Nothing to move: native allocates the empty out and launches no program.
@@ -216,7 +391,7 @@ def plan_report(input_tensor: ttnn.Tensor, reps, memory_config=None) -> dict:
         input_tensor.dtype,
         input_tensor.layout,
         input_tensor.device(),
-        memory_config if memory_config is not None else input_tensor.memory_config(),
+        resolve_output_memory_config(input_tensor, shape, reps, out_shape, memory_config),
     )
     return _plan_report(input_tensor, output_tensor, shape, reps)
 
