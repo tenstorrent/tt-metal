@@ -242,7 +242,7 @@
 - Job B (blx04 broker job 341, land head 812a786166db on branch ttp/t1549-land, not on origin/ltx-rt) ended: status completed, exit 0, 23:37 EST 12-08 (chain log: state run 5989 chain1549b.log; state tt-project/t1549/cB.*).
 - Not read yet. Next (deep run): read job B records, st rows with post1549.py, judge L1-L3, then `ttp push --detach` in ../t1549-land or the proposal; notes to sulphur; obligation o569 receipt.
 
-## 2026-12-09 00:50 EST (run 5998, deep): job B read, verdict, land head ba296b215de6
+## 2026-12-08 23:50 EST (run 5998, deep): job B read, verdict, land head ba296b215de6
 
 - Job B (blx04 broker job 341, head 812a786166db's Python on task 1140's C++ build): bytes ref off 02a7562c / default d1e73dfa,
   o e9df60f2 / 68f6c408 (task 1546's, L1 holds). 10 s decode: served 1.092, 1.096 s (first 1.863 dropped), HiFi4 1.505,
@@ -260,3 +260,7 @@
 - Verdict: L1, L2 and L3(b) hold: land. `ttp checks --detach --target origin/ltx-rt` runs
   (`ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/5998`), then `ttp push --detach` in
   ../t1549-land, `ttp note "landed: <full sha> ..."`, the note to sulphur, `ttp obligation receipt o569`.
+- LANDED 23:59 EST 12-08: `ttp checks` passed (4 checks) and `ttp push` pushed
+  ba296b215de653fbed0076d0a75e3e1915e176db to origin/ltx-rt. `landed:` note written; note to sulphur 176ca73a31b4fe5a;
+  obligation o569 receipt recorded. Nothing is left on this task but the hand-off (result.json of run 5998).
+- Follow-up proposed in the hand-off: HiFi4 on the attention only (SDPA + to_qkv + to_out), from PARTIAL-1549.txt.
