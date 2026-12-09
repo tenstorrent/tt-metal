@@ -6,7 +6,7 @@ import math
 import pytest
 import torch
 import ttnn
-from models.common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole
 
 
 def _rel_l2(actual: torch.Tensor, reference: torch.Tensor) -> float:
