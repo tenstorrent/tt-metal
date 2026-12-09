@@ -138,6 +138,24 @@ def snapshot(chain, n_tok):
     )
 
 
+def rows_sets(u, p0, t_, cap, blocks):
+    """{(user, position): sorted token positions} of the REAL rows of one rows-path chunk, from the index rows every block handed to sparse_sdpa (static slab: row = user * ctx + position)."""
+    out = {}
+    for blk, idx in blocks:
+        ix = idx[0, 0].to(torch.int64) & 0xFFFFFFFF
+        # real rows only: the padded rows of the last chunk have no composite counterpart (v1 recorded them: W1 G1)
+        for i in range(min(blk.n, t_ - blk.a)):
+            r_ = ix[i][ix[i] != 0xFFFFFFFF] - u * cap
+            out[u, p0 + blk.a + i] = np.sort(r_.numpy()).astype(np.uint16)
+    return out
+
+
+def mask_sets(u, p0, t_, smask):
+    """The same for the composite pass: ``smask`` [1, 1, tp, lk] is 0 where a key is selected AND visible; real rows only."""
+    sm = smask[0, 0, :t_] == 0
+    return {(u, p0 + i): np.flatnonzero(sm[i].numpy()).astype(np.uint16) for i in range(len(sm))}
+
+
 def run_pass(name):
     rows = name != "C"
     sub = a.sub if name == "Rs" else None
@@ -173,17 +191,9 @@ def run_pass(name):
                 if (
                     rows
                 ):  # the token set of every REAL row (dense rows too) that this chunk ran through the sparse regime
-                    for blk, idx in pre.dbg.pop("rows", []):
-                        ix = idx[0, 0].to(torch.int64) & 0xFFFFFFFF
-                        for i in range(
-                            min(blk.n, t_ - blk.a)
-                        ):  # real rows only: the padded rows of the last chunk have no composite counterpart (v1 recorded them: W1 G1)
-                            r_ = ix[i][ix[i] != 0xFFFFFFFF] - u * cap  # static slab: row = user * ctx + position
-                            sel[u, p0 + blk.a + i] = np.sort(r_.numpy()).astype(np.uint16)
+                    sel.update(rows_sets(u, p0, t_, cap, pre.dbg.pop("rows", [])))
                 elif "smask" in pre.dbg:
-                    sm = pre.dbg.pop("smask")[0, 0, :t_] == 0  # selected AND visible
-                    for i in range(t_):
-                        sel[u, p0 + i] = np.flatnonzero(sm[i].numpy()).astype(np.uint16)
+                    sel.update(mask_sets(u, p0, t_, pre.dbg.pop("smask")))
                 pre.dbg.clear()
                 rec(dict(event="chunk", pass_=name, user=u, p0=p0, t=t_, secs=round(secs, 4)))
                 ttnn.deallocate(od)
