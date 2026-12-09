@@ -111,7 +111,9 @@ class BoardEngine:
         from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
         from models.experimental.hy4_preview.fused.serve import prepare_on_start
 
-        prepare_on_start.ensure(kwargs)  # (the expert files, built when missing, before the mesh is opened)
+        # (the expert files, checked before the mesh is opened; never built here, where the launch script already
+        # holds the Galaxy lock: serve_engine_board.sh builds what is missing before it takes the lock)
+        prepare_on_start.ensure(kwargs, check_only=True)
         return cls._built(PrefillDecodeModel.open, kwargs)
 
     @classmethod

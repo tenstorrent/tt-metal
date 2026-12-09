@@ -82,27 +82,50 @@ without ("Making the expert files" has the command).
 
 ### The expert files are built at the start when they are missing
 `../prepare_on_start.py` checks the three expert variables above before any process opens the mesh, and builds
-from the checkpoint whatever is missing or incomplete; then the build goes on as before. It runs in
-`serve_vllm.sh` before the Galaxy lock is taken, at the import of `generator_vllm_board.py` (the class the plugin
-loads: vLLM's front process and its engine process import it before the plugin's worker opens the mesh, so a
-launch of `vllm serve` by another launcher, tt-inference-server's included, goes through it), and in
-`BoardEngine.open` (the standalone server of `serve_r30.sh`). It builds what the model's arguments read
-(`HY4_VLLM_MODEL_ARGS`, or the engine's): layer 0, and with shared layers every MoE layer and, with drafts, the draft
-layer. A variable that is not set is not looked at; nothing is done on the simulated mesh.
+from the checkpoint whatever is missing or incomplete; then the build goes on as before. Where it runs:
+- `serve_vllm.sh` and `serve_engine_board.sh` (the standalone server of `serve_r30.sh`): check and build, before the
+  Galaxy lock is taken (`serve_engine_board.sh` takes the model's arguments from its `--engine-arg`s and checks the
+  roots its caller exported, which `serve_r30.sh` sets). One SIGTERM (or SIGINT, SIGHUP) to the script during the
+  build ends the builders and the script; nothing is started.
+- `BoardEngine.open`: checks only, never builds (the lock is held there). A missing or incomplete layer is the error
+  of `HY4_PREPARE_EXPERTS=0`, with the command that builds them all.
+- The import of `generator_vllm_board.py` (the class the plugin loads, in vLLM's front process before the engine
+  process exists), only with `HY4_PREPARE_ON_IMPORT=1`: a launch of `vllm serve` by another launcher
+  (tt-inference-server's model spec sets it) goes through it. With vLLM's default fork the engine process does not
+  import the module again: its worker relies on the front having built or checked the files. A failure is printed
+  as one line `HY4_PREPARE error: ...` on stderr, since vLLM reports only that the architecture failed to load.
+
+It builds what the model's arguments read (`HY4_VLLM_MODEL_ARGS`, or the engine's): layer 0, and with shared layers
+every MoE layer and, with drafts, the draft layer. A variable that is not set is not looked at; nothing is done on
+the simulated mesh. Each of these says so in a line ("HY4_PREPARE nothing checked: ..."). `prepare_on_start` itself
+runs without `TT_METAL_MOCK_CLUSTER_DESC_PATH` (it sets it for its builders); the two tools below need it.
 
 | switch | default | what |
 |---|---|---|
-| `HY4_PREPARE_EXPERTS` | `1` | `0`: never build; a missing or incomplete layer ends the start with an error that names the variables, the paths, the layers and the commands below |
+| `HY4_PREPARE_EXPERTS` | `1` | `0`: never build; a missing, incomplete or stale layer ends the start with an error that names the variables, the paths, the layers and the commands below (a stale layer: the difference). `rebuild`: also build a stale layer again, in place |
 | `HY4_PREPARE_WORKERS` | `3` | layers built at once, one process each (on the simulated mesh) |
+| `HY4_PREPARE_LAYER_TIMEOUT_S` | `1800` | a builder that runs longer is ended (its process group) and the start fails |
+| `HY4_PREPARE_LOCK_TIMEOUT_S` | `7200` | the longest wait for another start's lock of a root; then the start fails and names the lock file |
+| `HY4_PREPARE_ON_IMPORT` | not set | `1`: the import of `generator_vllm_board.py` checks and builds; not set: the import does nothing of the kind |
 
 - Complete: a layer's directory (`layer<N>/tp32` or `layer<N>/tp8g4`) has its manifest with this tree's container
-  stamp, all 64 tensor files, one size for the files of a kind, and sizes that add up to the manifest's bytes. A
-  directory the launcher created empty, tensors without a manifest (an interrupted run of the tools), a file cut
-  short: incomplete, built again. Another container's stamp: built again.
-- A layer is built under `<root>/.hy4-prepare/` and moved into place file by file, the manifest last (an older one
-  removed first), so an interrupted start leaves nothing that reads as complete; the next start builds the rest.
-- A lock file in each root it writes (`.hy4-prepare.lock`): a second start waits, then finds the files complete.
-  The free space of the root and the checkpoint (`HY4_HF_MODEL`) are checked before anything is built.
+  stamp and the directory's layer number, all 64 tensor files, one size for the files of a kind, and sizes that add
+  up to the manifest's bytes. A directory the launcher created empty, tensors without a manifest (an interrupted run
+  of the tools), a file cut short: incomplete, built again.
+- Stale: a manifest with another container's stamp, with none, or of another layer. Not built again by default: the start ends with
+  an error that names the root, the layer and the difference (a root may be shared by trees of another format).
+  `HY4_PREPARE_EXPERTS=rebuild` builds such layers again in place.
+- A layer is built under `<root>/.hy4-prepare/`, checked complete there, and moved into place file by file: the
+  older manifest removed first, then the older JSON files of that container format the new build did not write,
+  every file the tool wrote, the manifest last. An interrupted start leaves nothing that reads as complete; the next
+  start builds the rest.
+- The builders run in sessions of their own: a SIGTERM, SIGINT or SIGHUP to the process that started them, or its
+  end by an error, ends them and waits for them; they hold the roots' locks with it (a SIGKILL of that process leaves
+  them to finish their layer and release the locks; the next start waits for them).
+- A lock file in each root it writes (`.hy4-prepare.lock`): a second start waits, then finds the files complete. A
+  volume where the lock cannot be taken (read-only, no locks) ends the start with an error that names the file.
+  The leftovers of an interrupted build are removed, then the free space of each file system (the roots on one are
+  summed) and the checkpoint (`HY4_HF_MODEL`) are checked before anything is built.
 - The server's log has a line a layer ("HY4_PREPARE ... layer N ... in S s"). All 79 layer directories (438 GB,
   into an empty root on a local NVMe disk, off the board): 2,028 s with three processes, 42 to 85 s a layer, 65 GiB
   of memory at the peak for the three; every tensor file equal in every byte to the files the runs of record
@@ -155,8 +178,10 @@ holds the times). The other 76 layers of the shared order were made on 2026-11-2
 layer a call (the logs above); `$(seq 1 77)` in ONE call, as written here, was not run.
 
 ### When a file is missing
+- An expert root that is not a directory: `serve_r30.sh` names it and exits with status 2 before anything else (a
+  new host: create the three directories, empty, and the start builds the files).
 - An expert file: built at the start (above); with `HY4_PREPARE_EXPERTS=0` the start ends with an error that
-  names what is missing.
+  names what is missing. Files of another container: the start ends with an error (above, "Stale").
 - With `HY4_MLP2_PRE` on and no file at `HY4_MLP2_PRE_TABLE`: `serve_r30.sh` names it and exits with status 2
   before the server is started. A launch that does not go through `serve_r30.sh` ends in `torch.load`'s
   FileNotFoundError inside the build; with the variable unset the model reads `pre_table.pt` here.
