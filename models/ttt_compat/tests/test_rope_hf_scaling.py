@@ -54,6 +54,7 @@ def _longrope():
     dim = 96
     rp = {
         "rope_type": "longrope",
+        "factor": 32.0,
         "short_factor": [1.0 + 0.01 * i for i in range(dim // 2)],
         "long_factor": [2.0 + 0.05 * i for i in range(dim // 2)],
         "rope_theta": 10000.0,
@@ -89,7 +90,9 @@ CASES = {
             "rope_theta": 500000.0,
         }
     ),
-    "linear": lambda: _llama({"rope_type": "linear", "factor": 4.0, "rope_theta": 10000.0}),
+    "linear": lambda: _llama(
+        {"rope_type": "linear", "factor": 4.0, "rope_theta": 10000.0, "original_max_position_embeddings": 4096}
+    ),
     "yarn_qwen3": _qwen3_yarn,
     "yarn_gptoss": _gptoss_yarn,
     "longrope": _longrope,
@@ -110,7 +113,7 @@ def _hf_tables(cfg, seq_len):
     return emb.cos() * att, emb.sin() * att
 
 
-def _captured_tables(cfg, dim):
+def _captured_tables(cfg, dim, seq_len):
     rp = dict(cfg.rope_parameters)
     scaling = None if rp.get("rope_type", "default") == "default" else rope_scaling_model_factory(rp)
     captured = []
@@ -122,16 +125,16 @@ def _captured_tables(cfg, dim):
     with mock.patch.object(rope.ttnn, "from_torch", fake_from_torch), mock.patch.object(
         rope, "replicate_tensor_to_mesh_mapper", lambda device: None
     ):
-        rope.get_rot_mats_hf(dim, None, SEQ, rp["rope_theta"], scaling)
+        rope.get_rot_mats_hf(dim, None, seq_len, rp["rope_theta"], scaling)
     cos, sin = captured
     return cos[0, 0].float(), sin[0, 0].float()
 
 
-@pytest.mark.parametrize("name", list(CASES))
-def test_get_rot_mats_hf_matches_transformers(name):
+@pytest.mark.parametrize(("name", "seq_len"), [(name, SEQ) for name in CASES] + [("longrope", SEQ + 1)])
+def test_get_rot_mats_hf_matches_transformers(name, seq_len):
     cfg, dim = CASES[name]()
-    ref_cos, ref_sin = _hf_tables(cfg, SEQ)
-    cos, sin = _captured_tables(cfg, dim)
+    ref_cos, ref_sin = _hf_tables(cfg, seq_len)
+    cos, sin = _captured_tables(cfg, dim, seq_len)
     assert cos.shape == ref_cos.shape
     torch.testing.assert_close(cos, ref_cos, atol=5e-4, rtol=0)
     torch.testing.assert_close(sin, ref_sin, atol=5e-4, rtol=0)

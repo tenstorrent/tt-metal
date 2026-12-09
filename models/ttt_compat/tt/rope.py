@@ -7,11 +7,11 @@ from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
+from models.common.lightweightmodule import LightweightModule
+from models.common.utility_functions import nearest_32
 from torch import nn
 
 import ttnn
-from models.common.lightweightmodule import LightweightModule
-from models.common.utility_functions import nearest_32
 from models.ttt_compat.tt.common import RopeScaling, gather_cos_sin, get_rot_transformation_mat
 from models.ttt_compat.tt.model_config import qk_fused_core_ranges
 from models.ttt_compat.tt.prefetcher import Prefetcher
@@ -321,13 +321,16 @@ def rotary_embedding_factory(
     if rope_scaling is None:
         return RotaryEmbedding(dim, max_position_embeddings, base, device)
     else:
+        scaling_args = rope_scaling.model_dump(exclude_none=True)
         if rope_scaling.rope_type.value == "linear":
+            scaling_args.pop("original_max_position_embeddings", None)
             rotary_embedding = LinearScaledRotaryEmbedding
         elif rope_scaling.rope_type.value == "llama3":
             rotary_embedding = LlamaRotaryEmbedding
         elif rope_scaling.rope_type.value == "yarn":
             rotary_embedding = YarnRotaryEmbedding
         elif rope_scaling.rope_type.value == "longrope":
+            scaling_args.pop("factor", None)
             rotary_embedding = Phi3RotaryEmbedding
         else:
             raise ValueError(f"Invalid rope_scaling: {rope_scaling}")
@@ -335,7 +338,7 @@ def rotary_embedding_factory(
             dim=dim,
             max_position_embeddings=max_position_embeddings,
             base=base,
-            **rope_scaling.model_dump(exclude_none=True),
+            **scaling_args,
         )
 
 
