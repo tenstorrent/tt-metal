@@ -659,11 +659,11 @@ def test_ozaki_matmul_l1_output_dynamic_budget(device):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
-def test_ozaki_matmul_validation_mismatched_k_and_tile(device):
+def test_ozaki_matmul_validation_mismatched_k_and_tile(device, expect_error):
     """Verify mismatched logical K with matching padded K and non-default tiles are rejected."""
     a_tt = _to_tt_fp32(torch.randn(32, 33, dtype=torch.float32), device)
     b_bad_k_tt = _to_tt_fp32(torch.randn(34, 32, dtype=torch.float32), device)
-    with pytest.raises(RuntimeError):
+    with expect_error(RuntimeError, "raw weight K dimension"):
         ttnn.experimental.ozaki_matmul(a_tt, b_bad_k_tt)
 
     tiny_tile = ttnn.Tile((16, 32))
@@ -674,10 +674,10 @@ def test_ozaki_matmul_validation_mismatched_k_and_tile(device):
         device=device,
         tile=tiny_tile,
     )
-    with pytest.raises(RuntimeError):
+    with expect_error(RuntimeError, "standard non-transposed 32x32 tiles"):
         ttnn.experimental.ozaki_slice_weight(b_tiny_tt)
     a_ok_tt = _to_tt_fp32(torch.randn(32, 32, dtype=torch.float32), device)
-    with pytest.raises(RuntimeError):
+    with expect_error(RuntimeError, "standard non-transposed 32x32 tiles"):
         ttnn.experimental.ozaki_matmul(a_ok_tt, b_tiny_tt)
 
 
