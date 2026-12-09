@@ -38,6 +38,16 @@ class Hit:
 
 
 @dataclass
+class Pin:
+    """What an admission hold keeps resident for its request (ADM-2): the hit chain's pages (an extra reference) and its record (pinned)."""
+
+    pair: int
+    resume: int
+    pages: list
+    rkey: tuple | None
+
+
+@dataclass
 class Handle:
     req: str
     lane: int
@@ -117,9 +127,9 @@ class PrefixCache:
         keys, n = page_keys(tokens, self.salt), len(tokens)
         return max(self._lookup(p, keys, n, None).resume for p in range(len(self.idx)))
 
-    def route_info(self, tokens, cap, reserve_tokens: int) -> list:
+    def route_info(self, tokens, cap, reserve_tokens: int, promised=None) -> list:
         """Per DP pair ``(resume, fits)`` for the router (``server/routing.py``): the resume ``begin`` would serve there (capped at ``cap``, the scheduler's ``start_pos``) and whether a reservation of ``reserve_tokens`` would
-        succeed (free pages + evictable ones, the hit chain's own unreferenced pages not counted as evictable: ``reserve_shared`` references them first).  Pure: no pin, no LRU touch, no counter.  ``evictable`` is an upper
+        succeed (free pages + evictable ones, the hit chain's own unreferenced pages not counted as evictable: ``reserve_shared`` references them first, minus ``promised[p]`` pages already promised to admission holds of the pair).  Pure: no pin, no LRU touch, no counter.  ``evictable`` is an upper
         bound (class docstring of the pool), so ``fits`` can be optimistic: ``begin`` then raises ``PoolFull`` like before.
         """
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.paged_kv import EXTRA
@@ -131,12 +141,31 @@ class PrefixCache:
                 hit = self._lookup(p, keys, n, cap)
                 unref = sum(1 for nd in hit.nodes if pool.lane_refs[nd.page] == 0)
                 with pool.lock:
-                    avail = len(pool.free) + max(0, pool.evictable() - unref)
+                    avail = len(pool.free) + max(0, pool.evictable() - unref) - (0 if promised is None else promised[p])
                 out.append((hit.resume, total - len(hit.nodes) <= avail))
         return out
 
     # ------------------------------------------------------------------------------------------------------------------ request life
-    def begin(self, lane: int, tokens, start_pos: int, reserve_tokens: int, req: str = "?") -> Handle:
+    def pin(self, pair: int, tokens, cap=None) -> Pin:
+        """ADM-2: keep ``pair``'s resident hit for ``tokens`` (at most ``cap`` deep) alive for an admitted request: its pages get a reference no lane owns (not evictable) and its record is pinned, until ``unpin``."""
+        keys, n = page_keys(tokens, self.salt), len(tokens)
+        with self.kv._lock:
+            hit = self._lookup(pair, keys, n, cap)
+            pages = [nd.page for nd in hit.nodes]
+            self.kv.pools[pair].pin(pages)
+            if hit.rkey is not None:
+                self.arena.pin(hit.rkey)
+        return Pin(pair, hit.resume, pages, hit.rkey)
+
+    def unpin(self, pin: Pin) -> None:
+        with self.kv._lock:
+            self.kv.pools[pin.pair].unpin(pin.pages)
+            if pin.rkey is not None:
+                self.arena.unpin(pin.rkey)
+
+    def begin(
+        self, lane: int, tokens, start_pos: int, reserve_tokens: int, req: str = "?", pin: Pin | None = None
+    ) -> Handle:
         """Open a prefill on ``lane``: serve ``min(start_pos, own lookup)``, map the cached pages + fresh pages for ``reserve_tokens`` (``PoolFull`` = nothing changed), pin the record.  The lane must be unmapped."""
         pair, user = self.kv.where(lane)
         n, keys = len(tokens), page_keys(tokens, self.salt)
@@ -144,6 +173,10 @@ class PrefixCache:
             hit = self._lookup(pair, keys, n, start_pos)
             led = self._ledger(pair, keys, n, hit)
             self.kv.reserve_shared(lane, [nd.page for nd in hit.nodes], reserve_tokens)
+            if (
+                pin is not None
+            ):  # the lane owns its references now: the admission hold's are given back (a refused reservation keeps the pin: the caller releases the hold)
+                self.unpin(pin)
             if hit.rkey is not None:
                 self.arena.pin(hit.rkey)
             for k in keys:  # seen from now on (the ledger above looked at the state BEFORE this request)

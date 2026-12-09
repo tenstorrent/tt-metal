@@ -34,6 +34,9 @@ class SharedPairPool(PairPool):
     def __init__(self, n_pages: int, lanes: int, max_pages: int, reserved: int = 1):
         super().__init__(n_pages, lanes, max_pages, reserved)
         self.lane_refs = np.zeros(self.n_pages, dtype=np.int32)
+        self.pins = np.zeros(
+            self.n_pages, dtype=np.int32
+        )  # the part of lane_refs that no lane owns: an admission hold keeps its hit chain resident until the request binds its lane (ADM-2)
         self.held = np.zeros(self.n_pages, dtype=bool)
         self.reclaim = None  # callable(k) -> pages freed: the index's leaf-first LRU eviction
         self.evictable = (
@@ -128,6 +131,25 @@ class SharedPairPool(PairPool):
             self.table[lane], self.mapped[lane], self.dirty = SCRATCH, 0, self.dirty or bool(got)
             return got
 
+    def pin(self, pages) -> None:
+        """ADM-2: an admitted request's hit chain stays resident (a reference no lane owns, so it is not evictable) until it binds its lane and takes its own references.  Cached data pages only."""
+        pages = [int(p) for p in pages]
+        with self.lock:
+            bad = [p for p in pages if not self.reserved <= p < self.n_pages or not self.held[p]]
+            if bad or len(set(pages)) != len(pages):
+                raise ValueError(f"pages {bad[:4] or pages[:4]} are not distinct cached data pages")
+            self._ref(pages)
+            self.pins[pages] += 1
+
+    def unpin(self, pages) -> None:
+        """Give back the references of ``pin`` (a page that nobody maps and the index still holds becomes evictable again)."""
+        pages = [int(p) for p in pages]
+        with self.lock:
+            if any(self.pins[p] <= 0 for p in pages):
+                raise RuntimeError("unpin of a page that is not pinned")
+            self.pins[pages] -= 1
+            self._unref(pages)
+
     # ------------------------------------------------------------------------------------------------------------------ index side
     def hold(self, page: int) -> None:
         """The index takes the page: a lane must own it (it holds the bytes the index will serve)."""
@@ -161,7 +183,9 @@ class SharedPairPool(PairPool):
             for lane in range(self.lanes):
                 for p in self.table[lane, : self.mapped[lane]]:
                     refs[int(p)] += 1
-            assert (refs[self.reserved :] == self.lane_refs[self.reserved :]).all(), "lane_refs != the tables"
+            assert (
+                refs[self.reserved :] + self.pins[self.reserved :] == self.lane_refs[self.reserved :]
+            ).all(), "lane_refs != the tables + the pins"
             assert len(set(self.free)) == len(self.free), "a page is in the free list twice"
             free = np.zeros(self.n_pages, dtype=bool)
             free[self.free] = True
