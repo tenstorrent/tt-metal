@@ -32,6 +32,7 @@
 #include <internal/mesh_device.hpp>
 
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
+#include "ttnn/command_list.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/mesh_device_operation_adapter.hpp"
@@ -635,6 +636,43 @@ TEST_F(UncachedWorkloadLifetimeTest, PrepareWithProgramCacheDisabledDoesNotHoldW
     ttnn::device_operation::prepare<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
     EXPECT_EQ(num_pending(), 0u) << "prepare() must not hold a never-dispatched workload";
     EXPECT_EQ(l1_allocated(), baseline_l1) << "prepare() factory allocations should be freed on return";
+}
+
+// Command-list recording retains factory-allocated resources on the builder and built CommandList rather than
+// enqueuing the workload, so it must not park uncached workloads on the command queue.
+TEST_F(UncachedWorkloadLifetimeTest, CommandListRecordingWithProgramCacheDisabledDoesNotHoldWorkload) {
+    if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
+        GTEST_SKIP() << "Command lists require fast dispatch";
+    }
+    mesh_device_->disable_and_clear_program_cache();
+    const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
+    const Args args = input();
+    const size_t baseline_l1 = l1_allocated();
+
+    {
+        ttnn::command_list::CommandList command_list = [&] {
+            ttnn::command_list::CommandListBuilder builder(*mesh_device_);
+            {
+                auto recording = builder.record_scope();
+                (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(
+                    Attrs{.global_semaphores = {gate}}, args);
+                (void)ttnn::device_operation::launch<GatedOp<OpOwnedTensorFactory>>(
+                    Attrs{.global_semaphores = {gate}}, args);
+            }
+            EXPECT_EQ(num_pending(), 0u) << "Command-list recording must not hold uncached workloads on the queue";
+            EXPECT_EQ(mesh_device_->get_program_cache().num_entries(), 0u);
+            EXPECT_GT(l1_allocated(), baseline_l1)
+                << "CommandListBuilder should retain the recorded factories' L1 allocations";
+            return builder.build(ttnn::QueueId{0});
+        }();
+        EXPECT_EQ(num_pending(), 0u) << "Building a command list must not hold workloads on the queue";
+        EXPECT_GT(l1_allocated(), baseline_l1)
+            << "Built CommandList should retain the recorded factories' L1 allocations";
+    }
+
+    EXPECT_EQ(num_pending(), 0u);
+    EXPECT_EQ(l1_allocated(), baseline_l1)
+        << "Destroying the CommandList without Finish should release all recorded factory allocations";
 }
 
 // Switching sub-device managers without a preceding Finish must wait for held workloads and free their L1 allocations
