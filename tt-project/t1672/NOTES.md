@@ -1,34 +1,52 @@
-# Task 1672 notes (state of 16:30 EST 12-09)
+# Task 1672 notes (state of 16:42 EST 12-09)
 
 Goal: Flash 10 s text, our ltx-rt tip (f45ee407c95d, build key a29b7b89691c) against the author's
-branch (4bf18ea1f153 over main 87a83b29395d), both in one lock hold on one box. Table and notes only.
+branch (4bf18ea1f153 over main 87a83b29395d), both on one box inside one lock hold. Table and notes only.
 
 ## Done
 - Rule: RULE-1672.md (commit 24b95ec7e8a6), copy in /home/smarton/fasth3/private/flash/RULE-add-1672.txt.
-- Box: yyz2-d30u08 (lane /mnt/raid/smarton/fasth3-d30u08). c21u08 is out (31 of 32 chips, coordinator
-  16:28 EST), d26u08 not READY, f201 only if the d30u08 wait passes 45 min (160 W limit: say so on rows).
+- Box: yyz2-d30u08 (lane /mnt/raid/smarton/fasth3-d30u08). c21u08 is out (31 of 32 chips; coordinator
+  16:28 and 16:35 EST: start nothing there at all, no file or CPU work either), d26u08 not READY, f201 only
+  if the d30u08 wait passes 45 min (160 W limit: say so on its rows; twin first, tt-project/t1597/submit1597.sh).
 - Rows only from jobs that start after 15:46 EST 12-09 (Quad reset d30u08 about 15:41-15:45 EST).
-- Files here: stage1672.sh (copies the trees to the lane), drive_ours1672.py (unchanged copy of task
-  1652's drive_flash1652.py), drive_his1672.py (task 1642's driver + stop path of 610bb9728a6a, text
-  clips with -rN repeats), abjob1672.sh (lane job body: arms h | o | oh | ho, budget <= 570 s).
-- His kernel cache is NOT copied (lane connection gave 0.26 MiB/s): job 1 runs his tree alone and
-  compiles on the lane (TT_METAL_CACHE=<lane>/t1672/jit).
+- Staging: both trees and his prebuilt main are on the lane (stage1672.sh DONE at 16:38:40 EST, after
+  three failed tries of the main copy: the lane's one ssh connection drops under load).
+- Change ledger: yyz2-d30u08 entry #8768 (files only; undo is an rm of t1672/, tree-f45ee407c95d,
+  bin/abjob1672.sh, out/ss1672*, jobs/t1672-*; expires in 3 days).
+- Files here: stage1672.sh, drive_ours1672.py (unchanged copy of task 1652's drive_flash1652.py),
+  drive_his1672.py (task 1642's driver + stop path of 610bb9728a6a, text clips, -r2 repeats),
+  abjob1672.sh (lane job body), collect1672.sh (CPU-only import check of both drivers on the lane),
+  chain1672.sh (the detached chain), table1672.py (builds the table by the rule; tested on task 1652's and
+  task 1642's records only: its arms.txt and flash-*.log parts have seen no real file yet).
 
-## Running
-- Staging, detached: log tt-project/state/runs/6392/stage1672.log, rc file .../stage1672.rc.
-  Our tree and his tree are on the lane (16:18, 16:21 EST). His main (506 MB) rsync failed twice
-  (rc 255, rc 12: the lane's one ssh connection drops); try 3 runs. Exit 3 = start it again with
-  `ttp detach <new name> --idle-ok "copies over the lane's one slow connection" -- tt-project/t1672/stage1672.sh f45ee407c95dc6400ca714e15b36277108b3f2db`
-  (--partial keeps what arrived). Done marker on the lane: t1672/DONE-stage1672.
+## Running (detached, holds no worker place)
+- `ttp detach chain1672`: log tt-project/state/runs/6392/chain1672.log, rc file
+  tt-project/state/runs/6392/chain1672.rc. Its own files: /home/smarton/fasth3/data/t1672/chain/
+  (stage.log, prepare.log, TREES-READY, jobs-t1672-j<n>.log, job-<n>.result, back.log, DONE).
+- Steps: prepare (drivers and job body to the lane, collect check; `prepare failed` ends it with rc 6
+  before any device job), then three jobs, ONE LOCK HOLD EACH (`ttp lock --step test yyz2-d30u08`):
+  job 1 `h` (his tree alone, compiles its kernels on the lane; spare rows), job 2 `oh` (repetition 1,
+  ours first), job 3 `ho` (repetition 2, his first). Each 570 s at most. Both arms of a repetition are
+  inside one job, so inside one hold. A job on record is never run again (relaunch the same chain).
+- Rows come back to /home/smarton/fasth3/data/t1672/lane-yyz2-d30u08/{out/ss1672{o,h}<n>,jobs/t1672-j<n>}.
+- Chain exit: 0 three jobs done; 6 a job or the prepare failed (read the log's last lines); 3 staging;
+  75 no lock in 3 h; 7 stop asked.
 
-## Next
-1. chain1672.sh (project host, detached): wait for staging rc 0; copy abjob1672.sh to <lane>/bin and the
-   two drivers + SHA256SUMS to <lane>/t1672/in; CPU collect check of each driver against its tree;
-   `ttp occupancy yyz2-d30u08 --step test`; one `ttp lock yyz2-d30u08` hold with jobs
-   t1672-j1 570 h 1, t1672-j2 570 oh 2, t1672-j3 570 ho 3; copy out/ss1672* and jobs/t1672-* to
-   /home/smarton/fasth3/data/t1672/lane-yyz2-d30u08/; per job a file
-   /home/smarton/fasth3/data/t1672/chain/job-<n>.result.
-2. Hand off waiting on the chain. Next run: FIRST: note, the table
-   /home/smarton/fasth3/private/flash/timings/GAP-1672-*.txt per the rule, beside task 1474's table and
-   task 1652's base rows (13.935 s call_s, includes the text-encode section at 0.005 s with prompt reuse),
-   then the differences per stage and follow-ups titled with measured seconds.
+## Next (the run after the chain ends)
+1. `tail -n 20 tt-project/state/runs/6392/chain1672.log`; `cat /home/smarton/fasth3/data/t1672/chain/job-*.result`.
+   A failed job: quote the last 20 lines and the first error line of its jobs-<tag>.log and flash-<a>.log.
+   Job 1 cut at its budget (rc 7) is fine: the kernels stay and jobs 2 and 3 still run.
+2. `python_env/bin/python tt-project/t1672/table1672.py --first` -> `ttp note "FIRST: ..."`.
+3. `table1672.py --out /home/smarton/fasth3/private/flash/timings/GAP-1672-d30u08.txt`; check a few rows
+   by hand against the records; add: switches that differ from serving defaults (ours ran traced with
+   DYNAMIC_LENGTH=0, LOWRES_STEPS=0, H3_SOL_ATTN=0, PROMPT_REUSE=0; his ran his defaults: dynamic length
+   on, eager forwards), padded rows and block sizes (task 1474: 76800 ours against 73728 his), the
+   ab-check beside task 1474's table and task 1652's base rows (13.935 / 14.012 s are call_s: the encode
+   section is inside, 0.004-0.005 s a steady clip with prompt reuse), gap lines against 13.54 s and 8.0 s.
+4. Differences: for each stage his code wins by the rule, read both trees (`git show origin/ltx-rt:<path>`
+   against `git show 4bf18ea1f153:<path>`), size it in seconds a clip from the rows, say what a port needs.
+   One follow-up per difference, titled with its measured seconds. One line against his table (his box,
+   clock, firmware, load, prompts and seeds are not known).
+5. result.json: `message` under 800 characters, cells rule, trees-ready, jobs, table, differences,
+   no_push "a table and notes only"; `ttp obligation receipt o569`; close ledger #8768 if the lane files
+   are removed, else leave it to expire; `tp-commit --check` clean.
