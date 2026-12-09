@@ -77,8 +77,11 @@ w.flush()'
 # during the sha256 lists. Somebody waits: the batch stops by its stop file ($IN/STOP, read by the pull helper), the
 # lock is released, exit 75; a rerun goes on from the files that are whole.
 # others: how many wait for f202's lock now (0 when the probe cannot be read)
+# (the probe exits 75 while the lock is held, ours included: its exit code must not reach the `||`, or a second
+# line is printed and every read inside our own hold looks like a waiter; that happened 08:06-08:10 EST 12-09)
 others() {
-  timeout 20 $TTP lock --probe --json $BOX 2> /dev/null | python3 -I -c 'import json, re, sys
+  local j; j=$(timeout 20 $TTP lock --probe --json $BOX 2> /dev/null) || true
+  printf '%s' "$j" | python3 -I -c 'import json, re, sys
 try:
     d = json.load(sys.stdin)
     m = re.search(r"(\d+) waiting", d.get("line", ""))
@@ -89,7 +92,8 @@ except Exception:
 }
 # quiet: yes when nobody holds f202's lock, nobody waits for it and it is not paused
 quiet() {
-  timeout 20 $TTP lock --probe --json $BOX 2> /dev/null | python3 -I -c 'import json, sys
+  local j; j=$(timeout 20 $TTP lock --probe --json $BOX 2> /dev/null) || true
+  printf '%s' "$j" | python3 -I -c 'import json, sys
 try:
     d = json.load(sys.stdin)
     print("yes" if d.get("free") and not d.get("waiting") and not d.get("paused") else "no")

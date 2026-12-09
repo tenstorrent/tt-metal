@@ -492,8 +492,12 @@ State at 08:08 EST: no device job has been sent to f202, HOLD is closed, gate/jo
   `ttp lock --probe --json f202` before each batch, every 15 s inside one and around the sha256 pass; when anybody
   waits it stops the batch by a stop file (`$T/tmp/leaves/STOP`), releases the lock and comes back only after two
   reads a minute apart show the lock free with nobody waiting (gives up after 90 min of waiting, exit 75; a rerun
-  of `all` goes on from whole files). First real case: 08:06:30 EST, one waiter, copy stopped at once; lock free
-  at 08:07 EST, copy restarted 08:07:25 EST.
+  of `all` goes on from whole files). Correction (08:12 EST): the stops of 08:06:30, 08:07:29 and 08:09:33 EST were no waiters. `ttp lock --probe`
+  exits 75 while the lock is held, our own shared hold included, and with pipefail my check then printed a second
+  line, which read as a waiter. Every probe of that time shows 0 waiting (08:03:49, 08:05, 08:10 EST, inside and
+  outside a hold). Cost: about 6 min of copy time; nobody was kept waiting. Fixed (the probe's exit code no longer
+  reaches the check) and tested: inside a hold others=0, outside others=0 and quiet=yes. The running job's next
+  batch starts a fresh shell on the fixed file.
 - Ledger: f202 #8614 (leaves), #8639 (pull helper); f201 #8638 (listener helper, two small files): after the copy
   run `ssh f201 rm -rf /home/smarton/fasth3-f201/tmp/t1598` and `ttp machines change close 8638`.
 - Dry run of job1598.sh's stop loop with stand-ins, CPU only (dry1598.sh): A users arrive: YIELDED, driver out 0.2 s
