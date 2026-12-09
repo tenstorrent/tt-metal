@@ -1,21 +1,27 @@
 # t1649: the proven stop path in the Beanfield lane bodies and drivers (t1588, t1593, t1594)
 
-State at 09:05 EST 12-09 (run 6277).
+State at 09:06 EST 12-09 (run 6277). No device job of this task; nothing reaches ltx-rt (`no_push`).
 
 ## Done
-- Port (cell `port`): commit 610bb9728a6a. `t15xx/job15xx.sh` carry job1598.sh's loop (stop file first, SIGTERM at 4 s
-  only if the driver catches it, SIGUSR1 at 8 s, no SIGKILL, no `timeout -k`), a `stop <tag>` mode, SIGPIPE caught;
-  `t15xx/drive_flash15xx.py` carry the stop path of drive_flash1598.py (diff of 8382d9212763). Exit codes unchanged
-  (0 DONE, 7 STOPPED, 75 busy, 6 FAILED, 3/4/9 missing). `t1649/port1649.py` is the porter (works on pre-port files only).
-- Pre-port copies for the sha256 check on the boxes: `/home/smarton/fasth3/data/t1649/job15xx.pre.sh`, `drive_flash15xx.pre.py`.
-- Dry script `t1649/dry1649.sh <n> [cases]` (CPU only, blx04, via `harness/bin/fasth3-cpu`): cases A stop mode,
-  B SIGTERM + driver without stop file, C normal end, D driver deaf to SIGTERM, E caller's pipe gone, G stop before the
-  gate (1 skipped), F budget of 150 s. Lane 1593 cases A-E and G passed at 09:02 EST (rc 7,7,0,0,7,7; the driver ended
-  0.2 / 4.3 / 9.0 / 1.5 s after the stop).
+- Port (commit 610bb9728a6a): job1588.sh, job1593.sh, job1594.sh get job1598.sh's stop loop (stop file `$J/stop` first,
+  SIGTERM at 4 s only if the driver catches it, SIGUSR1 at 8 s, no SIGKILL, no `timeout` wrapper, a `stop <tag>` mode);
+  drive_flash1588.py, drive_flash1593.py, drive_flash1594.py get the diff of drive_flash1598.py (8382d9212763).
+  Exit codes and the 150..570 s budget are unchanged. port1649.py did it from the pre-port files.
+- Dry cases (dry1649.sh, commit 909f0dbb015f): `harness/bin/fasth3-cpu bash t1649/dry1649.sh <1588|1593|1594>` on blx04's
+  CPUs, stand-in driver, no device. Cases A (stop mode), B (SIGTERM, driver without stop file), C (normal end),
+  D (driver deaf to SIGTERM), E (caller's pipe gone), G (stop before the device open), F (150 s budget).
+  Results in /home/smarton/fasth3/data/t1649/dry-all.log: 1588 all ok (09:01 EST), 1593 A-E,G ok (F running), 1594 next.
+- Restage tooling (commit b9f7b9b4e843, chain changed after): restage1649.sh `<lane> [restage|undo|check]` (temp name then mv
+  under the lane's own job.lock, sha256 base check, `.pre-t1649` copies, change-ledger entry, RESULT file in
+  /home/smarton/fasth3/data/t1649/stage-<n>/); chain1649.sh `<lane>` = gate on that lane's dry verdict, then restage1649.sh.
 
 ## Next
-1. Full dry run of all three lanes (A-G and F), detached: log `/home/smarton/fasth3/data/t1649/dry-all.log`; table into this file.
-2. `t1649/restage1649.sh <lane>`: under `ttp lock <lane>`, only with the box's job.lock free; sha256 of the box's files
-   must be the pre-port or the new ones; temp name then mv; `.pre-t1649` copies kept; change ledger entry per box.
-   d26u08: files only. Busy lanes: `ttp detach` chains, hand off `waiting`.
-3. result.json: commits, the dry table per lane, the job log to read per lane, the template pair.
+1. Launch per lane: `ttp detach --lock <lane> --step deploy --idle-ok "waits on the <lane> lock" restage-<lane> -- bash
+   tt-project/t1649/chain1649.sh <lane>` (only once `DRY: <n> all ok` is in dry-all.log; a lane with a job waits on the lock).
+2. Read `/home/smarton/fasth3/data/t1649/stage-<n>/RESULT` (`RESTAGED <lane> ... ledger ok`) and the detach logs in the run folder.
+3. result.json: cells port, dry-cases, restage-d30u08, restage-c21u08, restage-d26u08; `waiting` on the detach rc files
+   if a lane is still busy.
+
+## Lanes at 08:58 EST
+- yyz2-d26u08 (1594): free; pre-port files on the box; its device is out (Quad's repair): files only.
+- yyz2-d30u08 (1588): busy, FastH3 task 1647's chain. yyz2-c21u08 (1593): busy, FastH3 task 1633's canvas chain.
