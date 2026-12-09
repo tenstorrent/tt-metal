@@ -324,6 +324,35 @@ def _tile_core_order(device, grid, first_tiles, buffer_type):
     return cores
 
 
+# DRAM write endpoint split on the TILE writers (Perf 3, perf_experiments/lean_tile_dataflow): the split
+# (kernels/gen_typecast_dram_endpoint.hpp) costs a per-core init loop plus an address rewrite per write, which sit on
+# the serial chain of a small cast; it pays only when many writes queue at each DRAM bank. Default = no split; the
+# carve-out keeps it where the program issues at least this many DRAM write transfers per bank. Measured boundary
+# (A/B in one session pair, changelog Perf 3): without the split faster up to 12.25 writes/bank (Q2198 955 -> 884 ns,
+# Q2210 8: 1163 -> 1078, F320 / F324 12.25: -20 ns), slower from 16 (Q2192 16: 1202 -> 1372, Q2188 30: +18%,
+# Q2219 32: +13%, Q2215 64: +34%); flat from 128 (Q2185, Q2186, Q2218). The ROW_MAJOR writer always splits (Perf 2).
+EP_SPLIT_MIN_WRITES_PER_BANK = 14
+
+
+def _ep_split(device, output_tensor, writes):
+    """1 when the TILE writer should alternate DRAM endpoints: DRAM output and >= EP_SPLIT_MIN_WRITES_PER_BANK write
+    transfers per bank."""
+    if output_tensor.memory_config().buffer_type != ttnn.BufferType.DRAM:
+        return 0  # the rewrite only touches DRAM node addresses
+    num_banks = ttnn.get_memory_view(device, ttnn.BufferType.DRAM).num_banks
+    return int(writes >= EP_SPLIT_MIN_WRITES_PER_BANK * num_banks)
+
+
+def _tile_write_transfers(tensor_tiles, Wt, Ht, w_tail, h_tail):
+    """NoC write transfers of the R1 writer (one per live segment, kernels/gen_typecast_tile_faces.hpp): a last-column
+    tile with dead right faces and live bottom faces takes two."""
+    if not 1 <= w_tail <= 16:
+        return tensor_tiles
+    last_col = tensor_tiles // Wt
+    one_seg = tensor_tiles // (Wt * Ht) if 1 <= h_tail <= 16 else 0  # last column AND last row: one segment
+    return tensor_tiles + last_col - one_seg
+
+
 # Sub-tile split (Perf 1): arms whose compute runs an SFPU pass. With few tiles the math thread is the long pole, so
 # each core takes NF faces of one tile (quarter first, then half) and the SFPU walks only those faces. Carve-out,
 # measured: the packer-only arms (bf16 -> fp32, bf16 -> bfloat8_b) have no SFPU long pole and only pay launch skew
@@ -431,10 +460,11 @@ def _create_split_program_descriptor(input_tensor, output_tensor, nf, units):
         defines=_defines(),
         config=ttnn.ReaderConfigDescriptor(),
     )
+    ep_split = _ep_split(device, output_tensor, len(units) * (2 if out_hdr else 1))
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "gen_typecast_split_writer.cpp"),
         core_ranges=all_cores,
-        compile_time_args=[CB_OUTPUT_TILES, out_page, out_hdr, out_face, nf, exp_sec]
+        compile_time_args=[CB_OUTPUT_TILES, out_page, out_hdr, out_face, nf, exp_sec, ep_split]
         + list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args()),
         runtime_args=writer_rt,
         common_runtime_args=[output_tensor.buffer_address()],
@@ -586,6 +616,13 @@ def _create_whole_tile_program_descriptor(input_tensor, output_tensor, sub_core_
     writer_ct = [CB_OUTPUT_TILES, block_tiles, out_page_bytes, 0, CB_OUTPUT_STAGING, 0, 0, 0, STAGING_ALIGN, 1]
     writer_ct += [tensor_tile_cols, w_tail, tensor_tile_rows, h_tail, out_hdr, out_face, 0]
     writer_ct += [CB_RM_MAILBOX]  # RM-only mailbox: inert here
+    writer_ct += [
+        _ep_split(
+            device,
+            output_tensor,
+            _tile_write_transfers(tensor_tiles, tensor_tile_cols, tensor_tile_rows, w_tail, h_tail),
+        )
+    ]
     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "gen_typecast_writer.cpp"),
@@ -757,6 +794,7 @@ def _create_rm_program_descriptor(input_tensor, output_tensor):
     writer_ct += [values_per_row, STAGING_ALIGN, staging_depth]
     writer_ct += [1, 0, 1, 0, 0, 0]  # TILE-only tile grid / tails / tile geometry: inert here
     writer_ct += [_row_granule(RM_WRITE_GRANULE, out_row_bytes, out_aligned), CB_RM_MAILBOX]
+    writer_ct += [1]  # TILE-only endpoint-split switch: the RM writer always splits (Perf 2)
     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "gen_typecast_writer.cpp"),

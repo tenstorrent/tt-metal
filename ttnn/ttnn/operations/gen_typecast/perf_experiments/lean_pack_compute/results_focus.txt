@@ -1,0 +1,16 @@
+order=['base', 'raw', 'pe', 'peni', 'penip'] launches=12
+LPC Q2198          tile_stream/c1/b1      base=947  raw=942(1.005x)  pe=950(0.997x)  peni=948(0.998x)  penip=927(1.022x)  bitexact=all
+LPC Q2207          tile_stream/c3/b1      base=973  raw=965(1.008x)  pe=980(0.993x)  peni=974(0.999x)  penip=962(1.012x)  bitexact=all
+LPC Q2197          tile_stream/c8/b1      base=957  raw=963(0.994x)  pe=950(1.007x)  peni=950(1.008x)  penip=946(1.012x)  bitexact=all
+LPC Q2194          tile_stream/c16/b1     base=1041  raw=1027(1.013x)  pe=1024(1.016x)  peni=1031(1.009x)  penip=1025(1.015x)  bitexact=all
+LPC Q2212          tile_stream/c40/b1     base=1146  raw=1147(0.999x)  pe=1149(0.997x)  peni=1150(0.996x)  penip=1141(1.005x)  bitexact=all
+LPC Q2218          tile_stream/c110/b4    base=7977  raw=7907(1.009x)  pe=8030(0.993x)  peni=8087(0.986x)  penip=8013(0.995x)  bitexact=all
+LPC Q2185          tile_stream/c110/b4    base=16959  raw=17144(0.989x)  pe=17066(0.994x)  peni=17007(0.997x)  penip=16926(1.002x)  bitexact=all
+order=['base', 'raw', 'pe', 'peni', 'penip'] launches=12
+LPC Q2198          tile_stream/c1/b1      base=950  raw=930(1.021x)  pe=942(1.008x)  peni=957(0.992x)  penip=925(1.026x)  bitexact=all
+LPC Q2207          tile_stream/c3/b1      base=978  raw=971(1.007x)  pe=968(1.010x)  peni=972(1.006x)  penip=957(1.022x)  bitexact=all
+LPC Q2197          tile_stream/c8/b1      base=940  raw=944(0.995x)  pe=949(0.991x)  peni=964(0.975x)  penip=946(0.994x)  bitexact=all
+LPC Q2194          tile_stream/c16/b1     base=1040  raw=1016(1.024x)  pe=1024(1.015x)  peni=1033(1.007x)  penip=1019(1.021x)  bitexact=all
+LPC Q2212          tile_stream/c40/b1     base=1147  raw=1144(1.002x)  pe=1143(1.003x)  peni=1148(0.999x)  penip=1138(1.008x)  bitexact=all
+LPC Q2218          tile_stream/c110/b4    base=7936  raw=8021(0.989x)  pe=7973(0.995x)  peni=8017(0.990x)  penip=7996(0.993x)  bitexact=all
+LPC Q2185          tile_stream/c110/b4    base=17016  raw=17145(0.992x)  pe=17107(0.995x)  peni=17105(0.995x)  penip=17047(0.998x)  bitexact=all

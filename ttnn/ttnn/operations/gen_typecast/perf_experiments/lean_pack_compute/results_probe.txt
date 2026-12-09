@@ -1,0 +1,6 @@
+order=['penip_p', 'peni_p', 'pe_p', 'raw_p', 'base_p'] launches=12
+LPC Q2198          tile_stream/c1/b1      base_p=980[lat 198/198cy]  raw_p=988(0.992x)[lat 194/194cy]  pe_p=985(0.995x)[lat 188/188cy]  peni_p=973(1.007x)[lat 183/183cy]  penip_p=983(0.997x)[lat 190/190cy]  bitexact=all
+LPC Q2207          tile_stream/c3/b1      base_p=1007[lat 199/204cy]  raw_p=1020(0.988x)[lat 197/203cy]  pe_p=1019(0.989x)[lat 189/192cy]  peni_p=1000(1.007x)[lat 185/191cy]  penip_p=1018(0.990x)[lat 192/193cy]  bitexact=all
+LPC Q2194          tile_stream/c16/b1     base_p=1067[lat 171/180cy]  raw_p=1080(0.988x)[lat 167/178cy]  pe_p=1067(0.999x)[lat 159/167cy]  peni_p=1067(0.999x)[lat 159/168cy]  penip_p=1085(0.983x)[lat 160/170cy]  bitexact=all
+LPC Q2212          tile_stream/c40/b1     base_p=1173[lat 166/176cy]  raw_p=1196(0.981x)[lat 165/181cy]  pe_p=1190(0.986x)[lat 153/163cy]  peni_p=1177(0.997x)[lat 155/164cy]  penip_p=1181(0.994x)[lat 157/166cy]  bitexact=all
+LPC Q2218          tile_stream/c110/b4    base_p=8061[lat 374/391cy]  raw_p=8054(1.001x)[lat 375/394cy]  pe_p=8078(0.998x)[lat 371/381cy]  peni_p=7937(1.016x)[lat 370/390cy]  penip_p=7864(1.025x)[lat 370/382cy]  bitexact=all

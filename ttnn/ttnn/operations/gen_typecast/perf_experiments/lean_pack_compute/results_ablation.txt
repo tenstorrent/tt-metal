@@ -1,0 +1,3 @@
+order=['base_p', 'pe_p', 'abl_nocopy_p', 'abl_nopack_p', 'abl_notile_p'] launches=12
+LPC Q2198          tile_stream/c1/b1      base_p=982[lat 199/199cy]  pe_p=979(1.003x)[lat 188/188cy]  abl_nocopy_p=836(1.174x)[lat -65/-65cy]  abl_nopack_p=958(1.026x)[lat 130/130cy]  abl_notile_p=827(1.188x)[lat -66/-66cy]  bitexact=all
+LPC Q2194          tile_stream/c16/b1     base_p=1076[lat 170/183cy]  pe_p=1073(1.002x)[lat 160/169cy]  abl_nocopy_p=890(1.209x)[lat -125/41cy]  abl_nopack_p=1056(1.019x)[lat 119/133cy]  abl_notile_p=874(1.231x)[lat -127/21cy]  bitexact=all

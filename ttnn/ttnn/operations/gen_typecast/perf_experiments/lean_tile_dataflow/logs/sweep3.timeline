@@ -1,0 +1,48 @@
+== Q2200_noep
+   NCRISC   NCRISC-KERNEL      start    878  end   1530
+   TRISC_0  TRISC-KERNEL       start    897  end   1584
+   BRISC    BRISC-KERNEL       start    984  end   2058
+== Q2200_base
+   NCRISC   NCRISC-KERNEL      start    877  end   1532
+   TRISC_0  TRISC-KERNEL       start    911  end   1592
+   BRISC    BRISC-KERNEL       start    997  end   2114
+== Q2206_noep
+   TRISC_0  TRISC-KERNEL       start   1135  end   1841
+   BRISC    BRISC-KERNEL       start   1137  end   2307
+   NCRISC   NCRISC-KERNEL      start   1140  end   1780
+== Q2206_base
+   TRISC_0  TRISC-KERNEL       start   1143  end   1837
+   NCRISC   NCRISC-KERNEL      start   1148  end   1777
+   BRISC    BRISC-KERNEL       start   1149  end   2342
+== Q2212_noep
+   TRISC_0  TRISC-KERNEL       start   1240  end   2031
+   BRISC    BRISC-KERNEL       start   1245  end   2489
+   NCRISC   NCRISC-KERNEL      start   1250  end   1975
+== Q2212_base
+   TRISC_0  TRISC-KERNEL       start   1241  end   2019
+   NCRISC   NCRISC-KERNEL      start   1242  end   1963
+   BRISC    BRISC-KERNEL       start   1245  end   2555
+== Q2221_noep
+   BRISC    BRISC-KERNEL       start   1302  end   2515
+   TRISC_0  TRISC-KERNEL       start   1312  end   2052
+   NCRISC   NCRISC-KERNEL      start   1313  end   1984
+== Q2221_base
+   NCRISC   NCRISC-KERNEL      start   1291  end   1969
+   TRISC_0  TRISC-KERNEL       start   1293  end   2035
+   BRISC    BRISC-KERNEL       start   1305  end   2558
+== Q2232_noep
+   TRISC_0  TRISC-KERNEL       start   1294  end   2045
+   BRISC    BRISC-KERNEL       start   1305  end   2506
+   NCRISC   NCRISC-KERNEL      start   1310  end   1968
+== Q2232_base
+   TRISC_0  TRISC-KERNEL       start   1296  end   2039
+   NCRISC   NCRISC-KERNEL      start   1299  end   1961
+   BRISC    BRISC-KERNEL       start   1308  end   2570
+== Q2209_noep
+   NCRISC   NCRISC-KERNEL      start    844  end   3106
+   TRISC_0  TRISC-KERNEL       start    845  end   3281
+   BRISC    BRISC-KERNEL       start    853  end   3926
+== Q2209_base
+   NCRISC   NCRISC-KERNEL      start    839  end   2976
+   TRISC_0  TRISC-KERNEL       start    847  end   3145
+   BRISC    BRISC-KERNEL       start    853  end   3900

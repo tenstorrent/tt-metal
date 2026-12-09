@@ -1,0 +1,30 @@
+--- ../../kernels/gen_typecast_writer.cpp	2026-12-09 23:32:39.161967424 +0100
++++ recommended/gen_typecast_writer.cpp	2026-12-09 23:43:49.609725581 +0100
+@@ -53,12 +53,13 @@
+
+     // out_page_bytes is the aligned page size (TILE: the tile; RM: the aligned row slot).
+     const auto output_accessor = TensorAccessor(output_args, output_addr, out_page_bytes);
+-    // Perf 2: each DRAM bank's NoC1 writes alternate between two of its NoC endpoints (raw address rewrite,
+-    // justification in gen_typecast_dram_endpoint.hpp).
+-    gen_ep::WriteEndpointSplit ep;
+-    ep.init();
+-
+     if constexpr (rm_mode) {
++        // Perf 2: each DRAM bank's NoC1 writes alternate between two of its NoC endpoints (raw address rewrite,
++        // justification in gen_typecast_dram_endpoint.hpp). RM only: on the TILE path the init loop and the
++        // per-write rewrite sit on the 1-tile serial chain (perf_experiments/lean_tile_dataflow: Q2198 945 -> 889 ns,
++        // 1-tile-per-core cells -3..-7%, Q2218 / Q2185 / P39 flat).
++        gen_ep::WriteEndpointSplit ep;
++        ep.init();
+         // start_tile / core_tiles carry start_row / core_rows here.
+         // staging_depth >= 2: block b is expanded into its own staging slot while block b-1's writes are
+         // still leaving the other slot; the flush after the expansion retires b-1 (the only block in flight),
+@@ -139,7 +140,7 @@
+                 const uint32_t page = block_start + t;
+                 gen_faces::for_live_segments<out_page_bytes, tile_hdr_bytes, face_bytes, skip_r, skip_b, Wt, Ht>(
+                     tp, [&](uint32_t off, uint32_t bytes) {
+-                        noc_async_write_one_packet(l1 + off, ep.apply(output_accessor.get_noc_addr(page, off)), bytes);
++                        noc_async_write_one_packet(l1 + off, output_accessor.get_noc_addr(page, off), bytes);
+                     });
+                 gen_faces::advance<Wt, Ht>(tp);
+                 l1 += out_page_bytes;

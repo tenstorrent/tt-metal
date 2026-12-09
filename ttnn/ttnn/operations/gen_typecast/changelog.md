@@ -522,3 +522,97 @@ Options measured, not graduated:
   `bench_r6_ab.py` (A/B bench, not collected); `tests/plugins/gen_typecast_shim.py`. Updated: test_gen_typecast.py /
   test_gen_typecast_rm.py refusal tests (sub_core_grids, rank 5, uint32 → uint8 are supported now; the refusals left are
   ttnn's own).
+
+## Perf 3 — perf tournament, round 3: the small-cell losses to stock (LA bf16 → bfloat8_b, LB bf16 → float32)
+
+Goal (user's acceptance rule): every production case at or below stock `ttnn.typecast` in device kernel time. Before
+this pass (operator table, cc700a3) the op lost 9 of 65, all ~1 µs cells with one tile per core. Every number below is
+DEVICE KERNEL DURATION, median of launches 2..12, op and stock (or op before / after) in ONE profiler session on chip 1;
+zones off in every timed run. Raw logs: `perf_experiments/_coord3/` (tables), subagent dirs below.
+
+### Measured breakdown (Step 1) and ranked bottleneck
+- Zones on (G6_TYPECAST_ZONES=1), Q2198 (1 tile, 1 core), cycles from BRISC firmware start: NCRISC kernel start 540 →
+  DRAM read issued 695, landed 1244 → writer's `cb_wait_front` returns 1414 (compute leg ~170) → write issue
+  1443..1710 → write barrier, BRISC kernel end 1968. The BRISC kernel starts at 622 but reaches its first CB wait only at
+  1084: ~460 cycles of writer setup (endpoint-split init loop included). One tile = no overlap: the chain is serial, so the
+  timeline IS the cumulative ablation (nothing hides behind anything).
+- Whole-op ablation (all three kernels stubbed at once): Q2198 82 ns, Q2212 (40 cores) 193 ns. With EMPTY kernels the
+  40-core program still shows the same first-to-last kernel start skew (1013..1236 cycles) as the full op (1006..1241):
+  **the start skew is placement / dispatch, not binary size** — this refutes the operator's inference that the 2x writer
+  binary drives the LA skew. Stock (black box, profiler core list) places LA cells column-major (40 cores = 4 full
+  columns, skew ~120..150 cycles); the op places them row-major (~210..235).
+- Ranked (no DRAM / NoC roofline applies: cases_roofline 0.005..0.22 µs, launch-bound): (1) writer tail on the serial
+  chain (setup + per-write address rewrite + ack), (2) start skew of LA (placement), (3) compute leg ~170..200 cycles,
+  (4) reader head (already minimal: NCRISC span op 435 vs stock 447 ns).
+
+### Portfolio and verdicts
+| idea | owner / dir | verdict | measured (before → after, ns) | domain |
+|---|---|---|---|---|
+| lean TILE writer: no DRAM endpoint split | subagent, `perf_experiments/lean_tile_dataflow/` | **WIN** (with a measured carve-out, below) | Q2198 952→876, 945→887, 945→889; Q2207 970→912; LA Q2197 950→905, Q2194 1032→987, Q2200 1008→983, Q2206 1058→1027, Q2221 1107→1057, Q2232 1113→1064, Q2212 1141→1104; Q2227 (L1) 565→529 | TILE writer; carve-out where writes/bank ≥ 14 |
+| — same, other trims (address table before wait, stateful writes, no last-block flush, single write spanning live faces, reader twin) | same dir | NULL | each within noise of `noep` or slower (Q2198: pre 921, state 892..902, lean 899, wspan 890) | — |
+| — posted writes | same dir | not usable | Q2198 672..680 but breaks the exit rule (no write ack before exit) | — |
+| lean compute leg for packer-only arms (raw copy+pack, push before release, skip no-op typecast init) | subagent, `perf_experiments/lean_pack_compute/` | NULL | leg 198→183 cycles at best (push-before-release, ~8 ns); kernel times flip sign between sessions (Q2198 950/939 → 942/947) | bit-exact everywhere; not graduated (gain < noise, would add a raw-LLK bypass) |
+| split writer (R1 sub-tile split) without the endpoint split | coordinator (spread of idea 1) | **WIN** | 2+2 alternating sessions: F320 1475/1472→1451/1455, F323 1385/1384→1360/1368, F324 1478/1479→1461/1452, Q2231 1003/1003→985/981, F318 1361/1367→1352/1354 | split cells (all < 14 writes/bank) |
+| column-major core placement (R1, whole-tile and split) | coordinator | NULL (mixed) | skew drops to stock's (105..139 cycles) but kernel time does not follow: stock/op over 2+2 sessions Q2197 1.057/1.058 → 1.027/1.014 (**worse**), Q2221 1.006/1.007 → 1.020/1.019, others within noise | reverted |
+| fewer cores (2 / 4 tiles per core), operator candidate 2 | coordinator | REGRESSION | Q2194 993 → 1039 / 1230, Q2206 1022 → 1119 / 1299, Q2212 1099 → 1174 / 1336, Q2232 1075 → 1141 / 1290 | — |
+
+Operator candidates:
+- **operator candidate 1 (lean whole-tile path for one tile per core): graduated in part** — the measurable component is
+  the writer's endpoint split (init loop + per-write rewrite), now off on TILE except the carve-out; reader trimming had no
+  headroom, a lean pack-thread start measured null (compute leg row above). Before → after: Q2198 954 → 881..887,
+  Q2207 977 → 909..916, LA 950..1145 → 916..1106 (table below).
+- **operator candidate 2 (fewer cores for small bf16 → bfloat8_b): not graduated — REGRESSION** — 2 tiles/core +5..10 %,
+  4 tiles/core +20..25 % (row above); the start-skew saving it targets is also not convertible into kernel time (the
+  column-major placement removes the skew and measured mixed).
+
+### What graduated, how widely, carve-out (one commit: "Perf 3: ...")
+- R1 writer (`gen_typecast_writer.cpp`, TILE branch) and R1 split writer (`gen_typecast_split_writer.cpp`): plain DRAM
+  writes are now the default; the endpoint split (Perf 2) runs only under a new compile-time switch `ep_split`. The RM
+  writer keeps it unconditionally (Perf 2's measured win). The R0 page-mode copy writer is untouched: no production cell
+  runs it, and its nearest measured regime is large RM traffic, where the split won.
+- **Carve-out, earned by a measured material regression**: the first whole-sweep after removing the split everywhere on
+  TILE showed Q2215 [8,1024,12] +34 %, Q2188 +17 %, Q2219 +15 %, Q2192 +14 % (all bf16 → fp32, several writes per bank).
+  Confirmed in 2+2 alternating sessions (with split / without): Q2192 1199/1204 → 1362/1381, Q2188 1507/1494 →
+  1775/1779, Q2219 1556/1559 → 1759/1750, Q2215 2284/2253 → 3044/3013, Q2190 4930/4886 → 5018/5008. The separator
+  across every measured cell is DRAM write transfers per bank: without the split faster up to 12.25 (Q2210 8, Q2203 8,
+  F319 8, F320 / F324 12.25), slower from 16 (Q2192 16, Q2188 30, Q2219 32, Q2215 64), flat from 128 (Q2185, Q2186,
+  Q2218). Host: `ep_split = DRAM output and writes >= EP_SPLIT_MIN_WRITES_PER_BANK (14) x num_banks`
+  (`_ep_split`, `_tile_write_transfers` count live-face segments exactly). Written as the exception (high write traffic
+  keeps the old path), so the lean path covers every small and every L1 cell.
+- Carve-out verified (HEAD vs final, 2+2 alternating sessions): Q2192 1204/1210 → 1198/1199, Q2215 2301/2288 →
+  2247/2265, Q2188 1496/1487 → 1474/1513, Q2219 1553/1547 → 1560/1550, Q2190 4961/4945 → 4904/4902; wins kept: Q2198
+  948/962 → 891/887, Q2210 1144/1154 → 1076/1086, Q2203 1224/1239 → 1187/1183, Q2212 1153/1144 → 1102/1113, F320
+  1473/1469 → 1452/1454, F324 1458/1467 → 1444/1439, Q2231 999/997 → 981/991.
+- Instrumentation: no new stage; the existing G6_ZONEs of both writers are unchanged and cover both arms of the switch.
+
+### Whole-op result: LA and LB, stock/op in three sessions (BENCH_IMPL=ab; s1 = the final 65-case sweep)
+| case | shape | stock / op ns (s1; s2; s3) | stock/op (s1; s2; s3) | before (operator) |
+|---|---|---|---|---|
+| Q2197 | [1,1,31,256] bf8b, 8 t | –; 992/919; 956/916 | ≥1.0 (sweep); 1.079; 1.044 | 0.974..1.010 |
+| Q2194 | [1,1,64,256], 16 t | 996/995; 1003/996; 1001/996 | 1.001; 1.007; 1.005 | 0.970..0.984 |
+| Q2200 | [1,1,33,256], 16 t | 997/980; 1004/973; 1004/980 | 1.017; 1.032; 1.024 | 0.980..1.002 |
+| Q2206 | [1,1,77,256], 24 t | 1044/1045; 1051/1031; 1041/1031 | 0.999; 1.019; 1.010 | 0.978..0.992 |
+| Q2221 | [1,1,100,256], 32 t | 1079/1064; 1084/1065; 1081/1067 | 1.014; 1.018; 1.013 | 0.967..0.979 |
+| Q2232 | [1,1,128,256], 32 t | 1068/1061; 1086/1073; 1070/1060 | 1.007; 1.012; 1.009 | 0.966..0.979 |
+| Q2212 | [1,1,129,256], 40 t | 1113/1106; 1115/1106; 1110/1101 | 1.006; 1.008; 1.008 | 0.965..0.973 |
+| Q2198 | [1,31,12] fp32, 1 t | –; 922/881; 921/887 | ≥1.0 (sweep); 1.047; 1.038 | 0.952..0.971 |
+| Q2207 | [1,77,12] fp32, 3 t | –; 969/909; 970/916 | ≥1.0 (sweep); 1.066; 1.059 | 0.991..1.005 |
+(s1 values for Q2197 / Q2198 / Q2207 are in `perf_experiments/_coord3/sweep_final_table.txt`, all ≥ 1.03.)
+Q2206 reads 0.999 in one session and 1.010..1.019 in the other two: parity within the 2..3 % noise band, no loss.
+The LA cells sit near parity, not below it: the remaining gap to a clear win is the row-major start skew, which the
+placement experiment showed is not convertible into kernel time here.
+
+### Guard set (no regression)
+- Full 65-case A/B vs stock with the final code (`_coord3/sweep_final_table.txt`): 64 above stock, Q2206 at 0.999 (see
+  above); min stock/op 0.999; F322 still ~12x.
+- Cross-session drift vs the operator's table reached ±3 % (Q2209 +3.6 %, P50 +3.3 %, P39 +3.1 %; Q2209 runs a kernel
+  identical to HEAD since its split stays on). Same-session HEAD vs final, 2+2 alternating: P39 16719/16999 →
+  16886/16946, P50 9127/9326 → 9141/8864, Q2209 2424/2476 → 2450/2420, Q2218 8079/8043 → 7953/7976, Q2190 4899/4862 →
+  4958/4863, P22 2255/2252 → 2222/2207, P31 4976/4993 → 4958/4984, P46 3144/3124 → 3113/3102: all within noise.
+- Golden suite: 71 passed (before and after the carve-out).
+
+### Helper bypasses — none
+No raw-LLK path was added this round. The graduated change removes a raw NoC-address rewrite (Perf 2's endpoint split,
+recorded in Perf 2's table) from the small TILE cells and narrows it to high write traffic per bank; its kernel-head
+justification in `gen_typecast_dram_endpoint.hpp` stands. The only raw-LLK candidate (push-before-release compute,
+`lean_pack_compute`) measured within noise and was not graduated.

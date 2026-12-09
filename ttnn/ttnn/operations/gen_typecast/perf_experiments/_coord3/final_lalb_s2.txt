@@ -1,0 +1,28 @@
+case      impl   progs/call launches  median_ns(launch 2..N)   min_ns   max_ns
+Q2194     stock           1       12                   1003      983     1075
+Q2194     gen             1       12                    996      973     1037
+Q2194     stock/gen = 1.007
+Q2197     stock           1       12                    992      945     1024
+Q2197     gen             1       12                    919      893     1024
+Q2197     stock/gen = 1.079
+Q2198     stock           1       12                    922      908      936
+Q2198     gen             1       12                    881      868      961
+Q2198     stock/gen = 1.047
+Q2200     stock           1       12                   1004      994     1012
+Q2200     gen             1       12                    973      969      987
+Q2200     stock/gen = 1.032
+Q2206     stock           1       12                   1051     1019     1079
+Q2206     gen             1       12                   1031     1019     1073
+Q2206     stock/gen = 1.019
+Q2207     stock           1       12                    969      960      987
+Q2207     gen             1       12                    909      900     1153
+Q2207     stock/gen = 1.066
+Q2212     stock           1       12                   1115     1098     1129
+Q2212     gen             1       12                   1106     1081     1144
+Q2212     stock/gen = 1.008
+Q2221     stock           1       12                   1084     1062     1109
+Q2221     gen             1       12                   1065     1051     1090
+Q2221     stock/gen = 1.018
+Q2232     stock           1       12                   1086     1056     1116
+Q2232     gen             1       12                   1073     1039     1127
+Q2232     stock/gen = 1.012

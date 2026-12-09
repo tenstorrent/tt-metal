@@ -1,0 +1,32 @@
+== Q2198_base
+   TRISC_0  TRISC-KERNEL       start    546  end   1220
+   NCRISC   NCRISC-KERNEL      start    552  end   1143
+   BRISC    BRISC-KERNEL       start    622  end   1823
+== Q2198_rec
+   TRISC_0  TRISC-KERNEL       start    543  end   1220
+   NCRISC   NCRISC-KERNEL      start    547  end   1143
+   BRISC    BRISC-KERNEL       start    614  end   1730
+== Q2212_base
+   TRISC_0  TRISC-KERNEL       start   1235  end   2030
+   NCRISC   NCRISC-KERNEL      start   1237  end   1970
+   BRISC    BRISC-KERNEL       start   1246  end   2559
+== Q2212_rec
+   BRISC    BRISC-KERNEL       start   1239  end   2492
+   NCRISC   NCRISC-KERNEL      start   1242  end   1970
+   TRISC_0  TRISC-KERNEL       start   1243  end   2031
+== Q2218_base
+   TRISC_0  TRISC-KERNEL       start    844  end  10898
+   NCRISC   NCRISC-KERNEL      start    847  end  10795
+   BRISC    BRISC-KERNEL       start    851  end  11485
+== Q2218_rec
+   TRISC_0  TRISC-KERNEL       start    842  end  10702
+   BRISC    BRISC-KERNEL       start    848  end  11176
+   NCRISC   NCRISC-KERNEL      start    850  end  10625
+== Q2227_base
+   NCRISC   NCRISC-KERNEL      start    534  end    852
+   TRISC_0  TRISC-KERNEL       start    543  end    926
+   BRISC    BRISC-KERNEL       start    614  end   1283
+== Q2227_rec
+   TRISC_0  TRISC-KERNEL       start    541  end    938
+   NCRISC   NCRISC-KERNEL      start    545  end    864
+   BRISC    BRISC-KERNEL       start    613  end   1252

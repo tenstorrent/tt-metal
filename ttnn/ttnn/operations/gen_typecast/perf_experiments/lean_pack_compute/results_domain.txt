@@ -1,0 +1,15 @@
+order=['peni', 'pe', 'raw', 'base'] launches=12
+LPC Q2198          tile_stream/c1/b1      base=939  raw=947(0.991x)  pe=947(0.992x)  peni=936(1.004x)  bitexact=all
+LPC Q2207          tile_stream/c3/b1      base=973  raw=970(1.004x)  pe=957(1.017x)  peni=983(0.990x)  bitexact=all
+LPC Q2213          tile_stream/c5/b1      base=983  raw=996(0.987x)  pe=985(0.998x)  peni=996(0.987x)  bitexact=all
+LPC Q2197          tile_stream/c8/b1      base=964  raw=970(0.994x)  pe=939(1.028x)  peni=945(1.020x)  bitexact=all
+LPC Q2194          tile_stream/c16/b1     base=1021  raw=1039(0.982x)  pe=1037(0.984x)  peni=1028(0.993x)  bitexact=all
+LPC Q2206          tile_stream/c24/b1     base=1073  raw=1079(0.995x)  pe=1061(1.012x)  peni=1060(1.013x)  bitexact=all
+LPC Q2212          tile_stream/c40/b1     base=1145  raw=1158(0.989x)  pe=1154(0.992x)  peni=1151(0.995x)  bitexact=all
+LPC Q2218          tile_stream/c110/b4    base=7976  raw=7954(1.003x)  pe=7936(1.005x)  peni=7961(1.002x)  bitexact=all
+LPC Q2185          tile_stream/c110/b4    base=17218  raw=17187(1.002x)  pe=17035(1.011x)  peni=16945(1.016x)  bitexact=all
+LPC S_f32_bf16     tile_split/c70/b2      base=1413  raw=1415(0.999x)  pe=1397(1.012x)  peni=1407(1.005x)  bitexact=all
+LPC S_bf16_i32     tile_split/c76/b1      base=1179  raw=1187(0.993x)  pe=1172(1.006x)  peni=1179(1.000x)  bitexact=all
+LPC S_i32_bf16     tile_split/c38/b1      base=1154  raw=1156(0.999x)  pe=1144(1.009x)  peni=1145(1.008x)  bitexact=all
+LPC S_f32_bf8b     tile_stream/c40/b1     base=1342  raw=1363(0.985x)  pe=1354(0.991x)  peni=1346(0.997x)  bitexact=all
+LPC S_bf16_i32_1t  tile_split/c2/b1       base=976  raw=986(0.990x)  pe=970(1.006x)  peni=971(1.005x)  bitexact=all

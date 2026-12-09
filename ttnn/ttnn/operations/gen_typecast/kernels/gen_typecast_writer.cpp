@@ -45,7 +45,11 @@ void kernel_main() {
     // single-packet write of the row's leading granule per row; the rest of the slot is padding, untouched).
     constexpr uint32_t wr_granule = get_compile_time_arg_val(16);
     constexpr uint32_t cb_rm_mailbox = get_compile_time_arg_val(17);  // RM only (TILE: inert)
-    constexpr auto output_args = TensorAccessorArgs<18>();
+    // TILE only: 1 = alternate DRAM endpoints (Perf 2 split, gen_typecast_dram_endpoint.hpp), 0 = plain writes. The
+    // host sets it from the program's DRAM write transfers per bank (EP_SPLIT_MIN_WRITES_PER_BANK, Perf 3); RM:
+    // always 1.
+    constexpr uint32_t ep_split = get_compile_time_arg_val(18);
+    constexpr auto output_args = TensorAccessorArgs<19>();
 
     const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t start_tile = get_arg_val<uint32_t>(0);
@@ -54,9 +58,20 @@ void kernel_main() {
     // out_page_bytes is the aligned page size (TILE: the tile; RM: the aligned row slot).
     const auto output_accessor = TensorAccessor(output_args, output_addr, out_page_bytes);
     // Perf 2: each DRAM bank's NoC1 writes alternate between two of its NoC endpoints (raw address rewrite,
-    // justification in gen_typecast_dram_endpoint.hpp).
+    // justification in gen_typecast_dram_endpoint.hpp). RM: always. TILE: only with ep_split (Perf 3,
+    // perf_experiments/lean_tile_dataflow): on a small cast the init loop and the per-write rewrite sit on the serial
+    // chain (Q2198 955 -> 884 ns without), and the split pays only when many writes queue at each bank.
     gen_ep::WriteEndpointSplit ep;
-    ep.init();
+    if constexpr (rm_mode || ep_split) {
+        ep.init();
+    }
+    auto tile_dst = [&](uint64_t a) {
+        if constexpr (ep_split) {
+            return ep.apply(a);
+        } else {
+            return a;
+        }
+    };
 
     if constexpr (rm_mode) {
         // start_tile / core_tiles carry start_row / core_rows here.
@@ -139,7 +154,7 @@ void kernel_main() {
                 const uint32_t page = block_start + t;
                 gen_faces::for_live_segments<out_page_bytes, tile_hdr_bytes, face_bytes, skip_r, skip_b, Wt, Ht>(
                     tp, [&](uint32_t off, uint32_t bytes) {
-                        noc_async_write_one_packet(l1 + off, ep.apply(output_accessor.get_noc_addr(page, off)), bytes);
+                        noc_async_write_one_packet(l1 + off, tile_dst(output_accessor.get_noc_addr(page, off)), bytes);
                     });
                 gen_faces::advance<Wt, Ht>(tp);
                 l1 += out_page_bytes;
