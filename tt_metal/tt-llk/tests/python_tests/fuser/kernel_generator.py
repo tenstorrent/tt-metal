@@ -122,7 +122,7 @@ def _sfpu_kernel(config: FuserConfig) -> str:
     for op in config.pipeline:
         for _, node in op._get_sfpu_nodes():
             headers.update(node.get_headers())
-    if config.global_config.skip_math_init:
+    if config.global_config.skip_sfpu:
         headers.discard("sfpu_operations_quasar.h")
     calls = sfpu_common.hw_configure_sfpu(config.global_config)
     calls += "".join(

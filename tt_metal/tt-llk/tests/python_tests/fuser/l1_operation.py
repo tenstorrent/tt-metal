@@ -265,7 +265,8 @@ class L1Operation:
                     if not hoist:
                         body += cu.fpu_uninit(self, config, block)
                 elif isinstance(cu, SfpuNode) and config.sfpu_on_trisc3:
-                    body += sfpu_common.sfpu_lend_dest("MATH")
+                    if not config.skip_sync:
+                        body += sfpu_common.sfpu_lend_dest("MATH")
                 elif isinstance(cu, SfpuNode):
                     body += cu.sfpu_init(self, config, block)
                     body += planned.plan(cu, "sfpu").emit_calls(
@@ -292,23 +293,27 @@ class L1Operation:
 
     def sfpu(self, config: "GlobalConfig", blocks: List[PlannedBlock]) -> str:
         code = f"// Operation {self.stage_id}: SFPU\n"
-        nodes = self._get_sfpu_nodes() if config.sfpu_on_trisc3 else []
-
+        nodes = (
+            self._get_sfpu_nodes()
+            if config.sfpu_on_trisc3 and not config.skip_sfpu
+            else []
+        )
         code += self._zone(config, "INIT", "")
 
         def batch_body(planned: PlannedBlock, constants):
             body = ""
             for lender, node in nodes:
                 block = planned.block_for(node)
-                node_body = node.sfpu_init(self, config, block)
-                node_body += planned.plan(node, "sfpu").emit_calls(
+                body += node.sfpu_init(self, config, block)
+                if not config.skip_sync:
+                    body += sfpu_common.sfpu_wait_for_dest_available(lender)
+                body += planned.plan(node, "sfpu").emit_calls(
                     constants,
                     partial(node.sfpu_call, self, config, block),
                 )
-                node_body += node.sfpu_uninit(self, config, block)
-                body += sfpu_common.sfpu_wait_for_dest_available(lender)
-                body += node_body
-                body += sfpu_common.sfpu_section_done(lender)
+                body += node.sfpu_uninit(self, config, block)
+                if not config.skip_sync:
+                    body += sfpu_common.sfpu_section_done(lender)
             return body
 
         code += self._zone_loop(
@@ -344,7 +349,8 @@ class L1Operation:
             for pack_node in self.pack_nodes:
                 block = planned.block_for(pack_node)
                 if isinstance(pack_node, SfpuNode) and config.sfpu_on_trisc3:
-                    body += sfpu_common.sfpu_lend_dest("PACK")
+                    if not config.skip_sync:
+                        body += sfpu_common.sfpu_lend_dest("PACK")
                     prev_was_pack = False
                 elif isinstance(pack_node, SfpuNode):
                     if prev_was_pack:
