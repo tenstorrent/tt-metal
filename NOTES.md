@@ -1,3 +1,42 @@
+# Task 1626 notes (attention-only HiFi4 on a first + last stream clip)
+
+All times EST (America/Toronto). Task 1592's notes follow below, unchanged.
+
+## State (04:35 12-09)
+- Drivers in `tt-project/t1626/` (copies of task 1592's, changed): `drive_t1626.py` (condition rows, keyframe anchors
+  and forwards per latent, so the stream latent decodes as its job does: full rows with 2016 condition rows,
+  `_set_decode_tile_overlap(None, ("first","last"), 72, 48, 84, 4)`, fidelity through `_decoder_fidelity(anchors)`
+  under `H3_VAE_DECODER_MM_FIDELITY=off|attn`), `job1626.sh` (honours the tree's BUILD file), `chain1626.sh <lane>`
+  (occupancy check, `ttp lock yyz2-<lane>`, job of at most 570 s, resend on exit 7, copy of records and of
+  `st-off.yuv`/`st-attn.yuv` with a crc32 check, then `rows1626.py`), `rows1626.py` (stream-clip rows and stack video).
+  A stable copy runs from `/home/smarton/fasth3/data/t1626/drivers/`.
+- Lane: yyz2-d30u08 (`/mnt/raid/smarton/fasth3-d30u08`), which already has `tree-2b2e9aef9905` (BUILD a29b7b89691c)
+  and `in/t1592/m10.npy`. Staged by this task: `in/t1626/{drive_t1626.py,job1626.sh,st.npy}`, `tasks/t1626.env`.
+- Latent: `/home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-10s-c4-s42.lat.npy` (sha256 ccac0a414b923dd6...,
+  (74592, 96) float16 = 2016 condition rows + 72 x 1008; Mystic first + last, case 4, seed 42, 10 s, 4 forwards).
+- Plan of the one job: `st:off:1,st:attn:1,st:off:4:a,st:attn:4:a,st:attn:4:b,st:off:4:b,m10:off:4:x,m10:attn:4:x`
+  (untagged arms keep the yuv; blocks a and b give the seconds, first decode of each block dropped; the m10 pair is
+  the same-job cross-check against task 1592's +0.09-0.10 s).
+
+## Rows design, fixed before any measure was read
+- Scene (gridded keyframes in `/home/smarton/fasth3/data/t1626/look/`): plant shelves left, hedgehog, hose reel,
+  rabbit, window top right; no sign text. Windows (x0, y0, size): fur (336, 384, 192), hose (672, 384, 192),
+  leaves (96, 384, 192), bg (816, 96, 192). Fine detail = fur, hose; background = leaves, bg.
+- Verdict: fine-detail flicker attn <= off; background flicker attn <= off x 1.005; |luma difference| <= 0.5;
+  last frame's mean abs difference to the last picture attn <= off x 1.005. Sharpness, frames 0/8/24/120/242 and the
+  241-to-242 step are reported, not judged.
+- Step 3 only if the verdict holds and attn adds at most 0.15 s to the stream decode.
+
+## Next step
+- Chain: `ttp detach chain1626 ... chain1626.sh d30u08`; results in `/home/smarton/fasth3/data/t1626/d30u08/out/dec1626/`
+  (`*.json`, `chain/rows.log`), rows in `/home/smarton/fasth3/private/mystic-ref/decode-1626/d30u08/rows/stream-clip.json`,
+  stack video `.../diff/t1626-st-attn-stack.mp4`.
+- Then: read bytes, rows, seconds (with load); if they hold, land branch from origin/ltx-rt: `policy.vae_decoder_own_fidelity`
+  (only `off` keeps each op's own), tests, `ttp checks --target origin/ltx-rt`, ponytail review, `ttp push`, landed note,
+  `fasth3-gap-row vae-decode`, note to sulphur, `ttp obligation receipt o569`.
+
+---
+
 # Task 1592 notes (H3 VAE decoder: HiFi4 on the attention only)
 
 All times EST (America/Toronto).
