@@ -28,8 +28,8 @@ void bind_narrow(nb::module_& mod) {
             * For ROW_MAJOR DRAM INTERLEAVED tensors, narrow is not supported on the last dimension.
             * For L1 sharded tensors, narrow is supported only when the narrowed region consists of complete
               full shards, or spans multiple shards with the same page offset. ND-sharded tensors are not supported.
-            * For ROW_MAJOR L1 sharded tensors, narrow on the last dimension must select full shards, and
-              ``start * element_size`` must be aligned to the buffer alignment (16 bytes for L1).
+            * For ROW_MAJOR L1 sharded tensors, narrow on the last dimension must select full shards, since each
+              page holds a full shard row.
             * ``start`` and ``length`` are bounds-checked against the logical shape, not the tile-padded shape, so
               the window must lie within the logical size of ``dim`` (same as `torch.narrow`).
             * For TILE_LAYOUT, ``start`` and ``length`` on the height or width dimension must be multiples of 32.

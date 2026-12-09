@@ -324,13 +324,21 @@ def test_narrow_rejects_window_into_tile_padding(input_shape, dim, start, length
 
 @pytest.mark.parametrize(
     "dtype, shard_width",
-    [(ttnn.uint8, 16), (ttnn.bfloat16, 8), (ttnn.float32, 4)],
-    ids=["uint8", "bfloat16", "float32"],
+    [
+        (ttnn.uint8, 16),
+        (ttnn.bfloat16, 8),
+        (ttnn.float32, 4),
+        # shards narrower than the 16-byte L1 alignment
+        (ttnn.uint8, 8),
+        (ttnn.bfloat16, 4),
+        (ttnn.float32, 2),
+    ],
+    ids=["uint8", "bfloat16", "float32", "uint8_8b_shard", "bfloat16_8b_shard", "float32_8b_shard"],
 )
 @pytest.mark.parametrize("start_shard, num_shards", [(1, 1), (2, 1), (4, 2)])
-def test_narrow_row_major_width_sharded_byte_aligned_start(dtype, shard_width, start_shard, num_shards, device):
-    # Regression for #68326: start is in elements, the buffer alignment is in bytes.
-    # Every shard here is 16 bytes wide, so each start below is 16-byte aligned for all dtypes.
+def test_narrow_row_major_width_sharded_full_shards(dtype, shard_width, start_shard, num_shards, device):
+    # Regression for #68326: a window of whole shards works for any dtype, including shards narrower than the
+    # 16-byte L1 alignment. The base address is unchanged, so start * element_size is never used as an address offset.
     input_shape = (1, 1, 32, 8 * shard_width)
     start = start_shard * shard_width
     length = num_shards * shard_width
@@ -444,7 +452,7 @@ def _l1_sharded_memory_config(memory_layout, shard_shape):
             8,
             ttnn.ROW_MAJOR_LAYOUT,
             _l1_sharded_memory_config(ttnn.TensorMemoryLayout.WIDTH_SHARDED, (32, 8)),
-            "aligned to buffer alignment",
+            "ROW_MAJOR L1 sharded tensor only supports full shards",
         ),
     ],
     ids=[
@@ -455,7 +463,7 @@ def _l1_sharded_memory_config(memory_layout, shard_shape):
         "dram_tile_rank1",
         "l1_nd_sharded",
         "l1_height_sharded_rm_width_inside_shard",
-        "l1_width_sharded_rm_unaligned_start",
+        "l1_width_sharded_rm_partial_shard",
     ],
 )
 def test_narrow_rejects_unsupported_input(

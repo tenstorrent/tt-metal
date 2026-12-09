@@ -81,7 +81,6 @@ ttnn::Tensor narrow(
         tt::constants::TILE_HEIGHT,
         start,
         length);
-    // Checked before the byte-alignment check below, so an unaligned start still reports this restriction.
     TT_FATAL(
         input_tensor.layout() != ttnn::ROW_MAJOR_LAYOUT || !narrow_width ||
             input_tensor.memory_config().buffer_type() != ttnn::BufferType::DRAM ||
@@ -90,16 +89,6 @@ ttnn::Tensor narrow(
         "holds a full row. Got dimension {} of a rank-{} tensor.",
         dim,
         input_tensor_shape.size());
-    const uint64_t start_bytes = static_cast<uint64_t>(start) * input_tensor.element_size();
-    TT_FATAL(
-        input_tensor.layout() != ttnn::ROW_MAJOR_LAYOUT || !narrow_width || start_bytes % buffer->alignment() == 0,
-        "Narrowing on width for ROW_MAJOR layout requires the start byte offset ({} = start {} * element size {}) "
-        "to be aligned to buffer alignment ({} bytes)",
-        start_bytes,
-        start,
-        input_tensor.element_size(),
-        buffer->alignment());
-
     // Update global config for narrowed tensor. Only replicated MeshBuffers are supported:
     // replicated_config() fails for one created with the deprecated ShardedBufferConfig.
     tt::tt_metal::distributed::ReplicatedBufferConfig narrowed_global_config =
