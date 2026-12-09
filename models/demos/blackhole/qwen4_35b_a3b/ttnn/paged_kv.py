@@ -64,15 +64,14 @@ def from_options(o) -> "PagedKV":
     if seeds is not None and len(seeds) != 2:
         raise ValueError(f"{SHUFFLE_ENV} is 's0,s1' (one seed per DP pair), got {shuffle!r}")
     h = pair_users(o.live, o.mtp_pair_users)
+    # P3h: QWEN4_PREFIX_CACHE=1 shares pages by id (refcounts); off = the P1 pool
     return PagedKV(
         h,
         chain_pool_users(o.users // 4, h),
         o.context + 128,
         pages_per_pair=int(pages) if pages else None,
         shuffle_seeds=seeds,
-        pool_cls=SharedPairPool
-        if prefix_enabled()
-        else PairPool,  # P3h: QWEN4_PREFIX_CACHE=1 shares pages by id (refcounts); off = the P1 pool
+        pool_cls=SharedPairPool if prefix_enabled() else PairPool,
     )
 
 

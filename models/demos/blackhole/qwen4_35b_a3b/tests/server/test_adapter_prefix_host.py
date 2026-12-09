@@ -476,6 +476,24 @@ def test_warmup_style_prefills_without_a_handle_never_enter_the_cache():
     idle(a, pg)
 
 
+def test_warmup_prepares_the_record_store_once_after_the_last_warmup_prefill():
+    a, model, drv, pg = make()
+    ev, reset = [], model.reset_state
+    a.prefix.store.prepare = lambda: ev.append(("prepare", len(drv.log)))
+    model.reset_state = lambda: (ev.append("reset"), reset())[1]
+    a.warmup_model_prefill()
+    assert len(drv.log) > 10 and ev == [
+        ("prepare", len(drv.log)),
+        "reset",
+    ]  # after the last prefill, before the whole-batch reset
+    assert a.prefix.S["requests"] == 0 and all(
+        not i.nodes for i in a.prefix.idx
+    )  # warmup prompts never enter the cache
+    a.warmup_model_prefill()
+    assert len(ev) == 2  # once
+    idle(a, pg)
+
+
 # ------------------------------------------------------------------------------------------------------------------------ two phases, ordering
 
 

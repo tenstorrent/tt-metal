@@ -353,6 +353,7 @@ class Qwen4MTPForCausalLM:
             os.environ.get("QWEN4_PF_MASK_CHUNKS", "256,128 (default)"),
         )
         driver, io = entry.attach(model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=4096, max_ctx=context)
+        prefix = cls._make_prefix(model, driver, context) if prefix_enabled() else None
         return cls(
             model,
             driver,
@@ -362,6 +363,24 @@ class Qwen4MTPForCausalLM:
             mrope=_uses_mrope(hf_config),
             ms_cls=msl.MeshSlices,
             vision=cls._make_vision(mesh),
+            prefix=prefix,
+        )
+
+    @staticmethod
+    def _make_prefix(model, driver, context):
+        """QWEN4_PREFIX_CACHE=1: shared pages of the model's own PagedKV + ``QWEN4_PREFIX_RECORD_SLOTS`` (197) device records of the SP4 backend's carries on the cold plan's chunk grid.  The slots are allocated at the warmup
+        (``DeviceRecordStore.prepare``, before any capture).  Not called by the host tests."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver as drv
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill.records import DeviceRecordStore
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.prefix_cache import PrefixCache
+
+        paged = getattr(model, "paged", None)
+        if paged is None:
+            raise ValueError("QWEN4_PREFIX_CACHE=1 needs QWEN4_PAGED_KV=1 (no paged KV on this build)")
+        slots = int(os.environ.get("QWEN4_PREFIX_RECORD_SLOTS", "197"))
+        salt = f"{os.environ.get('QWEN4_WEIGHTS_ROOT', DEFAULT_ROOT)}|{context}".encode()
+        return PrefixCache(
+            paged, salt, arena_slots=slots, store=DeviceRecordStore(driver.backend, slots), grid=drv.grid_chunk(4096)
         )
 
     # ------------------------------------------------------------------------------------------------------------------ instance
@@ -462,6 +481,8 @@ class Qwen4MTPForCausalLM:
                 logger.info(
                     "[qwen4] warmup prefill lane %d n=%d: %.2f s (#%d)", lane, n, time.perf_counter() - t1, done
                 )
+        if self.prefix is not None and hasattr(self.prefix.store, "prepare"):
+            self.prefix.store.prepare()  # P3h-4: the record slots (shapes of the last warmup prefill's carries) + one snapshot / restore round trip, before any trace capture (D-177)
         self.model.reset_state()  # whole batch: allowed here, nothing is live (also zeroes the MTP draft layer)
         self._sync()
         self._warmed_prefill = True
