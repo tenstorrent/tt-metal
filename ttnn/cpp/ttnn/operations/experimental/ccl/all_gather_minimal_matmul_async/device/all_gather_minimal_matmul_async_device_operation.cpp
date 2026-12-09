@@ -227,14 +227,6 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
     // Device/storage checks, repeated on every cache hit.
     validate_operands_on_device(tensor_args);
 
-    if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*act_tensor.device()))) {
-        TT_FATAL(
-            !tensor_args.persistent_weight_buffer.has_value(),
-            "all_gather_minimal_matmul_async: FSDP is not ported to Fabric2D");
-        TT_FATAL(
-            !attributes.use_mcast || !attributes.transpose_core_grid.value_or(attributes.force_transpose),
-            "all_gather_minimal_matmul_async: use_mcast on the transposed grid is not ported to Fabric2D");
-    }
     TT_FATAL(
         !(attributes.use_mcast && tensor_args.persistent_weight_buffer.has_value()),
         "all_gather_minimal_matmul_async: use_mcast is not ported to FSDP");
@@ -297,6 +289,14 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
     TT_FATAL(K == K_w, "all_gather_minimal_matmul_async inner dimensions must match, got K={} and K_w={}", K, K_w);
     TT_FATAL(M > 0 && K > 0 && N > 0, "all_gather_minimal_matmul_async dimensions must be positive");
     validate_rows(attributes, tensor_args);
+    // The orientation and grid the program will use (as in compute_program_hash).
+    const AgmmLayout layout = agmm_layout(attributes, tensor_args);
+    TT_FATAL(
+        !layout.fabric_2d || !tensor_args.persistent_weight_buffer.has_value(),
+        "all_gather_minimal_matmul_async: FSDP is not ported to Fabric2D");
+    TT_FATAL(
+        !attributes.use_mcast || !layout.fabric_2d || !layout.transposed,
+        "all_gather_minimal_matmul_async: use_mcast on the transposed grid is not ported to Fabric2D");
 
     if (gather_in1) {
         TT_FATAL(
@@ -304,11 +304,7 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
                 !tensor_args.fused_ternary_input_a.has_value() && !tensor_args.fused_ternary_input_b.has_value() &&
                 !attributes.fuse_swiglu && !attributes.fused_activation.has_value() && attributes.chunks == 1 &&
                 attributes.chunk_sizes.empty() && !attributes.fsdp_cluster_axis.has_value() && !attributes.use_mcast &&
-                !resolve_transpose_core_grid(
-                    attributes,
-                    agmm_m(attributes, act_tensor),
-                    agmm_n(attributes, weight_tensor),
-                    *act_tensor.device()),
+                !layout.transposed,
             "all_gather_minimal_matmul_async gather_in1 does not support a bias, addcmul, SwiGLU, an activation, "
             "chunks, FSDP fusion, use_mcast or the transposed core grid.");
     }
@@ -568,8 +564,6 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
     }
 
     if (attributes.swiglu_last_chunk) {
-        // The grouped N split's layout, on the grid and blocks the program will use (as in compute_program_hash).
-        const AgmmLayout layout = agmm_layout(attributes, tensor_args);
         agmm_grouped_n_split(
             attributes.chunk_sizes,
             layout.transposed,

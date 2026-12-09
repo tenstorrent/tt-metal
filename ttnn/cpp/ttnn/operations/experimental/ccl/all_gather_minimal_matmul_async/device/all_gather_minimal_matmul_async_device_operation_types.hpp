@@ -55,10 +55,10 @@ struct AllGatherMinimalMatmulAsyncParams {
     // fused_activation / ternary.
     bool fuse_swiglu = false;
 
-    // Core-grid orientation: nullopt keeps the legacy `force_transpose || M > N` rule, a value pins it
-    // so the program (and its cache entry) does not depend on M. Neither this nor force_transpose is in
-    // attribute_values(): the program hash keys on the resolved orientation (resolve_transpose_core_grid),
-    // so a pinned and an unpinned call that resolve alike share one program.
+    // Core-grid orientation: nullopt keeps the legacy `force_transpose || M > N` rule (`force_transpose` alone on
+    // Fabric2D), a value pins it so the program (and its cache entry) does not depend on M. Neither this nor
+    // force_transpose is in attribute_values(): the program hash keys on the resolved orientation
+    // (resolve_transpose_core_grid), so a pinned and an unpinned call that resolve alike share one program.
     std::optional<bool> transpose_core_grid;
 
     // Input blocks reach their whole row or column of the matmul grid in one NoC multicast instead of a core-to-core

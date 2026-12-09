@@ -149,7 +149,8 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
 
         transpose_core_grid : Optional[bool], default: None
             Pins the core-grid orientation: True transposes (M on grid.x), False does not (M on grid.y).
-            None keeps the `force_transpose or M > N` rule. Pin it when the same program must serve
+            None keeps the `force_transpose or M > N` rule (`force_transpose` alone on Fabric2D, which keeps
+            the untransposed grid unless asked). Pin it when the same program must serve
             several row counts M: the program cache ignores M, so a pinned orientation keeps one
             cache entry per layer while the rule would re-orient (and rebuild) once M crosses N.
 

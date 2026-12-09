@@ -384,6 +384,12 @@ _GATHER_IN1 = dict(
     [
         pytest.param(_TRANSPOSED, id="ring_tp"),
         pytest.param(dict(_TRANSPOSED, K=1024), id="ring_tp_one_k_block_per_device"),
+        # M goes over the 12 core columns here. 23 tiles: the last core column's output rows are past the tensor.
+        pytest.param(dict(_TRANSPOSED, rows_per_device=23 * 32), id="ring_tp_partial_m_block"),
+        # 4 rows per core: two output blocks per core.
+        pytest.param(dict(_TRANSPOSED, rows_per_device=12 * 4 * 32), id="ring_tp_two_m_blocks"),
+        # 3 rows per core: a 2-row block, then a 1-row block.
+        pytest.param(dict(_TRANSPOSED, rows_per_device=12 * 3 * 32), id="ring_tp_short_last_m_block"),
         pytest.param(dict(_TRANSPOSED, gelu=True), id="ring_tp_fused_gelu"),
         pytest.param(dict(_TRANSPOSED, gather_axis=0, n_per_device=9 * 20 * 32, N_block=20), id="ring_sp_8"),
         # Pinned by transpose_core_grid instead of force_transpose.
@@ -392,10 +398,25 @@ _GATHER_IN1 = dict(
         ),
         # transpose_core_grid=False wins over force_transpose: the untransposed grid, with use_mcast (_run's default).
         pytest.param(dict(_KDA, force_transpose=True, transpose_core_grid=False), id="explicit_untransposed_mcast"),
+        # M > N, unpinned, with use_mcast: Fabric2D does not pick the transposed grid on its own.
+        pytest.param(
+            dict(_KDA, K=1024, rows_per_device=1280, n_per_device=11 * 2 * 32, N_block=2, subblock_w=2),
+            id="m_gt_n_untransposed_mcast",
+        ),
     ],
 )
 def test_all_gather_minimal_matmul_fabric2d_transposed(mesh_device, case):
     _run(mesh_device, **case)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "SP8xTP4-torus-xy")], indirect=True
+)
+def test_all_gather_minimal_matmul_fabric2d_transposed_row_count_cache(mesh_device):
+    # As test_all_gather_minimal_matmul_fabric2d_row_count_cache, with M over the 12 core columns: one 2-row M block
+    # per core up to 768 rows per device.
+    mesh_device.clear_program_cache()
+    assert _run(mesh_device, **dict(_TRANSPOSED, K=1024, rows_per_call=[768, 1536, 736, 1152, 768])) == 2
 
 
 @pytest.mark.parametrize(
