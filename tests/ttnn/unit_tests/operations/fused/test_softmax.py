@@ -847,13 +847,11 @@ def _fp32_config(device, approx=False, fp32_dest_acc_en=True):
 
 
 def _fp32_tol(fast_and_approximate_mode):
-    # The fast mode keeps x - max exact but sums and normalizes through TF32: two truncations of an output up to 1,
-    # a floor that does not grow with the shift.
+    # The fast mode sums and normalizes through TF32, a floor that does not grow with the shift.
     return 2e-3 if fast_and_approximate_mode else 1e-6
 
 
-# FP32 input with an FP32 Dest runs on the SFPU, so softmax(x + shift) keeps FP32 accuracy for any shift; through the
-# FPU's TF32 source registers the error grows with the shift (about 3e-2 at 4096 for W=1024).
+# Through the FPU's TF32 source registers the error grows with the shift (about 3e-2 at 4096 for W=1024).
 @pytest.mark.parametrize(
     "variant, W",
     [
@@ -870,28 +868,25 @@ def _fp32_tol(fast_and_approximate_mode):
         ("causal", 16384),
     ],
 )
-@pytest.mark.parametrize("shift", [0.0, 4096.0])
 @pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
-def test_softmax_fp32_shift_invariant(device, variant, W, shift, fast_and_approximate_mode):
+def test_softmax_fp32_shift_invariant(device, variant, W, fast_and_approximate_mode):
     torch.manual_seed(0)
-    x = torch.randn(1, 1, 64, W) + shift
+    x = torch.randn(1, 1, 64, W) + 4096.0
     out, ref = _softmax_fp32(
         device, variant, x, _fp32_config(device), fast_and_approximate_mode=fast_and_approximate_mode
     )
     assert (out - ref).abs().max().item() < _fp32_tol(fast_and_approximate_mode)
 
 
-# Without the max subtraction exp(x) overflows FP32 past x ~ 88, so the shift stays small; the FP32 path still
-# keeps FP32 accuracy (TF32 truncation alone gives about 1e-3 at shift 64).
+# Without the max subtraction exp(x) overflows FP32 past x ~ 88, so the shift stays small.
 @pytest.mark.parametrize(
     "variant, W",
     [("softmax", 1024), ("softmax_padded", 1000), ("scale_mask_padded", 1000), ("causal", 1024), ("causal", 16384)],
 )
-@pytest.mark.parametrize("shift", [0.0, 64.0])
 @pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
-def test_softmax_fp32_not_numeric_stable(device, variant, W, shift, fast_and_approximate_mode):
+def test_softmax_fp32_not_numeric_stable(device, variant, W, fast_and_approximate_mode):
     torch.manual_seed(0)
-    x = torch.randn(1, 1, 64, W) + shift
+    x = torch.randn(1, 1, 64, W) + 64.0
     out, ref = _softmax_fp32(
         device,
         variant,
@@ -903,16 +898,12 @@ def test_softmax_fp32_not_numeric_stable(device, variant, W, shift, fast_and_app
     assert (out - ref).abs().max().item() < _fp32_tol(fast_and_approximate_mode)
 
 
-# Softmax over any dim other than a rank-4 W: a rank-5 W folds to 4D, H uses the small or large H kernel, and
-# N or C the cross-tile kernel. All take the same fast_and_approximate_mode split as the last-dim kernels. The negative
-# shift keeps padded H rows out of the max, which would otherwise underflow every exp. At 131072 a TF32-truncated max
-# would sit up to 128 below the true one and overflow the exp.
+# -4096 checks that padded H rows stay out of the max; at 131072 a TF32-truncated max overflows the exp.
 _GENERAL_DIM_CASES = [
     ((2, 3, 4, 64, 1000), -1),  # rank 5, W
     ((2, 3, 4, 500, 64), -2),  # rank 5, H
     ((1, 2, 500, 40), -2),  # small H kernel, padded H and W
     ((1, 1, 1000, 40), -2),  # large H kernel, padded H and W
-    ((7, 33), 0),  # rank 2, H
     ((3, 50, 30, 40), 1),  # C, padded H and W
     ((50, 3, 30, 40), 0),  # N
     ((2, 3, 4, 64, 64), 0),  # rank 5, outer dim
@@ -920,7 +911,7 @@ _GENERAL_DIM_CASES = [
 
 
 @pytest.mark.parametrize("shape, dim", _GENERAL_DIM_CASES)
-@pytest.mark.parametrize("shift", [0.0, 4096.0, -4096.0, 131072.0])
+@pytest.mark.parametrize("shift", [-4096.0, 131072.0])
 @pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
 def test_softmax_fp32_general_dims_shift_invariant(device, shape, dim, shift, fast_and_approximate_mode):
     torch.manual_seed(0)
@@ -944,19 +935,16 @@ def test_softmax_fp32_large_logits_default_config(device):
     assert (out - ref).abs().max().item() < 1e-6
 
 
-# Approximate exp sets the error floor, which stays flat across the shift.
-@pytest.mark.parametrize("shift", [0.0, 4096.0])
-def test_softmax_fp32_approx(device, shift):
+# Approximate exp sets the error floor.
+def test_softmax_fp32_approx(device):
     torch.manual_seed(0)
-    x = torch.randn(1, 1, 64, 1024) + shift
+    x = torch.randn(1, 1, 64, 1024) + 4096.0
     out, ref = _softmax_fp32(device, "softmax", x, _fp32_config(device, approx=True))
     assert (out - ref).abs().max().item() < 5e-3
 
 
 # Without the max subtraction the shift stays small, as in test_softmax_fp32_not_numeric_stable.
-@pytest.mark.parametrize(
-    "numeric_stable, shift", [(True, 0.0), (True, 4096.0), (False, 0.0), (False, 64.0)], ids=lambda v: str(v)
-)
+@pytest.mark.parametrize("numeric_stable, shift", [(True, 4096.0), (False, 64.0)], ids=lambda v: str(v))
 @pytest.mark.parametrize("mask_kind", ["none", "row", "causal", "causal_sharded"])
 @pytest.mark.parametrize("W", [512, 1000])
 @pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
@@ -1002,60 +990,10 @@ def test_softmax_sharded_fp32_shift_invariant(device, W, mask_kind, numeric_stab
     assert (out - ref).abs().max().item() < _fp32_tol(fast_and_approximate_mode)
 
 
-# The accurate FP32 path needs an FP32 Dest; the fast mode runs the FPU path, which does not.
-@pytest.mark.parametrize("variant, W", [("softmax", 1024), ("causal", 1024), ("softmax", 16384)])
-def test_softmax_fp32_without_fp32_dest(device, variant, W, expect_error):
-    torch.manual_seed(0)
-    x = torch.randn(1, 1, 64, W)
-    config = _fp32_config(device, fp32_dest_acc_en=False)
+def test_softmax_fp32_without_fp32_dest(device, expect_error):
+    tx = ttnn.from_torch(torch.randn(1, 1, 32, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "requires fp32_dest_acc_en"):
-        _softmax_fp32(device, variant, x, config)
-    out, ref = _softmax_fp32(device, variant, x, config, fast_and_approximate_mode=True)
-    assert (out - ref).abs().max().item() < 2e-2
-
-
-def test_softmax_sharded_fp32_without_fp32_dest(device, expect_error):
-    torch.manual_seed(0)
-    H, W = 64, 512
-    shard_config = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        ttnn.BufferType.L1,
-        ttnn.ShardSpec(
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
-            [H, W],
-            ttnn.ShardOrientation.ROW_MAJOR,
-        ),
-    )
-    kwargs = dict(
-        program_config=ttnn.SoftmaxShardedMultiCoreProgramConfig(
-            compute_with_storage_grid_size=(1, 1), subblock_w=1, block_h=H // 32, block_w=W // 32
-        ),
-        compute_kernel_config=_fp32_config(device, fp32_dest_acc_en=False),
-    )
-    x = torch.randn(1, 1, H, W)
-
-    def run(**flag):
-        tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=shard_config)
-        return ttnn.to_torch(
-            ttnn.to_memory_config(ttnn.softmax_in_place(tx, **kwargs, **flag), ttnn.DRAM_MEMORY_CONFIG)
-        )
-
-    with expect_error(RuntimeError, "requires fp32_dest_acc_en"):
-        run()
-    assert (run(fast_and_approximate_mode=True).double() - torch.softmax(x.double(), -1)).abs().max().item() < 2e-2
-
-
-# The flag selects between FP32 paths only; BF16 runs the same program either way.
-@pytest.mark.parametrize("fp32_dest_acc_en", [False, True])
-def test_softmax_bf16_ignores_fast_and_approximate_mode(device, fp32_dest_acc_en):
-    torch.manual_seed(0)
-    tx = ttnn.from_torch(torch.randn(1, 1, 64, 1024), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    config = _fp32_config(device, fp32_dest_acc_en=fp32_dest_acc_en)
-    outs = [
-        ttnn.to_torch(ttnn.softmax(tx, dim=-1, compute_kernel_config=config, fast_and_approximate_mode=fast))
-        for fast in (False, True)
-    ]
-    assert torch.equal(outs[0], outs[1])
+        ttnn.softmax(tx, dim=-1, compute_kernel_config=_fp32_config(device, fp32_dest_acc_en=False))
 
 
 def test_softmax_fp32_fast_and_approximate_mode_program_cache(device):

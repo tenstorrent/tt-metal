@@ -31,15 +31,11 @@
 // Reader contract (dfb::scaler): one bf16 reduce-scaler tile (row 0 of every face = 1.0) per NEO, once.
 // Writer contract (dfb::out):    per row, tiles in the reader's order.
 //
-// ACCURATE_FP32 (FP32 input): the row max and x - max run on the SFPU from operands unpacked straight to Dest, since
-// the FPU reads FP32 through TF32 source registers. ACCURATE_FP32_SUM also moves the rest there: the row sum stays a
-// full tile in rowsum (elementwise over the row's tiles) and is reduced to column 0 once, with 1 / sum, on the last
-// block; dfb::exps and dfb::psum are unused. Without it the per-block row sums and the final
-// multiply run on the FPU, and the block sums are added on the SFPU. ACCURATE_FP32 needs a tile-aligned last dim
-// (no MASK_PADDED_DATA).
+// FP32_SFPU_POST_EXP keeps the row sum a full tile and reduces it once on the last block; dfb::exps and dfb::psum are
+// unused.
 //
 // Compile-time args: Wt, block_size, compute_threads   Runtime args: NCHt
-// Defines: NUMERIC_STABLE, MASK_PADDED_DATA, ACCURATE_FP32, ACCURATE_FP32_SUM
+// Defines: NUMERIC_STABLE, MASK_PADDED_DATA, FP32_SFPU_PRE_EXP, FP32_SFPU_POST_EXP
 //
 // The pack destination is baked at pack_init; every pack-target switch re-inits.
 
@@ -133,11 +129,11 @@ void kernel_main() {
         dst_obj.push_back(nb16);
     };
 
-#if defined(ACCURATE_FP32) && defined(MASK_PADDED_DATA)
-#error "ACCURATE_FP32 needs a tile-aligned last dim"
+#if defined(FP32_SFPU_PRE_EXP) && defined(MASK_PADDED_DATA)
+#error "FP32_SFPU_PRE_EXP needs a tile-aligned last dim"
 #endif
 
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
     static_assert(blk <= 2, "Dest tiles: data 0..1, row max 2, row sum or 1 / sum 3");
     constexpr uint32_t max_dst = 2;
 
@@ -194,7 +190,7 @@ void kernel_main() {
     };
 #endif
 
-#ifdef ACCURATE_FP32_SUM
+#ifdef FP32_SFPU_POST_EXP
     constexpr uint32_t sum_dst = 3;
     for (uint32_t round = 0; round < rounds; ++round) {
         if constexpr (stable) {
@@ -275,7 +271,7 @@ void kernel_main() {
     // `from_inm`, tile 0 comes from dfb::inm (the masked padded tile) and only nb - 1 from dfb::in.
     auto exp_block = [&](uint32_t nb, [[maybe_unused]] bool from_inm) __attribute__((always_inline)) {
         tile_regs_acquire();
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
         exp_block_dst(nb);
 #else
         uint32_t i0 = 0;
@@ -326,7 +322,7 @@ void kernel_main() {
     for (uint32_t round = 0; round < rounds; ++round) {
         // ------------------------------------------------------------------ pass 1: row max
         if constexpr (stable) {
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
             row_max();
 #else
             uint32_t wt0 = 0;
@@ -403,7 +399,7 @@ void kernel_main() {
             } else {
                 psum.push_back(1);
                 tile_regs_acquire();
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
                 // rowsum and psum unpack to Dest (FP32 has no copy through Src), so they are added on the SFPU.
                 reconfig_data_format_srca(dfb_rowsum);
                 copy_init(dfb_rowsum);
@@ -431,7 +427,7 @@ void kernel_main() {
 
         // rsum = 1 / rowsum
         tile_regs_acquire();
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
         reconfig_data_format_srca(dfb_rowsum);
         copy_init(dfb_rowsum);
         copy_to_dst(dfb_rowsum, rowsum, dst0, true);

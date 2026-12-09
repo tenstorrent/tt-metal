@@ -10,7 +10,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/misc.hpp"  // Negative
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/minmax.hpp"
 #include "ttnn/kernel/compute/moreh_common.hpp"
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/exp.h"
 #endif
@@ -19,14 +19,12 @@
 
 namespace ckl = compute_kernel_lib;
 
-#if defined(ACCURATE_FP32) && (!defined(SOFTMAX) || defined(LOG))
-#error "ACCURATE_FP32 covers softmax only"
+#if defined(FP32_SFPU_PRE_EXP) && (!defined(SOFTMAX) || defined(LOG))
+#error "FP32_SFPU_PRE_EXP covers softmax only"
 #endif
 
-#ifdef ACCURATE_FP32
-// ACCURATE_FP32: in0 and max unpack straight to Dest, and the max and the subtract run on the SFPU, since the FPU reads
-// FP32 through TF32 source registers. ACCURATE_FP32_SUM also moves the running sum and the multiply there; without it
-// exps, the running sum and 1/sum unpack to Src for the FPU. Leaves exp(x - max) in Dest slot 0.
+#ifdef FP32_SFPU_PRE_EXP
+// Leaves exp(in0 - max) in Dest slot 0; slot 1 is scratch.
 ALWI void exp_x_minus_max_to_dst0() {
     copy_init(dfb::in0);
     copy_tile(dfb::in0, 0, 0);
@@ -97,13 +95,13 @@ void kernel_main() {
         }
 
         // compute exp(x - max(x))
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
         dfb_max_obj.wait_front(onetile);
         for (uint32_t i = 0; i < dim_size; ++i) {
             dfb_in0_obj.wait_front(onetile);
             tile_regs_acquire();
             exp_x_minus_max_to_dst0();
-#ifdef ACCURATE_FP32_SUM
+#ifdef FP32_SFPU_POST_EXP
             if (i > 0) {
                 dfb_add_obj.wait_front(onetile);
                 copy_init(dfb::add);
@@ -156,13 +154,13 @@ void kernel_main() {
 
         // step 3, compute final result
         dfb_recipsumexps_obj.wait_front(onetile);
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
         // exp(x - max) * (1/sum)
         for (uint32_t i = 0; i < dim_size; ++i) {
             dfb_in0_obj.wait_front(onetile);
             tile_regs_acquire();
             exp_x_minus_max_to_dst0();
-#ifdef ACCURATE_FP32_SUM
+#ifdef FP32_SFPU_POST_EXP
             copy_init(dfb::recip_sum_exps);
             copy_tile(dfb::recip_sum_exps, 0, 1);
             mul_binary_tile_init();

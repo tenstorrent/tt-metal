@@ -22,12 +22,12 @@
 
 namespace ckl = compute_kernel_lib;
 
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
 constexpr auto max_fp32_mode = ReduceFp32Mode::Accurate;
 #else
 constexpr auto max_fp32_mode = ReduceFp32Mode::Fast;
 #endif
-#ifdef ACCURATE_FP32_SUM
+#ifdef FP32_SFPU_POST_EXP
 constexpr auto sum_fp32_mode = ReduceFp32Mode::Accurate;
 #else
 constexpr auto sum_fp32_mode = ReduceFp32Mode::Fast;
@@ -78,7 +78,7 @@ void calc_numeric_stable(
 #ifdef ARCH_QUASAR
     pack_init(dfb_out);  // Quasar: retarget the packer from dfb_max back to the exps ring (see above)
 #endif
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
     // x and max unpack straight to Dest and are subtracted on the SFPU, so neither is truncated to TF32.
     constexpr std::uint32_t max_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
     dfb_max_obj.wait_front(1);
@@ -275,7 +275,7 @@ void kernel_main() {
 #else
         const std::uint32_t Wt_unpadded_tiles = Wt;
 #endif
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
         // x * scale, then + mask, on the SFPU from operands unpacked to Dest. Two passes, since the reader pushes
         // the whole in0 row before the mask; reads stay inside one block, so none crosses the end of a ring.
         constexpr std::uint32_t aux_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
@@ -431,7 +431,7 @@ void kernel_main() {
                 ckl::ReservePolicy::PerBlockSize,
                 ckl::PushPolicy::PerBlockSize,
                 ckl::DataFormatReconfig::Disabled)>{dfb_x_obj});
-#endif  // ACCURATE_FP32
+#endif  // FP32_SFPU_PRE_EXP
 
 // add numeric_stable
 // fuse exp with sub tiles
@@ -492,7 +492,7 @@ void kernel_main() {
             }
 
             // last tile of the row gets the -inf padding mask
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
             // in0 unpacks to Dest, so the FPU cannot read it: add the mask's row 0 on the SFPU.
             dfb_in0_obj.wait_front(1);
             dfb_mask_padded_obj.wait_front(1);
@@ -596,7 +596,7 @@ void kernel_main() {
 #ifdef ARCH_QUASAR
         pack_init(dfb_out0);  // Quasar: retarget the packer to the output (see calc_numeric_stable)
 #endif
-#ifdef ACCURATE_FP32_SUM
+#ifdef FP32_SFPU_POST_EXP
         // exps * (1/sum) on the SFPU from operands unpacked to Dest; output groups stay inside the writer's blocks.
         {
             constexpr std::uint32_t recip_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;

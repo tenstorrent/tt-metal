@@ -181,24 +181,22 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
         .hw_config = reader_hw,
     };
 
-    // Compute: C NEOs. FP32 input (validation requires an FP32 Dest) computes the row max and x - max on the SFPU
-    // from operands unpacked straight to Dest, since the FPU reads FP32 through TF32 source registers. The row sum
-    // and the final multiply also run there unless fast_and_approximate_mode leaves them on the FPU.
-    const bool accurate_fp32 = in_df == tt::DataFormat::Float32;
-    const bool accurate_fp32_sum = accurate_fp32 && !operation_attributes.fast_and_approximate_mode;
+    // Compute: C NEOs. FP32 runs on the SFPU because the FPU reads FP32 through TF32 source registers.
+    const bool fp32_sfpu_pre_exp = in_df == tt::DataFormat::Float32;
+    const bool fp32_sfpu_post_exp = fp32_sfpu_pre_exp && !operation_attributes.fast_and_approximate_mode;
     auto compute_defines = defines;
     auto compute_hw = ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config);
-    if (accurate_fp32) {
-        compute_defines.emplace("ACCURATE_FP32", "1");
-        if (accurate_fp32_sum) {
-            compute_defines.emplace("ACCURATE_FP32_SUM", "1");
+    if (fp32_sfpu_pre_exp) {
+        compute_defines.emplace("FP32_SFPU_PRE_EXP", "1");
+        if (fp32_sfpu_post_exp) {
+            compute_defines.emplace("FP32_SFPU_POST_EXP", "1");
         }
-        // The FPU reads only exps and rsum, and only without ACCURATE_FP32_SUM; everything else is copied to Dest.
+        // The FPU reads only exps and rsum, and only without FP32_SFPU_POST_EXP; everything else is copied to Dest.
         for (const auto& name : {IN, ROWMAX, ROWSUM, PSUM}) {
             compute_hw.unpack_modes.emplace(name, UnpackMode::UnpackToDest);
         }
         compute_hw.unpack_modes.emplace(EXPS, UnpackMode::UnpackToSrc);
-        compute_hw.unpack_modes.emplace(RSUM, accurate_fp32_sum ? UnpackMode::UnpackToDest : UnpackMode::UnpackToSrc);
+        compute_hw.unpack_modes.emplace(RSUM, fp32_sfpu_post_exp ? UnpackMode::UnpackToDest : UnpackMode::UnpackToSrc);
     } else if (stats_df == tt::DataFormat::Float32) {
         for (const auto& name : {ROWMAX, EXPS, PSUM, ROWSUM, RSUM}) {
             compute_hw.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);

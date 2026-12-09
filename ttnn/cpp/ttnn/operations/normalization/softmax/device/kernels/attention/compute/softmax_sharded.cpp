@@ -22,7 +22,7 @@
 #include "api/compute/eltwise_unary/exp.h"
 #endif
 
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/sfpu_binary_bcast.h"
@@ -30,12 +30,10 @@
 
 namespace ckl = compute_kernel_lib;
 
-#ifdef ACCURATE_FP32
-// FP32 input: scale, mask, max and x - max (and with ACCURATE_FP32_SUM the sum and the final multiply) run on the SFPU
-// from operands unpacked straight to Dest, since the FPU reads FP32 through TF32 source registers. Dest tiles
-// 0..aux_dst-1 hold data, aux_dst a broadcast or mask operand.
+#ifdef FP32_SFPU_PRE_EXP
+// Dest tiles 0..aux_dst-1 hold data; aux_dst holds a broadcast or mask operand.
 constexpr std::uint32_t aux_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
-#ifdef ACCURATE_FP32_SUM
+#ifdef FP32_SFPU_POST_EXP
 constexpr auto sum_fp32_mode = ReduceFp32Mode::Accurate;
 #else
 constexpr auto sum_fp32_mode = ReduceFp32Mode::Fast;
@@ -350,7 +348,7 @@ void kernel_main() {
         dummy_unpack(dfb::out0);
         dfb_out0_obj.pop_front(block_w * shk);
     }
-#elif defined(ACCURATE_FP32)
+#elif defined(FP32_SFPU_PRE_EXP)
 #if defined(NUMERIC_STABLE) && (defined(FUSED_SCALE_MASK) || defined(MASK_PADDED_DATA))
     // Scale, masks and padding are applied into x; the max and exp then read x.
     static constexpr auto dfb_src_id = dfb::x;
@@ -462,7 +460,7 @@ void kernel_main() {
                 recip_tile_init<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>();
                 recip_tile<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>(dst_idx);
             });
-#ifdef ACCURATE_FP32_SUM
+#ifdef FP32_SFPU_POST_EXP
         dfb_recip_sum_exps_obj.wait_front(1);
         sfpu_row_pass(dfb_exps_obj, dfb_out0_obj, block_w, [&](std::uint32_t n, std::uint32_t) {
             copy_to_aux(dfb_recip_sum_exps_obj, 0);

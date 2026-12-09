@@ -13,7 +13,7 @@
 #include "ttnn/kernel/compute/moreh_common.hpp"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/mask.h"
@@ -44,16 +44,13 @@ constexpr ReduceFp32Mode kFp32Mode =
 // buffers declared with intermed_data_format, are all Bfp8_b there), so SOFTMIN keeps the
 // max-shifted path it used before for that configuration. Bfp8_b cannot carry an inf through its
 // shared exponent anyway, so the +-inf rows the min shift exists for do not reach this kernel in it.
-#if defined(ACCURATE_FP32) && (!defined(SOFTMAX) || defined(LOG))
-#error "ACCURATE_FP32 covers softmax only"
+#if defined(FP32_SFPU_PRE_EXP) && (!defined(SOFTMAX) || defined(LOG))
+#error "FP32_SFPU_PRE_EXP covers softmax only"
 #endif
 
-// ACCURATE_FP32: in0 and the max-side intermediates unpack straight to Dest, and the max reduce and the subtract run
-// on the SFPU, since the FPU reads FP32 through TF32 source registers. ACCURATE_FP32_SUM also moves the running sum,
-// the sum reduce and the multiply there; without it exps, the running sum and 1/sum unpack to Src for the FPU.
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
 constexpr bool kAccurateFp32 = true;
-#ifdef ACCURATE_FP32_SUM
+#ifdef FP32_SFPU_POST_EXP
 constexpr ReduceFp32Mode kSoftmaxFp32Mode = ReduceFp32Mode::Accurate;
 #else
 constexpr ReduceFp32Mode kSoftmaxFp32Mode = ReduceFp32Mode::Fast;
@@ -157,8 +154,7 @@ ALWI void find_shift(
     DFBMax& dfb_max_obj,
     DFBMaxScaler& dfb_max_scaler_obj) {
     constexpr PoolType kShiftPool = UseMinShift ? PoolType::MIN : PoolType::MAX;
-    // ACCURATE_FP32 takes the two-reduce path below with MAX, which combines two partial maxima instead of reloading
-    // a packed partial max into the reduce.
+    // FP32_SFPU_PRE_EXP takes the two-reduce MAX path below, which never reloads a packed partial max into a reduce.
     if constexpr (!UseMinShift && !kAccurateFp32) {
         // find max
         if (Ht == 1) {
@@ -204,9 +200,9 @@ ALWI void find_shift(
                 ckl::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
                 kFp32Mode>(dfb_tmp_obj, dfb_max_scaler_obj, dfb_max_obj, ckl::ReduceInputBlockShape::single());
         } else {
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
             // The partial maxima queue in dfb::max (two entries) rather than dfb::add and dfb::exps, which unpack to
-            // Src without ACCURATE_FP32_SUM and would truncate them to TF32.
+            // Src without FP32_SFPU_POST_EXP and would truncate them to TF32.
             ckl::reduce<
                 PoolType::MAX,
                 ReduceDim::REDUCE_COL,
@@ -320,7 +316,7 @@ void kernel_main() {
             Ht, dfb_in0_obj, dfb_mask_obj, dfb_tmp_obj, dfb_exps_obj, dfb_add_obj, dfb_max_obj, dfb_max_scaler_obj);
 #endif
 
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
         dfb_max_obj.wait_front(onetile);
         for (std::uint32_t h = 0; h < Ht; h += onetile) {
             tile_regs_acquire();
@@ -331,7 +327,7 @@ void kernel_main() {
                 mask_tile_init();
                 mask_tile(0, 1);
             }
-#ifdef ACCURATE_FP32_SUM
+#ifdef FP32_SFPU_POST_EXP
             if (h > 0) {
                 dfb_add_obj.wait_front(onetile);
                 copy_init(dfb::add);
@@ -434,12 +430,12 @@ void kernel_main() {
 #endif
 
         // step 3, compute final result
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
         dfb_recipsumexps_obj.wait_front(onetile);
         for (std::uint32_t h = 0; h < Ht; h += onetile) {
             tile_regs_acquire();
             exp_x_minus_max_to_dst0(dfb_in0_obj);
-#ifdef ACCURATE_FP32_SUM
+#ifdef FP32_SFPU_POST_EXP
             copy_init(dfb::recip_sum_exps);
             copy_tile(dfb::recip_sum_exps, 0, 1);
             sfpu_bcast_row_init();

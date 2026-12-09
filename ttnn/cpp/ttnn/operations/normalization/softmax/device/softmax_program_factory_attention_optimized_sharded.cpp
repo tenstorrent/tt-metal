@@ -156,18 +156,15 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
     const DFBSpecName X{"x"};
     const DFBSpecName MASK_PADDED{"mask_padded"};
 
-    // FP32 input with an FP32 Dest: scale, mask, row max and x - max (ACCURATE_FP32) run on the SFPU from operands
-    // unpacked straight to Dest, since the FPU reads FP32 through TF32 source registers; the row sum and the final
-    // multiply (ACCURATE_FP32_SUM) follow unless fast_and_approximate_mode leaves them on the FPU. Not on Quasar,
-    // which has no accurate FP32 reduce helper path or sfpu_bcast_scalar.
-    const bool accurate_fp32 =
+    // FP32 runs on the SFPU because the FPU reads FP32 through TF32 source registers. Quasar lacks the SFPU helpers.
+    const bool fp32_sfpu_pre_exp =
         fp32_dest_acc_en && in0_cb_data_format == tt::DataFormat::Float32 && arch != tt::ARCH::QUASAR;
-    const bool accurate_fp32_sum = accurate_fp32 && !attributes.fast_and_approximate_mode;
+    const bool fp32_sfpu_post_exp = fp32_sfpu_pre_exp && !attributes.fast_and_approximate_mode;
 
     constexpr std::uint32_t rows_per_pass_budget_bytes = 300 * 1024;
     const std::uint32_t rows_per_pass = [&]() -> std::uint32_t {
         if (arch != tt::ARCH::WORMHOLE_B0 || has_mask || !mask_padded_data || !attributes.numeric_stable ||
-            accurate_fp32) {
+            fp32_sfpu_pre_exp) {
             return 1u;
         }
         const std::uint64_t shard_tiles = std::uint64_t{program_config.block_w} * program_config.block_h;
@@ -287,11 +284,11 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
         compute_defines["ROWS_PER_PASS"] = std::to_string(rows_per_pass);
     }
     compute_defines["ENABLE_FP32_DEST_ACC"] = fp32_dest_acc_en ? "1" : "0";
-    if (accurate_fp32) {
-        compute_defines["ACCURATE_FP32"] = "1";
+    if (fp32_sfpu_pre_exp) {
+        compute_defines["FP32_SFPU_PRE_EXP"] = "1";
     }
-    if (accurate_fp32_sum) {
-        compute_defines["ACCURATE_FP32_SUM"] = "1";
+    if (fp32_sfpu_post_exp) {
+        compute_defines["FP32_SFPU_POST_EXP"] = "1";
     }
 
     // ---- Reader kernel ----
@@ -418,22 +415,22 @@ SoftmaxDeviceOperation::SoftmaxShardedProgramFactoryAttentionOptimized::create_p
                     {name, to_dest ? tt::tt_metal::UnpackMode::UnpackToDest : tt::tt_metal::UnpackMode::UnpackToSrc});
             }
         };
-        add_unpack(IN0, in0_cb_data_format, accurate_fp32);
+        add_unpack(IN0, in0_cb_data_format, fp32_sfpu_pre_exp);
         // out0 is a self-loop here (no writer; compute is CONSUMER as well as PRODUCER), so it needs an
         // unpack entry under fp32 — unlike the interleaved factory where out0 is producer-only.
         add_unpack(OUT0, out0_cb_data_format);
         add_unpack(MAX_SCALER, max_scaler_cb_data_format);
         add_unpack(SUM_SCALER, sum_scaler_cb_data_format);
-        add_unpack(EXPS, im_cb_data_format, accurate_fp32_sum);
-        add_unpack(RECIP_SUM_EXPS, im_cb_data_format, accurate_fp32_sum);
+        add_unpack(EXPS, im_cb_data_format, fp32_sfpu_post_exp);
+        add_unpack(RECIP_SUM_EXPS, im_cb_data_format, fp32_sfpu_post_exp);
         if (has_mask) {
             add_unpack(FUSED_SCALE, fused_attention_scale_cb_data_format);
-            add_unpack(FUSED_ATTN, mask_cb_data_format, accurate_fp32);
+            add_unpack(FUSED_ATTN, mask_cb_data_format, fp32_sfpu_pre_exp);
             add_unpack(SCALE_MASK, im_cb_data_format);
         }
         if (attributes.numeric_stable) {
-            add_unpack(MAX, im_cb_data_format, accurate_fp32);
-            add_unpack(X, im_cb_data_format, accurate_fp32);
+            add_unpack(MAX, im_cb_data_format, fp32_sfpu_pre_exp);
+            add_unpack(X, im_cb_data_format, fp32_sfpu_pre_exp);
         }
     }
 

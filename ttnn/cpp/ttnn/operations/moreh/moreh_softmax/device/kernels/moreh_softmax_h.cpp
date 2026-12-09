@@ -13,7 +13,7 @@
 #include "ttnn/kernel/compute/moreh_common.hpp"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/sfpu_binary_bcast.h"
 #endif
@@ -51,16 +51,13 @@ constexpr ReduceFp32Mode kFp32Mode =
 // accumulation does not (both are declared with intermed_data_format, which is Bfp8_b there), so SOFTMIN keeps the
 // max-shifted path it used before for that configuration. Bfp8_b cannot carry an inf through its
 // shared exponent anyway, so the +-inf rows the min shift exists for do not reach this kernel in it.
-#if defined(ACCURATE_FP32) && (!defined(SOFTMAX) || defined(LOG))
-#error "ACCURATE_FP32 covers softmax only"
+#if defined(FP32_SFPU_PRE_EXP) && (!defined(SOFTMAX) || defined(LOG))
+#error "FP32_SFPU_PRE_EXP covers softmax only"
 #endif
 
-// ACCURATE_FP32: in0 and the max-side intermediates unpack straight to Dest, and the max reduce and the subtract run
-// on the SFPU, since the FPU reads FP32 through TF32 source registers. ACCURATE_FP32_SUM also moves the sum reduce and
-// the multiply there; without it exps and 1/sum unpack to Src for the FPU.
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
 constexpr bool kAccurateFp32 = true;
-#ifdef ACCURATE_FP32_SUM
+#ifdef FP32_SFPU_POST_EXP
 constexpr ReduceFp32Mode kSoftmaxFp32Mode = ReduceFp32Mode::Accurate;
 #else
 constexpr ReduceFp32Mode kSoftmaxFp32Mode = ReduceFp32Mode::Fast;
@@ -144,10 +141,9 @@ constexpr bool kSoftminMinShiftSupported =
     is_sfpu_reduce_path<PoolType::MIN, ReduceDim::REDUCE_COL, kSoftminScratchFormat, kFp32Mode>();
 
 // Finds the per-column shift into dfb::max: max(x) for SOFTMAX (and for SOFTMIN when the
-// buffers above have no MIN fold), min(x) for SOFTMIN otherwise. ACCURATE_FP32 takes the staged path
-// with MAX, reducing the whole axis in one call instead of reloading a packed partial max. kShiftPool is spelled
-// through UseMinShift so the branch that is not taken is never instantiated: kernel_main is not a template, so a plain
-// if constexpr there would still instantiate the MIN reduce and trip its static_assert.
+// buffers above have no MIN fold), min(x) for SOFTMIN otherwise; FP32_SFPU_PRE_EXP takes the staged MAX path.
+// kShiftPool is spelled through UseMinShift so the branch that is not taken is never instantiated: kernel_main is not a
+// template, so a plain if constexpr there would still instantiate the MIN reduce and trip its static_assert.
 template <
     bool UseMinShift,
     typename DFBIn0,
@@ -194,7 +190,7 @@ ALWI void find_shift(
                 compute_kernel_lib::Accumulate(dfb_max_obj, 1));  // iteration=1, reload from dfb::max
         }
     } else {
-        // find min value (max for ACCURATE_FP32 softmax); MIN pads with +inf, MAX with -inf
+        // find min value (max for FP32_SFPU_PRE_EXP softmax); MIN pads with +inf, MAX with -inf
         if (Ht == 1) {
             if constexpr (UseMinShift) {
                 mask_posinf_tile_to_dfb<dfb::in0, dfb::mask, dfb::tmp>(
@@ -286,7 +282,7 @@ void kernel_main() {
 #endif
 
         // compute x - max(x)
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
         sfpu_bcast_row_tiles</*Mul=*/false>(
             dfb::in0, dfb::max, dfb::x_minus_max, dfb_in0_obj, dfb_max_obj, dfb_x_m_max_obj, Ht);
 #else
@@ -409,7 +405,7 @@ void kernel_main() {
                 kDataFormatReconfig),
             ckl::output(dfb::out0, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd, kDataFormatReconfig)>(
             ckl::IterationShape::tiles(Ht), dfb_x_m_max_obj, dfb_recipsumexps_obj, dfb_out0_obj);
-#elif defined(ACCURATE_FP32_SUM)
+#elif defined(FP32_SFPU_POST_EXP)
         sfpu_bcast_row_tiles</*Mul=*/true>(
             dfb::exps, dfb::recip_sum_exps, dfb::out0, dfb_exps_obj, dfb_recipsumexps_obj, dfb_out0_obj, Ht);
 #else

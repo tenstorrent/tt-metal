@@ -60,11 +60,9 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryGeneralHLarge::create_program_artif
     }
 
     const auto data_format = datatype_to_dataformat_converter(input.dtype());
-    // FP32 input: the max and x - max run on the SFPU from operands unpacked straight to Dest, since the FPU reads FP32
-    // through TF32 source registers. Without fast_and_approximate_mode the sum and the final multiply run there too.
-    // Quasar keeps the FPU path.
-    const bool accurate_fp32 = data_format == tt::DataFormat::Float32 && arch != tt::ARCH::QUASAR;
-    const bool accurate_fp32_sum = accurate_fp32 && !attributes.fast_and_approximate_mode;
+    // FP32 runs on the SFPU because the FPU reads FP32 through TF32 source registers.
+    const bool fp32_sfpu_pre_exp = data_format == tt::DataFormat::Float32 && arch != tt::ARCH::QUASAR;
+    const bool fp32_sfpu_post_exp = fp32_sfpu_pre_exp && !attributes.fast_and_approximate_mode;
     // Use Float16_b for intermediates when not accumulating in fp32, matching the AttentionOptimized path.
     // This avoids using Bfp8_b for intermediate computations where it lacks precision (issue #32934).
     const auto intermed_data_format = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
@@ -136,7 +134,7 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryGeneralHLarge::create_program_artif
         DataflowBufferSpec{
             .unique_id = MAX,
             .entry_size = intermed_tile_size,
-            .num_entries = accurate_fp32 ? 2u : 1u,
+            .num_entries = fp32_sfpu_pre_exp ? 2u : 1u,
             .data_format_metadata = intermed_data_format},
         DataflowBufferSpec{
             .unique_id = TMP,
@@ -184,20 +182,20 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryGeneralHLarge::create_program_artif
     if (fp32_dest_acc_en || data_format == tt::DataFormat::Bfp8_b) {
         compute_defines["FP32_DEST_ACC_EN"] = "1";
     }
-    if (accurate_fp32) {
-        compute_defines["ACCURATE_FP32"] = "1";
+    if (fp32_sfpu_pre_exp) {
+        compute_defines["FP32_SFPU_PRE_EXP"] = "1";
     }
-    if (accurate_fp32_sum) {
-        compute_defines["ACCURATE_FP32_SUM"] = "1";
+    if (fp32_sfpu_post_exp) {
+        compute_defines["FP32_SFPU_POST_EXP"] = "1";
     }
 
     auto make_compute_hw = [&]() {
         auto hw = ttnn::to_compute_hardware_config(compute_kernel_config);
         if (fp32_dest_acc_en) {
             const auto accurate_mode =
-                accurate_fp32 ? tt::tt_metal::UnpackMode::UnpackToDest : tt::tt_metal::UnpackMode::UnpackToSrc;
+                fp32_sfpu_pre_exp ? tt::tt_metal::UnpackMode::UnpackToDest : tt::tt_metal::UnpackMode::UnpackToSrc;
             const auto sum_mode =
-                accurate_fp32_sum ? tt::tt_metal::UnpackMode::UnpackToDest : tt::tt_metal::UnpackMode::UnpackToSrc;
+                fp32_sfpu_post_exp ? tt::tt_metal::UnpackMode::UnpackToDest : tt::tt_metal::UnpackMode::UnpackToSrc;
             hw.unpack_modes = {
                 {IN, accurate_mode},
                 {MASK, accurate_mode},

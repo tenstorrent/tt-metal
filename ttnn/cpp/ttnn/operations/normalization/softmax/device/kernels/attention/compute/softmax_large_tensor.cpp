@@ -25,12 +25,12 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
 constexpr auto max_fp32_mode = ReduceFp32Mode::Accurate;
 #else
 constexpr auto max_fp32_mode = ReduceFp32Mode::Fast;
 #endif
-#ifdef ACCURATE_FP32_SUM
+#ifdef FP32_SFPU_POST_EXP
 constexpr auto sum_fp32_mode = ReduceFp32Mode::Accurate;
 #else
 constexpr auto sum_fp32_mode = ReduceFp32Mode::Fast;
@@ -134,10 +134,8 @@ ALWI void drain_dfb_pad(DFB& dfb, std::uint32_t pad) {
     dfb.pop_front(static_cast<uint16_t>(pad));
 }
 
-#ifdef ACCURATE_FP32
-// FP32 input: scale, mask, max and x - max (and with ACCURATE_FP32_SUM the sum and the final multiply) run on the SFPU
-// from operands unpacked straight to Dest, since the FPU reads FP32 through TF32 source registers. Dest tiles
-// 0..aux_dst-1 hold data, aux_dst a broadcast or mask operand.
+#ifdef FP32_SFPU_PRE_EXP
+// Dest tiles 0..aux_dst-1 hold data; aux_dst holds a broadcast or mask operand.
 constexpr std::uint32_t aux_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
 
 // Copies `len` tiles of in to Dest, applies op(n, t) to Dest tiles 0..n-1 (tiles t..t+n-1 of the pass) and packs them
@@ -197,7 +195,7 @@ void apply_fused_scale_mask(
     // Requirements:
     //   dfb_length_t of dfb_in and dfb_out are the same.
     //   A partial final block (dfb_length_t not a multiple of blk) is handled by clamping rem below.
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
     // The scale stays parked in an SFPU register until exp_tile_init clobbers it, so load it on every pass.
     tile_regs_acquire();
     reconfig_data_format_srca(dfb_fused_scale_mask);
@@ -253,7 +251,7 @@ void apply_fused_attn_mask(
     std::uint32_t dfb_length_t,
     std::uint32_t blk,
     bool do_mask) {
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
     // The reader pushes the pass's mask tiles with its input tiles, so the whole pass of mask is in the ring by now.
     const std::uint32_t dfb_fused_attn_mask = dfb_fused_attn_mask_obj.get_id();
     dfb_fused_attn_mask_obj.wait_front(static_cast<uint16_t>(dfb_length_t));
@@ -334,7 +332,7 @@ void apply_fused_attn_mask(
 template <typename InDFB, typename OutDFB, typename MaskPaddedDFB>
 void pad_input(
     InDFB& dfb_in_obj, OutDFB& dfb_out_obj, MaskPaddedDFB& dfb_mask_padded_obj, std::uint32_t dfb_length_t, std::uint32_t blk) {
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
     sfpu_pass(dfb_in_obj, dfb_out_obj, dfb_length_t, blk, [&](std::uint32_t n, std::uint32_t t) {
         if (t + n == dfb_length_t) {
             sfpu_add_mask_padded(dfb_mask_padded_obj, n - 1);
@@ -386,7 +384,7 @@ void exp_cb(InDFB& dfb_in_obj, OutDFB& dfb_out_obj, std::uint32_t dfb_max, const
     //   Calculates e^dfb_in for dfb_length_t num of tiles
     //      Also if numeric stable calcs e^(dfb_in- BCASTCOL(dfb_max))
     //   A partial final block (dfb_length_t not a multiple of blk) is handled by clamping rem below.
-#ifdef ACCURATE_FP32
+#ifdef FP32_SFPU_PRE_EXP
     sfpu_pass(dfb_in_obj, dfb_out_obj, dfb_length_t, blk, [dfb_max](std::uint32_t n, std::uint32_t) {
 #ifdef NUMERIC_STABLE
         reconfig_data_format_srca(dfb_max);
@@ -530,7 +528,7 @@ ALWI void reduce_dfb_pass(
 template <typename InDFB, typename RecipDFB, typename OutDFB>
 void apply_recip(
     InDFB& dfb_in_obj, RecipDFB& dfb_recip_obj, OutDFB& dfb_out_obj, std::uint32_t dfb_length_t, std::uint32_t blk) {
-#ifdef ACCURATE_FP32_SUM
+#ifdef FP32_SFPU_POST_EXP
     const std::uint32_t dfb_recip = dfb_recip_obj.get_id();
     dfb_recip_obj.wait_front(1);
     sfpu_pass(dfb_in_obj, dfb_out_obj, dfb_length_t, blk, [dfb_recip](std::uint32_t n, std::uint32_t) {
