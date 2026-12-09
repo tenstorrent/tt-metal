@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary_ng_device_operation.hpp"
+#include <fmt/format.h>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/device_operation.hpp"
@@ -554,6 +555,19 @@ void BinaryNgDeviceOperation::validate_on_program_cache_hit(
     }
     if (output_tensor.has_value()) {
         validate_tile_shape(*output_tensor, "the output tensor");
+        const auto expected_layout =
+            inputs_are_row_major(
+                attributes.input_layout_a,
+                input_tensor_b.has_value() ? std::optional{attributes.input_layout_b} : std::nullopt)
+                ? Layout::ROW_MAJOR
+                : Layout::TILE;
+        TT_FATAL(
+            output_tensor->layout() == expected_layout,
+            "Preallocated output tensor layout {} must be {} for input tensor A layout {} and {} input tensor B",
+            output_tensor->layout(),
+            expected_layout,
+            attributes.input_layout_a,
+            input_tensor_b.has_value() ? fmt::format("{}", attributes.input_layout_b) : "no");
     }
 }
 
@@ -785,8 +799,8 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
          binary_op_type == ttnn::operations::binary_ng::BinaryOpType::WHERE_TST);
 
     auto output_layout = output_tensor ? output_tensor->layout() : Layout::TILE;
-    if (!output_tensor.has_value() && input_tensor_a.layout() == Layout::ROW_MAJOR &&
-        input_tensor_b.layout() == Layout::ROW_MAJOR) {
+    if (!output_tensor.has_value() &&
+        ttnn::operations::binary_ng::inputs_are_row_major(input_tensor_a.layout(), input_tensor_b.layout())) {
         output_layout = Layout::ROW_MAJOR;
     }
 
@@ -969,7 +983,8 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
     Tensor tensor_a = unshard_incompatible_l1_input(input_tensor_a, mem_config_actual, native_l1_sharding);
 
     auto output_layout = output_tensor ? output_tensor->layout() : Layout::TILE;
-    if (!output_tensor.has_value() && input_tensor_a.layout() == Layout::ROW_MAJOR) {
+    if (!output_tensor.has_value() &&
+        ttnn::operations::binary_ng::inputs_are_row_major(input_tensor_a.layout(), std::nullopt)) {
         output_layout = Layout::ROW_MAJOR;
     }
 
