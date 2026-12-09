@@ -218,10 +218,12 @@ void MoeFusedSwiGluDeviceOperation::validate_on_program_cache_miss(
         operation_arguments.grid_y);
     const auto available_grid = tensor_arguments.activations.device()->compute_with_storage_grid_size();
     TT_FATAL(
-        operation_arguments.grid_x <= available_grid.x && operation_arguments.grid_y <= available_grid.y,
-        "moe_fused_swiglu: requested grid {}x{} exceeds device grid {}x{}",
+        operation_arguments.grid_x <= available_grid.x &&
+            operation_arguments.origin_y + operation_arguments.grid_y <= available_grid.y,
+        "moe_fused_swiglu: requested grid {}x{} from row {} exceeds device grid {}x{}",
         operation_arguments.grid_x,
         operation_arguments.grid_y,
+        operation_arguments.origin_y,
         available_grid.x,
         available_grid.y);
     TT_FATAL(
