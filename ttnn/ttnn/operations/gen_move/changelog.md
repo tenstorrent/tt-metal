@@ -279,3 +279,88 @@
 | helper | kind | what was missing / hard | helper ns | raw ns | site |
 |---|---|---|---|---|---|
 | dataflow_kernel_lib local-copy helpers (`local_copy_helpers_dataflow.hpp`: `local_addr` / `set_read_trid` / read-based local copy) | capability | Only a self-aimed READ (destination = typed buffer) is offered for an in-L1 local copy. There is no self-aimed WRITE form with a "source departed" wait (writes_flushed), which is what a memmove hazard chain needs. The kernel uses the core `Noc` API (`async_write` with `CoreLocalMem` src/dst, `async_writes_flushed`, `async_write_barrier`), not raw LLK. | 409 (pinned up_half, read + barrier) | 376 (write + flush) | gen_move_reader.cpp:112 |
+
+## Perf 2 — perf tournament (round 2 of 2): host time
+- Date: 2026-12-09. Chip 0, Blackhole p150b. SUPPORTED unchanged. Metric of this round (the
+  lead's): host us per call, with device ns and programs per call held. Focus: LOOSE_CASES[0]
+  c1_half (flagged); guard set c1_d0, c1_full, c1_lowest. Host = median of launches 2..12 of a
+  plain bench run, then the median of 3 runs; stock measured in the same session, as a black box.
+
+### Measured breakdown (before, at efc9a02)
+Per-step host us, median of 60 calls, real fast path timestamped inline
+(`tests/.../perf_experiments/host_breakdown_r2/test_steps_r2.py`):
+
+| step | c1_d0 | c1_half | c1_full |
+|---|---|---|---|
+| `_entry` (type/storage/allocated checks, key, knob tuple, spec compare) | 7.3 | 7.9 | 8.1 |
+| device() + src buffer_address() | 0.9 | 1.1 | 1.0 |
+| deallocate | 7.5 | 6.1 | 5.9 |
+| allocate_tensor_on_device | 39.6 | 41.2 | 44.4 |
+| dst buffer_address | 0.3 | 0.4 | 0.4 |
+| l1_stage_wins + tensor_topology + descriptor patch + update_tensor_topology | — | 5.9 | 5.6 |
+| generic_op | — | 25.0 | 25.3 |
+| whole call gen / stock | 57.5 / 56.4 | 91.5 / 82.6 | 93.3 / 83.8 |
+
+- Stock's whole d != 0 increment over d = 0 is ~26 us; gen_move's generic_op alone is 25 us, so
+  the gap was the Python around it (~6 us) plus `_entry` (~8 us, of which stock pays a similar
+  validation share, d = 0 being a near-tie).
+- Ranked: (1) generic_op 25 us (headroom only if a cheaper dispatch form exists), (2) `_entry`
+  ~8 us, (3) d != 0 glue ~6 us, (4) alloc + dealloc ~47 us (shared with stock; unknown headroom).
+- No device stage was targeted (device already beats stock: Perf 1). Zones unchanged.
+
+### Portfolio and verdicts
+| idea | verdict | measured (host us, median of 3 runs) | domain |
+|---|---|---|---|
+| spec_dispatch (operator cand 1): ProgramSpec + ProgramRunArgs overload | **REGRESSION** | generic_op step 27.1 → 42.0 (c1_half), 28.9 → 42.8 (c1_full): a ProgramRunArgs must be rebuilt per call (bindings copy, no in-place patch, 11 us) and C++ rehashes the spec per call | not graduated anywhere |
+| spec_dispatch sub-option: MeshProgramDescriptor built once, patched in place | **WIN** | generic_op step 27.1 → 25.0 (c1_half), 28.9 → 25.8 (c1_full), faster in 6/6 runs; device 372 → 369 ns | every CachedProgram (l1_self, l1_stage, dram_stage, relayout, pull) |
+| dispatch_glue_trim: skip the descriptor patch when (src, dst) unchanged | **WIN** | whole call c1_half 92.8 → 90.6, c1_full 96.5 → 92.4 (12/12 pairs faster) | every CachedProgram; flat (one compare) when addresses change per call |
+| dispatch_glue_trim others: stage-threshold precompute, tuple `_LAST_PLAN`, inlined `_dispatch` | NULL (flat) | inside noise | not graduated |
+| entry_trim (operator cand 2): address read doubles as the storage/allocated check, memory_config key, knob setattr clears the cache, hit inlined | **WIN** (d = 0) | c1_d0 56.91 → 54.47, stock 55.45, below stock 3/3; c1_half flat in noise | every call |
+| alloc_binding: cheaper allocate/deallocate binding | NULL | every path ends in `create_device_tensor`; force=False / Tensor method flat, shape overload / wrappers +2-4, ttnn.empty +16-21. Sharded alloc costs ~20-25 us more than interleaved inside C++ (sharding args, two Buffer objects) | — |
+
+### Graduated (each its own commit, each the one path, no carve-out, replaced code deleted)
+1. entry_trim (`Perf 2: gen_move entry trim ...`): `storage_type()`/`is_allocated()` before the
+   release and the post-release `is_allocated()` re-check deleted (buffer_address() raises on host
+   / released tensors → validate() raises the same error kind; deallocate(force=True) always
+   releases). `_FAST` keyed by memory_config alone, buckets most-recent-first; the 16-knob read on
+   a hit replaced by `_KnobWatch` (the descriptor module's `__setattr__`/`__delattr__` clear
+   `_FAST`). Known limit: a knob written straight into the module `__dict__` (no repo code does).
+2. patch skip (`Perf 2: gen_move CachedProgram skips ...`): `CachedProgram.descriptor()` patches
+   only when (src, dst) differ from the last patched pair.
+3. prebuilt mesh descriptor (`Perf 2: gen_move dispatches a prebuilt MeshProgramDescriptor ...`):
+   `CachedProgram.mesh_descriptor(src, dst, device)` builds the MeshProgramDescriptor once and
+   re-points the patcher at the descriptor inside it; both dispatch sites use it (the
+   ProgramDescriptor overload's per-call `make_spmd_mesh_program_descriptor` copy is gone).
+   `descriptor()` stays for the kernel tests and shares the same patched object.
+
+### Whole op, before → after
+Host us, median of 3 plain runs (before: operator r02 logs at efc9a02; after: logs
+`generated/meta/gen_move/bench/logs/p2_after/`, stock re-measured in the same session):
+
+| case | gen before | gen after | stock (before session / after session) | device ns gen after (before) | stock device ns |
+|---|---|---|---|---|---|
+| **c1_half (focus)** | 89.6 | **84.2** | 79.4 / 82.0 | 374 (370) | 467 |
+| c1_full | 90.4 | 85.4 | 80.7 / 82.1 | 322 (324) | 400 |
+| c1_lowest | 96.0 | 90.1 | 78.2 / 87.6 | 325 (321) | 406 |
+| c1_d0 | 56.3 | **51.3** | 55.7 / 53.0 | no program | no program |
+
+- Programs per call unchanged: 1 at d != 0, 0 at d = 0.
+- H2 (d = 0): now below stock (51.3 vs 53.0; per-run 51.3/54.4/50.3 vs 53.7/53.0/52.3).
+- H1 (d != 0): gap cut from +10-18 us to +2.2 / +3.3 / +2.5 us (+2.7 %, +4.0 %, +2.9 %), at
+  or just over the noise band; NOT reproducibly below stock. What is left is inside generic_op's
+  C++ dispatch (device_operation launch of a descriptor program, ~23-25 us vs stock's whole ~26 us
+  increment), which a Python op cannot reach; the per-run spread (±5 us) exceeds the gap.
+- Golden 9/9 at every commit; op tests 236 passed (ttnn_calls incl. all 10 pinned plans,
+  kernel regimes, precision, acceptance).
+
+### Operator candidates
+- operator candidate 1: not graduated — the ProgramSpec path is +15 us per call (11 us building
+  ProgramRunArgs in Python, which the bindings cannot patch in place, plus a per-call spec hash and
+  copy in C++). Its sub-option (prebuilt MeshProgramDescriptor) graduated: host c1_half 89.6 →
+  84.2 (with 2 and 3 above; generic_op step alone −2.1 us), c1_full 90.4 → 85.4, c1_lowest 96.0 →
+  90.1; stock 82.0 / 82.1 / 87.6. Guard-set device ns 374 / 322 / 325 (stock 467 / 400 / 406).
+- operator candidate 2: graduated — c1_d0 56.3 → 51.3, stock 53.0; d != 0 flat within noise on
+  its own. Guard-set device ns unchanged (no program change).
+
+### Helper bypasses — none
+(Host Python only; no kernel changed this round.)
