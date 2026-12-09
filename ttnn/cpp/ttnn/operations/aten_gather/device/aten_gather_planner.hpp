@@ -29,6 +29,11 @@ constexpr uint32_t NOC_MAX_TRANSACTION_ID = 0xF;
 constexpr uint32_t NOC_MAX_TRANSACTION_ID_COUNT = 255;
 constexpr uint32_t RESIDENT_BUDGET_BYTES = 1U << 20U;  // a gather stage above this is refused (SupportRefusal)
 constexpr uint32_t MAX_RANK = 8;
+// row_gather span: a staging page's header, STAGING_ROWS uint32 landing offsets rounded up to LANDING_ALIGN_BYTES
+constexpr uint32_t HEADER_BYTES =
+    ((STAGING_ROWS * sizeof(uint32_t) + LANDING_ALIGN_BYTES - 1) / LANDING_ALIGN_BYTES) * LANDING_ALIGN_BYTES;
+constexpr uint32_t COL_BUDGET_BYTES = 640 * 1024;          // row_gather column-resident: resident column bytes per core
+constexpr uint32_t TG_HEADER_BYTES = LANDING_ALIGN_BYTES;  // tile_gather: a tile page's header
 
 // select_variant's result.
 enum class Regime : uint8_t { RowGather, TileGather, ColSelect, GatherCols, GatherRows, GatherOuter };
@@ -68,7 +73,6 @@ struct RowGatherSpanPlan {
     bool direct = false;
     bool sparse_write = false;
     bool split_read_nocs = false;  // east ceil(gx / 2) columns: reader NoC1 / writer NoC0 (second kernel pair)
-    uint32_t ids_keys = 0;         // always 0 (IDS_BROADCAST off): every reader takes attach_absent_mcast
     uint32_t reader_move_rows = 0;
     uint32_t staging_page_bytes = 0;
     tt::tt_metal::CoreRangeSet west;  // the first kernel pair's cores (the whole rect without the split)

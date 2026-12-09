@@ -38,6 +38,7 @@
 #include <type_traits>
 
 #include "internal/risc_attribs.h"
+#include "aten_gather_args.hpp"
 
 #ifndef FORCE_INLINE
 #define FORCE_INLINE inline __attribute__((always_inline))
@@ -77,7 +78,7 @@ inline uint32_t tile_cols(uint32_t c, uint32_t col_tiles) {
 constexpr uint32_t REGIME_COLS = 0;
 constexpr uint32_t REGIME_ROWS = 1;
 constexpr uint32_t REGIME_OUTER = 2;
-constexpr uint32_t MAX_MAP_DIMS = 6;  // rank <= 8: at most 6 leading dims
+constexpr uint32_t MAX_MAP_DIMS = ::aten_gather::MAX_MAP_DIMS;  // rank <= 8: at most 6 leading dims
 
 constexpr uint32_t ilog2(uint32_t v) {
     uint32_t s = 0;
@@ -106,7 +107,7 @@ struct MixedRadixMap {
 
 // RT args shared by both kernels (same layout from `base`; WORDS of them).
 struct Geometry {
-    static constexpr uint32_t WORDS = 12 + 4 * MAX_MAP_DIMS;
+    static constexpr uint32_t WORDS = ::aten_gather::GEOMETRY_WORDS;
     uint32_t core_first;     // first unit of this core
     uint32_t core_num;       // units of this core
     uint32_t inner;          // units per block key (cols: out tile cols; rows: out tile rows; outer: index.size(d))

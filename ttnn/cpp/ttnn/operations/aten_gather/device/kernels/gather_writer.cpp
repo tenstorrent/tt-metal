@@ -84,7 +84,7 @@ void kernel_main() {
 
     // ---- runtime args ----
     const uint32_t out_addr = get_common_arg_val<uint32_t>(common::OUT_ADDR);
-    const Geometry g = Geometry::load(rt::GEOMETRY);
+    const Geometry g = Geometry::load_split(rt::GEOMETRY, common::GEOMETRY_SHARED);
     if (g.core_num == 0) {
         return;
     }
@@ -99,7 +99,6 @@ void kernel_main() {
         constexpr uint32_t gs_sem0 = get_named_compile_time_arg_val("gs_sem0");
         constexpr uint32_t gs_landed0 = get_named_compile_time_arg_val("gs_landed0");
         constexpr uint32_t stage_page_bytes = get_named_compile_time_arg_val("gs_stage_page_bytes");
-        static_assert(rt::GEOMETRY + Geometry::WORDS == rt::GS_ME, "the args header's Geometry block");
         const uint32_t me = get_arg_val<uint32_t>(rt::GS_ME);
         const uint32_t stage_base = get_read_ptr(cb_stage);  // fresh CB: the slot ring's base
         for (uint32_t j = 0; j < ::aten_gather::GS_BLOCKS; ++j) {
