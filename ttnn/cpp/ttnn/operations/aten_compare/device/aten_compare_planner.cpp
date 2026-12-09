@@ -18,46 +18,64 @@ namespace {
 using namespace ::aten_compare;
 using tt::tt_metal::DataType;
 
-// ---- blocking-model knobs (aten_compare_program_descriptor.py; measured values, see its comments) ----
-// row1_gather programs
+// ---- Blocking-model knobs: scheduling choices, measured on Blackhole p150b (device kernel time) ----
+// Every CB page count, loop trip count and the core count derive from these.
+//
+// row1_gather programs: BLOCK_TILES_MAX output tiles per block (one read -> compute -> write pass), CB_DEPTH blocks
+// held per streaming CB, READ_AHEAD_BLOCKS blocks of reads in flight (one NoC transaction id each; <= CB_DEPTH).
+// Small blocks pipeline a core's short run while the reader keeps the DRAM queue full: 384 tiles 9.6 -> 9.0 us,
+// 4096 tiles 65.0 -> 63.3 us against 8 tiles / depth 2 / read-ahead 1.
 constexpr uint32_t BLOCK_TILES_MAX = 2;    // output tiles per block
-constexpr uint32_t CB_DEPTH = 4;           // blocks resident per streaming CB
-constexpr uint32_t READ_AHEAD_BLOCKS = 3;  // blocks of reads in flight (NoC transaction ids)
-// tile_stream programs
-constexpr uint32_t STREAM_BLOCK_TILES_MAX = 1;
-constexpr uint32_t STREAM_CB_DEPTH = 5;
-constexpr uint32_t STREAM_READ_AHEAD_BLOCKS = 4;
+constexpr uint32_t CB_DEPTH = 4;           // blocks per streaming CB
+constexpr uint32_t READ_AHEAD_BLOCKS = 3;  // blocks of reads in flight
+// tile_stream programs (stream-only and resident-operand alike): one-tile blocks shorten the compute + write tail
+// behind a core's last read (384 tiles float32 12.5 -> 11.9 us, bf16 number 4.74 -> 4.52 us).
+constexpr uint32_t STREAM_BLOCK_TILES_MAX = 1;    // output tiles per block
+constexpr uint32_t STREAM_CB_DEPTH = 5;           // blocks per streaming CB
+constexpr uint32_t STREAM_READ_AHEAD_BLOCKS = 4;  // blocks of reads in flight
+// Core-count cap: at least this many output tiles per core.
 constexpr uint32_t MIN_TILES_PER_CORE = 1;
-constexpr uint32_t MIN_TILES_PER_CORE_BCAST = 2;  // tile_stream with a resident operand
+// ... in a tile_stream program with a resident (broadcast) operand, whose page every core of its run re-reads: fewer
+// cores share each DRAM bank of the broadcast pages (int32 causal mask, 128 tiles: 4.62 -> 3.76 us on 64 cores).
+constexpr uint32_t MIN_TILES_PER_CORE_BCAST = 2;
+// A core's run is cut into at least this many blocks when it has the tiles, so read -> compute -> write overlap.
 constexpr uint32_t MIN_BLOCKS_PER_CORE = 2;
-// row1_gather
+// row1_gather: output tiles per working tile (clamped to the holder's alignment cap), the writer's staging ring of
+// pre-zeroed output pages, and the pages per write batch (one read barrier and one write transaction id each).
 constexpr uint32_t GATHER_TILES_MAX = 32;
 constexpr uint32_t STAGING_TILES = 16;
 constexpr uint32_t STAGING_BATCH = 8;
-constexpr uint32_t DRAM_READ_ALIGNMENT = 64;  // bytes: l1 % 64 == dram % 64 on Blackhole DRAM reads
-constexpr uint32_t FACE_ROW_ELEMS = 16;       // elements in one face row
+// Bytes: a gathered DRAM piece lands at its source offset mod this (Blackhole DRAM reads need 64, Wormhole 32; 64
+// is the conservative choice for both, kept from the Python planner).
+constexpr uint32_t DRAM_READ_ALIGNMENT = 64;
+// NoC splits, (num, den): num of every den pieces / pages on the kernel's other NoC (DM_DYNAMIC_NOC when non-zero).
+// A full-grid stream is NoC-route or DRAM-endpoint bound and the two NoCs reach a DRAM channel through different
+// endpoints: row1_gather writes 1/3 on NoC0 ~35 -> ~26 us (9.27 MiB), row-0 reads 1/2 on NoC1 ~22 -> ~15 us.
 constexpr NocShare GATHER_NOC0_WRITE_SHARE{1, 3};
 constexpr NocShare GATHER_NOC1_READ_SHARE{1, 2};
+// tile_stream, walked resident programs: resident source pieces on NoC1. Parked at none: within noise on the default
+// split, and DM_DYNAMIC_NOC delays the data-movement kernels' start by ~0.1-0.2 us.
 constexpr NocShare RESIDENT_NOC1_READ_SHARE{0, 1};
+// tile_stream, invariant-resident programs: the cores (by a per-core phase) that read the one invariant page's piece
+// on NoC1, so ~110 reads of one piece do not queue at one endpoint ((1,) le (1,128,3072) bf16: 5190 -> 4369 ns).
 constexpr NocShare INVARIANT_NOC1_READ_SHARE{1, 2};
+// tile_stream writer: blocks written per writes-flushed wait + pop (1: every block; 1 / 2 / 4 measured within noise).
 constexpr uint32_t WRITE_FLUSH_BLOCKS = 1;
+// Burst tile_stream programs (every core's run fits the read-ahead window and has at least
+// STREAM_SPLIT_MIN_TILES_PER_CORE tiles): stream reads 1/2 on NoC1, writes 1/3 on NoC0 (384 tiles 7.73 -> 5.93 us);
+// outside the window the split costs (2048 tiles 31.2 -> 33.9 us).
 constexpr NocShare STREAM_NOC1_READ_SHARE{1, 2};
 constexpr NocShare STREAM_NOC0_WRITE_SHARE{1, 3};
 constexpr uint32_t STREAM_SPLIT_MIN_TILES_PER_CORE = 2;
+// The kernels' NoC transaction ids are 1..15 (NOC_MAX_TRANSACTION_ID on the device).
 constexpr uint32_t MAX_TRANSACTION_ID = 15;
 constexpr NocShare NO_SHARE{0, 1};
 
 constexpr uint32_t LEAD_DIMS = WALK_DIMS - 2;
 
-bool planner_fp32_dest(DataType holder) { return holder == DataType::FLOAT32 || holder == DataType::INT32; }
-
-uint32_t planner_elem_bytes(DataType holder) { return holder == DataType::BFLOAT16 ? 2 : 4; }
-
 bool planner_resident(uint32_t expand) {
     return expand == EXPAND_ROWS || expand == EXPAND_COLS || expand == EXPAND_BOTH;
 }
-
-uint32_t planner_tiles(uint32_t n, uint32_t tile) { return tt::div_up(n, tile); }
 
 struct PlannerGeometry {
     std::array<uint32_t, LEAD_DIMS> lead{};
@@ -119,7 +137,7 @@ void planner_solve(const PlanInputs& in, AtenComparePlan& p) {
     const size_t out_rank = in.out_shape.size();
 
     // ---- operand kinds (operand_kinds) ----
-    const bool wide = planner_fp32_dest(in.a_holder) || (!in.b_is_number && planner_fp32_dest(in.b_holder));
+    const bool wide = holder_fp32_dest(in.a_holder) || (!in.b_is_number && holder_fp32_dest(in.b_holder));
     auto own_kind = [](DataType h) {
         return h == DataType::BFLOAT16 ? KIND_BF16_WIDE : h == DataType::FLOAT32 ? KIND_FLOAT32 : KIND_INT32;
     };
@@ -142,8 +160,8 @@ void planner_solve(const PlanInputs& in, AtenComparePlan& p) {
 
     // ---- walk plan (_WalkPlan) ----
     const PlannerGeometry og = planner_geometry(in.out_shape, out_rank);
-    const uint32_t out_ht = planner_tiles(og.h, tile_h);
-    const uint32_t out_wt = planner_tiles(og.w, tile_w);
+    const uint32_t out_ht = tt::div_up(og.h, tile_h);
+    const uint32_t out_wt = tt::div_up(og.w, tile_w);
     std::array<uint32_t, 2> expand{};
     std::array<WalkArray, 2> axis_strides{};
     for (uint32_t k = 0; k < 2; ++k) {
@@ -155,7 +173,7 @@ void planner_solve(const PlanInputs& in, AtenComparePlan& p) {
         const bool rows = g.h == 1 && og.h > 1;
         const bool cols = g.w == 1 && og.w > 1;
         expand[k] = rows && cols ? EXPAND_BOTH : rows ? EXPAND_ROWS : cols ? EXPAND_COLS : EXPAND_NONE;
-        axis_strides[k] = planner_axis_strides(g.lead, planner_tiles(g.h, tile_h), planner_tiles(g.w, tile_w));
+        axis_strides[k] = planner_axis_strides(g.lead, tt::div_up(g.h, tile_h), tt::div_up(g.w, tile_w));
     }
     const WalkArray out_axis_strides = planner_axis_strides(og.lead, out_ht, out_wt);
     std::array<bool, 2> invariant{};
@@ -244,7 +262,7 @@ void planner_solve(const PlanInputs& in, AtenComparePlan& p) {
         p.a_expand = p.a_expand == EXPAND_COLS ? EXPAND_BOTH : p.a_expand;
         p.b_expand = p.b_expand == EXPAND_COLS ? EXPAND_BOTH : p.b_expand;
         auto stride_of = [](DataType h) {
-            return std::max<uint32_t>(1, DRAM_READ_ALIGNMENT / (FACE_ROW_ELEMS * planner_elem_bytes(h)));
+            return std::max<uint32_t>(1, DRAM_READ_ALIGNMENT / (tt::constants::FACE_WIDTH * holder_elem_bytes(h)));
         };
         p.row_stride = std::max(stride_of(in.a_holder), stride_of(in.b_holder));
         p.gather_tiles = std::min(GATHER_TILES_MAX, tile_h / p.row_stride);
@@ -288,7 +306,7 @@ void planner_solve(const PlanInputs& in, AtenComparePlan& p) {
 
     // bcast_site_compute + BCAST_DIM
     auto bcast = [&](uint32_t e, DataType holder) -> uint32_t {
-        if (!planner_resident(e) || !(planner_fp32_dest(holder) || !p.fp32_dest)) {
+        if (!planner_resident(e) || !(holder_fp32_dest(holder) || !p.fp32_dest)) {
             return BCAST_NONE;
         }
         return e == EXPAND_ROWS ? BCAST_ROW : e == EXPAND_COLS ? BCAST_COL : BCAST_SCALAR;
@@ -311,6 +329,18 @@ void planner_solve(const PlanInputs& in, AtenComparePlan& p) {
 }
 
 }  // namespace
+
+tt::DataFormat holder_cb_format(DataType holder) {
+    switch (holder) {
+        case DataType::FLOAT32: return tt::DataFormat::Float32;
+        case DataType::INT32: return tt::DataFormat::Int32;
+        default: return tt::DataFormat::UInt16;  // bf16 bits travel as 16-bit integers
+    }
+}
+
+uint32_t holder_elem_bytes(DataType holder) { return tt::datum_size(holder_cb_format(holder)); }
+
+bool holder_fp32_dest(DataType holder) { return holder == DataType::FLOAT32 || holder == DataType::INT32; }
 
 const AtenComparePlan& plan_for(const PlanInputs& inputs) {
     static std::mutex mutex;

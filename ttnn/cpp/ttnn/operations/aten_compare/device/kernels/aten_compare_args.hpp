@@ -10,9 +10,9 @@
 // Circular buffers, argument slots, variant codes and kernel indices of the aten_compare kernels. The kernels and
 // the program factory index every slot through these names (host and device include this one header).
 //
-// Common runtime args carry what is the same on every core (the walk geometry and the tensor addresses);
-// per-core runtime args carry each core's run (tile count, first walk position, page ids there) and, on the
-// compute kernel, the Python number b's bits and class (per call, rewritten on a cache hit).
+// Common runtime args carry what is the same on every core (the walk geometry, the tensor addresses and, on the
+// compute kernel, the Python number b's bits and class, per call and rewritten on a cache hit); per-core runtime
+// args carry each core's run (tile count, first walk position, page ids there).
 namespace aten_compare {
 
 // Kernel order in the ProgramDescriptor (= kernel handle in the cached Program).
@@ -198,8 +198,6 @@ enum : uint32_t {
     CTR,  // WALK_DIMS words
     A_IDX = CTR + WALK_DIMS,
     B_IDX,
-    NUMBER_BITS,   // per call: rewritten on every cache hit
-    NUMBER_CLASS,  // per call: rewritten on every cache hit
     COUNT
 };
 }  // namespace compute_rt
@@ -211,6 +209,8 @@ enum : uint32_t {
     B_DELTA = A_DELTA + WALK_DIMS,
     LAST_ROW_VALID_ROWS = B_DELTA + WALK_DIMS,
     LAST_COL_VALID_COLS,
+    NUMBER_BITS,   // b a number: its bits in the comparison dtype (per call, rewritten on a cache hit); else 0
+    NUMBER_CLASS,  // b a number: its NUMBER_* class (per call, rewritten on a cache hit); else 0
     COUNT
 };
 }  // namespace compute_common

@@ -37,7 +37,7 @@ struct Walk {
     uint32_t ext[WALK_DIMS];
 
     // Move to the next output tile of the walk; returns the level (0 = outermost) that incremented without wrapping.
-    inline uint32_t advance() {
+    uint32_t advance() {
         for (uint32_t d = WALK_DIMS - 1; d > 0; --d) {
             if (++ctr[d] < ext[d]) {
                 return d;
@@ -53,7 +53,7 @@ struct TileIndex {
     uint32_t idx;
     uint32_t delta[WALK_DIMS];
 
-    inline void step(uint32_t level) { idx += delta[level]; }
+    void step(uint32_t level) { idx += delta[level]; }
 };
 
 // Loaders: `Common` / `PerCore` are the kernel-type's arg getters (get_common_arg_val / get_arg_val).
@@ -78,7 +78,12 @@ inline void load_array(uint32_t* dst, Getter get, uint32_t first) {
 // Returns the working tile's row count; `tiles_left` (the core's output tiles not yet visited) is decremented by it.
 template <typename Visit, typename Step>
 inline uint32_t walk_working_tile(
-    Walk& walk, uint32_t& tiles_left, uint32_t gather_tiles, bool break_at_row_end, Visit&& visit, Step&& step) {
+    Walk& walk,
+    uint32_t& tiles_left,
+    uint32_t gather_tiles,
+    bool break_at_row_end,
+    const Visit& visit,
+    const Step& step) {
     constexpr uint32_t wt_level = WALK_DIMS - 1;
     uint32_t rows = 0;
     bool last;

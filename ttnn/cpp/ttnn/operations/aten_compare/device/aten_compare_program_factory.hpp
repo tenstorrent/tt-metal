@@ -17,8 +17,8 @@ namespace ttnn::operations::aten_compare {
 // aten_compare::kernel (kernels/aten_compare_args.hpp).
 //   create_descriptor          cache miss: looks up the memoized plan (aten_compare_planner.hpp) and emits CBs,
 //                              kernels and every argument;
-//   override_runtime_arguments cache hit: writes the tensor addresses (reader / writer common args) and each core's
-//                              compute NUMBER_BITS / NUMBER_CLASS; everything else is fixed by the key.
+//   override_runtime_arguments cache hit: writes the tensor addresses (reader / writer common args) and the
+//                              compute NUMBER_BITS / NUMBER_CLASS (common args); everything else is fixed by the key.
 struct AtenCompareProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const AtenCompareParams& attrs, const AtenCompareInputs& t, Tensor& output);

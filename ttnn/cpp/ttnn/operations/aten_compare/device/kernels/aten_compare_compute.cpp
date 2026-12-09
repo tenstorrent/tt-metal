@@ -103,7 +103,7 @@
 //
 // A Python number b (b_is_number): no cb_b_tiles. The host converts the number to the comparison dtype's bits (and,
 // for an int32 comparison, classifies an int past int32's range as above / below every element); the bits and class
-// are per-core runtime args (never a CB, a define or a CT arg, so every number shares one program). The CompareNumber
+// are common runtime args (never a CB, a define or a CT arg, so every number shares one program). The CompareNumber
 // element (UnaryOp base, runtime state) turns `x OP n` once on the TRISC into an interval of the order (or its
 // complement), so every element is one interval test; a number past int32's range resolves to a constant result.
 
@@ -1916,7 +1916,8 @@ void kernel_main() {
         DataflowBuffer a_buf(cb_a_tiles);
         DataflowBuffer out_buf(cb_out_tiles);
         const CompareNumber<op_code, holder, a_kind> element(
-            get_arg_val<uint32_t>(rt::NUMBER_BITS), get_arg_val<uint32_t>(rt::NUMBER_CLASS));
+            get_common_arg_val<uint32_t>(common_slot::NUMBER_BITS),
+            get_common_arg_val<uint32_t>(common_slot::NUMBER_CLASS));
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
             const uint32_t first = block_idx * block_tiles;
             const uint32_t extent =
