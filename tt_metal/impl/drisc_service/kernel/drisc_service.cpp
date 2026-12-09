@@ -84,20 +84,39 @@ enum CarveState : uint8_t {
 
 struct alignas(256) StreamState {
     abi::StreamDesc desc;
-    uint32_t issued[abi::STREAM_MAX_RECV];
-    uint32_t dram_off[abi::STREAM_MAX_RECV];
-    uint32_t dram_end[abi::STREAM_MAX_RECV];
-    uint32_t ring_addr[abi::STREAM_MAX_RECV];
-    uint32_t ring_end;
-    uint32_t dram_layer_bytes;
-    uint32_t window_mask;
-    uint32_t layer_mask;
-    uint32_t max_coalesce;
     uint32_t ack_base;
     uint32_t target_seq;
-    uint8_t next_r;
-    uint8_t done_recv;
+    uint8_t moe_mode;
     bool all_issued;
+    uint8_t pad0[2];
+    union {
+        struct {
+            uint32_t issued[abi::STREAM_MAX_RECV];
+            uint32_t dram_off[abi::STREAM_MAX_RECV];
+            uint32_t dram_end[abi::STREAM_MAX_RECV];
+            uint32_t ring_addr[abi::STREAM_MAX_RECV];
+            uint32_t ring_end;
+            uint32_t dram_layer_bytes;
+            uint32_t window_mask;
+            uint32_t layer_mask;
+            uint32_t max_coalesce;
+            uint8_t next_r;
+            uint8_t done_recv;
+        } tp;
+        struct {
+            uint32_t loads_addr;
+            uint32_t expert_stride;
+            uint32_t region_stride;
+            uint32_t cur_src;
+            uint32_t cur_dst;
+            uint32_t first_off;
+            uint32_t c;
+            uint16_t l;
+            uint16_t ce;
+            uint8_t first;
+            uint8_t fan;
+        } moe;
+    };
 };
 static_assert(sizeof(StreamState) == 256, "StreamState must be power-of-two sized for shift indexing");
 
@@ -168,13 +187,13 @@ struct DmaInFlight {
 };
 
 uint32_t window_entry_addr(uint32_t slot, uint32_t entry) {
-    return l1::BATCH_WINDOWS_START + slot * l1::WINDOW_SIZE +
-           (entry & (2 * l1::WINDOW_HALF_COMMANDS - 1)) * sizeof(abi::KernelCommand);
+    const uint32_t e = entry & (2 * l1::WINDOW_HALF_COMMANDS - 1);
+    return l1::BATCH_WINDOWS_START + ((slot << 8) + (slot << 7)) + ((e << 4) + (e << 3));
 }
 
 // Retires the cursor's window pull once it lands, then pulls the list's next half once the window half it lands in has
 // been fully loaded. At most one pull per client is in flight.
-FORCE_INLINE void pump_window(CarveCursor& carve, uint32_t slot) {
+__attribute__((noinline)) void pump_window(CarveCursor& carve, uint32_t slot) {
     if (carve.pull_trid != 0) {
         if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, carve.pull_trid)) {
             return;
@@ -193,8 +212,8 @@ FORCE_INLINE void pump_window(CarveCursor& carve, uint32_t slot) {
     free_pull_trids &= free_pull_trids - 1;
     noc_async_read_with_trid(
         window_entry_addr(slot, first),
-        carve.batch_list.at_offset(first * sizeof(abi::KernelCommand)),
-        entries * sizeof(abi::KernelCommand),
+        carve.batch_list.at_offset((first << 4) + (first << 3)),
+        (entries << 4) + (entries << 3),
         carve.pull_trid);
 }
 
@@ -225,7 +244,22 @@ FORCE_INLINE uint32_t rdcyc() {
     return c;
 }
 
-FORCE_INLINE void load_stream_desc(StreamState& st, uint32_t slot, uint32_t desc_addr, uint32_t init_seq) {
+// Cold-path shift-add multiply so drisc_service ELF emits 0 hardware `mul` instructions.
+__attribute__((noinline)) uint32_t soft_mul(uint32_t a, uint32_t b) {
+    uint32_t res = 0u;
+    while (a != 0u) {
+        uint32_t bit = a & 1u;
+        asm volatile("" : "+r"(bit));
+        if (bit) {
+            res += b;
+        }
+        a >>= 1;
+        b <<= 1;
+    }
+    return res;
+}
+
+__attribute__((noinline)) void load_stream_desc(StreamState& st, uint32_t slot, uint32_t desc_addr, uint32_t init_seq) {
     const volatile abi::StreamDesc* src = reinterpret_cast<const volatile abi::StreamDesc*>(
         desc_addr != 0u ? desc_addr : l1::stream_desc_addr(slot, 0));
     st.desc.dram_src_base = src->dram_src_base;
@@ -238,29 +272,71 @@ FORCE_INLINE void load_stream_desc(StreamState& st, uint32_t slot, uint32_t desc
     st.desc.total_blocks = src->total_blocks;
     st.desc.num_receivers = src->num_receivers;
     st.desc.max_coalesce = src->max_coalesce;
-    st.ring_end = st.desc.recv_l1_base + st.desc.window_blocks * st.desc.block_bytes;
-    st.dram_layer_bytes = st.desc.dram_layer_blocks * st.desc.block_bytes;
-    st.ack_base = l1::stream_ack_addr(slot, 0);
-    st.window_mask = st.desc.window_blocks - 1u;
-    st.layer_mask = st.desc.dram_layer_blocks ? (st.desc.dram_layer_blocks - 1u) : 0u;
-    st.target_seq = init_seq + st.desc.total_blocks;
-    const uint32_t init_ring_addr = st.desc.recv_l1_base + (init_seq & st.window_mask) * st.desc.block_bytes;
+    st.desc.per_e = src->per_e;
+    st.desc.n_load = src->n_load;
+    st.desc.scatter_fan = src->scatter_fan;
     for (uint32_t r = 0; r < st.desc.num_receivers; ++r) {
         st.desc.recv_noc_xy[r] = src->recv_noc_xy[r];
-        st.issued[r] = init_seq;
-        const uint32_t dstart = r * st.desc.dram_recv_stride;
-        st.dram_off[r] = dstart;
-        st.dram_end[r] = dstart + st.dram_layer_bytes;
-        st.ring_addr[r] = init_ring_addr;
     }
-    uint32_t mc = st.desc.max_coalesce ? uint32_t(st.desc.max_coalesce) : (abi::CHUNK_SIZE / st.desc.block_bytes);
-    if (mc == 0u) {
-        mc = 1u;
-    }
-    st.max_coalesce = mc;
-    st.next_r = 0;
-    st.done_recv = 0;
+    st.ack_base = l1::stream_ack_addr(slot, 0);
+    st.target_seq = init_seq + st.desc.total_blocks;
     st.all_issued = false;
+
+    if (st.desc.n_load != 0u) {
+        st.moe_mode = 1u;
+        uint32_t fan = st.desc.scatter_fan;
+        if (fan == 0u) {
+            fan = 1u;
+        }
+        if (fan > 4u) {
+            fan = 4u;
+        }
+        if (fan > st.desc.num_receivers) {
+            fan = st.desc.num_receivers;
+        }
+        st.moe.fan = static_cast<uint8_t>(fan);
+        st.moe.loads_addr =
+            st.desc.dram_layer_blocks != 0u ? st.desc.dram_layer_blocks : l1::stream_loads_addr(slot);
+        st.moe.expert_stride = soft_mul(st.desc.per_e, st.desc.dram_recv_stride);
+        st.moe.region_stride = soft_mul(st.desc.per_e, st.desc.block_bytes);
+        st.moe.l = 0u;
+        st.moe.ce = 0u;
+        st.moe.first = 0u;
+        st.moe.first_off = 0u;
+        st.moe.c = init_seq;
+        const uint32_t lw = *reinterpret_cast<const volatile uint32_t*>(st.moe.loads_addr);
+        st.moe.cur_src = soft_mul(lw & 0xFFu, st.moe.expert_stride);
+        st.moe.cur_dst = st.desc.recv_l1_base + soft_mul((lw >> 8) & 0xFFu, st.moe.region_stride);
+    } else {
+        st.moe_mode = 0u;
+        st.tp.ring_end = st.desc.recv_l1_base + soft_mul(st.desc.window_blocks, st.desc.block_bytes);
+        st.tp.dram_layer_bytes = soft_mul(st.desc.dram_layer_blocks, st.desc.block_bytes);
+        st.tp.window_mask = st.desc.window_blocks - 1u;
+        st.tp.layer_mask = st.desc.dram_layer_blocks ? (st.desc.dram_layer_blocks - 1u) : 0u;
+        const uint32_t init_ring_addr =
+            st.desc.recv_l1_base + soft_mul(init_seq & st.tp.window_mask, st.desc.block_bytes);
+        uint32_t dstart = 0u;
+        for (uint32_t r = 0; r < st.desc.num_receivers; ++r) {
+            st.tp.issued[r] = init_seq;
+            st.tp.dram_off[r] = dstart;
+            st.tp.dram_end[r] = dstart + st.tp.dram_layer_bytes;
+            st.tp.ring_addr[r] = init_ring_addr;
+            dstart += st.desc.dram_recv_stride;
+        }
+        uint32_t mc = st.desc.max_coalesce;
+        if (mc == 0u) {
+            const uint32_t blk = st.desc.block_bytes;
+            for (uint32_t rem = abi::CHUNK_SIZE; rem >= blk; rem -= blk) {
+                ++mc;
+            }
+        }
+        if (mc == 0u) {
+            mc = 1u;
+        }
+        st.tp.max_coalesce = mc;
+        st.tp.next_r = 0;
+        st.tp.done_recv = 0;
+    }
     if constexpr (kProfileStream) {
         g_prof = {};
         g_prof.t_start = rdcyc();
@@ -303,15 +379,28 @@ FORCE_INLINE bool carve_ready(uint32_t slot) {
         StreamState& st = streams[slot];
         const uint32_t nrecv = st.desc.num_receivers;
         const uint32_t window = st.desc.window_blocks;
-        const uint32_t total = st.target_seq;
         const uint32_t ack_base = st.ack_base;
-        uint32_t r = st.next_r;
+        if (st.moe_mode != 0u) {
+            const uint32_t first = st.moe.first;
+            const uint32_t fan = st.moe.fan;
+            const uint32_t count = (nrecv - first < fan) ? (nrecv - first) : fan;
+            const uint32_t c = st.moe.c;
+            for (uint32_t k = 0; k < count; ++k) {
+                const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + ((first + k) << 4));
+                if (c - acked >= window) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        const uint32_t total = st.target_seq;
+        uint32_t r = st.tp.next_r;
         for (uint32_t tries = 0; tries < nrecv; ++tries) {
-            const uint32_t iss = st.issued[r];
+            const uint32_t iss = st.tp.issued[r];
             if (iss < total) {
                 const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << 4));
                 if (iss - acked < window) {
-                    st.next_r = static_cast<uint8_t>(r);
+                    st.tp.next_r = static_cast<uint8_t>(r);
                     return true;
                 }
             }
@@ -384,6 +473,7 @@ FORCE_INLINE void start_transaction(
     t.client_slot = static_cast<uint8_t>(slot);
     t.stream_recv = 0xFFu;
     t.stream_blocks = 0u;
+    t.stream_fan = 0u;
     const bool local = abi::command_kind(carve.cmd) == abi::CMD_LOCAL;
     t.dma_read_pending = local || dma_readable(src, payload_bytes);
     t.noc_read_pending = !t.dma_read_pending;
@@ -399,6 +489,194 @@ FORCE_INLINE void start_transaction(
     } else {
         noc_async_read_with_trid(t.l1_addr, src, payload_bytes, trid);
     }
+}
+
+// MoE load-list + contiguous scatter accept loop (kept out-of-line so main()'s TP/copy hot path has zero extra spills).
+__attribute__((noinline)) void accept_moe_stream(
+    uint32_t slot,
+    bool shared,
+    uint32_t& turn,
+    TransactionRing& txn_ring,
+    BounceArena& bounce_arena,
+    DmaInFlight& dma) {
+    Client& client = clients[slot];
+    CarveCursor& carve = client.carve;
+    StreamState& st = streams[slot];
+    const uint32_t nrecv = st.desc.num_receivers;
+    const uint32_t window = st.desc.window_blocks;
+    const uint32_t blk_bytes = st.desc.block_bytes;
+    const uint32_t ack_base = st.ack_base;
+    const uint32_t fan = st.moe.fan;
+    while (!txn_ring.full()) {
+        if (dma.reads >= 4) {
+            turn_bytes = turn;
+            return;
+        }
+        const uint32_t first = st.moe.first;
+        const uint32_t count = (nrecv - first < fan) ? (nrecv - first) : fan;
+        uint32_t bytes;
+        if (count == 1u) {
+            bytes = blk_bytes;
+        } else if (count == 2u) {
+            bytes = blk_bytes << 1;
+        } else if (count == 3u) {
+            bytes = (blk_bytes << 1) + blk_bytes;
+        } else {
+            bytes = blk_bytes << 2;
+        }
+        if (!bounce_arena.can_fit(bytes)) {
+            if constexpr (kProfileStream) {
+                if (g_prof.active) ++g_prof.blk_arena;
+            }
+            turn_bytes = turn;
+            return;
+        }
+        const uint32_t c = st.moe.c;
+        bool ok = true;
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t acked =
+                *reinterpret_cast<const volatile uint32_t*>(ack_base + ((first + k) << 4));
+            if (c - acked >= window) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            turn_bytes = shared ? abi::CHUNK_SIZE : 0u;
+            return;
+        }
+        if (shared && turn > 0 && bytes > abi::CHUNK_SIZE - turn) {
+            turn_bytes = abi::CHUNK_SIZE;
+            return;
+        }
+        BounceArena::Allocation extent;
+        if (!bounce_arena.try_alloc(bytes, extent)) {
+            if constexpr (kProfileStream) {
+                if (g_prof.active) ++g_prof.blk_arena;
+            }
+            turn_bytes = turn;
+            return;
+        }
+        const uint64_t src_addr = st.desc.dram_src_base + st.moe.cur_src + st.moe.first_off;
+        const uint32_t dst_addr = st.moe.cur_dst;
+
+        bool last = false;
+        const uint32_t next_first = first + count;
+        if (next_first < nrecv) {
+            st.moe.first = static_cast<uint8_t>(next_first);
+            st.moe.first_off += bytes;
+        } else {
+            st.moe.first = 0u;
+            st.moe.first_off = 0u;
+            st.moe.c = c + 1u;
+            const uint32_t next_ce = st.moe.ce + 1u;
+            if (next_ce < st.desc.per_e) {
+                st.moe.ce = static_cast<uint16_t>(next_ce);
+                st.moe.cur_src += st.desc.dram_recv_stride;
+                st.moe.cur_dst += blk_bytes;
+            } else {
+                st.moe.ce = 0u;
+                const uint32_t next_l = st.moe.l + 1u;
+                if (next_l < st.desc.n_load) {
+                    st.moe.l = static_cast<uint16_t>(next_l);
+                    const uint32_t lw =
+                        *reinterpret_cast<const volatile uint32_t*>(st.moe.loads_addr + (next_l << 2));
+                    st.moe.cur_src = soft_mul(lw & 0xFFu, st.moe.expert_stride);
+                    st.moe.cur_dst =
+                        st.desc.recv_l1_base + soft_mul((lw >> 8) & 0xFFu, st.moe.region_stride);
+                } else {
+                    last = true;
+                    st.all_issued = true;
+                    carve.state = CARVE_IDLE;
+                    ++client.accepted;
+                }
+            }
+        }
+
+        const uint32_t trid = txn_ring.claim_trid();
+        Transaction& t = transactions[trid];
+        t.dst.local_addr = dst_addr;
+        t.dst.noc_xy_addr = st.desc.recv_noc_xy[first];
+        t.l1_addr = extent.addr;
+        t.payload_bytes = bytes;
+        t.alloc_bytes = extent.alloc_bytes;
+        t.last_of_cmd = last;
+        t.client_slot = static_cast<uint8_t>(slot);
+        t.dma_read_pending = true;
+        t.noc_read_pending = false;
+        t.dma_write = false;
+        t.stream_recv = static_cast<uint8_t>(first);
+        t.stream_blocks = 1u;
+        t.stream_sent_l1_addr = st.desc.recv_sent_l1_addr;
+        t.stream_fan = static_cast<uint8_t>(count);
+        t.scatter_idx = 0u;
+        t.scatter_blk_bytes = blk_bytes;
+        if (count > 1u) {
+            for (uint32_t k = 0; k < count; ++k) {
+                t.scatter_xy[k] = st.desc.recv_noc_xy[first + k];
+            }
+        }
+
+        experimental::dma_async_read<false>(dma_read_stream, src_addr, extent.addr, bytes);
+        dma.read_started = true;
+        ++dma.reads;
+        ++client.inflight;
+        turn += bytes;
+        if (last) {
+            turn_bytes = abi::CHUNK_SIZE;
+            return;
+        }
+        if (shared && turn >= abi::CHUNK_SIZE) {
+            turn_bytes = turn;
+            return;
+        }
+    }
+    turn_bytes = shared ? turn : 0u;
+}
+
+// Scatter posted-write + pipelined SENT atomic emitter (out-of-line so TP single-recv issue_writes stays register-lean).
+__attribute__((noinline)) bool issue_scatter_write(Transaction& t, TransactionRing& txn_ring) {
+    const uint32_t blk = t.scatter_blk_bytes;
+    uint32_t k = t.scatter_idx;
+    if (blk <= NOC_MAX_BURST_SIZE) {
+        uint32_t src_off = (k == 0u) ? 0u : (k == 1u ? blk : (k == 2u ? (blk << 1) : (blk << 1) + blk));
+        while (k < t.stream_fan) {
+            const abi::NocEndpoint rdst{t.dst.local_addr, t.scatter_xy[k]};
+            const uint32_t n = noc_try_posted_write_packet(t.l1_addr + src_off, rdst, blk);
+            if (n == 0) {
+                t.scatter_idx = static_cast<uint8_t>(k);
+                return false;
+            }
+            noc_inc_sent_credit(t.scatter_xy[k], t.stream_sent_l1_addr, 1u);
+            src_off += blk;
+            ++k;
+        }
+    } else {
+        uint32_t src_off = (k == 0u) ? 0u : (k == 1u ? blk : (k == 2u ? (blk << 1) : (blk << 1) + blk));
+        while (k < t.stream_fan) {
+            const abi::NocEndpoint rdst{t.dst.local_addr, t.scatter_xy[k]};
+            while (txn_ring.write_issued_bytes() < blk) {
+                const uint32_t done = txn_ring.write_issued_bytes();
+                const uint32_t n =
+                    noc_try_posted_write_packet(t.l1_addr + src_off + done, rdst.at_offset(done), blk - done);
+                if (n == 0) {
+                    break;
+                }
+                txn_ring.add_write_issued_bytes(n);
+            }
+            if (txn_ring.write_issued_bytes() < blk) {
+                t.scatter_idx = static_cast<uint8_t>(k);
+                return false;
+            }
+            noc_inc_sent_credit(t.scatter_xy[k], t.stream_sent_l1_addr, 1u);
+            txn_ring.reset_write_issued_bytes();
+            src_off += blk;
+            ++k;
+        }
+    }
+    t.posted_sent_target = noc_posted_writes_num_issued[noc_index];
+    txn_ring.mark_write_issued();
+    return true;
 }
 
 // Accept: carve client commands into transactions and start their read legs,
@@ -422,13 +700,20 @@ FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bo
         uint32_t turn = turn_bytes;
         if (carve.state == CARVE_STREAM_NEXT) {
             StreamState& st = streams[slot];
+            if (st.moe_mode != 0u) {
+                accept_moe_stream(slot, shared, turn, txn_ring, bounce_arena, dma);
+                if (!shared || turn_bytes < abi::CHUNK_SIZE) {
+                    return;
+                }
+                continue;
+            }
             const uint32_t nrecv = st.desc.num_receivers;
             const uint32_t window = st.desc.window_blocks;
-            const uint32_t total = st.target_seq;
             const uint32_t blk_bytes = st.desc.block_bytes;
             const uint32_t ack_base = st.ack_base;
-            const uint32_t max_coal = st.max_coalesce;
-            uint32_t r = st.next_r;
+            const uint32_t total = st.target_seq;
+            const uint32_t max_coal = st.tp.max_coalesce;
+            uint32_t r = st.tp.next_r;
             while (!txn_ring.full()) {
                 if (dma.reads >= 4) {
                     turn_bytes = turn;
@@ -447,7 +732,7 @@ FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bo
                 uint32_t run = 1u;
                 uint32_t bytes = blk_bytes;
                 for (uint32_t tries = 0; tries < nrecv; ++tries) {
-                    const uint32_t iss = st.issued[r];
+                    const uint32_t iss = st.tp.issued[r];
                     if (iss < total) {
                         const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << 4));
                         const uint32_t in_ring = iss - acked;
@@ -456,11 +741,11 @@ FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bo
                                 run = window - in_ring;
                                 const uint32_t rem = total - iss;
                                 if (rem < run) run = rem;
-                                const uint32_t rpos = iss & st.window_mask;
+                                const uint32_t rpos = iss & st.tp.window_mask;
                                 const uint32_t cring = window - rpos;
                                 if (cring < run) run = cring;
                                 if (st.desc.dram_layer_blocks != 0u) {
-                                    const uint32_t dpos = iss & st.layer_mask;
+                                    const uint32_t dpos = iss & st.tp.layer_mask;
                                     const uint32_t clayer = st.desc.dram_layer_blocks - dpos;
                                     if (clayer < run) run = clayer;
                                 }
@@ -476,7 +761,7 @@ FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bo
                                 } else if (run == 5u) {
                                     bytes = (blk_bytes << 2) + blk_bytes;
                                 } else {
-                                    bytes = run * blk_bytes;
+                                    bytes = soft_mul(run, blk_bytes);
                                 }
                             }
                             found = true;
@@ -507,24 +792,24 @@ FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bo
                 }
                 const uint32_t trid = txn_ring.claim_trid();
                 Transaction& t = transactions[trid];
-                const uint64_t src_addr = st.desc.dram_src_base + st.dram_off[r];
-                const uint32_t dst_addr = st.ring_addr[r];
+                const uint64_t src_addr = st.desc.dram_src_base + st.tp.dram_off[r];
+                const uint32_t dst_addr = st.tp.ring_addr[r];
                 const uint16_t recv_xy = st.desc.recv_noc_xy[r];
                 const uint8_t cur_r = static_cast<uint8_t>(r);
 
                 uint32_t raddr = dst_addr + bytes;
-                if (raddr == st.ring_end) raddr = st.desc.recv_l1_base;
-                st.ring_addr[r] = raddr;
-                uint32_t doff = st.dram_off[r] + bytes;
-                if (st.dram_layer_bytes != 0u && doff == st.dram_end[r]) doff -= st.dram_layer_bytes;
-                st.dram_off[r] = doff;
+                if (raddr == st.tp.ring_end) raddr = st.desc.recv_l1_base;
+                st.tp.ring_addr[r] = raddr;
+                uint32_t doff = st.tp.dram_off[r] + bytes;
+                if (st.tp.dram_layer_bytes != 0u && doff == st.tp.dram_end[r]) doff -= st.tp.dram_layer_bytes;
+                st.tp.dram_off[r] = doff;
 
-                const uint32_t new_iss = st.issued[r] + run;
-                st.issued[r] = new_iss;
+                const uint32_t new_iss = st.tp.issued[r] + run;
+                st.tp.issued[r] = new_iss;
                 bool last = false;
                 if (new_iss == total) {
-                    ++st.done_recv;
-                    if (st.done_recv == nrecv) {
+                    ++st.tp.done_recv;
+                    if (st.tp.done_recv == nrecv) {
                         st.all_issued = true;
                         last = true;
                         carve.state = CARVE_IDLE;
@@ -532,7 +817,7 @@ FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bo
                     }
                 }
                 r = (r + 1u == nrecv) ? 0u : (r + 1u);
-                st.next_r = static_cast<uint8_t>(r);
+                st.tp.next_r = static_cast<uint8_t>(r);
 
                 t.dst.local_addr = dst_addr;
                 t.dst.noc_xy_addr = recv_xy;
@@ -547,6 +832,7 @@ FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bo
                 t.stream_recv = cur_r;
                 t.stream_blocks = static_cast<uint16_t>(run);
                 t.stream_sent_l1_addr = st.desc.recv_sent_l1_addr;
+                t.stream_fan = 1u;
 
                 uint32_t td0 = 0;
                 if constexpr (kProfileStream) { if (g_prof.active) td0 = rdcyc(); }
@@ -724,12 +1010,19 @@ FORCE_INLINE void issue_writes(TransactionRing& txn_ring, DmaInFlight& dma, uint
         }
         if (txn_ring.write_issued_bytes() == 0 && clients[t.client_slot].state == SLOT_DETACHING) {
             t.stream_recv = 0xFFu;
+            t.stream_fan = 0u;
             txn_ring.mark_write_issued();
             continue;
         }
         uint32_t tw0 = 0;
         if constexpr (kProfileStream) { if (g_prof.active) tw0 = rdcyc(); }
         if (t.stream_recv != 0xFFu) {
+            if (t.stream_fan > 1u) {
+                if (!issue_scatter_write(t, txn_ring)) {
+                    break;
+                }
+                continue;
+            }
             if (txn_ring.write_issued_bytes() == 0 && t.payload_bytes <= NOC_MAX_BURST_SIZE) {
                 const uint32_t n = noc_try_posted_write_packet(t.l1_addr, t.dst, t.payload_bytes);
                 if constexpr (kProfileStream) { if (g_prof.active) g_prof.c_noc_wr += rdcyc() - tw0; }

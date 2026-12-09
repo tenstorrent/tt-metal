@@ -27,6 +27,7 @@
 #define X280_DB_MODE_BATCH_PREBUILT 5u /* keep DRISC queue full with pre-built CMD_BATCH slots */
 #define X280_DB_MODE_CREDIT_STREAM 6u  /* Path A: X280 in credit loop + CMD_BATCH */
 #define X280_DB_MODE_PATH_B_STREAM 7u  /* Path B: X280 sends 1 CMD_STREAM; credits direct to DRISC */
+#define X280_DB_MODE_MOE_STREAM 8u     /* Phase 3 Option 1: Unified CMD_STREAM + loads[] + scatter */
 
 /* Status codes reported per hart */
 #define X280_DB_STATUS_INIT 0u
@@ -87,6 +88,11 @@ typedef struct {
     uint64_t dram_src_stride;   /* stride between blocks in DRAM */
     uint64_t recv_l1_base;      /* Tensix L1 ring base (aligned 64B) */
     uint64_t lim_base_addr;     /* X280 LIM addr of this BenchArgs block */
+    uint32_t moe_per_e;         /* Phase 3 MoE: chunks per expert load */
+    uint32_t moe_n_load;        /* Phase 3 MoE: loads per call (1..32) */
+    uint32_t moe_scatter_fan;   /* Phase 3 MoE: scatter fan (1, 2, 4) */
+    uint32_t moe_num_calls;     /* Phase 3 MoE: sequential MoE calls to run */
+    uint32_t moe_loads[32];     /* Phase 3 MoE: (expert_id & 0xFF) | ((ring_region & 0xFF) << 8) */
     x280_db_seat_t seats[X280_DB_MAX_SEATS];
 } x280_db_args_t;
 
@@ -114,6 +120,10 @@ typedef struct {
 
 /* Per-seat completion ticks at X280_DB_OFF_SEAT_TICKS (16 * 8 B = 128 B) */
 #define X280_DB_OFF_SEAT_TICKS 0x1A00u
+/* Per-hart prep+launch ticks at X280_DB_OFF_PREP_TICKS (4 * 8 B = 32 B) */
+#define X280_DB_OFF_PREP_TICKS 0x1A80u
+/* 4-hart inter-call barrier cache lines (4 * 64 B = 256 B) */
+#define X280_DB_OFF_BARRIER 0x1B00u
 
 #if defined(__cplusplus)
 static_assert(sizeof(x280_db_kernel_cmd_t) == 24, "KernelCommand must be 24 B");
