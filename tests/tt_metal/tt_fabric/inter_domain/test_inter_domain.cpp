@@ -31,7 +31,7 @@
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <internal/fabric/inter_domain.hpp>
-#include <tt-metalium/experimental/fabric/fabric_telemetry_reader.hpp>
+#include "tt_metal/fabric/fabric_telemetry_reader.hpp"
 
 #include <internal/cluster.hpp>
 
