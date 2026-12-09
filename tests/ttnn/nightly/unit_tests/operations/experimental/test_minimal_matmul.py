@@ -709,8 +709,7 @@ def swiglu_oai_golden(gate, up, alpha=1.702, limit=7.0):
     return gate * torch.sigmoid(alpha * gate) * (up.clamp(min=-limit, max=limit) + 1)
 
 
-# The in-loop path (sbw2) and the swiglu_block epilogue (sbw3: a gate / up pair straddles two subblocks; bias), in fp32
-# and bf16 DST. The input's scale puts about half the gate / up values past the clamps at +-7.
+# sbw2 takes the in-loop path, sbw3 the epilogue; the 0.6 weight scale puts about half the values past the clamps.
 @pytest.mark.parametrize(
     "out_N, N_block_size, subblock_h, subblock_w",
     [(256, 8, 2, 2), (384, 6, 1, 3)],
@@ -719,7 +718,6 @@ def swiglu_oai_golden(gate, up, alpha=1.702, limit=7.0):
 @pytest.mark.parametrize("use_bias", [False, True], ids=["no_bias", "bias"])
 @pytest.mark.parametrize("fp32_dest", [True, False], ids=["fp32_dest", "bf16_dest"])
 def test_linear_swiglu_oai(device, out_N, N_block_size, subblock_h, subblock_w, use_bias, fp32_dest):
-    """fuse_swiglu=True, swiglu_oai=True: gpt-oss's clamped SwiGLU."""
     torch.manual_seed(0)
     M, K = 256, 256
     torch_input = torch.randn((M, K), dtype=torch.float32).bfloat16().float()
