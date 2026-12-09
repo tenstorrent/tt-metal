@@ -407,3 +407,25 @@ Next step: write the three files and the fixture, `bash -n`, py_compile, `ttp ki
 - Next: read sp2.result -> `ttp note "STOPPATH: ok <driver commit> ..."` with seconds per test, or `STOPPATH: miss <what>`.
   Then f202: /health for 'preparing' (condition 2b), leaves staged from yyz2-c21u08's own cache (text_encoder 47 G;
   never blx04's symlinked leaves), `stage1598.sh small`, gate/submit conditions, proof clip, READY, one note to sulphur.
+
+## Leaves copy started, condition reads (task 1639, run 6245, 07:45 EST 12-09)
+
+- sp2: blx04 broker job 469 submitted 07:38:16 EST (the chain waited behind t1642's job). Read
+  `/home/smarton/fasth3/data/t1598/sp2.result` when `ttp detach --check tt-project/state/runs/6245/sp2.rc` says ended.
+- Condition 2a: `ttp task sulphur show 9912` read `status: done` at about 07:16 EST.
+- Condition 2b, NOT met at 07:34:43 EST: f202 `http://127.0.0.1:19090/health` read device_ready True, worker_up False,
+  preparing "the users' last model is owed a reload", jobs_running 0, queue_depth 0; ltx-idle-check rc 1 with the same
+  words (it now goes busy on `preparing` itself); broker job 539 of ltx-host was the worker loading.
+- f202's broker has `TTDEV_GUEST_IDLE_CMD=<ltx-idle-check>` (ledger entry 8508): the broker itself holds guests back
+  while the worker is not idle.
+- The f202 lane had only the Flash transformer leaf. A job without `T1588_BUILD=1` refuses a missing leaf (it does not
+  convert), so the five others are copied: `tt-project/t1598/leaves1598.sh all`, detached as `leaves1598`
+  (`tt-project/state/runs/6245/leaves1598.log|.rc`), from the yyz2-c21u08 lane's own cache
+  (`/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3`), relayed through blx04 (the boxes have no route to each
+  other), 100 MB/s cap, sha256 list checked before the rename. About 54 G; the lane folder was 42 G of its 300 G cap.
+  Ledger entry 8614 (f202). A rerun goes on from the files that are whole; `leaves1598.sh list` reads what is placed.
+- Still to do: `chain1598.sh` defaults to `build.env` (5th argument): the proof clip must run with NO build file.
+  gate1598.sh: add the /health read (device_ready and worker_up true, `preparing` empty; model: t1599/submit1599.sh
+  lines 80-110). submit1598.sh: refuse without a `STOPPATH: ok` record and without sulphur task 9912 done. Then
+  `ttp lock f202 -- tt-project/t1598/stage1598.sh small`, a dry test of job1598.sh's new stop loop with stubs, HOLD
+  opened only with conditions 1 and 2 met, the proof clip (`chain1598.sh 1 5 flashon-f202 <plan> ""`), READY, one note.
