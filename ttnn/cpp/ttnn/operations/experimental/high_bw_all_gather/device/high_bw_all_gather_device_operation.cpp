@@ -425,6 +425,11 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_hit(
     const auto& output_tensor = tensor_args.output_tensor;
     TT_FATAL(output_tensor.is_allocated(), "Output tensor must be allocated in buffers on device!");
     validate_slot_extent_control_mix(args, tensor_args);
+    // (the program key holds the prefix tensor's shape, not its mesh: a sibling mesh's tensor would hit)
+    TT_FATAL(
+        !tensor_args.has_gathered_prefix_metadata() ||
+            tensor_args.gathered_prefix_tensor->device() == tensor_args.input_tensor.device(),
+        "high_bw_all_gather gathered_prefix_tensor must be on the input's mesh (every chip reads its own copy)");
     if (args.input_batch_index.has_value()) {
         TT_FATAL(args.dim != 0, "high_bw_all_gather input_batch_index cannot be used when gathering dim 0");
         TT_FATAL(

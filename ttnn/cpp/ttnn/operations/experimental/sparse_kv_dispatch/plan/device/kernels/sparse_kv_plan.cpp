@@ -417,16 +417,16 @@ struct PlanWorker {
     // BRISC (worker 0): drives the steps, the NoC loads, the cross-core exchanges and the table writes.
     void run_driver() {
         constexpr uint32_t worker = 0;
+        if constexpr (split_source == kPlanSplitTensor) {
+            const auto split = TensorAccessor(split_args, split_arg);
+            noc_async_read(split.get_noc_addr(0), misc_l1 + kPlanMiscSplit * word_bytes, sizeof(uint32_t));
+        } else if constexpr (split_source == kPlanSplitValue) {
+            misc[kPlanMiscSplit] = split_arg;
+        }
         if constexpr (active_from != 0) {
             // A chunk before active_from needs no plan: release the workers to return.
-            uint32_t start = split_arg;
-            if constexpr (split_source == kPlanSplitTensor) {
-                const auto split = TensorAccessor(split_args, split_arg);
-                noc_async_read(split.get_noc_addr(0), misc_l1 + kPlanMiscSplit * word_bytes, sizeof(uint32_t));
-                noc_async_read_barrier();
-                start = *reinterpret_cast<volatile uint32_t*>(misc_l1 + kPlanMiscSplit * word_bytes);
-            }
-            if (start < active_from) {
+            noc_async_read_barrier();
+            if (*reinterpret_cast<volatile uint32_t*>(misc_l1 + kPlanMiscSplit * word_bytes) < active_from) {
                 post(sem_step, kStepSkip);
                 return;
             }
@@ -436,12 +436,6 @@ struct PlanWorker {
             noc_async_read(
                 indices.get_noc_addr(index_row) + col * index_bytes, idx_l1 + pos * index_bytes, len * index_bytes);
         });
-        if constexpr (split_source == kPlanSplitTensor) {
-            const auto split = TensorAccessor(split_args, split_arg);
-            noc_async_read(split.get_noc_addr(0), misc_l1 + kPlanMiscSplit * word_bytes, sizeof(uint32_t));
-        } else if constexpr (split_source == kPlanSplitValue) {
-            misc[kPlanMiscSplit] = split_arg;
-        }
         zero(table_image_l1 + bitmap_off * word_bytes, bitmap_words * word_bytes);
         zero(dirty_chunks_l1, l1_transfer_bytes(total_chunks));  // one byte per chunk
         zero(column_l1, array_words * word_bytes);

@@ -169,8 +169,9 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
     TT_FATAL(
         p.active_from == 0 || t.chunk_start_tensor.has_value(),
         "sparse_kv_dispatch active_from needs chunk_start_tensor");
-    // natural_landing puts owner o's rows at o * (max_rows / chips), where a full-layout gather of a cache of exactly
-    // max_rows / chips rows a chip puts them (owner order = the gather's rank order on sp_axis 0).
+    // natural_landing puts owner o's rows at o * (max_rows / chips), where a full-mesh gather of a cache of exactly
+    // max_rows / chips rows a chip puts them (owner order = the gather's rank order with full_mesh_outer_axis =
+    // sp_axis: row-major on 0, column-major on 1).
     TT_FATAL(
         !p.natural_landing ||
             (t.output_tensor.padded_shape()[2] == p.max_rows &&
