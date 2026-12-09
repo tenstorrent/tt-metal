@@ -16,6 +16,7 @@ if(TT_UMD_BUILD_GRENDEL_JTAG)
         grendel_emu_gate.cpp
         test_dram_chiplet_emu.cpp
         test_ether_chiplet_emu.cpp
+        test_ether_chiplet_watcher.cpp
         test_eth_cce1.cpp
         test_ether_chiplet_overlay.cpp
         test_ether_chiplet_paths.cpp

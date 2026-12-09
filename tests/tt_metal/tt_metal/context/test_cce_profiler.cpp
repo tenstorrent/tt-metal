@@ -2,13 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Device profiler on the Quasar DRAM chiplet CCE: every hart of a DRAM chiplet CCE (DRAM core) runs a kernel with
-// TT_METAL_DEVICE_PROFILER=1, and the host must read back the firmware zone and the kernel zone of each hart. Run
-// with TT_METAL_SLOW_DISPATCH_MODE=1; these cores are slow dispatch only.
+// Device profiler on the Quasar CCEs: every hart of a DRAM chiplet CCE (DRAM core) and of each Peripheral I/O chiplet
+// CCE (idle ethernet core) runs a kernel with TT_METAL_DEVICE_PROFILER=1, and the host must read back the firmware zone
+// and the kernel zone of each hart. Run with TT_METAL_SLOW_DISPATCH_MODE=1; these cores are slow dispatch only.
 
-#include <gtest/gtest.h>
-
-#include <fmt/format.h>
+#include "eth_cce_fixture.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -21,20 +19,15 @@
 #include <tt-metalium/observability/profiler/device_profiler.hpp>
 
 #include "common/TracyTTDeviceData.hpp"
-#include "impl/context/metal_context.hpp"
-#include "impl/dispatch/slow_dispatch.hpp"
 #include "impl/profiler/profiler_state_manager.hpp"
-#include "llrt/hal.hpp"
-#include "dev_mem_map.h"
-#include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/execution/slow_dispatch.hpp>
-#include "dram_chiplet_contract.hpp"
 
 namespace tt::tt_metal {
 namespace cce_profiler_test {
 
-using namespace dram_chiplet_contract;
+using namespace eth_cce_test;
+
+// Scratch in a CCE's own SRAM, well above its firmware and kernels (a core offset).
+constexpr uint32_t kProfilerScratch = 0x200000;
 
 bool device_profiler_requested() {
     const char* value = std::getenv("TT_METAL_DEVICE_PROFILER");
@@ -148,6 +141,63 @@ TEST_F(DramChipletProfiler, AllHartsRecordZones) {
         expect_hart_zones(markers, hart, "DRISC-FW", "DRISC-KERNEL");
     }
 }
+
+class EtherChipletProfiler : public EthCceTest {
+protected:
+    static void SetUpTestSuite() {
+        if (device_profiler_requested()) {
+            EthCceTest::SetUpTestSuite();
+        }
+    }
+
+    void SetUp() override {
+        if (!device_profiler_requested()) {
+            GTEST_SKIP() << "Set TT_METAL_DEVICE_PROFILER=1 to run the device profiler tests.";
+        }
+        EthCceTest::SetUp();
+    }
+
+    // Each of the eight harts of HSIO 0's CCE `eth_cce` writes one word of that CCE's SRAM; each must record
+    // ERISC-FW around ERISC-KERNEL.
+    void expect_all_harts_record_zones(uint32_t eth_cce) {
+        ASSERT_TRUE(MetalContext::instance().rtoptions().get_profiler_enabled());
+        const auto core = hsio_core(0, eth_cce);
+        ASSERT_TRUE(core.has_value());
+        const uint32_t num_harts =
+            MetalContext::instance().hal().get_num_risc_processors(HalProgrammableCoreType::IDLE_ETH);
+        ASSERT_EQ(num_harts, 8u);
+        const uint32_t scratch = kProfilerScratch - unreserved_;
+        write_words(*core, scratch, std::vector<uint32_t>(num_harts, 0));
+        Program program = CreateProgram();
+        std::vector<uint32_t> expected(num_harts);
+        for (uint32_t hart = 0; hart < num_harts; hart++) {
+            expected[hart] = 0xCEF00000u + (eth_cce << 8) + hart;
+            CreateKernel(
+                program,
+                std::string(kKernelDir) + "eth_cce_write_one_uint32.cpp",
+                core->logical,
+                EthernetConfig{
+                    .eth_mode = Eth::IDLE,
+                    .noc = NOC::NOC_0,
+                    .processor = static_cast<DataMovementProcessor>(hart),
+                    .compile_args = {
+                        kProfilerScratch + hart * static_cast<uint32_t>(sizeof(uint32_t)), expected[hart]}});
+        }
+        ASSERT_NO_FATAL_FAILURE(launch(program, *core));
+        EXPECT_EQ(read_words(*core, scratch, num_harts), expected);
+
+        const CoreCoord virtual_core = device_->virtual_core_from_logical_core(core->logical, CoreType::ETH);
+        const RiscMarkers markers = read_profiler_markers(*mesh_, device_, virtual_core);
+        for (uint32_t hart = 0; hart < num_harts; hart++) {
+            expect_hart_zones(markers, hart, "ERISC-FW", "ERISC-KERNEL");
+        }
+    }
+};
+
+TEST_F(EtherChipletProfiler, Cce0AllHarts) { expect_all_harts_record_zones(0); }
+
+// CCE1 sees its own SRAM, and so its profiler buffers, at ETH_CCE_LOCAL_BASE (4 MiB).
+TEST_F(EtherChipletProfiler, Cce1AllHarts) { expect_all_harts_record_zones(1); }
 
 }  // namespace cce_profiler_test
 }  // namespace tt::tt_metal

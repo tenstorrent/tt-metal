@@ -1579,7 +1579,8 @@ void DeviceProfiler::readRiscProfilerResults(
     };
 
     HalProgrammableCoreType CoreType = tt::llrt::get_core_type(env_, device_id, worker_core);
-    const bool is_quasar_cce = device_arch == tt::ARCH::QUASAR && CoreType == HalProgrammableCoreType::DRAM;
+    const bool is_quasar_cce = device_arch == tt::ARCH::QUASAR && (CoreType == HalProgrammableCoreType::DRAM ||
+                                                                   CoreType == HalProgrammableCoreType::IDLE_ETH);
     int riscCount = 1;
 
     if (!rtoptions.get_profiler_trace_only() && (CoreType == HalProgrammableCoreType::TENSIX || is_quasar_cce)) {
