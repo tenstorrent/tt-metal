@@ -3,6 +3,9 @@
 
 training_config:
   model_config: "${TT_METAL_RUNTIME_ROOT}/tt-train/configs/model_configs/llama3_2_1B.yaml"
+  # The same pinned public copy as tt-train/configs/training_configs/grpo_boolq_llama_1b_1dev.yaml.
+  model_source: "unsloth/Llama-3.2-1B-Instruct"
+  model_revision: "5a8abab4a5d6f164389b1079fb721cfab8d7126c"
 
 device_config:
   enable_ddp: false
