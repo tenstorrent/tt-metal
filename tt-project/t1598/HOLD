@@ -1,2 +1,2 @@
 1796822401
-opened 08:28 EST 12-09 by task 1639: STOPPATH ok ecd815daadbf; sulphur task 9912 done (read 08:23 EST); f202 /health ok and idle signal rc 0 (read 08:22 EST). The gate reads idle and /health again before each submit. Close it (line 1 = 9999999999) when sulphur asks for a hold.
+opened 08:21 EST 12-09 by task 1639: STOPPATH ok ecd815daadbf; sulphur task 9912 done (read 08:20 EST); f202 /health ok and idle signal rc 0 (read 08:20 EST). The gate reads idle and /health again before each submit. Close it (line 1 = 9999999999) when sulphur asks for a hold.
