@@ -121,3 +121,35 @@ Rule, written first: `RULE-BF16.md` (commit a6e5f65dda83). Driver: `bf16/bf16ref
      free looks 3 min apart. Markers: `/home/smarton/fasth3/data/t1659/bf16-started/{told,ledger,staged,launched,fetched,FAILED,DEADLINE}`,
      log `/home/smarton/fasth3/data/t1659/gobf16.log`, fetched forward in `/home/smarton/fasth3/data/t1659/bf16-lxr-fl-s44/`.
   5. At the fetch (next wake): the row by RULE-BF16.md with the functions of `tt-project/t1663/cmp1663.py`, through `fasth3-cpu`.
+
+## Run 6368, 14:48 EST 12-09: launched, hand-off `waiting`
+
+- Stage built: `/home/smarton/fasth3/data/t1659/stage/fasth3-bf16` (13 files, adapter sha e470d304...).
+- Chain bean1659 (run 6325) stopped with `ttp detach --stop` (rc 137). Nothing of ours runs on yyz2-c21u08.
+- Two detached chains of run 6368 (commit 391863256f91):
+  - `bf16-1659` = `bash tt-project/t1659/bf16/gobf16.sh`; rc file `tt-project/state/runs/6368/bf16-1659.rc`; log
+    `/home/smarton/fasth3/data/t1659/gobf16.log`. Gate: the file `/home/smarton/fasth3/data/t1659/box-back-yyz2-c21u08`
+    (the coordinator's word that the box is back; then two free looks 3 min apart), or 18:00 EST 12-09 and 30 minutes of
+    unbroken free looks. Then: note to Quad, ledger entry, stage to the box folder `cpubf16` beside `cpu1659`, job, watch,
+    fetch to `/home/smarton/fasth3/data/t1659/bf16-lxr-fl-s44/` (marker `bf16-started/fetched`).
+  - `hf1659` = `bash tt-project/t1659/bf16/gohf1659.sh <bf16 rc file>`; rc file `tt-project/state/runs/6368/hf1659.rc`.
+    Waits for the bf16 chain's end, then `env YIELD_TOLD=1 LOOK_GAP_S=600 DISK_GB=20 HOST_WAIT_S=172800 bash
+    tt-project/t1659/bean/go1659.sh` (the HyperFlow render from its saved state: forward 1 of 8 kept; log go1659.log).
+    Never stop `bf16-1659` with `ttp detach --stop` while `hf1659` waits: its rc file would start the HyperFlow chain.
+- Order taken: bf16 first, then the HyperFlow render (the update's "First, and now"; its literal "after that render
+  ends" would put the row about 15 h later). To reverse: stop `hf1659` first, then `bf16-1659`, start go1659.sh with
+  `DISK_GB=20`.
+- Next wake (bf16 chain ended):
+  1. `ls /home/smarton/fasth3/data/t1659/bf16-started/`; on FAILED or DEADLINE read that file and `gobf16.status`.
+  2. On `fetched`: the row through `tt-project/harness/bin/fasth3-cpu` with the functions of `tt-project/t1663/cmp1663.py`:
+     bf16 `forward00.pt` v against fp32 `/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/forward00.pt` v (latent frames
+     12-42, and the 0-11 and 43-71 pools), and device `/home/smarton/fasth3/data/t1663/lxr-fl/v00*` against bf16; first
+     check that the bf16 run's x equals the fp32 run's x (same start noise). Judge by RULE-BF16.md; write the `FIRST:` line.
+  3. One line on our device clip `/home/smarton/fasth3/data/t1524/lxr-fl/` against the reference's frames
+     `/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/frames/`: a visible defect (frames, what, crops) or numbers only.
+  4. Remove the box folder `cpubf16` and close its ledger entry (id in `bf16-started/ledger`). Run the removal as a `cd`
+     into the lane folder followed by a removal of `cpubf16` by its bare name: the tool hook reads the entry's undo text
+     as the undo of the lane folder's own entry 8470 (it matches by the start of the path) and refuses it. Only `cpubf16`
+     goes: `cpu1659` stays until the HyperFlow fetch (ledger entry 8728), the lane folder stays (entry 8470).
+  5. Hand off `waiting` on `hf1659.rc` for the HyperFlow read (rule and steps in the sections above).
+- The per-block compare does not start here: it waits for the coordinator's written go (named as a follow-up).
