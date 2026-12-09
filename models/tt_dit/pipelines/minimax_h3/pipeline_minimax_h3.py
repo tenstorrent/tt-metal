@@ -2233,8 +2233,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             mesh_axes=[..., None, None],
         )
 
-    def _request_ladder(self, keyframe_anchors: Sequence[str]) -> tuple[int, ...]:
-        """The rungs a request with these keyframes picks from: the whole ladder."""
+    def _request_ladder(self, keyframe_anchors: Sequence[str], seq_len: int) -> tuple[int, ...]:
+        """The rungs a request with these keyframes and this length picks from: the whole ladder."""
         return self.bucket_ladder
 
     def _select_bucket(self, seq_len: int, keyframe_anchors: Sequence[str] = ()) -> int:
@@ -2246,7 +2246,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             if seq_len > rung:
                 raise ValueError(f"forced bucket {rung} is smaller than the packed length {seq_len}")
             return rung
-        return select_bucket(seq_len, self._request_ladder(keyframe_anchors))
+        return select_bucket(seq_len, self._request_ladder(keyframe_anchors, seq_len))
 
     def _padded_length(self, seq_len: int) -> int:
         """The unbucketed padded length: `warmup`'s forced length, else `seq_len` at the SP alignment. The

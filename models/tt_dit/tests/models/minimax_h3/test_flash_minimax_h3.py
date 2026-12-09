@@ -16,9 +16,11 @@ import ttnn
 from ....models.transformers.minimax_h3 import agmm_config
 from ....models.transformers.minimax_h3 import attention_minimax_h3 as ta
 from ....models.transformers.minimax_h3 import transformer_minimax_h3 as tm
+from ....pipelines.minimax_h3 import packing
 from ....pipelines.minimax_h3 import pipeline_minimax_h3 as pm
 from ....pipelines.minimax_h3 import pipeline_minimax_h3_flash as pf
 from ....pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
+from ....pipelines.minimax_h3 import policy
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     FLASH_SIGMA_GRIDS,
@@ -534,20 +536,39 @@ def test_a_ladder_gains_the_table_floor_rungs_it_lacks_and_is_itself_without_any
         assert [pipeline._select_bucket(n, anchors) for n in tokens] == [76800, 82688, 82688, 82688, 82688]
         assert [pipeline._select_bucket(n, anchors) for n in tokens_15s] == [111616, 120320, 120320, 120320]
     for anchors in (("first",), ("first", "first_hold"), ("last",)):
-        assert pipeline._request_ladder(anchors) == served
-    assert pipeline._request_ladder(()) == tuple(sorted(served + (73728, 109568)))
-    assert pipeline._request_ladder(FIRST_LAST) == tuple(sorted(served + (77824, 113664)))
+        assert pipeline._request_ladder(anchors, 73386) == served
+    assert pipeline._request_ladder((), 73386) == tuple(sorted(served + (73728, 109568)))
+    assert pipeline._request_ladder(FIRST_LAST, 73386) == tuple(sorted(served + (77824, 113664)))
     # 15 s at 1344x768 packs to 109151 tokens from text alone: the rung of its own, which no keyframe request reads.
     kinds = ((), ("first",), ("first", "first_hold"), ("last",), FIRST_LAST)
     by_kind = [pipeline._select_bucket(109151, anchors) for anchors in kinds]
     assert by_kind == [109568, 111616, 111616, 111616, 111616]
-    # 10 s packs to 73386 tokens and the prompt's: the text rung while the prompt has 342 tokens or fewer.
-    assert [pipeline._select_bucket(73386 + prompt) for prompt in (89, 342, 343)] == [73728, 73728, 76800]
+    # 10 s packs to 73386 tokens and the prompt's: under the text rung 73728, which no keyframe request reads.
     assert [pipeline._select_bucket(73386 + 89, anchors) for anchors in kinds[1:]] == [76800] * 4
-    pipeline._force_bucket = 77824
-    assert pipeline._select_bucket(1000) == 77824, "warm-up reaches the rung with any request"
+    for pipeline._force_bucket in (73728, 77824):
+        assert pipeline._select_bucket(1000) == pipeline._force_bucket, "warm-up reaches the rung with any request"
     pipeline._force_bucket = None
     # Nothing to add: the rung is there already, or it is not under the top rung (the admission cap stays).
     assert pipeline._ladder_with_floor_rungs(ladder) is ladder
     short = tuple(rung for rung in served if rung < 73728)
     assert pipeline._ladder_with_floor_rungs(short) is short
+
+
+@pytest.mark.parametrize("aspect", [(16, 9), (21, 9), (9, 16)], ids=["1344x768", "1536x672", "768x1344"])
+def test_the_text_rung_73728_serves_only_the_10_s_request_it_was_measured_on(monkeypatch, aspect):
+    monkeypatch.setattr(pf, "is_blackhole", lambda: True)
+    monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+    pipeline = _built_base_pipeline()
+    pipeline.__class__ = MiniMaxH3FlashPipeline
+    pipeline.bucket_ladder = pipeline._ladder_with_floor_rungs(pipeline.bucket_ladder)
+    height, width = packing.resolve_canvas_size(*aspect)
+    rows = (height // packing.MINIMAX_H3_CANVAS_MULTIPLE) * (width // packing.MINIMAX_H3_CANVAS_MULTIPLE)
+
+    def rungs(seconds, prompts):
+        frames = policy.get_num_frames(seconds)
+        audio, video = packing.audio_latent_num_frames(frames), packing.video_latent_num_frames(frames) * rows
+        return [pipeline._select_bucket(packing.packed_sequence_length(prompt, audio, video)) for prompt in prompts]
+
+    assert rungs(10, range(1, 344)) == [73728] * 342 + [76800]
+    # 9 s reaches the rung's length only with its longest prompts, which no clip was rendered at.
+    assert rungs(9, (2878, 2879, 3008)) == [71168, 76800, 76800]

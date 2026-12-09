@@ -36,6 +36,9 @@ FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 113664)}
 # 73728 serves the 10 s one in place of 76800 while its prompt has 342 tokens or fewer (the request packs to 73386
 # tokens and the prompt's); a longer prompt keeps 76800. The gain is the 3072 tokens of padding it leaves out.
 FLASH_TEXT_RUNGS = {("t2va", 4, 8): (73728, 109568)}
+# The shortest packed request a text rung serves. A 9 s request with a prompt of 2879 tokens or more also fits under
+# 73728, and no clip was rendered there, so it keeps 76800. Only 14 s and 15 s reach 109568: it needs none.
+FLASH_TEXT_RUNG_MIN_TOKENS = {73728: 73386}
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
@@ -252,13 +255,13 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def _own_ladder_rungs(self) -> tuple[int, ...]:
         return self._table_floor_rungs() + _own_rungs(self, FLASH_TEXT_RUNGS)
 
-    def _request_ladder(self, keyframe_anchors: Sequence[str]) -> tuple[int, ...]:
+    def _request_ladder(self, keyframe_anchors: Sequence[str], seq_len: int) -> tuple[int, ...]:
         """The served rungs and, under the top one, the rungs of this request's kind alone: the table-floor rungs for
-        first + last, the text rungs for a request without a keyframe. Each was measured on clips of its kind only,
-        so any other request keeps the rung it had."""
+        first + last, the text rungs for a request without a keyframe that packs to their shortest length or more.
+        Each was measured on clips of its kind only, so any other request keeps the rung it had."""
         floor, text = self._table_floor_rungs(), _own_rungs(self, FLASH_TEXT_RUNGS)
         own = floor if {"first", "last"} <= set(keyframe_anchors) else () if keyframe_anchors else text
-        skipped = set(floor + text) - set(own)
+        skipped = set(floor + text) - {rung for rung in own if seq_len >= FLASH_TEXT_RUNG_MIN_TOKENS.get(rung, 0)}
         return tuple(rung for rung in self.bucket_ladder[:-1] if rung not in skipped) + self.bucket_ladder[-1:]
 
     @classmethod
