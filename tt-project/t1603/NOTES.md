@@ -160,3 +160,7 @@ ltx-rt 632e733c6260. Seed 44 is task 1584's (blx04). Verdict per shape by the fi
 - NEXT once both ended: read t1603-mp4/{means.txt,rows-15.txt,rows-14.txt}, p10/{rows-p10.txt,look-*.txt,pair-*.txt};
   by-eye read through a subagent; verdict per shape; TABLE.txt new section; 4 + 1 `ROWS` notes; note to sulphur;
   `ttp obligation receipt o569`; result.json (message for the chat).
+- 03:00 EST: run 6096 handed off `waiting` on wake1603.sh. Lane queue at 02:59 EST: task 1616 holds since 02:54, one
+  ahead of lanep1603. 15 s seconds (rows-15.txt): 1536x672 on 26.440/26.416, off 28.834/28.225; 768x1344 on
+  27.622/27.378, off 29.552/29.413; a forward 3.99 s on, 4.28 s off; load1 32-42 (over 16, no box under 16).
+  Ledger: #8494 (yyz2-c31u02 folder), #8513 (lane files). Obligation o569 progress sent 02:59 EST (next before 04:55 EST).
