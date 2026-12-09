@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # mkref1667.sh <own source clip with sound> [seconds, default 14.5]
 # FastH3 task 1667, blx04 side: the pair's reference, /home/smarton/fasth3/data/t1667/in/ref.mp4. The source is
-# looped to the asked length, scaled to cover 1920x1080 and cropped to it, 24 fps, libx264 veryfast crf 14, aac.
+# looped to the asked length, scaled to cover 1920x1080 and cropped to it, 24 fps, libx264 veryfast crf 14, aac at
+# 32 kHz (the audio VAE rate: another rate needs torchaudio for the resample, which the f201 venv lacks).
 # One ffmpeg through the fasth3-cpu wrapper (niced, 2 threads). 348 frames of 1080p: about half a minute, under
 # 2 minutes on a loaded host. The driver wants 13.7 s or more, the stage 14 s or more.
 set -uo pipefail
@@ -22,7 +23,7 @@ mkdir -p $D/in || die mkdir
 FASTH3_CPU_THREADS=2 $P/harness/bin/fasth3-cpu ffmpeg -nostdin -hide_banner -loglevel warning -y \
   -stream_loop -1 -i "$SRC" -t "$SEC" -map 0:v:0 -map 0:a:0 \
   -vf "scale=1920:1080:force_original_aspect_ratio=increase:flags=lanczos,crop=1920:1080,fps=24,setsar=1,format=yuv420p" \
-  -c:v libx264 -preset veryfast -crf 14 -threads 2 -c:a aac -b:a 192k -ar 48000 -ac 2 -movflags +faststart \
+  -c:v libx264 -preset veryfast -crf 14 -threads 2 -c:a aac -b:a 192k -ar 32000 -ac 2 -movflags +faststart \
   "$PART" || die "ffmpeg"
 V=$(nice -n 19 ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate -of csv=p=0 $PART | head -n 1)
 A2=$(nice -n 19 ffprobe -v error -select_streams a -show_entries stream=codec_name -of csv=p=0 $PART | head -n 1)
