@@ -66,6 +66,7 @@ set(UNIT_TESTS_FABRIC_SRC
 
 # The fabric visualizer's common code's tests: no device and no tt_metal.
 set(FABRIC_VISUALIZER_COMMON_UNIT_TESTS_SRC
+    fabric_visualizer/common/unit/test_describe.cpp
     fabric_visualizer/common/unit/test_json_reader.cpp
     fabric_visualizer/common/unit/test_names.cpp
     fabric_visualizer/common/unit/test_serialize.cpp

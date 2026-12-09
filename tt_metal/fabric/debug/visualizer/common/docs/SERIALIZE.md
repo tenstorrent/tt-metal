@@ -1,11 +1,13 @@
 # Serializer
 
-`fabric_visualizer_serialize.hpp` writes the visualizer's own types as JSON and reads them back, with no code per
-struct. It reads a struct's members through reflection and writes them by an ordered list of rules:
+`fabric_visualizer_serialize.hpp` writes the visualizer's own types as JSON, reads them back, and describes what it
+writes, with no code per struct. It reads a struct's members through reflection and handles them by an ordered list of
+rules:
 
 - `write_json(value)` writes any type a rule covers.
 - `read_json<T>(value)` reads back what `write_json` writes, by the same rules, through the strict JSON reader
 ([JSON_READER.md](JSON_READER.md)).
+- `describe<T>(definitions)` gives the shape `write_json` writes for any `T` ([DESCRIBE.md](DESCRIBE.md)).
 - `take_struct_members<T>(object)` reads a struct's members, or a struct alternative's, out of an object that holds
 other keys too.
 
@@ -24,6 +26,11 @@ enumerator's name; an empty struct, as its `kind_name`; another struct, as `{"ki
 7. Any other struct: an object of its members by name, in declaration order. A member the list the struct is an
 element of writes (`is_written_by_list_v`) is left out, and such a struct is written only as that list's element.
 8. Anything else doesn't compile.
+
+Each rule is one `detail::Rule` specialization with a `write`, a `read` and a `describe`, and `find_serialize_rule`
+picks a type's rule once, for all three. A variant's alternatives are handled the same way, by one `AlternativeWriter`
+per alternative rule, picked by `find_alternative_rule`. So writing, reading and describing can't pick different rules
+for a type, and a rule can't be added for one of them alone.
 
 A variant's JSON always says which alternative it holds: a name for an enum or empty struct, `"kind"` for any other
 struct. So an alternative with a `Serializer` is written (6a) but can't be read, and fails the build; hold it in a
@@ -51,9 +58,13 @@ walker never names the struct that holds it. A specialization has
 static SerializedJson to_json(const T& value);
 // Only when the type is read back too:
 static T from_json(const JsonValueReader& value);
+// When the type is in a file described for readers in other languages (DESCRIBE.md):
+static TypeDescription describe(TypeDefinitions& definitions);
 ```
 
 A specialization is in `tt::tt_fabric::visualizer`, beside the template, wherever the type it's for is defined.
+`describe()` says what `to_json` writes, for `describe<T>()` ([DESCRIBE.md](DESCRIBE.md)), which fails to build for a
+`Serializer` without one.
 
 **A member a list writes.** A list's serializer can write one member of each element itself, such as the element's
 key, and leave it out of the element's object. It sets `is_written_by_list_v` for the member's type, and rule 7 and

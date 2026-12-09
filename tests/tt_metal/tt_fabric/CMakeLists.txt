@@ -55,6 +55,7 @@ add_executable(fabric_visualizer_common_unit_tests ${FABRIC_VISUALIZER_COMMON_UN
 target_link_libraries(
     fabric_visualizer_common_unit_tests
     PRIVATE
+        fabric_visualizer_describe
         fabric_visualizer_json_reader
         gmock_main
 )

@@ -4,15 +4,18 @@
 
 #pragma once
 
-// Checks for what the visualizer's serializer (common/fabric_visualizer_serialize.hpp) writes and reads, shared by the
-// tests of its generic rules and of the manifest's serializers.
+// Checks for what the visualizer's serializer (common/fabric_visualizer_serialize.hpp) writes and reads, and for what
+// describe (common/fabric_visualizer_describe.hpp) says it writes, shared by the tests of the generic rules and of the
+// manifest's serializers.
 
 #include <gtest/gtest.h>
 
 #include <exception>
 #include <string>
 #include <string_view>
+#include <vector>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_describe.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_json_reader.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 
@@ -46,6 +49,15 @@ void expect_read_fails_with(std::string_view json_text, std::string_view message
         error = exception.what();
     }
     EXPECT_NE(error.find(message), std::string::npos) << "reading " << json_text << " gave: " << error;
+}
+
+// What write_json writes for `value` matches what describe says it writes for a T.
+template <typename T>
+void expect_written_as_described(const T& value) {
+    const DescribedType described = describe_type<T>();
+    const SerializedJson json = write_json(value);
+    EXPECT_EQ(find_description_mismatches(json, described.root, described.definitions), std::vector<std::string>{})
+        << json.dump();
 }
 
 }  // namespace tt::tt_fabric::visualizer::serialize_checks
