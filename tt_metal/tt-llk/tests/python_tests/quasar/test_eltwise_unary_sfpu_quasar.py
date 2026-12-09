@@ -142,14 +142,15 @@ TAN_RTOL = {
 }
 
 # Max |result - golden| for erf / erfc on [-3, 3], about two bf16 steps near 1; the suite's 0.05 is
-# far looser. Float32 inputs build erf's fp32 table, as ttnn does, and are held to 2**-21.
+# far looser. Float32 inputs build erf's fp32 table, as ttnn does, and are held to 2**-21. Float32
+# erfc is held to 2**-12 (measured max 1.4e-4 at x = -1.403).
 ERF_ERFC_ATOL = {
     (MathOperation.Erf, ApproximationMode.No, DataFormat.Float16_b): 2.0**-7,
     (MathOperation.Erf, ApproximationMode.No, DataFormat.Float32): 2.0**-7,
     (MathOperation.Erf, ApproximationMode.Yes, DataFormat.Float16_b): 2.0**-6,
     (MathOperation.Erf, ApproximationMode.Yes, DataFormat.Float32): 2.0**-6,
     (MathOperation.Erfc, ApproximationMode.No, DataFormat.Float16_b): 2.0**-6,
-    (MathOperation.Erfc, ApproximationMode.No, DataFormat.Float32): 2.0**-7,
+    (MathOperation.Erfc, ApproximationMode.No, DataFormat.Float32): 2.0**-12,
 }
 ERF_FP32_TABLE_ATOL = 2.0**-21
 
@@ -231,10 +232,58 @@ ERF_SPECIAL_VALUES = (
 )
 
 
-def _plant_erf_special_values(src_A: torch.Tensor) -> torch.Tensor:
+# Erfc inputs on both sides of the |x| = 1.4 polynomial / exp split, in the exp tail and around the
+# |x| = 5 clamp, huge, infinite and ±0 (all but 1e5 and 3e38 exact in Float16_b). NaN is left out,
+# as for erf.
+ERFC_SPECIAL_VALUES = (
+    0.0,
+    -0.0,
+    1.3984375,
+    -1.3984375,
+    1.40625,
+    -1.40625,
+    1.5,
+    2.0,
+    2.5,
+    3.0,
+    3.5,
+    4.0,
+    4.96875,
+    -4.96875,
+    5.0,
+    -5.0,
+    5.03125,
+    -5.03125,
+    1.0e5,
+    -1.0e5,
+    3.0e38,
+    -3.0e38,
+    math.inf,
+    -math.inf,
+)
+
+# The kernel's ERFC_SPLIT and ERFC_CLAMP: the exp tail covers |x| in (1.4, 5].
+ERFC_SPLIT = 1.4
+ERFC_CLAMP = 5.0
+# Relative bounds on erfc in the exp tail, where erfc(x) < 0.05 hides the error from the absolute bound;
+# measured max on ttsim: 0.031 for x <= 4, 0.158 at x = 5.
+ERFC_TAIL_NEAR_END = 4.0
+ERFC_TAIL_RTOL_NEAR = 0.04
+ERFC_TAIL_RTOL = 0.17
+# Float32 bound for |x| <= 1.4, the polynomial; measured max on ttsim 5.2e-5. A refit degree-7
+# polynomial reaches 1.8e-4 there, under the global 2**-12 that the exp tail (1.4e-4) needs.
+ERFC_POLY_ATOL_FP32 = 2.0**-13
+
+ERF_ERFC_SPECIAL_VALUES = {
+    MathOperation.Erf: ERF_SPECIAL_VALUES,
+    MathOperation.Erfc: ERFC_SPECIAL_VALUES,
+}
+
+
+def _plant_erf_special_values(src_A: torch.Tensor, mathop) -> torch.Tensor:
+    values = ERF_ERFC_SPECIAL_VALUES[mathop]
     flat = src_A.flatten().clone()
-    n = len(ERF_SPECIAL_VALUES)
-    flat[:n] = torch.tensor(ERF_SPECIAL_VALUES, dtype=torch.float32).to(flat.dtype)
+    flat[: len(values)] = torch.tensor(values, dtype=torch.float32).to(flat.dtype)
     return flat.view(src_A.shape)
 
 
@@ -679,8 +728,8 @@ def prepare_inputs_for_operation(
         max_val = spec.high
         src_A = min_val + src_A.to(torch.float32) * (max_val - min_val)
         src_A = src_A.to(torch_format)
-        if mathop == MathOperation.Erf:
-            src_A = _plant_erf_special_values(src_A)
+        if mathop in ERF_ERFC_SPECIAL_VALUES:
+            src_A = _plant_erf_special_values(src_A, mathop)
         if mathop == MathOperation.Tanhshrink:
             src_A = _plant_tanhshrink_special_values(src_A)
         if mathop == MathOperation.Digamma:
@@ -2367,14 +2416,32 @@ def run_eltwise_unary_sfpu_quasar(
             mathop, approx_mode, formats
         ), f"{mathop.name} is {err} from the golden"
 
-    if mathop == MathOperation.Erf:
-        n = len(ERF_SPECIAL_VALUES)
+    if mathop in ERF_ERFC_SPECIAL_VALUES:
+        values = ERF_ERFC_SPECIAL_VALUES[mathop]
+        n = len(values)
         got = res_tensor.flatten()[:n].to(torch.float64)
         want = golden_tensor.flatten()[:n].to(torch.float64)
         bad = ~((got - want).abs() <= _erf_erfc_atol(mathop, approx_mode, formats))
         assert not bool(
             bad.any()
-        ), f"Erf special inputs {[ERF_SPECIAL_VALUES[i] for i in torch.nonzero(bad).flatten().tolist()]}: got {got[bad].tolist()}, want {want[bad].tolist()}"
+        ), f"{mathop.name} special inputs {[values[i] for i in torch.nonzero(bad).flatten().tolist()]}: got {got[bad].tolist()}, want {want[bad].tolist()}"
+        if mathop == MathOperation.Erfc:
+            # Every element, planted and random, so the bound sees the fit between the planted points.
+            x = src_A.flatten().to(torch.float64)
+            got = res_tensor.flatten().to(torch.float64)
+            want = golden_tensor.flatten().to(torch.float64)
+            tail = (x > ERFC_SPLIT) & (x <= ERFC_CLAMP)
+            rtol = torch.where(
+                x <= ERFC_TAIL_NEAR_END, ERFC_TAIL_RTOL_NEAR, ERFC_TAIL_RTOL
+            )
+            off = (got - want).abs() > rtol * want.abs()
+            bad = tail & off
+            if formats.output_format == DataFormat.Float32:
+                poly = x.abs() <= ERFC_SPLIT
+                bad |= poly & ((got - want).abs() > ERFC_POLY_ATOL_FP32)
+            assert not bool(
+                bad.any()
+            ), f"Erfc inputs {x[bad].tolist()}: got {got[bad].tolist()}, want {want[bad].tolist()}"
 
     if mathop == MathOperation.Digamma:
         values = _digamma_special_values(src_A.dtype)

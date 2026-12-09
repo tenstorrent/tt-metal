@@ -30,6 +30,9 @@ struct RouterShape {
     bool vc2_forwards;
     // UDM mode: the router has the relay block.
     bool udm_mode;
+    // An inter-domain router whose link is down: it relays what it sends into a live router's relay sender, and has
+    // the inter-domain relay block.
+    bool inter_domain_relay;
 };
 
 // The shape, read from the router's named compile-time args. `read(name)` returns an arg's value and `has(name)`
@@ -45,6 +48,8 @@ constexpr RouterShape read_router_shape(const ReadArg& read, const HasArg& has) 
     shape.vc2_forwards = has("VC2_DOWNSTREAM_EDM_SIZE");
     shape.downstreams_vc2 = shape.vc2_forwards ? read("NUM_DOWNSTREAM_SENDERS_VC2") : 0;
     shape.udm_mode = read("UDM_MODE") != 0;
+    // only a relaying router is given INTER_DOMAIN_RELAY
+    shape.inter_domain_relay = has("INTER_DOMAIN_RELAY") && read("INTER_DOMAIN_RELAY") != 0;
     return shape;
 }
 
