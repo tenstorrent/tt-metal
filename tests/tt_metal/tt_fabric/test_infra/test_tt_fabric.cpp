@@ -167,6 +167,8 @@ int main(int argc, char** argv) {
 
     bool device_opened = false;
     uint32_t tests_ran = 0;
+    const bool host_rdma_from_environment =
+        tt::tt_metal::MetalContext::instance().rtoptions().get_enable_fabric_host_rdma();
     // Skip/execution accounting so the end-of-run summary can explain what actually executed
     // instead of only emitting a single "completed" line on success. See #48783.
     uint32_t groups_skipped_filter = 0;
@@ -212,6 +214,24 @@ int main(int argc, char** argv) {
         if (test_config.fabric_setup.use_vc2) {
             tt::tt_metal::MetalContext::instance().rtoptions().set_enable_fabric_vc2(true);
         }
+
+        // The routers of a group are built with the host_rdma channel when the group or the environment asks for it.
+        if (test_config.fabric_setup.host_rdma) {
+            const bool has_host_rdma_traffic = tt::tt_fabric::fabric_tests::has_host_rdma_traffic(test_config);
+            // A group that takes its fabric config from the mesh graph descriptor has no topology yet: the fabric
+            // build decides for it.
+            const auto checked_topology =
+                test_config.fabric_setup.fabric_config_from_mgd ? tt::tt_fabric::Topology::Mesh : topology;
+            if (const auto reason = tt::tt_fabric::fabric_tests::host_rdma_unsupported_reason(
+                    checked_topology, fabric_tensix_config, has_host_rdma_traffic)) {
+                log_warning(tt::LogTest, "Skipping Test Group: {} because {}", test_config.name, *reason);
+                groups_skipped_unsupported++;
+                group_results.emplace_back(test_config.name, "SKIP:host_rdma_unsupported");
+                continue;
+            }
+        }
+        tt::tt_metal::MetalContext::instance().rtoptions().set_enable_fabric_host_rdma(
+            host_rdma_from_environment || test_config.fabric_setup.host_rdma);
 
         log_info(
             tt::LogTest,
@@ -334,11 +354,16 @@ int main(int argc, char** argv) {
                     fixture->barrier();
                 }
 
+                test_context.start_host_traffic_services();
+
                 log_info(tt::LogTest, "Launching programs");
                 {
                     ScopedPhase phase("enqueue_workload");
                     test_context.launch_programs();
                 }
+
+                // Returns once every host RDMA request has completed; does nothing for a test without host RDMA flows.
+                test_context.drive_host_traffic();
 
                 log_info(tt::LogTest, "Waiting for programs");
                 {
