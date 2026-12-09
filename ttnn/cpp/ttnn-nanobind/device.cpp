@@ -73,8 +73,9 @@ void ttnn_device(nb::module_& mod) {
     mod.def(
         "open_device",
         &ttnn::open_mesh_device,
-        nb::sig("def open_device(\\*, device_id: int, l1_small_size: int, trace_region_size: int, "
-                "num_command_queues: int, dispatch_core_config: ttnn.device.DispatchCoreConfig, worker_l1_size: int)"),
+        nb::sig(
+            "def open_device(\\*, device_id: int, l1_small_size: int, trace_region_size: int, "
+            "num_command_queues: int = 1, dispatch_core_config: ttnn.device.DispatchCoreConfig, worker_l1_size: int)"),
         nb::kw_only(),
         nb::arg("device_id"),
         nb::arg("l1_small_size") = DEFAULT_L1_SMALL_SIZE,
