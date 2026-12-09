@@ -528,13 +528,14 @@
 # Same ubench as the LB / QB2 entries in fabric_perf_tests.yaml. Gates on
 # golden_*_summary_blackhole_galaxy.csv (a missing golden is skipped). The
 # summary CSVs are copied into $PIPELINE_DIR so the "Upload logs" artifact
-# carries them for (re)generating goldens.
+# carries them for (re)generating goldens. No TT_METAL_DEVICE_PROFILER: the
+# exabox build is not Tracy-enabled and any value of it is fatal there.
 - name: "Fabric ubench BW && Latency (SC1)"
   cmd: |
     mpirun --bind-to none --pernode --tag-output bash -lc '
       cd "${TT_METAL_HOME:-/home/user/tt-metal}"
       rc=0
-      TT_METAL_CLEAR_L1=1 TT_METAL_DEVICE_PROFILER=0 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
+      TT_METAL_CLEAR_L1=1 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
         --test_config ./tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_ubench_at_least_2x2_mesh.yaml || rc=$?
       mkdir -p "${PIPELINE_DIR}/fabric-perf-csv"
       cp generated/fabric/*.csv "${PIPELINE_DIR}/fabric-perf-csv/" || true
