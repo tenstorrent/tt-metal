@@ -19,6 +19,7 @@ On a 1xN mesh (N = 2, 4 or 8; at N = 8 each pair of chips shares one KV head):
 
 import math
 import os
+from functools import partial
 
 import torch
 import ttnn
@@ -164,6 +165,8 @@ class TtPi07:
         # tt/fused_mm64.py: expert qkv of layers 1.. with its weights read into L1 by the fused_down and norm programs
         # before it; PI07_QKV_PF_FRAC of each core's tiles by fused_down, the rest by the norm
         self.fused_qkv = self.fused_down and self.fused_resnorm and os.environ.get("PI07_FUSED_QKV", "1") == "1"
+        # expert qkv matmul + head split + q/k norm + RoPE in one kernel (needs the prefetched qkv and the fused q/k kernel)
+        self.fused_mmqk = self.fused_qkv and self.fused_qk and os.environ.get("PI07_FUSED_MMQK", "1") == "1"
         self.ugg_bf8_h = self.fused_ugg and os.environ.get("PI07_UGG_BF8_H", "1") == "1"
         # set by the 16-chip pipeline on chips whose layer-0 qkv weights it prefetches (prefetch_qkv0) before the hop
         self.qkv0_pf = False
@@ -284,7 +287,10 @@ class TtPi07:
         else:
             L["down"] = self._lin(pout(w[p + "mlp.down_proj.weight"]), shard_dim=row, mem=exw("down"))
         if ada and self.fused_qkv:  # layer 0 of the chip keeps L["qkv"]: no fused_down runs before it
-            L["qkv_sd"] = fused_mm64.shard_cols(pin(qkv).T.contiguous(), self.device, dtype=self.w_dtype)
+            wq = pin(qkv).T.contiguous()
+            if self.fused_mmqk:  # each core then owns the RoPE partner tiles (j, j + 4) of one head
+                wq = fused_mm64.head_pair_perm(wq, self.cfg.head_dim)
+            L["qkv_sd"] = fused_mm64.shard_cols(wq, self.device, dtype=self.w_dtype)
         if ada:  # expert: one [up | gate] matmul feeding geglu (= up * gelu(gate)), fused into one kernel if in L1
             ug = pin(torch.cat([w[p + "mlp.up_proj.weight"], w[p + "mlp.gate_proj.weight"]], 0))
             if self.fused_ugg:
@@ -691,15 +697,20 @@ class TtPi07:
     def _attention(self, x, L, rope, mask, kv_prefix=None, kv_only=False, qkv_prefetched=False):
         cfg = self.cfg
         is_ex = kv_prefix is not None
-        qkv = fused_mm64.fused_mm64(x, L["qkv_sd"]) if qkv_prefetched else self._linear(x, L["qkv"], ex_mm=is_ex)
+        mmqk = qkv_prefetched and is_ex and self.fused_mmqk
+        if mmqk:
+            qkv = None
+        elif qkv_prefetched:
+            qkv = fused_mm64.fused_mm64(x, L["qkv_sd"])
+        else:
+            qkv = self._linear(x, L["qkv"], ex_mm=is_ex)
         mc = self._mc(x)
         if is_ex and self.fused_qk:  # one kernel: head split + q/k norm + RoPE, K/V suffix rows written in place
-            fill = kv_prefix[0].shape[2] == self.prefix_len + qkv.shape[-2]
+            fill = kv_prefix[0].shape[2] == self.prefix_len + x.shape[-2]
             # not fill: the suffix K/V are concatenated to the prefix's, so they take its dtype
             out = dict(k_out=kv_prefix[0], v_out=kv_prefix[1], row_off=self.prefix_len) if fill else {}
             out = out or dict(kv_dtype=kv_prefix[0].dtype)
-            q, k, v = fused_qk_norm_rope(
-                qkv,
+            q, k, v = (partial(fused_mm64.fused_mm64_qk, x, L["qkv_sd"]) if mmqk else partial(fused_qk_norm_rope, qkv))(
                 L["q_norm"],
                 L["k_norm"],
                 *rope,

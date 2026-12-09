@@ -1436,3 +1436,34 @@ Actions PCC 0.99924 (new noise 0.99936), unchanged.
 
 Tried and dropped: bf8 input for the prefix up|gate kernel (`fused_res_norm` writes bf8 h, half the multicast bytes):
 49.4 vs 49.0 ms, PCC 0.99919. The kernel is weight-stream bound; the bf8 unpack only costs.
+
+### 2026-12-09: Expert qkv matmul + q/k norm + RoPE in one kernel (16-chip 48.7 -> 48.1 ms)
+
+`fused_mm64` (the expert's [64, 1280] x [1280, 4096] qkv on 64 cores, weights prefetched into L1 by the program
+before) and `fused_qk_norm_rope` (head split, q/k RMSNorm, split-half RoPE, K/V suffix rows written in place; 32
+cores) are now one program: `fused_mm64.fused_mm64_qk` (`kernels/mmqk_*.cpp`; `PI07_FUSED_MMQK=0` turns it off).
+
+- The weight columns are permuted on the host (`head_pair_perm`) so that core h * 4 + j owns tiles j and j + 4 of head
+  h: the split-half RoPE partners sit on the same core, so the rotation stays local.
+- RMSNorm needs the full 256-wide row: each core reduces x^2 over its 2 tiles to one partial tile per tile row, sends
+  it to the head's 4 cores (slot j of a CB at the same address everywhere, semaphore count), and each adds the 4.
+- rstd = (sum / d + eps)^-1/2 is a small in-kernel SFPU function on faces 0 and 2 only (column 0 is all the column
+  broadcast reads): bit-trick estimate + 3 Newton steps. The stock mul/add-scalar + rsqrt on full tiles took 3.9 µs
+  of the epilogue's math thread.
+- HiFi2 for the whole kernel: at LoFi (the old qkv's fidelity) the norm / RoPE multiplies lost accuracy (q PCC vs
+  torch 0.99961, max error 0.55); at HiFi2 0.99998 (old pair 0.99988), and the matmul is not slower (h-multicast bound).
+
+| 1 chip, traced chain: up\|gate + down (with qkv prefetch) -> ... | µs |
+|---|---|
+| fused_mm64 + fused_qk_norm_rope (before) | 59.2 |
+| fused_mm64_qk, stock rsqrt | 58.2 |
+| **fused_mm64_qk** | **57.1** |
+| fused_mm64_qk matmul only (no epilogue) | 51.4 |
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip | 48.7 ms (denoise 18.7) | **48.1 ms** (denoise 18.1) | 0.99925 (new noise 0.99936) |
+| 16-chip throughput mode | 30.4 ms | 30.4 ms | |
+
+Next for this kernel: RoPE commutes with the per-row rstd, so rope(x * w) could run while the partials are exchanged
+(needs per-inference w * cos / w * sin tables) and the epilogue would end with one broadcast multiply.

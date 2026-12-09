@@ -60,7 +60,7 @@ chips: qkv of layers 1.. on weights prefetched by fused_down and the norm after 
 prefetched while waiting for the hop, default on), `PI07_FUSED_PMLP` (sequence-parallel prefix: gate | up + GELU-tanh
 + multiply in one kernel, `tt/fused_pmlp.py`, default on), `PI07_PMLP_PF` (chunks of 10 of its first weight pair
 prefetched by the prefix attention kernel, default 10), `PI07_SP_RESNORM` (sequence-parallel prefix: width-sharded
-residual stream, fused post norm + add + pre norm, default on), `PI07_SPLITS` (16-chip: expert layers per denoise chip, default 2,3,5,5,5,5,5,4), `PI07_KV_BF8` (16-chip: bf8
+residual stream, fused post norm + add + pre norm, default on), `PI07_SPLITS` (16-chip: expert layers per denoise chip, default 2,3,5,5,5,5,5,4), `PI07_FUSED_MMQK` (expert qkv matmul + q/k norm + RoPE in one kernel, default on), `PI07_KV_BF8` (16-chip: bf8
 `[prefix|suffix]` K/V on the denoise chips, default on), `PI07_KV_GATHER_L1` (prefix K/V gathered into L1 for the
 fused prefix attention, trimmed copies in DRAM, default on), `PI07_PREFIX_KV_BF8` (sequence-parallel prefix K/V
 in bf8, default on). The SigLIP tower's knobs (`PI0_SIGLIP_*`) are set by the model.
@@ -72,8 +72,8 @@ PCC is against `reference/torch_pi07.py` with the same weights (real Gemma3-4B, 
 
 | | 1 chip | 1×8 mesh | 16-chip socket pipeline |
 |---|---|---|---|
-| Full forward | 180.3 ms | 64.5 ms | 48.7 ms |
-| Actions PCC vs reference | 0.99952 | 0.99949 | 0.99924 (new noise 0.99937) |
+| Full forward | 180.3 ms | 64.5 ms | 48.1 ms |
+| Actions PCC vs reference | 0.99952 | 0.99949 | 0.99925 (new noise 0.99936) |
 
 On a mesh the language-model prefix is **sequence parallel**: every chip holds the full Gemma3-4B weights and 160 of
 the prompt rows, and the only per-layer collective is the K/V all-gather the expert needs anyway (62.1 -> 29.2 ms vs
@@ -96,8 +96,8 @@ tensor parallel; details in `post_mortem.md`).
 | Stage | Time | How it runs |
 |---|---|---|
 | Row 0: vision + prefix + K/V send | 30.0 ms | as above on the 1×8 row, with the residual stream width-sharded and each post norm + add + pre norm one kernel (`tt/fused_res_norm.py`), plus the MLP's gate \| up + GELU as one kernel streaming both weights (`tt/fused_pmlp.py`), its first weight pair prefetched by the attention kernel; per-layer bf8 K/V socket sends over 2 fabric links (4 tiles per packet) |
-| Row 1: 5 denoise steps | ≈18.7 ms (end to end minus row 0) | 34 expert layers split (2,3,5,5,5,5,5,4; stage 0 light so step 0 starts after fewer K/V receives) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 4.0 ms/step); up\|gate matmul + geglu is one kernel on per-core L1 weight shards, which also prefetches the down weights for a split-K down kernel and part of the next layer's qkv weights (the norm after it reads the rest); K/V in bf8 |
-| End to end | 48.7 ms | |
+| Row 1: 5 denoise steps | ≈18.1 ms (end to end minus row 0) | 34 expert layers split (2,3,5,5,5,5,5,4; stage 0 light so step 0 starts after fewer K/V receives) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 4.0 ms/step); up\|gate matmul + geglu is one kernel on per-core L1 weight shards, which also prefetches the down weights for a split-K down kernel and part of the next layer's qkv weights (the norm after it reads the rest); qkv + q/k norm + RoPE is one kernel; K/V in bf8 |
+| End to end | 48.1 ms | |
 | Throughput mode (`Pi07Pipeline16.stream`) | 30.4 ms per inference (32.9/s) | row 0 runs inference N+1 while row 1 denoises N; printed by the 16-chip test |
 
 **Reading it:** the denoise step is a 34-layer chain whatever the chip count, and its ops are kernel-bound at 64 rows, so

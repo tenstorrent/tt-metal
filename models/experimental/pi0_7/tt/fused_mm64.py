@@ -13,6 +13,7 @@ columns 0-7, so a norm program could prefetch onto them too."""
 
 from __future__ import annotations
 
+import struct
 from pathlib import Path
 
 import torch
@@ -30,7 +31,7 @@ def mm64_cores(dev):
 
 
 def _tile_bytes(dt):
-    return {ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048}[dt]
+    return {ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048, ttnn.float32: 4096}[dt]
 
 
 def shard_cols(w, dev, dtype=ttnn.bfloat8_b):
@@ -266,3 +267,145 @@ def fused_mm64(h, w, *, prefetched=True, kc=8, fidelity=ttnn.MathFidelity.LoFi, 
     )
     ttnn.generic_op([h, w, out], desc)
     return out
+
+
+def head_pair_perm(w, head_dim):
+    """w [K, N] torch with N = heads * head_dim -> columns reordered so that core i = h * Q + j (Q = head_dim / 64)
+    owns tiles (j, j + Q) of head h: the split-half RoPE partners of fused_mm64_qk, on one core"""
+    K, N = w.shape[-2], w.shape[-1]
+    ht = head_dim // 32
+    q = ht // 2
+    t = w.reshape(K, N // head_dim, 2, q, 32)  # [K, head, half, j, 32]
+    return t.permute(0, 1, 3, 2, 4).reshape(K, N).contiguous()
+
+
+def fused_mm64_qk(
+    h,
+    w,
+    q_w,
+    k_w,
+    cos,
+    sin_signed,
+    *,
+    n_q,
+    n_kv,
+    head_dim,
+    eps,
+    k_out=None,
+    v_out=None,
+    row_off=0,
+    kv_dtype=ttnn.bfloat16,
+    kc=8,
+    fidelity=ttnn.MathFidelity.HiFi2,
+    lead_bytes=None,
+):
+    """fused_mm64 (prefetched w, from shard_cols(head_pair_perm(...))) + fused_qk_norm_rope in one program: h [1,1,64,K]
+    -> q [1,n_q,64,head_dim] bf16, k / v written to k_out / v_out at rows [row_off, row_off + 64) (or new tensors).
+    Each of the 64 cores owns RoPE partner tiles (j, j + 4) of one head; the RMSNorm sum of squares is exchanged among
+    a head's 4 cores."""
+    dev = h.device()
+    M, K = int(h.shape[-2]), int(h.shape[-1])
+    cores = mm64_cores(dev)
+    ht = head_dim // 32
+    Q = ht // 2  # cores per head
+    assert NCOL == 2 and M == 64 and len(cores) == (n_q + 2 * n_kv) * Q
+    Mt, Kt = M // 32, K // 32
+    assert Kt % kc == 0
+    L1 = ttnn.L1_MEMORY_CONFIG
+    q = ttnn.allocate_tensor_on_device(ttnn.Shape([1, n_q, M, head_dim]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, L1)
+    if k_out is None:
+        k_out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, n_kv, M, head_dim]), kv_dtype, ttnn.TILE_LAYOUT, dev, L1)
+        v_out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, n_kv, M, head_dim]), kv_dtype, ttnn.TILE_LAYOUT, dev, L1)
+        row_off = 0
+    assert k_out.dtype == v_out.dtype and row_off % 32 == 0
+    rt, ro = int(k_out.shape[-2]) // 32, row_off // 32
+    noc = lambda lx, ly: dev.worker_core_from_logical_core(ttnn.CoreCoord(lx, ly))  # noqa: E731
+    sender = cores[0]
+    rects = []
+    for x0, y0, x1, y1 in _rects(dev, cores, noc):
+        a0, a1 = noc(x0, y0), noc(x1, y1)
+        n = (x1 - x0 + 1) * (y1 - y0 + 1)
+        rects.append([a0.x, a0.y, a1.x, a1.y, n, int(x0 <= sender[0] <= x1 and y0 <= sender[1] <= y1)])
+    assert sum(r[4] for r in rects) == len(cores)
+    rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for i, (x, y) in enumerate(cores):
+        hd, j = divmod(i, Q)
+        mode = 0 if hd < n_q else 1 if hd < n_q + n_kv else 2
+        s = (x, y) == sender
+        nw = q_w if mode == 0 else k_w
+        rd[x][y] = [nw.buffer_address(), cos.buffer_address(), sin_signed.buffer_address(), j, mode, int(s)] + (
+            [len(rects), *[v for r in rects for v in r]] if s else []
+        )
+        if mode == 0:
+            dst, d0 = q, hd * Mt * ht + j
+        else:
+            kh = hd - n_q - (0 if mode == 1 else n_kv)
+            dst, d0 = (k_out if mode == 1 else v_out), (kh * rt + ro) * ht + j
+        peers = [v for p in range(Q) for c in [noc(*cores[hd * Q + p])] for v in (c.x, c.y)]
+        wr[x][y] = [h.buffer_address(), int(s), mode, j, dst.buffer_address(), d0, *peers]
+        cp[x][y] = [mode]
+    cset = core_set(cores)
+
+    def cb(idx, tiles, dt):
+        tb = _tile_bytes(dt)
+        return ttnn.CBDescriptor(
+            total_size=tiles * tb,
+            core_ranges=cset,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=tb)],
+        )
+
+    f32 = lambda v: struct.unpack("<I", struct.pack("<f", float(v)))[0]  # noqa: E731
+    bf = ttnn.bfloat16
+    T = Mt * NCOL
+    ta = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+    assert q_w.memory_config() == k_w.memory_config()
+    desc = ttnn.ProgramDescriptor(
+        kernels=[
+            ttnn.KernelDescriptor(
+                kernel_source=str(_K / "mmqk_reader.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cset,
+                compile_time_args=[Mt, Kt, kc, ht, *ta(q_w), *ta(cos), *ta(sin_signed)],
+                runtime_args=rd,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(_K / "mmqk_writer.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cset,
+                compile_time_args=[Mt, Kt, kc, ht, *ta(h), *ta(q), *ta(k_out)],
+                runtime_args=wr,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(_K / "mmqk_compute.cpp"),
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cset,
+                compile_time_args=[Mt, Kt, kc, f32(1.0 / head_dim), f32(eps)],
+                runtime_args=cp,
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=fidelity, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+                ),
+            ),
+        ],
+        cbs=[
+            placeholder_cb(dev, w, 7, lead_bytes or _PREFETCH_DUMMY),  # keeps the landing CB where the prefetch put it
+            landing_cb(dev, w, 1)[1],
+            cb(0, Mt * Kt, h.dtype),
+            cb(2, T, bf),
+            cb(3, T, bf),
+            cb(4, 1, bf),
+            cb(5, T, bf),
+            cb(6, NCOL, bf),
+            cb(8, T, bf),
+            cb(9, Mt, bf),
+            cb(10, Q * Mt, bf),
+            cb(11, Mt, bf),
+            cb(12, T, bf),
+            cb(16, T, bf),
+            cb(17, T, k_out.dtype),
+        ],
+        semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=cset, initial_value=0) for i in (0, 1, 2)],
+    )
+    ttnn.generic_op([h, w, q_w, k_w, cos, sin_signed, q, k_out, v_out], desc)
+    return q, k_out, v_out
