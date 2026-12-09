@@ -294,6 +294,34 @@ def test_layer_trace_galaxy(mesh_device):
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [GALAXY], indirect=True)
+def test_layer_galaxy_sweep(mesh_device):
+    """The Galaxy layer eagerly (as test_layer_qb_perf: timing only, WS_WARM / WS_MEAS default 2 / 3, per-phase device
+    times) for every WS_SWEEP variant of the stream in one device open: the layer built once, the stream's config
+    swapped a variant. Checks only with WS_CHIPS."""
+    from models.demos.weight_streaming.layer import make_layer
+
+    lc = _layer()
+    base = _weights(torus_stream((8, 4)))
+    prepared = make_layer(mesh_device, lc, base)
+    warm, meas = int(os.environ.get("WS_WARM", "2")), int(os.environ.get("WS_MEAS", "3"))
+    chips = _chips("0,31") if os.environ.get("WS_CHIPS") else []
+    for name, kv in _sweep():
+        res = run_layer(
+            mesh_device,
+            lc,
+            replace(base, **kv),
+            f"galaxy sweep {name}" + (" side" if lc.side_rows else ""),
+            chips,
+            TOKENS,
+            warm,
+            meas,
+            prepared=prepared,
+        )
+        _assert_ok(res)
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
 @pytest.mark.parametrize("device_params", [dict(GALAXY, trace_region_size=TRACE_REGION)], indirect=True)
 def test_layer_trace_galaxy_sweep(mesh_device):
     """test_layer_trace_galaxy for every WS_SWEEP variant of the stream in one device open: the layer (weights, tokens,
