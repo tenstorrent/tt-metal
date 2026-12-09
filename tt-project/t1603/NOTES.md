@@ -206,3 +206,40 @@ ltx-rt 632e733c6260. Seed 44 is task 1584's (blx04). Verdict per shape by the fi
      `ttp obligation progress o569 "<evidence>"`; result.json `done` (message: the w10 rows only, short).
   4. A failed lane job (rc not 0): quote its last 20 log lines and first error line; resubmit once with
      `ttp detach lanew1603b --idle-ok "waits on the yyz2-c21u08 lock, then on the CPU host" -- bash tt-project/t1603/lanew1603.sh`.
+
+## State 04:35 EST 12-09 (run 6156): w10 seed 44 reported; seeds 42 and 43 of 10 s 1536x672 queued
+
+DONE this run
+- w10 (10 s 1536x672, seed 44, rung 73728 on / 76800 off, lane yyz2-c21u08, jobs t1603-on-090015 / t1603-off-090015):
+  ON 14.681 s a call (6 x 2.031, load1 31.9), OFF 14.968 (6 x 2.102, load1 31.6), ON - OFF -0.287 s; 1.14 s over the
+  author's 13.54 s. One-seed look: flicker text x1.089 and leaves x1.048 OUTSIDE 1.03, kept_min 0.182/0.222 (-0.040)
+  OUTSIDE 0.02; bgstab 1.056 inside, held 0/0, hitch 1.282/1.339 inside; PSNR 17.39 dB, PCC 0.73, noise equal. By eye
+  (subagent, 5 stills + 2x crops): no new artifact; shop interior and mannequin slightly softer at frame 120 with ON.
+  Not decided on one seed.
+- Rows are in TABLE.txt section 6 (block after the p10 one), table1611.py (commit eb69d7e1f172) and SHAPES-72.txt
+  (212 lines); ROWS note sent; note to sulphur queued (5d834e409aec9b75; it carries the coordinator's decision of
+  04:02 EST: rung 109568 stays on for all four shapes, no code change); obligation progress 04:33 EST.
+- Step 6 chore (LTX-RT-SERVE.txt) was done in an earlier run (grep finds the four commits).
+- Coordinator's decision of 04:02 EST: the rung 109568 stays on for all four shapes; the table keeps the misses.
+
+RUNNING (detached, run 6156): chain lanex1603 = lanex1603.sh -> laneholdx1603.sh (one hold of yyz2-c21u08, plan
+  wmos-z1536x672-n243-f6-t-s42,mos-..-s42,mos-..-s43, labels flashon-t1603-x10 / flashoff-t1603-x10, ON budget 300 s,
+  OFF what is left of 570 s) -> fetch to /home/smarton/fasth3/data/t1526/out/<label>/ -> afterx1603.sh (rows-x10.txt,
+  cpu1603.sh on yyz2-c31u02 in mp4 mode, then means1603.py on the w10 folder -> means-w10.txt).
+  Log tt-project/state/runs/6156/lanex1603.log, rc file lanex1603.rc; last line AFTER1603X DONE rc=<n>.
+  Ledger #8533 (lane out folders). Committed 17093cd380a8 (scripts, means1603.py takes the 10 s shape).
+  At launch the lane lock had 5 waiting (holder task 1617).
+
+NEXT (on wake, `ttp detach --check .../runs/6156/lanex1603.rc` passes)
+1. rc 0: read t1603-mp4/w10/means-w10.txt (three-seed mean of 10 s 1536x672), rows-x10.txt (ON bucket 73728, OFF 76800,
+   noise equal per seed), look-mos-z1536x672-n243-f6-t-s42.txt and -s43.txt; by-eye read of the new stills and 2x crops
+   through a subagent. rc not 0: quote the log's last 20 lines and first error line; rc 7/75 means the lane was busy:
+   relaunch the same chain (kept arms are skipped).
+2. TABLE.txt: under the w10 block add the per-seed rows and the three-seed verdict (holds / which line misses, both
+   readings of the miss size as for the other shapes); table1611.py entry ("text", 10, "1536x672") and the line under
+   NEVER RENDERED; regenerate SHAPES-72.txt; tp-commit.
+3. One ROWS note; short note to sulphur ([Authored by AI]) with the verdict; `ttp obligation progress o569` and
+   `ttp obligation receipt o569`; result.json done: message = the 10 s 1536x672 three-seed verdict (short; the four
+   14/15 s shapes were told in run 6134's message), cells = the four 14/15 s cells, no_push.
+   A miss on the three-seed mean: report the row and the pair, change no code (spec), and name the choice (key rung
+   73728 to 1344x768 and 768x1344 only, costing 0.29 s a call at 1536x672) as the one decision.
