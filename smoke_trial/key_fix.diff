@@ -1,84 +1,28 @@
 diff --git a/tt_metal/tt-llk/tests/python_tests/helpers/test_config.py b/tt_metal/tt-llk/tests/python_tests/helpers/test_config.py
-index ceb2f366519..6387ff300bd 100644
+index c79c8e79be1..a75dd93b85d 100644
 --- a/tt_metal/tt-llk/tests/python_tests/helpers/test_config.py
 +++ b/tt_metal/tt-llk/tests/python_tests/helpers/test_config.py
-@@ -1858,6 +1859,7 @@ class TestConfig:
+@@ -1938,6 +1938,8 @@ class TestConfig:
+     def _compile_kernel_part(self, name, compile_command, source):
+         cache = os.environ.get("LLK_OBJ_CACHE")
+         if not cache:
++            if os.environ.get("LLK_TRISC_REUSE", "1") not in ("0", "1", "check"):
++                raise ValueError("LLK_TRISC_REUSE must be 0, 1 or check")
              if (
                  TestConfig.BUILD_MODE in (BuildMode.PRODUCE, BuildMode.DEFAULT)
                  and self.coverage_build == CoverageBuild.No
-+                and "-save-temps=obj" not in TestConfig.OPTIONS_ALL
-                 and os.environ.get("LLK_TRISC_REUSE") != "0"
-             ):
-                 self._compile_kernel_part_once(compile_command, source)
-@@ -1924,7 +1926,10 @@ class TestConfig:
- 
-         Headers reached through `-I` are not in the key. This is safe only because the
-         artefacts directory is cleared at session start. A copied ELF keeps the debug info
--        of the variant that built it. Set LLK_TRISC_REUSE=0 to compile every variant.
-+        of the variant that built it, so with `-g` its bytes depend on build order. A
-+        build.h error in a constant no TRISC reaches is not reported. Set
-+        LLK_TRISC_REUSE=0 to compile every variant, or LLK_TRISC_REUSE=check to compile
-+        every variant and fail when its stripped ELF differs from the one reuse gives.
-         """
-         variant_dir = TestConfig.ARTEFACTS_DIR / self.test_name / self.variant_id
-         command = [
-@@ -1942,11 +1947,11 @@ class TestConfig:
-         for line in header.replace("\\\n", " ").splitlines():
-             if not re.search("[\"']", line):
-                 line = line.split("//")[0]
--            if line.lstrip().startswith(("#", "%:")):
-+            if line.lstrip().startswith(("#", "%:")) and not statement.strip():
-                 constants.append((None, line + "\n"))
-                 continue
-             statement += line + "\n"
--            depth += line.count("{") - line.count("}")
-+            depth += sum(map(line.count, "([{")) - sum(map(line.count, ")]}"))
-             if depth == 0 and line.rstrip().endswith(";"):
-                 constants.append((self._declared_name(statement), statement))
-                 statement = ""
-@@ -1959,9 +1964,10 @@ class TestConfig:
-             if path.is_file() and path != build_h:
-                 if Path(command[-1]).parent not in path.parents:
-                     fixed += f"{path.relative_to(variant_dir)} {sha256(path.read_bytes()).hexdigest()}"
--        for token in command[1:-1]:
-+        includes = re.findall(r'#include\s*[<"](.+?)[>"]', source)
-+        for token in [*command[1:-1], *includes]:
-             for path in (Path(cwd, token), Path(cwd, token[2:])):
--                if path.is_file():
-+                with contextlib.suppress(OSError):
-                     fixed += f"{path} {sha256(path.read_bytes()).hexdigest()}"
-         trisc_dir = TestConfig.ARTEFACTS_DIR / "trisc"
-         trisc_dir.mkdir(exist_ok=True)
-@@ -2015,13 +2021,30 @@ class TestConfig:
+@@ -2101,7 +2103,13 @@ class TestConfig:
+                     if name in names or words[i] & macros.keys():
+                         kept.add(i)
                          todo.append(words[i])
-         if 'R"' in header or {"__LINE__", "__COUNTER__"} & seen.union(*words):
-             fixed += header
--        fixed += "".join(t for i, (n, t) in enumerate(constants) if not n or i in kept)
-+        fixed += "".join(
-+            t if not n or i in kept else "\n" * t.count("\n")
-+            for i, (n, t) in enumerate(constants)
+-        if 'R"' in header or {"__LINE__", "__COUNTER__"} & seen.union(*words):
++        literal = any(
++            re.search(r"""["']|/\*|\*/""", text)
++            for _, text in constants
++            if not text.lstrip().startswith(("#", "%:"))
 +        )
-         built = trisc_dir / f"{sha256(fixed.encode()).hexdigest()}.elf"
-+        check = os.environ.get("LLK_TRISC_REUSE") == "check"
-         with FileLock(f"{built}.lock"):
--            if built.exists():
-+            if built.exists() and not check:
-                 shutil.copyfile(built, command[-1])
-                 return
-             run_shell_command(command, cwd, source)
-+            if built.exists():
-+                stripped = []
-+                for elf, suffix in ((built, ".reused"), (command[-1], ".built")):
-+                    out = built.with_suffix(suffix)
-+                    run_shell_command(
-+                        [TestConfig.OBJCOPY, "--strip-debug", str(elf), str(out)], cwd
-+                    )
-+                    stripped.append(out.read_bytes())
-+                if stripped[0] != stripped[1]:
-+                    raise RuntimeError(
-+                        f"LLK_TRISC_REUSE=check: {command[-1]} differs from the ELF reuse gives"
-+                    )
-+                return
-             partial = Path(f"{built}.tmp")
-             shutil.copyfile(command[-1], partial)
-             os.replace(partial, built)
++        lines = {"__LINE__", "__COUNTER__", "__builtin_LINE"} & seen.union(*words)
++        if 'R"' in header or literal or lines:
+             fixed += header
+         fixed += "".join(
+             t if not n or i in kept else "\n" * t.count("\n")
