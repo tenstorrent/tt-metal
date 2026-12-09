@@ -1465,5 +1465,7 @@ cores) are now one program: `fused_mm64.fused_mm64_qk` (`kernels/mmqk_*.cpp`; `P
 | 16-chip | 48.7 ms (denoise 18.7) | **48.1 ms** (denoise 18.1) | 0.99925 (new noise 0.99936) |
 | 16-chip throughput mode | 30.4 ms | 30.4 ms | |
 
-Next for this kernel: RoPE commutes with the per-row rstd, so rope(x * w) could run while the partials are exchanged
-(needs per-inference w * cos / w * sin tables) and the epilogue would end with one broadcast multiply.
+Follow-up: RoPE and the norm weight commute with the per-row rstd, so the kernel now computes y = RoPE(x * w) while
+the partials are exchanged and ends with out = y * rstd (one column-broadcast multiply). Zones: matmul 13 µs (h
+multicast bound), then x^2 + partials 0.6, x * w + RoPE 1.6, (exchange wait ~0), rstd 1.3, out 0.2 µs. Chain
+57.1 -> 56.3 µs, q PCC vs torch 0.99997; 16-chip **48.1 -> 48.0 ms** (denoise 18.0), actions PCC 0.99924.
