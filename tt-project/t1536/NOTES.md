@@ -2,6 +2,56 @@
 
 Order o569. CPU only, no device job, no timing. `no_push`: clips, rows and notes only.
 
+## State after run 5922 (2026-12-08 21:00 EST): READ THIS FIRST, it replaces the sections below where they differ
+
+- blx04 restarted at 20:43 EST 12-08 and ended the chain of run 5891. The render on yyz2-c31u02 was not touched by it:
+  pid 429571 (nice 19, cores 16-31), guard pid 464548, forward 3 saved 20:47 EST, forward 4 at block 28/50 at 20:53 EST.
+- The chain is started again with the same command (it adopts the render through its markers in
+  `/home/smarton/fasth3/data/t1536/started/`): `ttp detach go1536 --resumable --idle-ok "..." -- env CAND=yyz2-c31u02
+  bash tt-project/t1536/bean/go1536.sh`, pid 83394, rc `tt-project/state/runs/5922/go1536.rc`.
+  Probe: `bash tt-project/t1536/probe1536.sh /home/smarton/fasth3/tt-metal/tt-project/state/runs/5922/go1536.rc`.
+- Likely times: forward 4 kept about 21:16, forward 5 about 21:45, forward 6 about 22:14, clip on blx04 about
+  22:30-22:40 EST 12-08 (conservative 23:30 EST).
+- Coordinator update of 20:53 EST: the device test on the box (pid 915578, pytest with a chip open since 20:17:01 EST)
+  is the H3 stage of Quad task 15422's soak (tray-test `reliability.sh` since 19:19 EST, log `/mnt/raid/smarton/t15422/rel`;
+  `ttp machines activity yyz2-c31u02` shows Quad's lock). Progress line `FIRST: host yyz2-c31u02: ...` posted about 20:55 EST.
+  One note to Quad is queued (2840c55e8bc4ec6b): may our CPU work stay beside it. Until Quad answers the render goes on;
+  if Quad says stop: end the render with its state saved and hand back. Two ways, both keep the saved forwards:
+  a non-empty `/mnt/raid/smarton/fasth3-t1536/stop` (the rig leaves between two forwards with exit 75, up to 28 minutes
+  later; an empty stop file is an owner's pause and the chain waits on it), or at once by the render's own pid
+  (429571, then the guard 464548; the forward in work is lost, the kept ones stay). Stop the chain on blx04 first
+  (its own pid, `ttp detach --check` names the job): on exit 75 it waits for a free box and starts the render again.
+
+### The read, ready to run (written and tried in run 5922)
+
+`bash tt-project/t1536/read1536.sh` (about 1 minute, all through fasth3-cpu). It checks RULE.txt's sha256 first, then
+writes into `/home/smarton/fasth3/data/t1536/read/`: `bf16-s42.mp4` (the one encode), `bf16-s42.yuv`, `step1553.txt`,
+`fold1553.txt` (task 1553's checker on the bf16 clip and on device arm O), `bgshift.txt`, `rule.txt` (RULE.txt's three
+conditions by `rule1536.py`, per clip and window), `stack-*.mp4` (difference video under the colour video), `crops-*.png`,
+`perframe.txt`, `first.txt`, `dark.txt`, `pub.txt` (float32 | bf16 | O) and `pair-bf16-left-device-O-right.mp4`
+(1280 px wide, labelled). It judges nothing. Do not call `tt-project/t1446/post1446.sh`: it posts a box-free note.
+Dry run with the float32 reference in the bf16 clip's place: `/home/smarton/fasth3/data/t1536/read-test/` (rule.txt
+there repeats the known rows: float32 0.05 / 0.07 px, O 6.64 / 6.27 px with 37 frames in a row at 3.0 px or more).
+
+### Order of the next wake (the update of 20:20 EST comes first)
+
+1. `bash tt-project/t1536/read1536.sh`, then read `read/step1553.txt` and `read/fold1553.txt` and post
+   `ttp note "FIRST: pan step: device twin <...>; authors' code on CPU (bf16, host yyz2-c31u02, seed 42, 107 frames,
+   1344x768) <has it at frames ... | clean | motion too small to tell>; render ended <time>"`.
+   The device twin's half is known from the dry run (same clip, same script): step1553.py: median step 0.24 px (phase
+   correlation), no long or short step: motion too small to tell. fold1553.py: the frame difference rises once every 24
+   frames for about 9 frames (frames 37-45, 61-69, 85-93; peaks at 41, 65, 89 with 2.9, 4.6 and 4.6 times the neighbours'
+   median; top phase 18, median r 3.72, 4/4; next phase 14 at 2.99, so no single phase stands alone). The float32 CPU clip
+   of the authors' code (task 1446) shows the same rhythm at the same frames, stronger (frames 9-14, 37-46, 61-69, 84-94;
+   peaks 2.7 at 41, 9.2 at 65, 9.4 at 89). That is a burst once a second, not one long step; whether it is the model or
+   the scene (same prompt and start noise in both) the clips do not say.
+2. Then `read/rule.txt`, the stack videos and crops (look at them), the first-frames rows, and the answer (a) or (b) as
+   RULE.txt says: `ttp note "FIRST: ..."`. Say that forwards 1-5 ran on another host and thread count than forward 0.
+3. (a): copy the pair and the stack videos to a new folder under `/home/smarton/fasth3/private/flash/` and name it.
+4. Clean-up: `ssh yyz2-c31u02 rm -rf /mnt/raid/smarton/fasth3-t1536` (only that folder; check it is gone and no process
+   of ours is left: the tray-test processes under the same account are Quad's, never touch them), `ttp machines change
+   close 8342`, `ttp obligation receipt o569 "<evidence>"`, rows copied to `tt-project/t1536/rows/` and committed.
+
 ## State after run 5891 (2026-12-08 19:35 EST): READ THIS FIRST, it replaces the sections below where they differ
 
 Coordinator update of 19:15 EST 12-08: yyz2-c31u02 counts as usable for CPU-only work while Quad's row reads no
