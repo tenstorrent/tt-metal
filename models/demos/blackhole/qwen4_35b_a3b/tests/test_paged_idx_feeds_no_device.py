@@ -186,3 +186,133 @@ def test_wire_paged_refuses_a_layer_built_without_the_models_pidx(monkeypatch):
     with expect(ValueError, "built without the model's PagedIdx"):
         m._wire_paged()
     assert log == []  # nothing was allocated before the refusal
+
+
+# ---- the wiring audit's A-1 (the K-split / dead-pool-lane stale-feed fallback) and A-6 (reset must zero the index pool) -----------------------------------------------------------------------------------
+_FAST = dict(fused=True, idx_tail=True, idx_fast=True, kv_mode="row", seg_mask=True, mask_out=False)
+
+
+def _shard(pidx, tables_created=True, **chain):
+    sh = object.__new__(L.QsaShard)
+    sh._tables_created, sh._fast_tables, sh._pidx_tables = tables_created, None, None
+    sh.chain = SimpleNamespace(pidx=pidx, **chain)
+    return sh
+
+
+@pytest.mark.parametrize("why", ["ks_lanes_differ_from_the_live_lanes", "chain_configuration_not_analysed"])
+def test_fallback_feed_keeps_the_paged_index_inputs(why, monkeypatch):
+    """A-1 (BLOCKER for K-split / B = 4 serving): after the first feed, a chain whose ``LaneTables`` cannot be built (K-split geometry: ``ks.lanes != live lanes`` = a partly occupied pool; or a chain ``used_inputs`` does not analyse) fell back to the BARE
+    ``si.host_lanes``: no ``it_tile`` / ``valid_rows`` / ``bound``, so ``_feed_devices`` left the three device tensors at the first feed's values for the rest of the run (stale pages written / read, no error).  The fallback now carries them, every round.
+    """
+    monkeypatch.delenv("QWEN4_FEED_FULL", raising=False)
+    pool, rm, si = mk(4, 2, 2)
+    chain = dict(_FAST, ks=SimpleNamespace(lanes=3)) if why.startswith("ks") else dict(_FAST, fused=False)
+    sh = _shard(object(), **chain)
+    ref = si.host_lanes([5, 6, 700, 701])
+    for lp, vr in (
+        ([5, 6, 700, 701], [1, 1, 175, 175]),
+        ([9, 10, 702, 703], [2, 2, 175, 176]),
+    ):  # the cached fallback, a second round with other positions: the rows follow the positions
+        d = sh._lane_tables(si, None)(lp)
+        assert set(d) == set(ref) | host_feed.PIDX_NAMES, why
+        want = si.host_lanes(lp)
+        for k in want:  # the reference tables are untouched
+            assert torch.equal(d[k][0], want[k][0]), k
+        assert d["valid_rows"][0].flatten()[:4].tolist() == vr
+    flag_off = _shard(None, **chain)  # flag off: the bare reference call, byte-identical to before
+    assert flag_off._lane_tables(si, None) == si.host_lanes
+
+
+def test_fallback_feed_is_built_per_row_map(monkeypatch):
+    """The paged-index tables of the fallback are cached per (cos table, row map): the two DP pairs of the mesh have their OWN row maps, so pair 1 must not be served pair 0's pages (a cache keyed on nothing would write / read the wrong pool pages)."""
+    monkeypatch.delenv("QWEN4_FEED_FULL", raising=False)
+    _, _, si0 = mk(4, 2, 2, seed=0)
+    _, _, si1 = mk(4, 2, 2, seed=1)
+    sh = _shard(object(), **dict(_FAST, ks=SimpleNamespace(lanes=3)))
+    lp = [5, 6, 700, 701]
+    t0 = sh._lane_tables(si0, None)(lp)["it_tile"][0]
+    t1 = sh._lane_tables(si1, None)(lp)["it_tile"][0]
+    assert torch.equal(t0, LaneTables(si0, host_feed.PIDX_NAMES)(lp)["it_tile"][0])
+    assert torch.equal(t1, LaneTables(si1, host_feed.PIDX_NAMES)(lp)["it_tile"][0])
+    assert not torch.equal(t0, t1)  # the two pairs really map other pages (else the test proves nothing)
+
+
+def test_vectorised_feed_still_used_when_it_can_be_built(monkeypatch):
+    """The fix touches the fallback only: a chain the vectorised builder covers still gets it, with the paged-index names."""
+    monkeypatch.delenv("QWEN4_FEED_FULL", raising=False)
+    pool, rm, si = mk(4, 2, 2)
+    sh = _shard(object(), **_FAST)
+    feed = sh._lane_tables(si, None)
+    assert isinstance(feed, LaneTables) and host_feed.PIDX_NAMES <= feed.names
+
+
+def test_forced_reference_feed_carries_the_paged_index_inputs(monkeypatch):
+    """``QWEN4_FEED_FULL=1`` forces the reference tables for a chain that has a paged index too: the three names must still be fed."""
+    monkeypatch.setenv("QWEN4_FEED_FULL", "1")
+    pool, rm, si = mk(4, 2, 2)
+    d = _shard(object(), **_FAST)._lane_tables(si, None)([5, 6, 700, 701])
+    assert host_feed.PIDX_NAMES <= set(d)
+
+
+class _FakePD:
+    def __init__(self):
+        self.fed, self.up = [], []
+
+    def hosts(self, ts, dt, lay):
+        return ("H", len(ts))
+
+    def feed(self, h, t):
+        self.fed.append(t)
+
+    def upload(self, ts, dt, lay, mem):
+        self.up.append(len(ts))
+        return "T"
+
+
+def test_feed_devices_refuses_a_feed_without_the_paged_index_inputs():
+    """The loud guard: a chain with a paged index never accepts a per-step feed that lacks it_tile / valid_rows / bound (the device tensors would keep an earlier feed's values)."""
+    h = {"cos": (torch.zeros(1), ttnn.bfloat16, ttnn.TILE_LAYOUT)}
+    full = dict(h, **{n: (torch.zeros(1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT) for n in host_feed.PIDX_NAMES})
+    sh = object.__new__(L.QsaShard)
+    sh.chain = SimpleNamespace(pidx=object(), inp={}, ksplit_host=lambda x: x)
+    pd = _FakePD()
+    with expect(RuntimeError, r"lacks \['bound', 'it_tile', 'valid_rows'\]"):
+        sh._feed_devices([h, h], pd)
+    assert not pd.up and not pd.fed  # refused before anything was touched
+    sh._feed_devices([full, full], pd)
+    assert set(sh.chain.inp) == set(full)
+    off = object.__new__(L.QsaShard)  # flag off: no guard (the reference tables are fed as before)
+    off.chain = SimpleNamespace(pidx=None, inp={}, ksplit_host=lambda x: x)
+    off._feed_devices([h, h], _FakePD())
+    assert set(off.chain.inp) == {"cos"}
+
+
+@pytest.mark.parametrize("mode", ["device", "host"])
+def test_layer_reset_zeroes_the_index_pool_with_the_kv_and_the_ring(mode, monkeypatch):
+    """A-6 / mutant M4: ``ConverterLayer.reset`` of a QSA layer must zero the index pool (``chain.idx``: the paged pool [pages, 1, 32, 128] or the static slab) along with the KV and the ring; the paged pool is only ever correct because the scorer masks
+    columns past ``valid_rows`` and the writer fills a block before it becomes valid, so a reset that skipped it would hide dirt until the day one of those two facts changes.
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as MB
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import reset_fast
+
+    t = {n: SimpleNamespace(name=n, shape=(762, 1, 32, 128), layout=ttnn.TILE_LAYOUT) for n in ("kv", "idx", "ring")}
+    zeroed, copied = [], []
+    monkeypatch.setattr(reset_fast, "device", lambda: mode == "device")
+    monkeypatch.setattr(reset_fast, "zero_", lambda x: zeroed.append(x.name))
+    monkeypatch.setattr(MB.ttnn, "from_torch", lambda z, dtype=None, layout=None: SimpleNamespace(z=z))
+    monkeypatch.setattr(
+        MB.ttnn,
+        "copy_host_to_device_tensor",
+        lambda z, x: copied.append((x.name, bool((z.z == 0).all()), tuple(z.z.shape))),
+    )
+    layer = object.__new__(MB.ConverterLayer)
+    layer.kind, layer.mix = "qsa", SimpleNamespace(chain=SimpleNamespace(kv=t["kv"], idx=t["idx"], ring=t["ring"]))
+    layer.reset()
+    if mode == "device":
+        assert sorted(zeroed) == ["idx", "kv", "ring"] and not copied
+    else:
+        assert (
+            sorted(c[0] for c in copied) == ["idx", "kv", "ring"]
+            and all(c[1] and c[2] == (762, 1, 32, 128) for c in copied)
+            and not zeroed
+        )

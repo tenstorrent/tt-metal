@@ -1065,24 +1065,32 @@ class QsaShard:
     _tables_created = False  # the first per-device feed creates every step-input tensor (the reference ``host_lanes``); later rounds feed only what the chain reads
     _fast_tables = None  # {(id of the cos table, id of the row map): LaneTables | None}
 
+    _pidx_tables = None  # {(id of the cos table, id of the row map): LaneTables of the paged-index inputs}
+
+    def _with_pidx(self, si, key):
+        """IDX: the reference ``host_lanes`` + the paged-index inputs (``it_tile`` / ``valid_rows`` / ``bound``), which the reference tables have no counterpart for.  The one place that builds them for a chain that does NOT use the vectorised
+        builder: the first feed (every step-input tensor is created there, before any capture) and the fallback (K-split geometry ``LaneTables`` does not cover: dead pool lanes, pad != 2112; a configuration ``used_inputs`` does not analyse).
+        Before this helper the fallback returned the bare ``host_lanes``: the three device tensors then kept the values of the FIRST feed for the rest of the run (stale writer tile, stale scorer rows: no error; the wiring audit's A-1).
+        """
+        if self._pidx_tables is None or key not in self._pidx_tables:
+            self._pidx_tables = {**(self._pidx_tables or {}), key: host_feed.LaneTables(si, host_feed.PIDX_NAMES)}
+        extra = self._pidx_tables[key]
+
+        def with_pidx(lane_pos, **kw):
+            d = si.host_lanes(lane_pos, **kw)
+            d.update(extra(lane_pos, **kw))
+            return d
+
+        return with_pidx
+
     def _lane_tables(self, si, cos):
-        """WP7a: ``LaneTables`` (vectorised, 8 of the 21 tables, bit-exact) once every tensor exists, else the reference ``StepInputs.host_lanes``.  ``QWEN4_FEED_FULL=1`` forces the reference."""
-        if not self._tables_created or os.environ.get("QWEN4_FEED_FULL") == "1":
-            if (
-                getattr(getattr(self, "chain", None), "pidx", None) is None
-            ):  # (host tests drive this on partial fakes without a chain)
-                return si.host_lanes
-            extra = host_feed.LaneTables(si, host_feed.PIDX_NAMES)
-
-            def with_pidx(
-                lane_pos, **kw
-            ):  # IDX: the reference tables have no counterpart for the paged-index inputs; the first feed creates every step-input tensor (before any capture)
-                d = si.host_lanes(lane_pos, **kw)
-                d.update(extra(lane_pos, **kw))
-                return d
-
-            return with_pidx
+        """WP7a: ``LaneTables`` (vectorised, 8 of the 21 tables, bit-exact) once every tensor exists, else the reference ``StepInputs.host_lanes``.  ``QWEN4_FEED_FULL=1`` forces the reference.  A chain with a paged index (``chain.pidx``) never gets the bare reference: ``_with_pidx``."""
+        pidx = (
+            getattr(getattr(self, "chain", None), "pidx", None) is not None
+        )  # (host tests drive this on partial fakes without a chain)
         key = (id(cos), id(si.s.rm))  # one LaneTables per row map (a paged pair has its own)
+        if not self._tables_created or os.environ.get("QWEN4_FEED_FULL") == "1":
+            return self._with_pidx(si, key) if pidx else si.host_lanes
         if self._fast_tables is None or key not in self._fast_tables:
             names = host_feed.used_inputs(self.chain)
             ks = getattr(
@@ -1097,11 +1105,20 @@ class QsaShard:
                 ):  # K-split geometry the vectorised builder does not cover (dead pool lanes, pad != 2112): the reference path + ``ksplit_host``
                     fast = None
             self._fast_tables = {**(self._fast_tables or {}), key: fast}
-        return self._fast_tables[key] or si.host_lanes
+        return self._fast_tables[key] or (self._with_pidx(si, key) if pidx else si.host_lanes)
 
     def _feed_devices(self, hosts, pd):
         """``hosts[d]`` = ``StepInputs`` dict of device d (name -> (torch, dtype, layout)): in place (created on the first call, like ``QsaChipStock.set_inputs``)."""
         inp = self.chain.inp
+        if (
+            getattr(self.chain, "pidx", None) is not None
+        ):  # IDX: a feed without the paged-index inputs would leave the device tensors at the values of an earlier feed (no error anywhere else): refuse loudly
+            miss = sorted(host_feed.PIDX_NAMES - set(hosts[0]))
+            if miss:
+                raise RuntimeError(
+                    f"QWEN4_PAGED_IDX: the per-step feed lacks {miss}: the paged-index writer tile / scorer rows would stay at the values of an earlier feed (a stale-page write / read); "
+                    "the host tables of a chain with a paged index must come from QsaShard._lane_tables (_with_pidx)"
+                )
         split: dict = {}  # one ``ksplit_host`` per distinct host dict (the 1x4 mesh feeds 2 pairs to 4 devices)
         for h in hosts:
             if id(h) not in split:
