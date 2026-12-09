@@ -51,6 +51,12 @@ fi
 B=$T/tt-metal-${BUILD:0:12}; W=$T/tree-${SHA:0:12}; K=$T/tasks/t1526; O=$T/out; ROOT=$O/t1526/$LABEL
 E=$T/cache/dit/minimax-h3; F=$T/models/flash/fl2va_bf16
 say() { echo "arm1526d $(TZ=America/Los_Angeles date '+%H:%M:%S PST'): $*"; }
+ms() { echo $(($(date +%s%N) / 1000000)); }
+caught() {  # caught <pid> <mask>: does the driver catch that signal now (SigCgt of /proc/<pid>/status)? An uncaught one would kill it.
+  local c; c=$(awk '/^SigCgt/ {print $2}' /proc/$1/status 2> /dev/null)
+  [ -n "$c" ] && [ $((0x$c & $2)) != 0 ]
+}
+nap() { sleep $1 & wait $!; }   # a trapped signal ends the wait at once: a SIGTERM to this body is seen without delay
 for f in DONE-venv DONE-check DONE-parts DONE-flash-fl2va_bf16 venv/bin/python tree-${SHA:0:12}/COMMIT \
   tree-${SHA:0:12}/pytest.ini tasks/t1526/drive_flash1526.py tasks/t1526/cases1526.json tasks/t1526/head.sha256 \
   in/frames/ex4-first.png in/frames/ex4-last.png models/minimax-h3/model_index.json models/minimax-h3/text_encoder \
@@ -116,20 +122,43 @@ cp $K/drive_flash1526.py $DRV || exit 3
 cd $ROOT || exit 3
 rm -f $ROOT/stopped $ROOT/done
 echo "T1205 pass flash: plan $PLAN, $left s left"
-# a TERM of the job's own timer reaches python as well: it stops by itself and this script reports how it ended
-trap 'true' TERM HUP INT
-env -i "${ENVV[@]}" ${TEL[@]+"${TEL[@]}"} \
+# Stop path (t1658, commit 610bb9728a6a): a stop goes to the driver as its stop file, SIGTERM follows 4 s later, a
+# stack dump (SIGUSR1) at 8 s; this script never sends SIGKILL and waits for the driver's own device close. A TERM
+# of the job's own timer reaches python as well: outside the test body the driver only records it.
+STOPF=$J/stop; rm -f $STOPF
+TERMED=; trap 'TERMED=1' TERM HUP INT; trap ':' PIPE
+env -i "${ENVV[@]}" T1205_STOP_FILE=$STOPF ${TEL[@]+"${TEL[@]}"} \
   $T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider $PLUG --timeout=$((left + 45)) \
   "$DRV" -k test_t1205 > $J/flash.log 2>&1 &
 PID=$!
-rc=0
-while kill -0 $PID 2> /dev/null; do wait $PID; rc=$?; done
+# Stop path: the stop goes to the driver as a stop file, which it takes without a kernel signal; SIGTERM follows
+# after 4 s, a stack dump (SIGUSR1) after 8 s. This body never sends SIGKILL: the driver closes the device itself
+# and this body waits for that close, however long it takes (nobody may reset this box for us).
+WHY=; SENT=0; TERMSENT=; DUMPED=; i=0
+while kill -0 $PID 2> /dev/null; do
+  nap 0.25; i=$((i + 1)); now=$(date +%s)
+  if [ -z "$WHY" ]; then
+    if [ -n "$TERMED" ]; then WHY="TERMED a signal to this job body"
+    elif [ $now -ge $((DL + 25)) ]; then WHY="STOPPED 25 s past the driver's deadline"
+    fi
+    if [ -n "$WHY" ]; then SENT=$(ms); echo "$WHY" > $STOPF; say "stopping the driver by its stop file: $WHY; $(grep -E '^Sig(Blk|Ign|Cgt)' /proc/$PID/status 2> /dev/null | tr -s '\t\n' ' ')"; fi
+    [ $((i % 240)) = 0 ] && say "running, $((DL - now)) s to the deadline"
+  elif [ -z "$TERMSENT" ] && [ $(($(ms) - SENT)) -ge 4000 ] && caught $PID 0x4000; then
+    say "the driver still runs 4 s after the stop file: SIGTERM to pid $PID"; kill -TERM $PID 2> /dev/null; TERMSENT=1
+  elif [ -z "$DUMPED" ] && [ $(($(ms) - SENT)) -ge 8000 ] && caught $PID 0x200; then
+    say "the driver still runs 8 s after the stop: SIGUSR1 for a stack dump, no SIGKILL from here"; kill -USR1 $PID 2> /dev/null; DUMPED=1
+  fi
+done
+wait $PID; rc=$?
+if [ -n "$WHY" ]; then d=$(($(ms) - SENT)); say "the driver ended $((d / 1000)).$((d % 1000 / 100)) s after the stop, rc $rc: it closed the device itself"; fi
 rm -f $DRV
 cp $J/flash.log $ROOT/run.last.log
 cat $J/flash.log >> $ROOT/run.log
 passed=$(grep -acE '^=+ 1 passed' $J/flash.log)
+# a stop that was there before the device open: the driver's gate skips the test, the device was never opened
+skipped=0; if grep -aqF 'T1205 stopped before the device open' $J/flash.log; then skipped=$(grep -acE '^=+ 1 skipped' $J/flash.log); fi
 bad=$(grep -acE '^=+ .*(failed|error|skipped)' $J/flash.log)
-grep -aE 'T1205 load|T1205 stopped|T1500 ' $J/flash.log | tail -n 14 | cut -c1-240
+grep -aE 'T1205 load|T1205 stop|T1205 gate|T1205 body|T1500 ' $J/flash.log | tail -n 14 | cut -c1-240
 errs() { grep -anE 'Error|Traceback|FAILED|TT_FATAL|TT_THROW|refus' $J/flash.log | head -n 3 | cut -c1-300; }
 load end
 if [ $rc = 0 ] && [ "$passed" -ge 1 ] && [ "$bad" = 0 ] && [ -e $ROOT/done ]; then
@@ -141,11 +170,11 @@ if [ $rc -ge 129 ] && [ $rc -le 159 ]; then
   say "FAILED: the command died by signal $((rc - 128))"; errs; tail -n 20 $J/flash.log | cut -c1-300
   exit $rc
 fi
-if [ $rc = 0 ] && [ "$passed" -ge 1 ] && [ "$bad" = 0 ]; then
-  say "STOPPED on time, send it again: $(head -c 300 $ROOT/stopped 2> /dev/null | tr '\n' ' ')"
+if [ $rc = 0 ] && { { [ "$passed" -ge 1 ] && [ "$bad" = 0 ]; } || [ "$skipped" -ge 1 ]; }; then
+  say "STOPPED on time, send it again: ${WHY:+$WHY; }$(head -c 300 $ROOT/stopped 2> /dev/null | tr '\n' ' ')"
   echo "T1205 $LABEL: the test passed but the flash plan is not all kept: resumable"
   exit 7
 fi
 echo "T1205_PYTEST_FAIL $LABEL pass flash rc=$rc"
-say "FAILED rc $rc; first error lines, then the last 20 lines"; errs; tail -n 20 $J/flash.log | cut -c1-300
+say "FAILED rc $rc${WHY:+ (after: $WHY)}; first error lines, then the last 20 lines"; errs; tail -n 20 $J/flash.log | cut -c1-300
 exit 6
