@@ -7751,9 +7751,7 @@ def run_ring_joint_non_causal(
     check_rows=None,
     timed_iterations=0,
 ):
-    """Non-causal ring attention without joint tensors over local_seq * sp rows, the last pad_rows of them padding
-    (logical_n), bf16 Q, optionally with a per-head attention sink. Checks the real rows (or check_rows of them)
-    against the CPU reference and returns (device output of the real rows, mean ms per call over timed_iterations)."""
+    """Runs non-causal ring SDPA (the last pad_rows rows are padding), checks it, returns (real-row output, ms/call)."""
     sp, tp = mesh_config.sp_size, mesh_config.tp_size
     nh, sq = heads_per_chip * tp, local_seq * sp
     logical_n = sq - pad_rows
@@ -7847,7 +7845,7 @@ def run_ring_joint_non_causal(
     return out, ms
 
 
-# (local rows per chip, pad rows, q chunk, k chunk): aligned, then logical_n inside a tile with partial Q and K chunks.
+# padded: logical_n falls inside a tile, with partial Q and K chunks.
 NON_CAUSAL_SHAPES = [(1024, 0, 128, 512), (608, 45, 128, 256)]
 
 
@@ -7862,7 +7860,6 @@ NON_CAUSAL_SHAPES = [(1024, 0, 128, 512), (608, 45, 128, 256)]
 def test_ring_joint_attention_non_causal_sink_and_bf8_kv_accuracy(
     local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype, use_attention_sink
 ):
-    """Non-causal ring attention with a per-head attention sink and / or bf16 Q with bf8 K / V."""
     runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
     try:
         run_ring_joint_non_causal(
