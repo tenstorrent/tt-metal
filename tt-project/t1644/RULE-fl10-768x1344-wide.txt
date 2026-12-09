@@ -1,0 +1,22 @@
+RULE-fl10-768x1344-wide.txt (task 1644; coordinator update of 08:20 EST 2026-12-09; order o569)
+Written and committed before any clip of seeds 45-50 is rendered. Never rewritten after a clip is opened.
+
+Cell: Flash (6 forwards) first + last picture, ex4, 10 s (243 frames), 768x1344.
+Arms: rung ON as served (bucket 77824) against table floor 0 (MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load, bucket 82688),
+the same request and the same start noise per seed in both arms, both arms in one hold of one lane.
+
+What is known when this is written (the three seeds already read; `ROWS fl10-768x1344:` note of 08:10 EST):
+  seed 44: kept_min 0.633 off / 0.212 on (ON swaps the sign wall for flower shelves, OFF keeps it)
+  seed 42: kept_min 0.735 off / 0.747 on (both keep the sign wall)
+  seed 43: kept_min 0.719 off / 0.741 on (both keep the sign wall)
+Seeds 45, 46, 47, 48, 49, 50: not rendered, not read.
+
+Rule:
+1. A seed "repaints" in an arm when its kept_min (bgkept.py on the driver's mp4) is under 0.40 AND the stills sheet
+   of that seed shows another background than the start of the clip. Both must hold; kept_min alone is not a repaint.
+2. A clip counts only when it is valid: the expected rung in its record (77824 on, 82688 off, the only one seen) and
+   the same start-noise sha256 in both arms of the seed. A seed with an invalid clip is left out and named.
+3. Over the nine seeds 44, 42, 43 and 45-50: the canvas key (this shape off rung 77824) is queued if the rung-ON arm
+   repaints on 3 or more seeds AND on at least 2 more seeds than the rung-OFF arm. Else the rung stays.
+4. The verdict is read from these two counts only. Seconds a call (with the 1-minute host load) are reported beside
+   it and decide nothing. This task queues nothing from the verdict: the coordinator decides the key.
