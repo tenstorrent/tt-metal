@@ -13,6 +13,7 @@
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
 #include <hostdevcommon/fabric_common.h>
+#include <hostdevcommon/fabric_router_shape.h>
 #include <optional>
 #include <cstdint>
 #include <vector>
@@ -370,6 +371,8 @@ struct RouterGraphInputs {
     bool on_domain_edge = false;
     std::optional<Vc2DomainInputs> vc2_domain;
     std::optional<std::pair<FabricNodeId, chan_id_t>> link_peer;  // a link the control plane does not know
+    // per VC with eth edges here, whether they carry first-level ACKs
+    std::array<std::optional<bool>, builder_config::MAX_NUM_VCS> first_level_ack{};
 };
 
 /*
@@ -498,6 +501,14 @@ public:
     // Helper for `get_compile_time_args`
     void get_telemetry_compile_time_args(uint32_t risc_id, std::unordered_map<std::string, uint32_t>& named_args) const;
 
+    // The router's shape (hostdevcommon/fabric_router_shape.h): get_compile_time_args emits it as args, the kernel
+    // reads it back from them, and it sizes the router's runtime args.
+    [[nodiscard]] RouterShape get_router_shape() const;
+
+    // Every runtime-arg value, before packing. The counts say how much of each block is packed.
+    [[nodiscard]] RouterRuntimeArgValues get_runtime_arg_values() const;
+
+    // The runtime args as words, in the order the router reads them.
     [[nodiscard]] std::vector<uint32_t> get_runtime_args() const;
 
     void connect_to_downstream_edm(FabricDatamoverBuilderBase* downstream_builder);
@@ -591,6 +602,7 @@ public:
     bool on_domain_edge_ = false;
     std::optional<Vc2DomainInputs> vc2_domain_;
     std::optional<std::pair<FabricNodeId, chan_id_t>> link_peer_;
+    std::array<std::optional<bool>, builder_config::MAX_NUM_VCS> graph_first_level_ack_{};
 
     bool build_in_worker_connection_mode = false;
     size_t firmware_context_switch_interval = default_firmware_context_switch_interval;
@@ -604,6 +616,9 @@ public:
     uint32_t local_tensix_relay_num_buffers = 0;  // Number of buffers in the local relay channel
 
 private:
+    // The number of sender channels this router has on a VC (its actual counts, else the config's).
+    [[nodiscard]] size_t get_actual_sender_channel_count(uint32_t vc) const;
+
     // Per-RISC channel servicing flags [risc_id][channel_id]
     std::array<std::array<bool, builder_config::num_max_sender_channels>, builder_config::MAX_NUM_VCS> is_sender_channel_serviced_{};
     std::array<std::array<bool, builder_config::num_max_receiver_channels>, builder_config::MAX_NUM_VCS> is_receiver_channel_serviced_{};
@@ -621,6 +636,26 @@ private:
     // First level acks are required for any topologies that are using bubble flow control (e.g. ring/torus topologies)
     // it is optional for other topologies and usually hurts performance in those other cases due to added CPU overheads
     bool enable_first_level_ack = false;
+
+    // An inter-domain router whose link is down relays everything it would send over the NoC into the relay sender
+    // (VC0) of a same-side router on another plane. Where that sender is, as the kernel's relay loop takes it.
+    struct InterDomainRelay {
+        uint32_t noc_x = 0;
+        uint32_t noc_y = 0;
+        uint32_t first_slot_addr = 0;
+        uint32_t num_slots = 0;
+        uint32_t registration_addr = 0;
+        uint32_t location_info_addr = 0;
+        uint32_t vc_relative_channel = 0;
+    };
+    std::optional<InterDomainRelay> inter_domain_relay_;
+    // A live inter-domain router that also lands traffic on its scatter partner's plane (its scatter bank is listed as
+    // VC0's downstream connections).
+    bool inter_domain_scatter_ = false;
+
+    // This router relays into `target`'s VC0 sender channel (absolute and VC-relative index).
+    void setup_inter_domain_relay(
+        FabricEriscDatamoverBuilder& target, uint32_t absolute_channel_id, uint32_t vc_relative_channel_id);
 
     // Shared helper for setting up VC connections
     // upstream_vc_idx: VC of this router's receiver channel
