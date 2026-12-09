@@ -17,6 +17,7 @@ Adapter details:
 * greedy rows (temperature 0 / top_k 1) are the exact fp32 argmax: the step trace already wrote it into the token buffer (``base_tok``), the sampler trace keeps it for those rows.
 """
 
+import os
 import types
 
 import torch
@@ -139,15 +140,39 @@ class SharedSamplerAdapter:
             self._last_greedy = gkey
 
     # device side (inside the trace) -----------------------------------------------------------------------------------------------------
-    def run(self, logits, params, fast=False, base_tok=None):
-        """logits [1,1,T,shard] fp32 -> token ids [T,1] uint32. ``base_tok`` [T,1] uint32: the greedy tokens of the step trace, kept for the greedy rows."""
+    def _greedy_argpack(self, logits):
+        """DSV41_SAMP_ARGPACK=1: the exact greedy token of every row from argtile + all-gather + pair_tok (the verify head's DSV41_HEAD_ARGPACK
+        programs) instead of the greedy helper's max / row-major argmax / pair chain: uint32 ROW_MAJOR [T,1], or None where argtile does not take
+        the logits."""
+        if self._greedy_helper is None or os.environ.get("DSV41_SAMP_ARGPACK", "0") != "1":
+            return None
+        from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+        if not _DF.head_argpack_ok(logits):
+            return None
+        kw = {"lean_ag": True} if getattr(self.mc, "_dsv41_lean", False) else {}
+        pair = self.mc.allgather(_DF.argtile(logits), self.ccl, axis=1, dim=3, **kw)
+        return _DF.pair_tok(pair, VOCAB // self.cols)
+
+    def run(self, logits, params, fast=False, base_tok=None, out=None):
+        """logits [1,1,T,shard] fp32 -> token ids [T,1] uint32. ``base_tok`` [T,1] uint32: the greedy tokens of the step trace, kept for the greedy rows.
+        ``out`` (uint32 row-major [T,1], e.g. the spec verify's ``a_in``): with DSV41_SAMP_FIN=1 the tokens are written straight into it by one
+        program (``draft_fused.samp_finish``) and ``out`` is returned; otherwise the caller copies the returned tensor.
+        """
         T = self.T
         xb = ttnn.typecast(logits, ttnn.bfloat16)
         if T < SLOTS:
             xb = ttnn.pad(xb, [(0, 0), (0, 0), (0, SLOTS - T), (0, 0)], value=0.0)
-        out = self.ts.forward(xb)
-        out = out[0] if isinstance(out, tuple) else out
-        tok_s = ttnn.reshape(ttnn.slice(ttnn.reshape(out, [1, 1, 1, SLOTS]), [0, 0, 0, 0], [1, 1, 1, T]), [T, 1])
+        drawn = self.ts.forward(xb)
+        drawn = drawn[0] if isinstance(drawn, tuple) else drawn
+        if base_tok is None:
+            base_tok = self._greedy_argpack(logits)
+        if out is not None and base_tok is not None and os.environ.get("DSV41_SAMP_FIN", "0") == "1":
+            from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+            if _DF.samp_finish_ok(drawn, params, base_tok, out, T):
+                return _DF.samp_finish(drawn, params, base_tok, out, T)
+        tok_s = ttnn.reshape(ttnn.slice(ttnn.reshape(drawn, [1, 1, 1, SLOTS]), [0, 0, 0, 0], [1, 1, 1, T]), [T, 1])
         tok_s = ttnn.typecast(ttnn.to_layout(ttnn.typecast(tok_s, ttnn.uint32), ttnn.TILE_LAYOUT), ttnn.float32)
         if base_tok is None and self._greedy_helper is None:
             return ttnn.to_layout(ttnn.typecast(tok_s, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)

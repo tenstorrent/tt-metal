@@ -496,7 +496,12 @@ class SpecDecoder(SpecVerifier):
         Trace S of the sampled round: every block row draws its own token over the logits of trace A (tt/device_sampler.py, per-row parameters uploaded before the round; greedy rows = exact argmax)
         into ``a_in``, the ids of the accept rule of trace B."""
         logits = ttnn.add(self.logits, self.mask_bias()) if masked else self.logits
-        ttnn.copy(self.samp.run(logits, self.samp.params, fast), self.a_in)
+        if getattr(self.samp, "shared", False):  # (SharedSamplerAdapter: DSV41_SAMP_FIN writes a_in in place)
+            tok = self.samp.run(logits, self.samp.params, fast, out=self.a_in)
+        else:
+            tok = self.samp.run(logits, self.samp.params, fast)
+        if tok is not self.a_in:
+            ttnn.copy(tok, self.a_in)
 
     def forward_tail1(self):
         """DSV41_SPLIT_TAIL=1, trace B1: accept + commit + the drafter's main-row write; ends with ``pack1`` = [a (T), m (U)] (uint32, one row per mesh row) so the host can read the accepted

@@ -884,6 +884,56 @@ def pair_tok(pair, shard):
     return tok
 
 
+def samp_finish_ok(drawn, params, base, a_in, T):
+    """True where ``samp_finish`` takes the sampler tail's tensors: drawn uint32 / int32 row-major (>= T elements, whole rows per page),
+    params fp32 TILE [1,1,T,32] (one tile row), base / a_in uint32 row-major [T,1], all interleaved, 1 <= T <= 32."""
+    rm4 = lambda t, dts: (  # noqa: E731
+        t.layout == ttnn.ROW_MAJOR_LAYOUT and not t.memory_config().is_sharded() and t.dtype in dts
+    )
+    if not (1 <= T <= 32 and rm4(drawn, (ttnn.uint32, ttnn.int32))):
+        return False
+    if not (rm4(base, (ttnn.uint32,)) and rm4(a_in, (ttnn.uint32,))):
+        return False
+    if tuple(int(d) for d in base.shape) != (T, 1) or tuple(int(d) for d in a_in.shape) != (T, 1):
+        return False
+    if math.prod(int(d) for d in drawn.shape) < T:
+        return False
+    return (
+        params.dtype == ttnn.float32
+        and params.layout == ttnn.TILE_LAYOUT
+        and not params.memory_config().is_sharded()
+        and [int(d) for d in params.shape][-2:] == [T, 32]
+        and math.prod([int(d) for d in params.shape][:-2]) == 1
+    )
+
+
+def samp_finish(drawn, params, base, a_in, T):
+    """DSV41_SAMP_FIN=1: the shared sampler's tail of trace S (``SharedSamplerAdapter.run`` after ``TTSampling.forward``: slot slice, typecasts,
+    to_layouts, the greedy / drawn blend and the copy into ``a_in``) as one single-core program (draft_kernels/samp_fin.cpp) that writes
+    ``a_in`` in place: a_in[r] = base[r] where params[r, 4] == 1.0 (greedy row), else drawn[r]. The adapter's greedy column only holds 0.0 / 1.0
+    and every id is below 2^24, where the stock fp32 blend is that selection bit for bit."""
+    assert samp_finish_ok(drawn, params, base, a_in, T)
+    mesh = drawn.device()
+    pb, W = _rm_pages(drawn)
+    slot = max(64, -(-max(pb, int(base.buffer_aligned_page_size()), int(a_in.buffer_aligned_page_size())) // 64) * 64)
+    ndp = -(-T // W)
+    core_set = _crs([(0, 0)])
+    ct = [0, T, W, pb, slot] + _acc(drawn) + _acc(params) + _acc(base) + _acc(a_in)
+    kern = _kernel(
+        f"{KDIR}/samp_fin.cpp",
+        core_set,
+        ct,
+        ttnn.RuntimeArgs(),
+        ttnn.ReaderConfigDescriptor(),
+        [drawn.buffer_address(), params.buffer_address(), base.buffer_address(), a_in.buffer_address()],
+    )
+    cbs = [_cb(core_set, 0, 1, ndp * slot + T * 64 + 2 * T * slot, ttnn.uint32)]
+    prog = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=cbs)
+    prog.custom_program_hash = _hash(0xD10, tuple(ct))
+    ttnn.generic_op([drawn, params, base, a_in], prog)
+    return a_in
+
+
 def _rm4_ok(t, n):
     """t: a 4-byte row-major interleaved tensor of n elements in page order (pages of whole rows)."""
     if t.layout != ttnn.ROW_MAJOR_LAYOUT or t.memory_config().is_sharded() or t.dtype not in (ttnn.uint32, ttnn.int32):
@@ -1356,3 +1406,186 @@ def tap_concat(taps, max_cores=120):
     prog.custom_program_hash = _hash(0xD11, T, D, len(taps), C, tpc, tuple(_acc(taps[0])), tuple(_acc(out)))
     ttnn.generic_op(list(taps) + [out], prog)
     return out
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+# DSV41_DRAFT_MCHAIN: the markov chain of the drafter (5 steps of bias matmul + add + argmax + pair select + embedding) as one program per step
+# plus the all-gather of its pair tile; see draft_kernels/mstep_*.cpp.
+
+
+def mchain_ok(lrm, head_m, embed_m, U, R):
+    """True where ``markov_step`` takes the drafter's tensors: untilized fp32 head logits [1,1,R,V] (V a multiple of 32), the bf16 TILE
+    markov head [1,1,256,V], the bf16 row-major markov embedding [*, 256], all interleaved, 1 <= U <= 16, R <= 32."""
+    il = lambda t: not t.memory_config().is_sharded()  # noqa: E731
+    V = int(lrm.shape[3])
+    return (
+        1 <= U <= 16
+        and 5 * U <= R <= 32
+        and lrm.dtype == ttnn.float32
+        and lrm.layout == ttnn.ROW_MAJOR_LAYOUT
+        and V % 32 == 0
+        and int(lrm.buffer_page_size()) == 4 * V
+        and head_m.dtype == ttnn.bfloat16
+        and head_m.layout == ttnn.TILE_LAYOUT
+        and [int(d) for d in head_m.shape] == [1, 1, 256, V]
+        and embed_m.dtype == ttnn.bfloat16
+        and embed_m.layout == ttnn.ROW_MAJOR_LAYOUT
+        and int(embed_m.shape[-1]) == 256
+        and all(il(t) for t in (lrm, head_m, embed_m))
+    )
+
+
+def mchain_alloc(mesh, U, R):
+    """(drafts uint32 RM [5U,1], me_all bf16 TILE [1,1,R,256]): the outputs the steps write into (row i U + u of each)."""
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    drafts = ttnn.allocate_tensor_on_device(ttnn.Shape([5 * U, 1]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, dram)
+    me_all = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, R, 256]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, dram)
+    return drafts, me_all
+
+
+def _mstep_cores(mesh, ntiles, max_cores=None):
+    grid = mesh.compute_with_storage_grid_size()
+    allc = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)]
+    if max_cores:
+        allc = allc[:max_cores]
+    NT = -(-ntiles // len(allc))
+    C = -(-ntiles // NT)
+    return allc[:C], NT
+
+
+def markov_step(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, trid=True, max_cores=None):
+    """Markov step i of the drafter as ONE program (DSV41_DRAFT_MCHAIN). src: step 0 the draft input ids (uint32 RM, rows 0..U-1 = the bonus
+    tokens), else the all-gathered pair tiles of step i - 1 (fp32 TILE [1,1,U,64 cols]). Selects the step's token (pair_select's rule), looks up
+    its markov-embedding row, computes the bias row (matmul with the markov head, the stock accumulation), adds logits rows i U .. i U + U - 1,
+    and returns this chip's argpack pair tile [1,1,U,64] (madd_argpack's output). Core 0 also writes the token into ``drafts`` rows (i - 1) U + u
+    (i >= 1) and the embedding row into ``me_all`` rows i U + u (step 0 also zeroes rows T .. 31)."""
+    mesh = lrm.device()
+    V = int(lrm.shape[3])
+    R = int(me_all.shape[2])
+    assert mchain_ok(lrm, head_m, embed_m, U, R) and T == 5 * U and 0 <= i < 5
+    ntiles = V // 32
+    KT = 8
+    cores, NT = _mstep_cores(mesh, ntiles, max_cores)
+    C = len(cores)
+    core_set = _crs(cores)
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, U, 64]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+    mode = 0 if i == 0 else 1
+    rx, ry = cores[0]
+    red = mesh.worker_core_from_logical_core(ttnn.CoreCoord(rx, ry))
+    rt_r, rt_w, rt_c = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for c, (cx, cy) in enumerate(cores):
+        n0 = c * NT
+        nt = min(NT, ntiles - n0)
+        rt_r[cx][cy] = [n0, nt, int(c == 0), i * U, (i - 1) * U if i > 0 else 0]
+        rt_w[cx][cy] = [n0, nt, c, red.x, red.y]
+        rt_c[cx][cy] = [nt]
+    IN0, W, LG, MM, SUM, PART, OUT, SCR = 0, 1, 2, 3, 4, 5, 6, 7
+    scr = 2 * cols * U * 64 + U * 64 + 2 * U * 512 + 1024
+    cbs = [
+        _cb(core_set, IN0, KT, 2048, ttnn.bfloat16),
+        _cb(core_set, W, NT * KT, 2048, ttnn.bfloat16),
+        _cb(core_set, LG, NT, 4096, ttnn.float32),
+        _cb(core_set, MM, 2, 4096, ttnn.float32),
+        _cb(core_set, SUM, NT, 4096, ttnn.float32),
+        _cb(core_set, PART, 1, -(-C * U * 16 // 64) * 64, ttnn.float32),
+        _cb(core_set, OUT, 1, 8192, ttnn.float32),
+        _cb(core_set, SCR, 1, scr, ttnn.uint32),
+    ]
+    reader = _kernel(
+        f"{KDIR}/mstep_reader.cpp",
+        core_set,
+        [IN0, LG, SCR, U, int(shard), int(cols), mode, 512, V * 4, T]
+        + _acc(src)
+        + _acc(embed_m)
+        + _acc(lrm)
+        + _acc(me_all)
+        + _acc(drafts),
+        rt_r,
+        ttnn.ReaderConfigDescriptor(),
+        [
+            src.buffer_address(),
+            embed_m.buffer_address(),
+            lrm.buffer_address(),
+            me_all.buffer_address(),
+            drafts.buffer_address(),
+        ],
+    )
+    writer = _kernel(
+        f"{KDIR}/mstep_writer.cpp",
+        core_set,
+        [W, SUM, PART, OUT, U, C, ntiles, KT, int(trid)] + _acc(head_m) + _acc(out),
+        rt_w,
+        ttnn.WriterConfigDescriptor(),
+        [head_m.buffer_address(), out.buffer_address()],
+    )
+    cc = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+    )
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    modes[LG] = modes[MM] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cc.unpack_to_dest_mode = modes
+    compute = _kernel(f"{KDIR}/mstep_compute.cpp", core_set, [IN0, W, LG, MM, SUM, KT], rt_c, cc, [])
+    prog = ttnn.ProgramDescriptor(
+        kernels=[reader, writer, compute],
+        semaphores=[ttnn.SemaphoreDescriptor(id=0, core_ranges=core_set, initial_value=0)],
+        cbs=cbs,
+    )
+    prog.custom_program_hash = _hash(
+        0xD12,
+        i,
+        U,
+        T,
+        R,
+        V,
+        int(shard),
+        int(cols),
+        C,
+        NT,
+        int(trid),
+        tuple(_acc(src)),
+        tuple(_acc(embed_m)),
+        tuple(_acc(lrm)),
+        tuple(_acc(head_m)),
+        tuple(_acc(me_all)),
+        tuple(_acc(drafts)),
+        tuple(_acc(out)),
+    )
+    ttnn.generic_op([src, lrm, head_m, embed_m, drafts, me_all, out], prog)
+    return out
+
+
+def markov_final(pair, embed_m, shard, cols, U, T, drafts):
+    """The last draft token of the chain: pair_select's token rule on the gathered pairs of step 4 -> ``drafts`` rows 4 U + u (one core)."""
+    mesh = pair.device()
+    core_set = _crs([(0, 0)])
+    SCR = 7
+    scr = 2 * cols * U * 64 + U * 64 + 2 * U * 512 + 1024
+    rt = ttnn.RuntimeArgs()
+    rt[0][0] = [0, 0, 1, 0, 4 * U]
+    reader = _kernel(
+        f"{KDIR}/mstep_reader.cpp",
+        core_set,
+        [0, 2, SCR, U, int(shard), int(cols), 2, 512, 4, T]
+        + _acc(pair)
+        + _acc(embed_m)
+        + _acc(pair)
+        + _acc(pair)
+        + _acc(drafts),
+        rt,
+        ttnn.ReaderConfigDescriptor(),
+        [
+            pair.buffer_address(),
+            embed_m.buffer_address(),
+            pair.buffer_address(),
+            pair.buffer_address(),
+            drafts.buffer_address(),
+        ],
+    )
+    prog = ttnn.ProgramDescriptor(kernels=[reader], semaphores=[], cbs=[_cb(core_set, SCR, 1, scr, ttnn.uint32)])
+    prog.custom_program_hash = _hash(
+        0xD13, U, T, int(shard), int(cols), tuple(_acc(pair)), tuple(_acc(embed_m)), tuple(_acc(drafts))
+    )
+    ttnn.generic_op([pair, embed_m, drafts], prog)
+    return drafts

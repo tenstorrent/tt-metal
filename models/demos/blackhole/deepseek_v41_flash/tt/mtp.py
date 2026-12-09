@@ -1271,6 +1271,35 @@ class DSparkDrafter:
         pairsel = rm_mode and conf_rm and os.environ.get("DSV41_DRAFT_PAIRSEL", "0") == "1" and U <= 32
         me_next = me_next_t = None
         sel_tile = pairsel and _DF.flag("DSV41_DRAFT_PAIRSEL_TILE")
+        confbf = conf_rm and _DF.flag("DSV41_DRAFT_CONFBF")
+        # DSV41_DRAFT_MCHAIN=1 (bit-identical, on top of the PAIRSEL_TILE / ARGPACK / MADD / CONFBF chain): each markov step is ONE program (token
+        # select of the gathered pairs, embedding row, bias matmul, add, argmax partials, pair tile) plus the all-gather; the draft tokens and the
+        # bf16 markov-embedding block of the confidence head are written in place (draft_fused.markov_step / markov_final).
+        if (
+            sel_tile
+            and confbf
+            and _DF.flag("DSV41_DRAFT_MCHAIN")
+            and os.environ.get("DSV41_DRAFT_PAIRSEL_TILES", "1") == "1"
+            and _DF.flag("DSV41_DRAFT_ARGPACK")
+            and _DF.flag("DSV41_DRAFT_MADD")
+            and _DF.mchain_ok(lrm, self.head_m, self.embed_m, U, R)
+        ):
+            kw = {"lean_ag": True} if getattr(self.mesh_config, "_dsv41_lean", False) else {}
+            drafts, me_all = _DF.mchain_alloc(self.md, U, R)
+            src = tok_rows
+            trid = os.environ.get("DSV41_DRAFT_MCHAIN_TRID", "1") == "1"
+            for i in range(BLOCK):
+                pair = _DF.markov_step(
+                    i, src, lrm, self.head_m, self.embed_m, self.head.shard, self.cols, U, T, drafts, me_all, trid=trid
+                )
+                src = self.mesh_config.allgather(pair, self.ccl, axis=1, dim=3, **kw)
+            _DF.markov_final(src, self.embed_m, self.head.shard, self.cols, U, T, drafts)
+            cx, cm = self._conf_bf()
+            conf = ttnn.add(
+                ttnn.matmul(xb, cx, compute_kernel_config=self.ckc, dtype=ttnn.float32),
+                ttnn.matmul(me_all, cm, compute_kernel_config=self.ckc, dtype=ttnn.float32),
+            )
+            return {"tokens": _DraftRows(drafts, U), "logits": [], "conf": conf, "drafts": drafts}
         for i in range(BLOCK):
             if conf_rm:
                 if me_next is not None:
@@ -1336,7 +1365,6 @@ class DSparkDrafter:
             toks.append(tok)
         # DSV41_DRAFT_CONFBF=1: bf16 operands with an fp32 output. The confidence weights, xb and the markov embeddings hold bf16 values, so the
         # products and the fp32 sums are those of the fp32 operands (one-chip test confbf) and the typecast of xb goes away.
-        confbf = conf_rm and _DF.flag("DSV41_DRAFT_CONFBF")
         if conf_rm:  # [R,256] row-major (block-index-major like the rows, zero pad rows up to R), tilized once
             me_all = ttnn.to_layout(
                 ttnn.concat(mes + ([self.me_pad_rm] if R != T else []), dim=2),
@@ -1391,6 +1419,8 @@ class DSparkDrafter:
         pend, self._pending_d = getattr(self, "_pending_d", None), None
         d = self.draft(tok_rows, f_rows, st=pend[1] if pend is not None and pend[0] is f_next else None)
         self.conf_q = self._conf_quant(d["conf"])
+        if d.get("drafts") is not None:  # (DSV41_DRAFT_MCHAIN: written in place, block-index-major)
+            return d, d["drafts"]
         return d, ttnn.concat(d["tokens"], dim=0)
 
     def _conf_quant(self, conf):
@@ -1401,6 +1431,29 @@ class DSparkDrafter:
         q = ttnn.multiply(ttnn.sigmoid(c), 65535.0)
         q = ttnn.typecast(ttnn.to_layout(ttnn.reshape(q, [self.T_d, 1]), ttnn.ROW_MAJOR_LAYOUT), ttnn.uint32)
         return ttnn.reshape(q, [1, self.T_d])
+
+
+class _DraftRows:
+    """``tokens`` of a DSV41_DRAFT_MCHAIN draft: the drafts tensor [5U,1] (block-index-major) seen as the list of the 5 [U,1] token tensors; each
+    item is a slice made when it is read (eager users: seeding, tests, the chunked drafter), so a traced round that only reads ``drafts`` runs none.
+    """
+
+    def __init__(self, drafts, U):
+        self.drafts, self.U = drafts, U
+
+    def __len__(self):
+        return BLOCK
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(BLOCK))]
+        if not -BLOCK <= i < BLOCK:
+            raise IndexError(i)
+        i %= BLOCK
+        return ttnn.slice(self.drafts, [i * self.U, 0], [(i + 1) * self.U, 1])
+
+    def __iter__(self):
+        return (self[i] for i in range(BLOCK))
 
 
 class ChunkedDrafter:
