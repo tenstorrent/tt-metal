@@ -1,5 +1,5 @@
 #!/bin/bash
-# Task 1574: the one mechanical step once blx04's submit path carries the turn check (coordinator, 00:13 EST 12-09).
+# Task 1574: starts the chain at the tip; device-lint's blx04 guard keeps the turn (coordinator, 00:37 EST 12-09).
 # Brings the land branch (two code commits, H1 the text rung 73728 and H2 the first-keyframe rung 75776 on it,
 # worktree t1574-land) onto origin/ltx-rt's tip if that moved (and reruns the CPU test file then), makes the tree
 # copies of the tip, H1 and H2, then starts chain1574b.sh detached on those exact commits.
@@ -12,7 +12,6 @@ cd $P/.. || exit 2
 pid=$(cat $D/chain1574b.pid 2>/dev/null || true)
 if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo "GO1574B chain already runs (pid $pid)"; exit 0; fi
 if [ -e $D/chain1574b.done ] && [ "$(head -1 $D/chain1574b.done)" != 75 ]; then echo "GO1574B chain already ended: rc $(head -1 $D/chain1574b.done)"; exit 0; fi
-[ -x $P/harness/bin/fasth3-blx04-turn ] || { echo "GO1574B TURN_CHECK_NOT_THERE: harness/bin/fasth3-blx04-turn"; exit 75; }
 [ -z "$(git -C $WT status --porcelain)" ] || { echo "GO1574B the land worktree $WT is not clean"; exit 3; }
 [ "$(git -C $WT rev-list --count origin/ltx-rt..HEAD)" = 2 ] || { echo "GO1574B the land branch does not hold exactly the two code commits"; exit 3; }
 git -C $WT fetch -q origin ltx-rt || { echo "GO1574B fetch of origin/ltx-rt failed"; exit 75; }

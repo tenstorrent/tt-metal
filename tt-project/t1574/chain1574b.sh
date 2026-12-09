@@ -12,14 +12,14 @@
 #    (QUAL-1574.txt, seed 43), so the first-keyframe cell does not land (spec: a miss in a cell, no landing).
 #    BYTES bytes1574b.py -> /home/smarton/fasth3/data/t1526/BYTES-1574b.txt
 # One FastH3 job on blx04 at a time (coordinator, 00:13 EST 12-09): device-lint answers 75 while it is not this
-# task's turn, and the loop retries a 75 every 60 s without counting a try. State file t1574/chain1574b.state.
+# task's turn, and the loop retries a 75 every 5 minutes (coordinator, 00:37 EST) without counting a try. State file t1574/chain1574b.state.
 # It writes RESULT-1574b.txt, last line `CHAIN1574B DONE`.
 #   ttp detach chain1574b --idle-ok "waits on the blx04 broker" -- bash tt-project/t1574/chain1574b.sh <B> <H1> <H2>
 set -o pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1526; P=/home/smarton/fasth3/tt-metal/tt-project
 N=chain1574b; MAXJOBS=3; CAP=${CHAIN1574_CAP:-12}; OPT=-; PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 # device-lint's blx04 guard (harness/bin/fasth3-blx04-last-resort) wants the reason this job can run nowhere else.
-export FASTH3_BLX04_REASON="${FASTH3_BLX04_REASON:-exabox has no free node tonight and its steps are void (coordinator, 00:13 EST 12-09); blx04 is the dev box for this timing}"
+export FASTH3_BLX04_REASON="${FASTH3_BLX04_REASON:-FastH3's dev box in turn, one job at a time, while exabox takes no job and no yyz2 lane is READY; arms 2a, 2b, 2d and 2e of this comparison were measured on blx04.}"
 tree() { cat $R/tree-$(echo "$1" | cut -c1-12)/COMMIT 2>/dev/null; }
 BASE=$(tree "${1:?base commit}"); H1=$(tree "${2:?head H1}"); H2=$(tree "${3:?head H2}"); HEAD="$BASE $H1 $H2"
 [ -n "$BASE" ] && [ -n "$H1" ] && [ -n "$H2" ] || { echo "chain1574b: no tree copy of $1, $2 or $3 under $R (mktree1574.sh)"; exit 3; }
@@ -113,7 +113,7 @@ arm() {
           refused=$((refused + 1))
           [ $refused -lt 1000 ] || { say "$A.$k: the submit was refused $refused times (last rc ${src:-none}): arm stops"; AFAIL=12; return 0; }
         fi
-        t=$((t - 1)); k=$((k - 1)); sleep 60; continue
+        t=$((t - 1)); k=$((k - 1)); sleep $([ "$src" = 75 ] && echo 300 || echo 60); continue
       fi
       L=; [ -z "$CHAIN_JOB_ID" ] || L=$(ls -t /var/log/tt-device-broker/*_"$CHAIN_JOB_ID".log 2>/dev/null | head -1)
       if [ "$CHAIN_JOB_STATUS" = killed ] && [ -n "$L" ] && grep -aq 'CANCELLED before it started' "$L"; then
