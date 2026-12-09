@@ -62,3 +62,29 @@ file -> up --fresh; markers in /home/smarton/fasth3/data/t1551/); then C and D a
   exists), stages, runs the parity clip, writes state/fasth3-score/bean-parity.yyz2-c31u02 when all three
   dimensions are within 0.0005, reads `fasth3-score-bean up --fresh`. A failure puts bean-off back.
 - Next: checks overflow gates C (spill-pre) and D (wrap + stage's cpu-only file), tests, checks stage.
+
+## 19:42 EST 12-08 (after compaction 6): state
+Done since the last note:
+- C and D are done: harness commit 4da684d7 (fasth3-checks-spill-pre, fasth3-checks-wrap, fasth3-checks-stage
+  writes `<stage>/cpu-only`, fasth3_cpu_only.py --mark; 22 tests pass in test_fasth3_checks_spill.py and
+  test_fasth3_score_bean.py).
+- Scoring: chain1551 staged /mnt/raid/smarton/fasth3-score on yyz2-c31u02 at 19:37 EST (STAGE_OK, ledger #8345);
+  the parity clip run started then (about 6 min). Markers: /home/smarton/fasth3/data/t1551/DONE or FAILED,
+  parity.yyz2-c31u02.json, route.json; rc file tt-project/state/runs/5888/chain1551.rc.
+- Checks overflow: `fasth3-checks-spill-pre --box yyz2-c31u02` reads "may take a checks run" (19:37 EST);
+  ledger #8347 for /mnt/raid/smarton/fasth3-checks; the stage runs detached as stage-checks1551 since 19:41 EST
+  (log and rc in tt-project/state/runs/5888/stage-checks1551.{log,rc}; it ends with STAGE_OK or its reason).
+
+Exact next steps, in order:
+1. Scoring: when DONE exists, `tt-project/harness/bin/fasth3-score-bean up --fresh` must read usable on
+   yyz2-c31u02, bean-off gone, parity values in tt-project/state/fasth3-score/bean-parity.yyz2-c31u02.
+   FAILED: quote the last 20 lines of parity.yyz2-c31u02.log and chain.log; bean-off is back by the chain.
+2. Checks: when stage-checks1551.rc is 0 (STAGE_OK): `tt-project/harness/bin/fasth3-checks-seed-mirror
+   yyz2-c31u02` (MIRROR_OK; the mirror is ~/.tt-project/check-mirrors/<key>.git on the box: add its ledger entry
+   with the path the tool prints), then `tt-project/harness/bin/fasth3-checks-spill-pre yyz2-c31u02` exit 0,
+   then the proof: one checks run that ran on yyz2-c31u02 (`tt-project/harness/bin/fasth3-checks-spill-ran`,
+   task 1520's landing checks). Never change delivery.checks_spill_hosts or checks.load_guard.
+3. Cores, where task 1536 can see them: scoring takes at most 8 processes x 2 threads at nice 19 on the CPUs
+   left after weka (0-3,32-35) and after pinned processes of the account (the render's 16-31, a checks shard's
+   4-5,36-41): within 6-15,42-63. Checks: 4-5,36-41.
+4. result.json with HOSTS:, SCORING:, CHECKS-OVERFLOW: lines; second host yyz2-d30u08 when Quad's row reads free.
