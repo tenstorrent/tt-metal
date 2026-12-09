@@ -23,6 +23,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import admission as adm
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.lanes import LaneTable
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, PoolFull
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.routing import pick_pair
@@ -207,6 +208,8 @@ class Qwen4MTPForCausalLM:
         "supports_multimodal_prefill_resume": False,
         "fabric_config": _FABRIC,
         **({"confirms_prefix_cache_hits": True} if prefix_enabled() else {}),
+        # ADM-2: the plugin asks ``admit_request`` before it schedules a prefill, WAITs instead of refusing, passes ``request_ids`` to ``prefill_forward`` (needs the prefix cache: the gate pins its chains)
+        **({"gates_admission": True} if prefix_enabled() and adm.enabled() else {}),
     }
     decode_input_update_contract = 1  # every input is staged from the host each step
 
@@ -258,6 +261,10 @@ class Qwen4MTPForCausalLM:
                 raise ValueError(
                     f"QWEN4_PREFIX_CACHE=1 needs {paged_kv.ENV}=1 (the prefix cache shares KV pages of the paged pool)"
                 )
+        elif adm.enabled():
+            raise ValueError(
+                f"{adm.ENV}=1 needs QWEN4_PREFIX_CACHE=1 (the admission gate pins the prefix cache's chains)"
+            )
         limit = max_servable_context()
         if (
             max_seq_len % 128 or not 256 <= max_seq_len <= limit
@@ -398,6 +405,12 @@ class Qwen4MTPForCausalLM:
         self.prefix = prefix  # P3h: ``prefix_cache.PrefixCache`` over ``self.paged`` (QWEN4_PREFIX_CACHE=1) or None = every prefill starts at 0
         if prefix is not None and prefix.kv is not self.paged:
             raise ValueError("the prefix cache must be built over the model's own PagedKV")
+        # ADM-2: ``admission.AdmissionGate`` (QWEN4_ADMISSION=1): holds a lane + pages + the hit chain per admitted request until ``prefill_forward(request_ids=)`` binds it
+        self.gate = (
+            adm.AdmissionGate(prefix, self.context, self._occupied_lanes, **adm.from_env())
+            if prefix is not None and adm.enabled()
+            else None
+        )
         self.mrope, self._ms_cls = bool(mrope), ms_cls
         self.vision = vision  # None: a text-only entry (media is a 4xx)
         self._S_lane = np.zeros(
@@ -421,6 +434,26 @@ class Qwen4MTPForCausalLM:
         if self.prefix is None or mm_items:
             return 0
         return min(int(num_computed_tokens), self.prefix.confirm(token_ids))
+
+    def _occupied_lanes(self):
+        """Lanes with pages mapped (a live request or a prefill under way): what the admission gate counts as taken (read from the pool, so a concurrent bind is never invisible)."""
+        h = self.paged.h
+        return [p * h + u for p, pool in enumerate(self.paged.pools) for u in range(h) if pool.mapped[u]]
+
+    # ADM-2: the plugin's admission gate (capability ``gates_admission``); the methods are published as bound methods like ``confirm_prefix_cache_hit``
+    def admit_request(self, request_id, prompt_token_ids, max_tokens, mm_items=()):
+        """ADMIT (a hold exists: lane of ``pair``, pages, the hit chain pinned) or WAIT (nothing exists, nothing evicted); idempotent per ``request_id``.  ``hit_tokens`` is what the prefill will skip: the scheduler must start the request there."""
+        return self.gate.admit(str(request_id), prompt_token_ids, max_tokens, mm_items)
+
+    def release_admission(self, request_id):
+        self.gate.release(str(request_id))
+
+    def begin_pass(self):
+        self.gate.begin_pass()
+
+    def validate_admissible(self, prompt_len, max_tokens):
+        """Static impossibility (pure): why a request can never be admitted, else None."""
+        return self.gate.inadmissible(int(prompt_len), max_tokens)
 
     def _sync(self):
         """Host fence on the mesh (the demo's ``entry._sync``): ``io`` is None in the host tests."""
@@ -512,7 +545,15 @@ class Qwen4MTPForCausalLM:
 
     # ------------------------------------------------------------------------------------------------------------------ prefill
     def prefill_forward(
-        self, tokens, page_table=None, kv_cache=None, prompt_lens=None, start_pos=None, empty_slots=None, **kwargs
+        self,
+        tokens,
+        page_table=None,
+        kv_cache=None,
+        prompt_lens=None,
+        start_pos=None,
+        empty_slots=None,
+        request_ids=None,
+        **kwargs,
     ):
         self._flush()
         N = int(tokens.shape[0])
@@ -560,20 +601,29 @@ class Qwen4MTPForCausalLM:
         first = [None] * N
         self._calls += 1
         idss = [[int(t) for t in tokens[i, : ends[i]]] for i in range(N)]
-        if self.prefix is not None:
-            self._route(slots, idss, starts, vps)
-        rows = [(self.lanes.lane[slots[i]], idss[i]) for i in range(N)]
-        pending = self._begin_rows(rows, starts, vps) if self.prefix is not None else {}  # row -> (tag, handle)
+        holds = self._take_holds(
+            request_ids, N
+        )  # ADM-2: row -> the admission hold (pair, rows, pinned chain) the gate made for it
+        try:
+            if self.prefix is not None:
+                self._route(slots, idss, starts, vps, holds)
+            rows = [(self.lanes.lane[slots[i]], idss[i]) for i in range(N)]
+            pending = self._begin_rows(rows, starts, vps, holds) if self.prefix is not None else {}
+        finally:  # every held row has its lane's own pages by now (or the call failed): the hold is over, its pin is given back if begin did not
+            for x in holds.values():
+                self.gate.release(x.rid)
         try:
             for i in range(N):
                 lane, ids_i = rows[i]
                 tag, h = pending.get(i, (None, None))
-                if h is None:
+                if h is None and i not in pending:
                     self._release_lane(
                         lane
                     )  # a preempted / resumed request re-prefills into a lane that may still be bound
                 t1, live_before = time.perf_counter(), sorted(self._tags)
-                first[i] = self._bind_and_prefill(lane, ids_i, vps.get(i), tag=tag, h=h)
+                first[i] = self._bind_and_prefill(
+                    lane, ids_i, vps.get(i), tag=tag, h=h, reserve=holds[i].tokens if i in holds else None
+                )
                 pending.pop(i, None)  # committed: from here on the row is a live request, not an open handle
                 self._S_lane[lane] = vps[i].shift if i in vps else 0
                 # D-339 (canary attribution): which request (digest) took which slot / lane / QSA pair, in which prefill call and decode round, with which lanes already live
@@ -589,7 +639,8 @@ class Qwen4MTPForCausalLM:
         except BaseException:
             # the failing row (its handle is already aborted) and the rows never reached: their pages and slots go back
             for i, (_, h) in pending.items():
-                self.prefix.abort(h)
+                if h is not None:
+                    self.prefix.abort(h)
                 self.paged.release(rows[i][0])
             raise
         self._sync()  # S1 audit F3: the host-visible fence entry.prefill_batch has after its prefill loop
@@ -658,14 +709,57 @@ class Qwen4MTPForCausalLM:
         if not (np.array_equal(cur, eff) if cur is not None else not eff.any()):
             self.model.set_rope_shifts(eff)
 
-    def _route(self, slots, idss, starts, vps):
+    def _take_holds(self, request_ids, N):
+        """ADM-2: the admission holds of this call's rows (``request_ids`` = one per row, the runner's ``row_req_ids``); {} without the gate.  A row without a hold takes the inline path (ADM-1 routing, ``PoolFull`` = a request error)."""
+        if self.gate is None or request_ids is None:
+            return {}
+        ids = list(request_ids)
+        if len(ids) != N:
+            raise ValueError(f"prefill_forward: {N} rows, request_ids {len(ids)}")
+        taken = {i: self.gate.take(str(rid)) for i, rid in enumerate(ids)}
+        return {i: x for i, x in taken.items() if x is not None}
+
+    def _place(self, slots, targets, others):
+        """ADM-2: put row i of ``targets`` ({row: pair}, from the holds) on an idle lane of its pair.  The rows' previous requests are being replaced, so their lanes are idle first; a row already on its pair keeps its lane,
+        the others swap labels with the idle slot of the lowest free lane of their pair (``LaneTable.to_lane``).  ``others`` = lanes of this call's rows that have no hold (not ours to take).  The gate counted a lane per hold,
+        so one exists; not finding it is a bug, refused as a request error rather than put on a wrong pair.
+        """
+        h = self.paged.h
+        for i in targets:
+            self._release_lane(self.lanes.lane[slots[i]])
+        stay = {i for i, p in targets.items() if self.lanes.lane[slots[i]] // h == p}
+        taken = set(others) | {self.lanes.lane[slots[i]] for i in stay}
+        for i, p in targets.items():
+            if i in stay:
+                continue
+            free = [l for l in range(p * h, (p + 1) * h) if l not in self._tags and l not in taken]
+            if not free:
+                raise Qwen4RequestError(
+                    f"no idle lane on pair {p} for slot {slots[i]} (the admission gate counted one)"
+                )
+            old = self.lanes.lane[slots[i]]
+            self.lanes.to_lane(slots[i], free[0])
+            taken.add(free[0])
+            logger.info(
+                "[qwen4] route call=%d slot=%d lane %d -> %d (pair %d -> %d) by admission hold",
+                self._calls, slots[i], old, free[0], old // h, p,
+            )  # fmt: skip
+
+    def _route(self, slots, idss, starts, vps, holds=None):
         """ADM-1: the plugin's slot decides the lane and the lane decides the DP pair, but a prefix chain lives on ONE pair.  Put every text row on the pair that serves it best (``routing.pick_pair``: the longest resume among
         the pairs with an idle lane and the pages, the slot's own pair on a tie) by swapping the slot's lane label with an IDLE slot's (``LaneTable.to_lane``): never a lane with a live request, never a lane of another row
-        of this call.  Rows with the longest ask choose first.  Nothing fits anywhere: the row stays and ``_begin_rows`` refuses it as before.
+        of this call.  Rows with the longest ask choose first.  Nothing fits anywhere: the row stays and ``_begin_rows`` refuses it as before.  ADM-2: a row with an admission hold goes to the pair of its hold (``_place``), first.
         """
         h, pairs = self.paged.h, self.paged.pairs
+        holds = holds or {}
+        if holds:
+            self._place(
+                slots,
+                {i: x.pair for i, x in holds.items()},
+                {self.lanes.lane[slots[i]] for i in range(len(slots)) if i not in holds},
+            )
         claimed = {self.lanes.lane[s] for s in slots}  # the lanes of this call's rows are nobody else's to take
-        for i in sorted((i for i in range(len(slots)) if i not in vps), key=lambda i: -starts[i]):
+        for i in sorted((i for i in range(len(slots)) if i not in vps and i not in holds), key=lambda i: -starts[i]):
             lane = self.lanes.lane[slots[i]]
             info = self.prefix.route_info(idss[i], starts[i], self.context)
             free = [
@@ -686,20 +780,31 @@ class Qwen4MTPForCausalLM:
                 self._calls, i + 1, slots[i], lane, free[p][0], lane // h, p, [r for r, _ in info],
             )  # fmt: skip
 
-    def _begin_rows(self, rows, starts, vps):
+    def _begin_rows(self, rows, starts, vps, holds=None):
         """Prefix cache on: open every text row before the first prefill runs (``PrefixCache.begin``: its cached pages are mapped and its record pinned), rows with a hit first so a miss row's reservation cannot evict
-        their chain.  A row with an image bypasses the cache.  ``PoolFull`` / any failure gives every opened row back and is a request error.
+        their chain.  A row with an image bypasses the cache.  ``PoolFull`` / any failure gives every opened row back and is a request error.  ADM-2: a row with a hold reserves the hold's rows (not the whole context) and
+        takes over its pinned chain; an image row with a hold reserves its pages here too (its entry is ``(None, None)``), so no lane is ever promised twice or not at all.
         """
-        pending, lane = {}, None
+        pending, lane, holds = {}, None, holds or {}
         try:
-            for i in sorted((i for i in range(len(rows)) if i not in vps), key=lambda i: -starts[i]):
+            for i in sorted((i for i in range(len(rows)) if i not in vps or i in holds), key=lambda i: -starts[i]):
                 lane, ids = rows[i]
+                x = holds.get(i)
                 self._release_lane(lane)
+                if i in vps:
+                    self.paged.reserve(lane, x.tokens)
+                    pending[i] = (None, None)
+                    continue
                 tag = self._new_tag()
-                pending[i] = (tag, self.prefix.begin(lane, ids, starts[i], self.context, req=tag))
+                kw = {} if x is None else {"pin": x.pin}  # the hold's pinned chain becomes the lane's own references
+                pending[i] = (
+                    tag,
+                    self.prefix.begin(lane, ids, starts[i], self.context if x is None else x.tokens, req=tag, **kw),
+                )
         except BaseException as e:
             for i, (_, h) in pending.items():
-                self.prefix.abort(h)
+                if h is not None:
+                    self.prefix.abort(h)
                 self.paged.release(rows[i][0])
             if isinstance(e, PoolFull):
                 raise Qwen4RequestError(f"no KV pages for lane {lane}: {e}") from e
@@ -711,12 +816,14 @@ class Qwen4MTPForCausalLM:
         self._seq += 1
         return tag
 
-    def _bind_and_prefill(self, lane, ids, vision=None, tag=None, h=None):
-        """``h`` = the open ``PrefixCache`` handle of a row ``_begin_rows`` already reserved the lane for (``tag`` = the one it was opened under); it is committed when the prefill succeeds, aborted when it fails."""
+    def _bind_and_prefill(self, lane, ids, vision=None, tag=None, h=None, reserve=None):
+        """``h`` = the open ``PrefixCache`` handle of a row ``_begin_rows`` already reserved the lane for (``tag`` = the one it was opened under); it is committed when the prefill succeeds, aborted when it fails.  ``reserve`` =
+        rows of an admission hold (ADM-2); None: the adapter does not know max_tokens at prefill, a lane gets the static slab's capacity (the whole context).
+        """
         tag = tag or self._new_tag()
         if self.paged is not None and h is None:
-            try:  # the adapter does not know max_tokens at prefill: a lane gets the static slab's capacity (the whole context); a finer reservation needs the request's cap from the plugin
-                self.paged.reserve(lane, self.context)
+            try:
+                self.paged.reserve(lane, self.context if reserve is None else reserve)
             except PoolFull as e:
                 raise Qwen4RequestError(f"no KV pages for lane {lane}: {e}") from e
         kw = {} if vision is None else {"vision": vision}

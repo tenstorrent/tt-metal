@@ -71,13 +71,16 @@ class Rig:
         lane = next(l for l in range(2 * hold.pair, 2 * hold.pair + 2) if l not in self.bound)
         keys = page_keys(t, SALT)
         h = self.cache.begin(lane, t, a.hit_tokens, hold.tokens, req=rid, pin=hold.pin)
+        self.bound[
+            lane
+        ] = rid  # the lane has its own pages now: the hold is over (the adapter's ``finally`` after ``_begin_rows``)
+        self.gate.release(rid)
         self.store.want[lane] = (keys, h.start)
         self.cache.restore(h, lane)
         for ch in plan_chunks(len(t), 4096, slot_rows=CTX, start=h.start):
             self.store.cur[lane] = (keys, ch.end)
             self.cache.on_chunk(h, ch.end, lane)
         self.cache.commit(h)
-        self.bound[lane] = rid
         return h, lane
 
     def finish(self, lane):

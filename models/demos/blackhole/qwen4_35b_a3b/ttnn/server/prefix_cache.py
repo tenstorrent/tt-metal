@@ -45,6 +45,9 @@ class Pin:
     resume: int
     pages: list
     rkey: tuple | None
+    live: bool = (
+        True  # False once given back: ``unpin`` is idempotent (begin(pin=) and the hold's release may both do it)
+    )
 
 
 @dataclass
@@ -159,6 +162,9 @@ class PrefixCache:
 
     def unpin(self, pin: Pin) -> None:
         with self.kv._lock:
+            if not pin.live:
+                return
+            pin.live = False
             self.kv.pools[pin.pair].unpin(pin.pages)
             if pin.rkey is not None:
                 self.arena.unpin(pin.rkey)
