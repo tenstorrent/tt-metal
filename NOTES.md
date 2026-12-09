@@ -1,0 +1,63 @@
+# Task 1654: Flash first + last, floor rung keyed by canvas
+
+Run dir of the first run: tt-project/state/runs/6305. Times are EST (host logs are UTC, EST = UTC-5).
+
+## Done
+
+- Code + CPU tests, commit 3677a43b07ae (H1), parent e6b750851e27 (the ltx-rt tip at 10:40 EST 12-09).
+  - `FLASH_NO_FLOOR_RUNGS = {(1344, 768): (77824,)}` (pixels, height x width) in pipeline_minimax_h3_flash.py;
+    `_request_ladder(..., canvas=None)` drops those rungs unless `MINIMAX_H3_FLASH_FLOOR_EVERY_CANVAS=1`.
+  - pipeline_minimax_h3.py passes `canvas=(latent_height, latent_width)` through `_denoise`, `_vsa_geometry`,
+    `_select_bucket`, `_request_ladder` (the same lines task 1633 adds).
+  - Test rows in test_flash_minimax_h3.py: `test_first_last_at_768x1344_takes_no_floor_rung_at_10_s_and_every_other_cell_keeps_its_rung`
+    (7 ids), and the keyframes-reach test passes `canvas=(84, 48)`.
+  - Head: 273 passed in 63.17 s over test_flash_minimax_h3.py test_vsa_geometry_minimax_h3.py
+    test_vsa_oracle_minimax_h3.py test_trace_release_minimax_h3.py test_lowres_steps_minimax_h3.py.
+  - Base e6b750851e27 with the head's test file (flag name inlined), `-k "takes_no_floor_rung or keyframes_reach"`:
+    8 failed, 41 deselected (`TypeError: ... _select_bucket() got an unexpected keyword argument 'canvas'`).
+- Hedge head H2 = c1c2bd5c8ad3 (branch `t1654-h2`, worktree `<run dir>/h2`): H1 cherry-picked onto task 1633's land
+  head a3bcb6465a02. 276 passed in 61.46 s over the same five files. Used only if 1633 lands before this task.
+- Commit hook `check-models-do-not-import-tests` fails on models/tt_dit/tools/diffvae_bench.py:756 (not mine):
+  commit with `SKIP=check-models-do-not-import-tests`.
+- CPU test env: `W=<worktree>; B=/home/smarton/fasth3/data/builds/b2e63e2e2004;
+  TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools LD_LIBRARY_PATH=$B/build_Release/lib
+  ttp clip -- /home/smarton/fasth3/tt-metal/python_env/bin/python -m pytest <files> -q -p no:cacheprovider`.
+
+## Device proof (step 3): design
+
+Lane yyz2-d30u08, folder /mnt/raid/smarton/fasth3-d30u08, build-a29b7b89691c (the build key of base and both heads).
+Already staged there: tree-e6b750851e27, tree-a3bcb6465a02. To stage: tree-3677a43b07ae, tree-c1c2bd5c8ad3,
+bin/job1654.sh, in/drive_flash1654.py, tasks/t1654-*.env, in/frames/ex4-{first,last}-z768x1344.png (from
+/home/smarton/fasth3/data/t1622/frames on blx04) and ex4-{first,last}-z1344x768.png (copies of ex4-{first,last}.png).
+
+Plans (warm-up clip, then the clip): `wex4s-z768x1344-n243-f6-e-s44,ex4s-z768x1344-n243-f6-e-s44` and the same
+with z1344x768. Pairs, both arms in one hold:
+- (a) base tree with MINIMAX_H3_AGMM_TABLE_FLOOR=0 against head tree default, 768x1344: frames and audio sha equal.
+- (b) base tree default against head tree default, 1344x768: frames and audio sha equal.
+Base/head = e6b750851e27/3677a43b07ae while the ltx-rt tip is e6b750851e27; a3bcb6465a02/c1c2bd5c8ad3 once 1633
+has landed a3bcb6465a02. Another tip: rebase, retest, restage.
+
+Scripts live in tt-project/t1654/ (job1654.sh, hold1654.sh, proof1654.sh, undo1654.sh), started with
+`ttp detach proof1654 --idle-ok "waits on the yyz2-d30u08 lock" -- bash tt-project/t1654/proof1654.sh`.
+Records come back to /home/smarton/fasth3/data/t1654/; the verdict is in tt-project/t1654/VERDICT.txt.
+
+## Next step
+
+See the "State" section at the end (kept current).
+
+## After the proof (step 4)
+
+Land branch off origin/ltx-rt with the code commit only, added lines under 400, `ttp slop --diff`, ponytail lane
+if asked, `ttp checks --target origin/ltx-rt`, `ttp push --detach`. Then: `landed:` note (commit, the cell, the key,
+seconds of the two proof clips with host load); note to sulphur (rung 82688 at 10 s 768x1344 first + last, 1.1 to
+1.5 s a call slower, warm traces of this shape to be made again, `MINIMAX_H3_FLASH_FLOOR_EVERY_CANVAS=1` turns it
+back); /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt line 1 (backup `.bak-1209h`) and `fasth3-serve-stale`;
+`ttp obligation receipt o569 "<evidence>"`; remove worktree `<run dir>/h2` and branch `t1654-h2`; run undo1654.sh
+and close the change-ledger entry; result.json with `message` (commit link, both hash proofs, seconds, note ids).
+context_gaps: TABLE.txt section F ("the rung stays at 10 s 768x1344", nine-seed look) against the coordinator's
+decision; the unrelated failing commit hook; the landing race with task 1633.
+
+## State
+
+- 10:40 EST: nothing staged on the lane, no device job started, nothing landed. Next: write tt-project/t1654/
+  scripts, stage, ledger entry, launch the chain.
