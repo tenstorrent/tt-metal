@@ -109,7 +109,7 @@ ATTRS = (
 )
 
 
-TOKEN = re.compile(r"(w)?(h|l)?(ex4|mo|sc1)s-(?:z(1344x768|768x1344|1536x672)-)?n(107|124|243|345|362)-f(4|6|8)-(e|a|t)-s(42|43|44|45)")
+TOKEN = re.compile(r"(w)?(h|l)?(ex4|mo|sc1)s-(?:z(1344x768|768x1344|1536x672)-)?n(107|124|243|345|362)-f(4|6|8)-(e|a|t)-s(42|43|44|45|46|47|48|49|50)")
 SIZE0 = "1344x768"
 CONVERT = os.environ.get("T1603_CONVERT") == "1"
 COLD_S = {107: 60.0, 124: 70.0, 243: 110.0, 345: 165.0, 362: 170.0}  # time a first clip of its kind must still have
