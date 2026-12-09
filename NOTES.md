@@ -83,3 +83,22 @@ See the end of this file ("State now").
   `ttp detach dec1592 --idle-ok "waits on the yyz2-d30u08 lock" -- ttp lock yyz2-d30u08 -- ssh -o BatchMode=yes
   yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/in/t1592/job1592.sh run a1 570 dec1592 t1592.env`
   (exit 7: send again with tag a2, a3...; exit 0: copy out/dec1592 back, run rows1592.py).
+
+## State now (01:50 EST 12-09, after the 8th compaction): handed off `waiting` on the chain
+- Detached chain `chain1592b` runs `tt-project/t1592/chain1592.sh` (head 147a4dbb9f69 has the version with the per-job
+  progress reports; the first start `chain1592` was stopped by me while it only waited, its rc file reads 137).
+  Log `tt-project/state/runs/6032/chain1592b.log`, rc file `.../runs/6032/chain1592b.rc`.
+- What it does: waits for `yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/READY` (task 1588 writes it), sends the decode
+  job (at most 570 s a send, up to 6 sends, under `ttp lock yyz2-d30u08`), copies the records and the rule clip's frames
+  to `/home/smarton/fasth3/data/t1592/out/dec1592/`, runs rows1592.py into
+  `/home/smarton/fasth3/private/mystic-ref/decode-1592/` (log `/home/smarton/fasth3/data/t1592/chain/rows.log`).
+  Ends `CHAIN_DONE` (rc 0) or `CHAIN_FAIL`/`CHAIN_END with a failure` (rc 3, 5, 6, 7).
+- Routes checked at 01:40 EST for order o634: no other yyz2 lane READY; exabox bh_wan_machines 6 of 8 nodes drained,
+  2 allocated with others' jobs pending; no blx04 job submitted.
+- Next step on the wake (the chain's rc file exists): read the chain log, the per-job logs in
+  `/home/smarton/fasth3/data/t1592/chain/`, the arm jsons and rows.log. A failed job: quote its last 20 lines and first
+  error line. Then the seconds table (three warm 10 s decodes per arm per block, the block's first dropped, host load
+  beside each row, retake over 16; lane seconds never beside blx04's), crc32 against blx04's (ref served 02a7562c,
+  all-HiFi4 d1e73dfa; m10 served d85c31bf, all-HiFi4 34c70de1), the gap / reconcile / ab-check lines, and step 4 only
+  if the rule holds with the wall patch line and the 10 s decode adds at most 0.25 s. Else report the rows, change
+  nothing (4d95a9387816 stays on the branch), `ttp obligation receipt o569`.
