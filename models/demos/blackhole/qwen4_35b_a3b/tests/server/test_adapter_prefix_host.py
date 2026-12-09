@@ -572,7 +572,7 @@ def test_a_failure_in_row_two_of_three_aborts_rows_two_and_three_and_keeps_row_o
     with expect_error(RuntimeError, "device error"):
         call(a, [A, Y, Z])
     assert n == [0, 1]  # row 3 never ran
-    assert a._tags.keys() == {0}  # row 1 committed and bound
+    assert a._tags.keys() == {0} and pg.pools[0].mapped[0]  # row 1 committed, bound, and still holds its pages
     for lane in (1, 2):
         assert not pg.pools[0].mapped[lane]  # the failing row and the one never reached hold no pages
     assert not a.prefix.arena.pins and not a.prefix.arena.pending
@@ -621,3 +621,37 @@ def test_a_chain_on_the_other_pair_is_confirmed_but_not_served_until_routing_exi
     with caplog.at_level("WARNING", logger="vllm.qwen4.prefix"):
         assert first(call(a, [A], starts=[start], slots=[4])) == [cold_first(A)]  # slot 4 = lane 4 = pair 1
     assert drv.ran[0] == (0, 256) and a.prefix.S["phantom"] == 768 and a.prefix.S["wrong_pair"] > 0
+
+
+def test_bind_and_prefill_closes_its_own_handle_when_the_driver_or_the_commit_fails(expect_error):
+    """The handle must not depend on the caller's cleanup (``prefill_forward`` has its own, a second line of defence)."""
+    for how in ("driver", "commit"):
+        a, model, drv, pg = make()
+        A = prompt(26, 1000)
+        tag = a._new_tag()
+        h = a.prefix.begin(0, A, 0, a.context, req=tag)
+        if how == "driver":
+            drv.fail_at = 500
+        else:
+            a.prefix.commit = lambda h: (_ for _ in ()).throw(RuntimeError("index error"))
+        with expect_error(RuntimeError, "device error|index error"):
+            a._bind_and_prefill(0, A, tag=tag, h=h)
+        assert h.state == "aborted" and not any(pg.pools[0].mapped) and not a._tags and not drv.bound
+        books(a, pg)
+
+
+def test_a_lane_that_is_still_bound_is_released_before_its_row_opens():
+    """The plugin re-prefills a preempted / resumed request into its slot without a release_request first."""
+    a, model, drv, pg = make()
+    A, Y = prompt(27, 1000), prompt(28, 900)
+    call(a, [A], slots=[0])
+    assert first(call(a, [Y], slots=[0])) == [cold_first(Y)]  # a different prompt into the bound lane
+    assert list(drv.bound.values()) == [0] and a._tags.keys() == {0}
+    call(a, [A], slots=[0])
+    drv.ran.clear()
+    assert first(call(a, [A], starts=[sched_start(a, A)], slots=[0])) == [
+        cold_first(A)
+    ]  # its OWN chain, lane still bound
+    assert drv.ran == [(768, 1000)] and a.prefix.S["phantom"] == 0
+    a.release_request(0)
+    idle(a, pg)

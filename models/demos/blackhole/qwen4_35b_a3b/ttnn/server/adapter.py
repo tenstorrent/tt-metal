@@ -523,9 +523,8 @@ class Qwen4MTPForCausalLM:
             kwargs, N
         )  # after the admission check above: an inadmissible n (placeholders included) never reaches the encoder
         for i in media:
-            if starts[
-                i
-            ]:  # the cache never answers for a request with an image (confirm_prefix_cache_hit): a resume here is a scheduler bug
+            # the cache never answers for a request with an image (confirm_prefix_cache_hit): a resume here is a scheduler bug
+            if starts[i]:
                 raise Qwen4RequestError(f"an image request cannot resume from position {starts[i]}")
         vps = {}
         for i in media:  # the encoder runs here, on the request thread, before any lane is touched
@@ -563,12 +562,8 @@ class Qwen4MTPForCausalLM:
                         self._calls, i + 1, N, lane, h.pair, len(ids_i), h.start, prompt_digest(ids_i),
                     )  # fmt: skip
         except BaseException:
-            for i, (
-                _,
-                h,
-            ) in (
-                pending.items()
-            ):  # the failing row (its handle is already aborted) and the rows never reached: their pages and slots go back
+            # the failing row (its handle is already aborted) and the rows never reached: their pages and slots go back
+            for i, (_, h) in pending.items():
                 self.prefix.abort(h)
                 self.paged.release(rows[i][0])
             raise
