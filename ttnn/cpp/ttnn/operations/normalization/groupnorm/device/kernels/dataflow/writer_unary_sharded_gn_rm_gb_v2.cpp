@@ -94,6 +94,10 @@ void kernel_main() {
     // and tile_height elsewhere (an all-ones rowvalid tile, making the composition a no-op there).
     const uint32_t rows_valid_this_core = get_arg(args::rows_valid_this_core);
 #endif
+#ifdef GN_SPLIT_GROUPS
+    // (start, width) of each channel segment on this core, in processing order.
+    const auto split_segments = get_arg(args::split_segments);
+#endif
     // input_mask ships one row-0-only column-selector set per (batch, group) in every build.
     constexpr uint32_t mask_tiles_per_group = block_w;
 
@@ -159,11 +163,11 @@ void kernel_main() {
             uint32_t l1_write_addr_input_mask = dfb_input_mask.get_write_ptr();
 #if defined(MASK_SYNTHESIZE) && defined(GN_SPLIT_GROUPS)
             // Groups that span channel cores (#40280): segment i of this core = channels [start, start + width),
-            // varargs 2i and 2i + 1.
+            // split_segments[2i] and split_segments[2i + 1].
             tt::tt_metal::groupnorm::synthesize_group_mask_tiles_bf16(
                 l1_write_addr_input_mask,
-                get_vararg(2 * i) % MASK_TILE_W,
-                get_vararg((2 * i) + 1),
+                split_segments[2 * i] % MASK_TILE_W,
+                split_segments[(2 * i) + 1],
                 block_w,
                 input_mask_single_tile_size_bytes,
                 MASK_TILE_W,
@@ -202,8 +206,8 @@ void kernel_main() {
             // Segment i's negative mask: 0s on [start, start + width), 1s elsewhere.
             tt::tt_metal::groupnorm::synthesize_group_mask_tiles_bf16(
                 l1_write_addr_input_negative_mask,
-                get_vararg(2 * i) % MASK_TILE_W,
-                get_vararg((2 * i) + 1),
+                split_segments[2 * i] % MASK_TILE_W,
+                split_segments[(2 * i) + 1],
                 block_w,
                 input_negative_mask_single_tile_size_bytes,
                 MASK_TILE_W,

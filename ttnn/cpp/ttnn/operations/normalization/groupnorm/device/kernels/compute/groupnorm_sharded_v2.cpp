@@ -62,6 +62,10 @@ void kernel_main() {
 
     constexpr uint32_t per_core_N_tile_bytes = get_arg(args::per_core_N_tile_bytes);
     constexpr uint32_t num_groups_per_reset = get_arg(args::num_groups_per_reset);
+#ifdef GN_SPLIT_GROUPS
+    // (start, width) of each channel segment on this core, in processing order.
+    const auto split_segments = get_arg(args::split_segments);
+#endif
 
     constexpr uint32_t single_tile_size_bytes = get_arg(args::single_tile_size_bytes);
     constexpr uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
@@ -354,9 +358,9 @@ void kernel_main() {
         for (uint32_t g = 0; g < group; ++g) {
 #ifdef GN_SPLIT_GROUPS
             // Groups that span channel cores (#40280): segment g of this core = channels
-            // [seg_start, seg_start + seg_width), varargs 2g and 2g + 1, in the host's processing order.
-            const uint32_t seg_start = get_vararg(2 * g);
-            const uint32_t seg_width = get_vararg((2 * g) + 1);
+            // [seg_start, seg_start + seg_width), split_segments[2g] and [2g + 1], in the host's processing order.
+            const uint32_t seg_start = split_segments[2 * g];
+            const uint32_t seg_width = split_segments[(2 * g) + 1];
             index_g_offset = seg_start / tile_width;
             const uint32_t valid_block_w = ((seg_start % tile_width) + seg_width + tile_width - 1) / tile_width;
 #else

@@ -174,12 +174,12 @@ void kernel_main() {
     constexpr uint32_t region_bytes = 2 * half_slots_bytes;  // one round (mean or var) from one side
     // Step (segment position in this core's processing order) shared with the left / right column, or
     // 0xFFFFFFFF. The host orders segments so both columns of a pair reach it at the same step.
-    const uint32_t left_share_step = get_arg(args::left_share_step);
-    const uint32_t right_share_step = get_arg(args::right_share_step);
-    const uint32_t left_noc_x = get_arg(args::left_noc_x);
-    const uint32_t left_noc_y = get_arg(args::left_noc_y);
-    const uint32_t right_noc_x = get_arg(args::right_noc_x);
-    const uint32_t right_noc_y = get_arg(args::right_noc_y);
+    const uint32_t left_share_step = get_arg(args::split_left_share_step);
+    const uint32_t right_share_step = get_arg(args::split_right_share_step);
+    const uint32_t left_noc_x = get_arg(args::split_left_noc_x);
+    const uint32_t left_noc_y = get_arg(args::split_left_noc_y);
+    const uint32_t right_noc_x = get_arg(args::split_right_noc_x);
+    const uint32_t right_noc_y = get_arg(args::split_right_noc_y);
     Semaphore<> from_left_sem(sem::split_from_left);
     Semaphore<> from_right_sem(sem::split_from_right);
     const DataflowBuffer dfb_split_nbr(dfb::split_nbr);

@@ -715,7 +715,7 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
     if (split_groups) {
         reader_mcast_sender_spec.compile_time_args["split_segments_per_batch"] = num_groups_per_core;
         for (const char* name :
-             {"left_share_step", "right_share_step", "left_noc_x", "left_noc_y", "right_noc_x", "right_noc_y"}) {
+             {"split_left_share_step", "split_right_share_step", "split_left_noc_x", "split_left_noc_y", "split_right_noc_x", "split_right_noc_y"}) {
             reader_mcast_sender_spec.runtime_arg_schema.runtime_arg_names.push_back(name);
         }
     }
@@ -1516,12 +1516,12 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
                         reader_mcast_sender_run_args.runtime_arg_values,
                         core,
                         {
-                            {"left_share_step", left_step},
-                            {"right_share_step", right_step},
-                            {"left_noc_x", left_noc.x},
-                            {"left_noc_y", left_noc.y},
-                            {"right_noc_x", right_noc.x},
-                            {"right_noc_y", right_noc.y},
+                            {"split_left_share_step", left_step},
+                            {"split_right_share_step", right_step},
+                            {"split_left_noc_x", left_noc.x},
+                            {"split_left_noc_y", left_noc.y},
+                            {"split_right_noc_x", right_noc.x},
+                            {"split_right_noc_y", right_noc.y},
                         });
                 }
 
@@ -1571,10 +1571,10 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
                 seg_args.push_back(seg.start);
                 seg_args.push_back(seg.width);
             }
-            writer_run_args.advanced_options.runtime_varargs[core] = seg_args;
-            KernelRunArgs& compute_run_args =
-                mcast_sender_core_ranges.contains(CoreRange(core)) ? compute_sender_run_args : compute_receiver_run_args;
-            compute_run_args.advanced_options.runtime_varargs[core] = std::move(seg_args);
+            writer_run_args.runtime_array_arg_values["split_segments"][core] = seg_args;
+            auto& compute_run_args = mcast_sender_core_ranges.contains(CoreRange(core)) ? compute_sender_run_args
+                                                                                        : compute_receiver_run_args;
+            compute_run_args.runtime_array_arg_values["split_segments"][core] = seg_args;
         }
 
         if (gamma.has_value()) {
@@ -1599,9 +1599,10 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
         SemaphoreSpec{.unique_id = REDUCE_RECEIVER_SEM, .target_nodes = all_cores},
     };
     if (split_groups) {
-        // The segment table: (start, width) per segment, read by index.
+        // (start, width) of each channel segment on the core, in processing order.
+        const ArrayArgDecl split_segments{.name = "split_segments", .size = 2 * num_groups_per_core};
         for (KernelSpec* kernel : {&writer_spec, &compute_sender_spec, &compute_receiver_spec}) {
-            kernel->advanced_options.num_runtime_varargs = 2 * num_groups_per_core;
+            kernel->runtime_arg_schema.runtime_array_args.push_back(split_segments);
         }
     }
     spec.kernels = {reader_mcast_sender_spec, writer_spec, compute_sender_spec};
