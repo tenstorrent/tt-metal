@@ -23,13 +23,12 @@ fetch() { mkdir -p $D/out/$3; nice -n 19 rsync -a -e "$SSH" --exclude '*.tmp*' -
 job() {
   local name=$1; shift; local specs=("$@") round=0 sent=0
   grep -q "^DONE $name " $ST && { echo "JOB $name: done before"; return 0; }
-  while [ $round -lt 200 ] && [ $sent -lt 3 ]; do
+  while [ $round -lt 12 ] && [ $sent -lt 3 ]; do
     round=$((round + 1))
     for box in $BOXES; do
       # a pair that ran one arm stays on its box: both arms of a seconds row are one job on one box
       local pin; pin=$(grep "^BOX $name " $ST | tail -n 1 | cut -d' ' -f3); [ -z "$pin" ] || [ "$pin" = $box ] || continue
       local T=/mnt/raid/smarton/fasth3-${box#yyz2-} cmd="" labels="" n=0 total=0
-      ttp lock --probe $box > /dev/null 2>&1 || continue
       ttp occupancy $box --step test > /dev/null 2>&1 || continue
       set -- "${specs[@]}"
       while [ $# -ge 4 ]; do
@@ -41,7 +40,8 @@ job() {
       echo "TAKE $name on $box, send $sent, $(now)"
       # the staged driver and body move into place here: under the lane's lock and its job lock, so no job runs
       local put="if [ -e $T/t1661/new/job1661.sh ]; then flock -n $T/job.lock mv -f $T/t1661/new/job1661.sh $T/t1661/new/drive_flash1661.py $T/t1661/ || exit 75; fi;"
-      ttp lock --timeout 20 $box -- $SSH $box "$put $cmd exit 0"; local rc=$?
+      # one lane is left (yyz2-c21u08 is out), so the job waits its turn in the lock's queue, up to 15 minutes a round
+      ttp lock --timeout 900 $box -- $SSH $box "$put $cmd exit 0"; local rc=$?
       [ $rc = 75 ] && continue
       sent=$((sent + 1)); echo "BOX $name $box" >> $ST
       # an ssh that dropped leaves the job running on the lane: wait for its end before anything else
