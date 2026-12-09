@@ -130,6 +130,12 @@ from ttnn._ttnn.operations.trace import (
     release_trace,
 )
 
+from ttnn._ttnn.operations.command_list import (
+    CommandList,
+    CommandListBuilder,
+)
+from ttnn.command_list import CmdListParam
+
 from ttnn._ttnn.operations.debug import (
     apply_device_delay,
 )
@@ -499,8 +505,8 @@ ttnn.Tensor.__add__ = lambda self, *args, **kwargs: ttnn.add(self, *args, **kwar
 ttnn.Tensor.__radd__ = lambda self, *args, **kwargs: ttnn.add(self, *args, **kwargs)
 ttnn.Tensor.__sub__ = lambda self, *args, **kwargs: ttnn.subtract(self, *args, **kwargs)
 # Routed through subtract's scalar-first overload rather than ttnn.rsub: same op, one device
-# path shared with subtract(scalar, tensor), and RSUB additionally has no SFPU kernel on Quasar
-# and rejects a non-bfloat16 output under fast_and_approximate_mode=false.
+# path shared with subtract(scalar, tensor), and RSUB additionally rejects a non-bfloat16 output
+# under fast_and_approximate_mode=false.
 ttnn.Tensor.__rsub__ = lambda self, other, *args, **kwargs: ttnn.subtract(other, self, *args, **kwargs)
 ttnn.Tensor.__mul__ = lambda self, *args, **kwargs: ttnn.multiply(self, *args, **kwargs)
 ttnn.Tensor.__rmul__ = lambda self, *args, **kwargs: ttnn.multiply(self, *args, **kwargs)
@@ -628,11 +634,21 @@ experimental.rgb_to_yuv = rgb_to_yuv
 experimental.yuv_bt601_coefficients = yuv_bt601_coefficients
 experimental.yuv_bt709_coefficients = yuv_bt709_coefficients
 
-# Sparse KV push: which of a requester's needed rows a push sends, and the cores it needs per link
-from ttnn._ttnn.operations.experimental import SparseKvPushPart, SPARSE_KV_PUSH_CORES_PER_LINK
+# Tensor prefetcher: how a queue_tensor_prefetcher_request selector picks a grouped weight's groups
+from ttnn._ttnn.operations.experimental import TensorPrefetcherSelectorMode
 
-experimental.SparseKvPushPart = SparseKvPushPart
-experimental.SPARSE_KV_PUSH_CORES_PER_LINK = SPARSE_KV_PUSH_CORES_PER_LINK
+experimental.TensorPrefetcherSelectorMode = TensorPrefetcherSelectorMode
+
+# Sparse KV dispatch: which of a requester's needed rows a dispatch sends
+from ttnn._ttnn.operations.experimental import SparseKvDispatchPart
+
+experimental.SparseKvDispatchPart = SparseKvDispatchPart
+
+# A generic op compiled outside the program cache (compile_generic_op), and the kernel config buffer it can run from
+from ttnn._ttnn.operations.experimental import CompiledProgram, KernelConfigBuffer
+
+experimental.CompiledProgram = CompiledProgram
+experimental.KernelConfigBuffer = KernelConfigBuffer
 
 # PrefetcherPipe (Metal 2.0 durable cross-program remote DFB). Experimental-only surface.
 from ttnn._ttnn import prefetcher_pipe as _prefetcher_pipe
@@ -643,14 +659,6 @@ experimental.PrefetcherPipeL1Source = _prefetcher_pipe.PrefetcherPipeL1Source
 experimental.PrefetcherPipeSpaceConfig = _prefetcher_pipe.PrefetcherPipeSpaceConfig
 experimental.create_prefetcher_pipe_space = _prefetcher_pipe.create_prefetcher_pipe_space
 experimental.create_prefetcher_pipe_spaces = _prefetcher_pipe.create_prefetcher_pipe_spaces
-
-# Command lists (Metal 2.0 replacement for trace). Experimental-only surface.
-from ttnn._ttnn.operations import command_list as _command_list
-from ttnn.command_list import CmdListParam as _CmdListParam
-
-experimental.CommandListBuilder = _command_list.CommandListBuilder
-experimental.CommandList = _command_list.CommandList
-experimental.CmdListParam = _CmdListParam
 
 # Metal 2.0 ProgramSpec, ProgramRunArgs and the types they use, and generic_op's MeshProgramSpec and
 # MeshProgramRunArgs, for ttnn.experimental.generic_op.
@@ -674,9 +682,15 @@ from ttnn.operations.transformer import (
     ChunkGdnPhasedProgramConfig,
     ChunkGdnFusedProgramConfig,
     ChunkGdnWyInverse,
+    FusedRecurrentGdnProgramConfig,
+    FusedRecurrentGdnGeometry,
+    fused_recurrent_gated_delta_rule_geometry,
 )
 
 transformer.SparseKVFormat = SparseKVFormat
+transformer.FusedRecurrentGdnProgramConfig = FusedRecurrentGdnProgramConfig
+transformer.FusedRecurrentGdnGeometry = FusedRecurrentGdnGeometry
+transformer.fused_recurrent_gated_delta_rule_geometry = fused_recurrent_gated_delta_rule_geometry
 
 QkvCausalConv1dSiluProgramConfig = ttnn._ttnn.operations.experimental.kda.QkvCausalConv1dSiluProgramConfig
 

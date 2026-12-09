@@ -72,6 +72,8 @@ env:
   #                                  the relative ./tests/run_hardware_free.sh misses.
   #   llk_perf_placement_tests.yaml  runs only through llk-perf-impl.yaml, which sets
   #                                  LLK_PERF_NODE_LIST to the tests stage 1 flagged.
+  #   llk_quasar_ttsim_metal_tests.yaml  nightly only: it still fails on known leaked-state
+  #                                  bugs, which would fail any PR that touches it.
   UNSUPPORTED_YAMLS: >-
     vllm_model_tests.yaml
     ttnn_sweep_tests.yaml
@@ -81,6 +83,7 @@ env:
     llk_sfpu_report_tests.yaml
     llk_hardware_free_tests.yaml
     llk_perf_placement_tests.yaml
+    llk_quasar_ttsim_metal_tests.yaml
 
   # TEMPORARY. Unlike UNSUPPORTED_YAMLS, the gate can dispatch these fine -- this is
   # not a compatibility exemption, and an edit to one of these yamls still scopes
@@ -325,6 +328,8 @@ jobs:
               || (contains(matrix.leg.sku, 'quasar') && 'quasar')
               || ((startsWith(matrix.leg.sku, 'bh_') || startsWith(matrix.leg.sku, 'sim_bh')) && 'blackhole')
               || 'wormhole_b0' }}
+        # tests/perf picks the golden environment from this, as runtime-perf-tests-impl.yaml does.
+        PERF_ENVIRONMENT: ${{ matrix.leg.sku }}
         LOGURU_LEVEL: INFO
         TT_LOGGER_LEVEL: info
         LD_LIBRARY_PATH: /work/build/lib

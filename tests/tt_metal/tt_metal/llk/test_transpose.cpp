@@ -11,9 +11,9 @@
 #include <iterator>
 #include <random>
 #include <sys/types.h>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tilize_utils.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/program/program_impl.hpp"
 #include <map>
 #include <memory>
@@ -21,27 +21,27 @@
 #include <vector>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "llk_device_fixture.hpp"
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "hostdevcommon/kernel_structs.h"
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include "test_golden_impls.hpp"
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/df/float32.hpp"
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include "impl/data_format/bfloat16_utils.hpp"
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "single_core_compute_runners.hpp"
 
@@ -65,6 +65,7 @@ struct TransposeConfig {
     tt::DataFormat data_format = tt::DataFormat::Float16_b;
     bool dst_full_sync_en = false;
     bool unpack_to_dest = false;
+    bool reconfig_srca = false;
 };
 
 // Tiled dimensions derived from a 4-D NCHW tensor shape, with shared validation.
@@ -260,6 +261,9 @@ void run_single_core_transpose(distributed::MeshDevice& mesh_device, const Trans
     KernelSpec::CompilerOptions::Defines compute_defines;
     if (test_config.short_init) {
         compute_defines.emplace("SHORT_INIT", "1");
+    }
+    if (test_config.reconfig_srca) {
+        compute_defines.emplace("RECONFIG_SRCA", "1");
     }
 
     const char* compute_kernel_path = test_config.transpose_dest
@@ -458,6 +462,43 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeWHInt32) {
             .data_format = tt::DataFormat::Int32,
             .dst_full_sync_en = dst_full_sync_en,
             .unpack_to_dest = true,
+        };
+        unit_tests::compute::transpose::run_single_core_transpose(this->device(), test_config);
+    }
+}
+
+// reconfig_data_format_srca on a to-dest DFB; only fails through LLK_ASSERT.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeWHFloat32ReconfigSrcA) {
+    for (const bool dst_full_sync_en : {false, true}) {
+        SCOPED_TRACE(dst_full_sync_en ? "dst_full_sync_en=true (SyncFull)" : "dst_full_sync_en=false (SyncHalf)");
+        unit_tests::compute::transpose::TransposeConfig test_config = {
+            .short_init = false,
+            .transpose_dest = false,
+            .single_tile_size = constants::TILE_HW * sizeof(std::uint32_t),
+            .shape = {1, 1, 64, 64},
+            .transpose_type = unit_tests::compute::transpose::TransposeType::WH,
+            .data_format = tt::DataFormat::Float32,
+            .dst_full_sync_en = dst_full_sync_en,
+            .unpack_to_dest = true,
+            .reconfig_srca = true,
+        };
+        unit_tests::compute::transpose::run_single_core_transpose(this->device(), test_config);
+    }
+}
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeWHInt32ReconfigSrcA) {
+    for (const bool dst_full_sync_en : {false, true}) {
+        SCOPED_TRACE(dst_full_sync_en ? "dst_full_sync_en=true (SyncFull)" : "dst_full_sync_en=false (SyncHalf)");
+        unit_tests::compute::transpose::TransposeConfig test_config = {
+            .short_init = false,
+            .transpose_dest = false,
+            .single_tile_size = constants::TILE_HW * sizeof(std::uint32_t),
+            .shape = {1, 1, 64, 64},
+            .transpose_type = unit_tests::compute::transpose::TransposeType::WH,
+            .data_format = tt::DataFormat::Int32,
+            .dst_full_sync_en = dst_full_sync_en,
+            .unpack_to_dest = true,
+            .reconfig_srca = true,
         };
         unit_tests::compute::transpose::run_single_core_transpose(this->device(), test_config);
     }
