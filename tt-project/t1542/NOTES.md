@@ -234,3 +234,34 @@ Next step at the wake (the chain has ended):
 - `started/FAILED` or `DEADLINE`: read the marker, go1542.log and the job's last 20 log lines first.
 - The chain died with no marker (a reboot it did not survive): start it again with a new detach name; it
   resumes from the markers.
+
+## State (2026-12-09 00:54 EST, run 6030): the render moved to yyz2-c21u08
+
+Coordinator updates of 00:45 and 00:51 EST 12-09: a CPU host is free now, do not wait for yyz2-c31u02;
+Quad's soak on yyz2-c21u08 stopped at 00:38 EST and the box is FastH3's; start at once, no wait on
+Quad's box-status row; files under 150 G (lane task 1593 plans about 390 G of the 880 G disk).
+
+- Stopped the waiting chain `bean1542b` with `ttp detach --stop bean1542b` (it had taken no host).
+- Read-only looks at yyz2-c21u08: in `machines.allowed`; occupancy free; soak unit `tray-reliability`
+  inactive; no process holds a chip; 64 CPUs (one socket), load 4-9; 506 GB of memory available;
+  `/mnt/raid` 730 GB free; lane task 1593's `models/` folder still empty, so the job fetches the weights
+  itself (public Hugging Face, no token, sha256 against blx04's lists).
+- Scripts changed (commit 174eed615b9f): `go1542.sh` (T=/mnt/raid/smarton/fasth3-c21u08/cpu1542,
+  CAND=yyz2-c21u08, CPUS=40-63, THREADS=24, DISK_GB=260; on this host a look with `soak=0 chip=0` counts as
+  free when Quad's row is not `ok:`; refuses when the load is over half the CPUs; the start note goes to
+  Quad only), `job1542.sh` (accepts the new folder; lane folder /mnt/raid/smarton/fasth3-c21u08 read-only;
+  no fetch under 250 GB free), `look1542.sh` (fields soak, chip, load; own processes also `*cpu1542*`).
+- Chain: `ttp detach bean1542c --resumable --idle-ok ... -- env LOOK_GAP_S=60 bash tt-project/t1542/bean/go1542.sh`
+  (detach pid 1791724). Log `/home/smarton/fasth3/data/t1542/go1542.log`, markers in
+  `/home/smarton/fasth3/data/t1542/started/`.
+  Wait check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/6030/bean1542c.rc`.
+- The clip arrives in `/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/` (243 frames and `DONE`), marker
+  `started/fetched`. A new FastH3 task uses that path as its authors'-code arm.
+
+Next step at the wake (chain ended, `started/fetched` exists): steps 2 and 3 of the spec and the framing
+update, as listed under "At the wake" above; then remove the box folder cpu1542 with the undo line of the
+ledger entry whose id is in `started/ledger` and close that entry, send the reply to sulphur and the o569
+receipt.
+If the chain ended with `started/FAILED` or `DEADLINE`: read the last lines of `go1542.log` and of
+`bean-ref.log` on the box (`status1542.sh` there) before naming a cause.
+The ten withdrawn boxes of message id 4245 stay untouched (list `GONE` in `go1542.sh`).
