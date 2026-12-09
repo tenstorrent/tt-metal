@@ -41,22 +41,14 @@ jobs:
           content-type: application/junit+xml
           when: always
     env:
-      - name: TT_METAL_CACHE
-        value: /tmp/tt-metal-cache
-      - name: TSAN_OPTIONS
-        value: color=always
-      - name: UBSAN_OPTIONS
-        value: "color=always:print_stacktrace=1:halt_on_error=1"
-      - name: GTEST_COLOR
-        value: 'yes'
-      - name: TT_METAL_WATCHER_TEST_MODE
-        value: '1'
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /usr/libexec/tt-metalium
-      - name: LSAN_OPTIONS
-        value: "suppressions=/usr/share/tt-metalium/lsan.supp"
+      TT_METAL_CACHE: /tmp/tt-metal-cache
+      TSAN_OPTIONS: color=always
+      UBSAN_OPTIONS: "color=always:print_stacktrace=1:halt_on_error=1"
+      GTEST_COLOR: 'yes'
+      TT_METAL_WATCHER_TEST_MODE: '1'
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /usr/libexec/tt-metalium
+      LSAN_OPTIONS: "suppressions=/usr/share/tt-metalium/lsan.supp"
     steps:
       - id: smoke
         kind: shell
@@ -107,22 +99,14 @@ jobs:
           content-type: application/junit+xml
           when: always
     env:
-      - name: TT_METAL_CACHE
-        value: /tmp/tt-metal-cache
-      - name: TSAN_OPTIONS
-        value: color=always
-      - name: UBSAN_OPTIONS
-        value: "color=always:print_stacktrace=1:halt_on_error=1"
-      - name: GTEST_COLOR
-        value: 'yes'
-      - name: TT_METAL_WATCHER_TEST_MODE
-        value: '1'
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /usr/libexec/tt-metalium
-      - name: LSAN_OPTIONS
-        value: "suppressions=/usr/share/tt-metalium/lsan.supp"
+      TT_METAL_CACHE: /tmp/tt-metal-cache
+      TSAN_OPTIONS: color=always
+      UBSAN_OPTIONS: "color=always:print_stacktrace=1:halt_on_error=1"
+      GTEST_COLOR: 'yes'
+      TT_METAL_WATCHER_TEST_MODE: '1'
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /usr/libexec/tt-metalium
+      LSAN_OPTIONS: "suppressions=/usr/share/tt-metalium/lsan.supp"
     steps:
       - id: smoke
         kind: shell

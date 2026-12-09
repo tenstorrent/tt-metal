@@ -41,20 +41,13 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: ARCH_NAME
-        value: wormhole_b0
-      - name: GTEST_OUTPUT
-        value: xml:/workspace/generated/test_reports/
-      - name: LSAN_OPTIONS
-        value: suppressions=/usr/share/tt-metalium/lsan.supp
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      ARCH_NAME: wormhole_b0
+      GTEST_OUTPUT: xml:/workspace/generated/test_reports/
+      LSAN_OPTIONS: suppressions=/usr/share/tt-metalium/lsan.supp
     steps:
       - id: extract
         kind: shell
@@ -110,20 +103,13 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: ARCH_NAME
-        value: blackhole
-      - name: GTEST_OUTPUT
-        value: xml:/workspace/generated/test_reports/
-      - name: LSAN_OPTIONS
-        value: suppressions=/usr/share/tt-metalium/lsan.supp
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      ARCH_NAME: blackhole
+      GTEST_OUTPUT: xml:/workspace/generated/test_reports/
+      LSAN_OPTIONS: suppressions=/usr/share/tt-metalium/lsan.supp
     steps:
       - id: extract
         kind: shell

@@ -17,6 +17,9 @@ import pytest
 import torch
 
 import ttnn
+from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.test_matmul_batched_dram_sharded_fused_bias import (
+    run_dram_sharded_matmul,
+)
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.mx_test_utils import (
     check,
     mx_round_trip,
@@ -351,8 +354,8 @@ def test_unified_accumulation_modes_mx_out(device, mode):
     check(_golden(a, b, ttnn.mxint8, ttnn.mxint8, ttnn.mxint8), out, pcc_floor(ttnn.mxint8))
 
 
-def test_dram_sharded_factories_unreachable(device):
-    pytest.skip(
-        "MatmulMultiCoreReuseMultiCastDRAMSharded / BatchedDRAMSharded still build legacy DataMovementKernels "
-        "(not ported to Metal 2.0), which Quasar rejects for every dtype, so MX cannot reach them"
-    )
+@pytest.mark.parametrize("dtype", MX_NO_FP4)
+def test_dram_sharded_mx_weight(device, dtype):
+    """An MX weight width-sharded over the DRAM banks, through MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig."""
+    out, golden = run_dram_sharded_matmul(device, bias=False, fused_activation=None, in1_dtype=dtype)
+    check(golden.float(), out.float(), pcc_floor(ttnn.bfloat16))
