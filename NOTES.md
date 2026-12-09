@@ -16,8 +16,7 @@
   only those three rows and the count line (12 -> 9 of 72 shapes with some allowed prompt) differ.
 - The commit hook `check-models-do-not-import-tests` fails on ltx-rt itself (models/tt_dit/tools/diffvae_bench.py:756,
   not in this change): committed with SKIP for that one hook.
-- Push to ltx-rt started 2026-12-09 03:25 EST: marker
-  /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1621-20261209-082510-399119.json
+- Landed on ltx-rt 2026-12-09 03:29 EST: 77a54c85f2b5b7be4cda105df81a576671819655 (`ttp push` from the land branch).
+- Note to sulphur queued (3b30eae9ab6eab9c): the commit, nothing to warm changes. Obligation o569: receipt recorded.
 
-Next: once the push has landed: `ttp note "landed: ..."`, one `ttp note --to sulphur` (commit, nothing to warm
-changes), `ttp obligation receipt o569`, result.json.
+Nothing is left to do.
