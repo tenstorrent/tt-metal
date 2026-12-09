@@ -192,7 +192,13 @@ def prefetch_models(manifest):
 
 
 def evaluate(bundle, *, workers=None, scorer=None, scorer_kwargs=None):
-    """Score every clip, then enforce each prompt's mean.
+    """Score every clip (see ``score_bundle``), then enforce each prompt's mean."""
+    manifest, scores = score_bundle(bundle, workers=workers, scorer=scorer, scorer_kwargs=scorer_kwargs)
+    return aggregate(manifest, scores)
+
+
+def score_bundle(bundle, *, workers=None, scorer=None, scorer_kwargs=None):
+    """Score every clip: returns the manifest (with any override applied) and ``{(prompt_index, seed): scores}``.
 
     ``scorer`` / ``scorer_kwargs`` override the manifest's, e.g. to score a CPU-rendered bundle on a
     device. Clips are scored in parallel CPU processes, unless the scorer says it must run in this
@@ -219,15 +225,13 @@ def evaluate(bundle, *, workers=None, scorer=None, scorer_kwargs=None):
         flush=True,
     )
     if in_process:
-        scores = {clip: _score_with(manifest, bundle, *clip) for clip in clips}
-        return aggregate(manifest, scores)
+        return manifest, {clip: _score_with(manifest, bundle, *clip) for clip in clips}
     prefetch_models(manifest)
     with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
         futures = {
             clip: pool.submit(score_clip, bundle, *clip, manifest.scorer, manifest.scorer_kwargs) for clip in clips
         }
-        scores = {clip: future.result() for clip, future in futures.items()}
-    return aggregate(manifest, scores)
+        return manifest, {clip: future.result() for clip, future in futures.items()}
 
 
 if __name__ == "__main__":
