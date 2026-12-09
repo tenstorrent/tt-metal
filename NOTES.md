@@ -1,16 +1,22 @@
 # Task 1561: land the Flash 15 s first + last extra SDPA cores (112 at Q 256)
 
-Run 5932 (dispatched 2026-12-08 20:55 EST). Branch `ttp/t1561-land-the-flash-15-s-first-last-extra-sdp`.
+Run 5932 (dispatched 2026-12-08 20:55 EST), run 5963 (woken 22:15 EST for review task 1570's finding). Branch `ttp/t1561-land-the-flash-15-s-first-last-extra-sdp`.
 
-## State (2026-12-08 21:47 EST)
+## State (22:29 EST 12-08)
 - Base: origin/ltx-rt 5c9369c8e26e9336455b4efd386c9a94b9c79a93.
-- Code head (the one commit to land): f23fef0f86230991b13399569995653082f1d62b = task 1540's 16490d010193 picked
-  onto the base, the review cuts and the op test. 185 lines added, 33 deleted. Notes and drivers sit on top of it
+- Land head (the one commit to land): fb85a8cecb11e0fc99c901aceff38f4af486528e on local branch
+  `ttp/t1561-land-the-flash-15-s-first-last-extra-sdp-land` (made with commit-tree, no checkout) = the base + one
+  commit: task 1540's 16490d010193, the review cuts, the op test and run 5963's rows check, message corrected to
+  "14 heads x 56 Q chunks". 195 lines added, 33 deleted. On the task branch the same code is f23fef0f8623 +
+  4ee4db82e5fa (`git diff fb85a8cecb11 HEAD` is empty over the five code files); notes and drivers sit on top
   and stay off the land branch.
 - Op test: `models/tt_dit/tests/unit/test_ring_joint_attention.py::test_ring_joint_sdpa_extra_cores` (the spec
   named tests/nightly/blackhole/sdpa/test_ring_joint_sdpa.py; `run_ring_joint_sdpa` and `test_ring_joint_sdpa_shapes`
   live in the tt_dit file). The model's own split: 1x2 ring, 14 heads, 2 x 14208 rows, Q 256 / K 512, 784 Q chunks on
-  110 + 2 cores, PCC 0.999 against torch. Needs a device: not run yet.
+  110 + 2 cores, PCC 0.999 against torch, on the whole output and (run 5963) on the rows the two extra cores
+  compute alone: head 13, local rows 10752-14207 of each device (the helper derives them from the flat Q split).
+  Needs a device: not run yet. If correct rows read below 0.999 there, the review's fallback is to compare with the
+  same call at `extra_sdpa_cores=0`.
 - VBench rows (step 3): `tt-project/t1561/vb-rows.txt`. Job 283's ON clips are byte-equal (cmp) to task 1510's
   flashq256_15 and job 277's OFF clips to task 1510's flashq192_15, seeds 44 / 42 / 43, so task 1510's rows
   (`/home/smarton/fasth3/data/t1510/vb/`) are reused; nothing was scored. 3-seed means ON / OFF (diff; spread):
@@ -23,22 +29,32 @@ Run 5932 (dispatched 2026-12-08 20:55 EST). Branch `ttp/t1561-land-the-flash-15-
   taken: 1 (op test; task 1563's one finding), 2 (the two "1","1" test rows cut), 3 (`and not windowed`), 4 (the
   comment line). Left: 5 (a comment line in sdpa_config.hpp: a C++ header change moves the build key, so a cold
   build and a device rerun for one comment) and the "0" test rows (the off switch's only test).
-- Ponytail lane: pass on f23fef0f8623 against 5c9369c8e26e, no findings (`$TTP_RUN_DIR/ponytail.json`). Its one
-  note on the first pass (the op-test shape) was taken.
-- `ttp checks --target origin/ltx-rt`: 4 checks passed on a7876f52d456 (code head f23fef0f8623 + notes), rc 0
-  (`tt-project/state/runs/5932/checks.out`).
+- Review task 1570 (run 5957, `tt-project/state/runs/5957/findings-for-1561.md`), six findings. Taken: 1 (the
+  rows check above: the test can now fail when the extra cores' rows are wrong; whole-output PCC stays 0.9997-0.9999
+  with only those rows wrong), 2 (commit message: 14 heads x 56 Q chunks), 3 (rows 13952, 15040, 4736 of the
+  floor-rung table test cut). Left: 4 (the "0" row stays: the off switch's only test, as on ltx-rt), 5 (comment in
+  sdpa_config.hpp: a header edit moves the build key, so a cold build and device rerun for one comment; can follow
+  the landing), 6 (torch reference of the op test: measured 19.5 s on 4 threads at nice 19, `tmp/ref_time1561.py`,
+  so no per-head loop is needed for the 570 s job). Not added: the review's optional "overlapping sub_core_grids
+  raises" call (about 25 lines of set-up for a validate line; smallest form).
+- Ponytail lane (opus): pass on fb85a8cecb11 against 5c9369c8e26e, no blocks, one note = finding 5
+  (`tt-project/state/runs/5963/ponytail.json`). Run 5932's lane passed on f23fef0f8623.
+- Commit hook `check-models-do-not-import-tests` fails on ltx-rt's own models/tt_dit/tools/diffvae_bench.py:756, not
+  on a file of this change: run 5963's commits skipped that one hook (SKIP=), all others passed.
+- `ttp checks --target origin/ltx-rt`: 4 checks passed on b803895ce444 (the land head's code + notes and drivers),
+  rc 0 (`tt-project/state/runs/5963/checks.out`). CPU test of the table: `-k floor_rung_takes` 6 passed.
 - Build: done 21:41 EST, rc 0 (`fasth3-build --tree 31b1be538848`): `/home/smarton/fasth3/data/builds/31b1be538848`
-  (`.fh-build-ok`). Its build inputs are equal to f23fef0f8623's (`git diff --quiet 31b1be538848 f23fef0f8623` over
-  the build-input paths).
+  (`.fh-build-ok`). Its build inputs are equal to fb85a8cecb11's (`git diff --quiet 31b1be538848 fb85a8cecb11` over
+  the build-input paths: run 5963 changed two test files only), so no new build.
 - Drivers (`tt-project/t1561/`, copies of task 1540's with names and paths changed): `chain1561.sh` (arms optest,
   head10, flashonhead_15; one broker job each, a next job on exit 7 or a preempt, up to 3 an arm), `run1561.sh`,
   `drive_flash1561.py` (byte copy), `optest1561.sh` (the op test as one job), `blx04-submit.sh` (the harness template).
   All pass `bash -n` and `ttp killscan`.
-- Data folder `/home/smarton/fasth3/data/t1561`: `tree-f23fef0f8623/` (git archive of the code head: conftest.py,
+- Data folder `/home/smarton/fasth3/data/t1561`: `tree-fb85a8cecb11/` (git archive of the land head: conftest.py,
   models, pytest.ini, tests, tt_py_test_utils_common and ttnn/tt_lib/_internal/comparison_funcs.py, which the op test
   file imports; `BUILD` and `COMMIT` name the build and the head), `cases.json` (equal to task 1540's), `jit/`
   (reflink copy of task 1540's kernel cache), `tmp/`, `out/`.
-- Input checks (no device), 21:45 EST: `run1561.sh <head> head10 check ...` ok, `run1561.sh <head> flashonhead_15
+- Input checks (no device), rerun on fb85a8cecb11 at 22:29 EST: `run1561.sh <head> head10 check ...` ok, `run1561.sh <head> flashonhead_15
   check ...` ok, `optest1561.sh <head> check` ok. The op test's check is an import of ttnn from the build and a parse
   of the test file: the file asks the cluster for its type at import (line 1216), so pytest cannot collect it while
   the devices are hidden.
@@ -57,6 +73,9 @@ Run 5932 (dispatched 2026-12-08 20:55 EST). Branch `ttp/t1561-land-the-flash-15-
   `ttp task FastH3 superseded 1540 <landed sha>`.
 - 21:21 EST: task 1563 is cancelled as replaced by this landing; its finding is the op test.
 
+- 22:15 EST (run 5963): fix review task 1570's finding 1 in its smallest form before the push, CPU work during the
+  hold; then back to the wait. The pause ends on sulphur's report that blx04 serves HyperFlow Flash.
+
 ## Device plan (state before the first submit)
 Three jobs on blx04's broker, each preemptable, 600 s limit, about 25 box-minutes together, one chain
 (`tt-project/t1561/chain1561.sh`), all on the exact landing head:
@@ -67,12 +86,12 @@ Three jobs on blx04's broker, each preemptable, 600 s limit, about 25 box-minute
 
 ## Exact next step
 1. Pause lifted (`timeout 50 tt-project/harness/bin/fasth3-box-health blx04` exits 0) and `git fetch origin ltx-rt`
-   still gives 5c9369c8e26e (else: rebase f23fef0f8623 onto the tip, new tree copy, new build if a build input moved,
+   still gives 5c9369c8e26e (else: rebase fb85a8cecb11 onto the tip, new tree copy, new build if a build input moved,
    ponytail and checks again) -> from this worktree:
    `ttp detach chain1561 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1561/chain1561.sh`,
    then wait on `grep -q 'CHAIN1561 DONE' /home/smarton/fasth3/data/t1561/HEADCHECK.txt`.
 2. `HEADCHECK.txt` says `LAND CHECK PASS` (op test passed, three clips byte-equal) and origin/ltx-rt is still the
-   base -> land branch `ttp/t1561-land-the-flash-15-s-first-last-extra-sdp-land` at f23fef0f8623, `ttp push --detach`,
+   base -> land branch `ttp/t1561-land-the-flash-15-s-first-last-extra-sdp-land` (already at fb85a8cecb11), `ttp push --detach`,
    `ttp note "landed: <full sha> ..."` (key MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES, off value 0, 27.70-27.81 s a call
    against the author's 27.77 s; 28.54-28.57 s off), `ttp note --to sulphur` with the same and the flicker row
    (static_leaves 0.15500 on, 0.14833 off), `fasth3-gap-row`, `ttp task FastH3 superseded 1540 <sha>`,
