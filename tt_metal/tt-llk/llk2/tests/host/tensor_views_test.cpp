@@ -87,11 +87,11 @@ static_assert(&runtime_cols<row_spec> == &runtime_size_spec<row_spec, TileX> && 
 #elif EXPECT_FAIL == 6
     tile(s, 0); // s is 16 tiles wide
 #elif EXPECT_FAIL == 7
-    wait_front<row_spec>(buffer, n); // a count for a spec without a run-time size (runtime_cols<> forgotten)
+    wait_front<row_spec>(buffer, n > 0); // reserved: a count for a spec without a run-time size is checked at run time (main)
 #elif EXPECT_FAIL == 8
     wait_front<some_of_row>(buffer, true); // a when for a spec with a run-time size
 #elif EXPECT_FAIL == 9
-    reserve_back<row_spec>(buffer, n);
+    reserve_back<row_spec>(buffer, n > 0); // reserved, as 7
 #elif EXPECT_FAIL == 10
     reserve_back<some_of_row>(buffer, n > 0);
 #elif EXPECT_FAIL == 11
@@ -144,5 +144,16 @@ int main()
     failed += in.popped != 3 + 32 || out.pushed != 5 + 16 || llk_assert_failures != 4;
     wait_front<some_of_row>(in, n + 14); // above the bound
     failed += llk_assert_failures != 5;
+
+    // A count for a spec without a run-time size is the 1.0 tile count (cb_wait_front(cb, ntiles)): it must be the
+    // spec's (16 for row_spec); any other count (runtime_cols<> forgotten) is an LLK_ASSERT.
+    Buffer in2, out2;
+    release(wait_front<row_spec>(in2, 16));
+    release(reserve_back<row_spec>(out2, 16));
+    failed += in2.waited != 16 || in2.popped != 16 || out2.reserved != 16 || out2.pushed != 16 || llk_assert_failures != 5;
+    wait_front<row_spec>(in2, n);
+    failed += llk_assert_failures != 6;
+    reserve_back<row_spec>(out2, n);
+    failed += llk_assert_failures != 7;
     return failed;
 }
