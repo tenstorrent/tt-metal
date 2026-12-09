@@ -367,7 +367,6 @@ class TtPrefillBlock(LightweightModule):
         # FFN) runs once over all forward_chunks * seq_len tokens and is sized for them.
         assert forward_chunks >= 1, f"forward_chunks must be positive, got {forward_chunks}"
         self.forward_chunks = forward_chunks
-        self.last_kv_records = None  # a KV source's per-chunk records of its last packed forward (forward_packed)
         self.routing_use_l1_small_for_semaphores = routing_use_l1_small_for_semaphores
         # Overlap the shared expert with dispatch via a sub-device manager (default). Must be False
         # for ttnn trace capture: load/clear_sub_device_manager resets worker state inside forward,
@@ -881,7 +880,6 @@ class TtPrefillBlock(LightweightModule):
         active_chunks: Optional[int] = None,
         d2h_service=None,
         ack_records: Optional[list] = None,
-        kv_records: Optional[list] = None,
     ):
         """One packed forward: ``chunks`` (PrefillChunk) back to back, ``x.shape[2] // len(chunks)`` rows each.
 
@@ -905,9 +903,6 @@ class TtPrefillBlock(LightweightModule):
             record ``ack_records[k]`` after its KV write and pad-zero.
         ack_layer_idx / ack_alias_layer_ids / force_kv_only: as in forward(), for the MTP block TtMTPPredictor
             replays once per level.
-        kv_records: one KV record per chunk position (None for one that does not run) of the layer this one
-            attends to, exactly when this layer owns no KV (ttMLA.forward's kv_record). A KV source leaves its
-            own per position in last_kv_records, which the caller then owns; None on any other layer.
         active_chunks: traced form only. The forward's first ``active_chunks`` positions hold its real chunks and
             the rest are empty (validate_chunks puts empties at the tail): the empty positions' rows pass through
             without the attention half, as in the eager form. None: every position runs its attention half.
@@ -925,7 +920,6 @@ class TtPrefillBlock(LightweightModule):
         assert d2h_service is None or (ack_records is not None and len(ack_records) == n)
         assert d2h_service is None or on_layer_complete is None, "d2h_service and on_layer_complete are exclusive"
         assert indexer_indices is None or len(indexer_indices) == n
-        assert kv_records is None or len(kv_records) == n
         rows = x.shape[2] // n
         assert rows * n == x.shape[2], f"{x.shape[2]} rows do not split into {n} chunks"
         kv_only = self.kv_only or force_kv_only
@@ -941,7 +935,6 @@ class TtPrefillBlock(LightweightModule):
         presend_targets = packed_presend_targets(runs)
         first_step = min(presend_targets, default=None)
         outs, chunk_indices = [], []
-        self.last_kv_records = [None] * n if self.mla.is_kv_source else None
         for k in range(n):
             chunk = None if traced else chunks[k]
             if traced and k >= active:
@@ -987,10 +980,7 @@ class TtPrefillBlock(LightweightModule):
                 new_indices=k == first_step,
                 ack_layer_idx=ack_layer_idx,
                 ack_alias_layer_ids=ack_alias_layer_ids,
-                kv_record=None if kv_records is None else kv_records[k],
             )
-            if self.last_kv_records is not None:
-                self.last_kv_records[k] = self.mla.take_kv_record()
             ttnn.deallocate(x_k)
             outs.append(out_k)
             if (

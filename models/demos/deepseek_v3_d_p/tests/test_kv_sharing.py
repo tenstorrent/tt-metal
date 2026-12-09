@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only tests of the KV-sharing helpers (tt/mla/kv_sharing.py): which layers own KV and which layer shares it, for
-Mistral Large 4's schedule (layers 39, 43, ..., 71 attend to layer 35) and for models without a schedule, and the
-refusal of a second source. Which stage boundaries the record crosses is test_mistral_large_4_layout.py's.
+Mistral Large 4's schedule (layers 39, 43, ..., 71 attend to layer 35) and for models without a schedule; and the
+model's refusal of a packed forward under KV sharing. The schedule refusals are test_mistral_large_4_config.py's
+(check_binding), which stage boundaries the record crosses test_mistral_large_4_layout.py's and
+test_kv_sharing_pipeline.py's.
 """
 
 import types
@@ -12,6 +14,7 @@ import types
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
+from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 
 ML4 = mistral_large_4_hf_config()
 CONSUMERS = [39, 43, 47, 51, 55, 59, 63, 67, 71]
@@ -33,8 +36,8 @@ def test_models_without_a_schedule_share_nothing():
             assert not kv_sharing.kv_record_crosses(config, layer)
 
 
-def test_a_second_source_is_refused(expect_error):
-    # Layers 2 and 3 attend to layers 0 and 1: the model tracks one live record, so two sources cannot run.
-    config = types.SimpleNamespace(kv_source_layers=[0, 1, 0, 1], num_hidden_layers=4)
-    with expect_error(ValueError, r"layers \[0, 1\] are each attended to; prefill relays one KV source"):
-        kv_sharing.check_kv_schedule(config)
+def test_a_kv_sharing_model_runs_one_chunk_a_forward(expect_error):
+    """No packed forward carries KV records: a stage of a KV-sharing model is refused at more than one chunk a forward
+    before it touches a device (the runner refuses it too, packed_forward_refusals)."""
+    with expect_error(ValueError, "forward_chunks=2: a model with KV sharing"):
+        TtPrefillTransformer(None, ML4, None, {}, num_layers=36, seq_len=2560, forward_chunks=2)

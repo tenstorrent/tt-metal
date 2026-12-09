@@ -69,8 +69,8 @@ def _same_buffer(a: Optional[ttnn.Tensor], b: Optional[ttnn.Tensor]) -> bool:
 
 # What a pipeline boundary carries after the activation (and MTP's ids) when a rank needs it, in segment order:
 # GLM-5.3's indexer top-k and a KV-sharing record (tt/mla/kv_sharing.py). For each name the model declares
-# receives_<name> / forwards_<name>, takes seed_<name> in forward / forward_packed and leaves last_<name> for the next
-# rank.
+# receives_<name> / forwards_<name>, takes seed_<name> in forward (forward_packed: the indices only; a model with KV
+# sharing runs one chunk a forward) and leaves last_<name> for the next rank.
 BOUNDARY_TAILS = ("indexer_indices", "kv_record")
 
 
@@ -1449,13 +1449,10 @@ class TtPrefillRuntime:
         out = self._forward_traced_packed(kv_caches, active_chunks=real)
         tails = {name: getattr(self.model, f"last_{name}") for name in self.outbound_tails}
         pairs = [(out, self._trace_output)] + [(t, self._trace_tails_out.get(name)) for name, t in tails.items()]
-        seeds = list(self._trace_tails_in.values())
         for src, dst in pairs:
             if src is None or (capture and dst is None):
                 continue
-            # A tail the model passes on as it came (a KV record through a stage with no source) is the persistent
-            # seed, which the full capture leaves as its outgoing tail too: nothing to copy, and not ours to free.
-            if src is dst or any(src is seed for seed in seeds):
+            if src is dst:
                 continue
             target = dst if capture else ttnn.clone(src)
             ttnn.copy(src, target)

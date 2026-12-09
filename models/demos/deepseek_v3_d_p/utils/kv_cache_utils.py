@@ -403,13 +403,6 @@ def fp8_zeros_on_device(shape, layout, mesh_device, memory_config=ttnn.DRAM_MEMO
     return zeros
 
 
-def zeros_like_on_device(tensor: ttnn.Tensor) -> ttnn.Tensor:
-    """ttnn.zeros_like, also for fp8_e4m3, which zeros_like refuses (fp8_zeros_on_device)."""
-    if tensor.dtype != ttnn.fp8_e4m3:
-        return ttnn.zeros_like(tensor)
-    return fp8_zeros_on_device(tensor.shape, tensor.layout, tensor.device(), tensor.memory_config())
-
-
 def striped_cache_to_host(tensor, mesh_device, sp_axis: int) -> torch.Tensor:
     """Read a cache striped over every mesh coordinate (TP-deduped KV: the rank-2 dim-2 sharding) back to
     host in stripe order. The chip at SP position s and TP position t holds stripe s*tp + t, as ring_mla
