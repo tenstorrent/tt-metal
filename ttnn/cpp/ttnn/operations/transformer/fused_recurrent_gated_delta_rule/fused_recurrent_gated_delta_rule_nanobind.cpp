@@ -24,13 +24,14 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         mod,
         "FusedRecurrentGdnProgramConfig",
         R"doc(Geometry of ttnn.transformer.fused_recurrent_gated_delta_rule: how the (batch, value head) work is cut
-        into units and placed on the grid. A unit is one V-slice of one head; a head split into NV slices runs on
-        NV cores, and its results are bit-identical to the unsplit head's. The units are balanced over the cores,
-        and a core runs its units one after the other, so a call with more units than cores runs too; the results
-        do not depend on the placement either. A field left None is chosen by the op: it takes the slices per head
-        with the lowest time by its cost model (at K = V = 128: a head in four while the units take at most 72
-        cores, in two while they fit the grid, and whole otherwise), and it spreads the units over as many cores
-        as the grid has.
+        into units and placed on the grid. A unit is one V-slice of one head; a head split into NV slices is NV
+        units, and its results are bit-identical to the unsplit head's. The units are balanced over the cores,
+        and a core runs its units one after the other, so a call with more units than cores runs too, and slices
+        of one head can then share a core; the results do not depend on the placement either. A field left None
+        is chosen by the op: among the slice counts whose buffers fit L1, it takes the one its cost model, at one
+        token, prices lowest (at K = V = 128: a head in four while the units take at most 72 cores, in two while
+        they fit the grid, and whole otherwise); when none fits, the most slices, which the op then rejects if
+        they don't fit either. It spreads the units over as many cores as the grid has.
 
         Keyword Args:
             num_slices (int, optional): NV, the V-slices per head: 1, 2 or 4, a divisor of V / 32 (V / 32 / NV tile
@@ -66,7 +67,8 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         .def_ro(
             "predicted_time_ns",
             &FusedRecurrentGdnGeometry::predicted_time_ns,
-            "the cost model's estimate of the program's device time, in ns")
+            "the cost model's estimate of the program's device time, in ns, at num_tokens (the pick ranks at one "
+            "token); saturates at 2**64 - 1")
         .def(
             "core_units",
             &FusedRecurrentGdnGeometry::core_units,
@@ -130,8 +132,9 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
                 with l1_size, the size of a unit's buffers.
             program_config (ttnn.transformer.FusedRecurrentGdnProgramConfig, optional): as the op takes it.
             l1_size (int, optional): a core's L1 for buffers. The op's pick of the slices skips a count whose
-                buffers do not fit it; the op passes what its device has for circular buffers at the call (from
-                the L1 allocator's base up to the lowest allocated L1 buffer). Default: not checked.
+                buffers do not fit it, and falls back to the most slices when none does; the op passes what its
+                device has for circular buffers at the call (from the L1 allocator's base up to the lowest
+                allocated L1 buffer, less the outputs it allocates in L1). Default: not checked.
 
         Returns:
             ttnn.transformer.FusedRecurrentGdnGeometry)doc");
