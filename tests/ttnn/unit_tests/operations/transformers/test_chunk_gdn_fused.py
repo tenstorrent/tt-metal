@@ -929,6 +929,36 @@ def test_fused_tinv_bit_exact_vs_phased(device, method, hk, hv, nv, np_producers
     assert torch.equal(o_fu, o_ph) and torch.equal(fs_fu, fs_ph), f"{method}: fused differs from phased"
 
 
+# The phased (hk, hv, nc) shapes the fused == phased tests above use as their reference.
+_PHASED_SHAPES = [(4, 12, nc) for nc in (1, 2, 3, 4, 5, 7, 8, 9, 16, 64)] + [
+    (4, 16, 8),
+    (4, 16, 9),
+    (4, 16, 16),
+    (4, 16, 64),
+    (8, 24, 8),
+    (8, 32, 8),
+    (2, 8, 8),
+    (2, 8, 16),
+    (1, 4, 16),
+    (1, 4, 32),
+    (16, 48, 8),
+]
+
+
+@pytest.mark.parametrize("method", [HORNER, FORWARD_SUBSTITUTION], ids=["horner", "forward_substitution"])
+@pytest.mark.parametrize("hk, hv, nc", _PHASED_SHAPES, ids=lambda v: str(v))
+def test_phased_repeats(device, method, hk, hv, nc):
+    """The phased reference re-run REPEATS times from its cached programs gives the first run's bits."""
+    _skip_unless_phased_fits(device, hv)
+    _, tensors, s0 = _make_inputs(device, 1, nc * CHUNK, hk, hv, True, seed=20261201 + hv + nc)
+    const_tiles = _const_tiles(device)
+    o_ph, fs_ph = _run_op(device, tensors, const_tiles, s0, _phased(), method)
+    for rep in range(REPEATS):
+        o_rep, fs_rep = _run_op(device, tensors, const_tiles, s0, _phased(), method)
+        assert torch.equal(o_rep, o_ph), f"{method} phased: o not reproducible on repeat {rep + 1}"
+        assert torch.equal(fs_rep, fs_ph), f"{method} phased: final_state not reproducible on repeat {rep + 1}"
+
+
 def test_fused_tinv_vs_horner(device):
     """End to end at the 27B TP-4 shape (BH=12, T=2048, the model's default fused geometry): the default
     WY-inverse (AUTO, the SFPU solve on this device) against pinned Horner, and against the torch golden. The

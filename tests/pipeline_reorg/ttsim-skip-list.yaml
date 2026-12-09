@@ -106,6 +106,7 @@ blackhole:
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_waves_above_grid_bit_exact_per_row
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_waves_bit_exact_vs_phased[bh48-plan-NC64]
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_waves_bit_exact_vs_phased[bh96-plan-NC64]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_phased_repeats
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_handoff_checks.py::test_fused_handoff_checks_bit_exact[bh12-auto-
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_handoff_checks.py::test_fused_handoff_checks_launch_stress
   - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_bf16_inputs_match_the_golden[bf16_gates-zero_state]
