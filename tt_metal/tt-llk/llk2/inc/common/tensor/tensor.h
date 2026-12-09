@@ -765,7 +765,8 @@ constexpr auto cols_up_to(const Tensor<S, R>& t, std::uint32_t c0, std::uint32_t
     return narrow_up_to<Cols, Bound>(t, c0, n);
 }
 
-/// Tile i of a column of tiles (an L1 tensor one tile wide), or tile i of a Dest tensor (Dest views, below).
+/// Tile i of t, row-major over its tile grid: of an L1 tensor (a [1 x 1] view), or of a Dest tensor (Dest views,
+/// below).
 template <const auto& S, class R>
 constexpr auto tile(const Tensor<S, R>& t, std::uint32_t i);
 
@@ -852,8 +853,21 @@ constexpr auto tile(const Tensor<S, R>& t, std::uint32_t i)
     }
     else
     {
-        static_assert(S.shape.sizes[TileX] == 1, "tile(t, i) is for a tensor one tile wide: use row and cols");
-        return select<Rows>(t, i);
+        // Row-major over the tile grid, as for Dest: a column of tiles, a row of tiles (an output slot of a 1.0
+        // reserve of N tiles: pack_tile<true>(k, cb, i)), or tile row i / W, column i % W of a grid.
+        if constexpr (S.shape.sizes[TileX] == 1)
+        {
+            return select<Rows>(t, i);
+        }
+        else if constexpr (S.shape.sizes[TileY] == 1)
+        {
+            return select<Cols>(t, i);
+        }
+        else
+        {
+            constexpr std::uint32_t w = S.shape.sizes[TileX];
+            return select<Cols>(select<Rows>(t, i / w), i % w);
+        }
     }
 }
 
