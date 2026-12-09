@@ -46,6 +46,12 @@
 #include "moe_fused_swiglu_dataflow.hpp"  // the transport vocabulary shared with the writer
 #include "moe_fused_swiglu_common.hpp"    // the ONE definition of the mailbox word layout
 
+// Under HYB_NS this body is one pass of the hybrid op's merged kernel
+// (hybrid_routed_expert_ffn/device/kernels/hybrid_*.cpp); the namespace keeps the two passes apart.
+#ifdef HYB_NS
+namespace HYB_NS {
+#endif
+
 // Keep profiling source-compatible with the operation's detailed zones without depending on
 // kernel_lib's convenience wrapper. Ordinary profiler sweeps leave these off so stage-record
 // traffic does not alter the latency being measured.
@@ -1290,3 +1296,7 @@ void kernel_main() {
         }
     }
 }
+
+#ifdef HYB_NS
+}  // namespace HYB_NS
+#endif

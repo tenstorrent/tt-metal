@@ -17,10 +17,11 @@ namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_route
 
 using unified::RoutedExpertActivation;
 
-// The routed expert on the unified implementation, in ONE dispatch.
+// The routed expert in ONE dispatch, on both implementations.
 //
-// `hybrid_token_threshold` must be 0: this copy runs every expert on the unified half. The original op
-// also carries the fused half for experts at or below a positive threshold, and an overlap with combine.
+// `hybrid_token_threshold` is the model's measured split, applied per expert against the device-resident token
+// counts: at or below it an expert runs on moe_fused_swiglu, above it on the unified implementation. Zero leaves
+// every expert on the unified one. The original op also overlaps combine; this copy does not yet.
 ttnn::Tensor hybrid_routed_expert_moe(
     const ttnn::Tensor& dispatched_buffer,
     const ttnn::Tensor& expert_region_offsets,

@@ -34,6 +34,12 @@
 #include "moe_fused_swiglu_dataflow.hpp"  // the transport vocabulary shared with the reader
 #include "moe_fused_swiglu_common.hpp"    // the ONE definition of the mailbox word layout
 
+// Under HYB_NS this body is one pass of the hybrid op's merged kernel
+// (hybrid_routed_expert_ffn/device/kernels/hybrid_*.cpp); the namespace keeps the two passes apart.
+#ifdef HYB_NS
+namespace HYB_NS {
+#endif
+
 #ifdef MOE_FUSED_SWIGLU_STAGE_PROFILE
 #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
 #else
@@ -596,3 +602,7 @@ void kernel_main() {
         out_buf.pop_front(out_pending);
     }
 }
+
+#ifdef HYB_NS
+}  // namespace HYB_NS
+#endif
