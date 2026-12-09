@@ -208,3 +208,47 @@ Next run, in order (small reads only):
 4. Write the answer (draft above) and result.json `done`, cells cpu-blocks, device-blocks, first-jump, op-inside
    (as 'no single op' with the half that adds more), fix-named; `no_push`; `tp-commit --check`;
    `ttp obligation receipt o569` only if the deliverable is whole.
+
+## Run 6041, 01:25 EST 12-09: the attention path of job 350, settled from the dump and the code
+
+Compare (cmp1577.py, pid 2521505, started 01:03 EST) still ran at 01:22 EST: 136 of about 213 GB read at
+140 MB/s under blx04 load 58, so `post1577.rc` is expected about 01:35-01:45 EST and `local1577.rc` (queued
+behind it on the fasth3-cpu lock, about 51 GB to read) about 10 minutes after that. Nothing new to read yet.
+
+Settled meanwhile (tree 632e733c6260; lines read by `git show`, this run):
+- Job 350's mesh: `meta.json` says mesh [4, 8], tp [0, 4], sp [1, 8], dynamic_length false, logical_n 34892,
+  pad_to 36096. `use_exp_ring_sdpa` needs a sequence-parallel factor of 32 (attention_minimax_h3.py:325-333),
+  so on blx04 it is off: every block ran the ring joint SDPA (line 875). The run log agrees: it compiled
+  `ring_joint_sdpa`, `ring_joint_reader`, `ring_joint_writer` and no `exp_ring_*` kernel.
+- Arm O (`run1577.sh:48-50`) sets MINIMAX_H3_SDPA_MM_FIDELITY=hifi4, QKV and FF up at hifi4, AGMM accurate,
+  step cache, AdaLN precompute and prompt reuse off. The ring joint path honours the SDPA flag
+  (`matmul_math_fidelity` in the program config; ring_joint_sdpa_program_factory.cpp:2484-2487,
+  device_operation.cpp:1414-1415). So job 350's attention multiplies were already at HiFi4.
+- What no arm has changed in that kernel: `fp32_dest_acc_en=False`, hard-coded in `sdpa_compute_kernel_config`
+  (attention_minimax_h3.py:336-341). With it off the op runs its "streaming compute" path and keeps the QK^T
+  scores (`cb_qk_im`), the running softmax sums (`cb_sum_A/B`) and the other intermediates in bf16
+  (ring_joint_sdpa_program_factory.cpp:1904, 2526-2532: `sum_df`, `qk_im_df` = Float16_b); the softmax is
+  built up over K chunks and ring hops, each merge rounded to bf16. The comment there: fp32 sums are "so the
+  running softmax denominator doesn't lose precision with K-iter rounding".
+- The fp32 path is the op's "legacy path" and refuses (TT_FATAL / TT_ASSERT, same file 1906-1924; 
+  device_operation.cpp:631, 880): kv_stripe_split > 1, kv pad rotation (kv_actual_isl), a sharded joint with a
+  padded tail, latent-V (V sharing K's buffer), attention sinks; and `matmul_math_fidelity` itself needs the
+  streaming path (2485). So fp32 accumulation is NOT a one-line switch: the fix task first reads which of
+  these our H3 call uses (attention_minimax_h3.py:875-893, `_ring_sdpa_program_config`), and if the legacy
+  path cannot take our call, the change is in the kernel: fp32 for `cb_sum_A/B` and `cb_qk_im` on the
+  streaming path (L1 room: those two CBs double).
+- Feed-forward half, if local-table.md blames it instead: the up matmul has the SwiGLU fused in
+  (feedforward.py:267-304, linear.py:103-163) and both FF configs carry `math_approx_mode=True`
+  (transformer_block_minimax_h3.py:185-197), also hard-coded; arm O raised only its multiplier fidelity.
+  Candidate there: the fused SwiGLU's sigmoid in approx mode against the authors' exact SiLU.
+- Cost records: only LoFi against HiFi2 on the ring SDPA (about 358 ms a step, 12-13 % a clip on 10Eros;
+  ltx-rt 837397d5d01). No record of fp32 accumulation in the SDPA kernel or of approx mode off in the FF on
+  any request: cost 'not known'.
+- Caveat for the answer: the rise from device block 21 on can be the late blocks' own error or their gain on
+  the 2-3 % that entered in block 0 (0.58 -> 2.14 %) and stayed flat for 20 blocks. The tables cannot tell
+  these apart (the device's attention input already differs); only the replay can (authors' single block in
+  float32 on the device's own block input, existing dumps, on a yyz2 CPU host). The hidden stream's 39 % at
+  block 38 against about 11 % at the velocity says the last blocks and the output projection drop part of it.
+
+Next run: step 1-4 of the section above ("what the next run does") unchanged; in the answer, point (3) and
+the first lever come from this section, picked by which half local-table.md blames.
