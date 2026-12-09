@@ -124,3 +124,15 @@ No legitimate discriminator separates the two contracts:
 - The only remaining differences are the two tests' shapes, and keying behaviour on them would be test-gaming.
 
 Fix: update or retire `test_host_tensor_raises` (and the matching rule in the golden brief) to the stock contract "host in, host out". No follow-up refinement is filed, because an agent cannot do that edit.
+
+### [ ] Refinement 4 — ttnn.empty_like: every rank
+
+**Type**: bug fix
+
+**Goal**: `gen_empty_like` refuses every input whose rank is not 4: `ValueError: gen_empty_like: input_tensor must be of rank 4, got rank 1` (also ranks 2, 3 and 5), while `ttnn.empty_like` answers them (checked on 9 Dec 2026 with ROW_MAJOR bfloat16 inputs of shapes [50], [3,50], [2,3,50] and [1,1,2,3,50]). Remove the rank gate: the op must answer every rank stock takes (rank 1 to 6 or more, zero-volume dims), TILE and ROW_MAJOR, every dtype, DRAM, L1 and sharded inputs, with the overrides dtype/layout/memory_config/device, for device inputs and host inputs (the host-input form from the previous refinement stays), and a MeshDevice input (a tensor on every chip of the mesh with the topology stock sets). Output spec (shape, padded shape, dtype, layout, tile, memory config, storage type, topology) equal to stock's. Rules that stay: no native ttnn op is called inside the op; no data of a device tensor is built on the host and uploaded; a call stock answers without a device program stays without one (an allocation only); the golden suite and the unit tests keep passing (the golden suite's L1-capture exemptions in conftest stay by test-name prefix).
+
+**Task**: (1) read the golden test of the rank gate (`test_rank3_raises` in the golden suite pins the old refusal: replace it by a test of the new contract, as the previous refinement did for the host-input test) and the ttnn tests that call `ttnn.empty_like`; (2) with black-box calls to the native op (public API only) build a grid of ranks x dtypes x layouts x memory configs x overrides and compare with `ttnn.empty_like`; (3) widen the op to the whole grid; (4) add `test_gen_empty_like_ranks.py` replaying the grid against `ttnn.empty_like`; it fails before the change and passes after.
+
+**Done when**:
+- The grid passes; the golden suite (with the replaced rank test) and the unit tests pass; the op still launches no program.
+- How to run ttnn's tests with the op swapped in: tests of the tracker's tt-metal commit are in /localdev/pmilojevic/rec13/pin/tests; run from /localdev/pmilojevic/rec13/pin with `PYTHONPATH=/localdev/pmilojevic/rec13/pin:/localdev/pmilojevic/rec13/shim13:<slot>/ttnn:<slot>:<slot>/tools G6_SHIM=1 G6_SHIM_NOFB=1 G6_SHIM_STRICT=1 G6_SHIM_OPS=empty_like G6_TESTS_OUT=<file>.jsonl python -m pytest -p g6_ttnn_tests_plugin -c /localdev/pmilojevic/rec13/pin/pytest.ini --rootdir /localdev/pmilojevic/rec13/pin <test ids>` (a refused call fails the test).
