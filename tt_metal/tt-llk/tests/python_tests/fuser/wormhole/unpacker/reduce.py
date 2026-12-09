@@ -12,8 +12,7 @@ from fuser.golden.unpack.unpack import unpack_golden
 from fuser.indexing import InvocationGranularity
 from fuser.l1_operation import L1Operation
 from helpers.llk_params import ReduceDimension, ReducePool
-
-MAX_NUM_FACES = 4
+from helpers.tile_constants import MAX_NUM_FACES
 
 
 class ReduceUnpacker(Unpacker):
