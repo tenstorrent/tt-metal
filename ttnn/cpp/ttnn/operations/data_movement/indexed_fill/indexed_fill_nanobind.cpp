@@ -50,10 +50,10 @@ void bind_indexed_fill(nb::module_& mod) {
                 and is skipped. If an index appears more than once, the slice of ``input_tensor_b`` listed last wins.
 
                 Filling along the last dim of a ROW_MAJOR input, or one of the last two dims of a TILE input, permutes
-                both inputs so that ``dim`` comes first, and permutes the result back. On the last dim, this turns NaN
-                into infinity and ``-0.0`` into ``0.0`` for ``BFLOAT16``
-                (https://github.com/tenstorrent/tt-metal/issues/67719), and rounds ``BFLOAT8_B`` and ``BFLOAT4_B``
-                values again into new blocks, so they can differ from the input's.
+                both inputs so that ``dim`` comes first, and permutes the result back. On the last dim, this rounds
+                ``BFLOAT8_B`` and ``BFLOAT4_B`` values again into new blocks, so they can differ from the input's. On
+                Quasar, ``BFLOAT16`` values must also not be NaN there, and ``-0.0`` can come out as ``0.0``
+                (https://github.com/tenstorrent/tt-metal/issues/67719).
 
             Memory Support:
                 - Interleaved: DRAM and L1. ``input_tensor_a``, ``input_tensor_b`` and the output can each use a different buffer type

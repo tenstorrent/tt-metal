@@ -132,10 +132,16 @@ void online_softmax_merge(
     //    into an FP32 Dest (bf16 -> FP32 is exact) and the output takes the accumulator's FP32
     //    dtype, so the whole combine stays FP32 without a separate typecast. The FP32
     //    accumulator matters: backward consumes the saved O in u = rowsum(dO * O).
-    //    lerp is not overflow-safe: it forms O_i - O, which overflows FP32 once |O| and |O_i|
-    //    approach FLT_MAX/2, even with both finite (NaN at w = 0). Tracked in
-    //    https://github.com/tenstorrent/tt-metal/issues/65873.
-    output_accum = ttnn::lerp(output_accum, step_output, new_weight);
+    //    w is in [0, 1], so fast_interpolate applies. On Blackhole it evaluates (O - w * O) + w * O_i,
+    //    which cannot overflow for finite O and O_i, and returns O and O_i bit-exact at w = 0 (a
+    //    skipped step) and w = 1 (the first merge). Other architectures ignore the flag.
+    output_accum = ttnn::lerp(
+        output_accum,
+        step_output,
+        new_weight,
+        /*memory_config=*/std::nullopt,
+        /*output=*/std::nullopt,
+        /*fast_interpolate=*/true);
     running_lse = std::move(new_lse);
 }
 
