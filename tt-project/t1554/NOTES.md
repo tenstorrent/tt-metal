@@ -66,12 +66,12 @@ Run 5903 started 2026-12-08 19:52 EST.
   TABLE.txt (both copies) and PROPOSAL.md; check note 1 (492163c2585f9f74) was filed; obligation receipt;
   result.json with cells sulphur-now, term-split, sulphur-note.
 
-## 20:49-20:56 EST 12-08: after the blx04 reboot (booted 20:43 EST), run 5925 (light wake)
+## 20:49-20:51 EST 12-08: after the blx04 reboot (booted 20:43 EST), run 5925 (light wake)
 
 - The reboot cut `split1554c` short on its 6th try (every try exit 75: the other tenant's device test, pid 915578,
-  still has a chip open on yyz2-c31u02; `fasth3-score-bean up` exits 75 at 20:52 EST). Still 1 of 9 scored
+  still has a chip open on yyz2-c31u02; `fasth3-score-bean up` exits 75 at 20:49 EST). Still 1 of 9 scored
   (S seed 43); no other split number exists; RULE-1554.txt unchanged.
-- Relaunched 20:54 EST as detach `split1554d` (run folder 5925), the same call, `--resumable --retry 40
+- Relaunched 20:49 EST as detach `split1554d` (run folder 5925), the same call, `--resumable --retry 40
   --retry-rc 75 --retry-delay 180`. retry_when:
   `ttp detach --check tt-project/state/runs/5925/split1554d.rc`.
 - Note 1 to sulphur (492163c2585f9f74) is still queued behind the hourly limit (`ttp note --status`).
