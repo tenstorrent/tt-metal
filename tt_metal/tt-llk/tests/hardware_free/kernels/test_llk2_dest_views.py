@@ -53,8 +53,12 @@ _MUST_NOT_COMPILE = {
     2: "tiles<N>: N is from 1 to the tensor's tile count",
     3: "tiles<N, I0>(t): I0 + N is past the tensor's last tile",
     4: "tiles<N>(t, i) is a run of tiles of a Dest tensor",
-    5: "Not ported: a Dest view with a run-time length",
-    6: "a view of a Dest tensor with a run-time size: not ported",
+    5: "Not ported: a run-time number of tile columns of several tile rows",
+    6: "Not ported: several tile rows (the tiles it holds",
+    7: "one run-time size per tensor",
+    8: "Not ported: a view across the other dim",
+    9: "narrow_up_to: the length's bound is from 1 to the tensor's size along the dim",
+    10: "a view of a tensor with a run-time size: not ported",
 }
 
 

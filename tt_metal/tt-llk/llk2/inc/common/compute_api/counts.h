@@ -82,6 +82,12 @@ inline __attribute__((always_inline)) auto result_of(const Tensor<Dst, RD>& acc,
     constexpr bool cols_at_run_time = W.cols_from != CountSource::Fixed;
     if constexpr (!rows_at_run_time && !cols_at_run_time)
     {
+        // A fixed-size op writes its whole Dest tensor: into a Dest tensor holding a count (a view with a run-time
+        // length, tensor.h) it would write the bound's tiles, past the count.
+        static_assert(
+            !has_runtime_size(D),
+            "an op of a compile-time size writes a Dest tensor of that size, not one holding a run-time count (a view with a run-time length): give the "
+            "op inputs of the same run-time size");
         return as_owned<T, E>(acc);
     }
     else

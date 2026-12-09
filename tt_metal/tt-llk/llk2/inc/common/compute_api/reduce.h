@@ -71,6 +71,10 @@ inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const
     static_assert(
         equal(r.config.result.shape.sizes, Dst.shape.sizes) && r.config.result.format == Dst.format,
         "acc must be one tile per tile row of in ([32 R, 32]) in the kernel's Dest format");
+    static_assert(
+        !has_runtime_size(D),
+        "reduce writes one tile per tile row of in, a compile-time count: acc is not a Dest tensor holding a run-time count (a view with a run-time "
+        "length)");
 
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, A>();
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, B>();
