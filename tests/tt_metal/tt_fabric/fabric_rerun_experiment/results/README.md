@@ -202,8 +202,8 @@ what the rerun with no reset did:
 | E1 Ctrl-C with both meshes open after traffic | router kernel running on 212, 172 in the firmware loop | "Timed out while waiting for active ethernet core 25-25 to become active again. Try resetting the board" on chips 16, 17 (c10u02) and 25 (c10u08); 316 of 320 came back, 4 still in the router kernel | **needs a reset** |
 | E5 the PRRTE daemon on c10u08 killed, 5 s after both opened | the same as E1 | the same four cores, the same message | **needs a reset** |
 | E6 every rank and prterun SIGKILLed at once | the same as E1 | the same four cores, the same message | **needs a reset** |
-| E3 SIGKILL rank 1 | not a kill: the driver's ssh found nothing and the trigger fired 60 s late (fixed: kills through `srun` in the allocation, the trigger polled twice a second); queued again | | invalid |
-| E2 rank 1 raises | not a raise: its 180 s job timeout fired during the cold open (timeouts raised; queued again) | | invalid |
+| E3 SIGKILL rank 1 (c08 pair, 9 December) | the kill fired (rank exit 137, 323 s in, both opens done); routers left running as after E1 | "Timed out while waiting for active ethernet core 25-25" on device 16 (rank 0) and device 24 (rank 1), "Try resetting the board" | **needs a reset** |
+| E2 rank 1 raises (c08 pair, 9 December) | rank 1's `finally` closed its mesh before the exception ended it; rank 0 passed; tt-run exit 1 in 341 s; all cores at base | opened on both ranks in 42 s with no reset, census flat | **comes back** (R5, R6) |
 
 The three real bad endings have one signature: the routers are left running on the same 212 channels per host,
 and the next open brings all but the same four cores back (chips 16, 17 and 24 core 25-25 on c10u02, chip 25
@@ -237,42 +237,118 @@ are still sending into, so those senders sit in a transmit-queue wait forever.
 
 ### Repeats, with the rule "a cell that failed even once is a failure" (2026-12-08)
 
+#### Jobs 266461 to 266464: the third pair, c08u02/c08u08 (9 December)
+
+One cell per job, a fresh `recover-hosts` before each (all four passed), the chain that won a five-pair race
+after the 120-C pod3 pair failed validation on a dead cross-host cable (c04u02 tray 3 port 8 to c04u08 tray 4
+port 8). E3's kill fired this time (srun inside the allocation); E2's job clock was long enough for the cold open.
+
+- **E3-kill-rank**: the rerun fails like every other kill: "Timed out while waiting for active ethernet core
+  25-25" on device 16 (c08u02) and device 24 (c08u08), "Try resetting the board".
+- **E2-raise**: the raise did not hang the job (341 s; rank 0 passed, rank 1's `finally` closed its mesh before
+  the exception); the rerun opened on both ranks in 42 s with no reset, census flat: **pass**.
+- **S1-flood-all-tracked**: the close is a serial wait, not a hang. After the 30 s operation timeout threw
+  ("device unrecoverable"), `MeshDevice::close` waited 30 s for the dispatch cores (15-3, 15-2) of each of the
+  32 chips in turn, so a host needs 32 x 30 s = 16 min to close; tt-run's 900 s job clock cut it at chip 17.
+  The mesh close never stops the workload it waits for. Verdict FAIL; rerun with a 25 min clock queued.
+- **S6-soak**: 24.5 min of cross-host traffic, close, rerun with no reset, 18.7 min more, close: R5 holds, no
+  retrain, no CRC. R6 fails: uncorrected codewords on all 16 cross-host channels of **both** hosts during both
+  runs (c08u02 3,641 then 8,871; c08u08 509 then 20,186), link quality under sustained load on a pair that
+  passed validation, not a teardown effect.
+
+#### Job 266461
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `6052dd68fa0`.
+
+| validation before | result |
+|---|---|
+| E3 | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| E3-kill-rank | W3 | kill_rank | exit 137 in 323.4s, ranks []; open r0 309.4s, r1 305.5s | exit 1 in 78.2s, ranks []; **Try resetting the board** | bh-glx-120-c08u08: 2 ch uncorr FEC, shm +33; bh-glx-120-c08u02: shm +33 | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ❌ | ❌ | rerun failed (expected to fail) |
+
+#### Job 266462
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `6052dd68fa0`.
+
+| validation before | result |
+|---|---|
+| E2 | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| E2-raise | W3 | none | exit 1 in 341.3s, ranks [0]; open r0 319.6s, r1 317.6s, close skew 0.00s | exit 0 in 41.7s, ranks [0, 1]; open r0 22.5s, r1 20.5s, close skew 0.03s | bh-glx-120-c08u08: shm +33; bh-glx-120-c08u02: shm +33 | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass (expected to fail) |
+
+#### Job 266463
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `6052dd68fa0`.
+
+| validation before | result |
+|---|---|
+| S1b | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| S1-flood-all-tracked | W4 | none | exit 241 in 904.4s, ranks [] | not run | bh-glx-120-c08u08: 16 ch uncorr FEC, shm +33; bh-glx-120-c08u02: 2 ch uncorr FEC, shm +33 | · | · | · | clean run failed |
+
+#### Job 266464
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `6052dd68fa0`.
+
+| validation before | result |
+|---|---|
+| S6 | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| S6-soak | W2soak | none | exit 0 in 1468.4s, ranks [0, 1] | exit 0 in 1121.7s, ranks [0, 1] | bh-glx-120-c08u08: 16 ch uncorr FEC, shm +33; bh-glx-120-c08u02: 16 ch uncorr FEC, shm +33 | bh-glx-120-c08u08: 18 ch uncorr FEC; bh-glx-120-c08u02: 16 ch uncorr FEC | ✅ | ❌ | link counters moved |
+
 Every ending and the close-under-load cells again, each repeat its own job with a fresh validation
-(`aggregate_cells.py`; invalid runs are the ones where the ending never fired or the senders shared a router):
+(`aggregate_cells.py`; invalid runs are the ones where the ending never fired, the job clock cut the cold open, the senders shared a router, or the driver cut the rerun):
 
 | cell | runs | result | per run (job: verdict) |
 |---|---|---|---|
 | E4-job-timeout | 0 of 3 passed | **FAIL** (expected to fail on main) | 262772: link counters moved; 262868: rerun failed; 263034: rerun failed |
-| E1-ctrl-c | 0 of 2 passed | **FAIL** (expected to fail on main) | 262773: rerun failed; 263031: rerun failed |
-| E3-kill-rank | 0 of 0 passed | not run (expected to fail on main) | 262774: invalid |
-| E5-kill-daemon | 0 of 3 passed | **FAIL** (expected to fail on main) | 262775: rerun failed; 262898: rerun failed; 263032: rerun failed |
-| E6-kill-all | 0 of 2 passed | **FAIL** (expected to fail on main) | 262776: rerun failed; 263033: rerun failed |
-| E2-raise | 0 of 0 passed | not run (expected to fail on main) | 262777: invalid; 262907: invalid |
+| E1-ctrl-c | 0 of 3 passed | **FAIL** (expected to fail on main) | 262773: rerun failed; 263031: rerun failed; 263037: rerun failed |
+| E3-kill-rank | 0 of 1 passed | **FAIL** (expected to fail on main) | 262774: invalid; 266461: rerun failed |
+| E5-kill-daemon | 0 of 4 passed | **FAIL** (expected to fail on main) | 262775: rerun failed; 262898: rerun failed; 263032: rerun failed; 263038: rerun failed |
+| E6-kill-all | 0 of 3 passed | **FAIL** (expected to fail on main) | 262776: rerun failed; 263033: rerun failed; 263039: rerun failed |
+| E2-raise | 1 of 1 passed | pass (expected to fail on main) | 262777: invalid; 262907: invalid; 266462: pass |
 | S1-flood-all | 1 of 1 passed | pass | 262778: invalid; 262937: pass |
-| S1-flood-all-tracked | 0 of 0 passed | not run | 262779: invalid; 262938: invalid |
+| S1-flood-all-tracked | 0 of 1 passed | **FAIL** | 262779: invalid; 262938: invalid; 266463: clean run failed |
 | S2-flood-remote | 0 of 1 passed | **FAIL** | 262780: invalid; 262939: link counters moved |
 | S2-flood-remote-oneway | 1 of 1 passed | pass | 262781: invalid; 262940: pass |
-| S4-connect-no-close | 2 of 2 passed | pass | 262782: pass; 263035: pass |
-| S4-close-after-term | 1 of 2 passed | **FAIL** | 262783: pass; 263036: link counters moved |
-| S6-soak | 0 of 0 passed | not run | 262784: invalid |
+| S4-connect-no-close | 3 of 3 passed | pass | 262782: pass; 263035: pass; 263041: pass |
+| S4-close-after-term | 1 of 3 passed | **FAIL** | 262783: pass; 263036: link counters moved; 263042: link counters moved |
+| S6-soak | 0 of 1 passed | **FAIL** | 262784: invalid; 266464: link counters moved |
 
 
 What the repeats settle:
 
-- **Every bad ending with routers running fails the same way, every time**: E1 (2 of 2), E5 (3 of 3), E6 (2 of 2)
-  and E4 under traffic (2 of 2) all leave the router kernel on 212 channels per host and the next open throws
-  "Try resetting the board" on a few Ethernet cores near chips 16, 17, 24 (c10u02) and 25 (c10u08). Not luck.
+- **Every bad ending with routers running fails the same way, every time, on both pairs**: E1 (3 of 3), E5 (4 of 4),
+  E6 (3 of 3), E4 under traffic (3 of 3) and E3, one rank SIGKILLed (1 of 1), all leave the router kernel on 212
+  channels per host and the next open throws "Try resetting the board" on a few Ethernet cores near chips 16, 17,
+  24 (c10u02), 25 (c10u08), and devices 16 and 24 core 25-25 on the c08 pair. Not luck.
 - **E4 during init** (the one that came back) is the exception that proves it: nothing was running, so the open's
   own cleanup sufficed.
 - **E2, a raise that still reaches the close**: rank 1's `finally` closed its mesh (0.13 s) before the exception
   ended the process, rank 0 finished and closed, tt-run ended the job with exit 1, and every core was at base on
-  both hosts. From the device's side it is a clean exit; its rerun was skipped by a driver gap and is queued.
+  both hosts. From the device's side it is a clean exit, and on the c08 pair its rerun opened in 42 s with no reset (1 of 1).
 - **The close under load**: the full intra-mesh flood (S1, 900 M packets in 5 s, close 0.02 s under it), the
   one-way cross-host flood and the connection left open (S4a, 2 of 2) pass; S2 both ways and S4b's second run
   are failures under the rule for single-digit uncorrected-FEC counts on c10u08's chip 3 and chip 19 channels,
   which appear in unrelated cells and point at marginal links on that host rather than at the close.
-- Still to run: the third round of the endings, the resized soak (its first run was clean, its rerun was cut by
-  the driver's clock, fixed), E3 with the fixed kill, E2's rerun, the tracked flood with one program per chip.
+- **The tracked flood** (S1 tracked) found that a close after an operation timeout waits the timeout once per chip,
+  serially, and never stops the workload: 16 min per 32-chip host. FAIL under the rule; a 25 min clock is queued.
+- **The soak** passes R5 (43 min of traffic across a close and a reset-free rerun) and fails R6 on uncorrected
+  codewords on the cross-host channels of both hosts: sustained-load link quality, to be repeated on another pair.
+- Queued on the c08 pair (jobs 266637 to 266647): S0, S5, S2 both ways, S4b, S1 tracked with the long clock, E2 and
+  E3 twice each, so that every verdict rests on a clean pair and three repeats.
 
 Per-cell logs and censuses: `/data/rsong/jobs/fabric_rerun/job-<id>/campaign/<cell>/` (`run.log`, `rerun.log`,
 `C0/ C1/ C2/` censuses per host), `campaign-summary.json` per job; `build_campaign_report.py` renders the tables.

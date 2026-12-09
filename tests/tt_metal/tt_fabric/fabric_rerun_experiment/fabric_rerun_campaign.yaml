@@ -39,7 +39,7 @@ cells:
   # dispatch, which the forced launch needs): the close reaches the fabric teardown with the senders running. Tracked: the close waits for the cores, bounded
   # by the 30 s operation timeout (S8 meets S1).
   - {id: S1-flood-all, group: S1, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: flood_all, TT_METAL_SLOW_DISPATCH_MODE: "1"}}
-  - {id: S1-flood-all-tracked, group: S1b, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: flood_all, TT_FABRIC_CLOSE_STRESS_LAUNCH: tracked, TT_METAL_OPERATION_TIMEOUT_SECONDS: "30"}}
+  - {id: S1-flood-all-tracked, group: S1b, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: flood_all, TT_FABRIC_CLOSE_STRESS_LAUNCH: tracked, TT_METAL_OPERATION_TIMEOUT_SECONDS: "30"}, job_timeout: 1500, wall_s: 1800}
   - {id: S2-flood-remote, group: S2, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: flood_remote, TT_METAL_SLOW_DISPATCH_MODE: "1"}}
   - {id: S2-flood-remote-oneway, group: S2b, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: flood_remote_oneway, TT_METAL_SLOW_DISPATCH_MODE: "1"}}
   - {id: S4-connect-no-close, group: S4, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: connect_no_close, TT_METAL_SLOW_DISPATCH_MODE: "1"}}
