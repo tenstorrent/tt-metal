@@ -163,7 +163,7 @@ result = {
         f"{s5[:12]} (5 s) and {sx[:12]} (4, 6, 8 s), each landed by this task's own ttp push with its landed note and its "
         f"note to sulphur. 15 s 1344x768 (seed 44's last frame 1.081), portrait (12 of 12) and square (12 of 12) miss line 1 "
         f"and did not land; their commits stay on the task branch and three follow-ups carry the fix or the decision. Luma "
-        f"planes are byte-equal on 39 of 39 pairs. No default-on change is left over: the two landed commits are the default-on change."
+        f"planes are byte-equal on 39 of 39 pairs. No default-on change is left over: the two landed commits are the default-on change. The hand-off check's scan findings are all in the task's notes folder tt-project/t1520/ (no_push) and are answered in `handoff_check_answer`."
     ),
     "message": message,
     "cells": ["5s", "15s", "portrait", "square"],
