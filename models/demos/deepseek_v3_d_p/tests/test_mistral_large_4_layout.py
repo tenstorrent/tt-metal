@@ -187,13 +187,16 @@ def test_the_kv_of_more_users_is_the_kv_of_one_times_the_users():
 @pytest.mark.parametrize(
     "split, max_users",
     [
-        # Stage 0 carries the embedding, so no stage of its layout fits fewer users.
-        pytest.param([(0, 36), (36, 36)], [5, 5], id="one-galaxy-2x36"),
+        # Stage 0 carries the embedding, so no stage of its layout fits fewer users. The KVPE cache's bf16 export copy
+        # (decode's rows, tt_metal_tracker-5nmd.2.14) costs 3 of the 5 user slots the scaled-FP8 cache alone leaves.
+        pytest.param([(0, 36), (36, 36)], [2, 2], id="one-galaxy-2x36"),
     ],
 )
 def test_users_that_fit_each_stage_at_the_1m_window(split, max_users):
     got = [
-        stage_dram(ML4, _params(first, count), MlaKvCacheFormat.SCALED_FP8, 8).max_users(BLACKHOLE_DRAM.bytes_per_bank)
+        stage_dram(
+            ML4, _params(first, count), MlaKvCacheFormat.SCALED_FP8, 8, export_format=MlaKvCacheFormat.BF16_RM
+        ).max_users(BLACKHOLE_DRAM.bytes_per_bank)
         for first, count in split
     ]
     assert got == max_users
@@ -204,9 +207,9 @@ def test_users_that_fit_each_stage_at_the_1m_window(split, max_users):
     "first, count, overrides, message",
     [
         pytest.param(
-            0, 36, dict(num_users=6), "for 6 user slot\\(s\\) .* predicted to fit 5 user slot", id="2x36-6-users"
+            0, 36, dict(num_users=3), "for 3 user slot\\(s\\) .* predicted to fit 2 user slot", id="2x36-3-users"
         ),
-        pytest.param(36, 36, dict(num_users=6), "predicted to fit 5 user slot", id="2x36-stage1-6-users"),
+        pytest.param(36, 36, dict(num_users=3), "predicted to fit 2 user slot", id="2x36-stage1-3-users"),
         pytest.param(
             0, 36, dict(chunk_size=5120), "measured at chunks up to 2560 tokens", id="chunk-larger-than-measured"
         ),

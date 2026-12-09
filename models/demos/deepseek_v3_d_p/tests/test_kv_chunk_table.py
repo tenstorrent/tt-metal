@@ -359,3 +359,84 @@ def test_kimi_k3_kda_slab_must_match_the_geometry(
         re.escape(f"slab holds (24, 128, 128) per layer but the geometry stores ({stored_heads}, 128, 128)"),
     ):
         build(stored_heads=24)
+
+
+def test_mistral_large_4_table_publishes_72_bf16_export_rows(tmp_path, monkeypatch):
+    """Mistral Large 4's KV table (tt_metal_tracker-5nmd.2.14), as its runtime builds it over the two 36-layer 4x4
+    stages: config 00 publishes the KVPE cache's bf16 export copy (decode's 32 x 576 bf16 row-major chunk, 36,864 B)
+    on 72 rows, one per decode layer, and each KV-sharing consumer's row is layer 35's rows (decode's mirrors), on the
+    first stage's chips; every KV owner keeps rows of its own on its own stage."""
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
+    from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    hf_config = mistral_large_4_hf_config()
+    stage = SimpleNamespace(mesh=(4, 4), sp_axis=0, chunk=2560)
+    monkeypatch.setattr(kv_chunk_table, "is_tp_deduped_kv_cache", lambda *_: True)  # ML4 TP-dedups its caches
+    monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
+
+    def page_cache(width, dtype, page, base):
+        return SimpleNamespace(
+            shape=(1, 1, 32, width),
+            dtype=dtype,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            buffer_aligned_page_size=lambda: page,
+            buffer_address=lambda: base,
+        )
+
+    export = SimpleNamespace(storage=page_cache(576, ttnn.bfloat16, 1152, 0x1000_0000))
+    kvpe = SimpleNamespace(storage=page_cache(704, ttnn.fp8_e4m3, 704, 0x5000_0000), export=export, migrated=export)
+    index = SimpleNamespace(shape=(1, 1, 32, 128), dtype=ttnn.bfloat8_b, buffer_address=lambda: 0x2000_0000)
+    full = [full_indexer_rank(hf_config, layer) for layer in (0, 36, 72)]
+    stage_layouts = [
+        [_k31_stage(stage, 0, 0, 36, 0x1000_0000), _k31_stage(stage, 1, 36, 36, 0x1800_0000)],
+        [
+            _k31_stage(stage, 0, full[0], full[1] - full[0], 0x2000_0000),
+            _k31_stage(stage, 1, full[1], full[2] - full[1], 0x2800_0000),
+        ],
+    ]
+    runtime = SimpleNamespace(
+        mesh_device=None,
+        hf_config=hf_config,
+        config=SimpleNamespace(
+            first_layer_idx=0,
+            num_layers=36,
+            max_seq_len=stage.chunk,
+            mesh_shape=stage.mesh,
+            sp_axis=0,
+            tp_axis=1,
+            num_users=1,
+            cache_num_users=1,
+            chunk_size=stage.chunk,
+            mtp_levels=0,
+            mtp_ack_levels=0,
+            is_last_rank=False,
+            dflash_enabled=False,
+        ),
+        kv_table_layer_rows=lambda _: None,
+    )
+    runtime._dflash_table_args = lambda *a: TtPrefillRuntime._dflash_table_args(runtime, *a)
+    path = TtPrefillRuntime.build_kv_chunk_table(
+        runtime, SimpleNamespace(kvpe=kvpe, index=index), str(tmp_path / "ml4.pb"), stage_layouts=stage_layouts
+    )
+    table = ttnn.experimental.disaggregation.import_from_protobuf_file(path)
+
+    assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01"]
+    cfg = table.config(0)
+    assert (cfg.num_layers, cfg.chunk_n_tokens, cfg.chunk_size_bytes) == (72, 32, 32 * 1152)
+    _, rows = _config_contents(table, 0)
+    runs = stage.chunk // 32
+    consumers = [layer for layer in range(72) if not kv_sharing.owns_kv(hf_config, layer)]
+    assert consumers == [39, 43, 47, 51, 55, 59, 63, 67, 71]
+    source_rows = rows[(35, 0)]
+    for layer in range(72):
+        locs = rows[(layer, 0)]
+        assert len(locs) == runs and all(size == 32 * 1152 for _, size, _ in locs), layer
+        if layer in consumers:
+            assert locs == source_rows, f"consumer {layer} is not published at layer 35's export rows"
+        elif layer != 35:
+            assert not set(locs) & set(source_rows), f"owner {layer} shares a chunk with layer 35"
+        # Owners on their own stage's chips (mesh id = stage rank); consumers on layer 35's, the first stage.
+        rank = 0 if layer < 36 or layer in consumers else 1
+        assert all(chips[0][0].startswith(f"FabricNodeId(M{rank},") for _, _, chips in locs), layer

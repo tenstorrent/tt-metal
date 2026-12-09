@@ -9,6 +9,7 @@ mistralai/Mistral-Large-4-1T-A52B), written out here by hand rather than recompu
 config's rules.
 """
 
+import dataclasses
 import json
 import os
 import re
@@ -327,9 +328,18 @@ def test_build_runtime_checks_the_binding(monkeypatch, expect_error):
 def test_each_stage_allocates_a_kvpe_slot_per_layer_and_an_index_slot_per_full_layer(monkeypatch):
     """The shared DSA allocation (allocate_dsa_kv_caches), in this model's own format: over the two 36-layer stages,
     one KVPE slot per layer (72, the nine layers that read layer 35's KV included: each writes the record into its own
-    slot) and one indexer-key slot per full-indexer layer (44: the consumers own an indexer)."""
+    slot), a bf16 export copy of it slot for slot (the rows decode imports) and one indexer-key slot per full-indexer
+    layer (44: the consumers own an indexer)."""
+
+    @dataclasses.dataclass(frozen=True)
+    class Cache:  # stands in for MlaKvCache: the allocation attaches the export copy with dataclasses.replace
+        format: MlaKvCacheFormat
+        export: object = None
+
     seen = []
-    monkeypatch.setattr(kv_cache_utils, "init_mla_kv_cache", lambda **kw: seen.append(("kvpe", kw)) or "kvpe")
+    monkeypatch.setattr(
+        kv_cache_utils, "init_mla_kv_cache", lambda **kw: seen.append(("kvpe", kw)) or Cache(kw["cache_format"])
+    )
     monkeypatch.setattr(kv_cache_utils, "init_kvpe_cache", lambda **kw: seen.append(("index", kw)) or "index")
     adapter = get_adapter("mistral_large_4")
     hf_config = adapter.load_hf_config()
@@ -338,9 +348,10 @@ def test_each_stage_allocates_a_kvpe_slot_per_layer_and_an_index_slot_per_full_l
         params = _params(first, count)
         seen.clear()
         caches = adapter.allocate_kv_cache(mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=params)
-        assert (caches.kvpe, caches.index) == ("kvpe", "index")
-        (_, kvpe), (_, index) = seen
-        assert kvpe["cache_format"] == MlaKvCacheFormat.SCALED_FP8
+        assert caches.kvpe == Cache(MlaKvCacheFormat.SCALED_FP8, export=Cache(MlaKvCacheFormat.BF16_RM))
+        assert caches.index == "index"
+        (_, kvpe), (_, export), (_, index) = seen
+        assert {**export, "cache_format": kvpe["cache_format"]} == kvpe
         assert index["kvpe_cache_head_dim"] == MistralLarge4Config.INDEX_HEAD_DIM
         for kw in (kvpe, index):
             assert (kw["tp_axis"], kw["sp_axis"], kw["num_users"]) == (params.tp_axis, params.sp_axis, params.num_users)

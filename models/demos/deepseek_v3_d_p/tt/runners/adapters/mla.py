@@ -19,6 +19,7 @@ diverge (e.g. Kimi's L1-small routing semaphores). A non-MLA architecture subcla
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
 from typing import Optional
@@ -134,6 +135,18 @@ class MLAPrefillAdapter(PrefillModelAdapter):
             )
         )
 
+    @property
+    def decode_kv_cache_format(self):
+        """The KVPE row format the decode side imports (its side of the migration contract), as an
+        ``MlaKvCacheFormat``; None when it imports prefill's own rows."""
+        return None
+
+    def kv_export_format(self, cache_format):
+        """The format of the export copy a prefill KVPE cache in ``cache_format`` carries for migration
+        (``MlaKvCache.export``): decode's format when it differs from prefill's, else None."""
+        decode_format = self.decode_kv_cache_format
+        return None if decode_format is None or decode_format == cache_format else decode_format
+
     def allocate_dsa_kv_caches(self, *, mesh_device, hf_config, params: PrefillRunParams) -> MlaKvCaches:
         """The caches of a sparse (DSA) MLA stage (GLM-5.3, Mistral Large 4), for their allocate_kv_cache. Two device
         caches, returned as a KvCaches tuple (the runner hands the whole tuple to every runtime call; the runtime
@@ -165,8 +178,8 @@ class MLAPrefillAdapter(PrefillModelAdapter):
         if params.mtp_levels:
             enable_mtp_indexer_slot(hf_config)
 
-        kvpe_cache = init_mla_kv_cache(
-            cache_format=self.resolve_sparse_kv_cache_format(params.sparse_kv_cache_format),
+        cache_format = self.resolve_sparse_kv_cache_format(params.sparse_kv_cache_format)
+        kvpe_args = dict(
             hf_config=hf_config,
             mesh_device=mesh_device,
             seq_len=params.max_seq_len,
@@ -177,6 +190,13 @@ class MLAPrefillAdapter(PrefillModelAdapter):
             tp_axis=kv_tp_axis,
             bank_aligned=True,
         )
+        kvpe_cache = init_mla_kv_cache(cache_format=cache_format, **kvpe_args)
+        export_format = self.kv_export_format(cache_format)
+        if export_format is not None:
+            # The rows as decode imports them, written beside the cache and published in the migration table.
+            kvpe_cache = dataclasses.replace(
+                kvpe_cache, export=init_mla_kv_cache(cache_format=export_format, **kvpe_args)
+            )
         first_full = full_indexer_rank(hf_config, params.first_layer_idx)
         num_index_layers = (
             full_indexer_rank(hf_config, params.first_layer_idx + params.num_layers + mtp_levels) - first_full
