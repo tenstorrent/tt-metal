@@ -152,16 +152,16 @@ void kernel_main() {
     compute_kernel_hw_startup(input_cb, input_cb, input_cb);
 
     CircularBuffer cb_input(input_cb);
-    CircularBuffer cb_stats_local(stats_local_cb);
-    CircularBuffer cb_stats_gathered(stats_gathered_cb);
+    DataflowBuffer cb_stats_local(stats_local_cb);
+    DataflowBuffer cb_stats_gathered(stats_gathered_cb);
     CircularBuffer cb_weight(weight_cb);
     CircularBuffer cb_bias(bias_cb);
-    CircularBuffer cb_reduce_scalar_sum(reduce_scalar_sum_cb);
-    CircularBuffer cb_reduce_scalar_avg(reduce_scalar_avg_cb);
+    DataflowBuffer cb_reduce_scalar_sum(reduce_scalar_sum_cb);
+    DataflowBuffer cb_reduce_scalar_avg(reduce_scalar_avg_cb);
     CircularBuffer cb_epsilon(epsilon_cb);
-    CircularBuffer cb_reduce_result(reduce_result_cb);
+    DataflowBuffer cb_reduce_result(reduce_result_cb);
     CircularBuffer cb_intermediate(intermediate_cb);
-    CircularBuffer cb_pre_intermediate(pre_intermediate_cb);
+    DataflowBuffer cb_pre_intermediate(pre_intermediate_cb);
     CircularBuffer cb_output(output_cb);
     CircularBuffer cb_transformation_mat(transformation_mat_cb);
     CircularBuffer cb_rope_cos(rope_cos_cb);
@@ -171,6 +171,7 @@ void kernel_main() {
     CircularBuffer cb_stats_transposed_gathered(stats_transposed_gathered_cb);
     // Aliases the packed-AG or the plain gathered CB, per stats_reduce_src_cb above.
     CircularBuffer cb_stats_reduce_src(stats_reduce_src_cb);
+    auto& cb_stats_dest = (is_tp_1 != 0) ? cb_stats_gathered : cb_stats_local;
 
     // One-time waits for reader-produced singletons.
     cb_reduce_scalar_sum.wait_front(1);
@@ -261,7 +262,11 @@ void kernel_main() {
                         ReduceDim::REDUCE_ROW,
                         pre_intermediate_cb,
                         reduce_scalar_sum_cb,
-                        stats_dest_cb>(compute_kernel_lib::ReduceInputBlockShape::single());
+                        stats_dest_cb>(
+                        cb_pre_intermediate,
+                        cb_reduce_scalar_sum,
+                        cb_stats_dest,
+                        compute_kernel_lib::ReduceInputBlockShape::single());
                 }
             } else {
                 uint32_t input_tiles_waited = 0;
@@ -319,7 +324,11 @@ void kernel_main() {
                             ReduceDim::REDUCE_ROW,
                             pre_intermediate_cb,
                             reduce_scalar_sum_cb,
-                            stats_dest_cb>(compute_kernel_lib::ReduceInputBlockShape::single());
+                            stats_dest_cb>(
+                            cb_pre_intermediate,
+                            cb_reduce_scalar_sum,
+                            cb_stats_dest,
+                            compute_kernel_lib::ReduceInputBlockShape::single());
                     }
                 }
             }
@@ -398,6 +407,9 @@ void kernel_main() {
                                     stats_gathered_cb,
                                     reduce_scalar_avg_cb,
                                     reduce_result_cb>(
+                                    cb_stats_gathered,
+                                    cb_reduce_scalar_avg,
+                                    cb_reduce_result,
                                     compute_kernel_lib::ReduceInputBlockShape::single(),
                                     compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
                                     compute_kernel_lib::NoAccumulation{},
@@ -496,6 +508,9 @@ void kernel_main() {
                                     stats_gathered_cb,
                                     reduce_scalar_avg_cb,
                                     reduce_result_cb>(
+                                    cb_stats_gathered,
+                                    cb_reduce_scalar_avg,
+                                    cb_reduce_result,
                                     compute_kernel_lib::ReduceInputBlockShape::row(stats_tiles_cols),
                                     compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
                                     compute_kernel_lib::NoAccumulation{},

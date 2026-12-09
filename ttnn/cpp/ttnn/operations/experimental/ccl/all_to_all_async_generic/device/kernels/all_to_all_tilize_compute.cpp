@@ -23,6 +23,8 @@ void kernel_main() {
     if (num_ranges == 0) {
         return;
     }
+    DataflowBuffer dfb_rows(rows_cb);
+    DataflowBuffer dfb_packet(packet_cb);
     compute_kernel_hw_startup(rows_cb, packet_cb);
     for (uint32_t range = 0; range < num_ranges; ++range) {
         const uint32_t tile_rows = get_arg_val<uint32_t>(1 + range);
@@ -33,11 +35,11 @@ void kernel_main() {
             compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
             compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
             compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure,
-            compute_kernel_lib::tilize_config::Fp32Mode::Fast>(tile_rows);
+            compute_kernel_lib::tilize_config::Fp32Mode::Fast>(dfb_rows, dfb_packet, tile_rows);
         const uint32_t pad_tiles = range_pad_tiles(tile_rows * tiles_per_row, range_align_tiles);
         if (pad_tiles > 0) {
-            cb_reserve_back(packet_cb, pad_tiles);
-            cb_push_back(packet_cb, pad_tiles);
+            dfb_packet.reserve_back(pad_tiles);
+            dfb_packet.push_back(pad_tiles);
         }
     }
 }

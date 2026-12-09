@@ -5,6 +5,7 @@
 #define BCAST_LLKOP EltwiseBinaryType::ELWMUL
 #define BCAST_DIM BroadcastType::COL
 
+#include <optional>
 #include "api/compute/reduce.h"
 #include "api/compute/bcast.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -83,6 +84,20 @@ void kernel_main() {
     CircularBuffer cb_scaler_obj(cb_scaler);
     CircularBuffer cb_ex_partial2_obj(cb_ex_partial2);
     CircularBuffer cb_signaling(signaling_cb);
+    std::optional<DataflowBufferAnyPattern> cb_ex_external2_obj;
+    std::optional<DataflowBufferAnyPattern> cb_scaler_global_obj;
+    std::optional<DataflowBufferAnyPattern> cb_to_allgather_writer_obj;
+    std::optional<DataflowBufferAnyPattern> cb_ex2_obj;
+    std::optional<DataflowBufferAnyPattern> post_cb_scaler_global_obj;
+    std::optional<DataflowBufferAnyPattern> cb_stats_dfb;
+    std::optional<DataflowBufferAnyPattern> cb_var_obj;
+    std::optional<DataflowBufferAnyPattern> cb_eps_obj;
+    std::optional<DataflowBufferAnyPattern> cb_stats_reduced_obj;
+    if constexpr (is_allgather_worker) {
+        cb_ex_external2_obj.emplace(cb_ex_external2);
+        cb_scaler_global_obj.emplace(cb_scaler_global);
+        post_cb_scaler_global_obj.emplace(post_cb_scaler_global);
+    }
 
     const uint32_t subblock_w = (block_w <= 2) ? subblock_w_volatile : subblock_w_const;
 
@@ -137,6 +152,7 @@ void kernel_main() {
     index_h_offset += block_w;
     reduce_uninit();
     cb_x2_obj.pop_front(num_tiles_per_block);
+    cb_scaler_obj.pop_front(1);
     cb_ex_partial2_obj.push_back(1);
 
     // global reduce, cb_ex <-- cb_ex_external2, cb_ex_partial2
@@ -150,6 +166,7 @@ void kernel_main() {
         const auto reduce_block = ckl::ReduceInputBlockShape::of(num_tiles_per_allgather_worker, num_blocks_reduce);
 
         if (!use_two_stage_reduce || is_second_stage_reader) {
+            cb_to_allgather_writer_obj.emplace(cb_to_allgather_writer);
             ckl::reduce<
                 PoolType::AVG,
                 ReduceDim::REDUCE_ROW,
@@ -157,8 +174,10 @@ void kernel_main() {
                 cb_scaler_global,
                 cb_to_allgather_writer,
                 ckl::ReduceInputPolicy::WaitAndPopPerTile,
-                ckl::ReduceDataFormatReconfigMode::INPUT>(reduce_block);
+                ckl::ReduceDataFormatReconfigMode::INPUT>(
+                *cb_ex_external2_obj, *cb_scaler_global_obj, *cb_to_allgather_writer_obj, reduce_block);
         } else {
+            cb_ex2_obj.emplace(cb_ex2);
             ckl::reduce<
                 PoolType::AVG,
                 ReduceDim::REDUCE_ROW,
@@ -166,8 +185,10 @@ void kernel_main() {
                 cb_scaler_global,
                 cb_ex2,
                 ckl::ReduceInputPolicy::WaitAndPopPerTile,
-                ckl::ReduceDataFormatReconfigMode::INPUT>(reduce_block);
+                ckl::ReduceDataFormatReconfigMode::INPUT>(
+                *cb_ex_external2_obj, *cb_scaler_global_obj, *cb_ex2_obj, reduce_block);
         }
+        cb_scaler_global_obj->pop_front(1);
     }
 
     // Waits for stats tensor to have valid data
@@ -192,10 +213,10 @@ void kernel_main() {
         const bool enable_sqrt = get_arg_val<uint32_t>(4) == 1;
         if (enable_sqrt) {
             uint32_t num_distributed_blocks = get_arg_val<uint32_t>(5);
-            CircularBuffer cb_stats_obj(cb_stats);
-            DataflowBuffer cb_var_obj(cb_var);
-            DataflowBuffer cb_eps_obj(cb_eps);
-            DataflowBuffer cb_stats_reduced_obj(cb_stats_reduced);
+            cb_stats_dfb.emplace(cb_stats);
+            cb_var_obj.emplace(cb_var);
+            cb_eps_obj.emplace(cb_eps);
+            cb_stats_reduced_obj.emplace(cb_stats_reduced);
 
             // The factory gives cb_var and cb_x2 the same cb_data_format, so the existing packer
             // configuration also covers this INPUT-only reduce after the stats handshake.
@@ -206,17 +227,25 @@ void kernel_main() {
                 post_cb_scaler_global,
                 cb_var,
                 ckl::ReduceInputPolicy::NoWaitNoPop,
-                ckl::ReduceDataFormatReconfigMode::INPUT>(ckl::ReduceInputBlockShape::row(num_distributed_blocks));
-            cb_stats_obj.pop_front(num_distributed_blocks);
+                ckl::ReduceDataFormatReconfigMode::INPUT>(
+                *cb_stats_dfb,
+                *post_cb_scaler_global_obj,
+                *cb_var_obj,
+                ckl::ReduceInputBlockShape::row(num_distributed_blocks));
+            cb_stats_dfb->pop_front(num_distributed_blocks);
 
             // Reduce distributed E[x^2], then compute 1/sqrt(E[x^2] + eps).
             // cb_var is cb_stats in case of RMS norm
             ckl::eltwise_chain(
                 ckl::IterationShape::one_tile(),
-                ckl::BinaryFpu<ckl::BinaryFpuOp::Add, ckl::input(cb_var), ckl::input(cb_eps)>{cb_var_obj, cb_eps_obj},
+                ckl::BinaryFpu<ckl::BinaryFpuOp::Add, ckl::input(cb_var), ckl::input(cb_eps)>{*cb_var_obj, *cb_eps_obj},
                 ckl::Rsqrt<ckl::Approx::Exact, ckl::Dst::D0>{},
-                ckl::PackTile<ckl::output(cb_stats_reduced)>{cb_stats_reduced_obj});
+                ckl::PackTile<ckl::output(cb_stats_reduced)>{*cb_stats_reduced_obj});
         }
+        if (!enable_sqrt) {
+            post_cb_scaler_global_obj->wait_front(1);
+        }
+        post_cb_scaler_global_obj->pop_front(1);
     }
     // Normalize x with the gathered reciprocal RMS, then apply gamma.
     ckl::mul<
@@ -234,7 +263,7 @@ void kernel_main() {
             cb_gamma,
             ckl::BroadcastDim::Row,
             ckl::WaitPolicy::Upfront,
-            ckl::PopPolicy::None,
+            ckl::PopPolicy::AtEnd,
             ckl::InputTileMapping::Block),
         ckl::output(cb_outgamma, ckl::ReservePolicy::Upfront, ckl::PushPolicy::PerBlockSize)>(
         ckl::IterationShape::tiles(num_tiles_per_block).block_size(subblock_w),
