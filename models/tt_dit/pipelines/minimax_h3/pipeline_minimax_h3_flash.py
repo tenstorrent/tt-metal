@@ -39,6 +39,9 @@ FLASH_TEXT_RUNGS = {("t2va", 4, 8): (73728, 109568)}
 # The shortest packed request a text rung serves. A 9 s request with a prompt of 2879 tokens or more also fits under
 # 73728, and no clip was rendered there, so it keeps 76800. Only 14 s and 15 s reach 109568: it needs none.
 FLASH_TEXT_RUNG_MIN_TOKENS = {73728: 73386}
+# The table-floor rungs only a Flash request with a first keyframe and no last one reads, by the same key, measured on
+# such clips: 111360 serves the 15 s one at 1344x768 (111342 tokens) in place of 111616.
+FLASH_FIRST_FLOOR_RUNGS = {("t2va", 4, 8): (111360,)}
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
@@ -250,18 +253,21 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         pipeline.bucket_ladder = pipeline._ladder_with_floor_rungs(pipeline.bucket_ladder)
 
     def _table_floor_rungs(self) -> tuple[int, ...]:
-        return _own_rungs(self, FLASH_TABLE_FLOOR_RUNGS)
+        return _own_rungs(self, FLASH_TABLE_FLOOR_RUNGS) + _own_rungs(self, FLASH_FIRST_FLOOR_RUNGS)
 
     def _own_ladder_rungs(self) -> tuple[int, ...]:
         return self._table_floor_rungs() + _own_rungs(self, FLASH_TEXT_RUNGS)
 
     def _request_ladder(self, keyframe_anchors: Sequence[str], seq_len: int) -> tuple[int, ...]:
-        """The served rungs and, under the top one, the rungs of this request's kind alone: the table-floor rungs for
-        first + last, the text rungs for a request without a keyframe that packs to their shortest length or more.
-        Each was measured on clips of its kind only, so any other request keeps the rung it had."""
-        floor, text = self._table_floor_rungs(), _own_rungs(self, FLASH_TEXT_RUNGS)
-        own = floor if {"first", "last"} <= set(keyframe_anchors) else () if keyframe_anchors else text
-        skipped = set(floor + text) - {rung for rung in own if seq_len >= FLASH_TEXT_RUNG_MIN_TOKENS.get(rung, 0)}
+        """The served rungs and, under the top one, the rungs of this request's kind alone: the table-floor rungs
+        measured on first + last clips for first + last, those measured on first-keyframe clips for a first keyframe
+        without a last one, the text rungs for a request without a keyframe that packs to their shortest length or
+        more. Each was measured on clips of its kind only, so any other request keeps the rung it had."""
+        both, first = _own_rungs(self, FLASH_TABLE_FLOOR_RUNGS), _own_rungs(self, FLASH_FIRST_FLOOR_RUNGS)
+        text, kinds = _own_rungs(self, FLASH_TEXT_RUNGS), set(keyframe_anchors)
+        own = both if {"first", "last"} <= kinds else first if "first" in kinds else () if kinds else text
+        served = {rung for rung in own if seq_len >= FLASH_TEXT_RUNG_MIN_TOKENS.get(rung, 0)}
+        skipped = set(both + first + text) - served
         return tuple(rung for rung in self.bucket_ladder[:-1] if rung not in skipped) + self.bucket_ladder[-1:]
 
     @classmethod
