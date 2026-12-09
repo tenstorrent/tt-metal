@@ -85,7 +85,6 @@ sfpi_inline sfpi::vFloat select_valid(sfpi::vFloat v) {
 
 // ============================ statistics ============================
 
-
 // Statistics: S1 (slot 0), S2 (slot 1) accumulated in DEST across the block; a in slot 2, x in slot 3.
 constexpr int ACC_S1 = 0;
 constexpr int ACC_S2 = TILE_UNITS;
@@ -255,7 +254,6 @@ ALWI void dispatch_class(uint32_t idst, uint32_t cls) {
     }
 }
 
-
 // One x tile (slot 3) folded into the slot-0 / slot-1 group accumulators (a in slot 2).
 template <uint32_t layout>
 struct AccPre {
@@ -281,7 +279,6 @@ struct AffLreg {
         }
     };
 };
-
 
 ALWI void zero_acc(uint32_t idst) {
 #ifdef TRISC_MATH

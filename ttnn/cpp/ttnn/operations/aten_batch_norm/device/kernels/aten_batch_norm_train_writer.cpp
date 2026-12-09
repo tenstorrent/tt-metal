@@ -64,26 +64,29 @@ FORCE_INLINE uint32_t fp32_to_bf16_bits(uint32_t bits) {
 
 void kernel_main() {
     // ---- compile-time args (order mirrors aten_batch_norm_program_descriptor.py, _train_writer_ct) ----
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t plane_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t num_channels = get_compile_time_arg_val(2);
-    constexpr uint32_t channel_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t out_page_bytes = get_compile_time_arg_val(4);
-    constexpr uint32_t save_page_bytes = get_compile_time_arg_val(5);
-    constexpr bool has_stats = get_compile_time_arg_val(6) != 0;
-    constexpr uint32_t stat_elem_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t stat_page_bytes = get_compile_time_arg_val(8);
-    constexpr uint32_t num_gather_values = get_compile_time_arg_val(9);
-    constexpr uint32_t gather_value_page_bytes = get_compile_time_arg_val(10);
-    constexpr uint32_t arrivals_sem_id = get_compile_time_arg_val(11);
-    constexpr uint32_t layout = get_compile_time_arg_val(12);    // bn::LAYOUT_*
-    constexpr uint32_t channels = get_compile_time_arg_val(13);  // x.shape[1] (num_channels counts units)
-    constexpr bool flush_per_block = get_compile_time_arg_val(14) != 0;  // lamp L6, shared with the eval writer
-    constexpr bool split_mode = get_compile_time_arg_val(15) != 0;       // train_split_combine
-    constexpr uint32_t out_ring_tiles = get_compile_time_arg_val(16);    // cb_out_tiles capacity in tiles
-    constexpr uint32_t moments_sem_id = get_compile_time_arg_val(17);
-    constexpr uint32_t scalars_sem_id = get_compile_time_arg_val(18);
-    constexpr auto out_args = TensorAccessorArgs<19>();
+    namespace ct = ::aten_batch_norm::train_writer_ct;
+    namespace rt = ::aten_batch_norm::train_writer_rt;
+    namespace common = ::aten_batch_norm::train_writer_common;
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+    constexpr uint32_t plane_tiles = get_compile_time_arg_val(ct::PLANE_TILES);
+    constexpr uint32_t num_channels = get_compile_time_arg_val(ct::NUM_UNITS);
+    constexpr uint32_t channel_tiles = get_compile_time_arg_val(ct::CHANNEL_TILES);
+    constexpr uint32_t out_page_bytes = get_compile_time_arg_val(ct::OUT_PAGE_BYTES);
+    constexpr uint32_t save_page_bytes = get_compile_time_arg_val(ct::SAVE_PAGE_BYTES);
+    constexpr bool has_stats = get_compile_time_arg_val(ct::HAS_STATS) != 0;
+    constexpr uint32_t stat_elem_bytes = get_compile_time_arg_val(ct::STAT_ELEM_BYTES);
+    constexpr uint32_t stat_page_bytes = get_compile_time_arg_val(ct::STAT_PAGE_BYTES);
+    constexpr uint32_t num_gather_values = get_compile_time_arg_val(ct::NUM_GATHER_VALUES);
+    constexpr uint32_t gather_value_page_bytes = get_compile_time_arg_val(ct::GATHER_VALUE_PAGE_BYTES);
+    constexpr uint32_t arrivals_sem_id = get_compile_time_arg_val(ct::ARRIVALS_SEM_ID);
+    constexpr uint32_t layout = get_compile_time_arg_val(ct::LAYOUT);      // bn::LAYOUT_*
+    constexpr uint32_t channels = get_compile_time_arg_val(ct::CHANNELS);  // x.shape[1] (num_channels counts units)
+    constexpr bool flush_per_block = get_compile_time_arg_val(ct::FLUSH_PER_BLOCK) != 0;  // lamp L6
+    constexpr bool split_mode = get_compile_time_arg_val(ct::SPLIT_MODE) != 0;            // train_split_combine
+    constexpr uint32_t out_ring_tiles = get_compile_time_arg_val(ct::OUT_RING_TILES);     // cb_out_tiles capacity
+    constexpr uint32_t moments_sem_id = get_compile_time_arg_val(ct::MOMENTS_SEM_ID);
+    constexpr uint32_t scalars_sem_id = get_compile_time_arg_val(ct::SCALARS_SEM_ID);
+    constexpr auto out_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto save_mean_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr auto save_invstd_args = TensorAccessorArgs<save_mean_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto rmean_args = TensorAccessorArgs<save_invstd_args.next_compile_time_args_offset()>();
@@ -94,18 +97,19 @@ void kernel_main() {
     static_assert(bn::CHANNELS_PER_SLOT * 4 <= ROWS_CHUNK_BYTES, "a 16-channel chunk must fit its scratch slot");
 
     // ---- runtime args ----
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t save_mean_addr = get_arg_val<uint32_t>(1);
-    const uint32_t save_invstd_addr = get_arg_val<uint32_t>(2);
-    [[maybe_unused]] const uint32_t rmean_addr = get_arg_val<uint32_t>(3);
-    [[maybe_unused]] const uint32_t rvar_addr = get_arg_val<uint32_t>(4);
-    const uint32_t c_lo = get_arg_val<uint32_t>(5);
-    const uint32_t c_count = get_arg_val<uint32_t>(6);
-    const uint32_t owned_first_group = get_arg_val<uint32_t>(7);
-    const uint32_t owned_groups = get_arg_val<uint32_t>(8);
-    const uint32_t expected_records = get_arg_val<uint32_t>(9);
-    const uint32_t touched_first_group = get_arg_val<uint32_t>(10);
-    constexpr uint32_t touched_args_base = 11;  // (noc_x, noc_y, gather page on that core) per touched group
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(common::OUT_ADDR);
+    const uint32_t save_mean_addr = get_common_arg_val<uint32_t>(common::SAVE_MEAN_ADDR);
+    const uint32_t save_invstd_addr = get_common_arg_val<uint32_t>(common::SAVE_INVSTD_ADDR);
+    [[maybe_unused]] const uint32_t rmean_addr = get_common_arg_val<uint32_t>(common::RMEAN_ADDR);
+    [[maybe_unused]] const uint32_t rvar_addr = get_common_arg_val<uint32_t>(common::RVAR_ADDR);
+    const uint32_t c_lo = get_arg_val<uint32_t>(rt::C_LO);
+    const uint32_t c_count = get_arg_val<uint32_t>(rt::C_COUNT);
+    const uint32_t owned_first_group = get_arg_val<uint32_t>(rt::OWNED_FIRST_GROUP);
+    const uint32_t owned_groups = get_arg_val<uint32_t>(rt::OWNED_GROUPS);
+    const uint32_t expected_records = get_arg_val<uint32_t>(rt::EXPECTED_RECORDS);
+    const uint32_t touched_first_group = get_arg_val<uint32_t>(rt::TOUCHED_FIRST_GROUP);
+    constexpr uint32_t touched_args_base = rt::TOUCHED;  // (noc_x, noc_y, gather page) per touched group
+    static_assert(rt::TOUCHED_WORDS == 3 && rt::SPLIT_PART_WORDS == 6, "writer tail layout");
 
     const auto out_acc = TensorAccessor(out_args, out_addr, out_page_bytes);
     const auto save_mean_acc = TensorAccessor(save_mean_args, save_mean_addr, save_page_bytes);
@@ -263,8 +267,8 @@ void kernel_main() {
             } else {
                 noc_async_write_barrier();
             }
-            // One page at a time: train_split_combine's ragged slice blocks would otherwise pop across the out ring's end
-            // (the CB ring-wrap invariant; --dev asserts in cb_pop_front since Refinement 5).
+            // One page at a time: train_split_combine's ragged slice blocks would otherwise pop across the out ring's
+            // end (the CB ring-wrap invariant; --dev asserts in cb_pop_front since Refinement 5).
             for (uint32_t i = 0; i < n; ++i) {
                 cb_pop_front(bn::cb_out_tiles, 1);
             }
@@ -284,7 +288,9 @@ void kernel_main() {
         const uint32_t parts_base = touched_args_base + 3 * touched_count;
         const uint32_t num_parts = get_arg_val<uint32_t>(parts_base);
         constexpr uint32_t PART_ARGS = 6;  // c, i_lo, i_count, root_x, root_y, root_slot
-        auto part_arg = [&](uint32_t j, uint32_t k) { return get_arg_val<uint32_t>(parts_base + 1 + PART_ARGS * j + k); };
+        auto part_arg = [&](uint32_t j, uint32_t k) {
+            return get_arg_val<uint32_t>(parts_base + 1 + PART_ARGS * j + k);
+        };
         auto as_float = [](uint32_t bits) {
             float f;
             __builtin_memcpy(&f, &bits, sizeof(f));
@@ -363,7 +369,8 @@ void kernel_main() {
                     const uint32_t px = get_arg_val<uint32_t>(arg++);
                     const uint32_t py = get_arg_val<uint32_t>(arg++);
                     const uint32_t pslot = get_arg_val<uint32_t>(arg++);
-                    send_pair(scale, shift, px, py, scalars_inbox_l1 + pslot * bn::SPLIT_RECORD_BYTES, scalars_arrivals);
+                    send_pair(
+                        scale, shift, px, py, scalars_inbox_l1 + pslot * bn::SPLIT_RECORD_BYTES, scalars_arrivals);
                 }
                 send_channel_record(c);
             }
@@ -414,9 +421,9 @@ void kernel_main() {
                     const uint32_t word = bn::vec_lane_word<layout>(lane);
                     for (uint32_t k = 0; k < bn::RECORD_WORDS; ++k) {
                         records[lane * bn::RECORD_WORDS + k] =
-                            k < num_gather_values ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                                                        values_l1)[word + value_word(k)]
-                                                  : 0u;
+                            k < num_gather_values
+                                ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(values_l1)[word + value_word(k)]
+                                : 0u;
                     }
                 }
                 cb_pop_front(bn::cb_gather_values, 1);

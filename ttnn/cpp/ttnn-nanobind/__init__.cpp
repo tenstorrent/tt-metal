@@ -85,6 +85,10 @@
 #include "ttnn/operations/rand/rand_nanobind.hpp"
 #include "ttnn/operations/randn/randn_nanobind.hpp"
 #include "ttnn/operations/experimental/test/hang_device/hang_device_operation_nanobind.hpp"
+#include "ttnn/operations/aten_binary/aten_binary_nanobind.hpp"
+#include "ttnn/operations/aten_cat/aten_cat_nanobind.hpp"
+#include "ttnn/operations/aten_compare/aten_compare_nanobind.hpp"
+#include "ttnn/operations/aten_batch_norm/aten_batch_norm_nanobind.hpp"
 
 namespace nb = nanobind;
 
@@ -229,6 +233,18 @@ void py_module(nb::module_& mod) {
 
     auto m_point_to_point = mod.def_submodule("point_to_point", "point_to_point operations");
     point_to_point::bind_point_to_point(m_point_to_point);
+
+    auto m_aten_binary = mod.def_submodule("aten_binary", "aten_binary operation");
+    aten_binary::bind_aten_binary_operation(m_aten_binary);
+
+    auto m_aten_cat = mod.def_submodule("aten_cat", "aten_cat operation");
+    aten_cat::bind_aten_cat_operation(m_aten_cat);
+
+    auto m_aten_compare = mod.def_submodule("aten_compare", "aten_compare operation");
+    aten_compare::bind_aten_compare_operation(m_aten_compare);
+
+    auto m_aten_batch_norm = mod.def_submodule("aten_batch_norm", "aten_batch_norm operation");
+    aten_batch_norm::bind_aten_batch_norm_operation(m_aten_batch_norm);
 }
 }  // namespace ttnn::operations
 

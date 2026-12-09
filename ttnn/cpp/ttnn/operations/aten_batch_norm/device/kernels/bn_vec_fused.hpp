@@ -51,17 +51,17 @@ using ckl::Dst;
 
 // Runtime fp32 operands of the fused derive.
 struct VecArgs {
-    std::uint32_t inv_n_bits;     // 1 / n (n logical elements per channel)
+    std::uint32_t inv_n_bits;  // 1 / n (n logical elements per channel)
     std::uint32_t eps_bits;
     std::uint32_t momentum_bits;
-    std::uint32_t unbias_bits;    // n / (n - 1)
+    std::uint32_t unbias_bits;  // n / (n - 1)
 };
 
 #ifdef TRISC_MATH
 
+using ckernel::sfpu::Converter;
 using sfpi::vFloat;
 using sfpi::vInt;
-using ckernel::sfpu::Converter;
 
 constexpr int TILE_V = 32;  // dst_reg vectors per DEST tile
 constexpr int T0 = 0, T1 = TILE_V, T2 = 2 * TILE_V, T3 = 3 * TILE_V;
@@ -188,7 +188,6 @@ constexpr int S_S1 = SCR + 0, S_S2 = SCR + 1, S_A = SCR + 2, S_P = SCR + 3;  // 
 constexpr int S_MEAN = SCR + 4, S_INVSTD = SCR + 5, S_SCALE = SCR + 6, S_SHIFT = SCR + 7, S_VAR = SCR + 8;
 constexpr int S_Q = SCR + 9;
 
-
 // Step B (bias): D1 = bias row vector -> D1 = shift = bias - mean * scale replicated.
 inline void last_derive_b(const VecArgs* /*p*/) {
     last_row0_pair<T1, T1, S_P, S_P>();
@@ -196,8 +195,9 @@ inline void last_derive_b(const VecArgs* /*p*/) {
     last_replicate_pair<S_SHIFT, T1, S_SHIFT, T1>();
 }
 
-// ---- the record page: ONE chain per block. The four record values of the block's channels share one page: layout last rows 0..3 (value k in row k), layout second_last columns 0, 1, 16, 17 (value k in
-// column {0, 1, 16, 17}[k]); the writer reads value k at word vec_lane_word(lane) + gather_word_offset(k).
+// ---- the record page: ONE chain per block. The four record values of the block's channels share one page: layout last
+// rows 0..3 (value k in row k), layout second_last columns 0, 1, 16, 17 (value k in column {0, 1, 16, 17}[k]); the
+// writer reads value k at word vec_lane_word(lane) + gather_word_offset(k).
 constexpr int S_RMN = SCR + 10, S_RVN = SCR + 11;
 
 // Step A: D0 = S1, D1 = S2, D2 = sample (replicated), D3 = weight row vector (if any) -> D0 = scale replicated,
@@ -287,16 +287,13 @@ sfpi_inline void for_each_band(Body body) {
     }
 }
 
-sfpi_inline vFloat band_sum(const int t) {
-    return hsum8((ld(t + 0) + ld(t + 1)) + (ld(t + 8) + ld(t + 9)));
-}
+sfpi_inline vFloat band_sum(const int t) { return hsum8((ld(t + 0) + ld(t + 1)) + (ld(t + 8) + ld(t + 9))); }
 sfpi_inline void band_store4(const int t, vFloat v) {
     sfpi::dst_reg[t + 0] = v;
     sfpi::dst_reg[t + 1] = v;
     sfpi::dst_reg[t + 8] = v;
     sfpi::dst_reg[t + 9] = v;
 }
-
 
 // Step B (bias): D1 = bias column vector -> D1 = bias - mean * scale replicated.
 inline void sl_derive_b(const VecArgs* /*p*/) {

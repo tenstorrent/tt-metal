@@ -29,7 +29,7 @@
 
 #include "api/compute/common_globals.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"  // binop_with_scalar_tile_init: the plain SFPU init
-#include "api/compute/eltwise_unary/rsqrt.h"                // the exact rsqrt body and its constants
+#include "api/compute/eltwise_unary/rsqrt.h"              // the exact rsqrt body and its constants
 #include "channel_window.hpp"
 #ifdef TRISC_MATH
 #include "sfpi.h"
@@ -182,7 +182,8 @@ inline void channel_derive_vector(const ChannelDeriveArgs* p) {
 template <bool has_weight, bool has_bias, bool has_stats>
 ALWI void channel_derive_tile_math(uint32_t idst, const ChannelDeriveArgs* args) {
     ::ckernel::_sfpu_check_<DST_SYNC_MODE>(idst + 1, VectorMode::None);
-    _llk_math_eltwise_unary_sfpu_params_(channel_derive_vector<has_weight, has_bias, has_stats>, idst, VectorMode::None, args);
+    _llk_math_eltwise_unary_sfpu_params_(
+        channel_derive_vector<has_weight, has_bias, has_stats>, idst, VectorMode::None, args);
 }
 
 #endif  // TRISC_MATH

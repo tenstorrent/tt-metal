@@ -10,9 +10,9 @@
 //
 //   stats_range(a)  — S1 = sum select(x - a), S2 = sum select(x - a)^2 over a channel's tiles, RAW LLK (Perf 1,
 //                     bn_stats_lreg.hpp): one DEST section for the whole range; per x tile copy_tile -> slot 1 and ONE
-//                     SFPU call that folds the tile's 32 vectors into one S1 and one S2 vector (the padding selected out
-//                     positionally, class per tile, before accumulating) added to the slot-0 accumulators, which stay
-//                     in DEST across the range (no per-tile pack); then one cross-lane sum (SFPTRANSP + SFPSHFT2
+//                     SFPU call that folds the tile's 32 vectors into one S1 and one S2 vector (the padding selected
+//                     out positionally, class per tile, before accumulating) added to the slot-0 accumulators, which
+//                     stay in DEST across the range (no per-tile pack); then one cross-lane sum (SFPTRANSP + SFPSHFT2
 //                     butterfly) * 1/n and two packs straight into cb_moments_raw (S1 / n, S2 / n in vector 0; n = the
 //                     channel's logical count, so slices' values add). a = a sample of the channel, so the pass runs
 //                     as the tiles arrive (resident: overlapped with the reads); the same for every slice of a
@@ -38,11 +38,12 @@
 // substitutions (Refinement 5): (1) the Phase 0 Mask element and its cb_pad_masks operand (CopyTile(mask) + Mask, plus
 // SubUnary / MulBinary / MulUnary / AddUnary passes) are replaced by the fused custom SFPU elements ShiftedMoments /
 // AffineSelect (bn_sfpu_affine.hpp; ShiftedMoments itself replaced by stats_range's raw pass in Perf 1): no library
-// element fuses a shift, a positional select and a square (or a MAD and a positional select), and the mask tile's second CopyTile made every chain re-init per class grid. (2) The
-// per-channel derive chains (MulBinary / SubBinary / Relu / AddUnary / Rsqrt / CopyDest / MulUnary / RsubUnary /
-// Negative / SubUnary, three chains, cb_moments between them) are replaced by ChannelDerive: the library elements run
-// whole 32-vector tile passes (no vector-mode scoping) for one value per channel — about forty tile passes, 4.3 us on
-// the critical path of every slice of the channel; ChannelDerive runs one vector and reuses the LLK rsqrt body.
+// element fuses a shift, a positional select and a square (or a MAD and a positional select), and the mask tile's
+// second CopyTile made every chain re-init per class grid. (2) The per-channel derive chains (MulBinary / SubBinary /
+// Relu / AddUnary / Rsqrt / CopyDest / MulUnary / RsubUnary / Negative / SubUnary, three chains, cb_moments between
+// them) are replaced by ChannelDerive: the library elements run whole 32-vector tile passes (no vector-mode scoping)
+// for one value per channel — about forty tile passes, 4.3 us on the critical path of every slice of the channel;
+// ChannelDerive runs one vector and reuses the LLK rsqrt body.
 //
 // Precision: x is copied to DEST unrounded (bf16 exact; float32 x tagged UnpackToDestFp32 by the host);
 // every subtraction, square, accumulation and the within-tile sum run in fp32 on the SFPU (two-level summation: per
@@ -107,47 +108,51 @@ ALWI uint32_t param_bits(uint32_t param_slot, uint32_t pt_lo, uint32_t c) {
 
 void kernel_main() {
     // ---- compile-time args (order mirrors aten_batch_norm_program_descriptor.py, _train_compute_ct) ----
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t plane_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t ht_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t wt_tiles = get_compile_time_arg_val(3);
-    constexpr bool has_row_pad = get_compile_time_arg_val(4) != 0;
-    constexpr bool has_col_pad = get_compile_time_arg_val(5) != 0;
-    constexpr uint32_t table_tiles = get_compile_time_arg_val(6);
-    constexpr uint32_t slot_elems = get_compile_time_arg_val(7);
-    constexpr uint32_t window_channels_max = get_compile_time_arg_val(8);
-    constexpr uint32_t num_params = get_compile_time_arg_val(9);
-    constexpr uint32_t weight_slot = get_compile_time_arg_val(10);
-    constexpr uint32_t bias_slot = get_compile_time_arg_val(11);
-    constexpr uint32_t rmean_slot = get_compile_time_arg_val(12);
-    constexpr uint32_t rvar_slot = get_compile_time_arg_val(13);
-    constexpr bool has_weight = get_compile_time_arg_val(14) != 0;
-    constexpr bool has_bias = get_compile_time_arg_val(15) != 0;
-    constexpr bool has_stats = get_compile_time_arg_val(16) != 0;
-    constexpr uint32_t channel_tiles = get_compile_time_arg_val(17);
-    constexpr bool resident = get_compile_time_arg_val(18) != 0;
-    constexpr uint32_t num_channels = get_compile_time_arg_val(19);
-    constexpr bool x_is_fp32 = get_compile_time_arg_val(20) != 0;
-    constexpr bool param_is_fp32 = get_compile_time_arg_val(21) != 0;
-    constexpr uint32_t num_gather_values = get_compile_time_arg_val(22);
-    constexpr uint32_t h_valid_last = get_compile_time_arg_val(23);
-    constexpr uint32_t w_valid_last = get_compile_time_arg_val(24);
-    constexpr uint32_t stats_passes = get_compile_time_arg_val(25);  // 2: centered second pass (resident only)
-    constexpr bool split_mode = get_compile_time_arg_val(26) != 0;   // train_split_combine
-    constexpr uint32_t max_parts = get_compile_time_arg_val(27);     // split: slices per core at most
+    namespace ct = ::aten_batch_norm::train_compute_ct;
+    namespace rt = ::aten_batch_norm::train_compute_rt;
+    namespace common = ::aten_batch_norm::train_compute_common;
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+    constexpr uint32_t plane_tiles = get_compile_time_arg_val(ct::PLANE_TILES);
+    constexpr uint32_t ht_tiles = get_compile_time_arg_val(ct::HT_TILES);
+    constexpr uint32_t wt_tiles = get_compile_time_arg_val(ct::WT_TILES);
+    constexpr bool has_row_pad = get_compile_time_arg_val(ct::HAS_ROW_PAD) != 0;
+    constexpr bool has_col_pad = get_compile_time_arg_val(ct::HAS_COL_PAD) != 0;
+    constexpr uint32_t table_tiles = get_compile_time_arg_val(ct::TABLE_TILES);
+    constexpr uint32_t slot_elems = get_compile_time_arg_val(ct::SLOT_ELEMS);
+    constexpr uint32_t window_channels_max = get_compile_time_arg_val(ct::WINDOW_CHANNELS_MAX);
+    constexpr uint32_t num_params = get_compile_time_arg_val(ct::NUM_PARAMS);
+    constexpr uint32_t weight_slot = get_compile_time_arg_val(ct::WEIGHT_SLOT);
+    constexpr uint32_t bias_slot = get_compile_time_arg_val(ct::BIAS_SLOT);
+    constexpr uint32_t rmean_slot = get_compile_time_arg_val(ct::RMEAN_SLOT);
+    constexpr uint32_t rvar_slot = get_compile_time_arg_val(ct::RVAR_SLOT);
+    constexpr bool has_weight = get_compile_time_arg_val(ct::HAS_WEIGHT) != 0;
+    constexpr bool has_bias = get_compile_time_arg_val(ct::HAS_BIAS) != 0;
+    constexpr bool has_stats = get_compile_time_arg_val(ct::HAS_STATS) != 0;
+    constexpr uint32_t channel_tiles = get_compile_time_arg_val(ct::CHANNEL_TILES);
+    constexpr bool resident = get_compile_time_arg_val(ct::RESIDENT) != 0;
+    constexpr uint32_t num_channels = get_compile_time_arg_val(ct::NUM_UNITS);
+    constexpr bool x_is_fp32 = get_compile_time_arg_val(ct::X_IS_FP32) != 0;
+    constexpr bool param_is_fp32 = get_compile_time_arg_val(ct::PARAM_IS_FP32) != 0;
+    constexpr uint32_t num_gather_values = get_compile_time_arg_val(ct::NUM_GATHER_VALUES);
+    constexpr uint32_t h_valid_last = get_compile_time_arg_val(ct::H_VALID_LAST);
+    constexpr uint32_t w_valid_last = get_compile_time_arg_val(ct::W_VALID_LAST);
+    constexpr uint32_t stats_passes = get_compile_time_arg_val(ct::STATS_PASSES);  // 2: centered second pass
+    constexpr bool split_mode = get_compile_time_arg_val(ct::SPLIT_MODE) != 0;     // train_split_combine
+    constexpr uint32_t max_parts = get_compile_time_arg_val(ct::MAX_PARTS);        // split: slices per core
 
     constexpr uint32_t rows_pages = num_params * table_tiles;
     static_assert(split_mode || channel_tiles % block_tiles == 0, "block_tiles must divide channel_tiles");
     static_assert(stats_passes == 1 || (stats_passes == 2 && resident && !split_mode), "centered pass: resident");
 
     // ---- runtime args ----
-    const uint32_t c_lo = get_arg_val<uint32_t>(0);     // split: the channels this core roots
-    const uint32_t c_count = get_arg_val<uint32_t>(1);
-    const uint32_t eps_bits = get_arg_val<uint32_t>(2);
-    const uint32_t n_count = get_arg_val<uint32_t>(3);  // logical elements per channel
-    [[maybe_unused]] const uint32_t momentum_bits = get_arg_val<uint32_t>(4);
-    [[maybe_unused]] const uint32_t unbias_bits = get_arg_val<uint32_t>(5);  // n / (n - 1)
-    constexpr uint32_t parts_args = 7;                                       // split: (c, i_lo, i_count) per slice
+    const uint32_t c_lo = get_arg_val<uint32_t>(rt::C_LO);  // split: the channels this core roots
+    const uint32_t c_count = get_arg_val<uint32_t>(rt::C_COUNT);
+    const uint32_t eps_bits = get_common_arg_val<uint32_t>(common::EPS_BITS);
+    const uint32_t n_count = get_common_arg_val<uint32_t>(common::N_COUNT);  // logical elements per channel
+    [[maybe_unused]] const uint32_t momentum_bits = get_common_arg_val<uint32_t>(common::MOMENTUM_BITS);
+    [[maybe_unused]] const uint32_t unbias_bits = get_common_arg_val<uint32_t>(common::UNBIAS_BITS);  // n / (n - 1)
+    constexpr uint32_t parts_args = rt::PARTS;  // split: (c, i_lo, i_count) per slice
+    static_assert(rt::PART_WORDS == 3, "slice args are (c, i_lo, i_count)");
 
     compute_kernel_hw_startup(bn::cb_x_tiles, bn::cb_x_tiles, bn::cb_out_tiles);
 
@@ -323,7 +328,7 @@ void kernel_main() {
         // scalars from the slices' summed moments; then every slice normalized with the (scale, shift) its root
         // returned. Shift a = the channel's sample (element 0 of one fixed tile of it, read by the reader), common to
         // all its slices, so the slices' S1 / n, S2 / n add exactly as one pass over the channel. ----
-        const uint32_t num_parts = get_arg_val<uint32_t>(6);
+        const uint32_t num_parts = get_arg_val<uint32_t>(rt::NUM_PARTS);
         DataflowBuffer samples(bn::cb_samples);
         {
             MaybeDeviceZoneScope("compute_wait_samples");
@@ -392,8 +397,10 @@ void kernel_main() {
             use_window(c, c_lo + c_count - c);
             derive_channel(moments_raw_in{}, c, a_bits);
             scalars.wait_front(1);
-            const uint32_t scale_bits = ckernel::read_tile_value(bn::cb_channel_scalars, 0, bn::derive_word(bn::DERIVE_SCALE));
-            const uint32_t shift_bits = ckernel::read_tile_value(bn::cb_channel_scalars, 0, bn::derive_word(bn::DERIVE_SHIFT));
+            const uint32_t scale_bits =
+                ckernel::read_tile_value(bn::cb_channel_scalars, 0, bn::derive_word(bn::DERIVE_SCALE));
+            const uint32_t shift_bits =
+                ckernel::read_tile_value(bn::cb_channel_scalars, 0, bn::derive_word(bn::DERIVE_SHIFT));
             scalars.pop_front(1);
 
             // ---- normalize ----

@@ -102,38 +102,41 @@ ALWI void publish_unfilled(DataflowBuffer& first, DataflowBuffer& second, uint32
 
 void kernel_main() {
     // ---- compile-time args (order mirrors aten_batch_norm_program_descriptor.py) ----
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t plane_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t num_channels = get_compile_time_arg_val(2);
-    constexpr uint32_t ht_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t wt_tiles = get_compile_time_arg_val(4);
-    constexpr bool has_row_pad = get_compile_time_arg_val(5) != 0;
-    constexpr bool has_col_pad = get_compile_time_arg_val(6) != 0;
-    constexpr uint32_t table_tiles = get_compile_time_arg_val(7);
-    constexpr uint32_t slot_elems = get_compile_time_arg_val(8);
-    constexpr uint32_t window_channels_max = get_compile_time_arg_val(9);
-    constexpr uint32_t window_param_tiles_max = get_compile_time_arg_val(10);
-    constexpr uint32_t num_params = get_compile_time_arg_val(11);
-    constexpr uint32_t weight_slot = get_compile_time_arg_val(12);
-    constexpr uint32_t bias_slot = get_compile_time_arg_val(13);
-    constexpr uint32_t rmean_slot = get_compile_time_arg_val(14);
-    constexpr uint32_t rvar_slot = get_compile_time_arg_val(15);
-    constexpr uint32_t slots_per_stage_tile = get_compile_time_arg_val(16);
-    constexpr bool has_weight = get_compile_time_arg_val(17) != 0;
-    constexpr bool has_bias = get_compile_time_arg_val(18) != 0;
-    constexpr uint32_t h_valid_last = get_compile_time_arg_val(19);
-    constexpr uint32_t w_valid_last = get_compile_time_arg_val(20);
-    constexpr uint32_t layout = get_compile_time_arg_val(21);  // bn::LAYOUT_*
-    constexpr bool param_mcast = get_compile_time_arg_val(22) != 0;  // eval_outer_param_mcast: full-table window
+    namespace ct = ::aten_batch_norm::eval_compute_ct;
+    namespace rt = ::aten_batch_norm::eval_compute_rt;
+    namespace common = ::aten_batch_norm::eval_compute_common;
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+    constexpr uint32_t plane_tiles = get_compile_time_arg_val(ct::PLANE_TILES);
+    constexpr uint32_t num_channels = get_compile_time_arg_val(ct::NUM_UNITS);
+    constexpr uint32_t ht_tiles = get_compile_time_arg_val(ct::HT_TILES);
+    constexpr uint32_t wt_tiles = get_compile_time_arg_val(ct::WT_TILES);
+    constexpr bool has_row_pad = get_compile_time_arg_val(ct::HAS_ROW_PAD) != 0;
+    constexpr bool has_col_pad = get_compile_time_arg_val(ct::HAS_COL_PAD) != 0;
+    constexpr uint32_t table_tiles = get_compile_time_arg_val(ct::TABLE_TILES);
+    constexpr uint32_t slot_elems = get_compile_time_arg_val(ct::SLOT_ELEMS);
+    constexpr uint32_t window_channels_max = get_compile_time_arg_val(ct::WINDOW_UNITS_MAX);
+    constexpr uint32_t window_param_tiles_max = get_compile_time_arg_val(ct::WINDOW_PARAM_TILES_MAX);
+    constexpr uint32_t num_params = get_compile_time_arg_val(ct::NUM_PARAMS);
+    constexpr uint32_t weight_slot = get_compile_time_arg_val(ct::WEIGHT_SLOT);
+    constexpr uint32_t bias_slot = get_compile_time_arg_val(ct::BIAS_SLOT);
+    constexpr uint32_t rmean_slot = get_compile_time_arg_val(ct::RMEAN_SLOT);
+    constexpr uint32_t rvar_slot = get_compile_time_arg_val(ct::RVAR_SLOT);
+    constexpr uint32_t slots_per_stage_tile = get_compile_time_arg_val(ct::SLOTS_PER_STAGE_TILE);
+    constexpr bool has_weight = get_compile_time_arg_val(ct::HAS_WEIGHT) != 0;
+    constexpr bool has_bias = get_compile_time_arg_val(ct::HAS_BIAS) != 0;
+    constexpr uint32_t h_valid_last = get_compile_time_arg_val(ct::H_VALID_LAST);
+    constexpr uint32_t w_valid_last = get_compile_time_arg_val(ct::W_VALID_LAST);
+    constexpr uint32_t layout = get_compile_time_arg_val(ct::LAYOUT);             // bn::LAYOUT_*
+    constexpr bool param_mcast = get_compile_time_arg_val(ct::PARAM_MCAST) != 0;  // full-table window
 
     constexpr uint32_t rows_pages = num_params * table_tiles;
     constexpr uint32_t save_rows_pages = bn::SAVE_ROWS_PARAMS * table_tiles;
 
     // ---- runtime args ----
-    const uint32_t tile_start = get_arg_val<uint32_t>(0);
-    const uint32_t core_tiles = get_arg_val<uint32_t>(1);
-    const uint32_t save_count = get_arg_val<uint32_t>(2);
-    const uint32_t eps_bits = get_arg_val<uint32_t>(3);
+    const uint32_t tile_start = get_arg_val<uint32_t>(rt::TILE_START);
+    const uint32_t core_tiles = get_arg_val<uint32_t>(rt::CORE_TILES);
+    const uint32_t save_count = get_arg_val<uint32_t>(rt::SAVE_COUNT);
+    const uint32_t eps_bits = get_common_arg_val<uint32_t>(common::EPS_BITS);
 
     compute_kernel_hw_startup(bn::cb_x_tiles, bn::cb_x_tiles, bn::cb_out_tiles);
 
@@ -295,31 +298,31 @@ void kernel_main() {
         // Zones (permanent): compute_walk (window opens: compute_wait_rows + compute_table inside), compute_wait_x
         // (starved on the reader), compute_affine (the chain; its pack-side reserve waits on the writer).
         {
-        MaybeDeviceZoneScope("compute_walk");
-        // Walk the block: open windows at their first tile, gather each tile's scalars and mask class.
-        for (uint32_t i = 0; i < n; ++i) {
-            if (bn::window_opens_here(cur, block_start + i == 0, have_window, window)) {
-                // derive_channel_table for the new window (rebuilt in place).
-                if (have_window) {
-                    scale_table.pop_front(table_tiles);
-                    shift_table.pop_front(table_tiles);
+            MaybeDeviceZoneScope("compute_walk");
+            // Walk the block: open windows at their first tile, gather each tile's scalars and mask class.
+            for (uint32_t i = 0; i < n; ++i) {
+                if (bn::window_opens_here(cur, block_start + i == 0, have_window, window)) {
+                    // derive_channel_table for the new window (rebuilt in place).
+                    if (have_window) {
+                        scale_table.pop_front(table_tiles);
+                        shift_table.pop_front(table_tiles);
+                    }
+                    const uint32_t planes_left = param_mcast ? num_channels : p_last - cur.p + 1;  // mcast: whole table
+                    window = bn::open_channel_window(cur.c, planes_left, num_channels, window_channels_max);
+                    have_window = true;
+                    const uint32_t used = bn::staged_tiles(window.pt_count, slots_per_stage_tile);
+                    derive_channel_table(used, 2 * window.pt_count);
+                    cached_channel = 0xFFFFFFFFu;
                 }
-                const uint32_t planes_left = param_mcast ? num_channels : p_last - cur.p + 1;  // mcast: whole table
-                window = bn::open_channel_window(cur.c, planes_left, num_channels, window_channels_max);
-                have_window = true;
-                const uint32_t used = bn::staged_tiles(window.pt_count, slots_per_stage_tile);
-                derive_channel_table(used, 2 * window.pt_count);
-                cached_channel = 0xFFFFFFFFu;
+                if (cur.c != cached_channel) {
+                    const uint32_t e = bn::window_element(window.pt_lo, cur.c, slot_elems);
+                    scale_bits = ckernel::read_tile_value(bn::cb_channel_scale, e / bn::TILE_ELEMS, e % bn::TILE_ELEMS);
+                    shift_bits = ckernel::read_tile_value(bn::cb_channel_shift, e / bn::TILE_ELEMS, e % bn::TILE_ELEMS);
+                    cached_channel = cur.c;
+                }
+                block_params[i] = bn::AffineTile{scale_bits, shift_bits, cur.tile_class()};
+                cur.advance();
             }
-            if (cur.c != cached_channel) {
-                const uint32_t e = bn::window_element(window.pt_lo, cur.c, slot_elems);
-                scale_bits = ckernel::read_tile_value(bn::cb_channel_scale, e / bn::TILE_ELEMS, e % bn::TILE_ELEMS);
-                shift_bits = ckernel::read_tile_value(bn::cb_channel_shift, e / bn::TILE_ELEMS, e % bn::TILE_ELEMS);
-                cached_channel = cur.c;
-            }
-            block_params[i] = bn::AffineTile{scale_bits, shift_bits, cur.tile_class()};
-            cur.advance();
-        }
         }
         {
             MaybeDeviceZoneScope("compute_wait_x");

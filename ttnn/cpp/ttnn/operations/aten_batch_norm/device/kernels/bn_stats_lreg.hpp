@@ -2,15 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // aten_batch_norm — channels-outer training statistics with the within-tile reduction done in LREGs (Perf 1,
-// perf_experiments/train_stats_reduce, option lreg_acc_ilv). Used by kernels/aten_batch_norm_train_compute.cpp stats_range.
+// perf_experiments/train_stats_reduce, option lreg_acc_ilv). Used by kernels/aten_batch_norm_train_compute.cpp
+// stats_range.
 //
 // A channels-outer tile belongs to ONE channel, so every lane of every SFPU vector of the tile contributes to the same
 // two sums S1 = sum select(x - a), S2 = sum select(x - a)^2. The op's pass (ShiftedMoments + two packs with packer L1
 // accumulation + reduce_mean SCALAR) keeps 1024 per-position partials per sum in L1 and collapses them afterwards; here
 // the 32 vectors of a tile are folded into ONE accumulator vector per sum in LREGs as they are loaded (each lane sums
-// its 32 x ... positions), the two accumulator vectors live in DEST (slot 0) across all of the channel's tiles (one DEST
-// section per stats_range, no per-tile pack), and the final within-tile reduction is a cross-lane sum of one vector
-// per sum (SFPTRANSP over the 4 rows + a 3-stage SFPSHFT2 butterfly over the 8 columns) followed by * 1/n.
+// its 32 x ... positions), the two accumulator vectors live in DEST (slot 0) across all of the channel's tiles (one
+// DEST section per stats_range, no per-tile pack), and the final within-tile reduction is a cross-lane sum of one
+// vector per sum (SFPTRANSP over the 4 rows + a 3-stage SFPSHFT2 butterfly over the 8 columns) followed by * 1/n.
 //
 // Precision: the same fp32 operations as the op — x copied to DEST unrounded, d = x + (-a) one fp32 add, d^2 one fp32
 // MAD into the S2 accumulator, S1 one fp32 add, padding selected out BEFORE accumulating (predicated: a disabled lane's
@@ -32,18 +33,18 @@ namespace bnst {
 
 using bn::face_valid_extent;
 
-constexpr int TU = 32;        // dst_reg units per DEST tile
-constexpr int ACC_S1 = 0;     // slot 0 unit 0: the S1 accumulator vector
-constexpr int ACC_S2 = 1;     // slot 0 unit 1: the S2 accumulator vector
-constexpr int X_UNITS = TU;   // the x tile sits in slot 1 (dst_reg[32 + 8 f + d])
-constexpr int OUT_S1 = 0;     // finalize: S1 / n broadcast over vector 0 of slot 0 (packed as page 0)
-constexpr int OUT_S2 = TU;    // finalize: S2 / n broadcast over vector 0 of slot 1 (packed as page 1)
+constexpr int TU = 32;       // dst_reg units per DEST tile
+constexpr int ACC_S1 = 0;    // slot 0 unit 0: the S1 accumulator vector
+constexpr int ACC_S2 = 1;    // slot 0 unit 1: the S2 accumulator vector
+constexpr int X_UNITS = TU;  // the x tile sits in slot 1 (dst_reg[32 + 8 f + d])
+constexpr int OUT_S1 = 0;    // finalize: S1 / n broadcast over vector 0 of slot 0 (packed as page 0)
+constexpr int OUT_S2 = TU;   // finalize: S2 / n broadcast over vector 0 of slot 1 (packed as page 1)
 
 #ifdef TRISC_MATH
 
 // Lanes of a parity-p vector valid in a face with `cols` valid columns: 2 j + p < cols <=> 2 j < col_lim.
 constexpr int col_lim(int cols, int p) { return cols - p; }
-constexpr bool col_all(int cols, int p) { return col_lim(cols, p) >= 15; }   // every 2 j <= 14 valid
+constexpr bool col_all(int cols, int p) { return col_lim(cols, p) >= 15; }  // every 2 j <= 14 valid
 constexpr bool col_none(int cols, int p) { return col_lim(cols, p) <= 0; }
 // Both parities select the same j (cols even): one region for both.
 constexpr bool parities_merge(int cols) { return (cols - 0 + 1) / 2 == (cols - 1 + 1) / 2; }

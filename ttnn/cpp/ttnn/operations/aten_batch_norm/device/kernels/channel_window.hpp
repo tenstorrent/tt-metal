@@ -16,40 +16,41 @@
 
 #include <cstdint>
 
+#include "aten_batch_norm_args.hpp"
+
 namespace bn {
 
-// ---- CB slots (semantic names; op_design.md "Circular Buffers") ----
-constexpr uint32_t cb_x_tiles = 0;             // reader -> compute: x tiles, X_CB_DEPTH blocks
-constexpr uint32_t cb_out_tiles = 1;           // compute -> writer: out tiles, OUT_CB_DEPTH blocks
-constexpr uint32_t cb_param_rows = 2;          // reader -> compute: parameter row-0 chunks, slot layout
-constexpr uint32_t cb_channel_scale = 3;       // compute -> compute: fp32 table, element e(c) = scale[c]
-constexpr uint32_t cb_channel_shift = 4;       // compute -> compute: fp32 table, element e(c) = shift[c]
-constexpr uint32_t cb_save_rows = 5;          // reader -> compute (eval): running_mean / running_var rows of a save
-                                               // window, slot layout (slot 5 was cb_pad_masks before Refinement 5)
-constexpr uint32_t cb_save_mean_values = 6;    // compute -> writer: fp32 float32(running_mean[c]) at e(c)
-constexpr uint32_t cb_save_invstd_values = 7;  // compute -> writer: fp32 rsqrt(running_var[c]+eps) at e(c)
-constexpr uint32_t cb_save_tiles = 8;          // writer scratch: one save_mean + one save_invstd tile
-// Training regimes (train_outer_resident / train_outer_stream) only:
-constexpr uint32_t cb_stat_partials = 9;  // compute -> compute: per-lane fp32 sums S1 = sum(x - a), S2 = sum((x - a)^2)
-constexpr uint32_t cb_moments_raw = 10;   // compute -> compute: S1 / n, S2 / n (element 0, reduce output)
-constexpr uint32_t cb_moments = 11;       // compute -> compute: mean, biased var (element 0)
-constexpr uint32_t cb_channel_scalars = 12;  // compute -> compute: scale, shift of one channel (element 0)
-constexpr uint32_t cb_gather_values = 13;    // compute -> writer: mean, invstd[, rm_new, rv_new] (element 0)
-constexpr uint32_t cb_stat_gather = 14;      // writer L1 region, written remotely: GROUP_CHANNELS records / group
-constexpr uint32_t cb_stat_rows = 15;        // writer scratch: the outgoing record + running-stat chunks
-// BatchNorm1d layouts (eval_rowcol / train_rowcol) only:
-constexpr uint32_t cb_operand_scale = 16;  // compute -> compute: scale of a 32-channel block, replicated over the tile
-constexpr uint32_t cb_operand_shift = 17;  // compute -> compute: shift of a 32-channel block, replicated over the tile
-constexpr uint32_t cb_sample_shift = 18;   // compute -> compute (train): a sample of each channel, replicated
-// train_split_combine only (a channel's slices on several cores, combined at the channel's root):
-constexpr uint32_t cb_moments_inbox = 19;  // root's L1 region, written remotely: {S1/n, S2/n} per slice of its channels
-constexpr uint32_t cb_scalars_inbox = 20;  // slice core's L1 region, written by roots: {scale, shift} per slice
-constexpr uint32_t cb_moments_sum = 21;    // writer -> compute: a rooted channel's S1/n, S2/n summed over its slices
-constexpr uint32_t cb_part_scalars = 22;   // writer -> compute: (scale, shift) of slice j at elements 2j, 2j + 1
-constexpr uint32_t cb_samples = 23;        // reader -> compute: slice j's shift sample (element 0 of page j)
-// eval_rowcol multicast only (Perf 1): the injector's landing slots, at the same L1 address on every core — row 0 of
-// every block page of every parameter in the 64-B slot layout (2 slots per page), Ct pages x 2 slots per parameter.
-constexpr uint32_t cb_param_landing = 24;
+// ---- CB slots (semantic names; op_design.md "Circular Buffers"; ids from aten_batch_norm_args.hpp) ----
+namespace abn_cb = ::aten_batch_norm::cb;
+constexpr uint32_t cb_x_tiles = abn_cb::X_TILES;                        // reader -> compute: x tiles
+constexpr uint32_t cb_out_tiles = abn_cb::OUT_TILES;                    // compute -> writer: out tiles
+constexpr uint32_t cb_param_rows = abn_cb::PARAM_ROWS;                  // reader -> compute: parameter row-0 chunks
+constexpr uint32_t cb_channel_scale = abn_cb::CHANNEL_SCALE;            // compute -> compute: fp32 table, scale[c]
+constexpr uint32_t cb_channel_shift = abn_cb::CHANNEL_SHIFT;            // compute -> compute: fp32 table, shift[c]
+constexpr uint32_t cb_save_rows = abn_cb::SAVE_ROWS;                    // reader -> compute (eval): rm / rv save rows
+constexpr uint32_t cb_save_mean_values = abn_cb::SAVE_MEAN_VALUES;      // compute -> writer: float32(running_mean[c])
+constexpr uint32_t cb_save_invstd_values = abn_cb::SAVE_INVSTD_VALUES;  // compute -> writer: rsqrt(rv[c]+eps)
+constexpr uint32_t cb_save_tiles = abn_cb::SAVE_TILES;                  // writer scratch: save_mean + save_invstd tile
+// Training regimes only:
+constexpr uint32_t cb_stat_partials = abn_cb::STAT_PARTIALS;      // per-lane fp32 sums S1, S2
+constexpr uint32_t cb_moments_raw = abn_cb::MOMENTS_RAW;          // S1 / n, S2 / n
+constexpr uint32_t cb_moments = abn_cb::MOMENTS;                  // mean, biased var
+constexpr uint32_t cb_channel_scalars = abn_cb::CHANNEL_SCALARS;  // scale, shift of one channel
+constexpr uint32_t cb_gather_values = abn_cb::GATHER_VALUES;      // compute -> writer: mean, invstd[, rm, rv]
+constexpr uint32_t cb_stat_gather = abn_cb::STAT_GATHER;          // writer L1 region, written remotely
+constexpr uint32_t cb_stat_rows = abn_cb::STAT_ROWS;              // writer scratch: record + running-stat chunks
+// BatchNorm1d layouts only:
+constexpr uint32_t cb_operand_scale = abn_cb::OPERAND_SCALE;  // block scale replicated over the tile
+constexpr uint32_t cb_operand_shift = abn_cb::OPERAND_SHIFT;  // block shift replicated over the tile
+constexpr uint32_t cb_sample_shift = abn_cb::SAMPLE_SHIFT;    // (train) a sample of each channel, replicated
+// train_split_combine only:
+constexpr uint32_t cb_moments_inbox = abn_cb::MOMENTS_INBOX;  // root's inbox of slice moments
+constexpr uint32_t cb_scalars_inbox = abn_cb::SCALARS_INBOX;  // slice core's inbox of (scale, shift)
+constexpr uint32_t cb_moments_sum = abn_cb::MOMENTS_SUM;      // writer -> compute: summed slice moments
+constexpr uint32_t cb_part_scalars = abn_cb::PART_SCALARS;    // writer -> compute: per-slice (scale, shift)
+constexpr uint32_t cb_samples = abn_cb::SAMPLES;              // reader -> compute: per-slice shift samples
+// eval_rowcol multicast only: the injector's landing slots.
+constexpr uint32_t cb_param_landing = abn_cb::PARAM_LANDING;
 constexpr uint32_t SPLIT_RECORD_BYTES = 16;  // one inbox record (mirrored by the host)
 
 // ---- x layouts (op_design.md regimes; mirrored by the host as LAYOUT_*) ----
@@ -85,9 +86,9 @@ constexpr uint32_t DERIVE_SCALE = 4;  // [weight *] invstd
 constexpr uint32_t DERIVE_SHIFT = 5;  // [bias -] mean * scale
 constexpr uint32_t DERIVE_VALUES = 6;
 constexpr uint32_t derive_word(uint32_t k) { return (k / 2) * 4 * FACE_DIM + k % 2; }
-constexpr uint32_t CHANNELS_PER_PAGE = TILE_DIM;      // a (C,) tensor holds 32 channels in row 0 of a page
-constexpr uint32_t CHANNELS_PER_SLOT = FACE_DIM;      // one staged slot = one face row = 16 channels
-constexpr uint32_t SAVE_SCRATCH_PAGES = 2;            // cb_save_tiles: page 0 save_mean, page 1 save_invstd
+constexpr uint32_t CHANNELS_PER_PAGE = TILE_DIM;  // a (C,) tensor holds 32 channels in row 0 of a page
+constexpr uint32_t CHANNELS_PER_SLOT = FACE_DIM;  // one staged slot = one face row = 16 channels
+constexpr uint32_t SAVE_SCRATCH_PAGES = 2;        // cb_save_tiles: page 0 save_mean, page 1 save_invstd
 // cb_save_rows (eval): the staging areas of a save window, table_tiles pages each: running_mean, then running_var.
 constexpr uint32_t SAVE_ROWS_PARAMS = 2;
 constexpr uint32_t SAVE_ROWS_RMEAN = 0;

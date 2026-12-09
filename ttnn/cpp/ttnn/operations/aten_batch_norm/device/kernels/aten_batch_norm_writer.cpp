@@ -32,30 +32,33 @@ using bn::zero_row0_lanes_from;
 
 void kernel_main() {
     // ---- compile-time args (order mirrors aten_batch_norm_program_descriptor.py) ----
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t table_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t slot_elems = get_compile_time_arg_val(2);
-    constexpr uint32_t window_param_tiles_max = get_compile_time_arg_val(3);
-    constexpr uint32_t num_channels = get_compile_time_arg_val(4);
-    constexpr uint32_t param_tiles = get_compile_time_arg_val(5);
-    constexpr uint32_t out_page_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t save_page_bytes = get_compile_time_arg_val(7);
-    constexpr bool flush_per_block = get_compile_time_arg_val(8) != 0;
-    constexpr uint32_t layout = get_compile_time_arg_val(9);        // bn::LAYOUT_*
-    constexpr uint32_t plane_tiles = get_compile_time_arg_val(10);  // last: tiles of a block column (Nt)
-    constexpr uint32_t num_units = get_compile_time_arg_val(11);    // last: blocks (Ct)
-    constexpr auto out_args = TensorAccessorArgs<12>();
+    namespace ct = ::aten_batch_norm::eval_writer_ct;
+    namespace rt = ::aten_batch_norm::eval_writer_rt;
+    namespace common = ::aten_batch_norm::eval_writer_common;
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+    constexpr uint32_t table_tiles = get_compile_time_arg_val(ct::TABLE_TILES);
+    constexpr uint32_t slot_elems = get_compile_time_arg_val(ct::SLOT_ELEMS);
+    constexpr uint32_t window_param_tiles_max = get_compile_time_arg_val(ct::WINDOW_PARAM_TILES_MAX);
+    constexpr uint32_t num_channels = get_compile_time_arg_val(ct::CHANNELS);
+    constexpr uint32_t param_tiles = get_compile_time_arg_val(ct::PARAM_TILES);
+    constexpr uint32_t out_page_bytes = get_compile_time_arg_val(ct::OUT_PAGE_BYTES);
+    constexpr uint32_t save_page_bytes = get_compile_time_arg_val(ct::SAVE_PAGE_BYTES);
+    constexpr bool flush_per_block = get_compile_time_arg_val(ct::FLUSH_PER_BLOCK) != 0;
+    constexpr uint32_t layout = get_compile_time_arg_val(ct::LAYOUT);            // bn::LAYOUT_*
+    constexpr uint32_t plane_tiles = get_compile_time_arg_val(ct::PLANE_TILES);  // last: tiles of a block column
+    constexpr uint32_t num_units = get_compile_time_arg_val(ct::NUM_UNITS);      // last: blocks (Ct)
+    constexpr auto out_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto save_mean_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr auto save_invstd_args = TensorAccessorArgs<save_mean_args.next_compile_time_args_offset()>();
 
     // ---- runtime args ----
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t save_mean_addr = get_arg_val<uint32_t>(1);
-    const uint32_t save_invstd_addr = get_arg_val<uint32_t>(2);
-    const uint32_t tile_start = get_arg_val<uint32_t>(3);
-    const uint32_t core_tiles = get_arg_val<uint32_t>(4);
-    const uint32_t save_lo = get_arg_val<uint32_t>(5);
-    const uint32_t save_count = get_arg_val<uint32_t>(6);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(common::OUT_ADDR);
+    const uint32_t save_mean_addr = get_common_arg_val<uint32_t>(common::SAVE_MEAN_ADDR);
+    const uint32_t save_invstd_addr = get_common_arg_val<uint32_t>(common::SAVE_INVSTD_ADDR);
+    const uint32_t tile_start = get_arg_val<uint32_t>(rt::TILE_START);
+    const uint32_t core_tiles = get_arg_val<uint32_t>(rt::CORE_TILES);
+    const uint32_t save_lo = get_arg_val<uint32_t>(rt::SAVE_LO);
+    const uint32_t save_count = get_arg_val<uint32_t>(rt::SAVE_COUNT);
 
     const auto out_acc = TensorAccessor(out_args, out_addr, out_page_bytes);
     const auto save_mean_acc = TensorAccessor(save_mean_args, save_mean_addr, save_page_bytes);
@@ -110,39 +113,39 @@ void kernel_main() {
     // Zones (permanent): writer_out_total = the whole out stream; per block writer_wait_out (starved on compute)
     // and writer_flush (the block's writes leaving L1); writer_final_barrier = the DRAM acks. Issue time = the rest.
     {
-    MaybeDeviceZoneScope("writer_out_total");
-    const uint32_t num_blocks = (core_tiles + block_tiles - 1) / block_tiles;
-    for (uint32_t b = 0; b < num_blocks; ++b) {
-        const uint32_t block_start = b * block_tiles;
-        const uint32_t n = (core_tiles - block_start) < block_tiles ? (core_tiles - block_start) : block_tiles;
-        {
-            MaybeDeviceZoneScope("writer_wait_out");
-            cb_wait_front(bn::cb_out_tiles, n);
-        }
-        const uint32_t out_l1 = get_read_ptr(bn::cb_out_tiles);
-        const uint32_t first_page = tile_start + block_start;
-        for (uint32_t i = 0; i < n; ++i) {
-            uint32_t page = first_page + i;
-            if constexpr (layout == bn::LAYOUT_LAST) {
-                // column-major walk: tile t is tile row t % Nt of block t / Nt
-                const uint32_t unit = page / plane_tiles;
-                page = bn::x_page<layout>(0, unit, page - unit * plane_tiles, num_units, plane_tiles);
+        MaybeDeviceZoneScope("writer_out_total");
+        const uint32_t num_blocks = (core_tiles + block_tiles - 1) / block_tiles;
+        for (uint32_t b = 0; b < num_blocks; ++b) {
+            const uint32_t block_start = b * block_tiles;
+            const uint32_t n = (core_tiles - block_start) < block_tiles ? (core_tiles - block_start) : block_tiles;
+            {
+                MaybeDeviceZoneScope("writer_wait_out");
+                cb_wait_front(bn::cb_out_tiles, n);
             }
+            const uint32_t out_l1 = get_read_ptr(bn::cb_out_tiles);
+            const uint32_t first_page = tile_start + block_start;
+            for (uint32_t i = 0; i < n; ++i) {
+                uint32_t page = first_page + i;
+                if constexpr (layout == bn::LAYOUT_LAST) {
+                    // column-major walk: tile t is tile row t % Nt of block t / Nt
+                    const uint32_t unit = page / plane_tiles;
+                    page = bn::x_page<layout>(0, unit, page - unit * plane_tiles, num_units, plane_tiles);
+                }
 #ifndef BN_ABLATE_OUT_WRITES  // perf ablation (program descriptor ABLATE): the out payload stubbed, the sync kept
-            noc_async_write(out_l1 + i * out_page_bytes, out_acc.get_noc_addr(page), out_page_bytes);
+                noc_async_write(out_l1 + i * out_page_bytes, out_acc.get_noc_addr(page), out_page_bytes);
 #endif
-        }
-        {
-            MaybeDeviceZoneScope("writer_flush");
-            if constexpr (flush_per_block) {
-                // The slots are free once the writes have left L1; their DRAM acks are awaited once, at the end.
-                noc_async_writes_flushed();
-            } else {
-                noc_async_write_barrier();
             }
+            {
+                MaybeDeviceZoneScope("writer_flush");
+                if constexpr (flush_per_block) {
+                    // The slots are free once the writes have left L1; their DRAM acks are awaited once, at the end.
+                    noc_async_writes_flushed();
+                } else {
+                    noc_async_write_barrier();
+                }
+            }
+            cb_pop_front(bn::cb_out_tiles, n);
         }
-        cb_pop_front(bn::cb_out_tiles, n);
-    }
     }
     if constexpr (flush_per_block) {
         MaybeDeviceZoneScope("writer_final_barrier");

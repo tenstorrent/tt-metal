@@ -7,14 +7,14 @@
 //
 // Helper bypassed (raw sfpi inside an eltwise_chain element; the chain still owns CB sync, DEST sync, unpack / pack
 // init and reconfig). Measured: (3, 24, 17, 50) eval 6.69 -> 5.42 us, (2, 48, 30, 40) float32 7.95 -> 6.55 us,
-// (1, 2048, 7, 7) 18.5 -> 17.1 us; flat on the DRAM-bound shapes. Do not restore the library chain: the library chain AddUnary -> Rsqrt<Exact> -> [MulBinary] -> MulBinary -> [SubBinary | Negative]
-// (and the save chain's AddUnary -> Rsqrt<Exact>). Each library element is a whole-tile SFPU pass (32 vectors) with
-// its own init, but a staging tile holds channels only in its first ceil(slots * slot_elems / 16) DEST rows
-// (C = 24: 2 of 32 vectors; C = 64 bf16: 4). No library element takes a vector count, and none fuses the derive, so
-// the fused element runs the same arithmetic (rv + eps, the LLK's rsqrt body in the kernel's APPROX mode, the same
-// multiplies and subtraction) once per staged vector. The other vectors keep whatever DEST held (the unpacked rows):
-// the table / save pages are read only at e(c) of staged channels (read_tile_value, the writer's face-row copies),
-// which all lie inside the computed vectors.
+// (1, 2048, 7, 7) 18.5 -> 17.1 us; flat on the DRAM-bound shapes. Do not restore the library chain: the library chain
+// AddUnary -> Rsqrt<Exact> -> [MulBinary] -> MulBinary -> [SubBinary | Negative] (and the save chain's AddUnary ->
+// Rsqrt<Exact>). Each library element is a whole-tile SFPU pass (32 vectors) with its own init, but a staging tile
+// holds channels only in its first ceil(slots * slot_elems / 16) DEST rows (C = 24: 2 of 32 vectors; C = 64 bf16: 4).
+// No library element takes a vector count, and none fuses the derive, so the fused element runs the same arithmetic (rv
+// + eps, the LLK's rsqrt body in the kernel's APPROX mode, the same multiplies and subtraction) once per staged vector.
+// The other vectors keep whatever DEST held (the unpacked rows): the table / save pages are read only at e(c) of staged
+// channels (read_tile_value, the writer's face-row copies), which all lie inside the computed vectors.
 //
 // SFPU vector geometry (Blackhole / Wormhole): vector k of a DEST tile (dst_reg offset k, k = 0..31, one dst_reg++ =
 // 2 DEST rows) covers DEST rows 4 (k / 2) .. 4 (k / 2) + 3, columns of parity k % 2; faces are consecutive 16-row
