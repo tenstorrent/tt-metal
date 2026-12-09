@@ -96,3 +96,5 @@
 4. VBench rows: `grep -h '^VB' /home/smarton/fasth3/data/t1623/vb/*.log`.
 5. Hand-off: result.json with `message` (chat), cells camA-s42, camA-s43, camA-s45, ffB-f0, no_push, obligation
    receipt o639 (and o569), tp-commit, `tp-commit --check`.
+
+- 03:41 EST: chain ffB submitted blx04 broker job 419 (behind running job 418, not ours). Hand-off `waiting` on post1623.rc written at 03:42 EST.
