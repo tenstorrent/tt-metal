@@ -167,3 +167,27 @@ sulphur's 12-07 rows (20.0 s; 12.5-12.7 s) by over 0.5 s.
   shortcut's share of the 5.3 s and 2.5 s, the tip rows against sulphur's 12-07 rows (48f9f6a47a13 only if over 0.5 s
   apart), then write result.json with all ROWS in `message` (EST, links) and the follow-ups (lane runner for
   drive1586.py; default-on change for each passing arm; the fix task takes the rows).
+
+## State at 01:31 EST (after the 5th compaction)
+
+- HyperFlow 8-step text split is complete (blx04 jobs 368 and 370, tip 632e733c6260; rows in
+  `/home/smarton/fasth3/data/t1586/rows-splithf{1,2}.txt`, both posted as ROWS notes): as served 19.64 s (flicker 0.24 /
+  0.19); low-res first stage alone 16.73 s (0.23 / 0.16: passes 1.05x); Sol-Attn alone 15.94 s (0.65 / 0.65: fails);
+  both on 14.44 s (0.58 / 0.58: fails). Shares of the 5.2 s: low-res 2.90 s, Sol-Attn 3.70 s; the flicker comes with
+  Sol-Attn. As served is within 0.5 s of sulphur's 12-07 row (20.0 s): tree 48f9f6a47a13 not rendered.
+- LightX2V job c (`splitlx`) was refused 3 times (another FastH3 job on blx04), then submitted as blx04 job 372 at
+  01:27 EST. Job d (`splitlf`, LoFi loaded) follows in the chain. Their ROWS post by themselves (rows1586.sh).
+- Coordinator update of 01:22 EST: (1) an as-served anchor in the same job and the host load in each seconds row when a
+  job runs on another box than job 1: all four jobs run on blx04 and each job has its own as-served arm (c and d), the
+  load is in every row; (2) one ROWS line on why as served reads 0.24 on the sign text against 0.13-0.15 earlier.
+- For (2), from the records: tonight's clips are the tree's default exporter (x264 ultrafast crf 20); the 0.13-0.15
+  records were x264 veryfast crf 17 from lossless frames (`/home/smarton/fasth3/private/fine-noise/main-vs-ltx-rt/clips/
+  README.txt:167`); on the LightX2V clip of the same scene the encode alone moved the number between 0.13 and 0.22
+  (`tt-project/t1321/ANSWER.md:20`); first.py's still-area code is unchanged (12-07 added `-vsync 0` only); decoder
+  fidelity default is the same; the 0.14-0.18 line was text clips, not this start-picture clip; the tree differs by the
+  chunk cross-fade change 988af3f8762d, effect not measured.
+- Next step: re-encode the lossless frames of the HyperFlow flicker clips
+  (`/home/smarton/fasth3/data/t1586/out/<label>/frames/<label>-hex4s-n243-f8-a-s44-arm<X>.yuv`, yuv420p 1344x768 24 fps)
+  at veryfast crf 17 through fasth3-cpu, read them with first.py, add that reading and the one line to rows1586.py, post
+  again with `POST=1 bash tt-project/t1586/rows1586.sh splithf2`. Hand off by 02:15 EST: `waiting` on
+  `bash tt-project/t1586/probe1586.sh` if the chain still runs.
