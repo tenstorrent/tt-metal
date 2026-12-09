@@ -8,8 +8,8 @@
 #include "kernel_utils.hpp"
 
 // One transaction = one arena extent + one in-flight read or write leg.
-struct Transaction {
-    abi::NocEndpoint src;
+// Padded to a power of two (64 B) so `transactions[trid]` compiles to a 1-cycle shift instead of `mul`.
+struct alignas(64) Transaction {
     abi::NocEndpoint dst;
     uint32_t l1_addr;
     uint32_t payload_bytes;  // what the read and write legs move, at most CHUNK_SIZE
@@ -17,8 +17,14 @@ struct Transaction {
     bool last_of_cmd;
     uint8_t client_slot;
     bool dma_read_pending;  // a DMA read leg that has not landed
+    bool noc_read_pending;  // a NoC read leg that has not landed
     bool dma_write;         // GDDR DMA write leg, addressed as a bank offset; else a TRID-tagged NOC write
+    uint8_t stream_recv;    // 0xFF = non-stream; 0..7 = CMD_STREAM receiver index (posted write + pipelined SENT)
+    uint16_t stream_blocks; // blocks coalesced into this stream transaction
+    uint32_t posted_sent_target;  // NIU_MST_POSTED_WR_REQ_SENT target once all packets depart L1
+    uint32_t stream_sent_l1_addr; // receiver SENT credit L1 address (decoupled from StreamState for pipelining)
 };
+static_assert(sizeof(Transaction) == 64, "Transaction must be power-of-two sized for shift indexing");
 
 constexpr uint32_t MAX_INFLIGHT_TRANSACTIONS = 8;
 static_assert(is_power_of_2(MAX_INFLIGHT_TRANSACTIONS));

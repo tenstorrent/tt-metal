@@ -23,6 +23,7 @@ x280_add_image(NAME firmware-pinned-input-prepare SOURCES src/x280_pinned_input.
 # Test-only images: the atomics micro-benchmark, which the active-image contract also runs, and
 # the deliberate non-conformer that traps and CEASEs hart 2.
 x280_add_image(NAME firmware-atomic-bench SOURCES src/atomic_bench.c)
+x280_add_image(NAME firmware-drisc-bench SOURCES src/x280_drisc_bench.c)
 x280_add_image(NAME firmware-active-session-fault SOURCES src/active_session_fault.c DEFINES X280_ACTIVE_FAULT_HART=2)
 
 add_test(
@@ -259,6 +260,8 @@ _x280_device_test(x280_shape_test tests/device/test_x280_shape_hw.cpp)
 _x280_device_test(x280_pinned_input_test tests/device/test_x280_pinned_input_hw.cpp)
 _x280_device_test(x280_arc_test tests/device/test_x280_arc_hw.cpp)
 _x280_device_test(x280_pll_test tests/device/test_x280_pll_hw.cpp)
+_x280_device_test(x280_drisc_bench_test tests/device/test_x280_drisc_bench_hw.cpp)
+add_dependencies(x280_drisc_bench_test drisc_service_elf)
 
 # Mock-cluster runtime root for the coordinate tests. Mock mode reads the SoC descriptor YAML, and
 # blackhole_140_arch.yaml lists the L2CPU tiles under router_only, so the tests run on an overlay
