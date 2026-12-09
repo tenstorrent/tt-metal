@@ -29,7 +29,8 @@ while [ -d "/proc/$P" ] && grep -qa -e bf16ref1542.py -e jobbf16.sh "/proc/$P/cm
     say "stop written: $who"
   fi
   # one render per host: task 1659's HyperFlow render beside this one makes this one leave after its saved state
-  if [ ! -e "$T/stop" ] && hf=$(pgrep -f 'bin/python -I .*cpu1659/bin/ref1659\.py' | head -n 1) && [ -n "$hf" ]; then
+  hf=; for c in /proc/[0-9]*/cmdline; do case "$(tr '\0' ' ' < "$c" 2> /dev/null)" in *"bin/python -I "*cpu1659/bin/ref1659.py*) hf=${c#/proc/}; hf=${hf%/cmdline}; break ;; esac; done
+  if [ ! -e "$T/stop" ] && [ -n "$hf" ]; then
     echo "the HyperFlow render of task 1659 runs here (pid $hf)" > "$T/stop"
     echo "$(date -u +%FT%TZ) stop written: HyperFlow render pid $hf" >> "$T/yield.txt"; say "stop written: HyperFlow render pid $hf"
   fi

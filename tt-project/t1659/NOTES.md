@@ -99,3 +99,25 @@ Rule, written first: `RULE-BF16.md` (commit a6e5f65dda83). Driver: `bf16/bf16ref
   43-71; device `/home/smarton/fasth3/data/t1663/lxr-fl/v00` against bf16), judged by RULE-BF16.md, a `FIRST:` line,
   and one line on a visible defect of our device clip against the reference's frames.
 - The per-block compare (folded from task 1663) does not start before the coordinator's written go.
+
+## Run 6368, 14:50 EST 12-09: state saved before the launch
+
+- Scripts of the bf16 forward (commit e84c6a1f9179 and the next one): `bf16/jobbf16.sh` (on the box), `statusbf16.sh`,
+  `guardbf16.sh`, `lookbf16.sh`, `stagebf16.sh` (builds the local stage on blx04), `gobf16.sh` (the ONE chain on blx04),
+  `gohf1659.sh` (waits for the bf16 chain's end, then runs `bean/go1659.sh` with `DISK_GB=20`). All pass `bash -n` and
+  `ttp killscan`.
+- Finding: the HyperFlow chain bean1659 of run 6325 is stuck. It was launched as `env LOOK_GAP_S=60 bash
+  tt-project/t1659/bean/go1659.sh`, so its disk floor is the default 260 GB (meant for the first start, weights still to
+  fetch). The box has 177 GB free since the weights are there, so `free()` fails silently at the disk check: the log reads
+  `free looks 0` beside a fully free look (19:33:26Z `mem=499 disk=177 otherref=0 soak=0 chip=0 load=7 big=[]`). After its
+  yield to Quad at 13:58 EST it can never start the render again. Kept: forward 1 of 8 (13:25 EST) and a block state of
+  forward 2; lost: at most 4 blocks (about 12 min) and the wait since 13:58 EST.
+- Plan (order taken: the bf16 forward first, then the HyperFlow render; never both at once on yyz2-c21u08):
+  1. `tt-project/harness/bin/fasth3-cpu bash tt-project/t1659/bf16/stagebf16.sh` (stage in `/home/smarton/fasth3/data/t1659/stage/fasth3-bf16`).
+  2. `ttp detach --stop` on chain bean1659 (rc file `tt-project/state/runs/6325/bean1659.rc`, pid in `bean1659.started`).
+  3. From the project root: `ttp detach bf16-1659 --idle-ok "waits on the CPU host" -- bash tt-project/t1659/bf16/gobf16.sh`
+     and `ttp detach hf1659 --idle-ok "waits on the CPU host" -- bash tt-project/t1659/bf16/gohf1659.sh <run dir>/bf16-1659.rc`.
+  4. gobf16.sh starts nothing before 17:00 EST 12-09 (Quad's tray test window, its note 2acc6f239058ab01), then needs two
+     free looks 3 min apart. Markers: `/home/smarton/fasth3/data/t1659/bf16-started/{told,ledger,staged,launched,fetched,FAILED,DEADLINE}`,
+     log `/home/smarton/fasth3/data/t1659/gobf16.log`, fetched forward in `/home/smarton/fasth3/data/t1659/bf16-lxr-fl-s44/`.
+  5. At the fetch (next wake): the row by RULE-BF16.md with the functions of `tt-project/t1663/cmp1663.py`, through `fasth3-cpu`.
