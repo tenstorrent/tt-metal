@@ -65,6 +65,7 @@ ADMITTED_B = (
 PARK_POS = 0  # position of an idle lane's dummy round (any value in [0, context - 2])
 RING_CHIPS = (0, 1, 2, 3)
 DEFAULT_ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
+LANE_BOUND_ENV = "QWEN4_PREFIX_CACHE_LANE_BOUND_IDX"  # 1: the prefix cache runs on the per-lane index SLAB (no QWEN4_PAGED_IDX): a hit is valid only on the donor's lane with the slab untouched since its commit.  Set by window scripts only, never in a serving env
 A12_ENV = "QWEN4_A12_DRAFT_ZERO"  # 1: device-side zero of the draft chain's new pages at admission (needs ``model.zero_draft_pages``); default 0 = nothing changes
 
 
@@ -267,6 +268,19 @@ class Qwen4MTPForCausalLM:
             if not paged_kv.enabled():
                 raise ValueError(
                     f"QWEN4_PREFIX_CACHE=1 needs {paged_kv.ENV}=1 (the prefix cache shares KV pages of the paged pool)"
+                )
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_idx
+
+            lane_bound = os.environ.get(LANE_BOUND_ENV, "0") == "1"
+            if paged_idx.enabled() and lane_bound:
+                raise ValueError(
+                    f"{LANE_BOUND_ENV}=1 is the form WITHOUT the paged index; {paged_idx.ENV}=1 is set: unset {LANE_BOUND_ENV}"
+                )
+            if not paged_idx.enabled() and not lane_bound:
+                raise ValueError(
+                    f"QWEN4_PREFIX_CACHE=1 needs {paged_idx.ENV}=1: the index keys are a per-lane slab, a prefix hit shares KV pages by id but not index rows, and any request that touches the lane's slab "
+                    f"between the donor's commit and the hit silently changes what the hit reads (W-A v3d A8 H1; REQ_A8_LANE_SLAB_GENERATION.md).  The lane-bound form is reachable only with {LANE_BOUND_ENV}=1 "
+                    f"(window scripts)"
                 )
         elif adm.enabled():
             raise ValueError(

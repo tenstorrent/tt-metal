@@ -246,7 +246,9 @@ def test_the_pool_pages_are_the_paged_kv_the_model_builds(monkeypatch, B, pages)
 
 
 def boot(monkeypatch, **kw):
-    cls = t.fresh(monkeypatch, QWEN4_PREFIX_CACHE="1", QWEN4_PAGED_KV="1")
+    cls = t.fresh(
+        monkeypatch, QWEN4_PREFIX_CACHE="1", QWEN4_PAGED_KV="1", QWEN4_PREFIX_CACHE_LANE_BOUND_IDX="1"
+    )  # W3-A1: the cache needs the paged index or the explicit lane-bound flag (these boots are about DRAM, not the index form)
     g = cls.initialize_vllm_model.__func__.__globals__
     for name in ("check_width_buckets", "check_context_admissible"):
         monkeypatch.setitem(g, name, lambda *a: None)
