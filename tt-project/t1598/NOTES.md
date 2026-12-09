@@ -541,3 +541,10 @@ Next: chain rc 0 and `rows: ... BYTES_EQUAL` in its log -> `collect1598.sh ready
 to harness/bin/fasth3-lanes.txt, the one lane-ready note to sulphur (job ids, times, box given back), hand-off.
 STOPPED/YIELDED/TERMED: the chain sends the next tag in the next idle window by itself. rc 7/5/6: read
 `submit1598.sh status` and jobs/<tag>/RESULT on the box; quote the last 20 log lines before naming a cause.
+
+Status 08:25 EST 12-09 (run 6267): job 544 (tag p2) loaded its modules in 102.8 s (done 08:23:24 EST, 423 s of the
+budget left) and started the clip; the box's idle signal still read idle at that time. The run handed off `waiting` on
+`tt-project/state/runs/6267/chain1598.rc` (`ttp detach --check <that file>`). The chain's log is
+`tt-project/state/runs/6267/chain1598.log`; the steps after it are in the section above. The f202 line for
+`harness/bin/fasth3-lanes.txt` is not added yet (only after READY): `f202 f202 /srv/ltx/smarton/fasth3-f202`, with a
+comment like f302's that names `tt-project/t1598/submit1598.sh submit <tag> <budget> <label> [<plan>]` as the only way in.
