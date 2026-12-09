@@ -164,3 +164,26 @@ ltx-rt 632e733c6260. Seed 44 is task 1584's (blx04). Verdict per shape by the fi
   ahead of lanep1603. 15 s seconds (rows-15.txt): 1536x672 on 26.440/26.416, off 28.834/28.225; 768x1344 on
   27.622/27.378, off 29.552/29.413; a forward 3.99 s on, 4.28 s off; load1 32-42 (over 16, no box under 16).
   Ledger: #8494 (yyz2-c31u02 folder), #8513 (lane files). Obligation o569 progress sent 02:59 EST (next before 04:55 EST).
+
+## State 03:50 EST 12-09 (run 6134): the four shapes are decided and told; only the 10 s 1536x672 pair is left
+- Done this run: `means1603.py` fixed (a seed with n/a bgstab is "not measurable", not "outside"; commit c3fe62ccef19),
+  `t1603-mp4/means.txt` and `means.json` regenerated (always pass the `t1603-mp4` folder as the argument).
+- Spread used for the rule's tolerance (task 1526, scene mo, 15 s 1344x768, OFF against DENSE2, file
+  `/home/smarton/fasth3/data/t1526/post/QUAL-flashld-mo-vs-flashoff-mo.txt`): flicker text 0.118, leaves 0.100,
+  hitch 0.045, kept_min 0.023. "Miss by" = the amount past the line's own allowance.
+- Verdicts (three-seed means, mp4 basis): 15 s 1536x672 HOLDS; 14 s 1344x768 one tolerated miss (kept_min -0.026);
+  14 s 768x1344 one miss beyond the spread within 3x (kept_min -0.069); 15 s 768x1344 one miss beyond the spread
+  within 3x (flicker leaves x1.039). By eye (subagent, stills + 2x crops, seeds 42, 43 and p10): nothing new.
+- 10 s 768x1344 pair (p10, lane yyz2-c21u08): no fault; 15.437 / 15.865 s a call.
+- Written: `/home/smarton/fasth3/private/flash/text-rung-shapes/TABLE.txt` section 6; five `ROWS` notes; note to
+  sulphur (queued, 5e243dd266ccbf25); `tt-project/t1611/table1611.py` RENDERED map + summary lines (commit
+  bfea9cf3dedc) and `shapes-72/SHAPES-72.txt` regenerated; obligation o569 receipt 03:47 EST; ledger #8525 (w10 files).
+- OPEN: Update 2's pair, 10 s 1536x672 seed 44. `lanew1603` (detached in run 6134, log and rc in
+  `tt-project/state/runs/6134/lanew1603.{log,rc}`) waits in the yyz2-c21u08 lock queue (5-7 ahead at 03:47 EST).
+  It renders ON then OFF in one hold, fetches, and runs `after1603w.sh` -> `t1603-mp4/w10/` (rows-w10.txt,
+  look-mos-z1536x672-n243-f6-t-s44.txt, pair-*.mp4/.txt, stills/). Last log line `AFTER1603W DONE rc=<n>`.
+- NEXT once the rc file exists: check ON bucket 73728 / OFF 76800 and equal noise in rows-w10.txt; read the look
+  file; by-eye read of w10/stills (subagent); add the rows under section 6 of TABLE.txt; set
+  `("text", 10, "1536x672")` and line 124 of table1611.py, regenerate SHAPES-72.txt, tp-commit; one `ROWS` note;
+  a short second note to sulphur; `ttp obligation progress o569`; result.json `done` (the `message` text of run
+  6134's result.json plus the w10 rows).
