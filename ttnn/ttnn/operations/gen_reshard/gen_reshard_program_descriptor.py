@@ -122,9 +122,38 @@ COMMON_ARG_OUT_ADDR = 1
 PLAN_REGIME = "PULL"
 
 
+# NoC read alignment per buffer kind (noc_parameters.h): src and dst of a read must agree modulo it.
+L1_READ_ALIGNMENT = 16
+DRAM_READ_ALIGNMENT = {"BLACKHOLE": 64, "WORMHOLE_B0": 32}
+
+# Bytes per element of a ROW_MAJOR page.
+ELEMENT_BYTES = {
+    ttnn.bfloat16: 2,
+    ttnn.float32: 4,
+    ttnn.uint8: 1,
+    ttnn.uint16: 2,
+    ttnn.uint32: 4,
+    ttnn.int32: 4,
+}
+
+# ROW_MAJOR reads whose source and destination disagree modulo the NoC read alignment (a DRAM
+# input whose out page stride is not a multiple of the DRAM alignment, or a column cut that falls
+# at different byte offsets on the two sides) go through a per-issuer L1 scratch: the NoC lands the
+# source rows at their own alignment, then each row is copied into the out shard. Scratch bytes per
+# issuer (at least one source row).
+SCRATCH_BYTES = 16384
+# In the scratch path a row of at most this many bytes is copied by the RISC (cheaper than issuing a
+# NoC read); longer rows go over the NoC (loopback) when the two addresses agree modulo 16.
+RISC_COPY_MAX_BYTES = 64
+
+
 @dataclass(frozen=True)
 class Placement:
-    """Block grid of the padded 2-D view under one BLOCK_SHARDED shard spec."""
+    """Block grid of the padded 2-D view under one shard spec (BLOCK, HEIGHT or WIDTH sharded).
+
+    Units: tiles for TILE (a page is a tile); rows and elements for ROW_MAJOR (a page is one
+    shard row: `page_width_units` elements). The `*_tiles` names count these units.
+    """
 
     origin_x: int
     origin_y: int
@@ -133,6 +162,16 @@ class Placement:
     block_width_tiles: int
     tensor_height_tiles: int
     tensor_width_tiles: int
+    # "block", "height" or "width"; height/width shards go to `cores` in shard order.
+    kind: str = "block"
+    cores: tuple = ()
+    # Bytes between two rows of a shard, bytes of one column unit, columns of one page.
+    row_stride_bytes: int = 0
+    unit_bytes: int = 0
+    page_width_units: int = 1
+    is_dram: bool = False
+    # NoC read alignment of the buffer (a read's source and destination must agree modulo it).
+    read_align: int = L1_READ_ALIGNMENT
 
     @property
     def num_block_rows(self):
@@ -142,14 +181,44 @@ class Placement:
     def num_block_cols(self):
         return -(-self.tensor_width_tiles // self.block_width_tiles)
 
+    @property
+    def pages_per_row(self):
+        """Pages of one row of the 2-D view (the page id of row r, column c is r * this + c / page width)."""
+        return -(-self.tensor_width_tiles // self.page_width_units)
+
     def core_of(self, block_row, block_col):
+        if self.kind == "height":
+            return self.cores[block_row]
+        if self.kind == "width":
+            return self.cores[block_col]
         if self.orientation == ttnn.ShardOrientation.ROW_MAJOR:
             return self.origin_x + block_col, self.origin_y + block_row
         return self.origin_x + block_row, self.origin_y + block_col
 
+    def holder_cores(self):
+        """Cores holding a block, in block order."""
+        return [self.core_of(r, c) for r in range(self.num_block_rows) for c in range(self.num_block_cols)]
+
     def kernel_range(self):
-        last_x, last_y = self.core_of(self.num_block_rows - 1, self.num_block_cols - 1)
-        return ttnn.CoreRange(ttnn.CoreCoord(self.origin_x, self.origin_y), ttnn.CoreCoord(last_x, last_y))
+        """Core ranges of the holder cores (one range per run of adjacent cores in a core row)."""
+        if self.kind == "block":
+            last_x, last_y = self.core_of(self.num_block_rows - 1, self.num_block_cols - 1)
+            return [ttnn.CoreRange(ttnn.CoreCoord(self.origin_x, self.origin_y), ttnn.CoreCoord(last_x, last_y))]
+        by_row = collections.defaultdict(list)
+        for x, y in self.holder_cores():
+            by_row[y].append(x)
+        ranges = []
+        for y in sorted(by_row):
+            xs = sorted(by_row[y])
+            start = prev = xs[0]
+            for x in xs[1:] + [None]:
+                if x is not None and x == prev + 1:
+                    prev = x
+                    continue
+                ranges.append(ttnn.CoreRange(ttnn.CoreCoord(start, y), ttnn.CoreCoord(prev, y)))
+                if x is not None:
+                    start = prev = x
+        return ranges
 
 
 def tensor_tiles(tensor):
@@ -157,21 +226,69 @@ def tensor_tiles(tensor):
     height = 1
     for d in padded[:-1]:
         height *= d
+    if tensor.layout == ttnn.ROW_MAJOR_LAYOUT:
+        return height, padded[-1]
     return height // TILE_HW, padded[-1] // TILE_HW
+
+
+def read_alignment(device, is_dram):
+    if not is_dram:
+        return L1_READ_ALIGNMENT
+    return DRAM_READ_ALIGNMENT.get(str(device.arch()).split(".")[-1], 64)
+
+
+def _shard_cores(spec):
+    """Cores of a HEIGHT/WIDTH shard grid in shard order (row-wise for ROW_MAJOR orientation)."""
+    cores = []
+    for r in spec.grid.ranges():
+        if spec.orientation == ttnn.ShardOrientation.ROW_MAJOR:
+            cores += [(x, y) for y in range(r.start.y, r.end.y + 1) for x in range(r.start.x, r.end.x + 1)]
+        else:
+            cores += [(x, y) for x in range(r.start.x, r.end.x + 1) for y in range(r.start.y, r.end.y + 1)]
+    return tuple(cores)
+
+
+_KINDS = {
+    ttnn.TensorMemoryLayout.BLOCK_SHARDED: "block",
+    ttnn.TensorMemoryLayout.HEIGHT_SHARDED: "height",
+    ttnn.TensorMemoryLayout.WIDTH_SHARDED: "width",
+}
 
 
 def placement_of(tensor, memory_config):
     spec = memory_config.shard_spec
     start = spec.grid.bounding_box().start
     tensor_height_tiles, tensor_width_tiles = tensor_tiles(tensor)
+    kind = _KINDS[memory_config.memory_layout]
+    is_dram = memory_config.buffer_type == ttnn.BufferType.DRAM
+    shard_h, shard_w = (int(d) for d in spec.shape)
+    align = read_alignment(tensor.device(), is_dram)
+    if tensor.layout == ttnn.ROW_MAJOR_LAYOUT:
+        unit_bytes = ELEMENT_BYTES[tensor.dtype]
+        block_h, block_w = shard_h, shard_w
+        row_stride = -(-shard_w * unit_bytes // align) * align
+        page_width = shard_w
+    else:
+        # A tile slot is the same size in L1 and DRAM (checked by the caller).
+        unit_bytes = tensor.buffer_aligned_page_size()
+        block_h, block_w = shard_h // TILE_HW, shard_w // TILE_HW
+        row_stride = block_w * unit_bytes
+        page_width = 1
     return Placement(
         origin_x=start.x,
         origin_y=start.y,
         orientation=spec.orientation,
-        block_height_tiles=int(spec.shape[0]) // TILE_HW,
-        block_width_tiles=int(spec.shape[1]) // TILE_HW,
+        block_height_tiles=block_h,
+        block_width_tiles=block_w,
         tensor_height_tiles=tensor_height_tiles,
         tensor_width_tiles=tensor_width_tiles,
+        kind=kind,
+        cores=_shard_cores(spec) if kind != "block" else (),
+        row_stride_bytes=row_stride,
+        unit_bytes=unit_bytes,
+        page_width_units=page_width,
+        is_dram=is_dram,
+        read_align=align,
     )
 
 
@@ -201,7 +318,7 @@ def iter_pieces(row_begin, row_end, col_begin, col_end, in_block_height_tiles, i
 def rect_runs(rect, in_p, out_p):
     """NoC reads the kernel issues for one rectangle (rows merge only across full shard rows on both sides)."""
     r0, r1, c0, c1 = rect
-    merge = in_p.block_width_tiles == out_p.block_width_tiles
+    merge = rows_contiguous(in_p, out_p)
     return sum(
         1 if merge and piece_width == in_p.block_width_tiles else piece_rows
         for _, _, piece_rows, piece_width in iter_pieces(
@@ -227,7 +344,7 @@ def rect_issue_cycles(rect, in_p, out_p, page_bytes, cost):
     if r0 >= r1 or c0 >= c1:
         return 0.0
     ih, iw = in_p.block_height_tiles, in_p.block_width_tiles
-    merge = iw == out_p.block_width_tiles
+    merge = rows_contiguous(in_p, out_p)
     total = cost["in_row"] * ((r1 - 1) // ih - r0 // ih + 1)
     for _, _, piece_rows, piece_width in iter_pieces(r0, r1, c0, c1, ih, iw):
         runs, tiles = (1, piece_rows * piece_width) if merge and piece_width == iw else (piece_rows, piece_width)
@@ -318,8 +435,13 @@ def order_rects(rects, order, role, in_p):
     return out
 
 
+def rows_contiguous(in_p, out_p):
+    """Whether a full-shard-width piece is one contiguous run on both sides (same width, same row stride)."""
+    return in_p.block_width_tiles == out_p.block_width_tiles and in_p.row_stride_bytes == out_p.row_stride_bytes
+
+
 def _merged(piece_width, in_p, out_p):
-    return in_p.block_width_tiles == out_p.block_width_tiles and piece_width == in_p.block_width_tiles
+    return rows_contiguous(in_p, out_p) and piece_width == in_p.block_width_tiles
 
 
 def has_row_runs(plan, in_p, out_p):
@@ -342,17 +464,23 @@ def early_first_run(plan):
     return EARLY_FIRST_RUN == "on"
 
 
-def first_run_args(role, segments, in_p, out_p, page_bytes):
-    """(page id, out offset in bytes, bytes, NoC) of the kernel walk's first run; bytes 0 if none."""
+def first_run_args(role, segments, in_p, out_p):
+    """(page id, offset in the page, out offset, bytes, NoC) of the kernel walk's first run; bytes 0 if none."""
     for r0, r1, c0, c1, noc in segments:
         if r0 >= r1:
             continue
         ri, ci = r0 // in_p.block_height_tiles, c0 // in_p.block_width_tiles
         width = min(c1, (ci + 1) * in_p.block_width_tiles) - c0
-        rows = min(r1, (ri + 1) * in_p.block_height_tiles) - r0 if _merged(width, in_p, out_p) else 1
-        offset = (r0 - role["block_rows"][0]) * out_p.block_width_tiles + (c0 - role["block_cols"][0])
-        return [r0 * out_p.tensor_width_tiles + c0, offset * page_bytes, rows * width * page_bytes, noc]
-    return [0, 0, 0, 0]
+        merged = _merged(width, in_p, out_p)
+        rows = min(r1, (ri + 1) * in_p.block_height_tiles) - r0 if merged else 1
+        out_offset = (r0 - role["block_rows"][0]) * out_p.row_stride_bytes + (
+            c0 - role["block_cols"][0]
+        ) * in_p.unit_bytes
+        page = r0 * in_p.pages_per_row + c0 // in_p.page_width_units
+        page_offset = (c0 % in_p.page_width_units) * in_p.unit_bytes
+        nbytes = rows * in_p.row_stride_bytes if merged else width * in_p.unit_bytes
+        return [page, page_offset, out_offset, nbytes, noc]
+    return [0, 0, 0, 0, 0]
 
 
 def _wrap_free(noc, src, dst):
@@ -665,7 +793,7 @@ def describe_plan(input_tensor, memory_config):
                 issuers_per_core,
                 ISSUER_SPLIT,
                 ISSUER_LAG_RUNS,
-                input_tensor.buffer_aligned_page_size(),
+                in_p.unit_bytes,
             ):
                 pieces = [
                     piece
@@ -694,10 +822,12 @@ def describe_plan(input_tensor, memory_config):
                     "issuers": issuers,
                 }
             )
-    nocs = choose_nocs(roles, in_p, "wrap_free" if NOC_POLICY == "split" else NOC_POLICY)
-    if NOC_POLICY in ("balanced", "split"):
+    # A DRAM input's shard grid names banks, not cores: the route model does not apply.
+    policy = "fixed" if in_p.is_dram else NOC_POLICY
+    nocs = choose_nocs(roles, in_p, "wrap_free" if policy == "split" else policy)
+    if policy in ("balanced", "split"):
         nocs = balance_nocs(roles, in_p, nocs, input_tensor.device())
-    if NOC_POLICY == "split":
+    if policy == "split":
         encodings = split_nocs(roles, in_p, nocs, input_tensor.device(), SPLIT_SHAPE)
     else:
         encodings = [[(noc, None) for noc in row] for row in nocs]
@@ -713,13 +843,15 @@ def describe_plan(input_tensor, memory_config):
     return {
         "regime": PLAN_REGIME,
         "issuers_per_core": issuers_per_core,
-        "noc_policy": NOC_POLICY,
-        "split_shape": SPLIT_SHAPE if NOC_POLICY == "split" else None,
+        "noc_policy": policy,
+        "split_shape": SPLIT_SHAPE if policy == "split" else None,
         "issuer_split": ISSUER_SPLIT,
         "piece_order": PIECE_ORDER,
         "stateful_reads": STATEFUL_READS,
         "early_first_run": EARLY_FIRST_RUN,
         "kernel_range": out_p.kernel_range(),
+        "in_placement": in_p,
+        "out_placement": out_p,
         "roles": roles,
     }
 
@@ -727,10 +859,44 @@ def describe_plan(input_tensor, memory_config):
 def _placement_key(memory_config):
     spec = memory_config.shard_spec
     ranges = tuple(sorted((r.start.x, r.start.y, r.end.x, r.end.y) for r in spec.grid.ranges()))
-    return (ranges, tuple(int(d) for d in spec.shape), str(spec.orientation))
+    return (
+        ranges,
+        tuple(int(d) for d in spec.shape),
+        str(spec.orientation),
+        str(memory_config.memory_layout),
+        str(memory_config.buffer_type),
+    )
 
 
-def _cache_key(input_tensor, memory_config):
+def _out_addr_class(input_tensor, out_addr):
+    """Out buffer address modulo the input's NoC read alignment (it decides the scratch path for DRAM inputs)."""
+    is_dram = input_tensor.memory_config().buffer_type == ttnn.BufferType.DRAM
+    return out_addr % read_alignment(input_tensor.device(), is_dram)
+
+
+def needs_scratch(plan, out_addr_class):
+    """Whether some read's source and destination disagree modulo the NoC read alignment."""
+    in_p, out_p = plan["in_placement"], plan["out_placement"]
+    align = in_p.read_align
+    if out_addr_class % align or in_p.row_stride_bytes % align or out_p.row_stride_bytes % align:
+        return True
+    iw = in_p.block_width_tiles
+    for role in plan["roles"]:
+        block_col = role["block_cols"][0]
+        for issuer in role["issuers"]:
+            for r0, r1, c0, c1, _ in issuer["segments"]:
+                if r0 >= r1:
+                    continue
+                for ci in range(c0 // iw, (c1 - 1) // iw + 1):
+                    c = max(c0, ci * iw)
+                    src = (c % in_p.page_width_units) * in_p.unit_bytes
+                    dst = (c - block_col) * in_p.unit_bytes
+                    if (src - dst) % align:
+                        return True
+    return False
+
+
+def _cache_key(input_tensor, memory_config, out_addr_class=0):
     return (
         "gen_reshard",
         tuple(input_tensor.padded_shape),
@@ -751,6 +917,9 @@ def _cache_key(input_tensor, memory_config):
         PIECE_ORDER,
         STATEFUL_READS,
         EARLY_FIRST_RUN,
+        out_addr_class,
+        SCRATCH_BYTES,
+        RISC_COPY_MAX_BYTES,
     )
 
 
@@ -758,26 +927,53 @@ def _program_hash(key):
     return int.from_bytes(hashlib.blake2b(repr(key).encode(), digest_size=8).digest(), "little")
 
 
-def _build(input_tensor, output_tensor, memory_config):
+# CB slot of the scratch buffer (raw L1 per issuer; no push/pop).
+SCRATCH_CB = 0
+
+
+def scratch_layout(in_p, issuers):
+    """(rows per chunk, bytes per issuer, CB bytes) of the scratch path."""
+    rows = max(1, min(in_p.block_height_tiles, SCRATCH_BYTES // in_p.row_stride_bytes))
+    align = in_p.read_align
+    per_issuer = -(-rows * in_p.row_stride_bytes // align) * align
+    # One alignment of slack: the kernel rounds the CB base up to the source alignment.
+    return rows, per_issuer, per_issuer * issuers + align
+
+
+def _build(input_tensor, output_tensor, memory_config, out_addr_class):
     plan = describe_plan(input_tensor, memory_config)
-    in_p = placement_of(input_tensor, input_tensor.memory_config())
-    out_p = placement_of(input_tensor, memory_config)
-    aligned_page_bytes = input_tensor.buffer_aligned_page_size()
+    in_p, out_p = plan["in_placement"], plan["out_placement"]
 
-    core_ranges = ttnn.CoreRangeSet([plan["kernel_range"]])
+    core_ranges = ttnn.CoreRangeSet(plan["kernel_range"])
 
-    early = early_first_run(plan)
+    scratch = needs_scratch(plan, out_addr_class)
+    plan["scratch"] = scratch
+    early = early_first_run(plan) and not scratch
     max_segments = max(1, max(len(issuer["segments"]) for role in plan["roles"] for issuer in role["issuers"]))
+    scratch_rows, scratch_issuer_bytes, scratch_cb_bytes = (
+        scratch_layout(in_p, plan["issuers_per_core"]) if scratch else (0, 0, 0)
+    )
     compile_time_args = [
         in_p.block_height_tiles,
         in_p.block_width_tiles,
         out_p.block_width_tiles,
-        out_p.tensor_width_tiles,
-        aligned_page_bytes,
+        in_p.pages_per_row,
+        in_p.unit_bytes,
         max_segments,
-        int(STATEFUL_READS and has_row_runs(plan, in_p, out_p)),
+        int(STATEFUL_READS and not scratch and has_row_runs(plan, in_p, out_p)),
         int(early),
+        in_p.page_width_units,
+        in_p.row_stride_bytes,
+        out_p.row_stride_bytes,
+        input_tensor.buffer_aligned_page_size(),
+        scratch_rows,
+        SCRATCH_CB,
+        scratch_issuer_bytes,
+        in_p.read_align,
+        RISC_COPY_MAX_BYTES,
     ]
+    issuer_ct_index = len(compile_time_args)
+    compile_time_args.append(0)
     compile_time_args.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
 
     common_runtime_args = [0, 0]
@@ -802,20 +998,22 @@ def _build(input_tensor, output_tensor, memory_config):
             segments = role["issuers"][issuer]["segments"]
             # Unused segment slots carry an empty row range.
             padding = [(0, 0, 0, 0, segments[0][4] if segments else default_noc)] * (max_segments - len(segments))
-            first_run = first_run_args(role, segments, in_p, out_p, aligned_page_bytes)
+            first_run = first_run_args(role, segments, in_p, out_p)
             if early and role["issuers"][issuer]["runs"] == 1:
                 # The early run is all of this issuer's work: no walk.
-                walk = [(0, 0, 0, 0, first_run[3])] * max_segments
+                walk = [(0, 0, 0, 0, first_run[4])] * max_segments
             else:
                 walk = segments + padding
             runtime_args[x][y] = (
                 [role["block_rows"][0], role["block_cols"][0]] + first_run + [arg for seg in walk for arg in seg]
             )
+        ct_args = list(compile_time_args)
+        ct_args[issuer_ct_index] = issuer
         kernels.append(
             ttnn.KernelDescriptor(
                 kernel_source=str(ISSUER_KERNEL),
                 core_ranges=core_ranges,
-                compile_time_args=compile_time_args,
+                compile_time_args=ct_args,
                 runtime_args=runtime_args,
                 common_runtime_args=common_runtime_args,
                 config=ttnn.DataMovementConfigDescriptor(
@@ -824,7 +1022,18 @@ def _build(input_tensor, output_tensor, memory_config):
             )
         )
 
-    program_descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[])
+    cbs = []
+    if scratch:
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=scratch_cb_bytes,
+                core_ranges=core_ranges,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=SCRATCH_CB, data_format=ttnn.uint8, page_size=scratch_cb_bytes)
+                ],
+            )
+        )
+    program_descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     return program_descriptor, plan
 
 
@@ -833,10 +1042,11 @@ _plan_cache = {}
 
 def get_program_descriptor(input_tensor, output_tensor, memory_config):
     """Cached descriptor for this placement pair; a hit only rewrites the two buffer addresses (BB-07)."""
-    key = _cache_key(input_tensor, memory_config)
+    out_addr_class = _out_addr_class(input_tensor, output_tensor.buffer_address())
+    key = _cache_key(input_tensor, memory_config, out_addr_class)
     entry = _plan_cache.get(key)
     if entry is None:
-        program_descriptor, plan = _build(input_tensor, output_tensor, memory_config)
+        program_descriptor, plan = _build(input_tensor, output_tensor, memory_config, out_addr_class)
         program_descriptor.custom_program_hash = _program_hash(key)
         _plan_cache[key] = (program_descriptor, plan)
         return program_descriptor, plan

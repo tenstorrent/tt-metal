@@ -16,20 +16,19 @@ DST = Path(__file__).parent / "kernels" / "reader_zoned.cpp"
 
 EDITS = [
     (
-        "        const auto in_accessor = TensorAccessor(in_args, in_addr, aligned_page_bytes);\n",
+        "        const auto in_accessor = TensorAccessor(in_args, in_addr, in_page_bytes);\n",
         '        { DeviceZoneScopedN("P-T-ARGS"); }\n'
-        "        const auto in_accessor = TensorAccessor(in_args, in_addr, aligned_page_bytes);\n"
+        "        const auto in_accessor = TensorAccessor(in_args, in_addr, in_page_bytes);\n"
         '        { DeviceZoneScopedN("P-T-ACC"); }\n',
     ),
     (
-        "                    uint64_t src = in_accessor.get_noc_addr(page_row0 + piece_col0, 0, noc);\n"
-        "                    uint32_t dst = out_row_addr + (piece_col0 - block_col_begin) * aligned_page_bytes;\n",
+        "                    uint64_t src =\n"
+        "                        in_accessor.get_noc_addr(page_row0 + piece_col0 / in_page_width, src_col_bytes, noc);\n",
         "                    uint64_t src;\n"
         "                    {\n"
         '                        DeviceZoneScopedN("P-ADDR");\n'
-        "                        src = in_accessor.get_noc_addr(page_row0 + piece_col0, 0, noc);\n"
+        "                        src = in_accessor.get_noc_addr(page_row0 + piece_col0 / in_page_width, src_col_bytes, noc);\n"
         "                    }\n"
-        "                    uint32_t dst = out_row_addr + (piece_col0 - block_col_begin) * aligned_page_bytes;\n"
         '                    DeviceZoneScopedN("P-RUNS");\n',
     ),
 ]

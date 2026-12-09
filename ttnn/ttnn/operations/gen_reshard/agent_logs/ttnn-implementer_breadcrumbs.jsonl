@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","detail":"R4 RM: unit dir 206 pass, golden P/I3/O1 12 pass, pinned ttnn 24/24 via shim; fixed cache key missing buffer_type/memory_layout","ts":"2026-12-09T17:42:12+01:00"}
