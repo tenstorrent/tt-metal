@@ -2,7 +2,52 @@
 
 Run 5932 (dispatched 2026-12-08 20:55 EST), run 5963 (woken 22:15 EST for review task 1570's finding). Branch `ttp/t1561-land-the-flash-15-s-first-last-extra-sdp`.
 
-## State (23:25 EST 12-08, run 5991): chain running on land head b4574fcadc8b
+## State (01:05 EST 12-09, run 6011): land head dda3df31bb44, chain waits for blx04's turn check
+
+- Land branch `ttp/t1561-land-the-flash-15-s-first-last-extra-sdp-land` (worktree `tt-project/worktrees/t1561-land`), head
+  **dda3df31bb445b1aabd03aae319f50c2e8e1aa86** = origin/ltx-rt ba296b215de6 + the one code commit (193 added lines,
+  33 deleted). It differs from b4574fcadc8b's commit only by the op test opening the Galaxy's whole (4, 8) mesh (job
+  340's set-up failure, see "Run 6011" below). Build inputs equal b4574fcadc8b's: build 31b1be538848 reused.
+  Tree copy `/home/smarton/fasth3/data/t1561/tree-dda3df31bb44` (COMMIT, BUILD).
+- `ttp checks --target origin/ltx-rt` on dda3df31bb44: 4 checks passed (run 6011, checks.log there).
+- Ponytail lane on dda3df31bb44: see `tt-project/state/runs/6011/ponytail.json`. A later run that pushes needs the
+  lane's file in its own run folder: run the lane again on the head it pushes (same diff: seconds).
+- The head check's HyperFlow clip: ltx-rt ba296b215de6 made every job but first + last decode at HiFi4, so the old
+  want e3cfdbb1a5528bec (old base 891bd27dc747, task 1510's rows) no longer holds as served. Arm `headh` renders the
+  8-step HyperFlow text clip with `H3_VAE_DECODER_MM_FIDELITY=off` (each op's own fidelity, the decoder as before)
+  and wants e3cfdbb1a5528bec: equal frames mean the denoise and the old decode are untouched by this commit. The
+  Flash clips are first + last (decode unchanged) and run as served: 10 s wants 0b9816e082610250, 15 s ON wants
+  8adfa694a6742f08. If `headh` differs: render the same clip with the same key on a tree of ba296b215de6 before
+  judging (the difference may come from an ltx-rt commit since 891bd27dc747, not from this one).
+- Device plan, stated before the first submit on this head: blx04 only (exabox void by the 00:13 EST update),
+  one job at a time, each 600 s at most, preemptable: `optestb` (op test, about 3 box-minutes), `headf` (Flash 10 s
+  first + last, about 7), `headh` (HyperFlow 8-step, about 6-8), `flashonheadb_15` (Flash 15 s first + last ON, about
+  10; a second job if its warm-up runs past 570 s). 4 to 6 jobs, 30 to 45 box-minutes.
+- Chain: `tt-project/t1561/chain1561.sh` re-pointed (new labels, so nothing of jobs 340, 348, 352 is adopted). It
+  submits nothing before `tt-project/harness/bin/fasth3-blx04-turn` exists (a 60 s wait loop in front of the first
+  arm); after that device-lint answers 75 while it is not our turn and chainlib retries each minute. It exports
+  `FASTH3_BLX04_REASON` (device-lint's last-resort rule, correction #4346). Started detached:
+  `ttp detach chain1561 --idle-ok "waits on the blx04 turn check, then the blx04 broker" -- bash tt-project/t1561/chain1561.sh`
+  from this worktree. It ends by writing `/home/smarton/fasth3/data/t1561/HEADCHECK.txt` (last line `CHAIN1561 DONE`).
+- Job 348's Flash 10 s row on the OLD head b4574fcadc8b (frames 0b9816e082610250 = want, warm call 15.433 s) is not
+  counted for the landing: `headf` runs it again on dda3df31bb44.
+
+## Exact next step (after the chain ends)
+1. `cat /home/smarton/fasth3/data/t1561/HEADCHECK.txt`: wants `LAND CHECK PASS` (op test `1 passed`; headf, headh and
+   flashonheadb_15 rows all SAME).
+2. PASS: `git fetch origin ltx-rt`. Still ba296b215de6: in `tt-project/worktrees/t1561-land` run the ponytail lane
+   for the run's own folder, then `ttp push --detach`; wait on its retry_when. ltx-rt moved: rebase the one commit;
+   if a build input or a Flash / HyperFlow path moved, rerun the chain on the new head first (new labels).
+3. After the landing: `ttp note "landed: <full sha> ..."` (key MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES, off value 0,
+   steady calls 27.70-27.81 s on against 28.54-28.57 s off, author's table 27.77 s at 15 s); one
+   `ttp note --to sulphur` with the same plus the flicker row (static_leaves flicker 0.15500 on, 0.14833 off) and the
+   commit named as validated for serving (order o635); bring `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` up
+   to date if this task's landing is the newest validated commit (o635); `bin/fasth3-gap-row` for the row;
+   `ttp task FastH3 superseded 1540 <landed sha>`; `ttp obligation receipt o569 "<evidence>"`.
+4. FAIL: land nothing; hand back the rows and the side-by-side pairs, with the failed job's first error line and its
+   last 20 log lines.
+
+## Earlier state (23:25 EST 12-08, run 5991, land head b4574fcadc8b; replaced by the above)
 - Land head now: b4574fcadc8b81468800903e88747c54c2ef64a1 = origin/ltx-rt 14036f3c9c2fbe6a4714c31fae2e84a71e4cf26c
   + one commit (task 1578's cut of review 1576's findings: the links guard at attention_minimax_h3.py:535, its test
   row and a comment clause; 192 added lines). Re-review 1579 (run 5985) passed it with no finding. My land branch
@@ -26,7 +71,7 @@ Run 5932 (dispatched 2026-12-08 20:55 EST), run 5963 (woken 22:15 EST for review
 - Ponytail lane on b4574fcadc8b: passed in task 1578's run and in review 1579's run (5985/ponytail.json, no
   findings); not run a third time.
 
-## Exact next step (run after the chain ends)
+## Earlier next step (for head b4574fcadc8b; replaced by the above)
 1. `cat /home/smarton/fasth3/data/t1561/HEADCHECK.txt`: wants `LAND CHECK PASS` (op test passed; Flash 10 s
    0b9816e082610250, HyperFlow 8-step e3cfdbb1a5528bec, Flash 15 s 8adfa694a6742f08 all SAME).
 2. PASS and `git fetch origin ltx-rt` still 14036f3c9c2f -> `git switch ttp/t1561-land-the-flash-15-s-first-last-extra-sdp-land`,

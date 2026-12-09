@@ -1,7 +1,13 @@
 #!/bin/bash
 # chain1561.sh (no arguments): the device test on the head to be pushed, after that head's build ends
 # Task 1561's copy of task 1540's chain1540h.sh: names and paths changed, and one arm added in front (optest).
-# Head b4574fcadc8b (origin/ltx-rt 14036f3c9c2f + the extra-cores commit), its tree copy and build 31b1be538848 (equal build inputs).
+# Head dda3df31bb44 (origin/ltx-rt ba296b215de6 + the extra-cores commit, its op test on the Galaxy's whole mesh), its tree
+# copy and build 31b1be538848 (equal build inputs). Labels are new (optestb, headf, headh, flashonheadb_15) so that nothing
+# of head b4574fcadc8b's jobs (340, 348, 352) is adopted or kept. Arm headf: the Flash 10 s first + last clip as served.
+# Arm headh: the 8-step HyperFlow text clip with H3_VAE_DECODER_MM_FIDELITY=off (the decoder as before ltx-rt
+# ba296b215de6, which changed text jobs' decode), to be byte-equal to the old base's bytes: the denoise is what this
+# commit could touch, and the first + last decode did not change.
+# It submits nothing before harness/bin/fasth3-blx04-turn exists (coordinator's update of 12-09 00:13 EST).
 # Arm optest first: the op test of the extra worker cores (optest1561.sh), one job.
 # Then arm head10 (the UNCHANGED check): a Flash 10 s first + last clip and the served 8-step HyperFlow clip, to be
 # byte-equal to the base's (task 1510's head10l and servedbase rows). Then arm flashonhead_15: the Flash 15 s first +
@@ -13,11 +19,14 @@
 #   ttp detach chain1561 --idle-ok "waits on the tree build, then the blx04 broker" -- bash tt-project/t1561/chain1561.sh
 set -o pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1561; P=/home/smarton/fasth3/tt-metal/tt-project
-N=chain1561; MAXJOBS=3; ARMS="optest head10 flashonhead_15"
-SHA=$(cat /home/smarton/fasth3/data/t1561/tree-b4574fcadc8b/COMMIT 2>/dev/null)
-[ -n "$SHA" ] || { echo "$N: no tree copy at /home/smarton/fasth3/data/t1561/tree-b4574fcadc8b"; exit 3; }
+# device-lint's last-resort rule (correction #4346) wants the reason a job goes to blx04:
+export FASTH3_BLX04_REASON="exabox has no free node tonight and nothing of task 1561 moves there (coordinator's update of 2026-12-09 00:13 EST); blx04 is FastH3's dev box"
+N=chain1561; MAXJOBS=3; ARMS="optestb headf headh flashonheadb_15"
+SHA=$(cat /home/smarton/fasth3/data/t1561/tree-dda3df31bb44/COMMIT 2>/dev/null)
+[ -n "$SHA" ] || { echo "$N: no tree copy at /home/smarton/fasth3/data/t1561/tree-dda3df31bb44"; exit 3; }
 FP15=wex4s-n362-f6-e-s44,ex4s-n362-f6-e-s44
-FP10H=wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,whmos-n124-f8-t-s44,hmos-n124-f8-t-s44
+FP10=wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44
+FPH=whmos-n124-f8-t-s44,hmos-n124-f8-t-s44
 # One driver: a second call finds the first, waits for it to end and keeps its result: never two on one state file.
 PIDF=$D/$N.pid; other=$(cat $PIDF 2>/dev/null || true)
 if [ -n "$other" ] && [ "$other" != $$ ] && tr '\0' ' ' < /proc/$other/cmdline 2>/dev/null | grep -q "chain1561.sh"; then
@@ -48,9 +57,9 @@ device_fault_after() {
 arm() {
   LABEL=$1; AFAIL=0
   local k=0 spec=$D/spec-$LABEL.txt rc ev plan=$FP15 cmd chk
-  case $LABEL in head*) plan=$FP10H ;; esac
+  case $LABEL in headf*) plan=$FP10 ;; headh*) plan=$FPH ;; esac
   cmd="bash $D/run1561.sh $SHA $LABEL 570 $plan -"; chk="bash $D/run1561.sh $SHA $LABEL check $plan -"
-  case $LABEL in optest) cmd="bash $D/optest1561.sh $SHA 570"; chk="bash $D/optest1561.sh $SHA check" ;; esac
+  case $LABEL in optest*) cmd="bash $D/optest1561.sh $SHA 570"; chk="bash $D/optest1561.sh $SHA check" ;; esac
   printf 'ID=flash-t1561-%s\nTASK=t1561\nCONFIG=flash-t1561-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=%s\n' \
     $LABEL $LABEL $R $P/t636/env636.yaml "$cmd" > $spec.tmp && mv $spec.tmp $spec
   while [ $k -lt $MAXJOBS ]; do
@@ -81,14 +90,19 @@ arm() {
 SUMMARY=
 # The head's keyed build may still run (fasth3-build --tree holds this lock for its whole run): wait for its end.
 flock /home/smarton/fasth3/data/builds/31b1be538848.lock true; say "build lock free"
+# blx04's turn rule: one FastH3 job in the broker at a time, another owner's waiting job first. device-lint answers 75
+# for it once this file exists (chainlib retries each minute); before that nothing is submitted.
+while [ ! -x $P/harness/bin/fasth3-blx04-turn ]; do sleep 60; done; say "turn check present"
 for a in $ARMS; do
   [ $STOP = 0 ] || { SUMMARY="$SUMMARY $a=not-run"; continue; }
   arm $a
   SUMMARY="$SUMMARY $a=$AFAIL"; [ $AFAIL = 0 ] || FAIL=$AFAIL
 done
 T=$R/HEADCHECK.txt.tmp
-{ echo "Head check 1561: head $SHA on its own build $(cat $R/tree-b4574fcadc8b/BUILD)"
+{ echo "Head check 1561: head $SHA on its own build $(cat $R/tree-dda3df31bb44/BUILD)"
   echo "want (first 16 of frames_sha256): Flash 10 s first + last s44 0b9816e082610250 and HyperFlow 8-step s44 e3cfdbb1a5528bec"
+  echo "base: ltx-rt ba296b215de6. HyperFlow (arm headh) is rendered with H3_VAE_DECODER_MM_FIDELITY=off, the decoder as before"
+  echo "ba296b215de6, against the bytes of the old base 891bd27dc747; the Flash clips run as served (first + last decode unchanged)"
   echo "(task 1510's head10l and servedbase rows: the base's bytes); Flash 15 s first + last s44 8adfa694a6742f08 (arm flashon112_15)"
   python3 - $R $ARMS <<'PY' 2>&1
 import json, os, sys

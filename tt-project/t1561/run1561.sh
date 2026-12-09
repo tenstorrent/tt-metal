@@ -70,6 +70,9 @@ flashoff*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_AGMM_TABLE_
 # flashld*: the 15 s spread arm of rule addendum 2: dense, no floor, the floor rung 113664 as a plain rung (1474's arm LD)
 flashld*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_AGMM_TABLE_FLOOR=0 T1510_LADDER=${T1510_RUNGS:-113664}; PASSES=flash ;;
 # head*: the head check: Flash as served (the head's own chunk table) and, in a second process, the 8-step HyperFlow adapter
+# headh*: the head check's HyperFlow clip with the decoder as before ltx-rt ba296b215de6 (each op's own fidelity),
+# so its frames compare with the old base's bytes
+headh*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 H3_VAE_DECODER_MM_FIDELITY=off; PASSES="flash hyperflow" ;;
 head*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; PASSES="flash hyperflow" ;;
 served*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; PASSES="hyperflow lightx2v" ;;
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
