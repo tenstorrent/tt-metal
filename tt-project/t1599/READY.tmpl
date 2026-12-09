@@ -1,0 +1,16 @@
+READY: f302 (om-f3-gbh02, OM-F3-GBH02, a TYO2 serving box) takes FastH3 device jobs in idle windows only. Written @WHEN@ by FastH3 task 1599.
+users first: this box serves users. A FastH3 job enters only through the box's broker by @LANE@/bin/submit1599.sh: preemptable, at most 600 s (never more), one at a time, and only when the broker shows no job running but sulphur's own preemptable serving worker, nothing queued, and the stream-hold check sulphur named passes; else exit 75 and nothing is sent. The job gives the chips back at once on the broker's SIGTERM and on the stop file of sulphur's guard.
+folder: @LANE@ (the only place FastH3 writes on this box; sulphur's trees, caches, services, broker and hold files are read-only for us).
+commit: ltx-rt @COMMIT@ (Python tree tree-ba296b215de6; build build-f1d42f712847, copied from blx04, not compiled on the box; its ttnn and tt_metal equal that commit's).
+staged (markers): @MARKERS@
+weights, sha256 equal to blx04's lists: @WEIGHTS@
+entry route and stream-hold check (from sulphur's answer, file ROUTE): @ROUTE@
+proof clip, bytes equal to its blx04 twin (job 366): @BYTES@. @PROOF@
+one device job, from blx04 (no retry loop: on exit 75 hand off waiting and try in the next idle window; tell sulphur before and after, the way its answer names):
+  tt-project/t1599/send1599.sh check
+  tt-project/t1599/send1599.sh submit <tag> <budget s, 150..570> <label> [<file under tasks/ of KEY=VALUE lines>]
+  tt-project/t1599/send1599.sh wait     (a retry_when probe: 0 once the job has left the broker)
+  tt-project/t1599/send1599.sh after    (WORKER_BACK once sulphur's serving worker runs again; else tell sulphur)
+  results: out/<label>/<label>-<clip>.json and the clip files; log jobs/<tag>/flash.log; jobs/<tag>/RESULT says DONE, STOPPED (send it again in the next idle window) or FAILED (first error and last 20 log lines in the broker's log of the job).
+  another head: on blx04 `tt-project/t1599/stage1599.sh tree <commit>` (only a head whose ttnn and tt_metal equal the build's).
+rules of this box: never a 1200 s job; no job while a user job runs or waits or a stream holds the box; nothing of sulphur's is changed, moved or worked around; no reset, power cycle, chip write, TDP or clock change, no sudo; no login, key or token on the box; fewer than 32 chips: the job opens nothing and sulphur and Quad are told by note.

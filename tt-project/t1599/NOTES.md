@@ -2,7 +2,7 @@
 
 Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST (America/Toronto).
 
-## State (01:36 EST 12-09, run 6045)
+## State (01:52 EST 12-09, run 6045)
 
 | cell | state |
 | --- | --- |
@@ -50,7 +50,13 @@ No ledger entry yet: nothing was changed on the box (read-only reads under `ttp 
   route. Refuses (exit 75) without `tt-project/t1599/LANE`, the one-line file with the folder from sulphur's answer to (a).
   The driver staged as `in/drive_flash.py` is `t1593/drive_flash1593.py` unchanged (nothing in it names a box).
 - `cmp1599.py`: the proof clip's record beside the blx04 twin (hashes equal or not, seconds rows).
-- Still to write: `chain1599.sh` (the sender: occupancy, lock, submit, status, rows) and `READY.tmpl`.
+- `send1599.sh` (blx04 side, the sender, one short call per step, no loop): `check`, `submit <tag> <budget> <label>`,
+  `wait` (a retry_when probe), `after` (WORKER_BACK / WORKER_WAITS / WORKER_NOT_BACK), `rows <label>` (record beside the
+  twin -> `/home/smarton/fasth3/data/t1599/ROWS.txt` with ROW, RECONCILE, GAP, CMP and BYTES_EQUAL or BYTES_DIFFER),
+  `ready` (fills `READY.tmpl`, puts READY in the lane folder). Refuses (exit 75) without `tt-project/t1599/LANE`.
+  The rows and READY text steps were tested here on the twin record (`/home/smarton/fasth3/data/t1599/test/rows`).
+- `READY.tmpl`: the marker's text (folder, commit, staged markers, weights, route, proof rows, how to send a job, rules).
+- All local files are written. Nothing is left to write before sulphur's answer.
 
 ## Set-up plan once (a) is answered
 
@@ -74,5 +80,8 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
    after the note was filed, only if (a) is unanswered.
 2. With (a): write `tt-project/t1599/LANE`, stage (small, build, tree, venv, check, weights), ledger entries.
 3. With (c): write `$T/ROUTE` on the box (`route=yield` or `route=broker` + `hold=<their check>`).
-4. Only in a run whose Restrictions block shows the 4386/4379 exception: tell sulphur, proof clip through
-   `submit1599.sh`, compare with the twin, check the worker has the box back, tell sulphur, READY.
+4. Only in a run whose Restrictions block shows the 4386/4379 exception, in an idle window, after telling sulphur:
+   `send1599.sh check`, `send1599.sh submit p1 570 flashon-f302` (the first job may end STOPPED while cache leaves
+   build: send it again in the next idle window), hand off waiting on `send1599.sh wait`, then `send1599.sh after`
+   (tell sulphur the job ended; WORKER_NOT_BACK: tell sulphur at once), `send1599.sh rows flashon-f302`,
+   `send1599.sh ready`, `ttp note "READY: f302 <lane>/READY <bytes equal or not>"`, `ttp obligation receipt o634`.
