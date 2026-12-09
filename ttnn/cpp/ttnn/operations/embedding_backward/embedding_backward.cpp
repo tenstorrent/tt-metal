@@ -6,6 +6,8 @@
 
 #include <utility>
 
+#include <tt-metalium/mesh_device.hpp>
+
 #include "ttnn/common/constants.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -48,6 +50,20 @@ Tensor embedding_bw(
             output_gradient_tensor_arg,
             output_mem_config,
             DataType::BFLOAT16,
+            num_embeddings,
+            optional_output_tensor);
+    }
+
+    // Quasar reshuffles scatter tiles in 16-bit DEST only. Keep the existing narrow-dtype path.
+    if (output_gradient_tensor_arg.device()->arch() == tt::ARCH::QUASAR) {
+        TT_FATAL(
+            out_dtype != DataType::FLOAT32 && output_gradient_tensor_arg.dtype() != DataType::FLOAT32,
+            "embedding_bw: FLOAT32 scatter is not supported on Quasar");
+        return ttnn::prim::embedding_backward(
+            input_tensor,
+            output_gradient_tensor_arg,
+            output_mem_config,
+            out_dtype,
             num_embeddings,
             optional_output_tensor);
     }

@@ -200,7 +200,7 @@ def test_embedding_bw_repeated_indices(seq_len, embedding_dim, num_embeddings, h
         index = torch.randint(0, num_embeddings, (seq_len,))
     index = index.long()
 
-    grad_dtype = ttnn.bfloat16 if output_dtype == ttnn.float32 else output_dtype
+    grad_dtype = output_dtype
     grad = ttnn.from_torch(
         torch.randn(1, 1, seq_len, embedding_dim), dtype=grad_dtype, layout=ttnn.TILE_LAYOUT, device=device
     )
@@ -341,7 +341,15 @@ def test_embedding_bw_bfloat16_single_program_with_program_cache(device):
             torch.randn(1, 1, num_tokens, embedding_dim), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
         )
         with device.cache_entries_counter.measure():
-            ttnn.embedding_bw(index, weights, grad, dtype=ttnn.bfloat16)
+            out = ttnn.embedding_bw(index, weights, grad, dtype=ttnn.bfloat16)
+
+        index_values = ttnn.to_torch(index).reshape(-1).long()
+        grad_values = ttnn.to_torch(grad).reshape(num_tokens, embedding_dim).double()
+        reference = torch.zeros(num_embeddings, embedding_dim, dtype=torch.float64)
+        reference.index_add_(0, index_values, grad_values)
+        got = ttnn.to_torch(out).reshape(num_embeddings, embedding_dim).double()
+        row_scale = reference.abs().amax(dim=1, keepdim=True)
+        assert torch.all((got - reference).abs() <= 0.01 * row_scale)
     assert device.cache_entries_counter.total == 1
 
 
