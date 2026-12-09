@@ -95,6 +95,12 @@ std::optional<std::string> find_unsupported_feature(
     if (attributes.output_tile.has_value() && attributes.output_tile->get_tile_shape() != tile_32x32) {
         return "an output tile other than 32x32";
     }
+    // A plan walks A's batches, each with its own B batch or the one B, so B batches past A's would go uncomputed.
+    const uint32_t A_batches = get_batch_size(A.padded_shape());
+    const uint32_t B_batches = get_batch_size(B.padded_shape());
+    if (B_batches > 1 && A_batches != B_batches) {
+        return fmt::format("a B with {} batches against an A with {} (broadcasting A's batch)", B_batches, A_batches);
+    }
     return std::nullopt;
 }
 
