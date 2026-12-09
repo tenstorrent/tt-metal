@@ -66,7 +66,10 @@ bin)
   # only the box-side scripts and the tip's env file, again (rsync renames each over the old one); the inputs stay
   mkdir -p $S/bin $S/tasks
   cp $P/t1593/box1593.sh $P/t1593/job1593.sh $P/t1593/build1593.sh $S/bin/
-  printf '%s\n' T1593_TREE=tree-b3c81d4fdda5 T1593_BUILD=build-a29b7b89691c > $S/tasks/t1593-tip.env
+  # the lane's tip tree: `bin tree-<12 hex>` names another staged tree of build-a29b7b89691c
+  TT=${2:-tree-77a54c85f2b5}; [[ $TT =~ ^tree-[0-9a-f]{12}$ ]] || { echo "bin: not a tree name: $TT"; exit 3; }
+  $SSH $BOX "test -s $T/$TT/COMMIT" || { echo "bin: no staged $TT on the box"; exit 3; }
+  printf '%s\n' T1593_TREE=$TT T1593_BUILD=build-a29b7b89691c > $S/tasks/t1593-tip.env
   (cd $S && sha256sum bin/box1593.sh bin/job1593.sh bin/build1593.sh tasks/t1593-tip.env > $S/SHA256SUMS.bin)
   "${RS[@]}" $S/bin/box1593.sh $S/bin/job1593.sh $S/bin/build1593.sh $BOX:$T/bin/
   "${RS[@]}" $S/tasks/t1593-tip.env $BOX:$T/tasks/

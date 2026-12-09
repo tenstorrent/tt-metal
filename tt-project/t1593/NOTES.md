@@ -107,14 +107,36 @@ coordinator, 00:55 EST): soak stopped 00:38 EST, 32 of 32 chips read 00:40 EST, 
 - Run 6098 hands off `waiting` on `ttp detach --check tt-project/state/runs/6098/tip1593b.rc` (update of 03:02 EST:
   no polling inside the run).
 
+## State (03:45 EST 12-09, run 6133)
+- tip1593b ended rc 0 at 03:34 EST (TIP_DONE, READY sha 66b343d4b34aa39e): build-a29b7b89691c is on the box (copied
+  from blx04's fasth3-build output, not compiled there), import check IMPORT_OK, tip check clip t1-081010 (tree
+  b3c81d4fdda5, 03:27-03:34 EST, rc 0) byte-equal to the proof clip p1-072602 (noise, latent 9e4ba95f7a2ecf18, frames
+  0b9816e082610250, audio). Rows in data/t1593/CMP-tip.txt: the call 15.308 s at load 28.4 (its second ROW, labelled
+  blx04 by cmp1593.py, is this box's own proof clip: 15.351 s at load 40.4; blx04's twin, job 366, is 17.186 s at 44.8).
+- Update of 03:32 EST: ltx-rt moved to 77a54c85f2b5 (task 1621, Python only on top of a29b7b89691c). Ordered: the
+  lane's tip tree at that commit and one Flash 10 s text clip, seed 44, 1344x768, that must take rung 73728; `ROWS tip
+  77a54c85f2b5: ...` in the progress, or `FIRST: tip 77a54c85f2b5 fails: <what>` at once.
+- For it: text1593.sh (new), started 03:41 EST as `ttp detach text1593` in run 6133 (log and rc:
+  tt-project/state/runs/6133/text1593.log, .rc). It stages tree-77a54c85f2b5, writes tasks/t1593-tip77.env, runs the
+  import check, sends the clip (plan wmos-n243-f6-t-s44,mos-n243-f6-t-s44, label flashon-c21x, tags x<i>-HHMMSS, at
+  most 5 sends of 570 s while a send stops on time) under `ttp lock yyz2-c21u08`, and posts the ROWS or FIRST note
+  itself. On a pass it moves tasks/t1593-tip.env to tree-77a54c85f2b5 (`stage1593.sh bin tree-77a54c85f2b5`), appends
+  a "tip tree since" line to the READY builds block (the old block is kept as data/t1593/READY.block.b3c8) and posts a
+  `READY:` note. At 03:40 EST the lock was held by task 1573 with 5 waiting: the clip may start late.
+- Results land in data/t1593/: TEXT.row (one JSON line: job, bucket, buckets_seen, call_s, load1, hashes, pass,
+  equal_to_blx04_job_371), TEXT.line (the log's `T1205 clip` line, the line that names the rung), TEXT.tag,
+  TEXT.first (only on a fail), CMP-text.txt (beside blx04's job 371, data/t1526/out/flashon-x1574t, read only: rung
+  73728, latent 73e4c51f503360d3), chain/x*.log.
+
 ## Next steps, in order
-1. Read tt-project/state/runs/6098/tip1593b.rc and the last lines of tip1593b.log.
-   rc 0 (TIP_DONE): check the READY file on the box has the final builds block (`ssh yyz2-c21u08 'tail -n 12
-   /mnt/raid/smarton/fasth3-c21u08/READY'`), hand off done with the tip clip's rows (data/t1593/CMP-tip.txt).
-   rc 8: the tip clip's bytes differ from the proof clip: read CMP-tip.txt for the first stage that differs, say so,
-   follow-up for a blx04 twin at the tip (READY keeps the interim block: tip jobs wait). Other rc: the log's TIP_FAIL
-   line names the step (3 inputs/ssh, 4 no importing build, 5 job failed, 6 no record, 7 READY not sent); for a failed
-   device job quote the last 20 lines of data/t1593/chain/t<i>-*.log and its first error line.
-2. If the chain compiled on the box (its log says "compile"): the ledger entry it added closes by its probe; check
-   `ttp machines change list yyz2-c21u08`.
+1. Read tt-project/state/runs/6133/text1593.rc and the last lines of text1593.log.
+   rc 0 (TEXT_DONE): quote data/t1593/TEXT.line and TEXT.row in the hand-off, check `ssh yyz2-c21u08 'tail -n 3
+   /mnt/raid/smarton/fasth3-c21u08/READY; cat /mnt/raid/smarton/fasth3-c21u08/tasks/t1593-tip.env'`, hand off done.
+   rc 9: the clip took another rung (FIRST note posted by the script; TEXT.row has buckets_seen). rc 7: the clip passed
+   and the env file or READY did not move (the log's TEXT_PART line): run `stage1593.sh bin tree-77a54c85f2b5` and
+   the READY lines of text1593.sh step 4 by hand. Other rc: the log's TEXT_FAIL line names the step (3 tree or env
+   file, 4 import check, 5 occupancy, 6 job failed or no record); for a failed device job quote data/t1593/chain/
+   x<i>-*.log's last 20 lines (and chain/x<i>-*.tail, the box log's tail) and its first error line. On any fail
+   stage1593.sh's `bin` default tree goes back to tree-b3c81d4fdda5.
+2. `ttp obligation progress o639 "<the ROWS line>"`.
 3. Seconds row at load 16 or under: owed while task 1542's render runs on the box; a follow-up.
