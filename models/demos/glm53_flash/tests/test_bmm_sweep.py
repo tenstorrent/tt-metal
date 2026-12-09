@@ -11,12 +11,12 @@ from __future__ import annotations
 import json
 import math
 import time
+from types import SimpleNamespace
 
 import pytest
 import torch
-from loguru import logger
-
 import ttnn
+from loguru import logger
 
 SHAPES = [("absorb_q", 16, 32, 256, 512), ("absorb_o", 16, 32, 512, 256)]  # (name, H, M, K, N)
 N_REP = 40
@@ -105,3 +105,23 @@ def test_bmm_sweep(mesh_device):
         logger.info(f"  {'default':36s} {d[1]:8.1f} us  (best {d[1] / rows[0][1]:.2f}x)")
         ok = [r for r in rows if r[2] == r[2] and r[2] > 0.9999]
         logger.info("BEST " + json.dumps({"name": name, "default_us": d[1], "best_us": ok[0][1], "label": ok[0][0]}))
+
+
+@pytest.mark.parametrize(
+    "grid, heads, expected",
+    [
+        ((12, 10), 16, (12, 2)),
+        ((12, 10), 24, (12, 2)),
+        ((11, 10), 16, (11, 2)),
+        ((11, 10), 24, (11, 3)),
+        ((8, 8), 16, (8, 2)),
+        ((8, 8), 24, (8, 3)),
+    ],
+)
+def test_absorb_bmm_config_fits_device_grid(grid, heads, expected):
+    from models.demos.glm53_flash.tt.dsa import TtDSA
+
+    attention = SimpleNamespace(full_grid=ttnn.CoreCoord(*grid), H=heads)
+    config = TtDSA._absorb_bmm_config(attention, N=512, in0_block_w=1)
+
+    assert (config.compute_with_storage_grid_size.x, config.compute_with_storage_grid_size.y) == expected
