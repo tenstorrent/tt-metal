@@ -131,15 +131,29 @@ coordinator, 00:55 EST): soak stopped 00:38 EST, 32 of 32 chips read 00:40 EST, 
   TEXT.first (only on a fail), CMP-text.txt (beside blx04's job 371, data/t1526/out/flashon-x1574t, read only: rung
   73728, latent 73e4c51f503360d3), chain/x*.log.
 
-## Next steps, in order
-1. Read tt-project/state/runs/6133/text1593.rc and the last lines of text1593.log.
-   rc 0 (TEXT_DONE): quote data/t1593/TEXT.line and TEXT.row in the hand-off, check `ssh yyz2-c21u08 'tail -n 3
-   /mnt/raid/smarton/fasth3-c21u08/READY; cat /mnt/raid/smarton/fasth3-c21u08/tasks/t1593-tip.env'`, hand off done.
-   rc 9: the clip took another rung (FIRST note posted by the script; TEXT.row has buckets_seen). rc 7: the clip passed
-   and the env file or READY did not move (the log's TEXT_PART line): run `stage1593.sh bin tree-77a54c85f2b5` and
-   the READY lines of text1593.sh step 4 by hand. Other rc: the log's TEXT_FAIL line names the step (3 tree or env
-   file, 4 import check, 5 occupancy, 6 job failed or no record); for a failed device job quote data/t1593/chain/
-   x<i>-*.log's last 20 lines (and chain/x<i>-*.tail, the box log's tail) and its first error line. On any fail
-   stage1593.sh's `bin` default tree goes back to tree-b3c81d4fdda5.
-2. `ttp obligation progress o639 "<the ROWS line>"`.
-3. Seconds row at load 16 or under: owed while task 1542's render runs on the box; a follow-up.
+## Run 6155 (2026-12-09 04:10-04:30 EST): the text clip at tip 77a54c85f2b5 passed; hand-off done
+- text1593 ended rc 0 (TEXT_DONE 19a48c1a9eed018a at 04:06:37 EST). Job x1-084209 (04:04:23-04:06:23 EST, tree
+  77a54c85f2b5 on build-a29b7b89691c, load 31.39 at its start): exit code 0, rung 73728 (buckets_seen [73728],
+  MiniMaxH3FlashPipeline, 6 forwards, dynamic_length false), encoder 0.25 s, denoise 12.28 s (2.028 s a forward),
+  VAE decode 1.78 s, the call 14.437 s at a 1-minute host load of 39.2. Latent 73e4c51f503360d3, frames
+  39e37bae75d571d8: latent, frames, audio and both noises equal blx04's job 371 (its call 14.433 s at load 50.4).
+- The rung line of the timed clip (the box's jobs/x1-084209/flash.log line 302; 09:06:02 UTC is 04:06:02 EST):
+  `packed sequence 73475 -> bucket 73728, 9216 rows/device, 0 condition rows`. The chain left data/t1593/TEXT.line
+  empty (its remote grep matched nothing); run 6155 wrote that log line into it by hand.
+- On the box at 04:08 EST: READY sha256 19a48c1a9eed018a (the "tip tree since 2026-12-09 04:06 EST:
+  tree-77a54c85f2b5" line is in it), tasks/t1593-tip.env = tree-77a54c85f2b5 + build-a29b7b89691c, /mnt/raid 267 G
+  free, load 40.0 (task 1542's CPU render at about 18.6 cores and another task's lane job).
+- The chain posted the `ROWS tip 77a54c85f2b5: ...` and `READY:` notes itself (no "note was not posted" line).
+- Other tasks already run on the lane (ledger entries 8507, 8513, 8515, 8520, 8521, 8525: tasks 1573, 1603, 1617,
+  1591, 1622): o634's receipt filed with that.
+- Nothing under task 1526's outputs was written in this run (read only). Writes: tt-project/t1593,
+  /home/smarton/fasth3/data/t1593, the lane folder on the box (none in this run).
+
+## Left: the seconds row at a host load of 16 or under (a follow-up of the hand-off)
+Every seconds row of this lane was read at a 1-minute load of 28 to 40 (task 1542's CPU render on CPUs 40-63 and
+other lane jobs). The 00:45 EST update wants such a row taken again. For it: `low1593.sh` (new in run 6155, not yet
+run): it reads the load, sends nothing over 16 (exit 75), else one job of at most 570 s under `ttp lock yyz2-c21u08`
+with the proof clip's request at the tip tree, compares it with data/t1593/out/flashon-c21 (the proof clip), writes
+data/t1593/LOW.row, adds one line to READY and posts the ROWS note. Start it once
+`ssh yyz2-c21u08 "cut -d' ' -f1 /proc/loadavg"` reads 16 or under:
+`ttp detach low1593 --idle-ok "waits on the yyz2-c21u08 lock" -- tt-project/t1593/low1593.sh`.
