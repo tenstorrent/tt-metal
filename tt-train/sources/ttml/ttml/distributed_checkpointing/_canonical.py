@@ -88,8 +88,8 @@ def _carrier(key: str, dtype: str):
 
 
 def _as_result(array: np.ndarray, dtype: str) -> np.ndarray:
-    result_dtype = LOGICAL_DTYPES.get(dtype)
-    return array.view(result_dtype) if result_dtype is not None else array
+    target = LOGICAL_DTYPES[dtype]
+    return array.view(target) if array.dtype != target else array
 
 
 def _read_shards(value, mesh_coords: list[tuple[int, ...]]) -> list:
@@ -196,9 +196,7 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
         padded = (1,) * (len(info.canonical_shape) - arr.ndim) + arr.shape
         if padded != info.canonical_shape:
             raise LayoutError(f"{name}: a {list(arr.shape)} array for a canonical {list(info.canonical_shape)}")
-        if arr.dtype != np.dtype(ml_dtypes.bfloat16) and not (
-            np.issubdtype(arr.dtype, np.number) or arr.dtype == np.bool_
-        ):
+        if arr.dtype != ml_dtypes.bfloat16 and not (np.issubdtype(arr.dtype, np.number) or arr.dtype == np.bool_):
             raise CheckpointError(f"{name}: cannot convert array of dtype {arr.dtype} to {dtype}")
         canonical[name] = arr.reshape(info.canonical_shape)
     for state in fsdp_states:
