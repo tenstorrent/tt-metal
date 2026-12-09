@@ -283,3 +283,35 @@ Exact next steps (item 3 proof on yyz2-d30u08, lane lock held by task #1631 at 0
 6. Item 4: in submit1598.sh/gate1598.sh require all three before a submit: sulphur's own note that f202 is
    free, the STOPPATH line, and f202's /health with device_ready and worker_up true (take the `ready=` check of
    tt-project/t1599/submit1599.sh lines 80-110). The idle check or a clock alone is never a go.
+
+## State of task 1639, run 6221, 06:46 EST 12-09 (nothing submitted yet)
+
+Orders that changed the plan above (coordinator updates of 06:25, 06:33 and 06:39 EST; the newest wins):
+- The stop-path proof runs on **blx04 through its broker** (both lanes were queued at 06:30 EST), not on
+  yyz2-d30u08: own copy of the blx04-submit.sh template, `FASTH3_BLX04_REASON`, preemptable, 600 s, one job.
+  The lane proof clip on d30u08 is dropped; the proof clip that counts is the one on f202.
+- Nothing goes to f202 until both hold (sulphur's note c51d9a2f918aa0bd, data): (1) `STOPPATH: ok <commit>`: our
+  stop path closes the device on a stop **at any point**, shown on a box of ours; (2) `ttp task sulphur status
+  9912` prints done and f202's /health shows no 'preparing'. Then, right before the submit: ltx-idle-check rc 0
+  and /health device_ready and worker_up true. Never a clock. If 9912 is not done when the proof is in: hand
+  off `waiting` on a read-only probe of those two reads ending with `|| exit 1`.
+- The job-526 account is never sent to sulphur again; at most one note to it, when the lane is READY.
+
+Plan of the proof (files to write in tt-project/t1598: job1598b4.sh, blx04-submit.sh, chain1598b4.sh; the
+driver gets a `_stop_gate` fixture ahead of `mesh_device`, so a stop before the open never opens the device):
+- one broker job, body budget 550 s, four stops with the loop of job1598.sh (stop file, SIGTERM at 4 s,
+  SIGUSR1 dump at 8 s, never SIGKILL): A during the text-encoder conversion (`converting weights to device:`),
+  B right after `T1205 body: the device is open`, C during the fixture's device open, D before the open.
+  Per stop: seconds from the stop to the driver's exit, rc, `1 passed`, and that no process of ours keeps
+  /dev/tenstorrent open. The broker gives 10 s between SIGTERM and SIGKILL: C's seconds are reported against it.
+- blx04 paths: build /home/smarton/fasth3/data/builds/f1d42f712847, tree
+  /home/smarton/fasth3/data/t1598/stage/tree-ba296b215de6, work folder /home/smarton/fasth3/data/t1598/b4
+  (own jit and dit folders; dit/minimax-h3 = links to the leaves of t1444's cache except text_encoder).
+
+Finding: on blx04 `data/t1444/dit_cache/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP` is a symlink into
+sulphur's cache. The text_encoder leaf for f202 must be our own conversion from a lane
+(yyz2-c21u08:/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP,
+47 G, 453 files, cache_dict.json sha256 57771b2082764653), never that link.
+
+Next step: write the three files and the fixture, `bash -n`, py_compile, `ttp killscan`, tp-commit, then
+`ttp detach stoppath1598 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1598/chain1598b4.sh sp1 A,B,C,D`.
