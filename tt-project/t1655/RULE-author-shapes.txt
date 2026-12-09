@@ -1,0 +1,31 @@
+RULE of task 1655 (Flash first + last: are three defects the model's own on this hardware, or our port's?)
+Written 2026-12-09 10:35 EST, before any author's-branch clip of this task was rendered or opened. Never rewritten.
+
+The rule, as the spec gives it (no word changed):
+  A defect is 'the model's own on this hardware' when the author's clip shows it at the same seed
+    (a and c: kept_min under 0.3 in the middle of the clip; b: a mid-clip luma fall of 15 grey levels or more at seed 44);
+  'ours' when the author's clip holds (kept_min over 0.5; fall under 8 grey levels);
+  in between: not known, and say so.
+
+Defects (task 1644's table, section 2 parts C and F; ex4 first + last pictures, 6 forwards, rung on and off alike):
+  a. 15 s 768x1344, seeds 44, 42, 43: the sign wall is gone mid-clip and back at the last frame.
+  b. 15 s 1536x672: mid-clip darkening (seed 44: 37 grey levels).
+  c. 10 s 768x1344, seed 49: another scene in the middle of the clip. Read with the rung off.
+
+How each number is read (fixed here):
+  kept_min  = the lowest of bgkept.py's kept_25 / kept_50 / kept_75 / kept_100 on the common export of the clip
+              (task 1622's export line), the same tool and export for the author's clip and ours.
+  luma fall = mean Y at frame 0 minus the lowest mean Y of any frame, from the lossless frames.
+  Author's clip = branch pshah/hyperflow-flash at commit 4bf18ea1f153, same pictures, prompt, seed, 6 forwards and
+              the same video start-noise sha256 as our clip. A clip whose noise sha256 differs is not a row.
+  A canvas the author's branch refuses is its own row ('refused'), and the defect is then 'not known'.
+  The stills sheet is read before a number is quoted; where the sheet and the number disagree, the verdict is
+  'not known' and both are given.
+  Defect a is judged per seed; no mean over seeds is judged.
+
+Said openly, not a change of the rule: for seed 44 at both 15 s shapes an author's clip already existed when this
+file was written (task 1642, blx04 broker job 476, 09:02-09:06 EST 12-09), and its rows
+(tt-project/t1642/rows-fl15.txt: 768x1344 kept_min 0.128; 1536x672 mean Y 130.3 at frame 0, lowest 96.2) were read
+by this task before this file was committed. The spec's thresholds were written by the coordinator with task 1642's
+note in hand too. Blind to this file: 10 s 768x1344 seed 49, 15 s 768x1344 seeds 42 and 43, and any further
+15 s 1536x672 seed.
