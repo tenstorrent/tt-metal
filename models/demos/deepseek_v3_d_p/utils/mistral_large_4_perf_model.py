@@ -3,28 +3,27 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Mistral Large 4 (ML4) prefill performance model: operation models of the ML4 graph on a 4x4 stage, and their
-composition into a time per 2560-token chunk for 8x9 (SC4, eight stages) and 2x36 (one Galaxy) layouts.
+composition into a time per 2560-token chunk on ML4's only layout, two 36-layer 4x4 stages on one Galaxy.
 
 Scenario (``Scenario`` fixes every assumption it varies; the rest is fixed below): one user (the manifest's
 ``PREFILL_NUM_USERS``), 2560-token chunks, traced, a 4x4 [LINE, RING] tray-half stage with SP 4 on axis 0 and TP 4 on
 the ring (``manifests/mistral_large_4_4x4.json``), scaled-FP8 KVPE cache, the chunk at context position ``prefix``
-(tokens already cached for the user, 0 .. 1,048,576 - 2560). Stage splits are ``compute_layer_split``'s: 8 x 9 layers
-or 2 x 36. The last stage's last layer is KV-only (``kv_only_last_layer``) and prefill builds no LM head; the LM head
-(vocab 204,800, softcap 30) runs once per request on the sanity path only and is modelled per request.
+(tokens already cached for the user, 0 .. 1,048,576 - 2560). The layout is ``SPLIT``: stage 0 = layers [0, 36), stage
+1 = [36, 72), one per tray half, the production prefill runner under tt-run (``run_multirank_pcc.sh mistral_large_4
+sc1_4x4``). The activation and layer 35's KV record (scaled FP8, 704 B a row) cross the cut at 36; layer 71 is KV-only
+(``kv_only_last_layer``) and prefill builds no LM head; the LM head (vocab 204,800, softcap 30) runs once per request
+on the sanity path only and is modelled per request.
 
 How a stage time is built (``stage_time``), per layer, then summed, then the stage's D2D transfers added:
 
-* **Measured anchor, GLM-5.3 on the same stage**: GLM-5.3 ``sc1_4x4`` (two 4x4 stages of 39 layers on one Galaxy, SP
-  axis 0, traced, 2560-token chunks, real weights, the CI 1M request) on current code, measured for this model on a
-  75 W ("8 kW") Galaxy (``GLM53_SC1_4X4_75W``). GLM-5.3 shares ML4's skeleton (absorbed MLA over the 576-wide latent,
-  the DSA indexer of 32 x 128 heads and top-2048, the MoE block, the stage runner), so its measured stage carries what
-  this model does not resolve per op (norms, residual adds, KV write and ack, launches, real-routing effects, and the
-  measured components' own error) as a per-layer ``residual`` calibrated at the first probe (negative when the
-  isolated components sum to more than the in-stack layer), and the growth with context as a per-full-indexer-layer
-  ``depth`` term (``fit_glm53``), both calibrated with the GLM-5.3 compositions of both stages (the period is their
-  max). The 130 W CI gate baseline (``GLM53_SC1_4X4_CI``, one point at @1020k, set by #67713) bounds the optimistic
-  depth. Earlier curves (b06u02, 2026-11-26) predate #64501, before which GLM-5.3's shared layers on a [LINE, RING]
-  4x4 stage gathered the whole KVPE prefix; they are not used.
+* **Measured anchor, GLM-5.3 on the same stage and host**: GLM-5.3 ``sc1_4x4`` (two 4x4 stages of 39 layers on one
+  Galaxy, SP axis 0, traced, 2560-token chunks, real weights, the CI 1M request) on current code, on the host that runs
+  ML4, at 130 W (``GLM53_SC1_4X4_130W``). GLM-5.3 shares ML4's skeleton (absorbed MLA over the 576-wide latent, the DSA
+  indexer of 32 x 128 heads and top-2048, the MoE block, the stage runner), so its measured stage carries what this
+  model does not resolve per op (norms, residual adds, KV write and ack, launches, host gaps between chunks,
+  real-routing effects, and the measured components' own error) as a per-layer ``residual`` calibrated at the first
+  probe, and the growth with context as a per-full-indexer-layer ``depth`` term (``fit_glm53``), both calibrated on
+  GLM-5.3's period (the max over its two stages).
 * **Measured components** of a layer, isolated on a 4x4 stage: the MoE block per op (``BLOCK_US``: ML4 at SP axis 0;
   GLM-5.3 at SP axis 1, the closest row) and GLM-5.3's sparse MLA attention half, full and shared layers
   (``test_sparse_mla_perf`` "Galaxy 4x4" targets: estimates scaled from one Galaxy, SP on axis 1).
@@ -32,15 +31,23 @@ How a stage time is built (``stage_time``), per layer, then summed, then the sta
   64/64 and v 128, NoPE layers' wider q and wkv_b1, KV consumers without a KV branch, the indexer query from
   LayerNorm(hidden), SSMax), the dense layer (I 24576 against 12288) and ML4's D2D payloads, as theoretical per-chip
   bounds scaled by the scenario's time-per-ideal multipliers.
+* **ML4 calibration, measured on ML4's own stage pair** (``ML4_SC1_4X4_130W``, ``fit_ml4``): the composition above
+  under-predicts ML4 on the same host and power, by ~1 ms on every layer at short context and by ~1.5x on a full
+  layer's growth with context (per-layer acks: shared layers 3.6-3.8 against GLM-5.3's 2.5 ms; a full layer grows 14 ms
+  to 1M against GLM-5.3's 9.3 ms). Neither excess is attributed to an op (no ML4 op profile at depth). Two numbers
+  absorb them: ``excess_ms`` per layer, fitted at the first probe, and ``depth_ratio`` on the GLM-5.3 depth, fitted at
+  the deepest; the other probes (positions, stages, layer kinds) validate the model's shape
+  (``tests/test_mistral_large_4_perf_model.py``).
 
-The depth term is borrowed from GLM-5.3 as is: a full-indexer layer's context-dependent work (indexer score over the
-visible prefix, top-k over it, index-K and KVPE prefix gathers into every chip) has the same dimensions in both models
-(32 x 128 index heads, top-2048, 576-wide KVPE rows, the same 160 queries per chip). It is not ML4-specific, and it
-is the stack's: ~13.0 ms per full layer at 1M at 75 W, against an overlapped floor of ~8.3 ms (``depth_floor_ms``).
+The depth shape is borrowed from GLM-5.3: a full-indexer layer's context-dependent work (indexer score over the visible
+prefix, top-k over it, index-K and KVPE prefix gathers into every chip) has the same dimensions in both models (32 x 128
+index heads, top-2048, 576-wide KVPE rows, the same 160 queries per chip); ML4 pays ``depth_ratio`` times GLM-5.3's at
+every position, against an overlapped floor of ~8.3 ms per full layer at 1M (``depth_floor_ms``).
 
-Prediction = the central scenario; the band = the optimistic and conservative scenarios, which carry the anchor's
-error through ``depth_factor`` (130 W gate below, CI host spread above). Acceptance tolerance on the central value:
-``ACCEPTANCE_TOLERANCE``.
+Prediction = the central scenario; the band = the optimistic and conservative scenarios. Acceptance tolerance on the
+central value: ``ACCEPTANCE_TOLERANCE``. Every measured number here is from one 130 W host (bh-glx-120-b06u02, TDP
+limit 130 W, the "14 kW" power class); the model does not transfer to the 75 W ("8 kW") class without a curve measured
+there.
 
 Operation models (``OpBound``: one op on one chip for one 2560-token chunk, one layer) are theoretical lower bounds
 against aggregate per-chip capability: FPU matmul time, DRAM time and fabric time, assumed to overlap. Work is the
@@ -49,22 +56,21 @@ are replicated over SP). Activations count one read of the input rows and one wr
 
 Hardware (``BLACKHOLE``), per chip: 120 Tensix cores (Galaxy compute grid 12x10, knowledge note "Per-chip proxies
 validate only the invariants they preserve"); AICLK 1.35 GHz (requested clock: knowledge note "Profiler timestamps
-under a power cap skew collectives", evidence tt-metal_tracker-8hf.12; the 75 W anchor run settled at 1337-1343 MHz);
-matrix engine 4096 FLOP per cycle per core at LoFi, halved per extra fidelity phase, and 128 elementwise results per
-cycle (``tech_reports/matrix_engine/matrix_engine.md``, which states its numbers apply to Wormhole and Blackhole); DRAM 512 GB/s decimal (``ttnn/core/operation.cpp`` ``peak_dram_bandwidth_gb_per_s``);
-Ethernet 25 GB/s per link per direction (``tech_reports/CCLs/CCL_bandwidth.md``: Blackhole Galaxy links run at half
-rate), 2 links per neighbour and 3 neighbours on a line-edge chip of [LINE, RING] (assumption) for gathers. SFPU
-primitives (exp, rsqrt, ln, tanh, top-k) are counted in ``OpBound.sfpu``, not timed. D2D relay rates are the
-measured intra-Galaxy proxy rates per page kind (knowledge note "D2D relay time follows relay cables and page size
-not link count", 4 cables): bf16 tiles 52 GB/s, 8 KB top-k pages 84 GB/s, 704 B KV rows 21 GB/s; a boundary transfer
-is serial with compute on both stages (note "A stage-boundary D2D transfer is serial with compute on both stages").
+under a power cap skew collectives", evidence tt-metal_tracker-8hf.12); matrix engine 4096 FLOP per cycle per core at
+LoFi, halved per extra fidelity phase, and 128 elementwise results per cycle (``tech_reports/matrix_engine/
+matrix_engine.md``, which states its numbers apply to Wormhole and Blackhole); DRAM 512 GB/s decimal
+(``ttnn/core/operation.cpp`` ``peak_dram_bandwidth_gb_per_s``); Ethernet 25 GB/s per link per direction
+(``tech_reports/CCLs/CCL_bandwidth.md``: Blackhole Galaxy links run at half rate), 2 links per neighbour and 3
+neighbours on a line-edge chip of [LINE, RING] (assumption) for gathers. SFPU primitives (exp, rsqrt, ln, tanh, top-k)
+are counted in ``OpBound.sfpu``, not timed. D2D relay rates are the measured intra-Galaxy proxy rates per page kind
+(knowledge note "D2D relay time follows relay cables and page size not link count", 4 cables): bf16 tiles 52 GB/s, 8 KB
+top-k pages 84 GB/s, 704 B KV rows 21 GB/s; a boundary transfer is serial with compute on both stages (note "A
+stage-boundary D2D transfer is serial with compute on both stages"). Measured at cut 36 (``ML4_SC1_4X4_130W``), the
+inbound transfer plus hand-off adds ~2.2 ms to layer 36 against the 0.95 ms modelled; the residual and excess carry the
+difference.
 
-Not modelled: the gap between the anchor's period and its slower stage's chunk_time (queues, hand-offs, host gaps
-between chunks: 4.1 ms at @2k, 10.6 ms at @1020k), which the calibration puts into the residual at @2k and its growth
-into depth (~0.55 ms of the 12.99 ms per full layer at 1M, ~5 ms on the 8x9 1M period, inside the band); MTP (none
-for ML4 prefill); interference between a middle stage's inbound and outbound transfers; the inter-Galaxy seam of 8x9
-(the intra-Galaxy rates are used for every boundary); routing imbalance beyond the conservative scenario's
-routed-expert factor.
+Not modelled: MTP (none for ML4 prefill); routing imbalance beyond the conservative scenario's routed-expert factor;
+the slower stage-1 tray half at short context (+0.2 ms a layer on both models, within the band).
 """
 
 from __future__ import annotations
@@ -94,11 +100,8 @@ BYTES = {"bf16": 2.0, "bfp8": 1088 / 1024, "bfp4": 576 / 1024, "fp8": 1.0, "u32"
 KVPE_ROW_BYTES = capacity.kvpe_row_bytes(mistral_large_4_hf_config(), MlaKvCacheFormat.SCALED_FP8)
 INDEX_K_ROW_BYTES = capacity._row_bytes(MistralLarge4Config.INDEX_HEAD_DIM, "bfloat8_b", tile=True)
 
-# The model's 72 layers (and GLM-5.3's 78) on the runner's stages: compute_layer_split with the adapters' boundaries.
-SPLITS = {
-    "8x9": tuple((9 * s, 9) for s in range(8)),
-    "2x36": ((0, 36), (36, 36)),
-}
+# The model's 72 layers (and GLM-5.3's 78) on the runner's two stages: compute_layer_split with the adapters' boundaries.
+SPLIT = ((0, 36), (36, 36))
 GLM53_SPLIT = ((0, 39), (39, 39))  # GLM-5.3 sc1_4x4
 
 
@@ -417,33 +420,36 @@ def boundary_payload(cfg, boundary: int) -> dict:
 
 # --- measured anchors ----------------------------------------------------------------------------------------------
 
-# GLM-5.3 sc1_4x4 on current code, measured for this model (tt_metal_tracker-5nmd.3.1, 2026-12-08): host
-# bh-glx-110-c10u14, one Blackhole Galaxy at TDP 75 W (the "8 kW" power class; AICLK settled 1337-1343 MHz), head
-# d901d338cae (integration 6b60292ac71 plus host-only model files), SP axis 0, traced, real weights, the CI default
-# 1,044,480-token request, n = 1, PCC GATE PASS 2/2. Probe chunk index -> throughput tok/s (summarize_ci_run.py: up to 8
-# retires centred on the probe) and per-stage chunk_time ms (a stage's first to last layer ack; stage 0 = layers
-# [0, 39), stage 1 = [39, 78)). Prefix of a probe = chunk index x 2560.
-GLM53_SC1_4X4_75W = {
-    "source": "run_multirank_pcc.sh glm53 sc1_4x4, bh-glx-110-c10u14 at TDP 75 W, head d901d338cae, 2026-12-08",
-    "tok_s": {0: 22_583.0, 19: 21_384.5, 39: 19_913.9, 100: 16_849.7, 203: 13_450.5, 407: 9_509.0},
-    "stage_ms": {
-        0: (109.3, 109.0),
-        19: (116.7, 117.3),
-        39: (125.4, 127.6),
-        100: (147.6, 140.6),
-        203: (184.6, 171.1),
-        407: (258.6, 212.8),
+# Both curves below: run_multirank_pcc.sh <model> sc1_4x4 on bh-glx-120-b06u02, one Blackhole Galaxy at TDP limit 130 W
+# (perf_gate.power_class() "14kw"), head acadf474256, 2026-12-09, traced, real weights, one slot, the 1,044,480-token
+# request (408 chunks; ML4 with PREFILL_REQUEST_LEN=1044480: its 8192-token golden prompt repeated), PCC GATE PASS 2/2,
+# n = 1 (tt_metal_tracker-5nmd.3.3). Probe chunk index -> throughput tok/s (summarize_ci_run.py: up to 8 retires centred
+# on the probe) and per-stage chunk_time ms (a stage's first to last layer ack, scaled to all its layers; the inbound
+# D2D and queues excluded). Prefix of a probe = chunk index x 2560.
+GLM53_SC1_4X4_130W = {
+    "source": "run_multirank_pcc.sh glm53 sc1_4x4, bh-glx-120-b06u02 at 130 W, head acadf474256, 2026-12-09",
+    "tok_s": {0: 24_668.5, 19: 23_425.8, 39: 21_213.6, 100: 19_029.2, 203: 15_957.0, 407: 11_783.2},
+    "stage_ms": {  # stage 0 = layers [0, 39), stage 1 = [39, 78)
+        0: (100.6, 102.4),
+        19: (105.4, 109.6),
+        39: (113.2, 119.6),
+        100: (128.5, 132.9),
+        203: (156.9, 160.7),
+        407: (209.1, 196.4),
     },
-    "ttft_s": 78.000,
 }
-# The leg's CI gate baseline on a 130 W ("14 kW") CI Galaxy, set by #67713 (2026-11-30): one point, @1020k. It bounds
-# the optimistic depth (``OPTIMISTIC.depth_factor``); it is not a measurement of the code the 75 W curve ran.
-GLM53_SC1_4X4_CI = {
-    "source": "models/demos/common/prefill/runners/ci/perf_baselines.json glm53/sc1_4x4/14kw (#67713, 2026-11-30)",
-    "chunk": 407,
-    "tok_s": 10_703,
-    "ttft_s": 75.66,
-    "chunk_time_ms": 451,
+ML4_SC1_4X4_130W = {
+    "source": "run_multirank_pcc.sh mistral_large_4 sc1_4x4 PREFILL_REQUEST_LEN=1044480, bh-glx-120-b06u02 at 130 W, "
+    "head acadf474256, 2026-12-09",
+    "tok_s": {0: 18_122.2, 19: 17_028.3, 39: 14_762.1, 100: 11_055.4, 203: 7_807.8, 407: 5_014.2},
+    "stage_ms": {  # stage 0 = layers [0, 36), stage 1 = [36, 72)
+        0: (135.3, 141.7),
+        19: (151.3, 149.9),
+        39: (170.3, 164.5),
+        100: (228.1, 202.3),
+        203: (323.2, 263.0),
+        407: (503.1, 379.5),
+    },
 }
 # MoE block per op, traced device time, us (slowest chip, median of 5 replays) at 2560 tokens on a 4x4 tray half:
 # test_moe_block_models.BLOCK_US (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail).
@@ -477,12 +483,10 @@ class Scenario:
     small op (traced Galaxy 3 us, LoudBox 6.7 us; note "Small data-movement chains cost launches not bytes").
     ``dense_per_ideal``: dense FFN time per ideal (both models). ``routed_factor``: on the measured routed-expert op
     (real routing against the synthetic weights it was measured with; K3 real-weight layer 1 was 1.21x synthetic,
-    ``BLOCK_US`` kimi_k3-8x4-5120 vs -weka-L1). ``depth_factor``: on the per-full-layer depth cost fitted to
-    the 75 W curve. Optimistic ``gate_depth_factor()`` (0.807): the depth scale at which the calibrated GLM-5.3
-    composition reproduces the 130 W CI gate period at @1020k (``GLM53_SC1_4X4_CI``) with the 75 W short-context base
-    kept (a 130 W host; current code may be faster still at depth, #67644 and #67925 landed after that baseline). Conservative 1.13: the CI host
-    spread on the GLM-5.3 full layer (``test_sparse_mla_perf`` targets note, up to ~13%), the curve being n = 1.
-    Whatever the factor, ML4's depth never goes below its overlapped floor (``depth_floor_ms``)."""
+    ``BLOCK_US`` kimi_k3-8x4-5120 vs -weka-L1). ``depth_factor``: on ML4's per-full-layer depth cost, both curves
+    being one run each: 1.13 (conservative) is the CI host spread on the GLM-5.3 full layer (``test_sparse_mla_perf``
+    targets note, up to ~13%), 1 / 1.13 (optimistic) the same spread the other way. Whatever the factor, ML4's depth never goes below its overlapped floor (``depth_floor_ms``).
+    """
 
     name: str
     saved_per_ideal: float
@@ -495,9 +499,8 @@ class Scenario:
 
 CENTRAL = Scenario("central", 2.0, 2.0, 3_000.0, 2.0, 1.0, 1.0)
 CONSERVATIVE = Scenario("conservative", 0.0, 3.0, 6_700.0, 3.0, 1.2, 1.13)
-# Acceptance tolerance of the central prediction until an ML4 stage is measured: +-25%, the default of the knowledge
-# note "Performance models are estimates with a tolerance band not oracles". The scenario band is narrower at short
-# context and does not replace it.
+# Acceptance tolerance of the central prediction at a held-out probe: +-25%, the default of the knowledge note
+# "Performance models are estimates with a tolerance band not oracles".
 ACCEPTANCE_TOLERANCE = 0.25
 
 
@@ -614,9 +617,17 @@ class Glm53Fit:
         return d1 + (d1 - d0) * (prefix - p1) / (p1 - p0)
 
 
+def _periods_ms(curve: dict) -> dict:
+    """A measured curve's period, ms per chunk (from the probe's throughput), by probe chunk index."""
+    return {idx: CHUNK / tok_s * 1e3 for idx, tok_s in curve["tok_s"].items()}
+
+
 def glm53_periods_ms() -> dict:
-    """GLM-5.3 sc1_4x4 period at 75 W, ms per chunk (from the probe's throughput), by probe chunk index."""
-    return {idx: CHUNK / tok_s * 1e3 for idx, tok_s in GLM53_SC1_4X4_75W["tok_s"].items()}
+    return _periods_ms(GLM53_SC1_4X4_130W)
+
+
+def ml4_periods_ms() -> dict:
+    return _periods_ms(ML4_SC1_4X4_130W)
 
 
 def _glm53_solver(sc: Scenario):
@@ -631,21 +642,38 @@ def _glm53_solver(sc: Scenario):
 
 def fit_glm53(sc: Scenario) -> Glm53Fit:
     """Calibrate ``residual`` at the first probe and ``depth`` at every probe so that the slower GLM-5.3 stage
-    reproduces the 75 W period. One free number per measured period: this is a calibration, not a validation."""
+    reproduces the 130 W period. One free number per measured period: this is a calibration, not a validation."""
     residual, solve = _glm53_solver(sc)
     depth = {idx * CHUNK: solve(m) for idx, m in glm53_periods_ms().items()}
     return Glm53Fit(sc.name, residual, depth)
 
 
-def gate_depth_factor() -> float:
-    """The depth scale at which the central GLM-5.3 composition, 75 W residual kept, reproduces the 130 W CI gate
-    period at its probe: the optimistic ``depth_factor``."""
-    ci = GLM53_SC1_4X4_CI
-    _, solve = _glm53_solver(CENTRAL)
-    return solve(CHUNK / ci["tok_s"] * 1e3) / fit_glm53(CENTRAL).depth_ms[ci["chunk"] * CHUNK]
+@dataclass(frozen=True)
+class Ml4Fit:
+    """ML4's measured excess over the GLM-5.3-anchored composition: ``excess_ms`` on every layer that takes the
+    residual, and ``depth_ratio`` on GLM-5.3's per-full-layer depth."""
+
+    excess_ms: float
+    depth_ratio: float
 
 
-OPTIMISTIC = Scenario("optimistic", 3.0, 1.5, 3_000.0, 1.5, 1.0, gate_depth_factor())
+def fit_ml4() -> Ml4Fit:
+    """Calibrate ML4's two numbers on its measured period under the central scenario, ``excess_ms`` at the first probe
+    (depth 0 there) and ``depth_ratio`` at the deepest, by the same max-over-stages solve as ``fit_glm53``. The
+    scenarios then vary the deltas and ``depth_factor`` around them. Two numbers for six measured periods: the four
+    middle probes, the stage split and the layer kinds are held out."""
+    glm = fit_glm53(CENTRAL)
+    periods = ml4_periods_ms()
+    first, last = min(periods), max(periods)
+    parts = [_stage_parts(ML4, f, c, CENTRAL) for f, c in SPLIT]
+    base = [(sum(t.values()) + g * glm.residual_ms, g, f) for t, g, f in parts]
+    excess = min((periods[first] - b) / g for b, g, _ in base)
+    depth = glm.depth_at(last * CHUNK)
+    ratio = min((periods[last] - b - g * excess) / (f * depth) for b, g, f in base)
+    return Ml4Fit(excess, ratio)
+
+
+OPTIMISTIC = Scenario("optimistic", 3.0, 1.5, 3_000.0, 1.5, 1.0, 1 / 1.13)
 SCENARIOS = {s.name: s for s in (OPTIMISTIC, CENTRAL, CONSERVATIVE)}
 
 
@@ -661,8 +689,18 @@ def depth_floor_ms(cfg, prefix: int) -> float:
     return _ms(overlapped(prefix) - overlapped(0))
 
 
-def stage_time(cfg, first: int, count: int, prefix: int, sc: Scenario, fit: Glm53Fit | None = None) -> StageTime:
-    """Time per chunk of the stage ``[first, first + count)`` of ``cfg`` (``ML4`` or ``GLM53``) at ``prefix``."""
+def stage_time(
+    cfg,
+    first: int,
+    count: int,
+    prefix: int,
+    sc: Scenario,
+    fit: Glm53Fit | None = None,
+    ml4: Ml4Fit | None = None,
+) -> StageTime:
+    """Time per chunk of the stage ``[first, first + count)`` of ``cfg`` (``ML4`` or ``GLM53``) at ``prefix``. ML4's
+    stages take ``ml4`` (default ``fit_ml4()``): ``excess`` per layer and ``depth_ratio`` x ``depth_factor`` on the
+    GLM-5.3 depth, never below the overlapped floor."""
     if not 0 <= prefix <= MAX_PREFIX:
         raise ValueError(f"prefix {prefix} outside [0, {MAX_PREFIX}]")
     fit = fit_glm53(sc) if fit is None else fit
@@ -670,14 +708,15 @@ def stage_time(cfg, first: int, count: int, prefix: int, sc: Scenario, fit: Glm5
     terms["residual"] = residual_layers * fit.residual_ms
     depth = fit.depth_at(prefix)
     if cfg is ML4:
-        depth = max(depth * sc.depth_factor, depth_floor_ms(cfg, prefix))
+        ml4 = fit_ml4() if ml4 is None else ml4
+        terms["excess"] = residual_layers * ml4.excess_ms
+        depth = max(depth * ml4.depth_ratio * sc.depth_factor, depth_floor_ms(cfg, prefix))
     terms["depth"] = full * depth
     return StageTime(first, count, terms)
 
 
 @dataclass(frozen=True)
 class Prediction:
-    layout: str
     prefix: int
     stages: dict  # scenario -> [StageTime]
 
@@ -697,26 +736,25 @@ class Prediction:
         return CHUNK / self.period_ms(scenario) * 1e3
 
 
-def predict(layout: str, prefix: int) -> Prediction:
-    """ML4 stage times for the chunk at ``prefix`` on ``layout`` (``8x9`` or ``2x36``), under every scenario."""
-    if layout not in SPLITS:
-        raise ValueError(f"unknown layout {layout}; known: {sorted(SPLITS)}")
+def predict(prefix: int) -> Prediction:
+    """ML4 stage times for the chunk at ``prefix`` on ``SPLIT``, under every scenario."""
+    ml4 = fit_ml4()
     stages = {}
     for name, sc in SCENARIOS.items():
         fit = fit_glm53(sc)
-        stages[name] = [stage_time(ML4, f, c, prefix, sc, fit) for f, c in SPLITS[layout]]
-    return Prediction(layout, prefix, stages)
+        stages[name] = [stage_time(ML4, f, c, prefix, sc, fit, ml4) for f, c in SPLIT]
+    return Prediction(prefix, stages)
 
 
-def ttft_s(cfg, split, prompt_tokens: int, sc: Scenario) -> float:
-    """Indicative TTFT: the sum over the prompt's chunks of the slowest stage's time, plus the last chunk's passage
-    through the other stages (note "Compose pipelined prefill TTFT from retire periods plus a fill")."""
+def ttft_s(prompt_tokens: int, sc: Scenario) -> float:
+    """Indicative ML4 TTFT on ``SPLIT``: the sum over the prompt's chunks of the slowest stage's time, plus the last
+    chunk's passage through the other stage (note "Compose pipelined prefill TTFT from retire periods plus a fill")."""
     if prompt_tokens % CHUNK or not 0 < prompt_tokens <= MAX_PREFIX + CHUNK:
         raise ValueError(f"prompt of {prompt_tokens} tokens: a multiple of {CHUNK} up to {MAX_PREFIX + CHUNK}")
-    fit = fit_glm53(sc)
+    fit, ml4 = fit_glm53(sc), fit_ml4()
     total = 0.0
     for d in range(prompt_tokens // CHUNK):
-        times = [stage_time(cfg, f, c, d * CHUNK, sc, fit).total_ms for f, c in split]
+        times = [stage_time(ML4, f, c, d * CHUNK, sc, fit, ml4).total_ms for f, c in SPLIT]
         total += max(times)
     total += sum(times) - max(times)
     return total / 1e3
@@ -726,17 +764,17 @@ def main() -> None:  # pragma: no cover - report entry point
     import argparse
 
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--prefix", type=int, nargs="*", default=[0, 48_640, 99_840, 256_000, 519_680, 1_041_920])
+    ap.add_argument("--prefix", type=int, nargs="*", default=[i * CHUNK for i in ML4_SC1_4X4_130W["tok_s"]])
     args = ap.parse_args()
-    for layout in SPLITS:
-        for p in args.prefix:
-            pr = predict(layout, p)
-            lo, hi = pr.band_ms
-            s = pr.stages["central"][pr.pacing_stage()]
-            terms = ", ".join(f"{k} {v:.1f}" for k, v in sorted(s.terms.items(), key=lambda kv: -kv[1]) if v)
-            print(
-                f"{layout} prefix {p:>9}: {pr.period_ms():7.1f} ms [{lo:.1f}, {hi:.1f}] stage {pr.pacing_stage()} | {terms}"
-            )
+    measured = ml4_periods_ms()
+    for p in args.prefix:
+        pr = predict(p)
+        lo, hi = pr.band_ms
+        s = pr.stages["central"][pr.pacing_stage()]
+        terms = ", ".join(f"{k} {v:.1f}" for k, v in sorted(s.terms.items(), key=lambda kv: -kv[1]) if v)
+        m = measured.get(p // CHUNK) if p % CHUNK == 0 else None
+        seen = f" measured {m:.1f}" if m else ""
+        print(f"prefix {p:>9}: {pr.period_ms():7.1f} ms [{lo:.1f}, {hi:.1f}]{seen} stage {pr.pacing_stage()} | {terms}")
 
 
 if __name__ == "__main__":
