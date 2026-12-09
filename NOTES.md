@@ -102,3 +102,20 @@ See the end of this file ("State now").
   all-HiFi4 d1e73dfa; m10 served d85c31bf, all-HiFi4 34c70de1), the gap / reconcile / ab-check lines, and step 4 only
   if the rule holds with the wall patch line and the 10 s decode adds at most 0.25 s. Else report the rows, change
   nothing (4d95a9387816 stays on the branch), `ttp obligation receipt o569`.
+
+## State now (03:10 EST 12-09, run 6112): the three-arm job goes to yyz2-c21u08
+- Spec updates of 02:36 and 02:50 EST: all three arms (attn, hifi4, off) in one job on the first READY lane, which is
+  yyz2-c21u08 (READY since 02:38 EST, task 1593). Host load there was 42.6 at 03:05 EST (task 1542's CPU render), so
+  its seconds rows are first reads: take them again on a lane at load <= 16 before a default lands. Picture rows
+  (bytes) do not depend on load. d30u08 had no READY at 03:08 EST (load 5.9); d26u08 takes no rows.
+- The old chain `chain1592b` (run 6032, d30u08 only) was stopped by me while it only waited (rc file 137).
+- `tt-project/t1592/job1592.sh` and `chain1592.sh` now take the lane (commit 36538185b570):
+  `chain1592.sh c21u08|d30u08`; data under `/home/smarton/fasth3/data/t1592/<lane>/{chain,out/dec1592}`, rows under
+  `/home/smarton/fasth3/private/mystic-ref/decode-1592/<lane>/`.
+- Staging on c21u08: `tmp/stage-c21.sh` (tree-4d95a9387816 by `tt-project/t1593/stage1593.sh tree`, in/t1592/,
+  tasks/t1592.env), detached as `stage1592c` in run 6112.
+- Chains (run 6112): `chain1592-c21u08` (rc `tt-project/state/runs/6112/chain1592-c21u08.rc`), and
+  `chain1592-d30u08` for the retake at low load (waits for that lane's READY, up to 6 h).
+- On the wake: as in the 01:50 section, per lane. Judge by the 02:36 update: the variant that keeps the HiFi4 landing's
+  picture rows at the lowest seconds lands as one small commit with an off value (rule of message id 3135: a small
+  first-pass miss does not hold the landing; numbers told, off key named). Task 1612 has the plain on/off pair.
