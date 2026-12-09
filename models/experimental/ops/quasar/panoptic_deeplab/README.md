@@ -68,16 +68,7 @@ TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="10,9" pytest models/experimental/ops/qu
 
 ### Run the Demo
 ```bash
-# Single image with custom output directory
-TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="4,3" python models/experimental/ops/quasar/panoptic_deeplab/demo/demo.py <image_path> <weights_path> <output_dir>
-
-# Batch processing of directory
-TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="4,3" python models/experimental/ops/quasar/panoptic_deeplab/demo/demo.py <input_dir> <weights_path> <output_dir> --batch
-```
-
-For help with demo options:
-```bash
-TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="4,3" python models/experimental/ops/quasar/panoptic_deeplab/demo/demo.py --help
+TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="4,3" pytest models/experimental/ops/quasar/panoptic_deeplab/demo/demo.py::test_panoptic_deeplab_demo_pipeline
 ```
 
 ### Demo Output Files
