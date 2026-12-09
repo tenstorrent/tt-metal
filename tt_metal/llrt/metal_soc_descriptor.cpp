@@ -583,6 +583,12 @@ void metal_SocDescriptor::generate_physical_routing_to_profiler_flat_id() {
         this->physical_routing_to_profiler_flat_id.emplace((tt::tt_metal::CoreCoord){core.x, core.y}, 0);
     }
 
+    if (this->arch == tt::ARCH::QUASAR && has_programmable_dram_views()) {
+        for (const auto& core : get_metal_dram_cores(tt::CoordSystem::NOC0)) {
+            this->physical_routing_to_profiler_flat_id.emplace(core, 0);
+        }
+    }
+
     int flat_id = 0;
     for (auto& core : this->physical_routing_to_profiler_flat_id) {
         this->physical_routing_to_profiler_flat_id[core.first] = flat_id;

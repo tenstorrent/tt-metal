@@ -203,6 +203,7 @@ MASTER_FW_MARKERS = {
     ("ERISC", "ERISC-FW"),
     ("TENSIX_RISC_AGG", "TRACE-FW"),
     ("QUASAR_DM0", "DM0-FW"),
+    ("QUASAR_DM0", "DRISC-FW"),
 }
 
 

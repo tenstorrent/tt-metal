@@ -16,5 +16,6 @@ if(TT_UMD_BUILD_GRENDEL_JTAG)
         grendel_emu_gate.cpp
         test_dram_chiplet_emu.cpp
         test_dram_chiplet_backend.cpp
+        test_cce_profiler.cpp
     )
 endif()
