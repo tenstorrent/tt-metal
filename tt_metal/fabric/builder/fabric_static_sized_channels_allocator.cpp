@@ -783,8 +783,7 @@ void FabricStaticSizedChannelsAllocator::configure_staged_buffer_slots(
     // gets the same shape, whichever of its axes are rings.
     for (size_t vc = 0; vc < sa::NUM_VCS; ++vc) {
         shape.vcs[vc].bubble_flow_control =
-            is_ring_or_torus(topology) &&
-            builder_config::bubble_flow_control_enabled_on_vc(static_cast<uint32_t>(vc), options_.inter_domain);
+            builder_config::bubble_flow_control_enabled_on_vc(static_cast<uint32_t>(vc), topology);
     }
 
     const sa::Allocation allocation = sa::allocate_slots(shape);
