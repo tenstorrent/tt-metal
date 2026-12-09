@@ -29,7 +29,7 @@ case "$HALF" in top) RANK=0 ;; bottom) RANK=1 ;; *) echo "--half must be top or 
 
 HERE=tests/ttnn/unit_tests/operations/experimental/indexer_fused/galaxy
 TOPO=models/demos/common/prefill/runners/topology_configuration
-BINDING="$TOPO/pipeline_prefill_request_intragalaxy_2rank_4x4_sp1.$(hostname).yaml"
+BINDING="$TOPO/pipeline_prefill_request_intragalaxy_2rank_4x4.$(hostname).yaml"
 # The sub-torus: ASICs 3, 4, 7, 8 of trays 1-4 (single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto).
 SUBTORUS_CHIPS=${INDEXER_FUSED_SUBTORUS_CHIPS:-2,3,6,7,10,11,14,15,18,19,22,23,26,27,30,31}
 
