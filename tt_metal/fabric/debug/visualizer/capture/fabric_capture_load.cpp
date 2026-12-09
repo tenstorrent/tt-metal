@@ -19,6 +19,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_utils.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 namespace tt::tt_fabric::capture {
 
@@ -78,7 +79,7 @@ LoadedCapture::LoadedCapture(CaptureRecord record, const std::filesystem::path& 
                 !read.bin_offset.has_value() ||
                     (*read.bin_offset <= bin_size_bytes_ && read.size_bytes <= bin_size_bytes_ - *read.bin_offset),
                 "Fabric capture: {}'s read at {:#x} runs past the end of {}",
-                router.target.router.path,
+                manifest::router_path(router.target.router.path),
                 read.address,
                 bin_path.string());
         };

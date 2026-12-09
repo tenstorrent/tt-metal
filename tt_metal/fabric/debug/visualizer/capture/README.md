@@ -263,7 +263,7 @@ wrote, so it's `manifest.git_sha`.
 | `fabric_capture_record.{hpp,cpp}` | The record and its JSON, both ways: `make_capture_record_json` and `parse_capture_record`, on the strict JSON reader |
 | `fabric_capture_files.{hpp,cpp}` | Writing the files: their paths, `CaptureBinWriter`, `write_capture_record`, `make_capture_id` |
 | `fabric_capture_load.{hpp,cpp}` | Reading a capture back: `load_capture` |
-| `fabric_capture_utils.{hpp,cpp}` | `CoreXY` and BLAKE3 hashing |
+| `fabric_capture_utils.{hpp,cpp}` | BLAKE3 hashing |
 | `fabric_capture_umd.{hpp,cpp}` | The only UMD code: `UmdDeviceReader`, `collect_umd_cluster_facts` |
 | `fabric_capture_main.cpp` | The `fabric_capture` tool: options, finding the manifest, the exit status |
 

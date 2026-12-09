@@ -35,6 +35,7 @@ static_assert(
 // function above it writes.
 std::string router_path(const RouterRef& router);
 std::string chip_path(FabricNodeId node);
+FabricNodeId parse_chip_path(std::string_view path);
 RouterRef parse_router_path(std::string_view path);
 std::string sender_channel_path(const SenderChannelRef& channel);
 SenderChannelRef parse_sender_channel_path(std::string_view path);

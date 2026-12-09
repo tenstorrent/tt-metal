@@ -17,6 +17,7 @@
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_reads.hpp"
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_record.hpp"
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_targets.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 namespace tt::tt_fabric::capture {
 namespace {
@@ -32,14 +33,14 @@ CaptureRecord make_record_with_every_part() {
     const RouterRecord read_router{
         .target =
             {.router =
-                 {.path = "M0/C1/E0",
+                 {.path = manifest::parse_router_path("M0/C1/E0"),
                   .eth_chan = 0,
                   .virtual_core = {20, 25},
                   .stream_register_addresses = {0x1000, 0x1040},
                   .multi_sampled_regions =
                       {{.kind = RegionKind::L1, .address = 0x40, .size_bytes = 160},
                        {.kind = RegionKind::REGISTER, .address = 0x1040, .size_bytes = 4}}},
-             .reader_core = CoreXY{20, 25},
+             .reader_core = manifest::CoreCoordinates{20, 25},
              .location = CoreLocation::FOUND,
              .discovery_skipped = true},
         .rounds =
@@ -58,22 +59,23 @@ CaptureRecord make_record_with_every_part() {
     };
     const RouterRecord moved_router{
         .target =
-            {.router = {.path = "M0/C1/W0", .eth_chan = 1, .virtual_core = {21, 25}},
-             .reader_core = CoreXY{22, 25},
+            {.router = {.path = manifest::parse_router_path("M0/C1/W0"), .eth_chan = 1, .virtual_core = {21, 25}},
+             .reader_core = manifest::CoreCoordinates{22, 25},
              .location = CoreLocation::CORE_MISMATCH},
         .reads = {{.address = 0, .size_bytes = 262144, .t_ns = 600, .error = "failed"}},
     };
     const RouterRecord unread_router{
         .target =
-            {.router = {.path = "M0/C1/N0", .eth_chan = 9, .virtual_core = {9, 9}},
+            {.router = {.path = manifest::parse_router_path("M0/C1/N0"), .eth_chan = 9, .virtual_core = {9, 9}},
              .location = CoreLocation::CHANNEL_NOT_FOUND},
     };
     const auto make_unlocated_router = [](const std::string& path) {
-        return RouterRecord{.target = {.router = {.path = path, .eth_chan = 0, .virtual_core = {20, 25}}}};
+        return RouterRecord{
+            .target = {.router = {.path = manifest::parse_router_path(path), .eth_chan = 0, .virtual_core = {20, 25}}}};
     };
     return CaptureRecord{
         .manifest =
-            {.path = "fabric_manifest_rank_1_of_2.json",
+            {.file = "fabric_manifest_rank_1_of_2.json",
              .blake3 = std::string(64, 'a'),
              .run_id = "20261105T221500Z-1a2b3c4d",
              .mpi_rank = 0,
@@ -90,18 +92,18 @@ CaptureRecord make_record_with_every_part() {
              .discovery_skipped_cores = {{.asic_id = {0xa}, .core = {20, 25}, .reason = "heartbeat stalled"}}},
         .bin = {.file = "fabric_capture_rank_1_of_2.bin", .size_bytes = 262312, .blake3 = std::string(64, 'b')},
         .chips =
-            {{.path = "M0/C1",
+            {{.path = manifest::parse_chip_path("M0/C1"),
               .asic_id = {0xa},
-              .chip = 0,
+              .reader_chip_id = 0,
               .location = ChipLocation::FOUND,
               .routers = {read_router, moved_router, unread_router}},
-             {.path = "M0/C2",
+             {.path = manifest::parse_chip_path("M0/C2"),
               .asic_id = {0xb},
               .location = ChipLocation::MISSING,
               .routers = {make_unlocated_router("M0/C2/E0")}},
-             {.path = "M0/C3",
+             {.path = manifest::parse_chip_path("M0/C3"),
               .asic_id = {0xc},
-              .chip = 1,
+              .reader_chip_id = 1,
               .location = ChipLocation::ARCH_MISMATCH,
               .routers = {make_unlocated_router("M0/C3/E0")}}},
     };

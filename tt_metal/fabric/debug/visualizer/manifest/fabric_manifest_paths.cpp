@@ -52,6 +52,12 @@ std::string chip_path(FabricNodeId node) {
     return fmt::format("{}/{}", mesh_key(node.mesh_id), chip_key(node.chip_id));
 }
 
+FabricNodeId parse_chip_path(std::string_view path) {
+    const auto parts = split_path(path);
+    TT_FATAL(parts.size() == 2, "Fabric manifest: {} is not a chip path, such as M0/C7", path);
+    return FabricNodeId(parse_mesh_key(parts[0]), parse_chip_key(parts[1]));
+}
+
 RouterRef parse_router_path(std::string_view path) {
     const auto parts = split_path(path);
     TT_FATAL(parts.size() == 3, "Fabric manifest: {} is not a router path, such as M0/C7/E0", path);

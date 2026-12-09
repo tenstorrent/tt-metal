@@ -17,6 +17,7 @@
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_json_reader.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 namespace tt::tt_fabric::capture {
 
@@ -29,11 +30,8 @@ using visualizer::JsonValueReader;
 // How the record's read errors name it.
 constexpr std::string_view k_record_document_name = "Fabric capture record";
 
-// A router's key in its chip, such as "E0" for "M0/C7/E0".
-std::string get_router_key(const std::string& router_path) { return router_path.substr(router_path.rfind('/') + 1); }
-
 // A core's coordinates as [x, y].
-json make_core_json(const CoreXY& core) { return json::array({core.x, core.y}); }
+json make_core_json(const manifest::CoreCoordinates& core) { return json::array({core.x, core.y}); }
 
 // ============ Writing ============
 
@@ -44,7 +42,7 @@ json make_optional_json(const std::optional<T>& value) {
 
 json make_manifest_identity_json(const ManifestIdentity& manifest) {
     json out;
-    out["file"] = manifest.path.string();
+    out["file"] = manifest.file;
     out["blake3"] = manifest.blake3;
     out["run_id"] = manifest.run_id;
     out["mpi_rank"] = manifest.mpi_rank;
@@ -115,12 +113,11 @@ json make_router_record_json(const RouterRecord& router) {
 json make_chip_record_json(const ChipRecord& chip) {
     json out;
     out["asic_id"] = manifest::make_asic_id_text(chip.asic_id.value);
-    // Chip ids are never negative, so the record writes them unsigned, as it reads them.
-    out["reader_chip_id"] = chip.chip.has_value() ? json(static_cast<uint32_t>(*chip.chip)) : json(nullptr);
+    out["reader_chip_id"] = make_optional_json(chip.reader_chip_id);
     out["location"] = visualizer::lower_enum_name(chip.location);
     json routers = json::object();
     for (const RouterRecord& router : chip.routers) {
-        routers[get_router_key(router.target.router.path)] = make_router_record_json(router);
+        routers[manifest::router_key(router.target.router.path.key)] = make_router_record_json(router);
     }
     out["routers"] = std::move(routers);
     return out;
@@ -144,6 +141,16 @@ std::optional<E> read_nullable_enum(const JsonValueReader& value) {
     return value.is_null() ? std::nullopt : std::optional(read_enum<E>(value));
 }
 
+// The object key `key` of `entry`, read by `parse`, which fails on text that isn't one. Fails naming the entry.
+template <typename Parse>
+auto parse_key(const JsonValueReader& entry, std::string_view key, Parse parse) -> decltype(parse(key)) {
+    try {
+        return parse(key);
+    } catch (const std::exception&) {
+        entry.fail("is keyed \"{}\", which isn't a path", key);
+    }
+}
+
 // An ASIC id as manifest::make_asic_id_text writes it.
 manifest::HexU64 read_asic_id(const JsonValueReader& value) {
     const std::string text = value.read<std::string>();
@@ -154,22 +161,22 @@ manifest::HexU64 read_asic_id(const JsonValueReader& value) {
     return manifest::HexU64{*asic_id};
 }
 
-CoreXY read_core(const JsonValueReader& value) {
+manifest::CoreCoordinates read_core(const JsonValueReader& value) {
     const std::vector<uint32_t> coordinates = value.read_array_of<uint32_t>();
     if (coordinates.size() != 2) {
         value.fail("holds {} numbers, not an [x, y] pair", coordinates.size());
     }
-    return CoreXY{.x = coordinates[0], .y = coordinates[1]};
+    return manifest::CoreCoordinates{.x = coordinates[0], .y = coordinates[1]};
 }
 
-std::optional<CoreXY> read_nullable_core(const JsonValueReader& value) {
+std::optional<manifest::CoreCoordinates> read_nullable_core(const JsonValueReader& value) {
     return value.is_null() ? std::nullopt : std::optional(read_core(value));
 }
 
 ManifestIdentity read_manifest_identity(const JsonValueReader& value) {
     return value.read_object([](JsonObjectReader& manifest_json) {
         return ManifestIdentity{
-            .path = manifest_json.take<std::string>("file"),
+            .file = manifest_json.take<std::string>("file"),
             .blake3 = manifest_json.take<std::string>("blake3"),
             .run_id = manifest_json.take<std::string>("run_id"),
             .mpi_rank = manifest_json.take<uint32_t>("mpi_rank"),
@@ -218,15 +225,14 @@ MultiSampledRegion read_multi_sampled_region(const JsonValueReader& value) {
     });
 }
 
-// A router, at `path`: its chip's path and its key.
-RouterRecord read_router_record(const JsonValueReader& value, std::string path) {
+RouterRecord read_router_record(const JsonValueReader& value, manifest::RouterRef path) {
     return value.read_object([&path](JsonObjectReader& router_json) {
         RouterRecord router{
             .target =
                 RouterTarget{
                     .router =
                         PlannedRouter{
-                            .path = std::move(path),
+                            .path = path,
                             .eth_chan = router_json.take<uint32_t>("eth_chan"),
                             .virtual_core = read_core(router_json.take("manifest_core")),
                             .stream_register_addresses =
@@ -247,17 +253,18 @@ RouterRecord read_router_record(const JsonValueReader& value, std::string path) 
     });
 }
 
-ChipRecord read_chip_record(const JsonValueReader& value, std::string path) {
+ChipRecord read_chip_record(const JsonValueReader& value, FabricNodeId path) {
     return value.read_object([&path](JsonObjectReader& chip_json) {
         ChipRecord chip{
-            .path = std::move(path),
+            .path = path,
             .asic_id = read_asic_id(chip_json.take("asic_id")),
-            .chip = chip_json.take("reader_chip_id").read_nullable<int32_t>(),
+            .reader_chip_id = chip_json.take("reader_chip_id").read_nullable<int32_t>(),
             .location = read_enum<ChipLocation>(chip_json.take("location")),
         };
         chip_json.take("routers").read_object([&chip](JsonObjectReader& routers_json) {
             routers_json.take_each([&chip](std::string_view key, const JsonValueReader& router) {
-                chip.routers.push_back(read_router_record(router, chip.path + "/" + std::string(key)));
+                const manifest::RouterKey router_key = parse_key(router, key, manifest::parse_router_key);
+                chip.routers.push_back(read_router_record(router, {.node = chip.path, .key = router_key}));
             });
         });
         return chip;
@@ -300,7 +307,7 @@ json make_capture_record_json(const CaptureRecord& record) {
 
     json chips = json::object();
     for (const ChipRecord& chip : record.chips) {
-        chips[chip.path] = make_chip_record_json(chip);
+        chips[manifest::chip_path(chip.path)] = make_chip_record_json(chip);
     }
     out["chips"] = std::move(chips);
     return out;
@@ -341,7 +348,7 @@ CaptureRecord parse_capture_record(const json& document) {
         });
         record_json.take("chips").read_object([&record](JsonObjectReader& chips_json) {
             chips_json.take_each([&record](std::string_view path, const JsonValueReader& chip) {
-                record.chips.push_back(read_chip_record(chip, std::string(path)));
+                record.chips.push_back(read_chip_record(chip, parse_key(chip, path, manifest::parse_chip_path)));
             });
         });
         return record;

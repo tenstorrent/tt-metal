@@ -78,7 +78,7 @@ CaptureResult capture_rank(
     for (size_t chip_index = 0; chip_index < targets.size(); ++chip_index) {
         const ChipTarget& chip = targets[chip_index];
         ChipRecord chip_record{
-            .path = chip.path, .asic_id = chip.asic_id, .chip = chip.chip, .location = chip.location};
+            .path = chip.path, .asic_id = chip.asic_id, .reader_chip_id = chip.chip, .location = chip.location};
         chip_record.routers.reserve(chip.routers.size());
         for (size_t router_index = 0; router_index < chip.routers.size(); ++router_index) {
             const RouterTarget& router = chip.routers[router_index];
@@ -95,7 +95,6 @@ CaptureResult capture_rank(
 
     // 6. The .bin is complete: move it into place, then write the record that describes it, last.
     visualizer::FileDigest finished_bin = bin.finish();
-    identity.path = identity.path.filename();
     const CaptureRecord record{
         .manifest = std::move(identity),
         .capture =

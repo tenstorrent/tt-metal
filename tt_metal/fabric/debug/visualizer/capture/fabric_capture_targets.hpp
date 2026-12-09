@@ -45,7 +45,7 @@ struct RouterTarget {
     // its core needs.
     PlannedRouter router;
     // The reader's core for the router's channel, when the chip was found and has one.
-    std::optional<CoreXY> reader_core;
+    std::optional<manifest::CoreCoordinates> reader_core;
     // Null when the chip wasn't found, or isn't the manifest's architecture: then the core isn't looked for.
     std::optional<CoreLocation> location;
     // Topology discovery skipped the core. It's still read.
@@ -58,8 +58,8 @@ struct RouterTarget {
 
 // A planned chip, matched to a chip the reader found, with its routers.
 struct ChipTarget {
-    // The chip's path, such as "M0/C7".
-    std::string path;
+    // The chip, written as its path, such as "M0/C7".
+    FabricNodeId path{MeshId{0}, 0};
     manifest::HexU64 asic_id;
     // The reader's id for the chip, when it found the chip.
     std::optional<int32_t> chip;

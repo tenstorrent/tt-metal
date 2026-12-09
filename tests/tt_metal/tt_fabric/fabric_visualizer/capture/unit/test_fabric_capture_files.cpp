@@ -23,6 +23,7 @@
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_files.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 namespace tt::tt_fabric::capture {
 namespace {
@@ -82,8 +83,8 @@ void expect_reads_find_their_bytes(
 
 // Every read's offset finds its bytes in the .bin, a round's as well as the full read's.
 TEST_F(CaptureFilesTest, EachReadsOffsetFindsItsBytes) {
-    const RouterTarget e0{.router = {.path = "M0/C0/E0"}, .location = CoreLocation::FOUND};
-    const RouterTarget e1{.router = {.path = "M0/C0/E1"}, .location = CoreLocation::FOUND};
+    const RouterTarget e0{.router = {.path = manifest::parse_router_path("M0/C0/E0")}, .location = CoreLocation::FOUND};
+    const RouterTarget e1{.router = {.path = manifest::parse_router_path("M0/C0/E1")}, .location = CoreLocation::FOUND};
     // E0 has two rounds, the second of which failed, then a full read whose last register read failed. E1 has no
     // rounds and one read.
     const std::vector<CapturedRound> e0_rounds = {
@@ -132,7 +133,7 @@ TEST_F(CaptureFilesTest, NeverReplacesACaptureOrLeavesAHalfOne) {
     {
         CaptureBinWriter writer(paths.bin_path);
         writer.append_router(
-            {.router = {.path = "M0/C0/E0"}, .location = CoreLocation::FOUND},
+            {.router = {.path = manifest::parse_router_path("M0/C0/E0")}, .location = CoreLocation::FOUND},
             {},
             {.reads = {{.size_bytes = 2, .bytes = make_bytes({1, 2})}}});
     }

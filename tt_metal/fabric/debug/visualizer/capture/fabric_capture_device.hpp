@@ -26,14 +26,14 @@ struct FoundChip {
     manifest::HexU64 asic_id;
     tt::ARCH arch = tt::ARCH::Invalid;
     // Each Ethernet channel's core, indexed by channel. Null for a channel the chip doesn't have.
-    std::vector<std::optional<CoreXY>> eth_cores_by_channel;
+    std::vector<std::optional<manifest::CoreCoordinates>> eth_cores_by_channel;
 };
 
 // An Ethernet core topology discovery skipped, such as one whose base firmware heartbeat stalled. Its chip was still
 // found, and the core can still be read.
 struct DiscoverySkippedCore {
     manifest::HexU64 asic_id;
-    CoreXY core;
+    manifest::CoreCoordinates core;
     std::string reason;
 
     bool operator==(const DiscoverySkippedCore&) const = default;
@@ -55,9 +55,9 @@ public:
     virtual ~DeviceReader() = default;
 
     // Reads out.size() bytes of a core's L1, from `address`.
-    virtual void read_l1(int32_t chip, CoreXY core, uint64_t address, std::span<std::byte> out) = 0;
+    virtual void read_l1(int32_t chip, manifest::CoreCoordinates core, uint64_t address, std::span<std::byte> out) = 0;
     // Reads one 32-bit register.
-    virtual uint32_t read_register(int32_t chip, CoreXY core, uint64_t address) = 0;
+    virtual uint32_t read_register(int32_t chip, manifest::CoreCoordinates core, uint64_t address) = 0;
 };
 
 }  // namespace tt::tt_fabric::capture
