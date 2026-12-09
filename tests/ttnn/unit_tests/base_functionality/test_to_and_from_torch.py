@@ -230,3 +230,27 @@ def test_from_torch_bfp_source_dtype_matches_float32(device, dtype, src_dtype, s
     else:
         got = ttnn.to_torch(ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device))
     assert torch.equal(reference, got)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.float64])
+@pytest.mark.parametrize("sharded", [False, True])
+def test_from_torch_bfp_enable_bfloat_opt_mesh_mapper_matches_float32(device, dtype, src_dtype, sharded):
+    torch.manual_seed(0)
+    torch_input = torch.randn(1, 1, 64, 64, dtype=src_dtype)
+    memory_config = (
+        _sharded_memory_config(device, ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (32, 64))
+        if sharded
+        else ttnn.DRAM_MEMORY_CONFIG
+    )
+    kwargs = dict(
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(device),
+        enable_bfloat_opt=True,
+    )
+    reference = ttnn.to_torch(ttnn.from_torch(torch_input.float(), **kwargs))
+    result = ttnn.to_torch(ttnn.from_torch(torch_input, **kwargs))
+    assert torch.equal(reference, result)
