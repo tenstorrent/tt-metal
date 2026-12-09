@@ -2,7 +2,7 @@
 
 Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST (America/Toronto).
 
-## State (01:58 EST 12-09, run 6058)
+## State (01:55 EST 12-09, run 6058)
 
 | cell | state |
 | --- | --- |
@@ -61,7 +61,7 @@ No ledger entry yet: nothing was changed on the box (read-only reads under `ttp 
 - `note-sulphur-2.txt`: the text of the one re-ask, ready to send.
 - All local files are written. Nothing is left to write before sulphur's answer.
 
-## Run 6058 findings (01:45-01:58 EST)
+## Run 6058 findings (01:45-01:55 EST)
 
 - Idle signal: sulphur's own check on the box, `python3 /home/sulphur/ltx-server/deploy/host/ltx-idle-check` (keyless,
   read-only read of `http://127.0.0.1:19090/health`; exit 0 "idle: no stream hold, no job running or pending" only when
