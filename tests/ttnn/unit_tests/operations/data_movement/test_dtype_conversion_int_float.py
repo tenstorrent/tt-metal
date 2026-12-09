@@ -192,3 +192,53 @@ def test_clone_int_float_rejects_non_default_tiles(device, expect_error):
     )
     with expect_error(RuntimeError, "Clone supports only 32x32 tiles"):
         ttnn.clone(tt_in, dtype=ttnn.bfloat16)
+
+
+@pytest.mark.parametrize("in_dtype, torch_dtype", [(ttnn.uint16, torch.int32), (ttnn.uint8, torch.uint8)])
+def test_small_unsigned_to_float_in_to_memory_config(device, in_dtype, torch_dtype):
+    values = (torch.arange(NUM_ELEMENTS, dtype=torch.int32) % 256).reshape(SHAPE).to(torch_dtype)
+    src = ttnn.from_torch(values, dtype=in_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    out = ttnn.to_memory_config(src, ttnn.L1_MEMORY_CONFIG, dtype=ttnn.bfloat16)
+
+    check(out, values, ttnn.bfloat16)
+
+
+@pytest.mark.parametrize("destination", ["interleaved", "reshard", "preallocated"])
+@pytest.mark.parametrize("in_dtype, out_dtype", [(ttnn.int32, ttnn.bfloat16), (ttnn.bfloat16, ttnn.int32)])
+def test_to_memory_config_converts_sharded_input(device, destination, in_dtype, out_dtype):
+    values = make_values(in_dtype, out_dtype)
+    torch_in, tt_in = upload(device, values, in_dtype, ttnn.TILE_LAYOUT)
+    src = ttnn.interleaved_to_sharded(tt_in, SHARD_MEMCFG)
+    dst_config = ttnn.DRAM_MEMORY_CONFIG
+    if destination == "reshard":
+        dst_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(2, 0), ttnn.CoreCoord(3, 0))}),
+                [32, 32],
+                ttnn.ShardOrientation.ROW_MAJOR,
+            ),
+        )
+    dst = None
+    if destination == "preallocated":
+        dst = ttnn.allocate_tensor_on_device(ttnn.Shape(SHAPE), out_dtype, ttnn.TILE_LAYOUT, device, dst_config)
+
+    out = ttnn.to_memory_config(src, dst_config, dtype=out_dtype, output_tensor=dst)
+
+    assert out.memory_config() == dst_config
+    if dst is not None:
+        assert out.buffer_address() == dst.buffer_address()
+    if destination == "reshard":
+        out = ttnn.sharded_to_interleaved(out, ttnn.DRAM_MEMORY_CONFIG)
+    check(out, torch_in, out_dtype)
+
+
+@pytest.mark.parametrize("pad_value", [0.5, float("inf"), -float("inf")])
+def test_tilize_with_val_padding_int_to_float_rejects_nonintegral_pad(device, expect_error, pad_value):
+    values = torch.ones((1, 1, 32, 32), dtype=torch.int32)
+    _, src = upload(device, values, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
+
+    with expect_error(RuntimeError, "Integer-to-float tilize requires an integral pad_value"):
+        ttnn.tilize_with_val_padding(src, [1, 1, 64, 64], pad_value, dtype=ttnn.bfloat16)

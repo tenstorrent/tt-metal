@@ -6,7 +6,7 @@
 
 #include "device/clone_device_operation.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 namespace ttnn {
 

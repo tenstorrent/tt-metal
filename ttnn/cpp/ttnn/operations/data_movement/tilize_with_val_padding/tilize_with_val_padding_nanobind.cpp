@@ -29,7 +29,7 @@ void bind_tilize_with_val_padding(nb::module_& mod) {
             Args:
                 input_tensor (ttnn.Tensor): the input tensor, on device, in ROW_MAJOR layout.
                 output_tensor_shape (ttnn.Shape or List[int]): the padded shape of the output. Its last two dimensions are multiples of 32. For an input of rank 2 or more, it has the input's rank, its dimensions before the last two equal the input's, and its last two are at least the input's. For an input of rank 0 or 1, it has two dimensions, and its last is at least the input's size. For an input of rank 5 or more, the last two dimensions must be the input's rounded up to multiples of 32. When the last dimension is more than 1024, the second-to-last must be the input's rounded up to a multiple of 32.
-                pad_value (float or int): value of the padding. For ``FLOAT32`` tensors it must be a float, such as ``1.0`` rather than ``1``. ``BFLOAT16`` rounds it to the nearest ``BFLOAT16`` value. For ``INT32``, ``UINT32`` and ``UINT16`` tensors it must be an int that the dtype can hold, and a negative ``INT32`` value must be at least ``-2**24``.
+                pad_value (float or int): value of the padding. For ``FLOAT32`` tensors it must be a float, such as ``1.0`` rather than ``1``. ``BFLOAT16`` rounds it to the nearest ``BFLOAT16`` value. For ``INT32``, ``UINT32`` and ``UINT16`` tensors it must be an int that the dtype can hold, and a negative ``INT32`` value must be at least ``-2**24``. Integer inputs converted to a floating-point dtype also require an integral padding value.
 
             Keyword Args:
                 memory_config (ttnn.MemoryConfig, optional): Memory configuration of the output. Defaults to `None`, which uses the input tensor's memory configuration. A sharded output, including the default one for a sharded input, needs a shard shape that is a multiple of 32x32. When the input and the output are WIDTH_SHARDED in L1, only the second-to-last dimension is padded and ``sub_core_grids`` is `None`, the output keeps the input's core grid.
@@ -38,7 +38,7 @@ void bind_tilize_with_val_padding(nb::module_& mod) {
                 sub_core_grids (ttnn.CoreRangeSet, optional): Cores to run the operation on. Defaults to `None`, which lets the operation choose its cores.
 
             Returns:
-                ttnn.Tensor: the output tensor, in TILE layout with 32x32 tiles. Its shape is the input's, and its padded shape is `output_tensor_shape`. For an input with no elements, `output_tensor_shape` must have no elements either, and it is the output's shape.
+                ttnn.Tensor: the output tensor, in TILE layout with 32x32 tiles. Its logical shape is the input's. Its padded shape is `output_tensor_shape`, except that zero-sized input dimensions remain zero for empty tensors.
 
             Note:
                 Supported dtypes and layouts:

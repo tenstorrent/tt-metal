@@ -242,9 +242,11 @@ def run_broadcast_impl(
                 passed = False
                 assert eq, f"{i} FAILED: {output}"
 
+    # Every iteration uses a different input and output buffer, so one entry means that
+    # calls 2..num_iters hit the cache and still produced the right outputs (checked above).
     assert (
-        mesh_device.num_program_cache_entries() == 1 or mesh_device.num_program_cache_entries() == num_iters
-    ), f"Device has {mesh_device.num_program_cache_entries()} program cache entries"
+        mesh_device.num_program_cache_entries() == 1
+    ), f"Expected 1 program cache entry over {num_iters} iterations, got {mesh_device.num_program_cache_entries()}"
     mesh_device.reset_sub_device_stall_group()
     mesh_device.clear_loaded_sub_device_manager()
     if not passed:
@@ -704,3 +706,54 @@ def test_broadcast_2d(
         mem_config=mem_config,
         cluster_axis=1,
     )
+
+
+# The writer addresses the output with the input's page size and, for row-major width/block-sharded tensors, the
+# input's pages per row. broadcast rejects an output memory config whose pages would differ.
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "per_device_shape, mem_config, output_mem_config, error",
+    [
+        (
+            [1, 1, 32, 64],
+            ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(
+                    ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))}),
+                    (32, 32),
+                    ttnn.ShardOrientation.ROW_MAJOR,
+                ),
+            ),
+            ttnn.L1_MEMORY_CONFIG,
+            "width- or block-sharded",
+        ),
+        # 48-byte rows: aligned to the DRAM alignment in DRAM, but not in L1.
+        ([1, 1, 32, 24], ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG, "aligned page size"),
+    ],
+    ids=["width_sharded_to_interleaved", "dram_to_l1_48B_rows"],
+)
+def test_broadcast_rejects_mismatched_output_pages(
+    mesh_device, expect_error, per_device_shape, mem_config, output_mem_config, error
+):
+    num_devices = 4
+    input_tensor = ttnn.from_torch(
+        torch.rand(per_device_shape[:-1] + [per_device_shape[-1] * num_devices]).bfloat16(),
+        device=mesh_device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        dtype=ttnn.bfloat16,
+        memory_config=mem_config,
+        mesh_mapper=ttnn.create_mesh_mapper(
+            mesh_device,
+            ttnn.MeshMapperConfig([ttnn.PlacementReplicate(), ttnn.PlacementShard(-1)], ttnn.MeshShape(1, num_devices)),
+        ),
+    )
+    with expect_error(RuntimeError, error):
+        ttnn.broadcast(
+            input_tensor,
+            ttnn.MeshCoordinate((0, 0)),
+            num_links=1,
+            memory_config=output_mem_config,
+            topology=ttnn.Topology.Linear,
+        )
