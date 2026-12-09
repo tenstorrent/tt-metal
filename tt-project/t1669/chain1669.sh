@@ -100,9 +100,9 @@ if [ "${1:-}" = _stage ]; then
     "${RS[@]}" $S/tree-$K.sha256 $BOX:$Q/tmp/stage/ || exit 1
     $SSH $BOX "cd $Q/tree-$K.new && nice -n 19 ionice -c3 sha256sum -c --quiet $Q/tmp/stage/tree-$K.sha256 && echo $SHA > COMMIT && cd .. && mv tree-$K.new tree-$K" || exit 1
   fi
-  (cd $S/small && "${RS[@]}" -R job1669.sh drive_flash1669.py test_t1669_spike.py pack1669.sh tasks/*-$K.env SHA256SUMS $BOX:$Q/tmp/stage/) || exit 1
+  (cd $S/small && "${RS[@]}" -R job1669.sh drive_flash1669.py pack1669.sh tasks/*-$K.env SHA256SUMS $BOX:$Q/tmp/stage/) || exit 1
   $SSH $BOX "cd $Q/tmp/stage && sha256sum -c --quiet SHA256SUMS && bash -n job1669.sh && bash -n pack1669.sh && chmod +x job1669.sh pack1669.sh \
-    && for f in job1669.sh drive_flash1669.py test_t1669_spike.py pack1669.sh tasks/*-$K.env; do cp -p \$f $Q/\$f.new1669 && mv -f $Q/\$f.new1669 $Q/\$f || exit 1; done \
+    && for f in job1669.sh drive_flash1669.py pack1669.sh tasks/*-$K.env; do cp -p \$f $Q/\$f.new1669 && mv -f $Q/\$f.new1669 $Q/\$f || exit 1; done \
     && echo \"tree-$K: \$(cat $Q/tree-$K/COMMIT)\" && echo STAGE_OK"
   exit $?
 fi
@@ -184,7 +184,7 @@ prep() {  # project host: the tree of the commit with its sha256 list, the job f
     (cd $S/tree-$K && find . -type f -print0 | sort -z | xargs -0 nice -n 19 sha256sum > ../tree-$K.sha256) || return 1
     echo $SHA > $S/tree-$K.COMMIT
   fi
-  cp $HERE/job1669.sh $HERE/drive_flash1669.py $HERE/test_t1669_spike.py $HERE/pack1669.sh $S/small/ || return 1
+  cp $HERE/job1669.sh $HERE/drive_flash1669.py $HERE/pack1669.sh $S/small/ || return 1
   # T1588_BUILD=1 in every arm: a weight leaf that is missing (a new factored layout) is built, not refused
   for a in base fac wide ff1 qkv spike; do
     { echo "T1593_TREE=tree-$K"
@@ -192,7 +192,7 @@ prep() {  # project host: the tree of the commit with its sha256 list, the job f
       case $a in wide) echo MINIMAX_H3_FLASH_FACTORED_WIDE=1 ;; esac
       [ $a = spike ] || echo T1588_BUILD=1; } > $S/small/tasks/$a-$K.env
   done
-  (cd $S/small && sha256sum job1669.sh drive_flash1669.py test_t1669_spike.py pack1669.sh tasks/*-$K.env > SHA256SUMS)
+  (cd $S/small && sha256sum job1669.sh drive_flash1669.py pack1669.sh tasks/*-$K.env > SHA256SUMS)
 }
 need=
 for st in "$@"; do [ $st = pic ] || need=1; done
