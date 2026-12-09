@@ -114,3 +114,75 @@ def test_round_start_refreshes_the_index_table_after_the_block_table_and_only_wi
     m.pidx = SimpleNamespace(freeze=lambda: log.append("pidx.freeze"), refresh=lambda: log.append("pidx.refresh"))
     m._paged_round_start(None)
     assert log == ["pg.freeze", "pg.table.refresh", "pidx.freeze", "pidx.refresh"]
+
+
+def expect(exc, pattern):
+    return pytest.raises(exc, match=pattern)  # allow-pytest.raises: no repo-level fixture under --confcutdir
+
+
+def _wire_rig(pidx_on: bool, foreign_layer: int | None = None):
+    """A ``MtpV2Model`` shell (no device) whose 10 trunk + 1 draft QSA layers are fakes: ``_wire_paged`` is the code under test; ``BlockMapTable`` / ``IdxTable`` / ``phase`` are recorded."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import mtp_v2 as M
+
+    log = []
+    pg = SimpleNamespace(h=2, n_pages=762, pool_users=4, pairs=2)
+    pg.attach = lambda ch: log.append(("pg.attach", ch.name))
+    pidx = (
+        SimpleNamespace(
+            n_pages=762, table=SimpleNamespace(width=288), attach=lambda ch: log.append(("pidx.attach", ch.name))
+        )
+        if pidx_on
+        else None
+    )
+    mixes = []
+    for i in range(11):
+        ch = SimpleNamespace(name=f"c{i}", pidx=pidx if i != foreign_layer else object())
+        mixes.append(
+            SimpleNamespace(
+                kind="qsa",
+                mix=SimpleNamespace(paged=pg, chain=ch, shape=SimpleNamespace(block_rows=4064), row0=0, rpu=2),
+            )
+        )
+    m = object.__new__(M.MtpV2Model)
+    m.paged, m.pidx, m.h, m.pairs, m.mesh = pg, pidx, 2, [0, 1], "mesh"
+    m.v2 = SimpleNamespace(pd="pd")
+    m.layers, m.draft = mixes[:10], SimpleNamespace(layer=mixes[10])
+    return M, m, log
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_wire_paged_pads_the_block_map_and_attaches_the_pool_to_every_chain(on, monkeypatch):
+    M, m, log = _wire_rig(on)
+    monkeypatch.setattr(M, "BlockMapTable", lambda *a, **k: log.append(("block_map", a[2:5], k)))
+    monkeypatch.setattr(M.paged_idx, "IdxTable", lambda *a, **k: log.append(("idx_table", a[2:5], k)))
+    monkeypatch.setattr(M, "phase", lambda name, **kw: log.append(("phase", name, kw)))
+    m._wire_paged()
+    width = pi.s1_width(4064) if on else 4064
+    assert width != 4064 or not on  # 4064 is not a whole number of 256-column chunks: the padding is real
+    bm = [e for e in log if e[0] == "block_map"]
+    assert len(bm) == 1 and bm[0][1] == (0, 2, width) and bm[0][2] == dict(pd="pd", pairs=[0, 1])
+    attach = [e for e in log if e[0] == "pidx.attach"]
+    assert [e[1] for e in attach] == ([f"c{i}" for i in range(11)] if on else [])
+    assert len([e for e in log if e[0] == "pg.attach"]) == 11
+    assert [e[0] for e in log].count("idx_table") == (1 if on else 0)
+    if on:
+        it = [e for e in log if e[0] == "idx_table"][0]
+        assert it[1] == (0, 2, 4064) and it[2] == dict(
+            pd="pd", pairs=[0, 1]
+        )  # the table takes block_rows and pads itself
+    # the index table is built AFTER the block map and BEFORE the first pool attach (both before freeze)
+    order = [e[0] for e in log if e[0] in ("block_map", "idx_table", "pidx.attach")]
+    assert order == (["block_map", "idx_table"] + ["pidx.attach"] * 11 if on else ["block_map"])
+    phases = [e[1] for e in log if e[0] == "phase"]
+    assert phases == (["paged_idx_wired", "paged_kv_wired"] if on else ["paged_kv_wired"])
+    if on:
+        info = [e for e in log if e[0] == "phase" and e[1] == "paged_idx_wired"][0][2]
+        assert info["s1_width"] == width and info["page_bytes"] == pi.page_bytes(11) and info["layers"] == 11
+
+
+def test_wire_paged_refuses_a_layer_built_without_the_models_pidx(monkeypatch):
+    M, m, log = _wire_rig(True, foreign_layer=7)
+    monkeypatch.setattr(M, "BlockMapTable", lambda *a, **k: log.append("block_map"))
+    with expect(ValueError, "built without the model's PagedIdx"):
+        m._wire_paged()
+    assert log == []  # nothing was allocated before the refusal
