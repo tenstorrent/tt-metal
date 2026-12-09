@@ -142,3 +142,27 @@ Where things are: chain log `state/runs/6352/chain1663b.log`, rc file `state/run
 Next step: read `CMP-1663b.txt`, then the hand-on: the cause with the loss per forward, one follow-up of kind code, the reply
 to sulphur (`ttp note --reply ab375718822603d0`), obligation o569 progress, result.json with the chat message.
 Stop condition count: 2 device jobs of the diagnosis (j2, j3) and no CPU check so far.
+
+## 13:30 EST: device job 2 done; the compare moved to the lane host (run 6352)
+
+- Device job 2 (tag j3, driver job j2s, yyz2-d30u08 under its lock): 13:20:38-13:22:10 EST, 94 s, rc 0, all three arms
+  have their record (lxr-fl-b, lxr-fl-refenc, lxr-fl-ref4). Log: `/home/smarton/fasth3/data/t1663/chainb/j3.log`.
+- Coordinator update of 13:20 EST: no CPU step on the project host; the compare runs on yyz2-c31u02 or on the lane host
+  under its lock at nice 19. So:
+  - `cmp1663.py` and `cmp1663b.py` now refuse to run on the project host (`off_project_host()`; override
+    `T1663_CMP_ON_PROJECT_HOST=1` only on an order).
+  - `chain1663b` (still running) fetches the three arms' dumps to `/home/smarton/fasth3/data/t1663/<arm>/`; its own
+    compare step is refused by that guard, so it will end `CHAIN1663B FAILED: compare ...` with rc 1. That is expected
+    and is not the result.
+  - `chain1663c` (started 13:27 EST, `ttp detach`; log `tt-project/state/runs/6352/chain1663c.log`, rc file
+    `tt-project/state/runs/6352/chain1663c.rc`) stages the compare scripts and the reference's compare files (312 MB,
+    no block-ckpt.pt) to the lane (`in/t1663/cmp/`, `in/t1663/ref/`), runs `cmplane1663.sh` there under the lane's lock
+    (4 threads, nice 19, no device) and fetches the tables to `/home/smarton/fasth3/data/t1663/lane-cmp/`.
+- Next step (the wake): `tail -n 4 tt-project/state/runs/6352/chain1663c.log`; on `CHAIN1663C DONE` read
+  `/home/smarton/fasth3/data/t1663/lane-cmp/CMP-1663b.txt` (last line `STAGE: `; judge it as the 13:15 EST section
+  says; check the `enc` records there: `moved_rms`, `upload_rel_rms`), write the `FIRST:` line with its PCC rows, then
+  the hand-on (cause, loss per forward, one follow-up of kind code, reply to sulphur, obligation o569). On
+  `CHAIN1663C FAILED`: read `/home/smarton/fasth3/data/t1663/chainc/cmp.log` and `rsync.log`; a relaunch of
+  chain1663c.sh is safe (it only restages and reruns the compare).
+- Stop-condition count: 2 device jobs (j2, j3), 0 CPU checks. The swap job stands in for the spec's 2 h CPU check
+  (same question the other way round: the reference's encoder output into our device forward).
