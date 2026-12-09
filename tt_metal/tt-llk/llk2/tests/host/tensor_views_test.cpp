@@ -100,6 +100,14 @@ static_assert(&runtime_cols<row_spec> == &runtime_size_spec<row_spec, TileX> && 
     wait_front<some_of_row>(buffer); // no count
 #elif EXPECT_FAIL == 13
     wait_front<runtime_cols<s_spec> >(buffer, n); // run-time tile columns of several tile rows
+#elif EXPECT_FAIL == 14
+    row_major_cols<17>(Tensor<row_spec>(0x1000), 0); // a window wider than its block
+#elif EXPECT_FAIL == 15
+    row_major_cols<4>(s, 0); // a row-major block is one tile row
+#elif EXPECT_FAIL == 16
+    cols<2>(row_major_cols<8>(Tensor<row_spec>(0x1000), n), 0); // a tiled view of a row-major window
+#elif EXPECT_FAIL == 17
+    cols_up_to<4>(row_major_cols<8>(Tensor<row_spec>(0x1000), n), 0, n); // the same, with a run-time length
 #else
 #error "EXPECT_FAIL: no such case"
 #endif
@@ -128,6 +136,19 @@ int main()
     cols_up_to<8>(s, 14, n);
     failed += llk_assert_failures != 4;
 
+    // Row-major windows (copy<.tilize>'s source): the address moves by tile widths of one row (64 B in Float16_b),
+    // the spec carries the block's width as the row pitch (a window of a window keeps it), and c0 + N past the block
+    // is an LLK_ASSERT.
+    const Tensor<row_spec> raw(0x1000);
+    const auto win = row_major_cols<8>(raw, n);
+    failed += win.address != 0x1000 + 3 * 64 || decltype(win)::spec.row_major_pitch != 16 || decltype(win)::spec.shape.sizes[TileX] != 8;
+    failed += decltype(row_major_cols<2>(win, 1))::spec.row_major_pitch != 16 || row_major_cols<2>(win, 1).address != 0x1000 + 4 * 64;
+    failed += is_row_major(row_spec) || llk_assert_failures != 4;
+    row_major_cols<8>(raw, n + 6); // 9 + 8 > 16
+    failed += llk_assert_failures != 5;
+    row_major_cols<2>(win, n * 2 + 1); // 7 + 2 > 8: a window of a window stays inside it
+    failed += llk_assert_failures != 6;
+
     // The buffers: a count's pages follow it, and release pops or pushes the same pages; a when is a bool.
     Buffer in, out;
     const auto x = wait_front<some_of_row>(in, n);      // 3 tiles of a row
@@ -141,8 +162,8 @@ int main()
     release(z);
     release(w);
     release(v);
-    failed += in.popped != 3 + 32 || out.pushed != 5 + 16 || llk_assert_failures != 4;
+    failed += in.popped != 3 + 32 || out.pushed != 5 + 16 || llk_assert_failures != 6;
     wait_front<some_of_row>(in, n + 14); // above the bound
-    failed += llk_assert_failures != 5;
+    failed += llk_assert_failures != 7;
     return failed;
 }

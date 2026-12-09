@@ -11,10 +11,10 @@
 //
 // Tilize (extension llk2.ext.tilize; replaces 1.0's tilize_block + tilize_init). src is one tile row, [1, N], stored
 // row-major: 32 rows of N * 32 datums. A row-major block wider than Dest holds is copied in windows of its tile
-// columns, each a view at the window's first datum, row_major_cols<N>(block, c0), with the block's width as the row
-// pitch:
+// columns, row_major_cols<N>(block, c0) (tensor/tensor.h), whose spec carries the block's width as the row pitch:
 //   const auto raw = llk::wait_front<raw_spec>(in);                        // [1, Ct] row-major, Ct pages
-//   const auto x = llk::copy<copy_modifiers{.tilize = true, .row_pitch_tiles = Ct}>(llk::row_major_cols<8>(raw, c), acc);
+//   const auto x = llk::copy<copy_modifiers{.tilize = true}>(llk::row_major_cols<8>(raw, c), acc);
+// .row_pitch_tiles is an optional check: 0, or src's pitch. A row_major_cols window goes to copy<.tilize> only.
 // Float16_b only (resolver/copy.h).
 //
 // Tile i of src goes to tile i of acc. Replaces 1.0's copy_tile / copy_block (+ copy_init) and transpose_wh_tile
@@ -45,19 +45,6 @@
 namespace llk
 {
 
-/// N tile columns of a row-major block t (one tile row, rows stored one after another), from tile column c0: a
-/// Tensor of N tile columns at the first datum of column c0 in row 0, for copy<{.tilize = true, .row_pitch_tiles =
-/// t's width}>. Unlike cols (tensor/tensor.h), whose address moves by whole tiles, the address moves by c0 tile
-/// widths of one row.
-template <std::uint32_t N, const auto& S, class R>
-constexpr auto row_major_cols(const Tensor<S, R>& t, std::uint32_t c0)
-{
-    static_assert(S.storage == Storage::L1 && S.shape.sizes[TileY] == 1, "row_major_cols is a window of a row-major block one tile row tall in L1");
-    static_assert(!has_runtime_size(S), "row_major_cols of a tensor with a run-time size: not ported");
-    static_assert(N >= 1 && N <= S.shape.sizes[TileX], "row_major_cols: from 1 to the block's width");
-    return Tensor<narrowed_spec<S, Cols, N>>(t.address + c0 * default_tile_dim * datum_bits(S.format) / bits_per_byte);
-}
-
 /// src, tile i to tile i, each tile transposed when Mods.transpose is set, written to acc and returned as math's.
 template <copy_modifiers Mods = copy_modifiers {}, const auto& SrcSpec, class RA, const auto& AccSpec, class RD>
 inline __attribute__((always_inline)) auto copy(const Tensor<SrcSpec, RA>& src, const Tensor<AccSpec, RD>& acc)
@@ -68,8 +55,12 @@ inline __attribute__((always_inline)) auto copy(const Tensor<SrcSpec, RA>& src, 
     static_assert(ok.tiles, "copy takes 32x32 tiles. Not ported: other tile sizes");
     static_assert(
         ok.layout || !Mods.tilize,
-        "copy<.tilize> takes one tile row in Float16_b, row_pitch_tiles 0 or at least src's width, not transposed");
-    static_assert(ok.layout || Mods.tilize, "copy takes a contiguous tensor (row_pitch_tiles only with tilize). Not ported: a window of a wider tensor");
+        "copy<.tilize> takes one tile row in Float16_b, not transposed, with row_pitch_tiles 0 or src's row pitch (a row_major_cols window's "
+        "block width, else src's width)");
+    static_assert(
+        ok.layout || Mods.tilize,
+        "copy takes a contiguous tensor in tiles (a row_major_cols window only with .tilize; row_pitch_tiles only with tilize). Not ported: a window of "
+        "a wider tensor");
     static_assert(ok.formats, "copy takes a float format the unpacker can write to Src or Dest. Not ported: integer formats");
     static_assert(ok.runtime, "copy takes no run-time size (not ported)");
 

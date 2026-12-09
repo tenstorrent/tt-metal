@@ -27,7 +27,7 @@
 // 32-bit CB goes through SrcA as TF32 (llk-regen TI-5, U04 verification F1).
 //
 // Tilize (copy_modifiers::tilize, extension llk2.ext.tilize): src is one tile row stored row-major in L1 (32 rows,
-// each row_pitch_tiles tiles wide; a window starts at its first column). Unpacker 0 makes each tile in tileize mode
+// src's row pitch apart: its block's width for a row_major_cols window, else its own width; tensor/tensor.h). Unpacker 0 makes each tile in tileize mode
 // (Tileize_mode, one UNPACR for the whole tile, the row pitch as its shift), through SrcA, from an L1 address one tile
 // width (32 datums) further on per tile; math moves the rows into face order through a SrcB bank that unpacker 1
 // hands over with each tile (llk_lib/copy.h). Pack is unchanged.
@@ -55,19 +55,24 @@ constexpr bool copy_unpacks_to_dest(const Spec& src, const copy_modifiers& mods,
     return src.unpack_to_dest && is_32bit_format(src.format) && settings.dest_fp32 && !mods.tilize;
 }
 
-/// Tilize: the L1 bytes from one row of src to the next (row_pitch_tiles tile widths, or src's own width).
-constexpr std::uint32_t copy_row_pitch_bytes(const Spec& src, const copy_modifiers& mods)
+/// Tilize: tile widths from one row of src to the next: a row_major_cols window's block width, else src's own width.
+constexpr std::uint32_t copy_row_pitch_tiles(const Spec& src)
 {
-    const std::uint32_t tiles = mods.row_pitch_tiles != 0 ? mods.row_pitch_tiles : src.shape.sizes[TileX];
-    return tiles * default_tile_dim * datum_bits(src.format) / bits_per_byte;
+    return is_row_major(src) ? src.row_major_pitch : src.shape.sizes[TileX];
 }
 
-/// Tilize: what copy takes row-major (see the file comment): one tile row, Float16_b, the row pitch at
-/// least src's width and a whole number of L1 words, no transpose.
+/// Tilize: the L1 bytes from one row of src to the next.
+constexpr std::uint32_t copy_row_pitch_bytes(const Spec& src)
+{
+    return copy_row_pitch_tiles(src) * default_tile_dim * datum_bits(src.format) / bits_per_byte;
+}
+
+/// Tilize: what copy takes row-major (see the file comment): one tile row, Float16_b, a row_pitch_tiles of 0 or
+/// src's own pitch, no transpose.
 constexpr bool copy_tilize_accepts(const Spec& src, const copy_modifiers& mods)
 {
     const bool format = src.format == DataFormat::Float16_b; // the moves through SrcB carry BF16 (llk_lib/copy.h)
-    const bool pitch  = (mods.row_pitch_tiles == 0 || mods.row_pitch_tiles >= src.shape.sizes[TileX]) && copy_row_pitch_bytes(src, mods) % l1_word_bytes == 0;
+    const bool pitch  = (mods.row_pitch_tiles == 0 || mods.row_pitch_tiles == copy_row_pitch_tiles(src)) && copy_row_pitch_bytes(src) % l1_word_bytes == 0;
     return format && pitch && src.shape.sizes[TileY] == 1 && !mods.transpose;
 }
 
@@ -141,7 +146,7 @@ constexpr Plan copy_plan(const Spec& src, const Spec&, const copy_modifiers& mod
         // Transposed straight to Dest: math's in-Dest transpose moves data through SrcA and SrcB, so the unpackers
         // hand it a cleared bank of each per tile once the tiles are in Dest.
         .src_banks_per_dest_tile = config.in0.where == Where::Dest && mods.transpose,
-        .row_pitch_bytes         = mods.tilize ? copy_row_pitch_bytes(src, mods) : 0,
+        .row_pitch_bytes         = mods.tilize ? copy_row_pitch_bytes(src) : 0,
         // Tilize: math reorders each tile's rows through a SrcB bank (llk_lib/copy.h).
         .src_b_bank_per_tile     = mods.tilize,
     };

@@ -73,8 +73,9 @@ struct copy_modifiers
     /// tiles wide; the unpacker makes the tiles (LLK 1.0's tilize_block; extension llk2.ext.tilize). One tile row,
     /// Float16_b (resolver/copy.h)
     bool tilize = false;
-    /// tilize only: tile widths (32 datums) from one row of src in L1 to the next. 0: src's own width. A window of a
-    /// wider row-major block (row_major_cols, compute_api/copy.h) gives the block's width
+    /// tilize only, optional: tile widths (32 datums) from one row of src in L1 to the next, as a check. The pitch is
+    /// src's: its block's width for a row_major_cols window (tensor/tensor.h), else its own width. 0: no check; any
+    /// other value must equal it (resolver/copy.h refuses the call otherwise)
     std::uint32_t row_pitch_tiles = 0;
 };
 

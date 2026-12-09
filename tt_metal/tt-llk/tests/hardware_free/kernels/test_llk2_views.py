@@ -66,6 +66,10 @@ _MUST_NOT_COMPILE = {
     11: "pop_front<S>: S holds a bound",
     12: "a tensor whose spec marks a run-time size takes its count",
     13: "a run-time number of tile columns: of one tile row",
+    14: "row_major_cols: the window is from 1 to the block's width",
+    15: "row_major_cols: a window of a row-major block one tile row tall in L1",
+    16: "a view of a row-major window: take row_major_cols of the block instead",
+    17: "a view of a row-major window: take row_major_cols of the block instead",
 }
 
 

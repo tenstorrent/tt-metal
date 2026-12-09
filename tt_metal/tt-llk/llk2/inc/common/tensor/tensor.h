@@ -140,6 +140,10 @@ struct TensorSpec
     /// L1 only: the buffer is configured to unpack straight to Dest (tt-metal's UnpackToDestFp32 for its CB; L1Format).
     /// A copy of a 32-bit tensor with a 32-bit Dest then keeps every bit; otherwise it goes through SrcA (FP32 -> TF32).
     bool unpack_to_dest = false;
+    /// L1 only: 0, the tensor is in tiles (every op). Otherwise it is stored row-major, a tilize source: its 32 rows of
+    /// datums are this many tile widths (32 datums) apart. Only row_major_cols makes such a spec (the window carries its
+    /// block's width), and only copy<.tilize> takes one; every other op and view refuses it.
+    std::uint32_t row_major_pitch = 0;
 };
 
 /// The shape and the spec of every tensor in the stack: tensor_rank dims, the only rank there is.
@@ -724,6 +728,7 @@ template <Dim D, std::uint32_t Length, const auto& S, class R>
 constexpr auto narrow(const Tensor<S, R>& t, std::uint32_t start)
 {
     static_assert(D == Rows || D == Cols, "a view is of the tile grid: narrow<Rows, N> or narrow<Cols, N>");
+    static_assert(!is_row_major(S), "a view of a row-major window: take row_major_cols of the block instead");
     static_assert(
         S.storage == Storage::L1 || is_dest_laid_out(S),
         "a view of a Dest tensor is of one laid out as an op or a Dest ring lays it out (Dest's row strides, offset 0)");
@@ -748,6 +753,7 @@ template <Dim D, std::uint32_t Bound, const auto& S, class R>
 constexpr auto narrow_up_to(const Tensor<S, R>& t, std::uint32_t start, std::uint32_t length)
 {
     static_assert(S.storage == Storage::L1, "a view with a run-time length is of an L1 tensor. Not ported: a Dest view with a run-time length");
+    static_assert(!is_row_major(S), "a view of a row-major window: take row_major_cols of the block instead");
     static_assert(D == Rows || D == Cols, "a view is of the tile grid: narrow_up_to<Rows, N> or narrow_up_to<Cols, N>");
     static_assert(
         !has_runtime_size(S),
@@ -815,6 +821,54 @@ constexpr auto cols_up_to(const Tensor<S, R>& t, std::uint32_t c0, std::uint32_t
 /// Tile i of a column of tiles (an L1 tensor one tile wide), or tile i of a Dest tensor (Dest views, below).
 template <const auto& S, class R>
 constexpr auto tile(const Tensor<S, R>& t, std::uint32_t i);
+
+// ---- row-major windows: what copy<.tilize> reads (extension llk2.ext.tilize) ----------------------------------------
+//
+// A row-major block in L1 is one tile row whose 32 rows of datums are stored one after another (pr_tilize's [32 x
+// Ct*32] pages). Taken under its ordinary spec it is copied whole: copy<copy_modifiers{.tilize = true}>(raw, acc).
+// A block wider than Dest holds is copied in windows of N tile columns:
+//
+//   const auto raw = llk::wait_front<raw_spec>(in);                     // [1, Ct], Ct pages, row-major
+//   llk::copy<llk::copy_modifiers{.tilize = true}>(llk::row_major_cols<8>(raw, c0), acc);
+//
+// The window starts at the first datum of tile column c0 in row 0 (the address moves by c0 tile widths of ONE row,
+// not by tiles as cols does), and its spec carries the block's width as its row pitch (row_major_pitch), so the copy
+// reads the window's rows where they are. Such a spec is for copy<.tilize> only: every other op, and every other
+// view of it, refuses it.
+
+/// The rows of spec s are stored row-major: a row_major_cols window.
+constexpr bool is_row_major(const Spec& s)
+{
+    return s.row_major_pitch != 0;
+}
+
+/// The spec of an N tile column window of a row-major block s (one tile row): N wide, rows s's width apart (or, for a
+/// window of a window, its block's).
+constexpr Spec row_major_window(const Spec& s, std::uint32_t n)
+{
+    const std::uint32_t pitch = is_row_major(s) ? s.row_major_pitch : s.shape.sizes[TileX];
+    Spec w            = block_of(s, 1, n);
+    w.row_major_pitch = pitch;
+    return w;
+}
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpragmas"
+#pragma GCC diagnostic ignored "-Wc++20-extensions"
+
+/// N tile columns of the row-major block t (one tile row in L1), from tile column c0: see above. c0 + N must stay inside
+/// t (LLK_ASSERT; N at most t's width is a compile-time refusal).
+template <std::uint32_t N, const auto& S, class R>
+constexpr auto row_major_cols(const Tensor<S, R>& t, std::uint32_t c0)
+{
+    static_assert(S.storage == Storage::L1 && S.shape.sizes[TileY] == 1, "row_major_cols: a window of a row-major block one tile row tall in L1");
+    static_assert(!has_runtime_size(S), "row_major_cols of a tensor with a run-time size: not ported");
+    static_assert(N >= 1 && N <= S.shape.sizes[TileX], "row_major_cols: the window is from 1 to the block's width");
+    LLK_ASSERT(c0 + N <= S.shape.sizes[TileX], "row_major_cols: c0 + N is past the block's end");
+    return Tensor<spec_object<row_major_window(S, N)>>(t.address + c0 * default_tile_dim * datum_bits(S.format) / bits_per_byte);
+}
+
+#pragma GCC diagnostic pop
 
 // ---- Dest views (llk-regen extension llk2.ext.dest_views) ------------------------------------------------------------
 //

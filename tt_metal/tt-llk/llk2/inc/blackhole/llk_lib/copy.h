@@ -64,7 +64,8 @@
 //   low halves   Fp32_enabled off, SrcA format FP32: MOVA2D DEST_32B_LOW writes each face's transposed low halves
 //                into the low 16 bits of its mirrored face (face 0's before face 1's high halves take SrcA rows 0..15)
 // The Src zero flag is off for the sequence (a datum whose half has a zero exponent field is not a zero), and the
-// implied format, Fp32_enabled and the zero flag are put back after it. The two Src banks are scratch: the unpackers
+// implied format, Fp32_enabled and the zero flag are put back after it (SrcA's configured format is left at FP32:
+// nothing reads it once the implied format is back on). The two Src banks are scratch: the unpackers
 // hand math a cleared pair per tile behind the tiles (unpack.h, unpack_dest_give_banks), math waits for them and gives
 // both back with a flip after the tile. The sequence is tt-llk's _llk_math_transpose_dest_<true, true>
 // (llk_math_transpose_dest.h, transpose_dest_32b: faces and their contents transposed in Dest), instruction for
@@ -215,7 +216,9 @@ inline __attribute__((always_inline)) void copy_tilize_tile()
     set<MathCounter {.src_b = Set(0), .dest = Set(0)}>();
     // 4. The tile in face order back over the interleaved one.
     copy_tilize_srcb_to_dest<0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60>();
-    // Back to the configured state (configure_math_formats), and SrcB back to the unpacker.
+    // The implied SrcA format back on, as configure_math_formats sets it, and AluFormatSpecReg0::SrcA to the stream's
+    // format (configure_math_formats does not write that field; with the implied format on nothing reads it). Then SrcB
+    // back to the unpacker.
     cfg::write<cfg::Access::TensixCfgUnit, cfg::DisableImpliedFmt[cfg::SrcA], cfg::Sec::S0, 0>();
     copy_tr_src_a_format<P.src_a_format>();
     set<MathCounter {.src_b = Set(0), .dest = Set(0), .flip = Src::B}>();
@@ -375,7 +378,9 @@ inline __attribute__((always_inline)) void copy_transpose_in_dest(std::uint32_t 
     copy_tr_srca_to_dest<48, 48, true>();
     copy_tr_srca_to_dest<56, 56, true>();
 
-    // Back to the configured state (configure_math_formats), and both banks back to the unpackers.
+    // Put back what configure_math_formats set: the implied SrcA format (on), Fp32_enabled and the Src zero flag.
+    // AluFormatSpecReg0::SrcA stays Float32: configure_math_formats does not write it, and with the implied format on
+    // no later move or FPU op reads it. Then both banks back to the unpackers.
     cfg::write<cfg::Access::TensixCfgUnit, cfg::DisableImpliedFmt[cfg::SrcA], cfg::Sec::S0, 0>();
     copy_tr_fp32_enabled<true>();
     cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::Zero_Flag_disabled_src, cfg::Sec::S0, src_zero_flag_disabled(P.src_a_format, P.src_a_format) ? 1u : 0u>();

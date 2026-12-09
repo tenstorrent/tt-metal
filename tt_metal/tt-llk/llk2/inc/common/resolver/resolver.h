@@ -42,6 +42,7 @@
 #pragma once
 
 #include "kernel_settings.h"
+#include "resolver/modifiers.h" // copy_modifiers: the one op that takes a row-major operand
 #include "resolver/plan.h"
 
 namespace llk
@@ -100,9 +101,31 @@ constexpr Resolved resolve(const OpApi<Mods>& api, const Spec& in0, const Spec& 
     return {config, work, api.plan(in0, in1, mods, config, work)};
 }
 
+/// Whether a call with these modifiers takes a row-major operand (a row_major_cols window, tensor/tensor.h): only a
+/// copy with tilize.
+template <class Mods>
+constexpr bool takes_row_major(const Mods&)
+{
+    return false;
+}
+
+constexpr bool takes_row_major(const copy_modifiers& mods)
+{
+    return mods.tilize;
+}
+
+/// An op's accepts, with the rule every op shares: a row-major operand is refused (layout) unless the call takes one.
+/// Here rather than in each op, so that no op, present or future, reads a row-major window as tiles.
+template <class Mods>
+constexpr Accepts with_row_major_rule(Accepts a, const Spec& in0, const Spec& in1, const Mods& mods)
+{
+    a.layout = a.layout && (takes_row_major(mods) || (!is_row_major(in0) && !is_row_major(in1)));
+    return a;
+}
+
 /// What Api's accepts says of A and B with Mods under the kernel's settings, part by part, as a compile-time object.
 template <const auto& Api, const Spec& A, const Spec& B, auto Mods>
-inline constexpr Accepts accepted_parts = Api.accepts(A, B, Mods, kernel_settings);
+inline constexpr Accepts accepted_parts = with_row_major_rule(Api.accepts(A, B, Mods, kernel_settings), A, B, Mods);
 
 /// Whether Api accepts A and B with Mods under the kernel's settings: every part holds.
 template <const auto& Api, const Spec& A, const Spec& B, auto Mods>

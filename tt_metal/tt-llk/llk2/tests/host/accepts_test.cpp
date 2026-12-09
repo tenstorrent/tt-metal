@@ -91,6 +91,33 @@ REFUSED(layout, copy_op, window, window, copy_modifiers {});
 REFUSED(formats, copy_op, a24_i32, a24_i32, copy_modifiers {});
 REFUSED(runtime, copy_op, cols_r14, cols_r14, copy_modifiers {});
 
+// copy<.tilize> and row-major windows (row_major_cols, tensor/tensor.h). The window's spec carries its block's width as
+// the row pitch: copy reads it from there, and .row_pitch_tiles is only a check of it. No other op, and no copy
+// without .tilize, takes a row-major window.
+inline constexpr const auto& blk     = l1_spec<32, 16 * 32, DataFormat::Float16_b>; // a [32 x 512] row-major block
+inline constexpr const auto& blk_win = spec_object<row_major_window(blk, 4)>;          // row_major_cols<4>(blk, c0)
+inline constexpr copy_modifiers tz {.tilize = true};
+static_assert(blk_win.row_major_pitch == 16 && blk_win.shape.sizes[TileX] == 4);
+ACCEPTED(copy_op, blk, blk, tz);                                                     // the whole block: its own width
+ACCEPTED(copy_op, blk_win, blk_win, tz);                                             // a window: the block's width
+ACCEPTED(copy_op, blk_win, blk_win, copy_modifiers {.tilize = true, .row_pitch_tiles = 16});
+static_assert(resolved<copy_op, blk_win, blk_win, tz>.plan.in0.row_pitch_bytes == 16 * 64);
+static_assert(resolved<copy_op, blk, blk, tz>.plan.in0.row_pitch_bytes == 16 * 64);
+REFUSED(layout, copy_op, blk_win, blk_win, copy_modifiers {.tilize = true, .row_pitch_tiles = 4}); // the window's width is not the pitch
+REFUSED(layout, copy_op, blk, blk, copy_modifiers {.tilize = true, .row_pitch_tiles = 32});    // nor anything but the block's
+REFUSED(layout, copy_op, blk_win, blk_win, copy_modifiers {});                                 // a window read as tiles
+REFUSED(layout, copy_op, blk, blk, copy_modifiers {.row_pitch_tiles = 16});                    // a pitch without tilize
+REFUSED(layout, copy_op, a24, a24, tz);                                                        // two tile rows
+REFUSED(layout, copy_op, r14, r14, copy_modifiers {.transpose = true, .tilize = true});
+inline constexpr const auto& blk_f16 = l1_spec<32, 4 * 32, DataFormat::Float16>;
+REFUSED(layout, copy_op, blk_f16, blk_f16, tz); // Float16_b only (copy_tilize_accepts)
+REFUSED(layout, add_op, blk_win, blk_win, E {});
+inline constexpr const auto& b41 = l1_spec<128, 32, DataFormat::Float16_b>; // [4, 1]: K = the window's width
+REFUSED(layout, matmul_op, blk_win, b41, matmul_modifiers {});
+REFUSED(layout, reduce_op, blk_win, t11, reduce_modifiers {});
+inline constexpr const auto& d14 = dst_spec<32, 4 * 32, kernel_dest_format>;
+REFUSED(layout, pack_op, d14, blk_win, pack_modifiers {}); // packing into a row-major window
+
 // the SFPU functions
 ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::Silu, vec_modifiers {}});
 REFUSED(storage, vec_op, a24, a24, vec_call {VecFunction::Silu, vec_modifiers {}});
