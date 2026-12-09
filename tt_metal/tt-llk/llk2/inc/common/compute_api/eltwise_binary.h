@@ -61,10 +61,10 @@ namespace detail
 {
 /// The body add, sub and mul share: one eltwise binary op resolved through Api, written to acc and returned as the
 /// FPU's.
-template <const auto& Api, eltwise_binary_modifiers Mods, const auto& A, class RA, const auto& B, class RB, const auto& D, class RD>
-inline __attribute__((always_inline)) auto eltwise_binary(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Tensor<D, RD>& acc)
+template <const auto& Api, eltwise_binary_modifiers Mods, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto eltwise_binary(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Tensor<Dst, RD>& acc)
 {
-    static_assert(D.storage == Storage::Dest, "add, sub and mul write Dest");
+    static_assert(Dst.storage == Storage::Dest, "add, sub and mul write Dest");
     constexpr const Accepts& ok = accepted_parts<Api, A, B, Mods>;
     static_assert(ok.storage, "add, sub and mul read in0 and in1 from L1");
     static_assert(ok.tiles, "add, sub and mul take 32x32 tiles. Not ported: other tile sizes");
@@ -82,11 +82,11 @@ inline __attribute__((always_inline)) auto eltwise_binary(const Tensor<A, RA>& i
 
     constexpr const Resolved& r = resolved<Api, A, B, Mods>;
     static_assert(
-        equal(r.config.result.shape.sizes, D.shape.sizes) && r.config.result.format == D.format, "acc must have in0's shape and the kernel's Dest format");
+        equal(r.config.result.shape.sizes, Dst.shape.sizes) && r.config.result.format == Dst.format, "acc must have in0's shape and the kernel's Dest format");
 
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, A>();
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, B>();
-    llk_lib::acquire<Thread::Math, Exu::Fpu, D>();
+    llk_lib::acquire<Thread::Math, Exu::Fpu, Dst>();
     LLK_ASSERT(same_runtime_count(in0, in1), "in0 and in1 hold different run-time sizes");
     const auto counts = work_counts<r.work>(in0, in1); // the Work's run-time counts; empty when every size is compile time
     llk_lib::unpack<Thread::Unpack, r.plan>(counts, in0.address, in1.address);
@@ -96,23 +96,23 @@ inline __attribute__((always_inline)) auto eltwise_binary(const Tensor<A, RA>& i
 } // namespace detail
 
 /// in0 + in1 (in1 broadcast as Mods.bcast says), written to acc and returned as the FPU's.
-template <add_modifiers Mods = add_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& D, class RD>
-inline __attribute__((always_inline)) auto add(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Tensor<D, RD>& acc)
+template <add_modifiers Mods = add_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto add(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Tensor<Dst, RD>& acc)
 {
     return detail::eltwise_binary<add_op, Mods>(in0, in1, acc);
 }
 
 /// in0 - in1 (in1 broadcast as Mods.bcast says), written to acc and returned as the FPU's.
-template <sub_modifiers Mods = sub_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& D, class RD>
-inline __attribute__((always_inline)) auto sub(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Tensor<D, RD>& acc)
+template <sub_modifiers Mods = sub_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto sub(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Tensor<Dst, RD>& acc)
 {
     return detail::eltwise_binary<sub_op, Mods>(in0, in1, acc);
 }
 
 /// in0 * in1 (in1 broadcast as Mods.bcast says), in the kernel's fidelity, written to acc and returned as the FPU's;
 /// with Mods.accumulate, added into acc.
-template <mul_modifiers Mods = mul_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& D, class RD>
-inline __attribute__((always_inline)) auto mul(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Tensor<D, RD>& acc)
+template <mul_modifiers Mods = mul_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto mul(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Tensor<Dst, RD>& acc)
 {
     return detail::eltwise_binary<mul_op, Mods>(in0, in1, acc);
 }

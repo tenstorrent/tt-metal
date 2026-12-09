@@ -75,8 +75,8 @@ constexpr bool same_runtime_count(const Tensor<A, RA>& a, const Tensor<B, RB>& b
 /// count, a tensor that holds it (tensor.h, with_count), so the next op (an SFPU activation, pack) takes the count
 /// from what was written and not from the size of the Dest section. An acc that already holds a count (an earlier
 /// result, written again in place or added to: mul with .accumulate) keeps it, and this op must have written as many.
-template <Thread T, Exu E, Work W, const auto& D, class RD>
-inline __attribute__((always_inline)) auto result_of(const Tensor<D, RD>& acc, [[maybe_unused]] const WorkCounts<W>& counts)
+template <Thread T, Exu E, Work W, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto result_of(const Tensor<Dst, RD>& acc, [[maybe_unused]] const WorkCounts<W>& counts)
 {
     constexpr bool rows_at_run_time = W.rows_from != CountSource::Fixed;
     constexpr bool cols_at_run_time = W.cols_from != CountSource::Fixed;
@@ -88,9 +88,9 @@ inline __attribute__((always_inline)) auto result_of(const Tensor<D, RD>& acc, [
     {
         constexpr Dim dim           = cols_at_run_time ? TileX : TileY;
         const std::uint32_t written = cols_at_run_time ? wrapper::value(counts.tile_cols) : wrapper::value(counts.tile_rows);
-        if constexpr (has_runtime_size(D))
+        if constexpr (has_runtime_size(Dst))
         {
-            static_assert(is_runtime_size(D, dim), "acc holds the count of another size than the op's run-time one");
+            static_assert(is_runtime_size(Dst, dim), "acc holds the count of another size than the op's run-time one");
             LLK_ASSERT(acc.count == written, "acc holds another run-time count than the op wrote");
             return as_owned<T, E>(acc);
         }

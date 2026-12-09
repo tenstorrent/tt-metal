@@ -67,10 +67,10 @@ namespace llk
 namespace detail
 {
 /// The body both forms of pack share. `accumulate` is read only with Mods.l1_acc = Toggle::Runtime.
-template <pack_modifiers Mods, const auto& D, class RD, const auto& O, class RO>
-inline __attribute__((always_inline)) auto pack(const Tensor<D, RD>& src, const Tensor<O, RO>& dst, bool accumulate)
+template <pack_modifiers Mods, const auto& Dst, class RD, const auto& O, class RO>
+inline __attribute__((always_inline)) auto pack(const Tensor<Dst, RD>& src, const Tensor<O, RO>& dst, bool accumulate)
 {
-    constexpr const Accepts& ok = accepted_parts<pack_op, D, O, Mods>;
+    constexpr const Accepts& ok = accepted_parts<pack_op, Dst, O, Mods>;
     static_assert(ok.storage, "pack reads Dest and writes L1");
     static_assert(ok.tiles, "pack takes 32x32 tiles. Not ported: other tile sizes");
     static_assert(ok.shapes, "pack takes src and dst of the same shape; with sum_tiles dst is one tile");
@@ -85,8 +85,8 @@ inline __attribute__((always_inline)) auto pack(const Tensor<D, RD>& src, const 
         "pack takes a run-time size as tile rows, or as the tile columns of one tile row: src's, as the op that wrote it returned it, and then also dst's "
         "unless sum_tiles makes dst one tile; or dst's alone, src being a whole Dest tensor of the bound's size");
 
-    constexpr const Resolved& r = resolved<pack_op, D, O, Mods>;
-    llk_lib::acquire<Thread::Pack, Exu::Packer, D>();
+    constexpr const Resolved& r = resolved<pack_op, Dst, O, Mods>;
+    llk_lib::acquire<Thread::Pack, Exu::Packer, Dst>();
     llk_lib::acquire<Thread::Pack, Exu::Packer, O>();
     LLK_ASSERT(same_runtime_count(src, dst), "pack: src was written with another run-time size than dst has");
     const auto counts = work_counts<r.work>(src, dst); // the Work's run-time counts; empty when every size is compile time
@@ -97,8 +97,8 @@ inline __attribute__((always_inline)) auto pack(const Tensor<D, RD>& src, const 
 
 /// src (with Mods' ReLU, L1 accumulation or tile sum): every tile of the Dest tensor src to the L1 tensor dst, returned
 /// as the packers'. Mods.l1_acc is Toggle::Off (src is written over dst) or Toggle::On (src is added into dst).
-template <pack_modifiers Mods = pack_modifiers {}, const auto& D, class RD, const auto& O, class RO>
-inline __attribute__((always_inline)) auto pack(const Tensor<D, RD>& src, const Tensor<O, RO>& dst)
+template <pack_modifiers Mods = pack_modifiers {}, const auto& Dst, class RD, const auto& O, class RO>
+inline __attribute__((always_inline)) auto pack(const Tensor<Dst, RD>& src, const Tensor<O, RO>& dst)
 {
     static_assert(Mods.l1_acc != Toggle::Runtime, "pack: l1_acc = Toggle::Runtime needs the run-time argument: pack<Mods>(src, dst, accumulate)");
     return detail::pack<Mods>(src, dst, false /* accumulate: not read, the modifier is Off or On */);
@@ -107,8 +107,8 @@ inline __attribute__((always_inline)) auto pack(const Tensor<D, RD>& src, const 
 /// pack with the run-time argument, for Mods.l1_acc = Toggle::Runtime: src is added into dst when `accumulate` is true
 /// and written over dst when it is false. With Toggle::Off or Toggle::On the modifier decides and the argument is
 /// ignored (no code reads it), so a kernel can pick Off or Runtime from a compile-time setting and keep one call.
-template <pack_modifiers Mods, const auto& D, class RD, const auto& O, class RO>
-inline __attribute__((always_inline)) auto pack(const Tensor<D, RD>& src, const Tensor<O, RO>& dst, bool accumulate)
+template <pack_modifiers Mods, const auto& Dst, class RD, const auto& O, class RO>
+inline __attribute__((always_inline)) auto pack(const Tensor<Dst, RD>& src, const Tensor<O, RO>& dst, bool accumulate)
 {
     return detail::pack<Mods>(src, dst, accumulate);
 }

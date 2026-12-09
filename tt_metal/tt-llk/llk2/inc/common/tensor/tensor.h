@@ -519,9 +519,9 @@ constexpr Spec with_runtime_size(Spec t, Dim d)
     return t;
 }
 
-/// The compile-time object of S with its size D marked run time.
-template <const auto& S, Dim D>
-inline constexpr const Spec& runtime_size_spec = spec_object<with_runtime_size(S, D)>;
+/// The compile-time object of S with its size Along marked run time.
+template <const auto& S, Dim Along>
+inline constexpr const Spec& runtime_size_spec = spec_object<with_runtime_size(S, Along)>;
 
 /// S with a run-time number of tile rows, at most S's: wait_front<runtime_rows<S>>(buffer, n).
 template <const auto& S>
@@ -544,12 +544,12 @@ struct RuntimeCount<true>
     std::uint32_t count; ///< elements along the run-time dim: 1..the spec's size
 };
 
-/// t as a tensor holding `count` of its size D, of which t's spec has the bound: the same address and release. What an
+/// t as a tensor holding `count` of its size Along, of which t's spec has the bound: the same address and release. What an
 /// op returns for a Dest tensor it wrote only `count` tile rows or columns of.
-template <Dim D, const auto& S, class R>
+template <Dim Along, const auto& S, class R>
 constexpr auto with_count(const Tensor<S, R>& t, std::uint32_t count)
 {
-    return Tensor<runtime_size_spec<S, D>, R>(t.address, t, count);
+    return Tensor<runtime_size_spec<S, Along>, R>(t.address, t, count);
 }
 
 // ---- views: a block of an L1 tensor's tile grid, at a compile-time or run-time place --------------------------------
@@ -661,9 +661,9 @@ constexpr std::uint32_t view_step(const Spec& s, Dim dim)
     return s.storage == Storage::Dest ? s.shape.strides[dim] / dest_row_datums : tiles_per_element(s.shape, dim) * tile_bytes(s);
 }
 
-/// The compile-time object of narrowed(S, D, Length): one per value, so equal blocks are one Tensor type.
-template <const auto& S, Dim D, std::uint32_t Length>
-inline constexpr const Spec& narrowed_spec = spec_object<narrowed(S, D, Length)>;
+/// The compile-time object of narrowed(S, Along, Length): one per value, so equal blocks are one Tensor type.
+template <const auto& S, Dim Along, std::uint32_t Length>
+inline constexpr const Spec& narrowed_spec = spec_object<narrowed(S, Along, Length)>;
 
 
 // With ENABLE_LLK_ASSERT, LLK_ASSERT is an asm statement, which C++17 flags in a constexpr function (C++20 allows it,
@@ -672,62 +672,62 @@ inline constexpr const Spec& narrowed_spec = spec_object<narrowed(S, D, Length)>
 #pragma GCC diagnostic ignored "-Wpragmas"
 #pragma GCC diagnostic ignored "-Wc++20-extensions"
 
-/// Length tile rows (D = Rows) or tile columns (D = Cols) of t, from its row or column `start`.
-template <Dim D, std::uint32_t Length, const auto& S, class R>
+/// Length tile rows (Along = Rows) or tile columns (Along = Cols) of t, from its row or column `start`.
+template <Dim Along, std::uint32_t Length, const auto& S, class R>
 constexpr auto narrow(const Tensor<S, R>& t, std::uint32_t start)
 {
-    static_assert(D == Rows || D == Cols, "a view is of the tile grid: narrow<Rows, N> or narrow<Cols, N>");
+    static_assert(Along == Rows || Along == Cols, "a view is of the tile grid: narrow<Rows, N> or narrow<Cols, N>");
     static_assert(
         S.storage == Storage::L1 || is_dest_laid_out(S),
         "a view of a Dest tensor is of one laid out as an op or a Dest ring lays it out (Dest's row strides, offset 0)");
     static_assert(
-        S.storage == Storage::L1 || D == Rows || S.shape.sizes[TileY] == 1 || Length == S.shape.sizes[TileX],
+        S.storage == Storage::L1 || Along == Rows || S.shape.sizes[TileY] == 1 || Length == S.shape.sizes[TileX],
         "a view of a Dest tensor is contiguous in Dest: whole tile rows, or tile columns of a tensor one tile row tall. Not ported: a window of a Dest "
         "tensor (use tiles<N>(t, i) for a run of tiles)");
     static_assert(
         !has_runtime_size(S),
         "a view of a tensor with a run-time size: not ported. Take the tensor under its spec without the run-time size, and give the length to the view "
         "(rows_up_to / cols_up_to)");
-    static_assert(Length >= 1 && Length <= S.shape.sizes[D], "narrow: the length is from 1 to the tensor's size along the dim");
-    LLK_ASSERT(start + Length <= S.shape.sizes[D], "narrow: start + length is past the tensor's end");
-    return Tensor<narrowed_spec<S, D, Length>>(t.address + start * view_step(S, D));
+    static_assert(Length >= 1 && Length <= S.shape.sizes[Along], "narrow: the length is from 1 to the tensor's size along the dim");
+    LLK_ASSERT(start + Length <= S.shape.sizes[Along], "narrow: start + length is past the tensor's end");
+    return Tensor<narrowed_spec<S, Along, Length>>(t.address + start * view_step(S, Along));
 }
 
-/// narrow with a run-time length: `length` (1..Bound) elements along D from element `start`. Bound is what every
-/// compile-time decision about the view is made on (its spec is narrow<D, Bound>'s with D marked run time); the view
+/// narrow with a run-time length: `length` (1..Bound) elements along Along from element `start`. Bound is what every
+/// compile-time decision about the view is made on (its spec is narrow<Along, Bound>'s with Along marked run time); the view
 /// holds `length`. Its strides are the parent's, compile time: a view's tile rows step as t's do, whatever the
 /// run-time number of tile columns.
-template <Dim D, std::uint32_t Bound, const auto& S, class R>
+template <Dim Along, std::uint32_t Bound, const auto& S, class R>
 constexpr auto narrow_up_to(const Tensor<S, R>& t, std::uint32_t start, std::uint32_t length)
 {
     static_assert(S.storage == Storage::L1, "a view with a run-time length is of an L1 tensor. Not ported: a Dest view with a run-time length");
-    static_assert(D == Rows || D == Cols, "a view is of the tile grid: narrow_up_to<Rows, N> or narrow_up_to<Cols, N>");
+    static_assert(Along == Rows || Along == Cols, "a view is of the tile grid: narrow_up_to<Rows, N> or narrow_up_to<Cols, N>");
     static_assert(
         !has_runtime_size(S),
         "a view of a tensor with a run-time size: not ported. Take the tensor under its spec without the run-time size, and give the length to the view "
         "(rows_up_to / cols_up_to)");
-    static_assert(Bound >= 1 && Bound <= S.shape.sizes[D], "narrow_up_to: the length's bound is from 1 to the tensor's size along the dim");
-    LLK_ASSERT(length >= 1 && length <= Bound && start + length <= S.shape.sizes[D], "narrow_up_to: the run-time length is outside the view or the tensor");
-    return Tensor<runtime_size_spec<narrowed_spec<S, D, Bound>, D>>(t.address + start * tiles_per_element(S.shape, D) * tile_bytes(S), NoRelease {}, length);
+    static_assert(Bound >= 1 && Bound <= S.shape.sizes[Along], "narrow_up_to: the length's bound is from 1 to the tensor's size along the dim");
+    LLK_ASSERT(length >= 1 && length <= Bound && start + length <= S.shape.sizes[Along], "narrow_up_to: the run-time length is outside the view or the tensor");
+    return Tensor<runtime_size_spec<narrowed_spec<S, Along, Bound>, Along>>(t.address + start * tiles_per_element(S.shape, Along) * tile_bytes(S), NoRelease {}, length);
 }
 
 #pragma GCC diagnostic pop
 
 /// narrow from a compile-time Start: checked to lie inside t.
-template <Dim D, std::uint32_t Length, std::uint32_t Start, const auto& S, class R>
+template <Dim Along, std::uint32_t Length, std::uint32_t Start, const auto& S, class R>
 constexpr auto narrow(const Tensor<S, R>& t)
 {
-    static_assert(D == Rows || D == Cols, "a view is of the tile grid: narrow<Rows, N, Start> or narrow<Cols, N, Start>");
-    static_assert(Start + Length <= S.shape.sizes[D], "narrow: start + length is past the tensor's end");
-    return narrow<D, Length>(t, Start);
+    static_assert(Along == Rows || Along == Cols, "a view is of the tile grid: narrow<Rows, N, Start> or narrow<Cols, N, Start>");
+    static_assert(Start + Length <= S.shape.sizes[Along], "narrow: start + length is past the tensor's end");
+    return narrow<Along, Length>(t, Start);
 }
 
-/// Tile row (D = Rows) or tile column (D = Cols) `index` of t. The dim stays, with size 1.
-template <Dim D, const auto& S, class R>
+/// Tile row (Along = Rows) or tile column (Along = Cols) `index` of t. The dim stays, with size 1.
+template <Dim Along, const auto& S, class R>
 constexpr auto select(const Tensor<S, R>& t, std::uint32_t index)
 {
-    static_assert(D == Rows || D == Cols, "a view is of the tile grid: select<Rows> or select<Cols>");
-    return narrow<D, 1>(t, index);
+    static_assert(Along == Rows || Along == Cols, "a view is of the tile grid: select<Rows> or select<Cols>");
+    return narrow<Along, 1>(t, index);
 }
 
 /// N tile rows of t, from its tile row r0: narrow<Rows, N>.
