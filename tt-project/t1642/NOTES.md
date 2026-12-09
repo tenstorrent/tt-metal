@@ -1,6 +1,6 @@
 # Task 1642 notes (Flash 15 s first keyframe: 1c against the author's own clip)
 
-State on 2026-12-09 08:27 EST. Runs: 6241 (first), 6259 (second; its run folder holds result.json).
+State on 2026-12-09 08:32 EST. Runs: 6241 (first), 6259 (second; its run folder holds result.json).
 
 ## Done (the spec's own part is finished)
 - RULE-1c-vs-author.txt (commit e529d1388b6a), RULE-camera.txt (758992d8b884). Never rewrite them.
@@ -22,39 +22,54 @@ State on 2026-12-09 08:27 EST. Runs: 6241 (first), 6259 (second; its run folder 
   taken), box part about +2.1 s not ours.
 - Not checked: nothing watched in motion; sound not listened to; three seeds of one prompt; A on another box.
 
-## Open: coordinator update of 07:45 EST (the author's tree on task 1622's 15 s first + last request)
-- One more job with the author's tree at 1536x672, and 768x1344 too if both fit one preemptable 600 s job: hedgehog
-  start + last picture, seed 44, 6 forwards, task 1622's start noise. Report mean luma at frames 0, 60, 120, 240,
-  last; kept_min; one labelled pair per shape (author left, ours right, about 1280 px) into the private folder; one
-  `ROWS 15s-firstlast-author:` note. No verdict on the rung. Our defects to compare: (a) 1536x672 mean luma 130.8 at
-  frame 0 -> 94.1 at frame 120, back at the last frame; (b) 768x1344 cut to a darker scene mid-clip (kept_min 0.040
-  rung off, 0.132 rung on).
-- blx04 reason: the author's tree is staged and built only on the project host; one job, after the broker update
-  below is installed.
-- Broker update guard before every submit: field 2 of /opt/tt-device-broker/pending-head against
-  /opt/tt-device-broker/installed.sha (read only). At 08:10 EST they differ (9c0f3ad849c6... vs 22451aa0d4cb...).
-  If they differ: queue nothing while any job runs or waits; once idle wait until they match, at most 3 min of idle,
-  then submit. Never queue behind a running FastH3 job.
-- Inputs: fitted pictures /home/smarton/fasth3/data/t1622/frames/ex4-{first,last}-z{1536x672,768x1344}.png; our
-  clips /home/smarton/fasth3/private/flash/firstlast-rung-shapes/flash{on,off}-t1622-fl15-<size>-ex4s-z<size>-n362-f6-e-s44-raw.mp4
-  and records /home/smarton/fasth3/data/t1622/out/flash{on,off}-t1622-fl15-<size>/ (noise sha256 in the json).
-- Scripts written (08:25 EST): drive_flash1642fl.py (plan token ex4s-z<size>-n362-f6-e-s44, per-clip size and
-  pictures), runfl1642.sh (copy of runa1642.sh: fl driver, pictures /home/smarton/fasth3/data/t1622/frames/
-  ex4-{first,last}-z{size}.png), chainfl1642.sh (copy of chain1642.sh: the broker update guard before each chain_job,
-  a next job only while the 1536x672 clip is missing; exit 2 = 1536x672 there, 768x1344 did not fit).
-  Label flasha-fl15 -> clips in /home/smarton/fasth3/data/t1642/out/flasha-fl15/ . Plan:
-  wex4s-z1536x672-n362-f6-e-s44,ex4s-z1536x672-n362-f6-e-s44,wex4s-z768x1344-n362-f6-e-s44,ex4s-z768x1344-n362-f6-e-s44
-- Next step: `bash tt-project/t1642/runfl1642.sh 4bf18ea1f1538661292cdb6167b1870b8fb50eb4 flasha-fl15 check "$PLAN" -`,
-  the same with T1205_COLLECT=1 and 570, a dry test of the guard (GUARD_STATUS, GUARD_PEND, GUARD_INST), ttp killscan,
-  device-lint, tp-commit, then from the project root
-  `ttp detach --idle-ok "waits on the blx04 broker" chainfl1642 -- bash tt-project/t1642/chainfl1642.sh fl1 flasha-fl15 "$PLAN" 3`,
-  a launch note, hand off waiting on `tt-project/harness/bin/ttp detach --check <run folder>/chainfl1642.rc`.
-- After the job: noise sha256 against task 1622's records, one encode for every clip, luma rows, kept_min (task
-  1622's measure, see t1622/qual1622.sh), pairs, stills read first, the note, then the final hand-off (see below).
+## Open: two jobs with the author's tree, staged as one detached sequence (launched 08:27 EST)
+- `ttp detach seq1642 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1642/seq1642.sh` (run 6259):
+  log tt-project/state/runs/6259/seq1642.log, rc .../runs/6259/seq1642.rc. It runs chain cam1 (camera10), then chain
+  fl1 (first + last). Per-chain rc: /home/smarton/fasth3/data/t1642/chain/cam1.rc and fl1.rc; logs cam1.log, fl1.log.
+  Scripts: chainfl1642.sh (CHAIN_KIND cam|fl), seq1642.sh, runa1642.sh, runfl1642.sh, drive_flash1642*.py (commit
+  dd3e0ea018cc). An earlier chain (chainfl1642, launched 08:18 EST) was stopped by me before it submitted anything.
+- Guard: the coordinator's broker update rule (pending-head field 2 against installed.sha; 9c0f3ad849c6 vs
+  22451aa0d4cb at 08:27 EST; nothing queued while any job runs or waits). ltx-host's serving job restarts within
+  seconds, so the broker is never idle: after GUARD_MAX 1500 s (about 08:52 EST) the chain writes
+  chain/guard-waited and goes on under the harness's own update hold (180 s with no FastH3 job, then one submit).
+  Told the coordinator in the launch note.
+
+### Update 3 (08:22 EST): camera10 = the author's tree on task 1623's 10 s start-picture cell (chain cam1, first)
+- RULE-camera10.txt (commit ef0a63faec5b), written before any author's clip of the cell existed. 'slides like ours':
+  sign shift over 10 px on 2 of 3 seeds by sway.py with xc.py as cross-check; 'holds': 10 px or under on 3 of 3.
+- No author's-branch clip of that request exists in tasks 1486 (timing rows only) or 1624 (task 1445's first+last
+  clips, other noise) -> one job: label flasha-cam10, plan ex4s-n243-f6-a-s42,-s43,-s45, clips in
+  /home/smarton/fasth3/data/t1642/out/flasha-cam10/ (json, mp4, frames/<clip>.yuv).
+- Ours: /home/smarton/fasth3/data/t1623/clips/flasho10/flasho10-ex4s-n243-f6-a-s{42,43,45}.{json,mp4} (blx04 job
+  415); sway / xc px: seed 42 32 / 33, seed 43 0 / 4, seed 45 50 / 46 (tt-project/t1623/sway-flasho10.txt).
+  Noise sha256 per seed is in those json records; the author's clips must carry the same (say so in the note).
+- After the job: valid check (request, 6 forwards, noise sha256), one encode for every clip (compare the two
+  drivers' mp4 with ffprobe; if they differ, encode both arms from frames/<clip>.yuv with one command),
+  measure-cam10 (sway.py + xc.py, through fasth3-cpu), stills read before numbers (cut or slide), pairs (author
+  left, ours right, 1280 px) into /home/smarton/fasth3/private/flash/kf15-1c-vs-author/camera10/, then one
+  `ttp note "ROWS camera10: ..."`: px per seed author / ours, the verdict by the rule, pair paths, job id.
+  Nothing beyond the verdict line.
+
+### Update 2 (07:45 EST): the author's tree on task 1622's 15 s first + last request (chain fl1, second)
+- Label flasha-fl15, plan ex4s-z1536x672-n362-f6-e-s44,ex4s-z768x1344-n362-f6-e-s44, clips in
+  /home/smarton/fasth3/data/t1642/out/flasha-fl15/. fl1.rc: 0 both clips; 2 only 1536x672; 6 a job failed; 1 jobs
+  used up.
+- Report mean luma at frames 0, 60, 120, 240, last; kept_min; one labelled pair per shape (author left, ours right,
+  about 1280 px) into the private folder; one `ROWS 15s-firstlast-author:` note. No verdict on the rung. Our defects:
+  (a) 1536x672 mean luma 130.8 at frame 0 -> 94.1 at frame 120, back at the last frame; (b) 768x1344 cut to a darker
+  scene mid-clip (kept_min 0.040 rung off, 0.132 rung on).
+- Ours: /home/smarton/fasth3/private/flash/firstlast-rung-shapes/flash{on,off}-t1622-fl15-<size>-ex4s-z<size>-n362-f6-e-s44-raw.mp4,
+  records /home/smarton/fasth3/data/t1622/out/flash{on,off}-t1622-fl15-<size>/ (noise sha256 in the json); measure:
+  tt-project/t1622/qual1622.sh, table1622.py.
+
+### If a job fails
+Quote its last 20 log lines and first error line (/var/log/tt-device-broker/*_<id>.log,
+/home/smarton/fasth3/data/t1642/out/<label>/batch/run.last.log) before naming a cause.
 
 ## Final hand-off
 background:, verdict:, gap:, conclusion:, cells (rule, author-render, same-take, rows-vs-author, vbench, pairs,
 camera-read), no_push, the corrected blx04 reason of the first render (author's tree copy, converted transformer
 leaf and kernel cache exist only on the project host; main build restaged there), the rows route; ledger 8595
 (`ttp machines change close 8595` after its undo, once no more job is needed); `ttp obligation receipt o569`;
-`tp-commit --check` lists none of mine.
+`tp-commit --check` lists none of mine. While the jobs wait: hand off `waiting`, wake_tier standard, retry_when
+`test -e /home/smarton/fasth3/data/t1642/chain/cam1.rc` (then, after the camera note, the seq1642.rc check).
