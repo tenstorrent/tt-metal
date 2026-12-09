@@ -149,19 +149,24 @@ constexpr Dims pack_sum_sizes(Dims d)
     return d;
 }
 
-/// dst takes row 0 of each 32x32 Dest tile of src: 1x32 tiles of a 16- or 32-bit format (file comment, "Tiny tiles").
+/// dst takes row 0 of each 32x32 Dest tile of src: dst of 1x32 tiles (file comment, "Tiny tiles").
+constexpr bool pack_tiny_shape(const Spec& src, const Spec& dst)
+{
+    return has_default_tiles(src.shape) && tile_height(dst.shape) == 1 && tile_width(dst.shape) == default_tile_dim;
+}
+
+/// A tiny dst pack accepts: pack_tiny_shape, in a format of 16 or 32 bits (no block float).
 constexpr bool pack_tiny_dst(const Spec& src, const Spec& dst)
 {
-    return has_default_tiles(src.shape) && tile_height(dst.shape) == 1 && tile_width(dst.shape) == default_tile_dim && datum_bits(dst.format) >= 16 &&
-           !llk::is_bfp(dst.format);
+    return pack_tiny_shape(src, dst) && datum_bits(dst.format) >= 16 && !llk::is_bfp(dst.format);
 }
 
 /// accepts: see the file comment.
 constexpr Accepts pack_accepts(const Spec& src, const Spec& dst, const pack_modifiers& mods, const KernelSettings& settings)
 {
     const bool storage = src.storage == Storage::Dest && dst.storage == Storage::L1;
-    const bool tiny    = pack_tiny_dst(src, dst);
-    const bool tiles   = has_default_tiles(src.shape) && (has_default_tiles(dst.shape) || tiny);
+    const bool tiny    = pack_tiny_shape(src, dst);
+    const bool tiles   = has_default_tiles(src.shape) && (has_default_tiles(dst.shape) || pack_tiny_dst(src, dst));
     // The same tile grid and tile geometry: Dest tile i (row-major) goes to L1 tile i. With sum_tiles dst is one tile
     // of that geometry, and every Dest tile goes to it. A tiny dst: the same tile grid.
     const bool same_grid = src.shape.sizes[TileY] == dst.shape.sizes[TileY] && src.shape.sizes[TileX] == dst.shape.sizes[TileX];
