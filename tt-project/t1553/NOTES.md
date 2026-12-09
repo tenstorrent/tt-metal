@@ -20,7 +20,43 @@ Results: `/home/smarton/fasth3/data/t1553/flash9.json`.
 - The long steps sit at 52, 76, ... = chunk offsets 1, 8, 15, 5, 12, 2, 9, 16 and at varying places inside
   a latent frame (latents 16, 22, 29, 37, 43, 51, 58, 64): not tied to the chunk grid or to the latent grid.
 
+## Step 1, all nine clips (job `step1553a`, rc 0, `/home/smarton/fasth3/data/t1553/flash9.json`)
+
+Arms O, S, O2 at seeds 43, 44, 45, lossless yuv and mp4 alike: long step at 52, 76, 100, 124, 148, 172, 196, 220
+(frame mod 24 = 4), ratios 2.0-2.33, no short step, both methods. Every mp4: 243 frames, 24/1, even timestamps.
+Median step by seed: 43 about 4.8 px, 44 about 7.4, 45 about 9.4. The export is ruled out for all arms and seeds.
+
+## Step 2, rotary time
+
+`packing.py`: frame positions scaled by 5/3, 4 frames per latent after the first; audio rows share the clock
+(40 audio latents a second = 24 fps * 5/3). Nothing in the positions has a 24-frame period.
+
+## Step 3, other models (job `step1553b`, rc 0, `/home/smarton/fasth3/data/t1553/others.json`, log in run 5899)
+
+Phase correlation (pc), long = over 1.6 times the median of 12 neighbours each side.
+
+| label | model, clip | frames | long steps (pc) |
+| --- | --- | --- | --- |
+| H50cam1s0 | base H3, 50 steps, cache off, t1013 cam1 seed 0 | 243 | 57, 81, ..., 225 (8, every 24, ratios 1.85-2.2) |
+| H50cam1s0sc | same with the step cache on | 243 | 57, 81, ..., 225 |
+| H50cam2s16 | base H3, 50 steps, cam2 seed 16 | 243 | 56, 80, 104, 128, 176, 200, 224 (152 below the line) |
+| H50cam2s18 | base H3, 50 steps, cam2 seed 18 | 243 | 45, 69, ..., 237 (9, every 24) |
+| H50cam1s15 | base H3, 50 steps, cam1 seed 15 | 243 | another pattern: every 4th step about twice as long (latent rate) |
+| FLmo124 | Flash 6, "mo" seed 44, t1526 flashon-b5 | 124 | 60, 84, 108 |
+| FLmo243 | Flash 6, "mo" seed 44, t1526 flashon-b10 | 243 | 52, 76, ..., 220 (same frames as the sc1 clips) |
+| FLmo362 | Flash 6, "mo" seed 44, t1526 flashon-b15 | 362 | noisy; 52, 220, 244, 292, 316, 340 among others |
+| HF8mo243 | HyperFlow 8, "mo" seed 44, t1429 hffm1 | 243 | none (a few short steps: 51, 80, 164, 192) |
+| HF8mo124 | HyperFlow 8, "mo" seed 44, t1488 servedbase1 | 124 | none |
+| LX4mo124 | LightX2V 4, "mo" seed 44, t1488 servedbase1 | 124 | none |
+
+Read: base H3 at full steps has the same once-a-second doubled step, with a phase that changes with seed and
+prompt (frame mod 24 = 9, 8, 21) and a first one at frames 45-57. So it is not Flash, not the speed defaults,
+not the export, not the decode joins: it is in what the transformer generates. HyperFlow 8 and LightX2V 4 show
+none on the one prompt and seed checked so far.
+No authors'-code CPU clip with a pan exists (task 1446's Flash CPU reference and the LightX2V cadence CPU clips
+are the hedgehog start picture, static camera).
+
 ## Next
 
-- Step 3: the same check on HyperFlow, LightX2V and base H3 pan clips and on an authors'-code CPU clip with a pan.
-- Step 4: name the stage.
+- One more batch (`step1553c`): more base H3 seeds, HyperFlow and LightX2V at 243 frames, any authors' sample clip.
+- Step 4: name the stage, write result.json, `ttp obligation receipt o569`.
