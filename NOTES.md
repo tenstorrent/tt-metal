@@ -108,7 +108,7 @@ table, per seed; verdict; landing or proposal.
 - Job k1669a11-203336 (chain1669-a1c, 16:42-16:47 EST, after Quad's reset: its rows count): both arms rc 0, 330 s.
   Table: /home/smarton/fasth3/data/t1669/post/SEC-a1.txt. 10 s text, seeds 44 / 42 / 43:
   base 14.005 / 13.795 / 13.878 s (mean 13.893, host load 44-49), to_qkv 13.775 / 13.696 / 13.757 s (mean 13.743,
-  load 10-12). Gain 0.150 s a clip at unequal loads: forwards 0.100 s (2.028 -> 2.012 s x 6), text 0.021, decode
+  load 10-12). Gain 0.150 s a clip at unequal loads: forwards column 0.100 s (one forward 2.0280 -> 2.0123 s, x 6 = 0.094 s), text 0.021, decode
   0.012, set-up 0.008, rest 0.009. Per seed -0.230 / -0.099 / -0.121. Base frames repeat job 202653's hashes
   (c126f1c4565da800, 0c2afa7c3514daa5, 271a81ad431ebe84). qkv arm: `Flash factored: ff1 0 blocks, to_qkv 12 blocks`.
   Untimed warm clip first; body sets MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1: not like-for-like with Parshwa's 13.54 s.
@@ -175,7 +175,12 @@ tt-project/t1669/PROPOSAL-firstlast10.md; no a2. Every line holds on the three s
   artifacts; the arm paints a different scene from the same noise (PCC frames 0.79 to 0.91).
 - Decision: no job for seeds 46, 47, 48 (the rule is per seed, renders repeat exactly: the cell is settled), no
   landing. Device jobs used: 3 of 4 (195754 opened nothing, 202653 lost the arm at device open, 203336 counted).
-  The seconds stay one job at unequal loads: 0.150 s whole call, 0.100 s forwards alone.
+  The seconds stay one job at unequal loads: 0.150 s whole call, 0.094 s from 6 forwards (forwards column 0.100 s):
+  the 0.10 s line is not shown to hold.
+- Review lane (opus, fresh context) on head 1a1babdd7729: one block (the 'x 6 = 0.10 s' arithmetic, fixed to
+  0.094 s and a range of 0.09 to 0.15 s) and five notes, all folded in (3b wording of first + last, what the eye
+  read looked at, the pair the seed lines come from, the cross-check with task 1634's 0.54 s, a per-arm count in
+  clean1669.sh). Report: tt-project/state/runs/6421/ponytail-report.md.
 - Written: tt-project/t1669/PROPOSAL-text10.md (per-seed table, seconds, recommendation), pair sheets
   tt-project/t1669/pairs/PAIR-fl1669a-qkv-vs-fl1669a-base-text-s{44,42,43}.jpg (pairtext1669.py from the look
   pages' frames), QUAL and SEC tables copied into the task folder. First + last: PROPOSAL-firstlast10.md (as before).

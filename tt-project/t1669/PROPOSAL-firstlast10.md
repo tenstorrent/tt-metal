@@ -25,9 +25,10 @@ The hard-line miss is one read: fur detail at frame 24 on seed 43 (+0.09 against
 reads over are lines of part 2 of the rule (two "beside" lines on seed 43 at frame 120, thin lines of the eyes on
 seed 42 by 0.007). The three-seed means are over on 7 lines (hair and edge scale at f8, f24, f120, and head); the
 rule's mean lines are for six seeds, so these are shown, not counted.
-Chest fur by eye (3b): first read softer at frame 24 on every seed; the second look on the 1280 px pair sheets
-could not tell arm from base on seed 42 and found the first reads over-call (EYE-cheap.txt of task 1656). Not a
-clean pass.
+Chest fur by eye (3b): first read softer at frame 24 on every seed. The second look on the 1280 px pair sheets
+could not tell arm from base on seed 42 and found the first reads over-call (EYE-cheap.txt of task 1656); seeds
+44 and 43 had no second look, so by the rule the first read stands there: 3b misses on seeds 44 and 43, and
+seed 42 is unclear.
 
 ## Seconds (task 1656, SEC-c3.txt): about 0.18 s a clip, not a clean comparison
 

@@ -33,13 +33,15 @@ at frame 0 (+0.3 against 0.1) and at frame 8 (+0.7 against 0.3), seed 42 at fram
 gaps go both ways across seeds and frames (-4.0 to +1.1), and the three-seed means at frames 0, 8 and 24 are
 negative (the arm is brighter on average). The arm paints a different scene from the same noise (frames match
 base at PCC 0.79 to 0.91; other mannequins in the shop window on seed 44), so these gaps read as scene scatter,
-not as a steady darkening. The rule's seed lines for text were set from base scatter and are tight in the first
-frames; the rule is not rewritten after the numbers, so the cell misses.
+not as a steady darkening. The rule's seed lines for text are the signed largest fall of the pair that differs
+only in rounding (fl1634ah2-bal against fl1634ah1-base, task 1634's clips) and are tight in the first frames; the
+rule is not rewritten after the numbers, so the cell misses.
 
-By eye (written before the numbers): the arm is as sharp as base on all three seeds, with no visible darkening,
-seams or artifacts, and the background is as steady (ratio 0.97).
+By eye, on stills of frames 0, 8, 24, 120 and 240 of each seed's pair page (1280 px wide, each arm at half
+size; the videos were not watched at full size): the arm looks as sharp as base on all three seeds, with no
+visible darkening, seams or artifacts. The background number agrees (ratio 0.97).
 
-## Seconds (SEC-a1.txt): 0.15 s a clip at unequal loads
+## Seconds (SEC-a1.txt): 0.09 to 0.15 s a clip, at unequal loads
 
 Both arms in one process each, one warm untimed clip first, then three timed clips.
 
@@ -49,12 +51,18 @@ Both arms in one process each, one warm untimed clip first, then three timed cli
 | to_qkv | 13.775, 13.696, 13.757 | 13.743 | 12.076 | 1.386 | 10 to 12 |
 | to_qkv - base | -0.230, -0.099, -0.121 | -0.150 | -0.100 | -0.012 | |
 
-One forward: 2.0280 s base, 2.0123 s to_qkv (x 6 = 0.10 s). The other 0.05 s is spread over text (-0.021),
-set-up (-0.008), decode (-0.012), after (-0.006) and audio (-0.002): parts the arm does not change, so they are
-load, not gain. The base arm ran while the host was busier (load 44 to 49 against 10 to 12), which favours the
-arm. The job with the arms in the opposite order was not spent on a cell that misses, so the gain is a range:
-0.10 s (forwards alone) to 0.15 s (whole call), not confirmed at equal loads. The 0.10 s line holds only at
-its edge.
+One forward: 2.0280 s base, 2.0123 s to_qkv, so 6 forwards save 0.094 s (the forwards column reads 0.100 s).
+The other 0.05 s is spread over text (-0.021), set-up (-0.008), decode (-0.012), after (-0.006) and audio
+(-0.002): parts the arm does not change, so they are load, not gain. The base arm ran while the host was busier
+(load 44 to 49 against 10 to 12), which favours the arm. The job with the arms in the opposite order was not
+spent on a cell that misses, so the gain is a range: 0.09 s (the forwards alone) to 0.15 s (whole call), not
+confirmed at equal loads. The 0.10 s line is not shown to hold.
+(Beside it, not counted: the base arm of job 202653, which lost its to_qkv arm at device open, read 13.854 s
+at load 6 to 7, 0.11 s over the arm.)
+
+Beside the earlier jobs: both layers together gave 0.54 s on text (task 1634), so to_qkv alone is about a
+quarter of it, the same share as on first + last (0.18 s of 0.69 s, task 1656; ff1 alone 0.32 s there). ff1
+alone was not measured on text. No contradiction.
 
 These rows are not like for like with Parshwa's 13.54 s: the job body sets MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 and the first clip of each process is left out.
@@ -73,7 +81,7 @@ clip: 13.54 s.
 
 Leave text on the dense weights (the default, MINIMAX_H3_FLASH_FACTORED off), and end the factored weights line
 here. The switch is read once at load and text shares its weights with first + last, which misses a fur line
-(PROPOSAL-firstlast10.md), so a default flip would factor both. The gain is 0.10 to 0.15 s of a 13.9 s clip,
+(PROPOSAL-firstlast10.md), so a default flip would factor both. The gain is 0.09 to 0.15 s of a 13.9 s clip,
 about 1%, against a gap of 5.9 s to the target. The switch stays in the tree as an option, off.
 
 If the user wants it anyway for text alone: the luma lines for text would have to be judged on the six-seed
