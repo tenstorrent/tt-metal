@@ -2882,6 +2882,9 @@ SPLIT_GROUPS_SHAPES = [
     pytest.param(640, 32, 10, 8, marks=pytest.mark.requires_grid_size((10, 8))),
     pytest.param(1280, 32, 10, 8, marks=pytest.mark.requires_grid_size((10, 8))),
     pytest.param(256, 4, 8, 8, marks=pytest.mark.requires_grid_size((8, 8))),  # each group spans exactly 2 cores
+    # Groups of 80 on 64-channel cores: the segments are narrower than a group laid out from the core's left edge, so
+    # the circular buffers must be sized from the segments, not from that wider span.
+    pytest.param(320, 4, 5, 8, marks=pytest.mark.requires_grid_size((5, 8))),
     # 32 channels/core, groups of 48: core 2 holds only the tail of group 1 and core 3 only the head of group 2, so the
     # same-step order needs an empty segment at step 0 there.
     pytest.param(192, 4, 6, 8, marks=pytest.mark.requires_grid_size((6, 8))),
