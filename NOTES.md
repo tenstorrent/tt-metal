@@ -132,3 +132,31 @@ Left (in order):
   DONE: `ttp note "FIRST: ..."`, stop rule (saving under 1.5 s a step: nothing lands, undo and close ledger #8761 and #8760).
   At or over 1.5 s: picture pair on a Beanfield box by chain1667.sh with head 88aa69b23bb0 (dated addendum to RULE-1667.txt for the tip f45ee407c95d), then the rung landing.
   FAILED: read the job's flash.log on f201, fix drive1667.py, rsync to f201 in/t1667/, tp-commit, relaunch with T1667_GEN=b.
+
+## Run 6393 (15:45-16:05 EST, 2026-12-09): the f201 timing job failed, fixed, sent again behind the Flash sweep
+
+- Chain `t1667-f201` (run 6381) ended rc=6. Job a1 built the HyperFlow weight leaf on f201 (457 s, RESULT STOPPED by
+  design). Jobs a2 (broker job 605) and a3 (610) failed in 60-70 s: `ModuleNotFoundError: No module named 'torchaudio'`
+  at models/tt_dit/pipelines/minimax_h3/packing_ref2va.py:594. Cause: the reference's sound was 48 kHz, the audio VAE
+  takes 32 kHz, and `prepare_reference_waveform` imports torchaudio only for a resample; f201's venv has none.
+  Nothing is installed on the borrowed box.
+- Fix 1: reference remade with 32 kHz sound (video stream copied, same frames): /home/smarton/fasth3/data/t1667/in/ref.mp4,
+  11,626,713 bytes, sha256 feece4a421784eff...; the 48 kHz one is kept as ref-48k.mp4 (6d6fe8f18ae361f0...).
+  mkref1667.sh now encodes `-ar 32000` (root commit 230a3a097a31).
+- Fix 2 (found in review, same for both arms): the timing mode took a step's time at the DenoiseStep event, which could be
+  the dispatch and not the execution; it now calls `ttnn.synchronize_device(mesh_device)` at the denoising section start and
+  at each step event (root commit 91048aef4cfc).
+- Both files are on f201 in /home/smarton/fasth3-f201/in/t1667/ (sums match: drive1667.py 58f967aac77b28c3, ref.mp4
+  feece4a421784eff). Ledger #8761 covers the same paths.
+- 15:56 EST: f201's lock is held by task 1668's Flash sweep (run 6386, detached job sweep1668f, per-job locks, at most 4
+  jobs). Flash goes first: tt-project/t1667/after1668.sh (root commit b73dc7cef66e) waits for
+  tt-project/state/runs/6386/sweep1668f.rc, then runs chain1667f.sh (its own gate and lock decide each job).
+  Launched 15:59 EST: `T1667_GEN=b ttp detach t1667-f201b --idle-ok ... -- bash tt-project/t1667/after1668.sh` (pid 2513863),
+  log tt-project/state/runs/6393/t1667-f201b.log, rc file t1667-f201b.rc beside it. Tags t1667-tm-b<n>.
+  It ends HELD (rc 75) if the sweep still runs after 150 min: then launch it again (new letter, T1667_GEN=c).
+- Next step on wake: `tail -n 3 tt-project/state/runs/6393/t1667-f201b.log`, then `cat /home/smarton/fasth3/data/t1667/f201/done`.
+  DONE: `ttp note "FIRST: OLD <s> / NEW <s> a step (steps 2-4), saving <s>, load <l>"`, then the stop rule: under 1.5 s a
+  step saved, nothing lands, the row is handed off as a proposal, and ledger #8761 and #8760 are undone and closed.
+  At or over 1.5 s: picture pair on a Beanfield box by chain1667.sh with head 88aa69b23bb0 (dated addendum to
+  RULE-1667.txt for the tip f45ee407c95d), then the rung landing (see the section above).
+  FAILED: read /home/smarton/fasth3/data/t1667/f201/t1667-tm-b<n>.log, last 20 lines and first error line, fix, T1667_GEN=c.
