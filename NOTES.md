@@ -186,3 +186,38 @@ Exact next step:
    through `fasth3-score --list R/vb-1574.list` detached.
 4. Hand off `waiting` on `test -x tt-project/harness/bin/fasth3-blx04-turn` (light); next wake: `bash
    tt-project/t1574/go1574b.sh`, then wait on `tt-project/t1574/chain1574b.done`.
+
+## Run 6012, state at 00:40 EST 12-09 (after the 5th compaction)
+
+Done in this segment:
+- Land worktree `../t1574-land` (clean, on origin/ltx-rt ba296b215de6, 26 added lines, 38 CPU tests pass):
+  H1'' = d055588528e0da902f2de76c1c01aa3e19c5d538 (text rung 73728),
+  H2'' = b74c99b425c9eec23d30210183ee685adbe74af4 (first-keyframe rung 75776, NOT to land).
+  Both messages carry the warm-up sentence (review finding 1). Build key by full hash: f1d42f712847.
+- Picture rows of the old-base clips (jobs 343, 351): R/QUAL-1574.txt, pairs R/pairs1574/ (40 files).
+  Text 2b vs 2a: every line holds but background ratio_own on seed 43 (1.122 against 1.10; 0.995, 0.863 on 44, 42).
+  First keyframe 2e vs 2d: flicker, pulse, fur detail frame 120 and background miss, all from seed 43:
+  the arm clip cuts to a close-up of the rabbit from about frame 144 (tmp/first-s43-sheet.jpg), the
+  as-served clip keeps the fixed camera. Different content, no blur or darkening (luma holds).
+- Decisions: first-keyframe cell = MISS (gain 0.086 s under the 0.10 line and inside OFF's 0.312 s spread;
+  four picture lines miss): no landing, no exact-head job; rows and pairs go to the coordinator.
+  Text cell: gain 0.331 s passes; the seed-43 background row needs the spread arm (rungs 74752/76288).
+- Chain at the tip rewritten: tt-project/t1574/chain1574b.sh arms b2 (tip as served), x1 (H1''),
+  s2 (spread arm at the tip); bytes1574b.py pairs only the unchanged cells H1 vs tip.
+  tp-commits 7ada43272fa2, 191c683fbfc4. Tree copies R/tree-ba296b215de6, R/tree-d055588528e0,
+  R/tree-b74c99b425c9; `run1574.sh <sha> <label> check` ok for all three labels.
+- VBench of the old-base clips: detached vb1574 (R/vb-1574.list, logs R/vb1574/), still running at 00:38 EST.
+- Nothing of this task is in blx04's broker; nothing on exabox (00:13 EST update: exabox steps void).
+
+## Exact next step
+1. Wait for `test -x /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-blx04-turn` (absent at 00:38 EST).
+2. From a worker run of task 1574: `bash tt-project/t1574/go1574b.sh` (project root). It starts chain1574b
+   detached; wait on `test -e tt-project/t1574/chain1574b.done`.
+3. Results wake (standard tier): R/RESULT-1574b.txt, R/BYTES-1574b.txt; time table with
+   `T1574_OUT=<dir> T1574_OFF=flashon-b21574 T1574_H1=flashon-x1574t T1574_S=flashld-s1574b2`;
+   picture rows x1 vs b2 with spread s2 (text clips only); VBench list through fasth3-score --list.
+4. Text passes on the exact head: land branch must hold H1'' alone (reset the land branch to H1''),
+   `ttp slop`, `ttp checks --target origin/ltx-rt`, `ttp push`, `ttp note "landed: <full sha> ..."`,
+   `bin/fasth3-gap-row`, note to sulphur (rung, requests it serves, rows, the extra trace to warm),
+   /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt per o635, `ttp obligation receipt o569`.
+   Text misses: no landing; rows and pairs to the coordinator.
