@@ -168,7 +168,7 @@ ends 2026-12-23 01:14 EST; its undo is in the ledger entry). Touch only that fol
 - Next step: unchanged, "Next step (the wake)" above, with chain1597c in place of chain1597b. If a job is refused
   again: read `/home/smarton/fasth3/data/t1597/chain/<tag>.log` and chips.log first.
 
-## Update of 04:03 EST applied (run 6147, 04:15 EST)
+## Update of 04:03 EST applied (run 6147, 04:07 EST)
 
 - Quad's note f77e18f509bd220f: f201 failed its full tray test, is not going into LTX service, free to share under
   `ttp lock f201` while not serving. READY now needs the proof clip twice, as two jobs, both byte-equal to the twin
