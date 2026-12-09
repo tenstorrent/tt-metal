@@ -88,6 +88,10 @@ ends 2026-12-23 01:14 EST; its undo is in the ledger entry). Touch only that fol
 - Also new: submit1597.sh (one gated broker job, for other tasks), ready1597.sh (`show|put`; put needs
   /home/smarton/fasth3/data/t1597/PROOF.txt), wake1597.sh (the retry_when probe: chain ended, or sulphur answered).
 - Not built: the `route=yield` path (sulphur's yield_submit.py). Build it only if sulphur picks it.
+- 02:07:48 EST: the 8 markers a job needs are on the box (the build copy ended, import check `IMPORT_OK torch 2.11.0+cpu`,
+  grids [4, 6, 8]); adapters still copying (`resetup1597`). chain1597b logged "set-up done, waiting with no lock asked
+  for: BUSY Quad's tray test has the box until about 02:45 EST". Run 6061 handed off `waiting` on wake1597.sh at 02:10 EST;
+  milestone note and `ttp obligation progress o634` sent at 02:08 EST.
 
 ## Next step (the wake)
 1. `tt-project/t1597/wake1597.sh` says why the run woke. Chain ended: `ttp detach --check
