@@ -1841,6 +1841,62 @@ def fused_recurrent_gated_delta_rule_golden(
     return o, (state if (output_final_state or output_per_token_state) else None)
 
 
+def fused_recurrent_gated_delta_rule_geometry_golden(
+    *, batch_size, num_value_heads, value_dim, grid_size, num_tokens=1, num_slices=None, units_per_core=None
+):
+    """Python mirror of ttnn.transformer.fused_recurrent_gated_delta_rule_geometry: the geometry the op resolves for a
+    call. grid_size is (x, y) or an object with x and y; num_slices and units_per_core are the program config's fields
+    (None: the op's pick). A unit is (b, hv, s): unit u = (b * HV + hv) * NV + s. The N = B * HV * NV units are
+    balanced over the cores 0 .. C - 1 in order, and core c is the core at (c // grid_y, c % grid_y). Returns a dict
+    with the geometry's fields, core_units (the (first unit, unit count) of every core) and units (the (b, hv, s) of
+    every unit)."""
+    grid_x, grid_y = (grid_size.x, grid_size.y) if hasattr(grid_size, "x") else grid_size
+    if min(batch_size, num_value_heads, num_tokens, grid_x, grid_y) < 1:
+        raise ValueError("the batch, the value heads, the tokens and the grid must be at least 1")
+    if value_dim < 32 or value_dim % 32:
+        raise ValueError(f"V must be a non-zero multiple of 32, got {value_dim}")
+    vt = value_dim // 32
+    grid_cores = grid_x * grid_y
+    heads = batch_size * num_value_heads
+    max32 = 2**32 - 1
+    if heads > max32 // 4 or grid_cores > max32:
+        raise ValueError(
+            f"B * HV * 4 and the grid's cores must fit 32 bits, got B {batch_size} HV {num_value_heads} "
+            f"grid {grid_x}x{grid_y}"
+        )
+    if num_slices is not None:
+        if num_slices not in (1, 2, 4):
+            raise ValueError(f"num_slices must be 1, 2 or 4, got {num_slices}")
+        if vt % num_slices:
+            raise ValueError(f"num_slices ({num_slices}) must divide V / 32 ({vt})")
+    if units_per_core is not None and units_per_core < 1:
+        raise ValueError(f"units_per_core must be at least 1, got {units_per_core}")
+    if num_slices is not None:
+        nv = num_slices
+    elif vt % 4 == 0 and heads * 4 <= min(grid_cores, 72):
+        nv = 4  # the op's pick: four slices up to 72 cores, two while they fit the grid, else whole heads
+    elif vt % 2 == 0 and heads * 2 <= grid_cores:
+        nv = 2
+    else:
+        nv = 1
+    n = heads * nv
+    c = -(-n // units_per_core) if units_per_core is not None else min(n, grid_cores)
+    if c > grid_cores:
+        raise ValueError(
+            f"units_per_core ({units_per_core}) puts {n} units on {c} cores, and the grid has {grid_cores}"
+        )
+    q, r = divmod(n, c)
+    return {
+        "num_slices": nv,
+        "units_per_core": -(-n // c),
+        "num_cores": c,
+        "num_units": n,
+        "grid_y": grid_y,
+        "core_units": [(core * q + min(core, r), q + (1 if core < r else 0)) for core in range(c)],
+        "units": [(u // nv // num_value_heads, u // nv % num_value_heads, u % nv) for u in range(n)],
+    }
+
+
 def gated_delta_attn_seq_golden(
     L_unit,
     v_beta_sc,

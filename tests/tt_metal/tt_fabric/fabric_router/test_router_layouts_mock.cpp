@@ -8,6 +8,7 @@
 
 #include <cstdlib>
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -20,6 +21,7 @@
 #include "impl/context/metal_context.hpp"
 #include "impl/dispatch/dispatch_core_common.hpp"
 #include "llrt/tt_cluster.hpp"
+#include "tt_metal/fabric/builder/router_runtime_args.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
@@ -90,12 +92,16 @@ TEST_F(RouterLayoutMockTest, Vc2BookkeepingAtRouterIndex) {
             direction,
             false,
             counts);
-        const auto rt_args = builder.get_runtime_args();
-        EXPECT_EQ(rt_args.at(vc2), config.sender_channels_connection_semaphore_address[vc2])
+        // Pack the runtime args, then read them back with the walk the router reads them with: the VC2 sender's
+        // values must come back at its index, and every word must survive the round trip.
+        const RouterShape shape = builder.get_router_shape();
+        const std::vector<uint32_t> rt_args = builder.get_runtime_args();
+        const RouterRuntimeArgValues read_back = unpack_router_runtime_args(rt_args, shape);
+        EXPECT_EQ(read_back.connection_semaphores.at(vc2), config.sender_channels_connection_semaphore_address[vc2])
             << "worker_connection_mode=" << worker_connection_mode;
-        EXPECT_EQ(
-            rt_args.at(builder_config::get_max_sender_channel_count(false) + vc2),
-            config.sender_channels_buffer_index_semaphore_address[vc2])
+        EXPECT_EQ(read_back.producer_cursors.at(vc2), config.sender_channels_buffer_index_semaphore_address[vc2])
+            << "worker_connection_mode=" << worker_connection_mode;
+        EXPECT_EQ(pack_router_runtime_args(read_back, shape), rt_args)
             << "worker_connection_mode=" << worker_connection_mode;
     }
     mesh->close();

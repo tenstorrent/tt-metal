@@ -384,8 +384,7 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         // The policy is a per-router fact: express enablement is mesh-wide, so it is selected once,
         // not per VC. Its facts arrive bound from the chip scope (the queries were bound in the
         // FabricBuilder constructor; the capabilities were classified at discovery).
-        const bool inter_domain_fabric = builder_context.get_intermesh_vc_config().inter_domain;
-        const NonExpressInjectionPolicy non_express_policy(topology, eth_direction, inter_domain_fabric);
+        const NonExpressInjectionPolicy non_express_policy(topology, eth_direction);
         const ExpressInjectionPolicy express_policy(
             chip_facts.protected_ring_queries,
             chip_facts.per_direction_capabilities,
@@ -396,18 +395,15 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
                                                       ? static_cast<const InjectionPolicy&>(express_policy)
                                                       : static_cast<const InjectionPolicy&>(non_express_policy);
         const auto worker_channel_injects = [&](uint32_t vc) {
-            return builder_config::bubble_flow_control_enabled_on_vc(vc, inter_domain_fabric) &&
-                   injection_policy.participates(vc) && injection_policy.worker_is_injection(vc);
+            return builder_config::bubble_flow_control_enabled_on_vc(vc, topology) && injection_policy.participates(vc) &&
+                   injection_policy.worker_is_injection(vc);
         };
 
         for (uint32_t vc = 0; vc < num_vcs; ++vc) {
             uint32_t num_channels_in_vc = vc_shape.sender_counts[vc];
             // A policy answers whether a slot acquires a protected ring; whether that acquisition is
-            // guarded is the separate question of which VCs realize bubble flow control. The express
-            // derivation classifies a VC1 intermesh landing's first protected egress as an acquisition,
-            // which is the correct classification, but VC1 runs unguarded today -- so emitting the flag
-            // there would demand a bubble the rest of the stack does not provide.
-            auto vc_injection_flags = builder_config::bubble_flow_control_enabled_on_vc(vc, inter_domain_fabric)
+            // guarded is the separate question of which VCs realize bubble flow control.
+            auto vc_injection_flags = builder_config::bubble_flow_control_enabled_on_vc(vc, topology)
                                           ? compute_sender_channel_injection_flags(producer_slots, vc, injection_policy)
                                           : std::vector<bool>(producer_slots.sender_count(vc), false);
             if (vc == 0 && vc_shape.host_rdma_channel.has_value()) {
@@ -597,9 +593,12 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         edm_builder->set_firmware_context_switch_type(FabricEriscDatamoverContextSwitchType::WAIT_FOR_IDLE);
         // An idle TX queue returns the acknowledgements for its paired RX queue only in a keepalive. At the
         // firmware's period (8000 cycles) that caps one-way traffic; 1000 lifts the cap and costs the link nothing
-        // measurable.
+        // measurable. ttsim doesn't model the keepalive register (ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT) and stops on
+        // the router's first access to it, so the simulator keeps the firmware's period.
         constexpr uint32_t k_BlackholeEthTxqSeqUpdateTimeout = 1000;
-        edm_builder->set_eth_txq_seq_update_timeout(k_BlackholeEthTxqSeqUpdateTimeout);
+        if (fabric_context.get_rtoptions().get_target_device() != tt::TargetDevice::Simulator) {
+            edm_builder->set_eth_txq_seq_update_timeout(k_BlackholeEthTxqSeqUpdateTimeout);
+        }
     }
 
     // Create tensix builder if needed
@@ -756,6 +755,19 @@ void ComputeMeshRouterBuilder::connect_to_downstream_channel(
         vc,
         downstream.vc_shape_.flat_sender_id(vc, channel),
         channel);
+}
+
+void ComputeMeshRouterBuilder::connect_inter_domain_relay(ComputeMeshRouterBuilder& target, uint32_t channel) {
+    auto* target_builder = dynamic_cast<FabricEriscDatamoverBuilder*>(target.get_builder_for_vc_channel(0, channel));
+    TT_FATAL(target_builder != nullptr, "inter-domain relay into a router that is not an ERISC router");
+    erisc_builder_->setup_inter_domain_relay(*target_builder, target.vc_shape_.flat_sender_id(0, channel), channel);
+}
+
+void ComputeMeshRouterBuilder::connect_inter_domain_scatter(ComputeMeshRouterBuilder& downstream, uint32_t channel) {
+    // the scatter bank is listed as VC0's downstream connections (a perimeter router has no VC0 receiver)
+    erisc_builder_->setup_downstream_vc_connection(
+        downstream.get_builder_for_vc_channel(2, channel), 0, 2, downstream.vc_shape_.flat_sender_id(2, channel), channel);
+    erisc_builder_->inter_domain_scatter_ = true;
 }
 
 void ComputeMeshRouterBuilder::establish_connections_to_router(ComputeMeshRouterBuilder& downstream_router) {
