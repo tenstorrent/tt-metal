@@ -17,8 +17,8 @@ say() { echo "$(TZ=America/Toronto date '+%H:%M:%S %Z') $*"; }
 
 SPILL=yyz2-d26u02
 # The spill host can take a checks run: it answers, its pre-run hook passes and the account's
-# checks.no_spill_hosts does not name it (it did from about 18:00 EST on 12-08: then checks run only on blx04,
-# parked at its load gate with their place kept until the load is under the guard).
+# checks.no_spill_hosts does not name it (while it does, checks run only on blx04, parked at its load gate with
+# their place kept until the load is under the guard).
 spill_ok() {
   local st
   timeout 14 ssh -o BatchMode=yes -o ConnectTimeout=8 $SPILL true 2> /dev/null || return 1
