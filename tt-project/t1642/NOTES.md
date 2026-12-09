@@ -1,6 +1,7 @@
 # Task 1642 notes (Flash 15 s first keyframe: 1c against the author's own clip)
 
-State on 2026-12-09 08:38 EST. Runs: 6241 (first), 6259 (second; its run folder holds result.json).
+State on 2026-12-09 09:06 EST. Runs: 6241 (first), 6259 (second), 6283 (third: camera10 done, first + last job 476
+submitted 09:02 EST).
 
 ## Done (the spec's own part is finished)
 - RULE-1c-vs-author.txt (commit e529d1388b6a), RULE-camera.txt (758992d8b884). Never rewrite them.
@@ -21,6 +22,26 @@ State on 2026-12-09 08:38 EST. Runs: 6241 (first), 6259 (second; its run folder 
   (+3.59 s); open cuts: 1c -1.2 to -1.4 s (not taken: picture misses), floor at 111616 -0.95 s (task 1571, not
   taken), box part about +2.1 s not ours.
 - Not checked: nothing watched in motion; sound not listened to; three seeds of one prompt; A on another box.
+
+## Done in run 6283: camera10 (update 3)
+- Chain cam1 rc 0: blx04 broker job 474, label flasha-cam10, three clips. `cam10post1642.sh` rc 0.
+- valid.txt: seeds 42, 43, 45 all VALID (same request, 6 forwards, 243 frames 1344x768, same start picture sha256,
+  video noise sha256 equal to ours of task 1623 job 415).
+- Sign shift px, sway / xc (one common export): author 10 / 34 (seed 42), 69 / 69 (43), 55 / 56 (45); ours 28 / 33,
+  0 / 4, 49 / 46. Stills: seed 42 same slide as ours (sway's 10 px is a low read: unsettled by the rule's letter);
+  seed 43 the author's sign rises from frame 124 and its top line is repainted as broken letters by frame 172 (no
+  cut), ours holds; seed 45 slide in both.
+- Verdict by RULE-camera10.txt: the author's branch SLIDES LIKE OURS (over 10 px by sway on seeds 43, 45; xc on the
+  same side). 'holds' is not met.
+- Files: TABLE-camera10.txt, sway-cam10.txt, xc-cam10.txt (local commit f20f2f3b0826 on fasth3-opt); stills, sign
+  sheets and pairs in /home/smarton/fasth3/private/flash/kf15-1c-vs-author/camera10/. Note `ROWS camera10:` sent;
+  o569 progress recorded.
+
+## Open in run 6283: first + last (update 2)
+- Chain fl1: two submits refused under the broker-update hold, then `fl1.1` = blx04 broker job 476 submitted
+  09:02 EST. When /home/smarton/fasth3/data/t1642/chain/fl1.rc exists: `bash tt-project/t1642/flpost1642.sh`
+  (through `ttp detach flpost --cores 4 -- ...`), read stills-<size>.png, tp-commit rows-fl15.txt, send
+  `ROWS 15s-firstlast-author:`, then the final hand-off below.
 
 ## Open: two jobs with the author's tree, staged as one detached sequence (launched 08:27 EST)
 - `ttp detach seq1642 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1642/seq1642.sh` (run 6259):
