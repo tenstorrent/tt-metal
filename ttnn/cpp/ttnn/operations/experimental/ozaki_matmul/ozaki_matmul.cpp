@@ -36,6 +36,14 @@ ttnn::Tensor ozaki_matmul(
     bool transpose_b,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<CoreRangeSet>& sub_core_grids) {
+    TT_FATAL(
+        input_tensor.storage_type() == StorageType::DEVICE && input_tensor.device() != nullptr,
+        "ozaki_matmul: input_tensor must be on device");
+    TT_FATAL(
+        input_tensor.device()->arch() == tt::ARCH::BLACKHOLE,
+        "ozaki_matmul is only supported on Blackhole architecture, got {}",
+        input_tensor.device()->arch());
+
     const bool presliced = b_is_presliced.value_or(weight_tensor.dtype() == DataType::BFLOAT16);
     const auto act = operations::experimental::ozaki_matmul::parse_ozaki_activation(activation);
 
@@ -87,7 +95,7 @@ ttnn::Tensor ozaki_matmul(
             memory_config,
             sub_core_grids,
             use_inline_slice_b,
-            use_inline_slice_b ? transpose_b : false);
+            use_inline_slice_b && transpose_b);
     return ttnn::device_operation::launch<operations::experimental::ozaki_matmul::OzakiMatmulDeviceOperation>(
         operation_attributes, tensor_args);
 }

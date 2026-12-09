@@ -34,6 +34,7 @@ constexpr uint32_t kQuantizeTmpPages = 4u;
 constexpr uint32_t kMaxSplitK = 32u;
 constexpr uint32_t kMinKTilesForSplitK = 32u;
 constexpr uint32_t kMinKTilesPerSplit = 16u;
+constexpr uint32_t kMinKBlockTilesForDualNocA = 8u;
 
 constexpr uint64_t kMaxL1BudgetBytes = 1'260'000ULL;
 
@@ -45,10 +46,12 @@ constexpr std::array<uint32_t, 10> kCandidateKBlockTiles = {32u, 24u, 16u, 12u, 
 constexpr double kClockGhz = 1.35;
 constexpr double kSustainedDramBwGbPerSec = 380.0;
 constexpr double kDualNocOverlapFactor = 0.65;
+constexpr double kDualNocInputToWeightBytesRatio = 2.0;
 constexpr double kMinTermWeight = 0.15;
 constexpr double kMatmulCyclesPerColTile = 16.0;
 constexpr double kMatmulFixedCyclesPerPair = 14.0;
 constexpr double kSliceCyclesPerTile = 45.0;
+constexpr double kInlineWeightSliceCyclesPerTile = 220.0;
 constexpr double kKIterOverheadCycles = 60.0;
 constexpr double kSplitKReduceBaseCyclesPerRow = 220.0;
 constexpr double kSplitKReduceCyclesPerColTile = 32.0;
@@ -98,9 +101,9 @@ StreamingGridPlan plan_streaming_grid(
     }
 
     const uint32_t n_scan_limit = std::min(n_tiles, max_cores);
-    for (uint32_t n_blocks_cand = 1; n_blocks_cand <= n_scan_limit; ++n_blocks_cand) {
-        if (tt::div_up(n_tiles, n_blocks_cand) <= kMaxDestColTiles) {
-            n_block_candidates.insert(n_blocks_cand);
+    for (uint32_t candidate_n_blocks = 1; candidate_n_blocks <= n_scan_limit; ++candidate_n_blocks) {
+        if (tt::div_up(n_tiles, candidate_n_blocks) <= kMaxDestColTiles) {
+            n_block_candidates.insert(candidate_n_blocks);
         }
     }
 
@@ -154,35 +157,43 @@ StreamingGridPlan plan_streaming_grid(
                 }
             }
 
-            for (uint32_t ks_idx = 0; ks_idx < num_k_split_candidates; ++ks_idx) {
-                const uint32_t k_splits = k_split_candidates[ks_idx];
+            for (uint32_t k_split_candidate_idx = 0; k_split_candidate_idx < num_k_split_candidates;
+                 ++k_split_candidate_idx) {
+                const uint32_t k_splits = k_split_candidates[k_split_candidate_idx];
                 const bool use_split_k = (k_splits >= 2u);
                 const uint32_t k_tiles_per_split = tt::div_up(k_tiles, k_splits);
 
                 // Pick the largest k_block_tiles that fits within the L1 budget.
                 // When A dominates DRAM read bytes (input_bytes > 2 * weight_bytes) and m_block_tiles >= 2,
                 // split A reads 50/50 across reader (NOC0) and writer (NOC1) via a second input CB (`cb_input_a_alt`).
-                const uint64_t weight_tile_dram_bytes =
-                    inline_slice_b ? uint64_t(fp32_tile_bytes) : uint64_t(num_slices_b) * bf16_tile_bytes;
-                const double cand_weight_bytes =
-                    double(total_batches) * double(m_blocks) * double(k_tiles) *
-                    double(n_tiles) * double(weight_tile_dram_bytes);
-                const double cand_input_bytes =
-                    double(total_batches) * double(n_blocks) * double(m_tiles) * double(k_tiles) *
-                    double(fp32_tile_bytes);
-                const bool want_dual_noc_a = (m_block_tiles >= 2u) && (cand_input_bytes > 2.0 * cand_weight_bytes);
+                uint64_t weight_tile_dram_bytes = uint64_t(num_slices_b) * bf16_tile_bytes;
+                if (inline_slice_b) {
+                    weight_tile_dram_bytes = uint64_t(fp32_tile_bytes);
+                }
+                const double total_weight_dram_bytes = double(total_batches) * double(m_blocks) * double(k_tiles) *
+                                                       double(n_tiles) * double(weight_tile_dram_bytes);
+                const double total_input_dram_bytes = double(total_batches) * double(n_blocks) * double(m_tiles) *
+                                                      double(k_tiles) * double(fp32_tile_bytes);
+                const bool prefer_dual_noc_a =
+                    (m_block_tiles >= 2u) &&
+                    (total_input_dram_bytes > kDualNocInputToWeightBytesRatio * total_weight_dram_bytes);
 
                 uint32_t best_k_block_tiles = 0;
                 bool best_needs_k_accumulation = false;
                 bool best_use_direct_l1_acc = false;
                 bool best_use_dual_noc_a = false;
 
-                for (int dual_pass = want_dual_noc_a ? 1 : 0; dual_pass >= 0 && best_k_block_tiles == 0; --dual_pass) {
-                    const bool try_dual_noc_a = (dual_pass == 1);
-                    for (uint32_t k_block_cand : kCandidateKBlockTiles) {
-                        const uint32_t k_block_tiles = std::min(k_block_cand, k_tiles_per_split);
+                int initial_dual_noc_pass = 0;
+                if (prefer_dual_noc_a) {
+                    initial_dual_noc_pass = 1;
+                }
+                for (int dual_noc_pass = initial_dual_noc_pass; dual_noc_pass >= 0 && best_k_block_tiles == 0;
+                     --dual_noc_pass) {
+                    const bool try_dual_noc_a = (dual_noc_pass == 1);
+                    for (uint32_t candidate_k_block_tiles : kCandidateKBlockTiles) {
+                        const uint32_t k_block_tiles = std::min(candidate_k_block_tiles, k_tiles_per_split);
                         const bool needs_k_accumulation = use_split_k || (k_tiles > k_block_tiles);
-                        if (try_dual_noc_a && (!needs_k_accumulation || k_block_tiles < 8u)) {
+                        if (try_dual_noc_a && (!needs_k_accumulation || k_block_tiles < kMinKBlockTilesForDualNocA)) {
                             continue;
                         }
 
@@ -256,25 +267,23 @@ StreamingGridPlan plan_streaming_grid(
                     double(num_slices_a) * kSliceCyclesPerTile;
                 const double k_iter_cycles =
                     double(max_blocks_per_group) * double(m_block_tiles) * double(num_k_iters) * kKIterOverheadCycles;
-                const double reduce_cycles =
-                    use_split_k ? (double(max_blocks_per_group) * double(k_splits - 1u) * double(m_block_tiles) *
-                                   (kSplitKReduceBaseCyclesPerRow +
-                                    kSplitKReduceCyclesPerColTile * double(n_block_tiles)))
-                                : 0.0;
-                const double b_slice_cycles =
-                    inline_slice_b
-                        ? (double(max_blocks_per_group) * double(k_tiles_per_split) * double(n_block_tiles) * 220.0)
-                        : 0.0;
+                double split_k_reduce_cycles = 0.0;
+                if (use_split_k) {
+                    split_k_reduce_cycles =
+                        double(max_blocks_per_group) * double(k_splits - 1u) * double(m_block_tiles) *
+                        (kSplitKReduceBaseCyclesPerRow + kSplitKReduceCyclesPerColTile * double(n_block_tiles));
+                }
+                double inline_b_slice_cycles = 0.0;
+                if (inline_slice_b) {
+                    inline_b_slice_cycles = double(max_blocks_per_group) * double(k_tiles_per_split) *
+                                            double(n_block_tiles) * kInlineWeightSliceCyclesPerTile;
+                }
                 const double compute_ns =
-                    (matmul_cycles + slice_cycles + b_slice_cycles + k_iter_cycles + reduce_cycles) / kClockGhz;
+                    (matmul_cycles + slice_cycles + inline_b_slice_cycles + k_iter_cycles + split_k_reduce_cycles) /
+                    kClockGhz;
 
-                const double weight_bytes =
-                    double(total_batches) * double(m_blocks) * double(k_tiles) *
-                    double(n_tiles) * double(weight_tile_dram_bytes);
-                const double input_bytes =
-                    double(total_batches) * double(n_blocks) * double(m_tiles) * double(k_tiles) *
-                    double(fp32_tile_bytes);
-                const double dram_ns = ((weight_bytes + input_bytes) / kSustainedDramBwGbPerSec) * kDualNocOverlapFactor;
+                const double dram_ns = ((total_weight_dram_bytes + total_input_dram_bytes) / kSustainedDramBwGbPerSec) *
+                                       kDualNocOverlapFactor;
 
                 const double score = std::max(compute_ns, dram_ns) + kMinTermWeight * std::min(compute_ns, dram_ns);
                 if (!best.feasible || score < best_score - kScoreTolerance) {
@@ -328,12 +337,19 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         bias_strides = compute_bias_broadcast_strides(tensor_args.bias_tensor->logical_shape(), batch_info);
     }
 
-    const uint32_t m_tiles =
-        tt::div_up(transpose_a ? input.logical_shape()[-1] : input.logical_shape()[-2], TILE_HEIGHT);
-    const uint32_t k_tiles =
-        tt::div_up(transpose_a ? input.logical_shape()[-2] : input.logical_shape()[-1], TILE_WIDTH);
-    const uint32_t n_tiles =
-        tt::div_up(transpose_b ? weight.logical_shape()[-2] : weight.logical_shape()[-1], TILE_WIDTH);
+    uint32_t logical_m = input.logical_shape()[-2];
+    uint32_t logical_k = input.logical_shape()[-1];
+    if (transpose_a) {
+        logical_m = input.logical_shape()[-1];
+        logical_k = input.logical_shape()[-2];
+    }
+    uint32_t logical_n = weight.logical_shape()[-1];
+    if (transpose_b) {
+        logical_n = weight.logical_shape()[-2];
+    }
+    const uint32_t m_tiles = tt::div_up(logical_m, TILE_HEIGHT);
+    const uint32_t k_tiles = tt::div_up(logical_k, TILE_WIDTH);
+    const uint32_t n_tiles = tt::div_up(logical_n, TILE_WIDTH);
 
     const uint32_t num_slices_a = operation_attributes.num_slices_a;
     const uint32_t num_slices_b = operation_attributes.num_slices_b;
@@ -436,21 +452,26 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         make_cb(10, 2 * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
     }
 
-    auto flag_str = [](bool enabled) -> std::string { return enabled ? "1" : "0"; };
+    auto bool_to_define_flag = [](bool enabled) -> std::string {
+        if (enabled) {
+            return "1";
+        }
+        return "0";
+    };
 
     std::map<std::string, std::string> defines = {
-        {"HAS_BIAS", flag_str(has_bias)},
-        {"BIAS_IS_1ROW", flag_str(bias_is_single_row)},
-        {"HAS_GELU", flag_str(has_gelu)},
-        {"HAS_RESID", flag_str(has_residual)},
-        {"HAS_EPILOGUE", flag_str(has_epilogue)},
-        {"NEED_ACC", flag_str(needs_k_accumulation)},
-        {"DIRECT_L1_ACC", flag_str(use_direct_l1_acc)},
-        {"TRANSPOSE_A", flag_str(transpose_a)},
-        {"INLINE_SLICE_B", flag_str(inline_slice_b)},
-        {"TRANSPOSE_B", flag_str(transpose_b)},
-        {"SPLIT_K", flag_str(use_split_k)},
-        {"DUAL_NOC_A", flag_str(use_dual_noc_a)},
+        {"HAS_BIAS", bool_to_define_flag(has_bias)},
+        {"BIAS_IS_1ROW", bool_to_define_flag(bias_is_single_row)},
+        {"HAS_GELU", bool_to_define_flag(has_gelu)},
+        {"HAS_RESID", bool_to_define_flag(has_residual)},
+        {"HAS_EPILOGUE", bool_to_define_flag(has_epilogue)},
+        {"NEED_ACC", bool_to_define_flag(needs_k_accumulation)},
+        {"DIRECT_L1_ACC", bool_to_define_flag(use_direct_l1_acc)},
+        {"TRANSPOSE_A", bool_to_define_flag(transpose_a)},
+        {"INLINE_SLICE_B", bool_to_define_flag(inline_slice_b)},
+        {"TRANSPOSE_B", bool_to_define_flag(transpose_b)},
+        {"SPLIT_K", bool_to_define_flag(use_split_k)},
+        {"DUAL_NOC_A", bool_to_define_flag(use_dual_noc_a)},
     };
 
     const auto& out_batch_dims = batch_info.out_dims;
@@ -547,10 +568,18 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
     compute_compile_args.push_back(n_blocks);
 
     for (uint32_t pair_idx = 0; pair_idx < kMaxPairs; ++pair_idx) {
-        compute_compile_args.push_back(pair_idx < num_pairs ? pairs[pair_idx].a_idx : 0u);
+        uint32_t a_slice_idx = 0u;
+        if (pair_idx < num_pairs) {
+            a_slice_idx = pairs[pair_idx].a_idx;
+        }
+        compute_compile_args.push_back(a_slice_idx);
     }
     for (uint32_t pair_idx = 0; pair_idx < kMaxPairs; ++pair_idx) {
-        compute_compile_args.push_back(pair_idx < num_pairs ? pairs[pair_idx].b_idx : 0u);
+        uint32_t b_slice_idx = 0u;
+        if (pair_idx < num_pairs) {
+            b_slice_idx = pairs[pair_idx].b_idx;
+        }
+        compute_compile_args.push_back(b_slice_idx);
     }
     compute_compile_args.push_back(k_splits);
 
@@ -588,45 +617,54 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
     const uint32_t input_addr = input.buffer()->address();
     const uint32_t weight_addr = weight.buffer()->address();
     const uint32_t output_addr = output_tensor.buffer()->address();
-    const uint32_t bias_addr = has_bias ? tensor_args.bias_tensor->buffer()->address() : 0u;
-    const uint32_t residual_addr = has_residual ? tensor_args.residual_tensor->buffer()->address() : 0u;
+    uint32_t bias_addr = 0u;
+    if (has_bias) {
+        bias_addr = tensor_args.bias_tensor->buffer()->address();
+    }
+    uint32_t residual_addr = 0u;
+    if (has_residual) {
+        residual_addr = tensor_args.residual_tensor->buffer()->address();
+    }
 
-    const uint32_t base_blocks = total_blocks / num_groups;
+    const uint32_t base_blocks_per_group = total_blocks / num_groups;
     const uint32_t extra_blocks = total_blocks % num_groups;
     uint32_t block_cursor = 0;
 
     for (uint32_t group_idx = 0; group_idx < num_groups; ++group_idx) {
-        const uint32_t group_blocks = base_blocks + (group_idx < extra_blocks ? 1u : 0u);
+        uint32_t blocks_for_group = base_blocks_per_group;
+        if (group_idx < extra_blocks) {
+            blocks_for_group += 1u;
+        }
         const uint32_t group_core_base = group_idx * k_splits;
-        const auto leader_phys = device->worker_core_from_logical_core(active_cores[group_core_base]);
+        const auto leader_physical_core = device->worker_core_from_logical_core(active_cores[group_core_base]);
 
         for (uint32_t split_idx = 0; split_idx < k_splits; ++split_idx) {
             const auto& core = active_cores[group_core_base + split_idx];
 
             SetRuntimeArgs(
-                program, reader_kernel_id, core, {weight_addr, block_cursor, group_blocks, split_idx, input_addr});
-            SetRuntimeArgs(program, compute_kernel_id, core, {block_cursor, group_blocks, split_idx});
+                program, reader_kernel_id, core, {weight_addr, block_cursor, blocks_for_group, split_idx, input_addr});
+            SetRuntimeArgs(program, compute_kernel_id, core, {block_cursor, blocks_for_group, split_idx});
 
-            std::vector<uint32_t> writer_rt_args = {
-                input_addr, output_addr, bias_addr, residual_addr, block_cursor, group_blocks};
+            std::vector<uint32_t> writer_runtime_args = {
+                input_addr, output_addr, bias_addr, residual_addr, block_cursor, blocks_for_group};
             if (use_split_k) {
-                writer_rt_args.push_back(split_idx);
+                writer_runtime_args.push_back(split_idx);
                 if (split_idx == 0) {
-                    for (uint32_t peer = 1; peer < k_splits; ++peer) {
-                        const auto peer_phys =
-                            device->worker_core_from_logical_core(active_cores[group_core_base + peer]);
-                        writer_rt_args.push_back(static_cast<uint32_t>(peer_phys.x));
-                        writer_rt_args.push_back(static_cast<uint32_t>(peer_phys.y));
+                    for (uint32_t worker_split_idx = 1; worker_split_idx < k_splits; ++worker_split_idx) {
+                        const auto worker_physical_core =
+                            device->worker_core_from_logical_core(active_cores[group_core_base + worker_split_idx]);
+                        writer_runtime_args.push_back(static_cast<uint32_t>(worker_physical_core.x));
+                        writer_runtime_args.push_back(static_cast<uint32_t>(worker_physical_core.y));
                     }
                 } else {
-                    writer_rt_args.push_back(static_cast<uint32_t>(leader_phys.x));
-                    writer_rt_args.push_back(static_cast<uint32_t>(leader_phys.y));
+                    writer_runtime_args.push_back(static_cast<uint32_t>(leader_physical_core.x));
+                    writer_runtime_args.push_back(static_cast<uint32_t>(leader_physical_core.y));
                 }
             }
-            SetRuntimeArgs(program, writer_kernel_id, core, writer_rt_args);
+            SetRuntimeArgs(program, writer_kernel_id, core, writer_runtime_args);
         }
 
-        block_cursor += group_blocks;
+        block_cursor += blocks_for_group;
     }
 
     return cached_program_t{

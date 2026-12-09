@@ -44,12 +44,19 @@
 
 namespace {
 
-constexpr uint32_t kDestHalfTiles = 4u;  // Half of the 8 FP32 DEST registers (DEST[0..3] vs DEST[4..7])
-constexpr int kDestHalfStride = 4;       // Tile stride passed to OZ_BINOP_D between the two DEST halves
+constexpr uint32_t kDestHalfTiles = 4u;         // Half of the 8 FP32 DEST registers (DEST[0..3] vs DEST[4..7])
+constexpr int kDestHalfStride = 4;              // Tile stride passed to OZ_BINOP_D between the two DEST halves
+constexpr uint32_t kPingPongTilesPerHalf = 2u;  // 2 residual + 2 prev-slice tiles occupy one 4-tile DEST half
+constexpr uint32_t kPingPongMinTiles = 3u;      // Need >= 3 tiles to occupy both DEST halves
+constexpr uint32_t kNumDestHalves = 2u;
+constexpr uint32_t kWeightSliceNonFinalDestBase = 3u;  // OZ_SLICE_B_POW2 stores non-final slices in DEST[3 + slice]
 constexpr uint32_t kSfpConfigResetReg = 0xFu;
 
 static inline uint32_t min_u32(uint32_t lhs, uint32_t rhs) {
-    return (lhs < rhs) ? lhs : rhs;
+    if (lhs < rhs) {
+        return lhs;
+    }
+    return rhs;
 }
 
 // Balanced 1D partition of `total` items into `parts` contiguous chunks (first `total % parts` chunks get +1).
@@ -68,23 +75,24 @@ static inline void split_range(uint32_t total, uint32_t parts, uint32_t idx, uin
 // Slices one FP32 row-segment of A (`k_tiles_in_block` tiles in `cb_input_a`) into `NUM_SLICES_A`
 // `bfp8_b` slices inside `cb_a_slices`. Ping-pongs across the two 4-tile DEST halves
 // (Half 0: DEST[0..1] resid + DEST[2..3] prev; Half 1: DEST[4..5] resid + DEST[6..7] prev) using
-// `semaphore::MATH_DONE` (max = 2) so TRISC_PACK overlaps 100% with TRISC_UNPACK + TRISC_MATH.
+// `semaphore::UNPACK_MATH_DONE` (max = 2) so TRISC_PACK overlaps 100% with TRISC_UNPACK + TRISC_MATH.
 template <uint32_t NUM_SLICES_A>
 static inline void slice_input_row_to_bfp8(
     uint32_t cb_input_a,
     uint32_t cb_a_slices,
     uint32_t cb_quantized_slice_tmp,
     uint32_t k_tiles_in_block) {
-    constexpr uint32_t a_slice_pipe_sem = semaphore::UNPACK_MATH_DONE;
-    constexpr uint32_t a_slice_unpack_sem = semaphore::PACK_DONE;
+    constexpr uint32_t math_to_pack_semaphore = semaphore::UNPACK_MATH_DONE;
+    constexpr uint32_t pack_to_unpack_semaphore = semaphore::PACK_DONE;
     pack_reconfig_data_format(cb_a_slices);
 
     uint32_t k_group_start = 0;
-    if (k_tiles_in_block >= 3u) {
+    if (k_tiles_in_block >= kPingPongMinTiles) {
         tile_regs_acquire();
-        for (; k_group_start + 2u < k_tiles_in_block; k_group_start += kDestHalfTiles) {
-            const uint32_t n0 = 2u;
-            const uint32_t n1 = min_u32(k_tiles_in_block - k_group_start - 2u, 2u);
+        for (; k_group_start + kPingPongTilesPerHalf < k_tiles_in_block; k_group_start += kDestHalfTiles) {
+            const uint32_t first_half_tile_count = kPingPongTilesPerHalf;
+            const uint32_t second_half_tile_count =
+                min_u32(k_tiles_in_block - k_group_start - kPingPongTilesPerHalf, kPingPongTilesPerHalf);
 
             for (uint32_t slice_idx = 0; slice_idx < NUM_SLICES_A; ++slice_idx) {
                 if (slice_idx == 0) {
@@ -102,64 +110,70 @@ static inline void slice_input_row_to_bfp8(
                     copy_init(cb_a_slices);
                 }
 
-                for (uint32_t half = 0; half < 2u; ++half) {
-                    const uint32_t cnt = (half == 0) ? n0 : n1;
-                    const uint32_t dest_base = half * 4u;
-                    const uint32_t tile_base = k_group_start + half * 2u;
+                for (uint32_t dest_half_idx = 0; dest_half_idx < kNumDestHalves; ++dest_half_idx) {
+                    uint32_t half_tile_count = first_half_tile_count;
+                    if (dest_half_idx != 0u) {
+                        half_tile_count = second_half_tile_count;
+                    }
+                    const uint32_t dest_half_base = dest_half_idx * kDestHalfTiles;
+                    const uint32_t k_tile_base = k_group_start + dest_half_idx * kPingPongTilesPerHalf;
 
                     if (slice_idx == 0) {
                         MATH((TTI_SEMWAIT(
                             p_stall::STALL_MATH | p_stall::STALL_SFPU | p_stall::STALL_SYNC,
-                            semaphore::t6_sem(a_slice_pipe_sem),
+                            semaphore::t6_sem(math_to_pack_semaphore),
                             p_stall::STALL_ON_MAX)));
 #if TRANSPOSE_A
-                        for (uint32_t t = 0; t < cnt; ++t) {
-                            transpose_tile(cb_input_a, tile_base + t, dest_base + t);
+                        for (uint32_t tile_offset = 0; tile_offset < half_tile_count; ++tile_offset) {
+                            transpose_tile(cb_input_a, k_tile_base + tile_offset, dest_half_base + tile_offset);
                         }
 #else
-                        for (uint32_t t = 0; t < cnt; ++t) {
-                            copy_tile(cb_input_a, tile_base + t, dest_base + t);
+                        for (uint32_t tile_offset = 0; tile_offset < half_tile_count; ++tile_offset) {
+                            copy_tile(cb_input_a, k_tile_base + tile_offset, dest_half_base + tile_offset);
                         }
 #endif
-                        MATH((t6_semaphore_post<p_stall::MATH>(a_slice_pipe_sem)));
+                        MATH((t6_semaphore_post<p_stall::MATH>(math_to_pack_semaphore)));
                     } else {
                         UNPACK((TTI_SEMWAIT(
                             p_stall::STALL_UNPACK | p_stall::STALL_SYNC,
-                            semaphore::t6_sem(a_slice_unpack_sem),
+                            semaphore::t6_sem(pack_to_unpack_semaphore),
                             p_stall::STALL_ON_ZERO)));
-                        UNPACK((t6_semaphore_get<p_stall::NONE>(a_slice_unpack_sem)));
+                        UNPACK((t6_semaphore_get<p_stall::NONE>(pack_to_unpack_semaphore)));
                         MATH((TTI_SEMWAIT(
                             p_stall::STALL_MATH | p_stall::STALL_SFPU | p_stall::STALL_SYNC,
-                            semaphore::t6_sem(a_slice_pipe_sem),
+                            semaphore::t6_sem(math_to_pack_semaphore),
                             p_stall::STALL_ON_MAX)));
-                        const uint32_t prev_base = (slice_idx - 1u) * k_tiles_in_block + tile_base;
-                        for (uint32_t t = 0; t < cnt; ++t) {
-                            copy_tile(cb_a_slices, prev_base + t, dest_base + 2u + t);
+                        const uint32_t prev_slice_tile_base = (slice_idx - 1u) * k_tiles_in_block + k_tile_base;
+                        for (uint32_t tile_offset = 0; tile_offset < half_tile_count; ++tile_offset) {
+                            copy_tile(
+                                cb_a_slices,
+                                prev_slice_tile_base + tile_offset,
+                                dest_half_base + kPingPongTilesPerHalf + tile_offset);
                         }
-                        if (k_group_start == 0 && slice_idx == 1 && half == 0) {
+                        if (k_group_start == 0 && slice_idx == 1 && dest_half_idx == 0) {
                             OZ_CFG_SUB();
                             OZ_LOAD_BINOP_REPLAY(2, false);
                         }
-                        for (uint32_t t = 0; t < cnt; ++t) {
-                            // DEST[dest_base + t] -= DEST[dest_base + 2 + t]
-                            OZ_BINOP_D_FAST(dest_base + t);
+                        for (uint32_t tile_offset = 0; tile_offset < half_tile_count; ++tile_offset) {
+                            // DEST[dest_half_base + tile_offset] -= DEST[dest_half_base + 2 + tile_offset]
+                            OZ_BINOP_D_FAST(dest_half_base + tile_offset);
                         }
                         MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
-                        MATH((t6_semaphore_post<p_stall::MATH | p_stall::WAIT_SFPU>(a_slice_pipe_sem)));
+                        MATH((t6_semaphore_post<p_stall::MATH | p_stall::WAIT_SFPU>(math_to_pack_semaphore)));
                     }
 
                     PACK((TTI_SEMWAIT(
                         p_stall::STALL_TDMA | p_stall::STALL_THCON | p_stall::STALL_SYNC,
-                        semaphore::t6_sem(a_slice_pipe_sem),
+                        semaphore::t6_sem(math_to_pack_semaphore),
                         p_stall::STALL_ON_ZERO)));
-                    const uint32_t cur_base = slice_idx * k_tiles_in_block + tile_base;
-                    for (uint32_t t = 0; t < cnt; ++t) {
-                        pack_tile<true>(dest_base + t, cb_a_slices, cur_base + t);
+                    const uint32_t cur_slice_tile_base = slice_idx * k_tiles_in_block + k_tile_base;
+                    for (uint32_t tile_offset = 0; tile_offset < half_tile_count; ++tile_offset) {
+                        pack_tile<true>(dest_half_base + tile_offset, cb_a_slices, cur_slice_tile_base + tile_offset);
                     }
                     if (slice_idx + 1 < NUM_SLICES_A) {
-                        PACK((t6_semaphore_post<p_stall::PACK>(a_slice_unpack_sem)));
+                        PACK((t6_semaphore_post<p_stall::PACK>(pack_to_unpack_semaphore)));
                     }
-                    PACK((t6_semaphore_get<p_stall::PACK>(a_slice_pipe_sem)));
+                    PACK((t6_semaphore_get<p_stall::PACK>(math_to_pack_semaphore)));
                 }
             }
         }
@@ -170,7 +184,7 @@ static inline void slice_input_row_to_bfp8(
 
     if (k_group_start < k_tiles_in_block) {
         // Tail of 1 or 2 tiles: single-half SyncFull fallback.
-        const uint32_t group_size = k_tiles_in_block - k_group_start;
+        const uint32_t tail_tile_count = k_tiles_in_block - k_group_start;
         for (uint32_t slice_idx = 0; slice_idx < NUM_SLICES_A; ++slice_idx) {
             if (slice_idx > 0) {
                 cb_wait_front(cb_quantized_slice_tmp, 1);
@@ -180,13 +194,13 @@ static inline void slice_input_row_to_bfp8(
                 reconfig_data_format_srca(cb_input_a);
 #if TRANSPOSE_A
                 transpose_init(cb_input_a);
-                for (uint32_t t = 0; t < group_size; ++t) {
-                    transpose_tile(cb_input_a, k_group_start + t, t);
+                for (uint32_t tile_offset = 0; tile_offset < tail_tile_count; ++tile_offset) {
+                    transpose_tile(cb_input_a, k_group_start + tile_offset, tile_offset);
                 }
 #else
                 copy_init(cb_input_a);
-                for (uint32_t t = 0; t < group_size; ++t) {
-                    copy_tile(cb_input_a, k_group_start + t, t);
+                for (uint32_t tile_offset = 0; tile_offset < tail_tile_count; ++tile_offset) {
+                    copy_tile(cb_input_a, k_group_start + tile_offset, tile_offset);
                 }
 #endif
             } else {
@@ -196,12 +210,12 @@ static inline void slice_input_row_to_bfp8(
                     OZ_CFG_SUB();
                     OZ_LOAD_BINOP_REPLAY(2, false);
                 }
-                const uint32_t prev_base = (slice_idx - 1u) * k_tiles_in_block + k_group_start;
-                for (uint32_t t = 0; t < group_size; ++t) {
-                    copy_tile(cb_a_slices, prev_base + t, 2u + t);
+                const uint32_t prev_slice_tile_base = (slice_idx - 1u) * k_tiles_in_block + k_group_start;
+                for (uint32_t tile_offset = 0; tile_offset < tail_tile_count; ++tile_offset) {
+                    copy_tile(cb_a_slices, prev_slice_tile_base + tile_offset, kPingPongTilesPerHalf + tile_offset);
                 }
-                for (uint32_t t = 0; t < group_size; ++t) {
-                    OZ_BINOP_D_FAST(t);
+                for (uint32_t tile_offset = 0; tile_offset < tail_tile_count; ++tile_offset) {
+                    OZ_BINOP_D_FAST(tile_offset);
                 }
             }
             tile_regs_commit();
@@ -212,9 +226,9 @@ static inline void slice_input_row_to_bfp8(
                 cb_reserve_back(cb_quantized_slice_tmp, 1);
             }
             tile_regs_wait();
-            const uint32_t cur_base = slice_idx * k_tiles_in_block + k_group_start;
-            for (uint32_t t = 0; t < group_size; ++t) {
-                pack_tile<true>(t, cb_a_slices, cur_base + t);
+            const uint32_t cur_slice_tile_base = slice_idx * k_tiles_in_block + k_group_start;
+            for (uint32_t tile_offset = 0; tile_offset < tail_tile_count; ++tile_offset) {
+                pack_tile<true>(tile_offset, cb_a_slices, cur_slice_tile_base + tile_offset);
             }
             if (slice_idx + 1 < NUM_SLICES_A) {
                 PACK((_llk_pack_dest_section_done_<DstSync::SyncFull, true, false>()));
@@ -252,28 +266,32 @@ static inline void slice_weight_block_inline(
 
     for (uint32_t k_offset = 0; k_offset < k_block_tiles; ++k_offset) {
         for (uint32_t col_offset = 0; col_offset < block_n_tiles; ++col_offset) {
-            const uint32_t raw_idx = k_offset * block_n_tiles + col_offset;
+            const uint32_t raw_weight_tile_idx = k_offset * block_n_tiles + col_offset;
             tile_regs_acquire();
 #if TRANSPOSE_B
-            transpose_tile(cb_weight_raw, raw_idx, 0);
+            transpose_tile(cb_weight_raw, raw_weight_tile_idx, 0);
 #else
-            copy_tile(cb_weight_raw, raw_idx, 0);
+            copy_tile(cb_weight_raw, raw_weight_tile_idx, 0);
 #endif
             OZ_COLMAX_BCAST_DST0();
             OZ_POW2_SCALE_DST0();
 #if TRANSPOSE_B
-            transpose_tile(cb_weight_raw, raw_idx, 0);
+            transpose_tile(cb_weight_raw, raw_weight_tile_idx, 0);
 #else
-            copy_tile(cb_weight_raw, raw_idx, 0);
+            copy_tile(cb_weight_raw, raw_weight_tile_idx, 0);
 #endif
             OZ_SLICE_B_POW2(NUM_SLICES_B, BITS_B);
             tile_regs_commit();
 
             tile_regs_wait();
             for (uint32_t slice_idx = 0; slice_idx < NUM_SLICES_B; ++slice_idx) {
-                const uint32_t dest_slot = (slice_idx + 1u < NUM_SLICES_B) ? (3u + slice_idx) : 0u;
-                const uint32_t dst_tile_idx = (slice_idx * k_block_tiles + k_offset) * block_n_tiles + col_offset;
-                pack_tile<true>(dest_slot, cb_weight_slices, dst_tile_idx);
+                uint32_t dest_tile_slot = 0u;
+                if (slice_idx + 1u < NUM_SLICES_B) {
+                    dest_tile_slot = kWeightSliceNonFinalDestBase + slice_idx;
+                }
+                const uint32_t sliced_weight_tile_idx =
+                    (slice_idx * k_block_tiles + k_offset) * block_n_tiles + col_offset;
+                pack_tile<true>(dest_tile_slot, cb_weight_slices, sliced_weight_tile_idx);
             }
             tile_regs_release();
         }
@@ -444,12 +462,12 @@ void kernel_main() {
         // Match writer's per-(block, split) row rotation on TRANSPOSE_A (results pack to canonical row_offset).
 #if TRANSPOSE_A
 #if SPLIT_K
-        const uint32_t row_rot = (block_idx * k_splits + split_idx) % block_m_tiles;
+        const uint32_t row_rotation_offset = (block_idx * k_splits + split_idx) % block_m_tiles;
 #else
-        const uint32_t row_rot = block_idx % block_m_tiles;
+        const uint32_t row_rotation_offset = block_idx % block_m_tiles;
 #endif
 #else
-        constexpr uint32_t row_rot = 0u;
+        constexpr uint32_t row_rotation_offset = 0u;
 #endif
         // =========================================================================
         // Multi-K-block / Split-K path: accumulate across K using hardware FP32 L1-acc
@@ -469,20 +487,26 @@ void kernel_main() {
             cb_wait_front(cb_weight_slices, kWeightSlotTiles);
 
             for (uint32_t row_iter = 0; row_iter < block_m_tiles; ++row_iter) {
-                const uint32_t row_sum = row_iter + row_rot;
-                const uint32_t row_offset = (row_sum >= block_m_tiles) ? (row_sum - block_m_tiles) : row_sum;
+                const uint32_t rotated_row_index = row_iter + row_rotation_offset;
+                uint32_t row_offset = rotated_row_index;
+                if (rotated_row_index >= block_m_tiles) {
+                    row_offset = rotated_row_index - block_m_tiles;
+                }
 #if DUAL_NOC_A
-                const uint32_t cb_cur_a = (row_iter & 1u) ? cb_input_a_alt : cb_input_a;
+                uint32_t cb_current_input_a = cb_input_a;
+                if ((row_iter & 1u) != 0u) {
+                    cb_current_input_a = cb_input_a_alt;
+                }
 #else
-                constexpr uint32_t cb_cur_a = cb_input_a;
+                constexpr uint32_t cb_current_input_a = cb_input_a;
 #endif
                 // Phase 1: slice FP32 A row-segment into `num_slices_a` bfp8_b slices.
-                cb_wait_front(cb_cur_a, k_block_max_tiles);
+                cb_wait_front(cb_current_input_a, k_block_max_tiles);
                 cb_reserve_back(cb_a_slices, kASlicesSlotTiles);
                 slice_input_row_to_bfp8<num_slices_a>(
-                    cb_cur_a, cb_a_slices, cb_quantized_slice_tmp, k_block_tiles);
+                    cb_current_input_a, cb_a_slices, cb_quantized_slice_tmp, k_block_tiles);
                 cb_push_back(cb_a_slices, kASlicesSlotTiles);
-                cb_pop_front(cb_cur_a, k_block_max_tiles);
+                cb_pop_front(cb_current_input_a, k_block_max_tiles);
 
                 // Phase 2: pair matmuls across all `block_n_tiles <= 8` columns in full FP32 DEST.
                 cb_wait_front(cb_a_slices, kASlicesSlotTiles);
@@ -531,7 +555,7 @@ void kernel_main() {
         if (is_leader) {
             // Leader: reduce each worker's FP32 partial rows from `cb_splitk_recv` into `cb_k_accum_dst`
             // via hardware packer FP32 L1-accumulation.
-            for (uint32_t peer = 1; peer < k_splits; ++peer) {
+            for (uint32_t worker_split_idx = 1; worker_split_idx < k_splits; ++worker_split_idx) {
                 for (uint32_t row_offset = 0; row_offset < block_m_tiles; ++row_offset) {
                     cb_wait_front(cb_splitk_recv, n_block_max_tiles);
                     tile_regs_acquire();

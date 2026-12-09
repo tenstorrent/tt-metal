@@ -13,7 +13,9 @@ using namespace tt::tt_metal;
 
 namespace {
 
-void validate_slice_b_common(const OzakiSliceBParams& attrs, const OzakiSliceBInputs& tensor_args) {
+constexpr uint32_t kMaxBitsB = 7;
+
+void validate_slice_b_common(const OzakiSliceBParams& operation_attributes, const OzakiSliceBInputs& tensor_args) {
     const auto& weight = tensor_args.weight_tensor;
 
     // Device and storage checks
@@ -38,18 +40,20 @@ void validate_slice_b_common(const OzakiSliceBParams& attrs, const OzakiSliceBIn
 
     // Operation parameter checks
     TT_FATAL(
-        attrs.num_slices_b >= 1 && attrs.num_slices_b <= kMaxSlicesB,
+        operation_attributes.num_slices_b >= 1 && operation_attributes.num_slices_b <= kMaxSlicesB,
         "ozaki_slice_weight num_slices_b must be in [1, {}], got {}",
         kMaxSlicesB,
-        attrs.num_slices_b);
+        operation_attributes.num_slices_b);
     TT_FATAL(
-        attrs.bits_b >= 1 && attrs.bits_b <= 7,
-        "ozaki_slice_weight bits_b must be in [1, 7], got {}",
-        attrs.bits_b);
+        operation_attributes.bits_b >= 1 && operation_attributes.bits_b <= kMaxBitsB,
+        "ozaki_slice_weight bits_b must be in [1, {}], got {}",
+        kMaxBitsB,
+        operation_attributes.bits_b);
     TT_FATAL(
-        !attrs.output_mem_config.is_sharded(),
+        !operation_attributes.output_mem_config.is_sharded(),
         "ozaki_slice_weight output memory_config must be interleaved");
-    TT_FATAL(attrs.worker_core_grid.num_cores() > 0, "ozaki_slice_weight requires at least one worker core");
+    TT_FATAL(
+        operation_attributes.worker_core_grid.num_cores() > 0, "ozaki_slice_weight requires at least one worker core");
 }
 
 }  // namespace
@@ -71,19 +75,23 @@ OzakiSliceBDeviceOperation::spec_return_value_t OzakiSliceBDeviceOperation::comp
     const auto& padded_shape = weight.padded_shape();
     const uint32_t rank = logical_shape.rank();
 
-    ttsl::SmallVector<uint32_t> out_dims(rank);
+    ttsl::SmallVector<uint32_t> output_dims(rank);
     for (uint32_t dim = 0; dim < rank - 2; ++dim) {
-        out_dims[dim] = logical_shape[dim];
+        output_dims[dim] = logical_shape[dim];
     }
 
     // Each slice occupies Kt = ceil32(K) / 32 consecutive tile rows so every slice starts on a tile boundary.
-    const uint32_t k_padded = operation_attributes.transpose_b ? padded_shape[rank - 1] : padded_shape[rank - 2];
-    const uint32_t n_logical = operation_attributes.transpose_b ? logical_shape[rank - 2] : logical_shape[rank - 1];
-    out_dims[rank - 2] = operation_attributes.num_slices_b * k_padded;
-    out_dims[rank - 1] = n_logical;
+    uint32_t padded_k_dim = padded_shape[rank - 2];
+    uint32_t logical_n_dim = logical_shape[rank - 1];
+    if (operation_attributes.transpose_b) {
+        padded_k_dim = padded_shape[rank - 1];
+        logical_n_dim = logical_shape[rank - 2];
+    }
+    output_dims[rank - 2] = operation_attributes.num_slices_b * padded_k_dim;
+    output_dims[rank - 1] = logical_n_dim;
 
     return TensorSpec(
-        Shape(out_dims),
+        Shape(output_dims),
         TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), operation_attributes.output_mem_config));
 }
 
@@ -106,9 +114,9 @@ OzakiSliceBDeviceOperation::invoke(
     auto* device = weight_tensor.device();
     TT_FATAL(device != nullptr, "ozaki_slice_weight input must have a device");
 
-    const auto grid_size = device->compute_with_storage_grid_size();
-    const CoreRangeSet default_grid(CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1}));
-    const CoreRangeSet resolved_grid = sub_core_grids.value_or(default_grid);
+    const auto compute_grid_size = device->compute_with_storage_grid_size();
+    const CoreRangeSet default_worker_grid(CoreRange({0, 0}, {compute_grid_size.x - 1, compute_grid_size.y - 1}));
+    const CoreRangeSet resolved_worker_grid = sub_core_grids.value_or(default_worker_grid);
     const MemoryConfig output_mem_config = memory_config.value_or(weight_tensor.memory_config());
 
     return {
@@ -117,7 +125,7 @@ OzakiSliceBDeviceOperation::invoke(
             .bits_b = bits_b,
             .transpose_b = transpose_b,
             .output_mem_config = output_mem_config,
-            .worker_core_grid = resolved_grid,
+            .worker_core_grid = resolved_worker_grid,
         },
         OzakiSliceBInputs{
             .weight_tensor = weight_tensor,

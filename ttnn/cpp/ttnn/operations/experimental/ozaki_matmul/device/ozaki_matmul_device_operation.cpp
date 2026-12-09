@@ -24,6 +24,37 @@ constexpr uint64_t kMaxL1ResidentBudgetBytes = 1'260'000ULL;
 constexpr uint64_t kMaxStreamingL1BudgetBytes = 1'260'000ULL;
 constexpr uint64_t kL1SafetyMarginBytes = 65'536ULL;
 constexpr uint64_t kL1BudgetSnapBytes = 65'536ULL;
+constexpr uint64_t kFp32TileBytes = 4096ULL;
+constexpr uint64_t kBf16TileBytes = 2048ULL;
+constexpr uint64_t kBfp8TileBytes = 1088ULL;
+
+uint64_t saturating_sub_u64(uint64_t lhs, uint64_t rhs) {
+    if (lhs > rhs) {
+        return lhs - rhs;
+    }
+    return 0ULL;
+}
+
+uint32_t resolve_logical_m(const ttnn::Shape& input_shape, bool transpose_a) {
+    if (transpose_a) {
+        return input_shape[-1];
+    }
+    return input_shape[-2];
+}
+
+uint32_t resolve_logical_k(const ttnn::Shape& input_shape, bool transpose_a) {
+    if (transpose_a) {
+        return input_shape[-2];
+    }
+    return input_shape[-1];
+}
+
+uint32_t resolve_logical_n(const ttnn::Shape& weight_shape, bool inline_slice_b, bool transpose_b) {
+    if (inline_slice_b && transpose_b) {
+        return weight_shape[-2];
+    }
+    return weight_shape[-1];
+}
 
 // Computes the per-core L1 circular-buffer budget available to `ozaki_matmul` given live L1 tensors
 // and the pending output tensor allocation (when output_mem_config is L1). Quantizes to 64 KiB below
@@ -40,7 +71,7 @@ uint64_t compute_ozaki_l1_budget_bytes(
         return kMaxStreamingL1BudgetBytes;
     }
 
-    uint64_t avail = ttnn::operations::core::available_program_l1_capacity(device);
+    uint64_t available_l1_bytes = ttnn::operations::core::available_program_l1_capacity(device);
 
     // `invoke()` runs before `create_output_tensors()`; reserve the pending L1 interleaved output buffer
     // so CB sizing accounts for the space `output_tensor` will occupy at the top of L1.
@@ -49,24 +80,27 @@ uint64_t compute_ozaki_l1_budget_bytes(
         const auto& input_shape = input_tensor.logical_shape();
         const auto& weight_shape = weight_tensor.logical_shape();
         const auto batch_info = compute_broadcast_batch_info(input_shape, weight_shape);
-        const uint32_t out_m = transpose_a ? input_shape[-1] : input_shape[-2];
-        const uint32_t out_n = (inline_slice_b && transpose_b) ? weight_shape[-2] : weight_shape[-1];
-        const uint64_t out_tiles = static_cast<uint64_t>(batch_info.total_batches) *
-                                   tt::div_up(out_m, TILE_HEIGHT) * tt::div_up(out_n, TILE_WIDTH);
+        const uint32_t output_m = resolve_logical_m(input_shape, transpose_a);
+        const uint32_t output_n = resolve_logical_n(weight_shape, inline_slice_b, transpose_b);
+        const uint64_t total_output_tiles = static_cast<uint64_t>(batch_info.total_batches) *
+                                            tt::div_up(output_m, TILE_HEIGHT) * tt::div_up(output_n, TILE_WIDTH);
         const uint32_t num_l1_banks = device->allocator()->get_num_banks(tt::tt_metal::BufferType::L1);
-        const uint64_t out_bytes_per_bank =
-            (num_l1_banks > 0 ? tt::div_up(out_tiles, static_cast<uint64_t>(num_l1_banks)) : out_tiles) * 4096ULL;
-        avail = avail > out_bytes_per_bank ? (avail - out_bytes_per_bank) : 0ULL;
+        uint64_t output_tiles_per_bank = total_output_tiles;
+        if (num_l1_banks > 0) {
+            output_tiles_per_bank = tt::div_up(total_output_tiles, static_cast<uint64_t>(num_l1_banks));
+        }
+        const uint64_t pending_output_bytes_per_bank = output_tiles_per_bank * kFp32TileBytes;
+        available_l1_bytes = saturating_sub_u64(available_l1_bytes, pending_output_bytes_per_bank);
     }
 
-    const uint64_t usable = avail > kL1SafetyMarginBytes ? (avail - kL1SafetyMarginBytes) : 0ULL;
-    if (usable >= kMaxStreamingL1BudgetBytes) {
+    const uint64_t usable_l1_bytes = saturating_sub_u64(available_l1_bytes, kL1SafetyMarginBytes);
+    if (usable_l1_bytes >= kMaxStreamingL1BudgetBytes) {
         return kMaxStreamingL1BudgetBytes;
     }
-    if (usable >= kL1BudgetSnapBytes) {
-        return (usable / kL1BudgetSnapBytes) * kL1BudgetSnapBytes;
+    if (usable_l1_bytes >= kL1BudgetSnapBytes) {
+        return (usable_l1_bytes / kL1BudgetSnapBytes) * kL1BudgetSnapBytes;
     }
-    return usable;
+    return usable_l1_bytes;
 }
 
 bool bias_has_batch_dims(const std::optional<Tensor>& bias_tensor) {
@@ -120,10 +154,7 @@ L1ResidentGridPlan plan_l1_resident_grid(
     L1ResidentGridPlan best{};
     best.feasible = false;
 
-    const uint64_t kL1BudgetBytes = std::min<uint64_t>(kMaxL1ResidentBudgetBytes, l1_budget_bytes);
-    constexpr uint64_t kFp32TileBytes = 4096;
-    constexpr uint64_t kBf16TileBytes = 2048;
-    constexpr uint64_t kBfp8TileBytes = 1088;
+    const uint64_t effective_l1_budget_bytes = std::min<uint64_t>(kMaxL1ResidentBudgetBytes, l1_budget_bytes);
 
     const uint32_t total_m_tiles = total_batches * m_tiles;
     const uint32_t max_col_groups = std::min(n_tiles, num_cores);
@@ -142,14 +173,18 @@ L1ResidentGridPlan plan_l1_resident_grid(
             if (max_row_groups < total_batches) {
                 continue;
             }
-            const uint32_t base_rg_per_batch = max_row_groups / total_batches;
-            const uint32_t extra_rg = max_row_groups % total_batches;
-            for (uint32_t b = 0; b < total_batches; ++b) {
-                const uint32_t rg_b = std::min(m_tiles, base_rg_per_batch + (b < extra_rg ? 1u : 0u));
-                row_groups += rg_b;
+            const uint32_t base_row_groups_per_batch = max_row_groups / total_batches;
+            const uint32_t extra_row_groups = max_row_groups % total_batches;
+            for (uint32_t batch_idx = 0; batch_idx < total_batches; ++batch_idx) {
+                uint32_t row_groups_for_batch = base_row_groups_per_batch;
+                if (batch_idx < extra_row_groups) {
+                    row_groups_for_batch += 1u;
+                }
+                const uint32_t clamped_batch_row_groups = std::min(m_tiles, row_groups_for_batch);
+                row_groups += clamped_batch_row_groups;
             }
-            const uint32_t min_rg_per_batch = std::min(m_tiles, base_rg_per_batch);
-            max_rows_per_core = tt::div_up(m_tiles, min_rg_per_batch);
+            const uint32_t min_row_groups_per_batch = std::min(m_tiles, base_row_groups_per_batch);
+            max_rows_per_core = tt::div_up(m_tiles, min_row_groups_per_batch);
         } else {
             row_groups = std::min(total_m_tiles, max_row_groups);
             max_rows_per_core = tt::div_up(total_m_tiles, row_groups);
@@ -173,7 +208,7 @@ L1ResidentGridPlan plan_l1_resident_grid(
             continue;
         }
 
-        const bool use_linovl = (has_gelu && !has_residual && min_cols_per_core >= 4);
+        const bool use_pack_gelu_overlap = (has_gelu && !has_residual && min_cols_per_core >= 4);
         uint32_t overlap_chunk_cols = 2u;
         if (min_cols_per_core >= 5) {
             overlap_chunk_cols = 4u;
@@ -198,9 +233,9 @@ L1ResidentGridPlan plan_l1_resident_grid(
         };
 
         auto compute_l1_bytes = [&](uint32_t m_block) -> uint64_t {
-            const uint32_t a_read = choose_a_read_rows(m_block);
+            const uint32_t a_read_rows_for_block = choose_a_read_rows(m_block);
             uint64_t bytes = 0;
-            bytes += 2ULL * a_read * k_tiles_per_core * kFp32TileBytes;                      // cb_input_a
+            bytes += 2ULL * a_read_rows_for_block * k_tiles_per_core * kFp32TileBytes;       // cb_input_a
             bytes += uint64_t(num_slices_b) * k_tiles * max_cols_per_core * kBf16TileBytes;  // cb_weight_slices
             bytes += a_slices_buffers * num_slices_a * m_block * k_tiles * kBfp8TileBytes;   // cb_a_slices_all
             bytes += 4ULL * kBfp8TileBytes;                                                  // cb_quantized_slice_tmp
@@ -224,32 +259,36 @@ L1ResidentGridPlan plan_l1_resident_grid(
 
         uint32_t m_block_tiles = 1u;
         uint64_t l1_bytes = compute_l1_bytes(1u);
-        if (l1_bytes > kL1BudgetBytes) {
+        if (l1_bytes > effective_l1_budget_bytes) {
             continue;
         }
 
         if (max_rows_per_core >= 2u) {
             uint32_t desired_m_block = 1u;
-            if (!use_ksplit && !use_linovl && max_cols_per_core == 1u) {
+            if (!use_ksplit && !use_pack_gelu_overlap && max_cols_per_core == 1u) {
                 // Single output column: batch up to 4..8 rows into one matmul_block_k call (`rt_dim = m_block`)
                 // to fill all FP32 DEST registers and reuse B slices across rows.
-                desired_m_block = (has_bias || has_residual) ? 4u : 8u;
+                if (has_bias || has_residual) {
+                    desired_m_block = 4u;
+                } else {
+                    desired_m_block = 8u;
+                }
             } else if (k_tiles_per_core < 4u || max_cols_per_core < 4u) {
                 // Small K or narrow N: batch up to 4 rows to saturate Phase-1 4-tile DEST and amortize barriers.
                 desired_m_block = 4u;
-            } else if (use_ksplit || use_linovl || has_bias) {
+            } else if (use_ksplit || use_pack_gelu_overlap || has_bias) {
                 // Batch 2 rows to halve KSPLIT all-gather barriers, sustain USE_LINOVL overlap across row
                 // boundaries, and enable DEST bias caching across rows.
                 desired_m_block = 2u;
             }
-            for (uint32_t cand : {8u, 4u, 2u}) {
-                if (cand > desired_m_block || cand > max_rows_per_core) {
+            for (uint32_t candidate_m_block : {8u, 4u, 2u}) {
+                if (candidate_m_block > desired_m_block || candidate_m_block > max_rows_per_core) {
                     continue;
                 }
-                const uint64_t cand_l1 = compute_l1_bytes(cand);
-                if (cand_l1 <= kL1BudgetBytes) {
-                    m_block_tiles = cand;
-                    l1_bytes = cand_l1;
+                const uint64_t candidate_l1_bytes = compute_l1_bytes(candidate_m_block);
+                if (candidate_l1_bytes <= effective_l1_budget_bytes) {
+                    m_block_tiles = candidate_m_block;
+                    l1_bytes = candidate_l1_bytes;
                     break;
                 }
             }
@@ -269,14 +308,16 @@ L1ResidentGridPlan plan_l1_resident_grid(
         }
 
         const uint32_t num_col_chunks = tt::div_up(max_cols_per_core, col_chunk_size);
-        const double chunk_overhead_div = (max_cols_per_core == 1u) ? double(m_block_tiles) : 1.0;
-        const double matmul_work =
-            double(num_pairs) * double(k_tiles) *
-            (double(max_cols_per_core) + 0.35 * double(num_col_chunks) / chunk_overhead_div);
-        const uint32_t phase1_groups = tt::div_up(m_block_tiles * k_tiles_per_core, 4u);
+        double chunk_overhead_divisor = 1.0;
+        if (max_cols_per_core == 1u) {
+            chunk_overhead_divisor = double(m_block_tiles);
+        }
+        const double matmul_work = double(num_pairs) * double(k_tiles) *
+                                   (double(max_cols_per_core) + 0.35 * double(num_col_chunks) / chunk_overhead_divisor);
+        const uint32_t phase1_slice_groups = tt::div_up(m_block_tiles * k_tiles_per_core, 4u);
         const double slice_work =
             double(num_slices_a) *
-            (double(k_tiles_per_core) * 2.0 + 0.5 * double(phase1_groups) * 4.0 / double(m_block_tiles));
+            (double(k_tiles_per_core) * 2.0 + 0.5 * double(phase1_slice_groups) * 4.0 / double(m_block_tiles));
 
         double ksplit_comm_work = 0.0;
         if (use_ksplit) {
@@ -284,7 +325,7 @@ L1ResidentGridPlan plan_l1_resident_grid(
         }
 
         double gelu_work = 0.0;
-        if (has_gelu && !use_linovl) {
+        if (has_gelu && !use_pack_gelu_overlap) {
             gelu_work = double(max_cols_per_core) * 10.0;
         }
 
@@ -302,7 +343,7 @@ L1ResidentGridPlan plan_l1_resident_grid(
             best.m_block_tiles = m_block_tiles;
             best.a_read_rows = a_read_rows;
             best.use_ksplit = use_ksplit;
-            best.use_pack_gelu_overlap = use_linovl;
+            best.use_pack_gelu_overlap = use_pack_gelu_overlap;
             best.overlap_chunk_cols = overlap_chunk_cols;
             best.per_batch_partition = per_batch_partition;
             best.l1_bytes = l1_bytes;
@@ -340,7 +381,7 @@ bool OzakiMatmulDeviceOperation::should_inline_slice_b(
 
     const uint32_t M = input_shape[-2];
     const uint32_t K = input_shape[-1];
-    const uint32_t N = transpose_b ? weight_shape[-2] : weight_shape[-1];
+    const uint32_t N = resolve_logical_n(weight_shape, /*inline_slice_b=*/true, transpose_b);
     if (M == 0 || K == 0 || N == 0) {
         return false;
     }
@@ -354,12 +395,14 @@ bool OzakiMatmulDeviceOperation::should_inline_slice_b(
 
     const auto pairs = make_ozaki_pairs(num_slices_a, num_slices_b, max_bit_sum, kDefaultBitsA, kDefaultBitsB);
     const auto grid_size = input_tensor.device()->compute_with_storage_grid_size();
-    const uint32_t num_cores =
-        sub_core_grids.has_value() ? static_cast<uint32_t>(sub_core_grids->num_cores()) : (grid_size.x * grid_size.y);
+    uint32_t num_cores = grid_size.x * grid_size.y;
+    if (sub_core_grids.has_value()) {
+        num_cores = static_cast<uint32_t>(sub_core_grids->num_cores());
+    }
 
-    const MemoryConfig resolved_out_mem = memory_config.value_or(input_tensor.memory_config());
+    const MemoryConfig resolved_output_mem_config = memory_config.value_or(input_tensor.memory_config());
     const uint64_t l1_budget_bytes = compute_ozaki_l1_budget_bytes(
-        input_tensor, weight_tensor, transpose_a, /*inline_slice_b=*/true, transpose_b, resolved_out_mem);
+        input_tensor, weight_tensor, transpose_a, /*inline_slice_b=*/true, transpose_b, resolved_output_mem_config);
 
     const auto plan = plan_l1_resident_grid(
         batch_info.total_batches,
@@ -452,7 +495,8 @@ void OzakiMatmulDeviceOperation::validate_on_program_cache_miss(
         "ozaki_matmul: input and weight must be allocated");
     TT_FATAL(
         input.device()->arch() == tt::ARCH::BLACKHOLE,
-        "ozaki_matmul is currently implemented for Blackhole architecture");
+        "ozaki_matmul is only supported on Blackhole architecture, got {}",
+        input.device()->arch());
     TT_FATAL(
         !input.is_sharded() && !weight.is_sharded(),
         "ozaki_matmul: sharded inputs are not currently supported");
@@ -494,19 +538,22 @@ void OzakiMatmulDeviceOperation::validate_on_program_cache_miss(
         "ozaki_matmul: num_slices_b must be in [1, 8], got {}",
         operation_attributes.num_slices_b);
 
-    const uint32_t M = operation_attributes.transpose_a ? input_shape[-1] : input_shape[-2];
-    const uint32_t K = operation_attributes.transpose_a ? input_shape[-2] : input_shape[-1];
+    const uint32_t M = resolve_logical_m(input_shape, operation_attributes.transpose_a);
+    const uint32_t K = resolve_logical_k(input_shape, operation_attributes.transpose_a);
     const uint32_t N =
-        (operation_attributes.inline_slice_b && operation_attributes.transpose_b) ? weight_shape[-2] : weight_shape[-1];
+        resolve_logical_n(weight_shape, operation_attributes.inline_slice_b, operation_attributes.transpose_b);
     const uint32_t k_tiles = tt::div_up(K, TILE_WIDTH);
 
     TT_FATAL(M > 0 && K > 0 && N > 0, "ozaki_matmul: M, K, N must be > 0");
     if (operation_attributes.inline_slice_b) {
-        const uint32_t weight_k = operation_attributes.transpose_b ? weight_shape[-1] : weight_shape[-2];
+        uint32_t raw_weight_k = weight_shape[-2];
+        if (operation_attributes.transpose_b) {
+            raw_weight_k = weight_shape[-1];
+        }
         TT_FATAL(
-            weight_k == K,
+            raw_weight_k == K,
             "ozaki_matmul: raw weight K dimension ({}) does not match input K ({})",
-            weight_k,
+            raw_weight_k,
             K);
     } else {
         const uint32_t expected_weight_rows = operation_attributes.num_slices_b * k_tiles * TILE_HEIGHT;
@@ -615,9 +662,9 @@ OzakiMatmulDeviceOperation::spec_return_value_t OzakiMatmulDeviceOperation::comp
     for (uint32_t batch_dim : batch_info.leading_shape) {
         out_dims.push_back(batch_dim);
     }
-    out_dims.push_back(operation_attributes.transpose_a ? input_shape[-1] : input_shape[-2]);
+    out_dims.push_back(resolve_logical_m(input_shape, operation_attributes.transpose_a));
     out_dims.push_back(
-        (operation_attributes.inline_slice_b && operation_attributes.transpose_b) ? weight_shape[-2] : weight_shape[-1]);
+        resolve_logical_n(weight_shape, operation_attributes.inline_slice_b, operation_attributes.transpose_b));
 
     return TensorSpec(
         ttnn::Shape(out_dims),
