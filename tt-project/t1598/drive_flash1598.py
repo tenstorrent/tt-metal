@@ -146,8 +146,9 @@ import faulthandler  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
 
-_STOP = {"why": None, "armed": False, "raised": 0.0}
+_STOP = {"why": None, "armed": False, "raised": 0.0, "at": []}
 STOP_FILE = Path(os.environ.get("T1205_STOP_FILE") or (ROOT / "stop-request"))
+RETRY_S = 0.5  # a stop that did not reach the test body is raised again after this long (job 464: 3 s lost 9 s)
 
 
 def _term(signum, frame):
@@ -156,8 +157,10 @@ def _term(signum, frame):
     if _STOP["why"] is None:
         _STOP["why"] = f"signal {signum}"
         DEADLINE = 0.0
-    if _STOP["armed"] and now - _STOP["raised"] >= 3:
+    if _STOP["armed"] and now - _STOP["raised"] >= RETRY_S:
         _STOP["raised"] = now
+        if frame is not None and len(_STOP["at"]) < 40:  # where each raise went in: the log names the ones that were lost
+            _STOP["at"].append(f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno} {frame.f_code.co_name}")
         raise KeyboardInterrupt(_STOP["why"])
 
 
@@ -168,8 +171,8 @@ def _watch_stop_file():
                 _thread.interrupt_main(signal.SIGTERM)
             except TypeError:  # Python < 3.10: only SIGINT can be simulated
                 _thread.interrupt_main()
-            time.sleep(3)
-        time.sleep(0.25)
+            time.sleep(RETRY_S)
+        time.sleep(0.1)
 
 
 for _s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -630,14 +633,21 @@ def test_t1205(mesh_device):
     (ROOT / "stopped").unlink(missing_ok=True)
     logger.info("T1205 body: the device is open")
     try:
-        _STOP["armed"] = True
-        if _STOP["why"] is not None:
-            raise KeyboardInterrupt(f"{_STOP['why']} before the test body")
-        _run(mesh_device)
-    except (OutOfTime, KeyboardInterrupt) as e:
+        try:
+            _STOP["armed"] = True
+            if _STOP["why"] is not None:
+                raise KeyboardInterrupt(f"{_STOP['why']} before the test body")
+            _run(mesh_device)
+        except (OutOfTime, KeyboardInterrupt) as e:
+            _STOP["armed"] = False
+            (ROOT / "stopped").write_text(f"{type(e).__name__}: {e}\n")
+            logger.warning(f"T1205 stopped: {type(e).__name__}: {e}")
+        finally:
+            _STOP["armed"] = False
+    except KeyboardInterrupt as e:  # a second raise that came in before the first one's disarm
         _STOP["armed"] = False
-        (ROOT / "stopped").write_text(f"{type(e).__name__}: {e}\n")
-        logger.warning(f"T1205 stopped: {type(e).__name__}: {e}")
-    finally:
-        _STOP["armed"] = False
+        (ROOT / "stopped").write_text(f"KeyboardInterrupt: {e}\n")
+        logger.warning(f"T1205 stopped: KeyboardInterrupt (second raise): {e}")
+    if _STOP["at"]:
+        logger.info(f"T1205 stop raised {len(_STOP['at'])} time(s), at: {' | '.join(_STOP['at'])}")
     logger.info("T1205 body ends: the fixture closes the device")

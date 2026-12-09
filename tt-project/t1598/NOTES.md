@@ -358,3 +358,34 @@ Next step: write the three files and the fixture, `bash -n`, py_compile, `ttp ki
   and device_ready + worker_up true, ltx-idle-check rc 0 right before the submit. HOLD stays closed until then.
 - `ttp task sulphur status 9912` is not a subcommand: read it with `ttp task sulphur show 9912`.
 - Nothing was submitted or changed on f202 or a lane in run 6221.
+
+## sp1 read, driver retry changed, sp2 planned (task 1639, run 6245, 07:30 EST 12-09)
+- sp1 = blx04 broker job 464, 07:09:55-07:12:13 EST 12-09, 138 s, exit 0, broker after it: "device healthy; no reset
+  needed". Tree ba296b215de6, driver as of commit 6efc97220208. Records: `/home/smarton/fasth3/data/t1598/sp1.result`,
+  `b4/jobs/sp1-{A,B,C,D}/flash.log`. Stop to exit, against the broker's 10 s:
+  D (stop before the driver starts) ok, gate skip, whole run 7 s; B (stop at `T1205 body`) ok 4.0 s;
+  C (1 s after the gate line, inside the device open) ok 9.0 s; A (5 s into the text-encoder conversion) closed the
+  device with no SIGKILL but took 13.9 s: over 10 s.
+- Why A was slow: the stop file was written at 12:11:43.4 UTC; the main thread's own tick lines read 26/452 tensors at
+  12:11:43.405 and 59/452 at 12:11:48.475, so the raises of the first seconds were lost (33 more tensors converted);
+  the raise at 12:11:52.99 landed, close line 12:11:53.45. The 8 s stack dump had the main thread in
+  `ttnn/operations/core.py:402 from_torch` under `module.py:584 load_torch_tensor`. A CPU-only loop of the host
+  part lost 0 of 238 raises (`/home/smarton/fasth3/data/t1598/tmp/swallow.py`, `swallow.log`): the loss is in the
+  device conversion call. With the old 3 s retry spacing each lost raise cost 3 s.
+- Driver change (this run, uncommitted until the commit that carries this note): retry every 0.5 s (`RETRY_S`), each
+  raise's frame kept and logged as `T1205 stop raised N time(s), at: ...`, a second raise before the disarm caught by
+  an outer `except KeyboardInterrupt`.
+- Known bound: the device open (6.6 s) cannot be interrupted and the close takes 3.2-3.7 s, so a stop that lands in the
+  first second of the open ends in about 10-10.9 s. The body's idle pre-check and the driver's gate cover a stop
+  before the open. f202 runs no conversion (leaves staged).
+- Timing of a full run (twin job 366 `run.log`): transformer leaf 26.5 s, text_encoder 30 s (line
+  `loading cache at '<dit>/minimax-h3/text_encoder/...'`), audio_decoder 1.9 s, vae_decoder 4.7 s, `T1205 loaded in
+  85.6 s`, first warm clip about 57 s, later clips about 16 s.
+- sp2 plan, one blx04 job, budget 550, tests G,L,F,H,A (new letters in `job1598b4.sh`): G stop at the gate line (worst
+  case of the open), L 3 s into the cached text-encoder load, F 25 s and H 45 s after `T1205 loaded in` (in the warm
+  clip), A the conversion again with the new retry. G,L,F,H run with the text_encoder leaf linked and without
+  `T1588_BUILD=1`; A removes that folder and sets it.
+- Condition (2a): `ttp task sulphur show 9912` read "status: done" at 07:16 EST 12-09. (2b) /health not yet read.
+- Next: extend `job1598b4.sh` (G,L,F,H), killscan, device-lint, tp-commit, launch `chain1598b4.sh sp2 G,L,F,H,A`
+  detached; meanwhile `job1598.sh` (clean gate skip accepted, SigCgt guard), /health read, leaves staged from
+  yyz2-c21u08's own cache; then the `STOPPATH:` note with seconds per test, gate/submit conditions, proof clip.
