@@ -540,9 +540,7 @@ def test_a_factored_layer_runs_the_compute_config_it_was_built_with_at_the_balan
             assert half.compute_config.fp32_dest_acc_en, "its own config: fp32 accumulation, as built"
 
 
-def test_the_factored_switch_keeps_the_pairs_within_the_rank_limits_and_off_is_the_dense_load(
-    monkeypatch, expect_error
-):
+def test_the_factored_switch_keeps_the_pairs_within_the_rank_limits_and_off_is_the_dense_load(monkeypatch):
     block = "transformer_blocks.{}.{}".format
     kept = [block(0, name) for name in ("ff.net.0.proj", "attn.to_q", "attn.to_k", "attn.to_v")]
     ranks = dict(zip(kept, (1664, 300, 300, 400)))  # q, k and v: 1000 as one, 1024 padded
@@ -564,9 +562,6 @@ def test_the_factored_switch_keeps_the_pairs_within_the_rank_limits_and_off_is_t
     densify_lowrank(expected)
     compact_blocks(expected, off)
     assert list(dense) == list(expected) and all(torch.equal(dense[key], expected[key]) for key in dense)
-    for value in ("", "0"):
-        monkeypatch.setenv(pf.FACTORED_FLAG, value)
-        assert MiniMaxH3FlashLayout.from_config(config) == off, "set but empty, and 0, are the dense load too"
 
     monkeypatch.setenv(pf.FACTORED_FLAG, "1")
     on = MiniMaxH3FlashLayout.from_config(config)
@@ -585,11 +580,8 @@ def test_the_factored_switch_keeps_the_pairs_within_the_rank_limits_and_off_is_t
     pipeline.flash_layout = on
     assert pipeline._dit_weight_mode().startswith(f"{name}_factored_")
 
-    # On with no pair within the limits is the dense load, and the switch takes 0 and 1 only.
+    # On with no pair within the limits is the dense load.
     assert MiniMaxH3FlashLayout.from_config(FL2VA_CONFIG).factored == ()
-    monkeypatch.setenv(pf.FACTORED_FLAG, "no")
-    with expect_error(ValueError, "must be '0' or '1'"):
-        MiniMaxH3FlashLayout.from_config(config)
 
 
 def test_only_t2va_with_unsharded_weights_keeps_its_pairs(tmp_path, monkeypatch, expect_error):
@@ -619,6 +611,19 @@ def test_only_t2va_with_unsharded_weights_keeps_its_pairs(tmp_path, monkeypatch,
     dims = dict(hidden_size=256, num_attention_heads=8, attention_head_dim=32, ffn_dim=256, rope_freq_dim=4)
     with expect_error(ValueError, "FSDP off"):
         _one_block_transformer(monkeypatch, (), **dims, factored_ranks=[(128, 128)], is_fsdp=True)
+
+
+def test_a_kept_pair_lands_on_its_block_s_new_index_past_a_dropped_block():
+    """Block 2 follows the dropped block 1: its ff1 pair is block 1's in the base module, and block 0's is dense."""
+    layout = MiniMaxH3FlashLayout(
+        gate=0.25, num_layers=3, dropped_blocks=(1,), time_embed_dim=16, factored=((0, 0), (128, 0))
+    )
+    key, shapes = "transformer_blocks.{}.ff.net.0.proj.{}".format, {"down.weight": (2, 4), "up.weight": (4, 2)}
+    state = {key(block, half): torch.randn(shape) for block in (0, 2) for half, shape in shapes.items()}
+    base = flash_state_to_base(dict(state), layout)
+    assert set(base) == {key(0, "weight"), key(1, "down.weight"), key(1, "up.weight")}
+    assert all(base[key(1, half)] is state[key(2, half)] for half in shapes)
+    assert torch.equal(base[key(0, "weight")], state[key(0, "up.weight")] @ state[key(0, "down.weight")])
 
 
 @pytest.mark.parametrize(

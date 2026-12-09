@@ -425,9 +425,9 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         if subfolder != self.transformer_subfolder:
             return state
         ff1, qkv = self.flash_layout.factored_blocks
-        kept = f" but ff1 in {ff1} blocks and to_qkv in {qkv}" if ff1 or qkv else ""
+        kept = f"ff1 kept as pairs in {ff1} blocks and to_qkv in {qkv}, the other " if ff1 or qkv else ""
         logger.info(
-            f"flash {self.flash_subfolder}: factored linears densified{kept}, blocks "
+            f"flash {self.flash_subfolder}: {kept}factored linears densified, blocks "
             f"{list(self.flash_layout.dropped_blocks)} dropped ({len(self.flash_layout.kept_blocks)} kept), "
             f"time_embed_dim {self.flash_layout.time_embed_dim} -> {self.flash_layout.padded_time_embed_dim}"
         )
