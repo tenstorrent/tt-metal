@@ -136,6 +136,14 @@ while :; do
   fwd=$(echo "$s" | sed -n 's/^sig: fwd=\([0-9]*\) .*/\1/p'); dn=$(echo "$s" | sed -n 's/^sig: .* done=\([01]\) .*/\1/p')
   rc=$(echo "$s" | sed -n 's/^job: *\([0-9]*\).*/\1/p'); alive=$(echo "$s" | sed -n 's/^alive: \([01]\).*/\1/p')
   [ -n "$fwd" ] || { say "status: no sig line"; sleep 240; continue; }
+  # order o569 wants a progress line at least every 2 hours: between forwards, the last saved block every 100 minutes
+  blk=$(echo "$s" | sed -n 's/^blk: //p' | tr -d '"{}' | cut -c1-160); now=$(date +%s)
+  if [ "$dn" != 1 ] && [ $((now - $(cat "$D/go1542.beat" 2> /dev/null || echo 0))) -ge 6000 ]; then
+    echo "$now" > "$D/go1542.beat"
+    ev="its set-up (environment, weights) runs"; [ -z "$blk" ] || ev="last saved block: $blk"
+    "$TTP" obligation progress o569 "t1542: CPU reference render (authors' code, arm lxr-fl, seed 44) on $A at $(est): $fwd of 4 forwards kept; $ev" --task 1542 > /dev/null 2>&1
+    say "beat: $fwd of 4 forwards; ${blk:-set-up}"
+  fi
   while [ "$noted" -lt "$fwd" ] && [ "$noted" -lt 4 ]; do
     noted=$((noted + 1)); echo $noted > "$M/noted"
     tell "ref-lxr-fl-s44-f$noted" "t1542: CPU reference render (authors' code, references + LightX2V, our anchored layout, seed 44) on $A: forward $noted of 4 kept at $(est)"
