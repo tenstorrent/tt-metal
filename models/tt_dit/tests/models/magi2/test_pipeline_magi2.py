@@ -63,7 +63,7 @@ def checkpoint_dir() -> str:
 
 
 def _output_dir(tmp_path, name: str) -> str:
-    out = os.path.abspath(os.path.join(os.environ.get("MAGI2_OUTPUT") or str(tmp_path), name))
+    out = os.path.join(os.environ.get("MAGI2_OUTPUT") or str(tmp_path), name)
     os.makedirs(out, exist_ok=True)
     return out
 
@@ -117,9 +117,9 @@ def _write_video(frames: np.ndarray, fps: float, out_dir: str, audio: np.ndarray
         return
     wav = os.path.join(out_dir, "magi2_t2v_audio.wav")
     wavfile.write(wav, sample_rate, np.clip(audio, -1, 1).astype(np.float32))
-    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-i", video, "-i", wav, "-map", "0:v:0", "-map", "1:a:0",
-           "-c:v", "copy", "-c:a", "aac", os.path.join(out_dir, "magi2_t2v_av.mp4")]  # fmt: skip
-    subprocess.run(cmd, check=True)
+    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-i", "magi2_t2v.mp4", "-i", "magi2_t2v_audio.wav",
+           "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "magi2_t2v_av.mp4"]  # fmt: skip
+    subprocess.run(cmd, check=True, cwd=out_dir)
 
 
 @MESH
