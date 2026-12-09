@@ -428,7 +428,7 @@ class GenerationMixin:
         ("suppress_tokens", None),
         ("begin_suppress_tokens", None),
         ("min_length", 0),
-        ("min_new_tokens", None),
+        ("min_new_tokens", 0),
         ("diversity_penalty", 0.0),
         ("exponential_decay_length_penalty", None),
         ("remove_invalid_values", False),
@@ -455,7 +455,12 @@ class GenerationMixin:
                 f"trocr generate() only implements greedy search: `num_beam_groups="
                 f"{generation_config.num_beam_groups}` is not supported"
             )
-        if getattr(generation_config, "penalty_alpha", None) is not None:
+        if (
+            generation_config.top_k is not None
+            and generation_config.top_k > 1
+            and generation_config.penalty_alpha is not None
+            and generation_config.penalty_alpha > 0
+        ):
             raise NotImplementedError(
                 "trocr generate() only implements greedy search: contrastive search (`penalty_alpha`) is not"
                 " supported"

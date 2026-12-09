@@ -12,8 +12,12 @@ non-greedy mode (`do_sample`, `num_beams > 1`) fell off the end of `generate()` 
 
 No device and no download: `generate()` is driven with a stub model and the module's TTNN imports are filled in
 with stubs when the host build has no ttnn Python package (a real package is left untouched).
+
+From the repository root, run without the device-dependent ancestor conftest:
+    python -m pytest --confcutdir=models/experimental/trocr/tests/host         models/experimental/trocr/tests/host/test_trocr_generate_utils_config.py
 """
 
+from contextlib import contextmanager
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -22,6 +26,19 @@ import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("transformers")
+
+
+@pytest.fixture
+def expect_error():
+    """Check expected failures when the root conftest is excluded."""
+
+    @contextmanager
+    def expect(error, message):
+        with pytest.raises(error) as caught:  # allow-pytest.raises: isolated host suite
+            yield
+        assert message in str(caught.value)
+
+    return expect
 
 
 def _ttnn_is_usable():
@@ -80,10 +97,14 @@ def _loader(monkeypatch_module):
     return mixin
 
 
-def test_default_greedy_config_is_accepted(monkeypatch):
+@pytest.mark.parametrize(
+    "kwargs",
+    [{}, {"min_new_tokens": 0}, {"penalty_alpha": 0}, {"penalty_alpha": 0.6, "top_k": 1}],
+)
+def test_greedy_configs_are_accepted(monkeypatch, kwargs):
     module = _import_trocr_generate_utils(monkeypatch)
     mixin = _loader(module)
-    module.GenerationMixin._validate_supported_generation_config(mixin, module.GenerationConfig())
+    module.GenerationMixin._validate_supported_generation_config(mixin, module.GenerationConfig(**kwargs))
 
 
 @pytest.mark.parametrize(
@@ -94,6 +115,7 @@ def test_default_greedy_config_is_accepted(monkeypatch):
         ({"suppress_tokens": [11]}, "suppress_tokens"),
         ({"begin_suppress_tokens": [11]}, "begin_suppress_tokens"),
         ({"min_length": 5}, "min_length"),
+        ({"min_new_tokens": 1}, "min_new_tokens"),
         ({"encoder_repetition_penalty": 1.5}, "encoder_repetition_penalty"),
         ({"encoder_no_repeat_ngram_size": 2}, "encoder_no_repeat_ngram_size"),
     ],
@@ -113,7 +135,7 @@ def test_dropped_logits_fields_raise_instead_of_being_ignored(monkeypatch, kwarg
         {"do_sample": True},
         {"num_beams": 4},
         {"num_beam_groups": 2, "num_beams": 4},
-        {"penalty_alpha": 0.6},
+        {"penalty_alpha": 0.6, "top_k": 2},
     ],
 )
 def test_unsupported_generation_modes_raise(monkeypatch, kwargs, expect_error):
