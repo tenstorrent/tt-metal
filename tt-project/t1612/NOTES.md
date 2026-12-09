@@ -126,3 +126,11 @@ Next step (a wake once a chain log says FLASH_ROWS_READY or a chain ended):
 3. Pictures: `tt-project/t1612/measure1612.py` (if written, see below) or measure1605.py's steps on the new frames;
    VBench through fasth3-score; pairs with the difference video under each colour video.
 4. TABLE.txt in place, say what changed; o639 receipt; the chat message.
+
+measure1612.py is written (03:50 EST): `measure` (task 1605's main on the new clips, rows in
+`/home/smarton/fasth3/data/t1612/measure/rows.json`, clips and pairs in
+`/home/smarton/fasth3/private/sol-vs-flash/head-a29b7b89691c/`), `psnr` (same-noise arms against their base, psnr.json)
+and `cut` (Flash start picture at 75776: largest frame-to-frame luma jump per seed, stills in measure/cut/). Untested
+on real frames (none exist yet); names checked against the plans. Run psnr and cut as
+`tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t1612/measure1612.py <mode>`,
+measure as plain python (it starts its own fasth3-cpu children), one at a time.
