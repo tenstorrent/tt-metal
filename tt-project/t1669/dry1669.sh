@@ -52,7 +52,7 @@ for f in DONE-small DONE-tree DONE-build DONE-build-a29b7b89691c DONE-venv DONE-
   in/cases.json in/prof1637.py in/frames/ex4-first.png in/frames/ex4-last.png models/minimax-h3/model_index.json \
   models/flash/fl2va_bf16/config.json models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors \
   models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors; do : > $D/$f; done
-ln -s . $D/t1669; : > $D/READY; : > $D/test_t1669_spike.py; : > $D/models/flash/fl2va_bf16/diffusion_pytorch_model.safetensors.index.json
+ln -s . $D/t1669; : > $D/READY; : > $D/models/flash/fl2va_bf16/diffusion_pytorch_model.safetensors.index.json
 echo '# READY1205' > $D/$DRVIN
 (cd $D && sha256sum $DRVIN in/prof1637.py > DONE-stage1637 && cp DONE-stage1637 DONE-stage1612) || exit 3
 cat > $D/venv/bin/python <<'EOF'

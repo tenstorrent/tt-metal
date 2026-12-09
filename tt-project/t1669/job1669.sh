@@ -77,7 +77,7 @@ case $MORE in *..*|/*|*[!A-Za-z0-9_./-]*) echo "more: a file under $Q/tasks"; ex
 for f in DONE-small DONE-build DONE-venv DONE-check DONE-flash DONE-base in/cases.json in/frames/ex4-first.png \
   in/frames/ex4-last.png models/minimax-h3/model_index.json models/flash/fl2va_bf16/config.json \
   models/flash/fl2va_bf16/diffusion_pytorch_model.safetensors.index.json t1669/drive_flash1669.py \
-  t1669/test_t1669_spike.py t1669/tasks/$MORE; do
+  t1669/tasks/$MORE; do
   [ -e $T/$f ] || { job_say "missing: $f; nothing opened"; exit 3; }
 done
 grep -q '# READY1205' $Q/drive_flash1669.py || { job_say "the driver copy is not whole"; exit 3; }
