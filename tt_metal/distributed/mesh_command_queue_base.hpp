@@ -286,7 +286,7 @@ public:
 
     // See tt::tt_metal::internal::hold_until_complete and release_completed_workloads.
     void hold_until_complete(SubDeviceId sub_device_id, program_cache::detail::CachedProgramFactory&& owner);
-    void release_completed_workloads();
+    virtual void release_completed_workloads();
     std::size_t num_held_workloads() const;
     // Returns true if this queue currently holds any uncached workloads. Must be called with lock_api_function_() held.
     bool has_held_workloads_nolock() const { return !held_workloads_.empty(); }

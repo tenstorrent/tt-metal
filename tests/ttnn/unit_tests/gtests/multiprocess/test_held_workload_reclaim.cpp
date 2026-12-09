@@ -437,5 +437,57 @@ TEST_F(MultiHostHeldWorkloadReclaimTest, CachedHotPathDoesNotRunCrossHostCollect
     EXPECT_EQ(num_pending(), 0u);
 }
 
+// On a submesh where a rank has no local devices (DummyMeshCommandQueue), uncached dispatches must still reclaim
+// previously held workloads without requiring Finish(), and direct EnqueueMeshWorkload / release_completed_workloads()
+// must drain held workloads on that inactive rank.
+TEST_F(MultiHostHeldWorkloadReclaimTest, InactiveRankReclaimsUncachedWorkloadsWithoutFinish) {
+    auto submesh = mesh_device_->create_submesh(tt::tt_metal::distributed::MeshShape(1, 1));
+    ASSERT_NE(submesh, nullptr);
+    submesh->disable_and_clear_program_cache();
+
+    const tt::tt_metal::TensorSpec spec(
+        ttnn::Shape({1, 1, 1, 32}),
+        tt::tt_metal::TensorLayout(
+            tt::tt_metal::DataType::UINT32,
+            tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR),
+            tt::tt_metal::MemoryConfig{}));
+    const Args args{.input = Tensor::from_vector(std::vector<uint32_t>(32, 0), spec, submesh.get())};
+
+    auto& cq = submesh->mesh_command_queue();
+    const auto submesh_pending = [&] { return tt::tt_metal::internal::num_held_workloads(*submesh, cq); };
+
+    for (std::size_t i = 0; i < kSustainedLoopIterations; ++i) {
+        (void)ttnn::device_operation::launch<TestOp<EmptyParkedSemaphoreFactory>>(Attrs{}, args);
+    }
+
+    if (submesh->get_device_ids().empty()) {
+        // Every earlier uncached workload is reclaimed before/on the next dispatch, leaving only the last one held.
+        EXPECT_EQ(submesh_pending(), 1u);
+
+        tt::tt_metal::internal::release_completed_workloads(*submesh, cq);
+        EXPECT_EQ(submesh_pending(), 0u);
+
+        // A subsequent distributed::EnqueueMeshWorkload also releases any workload held on the inactive queue without
+        // requiring Finish() or release_completed_workloads().
+        struct DummySharedVars {};
+        tt::tt_metal::distributed::MeshWorkload empty_workload;
+        tt::tt_metal::program_cache::detail::CachedProgramFactory owner(
+            tt::tt_metal::program_cache::detail::CachedMeshWorkload<DummySharedVars>(
+                tt::tt_metal::distributed::MeshWorkload{}, DummySharedVars{}),
+            /*program_factory_index=*/0);
+        tt::tt_metal::internal::hold_until_complete(*submesh, cq, empty_workload, std::move(owner));
+        EXPECT_EQ(submesh_pending(), 1u);
+
+        tt::tt_metal::distributed::EnqueueMeshWorkload(cq, empty_workload, /*blocking=*/false);
+        EXPECT_EQ(submesh_pending(), 0u);
+    } else {
+        EXPECT_LT(submesh_pending(), kSustainedLoopIterations)
+            << "Active rank should reclaim completed workloads during a sustained uncached loop";
+    }
+
+    tt::tt_metal::distributed::Finish(cq);
+    EXPECT_EQ(submesh_pending(), 0u);
+}
+
 }  // namespace
 }  // namespace held_workload_reclaim_test
