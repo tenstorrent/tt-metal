@@ -107,19 +107,21 @@ class ErgoDecoderLayer:
             mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
         )
 
-    def _norm(self, x, weight):
-        return tp_rms_norm(x, weight, self.mesh_config, self.ccl, self.config.rms_norm_eps, self.norm_compute)
+    def _norm(self, x, weight, gate):
+        return tp_rms_norm(
+            x, weight, self.mesh_config, self.ccl, self.config.rms_norm_eps, self.norm_compute, gate=gate
+        )
 
     def _gathered_norm(self, x, weight):
         """The norm of ``x`` with its full hidden on every chip: the input of attention and of the FFN."""
-        normed = self._norm(x, weight)
+        normed = self._norm(x, weight, gate=False)
         full = self.mesh_config.allgather(normed, self.ccl, axis=self.mesh_config.tp_axis, dim=3)
         normed.deallocate(True)
         return full
 
     def _gate(self, branch, post_norm, residual_scale, residual):
         """``post_norm(branch) + c * residual``; ``post_norm`` carries the branch gate in its gamma."""
-        normed = self._norm(branch, post_norm)
+        normed = self._norm(branch, post_norm, gate=True)
         branch.deallocate(True)
         out = ttnn.addcmul(normed, residual, residual_scale)
         normed.deallocate(True)

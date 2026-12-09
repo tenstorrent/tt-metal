@@ -74,6 +74,12 @@ class ErgoModel:
         self.ccl = ccl_manager
         self.mesh_config = MeshConfig(mesh_device.shape, tp=mesh_device.shape[1])
         self.seq_len_per_chip = chunk_size // self.mesh_config.sp
+        # Before any forward: trace capture must not allocate.
+        ccl_manager.preallocate_fused_rmsnorm_resources(
+            [1, 1, self.seq_len_per_chip, self.mesh_config.shard_size(config.hidden_size)],
+            ttnn.bfloat16,
+            self.mesh_config.tp_axis,
+        )
         self.cache_dir = weight_cache_dir(cache_root, config, tuple(mesh_device.shape), expert_dtype)
         self.transformation_mat = build_transformation_mat(mesh_device)
         self.layer_ids = list(range(config.num_hidden_layers)) if layer_ids is None else list(layer_ids)

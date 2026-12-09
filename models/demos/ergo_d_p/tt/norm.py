@@ -4,29 +4,40 @@
 """RMSNorm over a hidden dimension split across the TP columns.
 
 Ergo keeps its residual stream sharded on hidden over TP, as DeepSeek prefill does, so the norms and residual gates
-run on 1/TP of the hidden per chip instead of every chip repeating them on the full width. Each chip sums x^2 over
-its slice, the per-row sums are all-gathered over TP, and each chip normalizes its own slice. The sums are fp32, as
-the one-chip norm accumulates them.
+run on 1/TP of the hidden per chip instead of every chip repeating them on the full width. Each norm is one
+``dit_fused_distributed_rmsnorm`` launch, the GLM-5.3 and Kimi K3 prefill norm: each chip sums x^2 over its slice
+in fp32, the per-row sums are exchanged over the fabric inside the op, and each chip normalizes its own slice.
+
+The op's semaphore and stats buffer come in two pairs from the CCL manager. A chip that finishes a norm can start the
+next one while a peer still waits on the previous one, and the op resets its semaphore at the end, so two norms with
+no TP collective between them must use different pairs. In a layer every such back-to-back pair holds exactly one
+residual-gate norm (post-attention gate then FFN norm, shared expert norm then post-FFN gate, post-FFN gate then the
+next layer's or chunk's attention norm), so gate norms take one pair and every other norm the other. The pair is
+fixed per call site rather than alternated per call: a captured chunk can hold an odd number of norms, and then
+alternation would give the last norm of one replay and the first norm of the next the same pair.
 """
 
 import ttnn
 
 
-def tp_rms_norm(x, weight, mesh_config, ccl, epsilon, compute_kernel_config):
-    """RMSNorm of a TP-sharded ``x`` [.., hidden/TP] with its TP-sharded gamma ``weight``."""
-    stats = ttnn.rms_norm_pre_all_gather(x, dtype=ttnn.float32, compute_kernel_config=compute_kernel_config)
-    gathered = mesh_config.allgather(stats, ccl, axis=mesh_config.tp_axis, dim=3)
-    stats.deallocate(True)
-    out = ttnn.rms_norm_post_all_gather(
+def tp_rms_norm(x, weight, mesh_config, ccl, epsilon, compute_kernel_config, *, gate):
+    """RMSNorm of a TP-sharded ``x`` [.., hidden/TP] with its TP-sharded gamma ``weight``; ``gate`` marks a
+    residual-gate norm."""
+    semaphores, stats = ccl.get_fused_rmsnorm_resources(x, mesh_config.tp_axis)[int(gate)]
+    return ttnn.experimental.dit_fused_distributed_rmsnorm(
         x,
-        gathered,
+        mesh_config.tp_axis,
+        ccl.mesh_device,
+        semaphores,
+        topology=ccl.topology,
         epsilon=epsilon,
         weight=weight,
-        compute_kernel_config=compute_kernel_config,
         dtype=ttnn.bfloat16,
+        persistent_output_buffer=stats,
+        num_preferred_links=ccl.num_links,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        compute_kernel_config=compute_kernel_config,
     )
-    gathered.deallocate(True)
-    return out
 
 
 def load_tp_row(row, mesh_device, mesh_config, cache_file_name):

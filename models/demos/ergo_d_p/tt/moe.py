@@ -422,7 +422,13 @@ class ErgoMoE:
         routed = self.reduce(combined, weights=weights, indices=indices, expert_dispatch_table=self.dispatch_table)
         routed = ttnn.reshape(routed, (1, 1, seq_local, routed.shape[-1]))
         shared_normed = tp_rms_norm(
-            shared, self.shared_norm, self.mesh_config, self.ccl, self.config.rms_norm_eps, self.norm_compute
+            shared,
+            self.shared_norm,
+            self.mesh_config,
+            self.ccl,
+            self.config.rms_norm_eps,
+            self.norm_compute,
+            gate=False,
         )
         shared.deallocate(True)
         out = ttnn.add(routed, shared_normed, dtype=ttnn.bfloat16)

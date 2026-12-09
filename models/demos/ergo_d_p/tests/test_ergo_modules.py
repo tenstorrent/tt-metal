@@ -165,7 +165,9 @@ def test_moe(mesh_device, device_params, layer_idx):
         moe.trace_controller.sub_device_load(moe.sub_device_manager)
         y = moe.shared(xs)
         moe.trace_controller.sub_device_clear()
-        return tp_rms_norm(y, moe.shared_norm, moe.mesh_config, moe.ccl, config.rms_norm_eps, moe.norm_compute)
+        return tp_rms_norm(
+            y, moe.shared_norm, moe.mesh_config, moe.ccl, config.rms_norm_eps, moe.norm_compute, gate=False
+        )
 
     shared_out = _run_chunks(prefill, n, x, shared)
     scores = [
