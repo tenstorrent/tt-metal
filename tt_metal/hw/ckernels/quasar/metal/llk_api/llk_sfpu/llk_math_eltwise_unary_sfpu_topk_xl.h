@@ -35,6 +35,17 @@ inline void topk_xl_configure_alu_for_transposes() {
     _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, DST_ACCUM_MODE>(DataFormat::Float32, DataFormat::Float32);
 }
 
+// Every phase runs once on the whole sequence, so it opens the SFPU at dst_index and calls the phase directly: through
+// _llk_math_eltwise_unary_sfpu_params_ it would be called from each face mode's site, which keeps it out of line.
+template <typename Phase>
+inline __attribute__((always_inline)) void topk_xl_run(
+    const std::uint32_t dst_index, const Phase& phase, const VectorMode vector_mode = VectorMode::None) {
+    LLK_ASSERT(vector_mode == VectorMode::None, "topk_xl: every phase runs once on the whole sequence");
+    _llk_math_eltwise_sfpu_start_(dst_index);
+    phase();
+    _llk_math_eltwise_sfpu_done_();
+}
+
 /**
  * @brief Base SFPU init for the Top-K XL sort phases.
  *
@@ -47,7 +58,8 @@ inline void topk_xl_configure_alu_for_transposes() {
  */
 template <std::uint32_t K, bool fused>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_init() {
-    SFPU_UNARY_INIT_FN_ARGS(unused, sfpu::init_topk_xl, (sfpu::TopkXlInit::Sort, K, fused), 0u);
+    static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024 or 2048");
+    SFPU_UNARY_INIT(unused);
     topk_xl_configure_alu_for_transposes();
 }
 
@@ -64,15 +76,7 @@ template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_local_sort(
     std::uint32_t dst_index, bool ascending, VectorMode vector_mode = VectorMode::None) {
     topk_xl_assert_span<topk_xl_tiles_per_sequence<K>>(dst_index);
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_topk_xl,
-        (sfpu::TopkXlOp::LocalSort, K),
-        dst_index,
-        vector_mode,
-        dst_index,
-        static_cast<std::uint32_t>(ascending));
+    topk_xl_run(dst_index, [ascending] { sfpu::_topk_xl_local_sort_<K>(ascending); }, vector_mode);
 }
 
 /**
@@ -86,27 +90,8 @@ template <std::uint32_t K, bool early_exit_K64>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_local_sort_generic(
     std::uint32_t dst_index, bool ascending, VectorMode vector_mode = VectorMode::None) {
     topk_xl_assert_span<topk_xl_tiles_per_sequence<K>>(dst_index);
-    if constexpr (early_exit_K64) {
-        SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_topk_xl,
-            (sfpu::TopkXlOp::LocalSortEarlyExit, K),
-            dst_index,
-            vector_mode,
-            dst_index,
-            static_cast<std::uint32_t>(ascending));
-    } else {
-        SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_topk_xl,
-            (sfpu::TopkXlOp::LocalSort, K),
-            dst_index,
-            vector_mode,
-            dst_index,
-            static_cast<std::uint32_t>(ascending));
-    }
+    topk_xl_run(
+        dst_index, [ascending] { sfpu::_topk_xl_local_sort_generic_<K, early_exit_K64>(ascending); }, vector_mode);
 }
 
 /**
@@ -119,15 +104,7 @@ template <std::uint32_t K, bool fused>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_merge(
     std::uint32_t dst_index, VectorMode vector_mode = VectorMode::None) {
     topk_xl_assert_span<(fused ? 2 : 4) * topk_xl_tiles_per_sequence<K>>(dst_index);
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_topk_xl,
-        (sfpu::TopkXlOp::Merge, K, fused),
-        dst_index,
-        vector_mode,
-        dst_index,
-        0u);
+    topk_xl_run(dst_index, [] { sfpu::_topk_xl_merge_<K, fused>(); }, vector_mode);
 }
 
 /**
@@ -139,15 +116,7 @@ template <std::uint32_t K, bool fused>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_rebuild(
     std::uint32_t dst_index, bool ascending, VectorMode vector_mode = VectorMode::None) {
     topk_xl_assert_span<(fused ? 1 : 2) * topk_xl_tiles_per_sequence<K>>(dst_index);
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_topk_xl,
-        (sfpu::TopkXlOp::Rebuild, K, fused),
-        dst_index,
-        vector_mode,
-        dst_index,
-        static_cast<std::uint32_t>(ascending));
+    topk_xl_run(dst_index, [ascending] { sfpu::_topk_xl_rebuild_<K, fused>(ascending); }, vector_mode);
 }
 
 /**
@@ -159,15 +128,7 @@ template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_rebuild_columns(
     std::uint32_t dst_index, bool ascending, VectorMode vector_mode = VectorMode::None) {
     topk_xl_assert_span<topk_xl_tiles_per_sequence<K>>(dst_index);
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_topk_xl,
-        (sfpu::TopkXlOp::RebuildColumns, K),
-        dst_index,
-        vector_mode,
-        dst_index,
-        static_cast<std::uint32_t>(ascending));
+    topk_xl_run(dst_index, [ascending] { sfpu::_topk_xl_rebuild_columns_<K>(ascending); }, vector_mode);
 }
 
 inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_init() { SFPU_UNARY_INIT(unused); }
@@ -182,27 +143,7 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_init() { SFPU_UN
 template <std::uint32_t K, std::uint32_t core_id, bool row_major = false>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices(std::uint32_t dst_index) {
     topk_xl_assert_span<topk_xl_tiles_per_sequence<K>>(dst_index);
-    if constexpr (row_major) {
-        SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_topk_xl,
-            (sfpu::TopkXlOp::StampRowMajor, K, true, core_id),
-            dst_index,
-            VectorMode::None,
-            dst_index,
-            0u);
-    } else {
-        SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_topk_xl,
-            (sfpu::TopkXlOp::Stamp, K, true, core_id),
-            dst_index,
-            VectorMode::None,
-            dst_index,
-            0u);
-    }
+    topk_xl_run(dst_index, [] { sfpu::_topk_xl_add_lsb_indices_<K, core_id, row_major>(); });
 }
 
 // A copy reprograms only the ALU format the transposes depend on: no MOP or ADDR_MOD state of these phases.
@@ -223,15 +164,7 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_reinit_unfused_rebuild_after_cop
 template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_rt(std::uint32_t dst_index, std::uint32_t chunk_id) {
     topk_xl_assert_span<topk_xl_tiles_per_sequence<K>>(dst_index);
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_topk_xl,
-        (sfpu::TopkXlOp::StampRt, K),
-        dst_index,
-        VectorMode::None,
-        dst_index,
-        chunk_id);
+    topk_xl_run(dst_index, [chunk_id] { sfpu::_topk_xl_add_lsb_indices_rt_<K>(chunk_id); });
 }
 
 inline void llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values_init() { SFPU_UNARY_INIT(unused); }
@@ -240,25 +173,17 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values_init() { SFPU_
 template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values(std::uint32_t dst_index) {
     topk_xl_assert_span<topk_xl_tiles_per_sequence<K>>(dst_index);
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_topk_xl,
-        (sfpu::TopkXlOp::RemoveMsbValues, K),
-        dst_index,
-        VectorMode::None,
-        dst_index,
-        0u);
+    topk_xl_run(dst_index, [] { sfpu::_topk_xl_remove_msb_values_<K>(); });
 }
 
 /** @param group_id_bit_shift: Position of group_id in the extended index, values = <0..16> */
 inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_init(std::uint32_t group_id_bit_shift) {
-    SFPU_UNARY_INIT_FN_ARGS(unused, sfpu::init_topk_xl, (sfpu::TopkXlInit::SeparateIndices), group_id_bit_shift);
+    llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(sfpu::_topk_xl_separate_indices_init_, group_id_bit_shift);
 }
 
 /** @param chunk_base: Index of the chunk's first element, ORed into each decoded index */
 inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init(std::uint32_t chunk_base) {
-    SFPU_UNARY_INIT_FN_ARGS(unused, sfpu::init_topk_xl, (sfpu::TopkXlInit::SeparateIndicesRowMajor), chunk_base);
+    llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(sfpu::_topk_xl_separate_indices_row_major_init_, chunk_base);
 }
 
 template <std::uint32_t chunk_base_upper16>
@@ -280,49 +205,25 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_reini
 template <std::uint32_t K, std::uint32_t group_id>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices(std::uint32_t dst_index) {
     topk_xl_assert_span<2 * topk_xl_tiles_per_sequence<K>>(dst_index);
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_topk_xl,
-        (sfpu::TopkXlOp::SeparateIndices, K, true, group_id),
-        dst_index,
-        VectorMode::None,
-        dst_index,
-        0u);
+    topk_xl_run(dst_index, [] { sfpu::_topk_xl_separate_indices_<K, group_id>(); });
 }
 
 /** @brief Split fused words into values and row-major UINT32 indices offset by the chunk base. */
 template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major(std::uint32_t dst_index) {
     topk_xl_assert_span<2 * topk_xl_tiles_per_sequence<K>>(dst_index);
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_topk_xl,
-        (sfpu::TopkXlOp::SeparateIndicesRowMajor, K),
-        dst_index,
-        VectorMode::None,
-        dst_index,
-        0u);
+    topk_xl_run(dst_index, [] { sfpu::_topk_xl_separate_indices_row_major_<K>(); });
 }
 
 inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_global_init() {
-    SFPU_UNARY_INIT_FN_ARGS(unused, sfpu::init_topk_xl, (sfpu::TopkXlInit::SeparateIndicesRowMajorGlobal), 0u);
+    llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(sfpu::_topk_xl_separate_indices_row_major_global_init_);
 }
 
 /** @brief Split fused words; the global index is chunk_id * K + the row-major position. Rows of <= 32 chunks. */
 template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_global(std::uint32_t dst_index) {
     topk_xl_assert_span<2 * topk_xl_tiles_per_sequence<K>>(dst_index);
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_topk_xl,
-        (sfpu::TopkXlOp::SeparateIndicesRowMajorGlobal, K),
-        dst_index,
-        VectorMode::None,
-        dst_index,
-        0u);
+    topk_xl_run(dst_index, [] { sfpu::_topk_xl_separate_indices_row_major_global_<K>(); });
 }
 
 /** @param seg_base: Segment base ORed into each global index, a multiple of 32 * K */
@@ -330,29 +231,14 @@ template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_global_base(
     std::uint32_t dst_index, std::uint32_t seg_base) {
     topk_xl_assert_span<2 * topk_xl_tiles_per_sequence<K>>(dst_index);
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_topk_xl,
-        (sfpu::TopkXlOp::SeparateIndicesRowMajorGlobalBase, K),
-        dst_index,
-        VectorMode::None,
-        dst_index,
-        seg_base);
+    topk_xl_run(dst_index, [seg_base] { sfpu::_topk_xl_separate_indices_row_major_global_base_<K>(seg_base); });
 }
 
 /** @brief Add K to the chunk base in LREG12. */
 template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_advance_chunk_base() {
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_topk_xl,
-        (sfpu::TopkXlOp::AdvanceChunkBase, K),
-        0 /*dst_index*/,
-        VectorMode::None,
-        0u /*dst_index*/,
-        0u /*arg*/);
+    // Writes only LREG12; tile 0 just gives it the SFPU start/done bracket of the other phases.
+    topk_xl_run(0 /*dst_index*/, [] { sfpu::_topk_xl_separate_indices_row_major_advance_chunk_base_<K>(); });
 }
 
 // The stamp clobbers no state of the sort; the copy before it reprograms the ALU format the transposes depend on.
@@ -367,15 +253,7 @@ template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices(
     std::uint32_t dst_index, VectorMode vector_mode = VectorMode::None) {
     topk_xl_assert_span<2 * topk_xl_tiles_per_sequence<K>>(dst_index);
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_topk_xl,
-        (sfpu::TopkXlOp::MarkNegInfIndices, K),
-        dst_index,
-        vector_mode,
-        dst_index,
-        0u);
+    topk_xl_run(dst_index, [] { sfpu::_topk_large_indices_mark_neginf_indices_<K>(); }, vector_mode);
 }
 
 /** @brief Copy a K = 2048 unfused segment result from Dest tiles dst_index .. +3 to dst_index + 4 .. +7. */
@@ -383,15 +261,7 @@ template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_large_indices_move_segment_result(std::uint32_t dst_index) {
     static_assert(K == 2048, "the segment-result move is a K = 2048 operation");
     topk_xl_assert_span<8>(dst_index);
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_topk_xl,
-        (sfpu::TopkXlOp::MoveSegmentResult, K),
-        dst_index,
-        VectorMode::None,
-        dst_index,
-        0u);
+    topk_xl_run(dst_index, [] { sfpu::_topk_large_indices_move_segment_result_(); });
 }
 
 }  // namespace ckernel
