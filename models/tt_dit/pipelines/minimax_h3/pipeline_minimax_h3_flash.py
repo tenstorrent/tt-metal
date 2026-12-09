@@ -30,6 +30,11 @@ FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
 # TABLE_FLOOR_FLAG=0 turns them all off.
 # 77824 serves the 10 s first + last request at 1344x768, 113664 the 15 s one.
 FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 113664)}
+# The floor rungs a first + last request does not take, by its canvas in pixels (height, width): it packs to the next
+# rung it has. At 768x1344 the 10 s clip repainted its background under 77824 (seed 44) where 82688 held it; the 15 s
+# clip there keeps 113664. FLOOR_EVERY_CANVAS_FLAG=1 takes this table away.
+FLASH_NO_FLOOR_RUNGS = {(1344, 768): (77824,)}
+FLOOR_EVERY_CANVAS_FLAG = "MINIMAX_H3_FLASH_FLOOR_EVERY_CANVAS"
 # The rungs only a Flash request without a keyframe (text alone) reads, by the same key, measured on such clips:
 # 109568 serves the 15 s one at 1344x768 in place of 111616. Its 36 tiles a core take the table's 12-tile block as it
 # is, so it reads no floor: the gain is that block and the shorter length. TABLE_FLOOR_FLAG=0 turns it off as well.
@@ -274,12 +279,19 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def _own_ladder_rungs(self) -> tuple[int, ...]:
         return self._table_floor_rungs() + _own_rungs(self, FLASH_TEXT_RUNGS)
 
-    def _request_ladder(self, keyframe_anchors: Sequence[str], seq_len: int) -> tuple[int, ...]:
+    def _request_ladder(
+        self, keyframe_anchors: Sequence[str], seq_len: int, canvas: tuple[int, int] | None = None
+    ) -> tuple[int, ...]:
         """The served rungs and, under the top one, the rungs of this request's kind alone: the table-floor rungs for
         first + last, the text rungs for a request without a keyframe that packs to their shortest length or more.
-        Each was measured on clips of its kind only, so any other request keeps the rung it had."""
+        Each was measured on clips of its kind only, so any other request keeps the rung it had, and so does a
+        first + last one on a latent `canvas` (height, width) that `FLASH_NO_FLOOR_RUNGS` names."""
         floor, text = self._table_floor_rungs(), _own_rungs(self, FLASH_TEXT_RUNGS)
         own = floor if {"first", "last"} <= set(keyframe_anchors) else () if keyframe_anchors else text
+        if canvas is not None and os.environ.get(FLOOR_EVERY_CANVAS_FLAG) != "1":
+            ratio = self.vae_config.spatial_compression_ratio
+            no_floor = FLASH_NO_FLOOR_RUNGS.get((canvas[0] * ratio, canvas[1] * ratio), ())
+            own = tuple(rung for rung in own if rung not in no_floor)
         skipped = set(floor + text) - {rung for rung in own if seq_len >= FLASH_TEXT_RUNG_MIN_TOKENS.get(rung, 0)}
         return tuple(rung for rung in self.bucket_ladder[:-1] if rung not in skipped) + self.bucket_ladder[-1:]
 

@@ -24,6 +24,7 @@ from ....pipelines.minimax_h3 import policy
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     FLASH_SIGMA_GRIDS,
+    FLOOR_EVERY_CANVAS_FLAG,
     TABLE_FLOOR_FLAG,
     MiniMaxH3FlashLayout,
     MiniMaxH3FlashPipeline,
@@ -415,10 +416,11 @@ def test_a_request_s_keyframes_reach_the_rung_choice_and_the_floor_rows_each_fus
     pipeline._vsa_geometry = lambda *args: MiniMaxH3Pipeline._vsa_geometry(pipeline, *args)
     monkeypatch.setattr(pm, "prefix_segments_from_layout", lambda layout, grid: ())
     monkeypatch.setattr(pm, "vsa_min_padded_len", lambda segments, grid, sp_factor: 2000)
-    request = dict(condition_rows=2, keyframe_anchors=FIRST_LAST, stops=(LookupError, "no rung"))
+    request = dict(condition_rows=2, keyframe_anchors=FIRST_LAST, canvas=(84, 48), stops=(LookupError, "no rung"))
     for vsa_grid, tokens in ((None, 1000), ((1, 2, 2), 2000)):
         _denoise_until_metadata(pipeline, monkeypatch, expect_error, vsa_grid=vsa_grid, **request)
         assert pipeline._select_bucket.call_args.args == (tokens, FIRST_LAST)
+        assert pipeline._select_bucket.call_args.kwargs == {"canvas": (84, 48)}, "the canvas reaches it too"
 
     # The transformer hands its floor rows to the block and its attention, whose fused matmuls read the table with
     # them.
@@ -614,6 +616,42 @@ def test_a_ladder_gains_the_table_floor_rungs_it_lacks_and_is_itself_without_any
     assert pipeline._ladder_with_floor_rungs(ladder) is ladder
     short = tuple(rung for rung in served if rung < 73728)
     assert pipeline._ladder_with_floor_rungs(short) is short
+
+
+@pytest.mark.parametrize(
+    "aspect, seconds, anchors, rung",
+    [
+        ((9, 16), 10, FIRST_LAST, 82688),
+        ((9, 16), 15, FIRST_LAST, 113664),
+        ((16, 9), 10, FIRST_LAST, 77824),
+        ((16, 9), 15, FIRST_LAST, 113664),
+        ((21, 9), 10, FIRST_LAST, 77824),
+        ((21, 9), 15, FIRST_LAST, 113664),
+        ((9, 16), 10, (), 73728),
+    ],
+    ids=["768x1344-10s", "768x1344-15s", "1344x768-10s", "1344x768-15s", "1536x672-10s", "1536x672-15s", "text"],
+)
+def test_first_last_at_768x1344_takes_no_floor_rung_at_10_s_and_every_other_cell_keeps_its_rung(
+    monkeypatch, aspect, seconds, anchors, rung
+):
+    monkeypatch.setattr(pf, "is_blackhole", lambda: True)
+    monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+    monkeypatch.delenv(FLOOR_EVERY_CANVAS_FLAG, raising=False)
+    pipeline = _built_base_pipeline()
+    pipeline.__class__ = MiniMaxH3FlashPipeline
+    pipeline.bucket_ladder = pipeline._ladder_with_floor_rungs(pipeline.bucket_ladder)
+    pipeline.vae_config = SimpleNamespace(spatial_compression_ratio=16)
+    height, width = packing.resolve_canvas_size(*aspect)
+    rows = (height // packing.MINIMAX_H3_CANVAS_MULTIPLE) * (width // packing.MINIMAX_H3_CANVAS_MULTIPLE)
+    frames = policy.get_num_frames(seconds)
+    audio, video = packing.audio_latent_num_frames(frames), packing.video_latent_num_frames(frames) * rows
+    # The served first + last request packs its prompt and two pictures to 2288 tokens: 77690 at 10 s, 113366 at 15 s.
+    tokens = packing.packed_sequence_length(2288 if anchors else 100, audio, video, len(anchors) * rows)
+    canvas = (height // 16, width // 16)
+    assert pipeline._select_bucket(tokens, anchors, canvas=canvas) == rung
+    monkeypatch.setenv(FLOOR_EVERY_CANVAS_FLAG, "1")
+    every_canvas = 77824 if rung == 82688 else rung
+    assert pipeline._select_bucket(tokens, anchors, canvas=canvas) == every_canvas, "the switch gives the rung back"
 
 
 @pytest.mark.parametrize("aspect", [(16, 9), (21, 9), (9, 16)], ids=["1344x768", "1536x672", "768x1344"])
