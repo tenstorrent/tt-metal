@@ -14,7 +14,9 @@ ARM=${1:?arm}; A=${2:?ssh alias}
 case "$ARM" in W | N) ;; *) echo "stage1495: arm W or N" >&2; exit 4 ;; esac
 # a Beanfield host that machines.allowed names, never a serving box (go1495.sh's check_box decides the rest)
 case "$A" in
-  yyz2-c28u02 | yyz2-c28u08 | yyz2-b20u20 | yyz2-d26u08) echo "stage1495: $A is a serving or closed box" >&2; exit 4 ;;
+  yyz2-c28u02 | yyz2-c28u08 | yyz2-b20u20) echo "stage1495: $A is a serving or closed box" >&2; exit 4 ;;
+  # in FastH3's machine list since 12-09 (coordinator, 00:45 and 00:51 EST): no /mnt/raid, only cpu1495/ in our lane folder
+  yyz2-d26u08) [ "${T1495:-}" = /home/smarton/fasth3-d26u08/cpu1495 ] || { echo "stage1495: on $A only into /home/smarton/fasth3-d26u08/cpu1495 (T1495)" >&2; exit 4; } ;;&
   yyz2-b20u08 | yyz2-c31u08 | yyz2-d27u08 | yyz2-c21u02 | yyz2-d30u20 | yyz2-d35u08 | yyz2-d26u02)
     echo "stage1495: $A is withdrawn (user message id 4245, 18:06 EST 12-08): nothing of ours goes there" >&2; exit 4 ;;
   yyz2-*) /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp config FastH3 machines.allowed 2> /dev/null | grep -q "\"$A\"" \
@@ -22,7 +24,7 @@ case "$A" in
   *) echo "stage1495: $A is not a Beanfield host" >&2; exit 4 ;;
 esac
 R=/home/smarton/fasth3/tt-metal; E=$R/tt-project/t1495; B=$E/bean
-D=/home/smarton/fasth3/data/t1495/$ARM; T=/mnt/raid/smarton/fasth3-t1495
+D=/home/smarton/fasth3/data/t1495/$ARM; T=${T1495:-/mnt/raid/smarton/fasth3-t1495}
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
 S=$D/stage/$A.$(date +%s)/fasth3-t1495
 mkdir -p "$S"/{bin,code/t1094,in}
@@ -32,7 +34,7 @@ cp "$R"/tt-project/t1094/*.py "$S/code/t1094/" || exit 4
 cp /home/smarton/fasth3/data/t1124/ex4-prompt.txt /home/smarton/chat-int/deploy/monitor/mode_matrix_inputs/ex4/first.jpg "$S/in/" || exit 4
 echo "$ARM" > "$S/arm"
 (cd "$S" && find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256)
-$SSH "$A" "test -d /mnt/raid/smarton && mkdir -p $T && { test ! -e $T/arm || grep -qx $ARM $T/arm; }" < /dev/null \
+$SSH "$A" "test -d $(dirname $T) && mkdir -p $T && { test ! -e $T/arm || grep -qx $ARM $T/arm; }" < /dev/null \
   || { echo "stage1495: $A not reached, no /mnt/raid/smarton there, or $T holds the other arm" >&2; exit 2; }
 push() {  # source folder, target folder on the box
   local try

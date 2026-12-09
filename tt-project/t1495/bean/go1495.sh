@@ -37,7 +37,7 @@ R=/home/smarton/fasth3/tt-metal; TTP=$R/tt-project/harness/bin/ttp; E=$R/tt-proj
 DA=/home/smarton/fasth3/data/t1495; D=$DA/$ARM; T=/mnt/raid/smarton/fasth3-t1495; ST=$D/go.state
 TSV=/home/smarton/quad/results/yyz2-803/box-status.tsv
 BUDDY=/home/smarton/tt-buddy-work/tt-project/state/free-device-boxes.json
-PREF="yyz2-d30u08 yyz2-c31u02"
+PREF="yyz2-d26u08 yyz2-d30u08 yyz2-c31u02"
 # never: the serving boxes, and the ten boxes whose owner asked for every workload to stop (user message id 4245,
 # 18:06 EST 12-08: b20u08 c28u02 c31u08 d27u08 c21u02 d30u20 b20u20 d35u08 d26u02 c28u08), until the user hands one back
 NEVER="yyz2-c28u02 yyz2-c28u08 yyz2-b20u20 yyz2-b20u08 yyz2-c31u08 yyz2-d27u08 yyz2-c21u02 yyz2-d30u20 yyz2-d35u08 yyz2-d26u02"
@@ -51,7 +51,16 @@ BOXES=${BOXES# }; [ -n "$BOXES" ] || BOXES=$PREF
 # the cores and threads of the render on a box: on yyz2-d26u02 cores 4, 5 and 36-41 are our push checks'
 # on yyz2-d35u08 cores 0-7 and every sibling thread stay free for the device jobs task 1517 sends through tt-buddy's
 # broker (coordinator's update of 10:35 PST 12-08)
-cores_of() { case "$1" in yyz2-d26u02) echo "6-31 26" ;; yyz2-d35u08) echo "8-31 24" ;; *) echo "4-31 28" ;; esac; }
+cores_of() { case "$1" in yyz2-d26u08) echo "40-63 24" ;; yyz2-d26u02) echo "6-31 26" ;; yyz2-d35u08) echo "8-31 24" ;; *) echo "4-31 28" ;; esac; }
+# yyz2-d26u08 (coordinator's updates of 00:45 and 00:51 EST 12-09): a box all projects share for device tests under
+# its ttp lock, with no /mnt/raid. The render goes into cpu1495/ inside FastH3's lane folder there (task 1594 made
+# it), on 24 threads of the highest cores (40-63), and takes no lock. Quad's and tt-buddy's rows do not gate it (they
+# read busy while tests run under the lock). It starts once our file quad-ok-<box> is in the data folder (Quad said
+# by note that a nice-19 CPU render beside its tray test is fine; the on-box watchdog is then off), or once nobody
+# holds the box's lock on two reads 30 minutes apart (the watchdog stays on). Our file stop-<box> stops it at once.
+SHARED="yyz2-d26u08"; T0=$T
+shared() { case " $SHARED " in *" $1 "*) return 0 ;; esac; return 1; }
+set_t() { T=$T0; ! shared "$1" || T=/home/smarton/fasth3-$(echo "$1" | sed 's/^yyz2-//')/cpu1495; export T1495=$T; }
 # a box whose Quad row has an until time: taken with TAKE_S or more ahead; no new forward once it is under LEAVE_S
 # ahead (a first-part forward of about 80 min then ends before the stop); the driver is stopped at once HARD_S before
 # it, its saved forwards kept (same update: the render is gone before Quad's work starts)
@@ -125,6 +134,16 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be); RO
   # a hold FastH3 itself put on the box for this task (file hold-<box> in the data folder, its text is the reason)
   [ ! -e "$DA/hold-$b" ] || { echo "held for task 1495: $(head -c 160 "$DA/hold-$b" | tr '\n' ' ')"; return; }
   if other_holds $b; then echo "arm $OTHER of this task holds it (one render a host)"; return; fi
+  if shared $b; then
+    [ ! -e "$DA/stop-$b" ] || { echo "our file stop-$b is there: left alone"; return; }
+    if [ ! -e "$DA/quad-ok-$b" ]; then
+      timeout 30 "$TTP" lock --probe $b > "$D/lock-$b.txt" 2>&1; lrc=$?
+      [ $lrc = 0 ] || { rm -f "$D/free-$b"; echo "others hold the box's lock and Quad has not said that a CPU render beside its test is fine (our file quad-ok-$b is not there): $(tail -n 1 "$D/lock-$b.txt" | cut -c1-110)"; return; }
+      f1=$(head -n 1 "$D/free-$b" 2> /dev/null | tr -dc 0-9); now=$(date +%s)
+      if [ -z "$f1" ]; then echo "$now" > "$D/free-$b"; echo "the box's lock is free: the first of two reads 30 minutes apart"; return; fi
+      [ $((now - f1)) -ge 1800 ] || { echo "the box's lock is free: waiting for the second read, 30 minutes after the first"; return; }
+    fi
+  else
   row=$(quad_row $b); [ -n "$row" ] || { echo "no row in Quad's file"; return; }
   IFS='|' read -r st un ot up <<< "$row"
   case "$row" in *"serving box"* | *"stream box"*) rm -f "$D/free-$b"; echo "Quad's row names it a serving or stream box: left alone"; return ;; esac
@@ -144,14 +163,16 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be); RO
   # tt-buddy's row has to read free too (coordinator's order of 06:46 PST 12-08): a wait, not a refusal
   case "$bl " in "ok: "*" free=True "*) ;; *) echo "tt-buddy's row does not read free: $bl"; return ;; esac
   ROWOK=1
+  fi
   timeout 60 "$TTP" occupancy $b --step test > "$D/occ-$b.txt" 2>&1 || { echo "ttp occupancy --step test: $(tail -n 1 "$D/occ-$b.txt" | cut -c1-200)"; return; }
   # the box's lock in shared mode: our push checks hold it shared on yyz2-d26u02 and run beside the render; an
   # exclusive holder (rc 75) is a wait, not a refusal
-  timeout 30 "$TTP" lock --probe --shared $b > "$D/lock-$b.txt" 2>&1; lrc=$?
+  if shared $b; then lrc=0; else timeout 30 "$TTP" lock --probe --shared $b > "$D/lock-$b.txt" 2>&1; lrc=$?; fi
   [ $lrc = 0 ] || { [ $lrc != 75 ] || ROWOK=0; echo "the box's lock is held or could not be read (rc $lrc): $(tail -n 1 "$D/lock-$b.txt" | cut -c1-160)"; return; }
   look=$(on_box $b look); lrc=$?
   [ $lrc = 0 ] || { echo "the look failed (rc $lrc): $(echo "$look" | head -n 1 | cut -c1-200)"; return; }
   echo "$look" > "$D/look-$b.txt"
+  if shared $b && [ -e "$DA/quad-ok-$b" ]; then look=$(echo "$look" | grep -e '^other FastH3 render' -e '^info: '); fi
   blocking=$(echo "$look" | grep -v -e '^info: ' -e '^$' | head -n 3 | cut -c1-200 | tr '\n' ';')
   # another render of ours there (task 1469 may hold yyz2-d30u08) is a wait, not a refusal
   case "$blocking" in *"other FastH3 render"*) ROWOK=0 ;; esac
@@ -162,11 +183,16 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be); RO
   val() { echo "$f" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -n 1; }
   [ "$(val avail)" -ge 220 ] 2> /dev/null || { echo "$(val avail) GB of memory available, 220 needed"; return; }
   [ "$(val py)" = 1 ] && { [ "$(val venv)" = 1 ] || [ "$(val uv)" = 1 ]; } || { echo "no /usr/bin/python3.10 with its venv module, and no uv"; return; }
-  [ -n "$(val raid)" ] && [ "$(val raid)" != "$(val root)" ] && [ "$(val raidmnt)" != / ] || { echo "/mnt/raid/smarton is missing or on the root disk"; return; }
+  shared $b || { [ -n "$(val raid)" ] && [ "$(val raid)" != "$(val root)" ] && [ "$(val raidmnt)" != / ]; } || { echo "/mnt/raid/smarton is missing or on the root disk"; return; }
   for c in $(val raiddisks | tr ',' ' '); do
     case ",$(val rootdisks)," in *",$c,"*) echo "/mnt/raid/smarton is on disk $c, which also holds the root file system"; return ;; esac
   done
-  [ "$(val free)" -ge 150 ] 2> /dev/null || { echo "$(val free) GB free under /mnt/raid/smarton, 150 needed"; return; }
+  if shared $b; then
+    [ "$(val rootfree)" -ge 300 ] 2> /dev/null || { echo "$(val rootfree) GB free on the box's root disk, 300 needed (the folder takes up to 100)"; return; }
+    [ "$(val load | cut -d. -f1)" -le 32 ] 2> /dev/null || { echo "load $(val load) on the box, over half its cores"; return; }
+  else
+    [ "$(val free)" -ge 150 ] 2> /dev/null || { echo "$(val free) GB free under /mnt/raid/smarton, 150 needed"; return; }
+  fi
   for c in $(val weka | tr ',' ' '); do [ "$c" -ge "${CP%-*}" ] && [ "$c" -le "${CP#*-}" ] && { echo "weka polls on core $c, inside $CP"; return; }; done
   # the cores we would take are idle now (3 s of /proc/stat on the box): a wait, not a refusal
   cu=$(on_box $b "cores $CP" | head -n 1 | cut -c1-200); echo "$cu" > "$D/cores-$b.txt"
@@ -243,10 +269,12 @@ elif has "ended.$JOB"; then
   fi
 fi
 say "box $b, job ${JOB:-none yet}, this launch: $mode"
+set_t $b
 
 # ---- 2. Quad's note, the change record, staging, the start
 if [ $mode = start ]; then
   read -r CP TH <<< "$(cores_of $b)"; KEPT="CPUs 0-3 and 32-35 and the weka cores stay free"
+  WD=1; if shared $b; then KEPT="cores 0-39 stay free"; [ ! -e "$DA/quad-ok-$b" ] || WD=0; fi
   [ $b != yyz2-d26u02 ] || KEPT="$KEPT, cores 4, 5 and 36-41 stay with FastH3's push checks"
   [ $b != yyz2-d35u08 ] || KEPT="$KEPT, cores 4-7 and every sibling thread (32-63) stay free for the device jobs FastH3 task 1517 sends through tt-buddy's broker"
   SPAN="for about 25 hours, 32 at most"; EXP=3d; [ $b != yyz2-d35u08 ] || EXP=2026-12-10
@@ -255,7 +283,11 @@ if [ $mode = start ]; then
   n=$(grep -c '^try=' "$ST" 2> /dev/null); n=${n:-0}
   JOB=bean1495$a; [ "$n" = 0 ] || JOB=bean1495${a}r$n
   verb="starts one CPU-only reference render"; [ $resume = 1 ] && verb="starts its CPU-only reference render again, from its saved forwards,"
+  if shared $b; then
+    "$TTP" note --to Quad "FastH3 task 1495 (arm $ARM) $verb on $b now: host CPUs only, $TH threads pinned to cores $CP at nice 19 and idle I/O ($KEPT), files only under $T, no chip access, no reset, no lock taken, $SPAN; its state is saved after each forward. Say stop and we stop at the saved state. $([ -e "$DA/quad-ok-$b" ] && echo "It starts on your word that a CPU render beside your tray test is fine." || echo "Nobody held the box's lock on two reads 30 minutes apart.") [Authored by AI]" > "$D/quad-$JOB.txt" 2>&1
+  else
   "$TTP" note --to Quad "FastH3 task 1495 (arm $ARM) $verb on $b now; your row for the box read free with others_device_ok yes on two reads 3 minutes apart, and tt-buddy's row read it free. It uses $TH threads on cores $CP at nice 19 and idle I/O ($KEPT), about 90 to 250 GB of RAM (the last third of the run is not measured yet), $SPAN; files only under $T (under 100 GB); no chip access, no reset, no sudo. A watcher reads your row for $b every 2 minutes: once the row no longer reads free the render is stopped at once (the driver gets TERM, within about 3 minutes of your row's write); when its until time is under $((LEAVE_S / 60)) minutes ahead, or its others_device_ok is no longer yes, it leaves once the forward it is in is saved (about 75 minutes each in the first 10 hours, an estimated 4 to 5 hours for each of the last three). We tell you when it has gone. [Authored by AI]" > "$D/quad-$JOB.txt" 2>&1
+  fi
   rc=$?; put "quad.$JOB" $rc; say "note to Quad: rc $rc"
   [ $rc = 0 ] || fail 5 "the note to Quad was not sent (rc $rc: $(tail -n 1 "$D/quad-$JOB.txt" | cut -c1-200)): nothing staged or started on $b"
   # tt-buddy's note 828041bdcd4a2c7f: CPU-only work is not registered with a broker, so tt-buddy is told before the start
@@ -268,7 +300,7 @@ if [ $mode = start ]; then
     put "change.$b" "$(tr '\n' ' ' < "$D/change-$b.txt" | cut -c1-120)"
   fi
   if ! has "staged.$b" || [ $PUSH = 1 ] || [ "${RESTAGE:-0}" = 1 ]; then
-    "$TTP" lock $b -- env PUSH_STATE=$PUSH bash "$E/bean/stage1495.sh" $ARM $b > "$D/stage-$b.log" 2>&1; rc=$?
+    $(shared $b || echo "$TTP lock $b --") env PUSH_STATE=$PUSH bash "$E/bean/stage1495.sh" $ARM $b > "$D/stage-$b.log" 2>&1; rc=$?
     say "staging (state pushed: $PUSH): rc $rc: $(tail -n 2 "$D/stage-$b.log" | cut -c1-300 | tr '\n' ' ')"
     [ $rc = 0 ] || fail 5 "staging on $b failed (rc $rc): $(tail -n 1 "$D/stage-$b.log" | cut -c1-300)"
     put "staged.$b" "$(pst)"
@@ -277,7 +309,7 @@ if [ $mode = start ]; then
   rm -f "$D/LEAVE-REQUEST" "$D/STOP.sent" "$D/STOP-NOW" "$D/STOP-NOW.sent"
   put try $JOB
   rsh $b "rm -f $T/STOP $T/STOP-NOW; mkdir -p $T/detach" || fail 5 "$b did not answer just before the start of $JOB"
-  "$TTP" detach --remote $b --dir $T/detach $JOB -- env ARM=$ARM CPUS=$CP THREADS=$TH SLICE=${SLICE:-0} SPLIT=${SPLIT:-0} bash $T/bin/job1495.sh > "$D/start-$JOB.log" 2>&1; rc=$?
+  "$TTP" detach --remote $b --dir $T/detach $JOB -- env T1495=$T WATCHDOG=$WD ARM=$ARM CPUS=$CP THREADS=$TH SLICE=${SLICE:-0} SPLIT=${SPLIT:-0} bash $T/bin/job1495.sh > "$D/start-$JOB.log" 2>&1; rc=$?
   say "render start ($JOB): rc $rc: $(tail -n 3 "$D/start-$JOB.log" | cut -c1-300 | tr '\n' ' ')"
   [ $rc = 0 ] || fail 5 "the start of $JOB on $b failed (rc $rc): $(tail -n 1 "$D/start-$JOB.log" | cut -c1-300)"
   put job $JOB; put started "$(pst) $b $JOB"; put "cores.$JOB" "$TH threads on cores $CP"
@@ -292,6 +324,7 @@ fi
 guard() {
   local row st un ot up u why w hard
   while sleep "${GUARD_S:-120}"; do
+    if [ -e "$DA/stop-$b" ] && [ ! -e "$D/STOP-NOW" ]; then touch "$D/STOP-NOW"; say "guard: our file stop-$b is there: the driver is stopped at once, its saved forwards kept"; fi
     if [ -e "$D/STOP-NOW" ] && [ ! -e "$D/STOP-NOW.sent" ] && rsh $b "echo 'asked by hand on blx04' > $T/STOP-NOW"; then
       touch "$D/STOP-NOW.sent"; say "guard: STOP-NOW passed to $b: the job stops its driver at once"
     fi
@@ -301,7 +334,7 @@ guard() {
     if [ ! -e "$D/LEAVE-REQUEST" ]; then
       timeout 60 "$TTP" occupancy $b --should-stop bean1495$a > /dev/null 2>&1 && why="ttp occupancy $b --should-stop bean1495$a said stop"
     fi
-    row=$(quad_row $b)
+    row=$(quad_row $b); ! shared $b || row=
     if [ -n "$row" ]; then
       IFS='|' read -r st un ot up <<< "$row"
       case "$row" in *"serving box"* | *"stream box"*) st="a serving or stream box now ($(echo "$st" | cut -c1-40))" ;; esac

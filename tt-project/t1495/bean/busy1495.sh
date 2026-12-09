@@ -12,7 +12,7 @@
 # Lines that only inform (prefix "info:"): our scoring (fasth3-score), the broker's validator, a checks run of ours
 # (a process of /mnt/raid/smarton/fasth3-checks or with a ttp-check.* folder as cwd: push checks spilled to the box).
 #   ssh BOX bash -s -- cores 6-31 < busy1495.sh   one line: how busy those CPUs are over 3 s
-T=/mnt/raid/smarton/fasth3-t1495; MODE=${1:-look}
+T=${T1495:-/mnt/raid/smarton/fasth3-t1495}; MODE=${1:-look}
 if [ "$MODE" = facts ]; then
   # memory, tools, the disk under /mnt/raid/smarton against the root disk, the cores weka polls on
   disks() { lsblk -nslo NAME,TYPE "$1" 2> /dev/null | awk '$2 == "disk" {print $1}' | sort -u | tr '\n' ',' | sed 's/,$//'; }
@@ -24,6 +24,7 @@ if [ "$MODE" = facts ]; then
     "raid=$raid raidmnt=$(df --output=target /mnt/raid/smarton 2> /dev/null | tail -n 1) root=$root" \
     "raiddisks=$(disks "$raid") rootdisks=$(disks "$root")" \
     "free=$(df -BG --output=avail /mnt/raid/smarton 2> /dev/null | tail -n 1 | tr -dc 0-9)" \
+    "rootfree=$(df -BG --output=avail / | tail -n 1 | tr -dc 0-9)" \
     "weka=$(ps -eo psr,pcpu,comm | awk '$3 ~ /weka/ && $2 > 20 {print $1}' | sort -un | tr '\n' ',' | sed 's/,$//')"
   echo "--- lsblk"; lsblk -o NAME,SIZE,TYPE,MOUNTPOINT 2> /dev/null | head -n 40
   echo "--- df"; df -h /mnt/raid/smarton / 2> /dev/null

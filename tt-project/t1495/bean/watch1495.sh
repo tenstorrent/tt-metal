@@ -17,7 +17,7 @@
 set -uo pipefail
 ARM=${1:?arm}; b=${2:?box}; JOB=${3:?job}
 R=/home/smarton/fasth3/tt-metal; TTP=$R/tt-project/harness/bin/ttp
-D=/home/smarton/fasth3/data/t1495/$ARM; T=/mnt/raid/smarton/fasth3-t1495; O=$T/out-$ARM; ST=$D/go.state
+D=/home/smarton/fasth3/data/t1495/$ARM; T=${T1495:-/mnt/raid/smarton/fasth3-t1495}; O=$T/out-$ARM; ST=$D/go.state
 NF=${NF:-243}; EVERY=${EVERY:-300}
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
 pst() { TZ=America/Los_Angeles date +'%m-%d %H:%M PST'; }
@@ -75,7 +75,7 @@ say "watcher start: $b, job $JOB"
 dead=0; silent=; w=${FIRST:-60}
 while :; do
   sleep "$w"; w=$EVERY
-  st=$(rsh "bash $T/bin/boxstat1495.sh $ARM $JOB" 2> /dev/null); rc=$?
+  st=$(rsh "T1495=$T bash $T/bin/boxstat1495.sh $ARM $JOB" 2> /dev/null); rc=$?
   if [ $rc != 0 ] || ! echo "$st" | grep -q '^sig:'; then
     [ -n "$silent" ] || { silent=$(pst); say "$b does not answer (ssh rc $rc); the render goes on by itself"; }
     old=$(head -n 1 "$D/progress" 2> /dev/null | sed 's/; no answer since .*//; s/; read [^;]*$//')

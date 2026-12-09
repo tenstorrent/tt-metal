@@ -23,7 +23,8 @@
 # once, the forward under way is lost | 77 over the time limit, state saved.
 set -uo pipefail
 T=${T1495:-/mnt/raid/smarton/fasth3-t1495}
-case "$T" in /mnt/raid/smarton/fasth3-t1495 | /tmp/*) ;; *) echo "job1495: folder $T is not allowed"; exit 6 ;; esac
+export T1495=$T  # the watchdog reads it
+case "$T" in /mnt/raid/smarton/fasth3-t1495 | /home/smarton/fasth3-d26u08/cpu1495 | /tmp/*) ;; *) echo "job1495: folder $T is not allowed"; exit 6 ;; esac
 ARM=${ARM:-}; CPUS=${CPUS:-4-31}; THREADS=${THREADS:-28}; SLICE=${SLICE:-0}; SPLIT=${SPLIT:-0}
 LIMIT_S=${LIMIT_S:-115200}; NF=${NF:-243}; POLL=${POLL:-10}; NEED_GB=${NEED_GB:-220}; WATCHDOG=${WATCHDOG:-1}
 PY=${PY:-$T/venv/bin/python}; DRV=$T/code/ref1495.py; M=$T/models; OUT=$T/out-$ARM
@@ -40,7 +41,8 @@ case "$THREADS$SLICE$LIMIT_S$NF$POLL$NEED_GB" in *[!0-9]* | "") say "THREADS, SL
 for part in $(echo "$CPUS" | tr ',' ' '); do  # never CPUs 0-3 or 32-35
   lo=${part%-*}; hi=${part#*-}
   case "$lo$hi" in *[!0-9]* | "") say "CPUS=$CPUS is not readable"; exit 6 ;; esac
-  [ "$lo" -ge 4 ] && [ "$hi" -le 31 ] && [ "$lo" -le "$hi" ] || { say "CPUS=$CPUS: cores 4-31 only"; exit 6; }
+  # yyz2-d26u08, shared with every project: the highest cores (coordinator, 00:45 EST 12-09)
+  { { [ "$lo" -ge 4 ] && [ "$hi" -le 31 ]; } || { [ "$T" = /home/smarton/fasth3-d26u08/cpu1495 ] && [ "$lo" -ge 40 ] && [ "$hi" -le 63 ]; }; } && [ "$lo" -le "$hi" ] || { say "CPUS=$CPUS: cores 4-31 only"; exit 6; }
 done
 [ -d "$T" ] && cd "$T" || { say "no folder $T"; exit 6; }
 [ ! -e "$T/arm" ] || grep -qx "$ARM" "$T/arm" || { say "$T was staged for arm $(head -c 20 "$T/arm"), not $ARM"; exit 6; }

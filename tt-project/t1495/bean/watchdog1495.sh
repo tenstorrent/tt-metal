@@ -6,7 +6,7 @@
 # with the same pid at two looks 30 s apart, it writes the stop file <T>/STOP with the line it saw: job1495.sh then
 # ends once the forward under way is saved (exit 75), and the stop file keeps a new start off until go1495.sh takes
 # it away after its own checks.
-T=/mnt/raid/smarton/fasth3-t1495; P=${1:?pid}; last=
+T=${T1495:-/mnt/raid/smarton/fasth3-t1495}; P=${1:?pid}; last=
 say() { echo "[watchdog $(TZ=America/Los_Angeles date +'%m-%d %H:%M:%S PST')] $*"; }
 mine() { grep -q job1495.sh "/proc/$P/cmdline" 2> /dev/null; }
 ask() { [ -e $T/STOP ] || { echo "watchdog on $(hostname -s): $1" > $T/STOP; say "stop file written, the job ends once the forward under way is saved: $1"; }; }

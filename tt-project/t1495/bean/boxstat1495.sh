@@ -7,7 +7,7 @@
 # fwd:     one line a kept forward, from the job logs: "fwd: p1 1/8: 4165.2 s (p1-fwd-0.json)"
 # stopwhy: the stop file's line | log: the job log's last line | run: the driver log's last line
 # err:     the first error line of the job log, else of the driver log (only when the job ended with a code other than 0)
-T=/mnt/raid/smarton/fasth3-t1495; ARM=${1:?arm}; JOB=${2:?job}; O=$T/out-$ARM; L=$T/detach/$JOB.log
+T=${T1495:-/mnt/raid/smarton/fasth3-t1495}; ARM=${1:?arm}; JOB=${2:?job}; O=$T/out-$ARM; L=$T/detach/$JOB.log
 cnt() { ls "$O" 2> /dev/null | grep -c "^$1-fwd-[0-9][0-9]*\.json$"; }
 fwds=$(grep -h '\] forward p[12] ' $T/detach/*.log 2> /dev/null | sed 's/.*\] forward /fwd: /' | awk '!seen[$0]++')
 last=$(echo "$fwds" | tail -n 1 | sed -n 's/^fwd: p[12] [0-9]*\/[0-9]*: \([0-9.]*\) s.*/\1/p')

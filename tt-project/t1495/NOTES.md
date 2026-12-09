@@ -381,3 +381,46 @@ Exact next step: unchanged. Wait probe `bash tt-project/t1495/bean/wake1495.sh`;
 `clean1495.sh W`, end notes to Quad. EXIT 7 -> launch again; EXIT 8 -> tail of W/go.log; EXIT 143 or a chain gone
 after a reboot -> launch both again with the lines above (a new detach name each time).
 Budget: about $15 of the task's $70 is left at the end of this run; the reading run after a clip needs most of it.
+
+## Run 6029 (01:10 EST 12-09): yyz2-d26u08 and yyz2-c21u08 added, Quad asked, chains relaunched
+
+Orders: coordinator's updates of 00:45 and 00:51 EST 12-09 (message ids 4346 and 3618): do not wait on one host;
+the next waiting render goes to the host CPUs of yyz2-d26u08, 24 threads on the highest cores at nice 19, into
+`cpu1495/` inside the lane folder task 1594 made there, and only once the box's lock is free or Quad says by note
+that a nice-19 CPU render beside its tray test is fine.
+
+- State: 0 clips, 0 saved forwards. Both chains wait, model-free: detach `go1495wl` (arm W, FIND_S=172800 = 48 h
+  from 22:02 PST 12-08) and `go1495nf` (arm N, FIND_S=259200 WAITW_S=172800), both of run 6029, launch lines as in
+  "Launch line (arm W)". The old ones (go1495wk, go1495ne of run 5923) were stopped with `ttp detach --stop`.
+- Host list now (machines.allowed at launch): yyz2-d26u08, yyz2-d30u08, yyz2-c31u02, yyz2-c21u08. First read at
+  22:02 PST: Quad's rows busy on d30u08, c31u02 and c21u08; on d26u08 others hold the lock (Quad task 15456).
+- yyz2-d26u08 (host bh-glx-803-d26u08) is a box all projects share for device tests under its ttp lock: 64 threads,
+  no /mnt/raid, root disk 417 GB free, about 500 GB memory available, weka polls on cores 1 and 2. What the scripts
+  do for it (`SHARED` in go1495.sh):
+  - folder `/home/smarton/fasth3-d26u08/cpu1495` (`set_t`, passed on as `T1495`; job1495.sh, stage1495.sh,
+    watch1495.sh, boxstat1495.sh, busy1495.sh and watchdog1495.sh read `T1495`, default unchanged);
+  - cores 40-63, 24 threads (`cores_of`; job1495.sh allows 40-63 only with that folder), nice 19, idle I/O;
+  - no box lock taken for the staging, Quad's and tt-buddy's rows do not gate it and the guard does not stop on
+    Quad's row there;
+  - gate (check_box): it starts only when our file `/home/smarton/fasth3/data/t1495/quad-ok-yyz2-d26u08` is there
+    (Quad's yes; the on-box watchdog is then off, WATCHDOG=0), or when `ttp lock --probe yyz2-d26u08` reads free on
+    two reads 30 minutes apart (watchdog on: a tray-test sign stops it at the next saved forward); plus root disk
+    300 GB free, load at most 32, memory 220 GB, cores 40-63 quiet, no other FastH3 render;
+  - stop: `touch /home/smarton/fasth3/data/t1495/stop-yyz2-d26u08` (the guard stops the driver at once, saved
+    forwards kept; while the file is there the box is not taken again).
+- Quad was asked at 01:04 EST (note 05f08e9eb222c772: host, cores, nice, folder, "say stop and we stop at the saved
+  state"). On Quad's yes: `touch /home/smarton/fasth3/data/t1495/quad-ok-yyz2-d26u08`; the chain reads it within
+  4 minutes, tells Quad at the start and needs no relaunch. On a no: nothing to do (the lock gate stays).
+- Light files staged at nice 19 at 01:08 EST: 17 files, arm W, under 1 MB (stage1495.sh no longer lists
+  yyz2-d26u08 as closed; it takes it only with `T1495` set to that folder). Machine change #8478 (undo
+  `ssh yyz2-d26u08 rm -rf /home/smarton/fasth3-d26u08/cpu1495`, expires in 4 days; W/go.state has
+  `change.yyz2-d26u08`, so the chain records no second one). #8178 (yyz2-d30u08) is still open.
+- Not done: clean1495.sh still refuses yyz2-d26u08 and knows only /mnt/raid/smarton/fasth3-t1495. To clean that
+  box: check that no process of ours runs there, run the ledger's undo command, `ttp machines change close 8478`.
+- At 21:56 PST the daemon started the lost resumable jobs go1495wj and go1495nd again; each ended with rc 3 (a
+  chain ran already): the "loop: launch 1 ended with rc 3" lines in both go.log files are theirs, nothing else.
+
+Exact next step: unchanged. Wait probe `bash tt-project/t1495/bean/wake1495.sh`; by marker under
+/home/smarton/fasth3/data/t1495/W: P1-FRAMES -> interim rows, CLIP -> rows and look, outcome by Addendum 18,
+clean-up, end notes to Quad. EXIT 7 -> launch again; EXIT 8 -> tail of W/go.log; EXIT 143 or a chain gone after a
+reboot -> launch both again (a new detach name each time).
