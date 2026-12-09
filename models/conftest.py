@@ -44,10 +44,8 @@ def imagenet_sample_image():
 
 
 @pytest.fixture
-def imagenet_sample_input_normalized():
+def imagenet_sample_input_normalized(imagenet_sample_image):
     # What torchvision / timm ImageNet checkpoints are trained on: resize 256, center crop 224, mean/std normalization.
-    path = "models/sample_data/ILSVRC2012_val_00048736.JPEG"
-    im = Image.open(path).convert("RGB")
     preprocess = transforms.Compose(
         [
             transforms.Resize(256),
@@ -56,7 +54,7 @@ def imagenet_sample_input_normalized():
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ]
     )
-    return preprocess(im).unsqueeze(0)
+    return preprocess(imagenet_sample_image).unsqueeze(0)
 
 
 @pytest.fixture
