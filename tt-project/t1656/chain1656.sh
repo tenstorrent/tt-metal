@@ -23,6 +23,9 @@
 # The staged Python is a commit of the code worktree X (X1656, default /home/smarton/fasth3/data/t1656/exp): its HEAD,
 # or SHA1656=<commit>; never uncommitted edits. It lands on the lane as t1656/tree-<12 hex>, a copy of the lane's
 # tree-a29b7b89691c brought to that commit by checksum; the commit is in every job line and clip record.
+# INPLACE1656=1 (default off): the frames stay on the lane. A clip stage then packs nothing and fetches only the small
+# files (mp4, latent rows, sound, records), and pic runs rows1656.sh in place on this lane (ROWS1656_LANE=<lane>: the
+# tools run there under the lane's lock, see rows1656.sh), a pair again while its exit is 7 (a hold ran out).
 # No reset, no chip write, no sudo. Usage:
 #   BOX1656=<lane> [ARM1656=<arm>] ttp detach <name> --idle-ok "waits on the lane lock" -- <this file> <stage>...
 # Dry run (no ssh, no lock, no job; prints each stage's labels, plan and env files, and runs the local checks):
@@ -33,6 +36,7 @@ D=${T1656_ROOT:-/home/smarton/fasth3/data/t1656}; CC=$D/chain
 X=${X1656:-/home/smarton/fasth3/data/t1656/exp}
 HERE=$(cd "$(dirname "$0")" && pwd); SELF=$HERE/chain1656.sh
 DRY=${DRY1656:-}; [ "$DRY" = 1 ] || DRY=
+INPLACE=${INPLACE1656:-}; [ "$INPLACE" = 1 ] || INPLACE=
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 RS=(nice -n 19 rsync -a --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH")
 CE=ex4s-n243-f6-e; CA=mos-n243-f6-t
@@ -267,6 +271,10 @@ packfetch() {  # packfetch <stage> <case> <seeds a,b,c> <label>...: pack under t
   local st=$1 cs=$2 seeds=$3 n=0 l labels=; shift 3
   for l in "$@"; do [ -s $D/out/$l/results.jsonl ] && labels="$labels $l"; done
   [ -n "$labels" ] || { say "$st: no label with a record: nothing to pack"; return 1; }
+  if [ -n "$INPLACE" ]; then  # the frames stay on the lane: no pack, the small files only
+    FETCH1656_SMALL=1 bash $HERE/fetch1656.sh clips $cs $seeds $labels > $C/fetchclips-$st.log 2>&1 || say "$st: fetch not whole: $(grep -a FAILED $C/fetchclips-$st.log | tail -n 2 | tr '\n' ' ' | cut -c1-240)"
+    say "$st: clips and latent rows are in $D/out, the frames stay on $BOX ($labels )"; return 0
+  fi
   # whole = the PACK_END line is there (rc=1 with it: a clip was missing, the rest is packed)
   until { locked $C/pack-$st.log timeout -s TERM 560 $SSH -n $BOX "timeout -s TERM 520 nice -n 19 ionice -c3 bash $Q/pack1656.sh $cs $seeds $labels"; grep -q '^PACK_END' $C/pack-$st.log; }; do
     n=$((n + 1)); [ $n -ge 4 ] && { say "$st: pack not whole after $n tries: $(grep -a . $C/pack-$st.log | tail -n 1 | cut -c1-200)"; return 1; }
@@ -305,7 +313,7 @@ spike() {
   [ $rc = 0 ]
 }
 pic() {  # the picture rows of every pair of the stages done on this lane; rows1656.sh is another helper's file
-  local f cs line base x arm s seeds seen=" "
+  local f cs line base x arm s seeds seen=" " rc n
   [ -e $HERE/rows1656.sh ] || { say "pic: $HERE/rows1656.sh is not there: no picture rows made"; return 0; }
   for f in $C/LABELS-*; do
     [ -s $f ] || continue
@@ -317,10 +325,20 @@ pic() {  # the picture rows of every pair of the stages done on this lane; rows1
       seen="$seen$arm:$base "
       seeds=
       for s in 44 42 43 46 47 48; do  # the seeds both arms have frames of
+        if [ -n "$INPLACE" ]; then  # the frames are on the lane (rows1656.sh checks them there): the seeds with both records here
+          [ -s $D/out/$arm/$arm-$cs-s$s.json ] && [ -s $D/out/$base/$base-$cs-s$s.json ] && seeds="$seeds $s"; continue
+        fi
         [ -s $D/out/$arm/frames/$arm-$cs-s$s.yuv ] && [ -s $D/out/$base/frames/$base-$cs-s$s.yuv ] && seeds="$seeds $s"
       done
       [ -n "$seeds" ] || { say "pic: $arm and $base share no seed with frames on this host: skipped"; continue; }
-      [ -z "$DRY" ] || { say "DRY pic: T1656_SEEDS=\"${seeds# }\" rows1656.sh $arm $base $cs"; continue; }
+      [ -z "$DRY" ] || { say "DRY pic: ${INPLACE:+ROWS1656_LANE=$BOX }T1656_SEEDS=\"${seeds# }\" rows1656.sh $arm $base $cs"; continue; }
+      if [ -n "$INPLACE" ]; then
+        rc=7; n=0
+        while [ $rc = 7 ] && [ $n -lt 6 ]; do
+          n=$((n + 1)); ROWS1656_LANE=$BOX T1656_SEEDS="${seeds# }" bash $HERE/rows1656.sh $arm $base $cs >> $C/rows-$arm.log 2>&1 < /dev/null; rc=$?
+        done
+        say "pic: in place on $BOX, rows1656.sh $arm $base $cs (seeds${seeds}) rc=$rc after $n runs ($C/rows-$arm.log)"; continue
+      fi
       T1656_SEEDS="${seeds# }" bash $HERE/rows1656.sh $arm $base $cs > $C/rows-$arm.log 2>&1 < /dev/null
       say "pic: rows1656.sh $arm $base $cs (seeds${seeds}) rc=$? ($C/rows-$arm.log)"
     done

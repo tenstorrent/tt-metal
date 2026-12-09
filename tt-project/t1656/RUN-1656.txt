@@ -15,6 +15,9 @@ LAUNCH LINES (one chain a lane at a time; a second one on the same lane is refus
   BOX1656=yyz2-c21u08 ARM1656=ff1 ttp detach e1656 --idle-ok "waits on the lane lock" -- tt-project/t1656/chain1656.sh e1 e2 a1 a2 pic
   #    a second arm (its base is rendered again in its own jobs, label fl1656e2-base / fl1656a2-base):
   BOX1656=yyz2-c21u08 ARM1656=fac ttp detach e1656b --idle-ok "waits on the lane lock" -- tt-project/t1656/chain1656.sh e3 e4 a3 a4 pic
+  # frames kept on the lane (slow tunnel): INPLACE1656=1 before any chain line = no pack, only the small files are
+  # fetched, pic runs the rows in place on the lane under its lock. One pair by hand (exit 7 = run it again):
+  #   ttp detach <name> --idle-ok "waits on the lane lock" -- tt-project/t1656/rowslane1656.sh <lane> <ARM> <BASE> <case>
 Stages: s | c1 (base fac) | c2 (wide ff1) | c3 (qkv) | t (base, other lane) | e1 e2 e3 e4 | a1 a2 a3 a4 | pic.
 Stage 1/3 of a cell = seeds 44 42 43, stage 2/4 = seeds 46 47 48, each job with its own warm clip; both fill the same
 labels. Stages run in the order given; a stage that fails ends the chain (CHAIN_FAIL), so `s` is best launched alone.

@@ -17,8 +17,19 @@
 #      T1656_HOST (yyz2-c31u02), T1656_RD (/mnt/raid/smarton/fasth3-t1656), T1656_CPUS (56-63: keep 8 CPUs, the x264
 #      export depends on the count), ROWS1656_PAR (5 rsync connections), ROWS1656_MAX (10800 s for the job).
 # Every ssh and rsync runs under `ttp lock --shared <host>` with a timeout of at most 280 s (the route of task 1647's
-# cpu1647.sh). Log: <root>/rows1656/<ARM>-vs-<BASE>/rows.log. On the CPU host only /mnt/raid/smarton/fasth3-t1656 is
+# cpu1647.sh). Log: <root>/rows1656/<ARM>-vs-<BASE>/rows.log (in place on a lane: <ARM>-vs-<BASE>.lane/). On the CPU host only /mnt/raid/smarton/fasth3-t1656 is
 # written: tools/, data/out/<label>/, data/view/, data/post/, run/ (<pair>.log, .pid, .DONE, .FAILED).
+# In place on a lane (default off): ROWS1656_LANE=<yyz2-c21u08|yyz2-d30u08> rows1656.sh <ARM> <BASE> <case>, or
+# rowslane1656.sh <lane> <ARM> <BASE> <case>. The host is then the lane and the remote folder its
+# /mnt/raid/smarton/fasth3-t1656 (the only folder written there). The frames are not sent: the lane's own
+# <lane folder>/t1656/out/<label>/frames/<clip>.yuv (else pack/<clip>.yuv.zst + .sha256) is linked into data/out and
+# checked there, its latent rows (.rows.npy) and sound are linked too; only the records go from blx04. Python: $T1656_PY, else the checks venv, else the lane's own
+# venv (it must import numpy, scipy, PIL, cv2). ffmpeg: $T1656_FFMPEG, else the cache path, else
+# /mnt/raid/smarton/fasth3-t1656/ffmpeg/bin, staged from yyz2-c31u02 through <root>/rows1656/ffmpeg on blx04 when it
+# is not there. The job runs only while the lane's exclusive lock is held (`ttp occupancy <lane> --step test` first:
+# 75 = stay off, exit 75); one hold is at most ROWS1656_HOLD (540) s: a job not done by then is stopped by the --stop
+# path and the exit is 7 = run the same command again (qual1656.sh skips what it has). The outputs come back after
+# the lock is released: the table and tool outputs, then the look pages (PNG), then the videos.
 set -u
 H=$(cd "$(dirname "$0")" && pwd)
 SEEDS=${T1656_SEEDS:-44 42 43}
@@ -57,16 +68,22 @@ HOST=${T1656_HOST:-yyz2-c31u02}; RD=${T1656_RD:-/mnt/raid/smarton/fasth3-t1656}
 ROOT=${T1656_ROOT:-/home/smarton/fasth3/data/t1656}
 SSH=$P/harness/bin/ssh; TTP=$P/harness/bin/ttp
 NPAR=${ROWS1656_PAR:-5}; MAX=${ROWS1656_MAX:-10800}
+LANE=${ROWS1656_LANE:-}; HELD=${ROWS1656_HELD:-}; HOLD=${ROWS1656_HOLD:-540}; RT=120; POLL=60
+if [ -n "$LANE" ]; then   # in place on a lane (see the head); HELD = this is the part that runs under the lane's lock
+    case $LANE in yyz2-c21u08|yyz2-d30u08) ;; *) echo "ROWS1656_LANE: yyz2-c21u08 or yyz2-d30u08, not $LANE"; exit 2 ;; esac
+    HOST=$LANE; RD=/mnt/raid/smarton/fasth3-t1656; LT=/mnt/raid/smarton/fasth3-${LANE#yyz2-}
+    [ -z "$HELD" ] || { RT=40; POLL=20; }
+else HELD=; fi
 MODE=run; [ "${1:-}" = --stop ] && { MODE=stop; shift; }
 [ $# -ge 2 ] && [[ $1 =~ $LAB ]] && [[ $2 =~ $LAB ]] && [ "$1" != "$2" ] || { sed -n '2,5p' "$0"; exit 2; }
 ARM=$1; BASE=$2; PAIR=$ARM-vs-$BASE; TAB=$ROOT/post/QUAL-$PAIR.txt
 [[ $SEEDS =~ ^[0-9]+(\ [0-9]+)*$ ]] || { echo "T1656_SEEDS: seeds with one space between, not '$SEEDS'"; exit 2; }
 [[ $RD =~ ^/mnt/raid/smarton/[A-Za-z0-9._-]+$ ]] || { echo "T1656_RD: a folder under /mnt/raid/smarton, not $RD"; exit 2; }
-ST=$ROOT/rows1656/$PAIR; LOG=$ST/rows.log
+ST=$ROOT/rows1656/$PAIR${LANE:+.lane}; LOG=$ST/rows.log   # in place: a state folder of its own
 mkdir -p "$ST" "$ROOT/post" || exit 3
 say() { echo "$(TZ=America/Toronto date '+%F %T') rows1656 $PAIR: $*" | tee -a "$LOG"; }
-lk() { "$TTP" lock --shared "$HOST" -- "$@"; }
-rsh() { lk timeout 120 "$SSH" -n -o BatchMode=yes -o ConnectTimeout=15 "$HOST" "$@"; }
+lk() { if [ -n "$HELD" ]; then "$@"; else "$TTP" lock --shared "$HOST" -- "$@"; fi; }   # HELD: our own lock is held
+rsh() { lk timeout $RT "$SSH" -n -o BatchMode=yes -o ConnectTimeout=15 "$HOST" "$@"; }
 rs() { lk timeout 280 nice -n 19 rsync -aL --partial-dir=.part --rsync-path="nice -n 19 rsync" -e "$SSH -o BatchMode=yes -o ConnectTimeout=15" "$@"; }
 try() { local n=$1 i r; shift; for i in $(seq "$n"); do "$@" && return 0; r=$?; say "try $i of $n rc $r: ${*: -2}"; sleep 20; done; return 1; }
 split() {   # <list of "bytes path"> <prefix>: $NPAR lists of about equal bytes (largest first, each to the lightest list)
@@ -93,7 +110,23 @@ complete() {   # the table lists these seeds, nothing failed, every seed has its
 }
 [ -z "${ROWS1656_FORCE:-}" ] && complete && { say "already there (seeds $SEEDS): $TAB"; exit 0; }
 T0=$SECONDS
-say "start: $CASE, seeds $SEEDS, host $HOST:$RD"
+say "start: $CASE, seeds $SEEDS, host $HOST:$RD${LANE:+, in place on the lane}${HELD:+, under the lock of the lane}"
+ffstage() {   # in place: yyz2-c31u02's ffmpeg (wrappers, binaries, their libraries) -> $ROOT/rows1656/ffmpeg -> the lane
+    local c=$ROOT/rows1656/ffmpeg src=/mnt/raid/smarton/ttproject-cache/ffmpeg got
+    if ! [ -s "$c.ok" ]; then
+        got=$(HOST=yyz2-c31u02 try 3 rsh "cd $src && find bin lib \\( -type f -o -type l \\) -printf '%s %p\n'; echo 0 LISTED") && [[ $got == *LISTED* ]] || { say "no ffmpeg listing from yyz2-c31u02"; return 1; }
+        grep -v ' LISTED$' <<< "$got" > "$ST/ffget"
+        [ "$(awk '{ b += $1 } END { print int(b / 1e6) }' "$ST/ffget")" -lt 300 ] || { say "the ffmpeg on yyz2-c31u02 is over 300 MB: not copied"; return 1; }
+        mkdir -p "$c"; split "$ST/ffget" "$ST/ffget"
+        HOST=yyz2-c31u02 par "$ST/ffget" --zc=zstd --zl=6 "yyz2-c31u02:$src/" "$c/" || { say "ffmpeg not fetched from yyz2-c31u02"; return 1; }
+        cp "$ST/ffget" "$c.ok"
+    fi
+    (cd "$c" && find bin lib -type f -printf '%s %p\n') > "$ST/ffput"; split "$ST/ffput" "$ST/ffput"
+    par "$ST/ffput" --zc=zstd --zl=6 "$c/" "$HOST:$RD/ffmpeg/" || { say "ffmpeg not sent to $HOST"; return 1; }
+    try 3 rsh "$RD/ffmpeg/bin/ffmpeg -version > /dev/null 2>&1 && $RD/ffmpeg/bin/ffprobe -version > /dev/null 2>&1" || { say "the ffmpeg sent to $HOST does not run there"; return 1; }
+    say "ffmpeg staged, $(awk '{ b += $1 } END { printf "%d MB", b / 1e6 }' "$ST/ffput"): $HOST:$RD/ffmpeg"
+}
+stage() {   # steps 1 to 3
 
 # 1. what to send: per clip the record, the latent rows, the sound, and the frames (packed when a pack is there)
 : > "$ST/small"; : > "$ST/pack"; : > "$ST/yuv"; miss=""
@@ -104,9 +137,11 @@ for l in "$ARM" "$BASE"; do
         b=$l-$CASE-s$s
         [ -s "$d/$b.json" ] || miss="$miss $l/$b.json"
         for f in $b.json $b.rows.npy frames/$b.audio.npy; do
+            [ -z "$LANE" ] || [ "$f" = "$b.json" ] || continue   # in place: the lane's own latent rows and sound are linked there
             if [ -s "$d/$f" ]; then echo "$(sz "$d/$f") $l/$f" >> "$ST/small"; else say "not there, its first-pass row will be n/a: $l/$f"; fi
         done
-        if [ -s "$d/pack/$b.yuv.zst" ]; then
+        if [ -n "$LANE" ]; then :   # the frames stay on the lane: linked and checked there (the end of step 3)
+        elif [ -s "$d/pack/$b.yuv.zst" ]; then
             echo "$(sz "$d/pack/$b.yuv.zst") $l/pack/$b.yuv.zst" >> "$ST/pack"
         elif [ -s "$d/frames/$b.yuv" ]; then
             echo "$(sz "$d/frames/$b.yuv") $l/frames/$b.yuv" >> "$ST/yuv"
@@ -142,13 +177,38 @@ if [ -s "$ST/yuv" ]; then   # no pack: the frames themselves, compressed on the 
     split "$ST/yuv" "$ST/sendy"; par "$ST/sendy" --zc=zstd --zl=3 "$ROOT/out/" "$HOST:$RD/data/out/" || { say "frames not sent"; exit 4; }
 fi
 say "sent in $((SECONDS - t))s: $(awk '{ b += $1 } END { printf "%d MB packed", b / 1e6 }' "$ST/packsend"), $(awk '{ b += $1 } END { printf "%d MB frames", b / 1e6 }' "$ST/yuv"), $(wc -l < "$ST/small") small files"
+[ -n "$LANE" ] || return 0
+# in place: link the lane's own frames (else its pack), pick the python and the ffmpeg, check the CPUs
+local q="" l s n p want=0
+for l in "$ARM" "$BASE"; do for s in $SEEDS; do q="$q $l/$l-$CASE-s$s"; done; done
+for p in ${CPUS//,/ }; do want=$((want + ${p#*-} - ${p%-*} + 1)); done
+out=$(try 3 rsh "cd $RD/data/out && for c in $q; do l=\${c%%/*}; b=\${c#*/}; s=$LT/t1656/out/\$l; mkdir -p \$l/frames \$l/pack
+    for f in \$b.rows.npy frames/\$b.audio.npy; do if [ -s \$s/\$f ]; then ln -sfn \$s/\$f \$l/\$f; else echo NOTTHERE \$l/\$f; fi; done
+    if [ -s \$s/frames/\$b.yuv ]; then ln -sfn \$s/frames/\$b.yuv \$l/frames/\$b.yuv
+    elif [ -s \$s/pack/\$b.yuv.zst ] && [ -s \$s/pack/\$b.yuv.sha256 ]; then ln -sfn \$s/pack/\$b.yuv.zst \$l/pack/\$b.yuv.zst; ln -sfn \$s/pack/\$b.yuv.sha256 \$l/pack/\$b.yuv.sha256
+    else echo MISSING \$c; fi; done
+    for p in ${T1656_PY:-/mnt/raid/smarton/fasth3-checks/venv/bin/python} $LT/venv/bin/python; do nice -n 19 \$p -c 'import numpy, scipy, PIL, cv2' 2> /dev/null && { echo PY \$p; break; }; done
+    for d in ${T1656_FFMPEG:-/mnt/raid/smarton/ttproject-cache/ffmpeg/bin} $RD/ffmpeg/bin; do \$d/ffmpeg -version > /dev/null 2>&1 && \$d/ffprobe -version > /dev/null 2>&1 && { echo FF \$d; break; }; done
+    echo CPUS \$(taskset -c $CPUS nproc 2> /dev/null); echo LISTED") && [[ $out == *LISTED* ]] || { say "no listing of the links from $HOST"; exit 4; }
+! grep -q '^MISSING' <<< "$out" || { say "frames not on $HOST under $LT/t1656/out: $(grep '^MISSING' <<< "$out" | tr '\n' ' ')"; exit 3; }
+! grep -q '^NOTTHERE' <<< "$out" || say "not on the lane, their first-pass rows will be n/a: $(grep '^NOTTHERE' <<< "$out" | cut -d' ' -f2 | tr '\n' ' ')"
+RPY=$(sed -n 's/^PY //p' <<< "$out"); RFF=$(sed -n 's/^FF //p' <<< "$out"); n=$(sed -n 's/^CPUS //p' <<< "$out")
+[ -n "$RPY" ] || { say "no python on $HOST that imports numpy, scipy, PIL, cv2 (T1656_PY names one)"; exit 3; }
+[ "${n:-0}" = "$want" ] || { say "CPUs $CPUS: ${n:-0} of $want usable on $HOST (T1656_CPUS names others)"; exit 3; }
+if [ -z "$RFF" ]; then ffstage || exit 4; RFF=$RD/ffmpeg/bin; fi
+echo "T1656_PY='$RPY' T1656_FFMPEG='$RFF'" > "$ST/renv"
+say "in place on $HOST: frames linked, python $RPY, ffmpeg $RFF, $n of CPUs $CPUS"
+}
+job() {   # step 4
+local tmo=""
+if [ -n "$HELD" ]; then tmo="timeout -s TERM $((HOLD - 60 - SECONDS))"; [ -s "$ST/renv" ] || { say "no $ST/renv: the stage part did not end"; exit 4; }; fi
 
 # 4. the job: started unless this pair's job still runs there; polled once a minute
-out=$(try 4 rsh "cd $RD/run && if [ -s $PAIR.pid ] && kill -0 \$(cat $PAIR.pid) 2> /dev/null; then echo RUNS; else rm -f $PAIR.DONE $PAIR.FAILED; T1656_SEEDS='$SEEDS' T1656_SHOW_ROOT='$ROOT' T1656_CPUS='$CPUS' nohup setsid nice -n 19 bash $RD/tools/rows1656.sh --remote $ARM $BASE $CASE >> $PAIR.log 2>&1 < /dev/null & echo \$! > $PAIR.pid; echo STARTED; fi") || { say "job not started"; exit 4; }
+out=$(try 4 rsh "cd $RD/run && if [ -s $PAIR.pid ] && kill -0 \$(cat $PAIR.pid) 2> /dev/null; then echo RUNS; else rm -f $PAIR.DONE $PAIR.FAILED; T1656_SEEDS='$SEEDS' T1656_SHOW_ROOT='$ROOT' T1656_CPUS='$CPUS' ${HELD:+$(cat "$ST/renv")} nohup setsid nice -n 19 $tmo bash $RD/tools/rows1656.sh --remote $ARM $BASE $CASE >> $PAIR.log 2>&1 < /dev/null & echo \$! > $PAIR.pid; echo STARTED; fi") || { say "job not started"; exit 4; }
 say "job on $HOST: $out"
 t=$SECONDS; gone=0; nossh=0
 while :; do
-    sleep 60
+    sleep $POLL
     st=$(rsh "cd $RD/run && if [ -e $PAIR.DONE ]; then echo DONE \$(cat $PAIR.DONE); elif [ -e $PAIR.FAILED ]; then echo FAILED \$(cat $PAIR.FAILED); elif kill -0 \$(cat $PAIR.pid) 2> /dev/null; then echo RUNS \$(tail -n 1 $RD/data/post/$PAIR/log/qual.log 2> /dev/null | cut -c21-100); else echo GONE; fi" 2>> "$LOG") || st=NOSSH
     say "$((SECONDS - t))s $st"
     case $st in
@@ -157,16 +217,48 @@ while :; do
         NOSSH) nossh=$((nossh + 1)); [ $nossh -lt 10 ] || { say "no ssh for 10 polls; the job may still run"; exit 4; } ;;
         *) gone=0; nossh=0 ;;
     esac
+    if [ -n "$HELD" ] && [ $SECONDS -ge $((HOLD - 90)) ]; then   # the hold is nearly over: the --stop path, then gone for sure
+        say "$SECONDS s of the hold's $HOLD: stopping the job; the same command again resumes it"
+        bash "$0" --stop "$ARM" "$BASE"
+        rsh "sleep 5; p=\$(cat $RD/run/$PAIR.pid) && kill -0 -- -\$p 2> /dev/null && { kill -KILL -- -\$p; echo KILLED \$p; }; true" >> "$LOG" 2>&1
+        exit 7
+    fi
     [ $((SECONDS - t)) -lt "$MAX" ] || { say "over $MAX s; the job still runs there (rows1656.sh --stop $ARM $BASE stops it, the same command again adopts it)"; exit 6; }
 done
 JOB=$((SECONDS - t))
+}
+if [ -n "$HELD" ]; then   # under the lane's lock: the job only
+    trap 'echo $SECONDS > "$ST/held"; say "the lane lock on $HOST was held $SECONDS s"' EXIT
+    job; exit 0
+fi
+stage
+if [ -n "$LANE" ]; then   # the job under the lane's exclusive lock, one hold of at most $HOLD s
+    "$TTP" occupancy "$HOST" --step test >> "$LOG" 2>&1; [ $? -ne 75 ] || { say "ttp occupancy $HOST --step test: 75, stay off"; exit 75; }
+    t=$SECONDS; rc=75
+    for _ in $(seq 20); do
+        ROWS1656_HELD=1 "$TTP" lock --step test "$HOST" -- bash "$0" "$ARM" "$BASE" "$CASE"; rc=$?
+        [ $rc -eq 75 ] || break
+        say "the lock of $HOST is busy (75) after $((SECONDS - t)) s; again in 60 s"; sleep 60
+    done
+    JOB=$(cat "$ST/held" 2> /dev/null)
+    [ $rc -eq 0 ] || { say "the held part ended rc $rc$([ $rc -eq 7 ] && echo ": run the same command again")"; exit $rc; }
+else job; fi
 
 # 5. back to blx04: the table and the pair's folder without its links and scratch
 t=$SECONDS
 got=$(try 4 rsh "cd $RD/data/post && { stat -c '%s %n' QUAL-$PAIR.txt; find $PAIR -type f -not -path '$PAIR/fr/*' -not -path '$PAIR/tmp/*' -printf '%s %p\n'; } 2> /dev/null; echo 0 LISTED") && [[ $got == *LISTED* ]] || { say "no listing of the outputs"; exit 4; }
 grep -v ' LISTED$' <<< "$got" > "$ST/get"
+if [ -n "$LANE" ]; then   # in place: the table and tool outputs, then the look pages, then the videos
+    V='\.(mp4|mkv|mov|avi|webm|y4m|yuv)$'; I='\.(png|jpg)$'
+    grep -vE "$V|$I" "$ST/get" > "$ST/geta"; grep -E "$I" "$ST/get" > "$ST/getb"; grep -E "$V" "$ST/get" > "$ST/getc"
+    for x in a b c; do
+        split "$ST/get$x" "$ST/get$x"; par "$ST/get$x" "$HOST:$RD/data/post/" "$ROOT/post/" || say "not every output came back (run again to resume)"
+        say "fetched part $x: $(wc -l < "$ST/get$x") files, $(awk '{ b += $1 } END { printf "%d MB", b / 1e6 }' "$ST/get$x"), $((SECONDS - t)) s"
+    done
+else
 split "$ST/get" "$ST/get"
 par "$ST/get" "$HOST:$RD/data/post/" "$ROOT/post/" || say "not every output came back (run again to resume)"
+fi
 try 2 rs "$HOST:$RD/run/$PAIR.log" "$ST/remote.log" 2>> "$LOG"
 say "fetched in $((SECONDS - t))s: $(wc -l < "$ST/get") files, $(awk '{ b += $1 } END { printf "%d MB", b / 1e6 }' "$ST/get"); job $JOB s; whole run $((SECONDS - T0)) s"
 [ -s "$TAB" ] || { say "NO TABLE: $TAB (remote log: $ST/remote.log)"; exit 1; }
