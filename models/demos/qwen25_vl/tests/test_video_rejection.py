@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 import torch
 
-from models.demos.qwen25_vl.tt.common import merge_vision_tokens, reject_video_inputs
+from models.demos.qwen25_vl.tt.common import merge_vision_tokens
+from models.demos.qwen25_vl.vision_inputs import reject_video_inputs
 
 HF_CONFIG = SimpleNamespace(image_token_id=7, video_token_id=8)
 
