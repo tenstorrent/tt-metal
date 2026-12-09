@@ -34,7 +34,10 @@ small)
   $SSH $BOX "cd $T && sha256sum -c --quiet SHA256SUMS.small && cat tree-${SHA:0:12}/COMMIT && touch DONE-small"
   ;;
 build)
-  "${RS[@]}" -z --compress-choice=zstd --exclude=/.git --exclude=/.cpmcache --exclude=/tech_reports --exclude=/docs --exclude=/tt-train \
+  # the receiver at best-effort io, not idle class (the weight fetch on the box starves an idle-class writer); CMake's
+  # object folders (761 M of compile intermediates under build_Release) stay on blx04
+  nice -n 19 rsync -a --partial -z --compress-choice=zstd --rsync-path="nice -n 19 ionice -c2 -n7 rsync" -e "$SSH" \
+    --exclude=CMakeFiles --exclude=/.git --exclude=/.cpmcache --exclude=/tech_reports --exclude=/docs --exclude=/tt-train \
     --exclude=/models --exclude=/tests --exclude=/tt-project --exclude=/build_Release/_deps \
     --exclude=/build_Release/CMakeFiles --exclude='__pycache__' \
     $B0/ $BOX:$T/build-f1d42f712847/
