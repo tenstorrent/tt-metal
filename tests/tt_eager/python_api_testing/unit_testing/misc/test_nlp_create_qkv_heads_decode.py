@@ -76,14 +76,15 @@ def run_test_create_head_interleaved(device, n_local_heads, n_local_kv_heads, he
 def test_create_head_interleaved_offset_output_grid(device, core_x, core_y):
     """Interleaved decode with the output height-shard grid off (0, 0).
 
-    Per-core batch offsets must land on the cores that actually run.
+    Per-core batch offsets must land on the cores that actually run. With batch 8 on a grid that
+    starts at (1, 0), the Q cores wrap onto a second row, so the batch order is checked too.
     """
     grid = device.compute_with_storage_grid_size()
-    if core_x >= grid.x or core_y >= grid.y:
-        pytest.skip(f"Grid {grid.x}x{grid.y} has no core at ({core_x}, {core_y})")
+    batch = 8
+    if core_x >= grid.x or core_y >= grid.y or (grid.x - core_x) * (grid.y - core_y) < batch:
+        pytest.skip(f"Grid {grid.x}x{grid.y} cannot hold {batch} cores from ({core_x}, {core_y})")
 
     torch.manual_seed(0)
-    batch = 1
     seq_len = 1
     n_local_heads = 8
     n_local_kv_heads = 1
@@ -93,7 +94,9 @@ def test_create_head_interleaved_offset_output_grid(device, core_x, core_y):
     proj_output_tt = ttnn.from_torch(proj_output, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
     proj_output_tt = proj_output_tt.to(device=device, mem_config=ttnn.L1_MEMORY_CONFIG)
 
-    out_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(core_x, core_y), ttnn.CoreCoord(core_x, core_y))})
+    out_grid = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(core_x, core_y), ttnn.CoreCoord(grid.x - 1, grid.y - 1))}
+    )
     memory_config = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
         ttnn.BufferType.L1,
@@ -105,6 +108,7 @@ def test_create_head_interleaved_offset_output_grid(device, core_x, core_y):
         num_kv_heads=n_local_kv_heads,
         memory_config=memory_config,
     )
+    assert q_heads_tt.memory_config().shard_spec.grid.bounding_box().start == ttnn.CoreCoord(core_x, core_y)
 
     q_heads_torch = proj_output[:, :, :batch, : head_dim * n_local_heads].view(seq_len, batch, n_local_heads, head_dim)
     k_heads_torch = proj_output[
