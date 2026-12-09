@@ -27,7 +27,7 @@ prep() {  # the small stage on blx04: tree of the tip, driver, cases, frames, li
     echo $SHA > $W.new/COMMIT; mv $W.new $W
   fi
   git -C $B0 diff --quiet $SHA -- ttnn tt_metal   # the build's sources are the tip's
-  cp $P/t1593/drive_flash1593.py $S/in/drive_flash.py   # t1526's driver plus the leaf writer; nothing in it names a box
+  cp $P/t1598/drive_flash1598.py $S/in/drive_flash.py   # t1593's driver plus the stop path of 12-09 (stop file, handlers at import, no kill)
   echo T1588_BUILD=1 > $S/tasks/build.env
   cp $P/t1526/cases1526.json $S/in/cases.json
   cp /home/smarton/fasth3/data/t1444/frames/ex4-first.png /home/smarton/fasth3/data/t1444/frames/ex4-last.png $S/in/frames/

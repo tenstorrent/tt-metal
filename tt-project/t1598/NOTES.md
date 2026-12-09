@@ -235,3 +235,51 @@ Times EST, from `/var/log/tt-device-broker/2026-12-09_103253_526.log`, `..._1038
    c2cd9d8bcfab41ac (permission), 67fc3142407c9bc7 (hold); machine change 8524.
 
 - 03:58 EST 12-09: set-up log reads `SETUP_PROOF_READY 547 s` (03:57:51 EST): tree, build, venv, import check, Flash and base weights linked and sha256-equal, ROUTE. The chain goes on with the transformer sha256 (rc file not there yet at 03:59 EST). result.json of run 6139: waiting until 05:30 EST (epoch 1796812200).
+
+## Stop path written, not yet proven (state at 06:25 EST 12-09, run 6205, hand-off for budget)
+
+Done in this run after the 05:54 EST orders:
+- `job1598.sh` (f202 job body): on a stop (broker signal, budget, yield file, idle check) it writes the stop file
+  `$J/stop` (passed to the driver as `T1205_STOP_FILE`), logs the driver's `SigBlk/SigIgn/SigCgt`, sends SIGTERM
+  only if the driver still runs 4 s later, SIGUSR1 (stack dump into flash.log) at 8 s, and never SIGKILL. It waits
+  for the driver's own exit and logs the seconds from stop to exit. It writes its pid to `$J/pid`.
+- `drive_flash1598.py` (= t1593's driver, byte-equal to the one staged on f202, plus the stop path): handlers for
+  TERM/INT/HUP set at import and unblocked; they only record until the test body arms them (a stop during the
+  device open is kept, the open is not torn); the first stop collapses DEADLINE; outside the test body nothing is
+  raised, so the fixture's device close is never interrupted; a thread reads the stop file and calls
+  `_thread.interrupt_main(SIGTERM)` (no kernel signal needed); the body logs `T1205 body: the device is open` and
+  `T1205 body ends: the fixture closes the device`. `stage1598.sh` now stages this driver.
+- Checked only by `bash -n`, `py_compile`, `ttp killscan`. NOT run on any device. f202 still has the old driver and
+  job body: restage (`stage1598.sh` small copy) before any job there. HOLD stays 9999999999.
+
+Read, and what it means:
+- Why job 526's SIGTERM handler never fired is still open. The tree's shm tracker (tt_metal/distributed/
+  shm_resource_tracker.cpp) installs its own sigaction for INT/TERM and chains to the previous handler; a SIGTERM
+  blocked in the mask inherited from the broker's launcher, or the tracker's handler hanging, are the two guesses.
+  The stop file route avoids both; the `Sig*` line and the SIGUSR1 dump tell which on the first real stop.
+- The tree converts weights through the device (Module.load_torch_state_dict -> Parameter.load_torch_tensor ->
+  from_torch(device=...)), so "convert before the device is opened" cannot be a host-only step of the driver. On
+  f202 it is met by staging the converted `text_encoder` leaf from another lane into
+  `$T/cache/dit/minimax-h3/` and running without `T1588_BUILD=1` (then `_load_model` refuses any conversion).
+  Not done yet.
+
+Exact next steps (item 3 proof on yyz2-d30u08, lane lock held by task #1631 at 06:08 EST, 1 waiting):
+1. Test copies under new names in /mnt/raid/smarton/fasth3-d30u08 (never change bin/job1588.sh or
+   in/drive_flash.py there): `in/drive_flash1598st.py` = tt-project/t1588/drive_flash1588.py with the same two
+   replacements (the patch text is in drive_flash1598.py: the block from `# Stop path` to the Thread start, and
+   test_t1205); `bin/job1598st.sh` = t1588/job1588.sh with the launch changed: python as `$!` (no
+   `timeout -k 15`), `T1205_STOP_FILE=$J/stop`, `echo $$ > $J/pid`, `trap 'TERMED=1' TERM HUP INT` and the stop
+   loop of job1598.sh without the idle and yield conditions.
+2. Job A, stop during the conversion: tasks file with `T1588_BUILD=1` and
+   `TT_DIT_CACHE_DIR=/mnt/raid/smarton/fasth3-d30u08/tmp/stoptest-dit`, whose `minimax-h3/` holds symlinks to
+   every leaf of `cache/dit/minimax-h3/` except `text_encoder`; budget 240; when flash.log shows
+   `converting weights to device: N/452`, `kill -TERM $(cat jobs/<tag>/pid)` by a second ssh.
+3. Job B, stop right after the device open: same, signal when `T1205 body: the device is open` appears.
+4. Job C: the proof clip, new label, plan `wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44`, budget up to 570; hashes
+   must be latent 9e4ba95f7a2ecf18, frames 0b9816e082610250, audio b0a8bb3af139fae6. Then delete
+   `tmp/stoptest-dit`. Each job under `ttp lock yyz2-d30u08`, at most 600 s, never 1200, never a reset; pass =
+   A and B log `the driver ended N s after the stop` with N under 10 and `1 passed`, and C is byte-equal.
+5. Then tp-commit and `ttp note "STOPPATH: ok <commit>"` (task 1599 copies it).
+6. Item 4: in submit1598.sh/gate1598.sh require all three before a submit: sulphur's own note that f202 is
+   free, the STOPPATH line, and f202's /health with device_ready and worker_up true (take the `ready=` check of
+   tt-project/t1599/submit1599.sh lines 80-110). The idle check or a clock alone is never a go.

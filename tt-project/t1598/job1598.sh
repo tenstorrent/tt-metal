@@ -59,6 +59,7 @@ cd $O || exit 3
 rm -f $ROOT/stopped $ROOT/done
 left=$((DL - $(date +%s)))
 say "start $JOB: label $LABEL, plan $PLAN, $left s to the deadline, tree $(cut -c1-12 $W/COMMIT), load $(cut -d' ' -f1 /proc/loadavg)"
+STOPF=$J/stop; rm -f $STOPF; echo $$ > $J/pid
 TERMED=; trap 'TERMED=1' TERM HUP INT
 # env execs nice, nice execs python: $! is the driver itself. The broker's own TT_VISIBLE_DEVICES, if it sets one, is kept.
 env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
@@ -69,11 +70,14 @@ env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp/
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 MINIMAX_H3_FLASH_PATH=$T/models/flash MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 \
   T1205_ROOT=$ROOT T1205_LABEL=$LABEL T1205_CASES=$T/in/cases.json T1205_FRAME=$T/in/frames/ex4-first.png \
   T1205_END=$T/in/frames/ex4-last.png T1205_PLAN=$PLAN T1205_OPT= T1205_SHA=$(cat $W/COMMIT) T1205_DEADLINE=$DL \
-  T1205_JOB=$JOB T1205_FIRST=flash "${EXTRA[@]}" \
+  T1205_JOB=$JOB T1205_FIRST=flash T1205_STOP_FILE=$STOPF "${EXTRA[@]}" \
   nice -n 5 $T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider --timeout=$((left + 20)) \
   "$DRV" -k test_t1205 > $J/flash.log 2>&1 &
 PID=$!
-WHY=; SENT=0; KILLED=; i=0
+# Stop path (after job 526): the stop goes to the driver as a stop file, which it takes without a kernel signal;
+# SIGTERM follows after 4 s, a stack dump (SIGUSR1) after 8 s. This body never sends SIGKILL: the driver closes
+# the device itself and this body waits for that close. A driver that takes no stop is the broker's to end.
+WHY=; SENT=0; KILLED=; TERMSENT=; DUMPED=; i=0
 while kill -0 $PID 2> /dev/null; do
   sleep 1; i=$((i + 1)); now=$(date +%s)
   if [ -z "$WHY" ]; then
@@ -82,13 +86,16 @@ while kill -0 $PID 2> /dev/null; do
     elif [ -n "${TTP_YIELD_FILE:-}" ] && [ -e "$TTP_YIELD_FILE" ]; then WHY="YIELDED the stop file of the serving project's yield guard"
     elif [ $((i % 5)) = 0 ] && ! idle; then WHY="YIELDED users first: $(head -c 160 $J/idle.last | tr '\n' ' ')"
     fi
-    if [ -n "$WHY" ]; then say "stopping the driver: $WHY"; kill -TERM $PID 2> /dev/null; SENT=$now; fi
+    if [ -n "$WHY" ]; then SENT=$now; echo "$WHY" > $STOPF; say "stopping the driver by its stop file: $WHY; $(grep -E '^Sig(Blk|Ign|Cgt)' /proc/$PID/status 2> /dev/null | tr -s '\t\n' ' ')"; fi
     [ $((i % 60)) = 0 ] && say "running $((now - START)) s, idle signal clear"   # also keeps the broker's hung watch quiet
-  elif [ -z "$KILLED" ] && { [ $((now - SENT)) -ge 30 ] || [ $now -ge $((START + BUDGET + 10)) ]; }; then
-    say "the driver did not end after SIGTERM: SIGKILL to pid $PID"; kill -KILL $PID 2> /dev/null; KILLED=1
+  elif [ -z "$TERMSENT" ] && [ $((now - SENT)) -ge 4 ]; then
+    say "the driver still runs 4 s after the stop file: SIGTERM to pid $PID"; kill -TERM $PID 2> /dev/null; TERMSENT=1
+  elif [ -z "$DUMPED" ] && [ $((now - SENT)) -ge 8 ]; then
+    say "the driver still runs 8 s after the stop: SIGUSR1 for a stack dump, no SIGKILL from here"; kill -USR1 $PID 2> /dev/null; DUMPED=1
   fi
 done
 wait $PID; rc=$?
+[ -z "$WHY" ] || say "the driver ended $(($(date +%s) - SENT)) s after the stop, rc $rc: it closed the device itself"
 rm -f $DRV
 cat $J/flash.log >> $ROOT/run.log
 passed=$(grep -acE '^=+ 1 passed' $J/flash.log)
