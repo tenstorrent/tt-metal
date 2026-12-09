@@ -3,24 +3,24 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <host_api.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include "impl/buffers/buffer_impl.hpp"
-#include <mesh_buffer.hpp>
-#include <mesh_coord.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt_stl/overloaded.hpp>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/allocator_mode.hpp>
-#include "device.hpp"
+#include "tt-metalium/mesh/legacy/device.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "mesh_device_impl.hpp"
 #include "mesh_device_view_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/debug/inspector/inspector.hpp"
 #include "impl/lightmetal/host_api_capture_helpers.hpp"
-#include <tt-metalium/distributed_context.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 
 #include <algorithm>
 #include <array>
@@ -228,6 +228,22 @@ Shape2D ShardedBufferConfig::physical_shard_shape() const {
     const auto [shard_height, shard_width] = shard_shape;
     const auto [global_height, global_width] = global_buffer_shape;
     return Shape2D(shard_height == 0 ? global_height : shard_height, shard_width == 0 ? global_width : shard_width);
+}
+
+std::shared_ptr<MeshBuffer> MeshBuffer::create(
+    const ReplicatedBufferConfig& replicated_config,
+    const DeviceLocalBufferConfig& device_local_config,
+    MeshDevice* mesh_device,
+    std::optional<DeviceAddr> address) {
+    return create(MeshBufferConfig(replicated_config), device_local_config, mesh_device, address);
+}
+
+std::shared_ptr<MeshBuffer> MeshBuffer::create_view(
+    const MeshBuffer& source,
+    const DeviceLocalBufferConfig& device_local_config,
+    MeshDevice* mesh_device,
+    DeviceAddr address) {
+    return create(source.config_, device_local_config, mesh_device, address);
 }
 
 std::shared_ptr<MeshBuffer> MeshBuffer::create(
@@ -615,6 +631,12 @@ DeviceAddr MeshBuffer::size() const {
 MeshBufferLayout MeshBuffer::global_layout() const {
     return std::holds_alternative<ReplicatedBufferConfig>(config_) ? MeshBufferLayout::REPLICATED
                                                                    : MeshBufferLayout::SHARDED;
+}
+
+const ReplicatedBufferConfig& MeshBuffer::replicated_config() const {
+    const auto* replicated_config = std::get_if<ReplicatedBufferConfig>(&config_);
+    TT_FATAL(replicated_config != nullptr, "Can only query the replicated config for a replicated MeshBuffer");
+    return *replicated_config;
 }
 
 const ShardedBufferConfig& MeshBuffer::global_shard_spec() const {

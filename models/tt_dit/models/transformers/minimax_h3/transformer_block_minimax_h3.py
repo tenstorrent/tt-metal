@@ -32,6 +32,7 @@ from .lora_side import (
     rank_columns,
 )
 from .mmrs_config import has_mmrs_config, pinned_mmrs_config, register_mmrs_config
+from .vsa_prepass import MiniMaxH3VSAConfig
 
 # Number of modalities the AdaLN table is indexed by: video (0), text (1), audio (2).
 # Mirrors `MINIMAX_H3_MODALITY_NUM` in the reference; padding rows (-1) are clamped to 0.
@@ -94,11 +95,14 @@ class MiniMaxH3TransformerBlock(Module):
         dynamic_length: bool = False,
         norm_row_capacity: int | None = None,
         agmm_mode: AgmmMode | str | None = None,
+        ff1_output_dtype: ttnn.DataType | None = None,
+        vsa_config: MiniMaxH3VSAConfig | None = None,
         lora_rank: int | None = None,
     ) -> None:
         """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so
         no per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
-        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`).
+        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`). `ff1_output_dtype` is the dtype of the
+        feed-forward's ff1 -> ff2 intermediate (None: bfloat16).
         `lora_rank`: q/k/v, to_out, ff1 and ff2 carry an unmerged LoRA of this rank as a side branch (`lora_side`)."""
         super().__init__()
 
@@ -152,6 +156,7 @@ class MiniMaxH3TransformerBlock(Module):
             norm_row_capacity=norm_row_capacity,
             agmm_mode=agmm_mode,
             lora_rank=lora_rank,
+            vsa_config=vsa_config,
         )
         self.norm2 = DistributedRMSNorm(
             embedding_dim=hidden_size,
@@ -203,6 +208,7 @@ class MiniMaxH3TransformerBlock(Module):
             ccl_manager=ccl_manager,
             ff1_compute_kernel_config=ff1_compute_kernel_config,
             ff2_compute_kernel_config=self.mm_compute_kernel_config,
+            ff1_output_dtype=ff1_output_dtype,
         )
         self.lora_rank = lora_rank
         self._ff1_side_cols = 0

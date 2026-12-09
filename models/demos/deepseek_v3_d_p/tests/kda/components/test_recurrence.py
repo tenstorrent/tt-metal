@@ -13,19 +13,17 @@ from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda.ops import kda_recurrent_reference, sigmoid_gated_rms_norm_reference
 from models.demos.deepseek_v3_d_p.tests.kda.chronology_oracle import chronological_topology
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
     collect_accuracy_and_determinism_results,
     make_actual_start,
 )
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     collect_mesh_accuracy_and_determinism_results,
-    compare_cpu_device,
     distributed_prefix,
     kda_device_params,
     pack_complement,
     reconstruct_state_at_sp_rank,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal, measure_accuracy
 from models.demos.deepseek_v3_d_p.tt.kda import recurrence
 from models.demos.deepseek_v3_d_p.tt.kda.config import KDARecurrenceProgramConfig
 from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import OutputNorm
@@ -33,26 +31,26 @@ from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import OutputNorm
 pytestmark = run_for_blackhole()
 
 _ON_4X4_STAGE = pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4")
-# The distributed recurrence on LoudBox with TP on either axis, and on one 4x4 prefill stage (a Galaxy
-# tray half) with its deployed layout: TP=4 on the axis-0 line, SP=4 on the axis-1 ring.
+# The distributed recurrence on LoudBox, and on one 4x4 prefill stage (a Galaxy tray half) with its deployed
+# layout: SP=4 on the axis-0 line, TP=4 on the axis-1 ring.
 _ON_DISTRIBUTED_MESHES = pytest.mark.parametrize(
     "mesh_device,device_params,tensor_parallel_axis",
     [
-        pytest.param((2, 4), kda_device_params((2, 4)), 0, id="2x4-tp0"),
         pytest.param((2, 4), kda_device_params((2, 4)), 1, id="2x4-tp1"),
+        pytest.param((4, 2), kda_device_params((4, 2)), 1, id="4x2-tp1"),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4)),
-            0,
+            1,
             marks=_ON_4X4_STAGE,
-            id="4x4-torus-x-tp0",
+            id="4x4-torus-x",
         ),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4), wrap_both_axes=True),
-            0,
+            1,
             marks=_ON_4X4_STAGE,
-            id="4x4-torus-xy-tp0",
+            id="4x4-torus-xy",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -171,21 +169,14 @@ def test_recurrence_matches_reference_and_is_deterministic(
     assert final_state_tt.memory_config() == ttnn.DRAM_MEMORY_CONFIG
     actual_output = actual_output.reshape(1, heads, sequence, value_dim).permute(0, 2, 1, 3)
     label = f"H={heads},K={key_dim},V={value_dim},T={sequence},group={summary_group_chunks}"
-    _, output_failures = compare_cpu_device(
-        f"{label} output",
-        golden_output,
-        actual_output,
-        pcc_threshold=0.999,
-        nrmse_threshold=0.02,
-    )
-    _, state_failures = compare_cpu_device(
-        f"{label} state",
-        golden_state,
-        actual_state,
-        pcc_threshold=0.999,
-        nrmse_threshold=0.02,
-    )
-    failures = output_failures + state_failures
+    failures = [
+        *measure_accuracy(
+            golden_output, actual_output, name=f"{label} output", pcc_threshold=0.999, nrmse_threshold=0.02
+        ).failures,
+        *measure_accuracy(
+            golden_state, actual_state, name=f"{label} state", pcc_threshold=0.999, nrmse_threshold=0.02
+        ).failures,
+    ]
     assert not failures, "\n".join(failures)
 
 
@@ -235,7 +226,9 @@ def test_grouped_scan_preserves_weak_decay_across_group_sizes(device: ttnn.Devic
     output_eight = ttnn.to_torch(output_eight_tt).reshape(1, sequence, heads, dim)
     output_two = ttnn.to_torch(output_two_tt).reshape(1, sequence, heads, dim)
     label = "weak-decay production contract"
-    assert_accurate(golden_output, output_eight, name=f"{label} grouped output", nrmse_threshold=0.02)
+    assert_accurate(
+        golden_output, output_eight, name=f"{label} grouped output", nrmse_threshold=0.02, pcc_threshold=0.999
+    )
     assert_accurate(
         output_two,
         output_eight,
@@ -250,7 +243,13 @@ def test_grouped_scan_preserves_weak_decay_across_group_sizes(device: ttnn.Devic
         pcc_threshold=0.9999,
         nrmse_threshold=0.007,
     )
-    assert_accurate(golden_state, ttnn.to_torch(state_eight), name=f"{label} grouped state", nrmse_threshold=0.02)
+    assert_accurate(
+        golden_state,
+        ttnn.to_torch(state_eight),
+        name=f"{label} grouped state",
+        nrmse_threshold=0.02,
+        pcc_threshold=0.999,
+    )
 
 
 def _to_mesh(
@@ -289,6 +288,10 @@ def _activation_dims(sp_axis: int, tp_axis: int) -> tuple:
 _NORM_EPSILON = 1e-6
 
 
+# The output gate's input width: a few of the relay's K blocks.
+_GATE_INPUT = 256
+
+
 def _output_norm(
     mesh_device: ttnn.MeshDevice,
     sequence: int,
@@ -298,11 +301,16 @@ def _output_norm(
     activation_dims: tuple,
     generator: torch.Generator,
 ) -> tuple[OutputNorm, torch.Tensor, torch.Tensor]:
-    """The SP recurrence's gated output norm, with a random BF16 gate laid out like q and weight, and both on host."""
-    gate = torch.randn(1, sequence, heads * dim, generator=generator).bfloat16().float()
+    """The SP recurrence's gated output norm, with a random BF16 input x (sequence over SP, replicated over TP) and
+    gate projection W (heads' columns over TP) and weight, and the gate x @ W and the weight on host."""
+    gate_input = torch.randn(1, sequence, _GATE_INPUT, generator=generator).bfloat16().float()
+    gate_weight = (torch.randn(_GATE_INPUT, heads * dim, generator=generator) / _GATE_INPUT**0.5).bfloat16().float()
     weight = (1 + 0.1 * torch.randn(dim, generator=generator)).bfloat16().float()
+    input_dims = tuple(1 if dim_ == 1 else None for dim_ in activation_dims)
+    weight_dims = tuple(1 if dim_ == 2 else None for dim_ in activation_dims)
     norm = OutputNorm(
-        gate=_to_mesh(gate, mesh_device, activation_dims, ttnn.bfloat16),
+        gate_input=_to_mesh(gate_input, mesh_device, input_dims, ttnn.bfloat16),
+        gate_weight=_to_mesh(gate_weight, mesh_device, weight_dims, ttnn.bfloat16),
         weight=ttnn.from_torch(
             weight,
             dtype=ttnn.bfloat16,
@@ -311,11 +319,11 @@ def _output_norm(
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         ),
         num_heads=local_heads,
-        gate_column_offset=0,
         norm_epsilon=_NORM_EPSILON,
         output_dtype=ttnn.bfloat16,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
+    gate = gate_input.double() @ gate_weight.double()
     return norm, gate.reshape(1, sequence, heads, dim), weight
 
 
@@ -426,8 +434,8 @@ def test_distributed_recurrence_matches_serial_and_is_deterministic(
     actual_output = _reconstruct_recurrence_output(output_tt, mesh_device, dims, _DISTRIBUTED_HEADS)
     actual_state = reconstruct_state_at_sp_rank(state_tt, mesh_device, sp_axis, tensor_parallel_axis, sp_rank=0)
     label = f"tp_axis={tensor_parallel_axis}"
-    assert_accurate(expected_output, actual_output, name=f"{label} output", nrmse_threshold=0.02)
-    assert_accurate(expected_state, actual_state, name=f"{label} state", nrmse_threshold=0.01)
+    assert_accurate(expected_output, actual_output, name=f"{label} output", nrmse_threshold=0.02, pcc_threshold=0.999)
+    assert_accurate(expected_state, actual_state, name=f"{label} state", nrmse_threshold=0.01, pcc_threshold=0.999)
 
 
 @_ON_DISTRIBUTED_MESHES
@@ -452,24 +460,20 @@ def test_distributed_recurrence_trace_replay_matches_eager(
     traced_state = reconstruct_state_at_sp_rank(traced_state_tt, mesh_device, sp_axis, tensor_parallel_axis, sp_rank=0)
     ttnn.release_trace(mesh_device, trace_id)
 
-    assert_bit_identical(eager_output, traced_output, name=f"tp_axis={tensor_parallel_axis} traced output")
-    assert_bit_identical(eager_state, traced_state, name=f"tp_axis={tensor_parallel_axis} traced state")
+    assert_equal(eager_output, traced_output, name=f"tp_axis={tensor_parallel_axis} traced output", bitwise=True)
+    assert_equal(eager_state, traced_state, name=f"tp_axis={tensor_parallel_axis} traced state", bitwise=True)
 
 
 _STRADDLE_RANKS, _STRADDLE_LOCAL_ROWS = 4, 128
 
 
-# SP4 along mesh axis 1, on 2x4 and on 8x4 (one head per chip over 8 TP ranks).
+# SP4 along mesh axis 0, on 4x2 (four heads per chip) and on one 4x4 prefill stage (two heads per chip).
 @pytest.mark.parametrize(
     "mesh_device,device_params",
     [
-        pytest.param((2, 4), kda_device_params((2, 4)), id="mesh-2x4"),
-        pytest.param(
-            (8, 4),
-            kda_device_params((8, 4)),
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="galaxy-8x4",
-        ),
+        pytest.param((4, 2), kda_device_params((4, 2)), id="mesh-4x2"),
+        pytest.param((4, 4), kda_device_params((4, 4)), marks=_ON_4X4_STAGE, id="4x4-torus-x"),
+        pytest.param((4, 4), kda_device_params((4, 4), wrap_both_axes=True), marks=_ON_4X4_STAGE, id="4x4-torus-xy"),
     ],
     indirect=True,
 )
@@ -501,7 +505,7 @@ def test_distributed_recurrence_split_interval_matches_reference(
 ) -> None:
     """A start inside a rank splits it into the chronological head and the wrapped tail; every chronological
     segment's output, and the final state, must match the fp32 reference."""
-    sp_axis, tp_axis = 1, 0
+    sp_axis, tp_axis = 0, 1
     sequence, heads, dim = _STRADDLE_RANKS * _STRADDLE_LOCAL_ROWS, 8, 32
     length = sequence if length is None else length
     generator = torch.Generator().manual_seed(7301 + start + length)
@@ -560,7 +564,7 @@ def test_distributed_recurrence_split_interval_matches_reference(
 
     output = _reconstruct_recurrence_output(result.output, mesh_device, tuple(activation_dims), heads)[:, order].float()
     label = f"G={groups} start={start} length={length}"
-    assert_accurate(expected_output, output, name=f"{label} output", nrmse_threshold=0.02)
+    assert_accurate(expected_output, output, name=f"{label} output", nrmse_threshold=0.02, pcc_threshold=0.999)
     # A fault confined to one rank's head or tail must not average away: gate every chronological segment.
     boundaries = [0, topology.head_rows] + [
         topology.head_rows + step * _STRADDLE_LOCAL_ROWS for step in range(1, _STRADDLE_RANKS)
@@ -572,6 +576,7 @@ def test_distributed_recurrence_split_interval_matches_reference(
                 output[:, begin : min(end, length)],
                 name=f"{label} output rows {begin}:{min(end, length)}",
                 nrmse_threshold=0.03,
+                pcc_threshold=0.999,
             )
     # The final state follows a separated tail only when the interval reaches it. After 512 tokens such intervals
     # measure ~1.1-1.2% state NRMSE and the prefix path ~0.7%; the source of the gap is not established, so each
@@ -581,7 +586,11 @@ def test_distributed_recurrence_split_interval_matches_reference(
     for sp_rank in range(_STRADDLE_RANKS):
         actual_state = reconstruct_state_at_sp_rank(result.final_state, mesh_device, sp_axis, tp_axis, sp_rank)
         assert_accurate(
-            expected_state, actual_state, name=f"{label} state rank={sp_rank}", nrmse_threshold=state_threshold
+            expected_state,
+            actual_state,
+            name=f"{label} state rank={sp_rank}",
+            nrmse_threshold=state_threshold,
+            pcc_threshold=0.999,
         )
 
 
@@ -637,9 +646,14 @@ def test_distributed_prefix_preserves_noncommuting_order_and_tp_lines(
             ttnn.to_torch(local_entry),
             name=f"entry rank={rank} tp={tp}",
             nrmse_threshold=1e-06,
+            pcc_threshold=0.999,
         )
         assert_accurate(
-            carry[tp].unsqueeze(0), ttnn.to_torch(local_final), name=f"final rank={rank} tp={tp}", nrmse_threshold=1e-06
+            carry[tp].unsqueeze(0),
+            ttnn.to_torch(local_final),
+            name=f"final rank={rank} tp={tp}",
+            nrmse_threshold=1e-06,
+            pcc_threshold=0.999,
         )
 
 
