@@ -30,6 +30,7 @@ driver that lives outside ``tests/sources/``.
 
 import atexit
 import collections
+import contextlib
 import datetime
 import gc
 import json
@@ -38,30 +39,25 @@ import os
 import re
 import signal
 import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import NoReturn, Optional
 
-from helpers.target_config import is_ttsim
+from helpers.chip_architecture import cli_flag_given
+from helpers.target_config import is_ttsim, simulator_path
 from ttsim_error import parse_ttsim_error
 
-# ttsim runs in-process (no SimulationServer). Its init must complete before the
-# skip_for_* markers in this plugin call get_chip_architecture() (which reaches
-# check_context()) at module-load time.
-# TT_METAL_SIMULATOR is the canonical env var (matches tt-metal runtime and the ttsim README);
-# TT_UMD_SIMULATOR_PATH is kept as an alias for the existing RTL-simulator workflow.
-# Gate on --run-simulator so the env var being set doesn't force a ttsim init on silicon runs,
+# Gate on --run-simulator so a set simulator path doesn't force a ttsim init on silicon runs,
 # and skip --compile-producer (it only compiles ELFs and never talks to a device). xdist workers
 # inherit env vars but not the controller's argv, so trust the env var when PYTEST_XDIST_WORKER
-# is set.
-_SIMULATOR_PATH = os.environ.get("TT_METAL_SIMULATOR") or os.environ.get(
-    "TT_UMD_SIMULATOR_PATH"
-)
+# is set. simulator_path() reads TT_METAL_SIMULATOR, then TT_UMD_SIMULATOR_PATH.
+_SIMULATOR_PATH = simulator_path() or None
 _IS_XDIST_WORKER = "PYTEST_XDIST_WORKER" in os.environ
 # Skips ttexalens after setup_build fills the paths, and the session-end perf combine.
 _HARDWARE_FREE = os.environ.get("LLK_HARDWARE_FREE") == "1"
 _SHOULD_RUN_SIMULATOR = _IS_XDIST_WORKER or (
-    "--run-simulator" in sys.argv and "--compile-producer" not in sys.argv
+    cli_flag_given("--run-simulator") and not cli_flag_given("--compile-producer")
 )
 if _SHOULD_RUN_SIMULATOR and is_ttsim(_SIMULATOR_PATH):
     from ttexalens import tt_exalens_init as _tt_exalens_init
@@ -78,15 +74,29 @@ _TT_LLK_TOOLS_PYTHON = str(
 if _TT_LLK_TOOLS_PYTHON not in sys.path:
     sys.path.insert(0, _TT_LLK_TOOLS_PYTHON)
 
+import helpers.counters as counters
 import helpers.order_processing as order_processing
 import helpers.utils as utils_module
+import helpers.variant_collapse_check as variant_collapse_check
 import pytest
 import torch
-from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
+from helpers.chip_architecture import (
+    ChipArchitecture,
+    chip_architecture_detected,
+    get_chip_architecture,
+    no_simulator_architecture_error,
+    pcie_architecture,
+    simulator_architecture,
+)
 from helpers.device import LLKAssertException
 from helpers.format_config import InputOutputFormat
 from helpers.logger import configure_logger, logger
-from helpers.perf.core import PerfConfig, PerfReport, combine_perf_reports
+from helpers.perf.core import (
+    CODE_SHIFTS,
+    PerfConfig,
+    PerfReport,
+    combine_perf_reports,
+)
 from helpers.simulation_server import SimulationServer, pid_alive
 from helpers.test_config import BuildMode, TestConfig, process_coverage_run_artefacts
 from ttexalens import check_context, tt_exalens_init
@@ -104,8 +114,8 @@ _SIM_HOST_PID_KEY = "llk_sim_host_pid"
 
 
 # This is a workaround for this issue: https://github.com/tenstorrent/tt-exalens/issues/958
-# In a nutshell, everything except Tensix GPRs is accessible over NoC, thus ignoring that allows us to dump
-# most of the Tensix state, without causing any runtime issues.
+# In a nutshell, everything except Tensix GPRs is accessible over NoC; TensixState.fetch reads GPRs
+# from a BRISC-made L1 copy instead (silicon only).
 # Quasar is a no-op: ttexalens has no Tensix register description yet
 # (hardware/quasar/device.py raises NotImplementedError).
 def override_gprs_used_by_tensix_dump():
@@ -250,6 +260,13 @@ def pytest_addoption(parser):
         "is not written fails.",
     )
     parser.addoption(
+        "--ulp-variants",
+        default=None,
+        metavar="PATH",
+        help="Write one JSON record per SFPU ULP sweep cell built (its node, op, key and "
+        "build directory) to PATH, truncated at session start; for helpers.ulp_affected.",
+    )
+    parser.addoption(
         "--ulp-emit",
         action="store_true",
         help="Re-measure rather than gate: the exhaustive unary sweep writes what it "
@@ -286,6 +303,15 @@ def pytest_addoption(parser):
         "--compile-consumer",
         action="store_true",
         help="Consume pre-compiled *.elf(s) for every test variant selected, from pre-specified path, and execute specified variants",
+    )
+
+    parser.addoption(
+        "--check-variant-collapse",
+        action="store_true",
+        default=False,
+        help="With --compile-producer: build nothing, hash every id instead of one per compile "
+        "group, and fail if the ids of one group (ids that differ only in runtime() axes) "
+        "hash to different variant ids, which a consumer run would not find ELFs for.",
     )
 
     parser.addoption(
@@ -390,6 +416,34 @@ def pytest_addoption(parser):
     )
 
     parser.addoption(
+        "--perf-riscv-pmc",
+        action="store",
+        default=None,
+        metavar="EV3[,EV4]",
+        help="Also capture the RISC-V performance monitor of every TRISC per zone (Blackhole, Quasar): mcycle, minstret and "
+        "the two programmable counters. Each event is a number or event names joined with '+' (see "
+        "tools/include/perf_counters/riscv_pmc_*.h). Implies --dump-perf-counters.",
+    )
+
+    parser.addoption(
+        "--perf-noc-counters",
+        action="store",
+        default=None,
+        metavar="GROUPS",
+        help="Also capture the NoC interface counters of the tile per launch (Wormhole, Blackhole): a group mask or "
+        "MASTER, SLAVE, ATOMIC, ALL joined with '+'. Implies --dump-perf-counters.",
+    )
+
+    parser.addoption(
+        "--perf-router-counters",
+        action="store",
+        default=None,
+        metavar="OPTION",
+        help="Also capture the NoC router counters of the tile per launch (Blackhole): an option mask (virtual channels "
+        "in bits 0-15, banks from bit 16, bit 24 keeps channels apart) or ALL[+PER_VC]. Implies --dump-perf-counters.",
+    )
+
+    parser.addoption(
         "--dump-perf-counters",
         action="store_true",
         default=False,
@@ -429,6 +483,32 @@ _RECORD_TEST_ORDER: bool = False
 _UNIFIED_ORDER_FILE: str = "DEFAULT"
 
 
+def _verify_chip_architecture() -> None:
+    """Refuse a session whose architecture is not the one the hardware in front of it reports.
+
+    The architecture is resolved at import, from ``CHIP_ARCH`` or by probing, before pytest has
+    parsed ``--run-simulator`` (a flag that comes from the ini file's ``addopts`` is invisible
+    that early). Checking it here, against the target pytest settled on, is what keeps a stale
+    ``CHIP_ARCH`` or a missed flag from compiling for one architecture and running on another.
+    """
+    if TestConfig.TEST_TARGET.run_simulator:
+        present, where = simulator_architecture(), "the simulator's soc_descriptor.yaml"
+        # The descriptor is the only thing that can disagree here, so a session that detected its
+        # architecture without one took it from the card and would run those kernels on the
+        # simulator. No simulator at all is a plainer mistake, reported further down.
+        if present is None and simulator_path() and chip_architecture_detected():
+            raise pytest.UsageError(no_simulator_architecture_error())
+    else:
+        present, where = pcie_architecture(), "the card this harness runs on"
+    if present is None or present == TestConfig.CHIP_ARCH:
+        return
+
+    raise pytest.UsageError(
+        f"This session targets {TestConfig.CHIP_ARCH.value}, but {where} is {present.value}. "
+        f"Set CHIP_ARCH={present.value}, or unset CHIP_ARCH to take the detected one."
+    )
+
+
 def pytest_configure(config):
     _ensure_suite_pythonpath(config)
 
@@ -466,9 +546,39 @@ def pytest_configure(config):
         raise pytest.UsageError(f"--bit-exact-runs must be >= 1, got {bit_exact_runs}")
     TestConfig.BIT_EXACT_RUNS = bit_exact_runs
 
+    family_options = {
+        name: config.getoption(name, default=None)
+        for name in (
+            "--perf-riscv-pmc",
+            "--perf-noc-counters",
+            "--perf-router-counters",
+        )
+    }
+    try:
+        if family_options["--perf-riscv-pmc"] is not None:
+            TestConfig.PERF_RISCV_EVENTS = counters.parse_riscv_events(
+                family_options["--perf-riscv-pmc"]
+            )
+        if family_options["--perf-noc-counters"] is not None:
+            TestConfig.PERF_NOC_GROUPS = counters.parse_noc_groups(
+                family_options["--perf-noc-counters"]
+            )
+        if family_options["--perf-router-counters"] is not None:
+            TestConfig.PERF_ROUTER_OPTION = counters.parse_router_option(
+                family_options["--perf-router-counters"]
+            )
+    except ValueError as error:
+        raise pytest.UsageError(str(error)) from error
+    for message in counters.family_warnings(
+        TestConfig.PERF_RISCV_EVENTS,
+        TestConfig.PERF_NOC_GROUPS,
+        TestConfig.PERF_ROUTER_OPTION,
+    ):
+        logger.warning(message)
+    # The families ride on the counter machinery and report through the raw counters CSV.
     TestConfig.DUMP_PERF_COUNTERS = config.getoption(
         "--dump-perf-counters", default=False
-    )
+    ) or any(value is not None for value in family_options.values())
     # --dump-perf-counters implies --enable-perf-counters
     TestConfig.ENABLE_PERF_COUNTERS = (
         config.getoption("--enable-perf-counters", default=False)
@@ -505,13 +615,43 @@ def pytest_configure(config):
         config.getoption("--compile-producer", default=False),
         config.getoption("--stimuli-only"),
         config.getoption("--use-stimuli"),
-        collect_only=bool(config.option.collectonly),
+        # A hash-only check builds nothing either, so it must keep the tree it inspects.
+        collect_only=bool(config.option.collectonly)
+        or config.getoption("--check-variant-collapse", default=False),
     )
+
+    if config.getoption("--check-variant-collapse", default=False):
+        if TestConfig.BUILD_MODE != BuildMode.PRODUCE:
+            raise pytest.UsageError("--check-variant-collapse needs --compile-producer")
+        if TestConfig.SPEED_OF_LIGHT:
+            raise pytest.UsageError(
+                "--check-variant-collapse does not apply to --speed-of-light, "
+                "which compiles every id"
+            )
+        if config.getoption("forked", default=False):
+            # A forked test records its ids in the child, which never hands them back.
+            raise pytest.UsageError(
+                "--check-variant-collapse does not support --forked"
+            )
+        TestConfig.HASH_ONLY = True
+        variant_collapse_check.ENABLED = True
 
     # Create directories from all processes - lock in create_directories handles race
     TestConfig.create_build_directories()
 
     TestConfig.TEST_TARGET.update_from_pytest_config(config)
+
+    # Nothing to check where no kernel will run: a hardware-free session picks its architecture
+    # with CHIP_ARCH, and a producer or a collection only compiles (collection still reads the
+    # card's architecture, it just runs nothing on it). Workers inherit the architecture the
+    # controller already checked.
+    if (
+        worker_id == "master"
+        and not _HARDWARE_FREE
+        and TestConfig.BUILD_MODE is not BuildMode.PRODUCE
+        and not config.option.collectonly
+    ):
+        _verify_chip_architecture()
 
     global _RECORD_TEST_ORDER, _UNIFIED_ORDER_FILE
 
@@ -545,6 +685,11 @@ def pytest_configure(config):
     if config.getoption("--ulp-measure"):
         # Set in the workers too; only the file preparation below is master-only.
         utils_module._ULP_MEASURE_PATH = config.getoption("--ulp-measure")
+    if config.getoption("--ulp-variants"):
+        from . import ulp_affected
+
+        # Set in the workers too; only the truncation below is master-only.
+        ulp_affected.VARIANTS_PATH = Path(config.getoption("--ulp-variants")).absolute()
 
     log_file = "pytest_errors.log"
     if not hasattr(config, "workerinput"):  # executed only by master pytest runner
@@ -560,6 +705,9 @@ def pytest_configure(config):
             raise pytest.UsageError(
                 f"--ulp-measure: cannot prepare the file: {exc}"
             ) from exc
+        if config.getoption("--ulp-variants"):
+            ulp_affected.VARIANTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            ulp_affected.VARIANTS_PATH.write_text("")
         # Refresh order folder with setup_files function
         order_processing.setup_files(TestConfig.ARTEFACTS_DIR / "order_records", True)
         if os.path.exists(log_file):
@@ -654,26 +802,44 @@ def pytest_generate_tests(metafunc):
         ]
 
 
-def _collapse_runtime_only_variants(config, items):
-    """Keep only one test per unique compile key, dropping runtime only duplicates.
+def _compile_group_key(item):
+    """The item's compile group: test function and the compile-time subset of its params.
 
     Tests decorated with ``@parametrize`` that use ``runtime()`` markers carry a
     ``compile_key_fn`` on their ``runtime_axes`` pytest mark.  That function extracts
-    the compile time subset of each item's params.  Items that share the same compile
-    key produce identical ELFs, so only the first is kept for the compile-producer pass.
+    the compile time subset of each item's params. None for an item without the mark.
     """
     from helpers.param_config import RUNTIME_AXES_MARK
 
+    marker = item.get_closest_marker(RUNTIME_AXES_MARK)
+    if marker is None or not getattr(item, "callspec", None):
+        return None
+    compile_key_fn = marker.kwargs["compile_key_fn"]
+    return (item.nodeid.split("[")[0], repr(compile_key_fn(item.callspec.params)))
+
+
+def _runtime_axes(item) -> tuple[str, ...]:
+    """Names of the item's ``runtime()`` axes, empty when it has none."""
+    from helpers.param_config import RUNTIME_AXES_MARK
+
+    marker = item.get_closest_marker(RUNTIME_AXES_MARK)
+    return tuple(marker.kwargs.get("runtime_axes", ())) if marker else ()
+
+
+def _collapse_runtime_only_variants(config, items):
+    """Keep only one test per unique compile key, dropping runtime only duplicates.
+
+    Items that share the same compile key (``_compile_group_key``) produce identical ELFs,
+    so only the first is kept for the compile-producer pass.
+    """
     seen = set()
     keep = []
     deselected = []
     for item in items:
-        marker = item.get_closest_marker(RUNTIME_AXES_MARK)
-        if marker is None or not getattr(item, "callspec", None):
+        key = _compile_group_key(item)
+        if key is None:
             keep.append(item)
             continue
-        compile_key_fn = marker.kwargs["compile_key_fn"]
-        key = (item.nodeid.split("[")[0], repr(compile_key_fn(item.callspec.params)))
         if key not in seen:
             seen.add(key)
             keep.append(item)
@@ -748,7 +914,15 @@ def _select_node_list(config, items):
     wanted = {
         line.strip() for line in Path(path).read_text().splitlines() if line.strip()
     }
-    selected = [item for item in items if item.nodeid in wanted]
+    order, module_order = {}, {}
+    for line in Path(path).read_text().splitlines():
+        if line.strip():
+            order.setdefault(line.strip(), len(order))
+            module_order.setdefault(line.strip().split("::")[0], len(module_order))
+    selected = sorted(
+        (item for item in items if item.nodeid in wanted),
+        key=lambda item: (module_order[item.nodeid.split("::")[0]], order[item.nodeid]),
+    )
     config.hook.pytest_deselected(
         items=[item for item in items if item.nodeid not in wanted]
     )
@@ -758,11 +932,11 @@ def _select_node_list(config, items):
 def _split_by_cost(config, items):
     """Cut the tests, in collection order, into --perf-splits chunks of equal estimated time.
 
-    A test weighs its module's cost from perf_split_costs.json (perf_split_costs_sol.json with
-    --speed-of-light, which compiles every variant) divided by the module's test count. The
+    A test weighs its measured duration from LLK_SPLIT_DURATIONS, or, without that file, its
+    module's cost from the perf_split_costs table divided by the module's test count. The
     chunks are contiguous, so a module's tests, and the ELFs they share, stay in one shard
-    except at a cut point. build_perf_split_costs.py rebuilds both tables. This runs before
-    _collapse_runtime_only_variants, so the compile and run passes cut the same list.
+    except at a cut point. This runs before _collapse_runtime_only_variants, so the compile
+    and run passes cut the same list.
     """
     splits = config.getoption("--perf-splits")
     group = config.getoption("--perf-group")
@@ -773,26 +947,9 @@ def _split_by_cost(config, items):
             "--perf-splits N and --perf-group G go together, with 1 <= G <= N"
         )
 
-    arch = TestConfig.CHIP_ARCH.value
-    costs_file = (
-        "perf_split_costs_sol.json"
-        if TestConfig.SPEED_OF_LIGHT
-        else "perf_split_costs.json"
-    )
-    table = json.loads((Path(__file__).resolve().parents[2] / costs_file).read_text())
-    module_cost = table.get(arch)
-    if module_cost is None:
-        raise pytest.UsageError(f"{costs_file} has no costs for {arch}")
-
-    modules = [item.path.stem for item in items]
-    unknown = sorted(set(modules) - module_cost.keys())
-    if unknown:
-        logger.warning(
-            f"--perf-splits: {costs_file} has no cost for {', '.join(unknown)}; "
-            "each counts as 1 s"
-        )
-    tests_in = collections.Counter(modules)
-    weights = [module_cost.get(m, 1.0) / tests_in[m] for m in modules]
+    weights = _weights_from_durations(items)
+    if weights is None:
+        weights = _weights_from_table(items)
     total = sum(weights)
     if total == 0:
         weights, total = [1.0] * len(items), float(len(items))
@@ -806,6 +963,88 @@ def _split_by_cost(config, items):
         before += weight
     config.hook.pytest_deselected(items=deselected)
     items[:] = selected
+
+
+def _module_costs():
+    costs_file = (
+        "perf_split_costs_sol.json"
+        if TestConfig.SPEED_OF_LIGHT
+        else "perf_split_costs.json"
+    )
+    table = json.loads((Path(__file__).resolve().parents[2] / costs_file).read_text())
+    return costs_file, table.get(TestConfig.CHIP_ARCH.value)
+
+
+def _weights_from_table(items):
+    costs_file, module_cost = _module_costs()
+    if module_cost is None:
+        raise pytest.UsageError(
+            f"{costs_file} has no costs for {TestConfig.CHIP_ARCH.value}"
+        )
+    modules = [item.path.stem for item in items]
+    unknown = sorted(set(modules) - module_cost.keys())
+    if unknown:
+        logger.warning(
+            f"--perf-splits: {costs_file} has no cost for {', '.join(unknown)}; "
+            "each counts as 1 s"
+        )
+    tests_in = collections.Counter(modules)
+    return [module_cost.get(m, 1.0) / tests_in[m] for m in modules]
+
+
+def _weights_from_durations(items):
+    path = os.environ.get("LLK_SPLIT_DURATIONS")
+    if not path or not Path(path).is_file():
+        return None
+    try:
+        durations = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as error:
+        logger.warning(
+            f"--perf-splits: {path} is unreadable ({error}); using the table"
+        )
+        return None
+    if not isinstance(durations, dict):
+        logger.warning(f"--perf-splits: {path} is not an object; using the table")
+        return None
+    known = [durations[item.nodeid] for item in items if item.nodeid in durations]
+    if not known:
+        return None
+    mean = sum(known) / len(known)
+    logger.info(
+        f"--perf-splits: {path} has durations for {len(known)} of {len(items)} tests"
+    )
+    return [durations.get(item.nodeid, mean) for item in items]
+
+
+def _store_split_durations(session):
+    config = session.config
+    if config.getoption("--perf-splits") is None:
+        return
+    workers = config.getoption("numprocesses", None)
+    workers = workers if isinstance(workers, int) and workers > 0 else 1
+    path = Path(".perf_split_durations")
+    durations = (
+        json.loads(path.read_text())
+        if TestConfig.BUILD_MODE == BuildMode.CONSUME and path.is_file()
+        else {}
+    )
+    reporter = config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is None:
+        return
+    reports = [
+        r
+        for rs in reporter.stats.values()
+        for r in rs
+        if isinstance(r, pytest.TestReport)
+    ]
+    total = sum(r.duration for r in reports)
+    start = getattr(config, "_llk_split_start", None)
+    scale = (time.perf_counter() - start) / total if start and total else 1 / workers
+    for report in reports:
+        durations[report.nodeid] = (
+            durations.get(report.nodeid, 0.0) + report.duration * scale
+        )
+    path.write_text(json.dumps(durations))
 
 
 def _restore_test_order(config, items):
@@ -854,7 +1093,11 @@ def pytest_collection_modifyitems(config, items):
     _split_by_cost(config, items)
     _restore_test_order(config, items)
 
-    if TestConfig.BUILD_MODE == BuildMode.PRODUCE and not TestConfig.SPEED_OF_LIGHT:
+    if (
+        TestConfig.BUILD_MODE == BuildMode.PRODUCE
+        and not TestConfig.SPEED_OF_LIGHT
+        and not variant_collapse_check.ENABLED
+    ):
         _collapse_runtime_only_variants(config, items)
 
     return result
@@ -870,6 +1113,11 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
     if TestConfig.CHIP_ARCH != ChipArchitecture.QUASAR:
         terminalreporter.short_test_summary = no_summary
     terminalreporter.showfspath = False
+
+    collapse_report = getattr(config, "_llk_variant_collapse_report", None)
+    if collapse_report:
+        terminalreporter.write_sep("=", "variant collapse check")
+        terminalreporter.write_line(collapse_report)
 
 
 def _stringify_params(params):
@@ -966,6 +1214,14 @@ def pytest_runtest_makereport(item, call):
             },
         )
 
+    if variant_collapse_check.ENABLED and report.when == "call":
+        group = _compile_group_key(item)
+        if group is not None:
+            variant_collapse_check.record(
+                " ".join(group), item.nodeid, TestConfig.HASHED_VARIANT_IDS
+            )
+        TestConfig.HASHED_VARIANT_IDS.clear()
+
     if hasattr(item, "callspec") and item.callspec:
         report.test_params = _stringify_params(item.callspec.params)
     else:
@@ -981,6 +1237,7 @@ def pytest_runtest_makereport(item, call):
         if (
             TestConfig.SKIP_JUST_FOR_COMPILE_MARKER in skip_reason
             or TestConfig.SKIP_JUST_FOR_STIMULI_MARKER in skip_reason
+            or TestConfig.SKIP_JUST_FOR_HASH_MARKER in skip_reason
         ):
             report.outcome = "passed"
 
@@ -1083,12 +1340,19 @@ def pytest_runtest_setup(item):
     """
     global _reset_simulator_pending
 
+    TestConfig.HASHED_VARIANT_IDS.clear()
+    TestConfig.CURRENT_RUNTIME_AXES = _runtime_axes(item)
+
     if item.config.getoption("forked", default=False):
         # a forked test shares the worker heap copy on write, so keep full collections off it
         gc.freeze()
 
     if _worker_fatal is not None:
         _fail_xdist_worker(item, _worker_fatal)
+
+    stop_at = os.environ.get("LLK_STOP_AT")
+    if stop_at and datetime.datetime.now().timestamp() > float(stop_at):
+        pytest.skip("past the LLK_STOP_AT deadline")
 
     if _sim_host_pid is not None and not pid_alive(_sim_host_pid):
         _fail_xdist_worker(
@@ -1114,6 +1378,7 @@ def pytest_runtest_setup(item):
 def pytest_sessionstart(session):
     if hasattr(session.config, "workerinput"):
         return
+    session.config._llk_split_start = time.perf_counter()
     # Under xdist no test runs on the controller; start the host before xdist's (trylast)
     # pytest_sessionstart spawns the workers.
     if (
@@ -1151,8 +1416,12 @@ def _dump_perf_report(test_module: str, worker_id: str, report: PerfReport):
     """Write this worker's raw and post-processed CSVs of the module, over every chunk of it the worker ran."""
     # More than one schema means two unrelated tests/ops share this module (split them into separate files) or one
     # test emits inconsistent columns across its sweep.
+    # Keyed by the output directory too: each code position dumps into its own directory, and a
+    # shared key would carry position 0's rows into every other position's file.
     merged = _module_report(
-        f"{test_module}.{worker_id}", report, f"{test_module} (worker {worker_id})"
+        f"{TestConfig.PERF_DATA_DIR}/{test_module}.{worker_id}",
+        report,
+        f"{test_module} (worker {worker_id})",
     )
     merged.dump_csv(TestConfig.PERF_DATA_DIR / f"{test_module}.{worker_id}.csv")
 
@@ -1203,6 +1472,7 @@ def perf_report(request, worker_id):
     test_module = request.path.stem
 
     temp_report = PerfReport()
+    PerfConfig.SHIFT_REPORTS = {shift: PerfReport() for shift in CODE_SHIFTS[1:]}
 
     try:
         yield temp_report
@@ -1216,16 +1486,59 @@ def perf_report(request, worker_id):
         return
 
     _dump_perf_report(test_module, worker_id, temp_report)
+    for shift, report in PerfConfig.SHIFT_REPORTS.items():
+        with _shift_output(shift):
+            _dump_perf_report(test_module, worker_id, report)
+
+
+@contextlib.contextmanager
+def _shift_output(shift):
+    saved_dir, saved_tag = TestConfig.PERF_DATA_DIR, os.environ.get("PERF_RUN_TAG")
+    TestConfig.PERF_DATA_DIR = TestConfig.ARTEFACTS_DIR / f"temp_perf_data_p{shift}"
+    os.environ["PERF_RUN_TAG"] = f"p{shift}"
+    try:
+        yield
+    finally:
+        TestConfig.PERF_DATA_DIR = saved_dir
+        if saved_tag is None:
+            os.environ.pop("PERF_RUN_TAG", None)
+        else:
+            os.environ["PERF_RUN_TAG"] = saved_tag
 
 
 @pytest.hookimpl(optionalhook=True)
 def pytest_testnodedown(node, error):
-    """Merge an xdist worker's ``--ulp-emit`` measurements into the controller's."""
+    """Merge an xdist worker's ``--ulp-emit`` measurements and ``--check-variant-collapse``
+    records into the controller's."""
     from . import ulp_sweep
 
     ulp_sweep.merge_measured(
         getattr(node, "workeroutput", {}).get(ulp_sweep.WORKEROUTPUT_KEY)
     )
+    variant_collapse_check.merge(
+        getattr(node, "workeroutput", {}).get(variant_collapse_check.WORKEROUTPUT_KEY)
+    )
+
+
+def _finish_variant_collapse_check(session):
+    """Under ``--check-variant-collapse``, fail the session if a compile group split.
+
+    The verdict is printed by pytest_terminal_summary, which starts on a fresh line.
+    """
+    if not variant_collapse_check.ENABLED:
+        return
+    split = variant_collapse_check.split_groups(variant_collapse_check.RECORDS)
+    if not split:
+        session.config._llk_variant_collapse_report = (
+            f"--check-variant-collapse: {len(variant_collapse_check.RECORDS)} id(s) checked, "
+            "every compile group hashes to one variant id"
+        )
+        return
+    session.config._llk_variant_collapse_report = variant_collapse_check.format_report(
+        split
+    )
+    if session.exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def _finish_ulp_emit(session):
@@ -1278,12 +1591,21 @@ def pytest_sessionfinish(session):
             session.config.workeroutput[ulp_sweep.WORKEROUTPUT_KEY] = (
                 ulp_sweep.export_measured()
             )
+        if variant_collapse_check.ENABLED:
+            session.config.workeroutput[variant_collapse_check.WORKEROUTPUT_KEY] = (
+                variant_collapse_check.export()
+            )
         return
 
     _finish_ulp_emit(session)
+    _finish_variant_collapse_check(session)
+    _store_split_durations(session)
 
     if not _HARDWARE_FREE and TestConfig.BUILD_MODE != BuildMode.PRODUCE:
         combine_perf_reports()
+        for shift in CODE_SHIFTS[1:]:
+            with _shift_output(shift):
+                combine_perf_reports()
 
         # This was set by pytest CLI argument in pytest_configure call
         if _RECORD_TEST_ORDER:

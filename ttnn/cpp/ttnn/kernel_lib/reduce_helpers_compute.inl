@@ -26,10 +26,18 @@ namespace compute_kernel_lib {
 namespace detail {
 
 // SFPU MAX fold
+// UInt32 folds do not exist on Quasar but ARCH_QUASAR guards are needed since the compiler
+// checks for them even in a branch that is not taken.
 template <DataFormat format>
 ALWI void sfpu_reduce_max_fold_init() {
     if constexpr (format == DataFormat::Int32) {
         binary_max_int32_tile_init();
+    } else if constexpr (is_uint32_format(format)) {
+#ifndef ARCH_QUASAR
+        binary_max_uint32_tile_init();
+#else
+        static_assert(!is_uint32_format(format), "UInt32 SFPU reduce is not supported on Quasar");
+#endif
     } else {
         binary_max_tile_init();
     }
@@ -39,6 +47,12 @@ template <DataFormat format>
 ALWI void sfpu_reduce_max_fold_tile(uint32_t a, uint32_t b, uint32_t out) {
     if constexpr (format == DataFormat::Int32) {
         binary_max_int32_tile(a, b, out);
+    } else if constexpr (is_uint32_format(format)) {
+#ifndef ARCH_QUASAR
+        binary_max_uint32_tile(a, b, out);
+#else
+        static_assert(!is_uint32_format(format), "UInt32 SFPU reduce is not supported on Quasar");
+#endif
     } else {
         binary_max_tile(a, b, out);
     }
@@ -49,6 +63,12 @@ template <DataFormat format>
 ALWI void sfpu_reduce_min_fold_init() {
     if constexpr (format == DataFormat::Int32) {
         binary_min_int32_tile_init();
+    } else if constexpr (is_uint32_format(format)) {
+#ifndef ARCH_QUASAR
+        binary_min_uint32_tile_init();
+#else
+        static_assert(!is_uint32_format(format), "UInt32 SFPU reduce is not supported on Quasar");
+#endif
     } else {
         binary_min_tile_init();
     }
@@ -58,42 +78,48 @@ template <DataFormat format>
 ALWI void sfpu_reduce_min_fold_tile(uint32_t a, uint32_t b, uint32_t out) {
     if constexpr (format == DataFormat::Int32) {
         binary_min_int32_tile(a, b, out);
+    } else if constexpr (is_uint32_format(format)) {
+#ifndef ARCH_QUASAR
+        binary_min_uint32_tile(a, b, out);
+#else
+        static_assert(!is_uint32_format(format), "UInt32 SFPU reduce is not supported on Quasar");
+#endif
     } else {
         binary_min_tile(a, b, out);
     }
 }
 
-// SFPU cross-tile add. Int32 uses add_int_tile; Float32 uses add_binary_tile for
+// SFPU cross-tile add. Int32 and UInt32 use add_int_tile; Float32 uses add_binary_tile for
 // accurate fp32 accumulation. add_binary_tile is unavailable on Quasar, so guard
 // it with ARCH_QUASAR to avoid template lookup failures.
 template <DataFormat format>
 ALWI void sfpu_reduce_sum_fold_init() {
-    if constexpr (format == DataFormat::Int32) {
+    if constexpr (is_int_reduce_format(format)) {
         add_int_tile_init();
     } else {
 #ifndef ARCH_QUASAR
         add_binary_tile_init();
 #else
-        static_assert(format == DataFormat::Int32, "Accurate fp32 SFPU reduce is not supported on Quasar");
+        static_assert(is_int_reduce_format(format), "Accurate fp32 SFPU reduce is not supported on Quasar");
 #endif
     }
 }
 
 template <DataFormat format>
 ALWI void sfpu_reduce_sum_fold_tile(uint32_t a, uint32_t b, uint32_t out) {
-    if constexpr (format == DataFormat::Int32) {
+    if constexpr (is_int_reduce_format(format)) {
         add_int_tile<format>(a, b, out);
     } else {
 #ifndef ARCH_QUASAR
         add_binary_tile(a, b, out);
 #else
-        static_assert(format == DataFormat::Int32, "Accurate fp32 SFPU reduce is not supported on Quasar");
+        static_assert(is_int_reduce_format(format), "Accurate fp32 SFPU reduce is not supported on Quasar");
 #endif
     }
 }
 
 // Pool-type dispatched cross-tile fold init (MAX -> binary_max, MIN -> binary_min, SUM -> add).
-// Used by compute_kernel_lib::reduce() for the Int32 SFPU path and for accurate fp32 reduces.
+// Used by compute_kernel_lib::reduce() for the integer SFPU path and for accurate fp32 reduces.
 template <PoolType pool_type, DataFormat format>
 ALWI void sfpu_reduce_fold_init() {
     if constexpr (pool_type == PoolType::SUM) {
@@ -133,17 +159,18 @@ ALWI bool sfpu_is_first_tile(uint32_t axis_index, const AccumulateT& accumulate)
     return axis_index == 0;
 }
 
-// Post-reduce scalar multiply. mul_unary_tile is fp32-only, so Int32 is bracketed with typecasts
-// (truncates toward zero on the way back); all other formats use plain mul_unary_tile.
+// Post-reduce scalar multiply. mul_unary_tile is fp32-only, so Int32/UInt32 are bracketed with typecasts
+// (truncates toward zero on the way back). For UInt32 a negative product becomes 0. All other formats use
+// plain mul_unary_tile.
 template <DataFormat reduce_format>
 ALWI void reduce_post_mul_tile(uint32_t dst, uint32_t scaler_bits) {
-    if constexpr (reduce_format == DataFormat::Int32) {
-        typecast_tile_init<(uint32_t)DataFormat::Int32, (uint32_t)DataFormat::Float32>();
-        typecast_tile<(uint32_t)DataFormat::Int32, (uint32_t)DataFormat::Float32>(dst);
+    if constexpr (is_int_reduce_format(reduce_format)) {
+        typecast_tile_init<(uint32_t)reduce_format, (uint32_t)DataFormat::Float32>();
+        typecast_tile<(uint32_t)reduce_format, (uint32_t)DataFormat::Float32>(dst);
         binop_with_scalar_tile_init();
         mul_unary_tile(dst, scaler_bits);
-        typecast_tile_init<(uint32_t)DataFormat::Float32, (uint32_t)DataFormat::Int32>();
-        typecast_tile<(uint32_t)DataFormat::Float32, (uint32_t)DataFormat::Int32>(dst);
+        typecast_tile_init<(uint32_t)DataFormat::Float32, (uint32_t)reduce_format>();
+        typecast_tile<(uint32_t)DataFormat::Float32, (uint32_t)reduce_format>(dst);
     } else {
         binop_with_scalar_tile_init();
         mul_unary_tile(dst, scaler_bits);
@@ -260,6 +287,35 @@ ALWI void reload_accumulator_if_needed(
     }
 }
 
+// SFPU MAX/MIN cannot seed DST with the reloaded accumulator: the masked pack left zeros outside
+// the reduced lane, and those zeros win the element-wise fold. Fold it in after the intra-tile reduce.
+template <PoolType reduce_type, typename AccumulateT, bool is_sfpu>
+inline constexpr bool sfpu_defers_accumulator =
+    is_sfpu && is_accumulate_v<AccumulateT> && (reduce_type == PoolType::MAX || reduce_type == PoolType::MIN);
+
+template <PoolType reduce_type, DataFormat reduce_format, typename AccumulateT>
+ALWI void fold_deferred_accumulator(
+    uint32_t input_dfb_id, const AccumulateT& accumulate, uint32_t dst_base, uint32_t work_dst, uint32_t count) {
+    if (accumulate.is_first()) {
+        return;
+    }
+    accumulate.config.wait_front(count);
+    reconfig_data_format_srca(input_dfb_id, accumulate.config.cb_accumulator);
+    copy_init(accumulate.config.cb_accumulator);
+    detail::sfpu_reduce_fold_init<reduce_type, reduce_format>();
+    for (uint32_t k = 0; k < count; ++k) {
+        copy_tile(accumulate.config.cb_accumulator, k, work_dst);
+        if constexpr (reduce_type == PoolType::MIN) {
+            detail::sfpu_reduce_min_fold_tile<reduce_format>(dst_base + k, work_dst, dst_base + k);
+        } else {
+            detail::sfpu_reduce_max_fold_tile<reduce_format>(dst_base + k, work_dst, dst_base + k);
+        }
+    }
+    accumulate.config.pop_front(count);
+    reconfig_data_format_srca(accumulate.config.cb_accumulator, input_dfb_id);
+    copy_init(input_dfb_id);
+}
+
 template <ReduceInputPolicy input_policy>
 ALWI void assert_input_dfb_size(uint32_t input_dfb_id, uint32_t tiles_per_bulk, uint32_t total_tiles) {
     if constexpr (waits_per_tile(input_policy)) {
@@ -303,21 +359,21 @@ ALWI void reduce(
     ReduceInputMemoryLayout input_memory_layout,
     AccumulateT accumulate,
     PostReduceOp post_reduce_op) {
-    // Int32 and Accurate fp32 route to the SFPU via is_sfpu_reduce_path<>(); others use FPU/GMPOOL.
+    // Int32, UInt32 and Accurate fp32 route to the SFPU via is_sfpu_reduce_path<>(); others use FPU/GMPOOL.
     constexpr DataFormat reduce_format = static_cast<DataFormat>(unpack_src_format[input_dfb_id]);
     // =============================================================================
     // Static Assertions (compile-time validation)
     // =============================================================================
     static_assert(
         (reduce_type != PoolType::MAX && reduce_type != PoolType::SUM) ||
-            reduce_dim != ReduceDim::REDUCE_SCALAR || reduce_format != DataFormat::Int32,
-        "Int32 MAX/SUM REDUCE_SCALAR is not supported (host decomposes Int32 HW reduce into W-then-H)");
+            reduce_dim != ReduceDim::REDUCE_SCALAR || !is_int_reduce_format(reduce_format),
+        "Int32/UInt32 MAX/SUM REDUCE_SCALAR is not supported (host decomposes an integer HW reduce into W-then-H)");
     static_assert(
-        reduce_type != PoolType::AVG || reduce_format != DataFormat::Int32,
-        "Int32 AVG (mean) is not supported");
+        reduce_type != PoolType::AVG || !is_int_reduce_format(reduce_format),
+        "Int32/UInt32 AVG (mean) is not supported");
     static_assert(
         reduce_type != PoolType::MIN || is_sfpu_reduce_path<reduce_type, reduce_dim, reduce_format, fp32_mode>(),
-        "MIN requires an SFPU path: Int32, bf16, or Accurate fp32, bf16 only on Quasar, on REDUCE_ROW/COL. "
+        "MIN requires an SFPU path: Int32, UInt32, bf16, or Accurate fp32, bf16 only on Quasar, on REDUCE_ROW/COL. "
         "The FPU has no min pool at all, so every other MIN is lowered to -MAX(-x) and arrives as PoolType::MAX");
     static_assert(
         is_accumulation_type_v<AccumulateT>,
@@ -370,6 +426,7 @@ ALWI void reduce(
     const uint32_t num_batches = input_block_shape.batches;
 
     constexpr bool is_sfpu = is_sfpu_reduce_path<reduce_type, reduce_dim, reduce_format, fp32_mode>();
+    constexpr bool defer_acc = sfpu_defers_accumulator<reduce_type, AccumulateT, is_sfpu>;
 
     // The caller's buffers, bound by reference; reduce() never constructs a DataflowBuffer of its own.
     ASSERT(input_dfb.get_id() == input_dfb_id);
@@ -508,11 +565,13 @@ ALWI void reduce(
                 tile_regs_acquire();
 
                 // Reload accumulator if needed (zero overhead when AccumulateT is NoAccumulation)
-                reload_accumulator_if_needed<reduce_type, reduce_dim, AccumulateT, is_sfpu>(
-                    input_dfb_id, scaler_dfb_id, accumulate);
+                if constexpr (!defer_acc) {
+                    reload_accumulator_if_needed<reduce_type, reduce_dim, AccumulateT, is_sfpu>(
+                        input_dfb_id, scaler_dfb_id, accumulate);
+                }
                 if constexpr (is_sfpu) {
                     // Fold needed if the axis has >1 tile, or Accumulate reloaded a result into DST.
-                    if (Wt > 1 || !detail::sfpu_is_first_tile(0, accumulate)) {
+                    if (Wt > 1 || (!defer_acc && !detail::sfpu_is_first_tile(0, accumulate))) {
                         detail::sfpu_reduce_fold_init<reduce_type, reduce_format>();
                     }
                 }
@@ -521,7 +580,7 @@ ALWI void reduce(
                 for (uint32_t wt = 0; wt < Wt; ++wt) {
                     if constexpr (is_sfpu) {
                         constexpr uint32_t sfpu_work_dst = 1;
-                        const bool is_first_tile = detail::sfpu_is_first_tile(wt, accumulate);
+                        const bool is_first_tile = defer_acc ? (wt == 0) : detail::sfpu_is_first_tile(wt, accumulate);
                         if constexpr (waits_per_tile(input_policy)) {
                             input_dfb.wait_front(onetile);
                             detail::sfpu_copy_and_fold<reduce_type, reduce_format>(
@@ -553,6 +612,10 @@ ALWI void reduce(
                 if constexpr (is_sfpu) {
                     sfpu_reduce_init<reduce_type, reduce_format>();
                     sfpu_reduce<reduce_type, reduce_format, reduce_dim>(dst_idx, /*ct_dim=*/1, /*rt_dim=*/1);
+                    if constexpr (defer_acc) {
+                        fold_deferred_accumulator<reduce_type, reduce_format>(
+                            input_dfb_id, accumulate, dst_idx, /*work_dst=*/1, /*count=*/1);
+                    }
                 }
 
                 // Call post-reduce operation (e.g., recip_tile for softmax)
@@ -617,11 +680,13 @@ ALWI void reduce(
                 tile_regs_acquire();
 
                 // Reload accumulator if needed (zero overhead when AccumulateT is NoAccumulation)
-                reload_accumulator_if_needed<reduce_type, reduce_dim, AccumulateT, is_sfpu>(
-                    input_dfb_id, scaler_dfb_id, accumulate, current_chunk);
+                if constexpr (!defer_acc) {
+                    reload_accumulator_if_needed<reduce_type, reduce_dim, AccumulateT, is_sfpu>(
+                        input_dfb_id, scaler_dfb_id, accumulate, current_chunk);
+                }
                 if constexpr (is_sfpu) {
                     // Fold needed if the axis has >1 tile, or Accumulate reloaded a result into DST.
-                    if (Ht > 1 || !detail::sfpu_is_first_tile(0, accumulate)) {
+                    if (Ht > 1 || (!defer_acc && !detail::sfpu_is_first_tile(0, accumulate))) {
                         detail::sfpu_reduce_fold_init<reduce_type, reduce_format>();
                     }
                 }
@@ -631,7 +696,8 @@ ALWI void reduce(
                     uint32_t dst_idx = get_dst_index(accumulate);
                     for (uint32_t i = wt; i < chunk_end; ++i) {
                         if constexpr (is_sfpu) {
-                            const bool is_first_tile = detail::sfpu_is_first_tile(ht, accumulate);
+                            const bool is_first_tile =
+                                defer_acc ? (ht == 0) : detail::sfpu_is_first_tile(ht, accumulate);
                             constexpr uint32_t sfpu_work_dst = chunk_size;
                             if constexpr (waits_per_tile(input_policy)) {
                                 input_dfb.wait_front(onetile);
@@ -675,6 +741,10 @@ ALWI void reduce(
                         sfpu_reduce<reduce_type, reduce_format, reduce_dim>(
                             sfpu_base_dst + k, /*ct_dim=*/1, /*rt_dim=*/1);
                     }
+                    if constexpr (defer_acc) {
+                        fold_deferred_accumulator<reduce_type, reduce_format>(
+                            input_dfb_id, accumulate, sfpu_base_dst, /*work_dst=*/chunk_size, current_chunk);
+                    }
                 }
 
                 // Post-reduce operation for each output tile in chunk
@@ -704,11 +774,12 @@ ALWI void reduce(
         }
     }
 
-    // Cleanup
+    // Cleanup. reduce_uninit takes the data operand: on Quasar it restores that operand's unpacker and ALU formats
+    // when a column reduce moved an MxFp4 input to the 2x-packed src format (a no-op for every other input).
     if constexpr (is_sfpu) {
         PACK((llk_pack_reduce_mask_clear()));
     } else {
-        reduce_uninit();
+        reduce_uninit(input_dfb_id);
     }
 }
 

@@ -2,25 +2,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "pool_op.hpp"
-#include "tt-metalium/circular_buffer_config.hpp"
-#include "tt-metalium/constants.hpp"
-#include "tt-metalium/tensor_accessor_args.hpp"
-#include "tt-metalium/tt_backend_api_types.hpp"
+#include "tt-metalium/workload/legacy/circular_buffer_config.hpp"
+#include "tt-metalium/data_formats/tile_constants.hpp"
+#include "tt-metalium/workload/legacy/tensor_accessor_args.hpp"
+#include "tt-metalium/data_formats/data_format.hpp"
 #include "ttnn/operations/cb_utils.hpp"
 #include "ttnn/operations/pool/pool_utils.hpp"
-#include "tt-metalium/host_buffer.hpp"
-#include "tt-metalium/buffer.hpp"
+#include "tt-metalium/memory/buffer/host_buffer.hpp"
+#include "tt-metalium/memory/buffer/buffer.hpp"
 #include "ttnn/tensor/types.hpp"
 #include <cstdint>
 #include <optional>
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include "ttnn/tensor/storage.hpp"
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <algorithm>
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
@@ -251,7 +252,7 @@ std::vector<uint32_t> generate_core_starting_indices(
         const auto& [output_shard_start, _] = item.output_range;
         if (output_shard_start >= op_trace_metadata.size()) {
             // this core has no output
-            starting_indices.push_back(0);
+            starting_indices.insert(starting_indices.end(), repeat_factor, 0);
             continue;
         }
         TT_ASSERT(item.input_range.start == op_trace_metadata[output_shard_start]);
@@ -339,19 +340,27 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
         return_indices,
         in_h,
         in_w,
-        output_layout);
+        output_layout,
+        input.device()->arch());
     const bool indexes_32_bit = return_indices && params.index_format == tt::DataFormat::UInt32;
+
+    const auto device_arch = input.device()->arch();
+    const bool default_fp32_acc = (params.is_avg_pool && params.is_large_kernel) || indexes_32_bit;
+    // HiFi4 with fp32_dest_acc_en can give incorrect avg pool results on Wormhole (#38306).
+    const auto default_math_fidelity =
+        (params.is_avg_pool && params.is_large_kernel && device_arch == tt::ARCH::WORMHOLE_B0)
+            ? tt::tt_metal::MathFidelity::HiFi3
+            : tt::tt_metal::MathFidelity::HiFi4;
 
     // Initialize device compute kernel config with user-provided config or defaults
     const auto device_compute_kernel_config = init_device_compute_kernel_config(
-        input.device()->arch(),
+        device_arch,
         compute_kernel_config,
-        tt::tt_metal::MathFidelity::HiFi4,
-        false,                                                             // math_approx_mode
-        (params.is_avg_pool && params.is_large_kernel) || indexes_32_bit,  // fp32_dest_acc_en
-        false,                                                             // packer_l1_acc
-        (params.is_large_kernel && return_indices) || indexes_32_bit       // dst_full_sync_en
-    );
+        default_math_fidelity,
+        false,
+        default_fp32_acc,
+        false,
+        (params.is_large_kernel && return_indices) || indexes_32_bit);
 
     // With fp32_dest_acc_en in half-sync mode DEST holds only 4 fp32 tiles, so a channel chunk must not
     // exceed 4 tiles (grid_sample applies the same limit). Full-sync DEST holds 8 and keeps the wider chunk.
@@ -390,6 +399,7 @@ static tt::tt_metal::ProgramDescriptor pool2d_multi_core_sharded_with_halo_v2_im
         outputs[0].dtype(),
         {output_shard_shape[0], output_shard_shape[1]},
         config_tensor_in_dram,
+        tt::tt_metal::experimental::get_device_properties(*input.device()).dram_alignment(),
         reader_indices_actual_page_size);
 
     const auto& input_shape = input.padded_shape();

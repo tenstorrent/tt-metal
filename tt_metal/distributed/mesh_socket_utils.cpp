@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <tt_stl/fmt.hpp>
 #include "tt_metal/distributed/mesh_socket_utils.hpp"
 #include "distributed/mesh_device_impl.hpp"
@@ -9,33 +12,47 @@
 #include "impl/context/metal_context.hpp"
 #include <internal/service/service_core_manager.hpp>
 #include "impl/context/metal_env_impl.hpp"
+#include "impl/debug/inspector/inspector.hpp"
 #include "tt_metal/distributed/mesh_socket_serialization.hpp"
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
-#include <tt-metalium/distributed_context.hpp>
-#include <tt-metalium/system_mesh.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
 #include <internal/mesh_device.hpp>
 
 using namespace tt::tt_metal::distributed::multihost;
 
 namespace tt::tt_metal::distributed {
 
-void validate_host_socket_allocation(MeshDevice& mesh_device, const MeshCoreCoord& endpoint) {
-    const auto& context = mesh_device.impl().coowner_context();
-    if (!context) {
-        return;
-    }
+bool host_socket_endpoint_is_service_core(MeshDevice& mesh_device, const MeshCoreCoord& endpoint) {
     uint32_t local_service_core = 0;
     if (mesh_device.is_local(endpoint.device_coord)) {
         auto* device = internal::get_device(mesh_device, endpoint.device_coord);
         auto& service = mesh_device.impl().metal_context().get_service_core_manager();
         local_service_core = service.claimed_cores(device->id()).contains(endpoint.core_coord) ? 1 : 0;
     }
+    const auto& context = mesh_device.impl().coowner_context();
+    if (!context) {
+        return local_service_core != 0;
+    }
     uint32_t service_core = 0;
     context->all_reduce(
         ttsl::Span<uint32_t>(&local_service_core, 1), ttsl::Span<uint32_t>(&service_core, 1), ReduceOp::MAX);
-    TT_FATAL(service_core == 0, "Host sockets on shared meshes do not support claimed service-core endpoints.");
+    return service_core != 0;
+}
+
+void validate_host_socket_allocation(MeshDevice& mesh_device, const MeshCoreCoord& endpoint) {
+    if (!mesh_device.impl().coowner_context()) {
+        return;
+    }
+    const bool service_core = host_socket_endpoint_is_service_core(mesh_device, endpoint);
+    // TT_METAL_SOCKET_COOWNERS_MIRROR=1 (see mesh_socket.cpp): every co-owner builds the same host socket on its own
+    // chips' service cores, so the claim is symmetric across the shared mesh.
+    if (mesh_device.impl().metal_env().get_rtoptions().get_socket_coowners_mirror()) {
+        return;
+    }
+    TT_FATAL(!service_core, "Host sockets on shared meshes do not support claimed service-core endpoints.");
 }
 
 bool rank_owns_host_socket_endpoint(const MeshDevice* mesh_device, const MeshCoreCoord& endpoint) {
@@ -44,6 +61,49 @@ bool rank_owns_host_socket_endpoint(const MeshDevice* mesh_device, const MeshCor
 
 void validate_host_socket_access(bool rank_owns_endpoint, const MeshCoreCoord& endpoint) {
     TT_FATAL(rank_owns_endpoint, "Host socket I/O requires the rank owning endpoint {}.", endpoint.device_coord);
+}
+
+DeviceAddr host_socket_l1_region_address(
+    const MeshDevice& mesh_device,
+    const MeshCoreCoord& endpoint,
+    const MeshBuffer& buffer,
+    uint32_t offset,
+    uint32_t size) {
+    TT_FATAL(buffer.is_allocated(), "A host socket's L1 buffer must be allocated.");
+    TT_FATAL(buffer.device() == &mesh_device, "A host socket's L1 buffer must be on the socket's mesh device.");
+    const auto& local_config = buffer.device_local_config();
+    TT_FATAL(local_config.buffer_type == BufferType::L1, "A host socket's buffer must be in L1.");
+    const auto& sharding = local_config.sharding_args;
+    bool on_core = false;
+    if (const auto& spec = sharding.buffer_distribution_spec()) {
+        const auto& cores = spec->cores_with_data();
+        on_core = std::find(cores.begin(), cores.end(), endpoint.core_coord) != cores.end();
+    } else if (const auto& spec = sharding.shard_spec()) {
+        on_core = spec->grid().contains(endpoint.core_coord);
+    }
+    TT_FATAL(
+        is_sharded(sharding.buffer_layout()) && on_core,
+        "A host socket's L1 buffer must be sharded with a shard on the socket's core ({}, {}).",
+        endpoint.core_coord.x,
+        endpoint.core_coord.y);
+    const uint32_t l1_alignment = mesh_device.impl().metal_env().get_hal().get_alignment(HalMemType::L1);
+    TT_FATAL(offset % l1_alignment == 0, "Host socket offset {} in its L1 buffer must be L1-aligned.", offset);
+    const DeviceAddr shard_size = buffer.aligned_size_per_bank();
+    TT_FATAL(
+        static_cast<DeviceAddr>(offset) + size <= shard_size,
+        "Host socket region [{}, {}) does not fit the {} B shard of its L1 buffer.",
+        offset,
+        static_cast<DeviceAddr>(offset) + size,
+        shard_size);
+    // A per-core buffer places each chip's shard on its own and leaves the mesh-wide address at zero, so read a chip's
+    // shard: the endpoint chip's where this rank drives it, else the reference (first local) chip's.
+    const bool owner = mesh_device.is_local(endpoint.device_coord);
+    const Buffer& device_buffer =
+        owner ? *buffer.get_device_buffer(endpoint.device_coord) : *buffer.get_reference_buffer();
+    const DeviceAddr address =
+        experimental::per_core_allocation::get_shard_base_address(device_buffer, endpoint.core_coord) + offset;
+    TT_FATAL(!owner || address % l1_alignment == 0, "Host socket address 0x{:x} must be L1-aligned.", address);
+    return address;
 }
 
 namespace {
@@ -268,22 +328,38 @@ bool socket_is_fully_per_core(const SocketConfig& config) {
            socket_endpoint_uses_per_core_allocation(config, SocketEndpoint::RECEIVER);
 }
 
-// Logical core -> page index within a device's shard of the config buffer, used by
+// Logical core -> page index within the shard of the config buffer on a local device, used by
 // write_socket_configs to find the entry for a given socket core.
 //
-// A lockstep config buffer reads this off its backing buffer's page mapping. A per-core config
-// buffer has no backing buffer (MeshBuffer::create's per-core branch gives each device its own
-// Buffer), and needs none: per-core requires a single (device, core) for the endpoint, so the
-// shard is one page belonging to that core.
+// A lockstep config buffer reads this off the device buffer's page mapping. A per-core config
+// buffer needs no page mapping: per-core requires a single (device, core) for the endpoint, so
+// the shard is one page belonging to that core.
 std::unordered_map<CoreCoord, uint32_t> config_buffer_core_to_id(
-    const std::shared_ptr<MeshBuffer>& config_buffer, const SocketConfig& config, SocketEndpoint socket_endpoint) {
+    const std::shared_ptr<MeshBuffer>& config_buffer,
+    const MeshCoordinate& device_coord,
+    const SocketConfig& config,
+    SocketEndpoint socket_endpoint) {
     if (socket_endpoint_uses_per_core_allocation(config, socket_endpoint)) {
         const auto cores = socket_endpoint_cores(config, socket_endpoint);
         return {{cores.begin()->core_coord, 0}};
     }
-    auto* backing_buffer = config_buffer->get_backing_buffer();
-    TT_FATAL(backing_buffer, "Lockstep socket config buffer has no backing buffer to derive its page mapping from.");
-    return backing_buffer->get_buffer_page_mapping()->core_to_core_id;
+    return config_buffer->get_device_buffer(device_coord)->get_buffer_page_mapping()->core_to_core_id;
+}
+
+std::shared_ptr<MeshBuffer> create_per_core_socket_buffer(
+    const ReplicatedBufferConfig& replicated_config,
+    const DeviceLocalBufferConfig& device_local_config,
+    MeshDevice& mesh_device,
+    const MeshCoordinate& device_coord) {
+    TT_FATAL(
+        mesh_device.is_local(device_coord),
+        "A per-core socket buffer lives only on its endpoint device {}, which this rank does not drive. Create the "
+        "socket on the rank that drives that device (a rank-scoped socket), or set per_core_allocation to false.",
+        device_coord);
+    auto buffer = experimental::per_core_allocation::create_on_single_device(
+        replicated_config, device_local_config, &mesh_device, device_coord);
+    Inspector::mesh_buffer_allocated(buffer.get());
+    return buffer;
 }
 
 std::shared_ptr<MeshBuffer> create_socket_config_buffer(
@@ -323,7 +399,8 @@ std::shared_ptr<MeshBuffer> create_socket_config_buffer(
     // co-owner allocates it (create_socket_pair, mesh-scoped sockets). Only the rank-scoped path
     // skips co-owners; that precondition is checked once in the MeshSocket constructor.
     auto sharding_args = BufferShardingArgs(shard_params, TensorMemoryLayout::HEIGHT_SHARDED);
-    if (socket_endpoint_uses_per_core_allocation(config, socket_endpoint)) {
+    const bool per_core = socket_endpoint_uses_per_core_allocation(config, socket_endpoint);
+    if (per_core) {
         TT_FATAL(
             device->impl().metal_env().get_rtoptions().get_allocator_mode_hybrid(),
             "Per-core socket allocation requires the device to be opened with AllocatorMode::HYBRID "
@@ -346,10 +423,15 @@ std::shared_ptr<MeshBuffer> create_socket_config_buffer(
         TT_FATAL(device_cores_set.contains(all_cores), "Socket cores must be contained in the specified sub device");
     }
 
-    MeshBufferConfig mesh_buffer_specs = ReplicatedBufferConfig{
+    ReplicatedBufferConfig mesh_buffer_specs{
         .size = total_config_buffer_size,
     };
 
+    if (per_core) {
+        // Per-core requires a single (device, core) for the endpoint, so only that device needs the buffer.
+        const MeshCoreCoord endpoint = *socket_endpoint_cores(config, socket_endpoint).begin();
+        return create_per_core_socket_buffer(mesh_buffer_specs, buffer_specs, *device, endpoint.device_coord);
+    }
     return MeshBuffer::create(mesh_buffer_specs, buffer_specs, device.get());
 }
 
@@ -411,10 +493,16 @@ std::shared_ptr<MeshBuffer> create_socket_data_buffer(
                              ? std::nullopt
                              : socket_mem_config.receiver_sub_device,
     };
-    MeshBufferConfig socket_data_mesh_buffer_specs = ReplicatedBufferConfig{
+    ReplicatedBufferConfig socket_data_mesh_buffer_specs{
         .size = total_data_buffer_size,
     };
 
+    if (per_core) {
+        // The single receiver (device, core) checked above is the only place the FIFO is needed.
+        const auto& receiver_device = config.socket_connection_config.front().receiver_core.device_coord;
+        return create_per_core_socket_buffer(
+            socket_data_mesh_buffer_specs, socket_data_buffer_specs, *receiver, receiver_device);
+    }
     return MeshBuffer::create(socket_data_mesh_buffer_specs, socket_data_buffer_specs, receiver.get());
 }
 
@@ -431,7 +519,6 @@ void write_socket_configs(
     // metadata generated from the local MeshSocket stays available even though
     // the serialized peer descriptor does not carry that extra context.
     const auto& config = local_descriptor.config;
-    const auto core_to_core_id = config_buffer_core_to_id(config_buffer, config, socket_endpoint);
     auto grouped_connections = group_socket_connections(config, socket_endpoint);
     auto peer_config_buf_addr = peer_descriptor.config_buffer_address;
     auto& metal_env = mesh_device->impl().metal_env();
@@ -489,6 +576,7 @@ void write_socket_configs(
             if (!mesh_device->is_local(device_coord)) {
                 continue;
             }
+            const auto core_to_core_id = config_buffer_core_to_id(config_buffer, device_coord, config, socket_endpoint);
             if (cores_map.size() > 1) {
                 log_warning(
                     tt::LogAlways,
@@ -551,6 +639,7 @@ void write_socket_configs(
             if (!mesh_device->is_local(device_coord)) {
                 continue;
             }
+            const auto core_to_core_id = config_buffer_core_to_id(config_buffer, device_coord, config, socket_endpoint);
 
             for (const auto& [recv_core_coord, indexed_connections] : cores_map) {
                 const auto& connection =
