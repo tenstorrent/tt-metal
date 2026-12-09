@@ -2088,6 +2088,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """Whether a request at `rung` on the latent `canvas` (height, width) runs `_balanced_pin_rows`' pins."""
         return True
 
+    def _table_key_request(self, rung: int, request: dict) -> dict | None:
+        """`request` on a canvas `_balanced_pins_at` turns down at `rung`, for warmup to make that rung's other
+        programs and trace; None for a rung every canvas runs alike."""
+        return None
+
     def _own_ladder_rungs(self) -> tuple[int, ...]:
         """The rungs this model adds to the ladder it is given: its table-floor rungs."""
         return self._table_floor_rungs()
@@ -3574,6 +3579,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 if shrink:
                     shrunk = request
             fitted[rung] = request
+            table = self._table_key_request(rung, request)
+            if table is not None and not self._buckets[rung].warm_table:
+                self._run_forced_fit(rung, prompt, table, shrink=True)
         return fitted
 
     def _warm_denoise_envelope(
@@ -3631,6 +3639,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         ):
             if not self._rung_captured(rung):
                 self._run_forced_fit(rung, prompt, fitted[rung], shrink=rung not in overrides)
+            table = self._table_key_request(rung, fitted[rung])
+            if table is not None and not self._rung_captured(rung, rows_pins=False):
+                self._run_forced_fit(rung, prompt, table, shrink=True)
 
     def _run_forced(self, rung: int | None, prompt: str, generation_kwargs: dict) -> None:
         """One short generation padded to `rung` regardless of its natural length -- warmup's ladder walk or
@@ -4007,12 +4018,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 below = size
             ttnn.deallocate(text)
 
-    def _rung_captured(self, rung: int) -> bool:
+    def _rung_captured(self, rung: int, rows_pins: bool = True) -> bool:
+        """Whether a denoise trace of `rung` is captured, of the requests `_balanced_pins_at` answers `rows_pins`."""
         transformer = self._transformer
         if transformer is None:
             return False
         tracers = type(transformer).block_stack._tracers_keyed.get(transformer, {})
-        return any(key[0] == rung and tracer.trace_captured for key, tracer in tracers.items())
+        return any(key[0] == rung and key[-1] == rows_pins and tracer.trace_captured for key, tracer in tracers.items())
 
     def _timestep_inputs(
         self, levels: tuple[torch.Tensor, torch.Tensor | None]
