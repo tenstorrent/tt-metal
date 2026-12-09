@@ -102,6 +102,10 @@ void plan_work_split(AtenCumsumPlan& plan, const CoreCoord& grid, uint32_t work_
     plan.num_g1 = group_1.num_cores();
     plan.items_1 = items_1;
     plan.items_2 = items_2;
+    TT_FATAL(
+        plan.num_g1 + (items_2 > 0 ? group_2.num_cores() : 0) == num_cores,
+        "aten_cumsum: split_work_to_cores' core groups do not add up to its {} cores",
+        num_cores);
     plan.cores = grid_to_cores(num_cores, grid.x, grid.y, /*row_wise=*/true);
     for (uint32_t i = 0; i < plan.cores.size(); ++i) {
         TT_FATAL(

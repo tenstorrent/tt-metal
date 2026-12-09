@@ -9,6 +9,7 @@
 #include <variant>
 #include <vector>
 
+#include <tt-metalium/circular_buffer_constants.h>
 #include <tt-metalium/constants.hpp>
 #include <tt-metalium/hal.hpp>
 #include <tt-metalium/math.hpp>
@@ -27,8 +28,6 @@ namespace args = ::aten_cumsum;
 namespace {
 
 constexpr const char* kKernelDir = "ttnn/cpp/ttnn/operations/aten_cumsum/device/kernels/";
-// Length of the per-CB unpack_to_dest_mode list: jit_build requires one entry per CB slot of the widest arch (64).
-constexpr uint32_t kNumCbModes = 64;
 // The float32 bits of 1.0f: a float product's identity in x's format (row0_compact slot fill).
 constexpr uint32_t kFloatOneBits = 0x3F800000u;
 
@@ -165,7 +164,8 @@ ProgramDescriptor outer_slab_descriptor(
     compute_ct[args::slab_compute_ct::PACK_DIFFERS] = static_cast<uint32_t>(out.dtype() != num.acc_dtype);
     compute_ct[args::slab_compute_ct::R] = plan.slab_rows;
 
-    std::vector<UnpackToDestMode> modes(kNumCbModes, UnpackToDestMode::Default);
+    // One entry per CB slot of the widest architecture, as jit_build requires.
+    std::vector<UnpackToDestMode> modes(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
     if (is_wide(x.dtype())) {
         modes[args::cb::INPUT_TILES] = UnpackToDestMode::UnpackToDestFp32;
     }
@@ -242,12 +242,13 @@ ProgramDescriptor stream_descriptor(
     const auto in_page = static_cast<uint32_t>(x.buffer()->page_size());
     const auto out_page = static_cast<uint32_t>(out.buffer()->page_size());
     TT_FATAL(
-        x.buffer()->num_pages() == static_cast<size_t>(plan.units) * plan.scan_tiles,
-        "aten_cumsum: page count {} != units {} x scan tiles {}",
-        x.buffer()->num_pages(),
-        plan.units,
-        plan.scan_tiles);
-    TT_FATAL(out.buffer()->num_pages() == x.buffer()->num_pages(), "aten_cumsum: output page count != x's");
+        x.dtype() == DataType::FLOAT32 || x.dtype() == DataType::BFLOAT16 || x.dtype() == DataType::INT32,
+        "aten_cumsum: x dtype {} is not float32, bfloat16 or int32",
+        x.dtype());
+    TT_FATAL(
+        out.dtype() == DataType::FLOAT32 || out.dtype() == DataType::BFLOAT16 || out.dtype() == DataType::INT32,
+        "aten_cumsum: output dtype {} is not float32, bfloat16 or int32",
+        out.dtype());
 
     const bool row_split = plan.regime == Regime::RowSplit;
     const bool outer = plan.regime == Regime::Outer;
@@ -389,7 +390,7 @@ ProgramDescriptor stream_descriptor(
     compute_ct[args::compute_ct::X_INT_TO_FLOAT] = static_cast<uint32_t>(num.x_int_to_float);
     compute_ct[args::compute_ct::X_FLOAT_TO_INT] = static_cast<uint32_t>(num.x_float_to_int);
     compute_ct[args::compute_ct::NARROW] = num.narrow;
-    compute_ct[args::compute_ct::ROW0_COMPACT] = static_cast<uint32_t>(compact);
+    compute_ct[args::compute_ct::ROW0_COMPACT_ON] = static_cast<uint32_t>(compact);
     compute_ct[args::compute_ct::CB_LANE_OFFSETS] = args::cb::LANE_OFFSETS;
     compute_ct[args::compute_ct::OP_PROD] = static_cast<uint32_t>(prod);
     compute_ct[args::compute_ct::CB_INPUT_ALT] = args::cb::INPUT_ALT;
@@ -413,21 +414,33 @@ ProgramDescriptor stream_descriptor(
     reader.kernel_source = kernel_path("aten_cumsum_reader.cpp");
     reader.core_ranges = cores;
     reader.defines = dm_defines;
-    reader.emplace_common_runtime_args({x.buffer()});
     reader.config = ReaderConfigDescriptor{};
 
     KernelDescriptor writer;
     writer.kernel_source = kernel_path("aten_cumsum_writer.cpp");
     writer.core_ranges = cores;
     writer.defines = dm_defines;
-    writer.emplace_common_runtime_args({out.buffer()});
     writer.config = WriterConfigDescriptor{};
+
+    // Each DM kernel's own tensor; the row split's both-NoC and row0_compact dataflows also move the other one (the
+    // reader writes result blocks / rows, the writer reads x).
+    if (row_split) {
+        reader.emplace_common_runtime_args({x.buffer(), out.buffer()});
+        writer.emplace_common_runtime_args({out.buffer(), x.buffer()});
+    } else {
+        reader.emplace_common_runtime_args({x.buffer()});
+        writer.emplace_common_runtime_args({out.buffer()});
+    }
+    const uint32_t reader_common_count =
+        row_split ? args::reader_common::ROW_SPLIT_COUNT : args::reader_common::BASE_COUNT;
+    const uint32_t writer_common_count =
+        row_split ? args::writer_common::ROW_SPLIT_COUNT : args::writer_common::BASE_COUNT;
     TT_FATAL(
-        reader.common_runtime_args.size() == args::reader_common::COUNT &&
-            writer.common_runtime_args.size() == args::writer_common::COUNT,
+        reader.common_runtime_args.size() == reader_common_count &&
+            writer.common_runtime_args.size() == writer_common_count,
         "aten_cumsum: common runtime argument layout is out of sync with aten_cumsum_args.hpp");
 
-    std::vector<UnpackToDestMode> modes(kNumCbModes, UnpackToDestMode::Default);
+    std::vector<UnpackToDestMode> modes(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
     if (is_wide(x.dtype())) {
         modes[args::cb::INPUT_TILES] = UnpackToDestMode::UnpackToDestFp32;
     }
@@ -451,13 +464,23 @@ ProgramDescriptor stream_descriptor(
     compute.core_ranges = cores;
     compute.compile_time_args = std::move(compute_ct);
     compute.config = compute_config(std::move(modes));
+    // The values every core shares: stream_outer's extents; the line regimes' unit-edge period.
+    const uint32_t unit_period = plan.regime == Regime::Columns ? plan.w_tiles : plan.h_tiles;
+    if (outer) {
+        compute.common_runtime_args.assign(args::compute_outer_common::COUNT, 0u);
+        compute.common_runtime_args[args::compute_outer_common::SCAN_TILES] = plan.scan_tiles;
+        compute.common_runtime_args[args::compute_outer_common::W_TILES] = plan.w_tiles;
+        compute.common_runtime_args[args::compute_outer_common::H_TILES] = plan.h_tiles;
+    } else {
+        compute.common_runtime_args.assign(args::compute_common::COUNT, 0u);
+        compute.common_runtime_args[args::compute_common::UNIT_PERIOD] = unit_period;
+    }
 
     // ---- Per-core runtime args ----
     std::vector<std::array<PadRun, 2>> pad_runs;
     if (compact) {
         pad_runs = row0_pad_runs(device, plan.cores, out);
     }
-    const uint32_t unit_period = plan.regime == Regime::Columns ? plan.w_tiles : plan.h_tiles;
     for (uint32_t i = 0; i < plan.cores.size(); ++i) {
         const CoreCoord& core = plan.cores[i];
         const CoreAssignment& a = plan.assignments[i];
@@ -468,21 +491,16 @@ ProgramDescriptor stream_descriptor(
         r[args::reader_rt::CORE_UNITS] = a.core_units;
         r[args::reader_rt::START_S] = a.start_s;
         r[args::reader_rt::CORE_S] = a.core_s;
-        r[args::reader_rt::ISSUE_ROT] = 0u;  // BANK_STAGGER is off: plain issue order
         ArgVec w(args::writer_rt::BASE_COUNT, 0u);
         w[args::writer_rt::START_UNIT] = a.start_unit;
         w[args::writer_rt::CORE_UNITS] = a.core_units;
         w[args::writer_rt::START_S] = a.start_s;
         w[args::writer_rt::CORE_S] = a.core_s;
-        w[args::writer_rt::ISSUE_ROT] = 0u;
 
         ArgVec c;
         if (outer) {
             c.assign(args::compute_outer_rt::COUNT, 0u);
             c[args::compute_outer_rt::CORE_UNITS] = a.core_units;
-            c[args::compute_outer_rt::SCAN_TILES] = plan.scan_tiles;
-            c[args::compute_outer_rt::W_TILES] = plan.w_tiles;
-            c[args::compute_outer_rt::H_TILES] = plan.h_tiles;
             c[args::compute_outer_rt::FIRST_MATRIX_TILE] = a.start_unit % (plan.w_tiles * plan.h_tiles);
         } else {
             c.assign(row_split ? args::compute_rt::ROW_SPLIT_COUNT : args::compute_rt::BASE_COUNT, 0u);
@@ -490,7 +508,6 @@ ProgramDescriptor stream_descriptor(
             c[args::compute_rt::CORE_S] = tt::div_up(a.core_s, plan.rows_per_page);
             c[args::compute_rt::S_EDGE_POS] =
                 a.start_s + a.core_s == plan.scan_tiles ? plan.scan_tiles - 1 - a.start_s : args::NO_EDGE;
-            c[args::compute_rt::UNIT_PERIOD] = unit_period;
             c[args::compute_rt::UNIT_PHASE0] = a.start_unit % unit_period;
         }
 
@@ -504,21 +521,13 @@ ProgramDescriptor stream_descriptor(
             r[args::reader_rt::ROOT_X] = static_cast<uint32_t>(root.x);
             r[args::reader_rt::ROOT_Y] = static_cast<uint32_t>(root.y);
             r[args::reader_rt::EXPORTS_BAND] = exports_band;
-            if (alt) {
-                r.resize(args::reader_rt::ALT_COUNT, 0u);
-                r[args::reader_rt::TAIL_OUT_ADDR] = out.buffer();
-                w.resize(args::writer_rt::ALT_COUNT, 0u);
-                w[args::writer_rt::TAIL_X_ADDR] = x.buffer();
-            }
             if (compact) {
                 const auto& [writer_run, reader_run] = pad_runs[i];
                 r.resize(args::reader_rt::COMPACT_COUNT, 0u);
-                r[args::reader_rt::TAIL_OUT_ADDR] = out.buffer();
                 r[args::reader_rt::PAD_FIRST] = reader_run[0];
                 r[args::reader_rt::PAD_STRIDE] = reader_run[1];
                 r[args::reader_rt::PAD_COUNT] = reader_run[2];
                 w.resize(args::writer_rt::COMPACT_COUNT, 0u);
-                w[args::writer_rt::TAIL_X_ADDR] = x.buffer();
                 w[args::writer_rt::PAD_FIRST] = writer_run[0];
                 w[args::writer_rt::PAD_STRIDE] = writer_run[1];
                 w[args::writer_rt::PAD_COUNT] = writer_run[2];
@@ -547,13 +556,18 @@ ProgramDescriptor stream_descriptor(
         const std::array<std::reference_wrapper<KernelDescriptor>, 1> attached{std::ref(reader)};
         mcast.attach(desc, args::BANDS_MCAST_PREFIX, attached, *first_id);
         if (compact) {
-            const uint32_t sem_reserved = mcast.next_semaphore_id();
-            const uint32_t sem_landed = sem_reserved + 1;
-            const uint32_t sem_exch_done = sem_reserved + 2;
-            for (const uint32_t id : {sem_reserved, sem_landed, sem_exch_done}) {
+            // The read split's and the exchange's flag words, each pushed before the next id is taken (every
+            // semaphore of this program spans the same cores, so an id free on the first core is free on all).
+            auto add_flag = [&] {
+                const auto id = desc.find_available_semaphore_id(plan.cores.front(), tt::CoreType::WORKER);
+                TT_FATAL(id.has_value(), "aten_cumsum: no free semaphore id for the row0_compact flags");
                 desc.semaphores.push_back(SemaphoreDescriptor{
-                    .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = cores, .initial_value = 0});
-            }
+                    .id = *id, .core_type = tt::CoreType::WORKER, .core_ranges = cores, .initial_value = 0});
+                return *id;
+            };
+            const uint32_t sem_reserved = add_flag();
+            const uint32_t sem_landed = add_flag();
+            const uint32_t sem_exch_done = add_flag();
             auto& rct = reader.compile_time_args;
             rct[reader_compact_base + args::reader_compact_ct::SEM_RESERVED] = sem_reserved;
             rct[reader_compact_base + args::reader_compact_ct::SEM_LANDED] = sem_landed;
@@ -596,6 +610,13 @@ ProgramDescriptor AtenCumsumProgramFactory::create_descriptor(
     const AtenCumsumParams& attrs, const AtenCumsumInputs& t, Tensor& output) {
     check_cb_ids();
     const AtenCumsumPlan& plan = solve_plan(plan_inputs(attrs, t.x));
+    TT_FATAL(
+        t.x.buffer()->num_pages() == static_cast<size_t>(plan.units) * plan.scan_tiles,
+        "aten_cumsum: page count {} != units {} x scan tiles {}",
+        t.x.buffer()->num_pages(),
+        plan.units,
+        plan.scan_tiles);
+    TT_FATAL(output.buffer()->num_pages() == t.x.buffer()->num_pages(), "aten_cumsum: output page count != x's");
     if (plan.regime == Regime::OuterSlab) {
         return outer_slab_descriptor(attrs, t.x, output, plan);
     }
@@ -608,9 +629,10 @@ void AtenCumsumProgramFactory::override_runtime_arguments(
     const AtenCumsumInputs& t,
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // The key pins the plan, every CB and every per-core count; a hit writes only the tensor addresses: the
-    // common address slot of the reader (x) and the writer (out), and, in the row split's alt / compact variants,
-    // the per-core tail slots that carry the other tensor. Both programs keep the address in common slot 0.
+    // The key pins the plan, every CB and every per-core arg; a hit writes only the tensor addresses, all of them
+    // common args: x's in the reader's slot 0 and the output's in the writer's slot 0 (both programs), and in the row
+    // split (a last-dim scan, whose DM kernels also move the other tensor) the other tensor's in slot 1 of each. The
+    // outer-slab program (an outer-dim scan) keeps its unit order in slot 1.
     static_assert(
         static_cast<uint32_t>(args::reader_common::X_ADDR) == static_cast<uint32_t>(args::slab_dm_common::ADDR));
     static_assert(
@@ -619,35 +641,21 @@ void AtenCumsumProgramFactory::override_runtime_arguments(
     const uint32_t out_addr = output.buffer()->address();
     auto& reader_common = GetCommonRuntimeArgs(program, args::kernel::READER);
     auto& writer_common = GetCommonRuntimeArgs(program, args::kernel::WRITER);
-    // The tails always hold the same addresses as the commons (written together, commons last), so a hit that
-    // repeats the last one writes nothing.
+    const bool row_split =
+        attrs.dim_kind == DimKind::Last && reader_common.size() == args::reader_common::ROW_SPLIT_COUNT;
+    // The slots hold what the last call wrote: a hit that repeats it writes nothing.
     if (reader_common[args::reader_common::X_ADDR] == x_addr &&
-        writer_common[args::writer_common::OUT_ADDR] == out_addr) {
+        writer_common[args::writer_common::OUT_ADDR] == out_addr &&
+        (!row_split || (reader_common[args::reader_common::OUT_ADDR] == out_addr &&
+                        writer_common[args::writer_common::X_ADDR] == x_addr))) {
         return;
-    }
-    const AtenCumsumPlan& plan = solve_plan(plan_inputs(attrs, t.x));
-    const bool tails =
-        plan.regime == Regime::RowSplit && (plan.compact || plan.alt_read_period != 0 || plan.alt_write_period != 0);
-    if (tails) {
-        auto& reader_grid = GetRuntimeArgs(program, args::kernel::READER);
-        for (auto& column : reader_grid) {
-            for (auto& core_args : column) {
-                if (core_args.size() > args::reader_rt::TAIL_OUT_ADDR) {
-                    core_args[args::reader_rt::TAIL_OUT_ADDR] = out_addr;
-                }
-            }
-        }
-        auto& writer_grid = GetRuntimeArgs(program, args::kernel::WRITER);
-        for (auto& column : writer_grid) {
-            for (auto& core_args : column) {
-                if (core_args.size() > args::writer_rt::TAIL_X_ADDR) {
-                    core_args[args::writer_rt::TAIL_X_ADDR] = x_addr;
-                }
-            }
-        }
     }
     reader_common[args::reader_common::X_ADDR] = x_addr;
     writer_common[args::writer_common::OUT_ADDR] = out_addr;
+    if (row_split) {
+        reader_common[args::reader_common::OUT_ADDR] = out_addr;
+        writer_common[args::writer_common::X_ADDR] = x_addr;
+    }
 }
 
 }  // namespace ttnn::operations::aten_cumsum
