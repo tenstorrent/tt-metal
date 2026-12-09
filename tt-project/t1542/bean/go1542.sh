@@ -42,9 +42,15 @@ look() {  # $1 alias: one read-only look at the host (look1542.sh)
 }
 free() {  # $1 alias: 0 when every free rule holds now; the reason is left in $why
   local a=$1 l mem disk
+  UPD=
   case " $GONE " in *" $a "*) why="$a: withdrawn (user msg 4245)"; return 1 ;; esac
   "$TTP" config FastH3 machines.allowed 2> /dev/null | grep -q "\"$a\"" || { why="$a: not in machines.allowed"; return 1; }
-  l=$(python3 -I "$R/tt-project/t1446/boxok1446.py" "$a" 2>&1 | tail -n 1 | cut -c1-200) ; case $l in ok:*) ;; *) why="$a: box rows: $l"; return 1 ;; esac
+  # FastH3's own queue on yyz2-c31u02 (coordinator, 16:15 PST 12-08): tasks 1536, 1495, then 1542, one render at a time;
+  # the coordinator wakes the next one, and that wake writes the turn file. Without it this chain never takes the host.
+  [ "$a" != yyz2-c31u02 ] || [ -e "$D/turn-$a" ] || { why="$a: FastH3's queue on this host (tasks 1536, 1495, then 1542): not our turn (no file turn-$a)"; return 1; }
+  l=$(python3 -I "$R/tt-project/t1446/boxok1446.py" "$a" 2>&1 | tail -n 1)
+  UPD=$(echo "$l" | sed -n 's/.*tsv \[[^]]*updated=\([^];]*\).*/\1/p'); l=$(echo "$l" | cut -c1-200)
+  case $l in ok:*) ;; *) why="$a: box rows: $l"; return 1 ;; esac
   l=$(look "$a") || { why="$a: no route (ssh failed)"; return 1; }
   why="$a: $l"
   echo "$l" | grep -q -- "host=[a-z0-9-]*-${a#yyz2-} " || return 1
@@ -56,18 +62,23 @@ free() {  # $1 alias: 0 when every free rule holds now; the reason is left in $w
   "$TTP" occupancy "$a" --step test > "$D/go1542.occ" 2>&1; [ $? = 75 ] && { why="$a: occupancy held: $(head -c 160 "$D/go1542.occ")"; return 1; }
   return 0
 }
-waitfree() {  # $1 the aliases to try: two free looks in a row on one of them; the alias is left in $A
-  local a n last=
+waitfree() {  # $1 the aliases to try; the alias is left in $A. A host is taken after two free looks in a row that are
+  # at least 3 minutes apart and come from two writes of Quad's row (the coordinator's order to task 1495 of 05:50 PST
+  # 12-08, kept here too: a free row can be a 2-minute gap between two of Quad's steps)
+  local a n f1 now last=
   while :; do
     deadline "$D/go1542.host-deadline" "${HOST_WAIT_S:-64800}" "no CPU host of the machine list read free with a working route ($last)"
     for a in $1; do
-      if free "$a"; then n=$(( $(cat "$D/go1542.free.$a" 2> /dev/null || echo 0) + 1 )); else n=0; fi
-      echo $n > "$D/go1542.free.$a"
-      [ "$why" != "$(cat "$D/go1542.last.$a" 2> /dev/null)" ] && { say "look: $why (free looks $n)"; echo "$why" > "$D/go1542.last.$a"; }
+      if free "$a"; then
+        f1=$(grep -s '|' "$D/go1542.free.$a" | head -n 1); now=$(date +%s); n=1
+        if [ -z "$f1" ]; then echo "$now|$UPD" > "$D/go1542.free.$a"
+        elif [ "${f1#*|}" != "$UPD" ] && [ $((now - ${f1%%|*})) -ge 180 ]; then n=2; fi
+      else n=0; rm -f "$D/go1542.free.$a"; fi
+      [ "$why" != "$(cat "$D/go1542.last.$a" 2> /dev/null)" ] && { say "look: $why (free looks $n; Quad's row written ${UPD:-?})"; echo "$why" > "$D/go1542.last.$a"; }
       last=$why
       [ $n -ge 2 ] && { A=$a; rm -f "$D"/go1542.free.*; return 0; }
     done
-    sleep 150
+    sleep 95
   done
 }
 if [ "${1:-}" = --probe ]; then  # the task's wake check (coordinator update of 18:26 EST 12-08): one look, starts nothing

@@ -198,3 +198,39 @@ It reads the host free twice, tells Quad, tt-buddy and sulphur, records the mach
 and watches. Hand off `waiting` on the `ttp detach --check <rc>` line it prints (standard tier for the read).
 After `started/fetched`: the read as in the 18:20 EST section above (rows, sheet, PSNR, framing, layout check at
 the real N, conclusion, reply to sulphur ab375718822603d0, box folder removed, ledger closed, o569 receipt).
+
+## State (2026-12-08 21:05 EST, run 5927): chain running again, waits for a free host
+
+Wake: the probe read yyz2-d30u08 free at 20:46 EST; by the chain's first look (20:52 EST) Quad's row was busy
+again (#15425 smoke, then more of Quad's short jobs). Free gaps on that host are short, so the chain itself
+has to catch one: it runs now and looks every 95 s.
+
+Changed in this run (go1542.sh, look1542.sh; no change to the render rig):
+- A host is taken only after two free looks in a row that are at least 3 minutes apart and come from two
+  different writes of Quad's row (`updated=`), as the coordinator ordered task 1495 on 12-08 05:50 PST.
+- yyz2-c31u02 is never taken by the chain itself: FastH3's queue there is task 1536, task 1495, then this task
+  (coordinator, 16:15 PST 12-08), and the coordinator wakes the next one with an `urgent:` line. That wake
+  writes the turn file `/home/smarton/fasth3/data/t1542/turn-yyz2-c31u02` (touch it), then the chain's own
+  free rule still has to pass there. Quad's soak row on that host reads busy, so a CPU-only start beside the
+  soak also needs the coordinator's word on how the row is to be read; the chain does not guess it.
+- look1542.sh counts as another render any process under another task's /mnt/raid/smarton/fasth3-tNNNN or
+  fasth3-refNNNN folder (set-up, guard, staging), not only a running ref1NNN.py. Three other chains watch
+  yyz2-d30u08 (task 1495's two arms, task 1536); theirs see ours by the same kind of rule.
+
+Chain: `ttp detach bean1542b --resumable --idle-ok ... -- bash tt-project/t1542/bean/go1542.sh`, started
+21:00 EST (detach pid 1340891). The first chain of this run (bean1542, 20:52 EST) was stopped with
+`ttp detach --stop bean1542` for the rule change; it had taken no host, staged nothing, told nobody.
+Wait check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/5927/bean1542b.rc` (full paths
+in result.json). Markers as before in /home/smarton/fasth3/data/t1542/started/ (`fetched`, `FAILED`,
+`DEADLINE` end it). Host deadline 18 h from 21:00 EST, render deadline 48 h.
+
+Nothing of this task ran on any of the ten withdrawn boxes in this run, and no ssh went to yyz2-d26u02.
+
+Next step at the wake (the chain has ended):
+- `started/fetched`: the read as in the 18:20 EST section (rows at 0, 1, 2, 4, 8, 24, 120; sheet 0, 47, 120,
+  200, 242; PSNR at 47 and 120; framing of frames 64-144; layout check at the real N; conclusion; reply to
+  sulphur ab375718822603d0; box folder removed and ledger entry closed; o569 receipt). Clip path for the
+  hand-off: /home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/.
+- `started/FAILED` or `DEADLINE`: read the marker, go1542.log and the job's last 20 log lines first.
+- The chain died with no marker (a reboot it did not survive): start it again with a new detach name; it
+  resumes from the markers.
