@@ -70,17 +70,18 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_fp32_(sfpi::vFloat a, sfpi::vFloat b) {
     return result;
 }
 
-// The bfloat16 form takes ldexp(a, b) = (a * y) * y with y = 2^(b / 2). With b clamped to [-254, 254], which already
-// saturates every bfloat16 a, b / 2 is in [-127, 127], so y is computed by exp2's bfloat16 body (its mantissa split)
+// The bfloat16 form takes ldexp(a, b) = (a * y) * y with y = 2^(b / 2). With b clamped to [-253.5, 254], which already
+// saturates every bfloat16 a, b / 2 is in [-126.75, 127], so y is computed by exp2's bfloat16 body (its mantissa split)
 // without a's exponent ever entering it, and a * y lies between a and the result. The multiplies themselves saturate
 // to a signed inf or flush to zero, and they keep a zero or an inf a as it is. The rounding of y counts twice; with a
 // cubic for 2^u instead of exp2's quadratic the result is within one bfloat16 ulp.
 sfpi_inline sfpi::vFloat _sfpu_ldexp_bf16_(sfpi::vFloat a, sfpi::vFloat b) {
-    // Biased as exp2 takes it, w = b / 2 + 127 is in [0, 254]. Below 1, y would be subnormal, which the multiplies
+    // Biased as exp2 takes it, w = b / 2 + 127 is in [0.25, 254]. Below 1, y would be subnormal, which the multiplies
     // read as 0, although a * 2^-253 is normal for |a| >= 2^127. So y takes max(w, 1) and the product min(w, 1): a
-    // bfloat16 b below -252 is -253, for which that is 1/2 = 2^(w - 1), or -254, for which a * 2^-254 is subnormal
-    // for any finite a, and 0 flushes it as the multiplies would.
-    const auto [s, xlog2] = sfpi::min_max(sfpi::clamp(b, -254.0f, 254.0f) * 0.5f + 127.0f, sfpi::vFloat(1.0f));
+    // bfloat16 b below -252 is -253, for which that is 1/2 = 2^(w - 1), or clamped to -253.5, for which 1/4 leaves
+    // a * 2^-254, subnormal for any finite a and flushed by the multiplies. A factor of 0 there would make an inf a
+    // NaN, which Blackhole does not store back as the signed inf.
+    const auto [s, xlog2] = sfpi::min_max(sfpi::clamp(b, -253.5f, 254.0f) * 0.5f + 127.0f, sfpi::vFloat(1.0f));
     const sfpi::vInt z = _float_to_int32_for_exp_21f_(xlog2);
     const sfpi::vInt exponential_part = sfpi::exexp(sfpi::as<sfpi::vFloat>(z), sfpi::ExponentMode::Biased);
     sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(sfpi::exman(sfpi::as<sfpi::vFloat>(z)), sfpi::RoundMode::Nearest);
