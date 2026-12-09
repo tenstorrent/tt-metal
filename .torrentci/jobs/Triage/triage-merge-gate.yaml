@@ -1,0 +1,131 @@
+---
+# Merge Gate triage-tests: the core triage tests on one card per SKU, against
+# release-build's tree and wheel. GitHub extracts the tarball over a full
+# checkout and installs the wheel. The packages the image lacks install from
+# PyPI, so each job declares temporary-direct-egress until the package mirror
+# serves them (tenstorrent/torrentci#2835).
+jobs:
+  - id: triage-merge-gate-n150
+    name: Triage merge gate n150
+    description: "Run the Merge Gate core triage tests on one n150 against the Release build"
+    # The test step's limit plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 21m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        accelerator:
+          type: n150
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 50Gi
+          limits:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 60Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
+          path: ttm_any.tar.zst
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      ARCH_NAME: wormhole_b0
+      GTEST_OUTPUT: xml:/workspace/generated/test_reports/
+      LSAN_OPTIONS: suppressions=/usr/share/tt-metalium/lsan.supp
+    steps:
+      - id: extract
+        kind: shell
+        shell:
+          run:
+            - tar -I zstd -xf ttm_any.tar.zst
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+      - id: triage
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 11m
+        shell:
+          run:
+            - mkdir -p generated/test_reports
+            - uv pip install -r tools/triage/requirements.txt
+            - >-
+              TT_METAL_RESET_DEVICE_AFTER_HANG=1 pytest -v -s ./tools/tests/triage/
+              --ignore=./tools/tests/triage/test_hang_report.py
+  - id: triage-merge-gate-p150b
+    name: Triage merge gate p150b
+    description: "Run the Merge Gate core triage tests on one p150b against the Release build"
+    # The test step's limit plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 21m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        accelerator:
+          type: p150b
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 50Gi
+          limits:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 60Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
+          path: ttm_any.tar.zst
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      ARCH_NAME: blackhole
+      GTEST_OUTPUT: xml:/workspace/generated/test_reports/
+      LSAN_OPTIONS: suppressions=/usr/share/tt-metalium/lsan.supp
+    steps:
+      - id: extract
+        kind: shell
+        shell:
+          run:
+            - tar -I zstd -xf ttm_any.tar.zst
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+      - id: triage
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 11m
+        shell:
+          run:
+            - mkdir -p generated/test_reports
+            - uv pip install -r tools/triage/requirements.txt
+            - >-
+              TT_METAL_RESET_DEVICE_AFTER_HANG=1 pytest -v -s ./tools/tests/triage/
+              --ignore=./tools/tests/triage/test_hang_report.py
