@@ -60,6 +60,7 @@
 #include "gen_layer_norm_affine.hpp"
 #include "gen_layer_norm_padding.hpp"
 #include "gen_layer_norm_sticks.hpp"
+#include "aten_layer_norm_args.hpp"
 
 // Per-stage device-profiler zones around the block operations (MaybeDeviceZoneScope: PERMANENT, free when the
 // profiler is off; see perf_instrumentation.hpp). Zones per tile-row stay bounded by the core's tile-rows.
@@ -180,21 +181,22 @@ FORCE_INLINE void sanitize_row_tail([[maybe_unused]] uint32_t row_l1) {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t core_first_tile_row = get_arg_val<uint32_t>(0);
-    const uint32_t core_tile_rows = get_arg_val<uint32_t>(1);
-    [[maybe_unused]] const uint32_t affine_rotation = get_arg_val<uint32_t>(2);
+    using namespace aten_layer_norm;
+    const uint32_t core_first_tile_row = get_arg_val<uint32_t>(reader_rt::FIRST_TILE_ROW);
+    const uint32_t core_tile_rows = get_arg_val<uint32_t>(reader_rt::TILE_ROWS);
+    [[maybe_unused]] const uint32_t affine_rotation = get_arg_val<uint32_t>(reader_rt::AFFINE_ROTATION);
     // First width tile of this core's slice (0 when the core holds whole rows): input pages and affine pages.
-    [[maybe_unused]] const uint32_t core_first_width_tile = get_arg_val<uint32_t>(3);
+    [[maybe_unused]] const uint32_t core_first_width_tile = get_arg_val<uint32_t>(reader_rt::FIRST_WIDTH_TILE);
     // Read waves: this core waits for its turn / hands the turn to the core at (wave_next_x, wave_next_y).
-    [[maybe_unused]] const bool wave_waits = read_waves && get_arg_val<uint32_t>(4) != 0;
-    [[maybe_unused]] const bool wave_signals = read_waves && get_arg_val<uint32_t>(5) != 0;
-    [[maybe_unused]] const uint32_t wave_next_x = read_waves ? get_arg_val<uint32_t>(6) : 0;
-    [[maybe_unused]] const uint32_t wave_next_y = read_waves ? get_arg_val<uint32_t>(7) : 0;
+    [[maybe_unused]] const bool wave_waits = read_waves && get_arg_val<uint32_t>(reader_rt::WAVE_WAITS) != 0;
+    [[maybe_unused]] const bool wave_signals = read_waves && get_arg_val<uint32_t>(reader_rt::WAVE_SIGNALS) != 0;
+    [[maybe_unused]] const uint32_t wave_next_x = read_waves ? get_arg_val<uint32_t>(reader_rt::WAVE_NEXT_X) : 0;
+    [[maybe_unused]] const uint32_t wave_next_y = read_waves ? get_arg_val<uint32_t>(reader_rt::WAVE_NEXT_Y) : 0;
 
-    [[maybe_unused]] const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
-    [[maybe_unused]] const uint32_t weight_addr = get_common_arg_val<uint32_t>(1);
-    [[maybe_unused]] const uint32_t bias_addr = get_common_arg_val<uint32_t>(2);
-    [[maybe_unused]] const uint32_t residual_addr = get_common_arg_val<uint32_t>(3);
+    [[maybe_unused]] const uint32_t input_addr = get_common_arg_val<uint32_t>(reader_common::INPUT_ADDR);
+    [[maybe_unused]] const uint32_t weight_addr = get_common_arg_val<uint32_t>(reader_common::WEIGHT_ADDR);
+    [[maybe_unused]] const uint32_t bias_addr = get_common_arg_val<uint32_t>(reader_common::BIAS_ADDR);
+    [[maybe_unused]] const uint32_t residual_addr = get_common_arg_val<uint32_t>(reader_common::RESIDUAL_ADDR);
 
     if constexpr (shard_input && sanitize_columns != 0 && !has_residual) {
         // This RISC's share of the padding of a resident shard (the lower half of every last width tile; the

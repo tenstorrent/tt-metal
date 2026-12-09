@@ -48,6 +48,7 @@
 
 #include "gen_layer_norm_affine.hpp"
 #include "gen_layer_norm_sticks.hpp"
+#include "aten_layer_norm_args.hpp"
 
 // Per-stage device-profiler zones (MaybeDeviceZoneScope: PERMANENT, free when the profiler is off; see
 // perf_instrumentation.hpp). Zones per tile-row stay bounded by the core's tile-rows.
@@ -55,8 +56,9 @@
 
 namespace {
 
-constexpr uint32_t cb_output_tiles = 16;
-constexpr uint32_t cb_statistics_out = 26;  // emit_statistics: mean, rstd of a tile-row (float32 tiles)
+constexpr uint32_t cb_output_tiles = aten_layer_norm::cb::OUTPUT_TILES;
+constexpr uint32_t cb_statistics_out =
+    aten_layer_norm::cb::STATISTICS_OUT;  // emit_statistics: mean, rstd of a tile-row (float32 tiles)
 constexpr uint32_t statistics_out_tiles = 2;
 
 constexpr uint32_t block_width_tiles = get_compile_time_arg_val(0);
@@ -89,8 +91,9 @@ constexpr bool deferred_statistics_pop = get_compile_time_arg_val(14) != 0;
 constexpr bool packed_affine_broadcast = get_compile_time_arg_val(15) != 0;
 static_assert(!packed_affine_broadcast || (!affine_whole_tiles && !affine_sticks), "k = 1 TILE affine only");
 static_assert(!split_rows || (!row_major && split_depth >= 2));
-constexpr uint32_t cb_partial = 12;  // split: this slice's partial (compute -> this RISC)
-constexpr uint32_t cb_gather = 14;   // split: the group's partials of a row (every member -> compute)
+constexpr uint32_t cb_partial = aten_layer_norm::cb::PARTIAL;  // split: this slice's partial (compute -> this RISC)
+constexpr uint32_t cb_gather =
+    aten_layer_norm::cb::GATHER;  // split: the group's partials of a row (every member -> compute)
 constexpr uint32_t split_pages_per_row = (split_group + 1) / 2;
 constexpr uint32_t cb_output = row_major ? gen_layer_norm::cb_output_sticks : cb_output_tiles;
 constexpr auto output_args = TensorAccessorArgs<16>();
@@ -107,20 +110,21 @@ constexpr auto affine_mcast = dataflow_kernel_lib::McastArgs<
 }  // namespace
 
 void kernel_main() {
-    const uint32_t core_first_tile_row = get_arg_val<uint32_t>(0);
-    const uint32_t core_tile_rows = get_arg_val<uint32_t>(1);
+    using namespace aten_layer_norm;
+    const uint32_t core_first_tile_row = get_arg_val<uint32_t>(writer_rt::FIRST_TILE_ROW);
+    const uint32_t core_tile_rows = get_arg_val<uint32_t>(writer_rt::TILE_ROWS);
     // Bank stagger of the affine pages when every core reads its own copy here (affine_early); 0 otherwise.
-    [[maybe_unused]] const uint32_t affine_rotation = get_arg_val<uint32_t>(2);
+    [[maybe_unused]] const uint32_t affine_rotation = get_arg_val<uint32_t>(writer_rt::AFFINE_ROTATION);
     // This core's slice of every tile-row (0: whole rows), its member index in its group, then the group's cores
     // (x, y), member order (split only).
-    const uint32_t first_width_tile = get_arg_val<uint32_t>(3);
-    [[maybe_unused]] const uint32_t member = get_arg_val<uint32_t>(4);
-    constexpr uint32_t peers_arg = 5;
-    const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
-    [[maybe_unused]] const uint32_t weight_addr = get_common_arg_val<uint32_t>(1);
-    [[maybe_unused]] const uint32_t bias_addr = get_common_arg_val<uint32_t>(2);
-    [[maybe_unused]] const uint32_t mean_addr = get_common_arg_val<uint32_t>(3);
-    [[maybe_unused]] const uint32_t rstd_addr = get_common_arg_val<uint32_t>(4);
+    const uint32_t first_width_tile = get_arg_val<uint32_t>(writer_rt::FIRST_WIDTH_TILE);
+    [[maybe_unused]] const uint32_t member = get_arg_val<uint32_t>(writer_rt::MEMBER);
+    constexpr uint32_t peers_arg = writer_rt::PEERS;
+    const uint32_t output_addr = get_common_arg_val<uint32_t>(writer_common::OUTPUT_ADDR);
+    [[maybe_unused]] const uint32_t weight_addr = get_common_arg_val<uint32_t>(writer_common::WEIGHT_ADDR);
+    [[maybe_unused]] const uint32_t bias_addr = get_common_arg_val<uint32_t>(writer_common::BIAS_ADDR);
+    [[maybe_unused]] const uint32_t mean_addr = get_common_arg_val<uint32_t>(writer_common::MEAN_ADDR);
+    [[maybe_unused]] const uint32_t rstd_addr = get_common_arg_val<uint32_t>(writer_common::RSTD_ADDR);
 
     // ---- load_affine (affine_broadcast): once per kernel, before any output exists ----
     {
