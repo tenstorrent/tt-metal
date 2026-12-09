@@ -341,3 +341,46 @@ Coordinator update: the driver of run 5699 submitted a pre-check about every 6 m
    rc 14: `tt-project/exabox/submit.sh jobs`, settle by hand before any submit. rc 8: quote the job log's last 20
    lines and first error line. rc 3/4: the match's own (input missing / a sum differs): read
    /home/smarton/fasth3/data/t1516/match/match.log.
+
+## Run 5941 (task 1557; 21:14-21:3x EST 12-08): the driver's rc 11 judged, the probe now applies the fabric health rule
+
+- rc 11 of the launch of run 5938 (log tt-project/state/runs/5938/wait1516.log): the probe named bh-glx-120-b04u08 idle at
+  21:07 EST; the driver's pre-check submit (run stage-check-b04u08-1209T020909) was REFUSED by our own guard three times
+  (21:09:19, 21:11:20, 21:13:20 EST; tmp/t1516/call-check.log, remote run.log):
+  `[fh-submit] bh-glx-120-b04u08: the cluster's last fabric health check of it did not pass
+  (263787|fabric-health-bh-glx-120-b04u08|PREEMPTED)`, then RUN_RC=11 "device job none none".
+  No Slurm job of FastH3's was submitted, queued or run. No chip was read. Nothing was reset. Nobody was displaced.
+- Why the guard said so (one read-only cluster read, 21:15 EST, tmp/t1516/step7.sh, .out, .err): the cluster's fabric
+  health job 263787 on b04u08 started 10:00:17 EST 12-08 and was cancelled at 10:02:47 "DUE TO PREEMPTION", 2.5 min into
+  its test suite: it gave no verdict. The one before, 260550 (01:31-01:38 EST 12-07), COMPLETED. fh-submit.sh (lines
+  98-99) takes the last one of 3 days that is not PENDING and wants COMPLETED. The rule stays as it is: our own pre-check
+  job 263087 of 20:21 EST 12-07 (later than 260550) read 8 of 33 chips as 0xffffffff on b04u08
+  (/data/smarton/fasth3/nodes/bh-glx-120-b04u08.bad), so a missing fresh verdict is no reason to loosen it.
+  b04u08 passes that rule again when a new fabric-health job COMPLETEs there, or when 263787 leaves the 3-day window
+  (about 10:00 EST 12-11).
+- Quad was NOT sent a new note: no chip was read in this run (the earlier unread chips of b04u08 and b05u08 are in notes
+  3bdf4a8d5691948c, 135e1a693e59f887, 1a42ec40a6a89af5; Quad's own check job 266603 ran on b04u08 19:36-20:39 EST 12-08).
+- AUTOMOVE-FIRST: clean. tmp/t1516/submit-sacct.txt, block `pre-check stage-check-b04u08-1209T020909 RUN_RC=11`: no job of
+  ours; the only job on b04u08 since our submit time is losullivan's 266699 (RUNNING from 21:12:51 EST), no other
+  user's job PREEMPTED or CANCELLED. Schedule exabox-automove untouched (off).
+- probe-idle.sh changed (this run): its one ssh call now also reads the last fabric-health job of each of the eight
+  nodes (sacct, 3 days) and the "N chip(s) on the bus, N bound" line of that job's log, and an idle node passes only
+  under the same rule as fh-submit.sh (COMPLETED or none; 32/32 or no such line). Else the probe passed on a node the
+  submit then refuses: a launch and a standard wake for nothing (this run). Same wait line as before; detail in
+  tmp/t1516/probe-idle.last. Tested against a stub connection (10 cases) and once for real (21:20 EST, under
+  `ttp lock exabox`): not yet.
+- State of the eight at 21:20 EST 12-08 (probe-idle.last): b02u02, b02u08, b03u02, b05u02 drained; b03u08 drained and
+  not responding; b04u02, b04u08, b05u08 allocated to others. Last fabric health: b04u02 260531 COMPLETED 32/32,
+  b05u08 257867 COMPLETED 32/32, b04u08 263787 PREEMPTED, b03u02 259385 PREEMPTED.
+  Marks here: state/bad.bh-glx-120-b05u08 (until 12:21 EST 12-09), state/bad.bh-glx-120-b04u08 (until 21:13 EST 12-09).
+  Realistic candidate: b04u02, when its holder leaves it exactly idle.
+- Ledger: the driver added #8410 (run folder stage-check-b04u08-1209T020909, ends 12-13 21:09 EST). 7943, 8078, 8180
+  (tree and weights, 119 G) end 12-13 10:00 EST; 8226, 8228-8231 end 12-13 11:31-11:59 EST. Left open: the lane still
+  needs the tree and weights. Extend them before 12-13 if the match is still open then.
+
+### Next step (light wake, once `/home/smarton/fasth3/tt-metal/tt-project/t1516/probe-idle.sh` exits 0)
+1. `rm -f tt-project/t1516/state/end` if its cap (12-09 13:09 EST, epoch 1796839744) is over.
+2. Once, never a second time in a wake:
+   `ttp detach wait1516 --idle-ok "waits on its own exabox run" -- bash tt-project/t1516/wait1516.sh`
+   and hand off waiting on the retry_when it prints (the judging wake is standard tier; its steps are in the section
+   of run 5938 above).
