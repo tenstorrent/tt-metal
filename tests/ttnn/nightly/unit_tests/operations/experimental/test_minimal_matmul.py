@@ -725,6 +725,8 @@ SWIGLU_OAI_CASES = [
 
 @pytest.mark.parametrize("out_N, N_block_size, subblock_h, subblock_w, use_bias, fp32_dest", SWIGLU_OAI_CASES)
 def test_linear_swiglu_oai(device, out_N, N_block_size, subblock_h, subblock_w, use_bias, fp32_dest):
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("swiglu_oai is not supported on Quasar")
     torch.manual_seed(0)
     M, K = 256, 256
     torch_input = torch.randn((M, K), dtype=torch.float32).bfloat16().float()
