@@ -1,0 +1,507 @@
+
+##############################################################################################################
+SECTION 2 (task #1644, written 2026-12-09 10:00 EST): THE SAME FOUR SHAPES ON THREE SEEDS (44, 42, 43)
+##############################################################################################################
+Seed 44 = task #1622's clips (above). Seeds 42 and 43: rendered 08:00-08:35 EST 12-09 on lane yyz2-c21u08, tree
+b3c81d4fdda5, build a29b7b89691c, Flash 6 forwards, first + last picture, scene ex4, both arms of a seed in one
+pair of jobs, same start noise (sha256 equal across arms), each arm on the rung asked and no other (12 of 12 pairs
+valid). ON = as served. OFF = MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load. Rule file tt-project/t1622/RULE-add-1622.txt
+and its addendum, no line changed; every line is read per seed, never on the three-seed mean.
+
+A. VERDICT PER SHAPE (each shape alone; OUT = a written line missed, in = held)
+
+ 10 s 768x1344 (rung 77824 against 82688): THE RUNG DOES NOT HOLD. 2 of 3 seeds by the written lines, 3 of 3 by
+   the background-movement line alone.
+   - seed 44: with the rung on the background is REPAINTED mid-clip (kept_min 0.212 on, 0.634 off; the sign wall
+     is replaced by flower shelves from about frame 60 to 182 and comes back at the end). 7 of 18 lines OUT.
+   - seed 43: no repaint (kept_min 0.741 on, 0.719 off; stills alike), but 5 of 18 lines OUT, all one way: text
+     flicker 1.577 -> 1.844, leaves flicker 0.227 -> 0.390, pulse 0.0011 -> 0.2671, luma at frame 120 118.5 ->
+     117.2, background movement 0.073 -> 0.139 px a frame (ratio 1.910 against the 1.10 line). The movement map
+     shows a faint lit band left of the hedgehog in frames 122-181 with the rung on, none with it off.
+   - seed 42: 1 of 18 OUT: background movement ratio 1.124 (0.069 -> 0.078 px a frame). Nothing seen by eye.
+   Rests on: kept_min and the stills (seed 44), the ratio line (all three seeds), the flicker lines (44 and 43).
+   Not known: whether a viewer sees seed 43's extra movement in the playing clip (in stills it does not show);
+   whether more seeds repaint (the nine-seed look, part F).
+ 10 s 1536x672 (rung 77824 against 82688): SAME PICTURE BY EYE; THE BACKGROUND-MOVEMENT LINE MISSES ON 2 OF 3.
+   - ratio 1.223 (seed 44), 1.149 (seed 42): OUT. 1.100 (seed 43): in, at the line. Same direction on all three.
+     In absolute terms 0.068 -> 0.083, 0.069 -> 0.080 and 0.061 -> 0.067 px a frame.
+   - every other background line in on all three seeds (kept_min 0.778/0.779, 0.766/0.752, 0.760/0.758 off/on);
+     one more line OUT at seed 42 (leaves flicker 0.265 -> 0.283, over by 0.010). No repaint, no cut.
+   - by eye: same background first to last in both arms on all three seeds, no glow in the movement maps.
+   By the written line this shape misses on two seeds; by eye and by every other measure the rung on shows the
+   rung off's picture (luma PSNR 26.4-28.6 dB, frame PCC 0.94-0.96, VBench within 0.004).
+   Not known: whether 0.01 px a frame more movement can be seen at all. The line was written before the clips
+   and is not rewritten here: the miss stands as a miss and the decision is the coordinator's.
+ 15 s 1536x672 (rung 113664 against 120320): THE RUNG STAYS by the background rule (1 of 3), WITH MISSES TO KNOW.
+   - background: seed 42 OUT twice (ratio 1.134; kept_50 0.815 -> 0.802, over by 0.003); seeds 44 and 43 in
+     (ratio 1.028, 0.951). kept_min 0.748/0.745, 0.779/0.779, 0.780/0.773 off/on: no cut, no repaint.
+   - misses that go both ways (different takes): leaves flicker up at seeds 44 and 42 (+0.020, +0.022), down at
+     43 (-0.036); pulse up at 42, down at 43; luma at seed 43 is 1.3-2.5 grey levels brighter with the rung on
+     (it darkens less: -5.3 against -8.1 at frame 120).
+   - misses that go one way on two seeds: held frames 0 -> 4 % (seed 42) and 0 -> 7 % (seed 43), 0/0 at seed 44;
+     fur detail lower with the rung on where it misses (frame 8 and 120 at seed 42: 1.98 -> 1.78, 2.51 -> 1.51;
+     frame 24 at seed 43: 2.41 -> 1.93).
+   - by eye: both arms alike on all three seeds; small pose differences only.
+   Lines OUT: 2 of 17 (seed 44), 7 of 18 (seed 42), 5 of 18 (seed 43). Not every line holds, so this is not a
+   clean hold. Not known: whether the held frames at seeds 42 and 43 show as a short stillness in the clip.
+ 15 s 768x1344 (rung 113664 against 120320): BROKEN IN BOTH ARMS; THE RUNG IS NOT THE CAUSE.
+   - both arms cut to another scene mid-clip on all three seeds (kept_min off/on 0.040/0.132, 0.048/0.037,
+     0.118/0.101). Every background line of ON against OFF is in on all three seeds (ratio 0.971, 0.917, 0.803).
+   - the other misses (3, 3 and 2 of 17) are read inside the cut, where the arms show different content, and go
+     both ways (luma at frame 120: +8.0 at seed 44, -3.6 at seed 43; fur at frame 120 down at 44 and 42, up at 43).
+   The rows cannot say that the rung is worse here. This shape should not be offered as it is, rung on or off.
+
+B. THE SMALLEST CODE CHANGE THAT TAKES A SHAPE OFF THE RUNG (named, not made; the coordinator decides)
+   Today the two floor rungs go to every first + last request whatever its canvas: FLASH_TABLE_FLOOR_RUNGS in
+   models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py is keyed by model only, and _request_ladder
+   (flash.py:258, called once at pipeline_minimax_h3.py:2249) gets the anchors and the token count, not the canvas.
+   Change: pass the request's canvas into _request_ladder and let a first + last request use a floor rung only on
+   the canvas it was measured on (1344x768). Any other canvas then packs to the next rung (82688 at 10 s, 120320
+   at 15 s): the same as the flag at 0, for that shape alone, with no reload.
+   Cost in seconds a call (OFF - ON here, seeds 44 / 42 / 43):
+     10 s 768x1344   +1.09 / +1.10 / +1.46   (about 16.3 -> 17.5 s)
+     10 s 1536x672   +1.32 / +1.34 / +1.22   (about 15.5 -> 16.8 s)
+     15 s 768x1344   +1.94 / +1.86 / +1.88   (about 29.4 -> 31.3 s)
+     15 s 1536x672   +1.98 / +1.95 / +1.93   (about 28.1 -> 30.1 s)
+
+C. DEFECTS OF BOTH ARMS (rule A8: not a miss of ON against OFF; mean luma at frames 0, 60, 120, 240, last)
+   15 s 1536x672 (no cut on any seed: kept_min 0.745-0.780 in both arms)
+     seed 44  off 130.8  93.4  94.1  92.4 128.9   on 130.8  92.7  93.4  91.5 128.9   darkens 37 grey levels, both arms
+     seed 42  off 129.7 127.1 127.4 125.4 127.8   on 129.8 127.2 127.8 125.6 127.8   darkens 2
+     seed 43  off 130.5 123.0 122.4 120.6 128.0   on 130.2 124.9 124.9 122.7 127.7   darkens 8 off, 5 on
+     The 37-level darkening is seed 44's alone; seeds 42 and 43 darken by 2 to 8 levels.
+   15 s 768x1344 (both arms cut to another scene on all three seeds: kept_min off/on below)
+     seed 44  off 124.7 122.9 105.4 121.2 124.4   on 124.6 122.7 113.4 121.0 124.0   kept_min 0.040 / 0.132
+     seed 42  off 124.8 124.9 113.6 121.1 124.8   on 124.8 123.9 114.4 115.3 124.8   kept_min 0.048 / 0.037
+     seed 43  off 124.9 123.8 117.7 107.7 124.8   on 124.8 123.3 114.1 109.7 124.6   kept_min 0.118 / 0.101
+     The sign wall of the start picture is gone from about frame 90-135 to frame 316 and is back at the last frame.
+   Author's branch (pshah/hyperflow-flash), from records only: no clip of it exists at 15 s 1536x672 or at
+   15 s 768x1344, nor at these two canvases at any length. Every author-branch clip on record is 1344x768
+   (/home/smarton/fasth3/private/flash/timings/ROWS-author.md; tt-project/t1624/NOTES.md; data/t1642/out/flasha-r1).
+   So it is not known whether the author's code darkens or cuts at these shapes too.
+
+D. SECONDS: WHERE THE CALL GOES (clip json marks, mean of seeds 42 and 43; seconds; 'gaps' = time between marks)
+   shape           arm  text-enc  pic-enc  set-up+fwd 1  fwd 2-6 (each)   audio  decode  gaps   = call
+   10 s 768x1344   off     0.22     0.18        2.54     12.20 (2.440)    0.06    2.15   0.11    17.47
+   10 s 768x1344   on      0.30     0.18        2.31     11.07 (2.213)    0.06    2.15   0.11    16.18
+   10 s 1536x672   off     0.24     0.17        2.53     12.21 (2.442)    0.06    1.36   0.11    16.67
+   10 s 1536x672   on      0.22     0.17        2.31     11.14 (2.227)    0.06    1.39   0.11    15.40
+   15 s 768x1344   off     0.33     0.19        4.63     22.64 (4.529)    0.07    3.22   0.22    31.30
+   15 s 768x1344   on      0.41     0.17        4.30     21.04 (4.207)    0.07    3.22   0.21    29.43
+   15 s 1536x672   off     0.24     0.17        4.61     22.64 (4.527)    0.07    2.05   0.17    29.94
+   15 s 1536x672   on      0.23     0.17        4.29     21.03 (4.207)    0.07    2.04   0.18    28.00
+   The parts add up to the call; 0.11-0.22 s between marks is not assigned to a stage. The rung saves 0.22 s a
+   forward at 10 s and 0.32 s at 15 s, in the forwards only. Host load (1 minute) 30-46 on all of these jobs.
+   Gap: these 10 s first + last clips take 15.3-16.6 s a call with the rung on, 16.5-17.7 s with it off, against
+   the 8.0 s target for the 10 s stream clip: 7.3-8.6 s over with the rung on. The only cut this task measures is
+   the rung itself (1.1-1.5 s a call at 10 s, 1.9-2.0 s at 15 s); taking a shape off it widens the gap by that much.
+
+E. BY EYE (stills sheets of 9 frames per arm and movement maps per quarter of the clip, every seed and shape)
+   10 s 768x1344: seed 44 ON repaints (flower shelves at stills 60-182), OFF holds; seed 42 both alike (the
+     rabbit enters earlier with the rung on); seed 43 stills alike, a faint band in ON's third quarter in the map.
+   10 s 1536x672: all three seeds both alike, same background first to last, no glow in the maps.
+   15 s 1536x672: all three seeds both alike, no repaint, no cut; seed 44 slightly darker in the middle in both.
+   15 s 768x1344: all three seeds, both arms cut to another scene and return at the end.
+   Pairs to play (OFF left, ON right, labelled; 1280 px wide; ON minus OFF x 8 beside them): this folder for seed
+   44, s42/ and s43/ for the other two: <shape>-off-on.mp4, <shape>-off-on-1280.mp4, <shape>-on-minus-off.mp4.
+   Movement maps: /home/smarton/fasth3/data/t1644/post/swim/<shape>-s<seed>.png.
+
+F. NINE-SEED LOOK AT 10 s 768x1344 (rule tt-project/t1644/RULE-fl10-768x1344-wide.txt, written before its clips)
+   Not finished when this section was written: see tt-project/t1644/NOTES.md and the task's ROWS notes.
+   Lane yyz2-c21u08 stopped taking jobs at about 09:25 EST (chip 0 does not open; nothing was reset); the look was
+   moved to lane yyz2-d30u08, same tree and build.
+
+G. ROWS PER SEED (table1644.py; the tables the verdicts above are read from)
+FLASH FIRST + LAST, TABLE-FLOOR RUNG ON AGAINST OFF AT FOUR SHAPES: ROWS PER SEED (44, 42, 43)
+Task 1644 (seed 44 = task 1622's clips and tables). Written 2026-12-09 09:13 EST by tt-project/t1644/table1644.py.
+ON = as served (10 s rung 77824, 15 s 113664). OFF = MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load (82688, 120320).
+Marks and limits are read from each seed's QUAL-<shape>.txt (qual1622.sh for seed 44, qual1644.sh for 42 and 43; rule
+tt-project/t1622/RULE-add-1622.txt and its addendum) with table1622.py's own parser, row list and marks.
+Every row is judged on one seed alone. No mean is judged: a mean stands only in a line labelled 'mean, not judged'.
+'not there yet' = that input file is not on this box yet.
+
+==============================================================================================================
+fl10-768x1344: 768x1344, 243 frames, rung ON 77824 against OFF 82688
+1. VALID (clip json: each arm's rung is the one asked and the only one seen; start noise equal across arms)
+   seed  OFF rung asked / got / seen       ON rung asked / got / seen        start noise OFF / ON (video, 12)    valid  QUAL valid rows
+   s44   82688 / 82688 / [82688] ok        77824 / 77824 / [77824] ok        8d8fb85aac35 / 8d8fb85aac35 equal   yes    rung HOLD, noise HOLD
+   s42   82688 / 82688 / [82688] ok        77824 / 77824 / [77824] ok        2bff98918dab / 2bff98918dab equal   yes    rung HOLD, noise HOLD
+   s43   82688 / 82688 / [82688] ok        77824 / 77824 / [77824] ok        f9b5a0d9ae55 / f9b5a0d9ae55 equal   yes    rung HOLD, noise HOLD
+2. THE WRITTEN LINES, PER SEED (OFF/ON and the QUAL table's verdict: in = HOLD, tol = TOLERATED MISS, OUT = MISS;
+   last column: MISS count / seeds that have a judged row, tolerated misses apart)
+   row                             limit (the QUAL line column)            s44 OFF/ON          s42 OFF/ON          s43 OFF/ON          misses
+   1 flicker, static text          ON <= 1.03 x OFF                        3.771/4.093 OUT     1.592/1.576 in      1.577/1.844 OUT     2/3
+   1 flicker, static leaves        ON <= 1.03 x OFF                        1.782/2.068 OUT     0.195/0.197 in      0.227/0.390 OUT     2/3
+   2 pulse, still pixels           ON not higher than OFF                  -0.0047/0.0424 OUT  0.0305/0.0303 in    0.0011/0.2671 OUT   2/3
+   3 held frames %                 ON not higher than OFF                  0.0/2.0 tol         21.0/23.0 tol       24.0/22.0 in        0/3 +2 tol
+   4 fur detail f8                 ON not lower than OFF by 0.10 or more   3.70/3.58 tol       3.58/3.56 in        3.37/3.37 in        0/3 +1 tol
+   4 fur detail f24                ON not lower than OFF by 0.10 or more   3.70/3.77 in        3.55/3.68 in        3.40/3.44 in        0/3
+   4 fur detail f120               ON not lower than OFF by 0.10 or more   4.13/4.04 in        3.94/3.95 in        4.14/4.06 in        0/3
+   5 thin lines, eyes              ON not lower than OFF by 0.10 or more   1.979/2.146 in      2.722/2.628 in      2.376/2.407 in      0/3
+   6 luma mean Y f0                ON within 1.0 grey level of OFF         125.1/124.9 in      125.1/125.0 in      125.1/125.1 in      0/3
+   6 luma mean Y f8                ON within 1.0 grey level of OFF         123.8/123.8 in      123.4/123.7 in      123.9/123.7 in      0/3
+   6 luma mean Y f24               ON within 1.0 grey level of OFF         124.6/124.5 in      123.7/123.1 in      124.0/123.6 in      0/3
+   6 luma mean Y f120              ON within 1.0 grey level of OFF         122.0/123.4 OUT     117.6/117.4 in      118.5/117.2 OUT     2/3
+   7 last frame vs last picture dB ON not over 1.0 dB under OFF            36.49/37.37 in      35.65/35.48 in      36.66/36.82 in      0/3
+   7 frame 0 vs start picture dB   ON not over 1.0 dB under OFF            39.84/39.28 in      39.72/39.65 in      39.76/39.80 in      0/3
+   bg kept_min                     ON not lower than OFF by over 0.02 (A6) 0.634/0.212 OUT     0.736/0.747 in      0.719/0.741 in      1/3
+   bg kept_50                      ON at most 0.01 lower than OFF (A6)     0.645/0.212 OUT     0.754/0.747 in      0.719/0.753 in      1/3
+   bg kept_100                     ON at most 0.01 lower than OFF (A6)     0.991/0.991 in      0.991/0.991 in      0.991/0.991 in      0/3
+   bg swim ratio ON/OFF (<= 1.10)  ratio_own <= 1.10 (rule A6)             3.862 OUT           1.124 OUT           1.910 OUT           3/3
+   judged rows of each QUAL table:  s44 18 judged: 9 in, 2 tol, 7 OUT   s42 18 judged: 16 in, 1 tol, 1 OUT   s43 18 judged: 13 in, 0 tol, 5 OUT
+   mean of the seeds that have the row, OFF/ON: mean, not judged (shown from 2 seeds up):
+     1 flicker, static text          2.313/2.504         mean, not judged (3 seeds)
+     1 flicker, static leaves        0.735/0.885         mean, not judged (3 seeds)
+     2 pulse, still pixels           0.0090/0.1133       mean, not judged (3 seeds)
+     3 held frames %                 15.0/15.7           mean, not judged (3 seeds)
+     4 fur detail f8                 3.55/3.50           mean, not judged (3 seeds)
+     4 fur detail f24                3.55/3.63           mean, not judged (3 seeds)
+     4 fur detail f120               4.07/4.02           mean, not judged (3 seeds)
+     5 thin lines, eyes              2.359/2.394         mean, not judged (3 seeds)
+     6 luma mean Y f0                125.1/125.0         mean, not judged (3 seeds)
+     6 luma mean Y f8                123.7/123.7         mean, not judged (3 seeds)
+     6 luma mean Y f24               124.1/123.7         mean, not judged (3 seeds)
+     6 luma mean Y f120              119.4/119.3         mean, not judged (3 seeds)
+     7 last frame vs last picture dB 36.27/36.56         mean, not judged (3 seeds)
+     7 frame 0 vs start picture dB   39.77/39.58         mean, not judged (3 seeds)
+     bg kept_min                     0.696/0.567         mean, not judged (3 seeds)
+     bg kept_50                      0.706/0.571         mean, not judged (3 seeds)
+     bg kept_100                     0.991/0.991         mean, not judged (3 seeds)
+     bg swim ratio ON/OFF (<= 1.10)  2.299               mean, not judged (3 seeds)
+   beside the rows (no line of their own, not judged; first pass = ON against OFF):
+   luma f120 minus f0 (darkening)                                          -3.1/-1.5           -7.5/-7.6           -6.6/-7.9
+   swim px a frame (own mask)                                              0.190/0.733         0.069/0.078         0.073/0.139
+   static fraction of the frame                                            0.319/0.299         0.492/0.496         0.488/0.477
+   first pass: luma PSNR dB (min frame)                                    18.56 (12.7)        24.06 (19.6)        23.62 (16.4)
+   first pass: PCC denoised latent                                         0.8207              0.9676              0.9606
+   first pass: PCC frames                                                  0.4774              0.9049              0.8683
+   first pass: audio cosine                                                0.6387              0.3878              0.5243
+   how far outside, as the QUAL tables print it:
+     s44 OUT 1 FLICKER static_text (method): 3.771/4.093  [outside the line by 0.2089; the 10 s spread carried over from 1344x768 is 0.001 (rule A7)]
+     s44 OUT 1 FLICKER static_leaves (method): 1.782/2.068  [outside the line by 0.2325; the 10 s spread carried over from 1344x768 is 0.004 (rule
+             A7)]
+     s44 OUT 2 PULSE still amp (pulse): -0.0047/0.0424  [outside the line by 0.04706; the 10 s spread carried over from 1344x768 is 0.0003 (rule A7)]
+     s44 tol 3 HELD FRAMES % (cadence): 0.0/2.0  [outside the line by 2.00, within the 10 s spread 2.6 carried over from 1344x768 (rule A7); not a
+             hold]
+     s44 tol 4 FUR DETAIL frame 8 (perframe): 3.70/3.58  [outside the line by 0.020, within the 10 s spread 0.09 carried over from 1344x768 (rule A7);
+             not a hold]
+     s44 OUT 6 LUMA mean Y frame 120 (dark): 122.0/123.4  [outside the line by 0.40; the 10 s spread carried over from 1344x768 is 0.1 (rule A7)]
+     s44 OUT BACKGROUND kept_min (bgkept): 0.634/0.212  [outside the line by 0.4020; the 10 s spread carried over from 1344x768 is 0.01 (rule A7)]
+     s44 OUT BACKGROUND kept_50 (bgkept): 0.645/0.212  [outside the line by 0.4230; no 10 s spread on record for this row (rule A7)]
+     s44 OUT BACKGROUND ratio_own (bgstab): 3.862  [outside the line by 2.762; no spread on record for this row (rule A7)]
+     s42 tol 3 HELD FRAMES % (cadence): 21.0/23.0  [outside the line by 2.00, within the 10 s spread 2.6 carried over from 1344x768 (rule A7); not a
+             hold]
+     s42 OUT BACKGROUND ratio_own (bgstab): 1.124  [outside the line by 0.024; no spread on record for this row (rule A7)]
+     s43 OUT 1 FLICKER static_text (method): 1.577/1.844  [outside the line by 0.2197; the 10 s spread carried over from 1344x768 is 0.001 (rule A7)]
+     s43 OUT 1 FLICKER static_leaves (method): 0.227/0.390  [outside the line by 0.1562; the 10 s spread carried over from 1344x768 is 0.004 (rule
+             A7)]
+     s43 OUT 2 PULSE still amp (pulse): 0.0011/0.2671  [outside the line by 0.26602; the 10 s spread carried over from 1344x768 is 0.0003 (rule A7)]
+     s43 OUT 6 LUMA mean Y frame 120 (dark): 118.5/117.2  [outside the line by 0.30; the 10 s spread carried over from 1344x768 is 0.1 (rule A7)]
+     s43 OUT BACKGROUND ratio_own (bgstab): 1.910  [outside the line by 0.810; no spread on record for this row (rule A7)]
+3. SECONDS A CALL (clip json call_s; load1 = the 1-minute host load in the clip json; a forward = (end of the last
+   forward - end of the first) / (forwards - 1), as table1622.py)
+   seed  OFF call s (load1)   ON call s (load1)    ON - OFF s  a forward OFF / ON s (ON - OFF)   job OFF / ON
+   s44   17.651 (43.2)        16.558 (37.2)        -1.093      2.435 / 2.210 (-0.225)            t1622-off-100826 / t1622-on-100826
+   s42   17.606 (35.3)        16.507 (35.3)        -1.099      2.434 / 2.210 (-0.225)            t1644-off-130000 / t1644-on-130000
+   s43   17.324 (32.3)        15.861 (31.9)        -1.463      2.445 / 2.217 (-0.227)            t1644-off-130000 / t1644-on-130000
+   mean, not judged (3 seeds): ON - OFF call -1.218 s, a forward -0.226 s
+4. QUICK READ (quick1644.py quick.json, not rule-file rows; basis raw = the raw exports, mp4 = the driver mp4s;
+   raw is taken where it is there; luma = mean Y at that frame)
+   seed  arm  basis   kept_50 kept_100 kept_min     luma f0      f60     f120     f240     f242  (last frame)
+   s44   OFF  raw       0.645    0.991    0.634       125.1    117.1    122.0    123.2    124.5
+   s44   ON   raw       0.212    0.991    0.212       124.9    115.1    123.4    123.4    125.0
+   s42   OFF  raw       0.754    0.991    0.736       125.1    121.6    117.6    123.3    123.9
+   s42   ON   raw       0.747    0.991    0.747       125.0    118.5    117.4    123.3    123.9
+   s43   OFF  raw       0.719    0.991    0.719       125.1    122.3    118.5    122.7    124.5
+   s43   ON   raw       0.753    0.991    0.741       125.1    122.6    117.2    122.5    124.7
+5. VBENCH (fasth3-score logs; OFF/ON (ON - OFF) per seed)
+   seed  subject_consistency         background_consistency      imaging_quality
+   s44   0.8859/0.8757 (-0.0103)     0.9229/0.9358 (+0.0129)     0.7512/0.7536 (+0.0024)
+   s42   0.9359/0.9298 (-0.0061)     0.9491/0.9424 (-0.0066)     0.7597/0.7661 (+0.0065)
+   s43   0.9198/0.9207 (+0.0009)     0.9404/0.9435 (+0.0031)     0.7503/0.7487 (-0.0016)
+   mean  0.9139/0.9087 (-0.0051)     0.9375/0.9406 (+0.0031)     0.7537/0.7561 (+0.0024)     mean, not judged (3 seeds)
+
+==============================================================================================================
+fl15-768x1344: 768x1344, 362 frames, rung ON 113664 against OFF 120320
+1. VALID (clip json: each arm's rung is the one asked and the only one seen; start noise equal across arms)
+   seed  OFF rung asked / got / seen       ON rung asked / got / seen        start noise OFF / ON (video, 12)    valid  QUAL valid rows
+   s44   120320 / 120320 / [120320] ok     113664 / 113664 / [113664] ok     43f3029d66c8 / 43f3029d66c8 equal   yes    rung HOLD, noise HOLD
+   s42   120320 / 120320 / [120320] ok     113664 / 113664 / [113664] ok     cfa7c8d6e55d / cfa7c8d6e55d equal   yes    rung HOLD, noise HOLD
+   s43   120320 / 120320 / [120320] ok     113664 / 113664 / [113664] ok     7e7523a4f1c3 / 7e7523a4f1c3 equal   yes    rung HOLD, noise HOLD
+2. THE WRITTEN LINES, PER SEED (OFF/ON and the QUAL table's verdict: in = HOLD, tol = TOLERATED MISS, OUT = MISS;
+   last column: MISS count / seeds that have a judged row, tolerated misses apart)
+   row                             limit (the QUAL line column)            s44 OFF/ON          s42 OFF/ON          s43 OFF/ON          misses
+   1 flicker, static text          ON <= 1.03 x OFF                        2.711/2.603 in      3.208/2.959 in      2.677/2.380 in      0/3
+   1 flicker, static leaves        ON <= 1.03 x OFF                        0.883/1.871 OUT     1.313/1.790 OUT     2.275/2.297 in      2/3
+   2 pulse, still pixels           ON not higher than OFF                  n/a                 n/a                 n/a                 -
+   3 held frames %                 ON not higher than OFF                  2.0/3.0 tol         9.0/13.0 OUT        5.0/5.0 in          1/3 +1 tol
+   4 fur detail f8                 ON not lower than OFF by 0.10 or more   3.56/3.85 in        4.07/4.07 in        3.73/3.79 in        0/3
+   4 fur detail f24                ON not lower than OFF by 0.10 or more   4.11/4.37 in        3.96/3.82 tol       4.44/4.28 OUT       1/3 +1 tol
+   4 fur detail f120               ON not lower than OFF by 0.10 or more   6.57/5.38 OUT       4.18/1.88 OUT       4.69/5.72 in        2/3
+   5 thin lines, eyes              ON not lower than OFF by 0.10 or more   1.941/1.899 in      2.236/2.476 in      2.096/2.148 in      0/3
+   6 luma mean Y f0                ON within 1.0 grey level of OFF         124.7/124.6 in      124.8/124.8 in      124.9/124.8 in      0/3
+   6 luma mean Y f8                ON within 1.0 grey level of OFF         124.5/124.0 in      125.7/125.6 in      125.7/126.0 in      0/3
+   6 luma mean Y f24               ON within 1.0 grey level of OFF         123.5/122.9 in      125.1/124.6 in      125.1/123.6 tol     0/3 +1 tol
+   6 luma mean Y f120              ON within 1.0 grey level of OFF         105.4/113.4 OUT     113.6/114.4 in      117.7/114.1 OUT     2/3
+   7 last frame vs last picture dB ON not over 1.0 dB under OFF            36.32/35.70 in      37.03/36.98 in      36.79/36.50 in      0/3
+   7 frame 0 vs start picture dB   ON not over 1.0 dB under OFF            38.90/38.65 in      39.15/39.19 in      39.24/39.03 in      0/3
+   bg kept_min                     ON not lower than OFF by over 0.02 (A6) 0.040/0.132 in      0.048/0.037 in      0.118/0.101 in      0/3
+   bg kept_50                      ON at most 0.01 lower than OFF (A6)     0.121/0.233 in      0.048/0.045 in      0.156/0.233 in      0/3
+   bg kept_100                     ON at most 0.01 lower than OFF (A6)     0.991/0.991 in      0.992/0.991 in      0.991/0.991 in      0/3
+   bg swim ratio ON/OFF (<= 1.10)  ratio_own <= 1.10 (rule A6)             0.971 in            0.917 in            0.803 in            0/3
+   judged rows of each QUAL table:  s44 17 judged: 13 in, 1 tol, 3 OUT   s42 17 judged: 13 in, 1 tol, 3 OUT   s43 17 judged: 14 in, 1 tol, 2 OUT
+   mean of the seeds that have the row, OFF/ON: mean, not judged (shown from 2 seeds up):
+     1 flicker, static text          2.865/2.647         mean, not judged (3 seeds)
+     1 flicker, static leaves        1.490/1.986         mean, not judged (3 seeds)
+     3 held frames %                 5.3/7.0             mean, not judged (3 seeds)
+     4 fur detail f8                 3.79/3.90           mean, not judged (3 seeds)
+     4 fur detail f24                4.17/4.16           mean, not judged (3 seeds)
+     4 fur detail f120               5.15/4.33           mean, not judged (3 seeds)
+     5 thin lines, eyes              2.091/2.174         mean, not judged (3 seeds)
+     6 luma mean Y f0                124.8/124.7         mean, not judged (3 seeds)
+     6 luma mean Y f8                125.3/125.2         mean, not judged (3 seeds)
+     6 luma mean Y f24               124.6/123.7         mean, not judged (3 seeds)
+     6 luma mean Y f120              112.2/114.0         mean, not judged (3 seeds)
+     7 last frame vs last picture dB 36.71/36.39         mean, not judged (3 seeds)
+     7 frame 0 vs start picture dB   39.10/38.96         mean, not judged (3 seeds)
+     bg kept_min                     0.069/0.090         mean, not judged (3 seeds)
+     bg kept_50                      0.108/0.170         mean, not judged (3 seeds)
+     bg kept_100                     0.991/0.991         mean, not judged (3 seeds)
+     bg swim ratio ON/OFF (<= 1.10)  0.897               mean, not judged (3 seeds)
+   beside the rows (no line of their own, not judged; first pass = ON against OFF):
+   luma f120 minus f0 (darkening)                                          -19.3/-11.2         -11.2/-10.4         -7.2/-10.7
+   swim px a frame (own mask)                                              1.347/1.308         1.163/1.067         1.107/0.889
+   static fraction of the frame                                            0.442/0.420         0.358/0.434         0.389/0.422
+   first pass: luma PSNR dB (min frame)                                    19.19 (12.0)        18.44 (13.4)        18.55 (14.4)
+   first pass: PCC denoised latent                                         0.8663              0.8513              0.8747
+   first pass: PCC frames                                                  0.6342              0.5753              0.7014
+   first pass: audio cosine                                                0.5025              0.4974              0.5183
+   how far outside, as the QUAL tables print it:
+     s44 OUT 1 FLICKER static_leaves (method): 0.883/1.871  [outside the line by 0.9615; the 15 s spread carried over from 1344x768 is 0.001 (rule
+             A7)]
+     s44 tol 3 HELD FRAMES % (cadence): 2.0/3.0  [outside the line by 1.00, within the 15 s spread 1.6 carried over from 1344x768 (rule A7); not a
+             hold]
+     s44 OUT 4 FUR DETAIL frame 120 (perframe): 6.57/5.38  [outside the line by 1.090; the 15 s spread carried over from 1344x768 is 0.46 (rule A7)]
+     s44 OUT 6 LUMA mean Y frame 120 (dark): 105.4/113.4  [outside the line by 7.00; the 15 s spread carried over from 1344x768 is 0.6 (rule A7)]
+     s42 OUT 1 FLICKER static_leaves (method): 1.313/1.790  [outside the line by 0.4376; the 15 s spread carried over from 1344x768 is 0.001 (rule
+             A7)]
+     s42 OUT 3 HELD FRAMES % (cadence): 9.0/13.0  [outside the line by 4.00; the 15 s spread carried over from 1344x768 is 1.6 (rule A7)]
+     s42 tol 4 FUR DETAIL frame 24 (perframe): 3.96/3.82  [outside the line by 0.040, within the 15 s spread 0.05 carried over from 1344x768 (rule
+             A7); not a hold]
+     s42 OUT 4 FUR DETAIL frame 120 (perframe): 4.18/1.88  [outside the line by 2.200; the 15 s spread carried over from 1344x768 is 0.46 (rule A7)]
+     s43 OUT 4 FUR DETAIL frame 24 (perframe): 4.44/4.28  [outside the line by 0.060; the 15 s spread carried over from 1344x768 is 0.05 (rule A7)]
+     s43 tol 6 LUMA mean Y frame 24 (dark): 125.1/123.6  [outside the line by 0.50, within the 15 s spread 0.9 carried over from 1344x768 (rule A7);
+             not a hold]
+     s43 OUT 6 LUMA mean Y frame 120 (dark): 117.7/114.1  [outside the line by 2.60; the 15 s spread carried over from 1344x768 is 0.6 (rule A7)]
+3. SECONDS A CALL (clip json call_s; load1 = the 1-minute host load in the clip json; a forward = (end of the last
+   forward - end of the first) / (forwards - 1), as table1622.py)
+   seed  OFF call s (load1)   ON call s (load1)    ON - OFF s  a forward OFF / ON s (ON - OFF)   job OFF / ON
+   s44   31.256 (33.5)        29.317 (31.2)        -1.939      4.516 / 4.191 (-0.325)            t1622-off-113316 / t1622-on-113316
+   s42   31.667 (36.0)        29.811 (31.2)        -1.856      4.533 / 4.207 (-0.325)            t1644-off-131154 / t1644-on-131154
+   s43   30.939 (32.2)        29.057 (29.7)        -1.882      4.525 / 4.207 (-0.318)            t1644-off-131154 / t1644-on-131154
+   mean, not judged (3 seeds): ON - OFF call -1.892 s, a forward -0.323 s
+4. QUICK READ (quick1644.py quick.json, not rule-file rows; basis raw = the raw exports, mp4 = the driver mp4s;
+   raw is taken where it is there; luma = mean Y at that frame)
+   seed  arm  basis   kept_50 kept_100 kept_min     luma f0      f60     f120     f240     f361  (last frame)
+   s44   OFF  raw       0.121    0.991    0.040       124.7    122.9    105.4    121.2    124.4
+   s44   ON   raw       0.233    0.991    0.132       124.6    122.7    113.4    121.0    124.0
+   s42   OFF  raw       0.048    0.992    0.048       124.8    124.9    113.6    121.1    124.8
+   s42   ON   raw       0.045    0.991    0.037       124.8    123.9    114.4    115.3    124.8
+   s43   OFF  raw       0.156    0.991    0.118       124.9    123.8    117.7    107.7    124.8
+   s43   ON   raw       0.233    0.991    0.101       124.8    123.3    114.1    109.7    124.6
+5. VBENCH (fasth3-score logs; OFF/ON (ON - OFF) per seed)
+   seed  subject_consistency         background_consistency      imaging_quality
+   s44   0.8335/0.8400 (+0.0065)     0.9148/0.9209 (+0.0061)     0.7580/0.7614 (+0.0034)
+   s42   0.8721/0.8634 (-0.0087)     0.9214/0.9198 (-0.0016)     0.7732/0.7770 (+0.0038)
+   s43   0.8974/0.8919 (-0.0056)     0.9292/0.9185 (-0.0107)     0.7630/0.7586 (-0.0044)
+   mean  0.8677/0.8651 (-0.0026)     0.9218/0.9197 (-0.0020)     0.7647/0.7656 (+0.0009)     mean, not judged (3 seeds)
+
+==============================================================================================================
+fl10-1536x672: 1536x672, 243 frames, rung ON 77824 against OFF 82688
+1. VALID (clip json: each arm's rung is the one asked and the only one seen; start noise equal across arms)
+   seed  OFF rung asked / got / seen       ON rung asked / got / seen        start noise OFF / ON (video, 12)    valid  QUAL valid rows
+   s44   82688 / 82688 / [82688] ok        77824 / 77824 / [77824] ok        ef99e90d3c6b / ef99e90d3c6b equal   yes    rung HOLD, noise HOLD
+   s42   82688 / 82688 / [82688] ok        77824 / 77824 / [77824] ok        3a82c5ae4b81 / 3a82c5ae4b81 equal   yes    rung HOLD, noise HOLD
+   s43   82688 / 82688 / [82688] ok        77824 / 77824 / [77824] ok        439608af65b9 / 439608af65b9 equal   yes    rung HOLD, noise HOLD
+2. THE WRITTEN LINES, PER SEED (OFF/ON and the QUAL table's verdict: in = HOLD, tol = TOLERATED MISS, OUT = MISS;
+   last column: MISS count / seeds that have a judged row, tolerated misses apart)
+   row                             limit (the QUAL line column)            s44 OFF/ON          s42 OFF/ON          s43 OFF/ON          misses
+   1 flicker, static text          ON <= 1.03 x OFF                        0.140/0.144 in      0.149/0.147 in      0.142/0.145 in      0/3
+   1 flicker, static leaves        ON <= 1.03 x OFF                        0.203/0.208 in      0.265/0.283 OUT     0.261/0.249 in      1/3
+   2 pulse, still pixels           ON not higher than OFF                  0.0596/0.0539 in    0.0452/0.0358 in    0.0349/0.0346 in    0/3
+   3 held frames %                 ON not higher than OFF                  9.0/11.0 tol        1.0/0.0 in          8.0/9.0 tol         0/3 +2 tol
+   4 fur detail f8                 ON not lower than OFF by 0.10 or more   2.09/2.05 in        2.32/2.36 in        2.27/2.21 in        0/3
+   4 fur detail f24                ON not lower than OFF by 0.10 or more   2.38/2.36 in        2.44/2.36 in        2.32/2.37 in        0/3
+   4 fur detail f120               ON not lower than OFF by 0.10 or more   2.55/2.58 in        2.58/2.51 in        2.59/2.56 in        0/3
+   5 thin lines, eyes              ON not lower than OFF by 0.10 or more   1.957/1.954 in      1.970/1.978 in      1.876/1.921 in      0/3
+   6 luma mean Y f0                ON within 1.0 grey level of OFF         129.5/129.4 in      129.9/130.0 in      129.6/129.6 in      0/3
+   6 luma mean Y f8                ON within 1.0 grey level of OFF         128.9/128.9 in      128.3/128.5 in      128.5/128.5 in      0/3
+   6 luma mean Y f24               ON within 1.0 grey level of OFF         128.2/128.2 in      127.0/127.1 in      128.5/128.6 in      0/3
+   6 luma mean Y f120              ON within 1.0 grey level of OFF         127.5/127.4 in      126.1/126.1 in      126.3/126.0 in      0/3
+   7 last frame vs last picture dB ON not over 1.0 dB under OFF            34.52/34.52 in      34.67/34.44 in      34.19/34.16 in      0/3
+   7 frame 0 vs start picture dB   ON not over 1.0 dB under OFF            36.52/36.45 in      37.06/37.07 in      36.59/36.59 in      0/3
+   bg kept_min                     ON not lower than OFF by over 0.02 (A6) 0.778/0.779 in      0.766/0.752 in      0.760/0.758 in      0/3
+   bg kept_50                      ON at most 0.01 lower than OFF (A6)     0.810/0.803 in      0.774/0.767 in      0.760/0.758 in      0/3
+   bg kept_100                     ON at most 0.01 lower than OFF (A6)     0.778/0.779 in      0.778/0.779 in      0.780/0.779 in      0/3
+   bg swim ratio ON/OFF (<= 1.10)  ratio_own <= 1.10 (rule A6)             1.223 OUT           1.149 OUT           1.100 in            2/3
+   judged rows of each QUAL table:  s44 18 judged: 16 in, 1 tol, 1 OUT   s42 18 judged: 16 in, 0 tol, 2 OUT   s43 18 judged: 17 in, 1 tol, 0 OUT
+   mean of the seeds that have the row, OFF/ON: mean, not judged (shown from 2 seeds up):
+     1 flicker, static text          0.144/0.145         mean, not judged (3 seeds)
+     1 flicker, static leaves        0.243/0.247         mean, not judged (3 seeds)
+     2 pulse, still pixels           0.0466/0.0414       mean, not judged (3 seeds)
+     3 held frames %                 6.0/6.7             mean, not judged (3 seeds)
+     4 fur detail f8                 2.23/2.21           mean, not judged (3 seeds)
+     4 fur detail f24                2.38/2.36           mean, not judged (3 seeds)
+     4 fur detail f120               2.57/2.55           mean, not judged (3 seeds)
+     5 thin lines, eyes              1.934/1.951         mean, not judged (3 seeds)
+     6 luma mean Y f0                129.7/129.7         mean, not judged (3 seeds)
+     6 luma mean Y f8                128.6/128.6         mean, not judged (3 seeds)
+     6 luma mean Y f24               127.9/128.0         mean, not judged (3 seeds)
+     6 luma mean Y f120              126.6/126.5         mean, not judged (3 seeds)
+     7 last frame vs last picture dB 34.46/34.37         mean, not judged (3 seeds)
+     7 frame 0 vs start picture dB   36.72/36.70         mean, not judged (3 seeds)
+     bg kept_min                     0.768/0.763         mean, not judged (3 seeds)
+     bg kept_50                      0.781/0.776         mean, not judged (3 seeds)
+     bg kept_100                     0.779/0.779         mean, not judged (3 seeds)
+     bg swim ratio ON/OFF (<= 1.10)  1.157               mean, not judged (3 seeds)
+   beside the rows (no line of their own, not judged; first pass = ON against OFF):
+   luma f120 minus f0 (darkening)                                          -2.0/-2.0           -3.8/-3.9           -3.3/-3.6
+   swim px a frame (own mask)                                              0.068/0.083         0.069/0.080         0.061/0.067
+   static fraction of the frame                                            0.651/0.677         0.610/0.610         0.619/0.621
+   first pass: luma PSNR dB (min frame)                                    27.96 (20.3)        28.56 (20.6)        26.35 (20.3)
+   first pass: PCC denoised latent                                         0.9890              0.9886              0.9798
+   first pass: PCC frames                                                  0.9635              0.9644              0.9371
+   first pass: audio cosine                                                0.7394              0.5441              0.6583
+   how far outside, as the QUAL tables print it:
+     s44 tol 3 HELD FRAMES % (cadence): 9.0/11.0  [outside the line by 2.00, within the 10 s spread 2.6 carried over from 1344x768 (rule A7); not a
+             hold]
+     s44 OUT BACKGROUND ratio_own (bgstab): 1.223  [outside the line by 0.123; no spread on record for this row (rule A7)]
+     s42 OUT 1 FLICKER static_leaves (method): 0.265/0.283  [outside the line by 0.0100; the 10 s spread carried over from 1344x768 is 0.004 (rule
+             A7)]
+     s42 OUT BACKGROUND ratio_own (bgstab): 1.149  [outside the line by 0.049; no spread on record for this row (rule A7)]
+     s43 tol 3 HELD FRAMES % (cadence): 8.0/9.0  [outside the line by 1.00, within the 10 s spread 2.6 carried over from 1344x768 (rule A7); not a
+             hold]
+3. SECONDS A CALL (clip json call_s; load1 = the 1-minute host load in the clip json; a forward = (end of the last
+   forward - end of the first) / (forwards - 1), as table1622.py)
+   seed  OFF call s (load1)   ON call s (load1)    ON - OFF s  a forward OFF / ON s (ON - OFF)   job OFF / ON
+   s44   16.894 (46.0)        15.578 (39.4)        -1.316      2.435 / 2.213 (-0.222)            t1622-off-093154 / t1622-on-093154
+   s42   16.844 (37.1)        15.508 (33.1)        -1.336      2.436 / 2.214 (-0.222)            t1644-off-132033 / t1644-on-132033
+   s43   16.504 (35.5)        15.284 (32.3)        -1.220      2.448 / 2.241 (-0.207)            t1644-off-132033 / t1644-on-132033
+   mean, not judged (3 seeds): ON - OFF call -1.291 s, a forward -0.217 s
+4. QUICK READ (quick1644.py quick.json, not rule-file rows; basis raw = the raw exports, mp4 = the driver mp4s;
+   raw is taken where it is there; luma = mean Y at that frame)
+   seed  arm  basis   kept_50 kept_100 kept_min     luma f0      f60     f120     f240     f242  (last frame)
+   s44   OFF  raw       0.810    0.778    0.778       129.5    128.3    127.5    127.9    127.9
+   s44   ON   raw       0.803    0.779    0.779       129.4    128.3    127.4    127.9    128.0
+   s42   OFF  raw       0.774    0.778    0.766       129.9    126.7    126.1    127.7    128.0
+   s42   ON   raw       0.767    0.779    0.752       130.0    126.9    126.1    127.8    127.8
+   s43   OFF  raw       0.760    0.780    0.760       129.6    127.6    126.3    127.7    127.7
+   s43   ON   raw       0.758    0.779    0.758       129.6    127.7    126.0    127.6    127.6
+5. VBENCH (fasth3-score logs; OFF/ON (ON - OFF) per seed)
+   seed  subject_consistency         background_consistency      imaging_quality
+   s44   0.9792/0.9796 (+0.0003)     0.9689/0.9676 (-0.0013)     0.7797/0.7796 (-0.0001)
+   s42   0.9753/0.9760 (+0.0006)     0.9612/0.9635 (+0.0023)     0.7829/0.7822 (-0.0007)
+   s43   0.9777/0.9785 (+0.0008)     0.9651/0.9680 (+0.0029)     0.7827/0.7790 (-0.0037)
+   mean  0.9774/0.9780 (+0.0006)     0.9651/0.9664 (+0.0013)     0.7818/0.7803 (-0.0015)     mean, not judged (3 seeds)
+
+==============================================================================================================
+fl15-1536x672: 1536x672, 362 frames, rung ON 113664 against OFF 120320
+1. VALID (clip json: each arm's rung is the one asked and the only one seen; start noise equal across arms)
+   seed  OFF rung asked / got / seen       ON rung asked / got / seen        start noise OFF / ON (video, 12)    valid  QUAL valid rows
+   s44   120320 / 120320 / [120320] ok     113664 / 113664 / [113664] ok     b8e992a4ab32 / b8e992a4ab32 equal   yes    rung HOLD, noise HOLD
+   s42   120320 / 120320 / [120320] ok     113664 / 113664 / [113664] ok     b11375938b06 / b11375938b06 equal   yes    rung HOLD, noise HOLD
+   s43   120320 / 120320 / [120320] ok     113664 / 113664 / [113664] ok     0c00fea7c7b4 / 0c00fea7c7b4 equal   yes    rung HOLD, noise HOLD
+2. THE WRITTEN LINES, PER SEED (OFF/ON and the QUAL table's verdict: in = HOLD, tol = TOLERATED MISS, OUT = MISS;
+   last column: MISS count / seeds that have a judged row, tolerated misses apart)
+   row                             limit (the QUAL line column)            s44 OFF/ON          s42 OFF/ON          s43 OFF/ON          misses
+   1 flicker, static text          ON <= 1.03 x OFF                        0.199/0.212 OUT     0.128/0.128 in      0.131/0.126 in      1/3
+   1 flicker, static leaves        ON <= 1.03 x OFF                        0.241/0.261 OUT     0.219/0.241 OUT     0.231/0.195 in      2/3
+   2 pulse, still pixels           ON not higher than OFF                  n/a                 0.0304/0.0323 OUT   0.0360/0.0322 in    1/2
+   3 held frames %                 ON not higher than OFF                  0.0/0.0 in          0.0/4.0 OUT         0.0/7.0 OUT         2/3
+   4 fur detail f8                 ON not lower than OFF by 0.10 or more   2.40/2.31 in        1.98/1.78 OUT       2.37/2.45 in        1/3
+   4 fur detail f24                ON not lower than OFF by 0.10 or more   2.23/2.30 in        2.31/2.30 in        2.41/1.93 OUT       1/3
+   4 fur detail f120               ON not lower than OFF by 0.10 or more   2.46/2.44 in        2.51/1.51 OUT       3.00/3.12 in        1/3
+   5 thin lines, eyes              ON not lower than OFF by 0.10 or more   2.039/2.014 in      1.893/1.920 in      2.057/2.079 in      0/3
+   6 luma mean Y f0                ON within 1.0 grey level of OFF         130.8/130.8 in      129.7/129.8 in      130.5/130.2 in      0/3
+   6 luma mean Y f8                ON within 1.0 grey level of OFF         122.0/121.9 in      127.9/127.9 in      123.9/126.3 OUT     1/3
+   6 luma mean Y f24               ON within 1.0 grey level of OFF         103.2/102.6 in      128.4/128.6 in      123.5/125.8 OUT     1/3
+   6 luma mean Y f120              ON within 1.0 grey level of OFF         94.1/93.4 in        127.4/127.8 in      122.4/124.9 OUT     1/3
+   7 last frame vs last picture dB ON not over 1.0 dB under OFF            35.56/35.67 in      34.25/34.20 in      34.30/34.01 in      0/3
+   7 frame 0 vs start picture dB   ON not over 1.0 dB under OFF            37.30/37.32 in      36.64/36.69 in      37.28/37.12 in      0/3
+   bg kept_min                     ON not lower than OFF by over 0.02 (A6) 0.748/0.745 in      0.779/0.779 in      0.780/0.773 in      0/3
+   bg kept_50                      ON at most 0.01 lower than OFF (A6)     0.800/0.856 in      0.815/0.802 OUT     0.926/0.921 in      1/3
+   bg kept_100                     ON at most 0.01 lower than OFF (A6)     0.777/0.777 in      0.779/0.779 in      0.780/0.779 in      0/3
+   bg swim ratio ON/OFF (<= 1.10)  ratio_own <= 1.10 (rule A6)             1.028 in            1.134 OUT           0.951 in            1/3
+   judged rows of each QUAL table:  s44 17 judged: 15 in, 0 tol, 2 OUT   s42 18 judged: 11 in, 0 tol, 7 OUT   s43 18 judged: 13 in, 0 tol, 5 OUT
+   mean of the seeds that have the row, OFF/ON: mean, not judged (shown from 2 seeds up):
+     1 flicker, static text          0.153/0.155         mean, not judged (3 seeds)
+     1 flicker, static leaves        0.230/0.232         mean, not judged (3 seeds)
+     2 pulse, still pixels           0.0332/0.0323       mean, not judged (2 seeds)
+     3 held frames %                 0.0/3.7             mean, not judged (3 seeds)
+     4 fur detail f8                 2.25/2.18           mean, not judged (3 seeds)
+     4 fur detail f24                2.32/2.18           mean, not judged (3 seeds)
+     4 fur detail f120               2.66/2.36           mean, not judged (3 seeds)
+     5 thin lines, eyes              1.996/2.004         mean, not judged (3 seeds)
+     6 luma mean Y f0                130.3/130.3         mean, not judged (3 seeds)
+     6 luma mean Y f8                124.6/125.4         mean, not judged (3 seeds)
+     6 luma mean Y f24               118.4/119.0         mean, not judged (3 seeds)
+     6 luma mean Y f120              114.6/115.4         mean, not judged (3 seeds)
+     7 last frame vs last picture dB 34.70/34.63         mean, not judged (3 seeds)
+     7 frame 0 vs start picture dB   37.07/37.04         mean, not judged (3 seeds)
+     bg kept_min                     0.769/0.766         mean, not judged (3 seeds)
+     bg kept_50                      0.847/0.860         mean, not judged (3 seeds)
+     bg kept_100                     0.779/0.778         mean, not judged (3 seeds)
+     bg swim ratio ON/OFF (<= 1.10)  1.038               mean, not judged (3 seeds)
+   beside the rows (no line of their own, not judged; first pass = ON against OFF):
+   luma f120 minus f0 (darkening)                                          -36.7/-37.4         -2.3/-2.0           -8.1/-5.3
+   swim px a frame (own mask)                                              0.114/0.117         0.093/0.106         0.080/0.076
+   static fraction of the frame                                            0.709/0.711         0.677/0.689         0.678/0.658
+   first pass: luma PSNR dB (min frame)                                    27.50 (21.4)        25.97 (19.3)        25.27 (19.6)
+   first pass: PCC denoised latent                                         0.9850              0.9828              0.9759
+   first pass: PCC frames                                                  0.9581              0.9458              0.9326
+   first pass: audio cosine                                                0.6910              0.5756              0.4874
+   how far outside, as the QUAL tables print it:
+     s44 OUT 1 FLICKER static_text (method): 0.199/0.212  [outside the line by 0.0070; the 15 s spread carried over from 1344x768 is 0.005 (rule A7)]
+     s44 OUT 1 FLICKER static_leaves (method): 0.241/0.261  [outside the line by 0.0128; the 15 s spread carried over from 1344x768 is 0.001 (rule
+             A7)]
+     s42 OUT 1 FLICKER static_leaves (method): 0.219/0.241  [outside the line by 0.0154; the 15 s spread carried over from 1344x768 is 0.001 (rule
+             A7)]
+     s42 OUT 2 PULSE still amp (pulse): 0.0304/0.0323  [outside the line by 0.00189; the 15 s spread carried over from 1344x768 is 0.0011 (rule A7)]
+     s42 OUT 3 HELD FRAMES % (cadence): 0.0/4.0  [outside the line by 4.00; the 15 s spread carried over from 1344x768 is 1.6 (rule A7)]
+     s42 OUT 4 FUR DETAIL frame 8 (perframe): 1.98/1.78  [outside the line by 0.100; the 15 s spread carried over from 1344x768 is 0.01 (rule A7)]
+     s42 OUT 4 FUR DETAIL frame 120 (perframe): 2.51/1.51  [outside the line by 0.900; the 15 s spread carried over from 1344x768 is 0.46 (rule A7)]
+     s42 OUT BACKGROUND kept_50 (bgkept): 0.815/0.802  [outside the line by 0.0030; no 15 s spread on record for this row (rule A7)]
+     s42 OUT BACKGROUND ratio_own (bgstab): 1.134  [outside the line by 0.034; no spread on record for this row (rule A7)]
+     s43 OUT 3 HELD FRAMES % (cadence): 0.0/7.0  [outside the line by 7.00; the 15 s spread carried over from 1344x768 is 1.6 (rule A7)]
+     s43 OUT 4 FUR DETAIL frame 24 (perframe): 2.41/1.93  [outside the line by 0.380; the 15 s spread carried over from 1344x768 is 0.05 (rule A7)]
+     s43 OUT 6 LUMA mean Y frame 8 (dark): 123.9/126.3  [outside the line by 1.40; the 15 s spread carried over from 1344x768 is 0.4 (rule A7)]
+     s43 OUT 6 LUMA mean Y frame 24 (dark): 123.5/125.8  [outside the line by 1.30; the 15 s spread carried over from 1344x768 is 0.9 (rule A7)]
+     s43 OUT 6 LUMA mean Y frame 120 (dark): 122.4/124.9  [outside the line by 1.50; the 15 s spread carried over from 1344x768 is 0.6 (rule A7)]
+3. SECONDS A CALL (clip json call_s; load1 = the 1-minute host load in the clip json; a forward = (end of the last
+   forward - end of the first) / (forwards - 1), as table1622.py)
+   seed  OFF call s (load1)   ON call s (load1)    ON - OFF s  a forward OFF / ON s (ON - OFF)   job OFF / ON
+   s44   30.293 (30.6)        28.310 (34.3)        -1.983      4.533 / 4.174 (-0.359)            t1622-off-111619 / t1622-on-111619
+   s42   30.150 (35.0)        28.199 (33.8)        -1.951      4.529 / 4.206 (-0.322)            t1644-off-133013 / t1644-on-133013
+   s43   29.737 (31.4)        27.806 (33.0)        -1.931      4.526 / 4.207 (-0.318)            t1644-off-133013 / t1644-on-133013
+   mean, not judged (3 seeds): ON - OFF call -1.955 s, a forward -0.333 s
+4. QUICK READ (quick1644.py quick.json, not rule-file rows; basis raw = the raw exports, mp4 = the driver mp4s;
+   raw is taken where it is there; luma = mean Y at that frame)
+   seed  arm  basis   kept_50 kept_100 kept_min     luma f0      f60     f120     f240     f361  (last frame)
+   s44   OFF  raw       0.800    0.777    0.748       130.8     93.4     94.1     92.4    128.9
+   s44   ON   raw       0.856    0.777    0.745       130.8     92.7     93.4     91.5    128.9
+   s42   OFF  raw       0.815    0.779    0.779       129.7    127.1    127.4    125.4    127.8
+   s42   ON   raw       0.802    0.779    0.779       129.8    127.2    127.8    125.6    127.8
+   s43   OFF  raw       0.926    0.780    0.780       130.5    123.0    122.4    120.6    128.0
+   s43   ON   raw       0.921    0.779    0.773       130.2    124.9    124.9    122.7    127.7
+5. VBENCH (fasth3-score logs; OFF/ON (ON - OFF) per seed)
+   seed  subject_consistency         background_consistency      imaging_quality
+   s44   0.9725/0.9713 (-0.0013)     0.9688/0.9662 (-0.0026)     0.7722/0.7720 (-0.0002)
+   s42   0.9753/0.9754 (+0.0001)     0.9647/0.9640 (-0.0007)     0.7795/0.7803 (+0.0008)
+   s43   0.9795/0.9804 (+0.0008)     0.9682/0.9705 (+0.0023)     0.7784/0.7795 (+0.0011)
+   mean  0.9758/0.9757 (-0.0001)     0.9672/0.9669 (-0.0003)     0.7767/0.7773 (+0.0006)     mean, not judged (3 seeds)
+
+FILES READ (seed 44 | seeds 42 and 43)
+   QUAL tables   /home/smarton/fasth3/private/flash/firstlast-rung-shapes/QUAL-<shape>.txt | .../s<seed>/QUAL-<shape>.txt
+   clip json     /home/smarton/fasth3/data/t1622/out/flash<arm>-t1622-<shape>/ | /home/smarton/fasth3/data/t1644/out/flash<arm>-t1644-<shape>/
+   VBench logs   /home/smarton/fasth3/data/t1622/post/vb/<shape>-<arm>.log | /home/smarton/fasth3/data/t1644/post/vb/<shape>-s<seed>-<arm>.log
+   quick read    all three seeds: /home/smarton/fasth3/data/t1644/post/quickraw/<shape>/quick.json, else .../quick/<shape>/quick.json
