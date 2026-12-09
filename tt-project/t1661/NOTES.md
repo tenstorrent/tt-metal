@@ -182,3 +182,28 @@ Judge (next step):
    (never on blx04; templates: t1656 rowslane1656.sh / qual1656.sh, t1633 qual1633.sh), VBench through fasth3-score, and
    pairs (table pins left, balanced right, about 1280 px). A canvas lands only if every line holds on each seed (gate +
    test row, device run on the landing head, checks, review lane, push); else rows and pairs go to the coordinator.
+
+## State at 13:25 EST 12-09 (run 6346, after its 5th compaction)
+Done since 13:10 EST:
+- Coordinator's 13:12 EST update taken: yyz2-c21u08 is out (Quad's tray test, about 4 h from 13:00 EST): chain
+  default is yyz2-d30u08 only. No device job of this task has run yet today on either lane.
+- Stop path of commit 610bb9728a6a ported into `job1661.sh` and `drive_flash1661.py` (recipe
+  `tt-project/t1658/PORT-STOPPATH.md`, tool `port1658.py`; driver hunk 2 by hand since my test calls `_run_plan`;
+  the body got `say() { job_say "$@"; }`). Dry check `dry1661.sh 1612` (a copy of t1649's with my paths), run through
+  fasth3-cpu: static and cases A B C D E G ok; case F (150 s) result in `state/runs/6346/t1661-dry3.log`.
+- Both pins arms now run in ONE process (coordinator: one model load a job). Tasks file `t1661-arms.env`
+  (`T1661_BAL_RUNGS=77824,82688`): the driver sets `FLASH_BALANCED_RUNGS` to those rungs before the load; a clip
+  token with `-b` holds `_balanced_pins_at` on for that clip, others keep the tree's gate. Records carry `bal`,
+  `bal_rungs` and `pins_clip` (that clip's own pins). Both rule files amended at 13:20 EST, before any clip: B counts
+  only if its seed-44 clip is bytes-equal to an unpatched process's clip (1536x672: 342f5af56f2cd30f; 768x1344: the
+  warm job's clip); BAL counts only if `pins_clip` shows class pins at 10336 (768x1344) or 9728 (1536x672) rows.
+- `stage1661.sh` puts the pair under `t1661/new/` on the lane; the chain moves it into place under the lane's lock
+  and job lock. Tasks files now: `t1661-warm.env` (warm rungs 73728,77824,82688), `t1661-arms.env`.
+- Chain jobs (two loads in all): `warm` 570 s label fl1661w5: 1536x672, 1344x768, 1536x672 -r2, text, 768x1344,
+  768x1344 -r2; `pins` 570 s label fl1661a5: per canvas wB, wBAL, B 44 42 43, BAL 44 42 43 (768x1344 then 1536x672).
+Next step: launch from /home/smarton/fasth3/data/t1661:
+  `ttp detach t1661-chain5 --idle-ok "waits on the yyz2-d30u08 lock and its 570 s jobs" --results 'out/fl1661*/results.jsonl' -- /home/smarton/fasth3/tt-metal/tt-project/t1661/chain1661.sh c5 29a433ebbce3`
+then hand off `waiting` on its rc file. On wake: the first job's flash.log must show `T1205 gate: no stop, the device
+opens next`, `T1205 body ends: the fixture closes the device`, `1 passed`. Judge the proof (hashes 342f5af56f2cd30f
+both 1536x672 renders, 1130b80fcce284ad, c126f1c4565da800; step_t of the first 1536x672 clip against its -r2; same
+for 768x1344), land 29a433ebbce3 with `ttp push --detach` if it passes; then the pairs by the rule files.
