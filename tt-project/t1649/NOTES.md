@@ -1,6 +1,6 @@
 # t1649: the proven stop path in the Beanfield lane bodies and drivers (t1588, t1593, t1594)
 
-State at 09:14 EST 12-09 (run 6277). No device job of this task; nothing reaches ltx-rt (`no_push`).
+State at 09:13 EST 12-09 (run 6277). No device job of this task; nothing reaches ltx-rt (`no_push`).
 
 ## Per lane
 | lane (task folder) | ported | dry cases | restaged | on the box now (sha256, 12) | ledger |
@@ -40,8 +40,8 @@ The first regular job of another task that runs through the lane's `bin/job<n>.s
 `<lane folder>/jobs/<tag>/flash.log` on the box. It must show `T1205 gate: no stop, the device opens next`,
 `T1205 body ends: the fixture closes the device`, `1 passed` and the body's `DONE` line with exit 0.
 Lane folders: /mnt/raid/smarton/fasth3-c21u08, /home/smarton/fasth3-d26u08 (device out, Quad's repair: no job until it
-is back), /mnt/raid/smarton/fasth3-d30u08. Tasks with their own body copies (t1633, t1634, t1643, t1644, t1647) do not
-run the restaged files and still have the old trap.
+is back), /mnt/raid/smarton/fasth3-d30u08. The chains on the lanes this morning (tasks 1633, 1634, 1643, 1647) run
+their own bodies and drivers, not the restaged files; by grep, t1612/job1612.sh and t1637/job1637.sh still have the old trap.
 
 ## What a new task copies
 The lane's own pair: `tt-project/t1593/job1593.sh` + `tt-project/t1593/drive_flash1593.py` (yyz2-c21u08),
