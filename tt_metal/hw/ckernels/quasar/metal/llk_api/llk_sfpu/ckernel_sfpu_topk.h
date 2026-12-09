@@ -437,43 +437,49 @@ template <bool is_fp32_dest_acc_en, int PH_LO, int PH_HI>
     }
 }
 
-using topk_group_fn = void (*)(bool);
+// Dispatch is a switch of direct calls, never a table of function addresses. A returned-function-
+// pointer switch lowers to a CSWTCH table in .rodata holding one absolute R_RISCV_32 per entry;
+// kernel ELFs are linked with -Wl,--emit-relocs (tt_metal/jit_build/build.cpp) and the loader
+// rejects any segment that still carries relocations (tt_metal/llrt/tt_memory.cpp), so such a
+// kernel fails to load. A switch of direct calls lowers to a PC-relative jump table, which the
+// loader accepts. Wormhole hit exactly this (#69088, fixed by #69109); the lowering is the same
+// on every Tensix target, so keep both dispatchers below in this form.
 
 /**
- * @brief Pick the straight-line group body for a phase range starting at phase 0, so the group
+ * @brief Run the straight-line group body for a phase range starting at phase 0, so the group
  *        loop carries no runtime phase-range branches.
  *
  * Only PH_LO == 0 is instantiated, because each instantiation inlines its own load16, phase bodies
  * and store16 as raw TTIs, and a caller that starts at phase 0 is the only one that can fuse the
  * whole range: the public topk_local_sort defaults i_start_phase to 0 and the Quasar MoE gate
  * varies only the end phase. A resumed sort (i_start_phase > 0) fuses nothing and goes through
- * @ref bitonic_topk_pick_single_phase_group instead.
+ * @ref bitonic_topk_run_single_phase_group instead.
  *
  * @param ph_hi Last phase of the range, values = <0..LAST_FUSED_PHASE>
  */
 template <bool is_fp32_dest_acc_en>
-inline topk_group_fn bitonic_topk_pick_ph0_to_3_group(int ph_hi) {
+inline void bitonic_topk_run_ph0_to_3_group(int ph_hi, bool sort_dir) {
     switch (ph_hi) {
-        case 0: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 0, 0>;
-        case 1: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 0, 1>;
-        case 2: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 0, 2>;
-        default: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 0, LAST_FUSED_PHASE>;
+        case 0: bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 0, 0>(sort_dir); break;
+        case 1: bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 0, 1>(sort_dir); break;
+        case 2: bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 0, 2>(sort_dir); break;
+        default: bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 0, LAST_FUSED_PHASE>(sort_dir); break;
     }
 }
 
 /**
- * @brief Pick the single-phase group body for a resumed sort (i_start_phase > 0): one load16 /
+ * @brief Run the single-phase group body for a resumed sort (i_start_phase > 0): one load16 /
  *        one phase / one store16 per group, since a range that does not start at phase 0 is not
  *        instantiated as a fused body.
  *
  * @param ph Phase to run, values = <1..LAST_FUSED_PHASE>
  */
 template <bool is_fp32_dest_acc_en>
-inline topk_group_fn bitonic_topk_pick_single_phase_group(int ph) {
+inline void bitonic_topk_run_single_phase_group(int ph, bool sort_dir) {
     switch (ph) {
-        case 1: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 1, 1>;
-        case 2: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 2, 2>;
-        default: return &bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, LAST_FUSED_PHASE, LAST_FUSED_PHASE>;
+        case 1: bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 1, 1>(sort_dir); break;
+        case 2: bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, 2, 2>(sort_dir); break;
+        default: bitonic_topk_ph0_to_3_group<is_fp32_dest_acc_en, LAST_FUSED_PHASE, LAST_FUSED_PHASE>(sort_dir); break;
     }
 }
 
@@ -538,13 +544,13 @@ inline void calculate_bitonic_topk_phases_steps(
                     // Phases 0..ph_hi run back to back in LREGs per 16-datum group
                     // (bitonic_topk_ph0_to_3_group): one load16/store16 per group, not per phase.
                     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, p_setrwc::SET_D);
-                    bitonic_topk_pick_ph0_to_3_group<is_fp32_dest_acc_en>(ph_hi)(sort_dir);
+                    bitonic_topk_run_ph0_to_3_group<is_fp32_dest_acc_en>(ph_hi, sort_dir);
                 } else {
                     // Resumed sort: one phase per pass. Only test_topk_quasar_split_phase reaches
                     // this, so it is not worth a fused instantiation per range.
                     for (int p = phase; p <= ph_hi; p++) {
                         TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, p_setrwc::SET_D);
-                        bitonic_topk_pick_single_phase_group<is_fp32_dest_acc_en>(p)(sort_dir);
+                        bitonic_topk_run_single_phase_group<is_fp32_dest_acc_en>(p, sort_dir);
                     }
                 }
                 phase = LAST_FUSED_PHASE + 1;
