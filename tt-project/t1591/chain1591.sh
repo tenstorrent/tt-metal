@@ -86,6 +86,15 @@ pl() {  # pl <clip without seed, e.g. hmos-n243-f8-t> <seed> <arm>...: per arm i
   for a in "$@"; do out="$out,w$pre-s$s-arm$a,$pre-s$s-arm$a"; done; echo "${out#,}"
 }
 
+pl3() {  # pl3 <clip without seed> <arm>...: per arm one warm-up clip, then the clip on seeds 44, 42 and 43
+  local pre=$1 out= a s; shift
+  for a in "$@"; do out="$out,w$pre-s44-arm$a"; for s in 44 42 43; do out="$out,$pre-s$s-arm$a"; done; done; echo "${out#,}"
+}
+
+# 3a. the first cell (coordinator update 01:22 EST 12-09): low-res first forwards alone (L) beside as served (S) on
+# seeds 44, 42 and 43, text for the seconds and the ex4 first picture for the flicker, luma and background rows
+run 12 t1591-hfT3 "$(pl3 hmos-n243-f8-t S L)" t1591-hf.env && run 4 t1591-hfP3 "$(pl3 hex4s-n243-f8-a S L)" t1591-hf.env
+
 # 3. HyperFlow 8-step, seed 44: text, first picture, first + last; then first + last on a load with the floor on.
 # The first job of an adapter also writes its leaves on the box (T1588_BUILD=1), over as many jobs as it takes.
 if run 12 t1591-hfT "$(pl hmos-n243-f8-t 44 S L M C N)" t1591-hf.env; then
