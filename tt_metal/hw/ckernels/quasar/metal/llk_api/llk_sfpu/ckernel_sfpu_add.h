@@ -209,6 +209,24 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
         return ckernel::math::SFPU_SRCS_BASE_ADDR + static_cast<std::uint32_t>(slot) * ckernel::math::SFP_ROWS;
     }
 
+    // Load Macro slot byte, high to low: bit 7 VB is VD (else VC is VD; on a store slot it has no effect while bit 6
+    // is set), bit 6 STG (the staging register), bits 5:3 issue delay, bits 2:0 template (4 + i, 3 = plain store).
+    // Word layout: [MAD | SIMPLE] low half, [STORE | ROUND] high half; SIMPLE and ROUND are unused.
+    static constexpr std::uint32_t SLOT_VB_IS_VD = 0x80;
+    static constexpr std::uint32_t SLOT_STG = 0x40;
+    static constexpr std::uint32_t MAD_TEMPLATE_BASE = 4;  // instr regs 4/5: the SFPADD of sequence 0/1
+    static constexpr std::uint32_t STORE_TEMPLATE = 6;     // instr reg 6: the SFPSTORE
+    static constexpr std::uint32_t MAD_DELAY = 0;
+    static constexpr std::uint32_t STORE_DELAY = 2;
+    static constexpr std::uint32_t STORE_SLOT = SLOT_VB_IS_VD | SLOT_STG | (STORE_DELAY << 3) | STORE_TEMPLATE;
+    static constexpr std::uint32_t mad_slot(const std::uint32_t seq) {
+        return SLOT_STG | (MAD_DELAY << 3) | (MAD_TEMPLATE_BASE + seq);
+    }
+    static constexpr std::uint32_t MAD_SIMPLE_WORD0 = mad_slot(0) << 8;
+    static constexpr std::uint32_t MAD_SIMPLE_WORD1 = mad_slot(1) << 8;
+    static constexpr std::uint32_t STORE_ROUND_WORD = STORE_SLOT << 8;
+    static_assert(MAD_SIMPLE_WORD0 == 0x4400 && MAD_SIMPLE_WORD1 == 0x4500 && STORE_ROUND_WORD == 0xD600);
+
     static void init_op() {
         // The store format comes from MACRO_CTRL, not from the captured SFPSTORE.
         TTI_SFPCONFIG(Layout::sfpmem, p_sfpconfig::MACRO_CTRL, 0x1);
@@ -223,13 +241,13 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
             static_cast<std::uint32_t>((Layout::out - Layout::input(1)) * ckernel::math::SFP_ROWS);
         TTI_SFPSTORE(p_sfpu::MACRO_CAPTURE_INSTR6, Layout::sfpmem, sfpi::SFPSTORE_ADDR_MODE_NOINC, 0, store_offset);
 
-        // Sequence s: MAD d=0 runs instr 4+s into STG, STORE d=2 runs instr 6 from STG; [STORE | ROUND] = 0xD600
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0x4400);  // [MAD | SIMPLE]
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0xD600);
+        // Sequence s: MAD d=0 runs instr 4+s into STG, STORE d=2 runs instr 6 from STG
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, MAD_SIMPLE_WORD0);
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, STORE_ROUND_WORD);
         TTI_SFPCONFIG(0x0000, p_sfpconfig::MACRO_SEQ0, 0x0);
         TTI_SFPNOP(0, 0, 0);
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0x4500);
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0xD600);
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, MAD_SIMPLE_WORD1);
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, STORE_ROUND_WORD);
         TTI_SFPCONFIG(0x0000, p_sfpconfig::MACRO_SEQ1, 0x0);
         TTI_SFPNOP(0, 0, 0);
         TTI_SFPNOP(0, 0, 0);  // the issue-side store info of a new sequence lags SFPCONFIG by about 5 slots

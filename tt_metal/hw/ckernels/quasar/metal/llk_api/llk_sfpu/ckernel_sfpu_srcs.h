@@ -165,7 +165,8 @@ private:
 template <typename MATH>
 inline constexpr bool srcs_has_loadmacro = false;
 
-/** @brief SrcS implementation an op gets by default: Sfpi, or Tti where a raw TTI version is set next to its math. */
+/** @brief SrcS implementation an op gets by default: Sfpi, or the one set next to its math (LoadMacro, or Tti for a raw
+ *         TTI version). */
 template <typename MATH>
 inline constexpr SfpuImpl srcs_default_impl = SfpuImpl::Sfpi;
 
