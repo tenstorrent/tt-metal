@@ -8,10 +8,10 @@
 
 #include <tracy/Tracy.hpp>
 
-#include <mesh_device.hpp>
-#include <mesh_event.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
 #include "mesh_event_impl.hpp"
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <algorithm>
 #include <array>
 #include <functional>
@@ -21,8 +21,8 @@
 #include <utility>
 
 #include <tt_stl/assert.hpp>
-#include "buffer.hpp"
-#include "device.hpp"
+#include "tt-metalium/memory/buffer/buffer.hpp"
+#include "tt-metalium/mesh/legacy/device.hpp"
 #include "impl/device/device_impl.hpp"
 #include "llrt.hpp"
 #include "impl/context/metal_context.hpp"
@@ -31,14 +31,14 @@
 #include "dispatch/device_command.hpp"
 #include "dispatch/device_command_calculator.hpp"
 #include "event/dispatch.hpp"
-#include <tt-metalium/hal_types.hpp>
-#include "mesh_config.hpp"
-#include "mesh_coord.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include "tt-metalium/mesh/mesh_config.hpp"
+#include "tt-metalium/vocabulary/mesh_coord.hpp"
 #include "mesh_coord_utils.hpp"
-#include "mesh_workload.hpp"
+#include "tt-metalium/workload/mesh_workload.hpp"
 #include "mesh_workload_impl.hpp"
 #include "sub_device/sub_device_manager_tracker.hpp"
-#include "tt-metalium/program.hpp"
+#include "tt-metalium/workload/program.hpp"
 #include "dispatch/system_memory_manager.hpp"
 #include "trace/trace_buffer.hpp"
 #include "trace/trace_capture_buffer.hpp"
@@ -50,10 +50,11 @@
 #include "tt_metal/impl/trace/dispatch.hpp"
 #include "tt_metal/impl/program/program_command_sequence.hpp"
 #include "tt_metal/impl/allocator/allocator.hpp"
+#include "impl/profiler/host_capture.hpp"
 #include "tt_metal/tools/profiler/tt_metal_tracy.hpp"
 #include "tt_metal/impl/device/dispatch.hpp"
 #include "llrt/tt_cluster.hpp"
-#include <tt-metalium/graph_tracking.hpp>
+#include <tt-metalium/observability/capture_hooks.hpp>
 #include <internal/mesh_device.hpp>
 #include <impl/dispatch/dispatch_mem_map.hpp>
 #include <distributed/mesh_device_impl.hpp>
@@ -407,6 +408,7 @@ void FDMeshCommandQueue::clear_expected_num_workers_completed() {
 
 void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool blocking) {
     ZoneScopedN("EnqueueProgram");
+    host_capture::note_fast_dispatch(mesh_device_->impl().metal_env().get_rtoptions());
     auto lock = lock_api_function_();
     in_use_ = true;
     // The active sub-device manager id doubles as the key for per-program cached command sequences.
@@ -563,7 +565,9 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         cq_shared_state_->worker_launch_message_buffer_state[*sub_device_id].get_mcast_wptr();
     const SubDeviceRecorder sub_device_recorder(mesh_device_, sub_device_id);
 #if defined(TRACY_ENABLE)
-    const bool tag_tracy_zones = !tt::tt_metal::getDeviceProfilerState(mesh_device_->impl().metal_env());
+    // Device zones reach Tracy only while a profiler is connected.
+    const bool tag_tracy_zones =
+        !tt::tt_metal::getDeviceProfilerState(mesh_device_->impl().metal_env()) && TracyIsConnected;
 #endif
 
     // Iterate over all programs. Update dispatch commands per program to reflect
@@ -980,8 +984,6 @@ void FDMeshCommandQueue::read_shard_from_device(
 
     auto* device = shard_view->device();
     sub_device_ids = buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids);
-    // Reading from device would clobber prefetcher cache, so reset it now
-    this->reset_prefetcher_cache_manager();
 
     if (is_sharded(shard_view->buffer_layout())) {
         auto dispatch_params = buffer_dispatch::initialize_sharded_buf_read_dispatch_params(
@@ -1243,15 +1245,9 @@ MultiProducerSingleConsumerQueue<ReadBufferDescriptor>& FDMeshCommandQueue::get_
 void FDMeshCommandQueue::copy_buffer_data_to_user_space(MeshBufferReadDescriptor& read_buffer_descriptor) {
     auto reader_lambda = [this](IDevice* device, uint32_t num_reads) {
         auto& read_descriptor_queue = this->get_read_descriptor_queue(device);
-        const auto cid = this->mesh_device_->impl().get_context_id();
-        ChipId mmio_device_id =
-            tt::tt_metal::MetalContext::instance(cid).get_cluster().get_associated_mmio_device(device->id());
-        uint16_t channel =
-            tt::tt_metal::MetalContext::instance(cid).get_cluster().get_assigned_channel_for_device(device->id());
-
         for (int i = 0; i < num_reads; i++) {
             buffer_dispatch::copy_completion_queue_data_into_user_space(
-                read_descriptor_queue.pop(), mmio_device_id, channel, id_, device->sysmem_manager(), exit_condition_);
+                read_descriptor_queue.pop(), id_, device->sysmem_manager(), exit_condition_);
         }
     };
 
@@ -1280,21 +1276,13 @@ void FDMeshCommandQueue::read_completion_queue_event(MeshReadEventDescriptor& re
     auto& device_range = read_event_descriptor.device_range;
     for_each_local(mesh_device_, device_range, [&](const auto& coord) {
         auto device = mesh_device_->impl().get_device(coord);
-        auto& cluster = mesh_device_->impl().metal_env().get_cluster();
-        ChipId mmio_device_id = cluster.get_associated_mmio_device(device->id());
-        uint16_t channel = cluster.get_assigned_channel_for_device(device->id());
         device->sysmem_manager().completion_queue_wait_front(id_, exit_condition_);
 
         if (exit_condition_.load()) {
             return;
         }
         event_dispatch::read_events_from_completion_queue(
-            read_event_descriptor.single_device_descriptor,
-            mmio_device_id,
-            device->id(),
-            channel,
-            id_,
-            device->sysmem_manager());
+            read_event_descriptor.single_device_descriptor, device->id(), id_, device->sysmem_manager());
     });
 }
 
@@ -1303,18 +1291,8 @@ void FDMeshCommandQueue::read_l1_data_from_completion_queue(MeshCoreDataReadDesc
         return;
     }
     Device* device = mesh_device_->impl().get_device(read_l1_data_descriptor.device_coord);
-    const auto cid = mesh_device_->impl().get_context_id();
-    const ChipId mmio_device_id =
-        tt::tt_metal::MetalContext::instance(cid).get_cluster().get_associated_mmio_device(device->id());
-    const uint16_t channel =
-        tt::tt_metal::MetalContext::instance(cid).get_cluster().get_assigned_channel_for_device(device->id());
     device_dispatch::read_core_data_from_completion_queue(
-        read_l1_data_descriptor.single_core_descriptor,
-        mmio_device_id,
-        channel,
-        id_,
-        device->sysmem_manager(),
-        exit_condition_);
+        read_l1_data_descriptor.single_core_descriptor, id_, device->sysmem_manager(), exit_condition_);
 }
 
 void FDMeshCommandQueue::reset_worker_state(
@@ -1426,8 +1404,8 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
         }
     }
     for (auto* device : devices) {
-        CqCommandSink sink(device->sysmem_manager(), id_);
-        program_dispatch::write_program_command_sequence(program_cmd_seq, sink, stall_first, stall_before_program);
+        program_dispatch::write_program_command_sequence(
+            program_cmd_seq, device->sysmem_manager().cq(id_), stall_first, stall_before_program);
     }
 }
 
@@ -1621,9 +1599,14 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
     }
     for (const auto& [coord_index, device] : local_devices) {
         per_device_runtime_args_patches(resolved, coord_index, patches);
-        CqCommandSink sink(device->sysmem_manager(), id_);
         program_dispatch::write_program_command_sequence(
-            program_cmd_seq, sink, stall_first, stall_before_program, true, patches, nullptr);
+            program_cmd_seq,
+            device->sysmem_manager().cq(id_),
+            stall_first,
+            stall_before_program,
+            true,
+            patches,
+            nullptr);
     }
 }
 
@@ -1643,9 +1626,8 @@ void FDMeshCommandQueue::write_go_signal_sequences_to_unused_sub_grids(
 
     for (auto& device : mesh_device_->impl().get_devices()) {
         if (!chip_ids_in_workload.contains(device->id())) {
-            CqCommandSink sink(device->sysmem_manager(), id_);
             write_go_signal_sequence(
-                sink,
+                device->sysmem_manager().cq(id_),
                 mesh_device_,
                 sub_device_id,
                 expected_num_workers_completed,
@@ -2186,6 +2168,9 @@ std::pair<bool, size_t> FDMeshCommandQueue::query_prefetcher_cache(uint64_t work
 void FDMeshCommandQueue::reset_prefetcher_cache_manager() { prefetcher_cache_manager_->reset(); }
 
 void FDMeshCommandQueue::invalidate_prefetcher_cache_after_pinned_write() { this->reset_prefetcher_cache_manager(); }
+
+// Reading from device would clobber prefetcher cache
+void FDMeshCommandQueue::prepare_shard_reads() { this->reset_prefetcher_cache_manager(); }
 
 int FDMeshCommandQueue::get_prefetcher_cache_sizeB() const {
     return this->prefetcher_cache_manager_->get_cache_sizeB();

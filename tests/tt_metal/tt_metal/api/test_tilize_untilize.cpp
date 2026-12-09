@@ -10,9 +10,9 @@
 
 #include <gtest/gtest.h>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tilize_utils.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/span.hpp>
 
@@ -519,6 +519,31 @@ INSTANTIATE_TEST_SUITE_P(
             TensorLayoutType::TILED_NFACES,
             1024)));
 
+// The rank check is TT_FATAL, so it also runs in release builds.
+TEST(ThrowableTilizeUntilize, CPU_ConvertLayoutRankBelowTwoThrows) {
+    std::vector<float> input(1024);
+    std::vector<uint32_t> shape{1024};
+    EXPECT_ANY_THROW(convert_layout(
+        ttsl::make_const_span(input),
+        ttsl::make_const_span(shape),
+        TensorLayoutType::LIN_ROW_MAJOR,
+        TensorLayoutType::TILED_NFACES));
+}
+
+// The TensAddr bounds checks are TT_FATAL, so they also run in release builds.
+TEST(ThrowableTilizeUntilize, CPU_TensAddrOutOfRangeThrows) {
+    TensAddr rank_three({2, 2, 2});
+    EXPECT_ANY_THROW(rank_three.offs(0, 0, 0, 0));
+
+    TensAddr addr({2, 2, 2, 2});
+    EXPECT_EQ(addr.offs(1, 1, 1, 1), 15);
+    EXPECT_ANY_THROW(addr.offs(-1, 0, 0, 0));
+    EXPECT_ANY_THROW(addr.offs(2, 0, 0, 0));
+    EXPECT_ANY_THROW(addr.offs(0, 2, 0, 0));
+    EXPECT_ANY_THROW(addr.offs(0, 0, 2, 0));
+    EXPECT_ANY_THROW(addr.offs(0, 0, 0, 2));
+}
+
 using NonSquareTilesParams =
     std::tuple<PhysicalSize, TensorLayoutType, TensorLayoutType, std::pair<PhysicalSize, PhysicalSize>, bool>;
 
@@ -574,7 +599,7 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::Values(TensorLayoutType::LIN_ROW_MAJOR, TensorLayoutType::TILED_NFACES),
         ::testing::Values(TensorLayoutType::LIN_ROW_MAJOR, TensorLayoutType::TILED_NFACES),
 
-        // Shapes from tt_metal/api/tt-metalium/tile.hpp
+        // Shapes from tt_metal/api/tt-metalium/data_formats/tile.hpp
         ::testing::Values(
             std::make_pair(PhysicalSize{32, 16}, PhysicalSize{16, 16}),
             std::make_pair(PhysicalSize{16, 32}, PhysicalSize{16, 16}),

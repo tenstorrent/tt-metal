@@ -112,6 +112,24 @@ repos:
       files: ^models/.*\.py$
 - repo: local
   hooks:
+    - id: check-unit-tests-do-not-import-models
+      name: Forbid ttnn unit tests from importing demo and transformer model packages
+      entry: python3 scripts/check_unit_tests_do_not_import_models.py
+      language: system
+      pass_filenames: false
+      # Editing the script rescans every unit test.
+      files: ^(tests/ttnn/unit_tests/.*\.py|scripts/check_unit_tests_do_not_import_models\.py)$
+- repo: local
+  hooks:
+    - id: check-ttnn-tests-do-not-import-shared-helpers
+      name: Forbid tests/ttnn from importing shared helpers through models
+      entry: python3 scripts/check_ttnn_tests_do_not_import_shared_helpers.py
+      language: system
+      pass_filenames: false
+      # Editing the script rescans every tests/ttnn file.
+      files: ^(tests/ttnn/.*\.py|scripts/check_ttnn_tests_do_not_import_shared_helpers\.py)$
+- repo: local
+  hooks:
     - id: check-kernel-cb-ptrs
       name: Forbid get_read_ptr on cb_reserve_back'd CBs (issue #39432)
       entry: python3 scripts/check_kernel_cb_ptrs.py
@@ -188,6 +206,7 @@ repos:
           scripts/validate_no_global_torch_imports\.py|
           scripts/(test_)?check_bool_from_arithmetic\.py|
           scripts/(test_)?check_redefined_helpers\.py|
+          scripts/(test_)?check_ttnn_tests_do_not_import_shared_helpers\.py|
           tt_metal/tt-llk/infra/check_dest_to_src_wait\.py|
           tt_metal/tt-llk/infra/check_mutex_balance\.py|
           tt_metal/tt-llk/infra/tests/test_check_dest_to_src_wait\.py
@@ -317,6 +336,26 @@ repos:
           tt_metal/hw/ckernels/(wormhole_b0|blackhole)/metal/.*\.(h|hpp)|
           tt_metal/tt-llk/infra/check_format_field_mask\.py
         )$
+    - id: llk-quasar-no-src-set-stride
+      name: "llk: no set-stride unpack to SrcA/SrcB on Quasar (tt-metal#60241 item 3)"
+      language: pygrep
+      # Set-stride unpacking leaves Src register writes strided, so a later MOVD2A/MOVD2B can be
+      # scattered. Bans the THCON_UNPACKER{0,1} UNPACR_STRIDE_SET_STRIDE config field and
+      # UNPACR_TILE_MISC Unpack_Type 001 (SrcA) / 010 (SrcB) given as a literal. Plain UNPACR_STRIDE
+      # (strided L1 read) is fine.
+      entry: '(UNPACR_STRIDE_SET_STRIDE|UNPACR_TILE_MISC\s*\(\s*(0[bB]0*1|0[bB]0*10|0[xX]0*[12]|0*[12])[uUlL]*\s*(/\*[^*]*\*/\s*)?[,)])'
+      # Multiline so a call clang-format wraps after "(" is still matched.
+      args: [--multiline]
+      files: |
+        (?x)^(
+          tt_metal/tt-llk/tt_llk_quasar/.*|
+          tt_metal/hw/ckernels/quasar/.*|
+          tt_metal/hw/inc/.*|
+          tt_metal/tt-llk/tests/sources/quasar/.*|
+          ttnn/.*
+        )\.(h|hpp|c|cc|cpp)$
+      # The register-map and instruction-definition headers define these names.
+      exclude: (^|/)(cfg_defines\.h|ckernel_ops\.h)$
     - id: llk-xthread-cfg-wormhole
       name: "llk: cross-thread config write (wormhole)"
       entry: python3 tt_metal/tt-llk/infra/check_cross_thread_cfg.py
