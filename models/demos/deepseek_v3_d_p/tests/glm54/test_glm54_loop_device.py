@@ -42,6 +42,7 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_positions
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import SparseMLAReference
 from models.demos.deepseek_v3_d_p.reference.glm_5_3.block import glm_decoder_layer_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import (
@@ -206,7 +207,6 @@ def _layer_check(dev_in, dev_out, ref_out) -> tuple[dict, list]:
 
 def _build(mesh_device, device_params, num_links, config, weights, max_seq: int):
     """The stack and its caches: one user slot of max_seq pass-1 positions (the cache adds the window ring)."""
-    sp_axis, tp_axis = 0, 1
     n = config.num_hidden_layers
     transformer = TtGlm54Transformer(
         mesh_device=mesh_device,
@@ -219,8 +219,8 @@ def _build(mesh_device, device_params, num_links, config, weights, max_seq: int)
         dispatch_buffer_capacity_factor=8,
         num_links=num_links,
         topology=per_axis_topology(device_params["fabric_config"]),
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
+        sp_axis=SP_AXIS,
+        tp_axis=TP_AXIS,
         gate_fallback_mode=GateComputeMode.DEVICE_FP32,
         is_chunked=True,
         slot_num=1,
@@ -236,8 +236,8 @@ def _build(mesh_device, device_params, num_links, config, weights, max_seq: int)
         mesh_device=mesh_device,
         seq_len=transformer.kv_cache_seq_len,
         mesh_shape=list(mesh_device.shape),
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
+        sp_axis=SP_AXIS,
+        tp_axis=TP_AXIS,
         num_kvpe_cache_layers=n,
         num_users=1,
     )
@@ -246,8 +246,8 @@ def _build(mesh_device, device_params, num_links, config, weights, max_seq: int)
         mesh_device=mesh_device,
         seq_len=transformer.kv_cache_seq_len,
         mesh_shape=list(mesh_device.shape),
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
+        sp_axis=SP_AXIS,
+        tp_axis=TP_AXIS,
         num_kvpe_cache_layers=full_indexer_rank(config, n),
         num_users=1,
         dtype=ttnn.bfloat8_b,

@@ -33,6 +33,7 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.chunk_layout import rotated_chunk_positions
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import SparseMLAReference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import LoopPass2MLAReference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import stage_config, stage_indexer_types
@@ -258,7 +259,7 @@ def test_two_bank_index_list(mesh_device):
         chunk_global=CHUNK,
         query_rows=rows,
         topk=topk,
-        sp_axis=0,
+        sp_axis=SP_AXIS,
         tp_sequence_sharded=True,
     )
     g = torch.Generator().manual_seed(7)
@@ -307,14 +308,13 @@ class _Stage:
         self.capacity = positions + ring_rows(CHUNK)  # cache positions per slot: pass 1, then the window ring
         self.config = _config(window_format, self.capacity)
         self.kv_format = WINDOW_FORMATS[window_format]
-        self.sp_axis, self.tp_axis = 0, 1
         self.shape = tuple(mesh_device.shape)
         topology = per_axis_topology(ttnn.FabricConfig.FABRIC_2D_TORUS_XY)
         self.weights = {L: glm_random_mla_weights(self.config, L, GLM54_SYNTHETIC_SEED) for L in LOOP_LAYERS}
         common = dict(
             seq_len=self.capacity,
-            sp_axis=self.sp_axis,
-            tp_axis=self.tp_axis,
+            sp_axis=SP_AXIS,
+            tp_axis=TP_AXIS,
             topology=topology,
             is_chunked=True,
             active_seq_len=CHUNK,
@@ -332,32 +332,32 @@ class _Stage:
             mesh_device=mesh_device,
             seq_len=self.capacity,
             mesh_shape=list(self.shape),
-            sp_axis=self.sp_axis,
+            sp_axis=SP_AXIS,
             num_kvpe_cache_layers=len(LOOP_LAYERS),
             num_users=NUM_SLOTS,
-            tp_axis=self.tp_axis,
+            tp_axis=TP_AXIS,
         )
         self.index_cache = init_kvpe_cache(
             kvpe_cache_head_dim=self.config.index_head_dim,
             mesh_device=mesh_device,
             seq_len=self.capacity,
             mesh_shape=list(self.shape),
-            sp_axis=self.sp_axis,
+            sp_axis=SP_AXIS,
             num_kvpe_cache_layers=num_full_indexer_layers(self.config),
             num_users=NUM_SLOTS,
             dtype=ttnn.bfloat8_b,
-            tp_axis=self.tp_axis,
+            tp_axis=TP_AXIS,
         )
-        self.rope = RotarySetup(
-            self.config, mesh_device, sp_axis=self.sp_axis, is_balanced=False
-        ).get_rope_tensors_indexed(self.capacity, CHUNK)
+        self.rope = RotarySetup(self.config, mesh_device, sp_axis=SP_AXIS, is_balanced=False).get_rope_tensors_indexed(
+            self.capacity, CHUNK
+        )
         self.shard_dims = [None, None]
-        self.shard_dims[self.tp_axis], self.shard_dims[self.sp_axis] = -1, -2
+        self.shard_dims[TP_AXIS], self.shard_dims[SP_AXIS] = -1, -2
 
     def device_order(self, start: int) -> torch.Tensor:
         """For each device chunk row (SP shard s, row i, in s-major order) its position minus start: the rotated
         layout a chunk at `start` has on device (rotated_chunk_positions)."""
-        positions = rotated_chunk_positions(start, self.shape[self.sp_axis], CHUNK // self.shape[self.sp_axis])
+        positions = rotated_chunk_positions(start, self.shape[SP_AXIS], CHUNK // self.shape[SP_AXIS])
         return torch.tensor(positions).flatten() - start
 
     def to_device(self, hidden: torch.Tensor, start: int) -> ttnn.Tensor:
@@ -386,7 +386,7 @@ class _Stage:
 
     def cache_natural(self) -> torch.Tensor:
         """The whole KVPE cache, physical rows in natural position order [slots, layers, CAPACITY, row]."""
-        flat = striped_cache_to_host(self.cache.storage, self.mesh, self.sp_axis)  # [slots*layers, CAPACITY, row]
+        flat = striped_cache_to_host(self.cache.storage, self.mesh, SP_AXIS)  # [slots*layers, CAPACITY, row]
         nat = torch.empty_like(flat)
         nat[:, blockcyclic_positions(self.shape[0] * self.shape[1], CHUNK, flat.shape[1])] = flat
         return nat.view(NUM_SLOTS, len(LOOP_LAYERS), self.capacity, -1)
@@ -398,7 +398,7 @@ class _Stage:
         path into an FP8 tensor, would rewrite 0xFF bytes (bank A's scale and RoPE fields included) as 0x7F."""
         storage = self.cache.storage
         assert storage.dtype in (ttnn.fp8_e4m3, ttnn.bfloat16), f"no byte fill for a {storage.dtype} cache"
-        sp, tp = self.shape[self.sp_axis], self.shape[self.tp_axis]
+        sp, tp = self.shape[SP_AXIS], self.shape[TP_AXIS]
         row_bytes = storage.shape[-1] * (1 if storage.dtype == ttnn.fp8_e4m3 else 2)
         host = torch.full((1, 1, CHUNK // (sp * tp), row_bytes), byte, dtype=torch.uint8)
         rows = ttnn.from_torch(

@@ -25,7 +25,12 @@ from dataclasses import dataclass
 from typing import Sequence
 
 import ttnn
-from models.demos.common.prefill.runners.runner_utils import axis_mapper_config, indexer_indices_global_spec
+from models.demos.common.prefill.runners.runner_utils import (
+    SP_AXIS,
+    TP_AXIS,
+    axis_mapper_config,
+    indexer_indices_global_spec,
+)
 
 # Cache rows per D2D page of the KVPE segment: the smallest packing at the measured plateau (16, 32 and
 # 160 rows per page moved the handoff equally fast); it divides a chip's rows per layer.
@@ -97,7 +102,7 @@ class LoopHandoff:
 
     @staticmethod
     def index_mapper_config() -> ttnn.MeshMapperConfig:
-        return axis_mapper_config(ttnn.PlacementShard(2), ttnn.PlacementShard(3), sp_axis=0)
+        return axis_mapper_config(ttnn.PlacementShard(2), ttnn.PlacementShard(3), sp_axis=SP_AXIS)
 
 
 def _free_reshaped(reshaped: ttnn.Tensor, source: ttnn.Tensor) -> None:
@@ -156,9 +161,9 @@ class LoopHandoffSender:
             num_read_layers=self.handoff.kv_layers,
             num_layers=self.num_kv_layers,
             chunk_size_global=self.handoff.chunk_size_global,
-            # The stage cache is written SP on mesh axis 0, TP-deduped on axis 1 (the mesh contract above).
-            cluster_axis=0,
-            tp_axis=1,
+            # The stage cache is written SP-striped on SP_AXIS and TP-deduped on TP_AXIS (the mesh contract above).
+            cluster_axis=SP_AXIS,
+            tp_axis=TP_AXIS,
         )
         packed = ttnn.reshape(rows, self.handoff.kvpe_packed_shape())
         ttnn.copy(packed, self.kvpe_packed)

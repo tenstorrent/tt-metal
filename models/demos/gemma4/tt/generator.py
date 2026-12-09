@@ -47,6 +47,7 @@ from models.tt_transformers.tt.common import Mode, get_block_size, get_max_prefi
 from models.tt_transformers.tt.generator import (
     MAX_BATCHED_PREFILL_SEQ_LEN,
     SUPPORTED_PREFILL_BATCH_SIZES,
+    DeferredDecodeSampling,
     Generator,
     _pad_or_create_page_table,
     batched_prefill_padded_batch,
@@ -3210,24 +3211,26 @@ class ChunkedPrefillPageTableGuardMixin:
                 tt_sampling._force_argmax_sampling = saved[2]
                 log_probs.set_log_probs_mode(saved[3], num_logprobs=saved[4])
 
-    def sample_decode_on_device(
+    def _sample_decode(
         self,
         tt_logits,
         sampling_params,
-        start_pos=None,
-        prompt_tokens=None,
-        output_tokens=None,
-        slot_remap=None,
-        enable_trace=False,
         *,
-        reload_sampling_params: bool,
-        reset_sampling_state: bool,
-        reload_inputs: bool | None = None,
-        skip_precompile: bool = False,
+        start_pos,
+        prompt_tokens,
+        output_tokens,
+        slot_remap,
+        enable_trace,
+        skip_precompile,
+        reload_inputs,
+        reload_sampling_params,
+        reset_sampling_state,
+        grammar_bitmask,
     ):
         """Eager ``tt_out_tok`` inject for padded decode feedback (#51186).
 
-        Shared ``Generator.sample_decode_on_device`` only passes ``tt_out_tok`` when
+        Both ``sample_decode_on_device`` and ``sample_deferred_decode`` sample here.
+        Shared ``Generator._sample_decode`` only passes ``tt_out_tok`` when
         the sampling *trace* is enabled. Gemma4 skips sampling traces
         (``_tt_disable_sampling_trace``), so inject the padded feedback buffer for
         eager sample. Sync only after a real eager writeback — unconditional
@@ -3283,7 +3286,7 @@ class ChunkedPrefillPageTableGuardMixin:
                 sampling_module.sample = _make_sample(orig_sample, feedback, sampling_module)
                 restores.append((sampling_module, orig_sample))
 
-            out = super().sample_decode_on_device(
+            out = super()._sample_decode(
                 tt_logits,
                 sampling_params,
                 start_pos=start_pos,
@@ -3295,6 +3298,7 @@ class ChunkedPrefillPageTableGuardMixin:
                 reset_sampling_state=reset_sampling_state,
                 reload_inputs=reload_inputs,
                 skip_precompile=skip_precompile,
+                grammar_bitmask=grammar_bitmask,
             )
             if host_commit:
                 try:
@@ -3345,11 +3349,22 @@ class ChunkedPrefillPageTableGuardMixin:
         reload_page_table: bool,
         reload_sampling_params: bool,
         reset_sampling_state: bool,
+        grammar_bitmask: torch.Tensor | None = None,
         skip_trace_precompile: bool = False,
         prepare_trace: bool = False,
         **kwargs,
     ):
         """Gemma4 decode with batch-keyed traces and explicit reload commands."""
+        if self._deferred_decode_sampling_failed:
+            raise RuntimeError(
+                "a prior deferred device-sampling step failed after decode "
+                "submission; restart the model runner before decoding again"
+            )
+        if self._pending_deferred_decode_sampling is not None:
+            raise RuntimeError(
+                "decode_forward cannot submit another decode before the "
+                "previous deferred device-sampling payload is consumed"
+            )
         if "reset_batch" in kwargs:
             raise TypeError("reset_batch is not supported by decode input update contract v1")
         # Sequential prefill narrows per-layer tables to one row; decode needs
@@ -3397,7 +3412,20 @@ class ChunkedPrefillPageTableGuardMixin:
             )
 
         if defer_device_sampling and on_device_sampling:
-            return tt_decode_output
+            deferred = DeferredDecodeSampling(
+                tt_logits=tt_decode_output,
+                start_pos=start_pos,
+                prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens,
+                slot_remap=slot_remap,
+                enable_trace=enable_trace,
+                skip_precompile=skip_trace_precompile,
+                reload_inputs=reload_inputs,
+                reload_sampling_params=reload_sampling_params,
+                reset_sampling_state=reset_sampling_state,
+            )
+            self._pending_deferred_decode_sampling = deferred
+            return deferred
         if sampling_params is not None:
             tt_decode_output = self.sample_decode_on_device(
                 tt_decode_output,
@@ -3411,6 +3439,7 @@ class ChunkedPrefillPageTableGuardMixin:
                 reset_sampling_state=reset_sampling_state,
                 reload_inputs=reload_inputs,
                 skip_precompile=skip_trace_precompile,
+                grammar_bitmask=grammar_bitmask,
             )
         if read_from_device:
             to_host = self.read_decode_output(tt_decode_output)

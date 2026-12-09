@@ -51,7 +51,8 @@ from models.demos.common.prefill.runners.migration import (
 from models.demos.common.prefill.runners.pass_schedule import builds_kv_chunk_table
 from models.demos.common.prefill.runners.runner_utils import (
     MTP_PAD_TOKEN_ID,
-    SP_AXIS_ENV,
+    SP_AXIS,
+    TP_AXIS,
     activation_global_spec,
     axis_mapper_config,
     build_h2d_service,
@@ -123,10 +124,6 @@ MODEL_CFG = ADAPTER.model_config
 
 _sp = int(os.environ.get("PREFILL_SP", 8))
 _tp = int(os.environ.get("PREFILL_TP", 4))
-# Mesh axis SP runs on; TP takes the other. The SP-axis knob: the manifest sets the stage's axis, and an exported
-# PREFILL_SP_AXIS overrides it.
-SP_AXIS = int(os.environ.get(SP_AXIS_ENV, 0))
-TP_AXIS = 1 - SP_AXIS
 GLOBAL_MESH_SHAPE = stage_mesh_shape(_sp, _tp, SP_AXIS)
 # A [RING,RING] seam stage's mesh spans two hosts: this process drives only its host's row block, so host reads of a
 # replicated tensor start at the first shard of that block (shards are listed row-major).
@@ -1520,7 +1517,7 @@ def _print_config() -> None:
         ("resolved weight_cache_path", str(ADAPTER.weight_cache_path(GLOBAL_MESH_SHAPE, sp_axis=SP_AXIS))),
         ("PREFILL_SP", str(_sp)),
         ("PREFILL_TP", str(_tp)),
-        ("PREFILL_SP_AXIS", f"{SP_AXIS} (mesh shape {GLOBAL_MESH_SHAPE})"),
+        ("mesh shape", f"{GLOBAL_MESH_SHAPE} (SP on axis {SP_AXIS})"),
         ("PREFILL_NUM_LAYERS", str(NUM_LAYERS)),
         ("PREFILL_PP_LAYER_COUNTS", os.environ.get("PREFILL_PP_LAYER_COUNTS", "<even split>")),
         ("PREFILL_PP_LAYER_OFFSET", os.environ.get("PREFILL_PP_LAYER_OFFSET", "<unset>")),
@@ -1709,7 +1706,6 @@ def main() -> None:
         _FABRIC_PAYLOAD_SIZE,
         l1_small_size=_L1_SMALL_SIZE,
         trace_region_size=_TRACE_REGION_SIZE,
-        sp_axis=SP_AXIS,
     )
 
     if CHUNK_TIMEOUT_SECONDS:
@@ -1761,6 +1757,11 @@ def main() -> None:
             f"{'implements' if hasattr(runtime, 'prefill_forward') else 'does not implement'} prefill_forward."
         )
     kv_caches = ADAPTER.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
+    # Every rank has built its model, and with it the cross-chip state its modules make at construction (global
+    # semaphores, exchange buffers peers write by address, e.g. AttnRes's), each reset or filled by a blocking write on
+    # this rank's own chips only. On a mesh several ranks drive, nothing else orders one rank's construction before
+    # another rank's first op that writes into it; a late rank's reset would erase what an early one already sent.
+    ttnn.distributed_context_barrier()
     runtime.compile(kv_caches)
 
     _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)

@@ -1443,6 +1443,63 @@ def test_prefix_cache_holds_lru_and_eviction_fallbacks(monkeypatch):
     o, (ph, done, err) = two_hits(3, spare=False)  # 2 blocks per chip: no room for 22 -- slot 1 is refused, the hit's
     assert isinstance(err, RuntimeError) and "no free physical block" in str(err) and done == []  # blocks stay cached
     assert o.physical(10) is not None and o.physical(11) is not None and o.evictions == 0 and o.rows[1] == [13]
+    # ---- a failed row leaves the map exactly as it found it, the cached blocks' LRU order included: it reclaims two
+    #      cached blocks (31 on chip 1, then 30 on chip 0) before it lists 40 twice; the rollback re-files them in place
+    o3 = OwnerBlockMap(2, 3, 1)
+    o3.set_row(0, [30, 31, 32, 33], 4)
+    o3.release_slot(0)  # chip 0 caches 30, 32 and chip 1 31, 33 (least recently released first); no free block left
+
+    def full(m):
+        return (
+            dict(m.phys),
+            dict(m.refs),
+            [list(f) for f in m.free],
+            [list(od) for od in m.idle],
+            dict(m.rows),
+            m.evictions,
+        )
+
+    before = full(o3)
+    with expect_error(ValueError, "listed twice"):
+        o3.set_row(1, [32, 40, 41, 40], 4, keep=1)
+    assert full(o3) == before and [list(od) for od in o3.idle] == [[30, 32], [31, 33]]
+    o3.set_row(1, [32, 40, 41], 3, keep=1)  # the same row without the repeat: the same two least recently released
+    assert o3.evictions == 2 and [list(od) for od in o3.idle] == [[], [33]]  # victims (32 is listed: kept)
+    assert o3.physical(30) is None and o3.physical(31) is None and o3.rows[1] == [32, 40, 41]
+    # ---- seeded random rows / releases / admits / forgets: after every op each chip's idle list is in release-stamp
+    #      (LRU) order, holds exactly the stamped blocks, all unreferenced and mapped on that chip; a failed call leaves
+    #      the map as it found it, stamps included
+    import random
+
+    for seed in range(40):
+        rng = random.Random(seed)
+        m = OwnerBlockMap(rng.choice([1, 2, 3]), rng.randint(2, 7), rng.choice([1, 2]))
+        lived = {}
+        for _ in range(60):
+            s, op, before = rng.randrange(5), rng.random(), (full(m), dict(m._stamp))
+            try:
+                if op < 0.5:
+                    base = list(lived.get(rng.randrange(5), []))[: rng.randint(0, 5)]
+                    row = base + [x for x in rng.sample(range(1, 40), rng.randint(0, 4)) if x not in base]
+                    if row and rng.random() < 0.15:
+                        row.append(row[0])  # (listed twice: raises)
+                    cov = rng.randint(0, len(row))
+                    m.set_row(
+                        s, row, cov, keep=rng.randint(0, len(base)), pinned=frozenset(rng.sample(range(1, 40), 2))
+                    )
+                    lived[s] = row[:cov]
+                elif op < 0.75:
+                    m.release_slot(s)
+                elif op < 0.9:
+                    m.admit([(x, rng.randrange(8)) for x in rng.sample(range(1, 40), rng.randint(1, 3))])
+                else:
+                    m.forget(rng.randrange(1, 40))
+            except (RuntimeError, ValueError):
+                assert (full(m), dict(m._stamp)) == before, seed
+            for r, od in enumerate(m.idle):
+                assert [m._stamp[b] for b in od] == sorted(m._stamp[b] for b in od), seed
+                assert all(m.phys[b] % m.C == r and not m.refs.get(b) for b in od), seed
+            assert set(m._stamp) == {b for od in m.idle for b in od}, seed
 
     # ---- one device entry: confirm gets no request identity and no abort notice, so nothing it held for a request
     #      deferred and then aborted before its prefill could ever be released, and every later snapshot would be skipped
@@ -1987,7 +2044,13 @@ def test_prefix_cache_host_tier_spill_restore_and_dominated(monkeypatch):
     monkeypatch.setenv("GLM53_PREFIX_SPILL_MIN", "0")
     backend = _MockHostTierBackend(B)
     gen = Glm53Generator(backend, tokenizer=SimpleNamespace(stop_token_ids=()), max_batch=B, max_seq_len=SEQ)
-    ad = GLM53StackForCausalLM(gen, B, SEQ)
+    # GLM53_STACK_SPEC_TIMING's wrappers (the module installs them at import with the env set; here on a subclass):
+    # every prefill piece's label, to check where the host-tier spills land
+    timed = gvs._install_spec_timing(type("TimedStack", (GLM53StackForCausalLM,), {}))
+    ad = timed(gen, B, SEQ)
+    tm = ad._spec_timing = gvs._SpecTiming()
+    labels, add0 = [], tm.add
+    tm.add = lambda label, dt: (labels.append(label), add0(label, dt))[1]
     kv = ad.allocate_kv_cache((NUM_BLOCKS, 1, BLOCK_SIZE, LATENT_DIM), torch.bfloat16, 45)
     ad.warmup_model_prefill(kv_cache=kv, enable_trace=True, can_sample_on_device=True)
     ad.warmup_model_decode(kv_cache=kv, enable_trace=True, max_batch_size=B, num_blocks=BPS, can_sample_on_device=True)
@@ -2005,6 +2068,7 @@ def test_prefix_cache_host_tier_spill_restore_and_dominated(monkeypatch):
     ad.release_request(1)
     assert pc.store.entries[key128].tier == "host" and pc.store.entries[key256].tier == "host"
     assert [x[0] for x in backend.exports] == [0, 1] and pc.stats["spills"] == 2
+    assert labels.count("spill") == 2 and "spill_r" not in labels and "restore" not in labels  # (the attach plan's)
     assert pc.store.host_used == sum(e.bytes for e in pc.store.entries.values() if e.tier == "host") > 0
     # ---- B: vLLM proposes A's 4 cached blocks; the host entry at 256 is confirmed (its pages are resident) ...
     assert ad.confirm_prefix_cache_hit(b, [], 256) == 256 and pc.stats["confirmed_host"] == 1
@@ -2019,6 +2083,10 @@ def test_prefix_cache_host_tier_spill_restore_and_dominated(monkeypatch):
     assert kv.state[g] == b and int(out[0][0, 0]) == (b[-1] + 1) % VOCAB
     assert pc.stats["restores"] == 1 and pc.stats["attaches"] == 1 and pc.stats["fallbacks"] == 0
     assert pc.store.entries[pc.store.key(c, 128)].tier == "host" and pc.stats["spills"] == 3
+    # the restore ran inside B's attach plan, and the spill its own reserve triggered counts as the restore's
+    assert labels.count("restore") == 1 and labels.count("spill_r") == 1 and labels.count("spill") == 2
+    assert labels.index("spill_r") < labels.index("restore") < len(labels) - 1 - labels[::-1].index("plan")
+    assert tm.ph["restore"] >= tm.ph["spill_r"]
     ad.release_request(2)
     # ---- dominated: above the head (128 here) a conversation turn's snapshot is superseded by its next turn's
     pc.head = 128
@@ -2097,6 +2165,10 @@ def test_prefix_cache_host_tier_spill_restore_and_dominated(monkeypatch):
     assert len(backend.exports) == n_exp  # (dominated victims are dropped too: no export)
     for ent in held:
         pc.store.unreserve(ent)
+    # GLM53_STACK_SPEC_TIMING's prefill split: the restore (with the spills its own reserve triggered) and the plan's
+    # other spills come out of the attach plan
+    line = gvs._SpecTiming.split(dict(plan=0.010, restore=0.004, spill_r=0.001, spill=0.003), 0.010, 1)
+    assert line.startswith("attach plan 3.0 (host-tier restore 4.0, of it spills 1.0) + spills 3.0 + page rows 0.0")
 
 
 def test_prefix_cache_no_host_tier_without_the_env(monkeypatch):
@@ -5705,15 +5777,28 @@ def buf(chips, tiles, dt, gen=None):
                            ttnn.bfloat16, buffer_address=lambda a=a: a)
 
 
+STAGED = {}  # destination buffer address -> the tiles the tile copies moved into it (on every chip)
+
+
 def run(ops):  # SlotOps: kind 1 = tile copy, kind 2 = conv row (src row << 16 | dst row) of every tile
     for kind, sa, s0, da, d0, n, _nb, rows in ops:
         if kind == 1:
             MEM[da][:, d0 : d0 + n] = MEM[sa][:, s0 : s0 + n]
+            STAGED[da] = STAGED.get(da, 0) + n
         else:
             MEM[da][:, :n, rows & 0xFFFF, :] = MEM[sa][:, :n, rows >> 16, :]
 
 
 ttnn.from_device = lambda t, blocking=True: Copy(MEM[t.buffer_address()])
+ttnn.from_torch = lambda x, **k: SimpleNamespace(data=x)  # (_stage_write's host tiles, [chips or 1 x tiles, 1, 32, 32])
+
+
+def h2d(h, t):  # ttnn.copy_host_to_device_tensor: the staging's tiles (a [1, ...] host copy on every chip)
+    d = MEM[t.buffer_address()]
+    d[:] = h.data.reshape(-1, d.shape[1], 32, 32).to(d.dtype)
+
+
+ttnn.copy_host_to_device_tensor = h2d
 ttnn.to_torch = lambda t, mesh_composer=None: (t.data if isinstance(t, Copy) else MEM[t.buffer_address()]).clone()
 CHUNK, MB, ENTRIES, CH, N_S = 4, 4, 4, 2, 2  # 2 chips; the entries are virtual slots 4..7 (state chunk 1)
 SEQ = [dict(L=0, sparse=None), dict(L=1, sparse="dsa"), dict(L=2, sparse=None), dict(L=3, sparse=None),
@@ -5763,10 +5848,12 @@ n_cases = 0
 for shard in (False, True):
     for rep in (False, True):
         for paged in (False, True):
-            for n_tokens in (300, None):
+            for n_tokens in (130, 300, None):  # (130: 2 units, one LOCAL unit per chip of the 2-chip shard)
                 be, kv = rig(shard, rep, paged, seed=n_cases)
                 c0 = {k: be.counters.get(k, 0) for k in KEYS}
+                STAGED.clear()
                 blob = be.export_snapshot(kv, 2, n_tokens=n_tokens)
+                staged = STAGED.get(kv.extra["dsa_stage"].buffer_address(), 0)
                 c1 = {k: be.counters.get(k, 0) for k in KEYS}
                 finish, bound = be.export_snapshot_async(kv, 2, n_tokens=n_tokens)
                 for t in MEM.values():  # a later prefill / import rewrites the entry and the staging: the reads
@@ -5777,16 +5864,55 @@ for shard in (False, True):
                 assert [k for d in blob for k in d] == ["kda", "dsa"]
                 dsa = blob[1]["dsa"]
                 assert dsa["layout"] == ("unit" if shard else "chip") and dsa["pools"] == (not paged)
-                assert dsa["units"] == (0 if paged else None if n_tokens is None else 3)
+                assert dsa["units"] == (0 if paged else None if n_tokens is None else -(-n_tokens // 128))
                 assert dsa["replicated"] == rep, (shard, rep, paged, dsa["replicated"])
+                # the export staged exactly the moved tiles: a unit-paged tensor's first units (on the shard, the
+                # chip-LOCAL units that hold them: ceil(units / C) per chip), every other tensor's whole slot
+                units, moved = dsa["units"], 0
+                for _key, t, rows_, unit_paged in be._dsa_tensors(kv):
+                    per = MEM[t.buffer_address()].shape[1] // rows_
+                    moved += per if not unit_paged or units is None else min(per, 4 * -(-units // (CH if shard else 1)))
+                assert staged == moved, (shard, rep, paged, n_tokens, staged, moved)
                 assert all(c2[k] - c1[k] == c1[k] - c0[k] for k in KEYS), (c0, c1, c2)
                 assert c1["dsa_export_bytes"] - c0["dsa_export_bytes"] == sum(
                     v.numel() * v.element_size() for v in dsa["tensors"].values()) > 0
                 kda = blob[0]["kda"]
                 assert bound >= sum(v.numel() * v.element_size() for v in (kda["S"], kda["C"])) + c1[
                     "dsa_export_bytes"] - c0["dsa_export_bytes"], "the admission bound covers the blob"
+                # the blob into entry 3 (a fresh rig of the same seed: entry 2 as exported) restores entry 2's moved
+                # rows: the KDA pages / conv rows, the ring, and the pooled keys' first units -- on the shard, the
+                # chip-LOCAL units that hold them (ceil(units / C) per chip). (A non-shard cache imports a replicated
+                # blob only: its per-chip rows need the shard's C.)
+                be, kv = rig(shard, rep, paged, seed=n_cases)
+                kv.extra.update(snap_s=buf(CH, 3 * N_S, torch.float32), snap_c=buf(CH, 3, torch.bfloat16),
+                                snap_d=buf(CH, 64, torch.bfloat16))  # fmt: skip
+                STAGED.clear()
+                plan = be.snapshot_state(kv, MB + 2, n_tokens)  # (the page-DMA's checkpoint: the same blob)
+                assert STAGED.get(kv.extra["snap_d"].buffer_address(), 0) == moved, (shard, rep, paged, n_tokens)
+                snap = [kv.extra[k] for k in ("snap_s", "snap_c", "snap_d")]
+                same(blob, STM.StackBackend.collect_snapshot(plan, lambda i: MEM[snap[i].buffer_address()].clone()))
+                if not (shard or rep):
+                    n_cases += 1
+                    continue
+                be.import_snapshot(kv, 3, blob)
+                src, dst = MB + 2, MB + 3
+                for S, C in (st for st in kv.states[src // CHUNK] if st is not None):
+                    sa, ca = MEM[S.buffer_address()], MEM[C.buffer_address()]
+                    rs, rd = src % CHUNK, dst % CHUNK
+                    assert torch.equal(sa[:, rd * N_S : (rd + 1) * N_S], sa[:, rs * N_S : (rs + 1) * N_S])
+                    assert torch.equal(ca[:, :, rd, :], ca[:, :, rs, :])
+                for key, t, rows_, unit_paged in be._dsa_tensors(kv):
+                    per = MEM[t.buffer_address()].shape[1] // rows_
+                    n = be._dsa_move_tiles(kv, per, unit_paged, units)
+                    if unit_paged and units == 2:
+                        assert n == (4 if shard else 8), (shard, n)  # (shard: 1 local unit; else 2 = the slot)
+                    m = MEM[t.buffer_address()]
+                    for c in range(CH):  # (a unit-paged store: chip c's local units of the global units < units)
+                        own = n if units is None else 4 * max(0, -(-(units - c) // (CH if shard else 1)))
+                        k = min(n, own) if unit_paged else n
+                        assert torch.equal(m[c, dst * per : dst * per + k], m[c, src * per : src * per + k]), (key, c)
                 n_cases += 1
-assert n_cases == 16
+assert n_cases == 24
 print("ASYNC_EXPORT_OK")
 """
 
