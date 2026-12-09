@@ -208,3 +208,16 @@ sulphur's 12-07 rows (20.0 s; 12.5-12.7 s) by over 0.5 s.
   beside the 12-01 record 8.98 s with LoFi against 10.21 s without), put its rows in place of `LOFI_ROWS` (table rows, the
   stage split, the gap line), write result.json `done` with the message, cells, `no_push`. If job d has not run by
   02:15 EST: stop the chain by its pid (`tt-project/t1586/chain1586.pid`), say so, and name the LoFi job as a follow-up.
+
+## State at 02:05 EST 12-09 (final run, hand-off `done`)
+
+- Job d = blx04 job 375 done at 01:44 EST (`/home/smarton/fasth3/data/t1586/rows-splitlf.txt`, posted 01:44 EST): LightX2V
+  first + last with LoFi ring matmuls loaded: LoFi alone `dddd` 10.65 s (flicker 0.62 / 0.59 = 2.58x / 3.28x as served:
+  fails); LoFi + Sol-Attn 1 dense `dsss` 8.67 s (3.08x / 4.17x: fails); LoFi + preset `ddss` 9.28 s (3.25x / 3.78x: fails).
+  LoFi is the larger flicker source on LightX2V; it takes 0.41 s off a dense forward and 0.24 s off a sparse one.
+- Both on (8.67 s) is 1.3 s under sulphur's 12-01 row (10.0 s) and under our 11-28 records with the same two shortcuts
+  (10.02-10.08 s, tasks 974 and 999); Sol-Attn 1 dense without LoFi reads 9.74 s.
+- All four chain jobs ended (368, 370, 372, 375); nothing of this task runs or waits on blx04. o636 milestone split-rows
+  receipt was recorded at 01:10 EST (`rows.receipt`).
+- The final chat message is `tt-project/t1586/message-final.md` (the draft with the LoFi rows in). No default changed; the
+  fix is task 1591's.
