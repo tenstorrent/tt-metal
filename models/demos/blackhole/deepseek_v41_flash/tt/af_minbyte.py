@@ -128,8 +128,12 @@ def af_minbyte(x, w1mb, w2, gamma, qr, kvn, q, T=None, slot=None, **kw):
 SIG_SEM = 0
 
 
-def fused_enabled():
-    return os.environ.get("DSV41_AF_MINBYTE_FUSED", "0") == "1"
+def fused_enabled(T=None):
+    """DSV41_AF_MINBYTE_FUSED=1, for fronts of at most DSV41_AF_MINBYTE_FUSED_MAXT token rows (default 16 = every front; the 40-layer
+    round A/B at B=8 measured the fused form ahead at T <= 8 and behind the 3-program form at T 12)."""
+    return os.environ.get("DSV41_AF_MINBYTE_FUSED", "0") == "1" and (
+        T is None or T <= int(os.environ.get("DSV41_AF_MINBYTE_FUSED_MAXT", "16"))
+    )
 
 
 def _chip_cores(md):
