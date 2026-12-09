@@ -5851,6 +5851,27 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
 - **Parity** (sandbox, `fp_model/ntp/sb/ntp_parity.sh`): il cost replay (`cost_trace.py --il`, 7 problems on d0 / d1 /
   Galaxy geometries: 3495 calls) bit-exact; programs + call path QB2 grid GREEN; the rest of the sets unchanged.
 - **Debug hook** `1D_ILQ=0` (C++ + _pyref): the CH_MED price (A / B only).
+- **Pick diff** (C++ NAT cells, the five recorded dies, `fp_model/ntp/sb/ntp_pickdiff.sh`): four cells move:
+  il_q27_inproj_m32 (d0: pcn 5 ibw 8 -> pcn 3 ibw 5; p04t04 -> pcn 2 ibw 5; d1-d3 unchanged), il_q27_inproj_m128 (pcn 2
+  ibw 16 -> pcn 3 ibw 10 / 8), il_head_m32 (pcn 20 ibw 8 -> pcn 45 ibw 1 on d0, pcn 122 ibw 2 on d1-d3, pcn 39 ibw 1 on
+  p04t04), tra_m32 (pcn 2 ibw 8 -> pcn 1 ibw 16 / 8). No parity signature moves (all strip weights).
+- **Validation, QB2 p01t06** (exabox 266968, d0 / d1, one process per side, ABBA, cmp4.py's sustained protocol, us;
+  old = this tree forced to 7703b19's pick; b87056f refuses the in-place weight for N % 256 != 0 and is timed on its
+  prepared strips):
+
+  | die | case | new pick | new | old | tt best | new / tt | new / old |
+  |---|---|---|---|---|---|---|---|
+  | d0 | il_q27_inproj_m32 | pcn 3 ibw 5 | 58.32 | 62.93 | 59.05 | 0.988 | 0.927 |
+  | d0 | il_q27_inproj_m128 | pcn 3 ibw 10 | 63.89 | 69.04 | 67.83 | 0.942 | 0.925 |
+  | d0 | il_head_m32 | pcn 45 ibw 1 | 858.9 | 871.0 | 869.9 | 0.987 | 0.986 |
+  | d0 | tra_m32 | pcn 1 ibw 16 | 14.87 | 14.73 | 14.75 | **1.008** | **1.010** |
+  | d1 | il_q27_inproj_m32 | pcn 5 ibw 8 | 61.53 | 61.55 | 63.64 | 0.967 | 1.000 |
+  | d1 | il_q27_inproj_m128 | pcn 3 ibw 8 | 68.54 | 70.31 | 70.77 | 0.968 | 0.975 |
+  | d1 | il_head_m32 | pcn 122 ibw 2 | 1021.7 | 907.2 | 929.1 | **1.100** | **1.126** |
+  | d1 | tra_m32 | pcn 1 ibw 8 | 14.50 | 14.63 | 15.53 | 0.934 | 0.991 |
+
+  Two moved picks regress: il_head_m32 on d1 (pcn 122 ibw 2, 16 cores: priced 805, measured 1022) and tra_m32 on d0
+  (+1.0 %). Mechanisms: §4 NTP-3 / NTP-1.
 
 ## 3. Rejected or removed: do not retry
 
@@ -6732,9 +6753,19 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   replays' main phase. Measured, not yet priced: the coupled replay with the op's compute reproduces the loss (+4.5 to
   +6.2 us at M128 ibw 16) where the model gives +2 to +5. The picks it makes beat tt-metal on the measured sweeps; the
   measured best (pcn 2 ibw 4-5 amm at M128, pcn 5 ibw 5 at M32 on d1-d3) is not yet the pick.
+  Short K is the same residual: tra_m32 (K 2048, 2 to 8 blocks) moves to pcn 1 ibw 16 on d0 and measures 1.0 % slower
+  than the old pcn 2 ibw 8 (the price spreads the two by 9 % in the other direction).
 - **NTP-2: the il clock (§2.30).** On the dies' own contours the il read's activity (duty form, DUTY_K_IL) prices M128
   ibw 5-16 at 1.309-1.324 GHz against 1.325-1.340 measured (~1 % low); on the default contour 1.25-1.28. A power
   term beyond duty for these shapes (ACT-1) or the contour; unmeasured.
+- **NTP-3: few readers with deep blocks issue slower than the il price assumes (§2.30).** il_head_m32 on p01t06 d1
+  picks pcn 122 ibw 2 (16 readers, 244 requests per reader per block): priced 805 us (link-bound), measured 1022 (30.6
+  B/clk per bank: 71 cycles per request per reader). The il price issues every request at the il reader's 40.5 cycles;
+  past ~48 requests in flight per reader on a saturated path the issue slows (MEAS_dm s10A: from 48 requests per reader;
+  MEAS_cp s6: 74 cycles per page for the in0 sender's 112-page prefetch). 108 + 48 x 40.5 + 196 x 74 = 16.6 k cycles per
+  block x 80 blocks reproduces it (1.38 M cycles measured), but the slowed issue rate of the il reader itself is not
+  measured: not priced. Until it is, the il price over-rates configurations with more than 48 requests per reader per
+  block (pcn x ibw > 48) where few readers carry the read.
 - **DRM-2: the m128 tt in0 chain (§2.29).** Zone data per stage on dies 0 / 1; the price's credit-landing term and the
   per-page issue (34 vs 44 cycles) disagree with it, in opposite directions.
 - **TRC-4 (for MAIN): the contract's model-like number.** Add the 40-call timing to `vs_strong.py` (P = (40 u40 - 10
