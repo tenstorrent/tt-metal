@@ -71,32 +71,34 @@
 #include "partial_tile_common.hpp"
 #include "row_gather_common.hpp"
 #include "work_split_common.hpp"
+#include "aten_strided_copy_args.hpp"
 
 namespace {
-// ---- compile-time: kernel-shape constants (host: aten_strided_copy_program_descriptor.py is the single source) ----
-constexpr uint32_t cb_tile_block = get_compile_time_arg_val(0);
-constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-constexpr uint32_t tile_bytes = get_compile_time_arg_val(2);
-constexpr uint32_t cb_src_staging = get_compile_time_arg_val(3);
-constexpr uint32_t stage_half_bytes = get_compile_time_arg_val(4);   // general path: each face-column region
-constexpr uint32_t stage_bytes = get_compile_time_arg_val(5);        // the whole staging window
-constexpr uint32_t gather_chunk_rows = get_compile_time_arg_val(6);  // rows per transaction-id chunk (pipelining)
-constexpr uint32_t cb_gather_plan = get_compile_time_arg_val(7);     // one page per block: the band plan, to the writer
-constexpr uint32_t plan_page_bytes = get_compile_time_arg_val(8);
-constexpr uint32_t gather_merge_rows = get_compile_time_arg_val(9);  // bands of >= this many rows: one DRAM read
-constexpr bool split_rows = get_compile_time_arg_val(10) != 0;       // the writer stages and moves the odd rows
-constexpr uint32_t MAX_WALK_RANK = get_compile_time_arg_val(11);     // walk-descriptor slots (fixed runtime-arg count)
-constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(12);     // data runs per partial-class table (unused here)
-constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(13);     // zero runs per partial-class table
-constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(14);       // class bit: on the last tile row, rows < 32
-constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(15);       // class bit: on the last tile column, cols < 32
-constexpr bool zero_fill_in_writer = get_compile_time_arg_val(16) != 0;    // the writer fills the class zero runs
-constexpr bool start_from_core_index = get_compile_time_arg_val(17) != 0;  // no per-core runtime args
-constexpr bool share_staging = get_compile_time_arg_val(18) != 0;  // the share group stages each group band once
-constexpr uint32_t plan_tiles = get_compile_time_arg_val(19);      // plan capacity: block_tiles, or the gather group
-constexpr uint32_t share_sem_id = get_compile_time_arg_val(20);    // shared staging: the group semaphore
-constexpr uint32_t share_stagers = get_compile_time_arg_val(21);   // shared staging: 1 = this RISC stages alone
-constexpr uint32_t SRC_ACCESSOR_CT_ARG = 22;
+namespace ct = aten_strided_copy::row_gather_reader_ct;
+// ---- compile-time: kernel-shape constants (host: the program factory, slots in aten_strided_copy_args.hpp) ----
+constexpr uint32_t cb_tile_block = get_compile_time_arg_val(ct::CB_OUT);
+constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+constexpr uint32_t cb_src_staging = get_compile_time_arg_val(ct::CB_STAGING);
+constexpr uint32_t stage_half_bytes = get_compile_time_arg_val(ct::STAGE_HALF_BYTES);    // each face-column region
+constexpr uint32_t stage_bytes = get_compile_time_arg_val(ct::STAGE_BYTES);              // the whole staging window
+constexpr uint32_t gather_chunk_rows = get_compile_time_arg_val(ct::GATHER_CHUNK_ROWS);  // rows per trid chunk
+constexpr uint32_t cb_gather_plan = get_compile_time_arg_val(ct::CB_PLAN);  // one page per block: the band plan
+constexpr uint32_t plan_page_bytes = get_compile_time_arg_val(ct::PLAN_PAGE_BYTES);
+constexpr uint32_t gather_merge_rows = get_compile_time_arg_val(ct::GATHER_MERGE_ROWS);  // >= rows: one DRAM read
+constexpr bool split_rows = get_compile_time_arg_val(ct::SPLIT_ROWS) != 0;               // the writer does the odd rows
+constexpr uint32_t MAX_WALK_RANK = get_compile_time_arg_val(ct::MAX_WALK_RANK);          // walk-descriptor slots
+constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(ct::MAX_DATA_RUNS);          // data runs (unused here)
+constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(ct::MAX_ZERO_RUNS);          // zero runs per class table
+constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(ct::ROW_PARTIAL);  // class bit: on the last tile row
+constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(ct::COL_PARTIAL);  // class bit: on the last tile column
+constexpr bool zero_fill_in_writer = get_compile_time_arg_val(ct::ZERO_FILL_IN_WRITER) != 0;
+constexpr bool start_from_core_index = get_compile_time_arg_val(ct::START_FROM_INDEX) != 0;  // no per-core args
+constexpr bool share_staging = get_compile_time_arg_val(ct::SHARE_STAGING) != 0;             // group bands staged once
+constexpr uint32_t plan_tiles = get_compile_time_arg_val(ct::PLAN_TILES);        // block_tiles, or the gather group
+constexpr uint32_t share_sem_id = get_compile_time_arg_val(ct::SHARE_SEM_ID);    // the group semaphore
+constexpr uint32_t share_stagers = get_compile_time_arg_val(ct::SHARE_STAGERS);  // 1 = this RISC stages alone
+constexpr uint32_t SRC_ACCESSOR_CT_ARG = ct::COUNT;
 // the general path's mechanism, after the accessor args (host: consecutive output rows are consecutive source rows):
 // 1 = segment runs, 0 = per piece. Compile-time, so each view's kernel carries only its own general path (Perf 1:
 // carrying both cost the per-piece views +4..5 % and the uniform decode head split's prologue ~4 %, by code placement)

@@ -22,25 +22,27 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"  // MaybeDeviceZoneScope: permanent stage zones
 #include "element_segment_common.hpp"
+#include "aten_strided_copy_args.hpp"
 
 namespace {
-constexpr uint32_t cb_tile_block = get_compile_time_arg_val(0);  // tile_transpose: cb_src_tiles (compute transposes)
-constexpr uint32_t cb_src_staging = get_compile_time_arg_val(4);
-constexpr uint32_t stage_tiles = get_compile_time_arg_val(5);  // staged-tile slots of this RISC
-constexpr bool zero_fill_in_writer = get_compile_time_arg_val(11) != 0;
-static_assert(get_compile_time_arg_val(3) == 0, "SEGMENT mechanism only (FACE: the element gather reader)");
-constexpr auto src_args = TensorAccessorArgs<13>();
+namespace ct = aten_strided_copy::element_reader_ct;
+constexpr uint32_t cb_tile_block = get_compile_time_arg_val(ct::CB_OUT);  // tile_transpose: cb_src_tiles
+constexpr uint32_t cb_src_staging = get_compile_time_arg_val(ct::CB_STAGING);
+constexpr uint32_t stage_tiles = get_compile_time_arg_val(ct::STAGE_TILES);  // staged-tile slots of this RISC
+constexpr bool zero_fill_in_writer = get_compile_time_arg_val(ct::ZERO_FILL_IN_WRITER) != 0;
+static_assert(get_compile_time_arg_val(ct::FACE_MODE) == 0, "SEGMENT mechanism only (FACE: the gather reader)");
+constexpr auto src_args = TensorAccessorArgs<ct::COUNT>();
 constexpr uint32_t halves = get_compile_time_arg_val(src_args.next_compile_time_args_offset());
 
 struct Cfg {
-    static constexpr uint32_t tile_bytes = get_compile_time_arg_val(2);
-    static constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-    static constexpr uint32_t MAX_WALK_RANK = get_compile_time_arg_val(6);
-    static constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(7);
-    static constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(8);
-    static constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(9);
-    static constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(10);
-    static constexpr bool start_from_core_index = get_compile_time_arg_val(12) != 0;
+    static constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+    static constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+    static constexpr uint32_t MAX_WALK_RANK = get_compile_time_arg_val(ct::MAX_WALK_RANK);
+    static constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(ct::MAX_DATA_RUNS);
+    static constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(ct::MAX_ZERO_RUNS);
+    static constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(ct::ROW_PARTIAL);
+    static constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(ct::COL_PARTIAL);
+    static constexpr bool start_from_core_index = get_compile_time_arg_val(ct::START_FROM_INDEX) != 0;
     static constexpr uint32_t num_slots = stage_tiles < 64 ? stage_tiles : 64;
     static constexpr uint32_t plan_cap = 128;
     static constexpr uint32_t halves = ::halves;

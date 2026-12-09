@@ -38,26 +38,28 @@
 #include "partial_tile_common.hpp"
 #include "row_gather_common.hpp"
 #include "work_split_common.hpp"
+#include "aten_strided_copy_args.hpp"
 
 void kernel_main() {
-    constexpr uint32_t cb_tile_block = get_compile_time_arg_val(0);
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_src_staging = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_gather_plan = get_compile_time_arg_val(4);
-    constexpr uint32_t gather_chunk_rows = get_compile_time_arg_val(5);
-    constexpr uint32_t MAX_WALK_RANK = get_compile_time_arg_val(6);
-    constexpr bool zero_fill_in_writer = get_compile_time_arg_val(7) != 0;  // this RISC fills the class zero runs
-    constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(8);         // partial-class table layout
-    constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(9);
-    constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(10);
-    constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(11);
-    constexpr bool start_from_core_index = get_compile_time_arg_val(12) != 0;  // no per-core runtime args
-    constexpr bool share_staging = get_compile_time_arg_val(13) != 0;  // the share group stages each group band once
-    constexpr uint32_t plan_tiles = get_compile_time_arg_val(14);      // plan capacity (the reader's)
-    constexpr uint32_t share_sem_id = get_compile_time_arg_val(15);    // shared staging: the group semaphore
-    constexpr uint32_t share_stagers = get_compile_time_arg_val(16);   // shared staging: 2 = this RISC stages too
-    constexpr auto out_args = TensorAccessorArgs<17>();
+    namespace ct = aten_strided_copy::row_gather_writer_ct;
+    constexpr uint32_t cb_tile_block = get_compile_time_arg_val(ct::CB_IN);
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+    constexpr uint32_t cb_src_staging = get_compile_time_arg_val(ct::CB_STAGING);
+    constexpr uint32_t cb_gather_plan = get_compile_time_arg_val(ct::CB_PLAN);
+    constexpr uint32_t gather_chunk_rows = get_compile_time_arg_val(ct::GATHER_CHUNK_ROWS);
+    constexpr uint32_t MAX_WALK_RANK = get_compile_time_arg_val(ct::MAX_WALK_RANK);
+    constexpr bool zero_fill_in_writer = get_compile_time_arg_val(ct::ZERO_FILL_IN_WRITER) != 0;
+    constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(ct::MAX_DATA_RUNS);  // partial-class table layout
+    constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(ct::MAX_ZERO_RUNS);
+    constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(ct::ROW_PARTIAL);
+    constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(ct::COL_PARTIAL);
+    constexpr bool start_from_core_index = get_compile_time_arg_val(ct::START_FROM_INDEX) != 0;  // no per-core args
+    constexpr bool share_staging = get_compile_time_arg_val(ct::SHARE_STAGING) != 0;  // group bands staged once
+    constexpr uint32_t plan_tiles = get_compile_time_arg_val(ct::PLAN_TILES);         // plan capacity (the reader's)
+    constexpr uint32_t share_sem_id = get_compile_time_arg_val(ct::SHARE_SEM_ID);     // the group semaphore
+    constexpr uint32_t share_stagers = get_compile_time_arg_val(ct::SHARE_STAGERS);   // 2 = this RISC stages too
+    constexpr auto out_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto src_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 
     using G = row_gather::Geometry<tile_bytes>;

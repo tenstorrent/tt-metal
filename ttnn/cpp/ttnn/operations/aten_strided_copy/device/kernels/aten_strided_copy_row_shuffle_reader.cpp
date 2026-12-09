@@ -30,20 +30,22 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"  // MaybeDeviceZoneScope: permanent stage zones
 #include "row_shuffle_common.hpp"
+#include "aten_strided_copy_args.hpp"
 
 void kernel_main() {
-    constexpr uint32_t cb_in = get_compile_time_arg_val(0);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(1);
-    constexpr uint32_t push_pages = get_compile_time_arg_val(2);  // pages (faces) per push
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(3);  // the DRAM page
-    constexpr uint32_t ORDER = get_compile_time_arg_val(4);
-    constexpr uint32_t NQ = get_compile_time_arg_val(5);
+    namespace ct = aten_strided_copy::shuffle_reader_ct;
+    constexpr uint32_t cb_in = get_compile_time_arg_val(ct::CB_IN);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(ct::FACE_BYTES);
+    constexpr uint32_t push_pages = get_compile_time_arg_val(ct::PUSH_PAGES);  // pages (faces) per push
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);  // the DRAM page
+    constexpr uint32_t ORDER = get_compile_time_arg_val(ct::ORDER);
+    constexpr uint32_t NQ = get_compile_time_arg_val(ct::NQ);
     // faces per cb_in page: 4 on every dtype since Perf 3 (whole 32 x 32 pages, one raw unpack per DEST batch; the host
     // still passes it); the reads and their L1 placement do not depend on it, only the reserve / push counts are in
     // pages
-    constexpr uint32_t page_faces = get_compile_time_arg_val(6);
-    constexpr bool partial_a = get_compile_time_arg_val(7) != 0;  // some unit has source chunks past the tensor
-    constexpr auto src_args = TensorAccessorArgs<8>();
+    constexpr uint32_t page_faces = get_compile_time_arg_val(ct::PAGE_FACES);
+    constexpr bool partial_a = get_compile_time_arg_val(ct::PARTIAL_A) != 0;  // some unit has chunks past the tensor
+    constexpr auto src_args = TensorAccessorArgs<ct::COUNT>();
     constexpr uint32_t NK = row_shuffle::NK;
     constexpr uint32_t chunk_bytes = 2 * face_bytes;
     constexpr uint32_t unit_pages = NQ * NK;

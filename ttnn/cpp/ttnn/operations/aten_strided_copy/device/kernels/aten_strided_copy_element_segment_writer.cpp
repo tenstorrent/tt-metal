@@ -35,28 +35,31 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"  // MaybeDeviceZoneScope: permanent stage zones
 #include "element_segment_common.hpp"
+#include "aten_strided_copy_args.hpp"
 
 namespace {
-constexpr uint32_t cb_tile_block = get_compile_time_arg_val(0);
-constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-constexpr uint32_t tile_bytes = get_compile_time_arg_val(2);
-static_assert(get_compile_time_arg_val(3) == 0, "REPEAT_WALK writers keep the op's writer");
-constexpr uint32_t MAX_WALK_RANK = get_compile_time_arg_val(4);
-constexpr bool zero_fill_in_writer = get_compile_time_arg_val(5) != 0;
-constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(6);
-constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(7);
-constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(8);
-constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(9);
-constexpr bool start_from_core_index = get_compile_time_arg_val(10) != 0;
+namespace ct = aten_strided_copy::tile_writer_ct;
+namespace tail_ct = aten_strided_copy::segment_writer_tail_ct;
+constexpr uint32_t cb_tile_block = get_compile_time_arg_val(ct::CB_IN);
+constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+static_assert(get_compile_time_arg_val(ct::REPEAT_WALK) == 0, "REPEAT_WALK writers keep the op's writer");
+constexpr uint32_t MAX_WALK_RANK = get_compile_time_arg_val(ct::MAX_WALK_RANK);
+constexpr bool zero_fill_in_writer = get_compile_time_arg_val(ct::ZERO_FILL_IN_WRITER) != 0;
+constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(ct::MAX_DATA_RUNS);
+constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(ct::MAX_ZERO_RUNS);
+constexpr uint32_t ROW_PARTIAL = get_compile_time_arg_val(ct::ROW_PARTIAL);
+constexpr uint32_t COL_PARTIAL = get_compile_time_arg_val(ct::COL_PARTIAL);
+constexpr bool start_from_core_index = get_compile_time_arg_val(ct::START_FROM_INDEX) != 0;
 static_assert(start_from_core_index, "the gather half derives its start on the core");
-static_assert(get_compile_time_arg_val(11) == 0, "no bank stagger");
-static_assert(get_compile_time_arg_val(12) == block_tiles, "one push per block");
-constexpr auto out_args = TensorAccessorArgs<13>();
+static_assert(get_compile_time_arg_val(ct::STAGGER_WIDTH) == 0, "no bank stagger");
+static_assert(get_compile_time_arg_val(ct::PUSH_TILES) == block_tiles, "one push per block");
+constexpr auto out_args = TensorAccessorArgs<ct::COUNT>();
 constexpr uint32_t X = out_args.next_compile_time_args_offset();
-constexpr uint32_t reader_arg0 = get_compile_time_arg_val(X);
-constexpr uint32_t cb_src_staging = get_compile_time_arg_val(X + 1);
-constexpr uint32_t stage_tiles = get_compile_time_arg_val(X + 2);
-constexpr auto src_args = TensorAccessorArgs<X + 3>();
+constexpr uint32_t reader_arg0 = get_compile_time_arg_val(X + tail_ct::READER_ARG0);
+constexpr uint32_t cb_src_staging = get_compile_time_arg_val(X + tail_ct::CB_STAGING);
+constexpr uint32_t stage_tiles = get_compile_time_arg_val(X + tail_ct::STAGE_TILES);
+constexpr auto src_args = TensorAccessorArgs<X + tail_ct::COUNT>();
 
 struct Cfg {
     static constexpr uint32_t tile_bytes = ::tile_bytes;

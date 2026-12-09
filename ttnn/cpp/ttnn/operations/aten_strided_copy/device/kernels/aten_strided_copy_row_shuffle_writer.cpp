@@ -24,17 +24,19 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"  // MaybeDeviceZoneScope: permanent stage zones
 #include "row_shuffle_common.hpp"
+#include "aten_strided_copy_args.hpp"
 
 void kernel_main() {
-    constexpr uint32_t cb_out = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_zero = get_compile_time_arg_val(1);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t halves = get_compile_time_arg_val(3);  // 2: the unit arrives as two face-column pushes
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(4);
-    constexpr bool has_zero = get_compile_time_arg_val(5) != 0;  // some unit writes a padding half
-    constexpr uint32_t NQ = get_compile_time_arg_val(6);
-    constexpr uint32_t WS = get_compile_time_arg_val(7);  // write pieces per output face (1 = whole faces / chunks)
-    constexpr auto dst_args = TensorAccessorArgs<8>();
+    namespace ct = aten_strided_copy::shuffle_writer_ct;
+    constexpr uint32_t cb_out = get_compile_time_arg_val(ct::CB_OUT);
+    constexpr uint32_t cb_zero = get_compile_time_arg_val(ct::CB_ZERO);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(ct::FACE_BYTES);
+    constexpr uint32_t halves = get_compile_time_arg_val(ct::HALVES);  // 2: two face-column pushes per unit
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+    constexpr bool has_zero = get_compile_time_arg_val(ct::HAS_ZERO) != 0;  // some unit writes a padding half
+    constexpr uint32_t NQ = get_compile_time_arg_val(ct::NQ);
+    constexpr uint32_t WS = get_compile_time_arg_val(ct::WS);  // write pieces per output face (1 = whole)
+    constexpr auto dst_args = TensorAccessorArgs<ct::COUNT>();
     constexpr uint32_t NK = row_shuffle::NK;
     constexpr uint32_t chunk_bytes = 2 * face_bytes;
     constexpr uint32_t write_bytes = (halves == 2 || NQ == 1) ? face_bytes : chunk_bytes;
