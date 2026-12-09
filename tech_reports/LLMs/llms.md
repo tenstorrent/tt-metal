@@ -103,7 +103,7 @@ rope_setup_decode = RotarySetup(
     head_dim=head_dim,
     max_seq_len=max_seq_len,
     rope_theta=rope_theta,
-    rope_scaling=rope_scaling,  # Model-specific RopeScaling, or None for unscaled RoPE.
+    rope_scaling=None,  # Or pass a model-specific RopeScaling from models.ttt_compat.tt.common.
 )
 
 transformation_mats_decode = rope_setup_decode.get_both_trans_mats()["decode"]
@@ -1140,7 +1140,7 @@ The intermediate activations in prefill mode are kept in DRAM, due to the large 
 
 ##### 3.2.1.1 Reshaping for Large Matrix Multiplications
 
-Please see the [attention source code](/../../models/ttt_compat/tt/attention.py) for reference.
+Please see the [attention source code](../../models/ttt_compat/tt/attention.py) for reference.
 
 In prefill mode, when the input sequence length is very large, the model reshapes its input tensors to process sequences in smaller chunks in parallel for larger matmuls, such as `wqkv`, `wo` in the attention module, and `w1`, `w2`, `w3` in the MLP module. This reshaping prevents running out of memory in cases of long prefill sequence lengths. For example:
 
@@ -1416,15 +1416,15 @@ Where K and N are height and width of the weight tensor, DF is the data format m
 
 ##### 3.3.10 Exemplary parallelization scheme: Llama3
 
-For our [Llama3 family of models](/../../models/ttt_compat) we are using the following sharding schemes in our multi-device architectures:
+For our [Llama3 family of models](../../models/ttt_compat) we are using the following sharding schemes in our multi-device architectures:
 
 | Matmul            | N300            | T3000           | TG              |
 |-------------------|-----------------|-----------------|-----------------|
-| [_QKV projection_](/../../models/ttt_compat/tt/attention.py) | Column Parallel | Column Parallel | 2D              |
-| [_Dense out_](/../../models/ttt_compat/tt/attention.py)  | Row Parallel    | Row Parallel    | 2D              |
-| [_FF1_](/../../models/ttt_compat/tt/mlp.py)             | Column Parallel | Column Parallel | 2D              |
-| [_FF3_](/../../models/ttt_compat/tt/mlp.py)             | Column Parallel | Column Parallel | 2D              |
-| [_FF2_](/../../models/ttt_compat/tt/mlp.py)             | Row Parallel    | Row Parallel    | 2D              |
+| [_QKV projection_](../../models/ttt_compat/tt/attention.py) | Column Parallel | Column Parallel | 2D              |
+| [_Dense out_](../../models/ttt_compat/tt/attention.py)  | Row Parallel    | Row Parallel    | 2D              |
+| [_FF1_](../../models/ttt_compat/tt/mlp.py)             | Column Parallel | Column Parallel | 2D              |
+| [_FF3_](../../models/ttt_compat/tt/mlp.py)             | Column Parallel | Column Parallel | 2D              |
+| [_FF2_](../../models/ttt_compat/tt/mlp.py)             | Row Parallel    | Row Parallel    | 2D              |
 
 
 ### 3.4 Continuous Batching
@@ -1496,7 +1496,7 @@ See [Matrix Engine](../matrix_engine/matrix_engine.md) for background on `comput
 #### 4.3.1 Memory Configs
 For the LLM context, memory configs are not as important in prefill mode, where activations are large due to the long sequence lengths. Memory configs should generally be DRAM interleaved; otherwise it wouldn't fit on L1. In prefill mode, each OP should consume DRAM interleaved inputs and produce DRAM interleaved outputs.
 
-Memory configs are most important in decode mode. For an operation like `ttnn.matmul`, both the activation and the output will be sharded according to their memory configs. Decode mode activations are of shape `[batch_size, hidden_size]` and should be width-sharded in L1 (sharding the `hidden_size` dimension). By keeping activations and outputs width-sharded in L1 we reduce DRAM traffic for better performance. The TT-Transformers codebase has examples of how to create a width-sharded memory config (see [model config](/../../models/ttt_compat/tt/model_config.py)).
+Memory configs are most important in decode mode. For an operation like `ttnn.matmul`, both the activation and the output will be sharded according to their memory configs. Decode mode activations are of shape `[batch_size, hidden_size]` and should be width-sharded in L1 (sharding the `hidden_size` dimension). By keeping activations and outputs width-sharded in L1 we reduce DRAM traffic for better performance. The TT-Transformers codebase has examples of how to create a width-sharded memory config (see [model config](../../models/ttt_compat/tt/model_config.py)).
 
 ```python
 input_memcfg = ttnn.create_sharded_memory_config(
@@ -1768,10 +1768,10 @@ torch_tok = ttnn.to_torch(tt_tok)
 
 #### 4.5.4 Device Dispatch and OP Performance
 
-A bit of preparation is required to get started. First, metal must be compiled with `-p` to enable device profiling:
+A bit of preparation is required to get started. Device profiling is enabled by default, so build metal as usual (do not pass `--disable-profiler`):
 
 ```bash
-./build_metal -p
+./build_metal.sh
 ```
 
 Then we can record an OP performance CSV file with Tracy. For the pytests, run the following:
@@ -1857,7 +1857,7 @@ If OPs are reading from the fastest memory they can, sharded if possible, what m
 
 * **Unnecessary `ShardedToInterleaved` and `InterleavedToSharded` calls**. The fastest work is work that you don’t have to do. These calls are pure data movement and it is often better to have some OPs using fewer cores if it means they can use the same sharding of their input data as the previous and subsequent OPs. Always avoid data movement!
 * **Always use `ScaledDotProductAttention` (SDPA) OPs if possible**. These implement FlashAttention / FlashDecode and are much faster than writing attention using individual operations.
-* **Cross-device communication OPs**. `AllGather`, `ReduceScatter` etc. Avoid these where possible, try using `bfp8` inputs instead of `bf16` if you can. There is an `AllGatherMatmul` OP that overlaps `AllGather` with a `Matmul` that you can investigate further too - see `ttnn.experimental.all_gather_matmul_async` with an [example of its use](https://github.com/tenstorrent/tt-metal/blob/79ff70b0e115ac50e70a72391dde3c4a4a6fab7f/models/demos/llama3/tt/llama_attention.py#L329) looking like this:
+* **Cross-device communication OPs**. `AllGather`, `ReduceScatter` etc. Avoid these where possible, try using `bfp8` inputs instead of `bf16` if you can. There is an `AllGatherMatmul` OP that overlaps `AllGather` with a `Matmul` that you can investigate further too - see `ttnn.experimental.all_gather_matmul_async` with an [example of its use](https://github.com/tenstorrent/tt-metal/blob/e39e42718ca4fe5d1f5cb26a323de54dfe8a7438/models/demos/qwen3_vl/tt/attention.py#L526) looking like this:
 
 ```python
 _, dense_out_sharded = ttnn.experimental.all_gather_matmul_async(
@@ -1865,8 +1865,9 @@ _, dense_out_sharded = ttnn.experimental.all_gather_matmul_async(
     weights,
     persistent_output_buffer=None,
     dim=3,
-    multi_device_global_semaphore=multi_device_global_semaphore,
+    multi_device_global_semaphore=ag_semaphore_handles,
     all_gather_core_grid_offset=(0, 4),
+    barrier_semaphore=barrier_semaphore_handle,
     num_links=1,
     memory_config_ag=all_gather_memcfg,
     memory_config_mm=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
