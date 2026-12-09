@@ -3,8 +3,10 @@
 
 """aten_scatter: PyTorch's index-driven in-place writes (index_copy_ / scatter_ and their reduce forms) on device.
 
-One native program per call writes into x's own DRAM buffer and the entry point returns the x object itself. An empty
-index dispatches nothing. See op_design.md for the blocking model and the variant / regime table.
+The operation is the native C++ ttnn.aten_scatter (ttnn/cpp/ttnn/operations/aten_scatter), which checks this support
+contract and refuses inputs outside it with the same exceptions. One native program per call writes into x's own DRAM
+buffer and the entry point returns x itself. An empty index dispatches nothing. validate() checks a call against the
+contract without dispatching it.
 
 Registry model (eval/op_template.py): INPUT_TAGGERS, SUPPORTED, EXCLUSIONS and validate() below. INVALID lives in
 eval/golden_tests/aten_scatter/feature_spec.py, never here.
@@ -17,8 +19,6 @@ import math
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
-
-from . import aten_scatter_program_descriptor as _program
 
 
 # ---------------------------------------------------------------------------
@@ -270,25 +270,6 @@ def validate(x, dim, index, src, *, mode, reduce=None, include_self=True, memory
 # ---------------------------------------------------------------------------
 
 
-def aten_scatter(
-    x: ttnn.Tensor,
-    dim: int,
-    index: ttnn.Tensor,
-    src,
-    *,
-    mode: str,
-    reduce: str = None,
-    include_self: bool = True,
-    memory_config: ttnn.MemoryConfig = None,
-) -> ttnn.Tensor:
-    """Write src into x in place at the positions the index names along dim; return x itself."""
-    validate(x, dim, index, src, mode=mode, reduce=reduce, include_self=include_self, memory_config=memory_config)
-    if _volume(index) == 0:  # an empty index is a no-op: nothing is built or dispatched
-        return x
-    d = _canonical_dim(dim, len(x.shape))
-    descriptor = _program.create_program_descriptor(x, d, index, src, mode, reduce, include_self)
-    # x last: generic_op treats it as the output, so the program writes x's own buffer and nothing is allocated. A
-    # number src is no tensor: its converted bits ride in the descriptor's runtime args.
-    io_tensors = [index, src, x] if isinstance(src, ttnn.Tensor) else [index, x]
-    ttnn.generic_op(io_tensors, descriptor)
-    return x
+# The registered C++ operation: aten_scatter(x, dim, index, src, *, mode, reduce=None, include_self=True,
+# memory_config=None, output_tensor=None), writing x in place and returning it.
+aten_scatter = ttnn.aten_scatter

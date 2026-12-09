@@ -30,18 +30,18 @@ namespace index_copy_rows {
 
 // The rows writer's common args.
 namespace common_arg {
-constexpr uint32_t index_addr = 0;       // index buffer (int32, TILE)
-constexpr uint32_t src_addr = 1;         // src buffer (x.dtype, TILE)
-constexpr uint32_t x_addr = 2;           // x buffer, written in place
-constexpr uint32_t n = 3;                // index entries = src rows per matrix
-constexpr uint32_t H = 4;                // x.size(dim): positions are clamped to [0, H - 1]
-constexpr uint32_t Ht_x = 5;             // ceil(H / 32): x tile rows per matrix
-constexpr uint32_t Ht_s = 6;             // ceil(n / 32): src tile rows (bands) per matrix
-constexpr uint32_t Wt = 7;               // tile columns (ceil(W / 32))
-constexpr uint32_t block_src_tiles = 8;  // block extent knob on the flattened src_tile axis
-constexpr uint32_t index_pages = 9;      // cb_index_entries slots (one per band a block touches, <= Ht_s)
-constexpr uint32_t value_bits = 10;      // value_src: the number's bits in x's dtype (low bits); unused for a tensor
-constexpr uint32_t Wv = 11;              // valid columns of the last tile column (1..32; < 32: partial_tiles)
+constexpr uint32_t index_addr = 0;         // index buffer (int32, TILE)
+constexpr uint32_t src_addr = 1;           // src buffer (x.dtype, TILE)
+constexpr uint32_t x_addr = 2;             // x buffer, written in place
+constexpr uint32_t n = 3;                  // index entries = src rows per matrix
+constexpr uint32_t H = 4;                  // x.size(dim): positions are clamped to [0, H - 1]
+constexpr uint32_t Ht_x = 5;               // ceil(H / 32): x tile rows per matrix
+constexpr uint32_t Ht_s = 6;               // ceil(n / 32): src tile rows (bands) per matrix
+constexpr uint32_t Wt = 7;                 // tile columns (ceil(W / 32))
+constexpr uint32_t block_src_tiles = 8;    // block extent knob on the flattened src_tile axis
+constexpr uint32_t index_pages = 9;        // cb_index_entries slots (one per band a block touches, <= Ht_s)
+constexpr uint32_t value_bits = 10;        // value_src: the number's bits in x's dtype (low bits); unused for a tensor
+constexpr uint32_t Wv = 11;                // valid columns of the last tile column (1..32; < 32: partial_tiles)
 constexpr uint32_t split_min_writes = 12;  // R6: a block's estimated writes from which both RISCs issue them
 }  // namespace common_arg
 

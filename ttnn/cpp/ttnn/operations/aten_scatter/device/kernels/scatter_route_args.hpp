@@ -45,8 +45,8 @@ constexpr uint32_t COMPACT_OFFSET_BITS = 16;  // compact record: element offset 
 constexpr uint32_t TILE_ELEMS_LOG2 = 10;      // 1024 elements per tile; an element's global id is page << 10 | in-tile
 // position. Owners own units of 2^owner_unit_log2 consecutive ids (CT; 10 = whole tiles, < 10 under a reduce on a
 // small x: face-row groups); element offset in an owner = id - first id of the owner
-constexpr uint32_t FACE_ROW_ELEMS_LOG2 = 4;   // 16 elements per face row
-constexpr uint32_t TABLE_ENTRY_WORDS = 4;     // {bucket L1 address, record count, -, -}: the 16-B L1-to-L1 read granule
+constexpr uint32_t FACE_ROW_ELEMS_LOG2 = 4;  // 16 elements per face row
+constexpr uint32_t TABLE_ENTRY_WORDS = 4;    // {bucket L1 address, record count, -, -}: the 16-B L1-to-L1 read granule
 constexpr uint32_t TABLE_ENTRY_BYTES = 4 * TABLE_ENTRY_WORDS;
 constexpr uint32_t L1_GRANULE_BYTES = 16;  // L1-to-L1 NoC reads: 16-B aligned source and destination
 // Fixed regions: a region's header is one table entry's 16 B, word 0 its record count, or SPILL_BIT | count with word 1
@@ -86,46 +86,46 @@ struct RecordFormat {
 enum DimKind : uint32_t { ROWS = 0, COLS = 1, OUTER = 2 };
 
 namespace common_arg {
-constexpr uint32_t index_addr = 0;                 // index buffer (int32, TILE)
-constexpr uint32_t src_addr = 1;                   // src buffer (x.dtype, TILE); 0 for a number src
-constexpr uint32_t x_addr = 2;                     // x buffer, written in place
-constexpr uint32_t value_bits = 3;                 // value_src: the number's bits in x's dtype
-constexpr uint32_t H_i = 4;                        // index rows (index.shape[-2]; 1 for a 1-D index)
-constexpr uint32_t Ht_i = 5;                       // ceil(H_i / 32)
-constexpr uint32_t Wt_i = 6;                       // index tile columns (ceil(index.shape[-1] / 32))
-constexpr uint32_t Ht_s = 7;                       // src tile rows per matrix
-constexpr uint32_t Wt_s = 8;                       // src tile columns
-constexpr uint32_t H_x = 9;                        // x rows per matrix
-constexpr uint32_t Ht_x = 10;                      // ceil(H_x / 32)
-constexpr uint32_t Wt_x = 11;                      // x tile columns
-constexpr uint32_t D = 12;                         // x.size(d): entries are clamped to [0, D - 1]
-constexpr uint32_t dstride_tiles = 13;             // outer: x tiles per unit step along d
-constexpr uint32_t x_units = 14;                   // x owner units in total (x tiles << (10 - owner_unit_log2))
-constexpr uint32_t owner_tiles = 15;               // Q: x tiles per virtual owner (>= 2)
-constexpr uint32_t owner_magic = 16;               // ceil(2^32 / Q): floor(g / Q) = mulhu(g, magic) for g < 2^20
-constexpr uint32_t num_owners = 17;                // M: virtual owners = ceil(x_units / Q)
-constexpr uint32_t rounds = 18;                    // R = ceil(M / num_cores)
-constexpr uint32_t num_cores = 19;                 // N: cores of the rectangle (row-major)
-constexpr uint32_t num_senders = 20;               // S: cores with index tiles (the first S)
-constexpr uint32_t block_tiles = 21;               // sender block extent: index tiles per read block
-constexpr uint32_t idx_slot_bytes = 22;            // L1 bytes per index tile slot (multiple of 64)
-constexpr uint32_t src_slot_bytes = 23;            // L1 bytes per src tile slot (multiple of 64)
-constexpr uint32_t recv_records = 24;  // receive buffer capacity per owner RISC in records (whole 16-B granules)
-constexpr uint32_t rect_w = 25;        // rectangle width: core i is (i % rect_w, i / rect_w)
-constexpr uint32_t n_lead = 26;        // leading dims of the walk (<= MAX_LEAD), innermost last
-constexpr uint32_t Wv_i = 27;          // valid columns of the index's last tile column (1..32; < 32: partial_tiles)
-constexpr uint32_t lead = 28;          // MAX_LEAD x {index extent, x stride, src stride} (in matrices)
-constexpr uint32_t tight_rows = lead + 3 * MAX_LEAD;  // tiles with <= this many valid rows move as exact face rows
+constexpr uint32_t index_addr = 0;       // index buffer (int32, TILE)
+constexpr uint32_t src_addr = 1;         // src buffer (x.dtype, TILE); 0 for a number src
+constexpr uint32_t x_addr = 2;           // x buffer, written in place
+constexpr uint32_t value_bits = 3;       // value_src: the number's bits in x's dtype
+constexpr uint32_t H_i = 4;              // index rows (index.shape[-2]; 1 for a 1-D index)
+constexpr uint32_t Ht_i = 5;             // ceil(H_i / 32)
+constexpr uint32_t Wt_i = 6;             // index tile columns (ceil(index.shape[-1] / 32))
+constexpr uint32_t Ht_s = 7;             // src tile rows per matrix
+constexpr uint32_t Wt_s = 8;             // src tile columns
+constexpr uint32_t H_x = 9;              // x rows per matrix
+constexpr uint32_t Ht_x = 10;            // ceil(H_x / 32)
+constexpr uint32_t Wt_x = 11;            // x tile columns
+constexpr uint32_t D = 12;               // x.size(d): entries are clamped to [0, D - 1]
+constexpr uint32_t dstride_tiles = 13;   // outer: x tiles per unit step along d
+constexpr uint32_t x_units = 14;         // x owner units in total (x tiles << (10 - owner_unit_log2))
+constexpr uint32_t owner_tiles = 15;     // Q: x tiles per virtual owner (>= 2)
+constexpr uint32_t owner_magic = 16;     // ceil(2^32 / Q): floor(g / Q) = mulhu(g, magic) for g < 2^20
+constexpr uint32_t num_owners = 17;      // M: virtual owners = ceil(x_units / Q)
+constexpr uint32_t rounds = 18;          // R = ceil(M / num_cores)
+constexpr uint32_t num_cores = 19;       // N: cores of the rectangle (row-major)
+constexpr uint32_t num_senders = 20;     // S: cores with index tiles (the first S)
+constexpr uint32_t block_tiles = 21;     // sender block extent: index tiles per read block
+constexpr uint32_t idx_slot_bytes = 22;  // L1 bytes per index tile slot (multiple of 64)
+constexpr uint32_t src_slot_bytes = 23;  // L1 bytes per src tile slot (multiple of 64)
+constexpr uint32_t recv_records = 24;    // receive buffer capacity per owner RISC in records (whole 16-B granules)
+constexpr uint32_t rect_w = 25;          // rectangle width: core i is (i % rect_w, i / rect_w)
+constexpr uint32_t n_lead = 26;          // leading dims of the walk (<= MAX_LEAD), innermost last
+constexpr uint32_t Wv_i = 27;            // valid columns of the index's last tile column (1..32; < 32: partial_tiles)
+constexpr uint32_t lead = 28;            // MAX_LEAD x {index extent, x stride, src stride} (in matrices)
+constexpr uint32_t tight_rows = lead + 3 * MAX_LEAD;    // tiles with <= this many valid rows move as exact face rows
 constexpr uint32_t read_group_tiles = tight_rows + 1;   // sender read pipeline: index tiles per transaction-id group
 constexpr uint32_t read_groups_ahead = tight_rows + 2;  // groups in flight (the trid ring, 1..15)
-constexpr uint32_t slice_unit_rows = tight_rows + 3;  // router slices (R8, scatter_route_route.hpp::slice_of): 0 whole
-                                                      // tiles; else tile rows, this many per tile (fewer tiles than
-                                                      // routers on a core: every router still routes)
+constexpr uint32_t slice_unit_rows = tight_rows + 3;   // router slices (R8, scatter_route_route.hpp::slice_of): 0 whole
+                                                       // tiles; else tile rows, this many per tile (fewer tiles than
+                                                       // routers on a core: every router still routes)
 constexpr uint32_t index_tight_rows = tight_rows + 4;  // R8: tight_rows of the sender's index reads alone (its tile is
                                                        // int32: a span moves 8x the useful bytes of a 1-row tile)
 constexpr uint32_t trisc_land_groups =
-    tight_rows + 5;                           // R8: a TRISC slice's index reads land in this many groups (each
-                                              // its own transaction id; the TRISC counts group by group)
+    tight_rows + 5;  // R8: a TRISC slice's index reads land in this many groups (each
+                     // its own transaction id; the TRISC counts group by group)
 // fixed regions (ct::fixed; 0 otherwise)
 constexpr uint32_t region_records = tight_rows + 6;  // a region's record capacity (whole 16-B granules)
 constexpr uint32_t recv_regions = tight_rows + 7;    // regions pulled per flush into an owner RISC's receive part
@@ -134,9 +134,9 @@ constexpr uint32_t core_xy = tight_rows + 9;         // rect_w NoC x coords, the
 }  // namespace common_arg
 
 namespace core_arg {
-constexpr uint32_t core_index = 0;  // row-major index of this core in the rectangle
-constexpr uint32_t s_begin = 1;     // first index tile of this sender
-constexpr uint32_t s_count = 2;     // index tiles of this sender (0: no records)
+constexpr uint32_t core_index = 0;   // row-major index of this core in the rectangle
+constexpr uint32_t s_begin = 1;      // first index tile of this sender
+constexpr uint32_t s_count = 2;      // index tiles of this sender (0: no records)
 constexpr uint32_t issuer_flip = 3;  // R8: 1 swaps which data-movement router reads which TRISC slices (issuer_of)
 }  // namespace core_arg
 

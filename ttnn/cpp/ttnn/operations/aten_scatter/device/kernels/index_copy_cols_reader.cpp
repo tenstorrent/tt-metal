@@ -30,19 +30,22 @@
 #include "dest_rmw.hpp"
 #include "index_copy_cols_args.hpp"
 
+#include "aten_scatter_args.hpp"
+
 using namespace index_copy_cols;
+namespace rct = aten_scatter::cols_reader_ct;
 
 void kernel_main() {
-    constexpr uint32_t cb_src_pieces = get_compile_time_arg_val(0);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(1);
-    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_x_pieces = get_compile_time_arg_val(4);
-    constexpr uint32_t cb_cols_plan = get_compile_time_arg_val(5);
-    constexpr uint32_t cb_x_ready = get_compile_time_arg_val(6);
-    constexpr uint32_t cb_placed = get_compile_time_arg_val(7);
-    constexpr bool src_is_value = get_compile_time_arg_val(8) != 0;
-    constexpr auto src_args = TensorAccessorArgs<9>();  // x's args when src is a number (unused)
+    constexpr uint32_t cb_src_pieces = get_compile_time_arg_val(rct::CB_SRC_PIECES);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(rct::FACE_BYTES);
+    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(rct::FACE_ROW_BYTES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(rct::TILE_BYTES);
+    constexpr uint32_t cb_x_pieces = get_compile_time_arg_val(rct::CB_X_PIECES);
+    constexpr uint32_t cb_cols_plan = get_compile_time_arg_val(rct::CB_COLS_PLAN);
+    constexpr uint32_t cb_x_ready = get_compile_time_arg_val(rct::CB_X_READY);
+    constexpr uint32_t cb_placed = get_compile_time_arg_val(rct::CB_PLACED);
+    constexpr bool src_is_value = get_compile_time_arg_val(rct::SRC_IS_VALUE) != 0;
+    constexpr auto src_args = TensorAccessorArgs<rct::COUNT>();  // x's args when src is a number (unused)
 
     constexpr uint32_t face_rows = face_bytes / face_row_bytes;  // 16
     constexpr uint32_t elem_bytes = face_row_bytes / face_rows;  // 2 (bf16)
