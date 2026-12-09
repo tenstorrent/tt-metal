@@ -34,28 +34,47 @@ PT_DEFINES = [
 ]  # P5 fold: the selection kernels map logical ids through the lane's u32 page table (see the kernels' QSA_PT header)
 
 
-def _check_page_table(ttnn, page_table, rows):
-    """The fold's table: uint32 ROW_MAJOR [1, 1, >= rows, pages], pages a multiple of 16 (every 64 B read of an entry group stays inside the row), row r = the page table of tile row r."""
+def _check_page_table(ttnn, page_table, rows, block_rows):
+    """The fold's table: uint32 ROW_MAJOR [1, 1, >= rows, pages] in INTERLEAVED DRAM (the 64 B alignment argument of the kernels), pages > 0 and a multiple of 16 (every 64 B read of an entry group stays inside
+    the row), pages * 32 >= ``block_rows`` (the index row width: a narrower table would silently clamp VALID ids to its last entry); row r = the page table of tile row r.
+    """
     shape = tuple(page_table.shape)
     if (
         len(shape) != 4
         or shape[:2] != (1, 1)
         or shape[2] < rows
+        or shape[3] <= 0
         or shape[3] % 16
         or page_table.dtype != ttnn.uint32
         or page_table.layout != ttnn.ROW_MAJOR_LAYOUT
     ):
-        raise ValueError(f"page table must be uint32 ROW_MAJOR [1, 1, >= {rows}, a multiple of 16], got {shape}")
+        raise ValueError(f"page table must be uint32 ROW_MAJOR [1, 1, >= {rows}, a multiple of 16 (> 0)], got {shape}")
+    if block_rows is None or shape[3] * 32 < block_rows:
+        raise ValueError(
+            f"page table of {shape[3]} entries covers {shape[3] * 32} blocks, fewer than the index row's block_rows={block_rows}"
+        )
+    mc = page_table.memory_config()
+    if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        raise ValueError(f"page table must be INTERLEAVED DRAM, got {mc.buffer_type} / {mc.memory_layout}")
     return shape[3]
 
 
 def selection_row(
-    block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fill, *, live=None, pipelined=False, page_table=None
+    block_ids,
+    sentinel_pad,
+    block_offsets,
+    row_keep_bits,
+    row_fill,
+    *,
+    live=None,
+    pipelined=False,
+    page_table=None,
+    block_rows=None,
 ):
     """``qsa_block.selection_row`` with ``live = (lo, hi)``: rows outside are dead lanes (keep == 0) and are copied from ``row_fill``; the live rows use
-    the unrolled loop, and the rows are spread over up to 16 core groups (one live row per core) instead of 8. ``pipelined``: selection_row_pipe.cpp (all of a
+    the unrolled loop, and the rows are dealt over SELECTION_GROUPS (8) core groups of 8 slice cores. ``pipelined``: selection_row_pipe.cpp (all of a
     core's <= 4 rows read with one barrier, writes overlapped; same math, no synchronisation).  ``page_table`` (P5 fold, ``pipelined`` only): the ids are the
-    lane's LOGICAL blocks and the kernel maps them to physical blocks through row r of the uint32 page table (``block_offsets`` then hold 0..3 only).
+    lane's LOGICAL blocks and the kernel maps them to physical blocks through row r of the uint32 page table (``block_offsets`` then hold 0..3 only); ``block_rows`` (required with a table) = the index row width the ids range over.
     """
 
     if page_table is not None and not pipelined:
@@ -86,7 +105,7 @@ def selection_row(
     qb._rows_at_least(row_keep_bits, rows, width, "row_keep_bits")
     qb._rows_at_least(row_fill, rows, width, "row_fill")
     lo, hi = (0, rows) if live is None else live
-    pt_pages = None if page_table is None else _check_page_table(ttnn, page_table, rows)
+    pt_pages = None if page_table is None else _check_page_table(ttnn, page_table, rows, block_rows)
     mesh = block_ids.device()
     out = fp.allocate((1, 1, rows, width), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)
     groups = min(rows, SELECTION_GROUPS)
@@ -129,12 +148,12 @@ def selection_row(
 SELECTION_ROW_KS = fp.kernel_source("qsa_q4", "selection_row_ks.cpp")
 
 
-def selection_row_ks(block_ids, offsets, keep, fill, *, row0, ks, page_table=None):
+def selection_row_ks(block_ids, offsets, keep, fill, *, row0, ks, page_table=None, block_rows=None):
     """K-split selection (F-QSA a, selection_row_ks.cpp): one core per VIRTUAL row v = lane * k + s of ``ks`` (lane l = tile row ``row0 + l`` of ``block_ids``).
     ``block_ids`` uint32 ROW_MAJOR [1, 1, >= row0 + lanes, 512] (the topk output, read in place: row r, byte offset s * 512/k * 4), ``offsets`` uint32 ROW_MAJOR
     [1, 1, rows, 2048/k] (``ksplit.split_offsets``), ``keep`` / ``fill`` uint32 ROW_MAJOR [1, 1, rows, 2048/k + 64] (``ksplit.split_tables``). Returns the
     selection [1, 1, rows, 2048/k + 64] uint32 ROW_MAJOR = sparse_sdpa's indices of the virtual tokens.  ``page_table`` (P5 fold): the ids are the lane's LOGICAL blocks and
-    the kernel maps them to physical blocks through row ``row0 + lane`` of the uint32 page table (``offsets`` then hold 0..3 only).
+    the kernel maps them to physical blocks through row ``row0 + lane`` of the uint32 page table (``offsets`` then hold 0..3 only); ``block_rows`` as in ``selection_row``.
     """
 
     ttnn = qb.ttnn
@@ -147,7 +166,7 @@ def selection_row_ks(block_ids, offsets, keep, fill, *, row0, ks, page_table=Non
     for label, t, w in (("offsets", offsets, body), ("keep", keep, width), ("fill", fill, width)):
         if tuple(t.shape) != (1, 1, rows, w) or t.dtype != ttnn.uint32 or t.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise ValueError(f"{label} must be uint32 ROW_MAJOR [1, 1, {rows}, {w}], got {tuple(t.shape)}")
-    pt_pages = None if page_table is None else _check_page_table(ttnn, page_table, row0 + ks.lanes)
+    pt_pages = None if page_table is None else _check_page_table(ttnn, page_table, row0 + ks.lanes, block_rows)
     mesh = block_ids.device()
     nx = mesh.compute_with_storage_grid_size().x
     if mesh.compute_with_storage_grid_size().x * mesh.compute_with_storage_grid_size().y < rows:

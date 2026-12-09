@@ -67,7 +67,8 @@ def u32(t):
 
 def make_inputs(width, live, seed, sentinel_cols=32, clamp=False):
     """ids [32, 512] logical blocks (garbage 32-bit values on dead rows, SENT picks whose 4 columns are masked), page table [32, fold_pages(width)], keep / fill [32, 2048 + sentinel_cols].
-    ``clamp``: the SENT / garbage picks are NOT masked and the table's last entry is a real page, so the documented clamp (an id past the table reads the LAST entry) is what the output shows.
+    ``clamp``: the SENT / garbage picks are NOT masked and the table's last entry is a real page, so the documented clamp (an id past the table reads the LAST entry) is what the output shows;
+    the last four picks of every live row are the TABLE EDGE ids 32 * pages - 1, 32 * pages, 32 * pages + 31, 32 * pages + 32 (audit F1: an off-by-one ``p <= pt_pages`` clamp reads the next row's first group and only these ids see it).
     """
     g = np.random.default_rng(seed)
     pages = fold_pages(width)
@@ -96,6 +97,10 @@ def make_inputs(width, live, seed, sentinel_cols=32, clamp=False):
                     M32 if clamp else 0
                 )  # the masked columns hide it (the real chain masks them: keep bits)
                 fill[r, 4 * j : 4 * j + 4] = 0
+            if clamp:  # table edge ids, never masked
+                ids[r, 508:512] = [32 * pages - 1, 32 * pages, 32 * pages + 31, 32 * pages + 32]
+                keep[r, 4 * 508 : 4 * 512] = M32
+                fill[r, 4 * 508 : 4 * 512] = 0
         else:
             ids[r] = g.integers(0, 2**32, 512)  # dead row: never read as a block
     return ids, pt, keep, fill
@@ -122,7 +127,7 @@ def tables_for(width, live, seed, sc, clamp=False):
 
 
 # ------------------------------------------------------------------------------------------------------------------------------------ F1
-def run_pipe(mesh, ids, pt, keep, fill, offs, sentinel, live, fold):
+def run_pipe(mesh, ids, pt, keep, fill, offs, sentinel, live, fold, width=None):
     t = lambda x: up(mesh, u32t(x).reshape(1, 1, *x.shape[-2:]))  # noqa: E731
     return qsa_q4.selection_row(
         t(ids),
@@ -133,6 +138,7 @@ def run_pipe(mesh, ids, pt, keep, fill, offs, sentinel, live, fold):
         live=live,
         pipelined=True,
         page_table=t(pt) if fold else None,
+        block_rows=width if fold else None,
     )
 
 
@@ -142,7 +148,7 @@ def f1(mesh, tier, live, sc, seed, clamp=False):
     phys = np.zeros_like(ids)
     phys[live[0] : live[1]] = fold_map(pt[live[0] : live[1]], ids[live[0] : live[1]])
     want = pipe_ref(phys, offs, sentinel, keep, fill, live)
-    got = u32(run_pipe(mesh, ids, pt, keep, fill, offs, sentinel, live, True)).reshape(32, 2048 + sc).numpy()
+    got = u32(run_pipe(mesh, ids, pt, keep, fill, offs, sentinel, live, True, width)).reshape(32, 2048 + sc).numpy()
     bad = int((got != want).sum())
     return summary(
         "F1",
@@ -181,7 +187,7 @@ def f2(mesh, tier, lanes, k, row0, seed, clamp=False):
     t = lambda x, r, c: up(mesh, u32t(x).reshape(1, 1, r, c))  # noqa: E731
     out = qsa_q4.selection_row_ks(
         t(ids, 32, 512), t(ksp.split_offsets(0, list(range(lanes)), ks, zero_base).numpy(), ks.rows, ks.body_cols), t(kv.numpy(), ks.rows, ks.cols), t(fv.numpy(), ks.rows, ks.cols),
-        row0=row0, ks=ks, page_table=t(pt, 32, pt.shape[1]),
+        row0=row0, ks=ks, page_table=t(pt, 32, pt.shape[1]), block_rows=width,
     )  # fmt: skip
     got = u32(out).reshape(ks.rows, ks.cols).numpy()
     bad = int((got != want).sum())
@@ -203,7 +209,10 @@ def f2(mesh, tier, lanes, k, row0, seed, clamp=False):
 
 # ------------------------------------------------------------------------------------------------------------------------------------ F3
 def f3(mesh, tier, seed):
-    """Default build vs fold: the same selection through (a) pre-mapped ids, no table, default kernels and (b) logical ids + table; ids within [0, width) and no SENT / garbage picks (the default has no clamp)."""
+    """Default build vs fold: the same selection through (a) pre-mapped ids, no table, default kernels and (b) logical ids + table; ids within [0, width) and no SENT / garbage picks (the default has no clamp).
+    NOTE (audit F5): the pre-mapped ids here come from ``fold_map``, the same reference formula F1 / F2 use; the INDEPENDENT link ``fold_map == PagedRows.remap_ids`` (P1's gather form, itself checked on silicon by G0) is the host test
+    ``test_fold_map_equals_the_gather_form_for_every_id_of_the_row...``; the timed silicon cell feeds the gather path from the fp32 block map and the fold from the u32 page row separately.
+    """
     width, live = TIERS[tier], (0, 16)
     ids, pt, keep, fill, offs, sentinel = tables_for(width, live, seed, 64)  # selection width 2112 (the K-split tables)
     ids = np.where(ids >= width, ids % width, ids)  # the gather form's contract: ids < width
@@ -212,7 +221,7 @@ def f3(mesh, tier, seed):
     a = u32(
         run_pipe(mesh, phys, pt, keep, fill, offs, sentinel, live, False)
     ).numpy()  # default pipe kernel (no QSA_PT), P1's gather already applied
-    b = u32(run_pipe(mesh, ids, pt, keep, fill, offs, sentinel, live, True)).numpy()  # fold
+    b = u32(run_pipe(mesh, ids, pt, keep, fill, offs, sentinel, live, True, width)).numpy()  # fold
     ks = ksp.KSplit(8, 4)
     kv, fv = ksp.split_tables(torch.as_tensor(keep), torch.as_tensor(fill), 0, ks, 0, zero=5)
     zb = SimpleNamespace(block_base=lambda u: 0)
@@ -230,6 +239,7 @@ def f3(mesh, tier, seed):
                 row0=0,
                 ks=ks,
                 page_table=table,
+                block_rows=None if table is None else width,
             )
         ).numpy()
 
@@ -253,6 +263,10 @@ CASES = {
                 ("t1m", (4, 12), 64, False),
                 ("t16k", (0, 16), 32, True),
                 ("t1m", (4, 12), 64, True),
+                ("t16k", (16, 32), 32, False),  # audit F9: the second pair's rows (pipe slots m = 2, 3 live)
+                ("t128k", (16, 32), 64, True),
+                ("t1m", (0, 32), 32, False),
+                ("t16k", (8, 24), 64, True),
             ]
         )
     ],
@@ -269,6 +283,9 @@ CASES = {
                 ("t128k", 4, 2, 0, False),
                 ("t16k", 4, 8, 0, True),
                 ("t1m", 2, 16, 0, True),
+                ("t128k", 4, 8, 16, False),  # the second pair's lanes (row0 = 16) and the last rows (row0 + lanes = 32)
+                ("t16k", 4, 8, 28, True),
+                ("t1m", 4, 8, 28, False),
             ]
         )
     ],
@@ -317,6 +334,20 @@ BROKEN = {
         "selection_row_ks.cpp",
         "const uint32_t page = p < pt_pages ? p : pt_pages - 1;\n        noc.async_read(",
         "const uint32_t page = p;\n        noc.async_read(",
+        ("F2", 7),
+    ),
+    "pipe_le_clamp": (
+        "SELECTION_ROW_PIPE",
+        "selection_row_pipe.cpp",
+        "const uint32_t page = p < pt_pages ? p : pt_pages - 1;\n                noc.async_read(",
+        "const uint32_t page = p <= pt_pages ? p : pt_pages - 1;\n                noc.async_read(",
+        ("F1", 5),
+    ),
+    "ks_le_clamp": (
+        "SELECTION_ROW_KS",
+        "selection_row_ks.cpp",
+        "const uint32_t page = p < pt_pages ? p : pt_pages - 1;\n        noc.async_read(",
+        "const uint32_t page = p <= pt_pages ? p : pt_pages - 1;\n        noc.async_read(",
         ("F2", 7),
     ),
     "ks_slot": ("SELECTION_ROW_KS", "selection_row_ks.cpp", "(c >> 2) - first_id) * 16", "(c >> 2)) * 16", ("F2", 0)),

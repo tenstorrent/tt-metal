@@ -6,7 +6,8 @@
 * the clamp contract (an id past the table reads the LAST entry; SENT = 0xFFFFFFFF never leaves the table) and the table geometry per tier (``fold_pages``);
 * the device table's host image (``BlockMapTable.host_table`` with ``fold``): int32 page rows, the scratch page everywhere a pool lane does not own a row, the fp32 block map untouched with the fold off;
 * the wiring: the env rules, the chain refuses a selection that cannot map ids (composed select_row, base selection_row.cpp), ``_remap_ids`` is a no-op for the fold, ``_wire_paged`` refuses an unfused chain and passes ``fold``;
-* the kernel wrappers' argument checks (page table dtype / layout / width) and the byte arithmetic of the fold (L1 per core, DRAM per call) that the plan quotes."""
+* the kernel wrappers' argument checks (page table dtype / layout / width / DRAM / pages > 0 / covers the index row) and the PINNED program shape of the fold (circular-buffer bytes, runtime-argument positions, defines: the numbers the kernels index, cross-read from the kernel sources; audit F2 / F4);
+* the option-time refusal of QWEN4_PAGED_FOLD=1 without QWEN4_PAGED_KV=1 (audit F3)."""
 
 from types import SimpleNamespace as NS
 
@@ -157,9 +158,11 @@ def test_the_fused_selection_hands_the_page_table_to_the_kernel_only_under_the_f
         c._paged, c.ks, c.ks_offsets, c.row0, c.nl, c.sentinel_pad1, c.block_offsets, c.sel_pipe = (
             NS(fold=fold, table="PT"), ks, "offs", 0, 4, "sent", "boffs", True,
         )  # fmt: skip
+        c.s = NS(block_rows=WIDTH)
         assert c._selection_row(fake, "ids", I) == "sparse"
         kind, kw = calls[-1]
         assert kind == ("ks" if ks else "row") and kw["page_table"] == ("PT" if fold else None)
+        assert kw["block_rows"] == WIDTH  # the wrapper checks the table covers the index row (audit F4)
     c._paged = None  # the static slab: no table at all
     c._selection_row(fake, "ids", I)
     assert calls[-1][1]["page_table"] is None and len(calls) == 5
@@ -210,26 +213,54 @@ def test_wire_paged_passes_fold_and_refuses_an_unfused_chain(monkeypatch, expect
     assert made[-1]["fold"] is False
 
 
+def table_stub(ttnn, pages=128, rows=32, dtype=None, layout=None, buffer_type=None, memory_layout=None):
+    return NS(
+        shape=(1, 1, rows, pages),
+        dtype=dtype or ttnn.uint32,
+        layout=layout or ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=lambda: NS(
+            buffer_type=buffer_type or ttnn.BufferType.DRAM,
+            memory_layout=memory_layout or ttnn.TensorMemoryLayout.INTERLEAVED,
+        ),
+        buffer_address=lambda: 0x4000,
+    )
+
+
 def test_wrappers_check_the_page_table_and_the_base_kernel_has_no_fold(expect_error):
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import qsa_q4
 
     ttnn = qsa_q4.qb.ttnn
-    ok = NS(shape=(1, 1, 32, 128), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-    assert qsa_q4._check_page_table(ttnn, ok, 32) == 128
-    for bad, why in (
+    ok = table_stub(ttnn)
+    assert qsa_q4._check_page_table(ttnn, ok, 32, WIDTH) == 128
+    assert qsa_q4._check_page_table(ttnn, ok, 32, 128 * 32) == 128  # exactly covers the row
+    for bad, why, rows, width in (
+        (table_stub(ttnn, pages=120), "multiple of 16", 32, WIDTH),  # a 64 B group would cross the row end
+        (table_stub(ttnn, pages=0), "multiple of 16", 32, WIDTH),  # audit F4: pages == 0 underflows pt_pages - 1
+        (table_stub(ttnn, rows=16), "page table must be", 32, WIDTH),
         (
-            NS(shape=(1, 1, 32, 120), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
-            "multiple of 16",
-        ),  # a 64 B group would cross the row end
-        (NS(shape=(1, 1, 16, 128), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), "page table must be"),
-        (
-            NS(shape=(1, 1, 32, 128), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT),
+            table_stub(ttnn, dtype=ttnn.float32),
             "page table must be",
+            32,
+            WIDTH,
         ),  # the fp32 block map is not the page table
-        (NS(shape=(1, 1, 32, 128), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT), "page table must be"),
+        (table_stub(ttnn, layout=ttnn.TILE_LAYOUT), "page table must be", 32, WIDTH),
+        (
+            ok,
+            "fewer than the index row",
+            32,
+            128 * 32 + 1,
+        ),  # audit F4: a narrower table would clamp VALID ids to its last entry
+        (ok, "fewer than the index row", 32, None),  # block_rows is required with a table
+        (
+            table_stub(ttnn, buffer_type=ttnn.BufferType.L1),
+            "INTERLEAVED DRAM",
+            32,
+            WIDTH,
+        ),  # the 64 B alignment argument is DRAM
+        (table_stub(ttnn, memory_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED), "INTERLEAVED DRAM", 32, WIDTH),
     ):
         with expect_error(ValueError, why):
-            qsa_q4._check_page_table(ttnn, bad, 32)
+            qsa_q4._check_page_table(ttnn, bad, rows, width)
     ids = NS(shape=(1, 1, 32, 512), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=lambda: None)
     sentinel = NS(shape=(1, 1, 1, 32), dtype=ttnn.uint32)
     with expect_error(ValueError, "selection_row_pipe.cpp only"):
@@ -243,13 +274,169 @@ def test_wrappers_check_the_page_table_and_the_base_kernel_has_no_fold(expect_er
         )
 
 
-def test_fold_byte_arithmetic_l1_per_core_and_dram_per_call_stay_flat_in_the_tier():
-    # selection_row_pipe: CB 49152 B (2 halves x 24576) against 32768 B; selection_row_ks: region = 1024 + 16 x width per half (2 halves)
-    for k, lanes in ((8, 4), (16, 2), (2, 4), (32, 1)):
+class Recorder:
+    """The wrappers with the program plumbing replaced by recorders: what the kernels will be built with (CB bytes, runtime args, defines)."""
+
+    def __init__(self, monkeypatch):
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import program as fp
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import qsa_q4
+
+        self.q4, self.cbs, self.kernels = qsa_q4, [], []
+        self.ttnn = qsa_q4.qb.ttnn
+        self.mesh = NS(compute_with_storage_grid_size=lambda: NS(x=13, y=10))
+        monkeypatch.setattr(fp, "allocate", lambda *a, **kw: NS(buffer_address=lambda: 0x9000))
+        monkeypatch.setattr(fp, "accessor_args", lambda t: [])
+        monkeypatch.setattr(
+            fp, "cb_descriptor", lambda i, dt, page_bytes, pages, cores: self.cbs.append(page_bytes * pages) or "cb"
+        )
+        monkeypatch.setattr(fp, "program_descriptor", lambda kernels, cbs=(), semaphores=(): "pd")
+        monkeypatch.setattr(fp, "run_program", lambda io, pd, **kw: NS(io=io))
+        for name in ("reader_kernel", "writer_kernel"):
+            monkeypatch.setattr(
+                fp,
+                name,
+                lambda src, cores, cta, rta, defines=(), named=(), _n=name: self.kernels.append(
+                    (_n, src, list(defines), rta)
+                )
+                or "k",
+            )
+
+    def t(self, shape, address):
+        ttnn = self.ttnn
+        return NS(
+            shape=shape,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=lambda: self.mesh,
+            buffer_address=lambda: address,
+        )
+
+    def rt(self):  # runtime args of the first core of each of the two kernels
+        return [k[3][0][1] for k in self.kernels]
+
+
+def kernel_text(name):
+    from pathlib import Path
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import qsa_q4
+
+    return (Path(qsa_q4.__file__).parent / "kernels" / name).read_text()
+
+
+def run_pipe(rec, fold):
+    t, ttnn = rec.t, rec.ttnn
+    pt = table_stub(ttnn) if fold else None
+    rec.q4.selection_row(
+        t((1, 1, 32, 512), 0x1000),
+        t((1, 1, 1, 32), 0x1100),
+        t((1, 1, 1, 2048), 0x1200),
+        t((1, 1, 32, 2080), 0x1300),
+        t((1, 1, 32, 2080), 0x1400),
+        live=(0, 16),
+        pipelined=True,
+        page_table=pt,
+        block_rows=WIDTH,
+    )
+    return pt
+
+
+def test_pipe_wrapper_pins_the_cb_the_args_and_the_defines_the_fold_kernel_indexes(monkeypatch):
+    import re
+
+    # audit F2: the fold kernel's L1 layout assumes half_bytes 24576 per RISC half = a CB of 2 x 24576 (the default 2 x 16384); recomputing the number in the test is not a pin, the wrapper's value is
+    for fold, cb, n_args in ((True, 49152, 17), (False, 32768, 15)):
+        rec = Recorder(monkeypatch)
+        pt = run_pipe(rec, fold)
+        assert rec.cbs == [cb]
+        assert [k[0] for k in rec.kernels] == ["reader_kernel", "writer_kernel"]
+        assert all(
+            k[1].endswith("selection_row_pipe.cpp") and k[2] == ([("QSA_PT", "1")] if fold else []) for k in rec.kernels
+        )
+        for a in rec.rt():
+            assert (
+                len(a) == n_args and a[6] == 32 and a[11:13] == [0, 16] and a[14] == 32
+            )  # rows, live range, sentinel columns
+            if fold:
+                assert a[15] == pt.buffer_address() == 0x4000 and a[16] == 128  # the kernel's get_arg_val(15) / (16)
+        assert [a[13] for a in rec.rt()] == [0, 1]  # half
+    src = kernel_text("selection_row_pipe.cpp")
+    assert (
+        re.search(r"#ifdef QSA_PT\s*\n\s*constexpr uint32_t half_bytes = (\d+);", src).group(1) == "24576"
+        and 2 * 24576 == 49152
+    )
+    assert (
+        "get_arg_val<uint32_t>(15)" in src
+        and "get_arg_val<uint32_t>(16)" in src
+        and "get_arg_val<uint32_t>(17)" not in src
+    )
+    assert (
+        "constexpr uint32_t pt_off = 13056" in src and 13056 + (3 * 32 + 31) * 64 + 64 <= 24576
+    )  # the last pt slot ends inside the half
+
+
+def test_ks_wrapper_pins_the_region_the_cb_and_the_args_for_every_valid_k(monkeypatch):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
+
+    for k in (2, 4, 8, 16, 32):
+        lanes = min(4, 64 // k)
+        ks = ksp.KSplit(k, lanes)
         width = 2048 // k + 64
-        region = -(-(1024 + 8 * width + 8 * width) // 64) * 64
-        assert 2 * region <= 2 * (1024 + 16 * 1088 + 64)  # k = 2 (width 1088) is the widest: 36 KB per core
-    reads_pipe = 4 * 32 * 64  # per half-core: <= 4 rows x 32 ids x 64 B = 8 KB, whatever the tier
-    assert reads_pipe == 8192
-    fp32_row = {t: w * 4 for t, w in TIERS.items()}  # the gather form's table row, mirrored per core
+        assert ks.cols == width
+        for fold in (True, False):
+            rec = Recorder(monkeypatch)
+            t, ttnn = rec.t, rec.ttnn
+            pt = table_stub(ttnn) if fold else None
+            rec.q4.selection_row_ks(
+                t((1, 1, 32, 512), 0x1000),
+                t((1, 1, ks.rows, ks.body_cols), 0x1100),
+                t((1, 1, ks.rows, ks.cols), 0x1200),
+                t((1, 1, ks.rows, ks.cols), 0x1300),
+                row0=4,
+                ks=ks,
+                page_table=pt,
+                block_rows=WIDTH,
+            )
+            want_region = (
+                -(-(1024 + 8 * width + (8 * width if fold else 0)) // 64) * 64
+            )  # ids 1024 | 4 x width / 2 words | (fold) width / 8 slots x 64 B
+            assert rec.cbs == [2 * want_region]  # one region per RISC half
+            assert all(
+                k_[1].endswith("selection_row_ks.cpp") and k_[2] == ([("QSA_PT", "1")] if fold else [])
+                for k_ in rec.kernels
+            )
+            for a in rec.rt():
+                assert a[12] == want_region and a[10] == width and len(a) == (15 if fold else 13)
+                if fold:
+                    assert a[13] == 0x4000 and a[14] == 128  # get_arg_val(13) / (14)
+            assert (
+                want_region <= 1024 + 16 * width
+            )  # the fold region stays inside the bound the plan quotes (36 KB per core at k = 2)
+    src = kernel_text("selection_row_ks.cpp")
+    assert (
+        "get_arg_val<uint32_t>(13)" in src
+        and "get_arg_val<uint32_t>(14)" in src
+        and "get_arg_val<uint32_t>(15)" not in src
+    )
+    assert (
+        "ids_region + 4 * half_cols * 4" in src
+    )  # the pt slots start after ids | offsets | keep | fill | out (the region's arithmetic above)
+    fp32_row = {
+        t: w * 4 for t, w in TIERS.items()
+    }  # the gather form's table row, mirrored per core: 1 MB at 1M against the fold's 32 KB
     assert fp32_row[16000] == 16256 and fp32_row[1048576] == 1048832
+
+
+def test_fold_env_without_the_paged_pool_refuses_at_option_time(monkeypatch, expect_error):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M
+
+    monkeypatch.delenv(pk.ENV, raising=False)
+    monkeypatch.setenv(pk.FOLD_ENV, "1")
+    with expect_error(
+        ValueError, "needs QWEN4_PAGED_KV=1"
+    ):  # audit F3: not a silently inert flag serving the static slab
+        M.ModelOptions()
+    monkeypatch.setenv(pk.ENV, "0")
+    with expect_error(ValueError, "needs QWEN4_PAGED_KV=1"):
+        M.ModelOptions()
+    monkeypatch.delenv(pk.FOLD_ENV)
+    assert M.ModelOptions().paged is None  # both off: the default options

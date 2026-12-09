@@ -271,6 +271,7 @@ class ModelOptions:
             )  # B = 1 / odd B without mtp_pair_users: ValueError here, not a silently dropped user later
         from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_kv
 
+        paged_kv.fold_enabled()  # QWEN4_PAGED_FOLD=1 without QWEN4_PAGED_KV=1 refuses HERE, at option time (P5 audit F3), not silently serving the static slab
         if self.paged is None and paged_kv.enabled():
             self.paged = paged_kv.from_options(self)
         if (

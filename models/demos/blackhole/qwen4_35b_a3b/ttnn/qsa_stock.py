@@ -838,7 +838,14 @@ class QsaChipStock:
         pt = self._paged.table if self._paged is not None and self._paged.fold else None
         if self.ks:
             return qsa_q4.selection_row_ks(
-                ids, self.ks_offsets, I["keep_bits"], I["fill"], row0=self.row0, ks=self.ks, page_table=pt
+                ids,
+                self.ks_offsets,
+                I["keep_bits"],
+                I["fill"],
+                row0=self.row0,
+                ks=self.ks,
+                page_table=pt,
+                block_rows=self.s.block_rows,
             )
         return qsa_q4.selection_row(
             ids,
@@ -849,6 +856,7 @@ class QsaChipStock:
             live=(self.row0, self.row0 + self.nl),
             pipelined=self.sel_pipe,
             page_table=pt,
+            block_rows=self.s.block_rows,
         )
 
     def _remap_ids(self, fold_ok=False):
