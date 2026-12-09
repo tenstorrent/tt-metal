@@ -290,7 +290,8 @@ run_cross_host_port_down() {
             "${volume_args[@]}" \
             "${MPI_EXTRA_ARGS[@]}" \
             --host "$HOSTS" \
-            ./build/tools/scaleout/run_cluster_validation \
+            --mca mpi_ft_enable 1 \
+            ./build/tools/scaleout/tt-run-rank -- ./build/tools/scaleout/run_cluster_validation \
             "${descriptor_args[@]}" \
             --cross-host-port-down
     fi
@@ -333,7 +334,8 @@ run_cluster_validation() {
             "${volume_args[@]}" \
             "${MPI_EXTRA_ARGS[@]}" \
             --host "$HOSTS" \
-            ./build/tools/scaleout/run_cluster_validation \
+            --mca mpi_ft_enable 1 \
+            ./build/tools/scaleout/tt-run-rank -- ./build/tools/scaleout/run_cluster_validation \
             "${descriptor_args[@]}" \
             "${VALIDATION_EXTRA_ARGS[@]}" \
             --send-traffic \
