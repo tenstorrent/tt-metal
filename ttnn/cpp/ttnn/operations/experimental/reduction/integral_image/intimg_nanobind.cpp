@@ -43,7 +43,7 @@ void bind_reduction_intimg_operation(nb::module_& mod) {
 
             * - Dtypes
                 - Layouts
-            * - BFLOAT16
+            * - BFLOAT16, FLOAT32
                 - TILE
 
         Memory Support:
