@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 #include <optional>
-#include <hostdevcommon/fabric_common.h>
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 
 namespace tt::tt_metal {
 class Program;

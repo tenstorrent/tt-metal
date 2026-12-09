@@ -9,18 +9,10 @@
 #include <array>  // Routing2DCodec::fwd_dirs
 #include <type_traits>
 
-#include "hostdevcommon/fabric_telemetry_msgs.h"
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>  // chan_id_t, eth_chan_directions
 
 namespace tt::tt_fabric {
 
-// Forward declarations to avoid including heavy host-only headers here
-class FabricNodeId;
-class ControlPlane;
-
-using chan_id_t = std::uint8_t;
-using routing_plane_id_t = std::uint8_t;
-
-static constexpr std::uint32_t CLIENT_INTERFACE_SIZE = 3280;
 static constexpr std::uint32_t PACKET_WORD_SIZE_BYTES = 16;
 
 // Every FABRIC_KERNEL_HEARTBEAT_PERIOD_ITERS main-loop iterations, the fabric router writes
@@ -31,9 +23,7 @@ static constexpr std::uint32_t FABRIC_KERNEL_HEARTBEAT_MAGIC = 0xDCBA0000;
 static constexpr std::uint32_t FABRIC_KERNEL_HEARTBEAT_MAGIC_MASK = 0xFFFF0000;
 static constexpr std::uint32_t FABRIC_KERNEL_HEARTBEAT_PERIOD_ITERS = 64;
 
-// Constants for fabric mesh configuration
-static constexpr std::uint32_t MAX_MESH_SIZE = 256;
-static constexpr std::uint32_t MAX_NUM_MESHES = 1024;
+// Constants for fabric mesh configuration (MAX_MESH_SIZE and MAX_NUM_MESHES: fabric_edm_types.hpp)
 static constexpr uint32_t MAX_HORIZON_MESHES = 1;
 static constexpr uint32_t MAX_HORIZON_DEVS_PER_MESH = 56;  // (2704-16)/(2*3*8) = 56 devices
 static constexpr uint32_t MAX_HORIZON_NOC_X = 2;           // from horizon_2x3_att_config.h
@@ -67,22 +57,6 @@ enum class CoordinatedEriscContextSwitchState : std::uint32_t {
     COMPLETE_ACK = 4,
 };
 
-// Magic values for ethernet channel directions
-enum eth_chan_magic_values : std::uint8_t {
-    INVALID_DIRECTION = 0xDD,
-    INVALID_ROUTING_TABLE_ENTRY = 0xFF,
-};
-
-// Ethernet channel directions
-enum eth_chan_directions : std::uint8_t {
-    EAST = 0,
-    WEST = 1,
-    NORTH = 2,
-    SOUTH = 3,
-    Z = 4,
-    COUNT = 5,
-};
-
 // Marks a consumer absent from the current configuration: the host writes it into the named CT args,
 // and the kernel skips initialising any entry reading it. Out of the 0..31 register range, so it can
 // never collide with a real register.
@@ -100,56 +74,81 @@ enum class compressed_routing_values : std::uint8_t {
     COMPRESSED_INVALID_ROUTING_TABLE_ENTRY = 6,  // Maps to INVALID_ROUTING_TABLE_ENTRY (0xFF)
 };
 
-// First-hop direction table packed at three bits per destination.
-template <std::uint32_t ArraySize>
-struct __attribute__((packed)) direction_table_t {
-    static constexpr std::uint32_t BITS_PER_COMPRESSED_ENTRY = 3;
-    static constexpr std::uint8_t COMPRESSED_ENTRY_MASK = 0x7;                // 3-bit mask (2^3 - 1)
-    static constexpr std::uint32_t BITS_PER_BYTE = sizeof(std::uint8_t) * 8;  // 8 bits in a byte
-    static_assert(
-        (ArraySize * BITS_PER_COMPRESSED_ENTRY) % BITS_PER_BYTE == 0,
-        "ArraySize * BITS_PER_COMPRESSED_ENTRY must be divisible by BITS_PER_BYTE for optimal packing");
+// First-hop direction tables (fabric_msgs.h: intra_mesh_direction_table_t, inter_mesh_direction_table_t): three bits
+// per destination, a compressed_routing_values code each. `Bytes` is the table's packed_directions: an array on the
+// device, a span of the HAL view on the host.
+namespace direction_table {
 
-    // 3 bits per entry, so 8 entries per 3 bytes (24 bits)
-    // For 1024 entries: 1024 * 3 / 8 = 384 bytes
-    std::uint8_t packed_directions[ArraySize * BITS_PER_COMPRESSED_ENTRY / BITS_PER_BYTE];
+constexpr std::uint32_t BITS_PER_COMPRESSED_ENTRY = 3;
+constexpr std::uint8_t COMPRESSED_ENTRY_MASK = 0x7;
+constexpr std::uint32_t BITS_PER_BYTE = 8;
 
-    // Readers, usable on host and device (defined below the struct).
-    inline std::uint8_t get_direction(std::uint16_t index) const;
-    inline std::uint8_t decompress_value(std::uint8_t compressed_value) const;
-    inline std::uint8_t get_original_direction(std::uint16_t index) const;
+// The packed table's size for `entries` destinations
+constexpr std::uint32_t bytes_for(std::uint32_t entries) {
+    return entries * BITS_PER_COMPRESSED_ENTRY / BITS_PER_BYTE;
+}
+static_assert((MAX_MESH_SIZE * BITS_PER_COMPRESSED_ENTRY) % BITS_PER_BYTE == 0);
+static_assert((MAX_NUM_MESHES * BITS_PER_COMPRESSED_ENTRY) % BITS_PER_BYTE == 0);
 
-#if !defined(KERNEL_BUILD) && !defined(FW_BUILD)
-    // Host-side methods (declared here, implemented in compressed_direction_table.cpp):
-    void set_direction(std::uint16_t index, std::uint8_t direction);
-    std::uint8_t compress_value(std::uint8_t original_value) const;
-    void set_original_direction(std::uint16_t index, std::uint8_t original_direction);
-#endif
-};
-
-template <std::uint32_t ArraySize>
-inline std::uint8_t direction_table_t<ArraySize>::get_direction(std::uint16_t index) const {
-    std::uint32_t bit_index = index * BITS_PER_COMPRESSED_ENTRY;
-    std::uint32_t byte_index = bit_index / BITS_PER_BYTE;
-    std::uint32_t bit_offset = bit_index % BITS_PER_BYTE;
-
+// The compressed code of entry `index`
+template <typename Bytes>
+inline std::uint8_t get(const Bytes& packed, std::uint16_t index) {
+    const std::uint32_t bit_index = index * BITS_PER_COMPRESSED_ENTRY;
+    const std::uint32_t byte_index = bit_index / BITS_PER_BYTE;
+    const std::uint32_t bit_offset = bit_index % BITS_PER_BYTE;
     if (bit_offset <= BITS_PER_BYTE - BITS_PER_COMPRESSED_ENTRY) {
         // All 3 bits are in the same byte
-        return (packed_directions[byte_index] >> bit_offset) & COMPRESSED_ENTRY_MASK;
+        return (packed[byte_index] >> bit_offset) & COMPRESSED_ENTRY_MASK;
+    }
+    // Bits span across two bytes
+    const std::uint8_t low_bits = (packed[byte_index] >> bit_offset) & ((1 << (BITS_PER_BYTE - bit_offset)) - 1);
+    const std::uint8_t high_bits =
+        (packed[byte_index + 1] & ((1 << (BITS_PER_COMPRESSED_ENTRY - (BITS_PER_BYTE - bit_offset))) - 1))
+        << (BITS_PER_BYTE - bit_offset);
+    return low_bits | high_bits;
+}
+
+// Sets entry `index` to compressed code `value`
+template <typename Bytes>
+inline void set(Bytes& packed, std::uint16_t index, std::uint8_t value) {
+    value &= COMPRESSED_ENTRY_MASK;
+    const std::uint32_t bit_index = index * BITS_PER_COMPRESSED_ENTRY;
+    const std::uint32_t byte_index = bit_index / BITS_PER_BYTE;
+    const std::uint32_t bit_offset = bit_index % BITS_PER_BYTE;
+    if (bit_offset <= BITS_PER_BYTE - BITS_PER_COMPRESSED_ENTRY) {
+        // All 3 bits are in the same byte
+        packed[byte_index] &= ~(COMPRESSED_ENTRY_MASK << bit_offset);
+        packed[byte_index] |= (value << bit_offset);
     } else {
         // Bits span across two bytes
-        std::uint8_t low_bits =
-            (packed_directions[byte_index] >> bit_offset) & ((1 << (BITS_PER_BYTE - bit_offset)) - 1);
-        std::uint8_t high_bits = (packed_directions[byte_index + 1] &
-                                  ((1 << (BITS_PER_COMPRESSED_ENTRY - (BITS_PER_BYTE - bit_offset))) - 1))
-                                 << (BITS_PER_BYTE - bit_offset);
-        return low_bits | high_bits;
+        const std::uint32_t bits_in_first_byte = BITS_PER_BYTE - bit_offset;
+        const std::uint32_t bits_in_second_byte = BITS_PER_COMPRESSED_ENTRY - bits_in_first_byte;
+        const std::uint8_t first_mask = (1 << bits_in_first_byte) - 1;
+        packed[byte_index] &= ~(first_mask << bit_offset);
+        packed[byte_index] |= ((value & first_mask) << bit_offset);
+        const std::uint8_t second_mask = (1 << bits_in_second_byte) - 1;
+        packed[byte_index + 1] &= ~second_mask;
+        packed[byte_index + 1] |= ((value >> bits_in_first_byte) & second_mask);
     }
 }
 
-template <std::uint32_t ArraySize>
-inline std::uint8_t direction_table_t<ArraySize>::decompress_value(std::uint8_t compressed_value) const {
-    switch (static_cast<compressed_routing_values>(compressed_value)) {
+// A direction (eth_chan_directions, or an eth_chan_magic_values) as a compressed code, and back
+constexpr std::uint8_t compress(std::uint8_t original) {
+    switch (original) {
+        case eth_chan_directions::EAST: return static_cast<std::uint8_t>(compressed_routing_values::COMPRESSED_EAST);
+        case eth_chan_directions::WEST: return static_cast<std::uint8_t>(compressed_routing_values::COMPRESSED_WEST);
+        case eth_chan_directions::NORTH: return static_cast<std::uint8_t>(compressed_routing_values::COMPRESSED_NORTH);
+        case eth_chan_directions::SOUTH: return static_cast<std::uint8_t>(compressed_routing_values::COMPRESSED_SOUTH);
+        case eth_chan_directions::Z: return static_cast<std::uint8_t>(compressed_routing_values::COMPRESSED_Z);
+        case eth_chan_magic_values::INVALID_DIRECTION:
+            return static_cast<std::uint8_t>(compressed_routing_values::COMPRESSED_INVALID_DIRECTION);
+        case eth_chan_magic_values::INVALID_ROUTING_TABLE_ENTRY:
+        default: return static_cast<std::uint8_t>(compressed_routing_values::COMPRESSED_INVALID_ROUTING_TABLE_ENTRY);
+    }
+}
+
+constexpr std::uint8_t decompress(std::uint8_t compressed) {
+    switch (static_cast<compressed_routing_values>(compressed)) {
         case compressed_routing_values::COMPRESSED_EAST: return eth_chan_directions::EAST;
         case compressed_routing_values::COMPRESSED_WEST: return eth_chan_directions::WEST;
         case compressed_routing_values::COMPRESSED_NORTH: return eth_chan_directions::NORTH;
@@ -161,10 +160,19 @@ inline std::uint8_t direction_table_t<ArraySize>::decompress_value(std::uint8_t 
     }
 }
 
-template <std::uint32_t ArraySize>
-inline std::uint8_t direction_table_t<ArraySize>::get_original_direction(std::uint16_t index) const {
-    return decompress_value(get_direction(index));
+// The direction of entry `index`
+template <typename Bytes>
+inline std::uint8_t get_original_direction(const Bytes& packed, std::uint16_t index) {
+    return decompress(get(packed, index));
 }
+
+// Sets entry `index` to direction `original`
+template <typename Bytes>
+inline void set_original_direction(Bytes& packed, std::uint16_t index, std::uint8_t original) {
+    set(packed, index, compress(original));
+}
+
+}  // namespace direction_table
 
 // ============================================================================
 // Dynamic Packet Header Configuration
@@ -1024,238 +1032,65 @@ static const uint16_t MAX_CHIPS_LOWLAT_1D = 64;
 // Size of each routing table entry in bytes
 static const uint16_t SINGLE_ROUTE_SIZE_1D = 16;  // 4 words for 64 hops: base + 3 extension words
 
-// 1D routing-path table. `dim` remains for existing call sites but is constrained to 1; 2D uses
-// route_table_2d_t.
-template <uint8_t dim, bool compressed>
-struct __attribute__((packed)) intra_mesh_routing_path_t {
-    static_assert(dim == 1, "intra_mesh_routing_path_t is 1D only; 2D uses route_table_2d_t");
-
-    // Compressed 1D needs no table at all: the hop count the caller passes *is* the compressed form,
-    // and the routing word is generated arithmetically (decode_route_to_buffer_by_hops).
-    static const uint16_t COMPRESSED_ROUTE_SIZE_1D = 0;
-
-    static constexpr uint16_t MAX_CHIPS_LOWLAT = MAX_CHIPS_LOWLAT_1D;
-    static constexpr uint16_t COMPRESSED_ROUTE_SIZE = COMPRESSED_ROUTE_SIZE_1D;
-    static constexpr uint16_t UNCOMPRESSED_ROUTE_SIZE = SINGLE_ROUTE_SIZE_1D;
-    static constexpr uint16_t SINGLE_ROUTE_SIZE = compressed ? COMPRESSED_ROUTE_SIZE : UNCOMPRESSED_ROUTE_SIZE;
-
-    std::conditional_t<
-        !compressed,
-        std::uint8_t[MAX_CHIPS_LOWLAT * SINGLE_ROUTE_SIZE],  // raw table
-        std::uint8_t[0]>                                     // compressed: no table
-        paths = {};
-
-#if !defined(KERNEL_BUILD) && !defined(FW_BUILD)
-    // Routing calculation methods
-    void calculate_chip_to_all_routing_fields(
-        const ControlPlane& control_plane, const FabricNodeId& src_fabric_node_id, uint16_t num_chips);
-#else
-    // Device-side methods (declared here, implemented in fabric_routing_path_interface.h):
-    inline bool decode_route_to_buffer(
-        uint16_t dst_chip_id, volatile uint8_t* out_route_buffer, bool prepend_one_hop = false) const;
-#endif
-};
-
-struct fabric_connection_info_t {
-    uint32_t edm_buffer_base_addr;
-    uint32_t edm_connection_handshake_addr;
-    uint32_t edm_worker_location_info_addr;
-    uint32_t buffer_index_semaphore_id;
-    uint16_t buffer_size_bytes;
-    uint8_t edm_direction;
-    uint8_t edm_noc_x;
-    uint8_t edm_noc_y;
-    uint8_t num_buffers_per_channel;
-    uint16_t worker_free_slots_stream_id;
-} __attribute__((packed));
-
-static_assert(sizeof(fabric_connection_info_t) == 24, "Struct size mismatch!");
-// NOTE: This assertion can be removed once "non device-init fabric"
-//       is completely removed
-static_assert(sizeof(fabric_connection_info_t) % 4 == 0, "Struct size must be 4-byte aligned");
-
-struct fabric_aligned_connection_info_t {
-    // 16-byte aligned semaphore address for flow control
-    uint32_t worker_flow_control_semaphore;
-    uint32_t padding_0[3];
-};
-
-struct tensix_fabric_connections_l1_info_t {
-    static constexpr uint8_t MAX_FABRIC_ENDPOINTS = 16;
-    // Each index corresponds to ethernet channel index
-    fabric_connection_info_t read_only[MAX_FABRIC_ENDPOINTS];
-    uint32_t valid_connections_mask;  // bit mask indicating which connections are valid
-    uint32_t padding_0[3];            // pad to 16-byte alignment
-    fabric_aligned_connection_info_t read_write[MAX_FABRIC_ENDPOINTS];
-};
-
-enum class RouterCommand : std::uint32_t {
-    // The main state where messages and credits are forwarded
-    RUN = 0,
-
-    // The router enters the pause state, which is the "hub" transitionary state to other states.
-    // When paused, no messages/credits are processed by the router
-    PAUSE = 1,
-
-    // The router accepts messages but drops them instead of forwarding them.
-    // The pipe to /dev/null of TT-Fabric
-    DRAIN = 3,
-
-    // Commands the router to make one link retrain attempt
-    RETRAIN = 4
-};
-
-struct RouterStateManager {
-    RouterState state;      // 4B, written by device, read by host
-    uint8_t padding0[12];   //
-    RouterCommand command;  // 4B, written by host, read by device
-    uint8_t padding1[12];   //
-
-    // template <bool ENABLE_RISC_CPU_DATA_CACHE>
-    bool is_non_run_command_pending() const {
-        // router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
-        return command != RouterCommand::RUN;
-    }
-};
-
-// An inter-domain router's control block and its command and state codes: defined in the HAL codegen schema
-// (fabric_telemetry_msgs.h), through which the host reads and writes the block.
-using ::InterDomainCommand;
-using ::InterDomainRouterControl;
-using ::InterDomainState;
-static_assert(sizeof(InterDomainRouterControl) == 80);
-static_assert(offsetof(InterDomainRouterControl, peer_marker) % 16 == 0);
-static_assert(offsetof(InterDomainRouterControl, marker) % 16 == 0);
-
-// Destination-major 2D routing state. Shares its L1 offset with the 1D routing-path table because a
-// fabric build uses exactly one routing mode. Regions are fixed-size; rows within action_vectors use
-// the live mesh shape [Y,X]:
-//   y_vectors: row dst_y at byte offset dst_y * ceil(Y/4), region [0, Y*ceil(Y/4))
-//   x_vectors: row dst_x at byte offset dst_x * ceil(X/4), region [Y*ceil(Y/4), Y*ceil(Y/4) + X*ceil(X/4))
-// mcast_trees stores this chip's Y tree followed by its X tree.
-struct __attribute__((packed)) route_table_2d_t {
-    std::uint8_t action_vectors[Routing2DCodec::ACTION_VECTOR_CAPACITY_BYTES];
-    std::uint8_t mcast_trees[Routing2DCodec::MCAST_TREE_CAPACITY_BYTES];
-};
-static_assert(
-    sizeof(route_table_2d_t) == Routing2DCodec::ROUTE_TABLE_CAPACITY_BYTES,
-    "2D route table must match its L1 capacity");
-static_assert(
-    offsetof(route_table_2d_t, mcast_trees) == Routing2DCodec::ACTION_VECTOR_CAPACITY_BYTES,
-    "2D multicast trees must follow the fixed action-vector region");
-static_assert(
-    Routing2DCodec::ACTION_VECTOR_CAPACITY_BYTES % alignof(std::uint32_t) == 0,
-    "2D multicast-tree storage must be word aligned");
-
-struct routing_l1_info_t {
-    RouterStateManager state_manager{};  // 32 bytes
-    uint16_t my_mesh_id = 0;             // Current mesh ID // 2 bytes
-    uint16_t my_device_id = 0;           // Current chip ID // 2 bytes
-    // First-hop directions are packed at three bits per destination: 256 * 3 / 8 = 96 bytes for
-    // intra-mesh routing and 1024 * 3 / 8 = 384 bytes for inter-mesh routing.
-    direction_table_t<MAX_MESH_SIZE> intra_mesh_direction_table{};   // 96 bytes
-    direction_table_t<MAX_NUM_MESHES> inter_mesh_direction_table{};  // 384 bytes
-
-    // Union overlaps the 1D and 2D routing tables at one offset; a build uses exactly one member.
-    // The 2D member stores destination-major action vectors and per-chip multicast trees.
-    union {
-        intra_mesh_routing_path_t<1, false> routing_path_table_1d;  // 1024 bytes
-        route_table_2d_t route_table_2d;                            // 1160 bytes
-    };
-
-    std::uint8_t exit_node_table[MAX_NUM_MESHES] = {};  // 1024 bytes
-    // This chip's (y, x) coordinates and the global (Y, X) shape of its mesh. Device IDs are row-major:
-    // y = id / mesh_x_size, x = id % mesh_x_size. Populated host-side with the rest of the table.
-    std::uint8_t my_mesh_coord_y = 0;
-    std::uint8_t my_mesh_coord_x = 0;
-    std::uint8_t mesh_y_size = 0;
-    std::uint8_t mesh_x_size = 0;
-};
-static_assert(offsetof(routing_l1_info_t, routing_path_table_1d) == 516);
-static_assert(
-    offsetof(routing_l1_info_t, route_table_2d) % alignof(std::uint32_t) == 0,
-    "2D route-table storage must be word aligned for device reverse-tree loads");
-static_assert(
-    offsetof(routing_l1_info_t, exit_node_table) == 516 + Routing2DCodec::ROUTE_TABLE_CAPACITY_BYTES,
-    "exit_node_table must follow the 1160-byte 2D union slot");
-static_assert(
-    offsetof(routing_l1_info_t, my_mesh_coord_y) == 516 + Routing2DCodec::ROUTE_TABLE_CAPACITY_BYTES + MAX_NUM_MESHES,
-    "my_mesh_coord_y must immediately follow exit_node_table");
-static_assert(offsetof(routing_l1_info_t, mesh_y_size) == 2702, "mesh_y_size must occupy routing-table tail byte 2");
-static_assert(offsetof(routing_l1_info_t, mesh_x_size) == 2703, "mesh_x_size must occupy routing-table tail byte 3");
-static_assert(Routing2DCodec::MAX_AXIS_SIZE <= 0xFFu, "2D mesh dimensions must fit in routing_l1_info_t shape fields");
-static_assert(offsetof(routing_l1_info_t, state_manager) % 16 == 0);
-static_assert(sizeof(routing_l1_info_t) % 16 == 0);
-
-// 64 chips * 16 bytes = 1024
-static_assert(
-    sizeof(intra_mesh_routing_path_t<1, false>) == 1024,
-    "1D uncompressed routing path must be 1024 bytes (64 entries x 16 bytes per route)");
-
-static_assert(sizeof(intra_mesh_routing_path_t<1, true>) == 0, "1D compressed routing path must be 0 bytes");
-
-// Verify total struct size
-static_assert(
-    sizeof(routing_l1_info_t) == 2704,
-    "routing_l1_info_t must be 2704 bytes: base(516) + union(1160) + exit(1024) + coords(2) + shape(2)");
-
-// ============================================================
-// Fabric-over-NoC L1 routing table
-// ============================================================
-// Designed to be used for architectures that use NoC for inter-device communication and a flat (global) AXI address
-// scheme: Tensix cores write directly to a remote device's L1 via noc_async_write with a flat 64-bit address. No ERISC
-// hop-by-hop routing is required.
-//
-// flat_addr[mesh][device][noc_x][noc_y] holds the full 64-bit flat address for core
-// (noc_x, noc_y) on device `device` in mesh `mesh` at offset 0.  Callers add the
-// L1 byte offset before calling noc_async_write.
-//
-// Budget (MEM_ROUTING_TABLE_SIZE = 2704 bytes):
-//   metadata  :  16 bytes
-//   flat_addr : MAX_HORIZON_MESHES x MAX_HORIZON_DEVS_PER_MESH x MAX_HORIZON_NOC_X x MAX_HORIZON_NOC_Y x 8
-//             =      1     x           56             x         2          x         3          x 8 = 2688 bytes
-//   total     : 2704 bytes  (exact fit, zero waste)
-
-struct fabric_flat_address_routing_l1_info_t {
-    // ---- metadata: 16 bytes ----
-    uint16_t my_mesh_id = 0;    // 2 B
-    uint16_t my_device_id = 0;  // 2 B
-    uint8_t my_noc_x = 0;       // 1 B
-    uint8_t my_noc_y = 0;       // 1 B
-    uint16_t _pad0 = 0;         // 2 B (align to 8 bytes)
-    uint64_t _reserved = 0;     // 8 B (reserved for future offset/window field)
-    // ---- routing table: 2688 bytes ----
-    uint64_t flat_addr[MAX_HORIZON_MESHES][MAX_HORIZON_DEVS_PER_MESH][MAX_HORIZON_NOC_X][MAX_HORIZON_NOC_Y] = {};
-};
-// Total: 16 + 1*56*2*3*8 = 2704 bytes
-
-static_assert(
-    sizeof(fabric_flat_address_routing_l1_info_t) == 2704, "fabric_flat_address_routing_l1_info_t must be 2704 bytes");
-// Multi-mesh not currently supported on Fabric-over-NoC
-static_assert(MAX_HORIZON_MESHES == 1, "Multi-mesh not currently supported on Fabric-over-NoC");
-
-static_assert(offsetof(fabric_flat_address_routing_l1_info_t, flat_addr) == 16);
-static_assert(sizeof(fabric_flat_address_routing_l1_info_t) % 16 == 0);
-
-// Fabric connection synchronization region in L1
-// Used for multi-RISC synchronization when opening fabric connections
-// Memory layout: [lock(4) | initialized(4) | connection_object(128) | padding(8)] = 144 bytes
-struct fabric_connection_sync_t {
-    uint32_t lock;         // Spinlock for mutual exclusion (0 = unlocked, 1 = locked)
-    uint32_t initialized;  // Flag indicating if fabric connection has been initialized (0 = not initialized, 1 =
-                           // initialized)
-    // Connection object storage follows at offset 8 (accessed via address calculation)
-};
-static_assert(sizeof(fabric_connection_sync_t) == 8, "fabric_connection_sync_t must be 8 bytes");
-
 // Offset to connection object storage within the sync region
 static constexpr uint32_t FABRIC_CONNECTION_OBJECT_OFFSET = 8;
 // Size reserved for WorkerToFabricEdmSender object (verified by static_assert in tt_fabric_udm_impl.hpp)
 static constexpr uint32_t FABRIC_CONNECTION_OBJECT_SIZE = 128;
 
+// The fabric-over-NoC table's index of core (noc_x, noc_y) on device `device` of mesh `mesh`
+// (fabric_flat_address_routing_l1_info_t::flat_addr)
+constexpr std::uint32_t fabric_flat_addr_index(
+    std::uint32_t mesh, std::uint32_t device, std::uint32_t noc_x, std::uint32_t noc_y) {
+    return ((mesh * MAX_HORIZON_DEVS_PER_MESH + device) * MAX_HORIZON_NOC_X + noc_x) * MAX_HORIZON_NOC_Y + noc_y;
+}
+constexpr std::uint32_t FABRIC_FLAT_ADDR_ENTRIES =
+    MAX_HORIZON_MESHES * MAX_HORIZON_DEVS_PER_MESH * MAX_HORIZON_NOC_X * MAX_HORIZON_NOC_Y;
+// Multi-mesh not currently supported on Fabric-over-NoC
+static_assert(MAX_HORIZON_MESHES == 1, "Multi-mesh not currently supported on Fabric-over-NoC");
+
 }  // namespace tt::tt_fabric
 
 #if defined(KERNEL_BUILD) || defined(FW_BUILD)
+
+// The L1 layouts (hostdev/fabric_msgs.h, the HAL codegen schema), by their fabric names. The host reads and writes
+// them through the HAL's fabric_msgs factory instead.
+#include "hostdev/fabric_msgs.h"
+
+namespace tt::tt_fabric {
+using ::fabric_aligned_connection_info_t;
+using ::fabric_connection_info_t;
+using ::fabric_connection_sync_t;
+using ::fabric_flat_address_routing_l1_info_t;
+using ::inter_mesh_direction_table_t;
+using ::InterDomainCommand;
+using ::InterDomainRouterControl;
+using ::InterDomainState;
+using ::intra_mesh_direction_table_t;
+using ::MAX_FABRIC_ENDPOINTS;
+using ::route_table_2d_t;
+using ::RouterCommand;
+using ::RouterStateManager;
+using ::routing_l1_info_t;
+using ::routing_path_table_1d_t;
+using ::tensix_fabric_connections_l1_info_t;
+
+// The schema's literal sizes are the codec's
+static_assert(sizeof(intra_mesh_direction_table_t) == direction_table::bytes_for(MAX_MESH_SIZE));
+static_assert(sizeof(inter_mesh_direction_table_t) == direction_table::bytes_for(MAX_NUM_MESHES));
+static_assert(sizeof(routing_path_table_1d_t) == MAX_CHIPS_LOWLAT_1D * SINGLE_ROUTE_SIZE_1D);
+static_assert(sizeof(route_table_2d_t) == Routing2DCodec::ROUTE_TABLE_CAPACITY_BYTES);
+static_assert(offsetof(route_table_2d_t, mcast_trees) == Routing2DCodec::ACTION_VECTOR_CAPACITY_BYTES);
+static_assert(
+    Routing2DCodec::ACTION_VECTOR_CAPACITY_BYTES % alignof(std::uint32_t) == 0,
+    "2D multicast-tree storage must be word aligned");
+static_assert(
+    offsetof(routing_l1_info_t, route_table_2d) % alignof(std::uint32_t) == 0,
+    "2D route-table storage must be word aligned for device reverse-tree loads");
+static_assert(sizeof(routing_l1_info_t::exit_node_table) == MAX_NUM_MESHES);
+static_assert(Routing2DCodec::MAX_AXIS_SIZE <= 0xFFu, "2D mesh dimensions must fit in routing_l1_info_t shape fields");
+static_assert(sizeof(fabric_flat_address_routing_l1_info_t::flat_addr) == FABRIC_FLAT_ADDR_ENTRIES * sizeof(uint64_t));
+
+}  // namespace tt::tt_fabric
 
 #if defined(COMPILE_FOR_ERISC)
 #define ROUTING_PATH_BASE_1D MEM_AERISC_FABRIC_ROUTING_PATH_BASE_1D

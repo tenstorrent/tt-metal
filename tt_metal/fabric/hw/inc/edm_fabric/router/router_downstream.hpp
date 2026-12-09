@@ -20,7 +20,7 @@
 // UDM: packets for this chip go to the fabric's relay, a Tensix kernel that does their NoC work on this chip; to the
 // receiver it is one more downstream (Relay). How forwards use their command buffers: "Forward command buffers" below.
 
-#include "hostdevcommon/fabric_router_runtime_args.h"
+#include "hostdev/fabric_router_runtime_args.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/adapters/fabric_adapter_utils.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_utils.hpp"
 
@@ -646,7 +646,7 @@ __attribute__((noinline)) void open_downstreams(const DownstreamArgs& args) {
     });
 }
 
-// UDM: the relay connection as the runtime args give it (hostdevcommon/fabric_router_runtime_args.h).
+// UDM: the relay connection as the runtime args give it (hostdev/fabric_router_runtime_args.h).
 using RelayArgs = tt::tt_fabric::RouterRelay;
 using NoRelayArgs = tt::tt_fabric::RouterNoRelay;
 

@@ -16,7 +16,7 @@
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 
 #include "impl/context/metal_context.hpp"
 #include "impl/kernels/kernel.hpp"
@@ -113,7 +113,7 @@ void finish_service_kernel(tt_metal::distributed::MeshDevice& mesh_device, const
     }
 }
 
-sabi::Channel inactive_channel_entry(const fabric_connection_info_t& router, uint32_t max_payload) {
+sabi::Channel inactive_channel_entry(const FabricConnectionInfo& router, uint32_t max_payload) {
     sabi::Channel entry{};
     entry.max_payload = tt::round_down(max_payload, sabi::NOC_ALIGNMENT);
     entry.router_x = router.edm_noc_x;
@@ -189,7 +189,8 @@ HostRdmaService::HostRdmaService(
     const uint32_t l1_end = l1_base + static_cast<uint32_t>(hal.get_dev_size(hal_core, unreserved));
     layout_addr_ = tt::align(l1_base, sabi::LAYOUT_ALIGNMENT);
     const uint32_t routing_table_addr = tt::align(layout_addr_ + sizeof(sabi::Layout), sabi::LAYOUT_ALIGNMENT);
-    const uint32_t routing_table_bytes = on_dram ? static_cast<uint32_t>(sizeof(routing_l1_info_t)) : 0;
+    const uint32_t routing_table_bytes =
+        on_dram ? static_cast<uint32_t>(hal.get_fabric_msgs_factory(hal_core).size_of<fabric_msgs::routing_l1_info_t>()) : 0;
     const uint32_t staging_addr = tt::align(routing_table_addr + routing_table_bytes, sabi::LAYOUT_ALIGNMENT);
     const uint32_t staging_stride =
         tt::align(static_cast<uint32_t>(fabric_context.get_fabric_channel_buffer_size_bytes()), sabi::LAYOUT_ALIGNMENT);

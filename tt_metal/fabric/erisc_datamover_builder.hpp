@@ -12,8 +12,8 @@
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
-#include <hostdevcommon/fabric_common.h>
-#include <hostdevcommon/fabric_router_shape.h>
+#include "hostdev/fabric_common.h"
+#include "hostdev/fabric_router_shape.h"
 #include <optional>
 #include <cstdint>
 #include <vector>
@@ -159,7 +159,7 @@ struct FabricEriscDatamoverConfig {
     static constexpr std::size_t eth_channel_sync_size = 16;
     std::size_t handshake_addr = 0;
     std::size_t inter_domain_ctrl_address = 0;
-    // the control block's size, from the HAL (fabric_telemetry::InterDomainRouterControl); 0 without inter-domain
+    // the control block's size, from the HAL (fabric_msgs::InterDomainRouterControl); 0 without inter-domain
     std::size_t inter_domain_ctrl_size = 0;
     std::size_t edm_channel_ack_addr = 0;
     std::size_t termination_signal_address = 0;  // pad extra bytes to match old EDM so handshake logic will still work
@@ -503,7 +503,7 @@ public:
     // Helper for `get_compile_time_args`
     void get_telemetry_compile_time_args(uint32_t risc_id, std::unordered_map<std::string, uint32_t>& named_args) const;
 
-    // The router's shape (hostdevcommon/fabric_router_shape.h): get_compile_time_args emits it as args, the kernel
+    // The router's shape (hostdev/fabric_router_shape.h): get_compile_time_args emits it as args, the kernel
     // reads it back from them, and it sizes the router's runtime args.
     [[nodiscard]] RouterShape get_router_shape() const;
 

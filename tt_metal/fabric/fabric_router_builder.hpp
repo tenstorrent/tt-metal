@@ -8,7 +8,7 @@
 #include <optional>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>               // RoutingDirection
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>         // Topology
-#include <hostdevcommon/fabric_common.h>                                // chan_id_t
+#include "hostdev/fabric_common.h"                                // chan_id_t
 #include "tt_metal/fabric/builder/fabric_master_router_selection.hpp"   // MasterRouterCandidate
 #include "tt_metal/fabric/builder/protected_domain_effect.hpp"          // ChipRoutingFacts
 #include "tt_metal/fabric/builder/router_channel_layouts.hpp"

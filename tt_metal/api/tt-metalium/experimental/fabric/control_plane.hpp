@@ -18,7 +18,7 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/fabric/link_health.hpp>
-#include <hostdevcommon/fabric_common.h>
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/vocabulary/device_types.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
@@ -85,6 +85,21 @@ enum class MeshScope {
 // port_id on each side. Only physical facts are carried: the cable's connection_hash (its
 // symmetric identity, equal on both endpoint meshes), the exit chip on the sending mesh, and
 // the resolved peer FabricNodeId on the destination mesh.
+// A fabric router sender channel's connection details, as a worker connects to it (the host's form of the L1
+// fabric_connection_info_t a worker reads: hostdev/fabric_msgs.h)
+struct FabricConnectionInfo {
+    uint32_t edm_buffer_base_addr = 0;
+    uint32_t edm_connection_handshake_addr = 0;
+    uint32_t edm_worker_location_info_addr = 0;
+    uint32_t buffer_index_semaphore_id = 0;
+    uint16_t buffer_size_bytes = 0;
+    uint8_t edm_direction = 0;
+    uint8_t edm_noc_x = 0;
+    uint8_t edm_noc_y = 0;
+    uint8_t num_buffers_per_channel = 0;
+    uint16_t worker_free_slots_stream_id = 0;
+};
+
 struct PortDescriptor {
     std::size_t connection_hash = 0;
     ChipId src_chip = 0;
@@ -297,10 +312,10 @@ public:
 
     RoutingDirection eth_direction_to_routing_direction(eth_chan_directions direction) const;
 
-    tt::tt_fabric::fabric_connection_info_t get_host_rdma_connection_info(
+    FabricConnectionInfo get_host_rdma_connection_info(
         FabricNodeId fabric_node_id, chan_id_t eth_chan) const;
     // edm_direction left unset
-    tt::tt_fabric::fabric_connection_info_t get_router_connection_info(
+    FabricConnectionInfo get_router_connection_info(
         FabricNodeId fabric_node_id, chan_id_t eth_chan, uint32_t sender_channel) const;
 
     // Return ethernet channels on a chip that face external meshes (inter-mesh exit nodes)
@@ -495,9 +510,17 @@ private:
         intra_mesh_routing_tables_;  // table that will be written to each ethernet core
     std::map<FabricNodeId, std::vector<std::vector<chan_id_t>>>
         inter_mesh_routing_tables_;  // table that will be written to each ethernet core
-    // Fabric-over-NOC architectures: pre-built routing structs keyed by physical chip id.
+    // Fabric-over-NOC architectures: a chip's flat-address routing table (fabric_flat_address_routing_l1_info_t,
+    // written through the HAL): flat_addr[fabric_flat_addr_index(mesh, device, noc_x, noc_y)] is the 64-bit flat
+    // address of that core at offset 0.
+    struct FabricFlatAddressRoutingTable {
+        uint16_t my_mesh_id = 0;
+        uint16_t my_device_id = 0;
+        std::vector<uint64_t> flat_addr;
+    };
+    // Pre-built routing tables keyed by physical chip id.
     // Populated by configure_routing_tables_for_fabric_flat_address() during discovery phase.
-    std::map<uint32_t, tt::tt_fabric::fabric_flat_address_routing_l1_info_t> fabric_flat_address_routing_tables_;
+    std::map<uint32_t, FabricFlatAddressRoutingTable> fabric_flat_address_routing_tables_;
     // Store the logical direction assigned to each exit node (an exit node is fully specified by
     // a FabricNodeId and logical channel id)
     std::map<FabricNodeId, std::unordered_map<chan_id_t, RoutingDirection>> exit_node_directions_;
@@ -598,11 +621,12 @@ private:
     // Takes RoutingTableGenerator table and converts to routing tables for each ethernet port
     void convert_fabric_routing_table_to_chip_routing_table();
 
-    using Routing2DActionVectors = std::array<std::uint8_t, Routing2DCodec::ACTION_VECTOR_CAPACITY_BYTES>;
+    // the 2D route table's action vectors (Routing2DCodec::ACTION_VECTOR_CAPACITY_BYTES bytes)
+    using Routing2DActionVectors = std::vector<std::uint8_t>;
 
     void write_routing_tables_for_fabric_flat_address_() const;
     void write_routing_tables_for_fabric_ethernet_() const;
-    tt::tt_fabric::fabric_flat_address_routing_l1_info_t init_fabric_flat_address_routing_table_(
+    FabricFlatAddressRoutingTable init_fabric_flat_address_routing_table_(
         const FabricNodeId& src_node) const;
     void write_routing_tables_to_eth_cores(MeshId mesh_id, ChipId chip_id) const;
     void write_routing_info_to_devices(
@@ -614,7 +638,10 @@ private:
         const Routing2DActionVectors* action_vectors_2d) const;
     void write_fabric_connections_to_tensix_cores(MeshId mesh_id, ChipId chip_id) const;
     // Helper functions to compute and embed routing path tables
-    void compute_and_embed_1d_routing_path_table(MeshId mesh_id, routing_l1_info_t& routing_info) const;
+    // A routing_l1_info_t and a tensix_fabric_connections_l1_info_t, through the HAL's views (control_plane.cpp)
+    struct RoutingTableL1;
+    struct TensixConnectionsL1;
+    void compute_and_embed_1d_routing_path_table(MeshId mesh_id, RoutingTableL1& routing_info) const;
     Routing2DActionVectors compute_2d_routing_action_vectors(
         MeshId mesh_id, const MeshShape& mesh_shape, const RoutingTable& intra_mesh_routing_table) const;
     void compute_and_embed_2d_routing_path_table(
@@ -623,21 +650,21 @@ private:
         const MeshShape& mesh_shape,
         const Routing2DActionVectors& action_vectors,
         const RoutingTable& inter_mesh_routing_table,
-        routing_l1_info_t& routing_info) const;
+        RoutingTableL1& routing_info) const;
 
     // Helper to populate fabric connection info for both router and mux configurations
     void populate_fabric_connection_info(
-        tt::tt_fabric::fabric_connection_info_t& worker_connection_info,
-        tt::tt_fabric::fabric_connection_info_t& dispatcher_connection_info,
-        tt::tt_fabric::fabric_connection_info_t& tensix_connection_info,
+        FabricConnectionInfo& worker_connection_info,
+        FabricConnectionInfo& dispatcher_connection_info,
+        FabricConnectionInfo& tensix_connection_info,
         ChipId physical_chip_id,
         chan_id_t eth_channel_id) const;
 
     // UDM-specific helper to write per-worker connection info to each worker core's L1
     void write_udm_fabric_connections_to_tensix_cores(
         ChipId physical_chip_id,
-        const tt::tt_fabric::tensix_fabric_connections_l1_info_t& fabric_mux_connections,
-        const tt::tt_fabric::tensix_fabric_connections_l1_info_t& fabric_dispatcher_connections) const;
+        const TensixConnectionsL1& fabric_mux_connections,
+        const TensixConnectionsL1& fabric_dispatcher_connections) const;
 
     void assign_direction_to_fabric_eth_chan(
         const FabricNodeId& fabric_node_id, chan_id_t chan_id, RoutingDirection direction);

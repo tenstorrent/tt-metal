@@ -56,7 +56,7 @@
 #include "tt_metal/impl/context/metal_context.hpp"
 #include "tt_metal/llrt/rtoptions.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 
 #include <tt-umd/types/core_coordinates.hpp>
 

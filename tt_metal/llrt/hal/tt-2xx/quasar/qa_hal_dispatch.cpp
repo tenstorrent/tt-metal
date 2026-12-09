@@ -5,7 +5,7 @@
 #define COMPILE_FOR_DISPATCH_ENGINE 1
 #define HAL_BUILD tt::tt_metal::quasar::dispatch
 #include "hostdev/dev_msgs.h"
-#include "hostdevcommon/fabric_telemetry_msgs.h"
+#include "hostdev/fabric_msgs.h"
 #include "hostdev/realtime_profiler_msgs.h"
 using namespace tt::tt_metal::quasar::dispatch;
 
@@ -30,8 +30,8 @@ namespace dispatch_dev_msgs {
 #include "hal/generated/dev_msgs_impl.hpp"
 }
 
-namespace dispatch_fabric_telemetry {
-#include "hal/generated/fabric_telemetry_impl.hpp"
+namespace dispatch_fabric_msgs {
+#include "hal/generated/fabric_msgs_impl.hpp"
 }
 
 namespace dispatch_realtime_profiler_msgs {
@@ -157,7 +157,7 @@ HalCoreInfoType create_dispatch_mem_map(IpVariant variant) {
         /*supports_dfbs=*/true,
         /*supports_receiving_multicast_cmds=*/false,
         dispatch_dev_msgs::create_factory(),
-        dispatch_fabric_telemetry::create_factory(),
+        dispatch_fabric_msgs::create_factory(),
         dispatch_realtime_profiler_msgs::create_factory());
 }
 

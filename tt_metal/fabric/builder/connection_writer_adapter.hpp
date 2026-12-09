@@ -8,7 +8,7 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
 #include "tt_metal/fabric/builder/router_runtime_args.hpp"
-#include "tt_metal/hostdevcommon/api/hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include <unordered_set>
 #include <vector>
 

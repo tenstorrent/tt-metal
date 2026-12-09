@@ -24,7 +24,7 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_stream_regs.hpp"
 
 #include "tt_metal/fabric/hw/inc/edm_fabric/datastructures/outbound_channel.hpp"
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/router_data_cache.hpp"
 
 namespace tt::tt_fabric {

@@ -29,7 +29,7 @@
 #include "tt_memory.h"
 #include "hostdev/debug_ring_buffer_common.h"
 #include "hal/generated/dev_msgs.hpp"                // IWYU pragma: export
-#include "hal/generated/fabric_telemetry.hpp"        // IWYU pragma: export
+#include "hal/generated/fabric_msgs.hpp"        // IWYU pragma: export
 #include "hal/generated/realtime_profiler_msgs.hpp"  // IWYU pragma: export
 
 #include <tt_stl/overloaded.hpp>
@@ -253,7 +253,7 @@ private:
     bool supports_dfbs_ = false;
     bool supports_receiving_multicast_cmds_ = false;
     dev_msgs::Factory dev_msgs_factory_;
-    tt::tt_fabric::fabric_telemetry::Factory fabric_telemetry_factory_;
+    tt::tt_fabric::fabric_msgs::Factory fabric_msgs_factory_;
     realtime_profiler_msgs::Factory realtime_profiler_msgs_factory_;
 
 public:
@@ -270,7 +270,7 @@ public:
         bool supports_dfbs,
         bool supports_receiving_multicast_cmds,
         dev_msgs::Factory dev_msgs_factory,
-        tt::tt_fabric::fabric_telemetry::Factory fabric_telemetry_factory,
+        tt::tt_fabric::fabric_msgs::Factory fabric_msgs_factory,
         realtime_profiler_msgs::Factory realtime_profiler_msgs_factory,
         std::vector<uint32_t> eth_debug_regs = {},
         std::vector<uint32_t> tensix_debug_regs = {}) :
@@ -288,7 +288,7 @@ public:
         supports_dfbs_(supports_dfbs),
         supports_receiving_multicast_cmds_(supports_receiving_multicast_cmds),
         dev_msgs_factory_(dev_msgs_factory),
-        fabric_telemetry_factory_(fabric_telemetry_factory),
+        fabric_msgs_factory_(fabric_msgs_factory),
         realtime_profiler_msgs_factory_(realtime_profiler_msgs_factory) {}
 
     DeviceAddr get_dev_addr(HalL1MemAddrType addr_type) const;
@@ -301,7 +301,7 @@ public:
     const std::string& get_processor_class_name(uint32_t processor_index, bool is_abbreviated) const;
     uint32_t get_processor_class_num_fw_binaries(uint32_t processor_class_idx) const;
     const dev_msgs::Factory& get_dev_msgs_factory() const;
-    const tt::tt_fabric::fabric_telemetry::Factory& get_fabric_telemetry_factory() const;
+    const tt::tt_fabric::fabric_msgs::Factory& get_fabric_msgs_factory() const;
     const realtime_profiler_msgs::Factory& get_realtime_profiler_msgs_factory() const;
 
     const std::vector<std::vector<HalJitBuildConfig>>& processor_classes() const { return processor_classes_; }
@@ -361,8 +361,8 @@ inline const HalJitBuildConfig& HalCoreInfoType::get_jit_build_config(
 
 inline const dev_msgs::Factory& HalCoreInfoType::get_dev_msgs_factory() const { return this->dev_msgs_factory_; }
 
-inline const tt::tt_fabric::fabric_telemetry::Factory& HalCoreInfoType::get_fabric_telemetry_factory() const {
-    return this->fabric_telemetry_factory_;
+inline const tt::tt_fabric::fabric_msgs::Factory& HalCoreInfoType::get_fabric_msgs_factory() const {
+    return this->fabric_msgs_factory_;
 }
 
 inline const realtime_profiler_msgs::Factory& HalCoreInfoType::get_realtime_profiler_msgs_factory() const {
@@ -782,11 +782,11 @@ public:
         return this->core_info_[index].get_dev_msgs_factory();
     }
 
-    const tt::tt_fabric::fabric_telemetry::Factory& get_fabric_telemetry_factory(
+    const tt::tt_fabric::fabric_msgs::Factory& get_fabric_msgs_factory(
         HalProgrammableCoreType programmable_core_type) const {
         TT_ASSERT(programmable_core_type == HalProgrammableCoreType::ACTIVE_ETH);
         auto index = get_programmable_core_type_index(programmable_core_type);
-        return this->core_info_[index].get_fabric_telemetry_factory();
+        return this->core_info_[index].get_fabric_msgs_factory();
     }
 
     const realtime_profiler_msgs::Factory& get_realtime_profiler_msgs_factory(

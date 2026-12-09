@@ -260,7 +260,12 @@ set(HW_JIT_API_HEADERS
     inc/hostdev/l1_ecc_halt_constants.h
     inc/hostdev/rta_constants.h
     inc/hostdev/socket.h
+    inc/hostdev/fabric_common.h
     inc/hostdev/fabric_edm_packet_header.hpp
+    inc/hostdev/fabric_msgs.h
+    inc/hostdev/fabric_mux_v2_common.h
+    inc/hostdev/fabric_router_runtime_args.h
+    inc/hostdev/fabric_router_shape.h
     inc/hostdev/fabric_routing_path_interface.h
     inc/internal/hw_thread.h
     inc/internal/profiler/capture_hold_back.hpp

@@ -7,7 +7,7 @@
 
 #include <tt-metalium/utils/math.hpp>
 #include "hostdev/dev_msgs.h"
-#include "hostdevcommon/fabric_telemetry_msgs.h"
+#include "hostdev/fabric_msgs.h"
 #include "hostdev/realtime_profiler_msgs.h"
 using namespace tt::tt_metal::blackhole::dram;
 
@@ -29,8 +29,8 @@ namespace dram_dev_msgs {
 #include "hal/generated/dev_msgs_impl.hpp"
 }
 
-namespace dram_fabric_telemetry {
-#include "hal/generated/fabric_telemetry_impl.hpp"
+namespace dram_fabric_msgs {
+#include "hal/generated/fabric_msgs_impl.hpp"
 }
 
 namespace dram_realtime_profiler_msgs {
@@ -126,7 +126,7 @@ HalCoreInfoType create_dram_mem_map() {
         false /*supports_dfbs*/,
         false /*supports_receiving_multicast_cmds*/,
         dram_dev_msgs::create_factory(),
-        dram_fabric_telemetry::create_factory(),
+        dram_fabric_msgs::create_factory(),
         dram_realtime_profiler_msgs::create_factory()};
 }
 

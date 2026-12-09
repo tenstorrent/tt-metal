@@ -12,7 +12,7 @@
 #include <span>
 #include <vector>
 
-#include <hostdevcommon/fabric_router_runtime_args.h>
+#include "hostdev/fabric_router_runtime_args.h"
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"

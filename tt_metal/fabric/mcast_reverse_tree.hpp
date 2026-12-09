@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <optional>
 #include <string>
 #include <vector>
@@ -12,7 +13,7 @@
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 
 #include "axis_route_topology.hpp"
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 
 namespace tt::tt_fabric {
 
@@ -120,8 +121,15 @@ bool embed_mcast_reverse_trees(
     std::uint8_t* mcast_trees,
     std::string* failure = nullptr);
 
-// This chip's route table for a 2D mesh over the same chips with every axis a line: dimension-order routes
-// that never take a wrap or an express chord.
-route_table_2d_t line_route_table_2d(const MeshGraph& mesh_graph, MeshId mesh_id, int my_y, int my_x);
+// Fills this chip's route table for a 2D mesh over the same chips with every axis a line: dimension-order routes that
+// never take a wrap or an express chord. `action_vectors` and `mcast_trees` are a route_table_2d_t's two regions
+// (Routing2DCodec::ACTION_VECTOR_CAPACITY_BYTES and MCAST_TREE_CAPACITY_BYTES bytes; on the host, the HAL view's).
+void line_route_table_2d(
+    const MeshGraph& mesh_graph,
+    MeshId mesh_id,
+    int my_y,
+    int my_x,
+    std::span<std::uint8_t> action_vectors,
+    std::span<std::uint8_t> mcast_trees);
 
 }  // namespace tt::tt_fabric

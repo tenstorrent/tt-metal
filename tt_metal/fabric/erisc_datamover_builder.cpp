@@ -38,6 +38,7 @@
 #include "tt_metal/fabric/builder/connection_writer_adapter.hpp"
 #include "tt_metal/fabric/builder/fabric_master_router_selection.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
+#include "tt_metal/fabric/fabric_connection_l1.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/llrt/hal.hpp"
 
@@ -422,8 +423,8 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(const FabricContext& fabr
             "inter-domain fabric needs two-ERISC routers (Blackhole, 2-ERISC mode on)");
         this->inter_domain_ctrl_address = next_l1_addr;
         this->inter_domain_ctrl_size =
-            hal.get_fabric_telemetry_factory(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH)
-                .size_of<fabric_telemetry::InterDomainRouterControl>();
+            hal.get_fabric_msgs_factory(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH)
+                .size_of<fabric_msgs::InterDomainRouterControl>();
         next_l1_addr += tt::align(this->inter_domain_ctrl_size, eth_word_l1_alignment);
     }
 
@@ -754,37 +755,41 @@ void append_worker_to_fabric_edm_sender_rt_args(
                                 .y;
 
     // copy "only" connections[eth_channel] to L1, not the whole tensix_fabric_connections_l1_info_t
-    // because this function is called several times for same device which overwrites info written by previous calls
-    tt::tt_fabric::tensix_fabric_connections_l1_info_t fabric_connections = {};
-    auto& connection_info = fabric_connections.read_only[eth_channel];
-    connection_info.edm_direction = connection.edm_direction;
-    connection_info.edm_noc_x = connection.edm_noc_x;
-    connection_info.edm_noc_y = connection.edm_noc_y;
-    connection_info.edm_buffer_base_addr = connection.edm_buffer_base_addr;
-    connection_info.num_buffers_per_channel = connection.num_buffers_per_channel;
-    connection_info.edm_connection_handshake_addr = connection.edm_connection_handshake_addr;
-    connection_info.edm_worker_location_info_addr = connection.edm_worker_location_info_addr;
-    connection_info.buffer_size_bytes = connection.buffer_size_bytes;
-    connection_info.buffer_index_semaphore_id = connection.buffer_index_semaphore_id;
+    // because this function is called several times for same device which overwrites info written by previous calls.
+    // The layouts are the HAL's (hostdev/fabric_msgs.h).
+    const auto& layout = hal.get_fabric_msgs_factory(tt_metal::HalProgrammableCoreType::TENSIX);
+    using Connections = fabric_msgs::tensix_fabric_connections_l1_info_t;
+    auto fabric_connections = layout.create<Connections>();
+    const auto connection_info = fabric_connections.view().read_only()[eth_channel];
+    FabricConnectionInfo info;
+    info.edm_direction = connection.edm_direction;
+    info.edm_noc_x = connection.edm_noc_x;
+    info.edm_noc_y = connection.edm_noc_y;
+    info.edm_buffer_base_addr = connection.edm_buffer_base_addr;
+    info.num_buffers_per_channel = connection.num_buffers_per_channel;
+    info.edm_connection_handshake_addr = connection.edm_connection_handshake_addr;
+    info.edm_worker_location_info_addr = connection.edm_worker_location_info_addr;
+    info.buffer_size_bytes = connection.buffer_size_bytes;
+    info.buffer_index_semaphore_id = connection.buffer_index_semaphore_id;
     // This non-device-init path is the local worker-style VC0 contract, so preserve the
     // sender-channel-0 free-slots stream id when rewriting the entry. The router's stream assignment
     // pins the VC0 free-slots base to the same constant.
-    connection_info.worker_free_slots_stream_id = connection_interface::sender_channel_0_free_slots_stream_id;
+    info.worker_free_slots_stream_id = connection_interface::sender_channel_0_free_slots_stream_id;
+    write_connection_info(connection_info, info);
     // NOTE: valid_connections_mask is not copied to L1 from performance reason
     //       because this callstack will be deprecated and not used in WorkerToFabricEdmSenderImpl yet
     //       we want to reduce the number of write_core calls
-    fabric_connections.valid_connections_mask |= (1u << eth_channel);
+    fabric_connections.view().valid_connections_mask() |= (1u << eth_channel);
 
-    size_t connection_offset = offsetof(tt::tt_fabric::tensix_fabric_connections_l1_info_t, read_only) +
-                               (eth_channel * sizeof(tt::tt_fabric::fabric_connection_info_t));
+    const size_t connection_offset = connection_info.data() - fabric_connections.data();
     // Write to Tensix cores
     std::vector<tt::tt_metal::CoreCoord> worker_core_coords = corerange_to_cores(worker_cores, std::nullopt, true);
     for (const auto& logical_core : worker_core_coords) {
         tt::tt_metal::CoreCoord tensix_core =
             cluster.get_virtual_coordinate_from_logical_coordinates(chip_id, logical_core, CoreType::WORKER);
         cluster.write_core(
-            &connection_info,
-            sizeof(tt::tt_fabric::fabric_connection_info_t),
+            connection_info.data(),
+            connection_info.size(),
             tt_cxy_pair(chip_id, tensix_core),
             hal.get_dev_addr(
                 tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS) +

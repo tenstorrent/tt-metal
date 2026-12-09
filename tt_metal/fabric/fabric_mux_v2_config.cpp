@@ -11,7 +11,7 @@
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <hostdevcommon/fabric_mux_v2_common.h>
+#include "hostdev/fabric_mux_v2_common.h"
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 
@@ -131,6 +131,8 @@ FabricMuxV2Config::FabricMuxV2Config(
     auto& metal_env = mesh_device.impl().metal_env();
     const auto& hal = metal_env.get_hal();
     noc_aligned_address_size_bytes_ = hal.get_alignment(tt::tt_metal::HalMemType::L1);
+    // the mux's shared blocks' layouts (hostdev/fabric_msgs.h, through the HAL)
+    const auto& layout = hal.get_fabric_msgs_factory(tt::tt_metal::HalProgrammableCoreType::TENSIX);
     per_channel_scalar_region_stride_bytes_ = noc_aligned_address_size_bytes_;
 
     const size_t max_channel_buffer_size_bytes =
@@ -171,7 +173,8 @@ FabricMuxV2Config::FabricMuxV2Config(
 
     current_address = align_up(current_address, noc_aligned_address_size_bytes_);
     const size_t shared_ring_region_size_bytes =
-        sizeof(FabricMuxV2SharedTridRingHeader) + (trid_ring_capacity_ * sizeof(FabricMuxV2SharedTridRingEntry));
+        layout.size_of<fabric_msgs::FabricMuxV2SharedTridRingHeader>() +
+        (trid_ring_capacity_ * sizeof(FabricMuxV2SharedTridRingEntry));
     shared_ring_region_ = MemoryRegion(current_address, shared_ring_region_size_bytes, 1);
     current_address = shared_ring_region_.get_end_address();
 
@@ -181,7 +184,8 @@ FabricMuxV2Config::FabricMuxV2Config(
     current_address = channel_region_.get_end_address();
 
     current_address = align_up(current_address, noc_aligned_address_size_bytes_);
-    shared_control_region_ = MemoryRegion(current_address, sizeof(FabricMuxV2SharedControlBlock), 1);
+    shared_control_region_ =
+        MemoryRegion(current_address, layout.size_of<fabric_msgs::FabricMuxV2SharedControlBlock>(), 1);
     current_address = shared_control_region_.get_end_address();
 
     // Per-channel L1 scratch for BH spoofed posted credit notifies with flush disabled.

@@ -9,7 +9,7 @@
 #include <tt-metalium/vocabulary/device_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_telemetry.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <hostdevcommon/fabric_common.h>
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 
 // Forward declarations
 namespace tt::umd {

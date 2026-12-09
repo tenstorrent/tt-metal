@@ -36,6 +36,12 @@ using std::vector;
 
 namespace tt::llrt {
 
+using tt::tt_fabric::fabric_msgs::DynamicStatistics;
+
+const uint8_t FabricTelemetrySettings::kAllStatsMask =
+    static_cast<uint8_t>(DynamicStatistics::ROUTER_STATE) | static_cast<uint8_t>(DynamicStatistics::BANDWIDTH) |
+    static_cast<uint8_t>(DynamicStatistics::HEARTBEAT_TX) | static_cast<uint8_t>(DynamicStatistics::HEARTBEAT_RX);
+
 const char* RunTimeDebugFeatureNames[RunTimeDebugFeatureCount] = {
     "DPRINT",
     "READ_DEBUG_DELAY",

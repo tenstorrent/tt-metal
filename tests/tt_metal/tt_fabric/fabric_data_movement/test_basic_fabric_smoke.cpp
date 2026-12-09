@@ -10,7 +10,7 @@
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include <vector>
 #include "tt_metal/fabric/fabric_context.hpp"
 

@@ -31,9 +31,9 @@
 #include "fabric_flat_address_routing_table_generator.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "tools/scaleout/factory_system_descriptor/utils.hpp"
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include "fabric_host_utils.hpp"
-#include "tt_metal/llrt/hal/generated/fabric_telemetry.hpp"
+#include "tt_metal/llrt/hal/generated/fabric_msgs.hpp"
 #include "tt-metalium/mesh/multihost/distributed_context.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
@@ -55,6 +55,8 @@
 #include "tt_metal/fabric/physical_system_discovery.hpp"
 #include "tt_metal/fabric/axis_route_topology.hpp"
 #include "tt_metal/fabric/fsd_host_filter.hpp"
+#include "tt_metal/fabric/compressed_routing_path.hpp"
+#include "tt_metal/fabric/fabric_connection_l1.hpp"
 #include "tt_metal/fabric/mcast_reverse_tree.hpp"
 #include "tt_metal/fabric/routing_2d_table_builder.hpp"
 #include <tt-metalium/experimental/fabric/physical_descriptor_builder.hpp>
@@ -1635,11 +1637,12 @@ bool ControlPlane::fabric_uses_flat_addressing() const {
     return this->cluster_.get().arch() == tt::ARCH::QUASAR && ip_variant == tt::IpVariant::HORIZON;
 }
 
-tt::tt_fabric::fabric_flat_address_routing_l1_info_t ControlPlane::init_fabric_flat_address_routing_table_(
+ControlPlane::FabricFlatAddressRoutingTable ControlPlane::init_fabric_flat_address_routing_table_(
     const FabricNodeId& src_node) const {
-    tt::tt_fabric::fabric_flat_address_routing_l1_info_t routing_table = {};
+    FabricFlatAddressRoutingTable routing_table;
     routing_table.my_mesh_id = *src_node.mesh_id;
     routing_table.my_device_id = src_node.chip_id;
+    routing_table.flat_addr.assign(FABRIC_FLAT_ADDR_ENTRIES, 0);
     return routing_table;
 }
 
@@ -1657,7 +1660,7 @@ void ControlPlane::configure_routing_tables_for_fabric_flat_address() {
             const auto& entry = flat_addr_table[0][src_phys][dst_phys];
             for (uint32_t x = 0; x < tt::tt_fabric::MAX_HORIZON_NOC_X; x++) {
                 for (uint32_t y = 0; y < tt::tt_fabric::MAX_HORIZON_NOC_Y; y++) {
-                    routing_table.flat_addr[0][dst_phys][x][y] = entry.flat_addr[x][y];
+                    routing_table.flat_addr.at(fabric_flat_addr_index(0, dst_phys, x, y)) = entry.flat_addr[x][y];
                 }
             }
         }
@@ -2565,18 +2568,36 @@ static void write_to_all_cores(
     }
 }
 
+// A routing_l1_info_t and a tensix_fabric_connections_l1_info_t, built in host memory through the HAL's views (the
+// L1 layouts are hostdev/fabric_msgs.h's), then written whole
+struct ControlPlane::RoutingTableL1 {
+    fabric_msgs::routing_l1_info_t buffer;
+    fabric_msgs::routing_l1_info_t::View view() { return buffer.view(); }
+};
+
+struct ControlPlane::TensixConnectionsL1 {
+    fabric_msgs::tensix_fabric_connections_l1_info_t buffer;
+    fabric_msgs::tensix_fabric_connections_l1_info_t::View view() { return buffer.view(); }
+};
+
+namespace {
+
+const fabric_msgs::Factory& fabric_msgs_layout(
+    const tt::tt_metal::Hal& hal, tt::tt_metal::HalProgrammableCoreType core_type) {
+    return hal.get_fabric_msgs_factory(core_type);
+}
+
+}  // namespace
+
 // Helper functions to compute and embed routing path tables
-void ControlPlane::compute_and_embed_1d_routing_path_table(MeshId mesh_id, routing_l1_info_t& routing_info) const {
+void ControlPlane::compute_and_embed_1d_routing_path_table(MeshId mesh_id, RoutingTableL1& routing_info) const {
     auto host_rank_id = this->get_local_host_rank_id_binding();
     const auto& local_mesh_chip_id_container = this->topology_mapper_->get_chip_ids(mesh_id, host_rank_id);
     uint16_t num_chips = MAX_CHIPS_LOWLAT_1D < local_mesh_chip_id_container.size()
                              ? MAX_CHIPS_LOWLAT_1D
                              : static_cast<uint16_t>(local_mesh_chip_id_container.size());
 
-    intra_mesh_routing_path_t<1, false> routing_path_1d;
-    routing_path_1d.calculate_chip_to_all_routing_fields(*this, FabricNodeId(mesh_id, 0), num_chips);
-
-    std::memcpy(&routing_info.routing_path_table_1d, &routing_path_1d, sizeof(intra_mesh_routing_path_t<1, false>));
+    fill_1d_routing_path_table(routing_info.view().routing_path_table_1d().paths(), *this, num_chips);
 }
 
 ControlPlane::Routing2DActionVectors ControlPlane::compute_2d_routing_action_vectors(
@@ -2629,7 +2650,7 @@ ControlPlane::Routing2DActionVectors ControlPlane::compute_2d_routing_action_vec
     auto y_action = [&](std::uint32_t cur_y, std::uint32_t dst_y) { return probe(cur_y * x_size, dst_y * x_size); };
     auto x_action = [&](std::uint32_t cur_x, std::uint32_t dst_x) { return probe(cur_x, dst_x); };
 
-    Routing2DActionVectors action_vectors{};
+    Routing2DActionVectors action_vectors(Routing2DCodec::ACTION_VECTOR_CAPACITY_BYTES, 0);
     TT_FATAL(
         pack_2d_route_vectors(action_vectors.data(), action_vectors.size(), y_size, x_size, y_action, x_action),
         "2D route table: mesh {} shape {}x{} contains an off-axis first-hop direction",
@@ -2645,7 +2666,7 @@ void ControlPlane::compute_and_embed_2d_routing_path_table(
     const MeshShape& mesh_shape,
     const Routing2DActionVectors& action_vectors,
     const RoutingTable& inter_mesh_routing_table,
-    routing_l1_info_t& routing_info) const {
+    RoutingTableL1& routing_info) const {
     auto host_rank_id = this->get_local_host_rank_id_binding();
     auto local_mesh_chip_id_container = this->topology_mapper_->get_chip_ids(mesh_id, host_rank_id);
 
@@ -2665,8 +2686,14 @@ void ControlPlane::compute_and_embed_2d_routing_path_table(
 
     // Every chip embeds the mesh-identical unicast vectors and its own multicast trees.
     {
-        route_table_2d_t route_table_2d{};
-        std::memcpy(route_table_2d.action_vectors, action_vectors.data(), sizeof(route_table_2d.action_vectors));
+        auto route_table_2d = routing_info.view().route_table_2d();
+        const auto vectors = route_table_2d.action_vectors();
+        TT_FATAL(
+            vectors.size() == action_vectors.size(),
+            "2D route table: {} action-vector bytes in L1, {} packed",
+            vectors.size(),
+            action_vectors.size());
+        std::copy(action_vectors.begin(), action_vectors.end(), vectors.begin());
 
         // Unicast rows are mesh-identical, but each chip stores reverse trees for its own row and
         // column. Use axis_topology() for its ring-or-line fallback; a missing tree decodes as an
@@ -2706,15 +2733,13 @@ void ControlPlane::compute_and_embed_2d_routing_path_table(
                     *x_topo,
                     static_cast<int>(coord[0]),
                     static_cast<int>(coord[1]),
-                    route_table_2d.mcast_trees,
+                    route_table_2d.mcast_trees().data(),
                     &failure),
                 "mesh {} chip {}: cannot encode 2D multicast: {}",
                 *mesh_id,
                 chip_id,
                 failure);
         }
-
-        std::memcpy(&routing_info.route_table_2d, &route_table_2d, sizeof(route_table_2d_t));
     }
 
     // Build per-dst-mesh exit node table (1 byte per mesh) for this src chip
@@ -2728,7 +2753,9 @@ void ControlPlane::compute_and_embed_2d_routing_path_table(
         auto exit_node = this->routing_table_generator_->get_exit_node_from_mesh_to_mesh(mesh_id, chip_id, dst_mesh_id);
         exit_table[*dst_mesh_id] = static_cast<std::uint8_t>(exit_node.chip_id);
     }
-    std::memcpy(&routing_info.exit_node_table, &exit_table, sizeof(std::uint8_t[MAX_NUM_MESHES]));
+    const auto exit_node_table = routing_info.view().exit_node_table();
+    TT_FATAL(exit_node_table.size() == MAX_NUM_MESHES, "exit node table: {} entries in L1", exit_node_table.size());
+    std::copy_n(exit_table, MAX_NUM_MESHES, exit_node_table.begin());
 }
 
 // Write routing table to Tensix cores' L1 on a specific chip
@@ -2742,122 +2769,121 @@ void ControlPlane::write_routing_info_to_devices(
     FabricNodeId src_fabric_node_id{mesh_id, static_cast<uint32_t>(chip_id)};
     auto physical_chip_id = this->logical_mesh_chip_id_to_physical_chip_id_mapping_.at(src_fabric_node_id);
 
-    routing_l1_info_t routing_info = {};
-    routing_info.state_manager.command = RouterCommand::RUN;
-    routing_info.state_manager.state = RouterState::INITIALIZING;
-    routing_info.my_mesh_id = *mesh_id;
-    routing_info.my_device_id = chip_id;
-    // Use the same global shape passed to the 2D route-table packer. A Galaxy presents as either
-    // 8x4 or 4x8, so a shape from a second source risks transposed coordinates that index
-    // valid-looking but wrong table slots.
-    const bool is_2d_routing_enabled = this->get_fabric_context().is_2D_routing_enabled();
-    if (is_2d_routing_enabled) {
+    // One routing_l1_info_t per core type, each through that core type's HAL layout: every Tensix core, and the idle
+    // and active ethernet cores, read the same table
+    const auto fill_routing_info = [&](RoutingTableL1& routing_info) {
+        auto view = routing_info.view();
+        view.state_manager().command() = fabric_msgs::RouterCommand::RUN;
+        view.state_manager().state() = fabric_msgs::RouterState::INITIALIZING;
+        view.my_mesh_id() = *mesh_id;
+        view.my_device_id() = chip_id;
+        // Use the same global shape passed to the 2D route-table packer. A Galaxy presents as either
+        // 8x4 or 4x8, so a shape from a second source risks transposed coordinates that index
+        // valid-looking but wrong table slots.
+        const bool is_2d_routing_enabled = this->get_fabric_context().is_2D_routing_enabled();
+        if (is_2d_routing_enabled) {
+            TT_FATAL(
+                mesh_shape[0] > 0 && mesh_shape[1] > 0 && mesh_shape[0] <= Routing2DCodec::MAX_AXIS_SIZE &&
+                    mesh_shape[1] <= Routing2DCodec::MAX_AXIS_SIZE,
+                "Mesh {} shape {}x{} cannot be represented in the 2D routing metadata; both axes must be in [1, {}].",
+                *mesh_id,
+                mesh_shape[0],
+                mesh_shape[1],
+                Routing2DCodec::MAX_AXIS_SIZE);
+        }
+        view.my_mesh_coord_y() = chip_id / mesh_shape[1];
+        view.my_mesh_coord_x() = chip_id % mesh_shape[1];
+        if (is_2d_routing_enabled) {
+            view.mesh_y_size() = static_cast<std::uint8_t>(mesh_shape[0]);
+            view.mesh_x_size() = static_cast<std::uint8_t>(mesh_shape[1]);
+        }
+        auto intra_mesh_directions = view.intra_mesh_direction_table().packed_directions();
+        auto inter_mesh_directions = view.inter_mesh_direction_table().packed_directions();
+
+        // Build intra-mesh routing entries (chip-to-chip routing)
         TT_FATAL(
-            mesh_shape[0] > 0 && mesh_shape[1] > 0 && mesh_shape[0] <= Routing2DCodec::MAX_AXIS_SIZE &&
-                mesh_shape[1] <= Routing2DCodec::MAX_AXIS_SIZE,
-            "Mesh {} shape {}x{} cannot be represented in the 2D routing metadata; both axes must be in [1, {}].",
-            *mesh_id,
-            mesh_shape[0],
-            mesh_shape[1],
-            Routing2DCodec::MAX_AXIS_SIZE);
-    }
-    routing_info.my_mesh_coord_y = chip_id / mesh_shape[1];
-    routing_info.my_mesh_coord_x = chip_id % mesh_shape[1];
-    if (is_2d_routing_enabled) {
-        routing_info.mesh_y_size = static_cast<std::uint8_t>(mesh_shape[0]);
-        routing_info.mesh_x_size = static_cast<std::uint8_t>(mesh_shape[1]);
-    }
+            router_intra_mesh_routing_table[*mesh_id][chip_id].size() <= tt::tt_fabric::MAX_MESH_SIZE,
+            "ControlPlane: Intra mesh routing table size exceeds maximum allowed size");
 
-    // Build intra-mesh routing entries (chip-to-chip routing)
-    TT_FATAL(
-        router_intra_mesh_routing_table[*mesh_id][chip_id].size() <= tt::tt_fabric::MAX_MESH_SIZE,
-        "ControlPlane: Intra mesh routing table size exceeds maximum allowed size");
-
-    // Initialize all entries to INVALID_ROUTING_TABLE_ENTRY first
-    for (std::uint32_t i = 0; i < tt::tt_fabric::MAX_MESH_SIZE; i++) {
-        routing_info.intra_mesh_direction_table.set_original_direction(
-            i, static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_ROUTING_TABLE_ENTRY));
-    }
-
-    for (ChipId dst_chip_id = 0; dst_chip_id < router_intra_mesh_routing_table[*mesh_id][chip_id].size();
-         dst_chip_id++) {
-        if (chip_id == dst_chip_id) {
-            routing_info.intra_mesh_direction_table.set_original_direction(
-                dst_chip_id, static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_DIRECTION));
-            continue;
+        // Initialize all entries to INVALID_ROUTING_TABLE_ENTRY first
+        for (std::uint32_t i = 0; i < tt::tt_fabric::MAX_MESH_SIZE; i++) {
+            direction_table::set_original_direction(
+                intra_mesh_directions, 
+                i, static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_ROUTING_TABLE_ENTRY));
         }
-        auto forwarding_direction = router_intra_mesh_routing_table[*mesh_id][chip_id][dst_chip_id];
-        std::uint8_t direction_value =
-            forwarding_direction != RoutingDirection::NONE
-                ? static_cast<std::uint8_t>(this->routing_direction_to_eth_direction(forwarding_direction))
-                : static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_DIRECTION);
-        routing_info.intra_mesh_direction_table.set_original_direction(dst_chip_id, direction_value);
-    }
 
-    // Build inter-mesh routing entries (mesh-to-mesh routing)
-    TT_FATAL(
-        router_inter_mesh_routing_table[*mesh_id][chip_id].size() <= tt::tt_fabric::MAX_NUM_MESHES,
-        "ControlPlane: Inter mesh routing table size exceeds maximum allowed size");
-
-    // Initialize all entries to INVALID_ROUTING_TABLE_ENTRY first
-    for (std::uint32_t i = 0; i < tt::tt_fabric::MAX_NUM_MESHES; i++) {
-        routing_info.inter_mesh_direction_table.set_original_direction(
-            i, static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_ROUTING_TABLE_ENTRY));
-    }
-
-    for (std::uint32_t dst_mesh_id = 0; dst_mesh_id < router_inter_mesh_routing_table[*mesh_id][chip_id].size();
-         dst_mesh_id++) {
-        if (*mesh_id == dst_mesh_id) {
-            routing_info.inter_mesh_direction_table.set_original_direction(
-                dst_mesh_id, static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_DIRECTION));
-            continue;
+        for (ChipId dst_chip_id = 0; dst_chip_id < router_intra_mesh_routing_table[*mesh_id][chip_id].size();
+             dst_chip_id++) {
+            if (chip_id == dst_chip_id) {
+                direction_table::set_original_direction(
+                intra_mesh_directions, 
+                    dst_chip_id, static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_DIRECTION));
+                continue;
+            }
+            auto forwarding_direction = router_intra_mesh_routing_table[*mesh_id][chip_id][dst_chip_id];
+            std::uint8_t direction_value =
+                forwarding_direction != RoutingDirection::NONE
+                    ? static_cast<std::uint8_t>(this->routing_direction_to_eth_direction(forwarding_direction))
+                    : static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_DIRECTION);
+            direction_table::set_original_direction(
+                intra_mesh_directions, dst_chip_id, direction_value);
         }
-        auto forwarding_direction = router_inter_mesh_routing_table[*mesh_id][chip_id][dst_mesh_id];
-        std::uint8_t direction_value =
-            forwarding_direction != RoutingDirection::NONE
-                ? static_cast<std::uint8_t>(this->routing_direction_to_eth_direction(forwarding_direction))
-                : static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_DIRECTION);
-        routing_info.inter_mesh_direction_table.set_original_direction(dst_mesh_id, direction_value);
-    }
 
-    if (is_2d_routing_enabled) {
-        TT_FATAL(action_vectors_2d != nullptr, "Mesh {} is missing its precomputed 2D action vectors", *mesh_id);
-        // Compute and embed 2D routing path table and exit node table (per src chip id)
-        compute_and_embed_2d_routing_path_table(
-            mesh_id, chip_id, mesh_shape, *action_vectors_2d, router_inter_mesh_routing_table, routing_info);
-    } else {
-        // Compute and embed 1D routing path table (independent of src chip id)
-        compute_and_embed_1d_routing_path_table(mesh_id, routing_info);
-    }
+        // Build inter-mesh routing entries (mesh-to-mesh routing)
+        TT_FATAL(
+            router_inter_mesh_routing_table[*mesh_id][chip_id].size() <= tt::tt_fabric::MAX_NUM_MESHES,
+            "ControlPlane: Inter mesh routing table size exceeds maximum allowed size");
 
-    // Finally, write the full routing info to all Tensix cores and mirror to IDLE_ETH routing table
-    write_to_all_cores(
-        *this,
-        this->cluster_,
-        this->hal_,
-        &routing_info,
-        sizeof(routing_info),
-        tt::tt_metal::HalL1MemAddrType::ROUTING_TABLE,
-        physical_chip_id,
-        tt::tt_metal::HalProgrammableCoreType::TENSIX);
-    write_to_all_cores(
-        *this,
-        this->cluster_,
-        this->hal_,
-        &routing_info,
-        sizeof(routing_info),
-        tt::tt_metal::HalL1MemAddrType::ROUTING_TABLE,
-        physical_chip_id,
-        tt::tt_metal::HalProgrammableCoreType::IDLE_ETH);
-    write_to_all_cores(
-        *this,
-        this->cluster_,
-        this->hal_,
-        &routing_info,
-        sizeof(routing_info),
-        tt::tt_metal::HalL1MemAddrType::ROUTING_TABLE,
-        physical_chip_id,
-        tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH);
+        // Initialize all entries to INVALID_ROUTING_TABLE_ENTRY first
+        for (std::uint32_t i = 0; i < tt::tt_fabric::MAX_NUM_MESHES; i++) {
+            direction_table::set_original_direction(
+                inter_mesh_directions, 
+                i, static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_ROUTING_TABLE_ENTRY));
+        }
+
+        for (std::uint32_t dst_mesh_id = 0; dst_mesh_id < router_inter_mesh_routing_table[*mesh_id][chip_id].size();
+             dst_mesh_id++) {
+            if (*mesh_id == dst_mesh_id) {
+                direction_table::set_original_direction(
+                inter_mesh_directions, 
+                    dst_mesh_id, static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_DIRECTION));
+                continue;
+            }
+            auto forwarding_direction = router_inter_mesh_routing_table[*mesh_id][chip_id][dst_mesh_id];
+            std::uint8_t direction_value =
+                forwarding_direction != RoutingDirection::NONE
+                    ? static_cast<std::uint8_t>(this->routing_direction_to_eth_direction(forwarding_direction))
+                    : static_cast<std::uint8_t>(eth_chan_magic_values::INVALID_DIRECTION);
+            direction_table::set_original_direction(
+                inter_mesh_directions, dst_mesh_id, direction_value);
+        }
+
+        if (is_2d_routing_enabled) {
+            TT_FATAL(action_vectors_2d != nullptr, "Mesh {} is missing its precomputed 2D action vectors", *mesh_id);
+            // Compute and embed 2D routing path table and exit node table (per src chip id)
+            compute_and_embed_2d_routing_path_table(
+                mesh_id, chip_id, mesh_shape, *action_vectors_2d, router_inter_mesh_routing_table, routing_info);
+        } else {
+            // Compute and embed 1D routing path table (independent of src chip id)
+            compute_and_embed_1d_routing_path_table(mesh_id, routing_info);
+        }
+    };
+    for (const auto core_type :
+         {tt::tt_metal::HalProgrammableCoreType::TENSIX,
+          tt::tt_metal::HalProgrammableCoreType::IDLE_ETH,
+          tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH}) {
+        RoutingTableL1 routing_info{fabric_msgs_layout(this->hal_, core_type).create<fabric_msgs::routing_l1_info_t>()};
+        fill_routing_info(routing_info);
+        write_to_all_cores(
+            *this,
+            this->cluster_,
+            this->hal_,
+            routing_info.buffer.data(),
+            routing_info.buffer.size(),
+            tt::tt_metal::HalL1MemAddrType::ROUTING_TABLE,
+            physical_chip_id,
+            core_type);
+    }
     this->cluster_.get().l1_barrier(physical_chip_id);
 }
 
@@ -2874,9 +2900,11 @@ void ControlPlane::write_fabric_connections_to_tensix_cores(MeshId mesh_id, Chip
     FabricNodeId src_fabric_node_id{mesh_id, static_cast<uint32_t>(chip_id)};
     auto physical_chip_id = this->logical_mesh_chip_id_to_physical_chip_id_mapping_.at(src_fabric_node_id);
 
-    tt::tt_fabric::tensix_fabric_connections_l1_info_t fabric_worker_connections = {};
-    tt::tt_fabric::tensix_fabric_connections_l1_info_t fabric_dispatcher_connections = {};
-    tt::tt_fabric::tensix_fabric_connections_l1_info_t fabric_tensix_connections = {};
+    const auto& layout = fabric_msgs_layout(this->hal_, tt::tt_metal::HalProgrammableCoreType::TENSIX);
+    TensixConnectionsL1 fabric_worker_connections{layout.create<fabric_msgs::tensix_fabric_connections_l1_info_t>()};
+    TensixConnectionsL1 fabric_dispatcher_connections{
+        layout.create<fabric_msgs::tensix_fabric_connections_l1_info_t>()};
+    TensixConnectionsL1 fabric_tensix_connections{layout.create<fabric_msgs::tensix_fabric_connections_l1_info_t>()};
 
     // Get all physically connected ethernet channels directly from the cluster
     const auto& cluster = this->cluster_.get();
@@ -2887,7 +2915,7 @@ void ControlPlane::write_fabric_connections_to_tensix_cores(MeshId mesh_id, Chip
          this->router_port_directions_to_physical_eth_chan_map_.at(src_fabric_node_id)) {
         for (auto eth_channel_id : eth_chans) {
             eth_chan_directions router_direction = this->routing_direction_to_eth_direction(direction);
-            if (num_eth_endpoint >= tt::tt_fabric::tensix_fabric_connections_l1_info_t::MAX_FABRIC_ENDPOINTS) {
+            if (num_eth_endpoint >= fabric_msgs::MAX_FABRIC_ENDPOINTS) {
                 log_warning(
                     tt::LogFabric,
                     "ControlPlane: Maximum number of fabric endpoints exceeded for M{}D{}, skipping further "
@@ -2898,15 +2926,15 @@ void ControlPlane::write_fabric_connections_to_tensix_cores(MeshId mesh_id, Chip
             }
 
             // Populate connection info for regular fabric connections (for tensix mux cores)
-            auto& worker_connection_info = fabric_worker_connections.read_only[eth_channel_id];
+            FabricConnectionInfo worker_connection_info;
             worker_connection_info.edm_direction = router_direction;
 
             // Populate connection info for dispatcher fabric connections
-            auto& dispatcher_connection_info = fabric_dispatcher_connections.read_only[eth_channel_id];
+            FabricConnectionInfo dispatcher_connection_info;
             dispatcher_connection_info.edm_direction = router_direction;
 
             // Populate connection info for tensix mux connections (for normal worker cores)
-            auto& tensix_connection_info = fabric_tensix_connections.read_only[eth_channel_id];
+            FabricConnectionInfo tensix_connection_info;
             tensix_connection_info.edm_direction = router_direction;
 
             // Use helper function to populate both connection types
@@ -2917,10 +2945,15 @@ void ControlPlane::write_fabric_connections_to_tensix_cores(MeshId mesh_id, Chip
                 physical_chip_id,
                 eth_channel_id);
 
+            write_connection_info(fabric_worker_connections.view().read_only()[eth_channel_id], worker_connection_info);
+            write_connection_info(
+                fabric_dispatcher_connections.view().read_only()[eth_channel_id], dispatcher_connection_info);
+            write_connection_info(fabric_tensix_connections.view().read_only()[eth_channel_id], tensix_connection_info);
+
             // Mark this connection as valid for fabric communication
-            fabric_worker_connections.valid_connections_mask |= (1u << eth_channel_id);
-            fabric_dispatcher_connections.valid_connections_mask |= (1u << eth_channel_id);
-            fabric_tensix_connections.valid_connections_mask |= (1u << eth_channel_id);
+            fabric_worker_connections.view().valid_connections_mask() |= (1u << eth_channel_id);
+            fabric_dispatcher_connections.view().valid_connections_mask() |= (1u << eth_channel_id);
+            fabric_tensix_connections.view().valid_connections_mask() |= (1u << eth_channel_id);
             num_eth_endpoint++;
         }
     }
@@ -2936,10 +2969,10 @@ void ControlPlane::write_fabric_connections_to_tensix_cores(MeshId mesh_id, Chip
             *this,
             this->cluster_,
             this->hal_,
-            &fabric_worker_connections,      // worker_data - goes to mux cores
-            &fabric_dispatcher_connections,  // dispatcher_data - goes to dispatcher cores
-            &fabric_tensix_connections,      // tensix_extension_data - goes to worker cores
-            sizeof(tt::tt_fabric::tensix_fabric_connections_l1_info_t),
+            fabric_worker_connections.buffer.data(),      // worker_data - goes to mux cores
+            fabric_dispatcher_connections.buffer.data(),  // dispatcher_data - goes to dispatcher cores
+            fabric_tensix_connections.buffer.data(),      // tensix_extension_data - goes to worker cores
+            fabric_worker_connections.buffer.size(),
             tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS,
             physical_chip_id);
     }
@@ -3011,18 +3044,18 @@ void ControlPlane::write_fabric_telemetry_to_all_chips(const FabricNodeId& fabri
     auto active_ethernet_cores = this->get_active_ethernet_cores(physical_chip_id);
 
     const auto& factory =
-        this->hal_.get().get_fabric_telemetry_factory(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH);
+        this->hal_.get().get_fabric_msgs_factory(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH);
 
-    auto telemetry = factory.create<::tt::tt_fabric::fabric_telemetry::FabricTelemetryStaticOnly>();
+    auto telemetry = factory.create<::tt::tt_fabric::fabric_msgs::FabricTelemetryStaticOnly>();
     auto telemetry_view = telemetry.view();
     auto static_view = telemetry_view.static_info();
     // Channels without a router keep this block, so it must carry a valid version for readers to trust it.
-    static_view.version() = FABRIC_TELEMETRY_VERSION;
+    static_view.version() = fabric_msgs::FABRIC_TELEMETRY_VERSION;
     static_view.mesh_id() = static_cast<std::uint16_t>(*fabric_node_id.mesh_id);
     static_view.device_id() = static_cast<std::uint8_t>(fabric_node_id.chip_id);
     static_view.direction() = 0;  // TODO: populate from routing direction when available.
     static_view.fabric_config() = static_cast<std::uint16_t>(this->get_fabric_config());
-    static_view.supported_stats() = ::tt::tt_fabric::fabric_telemetry::DynamicStatistics::NONE;
+    static_view.supported_stats() = ::tt::tt_fabric::fabric_msgs::DynamicStatistics::NONE;
 
     std::unordered_set<chan_id_t> fabric_eth_chans;
     for (const auto& [chan_id, _] : this->get_active_fabric_eth_channels(fabric_node_id)) {
@@ -3050,13 +3083,25 @@ void ControlPlane::write_fabric_telemetry_to_all_chips(const FabricNodeId& fabri
 }
 
 void ControlPlane::write_routing_tables_for_fabric_flat_address_() const {
-    for (const auto& [phys_chip_id, info] : this->fabric_flat_address_routing_tables_) {
+    const auto& layout = fabric_msgs_layout(this->hal_, tt::tt_metal::HalProgrammableCoreType::TENSIX);
+    for (const auto& [phys_chip_id, table] : this->fabric_flat_address_routing_tables_) {
+        auto info = layout.create<fabric_msgs::fabric_flat_address_routing_l1_info_t>();
+        auto view = info.view();
+        view.my_mesh_id() = table.my_mesh_id;
+        view.my_device_id() = table.my_device_id;
+        const auto flat_addr = view.flat_addr();
+        TT_FATAL(
+            flat_addr.size() == table.flat_addr.size(),
+            "fabric-over-NoC routing table: {} entries in L1, {} built",
+            flat_addr.size(),
+            table.flat_addr.size());
+        std::copy(table.flat_addr.begin(), table.flat_addr.end(), flat_addr.begin());
         write_to_all_cores(
             *this,
             this->cluster_,
             this->hal_,
-            &info,
-            sizeof(info),
+            info.data(),
+            info.size(),
             tt::tt_metal::HalL1MemAddrType::ROUTING_TABLE,
             phys_chip_id,
             tt::tt_metal::HalProgrammableCoreType::TENSIX);
@@ -3425,7 +3470,7 @@ ControlPlane::get_global_logical_bindings() const {
 
 // Helper function to fill connection info with common fields for fabric router configs
 void fill_connection_info_fields(
-    tt::tt_fabric::fabric_connection_info_t& connection_info,
+    FabricConnectionInfo& connection_info,
     const tt::tt_metal::CoreCoord& virtual_core,
     const FabricEriscDatamoverConfig& config,
     uint32_t sender_channel,
@@ -3449,7 +3494,7 @@ void fill_connection_info_fields(
 
 // Helper function to fill tensix connection info with tensix-specific configuration
 void fill_tensix_connection_info_fields(
-    tt::tt_fabric::fabric_connection_info_t& connection_info,
+    FabricConnectionInfo& connection_info,
     const tt::tt_metal::CoreCoord& mux_core_virtual,
     const tt::tt_fabric::FabricTensixDatamoverConfig& tensix_config,
     uint32_t sender_channel,
@@ -3469,9 +3514,9 @@ void fill_tensix_connection_info_fields(
 }
 
 void ControlPlane::populate_fabric_connection_info(
-    tt::tt_fabric::fabric_connection_info_t& worker_connection_info,
-    tt::tt_fabric::fabric_connection_info_t& dispatcher_connection_info,
-    tt::tt_fabric::fabric_connection_info_t& tensix_connection_info,
+    FabricConnectionInfo& worker_connection_info,
+    FabricConnectionInfo& dispatcher_connection_info,
+    FabricConnectionInfo& tensix_connection_info,
     ChipId physical_chip_id,
     chan_id_t eth_channel_id) const {
     constexpr uint16_t WORKER_FREE_SLOTS_STREAM_ID =
@@ -3520,7 +3565,7 @@ void ControlPlane::populate_fabric_connection_info(
     }
 }
 
-tt::tt_fabric::fabric_connection_info_t ControlPlane::get_router_connection_info(
+FabricConnectionInfo ControlPlane::get_router_connection_info(
     FabricNodeId fabric_node_id, chan_id_t eth_chan, uint32_t sender_channel) const {
     const auto& builder_context = this->get_fabric_context().get_builder_context();
     const auto& vc0 = builder_context.get_router_channel_layout(fabric_node_id, eth_chan).senders[0];
@@ -3531,7 +3576,7 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_router_connection_info
         eth_chan,
         sender_channel);
     const ChipId physical_chip_id = this->get_physical_chip_id_from_fabric_node_id(fabric_node_id);
-    tt::tt_fabric::fabric_connection_info_t info{};
+    FabricConnectionInfo info;
     fill_connection_info_fields(
         info,
         this->cluster_.get().get_virtual_eth_core_from_channel(physical_chip_id, eth_chan),
@@ -3559,7 +3604,7 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_router_connection_info
     return info;
 }
 
-tt::tt_fabric::fabric_connection_info_t ControlPlane::get_host_rdma_connection_info(
+FabricConnectionInfo ControlPlane::get_host_rdma_connection_info(
     FabricNodeId fabric_node_id, chan_id_t eth_chan) const {
     const auto& builder_context = this->get_fabric_context().get_builder_context();
     TT_FATAL(
@@ -3582,11 +3627,12 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_host_rdma_connection_i
 // UDM-specific: write per-worker connection info to each worker core's L1
 void ControlPlane::write_udm_fabric_connections_to_tensix_cores(
     ChipId physical_chip_id,
-    const tt::tt_fabric::tensix_fabric_connections_l1_info_t& fabric_mux_connections,
-    const tt::tt_fabric::tensix_fabric_connections_l1_info_t& fabric_dispatcher_connections) const {
+    const TensixConnectionsL1& fabric_mux_connections,
+    const TensixConnectionsL1& fabric_dispatcher_connections) const {
     const auto& cluster = this->cluster_.get();
     const auto& fabric_context = this->get_fabric_context();
     const auto& tensix_config = fabric_context.get_builder_context().get_tensix_config();
+    const auto& layout = fabric_msgs_layout(this->hal_, tt::tt_metal::HalProgrammableCoreType::TENSIX);
 
     // Get mux and dispatcher cores
     std::unordered_set<tt::tt_metal::CoreCoord> fabric_mux_cores_translated =
@@ -3603,46 +3649,49 @@ void ControlPlane::write_udm_fabric_connections_to_tensix_cores(
         tt::tt_metal::CoreCoord core_coord(tensix_core.x, tensix_core.y);
 
         // Determine core type
-        const void* data_to_write = nullptr;
+        const std::byte* data_to_write = nullptr;
+        std::optional<TensixConnectionsL1> worker_connections;
         if (fabric_mux_cores_translated.contains(core_coord)) {
             // Mux core: write fabric_mux_connections (passed in from caller)
-            data_to_write = &fabric_mux_connections;
+            data_to_write = fabric_mux_connections.buffer.data();
         } else if (dispatch_mux_cores_translated.contains(core_coord)) {
             // Dispatcher core: write fabric_dispatcher_connections (passed in from caller)
-            data_to_write = &fabric_dispatcher_connections;
+            data_to_write = fabric_dispatcher_connections.buffer.data();
         } else {
             // Worker core: build per-worker connection info
-            tt::tt_fabric::tensix_fabric_connections_l1_info_t worker_connections = {};
+            worker_connections.emplace(layout.create<fabric_msgs::tensix_fabric_connections_l1_info_t>());
 
             // Get worker assignment info (tensix core + channel index) with a single lookup
             auto tensix_info = tensix_config.get_worker_tensix_info(physical_chip_id, core_coord);
 
             // Populate worker-specific tensix mux connection for ALL eth channel indices
-            for (auto& connection_info : worker_connections.read_only) {
-                fill_tensix_connection_info_fields(
-                    connection_info,
-                    tensix_info.tensix_core,
-                    tensix_config,
-                    tensix_info.channel_index,
-                    FabricTensixCoreType::MUX);
+            FabricConnectionInfo connection_info;
+            fill_tensix_connection_info_fields(
+                connection_info,
+                tensix_info.tensix_core,
+                tensix_config,
+                tensix_info.channel_index,
+                FabricTensixCoreType::MUX);
+            for (auto entry : worker_connections->view().read_only()) {
+                write_connection_info(entry, connection_info);
             }
 
-            data_to_write = &worker_connections;
+            data_to_write = worker_connections->buffer.data();
         }
 
         // Write to L1
         cluster.write_core(
             data_to_write,
-            sizeof(tt::tt_fabric::tensix_fabric_connections_l1_info_t),
+            fabric_mux_connections.buffer.size(),
             tt_cxy_pair(physical_chip_id, core_coord),
             this->hal_.get().get_dev_addr(
                 tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS));
 
         // Initialize fabric connection sync region (lock=0, initialized=0, connection_storage zeroed)
-        tt::tt_fabric::fabric_connection_sync_t sync_init = {};
+        const auto sync_init = layout.create<fabric_msgs::fabric_connection_sync_t>();
         cluster.write_core(
-            &sync_init,
-            sizeof(sync_init),
+            sync_init.data(),
+            sync_init.size(),
             tt_cxy_pair(physical_chip_id, core_coord),
             this->hal_.get().get_dev_addr(
                 tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::FABRIC_CONNECTION_LOCK));

@@ -14,6 +14,7 @@
 
 #include "erisc_datamover_builder.hpp"
 #include "fabric_builder_context.hpp"
+#include "fabric_connection_l1.hpp"
 #include "fabric_context.hpp"
 #include "impl/context/metal_context.hpp"
 #include "distributed/mesh_device_impl.hpp"
@@ -50,11 +51,11 @@ uint64_t ctrl_addr(const InterDomainPort& port) {
     return addr;
 }
 
-// The router control block's layout, from the HAL (codegen schema: fabric_telemetry_msgs.h)
-using ControlBlock = fabric_telemetry::InterDomainRouterControl;
+// The router control block's layout, from the HAL (codegen schema: hostdev/fabric_msgs.h)
+using ControlBlock = fabric_msgs::InterDomainRouterControl;
 
-const fabric_telemetry::Factory& control_layout(const InterDomainPort& port) {
-    return fabric_context(port).get_hal().get_fabric_telemetry_factory(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH);
+const fabric_msgs::Factory& control_layout(const InterDomainPort& port) {
+    return fabric_context(port).get_hal().get_fabric_msgs_factory(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH);
 }
 
 size_t control_offset(const InterDomainPort& port, ControlBlock::Field field) {
@@ -278,12 +279,17 @@ void append_inter_domain_connection_rt_args(
         cluster.get_virtual_coordinate_from_logical_coordinates(router.chip, worker_core, CoreType::WORKER);
     const uint64_t table = metal(port).hal().get_dev_addr(
         tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS);
+    // the worker's connection-table entry for this channel, through the HAL's layout (hostdev/fabric_msgs.h)
+    const auto& layout = metal(port).hal().get_fabric_msgs_factory(tt::tt_metal::HalProgrammableCoreType::TENSIX);
+    auto connections = layout.create<fabric_msgs::tensix_fabric_connections_l1_info_t>();
+    const auto entry = connections.view().read_only()[port.eth_chan];
+    write_connection_info(entry, info);
     write_and_flush(
         cluster,
-        &info,
-        sizeof(info),
+        entry.data(),
+        entry.size(),
         tt_cxy_pair(router.chip, worker),
-        table + offsetof(tensix_fabric_connections_l1_info_t, read_only) + port.eth_chan * sizeof(info));
+        table + (entry.data() - connections.data()));
 
     const uint32_t teardown = tt::tt_metal::CreateSemaphore(program, {worker_core}, 0);
     const uint32_t buffer_index = tt::tt_metal::CreateSemaphore(program, {worker_core}, 0);

@@ -8,7 +8,7 @@
 #include <string>
 
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
-#include <hostdevcommon/fabric_common.h>                   // chan_id_t
+#include "hostdev/fabric_common.h"                   // chan_id_t
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 
 namespace tt::tt_fabric {

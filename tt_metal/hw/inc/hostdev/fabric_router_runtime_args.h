@@ -33,7 +33,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "hostdevcommon/fabric_router_shape.h"
+#include "hostdev/fabric_router_shape.h"
 
 namespace tt::tt_fabric {
 

@@ -75,7 +75,6 @@ set(FABRIC_SOURCES
     fabric_tensix_builder.cpp
     fabric_tensix_builder_impl.cpp
     fabric_types.cpp
-    compressed_direction_table.cpp
     compressed_routing_path.cpp
     serialization/router_port_directions.cpp
     serialization/physical_system_descriptor_serialization.cpp

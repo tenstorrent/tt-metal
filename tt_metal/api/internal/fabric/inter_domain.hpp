@@ -9,7 +9,8 @@
 #include <optional>
 #include <vector>
 
-#include <hostdevcommon/fabric_common.h>
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include "llrt/hal/generated/fabric_msgs.hpp"  // InterDomainState
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
@@ -20,6 +21,10 @@ class MeshDevice;
 }  // namespace tt::tt_metal::distributed
 
 namespace tt::tt_fabric::internal {
+
+// The router control block's command and state codes (hostdev/fabric_msgs.h, through the HAL)
+using fabric_msgs::InterDomainCommand;
+using fabric_msgs::InterDomainState;
 
 struct InterDomainPort {
     FabricNodeId node{MeshId{0}, 0};

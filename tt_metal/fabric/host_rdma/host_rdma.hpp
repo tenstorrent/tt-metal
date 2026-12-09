@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include <hostdevcommon/fabric_common.h>  // chan_id_t
+#include "hostdev/fabric_common.h"  // chan_id_t
 #include "tt_metal/fabric/hw/inc/edm_fabric/host_rdma_service_abi.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
@@ -86,7 +86,7 @@ private:
     struct Channel {
         uint32_t entry = 0;
         chan_id_t eth_chan = 0;
-        fabric_connection_info_t router;
+        FabricConnectionInfo router;
         uint32_t produced = 0;
         uint32_t consumed_as_last_read = 0;
     };

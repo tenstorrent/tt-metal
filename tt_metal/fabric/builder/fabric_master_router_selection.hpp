@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <span>
 
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 
 namespace tt::tt_fabric {
 

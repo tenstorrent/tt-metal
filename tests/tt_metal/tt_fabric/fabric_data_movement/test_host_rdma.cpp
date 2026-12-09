@@ -12,6 +12,7 @@
 #include <optional>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
@@ -191,8 +192,13 @@ protected:
         size_t routers = 0;
         for (const auto& chip : chips_) {
             const auto any_worker = devices_map_.at(chip.chip)->worker_core_from_logical_core({2, 2});
-            tt::tt_fabric::tensix_fabric_connections_l1_info_t table{};
-            cluster.read_core(&table, sizeof(table), tt_cxy_pair(chip.chip, any_worker), table_addr);
+            // the worker's connection table, through the HAL's layout (hostdev/fabric_msgs.h)
+            auto table_buffer = context.hal()
+                                    .get_fabric_msgs_factory(tt::tt_metal::HalProgrammableCoreType::TENSIX)
+                                    .create<tt::tt_fabric::fabric_msgs::tensix_fabric_connections_l1_info_t>();
+            cluster.read_core(
+                table_buffer.data(), table_buffer.size(), tt_cxy_pair(chip.chip, any_worker), table_addr);
+            const auto table = std::as_const(table_buffer).view();
             uint32_t routing_planes = 0;
             for (const auto direction :
                  {RoutingDirection::N, RoutingDirection::E, RoutingDirection::S, RoutingDirection::W}) {
@@ -204,24 +210,24 @@ protected:
                 for (const chan_id_t eth_chan : eth_chans) {
                     routing_planes++;
                     const auto host_rdma = control_plane.get_host_rdma_connection_info(chip.node, eth_chan);
-                    ASSERT_NE((table.valid_connections_mask >> eth_chan) & 1u, 0u)
+                    ASSERT_NE((table.valid_connections_mask() >> eth_chan) & 1u, 0u)
                         << "chip " << chip.chip << " eth chan " << eth_chan << " has no worker connection";
-                    const auto& entry = table.read_only[eth_chan];
+                    const auto entry = table.read_only()[eth_chan];
                     EXPECT_EQ(
-                        entry.edm_worker_location_info_addr,
+                        entry.edm_worker_location_info_addr(),
                         edm_config.sender_channels_worker_conn_info_base_address[0]);
                     EXPECT_EQ(
-                        entry.edm_connection_handshake_addr,
+                        entry.edm_connection_handshake_addr(),
                         edm_config.sender_channels_connection_semaphore_address[0]);
-                    EXPECT_NE(entry.edm_worker_location_info_addr, host_rdma.edm_worker_location_info_addr);
-                    EXPECT_NE(entry.edm_connection_handshake_addr, host_rdma.edm_connection_handshake_addr);
-                    EXPECT_NE(entry.buffer_index_semaphore_id, host_rdma.buffer_index_semaphore_id);
-                    EXPECT_NE(entry.edm_buffer_base_addr, host_rdma.edm_buffer_base_addr);
-                    EXPECT_NE(entry.worker_free_slots_stream_id, host_rdma.worker_free_slots_stream_id);
+                    EXPECT_NE(entry.edm_worker_location_info_addr(), host_rdma.edm_worker_location_info_addr);
+                    EXPECT_NE(entry.edm_connection_handshake_addr(), host_rdma.edm_connection_handshake_addr);
+                    EXPECT_NE(entry.buffer_index_semaphore_id(), host_rdma.buffer_index_semaphore_id);
+                    EXPECT_NE(entry.edm_buffer_base_addr(), host_rdma.edm_buffer_base_addr);
+                    EXPECT_NE(entry.worker_free_slots_stream_id(), host_rdma.worker_free_slots_stream_id);
                     routers++;
                 }
             }
-            EXPECT_EQ(static_cast<uint32_t>(std::popcount(table.valid_connections_mask)), routing_planes)
+            EXPECT_EQ(static_cast<uint32_t>(std::popcount(table.valid_connections_mask())), routing_planes)
                 << "chip " << chip.chip << ": worker connections, one per routing plane";
         }
         log_info(tt::LogTest, "host_rdma: {} routers, one worker sender channel each", routers);

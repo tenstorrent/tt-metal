@@ -11,7 +11,7 @@
 #include <set>
 #include <vector>
 
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 
 namespace tt::tt_fabric {

@@ -12,7 +12,7 @@
 #include <limits>
 
 #include "api/debug/assert.h"
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/named_types.hpp"
 
 #include "api/alignment.h"

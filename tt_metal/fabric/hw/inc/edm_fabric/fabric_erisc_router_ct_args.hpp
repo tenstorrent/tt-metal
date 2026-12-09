@@ -6,15 +6,15 @@
 
 #include "api/compile_time_args.h"
 #include "api/dataflow/dataflow_api.h"
-#include "hostdevcommon/fabric_common.h"
-#include "hostdevcommon/fabric_router_shape.h"
+#include "hostdev/fabric_common.h"
+#include "hostdev/fabric_router_shape.h"
 
 #include "tt_metal/fabric/hw/inc/edm_fabric/compile_time_arg_tmp.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_trimming.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/fabric_bandwidth_telemetry.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/fabric_code_profiling.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_static_channels_ct_args.hpp"
-#include "hostdevcommon/fabric_telemetry_msgs.h"
+#include "hostdev/fabric_msgs.h"
 #include "api/alignment.h"
 
 #include <array>
@@ -33,7 +33,7 @@ constexpr bool has_named_ct_arg(std::string_view name) {
 }
 #define NAMED_CT_ARG_OR(name, fallback) (has_named_ct_arg(name) ? NAMED_CT_ARG(name) : (fallback))
 
-// The router's shape (hostdevcommon/fabric_router_shape.h).
+// The router's shape (hostdev/fabric_router_shape.h).
 constexpr tt::tt_fabric::RouterShape router_shape = tt::tt_fabric::read_router_shape(
     [](std::string_view name) constexpr { return get_named_ct_arg(name); },
     [](std::string_view name) constexpr { return has_named_ct_arg(name); });

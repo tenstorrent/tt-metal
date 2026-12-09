@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <vector>
 
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include "tt_metal/fabric/fabric_telemetry_converter.hpp"
 
 #include "tt_metal/api/tt-metalium/experimental/fabric/control_plane.hpp"
@@ -15,7 +15,7 @@
 #include "tt_metal/distributed/mesh_device_impl.hpp"
 #include "tt_metal/impl/context/metal_env_impl.hpp"
 #include "tt_metal/llrt/hal.hpp"
-#include "tt_metal/llrt/hal/generated/fabric_telemetry.hpp"
+#include "tt_metal/llrt/hal/generated/fabric_msgs.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include "tt_stl/assert.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
@@ -69,8 +69,8 @@ struct ChannelContext {
 // Returns: FabricTelemetrySnapshot containing static and dynamic telemetry data
 tt::tt_fabric::FabricTelemetrySnapshot read_fabric_telemetry(
     tt::umd::Cluster& cluster, const tt::tt_metal::Hal& hal, tt::ChipId chip_id, tt::tt_fabric::chan_id_t channel) {
-    const auto& factory = hal.get_fabric_telemetry_factory(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH);
-    const auto telemetry_size = factory.size_of<fabric_telemetry::FabricTelemetry>();
+    const auto& factory = hal.get_fabric_msgs_factory(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH);
+    const auto telemetry_size = factory.size_of<fabric_msgs::FabricTelemetry>();
     const auto telemetry_addr = hal.get_dev_addr(
         tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH, tt::tt_metal::HalL1MemAddrType::FABRIC_TELEMETRY);
 
@@ -80,7 +80,7 @@ tt::tt_fabric::FabricTelemetrySnapshot read_fabric_telemetry(
     std::vector<std::byte> buffer(telemetry_size);
     cluster.read_from_device(buffer.data(), chip_id, eth_core, telemetry_addr, telemetry_size);
 
-    const auto view = factory.create_view<fabric_telemetry::FabricTelemetry>(buffer.data());
+    const auto view = factory.create_view<fabric_msgs::FabricTelemetry>(buffer.data());
     return fabric_telemetry_converter::unpack_snapshot_from_hal(view);
 }
 
@@ -115,7 +115,7 @@ std::vector<FabricTelemetrySample> read_fabric_telemetry(
 }
 
 [[nodiscard]] bool is_valid_fabric_telemetry_version(const FabricTelemetrySnapshot& snapshot) {
-    return snapshot.static_info.version == FABRIC_TELEMETRY_VERSION;
+    return snapshot.static_info.version == tt::tt_fabric::fabric_msgs::FABRIC_TELEMETRY_VERSION;
 }
 
 }  // namespace tt::tt_fabric

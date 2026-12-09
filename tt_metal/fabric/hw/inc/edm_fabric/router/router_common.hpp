@@ -21,8 +21,8 @@
 #include "hostdev/fabric_edm_packet_header.hpp"
 #include <tt-metalium/experimental/fabric/edm_fabric_counters.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
-#include "hostdevcommon/fabric_common.h"
-#include "hostdevcommon/fabric_telemetry_msgs.h"
+#include "hostdev/fabric_common.h"
+#include "hostdev/fabric_msgs.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_erisc_router_ct_args.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_stream_regs.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/fabric_bandwidth_telemetry.hpp"
@@ -73,7 +73,7 @@ static_assert(stream_count_mask <= ((1u << REMOTE_DEST_WORDS_FREE_WIDTH) - 1));
 
 // The Ethernet firmware's heartbeat word. While the router runs instead of the base firmware, each loop keeps it moving
 // every HEARTBEAT_INTERVAL rounds, the count in the lower half and UMD's fabric signature in the upper half (the host's
-// contract: hostdevcommon/fabric_common.h).
+// contract: hostdev/fabric_common.h).
 constexpr uint32_t heartbeat_addr =
     is_blackhole_arch ? FABRIC_KERNEL_HEARTBEAT_ADDR_BLACKHOLE : FABRIC_KERNEL_HEARTBEAT_ADDR_WORMHOLE;
 constexpr uint32_t HEARTBEAT_INTERVAL = FABRIC_KERNEL_HEARTBEAT_PERIOD_ITERS;  // rounds

@@ -61,8 +61,9 @@ FORCE_INLINE void fabric_unicast_noc_unicast_write(
     ASSERT(tile_y < tt::tt_fabric::MAX_HORIZON_NOC_Y);
     const auto* routing_table =
         reinterpret_cast<const tt_l1_ptr tt::tt_fabric::fabric_flat_address_routing_l1_info_t*>(ROUTING_TABLE_BASE);
-    // flat_addr[mesh][dev_id][noc_x_within_dev][noc_y_within_dev]
-    const uint64_t remote_addr = routing_table->flat_addr[dst_mesh_id][dst_dev_id][tile_x][tile_y] + local_offset;
+    const uint64_t remote_addr =
+        routing_table->flat_addr[tt::tt_fabric::fabric_flat_addr_index(dst_mesh_id, dst_dev_id, tile_x, tile_y)] +
+        local_offset;
 
     // Horizon NoC communication can currently only reach the lower 1 MB of each
     // Tensix core's L1; the NOC2AXI crossbar window is 1 MB per tile slot.

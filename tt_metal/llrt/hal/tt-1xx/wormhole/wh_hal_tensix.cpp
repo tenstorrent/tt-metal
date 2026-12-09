@@ -4,7 +4,7 @@
 
 #define HAL_BUILD tt::tt_metal::wormhole::tensix
 #include "hostdev/dev_msgs.h"
-#include "hostdevcommon/fabric_telemetry_msgs.h"
+#include "hostdev/fabric_msgs.h"
 #include "hostdev/realtime_profiler_msgs.h"
 using namespace tt::tt_metal::wormhole::tensix;
 
@@ -27,8 +27,8 @@ namespace tensix_dev_msgs {
 #include "hal/generated/dev_msgs_impl.hpp"
 }
 
-namespace tensix_fabric_telemetry {
-#include "hal/generated/fabric_telemetry_impl.hpp"
+namespace tensix_fabric_msgs {
+#include "hal/generated/fabric_msgs_impl.hpp"
 }
 
 namespace tensix_realtime_profiler_msgs {
@@ -163,7 +163,7 @@ HalCoreInfoType create_tensix_mem_map() {
         true /*supports_dfbs*/,
         true /*supports_receiving_multicast_cmds*/,
         tensix_dev_msgs::create_factory(),
-        tensix_fabric_telemetry::create_factory(),
+        tensix_fabric_msgs::create_factory(),
         tensix_realtime_profiler_msgs::create_factory()};
 }
 

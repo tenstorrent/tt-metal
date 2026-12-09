@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 #include <tt-metalium/vocabulary/device_types.hpp>
 #include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
 

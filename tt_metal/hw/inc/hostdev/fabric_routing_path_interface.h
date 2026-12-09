@@ -4,7 +4,39 @@
 
 #pragma once
 
+#include <type_traits>
+
 namespace tt::tt_fabric {
+
+// The device's view of the 1D routing-path table (fabric_msgs.h: routing_path_table_1d_t, at ROUTING_PATH_BASE_1D).
+// `dim` remains for existing call sites but is constrained to 1; 2D uses route_table_2d_t.
+template <uint8_t dim, bool compressed>
+struct __attribute__((packed)) intra_mesh_routing_path_t {
+    static_assert(dim == 1, "intra_mesh_routing_path_t is 1D only; 2D uses route_table_2d_t");
+
+    // Compressed 1D needs no table at all: the hop count the caller passes *is* the compressed form,
+    // and the routing word is generated arithmetically (decode_route_to_buffer_by_hops).
+    static const uint16_t COMPRESSED_ROUTE_SIZE_1D = 0;
+
+    static constexpr uint16_t MAX_CHIPS_LOWLAT = MAX_CHIPS_LOWLAT_1D;
+    static constexpr uint16_t COMPRESSED_ROUTE_SIZE = COMPRESSED_ROUTE_SIZE_1D;
+    static constexpr uint16_t UNCOMPRESSED_ROUTE_SIZE = SINGLE_ROUTE_SIZE_1D;
+    static constexpr uint16_t SINGLE_ROUTE_SIZE = compressed ? COMPRESSED_ROUTE_SIZE : UNCOMPRESSED_ROUTE_SIZE;
+
+    std::conditional_t<
+        !compressed,
+        std::uint8_t[MAX_CHIPS_LOWLAT * SINGLE_ROUTE_SIZE],  // raw table
+        std::uint8_t[0]>                                     // compressed: no table
+        paths;
+
+    inline bool decode_route_to_buffer(
+        uint16_t dst_chip_id, volatile uint8_t* out_route_buffer, bool prepend_one_hop = false) const;
+};
+
+static_assert(
+    sizeof(intra_mesh_routing_path_t<1, false>) == sizeof(routing_path_table_1d_t),
+    "1D uncompressed routing path must be the schema's 1024-byte table (64 entries x 16 bytes per route)");
+static_assert(sizeof(intra_mesh_routing_path_t<1, true>) == 0, "1D compressed routing path must be 0 bytes");
 
 // Device-side decoder function for 1D routing (packed paths)
 template <>

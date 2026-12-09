@@ -126,6 +126,10 @@ void configure_fabric_cores(tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::
     const auto& builder_context = fabric_context.get_builder_context();
     const auto routing_table_addr = env_impl.get_hal().get_dev_addr(
         tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH, tt::tt_metal::HalL1MemAddrType::ROUTING_TABLE);
+    // the routing table's layout on an active ethernet core (routing_l1_info_t: hostdev/fabric_msgs.h)
+    const auto& routing_layout =
+        env_impl.get_hal().get_fabric_msgs_factory(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH);
+    using RoutingTable = tt::tt_fabric::fabric_msgs::routing_l1_info_t;
     std::vector<uint32_t> vc2_route_table;
     std::vector<uint32_t> vc2_chip_map;
     for (const auto& port : builder_context.get_inter_domain_ports()) {
@@ -136,10 +140,16 @@ void configure_fabric_cores(tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::
                 const auto& domain = fabric_context.get_inter_domain_mesh();
                 const auto chip = domain.domain_chip.at(fabric_node_id);
                 const auto cols = domain.shape()[1];
-                const auto table = line_route_table_2d(
-                    *domain.mesh_graph, MeshId{0}, static_cast<int>(chip / cols), static_cast<int>(chip % cols));
-                vc2_route_table.resize(sizeof(table) / sizeof(uint32_t));
-                std::memcpy(vc2_route_table.data(), &table, sizeof(table));
+                auto table = routing_layout.create<tt::tt_fabric::fabric_msgs::route_table_2d_t>();
+                line_route_table_2d(
+                    *domain.mesh_graph,
+                    MeshId{0},
+                    static_cast<int>(chip / cols),
+                    static_cast<int>(chip % cols),
+                    table.view().action_vectors(),
+                    table.view().mcast_trees());
+                vc2_route_table.resize(table.size() / sizeof(uint32_t));
+                std::memcpy(vc2_route_table.data(), table.data(), table.size());
                 // each mesh's offset, then its chips' domain ids, in exit_node_table
                 const auto meshes = control_plane.get_mesh_graph().get_mesh_ids();
                 if (domain.translates()) {
@@ -159,14 +169,14 @@ void configure_fabric_cores(tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::
             tt::tt_metal::detail::WriteToDeviceL1(
                 device,
                 core,
-                routing_table_addr + offsetof(routing_l1_info_t, route_table_2d),
+                routing_table_addr + routing_layout.offset_of<RoutingTable>(RoutingTable::Field::route_table_2d),
                 vc2_route_table,
                 CoreType::ETH);
             if (!vc2_chip_map.empty()) {
                 tt::tt_metal::detail::WriteToDeviceL1(
                     device,
                     core,
-                    routing_table_addr + offsetof(routing_l1_info_t, exit_node_table),
+                    routing_table_addr + routing_layout.offset_of<RoutingTable>(RoutingTable::Field::exit_node_table),
                     vc2_chip_map,
                     CoreType::ETH);
             }

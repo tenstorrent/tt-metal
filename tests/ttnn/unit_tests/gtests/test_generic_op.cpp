@@ -16,7 +16,7 @@
 #include <tt-metalium/discovery/hal.hpp>
 
 #include <tt-logger/tt-logger.hpp>
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include "ttnn_test_fixtures.hpp"
 #include "tt_metal/api/tt-metalium/discovery/cluster.hpp"
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
