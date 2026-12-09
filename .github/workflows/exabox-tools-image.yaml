@@ -117,7 +117,7 @@ jobs:
       # Gates the image (OCI labels, Trivy) before anything is pushed, then
       # attaches the SBOM. No harbor-prefix: GitHub-hosted runners cannot reach Harbor.
       - name: Build and push
-        uses: tenstorrent/.github/actions/docker-publish@bbb36c4c8293018cce2a1f082356228fad38c3ae # nsexton/docker-sbom
+        uses: tenstorrent/.github/actions/docker-publish@4102914eec7991d8a80d495581d94ef56c849bf9 # main
         with:
           file: dockerfile/exabox_tools/Dockerfile
           platforms: linux/amd64
