@@ -348,3 +348,24 @@ def test_as_tensor_cache_load_failure_regenerates_file_with_repair(cache_with_fa
     assert torch.equal(ttnn.to_torch(tensor), replacement)
     monkeypatch.setattr(ttnn._ttnn.tensor, "load_tensor_flatbuffer", real_load)  # read it back with the real loader
     assert torch.equal(ttnn.to_torch(ttnn.load_tensor(cache_path)), replacement)
+
+
+def test_as_tensor_cache_hit_without_source_tensor(tmp_path):
+    kwargs = dict(dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, cache_file_name=tmp_path / "cache_file")
+    source = torch.rand(7, 3)
+    ttnn.as_tensor(source, **kwargs)
+
+    assert torch.equal(ttnn.to_torch(ttnn.as_tensor(None, **kwargs)), source)
+
+
+def test_as_tensor_shape_mismatch_keeps_cache_without_repair(tmp_path, expect_error):
+    kwargs = dict(dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, cache_file_name=tmp_path / "cache_file")
+    ttnn.as_tensor(torch.rand(7, 3), **kwargs)
+    (cache_path,) = tmp_path.iterdir()
+    original = cache_path.read_bytes()
+
+    with ttnn.as_tensor_cache_repair(False):
+        with expect_error(RuntimeError, "holds shape"):
+            ttnn.as_tensor(torch.rand(3, 7), **kwargs)
+
+    assert cache_path.read_bytes() == original
