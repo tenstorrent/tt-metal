@@ -138,3 +138,67 @@ What is judged: HyperFlow Flash (VideoRebirthAI/hyperflow-h3-flash, fl2va_bf16) 
 4. Note to sulphur (checked shapes with seconds, unchecked ones; its answer to a8e78dfbf7cf6e75:
    `ttp note --status a8e78dfbf7cf6e75`); a miss names the smallest change (key the rung to the shapes that pass);
    `ttp obligation receipt o569 "<evidence>"`; result.json `done` with `message`, `no_push`; `tp-commit --check`.
+
+
+## Correction to the rule copy (added 2026-12-09 00:52 EST, run 6027)
+
+The section "Rule copy" above holds the first 9 lines of the FILE RULE.txt (its header), not the rule's numbered
+lines 1-9. That was my error in run 6003. The numbered lines are copied here, unchanged, from
+/home/smarton/fasth3/private/flash/RULE.txt (written 2026-12-07 18:22, read-only), with the paragraphs of
+RULE-port-add-1488.txt (12-08 08:29) and RULE-port-add-1526.txt (12-08 16:41) that say how a text cell is judged.
+Said plainly: this copy was added AFTER run 6003 had opened 6 frames of each on15 clip (a first look, 00:40 EST,
+no verdict taken) and after the first-pass numbers of the two 15 s pairs were read. The rule files themselves were
+written before any clip of this task existed and are not changed by this task; nothing in them is rewritten here.
+
+```
+1 FLICKER. method.py static_text and static_leaves (still pixels of sign text and leaves), three-seed mean: each not
+  more than 3 % higher than served's (1.03 x), and the diff video shows no shimmer served's does not.
+2 PULSE. The pulse at latent-frame starts (pulse1432.py read), three-seed mean: not higher than served's.
+3 HELD FRAMES. The share of held frame steps (cadence.py, T1419=1), three-seed mean: not higher than served's.
+4 FUR DETAIL. perframe.py BOX=100,330,320,240 MARGIN=16 against the start picture's same window, at frames 8, 24 and
+  120: not lower than served's by 0.10 or more at any of the three. The number rewards grain, so the 2x crops decide:
+  pixel-doubled crops of quills 240,280,240,90, eyes 280,340,180,90 and chest fur 280,480,180,110 at frames 8, 24,
+  120, rows served | arm | TT Console. Holds when the thin structures that are separate in served (single quills,
+  fur strands) are separate in the arm too: not merged, smeared, doubled or missing, and no haze over a whole window
+  that served does not show. TT Console row 2.39 / 2.45 / 2.31 and served 1.53 / 1.57 / 1.94 for scale.
+5 THIN LINES AT THE EYES. crisp.py eyes (with quill and head beside it), against served's same-seed row: not lower by
+  0.10 or more, and the eye crops show the eye outline and brow lines as separate as in served.
+6 LUMA. dark.py (T1419=1) mean luma against the start picture at frames 0, 8, 24, 120: within 1.0 grey level of
+  served's at each of the four frames. Darkening or contrast loss served does not show is a miss.
+7 LAST FRAME. On the first+last-picture clip, the last frame against the last picture (steps1429.py ends: luma PSNR):
+  not more than 1.0 dB under served's; frame 0 against the start picture likewise.
+8 PAN (tracking shot). Whole-frame step series: the largest frame step over the median under 1.61 (served 1.29, the
+  limit of #1429: 1.25 x served); background kept (bgkept.py kept_min) not lower than served's by more than 0.02; the
+  swim against served (bgstab.py) shown beside it. A clip that swims does not hold.
+9 NO NEW ARTIFACT BY EYE. On clip, diff video and crops: no seam, banding, colour shift, ghost or double subject,
+  near-copy frames, and no cut or push-in the request does not ask for. Each one found is named with its frames.
+
+```
+
+RULE-port-add-1488.txt, lines 31-38 (which lines a text cell is judged by, and its background row):
+
+```
+  Lines that need a start or last picture (4-7) apply to the cells that have one; a text cell is judged by lines
+  1-3, 8 and 9 and its background row.
+  First pass (PSNR, latent PCC and audio cosine of ON against OFF, per seed) is posted and decides nothing alone.
+  CROPS AND DIFFERENCE VIDEOS: the 2x fur crops at frames 8 / 24 / 120 and the ON-minus-OFF difference video must
+  show the same clip (same scene, same motion, no new artifact); they are read before the numbers of line 4 decide.
+  BACKGROUND ROW: a start-picture cell (first keyframe, first + last): bgkept.py background kept share of ON at
+  most 0.01 lower than OFF on the three-seed mean. A text cell: bgstab.py ratio (ON over OFF) at most 1.10 on the
+  three-seed mean. A cell that swims does not land (msg 1532).
+```
+
+RULE-port-add-1526.txt, lines 47-49 (line 9 for a text cell):
+
+```
+  LINE 9 for a text cell: the ON-minus-OFF difference video shows two samples of the prompt, so line 9 is read on
+  the side-by-side pair (OFF left, ON right) of every seed of both scenes and on each clip's own frame steps:
+  no seam, tile seam, banding, colour shift, ghost, flash or pulse in ON that OFF does not have.
+```
+
+How this task applies it (no new threshold): ON = rung 109568 (default), OFF = MINIMAX_H3_AGMM_TABLE_FLOOR=0
+(bucket 111616) in the place of "served". A text cell: lines 1, 2, 3, 8, 9 and the background row. One seed (44)
+per shape here, so every "three-seed mean" of the rule is a one-seed read and is called that. Lines 4-7 need a
+start or last picture: not applicable. My earlier next-step words "luma on against off within 1.0 grey level at
+frames 0, 8, 24, 120" were line 6, which does not apply to a text cell; a darkening or colour shift is read under
+line 9 on the side-by-side pair, and the luma numbers are posted beside it.
