@@ -1,0 +1,43 @@
+# Task 1592 notes (H3 VAE decoder: HiFi4 on the attention only)
+
+All times EST (America/Toronto).
+
+## Done
+- 01:00 12-09: Update 1 (follow-up 16559): policy test checks `_warm_decode` directly. Landed on ltx-rt as 6277c21c0798.
+- 01:20 12-09: Update 2 (follow-up 16599): one assert each for unset, off, one named fidelity, set-but-empty; the
+  seconds out of policy.py's docstring. Landed on ltx-rt as c86b8d40dded (`ttp checks` 4 of 4, `ttp push`).
+- 01:25 12-09: step 1, the opt-in value `H3_VAE_DECODER_MM_FIDELITY=attn` (HiFi4 on to_qkv, to_out and the SDPA; ff1
+  and ff2 at their own): code commit 4d95a9387816 on the task branch, NOT landed (lands only with the rows, step 4).
+  Tests: `bash tmp/pt.sh models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py` 182 passed;
+  `bash tmp/ptb.sh models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py` 17 passed (ptb.sh = pt.sh against build
+  /home/smarton/fasth3/data/builds/f1d42f712847; python_env's own _ttnn.so is older and fails 9 of that file on base
+  too). On base code: the policy test fails at collection (ImportError ATTENTION_HIFI4), the block test with
+  AttributeError ATTENTION_HIFI4 at test_minimax_h3_mm_fidelity.py:206.
+- Commits need `SKIP=check-models-do-not-import-tests` (the hook trips on an LTX file this task must not touch).
+
+## Order o634 (user msgs 4379, 4386) and the device route
+- FastH3 device jobs go to the other boxes first; blx04 only when a job can run nowhere else and no user job waits.
+- Read at 01:12 12-09: exabox bh_wan_machines has no usable node (all drained or allocated, 10 jobs pending); no yyz2
+  lane has its READY marker yet (d30u08: task 1588 still builds leaves; c21u08: task 1593; d26u08: task 1594).
+- So the decode job waits for `/mnt/raid/smarton/fasth3-d30u08/READY`. No blx04 job was submitted.
+
+## Device job plan (step 2)
+- Driver: `tt-project/t1592/drive_t1592.py` (from task 1549's drive_t1549b.py, branch
+  ttp/t1549-land-hifi4-as-the-default-math-fidelity-, copies in tmp/ref1549/). Modes off / hifi4 / attn through the env
+  key and `pipeline._decoder_fidelity`. NAMING: task 1549's mode `attn` was to_qkv + to_out only; here it is renamed
+  `qkvout`, and `attn` = SDPA + to_qkv + to_out.
+- Box-side job script: `tt-project/t1592/job1592.sh` (from tt-project/t1588/job1588.sh: same job.lock flock, same
+  holders check, same env base, no chip write or reset), run as
+  `ttp lock yyz2-d30u08 -- ssh -o BatchMode=yes yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/bin/job1592.sh ...`,
+  budget at most 570 s, never 1200.
+- Latents to copy to the lane folder (in/t1592/): rule clip /home/smarton/fasth3/data/t1437/ref/mystic-s44/p2-latent-video.npy
+  (32 latent frames), 10 s clip /home/smarton/fasth3/data/t1125/out/m025/m025-ex4i-10-f8-t-s44.lat.npy (72 frames).
+  Task 1549 saved no first + last stream latent (st-s44.rows.npy is a start-picture clip).
+- Rows: partialclip1549.py / post1549.py conventions (tt-project/t1546/post1546.py measures), through fasth3-cpu.
+  Rule: text <= 0.4038, leaves <= 0.2568, sharp >= 162.69, luma >= 118.34; wall patch (480,256,192) <= served x 1.005;
+  luma within 0.5. Task 1549's rows (blx04 job 341): served text 0.4205 wall 0.2422; all-HiFi4 0.3990 / 0.2487 (x1.0266);
+  to_qkv+to_out 0.3999 / 0.2482 (x1.0247); SDPA 0.4071 / 0.2431 (x1.0038). The wall row already fails for all-HiFi4.
+- yyz2 seconds are never set beside blx04's; record the 1-minute host load with each row (retake above 16).
+
+## Next step
+See the end of this file ("State now").
