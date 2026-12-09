@@ -62,29 +62,32 @@
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "row_gather_common.hpp"
 #include "row_gather_column.hpp"
+#include "aten_gather_args.hpp"
 
 using namespace row_gather;
 
 void kernel_main() {
-    constexpr bool loader = get_compile_time_arg_val(0) != 0;
-    constexpr uint32_t cb_ids = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_col = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_out = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_src = get_compile_time_arg_val(4);
-    constexpr uint32_t res_batch = get_compile_time_arg_val(5);
-    constexpr uint32_t out_depth = get_compile_time_arg_val(6);
-    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(8);
-    constexpr uint32_t elem_bytes = get_compile_time_arg_val(9);
-    constexpr uint32_t last_cols = get_compile_time_arg_val(10);
-    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(11);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(12);
-    constexpr uint32_t ids_face_row_bytes = get_compile_time_arg_val(13);
-    constexpr uint32_t ids_face_bytes = get_compile_time_arg_val(14);
-    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(15);
-    constexpr uint32_t max_keys = get_compile_time_arg_val(16);
-    constexpr uint32_t mc_chunks = get_compile_time_arg_val(17);
-    constexpr auto x_args = TensorAccessorArgs<18>();
+    namespace ct = ::aten_gather::row_gather_column::ct;
+    namespace rt = ::aten_gather::row_gather_column::rt;
+    constexpr bool loader = get_compile_time_arg_val(ct::LOADER) != 0;
+    constexpr uint32_t cb_ids = get_compile_time_arg_val(ct::CB_IDS);
+    constexpr uint32_t cb_col = get_compile_time_arg_val(ct::CB_COL);
+    constexpr uint32_t cb_out = get_compile_time_arg_val(ct::CB_OUT);
+    constexpr uint32_t cb_src = get_compile_time_arg_val(ct::CB_SRC);
+    constexpr uint32_t res_batch = get_compile_time_arg_val(ct::RES_BATCH);
+    constexpr uint32_t out_depth = get_compile_time_arg_val(ct::OUT_DEPTH);
+    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(ct::FACE_ROW_BYTES);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(ct::FACE_BYTES);
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(ct::ELEM_BYTES);
+    constexpr uint32_t last_cols = get_compile_time_arg_val(ct::LAST_COLS);
+    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(ct::X_PAGE_BYTES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+    constexpr uint32_t ids_face_row_bytes = get_compile_time_arg_val(ct::IDS_FACE_ROW_BYTES);
+    constexpr uint32_t ids_face_bytes = get_compile_time_arg_val(ct::IDS_FACE_BYTES);
+    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(ct::INDEX_PAGE_BYTES);
+    constexpr uint32_t max_keys = get_compile_time_arg_val(ct::MAX_KEYS);
+    constexpr uint32_t mc_chunks = get_compile_time_arg_val(ct::MC_CHUNKS);
+    constexpr auto x_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto index_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
 
@@ -99,33 +102,33 @@ void kernel_main() {
     static_assert(face_row_bytes % NOC_L1_READ_ALIGNMENT_BYTES == 0);
     static_assert(out_depth >= 2 && tile_bytes <= NOC_MAX_BURST_SIZE);
 
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t index_addr = get_arg_val<uint32_t>(1);
-    const uint32_t out_addr = get_arg_val<uint32_t>(2);
-    const uint32_t table_rows = get_arg_val<uint32_t>(3);
-    const uint32_t tensor_rows = get_arg_val<uint32_t>(4);
-    const uint32_t tensor_row_tiles = get_arg_val<uint32_t>(5);
-    const uint32_t tensor_col_tiles = get_arg_val<uint32_t>(6);
-    const uint32_t first_unit = get_arg_val<uint32_t>(7);
-    const uint32_t num_units = get_arg_val<uint32_t>(8);
-    const uint32_t x_matrix_pages = get_arg_val<uint32_t>(9);
-    const uint32_t ids_rows = get_arg_val<uint32_t>(10);
-    const uint32_t ids_b = get_arg_val<uint32_t>(11);
-    const uint32_t ids_row_tiles = get_arg_val<uint32_t>(12);
-    const uint32_t ids_col_tiles = get_arg_val<uint32_t>(13);
-    const uint32_t x_tile_rows = get_arg_val<uint32_t>(14);
-    const uint32_t units_per_key = get_arg_val<uint32_t>(15);
-    const uint32_t mpk = get_arg_val<uint32_t>(16);
-    const uint32_t share_role = get_arg_val<uint32_t>(17);
-    const uint32_t mc_x0 = get_arg_val<uint32_t>(18);
-    const uint32_t mc_y0 = get_arg_val<uint32_t>(19);
-    const uint32_t mc_x1 = get_arg_val<uint32_t>(20);
-    const uint32_t mc_y1 = get_arg_val<uint32_t>(21);
-    const uint32_t mc_dests = get_arg_val<uint32_t>(22);
-    const uint32_t mc_loopback = get_arg_val<uint32_t>(23);
-    const uint32_t sem_id = get_arg_val<uint32_t>(24);
-    const uint32_t my_first = get_arg_val<uint32_t>(25);  // this RISC's units: local [my_first, my_first + my_n)
-    const uint32_t my_n = get_arg_val<uint32_t>(26);
+    const uint32_t x_addr = get_arg_val<uint32_t>(rt::X_ADDR);
+    const uint32_t index_addr = get_arg_val<uint32_t>(rt::INDEX_ADDR);
+    const uint32_t out_addr = get_arg_val<uint32_t>(rt::OUT_ADDR);
+    const uint32_t table_rows = get_arg_val<uint32_t>(rt::TABLE_ROWS);
+    const uint32_t tensor_rows = get_arg_val<uint32_t>(rt::TENSOR_ROWS);
+    const uint32_t tensor_row_tiles = get_arg_val<uint32_t>(rt::TENSOR_ROW_TILES);
+    const uint32_t tensor_col_tiles = get_arg_val<uint32_t>(rt::TENSOR_COL_TILES);
+    const uint32_t first_unit = get_arg_val<uint32_t>(rt::FIRST_UNIT);
+    const uint32_t num_units = get_arg_val<uint32_t>(rt::NUM_UNITS);
+    const uint32_t x_matrix_pages = get_arg_val<uint32_t>(rt::X_MATRIX_PAGES);
+    const uint32_t ids_rows = get_arg_val<uint32_t>(rt::IDS_ROWS);
+    const uint32_t ids_b = get_arg_val<uint32_t>(rt::IDS_B);
+    const uint32_t ids_row_tiles = get_arg_val<uint32_t>(rt::IDS_ROW_TILES);
+    const uint32_t ids_col_tiles = get_arg_val<uint32_t>(rt::IDS_COL_TILES);
+    const uint32_t x_tile_rows = get_arg_val<uint32_t>(rt::X_TILE_ROWS);
+    const uint32_t units_per_key = get_arg_val<uint32_t>(rt::UNITS_PER_KEY);
+    const uint32_t mpk = get_arg_val<uint32_t>(rt::MPK);
+    const uint32_t share_role = get_arg_val<uint32_t>(rt::SHARE_ROLE);
+    const uint32_t mc_x0 = get_arg_val<uint32_t>(rt::MC_X0);
+    const uint32_t mc_y0 = get_arg_val<uint32_t>(rt::MC_Y0);
+    const uint32_t mc_x1 = get_arg_val<uint32_t>(rt::MC_X1);
+    const uint32_t mc_y1 = get_arg_val<uint32_t>(rt::MC_Y1);
+    const uint32_t mc_dests = get_arg_val<uint32_t>(rt::MC_DESTS);
+    const uint32_t mc_loopback = get_arg_val<uint32_t>(rt::MC_LOOPBACK);
+    const uint32_t sem_id = get_arg_val<uint32_t>(rt::SEM_ID);
+    const uint32_t my_first = get_arg_val<uint32_t>(rt::MY_FIRST);  // this RISC's units: [my_first, my_first + my_n)
+    const uint32_t my_n = get_arg_val<uint32_t>(rt::MY_N);
 
     const auto index_acc = TensorAccessor(index_args, index_addr, index_page_bytes);
     const Noc noc;

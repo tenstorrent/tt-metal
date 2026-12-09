@@ -37,42 +37,47 @@
 #include "row_gather_common.hpp"
 #include "col_select_pick.hpp"
 #include "col_select_share.hpp"
+#include "aten_gather_args.hpp"
 
 using namespace row_gather;
 
 void kernel_main() {
+    namespace ct = ::aten_gather::col_select::reader_ct;
+    namespace common = ::aten_gather::col_select::reader_common;
+    namespace rt = ::aten_gather::col_select::reader_rt;
+    namespace stage = ::aten_gather::col_select::stage;
     // ---- compile-time args ----
-    constexpr uint32_t cb_ids = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_x_slots = get_compile_time_arg_val(1);  // dedup ring / row-stage slots
-    constexpr uint32_t cb_out = get_compile_time_arg_val(2);
-    constexpr uint32_t ids_depth = get_compile_time_arg_val(3);
-    constexpr uint32_t x_slots = get_compile_time_arg_val(4);  // dedup: ring tiles; row: stage_depth
-    constexpr uint32_t block_slots = get_compile_time_arg_val(5);
-    constexpr uint32_t read_ahead = get_compile_time_arg_val(6);
-    constexpr uint32_t elem_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(8);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(9);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(10);
-    constexpr uint32_t ids_face_row_bytes = get_compile_time_arg_val(11);
-    constexpr uint32_t ids_face_bytes = get_compile_time_arg_val(12);
-    constexpr uint32_t ids_span_bytes = get_compile_time_arg_val(13);
-    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(14);
-    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(15);
-    constexpr uint32_t dedup_buckets = get_compile_time_arg_val(16);
-    constexpr uint32_t stage_mode = get_compile_time_arg_val(17);
-    constexpr uint32_t cb_plan = get_compile_time_arg_val(18);
-    constexpr uint32_t plan_depth = get_compile_time_arg_val(19);
-    constexpr uint32_t num_trisc = get_compile_time_arg_val(20);
-    constexpr uint32_t writer_picks = get_compile_time_arg_val(21);
-    constexpr uint32_t cum1 = get_compile_time_arg_val(22);
-    constexpr uint32_t cb_ready = get_compile_time_arg_val(23);
-    constexpr uint32_t cb_done0 = get_compile_time_arg_val(24);   // TRISC t: cb_done0 + t; writer: cb_done0 + 3
-    constexpr uint32_t cb_slice = get_compile_time_arg_val(25);   // row: shared slices landed (writer's west pushes)
-    constexpr uint32_t sem0 = get_compile_time_arg_val(26);       // row: slot semaphores
-    constexpr uint32_t row_bytes = get_compile_time_arg_val(27);  // row: one stage slot
-    constexpr uint32_t rsplit = get_compile_time_arg_val(28);     // 1: units are tiles; 2: row halves of tiles
+    constexpr uint32_t cb_ids = get_compile_time_arg_val(ct::CB_IDS);
+    constexpr uint32_t cb_x_slots = get_compile_time_arg_val(ct::CB_X_SLOTS);  // dedup ring / row-stage slots
+    constexpr uint32_t cb_out = get_compile_time_arg_val(ct::CB_OUT);
+    constexpr uint32_t ids_depth = get_compile_time_arg_val(ct::IDS_DEPTH);
+    constexpr uint32_t x_slots = get_compile_time_arg_val(ct::X_SLOTS);  // dedup: ring tiles; row: stage_depth
+    constexpr uint32_t block_slots = get_compile_time_arg_val(ct::BLOCK_SLOTS);
+    constexpr uint32_t read_ahead = get_compile_time_arg_val(ct::READ_AHEAD);
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(ct::ELEM_BYTES);
+    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(ct::FACE_ROW_BYTES);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(ct::FACE_BYTES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+    constexpr uint32_t ids_face_row_bytes = get_compile_time_arg_val(ct::IDS_FACE_ROW_BYTES);
+    constexpr uint32_t ids_face_bytes = get_compile_time_arg_val(ct::IDS_FACE_BYTES);
+    constexpr uint32_t ids_span_bytes = get_compile_time_arg_val(ct::IDS_SPAN_BYTES);
+    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(ct::X_PAGE_BYTES);
+    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(ct::INDEX_PAGE_BYTES);
+    constexpr uint32_t dedup_buckets = get_compile_time_arg_val(ct::DEDUP_BUCKETS);
+    constexpr uint32_t stage_mode = get_compile_time_arg_val(ct::STAGE_MODE);
+    constexpr uint32_t cb_plan = get_compile_time_arg_val(ct::CB_PLAN);
+    constexpr uint32_t plan_depth = get_compile_time_arg_val(ct::PLAN_DEPTH);
+    constexpr uint32_t num_trisc = get_compile_time_arg_val(ct::NUM_TRISC);
+    constexpr uint32_t writer_picks = get_compile_time_arg_val(ct::WRITER_PICKS);
+    constexpr uint32_t cum1 = get_compile_time_arg_val(ct::CUM1);
+    constexpr uint32_t cb_ready = get_compile_time_arg_val(ct::CB_READY);
+    constexpr uint32_t cb_done0 = get_compile_time_arg_val(ct::CB_DONE0);    // TRISC t: cb_done0 + t; writer: + 3
+    constexpr uint32_t cb_slice = get_compile_time_arg_val(ct::CB_SLICE);    // row: shared slices landed
+    constexpr uint32_t sem0 = get_compile_time_arg_val(ct::SEM0);            // row: slot semaphores
+    constexpr uint32_t row_bytes = get_compile_time_arg_val(ct::ROW_BYTES);  // row: one stage slot
+    constexpr uint32_t rsplit = get_compile_time_arg_val(ct::RSPLIT);        // 1: tiles; 2: row halves of tiles
     constexpr uint32_t stride = rsplit == 1 ? tile_bytes : 2 * face_bytes;
-    constexpr auto x_args = TensorAccessorArgs<29>();
+    constexpr auto x_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto index_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
 
     constexpr bool multi = num_trisc > 0 || writer_picks != 0;
@@ -87,27 +92,27 @@ void kernel_main() {
     static_assert(face_row_bytes == FACE_WIDTH * elem_bytes && face_bytes == FACE_HEIGHT * face_row_bytes);
     static_assert(ids_depth >= 1 && read_ahead >= 1);
     static_assert(ids_depth + window <= NOC_MAX_TRANSACTION_ID, "trid ring exceeds the NoC id range");
-    static_assert(stage_mode != 0 || block_slots >= TILE_WIDTH);
-    static_assert(stage_mode != 0 || x_slots >= (window + (multi ? 1 : 0)) * block_slots, "ring safety");
-    static_assert(stage_mode != 0 || dedup_buckets >= 2 * block_slots);
-    static_assert(stage_mode != 1 || (stage_depth >= 1 && ids_depth + stage_depth <= NOC_MAX_TRANSACTION_ID));
+    static_assert(stage_mode != stage::DEDUP || block_slots >= TILE_WIDTH);
+    static_assert(stage_mode != stage::DEDUP || x_slots >= (window + (multi ? 1 : 0)) * block_slots, "ring safety");
+    static_assert(stage_mode != stage::DEDUP || dedup_buckets >= 2 * block_slots);
+    static_assert(stage_mode != stage::ROW || (stage_depth >= 1 && ids_depth + stage_depth <= NOC_MAX_TRANSACTION_ID));
     static_assert(tile_bytes % NOC_DRAM_READ_ALIGNMENT_BYTES == 0, "x slots must stay aligned");
     static_assert(tile_bytes <= NOC_MAX_BURST_SIZE && ids_span_bytes <= NOC_MAX_BURST_SIZE, "one packet per read");
     static_assert(ids_per_face_row == FACE_WIDTH);
     static_assert(cum1 <= 256);
 
     // ---- runtime args ----
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t index_addr = get_arg_val<uint32_t>(1);
-    const uint32_t x_cols = get_arg_val<uint32_t>(2);
-    const uint32_t x_col_tiles = get_arg_val<uint32_t>(3);
-    const uint32_t tensor_rows = get_arg_val<uint32_t>(4);
-    const uint32_t tensor_row_tiles = get_arg_val<uint32_t>(5);
-    const uint32_t out_col_tiles = get_arg_val<uint32_t>(6);
-    const uint32_t num_ids = get_arg_val<uint32_t>(7);
-    const uint32_t core_first_tile = get_arg_val<uint32_t>(8);
-    const uint32_t core_num_tiles = get_arg_val<uint32_t>(9);
-    const uint32_t me = get_arg_val<uint32_t>(10);  // row mode: walk position; CsBlock words from 11
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
+    const uint32_t index_addr = get_common_arg_val<uint32_t>(common::INDEX_ADDR);
+    const uint32_t x_cols = get_common_arg_val<uint32_t>(common::X_COLS);
+    const uint32_t x_col_tiles = get_common_arg_val<uint32_t>(common::X_COL_TILES);
+    const uint32_t tensor_rows = get_common_arg_val<uint32_t>(common::TENSOR_ROWS);
+    const uint32_t tensor_row_tiles = get_common_arg_val<uint32_t>(common::TENSOR_ROW_TILES);
+    const uint32_t out_col_tiles = get_common_arg_val<uint32_t>(common::OUT_COL_TILES);
+    const uint32_t num_ids = get_common_arg_val<uint32_t>(common::NUM_IDS);
+    const uint32_t core_first_tile = get_arg_val<uint32_t>(rt::FIRST_TILE);
+    const uint32_t core_num_tiles = get_arg_val<uint32_t>(rt::NUM_TILES);
+    const uint32_t me = get_arg_val<uint32_t>(rt::ME);  // row mode: walk position; CsBlock words from rt::BLOCKS
 
     if (core_num_tiles == 0) {
         return;
@@ -208,7 +213,7 @@ void kernel_main() {
         fetch_ids_block(slot, tile_at(fetch_u));
     }
 
-    if constexpr (stage_mode == 0) {
+    if constexpr (stage_mode == stage::DEDUP) {
         // ================= dedup stage (the op's) =================
         uint32_t next_pos = 0;
         uint32_t block_used = 0;
@@ -355,7 +360,7 @@ void kernel_main() {
             MaybeDeviceZoneScope("cs_row_issue");
             for (uint32_t i0 = 0; i0 < core_num_tiles && num_fresh < stage_depth; ++num_fresh) {
                 const Blk b = block_at(i0);
-                const CsBlock g = CsBlock::load(11 + num_fresh * CsBlock::WORDS);
+                const CsBlock g = CsBlock::load(rt::BLOCKS + num_fresh * CsBlock::WORDS);
                 fresh_blk[num_fresh] = b;
                 fresh_grp[num_fresh] = g;
                 if (g.shared()) {
@@ -379,7 +384,16 @@ void kernel_main() {
                 *get_cb_tiles_received_ptr(cb_slice) = n + 1;  // the writer pushes the west copies
                 MaybeDeviceZoneScope("cs_push");
                 push_slice<tile_bytes>(
-                    g, me, 0, slots_base, row_bytes, stride, fresh_blk[n].bytes, sem0, noc.get_noc_id());
+                    g,
+                    me,
+                    0,
+                    slots_base,
+                    row_bytes,
+                    stride,
+                    fresh_blk[n].bytes,
+                    sem0,
+                    noc.get_noc_id(),
+                    common::NOC_TABLE);
             }
         }
 

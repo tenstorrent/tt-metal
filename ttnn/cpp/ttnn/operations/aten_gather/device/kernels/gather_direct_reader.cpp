@@ -23,30 +23,35 @@
 
 #include <type_traits>
 
+#include "aten_gather_args.hpp"
+
 using namespace gather;
 
 void kernel_main() {
+    namespace ct = ::aten_gather::gather_direct::reader_ct;
+    namespace common = ::aten_gather::gather_direct::reader_common;
+    namespace rt = ::aten_gather::gather_direct::reader_rt;
     // ---- compile-time args ----
-    constexpr uint32_t cb_idx = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_scratch = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_out = get_compile_time_arg_val(2);
-    constexpr uint32_t idx_depth = get_compile_time_arg_val(3);
-    constexpr bool writer_picks = get_compile_time_arg_val(4) != 0;
-    constexpr uint32_t elem_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(8);
-    constexpr uint32_t ids_face_row_bytes = get_compile_time_arg_val(9);
-    constexpr uint32_t ids_face_bytes = get_compile_time_arg_val(10);
-    constexpr uint32_t idx_page_bytes = get_compile_time_arg_val(11);
-    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(12);
-    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(13);
-    constexpr uint32_t last_cols = get_compile_time_arg_val(14);
-    constexpr uint32_t slot_elems = get_compile_time_arg_val(15);  // elements of one scratch slot of this RISC
-    constexpr uint32_t slot_bytes = get_compile_time_arg_val(16);
-    constexpr uint32_t max_reads_per_trid = get_compile_time_arg_val(17);
-    constexpr uint32_t idx_face_rows_max = get_compile_time_arg_val(18);
-    constexpr auto x_args = TensorAccessorArgs<19>();
+    constexpr uint32_t cb_idx = get_compile_time_arg_val(ct::CB_IDX);
+    constexpr uint32_t cb_scratch = get_compile_time_arg_val(ct::CB_SCRATCH);
+    constexpr uint32_t cb_out = get_compile_time_arg_val(ct::CB_OUT);
+    constexpr uint32_t idx_depth = get_compile_time_arg_val(ct::IDX_DEPTH);
+    constexpr bool writer_picks = get_compile_time_arg_val(ct::WRITER_PICKS) != 0;
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(ct::ELEM_BYTES);
+    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(ct::FACE_ROW_BYTES);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(ct::FACE_BYTES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+    constexpr uint32_t ids_face_row_bytes = get_compile_time_arg_val(ct::IDS_FACE_ROW_BYTES);
+    constexpr uint32_t ids_face_bytes = get_compile_time_arg_val(ct::IDS_FACE_BYTES);
+    constexpr uint32_t idx_page_bytes = get_compile_time_arg_val(ct::IDX_PAGE_BYTES);
+    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(ct::X_PAGE_BYTES);
+    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(ct::INDEX_PAGE_BYTES);
+    constexpr uint32_t last_cols = get_compile_time_arg_val(ct::LAST_COLS);
+    constexpr uint32_t slot_elems = get_compile_time_arg_val(ct::SLOT_ELEMS);  // elements of one scratch slot
+    constexpr uint32_t slot_bytes = get_compile_time_arg_val(ct::SLOT_BYTES);
+    constexpr uint32_t max_reads_per_trid = get_compile_time_arg_val(ct::MAX_READS_PER_TRID);
+    constexpr uint32_t idx_face_rows_max = get_compile_time_arg_val(ct::IDX_FACE_ROWS_MAX);
+    constexpr auto x_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto index_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr uint32_t SLOTS = 2;  // scratch slots per RISC: tile k + 1's reads in flight while tile k is picked
 
@@ -61,9 +66,9 @@ void kernel_main() {
     static_assert(idx_face_rows_max <= FACE_HEIGHT);
 
     // ---- runtime args ----
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t index_addr = get_arg_val<uint32_t>(1);
-    const Geometry g = Geometry::load(2);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
+    const uint32_t index_addr = get_common_arg_val<uint32_t>(common::INDEX_ADDR);
+    const Geometry g = Geometry::load(rt::GEOMETRY);
     if (g.core_num == 0) {
         return;
     }

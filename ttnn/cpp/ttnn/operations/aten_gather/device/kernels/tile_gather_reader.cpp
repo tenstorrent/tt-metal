@@ -34,23 +34,27 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "row_gather_common.hpp"
+#include "aten_gather_args.hpp"
 
 using namespace row_gather;
 
 void kernel_main() {
+    namespace ct = ::aten_gather::tile_gather::reader_ct;
+    namespace common = ::aten_gather::tile_gather::reader_common;
+    namespace rt = ::aten_gather::tile_gather::reader_rt;
     // ---- compile-time args ----
-    constexpr uint32_t cb_ids = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t ids_depth = get_compile_time_arg_val(2);    // cb_ids slots (knob)
-    constexpr uint32_t tiles_depth = get_compile_time_arg_val(3);  // cb_tiles pages (knob)
-    constexpr uint32_t header_bytes = get_compile_time_arg_val(4);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(5);  // one x tile (= one output tile)
-    constexpr uint32_t ids_face_row_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t ids_face_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t ids_span_bytes = get_compile_time_arg_val(8);  // also the cb_ids slot size
-    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(9);
-    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(10);
-    constexpr auto x_args = TensorAccessorArgs<11>();
+    constexpr uint32_t cb_ids = get_compile_time_arg_val(ct::CB_IDS);
+    constexpr uint32_t cb_tiles = get_compile_time_arg_val(ct::CB_TILES);
+    constexpr uint32_t ids_depth = get_compile_time_arg_val(ct::IDS_DEPTH);      // cb_ids slots (knob)
+    constexpr uint32_t tiles_depth = get_compile_time_arg_val(ct::TILES_DEPTH);  // cb_tiles pages (knob)
+    constexpr uint32_t header_bytes = get_compile_time_arg_val(ct::HEADER_BYTES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);  // one x tile (= one output tile)
+    constexpr uint32_t ids_face_row_bytes = get_compile_time_arg_val(ct::IDS_FACE_ROW_BYTES);
+    constexpr uint32_t ids_face_bytes = get_compile_time_arg_val(ct::IDS_FACE_BYTES);
+    constexpr uint32_t ids_span_bytes = get_compile_time_arg_val(ct::IDS_SPAN_BYTES);  // also the cb_ids slot size
+    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(ct::X_PAGE_BYTES);
+    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(ct::INDEX_PAGE_BYTES);
+    constexpr auto x_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto index_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t page_bytes = header_bytes + tile_bytes;
@@ -66,13 +70,13 @@ void kernel_main() {
     static_assert(ids_per_face_row == FACE_WIDTH);
 
     // ---- runtime args ----
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t index_addr = get_arg_val<uint32_t>(1);
-    const uint32_t src_dim = get_arg_val<uint32_t>(2);   // A = x.size(d): the clamp bound
-    const uint32_t num_ids = get_arg_val<uint32_t>(3);   // n = index entries
-    const uint32_t qt_tiles = get_arg_val<uint32_t>(4);  // QT = Q * tiles per matrix
-    const uint32_t core_first_tile = get_arg_val<uint32_t>(5);
-    const uint32_t core_num_tiles = get_arg_val<uint32_t>(6);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
+    const uint32_t index_addr = get_common_arg_val<uint32_t>(common::INDEX_ADDR);
+    const uint32_t src_dim = get_common_arg_val<uint32_t>(common::SRC_DIM);    // A = x.size(d): the clamp bound
+    const uint32_t num_ids = get_common_arg_val<uint32_t>(common::NUM_IDS);    // n = index entries
+    const uint32_t qt_tiles = get_common_arg_val<uint32_t>(common::QT_TILES);  // QT = Q * tiles per matrix
+    const uint32_t core_first_tile = get_arg_val<uint32_t>(rt::FIRST_TILE);
+    const uint32_t core_num_tiles = get_arg_val<uint32_t>(rt::NUM_TILES);
 
     if (core_num_tiles == 0) {
         return;

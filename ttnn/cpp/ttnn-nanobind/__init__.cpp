@@ -85,6 +85,7 @@
 #include "ttnn/operations/rand/rand_nanobind.hpp"
 #include "ttnn/operations/randn/randn_nanobind.hpp"
 #include "ttnn/operations/experimental/test/hang_device/hang_device_operation_nanobind.hpp"
+#include "ttnn/operations/aten_gather/aten_gather_nanobind.hpp"
 
 namespace nb = nanobind;
 
@@ -229,6 +230,9 @@ void py_module(nb::module_& mod) {
 
     auto m_point_to_point = mod.def_submodule("point_to_point", "point_to_point operations");
     point_to_point::bind_point_to_point(m_point_to_point);
+
+    auto m_aten_gather = mod.def_submodule("aten_gather", "aten_gather operation");
+    aten_gather::bind_aten_gather_operation(m_aten_gather);
 }
 }  // namespace ttnn::operations
 

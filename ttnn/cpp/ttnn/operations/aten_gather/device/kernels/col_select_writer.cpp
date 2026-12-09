@@ -21,43 +21,48 @@
 #include "row_gather_common.hpp"
 #include "col_select_pick.hpp"
 #include "col_select_share.hpp"
+#include "aten_gather_args.hpp"
 
 using namespace row_gather;
 
 void kernel_main() {
-    constexpr uint32_t cb_out = get_compile_time_arg_val(0);
-    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(1);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(3);
-    constexpr uint32_t last_cols = get_compile_time_arg_val(4);
-    constexpr uint32_t elem_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t cb_plan = get_compile_time_arg_val(6);
-    constexpr uint32_t plan_depth = get_compile_time_arg_val(7);
-    constexpr uint32_t num_trisc = get_compile_time_arg_val(8);
-    constexpr uint32_t writer_picks = get_compile_time_arg_val(9);
-    constexpr uint32_t cum1 = get_compile_time_arg_val(10);
-    constexpr uint32_t cum2 = get_compile_time_arg_val(11);
-    constexpr uint32_t cb_ready = get_compile_time_arg_val(12);
-    constexpr uint32_t cb_done0 = get_compile_time_arg_val(13);
-    constexpr uint32_t stage_mode = get_compile_time_arg_val(14);
-    constexpr uint32_t cb_stage = get_compile_time_arg_val(15);
-    constexpr uint32_t stage_depth = get_compile_time_arg_val(16);
-    constexpr uint32_t row_bytes = get_compile_time_arg_val(17);
-    constexpr uint32_t cb_slice = get_compile_time_arg_val(18);
-    constexpr uint32_t sem0 = get_compile_time_arg_val(19);
-    constexpr uint32_t rsplit = get_compile_time_arg_val(20);
-    constexpr auto out_args = TensorAccessorArgs<21>();
+    namespace ct = ::aten_gather::col_select::writer_ct;
+    namespace common = ::aten_gather::col_select::writer_common;
+    namespace rt = ::aten_gather::col_select::writer_rt;
+    namespace stage = ::aten_gather::col_select::stage;
+    constexpr uint32_t cb_out = get_compile_time_arg_val(ct::CB_OUT);
+    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(ct::FACE_ROW_BYTES);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(ct::FACE_BYTES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+    constexpr uint32_t last_cols = get_compile_time_arg_val(ct::LAST_COLS);
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(ct::ELEM_BYTES);
+    constexpr uint32_t cb_plan = get_compile_time_arg_val(ct::CB_PLAN);
+    constexpr uint32_t plan_depth = get_compile_time_arg_val(ct::PLAN_DEPTH);
+    constexpr uint32_t num_trisc = get_compile_time_arg_val(ct::NUM_TRISC);
+    constexpr uint32_t writer_picks = get_compile_time_arg_val(ct::WRITER_PICKS);
+    constexpr uint32_t cum1 = get_compile_time_arg_val(ct::CUM1);
+    constexpr uint32_t cum2 = get_compile_time_arg_val(ct::CUM2);
+    constexpr uint32_t cb_ready = get_compile_time_arg_val(ct::CB_READY);
+    constexpr uint32_t cb_done0 = get_compile_time_arg_val(ct::CB_DONE0);
+    constexpr uint32_t stage_mode = get_compile_time_arg_val(ct::STAGE_MODE);
+    constexpr uint32_t cb_stage = get_compile_time_arg_val(ct::CB_STAGE);
+    constexpr uint32_t stage_depth = get_compile_time_arg_val(ct::STAGE_DEPTH);
+    constexpr uint32_t row_bytes = get_compile_time_arg_val(ct::ROW_BYTES);
+    constexpr uint32_t cb_slice = get_compile_time_arg_val(ct::CB_SLICE);
+    constexpr uint32_t sem0 = get_compile_time_arg_val(ct::SEM0);
+    constexpr uint32_t rsplit = get_compile_time_arg_val(ct::RSPLIT);
+    constexpr auto out_args = TensorAccessorArgs<ct::COUNT>();
     static_assert(last_cols >= 1 && last_cols <= TILE_WIDTH && face_row_bytes == FACE_WIDTH * elem_bytes);
     static_assert(tile_bytes <= NOC_MAX_BURST_SIZE, "one packet per output tile");
 
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t tensor_rows = get_arg_val<uint32_t>(1);
-    const uint32_t tensor_row_tiles = get_arg_val<uint32_t>(2);
-    const uint32_t out_col_tiles = get_arg_val<uint32_t>(3);
-    const uint32_t core_first_tile = get_arg_val<uint32_t>(4);
-    const uint32_t core_num_tiles = get_arg_val<uint32_t>(5);
-    const uint32_t num_ids = get_arg_val<uint32_t>(6);
-    const uint32_t me = get_arg_val<uint32_t>(7);  // row mode: walk position; CsBlock words from 8
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(common::OUT_ADDR);
+    const uint32_t tensor_rows = get_common_arg_val<uint32_t>(common::TENSOR_ROWS);
+    const uint32_t tensor_row_tiles = get_common_arg_val<uint32_t>(common::TENSOR_ROW_TILES);
+    const uint32_t out_col_tiles = get_common_arg_val<uint32_t>(common::OUT_COL_TILES);
+    const uint32_t core_first_tile = get_arg_val<uint32_t>(rt::FIRST_TILE);
+    const uint32_t core_num_tiles = get_arg_val<uint32_t>(rt::NUM_TILES);
+    const uint32_t num_ids = get_common_arg_val<uint32_t>(common::NUM_IDS);
+    const uint32_t me = get_arg_val<uint32_t>(rt::ME);  // row mode: walk position; CsBlock words from rt::BLOCKS
 
     if (core_num_tiles == 0) {
         return;
@@ -93,7 +98,7 @@ void kernel_main() {
         return t.rows < (rsplit == 1 ? TILE_HEIGHT : FACE_HEIGHT) || t.cols <= FACE_WIDTH;
     };
 
-    if constexpr (stage_mode == 1) {
+    if constexpr (stage_mode == stage::ROW) {
         const uint32_t stage_base = get_read_ptr(cb_stage);
         uint32_t i0 = 0;
         for (uint32_t n = 0; n < stage_depth && i0 < core_num_tiles; ++n) {
@@ -101,7 +106,7 @@ void kernel_main() {
             const uint32_t to_row_end = out_col_tiles - t.col_tile;
             const uint32_t to_end = core_num_tiles - i0;
             i0 += to_row_end < to_end ? to_row_end : to_end;
-            const CsBlock g = CsBlock::load(8 + n * CsBlock::WORDS);
+            const CsBlock g = CsBlock::load(rt::BLOCKS + n * CsBlock::WORDS);
             if (!g.shared()) {
                 continue;
             }
@@ -120,7 +125,8 @@ void kernel_main() {
                 rsplit == 1 ? tile_bytes : 2 * face_bytes,
                 cs::read_len<face_row_bytes, face_bytes, tile_bytes>(t),
                 sem0,
-                noc.get_noc_id());
+                noc.get_noc_id(),
+                common::NOC_TABLE);
         }
     }
 

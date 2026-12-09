@@ -23,30 +23,35 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "row_gather_common.hpp"
+#include "aten_gather_args.hpp"
 
 using namespace row_gather;
 
 void kernel_main() {
-    constexpr uint32_t cb_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t header_bytes = get_compile_time_arg_val(1);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(2);
-    constexpr bool partial = get_compile_time_arg_val(3) != 0;  // the matrix's rows or columns end mid-tile
-    constexpr uint32_t elem_bytes = get_compile_time_arg_val(4);
-    constexpr auto out_args = TensorAccessorArgs<5>();
+    namespace ct = ::aten_gather::tile_gather::writer_ct;
+    namespace common = ::aten_gather::tile_gather::writer_common;
+    namespace rt = ::aten_gather::tile_gather::writer_rt;
+    constexpr uint32_t cb_tiles = get_compile_time_arg_val(ct::CB_TILES);
+    constexpr uint32_t header_bytes = get_compile_time_arg_val(ct::HEADER_BYTES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+    constexpr bool partial = get_compile_time_arg_val(ct::PARTIAL) != 0;  // the matrix's rows / columns end mid-tile
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(ct::ELEM_BYTES);
+    constexpr auto out_args = TensorAccessorArgs<ct::COUNT>();
     constexpr uint32_t face_row_bytes = FACE_WIDTH * elem_bytes;
     constexpr uint32_t face_bytes = FACE_HEIGHT * face_row_bytes;
 
     static_assert(tile_bytes <= NOC_MAX_BURST_SIZE, "one packet per output tile");
     static_assert(tile_bytes == 4 * face_bytes);
 
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t qt_tiles = get_arg_val<uint32_t>(1);  // QT: output pages between positions k and k + 1
-    const uint32_t core_num_tiles = get_arg_val<uint32_t>(2);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(common::OUT_ADDR);
+    // QT: output pages between positions k and k + 1
+    const uint32_t qt_tiles = get_common_arg_val<uint32_t>(common::QT_TILES);
+    const uint32_t core_num_tiles = get_arg_val<uint32_t>(rt::NUM_TILES);
     // partial matrices: tiles per matrix, tile columns per matrix, valid rows / columns of the last tile row / column
-    const uint32_t tiles_per_matrix = get_arg_val<uint32_t>(3);
-    const uint32_t mat_col_tiles = get_arg_val<uint32_t>(4);
-    const uint32_t last_rows = get_arg_val<uint32_t>(5);
-    const uint32_t last_cols = get_arg_val<uint32_t>(6);
+    const uint32_t tiles_per_matrix = get_common_arg_val<uint32_t>(common::TILES_PER_MATRIX);
+    const uint32_t mat_col_tiles = get_common_arg_val<uint32_t>(common::MAT_COL_TILES);
+    const uint32_t last_rows = get_common_arg_val<uint32_t>(common::LAST_ROWS);
+    const uint32_t last_cols = get_common_arg_val<uint32_t>(common::LAST_COLS);
 
     const auto out_acc = TensorAccessor(out_args, out_addr, tile_bytes);
     [[maybe_unused]] const Noc noc;  // NoC1
@@ -58,7 +63,7 @@ void kernel_main() {
             cb_wait_front(cb_tiles, 1);
         }
         MaybeDeviceZoneScope("tg_w_write");  // padding zeroing + the fan-out writes of one staged tile + flush
-        invalidate_l1_cache();  // the header was stored by NCRISC
+        invalidate_l1_cache();               // the header was stored by NCRISC
         const uint32_t page = get_read_ptr(cb_tiles);
         volatile tt_l1_ptr uint32_t* header = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page);
         uint32_t mask = header[0];

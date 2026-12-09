@@ -122,6 +122,35 @@ struct Geometry {
     MixedRadixMap map_a;     // cols / rows: output matrix -> x pages; outer: dims before d
     MixedRadixMap map_b;     // outer: dims between d and the last two (identity-free otherwise)
 
+    // The TRISC split: core_first / core_num per core from core_base, the shared words (inner .. map_b) from the
+    // common args at common_base.
+    static Geometry load_split(uint32_t core_base, uint32_t common_base) {
+        Geometry g;
+        g.core_first = get_arg_val<uint32_t>(core_base);
+        g.core_num = get_arg_val<uint32_t>(core_base + 1);
+        uint32_t a = common_base;
+        g.inner = get_common_arg_val<uint32_t>(a++);
+        g.last = get_common_arg_val<uint32_t>(a++);
+        g.out_rows = get_common_arg_val<uint32_t>(a++);
+        g.out_row_tiles = get_common_arg_val<uint32_t>(a++);
+        g.out_col_tiles = get_common_arg_val<uint32_t>(a++);
+        g.x_col_tiles = get_common_arg_val<uint32_t>(a++);
+        g.stage_count = get_common_arg_val<uint32_t>(a++);
+        g.stage_stride = get_common_arg_val<uint32_t>(a++);
+        g.qt_tiles = get_common_arg_val<uint32_t>(a++);
+        g.t_tiles = get_common_arg_val<uint32_t>(a++);
+        for (uint32_t k = 0; k < MAX_MAP_DIMS; ++k) {
+            g.map_a.size[k] = get_common_arg_val<uint32_t>(a++);
+            g.map_a.stride[k] = get_common_arg_val<uint32_t>(a++);
+        }
+        for (uint32_t k = 0; k < MAX_MAP_DIMS; ++k) {
+            g.map_b.size[k] = get_common_arg_val<uint32_t>(a++);
+            g.map_b.stride[k] = get_common_arg_val<uint32_t>(a++);
+        }
+        ASSERT(a == common_base + WORDS - 2);
+        return g;
+    }
+
     static Geometry load(uint32_t base) {
         Geometry g;
         uint32_t a = base;

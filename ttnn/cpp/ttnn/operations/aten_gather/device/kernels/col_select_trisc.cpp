@@ -24,27 +24,31 @@
 #include "api/compute/cb_api.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "col_select_pick.hpp"
+#include "aten_gather_args.hpp"
 
 #ifndef MaybeDeviceZoneScope
 #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
 #endif
 
 void kernel_main() {
-    constexpr uint32_t cb_out = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_plan = get_compile_time_arg_val(1);
-    constexpr uint32_t plan_depth = get_compile_time_arg_val(2);
-    constexpr uint32_t out_depth = get_compile_time_arg_val(3);
-    constexpr uint32_t elem_bytes = get_compile_time_arg_val(4);
-    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t cb_ready = get_compile_time_arg_val(8);
-    constexpr uint32_t cb_done0 = get_compile_time_arg_val(9);
-    constexpr uint32_t cum2 = get_compile_time_arg_val(10);
-    constexpr uint32_t cum3 = get_compile_time_arg_val(11);
-    constexpr uint32_t cum4 = get_compile_time_arg_val(12);
-    constexpr uint32_t cum5 = get_compile_time_arg_val(13);
-    constexpr uint32_t rsplit = get_compile_time_arg_val(14);
+    namespace ct = ::aten_gather::col_select::trisc_ct;
+    namespace common = ::aten_gather::col_select::trisc_common;
+    namespace rt = ::aten_gather::col_select::trisc_rt;
+    constexpr uint32_t cb_out = get_compile_time_arg_val(ct::CB_OUT);
+    constexpr uint32_t cb_plan = get_compile_time_arg_val(ct::CB_PLAN);
+    constexpr uint32_t plan_depth = get_compile_time_arg_val(ct::PLAN_DEPTH);
+    constexpr uint32_t out_depth = get_compile_time_arg_val(ct::OUT_DEPTH);
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(ct::ELEM_BYTES);
+    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(ct::FACE_ROW_BYTES);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(ct::FACE_BYTES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+    constexpr uint32_t cb_ready = get_compile_time_arg_val(ct::CB_READY);
+    constexpr uint32_t cb_done0 = get_compile_time_arg_val(ct::CB_DONE0);
+    constexpr uint32_t cum2 = get_compile_time_arg_val(ct::CUM2);
+    constexpr uint32_t cum3 = get_compile_time_arg_val(ct::CUM3);
+    constexpr uint32_t cum4 = get_compile_time_arg_val(ct::CUM4);
+    constexpr uint32_t cum5 = get_compile_time_arg_val(ct::CUM5);
+    constexpr uint32_t rsplit = get_compile_time_arg_val(ct::RSPLIT);
 
 #if defined(TRISC_UNPACK)
     constexpr uint32_t tr = 0;
@@ -61,12 +65,12 @@ void kernel_main() {
     const uint32_t out_base = get_tile_address(cb_out, 0);
     const uint32_t plan_base = get_tile_address(cb_plan, 0);
 
-    const uint32_t tensor_rows = get_arg_val<uint32_t>(0);
-    const uint32_t tensor_row_tiles = get_arg_val<uint32_t>(1);
-    const uint32_t out_col_tiles = get_arg_val<uint32_t>(2);
-    const uint32_t num_ids = get_arg_val<uint32_t>(3);
-    const uint32_t core_first_tile = get_arg_val<uint32_t>(4);
-    const uint32_t core_num_tiles = get_arg_val<uint32_t>(5);
+    const uint32_t tensor_rows = get_common_arg_val<uint32_t>(common::TENSOR_ROWS);
+    const uint32_t tensor_row_tiles = get_common_arg_val<uint32_t>(common::TENSOR_ROW_TILES);
+    const uint32_t out_col_tiles = get_common_arg_val<uint32_t>(common::OUT_COL_TILES);
+    const uint32_t num_ids = get_common_arg_val<uint32_t>(common::NUM_IDS);
+    const uint32_t core_first_tile = get_arg_val<uint32_t>(rt::FIRST_TILE);
+    const uint32_t core_num_tiles = get_arg_val<uint32_t>(rt::NUM_TILES);
     if (core_num_tiles == 0) {
         return;
     }
