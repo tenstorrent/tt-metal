@@ -179,6 +179,9 @@ struct UnpackPlan
     /// no L1, it clears its Src bank and hands it to math once per streamed tile, in `writes` (the format math then
     /// moves the Dest tile into the bank in: MOVD2A). Its address steps are 0.
     bool bank_only = false;
+    /// Only row 0 of each face, into a Src bank cleared to 0 first (unpacker 0 to SrcA only): a reduce scaler of
+    /// which only row 0 counts, whatever its other rows hold (resolver/reduce.h, a sum by product).
+    bool first_row_only = false;
 };
 
 /// The order the unpackers walk their operands, for every op:
@@ -226,6 +229,7 @@ struct MathPlan
     bool by_product       = false;                ///< reduce: the sum as a product with the scaler (a 32-bit Dest), not by pooling
     bool accumulate       = false;                ///< matmul, mul, reduce: fold the result into what Dest holds instead of overwriting it
     bool src_a_from_dest  = false;                ///< eltwise binary: SrcA is moved in from the output tile in Dest (in0 is acc), not unpacked
+    bool reduce_scalar    = false;                ///< reduce: over every datum into datum [0, 0] (ReduceDim::Scalar)
 };
 
 /// What the packer does.

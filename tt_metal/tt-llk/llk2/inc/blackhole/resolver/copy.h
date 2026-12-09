@@ -15,8 +15,10 @@
 //   through SrcA   unpacker 0 writes the tile to SrcA, math moves it to Dest (MOVA2D). Every format the unpacker
 //                  can write to Src, and the only way with transpose
 //   straight       unpacker 0 writes the tile to Dest itself; math only waits for it. Only for 32-bit L1 formats
-//                  with a 32-bit Dest, where the trip through 19-bit SrcA would lose bits (Float32 -> TF32).
-//                  This is the test harness's unpack_to_dest rule: input is 32-bit and dest_acc is on
+//                  with a 32-bit Dest, where the trip through 19-bit SrcA would lose bits (Float32 -> TF32), and only
+//                  when src's buffer is configured to unpack to Dest (TensorSpec::unpack_to_dest: tt-metal's
+//                  UnpackToDestFp32 for its CB, through LLK2_CB_ID_FORMAT). A 32-bit buffer that is not goes through
+//                  SrcA as TF32, as LLK 1.0's copy_tile does for the same CB (llk-regen TI-5)
 // With transpose, the unpacker transposes inside each face (Haloize_mode) and math writes the faces back in
 // transposed order (face 1 <-> face 2). The unpacker cannot transpose on the way to Dest (ISA: UNPACR to Dest with
 // Haloize_mode is undefined), so a transposed 32-bit copy goes through SrcA as TF32.
@@ -36,16 +38,18 @@
 namespace llk
 {
 
-/// True when copy unpacks straight to Dest instead of through SrcA.
-constexpr bool copy_unpacks_to_dest(DataFormat l1, const copy_modifiers& mods, const KernelSettings& settings)
+/// True when copy unpacks src straight to Dest instead of through SrcA: src's buffer is configured so, its format is
+/// 32-bit, Dest is 32-bit, and nothing transposes.
+constexpr bool copy_unpacks_to_dest(const Spec& src, const copy_modifiers& mods, const KernelSettings& settings)
 {
-    return is_32bit_format(l1) && settings.dest_fp32 && !mods.transpose;
+    return src.unpack_to_dest && is_32bit_format(src.format) && settings.dest_fp32 && !mods.transpose;
 }
 
-/// The Dest format a copy of l1 produces.
-constexpr DataFormat copy_dest_format(DataFormat l1, const copy_modifiers& mods, const KernelSettings& settings)
+/// The Dest format a copy of src produces.
+constexpr DataFormat copy_dest_format(const Spec& src, const copy_modifiers& mods, const KernelSettings& settings)
 {
-    if (copy_unpacks_to_dest(l1, mods, settings))
+    const DataFormat l1 = src.format;
+    if (copy_unpacks_to_dest(src, mods, settings))
     {
         return l1; // the unpacker writes FP32 / INT32 / UINT32 unchanged
     }
@@ -64,7 +68,7 @@ constexpr Accepts copy_accepts(const Spec& src, const Spec&, const copy_modifier
     const bool layout  = is_contiguous(src.shape); // steps come from sizes, not strides
     // Integers: not ported.
     const bool formats = !is_integer_format(src.format) &&
-                         (copy_unpacks_to_dest(src.format, mods, settings) || src_register_format(src.format, settings.dest_fp32) != DataFormat::Invalid);
+                         (copy_unpacks_to_dest(src, mods, settings) || src_register_format(src.format, settings.dest_fp32) != DataFormat::Invalid);
     const bool runtime = !has_runtime_size(src); // a run-time size: not ported (resolver/work_counts.h)
     return {.storage = storage, .tiles = tiles, .layout = layout, .formats = formats, .runtime = runtime};
 }
@@ -72,13 +76,13 @@ constexpr Accepts copy_accepts(const Spec& src, const Spec&, const copy_modifier
 /// options: unpacker 0 to SrcA (math moves the tiles) or straight to Dest; the result is src's shape in Dest.
 constexpr OpConfig copy_options(const Spec& src, const Spec&, const copy_modifiers& mods, const KernelSettings& settings)
 {
-    const bool to_dest = copy_unpacks_to_dest(src.format, mods, settings);
+    const bool to_dest = copy_unpacks_to_dest(src, mods, settings);
     return {
         .in0           = to_dest ? OperandRep {.where = Where::Dest, .format = src.format}
                                  : OperandRep {.where = Where::SrcA, .format = src_register_format(src.format, settings.dest_fp32)},
         .in1           = {.where = Where::None, .format = DataFormat::Invalid},
         .math_fidelity = math_fidelity_lofi, // no fidelity phases
-        .result        = laid_out(src.shape.sizes, copy_dest_format(src.format, mods, settings), Storage::Dest),
+        .result        = laid_out(src.shape.sizes, copy_dest_format(src, mods, settings), Storage::Dest),
     };
 }
 

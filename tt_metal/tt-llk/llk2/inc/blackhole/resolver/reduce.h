@@ -29,16 +29,29 @@
 // Fidelity: max has no multiply (one phase). Sum runs the kernel's fidelity phases (GAPOOL multiplies by the
 // scaler); with HiFi2 or more a BF16 sum with a 1.0 scaler is exact per product.
 //
-// A 32-bit Dest. A max: the result is FP32 with 19 bits kept (TF32: what a Src register holds), the rest 0, which is
-// every bit of a max: its operands are Src datums. A sum's pooled rows would be cut to those 19 bits on their way to
-// column 0 (llk_lib/reduce.h has why), so there the sum is a product instead (reduce_sums_by_product): in times the
+// A 32-bit Dest. A max: the result is FP32 cut to the scaler's register format on its way to column 0 (16 bits with a
+// BF16 scaler, 19 with a Float32 one; llk_lib/reduce.h has why), as 1.0's reduce_tile. A sum's pooled rows would be
+// cut the same way, so there the sum is a product instead (reduce_sums_by_product): in times the
 // scaler's row 0 as a column, which MVMUL adds up in Dest at full width. Its plan is matmul's (resolver/matmul.h) for
 // in [R, N] and the scaler tile transposed, used for every K step: in to SrcB, the scaler to SrcA. The scaler's row 0
 // must then be 1.0 (or the mean's 1/N) over all 32 columns, not only face 0's 16. Transposed, a reduce scaler has that
 // row in column 0 and face 2's row 0 in column 16: the product has the sums in both, and math clears the faces of
 // column 16 (llk_lib/reduce.h).
 //
-// Not ported: column and scalar reduce, the 5-bit-exponent (FP16) formats, tiles other than 32x32.
+// Scalar (ReduceDim::Scalar, extension llk2.ext.reduce_scalar; LLK 1.0's REDUCE_SCALAR): the sum of every datum of
+// in, into datum [0, 0] of one output tile, every other datum 0. Pooled (never by product), as 1.0's
+// reduce_tile<REDUCE_SCALAR> per call: each tile of in, in L1 order, is pooled (all four faces) into a scratch Dest
+// row, with the scaler held in SrcB; llk_lib/reduce.h then moves its 16 partial sums into column 0 of SrcA and pools
+// them into Dest row 0, adding to the previous tiles' (FP32 in Dest). The partial sums make that trip through Src in
+// the scaler's register format (16 bits with a BF16 scaler), as 1.0's do; the result is bit-exact with 1.0's. The scaler applies at both pools, so the
+// result is the sum times the scaler squared: 1.0's REDUCE_SCALAR does the same; the model passes a ones tile.
+//   accepts   as a row reduce, but kind Sum, no seed, a 32-bit Dest (the model's; a 16-bit Dest is not tested, so
+//             refused), in contiguous and of compile-time size
+//   work      one output tile folding every tile of in (k_tiles = R x N)
+//   plan      the pooled plan with one run of k_tiles tiles, each one tile further on
+//
+// Not ported: column reduce, a scalar max or a seeded scalar, the 5-bit-exponent (FP16) formats, tiles other than
+// 32x32.
 
 #pragma once
 
@@ -55,20 +68,30 @@ namespace llk
 /// A sum in a 32-bit Dest is computed as a product with the scaler (the file comment); every other reduce by pooling.
 constexpr bool reduce_sums_by_product(const reduce_modifiers& mods, const KernelSettings& settings)
 {
-    return settings.dest_fp32 && mods.kind == ReduceKind::Sum;
+    return settings.dest_fp32 && mods.kind == ReduceKind::Sum && mods.dim == ReduceDim::Row;
+}
+
+/// A scalar reduce: every datum into datum [0, 0] (the file comment).
+constexpr bool reduce_is_scalar(const reduce_modifiers& mods)
+{
+    return mods.dim == ReduceDim::Scalar;
 }
 
 /// accepts: see the file comment.
-constexpr Accepts reduce_accepts(const Spec& in, const Spec& scaler, const reduce_modifiers& mods, const KernelSettings&)
+constexpr Accepts reduce_accepts(const Spec& in, const Spec& scaler, const reduce_modifiers& mods, const KernelSettings& settings)
 {
     const bool storage   = in.storage == Storage::L1 && scaler.storage == Storage::L1;
     const bool tiles     = has_default_tiles(in.shape) && has_default_tiles(scaler.shape);
     const bool shapes    = scaler.shape.sizes[TileY] == 1 && scaler.shape.sizes[TileX] == 1; // one scaler tile
-    const bool layout    = has_dense_tile_rows(in.shape) && is_contiguous(scaler.shape);     // in may be a window: its rows step by tile_row_step
-    const bool formats   = has_8bit_exponent(in.format) && has_8bit_exponent(scaler.format); // 5-bit exponents: not ported
-    const bool modifiers = mods.dim == ReduceDim::Row && (mods.kind == ReduceKind::Max || mods.kind == ReduceKind::Sum);
-    // A run-time size (resolver/work_counts.h): in's tile columns, the tiles folded into each output tile.
-    const bool runtime = (!has_runtime_size(in) || is_runtime_size(in, TileX)) && !has_runtime_size(scaler);
+    const bool scalar    = reduce_is_scalar(mods);
+    // in may be a window: its rows step by tile_row_step. A scalar reduce streams in as one run: contiguous.
+    const bool layout  = (scalar ? is_contiguous(in.shape) : has_dense_tile_rows(in.shape)) && is_contiguous(scaler.shape);
+    const bool formats = has_8bit_exponent(in.format) && has_8bit_exponent(scaler.format); // 5-bit exponents: not ported
+    const bool modifiers = (mods.dim == ReduceDim::Row && (mods.kind == ReduceKind::Max || mods.kind == ReduceKind::Sum)) ||
+                           (scalar && mods.kind == ReduceKind::Sum && !mods.accumulate && settings.dest_fp32);
+    // A run-time size (resolver/work_counts.h): in's tile columns, the tiles folded into each output tile. None for a
+    // scalar reduce.
+    const bool runtime = (!has_runtime_size(in) || (!scalar && is_runtime_size(in, TileX))) && !has_runtime_size(scaler);
     return {.storage = storage, .tiles = tiles, .shapes = shapes, .layout = layout, .formats = formats, .modifiers = modifiers, .runtime = runtime};
 }
 
@@ -78,6 +101,10 @@ constexpr OpConfig reduce_options(const Spec& in, const Spec& scaler, const redu
 {
     Dims out              = in.shape.sizes;
     out[TileX]            = 1; // one output tile per tile row
+    if (reduce_is_scalar(mods))
+    {
+        out[TileY] = 1; // one output tile
+    }
     const bool multiplies = mods.kind == ReduceKind::Sum;
     const bool by_product = reduce_sums_by_product(mods, settings);
     return {
@@ -92,6 +119,16 @@ constexpr OpConfig reduce_options(const Spec& in, const Spec& scaler, const redu
 constexpr Work reduce_work(const Spec& in, const Spec&, const OpConfig& config)
 {
     const Dims& out = config.result.shape.sizes;
+    if (out[TileY] != in.shape.sizes[TileY]) // a scalar reduce (reduce_options): every tile of in into one
+    {
+        return {
+            .tile_rows  = 1,
+            .tile_cols  = 1,
+            .k_tiles    = in.shape.sizes[TileY] * in.shape.sizes[TileX],
+            .face_r_dim = in.shape.sizes[DatumY],
+            .num_faces  = faces_per_tile(in.shape),
+        };
+    }
     return {
         .tile_rows  = out[TileY],
         .tile_cols  = out[TileX],
@@ -110,6 +147,9 @@ constexpr Plan reduce_product_plan(const Spec& in, const Spec& scaler, const red
     plan.in1.per_tile    = 0;
     plan.in1.per_run     = 0;
     plan.in1.per_step    = 0;
+    // Only the scaler's row 0 counts (as for the pools): unpack row 0 of each face into a cleared SrcA bank, so a
+    // scaler whose other rows are not 0 (a ones tile) still leaves only column 0 (and 16, cleared after) of the product.
+    plan.in1.first_row_only = true;
     plan.math.reduce     = mods.kind;
     plan.math.accumulate = mods.accumulate;
     plan.math.by_product = true;
@@ -123,8 +163,9 @@ constexpr Plan reduce_plan(const Spec& in, const Spec& scaler, const reduce_modi
     {
         return reduce_product_plan(in, scaler, mods, config, work);
     }
-    const std::uint32_t next_tile     = 1;                       // tiles from (r, n) to (r, n + 1)
-    const std::uint32_t next_tile_row = tile_row_step(in.shape); // tiles from (r, 0) to (r + 1, 0): k_tiles, or more for a window
+    const bool scalar                 = reduce_is_scalar(mods);
+    const std::uint32_t next_tile     = 1;                                   // tiles from (r, n) to (r, n + 1); scalar: L1 order
+    const std::uint32_t next_tile_row = scalar ? 0 : tile_row_step(in.shape); // tiles from (r, 0) to (r + 1, 0): k_tiles, or more for a window; scalar: one run
     const std::uint32_t no_step       = 0;                       // the walk has one step
 
     const UnpackPlan in_plan {
@@ -136,7 +177,9 @@ constexpr Plan reduce_plan(const Spec& in, const Spec& scaler, const reduce_modi
         .tile_bytes      = tile_bytes(in),
         .layout          = Layout::Tilized,
         .broadcast       = Broadcast::None,
-        .transpose_faces = true, // inside each face: GMPOOL / GAPOOL fold SrcA's columns, i.e. in's rows
+        // Row: inside each face, so GMPOOL / GAPOOL fold SrcA's columns, i.e. in's rows. Scalar: as it is, as 1.0's
+        // REDUCE_SCALAR (no haloize): the 16 partials are in's column sums, which the fold cuts (llk_lib/reduce.h).
+        .transpose_faces = !scalar,
         .per_tile        = next_tile,
         .per_run         = next_tile_row,
         .per_step        = no_step,
@@ -171,6 +214,7 @@ constexpr Plan reduce_plan(const Spec& in, const Spec& scaler, const reduce_modi
         .transpose_faces = false, // math transposes the pooled rows itself
         .reduce          = mods.kind,
         .accumulate      = mods.accumulate,
+        .reduce_scalar   = scalar,
     };
     return {.in0 = in_plan, .in1 = scaler_plan, .walk = walk, .math = math, .pack = {}, .work = work};
 }

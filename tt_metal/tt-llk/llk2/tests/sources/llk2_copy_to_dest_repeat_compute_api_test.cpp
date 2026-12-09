@@ -45,7 +45,10 @@ std::uint32_t math_sync_tile_dst_index = 0;
 constexpr DataFormat src_format = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
 
-inline constexpr auto& src_spec = llk::l1_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, src_format>;
+// The harness configures the input buffer to unpack to Dest (its unpack_to_dest rule picks it for 32-bit input with
+// a 32-bit Dest): LLK 2.0 takes that from the spec (an L1Format), and copies a 32-bit buffer that is not through SrcA.
+inline constexpr auto& src_spec =
+    llk::l1_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, llk::L1Format {.format = src_format, .unpack_to_dest = true}>;
 inline constexpr auto& out_spec = llk::l1_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, out_format>;
 inline constexpr auto& acc_spec = llk::dst_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, llk::kernel_dest_format>;
 

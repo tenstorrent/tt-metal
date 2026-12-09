@@ -40,13 +40,15 @@
 // no reduce mask. The moves run with the Src zero flag disabled, so a datum whose low byte is 0 is not flushed to 0
 // on the way.
 //
-// A 32-bit Dest. The pools write FP32 rows. The moves take a datum in the format of SrcA, which is the scaler bank's
-// implied one (BF16 for a BF16 scaler: 16 bits of the 32), so around them SrcA's format is set to TF32 from the format
-// register: MOVD2B then takes a datum's top 19 bits and MOVB2D writes them back as FP32, the low 13 bits 0. That is
-// every bit of a max (GMPOOL's operands are Src datums, 19 bits at most). A sum would be cut to 19 bits (11
-// significant ones), towards zero: the low 16 bits cannot follow in a second trip (with a 32-bit Dest, MOVB2D's
-// low-half form overwrites the whole datum; measured on the board: every result reads 0, in either order of the two
-// trips, though _llk_math_reduce_block_max_row_ issues that sequence for FP32).
+// A 32-bit Dest. The pools write FP32 rows. The moves take a datum in the implied Src format, which for MOVD2B /
+// MOVB2D is the format of the SrcB bank, i.e. the scaler's register format (unpack_dst_format of the scaler's CB in
+// tt-metal: BF16 for a BF16 scaler, TF32 for a Float32 one). So a pooled max of FP32 data with a BF16 scaler keeps its
+// top 16 bits (towards zero), with a Float32 scaler its top 19. This is LLK 1.0's reduce_tile (_llk_math_reduce_
+// REDUCE_ROW MAX, which leaves the implied format on), bit for bit on the board and on ttsim (llk-regen TI-11). Not
+// _llk_math_reduce_block_max_row_ (experimental, SDPA), which sets SrcA's format to TF32 around the moves for FP32:
+// no model kernel calls it.
+// A sum is never pooled in a 32-bit Dest (the low 16 bits cannot follow in a second trip: with a 32-bit Dest,
+// MOVB2D's low-half form overwrites the whole datum; measured on the board).
 //
 // So a sum in a 32-bit Dest is not pooled (P.by_product; resolver/reduce.h): the Plan is matmul's, in times the
 // scaler tile transposed, and matmul (llk_lib/matmul.h) runs it: MVMUL adds the products up in Dest at its full
@@ -54,27 +56,46 @@
 // has ones in column 16 too (face 2's row 0), so the product leaves the same sums there: reduce_product_execute marks
 // faces 1 and 3 zero, as the pooled form does.
 //
-// Seeds (P.accumulate). Without one, the two pooled rows are first marked undefined (ZEROACC), which a pool reads as its identity:
+// Seeds (P.accumulate). Without one, faces 0 and 1 (the two pooled rows' faces) are first marked undefined (ZEROACC), which a pool reads as its identity:
 // -infinity for GMPOOL, 0 for GAPOOL. With one, acc already holds a previous result (column 0 of faces 0 and 2) moved
 // into the pooled rows: a copy<copy_modifiers{.transpose = true}> of it puts face 0's column 0 in Dest row 0 and face
 // 2's in row 16 (face 2 -> face 1), exactly where the pools fold.
 //
 // Ported from: _llk_math_reduce_block_max_row_ (experimental/llk_math_reduce_custom.h: the pools, the transpose
-// through SrcB, _configure_preserve_zero_flag_state_ and, with a 32-bit Dest, the TF32 SrcA format around it), the sequence SDPA 1.0's
+// through SrcB, _configure_preserve_zero_flag_state_; not its TF32 SrcA format around the moves, see above), the sequence SDPA 1.0's
 // reduce_block_max_row_runtime runs, extended to GAPOOL for the sum. Differs from it in one place: SDPA 1.0 seeds
 // with copy_tile_custom (a within-face transpose), which puts face 2's column into row 32; here the bottom face row
 // pools into row 16, to take the plain transposed copy.
 //
 // Departures from the shape (llk_lib/thread.h), and why:
-//   - execute writes ALU config per output tile: the Src zero flag off for the moves and back, and with a 32-bit
-//     Dest SrcA's format (TF32 from the format register) for the moves and back to the implied one. The pools and
-//     the moves of one tile need different values, so the writes are inside the call's work. They follow the last
-//     pool and the last move with no wait for the FPU ("Pooled rows to column 0" in reduce_execute has the reason
-//     and the test). SrcA's format register is left holding TF32: it is read only while the implied format is off,
-//     and every math configure turns the implied format on (configure_math_formats).
+//   - execute writes ALU config per output tile: the Src zero flag off for the moves and back. The pools and the
+//     moves of one tile need different values, so the writes are inside the call's work. They follow the last pool
+//     and the last move with no wait for the FPU ("Pooled rows to column 0" in reduce_execute has the reason and the
+//     test).
 //   - a sum in a 32-bit Dest has no configure of its own: matmul's configure and execute run its Plan.
 //
-// Not HAL: nothing.
+// Scalar (P.scalar; resolver/reduce.h, extension llk2.ext.reduce_scalar), ported from tt-llk's
+// _llk_math_reduce_<REDUCE_SCALAR>, which LLK 1.0's reduce_tile runs once per input tile. First faces 0, 1, 2 of the
+// output tile are marked zero: row 0 (where the folds add up), the scratch row 16 (face 1's row 0) and the source of
+// zero rows. Then for every input tile, in L1 order: its four faces pool into the scratch row (scaler held in SrcB,
+// the data bank kept by the last pool), and reduce_scalar_fold folds that row's 16 partial sums into datum [0, 0]
+// (1.0 pools into row 4 and folds the same way; here the scaler's rows 1..3 are zeroed, so the result is clean
+// without a pack mask):
+//   1. the scaler's row 0 (SrcB row 0) is saved in Dest (row 48, face 3)
+//   2. SrcB rows 0..3 and 16..31 <- zero rows (face 2); SrcB row 16 <- the scratch row (the partials); TRNSPSRCB:
+//      SrcB rows 16..31 hold the partials in column 0, 0 elsewhere
+//   3. MOVB2A: SrcA rows 0..15 <- SrcB rows 16..31 (the tile's data bank, as 1.0 does)
+//   4. SrcB row 0 <- the saved scaler row (rows 1..3 stay 0 for the next tiles)
+//   5. one pool, every fidelity phase: Dest row r (r < 4, GAPOOL's four rows) += SrcB row r x SrcA: row 0 column 0
+//      adds the scaler times the sum of the partials, every other datum 0; the data bank goes back to the unpacker
+//      (and the scaler's after the last tile)
+//   6. the scratch face marked zero again
+// At the end faces 2 and 3 are marked zero. Partials are cut once per tile, the per-tile sums add up in FP32 in Dest:
+// bit for bit 1.0's result. The moves run in the implied format (the scaler's register format), as the pooled rows'
+// moves do and as 1.0's do: with a BF16 scaler each tile's partials make one trip at 16 bits.
+// Every ZEROACC in this file is a face's (no single-row ZEROACC: ttsim has no 32-bit single-row clear, clear_mode 4).
+//
+// Not HAL: MOVB2A (platform/move.h).
 
 #pragma once
 
@@ -89,6 +110,7 @@
 #include "hal/tensix_counters.h"
 #include "llk_lib/math_common.h" // configure_math_formats, set_addr_mod, dest_half_first_row, the replay slots
 #include "llk_lib/matmul.h"      // a sum in a 32-bit Dest is matmul's Plan
+#include "llk_lib/platform/move.h" // MOVB2A (the scalar form)
 #include "llk_lib/thread.h"
 #include "resolver/plan.h"
 #include "resolver/reduce_function.h"
@@ -115,6 +137,7 @@ struct reduce_params
     DataFormat src_a_format;     ///< the data's register format
     DataFormat src_b_format;     ///< the scaler's register format
     bool by_product;             ///< a sum in a 32-bit Dest: matmul runs the Plan, and this file only clears faces 1 and 3
+    bool scalar;                 ///< every datum into datum [0, 0] (the scalar form above)
 };
 
 /// The Plan of a reduce as math parameters.
@@ -132,6 +155,7 @@ constexpr reduce_params reduce_params_from(const Plan& plan)
         .src_a_format  = plan.in0.writes,
         .src_b_format  = plan.in1.writes,
         .by_product    = plan.math.by_product,
+        .scalar        = plan.math.reduce_scalar,
     };
 }
 
@@ -183,10 +207,11 @@ constexpr hal::replay::BufferRange reduce_tile_replay(const reduce_params& param
     return {reduce_replay_start, reduce_ops_per_tile(params)};
 }
 
-/// The Dest row (from the output tile's first row) face f pools into.
-constexpr std::uint32_t reduce_pool_row(std::uint32_t face)
+/// The Dest row (from the output tile's first row) face f pools into: the scratch row (face 1's row 0) for every face
+/// of a scalar reduce.
+constexpr std::uint32_t reduce_pool_row(const reduce_params& params, std::uint32_t face)
 {
-    return face < faces_per_face_row ? reduce_top_row : reduce_bottom_row;
+    return (params.scalar || face >= faces_per_face_row) ? reduce_bottom_row : reduce_top_row;
 }
 
 /// One pool of P into Dest row Row, then the counters move by address modifier AddrMod; Release hands a Src bank back.
@@ -203,15 +228,17 @@ inline __attribute__((always_inline)) void reduce_pool_face()
 {
     for (std::uint32_t phase = 0; phase + 1 < reduce_phases(P); phase++)
     {
-        reduce_pool<P, reduce_pool_row(F), reduce_next_phase>();
+        reduce_pool<P, reduce_pool_row(P, F), reduce_next_phase>();
     }
     if constexpr (F + 1 < P.num_faces)
     {
-        reduce_pool<P, reduce_pool_row(F), reduce_next_face>();
+        reduce_pool<P, reduce_pool_row(P, F), reduce_next_face>();
     }
     else
     {
-        reduce_pool<P, reduce_pool_row(F), reduce_tile_end, hal::fpu::SourceRelease::SrcA>();
+        // A scalar reduce releases each data bank itself, and keeps the last one (reduce_scalar_execute).
+        constexpr auto release = P.scalar ? hal::fpu::SourceRelease::None : hal::fpu::SourceRelease::SrcA;
+        reduce_pool<P, reduce_pool_row(P, F), reduce_tile_end, release>();
     }
 }
 
@@ -291,20 +318,6 @@ inline __attribute__((always_inline)) void reduce_row_to_column()
     reduce_rows_back<Face, 3>();
 }
 
-/// Which format the moves between Dest and SrcB take a datum in. Tf32 1: TF32, from SrcA's format register, so a
-/// 32-bit Dest datum's top 19 bits make the trip. Tf32 0: the format implied by the bank the unpacker filled, as
-/// configure_math_formats leaves it. SrcA's format register then still holds TF32: it is read only while the implied
-/// format is disabled, which nothing but this function does, and it writes the register then.
-template <std::uint32_t Tf32>
-inline __attribute__((always_inline)) void reduce_set_moves_tf32()
-{
-    if constexpr (Tf32 != 0)
-    {
-        cfg::write<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg0::SrcA, cfg::Sec::S0, format_id(DataFormat::Tf32)>();
-    }
-    cfg::write<cfg::Access::TensixCfgUnit, cfg::DisableImpliedFmt[cfg::SrcA], cfg::Sec::S0, Tf32>();
-}
-
 /// Marks Dest face `face` of the output tile at Dest row tile_row (absolute) zero (zero_dest_faces, math_common.h),
 /// and puts the math Dest offset back on the tile.
 template <reduce_params P>
@@ -336,11 +349,11 @@ inline __attribute__((always_inline)) void reduce_execute(std::uint32_t dest_row
         set_math_dest_row(tile_row);
         if constexpr (!P.accumulate)
         {
-            // The pools' identity in the two rows they fold into (-inf for max, 0 for sum).
-            hal::dst::run<hal::dst::Zero {
-                .scope = hal::dst::ZeroScope::SingleRow, .index = reduce_top_row, .width = reduce_dest_width(P), .address_mode = addr_mod_hold}>();
-            hal::dst::run<hal::dst::Zero {
-                .scope = hal::dst::ZeroScope::SingleRow, .index = reduce_bottom_row, .width = reduce_dest_width(P), .address_mode = addr_mod_hold}>();
+            // The pools' identity in the two rows they fold into (-inf for max, 0 for sum): faces 0 and 1 (rows 0..15,
+            // 16..31) marked zero, a face's ZEROACC each (see the file comment). The moves rewrite face 0 whole and
+            // faces 1 and 3 are marked zero again after.
+            reduce_zero_face<P>(tile_row, 0);
+            reduce_zero_face<P>(tile_row, 1);
         }
         for (std::uint32_t k = 0; k < wrapper::value(folded); k++)
         {
@@ -358,20 +371,118 @@ inline __attribute__((always_inline)) void reduce_execute(std::uint32_t dest_row
         // waits for the FPU in front of each write, and as one with the flag set through the pools or clear through
         // the moves.
         reduce_set_src_zero_flag<keep_every_datum>();
-        if constexpr (P.dest_fp32)
-        {
-            reduce_set_moves_tf32<1>();
-        }
         reduce_row_to_column<reduce_top_row, 0>();
         reduce_row_to_column<reduce_bottom_row, 2>();
-        if constexpr (P.dest_fp32)
-        {
-            reduce_set_moves_tf32<0>();
-        }
         reduce_set_src_zero_flag<default_zero_flag>();
         set<release_scaler>();
         reduce_zero_face<P>(tile_row, 1);
         reduce_zero_face<P>(tile_row, 3);
+    }
+}
+
+/// Moves Dest rows to SrcB: Rows rows from Dest row SrcRow (from the output tile's first row) to SrcB row DstRow.
+template <std::uint32_t SrcRow, std::uint32_t DstRow, hal::move::RowCount Rows>
+inline __attribute__((always_inline)) void reduce_dest_to_srcb()
+{
+    hal::move::run<hal::move::Transfer<hal::move::Dst, hal::move::SrcB> {
+        .source_row = SrcRow, .destination_row = DstRow, .address_mode = addr_mod_hold, .number_of_rows = Rows}>();
+}
+
+inline constexpr std::uint32_t reduce_scalar_scratch_face = 1;                 ///< the face whose row 0 one input tile pools into
+inline constexpr std::uint32_t reduce_scalar_zero_face    = 2;                 ///< the face marked zero as a source of zero rows
+inline constexpr std::uint32_t reduce_scalar_scaler_save  = 3 * max_face_rows; ///< the Dest row the scaler's row 0 waits in (face 3's row 0)
+
+/// A scalar reduce, after one input tile's pools (into Dest row reduce_bottom_row, face 1's row 0): its 16 partial
+/// sums folded into datum [0, 0], added to what row 0 holds (steps 1 to 7 of the file comment). Math holds the
+/// scaler's bank and this tile's data bank; the fold releases the data bank, and the scaler's bank too after the
+/// last tile (Last).
+template <reduce_params P, bool Last>
+inline __attribute__((always_inline)) void reduce_scalar_fold(std::uint32_t tile_row)
+{
+    using namespace hal::counters::rwc;
+    constexpr std::uint32_t default_zero_flag = src_zero_flag_disabled(P.src_a_format, P.src_b_format) ? 1u : 0u;
+    constexpr std::uint32_t keep_every_datum  = 1;
+    constexpr auto release_data = MathCounter {.src_a = Set(0), .flip = Src::A};
+    constexpr auto release_both = MathCounter {.src_a = Set(0), .src_b = Set(0), .dest = Set(0), .flip = Src::A | Src::B, .clear_fidelity = true};
+    constexpr std::uint32_t scratch_row = reduce_scalar_scratch_face * max_face_rows;
+    constexpr std::uint32_t zero_rows   = reduce_scalar_zero_face * max_face_rows;
+    static_assert(scratch_row == reduce_pool_row(P, 0), "a scalar reduce pools into the scratch face's row 0");
+
+    reduce_set_src_zero_flag<keep_every_datum>();
+    // 1. the scaler's row 0 to Dest.
+    hal::move::run<hal::move::Transfer<hal::move::SrcB, hal::move::Dst> {
+        .source_row = 0, .destination_row = reduce_scalar_scaler_save, .address_mode = addr_mod_hold, .number_of_rows = hal::move::rows::One}>();
+    // 2. SrcB rows 0..3 and 16..31 to 0, the partials to row 16, transposed into column 0.
+    // Four rows per MOVD2B, each naming its rows (a longer transfer would step through the hold address modifier).
+    reduce_dest_to_srcb<zero_rows, 0, hal::move::rows::Four>();
+    reduce_dest_to_srcb<zero_rows + 0, reduce_srcb_transpose_row + 0, hal::move::rows::Four>();
+    reduce_dest_to_srcb<zero_rows + 4, reduce_srcb_transpose_row + 4, hal::move::rows::Four>();
+    reduce_dest_to_srcb<zero_rows + 8, reduce_srcb_transpose_row + 8, hal::move::rows::Four>();
+    reduce_dest_to_srcb<zero_rows + 12, reduce_srcb_transpose_row + 12, hal::move::rows::Four>();
+    reduce_dest_to_srcb<scratch_row, reduce_srcb_transpose_row, hal::move::rows::One>();
+    hal::src<hal::SrcB>.transpose();
+    // 3. column 0 of SrcB rows 16..31 to SrcA rows 0..15 (this tile's data bank, as 1.0 does).
+    platform::move_srcb_to_srca_four_rows<0, reduce_srcb_transpose_row + 0, addr_mod_hold>();
+    platform::move_srcb_to_srca_four_rows<4, reduce_srcb_transpose_row + 4, addr_mod_hold>();
+    platform::move_srcb_to_srca_four_rows<8, reduce_srcb_transpose_row + 8, addr_mod_hold>();
+    platform::move_srcb_to_srca_four_rows<12, reduce_srcb_transpose_row + 12, addr_mod_hold>();
+    // 4. the scaler's row 0 back (rows 1..3 stay 0: the next tile's pools write 0 to the scratch rows 17..19).
+    reduce_dest_to_srcb<reduce_scalar_scaler_save, 0, hal::move::rows::One>();
+    reduce_set_src_zero_flag<default_zero_flag>(); // the pools read the flag
+    // 5. one pool of SrcA rows 0..15 (counters at 0: reduce_tile_end left them there), added into Dest row 0.
+    for (std::uint32_t phase = 0; phase + 1 < reduce_phases(P); phase++)
+    {
+        reduce_pool<P, reduce_top_row, reduce_next_phase>();
+    }
+    reduce_pool<P, reduce_top_row, reduce_tile_end>();
+    if constexpr (Last)
+    {
+        set<release_both>();
+    }
+    else
+    {
+        set<release_data>();
+    }
+    // 6. the scratch face back to the pools' identity for the next tile.
+    reduce_zero_face<P>(tile_row, reduce_scalar_scratch_face);
+}
+
+/// A scalar reduce: every tile of the run pooled into the scratch row and folded into Dest row 0 of the one output
+/// tile at Dest row dest_row (absolute), as LLK 1.0's reduce_tile<REDUCE_SCALAR> does per call; then every datum but
+/// [0, 0] to 0.
+template <reduce_params P>
+inline __attribute__((always_inline)) void reduce_scalar_execute(std::uint32_t dest_row)
+{
+    static_assert(P.tile_rows == 1 && P.kind == ReduceKind::Sum && !P.accumulate, "a scalar reduce is a sum into one tile, with no seed");
+    const std::uint32_t tile_row = dest_row;
+    // The folds' identity in row 0, the pools' in the scratch row, and the zero rows the fold copies: faces 0, 1, 2
+    // marked zero (a face's ZEROACC each: see the file comment).
+    reduce_zero_face<P>(tile_row, 0);
+    reduce_zero_face<P>(tile_row, reduce_scalar_scratch_face);
+    reduce_zero_face<P>(tile_row, reduce_scalar_zero_face);
+    for (std::uint32_t k = 0; k + 1 < P.k_tiles; k++)
+    {
+        hal::replay::run<reduce_tile_replay(P)>();
+        reduce_scalar_fold<P, false>(tile_row);
+    }
+    hal::replay::run<reduce_tile_replay(P)>();
+    reduce_scalar_fold<P, true>(tile_row);
+    // The other faces to 0 (face 1 is already: the last fold cleared it).
+    reduce_zero_face<P>(tile_row, 2);
+    reduce_zero_face<P>(tile_row, 3);
+}
+
+/// Before the product of a sum by product with no seed: faces 0 and 2 of every output tile marked zero, so the
+/// product (which adds into Dest) overwrites acc, as the Compute API says; faces 1 and 3 are cleared after.
+template <reduce_params P>
+inline __attribute__((always_inline)) void reduce_product_clear(std::uint32_t dest_row)
+{
+    set_hold_addr_mod();
+    for (std::uint32_t tile = 0; tile < P.tile_rows; tile++)
+    {
+        const std::uint32_t tile_row = dest_row + tile * dest_rows_per_tile(P);
+        reduce_zero_face<P>(tile_row, 0);
+        reduce_zero_face<P>(tile_row, 2);
     }
 }
 
@@ -400,10 +511,22 @@ inline __attribute__((always_inline)) void reduce(const WorkCounts<Pl.work>& cou
     constexpr reduce_params params = reduce_params_from(Pl);
     if constexpr (params.by_product)
     {
+        if constexpr (runs_on<On> && !params.accumulate)
+        {
+            reduce_product_clear<params>(dest_row);
+        }
         matmul<On, Pl>(counts, dest_row);
         if constexpr (runs_on<On>)
         {
             reduce_product_execute<params>(dest_row);
+        }
+    }
+    else if constexpr (params.scalar)
+    {
+        if constexpr (runs_on<On>)
+        {
+            reduce_configure<params>();
+            reduce_scalar_execute<params>(dest_row);
         }
     }
     else if constexpr (runs_on<On>)
