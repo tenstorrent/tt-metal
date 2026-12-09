@@ -380,6 +380,18 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
     const Dims d = check_shapes(q_in, k_in, v_in, g_in, beta_in);
     const uint32_t Bs = check_rules(
         d, initial_state, inplace_final_state, output_per_token_state, output_tensor, initial_state_block_idx, q_in);
+    // The state is written in place while other units still read the token inputs.
+    if (inplace_final_state) {
+        const std::pair<const ttnn::Tensor*, const char*> inputs[] = {
+            {&q_in, "q"}, {&k_in, "k"}, {&v_in, "v"}, {&g_in, "g"}, {&beta_in, "beta"}};
+        for (const auto& [t, name] : inputs) {
+            TT_FATAL(
+                !same_allocation(*initial_state, *t),
+                "{}: with inplace_final_state, initial_state must not share {}'s buffer",
+                kOp,
+                name);
+        }
+    }
 
     auto* dev = q_in.device();
     const uint32_t B = d.B;
