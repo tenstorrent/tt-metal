@@ -419,8 +419,8 @@ inline void bitonic_topk_ph0_to_3_group_body(bool sort_dir) {
  * @brief The 4 groups of one (face, col) sub-region: load16 / phases [PH_LO, PH_HI] / store16.
  *
  * @note noinline: inlined, every phase range would carry its own copy of the group loop.
- * @note `#pragma GCC unroll 0` pins the group loop, as the Wormhole port does: each iteration is
- *       already a long straight line of TTIs, so unrolling it only multiplies .text.
+ * @note `#pragma GCC unroll 0` pins the group loop: each iteration is already a long straight line
+ *       of TTIs, so unrolling it only multiplies .text.
  */
 template <bool is_fp32_dest_acc_en, int PH_LO, int PH_HI>
 [[gnu::noinline]] void bitonic_topk_ph0_to_3_group(bool sort_dir) {
@@ -429,7 +429,8 @@ template <bool is_fp32_dest_acc_en, int PH_LO, int PH_HI>
         bitonic_topk_load16<is_fp32_dest_acc_en>(4, 8);
         bitonic_topk_ph0_to_3_group_body<PH_LO, PH_HI>(sort_dir);
         if constexpr (PH_HI == 3) {
-            // Phase 3 alternates the bitonic direction per group, as the per-phase loop did.
+            // Phase 3 builds the bitonic sequence the merge phases consume, so its direction
+            // alternates per 16-datum group. Earlier phases ignore sort_dir entirely.
             sort_dir = !sort_dir;
         }
         bitonic_topk_store16<is_fp32_dest_acc_en, true>(4, 8);
@@ -442,11 +443,11 @@ using topk_group_fn = void (*)(bool);
  * @brief Pick the straight-line group body for a phase range starting at phase 0, so the group
  *        loop carries no runtime phase-range branches.
  *
- * Only PH_LO == 0 is instantiated: every in-tree caller starts the network at phase 0 (the public
- * topk_local_sort defaults i_start_phase to 0, and the Quasar MoE gate only varies the end phase),
- * and each instantiation inlines its own load16, phase bodies and store16 as raw TTIs. A resumed
- * sort (i_start_phase > 0) runs one phase per group pass instead, through
- * bitonic_topk_pick_single_phase_group, which is what the per-phase loop did before the fusion.
+ * Only PH_LO == 0 is instantiated, because each instantiation inlines its own load16, phase bodies
+ * and store16 as raw TTIs, and a caller that starts at phase 0 is the only one that can fuse the
+ * whole range: the public topk_local_sort defaults i_start_phase to 0 and the Quasar MoE gate
+ * varies only the end phase. A resumed sort (i_start_phase > 0) fuses nothing and goes through
+ * @ref bitonic_topk_pick_single_phase_group instead.
  *
  * @param ph_hi Last phase of the range, values = <0..LAST_FUSED_PHASE>
  */
@@ -461,8 +462,9 @@ inline topk_group_fn bitonic_topk_pick_ph0_to_3_group(int ph_hi) {
 }
 
 /**
- * @brief Pick the single-phase group body for a resumed sort (i_start_phase > 0), which fuses
- *        nothing and reproduces the pre-fusion per-phase pass.
+ * @brief Pick the single-phase group body for a resumed sort (i_start_phase > 0): one load16 /
+ *        one phase / one store16 per group, since a range that does not start at phase 0 is not
+ *        instantiated as a fused body.
  *
  * @param ph Phase to run, values = <1..LAST_FUSED_PHASE>
  */
@@ -491,10 +493,11 @@ inline topk_group_fn bitonic_topk_pick_single_phase_group(int ph) {
  *       LaneConfig bit [8] (EXCHANGE_SRCB_SRCC) that @ref bitonic_topk_ph3_st4_to_1 sets for the ArgMin
  *       path, breaking the index swap for multi-tile-row Ascending inputs. Matches the Blackhole reference.
  */
-// Top-level local-sort orchestrator. For each (face, col) sub-region of the dest tile,
-// walks phases [i_start_phase, i_end_phase]; phases 0..3 each emit 4 groups of
-// [load16, swap-body, store16] sequences; phase 4+ falls back to inline step-N..5
-// loops followed by the phase-3 helper for steps 4..1.
+// Top-level local-sort orchestrator. For each (face, col) sub-region of the dest tile, walks
+// phases [i_start_phase, i_end_phase]. A range starting at phase 0 runs its phases 0..3 as a
+// single pass of 4 groups, each group one [load16, those phases back to back, store16]; a resumed
+// range runs one such pass per phase. Phase 4+ falls back to inline step-N..5 loops followed by
+// the phase-3 helper for steps 4..1.
 //
 // The BH implementation uses replay slots for load/store and phase bodies. Quasar keeps
 // the network inline because replayed SFPSWAP sequences do not preserve the ordering
@@ -537,8 +540,8 @@ inline void calculate_bitonic_topk_phases_steps(
                     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, p_setrwc::SET_D);
                     bitonic_topk_pick_ph0_to_3_group<is_fp32_dest_acc_en>(ph_hi)(sort_dir);
                 } else {
-                    // Resumed sort: one phase per pass, as before the fusion. No in-tree caller
-                    // takes this path, so it is not worth an instantiation per range.
+                    // Resumed sort: one phase per pass. Only test_topk_quasar_split_phase reaches
+                    // this, so it is not worth a fused instantiation per range.
                     for (int p = phase; p <= ph_hi; p++) {
                         TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, p_setrwc::SET_D);
                         bitonic_topk_pick_single_phase_group<is_fp32_dest_acc_en>(p)(sort_dir);
@@ -549,61 +552,57 @@ inline void calculate_bitonic_topk_phases_steps(
 
             for (; phase < (i_end_phase + 1); phase++) {
                 TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, p_setrwc::SET_D);
-                {
-                    {
-                        // Phases 4..N: steps `num_steps`..5 are emitted inline;
-                        // steps 4..1 run through bitonic_topk_ph3_st4_to_1.
-                        const std::uint32_t num_steps = phase + 1;
-                        const std::uint32_t start_step = single_phase ? i_start_step : num_steps;
-                        const std::uint32_t end_step = single_phase ? i_end_step : 4;
-                        const std::uint32_t sorted_seq_length = 1 << num_steps;
-                        std::uint32_t datums_compared = 0;
+                // Phases 4..N: steps `num_steps`..5 are emitted inline;
+                // steps 4..1 run through bitonic_topk_ph3_st4_to_1.
+                const std::uint32_t num_steps = phase + 1;
+                const std::uint32_t start_step = single_phase ? i_start_step : num_steps;
+                const std::uint32_t end_step = single_phase ? i_end_step : 4;
+                const std::uint32_t sorted_seq_length = 1 << num_steps;
+                std::uint32_t datums_compared = 0;
 
-                        for (std::uint32_t step = start_step; step > end_step; step--) {
-                            // Steps N..5 (inline)
-                            TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, p_setrwc::SET_D);
-                            sort_dir = initial_sort_dir;
-                            std::uint32_t dist = (step == 5) ? 16 : 32;
-                            std::uint32_t inner_iter_count = dist >> 3;
-                            datums_compared = 0;
-                            std::uint32_t dst_offset = 0;
+                for (std::uint32_t step = start_step; step > end_step; step--) {
+                    // Steps N..5 (inline)
+                    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, p_setrwc::SET_D);
+                    sort_dir = initial_sort_dir;
+                    std::uint32_t dist = (step == 5) ? 16 : 32;
+                    std::uint32_t inner_iter_count = dist >> 3;
+                    datums_compared = 0;
+                    std::uint32_t dst_offset = 0;
 
-                            while (datums_compared < total_datums_to_compare) {
-                                for (std::uint32_t inner_iter = 0; inner_iter < inner_iter_count; inner_iter++) {
-                                    bitonic_topk_load16<is_fp32_dest_acc_en>(4, 2 * dist);
-                                    bitonic_topk_step_N(sort_dir);
-                                    bitonic_topk_store16<is_fp32_dest_acc_en, false>(4, 2 * dist);
+                    while (datums_compared < total_datums_to_compare) {
+                        for (std::uint32_t inner_iter = 0; inner_iter < inner_iter_count; inner_iter++) {
+                            bitonic_topk_load16<is_fp32_dest_acc_en>(4, 2 * dist);
+                            bitonic_topk_step_N(sort_dir);
+                            bitonic_topk_store16<is_fp32_dest_acc_en, false>(4, 2 * dist);
 
-                                    std::uint32_t dst_inc = 8;
-                                    dst_offset += dst_inc;
-                                    bool dst_cr = false;
-                                    if (inner_iter == (inner_iter_count - 1)) {
-                                        dst_cr = true;
-                                        dst_inc = 4 * dist;
-                                        dst_offset = 2 * dist;
-                                    } else if (dst_offset == 16) {
-                                        dst_cr = true;
-                                        dst_inc = 32;
-                                    }
-                                    bitonic_topk_inc_x8_dest(dst_inc, dst_cr);
-                                    datums_compared += 16;
-                                }
-                                sort_dir = (datums_compared == sorted_seq_length) ? !sort_dir : sort_dir;
+                            std::uint32_t dst_inc = 8;
+                            dst_offset += dst_inc;
+                            bool dst_cr = false;
+                            if (inner_iter == (inner_iter_count - 1)) {
+                                dst_cr = true;
+                                dst_inc = 4 * dist;
+                                dst_offset = 2 * dist;
+                            } else if (dst_offset == 16) {
+                                dst_cr = true;
+                                dst_inc = 32;
                             }
-                        }
-
-                        // Steps 4..1.
-                        sort_dir = initial_sort_dir;
-                        TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, p_setrwc::SET_D);
-                        datums_compared = 0;
-                        while (datums_compared < total_datums_to_compare) {
-                            bitonic_topk_load16<is_fp32_dest_acc_en>(4, 8);
-                            bitonic_topk_ph3_st4_to_1(sort_dir);
-                            bitonic_topk_store16<is_fp32_dest_acc_en, true>(4, 8);
+                            bitonic_topk_inc_x8_dest(dst_inc, dst_cr);
                             datums_compared += 16;
-                            sort_dir = (datums_compared == sorted_seq_length) ? !sort_dir : sort_dir;
                         }
+                        sort_dir = (datums_compared == sorted_seq_length) ? !sort_dir : sort_dir;
                     }
+                }
+
+                // Steps 4..1.
+                sort_dir = initial_sort_dir;
+                TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, p_setrwc::SET_D);
+                datums_compared = 0;
+                while (datums_compared < total_datums_to_compare) {
+                    bitonic_topk_load16<is_fp32_dest_acc_en>(4, 8);
+                    bitonic_topk_ph3_st4_to_1(sort_dir);
+                    bitonic_topk_store16<is_fp32_dest_acc_en, true>(4, 8);
+                    datums_compared += 16;
+                    sort_dir = (datums_compared == sorted_seq_length) ? !sort_dir : sort_dir;
                 }
             }
 
