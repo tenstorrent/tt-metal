@@ -52,8 +52,31 @@ blx04 job); D = which layer owns ErosMax colour. no_push: read and measure only.
 - Detached run `pairs1565` (21:31 EST) does the other 29 pairs; rows in
   `/home/smarton/fasth3/private/erosmax-colour/t1565/rows/*.json`; log `tt-project/state/runs/5942/pairs1565.log`.
 
+- `FIRST: served f301 difference:` note sent (about 21:30 EST) with the four rows.
+- B done. Tip's test with 7a06b31c9dfe's chroma_ramp.py + policy.py: 1 failed at line 337 (match case, log
+  'picture gain 1.0000 is outside 0.9 to 0.99; left out'); tip with only the floor lines removed: 1 failed at
+  line 355 (hump case, 0.9558823 > 0.995). Both parts of the change are covered. Worktree restored, clean.
+  Findings: (1) test fails without each part; (2) the commit's stated cause (running peak over a hump gave f301's
+  0.966) is not what our replay shows: old trim alone reads 0.999/0.998 at frames 8/24, 0.967 only with the
+  export's band hold on top, and the commit moves that to 0.969; f301's own decoded frames not measured by us;
+  (3) the match rule reads decoded frame 0 before export and pin, so it cannot see the export; on blx04 frames
+  picture gain is 0.946 and it does not fire; (4) the match return comes before the frame-0-relative ramp trim: a
+  clip whose frame 0 matches the picture and then rises stays as decoded; (5) the floor's `if picture_gain >= low`
+  also acts above 1.010 although the log says 'left out': not logged, not tested; (6) floors use raw per-frame
+  magnitudes, gains the smoothed running peak, and frame 8's floor sets every later frame's gain; (7) an unrelated
+  LTX test-file fix is bundled; (8) the policy comment cites #9705's f301 numbers as its premise.
+- pairs1565 ended 21:40 EST: 30 of 30 JSONs, 0 FAILED.
+- diag1565.py (s44 10 s wide, first 25 frames): over all pixels the trimmed frame and the export-gained frame are
+  nearly the same (frame 8 counted dCb -0.520 against -0.466, dCr +0.090 against +0.092), yet the band hold's
+  offsets after the trim are Cb -0.80..-0.94, Cr -0.37..-0.53 against Cb -0.30..-0.57, Cr 0..+0.54.
+- Hypothesis, NOT yet checked: the band hold samples chroma at stride 2 (TONE_MATCH_STRIDE), which meets only
+  cells (0,0),(0,2),(2,0),(2,2) of the trim's 4x4 ordered dither = levels 0,2,3,1 of 16 (mean 0.125, not 0.5), so
+  the sampled trimmed chroma reads about 0.375 low in Cb and Cr; the hold adds that to every pixel, which on this
+  green scene (Cb -15, Cr -2.4) takes about 3% off the magnitude. Check: mean (trim - gain) chroma at [::2, ::2]
+  against all pixels on frame 8.
+
 ## Next step
-1. `ttp note "FIRST: served f301 difference: ..."` with the four rows.
-2. B: tip's test against 7a06b31c9dfe's chroma_ramp.py/policy.py in the worktree (restore after); findings.
-3. When pairs1565 ends: table over the JSONs (table1565.py), `FIRST: pairs on 5c9369c8:` note, D's rows and pick,
-   note to sulphur (promised by 22:30 EST), result.json; `tp-commit --check`.
+1. `fasth3-cpu python_env/bin/python tt-project/t1565/table1565.py <rows dir>`; `FIRST: pairs on 5c9369c8:` note.
+2. Optional: the stride-2/dither check (one small run).
+3. D's rows and pick; note to sulphur (promised by 22:30 EST); result.json (cells pairs-on-tip, commit-read,
+   export-cause, layer-options; no_push); `tp-commit --check`.
