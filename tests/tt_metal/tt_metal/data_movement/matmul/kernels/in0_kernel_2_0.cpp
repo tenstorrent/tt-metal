@@ -56,6 +56,10 @@ void kernel_main() {
         }
     }
 
+    // The firmware does not drain NoC transactions at kernel exit.
+    noc.async_write_barrier();
+    noc.async_atomic_barrier();
+
     DeviceTimestampedData("Test id", test_id);
     DeviceTimestampedData("Number of transactions", num_subblocks_k_dim);
     DeviceTimestampedData("Transaction size in bytes", k_subblock_size_bytes);
