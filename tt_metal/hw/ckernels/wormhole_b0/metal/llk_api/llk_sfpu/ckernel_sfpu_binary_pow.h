@@ -393,9 +393,16 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
         }
         v_endif;
         v_if(base < 0.f) {
-            auto inf_pow_int = sfpi::convert<sfpi::vSMag16>(abs_pow, sfpi::RoundMode::Nearest);
-            auto inf_pow_rounded = sfpi::convert<sfpi::vFloat>(inf_pow_int, sfpi::RoundMode::Nearest);
-            v_if(inf_pow_rounded == abs_pow) { y = sfpi::setsgn2(y, inf_pow_int); }
+            // In float32, any odd integer has an unbiased exponent from 0 to 23.
+            const sfpi::vInt exponent = sfpi::exexp(abs_pow);
+            v_if(exponent >= 0 && exponent <= 23) {
+                const sfpi::vInt ones_bit = sfpi::shft(sfpi::vInt(1), 23 - exponent, sfpi::ShiftMode::Logical);
+                const sfpi::vInt mantissa = sfpi::exman(abs_pow, sfpi::MantissaMode::ImplicitOne);
+                v_if((mantissa & (ones_bit | (ones_bit - 1))) == ones_bit) {
+                    y = sfpi::copysgn(y, sfpi::vFloat(-1.0f));
+                }
+                v_endif;
+            }
             v_endif;
         }
         v_endif;
