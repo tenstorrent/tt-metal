@@ -104,12 +104,13 @@ repos:
       files: ^(ttnn/ttnn/.*\.py|scripts/validate_no_global_torch_imports\.py)$
 - repo: local
   hooks:
-    - id: check-models-do-not-import-tests
-      name: Forbid models from importing the tests package
-      entry: python3 scripts/check_models_do_not_import_tests.py
+    - id: check-import-layering
+      name: Forbid ttnn and models from importing across the layering boundary
+      entry: python3 scripts/check_import_layering.py
       language: system
       pass_filenames: false
-      files: ^models/.*\.py$
+      # Editing the script rescans ttnn/ and models/.
+      files: ^(ttnn/.*\.py|models/.*\.py|scripts/check_import_layering\.py)$
 - repo: local
   hooks:
     - id: check-unit-tests-do-not-import-models
@@ -205,6 +206,7 @@ repos:
           scripts/precommit_common\.py|
           scripts/validate_no_global_torch_imports\.py|
           scripts/(test_)?check_bool_from_arithmetic\.py|
+          scripts/(test_)?check_import_layering\.py|
           scripts/(test_)?check_redefined_helpers\.py|
           scripts/(test_)?check_ttnn_tests_do_not_import_shared_helpers\.py|
           tt_metal/tt-llk/infra/check_dest_to_src_wait\.py|
