@@ -40,6 +40,20 @@ test_open     DecodeModel.open(...) / close() without the test's mesh fixture, a
               side's warm-up (two passes of all 8 rows on token 0 at positions 0 and 1, the second with
               want_logits, then a reset of every row), a short conversation, close.
 
+The host control and the checkpoint (hy4_backbone_decode_spec.md 3.3): the control's file (tests/host_own_rows.py) is
+by default generated/hy4_preview/logs/mf_own_rows_L<N>_P<P>.pt for the preview and
+$HY4_GOLDEN_DIR/control/mf_own_rows_L<N>_P<P>.pt for tencent/Hy4 (HY4_DM_CONTROL names another); the traced and
+untraced logits test_golden saves lie beside it in the same way. A control file names its model (the checkpoint's
+stamp), its latent eps and its golden (fields ``model``, ``latent_eps``, ``golden``); one of another checkpoint or eps
+or golden is refused, a file without the fields is a preview control at 1e-6.
+    HY4_DM_REQUIRE_CONTROL=1   test_golden fails without a control (default: one info line, and the test falls back
+                               to logits PCC > 0.7 against the golden)
+    HY4_DM_GATE=<name=value,..>  test_golden asserts the numbers ``summarise`` logs, each a lower bound: gold_min,
+                               gold_mean (logits PCC against the golden, min / mean over steps and rows), ctl_min,
+                               ctl_mean (against the host control), ctl_tokens (the device's token = the control's, of
+                               steps x rows), rows_same (steps on which every row gave the same token); a ctl_* gate
+                               without a control fails
+
 Lines start with HY4_MF.
 """
 
@@ -51,6 +65,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.experimental.hy4_preview.checkpoint import checkpoint, checkpoint_or_none
 from models.experimental.hy4_preview.fused.model.decode_model import DecodeModel, mesh_requirements
 from models.experimental.hy4_preview.fused.model.program import is_mock
 from models.experimental.hy4_preview.fused.projections import prepare as PP
@@ -69,9 +84,38 @@ MAX_POSITIONS = int(os.environ.get("HY4_DM_MAX_POSITIONS", "65536"))
 TOPK = 2048
 LONG = int(os.environ.get("HY4_DM_LONG", "300"))  # test_rows: the tokens of the row whose conversation crosses chips
 TRACE_REGION = 64 << 20
+
+
+def family_dir(name: str) -> str:
+    """Where this file's control and saved logits named ``name`` lie: the preview's as before
+    (generated/hy4_preview/logs), tencent/Hy4's under $HY4_GOLDEN_DIR/control/ (the preview's names must not be read
+    or overwritten by an Hy4 job). No checkpoint (HY4_HF_MODEL unset): the preview's place."""
+    ck = checkpoint_or_none()
+    if ck is None or ck.family == "preview":
+        return f"generated/hy4_preview/logs/{name}"
+    return os.path.join(hf_harness.GOLDEN_ROOT, "control", name)
+
+
 # the host control of this form (tests/host_own_rows.py: the reference on its own nearest-packed rows with the device's
 # expert formats): the logits of the golden's steps per variant
-CONTROL = os.environ.get("HY4_DM_CONTROL") or f"generated/hy4_preview/logs/mf_own_rows_L{LAYERS}_P{PROMPT}.pt"
+CONTROL = os.environ.get("HY4_DM_CONTROL") or family_dir(f"mf_own_rows_L{LAYERS}_P{PROMPT}.pt")
+REQUIRE_CONTROL = os.environ.get("HY4_DM_REQUIRE_CONTROL", "0") == "1"
+GATE_NAMES = ("gold_min", "gold_mean", "ctl_min", "ctl_mean", "ctl_tokens", "rows_same")
+
+
+def gates(text=None) -> dict:
+    """HY4_DM_GATE ("name=value,.."): {name: lower bound} of ``summarise``'s numbers; an unknown name is an error."""
+    text = os.environ.get("HY4_DM_GATE", "") if text is None else text
+    out = {}
+    for item in (t.strip() for t in text.split(",")):
+        if not item:
+            continue
+        name, sep, value = item.partition("=")
+        assert sep and name.strip() in GATE_NAMES, f"HY4_DM_GATE: {item!r}; names {GATE_NAMES}, as name=value"
+        out[name.strip()] = float(value)
+    return out
+
+
 CONTROL_VARIANT = os.environ.get("HY4_DM_CONTROL_VARIANT", "near.bfp4")
 KEEP = os.environ.get("HY4_DM_KEEP", "")  # test_golden: a file for the run's tokens of every step and logits of some
 KEEP_EVERY = int(os.environ.get("HY4_DM_KEEP_EVERY", "4"))
@@ -237,12 +281,39 @@ def golden_picks(g, j):
     return of
 
 
-def control_logits():
-    """[steps, vocab] of the host control's variant, or None when the control has not been run for this golden."""
+def check_control(kept: dict, golden=None, ck=None, path=CONTROL) -> None:
+    """Refuse a host control of another checkpoint, latent eps or golden than this run's: the control's ``model``
+    (a checkpoint stamp: name and fingerprint compared), ``latent_eps`` and ``golden`` (the golden file's name,
+    compared with ``golden["meta"]["file"]`` when both exist). A file without the fields is a preview control at
+    1e-6 (the files written before tests/host_own_rows.py recorded them)."""
+    ck = ck or checkpoint()
+    model = kept.get("model") or {"name": "tencent/Hy4-preview"}
+    eps = float(kept.get("latent_eps", 1e-6))
+    bad = []
+    if model.get("name") != ck.name:
+        bad.append(f"model {model.get('name')}, this run's {ck.name}")
+    elif model.get("fingerprint") not in (None, ck.fingerprint):
+        bad.append(f"embedding fingerprint {model.get('fingerprint')}, this run's {ck.fingerprint}")
+    if eps != float(ck.latent_eps):
+        bad.append(f"latent eps {eps}, this run's {ck.latent_eps}")
+    mine = None if golden is None else golden.get("meta", {}).get("file")
+    if kept.get("golden") and mine and os.path.basename(str(kept["golden"])) != os.path.basename(mine):
+        bad.append(f"golden {os.path.basename(str(kept['golden']))}, this run's {os.path.basename(mine)}")
+    assert not bad, f"the host control {path} is not this run's: " + "; ".join(bad)
+
+
+def control_logits(golden=None):
+    """[steps, vocab] of the host control's variant, or None when the control has not been run for this golden
+    (with HY4_DM_REQUIRE_CONTROL=1 a missing control fails). A control of another checkpoint, eps or golden is
+    refused (check_control)."""
     if not os.path.isfile(CONTROL):
+        assert not REQUIRE_CONTROL, f"HY4_DM_REQUIRE_CONTROL=1: no host control at {CONTROL} (tests/host_own_rows.py)"
         return None
     kept = torch.load(CONTROL, weights_only=False)
-    return kept["logits"].get(CONTROL_VARIANT)
+    check_control(kept, golden)
+    out = kept["logits"].get(CONTROL_VARIANT)
+    assert out is not None or not REQUIRE_CONTROL, f"HY4_DM_REQUIRE_CONTROL=1: {CONTROL} has no {CONTROL_VARIANT}"
+    return out
 
 
 def compare_step(model, g, j, got, rows, table, control=None):
@@ -300,17 +371,51 @@ def summarise(table, label):
         )
     else:
         logger.info(f"HY4_MF {label}: no host control at {CONTROL} (tests/host_own_rows.py)")
-    same = [
+    same = steps_rows_same(table)
+    logger.info(
+        f"HY4_MF {label} GOLDEN STEPS: steps on which every row gave the same token (the rows run the same conversation): {sum(same)} of {len(same)}"
+    )
+    # (the list of differing entries, as before: test_prefill_decode.py and test_prefill_beside_decode.py call this;
+    # test_golden takes the gate figures from numbers(table))
+    return wrong
+
+
+def steps_rows_same(table) -> list:
+    """Per step of ``table`` (its entries grouped by step, the rows in order): whether every row gave the same token."""
+    rows = sorted({t["row"] for t in table})
+    return [
         all(
             t["token"] == table[i - i % len(rows)]["token"]
             for t in table[i - i % len(rows) : i - i % len(rows) + len(rows)]
         )
         for i in range(0, len(table), len(rows))
     ]
-    logger.info(
-        f"HY4_MF {label} GOLDEN STEPS: steps on which every row gave the same token (the rows run the same conversation): {sum(same)} of {len(same)}"
-    )
-    return wrong
+
+
+def numbers(table) -> dict:
+    """The figures ``summarise`` logs, by the names HY4_DM_GATE takes (ctl_*: None without a control)."""
+    control = table[0]["ctl_token"] is not None
+    same = steps_rows_same(table)
+    return {
+        "gold_min": min(t["pcc"] for t in table),
+        "gold_mean": sum(t["pcc"] for t in table) / len(table),
+        "ctl_min": min(t["ctl_pcc"] for t in table) if control else None,
+        "ctl_mean": sum(t["ctl_pcc"] for t in table) / len(table) if control else None,
+        "ctl_tokens": sum(t["token"] == t["ctl_token"] for t in table) if control else None,
+        "rows_same": sum(same),
+    }
+
+
+def check_gates(found: dict, wanted: dict, label: str) -> None:
+    """HY4_DM_GATE's lower bounds against ``numbers``: every miss in one message; a ctl_* gate without a control
+    is a miss."""
+    missed = [
+        f"{name} {found[name] if found[name] is None else round(found[name], 6)} < {bound}"
+        for name, bound in wanted.items()
+        if found[name] is None or found[name] < bound
+    ]
+    logger.info(f"HY4_MF {label} GATES (HY4_DM_GATE) {wanted}: found {found}; missed {missed}")
+    assert not missed, f"{label}: HY4_DM_GATE missed: {missed}"
 
 
 def check_runs(model, steps, label):
@@ -333,6 +438,10 @@ def test_golden(mesh_device):
     g = golden_of()
     N, steps, ids = g["meta"]["prompt_len"], g["meta"]["steps"], g["input_ids"]
     label = label_of("decode model, the golden fed from position 0")
+    # (HY4_DM_GATE parsed and the control checked before the build, on the mock too: a mistyped gate, a missing
+    # control under HY4_DM_REQUIRE_CONTROL=1 or a control of another checkpoint fails the mock pre-run already)
+    wanted = gates()
+    control = control_logits(g)
     model = build(mesh_device)
     for r in range(8):
         model.reset_row(r)
@@ -356,7 +465,6 @@ def test_golden(mesh_device):
     probe_at = {int(v) for v in os.environ.get("HY4_DM_PROBE_AT", "").split(",") if v}
     table, t0, times, kept_logits = [], time.perf_counter(), [], []
     keep = dict(tokens=[], steps=[], logits=[])
-    control = control_logits()
     for s in range(total):
         j = s - (N - 1)
         tokens, positions = feed(s)
@@ -417,8 +525,10 @@ def test_golden(mesh_device):
             f"HY4_MF {label}: the first {total} steps only, each selection exact, tokens out {got}; status {status or 'at rest'}; canary {model.st.canary_summary()}"
         )
         assert not status, status
+        assert not wanted, f"HY4_DM_GATE {wanted}: the run reached no golden step (HY4_DM_STEPS {total})"
         return
     wrong = summarise(table, label)
+    found = numbers(table)
     plain = [t for i, t in enumerate(times) if i >= 3]
     logger.info(
         f"HY4_MF {label}: {total} steps ({N - 1} prompt steps and {steps} golden steps) in {time.perf_counter() - t0:.0f} s on the host "
@@ -429,10 +539,12 @@ def test_golden(mesh_device):
     check_runs(model, total, label)
     if ROWS_ON == list(range(8)) and total == N - 1 + steps:
         # row 0's logits of the golden's steps, kept per form: the traced job against the untraced one, bit for bit
-        name = (
-            lambda traced: f"generated/hy4_preview/logs/mf_dm_logits_L{LAYERS}_P{PROMPT}_{'traced' if traced else 'untraced'}.pt"
-        )
+        name = lambda traced: family_dir(
+            f"mf_dm_logits_L{LAYERS}_P{PROMPT}_{'traced' if traced else 'untraced'}.pt"
+        )  # (the preview's place as before; tencent/Hy4's beside its control)
         mine = [t["token"] for t in table if t["row"] == 0]
+        if checkpoint().family != "preview":  # (the preview's directory is B0's link, never made here)
+            os.makedirs(os.path.dirname(name(TRACE)), exist_ok=True)
         torch.save({"logits": torch.stack(kept_logits), "tokens": mine}, name(TRACE))
         if os.path.isfile(name(not TRACE)):
             old = torch.load(name(not TRACE), weights_only=False)
@@ -448,6 +560,8 @@ def test_golden(mesh_device):
         assert min(t["ctl_pcc"] for t in table) > 0.9, "logits far from the host control's of the device's formats"
     else:
         assert min(t["pcc"] for t in table) > 0.7, "logits far from the golden's"
+    if wanted:
+        check_gates(found, wanted, label)
 
 
 @galaxy

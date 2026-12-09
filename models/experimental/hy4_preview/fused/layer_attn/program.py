@@ -407,6 +407,26 @@ class Layout:
         assert k * PART <= self.s2_x and (cap == L.ROWS or self.s2_end <= self.arena)
 
 
+def checkpoint_eps(latent_eps=None, key_eps=None) -> tuple:
+    """(latent eps, index-key eps) of an attention layer: the values given, else the process's checkpoint's
+    (checkpoint.py checkpoint_or_none: ``latent_eps`` and ``index_key_eps``), else, in a process without one
+    (HY4_HF_MODEL unset: host tests on stand-ins), the preview's 1e-6 and 1e-5 (reference/attention.py
+    AttentionConfig.norm_eps, reference/indexer.py IndexerConfig.norm_eps). The defaults must follow the checkpoint:
+    a layer built on Hy4's weights at the preview's 1e-6 runs about 1e-4 relative off and no PCC gate notices it
+    (spec hy4_backbone_decode_spec.md 3.3)."""
+    if latent_eps is None or key_eps is None:
+        from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+        from models.experimental.hy4_preview.reference.attention import AttentionConfig
+        from models.experimental.hy4_preview.reference.indexer import IndexerConfig
+
+        ck = checkpoint_or_none()
+        if latent_eps is None:
+            latent_eps = AttentionConfig().norm_eps if ck is None else ck.latent_eps
+        if key_eps is None:
+            key_eps = IndexerConfig().norm_eps if ck is None else ck.index_key_eps
+    return float(latent_eps), float(key_eps)
+
+
 def is_mock() -> bool:
     return tp.is_mock()
 
@@ -650,13 +670,17 @@ class AttnLayer:
         fixed_land=None,
         qa2=None,
         latent_eps=None,
+        key_eps=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
         holds what each chip's page must be. The other kernels run into their bounded waits.
         latent_eps: the eps of the two latent norms (q_a_layernorm in the query group's units, kv_a_layernorm in the
-        append). None: the preview's 1e-6 (reference/attention.py AttentionConfig.norm_eps; the kernels as they were).
-        Hy4's is its rms_norm_eps 1e-5 (spec 2.2): the query group's units are then built with HY4P_NORM_EPS."""
+        append). None: the checkpoint's (checkpoint_eps: $HY4_HF_MODEL's; without one the preview's 1e-6). At 1e-6
+        the kernels are built as they were (no define); any other value (Hy4's rms_norm_eps 1e-5, spec 2.2) builds
+        the query group's units with HY4P_NORM_EPS.
+        key_eps: the eps of a full layer's index-key LayerNorm (the append's key core, a compile-time word). None: the
+        checkpoint's (1e-5 in both checkpoints; without one IndexerConfig's 1e-5)."""
         self.parse_only, self.parsed, self.hand_overs = parse_only, {}, {}
         self.hand_overs2, self.col_groups = (
             {},
@@ -986,7 +1010,8 @@ class AttnLayer:
         self.post_unicast = bool(post_unicast)
         from models.experimental.hy4_preview.reference.attention import AttentionConfig as _AC
 
-        self.latent_eps = float(_AC().norm_eps if latent_eps is None else latent_eps)
+        # (the preview's 1e-6 is the kernels' own default: no define then, so the preview's binaries stay as they were)
+        self.latent_eps, self.index_key_eps = checkpoint_eps(latent_eps, key_eps)
         self.proj_kw = dict(
             fmt=fmt,
             defines=list(proj_defines)
@@ -1026,7 +1051,7 @@ class AttnLayer:
         self.keys = self.key_wb = self.key_h = self.key_frames = self.key_geometry = None
         # key_dry (bring-up): the key core reads and keeps the blocks its rows would go to and writes nothing
         self.key_dry = key_dry
-        self.key_rank, self.key_eps = 0, 1e-5
+        self.key_rank, self.key_eps = 0, self.index_key_eps
         # index_query (a full layer; PLAN.md section 21.3): P1 writes the scan's query. The pre hub gives the pre
         # group the step's cos / sin tiles (so the index-query tiles' rope dims are valid) and hands the chip's 4
         # index-query tiles to the sender; one more Xa op per chip and chip 22's pool op (the head weights) land on
@@ -1359,11 +1384,9 @@ class AttnLayer:
                 ttnn.deallocate(self.kv_norm)
             self.set_kv_norm(lw.kv_norm, self.latent_eps if latent_eps is None else float(latent_eps))
             if self.full:  # the key LayerNorm's weight and bias go where the key row is finished
-                from models.experimental.hy4_preview.reference.indexer import IndexerConfig
-
                 if free and self.key_wb is not None:
                     ttnn.deallocate(self.key_wb)
-                self.set_key_norm(lw.key_norm_w, lw.key_norm_b, IndexerConfig().norm_eps)
+                self.set_key_norm(lw.key_norm_w, lw.key_norm_b, self.index_key_eps)
         ttnn.synchronize_device(self.mesh)
 
     def set_cache(self, cfg: SL.SparseMlaConfig, kv, sel, layer, keep_out=False):
@@ -3311,8 +3334,9 @@ class AttnLayer:
             ttnn.copy_host_to_device_tensor(self._replicated(cs, ttnn.bfloat16, ttnn.TILE_LAYOUT), self.cs)
 
     # ------------------------------------------------------------------------------------------ the latent append
-    def set_kv_norm(self, weight, eps=1e-6):
-        """The layer's kv_a_layernorm weight [512] (a DRAM tensor of 16 tiles, the weight on every row) and eps."""
+    def set_kv_norm(self, weight, eps):
+        """The layer's kv_a_layernorm weight [512] (a DRAM tensor of 16 tiles, the weight on every row) and eps. The
+        eps has no default: it is the checkpoint's (or a draft layer's own), never a silent 1e-6."""
         assert self.append is not None and tuple(weight.shape) == (L.KV_LORA,)
         tiles = weight.float().reshape(1, 1, 1, L.KV_LORA).expand(1, 1, 32, L.KV_LORA).contiguous()
         self.kv_norm = ttnn.from_torch(

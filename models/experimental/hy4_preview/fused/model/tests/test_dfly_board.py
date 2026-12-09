@@ -25,7 +25,12 @@ row WP1, proofs (b) to (e), and the latent eps at both norm sites). Preview weig
         token index's, as StepInputs.expected gives them; the rows with a moving delta differ from delta 0
   test_latent_eps_sites                       latent eps 1e-5 at both norm sites, read back from the descriptors of
         every layer's P1: the append's compute kernel carries 1e-5's float bits, the query group's projection kernels
-        HY4P_NORM_EPS = 1e-05f; at 1e-6 neither (the preview's binaries). (Board and mock alike: the descriptors.)
+        HY4P_NORM_EPS = 1e-05f; at 1e-6 neither (the preview's binaries). Both values given explicitly; the one that
+        is not the checkpoint's is a foreign eps (warned, marked in the stamp); the model at the checkpoint's eps has
+        the define exactly when that eps is not 1e-6 (the preview: none; tencent/Hy4: 1e-05f). The index-key
+        LayerNorm's eps (the key compute kernel's last compile-time word, full layers only) is the checkpoint's
+        index_key_eps in both models, whatever the latent eps. (Board and mock alike: the descriptors.)
+    (b) to (e) run at the checkpoint's eps (DecodeModel's default: the preview 1e-6, tencent/Hy4 1e-5).
 
     HY4_DFB_LAYERS (6) HY4_DFB_SPLIT (tp8g4) HY4_DFB_PASSES (8: passes of (b)) HY4_DFB_P (40: (c)'s history)
     HY4_DFB_TOKENS (40: tokens a run of (d))
@@ -41,6 +46,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.experimental.hy4_preview.checkpoint import checkpoint
 from models.experimental.hy4_preview.fused.model import walk as W
 from models.experimental.hy4_preview.fused.model.decode_model import DecodeModel
 from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock, worker_l1_size
@@ -127,7 +133,8 @@ def test_plain_bit_equal(mesh_device, monkeypatch, walk):
     runs = {}
     for form in ("plain", "dfly2"):
         held = {"model": build(mesh_device, monkeypatch, walk=walk, **({"dfly": True} if form == "dfly2" else {}))}
-        assert held["model"].latent_eps == 1e-6 and held["model"].stamp["form"] == form
+        # (the checkpoint's eps: the preview's 1e-6, tencent/Hy4's 1e-5; both forms alike)
+        assert held["model"].latent_eps == checkpoint().latent_eps and held["model"].stamp["form"] == form
         if form == "dfly2":
             assert held["model"].sin.deltas == [0] * ROWS
         runs[form] = free_run(held["model"], first, PASSES)
@@ -327,21 +334,24 @@ def test_rope_delta(mesh_device, monkeypatch):
 # the latent eps at both norm sites
 # ---------------------------------------------------------------------------------------------------------------
 def eps_sites(model) -> dict:
-    """{layer name: (the append compute kernel's eps word, the query group's HY4P_NORM_EPS defines)} read from the
-    descriptors of every layer's P1 on chip (0, 0)."""
+    """{layer name: (the append compute kernel's eps word, the query group's HY4P_NORM_EPS defines, the index-key
+    compute kernel's eps word: its last compile-time argument, on full layers only)} read from the descriptors of
+    every layer's P1 on chip (0, 0)."""
     mc = ttnn.MeshCoordinate(0, 0)
     out = {}
     for name, _, desc in model.programs:
         if not name.startswith("p1"):
             continue
         prog = desc[ttnn.MeshCoordinateRange(mc, mc)]
-        words, norm = set(), set()
+        words, norm, key = set(), set(), set()
         for k in prog.kernels:
             src = str(k.kernel_source)
             if src.endswith("attn_append_compute.cpp"):
                 words |= {int(v) for v in k.compile_time_args}
+            if src.endswith("attn_key_compute.cpp"):
+                key.add(int(list(k.compile_time_args)[-1]))
             norm |= {str(v) for d, v in k.defines if str(d) == "HY4P_NORM_EPS"}
-        out[name] = (words, norm)
+        out[name] = (words, norm, key)
     return out
 
 
@@ -350,25 +360,40 @@ def eps_sites(model) -> dict:
 @pytest.mark.timeout(0)
 def test_latent_eps_sites(mesh_device, monkeypatch):
     bits = lambda e: int.from_bytes(np.float32(e).tobytes(), "little")
+    own = checkpoint().latent_eps
+    assert own in (1e-5, 1e-6), own
     found = {}
-    for eps in (1e-5, None):
+    for eps in (1e-5, 1e-6):  # (both explicit: the one that is not the checkpoint's is foreign, warned and marked)
         held = {"model": build(mesh_device, monkeypatch, dfly=True, latent_eps=eps)}
         model = held["model"]
         model.set_tables([model.identity_frames(r) for r in range(ROWS)])
         for r in range(ROWS):
             model.bind_row(r, 0)
         model.step(prompt_tokens(ROWS, 5), [0] * ROWS)
-        found[eps] = (model.latent_eps, model.st.a.kv_norm_eps, eps_sites(model))
+        found[eps] = (model.latent_eps, model.st.a.kv_norm_eps, eps_sites(model), model.stamp)
         del model
         drop(held)
-    hy4, preview = found[1e-5], found[None]
+    hy4, preview = found[1e-5], found[1e-6]
     assert hy4[0] == hy4[1] == 1e-5 and preview[0] == preview[1] == 1e-6
-    for name, (words, norm) in hy4[2].items():
+    for eps, (_, _, _, stamp) in found.items():
+        assert stamp.get("latent_eps_foreign", False) == (eps != own), (eps, own, stamp)
+    for name, (words, norm, _) in hy4[2].items():
         assert bits(1e-5) in words and bits(1e-6) not in words and norm == {"1e-05f"}, (name, norm)
-    for name, (words, norm) in preview[2].items():
+    for name, (words, norm, _) in preview[2].items():
         assert bits(1e-6) in words and bits(1e-5) not in words and not norm, (name, norm)
+    # the checkpoint's eps has a define exactly when it is not the kernels' own 1e-6: none on the preview
+    assert all(bool(norm) == (own != 1e-6) for _, norm, _ in found[own][2].values()), own
+    # the index-key eps: the checkpoint's, in both models, on every full layer's P1 (the first 6 layers hold full ones)
+    key_eps = checkpoint().index_key_eps
+    keyed = {eps: [name for name, (_, _, key) in sites[2].items() if key] for eps, sites in found.items()}
+    for eps, sites in found.items():
+        assert keyed[eps], f"no full layer's index-key kernel among {sorted(sites[2])}"
+        for name, (_, _, key) in sites[2].items():
+            assert key in (set(), {bits(key_eps)}), (eps, name, [hex(v) for v in key], key_eps)
     logger.info(
         f"HY4_DFW latent eps [{LAYERS} layers]: at 1e-5 every layer's P1 ({len(hy4[2])}) has the append's eps word "
         f"{bits(1e-5):#x} and the query group's HY4P_NORM_EPS 1e-05f; at 1e-6 the word {bits(1e-6):#x} and no "
-        f"define; {'on the mock' if is_mock() else 'on the board'}"
+        f"define; the checkpoint's eps {own} (the other one foreign, marked); the index-key kernel's word "
+        f"{bits(key_eps):#x} (the checkpoint's {key_eps}) on full layers {keyed[own]}; "
+        f"{'on the mock' if is_mock() else 'on the board'}"
     )

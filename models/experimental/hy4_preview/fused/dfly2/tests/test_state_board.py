@@ -253,13 +253,17 @@ serving = pytest.mark.parametrize(
 def build_serving(mesh_device, drafter=None, layers=None, split=None):
     """PrefillDecodeModel(dfly=True) in the workbench + pool form with the drafter's state attached INSIDE its build
     (PrefillDecodeModel.on_decode_built: the state's DRAM in the decode side's range, its L1 writes in the restore's
-    image, the snapshot copies in the captured step). The latent eps is the prefill stack's (None: 1e-6, the
-    mechanical configuration's backbone; spec 4.3 refuses another). On the mock: the workbench's two tensors handed
+    image, the snapshot copies in the captured step). The latent eps is the checkpoint's (None), which must be the
+    prefill stack's (1e-6, the mechanical configuration's backbone; spec 4.3 refuses another). On the mock: the workbench's two tensors handed
     in, no stack. drafter: a fused/dfly2 section.py Drafter for the decode model (the paired layers are then its); layers,
     split: the depth and expert split (default this file's HY4_DF3_LAYERS, HY4_DF3_SPLIT).
-    Returns (pdm, ds, paired, L1 a core before / after the state)."""
-    from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
+    Returns (pdm, ds, paired, L1 a core before / after the state). The calling test SKIPS when the prefill stack's
+    latent eps is not the checkpoint's (tencent/Hy4 until the stack carries 1e-5: prefill_decode_model.py
+    stack_eps_differs)."""
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel, stack_eps_differs
 
+    if stack_eps_differs():
+        pytest.skip(stack_eps_differs())
     LAYERS_ = LAYERS if layers is None else int(layers)
     made = {}
 

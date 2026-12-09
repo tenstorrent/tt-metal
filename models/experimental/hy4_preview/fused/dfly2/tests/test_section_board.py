@@ -5,7 +5,8 @@
 the draft layers as LayerStates of the Stack (cache_layer L[i], sel snapshot i, P2 in the source form, the draft
 group's latent eps through the per-layer hook R5), their scratch rows in the paired layers' slots, Z (final norm +
 broadcast, z to DRAM), x host-fed, the BLOCK page host-written. The mechanical configuration: the preview backbone
-(backbone latent eps 1e-6) with Hy4's drafter (draft layers 1e-5).
+(backbone latent eps 1e-6) with Hy4's drafter (draft layers 1e-5); on tencent/Hy4 (the Hy4 configuration) the backbone
+runs at its checkpoint's 1e-5 as well (the eps of each group is read from the model, not assumed).
 
     mock (models built, every program of the passes compiled, L1 reported; nothing runs or is compared):
         HY4_MOCK=1 pytest <this file>                       (6 layers: the first full-indexer layers stand in)
@@ -37,8 +38,8 @@ broadcast, z to DRAM), x host-fed, the BLOCK page host-written. The mechanical c
         draft layers' programs equals, text and arguments, the one built before them (program_digest.describe on
         three chips); against a model without a drafter (dropped before the second build) the text unmasked, and
         the arguments up to constant DRAM shifts; the draft layers' P1 carry 1e-5 (the append's eps
-        word, HY4P_NORM_EPS on the query group), the backbone's 1e-6 and no define; the draft P2 SM_SOURCE on the
-        snapshot, the backbone's not
+        word, HY4P_NORM_EPS on the query group), the backbone's its checkpoint's (the preview 1e-6 and no define;
+        tencent/Hy4 1e-5 and the define); the draft P2 SM_SOURCE on the snapshot, the backbone's not
   test_keep_shares          (mock) R6 decision 2: three more hidden halves on the keep's parameter page and go words
         add 0 B of L1 and compile
   test_serving_l1           (mock) the serving form (PrefillDecodeModel, default ring) with the section and the state:
@@ -224,7 +225,10 @@ def test_section(mesh_device, count):
     dr = model.drafter
     label = f"[{LAYERS} layers, {dr.n} draft layer(s) on {list(dr.paired)}]"
     assert dr.l1_added == 0, f"the draft section allocated {dr.l1_added} B of L1 a core (spec R6)"
-    assert model.stamp["latent_eps"] == {"backbone": 1e-6, "draft": 1e-5}, model.stamp
+    # (the backbone at its checkpoint's eps: the preview 1e-6 in the mechanical configuration, tencent/Hy4 1e-5;
+    # the draft layers at the drafter's 1e-5)
+    assert model.latent_eps == model.checkpoint.latent_eps and dr.latent_eps == 1e-5, (model.latent_eps, dr.latent_eps)
+    assert model.stamp["latent_eps"] == {"backbone": model.latent_eps, "draft": dr.latent_eps}, model.stamp
     prompt = tokens_of(HISTORY + 16, 11)
     if is_mock():
         with LB.ProgramBuffers(tuple(mesh_device.shape)) as buffers:
@@ -531,12 +535,16 @@ def test_r5_descriptors(mesh_device):
             if name in ("p1", "p2"):
                 marks[f"{name}[{state.key}]"] = kernel_marks(desc, (0, 0))
     bad = []
+    # (the eps of each group from the model: the backbone's is its checkpoint's, the draft layers' the drafter's; the
+    # query group carries HY4P_NORM_EPS for any eps but the kernels' own 1e-6; the other group's eps word must be
+    # absent only when the two differ: on tencent/Hy4 both are 1e-5)
+    eps_of = {True: dr.latent_eps, False: model.latent_eps}
+    define = lambda e: set() if e == 1e-6 else {f"{e:.9g}f"}
     for name, (words, norm, source, reader) in marks.items():
         draft = "[d" in name
         if name.startswith("p1"):
-            want_eps = bits(1e-5) if draft else bits(1e-6)
-            other = bits(1e-6) if draft else bits(1e-5)
-            if want_eps not in words or other in words or norm != ({"1e-05f"} if draft else set()):
+            want_eps, other = bits(eps_of[draft]), bits(eps_of[not draft])
+            if want_eps not in words or (other != want_eps and other in words) or norm != define(eps_of[draft]):
                 bad.append((name, "eps", sorted(norm)))
         else:
             if source != draft:
@@ -612,9 +620,11 @@ def test_serving_l1(mesh_device):
     from models.experimental.hy4_preview.fused.dfly2.tests import test_state_board as TS
     from models.experimental.hy4_preview.fused.kv_store import device as kv_device
     from models.experimental.hy4_preview.fused.kv_store import frames as fr
-    from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel, stack_eps_differs
     from models.experimental.hy4_preview.fused.projections import prepare as PP
 
+    if stack_eps_differs():  # (the serving form needs the prefill stack's eps to be the checkpoint's)
+        pytest.skip(stack_eps_differs())
     made = {}
 
     def attach(pdm):

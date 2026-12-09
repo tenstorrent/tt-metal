@@ -37,6 +37,10 @@ from models.experimental.hy4_preview.fused.serve.tests import test_board_engine 
 @pytest.mark.timeout(0)
 def test_copies_leave_the_steps_l1(mesh_device):
     mesh, n = mesh_device, TD.LAYERS
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import stack_eps_differs
+
+    if stack_eps_differs():  # (no PrefillDecodeModel while the prefill stack's eps is not the checkpoint's)
+        pytest.skip(stack_eps_differs())
     label = f"copies and L1 [{n} layers, workbench {BE.MAX_SEQ} positions, pool {BE.POOL} frames]"
     model = PrefillDecodeModel(
         mesh,

@@ -268,7 +268,9 @@ class Drafter:
 
     # ---- the build (DecodeModel._load calls bind, sites, build in this order)
     def bind(self, model) -> None:
-        """The model's backbone decides the paired layers."""
+        """The model's backbone decides the paired layers. First the drafter is checked against that backbone
+        (check_backbone)."""
+        self.check_backbone(model)
         self.model = model
         if self.paired is None:
             self.paired = (
@@ -279,6 +281,50 @@ class Drafter:
         self.paired = self.paired[:n]
         for layer in self.paired:
             assert layer in model.full, f"paired layer {layer}: a full-indexer layer of the model (spec 1.4)"
+
+    def check_backbone(self, model) -> None:
+        """The drafter was made for ONE backbone (its stamp names the checkpoint, Hub revision and latent eps,
+        weights.py drafter_stamp) and its draft rows carry ONE mask token: both are compared with the model it is
+        bound to (hy4_backbone_decode_spec.md 3.3), before anything of the model is taken. Refused:
+          * a mask token of the drafter's config that is not the one the walk writes into DRAFT rows
+            (fused/model/walk.py MASK_ID);
+          * a backbone record ``{name, revision, latent_eps}`` that is not the model's (``model.stamp["model"]`` name
+            and revision, ``model.latent_eps``), for two records: the stamp this run READS the files with
+            (``want``: run_stamp of $HY4_HF_MODEL, or one handed in), and the stamp ON DISK (<out>/stamp.json, when
+            ``out`` holds one; a missing file is the loaders' to refuse, as before).
+        What this can catch: a model built at another latent eps than the drafter's backbone (a foreign eps); a
+        ``want`` handed in for another backbone; a drafter directory ($HY4_DFLY2_WEIGHTS) converted for another
+        backbone, refused here rather than at the first load. In a default run ``want``'s name and revision come
+        from the same $HY4_HF_MODEL as the model's, so they agree by construction there. Revisions are compared
+        only when both sides name one (as the expert containers' records, spec 3.4 item 4); name and eps always."""
+        import json
+        from pathlib import Path
+
+        from models.experimental.hy4_preview.fused.model import walk as W
+
+        assert W.MASK_ID == self.cfg.mask_token_id, (
+            f"the drafter's mask token is {self.cfg.mask_token_id}; the walk writes {W.MASK_ID} into DRAFT rows "
+            f"(fused/model/walk.py MASK_ID)"
+        )
+        model_id = model.stamp.get("model") or {}
+        have = {"name": model_id.get("name"), "revision": model_id.get("revision"), "latent_eps": model.latent_eps}
+        records = {"the stamp this run reads with": dict(self._want().get("backbone") or {})}
+        on_disk = Path(self.out) / WT.STAMP_FILE if self.out else None
+        if on_disk is not None and on_disk.is_file():
+            with open(on_disk) as f:
+                records[f"the stamp on disk ({on_disk})"] = dict(
+                    (json.load(f).get("stamp") or {}).get("backbone") or {}
+                )
+        for what, want in records.items():
+            differ = {
+                k: (want.get(k), have[k])
+                for k in have
+                if want.get(k) != have[k] and not (k == "revision" and (want.get(k) is None or have[k] is None))
+            }
+            assert not differ, (
+                f"the drafter's files are for another backbone than this model's: {what}, (the drafter's, the "
+                f"model's) {differ}"
+            )
 
     @property
     def n(self) -> int:

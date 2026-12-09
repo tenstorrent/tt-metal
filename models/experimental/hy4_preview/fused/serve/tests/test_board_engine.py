@@ -2018,6 +2018,10 @@ def test_board_engine(mesh_device):
         label = label[:-1] + f", the DFly2 drafter on the device (step head {DFLY2})]"
     if os.environ.get("HY4_KEY_SLOTS"):  # (PrefillDecodeModel(key_slots=): the key store sized by the pool)
         label = label[:-1] + f", key_slots={os.environ['HY4_KEY_SLOTS']}]"
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import stack_eps_differs
+
+    if stack_eps_differs():  # (no PrefillDecodeModel while the prefill stack's eps is not the checkpoint's)
+        pytest.skip(stack_eps_differs())
     t0 = time.perf_counter()
     model = PrefillDecodeModel(
         mesh,

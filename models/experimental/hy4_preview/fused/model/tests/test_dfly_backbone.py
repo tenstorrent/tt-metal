@@ -14,7 +14,11 @@ tokens without), and the L1 the model's tensors take. On the board (not run in W
 host-fed rows gives the ids of the same positions fed one a pass, and the walk's committed tokens are plain greedy's
 with oracle and wrong drafts through DRAFT rows.
 
-    HY4_DFB_LAYERS (6) HY4_DFB_SPLIT (tp8g4) HY4_DFB_EPS (1e-5; "preview": the default 1e-6)
+    HY4_DFB_LAYERS (6) HY4_DFB_SPLIT (tp8g4) HY4_DFB_EPS (1e-5; "preview": the default, the checkpoint's: 1e-6 on
+    the preview, 1e-5 on tencent/Hy4)
+Both checkpoints (hy4_backbone_decode_spec.md 3.3): what is the preview's alone (its eps 1e-6 and no HY4P_NORM_EPS
+in test_preview_form_unchanged) is asserted on the preview only; test_dfly_workbench_and_pool builds a
+PrefillDecodeModel and SKIPS while the prefill stack's eps is not the checkpoint's (tencent/Hy4).
 Lines start with HY4_DFB.
 """
 
@@ -23,6 +27,7 @@ import os
 import pytest
 from loguru import logger
 
+from models.experimental.hy4_preview.checkpoint import checkpoint
 from models.experimental.hy4_preview.fused.model import walk as W
 from models.experimental.hy4_preview.fused.model.decode_model import DecodeModel
 from models.experimental.hy4_preview.fused.model.program import is_mock, worker_l1_size
@@ -68,8 +73,10 @@ def test_dfly_backbone(mesh_device):
     label = f"[{LAYERS} layers, {SPLIT}, latent eps {model.latent_eps}, walk {'on' if walked else 'off'}]"
     assert model.dfly and not model.mtp and model.walk == walked and model.max_block == P.MAX_WIDTH == 7
     assert model.cache_layers == LAYERS and model.stamp["latent_slots"] == LAYERS, model.stamp
+    ck = checkpoint()
+    foreign = {"latent_eps_foreign": True} if model.latent_eps != ck.latent_eps else {}
     assert model.stamp == {"form": "dfly2", "rope_pairing": "interleaved", "latent_eps": model.latent_eps,
-                           "latent_slots": LAYERS}  # fmt: skip
+                           "latent_slots": LAYERS, "model": ck.stamp(), **foreign}  # fmt: skip
     assert model.st.a.latent_eps == model.latent_eps and model.st.a.kv_norm_eps == model.latent_eps
     assert model.sin is not None and model.sin.deltas == [0] * 8, "the step pages carry the rows' RoPE deltas"
     if walked:
@@ -122,14 +129,24 @@ def test_dfly_backbone(mesh_device):
 @galaxy
 def test_preview_form_unchanged(mesh_device):
     """The same build without dfly (the preview's form: the walk of the MTP form, kernels/embed_hub.cpp HY4_IN_WALK
-    == 1; the step kernel without the delta word; the latent eps 1e-6 and no HY4P_NORM_EPS): built and compiled as
+    == 1; the step kernel without the delta word; the checkpoint's latent eps: on the preview 1e-6 and no
+    HY4P_NORM_EPS, on tencent/Hy4 1e-5 and HY4P_NORM_EPS 1e-05f): built and compiled as
     before, with a pass of a block of 2 rows through the MTP form's walk when HY4_DM_WALK=1."""
     walked = os.environ.get("HY4_DM_WALK", "0") == "1"
     model = DecodeModel(
         mesh_device, layers=LAYERS, max_positions=8192, trace=True, mlp_split=SPLIT, tables=True, shard_tables=True
     )
-    assert not model.dfly and model.stamp["form"] == "plain" and model.latent_eps == 1e-6
-    assert model.sin.deltas is None and not any(d[0] == "HY4P_NORM_EPS" for d in model.st.a.proj_kw["defines"])
+    ck = checkpoint()
+    assert not model.dfly and model.stamp["form"] == "plain" and model.latent_eps == ck.latent_eps
+    assert model.sin.deltas is None
+    # the projections' define: absent at the kernels' own 1e-6 (the preview's binaries), the checkpoint's value
+    # otherwise (tencent/Hy4: 1e-05f)
+    norm = [d[1] for d in model.st.a.proj_kw["defines"] if d[0] == "HY4P_NORM_EPS"]
+    assert norm == ([] if ck.latent_eps == 1e-6 else [f"{ck.latent_eps:.9g}f"]), (norm, ck.latent_eps)
+    if ck.family == "preview":
+        assert model.latent_eps == 1e-6 and norm == []
+    else:
+        assert model.latent_eps == 1e-5 and norm == ["1e-05f"]
     if walked:
         assert type(model.wd) is W.WalkDriver and model.rpack.slots == 5
     model.set_tables([model.identity_frames(r) for r in range(8)])
@@ -159,6 +176,10 @@ def test_dfly_workbench_and_pool(mesh_device):
 
     if not is_mock():
         pytest.skip("the board's form of this needs the prefill stack: WP1's board stage")
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import stack_eps_differs
+
+    if stack_eps_differs():  # (tencent/Hy4: no PrefillDecodeModel until the prefill stack carries its eps)
+        pytest.skip(stack_eps_differs())
     max_seq = 32768
     full = sum(PP.is_full(n) for n in range(LAYERS))
     lat = fr.Kind("latent", LAYERS, fr.LATENT.width, fr.LATENT.shard_bytes, fr.LATENT.row_stride)

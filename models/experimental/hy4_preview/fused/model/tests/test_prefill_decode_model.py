@@ -112,6 +112,10 @@ def test_prefill_decode_model(mesh_device):
         + (f", layers {SHARED} on one copy of the experts]" if SHARED else "]")
     )
     t0 = time.perf_counter()
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import stack_eps_differs
+
+    if stack_eps_differs():  # (no PrefillDecodeModel while the prefill stack's eps is not the checkpoint's)
+        pytest.skip(stack_eps_differs())
     PD.MAX_SEQ = MAX_SEQ  # (mock_stores reads it)
     model = PrefillDecodeModel(
         mesh,

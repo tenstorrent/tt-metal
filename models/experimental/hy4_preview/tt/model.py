@@ -357,6 +357,17 @@ class WeightCache:
     FORMAT = 1
 
     def __init__(self, root, plan: MeshPlan, weight_dtype=ttnn.bfloat8_b, expert_dtype=None):
+        # The directory name does not carry the checkpoint (FORMAT 1 predates tencent/Hy4), and the two checkpoints'
+        # tensors have the same names, shapes and dtypes: a cache made from the preview would load into an Hy4
+        # process without an error. This cache is the preview's only (hy4_backbone_decode_spec.md 3.4); a process
+        # without HY4_HF_MODEL (no checkpoint) is taken as a preview process.
+        from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+
+        ck = checkpoint_or_none()
+        assert ck is None or ck.family == "preview", (
+            f"the tt/ model's weight cache ({root}) holds tencent/Hy4-preview's converted weights; this process's "
+            f"checkpoint is {ck.name} ({ck.root}): not readable in an Hy4 process"
+        )
         if expert_dtype is None:  # TtHy4MoE's policy
             expert_dtype = EXPERT_WEIGHT_DTYPE if weight_dtype == ttnn.bfloat8_b else weight_dtype
         shape = "x".join(str(n) for n in (plan.mesh_shape or (1, 1)))

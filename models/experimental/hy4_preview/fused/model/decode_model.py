@@ -138,6 +138,25 @@ def mesh_requirements(draft: bool = False, dfly_state: bool = False) -> dict:
     }
 
 
+def require_mtp(ck, what: str) -> None:
+    """Refuse the MTP draft form (``what``: the argument that asks for it) on a checkpoint without an MTP layer
+    (tencent/Hy4: num_nextn_predict_layers 0; spec hy4_backbone_decode_spec.md 2 row 3, 3.3). Without the refusal
+    the build dies later on a KeyError of model.mtp_layers.0.*, or reads nothing and drafts from garbage."""
+    if "mtp" not in ck.forms:
+        from models.experimental.hy4_preview.checkpoint import CheckpointError
+
+        raise CheckpointError(f"{what}: {ck.name} has no MTP layer (its forms: {', '.join(ck.forms)}; {ck.root})")
+
+
+def resolve_latent_eps(latent_eps, ck) -> tuple:
+    """(the latent norms' eps a model runs at, whether it is FOREIGN): ``latent_eps`` None is the checkpoint's
+    (``ck.latent_eps``: the preview 1e-6, tencent/Hy4 1e-5); a value given that differs from it is foreign: allowed
+    on a bare DecodeModel (the eps-site tests), never in a serving class (PrefillDecodeModel, BoardEngine)."""
+    own = float(ck.latent_eps)
+    eps = own if latent_eps is None else float(latent_eps)
+    return eps, eps != own
+
+
 def zero_fill(tensor):
     """Zeros in every page of a DRAM tensor, written by the chips (models/demos/deepseek_v3_b1 DRAMZeroFill: what
     the prefill stack zeroes its caches with). On the mock the program is compiled and not run."""
@@ -252,7 +271,13 @@ class DecodeModel:
         word in the step pages (StepInputs(delta=True); 0 for every row unless set_rope_deltas). Needs tables=True;
         not with mtp. Off: the model as before.
         latent_eps: the eps of the two latent norms (q_a_layernorm, kv_a_layernorm; fused/layer_attn
-        AttnLayer(latent_eps=)). None: the preview's 1e-6. Hy4: 1e-5 (spec 2.2). Recorded in ``stamp``.
+        AttnLayer(latent_eps=)). None: the checkpoint's (checkpoint.py checkpoint(): the preview's 1e-6, tencent/Hy4's
+        1e-5; spec hy4_backbone_decode_spec.md 3.3). Another value is FOREIGN: built (the eps-site tests), logged as
+        a warning and marked ``stamp["latent_eps_foreign"] = True``; the serving classes refuse it. Recorded in
+        ``stamp``, which also names the checkpoint (``stamp["model"]``: checkpoint().stamp()). The model always
+        hands its resolved eps and the checkpoint's index-key eps to the attention layers (AttnLayer(latent_eps=,
+        key_eps=)); at 1e-6 the kernels have no HY4P_NORM_EPS define, as before.
+        mtp=True: refused on a checkpoint without an MTP layer (tencent/Hy4), before anything is built.
         drafter: the DFly2 DRAFT SECTION (fused/dfly2 section.py Drafter; spec 3.4, WP5; dfly=True only): its draft
         layers are LayerStates of the Stack behind the backbone's (the verify pass's programs are the backbone's
         alone), their sites behind the head's, Z behind them; ``drafter.arm(x, src, start)`` makes the next pass run
@@ -263,6 +288,13 @@ class DecodeModel:
             rope_pairing() == "interleaved"
         ), "this checkpoint's RoPE pairing is interleaved: HY4_ROPE_PAIRING=interleaved"
         assert append in ("nearest", "truncate")
+        from models.experimental.hy4_preview.checkpoint import checkpoint
+
+        # the model's identity first, before anything touches the mesh: the checkpoint the weights are read from
+        # ($HY4_HF_MODEL) decides the MTP layer and the eps (a process without one raises, naming the variable)
+        self.checkpoint = ck = checkpoint()
+        if mtp:
+            require_mtp(ck, "DecodeModel(mtp=True)")
         t0 = time.perf_counter()
         self.mesh, self.layers, self.traced = mesh_device, int(layers), bool(trace)
         self.supports_logits, self.check_every, self._opened = bool(keep_logits), int(check_every), False
@@ -282,19 +314,28 @@ class DecodeModel:
         assert not self.mtp or self.tables, "DecodeModel(mtp=True) reads and writes through frame tables: tables=True"
         self.dfly = bool(dfly)
         assert not self.dfly or (self.tables and not self.mtp), "DecodeModel(dfly=True): tables=True, no MTP layer"
-        self.latent_eps = AttentionConfig().norm_eps if latent_eps is None else float(latent_eps)
+        self.latent_eps, self.latent_eps_foreign = resolve_latent_eps(latent_eps, ck)
+        if self.latent_eps_foreign:
+            logger.warning(
+                f"HY4_MF DecodeModel: latent eps {self.latent_eps} is FOREIGN to {ck.name} (whose latent norms run at "
+                f"{ck.latent_eps}): a bare model for a test; marked in its stamp, refused by the serving classes"
+            )
         self.drafter = drafter
         assert drafter is None or self.dfly, "a draft section: DecodeModel(dfly=True)"
         self.mtp_streams = mtp_streams
         self.cache_layers = self.layers + int(self.mtp)  # layer slots of the latent store
         # what this model is, as plain values (spec 4.5: the form, the RoPE pairing, the latent norms' eps, the
-        # latent slots); logged at the build. The weight files keep their own stamps (moe/prepare.py container_stamp).
+        # latent slots; the checkpoint: hy4_backbone_decode_spec.md 3.3); logged at the build. The weight files keep
+        # their own stamps (moe/prepare.py container_stamp).
         self.stamp = {
             "form": "dfly2" if self.dfly else "mtp" if self.mtp else "plain",
             "rope_pairing": rope_pairing(),
             "latent_eps": self.latent_eps,
             "latent_slots": self.cache_layers,
+            "model": ck.stamp(),
         }
+        if self.latent_eps_foreign:
+            self.stamp["latent_eps_foreign"] = True
         if drafter is not None:  # (spec 3.4 R5: the eps a layer group)
             self.stamp["latent_eps"] = {"backbone": self.latent_eps, "draft": float(drafter.latent_eps)}
         self.st = st = Stack(
@@ -306,7 +347,10 @@ class DecodeModel:
                 append=append,
                 **({} if latent_scale is None else {"latent_scale": float(latent_scale)}),
                 **({"reader_frames": True} if self.tables else {}),
-                **({} if latent_eps is None else {"latent_eps": self.latent_eps}),
+                # (always the resolved values: the layer's own default would follow the checkpoint too, but a model
+                # with a foreign eps must hand it down; at 1e-6 the kernels carry no define, as before)
+                latent_eps=self.latent_eps,
+                key_eps=float(ck.index_key_eps),
             ),
             mlp_split=mlp_split,
             moe_defines=self._shared_defines() if expert_order == "shared" else (),
@@ -831,10 +875,13 @@ class DecodeModel:
         is then this object's to close (close()). trace defaults to True here (the mesh has its trace region).
         dfly_state: the model will carry the DFly2 drafter's state (fused/dfly2 state.py DraftState): the draft
         form's ring, as for mtp=True (spec 3.4 R6 decision 1)."""
+        from models.experimental.hy4_preview.checkpoint import checkpoint
         from models.experimental.hy4_preview.tt import prefill_bridge as pb
         from tt_py_test_utils_common.device_params import get_updated_device_params
 
         assert not dfly_state or kwargs.get("dfly"), "dfly_state: a DecodeModel(dfly=True)"
+        if kwargs.get("mtp"):  # (the constructor's refusal, made before the Galaxy's mesh is opened)
+            require_mtp(checkpoint(), "DecodeModel(mtp=True)")
         # (the longer kernel config ring: mesh_requirements; a caller's own value in pb.device_params stays)
         params = dict(pb.device_params(), trace_region_size=int(trace_region_size))
         params.setdefault("worker_l1_size", ring_worker_l1(bool(kwargs.get("mtp")) or bool(dfly_state)))

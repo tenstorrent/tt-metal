@@ -181,6 +181,10 @@ def test_two_stacks_build_on_the_mock(mesh_device):
     own; both warm passes compile. No capture, nothing runs (and no sub-device window: the mock cannot load one)."""
     if not is_mock():
         pytest.skip("the mock's test; on the board two stacks are the ladder's (test_ladder)")
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import stack_eps_differs
+
+    if stack_eps_differs():  # (the prefill stacks themselves are not built for tencent/Hy4 yet: their config check)
+        pytest.skip("the prefill stack is not on this checkpoint: " + stack_eps_differs())
     import contextlib
 
     from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
@@ -297,6 +301,10 @@ def test_ladder(mesh_device):
     def on_stack_built(model, i):
         between[i] = cache_hash(model.stacks[0]["bridge"])
 
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import stack_eps_differs
+
+    if stack_eps_differs():  # (no PrefillDecodeModel while the prefill stack's eps is not the checkpoint's)
+        pytest.skip(stack_eps_differs())
     PrefillDecodeModel.on_stack_built = staticmethod(on_stack_built)  # (a plain function on the class would bind)
     try:
         model = PrefillDecodeModel(

@@ -552,6 +552,10 @@ def test_behind_prefill_and_copies(mesh_device, monkeypatch):
         shared = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
         if shared:
             kw["shared_layers"] = shared
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import stack_eps_differs
+
+    if stack_eps_differs():  # (no PrefillDecodeModel while the prefill stack's eps is not the checkpoint's)
+        pytest.skip(stack_eps_differs())
     PrefillDecodeModel.on_decode_built = staticmethod(built)
     try:
         pdm = PrefillDecodeModel(mesh_device, **kw)

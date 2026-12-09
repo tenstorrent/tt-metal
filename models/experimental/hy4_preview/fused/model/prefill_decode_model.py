@@ -209,6 +209,56 @@ def prefill_latent_eps() -> float:
     return float(Hy4Config.LOW_RANK_NORM_EPS)
 
 
+def stack_eps_differs() -> str | None:
+    """Why no PrefillDecodeModel can be built on this process's checkpoint, or None when one can: the prefill
+    stack's latent eps (prefill_latent_eps) is not the checkpoint's (tencent/Hy4: 1e-5 against the stack's 1e-6
+    until the stack carries Hy4's value; hy4_backbone_decode_spec.md Q2). A test that builds one SKIPS on that reason
+    instead of failing on the constructor's assert. No checkpoint (HY4_HF_MODEL unset): None (the constructor then
+    raises, naming the variable)."""
+    from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+
+    ck = checkpoint_or_none()
+    if ck is None or float(ck.latent_eps) == prefill_latent_eps():
+        return None
+    return (
+        f"the prefill stack's latent eps {prefill_latent_eps()} is not {ck.name}'s {ck.latent_eps}: no "
+        f"PrefillDecodeModel on this checkpoint until the stack carries its value (hy4_backbone_decode_spec.md Q2)"
+    )
+
+
+def refuse_draft_form(ck, draft_steps=None, prompt_entries=None) -> None:
+    """The MTP draft form (draft_steps, prompt_entries=True) refused on a checkpoint without an MTP layer
+    (tencent/Hy4; hy4_backbone_decode_spec.md 3.3): the constructor's check, and open()'s before the mesh."""
+    from models.experimental.hy4_preview.fused.model.decode_model import require_mtp
+
+    if draft_steps is not None:
+        require_mtp(ck, f"PrefillDecodeModel(draft_steps={draft_steps})")
+    if prompt_entries:
+        require_mtp(ck, "PrefillDecodeModel(prompt_entries=True)")
+
+
+def serving_latent_eps(ck, latent_eps=None) -> float:
+    """The decode model's latent eps in a serving model (None: the checkpoint's), which must equal the prefill
+    stack's (spec 4.3: AssertionError) and the checkpoint's (a foreign eps serves nothing: CheckpointError); the
+    constructor's check, and open()'s before the mesh."""
+    from models.experimental.hy4_preview.fused.model.decode_model import resolve_latent_eps
+
+    eps, foreign = resolve_latent_eps(latent_eps, ck)
+    stack = prefill_latent_eps()
+    assert eps == stack, (
+        f"the decode model's latent eps {eps} is not the prefill stack's {stack} "
+        f"(spec 4.3): a conversation's rows would mix two norms"
+    )
+    if foreign:
+        from models.experimental.hy4_preview.checkpoint import CheckpointError
+
+        raise CheckpointError(
+            f"PrefillDecodeModel(latent_eps={latent_eps}): {ck.name}'s latent norms run at {ck.latent_eps}; a "
+            f"serving model takes the checkpoint's eps only (a foreign eps is a bare DecodeModel's, for tests)"
+        )
+    return eps
+
+
 def trace_region_bytes(stacks: int, fused: bool = None) -> int:
     """Bytes of trace region for a model with ``stacks`` prefill stacks: TRACE_REGION / TRACE_REGION_TWO as the
     stack builds by default; with the fused programs (None: by HY4_PF_FUSE) TRACE_STACK_FUSED a stack and TRACE_REST.
@@ -342,9 +392,11 @@ class PrefillDecodeModel:
         dfly (the workbench + pool form; not with draft_steps): the decode model in the DFly2 backbone form
         (DecodeModel(dfly=True): no MTP layer, so the pool's frames have the workbench's 78 latent slots and the
         decode range no DRAFT_MB; verify blocks of up to 7 rows through ``decode_blocks``, the walk in the DFly2 form).
-        latent_eps: the decode model's latent norms' eps (DecodeModel(latent_eps=); None: the preview's 1e-6). It
-        must equal the prefill stack's (prefill_latent_eps(), 1e-6 today; spec 4.3): asserted at the start, so
-        latent_eps=1e-5 is refused until the stack has Hy4's value (#68938).
+        latent_eps: the decode model's latent norms' eps (DecodeModel(latent_eps=); None: the checkpoint's, the
+        preview's 1e-6 or tencent/Hy4's 1e-5). It must equal the prefill stack's (prefill_latent_eps(), 1e-6 today;
+        spec 4.3) and the checkpoint's (a foreign eps is refused: CheckpointError): both asserted at the start, so a
+        model on tencent/Hy4 is refused until the stack has Hy4's value (#68938, hy4_backbone_decode_spec.md Q2).
+        draft_steps, prompt_entries: the MTP draft form; refused on a checkpoint without an MTP layer (tencent/Hy4).
         drafter (dfly only): the DFly2 draft section in the decode model (DecodeModel(drafter=); fused/dfly2
         section.py); its draft layers' eps is the drafter's own, not checked against the stack's (spec 4.3). The
         decode range is then DRAFTER_MB larger (with reserve_gb None or "use").
@@ -413,6 +465,12 @@ class PrefillDecodeModel:
         self.short_twice = os.environ.get("HY4_SHORT_TWICE", "0") == "1"
         self.twice = 0  # (passes that ran as two short runs)
         self.pooled = pool_frames is not None
+        from models.experimental.hy4_preview.checkpoint import checkpoint
+        from models.experimental.hy4_preview.fused.model.decode_model import resolve_latent_eps
+
+        # the checkpoint ($HY4_HF_MODEL) decides the MTP layer and the latent eps (hy4_backbone_decode_spec.md 3.3)
+        self.checkpoint = ck = checkpoint()
+        refuse_draft_form(ck, draft_steps, prompt_entries)
         self.draft_steps = None if draft_steps is None else int(draft_steps)
         assert self.draft_steps is None or (
             self.pooled and 0 <= self.draft_steps <= 2
@@ -425,17 +483,16 @@ class PrefillDecodeModel:
         assert not self.dfly or (self.pooled and self.draft_steps is None), "dfly: the pool, no MTP draft form"
         # spec 4.3: the decode side's latent norms and the prefill stack's must use the same eps, or the rows of one
         # conversation mix two norms. The stack's is its config's (models/demos/deepseek_v3_d_p reference/hy4_config
-        # LOW_RANK_NORM_EPS, 1e-6 today); no override.
-        self.latent_eps = 1e-6 if latent_eps is None else float(latent_eps)
+        # LOW_RANK_NORM_EPS, 1e-6 today); no override. The decode side's is the checkpoint's (None) and nothing
+        # else: a foreign eps serves nothing (hy4_backbone_decode_spec.md 3.3), so tencent/Hy4 (1e-5) is refused
+        # here until the stack carries its value (Q2).
+        self.latent_eps, _ = resolve_latent_eps(latent_eps, ck)
         self.stack_latent_eps = prefill_latent_eps()
         logger.info(
-            f"HY4_PDM latent norms' eps: the decode model's backbone {self.latent_eps}, the prefill stack's "
-            f"{self.stack_latent_eps}"
+            f"HY4_PDM latent norms' eps: the decode model's backbone {self.latent_eps} ({ck.name}'s "
+            f"{ck.latent_eps}), the prefill stack's {self.stack_latent_eps}"
         )
-        assert self.latent_eps == self.stack_latent_eps, (
-            f"the decode model's latent eps {self.latent_eps} is not the prefill stack's {self.stack_latent_eps} "
-            f"(spec 4.3): a conversation's rows would mix two norms"
-        )
+        serving_latent_eps(ck, latent_eps)  # (the stack's first, spec 4.3; then a foreign eps is refused)
         self.bench = self.pool = self.copies = None
         self.pool_frames = self.bench_frames = 0
         if key_slots is None:
@@ -1329,8 +1386,14 @@ class PrefillDecodeModel:
     def open(cls, trace_region_size=None, **kwargs) -> "PrefillDecodeModel":
         """Open the 8x4 mesh (decode_model.mesh_requirements with this module's trace region: trace_region_bytes() of
         the stacks asked for) and build the model on it; the mesh is then this object's to close."""
+        from models.experimental.hy4_preview.checkpoint import checkpoint
         from tt_py_test_utils_common.device_params import get_updated_device_params
 
+        # the constructor's checkpoint refusals (the MTP form on tencent/Hy4, an eps not the stack's or the
+        # checkpoint's) made here too, before the Galaxy's mesh is opened for a model that would be refused
+        ck = checkpoint()
+        refuse_draft_form(ck, kwargs.get("draft_steps"), kwargs.get("prompt_entries"))
+        serving_latent_eps(ck, kwargs.get("latent_eps"))
         if trace_region_size is None:  # (the switch by argument or, as __init__ reads it, by the environment)
             short = _ints(kwargs.get("prefill_short") or os.environ.get("HY4_PREFILL_SHORT", ""))
             long = kwargs.get(

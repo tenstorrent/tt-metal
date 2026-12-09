@@ -58,7 +58,16 @@ class BoardEngine:
         """model: a PrefillDecodeModel in the workbench + pool form. clock: the host calls of a decode pass timed
         one by one (pass_clock.PassClock, shown by /stats as ``pass_clock``); None: HY4_PASS_CLOCK=1."""
         assert getattr(model, "pooled", False), "PrefillDecodeModel(pool_frames=): the workbench + pool form"
+        # a decode model with a FOREIGN latent eps (DecodeModel(latent_eps=) other than its checkpoint's: a bare
+        # model for the eps-site tests) serves nothing (hy4_backbone_decode_spec.md 3.3); PrefillDecodeModel refuses
+        # one already, this holds for any model handed in
+        stamp = getattr(getattr(model, "dm", None), "stamp", None) or {}
+        assert not stamp.get("latent_eps_foreign"), (
+            f"the decode model runs at a latent eps foreign to its checkpoint ({stamp.get('latent_eps')}, "
+            f"{(stamp.get('model') or {}).get('name')}): a serving engine takes the checkpoint's eps only"
+        )
         self.model = model
+        self._checkpoint = None  # (the checkpoint whose vision tokens a request may not carry: text_only)
         if clock is None:
             clock = os.environ.get("HY4_PASS_CLOCK", "0") == "1"
         self.clock = getattr(model, "_pass_clock", None)  # (one clock a model: a second engine on it shares it)
@@ -166,6 +175,8 @@ class BoardEngine:
             kwargs.update(dfly=True, drafter=drafter, attach_drafter="bfp8" if dfly2 == "bfp8" else "bf16")
             kwargs.setdefault("shard_tables", True)
         engine = cls(build(**kwargs), clock=clock)
+        # (what the engine serves, as the decode model names it: form, RoPE pairing, latent eps, slots, checkpoint)
+        print(f"HY4_BE the model: {getattr(getattr(engine.model, 'dm', None), 'stamp', None)}", flush=True)
         if block_max is not None:
             engine.block_max = int(block_max)
         if sync is not None:
@@ -266,7 +277,37 @@ class BoardEngine:
         self.frames_copied += len(pairs)
         self._spent("copy", "copy_pool", t0)
 
+    def text_only(self, ids, where: str = "", start: int = 0) -> None:
+        """Refuse PROMPT token ids that are vision tokens of the checkpoint (checkpoint.py assert_text_only): the
+        decode engine runs text only (no image / video embedding; the RoPE delta stays 0). The checkpoint is the
+        model's (PrefillDecodeModel.checkpoint), else the process's; none (a stand-in without HY4_HF_MODEL): no
+        vision tokens. ``start``: the conversation position of ids[0], so that the error names the position in the
+        conversation; ``where``: the call it came through.
+
+        Which tokens are covered: every prompt token the engine is handed, i.e. the tokens of a prefill pass
+        (prefill_pass) and of a prompt-forced block (decode_blocks: its first row's ``token`` and ``forced``). NOT
+        covered: the tokens of decode_pass and of a block without ``forced`` (the model's own output fed back; a
+        prompt that reaches the device only that way, by a driver other than the plugin's loop, is that driver's to
+        check with checkpoint.assert_text_only on the whole prompt, as section 8's driver does)."""
+        from models.experimental.hy4_preview.checkpoint import assert_text_only, checkpoint_or_none
+
+        if self._checkpoint is None:
+            self._checkpoint = getattr(self.model, "checkpoint", None) or checkpoint_or_none() or False
+        if not self._checkpoint:
+            return
+        try:
+            assert_text_only(ids, self._checkpoint)
+        except ValueError as error:  # (the position as the conversation counts it, and the call)
+            text = str(error)
+            pos = text.split(" at position ", 1)[-1].split(" ", 1)[0]
+            if pos.isdigit():  # (ids of one dimension, as both callers hand in)
+                text = text.replace(f" at position {pos} ", f" at position {start + int(pos)} of the conversation ", 1)
+            raise ValueError(text + (f" ({where})" if where else "")) from None
+
     def prefill_pass(self, start: int, end: int, ids) -> None:
+        # (a request's prompt reaches the device here: the pass's tokens ids[start:end] only, so that a long prompt is
+        # not converted again at every pass)
+        self.text_only(ids[start:end], "prefill_pass", start)
         t0 = time.perf_counter()
         self.model.prefill_bench(ids, start, end)
         self._spent("prefill", "prefill", t0)
@@ -339,6 +380,9 @@ class BoardEngine:
 
         live = sum(len(b.rows) for b in blocks)
         assert 0 < live <= self.rows
+        for b in blocks:  # (a prompt-forced block feeds a request's prompt tokens through decode: token at P, forced)
+            if getattr(b, "forced", ()):
+                self.text_only((b.token,) + tuple(b.forced), "decode_blocks, a prompt-forced block", b.position)
         if self.validity is not None:  # (R3: a block wider than one row drafts from its conversation's source row)
             assert all(len(b.rows) <= self.max_block for b in blocks), ([len(b.rows) for b in blocks], self.max_block)
             self.validity.check(

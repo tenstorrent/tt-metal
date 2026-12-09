@@ -712,6 +712,11 @@ def multi(model, label, group, work):  # noqa: C901
 @galaxy
 @pytest.mark.timeout(0)
 def test_prompt_entries(mesh_device):
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import stack_eps_differs
+
+    if stack_eps_differs():  # (first: no PrefillDecodeModel while the prefill stack's eps is not the checkpoint's,
+        # whatever recorded sequences this host has)
+        pytest.skip(stack_eps_differs())
     mesh, n_layers = mesh_device, LAYERS
     label = (
         f"[{n_layers} layers, experts {SPLIT}, workbench {MAX_SEQ} positions, pool {POOL} frames"

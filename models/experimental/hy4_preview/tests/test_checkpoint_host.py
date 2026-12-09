@@ -553,3 +553,408 @@ def test_drafter_stamps_on_disk_still_load(configuration, monkeypatch):
     for part in record["parts"]:
         embedding = WT.embedding_stamp() if part == "tables" else None
         assert WT.check(out, want, part, embedding=embedding)["complete"] is True
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# B1b (spec 3.3): every checkpoint-specific constant of the decode side behind checkpoint(). These cases import the
+# decode model's modules, which import ttnn: they skip where ttnn is absent (the golden recorder's environment).
+# ---------------------------------------------------------------------------------------------------------------
+SHARD = Path(os.environ.get("HY4_DFLY_SHARD") or DIRS["hy4"] / "model-00245-of-00245.safetensors")
+
+
+class _Stop(Exception):
+    """Raised by a stand-in where the build would first touch the mesh."""
+
+
+def _needs_ttnn():
+    """Skip where ttnn is not the built package (the recorder's environment: absent, or the tree's bare namespace
+    directory on PYTHONPATH): the decode side's modules import it."""
+    ttnn = pytest.importorskip("ttnn")
+    if getattr(ttnn, "__file__", None) is None:
+        pytest.skip("ttnn here is the tree's bare directory, not a built package (the decode model needs python_env)")
+
+
+def _process(monkeypatch, family):
+    """The process's checkpoint is ``family``'s directory (HY4_HF_MODEL), as a run of that family has it."""
+    monkeypatch.setenv(C.ROOT_ENV, str(DIRS[family]))
+    monkeypatch.setenv("HY4_ROPE_PAIRING", "interleaved")
+    return C.checkpoint()
+
+
+def _until_stack(monkeypatch, **kw):
+    """DecodeModel.__init__ up to the Stack it would build on the mesh (a stand-in that records its arguments and
+    stops): the model as far as it is then, and the Stack's arguments; None for those when the build was refused
+    before (the exception propagates)."""
+    _needs_ttnn()
+    from models.experimental.hy4_preview.fused.model import decode_model as DM
+
+    seen = {}
+
+    def stack(*args, **kwargs):
+        seen.update(kwargs)
+        raise _Stop()
+
+    monkeypatch.setattr(DM, "Stack", stack)
+    model = DM.DecodeModel.__new__(DM.DecodeModel)
+    with pytest.raises(_Stop):  # allow-pytest.raises: the stand-in's stop, no device
+        model.__init__(None, layers=6, **kw)
+    return model, seen
+
+
+@needs_dirs
+@pytest.mark.parametrize("family", ["hy4", "preview"])
+@pytest.mark.parametrize("eps", [None, 1e-5, 1e-6], ids=["default", "1e-5", "1e-6"])
+def test_decode_model_eps_and_stamp(monkeypatch, family, eps):
+    """DecodeModel(latent_eps=None) runs at the checkpoint's eps; another value is foreign (marked in the stamp);
+    the stamp names the checkpoint; the attention layers always get the resolved eps and the index-key eps."""
+    ck = _process(monkeypatch, family)
+    model, seen = _until_stack(monkeypatch, latent_eps=eps)
+    want = ck.latent_eps if eps is None else eps
+    foreign = want != ck.latent_eps
+    assert model.latent_eps == want and model.latent_eps_foreign == foreign
+    assert model.stamp["model"] == ck.stamp() and model.stamp["latent_eps"] == want
+    assert model.stamp.get("latent_eps_foreign", False) == foreign and model.checkpoint is ck
+    attn = seen["attn_kwargs"]
+    assert attn["latent_eps"] == want and attn["key_eps"] == ck.index_key_eps == 1e-5, attn
+
+
+@needs_dirs
+def test_mtp_refused_on_hy4(monkeypatch):
+    """mtp=True (DecodeModel), draft_steps and prompt_entries (PrefillDecodeModel): refused on tencent/Hy4 with
+    the sentence of the spec, before anything is built; the preview's MTP form passes the check."""
+    _needs_ttnn()
+    from models.experimental.hy4_preview.fused.model import decode_model as DM
+    from models.experimental.hy4_preview.fused.model import prefill_decode_model as PDM
+
+    _process(monkeypatch, "hy4")
+    no_mtp = "tencent/Hy4 has no MTP layer"
+    for kw in (dict(mtp=True, tables=True), dict(mtp=True)):
+        with pytest.raises(C.CheckpointError, match=no_mtp):  # allow-pytest.raises: a host check, no device
+            DM.DecodeModel(None, layers=6, **kw)
+    for kw in (dict(draft_steps=1), dict(draft_steps=0), dict(prompt_entries=True)):
+        with pytest.raises(C.CheckpointError, match=no_mtp):  # allow-pytest.raises: a host check, no device
+            PDM.PrefillDecodeModel(None, pool_frames=16, **kw)
+    with pytest.raises(C.CheckpointError, match=no_mtp):  # allow-pytest.raises: a host check, no device
+        DM.require_mtp(C.checkpoint(), "x")
+    # open(): the same refusals before the Galaxy's mesh is opened (a stand-in that stops if it were reached)
+    import ttnn
+
+    def reached(*args, **kwargs):
+        raise _Stop()
+
+    monkeypatch.setattr(ttnn, "set_fabric_config", reached)
+    monkeypatch.setattr(ttnn, "open_mesh_device", reached)
+    with pytest.raises(C.CheckpointError, match=no_mtp):  # allow-pytest.raises: a host check, no device
+        DM.DecodeModel.open(layers=6, mtp=True, tables=True)
+    for kw in (dict(draft_steps=1), dict(prompt_entries=True)):
+        with pytest.raises(C.CheckpointError, match=no_mtp):  # allow-pytest.raises: a host check, no device
+            PDM.PrefillDecodeModel.open(pool_frames=16, **kw)
+    with pytest.raises(AssertionError, match="spec 4.3"):  # allow-pytest.raises: tencent/Hy4's 1e-5, not the stack's
+        PDM.PrefillDecodeModel.open(pool_frames=16, dfly=True)
+    with pytest.raises(_Stop):  # allow-pytest.raises: the preview passes the checks and reaches the mesh
+        _process(monkeypatch, "preview")
+        PDM.PrefillDecodeModel.open(pool_frames=16, dfly=True)
+    _process(monkeypatch, "hy4")
+    DM.require_mtp(C.checkpoint(DIRS["preview"]), "x")
+    _process(monkeypatch, "preview")
+    model, _ = _until_stack(monkeypatch, mtp=True, tables=True)
+    assert model.mtp and model.cache_layers == 7 and model.stamp["form"] == "mtp"
+
+
+@needs_dirs
+def test_serving_classes_refuse_a_foreign_eps(monkeypatch):
+    """PrefillDecodeModel: the eps must be the prefill stack's (spec 4.3, as before) AND the checkpoint's;
+    BoardEngine refuses a model whose stamp is marked foreign. stack_eps_differs names why tencent/Hy4 builds no
+    PrefillDecodeModel today (the stack's 1e-6)."""
+    _needs_ttnn()
+    from types import SimpleNamespace
+
+    from models.experimental.hy4_preview.fused.model import prefill_decode_model as PDM
+    from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
+
+    assert PDM.prefill_latent_eps() == 1e-6  # (Hy4Config.LOW_RANK_NORM_EPS today)
+    _process(monkeypatch, "hy4")
+    with pytest.raises(C.CheckpointError, match="takes the checkpoint's eps only"):  # allow-pytest.raises: host
+        PDM.PrefillDecodeModel(None, pool_frames=16, dfly=True, latent_eps=1e-6)
+    with pytest.raises(AssertionError, match="spec 4.3"):  # allow-pytest.raises: the stack's eps, before the mesh
+        PDM.PrefillDecodeModel(None, pool_frames=16, dfly=True)
+    assert "is not tencent/Hy4's 1e-05" in PDM.stack_eps_differs()
+    _process(monkeypatch, "preview")
+    assert PDM.stack_eps_differs() is None
+    monkeypatch.setattr(PDM, "prefill_latent_eps", lambda: 1e-5)  # (a stack at 1e-5 beside the preview)
+    with pytest.raises(C.CheckpointError, match="takes the checkpoint's eps only"):  # allow-pytest.raises: host
+        PDM.PrefillDecodeModel(None, pool_frames=16, dfly=True, latent_eps=1e-5)
+    monkeypatch.delenv(C.ROOT_ENV)
+    assert PDM.stack_eps_differs() is None  # (no checkpoint: the constructor names the variable instead)
+
+    stamp = {"latent_eps": 1e-5, "latent_eps_foreign": True, "model": C.checkpoint(DIRS["preview"]).stamp()}
+    model = SimpleNamespace(pooled=True, dm=SimpleNamespace(stamp=stamp))
+    with pytest.raises(AssertionError, match="foreign to its checkpoint"):  # allow-pytest.raises: a host check
+        BoardEngine(model)
+
+
+def _engine_model(ck):
+    """A stand-in of the workbench + pool model: what BoardEngine reads, its checkpoint, the calls it makes."""
+    from types import SimpleNamespace
+
+    calls = []
+    dm = SimpleNamespace(drafter=None, sync_before_read=False, spin=None, stamp={"model": ck.stamp()})
+    return calls, SimpleNamespace(
+        pooled=True, rows=8, prefill_chunk=2048, prefill_grid=2048, pool_frames=16, bench_frames=2,
+        max_positions=16384, walk=False, dm=dm, _pass_clock=None, checkpoint=ck, max_block=7,
+        prefill_bench=lambda ids, start, end: calls.append(("prefill", list(ids), start, end)),
+        decode_blocks=lambda blocks: calls.append(("blocks", len(blocks))) or [],
+    )  # fmt: skip
+
+
+@needs_dirs
+def test_board_engine_takes_text_only(monkeypatch):
+    """BoardEngine where a request's prompt tokens reach it (prefill_pass; a prompt-forced block of decode_blocks:
+    its first row's token and ``forced``): a vision token of the model's checkpoint is refused before the device
+    sees it, the error naming its position in the conversation; the preview has none."""
+    _needs_ttnn()
+    from types import SimpleNamespace
+
+    from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
+
+    hy4 = C.checkpoint(DIRS["hy4"])
+    calls, model = _engine_model(hy4)
+    engine = BoardEngine(model)
+    engine.prefill_pass(0, 3, [120000, 5, 6, 120120])  # (the pass's tokens ids[0:3] only)
+    why = r"token 120120 at position 4 of the conversation is a vision .*prefill_pass"
+    with pytest.raises(ValueError, match=why):  # allow-pytest.raises: a host check
+        engine.prefill_pass(3, 6, [0, 0, 0, 7, 120120, 8])
+    forced = SimpleNamespace(rows=(0, 1), token=5, forced=(9, 120124), drafts=(), position=40)
+    with pytest.raises(ValueError, match="token 120124 at position 42 of the conversation"):  # allow-pytest.raises
+        engine.decode_blocks([forced])
+    first = SimpleNamespace(rows=(0, 1), token=120118, forced=(9,), drafts=(), position=40)
+    with pytest.raises(ValueError, match="token 120118 at position 40 .*prompt-forced block"):  # allow-pytest.raises
+        engine.decode_blocks([first])
+    assert calls == [("prefill", [120000, 5, 6, 120120], 0, 3)], calls
+    calls, model = _engine_model(C.checkpoint(DIRS["preview"]))
+    BoardEngine(model).prefill_pass(0, 2, [120120, 120124])
+    assert calls == [("prefill", [120120, 120124], 0, 2)]
+
+
+@needs_dirs
+def test_attention_layer_eps_follow_the_checkpoint(monkeypatch):
+    """AttnLayer(latent_eps=None, key_eps=None) resolves through checkpoint_eps: the checkpoint's latent and
+    index-key eps; without a checkpoint the preview's (1e-6, 1e-5); values given win. (AttnLayer itself needs a
+    mesh: its constructor is held to calling the resolver with its two arguments.)"""
+    _needs_ttnn()
+    import inspect
+
+    from models.experimental.hy4_preview.fused.layer_attn import program as A
+
+    _process(monkeypatch, "hy4")
+    assert A.checkpoint_eps() == (1e-5, 1e-5)
+    assert A.checkpoint_eps(1e-6) == (1e-6, 1e-5) and A.checkpoint_eps(None, 2e-5) == (1e-5, 2e-5)
+    _process(monkeypatch, "preview")
+    assert A.checkpoint_eps() == (1e-6, 1e-5)
+    monkeypatch.delenv(C.ROOT_ENV)
+    assert A.checkpoint_eps() == (1e-6, 1e-5) and A.checkpoint_eps(3e-6, 4e-6) == (3e-6, 4e-6)
+    source = inspect.getsource(A.AttnLayer.__init__)
+    assert "self.latent_eps, self.index_key_eps = checkpoint_eps(latent_eps, key_eps)" in source
+    assert "self.key_rank, self.key_eps = 0, self.index_key_eps" in source
+    assert "set_kv_norm(self, weight, eps):" in inspect.getsource(A.AttnLayer.set_kv_norm)  # (no 1e-6 default)
+
+
+def test_query_golden_takes_the_eps():
+    """The projections' host golden (fused/projections/layout.py query_golden) runs the latent norm at the eps it is
+    given (the device's: AttnLayer.latent_eps), the preview's 1e-6 by default. Rows whose mean square is near the
+    eps, so that 1e-5 and 1e-6 give different scalars."""
+    from models.experimental.hy4_preview.fused.projections import layout as L
+
+    g = torch.Generator().manual_seed(7)
+    q_a = torch.randn(L.ROWS, L.Q_LORA, generator=g) * 1e-2
+    lanes = torch.rand(L.ROWS, 8, generator=g) * 1e-5 * L.Q_LORA / 8
+    cos, sin = torch.rand(L.ROWS, 64, generator=g), torch.rand(L.ROWS, 64, generator=g)
+    w = {"q_b": [torch.randn(L.Q_LORA, L.NOPE + 64, generator=g)], "w_k": [torch.randn(L.NOPE, 512, generator=g)]}
+    base_lat, base_q = L.query_golden(q_a, lanes, cos, sin, w)
+    assert all(torch.equal(a, b) for a, b in zip((base_lat, base_q), L.query_golden(q_a, lanes, cos, sin, w, 1e-6)))
+    lat, q = L.query_golden(q_a, lanes, cos, sin, w, eps=1e-5)
+    assert not torch.equal(lat, base_lat) and not torch.equal(q, base_q)
+    for eps, got in ((1e-6, base_q), (1e-5, q)):
+        s = L.norm_scalar(lanes, eps=eps).double()[:, None]
+        want = ((q_a.double() @ w["q_b"][0].double()) * s)[:, : L.NOPE].float()
+        assert torch.equal(got[0][:, : L.NOPE], want), eps
+
+
+def _drafter(monkeypatch, family, out=None):
+    """The drafter as a run of ``family`` makes it (Drafter(): shard 245, the stamp run_stamp gives; shard 245's
+    sampled stamp a constant, not read). ``out``: its files' directory ($HY4_DFLY2_WEIGHTS; None: none set)."""
+    _needs_ttnn()
+    if not SHARD.is_file():
+        pytest.skip(f"shard 245 of tencent/Hy4: {SHARD}")
+    from models.experimental.hy4_preview.fused.dfly2 import section as SE
+
+    ck = _process(monkeypatch, family)
+    monkeypatch.setenv(WT.SHARD_ENV, str(SHARD))
+    if out is None:
+        monkeypatch.delenv("HY4_DFLY2_WEIGHTS", raising=False)
+    else:
+        monkeypatch.setenv("HY4_DFLY2_WEIGHTS", str(out))
+    monkeypatch.setattr(WT, "shard_stamp", lambda path: {"file": Path(path).name, "sha": "constant"})
+    return ck, SE.Drafter()
+
+
+@needs_dirs
+@pytest.mark.parametrize("family", ["hy4", "preview"])
+def test_drafter_bind_checks_the_backbone(monkeypatch, family, tmp_path):
+    """Drafter.bind (check_backbone) takes a model of the backbone its stamp names (the Hy4 configuration on
+    tencent/Hy4, the mechanical one on the preview) and refuses another name, revision or latent eps, and a mask
+    token other than the walk's; a revision missing on one side is not compared. The stamp ON DISK (<out>/
+    stamp.json) is compared as well: a drafter directory of another backbone is refused at bind."""
+    import dataclasses as dc
+    from types import SimpleNamespace
+
+    ck, dr = _drafter(monkeypatch, family, tmp_path / "none")
+    from models.experimental.hy4_preview.fused.model import walk as W
+
+    want = dr._want()
+    assert want["configuration"] == ("hy4" if family == "hy4" else "mechanical")
+    model = lambda **kw: SimpleNamespace(
+        **{"stamp": {"model": dict(ck.stamp(), **kw.pop("model", {}))}, "latent_eps": ck.latent_eps, **kw}
+    )
+    dr.check_backbone(model())
+    bad = {
+        "name": model(model={"name": "tencent/Hy4-other"}),
+        "revision": model(model={"revision": "f" * 40}),
+        "latent_eps": model(latent_eps=1e-6 if ck.latent_eps == 1e-5 else 1e-5),
+    }
+    for key, m in bad.items():
+        with pytest.raises(AssertionError, match=rf"another backbone .*'{key}'"):  # allow-pytest.raises: host
+            dr.check_backbone(m)
+    dr.check_backbone(model(model={"revision": None}))  # (a revision on one side only: not compared)
+    dr.want = dict(want, backbone=dict(want["backbone"], revision=None))
+    dr.check_backbone(model())
+    dr.want = want
+    with pytest.raises(AssertionError, match=r"another backbone .*'name'"):  # allow-pytest.raises: a host check
+        dr.check_backbone(model(model={"name": None}))
+    with pytest.raises(AssertionError, match="another backbone"):  # allow-pytest.raises: bind checks first
+        dr.bind(bad["latent_eps"])
+    assert dr.model is None, "refused before anything of the model is taken"
+    # the stamp on disk: this backbone's passes, another's is refused (the record as weights.py writes it)
+    dr.out = str(tmp_path)
+    (tmp_path / WT.STAMP_FILE).write_text(json.dumps({"stamp": want}))
+    dr.check_backbone(model())
+    other = {"name": "tencent/Hy4-other", "revision": "f" * 40, "latent_eps": want["backbone"]["latent_eps"]}
+    (tmp_path / WT.STAMP_FILE).write_text(json.dumps({"stamp": dict(want, backbone=other)}))
+    with pytest.raises(AssertionError, match=r"the stamp on disk .*'name'"):  # allow-pytest.raises: a host check
+        dr.check_backbone(model())
+    # the drafter's conversions on this host: each is bound to its own backbone only
+    mine, theirs = (DRAFTER / c for c in (("hy4", "mechanical") if family == "hy4" else ("mechanical", "hy4")))
+    if (mine / WT.STAMP_FILE).is_file() and (theirs / WT.STAMP_FILE).is_file():
+        dr.out = str(mine)
+        dr.check_backbone(model())
+        dr.out = str(theirs)
+        with pytest.raises(AssertionError, match="the stamp on disk"):  # allow-pytest.raises: a host check
+            dr.check_backbone(model())
+    dr.cfg = dc.replace(dr.cfg, mask_token_id=W.MASK_ID + 1)
+    with pytest.raises(AssertionError, match="mask token"):  # allow-pytest.raises: a host check
+        dr.check_backbone(model())
+
+
+@needs_dirs
+def test_tt_weight_cache_is_the_preview_s(monkeypatch, tmp_path):
+    """The old tt/ model's weight cache (no checkpoint in its directory name) is refused in an Hy4 process."""
+    _needs_ttnn()
+    from types import SimpleNamespace
+
+    from models.experimental.hy4_preview.tt import model as TM
+
+    plan = SimpleNamespace(mesh_shape=(8, 4), hidden_axis=1)
+    _process(monkeypatch, "hy4")
+    with pytest.raises(AssertionError, match="not readable in an Hy4 process"):  # allow-pytest.raises: host check
+        TM.WeightCache(tmp_path, plan)
+    _process(monkeypatch, "preview")
+    assert TM.WeightCache(tmp_path, plan).directory.parent == tmp_path
+
+
+@needs_dirs
+def test_decode_model_test_switches(monkeypatch, tmp_path):
+    """test_decode_model.py's switches: where an Hy4 job keeps its control and saved logits (family_dir); the
+    control checks (a control of another checkpoint, eps or golden refused; a field-less file is a preview control
+    at 1e-6); HY4_DM_REQUIRE_CONTROL; HY4_DM_GATE's parser; the gate figures on a table whose entries differ, so
+    that min, mean and the counts are told apart; the gate check."""
+    _needs_ttnn()
+    from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
+
+    monkeypatch.setattr(TD.hf_harness, "GOLDEN_ROOT", tmp_path / "golden_hy4")
+    _process(monkeypatch, "hy4")
+    assert TD.family_dir("x.pt") == str(tmp_path / "golden_hy4" / "control" / "x.pt")
+    _process(monkeypatch, "preview")
+    assert TD.family_dir("x.pt") == "generated/hy4_preview/logs/x.pt"
+    monkeypatch.delenv(C.ROOT_ENV)
+    assert TD.family_dir("x.pt") == "generated/hy4_preview/logs/x.pt"  # (no checkpoint: the preview's place)
+
+    hy4, preview = C.checkpoint(DIRS["hy4"]), C.checkpoint(DIRS["preview"])
+    golden = {"meta": {"file": "/x/hy4_decode_L6_P31_T32_bfloat16_2fa5f8fd8b14.pt"}}
+    TD.check_control({}, golden, ck=preview)
+    TD.check_control({"model": preview.stamp(), "latent_eps": 1e-6}, golden, ck=preview)
+    good = {"model": hy4.stamp(), "latent_eps": 1e-5, "golden": "hy4_decode_L6_P31_T32_bfloat16_2fa5f8fd8b14.pt"}
+    TD.check_control(good, golden, ck=hy4)
+    for kept, why in (
+        ({}, "model tencent/Hy4-preview"),
+        (dict(good, latent_eps=1e-6), "latent eps 1e-06"),
+        (dict(good, model=dict(hy4.stamp(), fingerprint="0" * 32)), "embedding fingerprint"),
+        (dict(good, golden="hy4_decode_L6_P31_T32_bfloat16_000000000000.pt"), "golden hy4_decode"),
+    ):
+        with pytest.raises(AssertionError, match=why):  # allow-pytest.raises: a host check
+            TD.check_control(kept, golden, ck=hy4)
+
+    # control_logits: a missing file is None, or fails under HY4_DM_REQUIRE_CONTROL=1; so does a file without the
+    # variant; a file of another checkpoint is refused either way
+    _process(monkeypatch, "hy4")
+    path = tmp_path / "control.pt"
+    monkeypatch.setattr(TD, "CONTROL", str(path))
+    monkeypatch.setattr(TD, "REQUIRE_CONTROL", False)
+    assert TD.control_logits(golden) is None
+    monkeypatch.setattr(TD, "REQUIRE_CONTROL", True)
+    with pytest.raises(AssertionError, match="HY4_DM_REQUIRE_CONTROL=1: no host control"):  # allow-pytest.raises
+        TD.control_logits(golden)
+    logits = torch.arange(6.0).reshape(2, 3)
+    torch.save(dict(good, logits={"near.bfp8": logits}), path)
+    with pytest.raises(AssertionError, match=f"has no {TD.CONTROL_VARIANT}"):  # allow-pytest.raises: a host check
+        TD.control_logits(golden)
+    monkeypatch.setattr(TD, "REQUIRE_CONTROL", False)
+    assert TD.control_logits(golden) is None
+    torch.save(dict(good, logits={TD.CONTROL_VARIANT: logits}), path)
+    assert torch.equal(TD.control_logits(golden), logits)
+    torch.save(dict(good, latent_eps=1e-6, logits={TD.CONTROL_VARIANT: logits}), path)
+    with pytest.raises(AssertionError, match="is not this run's: latent eps"):  # allow-pytest.raises: a host check
+        TD.control_logits(golden)
+
+    assert TD.gates("") == {} and TD.gates("gold_min=0.985, ctl_tokens=224") == {"gold_min": 0.985, "ctl_tokens": 224}
+    with pytest.raises(AssertionError, match="HY4_DM_GATE"):  # allow-pytest.raises: a host check
+        TD.gates("gold_mn=0.9")
+    # 2 steps x 4 rows, every figure different: pcc 0.98 .. 0.99 (min 0.98, mean 0.985), the control's pcc 0.988 ..
+    # 0.995 (min 0.988, mean 0.9915); the device's token is the control's on 6 of 8; the rows agree on step 0 only
+    pcc = [0.98, 0.99, 0.985, 0.985, 0.99, 0.98, 0.985, 0.985]
+    ctl_pcc = [0.988, 0.995, 0.99, 0.993, 0.995, 0.988, 0.99, 0.993]
+    token = [5, 5, 5, 5, 6, 5, 6, 6]
+    ctl_token = [5, 5, 7, 5, 6, 5, 6, 9]
+    table = [
+        dict(step=j, row=r, pcc=pcc[i], token=token[i], want=5, margin=1.0, dev_margin=1.0, rank=0,
+             ctl_token=ctl_token[i], ctl_pcc=ctl_pcc[i])
+        for i, (j, r) in enumerate((j, r) for j in range(2) for r in range(4))
+    ]  # fmt: skip
+    found = TD.numbers(table)
+    assert found == pytest.approx({"gold_min": 0.98, "gold_mean": 0.985, "ctl_min": 0.988, "ctl_mean": 0.9915,
+                                   "ctl_tokens": 6, "rows_same": 1})  # fmt: skip
+    assert [t["step"] for t in TD.summarise(table, "t")] == [1, 1, 1], "summarise returns the differing entries"
+    no_control = TD.numbers([dict(t, ctl_token=None, ctl_pcc=None) for t in table])
+    assert [no_control[k] for k in ("ctl_min", "ctl_mean", "ctl_tokens")] == [None, None, None]
+    TD.check_gates(found, {"gold_min": 0.98, "ctl_tokens": 6, "rows_same": 1}, "t")
+    for wanted, why in (
+        ({"gold_min": 0.981}, r"gold_min 0.98 < 0.981"),
+        ({"gold_mean": 0.986}, r"gold_mean 0.985 < 0.986"),
+        ({"ctl_min": 0.989}, r"ctl_min 0.988 < 0.989"),
+        ({"ctl_mean": 0.992}, r"ctl_mean 0.9915 < 0.992"),
+        ({"ctl_tokens": 7}, r"ctl_tokens 6 < 7"),
+        ({"rows_same": 2}, r"rows_same 1 < 2"),
+    ):
+        with pytest.raises(AssertionError, match=why):  # allow-pytest.raises: a host check
+            TD.check_gates(found, wanted, "t")
+    with pytest.raises(AssertionError, match=r"ctl_mean None"):  # allow-pytest.raises: no control
+        TD.check_gates(no_control, {"ctl_mean": 0.9}, "t")
