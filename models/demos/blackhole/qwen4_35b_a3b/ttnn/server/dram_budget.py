@@ -1,0 +1,88 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Boot-time DRAM budget of the prefix-cache server (no device, no vllm): fail with a clear message BEFORE any weight is loaded when what the server allocates per chip cannot fit.
+
+Per chip, from ``d-p5/T2_T8_POOL_ARITHMETIC.md`` (sections 3 and 6): the paged KV pool (pages x 11 layers x 128 tokens x row bytes), the per-lane index slab (``QsaShape.index_bytes`` x 11), the fp32 block map, the
+chain transient, the prefix record arena (``QWEN4_PREFIX_RECORD_SLOTS`` x 15.57 MiB, PREFIX_CACHE_PLAN.md) and the other items the decode-only W0 build lacks (SP4 prefill weights, MTP weights, trace, vision, prefill
+transients, reserve: 4.165 GiB).  The sum must stay at or under ``QWEN4_DRAM_BUDGET_BYTES``: the free DRAM per chip of the shipped decode build before any QSA KV / index slab (W0 table 6.1: 24.425 / 24.543 / 20.381
+GiB at B = 16 / 8 / 4; the 0.177 GiB QSA constant is already deducted there), set by the catalog entry next to ``QWEN4_PAGED_KV_PAGES``.  On by default when ``QWEN4_PREFIX_CACHE=1`` (the arena exists only then);
+``QWEN4_DRAM_CHECK=0`` skips it.  A missing budget is a refusal (a catalog entry that forgot it would boot a pool nobody sized), like a stale lever table.
+"""
+
+from __future__ import annotations
+
+import os
+
+GIB = 1 << 30
+ENV = "QWEN4_DRAM_BUDGET_BYTES"  # free DRAM per chip before any KV pool / slab / arena (bytes), from the catalog entry
+CHECK_ENV = "QWEN4_DRAM_CHECK"  # 0: skip the check (default on under QWEN4_PREFIX_CACHE=1)
+OTHER_ENV = "QWEN4_DRAM_OTHER_BYTES"  # items outside this check (default OTHER_BYTES)
+ROW_ENV = "QWEN4_PAGED_KV_ROW_BYTES"  # KV bytes per user-token-layer when the pool is not bf16 (the F1 e4m3 pool of P2: 512 plain / 576 K-split); default bf16
+SLOTS_ENV = "QWEN4_PREFIX_RECORD_SLOTS"
+SLOTS = 197
+LAYERS = 11  # 10 QSA layers + the MTP draft layer (it shares the page table)
+RECORD_BYTES = 16_326_656  # 30 GDN states x 536,576 + 147,456 + 81,920 (PREFIX_CACHE_PLAN.md): one record per chip
+OTHER_BYTES = round(
+    4.165 * GIB
+)  # SP4 weights 0.8 + MTP weights 0.18 + trace 0.75 + vision 0.935 + prefill transients 0.5 + reserve 1.0 GiB
+PLAIN_ROW, KSPLIT_ROW = 1024, 1088  # bf16 [v | k] of one kv head x 256 x 2 B; K-split adds the ones column (544 wide)
+IDX_ROW = 256  # one compressed index key: 128 x bf16
+TILE = 32
+
+
+def enabled() -> bool:
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.shared_pool import enabled as prefix_enabled
+
+    return prefix_enabled() and os.environ.get(CHECK_ENV, "1") != "0"
+
+
+def slots() -> int:
+    return int(os.environ.get(SLOTS_ENV, str(SLOTS)))
+
+
+def usage(o) -> dict:
+    """Bytes per chip of each item for the ``ModelOptions`` ``o`` (``pages`` / ``page_bytes`` too: the pool is ``pages x page_bytes``)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.paged_kv import PAGES_ENV, chain_pool_users
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, reserved_pages
+
+    users = chain_pool_users(o.users // 4, pair_users(o.live, o.mtp_pair_users))
+    ctx = o.context + 128
+    pages = int(os.environ.get(PAGES_ENV) or reserved_pages(users) + users * (ctx // PAGE))
+    row = int(os.environ.get(ROW_ENV) or (KSPLIT_ROW if qsa_flag.ksplit_on() else PLAIN_ROW))
+    w = ctx // 4 + TILE  # block map width = index rows per lane
+    page_bytes = LAYERS * PAGE * row
+    return dict(
+        pages=pages,
+        page_bytes=page_bytes,
+        pool=pages * page_bytes,
+        slab=LAYERS * users * (w + TILE) * IDX_ROW,
+        block_map=TILE * w * 4,
+        transient=TILE * users * w * 2 + 2 * TILE * w * 2,
+        arena=slots() * RECORD_BYTES,
+        other=int(os.environ.get(OTHER_ENV) or OTHER_BYTES),
+    )
+
+
+def check(o) -> dict:
+    """Refuse the boot when the items of ``usage(o)`` exceed ``QWEN4_DRAM_BUDGET_BYTES``; returns the usage."""
+    raw = os.environ.get(ENV)
+    if not raw:
+        raise ValueError(
+            f"{CHECK_ENV} is on (QWEN4_PREFIX_CACHE=1) but {ENV} is not set: the catalog entry must pass the free DRAM per chip before any KV (bytes), or set {CHECK_ENV}=0"
+        )
+    budget, u = int(raw), usage(o)
+    items = ("pool", "slab", "block_map", "transient", "arena", "other")
+    total = sum(u[k] for k in items)
+    if total > budget:
+        fit = (budget - total + u["pool"]) // u["page_bytes"]
+        gib = lambda n: f"{n / GIB:.3f}"  # noqa: E731
+        raise ValueError(
+            f"{ENV}={budget} ({gib(budget)} GiB) is exceeded by {gib(total - budget)} GiB per chip: "
+            + " + ".join(f"{k} {gib(u[k])}" for k in items)
+            + f" = {gib(total)} GiB (pool = {u['pages']} pages x {u['page_bytes'] // 1024} KiB, arena = {slots()} records); "
+            + (f"set QWEN4_PAGED_KV_PAGES <= {fit}" if fit > 0 else "no pool fits")
+            + f", lower {SLOTS_ENV}, or fix the budget; {CHECK_ENV}=0 skips this check"
+        )
+    return u

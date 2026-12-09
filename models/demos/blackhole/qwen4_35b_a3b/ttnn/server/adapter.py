@@ -24,6 +24,7 @@ import numpy as np
 import torch
 
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import admission as adm
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import dram_budget as dram
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.lanes import LaneTable
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, PoolFull
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.routing import pick_pair
@@ -279,6 +280,10 @@ class Qwen4MTPForCausalLM:
         check_context_admissible(
             max_seq_len
         )  # S4: ... and every chunk of every prompt must satisfy the QSA prefill op preconditions (a tier that would 4xx every long prompt is refused at boot)
+        if dram.enabled():
+            dram.check(
+                cls.model_options(max_batch_size, max_seq_len)
+            )  # pool + slab + arena + the rest fit the catalog's free DRAM per chip, before anything is loaded
         return cls._build(hf_config, mesh_device, max_batch_size, max_seq_len)
 
     @staticmethod
@@ -387,7 +392,7 @@ class Qwen4MTPForCausalLM:
             raise ValueError("QWEN4_PREFIX_CACHE=1 needs QWEN4_PAGED_KV=1 (no paged KV on this build)")
         if adm.enabled():
             adm.check_pool_holds_a_request(paged, context)
-        slots = int(os.environ.get("QWEN4_PREFIX_RECORD_SLOTS", "197"))
+        slots = dram.slots()
         salt = f"{os.environ.get('QWEN4_WEIGHTS_ROOT', DEFAULT_ROOT)}|{context}".encode()
         return PrefixCache(
             paged, salt, arena_slots=slots, store=DeviceRecordStore(driver.backend, slots), grid=drv.grid_chunk(4096)
