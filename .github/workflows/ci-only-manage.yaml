@@ -1,4 +1,4 @@
-name: CI-only entry
+name: CI-only manage
 run-name: "CI-only command on #${{ github.event.issue.number }}"
 
 # /ci-test add | update | remove on a PR (DSCI-150). Guide: .github/CI_ONLY.md.

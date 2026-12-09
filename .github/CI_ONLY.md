@@ -28,7 +28,7 @@ the add (`update` does not reset this) or once the PR closes.
 
 ## Files
 
-- `workflows/ci-only-entry.yaml`: the `/ci-test` commands.
+- `workflows/ci-only-manage.yaml`: the `/ci-test` commands.
 - `workflows/ci-only-expiry.yaml`: the daily sweep. A branch's time added is its latest `branch_creation` by CI-jailor
   in the repository activity API; nothing else is stored.
 - `scripts/ci-only/teardown.sh`: deletes a branch and its label.
