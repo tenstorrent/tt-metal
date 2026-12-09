@@ -11,12 +11,14 @@
 #endif
 #include "internal/tensix_functions.h"
 #include "internal/risc_attribs.h"
+#include "internal/crt1.h"
 #include "dev_mem_map.h"
 #include "hostdevcommon/kernel_structs.h"
 #include "hostdev/rta_constants.h"
 #include "hostdev/dev_msgs.h"
 #include "noc/noc_parameters.h"
 #include "api/debug/dprint.h"
+#include "api/debug/waypoint.h"
 #include "risc_common.h"
 #if !defined(COMPILE_FOR_TRISC)
 #if defined(KERNEL_BUILD)
@@ -42,13 +44,14 @@ extern int32_t bank_to_dram_offset[NUM_DRAM_BANKS];
 extern bank_noc_xy_t l1_bank_to_noc_xy[NUM_NOCS][NUM_L1_BANKS];
 extern int32_t bank_to_l1_offset[NUM_L1_BANKS];
 
-// Per DRAM bank, the DRAM core that holds the bank's Tensor prefetcher op signal counters: the bank's free
-// subchannel, whose NIUs are in stream mode on both NoCs, so a plain local address reaches its L1 from either.
-// Packed the way dram_bank_to_noc_xy packs a coordinate, which is the same on both NoCs. The host fills it per
-// device at init (all zero on a device without programmable DRAM cores) right after the bank tables above, and
-// only Tensix data-movement firmware loads it. uint32_t entries keep the table 4-byte sized for any bank count.
-// Blackhole firmware only defines it: no other arch runs the Tensor prefetcher, and on Wormhole the table would
-// come out of the local memory that BRISC/NCRISC kernels share with the firmware's globals for their stack.
+// Per DRAM bank, the core that holds the bank's Tensor prefetcher op signal counters: on Blackhole the bank's
+// free DRAM subchannel, whose NIUs are in stream mode on both NoCs, so a plain local address reaches its L1 from
+// either; on Quasar the dispatch engine that runs the prefetcher for every bank. Packed the way
+// dram_bank_to_noc_xy packs a coordinate, which is the same on both NoCs. The host fills it per device at init
+// (all zero on a device that runs no prefetcher) right after the bank tables above, and only Tensix
+// data-movement firmware loads it. uint32_t entries keep the table 4-byte sized for any bank count. Only
+// Blackhole and Quasar firmware define it: no other arch runs the Tensor prefetcher, and on Wormhole the table
+// would come out of the local memory that BRISC/NCRISC kernels share with the firmware's globals for their stack.
 // See api/dataflow/tensor_prefetcher_signal.h.
 extern uint32_t tensor_prefetcher_signal_noc_xy[NUM_DRAM_BANKS];
 
@@ -57,34 +60,6 @@ extern uint32_t tensor_prefetcher_signal_noc_xy[NUM_DRAM_BANKS];
 // Round up to nearest multiple of 4 to ensure uint32_t alignment for L1 to local copies
 extern uint8_t worker_logical_col_to_virtual_col[round_up_to_mult_of_4(noc_size_x)];
 extern uint8_t worker_logical_row_to_virtual_row[round_up_to_mult_of_4(noc_size_y)];
-
-void l1_to_local_mem_copy(uint32_t* dst, uint32_t tt_l1_ptr* src, L1WordCount len);
-
-inline void do_crt1(uint32_t tt_l1_ptr* data_image) {
-    // Clear bss.
-    extern uint32_t __ldm_bss_start[];
-    extern uint32_t __ldm_bss_end[];
-    wzerorange(__ldm_bss_start, __ldm_bss_end);
-
-    // Copy initialized data.
-    extern uint32_t __ldm_data_start[];
-    extern uint32_t __ldm_data_end[];
-    if (__ldm_data_start != data_image) {
-        l1_to_local_mem_copy(__ldm_data_start, data_image, l1_word_count_from_range(__ldm_data_start, __ldm_data_end));
-    }
-}
-
-inline void do_thread_crt1(uint32_t tt_l1_ptr* data_image) {
-    // Clear thread bss.
-    extern thread_local uint32_t __ldm_tbss_start[];
-    extern thread_local uint32_t __ldm_tbss_end[];
-    wzerorange(__ldm_tbss_start, __ldm_tbss_end);
-
-    // Copy thread initialized data.
-    extern thread_local uint32_t __ldm_tdata_start[];
-    extern thread_local uint32_t __ldm_tdata_end[];
-    l1_to_local_mem_copy(__ldm_tdata_start, data_image, l1_word_count_from_range(__ldm_tdata_start, __ldm_tdata_end));
-}
 
 inline void noc_bank_table_init(uint64_t mem_bank_to_noc_addr) {
     constexpr int32_t dram_to_noc_size_bytes = sizeof(dram_bank_to_noc_xy);
@@ -119,7 +94,7 @@ inline void noc_bank_table_init(uint64_t mem_bank_to_noc_addr) {
         l1_word_count_from_bytes(l1_offsets_size_bytes));
 }
 
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
 // Load tensor_prefetcher_signal_noc_xy, which the host writes right after the four tables
 // noc_bank_table_init loads from the same scratch.
 inline void tensor_prefetcher_signal_table_init(uint64_t mem_bank_to_noc_addr) {
@@ -308,6 +283,23 @@ FORCE_INLINE void notify_dispatch_core_done(uint64_t dispatch_addr, uint8_t noc_
 }
 #endif
 
+#if defined(COMPILE_FOR_BRISC) && (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE))
+// Spins until NCRISC and the TRISCs have finished; the BRISC firmware and the NoC counter capture in the BRISC kernel
+// entry both wait here.
+FORCE_INLINE void wait_subordinates_done(volatile tt_l1_ptr subordinate_map_t* sync) {
+    WAYPOINT("NTW");
+    while (sync->all != RUN_SYNC_MSG_ALL_SUBORDINATES_DONE) {
+#if defined(ARCH_WORMHOLE)
+        // Avoid hammering L1 while other cores are trying to work. Seems not to be needed on Blackhole, probably
+        // because invalidate_l1_cache takes time.
+        asm volatile("nop; nop; nop; nop; nop");
+#endif
+        invalidate_l1_cache();
+    }
+    WAYPOINT("NTD");
+}
+#endif
+
 #if defined(DEBUG_EARLY_RETURN_KERNELS) && !defined(DISPATCH_KERNEL)
 // Used to early-return when NULLing out kernels. Will always return true while a kernel is running, but can't be
 // optimized away.
@@ -355,11 +347,13 @@ inline __attribute__((always_inline)) void configure_gathering() {
 }
 
 inline __attribute__((always_inline)) void configure_l1_data_cache() {
-#if defined(ARCH_BLACKHOLE)
+#if defined(ARCH_BLACKHOLE) || (defined(ARCH_QUASAR) && defined(COMPILE_FOR_TRISC))
     // Blackhole's L1 cache can be disabled by setting bit 3 and enabled by clearing it. Grayskull and Wormhole do not
     // have L1 cache The cache is default disabled. When hw APIs better hide L1 cache, we can keep it enabled L1 cache
     // can be enabled by setting `TT_METAL_ENABLE_L1_DATA_CACHE_RISCVS` env var. It can be enabled risc by risc export
     // TT_METAL_ENABLE_L1_DATA_CACHE_RISCVS=<BR,NC,TR*,ER*>
+    // Quasar TRISCs have the same non-snooped L1 read cache, on at reset, and MEM_L1_UNCACHED_BASE does not bypass it
+    // for them, so it is turned off the same way.
 #if defined(ENABLE_L1_DATA_CACHE)
     set_l1_data_cache<true>();
 #else
