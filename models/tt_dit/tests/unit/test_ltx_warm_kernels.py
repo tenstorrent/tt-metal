@@ -231,15 +231,17 @@ def test_warm_shape_is_skipped(device):
     assert device.ran == [] and device.scratch == []
 
 
-@pytest.mark.parametrize("why", ["no_runtime", "dynamic_load", "exclusive_vae"])
+@pytest.mark.parametrize("why", ["no_runtime", "dynamic_load", "exclusive_vae", "diffusion_decoder"])
 def test_refuses_what_it_cannot_do_safely(device, monkeypatch, why):
     pipe, block = _pipe(device)
     if why == "no_runtime":
         monkeypatch.setattr(pld, "compile_only_supported", lambda: False)
     elif why == "dynamic_load":
         pipe.dynamic_load = True
-    else:
+    elif why == "exclusive_vae":
         pipe.vae_decoder.requires_exclusive_residency = True
+    else:
+        pipe._diffusion_decoder = object()
     with pytest.raises(RuntimeError):
         pipe.warm_kernels(*NEW)
     assert device.ran == [] and device.scratch == []
@@ -272,3 +274,30 @@ def test_scratch_snapshot_restores_attrs_and_contents(device):
     assert set(root.d) == {"k"} and len(root.l) == 1 and root.t.addr == 3
     assert sorted(t.addr for t in device.freed) == [10, 11, 12, 13]
     assert out == {"tracers_released": 0, "tensors_freed": 4}
+
+
+def test_a_failing_cleanup_step_still_puts_the_warm_shape_back(device):
+    pipe, block = _pipe(device)
+    before = _active(pipe)
+    pipe._new_upsampler = lambda nf: types.SimpleNamespace(
+        is_loaded=lambda: True, deallocate_weights=lambda: 1 / 0, named_children=lambda: iter(()), loaded=False
+    )
+    pipe._prepare_upsampler = lambda: None
+    out = pipe.warm_kernels(*NEW)
+    assert any("ZeroDivisionError" in e for e in out["cleanup_errors"])
+    after = _active(pipe)
+    assert all(after[a] is before[a] for a in before)
+    assert set(block.cache) == {"kept"} and pipe.ccl_manager._ping_pong_buffer_cache == {}
+    assert not cache.device_dispatch_off() and tracing._kernel_prewarm_capturing is False
+
+
+def test_scratch_snapshot_restores_an_ordered_dict(device):
+    from collections import OrderedDict
+
+    root = types.SimpleNamespace(c=OrderedDict(a=FakeTensor(1)))
+    c = root.c
+    snap = scratch_state.ScratchSnapshot([root])
+    root.c.move_to_end("a")
+    root.c["b"] = FakeTensor(2)
+    snap.restore()
+    assert root.c is c and list(root.c) == ["a"] and [t.addr for t in device.freed] == [2]

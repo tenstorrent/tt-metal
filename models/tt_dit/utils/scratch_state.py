@@ -55,9 +55,9 @@ class ScratchSnapshot:
         self._contents = {}
         for _, attrs in self._vars:
             for v in attrs.values():
-                if type(v) is dict:
+                if isinstance(v, dict):
                     self._contents[id(v)] = (v, dict(v))
-                elif type(v) is list:
+                elif isinstance(v, list):
                     self._contents[id(v)] = (v, list(v))
         kept: list = []
         for _, attrs in self._vars:

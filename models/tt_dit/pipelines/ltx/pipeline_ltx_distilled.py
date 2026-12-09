@@ -614,7 +614,8 @@ class LTXDistilledPipeline(LTXPipeline):
         only copy programs, the stage transition, the audio decode and the image encoders.
 
         ``on_event`` may raise between denoise steps or at a stage start to stop; everything is cleaned
-        up first. Returns the shape warmed, seconds and the DRAM left over (``dram_delta``, 0 when clean).
+        up first. Returns the shape warmed, seconds and the DRAM left over (``dram_delta``, 0 when clean);
+        ``cleanup_errors`` lists any cleanup step that failed (the warm shape's slots are back regardless).
         """
         if not compile_only_supported():
             raise RuntimeError("warm_kernels needs tt-metal's compile-only mode (SetProgramCompileOnly)")
@@ -622,6 +623,8 @@ class LTXDistilledPipeline(LTXPipeline):
             raise RuntimeError("warm_kernels needs static weights: dynamic loading pages the warm shape's modules")
         if self.vae_decoder is not None and getattr(self.vae_decoder, "requires_exclusive_residency", False):
             raise RuntimeError("warm_kernels needs a VAE decoder that fits beside the DiT")
+        if getattr(self, "_diffusion_decoder", None):
+            raise RuntimeError("warm_kernels needs the plain VAE decoder: no scratch diffusion decoder is built")
         assert height % 64 == 0 and width % 64 == 0, f"H/W must be div by 64 (got {height}x{width})"
         kf_anchors = self._kf_trace_anchors()
         if os.environ.get("LTX_KF_TRACE_PAD", "0") in ("1", "true", "True") and kf_anchors:
@@ -699,13 +702,24 @@ class LTXDistilledPipeline(LTXPipeline):
                 self._warmup_decode(num_frames, height, width)
         finally:
             tracing_module.set_kernel_prewarm_capturing(prewarm_was)
-            for module in scratch:
-                release_traced_functions(module)
-                if module.is_loaded():
-                    module.deallocate_weights()
-            stats = snapshot.restore()
+            # The warm shape's slots first: a cleanup step that fails below never leaves the scratch ones live.
             for a, v in saved.items():
                 setattr(self, a, v)
+            errors = []
+            for module in scratch:
+                try:
+                    release_traced_functions(module)
+                    if module.is_loaded():
+                        module.deallocate_weights()
+                except Exception as e:  # noqa: BLE001 - the rest of the cleanup still runs
+                    errors.append(f"{type(module).__name__}: {type(e).__name__}: {e}")
+            try:
+                stats = snapshot.restore()
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"restore: {type(e).__name__}: {e}")
+            if errors:
+                stats["cleanup_errors"] = errors
+                logger.error(f"warm_kernels {num_frames}x{height}x{width}: cleanup failed: {errors}")
             del scratch
             gc.collect()
             stats["dram_delta"] = _dram_allocated(self.mesh_device) - dram0
