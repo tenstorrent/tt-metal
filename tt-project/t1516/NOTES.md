@@ -284,9 +284,9 @@ Coordinator update: the driver of run 5699 submitted a pre-check about every 6 m
   b03u02, b05u02 drained (bus-bar and reset-soak reasons), b03u08 drained and not responding, b04u02 and b04u08
   allocated to others, b05u08 exactly idle but carrying our bad mark.
 - b05u08 since our four failed pre-checks (sacct on the node, 11:00-18:40 EST): no reboot (BootTime 12-07 05:04 EST),
-  no job that looks like a board reset, and 12 of the 14 later jobs of other users on it ended FAILED within 1-7
-  minutes (two CPU-side ones completed). Nothing says the 8 unread chips are back, so no pre-check was submitted in
-  this run. No Slurm job of FastH3's was submitted, pending or running in this run.
+  no job that looks like a board reset. Of the 14 later jobs of others on it 9 ended FAILED (8 within 2-7 minutes,
+  one after 35), 2 were preempted (one after 3 h 27 min), 1 was cancelled by its owner and 1 completed (a venv
+  build by its name). Nothing shows the 8 unread chips are back, so no pre-check was submitted in this run. No Slurm job of FastH3's was submitted, pending or running in this run.
 - AUTOMOVE-FIRST evidence re-read in the same sacct: the jobs PREEMPTED on b05u08 on 12-08 ended 11:04, 12:48 and
   16:24 EST, each as another wan job of another user or project started (264805 t9687blkb of another project on the
   shared account, 265371, 266106). None is at a FastH3 submit or start (11:31:35, 11:38:11, 11:45:41, 11:59:41 EST).
