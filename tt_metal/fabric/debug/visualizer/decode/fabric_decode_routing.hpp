@@ -69,8 +69,11 @@ RoutingAnalysis analyze_routing_tables(
 // make_chip_routing_table_json.
 json make_chip_routing_json(const ChipRouting& routing, const RankContext& rank);
 
-// A router's analysis.routing_table: `{ "copy": n }`, the index of its chip's copy that holds its table. Null when
-// the router has none.
-json make_router_routing_table_json(std::optional<uint32_t> copy);
+// A router's analysis.routing_table: which of its chip's copies holds its table. A router with no full read of its
+// table has none.
+struct RouterRoutingTable {
+    // The copy's index in its chip's analysis.routing.copies.
+    uint32_t copy = 0;
+};
 
 }  // namespace tt::tt_fabric::decode

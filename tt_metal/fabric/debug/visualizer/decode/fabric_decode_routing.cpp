@@ -228,13 +228,4 @@ json make_chip_routing_json(const ChipRouting& routing, const RankContext& rank)
     return out;
 }
 
-json make_router_routing_table_json(std::optional<uint32_t> copy) {
-    if (!copy.has_value()) {
-        return json(nullptr);
-    }
-    json out;
-    out["copy"] = *copy;
-    return out;
-}
-
 }  // namespace tt::tt_fabric::decode

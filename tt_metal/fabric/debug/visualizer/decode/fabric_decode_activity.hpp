@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
@@ -43,8 +42,20 @@ enum class HeartbeatSide {
     RX,
 };
 
-// One read of a heartbeat: which pass made it (null for the full read), when, and what it held.
-struct HeartbeatRead {
+// One read of the loop heartbeat word: which pass made it (null for the full read), when, the word, and what the
+// heartbeat protocol says of it.
+struct LoopHeartbeatRead {
+    std::optional<uint32_t> round;
+    uint64_t t_ns = 0;
+    uint32_t word = 0;
+    // Whether the router wrote the word: its bits under magic_mask are the router's magic (is_router_heartbeat).
+    bool written_by_router = false;
+    // The router's iteration count in the word (get_heartbeat_count). Null when the router didn't write it.
+    std::optional<uint32_t> count;
+};
+
+// One read of a telemetry heartbeat: which pass made it (null for the full read), when, and what it held.
+struct TelemetryHeartbeatRead {
     std::optional<uint32_t> round;
     uint64_t t_ns = 0;
     uint64_t value = 0;
@@ -55,7 +66,7 @@ struct LoopHeartbeat {
     // The word's path below the router's node, "l1_areas/heartbeat".
     std::string path;
     // Every read of it, the full read last.
-    std::vector<HeartbeatRead> reads;
+    std::vector<LoopHeartbeatRead> reads;
     // Across the reads with the router's magic: whether any two counts differ. Null with fewer than two such reads.
     std::optional<bool> moved;
 };
@@ -68,18 +79,25 @@ struct TelemetryHeartbeat {
     // version than this build's, since its layout is then another.
     bool written = false;
     // Every read of it, the full read last. Empty when it isn't written.
-    std::vector<HeartbeatRead> reads;
+    std::vector<TelemetryHeartbeatRead> reads;
     // Whether any two reads differ. Null when it isn't written, or with fewer than two reads.
     std::optional<bool> moved;
 };
 
+// A written telemetry heartbeat that didn't move: its ERISC and side.
+struct StoppedHeartbeat {
+    uint32_t erisc = 0;
+    HeartbeatSide side = HeartbeatSide::TX;
+};
+
+// The router's analysis.activity: each heartbeat's reads and whether it moved, then the verdict.
 struct RouterActivityVerdict {
     LoopHeartbeat loop_heartbeat;
     // One per side per ERISC of the router.
     std::vector<TelemetryHeartbeat> telemetry_heartbeats;
     RouterActivity verdict = RouterActivity::UNKNOWN;
     // The written telemetry heartbeats that didn't move, when the verdict is STUCK.
-    std::vector<std::pair<uint32_t, HeartbeatSide>> stopped;
+    std::vector<StoppedHeartbeat> stopped;
 };
 
 // Whether a loop heartbeat word is the router's: its bits under magic_mask are the router's magic. Base firmware
@@ -91,8 +109,5 @@ uint32_t get_heartbeat_count(uint32_t word, const manifest::HeartbeatProtocol& p
 
 // The router's activity, from its capture's reads of the loop heartbeat word and the fabric telemetry.
 RouterActivityVerdict judge_router_activity(const RouterCapture& capture, const manifest::Arch& arch);
-
-// The router's analysis.activity: each heartbeat's reads and whether it moved, then the verdict.
-json make_activity_json(const RouterActivityVerdict& activity, const manifest::HeartbeatProtocol& protocol);
 
 }  // namespace tt::tt_fabric::decode
