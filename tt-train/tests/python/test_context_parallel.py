@@ -42,14 +42,14 @@ def test_read_cp_config_from_device_config():
     ],
     ids=["sharding_without_cp", "reuse_without_cp", "unknown_sharding"],
 )
-def test_read_cp_config_rejects(device_config, message):
-    with pytest.raises(RuntimeError, match=message):
+def test_read_cp_config_rejects(device_config, message, expect_error):
+    with expect_error(RuntimeError, message):
         ttml.autograd.read_cp_config(device_config)
 
 
 @pytest.mark.parametrize("other", ["enable_ddp", "enable_fsdp"])
-def test_device_config_rejects_cp_with_data_parallel(other):
-    with pytest.raises(ValueError, match="not supported yet"):
+def test_device_config_rejects_cp_with_data_parallel(other, expect_error):
+    with expect_error(ValueError, "not supported yet"):
         DeviceConfig({"device_config": {"enable_cp": True, other: True, "mesh_shape": [8, 4]}})
 
 
@@ -65,8 +65,8 @@ def test_build_mesh_names_cp_axis(device_config, axis_names):
     assert build_mesh(DeviceConfig({"device_config": device_config})).axis_names == axis_names
 
 
-def test_grpo_rejects_cp():
-    with pytest.raises(NotImplementedError, match="examples/train/train.py only"):
+def test_grpo_rejects_cp(expect_error):
+    with expect_error(NotImplementedError, "examples/train/train.py only"):
         open_device("llama", DeviceConfig({"device_config": {"enable_cp": True, "mesh_shape": [1, 2]}}))
 
 
@@ -151,9 +151,9 @@ def test_parallelism_context_puts_cp_on_mesh_axis(cp_mesh):
 @pytest.mark.parametrize(
     "names", [None, ("dp", "tp"), ("cp", "dp")], ids=["no_named_mesh", "no_cp_axis", "cp_on_axis_0"]
 )
-def test_sync_gradients_rejects_a_cp_axis_name_off_the_context(cp_mesh, monkeypatch, names):
+def test_sync_gradients_rejects_a_cp_axis_name_off_the_context(cp_mesh, monkeypatch, names, expect_error):
     monkeypatch.setattr(ttml._mesh, "maybe_mesh", lambda: names and ttml.Mesh((1, 2), names))
-    with pytest.raises(ValueError, match="named 'cp'"):
+    with expect_error(ValueError, "named 'cp'"):
         ttml.sync_gradients({})
 
 
@@ -163,14 +163,14 @@ def test_zigzag_token_order_gives_each_device_a_front_and_a_back_block(cp_mesh):
 
 
 @pytest.mark.requires_device
-def test_cp_token_order_rejects_uneven_length(cp_mesh):
-    with pytest.raises(RuntimeError, match="divisible by 2 \\* cp_size"):
+def test_cp_token_order_rejects_uneven_length(cp_mesh, expect_error):
+    with expect_error(RuntimeError, "divisible by 2 \\* cp_size"):
         _pctx().cp_token_order(10)
 
 
 @pytest.mark.requires_device
-def test_shard_sequence_rejects_seq_dim_out_of_range(cp_mesh):
-    with pytest.raises(RuntimeError, match="out of range"):
+def test_shard_sequence_rejects_seq_dim_out_of_range(cp_mesh, expect_error):
+    with expect_error(RuntimeError, "out of range"):
         ttml.core.distributed.shard_sequence(np.zeros((1, 64), np.uint32), 2, ttnn.Layout.ROW_MAJOR)
 
 
@@ -198,19 +198,19 @@ def test_cp_collate_shards_tokens_in_cp_order(cp_mesh):
 
 
 @pytest.mark.requires_device
-def test_rope_rejects_sequence_shorter_than_cp_tables(cp_mesh):
+def test_rope_rejects_sequence_shorter_than_cp_tables(cp_mesh, expect_error):
     params = ttml.ops.rope.build_rope_params(128, 32)
     x = ttml.core.distributed.shard_sequence(np.zeros((1, 1, 64, 32), np.float32), 2, ttnn.Layout.TILE)
-    with pytest.raises(RuntimeError, match="Under context parallelism the RoPE tables"):
+    with expect_error(RuntimeError, "Under context parallelism the RoPE tables"):
         ttml.ops.rope.rope(x, params)
 
 
 @pytest.mark.requires_device
-def test_ring_attention_rejects_mask_under_cp(cp_mesh):
+def test_ring_attention_rejects_mask_under_cp(cp_mesh, expect_error):
     shard = ttml.core.distributed.shard_sequence
     q = shard(np.zeros((1, 1, 64, 64), np.float32), 2, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
     mask = ttml.autograd.Tensor.from_numpy(np.ones((1, 1, 32, 64), np.float32), ttnn.Layout.TILE)
-    with pytest.raises(RuntimeError, match="mask is not supported in CP mode"):
+    with expect_error(RuntimeError, "mask is not supported in CP mode"):
         ttml.ops.distributed.ring_attention_sdpa(q, q, q, mask)
 
 
