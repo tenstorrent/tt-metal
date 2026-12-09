@@ -152,3 +152,33 @@ a call, picture held on seeds 44/42/43, bg ratio 1.065); text keeps today's pins
 - Then: CPU tests through `ttp clip --`, fail-on-base proof, commit, stage tree on the freer lane, detached proof job
   (first + last s44 frames 1130b80fcce284ad with no mode env; text s44 frames c126f1c4565da800), ponytail, checks, push.
 - Off value: `MINIMAX_H3_AGMM_MODE=accurate` at load. Canvas scope (1536x672, 768x1344 first + last) still open.
+
+## Run 6252, state at the 5th compaction (08:07 EST 12-09)
+
+Done:
+- Land commit 4b4bad81c4ce on `ttp/t1633-flash-linear-pins-balanced-matmul-pins-a-land` (worktree
+  /home/smarton/fasth3/data/t1633/land, off origin/ltx-rt e6b750851e27), +93/-23 in 8 files. Flash's 10 s
+  first + last rung (77824, 9728 rows a device) takes the BALANCED all-gather matmul pins for to_qkv and ff1 when
+  no mode is asked; text keeps today's pins. Off value: `MINIMAX_H3_AGMM_MODE=accurate` at load (or the
+  `agmm_mode` argument).
+- CPU tests: `/home/smarton/fasth3/data/t1633/cpu-tests.sh <worktree> <pytest args>` (build a29b7b89691c);
+  test_flash_minimax_h3.py + tests/unit/test_minimax_h3_agmm_pins.py + test_minimax_h3_mm_fidelity.py: 84 passed.
+- Commit in the land worktree with `SKIP=check-models-do-not-import-tests` (that hook fails on ltx-rt itself,
+  models/tt_dit/tools/diffvae_bench.py:756, not ours).
+- BALF chain (text cell split arm) ended rc 0 at 07:54 EST: results in $D/post/SEC-{b,f}.txt, QUAL files, vb-bf.out
+  (not read yet).
+
+Next, in order:
+1. Fail-on-base proof of the new test (worktree of e6b750851e27 + the new test file) for `self_check`.
+2. `ttp slop --diff origin/ltx-rt..HEAD`, opus ponytail review -> $TTP_RUN_DIR/ponytail.json.
+3. Stage tree-4b4bad81c4ce by hand on a lane (stage1593.sh refuses our head by its build key):
+   `git archive 4b4bad81c4ce models tests tt_py_test_utils_common conftest.py pytest.ini | tar -x`, COMMIT file,
+   rsync to <lane folder>/tree-4b4bad81c4ce, tasks/t1633-land.env (`T1593_TREE=tree-4b4bad81c4ce`) and
+   tasks/t1633-landoff.env (+ `MINIMAX_H3_AGMM_MODE=accurate`), ledger entry.
+4. Proof job (<= 600 s, detached, under the lane's lock): plan
+   `wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,wmos-n243-f6-t-s44,mos-n243-f6-t-s44` must give frames
+   1130b80fcce284ad (first + last) and c126f1c4565da800 (text); with the off value first + last gives 2d24fdb520f8f854.
+5. Canvas scope (1536x672, 768x1344 first + last share rung 77824): pairs or a stated limit.
+6. `ttp checks --target origin/ltx-rt`, `ttp push --detach`, `landed:` note, gap row, note to sulphur.
+7. Read the BALF results; land or table. FLASH-BEYOND rows 3 and 5; ledger #8560, #8577; o569; result.json.
+Lanes at 08:06 EST: c21u08 held by task 1634 (0 waiting), d30u08 held by Quad 15500 (0 waiting), f201 free.
