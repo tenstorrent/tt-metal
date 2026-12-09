@@ -1,0 +1,92 @@
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.cpp
+index 728b735dda5..88be253794c 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.cpp
+@@ -525,6 +525,9 @@ FlatRoutedExpertPlan make_plan(
+     // GLM-5.3 532.0 / 569.1 / 596.3, GLM-5.3-Flash 407.4 / 435.6 / -)
+     const uint32_t block_bytes = kKBlk * p.gate_up_weight_tiles_per_row * p.weight_tile_bytes;
+     p.gate_up_block_pieces = 1;
++    if (const char* gp = getenv("FLAT_GU_PIECES")) {
++        p.gate_up_block_pieces = atoi(gp);
++    } else
+     for (uint32_t k : kGateUpReadPieceSplits) {
+         if (block_bytes / k >= kMinGateUpReadPieceBytes && (kKBlk * p.gate_up_weight_tiles_per_row) % k == 0) {
+             p.gate_up_block_pieces = k;
+@@ -542,7 +545,7 @@ FlatRoutedExpertPlan make_plan(
+     p.helper_relays_per_primary = 1;
+     p.relay_landing_slots = kRelayLandingSlots;
+     // the down weight ring: two whole experts with pinning (the pinned schedule's regions), else 1.5
+-    p.down_weight_ring_experts = cfg.pin ? kDownRingExpertsPinned : kDownRingExperts;
++    p.down_weight_ring_experts = getenv("FLAT_DOWN_RING") ? (float)atof(getenv("FLAT_DOWN_RING")) : (cfg.pin ? kDownRingExpertsPinned : kDownRingExperts);
+ 
+     // ---- layout ----
+     p.bank_anchor_cores = opt;
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
+index 3ea13776b0f..77a27810e27 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
+@@ -37,7 +37,11 @@ using tt::tt_metal::CoreCoord;
+ using Options = std::map<std::string, uint32_t>;
+ using tt::constants::TILE_HEIGHT;
+ 
+-constexpr uint32_t XRD_BATCH = 2, DW_BATCH = 2;
++static uint32_t envu(const char* n, uint32_t d) {
++    const char* v = getenv(n);
++    return v ? (uint32_t)atoi(v) : d;
++}
++static const uint32_t XRD_BATCH = envu("FLAT_XRD_BATCH", 2), DW_BATCH = envu("FLAT_DW_BATCH", 2);
+ // semaphore ids (16 created in order on every role core)
+ constexpr uint32_t DATA = 4, HARR = 5, GO = 6, DONE = 7, GATH = 8, XARR = 9, SFREE = 10, HSFREE = 12, GATH1 = 14,
+                    GATH2 = 15;
+@@ -209,9 +213,9 @@ FlatProgramHandles add_flat_routed_expert_program(
+     // 1218.3 -> 1157 us (-5.1%), DSV4.1-Flash 8x4 5120 hot -12.1%, K3 8x4 5120 hot -2.8%, no case +0.3% or more;
+     // short experts (GLM-5.3 8x4 5120 uniform) stay at 3. The forwarder's transaction ids are 1 .. X_FWD_DEPTH; the
+     // weight reads' on the same RISC start at 8.
+-    constexpr uint32_t X_FWD_DEPTH = 6, X_FWD_SHALLOW = 3, X_FWD_DEEP_ROW_TILES = 6;
++    const uint32_t X_FWD_DEPTH = envu("FLAT_XF_DEPTH", 6), X_FWD_SHALLOW = envu("FLAT_XF_SHALLOW", 3), X_FWD_DEEP_ROW_TILES = envu("FLAT_XF_DEEP", 6);
+     // (8: kGateUpReadFirstTrid, kernels/gate_up_weight_read.hpp - a kernel header; the forwarder asserts it too)
+-    static_assert(X_FWD_DEPTH < 8, "the x forwarder's transaction ids 1 .. X_FWD_DEPTH stay below the weight reads'");
++    TT_FATAL(X_FWD_DEPTH < 8, "the x forwarder's transaction ids 1 .. X_FWD_DEPTH stay below the weight reads'");
+     log_info(
+         tt::LogOp,
+         "flat_routed_expert: x read once (helpers), unicast snakes: {} pieces a block, {} in flight for schedule "
+@@ -317,10 +321,10 @@ FlatProgramHandles add_flat_routed_expert_program(
+     // share it evenly (at 2, some cores of a bank got far more of it than others: GLM-5.3 4x4, 80 / 160 / 240 tokens
+     // an expert -3 to -5%) - else 2 (fewer experts a chip and the half-width units need the second read in flight: 1
+     // slowed them up to +7%).
+-    constexpr uint32_t kOneReadMinExperts = 16;
++    const uint32_t kOneReadMinExperts = envu("FLAT_ONEREAD_MIN", 16);
+     const uint32_t gu_rif =
+         E >= kOneReadMinExperts && !p.half_width_gate_up ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight;
+-    options["gate_up_reads_in_flight"] = gu_rif;
++    options["gate_up_reads_in_flight"] = envu("FLAT_GU_RIF", gu_rif);
+     options["gate_up_read_pieces"] = p.gate_up_block_pieces;
+     options["gate_up_mailbox_sem"] = 0;
+     options["gate_up_grant_sem"] = GRANT;
+@@ -331,7 +335,7 @@ FlatProgramHandles add_flat_routed_expert_program(
+     // (through the h buffers). Only for loads of 24+ blocks: shorter ones need the full prefetch. 0: no cap. (The
+     // reader lifts it early when its x ring holds fewer than K blocks: gate_up_core_reader.cpp.) On a P150, against no
+     // cap: GLM-5.3 4x4 10240 -1.4%, 8x4 10240 -1.6%, K2.7 -1.2%; GLM-5.3-Flash's 16-block loads +1.8% at 8.
+-    constexpr uint32_t kStartCapMinBlocks = 24, kStartCapSlots = 8;
++    const uint32_t kStartCapMinBlocks = envu("FLAT_CAP_MIN", 24), kStartCapSlots = envu("FLAT_CAP_SLOTS", 8);
+     options["gate_up_w_start"] = p.gate_up_k_blocks >= kStartCapMinBlocks ? kStartCapSlots : 0u;
+     // the h exchange: the gate/up cores' slices into the down chain heads' buffers (one gather semaphore a buffer), go
+     options["gate_up_core_count"] = ngu;
+@@ -362,7 +366,7 @@ FlatProgramHandles add_flat_routed_expert_program(
+     options["combine_report_arg"] = 0;
+     options["combine_handoff_arg"] = 0;
+     // h pieces per sub-block down the chains
+-    constexpr uint32_t H_PIECES = 32;
++    const uint32_t H_PIECES = envu("FLAT_H_PIECES", 32);
+ 
+     // ---- kernels + runtime args ----
+     // combine overlap (cfg.cmb_rt): a writer's own args end with its writer index (option combine_writer_index_arg),
+@@ -458,7 +462,7 @@ FlatProgramHandles add_flat_routed_expert_program(
+     // start up to the CBs every arena core shares (meta 6 / counts 7 at meta_off, past the largest role; the plan's
+     // margin kDownOutMarginBytes is kept), at most 2 MT (a virtual expert ahead: kYRowsAheadSubBlocks) and 8 (the
+     // writers' transaction ids 8..15: kYRowsMax)
+-    constexpr uint32_t kYRowsAheadSubBlocks = 2, kYRowsMax = 8;
++    const uint32_t kYRowsAheadSubBlocks = envu("FLAT_YAHEAD", 2), kYRowsMax = envu("FLAT_YMAX", 8);
+     auto yrm_rows = [&](uint32_t pw) {
+         const uint32_t room = p.schedule_page_offset - p.down_output_offset - kDownOutMarginBytes;
+         return std::min({room / (pw * kBf16TileBytes), kYRowsAheadSubBlocks * MT, kYRowsMax});
