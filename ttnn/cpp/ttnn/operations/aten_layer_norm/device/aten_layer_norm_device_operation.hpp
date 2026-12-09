@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <optional>
+#include <variant>
+#include <vector>
+
+#include "ttnn/device_operation.hpp"
+#include "ttnn/operation.hpp"
+#include "ttnn/types.hpp"
+#include "aten_layer_norm_device_operation_types.hpp"
+#include "aten_layer_norm_program_factory.hpp"
+
+namespace ttnn::operations::aten_layer_norm {
+
+// On every launch: create_output_tensors, compute_program_hash, then on a hit validate_on_program_cache_hit and
+// override_runtime_arguments, on a miss validate_on_program_cache_miss and create_descriptor.
+struct AtenLayerNormDeviceOperation {
+    using operation_attributes_t = AtenLayerNormParams;
+    using tensor_args_t = AtenLayerNormInputs;
+    using spec_return_value_t = std::vector<std::optional<tt::tt_metal::TensorSpec>>;
+    using tensor_return_value_t = std::vector<std::optional<Tensor>>;
+    using program_factory_t = std::variant<AtenLayerNormProgramFactory>;
+
+    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
+
+    static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
+    // The key fixes the support decision and the plan; a hit checks only the preallocated outputs.
+    static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
+
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
+
+    static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
+    static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
+
+    // The preallocated outputs: each must match the spec the op would allocate; out may share x's buffer (in
+    // place), no output may share weight's or bias's, mean / rstd may not share x's.
+    static void validate_outputs(const operation_attributes_t&, const tensor_args_t&);
+};
+
+// SUPPORTED (dtype, layout) and exact_path_or_refuse of aten_layer_norm.py: throws UnsupportedAxisValue.
+void check_support(const AtenLayerNormParams& attrs, const AtenLayerNormInputs& t);
+
+}  // namespace ttnn::operations::aten_layer_norm
+
+namespace ttnn::prim {
+
+std::vector<std::optional<Tensor>> aten_layer_norm(
+    const Tensor& input,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    const std::vector<std::optional<Tensor>>& output_tensors,
+    const ttnn::operations::aten_layer_norm::AtenLayerNormParams& params);
+
+}  // namespace ttnn::prim

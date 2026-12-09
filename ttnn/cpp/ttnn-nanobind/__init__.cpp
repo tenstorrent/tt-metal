@@ -93,6 +93,8 @@
 #include "ttnn/operations/aten_softmax/aten_softmax_nanobind.hpp"
 #include "ttnn/operations/aten_conv2d/aten_conv2d_nanobind.hpp"
 #include "ttnn/operations/aten_gather/aten_gather_nanobind.hpp"
+#include "ttnn/operations/aten_mm/aten_mm_nanobind.hpp"
+#include "ttnn/operations/aten_layer_norm/aten_layer_norm_nanobind.hpp"
 
 namespace nb = nanobind;
 
@@ -256,6 +258,11 @@ void py_module(nb::module_& mod) {
     aten_conv2d::bind_aten_conv2d_operation(m_aten_conv2d);
     auto m_aten_gather = mod.def_submodule("aten_gather", "aten_gather operation");
     aten_gather::bind_aten_gather_operation(m_aten_gather);
+    auto m_aten_mm = mod.def_submodule("aten_mm", "aten_mm operation");
+    aten_mm::bind_aten_mm_operation(m_aten_mm);
+
+    auto m_aten_layer_norm = mod.def_submodule("aten_layer_norm", "aten_layer_norm operation");
+    aten_layer_norm::bind_aten_layer_norm_operation(m_aten_layer_norm);
 }
 }  // namespace ttnn::operations
 

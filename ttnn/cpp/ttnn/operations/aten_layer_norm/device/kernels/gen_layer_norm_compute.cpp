@@ -112,6 +112,7 @@
 
 #include "gen_layer_norm_streamed_mean.hpp"
 #include "gen_layer_norm_exact.hpp"
+#include "aten_layer_norm_args.hpp"
 
 // Per-stage device-profiler zones around the block operations (MaybeDeviceZoneScope: PERMANENT, free when the
 // profiler is off; see perf_instrumentation.hpp). Zones per tile-row stay bounded by the core's tile-rows.
@@ -1625,11 +1626,13 @@ void kernel_main() {
     // (the exact path allocates no cb_row_stat: its startup output is the output CB)
     compute_kernel_hw_startup(cb_input_tiles, cb_reduce_mask, exact_statistics ? cb_output_tiles : cb_row_stat);
 
-    const uint32_t core_tile_rows = get_arg_val<uint32_t>(0);
-    [[maybe_unused]] const bool is_group_root = get_arg_val<uint32_t>(1) != 0;
-    [[maybe_unused]] const uint32_t affine_tiles_before = get_arg_val<uint32_t>(2);  // of the slice, in the row
-    [[maybe_unused]] const uint32_t affine_tiles_after = get_arg_val<uint32_t>(3);
-    const uint32_t epsilon_bits = get_common_arg_val<uint32_t>(0);
+    using namespace aten_layer_norm;
+    const uint32_t core_tile_rows = get_arg_val<uint32_t>(compute_rt::TILE_ROWS);
+    [[maybe_unused]] const bool is_group_root = get_arg_val<uint32_t>(compute_rt::ROOT) != 0;
+    // of the slice, in the row
+    [[maybe_unused]] const uint32_t affine_tiles_before = get_arg_val<uint32_t>(compute_rt::FIRST_WIDTH_TILE);
+    [[maybe_unused]] const uint32_t affine_tiles_after = get_arg_val<uint32_t>(compute_rt::TILES_AFTER);
+    const uint32_t epsilon_bits = get_common_arg_val<uint32_t>(compute_common::EPSILON_BITS);
 
     DataflowBuffer input(cb_input_tiles);
     DataflowBuffer mask(cb_reduce_mask);
@@ -1689,7 +1692,7 @@ void kernel_main() {
     // The packed affine broadcast: the injector packs before its first statistics (its writer is waiting to send).
     [[maybe_unused]] bool packs_affine = true;
     if constexpr (packed_affine_broadcast && (has_weight || has_bias)) {
-        packs_affine = get_arg_val<uint32_t>(5) != 0;
+        packs_affine = get_arg_val<uint32_t>(compute_rt::IS_INJECTOR) != 0;
         if (packs_affine) {
             MaybeDeviceZoneScope("C-exact-pack-affine");
             if constexpr (has_weight) {
@@ -1709,7 +1712,7 @@ void kernel_main() {
     // core's first tile-row of the tensor), for the images' last tile-rows (tile padding of H).
     [[maybe_unused]] uint32_t row_in_image = 0;
     if constexpr (exact_statistics && exact_last_tile_rows != 0 && !group_matrices) {
-        row_in_image = get_arg_val<uint32_t>(4) % image_tile_rows;
+        row_in_image = get_arg_val<uint32_t>(compute_rt::FIRST_TILE_ROW) % image_tile_rows;
     }
     for (uint32_t block_idx = 0; block_idx < num_blocks_this_core; ++block_idx) {
         // Only the last block of a core may be short (it is the last thing every ring sees).
