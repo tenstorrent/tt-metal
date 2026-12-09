@@ -485,3 +485,26 @@ reboot -> launch both again (a new detach name each time).
 - Next step: by marker, as in "Run 6029" (P1-FRAMES: interim rows; CLIP: rows and look, outcome by Addendum 18,
   clean-up, end notes to Quad; EXIT 7: launch again; EXIT 8: tail of W/go.log; chain gone: read the detach log,
   fix, launch again under a new name). 0 clips, 0 saved forwards.
+
+### Run 6064, 02:02-02:10 EST 12-09: the render did not start on yyz2-d26u08, the root disk is short
+
+- Chain W's gate at 02:04 EST (`/home/smarton/fasth3/data/t1495/W/why-yyz2-d26u08.txt`):
+  "261 GB free on the box's root disk, 300 needed (the folder takes up to 100)". At 01:52 EST the same disk
+  had 345 GB free. FastH3's own lane of task 1594 on that box wrote an 84 GB cache with its first Flash job
+  (`/home/smarton/fasth3-d26u08/cache`, about 01:55-02:02 EST); the lane folder now holds about 260 GB
+  (models 164 G, cache 84 G, tt-metal 8 G, uv-cache 4 G). Root disk: 879 G total, 69 % used.
+- Our folder needs about 100 GB (te 51.5, v1t 35-40, vae 5.2, avae 0.6, upscaler 0.4, venv). The lane's
+  models are diffusers shards, so nothing can be shared by hard link with ComfyUI's single files.
+- The 300 GB gate (go1495.sh line 193) was NOT lowered. Starting would leave about 160 GB (18 %) on a disk
+  that kubelet and containerd of the box use too (default eviction below about 88 GB free, image clean-up
+  at 85 % used); one more lane cache of 84 GB would cross that, on a box Quad tests. Not mine to risk.
+- Other hosts at 02:04 EST: yyz2-d30u08 busy in Quad's row (#15399); yyz2-c31u02 busy (#15422);
+  yyz2-c21u08 busy in Quad's row, load 36, and FastH3's own CPU render cpu1542 runs there (one render a host).
+- What starts the render: (a) the lane (task 1594) frees or caps its space on yyz2-d26u08 so 300 GB is
+  free: chain go1495wn then starts within 240 s by itself; (b) the coordinator's word for a lower gate
+  (then: `MIN_ROOT` is not a variable, edit line 193 by temp file + rename, tp-commit, the chain re-reads the
+  script only at its next launch: stop go1495wn with `ttp detach --stop`, launch a new name); (c) one of the
+  other three hosts reads free: the chain takes it by itself.
+- Chains alive at 02:06 EST: W go1495wn (go1495.sh pid 3486421, FIND_S=172800, so it looks until about
+  01:55 EST 12-11), N go1495ng (pid 3557948, waits for W). wake1495.sh wakes on a marker or a dead chain,
+  not on a gate that keeps refusing.
