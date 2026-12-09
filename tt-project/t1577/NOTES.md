@@ -62,3 +62,25 @@ Task 1517 kept no per-block outputs (only whole-forward dumps), so both sides ar
 - Pass line: `PASSLINE.md` (written before the submit; never rewrite).
 - Wake check: `ttp detach --check tt-project/state/runs/5999/chain1577.rc` (dump), `... chain1577c.rc` (check),
   `test -e tt-project/state/runs/5976/cpu1577.rc` (CPU forward; 25 of 50 blocks at 23:59 EST).
+
+## State at 00:20 EST 12-09 (run 5999) and the exact next step
+
+- Device per-block dump: DONE. blx04 job 350 ended completed exit 0 at 00:03 EST; 193 files in
+  `/home/smarton/fasth3/data/t1577/dev/flashorefp/blocks/` (label flashorefp = arm O + the CPU run's prompt rows). Job 1 of 4.
+- Check job: blx04 job 357 (chain `c1577d`, detached as `chain1577d`, rc `tt-project/state/runs/5999/chain1577d.rc`), running since
+  about 00:17 EST. The first chain (`c1577c`) was refused by the new last-resort guard (`bin/fasth3-blx04-last-resort`, needs
+  `FASTH3_BLX04_REASON`); I stopped it (no job submitted) and relaunched with the reason from the coordinator's 00:13 EST update
+  (exabox has no free node; this job stays on blx04). Job 2 of 4; a resume job on exit 7 would be job 3.
+- Coordinator updates 00:03 / 00:13 EST: the move to exabox was ordered and then voided; nothing was taken out or staged.
+  Rule from now: one FastH3 job in blx04's broker at a time; another owner's waiting job goes first.
+- CPU forward cpu1577: 31 of 50 blocks at 00:15 EST; done marker `tt-project/state/runs/5976/cpu1577.rc`.
+- Post reads: detached as `post1577` (`fasth3-cpu bash post1577.sh`; waits on the task's fasth3-cpu lock behind cpu1577), rc
+  `tt-project/state/runs/5999/post1577.rc`. Writes `blocks-table.md`, `blocks-rows.json`, `cmp1577.log` (cmp1577.py: written by a
+  subagent, self-test passes, NOT yet run on real data: check its mapping notes in the table header before trusting a row),
+  `sway-served.txt` (the measure's check on the served clips), and, if the check clips exist by then, `sway-check.txt`,
+  `noise-check.txt`, `pairs1577.log` and the pairs in `/home/smarton/fasth3/private/flash/camera-hold/` (ledger #8444).
+  `pairs1577.sh` follows t1536/read1536.sh step 4: difference of each frame to the frame before it, x8, under the colour video.
+- Next step at the wake: read `blocks-table.md` (verdict section), sanity-check the entry rows (hidden-in rel L2 must be small),
+  write `FIRST: ...`; if a block jumps and a job is left, one inner dump (`chain1577.sh c1577b flashorefp <block> - 1`, with
+  FASTH3_BLX04_REASON set); read `sway-served.txt` (0 px on HyperFlow 8-step seeds 44/42/43; Flash seed 43 207 px, seed 45 58 px),
+  then `sway-check.txt` against PASSLINE.md; if the check clips came after post1577 ran: `fasth3-cpu bash post1577.sh check`.
