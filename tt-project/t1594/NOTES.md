@@ -311,3 +311,49 @@ count; until then a Flash 15 s first+last job on the older build sets `MINIMAX_H
   `wait1594.py wait` with a short chat message (the long one went out at 04:30 EST). No device job, no note to Quad,
   no lock held.
 - Exact next step: unchanged (section 'Run 6153', steps 1-3); the ledger id to read above is 8544.
+
+## Run 6271 (12-09, 08:20-08:45 EST): DiT cache removed for task 1495's render, gate narrowed, deadline end made model-free
+
+Woken by the coordinator's updates of 05:22, 08:20 and 08:32 EST.
+
+- **Cache removed** (08:31 EST): `/home/smarton/fasth3-d26u08/cache/dit/minimax-h3` (90 G, six leaf folders) with
+  `nice -n 19 ionice -c3 rm -rf`, FastH3's own files, no sudo; no FastH3 process on the box and nothing had it open.
+  Root disk: 289 G free before, 378 G after. Machine change-ledger entry 8670 (undo: none, the next lane job rebuilds
+  the cache). Why: task 1495's CPU render needs 300 G free. Quad's newest entry then was 8634 (auto-workaround kept:
+  0000:c6:00.0 PCIe capped at Gen4): no pass for 05:00.0. Kept: `cache/jit` (4 G), models (164 G), tree, out/.
+  At 08:38 EST `cpu1495/` already held 93 G and the disk had 285 G free.
+- **Quad's state** (coordinator, 05:22 EST): chip 05:00.0 is not fixed. Quad's `run.sh --auto-workaround` series
+  runs since 04:58 EST and takes the lock per run; it may raise vdd_min to 780 or 800 mV or go back to 700 mV and
+  flag the chip for repair. A byte match of the proof clip during that series does not make the box READY. READY
+  only after Quad's settled-state note or ledger entry says the chip passes, and then on a fresh proof clip matched
+  twice against its twin. No job of ours while the series runs.
+- **Gate** (`gate1594.sh`): passes only on an entry by Quad above the id in `D/gate.ledger` (8544) that names the chip
+  work (05:00.0, vdd_min, NOC, tray 1, DIIM-915) and a result word (pass, fail, kept, roll, flag, repair, swap,
+  replac, settled, error, clean), or at the deadline 1796826730 (09:32 EST 12-09). `gate1594.sh ids` prints the ids.
+  Checked against the ledger: with last=8500 it finds 8532 (Quad's 760 mV entry), with 8532 or 8544 nothing
+  (8634 names another chip).
+- **Deadline end** (`end1594.sh`, the wait's `on_pass_cmd`): a result entry of Quad's: exit 3, the light wake reads it
+  (next_step of the hand-off). Deadline over with none: `wait1594.py done $TTP_RESULT` and exit 0, so the task ends
+  with the lane set up, not READY, and the `continue:` follow-up, with no model run. Tried with a temp result file:
+  rc 4 before the deadline, rc 0 and a `done` hand-off with T1594_GATE_DEADLINE=1.
+- **Cache rebuild** (`reproof1594.sh cache`, not run on the device yet): df rule first (free minus what the 90 G
+  cache still needs must be 160 G or more, else `REPROOF_NO` and exit 13, no job), then build jobs of at most 570 s
+  each under the lock, label `flashon-d26c` (`flashon-d26b` is done on the box and would be skipped), until
+  `out/flashon-d26c/done`. `T1594_DRY=1` prints the df line only: 08:37 EST `288 G free, 1 G of cache there, about
+  199 G free after the rebuild`. `reproof1594.sh jobs` now refuses (exit 13) while the cache is absent.
+- `wait1594.py`: texts follow the above; new mode `escalate` (light wake to standard worker), optional second
+  argument (the result file).
+
+### Exact next step
+- Wait: `gate1594.sh` (light), `on_pass_cmd` `end1594.sh`.
+- Woken with end1594.sh rc 3 (a result entry of Quad's): read the entry.
+  (a) Quad's settled state says chip 05:00.0 passes: `python3 tt-project/t1594/wait1594.py escalate`.
+  (b) not that, before 09:32 EST: write the newest entry's id into `D/gate.ledger`, `wait1594.py wait`.
+  (c) after 09:32 EST, no pass: `wait1594.py done`.
+- After Quad's pass (standard worker, or the follow-up):
+  1. `T1594_DRY=1 tt-project/t1594/reproof1594.sh cache`: the df rule. Exit 13: say so in the hand-off, start no job.
+  2. `ttp detach cache1594 --idle-ok "waits on the yyz2-d26u08 lock" -- tt-project/t1594/reproof1594.sh cache`;
+     hand off `waiting` on its rc file. First error line and the last 20 log lines are printed on a failure
+     (`D/chain/c<i>-*.log`).
+  3. `CACHE_OK`: `python3 tt-project/t1594/wait1594.py reproof` (two proof jobs, rows, READY only on two byte-equal
+     clips: `reproof1594.sh finish`).

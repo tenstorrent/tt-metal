@@ -26,18 +26,35 @@ CONCL = (
     "matched blx04's bytes. So the tree and the weights are not the cause.\n"
     "- Cause, by Quad's finding: chip 05:00.0 (tray 1, ASIC 5) has a NOC data fault; ticket DIIM-915 asks for a new "
     "tray 1 board. Quad stored a higher minimum voltage for that chip (700 to 760 mV, 03:07 EST, change-ledger entry "
-    "8532). That removed neither Quad's NOC errors nor our differences. Quad tries 780 and 800 mV next.\n"
+    "8532). That removed neither Quad's NOC errors nor our differences. Quad's automatic test series runs on the box "
+    "since 04:58 EST: it may raise the minimum to 780 or 800 mV, or go back to 700 mV and flag the chip for repair. "
+    "The chip is not fixed; Quad sends the settled state.\n"
     "- Not READY, no marker. No picture row and no seconds row of FastH3 comes from this box until the proof clip "
     "equals blx04's bytes twice in a row; the seconds above are a record only.\n")
 NEXT = (
     "\n**What happens next** (no worker slot and no lock held)\n"
-    "- A probe watches the box's change ledger for Quad's next entry on the chip, until 09:32 EST 12-09.\n"
-    "- A new entry wakes a short check that reads it. If Quad's NOC tests pass on 05:00.0, the proof clip runs twice "
-    "under the lock (two jobs, about 110 s each). Both equal blx04's bytes: the READY marker is written, `READY: "
-    "yyz2-d26u08` is posted, this answer is replaced and the tree is rebuilt at the tip " + h.TIP + ".\n"
+    "- A probe watches the box's change ledger for an entry of Quad's that names a result of its tests on the chip "
+    "(pass, fail, a voltage step done or the board swap), until 09:32 EST 12-09. No job of ours is queued while "
+    "Quad's series runs.\n"
+    "- Such an entry wakes a short check that reads it. Only if Quad's settled state says the chip passes: the lane's "
+    "cache is rebuilt, then a fresh proof clip runs twice under the lock. Both equal blx04's bytes: the READY marker "
+    "is written, `READY: yyz2-d26u08` is posted, this answer is replaced and the tree is rebuilt at the tip "
+    + h.TIP + ". A byte match during Quad's series does not make the box READY.\n"
     "- If the tests still fail, the wait goes on and no job of ours starts.\n"
     "- No pass by 09:32 EST: the task ends with the lane set up and not READY, and a follow-up runs the proof again "
-    "after the board swap.\n")
+    "after the fix.\n")
+DISK = (
+    "\n**Disk** (root disk of yyz2-d26u08, 879 G)\n"
+    "- At 08:31 EST 12-09 the lane's DiT weight cache (90 G, `" + LANE + "/cache/dit/minimax-h3`) was removed to give "
+    + h.task(1495) + "'s CPU render room: 289 G free before, 378 G after (change-ledger entry 8670). Only FastH3's own "
+    "files, no sudo; no process had the cache open.\n"
+    "- The lane keeps its tree, the 56 weight files (164 G) and the kernel cache (4 G). The first lane job after "
+    "Quad's pass rebuilds the DiT cache (build jobs of at most 570 s under the lock), and it starts only if at least "
+    "160 G stay free on the root disk afterwards; if that cannot hold, no job starts and the hand-off says so.\n")
+_c = "- Caches: 93 G in the lane folder.\n"
+assert _c in h.SETUP
+SETUP2 = h.SETUP.replace(_c, "- Caches: the kernel cache (4 G) is in the lane folder; the DiT weight cache (90 G) was "
+                         "built, used by all five proof jobs and removed again at 08:31 EST 12-09 (see Disk).\n")
 NEXT_REPROOF = (
     "\n**What happens next** (no worker needed)\n"
     "- Quad reports that its NOC tests pass on chip 05:00.0. The proof clip runs twice under the lock as soon as it "
@@ -84,7 +101,8 @@ CONCLUSION = ("yyz2-d26u08 does not render the proof clip like blx04: bytes diff
               "on the 02:12 EST clip; first difference in the first denoise forward on all 32 chips), also in the two "
               "jobs of 04:07-04:10 EST after Quad's 760 mV change on chip 05:00.0, and no two renders are equal; warm "
               "15.08-15.45 s at host load 11.5-12.2 as a record only (blx04 15.42 s at load 63-70); not READY, no "
-              "marker; the proof runs again only after Quad says its NOC tests pass on that chip")
+              "marker; the proof runs again only after Quad's settled state says that chip passes, on a rebuilt cache (the 90 G "
+              "DiT cache was removed 08:31 EST 12-09 for task 1495's render: 289 G free before, 378 G after)")
 METRICS = dict(h.METRICS, renders_of_one_request_distinct="10 of 10 (warm-up clips included), none equal to blx04's",
                reproof_0407_warm_s="15.441 at load 11.46, 15.445 at load 11.56", reproof_0407_bytes_match_blx04=False,
                quad_change="chip 05:00.0 stored vdd_min 700 -> 760 mV (change ledger 8532); NOC errors remain")
@@ -97,53 +115,77 @@ ARTIFACTS = h.ARTIFACTS + [T + "wait1594.py", D + "/REPROOF-0407.txt"]
 FOLLOWUP = {
     "title": "continue: yyz2-d26u08 proof clip again once Quad's NOC tests pass on chip 05:00.0, then READY",
     "spec": "FastH3 task 1594 set the yyz2-d26u08 lane up (" + LANE + ", lock yyz2-d26u08; " + T + "NOTES.md, section "
-            "'Run 6153') but the box does not repeat its renders: ten renders of the Flash proof clip, none equal to "
+            "'Run 6271') but the box does not repeat its renders: ten renders of the Flash proof clip, none equal to "
             "blx04's bytes (frames 0b9816e082610250). Quad found a NOC data fault on chip 05:00.0 (tray 1, ASIC 5; "
-            "ticket DIIM-915, new tray 1 board); 760 mV did not fix it. Start nothing on the box until a note or "
-            "change-ledger entry of Quad says its NOC tests pass on 05:00.0 or the board is swapped (wait on that, not "
-            "on a timer: `" + T + "gate1594.sh` passes on a new ledger entry; its own deadline is over, so set "
-            "T1594_GATE_DEADLINE). Then `python3 " + T + "wait1594.py reproof` queues the proof clip twice behind a "
-            "free lock; `reproof1594.sh finish` writes the READY marker, the READY note and the receipt of o634 only "
-            "when both clips equal blx04's bytes. If they differ: no marker, one reply to Quad with the rows, no "
-            "further job. Box rules: every device command under `ttp lock yyz2-d26u08`, at most 600 s a run, no "
-            "reset, no sudo, no chip write; no picture or seconds row of FastH3 from the box before READY."}
+            "ticket DIIM-915, new tray 1 board); 760 mV did not fix it, and Quad's automatic series (780, 800 mV or "
+            "back to 700 mV with a repair flag) ran from 04:58 EST 12-09. Start nothing on the box until a note or "
+            "change-ledger entry of Quad's settled state says the chip passes or the board is swapped; a byte match "
+            "during Quad's series does not count. Wait on that, not on a timer: `" + T + "gate1594.sh` passes on a "
+            "result entry of Quad's above the id in " + D + "/gate.ledger; its own deadline is over, so set "
+            "T1594_GATE_DEADLINE. The lane's 90 G DiT cache was removed on 12-09 08:31 EST for task 1495's CPU render "
+            "(change ledger 8670). So after Quad's pass: read `df` on the box and keep at least 160 G free after the "
+            "rebuild (`T1594_DRY=1 " + T + "reproof1594.sh cache` prints it; if it cannot hold, say so in the hand-off "
+            "and start no job); `ttp detach cache1594 --idle-ok \"waits on the yyz2-d26u08 lock\" -- " + T +
+            "reproof1594.sh cache` rebuilds the cache in jobs of at most 570 s; then `python3 " + T + "wait1594.py "
+            "reproof` queues the proof clip twice behind a free lock, and `reproof1594.sh finish` writes the READY "
+            "marker, the READY note and the receipt of o634 only when both clips equal blx04's bytes. If they differ: "
+            "no marker, one reply to Quad with the rows, no further job. Box rules: every device command under `ttp "
+            "lock yyz2-d26u08`, at most 600 s a run, never 1200, no reset, no sudo, no chip write, FastH3's own files "
+            "only; no picture or seconds row of FastH3 from the box before READY."}
 
 
 def main():
-    mode = sys.argv[1] if len(sys.argv) == 2 else ""
-    if mode not in ("wait", "reproof", "done"):
+    mode = sys.argv[1] if len(sys.argv) in (2, 3) else ""
+    if mode not in ("wait", "escalate", "reproof", "done"):
         sys.exit(__doc__)
-    body = h.STATE + h.SETUP + ROWS + DIAG2 + READY_NO + QUAD2
+    body = h.STATE + SETUP2 + DISK + ROWS + DIAG2 + READY_NO + QUAD2
     res = {
         "summary": "yyz2-d26u08 is set up (tree at ltx-rt commit ba296b215de6 built on the box, 56 weight files "
-                   "sha256-equal to blx04's list, 93 G of caches, 32 chips answering) but not READY. After Quad's "
+                   "sha256-equal to blx04's list, 32 chips answering) but not READY. After Quad's "
                    "760 mV change on chip 05:00.0 the Flash proof clip ran twice (04:07-04:10 EST 12-09, 15.44 s warm "
                    "at host load 11.5): both clips differ from blx04's bytes and from each other, as did every earlier "
                    "render (luma PSNR 26.94 dB; first difference in denoise forward 1 on all 32 chips). Quad's finding "
-                   "is a NOC data fault on that chip (ticket DIIM-915); it goes on to 780 and 800 mV. The FIRST line "
-                   "is posted and Quad has the result; no marker, no lock held, no job of ours until Quad says its NOC "
-                   "tests pass.",
+                   "is a NOC data fault on that chip (ticket DIIM-915); its automatic test series runs since 04:58 EST and "
+                   "the chip is not fixed. At 08:31 EST the lane's 90 G DiT cache was removed for task 1495's render "
+                   "(root disk 289 G free before, 378 G after; change ledger 8670). No marker, no lock held, no job of "
+                   "ours until Quad's settled state says the chip passes; then the cache is rebuilt and a fresh proof "
+                   "clip must match twice.",
         "conclusion": CONCLUSION, "no_push": h.NO_PUSH, "artifacts": ARTIFACTS, "metrics": METRICS, "tried": TRIED,
         "context_gaps": h.GAPS,
         "cells": {"state": "passed: 32 chips answer, lane on the root disk, shared with Quad under the lock",
-                  "setup": "passed: tree at ba296b215de6 built on the box, 56 weight files sha256-equal, caches 93 G",
+                  "setup": "passed: tree at ba296b215de6 built on the box, 56 weight files sha256-equal, caches built (the 90 G "
+                           "DiT cache removed again 08:31 EST 12-09 for task 1495's render; the next lane job rebuilds it)",
                   "proof-clip": "failed so far: bytes differ from blx04's in all five jobs (luma PSNR 26.94 dB), no "
                                 "two renders equal; 15.08-15.45 s warm at load 11.5-12.2 as a record only",
                   "ready": "not finished: no marker until the row clips equal blx04's bytes in two jobs in a row"}}
     if mode == "wait":
         res.update({
             "status": "waiting",
-            "waiting_for": "Quad's next change-ledger entry or note on chip 05:00.0 of yyz2-d26u08 (780 or 800 mV, or "
-                           "the board swap of DIIM-915); 09:32 EST 12-09 at the latest",
-            "retry_when": T + "gate1594.sh", "retry_after_s": 900, "wake_tier": "light",
-            "next_step": "Read `tt-project/harness/bin/ttp machines change list --all yyz2-d26u08 | tail -n 6` (the "
-                         "entries above the id in " + D + "/gate.ledger, 8532 when absent) and any update in the "
-                         "wake's prompt. (a) Quad says its NOC tests pass on 05:00.0, or the board is swapped and they "
-                         "pass: `python3 " + T + "wait1594.py reproof`. (b) Not that, and `date +%s` is under "
-                         "1796826730 (09:32 EST 12-09): write the newest entry's id into " + D + "/gate.ledger, then "
-                         "`python3 " + T + "wait1594.py wait`. (c) Past that time with no pass: `python3 " + T +
-                         "wait1594.py done`. Each writes $TTP_RUN_DIR/result.json. Start no device job by hand and "
-                         "send Quad nothing. Notes: " + T + "NOTES.md, section 'Run 6153'.",
+            "waiting_for": "a change-ledger entry of Quad's with a result of its test on chip 05:00.0 of yyz2-d26u08 "
+                           "(pass, fail, a voltage step done or the board swap of DIIM-915); 09:32 EST 12-09 at the latest",
+            "retry_when": T + "gate1594.sh", "retry_after_s": 900, "wake_tier": "light", "on_pass_cmd": T + "end1594.sh",
+            "next_step": "The gate passed and end1594.sh exited 3: a result entry of Quad's is in the ledger (at the "
+                         "deadline with none, end1594.sh ends the task itself). Read `tt-project/harness/bin/ttp "
+                         "machines change list --all yyz2-d26u08 | tail -n 6` (Quad's entries above the id in " + D +
+                         "/gate.ledger) and any update in the wake's prompt. (a) Quad's settled state says chip 05:00.0 "
+                         "passes (a voltage step or a byte match during its series is not that): `python3 " + T +
+                         "wait1594.py escalate`. (b) Not that, and `date +%s` is under 1796826730 (09:32 EST 12-09): "
+                         "write the newest entry's id into " + D + "/gate.ledger, then `python3 " + T + "wait1594.py "
+                         "wait`. (c) Past that time with no pass: `python3 " + T + "wait1594.py done`. Each writes "
+                         "$TTP_RUN_DIR/result.json. Start no device job by hand and send Quad nothing. Notes: " + T +
+                         "NOTES.md, section 'Run 6271'.",
+            "message": HEAD + CONCL + NEXT + body})
+    elif mode == "escalate":
+        res.update({
+            "status": "waiting",
+            "waiting_for": "a standard worker once the lock yyz2-d26u08 is free: Quad's settled state says chip 05:00.0 "
+                           "passes, the lane's DiT cache must be rebuilt before the proof clip",
+            "retry_when": T + "gate1594.sh free", "retry_after_s": 0, "wake_tier": "standard",
+            "next_step": "NOTES.md, section 'Run 6271', 'After Quad's pass': `T1594_DRY=1 " + T + "reproof1594.sh "
+                         "cache` (df rule: 160 G free after the rebuild, else say so and start no job), then `ttp "
+                         "detach cache1594 --idle-ok \"waits on the yyz2-d26u08 lock\" -- " + T + "reproof1594.sh "
+                         "cache` and hand off waiting on its rc file; when it ended with CACHE_OK: `python3 " + T +
+                         "wait1594.py reproof`.",
             "message": HEAD + CONCL + NEXT + body})
     elif mode == "reproof":
         res.update({
@@ -168,7 +210,7 @@ def main():
                                     "by 09:32 EST its tests had not passed, so this task ends here and a follow-up "
                                     "runs the proof again after the fix") + CONCL + body,
             "followups": [FOLLOWUP]})
-    h.write(os.environ["TTP_RUN_DIR"] + "/result.json", res)
+    h.write(sys.argv[2] if len(sys.argv) == 3 else os.environ["TTP_RUN_DIR"] + "/result.json", res)
 
 
 if __name__ == "__main__":

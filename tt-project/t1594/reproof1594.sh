@@ -44,8 +44,37 @@ _jobs)
     exit 12
   done
   exit 0 ;;
+cache)  # the lane's DiT cache (90 G) was removed at 08:31 EST 12-09 for task 1495's render (change ledger 8670).
+        # Rebuilds it in build jobs of at most 570 s each under the lock; run it detached, and only after Quad's
+        # settled state says chip 05:00.0 passes. T1594_DRY=1: the df rule only, no job.
+  CL=${T1594_CACHE_LABEL:-flashon-d26c}
+  set -- $($SSH $BOX "df -BG --output=avail $T | tail -n 1 | tr -dc 0-9; echo; du -s -BG $T/cache/dit 2> /dev/null | cut -f1 | tr -dc 0-9; echo; test -e $T/out/$CL/done && echo done")
+  avail=${1:-}; have=${2:-0}
+  [ -n "$avail" ] || { say "REPROOF_NO: no df from $BOX"; exit 12; }
+  [ "${3:-}" = done ] && { say "CACHE_OK $CL: done already ($have G of cache, $avail G free)"; exit 0; }
+  after=$((avail - (have < 90 ? 90 - have : 0)))
+  [ $after -ge 160 ] || { say "REPROOF_NO: $avail G free on the root disk of $BOX, about $after G once the 90 G cache is rebuilt: under the 160 G that must stay free (task 1495's render). No job started"; exit 13; }
+  [ -n "${T1594_DRY:-}" ] && { say "CACHE_DRY $avail G free, $have G of cache there, about $after G free after the rebuild: would build under label $CL"; exit 0; }
+  i=0
+  while [ $i -lt 14 ]; do
+    i=$((i + 1)); tag=c$i-$(date -u +%H%M%S)
+    timeout 30 $TTP occupancy $BOX --step test > $D/chain/cache.occ 2>&1 \
+      || { say "REPROOF_NO: occupancy says stay off $BOX: $(tail -n 1 $D/chain/cache.occ | cut -c1-200)"; exit 10; }
+    say "$CL: build job $tag"
+    $TTP lock --timeout 1500 $BOX -- $SSH -o ServerAliveInterval=30 $BOX $T/bin/job1594.sh flash $tag 570 $CL $PLAN build.env > $D/chain/$tag.log 2>&1; rc=$?
+    $SSH $BOX "test -e $T/out/$CL/done" && { say "CACHE_OK $CL: built in $i jobs"; exit 0; }
+    { [ $rc = 0 ] || [ $rc = 7 ] || [ $rc = 255 ]; } && continue
+    say "REPROOF_NO: build job $tag of $CL rc=$rc; its first error line, then the log's last 20 lines:"
+    grep -a -m 1 -iE 'error|FAILED|Traceback|refus' $D/chain/$tag.log | cut -c1-300; tail -n 20 $D/chain/$tag.log | cut -c1-300
+    [ $rc = 9 ] && exit 11
+    [ $rc = 75 ] && exit 10
+    exit 12
+  done
+  say "REPROOF_NO: $CL not done after 14 build jobs"; exit 12 ;;
 jobs)
   t0=$(date +%s)
+  $SSH $BOX "[ \$(ls $T/cache/dit/minimax-h3 2> /dev/null | wc -l) -ge 6 ]" \
+    || { say "REPROOF_NO: the lane's DiT cache is not on $BOX (removed 08:31 EST 12-09, change ledger 8670): run '$H/reproof1594.sh cache' detached first, then this step"; exit 13; }
   timeout 30 $TTP occupancy $BOX --step test > $D/chain/reproof.occ 2>&1 \
     || { say "REPROOF_NO: occupancy says stay off $BOX: $(tail -n 1 $D/chain/reproof.occ | cut -c1-200)"; exit 10; }
   $TTP lock --timeout 90 $BOX -- $H/reproof1594.sh _jobs $t0; rc=$?
