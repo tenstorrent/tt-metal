@@ -149,3 +149,20 @@ Left for the wake: only Step B's read (steps 1-3 and 5 of "Next step"); step 4 (
 1. ssh f201: `cp -al` of t1609/{site-ref,src,dev,cpu,cmp1577.py} and f32/{block-in.pt,blocks.json} into t1623/; ledger.
 2. Write drive_ops1623.py, run1623c.sh, chain1623c.sh; check mode; device-lint; launch detached.
 3. Write ops1623.py + transfer script; run on f201; table; stop-condition check; hand-off.
+
+## Run 6143, 04:12 EST (after the 4th compaction): corrections to the design above
+- f201's `t1609/` was already cleaned by task 1609 (only bf16, out, scripts left): no site-ref, src, dev, cpu there.
+  The replay host needs the env and all device tensors anew. My empty f201 `t1623/` folder and the speed-test folder
+  on yyz2-c31u02 (`/mnt/raid/smarton/fasth3-t1623`) are removed again; no ledger entry open from this run so far.
+- f201 is not a READY lane (task 1597 sets it up): no device job of mine there. Device job goes to blx04's broker
+  (tree 632e733c, build f1d42f712847, dit cache for the 4 s shape are there).
+- Replay host: f201 host CPUs (venv torch 2.11 CPU + weights `models/flash/fl2va_bf16` are there; needs the fork's
+  diffusers = `/home/smarton/fasth3/data/t1124/venv-ref/lib/python3.10/site-packages/` (1.2 G) or just its
+  `diffusers` (32 M), src `/home/smarton/fasth3/data/t1446/src-gh-flash/repo/src/` (232 K), cmp1577.py, layout.pt,
+  blocks.json, forward00-f32.pt, forward00-bf16-t1517.pt, entry.pt, meta.json). Link blx04 -> f201 about 4.4 MB/s
+  total with parallel streams (1609: 4.6 GB in 17.5 min); blx04 -> yyz2-c31u02 3.6-3.8 MB/s, streams do not add up,
+  and it has no weights. Keep the transfer small: full rows only for X, n1, k, v, kn; row subsets for q, qn, att, ares.
+- Next step (exact): 1. write drive_ops1623.py / run1623c.sh / chain1623c.sh, check mode, device-lint, killscan,
+  launch detached on blx04 (`FASTH3_BLX04_REASON`), 2. write ops1623.py + subset + transfer scripts, f201 folder
+  `/home/smarton/fasth3-f201/t1623` with a ledger entry, 3. obligation progress o639/o569 before 05:40 EST,
+  4. table, stop-condition check, hand-off.
