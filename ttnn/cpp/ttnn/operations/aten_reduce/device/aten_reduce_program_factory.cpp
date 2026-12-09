@@ -4,6 +4,7 @@
 #include "aten_reduce_program_factory.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <utility>
@@ -395,6 +396,11 @@ ProgramDescriptor AtenReduceProgramFactory::create_descriptor(
             common.push_back(plan.h_tiles);  // writer_last_dim_common::H_TILES
         }
         writer.emplace_common_runtime_args(common);
+        const size_t writer_common_count = general ? static_cast<size_t>(ar::writer_general_common::COUNT)
+                                                   : static_cast<size_t>(ar::writer_last_dim_common::COUNT);
+        TT_FATAL(
+            writer.common_runtime_args.size() == writer_common_count,
+            "aten_reduce: writer common args out of sync with aten_reduce_args.hpp");
     }
     writer.config = WriterConfigDescriptor{};
 
@@ -474,6 +480,9 @@ ProgramDescriptor AtenReduceProgramFactory::create_descriptor(
             if (select_tail) {
                 const std::vector<uint32_t> select_args = geo.select_args(row_packed);  // compute_select_common
                 common.insert(common.end(), select_args.begin(), select_args.end());
+                TT_FATAL(
+                    common.size() == ar::compute_select_common::AXES + (2 * geo.red_axes.size()),
+                    "aten_reduce: compute select common args out of sync with aten_reduce_args.hpp");
             } else {
                 common.push_back(pad.w_mod);  // compute_sum_common::W_MOD
                 common.push_back(pad.h_mod);  // compute_sum_common::H_MOD
@@ -484,6 +493,9 @@ ProgramDescriptor AtenReduceProgramFactory::create_descriptor(
             }
         } else {
             common.push_back(plan.inv_n_bits);  // compute_last_dim_common::INV_N_BITS
+            TT_FATAL(
+                common.size() == ar::compute_last_dim_common::COUNT,
+                "aten_reduce: compute last-dim common args out of sync with aten_reduce_args.hpp");
         }
         compute.common_runtime_args = std::move(common);
     }
