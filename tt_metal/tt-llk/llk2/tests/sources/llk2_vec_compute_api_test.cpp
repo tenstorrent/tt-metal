@@ -30,7 +30,9 @@ std::uint32_t math_sync_tile_dst_index = 0;
 constexpr DataFormat in_format  = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
 
-inline constexpr auto& in_spec       = llk::l1_spec<ROWS, COLS, in_format>;
+// The harness configures the input buffer to unpack to Dest (its unpack_to_dest rule picks it for 32-bit input with
+// a 32-bit Dest): LLK 2.0 takes that from the spec (an L1Format), as U04's copy tests do (llk-regen TI-5).
+inline constexpr auto& in_spec       = llk::l1_spec<ROWS, COLS, llk::L1Format {.format = in_format, .unpack_to_dest = true}>;
 inline constexpr auto& out_spec      = llk::l1_spec<ROWS, COLS, out_format>;
 inline constexpr auto& acc_spec      = llk::dst_spec<ROWS, COLS, llk::kernel_dest_format>; // the whole tensor in Dest
 inline constexpr llk::Thread thread = VEC_THREAD;
