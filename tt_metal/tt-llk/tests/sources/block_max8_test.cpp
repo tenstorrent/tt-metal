@@ -17,6 +17,9 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+// DST slots in one acquire: 8 BF16 tiles with SyncHalf, 16 with SyncFull.
+constexpr std::uint32_t DEST_SLOTS = get_dest_max_tiles<dest_sync, false, DstTileShape::Tile32x32>();
+
 #ifdef LLK_TRISC_UNPACK
 #include "llk_lib_unpack_wrappers.h"
 #include "llk_unpack_A.h"
@@ -113,7 +116,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_math_hw_configure_<false>(formats.math, formats.math);
-        _llk_math_pack_sync_init_<DstSync::SyncHalf, false>();
+        _llk_math_pack_sync_init_<dest_sync, false>();
         _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, false, BroadcastType::NONE, false, PackMode::Default>(
             ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
         _llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>();
@@ -133,16 +136,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_NUM_TILES_FP16_HALF)
+                for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_SLOTS)
                 {
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
-                        _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
+                        _llk_math_wait_for_dest_available_<dest_sync>();
                     }
-                    for (std::uint32_t slot = 0; slot < DEST_NUM_TILES_FP16_HALF; ++slot)
+                    for (std::uint32_t slot = 0; slot < DEST_SLOTS; ++slot)
                     {
-                        _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, DstSync::SyncHalf, false, BroadcastType::NONE, false>(
-                            slot, formats.math, formats.math);
+                        _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, dest_sync, false, BroadcastType::NONE, false>(slot, formats.math, formats.math);
                     }
                     if (INJECT_NEGATIVE_ZERO)
                     {
@@ -155,7 +157,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
-                        _llk_math_dest_section_done_<DstSync::SyncHalf, false>();
+                        _llk_math_dest_section_done_<dest_sync, false>();
                     }
                 }
             }
@@ -185,7 +187,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_<false, PackMode::Default>(formats.pack_src, formats.pack_dst, TILE_R_DIM * TILE_C_DIM /* tile_size */);
-        _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, false, PackMode::Default>();
+        _llk_pack_dest_init_wrapper_<dest_sync, false, PackMode::Default>();
         _llk_pack_init_wrapper_<PackMode::Default, false>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
         PROFILER_SYNC();
     }
@@ -198,19 +200,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_NUM_TILES_FP16_HALF)
+                for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_SLOTS)
                 {
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
                         _llk_packer_wait_for_math_done_();
                     }
-                    for (std::uint32_t slot = 0; slot < DEST_NUM_TILES_FP16_HALF; ++slot)
+                    for (std::uint32_t slot = 0; slot < DEST_SLOTS; ++slot)
                     {
-                        _llk_pack_<DstSync::SyncHalf, false, PackMode::Default>(slot, L1_ADDRESS(buffer_Res[base + slot]));
+                        _llk_pack_<dest_sync, false, PackMode::Default>(slot, L1_ADDRESS(buffer_Res[base + slot]));
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_PACK_SECTION_RELEASE)
                     {
-                        _llk_pack_dest_section_done_<DstSync::SyncHalf, false>();
+                        _llk_pack_dest_section_done_<dest_sync, false>();
                     }
                 }
             }
