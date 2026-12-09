@@ -5,8 +5,8 @@
 #pragma once
 
 /**
- * Rational P(x)/Q(x) evaluator for SFPU activations. Carries over the parity evaluator from the
- * Blackhole header of the same name; the other variants there have no Quasar users yet.
+ * Rational P(x)/Q(x) evaluator for SFPU activations, carried over from the Blackhole header of the
+ * same name.
  *
  * For an odd numerator and even denominator (erf, atanh, erfinv) both polynomials are evaluated in
  * the x^2 basis, halving the multiply-add count. The two Horner chains are independent, so their
