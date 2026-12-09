@@ -30,6 +30,10 @@ Cases (the `case` parameter):
               and north): a chain over every router hop between neighbours, through harvested and non-worker
               columns (SYS-5241); the four corners to the whole grid, their own row and column, and the opposite
               row and column. All 16 multicast transaction types, burst 1. Every core that receives is read back.
+  pcie_mcast  multicast from the host through each chip's PCIe tile, as firmware load sends binaries and launch
+              messages: each pattern as a slice and a 4-byte flag to the Tensix grid, its first and last row and
+              column, every core read back by the host, NOC0 then NOC1 (NOC_TEST_PCIE_NOCS=0: NOC0 only, as firmware
+              load uses it). No kernel runs.
   eth_mcast   multicast from every Ethernet core, idle and active, to the whole Tensix grid (down its own column, then
               along every row: the only multicast traffic on the links under an Ethernet tile, harvested columns
               included), one Ethernet core at a time per chip; the 8 types without loopback, burst 1.
@@ -138,6 +142,7 @@ import sys
 import threading
 import time
 
+import numpy as np
 import pytest
 import torch
 from loguru import logger
@@ -181,7 +186,12 @@ CASES = {
     "tensix_all": {"sources": "tensix_all", "txns": "all", "burst": 1},
     "tensix_mcast": {"sources": "mcast", "txns": "mcast", "burst": 1},
     "eth_mcast": {"sources": "eth_mcast", "txns": "mcast_eth", "burst": 1},
+    "pcie_mcast": {"sources": "pcie_mcast", "txns": "pcie", "burst": 1},
 }
+# pcie_mcast: host multicasts through the PCIe tile have one transaction type, whatever the multicast TLB window sends;
+# its records carry type PCIE_TXN, which txn_str names for that case only (TXN_NAMES)
+PCIE_TXN = NUM_TXNS
+TXN_NAMES = {}
 STATUS_STALE = 0xBAD0BAD0  # written over every result before a pass: a kernel that never starts cannot pass on old data
 # The data patterns, then a record's "pattern" for multicast atomic increments (NOC_PATTERN_ATOMIC)
 PATTERNS = ["WalkingOnes", "WalkingZeroes", "Checkerboard", "CheckerboardInv", "Address", "PRBS", "AtomicIncrements"]
@@ -232,6 +242,8 @@ def txn_vc(txn):
 
 def txn_str(txn, packet_size):
     """A transaction type, e.g. "vc 3, linked, 64 B" or "mcast vc 4, loopback, linked, 2048 B"."""
+    if txn in TXN_NAMES:
+        return TXN_NAMES[txn]
     size = SMALL_PACKET if txn & TXN_SMALL else packet_size
     kind = "mcast " if txn & TXN_MCAST else ""
     loopback = "loopback, " if txn & TXN_MCAST and txn & TXN_LOOPBACK else ""
@@ -347,6 +359,22 @@ def core_layout(base, max_dests, slice_size, num_slots, slot_bytes=None, nocs=1)
     }
 
 
+def host_pattern(pattern, iteration, addr, words, seed):
+    """A slice the host multicasts (pcie_mcast), in the kernel's six kinds: walking ones and zeroes, checkerboard and
+    its inverse, address, PRBS."""
+    i = np.arange(words, dtype=np.uint64)
+    if pattern in (0, 1):
+        v = np.left_shift(np.uint64(1), (i + iteration) % 32)
+        v = v if pattern == 0 else ~v
+    elif pattern in (2, 3):
+        v = np.where(i % 2 == 0, np.uint64(0xAAAAAAAA), np.uint64(0x55555555)) ^ np.uint64(0xFFFFFFFF * (pattern == 3))
+    elif pattern == 4:
+        v = np.uint64(addr // 4) + i + np.uint64(iteration * 0x01010101)
+    else:
+        v = np.random.default_rng(seed).integers(0, 1 << 32, words, dtype=np.uint64)
+    return (v & np.uint64(0xFFFFFFFF)).astype(np.uint32)
+
+
 class Source:
     def __init__(self, kind, logical, virtual, active=False, channel=-1, eth_dests_only=False):
         self.kind = kind  # "eth" or "tensix"
@@ -363,6 +391,8 @@ class Source:
         return self.dests + self.extra[noc]
 
     def __str__(self):
+        if self.kind == "pcie":
+            return "pcie [the host, through the PCIe tile]"
         if self.kind == "eth":
             return f"eth ch {self.channel} [{'active' if self.active else 'idle'}, logical {self.logical.x}-{self.logical.y}]"
         return f"tensix [logical {self.logical.x}-{self.logical.y}, virtual {self.virtual.x}-{self.virtual.y}]"
@@ -416,13 +446,19 @@ class NocIntegrityTest(OpTestBase):
         self.case = case
         self.every_tensix = env_int("NOC_TEST_EVERY_TENSIX", 0) == 1
         self.mcast = CASES[case]["sources"] in ("mcast", "eth_mcast")  # every core of its kind already sends there
+        self.pcie_mcast = CASES[case]["sources"] == "pcie_mcast"  # the host multicasts; no kernel runs
+        # pcie_mcast: NOC0 (firmware load multicasts on it), then NOC1; NOC_TEST_PCIE_NOCS=0 for NOC0 only
+        self.pcie_nocs = tuple(int(n) for n in os.environ.get("NOC_TEST_PCIE_NOCS", "0,1").split(",") if n.strip())
+        TXN_NAMES.clear()
+        if self.pcie_mcast:
+            TXN_NAMES[PCIE_TXN] = "host multicast through the PCIe tile"
         # What the multicast cases send around their data, as production does: NOC_TEST_MCAST_FLAGS=0 / _ATOMICS=0 drop
         # the 4-byte flag that ends each chain / the multicast atomic increments
         self.mcast_sync = (
             (MCAST_SYNC_FLAG if env_int("NOC_TEST_MCAST_FLAGS", 1) else 0)
             | (MCAST_SYNC_ATOMIC if env_int("NOC_TEST_MCAST_ATOMICS", 1) else 0)
             if self.mcast
-            else 0
+            else (MCAST_SYNC_FLAG if self.pcie_mcast else 0)  # firmware load multicasts 4-byte messages too
         )
         self.sources_kind = "every_tensix" if self.every_tensix and not self.mcast else CASES[case]["sources"]
         self.p = {
@@ -452,11 +488,11 @@ class NocIntegrityTest(OpTestBase):
         assert self.p["burst"] >= 1, "NOC_TEST_BURST must be at least 1"
         assert 0 <= self.p["vc"] < 4, "NOC_TEST_VC must be a unicast VC (0-3)"
         # The eth/tensix cases keep the original screen: one transaction type (NOC_TEST_VC, unlinked, full packet)
-        default_mask = {"all": ALL_TXNS, "mcast": MCAST_TXNS, "mcast_eth": MCAST_ETH_TXNS}.get(
+        default_mask = {"all": ALL_TXNS, "mcast": MCAST_TXNS, "mcast_eth": MCAST_ETH_TXNS, "pcie": 1 << PCIE_TXN}.get(
             CASES[case]["txns"], 1 << self.p["vc"]
         )
         self.txn_mask = env_int("NOC_TEST_TXN_MASK", default_mask)
-        case_txns = MCAST_TXNS if self.mcast else ALL_TXNS  # the multicast types are the multicast case's only
+        case_txns = MCAST_TXNS if self.mcast else (1 << PCIE_TXN if self.pcie_mcast else ALL_TXNS)
         assert self.txn_mask and not self.txn_mask & ~case_txns, f"NOC_TEST_TXN_MASK must select from {case_txns:#x}"
         # NOC_TEST_INJECT_*: a test-only fault (transaction type, chip, destination x-y), INJECT_ANY where not set
         self.inject_txn = env_int("NOC_TEST_INJECT_TXN", INJECT_ANY)
@@ -477,11 +513,12 @@ class NocIntegrityTest(OpTestBase):
         # Every pair that failed at a check of this run, for the link report: same key -> OR of its failing types
         self.run_failures = {}
         self.aborted = {}  # device_id -> a source that stopped on a barrier timeout (_log_abort)
+        self.flag_seq = 0  # pcie_mcast: the last 4-byte flag value the host multicast
         self.l1_ecc_halt_addr = None  # where tt-metal's L1 ECC halt record is on a Tensix core (_l1_ecc_halt_addr)
         self.blackhole_galaxy = ttnn.get_arch_name() == "blackhole" and ttnn.distributed.get_num_devices() == 32
         self._plan()
         # A launch's worst case: every destination of its largest batch timing out once per pattern pass
-        largest = max(w.size for windows in self.windows for w in windows)
+        largest = max((w.size for windows in self.windows for w in windows), default=MAX_DESTS)
         self.wait_s = float(
             os.environ.get("NOC_TEST_WAIT_S") or largest * self.p["iterations"] * self.p["timeout_ms"] / 1000 + 30
         )
@@ -549,6 +586,8 @@ class NocIntegrityTest(OpTestBase):
                     for e in eth
                     if self.eth_channels is None or e["channel"] in self.eth_channels
                 ]
+            if self.sources_kind == "pcie_mcast":  # the host, writing through the chip's PCIe tile
+                sources.append(Source("pcie", ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0)))
             if self.sources_kind == "corners":
                 for x, y in corners:
                     sources.append(
@@ -573,21 +612,30 @@ class NocIntegrityTest(OpTestBase):
                 sources += [
                     Source("tensix", ttnn.CoreCoord(x, y), virt[(x, y)]) for y in range(rows) for x in range(grid.x)
                 ]
-            eth_dests = [
-                Dest(
-                    "eth",
-                    e["virtual"].x,
-                    e["virtual"].y,
-                    f"eth ch {e['channel']} [{'active' if e['active'] else 'idle'}]",
-                    channel=e["channel"],
-                )
-                for e in eth
-                if not self.mcast  # only Tensix cores receive a multicast
-            ]
+            eth_dests = (
+                []
+                if self.pcie_mcast
+                else [
+                    Dest(
+                        "eth",
+                        e["virtual"].x,
+                        e["virtual"].y,
+                        f"eth ch {e['channel']} [{'active' if e['active'] else 'idle'}]",
+                        channel=e["channel"],
+                    )
+                    for e in eth
+                    if not self.mcast  # only Tensix cores receive a multicast
+                ]
+            )
             self.chips[device_id] = {"coord": coord, "sources": sources, "eth_dests": eth_dests}
 
         max_sources = max(len(c["sources"]) for c in self.chips.values())
         for chip in self.chips.values():  # room for a slot per source, before any waves
+            if self.pcie_mcast:
+                chip["extra"], chip["golden"] = [], []
+                entries = self._pcie_mcast_entries(grid, rows, virt)
+                chip["sources"][0].mcast = [entries if noc in self.pcie_nocs else [] for noc in (0, 1)]
+                continue
             if self.mcast:
                 chip["extra"], chip["golden"] = [], []
                 for i, s in enumerate(chip["sources"]):
@@ -597,7 +645,7 @@ class NocIntegrityTest(OpTestBase):
                         s.mcast = [self._mcast_entries(grid, rows, s, noc, virt) for noc in (0, 1)]
                 continue
             chip["extra"], chip["golden"] = self._extra_dests(chip["coord"], max_sources * self.p["slice_size"])
-        if self.mcast:
+        if self.mcast or self.pcie_mcast:
             self.max_dests = max(len(e) for c in self.chips.values() for s in c["sources"] for e in s.mcast)
         else:
             self.max_dests = (
@@ -608,7 +656,9 @@ class NocIntegrityTest(OpTestBase):
         # Kernel launches per NOC: batches of MAX_DESTS destinations; tensix_mcast's are its schedule (_mcast_windows)
         self.windows = [
             (
-                self._mcast_windows(grid, rows, noc)
+                []  # pcie_mcast launches nothing
+                if self.pcie_mcast
+                else self._mcast_windows(grid, rows, noc)
                 if self.mcast
                 else [Window(b * MAX_DESTS, MAX_DESTS, None, "") for b in range(math.ceil(self.max_dests / MAX_DESTS))]
             )
@@ -635,7 +685,11 @@ class NocIntegrityTest(OpTestBase):
 
         # Each source owns a slot in every destination. When they do not all fit in Ethernet L1 (the smallest
         # destination region), sources run in waves that reuse the slots.
-        if self.mcast:  # destination slots by role (MCAST_ROLE_SLOTS), per NOC; s.slot only seeds its patterns
+        if self.pcie_mcast:  # one slot: the host multicasts on one NOC at a time
+            self.role_slots, self.num_slots, self.num_waves = 1, 1, 1
+            for chip in self.chips.values():
+                chip["sources"][0].slot, chip["sources"][0].wave = 0, 0
+        elif self.mcast:  # destination slots by role (MCAST_ROLE_SLOTS), per NOC; s.slot only seeds its patterns
             self.role_slots = max_sources if self.sources_kind == "eth_mcast" else MCAST_ROLE_SLOTS
             self.num_slots, self.num_waves = self.role_slots * nocs, 1
             for chip in self.chips.values():
@@ -681,7 +735,7 @@ class NocIntegrityTest(OpTestBase):
         # Destination lists per chip and source: everything but the source itself.
         for chip in self.chips.values():
             for s in chip["sources"]:
-                if self.mcast:  # a group's slot is the same address in every core, the sender's own included
+                if self.mcast or self.pcie_mcast:  # a group's slot is the same address in every core
                     s.dests, s.extra = [], [[(e, self._mcast_slot(e, noc)) for e in s.mcast[noc]] for noc in (0, 1)]
                     continue
                 dests = []
@@ -705,7 +759,14 @@ class NocIntegrityTest(OpTestBase):
         first = next(iter(self.chips.values()))["sources"]
         n_eth = sum(1 for s in first if s.kind == "eth")
         types = f"transaction types: {txns_str(self.txn_mask, self.txn_mask, self.p['packet_size'])}"
-        if self.sources_kind == "eth_mcast":
+        if self.pcie_mcast:
+            logger.info(
+                f"NOC integrity: case {self.case}, the host multicasts through each chip's PCIe tile (as firmware load "
+                f"does) to the Tensix grid, its first and last row and column ({self.max_dests} cores read back per "
+                f"chip), each pattern as a {slice_size} B slice and a 4-byte flag, NOC "
+                f"{', '.join(map(str, self.pcie_nocs))}, {self.p['iterations']} pattern pass(es) per core"
+            )
+        elif self.sources_kind == "eth_mcast":
             logger.info(
                 f"NOC integrity: case {self.case}, every Ethernet core ({len(first)} per chip) multicasts to the whole "
                 f"Tensix grid ({self.max_dests} cores read back per source and NOC), one Ethernet core at a time per "
@@ -784,6 +845,102 @@ class NocIntegrityTest(OpTestBase):
         for shape, cores, leak in fanout_groups(lx, ly, gx, rows):
             group(shape, cores, leak, 2 + corner)
         return entries
+
+    def _pcie_mcast_entries(self, grid, rows, virt):
+        """The cores the host reads back after its multicasts through the PCIe tile (pcie_mcast): the grid of the rows
+        under test, then its first and last row and its first and last column, each of those with the core next to it
+        that must keep its poison. e.lrect is the logical rectangle the host multicasts to. virt: logical -> virtual."""
+        gx = grid.x
+        groups = [("grid", (0, 0, gx - 1, rows - 1), None)]
+        for shape, rect, leak in (
+            ("first row", (0, 0, gx - 1, 0), (0, 1) if rows > 1 else None),
+            ("last row", (0, rows - 1, gx - 1, rows - 1), (0, rows - 2) if rows > 1 else None),
+            ("first column", (0, 0, 0, rows - 1), (1, 0) if gx > 1 else None),
+            ("last column", (gx - 1, 0, gx - 1, rows - 1), (gx - 2, 0) if gx > 1 else None),
+        ):
+            if rect not in [r for _, r, _ in groups]:
+                groups.append((shape, rect, leak))
+        entries = []
+        for shape, (x0, y0, x1, y1), leak in groups:
+            cores = [(x, y) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)]
+            lo, hi = virt[(x0, y0)], virt[(x1, y1)]
+            members = [(c, shape, 0) for c in cores] + ([(leak, f"{shape} leak", MCAST_LEAK)] if leak else [])
+            for k, (c, name, role) in enumerate(members):
+                v = virt[c]
+                label = f"tensix [logical {c[0]}-{c[1]}, virtual {v.x}-{v.y}]"
+                flags = role | (MCAST_FIRST if k == 0 else 0)
+                e = McastEntry(v.x, v.y, label, (lo.x, lo.y, hi.x, hi.y), len(cores), flags, name, 0)
+                e.lrect, e.logical = (x0, y0, x1, y1), c
+                entries.append(e)
+        return entries
+
+    def _run_pcie_mcast(self):
+        """One pass of pcie_mcast. Per NOC, chip and group, each pattern goes out from the host through the PCIe tile
+        (ExperimentalNocTestHostMulticastWrite: a multicast TLB window, then an L1 barrier) as a slice and as a 4-byte
+        flag, after the leak cores are poisoned; every core is then read back over the host's unicast path
+        (ttnn.cluster.read_from_core) and compared, one record per core, latched as a kernel's would be."""
+        slice_size = self.p["slice_size"]
+        words = slice_size // 4
+        poison = np.full(words + 4, MCAST_POISON, dtype=np.uint32)
+        write = ttnn._ttnn.device.ExperimentalNocTestHostMulticastWrite
+        for noc in self.pcie_nocs:
+            for device_id, chip in self.chips.items():
+                dests = chip["sources"][0].noc_dests(noc)
+                records = [[STATUS_DONE] + [0] * (RESULT_WORDS - 1) for _ in dests]
+                inject = self.inject_txn == PCIE_TXN and self.inject_chip in (-1, device_id)
+                g = 0
+                while g < len(dests):
+                    end = g + 1
+                    while end < len(dests) and not dests[end][0].flags & MCAST_FIRST:
+                        end += 1
+                    first, addr = dests[g]
+                    x0, y0, x1, y1 = first.lrect
+                    start, stop = ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1)
+                    for it in range(self.p["iterations"]):
+                        for pattern in range(len(PATTERNS) - 1):
+                            seed = (
+                                0x9E3779B9 ^ (device_id << 24) ^ (g << 12) ^ (it << 8) ^ (noc << 4) ^ pattern
+                            ) & 0xFFFFFFFF
+                            data = host_pattern(pattern, it, addr, words, seed)
+                            self.flag_seq = (self.flag_seq + 1) & 0xFFFFFFFF
+                            for d, a in dests[g:end]:
+                                if d.flags & MCAST_LEAK:
+                                    ttnn.cluster.write_to_core(device_id, d.x, d.y, a, poison.tobytes())
+                            write(self.mesh_device, chip["coord"], start, stop, addr, data.tolist(), noc)
+                            write(self.mesh_device, chip["coord"], start, stop, addr + slice_size, [self.flag_seq], noc)
+                            for k in range(g, end):
+                                d, a = dests[k]
+                                got = np.frombuffer(
+                                    ttnn.cluster.read_from_core(device_id, d.x, d.y, a, slice_size + 16),
+                                    dtype=np.uint32,
+                                ).copy()
+                                if (
+                                    inject
+                                    and self.inject_xy[0] in (INJECT_ANY, d.x)
+                                    and self.inject_xy[1] in (INJECT_ANY, d.y)
+                                ):
+                                    got[0] ^= 1  # test-only fault, in the data and in the flag
+                                    got[words] ^= 1
+                                leak = d.flags & MCAST_LEAK
+                                want = np.append(
+                                    poison[:words] if leak else data, MCAST_POISON if leak else self.flag_seq
+                                )
+                                bad = np.flatnonzero(got[: words + 1] != want.astype(np.uint32))
+                                r = records[k]
+                                if len(bad) and r[1] == 0:
+                                    j = int(bad[0])
+                                    r[2:7] = [j * 4, int(want[j]), int(got[j]), pattern, it]
+                                    r[8] = PCIE_TXN
+                                if len(bad):
+                                    r[1] += len(bad)
+                                    r[9] |= 1 << PCIE_TXN
+                                r[7] += 1
+                    g = end
+                for k, record in enumerate(records):
+                    key = (device_id, 0, noc, k)
+                    kept = self.latched.get(key)
+                    if kept is None or is_clean(kept):
+                        self.latched[key] = record
 
     def _eth_mcast_entries(self, grid, rows, noc, virt, slot):
         """The cores an Ethernet sender reads back after its multicasts on noc (eth_mcast): the whole Tensix grid of the
@@ -1014,6 +1171,8 @@ class NocIntegrityTest(OpTestBase):
         # Only the records each source uses, per NOC: a tensix_all source to Ethernet cores only has a few of them
         for chip in self.chips.values():
             for s in chip["sources"]:
+                if s.kind == "pcie":  # the host keeps its records itself
+                    continue
                 for noc in (0, 1):
                     stale = [STATUS_STALE] * (len(s.noc_dests(noc)) * RESULT_WORDS)
                     ttnn.experimental.reload.write_core_l1(
@@ -1030,6 +1189,9 @@ class NocIntegrityTest(OpTestBase):
         if os.environ.get("NOC_TEST_DRY_RUN") == "1":  # self-check: launch nothing, every pair must fail
             return None
         self.passes += 1
+        if self.pcie_mcast:
+            self._run_pcie_mcast()
+            return None
         for noc in self._pass_nocs():
             nocs = self._launch_nocs(noc)
             for wave in range(self.num_waves):

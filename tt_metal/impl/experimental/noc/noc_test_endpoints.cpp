@@ -206,4 +206,45 @@ std::vector<NocEndpoint> get_endpoints(
     return out;
 }
 
+void host_multicast_write(
+    const distributed::MeshDevice& mesh_device,
+    const distributed::MeshCoordinate& device_coord,
+    CoreCoord logical_start,
+    CoreCoord logical_end,
+    uint64_t address,
+    const std::vector<uint32_t>& words,
+    uint8_t noc) {
+    TT_FATAL(mesh_device.impl().is_local(device_coord), "device {} is not local", device_coord);
+    auto* device = mesh_device.impl().get_device(device_coord);
+    const ChipId chip = device->id();
+    // The MetalContext that owns mesh_device (not the default context, which may be another cluster).
+    const auto& cluster = mesh_device.impl().metal_context().get_cluster();
+    TT_FATAL(cluster.get_associated_mmio_device(chip) == chip, "chip {} has no PCIe link of its own", chip);
+    TT_FATAL(
+        !words.empty() && address % sizeof(uint32_t) == 0, "a host multicast needs words at a 4-byte aligned address");
+    TT_FATAL(noc < 2, "NOC {} does not exist", noc);
+    const CoreCoord grid = device->compute_with_storage_grid_size();
+    TT_FATAL(
+        logical_start.x <= logical_end.x && logical_start.y <= logical_end.y && logical_end.x < grid.x &&
+            logical_end.y < grid.y,
+        "host multicast rectangle {} to {} is outside the {} worker grid or wraps around",
+        logical_start,
+        logical_end,
+        grid);
+    std::set<CoreCoord> cores;
+    for (uint32_t y = logical_start.y; y <= logical_end.y; y++) {
+        for (uint32_t x = logical_start.x; x <= logical_end.x; x++) {
+            cores.insert(device->virtual_core_from_logical_core(CoreCoord(x, y), CoreType::WORKER));
+        }
+    }
+    CoreCoord start = device->virtual_core_from_logical_core(logical_start, CoreType::WORKER);
+    CoreCoord end = device->virtual_core_from_logical_core(logical_end, CoreType::WORKER);
+    if (noc == 1) {  // NOC1 runs from the high corner, as kernels' NOC1 multicasts swap it (dataflow_api.h)
+        std::swap(start, end);
+    }
+    const tt::umd::NocIdSwitcher selected(noc == 0 ? tt::umd::NocId::NOC0 : tt::umd::NocId::NOC1);
+    cluster.noc_multicast_write(words.data(), words.size() * sizeof(uint32_t), chip, start, end, address);
+    cluster.l1_barrier(chip, cores);
+}
+
 }  // namespace tt::tt_metal::experimental::noc_test
