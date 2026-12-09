@@ -130,6 +130,11 @@ arm() {  # arm <timing|old|new>: jobs until the arm's done file; at most 4 jobs 
     say "$tag: $(grep -a 'job1667 .*: start ' $D/chain/$tag.log 2> /dev/null | tail -n 1 | cut -c1-330)"
     say "$tag rc=$rc: $(grep -a . $D/chain/$tag.log 2> /dev/null | tail -n 1 | cut -c1-220)"
     case $rc in 75|90|91) LASTLOG=$D/chain/$tag.log; return $rc ;; esac   # it did not start: the tag is not spent
+    if [ $rc = 76 ]; then   # Quad's soak had not handed the box over in 300 s of the hold: nothing opened, the tag is not spent
+      SOAKN=$((${SOAKN:-0} + 1)); LASTLOG=$D/chain/$tag.log
+      [ $SOAKN -lt 3 ] || return 76
+      n=$((n - 1)); sleep 120; continue
+    fi
     echo "$tag rc=$rc" >> $ST
     last=$(grep -a 'T1667 ' $D/chain/$tag.log 2> /dev/null | tail -n 1 | cut -c1-200)
     $TTP progress report result --key job-$tag "rc=$rc ${last:-no T1667 line}" > /dev/null 2>&1 || true

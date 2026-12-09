@@ -4,6 +4,7 @@
 # arm timing is the timing row instead: both rungs in that one job, 4 denoise steps each, nothing decoded.
 #   run      one pytest process, one clip of the arm (drive1667.py). Exits: 0 the arm is done, 7 stopped on time
 #            (send it again), 75 busy (nothing opened), 3 something is missing (nothing opened), 6 failed, 2 usage.
+#            76 Quad's tray-test soak had not handed the box over in 300 s of the hold (nothing opened).
 #   stop     SIGTERM to that job's body: it writes the stop file, the driver closes the device itself.
 #   holders  who has the chips open.
 # The caller holds the box's lock. No process is signalled but this job's own child; never SIGKILL.
@@ -85,6 +86,38 @@ flock -n 9 || { say "another FastH3 job holds $T/job.lock; nothing opened"; exit
 # from here a `stop <tag>` finds this job: a stop that comes before the driver starts ends the job with nothing opened
 STOPF=$J/stop; rm -f $STOPF; echo $$ > $J/pid
 TERMED=; trap 'TERMED=1' TERM HUP INT; trap ':' PIPE
+# Quad's tray-test soak on this box (reliability.sh in a traytest-land folder) resets the chips at each step and does
+# not always hold the box's lock: timing-1 (17:31 EST 12-09) opened into its reset. Quad's side writes the soak a yield
+# request for the lock's holder; the soak then ends its step, resets and writes YIELDED in its log folder. So a live
+# soak must have handed the box over before the device opens here: YIELDED for this task, or YIELDED kept for 150 s of
+# this hold (a stale one of the holder before would be cleared in that time). Waited for under the lock, at most 300 s,
+# with nothing opened; then 76 (the chain sends the job again, three times at most). The budget runs from the gate's end.
+soak() {  # the log folder of each live soak run
+  local d p
+  for d in ${T%/*}/traytest-land-*/relwork/log; do
+    [ -s $d/reliability.pid ] || continue
+    p=$(head -n 1 $d/reliability.pid | cut -d' ' -f1 | tr -dc 0-9); [ -n "$p" ] && [ -d /proc/$p ] || continue
+    case "$( { tr '\0' ' ' < /proc/$p/cmdline; } 2> /dev/null)" in *reliability.sh*) echo $d ;; esac
+  done
+}
+G0=$(date +%s); SEEN=0; SOAKD=
+while :; do
+  SOAKD=$(soak | head -n 1); [ -n "$SOAKD" ] || break
+  now=$(date +%s)
+  if [ -e $SOAKD/YIELDED ]; then
+    [ $SEEN != 0 ] || SEEN=$now
+    case "$(sed -n 's/^who=//p' $SOAKD/YIELDED 2> /dev/null | head -n 1)" in *1667*) break ;; esac
+    [ $((now - SEEN)) -lt 150 ] || break
+  else SEEN=0; fi
+  [ -z "$TERMED" ] || { say "STOPPED on time, send it again: a signal while waiting for the soak; nothing opened"; exit 7; }
+  if [ $((now - G0)) -ge 300 ]; then
+    say "SOAK not handed over after $((now - G0)) s: $SOAKD has no YIELDED for this hold ($(tail -n 1 $SOAKD/reliability.log 2> /dev/null | cut -d'|' -f4,5 | cut -c1-140)); nothing opened"
+    exit 76
+  fi
+  sleep 5
+done
+[ -z "$SOAKD" ] || say "soak gate: $SOAKD handed the box over ($(tr '\n' ' ' < $SOAKD/YIELDED 2> /dev/null | cut -c1-120)) after $(($(date +%s) - G0)) s of this hold"
+START=$(date +%s)
 H=$(holders)
 if [ -n "$H" ]; then say "not started, the chips are held:"; echo "$H" | head -n 8; exit 75; fi
 
