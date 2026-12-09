@@ -5,8 +5,8 @@
 # (models/demos/common/prefill/runners/ci/run_multirank_pcc.sh) takes no lock and resets nothing. On a host
 # shared with other agents, this wrapper adds scripts/run_safe_pytest.sh's protocol around one launch:
 #   - holds the same device lock (/tmp/tt-device.lock) for the whole launch;
-#   - marks the device dirty (/tmp/tt-device.dirty) before it, and clears the flag only when the producer and
-#     every runner rank exited 0 (a failed PCC or perf gate leaves the device clean);
+#   - marks the device dirty (/tmp/tt-device.dirty) before it, and clears the flag only when the launcher exits 0.
+#     A failed PCC or perf gate leaves the flag set though the device is clean: the next holder pays one extra reset;
 #   - resets the board (tt-smi -r) under the lock before every launch, whatever the flag says: after a 4x4
 #     tray-half job since the last reset, whole-Galaxy tt-run discovery aborts (unordered_map::at), and a
 #     launch straight after a reset discovers the Galaxy.
@@ -44,16 +44,13 @@ stamp "resetting the board before a whole-Galaxy launch (tt-smi -r)"
 tt-smi -r || { stamp "device reset (tt-smi -r) failed; leaving it marked dirty"; exit 3; }
 stamp "device reset complete; launching run_multirank_pcc.sh $*"
 
-LOG=$(mktemp)
-bash "${LAUNCHER}" "$@" 2>&1 | tee "${LOG}"
-RC=${PIPESTATUS[0]}
+bash "${LAUNCHER}" "$@"
+RC=$?
 stamp "launcher exit ${RC}"
-# The launcher's EXIT trap prints this line with every rank group's exit status.
-if grep -q "^producer rc=0 runner rc=0 " "${LOG}"; then
+if [[ ${RC} -eq 0 ]]; then
     rm -f "${DIRTY_FLAG}"
-    stamp "producer and runner ranks exited 0: device flag cleared"
+    stamp "device flag cleared"
 else
-    stamp "a rank group did not exit 0 (or never ran): device stays marked dirty for the next holder's reset"
+    stamp "device stays marked dirty for the next holder's reset"
 fi
-rm -f "${LOG}"
 exit "${RC}"
