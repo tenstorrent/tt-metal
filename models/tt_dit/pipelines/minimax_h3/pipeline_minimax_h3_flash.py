@@ -63,13 +63,14 @@ FLASH_SIGMA_GRIDS: dict[int, tuple[float, ...]] = {
 FLASH_DEFAULT_FORWARDS = 6
 
 # `1` keeps two layers of a block as the checkpoint's low-rank pairs on the device: ff1 (the feed-forward's first
-# linear), and to_qkv (`to_q`, `to_k` and `to_v` as one layer). Each is kept where every one of its weights is a pair
-# and their ranks, summed and padded up to a multiple of `_FACTORED_RANK_STEP`, are within the layer's limit below.
-# `0`, empty or unset multiplies every pair to its dense weight. A kept layer runs no fused all-gather matmul: it
-# reads neither the block table nor the BALANCED pins above, and runs the compute config it is built with (fp32
-# accumulation) on every request.
+# linear), and to_qkv (`to_q`, `to_k` and `to_v` as one layer). `ff1` or `to_qkv` keeps that layer alone. A layer is
+# kept where every one of its weights is a pair and their ranks, summed and padded up to a multiple of
+# `_FACTORED_RANK_STEP`, are within its limit below. `0`, empty or unset multiplies every pair to its dense weight,
+# and any other value is refused at load. A kept layer runs no fused all-gather matmul: it reads neither the block
+# table nor the BALANCED pins above, and runs the compute config it is built with (fp32 accumulation) on every
+# request.
 FACTORED_FLAG = "MINIMAX_H3_FLASH_FACTORED"
-_FACTORED_LAYERS = ((("ff.net.0.proj",), 1664), (("attn.to_q", "attn.to_k", "attn.to_v"), 1024))
+_FACTORED_LAYERS = {"ff1": (("ff.net.0.proj",), 1664), "to_qkv": (("attn.to_q", "attn.to_k", "attn.to_v"), 1024)}
 _FACTORED_RANK_STEP = 128
 
 _FLASH_CONFIG_KEYS = ("hyperflow_gate", "dropped_blocks", "lowrank_ranks", "quantization", "auto_map")
@@ -88,7 +89,7 @@ class MiniMaxH3FlashLayout:
     dropped_blocks: tuple[int, ...]
     time_embed_dim: int
     # Per kept block, the padded rank its (ff1, to_qkv) are kept as a low-rank pair at, 0 for a dense one. Empty with
-    # `FACTORED_FLAG` off, no pair within the limits, a task other than t2va, or weights sharded over SP.
+    # `FACTORED_FLAG` off, no pair of its layers within the limits, a task other than t2va, or weights sharded over SP.
     factored: tuple[tuple[int, ...], ...] = ()
 
     @classmethod
@@ -100,16 +101,16 @@ class MiniMaxH3FlashLayout:
         if any(not 0 <= b < num_layers for b in dropped):
             raise ValueError(f"dropped_blocks {list(dropped)} out of range for {num_layers} layers")
         raw = os.environ.get(FACTORED_FLAG) or "0"
-        if raw not in ("0", "1"):
-            raise ValueError(f"{FACTORED_FLAG} must be '0' or '1'")
+        if raw not in ("0", "1", *_FACTORED_LAYERS):
+            raise ValueError(f"{FACTORED_FLAG} must be 0, 1, {' or '.join(_FACTORED_LAYERS)}, got {raw!r}")
         stored = config.get("lowrank_ranks") or {}
         factored = []
-        for block in (b for b in range(num_layers) if raw == "1" and b not in dropped):
+        for block in (b for b in range(num_layers) if raw != "0" and b not in dropped):
             ranks = []
-            for names, limit in _FACTORED_LAYERS:
+            for layer, (names, limit) in _FACTORED_LAYERS.items():
                 each = [stored.get(f"transformer_blocks.{block}.{name}", 0) for name in names]
                 rank = -(-sum(each) // _FACTORED_RANK_STEP) * _FACTORED_RANK_STEP
-                ranks.append(rank if all(each) and rank <= limit else 0)
+                ranks.append(rank if raw in ("1", layer) and all(each) and rank <= limit else 0)
             factored.append(tuple(ranks))
         return cls(
             gate=float(config["hyperflow_gate"]),
@@ -220,7 +221,7 @@ def flash_state_to_base(state: dict[str, torch.Tensor], layout: MiniMaxH3FlashLa
     pairs = {
         key: state.pop(key)
         for block, ranks in zip(layout.kept_blocks, layout.factored)
-        for rank, (names, _) in zip(ranks, _FACTORED_LAYERS)
+        for rank, (names, _) in zip(ranks, _FACTORED_LAYERS.values())
         if rank
         for name in names
         for key in (f"transformer_blocks.{block}.{name}.down.weight", f"transformer_blocks.{block}.{name}.up.weight")
