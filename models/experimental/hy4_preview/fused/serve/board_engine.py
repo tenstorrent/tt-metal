@@ -95,6 +95,22 @@ class BoardEngine:
         # ahead although it was asked to (None: it did, or was not asked).
         self.walk = bool(getattr(model, "walk", False))
         self.ahead_refused = None
+        # The DFly2 drafter on the device (WP8; PrefillDecodeModel(dfly=True, drafter=, attach_drafter=)): every pass
+        # makes its blocks' drafts itself; a block carries no drafts, its rows behind the first are DRAFT rows and
+        # ``Block.src`` names the source row (fused/model/walk.py DflyWalkDriver). The loop sees ``drafts_on_device``;
+        # ``block_max`` caps the blocks (the drafter's 7; the card's N = 5: 6). R3 is asserted here, by conversation
+        # (the first pool frame of a block's first row as the tables hold it): a block wider than one row drafts from the
+        # source row its conversation had in the immediately preceding decode pass whose results were used.
+        dm = getattr(model, "dm", None)
+        dr = getattr(dm, "drafter", None)
+        self.drafts_on_device = bool(dr is not None and dr.d_in is not None and getattr(dr, "per_pass", False))
+        self.block_max = None
+        self.validity = None
+        if self.drafts_on_device:
+            from models.experimental.hy4_preview.fused.dfly2.state import Validity
+
+            assert self.walk, "the drafter on the device: the walk (HY4_DM_WALK=1)"
+            self.validity = Validity()
 
     def set_grid(self, grid: int) -> None:
         """A prefill pass may start at a multiple of ``grid`` from now on: PrefillDecodeModel.prefill_grid (the
@@ -129,7 +145,29 @@ class BoardEngine:
         clock = kwargs.pop("pass_clock", None)
         sync = kwargs.pop("sync_before_read", None)  # (DecodeModel.sync_before_read: the wait releases the lock)
         spin = kwargs.pop("spin_wait", None)  # (serve/spin_wait.py: the host busy for most of a pass's wait)
+        # (WP8: dfly2="bf16" | "bfp8": the DFly2 drafter on the device with that step head; it SERVES: the drafter's
+        # stamp must be the Hy4 configuration unless dfly2_mechanical (the preview backbone with Hy4's drafter: the
+        # lead's board tests); block_max: the widest block the loop may ask for)
+        dfly2 = kwargs.pop("dfly2", None)
+        mechanical = bool(kwargs.pop("dfly2_mechanical", False))
+        block_max = kwargs.pop("block_max", None)
+        if dfly2:
+            from models.experimental.hy4_preview.fused.dfly2 import section as SE
+            from models.experimental.hy4_preview.fused.dfly2 import weights as WT
+
+            # (spec 3.4 R6, decision 1: the ring the serving mesh opens is PrefillDecodeModel.open's, the DEFAULT one
+            # unless HY4_RING_EXTRA; the drafter's L1 budget was checked on the default ring only (test_pass_board
+            # E2's LB.report: 16,320 B of margin at 6 and 78 + 5 layers on the mock, below the longer ring's 16,384))
+            ring = int(os.environ.get("HY4_RING_EXTRA", "0") or 0)
+            assert ring == 0, f"dfly2: the drafter's L1 budget holds on the default ring only (HY4_RING_EXTRA={ring})"
+            drafter = SE.Drafter()
+            if not mechanical:
+                WT.refuse_mechanical(drafter._want())
+            kwargs.update(dfly=True, drafter=drafter, attach_drafter="bfp8" if dfly2 == "bfp8" else "bf16")
+            kwargs.setdefault("shard_tables", True)
         engine = cls(build(**kwargs), clock=clock)
+        if block_max is not None:
+            engine.block_max = int(block_max)
         if sync is not None:
             engine.model.dm.sync_before_read = bool(sync)
         if spin:
@@ -258,12 +296,22 @@ class BoardEngine:
         out = self.model.decode(steps)
         self._spent("decode", "decode", t0)
         self.rows_in_passes += len(steps)
+        if self.validity is not None:  # (a plain pass rewrites every row's draft state: each row its own source)
+            self.validity.decode_pass([(self._conversation(row), row, 1, 0) for row, _, _ in steps])
         return out
+
+    def _conversation(self, row: int):
+        """The conversation of a decode row: the first pool frame of its table as the device holds it (R3's key; a
+        conversation's frames are reserved at its admission, and no two conversations share a frame)."""
+        frames = self._written[int(row)]
+        return int(frames[0]) if frames else None
 
     # ---- verify blocks (a model built with draft_steps=) -----------------------------------------------------------
     @property
     def max_block(self) -> int:
-        return self.model.max_block
+        """The widest verify block: the model's (the DFly2 form: 7), at most ``block_max`` when set."""
+        top = self.model.max_block
+        return top if self.block_max is None else max(1, min(top, int(self.block_max)))
 
     @property
     def in_flight(self) -> bool:
@@ -274,6 +322,8 @@ class BoardEngine:
         t0 = time.perf_counter()
         rows = self.model.drop_flight()
         self.busy_s["decode"] += time.perf_counter() - t0
+        if self.validity is not None and rows:  # (it ran: it rewrote every row's draft state, R3)
+            self.validity.dropped_pass()
         return rows
 
     def walk_stats(self) -> dict:
@@ -289,6 +339,15 @@ class BoardEngine:
 
         live = sum(len(b.rows) for b in blocks)
         assert 0 < live <= self.rows
+        if self.validity is not None:  # (R3: a block wider than one row drafts from its conversation's source row)
+            assert all(len(b.rows) <= self.max_block for b in blocks), ([len(b.rows) for b in blocks], self.max_block)
+            self.validity.check(
+                [
+                    (self._conversation(b.rows[0]), getattr(b, "src", -1), len(b.rows))
+                    for b in blocks
+                    if not getattr(b, "forced", ())
+                ]
+            )
         if self.clock is not None:
             self.clock.in_decode = True
         t0 = time.perf_counter()
@@ -304,7 +363,8 @@ class BoardEngine:
         if self.probe_every and self.count["decode"] % self.probe_every == 0 and len(self.probes) < 5000:
             dm, t1 = self.model.dm, time.perf_counter()
             wait = dm.last_wait_s
-            if wait is not None and dm._trace_id is not None:
+            r4 = getattr(dm, "_r4", False) and dm._r4_ready()  # (WP8: the pass as traces)
+            if wait is not None and (dm._trace_id is not None or r4):
                 replay = dm.time_pass(self.probe_replays)
                 self.probes.append(
                     (
@@ -316,9 +376,13 @@ class BoardEngine:
                     )
                 )
                 self.probe_s += time.perf_counter() - t1
+        if self.validity is not None:  # (the results are used: each conversation's source row for the next pass)
+            self.validity.decode_pass(
+                [(self._conversation(b.rows[0]), b.rows[0], len(b.rows), r.accepted) for b, r in zip(blocks, out)]
+            )
         for b, r in zip(blocks, out):  # (the scheduler's statistics: blocks by rows, by (drafts, accepted))
             self.block_rows[len(b.rows)] = self.block_rows.get(len(b.rows), 0) + 1
-            key = (len(b.drafts), r.accepted)
+            key = (len(b.rows) - 1 if self.drafts_on_device else len(b.drafts), r.accepted)
             self.accepted[key] = self.accepted.get(key, 0) + 1
         return out
 

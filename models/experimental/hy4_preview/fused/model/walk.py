@@ -481,6 +481,17 @@ def dfly_in_feed(fed, drafts, vocab):
     return out + [int(v) for v in fed[ROWS : 2 * ROWS]]
 
 
+def dfly_prev(fed, drafts, vocab):
+    """Form 5 (the two table gathers of a correction step of the draft section, WP7; kernels/dfly_in.hpp prev5): the
+    PREV wiring of spec 3.4 on the FED page as form 3 left it and the DRAFT page as the step before left it: row r's
+    prev is the token row r - 1 runs (dfly_in_feed's word r - 1: a TOKEN row's token, a DRAFT row's draft), row 0's 0
+    (its draft is never fed). 16 words: the 8 table ids, then 0 (the broadcast carries table ids only).
+    Row first + j of a block (j >= 1) thus takes t_a for j = 1 and draft j - 1 of the step before otherwise, and holds
+    its final draft from step j on (steps counted from 1): S = (the widest block) - 1 steps make every row final."""
+    done = dfly_in_feed(fed, drafts, vocab)
+    return [0] + [int(v) for v in done[: ROWS - 1]] + [0] * ROWS
+
+
 def block_page(broadcast):
     """A chip's BLOCK page (16 words) as its hub writes it from form 3's broadcast: src | start."""
     return [int(v) for v in broadcast[16:24]] + [int(v) for v in broadcast[24:32]]
@@ -519,6 +530,38 @@ def dfly_host_page(tokens, positions, kinds, src, wiring, last, sticky=False):
     return page, forced, source, dfly_walk(page, [0] * ROWS, forced, source)
 
 
+def dfly_probe_page(mirror, fed, wiring, last):
+    """The page of a PROBE's replays (DecodeModel.time_pass behind a pass of the DFly2 form): the pass again with
+    EVERY live row forced to the token it ran. ``mirror``: (tokens, positions, kinds, src) of the pass as the host
+    knows it; ``fed``: the read pack's fed page of that pass (16 words: the tokens | positions the rows ran, a DRAFT
+    row's token the draft it fed). A replay runs the pass's traces again (the section, S steps, the verify): with the
+    drafter on the device the section drafts from the state the pass's own keep has rewritten, so a DRAFT row left a
+    DRAFT row would feed another draft and the verify would rewrite the KV rows of positions P + 1 .. with the latent
+    of another token. Forced, every row feeds what it fed (the section's drafts are read by nobody), the KV rows,
+    the kept rows and the snapshots are written again with what they hold. The wiring, the limits and the sources
+    stay the pass's (the section's starts and source rows as in the pass). Returns dfly_host_page's four values
+    (sticky: every replay takes the same page)."""
+    tokens, positions, kinds, src = (list(v) for v in mirror)
+    ran, ran_pos = [int(v) for v in fed[0:ROWS]], [int(v) for v in fed[ROWS : 2 * ROWS]]
+    live = [int(p) < IDLE_FROM and k != KIND_IDLE for p, k in zip(positions, kinds)]
+    for r in range(ROWS):
+        if not live[r]:
+            continue
+        assert ran_pos[r] == int(
+            positions[r]
+        ), f"row {r}: the fed page's position {ran_pos[r]} is not the pass's {positions[r]}"
+        assert kinds[r] != KIND_TOKEN or ran[r] == int(
+            tokens[r]
+        ), f"row {r}: fed {ran[r]}, the pass's token {tokens[r]}"
+    return dfly_host_page(
+        [ran[r] if live[r] else 0 for r in range(ROWS)],
+        [int(positions[r]) if live[r] else None for r in range(ROWS)],
+        [KIND_TOKEN if live[r] else KIND_IDLE for r in range(ROWS)],
+        [None if int(v) == NONE else int(v) for v in src],
+        wiring, last, sticky=True,
+    )  # fmt: skip
+
+
 # What one read of the read pack brings in the DFly2 form: HEAD's ids, ``fed``: the fed page's 16 words (tokens |
 # positions as the rows ran; None: no device behind the read, the mock), ``source``: the source page as the walk
 # resolved it (None alike).
@@ -548,6 +591,9 @@ class DflyWalkDriver(WalkDriver):
       walk_queue(), walk_fed(h, tokens, positions), walk_collect(h) -> Read2, walk_limit(row), walk_sync()  as above
       walk_mirror(fed)                        (optional) the host's mirror of a pass queued ahead: (tokens,
                                               positions, kinds, src)
+      walk_steps(steps)                       (optional, WP8) S of the pass about to be written or queued: the
+                                              largest index of a DRAFT row in its block (0: no DRAFT row: the
+                                              device then runs no draft section, spec 3.4 R4)
     ``drafter`` (optional; until WP7): drafter(tokens, positions, kinds, src) -> 8 draft ids by row, asked before
     every pass for the rows the host's mirror gives (a DRAFT row's id is the draft the verify feeds it); its page is
     written with the pass (walk_drafts). Without it the draft page is left as the device holds it.
@@ -566,6 +612,8 @@ class DflyWalkDriver(WalkDriver):
         self.source = [NONE] * 16  # the source page as the last queued pass leaves it (the walk's)
         self.drafts = None  # the draft page the host wrote for the pass in flight (None: the device's own)
         self.c["draft_rows"] = 0  # DRAFT rows the passes ran (their tokens from the fed page)
+        # (WP8: host-written passes with DRAFT rows; passes with a draft section, S > 0: spec 3.4 R4)
+        self.c["host_draft"] = self.c["section"] = 0
 
     # ---- one pass ------------------------------------------------------------------------------------------------
     def decode_blocks(self, blocks, ahead=False) -> list:
@@ -604,6 +652,7 @@ class DflyWalkDriver(WalkDriver):
         if ahead and not any(_forced(b) for b in blocks) and (ahead is True or ahead()):
             nxt = dfly_walk(self.page, got.ids, [0] * 16, [NONE] * 16)
             self._ask_drafts(nxt)
+            self._steps(self.page, nxt[2])
             h = self.dev.walk_queue()
             self.dev.walk_fed(h, *self._rows(nxt[:2]))
             if hasattr(self.dev, "walk_mirror"):  # (the model's time_pass replays the pass as the host knows it)
@@ -622,6 +671,16 @@ class DflyWalkDriver(WalkDriver):
         immediately preceding decode pass); a prompt-forced block stays as it is (its rows are host tokens). The
         loop gets (0, (the first row's id,), ()) for a cut block, and its next source row is its first row."""
         return [b if _forced(b) else _FirstRow(b) for b in blocks]
+
+    def _steps(self, page, kinds) -> int:
+        """S of the pass the host is about to write or queue (spec 3.4 R4): the largest index of a DRAFT row in its
+        block (the wiring words of ``page``; a DRAFT row j of a block holds its final draft after step j), 0 when the
+        pass has no DRAFT row; handed to the device (``walk_steps``, optional) before the pass."""
+        steps = max([(int(page[16 + r]) >> 8) & 0xFF for r in range(ROWS) if kinds[r] == KIND_DRAFT], default=0)
+        self.c["section"] += steps > 0
+        if hasattr(self.dev, "walk_steps"):
+            self.dev.walk_steps(steps)
+        return steps
 
     def _ask_drafts(self, mirror) -> None:
         self.drafts = None
@@ -760,6 +819,8 @@ class DflyWalkDriver(WalkDriver):
             self.fault = None
             self.c["faults"] += 1
         self._ask_drafts(fed)
+        self.c["host_draft"] += any(k == KIND_DRAFT for k in fed[2])
+        self._steps(page, fed[2])
         h = self.dev.walk_write(
             blocks, self._rows(fed[:2])[0], self._rows(fed[:2])[1], device, forced, rows, source=source
         )

@@ -20,10 +20,17 @@ fp32 tensor bit for bit: fused/dfly2/tests/test_weights_host.py):
                 reader's flush of FP8 subnormals), through reference/dfly2.py forward_layers(latents=); the history
                 rows as the store holds them are the caller's (fused/dfly2 section.py store_rows)
     x, z        (WP5) BF16 (``bf16``): x as the host feeds it, z as the hub takes it (``z_control``)
+    A, B, c     (WP7) the correction as the device computes it (``device_halves``, ``device_step``): A and B from the
+                32 chips' BF16 partials summed into the root's BF16 F and scaled by the BF16 z's own scalar (RS-stat on
+                z, RS-scale) into BF16; m = silu(TG + A) * (TU + B) fp32 from BF16 inputs, BF16 (the hand-over); D m the
+                same partial form; c = z + D m fp32; the step head's input bf16(c r(c)) (the head site with its norm's
+                weight ones, fused/dfly2 correction.py)
+    draft head  (WP7) the LM head stream the steps read (``head_values``): "bf16" the checkpoint's BF16 (the HEAD's
+                stream), "bfp8" its BFP8 copy (EndsHead's head_stream(dtype=bfloat8_b): ttnn's host packing of the
+                BF16 values, runs of 16 consecutive ids)
 
 What it does not model: the device's arithmetic (accumulation order, the multiplier's fidelity), the BF16 of the
-sublayers' outputs between programs, the BF16 of A, B, c (WP7), the draft head's format (WP7), our picks against the
-reference's (U5). Spec section 5's ownership table.
+sublayers' outputs between programs, our picks against the reference's (U5). Spec section 5's ownership table.
 
 WP2's proof against the fp32 reference (spec revision 3, ruling (c)) is ``tensor_bound`` / ``bound_failures``: a
 tensor bound on random inputs (z PCC, c PCC with ``prev`` forced to the reference's ids, no differing id that the
@@ -349,4 +356,82 @@ def bound_failures(result: dict, z_min=0.998, z_mean=0.999, c_min=0.997) -> list
         out.append(f"c PCC min (prev forced) {own['c_pcc_min']:.6f} < {c_min}")
     if own["unexplained"]:
         out.append(f"ids that differ at a gap >= 2 x the logit error: {own['unexplained']}")
+    return out
+
+
+# ---- the correction as the device computes it (WP7; fused/dfly2 correction.py) ------------------------------------
+HEAD_FORMATS = ("bf16", "bfp8")
+
+
+def head_values(lm_head: torch.Tensor, fmt: str) -> torch.Tensor:
+    """The LM head [vocab, hidden] in the values the step head's units read: "bf16" (the HEAD's stream) or "bfp8" (the
+    draft head stream: its right operand W^T in BFP8 tiles, runs of 16 consecutive ids; ttnn's host packing, which
+    ``bfp_values`` equals bit for bit)."""
+    assert fmt in HEAD_FORMATS, fmt
+    w = bf16(lm_head.float())
+    return w if fmt == "bf16" else stored_right(w, "bfp8")
+
+
+def partial_sum(x: torch.Tensor, stored: torch.Tensor, chips: int = 32, partials: bool = True) -> torch.Tensor:
+    """x [R, in] @ stored^T [in -> out] as the device sums a hidden half: chip c's BF16 partial of its in / chips input
+    columns, the 32 partials summed in fp32 into the root's BF16 F (the gather). ``partials`` False: one fp32
+    product, rounded once (a coarser control)."""
+    x = x.float()
+    if not partials:
+        return bf16(x @ stored.float().t())
+    cols = x.shape[1] // chips
+    acc = torch.zeros(x.shape[0], stored.shape[0])
+    for c in range(chips):
+        acc += bf16(x[:, c * cols : (c + 1) * cols] @ stored[:, c * cols : (c + 1) * cols].float().t())
+    return bf16(acc)
+
+
+def device_halves(z: torch.Tensor, Gh: torch.Tensor, Uh: torch.Tensor, eps: float = 1e-5, partials: bool = True):
+    """(A, B, r) of the device (spec 3.4: once a pass): z [R, hidden] BF16 as Z's hub took it; Gh / Uh: G_h', U_h' in
+    their stored values (control_folded's or stored_right(.., "bfp8") of the converted halves); r = RS-stat of the
+    BF16 z; A = bf16(r * F) with F the gathered BF16 sum (RS-scale)."""
+    z = bf16(z)
+    r = D.row_scale(z, eps)
+    a = bf16(r[:, None] * partial_sum(z, Gh, partials=partials))
+    b = bf16(r[:, None] * partial_sum(z, Uh, partials=partials))
+    return a, b, r
+
+
+def device_step(z, A, B, tg, tu, Dw, head, eps: float = 1e-5, partials: bool = True, exact: bool = False) -> dict:
+    """One correction step over rows as the device computes it (fused/dfly2 correction.py; spec 3.4 row "step"):
+
+        m      = bf16(silu(TG + A) * (TU + B))     fp32 in the SFPU from BF16 inputs; BF16 the hand-over
+        dm     = the gathered BF16 sum of D m       (partial_sum)
+        c      = z + dm                             fp32 (stream 0 = z, + F by the head site's post-mix)
+        x      = bf16(c * rsqrt(mean(c^2) + eps))  the head site with its norm's weight ones (correction.py: the
+                                                    LM head on c, an argmax sees no positive scalar of a row)
+        logits = x @ head^T, ids = argmax (of equal values the lower id: the head's merge)
+
+    z, A, B [R, hidden]; tg, tu [R, width]: TG[prev], TU[prev] (BF16 tables); Dw [hidden, width] and head
+    [vocab, hidden] in the values the device stores. ``exact``: every rounding off and NO norm (the reference's
+    correct() in the device's algebra, fp32: for the host tests). Returns {m, dm, c, x, logits, ids}."""
+    r = (lambda t: t.float()) if exact else bf16
+    g = tg.float() + A.float()
+    u = tu.float() + B.float()
+    m = r(torch.nn.functional.silu(g) * u)
+    dm = m @ Dw.float().t() if exact else partial_sum(m, Dw, partials=partials)
+    c = z.float() + dm
+    x = c if exact else bf16(c * torch.rsqrt(c.pow(2).mean(-1, keepdim=True) + eps))
+    logits = x @ head.float().t()
+    return {"m": m, "dm": dm, "c": c, "x": x, "logits": logits, "ids": [int(v) for v in logits.argmax(-1)]}
+
+
+def explained(ids, want, logits, ref_logits, factor: float = 1.0) -> list:
+    """The rows whose ids differ and whose difference the margin does NOT explain: (row, id, want, gap, err) where
+    gap = the reference's top-1 / top-2 logit gap and err = the largest |logits - ref_logits| of the row (WP7's rule:
+    a differing id is explained when gap < factor x err). [] when every difference is explained."""
+    out = []
+    for r, (a, b) in enumerate(zip(ids, want)):
+        if int(a) == int(b):
+            continue
+        top = ref_logits[r].float().topk(2).values
+        gap = float(top[0] - top[1])
+        err = float((logits[r].float() - ref_logits[r].float()).abs().max())
+        if not gap < factor * err:
+            out.append((r, int(a), int(b), gap, err))
     return out

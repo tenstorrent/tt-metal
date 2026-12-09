@@ -137,9 +137,11 @@ def test_rs_scale_against_torch(lanes, out_dtype):
 
 # ---------------------------------------------------------------------------------------------- the defines off
 KERNELS = Path(__file__).resolve().parents[1] / "kernels"
-# (an RS block with the empty line before it, if there is one: the header's block sits between two functions)
+# (an RS block with the empty line before it, if there is one: the header's block sits between two functions; the
+# DFly2 correction's HY4_IHC_CORR blocks, WP7, are of the same kind)
 RS_BLOCK = re.compile(
-    r"(?:^\n)?^#(?:ifdef HY4_IHC_RS_(?:STAT|SCALE)|if defined\(HY4_IHC_RS_STAT\) \|\| defined\(HY4_IHC_RS_SCALE\))\n"
+    r"(?:^\n)?^#(?:ifdef HY4_IHC_(?:RS_STAT|RS_SCALE|CORR)"
+    r"|if defined\(HY4_IHC_RS_STAT\) \|\| defined\(HY4_IHC_RS_SCALE\))\n"
     r".*?^#endif\n",
     re.S | re.M,
 )

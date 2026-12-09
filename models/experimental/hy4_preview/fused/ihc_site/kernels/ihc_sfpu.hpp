@@ -985,6 +985,28 @@ inline void rs_scale_rows() {
 }
 #endif
 
+#ifdef HY4_IHC_CORR
+// ---------------------------------------------------------------------------------------------------------------
+// The DFly2 drafter's correction step (ihc_site.cpp HY4_IHC_CORR; op.py IhcSite.corr_program; spec
+// hy4_specs/dfly2_device_spec.md 3.4 row "step"): one rows page of each of TG (slot 4), A (5), TU (6), B (7) ->
+// slot 4 = silu(TG + A) * (TU + B), fp32, every unit of the page (elementwise: the four pages share their layout).
+// The sigmoid is the LLK's fp32 form (exp, then 1 / (1 + e) with two Newton steps): needs sfpu_reciprocal_init.
+// Only in the build with the define: every other site program's text is the one it was.
+inline void corr_rows() {
+#pragma GCC unroll 4
+    for (int u = 0; u < SLOT; u++) {
+        sfpi::vFloat tg = sfpi::dst_reg[4 * SLOT + u];
+        sfpi::vFloat a = sfpi::dst_reg[5 * SLOT + u];
+        sfpi::vFloat tu = sfpi::dst_reg[6 * SLOT + u];
+        sfpi::vFloat b = sfpi::dst_reg[7 * SLOT + u];
+        sfpi::vFloat g = tg + a;
+        sfpi::vFloat v = tu + b;
+        sfpi::vFloat s = ckernel::sfpu::_sfpu_sigmoid_<true>(g);
+        sfpi::dst_reg[4 * SLOT + u] = (g * s) * v;
+    }
+}
+#endif
+
 }  // namespace ihc
 
 #endif  // TRISC_MATH

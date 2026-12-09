@@ -28,7 +28,10 @@ The five draft layers are LayerStates of the decode model's Stack, behind its 78
 
 Site table (behind the head's 2 N, as the MTP form's mtp_sites): 2 N + 1 a copy of the head's entry that nothing
 runs, so that a draft layer's attention site is EVEN and its MLP site ODD (the site chain's parity: an MLP site's
-program brings the next entry); draft layer i: 2 N + 2 + 2 i and 2 N + 3 + 2 i; Z: 2 N + 2 + 2 n. Draft layer 0's
+program brings the next entry); draft layer i: 2 N + 2 + 2 i and 2 N + 3 + 2 i; Z: 2 N + 2 + 2 n; the correction
+steps' head (WP7, fused/dfly2 correction.py): 2 N + 3 + 2 n, Z's head site with the norm's weight ONES (the step's
+LM head on c: a positive scalar a row, which the argmax does not see; no entry fetches it as the chain's next: the
+chain's rule names the entry behind an ODD one, and this one is the table's last). Draft layer 0's
 P1 has no MLP program before it and fetches its entry (built with the chain off, as the MTP layer's P1 was); layers
 1 .. 4 read theirs from the chain's range the MLP program before left.
 
@@ -45,6 +48,14 @@ page, the one the verify reads). Two forms of the section's input:
         with post = True; the verify's IN behind the section is the feed form (HY4_IN_WALK == 4). The section runs in
         every pass while ``on`` (the switch of a pass whose blocks are all one row wide is WP8's: R4), and the
         drafter's state (the keep, K) runs behind every HEAD (R3: every decode pass rewrites the state).
+    WP7 (``attach_correction``: fused/dfly2 correction.py Correction): behind Z, A and B and ``steps`` correction steps
+        that write the DRAFT page the verify's IN (form 4) reads for DRAFT rows; without it the DRAFT page is the
+        host's (WP1's test state).
+    WP8 (``per_pass``; ``attach_serving`` attaches the state, D-in and the correction in the serving form): the host
+        sets the steps of every pass by its layout (``set_steps``: S = the widest block - 1, the walk's driver through
+        DecodeModel.walk_steps); a pass of one-row blocks (S = 0) runs no section, its verify's IN walks in form 2
+        (spec 3.4 R4). A traced model queues the section, the step (S times) and the verify as traces of their own
+        with no host write between them (DecodeModel "the pass as traces": section_programs, step_programs).
 
 L1 (spec 3.4 R6): nothing here allocates a persistent L1 tensor. The draft layers' projection groups share the set's
 go words (Stack._go), their norms' weights are in the site table, their sinks runtime arguments, their streams DRAM;
@@ -244,6 +255,16 @@ class Drafter:
         # every pass of the model (DecodeModel._launch)
         self.d_in = self.state = None
         self.on = False
+        # WP7: the correction (A, B and the steps; attach_correction) and the steps a pass runs (S: the widest block
+        # of the pass's layout - 1; the host sets it before it queues the pass)
+        self.correction = None
+        self.steps = 0
+        # WP8 (spec 3.4 R4): ``per_pass`` True: the host sets ``steps`` before every pass (set_steps: S = the widest
+        # block of the pass - 1) and a pass whose blocks are all one row wide (S = 0) runs no section: only the
+        # verify, whose IN then walks in the built form 2. A traced model queues the section, the steps and the
+        # verify as traces of their own (DecodeModel, "the pass as traces"). False (WP6 / WP7's form): the section
+        # and ``steps`` steps in every pass.
+        self.per_pass = False
 
     # ---- the build (DecodeModel._load calls bind, sites, build in this order)
     def bind(self, model) -> None:
@@ -264,17 +285,18 @@ class Drafter:
         return len(self.paired)
 
     def site_indices(self, n_layers: int) -> dict:
-        """{"attn": [..], "mlp": [..], "z": ..} behind the head's entry 2 N (the module docstring)."""
+        """{"attn": [..], "mlp": [..], "z": .., "step": ..} behind the head's entry 2 N (the module docstring)."""
         base = 2 * n_layers + 2
         return {
             "attn": [base + 2 * i for i in range(self.n)],
             "mlp": [base + 2 * i + 1 for i in range(self.n)],
             "z": base + 2 * self.n,
+            "step": base + 2 * self.n + 1,
         }
 
     def sites(self, head, head_norm) -> tuple:
         """(the site-table entries behind the head's, their norms' weights): the head's copy, two residual sites a
-        draft layer, Z's head site."""
+        draft layer, Z's head site, the correction steps' head site (Z's with the norm's weight ones: WP7)."""
         sites, norms = [head], [head_norm]
         for i in range(self.n):
             w = WT.norms(self.source, i)
@@ -284,6 +306,8 @@ class Drafter:
 
         sites.append(EF.head_site(*WT.head_site(self.cfg.hidden_size)))
         norms.append(WT.final_norm(self.source))
+        sites.append(EF.head_site(*WT.head_site(self.cfg.hidden_size)))
+        norms.append(torch.ones(self.cfg.hidden_size))
         return sites, norms
 
     def _want(self) -> dict:
@@ -382,10 +406,76 @@ class Drafter:
         self.d_in = DI.DraftIn(self.model, table, ds.keep.kept, **({} if mask is None else {"mask": mask}))
         self.on = True
 
+    def attach_correction(self, correction, steps=None) -> None:
+        """WP7: the correction (fused/dfly2 correction.py Correction, built on this drafter's model behind D-in) in
+        every pass from here on: A and B behind Z, then ``steps`` correction steps (None: the block size's N,
+        Dfly2Config.num_speculative_tokens; the host may set ``steps`` before any pass: S = the widest block - 1)."""
+        assert self.d_in is not None and correction.dr is self, "the correction behind D-in: attach_in first"
+        self.correction = correction
+        self.steps = int(self.cfg.num_speculative_tokens if steps is None else steps)
+        assert 0 <= self.steps <= ROWS - 1, self.steps
+
+    def set_steps(self, steps: int) -> None:
+        """WP8 (``per_pass``): the correction steps of the next pass, S = (the widest block of its layout) - 1; 0: the
+        pass runs no section (R4)."""
+        steps = int(steps)
+        assert 0 <= steps <= ROWS - 1, steps
+        assert self.per_pass, "set_steps: Drafter.per_pass (the steps of a pass by its layout, WP8)"
+        self.steps = steps
+
+    def attach_serving(self, head="bf16", tables=None):
+        """WP8: the whole drafter on the device in the serving form, on the model this drafter was built in (bind /
+        build first; DecodeModel(dfly=True, walk=True) with the packs): the drafter's state with the keep on the
+        converted H'' (DraftState.attach: the snapshots' copies into the layers' programs), D-in on T', the
+        correction (A, B, the steps; the step head "bf16" or "bfp8"; G_h', U_h', D from the same load of the halves
+        as H''), and the pass in the form of spec 3.4 R4 (``per_pass``: the steps a pass by its layout, no section
+        in a pass of one-row blocks). Before the model's first pass (the warm-up compiles and captures its traces).
+        tables: {"gate", "up"} in place of the files' (tests). Returns (DraftState, Correction)."""
+        from models.experimental.hy4_preview.fused.dfly2 import correction as CO
+        from models.experimental.hy4_preview.fused.dfly2 import state as ST
+
+        model = self.model
+        assert model is not None and self.states is not None, "attach_serving: the drafter is built into its model"
+        assert (
+            model.walk and model.wpack is not None
+        ), "the drafter on the device: DecodeModel(walk=True) with the packs"
+        assert self.out, "the drafter's halves and tables: HY4_DFLY2_WEIGHTS (fused/dfly2 weights.py convert)"
+        halves = WT.load_halves(model.mesh, self.out, self._want())
+        ds = ST.DraftState(model, halves.pop("fusion_hidden"))
+        assert ds.attach() == list(self.paired), (self.paired, model.full)
+        self.attach_in(ds)
+        corr = CO.Correction(model, head=head, tables=tables, halves=halves)
+        self.attach_correction(corr, steps=0)
+        self.per_pass = True
+        logger.info(
+            f"HY4_DF8 the drafter on the device, serving form: state (snapshots of {list(self.paired)}, the keep), D-in, "
+            f"the correction (step head {head}); the pass as traces (spec 3.4 R4); L1 tensors a core "
+            f"{model.st.l1_bytes()} B"
+        )
+        return ds, corr
+
     @property
     def runs(self) -> bool:
-        """The next pass runs the section: armed by the host (WP5) or D-in on (WP6)."""
-        return self.armed is not None or (self.d_in is not None and self.on)
+        """The next pass runs the section: armed by the host (WP5) or D-in on (WP6); with ``per_pass`` only when the
+        pass has a block wider than one row (steps > 0, R4)."""
+        if self.armed is not None:
+            return True
+        return self.d_in is not None and self.on and (not self.per_pass or self.steps > 0)
+
+    def section_programs(self) -> list:
+        """WP8: the section's programs in front of the steps, in launch order: D-in, the draft layers, Z, A and B (the
+        trace "section" of a traced model; ``launch`` runs the same programs and the steps behind them)."""
+        assert self.d_in is not None, "the section as a trace of its own: D-in (attach_in)"
+        progs = self.d_in.programs() + self.programs()
+        if self.correction is not None:
+            progs = progs + self.correction.ab_programs()
+        return progs
+
+    def step_programs(self) -> list:
+        """WP8: ONE correction step's programs (the trace "step", replayed S times; every step is the same
+        programs)."""
+        assert self.correction is not None, "the steps: the correction (attach_correction)"
+        return self.correction.step_programs(0)
 
     def keep_programs(self) -> list:
         """WP6: the drafter's state behind the HEAD of EVERY decode pass (the keep's three programs; the snapshots are
@@ -460,6 +550,8 @@ class Drafter:
         progs = self.programs()
         if self.d_in is not None:
             progs = self.d_in.programs() + progs
+        if self.correction is not None:
+            progs = progs + self.correction.programs(self.steps)
         if after is None:
             _run(progs)
         else:

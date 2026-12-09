@@ -104,6 +104,13 @@ DRAFT = int(DRAFT) if DRAFT else None
 # stores of the stages restart on that grid (stage conv: A's second turn from 4,992 in ONE pass of 708 tokens, B's from
 # 9,472; stage sched: the scheduler takes the engine's grid)
 GRID = int(os.environ.get("HY4_BE_GRID", "0")) or None
+# HY4_BE_DFLY2: unset: no DFly2 drafter; "bf16" | "bfp8": the DFly2 form (PrefillDecodeModel(dfly=True)) with the
+# drafter on the device in the serving form (attach_drafter: its state, D-in, the correction with that step head, the
+# pass as traces; WP8), needs HY4_DM_WALK=1 HY4_DM_PACK=1 and the converted drafter (HY4_DFLY_SHARD,
+# HY4_DFLY2_WEIGHTS: the mechanical configuration on the preview, which the stage takes as a test); stage "blocks"
+# then runs the scheduler with blocks of up to 7 rows whose drafts the passes make, against the same requests
+# without blocks
+DFLY2 = os.environ.get("HY4_BE_DFLY2") or None
 CHUNK, FRAME = fr.PERIOD, fr.FRAME_TOKENS
 REF = 4  # pool frames the store does not manage: the references'
 
@@ -1127,7 +1134,13 @@ class Checked(Timed):
         rows = [r for b in blocks for r in b.rows]
         assert len(set(rows)) == len(rows) and 0 < len(rows) <= self.rows
         for b in blocks:
-            assert 1 <= len(b.rows) == 1 + len(b.drafts) <= self.max_block and b.start <= b.position
+            assert 1 <= len(b.rows) <= self.max_block and b.start <= b.position
+            # (the MTP form: the block's drafts are the host's; the DFly2 drafter on the device: none, the pass makes
+            # them, and a block wider than one row names its source row)
+            if self.drafts_on_device:
+                assert not b.drafts and (len(b.rows) == 1 or b.src >= 0), b
+            else:
+                assert len(b.rows) == 1 + len(b.drafts), b
             frames = self.frames_now[b.rows[0]]
             assert frames and b.position + len(b.rows) <= len(frames) * FRAME, (b, frames)
             for row in b.rows:  # every row of the block: the conversation's frames, on the device too
@@ -1287,10 +1300,14 @@ def blocks(model, label):
     prompts, wants = [new(n) for n in (300, 5000, 9000, 4100, 4200, 700)], [48, 40, 33, 20, 64, 5]
     tails, burst = [new(600), new(600)], [new(4100 + 10 * i) for i in range(10)]
     runs = {}
+    # (the DFly2 drafter on the device, HY4_BE_DFLY2: acceptance by depth up to six drafts for the row rule, the
+    # drafter's cost terms; the scheduler takes Block.src from the engine's drafts_on_device)
+    dfly = DFLY2 is not None
     for name, block_max in (("plain", 1), ("blocks", model.max_block)):
         eng = Checked(model)
         eng.pool_frames = POOL - REF
-        cfg = ServeConfig.load(policy="ratio", policy_k=3, queue="fifo", block_max=block_max, block_rule="short")
+        cfg = ServeConfig.load(policy="ratio", policy_k=3, queue="fifo", block_max=block_max, block_rule="short",
+                               **(dict(accept="dfly2_mid", dfly2=True) if dfly else {}))  # fmt: skip
         sched = Scheduler(cfg, eng)
         assert sched.block_max == block_max
         client, result = Client(sched), {}
@@ -1335,6 +1352,10 @@ def blocks(model, label):
         stats = sched.stats()
         result.update(stats=stats, calls=eng.summary(), seconds=time.perf_counter() - t0)
         runs[name] = result
+        if dfly:  # (the walk's passes by kind: host-written, of them with DRAFT rows, the device's, with a section)
+            result["walk"] = eng.walk_stats()
+            assert not result["walk"].get("mismatch") and not result["walk"].get("ahead_writes"), result["walk"]
+            logger.info(f"HY4_BE {label} blocks [{name}, the DFly2 drafter on the device]: walk {result['walk']}")
         tokens = sum(len(o) for o in result["out"])
         logger.info(
             f"HY4_BE {label} blocks [{name}: block_max {block_max}]: {len(result['out'])} requests, {tokens} tokens in "
@@ -1344,7 +1365,7 @@ def blocks(model, label):
             f"{stats['table_writes']}; operations {result['calls']}; {result['seconds']:.0f} s"
         )
     dm = model.dm
-    if getattr(dm, "wpack", None) is not None and not is_mock():
+    if getattr(dm, "wpack", None) is not None and not is_mock() and not dm.dfly:
         # HY4_DM_PACK: the kernels wrote and read the packs' slots where the host expects them: the id pack holds
         # token ids in rows 0, 8, 16, 24 (the HEAD's, the draft head's, the steps') and nothing between; the page
         # pack's step pages (rows 0, 8, 16) carry the chips' own pass counts, the rows between the slots are zero
@@ -1988,6 +2009,13 @@ def test_board_engine(mesh_device):
             label = label[:-1] + ", the stack's MTP level ON (the layer's entries of the prompt)]"
     if GRID is not None:
         label = label[:-1] + f", prefill grid {GRID}]"
+    dfly_kw = {}
+    if DFLY2 is not None:  # (the DFly2 drafter on the device, WP8)
+        from models.experimental.hy4_preview.fused.dfly2 import section as SE
+
+        assert DRAFT is None, "HY4_BE_DFLY2 or HY4_BE_DRAFT"
+        dfly_kw = dict(dfly=True, drafter=SE.Drafter(), attach_drafter=DFLY2)
+        label = label[:-1] + f", the DFly2 drafter on the device (step head {DFLY2})]"
     if os.environ.get("HY4_KEY_SLOTS"):  # (PrefillDecodeModel(key_slots=): the key store sized by the pool)
         label = label[:-1] + f", key_slots={os.environ['HY4_KEY_SLOTS']}]"
     t0 = time.perf_counter()
@@ -2003,10 +2031,11 @@ def test_board_engine(mesh_device):
         shared_layers=() if is_mock() else SHARED,
         pool_frames=POOL,
         draft_steps=DRAFT,
-        shard_tables=os.environ.get("HY4_BE_SHARD_TABLES", "0") == "1",  # (the two token tables sharded by token id)
+        shard_tables=os.environ.get("HY4_BE_SHARD_TABLES", "0") == "1" or bool(dfly_kw),  # (the token tables by id)
         zero_pool=os.environ.get("HY4_BE_ZERO_POOL", "1") != "0",  # (0: the fault of stage "fresh", for its test only)
         prefill_grid=GRID,
         prefill_overlap={"": None, "0": False, "1": True}[os.environ.get("HY4_BE_OVERLAP", "")],
+        **dfly_kw,
     )
     logger.info(f"HY4_BE {label}: built in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(mesh)}")
     try:

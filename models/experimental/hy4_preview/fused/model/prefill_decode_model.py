@@ -85,6 +85,12 @@ TRACE_REGION_TWO = 320 << 20
 TRACE_STACK_FUSED = 64 << 20
 TRACE_REST = 16 << 20
 TRACE_DECODE_MB = 8  # what the build's check keeps for the decode side's captures (4 MB measured)
+# ... with the DFly2 drafter on the device (attach_drafter, R4; WP8): five decode captures (section, step, verify4,
+# verify2 at the warm-up; verify2_nostate on demand, time_pass(state=False)). NOT MEASURED (the mock captures
+# nothing): three verify forms of about the plain step's 4 MB each, the section (D-in, five draft layers, Z) and the
+# step about 2 MB more. Set it from the first board build's "trace region with every capture" line (HY4_PDM ...)
+# less the stack's captures, plus 4 MB for verify2_nostate (captured only by time_pass).
+TRACE_DECODE_R4_MB = 20
 LATENT_SCALE = 1.0430  # (fused/README.md "Accuracy": the stack's truncating pack)
 # The decode model's append for each way the prefill stack's pack rounds the FP8 latent (append, latent_scale): a
 # stored row does not say how it was rounded, so the rows a prompt brings and the rows decode appends must be
@@ -132,9 +138,11 @@ DRAFT_MB = 1700
 # on the mock, Drafter.dram_added (HY4_DF5 lines): 70 MiB for 3 draft layers (6-layer backbone), so about 117 MiB for
 # five; asked for with some room. WP6: D-in's fusion table T' (46 MiB a chip, sharded by token id) and its constants,
 # attached behind the build (Drafter.attach_in, inside PrefillDecodeModel.on_decode_built so that it lies in this
-# range; not in Drafter.dram_added): 117 + 46 = 163 MiB at five draft layers. WP7 adds its two tables (93 MiB) and
-# pages.
-DRAFTER_MB = 192
+# range; not in Drafter.dram_added): 117 + 46 = 163 MiB at five draft layers. WP7 (fused/dfly2 correction.py,
+# attached in the same place): the tables TG and TU (93 MiB a chip, sharded by token id) and their constants, the
+# halves G_h', U_h', D (3.8 MiB), A, B, the steps' site-table entry (3 MiB) and pages: 163 + 100 = 263 MiB; a BFP8
+# step head (Correction(head="bfp8")) 25 MiB more: 288 MiB. Asked for with some room.
+DRAFTER_MB = 320
 # shard_tables=True: the embedding table and the draft form's token table held once on the mesh, by token id (46 MB a
 # chip each in place of 1,417; fused/model DecodeModel(shard_tables=True)): what the decode range then needs less,
 # MiB a chip, a table
@@ -255,6 +263,7 @@ class PrefillDecodeModel:
         dfly=False,
         latent_eps=None,
         drafter=None,
+        attach_drafter=None,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -338,7 +347,12 @@ class PrefillDecodeModel:
         latent_eps=1e-5 is refused until the stack has Hy4's value (#68938).
         drafter (dfly only): the DFly2 draft section in the decode model (DecodeModel(drafter=); fused/dfly2
         section.py); its draft layers' eps is the drafter's own, not checked against the stack's (spec 4.3). The
-        decode range is then DRAFTER_MB larger (with reserve_gb None or "use")."""
+        decode range is then DRAFTER_MB larger (with reserve_gb None or "use").
+        attach_drafter (with drafter; WP8): "bf16" | "bfp8": the whole drafter on the device in the serving form,
+        attached inside the decode range before the warm-up (Drafter.attach_serving: the drafter's state, D-in, the
+        correction with that step head, the pass as the traces of spec 3.4 R4); needs the walk (HY4_DM_WALK=1).
+        The warm-up then compiles and captures the four traces (section, step, verify4, verify2). None: as before
+        (a test attaches what it needs through on_decode_built)."""
         assert drafter is None or dfly, "a draft section: dfly=True"
         t0 = time.perf_counter()
         if prefill_grid is not None:  # (the class default: the stripe period)
@@ -583,7 +597,10 @@ class PrefillDecodeModel:
                 trace_first = trace_region_mb(mesh_device)  # (the first stack's trace, the only one so far)
                 for i, (stack, work) in enumerate(zip(self.stacks[1:], self.work_reserves), start=1):
                     # A trace that does not fit its region is a fatal error at the capture's end: refused here.
-                    self._trace_room(trace_first, trace_region_mb(mesh_device), len(self.stacks) - i, i)
+                    self._trace_room(
+                        trace_first, trace_region_mb(mesh_device), len(self.stacks) - i, i,
+                        TRACE_DECODE_R4_MB if attach_drafter is not None else TRACE_DECODE_MB,
+                    )  # fmt: skip
                     # A capture that runs out of DRAM leaves the trace open and the board down (2026-11-26 00:06;
                     # 2026-11-30 18:33, rung R1: a 4,096-row second stack in a range sized by the PASS's work area,
                     # 656 MB against the 672 MB a capture took). So the range is held against what the first
@@ -674,13 +691,25 @@ class PrefillDecodeModel:
                     f"the draft section takes {drafter.dram_added >> 20} MiB of DRAM a chip, the decode range has "
                     f"DRAFTER_MB = {DRAFTER_MB} for it"
                 )
+            if attach_drafter is not None:
+                assert drafter is not None and dm.walk, "attach_drafter: a drafter and the walk (HY4_DM_WALK=1)"
+                drafter.attach_serving(head=attach_drafter)
             if self.on_decode_built is not None:
                 self.on_decode_built(self)
             if self.draft_steps is not None:
                 self._make_draft()
-            # the warm-up inside the range: pass 1 compiles the step; the restore program; pass 2 is the step's capture
+            # the warm-up inside the range: pass 1 compiles the step; the restore program; pass 2 is the step's capture.
+            # The pass in the form of R4 (WP8: a drafter whose steps follow the layout): two passes compile its forms
+            # (a plain pass with one step: the section, the step and the verify behind them; one with none: the verify
+            # alone) and two capture them
+            r4 = bool(getattr(dm, "_r4", False))
+            if r4:
+                dm.warm_section(1)
             dm.step([0] * ROWS, [0] * ROWS)
-            self._mark_per_step([0] * ROWS, [1] * ROWS)
+            if r4:
+                dm.warm_section(0)
+                dm.step([0] * ROWS, [1] * ROWS)
+            self._mark_per_step([0] * ROWS, [1 + r4] * ROWS)
             if self.pooled:  # (the frame tables: written again after every prefill pass, not the restore's)
                 dm.st.hw.mark_per_step(*dm.table_tensors())
             # (the MLP half's live-row word: the host writes it when the set of active rows changes; kept out of the
@@ -692,7 +721,13 @@ class PrefillDecodeModel:
             if not is_mock():
                 self.restore_trace, _ = tracing.capture(mesh_device, self.restore.launch, "the restore")
                 ttnn.synchronize_device(mesh_device)
-            dm.step([0] * ROWS, [1] * ROWS)
+            if r4:
+                dm.warm_section(1)
+                dm.step([0] * ROWS, [2] * ROWS)
+                dm.warm_section(0)
+                dm.step([0] * ROWS, [3] * ROWS)
+            else:
+                dm.step([0] * ROWS, [1] * ROWS)
             if self.pooled:
                 self._make_copies()
                 dm.set_tables([None] * ROWS)  # (no row has a conversation: every table unmapped)
@@ -1165,21 +1200,21 @@ class PrefillDecodeModel:
         self.dm._rows_mask = None  # (and over the live-row word: written again with the next pass's inputs)
 
     @staticmethod
-    def _trace_room(first, now, captures: int, i: int) -> None:
+    def _trace_room(first, now, captures: int, i: int, decode_mb: int = TRACE_DECODE_MB) -> None:
         """Refuse (AssertionError) the capture of prefill stack ``i`` when the trace region cannot hold it and the
         ``captures`` - 1 stack captures after it: every stack's trace is the same programs, so each is taken as
         the first one's (``first`` = (used, size) after it, ``now`` = (used, size) now, MB a chip; the later ones
-        measured smaller: 133.8 against 141.0 MB, fused 46.1 against 51.0), with TRACE_DECODE_MB for the decode
-        side's captures. The two-stack form of record (320 MB, the default programs: 141 + 134 + 4) passes it.
+        measured smaller: 133.8 against 141.0 MB, fused 46.1 against 51.0), with ``decode_mb`` for the decode
+        side's captures (TRACE_DECODE_MB; TRACE_DECODE_R4_MB with the drafter on the device). The two-stack form of record (320 MB, the default programs: 141 + 134 + 4) passes it.
         None (the device does not say): no check."""
         if first is None or now is None:
             return
         a_stack = first[0] + 1
-        need = captures * a_stack + TRACE_DECODE_MB
+        need = captures * a_stack + decode_mb
         assert now[1] - now[0] >= need, (
             f"prefill stack {i}: the trace region has {now[1] - now[0]} MB a chip free ({now[0]} of {now[1]} used) and "
             f"{captures} stack capture(s) of about {a_stack} MB (the first stack's took {first[0]}) and the decode "
-            f"side's {TRACE_DECODE_MB} MB are still to come: {need} MB are asked for; open the mesh with a larger "
+            f"side's {decode_mb} MB are still to come: {need} MB are asked for; open the mesh with a larger "
             f"trace region (trace_region_bytes())"
         )
 

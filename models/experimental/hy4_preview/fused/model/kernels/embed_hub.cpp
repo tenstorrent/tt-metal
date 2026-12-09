@@ -81,6 +81,10 @@
 //     positions go to FED, to the walk page's first 64 B and out in the 64-B broadcast. No forced page, no sources,
 //     NO STEP KERNEL and no page write on the chips: the pass's positions, RoPE tiles and contexts are those form 3's
 //     step kernel made in front of the draft section (the step page's counter advances once a pass, in form 3).
+//   == 5 (a correction step's gather of a token table TG or TU, WP7; fused/dfly2/correction.py): no walk. The root
+//     reads FED (slot 1, as form 3 left it) and the DRAFT page (as the step before left it) and broadcasts the 8 PREV
+//     ids (kernels/dfly_in.hpp prev5: row r takes the token row r - 1 runs; row 0 token 0) in the 64-B broadcast. No
+//     page write on the root or on the chips, no step kernel (form 4's landing).
 
 #include <cstdint>
 
@@ -162,8 +166,9 @@ void kernel_main() {
         const auto walk_page = TensorAccessor(ids_args, walk_addr, WALK);
         noc_async_read(walk_page.get_noc_addr(0), scratch + 6 * IDS, WALK);
 #endif
-#if HY4_IN_WALK == 4
+#if HY4_IN_WALK == 4 || HY4_IN_WALK == 5
         // scratch: [ids | forced | the tokens | positions the rows run | the DRAFT page | FED as form 3 left it]
+        // (form 5: [ids | forced | the prev ids | the DRAFT page | FED])
         constexpr uint32_t WALK = 128;
         const uint32_t ids_addr = get_arg_val<uint32_t>(5);
         const auto walk_page = TensorAccessor(ids_args, get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 0), WALK);
@@ -261,6 +266,14 @@ void kernel_main() {
             hy4w::feed4(w + 64, w + 48, vocab, w + 32);
             noc_async_write(scratch + 2 * IDS, walk_page.get_noc_addr(0), IDS);
             noc_async_write(scratch + 2 * IDS, TensorAccessor(ids_args, ids_addr + 1 * IDS, IDS).get_noc_addr(0), IDS);
+        }
+#elif HY4_IN_WALK == 5
+        {
+            (void)words;
+            (void)walk_page;
+            (void)ids_addr;
+            volatile uint32_t* w = reinterpret_cast<volatile uint32_t*>(scratch);
+            hy4w::prev5(w + 64, w + 48, vocab, w + 32);
         }
 #elif HY4_IN_WALK
         {
@@ -379,7 +392,7 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(hubq & 0xFFFF, hubq >> 16, get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 5)), 1);
             noc_async_atomic_barrier();
         }
-#elif HY4_IN_WALK == 4
+#elif HY4_IN_WALK == 4 || HY4_IN_WALK == 5
         // (no page write and no step kernel: the pass's positions are the ones form 3's hubs wrote)
 #elif HY4_IN_WALK
         // the pass's positions (the landing's words 8 .. 15) into the chip's step page and the draft steps' pages,

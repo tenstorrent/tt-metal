@@ -613,6 +613,138 @@ class IhcSite:
         descriptor = ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, semaphores=[], cbs=cbs)
         return [t.io if isinstance(t, View) else t for t in io], descriptor
 
+    def _rs_named(self, f_dtype, wait_limit=0) -> list:
+        """The named compile-time arguments of the standalone programs of the DFly2 drafter (RS-scale, corr): every
+        name the kernel's namespace reads."""
+        b = self.cb_base
+        return [
+            ("cb_x", b + CB_X),
+            ("cb_xmm", b + CB_XMM),
+            ("cb_w", b + CB_W),
+            ("cb_f", b + CB_F),
+            ("cb_coef", b + CB_COEF),
+            ("cb_const", b + CB_CONST),
+            ("cb_xchg", b + CB_XCHG),
+            ("cb_xchg2", b + CB_XCHG2),
+            ("cb_xout", b + CB_COEF_OUT),
+            ("cb_y", b + CB_Y),
+            ("cb_part", b + CB_PART),
+            ("cb_coef_out", b + CB_COEF_OUT),
+            ("cb_stat", b + CB_STAT),
+            ("cb_dbg", b + CB_DBG),
+            ("cb_coef2", b + CB_COEF2),
+            ("num_cores", self.K),
+            ("x_pages", self.px),
+            ("do_post", 0),
+            ("do_pre", 0),
+            ("probe", 0),
+            ("f_fp32", int(f_dtype == ttnn.float32)),
+            ("sem_part", self.sem_base),
+            ("sem_stat", self.sem_base + 1),
+            ("sem_coef", self.sem_base + 2),
+            ("root_exchange", int(self.root_exchange)),
+            ("stop_after", 0),
+            ("debug", 0),
+            ("block_unpack", int(self.block_unpack)),
+            ("low_unpack", int(self.low_unpack)),
+            ("mm32", int(self.mm32)),
+            ("site_dram", 0),
+            ("sfpu_proj", int(self.sfpu_proj)),
+            ("empty_program", 0),
+            ("norm_out", 0),
+            ("gamma_dram", 0),
+            ("cb_stat_in", b + CB_STAT_IN),
+            ("cb_gamma", b + CB_GAMMA),
+            ("cb_xn", b + CB_XN),
+            ("norm_wait_limit", int(wait_limit)),
+            ("fetch2", 0),
+            ("stream_table", 0),
+            ("prefetch", 0),
+        ]
+
+    def corr_program(self, tg, f, a, b_rows, handover: dict):
+        """(io tensors, ProgramDescriptor) of the DFly2 drafter's correction stage (kernels/ihc_site.cpp HY4_IHC_CORR;
+        spec hy4_specs/dfly2_device_spec.md 3.4 row "step", WP7): on every site core, its rows pages of
+        m = silu(TG + A) * (TU + B), fp32 in the SFPU, handed as BF16 to the chip's sender core as the norm_out
+        hand-over does (core k's shard at ``staging + k * shard``; site core 0 makes the broadcast's op ready once
+        all K shards are there).
+            tg      the TG rows: a BF16 View of the site's rows layout (a spread left them there)
+            f       the TU rows: the site's F (BF16)
+            a, b    the A and B rows: interleaved DRAM tensors of rows pages (rows_dram, BF16: RS-scale's outputs)
+            handover  {"sender": NoC x | y << 16, "staging", "ready", "ready_bit", "gather", "status", "wait_limit"}
+        Nothing of the site's streams, coefficient or statistic pages is read or written."""
+        assert not self.low_unpack, "corr: DEST slots 4 .. 7 straight from the unpacker"
+        b = self.cb_base
+        cb_f, cb_tg, cb_a, cb_b, cb_xn = b + CB_F, b + CB_Y, b + CB_W, b + CB_CONST, b + CB_XN
+        for t in (tg, f, a, b_rows):
+            assert t.dtype == ttnn.bfloat16, t.dtype
+        page = 32 * 32 * 2
+        assert self.py * page == self.py * 2048
+
+        def program_cb(index):
+            fmt = ttnn.CBFormatDescriptor(
+                buffer_index=index,
+                data_format=ttnn.bfloat16,
+                page_size=page,
+                tile=ttnn.TileDescriptor(ttnn.Tile([32, 32])),
+            )
+            return ttnn.CBDescriptor(total_size=self.py * page, core_ranges=self.grid, format_descriptors=[fmt])
+
+        cbs = [
+            self._cb(cb_f, f, dtype=ttnn.bfloat16),
+            self._cb(cb_tg, tg, dtype=ttnn.bfloat16),
+            program_cb(cb_a),
+            program_cb(cb_b),
+            program_cb(cb_xn),
+        ]
+        io = [f, tg, a, b_rows]
+        ct = self._rs_named(ttnn.bfloat16, handover["wait_limit"])
+        config = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=True,
+        )
+        config.unpack_to_dest_mode = [ttnn.UnpackToDestMode.Default] * 64
+        shard = self.py * 2048
+        root = self.noc[0]
+        per_core = PerCoreRuntimeArgsDescriptor(
+            ncrisc_args=[
+                (c, [int(a.buffer_address()), int(b_rows.buffer_address()), k * self.py])
+                for k, c in enumerate(self.cores)
+            ],
+            brisc_args=[
+                (
+                    c,
+                    [
+                        k,
+                        int(handover["sender"]),
+                        int(handover["staging"]) + k * shard,
+                        int(handover["ready"]),
+                        int(handover["ready_bit"]),
+                        int(handover["gather"]),
+                        int(handover["status"]),
+                        root.x | (root.y << 16),
+                    ],
+                )
+                for k, c in enumerate(self.cores)
+            ],
+            trisc_args=[(c, [int(k == 0)]) for k, c in enumerate(self.cores)],
+        )
+        kernel = UnifiedKernelDescriptor(
+            kernel_source=KERNEL,
+            core_ranges=self.grid,
+            ncrisc_compile_time_args=list(ttnn.TensorAccessorArgs(a).get_compile_time_args()),
+            ncrisc_named_compile_time_args=ct,
+            brisc_named_compile_time_args=ct,
+            trisc_named_compile_time_args=ct,
+            trisc_compute_config=config,
+            per_core_runtime_args_descriptor=per_core,
+            defines=[("HY4_IHC_CORR", str(page))],
+        )
+        descriptor = ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, semaphores=[], cbs=cbs)
+        return [t.io if isinstance(t, View) else t for t in io], descriptor
+
     def rs_scale(self, f, out):
         """Run RS-scale (rs_scale_program) alone; returns ``out``."""
         _run(*self.rs_scale_program(f, out))

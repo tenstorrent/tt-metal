@@ -15,10 +15,11 @@ only: no ttnn, nothing on a device.
         place of form 2: the same committed text; every pass's pages recorded, and on each the starts are the
         block's first row's position and a first row has start == position
   test_kernel_header              kernels/dfly_in.hpp compiled on the host (host_dfly_in.cpp) == the two functions
-        on the recorded and the random pages, word for word (ids outside the table, both forced bits, broken
+        (and form 5's prev5 == walk.py dfly_prev, WP7) on the recorded and the random pages, word for word (ids outside the table, both forced bits, broken
         wiring words, sticky pages, idle rows, NONE sources)
   test_embed_hub_text_unchanged   embed_hub.cpp preprocessed with HY4_IN_WALK off, == 1 and == 2 is the text of the
         commit before WP6 (the preview's form and the DFly2 form without a draft section compile what they compiled)
+  test_embed_hub_text_unchanged_by_form_5   (WP7) off and forms 1 .. 4 preprocess to the board-proven WP6 commit's text
 
 Lines start with HY4_DF6.
 """
@@ -193,6 +194,9 @@ def test_kernel_header(host_dfly_in):
         want.append([int(clear)] + bcast + fed3 + src16)
         lines.append(" ".join(str(int(v) & 0xFFFFFFFF) for v in [4, VOCAB] + list(fed3) + list(drafts[:8])))
         want.append(fed4)
+        # (form 5, WP7: a correction step's prev ids on the same FED page)
+        lines.append(" ".join(str(int(v) & 0xFFFFFFFF) for v in [5, VOCAB] + list(fed3) + list(drafts[:8])))
+        want.append(W.dfly_prev(fed3, drafts, VOCAB))
     # bearer:disable python_lang_os_command_injection
     out = subprocess.run([str(host_dfly_in)], input="\n".join(lines) + "\n", capture_output=True, text=True, check=True)
     got = [[int(v) for v in line.split()] for line in out.stdout.strip().split("\n")]
@@ -213,14 +217,15 @@ def preprocessed(text, defines):
     return subprocess.run(args, input=INCLUDE.sub("", text), capture_output=True, text=True, check=True).stdout
 
 
-def committed(path: Path):
+def committed(path: Path, base=None):
+    base = BASE if base is None else base
     try:
         root = subprocess.run(
             ["git", "-C", str(path.parent), "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True
         ).stdout.strip()
         rel = path.resolve().relative_to(root)
         return subprocess.run(
-            ["git", "-C", root, "show", f"{BASE}:{rel}"], capture_output=True, text=True, check=True
+            ["git", "-C", root, "show", f"{base}:{rel}"], capture_output=True, text=True, check=True
         ).stdout
     except (OSError, subprocess.CalledProcessError, ValueError):
         return None
@@ -237,3 +242,20 @@ def test_embed_hub_text_unchanged(walk):
     assert now == preprocessed(head, defines)
     for form in (3, 4):  # (the new forms are new text)
         assert preprocessed(path.read_text(), {"HY4_IN_WALK": form, "HY4_IN_WALK_ARGS": 21}) != now
+
+
+BASE_WP6 = os.environ.get("HY4_DF7_BASE", "65cf6aab083")  # the board-proven WP6 (forms 3 and 4), before WP7's form 5
+
+
+@pytest.mark.parametrize("walk", [None, 1, 2, 3, 4])
+def test_embed_hub_text_unchanged_by_form_5(walk):
+    """WP7 adds form 5 (a correction step's prev gather): every form before it preprocesses to the text of the
+    board-proven WP6 commit, forms 3 and 4 included."""
+    path = KERNELS / "embed_hub.cpp"
+    head = committed(path, BASE_WP6)
+    if head is None:
+        pytest.skip("no git checkout to compare with")
+    defines = {} if walk is None else {"HY4_IN_WALK": walk, "HY4_IN_WALK_ARGS": 21}
+    now = preprocessed(path.read_text(), defines)
+    assert now == preprocessed(head, defines)
+    assert preprocessed(path.read_text(), {"HY4_IN_WALK": 5, "HY4_IN_WALK_ARGS": 21}) != now

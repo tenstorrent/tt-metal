@@ -18,6 +18,11 @@
 //     sticky), else 0.
 //   feed4 (form 4, the verify's IN behind the draft section): FED as form 3 left it -> the 16 words the rows run: a
 //     word with bit 30 becomes the DRAFT page's word r; an id outside the table 0; the positions as they are.
+//   prev5 (form 5, the gathers of a correction step of the draft section, WP7; walk.py ``dfly_prev``): the PREV
+//     wiring of spec 3.4 ("Steps over all rows at once"): row r's prev is the token row r - 1 runs, as feed4 completes
+//     it from FED and the DRAFT page as the step before left it (a TOKEN row's token, a DRAFT row's draft); row 0: 0
+//     (its step output is never fed); an id outside the table 0. Words 8 .. 15: 0 (no positions: the 64-B broadcast of
+//     table ids only).
 //
 // The inputs are read in full before any output word is written, and no output aliases an input.
 
@@ -120,6 +125,23 @@ inline void feed4(
         }
         out[r] = token;
         out[ROWS + r] = fed[ROWS + r];
+    }
+}
+
+// fed: the FED page as form 3 left it (16 words); drafts: the DRAFT page (8 words); out: 16 words.
+inline void prev5(
+    const volatile uint32_t* fed, const volatile uint32_t* drafts, uint32_t vocab, volatile uint32_t* out) {
+    out[0] = 0;
+    for (uint32_t r = 1; r < ROWS; ++r) {
+        const uint32_t w = fed[r - 1];
+        uint32_t token = (w & DRAFT) ? drafts[r - 1] : w;
+        if (token >= vocab) {
+            token = 0;
+        }
+        out[r] = token;
+    }
+    for (uint32_t r = ROWS; r < 2 * ROWS; ++r) {
+        out[r] = 0;
     }
 }
 

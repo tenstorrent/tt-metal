@@ -22,6 +22,12 @@ HY4_RING_FORM   plain   DecodeModel as it is (no frame tables)
                         HY4_DFLY_SHARD and HY4_DFLY2_WEIGHTS. The 78-layer pass made from it has the copies behind
                         the paired layers 61, 65, 69, 73, 77 only. On the draft ring (state.worker_l1()); the
                         replay also reports the default ring (DEFAULT_RING), the serving form's.
+                dfly2s  the DFly2 pass as WP6 / WP7 build it: DecodeModel(tables=True, dfly=True, walk=True,
+                        shard_tables) with the draft section, the drafter's state, D-in (its four programs and the
+                        verify's IN in the feed form) and the correction (fused/dfly2 correction.py: A, B and
+                        HY4_DF7_STEPS steps, default 6, each with its step head); needs the conversion's halves and
+                        tables. The 78-layer pass made from it: D-in, the five draft layers, Z, the correction, then
+                        the verify as above. On the draft ring; the default ring reported too.
 HY4_RING_SHARDED=1      the embedding table (and the draft form's token table) sharded by token id (shard_tables)
 HY4_RING_EXTRA=<bytes>  the ring's extra bytes (default: the model's, 16,384); HY4_SPEC_LAYERS (6), HY4_SPEC_SPLIT
 Lines start with HY4_G50D.
@@ -93,7 +99,7 @@ def buffers(desc, mesh_shape):
 @pytest.mark.timeout(0)
 def test_draft_ring(monkeypatch):
     assert is_mock(), "mock only: HY4_MOCK=1"
-    extra = DM.ring_worker_l1(FORM in ("draft", "dfly2"))
+    extra = DM.ring_worker_l1(FORM in ("draft", "dfly2", "dfly2s"))
     ring = DEFAULT_RING + (RL.DEFAULT_WORKER_L1 - extra)
     cache = RL.Cache()
     seen = []  # (name, structure, non-binary bytes, binary bytes, buffers)
@@ -136,6 +142,12 @@ def test_draft_ring(monkeypatch):
         from models.experimental.hy4_preview.fused.dfly2 import section as SE
 
         kwargs.update(tables=True, dfly=True, feed=False, trace=False, drafter=SE.Drafter(), dfly_state=True)
+    elif FORM == "dfly2s":
+        from models.experimental.hy4_preview.fused.dfly2 import section as SE
+
+        monkeypatch.setenv("HY4_DM_PACK", "1")
+        kwargs.update(tables=True, dfly=True, walk=True, trace=False, drafter=SE.Drafter(), dfly_state=True)
+        kwargs["shard_tables"] = True
     model = DM.DecodeModel.open(**kwargs)
     ds = None
     try:
@@ -148,6 +160,16 @@ def test_draft_ring(monkeypatch):
             ds = S.DraftState(model, stream, layers=model.drafter.paired)
             assert ds.attach() == list(model.drafter.paired)
             model.drafter.arm(torch.zeros(ROWS, 6144), [0] * ROWS, [0] * ROWS)
+        if FORM == "dfly2s":
+            from models.experimental.hy4_preview.fused.dfly2 import correction as CO
+            from models.experimental.hy4_preview.fused.dfly2 import state as S
+            from models.experimental.hy4_preview.fused.dfly2.tests.test_state_board import fusion_half
+
+            stream, _ = fusion_half(model.mesh)
+            ds = S.DraftState(model, stream, layers=model.drafter.paired)
+            assert ds.attach() == list(model.drafter.paired)
+            model.drafter.attach_in(ds)
+            model.drafter.attach_correction(CO.Correction(model), steps=int(os.environ.get("HY4_DF7_STEPS", "6")))
         if FORM == "draft":
             from models.experimental.hy4_preview.fused.mtp import block_input as BI
 
@@ -161,7 +183,7 @@ def test_draft_ring(monkeypatch):
         state["on"] = True
         model._inputs([1] * ROWS, [0] * ROWS)
         model._launch()
-        if ds is not None:
+        if ds is not None and FORM == "dfly2":  # (dfly2s: the keep is in _launch behind the HEAD)
             ds.keep.launch()
         state["on"] = False
         # the pass's launches by name, in the order _launch queues them
@@ -169,6 +191,11 @@ def test_draft_ring(monkeypatch):
         names = [f"IN{'ab'[i] if ins == 2 else ''}" for i in range(ins)] + [n for n, _, _ in model.programs] + ["HEAD"]
         if FORM == "dfly2":
             names = [n for n, _, _ in model.drafter.programs()] + names + [n for n, _, _ in ds.programs()]
+        if FORM == "dfly2s":
+            dr = model.drafter
+            front = [n for n, _, _ in dr.d_in.programs()] + [n for n, _, _ in dr.programs()]
+            front += [n for n, _, _ in dr.correction.programs(dr.steps)]
+            names = front + names + [n for n, _, _ in ds.programs()]
         if FORM == "draft":
             tins = 2 if getattr(model.draft_block.tin, "sharded", False) else 1
             tail = lambda tag: (
@@ -231,11 +258,18 @@ def test_draft_ring(monkeypatch):
     if LAYERS != 78:
         ins = [i for i, n in enumerate(names) if n.startswith("IN")]
         section = list(range(ins[0]))  # (the DFly2 draft section in front of IN; none in the other forms)
+        pre = post = []
         if section:  # (the 78-layer model has five draft layers: layers 1 .. 4 as this depth's draft layer 1)
             d0 = [i for i in section if names[i].endswith("[d0]")]
             d1 = [i for i in section if names[i].endswith("[d1]")]
-            assert d0 and d1 and names[section[-1]] == "z", [names[i] for i in section]
-            section = d0 + d1 * 4 + [section[-1]]
+            z = names.index("z")
+            # (dfly2s: D-in in front of the layers, the correction behind Z; both as they are)
+            pre = [i for i in section if i < min(d0)]
+            post = [i for i in section if i > z]
+            assert d0 and d1 and z in section and all(names[i].startswith("d_in_") for i in pre), [
+                names[i] for i in section
+            ]
+            section = pre + d0 + d1 * 4 + [z] + post
         of_layer = lambda k: [i for i, n in enumerate(names) if n.endswith(f"[{k}]")]
         full78 = [n for n in range(78) if DM.PP.is_full(n)]
         kinds = {"first": of_layer(0), "full": of_layer(1), "shared": of_layer(2)}
@@ -252,9 +286,9 @@ def test_draft_ring(monkeypatch):
         order = section + list(ins) + kinds["first"]
         long_names = [names[i] for i in order]
         if section:  # (the repeated draft layer's programs named d1 .. d4)
-            k = len([i for i in section if names[i].endswith("[d0]")])
+            k = len(pre) + len([i for i in section if names[i].endswith("[d0]")])
             per = len([i for i in range(ins[0]) if names[i].endswith("[d1]")])
-            for j in range(k, len(section) - 1):
+            for j in range(k, len(section) - 1 - len(post)):
                 long_names[j] = names[section[j]].split("[")[0] + f"[d{1 + (j - k) // per}]"
         for n in range(1, 78):
             idx = kinds[("full" if n in PAIRED else "full_plain") if n in full78 else "shared"]

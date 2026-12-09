@@ -5,6 +5,7 @@
 // kernel's own header. Reads cases of whitespace-separated uint32 words and prints the outputs, one case a line:
 //   "3 vocab mask ids[8] forced[9] hsrc[8] page[32]"  ->  "clear bcast[32] fed[16] src16[16]"
 //   "4 vocab fed[16] drafts[8]"                       ->  "out[16]"
+//   "5 vocab fed[16] drafts[8]"                       ->  "out[16]"   (prev5: a correction step's prev ids, WP7)
 // (model/tests/test_dfly_in_host.py compares them with fused/model/walk.py dfly_in_walk / dfly_in_feed.)
 
 #include <cstdint>
@@ -54,6 +55,14 @@ int main() {
                 return 1;
             }
             hy4w::feed4(fed, drafts, vocab[0], out);
+            print(out, 16);
+            std::printf("\n");
+        } else if (form == 5) {
+            uint32_t vocab[1], fed[16], drafts[8], out[16];
+            if (!read(vocab, 1) || !read(fed, 16) || !read(drafts, 8)) {
+                return 1;
+            }
+            hy4w::prev5(fed, drafts, vocab[0], out);
             print(out, 16);
             std::printf("\n");
         } else {

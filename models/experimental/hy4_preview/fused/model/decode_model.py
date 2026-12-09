@@ -471,6 +471,7 @@ class DecodeModel:
                 self.wpack.content[1] = lambda: self._draft_page
                 self.wpack.content[2] = lambda: self._walk_source
                 self._dfly_pass = None  # the last pass as the host knows it: (tokens, positions, kinds, src)
+                self._ran_fed = None  # the read pack's fed page of the last pass read (walk_collect), for time_pass
         # The host's wait for a pass (feed=True). False: the blocking read of the ids is the wait (ttnn.from_device
         # holds the interpreter lock for as long as it blocks: no other Python thread runs during the pass). True: a
         # synchronize first (it releases the lock while it waits), then the reads find the device at rest: for a
@@ -537,6 +538,18 @@ class DecodeModel:
         self.programs = None  # the layers' programs, built at the first step
         self._trace_id = None
         self._trace_section = False  # (the captured pass holds the DFly2 draft section: _launch's check)
+        # WP8 (spec 3.4 R4; Drafter.per_pass with D-in): the pass as traces of its own, queued with no host write
+        # between them: "section" (D-in with the walk, the draft layers, Z, A, B), "step" (one correction step,
+        # replayed S times), "verify4" (the verify behind a section: IN in the feed form, the layers with the
+        # snapshots, HEAD, the keep) or, for a pass whose blocks are all one row wide, "verify2" alone (IN in the
+        # walk + feed form 2, the layers, HEAD, the keep). _r4_traces: form -> trace; _r4_ran: the forms a pass has
+        # launched program by program (compiled: a form is captured only behind that)
+        self._r4_traces, self._r4_ran = {}, set()
+        # (a host write of the pack in front of a pass queued ahead: walk_queue; 0 when the drafts are the device's)
+        self.ahead_writes = 0
+        # (the steps a PLAIN pass runs in the form of R4: 0; the build's warm-up sets it to compile and capture the
+        # section's forms with a plain pass: warm_section)
+        self._warm_steps = 0
         # WP6 (the walk, a test's switch): a pass queued ahead WITHOUT a trace (decode_blocks_walk's device passes in
         # an untraced model: launched program by program, no host write between, as the traced replay)
         self.ahead_untraced = False
@@ -957,10 +970,28 @@ class DecodeModel:
     def trace_id(self, value):
         self._trace_id = value
 
-    def time_pass(self, replays: int = 20) -> float:
+    def time_pass(self, replays: int = 20, state: bool = True) -> float:
         """ms of the LAST pass on the device: its trace ``replays`` times back to back behind one synchronize, every
         replay the same rows, tokens and positions (feed=True: the step page written with an advance of 0 and the
-        pass's tokens forced for the time of the replays; the next pass writes both again)."""
+        pass's tokens forced for the time of the replays; the next pass writes both again). R4 (WP8): the pass's
+        traces (section, S steps, verify); state False: a pass of no section without the drafter's state (the
+        snapshots' copies and the keep left out: spec 3.9's "8 x 1, the state off"; its trace captured here)."""
+        if self._r4:
+            assert self._pass is not None and self.traced and not is_mock(), "a traced model behind its passes"
+            assert self._r4_ready(), f"the pass's traces are captured: {self._r4_forms()} / {sorted(self._r4_traces)}"
+            if not state:
+                assert self.drafter.steps == 0, "the state off: a pass of no section"
+                if "verify2_nostate" not in self._r4_traces:
+                    ttnn.synchronize_device(self.mesh)
+                    with tracing.noted(self.mesh, "the decode step (R4): verify2_nostate"):
+                        tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                        try:
+                            self._r4_form("verify2_nostate")
+                        finally:
+                            ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+                    self._r4_traces["verify2_nostate"] = tid
+            return self._walk_time_pass(replays, level=2 if state else "nostate")
+        assert state, "time_pass(state=False): the DFly2 pass in the form of R4"
         assert self._trace_id is not None and self._pass is not None, "a traced model after its third pass"
         if self.walk:
             return self._walk_time_pass(replays)
@@ -1021,7 +1052,12 @@ class DecodeModel:
         self._rows_mask = mask if wrote else (1 << ROWS) - 1
 
     def _replay(self, level: int = 2) -> None:
-        """Queue the pass: its trace, and with a split tail the fill's and (level 2) the steps' behind it."""
+        """Queue the pass: its trace, and with a split tail the fill's and (level 2) the steps' behind it. R4: the
+        pass's traces (they exist: _r4_ready)."""
+        if self._r4:
+            for form in self._r4_forms(level != "nostate"):
+                ttnn.execute_trace(self.mesh, self._r4_traces[form], cq_id=0, blocking=False)
+            return
         ttnn.execute_trace(self.mesh, self._trace_id, cq_id=0, blocking=False)
         if self._tail_traces is not None:
             ttnn.execute_trace(self.mesh, self._tail_traces["fill"], cq_id=0, blocking=False)
@@ -1083,6 +1119,85 @@ class DecodeModel:
             ttnn.synchronize_device(mesh)
             after("draft")
 
+    # ---- WP8: the pass as traces (spec 3.4 R4) -------------------------------------------------------------------
+    @property
+    def _r4(self) -> bool:
+        """The DFly2 pass in the form of R4: a drafter with D-in whose steps the host sets a pass (Drafter.per_pass)."""
+        dr = self.drafter
+        return dr is not None and dr.d_in is not None and dr.per_pass
+
+    def set_pass_steps(self, steps: int) -> None:
+        """WP8 (R4): the correction steps of the next pass, S = (the widest block of its layout) - 1 (0: no section,
+        the verify alone). Called by the walk's driver (``walk_steps``) before it writes or queues a pass; a model
+        without R4 takes no part (its section runs in every pass with its fixed steps)."""
+        if self._r4:
+            self.drafter.set_steps(steps)
+
+    def walk_steps(self, steps: int) -> None:
+        """DflyWalkDriver: S of the pass it is about to write or queue (set_pass_steps)."""
+        self.set_pass_steps(steps)
+
+    def warm_section(self, steps: int) -> None:
+        """The build's warm-up in the form of R4 (PrefillDecodeModel): the PLAIN passes from here on run ``steps``
+        correction steps (0: none, the default), so that a plain pass compiles and captures the section's traces
+        too. Every row of a plain pass is a TOKEN row: the section runs on them and nothing reads its drafts."""
+        assert 0 <= int(steps) <= ROWS - 1, steps
+        self._warm_steps = int(steps)
+
+    def _r4_forms(self, state: bool = True) -> list:
+        """The traces of the next pass in queue order (R4): the section, S steps, the verify behind them; or the verify
+        alone. state False: the verify without the drafter's state (time_pass(state=False): a pass of no section
+        only, timing)."""
+        steps = self.drafter.steps
+        if steps:
+            assert state, "the state is part of every pass with a section"
+            return ["section"] + ["step"] * steps + ["verify4"]
+        return ["verify2" if state else "verify2_nostate"]
+
+    def _launch_verify(self, feed_form: bool, state: bool = True) -> None:
+        """The verify of a pass: IN (the feed form 4 behind a section, else the walk's form), the backbone's layers,
+        HEAD, the drafter's state (the keep) behind it. state False: the layers without the snapshots' copies and no
+        keep (time_pass(state=False))."""
+        progs = self.programs if state else [p for p in self.programs if not p[0].startswith("snap")]
+        self._launch_in(feed_form=feed_form)
+        Stack.launch(progs)
+        self.head.launch(self.ids_out, self.kept)
+        if state:
+            Stack.launch(self.drafter.keep_programs())
+
+    def _r4_form(self, form: str) -> None:
+        """Launch the programs of one trace form (a capture records them)."""
+        if form == "section":
+            Stack.launch(self.drafter.section_programs())
+        elif form == "step":
+            Stack.launch(self.drafter.step_programs())
+        else:
+            self._launch_verify(feed_form=form == "verify4", state=form != "verify2_nostate")
+
+    def _r4_ready(self, state: bool = True) -> bool:
+        return all(f in self._r4_traces for f in self._r4_forms(state))
+
+    def _r4_pass(self) -> None:
+        """Queue the next pass of a traced model in the form of R4: its traces back to back (no host write between
+        them). A form no pass has launched yet: the whole pass program by program (it compiles; a real pass); a form
+        launched before and not captured: captured here (a capture records and runs nothing), then replayed."""
+        forms = self._r4_forms()
+        if not set(forms) <= self._r4_ran:
+            self._launch()
+            self._r4_ran.update(forms)
+            return
+        for form in dict.fromkeys(forms):
+            if form not in self._r4_traces:
+                with tracing.noted(self.mesh, f"the decode step (R4): {form}"):
+                    tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                    try:
+                        self._r4_form(form)
+                    finally:
+                        ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+                self._r4_traces[form] = tid
+        for form in forms:
+            ttnn.execute_trace(self.mesh, self._r4_traces[form], cq_id=0, blocking=False)
+
     def _launch_in(self, feed_form=False):
         """The verify's IN. feed_form (WP6, a pass with D-in in front): embed_hub.cpp HY4_IN_WALK == 4, no walk and no
         step kernel (D-in walked and made the pass's positions)."""
@@ -1118,6 +1233,10 @@ class DecodeModel:
         if after is not None or not self.traced or self.steps == 0 or is_mock():
             assert self._tail_level >= 2 or is_mock(), "a pass launched program by program runs the whole tail"
             self._launch(after)  # (the first step compiles every program)
+            if self._r4:
+                self._r4_ran.update(self._r4_forms())
+        elif self._r4:  # (WP8: the pass as traces; compiled, captured or replayed by its forms)
+            self._r4_pass()
         elif self._trace_id is None:
             # (a capture RECORDS the step's programs and runs none of them: on the board the ids, the logits and the
             # stores were those of the step before after it, log mf_dm_L6_P31_tr; this step is the first replay)
@@ -1254,6 +1373,9 @@ class DecodeModel:
         if self._trace_id is not None:
             ttnn.release_trace(self.mesh, self._trace_id)
             self._trace_id = None
+        for trace in self._r4_traces.values():
+            ttnn.release_trace(self.mesh, trace)
+        self._r4_traces = {}
 
     # ------------------------------------------------------------------------------------------ the draft pass
     # DecodeModel(mtp=True). A verify pass is ``step`` as it is; rows of a group run consecutive positions of one
@@ -1676,6 +1798,8 @@ class DecodeModel:
             assert not self.wd.in_flight, "a pass is queued ahead: decode_blocks_walk collects it (or drop_flight)"
             wiring = [W.wiring_word(r, 0, 1) if p is not None else 0 for r, p in enumerate(pos)]
             if self.dfly:  # (a plain pass: every live row a TOKEN row of a block of one, no source)
+                if self._r4:  # (no block wider than one row: no section, R4; warm_section: the build's warm-up)
+                    self.drafter.set_steps(self._warm_steps)
                 kinds = [W.KIND_TOKEN if p is not None else W.KIND_IDLE for p in pos]
                 page, forced, source, fed = W.dfly_host_page(
                     tokens, pos, kinds, [None] * ROWS, wiring, [W.IDLE_FROM - 1] * ROWS, sticky=self._walk_sticky
@@ -1689,7 +1813,7 @@ class DecodeModel:
         self.wpack.touch()
         self.feed.writes["force"] += 1
 
-    def _walk_time_pass(self, replays: int) -> float:
+    def _walk_time_pass(self, replays: int, level=None) -> float:
         """time_pass with walk=True: the last pass again ``replays`` times as a host-written pass whose forced page
         is STICKY (the root leaves it: every replay takes the same tokens and positions and writes the same pages).
         The next pass is host-written (every pass that is not queued ahead is)."""
@@ -1697,7 +1821,18 @@ class DecodeModel:
 
         assert not self.wd.in_flight, "a pass is queued ahead: collect it before the replays"
         tokens, pos = self._pass
-        if self.dfly:  # (the same rows and kinds: a DRAFT row takes the draft page as it is at every replay)
+        if self.dfly and self._r4:
+            # (the drafter on the device, R4: every replay runs the section again, which drafts from the state the
+            # pass's own keep rewrote; so every live row is forced to the token it RAN (the read pack's fed page of
+            # the pass, read by walk_collect): the verify writes the KV rows, the kept rows and the snapshots again
+            # with what they hold, and nobody reads the section's drafts. walk.dfly_probe_page)
+            fed = getattr(self, "_ran_fed", None)
+            assert fed is not None, "time_pass behind a pass that was read (not behind drop_flight, not on the mock)"
+            page, forced, source, _ = W.dfly_probe_page(
+                self._dfly_pass, fed, self._walk_page[16:24], self._walk_page[24:32]
+            )
+            self._walk_source = source
+        elif self.dfly:  # (the same rows and kinds: a DRAFT row takes the draft page the HOST wrote, at every replay)
             tokens, pos, kinds, src = self._dfly_pass
             live = [p < W.IDLE_FROM for p in pos]
             page, forced, source, _ = W.dfly_host_page(
@@ -1713,7 +1848,7 @@ class DecodeModel:
         ttnn.synchronize_device(self.mesh)
         t0 = time.perf_counter()
         for _ in range(replays):
-            self._replay(self._tail_ran)
+            self._replay(self._tail_ran if level is None else level)
         ttnn.synchronize_device(self.mesh)
         ms = 1e3 * (time.perf_counter() - t0) / replays
         self.sin.passes += replays
@@ -1729,10 +1864,15 @@ class DecodeModel:
     def drop_flight(self) -> int:
         """The pass queued ahead runs for nobody (every request of it has ended): wait for it, read nothing. Returns
         the rows it ran (stale rows)."""
+        self._ran_fed = None  # (the pass that ran last was read by nobody: no probe behind it, time_pass)
         return 0 if self.wd is None else self.wd.drop()
 
     def walk_stats(self) -> dict:
-        return {} if self.wd is None else dict(self.wd.c)
+        """The walk's counters (WalkDriver.c); the DFly2 form also ``ahead_writes``: host writes of the pack in front
+        of a pass queued ahead (0 when the drafts are the device's)."""
+        if self.wd is None:
+            return {}
+        return dict(self.wd.c, ahead_writes=self.ahead_writes) if self.dfly else dict(self.wd.c)
 
     def decode_blocks_walk(self, blocks, ahead=False) -> list:
         """decode_blocks with walk=True: ONE pass of verify blocks, (accepted, tokens, drafts) per block as there.
@@ -1743,12 +1883,16 @@ class DecodeModel:
         the same layout and tables: nothing may be written or run before it is collected; a block of it whose
         request ended meanwhile is simply left out of the next call: its rows ran stale, above the committed
         position). Blocks carry ``last`` (the request's last position) and their layout's rows are rows[0] ..
-        rows[0] + want."""
+        rows[0] + want. The DFly2 form with the drafter on the device (Drafter.per_pass, WP8): a block's later rows
+        are DRAFT rows the pass drafts itself, ``src`` names its source row (R3); the driver hands every pass's S to
+        the model (walk_steps), whose pass is then its traces (section, S steps, verify; or the verify alone)."""
         assert self.walk, "DecodeModel(walk=True) / HY4_DM_WALK=1"
         # (a model without the draft tail walks alike: the read pack's draft pages are then whoever's wrote them,
         # mtp/tests/test_blocks.py phase walk)
         self._walk_level = (2 if any(int(b.want) > 1 for b in blocks) else 1) if self.tail_split else 2
         can = (self.traced and self._trace_id is not None) or (self.ahead_untraced and not self.traced)
+        # (R4, WP8: a traced model queues ahead from its first pass on; _r4_pass compiles or captures a form there)
+        can = can or (self._r4 and self.traced and self.walk_probe is None)
         can = can and not is_mock()
         return self.wd.decode_blocks(blocks, ahead if can else False)
 
@@ -1770,7 +1914,10 @@ class DecodeModel:
             self._dfly_pass = W.dfly_walk(page, [0] * ROWS, forced, source)
             tokens = [0 if t is None and p is not None else t for t, p in zip(tokens, positions)]
         positions = [0 if p is None else int(p) for p in positions]
-        if not self.traced or self._trace_id is None or is_mock():
+        untraced = not self.traced or self._trace_id is None or is_mock()
+        if self._r4:  # (WP8: _r4_pass compiles, captures or replays; a probe runs program by program)
+            untraced = not self.traced or is_mock() or self.walk_probe is not None
+        if untraced:
             # (the passes that compile and capture, and the mock: the pass runs inside _step, whole tail)
             self.set_draft_level(2)
             self._step(tokens, positions, after=self.walk_probe)
@@ -1785,7 +1932,9 @@ class DecodeModel:
 
     def _walk_queue(self, level: int) -> dict:
         t0 = time.perf_counter()
-        if self._trace_id is None:  # (ahead_untraced: the same programs launched, no host write)
+        if self._r4 and self.traced and self.walk_probe is None:  # (WP8: the pass's traces, no host write)
+            self._r4_pass()
+        elif self._trace_id is None:  # (ahead_untraced: the same programs launched, no host write)
             assert self.ahead_untraced and not self.traced
             self._launch(self.walk_probe)
         else:
@@ -1805,6 +1954,7 @@ class DecodeModel:
         if self.dfly and self.wpack.dirty:
             self._walk_page = list(self.wd.page)
             self._flush_pack()
+            self.ahead_writes += 1
         return self._walk_queue(self._walk_level)
 
     def walk_fed(self, h, tokens, positions) -> None:
@@ -1846,8 +1996,10 @@ class DecodeModel:
         steps = len(self.draft_steps) if h["level"] >= 2 else 0
         if self.dfly:  # (HEAD's ids | what the pass fed | the rows' sources)
             if words is None:
+                self._ran_fed = None
                 return W.Read2([0] * EF.ID_WORDS, None, None)
             page = lambda slot: words[EF._DRAM_BANKS * slot].tolist()
+            self._ran_fed = page(1)  # (the last pass read: what its rows ran, for a probe's replays: time_pass)
             return W.Read2(page(0), page(1), page(2))
         if words is None:  # (the mock: no device behind the read)
             zero = [0] * EF.ID_WORDS

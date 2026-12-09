@@ -345,7 +345,9 @@ class EndsIn:
         A DFly2 pass WITH a draft section (spec 3.6, WP6; walk.py dfly_in_walk / dfly_in_feed): "form": 3 (D-in, on
         the drafter's fusion table: the walk, the 128-B broadcast, every chip's step page and "block": its BLOCK page
         (a DRAM page of 16 uint32 a chip), "mask": the table id of a DRAFT row) or 4 (the verify's IN behind the
-        section: no walk, no step kernel; ``step`` None)."""
+        section: no walk, no step kernel; ``step`` None). "form": 5 (WP7, a correction step's gather of a token table
+        TG / TU, fused/dfly2 correction.py: no walk, no step kernel, no page write; the root broadcasts the PREV ids of
+        walk.py dfly_prev from FED and the DRAFT page; ``step`` None)."""
         if not self.sharded:
             assert walk is None, "the walk rides in the sharded table's gather (EndsIn(sharded=True))"
             return [self.program(ids, force, step)]
@@ -361,7 +363,7 @@ class EndsIn:
         partial = a.at(st.hub_out)
         assert partial % 64 == 0
         form = None if walk is None else int(walk.get("form", 2 if walk.get("drafts") is not None else 1))
-        assert form in (None, 1, 2, 3, 4), form
+        assert form in (None, 1, 2, 3, 4, 5), form
         sender_noc, staging, ready, bit = mt.x_source_args()
         ct = list(ttnn.TensorAccessorArgs(self.table).get_compile_time_args())
         ct += list(ttnn.TensorAccessorArgs(real(ids)).get_compile_time_args())
@@ -392,8 +394,8 @@ class EndsIn:
                 # (the DFly2 form, walk["drafts"] given: kernels/embed_hub.cpp HY4_IN_WALK == 2: the draft page and the
                 # host's source page in, the read pack's slots 1 (what the pass fed) and 2 (the rows' sources) out)
                 dfly = walk.get("drafts") is not None
-                assert (step is None) == (form == 4) and isinstance(ids, PageView) and ids.slot == 0
-                assert form == 4 or coord in steps
+                assert (step is None) == (form in (4, 5)) and isinstance(ids, PageView) and ids.slot == 0
+                assert form in (4, 5) or coord in steps
                 assert dfly == (form >= 2), "the DFly2 forms carry the draft page and the host's source page"
                 assert (
                     ids.pack.slots >= (3 if dfly else 5) and ids.pack.page_words == ID_WORDS
@@ -1105,8 +1107,23 @@ class EndsHead:
         return [int(v) for v in page.flatten()[: len(want)]], list(want)
 
     def __init__(
-        self, stack, site_index, stream, K=1, virtual=None, wait_limit=None, rows=ROWS, resident=False, relay_next=None
+        self,
+        stack,
+        site_index,
+        stream,
+        K=1,
+        virtual=None,
+        wait_limit=None,
+        rows=ROWS,
+        resident=False,
+        relay_next=None,
+        share=None,
     ):
+        """share (the DFly2 drafter's step head, fused/dfly2 correction.py; spec 3.4 R6): another EndsHead of the same
+        Stack, rows and K whose units' sync words this head uses as its own (no L1 tensor of its own: the two never run
+        at the same time and their units are the same cores). A stream other than ``share``'s (the BFP8 draft head)
+        reaches the units' streamer as the launch's common runtime argument (moe/kernels/stream_reader.cpp
+        HY4_STREAM_RT) instead of from the sync words, which keep ``share``'s."""
         self.st, self.mesh = stack, stack.mesh
         st = stack
         assert st.mt is not None and st.hub is not None, "add a layer first: the HEAD uses the MLP half's transport"
@@ -1167,8 +1184,16 @@ class EndsHead:
         self.grid = (grid.x, grid.y)
         self.grid_crs = tp.grid_set(self.mesh)
         self.unit_crs = tp.core_set([c for c, _, _ in self.units])
-        self.sync = tp.core_buffer(self.mesh, self.grid_crs, 64, ttnn.uint32, width=16)
-        self._write_sync()
+        self.share = share
+        self.stream_rt = False
+        if share is None:
+            self.sync = tp.core_buffer(self.mesh, self.grid_crs, 64, ttnn.uint32, width=16)
+            self._write_sync()
+        else:
+            assert share.share is None and share.st is stack and (share.rows, share.K) == (self.rows, self.K)
+            assert share.units == self.units and share.grid == self.grid, "a shared head: the same unit cores"
+            self.sync = share.sync
+            self.stream_rt = stream is not share.stream
         # (its accessor arguments stand in when a launch keeps no logits)
         self._like = logits_tensor(self.mesh, self.rows)
         self.parsed = {}
@@ -1194,6 +1219,9 @@ class EndsHead:
         return words
 
     def _write_sync(self):
+        if self.share is not None:  # (the words are the sharing head's: its stream address)
+            self.share._write_sync()
+            return
         host = ttnn.from_torch(
             self.sync_words().to(torch.int32),
             dtype=ttnn.uint32,
@@ -1348,8 +1376,9 @@ class EndsHead:
         item = K_TILES * self.w_tile  # (ITEM for a BF16 stream)
         reader_ct = [CB_W, CB_CTL, CB_META, 1, item, K_TILES // KB, KB, KB * self.w_tile, 1, 4, 2, item, 1, 0, 2 * item]
 
-        def kernel(source, cores, ct, rt, config, extra=()):
+        def kernel(source, cores, ct, rt, config, extra=(), common=None):
             names = {k for k, _ in extra}
+            more = {} if common is None else {"common_runtime_args": list(common)}
             return ttnn.KernelDescriptor(
                 kernel_source=str(source),
                 core_ranges=cores,
@@ -1358,6 +1387,7 @@ class EndsHead:
                 config=config,
                 defines=[d for d in defines if d[0] not in names] + list(extra),
                 compiler_include_paths=includes,
+                **more,
             )
 
         kernels = [
@@ -1368,7 +1398,8 @@ class EndsHead:
                 reader_ct,
                 ttnn.RuntimeArgs(),
                 reader_cfg,
-                [("STREAM_FIXED", "1")],
+                [("STREAM_FIXED", "1")] + ([("HY4_STREAM_RT", "1")] if self.stream_rt else []),
+                common=[self.stream.buffer_address()] if self.stream_rt else None,
             ),
             # (a unit waits for its release through the site's pass, X1' and the hub's own bounded wait: four times
             # the hub's bound, so that a unit never gives up before a hub that is still going to release it)

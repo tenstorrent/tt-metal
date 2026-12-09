@@ -362,6 +362,34 @@ void kernel_main() {
     present(cb_stat_in, 1);
     return;
 #endif
+#ifdef HY4_IHC_CORR
+    {
+        // corr (op.py IhcSite.corr_program; the DFly2 drafter's correction step, spec 3.4 row "step", WP7): F (TU of
+        // the step's prev ids, BF16) and TG (BF16 rows pages in a range of this core's y, where the step's first
+        // spread left them) are L1, complete at the start; A and B: this core's rows pages of two DRAM tensors of rows
+        // pages (pages k py .. k py + py - 1; the define's value: the bytes of a page) into cb_w and cb_const.
+        // Runtime args 0, 1, 2: A's address, B's address, this core's first page.
+        present(cb_f, py);
+        present(cb_y, py);
+        constexpr uint32_t page = HY4_IHC_CORR;
+        constexpr auto ab_args = TensorAccessorArgs<0>();
+        const auto a = TensorAccessor(ab_args, get_arg_val<uint32_t>(0), page);
+        const auto b = TensorAccessor(ab_args, get_arg_val<uint32_t>(1), page);
+        const uint32_t first = get_arg_val<uint32_t>(2);
+        cb_reserve_back(cb_w, py);
+        cb_reserve_back(cb_const, py);
+        const uint32_t a_l1 = get_write_ptr(cb_w);
+        const uint32_t b_l1 = get_write_ptr(cb_const);
+        for (uint32_t p = 0; p < py; ++p) {
+            noc_async_read(a.get_noc_addr(first + p), a_l1 + p * page, page);
+            noc_async_read(b.get_noc_addr(first + p), b_l1 + p * page, page);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_w, py);
+        cb_push_back(cb_const, py);
+        return;
+    }
+#endif
     const uint32_t is_root = get_arg_val<uint32_t>(0);
 #ifdef HY4_IHC_FETCH_STAMPS
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_IHC_FETCH_STAMPS)[0] = get_timestamp_32b();
@@ -543,6 +571,49 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         cb_pop_front(cb_xn, py);
+        return;
+    }
+#endif
+#ifdef HY4_IHC_CORR
+    {
+        // corr: this core's py BF16 rows pages of m (cb_xn, from its compute) to its place in the sender core's staging
+        // (the norm_out hand-over: the bytes of the [8, C / K] slice as [8, 32] row tiles), then a count in the gather
+        // word on site core 0; site core 0, once all K are counted (bounded: norm_wait_limit polls), takes them off
+        // and makes the broadcast's op ready (the op's bit added to the ready word on the sender core). A wait that ran
+        // out leaves 0xC5 << 24 | the count in the status word on site core 0 and makes the op ready all the same.
+        // Runtime args: 0 this core's index, 1 the sender core NoC x | y << 16, 2 this core's place in the staging,
+        // 3 the sender's ready word, 4 the op's ready bit, 5 the gather word, 6 the status word, 7 site core 0's
+        // NoC x | y << 16.
+        const uint32_t index = get_arg_val<uint32_t>(0);
+        const uint32_t sender = get_arg_val<uint32_t>(1);
+        const uint32_t sx = sender & 0xFFFF;
+        const uint32_t sy = sender >> 16;
+        const uint32_t gather = get_arg_val<uint32_t>(5);
+        const uint32_t root = get_arg_val<uint32_t>(7);
+        cb_wait_front(cb_xn, py);
+        noc_async_write(get_read_ptr(cb_xn), get_noc_addr(sx, sy, get_arg_val<uint32_t>(2)), py * ROW_PAGE_BF16);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(root & 0xFFFF, root >> 16, gather), 1);
+        noc_async_atomic_barrier();
+        cb_pop_front(cb_xn, py);
+        if (index == 0) {
+            volatile tt_l1_ptr uint32_t* gathered = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gather);
+            uint32_t seen = 0;
+            bool all = false;
+            for (uint32_t polls = 0; polls < norm_wait_limit && !all; ++polls) {
+                invalidate_l1_cache();
+                seen = gathered[0];
+                all = seen >= K;
+            }
+            if (all) {
+                noc_semaphore_inc(get_noc_addr(gather), 0u - K);  // taken off: zero again for the next launch
+            } else {
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(6))[0] =
+                    (0xC5u << 24) | (seen & 0xFFFFFF);
+            }
+            noc_semaphore_inc(get_noc_addr(sx, sy, get_arg_val<uint32_t>(3)), get_arg_val<uint32_t>(4));
+            noc_async_atomic_barrier();
+        }
         return;
     }
 #endif
@@ -987,6 +1058,44 @@ void kernel_main() {
         cb_push_back(cb_xn, py);
         cb_pop_front(cb_f, py);
         cb_pop_front(cb_stat_in, 1);
+        return;
+    }
+#endif
+#ifdef HY4_IHC_CORR
+    {
+        // ---- corr (the DFly2 drafter's correction step, spec 3.4 row "step", WP7): m = silu(TG + A) * (TU + B) on
+        // this core's rows pages, fp32 in the SFPU (DEST slots 4 TG, 5 A, 6 TU, 7 B; the result in slot 4), packed as
+        // BF16 for the writer's hand-over. Elementwise: the rows page's layout is the same in all four.
+        compute_kernel_hw_startup(cb_f, cb_xn);
+        cb_wait_front(cb_y, py);
+        cb_wait_front(cb_w, py);
+        cb_wait_front(cb_f, py);
+        cb_wait_front(cb_const, py);
+        cb_reserve_back(cb_xn, py);
+        sfpu_setup();
+        MATH((ckernel::sfpu::sfpu_reciprocal_init<false>()));  // (the sigmoid's reciprocal: Prgm0 = 2)
+        for (uint32_t b = 0; b < py; ++b) {
+            tile_regs_acquire();
+            copy_from(cb_y);
+            copy_tile(cb_y, b, 4);
+            copy_from(cb_w);
+            copy_tile(cb_w, b, 5);
+            copy_from(cb_f);
+            copy_tile(cb_f, b, 6);
+            copy_from(cb_const);
+            copy_tile(cb_const, b, 7);
+            IHC_SFPU(ihc::corr_rows);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_xn);
+            pack_tile<true>(4, cb_xn, b);
+            IHC_RELEASE();
+        }
+        cb_push_back(cb_xn, py);
+        cb_pop_front(cb_y, py);
+        cb_pop_front(cb_w, py);
+        cb_pop_front(cb_f, py);
+        cb_pop_front(cb_const, py);
         return;
     }
 #endif
