@@ -2,7 +2,8 @@
 # stage1661.sh <box alias> <commit> [<tree on the lane to start from>]: stage the land head's tree (models, tests) on
 # a lane box, with this task's job scripts and tasks/ files. The link to the lanes is slow (about 0.4 MB/s), so the
 # tree is made there as hard links of a tree the lane has, only the files that differ are sent (rsync renames each
-# into place, so the old tree keeps its own), and the whole tree is compared by hash before it gets its name.
+# into place, so the old tree keeps its own), and the whole tree is compared by hash before it gets its name (the
+# file BUILD, which a lane tree may carry to name its build, is left out of the hash).
 # build-a29b7b89691c serves it: only models/ differs.
 set -u
 BOX=${1:?box alias}; C=${2:?commit}; FROM=${3:-tree-c1c2bd5c8ad3}; T=/mnt/raid/smarton/fasth3-${BOX#yyz2-}
@@ -15,7 +16,7 @@ if [ ! -e $S/$W/COMMIT ]; then
   git -C $L archive $full $PATHS | tar -x -C $S/$W.new || exit 3
   echo $full > $S/$W.new/COMMIT; mv $S/$W.new $S/$W
 fi
-sum() { echo "cd $1 && find . -type f | LC_ALL=C sort | xargs -d '\\n' sha256sum | sha256sum | cut -c1-16"; }
+sum() { echo "cd $1 && find . -type f ! -path ./BUILD | LC_ALL=C sort | xargs -d '\\n' sha256sum | sha256sum | cut -c1-16"; }
 want=$(bash -c "$(sum $S/$W)")
 mkdir -p $S/tasks
 printf 'T1593_TREE=%s\nT1661_WARM_RUNGS=73728,77824,82688\n' $W > $S/tasks/t1661-warm.env
