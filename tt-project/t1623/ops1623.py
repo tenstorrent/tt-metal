@@ -215,7 +215,7 @@ def rel(x, y):
     return 100.0 * math.sqrt(float(sq(x, y).sum()) / max(float(sq(y).sum()), 1e-300))
 
 
-def run_block(i, m16, kept, lay, rm, env):
+def run_block(i, m16, m32, kept, lay, rm, env):
     t0 = time.time()
     b = f"block{i:02d}"
     temb32, temb16, rot32, rot16, adaln = env
@@ -224,7 +224,7 @@ def run_block(i, m16, kept, lay, rm, env):
     sub = dc[S] // a.stride
     adaln_s = adaln[S]
     blk16 = m16.transformer_blocks[kept[i]]
-    blk32 = copy.deepcopy(blk16).float()
+    blk32 = m32.transformer_blocks[kept[i]]
     H = blk32.attn.heads
     ld = lambda t: C.load(f"{DEV}/{b}-{t}.pt")  # noqa: E731
     X = ld("x").reshape(-1, ld("x").shape[-1])[dc].float()
@@ -365,13 +365,14 @@ def main():
     lay, rm, notes = row_map()
     kept = json.load(open(f"{CPU}/blocks.json"))["kept"]
     m16 = load_model(BF16)
+    m32 = load_model(F32)
     pos = lay["position_ids"]
     adaln = lay["timestep_indices"] * FT.MINIMAX_H3_MODALITY_NUM + lay["token_tags"]
     _, _, _, ts32, r32, _, _ = inputs(F32)
     _, _, _, ts16, r16, _, note = inputs(BF16)
-    temb32 = copy.deepcopy(m16.time_embedding).float()(ts32, r32)
+    temb32 = m32.time_embedding(ts32, r32)
     temb16 = m16.time_embedding(ts16, r16)
-    rot32 = tuple(t.float() for t in copy.deepcopy(m16.rope).float()(pos))
+    rot32 = tuple(t.float() for t in m32.rope(pos))
     rot16 = m16.rope(pos)
     say(f"model loaded; temb {temb32.dtype}/{temb16.dtype}, rot {rot32[0].dtype}/{rot16[0].dtype} {tuple(rot32[0].shape)}, "
         f"adaln {tuple(adaln.shape)}, bf16 input notes {note}, row map notes {notes}")
@@ -379,7 +380,7 @@ def main():
         if not os.path.exists(f"{DEV}/block{i:02d}-kn.pt"):
             say(f"block {i}: tensors not here, left out")
             continue
-        run_block(i, m16, kept, lay, rm, (temb32, temb16, rot32, rot16, adaln))
+        run_block(i, m16, m32, kept, lay, rm, (temb32, temb16, rot32, rot16, adaln))
     say("ops1623 done")
 
 
