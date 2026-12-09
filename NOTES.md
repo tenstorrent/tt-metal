@@ -286,3 +286,13 @@ of chroma magnitude over the picture's on those blocks, and the share of blocks 
   no_push: both code commits reached ltx-rt through this task's own `ttp push` from land branches).
 - Nothing is left for this task. Open work is in the three follow-ups of the hand-off (15 s hold past
   frame 8; the decision on line 1 for scenes that leave the picture; portrait).
+
+## Run 5893, after the notes-paths send-back (00:45 EST 12-09)
+
+- The hand-off check `fasth3-notes-paths-check` refused the hand-off: the task head listed the three unlanded shapes
+  (15 s 1344x768, portrait, square: 9 list entries + 9 test rows that no pushed commit holds).
+- Fix: commit 11e25b693b6f takes those entries off the head; the trims list and its test equal ltx-rt's (84df873aec96).
+  `test_policy_minimax_h3.py` 181 passed against build `/home/smarton/fasth3/data/builds/38050129ed12`.
+  The commits efafebb710b7, 5c671da4a344 and 0d2c591fb8a3 stay in the branch history; their patches are in
+  `tt-project/t1520/unlanded/` (`git am` or `git apply` one onto an ltx-rt head to get the entries back).
+- The check passes on the new head (rc 0). Final hand-off: `tt-project/t1520/final1520.py > "$TTP_RUN_DIR/result.json"`.

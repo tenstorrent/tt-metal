@@ -92,7 +92,7 @@ Rows (colour over the start picture, trims on | trims off, one line per seed), b
 ```
 Files on blx04: `{DST}/ROWS.txt` (5 s: lines 1-3; 15 s: 4-6; portrait: 7-18; square: 19-30; 4, 6, 8 s: 31-39), `CONTROL.txt`, `STILL.txt`, and per clip `ex4s-<seconds>-<W>x<H>-s<seed>.png` (sheet) and `.mp4` (colour video with the frame-difference video under it).
 
-Not landed, tested on CPU and on the device and kept on the task branch `ttp/t1520-erosmax-colour-trims-the-other-served-le` on blx04 (local commits, not on GitHub): 15 s 1344x768 (efafebb710b7), portrait (5c671da4a344), square (0d2c591fb8a3). Also on ltx-rt from this task: [f2edeb8e48a6]({GH}f2edeb8e48a60c440a9aa7e715b98c9263a8d512) (the cleanup the coordinator asked for in place of the yuv420-gate test).
+Not landed, tested on CPU and on the device and kept as patch files on the task branch `ttp/t1520-erosmax-colour-trims-the-other-served-le` on blx04 (local, not on GitHub; folder `tt-project/t1520/unlanded/`): 15 s 1344x768 (efafebb710b7), portrait (5c671da4a344), square (0d2c591fb8a3). The branch's head no longer lists them: its trims list equals ltx-rt's. Also on ltx-rt from this task: [f2edeb8e48a6]({GH}f2edeb8e48a60c440a9aa7e715b98c9263a8d512) (the cleanup the coordinator asked for in place of the yuv420-gate test).
 
 Keys: `MINIMAX_H3_CHROMA_RAMP_TRIM=0` turns both trims off, `MINIMAX_H3_CHROMA_PICTURE_REF=0` only the picture gain. Notes to sulphur: the 5 s note went at {at('5s.sulphur')} and sulphur has read it; the 4/6/8 s note was written at {at('x.sulphur')} and {note_x}.
 
@@ -121,8 +121,9 @@ followups = [
         "gain after it, so 15 s 1344x768 misses line 1 on seed 44 (last frame 1.081) and was not listed. Steps: read where "
         "the rise comes from (per-chunk decode, the second pass, the length) on the three seeds; change the trim so its "
         "gain follows the measured rise on unmoved content past frame 8, or fix the cause; CPU tests; one device job with "
-        "three seeds on the exact head; an independent review; list 15 s 1344x768 (commit efafebb710b7 on the task 1520 "
-        "branch adds the entry) and land with ttp push when its rows pass; landed note and a note to sulphur." + COMMON,
+        "three seeds on the exact head; an independent review; list 15 s 1344x768 (the patch "
+        "tt-project/t1520/unlanded/15s-1344x768-efafebb710b7.patch on the task 1520 branch adds the entry) and land with ttp push when its rows pass; landed note and a note to sulphur."
+        + COMMON,
     },
     {
         "title": "Decision: how line 1 is read on ErosMax clips whose scene leaves the start picture (768x768 at 4, 8, 10 s)",
@@ -133,7 +134,8 @@ followups = [
         "the 16x16 blocks still show it at the late frames). On blocks that still show the picture, frames 0-24 read "
         "1.00-1.05 with the trims on against 1.05-1.10 off. Decide: (a) read line 1 for such shapes only on blocks that "
         "still show the picture and only at frames where at least a set share of them do, written down before a re-read, "
-        "then list 768x768 at the lengths that pass (commit 0d2c591fb8a3 on the task 1520 branch adds the entries); or "
+        "then list 768x768 at the lengths that pass (the patch "
+        "tt-project/t1520/unlanded/square-768x768-0d2c591fb8a3.patch on the task 1520 branch adds the entries); or "
         "(b) leave square without the trims (first frame 4-6 % over the picture, as today). My pick: (a), with the 15 s "
         "square clip waiting for the 15 s follow-up." + COMMON,
     },
@@ -147,8 +149,8 @@ followups = [
         "content) and frame 24 on ends 4-5 % under, so 12 of 12 clips miss line 1 and portrait was not listed. Steps: "
         "build a picture gain for portrait that is full at frame 0 and gone by about frame 24 (measure the shape of the "
         "fall on the three seeds first, on blocks that still show the picture), CPU tests, one device job with three "
-        "seeds per length on the exact head, an independent review; list portrait (commit 5c671da4a344 on the task 1520 "
-        "branch adds the entries with the trims as they are) and land with ttp push when its rows pass, else report that "
+        "seeds per length on the exact head, an independent review; list portrait (the patch "
+        "tt-project/t1520/unlanded/portrait-768x1344-5c671da4a344.patch on the task 1520 branch adds the entries with the trims as they are) and land with ttp push when its rows pass, else report that "
         "portrait stays without a trim and why; landed note and a note to sulphur." + COMMON,
     },
 ]
@@ -163,7 +165,7 @@ result = {
         f"{s5[:12]} (5 s) and {sx[:12]} (4, 6, 8 s), each landed by this task's own ttp push with its landed note and its "
         f"note to sulphur. 15 s 1344x768 (seed 44's last frame 1.081), portrait (12 of 12) and square (12 of 12) miss line 1 "
         f"and did not land; their commits stay on the task branch and three follow-ups carry the fix or the decision. Luma "
-        f"planes are byte-equal on 39 of 39 pairs. No default-on change is left over: the two landed commits are the default-on change. The hand-off check's scan findings are all in the task's notes folder tt-project/t1520/ (no_push) and are answered in `handoff_check_answer`."
+        f"planes are byte-equal on 39 of 39 pairs. No default-on change is left over: the two landed commits are the default-on change. The hand-off check's scan findings are all in the task's notes folder tt-project/t1520/ (no_push) and are answered in `handoff_check_answer`. The notes-paths check's finding is fixed: the 18 code lines no pushed commit held were the entries of the three shapes that did not land; commit 11e25b693b6f takes them off the task branch's head (test_policy_minimax_h3.py 181 passed), so the head's code equals what landed, and the three commits are kept as patches in tt-project/t1520/unlanded/."
     ),
     "message": message,
     "cells": ["5s", "15s", "portrait", "square"],
@@ -173,14 +175,16 @@ result = {
     },
     "cell_results": {
         "5s": f"needed the trims; passes lines 1-4 on seeds 42/43/44; landed {s5[:12]}; rows ROWS.txt lines 1-3",
-        "15s": "needed the trims; misses line 1 on seed 44 (last frame 1.081); not landed (efafebb710b7 on the task branch); rows ROWS.txt lines 4-6",
-        "portrait": "needed the trims at frame 0; misses line 1 on 12 of 12 from frame 8 on; not landed (5c671da4a344 on the task branch); rows ROWS.txt lines 7-18",
-        "square": "needed the trims; misses line 1 on 12 of 12 at frame 24 or later; not landed (0d2c591fb8a3 on the task branch); rows ROWS.txt lines 19-30",
+        "15s": "needed the trims; misses line 1 on seed 44 (last frame 1.081); not landed (patch tt-project/t1520/unlanded/15s-1344x768-efafebb710b7.patch); rows ROWS.txt lines 4-6",
+        "portrait": "needed the trims at frame 0; misses line 1 on 12 of 12 from frame 8 on; not landed (patch tt-project/t1520/unlanded/portrait-768x1344-5c671da4a344.patch); rows ROWS.txt lines 7-18",
+        "square": "needed the trims; misses line 1 on 12 of 12 at frame 24 or later; not landed (patch tt-project/t1520/unlanded/square-768x768-0d2c591fb8a3.patch); rows ROWS.txt lines 19-30",
         "extra 4/6/8 s 1344x768": f"needed the trims; pass lines 1-4 on three seeds each; landed {sx[:12]}; rows ROWS.txt lines 31-39",
     },
     "no_push": (
         f"this task's own ttp push landed the code from land branches: f2edeb8e48a6 (cleanup), {s5[:12]} (5 s 1344x768), "
-        f"{sx[:12]} (4, 6 and 8 s 1344x768); the task branch holds notes, drivers and the unlanded shape commits"
+        f"{sx[:12]} (4, 6 and 8 s 1344x768); the task branch holds notes and drivers, and "
+        f"its head lists no shape that did not land (the three unlanded shape commits are reverted there by 11e25b693b6f "
+        f"and kept as patches in tt-project/t1520/unlanded/)"
     ),
     "self_check": (
         "CPU tests of the policy file passed on each land head (181 passed on the 4/6/8 s head); ttp checks passed on each "
@@ -199,6 +203,7 @@ result = {
         f"{DST}/STILL.txt",
         f"{DST}/BGSTAB-yplane.jsonl",
         f"{DST}/BGSTAB-yplane2.jsonl",
+        "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1520/tt-project/t1520/unlanded/",
         "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1520/NOTES.md",
         f"{GH}{s5}",
         f"{GH}{sx}",
