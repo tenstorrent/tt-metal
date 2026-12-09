@@ -491,7 +491,7 @@ def test_stub_does_not_import_ttnn(media_args):
         f"media = KimiK3Media(*{media_args!r})\n"
         "media.load(None, '', 'image', {'stub_embeddings': True})\n"
         "item = media.prepare('image', np.zeros((30, 40, 3), np.uint8))\n"
-        "video = media.prepare('video', np.zeros((5, 30, 40, 3), np.uint8), fps=8.0)\n"
+        "video = media.prepare('video', np.zeros((5, 168, 224, 3), np.uint8), fps=8.0)\n"
         "media.encode([item, video], [memoryview(bytearray(media.stored_nbytes(i))) for i in (item, video)])\n"
         "media.close()\n"
         "assert 'ttnn' not in sys.modules, 'ttnn imported'\n"
@@ -534,7 +534,7 @@ def test_stub_encode_writes_a_value_prefill_reads(stub_media):
 def test_stub_encode_writes_a_video_value_prefill_reads(stub_media):
     """A video's stored value: the video header, then one row per <|media_pad|> of its expansion, chunk after chunk."""
     media = stub_media
-    item = media.prepare("video", np.stack([random_array(56, 84, seed=s) for s in range(7)]), fps=8.0)
+    item = media.prepare("video", np.stack([random_array(168, 224, seed=s) for s in range(7)]), fps=8.0)
     buf = memoryview(bytearray(media.stored_nbytes(item)))
     media.encode([item], [buf])
     media.close()

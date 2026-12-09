@@ -36,9 +36,49 @@ def test_plan_matches_hosted_api(config, clip):
 
 def test_plan_samples_every_frame_under_the_sample_rate(config):
     """A source slower than 8 fps keeps every frame."""
-    plan = video_prep.plan_video(10, 4.0, 56, 84, config)
+    plan = video_prep.plan_video(10, 4.0, 168, 224, config)
     assert plan.indices == tuple(range(10))
     assert [len(c) for c in plan.chunks] == [4, 4, 2]
+
+
+def test_plan_caps_the_frames_of_a_video_of_small_frames(config):
+    """The patch budget would give a 10-minute 224x224 video 2,560 frames; the frame cap gives it 640, evenly spaced."""
+    plan = video_prep.plan_video(18000, 30.0, 224, 224, config)
+    assert 655360 // (16 * 16) == 2560
+    assert len(plan.indices) == video_prep.MAX_FRAMES_PER_VIDEO == 640
+    assert (plan.indices[0], plan.indices[-1]) == (0, 17999)
+    assert len(plan.chunks) == 160
+
+
+@pytest.mark.parametrize("size,tokens", [((176, 144), 42), ((224, 168), 48), ((1920, 1080), 2691)])
+def test_plan_takes_frames_at_or_over_the_minimum(config, size, tokens):
+    assert video_prep.plan_video(8, 8.0, *size, config).chunk_tokens == tokens >= video_prep.MIN_CHUNK_TOKENS
+
+
+@pytest.mark.parametrize("size,tokens", [((168, 168), 36), ((160, 120), 30), ((64, 64), 9)])
+def test_plan_rejects_frames_under_the_minimum(config, expect_error, size, tokens):
+    with expect_error(ValueError, f"make {tokens} tokens a chunk, under the minimum of 39"):
+        video_prep.plan_video(8, 8.0, *size, config)
+
+
+def chunks_in_a_window(pads: int, timestamp: int = 7, window: int = 2560, chunks: int = 160) -> int:
+    """The most chunks one window of prompt tokens overlaps, each chunk `timestamp` text tokens then `pads` pads."""
+    spans, position = [], 0
+    for _ in range(chunks):
+        position += timestamp
+        spans.append((position, position + pads))
+        position += pads
+    starts = {max(0, end - window) for _, end in spans} | {end - 1 for _, end in spans}
+    return max(sum(first < start + window and end > start for first, end in spans) for start in starts)
+
+
+def test_minimum_keeps_a_prefill_chunk_within_its_refs():
+    """Kimi's prefill: 231 refs a page over four 2,560-token chunks, 57 a chunk. The minimum is the smallest chunk
+    that fits."""
+    assert 231 // 4 == 57
+    assert chunks_in_a_window(video_prep.MIN_CHUNK_TOKENS) == 57
+    assert chunks_in_a_window(video_prep.MIN_CHUNK_TOKENS - 1) == 58
+    assert video_prep.MAX_FRAMES_PER_VIDEO // 4 == 160 <= 231
 
 
 def test_plan_budget_keeps_the_frame_size(config):
@@ -82,7 +122,7 @@ def test_video_chunks_resize_each_frame_as_an_image_at_the_frame_limit(config):
 
 
 def test_video_chunks_last_chunk_is_shorter(config):
-    frames = np.zeros((7, 56, 84, 3), np.uint8)
+    frames = np.zeros((7, 168, 224, 3), np.uint8)
     chunks, timestamps, _ = video_prep.video_chunks(frames, 8.0, config)
     assert [c.shape[0] for c in chunks] == [4, 3]
     assert timestamps == ["00:00:00.000", "00:00:00.500"]
