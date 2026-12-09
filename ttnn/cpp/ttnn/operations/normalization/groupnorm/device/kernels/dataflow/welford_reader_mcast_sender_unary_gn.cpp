@@ -2,6 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// NOTE: A Metal 2.0 fork of this kernel lives beside it, as
+// welford_reader_mcast_sender_unary_gn_metal2.cpp. Ops ported to Metal 2.0 bind the fork; this file serves
+// the consumers still on the legacy API. Until the last of them migrates and
+// this file is retired, changes here likely belong in the fork too.
+
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "hostdevcommon/common_values.hpp"
@@ -394,11 +399,11 @@ void kernel_main() {
 #ifndef GN_DISTRIBUTED_AG
             if constexpr (num_mcast_cores > 1) {
                 // mcast to other cores
-                const MulticastEndpoint mcast_dst;
+                const uint32_t global_means_offset = global_means_ptr - global_base_ptr;
                 if (has_mid_receivers) {
                     noc.async_write_multicast(
                         CoreLocalMem<std::uint32_t>(global_means_ptr),
-                        mcast_dst,
+                        dfb_ex_global,
                         2 * single_tile_size_bytes,
                         num_mcast_cores_mid_group,
                         {},
@@ -406,7 +411,7 @@ void kernel_main() {
                          .noc_y_start = mcast_dest_noc_start_y,
                          .noc_x_end = mcast_dest_noc_end_x,
                          .noc_y_end = mcast_dest_noc_end_y,
-                         .addr = global_means_ptr},
+                         .offset_bytes = global_means_offset},
                         true);
                     reduce_sender_sem.set_multicast(
                         noc,
@@ -419,10 +424,9 @@ void kernel_main() {
                 }
 
                 if (has_first_receivers) {
-                    const MulticastEndpoint mcast_first_group_dst;
                     noc.async_write_multicast(
                         CoreLocalMem<std::uint32_t>(global_means_ptr),
-                        mcast_first_group_dst,
+                        dfb_ex_global,
                         2 * single_tile_size_bytes,
                         num_mcast_cores_first_group,
                         {},
@@ -430,7 +434,7 @@ void kernel_main() {
                          .noc_y_start = mcast_first_group_dest_noc_start_y,
                          .noc_x_end = mcast_first_group_dest_noc_end_x,
                          .noc_y_end = mcast_first_group_dest_noc_end_y,
-                         .addr = global_means_ptr},
+                         .offset_bytes = global_means_offset},
                         true);
                     reduce_sender_sem.set_multicast(
                         noc,
@@ -443,10 +447,9 @@ void kernel_main() {
                 }
 
                 if (has_mcast_last_group) {
-                    const MulticastEndpoint mcast_last_group_dst;
                     noc.async_write_multicast(
                         CoreLocalMem<std::uint32_t>(global_means_ptr),
-                        mcast_last_group_dst,
+                        dfb_ex_global,
                         2 * single_tile_size_bytes,
                         num_mcast_cores_last_group,
                         {},
@@ -454,7 +457,7 @@ void kernel_main() {
                          .noc_y_start = mcast_last_group_dest_noc_start_y,
                          .noc_x_end = mcast_last_group_dest_noc_end_x,
                          .noc_y_end = mcast_last_group_dest_noc_end_y,
-                         .addr = global_means_ptr},
+                         .offset_bytes = global_means_offset},
                         true);
                     reduce_sender_sem.set_multicast(
                         noc,
@@ -533,18 +536,16 @@ void kernel_main() {
         // group) to the receiver cores in one shot, then release them with one semaphore multicast.
         if constexpr (num_mcast_cores > 1) {
             constexpr uint32_t mcast_bytes = 2 * num_groups * single_tile_size_bytes;
-            MulticastEndpoint mcast_dst;
             noc.async_write_multicast(
                 CoreLocalMem<uint32_t>(global_base_ptr),
-                mcast_dst,
+                dfb_ex_global,
                 mcast_bytes,
                 num_mcast_cores_mid_group,
                 {},
                 {.noc_x_start = mcast_dest_noc_start_x,
                  .noc_y_start = mcast_dest_noc_start_y,
                  .noc_x_end = mcast_dest_noc_end_x,
-                 .noc_y_end = mcast_dest_noc_end_y,
-                 .addr = global_base_ptr},
+                 .noc_y_end = mcast_dest_noc_end_y},
                 true);
             reduce_sender_sem.set_multicast(
                 noc,
@@ -556,18 +557,16 @@ void kernel_main() {
                 false);
 
             if (has_mcast_first_group) {
-                MulticastEndpoint mcast_first_group_dst;
                 noc.async_write_multicast(
                     CoreLocalMem<uint32_t>(global_base_ptr),
-                    mcast_first_group_dst,
+                    dfb_ex_global,
                     mcast_bytes,
                     num_mcast_cores_first_group,
                     {},
                     {.noc_x_start = mcast_first_group_dest_noc_start_x,
                      .noc_y_start = mcast_first_group_dest_noc_start_y,
                      .noc_x_end = mcast_first_group_dest_noc_end_x,
-                     .noc_y_end = mcast_first_group_dest_noc_end_y,
-                     .addr = global_base_ptr},
+                     .noc_y_end = mcast_first_group_dest_noc_end_y},
                     true);
                 reduce_sender_sem.set_multicast(
                     noc,
@@ -580,18 +579,16 @@ void kernel_main() {
             }
 
             if (has_mcast_last_group) {
-                MulticastEndpoint mcast_last_group_dst;
                 noc.async_write_multicast(
                     CoreLocalMem<uint32_t>(global_base_ptr),
-                    mcast_last_group_dst,
+                    dfb_ex_global,
                     mcast_bytes,
                     num_mcast_cores_last_group,
                     {},
                     {.noc_x_start = mcast_last_group_dest_noc_start_x,
                      .noc_y_start = mcast_last_group_dest_noc_start_y,
                      .noc_x_end = mcast_last_group_dest_noc_end_x,
-                     .noc_y_end = mcast_last_group_dest_noc_end_y,
-                     .addr = global_base_ptr},
+                     .noc_y_end = mcast_last_group_dest_noc_end_y},
                     true);
                 reduce_sender_sem.set_multicast(
                     noc,

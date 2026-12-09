@@ -1,0 +1,5 @@
+2026-11-27 19:55:33.960 | critical |          Always | TT_THROW: Chip 9 core 11-7: BRISC halted on an L1 double-bit error at bank 31 row 324 (L1 0x289f0) (program 1, L1 DBE count 1, L1 SBE count 2, ECC_CTRL 0x100203). Reopening the device releases it. (assert.hpp:104)
+2026-11-27 19:55:34.019 | INFO     | tests.didt.scratch_core_sweep:test_core_sweep:110 - skipped windows: 1 -> [((0, 0), 'RuntimeError')]
+=========================== short test summary info ============================
+PASSED tests/didt/scratch_core_sweep.py::test_core_sweep[blackhole-galaxy]
+============================== 1 passed in 25.02s ==============================
