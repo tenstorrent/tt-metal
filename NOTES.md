@@ -143,3 +143,25 @@ tt-project/t1669/PROPOSAL-firstlast10.md; no a2. Every line holds on the three s
   tt-project/state/runs/6412/chain1669-pic.{log,rc}; at 17:09:36 EST rows1669 had the lane lock and had sent its files.
 - Next step: unchanged from the section 'Run 6403' above, with the `pic:` line read from
   tt-project/state/runs/6412/chain1669-pic.log.
+
+## Run 6416 (2026-12-09, 17:10-17:20 EST, standard wake on the 17:10 EST update)
+
+- Update of 17:10 EST acked. Checked after the reboot: the counted text rows of job 203336 stand
+  (/home/smarton/fasth3/data/t1669/post/SEC-a1.txt: base 13.893 s, to_qkv 13.743 s, gain 0.150 s at unequal loads,
+  base 44-49 against 10-12); no half-written result in the data folder; clips and rows.npy of both arms are whole.
+- chain1669-pic (run 6412, pid 241493) is alive: its rows job took the lane lock of yyz2-d30u08 at 17:13:24 EST
+  with nobody waiting and makes the picture rows in place (CPU only, cores 56-63, nice 19). The lock is the lane's
+  exclusive lock, one hold of at most 540 s; exit 7 queues again at the back (up to 6 holds). At 17:16:30 EST it
+  was on seed 42's difference video.
+- Queue order on yyz2-d30u08 among FastH3 tasks (update): task 1672, task 1667, task 1668, then this task, then
+  task 1673's timing job. The a2 device job is launched only when none of 1672, 1667, 1668 waits on the lane
+  (`ttp lock --probe yyz2-d30u08`, `ttp machines activity yyz2-d30u08`).
+- Open point for step 5, read in the land head (ee99b3368114): the key is read once at load
+  (FlashLayout.from_env) and text and first + last share the t2va weights, so a default of to_qkv would also
+  factor first + last, which misses the rule (seed 43 frame 24 +0.09 against 0.03). A text-only default needs a
+  choice per request between factored and dense to_qkv (a second set of to_qkv weights or a swap, and traces of
+  its own): more than a default flip, and the land head already adds 346 lines (cap 400). Decide at the verdict.
+- Seconds caveat: the base arm ran first under the higher load. If a2 runs, read the gain per seed beside the
+  load, and say the loads were unequal.
+- Next step: unchanged from 'Run 6403', with the `pic:` line read from
+  tt-project/state/runs/6412/chain1669-pic.log.
