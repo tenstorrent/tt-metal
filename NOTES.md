@@ -13,6 +13,15 @@
   it and run the pair's rows again to fetch them (six-seed verdict, proposal pairs).
 - Per pair when its table exists: chest sheets by eye FIRST (append to EYE-cheap.txt), then
   `python3 tt-project/t1656/scatter1656.py --allow tt-project/t1656/ALLOW-rule.json <QUAL table>`, rule 4.
+- 13:42 EST: post/SEC-c2.txt exists. wide 14.509/14.276/14.343 s (load 5), ff1 14.672/14.418/14.458 s (load 7-8), base (c1
+  job, load 36-44) 14.958/14.732/14.822: wide -0.46 s, ff1 -0.32 s, MIXED jobs (not a clean pair). Note sent 13:43 EST.
+- 13:42 EST: the wide rows wait on the lane lock (task #1661's chain t1661-chain6 holds yyz2-d30u08 since 13:41 EST).
+- Hand-off of run 6357: `waiting` on tt-project/t1656/probe1656b.sh (0 once the wide and ff1 tables and chest sheets are
+  here, or the chain ended). Proposal pairs: tt-project/t1656/pairs1656.py (run with the project python through
+  fasth3-cpu) -> /home/smarton/fasth3/data/t1656/post/pairs/PAIR-<pair>-s<seed>-chest.png (fac pairs are made).
+- Landing reminder (spec step 4): if both cells hold, the factored weights go ON by default with the off value
+  MINIMAX_H3_FLASH_FACTORED=0: the land branch needs that default change on top of the fold branch
+  (pipeline_minimax_h3_flash.py: `raw = os.environ.get(FACTORED_FLAG) or "0"`), and for wide the WIDE default too.
 
 ## STATE 13:17 EST (older)
 Done on the device (yyz2-d30u08, tree 6cee4bafa804, first + last hedgehog ex4, 1344x768, 243 frames, seeds 44 42 43):
