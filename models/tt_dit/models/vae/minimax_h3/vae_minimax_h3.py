@@ -384,7 +384,6 @@ class MiniMaxH3Vae:
 
     def set_decoder_matmul_fidelity(self, fidelity: ttnn.MathFidelity | None) -> None:
         """Math fidelity of the decoder blocks' matmuls and attention from the next decode on (None: each op's own)."""
-        self.decoder_matmul_fidelity = fidelity
         self.decoder.set_matmul_fidelity(fidelity)
 
     def set_decode_tile_overlap(self, overlap: int | None) -> None:

@@ -191,7 +191,7 @@ def test_vae_decoder_matmul_fidelity(monkeypatch, fidelity, sdpa):
     vae = vm.MiniMaxH3Vae(vm.MiniMaxH3VaeConfig(), task="t2va", mesh_device=None, decoder_matmul_fidelity=fidelity)
     assert made["matmul_fidelity"] == fidelity
     vae.set_decoder_matmul_fidelity(HIFI4)
-    assert later == [HIFI4] and vae.decoder_matmul_fidelity == HIFI4
+    assert later == [HIFI4]
 
     mesh = _stub(monkeypatch, dm, "RMSNorm", "bf16_tensor")["mesh_device"]
     monkeypatch.setattr(dm, "Linear", lambda *args, **kwargs: SimpleNamespace(compute_config=own))

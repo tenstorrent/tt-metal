@@ -857,11 +857,11 @@ def test_the_video_decoder_runs_at_hifi4_except_on_first_last_jobs_unless_the_sw
     `off` gives every job each op's own, and the VAE warm-up decodes once at each fidelity a job can ask for."""
     key, hifi4 = policy.VAE_DECODER_FIDELITY_ENV, ttnn.MathFidelity.HiFi4
     for anchors in (("first", "last"), ("first", "first_hold", "last")):
-        assert policy.vae_decoder_own_fidelity({}, anchors)
+        assert all(policy.vae_decoder_own_fidelity(env, anchors) for env in ({}, {key: ""}))  # empty is unset
         assert not policy.vae_decoder_own_fidelity({key: "hifi4"}, anchors)
     for anchors in ((), ("first",), ("last",)):
-        assert not policy.vae_decoder_own_fidelity({}, anchors)
-        assert policy.vae_decoder_own_fidelity({key: "off"}, anchors)
+        assert not any(policy.vae_decoder_own_fidelity(env, anchors) for env in ({}, {key: ""}))
+        assert all(policy.vae_decoder_own_fidelity({key: off}, anchors) for off in ("off", "OFF"))
 
     calls = []
     vae = SimpleNamespace(set_decoder_matmul_fidelity=calls.append, decode=lambda latents, output_type: calls.append(1))

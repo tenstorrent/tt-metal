@@ -492,9 +492,9 @@ def vae_decoder_own_fidelity(env: Mapping[str, str], keyframe_anchors: Sequence[
     """Whether one job's video decoder blocks keep each op's own math fidelity. Unset, the first+last-frame jobs (the
     stream clips) do and every other job decodes at HiFi4, which brings the fine-text flicker of the decode to that of
     the authors' float decode and makes the decode longer (Mystic's 4 s 1344x768 clip from the authors' latent: 0.399
-    against 0.421 with each op's own and 0.392 for the authors' decode, and 0.17 s more per decode)."""
+    against 0.421 with each op's own and 0.392 for the authors' decode; 0.18 s more per decode, 0.41 s at 10 s)."""
     forced = env.get(VAE_DECODER_FIDELITY_ENV)
-    if forced is not None:
+    if forced:  # set but empty is unset, as `math_fidelity_from_env` reads it
         return forced.lower() == "off"
     return policy_anchors(keyframe_anchors) == ("first", "last")
 
