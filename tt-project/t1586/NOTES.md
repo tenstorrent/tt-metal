@@ -104,3 +104,35 @@ The new plan (update 00:37 EST, it wins over the spec):
      sulphur's 12-07 row (48f9f6a47a13 only if they differ by over 0.5 s).
   6. The switch note to sulphur (one paragraph from code: can the audio trace and image encoder build after a switch be made
      cheaper on our side, cached traces per model), also in the hand-off.
+
+## State at 01:02 EST 12-09 (run 6026, after its 3rd compaction)
+
+The split replaces the tree comparison (coordinator update): ltx-rt tip 632e733c6260 only, at most 4 blx04 jobs,
+one model load per job, 600 s each, in turn behind tasks 1577 and 1584 (device-lint's last-resort rule).
+
+- Arms are request keys in `drive1586.py` (`ARMS`): HyperFlow S as served, L low-res first stage alone
+  (`MINIMAX_H3_LOWRES_STEPS=2`, scale 2/3), A Sol-Attn alone (`H3_SOL_ATTN=1`), B both (the 12-01 default, pattern
+  `LLdddsss`). LightX2V first + last: S as served, A Sol-Attn with 1 dense forward (`H3_SOL_DENSE_STEPS_JOB=1`,
+  `dsss`), P Sol-Attn preset (`ddss`); its second 12-01 shortcut, LoFi ring matmuls
+  (`MINIMAX_H3_SDPA_MM_FIDELITY=lofi`), is a load-time key, so it has a job of its own.
+- Jobs (`chain1586.sh`, arms a-d): a `splithf1` = HyperFlow S then L; b `splithf2` = HyperFlow A then B;
+  c `splitlx` = LightX2V S, A, P at HiFi; d `splitlf` = the same three with LoFi loaded. Each arm: one warm-up clip
+  (dropped), the timed clips (HyperFlow text seeds 42, 43; LightX2V first + last seeds 44, 42, 43), and the flicker
+  clip on hedgehog ex4 seed 44 (HyperFlow: start-picture clip with the arm's keys; LightX2V: its seed 44 clip).
+- Scripts committed in 8678d6fa6ba2; chain launched detached about 00:57 EST as `chain1586`
+  (rc file `tt-project/state/runs/6026/chain1586.rc`; state in `tt-project/t1586/chain1586.{state,log,results}`).
+  At 01:01 EST no job of ours had been taken yet: device-lint refuses while another FastH3 job runs or waits
+  (try 4); the chain retries every 60 s.
+- `rows1586.sh <label>` (calls `rows1586.py`, CPU only) is called by the chain after each job: seconds with the
+  stage split per arm, first.py flicker on both windows with the ratio against as served and the 1.05x line, the
+  colour-over-difference video, the table `/home/smarton/fasth3/private/h3-warm-seconds/SPLIT-<model>.txt`, then
+  the ROWS note and the progress lines of o634 and o636 (receipt of o636's split-rows on the first rows).
+  Rerun by hand: `bash tt-project/t1586/rows1586.sh <label>` (posts again only with `POST=1`).
+
+Next: (1) after job a, check the recorded `pattern` of each arm against the expected one and that ROWS was posted
+(`rows-<label>.posted`, `/home/smarton/fasth3/data/t1586/rows-<label>.txt`); (2) the paragraph for sulphur on the
+first clip after a model switch (from code: can the audio trace and the image-encoder build be kept per model),
+sent with `ttp note --to sulphur`; (3) the hand-off: `waiting` on
+`ttp detach --check tt-project/state/runs/6026/chain1586.rc` until `CHAIN1586 DONE`, then the final table, the pass
+line per arm, each shortcut's share of the 5 s and 2.5 s, and tree 48f9f6a47a13 only if the S rows differ from
+sulphur's 12-07 rows (20.0 s; 12.5-12.7 s) by over 0.5 s.
