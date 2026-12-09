@@ -165,6 +165,15 @@ void FabricBuilderContext::compute_max_channel_counts() {
                 std::max(max_receiver_channels_per_vc_[vc], static_cast<std::size_t>(shape.receiver_counts[vc]));
         }
     }
+
+    // An inter-domain router that takes a relay (a down link on its side) has one more VC0 sender, its relay sender.
+    // This is the fabric's capacity only: each router is laid out from its own channels (the graph's counts), so a
+    // router without a relay sender has no slots for one.
+    if (fabric_context_.get_rtoptions().get_fabric_inter_domain() &&
+        is_2D_topology(fabric_context_.get_fabric_topology())) {
+        max_sender_channels_per_vc_[0] =
+            std::max(max_sender_channels_per_vc_[0], builder_config::num_sender_channels_2d_vc0_inter_domain);
+    }
 }
 
 FabricBuilderContext::FabricBuilderContext(const FabricContext& fabric_context) : fabric_context_(fabric_context) {
@@ -247,7 +256,6 @@ std::unique_ptr<FabricEriscDatamoverConfig> FabricBuilderContext::create_edm_con
         .direction = direction,
         .arch = fabric_context_.get_hal().get_arch(),
         .vc2_forwards = intermesh_vc_config_.vc2_forwards,
-        .inter_domain = intermesh_vc_config_.inter_domain,
     };
 
     // MUX/UDM modes are mutually exclusive with VC2 — zero out VC2 channels
@@ -428,7 +436,6 @@ IntermeshVCConfig FabricBuilderContext::compute_intermesh_vc_config() const {
     if (fabric_context_.get_rtoptions().get_fabric_inter_domain()) {
         TT_FATAL(config.requires_vc2, "inter-domain fabric needs VC2: Blackhole, no UDM or mux");
         config.vc2_forwards = true;
-        config.inter_domain = true;
     }
 
     if (fabric_context_.get_rtoptions().get_enable_fabric_host_rdma()) {

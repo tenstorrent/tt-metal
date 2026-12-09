@@ -58,7 +58,6 @@ set(SOURCES
     ops/cross_entropy_fw_op_test.cpp
     ops/select_target_logit_op_test.cpp
     ops/subtract_at_target_op_test.cpp
-    ops/positional_embedding_test.cpp
     ops/layernorm_composite_test.cpp
     ops/distributed/comm_ops_test.cpp
     ops/distributed/all_gather_minimal_matmul_outer_dim_async_test.cpp
@@ -67,6 +66,7 @@ set(SOURCES
     ops/distributed/ring_sdpa_test.cpp
     ops/distributed/ring_sdpa_schedule_test.cpp
     ops/distributed/ring_attention_merge_test.cpp
+    ops/distributed/ring_sdpa_chunk_test.cpp
     ops/distributed/mesh_workload_cache_hit_test.cpp
     ops/distributed/gumbel_sample_mesh_test.cpp
     ops/distributed/moe_ep_mesh_test.cpp
@@ -85,6 +85,7 @@ set(SOURCES
     ops/softmax_backward_op_test.cpp
     ops/silu_op_test.cpp
     ops/qkv_causal_conv1d_silu_op_test.cpp
+    ops/chunk_gated_delta_rule_fw_composite_test.cpp
     ops/sdpa_fw_op_test.cpp
     ops/sdpa_bw_op_test.cpp
     ops/layernorm_bw_fused_op_test.cpp
@@ -162,23 +163,6 @@ endif()
 add_definitions(-DTEST_DATA_DIR="${CMAKE_SOURCE_DIR}/data")
 add_definitions(-DTEST_LOCAL_DATA_DIR="${CMAKE_SOURCE_DIR}/tt-train/tests/local_data")
 
-# Define the target file location
-set(SHAKESPEARE_URL "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt")
-set(SHAKESPEARE_FILE "${CMAKE_CURRENT_BINARY_DIR}/shakespeare.txt")
-
-# Check if the file already exists before downloading
-if(NOT EXISTS "${SHAKESPEARE_FILE}")
-    message(STATUS "Downloading Shakespeare text file to ${SHAKESPEARE_FILE}")
-    file(
-        DOWNLOAD
-            ${SHAKESPEARE_URL}
-            ${SHAKESPEARE_FILE}
-        SHOW_PROGRESS
-    )
-else()
-    message(STATUS "Shakespeare text file already exists at ${SHAKESPEARE_FILE}, skipping download.")
-endif()
-
 include(GoogleTest)
 gtest_discover_tests(ttml_tests)
 
@@ -208,6 +192,15 @@ target_link_libraries(
         TTNN::TTNN
 )
 tt_reuse_precompile_headers(swiglu_packed_benchmark ttml_pch)
+
+add_executable(ring_attention_benchmark benchmark/ring_attention_benchmark.cpp)
+target_link_libraries(
+    ring_attention_benchmark
+    PUBLIC
+        ttml
+        TTNN::TTNN
+)
+tt_reuse_precompile_headers(ring_attention_benchmark ttml_pch)
 ############################################################################################################################
 # Benchmark tests (using Google Benchmark)
 # Only available when building via tt-metal (Build from tt-train would require adding new dependency)
