@@ -151,7 +151,7 @@ void kernel_main() {
     // Slots 31-35 are the trace metadata and joint-token fields (unused).
     // No GQA grouped chains (GQA runs without chains, validated on the host).
     constexpr bool gqa_grouped_kv = false;
-    constexpr bool k_uses_batch_chain = ring_joint::uses_shared_k_batch_chain(gqa_grouped_kv, NHK);
+    constexpr bool k_uses_batch_chain = enable_kv_chains && ring_joint::uses_shared_k_batch_chain(gqa_grouped_kv, NHK);
     constexpr bool use_head_chain = ring_joint::uses_v_head_chain(enable_kv_chains, gqa_grouped_kv, v_shares_k_buffer);
     constexpr uint32_t q_heads_per_v = NH / NHV;
     // Slots 36-39: transport-to-tensor rank mapping. Slots 40-42 (circular KV, logical-length tensors) are unused.
@@ -204,7 +204,7 @@ void kernel_main() {
 
     // Batch chain runtime args (only present with one local K head: shared K).
     ChainConfig batch_cfg;  // default zero-initialized
-    if constexpr (enable_kv_chains && k_uses_batch_chain) {
+    if constexpr (k_uses_batch_chain) {
         batch_cfg = ChainConfig::read_from_args(argidx);
         argidx++;  // max_q_per_core (dense loop only)
     }
@@ -221,8 +221,7 @@ void kernel_main() {
     // Compile-time semaphore ids and multicast flags of the head and shared-K chains, appended after all
     // TensorAccessorArgs() (ring_joint_chain_layout.hpp); a chain the op does not use has no args.
     using HeadChainArgs = ChainCompileArgs<use_head_chain, chains_base_offset>;
-    using BatchChainArgs =
-        ChainCompileArgs<enable_kv_chains && k_uses_batch_chain, chains_base_offset + HeadChainArgs::arg_count>;
+    using BatchChainArgs = ChainCompileArgs<k_uses_batch_chain, chains_base_offset + HeadChainArgs::arg_count>;
     [[maybe_unused]] constexpr uint32_t head_sender_semaphore_id = HeadChainArgs::sender_semaphore_id;
     [[maybe_unused]] constexpr uint32_t head_receiver_semaphore_id = HeadChainArgs::receiver_semaphore_id;
     [[maybe_unused]] constexpr uint32_t head_valid_semaphore_id = HeadChainArgs::valid_semaphore_id;

@@ -451,7 +451,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     // No GQA grouped chains (GQA runs without chains, validated). One local K head shares K over every core
     // (shared-K chain).
     constexpr bool gqa_grouped_kv = false;
-    const bool k_uses_batch_chain = ring_joint::uses_shared_k_batch_chain(gqa_grouped_kv, NHK);
+    const bool k_uses_batch_chain = args.kv_chains && ring_joint::uses_shared_k_batch_chain(gqa_grouped_kv, NHK);
     const bool use_head_chain =
         ring_joint::uses_v_head_chain(args.kv_chains, gqa_grouped_kv, /*v_shares_k_buffer=*/false);
     // GQA: (K/V head, Q block, query head) unit order, so the reader streams each kept K/V piece once per group.

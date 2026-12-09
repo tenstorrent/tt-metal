@@ -42,6 +42,7 @@ TRACE_REGION_SIZE = 8 * 1024 * 1024
 CI_SUBSET = {
     "test_keep_all_matches_dense[r1024k256]",
     "test_keep_all_matches_dense[r1024k256-one_head]",
+    "test_keep_all_matches_dense[r1024k256-one_head_no_chains]",
     "test_random_density[r1024k128short-0.2]",
     "test_ragged_shards[r1184k256-0.2]",
     "test_kept_partial_blocks[r1184ln_off-kept_only]",
@@ -664,17 +665,17 @@ RAGGED = {
 GEOMETRIES = {**ALIGNED, **RAGGED}
 
 
-# one_head: a single local head, so every core shares one K head (the reader's shared-K chain).
+# one_head: a single local head, so every core shares one K head (the reader's shared-K chain, unless no_chains).
 @pytest.mark.parametrize(
-    "geom, heads_per_device",
-    [*((g, HEADS_PER_DEVICE) for g in ALIGNED), ("r1024k256", 1)],
-    ids=[*ALIGNED, "r1024k256-one_head"],
+    "geom, heads_per_device, kv_chains",
+    [*((g, HEADS_PER_DEVICE, True) for g in ALIGNED), ("r1024k256", 1, True), ("r1024k256", 1, False)],
+    ids=[*ALIGNED, "r1024k256-one_head", "r1024k256-one_head_no_chains"],
 )
-def test_keep_all_matches_dense(runtime, geom, heads_per_device):
+def test_keep_all_matches_dense(runtime, geom, heads_per_device, kv_chains):
     """Every full block kept and no partial blocks: the sparse op is dense attention."""
     case = Case(runtime, ALIGNED[geom], heads_per_device=heads_per_device)
     mask = make_mask(case.geo, case.S, case.H, density=KEEP_ALL)
-    r = case.run(*case.inputs(0), mask, want_ref="full" if geom == "r512k512" else True)
+    r = case.run(*case.inputs(0), mask, want_ref="full" if geom == "r512k512" else True, kv_chains=kv_chains)
     _check(f"keepall {geom}", r, _density(mask, case.geo, case.S), dense_min=0.9995, ref_min=0.9995)
 
 
