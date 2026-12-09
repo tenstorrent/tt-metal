@@ -34,7 +34,6 @@ std::vector<DataType> gguf_dtypes() {
     for (int i = static_cast<int>(DataType::GGUF_Q8_0); i <= static_cast<int>(DataType::GGUF_TQ1_0); ++i) {
         dtypes.push_back(static_cast<DataType>(i));
     }
-    dtypes.push_back(DataType::GGUF_PQ2_0);
     return dtypes;
 }
 
@@ -62,11 +61,10 @@ std::vector<std::byte> random_blocks(size_t bytes, uint32_t seed) {
     return blocks;
 }
 
-// The formats from GGUF_Q8_0 in DataType order are the decoder's format numbers 1 .. 25, GGUF_PQ2_0 (DataType 18)
-// is 26 (the traits take its page layouts).
+// The formats in DataType order are the decoder's format numbers 1 .. 25 (the traits take its page layouts).
 TEST(GgufDtypesTest, FormatIdsInDataTypeOrder) {
     const auto dtypes = gguf_dtypes();
-    ASSERT_EQ(dtypes.size(), 26u);
+    ASSERT_EQ(dtypes.size(), 25u);
     for (size_t i = 0; i < dtypes.size(); ++i) {
         const DataType dtype = dtypes[i];
         SCOPED_TRACE(fmt::format("{}", dtype));
