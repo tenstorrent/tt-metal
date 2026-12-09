@@ -20,8 +20,6 @@ name: "Nightly L2 on emule (shadow)"
 # here posts anywhere.
 
 on:
-  push: # TEMPORARY: gate proof before the workflow is on main; removed in the next commit
-    branches: [sgholami/emule-l2-nightly]
   schedule:
     # After tt-metal-l2-nightly.yaml (06:00 UTC) has started.
     - cron: "0 7 * * *"
@@ -161,8 +159,8 @@ jobs:
         env:
           GROUPS_IN: ${{ inputs.groups || 'nightly-l2,nightly-l2-p100' }}
           ARCHS_IN: ${{ inputs.archs || 'blackhole,wormhole' }}
-          MANIFESTS_IN: ${{ inputs.manifests || (github.event_name == 'push' && 'tt_cnn_unit_tests') || '' }}
-          SHARDS_IN: ${{ inputs.shards || (github.event_name == 'push' && '1') || '0' }}
+          MANIFESTS_IN: ${{ inputs.manifests || '' }}
+          SHARDS_IN: ${{ inputs.shards || '0' }}
         run: |
           set -euo pipefail
           mkdir tt-emule && tar -C tt-emule -xf "$RUNNER_TEMP/tt-emule.tar"
