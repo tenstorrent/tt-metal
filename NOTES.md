@@ -155,3 +155,32 @@ Open: the retake at load <= 16 (chain1592-d30u08, pid 1098506, run 6112's folder
 held by Quad task 15399 since 01:13 EST). A default lands only after it (update of 02:50 EST).
 Stream clip: task 1549 saved none; task 1066 has first + last Mystic 10 s latents
 (`/home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-10s-c4-s42.lat.npy`, (74592, 96): 2016 condition rows first).
+
+## State at 03:45 EST 12-09 (run 6130, after the 3rd compaction)
+
+Land head prepared, not pushed: worktree `/home/smarton/fasth3/data/t1592/land`, branch `ttp/t1592-land`,
+head c99085082f52 on origin/ltx-rt 77a54c85f2b5 (one commit, 7 files, +50/-28).
+- `attn` value of H3_VAE_DECODER_MM_FIDELITY (to_qkv, to_out, SDPA at HiFi4; ff1/ff2 own).
+- Unset key: the jobs that ran HiFi4 (all but first+last stream jobs) now run `attn`
+  (`_decoder_fidelity` in pipeline_minimax_h3.py); `hifi4` and `off` kept.
+- Fix of my own 4d95a9387816: the block no longer hands its build-time fidelity to the attention's
+  constructor (the string `attn` raised TypeError in init_device_compute_kernel_config).
+- CPU tests: 29 passed against build a29b7b89691c (unit mm_fidelity file, decode-order file, policy file);
+  both new cases fail on the pre-fix / pre-default code. Log: state/runs/6130/out/clip-1.log.
+- Commit made with SKIP=check-models-do-not-import-tests (models/tt_dit/tools/diffvae_bench.py:756, a line
+  of 978935ae2fce, not mine). Any amend needs the same SKIP.
+- Device proof so far is of tree 4d95a9387816 with the mode set after construction; building at `attn`
+  is proved only on CPU.
+
+Still to do on the land head: `ttp slop --diff`, `ttp checks --target origin/ltx-rt`, the independent
+review (opus, tt-ponytail-review skill) on the exact head.
+
+Quiet-lane retake (load <= 16, needed before the default lands): chain `chain1592-d30u08` (pid 1098506,
+run 6112) waits in `ttp lock yyz2-d30u08` (Quad task 15399 holds it since 01:13 EST). rc file:
+tt-project/state/runs/6112/chain1592-d30u08.rc. Expected attn crcs: m10 6d1f16c8, ref d5e8b1e8.
+When in and it confirms (attn <= off + 0.25 s, below hifi4, rule rows hold): `ttp push --detach` from the
+land worktree, `ttp note "landed: ..."`, `bin/fasth3-gap-row`, note to sulphur, `ttp obligation receipt o569`.
+
+Stream clip: task 1549 saved no first+last latent. Task 1066's are at
+/home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-10s-c4-s42.lat.npy ((74592, 96): 2016 condition
+rows + 72x1008); the driver would need a per-latent condition-row count. First+last stream jobs stay `off`.
