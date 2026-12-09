@@ -260,7 +260,22 @@ class _Entry:
         "src_info",
         "relayout_key",
         "cb_base",
+        # memo of the last d != 0 same-spec call: its (src, dst), last_plan() dict, program, mesh
+        "m_src",
+        "m_dst",
+        "m_plan",
+        "m_program",
+        "m_mesh",
     )
+
+
+def _canon(value, allowed):
+    """The element of `allowed` equal to value: the per-hit `in SUPPORTED[...]` re-check then
+    short-circuits on identity (a narrowed or replaced registry still compares by value)."""
+    for v in allowed:
+        if v == value:
+            return v
+    return value
 
 
 def _build_entry(input_tensor, memory_config):
@@ -269,8 +284,8 @@ def _build_entry(input_tensor, memory_config):
     in_mc = input_tensor.memory_config()
     e = _Entry()
     e.spec = input_tensor.spec
-    e.dtype = input_tensor.dtype
-    e.layout = input_tensor.layout
+    e.dtype = _canon(input_tensor.dtype, SUPPORTED["dtype"])
+    e.layout = _canon(input_tensor.layout, SUPPORTED["layout"])
     e.out_mc = _out_memory_config(input_tensor, memory_config)
     e.out_spec = _out_spec(input_tensor, e.out_mc)
     e.relayout = not _same_placement(in_mc, e.out_mc)
@@ -281,6 +296,7 @@ def _build_entry(input_tensor, memory_config):
     e.plan = "relayout" if e.relayout else ("l1_self" if e.is_l1 else "dram_stage")
     e.dram_sharded = e.out_mc.buffer_type == ttnn.BufferType.DRAM and e.out_mc.is_sharded()
     e.main = e.stage = e.src_info = e.relayout_key = e.cb_base = None
+    e.m_src = e.m_dst = e.m_plan = e.m_program = e.m_mesh = None
     if e.no_program:
         return e
     if e.relayout:
@@ -370,11 +386,19 @@ def gen_move(input_tensor: ttnn.Tensor, *, memory_config: ttnn.MemoryConfig | No
         return out
 
     dst_addr = out.buffer_address()
-    d = dst_addr - src_addr
     if not e.relayout:
-        if d == 0:
+        if dst_addr == src_addr:
             _LAST_PLAN = _NO_PROGRAM_PLAN
             return out
+        # The whole d != 0 decision is a function of (entry, src, dst): knob writes empty _FAST and
+        # cb_base is per entry. Reuse it when the pair repeats and the (shared) program still holds it.
+        if src_addr == e.m_src and dst_addr == e.m_dst:
+            program = e.m_program
+            if program._src == src_addr and program._dst == dst_addr:
+                _LAST_PLAN = e.m_plan
+                out.update_tensor_topology(input_tensor.tensor_topology())
+                return _raw_generic_op([out], e.m_mesh)
+        d = dst_addr - src_addr
         if e.dram_sharded and not DRAM_SHARDED_MOVES:
             # Stock refuses a DRAM-sharded move that has to copy (after the release, as here).
             ttnn.deallocate(out)
@@ -391,11 +415,16 @@ def gen_move(input_tensor: ttnn.Tensor, *, memory_config: ttnn.MemoryConfig | No
             regime = "disjoint"
         else:
             regime = "ordered_up" if d > 0 else "ordered_down"
-        _LAST_PLAN = {"plan": "one_program", "kind": plan, "d": d, "regime": regime}
+        plan_dict = {"plan": "one_program", "kind": plan, "d": d, "regime": regime}
+        mesh = program.mesh_descriptor(src_addr, dst_addr, device)
+        if not e.dram_sharded:  # DRAM_SHARDED_MOVES is not watched by _KnobWatch: never memoised
+            e.m_src, e.m_dst, e.m_plan, e.m_program, e.m_mesh = src_addr, dst_addr, plan_dict, program, mesh
+        _LAST_PLAN = plan_dict
         # the input's tensor topology: a tensor attribute, still readable after the release
-        return _dispatch(out, input_tensor.tensor_topology(), program.mesh_descriptor(src_addr, dst_addr, device))
+        return _dispatch(out, input_tensor.tensor_topology(), mesh)
 
     # relayout: the released source and the new storage can only overlap in the same memory
+    d = dst_addr - src_addr
     in_bt, out_bt = e.spec.memory_config.buffer_type, e.out_mc.buffer_type
     src_info, region = e.src_info, e.region
     overlap = False
