@@ -42,7 +42,7 @@
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include "llrt/hal.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
-#include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <tt-umd/types/xy_pair.hpp>

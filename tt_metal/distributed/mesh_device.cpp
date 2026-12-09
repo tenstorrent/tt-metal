@@ -41,7 +41,7 @@
 #include "tt-metalium/mesh/mesh_config.hpp"
 #include "mesh_trace.hpp"
 #include <tt-metalium/observability/profiler/profiler_types.hpp>
-#include <experimental/fabric/routing_table_generator.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include "tt-metalium/vocabulary/shape_base.hpp"
 #include <tt_stl/cleanup.hpp>
 #include <tt_stl/span.hpp>
