@@ -91,3 +91,27 @@ def test_div_rounding_without_activation(device, rounding_mode):
 
     golden = torch.div(torch_numer, torch_denom, rounding_mode=rounding_mode)
     assert torch.allclose(ttnn.to_torch(out).float(), golden, atol=0.01)
+
+
+@pytest.mark.parametrize("destination", ["preallocated", "int32"])
+def test_div_round_then_activate_with_destination(device, destination):
+    numer, denom = _patterns(torch.bfloat16)
+    tt_a = ttnn.from_torch(numer, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_b = ttnn.from_torch(denom, layout=ttnn.TILE_LAYOUT, device=device)
+    options = {}
+    if destination == "preallocated":
+        options["output_tensor"] = ttnn.empty(numer.shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    else:
+        options["dtype"] = ttnn.int32
+
+    result = ttnn.div(
+        tt_a, tt_b, rounding_mode="floor", activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.NEG)], **options
+    )
+    expected = torch.neg(torch.div(numer.float(), denom.float(), rounding_mode="floor"))
+    if destination == "preallocated":
+        assert result.buffer_address() == options["output_tensor"].buffer_address()
+        expected = expected.to(torch.bfloat16)
+    else:
+        assert result.dtype == ttnn.int32
+        expected = expected.to(torch.int32)
+    torch.testing.assert_close(ttnn.to_torch(result), expected, rtol=0, atol=0)
