@@ -3,17 +3,16 @@
 
 #include "aten_where_program_factory.hpp"
 
-#include <algorithm>
 #include <array>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <tt-metalium/hal.hpp>
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
 
+#include "aten_where_device_operation.hpp"
 #include "kernels/aten_where_args.hpp"
 
 namespace ttnn::operations::aten_where {
@@ -46,38 +45,6 @@ uint32_t cond_mask_for(DataType dtype) {
         case DataType::FLOAT32: return COND_MASK_F32;
         default: return COND_MASK_NONE;
     }
-}
-
-std::vector<uint32_t> logical_dims(const Tensor& t) {
-    const auto& shape = t.logical_shape();
-    std::vector<uint32_t> dims(shape.rank());
-    for (size_t i = 0; i < shape.rank(); ++i) {
-        dims[i] = shape[static_cast<int32_t>(i)];
-    }
-    return dims;
-}
-
-// torch's broadcast shape (the entry has already refused shapes that do not broadcast).
-std::vector<uint32_t> broadcast_dims(const std::array<std::optional<std::vector<uint32_t>>, 3>& shapes) {
-    size_t rank = 0;
-    for (const auto& s : shapes) {
-        if (s.has_value()) {
-            rank = std::max(rank, s->size());
-        }
-    }
-    std::vector<uint32_t> out(rank, 1);
-    for (const auto& s : shapes) {
-        if (!s.has_value()) {
-            continue;
-        }
-        const size_t off = rank - s->size();
-        for (size_t i = 0; i < s->size(); ++i) {
-            if ((*s)[i] != 1) {
-                out[off + i] = (*s)[i];
-            }
-        }
-    }
-    return out;
 }
 
 // _last2: the last two dims, rank 1 counting as (1, W).
@@ -138,10 +105,16 @@ ComputePath compute_path(DataType cond_dtype, DataType value_holder) {
 planner::PlanInputs plan_inputs(const AtenWhereParams& attrs, const AtenWhereInputs& t) {
     planner::PlanInputs in;
     in.operand_shapes = {
-        logical_dims(t.cond),
-        t.a.has_value() ? std::optional(logical_dims(*t.a)) : std::nullopt,
-        t.b.has_value() ? std::optional(logical_dims(*t.b)) : std::nullopt};
-    in.out_shape = broadcast_dims(in.operand_shapes);
+        where_dims(t.cond),
+        t.a.has_value() ? std::optional(where_dims(*t.a)) : std::nullopt,
+        t.b.has_value() ? std::optional(where_dims(*t.b)) : std::nullopt};
+    std::vector<std::vector<uint32_t>> tensor_shapes;
+    for (const auto& s : in.operand_shapes) {
+        if (s.has_value()) {
+            tensor_shapes.push_back(*s);
+        }
+    }
+    in.out_shape = where_broadcast_shape(tensor_shapes);
     for (size_t x = 0; x < 3; ++x) {
         in.kinds[x] = operand_kind(in.operand_shapes[x], in.out_shape);
     }
@@ -251,6 +224,7 @@ ProgramDescriptor AtenWhereProgramFactory::create_descriptor(
         TensorAccessorArgs(a_buf).append_to(ct);
         TensorAccessorArgs(b_buf).append_to(ct);
     }
+    reader.emplace_common_runtime_args({cond_buf, a_buf, b_buf});
     reader.config = ReaderConfigDescriptor{};
 
     // ---- writer ----
@@ -321,7 +295,8 @@ ProgramDescriptor AtenWhereProgramFactory::create_descriptor(
     compute.config = compute_cfg;
 
     TT_FATAL(
-        writer.common_runtime_args.size() == writer_common::COUNT &&
+        reader.common_runtime_args.size() == reader_common::COUNT &&
+            writer.common_runtime_args.size() == writer_common::COUNT &&
             compute.common_runtime_args.size() == compute_common::COUNT,
         "aten_where: common runtime argument layout is out of sync with aten_where_args.hpp");
 
@@ -333,19 +308,14 @@ ProgramDescriptor AtenWhereProgramFactory::create_descriptor(
     for (const auto& range : plan.assignment) {
         const auto [m, h, w] =
             planner::walk_coords(range.start, plan.walk_order, plan.tensor_mat, plan.tensor_ht, plan.tensor_wt);
-        std::vector<std::variant<uint32_t, Buffer*>> rargs(reader_rt::COUNT, 0u);
-        rargs[reader_rt::COND_ADDR] = cond_buf;
-        rargs[reader_rt::A_ADDR] = a_buf;
-        rargs[reader_rt::B_ADDR] = b_buf;
+        KernelDescriptor::CoreRuntimeArgs rargs(reader_rt::COUNT, 0u);
         rargs[reader_rt::M] = m;
         rargs[reader_rt::H] = h;
         rargs[reader_rt::W] = w;
         rargs[reader_rt::CORE_TILES] = range.tiles;
-        rargs[reader_rt::ISSUE_ROT] = 0u;  // STAGGER_BANKS is off
-        for (uint32_t v : planner::lead_tail(plan, m)) {
-            rargs.emplace_back(v);
-        }
-        reader.emplace_runtime_args(range.core, rargs);
+        const std::vector<uint32_t> tail = planner::lead_tail(plan, m);
+        rargs.insert(rargs.end(), tail.begin(), tail.end());
+        reader.runtime_args.emplace_back(range.core, std::move(rargs));
 
         KernelDescriptor::CoreRuntimeArgs wargs(writer_rt::COUNT, 0u);
         wargs[writer_rt::M] = m;
@@ -372,8 +342,10 @@ void AtenWhereProgramFactory::override_runtime_arguments(
     const AtenWhereInputs& t,
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // The key pins every compile-time arg, CB and per-core walk slot (M/H/W/CORE_TILES, lead digits); a hit
-    // rewrites only the tensor addresses and the number words (left out of the key).
+    // The key pins every compile-time arg, CB and per-core arg (M/H/W/CORE_TILES, lead digits); a hit rewrites only
+    // the common args the key leaves out: the tensor addresses and the number words. Those slots are themselves the
+    // record of what the last call wrote: a hit that matches every one of them writes nothing, and a hit that differs
+    // in any slot rewrites them all (each write is a plain store, so none is left half-done).
     const uint32_t out_addr = output.buffer()->address();
     const uint32_t cond_addr = t.cond.buffer()->address();
     const uint32_t a_addr = t.a.has_value() ? t.a->buffer()->address() : 0u;
@@ -381,37 +353,26 @@ void AtenWhereProgramFactory::override_runtime_arguments(
     const uint32_t word_a = attrs.word_a.value_or(0u);
     const uint32_t word_b = attrs.word_b.value_or(0u);
 
+    auto& reader = GetCommonRuntimeArgs(program, kernel_index::READER);
     auto& writer = GetCommonRuntimeArgs(program, kernel_index::WRITER);
     auto& compute = GetCommonRuntimeArgs(program, kernel_index::COMPUTE);
-    // The writer's common args record what the last call wrote (the reader's per-core addresses always equal
-    // them): a hit that repeats it writes nothing.
-    const bool addrs_same = writer[writer_common::OUT_ADDR] == out_addr &&
-                            writer[writer_common::COND_ADDR] == cond_addr && writer[writer_common::A_ADDR] == a_addr &&
-                            writer[writer_common::B_ADDR] == b_addr;
-    if (compute[compute_common::WORD_A] != word_a || compute[compute_common::WORD_B] != word_b) {
-        compute[compute_common::WORD_A] = word_a;
-        compute[compute_common::WORD_B] = word_b;
-    }
-    if (addrs_same) {
+    const bool unchanged = reader[reader_common::COND_ADDR] == cond_addr && reader[reader_common::A_ADDR] == a_addr &&
+                           reader[reader_common::B_ADDR] == b_addr && writer[writer_common::OUT_ADDR] == out_addr &&
+                           writer[writer_common::COND_ADDR] == cond_addr && writer[writer_common::A_ADDR] == a_addr &&
+                           writer[writer_common::B_ADDR] == b_addr && compute[compute_common::WORD_A] == word_a &&
+                           compute[compute_common::WORD_B] == word_b;
+    if (unchanged) {
         return;
     }
-    // Invalidate the record before the per-core writes so a throw part-way leaves no stale match.
-    writer[writer_common::OUT_ADDR] = 0u;
-    auto& reader_grid = GetRuntimeArgs(program, kernel_index::READER);
-    for (auto& column : reader_grid) {
-        for (auto& args : column) {
-            if (args.size() == 0) {
-                continue;
-            }
-            args[reader_rt::COND_ADDR] = cond_addr;
-            args[reader_rt::A_ADDR] = a_addr;
-            args[reader_rt::B_ADDR] = b_addr;
-        }
-    }
+    reader[reader_common::COND_ADDR] = cond_addr;
+    reader[reader_common::A_ADDR] = a_addr;
+    reader[reader_common::B_ADDR] = b_addr;
+    writer[writer_common::OUT_ADDR] = out_addr;
     writer[writer_common::COND_ADDR] = cond_addr;
     writer[writer_common::A_ADDR] = a_addr;
     writer[writer_common::B_ADDR] = b_addr;
-    writer[writer_common::OUT_ADDR] = out_addr;
+    compute[compute_common::WORD_A] = word_a;
+    compute[compute_common::WORD_B] = word_b;
 }
 
 }  // namespace ttnn::operations::aten_where

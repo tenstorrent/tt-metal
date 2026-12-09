@@ -81,18 +81,18 @@ enum : uint32_t {
 // Per-core runtime args; the tail at LEAD_DIGITS holds num_lead digits, then m_cond, m_a, m_b.
 namespace reader_rt {
 enum : uint32_t {
-    COND_ADDR,
-    A_ADDR,
-    B_ADDR,
     M,
     H,
     W,
     CORE_TILES,
-    ISSUE_ROT,  // bank-stagger rotation; STAGGER_BANKS is off, so always 0
     LEAD_DIGITS,
     COUNT = LEAD_DIGITS,
 };
 }  // namespace reader_rt
+// Common runtime args (same on every core): the operand addresses (0 for a number operand).
+namespace reader_common {
+enum : uint32_t { COND_ADDR, A_ADDR, B_ADDR, COUNT };
+}  // namespace reader_common
 
 // ---- Writer (BRISC, NoC1) ----
 // Compile-time args, then the TensorAccessorArgs of out, cond, a, b.
