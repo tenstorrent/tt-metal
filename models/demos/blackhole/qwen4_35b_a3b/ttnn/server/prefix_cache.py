@@ -21,7 +21,7 @@ import logging
 from collections import OrderedDict
 from dataclasses import dataclass, field
 
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, pages_needed
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.prefix_index import Node, PrefixIndex, page_keys
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.record_arena import LADDER, RecordArena, record_positions
 
@@ -116,6 +116,24 @@ class PrefixCache:
         """The scheduler-side prediction (``confirm_prefix_cache_hit``): the best resume over the pairs.  Pure: no pin, no LRU touch, no counter."""
         keys, n = page_keys(tokens, self.salt), len(tokens)
         return max(self._lookup(p, keys, n, None).resume for p in range(len(self.idx)))
+
+    def route_info(self, tokens, cap, reserve_tokens: int) -> list:
+        """Per DP pair ``(resume, fits)`` for the router (``server/routing.py``): the resume ``begin`` would serve there (capped at ``cap``, the scheduler's ``start_pos``) and whether a reservation of ``reserve_tokens`` would
+        succeed (free pages + evictable ones, the hit chain's own unreferenced pages not counted as evictable: ``reserve_shared`` references them first).  Pure: no pin, no LRU touch, no counter.  ``evictable`` is an upper
+        bound (class docstring of the pool), so ``fits`` can be optimistic: ``begin`` then raises ``PoolFull`` like before.
+        """
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.paged_kv import EXTRA
+
+        keys, n = page_keys(tokens, self.salt), len(tokens)
+        total, out = pages_needed(min(int(reserve_tokens) + EXTRA, self.kv.ctx)), []
+        with self.kv._lock:
+            for p, pool in enumerate(self.kv.pools):
+                hit = self._lookup(p, keys, n, cap)
+                unref = sum(1 for nd in hit.nodes if pool.lane_refs[nd.page] == 0)
+                with pool.lock:
+                    avail = len(pool.free) + max(0, pool.evictable() - unref)
+                out.append((hit.resume, total - len(hit.nodes) <= avail))
+        return out
 
     # ------------------------------------------------------------------------------------------------------------------ request life
     def begin(self, lane: int, tokens, start_pos: int, reserve_tokens: int, req: str = "?") -> Handle:

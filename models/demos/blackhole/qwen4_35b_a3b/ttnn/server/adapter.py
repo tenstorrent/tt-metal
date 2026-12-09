@@ -25,6 +25,7 @@ import torch
 
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.lanes import LaneTable
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, PoolFull
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.routing import pick_pair
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.shared_pool import enabled as prefix_enabled
 
 try:
@@ -558,7 +559,10 @@ class Qwen4MTPForCausalLM:
             )  # fmt: skip
         first = [None] * N
         self._calls += 1
-        rows = [(self.lanes.lane[slots[i]], [int(t) for t in tokens[i, : ends[i]]]) for i in range(N)]
+        idss = [[int(t) for t in tokens[i, : ends[i]]] for i in range(N)]
+        if self.prefix is not None:
+            self._route(slots, idss, starts, vps)
+        rows = [(self.lanes.lane[slots[i]], idss[i]) for i in range(N)]
         pending = self._begin_rows(rows, starts, vps) if self.prefix is not None else {}  # row -> (tag, handle)
         try:
             for i in range(N):
@@ -653,6 +657,34 @@ class Qwen4MTPForCausalLM:
         )  # cur None == all zero
         if not (np.array_equal(cur, eff) if cur is not None else not eff.any()):
             self.model.set_rope_shifts(eff)
+
+    def _route(self, slots, idss, starts, vps):
+        """ADM-1: the plugin's slot decides the lane and the lane decides the DP pair, but a prefix chain lives on ONE pair.  Put every text row on the pair that serves it best (``routing.pick_pair``: the longest resume among
+        the pairs with an idle lane and the pages, the slot's own pair on a tie) by swapping the slot's lane label with an IDLE slot's (``LaneTable.to_lane``): never a lane with a live request, never a lane of another row
+        of this call.  Rows with the longest ask choose first.  Nothing fits anywhere: the row stays and ``_begin_rows`` refuses it as before.
+        """
+        h, pairs = self.paged.h, self.paged.pairs
+        claimed = {self.lanes.lane[s] for s in slots}  # the lanes of this call's rows are nobody else's to take
+        for i in sorted((i for i in range(len(slots)) if i not in vps), key=lambda i: -starts[i]):
+            lane = self.lanes.lane[slots[i]]
+            info = self.prefix.route_info(idss[i], starts[i], self.context)
+            free = [
+                [l for l in range(p * h, (p + 1) * h) if l not in self._tags and l not in claimed] for p in range(pairs)
+            ]
+            usable = [fits and (bool(free[p]) or p == lane // h) for p, (_, fits) in enumerate(info)]
+            p = pick_pair([r for r, _ in info], usable, lane // h)
+            if p is None or p == lane // h:
+                continue
+            self._release_lane(
+                lane
+            )  # a re-prefill of this slot's previous request: its lane goes to the slot that takes the label
+            self.lanes.to_lane(slots[i], free[p][0])
+            claimed.discard(lane)
+            claimed.add(free[p][0])
+            logger.info(
+                "[qwen4] route call=%d row=%d slot=%d lane %d -> %d (pair %d -> %d) resume=%s",
+                self._calls, i + 1, slots[i], lane, free[p][0], lane // h, p, [r for r, _ in info],
+            )  # fmt: skip
 
     def _begin_rows(self, rows, starts, vps):
         """Prefix cache on: open every text row before the first prefill runs (``PrefixCache.begin``: its cached pages are mapped and its record pinned), rows with a hit first so a miss row's reservation cannot evict
