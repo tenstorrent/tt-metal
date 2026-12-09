@@ -45,6 +45,10 @@ a device job, from blx04 in the FastH3 project root (a job of the box's broker; 
   $T/jobs/<tag>/flash.log). Records: $T/out/<label>/<label>-<clip>.json and .mp4, lossless frames in frames/.
   read-only chip count: ttp lock $BOX -- ssh -o BatchMode=yes $BOX $T/bin/job1597.sh chips   (under 32: no job, a note to Quad)
 first job on this lane once READY: task 1591's HyperFlow and LightX2V arms.
+rows from this box count only from jobs whose own first clip matches its twin: f201 failed Quad's full tray test (a chip
+  dropped in each of two runs; Quad's note 0c6b9d4c9b94fa3c) and stays out of LTX service until the data centre repairs it.
+  A job that fails by a chip that does not read is a result: one line to Quad (ttp note --reply 0c6b9d4c9b94fa3c, with the
+  chip address and the time), never a reset, reboot or chip write of ours.
 rules on this box: never a job over 600 s; never kill a job that is not yours; never reset, power-cycle, write to a chip or change
   TDP or clocks (a reboot is asked of Quad and sulphur, never done by us); no sudo; no login, key or token on the box; touch only
   FastH3's processes and $T; leave Quad's folders (quad-traytest*, quad-triage, quad-fleet*) and the serving tree, units and boot
