@@ -5,7 +5,6 @@
 #include "graph_fabric_builder.hpp"
 
 #include <algorithm>
-
 #include <set>
 
 #include <enchantum/enchantum.hpp>
@@ -114,6 +113,14 @@ RouterGraphInputs GraphFabricBuilder::inputs_of(RouterIndex router) const {
         const RouterIndex peer = *g.routers[router].peer;
         in.link_peer = std::pair{g.routers[peer].port.node, graph_.eth_chans[peer]};
     }
+    for (const auto& e : g.edges) {
+        const auto& from = g.channels[e.from];
+        const auto& to = g.channels[e.to];
+        if (e.transport == Transport::Eth && (from.router == router || to.router == router)) {
+            auto& acks = in.first_level_ack[from.router == router ? from.vc : to.vc];
+            acks = acks.value_or(false) || e.first_level_ack;  // the graph checked that a router's edges agree
+        }
+    }
     for (ChannelIndex c : g.channels_of(router, ChannelKind::Sender)) {
         const uint32_t i = base[g.channels[c].vc] + graph_.index_in_vc[c];
         in.injection[i] = graph_.enters_ring[c];
@@ -219,12 +226,25 @@ void GraphFabricBuilder::connect_routers() {
         on_chip_.size(),
         routers_.size());
     const auto& g = graph_.logical;
+    std::set<RouterIndex> relaying;  // one relay connection per router, whatever its senders
     for (const auto& e : g.edges) {
         const RouterIndex up = g.channels[e.from].router;
         const RouterIndex down = g.channels[e.to].router;
-        if (e.transport == Transport::Noc && g.routers[up].port.node == local_node_) {
-            builder_of(up).connect_to_downstream_channel(builder_of(down), g.channels[e.to].vc, graph_.index_in_vc[e.to]);
+        if (e.transport != Transport::Noc || g.routers[up].port.node != local_node_) {
+            continue;
         }
+        if (g.channels[e.from].kind == ChannelKind::Sender) {
+            if (relaying.insert(up).second) {
+                builder_of(up).connect_inter_domain_relay(builder_of(down), graph_.index_in_vc[e.to]);
+            }
+            continue;
+        }
+        if (g.routers[up].port.plane != g.routers[down].port.plane) {
+            // a live perimeter router landing on its scatter partner's plane (validated by the graph)
+            builder_of(up).connect_inter_domain_scatter(builder_of(down), graph_.index_in_vc[e.to]);
+            continue;
+        }
+        builder_of(up).connect_to_downstream_channel(builder_of(down), g.channels[e.to].vc, graph_.index_in_vc[e.to]);
     }
     for (const auto& link : graph_.links) {
         if (g.routers[link.a].port.node == local_node_) {

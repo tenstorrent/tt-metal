@@ -393,6 +393,7 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     "ttnn.copy": data_movement.test_copy,
     "ttnn.repeat": data_movement.test_repeat,
     "ttnn.repeat_interleave": data_movement.test_repeat_interleave,
+    "ttnn.expand": data_movement.test_expand,
     "ttnn.slice": data_movement.test_slice,
     "ttnn.transpose": data_movement.test_transpose,
     "ttnn.tilize": data_movement.test_tilize,
