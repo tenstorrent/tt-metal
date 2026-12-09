@@ -41,19 +41,27 @@ inline void llk_unpack_AB_compressed_custom_mm_init(const std::uint32_t operand0
     const std::uint32_t operandA_id = get_operand_id(operand1);
     const std::uint32_t operandB_id = get_operand_id(operand0);
     const std::uint32_t operandB_face_r_dim = get_operand_face_r_dim(operandB_id);
+    // The activation tile shape comes from its CB: [{1, 2, 4, 8}, 32] (2 faces) or [32, 32] (4 faces).
+    const std::uint32_t operandB_num_faces = get_operand_num_faces(operandB_id);
 
-    _llk_unpack_AB_compressed_custom_mm_init_<transpose, clear_src>(operandB_face_r_dim);
+    // (16-byte words: a [32, 32] in0 walks its tiles by this, bf16 or block float)
+    const std::uint32_t operandB_tile_size = get_local_cb_interface(operandB_id).fifo_page_size;
+
+    _llk_unpack_AB_compressed_custom_mm_init_<transpose, clear_src>(
+        operandB_face_r_dim, operandB_num_faces, operandB_tile_size);
 }
 
 /**
- * @brief Unpack a kt_dim x ct_dim block of compressed weight tiles into SrcA and activation tiles into SrcB.
+ * @brief Unpack rt_dim x kt_dim activation tiles into SrcB and, once per activation tile-row, a kt_dim x ct_dim block
+ *        of compressed weight tiles into SrcA.
  *
- * @param operand0: CB of the activations; its read pointer is the SrcB base.
+ * @param operand0: CB of the activations, [rt_dim, kt_dim] tiles row-major; its read pointer is the SrcB base.
  * @param operand1: CB of the compressed weights; its read pointer is the start of the weight stream.
  * @param base_address_meta: Byte address of the per-tile format metadata; see
  *                           @ref _llk_unpack_AB_compressed_custom_mm_ for the layout.
  * @param kt_dim: Inner dimension in tiles, an even number from 2 to 254.
  * @param ct_dim: Output width in tiles, 1 to 64, as long as the output tiles fit in DEST.
+ * @param rt_dim: Activation tile-rows, 1 or more; each is a pass over the weight stream.
  * @note Call @ref llk_unpack_AB_compressed_custom_mm_init first.
  * @note On the math thread, pair with @ref llk_math_compressed_custom_mm.
  */
@@ -62,13 +70,21 @@ inline void llk_unpack_AB_compressed_custom_mm(
     const std::uint32_t operand1,
     const std::uint32_t base_address_meta,
     const std::uint32_t kt_dim,
-    const std::uint32_t ct_dim = 1) {
+    const std::uint32_t ct_dim = 1,
+    const std::uint32_t rt_dim = 1) {
     SAN_HOOK(unsupported());
     // Swap operands, for matmul operand0 goes to SrcB and operand1 goes to SrcA
     const std::uint32_t operandA_id = get_operand_id(operand1);
     const std::uint32_t operandB_id = get_operand_id(operand0);
     const std::uint32_t base_address_A = get_local_cb_interface(operandA_id).fifo_rd_ptr - 1;
     const std::uint32_t base_address_B = get_local_cb_interface(operandB_id).fifo_rd_ptr - 1;
+    const std::uint32_t tile_size_B = get_local_cb_interface(operandB_id).fifo_page_size;
 
-    _llk_unpack_AB_compressed_custom_mm_(base_address_A, base_address_B, base_address_meta, kt_dim, ct_dim);
+    if (ckernel::custom_mm_full_in0(get_operand_num_faces(operandB_id))) {
+        _llk_unpack_AB_compressed_custom_mm_<true /* full_in0 */>(
+            base_address_A, base_address_B, base_address_meta, kt_dim, ct_dim, rt_dim, tile_size_B);
+    } else {
+        _llk_unpack_AB_compressed_custom_mm_<false /* full_in0 */>(
+            base_address_A, base_address_B, base_address_meta, kt_dim, ct_dim, rt_dim, tile_size_B);
+    }
 }
