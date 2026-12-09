@@ -85,7 +85,12 @@ enum : uint32_t {
 };
 }  // namespace reader_tail_ct
 namespace reader_common {
-enum : uint32_t { A_ADDR, B_ADDR, COUNT };
+enum : uint32_t {
+    A_ADDR,
+    B_ADDR,
+    BIAS_ADDR,  // Buffer* (0 without a bias)
+    COUNT
+};
 }  // namespace reader_common
 namespace reader_rt {  // per core
 enum : uint32_t {
@@ -103,7 +108,6 @@ enum : uint32_t {
     K_ROTATION,
     ROW_BEGIN,
     ROW_END,
-    BIAS_ADDR,  // Buffer* (null without a bias)
     A_INJECTOR,
     COUNT  // multicast channels' args follow (Mcast::attach)
 };

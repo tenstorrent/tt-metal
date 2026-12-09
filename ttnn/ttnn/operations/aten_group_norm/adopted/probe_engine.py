@@ -16,12 +16,15 @@ usage (from the clone root, one chip through the chip tool):
 import math
 import sys
 
-import torch
 import ttnn
 
 from ttnn.operations.aten_group_norm import aten_group_norm_engine as E
 
-T = {ttnn.bfloat16: torch.bfloat16, ttnn.float32: torch.float32}
+
+def torch_dtype(dtype):
+    import torch
+
+    return {ttnn.bfloat16: torch.bfloat16, ttnn.float32: torch.float32}[dtype]
 
 
 def cfg():
@@ -31,12 +34,16 @@ def cfg():
 
 def ulp_bf16(v):
     """ULP of bfloat16 value(s) v (float64 tensor)."""
+    import torch
+
     a = v.abs().clamp(min=2.0 ** -126)
     e = torch.floor(torch.log2(a))
     return torch.pow(2.0, e - 7)
 
 
 def ulp_f32(v):
+    import torch
+
     a = v.abs().clamp(min=2.0 ** -126)
     e = torch.floor(torch.log2(a))
     return torch.pow(2.0, e - 23)
@@ -64,6 +71,8 @@ CASES = {
 
 
 def make(shape, dtype, values, seed=0):
+    import torch
+
     g = torch.Generator().manual_seed(seed)
     x = torch.randn(shape, generator=g, dtype=torch.float64)
     if values == "randn":
@@ -76,7 +85,7 @@ def make(shape, dtype, values, seed=0):
     C = shape[1]
     w = torch.randn(C, generator=g, dtype=torch.float64)
     b = torch.randn(C, generator=g, dtype=torch.float64)
-    return x.to(T[dtype]), w.to(T[dtype]), b.to(T[dtype])
+    return x.to(torch_dtype(dtype)), w.to(torch_dtype(dtype)), b.to(torch_dtype(dtype))
 
 
 def to_cl(t):
@@ -86,6 +95,8 @@ def to_cl(t):
 
 
 def run(dev, name):
+    import torch
+
     shape, G, eps, dtype, affine, values, pad = CASES[name]
     N, C = shape[:2]
     HW = math.prod(shape[2:])
@@ -99,7 +110,7 @@ def run(dev, name):
     ww = (w.double() if w is not None else torch.ones(C, dtype=torch.float64)).reshape(1, C, 1)
     bb = (b.double() if b is not None else torch.zeros(C, dtype=torch.float64)).reshape(1, C, 1)
     terms = (xn * ww).abs() + bb.abs()
-    e = to_cl(ref.to(T[dtype]).double().reshape(N, C, HW)).reshape(-1)
+    e = to_cl(ref.to(torch_dtype(dtype)).double().reshape(N, C, HW)).reshape(-1)
     terms = to_cl(terms).reshape(-1)
     xc = to_cl(x)
     kw = {}
@@ -111,7 +122,7 @@ def run(dev, name):
     if affine:
         def pack(v):
             p = ttnn.create_group_norm_weight_bias_rm(v.float(), C, 1)
-            return ttnn.from_torch(p.to(T[dtype]), dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
+            return ttnn.from_torch(p.to(torch_dtype(dtype)), dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
                                    memory_config=ttnn.DRAM_MEMORY_CONFIG)
         tw, tb = pack(w), pack(b)
     out = E.gen_group_norm(tx, num_groups=G, epsilon=eps, weight=tw, bias=tb, core_grid=ttnn.CoreGrid(x=1, y=1),
@@ -214,6 +225,8 @@ def timeit(dev, fn, reps=5):
 
 
 def perf(dev, name, mode):
+    import torch
+
     shape, G, eps = PERF[name]
     N, C = shape[:2]
     HW = math.prod(shape[2:])

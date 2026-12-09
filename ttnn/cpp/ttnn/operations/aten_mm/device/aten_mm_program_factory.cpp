@@ -107,8 +107,8 @@ std::vector<mc::Mcast> pf_make_channels(
     const distributed::MeshDevice& device, const planner::McastPlan& p, const CoreRangeSet& receivers) {
     std::vector<mc::Mcast> channels;
     channels.reserve(p.count);
+    const uint32_t sender = p.first_sender % p.group_size;
     for (uint32_t s = 0; s < p.count; ++s) {
-        const uint32_t sender = ((p.multi_injector ? s : 0u) + p.first_sender) % p.group_size;
         channels.emplace_back(
             device,
             mc::McastConfig{
@@ -215,19 +215,8 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
             ordered = ordered && ranked[rank].unit_start == rank;
         }
         if (ordered) {
-            planner::McastPlan p = plan.a_mcast;
-            if (p.count == 0) {
-                p.count = plan.num_a_slices;
-                p.noc1 = true;
-                p.handshake = false;
-                p.group_size = num_blocks_n;
-                p.row_major = true;
-                p.staggered = false;
-                p.first_sender = 0;
-                p.multi_injector = plan.a_multi_injector;
-            }
             try {
-                a_channels = pf_make_channels(mesh, p, all_cores);
+                a_channels = pf_make_channels(mesh, plan.a_mcast, all_cores);
             } catch (const std::exception&) {
                 // A group spanning more multicast rectangles than the helper supports: per-core A reads.
                 a_channels.clear();
@@ -256,6 +245,17 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         a_chunk_tiles = depth * a_window_tiles;
     }
     ProgramDescriptor desc;
+    // Split-K: the roots' gather semaphore on every core, pushed first (its id is a reader / writer compile-time arg);
+    // the multicast channels take the ids after it.
+    const CoreCoord first_core = all_cores.ranges().front().start_coord;
+    uint32_t sem_partial_gather = 0;
+    if (num_k_slices > 1) {
+        const auto id = desc.find_available_semaphore_id(first_core, tt::CoreType::WORKER);
+        TT_FATAL(id.has_value(), "aten_mm: no free semaphore for the split-K gather");
+        sem_partial_gather = *id;
+        desc.semaphores.push_back(
+            SemaphoreDescriptor{.id = sem_partial_gather, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores});
+    }
     {
         CBDescriptor a_cb = pf_cb(cb::A_CHUNK, t.a.dtype(), in.tile_a, a_chunk_tiles, all_cores);
         if (plan.transpose_a_in_l1) {
@@ -317,7 +317,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         ct[reader_ct::M_TILES_PER_IMAGE] = in.m_tiles_per_image;
         ct[reader_ct::NUM_K_SLICES] = num_k_slices;
         ct[reader_ct::CB_PARTIAL_GATHER] = cb::PARTIAL_GATHER;
-        ct[reader_ct::SEM_PARTIAL_GATHER] = planner::A_MCAST_SLICES_MAX;
+        ct[reader_ct::SEM_PARTIAL_GATHER] = sem_partial_gather;
         ct[reader_ct::B_COLUMN_MAJOR_ISSUE] = attrs.transpose_b ? 1u : 0u;  // B_STORED_PAGE_ORDER
         ct[reader_ct::B_NOC1_PERIOD] = planner::B_NOC1_PERIOD;
         TensorAccessorArgs(*t.a.buffer()).append_to(ct);
@@ -338,12 +338,13 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         tail[reader_tail_ct::A_READ_AFTER_B] = plan.a_read_after_b ? 1u : 0u;
         tail[reader_tail_ct::A_STREAM_DEPTH] = plan.a_stream_depth;
         tail[reader_tail_ct::A_STREAM_SLICE_ROWS] = plan.a_stream_slice_rows;
-        tail[reader_tail_ct::A_STREAM_AHEAD] = plan.stream_ahead;
+        tail[reader_tail_ct::A_STREAM_AHEAD] = 0u;  // A_STREAM_READ_AHEAD = K_STREAM_READ_AHEAD = 0
         tail[reader_tail_ct::B_STREAM_DEPTH] = plan.b_stream_depth;
         ct.insert(ct.end(), tail.begin(), tail.end());
         reader.compile_time_args = std::move(ct);
     }
-    reader.emplace_common_runtime_args({t.a.buffer(), t.b.buffer()});
+    reader.emplace_common_runtime_args(
+        {t.a.buffer(), t.b.buffer(), has_bias ? t.bias->buffer() : static_cast<Buffer*>(nullptr)});
 
     // ---- Writer compile-time args ----
     KernelDescriptor writer;
@@ -370,7 +371,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         ct[writer_ct::CB_PARTIAL] = fp32_regime ? cb::OUT_BLOCK : cb::PARTIAL_ACC;
         ct[writer_ct::NUM_K_SLICES] = num_k_slices;
         ct[writer_ct::CB_PARTIAL_GATHER] = cb::PARTIAL_GATHER;
-        ct[writer_ct::SEM_PARTIAL_GATHER] = planner::A_MCAST_SLICES_MAX;
+        ct[writer_ct::SEM_PARTIAL_GATHER] = sem_partial_gather;
         ct[writer_ct::A_MCAST_SLICES] = num_a_slices;
         ct[writer_ct::TRANSPOSE_A_SLICE] = transpose_a_slice ? 1u : 0u;
         ct[writer_ct::CB_A_STORED] = cb::A_STORED;
@@ -378,7 +379,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         TensorAccessorArgs(*output.buffer()).append_to(ct);
         TensorAccessorArgs(*t.a.buffer()).append_to(ct);
         std::vector<uint32_t> tail(writer_tail_ct::COUNT);
-        tail[writer_tail_ct::A_MULTI_INJECTOR] = (plan.a_multi_injector && a_mcast) ? 1u : 0u;
+        tail[writer_tail_ct::A_MULTI_INJECTOR] = 0u;  // A_MCAST_MULTI_INJECTOR = A_MCAST_2D_MULTI_INJECTOR = False
         tail[writer_tail_ct::A_ISSUE_STAGGER] = 0u;  // A_ISSUE_STAGGER = False
         tail[writer_tail_ct::A_READ_SPLIT] = a_read_split;
         tail[writer_tail_ct::CB_A_LANDED] = cb::A_LANDED;
@@ -502,8 +503,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
             }
         }
     }
-    const planner::CombineTree* tree =
-        plan.stream_k ? nullptr : &planner::combine_tree(num_k_slices, plan.stream_k ? 1 : plan.fan_in);
+    const planner::CombineTree* tree = plan.stream_k ? nullptr : &planner::combine_tree(num_k_slices, plan.fan_in);
 
     for (uint32_t rank = 0; rank < assignment.size(); ++rank) {
         const auto& [core, unit_start, num_units_this_core] = assignment[rank];
@@ -594,7 +594,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         bool a_injector = false;
         if (is_2d) {
             a_injector = (unit_start % num_blocks_n) / n_subblocks ==
-                         planner::mcast_2d_a_sender(0, unit_start / num_blocks_n, core_cols, false);
+                         planner::mcast_2d_a_sender(unit_start / num_blocks_n, core_cols);
         } else {
             a_injector = a_mcast && unit_start % num_blocks_n == 0;
         }
@@ -617,7 +617,6 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         r[reader_rt::K_ROTATION] = k_rotation;
         r[reader_rt::ROW_BEGIN] = row_begin;
         r[reader_rt::ROW_END] = row_end;
-        r[reader_rt::BIAS_ADDR] = has_bias ? t.bias->buffer() : static_cast<Buffer*>(nullptr);
         r[reader_rt::A_INJECTOR] = a_injector ? 1u : 0u;
         reader.emplace_runtime_args(core, r);
 
@@ -652,25 +651,21 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         compute.emplace_runtime_args(core, c);
     }
 
-    // ---- Semaphores and multicast channels ----
-    if (num_k_slices > 1) {
-        // The kernels take this id as a compile-time arg; it sits above the 1D A channels' ids.
-        desc.semaphores.push_back(SemaphoreDescriptor{
-            .id = planner::A_MCAST_SLICES_MAX, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores});
-    }
+    // ---- Multicast channels: their semaphores chained from the first id the gather left free ----
+    // Only the gather (on every core) is pushed so far, so the first core's free id is free on every core.
+    const auto first_channel_sem = desc.find_available_semaphore_id(first_core, tt::CoreType::WORKER);
+    TT_FATAL(first_channel_sem.has_value(), "aten_mm: no free semaphore for the multicast channels");
+    uint32_t next_sem = *first_channel_sem;
     const std::array writer_targets{std::ref(writer)};
     const std::array reader_targets{std::ref(reader)};
     if (a_mcast) {
-        const uint32_t a_sem_limit = is_2d ? num_a_slices : planner::A_MCAST_SLICES_MAX;
         for (uint32_t s = 0; s < a_channels.size(); ++s) {
-            a_channels[s].attach(desc, pf_prefix(A_MCAST_PREFIX, s), writer_targets, s);
-            TT_FATAL(
-                a_channels[s].next_semaphore_id() <= a_sem_limit, "aten_mm: A channel semaphores overlap the gather");
+            a_channels[s].attach(desc, pf_prefix(A_MCAST_PREFIX, s), writer_targets, next_sem);
+            next_sem = a_channels[s].next_semaphore_id();
         }
     } else {
         mc::attach_absent_mcast(writer, A_MCAST_PREFIX);
     }
-    uint32_t next_sem = num_a_slices;
     if (!a_stream_channels.empty()) {
         for (uint32_t s = 0; s < a_stream_channels.size(); ++s) {
             a_stream_channels[s].attach(desc, pf_prefix(A_STREAM_PREFIX, s), reader_targets, next_sem);
@@ -703,23 +698,15 @@ void AtenMmProgramFactory::override_runtime_arguments(
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     // The key (attributes + tensor specs) pins the plan, the work split, every CB and every other slot; a hit
-    // writes only the tensor addresses: reader common A / B, writer common OUT / A, the reader's per-core bias.
+    // writes only the tensor addresses: reader common A / B / bias, writer common OUT / A.
     const uint32_t a_addr = t.a.buffer()->address();
     auto& reader_common_args = GetCommonRuntimeArgs(program, kernel::READER);
     reader_common_args[reader_common::A_ADDR] = a_addr;
     reader_common_args[reader_common::B_ADDR] = t.b.buffer()->address();
+    reader_common_args[reader_common::BIAS_ADDR] = t.bias.has_value() ? t.bias->buffer()->address() : 0u;
     auto& writer_common_args = GetCommonRuntimeArgs(program, kernel::WRITER);
     writer_common_args[writer_common::OUT_ADDR] = output.buffer()->address();
     writer_common_args[writer_common::A_ADDR] = a_addr;
-    const uint32_t bias_addr = t.bias.has_value() ? t.bias->buffer()->address() : 0u;
-    auto& grid = GetRuntimeArgs(program, kernel::READER);
-    for (auto& column : grid) {
-        for (auto& args : column) {
-            if (args.size() > reader_rt::BIAS_ADDR) {
-                args[reader_rt::BIAS_ADDR] = bias_addr;
-            }
-        }
-    }
 }
 
 }  // namespace ttnn::operations::aten_mm
