@@ -5,7 +5,12 @@
 
 C = op(A) @ op(B): A logical (..., M, K) (stored (..., K, M) with transpose_a), B logical (K, N) or
 (..., K, N) (stored (N, K) / (..., N, K) with transpose_b). Output (..., M, N), a.dtype, TILE, DRAM
-interleaved. One `ttnn.generic_op` dispatch per call (reader + compute + writer).
+interleaved.
+
+The operation is the native C++ ttnn.aten_mm (ttnn/cpp/ttnn/operations/aten_mm), which checks this support
+contract and refuses inputs outside it with the same exceptions. This file keeps the contract tables
+(INPUT_TAGGERS / SUPPORTED / EXCLUSIONS), validate() for checking the contract without dispatching, and the
+public entry point.
 
 INVALID is not declared here: structurally-impossible cells live in eval/golden_tests/aten_mm/feature_spec.py.
 """
@@ -16,7 +21,7 @@ import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .aten_mm_program_descriptor import TILE, MatmulGeometry, create_program_descriptor, div_up
+TILE = 32
 
 # ---------------------------------------------------------------------------------------------------------------
 # Logical shapes (the taggers and the contract reason about the LOGICAL operands)
@@ -60,25 +65,7 @@ INPUT_TAGGERS = {
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# 2. SUPPORTED — one entry per feature_spec TARGET axis
-#    Phase 0: regime bf16_out2d_dram.
-#    Refinement 1: transpose_b=True (reader page n*Kt + k, matmul_block<transpose>), non_aligned (reader K-pad
-#    zero-fill of both operands in L1), batched B (batch axis unfolded: batch_groups = tensor_batch).
-#    Refinement 2: float32 via regime fp32_sfpu_rank1 (SFPU rank-1 updates, fp32 accumulators resident in DEST,
-#    B staged unpack-to-dest fp32); same reader / writer / work split, so every axis value above composes.
-#    Refinement 4: transpose_a=True — the reader / A-multicast injector land the STORED (k, m) A tiles (page
-#    k*Mt + m per image, K padding zeroed along the stored rows); bf16 transposes each K-window in place in L1
-#    (matmul_block PreKBlockFn over the cb_a_stored alias of cb_a_chunk), float32 reads A transposed in the splat.
-#    Refinement 5 (perf, no SUPPORTED change): bfloat16 shapes whose output fills at most half the grid split K over
-#    several cores per output block (regime bf16_splitk_combine; fp32 partials combined on the block's root core).
-#    Perf (no SUPPORTED change): the float32 engine sweeps only the valid rows of each A tile, and splits K over the
-#    grid with a combine tree when its cost model says an under-filled output wins (fp32_split_k).
-#    Refinement 7: bias=True — a (N,) / (1, N) row bias added to the fp32 sum once per output block by the core that
-#    finishes it (bf16: DEST preload or the downcast's FPU row-broadcast add; float32: SFPU row-broadcast add in DEST),
-#    on every regime above.
-#    Refinements 7b / 7c (perf, no SUPPORTED change): bfloat16 blockings on a 2-D block grid run on the 2D multicast map
-#    (A along block-rows, B along block-columns): whole-K panels resident (7b), or, when they do not fit L1, streamed
-#    rows (B resident, A in row slices through a handshake ring) or K-streamed panels (both in K windows) (7c).
+# 2. SUPPORTED
 # ---------------------------------------------------------------------------------------------------------------
 
 SUPPORTED = {
@@ -132,8 +119,7 @@ def _leading(shape):
 
 
 def _check_bias(bias, a, n):
-    """bias: None, or a device tensor of A's dtype and layout, DRAM interleaved, logical shape (N,) or (1, N): added to
-    every row of the product (F.linear's bias, addmm's row bias)."""
+    """bias: None, or a device tensor of A's dtype and layout, DRAM interleaved, logical shape (N,) or (1, N)."""
     if bias is None:
         return
     if not isinstance(bias, ttnn.Tensor):
@@ -211,69 +197,7 @@ def validate(a, b, *, transpose_a=False, transpose_b=False, bias=None, compute_k
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Public entry point
+# Public entry point: the registered C++ operation
 # ---------------------------------------------------------------------------------------------------------------
 
-
-def _output_shape(a_shape, b_shape):
-    """torch.broadcast_shapes(A_lead, B_lead) + (M, N)."""
-    a_lead, b_lead = list(a_shape[:-2]), list(b_shape[:-2])
-    rank = max(len(a_lead), len(b_lead))
-    a_lead = [1] * (rank - len(a_lead)) + a_lead
-    b_lead = [1] * (rank - len(b_lead)) + b_lead
-    lead = [max(x, y) for x, y in zip(a_lead, b_lead)]
-    return lead + [a_shape[-2], b_shape[-1]]
-
-
-def aten_mm(
-    a: ttnn.Tensor,
-    b: ttnn.Tensor,
-    *,
-    transpose_a: bool = False,
-    transpose_b: bool = False,
-    bias: ttnn.Tensor = None,
-    compute_kernel_config: ttnn.ComputeConfigDescriptor = None,
-) -> ttnn.Tensor:
-    """C = op(A) @ op(B) (+ bias, a row vector added to every row: F.linear / addmm). See module docstring."""
-    axes = validate(
-        a, b, transpose_a=transpose_a, transpose_b=transpose_b, bias=bias, compute_kernel_config=compute_kernel_config
-    )
-    compute_config = _resolve_compute_kernel_config(compute_kernel_config)
-
-    a_shape, b_shape = logical_shapes(a.shape, b.shape, transpose_a, transpose_b)
-    m, k, n = a_shape[-2], a_shape[-1], b_shape[-1]
-    batch = 1
-    for d in a_shape[:-2]:
-        batch *= d
-    geometry = MatmulGeometry(
-        batch=batch,
-        m_tiles_per_image=div_up(m, TILE),
-        tensor_k_tiles=div_up(k, TILE),
-        k_pad_valid=k % TILE,
-        tensor_n_tiles=div_up(n, TILE),
-        fold_batch=(axes["weight_batch"] == "single"),
-        m_rows_last=m % TILE or TILE,  # float32 engine: valid rows of each image's last M tile
-    )
-
-    device = a.device()
-    # allocate_tensor_on_device takes positional args only.
-    output = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(_output_shape(a_shape, b_shape)),
-        a.dtype,
-        ttnn.TILE_LAYOUT,
-        device,
-        ttnn.DRAM_MEMORY_CONFIG,
-    )
-    program_descriptor = create_program_descriptor(
-        a,
-        b,
-        output,
-        geometry,
-        transpose_a=transpose_a,
-        transpose_b=transpose_b,
-        compute_config=compute_config,
-        bias=bias,
-    )
-    # Output tensor last.
-    io_tensors = [a, b, output] if bias is None else [a, b, bias, output]
-    return ttnn.generic_op(io_tensors, program_descriptor)
+aten_mm = ttnn.aten_mm
