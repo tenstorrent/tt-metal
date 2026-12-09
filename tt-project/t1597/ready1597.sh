@@ -6,7 +6,7 @@
 set -u
 P=/home/smarton/fasth3/tt-metal/tt-project; D=/home/smarton/fasth3/data/t1597; BOX=f201; T=/home/smarton/fasth3-f201
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
-F=$($SSH $BOX "cd $T && for m in small tree build venv check flash base transformer adapters upscaler; do [ -e DONE-\$m ] && echo \"M \$m yes\" || echo \"M \$m no\"; done
+F=$($SSH $BOX "cd $T && for m in small tree build venv check flash base transformer adapters upscaler tip; do [ -e DONE-\$m ] && echo \"M \$m yes\" || echo \"M \$m no\"; done
   for d in models/flash models/minimax-h3 models/minimax-h3/transformer models/lightx2v-h3-turbo models/upscaler cache/dit cache/jit; do [ -e \$d ] && echo \"S \$d \$(timeout 60 du -sh \$d 2>/dev/null | cut -f1)\"; done
   echo \"A \$(df -h --output=avail $T | tail -1 | tr -d ' ')\"; echo \"C \$(cat tree-ba296b215de6/COMMIT 2>/dev/null)\"") || { echo "ready1597: no answer from $BOX"; exit 1; }
 m() { echo "$F" | awk -v k="$1" '$1=="M" && $2==k {print ($3=="yes") ? "sha256 equal to blx04" : "NOT YET on the box"}'; }
@@ -18,9 +18,17 @@ R=$(head -n 1 $P/t1597/ROUTE 2> /dev/null || echo "none yet")
 TXT=$(cat <<EOT
 READY f201 (host om-f2-gbh01, TYO2, 32-chip Blackhole galaxy): FastH3 device lane, written $(TZ=America/Toronto date '+%H:%M EST %m-%d') by FastH3 task 1597
 this is not a FastH3 dev box: it is a serving box FastH3 may use "as long as it's not actively serving" (message id 4386).
+  now: out of LTX service. It failed Quad's full tray test (job 447 ended 03:42 EST 12-09) and Quad runs nothing more there
+  until the data centre repairs it; free to share under ttp lock f201 (Quad's notes f77e18f509bd220f and 0c6b9d4c9b94fa3c).
 lane folder: $T ($(echo "$F" | awk '$1=="A"{print $2}') free on its disk; nothing of ours goes on /)   marker file: $T/READY
 tree: ltx-rt $(echo "$F" | awk '$1=="C"{print $2}') at $T/tree-ba296b215de6 (Python only); build $T/build-f1d42f712847, copied from blx04
-  (its ttnn and tt_metal equal that commit's); Python at $T/venv
+  (its ttnn and tt_metal equal that commit's, and every ltx-rt head's before a29b7b89691c); Python at $T/venv
+  a Flash 15 s first + last job on this older build sets MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES=0.
+tip: ltx-rt 2b2e9aef9905 at $T/tree-2b2e9aef9905 with its own build $T/build-a29b7b89691c (ltx-rt a29b7b89691c changed
+  C++ in ttnn; copied from blx04): $(ok tip && echo "on the box, import check passed 04:17 EST 12-09" || echo "NOT YET on the box").
+  $(cat $D/TIP.txt 2>/dev/null || echo "No device job has run on the tip build here yet: its first job compiles that build's kernels (STOPPED = send it again).")
+  A job at the tip names the tasks file tip.env (tree and build), or tipbuild.env (the same with the leaf writer on) for a
+  model or shape whose leaves are not built yet.
 weights, checked by sha256 against blx04's lists:
   HyperFlow Flash          $T/models/flash ($(s models/flash)): $(m flash)
   base H3: text encoder, VAE, small parts   $T/models/minimax-h3 ($(s models/minimax-h3)): $(m base)
@@ -30,8 +38,7 @@ weights, checked by sha256 against blx04's lists:
 caches: kernels $T/cache/jit ($(s cache/jit)), traces and weights $T/cache/dit ($(s cache/dit)): the leaves of Flash 10 s 1344x768
   first + last are built. Another model or shape builds its leaves in its first jobs with the tasks file build.env.
 the box's state, read when this was written: $G
-  state 1, before serving (Quad's tray test, sulphur's set-up): a job goes in only after Quad's run has ended and while nothing
-    runs or waits in the box's broker.
+  state 1, out of service (now): a job goes in while nothing runs or waits in the box's broker and no hold is on it.
   state 2, serving (sulphur's worker holds the broker): only while no user job or stream is on the box, a preemptable job of at
     most 600 s, by the route sulphur named (tt-project/t1597/ROUTE: $R), sulphur told before the first one, and the box
     given back at once for a user job. No ROUTE file: no job beside the worker.

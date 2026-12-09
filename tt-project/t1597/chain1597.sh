@@ -3,7 +3,7 @@
 # sysfs; under 32 it sends no device job and tells Quad once), then sends the leaf-build jobs and the proof job, each
 # as its own broker job (tt-device-mcp run-bg, preemptable, 600 s) under `ttp lock f201` (the lock Quad's tray test
 # shares) after `ttp occupancy f201 --step test`, then sets the proof clip's record beside its blx04 twin in
-# $D/ROWS.txt with the box's 1-minute load at each job's start and end. It judges nothing and writes no READY file.
+# $ROWS with the box's 1-minute load at each job's start and end. It judges nothing and writes no READY file.
 # A relaunched chain adopts or replays the jobs its state file names (chainlib); after a fix, T1597_GEN=<letter>
 # gives the jobs new tags.
 # Usage: ttp detach chain1597 --idle-ok "waits on the f201 broker" -- tt-project/t1597/chain1597.sh
@@ -12,9 +12,11 @@ P=/home/smarton/fasth3/tt-metal/tt-project; BOX=f201; T=/home/smarton/fasth3-f20
 D=/home/smarton/fasth3/data/t1597
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
 PLAN=wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44; CLIP=ex4s-n243-f6-e-s44
-BL=flashon-f201b; PL=flashon-f201   # the label whose jobs build the leaves, and the proof label (no build switch)
-PL2=flashon-f201r   # the proof clip a second time, a job of its own (update of 04:03 EST 12-09: READY needs both equal)
+BL=${T1597_BL:-flashon-f201b}; PL=${T1597_PL:-flashon-f201}   # the label whose jobs build the leaves, and the proof label (no build switch)
+PL2=${T1597_PL2:-flashon-f201r}   # the proof clip a second time, a job of its own (update of 04:03 EST 12-09: READY needs both equal)
 GEN=${T1597_GEN:-}
+# another tree or build as the proof (the tip check): its own labels, tasks files and rows file
+ROWS=${T1597_ROWS:-$D/ROWS.txt}; BENV=${T1597_BENV:-build.env}; PENV=${T1597_PENV:-}
 TWIN=${T1597_TWIN:-/home/smarton/fasth3/data/t1526/out/flashon-b1574/flashon-b1574-$CLIP.json}
 SRC=${T1597_SETUP_RC:-$P/state/runs/6035/resetup1597.rc}
 say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
@@ -100,7 +102,7 @@ while :; do
   [ $rc = 0 ] && break
   if [ $rc = 9 ]; then
     low=$((low + 1))
-    echo "CPU_ONLY f201 at $(TZ=America/Toronto date '+%H:%M EST'): no device job, chip read rc=9: $line" > $D/ROWS.txt
+    echo "CPU_ONLY f201 at $(TZ=America/Toronto date '+%H:%M EST'): no device job, chip read rc=9: $line" > $ROWS
     if [ $low -ge 2 ] && [ ! -e $D/chain/quad-noted ]; then
       : > $D/chain/quad-noted
       $P/harness/bin/ttp note --to Quad "f201 (om-f2-gbh01) reads under 32 chips, so FastH3 sends it no device job and resets nothing; is a repair or a reset of yours under way? Our read at $(TZ=America/Toronto date '+%H:%M EST'), from sysfs only, under the f201 lock, twice 2 minutes apart: ${line#* EST: } FastH3 task 1597 reads again every 2 minutes and starts by itself once 32 read. [Authored by AI]" > $D/chain/quad-note.log 2>&1
@@ -112,7 +114,7 @@ while :; do
   [ $((now - W0)) -ge 18000 ] && { say "CHAIN_STOP chips: no device job after 5 h (last rc=$rc)"; exit 6; }
   sleep 120
 done
-rm -f $D/ROWS.txt
+rm -f $ROWS
 
 job() {  # job <tag> <label> [env file under tasks/]: 0 done, 7 stopped on time, 8 no verdict, 76 box busy, 255 ssh lost
   local tag=$1 rc n=0 g glast= g0=; shift
@@ -163,7 +165,7 @@ run() {  # run <tag prefix> <most jobs> <label> [env file]: sends the job again,
       7) odd=0 ;;
       77) say "CHAIN_HELD $1: the gate held every read for ${T1597_GATE_MAX:-14400} s, no job sent: $(grep -a '^GATE ' $D/chain/$pre$i$GEN.log | tail -n 1 | cut -c6-220)"; exit 10 ;;
       8|76) odd=$((odd + 1)); [ $odd -ge 3 ] && break; sleep 120 ;;
-      9) echo "CPU_ONLY f201 at $(TZ=America/Toronto date '+%H:%M EST'): a job read under 32 chips: $(grep -ah CHIPS $D/chain/$pre$i$GEN.log | tail -n 1 | cut -c1-200)" > $D/ROWS.txt; break ;;
+      9) echo "CPU_ONLY f201 at $(TZ=America/Toronto date '+%H:%M EST'): a job read under 32 chips: $(grep -ah CHIPS $D/chain/$pre$i$GEN.log | tail -n 1 | cut -c1-200)" > $ROWS; break ;;
       *) break ;;
     esac
   done
@@ -171,14 +173,14 @@ run() {  # run <tag prefix> <most jobs> <label> [env file]: sends the job again,
 }
 
 # 2. the leaves a Flash clip loads, written on the box over as many jobs as it takes; 3. the proof clip
-run b 20 $BL build.env || exit 4
-run p 4 $PL || exit 5
-run q 4 $PL2 || exit 5
+run b 20 $BL $BENV || exit 4
+run p 4 $PL $PENV || exit 5
+run q 4 $PL2 $PENV || exit 5
 
 # 4. the records beside the twin
 for L in $PL $PL2 $BL; do mkdir -p $D/out/$L; scp -q -o BatchMode=yes -o ConnectTimeout=20 $BOX:$T/out/$L/$L-$CLIP.json $D/out/$L/ || say "no record of $L"; done
 scp -q -o BatchMode=yes -o ConnectTimeout=20 $BOX:$T/out/$PL/$PL-$CLIP.mp4 $BOX:$T/out/$PL/$PL-$CLIP.rows.npy $D/out/$PL/ || say "no mp4 or rows of $PL"
-python3 - $TWIN $D/out/$PL/$PL-$CLIP.json $D/out/$PL2/$PL2-$CLIP.json $D/out/$BL/$BL-$CLIP.json > $D/ROWS.txt <<'EOF'
+python3 - $TWIN $D/out/$PL/$PL-$CLIP.json $D/out/$PL2/$PL2-$CLIP.json $D/out/$BL/$BL-$CLIP.json > $ROWS <<'EOF'
 import json, os, sys
 keys = ("noise_sha256", "latent_sha256", "frames_sha256", "audio_sha256")
 recs = [(p, json.load(open(p))) for p in sys.argv[1:] if os.path.exists(p)]
@@ -195,10 +197,10 @@ ok = all(p in by and all(by[p].get(k) == twin.get(k) for k in keys) for p in sys
 print("BYTES_EQUAL" if ok else "BYTES_DIFFER", "both proof clips (two jobs) against", sys.argv[1])
 EOF
 # the box's 1-minute load at the start and end of each job of the proof label and its build label
-grep -ahE 'job1597 .*(start|end) ' $D/chain/p*.log $D/chain/q*.log $D/chain/b*.log 2> /dev/null | cut -c1-220 | sed 's/^/LOAD /' >> $D/ROWS.txt
+grep -ahE 'job1597 .*(start|end) ' $D/chain/p*$GEN.log $D/chain/q*$GEN.log $D/chain/b*$GEN.log 2> /dev/null | cut -c1-220 | sed 's/^/LOAD /' >> $ROWS
 # not byte-equal: PSNR over the lossless frames of the two clips (yuv420, uint8; CPU, one process, through fasth3-cpu)
 TY=$(dirname $TWIN)/frames/$(basename ${TWIN%.json}).yuv; PY=$D/out/$PL/$PL-$CLIP.yuv
-if grep -aq '^BYTES_DIFFER' $D/ROWS.txt && [ -s $TY ]; then
+if grep -aq '^BYTES_DIFFER' $ROWS && [ -s $TY ]; then
   nice -n 19 rsync -a -z --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH" $BOX:$T/out/$PL/frames/$PL-$CLIP.yuv $PY || say "no yuv of $PL"
   [ -s $PY ] && { $P/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I -c '
 import sys, numpy as np
@@ -211,7 +213,7 @@ allm = float(np.mean([float(((a[i].astype(np.float32) - b[i].astype(np.float32))
 w = int(np.argmax(per))
 print("PSNR_FRAMES luma %.2f dB, all planes %.2f dB over %s (twin against proof clip); lowest frame %.2f dB at frame %d; first frame %.2f dB; frames equal %d of %d"
       % (ps(float(np.mean(per))), ps(allm), a.shape, ps(per[w]), w, ps(per[0]), sum(m == 0 for m in per), n))
-' $TY $PY >> $D/ROWS.txt 2>> $D/chain/psnr.err || say "psnr step failed (chain/psnr.err)"; }
+' $TY $PY >> $ROWS 2>> $D/chain/psnr.err || say "psnr step failed (chain/psnr.err)"; }
 fi
-grep -a -E '^(BYTES_EQUAL|BYTES_DIFFER|PSNR_FRAMES)' $D/ROWS.txt
+grep -a -E '^(BYTES_EQUAL|BYTES_DIFFER|PSNR_FRAMES)' $ROWS
 say "CHAIN_DONE"

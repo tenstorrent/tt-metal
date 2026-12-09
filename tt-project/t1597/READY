@@ -1,0 +1,62 @@
+READY f201 (host om-f2-gbh01, TYO2, 32-chip Blackhole galaxy): FastH3 device lane, written 04:37 EST 12-09 by FastH3 task 1597
+this is not a FastH3 dev box: it is a serving box FastH3 may use "as long as it's not actively serving" (message id 4386).
+  now: out of LTX service. It failed Quad's full tray test (job 447 ended 03:42 EST 12-09) and Quad runs nothing more there
+  until the data centre repairs it; free to share under ttp lock f201 (Quad's notes f77e18f509bd220f and 0c6b9d4c9b94fa3c).
+lane folder: /home/smarton/fasth3-f201 (3.9T free on its disk; nothing of ours goes on /)   marker file: /home/smarton/fasth3-f201/READY
+tree: ltx-rt ba296b215de653fbed0076d0a75e3e1915e176db at /home/smarton/fasth3-f201/tree-ba296b215de6 (Python only); build /home/smarton/fasth3-f201/build-f1d42f712847, copied from blx04
+  (its ttnn and tt_metal equal that commit's, and every ltx-rt head's before a29b7b89691c); Python at /home/smarton/fasth3-f201/venv
+  a Flash 15 s first + last job on this older build sets MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES=0.
+tip: ltx-rt 2b2e9aef9905 at /home/smarton/fasth3-f201/tree-2b2e9aef9905 with its own build /home/smarton/fasth3-f201/build-a29b7b89691c (ltx-rt a29b7b89691c changed
+  C++ in ttnn; copied from blx04): on the box, import check passed 04:17 EST 12-09.
+  No device job has run on the tip build here yet: its first job compiles that build's kernels (STOPPED = send it again).
+  A job at the tip names the tasks file tip.env (tree and build), or tipbuild.env (the same with the leaf writer on) for a
+  model or shape whose leaves are not built yet.
+weights, checked by sha256 against blx04's lists:
+  HyperFlow Flash          /home/smarton/fasth3-f201/models/flash (26G): sha256 equal to blx04
+  base H3: text encoder, VAE, small parts   /home/smarton/fasth3-f201/models/minimax-h3 (135G): sha256 equal to blx04
+  base H3 transformer      /home/smarton/fasth3-f201/models/minimax-h3/transformer (62G): sha256 equal to blx04
+  adapters LightX2V 4-step and HyperFlow 8-step   /home/smarton/fasth3-f201/models/lightx2v-h3-turbo (3.9G): sha256 equal to blx04
+  learned latent upscaler  /home/smarton/fasth3-f201/models/upscaler (348M): sha256 equal to blx04
+caches: kernels /home/smarton/fasth3-f201/cache/jit (3.5G), traces and weights /home/smarton/fasth3-f201/cache/dit (90G): the leaves of Flash 10 s 1344x768
+  first + last are built. Another model or shape builds its leaves in its first jobs with the tasks file build.env.
+the box's state, read when this was written: GO nothing runs, nothing queued; idle check: 0
+  state 1, out of service (now): a job goes in while nothing runs or waits in the box's broker and no hold is on it.
+  state 2, serving (sulphur's worker holds the broker): only while no user job or stream is on the box, a preemptable job of at
+    most 600 s, by the route sulphur named (tt-project/t1597/ROUTE: none yet), sulphur told before the first one, and the box
+    given back at once for a user job. No ROUTE file: no job beside the worker.
+  tt-project/t1597/gate1597.sh check tells the state and says GO (exit 0) or BUSY with the reason (exit 75): it reads Quad's hold,
+    the broker's queue and sulphur's own idle check. Never send a job past a BUSY.
+a device job, from blx04 in the FastH3 project root (a job of the box's broker; nothing else may open a chip there):
+  ttp occupancy f201 --step test && ttp lock --timeout 1500 f201 -- tt-project/t1597/submit1597.sh <tag> <budget 150..570 s> <label> <plan> [file under tasks/]
+  (it asks the gate, then sends tt-device-mcp run-bg -w /home/smarton/fasth3-f201 -t 600 --preemptable '/home/smarton/fasth3-f201/bin/job1597.sh flash ...' and prints the job id;
+  exit 75 = BUSY, nothing sent. A chain of jobs: copy tt-project/t1597/chain1597.sh, which uses chainlib's chain_job and holds on BUSY.)
+  verdict in /home/smarton/fasth3-f201/jobs/<tag>/result: DONE; STOPPED = stopped on time, send it again and it goes on; REFUSED <why>; FAILED (log
+  /home/smarton/fasth3-f201/jobs/<tag>/flash.log). Records: /home/smarton/fasth3-f201/out/<label>/<label>-<clip>.json and .mp4, lossless frames in frames/.
+  read-only chip count: ttp lock f201 -- ssh -o BatchMode=yes f201 /home/smarton/fasth3-f201/bin/job1597.sh chips   (under 32: no job, a note to Quad)
+first job on this lane once READY: task 1591's HyperFlow and LightX2V arms.
+rows from this box count only from jobs whose own first clip matches its twin: f201 failed Quad's full tray test (a chip
+  dropped in each of two runs; Quad's note 0c6b9d4c9b94fa3c) and stays out of LTX service until the data centre repairs it.
+  A job that fails by a chip that does not read is a result: one line to Quad (ttp note --reply 0c6b9d4c9b94fa3c, with the
+  chip address and the time), never a reset, reboot or chip write of ours.
+rules on this box: never a job over 600 s; never kill a job that is not yours; never reset, power-cycle, write to a chip or change
+  TDP or clocks (a reboot is asked of Quad and sulphur, never done by us); no sudo; no login, key or token on the box; touch only
+  FastH3's processes and /home/smarton/fasth3-f201; leave Quad's folders (quad-traytest*, quad-triage, quad-fleet*) and the serving tree, units and boot
+  settings alone; copies and CPU work at nice 19; write the box's 1-minute load beside every seconds row.
+proof:
+  BYTES_EQUAL, three jobs in a row (judged 04:36 EST 12-09 from /home/smarton/fasth3/data/t1597/ROWS.txt):
+    Flash 10 s 1344x768 first + last, seed 44, 6 forwards, 243 frames, tree ba296b215de6 on build-f1d42f712847, through f201's broker.
+    jobs b1f (broker job 467, leaf writer on, 04:22-04:25 EST), p1f (468, 04:26-04:27 EST) and q1f (469, 04:27-04:29 EST) each gave
+    noise equal, latent sha256 9e4ba95f7a2ecf18, frames sha256 0b9816e082610250, audio sha256 b0a8bb3af139fae6: all equal to the
+    blx04 twin (blx04 job 343, tree 14036f3c9c2f, /home/smarton/fasth3/data/t1526/out/flashon-b1574/flashon-b1574-ex4s-n243-f6-e-s44.json).
+    chips 32 of 32 before the jobs (04:22:32 EST); no chip dropped in any of them.
+  seconds per call (the second clip of each job, warm; this box's own rows):
+    job   call_s  text enc  start-pic enc  6 forwards (each)   set-up  audio  VAE decode  between stages  1-min load
+    p1f   15.742  0.393     0.160          13.724 (2.287)      0.046   0.059  1.276       0.084           4.80
+    q1f   15.733  0.388     0.163          13.708 (2.285)      0.057   0.060  1.283       0.074           2.30
+    b1f   15.748  0.397     0.159          13.714 (2.286)      0.052   0.059  1.293       0.074           5.71
+    reconcile (p1f): 6 x 2.287 + set-up 0.046 + stages 1.888 (0.393 + 0.160 + 0.059 + 1.276) = 15.658; residue 0.084 s is the
+    time between stage marks (0.063 of it between the text encoder and the start-picture encode). Load under 16: no retake.
+    beside blx04: the twin's own job 343 was that process's first clip (42.663 s with a cold 22.8 s text encoder, load 62), so only
+    its forwards compare: 2.221 s each there, 2.287 s here (+0.066 s, +3.0 %). The project's standing blx04 row for this clip is
+    15.13 s; f201 gives 15.74 s (+0.61 s, of which 6 x 0.066 = 0.40 s is forwards).
+    gap: 15.74 s here (15.13 s on blx04) against the 8.0 s target; no cut is measured in this task.
