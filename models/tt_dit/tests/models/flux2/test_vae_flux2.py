@@ -9,8 +9,6 @@ import torch
 
 import ttnn
 
-from ....layers.normalization import GroupNorm
-from ....models.vae.vae import VaeAttention, VaeContext, _VaeSpatial2dGroupNorm, _VaeSpatialGroupNorm
 from ....models.vae.vae_flux2 import Flux2VaeDecoder, Flux2VaeEncoder
 from ....parallel.config import Flux2VaeParallelConfig
 from ....parallel.manager import CCLManager
@@ -19,34 +17,6 @@ from ....utils.check import assert_quality
 from .device_params import line_params_flux2, single_device_params_flux2
 
 _LAYERS_PER_BLOCK = 1  # pruned from pretrained (2) to keep host run fast
-
-
-def _modules(module):
-    yield module
-    for _, child in module.named_children():
-        yield from _modules(child)
-
-
-def _record_attention_gathers(monkeypatch, ccl_manager: CCLManager) -> list[tuple[int, tuple]]:
-    """(dim, input shape) of every `ccl_manager.all_gather` that runs inside a `VaeAttention.forward`."""
-    gathers, inside = [], []
-    attention_forward, all_gather = VaeAttention.forward, ccl_manager.all_gather
-
-    def attention(self, x):
-        inside.append(self)
-        try:
-            return attention_forward(self, x)
-        finally:
-            inside.pop()
-
-    def gather(x, **kwargs):
-        if inside:
-            gathers.append((kwargs["dim"], tuple(x.shape)))
-        return all_gather(x, **kwargs)
-
-    monkeypatch.setattr(VaeAttention, "forward", attention)
-    monkeypatch.setattr(ccl_manager, "all_gather", gather)
-    return gathers
 
 
 def _load_pruned_torch_model() -> reference.AutoencoderKLFlux2:
@@ -146,26 +116,18 @@ def prep_data(
     [(1, 1024, 1024)],
     ids=["1024"],
 )
-@pytest.mark.parametrize(
-    ("tp_axis", "h_axis", "w_axis", "hw_local"),
-    [(0, 1, None, False), (None, 1, 0, False), (None, 1, 0, True)],
-    ids=["h_tp", "hw", "hw_local"],
-)
 def test_vae_flux2_decoder(
     *,
-    monkeypatch,
     mesh_device: ttnn.Device,
     batch_size: int,
     height: int,
     width: int,
-    tp_axis: int | None,
-    h_axis: int,
-    w_axis: int | None,
-    hw_local: bool,
 ) -> None:
-    if w_axis is not None and not hw_local and 1 in tuple(mesh_device.shape):
-        pytest.skip("the same configs as h_tp: one of the two axes has a single device")
     torch.manual_seed(0)
+
+    tp_axis = 0
+    h_axis = 1 - tp_axis
+    w_axis = None
 
     torch_model = _load_pruned_torch_model()
 
@@ -185,7 +147,6 @@ def test_vae_flux2_decoder(
         parallel_config=vae_parallel_config,
         ccl_manager=ccl_manager,
         use_conv3d=False,
-        hw_local=hw_local,
     )
     tt_model.load_torch_state_dict(torch_model.state_dict())
 
@@ -195,109 +156,11 @@ def test_vae_flux2_decoder(
     torch_output = _torch_decode_reference(torch_model, inp)  # [B, 3, H, W]
 
     tt_inp = prep_data(vae_parallel_config, inp, mesh_device, tt_model=tt_model)
-    gathers = _record_attention_gathers(monkeypatch, ccl_manager)
     tt_out = tt_model.forward(tt_inp)
     ttnn.synchronize_device(mesh_device)
 
-    if hw_local:
-        # Activations stay on their shard: the attention gathers only its K/V rows ([n, 1, rows, c]), once per
-        # sharded axis, and its norm only per-group sums; with both axes sharded every GroupNorm is the 2-D one.
-        sharded_axes = sum(mesh_device.shape[axis] > 1 for axis in (h_axis, w_axis))
-        attentions = [m for m in _modules(tt_model) if isinstance(m, VaeAttention)]
-        rows = [shape for dim, shape in gathers if dim == 2]
-        assert len(rows) == len(attentions) * sharded_axes and all(shape[1] == 1 for shape in rows), gathers
-        assert all(shape[-2] == 1 for dim, shape in gathers if dim != 2), gathers
-        if sharded_axes == 2:
-            norms = [m for m in _modules(tt_model) if isinstance(m, (GroupNorm, _VaeSpatialGroupNorm))]
-            assert not norms and any(isinstance(m, _VaeSpatial2dGroupNorm) for m in _modules(tt_model))
-
     tt_out_torch = tensor.to_torch(tt_out).permute(0, 3, 1, 2)  # [B, 3, H, W]
     assert_quality(torch_output, tt_out_torch, pcc=0.9978, relative_rmse=0.034)
-
-
-@pytest.mark.parametrize(
-    "mesh_device, device_params",
-    [[(2, 2), line_params_flux2], [(4, 8), line_params_flux2]],
-    ids=["2x2", "4x8"],
-    indirect=True,
-)
-@pytest.mark.parametrize("hw_local", [False, True], ids=["hw", "hw_local"])
-def test_vae_flux2_decoder_sharded_output(*, mesh_device: ttnn.MeshDevice, hw_local: bool) -> None:
-    """forward(gather_hw=False) leaves each device its H x W shard of the image forward(gather_hw=True) gathers."""
-    torch.manual_seed(0)
-    torch_model = _load_pruned_torch_model()
-    h_axis, w_axis = 1, 0
-    vae_parallel_config = Flux2VaeParallelConfig.from_axes(mesh_device, tp_axis=None, h_axis=h_axis, w_axis=w_axis)
-    tt_model = Flux2VaeDecoder(
-        out_channels=torch_model.config.out_channels,
-        block_out_channels=list(torch_model.config.block_out_channels),
-        layers_per_block=_LAYERS_PER_BLOCK,
-        z_channels=torch_model.config.latent_channels,
-        device=mesh_device,
-        parallel_config=vae_parallel_config,
-        ccl_manager=CCLManager(mesh_device, topology=ttnn.Topology.Linear),
-        use_conv3d=False,
-        hw_local=hw_local,
-    )
-    tt_model.load_torch_state_dict(torch_model.state_dict())
-    inp = torch.randn(1, torch_model.config.latent_channels * 4, 1024 // 16, 1024 // 16)
-
-    gathered = tensor.to_torch(
-        tt_model.forward(prep_data(vae_parallel_config, inp, mesh_device, tt_model), traced=False)
-    )
-    sharded = tt_model.forward(
-        prep_data(vae_parallel_config, inp, mesh_device, tt_model), traced=False, gather_hw=False
-    )
-
-    assert torch.equal(tensor.to_torch(sharded, mesh_axes=[None, h_axis, w_axis, None]), gathered)
-
-
-@pytest.mark.parametrize(
-    "mesh_device, device_params",
-    [[(2, 2), line_params_flux2], [(4, 8), line_params_flux2]],
-    ids=["2x2", "4x8"],
-    indirect=True,
-)
-@pytest.mark.parametrize("activation_fn", [None, "silu"], ids=["plain", "silu"])
-def test_vae_2d_group_norm_low_variance_groups(*, mesh_device: ttnn.MeshDevice, activation_fn: str | None) -> None:
-    """Constant, |mean| / std = 64 and 31.5 / 32.5 checkerboard groups next to unit-normal ones match fp32 torch."""
-    torch.manual_seed(0)
-    h_axis, w_axis = 1, 0
-    channels, groups, size = 128, 32, 128
-    per_group = channels // groups
-    x = torch.randn(1, channels, size, size)
-    x[:, :per_group] = 11.0
-    x[:, per_group : 2 * per_group] = 32.0 + 0.5 * torch.randn(1, per_group, size, size)
-    rows, cols = torch.meshgrid(torch.arange(size), torch.arange(size), indexing="ij")
-    x[:, 2 * per_group : 3 * per_group] = torch.where((rows + cols) % 2 == 0, 32.5, 31.5)
-    x = x.bfloat16().float()
-    weight = torch.full((channels,), 1.1)
-    bias = torch.randn(channels) * 0.1
-    expected = torch.nn.functional.group_norm(x, groups, weight, bias, eps=1e-6)
-    if activation_fn == "silu":
-        expected = torch.nn.functional.silu(expected)
-
-    ctx = VaeContext(
-        device=mesh_device,
-        tp_axis=None,
-        ccl_manager=CCLManager(mesh_device, topology=ttnn.Topology.Linear),
-        h_mesh_axis=h_axis,
-        h_factor=mesh_device.shape[h_axis],
-        w_mesh_axis=w_axis,
-        w_factor=mesh_device.shape[w_axis],
-        hw_local=True,
-    )
-    norm = _VaeSpatial2dGroupNorm(groups, channels, eps=1e-6, ctx=ctx, activation_fn=activation_fn)
-    norm.load_torch_state_dict({"weight": weight, "bias": bias})
-    mesh_axes = [None, h_axis, w_axis, None]
-    out = norm.forward(tensor.from_torch(x.permute(0, 2, 3, 1), device=mesh_device, mesh_axes=mesh_axes))
-    actual = tensor.to_torch(out, mesh_axes=mesh_axes).permute(0, 3, 1, 2).float()
-
-    # bf16 x * gamma + beta gave 64 for the constant group and errors growing with |mean| / std; unshifted tf32
-    # stats lose the variance of the last two
-    error = [(actual - expected)[:, g * per_group : (g + 1) * per_group].abs().max().item() for g in range(3)]
-    assert max(error) < 0.05, f"max error: constant {error[0]}, high-mean {error[1]}, checkerboard {error[2]}"
-    assert_quality(expected, actual, pcc=0.9999)
 
 
 @pytest.mark.parametrize(

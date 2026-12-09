@@ -42,6 +42,7 @@ class CCLManager:
         self.num_links = num_links
         self.topology = topology
         self.reduce_scatter_topology = reduce_scatter_topology or topology
+        self.ring_axes = self._ring_axes()
 
         # Cache for ping pong buffers: key = (shape_tuple, dim, mesh_axis), value = [buffer1, buffer2]
         self._ping_pong_buffer_cache = {}
@@ -909,16 +910,45 @@ class CCLManager:
             use_persistent_buffer=True,
         )
 
-    def axis_topology(self, mesh_axis: int | None, topology: ttnn.Topology | None = None):
-        """The topology of a CCL along `mesh_axis` (`topology`, default the manager's): Linear for a 2-chip axis of a
-        Ring manager, which has no wrap-around link; every other axis keeps `topology`.
+    def _ring_axes(self) -> tuple[bool, ...]:
+        """Per mesh axis, whether its wrap-around link is wired: the rule the CCL ops resolve Ring by. Asked only of a
+        Ring manager on a single-host 2-D mesh with fabric; otherwise every axis longer than 2 chips counts as a ring.
+        Runs once at construction, outside any trace capture."""
+        shape = tuple(self.mesh_device.shape)
+        if (
+            ttnn.Topology.Ring not in (self.topology, self.reduce_scatter_topology)
+            or len(shape) != 2
+            or max(shape) <= 2
+            or (ttnn.using_distributed_env() and int(ttnn.distributed_context_get_size()) > 1)
+            or ttnn.get_fabric_config(self.mesh_device) == ttnn.FabricConfig.DISABLED
+        ):
+            return tuple(n > 2 for n in shape)
+        probe = ttnn.from_torch(
+            torch.zeros(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh_device
+        )
+        try:
+            return tuple(
+                n > 2 and ttnn.get_usable_topology(probe, ttnn.Topology.Ring, axis) == ttnn.Topology.Ring
+                for axis, n in enumerate(shape)
+            )
+        finally:
+            ttnn.deallocate(probe)
 
-        A longer axis keeps `topology` as before. On a partial slice of a wider ring (e.g. 4 of the 8 Galaxy columns)
-        the CCL ops resolve Linear themselves (`ttnn.get_usable_topology`), but `get_rs_ping_pong_buffer` and
-        `RowParallelLinear.forward_fused_addcmul` take this answer; tests/unit/test_ccl_axis_topology.py checks it
-        against the ops on device, the known exceptions xfailed."""
+    def axis_topology(self, mesh_axis: int | None, topology: ttnn.Topology | None = None):
+        """The topology of a CCL along `mesh_axis` (`topology`, default the manager's): Linear on an axis of a Ring
+        manager with no wired wrap-around link (a 2-chip axis, or part of a wider ring such as 4 of the 8 Galaxy
+        columns), as the ops resolve it; every other axis keeps `topology`.
+
+        The all-gathers, reduce-scatters, their ping-pong buffers and the fused matmul + reduce-scatter take this
+        answer. Ring-joint SDPA and the AGMM gate keep the manager's topology (their ops run Ring on a 2-chip axis), and
+        so do neighbor pad (`neighbor_pad` passes Linear) and the halo ops."""
         topology = topology or self.topology
-        if topology == ttnn.Topology.Ring and mesh_axis is not None and self.mesh_device.shape[mesh_axis] == 2:
+        if (
+            topology == ttnn.Topology.Ring
+            and mesh_axis is not None
+            and self.mesh_device.shape[mesh_axis] > 1
+            and not self.ring_axes[mesh_axis]
+        ):
             return ttnn.Topology.Linear
         return topology
 

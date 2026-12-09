@@ -349,15 +349,17 @@ def test_conv2d_blocking(
 @pytest.mark.parametrize(
     "device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "l1_small_size": 32768}], indirect=True
 )
-@pytest.mark.parametrize("parts", [2, 4])
-def test_conv2d_out_channel_splits_match_one_conv(*, mesh_device: ttnn.Device, parts: int) -> None:
+@pytest.mark.parametrize(("parts", "slices"), [(2, None), (4, None), (2, 2)], ids=["2", "4", "2_dram_sliced"])
+def test_conv2d_out_channel_splits_match_one_conv(*, mesh_device: ttnn.Device, parts: int, slices: int | None) -> None:
     """A conv split into `parts` output-channel slices is byte-identical to the same blocking as one conv: each output
-    channel sums the same whole inner dimension in the same order."""
+    channel sums the same whole inner dimension in the same order. With `slices` DRAM slices, every part is sliced."""
     height, width, in_channels, out_channels = 64, 64, 256, 256
     torch_model = torch.nn.Conv2d(in_channels=in_channels, out_channels=out_channels, kernel_size=3, padding=1)
     torch.nn.init.normal_(torch_model.weight)
     torch.nn.init.normal_(torch_model.bias)
     torch_input = torch.randn(1, height, width, in_channels)
+    with torch.no_grad():
+        torch_output = torch_model(torch_input.permute(0, 3, 1, 2))
 
     outputs = []
     for splits in (1, parts):
@@ -372,13 +374,61 @@ def test_conv2d_out_channel_splits_match_one_conv(*, mesh_device: ttnn.Device, p
             ),
         )
         tt_model.load_torch_state_dict(torch_model.state_dict())
+        if slices is not None:
+            shape = (height, width, in_channels, out_channels)
+            configure_conv2d(tt_model, slice_params={tuple(mesh_device.shape): {shape: slices}})
         tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, device=mesh_device, layout=ttnn.TILE_LAYOUT)
         outputs.append(ttnn.to_torch(ttnn.get_device_tensors(tt_model(tt_input))[0]))
         if splits > 1:
             assert set(tt_model._weight_parts) == {(part, splits) for part in range(splits)}
             assert sorted(key[-2:] for key in tt_model._prepared) == [(part, splits) for part in range(splits)]
+        if slices is not None:
+            assert {key[3] for key in tt_model._prepared} == {slices}
 
     assert torch.equal(*outputs)
+    assert_quality(torch_output, outputs[1].permute(0, 3, 1, 2), pcc=0.999_500)
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "l1_small_size": 32768}], indirect=True
+)
+@pytest.mark.parametrize("mesh_axis_kwarg", ["out_mesh_axis", "in_mesh_axis"])
+def test_conv2d_blocking_tensor_parallel(*, mesh_device: ttnn.Device, mesh_axis_kwarg: str) -> None:
+    """A tensor-parallel conv runs `blocking` on its local channels and matches torch."""
+    height, width, in_channels, out_channels = 128, 128, 512, 512
+    blocking = Conv2dBlocking(64, double_buffer=True, full_inner_dim=True, shard_layout=_HEIGHT)
+    ccl_manager = CCLManager(mesh_device, topology=ttnn.Topology.Linear)
+    torch_model = torch.nn.Conv2d(in_channels=in_channels, out_channels=out_channels, kernel_size=3, padding=1)
+    torch.nn.init.normal_(torch_model.weight)
+    torch.nn.init.normal_(torch_model.bias)
+    torch_input = torch.randn(1, in_channels, height, width)
+    with torch.no_grad():
+        torch_output = torch_model(torch_input)
+
+    tt_model = Conv2d(
+        in_channels,
+        out_channels,
+        kernel_size=3,
+        padding=1,
+        mesh_device=mesh_device,
+        ccl_manager=ccl_manager,
+        blocking=blocking,
+        **{mesh_axis_kwarg: 1},
+    )
+    tt_model.load_torch_state_dict(torch_model.state_dict())
+    tt_input = ttnn.from_torch(
+        torch_input.permute(0, 2, 3, 1),
+        dtype=ttnn.bfloat16,
+        device=mesh_device,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=-1),
+        layout=ttnn.TILE_LAYOUT,
+    )
+    configs = _record_conv_configs(tt_model)
+    tt_out = vae_all_gather(ccl_manager, tt_model(tt_input))
+    assert configs == [_conv_config_fields(blocking)]
+    tt_out_torch = ttnn.to_torch(ttnn.get_device_tensors(tt_out)[0]).permute(0, 3, 1, 2)
+    assert_quality(torch_output, tt_out_torch, pcc=0.999_500)
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)

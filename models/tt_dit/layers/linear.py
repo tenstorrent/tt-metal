@@ -771,7 +771,8 @@ class RowParallelLinear(Module):
         ):
             msg = "the fused op does not run a 2-chip Ring axis"
             raise ValueError(msg)
-        if self.ccl_manager.axis_topology(self.mesh_axis) != ttnn.Topology.Ring or topology not in (
+        rs_topology = self.ccl_manager.axis_topology(self.mesh_axis, self.ccl_manager.reduce_scatter_topology)
+        if rs_topology != ttnn.Topology.Ring or topology not in (
             None,
             ttnn.Topology.Ring,
         ):
@@ -838,7 +839,7 @@ class RowParallelLinear(Module):
             else self.mm_memory_config,
             rs_intermediate_mem_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
             rs_output_mem_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
-            topology=self.ccl_manager.axis_topology(self.mesh_axis) if topology is None else topology,
+            topology=rs_topology if topology is None else topology,
             cluster_axis=self.mesh_axis,
             compute_kernel_config=compute_kernel_config or self.compute_config,
             barrier_semaphore=None if use_persistent_buffer else self.ccl_manager.get_barrier_semaphore(self.mesh_axis),
