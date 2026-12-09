@@ -7,6 +7,8 @@ the decode chain's state tensors (``QsaChipStock.kv / idx / ring``, the zero-cen
   * ``kv``   [1,U,ctx,512] bf16 RM, row u*ctx + p = [V | K roped] of position p of user slot u           (``ttnn.experimental.slice_write``)
   * ``idx``  [U,1,block_rows,128] bf16 TILE, row b of slot u = pooled -> zero-centred rms_norm -> RoPE(4b) index key of the COMPLETE block b
   * ``ring`` [1,U,32,128] bf16 TILE, tile row s of slot u = the raw index key of the latest position < T with position % 4 == s
+With ``QWEN4_PAGED_IDX`` (``chain.pidx``) ``idx`` is the paged pool ``[pages,1,32,128]`` addressed by the KV page id instead: the chunk blocks go in through ``paged_fill_cache`` and the score reads a dense
+staging slab gathered from the lane's pages (``QsaPrefill._write_blocks_paged`` / ``_idx_stage``); flag off none of that code runs.
 (``update_padded_kv_cache`` on the flat views for the two TILE caches: 32-row aligned starts, so the unaligned head of a chunk is re-written from
 the cache itself.)  The chunk (positions ``p0 .. p0 + T - 1``) may start anywhere: the previous chunk's state IS this chunk's initial state (K/V rows,
 compressed blocks, the ring that carries the raw keys of the open block).
@@ -23,6 +25,7 @@ import numpy as np
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_idx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import DTYPES, dm
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import DRAM, TILE, _rope
 
@@ -120,14 +123,19 @@ def sparse_kvl(p0: int, t: int, ratio: int = 4) -> int:
     return _ceil(max((p0 + t) // ratio, (p0 - p0 % TILE) // ratio + 1), TILE)
 
 
-def chunk_violation(p0: int, t: int, ctx: int, ratio: int = 4, topk: int = 512) -> str | None:
+def chunk_violation(
+    p0: int, t: int, ctx: int, ratio: int = 4, topk: int = 512, *, page_aligned: bool | None = None
+) -> str | None:
     """Host replay of every device-op precondition a QSA prefill chunk (positions p0 .. p0 + t - 1, pool of ``ctx`` rows) can break, as the C++ validations state them (None = the chunk is fine):
     ``prepare`` (pool bound, block-mask width, >= topk compressed rows) and, in the sparse regime, ``indexer_score_dsa`` (chunk_start tile-aligned, chunk_start < T * ratio, 0 < kv_len <= T, kv_len tile-aligned,
     chunk_start < kv_len * ratio: indexer_score_device_operation.cpp ``validate_chunk_start`` / ``validate_runtime_values``) and ``topk_large_indices`` (k % 16 == 0, 0 < valid_length <= row width).
     A violation is a TT_FATAL on the device (the whole EngineCore dies), so the server asks this before it touches a lane (``adapter.prefill_admissible``).
+    ``page_aligned`` (IDX, ``QWEN4_PAGED_IDX``; None = ``paged_idx.enabled()``): the paged index writes whole 128-token pages (``paged_fill_cache``), so a chunk must start on a page boundary.
     """
     if p0 + t > ctx - 1:
         return f"chunk positions {p0}..{p0 + t - 1} exceed the pool (ctx {ctx})"
+    if (paged_idx.enabled() if page_aligned is None else page_aligned) and p0 % paged_idx.PAGE:
+        return f"paged index: chunk start {p0} is not a multiple of {paged_idx.PAGE} (one index page = 32 compressed blocks)"
     if p0 + t <= DENSE_CTX:
         return None  # dense regime: no indexer / topk
     block_rows = ctx // ratio + TILE  # T of the index cache (QsaShape.block_rows)
@@ -782,23 +790,31 @@ class QsaPrefill:
 
         def score():
             """Causal compressed-key scores of every query over the user's idx rows (index_state wrote the chunk's own blocks first)."""
+            key, slot = ch.idx, user
+            if self.pidx is not None:  # IDX: the lane's pages gathered into a dense [1,1,kvl,128] slab, no slot index
+                key, slot = self._idx_stage(user, pr["kvl"]), None
             T["sc"] = ttnn.experimental.indexer_score_dsa(
                 T["iqr"],
-                ch.idx,
+                key,
                 pr["gate_w"],
                 chunk_start_idx=p0 - pr["r0"],
                 key_compression_ratio=s.ratio,
                 kv_len=pr["kvl"],
-                cache_batch_idx=user,
+                cache_batch_idx=slot,
                 compute_kernel_config=self.ckc_idx,
                 **self.idx_kw,
-            )  # [1,1,Sq,block_rows] bf16 RM, future columns -inf, only [0, kvl) written
+            )  # [1,1,Sq,block_rows] bf16 RM, future columns -inf, only [0, kvl) written (paged: [1,1,Sq,kvl])
+            if key is not ch.idx:
+                ttnn.deallocate(key)
             self._free("iqr")
 
         def topk():
-            ids = ttnn.experimental.topk_large_indices(
-                T["sc"], k=s.topk, valid_length=pr["kvl"]
-            )  # u32 RM [1,1,Sq,512], -inf picks = 0xFFFFFFFF
+            if self.pidx is not None:  # IDX: THE top-k seam, the op decode and the hit restore run
+                ids = paged_idx.topk(T["sc"], s.topk, valid_length=pr["kvl"])
+            else:
+                ids = ttnn.experimental.topk_large_indices(
+                    T["sc"], k=s.topk, valid_length=pr["kvl"]
+                )  # u32 RM [1,1,Sq,512], -inf picks = 0xFFFFFFFF
             self._free("sc")
             if pr["sq"] != tp:
                 ids2 = ttnn.slice(ids, (0, 0, pr["r0"], 0), (1, 1, pr["r0"] + tp, s.topk), memory_config=DRAM)
@@ -948,6 +964,8 @@ class QsaPrefill:
         """blk [1,1,nbp,128] TILE (rows >= nb are padding): write block rows b0..b0+nb-1 of slot ``user`` of ``idx``. ``update_padded_kv_cache`` needs a
         32-row aligned start, so the slab is [rows ba..b0-1 re-read from idx | the new blocks | zero pad] from ba = b0 rounded down to 32.
         """
+        if self.pidx is not None:
+            return self._write_blocks_paged(blk, user, b0, nb)
         s, ch = self.s, self.chain
         rm = ttnn.ROW_MAJOR_LAYOUT
         ba = (b0 // TILE) * TILE
@@ -981,6 +999,58 @@ class QsaPrefill:
         update_rows(ch.idx_flat, slab, user * s.block_rows + ba, self._mask(s.idx_dim))
         for x in tmp:
             ttnn.deallocate(x)
+
+    # ---- IDX (QWEN4_PAGED_IDX): the helpers below run only under ``if self.pidx is not None``
+    def _idx_owner(self) -> int:
+        """DP pair whose page table this request writes through: the pair of ``self.rm`` (set by ``Sp4Ops.mixer`` around ``forward``); it must be one of the pairs the mesh devices belong to."""
+        pair = next((p for p, r in enumerate(self.rowmaps or ()) if r is self.rm), None)
+        if pair is None:
+            raise RuntimeError("paged index: the prefill row map is not one of qp.rowmaps (qp.rm wiring)")
+        if pair not in self._idx_pairs():
+            raise RuntimeError(
+                f"paged index: the owner pair {pair} is not on this mesh (device pairs {self._idx_pairs()})"
+            )
+        return pair
+
+    def _idx_pairs(self) -> list:
+        """The DP pair of every device of the mesh (the S1 table's own ``pairs``); [0] for the one-device views of tests."""
+        t = self.pidx.table
+        return [0] if t is None or t.pairs is None else t.pairs
+
+    def _idx_up(self, tabs, dtype):
+        """Upload one torch table per device (``PerDevice.upload`` of the S1 table's ``pd``; one device: a plain upload) as a ROW_MAJOR DRAM tensor."""
+        t, rm = self.pidx.table, ttnn.ROW_MAJOR_LAYOUT
+        if t is None or t.pd is None:
+            return ttnn.from_torch(tabs[0], dtype=dtype, layout=rm, device=self.dev, memory_config=DRAM)
+        return t.pd.upload(tabs, dtype, rm, DRAM)
+
+    def _write_blocks_paged(self, blk, user, b0, nb):
+        """blk [1,1,nbp,128] TILE (nbp = nb rounded to a page of 32 blocks, rows >= nb zero): the chunk's index blocks go to the lane's pages b0 / 32 .. by ``paged_fill_cache`` (a raw tile copy, one page per 32 blocks).
+        The chunk starts on a page boundary (``chunk_pages`` refuses otherwise); the other pair's devices get an all-scratch table, so nothing real is written there (no owner blend).
+        """
+        if blk.shape[2] != _ceil(nb, TILE):
+            raise ValueError(f"paged index write: {blk.shape[2]} rows for {nb} blocks (pages of {TILE})")
+        tabs = self.pidx.chunk_tables(self._idx_owner(), user, b0 * self.s.ratio, nb, self._idx_pairs())
+        tab = self._idx_up(tabs, ttnn.int32)
+        ttnn.experimental.paged_fill_cache(self.chain.idx, blk, tab, batch_idx=0)
+        ttnn.deallocate(tab)
+
+    def _idx_stage(self, user, kvl):
+        """The lane's first ``kvl`` index rows as a dense [1,1,kvl,128] bf16 TILE slab, gathered through its page row (G1 ``idx_page_gather``; pages past the mapped ones read the scratch page, whose columns the score masks);
+        the stock ``indexer_score_dsa`` scores over it with no slot index.  The caller frees it."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import qsa_q4
+
+        tab = self._idx_up(self.pidx.stage_tables(self._idx_owner(), user, kvl, self._idx_pairs()), ttnn.uint32)
+        stage = ttnn.zeros(
+            (1, 1, _ceil(kvl, TILE), self.s.idx_dim),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.dev,
+            memory_config=DRAM,
+        )
+        qsa_q4.idx_page_gather(self.chain.idx, tab, stage)
+        ttnn.deallocate(tab)
+        return stage
 
     @property
     def pidx(self):
