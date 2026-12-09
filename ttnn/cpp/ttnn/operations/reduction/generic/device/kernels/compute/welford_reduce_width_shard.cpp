@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/sqrt.h"
@@ -47,6 +49,34 @@ inline void accumulate_width_shard_m2() {
 }  // namespace ckernel::sfpu
 #endif
 
+// Each of the two FP32 accumulation chains sees at most 128 samples before
+// folding. This bounds rounding both when summing shifts from an outlying
+// anchor and when adding small squared residuals after a large one.
+constexpr uint32_t width_block_tiles = 8;
+
+template <TwoPassAccumulation phase, uint32_t tiles>
+inline void accumulate_width_shard(DataflowBuffer& input) {
+    for (uint32_t begin = 0; begin < tiles; begin += width_block_tiles) {
+        const uint32_t end = std::min(begin + width_block_tiles, tiles);
+        for (uint32_t t = begin; t < end; ++t) {
+            if constexpr (phase == TwoPassAccumulation::ShiftedSum) {
+                input.wait_front(t + 2);
+            }
+            transpose_tile(dfb::in, t + 1, 0);
+            if constexpr (phase == TwoPassAccumulation::ShiftedSum) {
+                two_pass_stats_update_shifted_rows<phase>(0, 0, 32);
+            } else {
+                MATH((_llk_math_welfords_sfpu_params_(sfpu::accumulate_width_shard_m2, 0)));
+            }
+        }
+        if constexpr (tiles > width_block_tiles) {
+            // The anchor is live in the SFPU, so DST tile 1 is free for the running total.
+            MATH((
+                _llk_math_welfords_sfpu_params_(sfpu::_two_pass_fold_accumulator_block_, 1, begin == 0, end == tiles)));
+        }
+    }
+}
+
 void kernel_main() {
     constexpr uint32_t tiles = get_arg(args::tiles);
     constexpr uint32_t count = tiles * 32;
@@ -59,19 +89,12 @@ void kernel_main() {
     input.wait_front(1);
     transpose_tile(dfb::in, 0, 1);
     two_pass_stats_update_shifted_rows<TwoPassAccumulation::ShiftedSum, TwoPassAnchor::Initialise>(1, 0, 1);
-    for (uint32_t t = 0; t < tiles; ++t) {
-        input.wait_front(t + 2);
-        transpose_tile(dfb::in, t + 1, 0);
-        two_pass_stats_update_shifted_rows<TwoPassAccumulation::ShiftedSum>(0, 0, 32);
-    }
+    accumulate_width_shard<TwoPassAccumulation::ShiftedSum, tiles>(input);
     MATH((
         _llk_math_welfords_sfpu_params_(sfpu::finish_width_shard_mean, 1, __builtin_bit_cast(uint32_t, 1.0f / count))));
-    for (uint32_t t = 0; t < tiles; ++t) {
-        transpose_tile(dfb::in, t + 1, 0);
-        MATH((_llk_math_welfords_sfpu_params_(sfpu::accumulate_width_shard_m2, 0)));
-    }
+    accumulate_width_shard<TwoPassAccumulation::CentredM2, tiles>(input);
     input.pop_front(tiles + 1);
-    two_pass_stats_save_state(0);
+    two_pass_stats_save_state<(tiles <= width_block_tiles)>(0);
     tile_regs_commit();
     partial.reserve_back(2);
     tile_regs_wait();

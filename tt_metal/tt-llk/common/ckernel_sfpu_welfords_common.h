@@ -752,6 +752,29 @@ sfpi_inline void _two_pass_store_split_mean_var_to_dst_row_(std::uint32_t recipr
     TTI_SFPSTORE(ckernel::p_sfpu::LREG7, sfpi::SFPSTORE_MOD0_FMT_SRCB, WELFORD_SFPU_DST_ADDR_MOD, WELFORD_SFPU_M2_TILE_OFFSET + offset3);
 }
 
+/**
+ * Fold one block's two accumulation chains (shifted sum or M2) into a running
+ * total at raw offset zero of the current scratch tile. The first block does
+ * not read scratch. The last leaves the total in LREG5 with LREG6 zero.
+ * LREG4 and LREG7 remain live across blocks.
+ */
+sfpi_inline void _two_pass_fold_accumulator_block_(bool first, bool last)
+{
+    TTI_SFPADD(ckernel::p_sfpu::LREG5, ckernel::p_sfpu::LCONST_1, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LREG5, 0);
+    TTI_SFPLOADI(ckernel::p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, 0);
+    if (!first)
+    {
+        TTI_SFPLOAD(ckernel::p_sfpu::LREG0, sfpi::SFPLOAD_MOD0_FMT_SRCB, WELFORD_SFPU_DST_ADDR_MOD, 0);
+        TTI_SFPADD(ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LCONST_1, ckernel::p_sfpu::LREG5, ckernel::p_sfpu::LREG5, 0);
+        WELFORD_SFPU_ONLINE_HAZARD_NOP();
+    }
+    if (!last)
+    {
+        TTI_SFPSTORE(ckernel::p_sfpu::LREG5, sfpi::SFPSTORE_MOD0_FMT_SRCB, WELFORD_SFPU_DST_ADDR_MOD, 0);
+        TTI_SFPLOADI(ckernel::p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATB, 0);
+    }
+}
+
 /** Store the retained LREG7 anchor at raw offset zero of the current DST tile. */
 sfpi_inline void _two_pass_store_anchor_to_dst_()
 {
