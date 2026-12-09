@@ -17,62 +17,130 @@ import torch
 import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda import kda_forward_reference
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     LayerNrmseThresholds,
     assert_matches_reference,
     build_layer,
     collect_mesh_accuracy_and_determinism_results,
+    kda_device_params,
     mla_row_permutation,
     reference_case,
     to_sp_input,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda.kda import KdaState
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import assert_bit_identical, make_actual_start
 
-pytestmark = [
-    run_for_blackhole(),
-    pytest.mark.parametrize("mesh_device", [(2, 4)], indirect=True),
-    pytest.mark.parametrize(
-        "device_params",
-        [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}],
-        indirect=True,
-    ),
-]
+pytestmark = run_for_blackhole()
+
+# One 4x4 prefill stage (a Galaxy tray half) runs only its deployed layout: SP=4 on the axis-0 line, TP=4
+# on the axis-1 ring.
+_ON_4X4_STAGE = pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4")
+_ON_DISTRIBUTED_MESHES = pytest.mark.parametrize(
+    "mesh_device,device_params,tensor_parallel_axis",
+    [
+        pytest.param((2, 4), kda_device_params((2, 4)), 1, id="2x4-tp1"),
+        pytest.param((4, 2), kda_device_params((4, 2)), 1, id="4x2-tp1"),
+        pytest.param((4, 4), kda_device_params((4, 4)), 1, marks=_ON_4X4_STAGE, id="4x4-torus-x"),
+        pytest.param((4, 4), kda_device_params((4, 4), wrap_both_axes=True), 1, marks=_ON_4X4_STAGE, id="4x4-torus-xy"),
+    ],
+    indirect=["mesh_device", "device_params"],
+)
 
 SEQUENCE = 1280
 
 
+_SP2_EXHAUSTIVE_STARTS = tuple(start for start in range(0, 5120, 32) if start not in (0, 1280, 1312))
+_SP2_SPLITS = tuple(rank * 640 + split for rank in range(2) for split in (0, 32, 320, 608))
+_SP4_SPLITS = tuple(rank * 320 + split for rank in range(4) for split in (0, 32, 160, 288))
+
+
 @pytest.mark.parametrize(
-    "tensor_parallel_axis,sequence,actual_starts,summary_group_chunks,state_peak",
+    "mesh_device,device_params,tensor_parallel_axis,sequence,actual_starts,summary_group_chunks,state_peak",
     [
-        pytest.param(1, 5120, (0, 1280, 1312), 20, 0.65, id="SP2-four-groups-representative"),
         pytest.param(
+            (2, 4),
+            kda_device_params((2, 4)),
             1,
             5120,
-            tuple(start for start in range(0, 5120, 32) if start not in (0, 1280, 1312)),
+            (0, 1280, 1312),
+            20,
+            0.65,
+            id="2x4-SP2-four-groups-representative",
+        ),
+        pytest.param(
+            (2, 4),
+            kda_device_params((2, 4)),
+            1,
+            5120,
+            _SP2_EXHAUSTIVE_STARTS,
             20,
             0.65,
             marks=pytest.mark.extended_actual_start,
-            id="SP2-four-groups-exhaustive-remainder",
+            id="2x4-SP2-four-groups-exhaustive-remainder",
         ),
-        pytest.param(0, 10240, (0, 2560, 32, 640, 1312, 2528, 6432), 20, 0.65, id="SP4-four-groups"),
         pytest.param(
+            (4, 2),
+            kda_device_params((4, 2)),
+            1,
+            10240,
+            (0, 2560, 32, 640, 1312, 2528, 6432),
+            20,
+            0.65,
+            id="4x2-SP4-four-groups",
+        ),
+        pytest.param(
+            (2, 4), kda_device_params((2, 4)), 1, 1280, _SP2_SPLITS, 5, 0.6, id="2x4-SP2-boundaries-and-splits"
+        ),
+        pytest.param(
+            (4, 2), kda_device_params((4, 2)), 1, 1280, _SP4_SPLITS, 5, 0.6, id="4x2-SP4-boundaries-and-splits"
+        ),
+        pytest.param(
+            (4, 4),
+            kda_device_params((4, 4)),
+            1,
+            10240,
+            (0, 2560, 32, 640, 1312, 2528, 6432),
+            20,
+            0.65,
+            marks=_ON_4X4_STAGE,
+            id="4x4-SP4-four-groups",
+        ),
+        pytest.param(
+            (4, 4),
+            kda_device_params((4, 4), wrap_both_axes=True),
+            1,
+            10240,
+            (0, 2560, 32, 640, 1312, 2528, 6432),
+            20,
+            0.65,
+            marks=_ON_4X4_STAGE,
+            id="xy4-SP4-four-groups",
+        ),
+        pytest.param(
+            (4, 4),
+            kda_device_params((4, 4)),
             1,
             1280,
-            tuple(rank * 640 + split for rank in range(2) for split in (0, 32, 320, 608)),
+            _SP4_SPLITS,
             5,
             0.6,
-            id="SP2-boundaries-and-splits",
+            marks=_ON_4X4_STAGE,
+            id="4x4-SP4-boundaries-and-splits",
         ),
         pytest.param(
-            0,
+            (4, 4),
+            kda_device_params((4, 4), wrap_both_axes=True),
+            1,
             1280,
-            tuple(rank * 320 + split for rank in range(4) for split in (0, 32, 160, 288)),
+            _SP4_SPLITS,
             5,
             0.6,
-            id="SP4-boundaries-and-splits",
+            marks=_ON_4X4_STAGE,
+            id="xy4-SP4-boundaries-and-splits",
         ),
     ],
+    indirect=["mesh_device", "device_params"],
 )
 def test_actual_start_matches_natural_order(
     mesh_device, tensor_parallel_axis, sequence, actual_starts, summary_group_chunks, state_peak
@@ -110,6 +178,7 @@ def test_actual_start_matches_natural_order(
                 sp_axis=sp_axis,
                 tp_axis=tensor_parallel_axis,
                 config=config,
+                page_channels=layer.convolution_page_channels,
                 label=f"SP{sp_size} T{sequence} start={actual_start}",
                 state_linf_threshold=state_peak,
                 nrmse=LayerNrmseThresholds(output=0.02, recurrent=0.03, convolution=0.003),
@@ -122,7 +191,7 @@ def test_actual_start_matches_natural_order(
                     ttnn.deallocate(tensor)
 
 
-@pytest.mark.parametrize("tensor_parallel_axis", [0, 1])
+@_ON_DISTRIBUTED_MESHES
 @pytest.mark.parametrize("split", [False, True], ids=["baseline", "midpoint-rank1"])
 def test_actual_start_is_deterministic_and_matches_reference(
     mesh_device: ttnn.MeshDevice,
@@ -160,19 +229,43 @@ def test_actual_start_is_deterministic_and_matches_reference(
         sp_axis=sp_axis,
         tp_axis=tensor_parallel_axis,
         config=config,
+        page_channels=layer.convolution_page_channels,
         label=f"tp_axis={tensor_parallel_axis} start={actual_start}",
         nrmse=LayerNrmseThresholds(output=0.02, recurrent=0.03, convolution=0.003),
     )
 
 
-def test_split_trace_replay_is_bit_identical(mesh_device: ttnn.MeshDevice) -> None:
-    """Two replays of the complete split layer must produce identical outputs and carries."""
-    tensor_parallel_axis = 1
-    sp_axis = 0
-    sp_size = 2
-    local_rows = SEQUENCE // sp_size
+# 5120-token cases use state_peak 0.65, as in test_actual_start_matches_natural_order.
+@pytest.mark.parametrize(
+    "mesh_device,device_params,tensor_parallel_axis,sequence,state_peak",
+    [
+        pytest.param((2, 4), kda_device_params((2, 4)), 1, SEQUENCE, 0.6, id="2x4-tp1"),
+        pytest.param((4, 2), kda_device_params((4, 2)), 1, SEQUENCE, 0.6, id="4x2-tp1"),
+        pytest.param((4, 4), kda_device_params((4, 4)), 1, SEQUENCE, 0.6, marks=_ON_4X4_STAGE, id="4x4-torus-x"),
+        pytest.param(
+            (8, 4),
+            kda_device_params((8, 4)),
+            1,
+            5120,
+            0.65,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
+            id="8x4-SP8xTP4-torus-xy",
+        ),
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+def test_split_trace_replay_is_bit_identical(
+    mesh_device: ttnn.MeshDevice, tensor_parallel_axis: int, sequence: int, state_peak: float
+) -> None:
+    """Two replays of the complete split layer must produce identical outputs and carries.
+
+    Rank 1 starts mid-range, so the relay and the entry correction run inside the captured trace.
+    """
+    sp_axis = 1 - tensor_parallel_axis
+    sp_size = tuple(mesh_device.shape)[sp_axis]
+    local_rows = sequence // sp_size
     actual_start = local_rows + local_rows // 2
-    config, weights, hidden, expected_output, expected_state = reference_case()
+    config, weights, hidden, expected_output, expected_state = reference_case(sequence)
     layer = build_layer(mesh_device, config, weights, sp_axis, tensor_parallel_axis, active_seq_len=hidden.shape[1])
     permutation = mla_row_permutation(actual_start, sp_size, local_rows)
     hidden_tt = to_sp_input(hidden[:, permutation, :], mesh_device, sp_axis)
@@ -207,8 +300,10 @@ def test_split_trace_replay_is_bit_identical(mesh_device: ttnn.MeshDevice) -> No
                 sp_axis=sp_axis,
                 tp_axis=tensor_parallel_axis,
                 config=config,
+                page_channels=layer.convolution_page_channels,
                 label=f"split trace replay={replay}",
                 nrmse=LayerNrmseThresholds(output=0.02, recurrent=0.03, convolution=0.003),
+                state_linf_threshold=state_peak,
             )
             current = [
                 ttnn.to_torch(shard).clone()
@@ -219,7 +314,7 @@ def test_split_trace_replay_is_bit_identical(mesh_device: ttnn.MeshDevice) -> No
                 first = current
             else:
                 for index, (expected, actual) in enumerate(zip(first, current, strict=True)):
-                    assert_bit_identical(expected, actual, name=f"split trace replay={replay} shard={index}")
+                    assert_equal(expected, actual, name=f"split trace replay={replay} shard={index}", bitwise=True)
     finally:
         try:
             if capturing:
@@ -237,9 +332,14 @@ def test_split_trace_replay_is_bit_identical(mesh_device: ttnn.MeshDevice) -> No
             ttnn.deallocate(hidden_tt)
 
 
-def test_split_offset_continuation_preserves_nonzero_caller_carries(mesh_device: ttnn.MeshDevice) -> None:
+@_ON_DISTRIBUTED_MESHES
+def test_split_offset_continuation_preserves_nonzero_caller_carries(
+    mesh_device: ttnn.MeshDevice, tensor_parallel_axis: int
+) -> None:
+    sp_axis = 1 - tensor_parallel_axis
+    sp_size = tuple(mesh_device.shape)[sp_axis]
     config, weights, _, _, _ = reference_case()
-    layer = build_layer(mesh_device, config, weights, 0, 1, active_seq_len=SEQUENCE)
+    layer = build_layer(mesh_device, config, weights, sp_axis, tensor_parallel_axis, active_seq_len=SEQUENCE)
     hidden = torch.randn(1, 3 * SEQUENCE, config.hidden_size, generator=torch.Generator().manual_seed(941)).to(
         torch.bfloat16
     )
@@ -249,8 +349,8 @@ def test_split_offset_continuation_preserves_nonzero_caller_carries(mesh_device:
         actual_start = SEQUENCE // 2 + 32 + chunk * SEQUENCE
         part = hidden[:, chunk * SEQUENCE : (chunk + 1) * SEQUENCE]
         expected_output, reference_state = kda_forward_reference(part, weights, config, reference_state)
-        permutation = mla_row_permutation(actual_start, 2, SEQUENCE // 2)
-        input_tt = to_sp_input(part[:, permutation, :], mesh_device, 0)
+        permutation = mla_row_permutation(actual_start, sp_size, SEQUENCE // sp_size)
+        input_tt = to_sp_input(part[:, permutation, :], mesh_device, sp_axis)
         previous = state
         before = [
             ttnn.to_torch(shard).clone()
@@ -270,9 +370,10 @@ def test_split_offset_continuation_preserves_nonzero_caller_carries(mesh_device:
                 expected_output=expected_output.to(torch.bfloat16),
                 expected_state=reference_state,
                 mesh_device=mesh_device,
-                sp_axis=0,
-                tp_axis=1,
+                sp_axis=sp_axis,
+                tp_axis=tensor_parallel_axis,
                 config=config,
+                page_channels=layer.convolution_page_channels,
                 label=f"split continuation chunk={chunk} start={actual_start}",
                 nrmse=LayerNrmseThresholds(output=0.02, recurrent=0.03, convolution=0.003),
             )
@@ -282,7 +383,7 @@ def test_split_offset_continuation_preserves_nonzero_caller_carries(mesh_device:
                 for shard in ttnn.get_device_tensors(tensor)
             ]
             for index, (old, new) in enumerate(zip(before, after, strict=True)):
-                assert_bit_identical(old, new, name=f"caller carry shard={index}")
+                assert_equal(old, new, name=f"caller carry shard={index}", bitwise=True)
             for old, new in ((previous.recurrent, state.recurrent), (previous.convolution, state.convolution)):
                 assert all(
                     a.buffer_address() != b.buffer_address()

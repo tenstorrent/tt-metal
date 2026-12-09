@@ -2,18 +2,19 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <vector>
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 #include "cpp/ttnn/operations/ccl/all_to_all_combine/device/all_to_all_combine_device_operation.hpp"
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/sub_device.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "ttnn/global_semaphore.hpp"
 
 namespace ttnn::operations::ccl {
@@ -69,14 +70,15 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
     const auto& mapping_spec = mapping_tensor.tensor_spec();
     const auto& metadata_spec = metadata_tensor.tensor_spec();
 
-    const bool input_is_dram = input_tensor.buffer()->buffer_type() == BufferType::DRAM;
+    const bool input_is_dram = input_tensor.memory_config().buffer_type() == BufferType::DRAM;
 
     const auto input_page_size_bytes = input_spec.compute_page_size_bytes();
     const auto mapping_page_size_bytes = mapping_spec.compute_page_size_bytes();
     const auto metadata_page_size_bytes = metadata_spec.compute_page_size_bytes();
 
-    const auto l1_alignment = hal::get_l1_alignment();
-    const auto dram_alignment = hal::get_dram_alignment();
+    const auto device_properties = tt::tt_metal::experimental::get_device_properties(*mesh_device);
+    const auto l1_alignment = device_properties.node_local_mem_alignment();
+    const auto dram_alignment = device_properties.dram_alignment();
 
     const auto aligned_input_page_size_bytes = tt::align(input_page_size_bytes, input_is_dram? dram_alignment:l1_alignment);
     const auto aligned_mapping_page_size_bytes = tt::align(mapping_page_size_bytes, l1_alignment);
@@ -296,7 +298,7 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
         // a BufferBinding for the cache-hit fast path.  All other positions remain
         // plain uint32_t (semaphores stable across cache hits).
         std::vector<uint32_t> writer_runtime_args = {
-            output_tensor.buffer()->address(),  // placeholder; replaced via Buffer* below
+            output_tensor.mesh_buffer().address(),  // placeholder; replaced via Buffer* below
             (uint32_t)cross_device_semaphore.address(),
             (uint32_t)init_semaphore.address(),
             token_range_start,

@@ -2,10 +2,13 @@
 # Module owners should update this file when adding/removing/renaming source files
 
 set(UNIT_TESTS_API_SOURCES
+    allocator/test_address_ranges.cpp
+    allocator/test_allocation_request.cpp
     allocator/test_free_list_opt_allocator.cpp
     allocator/test_l1_banking_allocator.cpp
     allocator/test_overlapped_bank_manager.cpp
     allocator/test_per_core_bank_manager.cpp
+    allocator/test_size_class_index.cpp
     circular_buffer/test_CircularBuffer_allocation.cpp
     circular_buffer/test_CircularBuffer_creation.cpp
     circular_buffer/test_CircularBuffer_non_blocking.cpp
@@ -20,6 +23,7 @@ set(UNIT_TESTS_API_SOURCES
     core_coord/test_CoreRangeSet_contains.cpp
     core_coord/test_CoreRangeSet_intersects.cpp
     core_coord/test_CoreRangeSet_merge.cpp
+    core_coord/test_grid_to_cores.cpp
     dataflow_buffer/test_alias_dataflow_buffer.cpp
     dataflow_buffer/test_dataflow_buffer_apis.cpp
     dataflow_buffer/test_dataflow_buffer_base.cpp
@@ -32,8 +36,11 @@ set(UNIT_TESTS_API_SOURCES
     dataflow_buffer/test_borrowed_memory_dataflow_buffer.cpp
     dataflow_buffer/test_dfb_write_barrier_bench.cpp
     dataflow_buffer/test_dataflow_buffer_kernel_exit.cpp
+    dataflow_buffer/test_sfpu_op_dataflow_buffer.cpp
     distribution_spec/test_buffer_distribution_spec.cpp
+    sram_arena/test_sram_arena.cpp
     test_kernel_thread_sync.cpp
+    test_trisc_l1_cache.cpp
     test_banked.cpp
     test_bit_utils.cpp
     test_buffer_types_device_sync.cpp
@@ -82,6 +89,7 @@ set(UNIT_TESTS_API_SOURCES
     test_tile.cpp
     test_tilize_untilize.cpp
     test_worker_config_buffer.cpp
+    test_work_split.cpp
     test_blockfloat_common.cpp
     test_mx_common.cpp
     test_descriptor_patching.cpp

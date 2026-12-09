@@ -2000,9 +2000,15 @@ struct from_json_t<T> {
         reflect::for_each(
             [&object, &json_object](auto I) {
                 const auto& attribute_name = reflect::member_name<I>(object);
-                const auto& attribute = reflect::get<I>(object);
-                reflect::get<I>(object) =
-                    from_json<std::decay_t<decltype(attribute)>>(json_object[std::string{attribute_name}]);
+                using attribute_t = std::decay_t<decltype(reflect::get<I>(object))>;
+                const std::string key{attribute_name};
+                // Older JSON may omit optional fields.
+                if constexpr (ttsl::is_specialization_v<attribute_t, std::optional>) {
+                    if (json_object.is_object() && !json_object.contains(key)) {
+                        return;
+                    }
+                }
+                reflect::get<I>(object) = from_json<attribute_t>(json_object.at(key));
             },
             object);
         return object;
