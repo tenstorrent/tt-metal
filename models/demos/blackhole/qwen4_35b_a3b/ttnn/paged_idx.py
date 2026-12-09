@@ -158,8 +158,9 @@ class PagedIdx:
         n = -(-int(n_blocks) // BLOCKS)
         owner = device_pair is None or int(device_pair) == int(owner_pair)
         row = self.page_row(owner_pair, user)
+        # the text of idx_pool.chunk_pages: this check runs first, so a misaligned start is refused with the same message whatever the chunk length
         if int(p0) % PAGE:
-            raise ValueError(f"a chunk starts on a page boundary (128 tokens), got {p0}")
+            raise ValueError(f"a chunk starts on a page boundary, got {p0}")
         if p0 // PAGE + n > len(row):
             raise ValueError(f"chunk of {n_blocks} blocks at token {p0} runs past the lane's {len(row)} logical pages")
         out = idx_pool.chunk_pages(row, int(p0), int(n_blocks), owner=owner)

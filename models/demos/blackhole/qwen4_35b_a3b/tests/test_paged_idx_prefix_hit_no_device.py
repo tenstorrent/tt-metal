@@ -302,3 +302,59 @@ def test_the_p1_pool_has_no_sharing_and_the_guard_is_a_no_op():
     px = pi.PagedIdx(pkv, layers=1)
     pkv.reserve(0, 3000)
     assert len(px.chunk_pages(0, 0, 0, 100)) == 4
+
+
+def cold_on_pair(r, lane, t):
+    """A cold prefill of ``t`` on ``lane`` (any pair) through the guard, committed to the prefix index (``Rig.run`` is pair 0 only: the host pool of the Rig is one per layer, so a second pair's page ids would collide in it)."""
+    pair, user = r.kv.where(lane)
+    h = r.cache.begin(lane, t, 0, len(t) + 64)
+    for ch in plan_chunks(len(t), 4096, slot_rows=CTX, start=h.start):
+        r.px.chunk_pages(pair, user, ch.start, ch.end // 4 - ch.start // 4)
+        r.cache.on_chunk(h, ch.end, lane)
+    r.cache.commit(h)
+    return h
+
+
+def test_the_guard_looks_at_the_pool_of_the_chunk_s_pair_not_at_pair_0():
+    """W3-A5: every other guard case runs on pair 0, where a guard that always consulted pair 0's pool is indistinguishable from the right one.  Here the sharing exists on pair 1 only (lanes 2, 3 of the two-pair Rig)."""
+    r = Rig()
+    cold_on_pair(r, 2, A)
+    donor = r.kv.where(2)[1]
+    shared = r.px.lane_pages(1, donor)[:96].tolist()
+    r.kv.release(2)
+    h = r.cache.begin(3, A2, 12288, len(A2) + 64)
+    pair, user = r.kv.where(3)
+    assert pair == 1 and h.start == 12288 and r.px.lane_pages(1, user)[:96].tolist() == shared
+    pool0, pool1 = r.kv.pools
+    assert pool1.held[shared].all() and not pool0.held.any()  # shared on pair 1; pair 0's pool knows no sharing at all
+    for p0, nb in ((0, 32), (4096, 64), (12288 - PAGE, 64)):
+        with expect(ValueError, "shared with the prefix cache or another lane"):
+            r.px.chunk_pages(1, user, p0, nb)
+    tab = r.px.chunk_pages(1, user, 12288, 40)  # from the resume page on: the lane's own pages
+    assert not set(tab.tolist()) & set(shared) and (pool1.lane_refs[tab] == 1).all()
+    # pair 0 is a different pool: a cold lane there writes its own pages freely, and its guard does not see pair 1's sharing
+    h0 = r.cache.begin(0, B, 0, len(B) + 64)
+    r.px.chunk_pages(0, r.kv.where(0)[1], 0, 1024)
+    r.cache.abort(h0)
+    r.cache.abort(h)
+    r.kv.release(3)
+    r.kv.release(0)
+    r.check()
+
+
+def test_a_misaligned_chunk_start_is_refused_with_the_page_boundary_message_even_when_the_chunk_also_runs_past_the_pool():
+    """W3-A6: ``PagedIdx.chunk_pages`` and ``idx_pool.chunk_pages`` make the same check; the wrapper's copy runs first, so the message is the page-boundary one whatever the chunk length (without the copy, a start near the end of the lane's row would raise ``runs past`` instead)."""
+    r = Rig()
+    r.cache.begin(0, A, 0, len(A) + 64)
+    row = r.px.page_row(0, 0)
+    seen = set()
+    for p0, nb in ((1, 32), (PAGE + 4, 64), ((len(row) - 1) * PAGE + 4, 64), (len(row) * PAGE - 100, 4096)):
+        msgs = []
+        for call in (lambda: r.px.chunk_pages(0, 0, p0, nb), lambda: ip.chunk_pages(row, p0, nb)):
+            with expect(ValueError, "a chunk starts on a page boundary, got") as e:
+                call()
+            msgs.append(str(e.value))
+        assert msgs[0] == msgs[1] == f"a chunk starts on a page boundary, got {p0}", msgs
+        seen.add(msgs[0])
+    assert len(seen) == 4
+    r.px.chunk_pages(0, 0, PAGE, 32)  # an aligned start of the same lane is fine
