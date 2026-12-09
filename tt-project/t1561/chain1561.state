@@ -1,0 +1,14 @@
+optest.1	pending
+optest.1	job	340
+optest.1	end	340	failed	6
+head10.1	pending
+head10.1	refused
+head10.1	pending
+head10.1	refused
+head10.1	pending
+head10.1	refused
+head10.1	pending
+head10.1	job	348
+head10.1	end	348	failed	7
+head10.2	pending
+head10.2	job	352

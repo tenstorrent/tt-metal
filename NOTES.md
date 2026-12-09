@@ -121,3 +121,31 @@ Three jobs on blx04's broker, each preemptable, 600 s limit, about 25 box-minute
 2. exact-head check (task 1540's `chain1540h.sh` pattern): Flash 10 s first + last (want 0b9816e082610250) and a
    served 8-step HyperFlow clip (want e3cfdbb1a5528bec), byte-equal to the base head's (about 10 min).
 3. one ON 15 s first + last clip, seed 44, byte-equal to job 283's (want 8adfa694a6742f08) (about 10 min).
+
+## Run 6011 (2026-12-09, about 23:20-01:00 EST): blx04 jobs 340 and 348, the chain stopped, the turn rule
+
+State at the start of this run: chain1561 was running on land head b4574fcadc8b (tree copy tree-b4574fcadc8b, build 31b1be538848).
+
+- blx04 job 340 (optest.1, the op test): FAILED, exit 6, at fixture set-up, the test body never ran.
+  First error line (log /var/log/tt-device-broker/2026-12-09_042057_340.log line 70):
+  `error | Metal | Fabric Router Sync: Timeout after 10000 ms on Device 1. Expected status 0xa2b2c2d2 (LOCAL_HANDSHAKE_COMPLETE) (fabric_firmware_initializer.cpp:215)`,
+  then `ERROR at setup of test_ring_joint_sdpa_extra_cores[blackhole-2x4-device_params0]`, `1 error in 22.90s`.
+  Cause: the test's `mesh_device` parametrize opened a bare (2, 4) mesh with FABRIC_1D on the Galaxy; links to
+  unopened chips never handshake (same as tt-project/t43's job 989). Fix: open the Galaxy's whole mesh ((4, 8)) and let
+  `create_ring_joint_sdpa_submesh` take the 1x2 submesh. The broker's health gate did one mesh reset after the job and
+  read the box healthy at 04:33:29 UTC.
+- blx04 job 348 (head10.1) on b4574fcadc8b: Flash 10 s first + last seed 44 frames_sha256 0b9816e082610250 = the
+  base head's (PASS), warm call 15.433 s (author's table 15.22 s). It ended on its clock (exit 7) before the HyperFlow
+  clips: "28 s left, the clip needs about 40 s". Rows: /home/smarton/fasth3/data/t1561/out/head10/results.jsonl.
+- Chain stopped with `ttp detach --stop chain1561`; queued job 352 (head10.2) taken out with `tt-device-mcp kill 352`
+  before it ran. Nothing of task 1561 is in blx04's broker.
+- Coordinator update 20:58 PST (move the checks to exabox) was voided by the update of 00:13 EST 12-09: nothing goes
+  to exabox, nothing was staged there. New rule: one FastH3 job in blx04's broker at a time; the chain submits only once
+  `test -x /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-blx04-turn` passes (device-lint then answers 75
+  when it is not our turn; chainlib retries once a minute). Turn order: 1577, 1584, 1586, then 1561, 1574, 1573.
+- Order o635 (user msg 4353): after the landing, name sulphur the landed commit as validated for serving with its off
+  key (MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES=0) and keep /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt current.
+- ltx-rt moved to ba296b215de6 (two models-only commits past 14036f3c9c2f: Flash's rung 109568 for 15 s text, the
+  decoder at HiFi4 except on first + last jobs). The land commit is rebuilt on it with the op test's mesh fix.
+  The HyperFlow 8-step text clip's old want e3cfdbb1a5528bec predates the decoder commit: see the section below
+  for how the head check compares it.

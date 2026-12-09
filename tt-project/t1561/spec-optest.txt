@@ -1,0 +1,7 @@
+ID=flash-t1561-optest
+TASK=t1561
+CONFIG=flash-t1561-optest
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1561
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1561/tt-project/t1561/optest1561.sh b4574fcadc8b81468800903e88747c54c2ef64a1 570

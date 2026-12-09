@@ -1,0 +1,7 @@
+ID=flash-t1561-head10
+TASK=t1561
+CONFIG=flash-t1561-head10
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1561
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1561/tt-project/t1561/run1561.sh b4574fcadc8b81468800903e88747c54c2ef64a1 head10 570 wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,whmos-n124-f8-t-s44,hmos-n124-f8-t-s44 -
