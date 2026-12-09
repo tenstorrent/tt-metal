@@ -6,13 +6,13 @@ Lock for every device command: `ttp lock yyz2-d26u08 -- <cmd>` (shared with Quad
 Machine ledger: #8475 (lane folder, undo `rm -rf /home/smarton/fasth3-d26u08`).
 Scripts: commit 75ed4db4370b (box1594.sh, job1594.sh, stage1594.sh, chain1594.sh, drive_flash1594.py).
 
-## Done (01:12 EST 12-09, run 6024)
+## Done (00:56 EST 12-09, run 6024)
 - State read, `FIRST:` note. Chip reads (read only, nothing opened): 31 at 00:42 EST (08:00.0 and
-  /dev/tenstorrent/7 absent during Quad's tray-test reset stage), 32 at 00:47 and 00:58 EST.
+  /dev/tenstorrent/7 absent during Quad's tray-test reset stage), 32 at 00:47 EST (the note to Quad also names 00:58 EST: wrong, no such read).
 - Small stage sent (`SMALL_OK 14 files`, DONE-small).
 - Box set-up running detached on the box: `box1594.sh all`
   (log `/home/smarton/fasth3-d26u08/detach/box1594.log`, rc `.../detach/box1594.rc`).
-  At 01:10 EST: VENV_OK (torch 2.11.0+cpu), SRC_OK ba296b215de6 (863 M), Flash 26 G fetched from
+  At 00:55 EST: VENV_OK (torch 2.11.0+cpu), SRC_OK ba296b215de6 (863 M), Flash 26 G fetched from
   Hugging Face, `SHA_OK flash: 9 files equal blx04's list`; build running (build.log), base fetch running.
 - Adapters copy from blx04 running detached here: `adapters1594` (rc in run 6024's folder).
 - Chain started detached here: `chain1594` (rc `tt-project/state/runs/6024/chain1594.rc`, data in
