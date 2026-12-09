@@ -202,18 +202,18 @@ struct BWalker {
     uint32_t lead_ext[MaxLeadGroups];
     uint32_t lead_stride[MaxLeadGroups];
     uint32_t lead_idx[MaxLeadGroups];
-    // The lead-group triples (ext, stride, start idx) stay in runtime-arg memory until the first carry into them:
-    // a core whose range never leaves its first image (every decode / 1-tile-per-core call) never reads them. Measured
-    // on Blackhole NCRISC: the 12 eager reads cost ~110 ns between kernel entry and the first DRAM read (Refinement 4).
-    uint32_t lead_arg_base;  // runtime-arg index of lead group 0's triple
+    // The lead groups (ext and stride: common args; the core's start idx: per-core args) stay in runtime-arg memory
+    // until the first carry into them: a core whose range never leaves its first image (every decode /
+    // 1-tile-per-core call) never reads them. Measured on Blackhole NCRISC: the 12 eager reads cost ~110 ns between
+    // kernel entry and the first DRAM read (Refinement 4).
     bool leads_loaded;
     uint32_t a_page;  // column walk only: a's page id of the current tile (= the flat index in the row-major walk)
 
     FORCE_INLINE void load_leads() {
         for (uint32_t k = 0; k < MaxLeadGroups; ++k) {
-            lead_ext[k] = get_arg_val<uint32_t>(lead_arg_base + 3 * k);
-            lead_stride[k] = get_arg_val<uint32_t>(lead_arg_base + 3 * k + 1);
-            lead_idx[k] = get_arg_val<uint32_t>(lead_arg_base + 3 * k + 2);
+            lead_ext[k] = get_common_arg_val<uint32_t>(::aten_binary::reader_common::LEAD_EXT + k);
+            lead_stride[k] = get_common_arg_val<uint32_t>(::aten_binary::reader_common::LEAD_STRIDE + k);
+            lead_idx[k] = get_arg_val<uint32_t>(::aten_binary::reader_rt::LEAD_IDX0 + k);
         }
         leads_loaded = true;
     }
@@ -280,7 +280,7 @@ void kernel_main() {
     constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(rct::CB_A);
     constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(rct::CB_B);
     constexpr uint32_t block_tiles = get_compile_time_arg_val(rct::BLOCK_TILES);
-    constexpr uint32_t max_lead_groups = get_compile_time_arg_val(rct::MAX_LEAD_GROUPS);
+    constexpr uint32_t max_lead_groups = ::aten_binary::MAX_B_LEAD_GROUPS;
     constexpr uint32_t b_source = get_compile_time_arg_val(rct::B_SOURCE);
     constexpr uint32_t b_bcast = get_compile_time_arg_val(rct::B_BCAST);  // compute's intra-tile broadcast of b
     constexpr uint32_t elem_bytes = get_compile_time_arg_val(rct::ELEM_BYTES);
@@ -325,13 +325,13 @@ void kernel_main() {
         "aten_binary: one read trid per sub-block of a block");
 
     // ---- Runtime args ----
-    // Layout (aten_binary_args.hpp): common args a / b addresses and the walker geometry (tile_cols, tile_rows,
-    // b_col_step, b_row_step, b_tile_cols); per-core args core_start_tile, core_flat_tiles, c0, r0, b_page0, the
-    // max_lead_groups (ext, stride, idx) triples, held b's run_pos0, run_len, then the column walk's a_page0 (the
-    // core's first a page; the walker's c0 / r0 / b_page0 are then column-walk coordinates). Every runtime-arg read
-    // sits between kernel entry and the first DRAM read, so only what this b source uses is read (no b: no walker;
-    // the lead triples lazily, on the walker's first carry; the run structure only when held).
-    static_assert(max_lead_groups == ::aten_binary::MAX_B_LEAD_GROUPS, "aten_binary: lead-group width");
+    // Layout (aten_binary_args.hpp): common args a / b addresses, the walker geometry (tile_cols, tile_rows,
+    // b_col_step, b_row_step, b_tile_cols), the max_lead_groups lead-group extents and strides and held b's run_len;
+    // per-core args core_start_tile, core_flat_tiles, c0, r0, b_page0, the max_lead_groups lead-group start indices,
+    // held b's run_pos0, then the column walk's a_page0 (the core's first a page; the walker's c0 / r0 / b_page0 are
+    // then column-walk coordinates). Every runtime-arg read sits between kernel entry and the first DRAM read, so only
+    // what this b source uses is read (no b: no walker; the lead groups lazily, on the walker's first carry; the run
+    // structure only when held).
     const uint32_t a_addr = get_common_arg_val<uint32_t>(rcm::A_ADDR);
     const uint32_t core_start_tile = get_arg_val<uint32_t>(rrt::CORE_START_TILE);
     const uint32_t core_flat_tiles = get_arg_val<uint32_t>(rrt::CORE_FLAT_TILES);
@@ -348,7 +348,6 @@ void kernel_main() {
         walker.c = get_arg_val<uint32_t>(rrt::C0);
         walker.r = get_arg_val<uint32_t>(rrt::R0);
         walker.b_page = get_arg_val<uint32_t>(rrt::B_PAGE0);
-        walker.lead_arg_base = rrt::LEADS;
         walker.leads_loaded = false;
         walker.col_step = b_col_step;
         walker.row_rewind = b_col_step * walker.tile_cols;
@@ -361,7 +360,7 @@ void kernel_main() {
     [[maybe_unused]] uint32_t run_len = 0;
     if constexpr (b_source == B_SOURCE_HELD) {
         run_pos = get_arg_val<uint32_t>(rrt::RUN_POS0);
-        run_len = get_arg_val<uint32_t>(rrt::RUN_LEN);
+        run_len = get_common_arg_val<uint32_t>(rcm::RUN_LEN);
     }
     if constexpr (col_walk) {
         walker.a_page = get_arg_val<uint32_t>(rrt::A_PAGE0);

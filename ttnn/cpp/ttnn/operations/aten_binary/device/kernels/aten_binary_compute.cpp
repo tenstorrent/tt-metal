@@ -28,9 +28,6 @@
 //                       (alpha_eff * 1.0 is exact, so the result is ONE fused MAD alpha_eff*b + a: torch's fmadd)
 //   alpha != 1, int32:  CopyTile a->D0, CopyTile b->D1, FillInt(alpha_eff)->D2, MulIntBinary(D1*D2->D1),
 //                       AddIntBinary(D0+D1->D0), PackTile D0   (all mod 2^32: torch's wraparound)
-//   use_fpu (CT arg 8; host BF16_FPU_BINARY, parked OFF): bf16 mul, tensor b, alpha == 1:
-//                       BinaryFpu<Mul>(a, b)->D0, Typecast fp32->bf16 RNE, PackTile D0. Off by default: the FPU
-//                       flushes an fp32-overflowing product to 0 where torch gives inf (Refinement 3 changelog).
 // alpha_eff = alpha for add, -alpha for sub (host-folded, compute RT arg 1: float32 bits / int32 two's complement).
 //
 // b operand (CT arg 7 `b_is_scalar`; op_design.md "Regimes"):
@@ -40,7 +37,7 @@
 //     reader delivers b's RAW page (only the bytes this unpack consumes) and the unpacker broadcasts column 0 / row 0 /
 //     element (0,0) into D1. Exact for every dtype on Blackhole (bf16 through srcB; fp32 / int32 by unpack-to-DEST plus
 //     an in-DEST broadcast). ROW: one b page per a tile (paged). COL / SCALAR: held b (CT args 11 b_held / 12
-//     ring_pages, RT args 3 run_pos0 / 4 run_len) — the reader pushes one b page per run of run_len flat tiles that
+//     ring_pages, per-core run_pos0, common run_len) — the reader pushes one b page per run of run_len flat tiles that
 //     share it (COL: an a tile row; SCALAR: an image times the innermost lead dims b broadcasts over, a one-element b
 //     the whole tensor; ROW under the reader's column walk, Perf 2: a tile column) and combine_with_b's run loop holds
 //     it across the run. Refinement 5 (COL) and Perf 1 (ROW,
@@ -193,15 +190,6 @@ struct DivFast : ckl::BinaryOp<DivFast<bf16>, ckl::Dst::D0, ckl::Dst::D1, ckl::D
     }
 };
 
-// op_code -> FPU binary op (bf16 add / sub / mul only: the FPU variant, CT arg 8).
-template <uint32_t op_code>
-constexpr ckl::BinaryFpuOp fpu_op_for() {
-    static_assert(op_code <= args::op_code::MUL, "aten_binary: the FPU variant covers add / sub / mul only");
-    return op_code == args::op_code::ADD
-               ? ckl::BinaryFpuOp::Add
-               : (op_code == args::op_code::SUB ? ckl::BinaryFpuOp::Sub : ckl::BinaryFpuOp::Mul);
-}
-
 // Run one chain variant. The host sizes CB rings and the block cap against its COMPUTE_SYNC_QUANTUM for this
 // variant; the chain's real DEST group is chain_max_block_v of the exact element list. Tie the two so they cannot
 // drift (a template, so only the variant actually selected is instantiated and checked).
@@ -280,10 +268,10 @@ struct ScalarFillFor<true> {
     using type = ckl::FillInt<DataFormat::Int32, ckl::Dst::D1>;
 };
 
-// Held b's run structure (compute RT args 3, 4; read only when b_held): a run is run_len consecutive flat tiles that
-// share one b page, so the core's first run is run_len - run_pos0 tiles long and every later one run_len (the last one
-// clipped). COL: run_len = tile_cols, run_pos0 = the first tile's column. SCALAR: run_len = an image's tiles times the
-// innermost broadcast lead dims (a one-element b: the whole tensor, one run per core).
+// Held b's run structure (run_pos0 per core, run_len common; read only when b_held): a run is run_len consecutive flat
+// tiles that share one b page, so the core's first run is run_len - run_pos0 tiles long and every later one run_len
+// (the last one clipped). COL: run_len = tile_cols, run_pos0 = the first tile's column. SCALAR: run_len = an image's
+// tiles times the innermost broadcast lead dims (a one-element b: the whole tensor, one run per core).
 struct BRuns {
     uint32_t run_pos0;  // position of the core's first tile inside its run
     uint32_t run_len;   // flat tiles per run
@@ -301,7 +289,6 @@ struct BRuns {
 // misaligned (after an odd-length run) is split where it crosses the ring's end.
 template <
     bool b_is_scalar,
-    bool use_fpu,
     bool fused_rne,
     ckl::BroadcastDim b_bcast,
     bool b_held,
@@ -323,20 +310,8 @@ ALWI void combine_with_b(
     BRuns runs) {
     using LoadA = ckl::CopyTile<a_input>;
     LoadA load_a{a_tiles};
-    static_assert(!b_held || (!b_is_scalar && !use_fpu), "aten_binary: held b is a tensor b on the SFPU chains");
-    if constexpr (use_fpu) {
-        // bf16 add / sub / mul, tensor b, alpha == 1: both operands through srcA / srcB (bf16 is exact there), one
-        // FPU op into fp32 DEST, then the same RNE narrowing. One DEST slot per tile instead of two SFPU operands.
-        static_assert(
-            !b_is_scalar && !has_alpha && !is_int && narrow_to_bf16 && op_code <= args::op_code::MUL,
-            "aten_binary: the FPU variant is bf16 add/sub/mul with a tensor b and alpha == 1");
-        constexpr auto b_input = ckl::input(
-            cb_b_tiles, ckl::WaitPolicy::PerBlockSize, ckl::PopPolicy::PerBlockSize, ckl::InputTileMapping::Block);
-        // srcB carries b, so an intra-tile broadcast of b is the FPU's own srcB broadcast.
-        using FpuOp = ckl::BinaryFpu<fpu_op_for<op_code>(), a_input, ckl::input(b_input, b_bcast), ckl::Dst::D0>;
-        DataflowBuffer b_tiles(cb_b_tiles);
-        run_chain_then_store<compute_sync_quantum, true>(shape, store, FpuOp{a_tiles, b_tiles});
-    } else if constexpr (b_is_scalar) {
+    static_assert(!b_held || !b_is_scalar, "aten_binary: held b is a tensor b");
+    if constexpr (b_is_scalar) {
         using FillB = typename ScalarFillFor<is_int>::type;
         combine_block<op_code, compute_sync_quantum, has_alpha, is_int, narrow_to_bf16, fused_rne>(
             shape, load_a, FillB{b_scalar_bits}, store, alpha_eff_bits);
@@ -401,7 +376,6 @@ void kernel_main() {
     constexpr bool has_alpha = get_compile_time_arg_val(args::compute_ct::HAS_ALPHA) != 0;
     // scalar_arg: b is a Python number
     constexpr bool b_is_scalar = get_compile_time_arg_val(args::compute_ct::B_IS_SCALAR) != 0;
-    constexpr bool use_fpu = get_compile_time_arg_val(args::compute_ct::USE_FPU) != 0;      // FPU binary variant
     constexpr bool fused_rne = get_compile_time_arg_val(args::compute_ct::FUSED_RNE) != 0;  // bf16 op + RNE fused
     // b's intra-tile broadcast, done by the unpacker (host BROADCAST_DIMS): BroadcastDim value, 0 = None.
     constexpr auto b_bcast = static_cast<ckl::BroadcastDim>(get_compile_time_arg_val(args::compute_ct::B_BCAST));
@@ -423,8 +397,9 @@ void kernel_main() {
     const uint32_t b_scalar_bits = get_common_arg_val<uint32_t>(args::compute_common::B_SCALAR_BITS);
     BRuns runs{0, 0};
     if constexpr (b_held) {
-        runs =
-            BRuns{get_arg_val<uint32_t>(args::compute_rt::RUN_POS0), get_arg_val<uint32_t>(args::compute_rt::RUN_LEN)};
+        runs = BRuns{
+            get_arg_val<uint32_t>(args::compute_rt::RUN_POS0),
+            get_common_arg_val<uint32_t>(args::compute_common::RUN_LEN)};
     }
 
     // dtype from the CB format (host: data_format = a.dtype on every CB).
@@ -463,7 +438,6 @@ void kernel_main() {
     MaybeDeviceZoneScope("compute_chain");
     combine_with_b<
         b_is_scalar,
-        use_fpu,
         fused_rne,
         b_bcast,
         b_held,

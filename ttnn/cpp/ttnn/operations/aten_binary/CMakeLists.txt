@@ -13,11 +13,12 @@ set_target_properties(
             api
 )
 
-# The kernels and the args header they share with the program factory.
+# The kernels, the args header they share with the program factory and the compute kernel's SFPU header.
 file(
     GLOB_RECURSE kernels
     device/kernels/*.cpp
     device/kernels/*.hpp
+    device/kernels/*.h
 )
 
 target_sources(

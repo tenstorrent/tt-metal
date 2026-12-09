@@ -43,15 +43,6 @@ BinaryOp parse_op(const std::string& op) {
         fmt::format("aten_binary: op must be one of ('add', 'sub', 'mul', 'div'), got '{}'", op));
 }
 
-operations::aten_binary::planner::Dims dims_of(const ttnn::Shape& shape) {
-    operations::aten_binary::planner::Dims dims;
-    dims.reserve(shape.rank());
-    for (size_t i = 0; i < shape.rank(); ++i) {
-        dims.push_back(shape[static_cast<int32_t>(i)]);
-    }
-    return dims;
-}
-
 bool alpha_is_one(const std::variant<int64_t, double>& alpha) {
     return std::holds_alternative<int64_t>(alpha) ? std::get<int64_t>(alpha) == 1 : std::get<double>(alpha) == 1.0;
 }
@@ -104,8 +95,10 @@ void check_contract(
             throw std::invalid_argument(
                 fmt::format("aten_binary: b's rank {} exceeds a's rank {}", b_shape.rank(), a_shape.rank()));
         }
-        const auto a_dims = dims_of(a_shape);
-        const auto padded = operations::aten_binary::planner::pad_b_shape(a_dims, dims_of(b_shape));
+        using operations::aten_binary::planner::Dims;
+        const Dims a_dims(a_shape.cbegin(), a_shape.cend());
+        const auto padded =
+            operations::aten_binary::planner::pad_b_shape(a_dims, Dims(b_shape.cbegin(), b_shape.cend()));
         for (size_t i = 0; i < a_dims.size(); ++i) {
             if (padded[i] != a_dims[i] && padded[i] != 1) {
                 throw std::invalid_argument(

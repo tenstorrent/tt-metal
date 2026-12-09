@@ -168,6 +168,14 @@ Plan solve(const PlanInputs& in) {
         plan.b_held = true;
     }
     plan.noc_split = noc_split_for(plan.elem_bytes, plan.b_source, per_core_1);
+    if (plan.col_walk) {
+        plan.run_len = plan.tile_rows;  // a run is a tile column of one image
+    } else if (plan.b_held) {
+        // _held_run: COL, an a tile row; SCALAR, an image times the innermost lead group when b broadcasts over it.
+        const uint32_t inner = plan.lead_stride[MAX_B_LEAD_GROUPS - 1] == 0 ? plan.lead_ext[MAX_B_LEAD_GROUPS - 1] : 1;
+        plan.run_len =
+            plan.regime.expand_mode == args::bcast::COL ? plan.tile_cols : plan.tile_rows * plan.tile_cols * inner;
+    }
 
     plan.block_tiles = std::min(kBlockTilesCap, per_core_1);
     plan.subblock_tiles = std::min(kHandoffTilesCap, plan.block_tiles);
@@ -283,19 +291,10 @@ CoreStart core_start(const Plan& plan, uint32_t start_tile) {
     if (plan.col_walk) {
         s.b_page0 = b_page + (plan.b_col_step * s.c0);
         s.run_pos0 = s.r0;
-        s.run_len = plan.tile_rows;  // a run is a tile column of one image
     } else {
         s.b_page0 = b_page + (plan.b_row_step * s.r0 * plan.b_tile_cols) + (plan.b_col_step * s.c0);
         if (plan.b_held) {
-            // _held_run
-            if (plan.regime.expand_mode == args::bcast::COL) {
-                s.run_len = plan.tile_cols;
-            } else {
-                const uint32_t inner =
-                    plan.lead_stride[MAX_B_LEAD_GROUPS - 1] == 0 ? plan.lead_ext[MAX_B_LEAD_GROUPS - 1] : 1;
-                s.run_len = image_tiles * inner;
-            }
-            s.run_pos0 = start_tile % s.run_len;
+            s.run_pos0 = start_tile % plan.run_len;  // _held_run
         }
     }
     return s;
