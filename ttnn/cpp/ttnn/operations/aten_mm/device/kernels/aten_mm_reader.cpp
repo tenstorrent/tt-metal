@@ -21,8 +21,8 @@
 // its own A, window by window, exactly as before.
 //
 // B multicast along block-columns (deliver_b_panel, regime bf16_out2d_mcast2d, Refinement 7b): when the host maps block
-// (m, n) to core (n, m) (or (m, n)) of a sub-grid and attaches the `b_mcast` channels, the cores of a block-column — one
-// row or column of the sub-grid, one multicast rectangle — need the same B, so cb_b_chunk holds the core's whole B
+// (m, n) to core (n, m) (or (m, n)) of a sub-grid and attaches the `b_mcast` channels, the cores of a block-column —
+// one row or column of the sub-grid, one multicast rectangle — need the same B, so cb_b_chunk holds the core's whole B
 // K-panel (num_k_chunks windows at the nominal slot layout, every slot written once) and the column's injector (its
 // m_block 0 core) reads it from DRAM once and multicasts it on this RISC's NoC0, in b_mcast_slices slices of whole K
 // windows, one Flag channel each: every slice's reads issued up front (slice s tagged with transaction id s + 1), then
@@ -36,25 +36,25 @@
 // block-rows' injectors whatever their count), straight into cb_a_chunk's slots (the writer owns the CB's FIFO and
 // reserved the same bytes); per A slice (transaction id S_b + 2 + s) this RISC hands one cb_a_landed token to the
 // writer once the slice landed (and its K padding is zeroed), and the writer multicasts it on NoC1 as before. The
-// slices are row slices of the whole-K panel (APanel), a_read_ahead of them in flight ahead of the one awaited (up-front
-// issue blocks on the NoC's outstanding-read credits); with K padding they are read one at a time (a full barrier
-// retires the K-pad NoC zeros). a_read_after_b (compute-bound blocks): the first A reads leave only once this core's B
-// panel is complete, so the B multicast has NoC0 to itself and compute starts earlier. a_read_split = 2 (parked):
-// the even slices here, the odd ones by the writer on NoC1.
+// slices are row slices of the whole-K panel (APanel), a_read_ahead of them in flight ahead of the one awaited
+// (up-front issue blocks on the NoC's outstanding-read credits); with K padding they are read one at a time (a full
+// barrier retires the K-pad NoC zeros). a_read_after_b (compute-bound blocks): the first A reads leave only once this
+// core's B panel is complete, so the B multicast has NoC0 to itself and compute starts earlier. a_read_split = 2
+// (parked): the even slices here, the odd ones by the writer on NoC1.
 //
 // stream_a_rows (2D map with streamed rows, Refinement 7c, a_stream_depth > 0 with b_mcast_slices > 0): the whole-K A
 // panel does not fit, so after deliver_b_panel (B resident) the block-row's A travels in row slices of whole K
-// (a_stream_slice_rows rows, the last one shorter) through a ring of a_stream_depth slots of cb_a_chunk: slice i in slot
-// i % depth, on ring channel i % depth (a_stream: Flag data-ready + a readiness handshake). The injector reserves the
-// slot (its compute freed it), reads the slice on NoC0 and sends it once every receiver acked a free slot (SourceL1Guard:
-// the send returns once the source was read out, since the slot is rewritten depth slices later); a receiver reserves its
-// slot, acks and waits for the data. Every core pushes the slice as soon as it has it. Optional read-ahead
-// (a_stream_ahead: slices read into free slots ahead of the one sent; measured slower, default 0).
+// (a_stream_slice_rows rows, the last one shorter) through a ring of a_stream_depth slots of cb_a_chunk: slice i in
+// slot i % depth, on ring channel i % depth (a_stream: Flag data-ready + a readiness handshake). The injector reserves
+// the slot (its compute freed it), reads the slice on NoC0 and sends it once every receiver acked a free slot
+// (SourceL1Guard: the send returns once the source was read out, since the slot is rewritten depth slices later); a
+// receiver reserves its slot, acks and waits for the data. Every core pushes the slice as soon as it has it. Optional
+// read-ahead (a_stream_ahead: slices read into free slots ahead of the one sent; measured slower, default 0).
 //
 // stream_k_windows (K-streamed 2D map, Refinement 7c, b_stream_depth > 0): not even B's whole-K panel fits, so both
-// operands travel in K windows: per window, A's bm x kw window along the block-row (ring a_stream_depth) and B's kw x bn
-// window along the block-column (ring b_stream_depth, the b_mcast channels as ring slots), A before B on every core; the
-// compute accumulates the windows in its fp32 partial (the 1D path). A core may run S consecutive blocks of its
+// operands travel in K windows: per window, A's bm x kw window along the block-row (ring a_stream_depth) and B's kw x
+// bn window along the block-column (ring b_stream_depth, the b_mcast channels as ring slots), A before B on every core;
+// the compute accumulates the windows in its fp32 partial (the 1D path). A core may run S consecutive blocks of its
 // block-row (wide N): its windows run on across them, A re-read and re-sent for every block. With transpose_a the
 // windows carry STORED tiles (cb_a_stored) and every core's compute transposes its own (transpose_a_window).
 //
@@ -121,6 +121,7 @@
 #include "api/debug/assert.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "aten_mm_dataflow_common.hpp"
+#include "aten_mm_args.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 
@@ -223,9 +224,9 @@ FORCE_INLINE void load_b_window(
     }
 }
 
-// load_block_bias: row 0 of the block's valid bias tiles (face 0 / face 1 row 0, two short reads per tile). Compute never
-// reads another row, and many cores read the same few bias pages at once, so the bytes per request decide how long that
-// DRAM hot spot lasts.
+// load_block_bias: row 0 of the block's valid bias tiles (face 0 / face 1 row 0, two short reads per tile). Compute
+// never reads another row, and many cores read the same few bias pages at once, so the bytes per request decide how
+// long that DRAM hot spot lasts.
 template <typename Accessor>
 FORCE_INLINE void load_bias_row0(
     const Accessor& bias_acc, uint32_t bias_l1, uint32_t bias_tile_bytes, uint32_t n0, uint32_t valid_cols) {
@@ -330,29 +331,34 @@ void kernel_main() {
 #endif
     constexpr uint32_t blocks_per_group = num_blocks_m * num_blocks_n;
 
-    const uint32_t a_addr = get_arg_val<uint32_t>(0);
-    const uint32_t b_addr = get_arg_val<uint32_t>(1);
-    const uint32_t block_start = get_arg_val<uint32_t>(2);
-    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(3);
-    const uint32_t k_tile_begin = get_arg_val<uint32_t>(4);
-    const uint32_t k_tile_end = get_arg_val<uint32_t>(5);
-    const uint32_t num_k_chunks = get_arg_val<uint32_t>(6);
-    const uint32_t last_k_chunk_tiles = get_arg_val<uint32_t>(7);
-    [[maybe_unused]] const uint32_t k_slice_role = get_arg_val<uint32_t>(8);  // K_SLICE_* (aten_mm_dataflow_common.hpp)
-    const uint32_t b_issue_rotation = get_arg_val<uint32_t>(9);  // bank stagger: first K tile issued (0: in order)
-    const bool b_noc1_share = get_arg_val<uint32_t>(11) != 0;    // B NoC balance on this core (host carve-out: 0)
-    const uint32_t b_noc1_phase = get_arg_val<uint32_t>(12);     // this core's rank % b_noc1_period
+    const uint32_t a_addr = get_common_arg_val<uint32_t>(aten_mm_args::reader_common::A_ADDR);
+    const uint32_t b_addr = get_common_arg_val<uint32_t>(aten_mm_args::reader_common::B_ADDR);
+    const uint32_t block_start = get_arg_val<uint32_t>(aten_mm_args::reader_rt::BLOCK_START);
+    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(aten_mm_args::reader_rt::NUM_BLOCKS);
+    const uint32_t k_tile_begin = get_arg_val<uint32_t>(aten_mm_args::reader_rt::K_TILE_BEGIN);
+    const uint32_t k_tile_end = get_arg_val<uint32_t>(aten_mm_args::reader_rt::K_TILE_END);
+    const uint32_t num_k_chunks = get_arg_val<uint32_t>(aten_mm_args::reader_rt::NUM_K_CHUNKS);
+    const uint32_t last_k_chunk_tiles = get_arg_val<uint32_t>(aten_mm_args::reader_rt::LAST_K_CHUNK_TILES);
+    [[maybe_unused]] const uint32_t k_slice_role =
+        get_arg_val<uint32_t>(aten_mm_args::reader_rt::K_SLICE_ROLE);  // K_SLICE_* (aten_mm_dataflow_common.hpp)
+    const uint32_t b_issue_rotation = get_arg_val<uint32_t>(
+        aten_mm_args::reader_rt::B_ISSUE_ROTATION);  // bank stagger: first K tile issued (0: in order)
+    const bool b_noc1_share = get_arg_val<uint32_t>(aten_mm_args::reader_rt::B_NOC1_SHARE) !=
+                              0;  // B NoC balance on this core (host carve-out: 0)
+    const uint32_t b_noc1_phase =
+        get_arg_val<uint32_t>(aten_mm_args::reader_rt::B_NOC1_PHASE);  // this core's rank % b_noc1_period
     // K rotation (Perf 2, fp32_tb1_bank_spread): the first K window this core streams (windows wrap; a stream-K
     // segment starts at window k_rotation % its own window count). The fp32 compute consumes the windows in the same
     // rotated order; 0 on the bf16 engine (it consumes in K order).
-    const uint32_t k_rotation = get_arg_val<uint32_t>(13);
+    const uint32_t k_rotation = get_arg_val<uint32_t>(aten_mm_args::reader_rt::K_ROTATION);
     // Row slab (fp32_row_split): this core's padded block rows [row_begin, row_end); only the A tiles they touch are
     // loaded (0 / bm * 32 otherwise: every tile).
-    const uint32_t a_tile_begin = get_arg_val<uint32_t>(14) / 32;
-    const uint32_t a_tile_end = (get_arg_val<uint32_t>(15) + 31) / 32;
-    [[maybe_unused]] const uint32_t bias_addr = get_arg_val<uint32_t>(16);
+    const uint32_t a_tile_begin = get_arg_val<uint32_t>(aten_mm_args::reader_rt::ROW_BEGIN) / 32;
+    const uint32_t a_tile_end = (get_arg_val<uint32_t>(aten_mm_args::reader_rt::ROW_END) + 31) / 32;
+    [[maybe_unused]] const uint32_t bias_addr = get_arg_val<uint32_t>(aten_mm_args::reader_rt::BIAS_ADDR);
     // read_a_panel: this core is its block-row's A injector.
-    [[maybe_unused]] const bool a_injector = a_read_slices > 0 && get_arg_val<uint32_t>(17) != 0;
+    [[maybe_unused]] const bool a_injector =
+        a_read_slices > 0 && get_arg_val<uint32_t>(aten_mm_args::reader_rt::A_INJECTOR) != 0;
     // Segments (fp32_stream_k): block i of this core covers K tiles [i == 0 ? k_tile_begin : 0,
     // i == last ? k_tile_end : Kt); the host derives the first segment's window split (the others' derive here).
     ASSERT(
@@ -411,8 +417,15 @@ void kernel_main() {
         constexpr uint32_t bias_trid = b_mcast_slices + 1;
         constexpr uint32_t a_trid0 = bias_trid + 1;
         // read_a_panel: the block-row's A panel (cb_a_chunk's bytes, reserved by the writer, which owns the FIFO).
-        const APanel<tensor_k_tiles, k_chunk_tiles, bm, transpose_a, m_tiles_per_image, a_read_slices, a_slice_unit_rows,
-                     decltype(a_acc)>
+        const APanel<
+            tensor_k_tiles,
+            k_chunk_tiles,
+            bm,
+            transpose_a,
+            m_tiles_per_image,
+            a_read_slices,
+            a_slice_unit_rows,
+            decltype(a_acc)>
             a_panel{
                 a_acc,
                 get_write_ptr(cb_a_in),
@@ -469,8 +482,8 @@ void kernel_main() {
                 }
             }
         }
-        // ---- stream_a_rows (streamed rows, Refinement 7c): the block-row's A in row slices of whole K through a ring of
-        // a_stream_depth slots (slice i in slot i % depth, on ring channel i % depth); guarded divisors keep the
+        // ---- stream_a_rows (streamed rows, Refinement 7c): the block-row's A in row slices of whole K through a ring
+        // of a_stream_depth slots (slice i in slot i % depth, on ring channel i % depth); guarded divisors keep the
         // constant-evaluated arithmetic of the other builds well-defined ----
         constexpr uint32_t s_rows = a_stream_slice_rows != 0 ? a_stream_slice_rows : 1;
         constexpr uint32_t s_depth = a_stream_depth != 0 ? a_stream_depth : 1;
@@ -563,7 +576,8 @@ void kernel_main() {
             cb_push_back(cb_bias, bn);
         }
         {
-            MaybeDeviceZoneScope("reader_b_panel");  // injector: reads landing + sends; receiver: waiting for the slices
+            MaybeDeviceZoneScope(
+                "reader_b_panel");  // injector: reads landing + sends; receiver: waiting for the slices
             for (uint32_t slice = 0; slice < b_mcast_slices; ++slice) {
                 const uint32_t w0 = slice_window(slice), w1 = slice_window(slice + 1);
                 if (w0 == w1) {
@@ -624,9 +638,9 @@ void kernel_main() {
         }
 
         // stream_a_rows: per slice, the injector's reads landed (K padding zeroed) and its send on the slot's channel
-        // once every receiver has acked a free slot (the send returns once its source was read out: the slot is rewritten
-        // depth slices later); a receiver reserves its slot (compute freed it), acks and waits for the data. Every core
-        // pushes the slice to compute as soon as it has it.
+        // once every receiver has acked a free slot (the send returns once its source was read out: the slot is
+        // rewritten depth slices later); a receiver reserves its slot (compute freed it), acks and waits for the data.
+        // Every core pushes the slice to compute as soon as it has it.
         if constexpr (a_stream_depth > 0) {
             MaybeDeviceZoneScope("reader_a_stream");  // injector: reads landing + acks + sends; receiver: slot + data
             for (uint32_t i = 0; i < s_num_slices; ++i) {
@@ -661,18 +675,18 @@ void kernel_main() {
     }
 
     // ---- stream_k_windows (K-streamed 2D map, Refinement 7c): the core's blocks (one, or S consecutive ones of its
-    // block-row on wide N), each in K windows; window g (the core's g-th: block g / num_k_chunks, window g % num_k_chunks)
-    // carries A's bm x kw window along the block-row (ring slot / channel g % a_depth) and B's kw x bn window along the
-    // block-column (slot / channel g % b_depth). An injector (its row's / column's diagonal core) reads the window on
-    // NoC0 into its slot — up to a_stream_ahead windows ahead, into slots compute has freed — and multicasts it once
-    // every receiver acked a free slot (the send returns once its source has been read out: the slot is rewritten depth
-    // windows later); a receiver reserves its slot (compute freed it), acks and waits for the data. A before B in every
-    // window on every core (a fixed order: no core waits on a step another core reaches later). With S blocks per core
-    // A is re-read and re-sent for every block (the block-row's cores step through the same S blocks). Window slots
-    // keep the nominal layout (A tile (r, k) at r * k_chunk_tiles + k, B tile (k, c) at k * bn + c), only valid tiles
-    // are read; K padding is zeroed in a block's last window, which is read when it is sent (a full barrier retires the
-    // K-pad NoC zeros). A block's bias row tiles are this core's own reads, issued with its first window. Guarded
-    // divisors keep the other builds well-defined. ----
+    // block-row on wide N), each in K windows; window g (the core's g-th: block g / num_k_chunks, window g %
+    // num_k_chunks) carries A's bm x kw window along the block-row (ring slot / channel g % a_depth) and B's kw x bn
+    // window along the block-column (slot / channel g % b_depth). An injector (its row's / column's diagonal core)
+    // reads the window on NoC0 into its slot — up to a_stream_ahead windows ahead, into slots compute has freed — and
+    // multicasts it once every receiver acked a free slot (the send returns once its source has been read out: the slot
+    // is rewritten depth windows later); a receiver reserves its slot (compute freed it), acks and waits for the data.
+    // A before B in every window on every core (a fixed order: no core waits on a step another core reaches later).
+    // With S blocks per core A is re-read and re-sent for every block (the block-row's cores step through the same S
+    // blocks). Window slots keep the nominal layout (A tile (r, k) at r * k_chunk_tiles + k, B tile (k, c) at k * bn +
+    // c), only valid tiles are read; K padding is zeroed in a block's last window, which is read when it is sent (a
+    // full barrier retires the K-pad NoC zeros). A block's bias row tiles are this core's own reads, issued with its
+    // first window. Guarded divisors keep the other builds well-defined. ----
     if constexpr (b_stream_depth > 0) {
         static_assert(
             b_stream_depth == 0 || (a_stream_depth > 0 && a_stream_slice_rows == 0),
@@ -707,7 +721,9 @@ void kernel_main() {
                 (tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn};
         };
         auto window_of = [&](uint32_t g) { return g % num_k_chunks; };
-        auto k_width = [&](uint32_t g) { return window_of(g) == num_k_chunks - 1 ? last_k_chunk_tiles : k_chunk_tiles; };
+        auto k_width = [&](uint32_t g) {
+            return window_of(g) == num_k_chunks - 1 ? last_k_chunk_tiles : k_chunk_tiles;
+        };
         auto has_k_pad = [&](uint32_t g) { return core_holds_k_pad && window_of(g) == num_k_chunks - 1; };
         auto read_a = [&](uint32_t g) {
             const KBlock blk = k_block(g / num_k_chunks);
@@ -765,8 +781,8 @@ void kernel_main() {
         uint32_t a_issued = 0, b_issued = 0, pushed = 0;
         auto issue = [&](uint32_t& issued, uint32_t end, uint32_t cb, uint32_t window_tiles, auto read) {
             for (; issued < end && issued < num_windows; ++issued) {
-                if (issued > pushed && (has_k_pad(issued) || !cb_pages_reservable_at_back(
-                                                                 cb, (issued - pushed + 1) * window_tiles))) {
+                if (issued > pushed &&
+                    (has_k_pad(issued) || !cb_pages_reservable_at_back(cb, (issued - pushed + 1) * window_tiles))) {
                     break;
                 }
                 cb_reserve_back(cb, (issued - pushed + 1) * window_tiles);
@@ -815,7 +831,8 @@ void kernel_main() {
                 issue(a_issued, g + 1 + a_stream_ahead, cb_a_in, a_window_tiles, read_a);
                 landed(g, a_trid0 + g % a_depth, a_l1, true);
 #ifndef ATEN_MM_ABLATE_A_MCAST
-                AStream::template send<dataflow_kernel_lib::SourceL1Guard::Guard>(g % a_depth, noc, a_l1, a_window_bytes);
+                AStream::template send<dataflow_kernel_lib::SourceL1Guard::Guard>(
+                    g % a_depth, noc, a_l1, a_window_bytes);
 #endif
             } else {
                 cb_reserve_back(cb_a_in, a_window_tiles);
@@ -827,7 +844,8 @@ void kernel_main() {
                 issue(b_issued, g + 1 + a_stream_ahead, cb_b_chunk, b_window_tiles, read_b);
                 landed(g, b_trid0 + g % b_depth, b_l1, false);
 #ifndef ATEN_MM_ABLATE_B_MCAST
-                BStream::template send<dataflow_kernel_lib::SourceL1Guard::Guard>(g % b_depth, noc, b_l1, b_window_bytes);
+                BStream::template send<dataflow_kernel_lib::SourceL1Guard::Guard>(
+                    g % b_depth, noc, b_l1, b_window_bytes);
 #endif
             } else {
                 cb_reserve_back(cb_b_chunk, b_window_tiles);
@@ -1004,7 +1022,7 @@ void kernel_main() {
     // its write completed), then hand them to compute in one push. The child count is a runtime arg: Gk - 1 on the
     // bfloat16 root (flat combine), the node's children in the float32 combine tree, 0 on a leaf / unsplit core.
     if constexpr (num_k_slices > 1) {
-        const uint32_t num_children = get_arg_val<uint32_t>(10);
+        const uint32_t num_children = get_arg_val<uint32_t>(aten_mm_args::reader_rt::NUM_CHILDREN);
         if (num_children > 0) {
             MaybeDeviceZoneScope("reader_gather_wait");  // the slowest child's partial landing
             const uint32_t gather_tiles = num_children * bm * bn;

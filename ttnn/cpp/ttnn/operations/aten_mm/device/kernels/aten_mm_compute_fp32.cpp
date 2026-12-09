@@ -143,6 +143,7 @@
 #include "api/compute/sfpu_binary_bcast.h"
 #include "api/debug/assert.h"
 #include "aten_mm_split_k.hpp"
+#include "aten_mm_args.hpp"
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
@@ -1292,24 +1293,28 @@ void kernel_main() {
     // right after them.
     constexpr uint32_t stage_dst = acc_tiles;
 
-    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(0);
+    using namespace aten_mm_args;
+    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(compute_rt::NUM_BLOCKS);
     // This core's K range in windows: a split-K slice can be shorter than the slice the window was sized for. Unsplit
     // shapes keep the compile-time counts.
     // Split / stream-K: the FIRST segment's windows are runtime args; a stream-K core's later segments cover
     // [0, Kt) (whole blocks) or, the last one, [0, k_tile_end): their windows derive here.
-    const uint32_t first_k_chunks = num_k_slices > 1 ? get_arg_val<uint32_t>(1) : ct_num_k_chunks;
-    const uint32_t first_last_k_chunk_tiles = num_k_slices > 1 ? get_arg_val<uint32_t>(2) : ct_last_k_chunk_tiles;
-    const uint32_t block_start = get_arg_val<uint32_t>(4);
+    const uint32_t first_k_chunks =
+        num_k_slices > 1 ? get_arg_val<uint32_t>(compute_rt::NUM_K_CHUNKS) : ct_num_k_chunks;
+    const uint32_t first_last_k_chunk_tiles =
+        num_k_slices > 1 ? get_arg_val<uint32_t>(compute_rt::LAST_K_CHUNK_TILES) : ct_last_k_chunk_tiles;
+    const uint32_t block_start = get_arg_val<uint32_t>(compute_rt::BLOCK_START);
     // Partials this core folds onto its LAST segment's block: its children in the block's combine tree (0: none).
-    [[maybe_unused]] const uint32_t num_children = get_arg_val<uint32_t>(5);
+    [[maybe_unused]] const uint32_t num_children = get_arg_val<uint32_t>(compute_rt::NUM_CHILDREN);
     // The first K window this core consumes (windows wrap; a stream-K segment starts at window k_rotation % its own
     // window count): the reader streams B (and its own A) in the same rotated order, so the grid's transpose_b B reads
     // spread over the DRAM banks instead of walking them in lock-step.
-    const uint32_t k_rotation = get_arg_val<uint32_t>(7);
-    [[maybe_unused]] const uint32_t k_tile_end = get_arg_val<uint32_t>(8);
-    const uint32_t row_begin = get_arg_val<uint32_t>(9);  // 0 and bm * 32 unless row slabs
-    const uint32_t row_end = get_arg_val<uint32_t>(10);
-    [[maybe_unused]] const uint32_t k_slice_role = get_arg_val<uint32_t>(3);  // a peer's first segment adds no bias
+    const uint32_t k_rotation = get_arg_val<uint32_t>(compute_rt::K_ROTATION);
+    [[maybe_unused]] const uint32_t k_tile_end = get_arg_val<uint32_t>(compute_rt::K_TILE_END);
+    const uint32_t row_begin = get_arg_val<uint32_t>(compute_rt::ROW_BEGIN);  // 0 and bm * 32 unless row slabs
+    const uint32_t row_end = get_arg_val<uint32_t>(compute_rt::ROW_END);
+    [[maybe_unused]] const uint32_t k_slice_role =
+        get_arg_val<uint32_t>(compute_rt::K_SLICE_ROLE);  // a peer's first segment adds no bias
 
     compute_kernel_hw_startup(cb_b_chunk, cb_out_block);
     // B staging (unpack-to-dest fp32, plus the in-DEST 32-bit whole-tile transpose for a stored-transposed B) and the

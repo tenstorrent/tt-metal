@@ -20,12 +20,12 @@
 // share opens only after this core's panel has landed), and this RISC is otherwise idle until the output exists.
 // Measured: A on the reader's NoC0 paid 2-10 us of multicast time and a 3.9 us panel read in the B-response traffic.
 //
-// 2D map (regime bf16_out2d_mcast2d, Refinement 7b): the group is one row or column of the sub-grid (one rectangle), its
-// injector the core on the sub-grid's diagonal; the panel is ONE whole-K window cut into row slices (APanel unit_rows =
-// the compute subblock height: compute multiplies each slice's rows as soon as it has them); the injector's READER reads
-// the slices on NoC0 and hands each over with a cb_a_landed token (a_read_split), this RISC only multicasts them; with
-// the writer reading, a_read_ahead slices are in flight ahead of the one sent (up-front issue blocked on the NoC's
-// outstanding-read credits until most of the panel was on the wire, holding the first send).
+// 2D map (regime bf16_out2d_mcast2d, Refinement 7b): the group is one row or column of the sub-grid (one rectangle),
+// its injector the core on the sub-grid's diagonal; the panel is ONE whole-K window cut into row slices (APanel
+// unit_rows = the compute subblock height: compute multiplies each slice's rows as soon as it has them); the injector's
+// READER reads the slices on NoC0 and hands each over with a cb_a_landed token (a_read_split), this RISC only
+// multicasts them; with the writer reading, a_read_ahead slices are in flight ahead of the one sent (up-front issue
+// blocked on the NoC's outstanding-read credits until most of the panel was on the wire, holding the first send).
 //
 // Streamed 2D maps (Refinement 7c): the reader delivers A (and B) through its rings; this kernel only stores — the
 // streamed rows' output ring row by row as compute packs it, or each block of the K-streamed map (S of them per core on
@@ -70,6 +70,7 @@
 #include "api/debug/assert.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "aten_mm_dataflow_common.hpp"
+#include "aten_mm_args.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
@@ -158,8 +159,8 @@ void kernel_main() {
     // One injector per panel slice (A_MCAST_MULTI_INJECTOR): slice s's channel has the group's core s as its fixed
     // sender, so the panel's DRAM reads and multicasts spread over the group instead of queueing on its first core.
     constexpr bool a_multi_injector = get_compile_time_arg_val(a_args.next_compile_time_args_offset()) != 0;
-    // A bank stagger (Refinement 7b): the injector of block-row m starts each row's K reads at tile m (wrapping), so the
-    // block-rows' injectors, whose rows all start on the same DRAM bank, spread over the banks. 0: in order.
+    // A bank stagger (Refinement 7b): the injector of block-row m starts each row's K reads at tile m (wrapping), so
+    // the block-rows' injectors, whose rows all start on the same DRAM bank, spread over the banks. 0: in order.
     constexpr bool a_issue_stagger = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 1) != 0;
     // read_a_panel (2D map, Refinement 7b): which A slices the injector's READER reads on NoC0 and hands over with one
     // cb_a_landed token each (aten_mm::a_reader_reads_slice: 0 none, 1 every slice, 2 the even ones); this kernel reads
@@ -185,20 +186,22 @@ void kernel_main() {
 
     constexpr uint32_t blocks_per_group = num_blocks_m * num_blocks_n;
 
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t block_start = get_arg_val<uint32_t>(1);
-    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(2);
-    [[maybe_unused]] const uint32_t a_addr = get_arg_val<uint32_t>(3);
-    [[maybe_unused]] const uint32_t k_tile_begin = get_arg_val<uint32_t>(4);
-    [[maybe_unused]] const uint32_t k_tile_end = get_arg_val<uint32_t>(5);
-    [[maybe_unused]] const uint32_t num_k_chunks = get_arg_val<uint32_t>(6);
-    [[maybe_unused]] const uint32_t last_k_chunk_tiles = get_arg_val<uint32_t>(7);
-    [[maybe_unused]] const uint32_t k_slice_role = get_arg_val<uint32_t>(8);  // K_SLICE_* (aten_mm_split_k.hpp)
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(aten_mm_args::writer_common::OUT_ADDR);
+    const uint32_t block_start = get_arg_val<uint32_t>(aten_mm_args::writer_rt::BLOCK_START);
+    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(aten_mm_args::writer_rt::NUM_BLOCKS);
+    [[maybe_unused]] const uint32_t a_addr = get_common_arg_val<uint32_t>(aten_mm_args::writer_common::A_ADDR);
+    [[maybe_unused]] const uint32_t k_tile_begin = get_arg_val<uint32_t>(aten_mm_args::writer_rt::K_TILE_BEGIN);
+    [[maybe_unused]] const uint32_t k_tile_end = get_arg_val<uint32_t>(aten_mm_args::writer_rt::K_TILE_END);
+    [[maybe_unused]] const uint32_t num_k_chunks = get_arg_val<uint32_t>(aten_mm_args::writer_rt::NUM_K_CHUNKS);
+    [[maybe_unused]] const uint32_t last_k_chunk_tiles =
+        get_arg_val<uint32_t>(aten_mm_args::writer_rt::LAST_K_CHUNK_TILES);
+    [[maybe_unused]] const uint32_t k_slice_role =
+        get_arg_val<uint32_t>(aten_mm_args::writer_rt::K_SLICE_ROLE);  // K_SLICE_* (aten_mm_split_k.hpp)
     // Row slab (fp32_row_split): this core's padded block rows [row_begin, row_end) (at most 32), packed as ONE 1 x bn
     // tile row (row r of every output tile row of the block at row r); 0 / bm * 32 and unfolded otherwise.
-    const uint32_t row_begin = get_arg_val<uint32_t>(12);
-    const uint32_t row_end = get_arg_val<uint32_t>(13);
-    const bool row_slabs = get_arg_val<uint32_t>(14) != 0;
+    const uint32_t row_begin = get_arg_val<uint32_t>(aten_mm_args::writer_rt::ROW_BEGIN);
+    const uint32_t row_end = get_arg_val<uint32_t>(aten_mm_args::writer_rt::ROW_END);
+    const bool row_slabs = get_arg_val<uint32_t>(aten_mm_args::writer_rt::ROW_SLABS) != 0;
 
     // ---- store_row: output tile row r of block `block_id` (bn tiles at cb_out_block's front, TileRowMajor) ----
     const uint32_t tile_bytes = get_tile_size(cb_out_block);
@@ -235,8 +238,8 @@ void kernel_main() {
         }
         cb_pop_front(cb_out_block, bn);
     };
-    // Early drain (2D map's row-sliced panels, Refinement 7b): compute finishes the block chunk of rows by chunk of rows
-    // while the A panel is still arriving, so between A slices this RISC stores whatever output rows are ready
+    // Early drain (2D map's row-sliced panels, Refinement 7b): compute finishes the block chunk of rows by chunk of
+    // rows while the A panel is still arriving, so between A slices this RISC stores whatever output rows are ready
     // (non-blocking) instead of leaving the whole block for after the panel: the 5 MB output store then overlaps the
     // A delivery and the rest of compute instead of following them as one burst.
     // Receivers only: on the injector a store's flush would also wait for its outstanding slice multicasts.
@@ -273,8 +276,15 @@ void kernel_main() {
         if constexpr (k_pad_valid != 0) {
             a_k_pad_plan = make_a_k_pad_plan(a_tile_bytes, k_pad_valid, transpose_a);
         }
-        const APanel<tensor_k_tiles, k_chunk_tiles, bm, transpose_a, m_tiles_per_image, a_mcast_slices, a_slice_unit_rows,
-                     decltype(a_acc)>
+        const APanel<
+            tensor_k_tiles,
+            k_chunk_tiles,
+            bm,
+            transpose_a,
+            m_tiles_per_image,
+            a_mcast_slices,
+            a_slice_unit_rows,
+            decltype(a_acc)>
             panel{
                 a_acc,
                 get_write_ptr(cb_a_chunk),
@@ -421,9 +431,10 @@ void kernel_main() {
     if constexpr (num_k_slices > 1) {
         if (k_slice_role == K_SLICE_PEER) {
             MaybeDeviceZoneScope("writer_send_partial");  // includes waiting for this core's partial (compute)
-            const uint32_t root_x = get_arg_val<uint32_t>(9);
-            const uint32_t root_y = get_arg_val<uint32_t>(10);
-            const uint32_t gather_slot = get_arg_val<uint32_t>(11);  // this peer's slot in its parent's gather CB
+            const uint32_t root_x = get_arg_val<uint32_t>(aten_mm_args::writer_rt::ROOT_X);
+            const uint32_t root_y = get_arg_val<uint32_t>(aten_mm_args::writer_rt::ROOT_Y);
+            const uint32_t gather_slot = get_arg_val<uint32_t>(
+                aten_mm_args::writer_rt::GATHER_SLOT);  // this peer's slot in its parent's gather CB
             first_stored = 1;
             constexpr uint32_t block_tiles = bm * bn;
             const uint32_t partial_bytes = block_tiles * get_tile_size(cb_partial_acc);

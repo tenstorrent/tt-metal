@@ -1,0 +1,246 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+#include "aten_mm_device_operation.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+#include <vector>
+
+#include <fmt/format.h>
+#include <string>
+
+#include "ttnn/tensor/tensor_utils.hpp"
+
+namespace ttnn::operations::aten_mm {
+
+using namespace tt::tt_metal;
+
+namespace {
+
+// (A_logical, B_logical) from the stored shapes and the flags.
+std::vector<uint32_t> logical_dims(const Tensor& t, bool transpose) {
+    const auto& shape = t.logical_shape();
+    std::vector<uint32_t> dims(shape.cbegin(), shape.cend());
+    if (transpose && dims.size() >= 2) {
+        std::swap(dims[dims.size() - 1], dims[dims.size() - 2]);
+    }
+    return dims;
+}
+
+// Leading (batch) dims with leading 1s stripped.
+std::vector<uint32_t> leading(const std::vector<uint32_t>& dims) {
+    auto first = dims.begin();
+    const auto last = dims.end() - 2;
+    while (first != last && *first == 1) {
+        ++first;
+    }
+    return {first, last};
+}
+
+// Python's tuple / list spelling of a shape.
+std::string dims_str(const std::vector<uint32_t>& dims) {
+    std::string s = "[";
+    for (size_t i = 0; i < dims.size(); ++i) {
+        s += (i == 0 ? "" : ", ") + std::to_string(dims[i]);
+    }
+    return s + "]";
+}
+
+std::string lead_str(const std::vector<uint32_t>& dims) {
+    return dims_str(std::vector<uint32_t>(dims.begin(), dims.end() - 2));
+}
+
+bool is_dram_interleaved(const MemoryConfig& mc) {
+    return mc.buffer_type() == BufferType::DRAM && mc.memory_layout() == TensorMemoryLayout::INTERLEAVED;
+}
+
+void contract(bool ok, const std::string& message) {
+    if (!ok) {
+        throw std::invalid_argument(message);
+    }
+}
+
+void check_bias(const Tensor& bias, const Tensor& a, uint32_t n) {
+    contract(
+        bias.dtype() == a.dtype() && bias.layout() == a.layout(),
+        fmt::format("aten_mm: bias must have A's dtype and layout, got {} / {}", bias.dtype(), bias.layout()));
+    const auto& shape = bias.logical_shape();
+    const bool shape_ok = (shape.rank() == 1 && shape[0] == n) || (shape.rank() == 2 && shape[0] == 1 && shape[1] == n);
+    contract(shape_ok, fmt::format("aten_mm: bias must have shape ({},) or (1, {}), got {}", n, n, shape));
+    contract(is_device_tensor(bias), "aten_mm: bias must be on device");
+    contract(
+        is_dram_interleaved(bias.memory_config()),
+        fmt::format("aten_mm: bias must be DRAM interleaved, got {}", bias.memory_config()));
+}
+
+// Output and an input share a buffer (a view included): refused, the kernels read A / B tiles other cores write.
+void check_not_in_place(const AtenMmInputs& t) {
+    if (!t.output.has_value()) {
+        return;
+    }
+    const Buffer* out = t.output->buffer();
+    auto aliases = [out](const Tensor& in) {
+        const Buffer* buf = in.buffer();
+        return buf->device() == out->device() &&
+               buf->address() == out->address();  // smuggled-rta-ok: aliasing check, never a kernel argument
+    };
+    TT_FATAL(
+        !aliases(t.a) && !aliases(t.b) && !(t.bias.has_value() && aliases(*t.bias)),
+        "aten_mm: output_tensor must not share memory with a, b or bias (in place is not supported)");
+}
+
+void check_output(const AtenMmParams& attrs, const AtenMmInputs& t) {
+    if (!t.output.has_value()) {
+        return;
+    }
+    const TensorSpec expected = AtenMmDeviceOperation::compute_output_specs(attrs, t);
+    const Tensor& out = *t.output;
+    TT_FATAL(
+        out.logical_shape() == expected.logical_shape(),
+        "aten_mm: output_tensor shape {} does not match {}",
+        out.logical_shape(),
+        expected.logical_shape());
+    TT_FATAL(
+        out.dtype() == expected.data_type(),
+        "aten_mm: output_tensor dtype {} does not match {}",
+        out.dtype(),
+        expected.data_type());
+    TT_FATAL(
+        out.layout() == expected.layout(),
+        "aten_mm: output_tensor layout {} does not match {}",
+        out.layout(),
+        expected.layout());
+    TT_FATAL(
+        out.memory_config() == expected.memory_config(),
+        "aten_mm: output_tensor memory_config {} does not match {}",
+        out.memory_config(),
+        expected.memory_config());
+    TT_FATAL(
+        out.tensor_spec() == expected, "aten_mm: output_tensor spec {} does not match {}", out.tensor_spec(), expected);
+    TT_FATAL(out.device() == t.a.device(), "aten_mm: output_tensor must be on a's device");
+    check_not_in_place(t);
+}
+
+}  // namespace
+
+void check_support(const AtenMmParams& attrs, const AtenMmInputs& t, bool fp32_dest_acc_en) {
+    const Tensor& a = t.a;
+    const Tensor& b = t.b;
+    contract(
+        a.logical_shape().rank() >= 2 && b.logical_shape().rank() >= 2,
+        fmt::format("aten_mm: a and b must have rank >= 2, got {} and {}", a.logical_shape(), b.logical_shape()));
+    contract(
+        a.dtype() == b.dtype(),
+        fmt::format("aten_mm: a and b must have the same dtype, got {} and {}", a.dtype(), b.dtype()));
+    contract(
+        a.layout() == b.layout(),
+        fmt::format("aten_mm: a and b must have the same layout, got {} and {}", a.layout(), b.layout()));
+    const std::vector<uint32_t> a_shape = logical_dims(a, attrs.transpose_a);
+    const std::vector<uint32_t> b_shape = logical_dims(b, attrs.transpose_b);
+    const uint32_t m = a_shape[a_shape.size() - 2];
+    const uint32_t k_a = a_shape.back();
+    const uint32_t k_b = b_shape[b_shape.size() - 2];
+    const uint32_t n = b_shape.back();
+    contract(
+        k_a == k_b,
+        fmt::format(
+            "aten_mm: K of A ({}) != K of B ({}) (logical A {}, logical B {})",
+            k_a,
+            k_b,
+            dims_str(a_shape),
+            dims_str(b_shape)));
+    const bool empty_lead = std::any_of(a_shape.begin(), a_shape.end() - 2, [](uint32_t d) { return d == 0; });
+    contract(
+        m != 0 && k_a != 0 && n != 0 && !empty_lead,
+        fmt::format(
+            "aten_mm: empty operands are not allowed (logical A {}, logical B {})",
+            dims_str(a_shape),
+            dims_str(b_shape)));
+    const bool batched = std::any_of(b_shape.begin(), b_shape.end() - 2, [](uint32_t d) { return d > 1; });
+    contract(
+        !batched || leading(b_shape) == leading(a_shape),
+        fmt::format(
+            "aten_mm: a batched B must have A's leading dims, got A {} and B {}",
+            lead_str(a_shape),
+            lead_str(b_shape)));
+    for (const auto& [name, tensor] : {std::pair<const char*, const Tensor&>{"a", a}, {"b", b}}) {
+        contract(is_device_tensor(tensor), fmt::format("aten_mm: {} must be on device", name));
+        contract(
+            is_dram_interleaved(tensor.memory_config()),
+            fmt::format("aten_mm: {} must be DRAM interleaved, got {}", name, tensor.memory_config()));
+    }
+    contract(fp32_dest_acc_en, "aten_mm: fp32_dest_acc_en=False is not allowed (the op accumulates in float32)");
+    if (t.bias.has_value()) {
+        check_bias(*t.bias, a, n);
+    }
+
+    if (a.dtype() != DataType::BFLOAT16 && a.dtype() != DataType::FLOAT32) {
+        throw UnsupportedAxisValue(fmt::format("aten_mm: dtype={} not in SUPPORTED [BFLOAT16, FLOAT32]", a.dtype()));
+    }
+    if (a.layout() != Layout::TILE) {
+        throw UnsupportedAxisValue(fmt::format("aten_mm: layout={} not in SUPPORTED [TILE]", a.layout()));
+    }
+}
+
+AtenMmDeviceOperation::program_factory_t AtenMmDeviceOperation::select_program_factory(
+    const operation_attributes_t& /*attrs*/, const tensor_args_t& /*tensor_args*/) {
+    return AtenMmProgramFactory{};
+}
+
+void AtenMmDeviceOperation::validate_on_program_cache_miss(
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    // fp32_dest_acc_en is not an attribute: the entry checked the caller's config, the kernels always run fp32 DEST.
+    check_support(attrs, t, /*fp32_dest_acc_en=*/true);
+    TT_FATAL(t.b.device() == t.a.device(), "aten_mm: b must be on a's device");
+    TT_FATAL(!t.bias.has_value() || t.bias->device() == t.a.device(), "aten_mm: bias must be on a's device");
+    check_output(attrs, t);
+}
+
+void AtenMmDeviceOperation::validate_on_program_cache_hit(const operation_attributes_t& attrs, const tensor_args_t& t) {
+    check_output(attrs, t);
+}
+
+AtenMmDeviceOperation::spec_return_value_t AtenMmDeviceOperation::compute_output_specs(
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    const std::vector<uint32_t> a_shape = logical_dims(t.a, attrs.transpose_a);
+    const std::vector<uint32_t> b_shape = logical_dims(t.b, attrs.transpose_b);
+    // torch.broadcast_shapes(A_lead, B_lead) + (M, N).
+    const size_t a_lead = a_shape.size() - 2;
+    const size_t b_lead = b_shape.size() - 2;
+    const size_t rank = std::max(a_lead, b_lead);
+    ttsl::SmallVector<uint32_t> dims(rank + 2, 1);
+    for (size_t i = 0; i < rank; ++i) {
+        const uint32_t x = i + a_lead >= rank ? a_shape[i + a_lead - rank] : 1;
+        const uint32_t y = i + b_lead >= rank ? b_shape[i + b_lead - rank] : 1;
+        dims[i] = std::max(x, y);
+    }
+    dims[rank] = a_shape[a_lead];
+    dims[rank + 1] = b_shape.back();
+    return TensorSpec(ttnn::Shape(dims), TensorLayout(t.a.dtype(), PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
+}
+
+AtenMmDeviceOperation::tensor_return_value_t AtenMmDeviceOperation::create_output_tensors(
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    if (t.output.has_value()) {
+        return *t.output;
+    }
+    return create_device_tensor(compute_output_specs(attrs, t), t.a.device());
+}
+
+}  // namespace ttnn::operations::aten_mm
+
+namespace ttnn::prim {
+
+Tensor aten_mm(
+    const Tensor& a,
+    const Tensor& b,
+    const std::optional<Tensor>& bias,
+    const std::optional<Tensor>& output,
+    const ttnn::operations::aten_mm::AtenMmParams& params) {
+    using OperationType = ttnn::operations::aten_mm::AtenMmDeviceOperation;
+    return ttnn::device_operation::launch<OperationType>(
+        params, OperationType::tensor_args_t{.a = a, .b = b, .bias = bias, .output = output});
+}
+
+}  // namespace ttnn::prim
