@@ -1845,12 +1845,12 @@ void py_module(nb::module_& mod) {
         mod,
         "exponent",
         "the scalar value, which is the base of the power: output = scalar ** input_tensor, so the input tensor is the "
-        "exponent.",
+        "exponent",
 
         "Raises the scalar (passed as `exponent`) to the power of each element of :attr:`input_tensor`. "
         "Some BFLOAT16 cases that would produce NaN can read back as infinity. A zero base with a negative-zero "
         "tensor exponent can produce a non-finite result.",
-        "BFLOAT16",
+        "FLOAT32, BFLOAT16",
         "",
         R"doc(\mathrm{output\_tensor}_i = \mathrm{scalar}^{\mathrm{input\_tensor}_i})doc");
     bind_unary_operation_with_float_parameter_default<"celu", &ttnn::celu>(
