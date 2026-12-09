@@ -42,6 +42,9 @@ const DFBSpecName PSUM{"psum"};      // compute self-loop: row-sum of one block,
 const DFBSpecName ROWSUM{"rowsum"};  // compute self-loop: running row-sum, column 0
 const DFBSpecName RSUM{"rsum"};      // compute self-loop: 1 / row-sum, column 0
 const DFBSpecName OUT{"out"};        // compute -> writer
+// Only when the last dim is not a multiple of the tile width:
+const DFBSpecName MASK{"mask"};  // reader -> compute, one row-0 pad-mask tile per NEO (explicit sync)
+const DFBSpecName INM{"inm"};    // compute self-loop: the row's padded tile with the -inf mask added
 
 constexpr const char* KERNEL_DIR = "ttnn/cpp/ttnn/operations/experimental/quasar/softmax/device/kernels/";
 
@@ -72,6 +75,11 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
     const uint32_t W_padded = input.padded_shape()[-1];
     const uint32_t Wt = W_padded / TILE_WIDTH;
     const uint32_t num_tile_rows = input.physical_volume() / W_padded / TILE_HEIGHT;
+    // Padded columns in the last tile of each row (0 when the last dim is tile-aligned). The kernels add a
+    // -inf mask to that tile, so padding never wins the max and exp() turns it into 0.
+    const uint32_t num_pad_cols = W_padded - input.logical_shape()[-1];
+    TT_FATAL(num_pad_cols < TILE_WIDTH, "softmax: {} padded columns, expected fewer than one tile", num_pad_cols);
+    const bool mask_padded = num_pad_cols > 0;
     const bool fp32_dest_acc_en = ttnn::get_fp32_dest_acc_en(operation_attributes.compute_kernel_config);
 
     // Per-NEO window 2 * B with B a divisor of Wt: every ring's per-row stream (in: 2 or 3 x Wt, out: Wt)
@@ -135,16 +143,32 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
     spec.dataflow_buffers.push_back(dfb(ROWSUM, stats_df, 2));
     spec.dataflow_buffers.push_back(dfb(RSUM, stats_df, 1));
     spec.dataflow_buffers.push_back(dfb(OUT, out_df, cb_length));
+    if (mask_padded) {
+        // Both bf16: the reader fills the mask tile, and the masked input tile is packed back at bf16 (the
+        // input is bf16, or MX, which the unpacker expands to bf16), so it unpacks like dfb::in. A FLOAT32
+        // input (rejected by validation today) would need a Float32 inm ring.
+        spec.dataflow_buffers.push_back(dfb(MASK, tt::DataFormat::Float16_b, 1));
+        spec.dataflow_buffers.push_back(dfb(INM, tt::DataFormat::Float16_b, 1));
+    }
 
     KernelSpec::CompilerOptions::Defines defines;
     if (operation_attributes.numeric_stable) {
         defines.emplace("NUMERIC_STABLE", "1");
     }
+    if (mask_padded) {
+        // The reader streams each row's padded (last) tile first so the compute can mask it before a pass's
+        // reduction starts; the writer stores the first output tile of each row at the last position.
+        defines.emplace("MASK_PADDED_DATA", "1");
+    }
 
-    // Reader: implicit sync on dfb::in; the scaler tile is RISC-filled and pushed explicitly.
+    // Reader: implicit sync on dfb::in; the scaler and pad-mask tiles are RISC-filled and pushed explicitly.
     auto reader_hw = ttnn::create_reader_datamovement_config();
+    Group<DFBSpecName> explicit_sync_dfbs{SCALER};
+    if (mask_padded) {
+        explicit_sync_dfbs.push_back(MASK);
+    }
     reader_hw.config_2xx =
-        DataMovementHardwareConfig::DataMovement2XXConfig{.disable_dfb_implicit_sync_for = Group<DFBSpecName>{SCALER}};
+        DataMovementHardwareConfig::DataMovement2XXConfig{.disable_dfb_implicit_sync_for = explicit_sync_dfbs};
     KernelSpec reader{
         .unique_id = READER,
         .source = std::string(KERNEL_DIR) + "dataflow/reader_softmax.cpp",
@@ -152,7 +176,7 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
         .compiler_options = {.defines = defines},
         .dfb_bindings = {ProducerOf(IN, "in"), ProducerOf(SCALER, "scaler")},
         .tensor_bindings = {TensorBinding{INPUT, "input"}},
-        .compile_time_args = {{"Wt", Wt}, {"compute_threads", C}},
+        .compile_time_args = {{"Wt", Wt}, {"compute_threads", C}, {"num_pad_cols", num_pad_cols}},
         .runtime_arg_schema = {.runtime_arg_names = {"row_start", "NCHt"}},
         .hw_config = reader_hw,
     };
@@ -188,11 +212,23 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
         .hw_config = compute_hw,
     };
 
+    if (mask_padded) {
+        reader.dfb_bindings.push_back(ProducerOf(MASK, "mask"));
+        compute.dfb_bindings.push_back(ConsumerOf(MASK, "mask"));
+        compute.dfb_bindings.push_back(ProducerOf(INM, "inm"));
+        compute.dfb_bindings.push_back(ConsumerOf(INM, "inm"));
+    }
+
+    KernelSpec::CompilerOptions::Defines writer_defines;  // NUMERIC_STABLE does not change the writer
+    if (mask_padded) {
+        writer_defines.emplace("MASK_PADDED_DATA", "1");
+    }
     // Writer: hart w drains NEOs w, w+Wr, ... in rotation (STRIDED out ring, C producers / Wr consumers).
     KernelSpec writer{
         .unique_id = WRITER,
         .source = std::string(KERNEL_DIR) + "dataflow/writer_softmax.cpp",
         .num_threads = Wr,
+        .compiler_options = {.defines = writer_defines},
         .dfb_bindings = {ConsumerOf(OUT, "out")},
         .tensor_bindings = {TensorBinding{OUTPUT, "output"}},
         .compile_time_args = {{"Wt", Wt}, {"compute_threads", C}},
