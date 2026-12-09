@@ -123,3 +123,17 @@ job 290 rendered tree 73465035f199; the new heads differ from it only in the tes
 2. When `chain1552a.done` exists: cmp job 290's clips with 1520's, still1552.py on the pairs, sheets and videos.
 3. Land square-asis, then 15s-asis: `ttp checks --target origin/ltx-rt`, `ttp push --detach`, landed note, sulphur note.
 4. Page README, ponytail review, result.json with the message.
+
+## State at 20:20 EST 12-08 (after the landing-head job)
+
+- Land branch `ttp/t1552-erosmax-colour-land` (worktree `tt-project/worktrees/t1552-land`), base origin/ltx-rt 84df873aec96:
+  971cbf07a36bdf38b2ba12644e91a2f755e49d1c (square-asis) and 04caa094450627b184956c53afb52d1f4ce1a667 (15s-asis, head).
+  The test's positive loop is one loop over the lengths (coordinator update 20:04 EST).
+- `ttp checks --target origin/ltx-rt` on 04caa0944506: passed (run 5900 `checks1552.log`). Ponytail review: pass (`ponytail.json`).
+- Broker job 290 (blx04, tree 73465035f199: same policy and pipeline code as the land head, only the test file differs):
+  exit 0. All ten clips (five shapes, seed 42, trims on and off) are byte-equal to task 1520's: page `t1552/head/HEAD.txt`.
+  So 1520's rows stand for the landing head. Luma planes byte-equal on all 15 pairs (1520 `CONTROL.txt`).
+- Step 3: nothing built (stop check fails for every shape); rows and proposal in the page README.
+
+Exact next step: `ttp push --detach` in the land worktree, landed notes, sulphur notes, fill `LANDING-LINES` in the page README,
+o569 progress and receipt, result.json.
