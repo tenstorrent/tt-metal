@@ -23,7 +23,9 @@ import ttnn
 
 from models.experimental.pi0_7.tt.ttnn_pi07 import SUFFIX_ROWS, TtPi07
 
-SPLITS = (4, 4, 5, 5, 4, 4, 4, 4)  # expert layers per denoise chip (34); the end stages also run the action heads
+SPLITS = tuple(
+    int(v) for v in os.environ.get("PI07_SPLITS", "2,3,5,5,5,5,5,4").split(",")
+)  # expert layers per denoise chip (34); the end stages also run the action heads
 KV_CONNS = int(os.environ.get("PI07_KV_CONNS", "2"))
 # PI07_KV_FILL=1: the L1 K/V the expert reads are [prefix | suffix] buffers; each step fills its suffix rows in place
 # (ttnn.fill_cache) instead of concatenating the whole prefix K/V per layer per step

@@ -1414,3 +1414,25 @@ the K / V reads are no worse. The expert now uses C = 9, nj = 4.
 |---|---|---|---|
 | 16-chip | 49.7 ms (denoise 19.7) | **49.0 ms** (denoise 19.0) | 0.99924 (new noise 0.99937), unchanged |
 | 16-chip throughput mode | 30.7 ms | 30.3 ms | |
+
+### 2026-12-09: Front-light denoise split (16-chip 49.0 -> 48.7 ms)
+
+A denoise step costs the sum of all 34 layers wherever they sit, so the split only matters for step 0's start. Stage 0
+cannot start until it has received all of its K/V (one ~70 µs socket receive + 10.5 µs `fill_cache` per K or V tensor,
+link-bound, ≈ 160 µs per layer), while the later stages receive theirs in parallel and need them only when step 0
+reaches them. Stage k starts at max(start of stage k-1 + its layers × ~113 µs + ~80 µs hop, its own receives). With 2
+layers on stage 0 and 3 on stage 1, nothing downstream stalls and step 0 starts ~0.3 ms earlier. The max stays 5 layers
+per chip (L1 expert weights) and the last stage keeps 4 (it also runs the action heads). New knob `PI07_SPLITS`.
+
+| Split | traced e2e | denoise after row 0 | throughput mode |
+|---|---|---|---|
+| 4,4,5,5,4,4,4,4 (before) | 49.0 ms | 19.0 | 30.3 |
+| 2,3,4,5,5,5,5,5 | 48.7 | 18.7 | 31.0 |
+| 3,3,4,5,5,5,5,4 | 48.8 | 18.9 | 30.4 |
+| 2,4,4,5,5,5,5,4 | 48.8 | 18.8 | 30.4 |
+| **2,3,5,5,5,5,5,4** | **48.7** | **18.7** | 30.4-30.6 |
+
+Actions PCC 0.99924 (new noise 0.99936), unchanged.
+
+Tried and dropped: bf8 input for the prefix up|gate kernel (`fused_res_norm` writes bf8 h, half the multicast bytes):
+49.4 vs 49.0 ms, PCC 0.99919. The kernel is weight-stream bound; the bf8 unpack only costs.
