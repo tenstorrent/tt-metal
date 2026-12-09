@@ -51,11 +51,25 @@ const auto& cp = tt::tt_metal::MetalContext::instance().get_control_plane();
 export TT_METAL_FSD_LINK_RETRAIN_ATTEMPTS=3
 ```
 
-With this set, the first control plane in the process retrains every missing factory cable before the mesh is placed, for up to that many rounds, and rediscovers after each round. Only cables that come back are routed. The rest are recorded as usual.
+With this set, the first control plane in the process retrains missing factory cables for up to that many rounds, and rediscovers after each round. It runs once the mesh is placed, which does not depend on live cables because the mesh is placed on the factory descriptor, and before fabric is routed. Only cables that come back are routed. The rest are recorded as usual.
+
+Which missing cables are retrained:
+
+```bash
+export TT_METAL_FSD_LINK_RETRAIN_SCOPE=workload    # default
+export TT_METAL_FSD_LINK_RETRAIN_SCOPE=allocation
+```
+
+- `workload` retrains the cables the mesh graph routes over and is still short of: the ones that would otherwise be in `get_downed_links()`. On a direction or a mesh pair that is short, every missing cable is retrained, since any of them covers the shortfall. Each round asks again, so a cable that comes back can end the retrain of its siblings.
+- `allocation` retrains every missing cable in the job's hosts, or its devices under `TT_VISIBLE_DEVICES`.
+- STRICT system health always retrains the allocation, because it rejects any missing factory cable, used or not. If any rank asks for `allocation`, every rank retrains the allocation.
+- Under `workload`, the cables it skips still count toward the 10% downed-connection limit. A machine with many unused missing cables can exceed the limit where retraining the allocation might have brought it back under.
+
+Other rules:
 
 - Blackhole silicon with ETH FW >= 1.9.0 only. If any rank cannot retrain, or did not set the variable, no rank retrains.
 - A round takes about 15 seconds when every link trains, and over a minute when one does not.
-- Rank 0 writes the cables that did not come back to `generated/fabric/unretrainable_channels.yaml` under the logs directory, in the format `run_cluster_validation` uses.
+- Rank 0 writes the retrained cables that did not come back to `generated/fabric/unretrainable_channels.yaml` under the logs directory, in the format `run_cluster_validation` uses.
 - Later control plane rebuilds in the same process do not retrain.
 
 ## Rules
