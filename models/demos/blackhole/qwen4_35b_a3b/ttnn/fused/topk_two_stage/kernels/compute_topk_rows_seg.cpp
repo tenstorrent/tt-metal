@@ -14,6 +14,7 @@
 #include "api/compute/pack_untilize.h"
 #include "api/compute/transpose_dest.h"
 #include "api/dataflow/circular_buffer.h"
+#include "tk2_prof.hpp"
 #include "topk_large_indices_compute_body_mode.hpp"
 #include "topk_large_indices_metadata.hpp"
 #include "topk_large_indices_runtime_args.hpp"
@@ -86,7 +87,10 @@ FORCE_INLINE void copy_chunk(CircularBuffer& input, uint32_t dst, uint32_t activ
     constexpr uint32_t tiles_per_sequence = (K + elements_per_tile - 1) / elements_per_tile;
     const uint32_t input_cb = input.get_cb_id();
 
-    input.wait_front(tiles_per_sequence);
+    {
+        TK2_ZONE("CP_WAIT");  // K3 (TK2_PROF only): the compute waits for the reader
+        input.wait_front(tiles_per_sequence);
+    }
     topk_xl_copy_tile_init(input_cb);
     topk_xl_copy_tile<K>(input_cb, dst, 0, active_elements);
     input.pop_front(tiles_per_sequence);
@@ -269,6 +273,7 @@ FORCE_INLINE void materialize_index_rank_order(uint32_t dst, uint32_t indices_cb
 }  // namespace
 
 void kernel_main() {
+    TK2_ZONE("CP_TOTAL");
     const uint32_t num_rows = get_arg_val<uint32_t>(0);
     const uint32_t search_len = get_common_arg_val<uint32_t>(topk_common_args::compute_search_length);
 

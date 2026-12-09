@@ -30,9 +30,23 @@ CB_IN, CB_IDX, CB_SCRATCH, CB_META, CB_VALUES, CB_IDS1 = 0, 1, 2, 3, 4, 5
 
 
 class TopkTwoStage:
-    def __init__(self, device, *, width: int, users: int = 32, strided: bool = True, seg: int = SEG):
+    def __init__(
+        self,
+        device,
+        *,
+        width: int,
+        users: int = 32,
+        strided: bool = True,
+        seg: int = SEG,
+        read_ahead: int = 1,
+        prof: bool = False,
+    ):
         self.device, self.width, self.users, self.strided = device, int(width), int(users), strided
         self.seg = int(seg)  # production 16384; the ttsim rung runs a toy segment width
+        # K3 (D-599): read_ahead = chunk pages the reader reads per barrier (CB_IN = 2 * read_ahead pages); 1 = the v2 reader file and CB exactly.  prof = the TK2_PROF device-profiler zones (build flag).
+        self.read_ahead, self.prof = int(read_ahead), bool(prof)
+        if not 1 <= self.read_ahead <= 16:
+            raise ValueError(f"read_ahead {read_ahead} outside [1, 16] (CB_IN would be 2 * read_ahead * 2 KiB of L1)")
         self.S = n_segments(self.width, self.seg)
         if self.S > FUSED_MAX_CHUNKS:
             raise ValueError(f"stage 2 over {self.S} candidate chunks would leave the fused body")
@@ -61,7 +75,7 @@ class TopkTwoStage:
         f_idx.face_geometry = ttnn.FaceGeometry(FACE_WIDTH, 2)
         cbs = [
             ttnn.CBDescriptor(
-                total_size=2 * TILE_HW * 2,
+                total_size=2 * self.read_ahead * TILE_HW * 2,
                 core_ranges=self.core_set,
                 format_descriptors=[fmt(buffer_index=CB_IN, data_format=ttnn.bfloat16, page_size=TILE_HW * 2)],
             ),
@@ -101,6 +115,12 @@ class TopkTwoStage:
             + acc(scores)
         )
         reader_ct += [1 if has_meta else 0, seg_rows, self.seg if seg_rows else 0, 0, 1 if seg_rows else 0]
+        k3 = (
+            self.read_ahead > 1 or self.prof
+        )  # K3 reader (append its read_ahead arg LAST); read_ahead == 1 without prof is the v2 reader file, byte for byte
+        if k3:
+            reader_ct += [self.read_ahead]
+        defines = [("TK2_PROF", "1")] if self.prof else []
         # compute: [cb_in, cb_indices, K, body_mode (fused), meta, meta cb, per_row] (+ [values cb, phantom 0] for stage 1)
         compute_ct = [CB_IN, CB_IDX, K, 1, 1 if has_meta else 0, CB_META if has_meta else 0, 1 if has_meta else 0] + (
             [CB_VALUES, 0] if vals is not None else []
@@ -116,7 +136,7 @@ class TopkTwoStage:
             writer_rt[core.x][core.y] = [start, n, stride]
         kernels = [
             ttnn.KernelDescriptor(
-                kernel_source=str(KERNELS / "reader_topk_rows.cpp"),
+                kernel_source=str(KERNELS / ("reader_topk_rows_k3.cpp" if k3 else "reader_topk_rows.cpp")),
                 core_ranges=self.core_set,
                 compile_time_args=reader_ct,
                 runtime_args=reader_rt,
@@ -128,6 +148,7 @@ class TopkTwoStage:
                     0,
                 ],
                 config=ttnn.ReaderConfigDescriptor(),
+                defines=defines,
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(
@@ -138,6 +159,7 @@ class TopkTwoStage:
                 runtime_args=compute_rt,
                 common_runtime_args=[W],
                 config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, dst_full_sync_en=True),
+                defines=defines,
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNELS / "writer_topk_rows_seg.cpp"),
