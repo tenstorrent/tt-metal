@@ -226,11 +226,25 @@ def model_dir(path=None) -> Path:
     return Path(path)
 
 
-def truncated_config(path=None, num_layers: int = DEFAULT_NUM_LAYERS):
-    """The checkpoint's HYV4Config cut to its first ``num_layers`` layers, eager attention."""
-    from transformers.models.hy_v4.configuration_hy_v4 import HYV4Config
+def checkpoint_model_type(path=None) -> str:
+    """``hy_v4`` (Hy4-preview) or ``hy_v4_vl`` (Hy4: its text backbone is what the harness runs)."""
+    import json
 
-    config = HYV4Config.from_pretrained(str(model_dir(path)))
+    return json.loads((model_dir(path) / "config.json").read_text())["model_type"]
+
+
+def truncated_config(path=None, num_layers: int = DEFAULT_NUM_LAYERS):
+    """The checkpoint's HYV4Config (for Hy4, hy_v4_vl: its HYV4VLTextConfig) cut to its first ``num_layers`` layers,
+    eager attention."""
+    if checkpoint_model_type(path) == "hy_v4_vl":
+        from transformers.models.hy_v4_vl.configuration_hy_v4_vl import HYV4VLConfig
+
+        config = HYV4VLConfig.from_pretrained(str(model_dir(path))).text_config
+        config._attn_implementation = "eager"
+    else:
+        from transformers.models.hy_v4.configuration_hy_v4 import HYV4Config
+
+        config = HYV4Config.from_pretrained(str(model_dir(path)))
     assert 1 <= num_layers <= config.num_hidden_layers, num_layers
     config.num_hidden_layers = num_layers
     for per_layer in ("mlp_layer_types", "indexer_types", "layer_types"):
@@ -300,6 +314,8 @@ def load_truncated_model(
     The tensors are memory-mapped, so this returns at once; the pages are read when a layer runs.
     The checkpoint's keys for the layers above are reported as unexpected and ignored.
     """
+    if checkpoint_model_type(path) == "hy_v4_vl":
+        return _load_hy4_text_model(path, num_layers, dtype, pairing)
     from transformers.models.hy_v4.modeling_hy_v4 import HYV4Model
 
     config = truncated_config(path, num_layers)
@@ -307,6 +323,107 @@ def load_truncated_model(
     assert model.config._attn_implementation == "eager", model.config._attn_implementation
     assert len(model.layers) == num_layers
     model.rope_pairing = set_hf_rope_pairing(pairing)
+    return model
+
+
+# Hy4 (hy_v4_vl) checkpoint names -> HYV4VLTextModel names; transformers 5.24.0's conversion mapping for hy_v4
+# (the layer renames are the ones the official cross-check loaded strictly; the experts are stored fused already).
+_HY4_TO_MODULE = (
+    (r"^model\.layers\.(\d+)\.hc_attn_layer\.hc_pre\.hc_(fn|base|scale)$", r"layers.\1.attn_hc.\2"),
+    (r"^model\.layers\.(\d+)\.hc_mlp_layer\.hc_pre\.hc_(fn|base|scale)$", r"layers.\1.ffn_hc.\2"),
+    (r"^model\.layers\.(\d+)\.self_attn\.learnable_sink_param$", r"layers.\1.self_attn.sinks"),
+    (r"^model\.layers\.(\d+)\.self_attn\.linear_gate\.", r"layers.\1.self_attn.gate_proj."),
+    (r"^model\.hc_head\.hc_head_(fn|base|scale)$", r"hc_head.hc_\1"),
+    (r"^model\.", ""),
+)
+_MMAPS = []  # the shard mappings the mapped weights point into (kept for the life of the process)
+
+
+def hy4_module_name(name: str) -> str:
+    for pattern, replacement in _HY4_TO_MODULE:
+        new = re.sub(pattern, replacement, name)
+        if new != name:
+            return new
+    return name
+
+
+def _mapped_tensors(root: Path, names) -> dict:
+    """Checkpoint tensors by name as zero-copy views of a private memory map of their shard: page cache, not process
+    memory, as ``from_pretrained`` gives the preview's model (Hy4's 1.55 TB of BF16 cannot be held in RAM)."""
+    import json
+    import mmap
+    import struct
+    import warnings
+
+    weight_map = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+    dtypes = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16, "I64": torch.int64}
+    by_shard = {}
+    for name in names:
+        by_shard.setdefault(weight_map[name], []).append(name)
+    out = {}
+    for shard, shard_names in by_shard.items():
+        with open(root / shard, "rb") as f:
+            (header_len,) = struct.unpack("<Q", f.read(8))
+            header = json.loads(f.read(header_len))
+            mapped = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)
+        _MMAPS.append(mapped)
+        base = 8 + header_len
+        for name in shard_names:
+            entry = header[name]
+            dtype = dtypes[entry["dtype"]]
+            start, end = entry["data_offsets"]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                t = torch.frombuffer(mapped, dtype=dtype, count=(end - start) // dtype.itemsize, offset=base + start)
+            out[name] = t.view(entry["shape"])
+    return out
+
+
+def _load_hy4_text_model(path, num_layers: int, dtype, pairing: str | None):
+    """Hy4's text backbone, the official transformers ``HYV4VLTextModel``, cut to ``num_layers`` layers, with the
+    checkpoint's tensors memory-mapped where the module keeps the checkpoint's dtype (fp32 parameters, which HF keeps
+    in fp32 whatever the model dtype, are copied). Loaded strictly: every parameter and buffer of the model is
+    assigned, and no tensor of the kept layers is left over. hy_v4_vl ropes interleaved natively (its
+    apply_rotary_pos_emb), so nothing is patched and only ``interleaved`` is accepted."""
+    import json
+
+    from transformers.models.hy_v4_vl.modeling_hy_v4_vl import HYV4VLRotaryEmbedding, HYV4VLTextModel
+
+    pairing = rope_pairing(pairing)
+    assert pairing == "interleaved", f"hy_v4_vl ropes interleaved; {pairing!r} asked for"
+    root = model_dir(path)
+    config = truncated_config(path, num_layers)
+    weight_map = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+    keep = re.compile(r"^model\.(embed_tokens\.|norm\.|hc_head\.|layers\.(\d+)\.)")
+    names = [n for n in weight_map if (m := keep.match(n)) and (m.group(2) is None or int(m.group(2)) < num_layers)]
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        with torch.device("meta"):
+            model = HYV4VLTextModel(config)
+    finally:
+        torch.set_default_dtype(default)
+    wanted = {**dict(model.named_parameters()), **dict(model.named_buffers())}
+    mapped = _mapped_tensors(root, names)
+    state = {}
+    for name, tensor in mapped.items():
+        module_name = hy4_module_name(name)
+        assert module_name in wanted, f"{name} -> {module_name}: not a tensor of HYV4VLTextModel"
+        want = wanted[module_name]
+        assert tuple(tensor.shape) == tuple(want.shape), (name, tuple(tensor.shape), tuple(want.shape))
+        state[module_name] = tensor if tensor.dtype == want.dtype else tensor.to(want.dtype)
+    # the rotary inverse frequencies are a non-persistent buffer computed at construction: build that module for real
+    rotary = HYV4VLRotaryEmbedding(config=config)
+    missing = [n for n in wanted if n not in state and not n.startswith("rotary_emb.")]
+    assert not missing, f"checkpoint tensors missing for {missing[:8]} ({len(missing)})"
+    model.load_state_dict(state, strict=False, assign=True)
+    model.rotary_emb = rotary
+    meta_left = [n for n, t in {**dict(model.named_parameters()), **dict(model.named_buffers())}.items() if t.is_meta]
+    assert not meta_left, meta_left
+    model.eval()
+    assert model.config._attn_implementation == "eager", model.config._attn_implementation
+    assert len(model.layers) == num_layers
+    model.rope_pairing = pairing
     return model
 
 
@@ -438,6 +555,7 @@ def record_decode_golden(
     root=None,
     recompute: bool = False,
     batch_rows: int = 1,
+    stamp: dict | None = None,
 ) -> dict:
     """What HF computes for a prompt of N tokens and ``steps`` decode steps after it, with the model
     cut to ``num_layers`` layers (the head, the final norm and the LM head applied to the cut stack).
@@ -556,6 +674,8 @@ def record_decode_golden(
             "transformers": transformers.__version__,
             "torch": torch.__version__,
             "seconds": {"generate": t1 - t0, "record": time.perf_counter() - t1},
+            "model_type": checkpoint_model_type(path),
+            **({"stamp": stamp} if stamp else {}),  # what names the checkpoint and the reference (#68937)
         },
         "input_ids": ids,
         "cache": cached,
@@ -571,6 +691,31 @@ def record_decode_golden(
     torch.save(golden, scratch)
     scratch.replace(target)
     return golden
+
+
+def decode_stamp(path=None, repo_id: str | None = None, revision: str | None = None) -> dict:
+    """The stamp of a decode golden: the checkpoint's identity (reference/hy4 Hy4Checkpoint.stamp, the one the prefill
+    goldens carry) and the reference that computed it."""
+    import subprocess
+
+    import transformers
+
+    from models.demos.deepseek_v3_d_p.reference.hy4.checkpoint import Hy4Checkpoint
+
+    config = truncated_config(path, 1)
+    commit = subprocess.run(
+        ["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"], capture_output=True, text=True
+    ).stdout.strip()
+    return {
+        "checkpoint": Hy4Checkpoint(model_dir(path)).stamp(repo_id, revision),
+        "reference": {
+            "name": f"transformers {transformers.__version__} {type(config).__name__}",
+            "dtype": "the checkpoint's bf16 (HF's fp32 modules in fp32), eager attention; lm_head in fp32",
+            "rope_pairing": rope_pairing(),
+            "rms_norm_eps": float(config.rms_norm_eps),
+            "code_commit": commit or None,
+        },
+    }
 
 
 def prompt_ids_from_text(text_path, num_tokens: int, path=None) -> torch.Tensor:
@@ -611,6 +756,10 @@ def main():
         "records the same tokens with another batch shape (give another --root)",
     )
     parser.add_argument("--threads", type=int, default=None, help="torch threads (recorded in the meta)")
+    parser.add_argument("--hf-repo-id", default=None, help="stamp: the checkpoint's HF repo (default: from its config)")
+    parser.add_argument(
+        "--hf-revision", default=None, help="stamp: the checkpoint's HF revision (default: from .cache/huggingface)"
+    )
     parser.add_argument(
         "--pairing",
         default=None,
@@ -638,6 +787,7 @@ def main():
             root=args.root,
             recompute=args.recompute,
             batch_rows=args.batch_rows,
+            stamp=decode_stamp(args.model, args.hf_repo_id, args.hf_revision),
         )
         print(decode_golden_path(args.layers, args.seq_len, args.decode_steps, ids, root=args.root))
         print(f"seconds: {golden['meta']['seconds']}")
