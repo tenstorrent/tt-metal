@@ -15,7 +15,7 @@ class PerfSchemaError(AssertionError):
 MARKER = "marker"
 
 # Zones that use bare ZONE_SCOPED (no entry rendezvous), exempt from the cross-thread ordering invariant.
-NON_RENDEZVOUS_MARKERS = frozenset({"UNINIT"})
+NON_RENDEZVOUS_MARKERS = frozenset({"UNINIT", "UNTILIZE_INIT"})
 
 FORMAT_HEADERS = (
     "formats.input_A",
