@@ -297,3 +297,46 @@ def test_w1_default_build_is_the_base_kernel(name):
     got = hashlib.sha256(without_idx_paged((KDIR / name).read_text()).encode()).hexdigest()
     assert got == BASE_SHA[name]
     assert "IDX_PAGED" in (KDIR / name).read_text() and "tiles[lane]" in (KDIR / name).read_text()
+
+
+GLM_SCORE = Path(__file__).resolve().parents[2].parent / "glm53_flash" / "custom_ops" / "index_score_decode" / "kernels"
+S1_COPIES = {  # our copy -> (GLM source, substitutions that turn the GLM code into ours; comments are not compared)
+    "idx_score_compute.cpp": (
+        "compute_index_score_decode.cpp",
+        [('"index_score_decode_bound.hpp"', '"idx_score_bound.hpp"')],
+    ),
+    "idx_score_bound.hpp": ("index_score_decode_bound.hpp", []),
+    "idx_score_writer.cpp": (
+        "writer_index_score_decode_v2.cpp",
+        [
+            ('"index_score_decode_bound.hpp"', '"idx_score_bound.hpp"'),
+            ("constexpr uint16_t NEG_INF_BF16 = 0xFF80;", "constexpr uint16_t NEG_INF_BF16 = 0xFF7F;"),
+        ],
+    ),
+}
+
+
+def _code(text):
+    """The code of a kernel source: comments and blank lines dropped (clang-format reflows comments), whitespace collapsed."""
+    lines = (" ".join(line.split("//")[0].split()) for line in text.splitlines())
+    return "\n".join(line for line in lines if line)
+
+
+@pytest.mark.parametrize("name", sorted(S1_COPIES))
+def test_s1_copies_differ_from_glm_only_by_the_listed_edits(name):
+    """S1: the compute kernel and the bound header are verbatim GLM copies (code, ignoring comments), the writer differs by the include name and the finite NEG (audit check 1)."""
+    src, subs = S1_COPIES[name]
+    want = (GLM_SCORE / src).read_text()
+    for old, new in subs:
+        assert want.count(old) == 1, (name, old)
+        want = want.replace(old, new)
+    ours = (KDIR / name).read_text()
+    assert "PROVENANCE:" in "\n".join(ours.splitlines()[:6]), name
+    assert _code(ours) == _code(want)
+
+
+def test_s1_reader_reads_keys_through_the_table_only():
+    """S1: every key tile address of the reader comes from the table entry (no slot / stride arithmetic left from the GLM reader)."""
+    text = (KDIR / "idx_score_reader.cpp").read_text()
+    assert text.count("k_acc.get_noc_addr(phys * Dt + i)") == 1
+    assert "slot_base" not in text and "slot_stride" not in text and "k_base" not in text

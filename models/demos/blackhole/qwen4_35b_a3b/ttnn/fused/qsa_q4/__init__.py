@@ -413,6 +413,179 @@ def idx_page_gather(pool, table, out):
     return fp.run_program([pool, table, out], fp.program_descriptor([kernel], cbs=cbs))
 
 
+IDX_SCORE_READER = fp.kernel_source("qsa_q4", "idx_score_reader.cpp")
+IDX_SCORE_COMPUTE = fp.kernel_source("qsa_q4", "idx_score_compute.cpp")
+IDX_SCORE_WRITER = fp.kernel_source("qsa_q4", "idx_score_writer.cpp")
+IDX_SCORE_KC = 8  # key tiles (= pool pages) per scorer chunk: 8 pages = 256 score columns
+IDX_SCORE_FIDELITY = (
+    qb.ttnn.MathFidelity.HiFi4
+)  # the stock indexer_score_dsa's (bf16 DEST in both); GLM's scorer runs HiFi2: ttsim shows the same error for both, silicon decides on timing
+IDX_SCORE_MIN_COLS = 512  # the live bound's floor (GLM granule: whole top-k chunks)
+
+
+def index_score_paged(
+    iqr,
+    gate,
+    pool,
+    table,
+    valid_rows,
+    out,
+    *,
+    lanes: int,
+    row0: int = 0,
+    segments: int = 1,
+    bound=None,
+    kc: int = IDX_SCORE_KC,
+    fidelity=None,
+):
+    """IDX S1: the decode scorer of the paged index pool, per lane, no key gather (port of GLM ``index_score_decode``, c-idx/IDX_DESIGN.md s2.5).
+    ``out[lane * segments + s, 0, 0, c] = score of block s * seg_cols + c`` of lane ``lane`` = sum_h gate[h] * relu(iqr[h, row0 + lane] . key[block]), the lane's keys read
+    through its row of the page table (key tile kt = pool page ``table[row0 + lane][kt]``; an entry >= P reads page 0), written as bf16; every column >= ``valid_rows[lane]`` that
+    lies in a scored chunk is OVERWRITTEN with the finite NEG 0xFF7F (a NaN or stale key under the mask never survives). With ``bound`` ([1, 1] uint32 ROW_MAJOR, columns in use this step,
+    one value per chip) only the first ceil(bound / 256) chunks (at least one) of every lane's row are read and written: the columns beyond stay untouched, the caller guarantees
+    ``bound >= valid_rows[lane]`` for every lane and ``bound >= IDX_SCORE_MIN_COLS`` unless the row is shorter. Without ``bound`` the whole row is scored.
+    ``iqr`` [1, H, 32, 128] bf16 TILE (the index_tail4 query output; row = lane row, H = the chip's index heads), ``gate`` [1, 1, 32, H] bf16 TILE (the stock ``index_gate``: row 0 is the
+    head weights), ``pool`` [P, 1, 32, 128] bf16 TILE, ``table`` uint32 ROW_MAJOR [1, 1, R, N] (R >= row0 + lanes, N % 16 == 0, N >= W / 32; the lane rows of the host-staged table),
+    ``valid_rows`` [lanes, 1] uint32 ROW_MAJOR (complete blocks per lane), ``out`` [lanes * segments, 1, 1, W / segments] bf16 ROW_MAJOR with W / segments a multiple of 256
+    (``segments`` > 1: the segment rows of the two-stage top-k). Shapes decide the program; the page ids, bound and lengths are tensor values read at every launch.
+    """
+
+    ttnn = qb.ttnn
+    qs, gs, ps, ts, vs, os_ = (tuple(x.shape) for x in (iqr, gate, pool, table, valid_rows, out))
+    d = qb.INDEX_HEAD_DIM
+    if (
+        len(qs) != 4
+        or qs[0] != 1
+        or qs[2] != fp.TILE
+        or qs[3] != d
+        or iqr.dtype != qb.BF16
+        or iqr.layout != ttnn.TILE_LAYOUT
+    ):
+        raise ValueError(f"iqr must be bf16 TILE [1, H, 32, {d}], got {qs} {iqr.dtype}")
+    heads = qs[1]
+    if gs != (1, 1, fp.TILE, heads) or gate.dtype != qb.BF16 or gate.layout != ttnn.TILE_LAYOUT:
+        raise ValueError(f"gate must be bf16 TILE [1, 1, 32, {heads}], got {gs} {gate.dtype}")
+    if len(ps) != 4 or ps[1:] != (1, fp.TILE, d) or pool.dtype != qb.BF16 or pool.layout != ttnn.TILE_LAYOUT:
+        raise ValueError(f"pool must be bf16 TILE [P, 1, 32, {d}], got {ps} {pool.dtype}")
+    if not 1 <= kc <= 8:
+        raise ValueError(f"kc must be 1..8 (bf16 DEST half-sync), got {kc}")
+    if lanes < 1 or row0 < 0 or row0 + lanes > fp.TILE:
+        raise ValueError(f"lanes {lanes} from tile row {row0} exceed the 32 rows of iqr")
+    if (
+        len(os_) != 4
+        or os_[0] != lanes * segments
+        or os_[1:3] != (1, 1)
+        or out.dtype != qb.BF16
+        or out.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise ValueError(
+            f"out must be bf16 ROW_MAJOR [{lanes * segments}, 1, 1, W / {segments}], got {os_} {out.dtype}"
+        )
+    seg_cols = os_[3]
+    chunk_cols = fp.TILE * kc
+    if seg_cols % chunk_cols:
+        raise ValueError(f"the segment width {seg_cols} must be a multiple of {chunk_cols} (one scorer chunk)")
+    width = seg_cols * segments
+    tt = width // fp.TILE  # key tiles (pool pages) per lane row
+    total_chunks = tt // kc
+    if (
+        len(ts) != 4
+        or ts[:2] != (1, 1)
+        or ts[2] < row0 + lanes
+        or ts[3] % 16
+        or ts[3] < tt
+        or table.dtype != ttnn.uint32
+        or table.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise ValueError(
+            f"table must be uint32 ROW_MAJOR [1, 1, >= {row0 + lanes}, N], N % 16 == 0, N >= {tt}; got {ts} {table.dtype}"
+        )
+    if vs != (lanes, 1) or valid_rows.dtype != ttnn.uint32 or valid_rows.layout != ttnn.ROW_MAJOR_LAYOUT:
+        raise ValueError(f"valid_rows must be uint32 ROW_MAJOR [{lanes}, 1], got {vs} {valid_rows.dtype}")
+    bounded = bound is not None
+    if bounded and (
+        tuple(bound.shape) != (1, 1) or bound.dtype != ttnn.uint32 or bound.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise ValueError(f"bound must be uint32 ROW_MAJOR [1, 1], got {tuple(bound.shape)} {bound.dtype}")
+    mesh = pool.device()
+    grid = mesh.compute_with_storage_grid_size()
+    n_bands = max(1, min(-(-grid.x * grid.y // lanes), total_chunks))  # the GLM split (sparse_bound.scorer_bands)
+    band_chunks = -(-total_chunks // n_bands)
+    n_bands = -(-total_chunks // band_chunks)
+    items = lanes * n_bands
+    n_cores = min(items, grid.x * grid.y)
+    cores = [ttnn.CoreCoord(c // grid.y, c % grid.y) for c in range(n_cores)]
+    core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    tab_bytes = (
+        -(-(band_chunks * kc + 16) * 4 // 64) * 64
+    )  # the span of one band's table entries, 64 B groups both ends
+    out_row_bytes = out.buffer_page_size()
+    if out_row_bytes != seg_cols * 2:
+        raise ValueError(f"out page {out_row_bytes} B != {seg_cols * 2} B")
+    tile = qb.TILE_BF16
+    cb = fp.cb_descriptor
+    dt = qb.INDEX_TILES
+    cbs = [
+        cb(0, qb.BF16, tile, dt, core_set),  # query block
+        cb(1, qb.BF16, tile, 2 * kc * dt, core_set),  # key chunks, double-buffered
+        cb(2, qb.BF16, tile, 1, core_set),  # w-row tile
+        cb(3, qb.BF16, tile, kc, core_set),  # S tiles
+        cb(4, qb.BF16, tile, 2 * kc, core_set),  # out tiles (row 0 valid), double-buffered
+        cb(5, qb.BF16, 64 * kc, 2, core_set),  # writer lines (scratch)
+        cb(6, qb.BF16, 1024, dt * heads + 1, core_set),  # query / w face pairs (reader scratch)
+        cb(7, ttnn.uint32, 64, 1, core_set),  # the lane's bound page (writer scratch)
+        cb(8, ttnn.uint32, 64, 1, core_set),  # the live bound's mailbox page (reader -> compute)
+        cb(9, ttnn.uint32, tab_bytes, 1, core_set),  # the band's page-table span (reader scratch)
+    ]
+    acc = fp.accessor_args
+    bound_t = bound if bounded else iqr  # placeholder accessor when unbounded (never read)
+    bound_rt = [bound.buffer_address(), bound.buffer_aligned_page_size()] if bounded else [0, 64]
+    reader_ct = (
+        [dt, kc, tt, tile, heads, int(bounded), ps[0]] + acc(iqr) + acc(pool) + acc(gate) + acc(table) + acc(bound_t)
+    )
+    compute_ct = [dt, kc, int(bounded)]
+    writer_ct = (
+        [kc] + acc(out) + [seg_cols, segments] + acc(valid_rows) + [int(bounded)] + acc(bound if bounded else out)
+    )
+    reader_rt, compute_rt, writer_rt = [], [], []
+    for c, core in enumerate(cores):
+        n_items = (items - c + n_cores - 1) // n_cores
+        reader_rt.append(
+            (
+                core,
+                [
+                    c,
+                    n_items,
+                    n_cores,
+                    iqr.buffer_address(),
+                    pool.buffer_address(),
+                    gate.buffer_address(),
+                    n_bands,
+                    band_chunks,
+                    total_chunks,
+                ]
+                + bound_rt
+                + [table.buffer_address(), table.buffer_page_size(), row0],
+            )
+        )
+        compute_rt.append((core, [c, n_items, n_cores, n_bands, band_chunks, total_chunks]))
+        writer_rt.append(
+            (
+                core,
+                [c, n_items, n_cores, out.buffer_address(), out_row_bytes, n_bands, band_chunks, total_chunks]
+                + [valid_rows.buffer_address(), valid_rows.buffer_aligned_page_size()]
+                + bound_rt,
+            )
+        )
+    kernels = [
+        fp.reader_kernel(IDX_SCORE_READER, core_set, reader_ct, reader_rt),
+        fp.compute_kernel(IDX_SCORE_COMPUTE, core_set, compute_ct, compute_rt, fidelity=fidelity or IDX_SCORE_FIDELITY),
+        fp.writer_kernel(IDX_SCORE_WRITER, core_set, writer_ct, writer_rt),
+    ]
+    io = [iqr, gate, pool, table, valid_rows] + ([bound] if bounded else []) + [out]
+    return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs))
+
+
 def segment_rows(scores, segments, width: int, positions=None):
     """Row r of the result [1, 1, len(segments), width] = columns ``segments[r] * width`` .. ``+ width`` of row r of ``scores`` ([1, 1, >= rows, k * width]
     bf16 ROW_MAJOR): the wide indexer's own-user score segment of every row, one core and one 4 KB row copy per row (replaces ttnn.embedding).
