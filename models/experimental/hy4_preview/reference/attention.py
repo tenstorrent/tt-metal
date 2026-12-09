@@ -29,11 +29,17 @@ Checkpoint names under ``model.layers.{L}.self_attn.`` (the HF module calls the 
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def _run_low_rank_norm_eps() -> float:
+    from models.demos.deepseek_v3_d_p.reference.hy4_identity import low_rank_norm_eps
+
+    return low_rank_norm_eps()
 
 
 @dataclass
@@ -47,7 +53,10 @@ class AttentionConfig:
     qk_nope_head_dim: int = 192
     qk_rope_head_dim: int = 64
     v_head_dim: int = 256
-    norm_eps: float = 1e-6  # q_a_layernorm / kv_a_layernorm (HYV4RMSNorm default)
+    # q_a_layernorm / kv_a_layernorm: the run's checkpoint's (HY4_HF_MODEL / PREFILL_HF_MODEL): Hy4-preview's HYV4RMSNorm
+    # default 1e-6 (also when no checkpoint is named), tencent/Hy4's rms_norm_eps 1e-5 (deepseek_v3_d_p/reference/
+    # hy4_identity.py low_rank_norm_eps)
+    norm_eps: float = field(default_factory=lambda: _run_low_rank_norm_eps())
     rope_theta: float = 1e7
 
     @property
