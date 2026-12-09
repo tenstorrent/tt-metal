@@ -1,0 +1,33 @@
+#!/bin/bash
+# t1598, blx04 side: the only way a FastH3 device job is sent to f202 (om-f2-gbh02, a TYO2 serving box of sulphur's).
+# Users come first on that box: a job is sent only while it is not actively serving, always preemptable, 600 s at most
+# (never 1200), one FastH3 job at a time. Anything else: one BUSY line and exit 75, nothing submitted.
+# Usage: submit1598.sh check                                   read only: would a job be sent now (GO, or BUSY and why)
+#        submit1598.sh status                                  read only: our last job, who runs or waits, the idle signal
+#        submit1598.sh submit <tag> <budget s, 150..570> [<label> [<plan> [<file under tasks/>]]]
+# The checks, in this order, each one a refusal:
+#   1. the charter carries the exception of message id 4386 (a device job on a serving box "as long as it's not
+#      actively serving"); the worker that calls this also sees it in its own Restrictions block
+#   2. `ttp occupancy f202 --step test --fresh` says no live stream holds the box
+#   3. on the box, gate1598.sh: sulphur's route for us is on file (ROUTE), no FastH3 job of ours runs or waits,
+#      sulphur's own idle signal (ltx-idle-check: no stream hold, no user job running or pending) exits 0, and the
+#      broker shows nothing queued and nothing running but the serving worker past its own time limit
+# The job body (job1598.sh) re-reads the idle signal every 5 s and leaves the device by itself when a user arrives.
+set -uo pipefail
+P=/home/smarton/fasth3/tt-metal/tt-project; TTP=$P/harness/bin/ttp
+. $P/t1598/lane1598.env
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
+MODE=${1:?check, status or submit}
+[ -n "$T" ] || { echo "BUSY the lane folder is not set yet (T= in lane1598.env, from sulphur's answer): nothing is submitted"; exit 75; }
+case $MODE in
+check|status) $TTP lock --shared $BOX -- $SSH $BOX $T/bin/gate1598.sh $MODE; exit $? ;;
+submit) shift ;;
+*) echo "check, status or submit"; exit 2 ;;
+esac
+[ $# -ge 2 ] && [ $# -le 5 ] || { echo "submit <tag> <budget s, 150..570> [<label> [<plan> [<file under tasks/>]]]"; exit 2; }
+grep -qE '^- Exception to "Device jobs never run on a box serving users\.".*#4386' $P/harness/CHARTER.md \
+  || { echo "BUSY the charter shows no exception of message id 4386 for a device job on a serving box: nothing is submitted"; exit 75; }
+O=$(mktemp); $TTP occupancy $BOX --step test --fresh > $O 2>&1; rc=$?
+if [ $rc != 0 ]; then echo "BUSY ttp occupancy $BOX rc $rc: $(head -c 200 $O | tr '\n' ' ')"; rm -f $O; exit 75; fi
+rm -f $O
+$TTP lock $BOX -- $SSH -o ServerAliveInterval=30 $BOX $T/bin/gate1598.sh submit "$@"

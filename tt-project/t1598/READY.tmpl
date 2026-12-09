@@ -1,0 +1,16 @@
+READY: f202 (om-f2-gbh02, TYO2) takes FastH3 device jobs in idle windows only. Written @WHEN@ by FastH3 task 1598.
+users first: this is sulphur's serving box. A FastH3 job goes in only while the box is not actively serving (sulphur's idle signal exits 0: no stream hold, no user job running or pending; nothing queued at the broker), always preemptable, 150 to 570 s (590 s at the broker, never 1200), one FastH3 job at a time, and it leaves the device by itself within seconds when a user job or a stream arrives. No reset, power cycle, chip write, TDP or clock change; nothing of sulphur's is changed, moved or worked around; only @T@ is ours.
+commit: ltx-rt ba296b215de653fbed0076d0a75e3e1915e176db (Python tree tree-ba296b215de6; build build-f1d42f712847, copied from blx04, not compiled on the box; its ttnn and tt_metal equal that commit's).
+weights, sha256 equal to blx04's lists: models/flash/fl2va_bf16 (HyperFlow Flash) and models/minimax-h3 (text_encoder, vae, audio_vae, processor, tokenizer, scheduler, audio_scheduler and the index files); the DONE-* markers in the folder name each checked set, and a link there points at sulphur's copy, read in place.
+cache leaves: cache/dit, built on this box for the Flash 10 s 1344x768 first + last clip; kernel cache cache/jit. Another model or shape builds its leaves in its first jobs: name the env file build.env (T1588_BUILD=1, the driver's own name for it) or put that line in your own.
+proof: @PROOF@
+one device job, from blx04 (through the box's broker, the way sulphur named for us; the wrapper refuses with one BUSY line and exit 75 whenever a user or a stream has the box):
+  tt-project/t1598/submit1598.sh submit <tag> <budget s> [<label> [<plan> [<env file under tasks/>]]]
+  example: tt-project/t1598/submit1598.sh submit t1573-a 570 flashon-t1573 wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44
+  read only: `submit1598.sh check` (GO, or BUSY and why), `submit1598.sh status` (our last job, who runs or waits, the idle signal and the load)
+  exit 0: SUBMITTED job=<id>. Exit 75: BUSY (nothing was submitted) or WITHDRAWN (a user came while the job still waited): hand off `waiting` with retry_when `tt-project/t1598/submit1598.sh check`, never a retry loop.
+  the job's own word is in jobs/<tag>/RESULT: DONE; STOPPED (its budget ended: send it again with a new tag and the same label, the clips done and the caches stay); YIELDED (a user came: send it again in the next idle window); NOTSTARTED (why); FAILED (first error lines and the last 20 log lines in the broker log). Log jobs/<tag>/flash.log, records out/<label>/<label>-<clip>.json.
+  after a job: `tt-project/t1598/collect1598.sh rows <label>` copies the records to blx04 and shows who has the box; read there that the serving worker (owner ltx-host) runs again.
+  switches: a file tasks/<name> of KEY=VALUE lines, named as the last argument. Another head: `tt-project/t1598/stage1598.sh tree <commit>` under `ttp lock f202` (only a head whose ttnn and tt_metal equal the build's), then the line T1598_TREE=tree-<12 hex> in that file.
+  a seconds row from this box carries its 1-minute host load: the serving worker's host threads share the CPUs.
+never on this box: a job sent around submit1598.sh, a kill of anything but our own job id, a write outside @T@, a compile, a login, key or token.

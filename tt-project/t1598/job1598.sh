@@ -41,6 +41,8 @@ if [ -n "$MORE" ]; then
   [ -f $T/tasks/$MORE ] || { res "NOTSTARTED missing: tasks/$MORE"; exit 0; }
   while IFS= read -r l; do case $l in TT_VISIBLE_DEVICES=*) ;; [A-Z]*=*) EXTRA+=("$l") ;; esac; done < $T/tasks/$MORE
 fi
+# another staged tree of the same build (stage1598.sh tree <commit>): a line T1598_TREE=tree-<12 hex> in the tasks/ file
+for l in "${EXTRA[@]}"; do case $l in T1598_TREE=tree-*) h=${l#T1598_TREE=tree-}; case $h in ''|*[!0-9a-f]*) ;; *) W=$T/tree-$h ;; esac ;; esac; done
 [ -s $W/COMMIT ] || { res "NOTSTARTED no staged tree $W"; exit 0; }
 exec 9> $T/job.lock
 flock -n 9 || { res "NOTSTARTED another FastH3 job holds $T/job.lock"; exit 0; }
