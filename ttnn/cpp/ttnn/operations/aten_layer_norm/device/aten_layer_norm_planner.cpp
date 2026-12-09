@@ -360,11 +360,9 @@ void planner_kernels(Plan& plan) {
         }
         return planner_ranges(cores);
     };
-    // Grouped by role (every compute, then every reader, then the writers in the readers' order): a cache hit finds
-    // each kernel's role from that layout alone.
-    std::vector<KernelSlot> computes;
-    std::vector<KernelSlot> readers;
-    std::vector<KernelSlot> writers;
+    // The Python's creation order, per variant: its readers, then its writers (one per reader, same order), then its
+    // compute. Program construction records the kernel groups of the kernels created so far at each data-movement
+    // kernel, so the order shapes the recorded core arrangement.
     for (uint32_t v = 0; v < plan.variants.size(); ++v) {
         KernelVariant& variant = plan.variants[v];
         variant.ranges = plan.variants.size() == 1 ? plan.all_cores : ranges_of(variant.core_indices);
@@ -381,6 +379,7 @@ void planner_kernels(Plan& plan) {
             subsets.emplace_back(swapped, true);
         }
         const bool one_subset = subsets.size() == 1;
+        std::vector<KernelSlot> writers;
         for (const auto& [subset, swap] : subsets) {
             if (subset.empty()) {
                 continue;
@@ -391,20 +390,17 @@ void planner_kernels(Plan& plan) {
             slot.core_indices = subset;
             slot.ranges = one_subset ? variant.ranges : ranges_of(subset);
             slot.role = KernelRole::READER;
-            readers.push_back(slot);
+            plan.kernels.push_back(slot);
             slot.role = KernelRole::WRITER;
             writers.push_back(std::move(slot));
         }
+        std::move(writers.begin(), writers.end(), std::back_inserter(plan.kernels));
         KernelSlot compute;
         compute.role = KernelRole::COMPUTE;
         compute.variant = v;
         compute.core_indices = variant.core_indices;
         compute.ranges = variant.ranges;
-        computes.push_back(std::move(compute));
-    }
-    plan.kernels.reserve(computes.size() + readers.size() + writers.size());
-    for (std::vector<KernelSlot>* role : {&computes, &readers, &writers}) {
-        std::move(role->begin(), role->end(), std::back_inserter(plan.kernels));
+        plan.kernels.push_back(std::move(compute));
     }
 }
 

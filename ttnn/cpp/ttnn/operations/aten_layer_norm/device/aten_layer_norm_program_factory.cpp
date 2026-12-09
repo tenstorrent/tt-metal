@@ -6,7 +6,10 @@
 #include <algorithm>
 #include <bit>
 #include <functional>
+#include <optional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <tt-metalium/circular_buffer_constants.h>
@@ -14,6 +17,7 @@
 #include <tt-metalium/hal.hpp>
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/math.hpp>
+#include <tt-metalium/mesh_workload.hpp>
 #include <tt-metalium/tensor/tensor_types.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
 
@@ -52,16 +56,6 @@ CBDescriptor make_cb(uint32_t index, DataType dtype, uint32_t pages, const CoreR
 uint32_t epsilon_bits(double eps) { return std::bit_cast<uint32_t>(static_cast<float>(eps)); }
 
 Buffer* optional_buffer(const std::optional<Tensor>& t) { return t.has_value() ? t->buffer() : nullptr; }
-
-// Kernel layout of create_descriptor (Plan::kernels): every compute kernel from kFirstKernel, then every reader,
-// then one writer per reader in the readers' order. A kernel's role is its common-arg count, which no two roles
-// share, so a cache hit reads the layout off the cached Program without the plan.
-constexpr KernelHandle kFirstKernel = 0;
-static_assert(
-    lnargs::compute_common::COUNT != lnargs::reader_common::COUNT &&
-        lnargs::compute_common::COUNT != lnargs::writer_common::COUNT &&
-        lnargs::reader_common::COUNT != lnargs::writer_common::COUNT,
-    "aten_layer_norm: a cache hit tells the kernels' roles apart by their common-arg counts");
 
 // DEST window of the pass that packs the output (Python _output_window_tiles), on a ring-aligned build.
 uint32_t output_window_tiles_for(const detail::Plan& plan, uint32_t width_tiles, bool has_bias) {
@@ -418,52 +412,93 @@ ProgramDescriptor AtenLayerNormProgramFactory::create_descriptor(
     return desc;
 }
 
-void AtenLayerNormProgramFactory::override_runtime_arguments(
-    Program& program,
+AtenLayerNormMeshWorkloadFactory::cached_mesh_workload_t AtenLayerNormMeshWorkloadFactory::create_mesh_workload(
+    const AtenLayerNormParams& attrs,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords,
+    const AtenLayerNormInputs& tensor_args,
+    std::vector<std::optional<Tensor>>& outputs) {
+    // One program per range of the tensors' coordinates, as the descriptor adapter built them (create_descriptor
+    // takes no coordinate). Kernel index i of each program is Plan::kernels[i], so the plan names each kernel's role.
+    const detail::Plan& plan = plan_of(attrs, tensor_args);
+    tt::tt_metal::distributed::MeshWorkload workload;
+    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared_variables;
+    for (const auto& range : tensor_coords.ranges()) {
+        Program program{AtenLayerNormProgramFactory::create_descriptor(attrs, tensor_args, outputs)};
+        shared_variables_t sv;
+        for (KernelHandle kernel = 0; kernel < plan.kernels.size(); ++kernel) {
+            RuntimeArgsData& common = GetCommonRuntimeArgs(program, kernel);
+            switch (plan.kernels[kernel].role) {
+                case detail::KernelRole::COMPUTE:
+                    TT_FATAL(
+                        common.size() == lnargs::compute_common::COUNT,
+                        "aten_layer_norm: compute common args out of sync with aten_layer_norm_args.hpp");
+                    sv.compute_common.emplace_back(common);
+                    break;
+                case detail::KernelRole::READER:
+                    TT_FATAL(
+                        common.size() == lnargs::reader_common::COUNT,
+                        "aten_layer_norm: reader common args out of sync with aten_layer_norm_args.hpp");
+                    sv.reader_common.emplace_back(common);
+                    break;
+                case detail::KernelRole::WRITER:
+                    TT_FATAL(
+                        common.size() == lnargs::writer_common::COUNT,
+                        "aten_layer_norm: writer common args out of sync with aten_layer_norm_args.hpp");
+                    sv.writer_common.emplace_back(common);
+                    break;
+            }
+        }
+        workload.add_program(range, std::move(program));
+        shared_variables.emplace(range, std::move(sv));
+    }
+    return cached_mesh_workload_t{std::move(workload), std::move(shared_variables)};
+}
+
+void AtenLayerNormMeshWorkloadFactory::override_runtime_arguments(
+    cached_mesh_workload_t& cached_workload,
     const AtenLayerNormParams& attrs,
     const AtenLayerNormInputs& tensor_args,
-    std::vector<std::optional<Tensor>>& outputs,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    std::vector<std::optional<Tensor>>& outputs) {
     // The key pins every per-core argument (work split, wave chain, peers) and every compile-time arg; a hit
-    // rewrites only the common args: the tensor addresses and epsilon, which the key leaves out. Every such slot of
-    // every kernel is written. The kernels are found by the layout above (kFirstKernel), never by re-planning.
+    // rewrites only the common args: the tensor addresses and epsilon, which the key leaves out. The call's values
+    // are read once and go to every kernel of every program, unless the last completed hit wrote exactly these.
     const auto address = [](const std::optional<Tensor>& t) -> uint32_t {
         return t.has_value() ? t->buffer()->address() : 0u;
     };
-    const uint32_t input_addr = tensor_args.input.buffer()->address();
-    const uint32_t weight_addr = address(tensor_args.weight);
-    const uint32_t bias_addr = address(tensor_args.bias);
-    const uint32_t output_addr = address(outputs.at(output_index::OUT));
-    const uint32_t mean_addr = address(outputs.at(output_index::MEAN));
-    const uint32_t rstd_addr = address(outputs.at(output_index::RSTD));
-    const uint32_t eps = epsilon_bits(attrs.eps);
-
-    KernelHandle kernel = kFirstKernel;
-    RuntimeArgsData* common = &GetCommonRuntimeArgs(program, kernel);
-    while (common->size() == lnargs::compute_common::COUNT) {
-        (*common)[lnargs::compute_common::EPSILON_BITS] = eps;
-        common = &GetCommonRuntimeArgs(program, ++kernel);
+    const CommonArgValues values{
+        .input_addr = tensor_args.input.buffer()->address(),
+        .weight_addr = address(tensor_args.weight),
+        .bias_addr = address(tensor_args.bias),
+        .output_addr = address(outputs.at(output_index::OUT)),
+        .mean_addr = address(outputs.at(output_index::MEAN)),
+        .rstd_addr = address(outputs.at(output_index::RSTD)),
+        .epsilon_bits = epsilon_bits(attrs.eps),
+    };
+    TT_FATAL(!cached_workload.shared_variables.empty(), "aten_layer_norm: the cached workload holds no program");
+    std::optional<CommonArgValues>& applied = cached_workload.shared_variables.begin()->second.applied;
+    if (applied == values) {
+        return;
     }
-    const KernelHandle first_reader = kernel;
-    while (common->size() == lnargs::reader_common::COUNT) {
-        (*common)[lnargs::reader_common::INPUT_ADDR] = input_addr;
-        (*common)[lnargs::reader_common::WEIGHT_ADDR] = weight_addr;
-        (*common)[lnargs::reader_common::BIAS_ADDR] = bias_addr;
-        common = &GetCommonRuntimeArgs(program, ++kernel);
+    applied.reset();  // before the first write: a throw part-way through leaves no stale match
+    for (auto& entry : cached_workload.shared_variables) {
+        shared_variables_t& sv = entry.second;
+        for (RuntimeArgsData& args : sv.compute_common) {
+            args[lnargs::compute_common::EPSILON_BITS] = values.epsilon_bits;
+        }
+        for (RuntimeArgsData& args : sv.reader_common) {
+            args[lnargs::reader_common::INPUT_ADDR] = values.input_addr;
+            args[lnargs::reader_common::WEIGHT_ADDR] = values.weight_addr;
+            args[lnargs::reader_common::BIAS_ADDR] = values.bias_addr;
+        }
+        for (RuntimeArgsData& args : sv.writer_common) {
+            args[lnargs::writer_common::OUTPUT_ADDR] = values.output_addr;
+            args[lnargs::writer_common::WEIGHT_ADDR] = values.weight_addr;
+            args[lnargs::writer_common::BIAS_ADDR] = values.bias_addr;
+            args[lnargs::writer_common::MEAN_ADDR] = values.mean_addr;
+            args[lnargs::writer_common::RSTD_ADDR] = values.rstd_addr;
+        }
     }
-    const KernelHandle readers = kernel - first_reader;
-    TT_FATAL(readers != 0, "aten_layer_norm: the cached program's kernels are not in create_descriptor's layout");
-    for (KernelHandle writer = 0; writer < readers; ++writer) {
-        RuntimeArgsData& args = GetCommonRuntimeArgs(program, kernel + writer);
-        TT_FATAL(
-            args.size() == lnargs::writer_common::COUNT,
-            "aten_layer_norm: the cached program's kernels are not in create_descriptor's layout");
-        args[lnargs::writer_common::OUTPUT_ADDR] = output_addr;
-        args[lnargs::writer_common::WEIGHT_ADDR] = weight_addr;
-        args[lnargs::writer_common::BIAS_ADDR] = bias_addr;
-        args[lnargs::writer_common::MEAN_ADDR] = mean_addr;
-        args[lnargs::writer_common::RSTD_ADDR] = rstd_addr;
-    }
+    applied = values;  // after the last write: only a completed update is recorded
 }
 
 }  // namespace ttnn::operations::aten_layer_norm
