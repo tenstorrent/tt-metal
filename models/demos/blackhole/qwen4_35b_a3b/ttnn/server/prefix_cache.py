@@ -1,0 +1,288 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""The paged prefix cache of the server (P3h; host side, no ttnn beyond ``PagedKV``'s own import, no vllm): one ``PrefixIndex`` per DP pair + ONE ``RecordArena`` + the loss ledger.
+
+What a hit IS: the request's lane maps the cached page ids of the longest resident chain whose END has a tail record (GDN / PLE state), the record is restored into the lane's carries, and the prefill resumes at that
+position (a multiple of 128, on the 4096 grid unless a tip record is on).  ``begin`` returns the position the model REALLY skips; ``confirm`` is the pure scheduler-side lookup and is only a prediction (the plugin's
+confirm has no request id and no abort notice): ``begin`` serves ``min(start_pos, its own lookup)``, counts the difference as ``phantom`` and logs it loudly (a run must show 0).
+
+Request life:   ``begin`` (lookup, map shared pages + fresh ones, pin the record) -> ``on_chunk`` after every chunk (snapshot into a reserved slot at the positions of ``record_positions``) -> ``commit``
+(index the full pages below the highest record, bind the records to their nodes, move the stream's protection to the new tip, unpin) | ``abort`` (give every slot back, unpin).  Nothing is visible to other requests
+before ``commit``; a failed prefill leaves the cache as it was.  The lane's pages are released by the caller (``PagedKV.release``) as before.
+
+Loss ledger (one cause per non-resumed token, b7's identity ``n = hit + unseen + cap + evict + stride + rec`` + ``wrong_pair``): ``unseen`` = beyond the leading pages ever seen (unavoidable), ``cap`` = page
+granularity and "never the last token", ``wrong_pair`` = resident on the other DP pair, ``evict`` = pages evicted since, ``stride`` = between the record grid points the design keeps, ``rec`` = the deepest record
+was evicted (the next lower one is used).  Seen / ever-recorded keys live in bounded ghost sets (an aged-out key counts as unseen: stated, not hidden).
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import OrderedDict
+from dataclasses import dataclass, field
+
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.prefix_index import Node, PrefixIndex, page_keys
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.record_arena import LADDER, RecordArena, record_positions
+
+log = logging.getLogger("vllm.qwen4.prefix")
+
+
+@dataclass
+class Hit:
+    pair: int
+    resume: int  # tokens the prefill skips (0 = miss)
+    nodes: list  # index nodes of pages [0, resume / PAGE)
+    rkey: tuple | None  # arena key of the record to restore (None when resume == 0)
+    resident: int  # pages of the request's chain resident on this pair (before the record is chosen)
+
+
+@dataclass
+class Handle:
+    req: str
+    lane: int
+    pair: int
+    user: int
+    n: int
+    keys: list
+    hit: Hit
+    start: int  # = hit.resume: where the prefill resumes
+    positions: list  # chunk ends that get a record
+    ledger: dict
+    cache_slot: int | None = None  # arena slot of the record to restore (pinned until commit / abort)
+    pending: dict = field(default_factory=dict)  # chunk end -> arena slot reserved for it
+    state: str = "open"
+
+
+class PrefixCache:
+    def __init__(
+        self,
+        kv,
+        salt: bytes,
+        arena_slots: int = 197,
+        store=None,
+        grid: int = 4096,
+        ladder=LADDER,
+        tip: bool = False,
+        ghost_cap: int = 1 << 19,
+    ):
+        """``kv`` = ``PagedKV`` built with ``pool_cls=SharedPairPool``; ``store`` = ``snapshot(binding, slot)`` / ``restore(binding, slot)`` of the carries (``prefill/records.py``), None = bookkeeping only."""
+        self.kv, self.salt, self.store, self.grid, self.ladder, self.tip = kv, bytes(salt), store, grid, ladder, tip
+        self.arena = RecordArena(arena_slots, on_drop=self._record_dropped)
+        self.idx = [PrefixIndex(pool, on_evict=self._node_evicted(p)) for p, pool in enumerate(kv.pools)]
+        self.seen: OrderedDict = OrderedDict()  # page keys ever begun (bounded)
+        self.recd: OrderedDict = OrderedDict()  # page keys that ever had a record (bounded)
+        self.ghost_cap = int(ghost_cap)
+        self.S = dict(
+            requests=0,
+            prompt=0,
+            hit=0,
+            unseen=0,
+            cap=0,
+            evict=0,
+            stride=0,
+            rec=0,
+            wrong_pair=0,
+            phantom=0,
+            phantom_requests=0,
+            records_written=0,
+            records_skipped=0,
+            aborted=0,
+        )
+
+    # ------------------------------------------------------------------------------------------------------------------ owner callbacks
+    def _node_evicted(self, pair: int):
+        def cb(node: Node) -> None:
+            if node.record is not None:
+                self.arena.drop((pair, node.key))  # a record whose page is gone is gone (its slot is free again)
+
+        return cb
+
+    def _record_dropped(self, key) -> None:
+        node = self.idx[key[0]].nodes.get(key[1])
+        if node is not None:
+            node.record = None
+
+    # ------------------------------------------------------------------------------------------------------------------ lookup (pure)
+    def _lookup(self, pair: int, keys, n: int, cap: int | None) -> Hit:
+        """The deepest resident chain end with a record, at most ``min(n - 1, cap)`` tokens deep (never the last token, never past what the scheduler counted), floored to a page."""
+        m = self.idx[pair].match(keys)
+        j = min(len(m), (n - 1) // PAGE, (n if cap is None else int(cap)) // PAGE)
+        while j > 0 and m[j - 1].record is None:
+            j -= 1
+        return Hit(pair, j * PAGE, m[:j], (pair, m[j - 1].key) if j else None, len(m))
+
+    def confirm(self, tokens) -> int:
+        """The scheduler-side prediction (``confirm_prefix_cache_hit``): the best resume over the pairs.  Pure: no pin, no LRU touch, no counter."""
+        keys, n = page_keys(tokens, self.salt), len(tokens)
+        return max(self._lookup(p, keys, n, None).resume for p in range(len(self.idx)))
+
+    # ------------------------------------------------------------------------------------------------------------------ request life
+    def begin(self, lane: int, tokens, start_pos: int, reserve_tokens: int, req: str = "?") -> Handle:
+        """Open a prefill on ``lane``: serve ``min(start_pos, own lookup)``, map the cached pages + fresh pages for ``reserve_tokens`` (``PoolFull`` = nothing changed), pin the record.  The lane must be unmapped."""
+        pair, user = self.kv.where(lane)
+        n, keys = len(tokens), page_keys(tokens, self.salt)
+        with self.kv._lock:  # PagedKV's lock first, the pool's second: the order every PagedKV method takes
+            hit = self._lookup(pair, keys, n, start_pos)
+            led = self._ledger(pair, keys, n, hit)
+            self.kv.reserve_shared(lane, [nd.page for nd in hit.nodes], reserve_tokens)
+            if hit.rkey is not None:
+                self.arena.pin(hit.rkey)
+            for k in keys:  # seen from now on (the ledger above looked at the state BEFORE this request)
+                self.seen[k] = None
+                self.seen.move_to_end(k)
+            while len(self.seen) > self.ghost_cap:
+                self.seen.popitem(last=False)
+        phantom = max(0, int(start_pos) - hit.resume)
+        if phantom:
+            self.S["phantom"] += phantom
+            self.S["phantom_requests"] += 1
+            log.warning("APC phantom: req=%s confirmed=%d served=%d n=%d lane=%d", req, start_pos, hit.resume, n, lane)
+        h = Handle(
+            req,
+            lane,
+            pair,
+            user,
+            n,
+            keys,
+            hit,
+            hit.resume,
+            record_positions(n, hit.resume, self.grid, self.ladder, self.tip),
+            led,
+        )
+        h.cache_slot = None if hit.rkey is None else self.arena.slot_of(hit.rkey)
+        return h
+
+    def restore(self, h: Handle, binding) -> None:
+        """Copy the pinned record into the lane's carries (the driver calls it right after ``backend.begin``)."""
+        if h.hit.rkey is not None and self.store is not None:
+            self.store.restore(binding, h.cache_slot)
+
+    def on_chunk(self, h: Handle, end_pos: int, binding) -> None:
+        """After the chunk that ends at ``end_pos``: snapshot the carries into a reserved slot when it is a record position (a full arena of pinned records skips the record: not an error)."""
+        if h.state != "open" or end_pos not in h.positions or end_pos in h.pending:
+            return
+        cur = {(h.pair, k) for k in h.keys}  # the lineage being written
+        slot = self.arena.reserve(cur)
+        if slot is None:
+            self.S["records_skipped"] += 1
+            return
+        if self.store is not None:
+            try:
+                self.store.snapshot(binding, slot)
+            except BaseException:
+                self.arena.cancel(slot)
+                raise
+        h.pending[end_pos] = slot
+
+    def commit(self, h: Handle) -> None:
+        """The prefill succeeded: publish what it computed."""
+        if h.state != "open":
+            raise RuntimeError(f"request {h.req} is {h.state}")
+        pair, pool, idx = h.pair, self.kv.pools[h.pair], self.idx[h.pair]
+        with self.kv._lock, pool.lock:
+            top = max([h.start] + list(h.pending)) // PAGE  # pages above the highest record can never be resumed from
+            if top:
+                idx.insert(h.keys, pool.table[h.user, : pool.mapped[h.user]].tolist(), 0, top)
+            deepest = None
+            for pos, slot in sorted(h.pending.items()):
+                node = idx.nodes[h.keys[pos // PAGE - 1]]
+                node.record = self.arena.bind(slot, (pair, node.key))
+                deepest = (pair, node.key)
+                self.recd[node.key] = None
+                self.recd.move_to_end(node.key)
+                self.S["records_written"] += node.record == slot  # a key that already had its record keeps it
+            while len(self.recd) > self.ghost_cap:
+                self.recd.popitem(last=False)
+            h.pending.clear()
+            tip = (
+                deepest if deepest is not None else h.hit.rkey
+            )  # the stream's newest record; the one it resumed from is superseded by a deeper one
+            if tip is not None:
+                self.arena.protect(tip, replacing=h.hit.rkey if deepest is not None else None)
+            if h.hit.rkey is not None:
+                self.arena.unpin(h.hit.rkey)
+            h.state = "committed"
+        self._account(h)
+
+    def abort(self, h: Handle) -> None:
+        """The prefill failed / was cancelled: slots back, pin released.  (The lane's pages: ``PagedKV.release``.)"""
+        if h.state != "open":
+            return
+        with self.kv._lock, self.kv.pools[h.pair].lock:
+            for slot in h.pending.values():
+                self.arena.cancel(slot)
+            h.pending.clear()
+            if h.hit.rkey is not None:
+                self.arena.unpin(h.hit.rkey)
+            h.state = "aborted"
+        self.S["aborted"] += 1
+
+    # ------------------------------------------------------------------------------------------------------------------ loss ledger
+    def _ledger(self, pair: int, keys, n: int, hit: Hit) -> dict:
+        c = 0
+        while c < len(keys) and keys[c] in self.seen:
+            c += 1
+        c = max(c, hit.resident)  # resident pages were seen, whatever the (bounded) ghost set has forgotten
+        t1 = min(
+            c * PAGE, ((n - 1) // PAGE) * PAGE
+        )  # what the page grain and "never the last token" leave of the seen prefix
+        t2 = min(hit.resident * PAGE, t1)  # of which resident on this pair
+        other = max((len(self.idx[p].match(keys)) for p in range(len(self.idx)) if p != pair), default=0)
+        wrong = max(0, min(other * PAGE, t1) - t2)
+        j = t2 // PAGE
+        while j > 0 and keys[j - 1] not in self.recd:
+            j -= 1
+        ginf = max(
+            j * PAGE, hit.resume
+        )  # the deepest record the design ever wrote below the resident run (never below what was used: a key aged out of the ghost set must not break the identity)
+        return dict(
+            n=n,
+            hit=hit.resume,
+            unseen=n - c * PAGE,
+            cap=c * PAGE - t1,
+            evict=t1 - t2 - wrong,
+            wrong_pair=wrong,
+            stride=t2 - ginf,
+            rec=ginf - hit.resume,
+            resident_hit=t2,
+        )
+
+    def _account(self, h: Handle) -> None:
+        led, S = h.ledger, self.S
+        parts = [led[k] for k in ("hit", "unseen", "cap", "evict", "wrong_pair", "stride", "rec")]
+        assert sum(parts) == led["n"] and min(parts) >= 0, led
+        S["requests"] += 1
+        S["prompt"] += led["n"]
+        for k in ("hit", "unseen", "cap", "evict", "wrong_pair", "stride", "rec"):
+            S[k] += led[k]
+        for why, key in (
+            ("evicted", "evict"),
+            ("wrong_pair", "wrong_pair"),
+            ("tail_record", "rec"),
+            ("stride", "stride"),
+            ("page_cap", "cap"),
+        ):
+            if led[key]:
+                log.info(
+                    "APC loss: req=%s n=%d reason=%s resident_hit=%d used_hit=%d recompute=%d",
+                    h.req,
+                    led["n"],
+                    why,
+                    led["resident_hit"],
+                    led["hit"],
+                    led[key],
+                )
+
+    # ------------------------------------------------------------------------------------------------------------------ audit
+    def check(self) -> None:
+        """Index, pool and arena books from scratch + their links (tests / debug); raises AssertionError."""
+        for idx in self.idx:
+            idx.check()
+        self.arena.check()
+        bound = {}
+        for p, idx in enumerate(self.idx):
+            for node in idx.nodes.values():
+                if node.record is not None:
+                    bound[(p, node.key)] = node.record
+        assert bound == dict(self.arena.bound), "node records != arena records"
