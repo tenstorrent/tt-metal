@@ -99,3 +99,25 @@ Left (in order):
   T1667_TIMING_STEPS=4); ledger entry; then `ttp detach t1667-f201 --idle-ok "waits on the f201 broker" -- bash chain1667f.sh`.
 - Then: `FIRST:` note with OLD/NEW seconds a step; under 1.5 s saved: nothing lands. Else the picture pair on a
   Beanfield box (chain1667.sh) and the rung landing from its own land branch (cherry-pick f70f9cc2bc0e).
+
+## Run 6381, 15:50 EST: f201 timing chain launched
+
+- Rung land branch `ttp/t1667-h3-ref2va-4x8-ladder-a-rung-at-the-full--land-rung`, head
+  88aa69b23bb02b1d58d4e553064782b46ffa4a54 (= ltx-rt f45ee407c95d + cherry-pick of f70f9cc2bc0e; +17/-1; build key a29b7b89691c).
+  Not checked, reviewed or pushed yet: it lands only after the timing row and the picture pair pass RULE-1667.txt.
+- f201 staged (ledger #8761; #8760 for transformer_ref): `tree-88aa69b23bb0`, `bin/job1667f.sh`, `tasks/t1667.env`
+  (T1597_TREE=tree-88aa69b23bb0, T1597_BUILD=build-a29b7b89691c, T1667_TIMING_STEPS=4), `in/t1667/{drive1667.py,ref.mp4,prompt.txt}`.
+- Chain: `ttp detach t1667-f201 ... bash tt-project/t1667/chain1667f.sh` (pid 1807908), log
+  `tt-project/state/runs/6381/t1667-f201.log`, rc file beside it; per-job logs and the copied `done` / `rows.jsonl` in
+  `/home/smarton/fasth3/data/t1667/f201/`. Last line: `CHAIN1667F DONE job <tag>: {done json}` (saving_s_a_step,
+  old/new steady_mean_s, load1), `CHAIN1667F FAILED: <why>` or `CHAIN1667F HELD: ...` (box busy, nothing ran: relaunch
+  with T1667_GEN=<next letter>). A relaunch with the same T1667_GEN adopts the jobs its state file names.
+- Prompt fitted to the hedgehog/rabbit counter scene: `/home/smarton/fasth3/data/t1667/in/prompt.txt` (829 chars),
+  same text in `tt-project/t1667/prompt.txt`.
+- Next: read `done`; `ttp note "FIRST: OLD <s> / NEW <s> a step (steps 2-4), saving <s>, load <l>"`. Under 1.5 s a
+  step: nothing lands (stop rule b), hand off the row as a proposal, undo ledger #8761 and #8760 if no further f201 job.
+  At or over 1.5 s: picture pair on a Beanfield box (`ttp detach t1667-chain ... chain1667.sh 88aa69b23bb0...` when
+  d30u08's lock is free and no Flash job waits; c21u08/d26u08 only after Quad's back-note), read by RULE-1667.txt
+  (a dated addendum if the head's tip differs from 1eb139608025), then tests by id on yyz2-c31u02, `ttp checks`,
+  opus ponytail review, `ttp push --detach` from the land-rung branch, `landed:` note, sulphur note (one more warm-up
+  shape), LTX-RT-SERVE.txt line 1.
