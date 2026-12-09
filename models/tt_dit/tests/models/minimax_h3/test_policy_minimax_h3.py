@@ -860,7 +860,7 @@ def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():
     off = {**learned, policy.CHROMA_RAMP_TRIM_ENV: "0"}
     eros, passes = policy.EROS_MAX_V1_TURBO, (8, 896, 512, 3)
     for width, height, low_width, low_height, lengths in (
-        (1344, 768, 896, 512, (10, 5, 4, 6, 8)),
+        (1344, 768, 896, 512, (10, 5, 4, 6, 8, 15)),
         (768, 768, 512, 512, (4, 8, 10, 15)),
     ):
         for seconds in lengths:
