@@ -7910,15 +7910,17 @@ def test_ring_joint_attention_extra_worker_cores_accuracy(
 ):
     runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
     try:
+        free = 2 * runtime.num_links  # the all-gather takes 2 cores per link
+        cols, rows = runtime.sdpa_compute_grid
+        workers = cols * rows + rows - free
         case = dict(
-            heads_per_chip=5,
+            heads_per_chip=math.ceil(workers / math.ceil(local_seq / q_chunk_size)),  # every worker gets Q chunks
             local_seq=local_seq,
             pad_rows=pad_rows,
             q_chunk_size=q_chunk_size,
             k_chunk_size=k_chunk_size,
             use_attention_sink=use_attention_sink,
         )
-        free = 2 * runtime.num_links  # the all-gather takes 2 cores per link
         run_ring_joint_non_causal(
             runtime,
             MESH_CONFIG,
