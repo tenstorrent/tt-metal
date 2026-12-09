@@ -21,7 +21,7 @@
 #include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
 #include <tt-metalium/experimental/fabric/topology_solver.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper_utils.hpp>
+#include "tt_metal/fabric/topology_mapper_utils.hpp"
 #include <tt-metalium/vocabulary/device_types.hpp>
 
 namespace tt {
