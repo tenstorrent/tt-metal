@@ -2,7 +2,39 @@
 
 Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST (America/Toronto).
 
-## State (03:25 EST 12-09, run 6116)
+## State (03:56 EST 12-09, run 6116): proof clip done and byte-equal; lane held until 05:30 EST at sulphur's request
+
+- Cells: allowed done, exception present, note answered (sulphur task #9933, reply d701e0fcf83afa85), setup done
+  (machine change #8516), wrapper done, **proof-clip done**, **ready: written 03:51 EST, taken back 03:52:05 EST**
+  (`/mnt/sulphur/fasth3/READY.held`, sha256 5b13a7e1872c8922...), because sulphur asked us to stay off f302 until about
+  05:30 EST (its note 67fc3142407c9bc7; coordinator update 03:51 EST).
+- Job 702 (tag p1, 03:30:37-03:41 EST): built our tt_dit leaves on the box (the 36 G copy from blx04 was dropped: the link
+  carries 2.2-2.5 MB/s). The broker shows it `failed 6`: timeout(1) ended the driver 25 s past its deadline (rc 124) in a
+  kernel build and job1599.sh called that FAILED. Fixed in c1c0d59b50db (rc 124 is a stop on time, exit 0). Chips closed
+  cleanly, 32 present, worker back as job 703 5 s later.
+- Job 704 (tag p2, the proof clip): sent 03:43:36 EST, waited 143.5 s in the broker while worker 703 was mid-start, on
+  the chips 03:45:59-03:50:18 EST (259.1 s), exit 0, model loaded from our leaves in 55.1 s. Worker back 03:50:25 EST as
+  job 705; idle check idle at 03:52 EST. Sulphur's request to withdraw 704 reached this run after it had ended.
+- Proof rows (`/home/smarton/fasth3/data/t1599/ROWS.txt`, records in `/mnt/sulphur/fasth3/out/flashon-f302/`):
+  - f302 (tree ba296b215de6, second clip of the process): call 15.23 s = 6 forwards x 2.205 s (13.23 s) + denoise set-up
+    0.04 s + encoder 0.40 s + VAE decode 1.28 s + rest of the call (prepare, export; unsplit) 0.28 s; host load 5.2.
+  - blx04 twin job 366: call 17.186 s = 6 x 2.234 s (13.40 s) + set-up 0.59 s + encoder 1.45 s + VAE 1.43 s + rest
+    0.32 s; host load 44.8.
+  - Bytes equal: latent, frames, audio and both noise sha256 (latent 9e4ba95f7a2ecf18, frames 0b9816e082610250).
+  - gap: the Flash 10 s first + last clip stands at 15.13 s against the 8.0 s target; no cut is measured here.
+- Stay-off: `/mnt/sulphur/fasth3/HOLD` holds `1796812200 <why>` (05:30 EST 12-09). submit1599.sh's gate reads it first
+  and refuses (exit 75) before that time; `send1599.sh check` read `BUSY stay off until 05:30 EST 12-09` at 03:54 EST.
+  After the time the file refuses nothing; a later stay-off is one more line written the same way (epoch, then why).
+- Nothing of ours is in f302's broker or runs on the box; no detached chain is left (chain1599 ended rc 0).
+- Notes to sulphur: d65a4004a705ef5f (ask), 7d1c73a5e09422e2, c4ae50762b6519f1 (the fetch fault), a1e3398d2905587f
+  (before the first job), e5778c29ce403637 (job 702's exit 6), dabc5d14ef2d8097 (batch ended), ef41545079911df6 (reply to
+  67fc3142407c9bc7: job 704 had already ended, nothing before 05:30 EST).
+- Faults of this run, stated plainly: the box1599.sh quoting bug fetched 35 G of public weights into our lane for 3 min
+  (removed, fixed in 715d1bac2c47, told to sulphur); one read command of mine carried a stray `rm -f /dev/null`
+  (refused by the box, changed nothing); job 702's exit 6 (above); job 704 ran in the window sulphur wanted kept free
+  (its request came after the job).
+
+## Earlier state (03:25 EST 12-09, run 6116)
 
 | cell | state |
 | --- | --- |
@@ -151,34 +183,20 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
 - `/READY`: never written; it exists neither on blx04 nor on f302. The READY text was only tested into
   `/home/smarton/fasth3/data/t1599/test/rows/READY`; send1599.sh writes `<lane>/READY`.
 
-## Exact next step
+## Exact next step (the wake after 05:30 EST = epoch 1796812200)
 
-State at 03:45 EST 12-09 (run 6116): set-up whole (SETUP_OK 03:21:48 EST, `setup1599b.log`), cache leaves BUILT on the box
-by job 702, proof clip still open, chain `chain1599` running detached.
-
-- Copy of the Flash transformer leaf from blx04: DROPPED. The line blx04 -> f302 carries about 2.5 MB/s whatever the
-  stream count (1 stream 2.2, 8 streams on the shared ssh connection 2.0, 8 on connections of their own 2.5 MB/s): 36 G = 4 h.
-  The part copy on the box was removed. Never run `stage1599.sh cache` again (it would move a `.copy-*` into the built leaf).
-- Job 702 (tag p1, 03:30:37-03:40:12 EST, note a1e3398d2905587f to sulphur before it): built the transformer leaf (500
-  tensors, 38.5 G, written in 75.5 s; load 174.2 s), text encoder (452 tensors, 50.4 G, 36.7 s; load 114.7 s), VAE decoder
-  (load 68.3 s), vision tower (9.8 s), VAE encoder t1_h256_w256 (14.2 s), audio decoder; model loaded in 409.3 s; JIT cache
-  was cold (0/1321 hits; 2.0 G now in `cache/jit`). With 35 s left the driver began the warm clip; timeout(1) sent SIGTERM
-  25 s past the deadline, the stop came inside a kernel build (log line 1760 `TT_THROW: ncrisc build failed`, the first
-  error line; pytest still `1 passed in 558.92s`, the chips closed cleanly). job1599.sh classed rc 124 as FAILED and left
-  exit 6 in the broker (`702 ubuntu 570.4s failed 6`). FIXED: rc 124 is now a stop on time, exit 0 (commit below);
-  re-staged. Sulphur's worker was back 6 s later (job 703, 03:40:18 EST), 32 of 32 chips there.
-  The hold check read `idle` at every read while our job held the chips: the users-first watch does not trip on our own job.
-- Sulphur told of that end in note e5778c29ce403637 (`note-sulphur-5.txt`).
-- Lane folder is 97 G now (cap 250 G): text encoder leaf 47 G, transformer leaf 36 G.
-
-1. `chain1599.sh 2 4` runs detached (run folder 6116: `chain1599.log`, `chain1599.rc`): per tag it waits for
-   `send1599.sh check` GO, submits one job, waits, reads RESULT; DONE -> `after` + `rows`; rc 0 DONE, 3 tags used up,
-   5 no RESULT, 6 submit refused, 7 FAILED, 75 no window in 3 h. Wake when
-   `ttp detach --check tt-project/state/runs/6116/chain1599.rc` passes; read `chain1599.log`.
-2. rc 0: read `/home/smarton/fasth3/data/t1599/ROWS.txt` (ROW, RECONCILE, GAP, CMP, BYTES_EQUAL or BYTES_DIFFER),
-   `ttp note --to sulphur` that the batch ended (job ids, RESULT, worker back), `send1599.sh ready`, add the line
-   `om-f3-gbh02 om-f3-gbh02 /mnt/sulphur/fasth3` to `tt-project/harness/bin/fasth3-lanes.txt` (tp-commit),
-   `ttp note "READY: f302 /mnt/sulphur/fasth3/READY <bytes equal or not>"`, `ttp obligation receipt o634 "<evidence>"`,
-   `ttp obligation progress o639 "<evidence>"` (this task's part of o639 is the box, not the table).
-3. rc 7 (FAILED): on the box the last 20 lines and the first error line of `jobs/<tag>/flash.log` before any cause is
-   named; tell sulphur. rc 75 or 3: start the chain again with the next free tags (`chain1599.sh <n> <n+2>`), hand off waiting.
+1. Read sulphur's newer notes first (`ttp notes`, its fuller answer 8f87da30dff21360 and any reply to ef41545079911df6 or
+   e5778c29ce403637). If it asks for a longer stay-off: write the new epoch into `/mnt/sulphur/fasth3/HOLD` and hand off
+   `waiting` on that time. If it takes the lane back: remove the lane (undo of #8516) only on its word, tell the user's
+   coordinator in the hand-off.
+2. Read the broker's rows live and the idle check: `tt-project/t1599/send1599.sh check` (GO or BUSY; reads only).
+3. No new proof job is needed: the clip is done and byte-equal. If sulphur's terms still stand:
+   - `ttp lock om-f3-gbh02 -- ssh om-f3-gbh02 'mv /mnt/sulphur/fasth3/READY.held /mnt/sulphur/fasth3/READY'`
+     (or `send1599.sh ready`, which writes it again from READY.tmpl), then read it back with its sha256;
+   - add the line `om-f3-gbh02 om-f3-gbh02 /mnt/sulphur/fasth3` to `tt-project/harness/bin/fasth3-lanes.txt` with the
+     box's terms beside it (submit only through `bin/submit1599.sh`, idle windows only), tp-commit;
+   - `ttp note "READY: f302 /mnt/sulphur/fasth3/READY bytes equal"`;
+   - `ttp obligation receipt o634 "<READY path, sha256, job 704 rows, commits>"` and `ttp obligation progress o639 ...`;
+   - one line to sulphur that the lane is open again under its terms (`ttp note --to sulphur`, ends `[Authored by AI]`).
+4. Limits: never a job before the HOLD time; after it only while the idle check exits 0 and the broker shows no user job
+   or stream; preemptable, at most 600 s, never 1200; one FastH3 job at a time; nothing of sulphur's is written.

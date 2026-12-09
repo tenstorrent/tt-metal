@@ -4,7 +4,8 @@
 #   - the broker's status reads whole, shows nothing QUEUED, and nothing RUNNING but the serving worker as ltx-host's own
 #     preemptable job (any other running job, a hold or a recovery too, is someone's work: stay off);
 #   - no FastH3 job of this lane runs or waits (submit.state, job.lock), and no other submit is under way;
-#   - the stream-hold check sulphur named for this box passes ($T/ROUTE, written only after sulphur's answer).
+#   - the stream-hold check sulphur named for this box passes ($T/ROUTE, written only after sulphur's answer);
+#   - no stay-off time is set, or it is over ($T/HOLD: "<epoch> <why>", for a time the serving project asked for).
 # Every job is --preemptable with -t <budget + 30> s, at most 600 s, never more (message id 945).
 #   submit1599.sh parse                    broker status text on stdin -> one line, GO ... (exit 0) or BUSY ... (exit 75)
 #   submit1599.sh check                    read-only: would a submit go now?
@@ -80,6 +81,13 @@ route() {  # sets ROUTE and HOLD from $T/ROUTE, or exit 75
 }
 
 gate() {  # the stream-hold check first, the broker's queue last (the freshest read before a submit)
+  # A stay-off time the serving project asked for: $T/HOLD holds "<epoch> <why>" (one line, written by the lane task).
+  # Before that epoch nothing is submitted, whatever the other checks read; an unreadable HOLD file is a hold too.
+  if [ -e $T/HOLD ]; then
+    read -r hu hw < $T/HOLD || true
+    case ${hu:-x} in *[!0-9]*) busy "the HOLD file of the lane does not read: stay off" ;; esac
+    [ "$(date +%s)" -ge "$hu" ] || busy "stay off until $(TZ=America/Toronto date -d @$hu '+%H:%M EST %m-%d'): ${hw:-asked by the serving project}"
+  fi
   local s v rc
   if [ "$HOLDLINE" != guard ]; then
     read -r -a HOLD <<< "$HOLDLINE"
