@@ -508,8 +508,18 @@ class SpecRunner:
             hostopt.warm_start()  # (first call: pins the calling thread, starts the idle-priority spinner; the server's round thread gets it too)
         self._ensure(base)
         self._use(base)
-        self.dec.set_force(-1 if force is None else force)
-        self.dec.set_cap(self.accept_cap)  # (no-op without DSV41_STRUCTURED_SPEC)
+        # DSV41_SPLIT_LATE_PARAMS=1 (default off, same bits): a split sampled round sets the inputs that only trace S (sampler params, grammar
+        # mask) and trace B1 (force, cap) read AFTER enqueuing trace A, so their host work runs under A instead of with the device idle; the
+        # uploads queue on CQ 0 behind A and ahead of S / B1.
+        late = (
+            os.environ.get("DSV41_SPLIT_LATE_PARAMS", "0") == "1"
+            and self.split_tail
+            and self.sampled
+            and (self.sample_cfg is not None or self.grammar_packed is not None)
+        )
+        if not late:
+            self.dec.set_force(-1 if force is None else force)
+            self.dec.set_cap(self.accept_cap)  # (no-op without DSV41_STRUCTURED_SPEC)
         self._feed(X, base)
         gp = self.grammar_packed
         if gp is not None:
@@ -521,13 +531,21 @@ class SpecRunner:
                 self.sample_cfg is None
             ):  # a masked round always runs the split round; no sampled row = all rows greedy (the sampler's greedy rows are the exact masked argmax)
                 self.sample_cfg = dict(temperature=0.0, top_k=0, top_p=1.0, gens=torch.Generator().manual_seed(0))
-            self.dec.set_mask(gp)
+            if not late:
+                self.dec.set_mask(gp)
         if self.sample_cfg is not None:
             if not self.sampled:
                 raise ValueError("sampled rows need the in-trace sampler (DSV41_INTRACE_SAMPLE=1, the default)")
             # sampled rows: verify | sample | accept-commit-draft, three replays and one synchronization (a round without sampled rows replays the single trace: the greedy fast path)
-            self._set_sample_params()
+            if not late:
+                self._set_sample_params()
             ttnn.execute_trace(self.md, self.tid_a, cq_id=0, blocking=False)
+            if late:
+                self._set_sample_params()
+                if gp is not None:
+                    self.dec.set_mask(gp)
+                self.dec.set_force(-1 if force is None else force)
+                self.dec.set_cap(self.accept_cap)
             (self.tid_sm if gp is not None else self.tid_s).replay()
             if self.split_tail:
                 ttnn.execute_trace(self.md, self.tid_b1, cq_id=0, blocking=False)

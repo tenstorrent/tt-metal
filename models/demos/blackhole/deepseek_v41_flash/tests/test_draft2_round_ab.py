@@ -5,6 +5,10 @@ time, alternated with stock, logits of trace A and the mono-round packs compared
 D2_SERVED=1 runs ``runner._round`` with sampled rows (the split round A | S | B1 | B2 of the vLLM server, sampler of DSV41_SHARED_SAMPLER_SPEC)
 for a greedy and a sampled configuration and compares its accepted tokens / accept counts / drafts / confidences bit for bit with the first
 stock arm; walls S_<cfg> (trace S), B1, B2 and SRV_<cfg> (A + S + B1 + B2 replayed back to back, no host work).
+Host-inclusive walls of the served path: H_<cfg> = ``runner._round`` back to back (feed, sampler params, the four traces, the drafter wait and
+the read-backs: the round the server runs, minus the vLLM step), P_<cfg> = host ms of the sampler params (``_set_sample_params``), F = host ms of
+the feed (``_feed``: Engram hash / rows, packed upload). Host-only flags (HOST_ONLY, read per call by ``_round``) are switched per arm instead of
+at capture time; a set of host-only flags reuses the stock traces (no capture).
 
 (harness of test_stack_round_ab.py:)
 
@@ -51,13 +55,15 @@ SERVED = os.environ.get("D2_SERVED", "1") == "1"
 # served sampling configurations: greedy rows, and sampled rows with the shared sampler's top-32 law (vLLM defaults: no top_k, top_p 1; temperature 0.6)
 SCFG = [("g", dict(temperature=0.0, top_k=1, top_p=1.0)), ("s", dict(temperature=0.6, top_k=0, top_p=0.95))]
 SEEDS = int(os.environ.get("STACK_SEEDS", "3"))
-WALLS = os.environ.get("STACK_WALLS", "M,A,S_g,S_s,B1,B2,SRV_g,SRV_s").split(",")
+WALLS = os.environ.get("STACK_WALLS", "M,A,S_g,S_s,B1,B2,SRV_g,SRV_s,H_s,P_g,P_s,F").split(",")
 BUDGET_S = float(os.environ.get("STACK_BUDGET_S", "0"))
 HOSTS = os.environ.get("STACK_HOSTS_FILE", "")
 HOST_IP = os.environ.get("STACK_HOST_IP", "10.82.97.43")
 AGENT = os.environ.get("STACK_AGENT", "draft2")
 ROUTES = os.environ.get("MB_ROUTES", "")
 VARIANT_KEY = "MZ_FLAGS"  # a set holding it runs moe_compute under the variant program-cache key
+HOST_ONLY = {"DSV41_SPLIT_LATE_PARAMS"}  # read per call by SpecRunner._round (not captured): set in the "on" arms only
+H_REPS = int(os.environ.get("D2_H_REPS", "5"))
 
 
 def _parse(lst):
@@ -100,6 +106,31 @@ def _apply(flags):
     for f in flags:
         name, _, val = f.partition("=")
         os.environ[name] = val or "1"
+
+
+def _host_env(flags, on):
+    """the HOST_ONLY flags among ``flags``: on = the set's value, off = the start value"""
+    for f in flags:
+        name, _, val = f.partition("=")
+        if name not in HOST_ONLY:
+            continue
+        if on:
+            os.environ[name] = val or "1"
+        elif _ORIG.get(name) is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = _ORIG[name]
+
+
+def _host_ms(fn, reps=20, outer=3):
+    """host ms of fn (device work it enqueues is not waited for inside the timing; synchronized after)"""
+    ms = []
+    for _ in range(outer):
+        t = time.perf_counter()
+        for _ in range(reps):
+            fn()
+        ms.append((time.perf_counter() - t) / reps * 1e3)
+    return statistics.median(ms)
 
 
 def _set_flags(flags):
@@ -395,13 +426,19 @@ def test_draft2_round_ab(mesh_device):
                 _log(f"STACK_SKIP set {name}: budget {BUDGET_S:.0f} s reached")
                 res.setdefault("skipped", []).append(name)
                 continue
+            only_host = bool(flags) and all(f.partition("=")[0] in HOST_ONLY for f in flags)
             _set_flags(flags)
             t0 = time.time()
-            for k, r in runners.items():
-                r.capture_trace()
-            tr_on = {k: r.tr for k, r in runners.items()}
+            if only_host:
+                tr_on = tr_off
+            else:
+                for k, r in runners.items():
+                    r.capture_trace()
+                tr_on = {k: r.tr for k, r in runners.items()}
             _set_flags(None)
-            _log(f"STACK set {name} captured ON in {time.time() - t0:.0f} s")
+            _log(
+                f"STACK set {name} {'host-only (stock traces)' if only_host else 'captured ON'} in {time.time() - t0:.0f} s"
+            )
             rs = res[name] = dict(flags=flags)
             tr = {"off": tr_off, "on": tr_on}
             for k in sorted(runners):
@@ -419,6 +456,7 @@ def test_draft2_round_ab(mesh_device):
                 def bind(v):
                     r.tr = tr[v][k]
                     r._use(base)
+                    _host_env(flags, v == "on")
 
                 def fresh():
                     dec.restore_states(snaps)
@@ -496,6 +534,19 @@ def test_draft2_round_ab(mesh_device):
                                         ttnn.execute_trace(md, r.tid_b2, cq_id=0, blocking=False)
 
                                     w[f"SRV_{tag}"] = RP._wall(md, srv_round)
+                                if f"H_{tag}" in WALLS:
+                                    r.sample_cfg = dict(cfg, gens=torch.Generator().manual_seed(7))
+                                    try:
+                                        w[f"H_{tag}"] = RP._wall(
+                                            md, lambda: r._round(Xr, base, None, lazy_tail=False), reps=H_REPS
+                                        )
+                                    finally:
+                                        r.sample_cfg = None
+                                if f"P_{tag}" in WALLS:
+                                    w[f"P_{tag}"] = _host_ms(lambda: _set_cfg(r, cfg))
+                            if "F" in WALLS:
+                                w["F"] = _host_ms(lambda: r._feed(Xr, base))
+                            ttnn.synchronize_device(md)
                             dec.restore_states(snaps)
                         walls[v].append(w)
                         _log(
@@ -524,9 +575,11 @@ def test_draft2_round_ab(mesh_device):
                 _log(
                     f"STACK_AB set={name} k={k} T={r.U * r.n} programs {progs} median {json.dumps(agg)} saving {sav} draws {sorted(per_draw)}"
                 )
+            _host_env(flags, False)
             for k, r in runners.items():
-                r.tr = tr_on[k]
-                r.release()
+                if tr_on is not tr_off:
+                    r.tr = tr_on[k]
+                    r.release()
                 r.tr = tr_off[k]
                 r._use(base)
             json.dump(res, open(os.path.join(out_dir, "draft2_ab.json"), "w"), indent=1)
