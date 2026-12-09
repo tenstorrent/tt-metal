@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <variant>
 
 #include "ttnn/device_operation.hpp"
@@ -16,6 +17,14 @@
 namespace ttnn::operations::aten_compare {
 
 constexpr uint32_t kMaxRank = 5;
+
+// aten_compare.py _check_contract's op check: the compute op code (aten_compare::CMP_* / LOGICAL_*) of an op name of
+// OPS, else std::nullopt.
+std::optional<uint32_t> find_op_code(std::string_view op);
+
+// The refusal of an op outside OPS: std::invalid_argument (the Python's ValueError) naming `shown`, the op as Python's
+// repr() shows it.
+[[noreturn]] void refuse_op(std::string_view shown);
 
 // torch's broadcast shape of a's and b's logical shapes (b absent: a Python number). Throws std::invalid_argument
 // when they do not broadcast.
@@ -34,7 +43,7 @@ struct AtenCompareDeviceOperation {
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
-    // The key fixes every spec (a preallocated output's included), so a hit has nothing left to check.
+    // The key fixes every input spec; a hit checks only what it leaves out, a preallocated output's spec and device.
     static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
 
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);

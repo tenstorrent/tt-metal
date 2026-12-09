@@ -4,17 +4,53 @@
 #include "aten_compare_device_operation.hpp"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include "kernels/aten_compare_args.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::operations::aten_compare {
 
 using namespace tt::tt_metal;
+
+namespace {
+
+// aten_compare.py OPS, in its order, with each op's compute op code.
+constexpr std::array<std::pair<std::string_view, uint32_t>, 9> kOps{{
+    {"eq", ::aten_compare::CMP_EQ},
+    {"ne", ::aten_compare::CMP_NE},
+    {"lt", ::aten_compare::CMP_LT},
+    {"le", ::aten_compare::CMP_LE},
+    {"gt", ::aten_compare::CMP_GT},
+    {"ge", ::aten_compare::CMP_GE},
+    {"logical_and", ::aten_compare::LOGICAL_AND},
+    {"logical_or", ::aten_compare::LOGICAL_OR},
+    {"logical_xor", ::aten_compare::LOGICAL_XOR},
+}};
+
+}  // namespace
+
+std::optional<uint32_t> find_op_code(std::string_view op) {
+    for (const auto& [name, code] : kOps) {
+        if (name == op) {
+            return code;
+        }
+    }
+    return std::nullopt;
+}
+
+void refuse_op(std::string_view shown) {
+    throw std::invalid_argument(fmt::format(
+        "aten_compare: op must be one of ['eq', 'ne', 'lt', 'le', 'gt', 'ge', 'logical_and', 'logical_or', "
+        "'logical_xor'], got {}",
+        shown));
+}
 
 ttnn::Shape broadcast_output_shape(const ttnn::Shape& a, const std::optional<ttnn::Shape>& b) {
     const uint32_t a_rank = a.rank();
@@ -58,13 +94,15 @@ AtenCompareDeviceOperation::program_factory_t AtenCompareDeviceOperation::select
     return AtenCompareProgramFactory{};
 }
 
-void AtenCompareDeviceOperation::validate_on_program_cache_miss(
-    const operation_attributes_t& attrs, const tensor_args_t& t) {
-    check_support(attrs, t);
+namespace {
+
+// A preallocated output must have exactly the spec the op would allocate, on a's device. Checked on every call: the
+// output is not in the program key (the program does not depend on who allocated it).
+void validate_output(const AtenCompareParams& attrs, const AtenCompareInputs& t) {
     if (!t.output.has_value()) {
         return;
     }
-    const TensorSpec expected = compute_output_specs(attrs, t);
+    const TensorSpec expected = AtenCompareDeviceOperation::compute_output_specs(attrs, t);
     const TensorSpec& given = t.output->tensor_spec();
     TT_FATAL(
         given.logical_shape() == expected.logical_shape(),
@@ -90,25 +128,28 @@ void AtenCompareDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(t.output->device() == t.a.device(), "aten_compare: output_tensor must be on a's device");
 }
 
+}  // namespace
+
+void AtenCompareDeviceOperation::validate_on_program_cache_miss(
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    check_support(attrs, t);
+    validate_output(attrs, t);
+}
+
 void AtenCompareDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t& /*attrs*/, const tensor_args_t& /*tensor_args*/) {}
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    validate_output(attrs, t);
+}
 
 ttsl::hash::hash_t AtenCompareDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
-    // number_bits / number_class are left out: override_runtime_arguments re-applies them to every core's
-    // compute_rt::NUMBER_BITS / NUMBER_CLASS. Everything else is structural and hashed.
+    // Left out: number_bits / number_class, which override_runtime_arguments re-applies to the compute kernel's
+    // common NUMBER_BITS / NUMBER_CLASS, and the preallocated output, whose spec the hit validator checks against
+    // the one this key fixes and whose address the override re-applies. Everything else is structural and hashed.
     auto hash = tt::tt_metal::operation::hash_operation<AtenCompareDeviceOperation>(
-        attrs.op_code,
-        attrs.compare_dtype,
-        attrs.output_memory_config,
-        t.a.tensor_spec(),
-        t.b.has_value(),
-        t.output.has_value());
+        attrs.op_code, attrs.compare_dtype, attrs.output_memory_config, t.a.tensor_spec(), t.b.has_value());
     if (t.b.has_value()) {
         hash = ttsl::hash::hash_objects(hash, t.b->tensor_spec());
-    }
-    if (t.output.has_value()) {
-        hash = ttsl::hash::hash_objects(hash, t.output->tensor_spec());
     }
     return hash;
 }

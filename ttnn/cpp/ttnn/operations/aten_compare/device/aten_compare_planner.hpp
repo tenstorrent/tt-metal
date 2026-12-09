@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/tt_backend_api_types.hpp>
 
 #include "aten_compare_device_operation_types.hpp"
 #include "kernels/aten_compare_args.hpp"
@@ -97,6 +98,16 @@ struct AtenComparePlan {
     uint32_t tiles_per_core_g2 = 0;
     uint32_t linear_stride = 1;
 };
+
+// An operand holder's CB page format: bf16 bits travel as 16-bit integers (UInt16), so no float-format unpack
+// flushes a subnormal or canonicalizes -0.0; float32 / int32 travel in their own 32-bit formats.
+tt::DataFormat holder_cb_format(tt::tt_metal::DataType holder);
+
+// Bytes per element of an operand holder's CB page (the reader's piece math, the gather row stride).
+uint32_t holder_elem_bytes(tt::tt_metal::DataType holder);
+
+// Whether an operand holder needs a 32-bit DEST (float32 / int32; a UInt16 page goes through a 16-bit DEST).
+bool holder_fp32_dest(tt::tt_metal::DataType holder);
 
 // The memoized solve (all Python planner asserts are TT_FATALs inside).
 const AtenComparePlan& plan_for(const PlanInputs& inputs);

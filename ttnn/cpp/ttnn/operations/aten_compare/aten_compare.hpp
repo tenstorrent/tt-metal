@@ -13,8 +13,7 @@
 
 namespace ttnn {
 
-// b of aten_compare: a tensor or a Python number. bool comes before int64_t so that the binding's bool caster
-// runs before the int one.
+// b of aten_compare: a tensor or a Python number (bool / int / float; the binding refuses an int past int64).
 using AtenCompareOperand = std::variant<Tensor, bool, int64_t, double>;
 
 // torch.<op>(a, b) (eq / ne / lt / le / gt / ge / logical_and / logical_or / logical_xor) as torch.bool held in

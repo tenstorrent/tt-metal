@@ -17,7 +17,7 @@ enum class CompareDtype : uint8_t { BFLOAT16, FLOAT32, INT32 };
 
 // What the public entry resolved. number_bits / number_class (a Python number b converted on the host) vary per
 // call without changing the program: compute_program_hash leaves them out and override_runtime_arguments writes
-// them into every core's compute args. Every other field is structural and hashed.
+// them into the compute kernel's common args. Every other field is structural and hashed.
 struct AtenCompareParams {
     uint32_t op_code = 0;  // aten_compare::CMP_* / LOGICAL_* (kernels/aten_compare_args.hpp)
     CompareDtype compare_dtype = CompareDtype::BFLOAT16;

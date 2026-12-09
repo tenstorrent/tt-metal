@@ -2,11 +2,13 @@ import ttnn, torch
 from tests.ttnn.unit_tests.operations.aten_compare.pre_migration.compare_support import make_operands, device_operands
 from ttnn.operations.aten_compare import aten_compare
 import tests.ttnn.unit_tests.operations.aten_compare.pre_migration.test_acceptance as ta_mod
+
 device = ttnn.open_device(device_id=0)
 try:
     for p in ta_mod.FIELD_CHANGES:
         a_case, b_case, _ = p.values
-        device.clear_program_cache(); device.enable_program_cache()
+        device.clear_program_cache()
+        device.enable_program_cache()
         deltas = []
         for i, case in enumerate((a_case, b_case, a_case)):
             a_spec, op, b_spec, opts = case

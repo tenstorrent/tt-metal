@@ -3,12 +3,11 @@
 
 #include "aten_compare.hpp"
 
-#include <array>
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
-#include <string_view>
 #include <utility>
 
 #include <fmt/format.h>
@@ -23,30 +22,6 @@ namespace {
 
 using operations::aten_compare::AtenCompareParams;
 using operations::aten_compare::CompareDtype;
-
-constexpr std::array<std::pair<std::string_view, uint32_t>, 9> kOps{{
-    {"eq", ::aten_compare::CMP_EQ},
-    {"ne", ::aten_compare::CMP_NE},
-    {"lt", ::aten_compare::CMP_LT},
-    {"le", ::aten_compare::CMP_LE},
-    {"gt", ::aten_compare::CMP_GT},
-    {"ge", ::aten_compare::CMP_GE},
-    {"logical_and", ::aten_compare::LOGICAL_AND},
-    {"logical_or", ::aten_compare::LOGICAL_OR},
-    {"logical_xor", ::aten_compare::LOGICAL_XOR},
-}};
-
-uint32_t op_code_of(const std::string& op) {
-    for (const auto& [name, code] : kOps) {
-        if (name == op) {
-            return code;
-        }
-    }
-    throw std::invalid_argument(fmt::format(
-        "aten_compare: op must be one of ['eq', 'ne', 'lt', 'le', 'gt', 'ge', 'logical_and', 'logical_or', "
-        "'logical_xor'], got '{}'",
-        op));
-}
 
 bool is_holder(DataType dtype) {
     return dtype == DataType::BFLOAT16 || dtype == DataType::FLOAT32 || dtype == DataType::INT32;
@@ -123,8 +98,13 @@ Tensor aten_compare(
     const std::string& op,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output_tensor) {
-    // aten_compare.py _check_contract, in its order (ValueError -> std::invalid_argument).
-    const uint32_t op_code = op_code_of(op);
+    // aten_compare.py _check_contract, in its order (ValueError -> std::invalid_argument). The checks of the Python
+    // types (a str op, a tensor a, a tensor or number b, an int within int64) are the binding's.
+    const std::optional<uint32_t> found_op = operations::aten_compare::find_op_code(op);
+    if (!found_op.has_value()) {
+        operations::aten_compare::refuse_op(fmt::format("'{}'", op));
+    }
+    const uint32_t op_code = *found_op;
     const std::optional<Tensor> b_tensor =
         std::holds_alternative<Tensor>(b) ? std::optional<Tensor>(std::get<Tensor>(b)) : std::nullopt;
     check_operand(a);

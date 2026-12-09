@@ -37,18 +37,6 @@ std::vector<uint32_t> logical_dims(const Tensor& t) {
     return dims;
 }
 
-tt::DataFormat holder_cb_format(DataType holder) {
-    switch (holder) {
-        case DataType::FLOAT32: return tt::DataFormat::Float32;
-        case DataType::INT32: return tt::DataFormat::Int32;
-        default: return tt::DataFormat::UInt16;  // bf16 bits travel as 16-bit integers
-    }
-}
-
-uint32_t holder_elem_bytes(DataType holder) { return holder == DataType::BFLOAT16 ? 2u : 4u; }
-
-bool holder_fp32_dest(DataType holder) { return holder == DataType::FLOAT32 || holder == DataType::INT32; }
-
 CBDescriptor make_cb(
     uint32_t index, tt::DataFormat format, uint32_t page_size, uint32_t pages, const CoreRangeSet& cores) {
     return CBDescriptor{
@@ -96,6 +84,14 @@ void put_walk(std::vector<std::variant<uint32_t, Buffer*>>& v, uint32_t first, c
 void put_walk(std::vector<uint32_t>& v, uint32_t first, const WalkArray& arr) {
     for (uint32_t i = 0; i < args::WALK_DIMS; ++i) {
         v[first + i] = arr[i];
+    }
+}
+
+// One common-arg slot of the cached program: written only when the call's value differs from the one it holds (what
+// the miss or the last completed hit wrote), so a hit that repeats the last call writes nothing.
+void refresh_slot(RuntimeArgsData& common_args, uint32_t slot, uint32_t value) {
+    if (common_args[slot] != value) {
+        common_args[slot] = value;
     }
 }
 
@@ -253,6 +249,9 @@ ProgramDescriptor AtenCompareProgramFactory::create_descriptor(
     put_walk(compute_common, args::compute_common::B_DELTA, plan.b_deltas);
     compute_common[args::compute_common::LAST_ROW_VALID_ROWS] = plan.last_row_valid_rows;
     compute_common[args::compute_common::LAST_COL_VALID_COLS] = plan.last_col_valid_cols;
+    // the number's bits / class are per-call values: a different number reuses the cached program
+    compute_common[args::compute_common::NUMBER_BITS] = attrs.number_bits;
+    compute_common[args::compute_common::NUMBER_CLASS] = attrs.number_class;
 
     // ---- kernels ----
     KernelDescriptor reader;
@@ -322,14 +321,11 @@ ProgramDescriptor AtenCompareProgramFactory::create_descriptor(
             w[args::writer_rt::OUT_IDX] = out_idx;
             writer.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs(w.begin(), w.end()));
 
-            // the number's bits / class are per-call values: a different number reuses the cached program
             std::vector<uint32_t> c(args::compute_rt::COUNT);
             c[args::compute_rt::CORE_TILES] = core_tiles;
             put_walk(c, args::compute_rt::CTR, ctr);
             c[args::compute_rt::A_IDX] = a_idx;
             c[args::compute_rt::B_IDX] = b_idx;
-            c[args::compute_rt::NUMBER_BITS] = attrs.number_bits;
-            c[args::compute_rt::NUMBER_CLASS] = attrs.number_class;
             compute.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs(c.begin(), c.end()));
 
             start_tile += core_tiles;
@@ -351,38 +347,16 @@ void AtenCompareProgramFactory::override_runtime_arguments(
     const AtenCompareInputs& t,
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // The key pins every compile-time arg, the walk geometry and each core's run; a hit writes the tensor
-    // addresses and the per-call number (compute NUMBER_BITS / NUMBER_CLASS, left out of the key), only when changed.
+    // The key pins every compile-time arg, the walk geometry and each core's run. What it leaves out is in common
+    // args, rewritten here only when changed: the tensor addresses and the number's bits / class (compute).
     auto& reader = GetCommonRuntimeArgs(program, args::kernel::READER);
-    const uint32_t a_addr = t.a.buffer()->address();
-    const uint32_t b_addr = t.b.has_value() ? t.b->buffer()->address() : 0u;
-    if (reader[args::reader_common::A_ADDR] != a_addr) {
-        reader[args::reader_common::A_ADDR] = a_addr;
-    }
-    if (reader[args::reader_common::B_ADDR] != b_addr) {
-        reader[args::reader_common::B_ADDR] = b_addr;
-    }
+    refresh_slot(reader, args::reader_common::A_ADDR, t.a.buffer()->address());
+    refresh_slot(reader, args::reader_common::B_ADDR, t.b.has_value() ? t.b->buffer()->address() : 0u);
     auto& writer = GetCommonRuntimeArgs(program, args::kernel::WRITER);
-    const uint32_t out_addr = output.buffer()->address();
-    if (writer[args::writer_common::OUT_ADDR] != out_addr) {
-        writer[args::writer_common::OUT_ADDR] = out_addr;
-    }
-
-    auto& compute_grid = GetRuntimeArgs(program, args::kernel::COMPUTE);
-    for (auto& column : compute_grid) {
-        for (auto& core_args : column) {
-            if (core_args.size() == 0) {
-                continue;
-            }
-            if (core_args[args::compute_rt::NUMBER_BITS] == attrs.number_bits &&
-                core_args[args::compute_rt::NUMBER_CLASS] == attrs.number_class) {
-                // every core holds the same number: one match means the last call's values are in place
-                return;
-            }
-            core_args[args::compute_rt::NUMBER_BITS] = attrs.number_bits;
-            core_args[args::compute_rt::NUMBER_CLASS] = attrs.number_class;
-        }
-    }
+    refresh_slot(writer, args::writer_common::OUT_ADDR, output.buffer()->address());
+    auto& compute = GetCommonRuntimeArgs(program, args::kernel::COMPUTE);
+    refresh_slot(compute, args::compute_common::NUMBER_BITS, attrs.number_bits);
+    refresh_slot(compute, args::compute_common::NUMBER_CLASS, attrs.number_class);
 }
 
 }  // namespace ttnn::operations::aten_compare
