@@ -196,6 +196,8 @@ class TtKimiK3Transformer(LightweightModule):
                 eps=model_cfg.RMS_NORM_EPS,
                 sp_axis=sp_axis,
                 tp_axis=tp_axis,
+                # The rows per chip every read of a forward carries, so the read's exchange is made here.
+                num_tokens=seq_len * forward_chunks // tuple(mesh_device.shape)[sp_axis],
                 weights=load_attn_res_weights(
                     mesh_device,
                     state_dict.get("attn_res_weights"),

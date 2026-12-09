@@ -24,8 +24,7 @@ jobs:
             memory: 32Gi
             ephemeral-storage: 30Gi
     env:
-      - name: CHIP_ARCH
-        value: blackhole
+      CHIP_ARCH: blackhole
     steps:
       - id: ulp-check
         kind: shell
@@ -58,8 +57,7 @@ jobs:
             memory: 32Gi
             ephemeral-storage: 30Gi
     env:
-      - name: CHIP_ARCH
-        value: wormhole
+      CHIP_ARCH: wormhole
     steps:
       - id: ulp-check
         kind: shell
