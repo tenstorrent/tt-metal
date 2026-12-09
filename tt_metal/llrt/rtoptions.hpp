@@ -52,6 +52,10 @@ enum class EnvVarID;
 
 enum class BriscFirmwareVariant : uint8_t { Default, Blaze };
 
+// Which missing factory cables the control plane retrains at startup: the ones the mesh graph routes over,
+// or every one in the job's allocation.
+enum class FsdLinkRetrainScope : uint8_t { Workload, Allocation };
+
 inline std::string g_root_dir;
 inline std::once_flag g_root_once;
 
@@ -215,6 +219,7 @@ class RunTimeOptions {
     std::string factory_system_descriptor_path;
     // Retrain rounds for factory cables missing at control plane startup. 0 disables retraining.
     uint32_t fsd_link_retrain_attempts = 0;
+    FsdLinkRetrainScope fsd_link_retrain_scope = FsdLinkRetrainScope::Workload;
 
     bool build_map_enabled = false;
 
@@ -1032,6 +1037,8 @@ public:
     void set_factory_system_descriptor_path(const std::string& path) { factory_system_descriptor_path = path; }
     uint32_t get_fsd_link_retrain_attempts() const { return fsd_link_retrain_attempts; }
     void set_fsd_link_retrain_attempts(uint32_t attempts) { fsd_link_retrain_attempts = attempts; }
+    FsdLinkRetrainScope get_fsd_link_retrain_scope() const { return fsd_link_retrain_scope; }
+    void set_fsd_link_retrain_scope(FsdLinkRetrainScope scope) { fsd_link_retrain_scope = scope; }
 
     bool get_log_kernels_compilation_commands() const { return log_kernels_compilation_commands; }
 

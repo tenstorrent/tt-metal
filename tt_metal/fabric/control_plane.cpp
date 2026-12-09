@@ -122,6 +122,36 @@ bool check_connection_requested(
     return std::string(enchantum::to_string(port_id.first)) + std::to_string(port_id.second);
 }
 
+using GoldenLinkCounts =
+    std::unordered_map<MeshId, std::unordered_map<ChipId, std::unordered_map<RoutingDirection, size_t>>>;
+
+void set_expected_planes(const GoldenLinkCounts& golden, experimental::RoutingPlaneSnapshot& snapshot) {
+    for (const auto& [mesh_id, chips] : golden) {
+        for (const auto& [chip_id, directions] : chips) {
+            for (const auto& [direction, count] : directions) {
+                snapshot.expected_planes[FabricNodeId(mesh_id, chip_id)][direction] = count;
+            }
+        }
+    }
+}
+
+// The missing factory cables the mesh graph routes over and is still short of, split the way LinkHealth
+// splits them once fabric is up, so a cable is retrained exactly when it would otherwise be reported downed.
+// Runs before inter-mesh pairing, so the snapshot holds intra-mesh counts only: pairing has not filled in the
+// inter-mesh connectivity yet, and the inter-mesh split reads the mesh graph's requested counts instead.
+std::vector<MissingCable> missing_cables_the_mesh_graph_needs(
+    const std::vector<MissingCable>& cables,
+    const TopologyMapper& mapper,
+    const tt::tt_metal::PhysicalSystemDescriptor& live) {
+    experimental::LinkHealth classified(mapper, live);
+    GoldenLinkCounts golden;
+    build_golden_link_counts(mapper.get_mesh_graph().get_intra_mesh_connectivity(), golden);
+    experimental::RoutingPlaneSnapshot snapshot;
+    set_expected_planes(golden, snapshot);
+    classified.classify_unused_from_routing_planes(snapshot);
+    return missing_cables_on_short_edges(cables, classified.get_downed_links(), classified.get_unused_downed_links());
+}
+
 }  // namespace
 
 const std::unordered_map<tt::ARCH, std::vector<std::uint16_t>> ubb_bus_ids = {
@@ -448,7 +478,6 @@ void ControlPlane::init_control_plane(
             logical_mesh_chip_id_to_physical_chip_id_mapping->get(),
             topology_mapping_timeout,
             this->physical_system_descriptor_.get());
-        this->load_physical_chip_mapping(logical_mesh_chip_id_to_physical_chip_id_mapping->get());
     } else {
         // Generate corner pinning for full host galaxy systems
         std::vector<tt::tt_metal::experimental::tt_fabric::PinningConstraint> pinning_groups;
@@ -492,9 +521,15 @@ void ControlPlane::init_control_plane(
             pinning_groups,
             topology_mapping_timeout,
             this->physical_system_descriptor_.get());
-        this->load_physical_chip_mapping(
-            topology_mapper_->get_local_logical_mesh_chip_id_to_physical_chip_id_mapping());
     }
+
+    // After the mapper, which says which cables the mesh graph routes over, and before anything checks or
+    // pairs live cables.
+    this->retrain_missing_fsd_links();
+    this->load_physical_chip_mapping(
+        logical_mesh_chip_id_to_physical_chip_id_mapping.has_value()
+            ? logical_mesh_chip_id_to_physical_chip_id_mapping->get()
+            : topology_mapper_->get_local_logical_mesh_chip_id_to_physical_chip_id_mapping());
 
     // Automatically export physical chip mesh coordinate mapping to generated/fabric directory after topology mapper is
     // created This ensures ttnn-visualizer topology remains functional
@@ -636,6 +671,10 @@ void ControlPlane::init_control_plane_auto_discovery() {
         pinning_groups,
         topology_mapping_timeout,
         this->physical_system_descriptor_.get());
+
+    // After the mapper, which says which cables the mesh graph routes over, and before anything checks or
+    // pairs live cables.
+    this->retrain_missing_fsd_links();
     this->load_physical_chip_mapping(topology_mapper_->get_local_logical_mesh_chip_id_to_physical_chip_id_mapping());
 
     // Horizon x2: AXI crossbar is invisible to Topology Mapper and will not be detected in auto-discovery
@@ -1033,24 +1072,32 @@ void ControlPlane::ingest_factory_system_descriptor() {
     // that hang off the chips it is missing.
     fsd_ingest::throw_on_fsd_chips_absent_from_live(
         *this->fsd_physical_system_descriptor_, *this->physical_system_descriptor_);
-
-    this->retrain_missing_fsd_links();
 }
 
 void ControlPlane::retrain_missing_fsd_links() {
+    if (this->fsd_physical_system_descriptor_ == nullptr) {
+        return;
+    }
     const auto& rtoptions = this->rtoptions_.get();
     const auto& distributed_context = this->distributed_context_.get();
     const uint32_t requested = rtoptions.get_fsd_link_retrain_attempts();
     const bool able = this->link_retrainer_ != nullptr && this->link_retrainer_->can_retrain();
+    // STRICT system health rejects every missing factory cable, including those the mesh graph does not use.
+    const bool strict =
+        this->config_.reliability_mode == tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
+    const bool wants_allocation =
+        strict || rtoptions.get_fsd_link_retrain_scope() == tt::llrt::FsdLinkRetrainScope::Allocation;
 
     // Every rank with a factory descriptor reaches this, and the host filter already agreed that they all
     // have one. A rank that skipped the agreement because it alone was not asked to retrain would strand
-    // the others in it.
-    std::array<std::uint64_t, 1> local{able ? requested : 0u};
-    std::array<std::uint64_t, 1> agreed{};
+    // the others in it. The scope is agreed too: a cable whose ends two ranks scope differently would be
+    // retrained from one end only. One MIN covers both, so any rank asking for the allocation gets it.
+    std::array<std::uint64_t, 2> local{able ? requested : 0u, wants_allocation ? 0u : 1u};
+    std::array<std::uint64_t, 2> agreed{};
     using tt::tt_metal::distributed::multihost::ReduceOp;
     distributed_context.all_reduce(ttsl::Span<std::uint64_t>(local), ttsl::Span<std::uint64_t>(agreed), ReduceOp::MIN);
     const auto max_rounds = static_cast<uint32_t>(agreed[0]);
+    const bool workload_scope = agreed[1] != 0;
     if (max_rounds == 0) {
         // A null retrainer is a rebuild of an earlier control plane, which already had its chance.
         if (requested > 0 && this->link_retrainer_ != nullptr) {
@@ -1064,36 +1111,54 @@ void ControlPlane::retrain_missing_fsd_links() {
         return;
     }
 
+    if (strict && rtoptions.get_fsd_link_retrain_scope() == tt::llrt::FsdLinkRetrainScope::Workload) {
+        log_info(
+            tt::LogFabric,
+            "Factory link retrain: STRICT system health rejects any missing factory cable, so every missing cable "
+            "in the allocation is retrained, not only the ones the mesh graph routes over.");
+    }
+
+    MissingCableFilter filter;
+    if (workload_scope) {
+        filter = [this](const std::vector<MissingCable>& cables, const tt::tt_metal::PhysicalSystemDescriptor& live) {
+            return missing_cables_the_mesh_graph_needs(cables, *this->topology_mapper_, live);
+        };
+    }
+
     namespace fsd_ingest = tt::tt_metal::experimental::tt_fabric;
     const auto result = retrain_missing_factory_cables(
         *this->link_retrainer_,
         distributed_context,
         *this->fsd_physical_system_descriptor_,
         this->physical_system_descriptor_,
-        max_rounds);
+        max_rounds,
+        filter);
     this->fsd_link_retrain_rounds_ = result.rounds;
     if (result.rounds > 0) {
-        // The live descriptor was rediscovered, so the factory one takes its ranks from the new one.
-        fsd_ingest::align_factory_descriptor_with_live(
-            *this->fsd_physical_system_descriptor_, *this->physical_system_descriptor_);
+        // The factory descriptor is left alone: the mapper was solved on it, and a retrain changes which
+        // cables are up, not the chips or their ranks.
+        this->topology_mapper_->rebind_live_descriptor(*this->physical_system_descriptor_);
         fsd_ingest::throw_on_fsd_chips_absent_from_live(
             *this->fsd_physical_system_descriptor_, *this->physical_system_descriptor_);
     }
 
     std::vector<MissingCable> recovered;
     std::set_difference(
-        result.missing_before.begin(),
-        result.missing_before.end(),
+        result.needed_before.begin(),
+        result.needed_before.end(),
         result.missing_after.begin(),
         result.missing_after.end(),
         std::back_inserter(recovered));
     log_info(
         tt::LogFabric,
-        "Factory link retrain: {} missing cable(s) found, {} recovered in {} round(s), {} still missing",
+        "Factory link retrain ({} scope): {} missing cable(s) found, {} to retrain, {} recovered in {} round(s), "
+        "{} still to retrain",
+        workload_scope ? "workload" : "allocation",
         result.missing_before.size(),
+        result.needed_before.size(),
         recovered.size(),
         result.rounds,
-        result.missing_after.size());
+        result.needed_after.size());
 
     if (*distributed_context.rank() != 0) {
         return;
@@ -1101,15 +1166,15 @@ void ControlPlane::retrain_missing_fsd_links() {
     const auto report_path =
         std::filesystem::path(rtoptions.get_logs_dir()) / "generated" / "fabric" / "unretrainable_channels.yaml";
     try {
-        if (result.missing_after.empty()) {
+        if (result.needed_after.empty()) {
             std::filesystem::remove(report_path);
         } else {
             write_unretrainable_channels(
-                report_path, result.missing_after, *this->physical_system_descriptor_, result.rounds);
+                report_path, result.needed_after, *this->physical_system_descriptor_, result.rounds);
             log_warning(
                 tt::LogFabric,
                 "{} factory cable(s) did not come back after retraining, see {}",
-                result.missing_after.size(),
+                result.needed_after.size(),
                 report_path.string());
         }
     } catch (const std::exception& e) {
@@ -1301,16 +1366,10 @@ void ControlPlane::classify_unused_downed_after_plane_trim() {
     experimental::RoutingPlaneSnapshot snapshot;
 
     // Expected: what the mesh graph asks for per direction.
-    std::unordered_map<MeshId, std::unordered_map<ChipId, std::unordered_map<RoutingDirection, size_t>>> golden;
+    GoldenLinkCounts golden;
     build_golden_link_counts(this->mesh_graph_->get_intra_mesh_connectivity(), golden);
     build_golden_link_counts(this->mesh_graph_->get_inter_mesh_connectivity(), golden);
-    for (const auto& [mesh_id, chips] : golden) {
-        for (const auto& [chip_id, directions] : chips) {
-            for (const auto& [direction, count] : directions) {
-                snapshot.expected_planes[FabricNodeId(mesh_id, chip_id)][direction] = count;
-            }
-        }
-    }
+    set_expected_planes(golden, snapshot);
 
     // Live: what fabric ended up routing on, after the trim and the cross-host merge. Reading it any
     // earlier would classify against a count that later shrank, and the ranks would disagree.

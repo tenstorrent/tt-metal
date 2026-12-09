@@ -561,9 +561,10 @@ private:
     void ingest_factory_system_descriptor();
 
     // Retrain the factory cables live discovery did not find, then replace the live descriptor with what
-    // discovery finds afterwards. Collective, and run by ingest_factory_system_descriptor() before anything
-    // holds a reference to the live descriptor. Runs only when every rank has a retrainer that can retrain
-    // and asks for at least one round.
+    // discovery finds afterwards and rebind the topology mapper to it. Collective. Runs after the mapper,
+    // whose placement decides which cables the mesh graph needs (TT_METAL_FSD_LINK_RETRAIN_SCOPE=workload),
+    // and before inter-mesh pairing reads the live descriptor. Runs only when every rank has a retrainer that
+    // can retrain and asks for at least one round, and only with a factory descriptor.
     void retrain_missing_fsd_links();
 
     // A STRICT mesh graph may run with relaxed system health. A RELAXED mesh graph may not run with

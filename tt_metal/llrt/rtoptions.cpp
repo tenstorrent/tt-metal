@@ -69,6 +69,7 @@ enum class EnvVarID {
     TT_MESH_HOST_RANK,                        // Host rank of this process within its mesh
     TT_METAL_FACTORY_SYSTEM_DESCRIPTOR_PATH,  // Factory System Descriptor (FSD) path
     TT_METAL_FSD_LINK_RETRAIN_ATTEMPTS,       // Retrain rounds for FSD cables missing at startup
+    TT_METAL_FSD_LINK_RETRAIN_SCOPE,          // Which missing FSD cables to retrain: workload or allocation
     TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE,  // Core grid override
 
     // ========================================
@@ -718,6 +719,23 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Usage: export TT_METAL_FSD_LINK_RETRAIN_ATTEMPTS=3
         case EnvVarID::TT_METAL_FSD_LINK_RETRAIN_ATTEMPTS:
             this->fsd_link_retrain_attempts = static_cast<uint32_t>(std::stoul(value));
+            break;
+
+        // TT_METAL_FSD_LINK_RETRAIN_SCOPE
+        // Which missing factory cables TT_METAL_FSD_LINK_RETRAIN_ATTEMPTS retrains. "workload" retrains only the
+        // cables the mesh graph routes over and is still short of. "allocation" retrains every missing cable in
+        // the job's hosts or devices. STRICT_SYSTEM_HEALTH_SETUP_MODE always retrains the allocation, since it
+        // rejects any missing factory cable.
+        // Default: workload
+        // Usage: export TT_METAL_FSD_LINK_RETRAIN_SCOPE=allocation
+        case EnvVarID::TT_METAL_FSD_LINK_RETRAIN_SCOPE:
+            if (std::strcmp(value, "workload") == 0) {
+                this->fsd_link_retrain_scope = FsdLinkRetrainScope::Workload;
+            } else if (std::strcmp(value, "allocation") == 0) {
+                this->fsd_link_retrain_scope = FsdLinkRetrainScope::Allocation;
+            } else {
+                TT_THROW("Invalid TT_METAL_FSD_LINK_RETRAIN_SCOPE: '{}'. Expected 'workload' or 'allocation'.", value);
+            }
             break;
 
         // TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE
