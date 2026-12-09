@@ -1,6 +1,6 @@
 # Task 1642 notes (Flash 15 s first keyframe: 1c against the author's own clip)
 
-State on 2026-12-09 08:12 EST. Runs: 6241 (first), 6259 (second; its run folder holds result.json).
+State on 2026-12-09 08:27 EST. Runs: 6241 (first), 6259 (second; its run folder holds result.json).
 
 ## Done (the spec's own part is finished)
 - RULE-1c-vs-author.txt (commit e529d1388b6a), RULE-camera.txt (758992d8b884). Never rewrite them.
@@ -38,11 +38,17 @@ State on 2026-12-09 08:12 EST. Runs: 6241 (first), 6259 (second; its run folder 
 - Inputs: fitted pictures /home/smarton/fasth3/data/t1622/frames/ex4-{first,last}-z{1536x672,768x1344}.png; our
   clips /home/smarton/fasth3/private/flash/firstlast-rung-shapes/flash{on,off}-t1622-fl15-<size>-ex4s-z<size>-n362-f6-e-s44-raw.mp4
   and records /home/smarton/fasth3/data/t1622/out/flash{on,off}-t1622-fl15-<size>/ (noise sha256 in the json).
-- Plan: size-aware copies in this folder: drive_flash1642fl.py (plan token ex4s-z<size>-n362-f6-e-s44, per-clip
-  size, as tt-project/t1622/drive_flash1622.py does), runfl1642.sh (label flasha-fl15), chainfl1642.sh (guard before
-  each chain_job). CPU check + collect-only + killscan + device-lint, tp-commit, then
-  `ttp detach --idle-ok "waits on the blx04 broker" chainfl1642 -- bash tt-project/t1642/chainfl1642.sh ...`,
-  hand off waiting on `ttp detach --check <run folder>/chainfl1642.rc`.
+- Scripts written (08:25 EST): drive_flash1642fl.py (plan token ex4s-z<size>-n362-f6-e-s44, per-clip size and
+  pictures), runfl1642.sh (copy of runa1642.sh: fl driver, pictures /home/smarton/fasth3/data/t1622/frames/
+  ex4-{first,last}-z{size}.png), chainfl1642.sh (copy of chain1642.sh: the broker update guard before each chain_job,
+  a next job only while the 1536x672 clip is missing; exit 2 = 1536x672 there, 768x1344 did not fit).
+  Label flasha-fl15 -> clips in /home/smarton/fasth3/data/t1642/out/flasha-fl15/ . Plan:
+  wex4s-z1536x672-n362-f6-e-s44,ex4s-z1536x672-n362-f6-e-s44,wex4s-z768x1344-n362-f6-e-s44,ex4s-z768x1344-n362-f6-e-s44
+- Next step: `bash tt-project/t1642/runfl1642.sh 4bf18ea1f1538661292cdb6167b1870b8fb50eb4 flasha-fl15 check "$PLAN" -`,
+  the same with T1205_COLLECT=1 and 570, a dry test of the guard (GUARD_STATUS, GUARD_PEND, GUARD_INST), ttp killscan,
+  device-lint, tp-commit, then from the project root
+  `ttp detach --idle-ok "waits on the blx04 broker" chainfl1642 -- bash tt-project/t1642/chainfl1642.sh fl1 flasha-fl15 "$PLAN" 3`,
+  a launch note, hand off waiting on `tt-project/harness/bin/ttp detach --check <run folder>/chainfl1642.rc`.
 - After the job: noise sha256 against task 1622's records, one encode for every clip, luma rows, kept_min (task
   1622's measure, see t1622/qual1622.sh), pairs, stills read first, the note, then the final hand-off (see below).
 
