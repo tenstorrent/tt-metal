@@ -6,17 +6,20 @@
 
 vLLM-Omni serves the talker from placeholder token ids and carries what the prompt is made
 of beside them, in `additional_information`: every value list-wrapped, `[value]`. This reads
-the Base (voice clone) fields and builds the prompt with this directory's own builders:
+the Base (voice clone) and CustomVoice fields and builds the prompt with this directory's own
+builders:
 
-    task_type          ["Base"]; the other releases are refused here
+    task_type          ["Base"] or ["CustomVoice"]; VoiceDesign is refused here
     text, language     ["..."], ["Auto" or a language name]
+    speaker            ["..."], a CustomVoice checkpoint's built-in speaker
     ref_text           ["..."], the clip's transcript, required in context
     ref_audio          [[samples, sample_rate]], the clip, decoded by the server
     voice_clone_prompt [{"ref_code": [T, 16], "ref_spk_embedding": [hidden], "icl_mode": bool}],
                        a clip encoded earlier, used instead of `ref_audio` when present
     x_vector_only_mode [bool], clone from the voice alone
-    non_streaming_mode [bool], default False for Base: the text streams a token per frame
-    instruct           ["..."], x-vector cloning only
+    non_streaming_mode [bool], default False for Base and True for CustomVoice, as upstream;
+                       False streams the text a token per frame
+    instruct           ["..."], x-vector cloning and CustomVoice only
     _qwen3_tts_ref_audio_cache_key  ["..."], the server's name for the clip; once a request
                        carrying the clip and this key completes, later requests for that
                        clip carry the key alone (see `ReferenceCache`)
@@ -34,7 +37,9 @@ from models.demos.audio.qwen3_tts import weights as checkpoint
 from models.demos.audio.qwen3_tts.tt.ttnn_qwen3_pipeline import (
     CloneReference,
     build_clone_reference,
+    build_custom_voice_prefill,
     build_streaming_clone_prefill,
+    build_streaming_prefill,
     build_streaming_x_vector_prefill,
     build_voice_clone_prefill,
     build_x_vector_prefill,
@@ -159,22 +164,38 @@ class ReferenceCache:
         return CloneReference(codes if in_context else None, voice, first(info, "ref_text"))
 
 
+def task_type(info):
+    """`Base` or `CustomVoice`; vLLM-Omni's own default when the field is absent."""
+    task = first(info, "task_type", "CustomVoice")
+    if task not in ("Base", "CustomVoice"):
+        raise ValueError(f"only Base and CustomVoice requests are supported, got task_type {task!r}")
+    return task
+
+
 def build_stage_prefill(info, reference, prompt_len, tables):
     """The prompt `[1, prompt_len, hidden]` and the text still to feed (or `None`).
 
+    `reference` is the clip for a Base request and unused for CustomVoice.
+
     Raises:
-        ValueError: the request is not a Base clone, or asks for something Base refuses.
+        ValueError: the request is neither Base nor CustomVoice, or asks for something its
+            task refuses.
     """
-    # vLLM-Omni's default when the field is absent, so an unlabelled request is not taken for Base.
-    task_type = first(info, "task_type", "CustomVoice")
-    if task_type != "Base":
-        raise ValueError(f"only Base (voice clone) requests are supported, got task_type {task_type!r}")
+    task = task_type(info)
     text = first(info, "text", "")
     language = first(info, "language", "Auto")
     instruct = first(info, "instruct")
-    streaming = not bool(first(info, "non_streaming_mode", False))
+    streaming = not bool(first(info, "non_streaming_mode", task == "CustomVoice"))
 
-    if clone_mode(info):
+    if task == "CustomVoice":
+        speaker = first(info, "speaker")
+        if not speaker:
+            raise ValueError("a CustomVoice request needs a speaker")
+        if streaming:
+            embeddings, feed = build_streaming_prefill(text, speaker, language, tables, instruct)
+        else:
+            embeddings, feed = build_custom_voice_prefill(text, speaker, language, tables, instruct)[0], None
+    elif clone_mode(info):
         if str(instruct or "").strip():
             raise ValueError("in-context cloning does not accept an instruction; use x_vector_only_mode")
         if streaming:
