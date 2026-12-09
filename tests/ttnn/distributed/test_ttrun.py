@@ -2462,17 +2462,14 @@ class TestJobOwnership:
         assert origin == "rank 2 on h4" and "/build/tt-run-rank" in message
 
     @pytest.mark.parametrize(
-        "started, init_delay, timeout, expected_rc",
+        "started, timeout, expected_rc",
         [
-            pytest.param(2, None, 1.5, 242, id="case=rank_missing"),
-            pytest.param(3, 0, 1.5, 0, id="case=mpi_initialized"),
-            pytest.param(3, 1, 1.5, 242, id="case=shared_budget"),
-            pytest.param(2, None, 0, 0, id="case=disabled"),
+            pytest.param(2, 1.5, 242, id="case=rank_missing"),
+            pytest.param(3, 1.5, 0, id="case=all_started"),
+            pytest.param(2, 0, 0, id="case=disabled"),
         ],
     )
-    def test_run_launcher_startup_guard(
-        self, started, init_delay, timeout, expected_rc, wrapper, guard_exe, monkeypatch
-    ):
+    def test_run_launcher_startup_guard(self, started, timeout, expected_rc, wrapper, guard_exe, monkeypatch):
         from ttnn.distributed import ttrun as m
 
         monkeypatch.setattr(launcher_module, "find_tt_run_rank_executable", lambda: wrapper)
@@ -2482,15 +2479,7 @@ class TestJobOwnership:
         commands = [f"echo '[rank {r}] up (on h{r // 2}, pid {11 + r})' >&2" for r in ranks]
         warning = "[rank 1] WARNING: this host runs Open MPI v4.1.6 but the launch host runs Open MPI v5.0.7rc2 (on h0)"
         commands.extend([f"echo {shlex.quote(warning)} >&2"] * 2)
-        if init_delay is not None:
-            # In the shared-budget case both intervals fit separately, but their sum exceeds the deadline.
-            for state in (m.CheckpointState.ENTERED, m.CheckpointState.COMPLETED):
-                frame = json.dumps(
-                    dict(code=m.ReportCode.MPI_INITIALIZATION, rank=0, host="h0", checkpoint_state=state)
-                )
-                commands.extend([f"sleep {init_delay}", f"echo {shlex.quote('[tt-run-rank] report ' + frame)} >&2"])
-        if not init_delay:
-            commands.append("exec sleep 2.5")  # the workload can outlive a completed or disabled startup deadline
+        commands.append("exec sleep 2.5")  # the job can outlive a completed or disabled startup deadline
         checkpoints = []
         text, rc = self._logged_rc(
             lambda: m.run_launcher(
@@ -2503,19 +2492,14 @@ class TestJobOwnership:
             )
         )
         assert rc == expected_rc, text
-        if init_delay == 0:
-            assert [r.checkpoint_state for r in checkpoints if r.code == m.ReportCode.MPI_INITIALIZATION] == [
-                m.CheckpointState.ENTERED,
-                m.CheckpointState.COMPLETED,
-            ]
-        if expected_rc and started < 3:
+        if timeout:
+            assert {r.rank for r in checkpoints if r.code == m.ReportCode.PROGRAM_STARTED} == set(ranks)
+        if expected_rc:
             assert rc == m.LAUNCH_TIMEOUT_EXIT_CODE, text
             assert (
                 "1 of 3 ranks never started within --launch-timeout 1.5 s (ranks 2; started: 0 on h0, 1 on h0)" in text
             )
             assert "the launch did not complete: ranks 2 never started" in text, text
-        elif expected_rc:
-            assert "MPI_Init_thread did not finish within --launch-timeout 1.5 s (ranks 0 on h0)" in text, text
         assert text.count("MPI versions differ across the job's hosts (h0") == 1, text
 
     @pytest.mark.parametrize("case", ["done", "ttrun_died", "ranks_ignore_the_stop", "no_helper"])

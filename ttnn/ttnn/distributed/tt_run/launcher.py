@@ -42,7 +42,7 @@ MPI_VERSION_PROBE_TIMEOUT_S = 10.0
 
 # --- exit codes ------------------------------------------------------------------------------------------------------
 PRTE_TIMEOUT_EXIT_CODE = 241  # a job stopped at tt-run's --job-timeout, or by PRRTE's own --timeout (its code)
-LAUNCH_TIMEOUT_EXIT_CODE = 242  # a rank did not start its program or finish its reported MPI initialization
+LAUNCH_TIMEOUT_EXIT_CODE = 242  # a rank did not start its program
 
 # --- signals ---------------------------------------------------------------------------------------------------------
 # Signals at tt-run passed on to every rank unchanged (the job goes on); SIGTSTP also pauses tt-run. A stop (SIGINT,
@@ -311,7 +311,6 @@ class LaunchedJob:
         self.on_checkpoint = on_checkpoint
         self.cmd = cmd
         self.cwd = cwd
-        # The guard uses one deadline for program startup and any pending MPI initialization.
         self.launch_timeout = launch_timeout
         self.expected_ranks = expected_ranks
         self.launch_report: Optional[RankReport] = None
@@ -538,7 +537,7 @@ class LaunchedJob:
         self._guard.start(args, self.proc.stderr.fileno(), _child_environment(), self._handle_rank_report)
 
     def _handle_rank_report(self, report: RankReport) -> None:
-        if report.code in (ReportCode.LAUNCH_TIMEOUT, ReportCode.MPI_INIT_TIMEOUT):
+        if report.code == ReportCode.LAUNCH_TIMEOUT:
             self.launch_report = report
             self._wake()
         elif report.category == Category.CHECKPOINT:
@@ -949,17 +948,14 @@ def run_launcher(
     if job.stop_reason == "launch":
         rc, cause = LAUNCH_TIMEOUT_EXIT_CODE, "launch-timeout"
         outcome = "forced" if job.forced_why else "stopped"
-        if job.launch_report.code == ReportCode.MPI_INIT_TIMEOUT:
-            logger.error(f"{TT_RUN_PREFIX} {job.launch_report.message}. tt-run returns {rc}.")
-        else:
-            hosts = re.search(r"(?:--host|-host|-H)\s+(\S+)", " ".join(cmd))
-            logger.error(
-                f"{TT_RUN_PREFIX} the launch did not complete: ranks {job.launch_report.detail} never started "
-                f"(hosts of the job: {hosts.group(1) if hosts else 'the rankfile'}). A host's MPI daemon came up but "
-                f"never finished launching, or the program could not be started there. Check that host's ssh login, "
-                f"its Open MPI/PMIx install and version, and the checkout and Python environment there. "
-                f"tt-run returns {rc}."
-            )
+        hosts = re.search(r"(?:--host|-host|-H)\s+(\S+)", " ".join(cmd))
+        logger.error(
+            f"{TT_RUN_PREFIX} the launch did not complete: ranks {job.launch_report.detail} never started "
+            f"(hosts of the job: {hosts.group(1) if hosts else 'the rankfile'}). A host's MPI daemon came up but "
+            f"never finished launching, or the program could not be started there. Check that host's ssh login, "
+            f"its Open MPI/PMIx install and version, and the checkout and Python environment there. "
+            f"tt-run returns {rc}."
+        )
     elif job.stop_reason == "timeout":  # tt-run stopped the job at its --job-timeout
         rc, cause = PRTE_TIMEOUT_EXIT_CODE, "--timeout"
         outcome = "forced" if job.forced_why else "stopped"

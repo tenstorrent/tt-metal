@@ -71,11 +71,9 @@ Once its program runs, the wrapper prints two lines, which tt-run reads:
 [rank 1] mpi: Open MPI v5.0.7rc2, PMIx OpenPMIx 5.0.5 (on host1)
 ```
 
-tt-run relays program startup and MPI initialization checkpoints to the guard. One `--launch-timeout` budget
-(120 seconds by default, `0` disables it) begins at launch and covers both starting every rank program and
-finishing any MPI initialization reported as pending by the workload. If startup exceeds that budget, the guard reports the
-affected ranks and tt-run stops the job with exit code 242. The job can keep running after startup completes.
-A workload that calls MPI without reporting entry into initialization is covered only through program startup.
+tt-run relays program startup checkpoints to the guard. The `--launch-timeout` budget (120 seconds by default,
+`0` disables it) begins at launch. If a rank program has yet to start when the deadline expires, the guard reports
+the missing ranks and tt-run stops the job with exit code 242. The job can keep running after startup completes.
 
 The second line names the host's own libmpi and PMIx. When `TT_RUN_LAUNCH_MPI` (the launch host's Open
 MPI version, set by tt-run) differs from the wrapper's version, a third line warns that the mixed install is

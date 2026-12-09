@@ -1,7 +1,7 @@
 # Private tt-run-rank interfaces
 
 The rank wrapper and launcher guard exchange one JSON report per line. The wrapper records the rank and host.
-The guard uses startup and MPI initialization checkpoints to enforce the launch deadline and forwards reports to tt-run.
+The guard uses program startup checkpoints to enforce the launch deadline and forwards reports to tt-run.
 
 | Component | Location |
 |---|---|
