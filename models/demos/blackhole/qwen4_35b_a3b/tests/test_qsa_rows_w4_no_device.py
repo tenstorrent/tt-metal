@@ -261,14 +261,41 @@ def test_out_hash_sees_one_flipped_bit_and_only_that_row():
     assert torch.equal(ho, tw.out_hash(o.clone()))
 
 
-def test_host_budget_at_1m_is_far_below_30_gb():
-    """The recorded host state at 1M (the part of the driver's RSS that is not the runtime): the bf16 stream, the bf16 outputs of R for two users, the digests of R and of the pass under comparison, the sample sets."""
+def test_host_budget_at_1m_is_below_30_gb_with_the_stream_and_outputs_on_disk():
+    """The recorded host state at 1M (the driver's RSS minus the runtime): the stream and R's outputs are on disk (RowFile), so what stays is the digests of R and of the pass under comparison, the sample sets, and one chunk; the peak of the
+    cell is the chain's own host pool init (QsaChipStock builds ``torch.zeros(pool).bfloat16()``: a float32 AND a bf16 copy of the pool alive together, measured 30.9 GB incl. the mock device's mirror at 8 users / 1M).
+    """
     total, hidden = 1048575, 2048
-    stream = total * hidden * 2
-    out_r = total * 2 * hidden * 2
+    chunk = 4096 * hidden * 2 * 4
     digests = 2 * 2 * total * 32 + 2 * total * 8 + 2 * total  # R and one more pass, two users; output hashes; coverage
     sets = 2 * (total // tw.SAMPLE) * 2050 * 4 * 2
-    assert (
-        stream + out_r + digests + sets < 14e9
-    )  # about 13.1 GB: a second full copy of the outputs (W3 style) would add 8.6 GB, float32 outputs 8.6 + 8.6 more
-    assert stream + 2 * out_r + digests + sets < 30e9  # even then, the recorder alone fits the 30 GB budget
+    recorder = chunk + digests + sets
+    assert recorder < 0.7e9
+    pool_k0 = 8 * 1048704 * 512 * 2
+    init_peak = (
+        pool_k0 * 3 + recorder
+    )  # float32 + bf16 copies of the pool + the recorded state (the disk-backed stream / outputs add nothing)
+    assert 25e9 < init_peak < 27e9
+    assert init_peak + 3e9 < 30e9  # + about 3 GB of runtime / torch: inside the 30 GB budget (H1)
+    with_ram_state = init_peak + total * hidden * 2 + total * 2 * hidden * 2
+    assert with_ram_state > 30e9  # the RAM-resident stream + outputs (the first draft) would not have fitted
+
+
+def test_row_file_appends_and_reads_back_bit_exactly(tmp_path, expect_error):
+    g = torch.Generator().manual_seed(3)
+    f = tw.RowFile(str(tmp_path / "x.bin"), 40)
+    parts = [torch.randn(n, 40, generator=g).bfloat16() for n in (7, 33, 1, 64)]
+    for x in parts:
+        f.append(x)
+    whole = torch.cat(parts)
+    assert f.n == whole.shape[0]
+    for a, t in ((0, 105), (5, 9), (40, 1), (41, 64), (104, 1)):
+        assert torch.equal(f.read(a, t), whole[a : a + t])
+    with expect_error(AssertionError, "100, 6, 105"):
+        f.read(100, 6)
+    with expect_error(AssertionError, "exists"):
+        tw.RowFile(str(tmp_path / "x.bin"), 40)  # an existing file is refused
+    with expect_error(AssertionError, "float32"):
+        f.append(torch.zeros(3, 40))  # float32 is refused
+    f.remove()
+    assert not (tmp_path / "x.bin").exists()

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """P4 window W4 driver (ONE chip via chips.sh): the QSA prefill ROWS path (``QsaPrefill(rows=True)``: sparse_sdpa index rows) at tiers 16384 .. 1048576, ONE layer, static slots: the W3 driver (``run_rows_tier_v1.py``,
-frozen) with a LIGHT recorder, so that 256K / 512K / 1M fit the host (W3 kept every token set and three 2.1-17 GB outputs: 50-100 GB at 1M; this driver stays at about 17 GB at 1M, gate H1 <= 30 GB).
+frozen) with a LIGHT recorder, so that 256K / 512K / 1M fit the host (W3 kept every token set and three 2.1-17 GB outputs: 50-100 GB at 1M; this driver keeps the stream and the outputs of pass R on DISK (RowFile) and is bounded by the chain's own pool init (``QsaChipStock`` zeros the pool on the host: float32 + bf16 = 3 x the pool, 26 GB at B = 16 / 1M) at 1M, gate H1 <= 30 GB).
 What is the same as W3: the cell design (``--tier T`` prompt T - 1 tokens, slot T + 128 rows; ``--ksplit`` / ``--users`` = the W0 mapping, users per chip = B / 2), the stream (``tier_stats_w4.ar1_stream`` is bit-identical to
 the W3 loop for the same seed), the chunk plans (``tier_stats.tier_plans``: user 0 on the 4096 grid, user 1 = 1024 + 4096-row chunks + 3071, every chunk start off user 0's grid), the passes R (default sub-block),
 Rs (``--sub`` rows per sub-block) and Rr (R again), each on a fresh chain, the host replay of every chunk precondition before any op, the memory marks and the per-chunk device seconds.
@@ -9,7 +9,7 @@ What is new:
   * the second driven user sits in the HIGHEST pool slot (``--slots`` default ``0,users-1``): at 1M with 8 users the flat pool row reaches 7 x 1,048,704 + 1,048,575 = 8.39M (W3 drove slots 0 and 1 only);
   * recorder: per real row a 4 x uint64 digest of its token set (count, sum, sum of squares, xor of a mixed hash); the CPU reference ``qsa_rows.row_set_violation`` on EVERY row of pass R (both users) and, in the other passes, on every row whose digest differs from R's
     (so every row of every pass is either reference-checked or equal to a reference-checked row of R); the sorted sets of a 1 / 97 row sample for the Jaccard; the other passes are compared to R by digest and by streaming output statistics (``OutAcc``, no second copy of the outputs);
-  * pass R keeps the bf16 outputs of both users and writes ``<out>.dig.npz`` (digests, coverage, and a 64-bit hash of every output row): the evaluator ties the prefix of this cell to the 128K control cell of the
+  * pass R writes the bf16 outputs of both users to disk (``<out>.rout<u>.bin``, deleted at the end; the stream is ``<out>.x.bin``) and writes ``<out>.dig.npz`` (digests, coverage, and a 64-bit hash of every output row): the evaluator ties the prefix of this cell to the 128K control cell of the
     same window (same stream and plan prefix: addressing and width independence across tiers);
   * ``init`` carries ``max_flat_row``; every ``pass`` event carries the peak host RSS.
 Events (JSON lines): init (driver "w4v1"), chunk, pass, sel_check (``ref_checked`` rows ran the CPU reference: every row of R, in the other passes the rows that differ from R), sel_cmp (Rs_vs_R, Rr_vs_R per user; U1_vs_U0 of R), compare (Rs_vs_R, Rr_vs_R, U1_vs_U0 of R), done.
@@ -71,7 +71,14 @@ ws = w.chip_shard(geom, 0)
 H, ROW0 = ws.dims.hidden_size, 0
 cos, sin = qd.rope_table_cfg(ws.dims, cap + 8)
 tg = time.time()
-X = tw.ar1_stream(total, H, a.seed)  # ONE bf16 stream [total, H]: both users get it, only their chunk boundaries differ
+BASE = a.out[: -len(".jsonl")]
+XF = tw.RowFile(
+    BASE + ".x.bin", H
+)  # ONE bf16 stream [total, H]: both users get it, only their chunk boundaries differ; on disk (the window deletes it), read per chunk
+X = tw.ar1_stream(total, H, a.seed)
+for i in range(0, total, 65536):
+    XF.append(X[i : i + 65536])
+del X
 CK = dict(
     fused=True,
     sdpa_chunk=96,
@@ -141,7 +148,7 @@ def hook(ns, name, mem, tag):
 
 
 def run_pass(name, ref_out, ref_rec):
-    """One pass on a fresh chain.  R (``ref_out`` None) keeps the bf16 outputs and the output-row hashes and runs the CPU reference on every row; the others compare to R's outputs chunk by chunk (``OutAcc``), keep nothing, and run the reference on the rows whose token set differs from R's (``ref_rec``)."""
+    """One pass on a fresh chain.  R (``ref_out`` None) writes the bf16 outputs to disk and keeps the output-row hashes and runs the CPU reference on every row; the others compare to R's outputs (read back from disk) chunk by chunk (``OutAcc``), keep nothing, and run the reference on the rows whose token set differs from R's (``ref_rec``)."""
     sub = a.sub if name == "Rs" else None
     t0 = time.time()
     chain = QsaChipStock(dev, ws, shape, ROW0, ksplit=bool(a.ksplit), **CK)
@@ -155,7 +162,7 @@ def run_pass(name, ref_out, ref_rec):
         hook(ttnn.transformer, "scaled_dot_product_attention", mem, "sdpa"),
     ]
     rc = tw.Recorder(live, total, cap, slots)
-    out = ohash = None
+    outs = ohash = None
     acc = tw.OutAcc() if ref_out is not None else None
     nan = False
     try:
@@ -164,7 +171,7 @@ def run_pass(name, ref_out, ref_rec):
             p0 = 0
             pre.tap = ("rows",)
             for t_ in plan:
-                xd = pre.upload(X[p0 : p0 + t_], p0)
+                xd = pre.upload(XF.read(p0, t_), p0)
                 tc = time.perf_counter()
                 steps = pre.steps(xd, u, p0, t_)
                 mem.mark("prepare")
@@ -179,14 +186,13 @@ def run_pass(name, ref_out, ref_rec):
                 assert o.dtype == torch.bfloat16, f"layer output dtype {o.dtype}: the host budget assumes bf16"
                 nan = nan or bool(torch.isnan(o).any())
                 if ref_out is None:
-                    if out is None:
-                        out, ohash = torch.zeros(total, live, H, dtype=torch.bfloat16), torch.zeros(
-                            live, total, dtype=torch.int64
-                        )
-                    out[p0 : p0 + t_, ui] = o
+                    if outs is None:
+                        outs = [tw.RowFile(f"{BASE}.rout{u}.bin", H) for u in range(live)]
+                        ohash = torch.zeros(live, total, dtype=torch.int64)
+                    outs[ui].append(o)
                     ohash[ui, p0 : p0 + t_] = tw.out_hash(o)
                 else:
-                    acc.add(o, ref_out[p0 : p0 + t_, ui], p0)
+                    acc.add(o, ref_out[ui].read(p0, t_), p0)
                 rc.add(
                     ui, p0, t_, pre.dbg.pop("rows", []), ref=ref_out is None, vs=ref_rec
                 )  # the real rows that ran the sparse regime
@@ -224,14 +230,14 @@ def run_pass(name, ref_out, ref_rec):
         rec(dict(event="sel_check", pass_=name, **rc.check(plan, ui)))
     if ref_out is None:
         np.savez(DIG, dig=rc.dig, have=rc.have, ohash=ohash.numpy())
-    return out, rc, acc
+    return outs, rc, acc
 
 
 res = {}
 for name in a.passes.split(","):
-    out, rc, acc = run_pass(name, res["R"][0] if "R" in res else None, res["R"][1] if "R" in res else None)
+    outs, rc, acc = run_pass(name, res["R"][0] if "R" in res else None, res["R"][1] if "R" in res else None)
     if name == "R":
-        res["R"] = (out, rc)
+        res["R"] = (outs, rc)
         continue
     if "R" not in res:
         continue
@@ -240,11 +246,14 @@ for name in a.passes.split(","):
     for ui, plan in enumerate(plans):
         rec(dict(event="sel_cmp", tag=tag, user=ui, **tw.compare_recorders(plan, ui, res["R"][1], plan, ui, rc)))
 if "R" in res:  # the same tokens through different chunk boundaries (user 0 vs user 1)
-    out, rc = res["R"]
+    outs, rc = res["R"]
     acc = tw.OutAcc()
     for i in range(0, total, 8192):
-        acc.add(out[i : i + 8192, 0], out[i : i + 8192, 1], i)
+        n_ = min(8192, total - i)
+        acc.add(outs[0].read(i, n_), outs[1].read(i, n_), i)
     rec(dict(event="compare", tag="U1_vs_U0", **acc.result()))
     rec(dict(event="sel_cmp", tag="U1_vs_U0", user=1, **tw.compare_recorders(plans[0], 0, rc, plans[1], 1, rc)))
 rec(dict(event="done", passes=a.passes.split(","), host_peak_bytes=tw.host_peak_bytes()))
+for f in [XF] + (res["R"][0] if "R" in res else []):
+    f.remove()
 ttnn.close_mesh_device(dev)

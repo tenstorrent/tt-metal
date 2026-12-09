@@ -10,6 +10,7 @@ W3 (``tier_stats``) kept the token set of every real row of every pass in host m
 * ``compare_recorders``: row-exact comparison of two recorders (passes or users) from the digests; ``ar1_stream``: the W3 hidden stream (bit-identical for the same seed) generated in bf16 without the 8.6 GB float32 copy;
   ``slots_of``: the pool slots driven (slot 0 and the HIGHEST slot, so the largest flat row offset of the pool is written).
 """
+import os
 import resource
 
 import numpy as np
@@ -256,6 +257,30 @@ class OutAcc:
             bit_equal=round(self.eq / self.numel, 6),
             nan=self.nan,
         )
+
+
+class RowFile:
+    """bf16 rows [n, hidden] on DISK, appended in position order and read back by position: the stream and the outputs of pass R stay out of host RAM (at 1M each is 4.3 / 8.6 GB, and the chain's own pool init needs ~26 GB at B = 16)."""
+
+    def __init__(self, path, hidden):
+        assert not os.path.exists(path), f"{path} exists"
+        self.path, self.h, self.n = path, int(hidden), 0
+
+    def append(self, x):
+        assert x.dtype == torch.bfloat16 and x.ndim == 2 and x.shape[1] == self.h, (x.dtype, tuple(x.shape))
+        with open(self.path, "ab") as f:
+            x.contiguous().view(torch.int16).numpy().tofile(f)
+        self.n += x.shape[0]
+
+    def read(self, a, t):
+        assert 0 <= a and a + t <= self.n, (a, t, self.n)
+        z = np.fromfile(self.path, dtype=np.int16, count=t * self.h, offset=a * self.h * 2)
+        assert z.size == t * self.h, "short read"
+        return torch.from_numpy(z).view(torch.bfloat16).reshape(t, self.h)
+
+    def remove(self):
+        if os.path.exists(self.path):
+            os.remove(self.path)
 
 
 def host_peak_bytes():
