@@ -129,6 +129,8 @@ inline constexpr const auto& v14_4r  = l1_spec<4, 128, DataFormat::Float16_b, 4,
 inline constexpr const auto& w43t    = l1_spec<4, 96, DataFormat::Float16_b, 1, 32>;  // [4, 3] tiles of 1x32
 inline constexpr const auto& o13t    = l1_spec<1, 96, DataFormat::Float16_b, 1, 32>;  // [1, 3] tiles of 1x32
 inline constexpr const auto& o12t    = l1_spec<1, 64, DataFormat::Float16_b, 1, 32>;  // [1, 2]
+inline constexpr const auto& v14_b8  = l1_spec<1, 128, DataFormat::Bfp8_b, 1, 32>;    // block-float 1x32
+inline constexpr const auto& v14_b4  = l1_spec<1, 128, DataFormat::Bfp4_b, 1, 32>;
 inline constexpr const auto& o13t_b8 = l1_spec<1, 96, DataFormat::Bfp8_b, 1, 32>;
 inline constexpr const auto& d13     = dst_spec<32, 96, kernel_dest_format>;            // [1, 3] Dest tiles
 inline constexpr const auto& d13t    = dst_spec<1, 96, kernel_dest_format, 1, 32>;      // [1, 3] tiny Dest tiles
@@ -141,6 +143,8 @@ REFUSED(tiles, matmul_op, v14, b43, matmul_modifiers {.transpose_in1 = true});
 REFUSED(tiles, matmul_op, v24, b43, matmul_modifiers {});    // tiny in0 of two tile rows
 REFUSED(tiles, matmul_op, v14_4r, b43, matmul_modifiers {}); // 4x32 tiles
 REFUSED(tiles, matmul_op, a24, w43t, matmul_modifiers {});   // tiny in1
+REFUSED(tiles, matmul_op, v14_b8, b43, matmul_modifiers {}); // block-float tiny in0 (verification F1)
+REFUSED(tiles, matmul_op, v14_b4, b43, matmul_modifiers {});
 ACCEPTED(pack_op, d13, o13t, pack_modifiers {});
 ACCEPTED(pack_op, d13, o13t, pack_modifiers {.relu = true});
 REFUSED(modifiers, pack_op, d13, o13t, pack_modifiers {.l1_acc = Toggle::On});

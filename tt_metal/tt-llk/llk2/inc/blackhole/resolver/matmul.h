@@ -36,7 +36,7 @@
 // (math reads in0 from a cleared SrcB, so they hold acc's rows plus zero). pack writes row 0 to a 1x32 L1 tile
 // (resolver/pack.h). The unpacker writes in0's two one-row faces to SrcB rows 0 and 16, and math runs 4 MVMULs per
 // output tile instead of 16 (llk_lib/matmul.h, llk_lib/unpack.h). in0 is then always the held operand (one tile row).
-// Not with transpose_in1.
+// Not with transpose_in1, and not of a block-float format.
 //
 // Not ported: other tile sizes (tiny in1, a tiny in0 of more than one tile row or of other heights); a matmul that
 // overwrites acc (.accumulate = false: MVMUL adds into Dest, so it would zero acc's tiles first, a ZEROACC per output
@@ -57,6 +57,13 @@ namespace llk
 constexpr bool matmul_tiny_in0(const Shape& in0)
 {
     return tile_height(in0) == 1 && tile_width(in0) == default_tile_dim && in0.sizes[TileY] == 1;
+}
+
+/// A tiny in0 matmul accepts: matmul_tiny_in0 in a format that is not block float. A 1x32 block-float tile's exponent
+/// section does not match tt-metal's 1x32 layout (LLK 1.0 misses it too), and pack refuses block-float 1x32 tiles.
+constexpr bool matmul_accepts_tiny_in0(const Spec& in0)
+{
+    return matmul_tiny_in0(in0.shape) && !llk::is_bfp(in0.format);
 }
 
 /// Sizes of the product [M, N] of in0 [M, K] and in1 [K, N]: the tile rows and the tile's height from in0's sizes a,
@@ -82,7 +89,7 @@ constexpr DataFormat matmul_dest_format(DataFormat in, bool dest_fp32)
 constexpr Accepts matmul_accepts(const Spec& in0, const Spec& in1, const matmul_modifiers& mods, const KernelSettings& settings)
 {
     const bool storage = in0.storage == Storage::L1 && in1.storage == Storage::L1;
-    const bool tiles   = (has_default_tiles(in0.shape) || (matmul_tiny_in0(in0.shape) && !mods.transpose_in1)) && has_default_tiles(in1.shape);
+    const bool tiles   = (has_default_tiles(in0.shape) || (matmul_accepts_tiny_in0(in0) && !mods.transpose_in1)) && has_default_tiles(in1.shape);
     const bool shapes  = in0.shape.sizes[TileX] == in1.shape.sizes[TileY]; // K matches
     const bool layout  = has_dense_tile_rows(in0.shape) && has_dense_tile_rows(in1.shape); // either may be a window: plan reads tile_row_step
     const bool formats = src_register_format(in0.format, settings.dest_fp32) != DataFormat::Invalid &&
