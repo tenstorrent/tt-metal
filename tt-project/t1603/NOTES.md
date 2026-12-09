@@ -68,3 +68,20 @@ ltx-rt 632e733c6260. Seed 44 is task 1584's (blx04). Verdict per shape by the fi
   mos-z1536x672-n362-f6-t-s43`; the same for 14 (`mos-n345-f6-t-s42 mos-n345-f6-t-s43 mos-z768x1344-n345-f6-t-s42
   mos-z768x1344-n345-f6-t-s43`) -> eye read of `look/eye-1603` -> `means1603.py` -> TABLE.txt section, ROWS notes,
   sulphur note, o569 receipt.
+
+## State 02:13 EST (after the 6th compaction)
+- Link read 02:06-02:10: blx04 -> yyz2-c31u02 is a port-forward tunnel that passes about 0.57 MB/s (8 MB in 16 s; 100 MB
+  not done in 60 s). The frames before the encode are 534-560 MB a clip: 16 clips would take about 4 h. Not usable.
+- No lane READY at 01:44, 01:57, 02:09 (yyz2-d30u08, yyz2-c21u08, yyz2-d26u08).
+- Decision (mp4 basis): CPU work stays off blx04 (spec). Each clip's own driver mp4 (14-17 MB) goes to yyz2-c31u02,
+  is decoded there to yuv420p frames (`dec()` in `cpu/job1603.sh`, size checked) and the unchanged look, pair and eye
+  steps run on them. All three seeds (42, 43, 44) are measured on that one basis; seed 44's rows on the frames before
+  the encode (task 1584) are set beside its mp4-basis rows as the cross-check. Results: `/home/smarton/fasth3/private/
+  flash/text-rung-shapes/t1603-mp4/` (nothing of task 1584 overwritten).
+- Run: `CPU1603_SRC=mp4 CPU1603_RES=res-mp4 CPU1603_DST=/home/smarton/fasth3/private/flash/text-rung-shapes/t1603-mp4
+  ttp detach cpu1603-m<name> --idle-ok "waits on the CPU host" -- bash tt-project/t1603/cpu1603.sh <ON> <OFF> <tok>...`
+  then `means1603.py /home/smarton/fasth3/private/flash/text-rung-shapes/t1603-mp4`.
+- `cpu1603-parity2` (frames before the encode of one seed-44 pair, about 31 min of transfer) still runs as the proof that
+  the tools on yyz2-c31u02 give blx04's rows; stop it by its own pids if it starves the mp4 transfers.
+- Chain: on15 done (job 378), off15 waits on blx04's broker since 01:57.
+- Follow-up if a verdict row sits inside the basis shift: the same rows on the frames before the encode, on a lane box.
