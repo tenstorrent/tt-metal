@@ -33,6 +33,7 @@ import numpy as np
 import ttnn
 
 import ttml
+from ttml.autograd.numpy_assign import _NUMPY_DTYPES as _ASSIGN_DTYPES
 
 from ._boxes import Box, boxes_tile
 from ._errors import CheckpointError, CoverageError, IncompleteCheckpointError, LayoutError, MissingKeyError
@@ -42,6 +43,7 @@ from ._planner import _checked_groups
 from ._safetensors import ITEMSIZE, pread_all
 from ._save import _logical_bytes
 from ._state_dict import (
+    LOGICAL_DTYPES,
     MODEL_PREFIX,
     NATIVE,
     NUMPY_CARRIERS,
@@ -50,10 +52,6 @@ from ._state_dict import (
     local_coords,
     reshard_fsdp_modules,
 )
-
-# The dtype a reader hands back for a stored carrier: bfloat16 is stored as its raw uint16 bits.
-_RESULT_DTYPES = {"BF16": np.dtype(ml_dtypes.bfloat16)}
-_ASSIGN_DTYPES = {ttnn.DataType.FLOAT32: np.float32, ttnn.DataType.BFLOAT16: ml_dtypes.bfloat16}
 
 
 def to_canonical(device: np.ndarray, transform, canonical_shape) -> np.ndarray:
@@ -90,7 +88,7 @@ def _carrier(key: str, dtype: str):
 
 
 def _as_result(array: np.ndarray, dtype: str) -> np.ndarray:
-    result_dtype = _RESULT_DTYPES.get(dtype)
+    result_dtype = LOGICAL_DTYPES.get(dtype)
     return array.view(result_dtype) if result_dtype is not None else array
 
 

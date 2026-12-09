@@ -23,6 +23,7 @@ import warnings
 from dataclasses import dataclass
 from typing import Any
 
+import ml_dtypes
 import numpy as np
 import ttnn
 
@@ -59,6 +60,8 @@ NUMPY_CARRIERS = {
     "U8": np.uint8,
     "I8": np.int8,
 }
+# Logical numpy dtypes for carriers whose raw-byte dtype differs from the element dtype (bfloat16 is stored as uint16).
+LOGICAL_DTYPES = {"BF16": np.dtype(ml_dtypes.bfloat16)}
 
 # A module name with qkv, kv, gate_up or fused as a whole underscore-separated part (kv_linear, qkv_proj, w_qkv,
 # gate_up_proj), but not DeepSeek's head-major wkv_a/wkv_b, which reshard correctly without a declaration.
