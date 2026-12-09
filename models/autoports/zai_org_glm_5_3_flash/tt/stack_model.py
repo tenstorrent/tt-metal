@@ -1638,10 +1638,11 @@ class StackBackend(ModelBackend):
         return int(getattr(embed, "extra_rows", 0)) if embed is not None else 0
 
     def stage_mm_rows(self, rows: torch.Tensor) -> int:
-        """ModelBackend.stage_mm_rows: a chunk's image feature rows into the table's extra rows (MkEmbed.stage: host
-        write + SlotOps copy on the command queue, behind the previous chunk's replay) -> V, the id of rows[0]; the
-        generator remaps the chunk's image positions to V + j, which the TP prefill's ttnn.embedding (inside the
-        bucket's trace) and the decode-program embed read like any token. The device is settled first: the previous
+        """ModelBackend.stage_mm_rows: a chunk's image feature rows (or a packed replay's image segments' rows, in
+        segment order) into the table's extra rows (MkEmbed.stage: host write + SlotOps copy on the command queue,
+        behind the previous replay) -> V, the id of rows[0]; the generator remaps the image positions to V + j, which
+        the TP prefill's ttnn.embedding (inside the bucket's or the packed key's trace: TPPrefill.embed) and the
+        decode-program embed read like any token. The device is settled first: the previous
         chunk (a head-less replay is only enqueued) may still embed from the rows the copy rewrites, and after trace
         replays an eager program's go-wait can pass early (TPPrefill.quiesce); GLM53_STACK_MM_SYNC=0 relies on the
         command queue's order alone"""

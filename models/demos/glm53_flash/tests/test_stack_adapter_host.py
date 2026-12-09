@@ -2246,9 +2246,15 @@ def test_generator_stages_image_rows_per_planned_chunk():
     assert backend3.chunks == []  # refused before any chunk ran
 
 
-def test_image_prompts_stay_out_of_the_batched_and_packed_replays(monkeypatch):
-    """A batched admission (generate_batch) and a packed step (prefill_forward) take the text prompts only: the image
-    prompt runs the per-user path, where its chunk is staged and remapped."""
+def test_image_prompts_join_packed_replays_not_batched_ones(monkeypatch):
+    """A batched admission (generate_batch) takes the text prompts only -- the image prompt runs the per-user path.
+    A packed replay (prefill_forward: the packed step, and the fresh packed admission of a backend without head-less
+    segments, as StackBackend) takes image prompts too: ONE stage of the group's image rows in segment order before
+    the replay, each segment's image positions remapped to its own rows' ids (VOCAB + offset), the call's token
+    history untouched; a continuation's image positions are remapped chunk-local, and the row at its end (the MTP
+    fill's) is not staged. A group closes at the extra rows (the next image starts the next group); an image whose rows
+    exceed the extra rows or whose slot has an MTP-cache fill armed runs the per-user path, and the packed step still
+    packs the rows after it."""
     backend, gen = _mm_generator()
     calls = []
 
@@ -2274,40 +2280,125 @@ def test_image_prompts_stay_out_of_the_batched_and_packed_replays(monkeypatch):
     assert gen._own_binding().kv_cache.state[1] == _ledger(img, lo, hi)
     assert out == [[(texts[0][-1] + 1) % VOCAB], [(img[-1] + 1) % VOCAB], [(texts[1][-1] + 1) % VOCAB]]
 
-    # prefill_forward under a packed-step backend (continuation + head-less segments): the image row runs alone
-    backend, gen = _mm_generator()
-    packed = []
+    def packed_gen(sizes, caps, armed=()):
+        """a generator over a packed-replay backend -> (backend, gen, kv, packed slot groups, packed segment ids)"""
+        backend, gen = _mm_generator()
+        packed, seg_ids = [], []
 
-    def packed_tp(reqs, *, kv_cache, io, t, sample=None, starts=None, heads=None):
-        packed.append([int(slot) for _, slot, _ in reqs])
-        firsts = []
-        for (ids, slot, n), st in zip(reqs, starts):
-            kv_cache.state[slot] = kv_cache.state[slot][:st] + [int(x) for x in ids[:n].tolist()]
-            nxt = (int(ids[n - 1]) + 1) % VOCAB
-            io.tokens.t[slot], io.sampled.t[slot] = nxt, nxt
-            firsts.append(nxt)
-        return firsts
+        def packed_tp(reqs, *, kv_cache, io, t, sample=None, starts=None, heads=None):
+            packed.append([int(slot) for _, slot, _ in reqs])
+            seg_ids.append([ids[:n].clone() for ids, _, n in reqs])
+            firsts = []
+            for j, (ids, slot, n) in enumerate(reqs):
+                st = 0 if starts is None else starts[j]
+                row = [x if x < VOCAB else ("img", int(backend.mm_table[x - VOCAB][0])) for x in ids[:n].tolist()]
+                kv_cache.state[slot] = kv_cache.state[slot][:st] + row
+                nxt = ((row[-1] if isinstance(row[-1], int) else row[-1][1]) + 1) % VOCAB
+                io.tokens.t[slot], io.sampled.t[slot] = nxt, nxt
+                firsts.append(nxt)
+            return firsts
 
-    backend.prefill_packed_caps = lambda: {"continuation": True, "no_head": True}
-    backend.prefill_packed_sizes = lambda: [(256, 4)]
-    backend.prefill_packed_tp = packed_tp
-    kv = gen.allocate_kv_cache(B, SEQ, num_blocks=NUM_BLOCKS, null_block=0)
-    gen.warmup(kv, capture=True)
-    prompts = [texts[0], img, texts[1]]
-    toks = _history(prompts)
-    toks[1, lo:hi] = IMAGE_TOKEN_ID
-    got = gen.prefill_forward(
-        toks,
-        page_table=trim_page_rows(_table([_blocks(i, len(q)) for i, q in enumerate(prompts)], 3)),
-        kv_cache=kv,
-        prompt_lens=[len(q) for q in prompts],
-        empty_slots=[0, 1, 2],
-        sampling_params=[SamplingParams()] * 3,
-        mm_rows={1: (pos, _img_rows(pos))},
-    )
-    assert packed == [[0, 2]] and backend.chunks == [(1, 0, 70, "last", True)]
-    assert kv.state[1] == _ledger(img, lo, hi)
+        backend.prefill_packed_caps = lambda: caps
+        backend.prefill_packed_sizes = lambda: sizes
+        backend.prefill_packed_tp = packed_tp
+        if armed:
+            backend.mtp_armed_ids = lambda s: torch.zeros(8, dtype=torch.int64) if s in armed else None
+        kv = gen.allocate_kv_cache(B, SEQ, num_blocks=NUM_BLOCKS, null_block=0)
+        gen.warmup(kv, capture=True)
+        return backend, gen, kv, packed, seg_ids
+
+    def call(gen, kv, prompts, runs, starts=None, ends=None):
+        """prefill_forward of the chunks prompts[i][starts[i]:ends[i]] (row i in slot i; runs = {row: (lo, hi)} image
+        runs, every row of a run passed: more than the adapter's rows inside the chunk, the generator drops the others)
+        -> first tokens; the call's ids stay untouched"""
+        st = starts or [0] * len(prompts)
+        en = ends or [len(q) for q in prompts]
+        toks = _history([q[s_:e_] for q, s_, e_ in zip(prompts, st, en)])
+        hist = toks.clone()
+        got = gen.prefill_forward(
+            toks,
+            page_table=trim_page_rows(_table([_blocks(i, len(q)) for i, q in enumerate(prompts)], len(prompts))),
+            kv_cache=kv,
+            prompt_lens=[e_ - s_ for s_, e_ in zip(st, en)],
+            start_pos=st,
+            empty_slots=list(range(len(prompts))),
+            sampling_params=[SamplingParams()] * len(prompts),
+            mm_rows={i: (torch.arange(a, z), _img_rows(torch.arange(a, z))) for i, (a, z) in runs.items()},
+        )
+        assert torch.equal(toks, hist)  # (the remap works on copies)
+        return got
+
+    def run(prompts, runs, sizes, caps, armed=()):
+        """one prefill_forward of whole prompts -> (backend, gen, packed slot groups, packed segment ids); checks the
+        first tokens and every slot's ledger"""
+        backend, gen, kv, packed, seg_ids = packed_gen(sizes, caps, armed)
+        got = call(gen, kv, prompts, runs)
+        assert got.tolist() == [(q[-1] + 1) % VOCAB for q in prompts]
+        for i, q in enumerate(prompts):
+            a, z = runs.get(i, (0, 0))
+            assert kv.state[i] == _ledger(q, a, z), i
+        return backend, gen, packed, seg_ids
+
+    def remapped(q, a, z, first):
+        want = torch.tensor(q, dtype=torch.int64)
+        want[a:z] = first + torch.arange(z - a)
+        return want
+
+    # the packed step (continuation + head-less segments): the image row joins the text rows' replay
+    cont = {"continuation": True, "no_head": True}
+    backend, gen, packed, seg_ids = run([texts[0], img, texts[1]], {1: (lo, hi)}, [(256, 4)], cont)
+    assert packed == [[0, 1, 2]] and backend.chunks == []
+    assert [(k, r[:, 0].tolist()) for k, r in backend.mm_stages] == [(0, list(range(lo, hi)))]
+    assert torch.equal(seg_ids[0][1], remapped(img, lo, hi, VOCAB))
+    assert gen.counters["mm_packed_segments"] == 1 and gen.counters["mm_rows"] == hi - lo
+    # ... in chunks [0, 64) then [64, end): the run [40, 110) crosses the first end; each call stages its chunk's rows
+    # only (row 64 is the MTP fill's), remapped chunk-local
+    t2, t3, long_img = _prompt(100, 8), _prompt(120, 9), _mm_prompt(150, 40, 110, 7)
+    backend, gen, kv, packed, seg_ids = packed_gen([(256, 4)], cont)
+    prompts = [t2, long_img, t3]
+    call(gen, kv, prompts, {1: (40, 110)}, ends=[64] * 3)
+    got = call(gen, kv, prompts, {1: (40, 110)}, starts=[64] * 3)
+    assert packed == [[0, 1, 2], [0, 1, 2]] and backend.chunks == []
+    assert [(k, r[:, 0].tolist()) for k, r in backend.mm_stages] == [
+        (0, list(range(40, 64))),
+        (0, list(range(64, 110))),
+    ]
+    assert torch.equal(seg_ids[0][1], remapped(long_img[:64], 40, 64, VOCAB))
+    assert torch.equal(seg_ids[1][1], remapped(long_img[64:], 0, 46, VOCAB))
     assert got.tolist() == [(q[-1] + 1) % VOCAB for q in prompts]
+    assert kv.state[1] == _ledger(long_img, 40, 110) and kv.state[0] == t2 and kv.state[2] == t3
+    # an image row that cannot pack (an armed MTP fill) is skipped: the text rows after it still pack
+    backend, gen, packed, seg_ids = run([img, texts[0], texts[1]], {0: (lo, hi)}, [(256, 4)], cont, armed={0})
+    assert packed == [[1, 2]] and backend.chunks == [(0, 0, 70, "last", True)]
+    # the fresh packed admission (StackBackend's caps: no head-less segments): two images, ONE stage in segment order
+    img_b = _mm_prompt(90, 10, 50, 4)
+    fresh = {"fresh": True, "continuation": False, "headless": False}
+    backend, gen, packed, seg_ids = run([texts[0], img, img_b, texts[1]], {1: (lo, hi), 2: (10, 50)}, [(512, 4)], fresh)
+    assert packed == [[0, 1, 2, 3]] and backend.chunks == []
+    assert [r[:, 0].tolist() for _, r in backend.mm_stages] == [list(range(lo, hi)) + list(range(10, 50))]
+    assert torch.equal(seg_ids[0][1], remapped(img, lo, hi, VOCAB))
+    assert torch.equal(seg_ids[0][2], remapped(img_b, 10, 50, VOCAB + hi - lo))
+    assert gen.counters["mm_packed_segments"] == 2 and gen.counters["mm_rows"] == 60
+    # 40 + 40 image rows > the 64 extra rows: the second image starts the next group (one stage per replay)
+    img_c = _mm_prompt(80, 30, 70, 5)
+    backend, gen, packed, seg_ids = run(
+        [texts[0], img_b, img_c, texts[1]], {1: (10, 50), 2: (30, 70)}, [(512, 4)], fresh
+    )
+    assert packed == [[0, 1], [2, 3]] and backend.chunks == []
+    assert [(k, r[:, 0].tolist()) for k, r in backend.mm_stages] == [(0, list(range(10, 50))), (0, list(range(30, 70)))]
+    assert torch.equal(seg_ids[1][0], remapped(img_c, 30, 70, VOCAB))
+    # an MTP-cache fill armed for the image's slot: the per-user path (it points the fill at the staged rows)
+    backend, gen, packed, seg_ids = run([texts[0], img, texts[1]], {1: (lo, hi)}, [(256, 4)], fresh, armed={1})
+    assert packed == [[0, 2]] and backend.chunks == [(1, 0, 70, "last", True)]
+    # 80 image rows > the 64 extra rows: the per-user path, which stages them per planned chunk (38 + 42)
+    big = _mm_prompt(230, 90, 170, 6)
+    backend, gen, packed, seg_ids = run([texts[0], big, texts[1]], {1: (90, 170)}, [(512, 4)], fresh)
+    assert packed == [[0, 2]] and [c[:3] for c in backend.chunks] == [(1, 0, 128), (1, 128, 102)]
+    assert [r.shape[0] for _, r in backend.mm_stages] == [38, 42] and "mm_packed_segments" not in gen.counters
+    # the packed step past the extra rows (40 + 40 > 64): the second image is skipped, the text row after it joins
+    backend, gen, packed, seg_ids = run([img_b, img_c, texts[1]], {0: (10, 50), 1: (30, 70)}, [(512, 4)], cont)
+    assert packed == [[0, 2]] and [c[:3] for c in backend.chunks] == [(1, 0, 80)]
+    assert [r[:, 0].tolist() for _, r in backend.mm_stages] == [list(range(10, 50)), list(range(30, 70))]
 
 
 def test_multimodal_class_declaration_with_and_without_vllm():
