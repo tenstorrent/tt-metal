@@ -29,11 +29,11 @@ import numpy as np
 import soundfile as sf
 import torch
 from fastapi import FastAPI, File, Form, UploadFile, WebSocket, WebSocketDisconnect
+from models.tt_transformers.tt.model_config import ModelArgs
 from safetensors import safe_open
 from transformers import AutoTokenizer
 
 import ttnn
-from models.tt_transformers.tt.model_config import ModelArgs
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 sys.path.insert(0, os.path.join(ROOT, "tt"))
@@ -262,7 +262,10 @@ def _is_unspaced_script_char(ch):
         or 0x3400 <= cp <= 0x4DBF
         or 0x4E00 <= cp <= 0x9FFF
         or 0xF900 <= cp <= 0xFAFF
-        or 0xFF00 <= cp <= 0xFFEF
+        or 0xFF01 <= cp <= 0xFF0F
+        or 0xFF1A <= cp <= 0xFF20
+        or 0xFF3B <= cp <= 0xFF40
+        or 0xFF5B <= cp <= 0xFF9F
         or 0x0E00 <= cp <= 0x0E7F
         or 0x20000 <= cp <= 0x2FA1F
     )

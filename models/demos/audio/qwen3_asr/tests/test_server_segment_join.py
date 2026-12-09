@@ -38,3 +38,7 @@ join_segment_texts = _load_join()
 )
 def test_join_segment_texts(segments, expected):
     assert join_segment_texts(iter(segments)) == expected
+
+
+def test_fullwidth_latin_keeps_word_separator():
+    assert join_segment_texts(["Ｈｅｌｌｏ", "ｗｏｒｌｄ"]) == "Ｈｅｌｌｏ ｗｏｒｌｄ"
