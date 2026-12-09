@@ -79,11 +79,12 @@ struct Cfg {
 void kernel_main() {
     // a page-suffix zero write ahead of the data, only on cores of at most this many tiles (see the head comment)
     constexpr uint32_t EARLY_PAD_MAX_TILES = 1;
-    const uint32_t dst_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t dst_addr = get_common_arg_val<uint32_t>(aten_strided_copy::tile_writer_common::DST_ADDR);
     const auto out_accessor = TensorAccessor(out_args, dst_addr, tile_bytes);
 
     // the gather half: the reader's common args, this RISC's own staging half
-    const uint32_t src_addr = get_common_arg_val<uint32_t>(reader_arg0);
+    const uint32_t src_addr =
+        get_common_arg_val<uint32_t>(reader_arg0 + aten_strided_copy::element_reader_common::SRC_ADDR);
     const auto src_accessor = TensorAccessor(src_args, src_addr, tile_bytes);
     element_segment::Gather<Cfg, decltype(src_accessor)> g;
     {

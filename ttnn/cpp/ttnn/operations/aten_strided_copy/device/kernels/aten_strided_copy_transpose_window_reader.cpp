@@ -116,7 +116,7 @@ void kernel_main() {
                 transpose_window::for_each_segment(
                     walk.m,
                     walk.row,
-                    walk.col >> 5,
+                    walk.col / transpose_window::TILE_DIM,
                     0,
                     rows < rows_end ? rows : rows_end,
                     H,
@@ -182,7 +182,7 @@ void kernel_main() {
                     transpose_window::for_each_segment(
                         w.m,
                         w.row,
-                        w.col >> 5,
+                        w.col / transpose_window::TILE_DIM,
                         0,
                         r_end,
                         H,

@@ -282,12 +282,12 @@ def perf(dev, name, mode):
                 )
 
             tw, tb = pack(torch.randn(C, generator=g)), pack(torch.randn(C, generator=g))
-        fn = lambda: E.gen_group_norm(  # noqa: E731
+        fn = lambda: E.gen_group_norm(
             tx,
             num_groups=G,
             epsilon=eps,
             weight=tw,
-            bias=tb,
+            bias=tb,  # noqa: E731
             core_grid=ttnn.CoreGrid(x=1, y=1),
             inplace=False,
             output_layout=ttnn.TILE_LAYOUT,

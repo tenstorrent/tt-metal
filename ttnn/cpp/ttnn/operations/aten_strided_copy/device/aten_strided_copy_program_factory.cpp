@@ -3,7 +3,9 @@
 
 #include "aten_strided_copy_program_factory.hpp"
 
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -11,6 +13,7 @@
 #include <tt-metalium/constants.hpp>
 #include <tt-metalium/hal.hpp>
 #include <tt-metalium/host_api.hpp>
+#include <tt-metalium/mesh_workload.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
 #include <tt-metalium/tile.hpp>
 
@@ -46,7 +49,8 @@ ProgramDescriptor AtenStridedCopyProgramFactory::create_descriptor(
         ::aten_strided_copy::cb::LAST,
         hal::get_num_dataflow_buffers());
     const Tensor& src = inputs.src;
-    const Plan& plan = solve_plan(plan_inputs(params, src));
+    const auto solved = solve_plan(plan_inputs(params, src));
+    const Plan& plan = *solved;
     TT_FATAL(
         plan.tensor_out_tiles == output.buffer()->num_pages(),
         "aten_strided_copy: plan covers {} output tiles, the output has {} pages",
@@ -151,34 +155,87 @@ ProgramDescriptor AtenStridedCopyProgramFactory::create_descriptor(
     return desc;
 }
 
-void AtenStridedCopyProgramFactory::override_runtime_arguments(
-    Program& program,
+AtenStridedCopyMeshWorkloadFactory::cached_mesh_workload_t AtenStridedCopyMeshWorkloadFactory::create_mesh_workload(
     const AtenStridedCopyParams& params,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords,
     const AtenStridedCopyInputs& inputs,
-    Tensor& output,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // The key (compute_program_hash: the specs, size and the plan's structure_hash) pins the compile-time args, CBs,
-    // core sets, every arg count and the share group's coordinates (appended after the plan's common args). It
-    // leaves out stride and storage_offset, so every runtime-arg value of the call's plan is written here, then the
-    // two tensor addresses into the plan's address slots.
-    const Plan& plan = solve_plan(plan_inputs(params, inputs.src));
-    const uint32_t src_addr = inputs.src.buffer()->address();
-    const uint32_t dst_addr = output.buffer()->address();
-    for (uint32_t k = 0; k < plan.kernels.size(); ++k) {
-        const KernelPlan& kp = plan.kernels[k];
-        auto& common = GetCommonRuntimeArgs(program, k);
-        for (size_t i = 0; i < kp.common_args.size(); ++i) {
-            common[i] = kp.common_args[i];
-        }
-        for (const auto& [slot, role] : kp.address_slots) {
-            common[slot] = role == TensorRole::SRC ? src_addr : dst_addr;
-        }
-        for (const auto& [core, args] : kp.core_args) {
-            auto& per_core = GetRuntimeArgs(program, k, core);
-            for (size_t i = 0; i < args.size(); ++i) {
-                per_core[i] = args[i];
+    Tensor& output) {
+    // The descriptor adapter's layout: one program per range of the output's coordinates, all from one descriptor.
+    const ProgramDescriptor desc = AtenStridedCopyProgramFactory::create_descriptor(params, inputs, output);
+    const auto plan = solve_plan(plan_inputs(params, inputs.src));
+    tt::tt_metal::distributed::MeshWorkload workload;
+    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
+    for (const auto& range : tensor_coords.ranges()) {
+        Program program{desc};
+        shared_variables_t sv;
+        for (uint32_t k = 0; k < plan->kernels.size(); ++k) {
+            const KernelPlan& kp = plan->kernels[k];
+            sv.common.emplace_back(GetCommonRuntimeArgs(program, k));
+            auto& cores = sv.per_core.emplace_back();
+            for (const auto& [core, args] : kp.core_args) {
+                cores.emplace_back(GetRuntimeArgs(program, k, core));
+            }
+            for (const auto& [slot, role] : kp.address_slots) {
+                sv.address_slots.push_back(AddressSlot{.kernel = k, .slot = slot, .src = role == TensorRole::SRC});
             }
         }
+        workload.add_program(range, std::move(program));
+        shared.emplace(range, std::move(sv));
+    }
+    return cached_mesh_workload_t{std::move(workload), std::move(shared)};
+}
+
+void AtenStridedCopyMeshWorkloadFactory::override_runtime_arguments(
+    cached_mesh_workload_t& cached_workload,
+    const AtenStridedCopyParams& params,
+    const AtenStridedCopyInputs& inputs,
+    Tensor& output) {
+    // The key (compute_program_hash: the specs, size and the plan's structure_hash) pins the compile-time args, CBs,
+    // core sets, every arg count and the share group's coordinates (appended after the plan's common args). It leaves
+    // out stride and storage_offset, and with them every runtime-arg value of the view, and the two tensor addresses.
+    // A program whose last completed hit had the call's view and addresses holds every value already: nothing is
+    // written. Same view, other addresses: only the address slots. Another view: the call's plan values, then the
+    // addresses.
+    const uint32_t src_addr = inputs.src.buffer()->address();
+    const uint32_t dst_addr = output.buffer()->address();
+    std::shared_ptr<const Plan> plan;  // solved only when a program last ran another view
+    for (auto& entry : cached_workload.shared_variables) {
+        shared_variables_t& sv = entry.second;
+        const std::optional<AppliedHit>& last = sv.applied;
+        const bool same_view = last && last->storage_offset == params.storage_offset && last->stride == params.stride;
+        if (same_view && last->src_addr == src_addr && last->dst_addr == dst_addr) {
+            continue;
+        }
+        sv.applied.reset();  // before the first write: a throw part-way through leaves no stale match
+        if (!same_view) {
+            if (plan == nullptr) {
+                plan = solve_plan(plan_inputs(params, inputs.src));
+            }
+            for (size_t k = 0; k < plan->kernels.size(); ++k) {
+                const KernelPlan& kp = plan->kernels[k];
+                RuntimeArgsData& common = sv.common[k];
+                for (size_t i = 0; i < kp.common_args.size(); ++i) {
+                    common[i] = kp.common_args[i];
+                }
+                for (size_t c = 0; c < kp.core_args.size(); ++c) {
+                    RuntimeArgsData& per_core = sv.per_core[k][c];
+                    const std::vector<uint32_t>& args = kp.core_args[c].second;
+                    for (size_t i = 0; i < args.size(); ++i) {
+                        per_core[i] = args[i];
+                    }
+                }
+            }
+        }
+        for (const AddressSlot& a : sv.address_slots) {
+            sv.common[a.kernel].get()[a.slot] = a.src ? src_addr : dst_addr;
+        }
+        // after the last write: only a completed update is recorded
+        sv.applied = AppliedHit{
+            .stride = params.stride,
+            .storage_offset = params.storage_offset,
+            .src_addr = src_addr,
+            .dst_addr = dst_addr,
+        };
     }
 }
 

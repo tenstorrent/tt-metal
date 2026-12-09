@@ -64,26 +64,30 @@ void kernel_main() {
     static_assert(!stream || stagger_width == 0, "streaming waits use the in-order write loop");
     constexpr auto out_args = TensorAccessorArgs<ct::COUNT>();
     using ClassRuns = partial_tile::ClassRuns<MAX_DATA_RUNS, MAX_ZERO_RUNS>;
+    namespace common_rt = aten_strided_copy::tile_writer_common;  // common runtime-arg slots
+    // the common-arg offsets (aten_strided_copy_args.hpp) count the full walk slots and the class-table words
+    static_assert(MAX_WALK_RANK == aten_strided_copy::MAX_WALK_RANK);
+    static_assert(aten_strided_copy::NUM_PARTIAL_CLASSES * ClassRuns::WORDS == aten_strided_copy::CLASS_TABLES_WORDS);
 
-    const uint32_t dst_addr = get_common_arg_val<uint32_t>(aten_strided_copy::tile_writer_common::DST_ADDR);
+    const uint32_t dst_addr = get_common_arg_val<uint32_t>(common_rt::DST_ADDR);
     const auto out_accessor = TensorAccessor(out_args, dst_addr, tile_bytes);
 
     // ---- common runtime args. REPEAT_WALK: [num repeat dims, the dst-page walk (repeat dims first)]. Then
     // (ZERO_FILL_IN_ WRITER) the zero-fill placement's [valid rows, valid cols, tile cols, tile rows of the reader's
     // walk, class tables], then (CORE_START_FROM_INDEX) [work_split::SPLIT_ARGS, repeat extent] ----
-    constexpr uint32_t walk_extent_arg = 2;  // REPEAT_WALK only
-    constexpr uint32_t walk_stride_arg = walk_extent_arg + MAX_WALK_RANK;
+    constexpr uint32_t walk_extent_arg = common_rt::WALK_EXTENT;  // REPEAT_WALK only
+    constexpr uint32_t walk_stride_arg = common_rt::WALK_STRIDE;
     const tt_l1_ptr uint32_t* walk_extent =
         reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(walk_extent_arg));
     const tt_l1_ptr uint32_t* walk_stride =
         reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(walk_stride_arg));
-    constexpr uint32_t zero_common_arg = repeat_walk ? walk_stride_arg + MAX_WALK_RANK : 1;
-    constexpr uint32_t start_arg = zero_common_arg + (zero_fill_in_writer ? 4 + 3 * ClassRuns::WORDS : 0);
+    constexpr uint32_t zero_common_arg = common_rt::fill_offset(repeat_walk);
+    constexpr uint32_t start_arg = common_rt::start_offset(repeat_walk, zero_fill_in_writer);
     // the reader walk's tile columns / rows: the slot classes (writer fill) and the first slot's indices (derived
     // start)
     constexpr bool need_classes = zero_fill_in_writer;
-    const uint32_t n_col = need_classes ? get_common_arg_val<uint32_t>(zero_common_arg + 2) : 1;
-    const uint32_t n_row = need_classes ? get_common_arg_val<uint32_t>(zero_common_arg + 3) : 1;
+    const uint32_t n_col = need_classes ? get_common_arg_val<uint32_t>(zero_common_arg + common_rt::FILL_TILE_COLS) : 1;
+    const uint32_t n_row = need_classes ? get_common_arg_val<uint32_t>(zero_common_arg + common_rt::FILL_TILE_ROWS) : 1;
 
     // ---- this core's range: output tiles, distinct source tiles (slots; = output tiles without REPEAT_WALK), first
     // dst page, (REPEAT_WALK) dst-walk digits, and the first slot's tile column / row in the reader's walk ----
@@ -146,12 +150,13 @@ void kernel_main() {
             1,
             n_col,
             n_row,
-            get_common_arg_val<uint32_t>(zero_common_arg),
-            get_common_arg_val<uint32_t>(zero_common_arg + 1));
+            get_common_arg_val<uint32_t>(zero_common_arg + common_rt::FILL_VALID_ROWS),
+            get_common_arg_val<uint32_t>(zero_common_arg + common_rt::FILL_VALID_COLS));
         fill_padding = class_walk.any_partial();
     }
+    constexpr uint32_t class_table_arg = zero_common_arg + common_rt::FILL_CLASS_TABLES;
     const tt_l1_ptr ClassRuns* class_runs =
-        reinterpret_cast<const tt_l1_ptr ClassRuns*>(get_common_arg_addr(zero_common_arg + 4));
+        reinterpret_cast<const tt_l1_ptr ClassRuns*>(get_common_arg_addr(class_table_arg));
     // zero the class zero runs of the next block's slots (before the wait); true when a fill was issued
     auto fill_block_padding = [&](uint32_t block_extent) -> bool {
         if constexpr (zero_fill_in_writer) {
@@ -223,7 +228,7 @@ void kernel_main() {
             cb_pop_front(cb_tile_block, block_tiles);
         }
     } else {
-        const uint32_t num_repeat_dims = get_common_arg_val<uint32_t>(1);
+        const uint32_t num_repeat_dims = get_common_arg_val<uint32_t>(common_rt::NUM_REPEAT_DIMS);
         uint32_t remaining = num_tiles;  // output tiles of this core
 
         const uint32_t num_blocks = (num_slots + block_tiles - 1) / block_tiles;

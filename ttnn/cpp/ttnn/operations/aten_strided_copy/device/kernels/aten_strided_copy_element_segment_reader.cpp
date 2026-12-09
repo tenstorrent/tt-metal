@@ -50,7 +50,7 @@ struct Cfg {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t src_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t src_addr = get_common_arg_val<uint32_t>(aten_strided_copy::element_reader_common::SRC_ADDR);
     const auto src_accessor = TensorAccessor(src_args, src_addr, Cfg::tile_bytes);
     element_segment::Gather<Cfg, decltype(src_accessor)> g;
     {

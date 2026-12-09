@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -111,7 +112,8 @@ struct Plan {
     uint64_t structure_hash = 0;
 };
 
-// Memoized on the inputs: create_descriptor and override_runtime_arguments look the same plan up by const&.
-const Plan& solve_plan(const PlanInputs& inputs);
+// Memoized on the inputs (a bounded memo, least recently used out): compute_program_hash, create_descriptor and a hit
+// that rewrites the view's args look the same plan up, and each holds it for as long as it uses it.
+std::shared_ptr<const Plan> solve_plan(const PlanInputs& inputs);
 
 }  // namespace ttnn::operations::aten_strided_copy
