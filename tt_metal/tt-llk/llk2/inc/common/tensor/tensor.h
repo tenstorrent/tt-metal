@@ -519,6 +519,13 @@ constexpr Spec with_runtime_size(Spec t, Dim d)
     return t;
 }
 
+/// t with no size marked run time: the spec of the bound.
+constexpr Spec without_runtime_size(Spec t)
+{
+    t.shape.runtime = 0;
+    return t;
+}
+
 /// The compile-time object of S with its size D marked run time.
 template <const auto& S, Dim D>
 inline constexpr const Spec& runtime_size_spec = spec_object<with_runtime_size(S, D)>;
@@ -543,6 +550,10 @@ struct RuntimeCount<true>
 {
     std::uint32_t count; ///< elements along the run-time dim: 1..the spec's size
 };
+
+/// The compile-time object of S's bound: S with no size marked run time (S itself when it marks none).
+template <const auto& S>
+inline constexpr const Spec& bound_spec = spec_object<without_runtime_size(S)>;
 
 /// t as a tensor holding `count` of its size D, of which t's spec has the bound: the same address and release. What an
 /// op returns for a Dest tensor it wrote only `count` tile rows or columns of.
@@ -685,12 +696,24 @@ constexpr auto narrow(const Tensor<S, R>& t, std::uint32_t start)
         "a view of a Dest tensor is contiguous in Dest: whole tile rows, or tile columns of a tensor one tile row tall. Not ported: a window of a Dest "
         "tensor (use tiles<N>(t, i) for a run of tiles)");
     static_assert(
-        !has_runtime_size(S),
+        S.storage == Storage::Dest || !has_runtime_size(S),
         "a view of a tensor with a run-time size: not ported. Take the tensor under its spec without the run-time size, and give the length to the view "
         "(rows_up_to / cols_up_to)");
+    static_assert(
+        !has_runtime_size(S) || is_runtime_size(S, D),
+        "a view of a Dest tensor with a run-time size is along its run-time dim. Not ported: a view across the other dim (it would keep the count)");
     static_assert(Length >= 1 && Length <= S.shape.sizes[D], "narrow: the length is from 1 to the tensor's size along the dim");
-    LLK_ASSERT(start + Length <= S.shape.sizes[D], "narrow: start + length is past the tensor's end");
-    return Tensor<narrowed_spec<S, D, Length>>(t.address + start * view_step(S, D));
+    if constexpr (has_runtime_size(S))
+    {
+        // A Dest tensor holding a count along D (an op's result, or a view with a run-time length): the view is of
+        // its bound's layout, and lies inside the tiles it holds.
+        LLK_ASSERT(start + Length <= t.count, "narrow: start + length is past the tensor's run-time count");
+    }
+    else
+    {
+        LLK_ASSERT(start + Length <= S.shape.sizes[D], "narrow: start + length is past the tensor's end");
+    }
+    return Tensor<narrowed_spec<bound_spec<S>, D, Length>>(t.address + start * view_step(S, D));
 }
 
 /// narrow with a run-time length: `length` (1..Bound) elements along D from element `start`. Bound is what every
@@ -700,15 +723,33 @@ constexpr auto narrow(const Tensor<S, R>& t, std::uint32_t start)
 template <Dim D, std::uint32_t Bound, const auto& S, class R>
 constexpr auto narrow_up_to(const Tensor<S, R>& t, std::uint32_t start, std::uint32_t length)
 {
-    static_assert(S.storage == Storage::L1, "a view with a run-time length is of an L1 tensor. Not ported: a Dest view with a run-time length");
     static_assert(D == Rows || D == Cols, "a view is of the tile grid: narrow_up_to<Rows, N> or narrow_up_to<Cols, N>");
     static_assert(
-        !has_runtime_size(S),
+        S.storage == Storage::L1 || is_dest_laid_out(S),
+        "a view of a Dest tensor is of one laid out as an op or a Dest ring lays it out (Dest's row strides, offset 0)");
+    static_assert(
+        S.storage == Storage::L1 || D == Rows || S.shape.sizes[TileY] == 1,
+        "a Dest view with a run-time length is contiguous in Dest: tile rows, or tile columns of a tensor one tile row tall. Not ported: a run-time "
+        "number of tile columns of several tile rows (a window of a Dest tensor)");
+    static_assert(
+        S.storage == Storage::Dest || !has_runtime_size(S),
         "a view of a tensor with a run-time size: not ported. Take the tensor under its spec without the run-time size, and give the length to the view "
         "(rows_up_to / cols_up_to)");
+    static_assert(
+        !has_runtime_size(S) || is_runtime_size(S, D),
+        "a view with a run-time length of a Dest tensor with a run-time size is along that size: one run-time size per tensor");
     static_assert(Bound >= 1 && Bound <= S.shape.sizes[D], "narrow_up_to: the length's bound is from 1 to the tensor's size along the dim");
-    LLK_ASSERT(length >= 1 && length <= Bound && start + length <= S.shape.sizes[D], "narrow_up_to: the run-time length is outside the view or the tensor");
-    return Tensor<runtime_size_spec<narrowed_spec<S, D, Bound>, D>>(t.address + start * tiles_per_element(S.shape, D) * tile_bytes(S), NoRelease {}, length);
+    if constexpr (has_runtime_size(S))
+    {
+        LLK_ASSERT(length >= 1 && length <= Bound && start + length <= t.count, "narrow_up_to: the run-time length is outside the view or the tensor's count");
+    }
+    else
+    {
+        LLK_ASSERT(length >= 1 && length <= Bound && start + length <= S.shape.sizes[D], "narrow_up_to: the run-time length is outside the view or the tensor");
+    }
+    // The spec is narrow<D, Bound>'s with D marked run time (a Dest view's strides are Dest's for the bound's sizes:
+    // whole tile rows, or one tile row, so its tiles step as t's do); the view holds `length`.
+    return Tensor<runtime_size_spec<narrowed_spec<bound_spec<S>, D, Bound>, D>>(t.address + start * view_step(S, D), NoRelease {}, length);
 }
 
 #pragma GCC diagnostic pop
@@ -803,8 +844,29 @@ constexpr auto tile(const Tensor<S, R>& t, std::uint32_t i);
 // on that thread until the units that thread drives (math: FPU and SFPU; pack: SFPU and packer) are idle, and returns
 // t owned as the last part is. Reading a view that one op wrote needs no rejoin (its own owner hands it over).
 //
-// Not ported: a window of a Dest tensor (tile columns of several tile rows), a Dest view with a run-time length, a
-// view of a Dest tensor with a run-time size.
+// Run-time lengths and sizes (llk-regen extension llk2.ext.dest_views_rt), by the Tensor's rule: the bound in the
+// spec, the count in the Tensor ("run-time sizes", above):
+//
+//   const auto d = llk::rows_up_to<8>(acc, r0, n);           // n (1..8) tile rows of acc from r0: the bound's spec, D's
+//                                                            // rows marked run time, holding n
+//   const auto y = llk::add(rows_up_to<8>(a, 0, n), rows_up_to<8>(b, 0, n), d);    // an op writes n tile rows of it
+//   llk::pack(llk::vec_exp(y), llk::reserve_back<runtime_rows<out_spec>>(out, n)); // and the next ones read n
+//   llk::pack(llk::tile(y, n - 1), last);                    // a view of a Dest tensor holding a count: inside the count
+//
+//   rows_up_to / cols_up_to / narrow_up_to of a Dest tensor  a view of `length` tile rows, or of `length` tile columns of
+//                                                            a tensor one tile row tall (contiguous in Dest); its spec is
+//                                                            the bound's block with that dim marked run time
+//   any view of a Dest tensor with a run-time size           along its run-time dim only (one run-time size per tensor):
+//                                                            the view is cut from the bound's layout, and its start and
+//                                                            length are checked against the count it holds (LLK_ASSERT);
+//                                                            tile / tiles<N> index the tiles it holds, which are the first
+//                                                            ones in Dest's order
+//
+// L1 is unchanged: a view of an L1 tensor with a run-time size stays refused (take it under its bound's spec).
+//
+// Not ported (each refused at compile time with its own message): a window of a Dest tensor (tile columns of several
+// tile rows), with a compile-time or a run-time length; a view of a Dest tensor with a run-time size across its other
+// dim (a second run-time size); tiles<N> of a Dest tensor with a run-time number of tile columns in several tile rows.
 
 /// The spec of a run of n tiles of a Dest tensor s, row-major: one tile row of n tiles.
 constexpr Spec dest_run(Spec s, std::uint32_t n)
@@ -826,10 +888,21 @@ constexpr auto tiles(const Tensor<S, R>& t, std::uint32_t i0)
 {
     static_assert(S.storage == Storage::Dest, "tiles<N>(t, i) is a run of tiles of a Dest tensor: for L1 use rows and cols");
     static_assert(is_dest_laid_out(S), "a view of a Dest tensor is of one laid out as an op or a Dest ring lays it out (Dest's row strides, offset 0)");
-    static_assert(!has_runtime_size(S), "a view of a Dest tensor with a run-time size: not ported");
+    static_assert(
+        !is_runtime_size(S, TileX) || S.shape.sizes[TileY] == 1,
+        "tiles<N> of a Dest tensor with a run-time number of tile columns is of one tile row. Not ported: several tile rows (the tiles it holds are "
+        "not the first ones in Dest's order)");
     static_assert(N >= 1 && N <= tile_count(S.shape), "tiles<N>: N is from 1 to the tensor's tile count");
-    LLK_ASSERT(i0 + N <= tile_count(S.shape), "tiles<N>(t, i0): i0 + N is past the tensor's last tile");
-    return Tensor<dest_run_spec<S, N>>(t.address + i0 * dest_rows_per_tile(S));
+    if constexpr (has_runtime_size(S))
+    {
+        // The tiles it holds are the first ones in Dest's order: count tile rows, or count tiles of its one tile row.
+        LLK_ASSERT(i0 + N <= t.count * (is_runtime_size(S, TileY) ? S.shape.sizes[TileX] : 1), "tiles<N>(t, i0): i0 + N is past the tensor's run-time count");
+    }
+    else
+    {
+        LLK_ASSERT(i0 + N <= tile_count(S.shape), "tiles<N>(t, i0): i0 + N is past the tensor's last tile");
+    }
+    return Tensor<dest_run_spec<bound_spec<S>, N>>(t.address + i0 * dest_rows_per_tile(S));
 }
 
 #pragma GCC diagnostic pop
