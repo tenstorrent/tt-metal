@@ -20,3 +20,28 @@ Chain (project host, detached, one stage per launch):
   Records: /home/smarton/fasth3/data/t1669/chain/yyz2-d30u08/state, post/SEC-<stage>.txt, post/QUAL-*.txt.
 
 Next step: see the last lines of this file.
+
+## State at 14:55 EST 12-09 (run 6375, after compaction 3)
+
+- Lean tests on land head ee99b3368114: `ttp checks --target origin/ltx-rt` ran checks 1-4 clean
+  (h3-host-tests.sh holds test_flash_minimax_h3.py and test_trace_release_minimax_h3.py: 828 passed, 3 skipped).
+  My own 5th command used a bare `python` without numpy (environment, not the head): for the final checks give
+  no extra command, or call `/home/smarton/fasth3/tt-metal/python_env/bin/python`.
+- Text stage launched 14:49 EST, detached: chain `chain1669-a1` (pid 3578849),
+  log `tt-project/state/runs/6375/chain1669-a1.log`, rc `.../chain1669-a1.rc`.
+  Launch line: `BOX1669=yyz2-d30u08 ARM1669=qkv INPLACE1669=1 X1669=/home/smarton/fasth3/data/t1669/land
+  SHA1669=ee99b3368114dff877ec31253a6f9300a6f0dcc7 ttp detach chain1669-a1 --idle-ok "waits on the lane lock of
+  yyz2-d30u08" -- tt-project/t1669/chain1669.sh a1`. It waits for the lane lock behind task 1652 (coordinator
+  update: 1652 first, one job per lock hold, never two of mine back to back while another FastH3 task waits).
+- Ledger entry 8755 on yyz2-d30u08 (files only). Close after clean1669.sh, or keep the leaf if the change lands.
+- Obligation o569: progress recorded 14:48 EST; next one due by 16:48 EST.
+- Job count: at most 4 (a1, e1, a2, e2). If a1 needs a second job (the to_qkv leaf is built in it, about 160 s),
+  drop e2 (first + last seeds 46 47 48) and say so.
+- Open point for step 5: MINIMAX_H3_FLASH_FACTORED is read at load (FlashLayout.from_env, line 106 of
+  pipeline_minimax_h3_flash.py), not per request. A default "for one cell" needs the layout chosen per
+  cell at load, or both cells must hold. Decide at the verdict.
+
+Exact next step on wake: read `/home/smarton/fasth3/data/t1669/post/SEC-a1.txt` and the chain log; check the qkv
+arm logged `Flash factored: ff1 0 blocks, to_qkv N blocks`; post `FIRST:` with the text rows (seconds per arm,
+load, stages); `ttp obligation progress o569`; then launch stage `e1` the same way (name chain1669-e1), later
+`a2`, `e2`, then `pic`; judge with `scatter1669.py --allow ALLOW-rule.json`.
