@@ -62,3 +62,11 @@ Next step
 - Task 1573 has arms 1c / 1d still to run; spec F's first-keyframe arm takes the rung on ltx-rt at its start.
 - Next step: write result.json with a Python script in tt-project/t1606/ (mk_result.py), validate, `tp-commit --check`,
   last `ttp note`.
+
+## 02:37 EST 12-09: update of 02:27 EST applied, result.json written (8th compaction: hand-off)
+- Table /home/smarton/fasth3/private/flash-cuts/FLASH-CUTS-1606.txt: section 9 added (row 1 state and cost; which rows touch
+  the camera slide and the darkening; 10 s text at 14.34 / 13.86 s with rung 73728 landed; row 14 K-wait relay; rung 75776 left out).
+- The darkening is the model's own (task 1605's CPU row): no owner follow-up.
+- mk_result.py patched: follow-up G (sulphur's answer on the eight off keys, then the cost by key), K-wait step in E, the two
+  defects in every spec's verdict line. Six follow-ups: A, B, D, E, F (after task 1561), G.
+- result.json written to run 6070 with mk_result.py and validated. Nothing left; this plan ran no device job.
