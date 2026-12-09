@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.didt.runner.config import ConfigError, load
+from tests.didt.runner.config import ConfigError, load, opt_value
 
 CONFIGS = Path(__file__).parents[1] / "runner_configs"
 WEEKLY = CONFIGS / "weekly.json"
@@ -95,9 +95,10 @@ def test_weekly_steps_and_fallbacks():
         "nd:sdxl-conv-vae-upsample-512",
         "nd:mcast-ack",
         "maxutil:all-devices",
+        "nd:mla-soak",
     ]
     for s in c.steps:
-        if s.runner == "pytest":
+        if s.check == "nd_report" and s.runner == "pytest":
             assert ("galaxy" in s.ids[0] or "-all]" in s.ids[0]) and not s.pin_id and not s.chip_id
             assert [(f.name, f.kind) for f in s.fallbacks] == [("throttle", "env"), ("vf_sweep", "vf_sweep")]
     throttle, sweep = c.steps[0].fallbacks
@@ -107,15 +108,23 @@ def test_weekly_steps_and_fallbacks():
     assert c.steps[3].env == {
         "TT_MESH_GRAPH_DESC_PATH": "tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto"
     }
-    ack = c.steps[-2]
+    by_key = {s.key: s for s in c.steps}
+    ack = by_key["nd:mcast-ack"]
     assert (ack.runner, ack.env, ack.timeout) == ("each_chip", {"MATMUL_ITERS": "10"}, 1800)
     (fb,) = ack.fallbacks
     assert (fb.name, fb.kind, fb.on) == ("throttle_hang", "env", ("HANG",))
     assert fb.env == {"TT_MM_THROTTLE_PERF": "5", "MATMUL_ITERS": "100"}
-    mu = c.steps[-1]
+    mu = by_key["maxutil:all-devices"]
     assert (mu.runner, mu.check, [f.name for f in mu.fallbacks]) == ("gtest", "gtest", ["util_throttle"])
     assert mu.ids == ["build/test/didt/unit_tests_didt_max_util::MeshDispatchFixture.MaxUtilWorkload_AllDevices"]
     assert mu.fallbacks[0].env == {"MAX_UTIL_FPU_UTILIZATION_PCT": "50"}
+    mla = by_key["nd:mla-soak"]
+    assert (mla.runner, mla.check, mla.fallbacks, mla.timeout) == ("pytest", "mla_determinism", [], 3600)
+    assert mla.ids == [
+        "models/demos/deepseek_v3_d_p/tests/test_mla.py::test_mla_chunked_prefill"
+        "[blackhole-sp_only-with_determinism-scalar-k2_7-deep-200k+5k-func-torus-xy-8x4]"
+    ]
+    assert opt_value(mla.opts, "--mla-determinism-reps") == "2500"
 
 
 def _sweep_cfg(**fb):
@@ -126,17 +135,6 @@ def _sweep_cfg(**fb):
     return cfg
 
 
-def _opt(opts, name):
-    """The value of --name=V or --name V in opts (the last one wins, as in argparse), or None."""
-    value = None
-    for i, o in enumerate(opts):
-        if o.startswith(name + "="):
-            value = o.split("=", 1)[1]
-        elif o == name and i + 1 < len(opts):
-            value = opts[i + 1]
-    return value
-
-
 @pytest.mark.parametrize("tier", ["daily", "install", "weekly"])
 def test_every_swept_step_checks_determinism(tier):
     # A sweep reruns the step's own opts with --sweep-iterations=<fallback's, else the step's iterations, else 1000>
@@ -144,16 +142,16 @@ def test_every_swept_step_checks_determinism(tier):
     # the check interval: either would only show up on hardware, after the first attempt failed.
     for step in load(CONFIGS / f"{tier}.json").steps:
         for fb in (f for f in step.fallbacks if f.kind == "vf_sweep"):
-            interval = _opt(step.opts, "--determinism-check-interval")
+            interval = opt_value(step.opts, "--determinism-check-interval")
             assert interval is not None and int(interval) > 0, step.key
-            iterations = fb.sweep_iterations or int(_opt(step.opts, "--didt-workload-iterations") or 1000)
+            iterations = fb.sweep_iterations or int(opt_value(step.opts, "--didt-workload-iterations") or 1000)
             assert iterations % int(interval) == 0, step.key
 
 
 def test_opt_reads_both_spellings():
-    assert _opt(["--timeout", "1800", "--x=1"], "--timeout") == "1800"
-    assert _opt(["--x=1", "--x=2"], "--x") == "2"
-    assert _opt(["--y=1"], "--x") is None
+    assert opt_value(["--timeout", "1800", "--x=1"], "--timeout") == "1800"
+    assert opt_value(["--x=1", "--x=2"], "--x") == "2"
+    assert opt_value(["--y=1"], "--x") is None
 
 
 def test_vf_sweep_force_and_budget_load(tmp_path):
@@ -340,3 +338,28 @@ def test_fallback_on_bad(tmp_path):
 
 def test_pin_id_without_colons(tmp_path):
     assert any("pin_id without '::'" in e for e in _errors(tmp_path, _with_step(pin_id="tests/didt/x.py")))
+
+
+MLA = {"check": "mla_determinism", "opts": ["--mla-determinism-reps=2500"], "fallbacks": []}
+
+
+def test_mla_determinism_step_loads(tmp_path):
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps(_with_step(**MLA)))
+    assert load(path).steps[0].check == "mla_determinism"
+
+
+@pytest.mark.parametrize(
+    "changes, error",
+    [
+        ({"opts": []}, "needs --mla-determinism-reps=<runs >= 2>"),
+        ({"opts": ["--mla-determinism-reps=1"]}, "needs --mla-determinism-reps=<runs >= 2>"),
+        ({"opts": ["--mla-determinism-reps=x"]}, "needs --mla-determinism-reps=<runs >= 2>"),
+        ({"fallbacks": ["throttle"]}, "is a gate step"),
+        ({"pin_id": "a.py::t[p]"}, "is a gate step"),
+        ({"runner": "each_chip"}, "needs the pytest runner"),
+    ],
+)
+def test_mla_determinism_step_refused(tmp_path, changes, error):
+    errors = _errors(tmp_path, _with_step(**{**MLA, **changes}))
+    assert any(error in e for e in errors), errors
