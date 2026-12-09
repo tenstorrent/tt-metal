@@ -73,10 +73,8 @@ if [ "${DRY:-0}" = 1 ]; then
     echo "cmd $HERE/../serve_engine_board.sh $NAME $PORT ${ARGS[*]}${*:+ $*}"
     exit 0
 fi
-[ -d "$HY4_MOE_STREAMS/layer0" ] || { echo "[agentx] $HY4_MOE_STREAMS/layer0 is missing (README.md, \"Files the build reads\")"; exit 2; }
-for d in "$HY4_SHARED_STREAMS" "$HY4_MTP_SHARED_STREAMS"; do
-    [ -d "$d" ] || { echo "[agentx] $d is missing (README.md, \"Files the build reads\")"; exit 2; }
-done
+# (the expert files: BoardEngine.open builds what is missing before it opens the mesh, ../prepare_on_start.py;
+# with HY4_PREPARE_EXPERTS=0 it names what is missing and ends the start)
 [ "${HY4_MLP2_PRE:-0}" = 0 ] || [ -f "$HY4_MLP2_PRE_TABLE" ] || { echo "[agentx] no $HY4_MLP2_PRE_TABLE"; exit 2; }
 mkdir -p "$OUT"
 exec "$HERE/../serve_engine_board.sh" "$NAME" "$PORT" "${ARGS[@]}" "$@"

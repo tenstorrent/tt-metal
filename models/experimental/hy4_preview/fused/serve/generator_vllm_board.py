@@ -40,8 +40,14 @@ import time
 
 from loguru import logger
 
+from models.experimental.hy4_preview.fused.serve import prepare_on_start
 from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
 from models.experimental.hy4_preview.fused.serve.generator_vllm import MODEL_ARGS_ENV, MODEL_ENV, mesh_fabric
+
+# The prepared expert files, built here when they are missing (prepare_on_start.py; HY4_PREPARE_EXPERTS=0: only
+# checked). The plugin imports this module (TTPlatform.check_and_update_config -> get_model_architecture) in vLLM's
+# front process and again in the engine process BEFORE its worker opens the mesh, whichever launcher started vLLM.
+prepare_on_start.on_import()
 
 DEFAULT_MODEL = "models.experimental.hy4_preview.fused.model.prefill_decode_model:PrefillDecodeModel"
 FRAME = 8192

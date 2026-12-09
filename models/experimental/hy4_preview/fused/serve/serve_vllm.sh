@@ -37,6 +37,8 @@
 #                       equal; HY4_VLLM_ACCEPT_HIST, HY4_VLLM_DRAFT_PASS_S, HY4_VLLM_DEAL_LOG (generator_vllm_engine.py)
 #   HY4_VLLM_MODEL, HY4_VLLM_MODEL_ARGS     the class's model factory and its keyword arguments (JSON)
 #   HY4_VLLM_MOCK=1     the simulated 32-chip mesh (TT_METAL_MOCK_CLUSTER_DESC_PATH): no board, no lock
+#   HY4_PREPARE_EXPERTS=0, HY4_PREPARE_WORKERS   the expert files are NOT built when missing (an error names
+#                       them); the processes that build them (3); prepare_on_start.py
 #   HY4_KTREE           the tt-metal worktree with the model's Python and kernels (default: this file's)
 #   HY4_KBUILD          the tt-metal BUILD for Python >= 3.11 whose python_env has vLLM and the plugin installed
 #                       (default $HY4_HOST_ROOT/hy4/kernel/tt-metal-py312)
@@ -139,6 +141,15 @@ if [ "$MOCK" = 1 ]; then
     quiet="mock mesh: no board, no lock"
 else
     unset TT_METAL_MOCK_CLUSTER_DESC_PATH
+    # The prepared expert files (prepare_on_start.py), built when missing or incomplete, on the simulated mesh and
+    # BEFORE the Galaxy lock is taken (a first start: about 30 minutes for 432 GB); HY4_PREPARE_EXPERTS=0: checked
+    # only. The model's import checks them again inside vLLM, which is what a launch without this script relies on.
+    echo "[vllm] the expert files: checked, and built where missing (log $log)"
+    if ! python -m models.experimental.hy4_preview.fused.serve.prepare_on_start >> "$log" 2>&1; then
+        echo "[vllm] the expert files are not ready; not starting (exit 2):"
+        grep "HY4_PREPARE error" -A8 "$log" | tail -9
+        exit 2
+    fi
     exec 9>"$LOCK"
     # The lock by PRIORITY (tools/galaxy_lock.sh, the lead, 2026-12-01: the kernel agent first, short jobs, then long
     # ones): a server is a long job, tier 3 (HY4_LOCK_PRIO: another tier): it takes the lock only after it has seen it

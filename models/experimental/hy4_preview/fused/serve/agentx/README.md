@@ -70,7 +70,7 @@ variable is set.
 | `HY4_SHARED_STREAMS` | `moe_shared` | every MoE layer (1 .. 77) in the shared order, gate \| up and down (`layer<N>/tp8g4`, 5.6 GB a layer, 432 GB): layers 1 .. 45 once for both programs, 46 .. 77 for the decode side | `fused/moe/prepare.py --order shared --kinds gate_up down --split tp8g4` |
 | `HY4_MTP_SHARED_STREAMS` | `moe_mtp_shared` | the draft layer's experts in the shared order (`layer78/tp8g4`, 5.6 GB) | `prepare_mtp_shared.py` here |
 | `HY4_MTP_TABLE_DIR` | `mtp` | the draft layer's token table, `mtp_token_table_bf16.v2.pt` (1.48 GB), with a stamp of the embedding and the layer it was made from | the build itself: made from the checkpoint when the file is missing or its stamp is another (33 s in the one log of it) |
-| `HY4_MLP2_PRE_TABLE` | `pre_table.pt` here | the pick counts behind `HY4_MLP2_PRE=6` (81 KB) | `pre_table.py` here |
+| `HY4_MLP2_PRE_TABLE` | `pre_table.pt` here | the pick counts behind `HY4_MLP2_PRE=6` (81 KB); with the variable unset and `HY4_MLP2_PRE` on, the model reads `pre_table.pt` here itself (`layer_mlp/program.py` `PRE_TABLE`) | `pre_table.py` here |
 | `PREFILL_TTNN_CACHE` | `$HY4_HOST_ROOT/hy4/prefill-cache/weights` | the prefill stack's converted weights (`hy4_preview_bh_32dev/8x4_tp32` under it, 446 GB). The stack's MTP level (`HY4_PROMPT_ENTRIES=1`) keeps its own files BESIDE that root, in `hy4_mtp_ttnn_cache_mlafmt2` of the root's parent (0.15 GB; `TT_GLM53_MTP_TTNN_CACHE` names another place): "The prefill stack's two caches" below | the prefill stack, at its first build |
 
 Not read by this form, although older launchers set them: `HY4_DECODE_WEIGHT_CACHE` (the cache of the earlier
@@ -79,6 +79,34 @@ other container: a model WITHOUT shared layers reads them).
 
 The shared-order files of the draft layer are what a model with `draft_steps` and shared layers cannot be built
 without ("Making the expert files" has the command).
+
+### The expert files are built at the start when they are missing
+`../prepare_on_start.py` checks the three expert variables above before any process opens the mesh, and builds
+from the checkpoint whatever is missing or incomplete; then the build goes on as before. It runs in
+`serve_vllm.sh` before the Galaxy lock is taken, at the import of `generator_vllm_board.py` (the class the plugin
+loads: vLLM's front process and its engine process import it before the plugin's worker opens the mesh, so a
+launch of `vllm serve` by another launcher, tt-inference-server's included, goes through it), and in
+`BoardEngine.open` (the standalone server of `serve_r30.sh`). It builds what the model's arguments read
+(`HY4_VLLM_MODEL_ARGS`, or the engine's): layer 0, and with shared layers every MoE layer and, with drafts, the draft
+layer. A variable that is not set is not looked at; nothing is done on the simulated mesh.
+
+| switch | default | what |
+|---|---|---|
+| `HY4_PREPARE_EXPERTS` | `1` | `0`: never build; a missing or incomplete layer ends the start with an error that names the variables, the paths, the layers and the commands below |
+| `HY4_PREPARE_WORKERS` | `3` | layers built at once, one process each (on the simulated mesh) |
+
+- Complete: a layer's directory (`layer<N>/tp32` or `layer<N>/tp8g4`) has its manifest with this tree's container
+  stamp, all 64 tensor files, one size for the files of a kind, and sizes that add up to the manifest's bytes. A
+  directory the launcher created empty, tensors without a manifest (an interrupted run of the tools), a file cut
+  short: incomplete, built again. Another container's stamp: built again.
+- A layer is built under `<root>/.hy4-prepare/` and moved into place file by file, the manifest last (an older one
+  removed first), so an interrupted start leaves nothing that reads as complete; the next start builds the rest.
+- A lock file in each root it writes (`.hy4-prepare.lock`): a second start waits, then finds the files complete.
+  The free space of the root and the checkpoint (`HY4_HF_MODEL`) are checked before anything is built.
+- The server's log has a line a layer ("HY4_PREPARE ... layer N ... in S s"). All 79 layer directories (438 GB,
+  into an empty root on a local NVMe disk, off the board): 2,028 s with three processes, 42 to 85 s a layer, 65 GiB
+  of memory at the peak for the three; every tensor file equal in every byte to the files the runs of record
+  loaded. With every file complete the check took 2 to 6 s (a stat of about 5,000 files on a network disk).
 
 `HY4_PROMPT_ENTRIES=1` (in `r30.env`) is a switch, not a file: the prefill stack also writes the draft layer's
 entries of a prompt, so drafts are right from the first decode pass behind a prefill. It changes what the prefill
@@ -127,14 +155,11 @@ holds the times). The other 76 layers of the shared order were made on 2026-11-2
 layer a call (the logs above); `$(seq 1 77)` in ONE call, as written here, was not run.
 
 ### When a file is missing
-- `$HY4_MOE_STREAMS/layer0`, `$HY4_SHARED_STREAMS` or `$HY4_MTP_SHARED_STREAMS` is not a directory: `serve_r30.sh`
-  names it and exits with status 2 before the server is started. With `HY4_MLP2_PRE` on and no file at
-  `HY4_MLP2_PRE_TABLE` it does the same.
-- The script looks at the directories, not into them. A layer that is missing inside one, or files of another
-  container, end the build with the assertion of the stamp (`<directory> holds another ... container than this
-  run reads`).
-- A launch that does not go through `serve_r30.sh` has none of these checks: there the pre-fetch table's absence is
-  `torch.load`'s FileNotFoundError inside the build.
+- An expert file: built at the start (above); with `HY4_PREPARE_EXPERTS=0` the start ends with an error that
+  names what is missing.
+- With `HY4_MLP2_PRE` on and no file at `HY4_MLP2_PRE_TABLE`: `serve_r30.sh` names it and exits with status 2
+  before the server is started. A launch that does not go through `serve_r30.sh` ends in `torch.load`'s
+  FileNotFoundError inside the build; with the variable unset the model reads `pre_table.pt` here.
 - No token table, or one of another checkpoint: the build makes it (the table above) and says why the kept file was
   not used; `HY4_MTP_TABLE_DIR` has to be writable then.
 - Nothing under `PREFILL_TTNN_CACHE`: the next section.
@@ -174,7 +199,7 @@ its TT cache directory:
 | `HY4_MOE_STREAMS` | `weights/moe` |
 | `HY4_SHARED_STREAMS` | `weights/moe_shared` |
 | `HY4_MTP_SHARED_STREAMS` | `weights/moe_mtp_shared` |
-| `HY4_MLP2_PRE_TABLE` | `weights/mlp2/popular.pt` (a copy of `pre_table.pt`) |
+| `HY4_MLP2_PRE_TABLE` | not set: the model reads `pre_table.pt` of the image's tree |
 | `HY4_MTP_TABLE_DIR` | `weights/mtp` |
 | `PREFILL_TTNN_CACHE` | `prefill-cache/weights` |
 | `TT_METAL_CACHE` | `kernel-cache` |

@@ -109,7 +109,9 @@ class BoardEngine:
     def open(cls, **kwargs) -> "BoardEngine":
         """Open the mesh and build the model (PrefillDecodeModel.open's arguments; pool_frames defaults to "auto")."""
         from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
+        from models.experimental.hy4_preview.fused.serve import prepare_on_start
 
+        prepare_on_start.ensure(kwargs)  # (the expert files, built when missing, before the mesh is opened)
         return cls._built(PrefillDecodeModel.open, kwargs)
 
     @classmethod
