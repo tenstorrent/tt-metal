@@ -325,3 +325,4 @@ Exact next step (a later run):
   start-picture clip where Flash moves it; a low-res first forward moves it on Flash): both point at Flash's few-step
   take, not only at rounding.
 - Left: clean f201 (rm the task folder, close ledger entries 8538, 8549), obligations receipt, result.json (done).
+- 05:47 EST: f201 folder removed, ledger entries 8538 and 8549 closed; result.json of run 6187 written (status done, op-setting not run by the stop condition; follow-up proposal: the op-by-op dump with the fp32 arm on, needs a written go). Nothing left to do in this task.
