@@ -8,7 +8,7 @@
 # Exit 0 DRY_OK, 1 DRY_FAIL, 75 not now (a guard refused). Start: ttp detach dry1476 --idle-ok "..." -- <this>
 set -u
 ROOT=/home/smarton/fasth3/tt-metal
-BOX=yyz2-d26u02
+BOX=${1:-yyz2-d26u02}  # task 1551: the spill host as an argument (yyz2-c31u02)
 ST=/mnt/raid/smarton/fasth3-checks
 RC=4,5,36-41
 CH='"${FASTH3_CHECKS:-/home/smarton/fasth3/tt-metal/tt-project/harness/checks}"'
