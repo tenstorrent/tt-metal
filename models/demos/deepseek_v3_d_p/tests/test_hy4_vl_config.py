@@ -13,8 +13,11 @@ import os
 from pathlib import Path
 
 import pytest
+import torch
+from safetensors import safe_open
 
-from models.demos.deepseek_v3_d_p.reference.hy4.config import Hy4RefConfig
+from models.demos.deepseek_v3_d_p.reference.hy4.config import Hy4RefConfig, tiny_random_config
+from models.demos.deepseek_v3_d_p.reference.hy4.golden import GoldenTraceWriter
 from models.demos.deepseek_v3_d_p.reference.hy4_config import Hy4Config, validate_hy4_config_dict
 from models.demos.deepseek_v3_d_p.reference.hy4_vl_config import (
     Hy4VLTextConfig,
@@ -244,3 +247,27 @@ def test_real_preview_config_json_is_refused_and_still_valid_for_the_preview(exp
     with expect_error(ValueError, "Hy4-preview config.json"):
         validate_hy4_vl_config_dict(raw)
     assert validate_hy4_config_dict(raw) == []
+
+
+def test_reference_config_from_hy4_vl():
+    """The streaming reference's config from Hy4's config.json: the official low-rank norm eps, no MTP layer."""
+    cfg = Hy4RefConfig.from_any(_hy4())
+    assert cfg.model_family == "hy4" and cfg.num_nextn_predict_layers == 0
+    assert cfg.low_rank_norm_eps == cfg.rms_norm_eps == 1e-5  # modeling_hy_v4_vl.py:299-300
+    assert cfg.mrope_section == (12, 10, 10)
+    preview = Hy4RefConfig.from_any(_preview_text())
+    assert preview.model_family == "hy4_preview" and preview.low_rank_norm_eps == 1e-6  # the preview path unchanged
+
+
+def test_golden_files_carry_the_stamp(tmp_path):
+    cfg = tiny_random_config()
+    stamp = {"checkpoint": {"repo_id": "tencent/Hy4", "revision": "d5189e504c"}, "reference": {"rope_pairing": "x"}}
+    w = GoldenTraceWriter(tmp_path, cfg, list(range(8)), stamp=stamp)
+    w.on_layer(0, kvpe=torch.zeros(8, cfg.kvpe_dim), index_k=torch.zeros(8, cfg.index_head_dim), topk=torch.zeros(8, 4))
+    w.on_final(logits=torch.zeros(cfg.vocab_size), position=7)
+    files = sorted(tmp_path.rglob("*.safetensors"))
+    assert len(files) == 4
+    for f in files:
+        with safe_open(str(f), framework="pt") as h:
+            assert json.loads(h.metadata()["hy4_golden_stamp"]) == stamp, f
+    assert json.loads((tmp_path / "metadata.json").read_text())["stamp"] == stamp

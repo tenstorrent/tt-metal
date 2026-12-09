@@ -84,11 +84,11 @@ def _shard_name(a: int, b: int) -> str:
     return f"rows_{a:08d}_{b:08d}.safetensors"
 
 
-def _write_rows(root: Path, key: str, t: torch.Tensor, rows_per_shard: int) -> None:
+def _write_rows(root: Path, key: str, t: torch.Tensor, rows_per_shard: int, metadata: dict | None = None) -> None:
     root.mkdir(parents=True, exist_ok=True)
     for a in range(0, t.shape[0], rows_per_shard):
         b = min(a + rows_per_shard, t.shape[0])
-        save_file({key: t[a:b].contiguous()}, str(root / _shard_name(a, b)))
+        save_file({key: t[a:b].contiguous()}, str(root / _shard_name(a, b)), metadata=metadata)
 
 
 class GoldenTraceWriter:
@@ -110,6 +110,7 @@ class GoldenTraceWriter:
         save_topk: bool = True,
         extra_metadata: dict | None = None,
         rope_pairing: str = "interleaved",
+        stamp: dict | None = None,
     ):
         if index_k_frame not in ("device", "hf"):
             raise ValueError(f"index_k_frame must be 'device' or 'hf', got {index_k_frame!r}")
@@ -121,11 +122,15 @@ class GoldenTraceWriter:
         self.kv_dtype = kv_dtype
         self.index_k_frame = index_k_frame
         self.save_topk = save_topk
+        # The checkpoint and reference settings, in metadata.json and in every safetensors file's header (#68937): a
+        # trace of one checkpoint is never taken for another's. Without it (older callers) the files carry none.
+        self.stamp = stamp
+        self.file_metadata = {"hy4_golden_stamp": json.dumps(stamp, sort_keys=True)} if stamp else None
         ids = [int(t) for t in torch.as_tensor(token_ids).flatten().tolist()]
         self.meta = {
             "format": TRACE_FORMAT,
-            "model": "hy4_preview",
-            "model_type": "hy_v4",
+            "model": getattr(cfg, "model_family", "hy4_preview"),
+            "model_type": "hy_v4_vl" if getattr(cfg, "model_family", "hy4_preview") == "hy4" else "hy_v4",
             "token_ids": ids,
             "n_prompt_tokens": len(ids),
             "num_layers": cfg.num_hidden_layers,
@@ -151,6 +156,7 @@ class GoldenTraceWriter:
             },
             "layers_written": [],
             "complete": False,
+            **({"stamp": stamp} if stamp else {}),
             **(extra_metadata or {}),
         }
         self._flush_meta()
@@ -164,7 +170,13 @@ class GoldenTraceWriter:
         cfg = self.cfg
         assert kvpe.shape[-1] == cfg.kvpe_dim, f"layer {layer}: KVPE width {kvpe.shape[-1]} != {cfg.kvpe_dim}"
         key = f"kv_post_transform_layer_{layer}"
-        _write_rows(self.out / "kv_cache" / f"layer_{layer}", key, kvpe.to(self.kv_dtype), self.rows_per_shard)
+        _write_rows(
+            self.out / "kv_cache" / f"layer_{layer}",
+            key,
+            kvpe.to(self.kv_dtype),
+            self.rows_per_shard,
+            self.file_metadata,
+        )
         if index_k is not None:
             k = (
                 index_k_hf_to_device(index_k, cfg.qk_rope_head_dim, self.rope_pairing)
@@ -172,17 +184,19 @@ class GoldenTraceWriter:
                 else index_k
             )
             key = f"indexer_k_layer_{layer}"
-            _write_rows(self.out / "dsa" / key, key, k.to(self.kv_dtype), self.rows_per_shard)
+            _write_rows(self.out / "dsa" / key, key, k.to(self.kv_dtype), self.rows_per_shard, self.file_metadata)
         if topk is not None and self.save_topk:
             key = f"dsa_topk_indices_layer_{layer}"
-            _write_rows(self.out / "dsa" / key, key, topk.to(torch.int32), self.rows_per_shard)
+            _write_rows(self.out / "dsa" / key, key, topk.to(torch.int32), self.rows_per_shard, self.file_metadata)
         self.meta["layers_written"].append(layer)
         self._flush_meta()
 
     def on_final(self, *, logits: torch.Tensor, position: int) -> None:
         (self.out / "final").mkdir(exist_ok=True)
         save_file(
-            {"logits_last": logits.to(torch.float32).contiguous()}, str(self.out / "final" / "logits_last.safetensors")
+            {"logits_last": logits.to(torch.float32).contiguous()},
+            str(self.out / "final" / "logits_last.safetensors"),
+            metadata=self.file_metadata,
         )
         self.meta["next_token_id"] = int(logits.argmax().item())
         self.meta["next_token_position"] = int(position)
