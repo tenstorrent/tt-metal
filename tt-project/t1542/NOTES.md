@@ -297,3 +297,50 @@ Wait check (unchanged): `tt-project/harness/bin/ttp detach --check tt-project/st
 Next step at the wake: as in the 00:54 EST section (`started/fetched`: steps 2 and 3, the framing update with
 `read1542.py`, the reply to sulphur ab375718822603d0, box folder removed with the undo of ledger entry 8476 and
 the entry closed, o569 receipt; `FAILED`/`DEADLINE`: read the marker and the logs first).
+
+## State (2026-12-09 11:15 EST, run 6318): the clip is read; result and conclusion
+
+The render ended on yyz2-c21u08 and is fetched whole: `/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/` (`frames/0000.png`
+to `0242.png`, `authors-export.mp4` with sound, `forward00.pt` to `forward03.pt` with x, xa, timestep, v, va of each
+forward, `final-latent-video.pt`, `layout.pt`, `record.json`, `run.log`). No `cpu.mp4`: the box has no ffmpeg.
+
+Read with `read1542.py` (off = mean of Y - (0.859 P + 16) less a 16 px border, over 0.859; full-range levels under the
+first picture) and `cmp1542.py` (new; output in `/home/smarton/fasth3/data/t1542/CMP-ours-authors.txt`):
+
+| clip | f0 | f1 | f2 | f4 | f8 | f24 | f120 | f242 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| authors' code, our anchored layout, CPU fp32, same noise | -2.93 | -4.11 | -4.69 | -5.75 | -11.19 | -36.26 | -44.78 | -3.12 |
+| ours lxr-fl (device, task #1524, job 194) | -3.63 | -4.58 | -5.68 | -7.90 | -14.53 | -40.15 | -41.26 | -3.73 |
+| ours minus authors' | -0.70 | -0.47 | -0.99 | -2.15 | -3.34 | -3.89 | +3.52 | -0.61 |
+
+- By the rule written before the clip was opened (within 2 levels at frames 0, 8 and 24): frame 0 passes (0.70), frames 8
+  and 24 miss it (3.34 and 3.89). By the letter: "ours falls more" at frames 8 and 24.
+- In substance: the fall is in the authors' code too, same recipe and noise: -36.3 of our -40.2 at frame 24, and in the
+  middle the authors' clip is 3.5 levels darker than ours. The 3 levels at frame 0 are the authors' too (-2.9 against
+  -3.6). So the darkening after frame 0 with references is the recipe's own (LightX2V ref2v v1.0, 4 forwards, first + last
+  pictures as anchored references), not a loss in `_call_ref2va`. HyperFlow on the same route does not have it on the
+  device (task #1524: hfr-fl -3.1, -4.3, -5.0, -5.7, flat at -5.8).
+- Mean luma every 8th frame: the authors' falls until about frame 40 (126 117 104 92 86 85 84 ...), ours falls faster and
+  stops higher (125 114 100 88 87 89 88 ...).
+- Framing (sheet `/home/smarton/fasth3/data/t1542/sheet-authors-hybrid-ours-lxr-fl.png`, frames 0, 47, 120, 200, 242):
+  the authors' clip keeps the pictures' wide framing all through (darker and greyer in the middle, the characters move,
+  no push-in). Ours pushes in to a close two-shot at frames 47 and 120 and is back at 200. PSNR against the nearer picture
+  (RGB): authors' 13.81 dB at frame 47 and 13.84 dB at frame 120; ours 10.71 dB and 10.90 dB. The push-in is ours only.
+- Inputs equal: position ids of the box's layout equal our tree's by tensor (max difference 0; the token tags differ
+  only in 268 text rows, where `tree1542.py` passed zeros for the text tags and the box had the encoder's real tags), noise
+  shas equal the device arm's, our clean picture rows against the reference's forward-1 input PCC 0.99994 and 0.99995.
+- Latents: final latent PCC per latent frame 0.9998 at frame 0, 0.94 at 4, 0.74 at 8, about 0.5 to 0.6 in frames 12 to
+  42, 0.95 at 54, 0.9985 at 71. Frame against frame (RGB PSNR): 40.1 dB at frame 0, 23.1 at 8, 15.8 at 24, 12.7 to 13.4
+  in frames 47 to 144, 22.0 at 200, 40.7 at 242.
+- Which forward: the device arm of task #1524 kept only its final rows, so the first forward at which ours leaves the
+  reference cannot be read from records, and this task runs no device job. What the reference's own states say: its
+  clean-latent prediction after forward 1 (x + sigma v) already has PCC 0.929 with its final latent in latent frames 12
+  to 42 (0.984 after forward 2, 0.997 after 3); ours has 0.49 with that forward-1 prediction and 0.55 with the final. So
+  the middle of the clip is decided in forward 1, and ours most likely leaves there (not proven).
+
+Left for follow-ups (in the hand-off): (a) one device job of arm lxr-fl that dumps the encoder output and x and v of
+each forward, compared per forward and latent frame with `forward00.pt` to `forward03.pt`; then the code change where it
+points. (b) a CPU reference of HyperFlow on the references transformer, only if (a) leaves it open (about 17 h of CPU).
+
+Done in this run besides: the reply to sulphur (`ttp note --reply ab375718822603d0`), the box folder removed and ledger
+entry 8476 closed, obligation o569 progress and receipt.
