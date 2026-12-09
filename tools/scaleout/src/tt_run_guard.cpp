@@ -45,7 +45,6 @@
 #include <cstdio>
 #include <cstring>
 #include <glob.h>
-#include <mutex>
 #include <poll.h>
 #include <set>
 #include <sstream>
@@ -59,11 +58,8 @@ namespace tt::scaleout {
 namespace {
 
 // The guard has two producers: PMIx reports and its startup deadline. Keep each JSON line together.
-void write_guard_report(const std::string& report) {
-    static std::mutex mutex;
-    std::lock_guard lock(mutex);
-    std::fputs(report.c_str(), stdout);
-    std::fputc('\n', stdout);
+void write_guard_report(const char* report) {
+    std::fprintf(stdout, "%s\n", report);
     std::fflush(stdout);
 }
 
@@ -122,17 +118,8 @@ std::string tool_uri(pid_t pid) {
     if (globbed == 0) {
         for (size_t i = 0; i < found.gl_pathc && uri.empty(); ++i) {
             const std::string file = found.gl_pathv[i];
-            if (!is_owned_rendezvous_path(file.substr(0, file.rfind('/')).c_str()) ||
-                !is_owned_rendezvous_path(file.c_str())) {
-                continue;
-            }
-            if (FILE* f = std::fopen(found.gl_pathv[i], "r")) {
-                char line[1024] = {};
-                if (std::fgets(line, sizeof line, f) != nullptr) {
-                    uri = line;
-                    uri.erase(uri.find_last_not_of(" \r\n") + 1);
-                }
-                std::fclose(f);
+            if (is_owned_rendezvous_path(file.substr(0, file.rfind('/')).c_str())) {
+                uri = read_tool_uri(file);
             }
         }
     }
@@ -183,28 +170,6 @@ std::string stop_ranks(const char* helper, pid_t launcher) {
 }
 
 #ifdef TT_RUN_RANK_HAS_PMIX
-// Each wrapper's report ("tt.report", a JSON object: a failed rank or a failed host check), one line on this guard's
-// stdout, which tt-run reads (ttrun.py RankReport).
-void relay_report(
-    size_t,
-    pmix_status_t,
-    const pmix_proc_t*,
-    pmix_info_t info[],
-    size_t ninfo,
-    pmix_info_t*,
-    size_t,
-    pmix_event_notification_cbfunc_fn_t done,
-    void* cbdata) {
-    for (size_t i = 0; i < ninfo; ++i) {
-        if (std::strcmp(info[i].key, "tt.report") == 0 && info[i].value.type == PMIX_STRING) {
-            write_guard_report(info[i].value.data.string);
-        }
-    }
-    if (done != nullptr) {
-        done(PMIX_EVENT_ACTION_COMPLETE, nullptr, 0, nullptr, nullptr, cbdata);
-    }
-}
-
 // Attach to the launcher's PMIx server as a tool and relay the wrappers' reports for as long as this guard runs.
 void relay_reports(pid_t launcher) {
     const auto uri = wait_for_tool_uri(launcher);
@@ -214,8 +179,7 @@ void relay_reports(pid_t launcher) {
     char nspace[PMIX_MAX_NSLEN + 1];
     std::snprintf(nspace, sizeof nspace, "tt-run-guard.%d", static_cast<int>(::getpid()));
     if (connect_pmix_tool(nspace, uri.c_str()) == PMIX_SUCCESS) {
-        pmix_status_t code = kPeerEvent;
-        (void)PMIx_Register_event_handler(&code, 1, nullptr, 0, relay_report, nullptr, nullptr);
+        (void)subscribe_rank_events<kReportPayload, write_guard_report>();
     }
 }
 #endif
@@ -251,13 +215,10 @@ int signal_job(int argc, char** argv) {
     }
 
     // No targets: every rank of the job this prterun runs.
-    pmix_info_t directive;
-    PMIX_INFO_LOAD(&directive, PMIX_JOB_CTRL_SIGNAL, &signum, PMIX_INT32);
-    rc = PMIx_Job_control(nullptr, 0, &directive, 1, nullptr, nullptr);
+    rc = signal_ranks(signum);
     if (rc != PMIX_SUCCESS) {
         std::fprintf(stderr, "tt-run-guard: PMIx_Job_control(signal %d): %s\n", signum, PMIx_Error_string(rc));
     }
-    PMIX_INFO_DESTRUCT(&directive);
     PMIx_tool_finalize();
     return rc == PMIX_SUCCESS ? 0 : 1;
 #endif
@@ -325,12 +286,20 @@ int guard(int argc, char** argv) {
         const bool waiting_for_programs = ranks_up < rank_hosts.size();
         if (waiting_for_programs || !mpi_init_pending.empty()) {
             const double remaining = launch_timeout - std::chrono::duration<double>(Clock::now() - started_at).count();
-            if (remaining <= 0 && waiting_for_programs) {
-                std::string missing;
+            if (remaining <= 0) {
+                RankReport timeout{
+                    waiting_for_programs ? RankReportCode::LAUNCH_TIMEOUT : RankReportCode::MPI_INIT_TIMEOUT,
+                    host_name(),
+                    {},
+                    -1,
+                    242};
                 std::string up;
                 for (size_t rank = 0; rank < rank_hosts.size(); ++rank) {
-                    const std::string& host = rank_hosts[rank];
-                    std::string& list = host.empty() ? missing : up;
+                    const auto& host = rank_hosts[rank];
+                    if (!waiting_for_programs && !mpi_init_pending.contains(rank)) {
+                        continue;
+                    }
+                    auto& list = waiting_for_programs && !host.empty() ? up : timeout.detail;
                     if (!list.empty()) {
                         list += ", ";
                     }
@@ -340,27 +309,18 @@ int guard(int argc, char** argv) {
                     }
                 }
                 std::ostringstream message;
-                message << (rank_hosts.size() - ranks_up) << " of " << rank_hosts.size()
-                        << " ranks never started within --launch-timeout " << launch_timeout << " s (ranks " << missing
-                        << "; started: " << (up.empty() ? "none" : up)
+                if (waiting_for_programs) {
+                    message
+                        << (rank_hosts.size() - ranks_up) << " of " << rank_hosts.size()
+                        << " ranks never started within --launch-timeout " << launch_timeout << " s (ranks "
+                        << timeout.detail << "; started: " << (up.empty() ? "none" : up)
                         << "): a host's daemon did not complete the launch, or the program could not be started there";
-                write_guard_report(encode_rank_report(
-                    {RankReportCode::LAUNCH_TIMEOUT, host_name(), missing, -1, 242, 0, message.str()}));
-                rank_hosts.clear();
-                mpi_init_pending.clear();
-            } else if (remaining <= 0) {
-                std::string blocked;
-                for (const auto rank : mpi_init_pending) {
-                    if (!blocked.empty()) {
-                        blocked += ", ";
-                    }
-                    blocked += std::to_string(rank) + " on " + rank_hosts[rank];
+                } else {
+                    message << "MPI_Init_thread did not finish within --launch-timeout " << launch_timeout
+                            << " s (ranks " << timeout.detail << ")";
                 }
-                std::ostringstream message;
-                message << "MPI_Init_thread did not finish within --launch-timeout " << launch_timeout << " s (ranks "
-                        << blocked << ")";
-                write_guard_report(encode_rank_report(
-                    {RankReportCode::MPI_INIT_TIMEOUT, host_name(), blocked, -1, 242, 0, message.str()}));
+                timeout.message = message.str();
+                write_guard_report(encode_rank_report(timeout).c_str());
                 rank_hosts.clear();
                 mpi_init_pending.clear();
             } else {
@@ -404,7 +364,7 @@ int guard(int argc, char** argv) {
                         }
                     }
                 }
-                write_guard_report(line);
+                write_guard_report(line.c_str());
             }
             said.erase(0, begin);
             continue;
