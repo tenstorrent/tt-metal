@@ -1276,15 +1276,12 @@ static void sdpa_inner_loop_step(
         // q_subblock 0: drain last row's sub_exp in-place + first QKT@V matmul
         {
             MaybeDeviceZoneScopedN(profiling_enabled, "Softmax(Q@KT)@V");
-            const uint32_t matmul_inner = actual_sbw;
-
             // sub_exp_block_bcast_cols softmaxes the last Q row in place, one column-subblock at a
             // time. The PACK->UNPACK barrier after it makes those in-place pack writes visible to
             // the V-matmul unpack whenever its first row group overlaps the in-place writes.
 
             if constexpr (!kt_inplace_v) {
-                // Split-drain (common, materialized-V path): interleave each column-subblock's
-                // sub_exp with its partial V matmul; partial products accumulate across kt_sub via L1.
+                // One V matmul over the chunk, as other row groups.
                 for (uint32_t kt_sub = 0; kt_sub < kt_num_full_subblocks; ++kt_sub) {
                     sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
                         cb_qkt_im,
@@ -1295,58 +1292,48 @@ static void sdpa_inner_loop_step(
                         kt_sub * actual_sbw,
                         qkt_subblock_h,
                         actual_sbw);
+                }
+                if constexpr (qktv_first_group_reads_inplace_row) {
+                    // PACK half only; SEMGET head-of-line-blocks the unpack thread, so the
+                    // UNPACK half waits just before the matmul instead of stalling the setup
+                    // below, none of which reads cb_qkt_im tile data.
+                    PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                }
+                CircularBuffer(cb_qkt_im).wait_front(qktv_in0_wait_tiles);
+                CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
+
+                {
+                    MaybeDeviceZoneScopedN(profiling_enabled, "QKT@V MM+Pack");
+                    uint32_t v_index_offset = 0;
+                    sdpa_maybe_reconfig_data_format<cb_normalized_out, cb_v_in, cb_normalized_out, cb_qkt_im>(
+                        out_cb, out_cb);
+                    // cb_qkt_im rows are laid out at KT_stride even when active_Sk is narrower. Keep
+                    // unpack init on the physical stride; inner_dim below still limits how many V rows
+                    // are multiplied.
+                    sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, qktv_h, KT_stride);
+                    configure_row_pack_width(out_cb, qktv_subblock_w);
                     if constexpr (qktv_first_group_reads_inplace_row) {
-                        // PACK half only; SEMGET head-of-line-blocks the unpack thread, so the
-                        // UNPACK half waits just before the matmul instead of stalling the setup
-                        // below, none of which reads cb_qkt_im tile data.
-                        PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                        // UNPACK half of the rendezvous posted above.
+                        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+                        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
                     }
-                    if (kt_sub == 0) {
-                        CircularBuffer(cb_qkt_im).wait_front(qktv_in0_wait_tiles);
-                        CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
+                    for (uint32_t v_subblock = 0; v_subblock < qktv_v_num_subblocks; ++v_subblock) {
+                        blocked_matmul_and_pack<false, vDHt, vDHt>(
+                            cb_qkt_im,
+                            cb_v_in,
+                            out_cb,
+                            qktv_in0_index_offset,
+                            v_index_offset,
+                            0,
+                            v_subblock * qktv_subblock_w,
+                            qktv_subblock_w,
+                            qktv_h,
+                            active_Sk,
+                            KT_stride,
+                            /*skip_pack_configure=*/true);
+                        v_index_offset += qktv_subblock_w;
                     }
-                    if (kt_sub > 0) {
-                        PACK((llk_pack_reconfig_l1_acc(1)));
-                    }
-
-                    {
-                        MaybeDeviceZoneScopedN(profiling_enabled, "QKT@V MM+Pack");
-                        uint32_t v_index_offset = 0;
-                        sdpa_maybe_reconfig_data_format<cb_normalized_out, cb_v_in, cb_normalized_out, cb_qkt_im>(
-                            out_cb, out_cb);
-                        // cb_qkt_im rows are laid out at KT_stride even when this kt_sub only consumes a
-                        // narrower logical width. Keep unpack init on the physical stride; inner_dim below
-                        // still limits how many V rows are multiplied.
-                        sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, qktv_h, KT_stride);
-                        configure_row_pack_width(out_cb, qktv_subblock_w);
-                        if constexpr (qktv_first_group_reads_inplace_row) {
-                            // UNPACK half of the rendezvous posted above.
-                            UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-                            UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
-                        }
-                        for (uint32_t v_subblock = 0; v_subblock < qktv_v_num_subblocks; ++v_subblock) {
-                            const uint32_t qktv_in1_index = kt_sub * matmul_inner * vDHt + v_index_offset;
-                            blocked_matmul_and_pack<false, vDHt, vDHt>(
-                                cb_qkt_im,
-                                cb_v_in,
-                                out_cb,
-                                qktv_in0_index_offset + kt_sub * matmul_inner,
-                                qktv_in1_index,
-                                0,
-                                v_subblock * qktv_subblock_w,
-                                qktv_subblock_w,
-                                qktv_h,
-                                matmul_inner,
-                                KT_stride,
-                                /*skip_pack_configure=*/true);
-                            v_index_offset += qktv_subblock_w;
-                        }
-                        sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
-                    }
-
-                    if (kt_sub > 0) {
-                        PACK((llk_pack_reconfig_l1_acc(0)));
-                    }
+                    sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
                 }
             } else {
                 // In-place latent-V: software-pipelined split drain. The exp of column block kt+1
