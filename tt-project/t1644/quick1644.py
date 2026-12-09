@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""quick1644.py CELL BASIS OUTDIR: a first read of one cell's clips, beside the rule-file rows (it replaces none).
+"""quick1644.py CELL BASIS OUTDIR [SEEDS, e.g. 44,42,43,45]: a first read of one cell's clips, beside the rule-file rows (it replaces none).
 BASIS mp4 = the driver's own mp4s (there right after the render); raw = the raw exports the measures script writes.
 Per seed (44 from task 1622; 42 and 43 from this task) and arm (off = table floor 0, on = as served):
   valid   bucket, buckets_seen, start-noise sha256 (video), call_s, export_s from the clip record
@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 cell, basis, out = sys.argv[1], sys.argv[2], sys.argv[3]
 assert basis in ("mp4", "raw")
+SEEDS = tuple(int(x) for x in sys.argv[4].split(",")) if len(sys.argv) > 4 else (44, 42, 43)
 size = cell.split("-", 1)[1]; W, H = (int(x) for x in size.split("x"))
 NF = {"fl10": 243, "fl15": 362}[cell.split("-")[0]]
 WANT = {"fl10": {"on": 77824, "off": 82688}, "fl15": {"on": 113664, "off": 120320}}[cell.split("-")[0]]
@@ -43,7 +44,7 @@ def grab(clip, idx, vf, pix, fsize):
 
 res = {"cell": cell, "basis": basis, "frames": NF, "luma_at": LUMA_AT, "sheet_at": SHEET_AT, "clips": {}, "missing": []}
 font = ImageFont.truetype(FONT, 16)
-for seed in (44, 42, 43):
+for seed in SEEDS:
     rows = []
     for arm in ("off", "on"):
         js, clip = paths(seed, arm)
@@ -80,13 +81,13 @@ for seed in (44, 42, 43):
 json.dump(res, open(f"{out}/quick.json", "w"), indent=1)
 with open(f"{out}/QUICK.txt", "w") as f:
     f.write(f"QUICK read, task 1644, cell {cell}, basis {basis} ({'the driver mp4s' if basis == 'mp4' else 'the raw exports'}); not a rule-file row.\n")
-    f.write(f"{'seed arm':9} {'rung':>7} {'valid':>6} {'kept_50':>8} {'kept_100':>8} {'kept_min':>8} {'call_s':>7}  luma at {LUMA_AT}\n")
-    for seed in (44, 42, 43):
+    f.write(f"{'seed arm':9} {'rung':>7} {'valid':>6} {'kept_50':>8} {'kept_100':>8} {'kept_min':>8} {'call_s':>7} {'load1':>6}  luma at {LUMA_AT}\n")
+    for seed in SEEDS:
         for arm in ("off", "on"):
             r = res["clips"].get(f"s{seed}-{arm}")
             if not r:
                 f.write(f"s{seed} {arm:4} not there\n"); continue
             g = lambda k: ("%.3f" % r[k]) if isinstance(r.get(k), (int, float)) else "n/a"
             f.write(f"s{seed} {arm:4} {str(r['bucket']):>7} {str(res.get(f's{seed}_valid')):>6} {g('kept_50'):>8} {g('kept_100'):>8} {g('kept_min'):>8} "
-                    f"{g('call_s'):>7}  {' '.join(str(r['luma'].get(str(i), 'n/a')) for i in LUMA_AT)}\n")
+                    f"{g('call_s'):>7} {('%.1f' % r['host']['load1']) if isinstance(r.get('host'), dict) and 'load1' in r['host'] else 'n/a':>6}  {' '.join(str(r['luma'].get(str(i), 'n/a')) for i in LUMA_AT)}\n")
 print(open(f"{out}/QUICK.txt").read())
