@@ -80,10 +80,21 @@ w.flush()'
 others() {
   timeout 20 $TTP lock --probe --json $BOX 2> /dev/null | python3 -I -c 'import json, re, sys
 try:
-    m = re.search(r"(\d+) waiting", json.load(sys.stdin).get("line", ""))
-    print(int(m.group(1)) if m else 0)
+    d = json.load(sys.stdin)
+    m = re.search(r"(\d+) waiting", d.get("line", ""))
+    w = d.get("waiting")
+    print(w if isinstance(w, int) else int(m.group(1)) if m else 0)
 except Exception:
     print(0)' 2> /dev/null || echo 0
+}
+# quiet: yes when nobody holds f202's lock, nobody waits for it and it is not paused
+quiet() {
+  timeout 20 $TTP lock --probe --json $BOX 2> /dev/null | python3 -I -c 'import json, sys
+try:
+    d = json.load(sys.stdin)
+    print("yes" if d.get("free") and not d.get("waiting") and not d.get("paused") else "no")
+except Exception:
+    print("no")' 2> /dev/null || echo no
 }
 # watch <pid>...: 0 once all of them have ended, 1 as soon as somebody waits for the lock
 watch() {
@@ -149,7 +160,7 @@ prep) $SSH $SRCBOX "mkdir -p $SW && cat > $SW/lanserve1598.py.new && mv $SW/lans
 list) $TTP lock --shared $BOX -- $SSH $BOX "ls $DST | tr '\n' ' '; echo; cat $T/LEAVES 2> /dev/null" ;;
 all)
   $TTP lock --shared $BOX -- bash "$0" prep || { say "the helpers did not reach the boxes"; exit 1; }
-  rc=0
+  rc=0; WAITED=0
   for L in $LEAVES; do
     while :; do
       # users first: between batches, leave when a live stream holds either box (a rerun goes on)
@@ -159,7 +170,19 @@ all)
         fi
       done
       $TTP lock --shared $BOX -- bash "$0" leaf $L; r=$?
-      [ $r = 75 ] && { say "stopped: somebody waits for f202's lock, or the lock is busy; a rerun goes on"; exit 75; }
+      if [ $r = 75 ]; then
+        # somebody waits for f202's lock (or it is busy or paused): the lock is released; stay off until two reads a
+        # minute apart show it free with nobody waiting, then go on. 90 min of such waiting in total: give up.
+        say "stopped for others at f202's lock; reading it once a minute"
+        q=0
+        while [ $q -lt 2 ]; do
+          [ $WAITED -lt 5400 ] || { say "stopped: others kept f202's lock wanted for 90 min; a rerun goes on"; exit 75; }
+          sleep 60; WAITED=$((WAITED + 60))
+          if [ "$(quiet)" = yes ]; then q=$((q + 1)); else q=0; fi
+        done
+        say "f202's lock is free and nobody waits ($WAITED s of waiting so far): going on"
+        continue
+      fi
       [ $r = 10 ] || break
     done
     [ $r = 0 ] || { rc=1; say "$L: not placed (rc $r)"; }

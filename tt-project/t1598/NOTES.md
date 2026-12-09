@@ -473,3 +473,48 @@ Next step: write the three files and the fixture, `bash -n`, py_compile, `ttp ki
 - Next: leaves1598lan.sh (f201 serves, f202 pulls, capped rate, sha256 list check, rename into the cache), then
   `ttp lock f202 -- tt-project/t1598/stage1598.sh small` (gate1598.sh, job1598.sh and the driver changed since the
   last stage), a dry test of job1598.sh's loop, then the conditions, HOLD, the proof clip, READY, one note to sulphur.
+
+## Leaves copy yields at f202's lock; conditions read; hand-off (task 1639, run 6245, 08:08 EST 12-09)
+
+State at 08:08 EST: no device job has been sent to f202, HOLD is closed, gate/job body/driver are not yet restaged.
+
+- Conditions: (1) `STOPPATH: ok ecd815daadbf`, read 07:50 EST. (2a) `ttp task sulphur show 9912` reads done (07:16,
+  07:48, 08:00 EST). (2b) f202 /health: 07:34:43 EST not met (worker_up false, preparing); 07:59:40 EST met (idle
+  check rc 0; device_ready and worker_up true, preparing none, no job, queue 0). (3) is read by gate1598.sh right
+  before a submit. All of them are read again, fresh, before HOLD opens.
+- Leaves on f202 (own plain files, each with its sha256 list equal to the source's): transformer (was there),
+  vae_encoder d7ad2246759b0a44, audio_decoder afbcee8a1a77676d, vision_tower and vae_decoder (placed 08:00-08:01 EST,
+  sums in `$T/LEAVES`). text_encoder (453 files, 46.9 G): 218 files in `$T/tmp/leaves/text_encoder` at 08:06 EST,
+  the rest being copied by detached job `leaves1598lan2` (log and rc in state/runs/6245/).
+- Route: f201 lane cache to f202 over the TYO2 site network (leaves1598lan.sh), 100 MB/s cap, nice 19, idle io,
+  batches of 6 G under a shared `ttp lock f202` released between batches. Coordinator order of 08:02 EST: the copy
+  must never keep another project waiting for the box's lock. Since 08:06 EST the script reads
+  `ttp lock --probe --json f202` before each batch, every 15 s inside one and around the sha256 pass; when anybody
+  waits it stops the batch by a stop file (`$T/tmp/leaves/STOP`), releases the lock and comes back only after two
+  reads a minute apart show the lock free with nobody waiting (gives up after 90 min of waiting, exit 75; a rerun
+  of `all` goes on from whole files). First real case: 08:06:30 EST, one waiter, copy stopped at once; lock free
+  at 08:07 EST, copy restarted 08:07:25 EST.
+- Ledger: f202 #8614 (leaves), #8639 (pull helper); f201 #8638 (listener helper, two small files): after the copy
+  run `ssh f201 rm -rf /home/smarton/fasth3-f201/tmp/t1598` and `ttp machines change close 8638`.
+- Dry run of job1598.sh's stop loop with stand-ins, CPU only (dry1598.sh): A users arrive: YIELDED, driver out 0.2 s
+  after the stop file; B broker SIGTERM, driver deaf to the stop file: SIGTERM at 4 s, TERMED, out at 4.3 s;
+  C driver ends by itself: DONE; D driver ignores SIGTERM: no SIGTERM sent, SIGUSR1 at 8 s, no SIGKILL, body waits.
+- Note to sulphur 47c29109877ac9a8 (07:58 EST, on the coordinator's order): the stop-path bound (a stop in the first
+  0.3 s of the device open takes 10.2 s, over the broker's 10 s; covered by the idle check right before the driver
+  start, the driver's gate before the open and f202's broker holding guests back while the worker is not idle) and
+  the ask whether f302 is free for task 1599's one preemptable job of at most 600 s. The lane-ready note is still
+  to send, once, after READY.
+
+Next steps, in order:
+1. `tail -n 3 state/runs/6245/leaves1598lan2.log`: `LEAVES_END rc 0` and six leaves (`leaves1598lan.sh list`). rc 75
+   or 1: read `ttp lock --probe f202`, rerun `all` detached when nobody waits. Then close ledger #8638 (above).
+2. Read first: `ttp occupancy f202 --step test`, `ttp machines change list f202`, `ttp lock --probe f202` (nobody
+   waiting). Then `ttp lock f202 -- tt-project/t1598/stage1598.sh small` (gate1598.sh, job1598.sh, box1598.sh, driver).
+3. `tt-project/t1598/submit1598.sh check` (HOLD still closed says BUSY hold; read the gate with `status`).
+4. All three conditions fresh and met: open HOLD (line 1 an epoch in the past, tp-commit), launch
+   `ttp detach --idle-ok "waits on the f202 broker and its idle window" --step none chain1598 -- tt-project/t1598/chain1598.sh <a> <b>`
+   with tags not yet used, no build file; write the `FIRST:` note (time and the three reads) when the job starts.
+5. Proof clip against blx04 job 366: latent 9e4ba95f7a2ecf18, frames 0b9816e082610250, audio b0a8bb3af139fae6.
+   Equal: READY, then the one lane-ready note to sulphur, ending `[Authored by AI]`.
+6. Before any further blx04 submit: chain1598b4.sh must follow the 07:47 EST rule (pending-head field 2 against
+   installed.sha; never queue behind a running FastH3 job); today it waits only 90 s.
