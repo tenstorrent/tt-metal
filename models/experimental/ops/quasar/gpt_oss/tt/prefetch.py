@@ -168,16 +168,20 @@ def _sparse_matmul_in_row_chunks(input_a, weight, sparsity, caller_config, progr
     ``per_core_M * per_core_N`` tiles, plus the partial sums. The mask is the same for every row of A (the batch
     dim is the expert dim), so each chunk takes the same mask and nnz.
     """
-    per_core_m = program_config.per_core_M
+    # From A, as the dense path does: a caller config with a smaller per_core_M must not under-size the chunks.
+    per_core_m = -(-int(input_a.shape[-2]) // _TILE)
     per_core_n = program_config.per_core_N
+    c_dtype = kwargs.get("dtype") or input_a.dtype
     chunk_tiles = _sparse_chunk_tiles(
         per_core_m,
         per_core_n,
-        kwargs.get("dtype") or input_a.dtype,
-        _partial_tile_bytes(kwargs),
+        c_dtype,
+        _partial_tile_bytes(kwargs, c_dtype),
         _l1_budget(device),
     )
     if chunk_tiles >= per_core_m:
+        if program_config.per_core_M != per_core_m:
+            program_config = _sparse_program_config(caller_config, weight, per_core_m=per_core_m)
         return ttnn.sparse_matmul(
             input_a, weight, sparsity=sparsity, program_config=program_config, prefetcher_pipes=pipes, **kwargs
         )
@@ -340,11 +344,12 @@ def _experimental(op, input_a, weight, **kwargs):
     # Each receiver holds its slice of C, and its partial sums, for every row of A at once, so a tall A runs in
     # chunks of rows that fit, and the outputs are joined.
     rows = int(input_a.shape[-2])
+    c_dtype = kwargs.get("dtype") or input_a.dtype
     chunk_tiles = _dense_chunk_tiles(
         -(-rows // _TILE),
         per_core_n,
-        kwargs.get("dtype") or input_a.dtype,
-        _partial_tile_bytes(kwargs),
+        c_dtype,
+        _partial_tile_bytes(kwargs, c_dtype),
         _l1_budget(device),
     )
     chunk_rows = chunk_tiles * _TILE
@@ -483,9 +488,22 @@ def _l1_budget(device) -> int:
     return int(max(l1_bank_size - ring, 0) * _L1_SHARE)
 
 
-def _partial_tile_bytes(kwargs) -> int:
+def _partial_tile_bytes(kwargs, c_dtype=None) -> int:
+    """Bytes of one partial-sum tile, as the planner's ``get_interm_data_format`` picks the format.
+
+    fp32 accumulation keeps Float32 partials. Packer L1 accumulation keeps Float16_b (the planner enables it only
+    with enough K chunks, which is not known here, so it is assumed whenever the config allows it, and no config
+    is read as allowing it). Otherwise the partials take the output format, and Float16_b stands in for it when
+    the output is block-float.
+    """
     config = kwargs.get("compute_kernel_config")
-    return _FP32_TILE_BYTES if config is not None and getattr(config, "fp32_dest_acc_en", False) else _BF16_TILE_BYTES
+    if config is not None and getattr(config, "fp32_dest_acc_en", False):
+        return _FP32_TILE_BYTES
+    if config is None or getattr(config, "packer_l1_acc", True):
+        return _BF16_TILE_BYTES
+    if c_dtype is None or c_dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+        return _BF16_TILE_BYTES
+    return _tile_bytes(c_dtype)
 
 
 def _output_slice_bytes(tiles: int, c_tile_bytes: int, partial_tile_bytes: int) -> tuple[int, int]:
