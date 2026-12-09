@@ -268,7 +268,8 @@ public:
 
     // The routing plane count every router of this fabric shares: the fewest live planes in any direction, across all
     // hosts. A link beyond it carries no fabric traffic (VC2 over an inter-domain domain routes on exactly this many).
-    size_t get_domain_routing_plane_count() const;
+    // nullopt when no router has an N/S/E/W port (every mesh is one chip): the control plane then bounds no plane.
+    std::optional<size_t> get_domain_routing_plane_count() const;
 
     // Reserve `num_reserved` routing planes in `routing_direction` from `fabric_node_id` so they are excluded
     // from the usable count. Not intended as a query API. Set semantics: the latest call wins, so repeated
@@ -490,7 +491,8 @@ private:
     std::map<FabricNodeId, std::unordered_map<RoutingDirection, size_t>>
         router_port_directions_to_num_routing_planes_map_;
 
-    // min over every host's router_port_directions_to_num_routing_planes_map_; 0 until computed or if none
+    // min over every host's router_port_directions_to_num_routing_planes_map_ N/S/E/W counts; 0 until computed, max if
+    // no router has one
     size_t domain_routing_plane_count_ = 0;
 
     // map[mesh_fabric_id][direction] has the number of reserved routing planes in that direction

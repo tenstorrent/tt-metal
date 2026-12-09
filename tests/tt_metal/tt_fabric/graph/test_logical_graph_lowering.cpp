@@ -1883,5 +1883,42 @@ TEST(FabricGraphInterDomain, LinksBeyondThePlanesAreUnused) {
     }
 }
 
+TEST(FabricGraphInterDomain, WithoutAPlaneCountEachChipNeedsTheSameCountEachWay) {
+    MeshGraph mesh_graph(
+        tt::tt_metal::ClusterType::BLACKHOLE_GALAXY,
+        metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto").string());
+    const auto domain = make_inter_domain_mesh(mesh_graph);
+    const auto ports = ports_from_mesh_graph(mesh_graph, {});
+    const uint32_t n = planes(ports);
+    // two more planes on every domain edge: still the same count each way
+    auto extra = ports;
+    for (const auto& p : ports) {
+        if (p.plane == 0 && domain.direction(p.node, p.peer)) {
+            for (uint32_t plane = n; plane < n + 2; ++plane) {
+                auto copy = p;
+                copy.plane = plane;
+                extra.push_back(copy);
+            }
+        }
+    }
+    EXPECT_EQ(on_vc2_planes(extra, domain, std::nullopt).size(), extra.size());
+    EXPECT_NO_THROW(check_vc2_planes(extra, domain, std::nullopt));
+    EXPECT_ANY_THROW(check_vc2_planes(extra, domain, n));
+
+    // one more plane toward a single neighbour of a chip with several
+    const auto many = std::find_if(ports.begin(), ports.end(), [&](const Port& p) {
+        return p.plane == 0 && domain.direction(p.node, p.peer) &&
+               std::count_if(ports.begin(), ports.end(), [&](const Port& q) {
+                   return q.node == p.node && q.plane == 0 && domain.direction(q.node, q.peer);
+               }) > 1;
+    });
+    ASSERT_NE(many, ports.end());
+    auto uneven = ports;
+    auto copy = *many;
+    copy.plane = n;
+    uneven.push_back(copy);
+    EXPECT_ANY_THROW(check_vc2_planes(uneven, domain, std::nullopt));
+}
+
 }  // namespace
 }  // namespace tt::tt_fabric::graph

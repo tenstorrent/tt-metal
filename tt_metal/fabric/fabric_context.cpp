@@ -272,14 +272,17 @@ void FabricContext::keep_vc2_links_on_planes() {
         return;
     }
     const auto planes = this->control_plane_.get_domain_routing_plane_count();
+    if (!planes) {
+        return;
+    }
     auto& vc2_links = this->inter_domain_mesh_->vc2_links;
     const auto all = vc2_links.size();
-    vc2_links = links_on_planes(vc2_links, planes);
+    vc2_links = links_on_planes(vc2_links, *planes);
     if (vc2_links.size() < all) {
         log_info(
             tt::LogFabric,
             "inter-domain: VC2-only links on {} routing planes, {} of {} left unused",
-            planes,
+            *planes,
             all - vc2_links.size(),
             all);
     }
