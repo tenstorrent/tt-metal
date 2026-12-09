@@ -13,19 +13,21 @@
 //
 // Two ways to reach Dest, decided here and nowhere else:
 //   through SrcA   unpacker 0 writes the tile to SrcA, math moves it to Dest (MOVA2D). Every format the unpacker
-//                  can write to Src, and the only way with transpose
+//                  can write to Src
 //   straight       unpacker 0 writes the tile to Dest itself; math only waits for it. Only for 32-bit L1 formats
 //                  with a 32-bit Dest, where the trip through 19-bit SrcA would lose bits (Float32 -> TF32), and only
 //                  when src's buffer is configured to unpack to Dest (TensorSpec::unpack_to_dest: tt-metal's
 //                  UnpackToDestFp32 for its CB, through LLK2_CB_ID_FORMAT). A 32-bit buffer that is not goes through
 //                  SrcA as TF32, as LLK 1.0's copy_tile does for the same CB (llk-regen TI-5)
-// With transpose, the unpacker transposes inside each face (Haloize_mode) and math writes the faces back in
-// transposed order (face 1 <-> face 2). The unpacker cannot transpose on the way to Dest (ISA: UNPACR to Dest with
-// Haloize_mode is undefined), so a transposed 32-bit copy goes through SrcA as TF32.
+// With transpose, through SrcA: the unpacker transposes inside each face (Haloize_mode) and math writes the faces
+// back in transposed order (face 1 <-> face 2). Straight to Dest the unpacker cannot transpose (ISA: UNPACR to Dest
+// with Haloize_mode is undefined), so math transposes each tile in Dest after the unpack, 32 bits kept (the high and
+// low 16 bits of every datum through SrcB separately: llk_lib/copy.h; extension llk2.ext.copy_transpose32). This is
+// LLK 1.0's transpose_tile on the same CB: a CB that unpacks to Dest is transposed in Dest (exact), any other
+// 32-bit CB goes through SrcA as TF32 (llk-regen TI-5, U04 verification F1).
 //
-// Not ported: integer formats (through SrcA they need the integer datapath; to Dest only INT32 / UINT32 work), the
-// lossless 32-bit transpose in Dest (llk_math_transpose_dest.h), broadcasts, tiles other than 32x32, a window of a
-// wider tile grid as src.
+// Not ported: integer formats (through SrcA they need the integer datapath; to Dest only INT32 / UINT32 work),
+// broadcasts, tiles other than 32x32, a window of a wider tile grid as src.
 
 #pragma once
 
@@ -39,10 +41,10 @@ namespace llk
 {
 
 /// True when copy unpacks src straight to Dest instead of through SrcA: src's buffer is configured so, its format is
-/// 32-bit, Dest is 32-bit, and nothing transposes.
-constexpr bool copy_unpacks_to_dest(const Spec& src, const copy_modifiers& mods, const KernelSettings& settings)
+/// 32-bit and Dest is 32-bit. With transpose, math then transposes in Dest.
+constexpr bool copy_unpacks_to_dest(const Spec& src, const copy_modifiers&, const KernelSettings& settings)
 {
-    return src.unpack_to_dest && is_32bit_format(src.format) && settings.dest_fp32 && !mods.transpose;
+    return src.unpack_to_dest && is_32bit_format(src.format) && settings.dest_fp32;
 }
 
 /// The Dest format a copy of src produces.
@@ -106,10 +108,13 @@ constexpr Plan copy_plan(const Spec& src, const Spec&, const copy_modifiers& mod
         .tile_bytes      = tile_bytes(src),
         .layout          = Layout::Tilized,
         .broadcast       = Broadcast::None,
-        .transpose_faces = mods.transpose,
+        .transpose_faces = mods.transpose && config.in0.where != Where::Dest, // to Dest: math transposes in Dest
         .per_tile        = next_tile,
         .per_run         = 0, // one run
         .per_step        = 0, // one step
+        // Transposed straight to Dest: math's in-Dest transpose moves data through SrcA and SrcB, so the unpackers
+        // hand it a cleared bank of each per tile once the tiles are in Dest.
+        .src_banks_per_dest_tile = config.in0.where == Where::Dest && mods.transpose,
     };
     const UnpackWalk walk {.steps = 1, .runs = 1, .tiles_per_run = work.tile_rows * work.tile_cols, .held = Where::None};
     const MathPlan math {

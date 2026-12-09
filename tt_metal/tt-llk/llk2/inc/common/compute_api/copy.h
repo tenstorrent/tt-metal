@@ -19,7 +19,9 @@
 // whether the tiles go through SrcA (math moves them to Dest) or straight to Dest (32-bit data with a 32-bit Dest, from
 // a buffer configured to unpack to Dest: src's spec says so, l1_spec of an L1Format with unpack_to_dest; in tt-metal
 // LLK2_CB_ID_FORMAT carries the CB's UnpackToDestFp32). FP32 from any other buffer goes through SrcA as TF32, as in
-// LLK 1.0. Both threads follow the Plan. copy has one input: the Resolver's second operand is src again, and is not read.
+// LLK 1.0. A transposed copy follows the same rule, as LLK 1.0's transpose_tile does per CB: through SrcA the unpacker
+// transposes (TF32 for FP32), straight to Dest math transposes each tile in Dest afterwards and keeps all 32 bits
+// (extension llk2.ext.copy_transpose32). Both threads follow the Plan. copy has one input: the Resolver's second operand is src again, and is not read.
 // copy takes no run-time size: its counts are always empty.
 
 #pragma once
@@ -35,24 +37,24 @@ namespace llk
 {
 
 /// src, tile i to tile i, each tile transposed when Mods.transpose is set, written to acc and returned as math's.
-template <copy_modifiers Mods = copy_modifiers {}, const auto& A, class RA, const auto& D, class RD>
-inline __attribute__((always_inline)) auto copy(const Tensor<A, RA>& src, const Tensor<D, RD>& acc)
+template <copy_modifiers Mods = copy_modifiers {}, const auto& SrcSpec, class RA, const auto& AccSpec, class RD>
+inline __attribute__((always_inline)) auto copy(const Tensor<SrcSpec, RA>& src, const Tensor<AccSpec, RD>& acc)
 {
-    static_assert(D.storage == Storage::Dest, "copy writes Dest");
-    constexpr const Accepts& ok = accepted_parts<copy_op, A, A, Mods>;
+    static_assert(AccSpec.storage == Storage::Dest, "copy writes Dest");
+    constexpr const Accepts& ok = accepted_parts<copy_op, SrcSpec, SrcSpec, Mods>;
     static_assert(ok.storage, "copy reads src from L1");
     static_assert(ok.tiles, "copy takes 32x32 tiles. Not ported: other tile sizes");
     static_assert(ok.layout, "copy takes a contiguous tensor. Not ported: a window of a wider tensor");
     static_assert(ok.formats, "copy takes a float format the unpacker can write to Src or Dest. Not ported: integer formats");
     static_assert(ok.runtime, "copy takes no run-time size (not ported)");
 
-    constexpr const Resolved& r = resolved<copy_op, A, A, Mods>;
+    constexpr const Resolved& r = resolved<copy_op, SrcSpec, SrcSpec, Mods>;
     static_assert(
-        equal(r.config.result.shape.sizes, D.shape.sizes) && r.config.result.format == D.format,
+        equal(r.config.result.shape.sizes, AccSpec.shape.sizes) && r.config.result.format == AccSpec.format,
         "acc must have src's shape and the format copy writes to Dest (FP32 with a 32-bit Dest, else BF16 or FP16)");
 
-    llk_lib::acquire<Thread::Unpack, Exu::Unpacker, A>();
-    llk_lib::acquire<Thread::Math, Exu::Fpu, D>();
+    llk_lib::acquire<Thread::Unpack, Exu::Unpacker, SrcSpec>();
+    llk_lib::acquire<Thread::Math, Exu::Fpu, AccSpec>();
     const auto counts = work_counts<r.work>(src, src); // the Work's run-time counts; empty: copy takes no run-time size
     llk_lib::unpack<Thread::Unpack, r.plan>(counts, src.address);
     llk_lib::copy<Thread::Math, r.plan>(counts, acc.address);

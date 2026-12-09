@@ -178,6 +178,9 @@ struct UnpackPlan
     /// Only row 0 of each face, into a Src bank cleared to 0 first (unpacker 0 to SrcA only): a reduce scaler of
     /// which only row 0 counts, whatever its other rows hold (resolver/reduce.h, a sum by product).
     bool first_row_only = false;
+    /// A Dest stream only (unpacker 0 to Dest): once its tiles are in Dest, both unpackers hand math one cleared bank
+    /// per tile, SrcA and SrcB, as scratch for math's work on those tiles in Dest (copy's in-Dest transpose).
+    bool src_banks_per_dest_tile = false;
 };
 
 /// The order the unpackers walk their operands, for every op:

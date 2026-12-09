@@ -153,6 +153,7 @@ struct unpack_stream
     std::uint32_t per_step;   ///< address step from one walk step to the next
     bool to_dest;             ///< write Dest instead of SrcA (unpacker 0 only, 32-bit formats)
     bool first_row_only;      ///< row 0 of each face only, into a cleared bank (unpacker 0 to SrcA only; see unpack_tile)
+    bool src_banks_per_dest_tile; ///< a Dest stream: a cleared SrcA and SrcB bank per tile to math after it (unpack_dest_give_banks)
 };
 
 /// Parameters of one unpack operation, for any op. configure and execute take the same struct.
@@ -182,6 +183,7 @@ constexpr unpack_stream unpack_stream_from(const UnpackPlan& u)
         .per_step   = u.per_step * tile_words,
         .to_dest    = u.to == Where::Dest,
         .first_row_only = u.first_row_only,
+        .src_banks_per_dest_tile = u.src_banks_per_dest_tile,
     };
 }
 
@@ -979,6 +981,24 @@ inline __attribute__((always_inline)) void unpack_dest_write_end()
     hal::sync::semaphore::post<hal::sync::Access::Tensix, unpack_to_dest_sync>();
 }
 
+/// After the walk of a Dest stream whose Plan asks for it (src_banks_per_dest_tile): hands math `tiles` pairs of
+/// banks, one cleared SrcB bank and one cleared SrcA bank per tile, as scratch for math's work on the tiles in Dest
+/// (copy's in-Dest transpose, llk_lib/copy.h). Each clear waits for the unpacker's own bank, so at most two pairs are
+/// ahead of math; math gives each pair back when it is done with its tile. A clear-and-give is the one way to give
+/// SrcA back after an unpack to Dest (a plain flip there is a hardware bug: ISA SrcASrcB.md, Unpackers[0].WroteDst).
+/// Ported from tt-llk's _llk_unpack_set_srcb_dummy_valid_ (llk_unpack_common.h), which LLK 1.0's transpose_tile
+/// issues after each unpack to Dest.
+inline __attribute__((always_inline)) void unpack_dest_give_banks(std::uint32_t tiles)
+{
+    using namespace hal::unpack;
+    constexpr Clear give {.value = ClearValue::Zero, .handoff = SrcHandoff::FlipAndSetDataValid, .wait = ClearWait::UnpackerBank};
+    for (std::uint32_t tile = 0; tile < tiles; tile++)
+    {
+        Unpacker {unpacker1.engine}.clear<give>();
+        Unpacker {unpacker0.engine}.clear<give>();
+    }
+}
+
 /// Every step of the walk; around it, for a Dest stream, the hand-off with math. src_a_address and src_b_address are
 /// the byte addresses of each operand's first tile. steps, runs and tiles_per_run are the walk's loop counts: a
 /// ct each (P.walk's number), or an rt of at most that number for a count known only at run time. Every
@@ -1005,6 +1025,11 @@ inline __attribute__((always_inline)) void unpack_execute(
     if constexpr (P.src_a.to_dest)
     {
         unpack_dest_write_end();
+    }
+    if constexpr (P.src_a.src_banks_per_dest_tile)
+    {
+        static_assert(P.src_a.to_dest && !P.src_b.active, "Src banks go to math after a Dest stream, with unpacker 1 otherwise idle");
+        unpack_dest_give_banks(wrapper::value(steps) * wrapper::value(runs) * wrapper::value(tiles_per_run));
     }
 }
 

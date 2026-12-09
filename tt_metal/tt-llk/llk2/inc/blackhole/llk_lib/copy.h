@@ -12,7 +12,7 @@
 //                               address modifiers, the row counters. Straight to Dest: the address modifier its
 //                               ZEROACCs name, the row counters
 //   copy_execute<P>(dest_row)   every tile into Dest from dest_row. Straight to Dest: the hand-off with the unpackers,
-//                               then the zero-flag clears
+//                               then the zero-flag clears, then with transpose each tile transposed in Dest
 //   copy<On, Plan>(counts, dest_row)
 //                               the per-thread call the Compute API makes: configures and executes, only when this
 //                               build is for thread On (the math thread). counts (WorkCounts) is the run-time side
@@ -42,13 +42,30 @@
 //      as "Dest on by eight rows" by an earlier op, the counter would move on with every face, and after enough
 //      copies the clears would land in the other half (test_llk2_copy_to_dest_repeat).
 //
+// Transposed straight to Dest (extension llk2.ext.copy_transpose32). The unpacker cannot transpose on the way to Dest,
+// so after the hand-off math transposes each tile in place, keeping all 32 bits. The FPU moves 16-bit halves, so
+// every datum goes through SrcB twice, with the Src format forced (implied SrcA format off) to pick the half:
+//   low halves   SrcA format BF16: per face, MOVD2B of the low 16 bits into SrcB rows 16..31, TRNSPSRCB (transposes
+//                those rows), MOVB2A into SrcA face f. SrcA now holds every face's low halves, transposed
+//   high halves  SrcA format TF32: per face, MOVD2B, TRNSPSRCB, MOVB2D back to Dest: faces 0 and 3 in place, face 2
+//                into face 1's rows, face 1 (parked in SrcA rows 0..15) into face 2's rows
+//   low halves   Fp32_enabled off, SrcA format FP32: MOVA2D DEST_32B_LOW writes each face's transposed low halves
+//                into the low 16 bits of its mirrored face (face 0's before face 1's high halves take SrcA rows 0..15)
+// The Src zero flag is off for the sequence (a datum whose half has a zero exponent field is not a zero), and the
+// implied format, Fp32_enabled and the zero flag are put back after it. The two Src banks are scratch: the unpackers
+// hand math a cleared pair per tile behind the tiles (unpack.h, unpack_dest_give_banks), math waits for them and gives
+// both back with a flip after the tile. The sequence is tt-llk's _llk_math_transpose_dest_<true, true>
+// (llk_math_transpose_dest.h, transpose_dest_32b: faces and their contents transposed in Dest), instruction for
+// instruction, with its replays written out. LLK 1.0's transpose_tile does the same in two parts: the unpacker swaps
+// faces 1 and 2 on the way to Dest, then _llk_math_transpose_dest_<false, true>; both are exact moves of the same bits.
+//
 // Departures from the shape (llk_lib/thread.h), straight to Dest only, and why:
 //   - the op takes Dest over inside execute, by its own protocol with the unpack thread (the two semaphores and the
 //     mailbox above) and not through sync.h. Forced by the hardware: the unpacker writes Dest from the unpack thread,
 //     and only math can tell when the FPU and SFPU have left Dest; sync.h has no unpack <-> math hand-off.
 //
-// Ported from: llk_math_eltwise_unary_datacopy.h (A2D, no broadcast; its unpack-to-Dest handshake) and the face
-// reorder of transpose_wh_tile.
+// Ported from: llk_math_eltwise_unary_datacopy.h (A2D, no broadcast; its unpack-to-Dest handshake), the face
+// reorder of transpose_wh_tile, and llk_math_transpose_dest.h (32-bit, transpose_of_faces) for the in-Dest transpose.
 //
 // Not HAL: nothing.
 
@@ -59,10 +76,12 @@
 #include "hal/cfg.h"
 #include "hal/dst.h"
 #include "hal/move.h"
+#include "hal/src.h"
 #include "hal/sync.h"
 #include "hal/tensix_counters.h"
 #include "llk_lib/math_common.h" // configure_math_formats, set_addr_mod, dest_half_first_row
 #include "llk_lib/platform/mailbox.h"
+#include "llk_lib/platform/move.h" // MOVB2A
 #include "llk_lib/semaphores.h" // math_done_sync, unpack_to_dest_sync
 #include "llk_lib/thread.h"
 #include "resolver/work_counts.h"
@@ -84,7 +103,8 @@ struct copy_params
     std::uint32_t num_faces;  ///< faces per tile
     std::uint32_t tiles;      ///< tiles to copy, in L1 order, to consecutive Dest tiles
     bool to_dest;             ///< the unpacker writes Dest itself; math only hands off
-    bool transpose;           ///< move the faces in transposed order (the unpacker transposed inside each face)
+    bool transpose;           ///< through SrcA: move the faces in transposed order (the unpacker transposed inside each
+                              ///< face). Straight to Dest: transpose each tile in Dest after the unpack
     bool dest_fp32;           ///< 32-bit Dest mode
     DataFormat src_a_format;  ///< the format in SrcA, which MOVA2D reads
 };
@@ -131,6 +151,167 @@ inline __attribute__((always_inline)) void copy_move_face()
     copy_move_rows<F * P.face_r_dim, copy_dest_face(P, F) * P.face_r_dim, hal::move::rows::Face>();
 }
 
+// In-Dest transpose (32-bit Dest; see the file comment). Address modifier slots, as tt-llk's
+// transpose_dest_configure_addrmod<true> (its ADDR_MOD_1, nothing moves, is addr_mod_hold):
+inline constexpr std::uint8_t copy_tr_next_face     = 0; ///< Dest counter on by one face
+inline constexpr std::uint8_t copy_tr_next_face_ab  = 2; ///< SrcA and Dest counters on by one face
+inline constexpr std::uint8_t copy_tr_counters_done = 3; ///< SrcA and Dest counters back to 0
+inline constexpr std::uint32_t copy_tr_srcb_row     = 16; ///< TRNSPSRCB transposes SrcB rows 16..31
+inline constexpr std::uint32_t copy_tr_rows_per_move = 4; ///< rows of one MOVD2B / MOVB2D / MOVB2A here
+
+/// MOVD2B, four rows: Dest rows Row..Row+3 (relative to the Dest offset and counter), the low or high 16 bits of each
+/// datum, into SrcB rows copy_tr_srcb_row + Row.
+template <std::uint32_t Row, bool Low>
+inline __attribute__((always_inline)) void copy_tr_dest_to_srcb()
+{
+    hal::move::run<hal::move::Transfer<hal::move::Dst, hal::move::SrcB> {
+        .source_row       = Row,
+        .destination_row  = copy_tr_srcb_row + Row,
+        .address_mode     = addr_mod_hold,
+        .number_of_rows   = hal::move::rows::Four,
+        .source_32bit_low = Low}>();
+}
+
+/// One face's 16 rows (at the Dest counter) into SrcB rows 16..31, transposed.
+template <bool Low>
+inline __attribute__((always_inline)) void copy_tr_face_to_srcb()
+{
+    copy_tr_dest_to_srcb<0, Low>();
+    copy_tr_dest_to_srcb<4, Low>();
+    copy_tr_dest_to_srcb<8, Low>();
+    copy_tr_dest_to_srcb<12, Low>();
+    hal::src<hal::SrcB>.transpose();
+}
+
+/// MOVB2D, four rows: SrcB rows copy_tr_srcb_row + Row.. to Dest rows DestRow.. (counter-relative, masked: may be
+/// negative), then address modifier Slot.
+template <std::uint32_t Row, std::uint32_t DestRow, std::uint8_t Slot>
+inline __attribute__((always_inline)) void copy_tr_srcb_to_dest()
+{
+    hal::move::run<hal::move::Transfer<hal::move::SrcB, hal::move::Dst> {
+        .source_row             = copy_tr_srcb_row + Row,
+        .destination_row        = DestRow & max_dest_counter_step,
+        .destination_addressing = hal::move::RowAddressing::CounterRelative,
+        .address_mode           = Slot,
+        .number_of_rows         = hal::move::rows::Four}>();
+}
+
+/// The transposed face in SrcB rows 16..31 back to the Dest face at the counter plus DestOffset rows; the last move
+/// takes address modifier LastSlot.
+template <std::int32_t DestOffset, std::uint8_t LastSlot>
+inline __attribute__((always_inline)) void copy_tr_srcb_face_to_dest()
+{
+    copy_tr_srcb_to_dest<0, static_cast<std::uint32_t>(DestOffset + 0), addr_mod_hold>();
+    copy_tr_srcb_to_dest<4, static_cast<std::uint32_t>(DestOffset + 4), addr_mod_hold>();
+    copy_tr_srcb_to_dest<8, static_cast<std::uint32_t>(DestOffset + 8), addr_mod_hold>();
+    copy_tr_srcb_to_dest<12, static_cast<std::uint32_t>(DestOffset + 12), LastSlot>();
+}
+
+/// The transposed face in SrcB rows 16..31 to SrcA rows 0..15 (from the SrcA counter); the last move takes LastSlot.
+template <std::uint8_t LastSlot>
+inline __attribute__((always_inline)) void copy_tr_srcb_face_to_srca()
+{
+    platform::move_srcb_to_srca_four_rows<0, copy_tr_srcb_row + 0, addr_mod_hold>();
+    platform::move_srcb_to_srca_four_rows<4, copy_tr_srcb_row + 4, addr_mod_hold>();
+    platform::move_srcb_to_srca_four_rows<8, copy_tr_srcb_row + 8, addr_mod_hold>();
+    platform::move_srcb_to_srca_four_rows<12, copy_tr_srcb_row + 12, LastSlot>();
+}
+
+/// MOVA2D, eight rows: SrcA rows SrcRow.. (from the SrcA counter) to Dest rows DestRow.. (from the Dest counter), the
+/// whole datum or, with Low, into the low 16 bits of each 32-bit datum; then address modifier Slot.
+template <std::uint32_t SrcRow, std::uint32_t DestRow, bool Low, std::uint8_t Slot = addr_mod_hold>
+inline __attribute__((always_inline)) void copy_tr_srca_to_dest()
+{
+    hal::move::run<hal::move::Transfer<hal::move::SrcA, hal::move::Dst> {
+        .source_row            = SrcRow,
+        .destination_row       = DestRow,
+        .address_mode          = Slot,
+        .number_of_rows        = hal::move::rows::Eight,
+        .destination_32bit_low = Low}>();
+}
+
+/// The format math reads SrcA in (and, with the implied format off, MOVD2B / MOVB2D convert by).
+template <DataFormat Fmt>
+inline __attribute__((always_inline)) void copy_tr_src_a_format()
+{
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg0::SrcA, cfg::Sec::S0, format_id(Fmt)>();
+}
+
+/// Fp32_enabled: MOVA2D DEST_32B_LOW writes only with it off (Blackhole; tt-llk's transpose_dest_32b).
+template <bool On>
+inline __attribute__((always_inline)) void copy_tr_fp32_enabled()
+{
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::Fp32_enabled, cfg::Sec::S0, On ? 1u : 0u>();
+}
+
+/// One tile, at Dest row tile_row (absolute), transposed in Dest with all 32 bits (see the file comment). Math holds a
+/// SrcA and a SrcB bank from the unpackers for it and gives both back at the end.
+template <copy_params P>
+inline __attribute__((always_inline)) void copy_transpose_in_dest(std::uint32_t tile_row)
+{
+    using namespace hal::counters::rwc;
+    set_math_dest_row(tile_row);
+    reset_math_counters();
+    // MOVB2A and MOVD2B do not wait for their Src bank: wait for both, and for earlier math and SFPU work.
+    hal::sync::wait::stall<StallTarget::Math, StallCondition::SfpuIdle | StallCondition::MathIdle | StallCondition::SrcAValid | StallCondition::SrcBValid>();
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::Zero_Flag_disabled_src, cfg::Sec::S0, 1>();
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::DisableImpliedFmt[cfg::SrcA], cfg::Sec::S0, 1>();
+
+    // Low halves of every face, transposed, into SrcA faces 0..3. The counters: Dest and SrcA on by a face per face,
+    // back to 0 after the last.
+    copy_tr_src_a_format<DataFormat::Float16_b>();
+    copy_tr_face_to_srcb<true>();
+    copy_tr_srcb_face_to_srca<copy_tr_next_face_ab>();
+    copy_tr_face_to_srcb<true>();
+    copy_tr_srcb_face_to_srca<copy_tr_next_face_ab>();
+    copy_tr_face_to_srcb<true>();
+    copy_tr_srcb_face_to_srca<copy_tr_next_face_ab>();
+    copy_tr_face_to_srcb<true>();
+    copy_tr_srcb_face_to_srca<copy_tr_counters_done>();
+
+    // Face 0: high halves in place, then its low halves from SrcA rows 0..15. Dest counter to face 1.
+    copy_tr_src_a_format<DataFormat::Tf32>();
+    copy_tr_face_to_srcb<false>();
+    copy_tr_srcb_face_to_dest<0, addr_mod_hold>();
+    copy_tr_fp32_enabled<false>();
+    copy_tr_src_a_format<DataFormat::Float32>();
+    copy_tr_srca_to_dest<0, 0, true>();
+    copy_tr_srca_to_dest<8, 8, true, copy_tr_next_face>();
+    copy_tr_fp32_enabled<true>();
+
+    // Face 1: high halves transposed into SrcA rows 0..15 (parked). Dest counter to face 2.
+    copy_tr_src_a_format<DataFormat::Tf32>();
+    copy_tr_face_to_srcb<false>();
+    copy_tr_srcb_face_to_srca<copy_tr_next_face>();
+
+    // Face 2: high halves into face 1's rows; then face 1's parked high halves into face 2's rows. Dest counter to
+    // face 3.
+    copy_tr_face_to_srcb<false>();
+    copy_tr_srcb_face_to_dest<-static_cast<std::int32_t>(max_face_rows), addr_mod_hold>();
+    copy_tr_srca_to_dest<0, 0, false>();
+    copy_tr_srca_to_dest<8, 8, false, copy_tr_next_face>();
+
+    // Face 3: high halves in place; counters back to 0.
+    copy_tr_face_to_srcb<false>();
+    copy_tr_srcb_face_to_dest<0, copy_tr_counters_done>();
+
+    // Low halves of faces 1, 2, 3 into their mirrored faces.
+    copy_tr_fp32_enabled<false>();
+    copy_tr_src_a_format<DataFormat::Float32>();
+    copy_tr_srca_to_dest<16, 32, true>();
+    copy_tr_srca_to_dest<24, 40, true>();
+    copy_tr_srca_to_dest<32, 16, true>();
+    copy_tr_srca_to_dest<40, 24, true>();
+    copy_tr_srca_to_dest<48, 48, true>();
+    copy_tr_srca_to_dest<56, 56, true>();
+
+    // Back to the configured state (configure_math_formats), and both banks back to the unpackers.
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::DisableImpliedFmt[cfg::SrcA], cfg::Sec::S0, 0>();
+    copy_tr_fp32_enabled<true>();
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::Zero_Flag_disabled_src, cfg::Sec::S0, src_zero_flag_disabled(P.src_a_format, P.src_a_format) ? 1u : 0u>();
+    set<MathCounter {.src_a = Set(0), .src_b = Set(0), .dest = Set(0), .flip = Src::A | Src::B}>();
+}
+
 // ---- configure ------------------------------------------------------------------------------------------------------
 
 /// Programs the math thread for P: Dest mode and ALU formats (math_common.h), the address modifiers execute's
@@ -139,7 +320,7 @@ template <copy_params P>
 inline __attribute__((always_inline)) void copy_configure()
 {
     static_assert(P.num_faces == faces_per_full_tile && P.face_r_dim == max_face_rows, "32x32 tiles only, for now");
-    static_assert(!(P.to_dest && P.transpose), "the Resolver never transposes on the way to Dest");
+    static_assert(!(P.to_dest && P.transpose) || P.dest_fp32, "the in-Dest transpose is for 32-bit Dest tiles");
     // Dest mode, ALU format baseline, implied SrcA format, Src bank release and Src zero flag (the math side of
     // hw_configure). SrcB is unused.
     configure_math_formats<P.dest_fp32, P.src_a_format, P.src_a_format>();
@@ -155,6 +336,13 @@ inline __attribute__((always_inline)) void copy_configure()
         // The face ZEROACCs apply their address modifier and take their Dest half from the Dest row counter: the
         // slot that moves nothing, and the counters at 0.
         set_hold_addr_mod();
+        if constexpr (P.transpose)
+        {
+            // The in-Dest transpose's moves (copy_transpose_in_dest).
+            set_addr_mod<copy_tr_next_face, counter_stay, counter_stay, counter_step {max_face_rows, 0, 0}>();
+            set_addr_mod<copy_tr_next_face_ab, counter_step {max_face_rows, 0, 0}, counter_stay, counter_step {max_face_rows, 0, 0}>();
+            set_addr_mod<copy_tr_counters_done, counter_clear, counter_stay, counter_clear>();
+        }
         reset_math_counters();
     }
 }
@@ -226,6 +414,13 @@ inline __attribute__((always_inline)) void copy_execute(std::uint32_t dest_row)
     {
         copy_to_dest_handoff(dest_row);
         copy_clear_zero_flags<P>(dest_row);
+        if constexpr (P.transpose)
+        {
+            for (std::uint32_t tile = 0; tile < P.tiles; tile++)
+            {
+                copy_transpose_in_dest<P>(dest_row + tile * dest_rows_per_tile(P));
+            }
+        }
     }
     else
     {
