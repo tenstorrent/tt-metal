@@ -27,6 +27,13 @@ class LaneTable:
             raise ValueError(f"slot_remap must be a permutation of 0..{self.n - 1}, got {r}")
         self.lane = [self.lane[j] for j in r]
 
+    def to_lane(self, slot: int, lane: int) -> int:
+        """Give ``slot`` the physical ``lane`` by swapping labels with the slot that holds it (ADM-1 routing: put a request on the DP pair of its cached prefix).  Both slots must be IDLE (no live state): the caller's rule;
+        every slot still maps to a distinct lane.  Returns the slot that took ``slot``'s old lane."""
+        other = self.lane.index(int(lane))
+        self.lane[slot], self.lane[other] = self.lane[other], self.lane[slot]
+        return other
+
     def to_lanes(self, rows) -> np.ndarray:
         """Row-order values [n, ...] (padding rows included) -> physical-lane order: row i lands on lane ``lane[i]``."""
         rows = np.asarray(rows)

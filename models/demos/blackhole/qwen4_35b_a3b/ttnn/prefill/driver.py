@@ -89,32 +89,65 @@ def width_buckets() -> tuple:
     return b
 
 
-def plan_chunks(n_tokens: int, chunk: int = 4096, slot_rows: int | None = None) -> list[Chunk]:
+NGRAM_TAIL = 2  # PLE n-gram history: the previous two raw tokens (ple_rows.initial_tail: len(multipliers) - 1)
+
+
+def grid_chunk(chunk: int = 4096) -> int:
+    """Width of every FULL chunk of the cold plan = the record grid of the prefix cache (the widest bucket <= ``chunk`` when ``QWEN4_PF_WIDTH_BUCKETS`` is set, else ``chunk``)."""
+    buckets = width_buckets()
+    if not buckets:
+        return chunk
+    fit = [w for w in buckets if w <= chunk]
+    if not fit:
+        raise ValueError(f"QWEN4_PF_WIDTH_BUCKETS={buckets}: no width <= the chunk size {chunk}")
+    return fit[-1]
+
+
+def plan_chunks(
+    n_tokens: int,
+    chunk: int = 4096,
+    slot_rows: int | None = None,
+    start: int = 0,
+    splits: Sequence[int] = (),
+    allow_pad_mid: bool = False,
+) -> list[Chunk]:
     """Chunks of ``chunk`` tokens, the last one shorter and padded up to ``ALIGN`` (or, with ``QWEN4_PF_WIDTH_BUCKETS``, up to the smallest bucket width that holds it; full chunks are the widest bucket <= ``chunk``).
-    ``slot_rows`` (pool rows of the user's slot): the padded end of the last chunk must stay inside it (a padded chunk past the slot killed an engine in the DSV4 rel8 work: pitfall 1).
+    ``slot_rows`` (pool rows of the user's slot): the padded end of every chunk must stay inside it (a padded chunk past the slot killed an engine in the DSV4 rel8 work: pitfall 1).
+
+    P3 (prefix cache): ``start`` = the resume position (a multiple of ``ALIGN``, < ``n_tokens``): tokens [0, start) come from cached pages + a record, so the plan covers [start, n_tokens) only.  Chunk ends always fall on the
+    COLD grid (multiples of ``grid_chunk``), so for a ``start`` on the grid the list is the cold plan's tail, chunk for chunk (hit == cold is bit-equal only then); an off-grid ``start`` runs one short first chunk up to
+    the next grid point.  ``splits`` = extra chunk ends (multiples of ``ALIGN``, the tip record at the last full page: T1b); entries >= ``n_tokens`` are ignored.  A non-last chunk that would need padding (a short first chunk
+    or a split piece off the bucket widths) is refused unless ``allow_pad_mid``: the PLE halo carry of a padded non-last chunk is only right with the window seam of ``sp4.chunk_body`` (T1b), and no cold plan has one.
+    Chunk ``index`` counts inside the returned list.
     """
     if n_tokens < 1:
         raise ValueError("an empty prompt has no first token")
     if chunk % ALIGN or not MIN_CHUNK <= chunk <= MAX_CHUNK:
         raise ValueError(f"chunk must be a multiple of {ALIGN} in [{MIN_CHUNK}, {MAX_CHUNK}], got {chunk}")
     buckets = width_buckets()
-    if (
-        buckets
-    ):  # a full chunk must itself be a built width (only the last chunk is padded): the widest bucket that fits ``chunk``
-        fit = [w for w in buckets if w <= chunk]
-        if not fit:
-            raise ValueError(f"QWEN4_PF_WIDTH_BUCKETS={buckets}: no width <= the chunk size {chunk}")
-        chunk = fit[-1]
-    out, pos = [], 0
+    chunk = grid_chunk(chunk)  # a full chunk must itself be a built width (only the last chunk is padded)
+    if start % ALIGN or not 0 <= start < n_tokens:
+        raise ValueError(f"resume position {start}: need a multiple of {ALIGN} in [0, {n_tokens})")
+    cuts = sorted({int(s) for s in splits if int(s) < n_tokens})
+    if any(s % ALIGN or s <= start for s in cuts):
+        raise ValueError(f"splits {cuts}: multiples of {ALIGN} above the resume position {start} required")
+    out, pos = [], start
     while pos < n_tokens:
-        n = min(chunk, n_tokens - pos)
+        end = min((pos // chunk + 1) * chunk, n_tokens, *[s for s in cuts if s > pos][:1])
+        n = end - pos
         pad = -(-n // ALIGN) * ALIGN
         if buckets:
             pad = next(w for w in buckets if w >= pad)  # exists: pad <= chunk <= buckets[-1]
-        out.append(Chunk(len(out), pos, n, pad, pos + n == n_tokens))
-        pos += n
-    if slot_rows is not None and out[-1].padded_end > slot_rows:
-        raise PromptTooLong(f"padded end {out[-1].padded_end} of the last chunk exceeds the slot ({slot_rows} rows)")
+        if end != n_tokens and pad != n and not allow_pad_mid:
+            raise ValueError(
+                f"chunk [{pos}, {end}) would be padded to {pad} rows in the middle of the prompt (resume {start}, splits {cuts}): needs allow_pad_mid (T1b)"
+            )
+        out.append(Chunk(len(out), pos, n, pad, end == n_tokens))
+        pos = end
+    if slot_rows is not None and max(c.padded_end for c in out) > slot_rows:
+        raise PromptTooLong(
+            f"padded end {max(c.padded_end for c in out)} of a chunk exceeds the slot ({slot_rows} rows)"
+        )
     return out
 
 
@@ -317,7 +350,8 @@ class ChunkInputs:
 
 class Backend(Protocol):
     def begin(self, binding: Binding) -> None:
-        """Zero the lane's decode state (GDN S + ring, QSA slot bookkeeping, PLE ring) and allocate the chunk carries."""
+        """Zero the lane's decode state (GDN S + ring, QSA slot bookkeeping, PLE ring) and allocate the chunk carries.  A RESUMED prefill (``start`` > 0) calls ``begin(binding, tail=prompt[start - 2 : start])``:
+        the same, with the host n-gram history seeded from the prompt instead of EOS."""
 
     def run_chunk(self, binding: Binding, inputs: ChunkInputs) -> None:
         """40 layers over the chunk, storage-first (writes the lane's state as it goes); the carries stay inside the backend."""
@@ -401,27 +435,47 @@ class PrefillDriver:
         max_new_tokens: int = 0,
         user: int | None = None,
         vision=None,
+        start: int = 0,
+        restore: Callable | None = None,
+        on_chunk: Callable | None = None,
+        reserve_rows: int | None = None,
     ) -> PrefillResult:
-        """``vision`` = ``vision.VisionPrompt`` of an image request (its ``n`` must be the prompt length); the PLE rows are looked up on the RAW ids, placeholders included."""
+        """``vision`` = ``vision.VisionPrompt`` of an image request (its ``n`` must be the prompt length); the PLE rows are looked up on the RAW ids, placeholders included.
+
+        Prefix cache (P3): ``start`` = resume position (a multiple of ``ALIGN``, < n; tokens [0, start) are served by the lane's cached pages and a record): the plan is the cold plan's tail from ``start``, the PLE n-gram
+        history (host rows and the backend's) is seeded from ``prompt[start - 2 : start]``, ``restore(binding)`` runs right after ``backend.begin`` (it copies the record into the fresh carries) and
+        ``on_chunk(binding, chunk_end)`` after every chunk (the cache snapshots the carries at record positions).  An image request cannot resume.  ``start == 0`` is the call as it was before the cache.
+        ``reserve_rows`` (ADM-2, B-1): the rows the lane's pages are grown to (the admission hold's ``tokens``; the caller already reserved them, so this is a no-op there); None = the whole slot.  The padded end of
+        a chunk may lie past it: a prefill writes only the real rows (``qsa_prefill`` slices to ``t`` before ``_write_kv``) and a read past the mapped pages is the zero row (``kv_rows``).
+        """
         prompt = np.asarray(prompt_ids, dtype=np.int64)
         if vision is not None and vision.n != prompt.size:
             raise ValueError(f"vision prompt covers {vision.n} tokens, the prompt has {prompt.size}")
+        if start and vision is not None:
+            raise ValueError("an image request cannot resume from the prefix cache")
         self.slots.fit(prompt.size, max_new_tokens)
-        plan = plan_chunks(prompt.size, self.chunk, self.slots.slot_rows)
+        plan = plan_chunks(prompt.size, self.chunk, self.slots.slot_rows, start=start)  # validates ``start``
         binding = self.slots.bind(request_id, user)
         if self.pages is not None:
             try:
                 self.pages.reserve(
-                    binding.user, self.slots.slot_rows
-                )  # before any chunk writes a row (the padded end of the last chunk is inside the slot)
+                    binding.user, self.slots.slot_rows if reserve_rows is None else reserve_rows
+                )  # before any chunk writes a row (no ``reserve_rows``: the padded end of the last chunk is inside the slot)
             except BaseException:
                 self.slots.release(binding)
                 raise
         self.state[request_id] = State.PREFILLING
         t_start, timings = time.perf_counter(), {}
         try:
-            self.backend.begin(binding)
+            if start:
+                self.backend.begin(binding, tail=prompt[start - NGRAM_TAIL : start].copy())
+            else:
+                self.backend.begin(binding)
+            if restore is not None:
+                restore(binding)
             tail = self.ple.initial_tail() if self.ple else None
+            if tail is not None and start:
+                tail = prompt[start - tail.size : start].copy()
             nxt = self.ple.submit(prompt[plan[0].start : plan[0].end], tail) if self.ple else None
             for c in plan:
                 if request_id in self._cancel:
@@ -436,6 +490,8 @@ class PrefillDriver:
                 self.backend.run_chunk(binding, self._inputs(c, prompt, rows, vision))
                 self.hooks.sync()
                 timings[f"chunk{c.index}_s"] = time.perf_counter() - t0
+                if on_chunk is not None:
+                    on_chunk(binding, c.end)
             token, report = self.backend.finish(binding, prompt.size)
             missing = sorted(set(handoff_names(self.layer_types)) - set(report) - {"position", "lane_live"})
             if missing:

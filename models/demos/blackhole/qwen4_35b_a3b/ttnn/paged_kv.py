@@ -26,6 +26,8 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.kv_rows import PagedRows
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, PairPool, reserved_pages
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.shared_pool import SharedPairPool
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.shared_pool import enabled as prefix_enabled
 
 ENV = "QWEN4_PAGED_KV"  # 1: serve with the paged KV pool (P1); default 0 = the static slab, bit for bit as before
 PAGES_ENV = "QWEN4_PAGED_KV_PAGES"  # pages per DP pair (default = the static slab's capacity + the reserved pages)
@@ -62,12 +64,14 @@ def from_options(o) -> "PagedKV":
     if seeds is not None and len(seeds) != 2:
         raise ValueError(f"{SHUFFLE_ENV} is 's0,s1' (one seed per DP pair), got {shuffle!r}")
     h = pair_users(o.live, o.mtp_pair_users)
+    # P3h: QWEN4_PREFIX_CACHE=1 shares pages by id (refcounts); off = the P1 pool
     return PagedKV(
         h,
         chain_pool_users(o.users // 4, h),
         o.context + 128,
         pages_per_pair=int(pages) if pages else None,
         shuffle_seeds=seeds,
+        pool_cls=SharedPairPool if prefix_enabled() else PairPool,
     )
 
 
@@ -82,14 +86,23 @@ def chain_pool_users(users: int, h: int) -> int:
 
 class PagedKV:
     def __init__(
-        self, h: int, pool_users: int, ctx: int, pages_per_pair: int | None = None, pairs: int = 2, shuffle_seeds=None
+        self,
+        h: int,
+        pool_users: int,
+        ctx: int,
+        pages_per_pair: int | None = None,
+        pairs: int = 2,
+        shuffle_seeds=None,
+        pool_cls=PairPool,
     ):
         """``h`` = live users per pair (adapter lane l = pair l // h, user l % h); ``pool_users`` = users of a pair's pool (QsaShape.users); ``ctx`` = QsaShape.ctx.  Default pool = the static slab's capacity
         (every user can hold ``ctx`` rows) + the reserved pages; ``shuffle_seeds`` (tests / gates): a different free-list order per pair, so the tables of the pairs differ.
         """
         self.h, self.pool_users, self.ctx, self.pairs = int(h), int(pool_users), int(ctx), int(pairs)
         n_pages = pages_per_pair or reserved_pages(pool_users) + pool_users * (ctx // PAGE)
-        self.pools = [PairPool(n_pages, pool_users, ctx // PAGE, reserved_pages(pool_users)) for _ in range(pairs)]
+        self.pools = [
+            pool_cls(n_pages, pool_users, ctx // PAGE, reserved_pages(pool_users)) for _ in range(pairs)
+        ]  # P3h: ``server.shared_pool.SharedPairPool`` under the prefix cache
         for p, pool in enumerate(self.pools):
             if shuffle_seeds is not None:
                 np.random.default_rng(shuffle_seeds[p]).shuffle(pool.free)
@@ -127,6 +140,18 @@ class PagedKV:
             if new:
                 self.version += 1
                 self.epoch += 1
+            return new
+
+    def reserve_shared(self, lane: int, pages, n_tokens: int):
+        """``reserve`` for a request that resumes from the prefix cache: the first ``len(pages)`` logical pages of the (unmapped) lane are the cached page ids ``pages`` of this lane's pair (``SharedPairPool.reserve_shared``)."""
+        pair, user = self.where(lane)
+        with self._lock:
+            new = self.pools[pair].reserve_shared(user, pages, min(int(n_tokens) + EXTRA, self.ctx))
+            if not self.manual and not self.live[pair, user]:
+                self.live[pair, user] = True
+                self.rowmaps[pair].set_live(self.live[pair])
+            self.version += 1  # the table changed even when no fresh page was needed
+            self.epoch += 1
             return new
 
     def release(self, lane: int):

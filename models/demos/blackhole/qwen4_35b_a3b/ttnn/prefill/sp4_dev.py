@@ -554,9 +554,12 @@ class Sp4Ops:
     def trace_mark(self, what: str) -> None:
         persist_guard.trace(what, self.io)
 
-    def begin_request(self, binding):
-        """A fresh request starts with the empty n-gram history (a 1-token prompt must not see the previous request's last tokens)."""
+    def begin_request(self, binding, tail=None):
+        """A fresh request starts with the empty n-gram history (a 1-token prompt must not see the previous request's last tokens); a request resumed from the prefix cache starts with the prompt's own
+        2 tokens before the resume point."""
         self._tail = np.full(2, self._eos, dtype=np.int64)
+        if tail is not None:
+            self._tail = np.concatenate([self._tail, np.asarray(tail, dtype=np.int64)])[-2:].copy()
         persist_guard.request_begin()
         persist_guard.trace(f"user{getattr(binding, 'user', '?')} begin_request", self.io)
 
