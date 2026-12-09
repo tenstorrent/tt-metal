@@ -168,6 +168,28 @@ def test_other_items_are_overridable_and_default_to_d_list(monkeypatch, expect_e
         dram.check(opts(16, 1048576))
 
 
+def test_a_budget_equal_to_the_sum_of_every_item_holds_and_one_byte_less_does_not(monkeypatch, expect_error):
+    env(monkeypatch, 16, 20000)
+    ctx, users = 16000 + 128, 8
+    s = QsaShape(
+        2048, 8, 1, 256, 64, 4, 128, 4, 2048, users, ctx
+    )  # the items from the allocating code, not from dram_budget
+    total = (
+        20000 * 11 * PAGE * 512
+        + 11 * s.index_bytes
+        + 32 * s.block_rows * 4
+        + 32 * users * s.block_rows * 2
+        + 2 * 32 * s.block_rows * 2
+        + 197 * 16_326_656
+        + round(4.165 * GIB)
+    )
+    monkeypatch.setenv(dram.ENV, str(total))
+    dram.check(opts(16, 16000))
+    monkeypatch.setenv(dram.ENV, str(total - 1))
+    with expect_error(ValueError, "exceeded by 0.000 GiB"):
+        dram.check(opts(16, 16000))
+
+
 def test_the_row_bytes_follow_the_pool_format(monkeypatch):
     env(monkeypatch, 8, 1000)
     monkeypatch.delenv(dram.ROW_ENV)
@@ -224,6 +246,24 @@ def boot(monkeypatch, **kw):
     monkeypatch.setattr(cls, "_build", classmethod(lambda c, *a: "built"))
     env(monkeypatch, 8, 21000, **kw)
     return cls, SimpleNamespace(shape=(1, 4))
+
+
+def test_boot_checks_the_batch_and_context_it_was_given(monkeypatch):
+    cls, mesh = boot(monkeypatch)
+    seen = []
+    monkeypatch.setattr(dram, "check", seen.append)
+    assert cls.initialize_vllm_model(None, mesh, 8, 15872) == "built"
+    assert [(o.live, o.context) for o in seen] == [(8, 15872)]
+
+
+def test_the_arena_the_server_builds_has_the_slots_the_check_counted(monkeypatch):
+    cls = t.fresh(monkeypatch, QWEN4_PREFIX_CACHE="1")
+    pg = pk.PagedKV(h=t.H, pool_users=t.POOL_USERS, ctx=t.CONTEXT + 128, pool_cls=t.SharedPairPool)
+    model, driver = SimpleNamespace(paged=pg), SimpleNamespace(backend=SimpleNamespace(states=[]))
+    monkeypatch.delenv(dram.SLOTS_ENV, raising=False)
+    assert cls._make_prefix(model, driver, t.CONTEXT).arena.slots == dram.slots() == 197
+    monkeypatch.setenv(dram.SLOTS_ENV, "5")
+    assert cls._make_prefix(model, driver, t.CONTEXT).arena.slots == dram.slots() == 5
 
 
 def test_boot_builds_when_the_budget_holds(monkeypatch):
