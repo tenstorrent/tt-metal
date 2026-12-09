@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Device-free (mock Blackhole) coverage for ComputeConfig::enable_trisc2_rvv — the opt-in
+// Compile-only coverage for ComputeConfig::enable_trisc2_rvv — the Blackhole opt-in
 // that compiles a kernel's TRISC2 (pack) translation unit with the RISC-V Vector (Zve32f)
 // extension.
 //
@@ -14,16 +14,14 @@
 //    on, and its TRISC2 ELF contains vector instructions (checked in-process by scanning the
 //    ELF's executable sections for RVV instruction encodings — no subprocess, no shell); the
 //    knob-off compile of the same source contains none. Gated on the bundled sfpi toolchain
-//    accepting the Zve32f march string (older sfpi releases skip rather than fail).
+//    accepting -mcpu=tt-bh-vector-tensix (older sfpi releases skip rather than fail).
 //
-// Everything here runs without silicon: the fixture configures a mock Blackhole device, and
-// compilation is pure host-side JIT.
+// Runs on a mock Blackhole and a mock Quasar; on Quasar only the knob-off recipe check runs.
 
 #include <gtest/gtest.h>
 
 #include <elf.h>
 
-#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -33,9 +31,10 @@
 #include <vector>
 
 #include <enchantum/enchantum.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "impl/context/metal_context.hpp"
 #include "impl/kernels/kernel.hpp"
@@ -43,7 +42,8 @@
 #include "jit_build/build_env_manager.hpp"
 #include "jit_build/jit_build_utils.hpp"
 #include "llrt/rtoptions.hpp"
-#include "mock_blackhole_fixture.hpp"
+#include "jit_build_device_fixture.hpp"
+#include "sfpi_probe.hpp"
 
 namespace tt::tt_metal {
 
@@ -51,40 +51,18 @@ namespace {
 
 constexpr const char* kRvvKernelPath = "tests/tt_metal/tt_metal/test_kernels/compute/trisc2_rvv_vadd.cpp";
 // Matches the flags HalJitBuildQueryBlackHole::rvv_compile_flags emits.
-constexpr const char* kBhRvvMarch = "-march=rv32im_zmmul_zaamo_zba_zbb_xtttensixbh_zve32f";
-// The -mcpu Blackhole TRISC compiles pass ahead of kBhRvvMarch; sfpi g++ rejects any command without one.
-constexpr const char* kBhTensixMcpu = "-mcpu=tt-bh-tensix";
+constexpr const char* kBhVectorTensixMcpu = "-mcpu=tt-bh-vector-tensix";
+// Arbitrary values; compile-only, never dispatched.
+constexpr uint32_t kVaddScratchBase = 512 * 1024;
+constexpr uint32_t kVaddNumElements = 64;
+constexpr const char* kQuasarBlackholeOnly =
+    "enable_trisc2_rvv is Blackhole-only (Quasar's RVV opt-in is enable_unpack_rvv on TRISC0), and the legacy "
+    "ComputeConfig path this test uses is rejected on Quasar";
 
-// Resolve the sfpi g++ the JIT build uses (local runtime/sfpi, then system sfpi).
-std::string sfpi_gxx_path() {
-    const std::string root = MetalContext::instance().rtoptions().get_root_dir();
-    for (const std::string& sfpi_root : {root + "runtime/sfpi", std::string("/opt/tenstorrent/sfpi")}) {
-        auto gxx = sfpi_root + "/compiler/bin/riscv-tt-elf-g++";
-        if (std::filesystem::exists(gxx)) {
-            return gxx;
-        }
-    }
-    return {};
-}
-
-// True when the bundled sfpi compiler accepts the Blackhole-tensix + Zve32f march string.
-// Probed via the JIT build system's own shell-free process launcher (posix_spawn with a
-// fixed argv — nothing is interpreted by a shell).
-bool sfpi_supports_bh_zve32f() {
-    const std::string gxx = sfpi_gxx_path();
-    if (gxx.empty()) {
-        return false;
-    }
-    const auto scratch =
-        std::filesystem::temp_directory_path() /
-        ("tt_metal_rvv_march_probe_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::filesystem::create_directories(scratch);
-    const std::vector<std::string> args = {
-        gxx, kBhTensixMcpu, kBhRvvMarch, "-E", "-x", "c++", "/dev/null", "-o", "/dev/null"};
-    const bool ok = tt::jit_build::utils::exec_command(args, scratch.string(), (scratch / "probe.log").string());
-    std::error_code ec;
-    std::filesystem::remove_all(scratch, ec);
-    return ok;
+bool sfpi_supports_bh_vector_tensix() {
+    return jit_build_test::sfpi_gxx_accepts(
+        MetalContext::instance().rtoptions().get_root_dir(),
+        {kBhVectorTensixMcpu, "-E", "-x", "c++", "/dev/null", "-o", "/dev/null"});
 }
 
 // In-process check for RISC-V Vector instructions: parse the ELF32 section headers and scan
@@ -127,8 +105,10 @@ bool elf_contains_vector_instructions(const std::string& elf_path) {
         if (static_cast<size_t>(shdr.sh_offset) + shdr.sh_size > bytes.size()) {
             continue;
         }
+        // We should really pay attention to mapping symbols.
         for (uint32_t off = 0; off + 4 <= shdr.sh_size; off += 4) {
             uint32_t insn = 0;
+            // Presume same endianness
             std::memcpy(&insn, bytes.data() + shdr.sh_offset + off, 4);
             if (is_rvv_instruction(insn)) {
                 return true;
@@ -140,14 +120,12 @@ bool elf_contains_vector_instructions(const std::string& elf_path) {
 
 }  // namespace
 
-// Fixture lives in the named namespace: gtest TEST_F classes derive from it
-// with external linkage, and an anonymous-namespace base trips
-// -Werror=subobject-linkage under gcc Unity builds (merge-queue build-sweeps).
-class Trisc2RvvMockBlackholeFixture : public MockBlackholeMeshDispatchFixture {
+// Fixture lives in the named namespace (see jit_build_device_fixture.hpp).
+template <typename MockArch>
+class Trisc2RvvFixture : public JitBuildDeviceFixture<MockArch> {
 protected:
-    // Create + JIT-compile the RVV vadd kernel; returns the kernel (full name is set by compile).
     std::shared_ptr<Kernel> compile_rvv_kernel(bool enable_trisc2_rvv) {
-        distributed::MeshDevice* device = devices_.at(0).get();
+        distributed::MeshDevice* device = this->devices_.at(0).get();
         Program program = CreateProgram(*device);
         KernelHandle handle = CreateKernel(
             program,
@@ -155,16 +133,26 @@ protected:
             CoreCoord{0, 0},
             ComputeConfig{
                 .enable_trisc2_rvv = enable_trisc2_rvv,
-                // L1 scratch base + element count for the vadd; compile-only, never dispatched.
-                .compile_args = {512 * 1024, 64},
+                .compile_args = {kVaddScratchBase, kVaddNumElements},
             });
         program.impl().compile(device);
         return program.impl().get_kernel(handle);
     }
 
+    std::shared_ptr<Kernel> compile_rvv_kernel_metal2_knob_off() {
+        KernelSpec kernel_spec{
+            .unique_id = KernelSpecName{"trisc2_rvv_vadd"},
+            .source = std::filesystem::path(kRvvKernelPath),
+            .hw_config = ComputeHardwareConfig{},
+        };
+        // Passed for parity with compile_rvv_kernel(false); knob-off never compiles the RVV reads.
+        kernel_spec.advanced_options.compile_time_varargs = {kVaddScratchBase, kVaddNumElements};
+        return this->compile_single_kernel_spec(std::move(kernel_spec));
+    }
+
     // Path of the kernel's compiled ELF for one compute processor (0=unpack, 1=math, 2=pack).
     std::string kernel_elf_path(const std::shared_ptr<Kernel>& kernel, int processor_id) {
-        distributed::MeshDevice* device = devices_.at(0).get();
+        distributed::MeshDevice* device = this->devices_.at(0).get();
         auto& context = MetalContext::instance(kernel->get_context_id());
         auto& build_env_manager = context.build_env_manager();
         const auto& hal = context.hal();
@@ -184,53 +172,53 @@ protected:
     bool kernel_elf_has_vector_code(const std::shared_ptr<Kernel>& kernel, int processor_id) {
         return elf_contains_vector_instructions(kernel_elf_path(kernel, processor_id));
     }
-
-    // The kernel's exported compile recipe cflags for one compute processor.
-    std::string recipe_cflags(const std::shared_ptr<Kernel>& kernel, int processor_id) {
-        return kernel_build_state(*kernel, processor_id).export_target_recipe(kernel.get()).cflags;
-    }
 };
 
-TEST_F(Trisc2RvvMockBlackholeFixture, KnobOffRecipesCarryNoVectorFlags) {
-    auto kernel = compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
-    for (int processor_id = 0; processor_id < 3; processor_id++) {
-        const std::string cflags = recipe_cflags(kernel, processor_id);
-        EXPECT_EQ(cflags.find("zve32f"), std::string::npos) << "trisc" << processor_id;
+TYPED_TEST_SUITE(Trisc2RvvFixture, JitBuildMockArchs, JitBuildMockArchName);
+
+TYPED_TEST(Trisc2RvvFixture, KnobOffRecipesCarryNoVectorFlags) {
+    auto kernel = this->is_quasar() ? this->compile_rvv_kernel_metal2_knob_off()
+                                    : this->compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
+    for (uint32_t processor_id : this->binary_processor_types(*kernel)) {
+        const std::string cflags = this->recipe_cflags(kernel, processor_id);
+        EXPECT_EQ(cflags.find("vector-tensix"), std::string::npos) << "trisc" << processor_id;
         EXPECT_EQ(cflags.find("-fno-lto"), std::string::npos) << "trisc" << processor_id;
     }
 }
 
-TEST_F(Trisc2RvvMockBlackholeFixture, KnobOnFlagsReachOnlyThePackRecipe) {
-    if (!sfpi_supports_bh_zve32f()) {
-        GTEST_SKIP() << "bundled sfpi toolchain does not accept " << kBhRvvMarch;
+TYPED_TEST(Trisc2RvvFixture, KnobOnFlagsReachOnlyThePackRecipe) {
+    JIT_BUILD_SKIP_ON_QUASAR(kQuasarBlackholeOnly);
+    if (!sfpi_supports_bh_vector_tensix()) {
+        GTEST_SKIP() << "bundled sfpi toolchain does not accept " << kBhVectorTensixMcpu;
     }
-    auto kernel_off = compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
-    auto kernel_on = compile_rvv_kernel(/*enable_trisc2_rvv=*/true);
+    auto kernel_off = this->compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
+    auto kernel_on = this->compile_rvv_kernel(/*enable_trisc2_rvv=*/true);
 
     // Opting in must re-key the JIT cache.
     EXPECT_NE(kernel_on->get_full_kernel_name(), kernel_off->get_full_kernel_name());
 
     // TRISC0/1 recipes are byte-identical with and without the knob; only TRISC2 changes.
-    EXPECT_EQ(recipe_cflags(kernel_on, 0), recipe_cflags(kernel_off, 0));
-    EXPECT_EQ(recipe_cflags(kernel_on, 1), recipe_cflags(kernel_off, 1));
-    const std::string pack_cflags = recipe_cflags(kernel_on, 2);
-    EXPECT_NE(pack_cflags.find(kBhRvvMarch), std::string::npos);
+    EXPECT_EQ(this->recipe_cflags(kernel_on, 0), this->recipe_cflags(kernel_off, 0));
+    EXPECT_EQ(this->recipe_cflags(kernel_on, 1), this->recipe_cflags(kernel_off, 1));
+    const std::string pack_cflags = this->recipe_cflags(kernel_on, 2);
+    EXPECT_NE(pack_cflags.find(kBhVectorTensixMcpu), std::string::npos);
     EXPECT_NE(pack_cflags.find("-fno-lto"), std::string::npos);
 }
 
-TEST_F(Trisc2RvvMockBlackholeFixture, VaddKernelCompilesToVectorCode) {
-    if (!sfpi_supports_bh_zve32f()) {
-        GTEST_SKIP() << "bundled sfpi toolchain does not accept " << kBhRvvMarch;
+TYPED_TEST(Trisc2RvvFixture, VaddKernelCompilesToVectorCode) {
+    JIT_BUILD_SKIP_ON_QUASAR(kQuasarBlackholeOnly);
+    if (!sfpi_supports_bh_vector_tensix()) {
+        GTEST_SKIP() << "bundled sfpi toolchain does not accept " << kBhVectorTensixMcpu;
     }
-    auto kernel_on = compile_rvv_kernel(/*enable_trisc2_rvv=*/true);
-    EXPECT_TRUE(kernel_elf_has_vector_code(kernel_on, 2))
+    auto kernel_on = this->compile_rvv_kernel(/*enable_trisc2_rvv=*/true);
+    EXPECT_TRUE(this->kernel_elf_has_vector_code(kernel_on, 2))
         << "TRISC2 ELF of the opted-in kernel contains no vector instructions";
     // The vector unit is private to the pack compile: unpack/math stay scalar.
-    EXPECT_FALSE(kernel_elf_has_vector_code(kernel_on, 0));
-    EXPECT_FALSE(kernel_elf_has_vector_code(kernel_on, 1));
+    EXPECT_FALSE(this->kernel_elf_has_vector_code(kernel_on, 0));
+    EXPECT_FALSE(this->kernel_elf_has_vector_code(kernel_on, 1));
 
-    auto kernel_off = compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
-    EXPECT_FALSE(kernel_elf_has_vector_code(kernel_off, 2))
+    auto kernel_off = this->compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
+    EXPECT_FALSE(this->kernel_elf_has_vector_code(kernel_off, 2))
         << "knob-off TRISC2 ELF unexpectedly contains vector instructions";
 }
 
