@@ -272,6 +272,7 @@ inline TrafficPatternType merge_patterns(const TrafficPatternType& base, const T
         // Segments are not merged here; expand_streams merges each one over the final pattern.
         merged.stream = specific.stream.has_value() ? specific.stream : base.stream;
         merged.repeat = specific.repeat.has_value() ? specific.repeat : base.repeat;
+        merged.lap_period = specific.lap_period.has_value() ? specific.lap_period : base.lap_period;
     }
 
     // Special handling for nested destination

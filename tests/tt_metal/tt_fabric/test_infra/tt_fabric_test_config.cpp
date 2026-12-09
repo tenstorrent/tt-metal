@@ -163,6 +163,10 @@ ParsedTrafficPatternConfig YamlConfigParser::parse_traffic_pattern_config(const 
         config.repeat = parse_scalar<uint32_t>(pattern_yaml["repeat"]);
         TT_FATAL(config.repeat.value() > 0, "'repeat' must be at least 1");
     }
+    if (pattern_yaml["lap_period"]) {
+        config.lap_period = parse_scalar<uint32_t>(pattern_yaml["lap_period"]);
+        TT_FATAL(config.lap_period.value() > 0, "'lap_period' must be at least 1 cycle");
+    }
 
     return config;
 }
@@ -211,11 +215,16 @@ std::vector<ParsedStreamSegment> YamlConfigParser::parse_stream(const YAML::Node
             } else if (key == "count") {
                 segment.count = parse_scalar<uint32_t>(field.second);
                 TT_FATAL(segment.count > 0, "A stream segment's 'count' must be at least 1");
+            } else if (key == "ftype") {
+                segment.ftype =
+                    detail::chip_send_type_mapper.from_string(parse_scalar<std::string>(field.second), "ftype");
+            } else if (key == "destination") {
+                segment.destination = parse_destination_config(field.second);
             } else {
                 TT_THROW(
-                    "Unsupported stream segment field '{}'. A segment sets ntype, size, atomic_inc_val, flush and "
-                    "count; "
-                    "ftype, destination, mcast_start_hops and the packet count (repeat) apply to the whole stream",
+                    "Unsupported stream segment field '{}'. A segment sets ntype, size, atomic_inc_val, flush, "
+                    "count, ftype and destination (all its packets must leave through the stream's one router); "
+                    "mcast_start_hops, lap_period and the packet count (repeat) apply to the whole stream",
                     key);
             }
         }
@@ -3268,15 +3277,18 @@ void TestConfigBuilder::expand_streams(ParsedTestConfig& test) {
             stream_pattern.num_packets.value());
 
         // One stream feeds one router. A multicast whose hops name several directions needs a
-        // connection per direction.
-        if (stream_pattern.ftype == ChipSendType::CHIP_MULTICAST && stream_pattern.destination.has_value() &&
-            stream_pattern.destination->hops.has_value()) {
-            TT_FATAL(
-                route_manager_.split_multicast_hops(stream_pattern.destination->hops.value()).size() == 1,
-                "Test '{}': a stream's multicast hops must name one direction, since a stream uses one router. Use "
-                "one sender per direction.",
-                test.name);
-        }
+        // connection per direction (checked per segment below, since a segment may set its own flow).
+        const auto check_single_direction_mcast = [&](const ParsedTrafficPatternConfig& pattern) {
+            if (pattern.ftype == ChipSendType::CHIP_MULTICAST && pattern.destination.has_value() &&
+                pattern.destination->hops.has_value()) {
+                TT_FATAL(
+                    route_manager_.split_multicast_hops(pattern.destination->hops.value()).size() == 1,
+                    "Test '{}': a stream's multicast hops must name one direction, since a stream uses one router. "
+                    "Use one sender per direction.",
+                    test.name);
+            }
+        };
+        check_single_direction_mcast(stream_pattern);
 
         const uint32_t repeat = stream_pattern.repeat.value_or(1);
         StreamProgram program{.repeat = repeat};
@@ -3299,6 +3311,14 @@ void TestConfigBuilder::expand_streams(ParsedTestConfig& test) {
             ParsedTrafficPatternConfig pattern = stream_pattern;
             pattern.stream.reset();
             pattern.repeat.reset();
+            pattern.lap_period.reset();
+            if (segment.ftype.has_value()) {
+                pattern.ftype = segment.ftype;
+            }
+            if (segment.destination.has_value()) {
+                pattern.destination = segment.destination;  // replaces the stream's destination for this segment
+            }
+            check_single_direction_mcast(pattern);
 
             if (segment.ntype.has_value()) {
                 pattern.ntype = segment.ntype;
@@ -3357,8 +3377,20 @@ void TestConfigBuilder::expand_streams(ParsedTestConfig& test) {
         }
         TT_FATAL(
             !segment_patterns.empty(), "Test '{}': a stream needs at least one segment that sends packets", test.name);
-        idle_after.back() += leading_idle;
-        if (std::any_of(idle_after.begin(), idle_after.end(), [](uint64_t cycles) { return cycles != 0; })) {
+        if (stream_pattern.lap_period.has_value()) {
+            // Paced laps: the leading idle runs at the start of every lap, on the lap grid.
+            TT_FATAL(
+                leading_idle <= std::numeric_limits<uint32_t>::max(),
+                "Test '{}': a stream's leading idle adds up to {} cycles; at most 2^32 - 1",
+                test.name,
+                leading_idle);
+            program.lap_period = stream_pattern.lap_period.value();
+            program.lead_idle = static_cast<uint32_t>(leading_idle);
+        } else {
+            idle_after.back() += leading_idle;
+        }
+        if (program.lap_period > 0 ||
+            std::any_of(idle_after.begin(), idle_after.end(), [](uint64_t cycles) { return cycles != 0; })) {
             for (const uint64_t cycles : idle_after) {
                 TT_FATAL(
                     cycles <= std::numeric_limits<uint32_t>::max(),

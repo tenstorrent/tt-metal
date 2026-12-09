@@ -33,6 +33,7 @@ struct LapTimeStats {
     double p999 = 0;
     uint32_t underflow = 0;
     uint32_t overflow = 0;
+    uint32_t overruns = 0;  // paced laps whose work took longer than the lap period
     bool from_log = false;
     std::vector<uint32_t> log;  // raw lap durations, first min(laps, LAP_LOG_CAPACITY) laps
 };
@@ -51,6 +52,7 @@ LapTimeStats lap_time_stats(const std::vector<uint32_t>& words) {
     stats.mean = static_cast<double>(sum) / stats.laps;
     stats.underflow = words[base + 5];
     stats.overflow = words[base + 6];
+    stats.overruns = words[base + 7];
     const size_t logged = std::min<size_t>(stats.laps, ft::LAP_LOG_CAPACITY);
     if (words.size() >= ft::LAP_LOG_BASE_WORD_INDEX + logged) {
         const auto first = words.begin() + ft::LAP_LOG_BASE_WORD_INDEX;
@@ -407,7 +409,7 @@ void BandwidthProfiler::read_performance_results(
                             tt::LogTest,
                             "LAPHIST device={} core={} laps={} mhz={:.0f} min_us={:.3f} p50_us={:.3f} p90_us={:.3f} "
                             "p99_us={:.3f} p999_us={:.3f} max_us={:.3f} mean_us={:.3f} underflow={} overflow={} "
-                            "src={}",
+                            "src={} period_us={:.3f} overruns={}",
                             device.device_node_id,
                             core,
                             lap.laps,
@@ -421,7 +423,9 @@ void BandwidthProfiler::read_performance_results(
                             us(lap.mean),
                             lap.underflow,
                             lap.overflow,
-                            lap.from_log ? "log" : "hist");
+                            lap.from_log ? "log" : "hist",
+                            us(sender.stream_->lap_period),
+                            lap.overruns);
                         // Raw lap durations in cycles, for offline analysis (exact means, time series).
                         std::string cycles;
                         cycles.reserve(lap.log.size() * 7);

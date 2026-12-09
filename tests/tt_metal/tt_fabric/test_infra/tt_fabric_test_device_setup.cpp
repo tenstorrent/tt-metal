@@ -1069,6 +1069,17 @@ void TestDevice::set_sender_stream(tt::tt_metal::CoreCoord logical_core, const S
         logical_core,
         stream.idle_after.size(),
         stream.counts.size());
+    // The stream loop drives one router connection, so every segment (each may set its own flow) must leave
+    // through the same one.
+    const auto& configs = sender.get_configs();
+    for (const auto& [config, keys] : configs) {
+        TT_FATAL(
+            keys.size() == 1 && keys == configs.front().second,
+            "Core {}: a stream's segments must all leave through one router (same direction and link); a segment's "
+            "flow needs {} connection(s), not the first segment's",
+            logical_core,
+            keys.size());
+    }
     sender.stream_ = stream;
 }
 
@@ -1471,7 +1482,8 @@ void TestDevice::create_sender_kernels() {
             num_muxes_to_terminate,                              /* NUM_MUXES_TO_TERMINATE */
             sender_vc_id,                                        /* VC_ID */
             !sender.stream_.has_value()          ? 0u            /* STREAM_MODE: 0 none, 1 stream, */
-            : sender.stream_->idle_after.empty() ? 1u            /* 2 stream with idle segments */
+            : sender.stream_->lap_period > 0     ? 3u            /* 2 stream with idle segments, */
+            : sender.stream_->idle_after.empty() ? 1u            /* 3 paced stream (idle + lap grid) */
                                                  : 2u};
 
         // Runtime args with connection type information
@@ -1550,6 +1562,10 @@ void TestDevice::create_sender_kernels() {
             local_args.push_back(sender.stream_->repeat);
             local_args.insert(local_args.end(), sender.stream_->counts.begin(), sender.stream_->counts.end());
             local_args.insert(local_args.end(), sender.stream_->idle_after.begin(), sender.stream_->idle_after.end());
+            if (sender.stream_->lap_period > 0) {
+                local_args.push_back(sender.stream_->lap_period);
+                local_args.push_back(sender.stream_->lead_idle);
+            }
         }
 
         // Add mux termination local args (empty vector if not a mux client)

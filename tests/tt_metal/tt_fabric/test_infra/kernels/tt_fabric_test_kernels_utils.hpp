@@ -97,7 +97,7 @@ inline void write_stream_counters(
 // Lap-time histogram of a benchmark stream sender, from word LAP_HIST_BASE_WORD_INDEX of the result buffer. A lap is
 // one pass through the stream's segments, idle segments included, so with a stream shaped like one token of a
 // model's traffic, the lap time is that token's communication time on this sender (open loop: a lap ends when its
-// last packet is handed to the router). Header words: laps, min, max, sum (u64), underflow, overflow, reserved; then
+// last packet is handed to the router). Header words: laps, min, max, sum (u64), underflow, overflow, overruns; then
 // LAP_HIST_BINS counts. Bins are HDR style: octave [2^e, 2^(e+1)) for e in [LAP_HIST_MIN_EXP, +LAP_HIST_OCTAVES),
 // split into 2^LAP_HIST_MANTISSA_BITS equal bins (~2% wide). Must match tt_fabric_test_memory_map.hpp.
 // The bins are too coarse for sub-2% shifts, so the first LAP_LOG_CAPACITY lap durations (cycles) are also logged
@@ -116,6 +116,8 @@ struct LapHistogram {
     tt_l1_ptr uint32_t* words;
     tt_l1_ptr uint32_t* log;
     uint32_t lap_start = 0;  // wall clock low word: laps are timed with wrap-safe 32-bit deltas (< 2^32 cycles)
+    uint32_t last_lap_start = 0;  // start of the lap lap_done() last recorded, for pace()
+    uint32_t overruns = 0;        // paced laps whose work took longer than the lap period
     uint64_t sum = 0;
     uint32_t laps = 0;
     uint32_t min = 0xFFFFFFFF;
@@ -133,6 +135,7 @@ struct LapHistogram {
     FORCE_INLINE void lap_done() {
         const uint32_t now = get_timestamp_32b();
         const uint32_t cycles = now - lap_start;
+        last_lap_start = lap_start;
         lap_start = now;
         if (laps < LAP_LOG_CAPACITY) {
             log[laps] = cycles;
@@ -153,6 +156,24 @@ struct LapHistogram {
         }
     }
 
+    // Paced laps: wait until the lap that just ended is `period` cycles old and start the next lap on that grid
+    // point; a lap that overran counts and the next starts now. Returns the cycles waited.
+    FORCE_INLINE uint32_t pace(uint32_t period) {
+        const uint32_t deadline = last_lap_start + period;
+        uint32_t now = get_timestamp_32b();
+        if (static_cast<int32_t>(now - deadline) > 0) {
+            overruns++;
+            lap_start = now;
+            return 0;
+        }
+        const uint32_t wait_start = now;
+        while (static_cast<int32_t>(now - deadline) < 0) {
+            now = get_timestamp_32b();
+        }
+        lap_start = deadline;
+        return now - wait_start;
+    }
+
     void finish() {
         words[0] = laps;
         words[1] = laps == 0 ? 0 : min;
@@ -161,6 +182,7 @@ struct LapHistogram {
         words[4] = static_cast<uint32_t>(sum >> 32);
         words[5] = underflow;
         words[6] = overflow;
+        words[7] = overruns;
     }
 };
 

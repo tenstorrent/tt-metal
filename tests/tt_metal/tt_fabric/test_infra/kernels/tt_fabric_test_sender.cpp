@@ -22,7 +22,10 @@ constexpr uint8_t VC_ID = get_compile_time_arg_val(9);
 // of cycles, modelling compute gaps). One argument for both, so senders without idle segments build as before.
 constexpr uint32_t STREAM_ARG = get_compile_time_arg_val(10);
 constexpr bool STREAM_MODE = STREAM_ARG != 0;
-constexpr bool STREAM_IDLE = STREAM_ARG == 2;
+constexpr bool STREAM_IDLE = STREAM_ARG >= 2;
+// Paced laps: lap k starts at loop start + k x lap_period (or at once after an overrun), so senders whose laps
+// differ stay in phase; a leading idle waits at each lap's start.
+constexpr bool STREAM_PACED = STREAM_ARG == 3;
 
 // Select the EDM sender adapter type based on VC_ID:
 // VC0/VC1 use WorkerToFabricEdmSender (stream ID 22), VC2 uses WorkerToFabricEdmSenderVC2 (stream ID 30)
@@ -110,6 +113,8 @@ void kernel_main() {
     // each traffic config in order.
     uint32_t stream_repeat = 0;
     uint32_t stream_counts[NUM_TRAFFIC_CONFIGS];
+    uint32_t stream_lap_period = 0;
+    uint32_t stream_lead_idle = 0;
     if constexpr (STREAM_MODE) {
         stream_repeat = get_local_arg_val<uint32_t>(local_args_idx++);
         for (uint8_t i = 0; i < NUM_TRAFFIC_CONFIGS; i++) {
@@ -119,6 +124,10 @@ void kernel_main() {
             for (uint8_t i = 0; i < NUM_TRAFFIC_CONFIGS; i++) {
                 stream_segment_idle[i] = get_local_arg_val<uint32_t>(local_args_idx++);
             }
+        }
+        if constexpr (STREAM_PACED) {
+            stream_lap_period = get_local_arg_val<uint32_t>(local_args_idx++);
+            stream_lead_idle = get_local_arg_val<uint32_t>(local_args_idx++);
         }
     }
 
@@ -257,6 +266,11 @@ void kernel_main() {
             const uint32_t total_packets = stream_repeat * lap_length;
             position = 0;
             lap_hist.start(static_cast<uint32_t>(loop_start));
+            if constexpr (STREAM_PACED) {
+                if (stream_lead_idle != 0) {
+                    idle_cycles += stream_idle_wait(stream_lead_idle);
+                }
+            }
             for (uint32_t packet = 0; packet < total_packets; packet++) {
                 send_packet(stream_lap_segment[position], stream_lap_header[position]);
                 if constexpr (STREAM_IDLE) {
@@ -267,6 +281,14 @@ void kernel_main() {
                 if (position + 1 == lap_length) {
                     position = 0;
                     lap_hist.lap_done();
+                    if constexpr (STREAM_PACED) {
+                        if (packet + 1 < total_packets) {
+                            idle_cycles += lap_hist.pace(stream_lap_period);
+                            if (stream_lead_idle != 0) {
+                                idle_cycles += stream_idle_wait(stream_lead_idle);
+                            }
+                        }
+                    }
                 } else {
                     position++;
                 }
@@ -274,6 +296,14 @@ void kernel_main() {
         } else {
             lap_hist.start(static_cast<uint32_t>(loop_start));
             for (uint32_t lap = 0; lap < stream_repeat; lap++) {
+                if constexpr (STREAM_PACED) {
+                    if (lap != 0) {
+                        idle_cycles += lap_hist.pace(stream_lap_period);
+                    }
+                    if (stream_lead_idle != 0) {
+                        idle_cycles += stream_idle_wait(stream_lead_idle);
+                    }
+                }
                 for (uint8_t segment = 0; segment < NUM_TRAFFIC_CONFIGS; segment++) {
                     const uint32_t header_address =
                         (uint32_t)sender_config->traffic_config_ptrs[segment]->packet_header;

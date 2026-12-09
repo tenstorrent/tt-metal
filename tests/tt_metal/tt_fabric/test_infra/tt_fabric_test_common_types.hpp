@@ -136,6 +136,10 @@ struct ParsedStreamSegment {
     // An idle segment ({idle: <cycles>}) sends nothing: the worker waits this many cycles before its next packet,
     // which models compute between bursts. It sets no other field.
     std::optional<uint32_t> idle;
+    // Per-segment flow (replaces the stream pattern's ftype / destination for this segment's packets), so one
+    // sender can carry several flows. Every segment must still leave through the stream's one router.
+    std::optional<ChipSendType> ftype;
+    std::optional<ParsedDestinationConfig> destination;
 };
 
 // Upper bound on segments in one stream. Each segment becomes its own traffic config on the sender.
@@ -155,6 +159,9 @@ struct ParsedTrafficPatternConfig {
     // Ordered packet shapes sent in laps; expand_streams turns each segment into its own pattern.
     std::optional<std::vector<ParsedStreamSegment>> stream;
     std::optional<uint32_t> repeat;  // Number of laps through the stream (default 1)
+    // Paced laps: each lap starts lap_period cycles after the previous one (or at once if it overran), so
+    // senders with different laps stay in phase. The lap metric is then each lap's work time, without the pad.
+    std::optional<uint32_t> lap_period;
 };
 
 // Send order for a sender built from a stream: each lap sends counts[i] packets of pattern i, in
@@ -164,6 +171,10 @@ struct StreamProgram {
     uint32_t repeat = 1;
     std::vector<uint32_t> counts;
     std::vector<uint32_t> idle_after;
+    // Paced laps (lap_period > 0): idle_after is always sent, and lead_idle (the stream's leading idle segments)
+    // is waited at the start of every lap instead of after its last packet.
+    uint32_t lap_period = 0;
+    uint32_t lead_idle = 0;
 };
 
 struct ParsedSenderConfig {
