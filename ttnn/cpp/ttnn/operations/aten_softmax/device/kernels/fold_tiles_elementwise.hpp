@@ -35,8 +35,8 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/cb_api.h"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/shifted_exp_sfpu.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/row_scope_sfpu.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/shifted_exp_sfpu.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/row_scope_sfpu.hpp"
 
 namespace aten_softmax {
 

@@ -15,7 +15,7 @@
 #include "api/compute/bcast.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/bcast_col_top.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/bcast_col_top.hpp"
 
 namespace aten_softmax {
 

@@ -32,8 +32,8 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/stats_tile.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/row_scope_sfpu.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/stats_tile.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/row_scope_sfpu.hpp"
 
 #ifdef TRISC_MATH
 #include "sfpi.h"

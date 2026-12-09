@@ -73,8 +73,9 @@
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/aten_softmax_padding.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/aten_softmax_tile_layout.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/aten_softmax_args.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/aten_softmax_padding.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/aten_softmax_tile_layout.hpp"
 
 namespace {
 constexpr uint32_t NEG_FLT_MAX_BITS = 0xFF7FFFFFu;  // -FLT_MAX: a gather pad row's max (never the group max)
@@ -85,26 +86,29 @@ constexpr uint32_t FIRST_BATCH_TRID = 1;
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(1);
-    constexpr uint32_t row_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t block_row_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t block_tile_rows = get_compile_time_arg_val(4);
-    constexpr uint32_t group_size = get_compile_time_arg_val(5);
-    constexpr uint32_t gather_tiles = get_compile_time_arg_val(6);
-    constexpr uint32_t sem_gather = get_compile_time_arg_val(7);
-    constexpr uint32_t regime_id = get_compile_time_arg_val(8);
-    constexpr uint32_t regime_resident = get_compile_time_arg_val(9);
-    constexpr uint32_t regime_split_row = get_compile_time_arg_val(10);
-    constexpr uint32_t regime_streaming = get_compile_time_arg_val(11);
-    // Exchange CB ids (12..23): lane_max, lane_sum, stats_local (compute / writer only), then the reader's.
-    constexpr uint32_t cb_gather_max = get_compile_time_arg_val(15);
-    constexpr uint32_t cb_gather_sum = get_compile_time_arg_val(16);
-    constexpr uint32_t cb_stats_global_out = get_compile_time_arg_val(19);
-    constexpr uint32_t cb_global_max = get_compile_time_arg_val(20);
-    constexpr uint32_t cb_global_norm = get_compile_time_arg_val(21);
-    constexpr uint32_t cb_stats_landing = get_compile_time_arg_val(22);
-    constexpr auto x_args = TensorAccessorArgs<24>();
+    namespace ct = aten_softmax::reader_ct;
+    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(ct::CB_INPUT_TILES);
+    constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(ct::CB_REDUCE_SCALER);
+    constexpr uint32_t row_tiles = get_compile_time_arg_val(ct::ROW_TILES);
+    constexpr uint32_t block_row_tiles = get_compile_time_arg_val(ct::BLOCK_ROW_TILES);
+    constexpr uint32_t block_tile_rows = get_compile_time_arg_val(ct::BLOCK_TILE_ROWS);
+    constexpr uint32_t group_size = get_compile_time_arg_val(ct::GROUP_SIZE);
+    constexpr uint32_t gather_tiles = get_compile_time_arg_val(ct::GATHER_TILES);
+    constexpr uint32_t sem_gather = get_compile_time_arg_val(ct::SEM_GATHER);
+    constexpr uint32_t regime_id = get_compile_time_arg_val(ct::REGIME_ID);
+    constexpr uint32_t regime_resident = get_compile_time_arg_val(ct::REGIME_RESIDENT);
+    constexpr uint32_t regime_split_row = get_compile_time_arg_val(ct::REGIME_SPLIT_ROW);
+    constexpr uint32_t regime_streaming = get_compile_time_arg_val(ct::REGIME_STREAMING);
+    // Exchange CB ids (EXCHANGE_CB_IDS order): lane_max, lane_sum, stats_local (compute / writer only), then the
+    // reader's.
+    constexpr uint32_t xcb = ct::EXCHANGE_CBS;
+    constexpr uint32_t cb_gather_max = get_compile_time_arg_val(xcb + 3);
+    constexpr uint32_t cb_gather_sum = get_compile_time_arg_val(xcb + 4);
+    constexpr uint32_t cb_stats_global_out = get_compile_time_arg_val(xcb + 7);
+    constexpr uint32_t cb_global_max = get_compile_time_arg_val(xcb + 8);
+    constexpr uint32_t cb_global_norm = get_compile_time_arg_val(xcb + 9);
+    constexpr uint32_t cb_stats_landing = get_compile_time_arg_val(xcb + 10);
+    constexpr auto x_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto mc = dataflow_kernel_lib::McastArgs<
         get_named_compile_time_arg_val("mcast_ct_offset"),
         get_named_compile_time_arg_val("mcast_rt_offset")>();
@@ -118,9 +122,12 @@ void kernel_main() {
         regime_id == regime_resident || regime_id == regime_split_row || regime_id == regime_streaming || columns,
         "aten_softmax reader: regime_id is not in the host's REGIME_ID table");
 
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t start_tile_row = get_arg_val<uint32_t>(1);
-    const uint32_t core_tile_rows = get_arg_val<uint32_t>(2);
+    // Slots 0..2 agree between reader_rt and reader_col_rt (X_ADDR, START_TILE_ROW / START_LINE, CORE_*).
+    namespace rt = aten_softmax::reader_rt;
+    namespace col_rt = aten_softmax::reader_col_rt;
+    const uint32_t x_addr = get_arg_val<uint32_t>(rt::X_ADDR);
+    const uint32_t start_tile_row = get_arg_val<uint32_t>(rt::START_TILE_ROW);
+    const uint32_t core_tile_rows = get_arg_val<uint32_t>(rt::CORE_TILE_ROWS);
 
     constexpr uint32_t x_page_bytes = get_tile_size(cb_input_tiles);
     const auto x_accessor = TensorAccessor(x_args, x_addr, x_page_bytes);
@@ -284,9 +291,9 @@ void kernel_main() {
     if constexpr (columns) {
         constexpr bool col_streamed = regime_id == regime_sl_streaming || regime_id == regime_outer_streaming;
         constexpr uint32_t passes = col_streamed ? 2 : 1;  // streamed: online stats pass, then the emit pass
-        const uint32_t lines_per_batch = get_arg_val<uint32_t>(3);
-        const uint32_t elem_page_stride = get_arg_val<uint32_t>(4);
-        const uint32_t batch_page_stride = get_arg_val<uint32_t>(5);
+        const uint32_t lines_per_batch = get_arg_val<uint32_t>(col_rt::LINES_PER_BATCH);
+        const uint32_t elem_page_stride = get_arg_val<uint32_t>(col_rt::ELEM_PAGE_STRIDE);
+        const uint32_t batch_page_stride = get_arg_val<uint32_t>(col_rt::BATCH_PAGE_STRIDE);
         for (uint32_t block_line = 0; block_line < core_tile_rows; block_line += block_tile_rows) {
             // The ragged block (extent < block_tile_rows) is always this core's last.
             const uint32_t extent =
@@ -380,15 +387,16 @@ void kernel_main() {
         // of the next row), read into its own CB.
         constexpr bool ragged = get_named_compile_time_arg_val("split_rows_per_group") > 1;
         constexpr uint32_t cb_input_tail = get_named_compile_time_arg_val("cb_input_tail");
-        const uint32_t seg_start = get_arg_val<uint32_t>(3);
-        const uint32_t seg_tiles = get_arg_val<uint32_t>(4);
-        const bool is_root = get_arg_val<uint32_t>(5) != 0;
-        const uint32_t gather_count = get_arg_val<uint32_t>(6);  // root: one gather increment per piece of the group
-        const uint32_t landing_row = get_arg_val<uint32_t>(7);
-        const uint32_t tail_tile_row = get_arg_val<uint32_t>(8);
-        const uint32_t tail_seg_start = get_arg_val<uint32_t>(9);
-        const uint32_t tail_tiles = get_arg_val<uint32_t>(10);  // 0: no second piece
-        const uint32_t tail_landing_row = get_arg_val<uint32_t>(11);
+        const uint32_t seg_start = get_arg_val<uint32_t>(rt::SEG_START);
+        const uint32_t seg_tiles = get_arg_val<uint32_t>(rt::SEG_TILES);
+        const bool is_root = get_arg_val<uint32_t>(rt::IS_ROOT) != 0;
+        // root: one gather increment per piece of the group
+        const uint32_t gather_count = get_arg_val<uint32_t>(rt::GATHER_COUNT);
+        const uint32_t landing_row = get_arg_val<uint32_t>(rt::LANDING_ROW);
+        const uint32_t tail_tile_row = get_arg_val<uint32_t>(rt::TAIL_TILE_ROW);
+        const uint32_t tail_seg_start = get_arg_val<uint32_t>(rt::TAIL_SEG_START);
+        const uint32_t tail_tiles = get_arg_val<uint32_t>(rt::TAIL_TILES);  // 0: no second piece
+        const uint32_t tail_landing_row = get_arg_val<uint32_t>(rt::TAIL_LANDING_ROW);
 
         // Gather pad rows of a one-row split (root only; see the file header). Written once: the gather tiles are
         // filled once. (A ragged split's pads are written by each row's last piece, writer side.)

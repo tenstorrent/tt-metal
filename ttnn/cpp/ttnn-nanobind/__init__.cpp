@@ -86,6 +86,7 @@
 #include "ttnn/operations/randn/randn_nanobind.hpp"
 #include "ttnn/operations/experimental/test/hang_device/hang_device_operation_nanobind.hpp"
 #include "ttnn/operations/aten_typecast/aten_typecast_nanobind.hpp"
+#include "ttnn/operations/aten_softmax/aten_softmax_nanobind.hpp"
 
 namespace nb = nanobind;
 
@@ -233,6 +234,9 @@ void py_module(nb::module_& mod) {
 
     auto m_aten_typecast = mod.def_submodule("aten_typecast", "aten_typecast operation");
     aten_typecast::bind_aten_typecast_operation(m_aten_typecast);
+
+    auto m_aten_softmax = mod.def_submodule("aten_softmax", "aten_softmax operation");
+    aten_softmax::bind_aten_softmax_operation(m_aten_softmax);
 }
 }  // namespace ttnn::operations
 

@@ -102,12 +102,13 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/scalar.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/fold_tiles_elementwise.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/shifted_exp_sfpu.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/emit_rows_sfpu.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/col0_post_ops_sfpu.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/streamed_block_ops.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/split_combine_sfpu.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/aten_softmax_args.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/fold_tiles_elementwise.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/shifted_exp_sfpu.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/emit_rows_sfpu.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/col0_post_ops_sfpu.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/streamed_block_ops.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/split_combine_sfpu.hpp"
 
 namespace ckl = compute_kernel_lib;
 
@@ -118,39 +119,42 @@ using aten_softmax::NEG_FLT_MAX_BITS;
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_row_max = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_exp_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_row_norm = get_compile_time_arg_val(4);
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(5);
-    constexpr uint32_t exp_block_lanes = get_compile_time_arg_val(6);  // x tiles per exp DEST window (+ the max)
+    namespace ct = aten_softmax::compute_ct;
+    // The exchange CB ids follow ct::EXCHANGE_CBS in aten_softmax::EXCHANGE_CB_IDS order.
+    constexpr uint32_t xcb = ct::EXCHANGE_CBS;
+    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(ct::CB_INPUT_TILES);
+    constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(ct::CB_REDUCE_SCALER);
+    constexpr uint32_t cb_row_max = get_compile_time_arg_val(ct::CB_ROW_MAX);
+    constexpr uint32_t cb_exp_tiles = get_compile_time_arg_val(ct::CB_EXP_TILES);
+    constexpr uint32_t cb_row_norm = get_compile_time_arg_val(ct::CB_ROW_NORM);
+    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(ct::CB_OUTPUT_TILES);
+    constexpr uint32_t exp_block_lanes = get_compile_time_arg_val(ct::EXP_BLOCK_LANES);  // x tiles per exp window
     // Emit lanes: last_resident / last_split_row, input tiles per emit_rows DEST window; last_streaming, the emit
     // chain's DEST lanes.
-    constexpr uint32_t emit_lanes = get_compile_time_arg_val(7);
-    constexpr uint32_t row_tiles = get_compile_time_arg_val(8);
-    constexpr uint32_t block_row_tiles = get_compile_time_arg_val(9);
-    constexpr uint32_t block_tile_rows = get_compile_time_arg_val(10);
-    constexpr uint32_t group_size = get_compile_time_arg_val(11);
-    constexpr uint32_t gather_tiles = get_compile_time_arg_val(12);
-    constexpr uint32_t regime_id = get_compile_time_arg_val(14);
-    constexpr uint32_t regime_resident = get_compile_time_arg_val(15);
-    constexpr uint32_t regime_split_row = get_compile_time_arg_val(16);
-    constexpr uint32_t regime_streaming = get_compile_time_arg_val(17);
-    constexpr uint32_t cb_lane_max = get_compile_time_arg_val(18);
-    constexpr uint32_t cb_lane_sum = get_compile_time_arg_val(19);
-    constexpr uint32_t cb_stats_local = get_compile_time_arg_val(20);
-    constexpr uint32_t cb_gather_max = get_compile_time_arg_val(21);
-    constexpr uint32_t cb_gather_sum = get_compile_time_arg_val(22);
-    // 23 / 24: cb_combine_max / cb_combine_terms — unallocated since Perf 2 (the combine is one DEST window).
-    constexpr uint32_t cb_stats_global_out = get_compile_time_arg_val(25);
-    constexpr uint32_t cb_global_max = get_compile_time_arg_val(26);
-    constexpr uint32_t cb_global_norm = get_compile_time_arg_val(27);
-    constexpr uint32_t cb_stats_landing = get_compile_time_arg_val(28);  // root: the online combine's arrival order
-    constexpr uint32_t mode_id = get_compile_time_arg_val(30);
-    constexpr uint32_t mode_softmax = get_compile_time_arg_val(31);
-    constexpr uint32_t mode_safe_softmax = get_compile_time_arg_val(32);
-    constexpr uint32_t mode_log_softmax = get_compile_time_arg_val(33);
+    constexpr uint32_t emit_lanes = get_compile_time_arg_val(ct::EMIT_LANES);
+    constexpr uint32_t row_tiles = get_compile_time_arg_val(ct::ROW_TILES);
+    constexpr uint32_t block_row_tiles = get_compile_time_arg_val(ct::BLOCK_ROW_TILES);
+    constexpr uint32_t block_tile_rows = get_compile_time_arg_val(ct::BLOCK_TILE_ROWS);
+    constexpr uint32_t group_size = get_compile_time_arg_val(ct::GROUP_SIZE);
+    constexpr uint32_t gather_tiles = get_compile_time_arg_val(ct::GATHER_TILES);
+    constexpr uint32_t regime_id = get_compile_time_arg_val(ct::REGIME_ID);
+    constexpr uint32_t regime_resident = get_compile_time_arg_val(ct::REGIME_RESIDENT);
+    constexpr uint32_t regime_split_row = get_compile_time_arg_val(ct::REGIME_SPLIT_ROW);
+    constexpr uint32_t regime_streaming = get_compile_time_arg_val(ct::REGIME_STREAMING);
+    constexpr uint32_t cb_lane_max = get_compile_time_arg_val(xcb + 0);
+    constexpr uint32_t cb_lane_sum = get_compile_time_arg_val(xcb + 1);
+    constexpr uint32_t cb_stats_local = get_compile_time_arg_val(xcb + 2);
+    constexpr uint32_t cb_gather_max = get_compile_time_arg_val(xcb + 3);
+    constexpr uint32_t cb_gather_sum = get_compile_time_arg_val(xcb + 4);
+    // xcb + 5 / 6: cb_combine_max / cb_combine_terms — unallocated since Perf 2 (the combine is one DEST window).
+    constexpr uint32_t cb_stats_global_out = get_compile_time_arg_val(xcb + 7);
+    constexpr uint32_t cb_global_max = get_compile_time_arg_val(xcb + 8);
+    constexpr uint32_t cb_global_norm = get_compile_time_arg_val(xcb + 9);
+    constexpr uint32_t cb_stats_landing = get_compile_time_arg_val(xcb + 10);  // root: the combine's arrival order
+    constexpr uint32_t mode_id = get_compile_time_arg_val(ct::MODE_ID);
+    constexpr uint32_t mode_softmax = get_compile_time_arg_val(ct::MODE_SOFTMAX);
+    constexpr uint32_t mode_safe_softmax = get_compile_time_arg_val(ct::MODE_SAFE_SOFTMAX);
+    constexpr uint32_t mode_log_softmax = get_compile_time_arg_val(ct::MODE_LOG_SOFTMAX);
     static_assert(
         mode_id == mode_softmax || mode_id == mode_safe_softmax || mode_id == mode_log_softmax,
         "aten_softmax compute: mode_id is not in the host's MODE_ID table");
@@ -218,7 +222,8 @@ void kernel_main() {
         }
     };
 
-    const uint32_t core_tile_rows = get_arg_val<uint32_t>(0);
+    // compute_rt::CORE_TILE_ROWS == compute_col_rt::CORE_LINES (slot 0 of both layouts).
+    const uint32_t core_tile_rows = get_arg_val<uint32_t>(aten_softmax::compute_rt::CORE_TILE_ROWS);
 
     DataflowBuffer dfb_input_tiles(cb_input_tiles);
     DataflowBuffer dfb_reduce_scaler(cb_reduce_scaler);
@@ -697,7 +702,8 @@ void kernel_main() {
     if constexpr (columns) {
         column_schedule.template operator()<regime_id>();
     } else if constexpr (!long_rows) {
-        const uint32_t start_tile_row = get_arg_val<uint32_t>(4);  // the core's first global tile row (row scope)
+        // the core's first global tile row (row scope)
+        const uint32_t start_tile_row = get_arg_val<uint32_t>(aten_softmax::compute_rt::START_TILE_ROW);
         for (uint32_t block_row = 0; block_row < core_tile_rows; block_row += block_tile_rows) {
             // The ragged block (block_extent < block_tile_rows) is always this core's last.
             const uint32_t block_extent =
@@ -735,16 +741,16 @@ void kernel_main() {
             }
         }
     } else {
-        const uint32_t seg_tiles = get_arg_val<uint32_t>(1);
-        const bool is_root = get_arg_val<uint32_t>(2) != 0;
+        const uint32_t seg_tiles = get_arg_val<uint32_t>(aten_softmax::compute_rt::SEG_TILES);
+        const bool is_root = get_arg_val<uint32_t>(aten_softmax::compute_rt::IS_ROOT) != 0;
         // Ragged split (R6): the core's second piece (0 tiles: none) and the CBs it runs through.
         constexpr bool ragged = get_named_compile_time_arg_val("split_rows_per_group") > 1;
         constexpr uint32_t cb_input_tail = get_named_compile_time_arg_val("cb_input_tail");
         constexpr uint32_t cb_row_max_tail = get_named_compile_time_arg_val("cb_row_max_tail");
-        const uint32_t tail_tiles = get_arg_val<uint32_t>(3);
+        const uint32_t tail_tiles = get_arg_val<uint32_t>(aten_softmax::compute_rt::TAIL_TILES);
         // Global tile rows (row scope): the core's first row (piece 0 / its streamed rows) and its second piece's.
-        const uint32_t start_tile_row = get_arg_val<uint32_t>(4);
-        const uint32_t tail_tile_row = get_arg_val<uint32_t>(5);
+        const uint32_t start_tile_row = get_arg_val<uint32_t>(aten_softmax::compute_rt::START_TILE_ROW);
+        const uint32_t tail_tile_row = get_arg_val<uint32_t>(aten_softmax::compute_rt::TAIL_TILE_ROW);
 
         DataflowBuffer dfb_stats_local(cb_stats_local);
         DataflowBuffer dfb_gather_max(cb_gather_max);

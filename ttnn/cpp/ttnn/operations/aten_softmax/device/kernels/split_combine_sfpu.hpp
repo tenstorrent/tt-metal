@@ -67,9 +67,9 @@
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/shifted_exp_sfpu.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/fold_tiles_elementwise.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/row_scope_sfpu.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/shifted_exp_sfpu.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/fold_tiles_elementwise.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/row_scope_sfpu.hpp"
 
 namespace aten_softmax::split_combine {
 
