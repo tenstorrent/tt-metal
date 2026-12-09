@@ -233,3 +233,6 @@ inline __attribute__((always_inline)) auto vec_add_scalar(const Tensor<D, RD>& a
 }
 
 } // namespace llk
+
+// The SFPU functions with more than one Dest operand (vec_add, vec_sub, vec_mul, vec_max, vec_copy, vec_silu_glu).
+#include "compute_api/vec_binary.h"
