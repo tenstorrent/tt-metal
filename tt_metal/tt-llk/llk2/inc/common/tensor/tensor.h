@@ -38,6 +38,8 @@
 //   owner             the same tensor under another owner: owned_by, as_owned
 //   run-time sizes    a size that is a bound in the spec and a count in the Tensor: runtime_rows, runtime_cols
 //   views             a block of an L1 tensor's tile grid: rows, cols, row, tile, and the general narrow and select
+//   Dest views        (llk-regen extension llk2.ext.dest_views) the same views of a Dest tensor, plus tiles<N>(t, i):
+//                     tile i of a Dest acquisition, 1.0's Dest tile index
 
 #pragma once
 
@@ -607,21 +609,62 @@ constexpr Spec block_of(Spec s, std::uint32_t rows, std::uint32_t cols)
     return s;
 }
 
+/// Tiles from one element of s to the next along dim (Rows or Cols): a tile row's step, or one tile.
+constexpr std::uint32_t tiles_per_element(const Shape& s, Dim dim)
+{
+    return dim == Rows ? tile_row_step(s) : 1;
+}
+
+/// The spec of a rows x cols tile block of a Dest tensor s: Dest's row strides for the block's sizes. Only blocks that
+/// are contiguous in Dest are views (is_dest_view_block), so the block's strides are always dest_strides.
+constexpr Spec dest_block_of(Spec s, std::uint32_t rows, std::uint32_t cols)
+{
+    s.shape.sizes[TileY] = rows;
+    s.shape.sizes[TileX] = cols;
+    s.shape.strides      = dest_strides(s.shape.sizes);
+    return s;
+}
+
 /// s with `length` tiles along dim (Rows or Cols) and all of its other dim.
 constexpr Spec narrowed(const Spec& s, Dim dim, std::uint32_t length)
 {
+    if (s.storage == Storage::Dest)
+    {
+        return dim == Rows ? dest_block_of(s, length, s.shape.sizes[TileX]) : dest_block_of(s, s.shape.sizes[TileY], length);
+    }
     return dim == Rows ? block_of(s, length, s.shape.sizes[TileX]) : block_of(s, s.shape.sizes[TileY], length);
+}
+
+/// s is a Dest tensor laid out as an op or a Dest ring lays it out: Dest's row strides from offset 0 (laid_out).
+constexpr bool is_dest_laid_out(const Spec& s)
+{
+    return s.storage == Storage::Dest && equal(s.shape.strides, dest_strides(s.shape.sizes)) && s.shape.offset == 0;
+}
+
+/// Dest rows of one of s's tiles (a Dest tensor): 64 for a 32x32 tile.
+constexpr std::uint32_t dest_rows_per_tile(const Spec& s)
+{
+    return s.shape.strides[TileX] / dest_row_datums;
+}
+
+/// `length` elements along dim of a Dest tensor s are a block that is contiguous in Dest, so every op reads and
+/// writes it as a tensor of its own: whole tile rows, or tile columns of a tensor one tile row tall. A window (some
+/// tile columns of several tile rows) is not: its tile rows are not adjacent in Dest.
+constexpr bool is_dest_view_block(const Spec& s, Dim dim, std::uint32_t length)
+{
+    return is_dest_laid_out(s) && (dim == Rows || s.shape.sizes[TileY] == 1 || length == s.shape.sizes[TileX]);
+}
+
+/// From one element of s along dim to the next, in s's address unit: L1 bytes, or Dest rows.
+constexpr std::uint32_t view_step(const Spec& s, Dim dim)
+{
+    return s.storage == Storage::Dest ? s.shape.strides[dim] / dest_row_datums : tiles_per_element(s.shape, dim) * tile_bytes(s);
 }
 
 /// The compile-time object of narrowed(S, D, Length): one per value, so equal blocks are one Tensor type.
 template <const auto& S, Dim D, std::uint32_t Length>
 inline constexpr const Spec& narrowed_spec = spec_object<narrowed(S, D, Length)>;
 
-/// Tiles from one element of s to the next along dim (Rows or Cols): a tile row's step, or one tile.
-constexpr std::uint32_t tiles_per_element(const Shape& s, Dim dim)
-{
-    return dim == Rows ? tile_row_step(s) : 1;
-}
 
 // With ENABLE_LLK_ASSERT, LLK_ASSERT is an asm statement, which C++17 flags in a constexpr function (C++20 allows it,
 // and it is never reached in a constant evaluation that passes). -Wpragmas: older compilers do not know the option.
@@ -633,15 +676,21 @@ constexpr std::uint32_t tiles_per_element(const Shape& s, Dim dim)
 template <Dim D, std::uint32_t Length, const auto& S, class R>
 constexpr auto narrow(const Tensor<S, R>& t, std::uint32_t start)
 {
-    static_assert(S.storage == Storage::L1, "views are of L1 tensors");
     static_assert(D == Rows || D == Cols, "a view is of the tile grid: narrow<Rows, N> or narrow<Cols, N>");
+    static_assert(
+        S.storage == Storage::L1 || is_dest_laid_out(S),
+        "a view of a Dest tensor is of one laid out as an op or a Dest ring lays it out (Dest's row strides, offset 0)");
+    static_assert(
+        S.storage == Storage::L1 || D == Rows || S.shape.sizes[TileY] == 1 || Length == S.shape.sizes[TileX],
+        "a view of a Dest tensor is contiguous in Dest: whole tile rows, or tile columns of a tensor one tile row tall. Not ported: a window of a Dest "
+        "tensor (use tiles<N>(t, i) for a run of tiles)");
     static_assert(
         !has_runtime_size(S),
         "a view of a tensor with a run-time size: not ported. Take the tensor under its spec without the run-time size, and give the length to the view "
         "(rows_up_to / cols_up_to)");
     static_assert(Length >= 1 && Length <= S.shape.sizes[D], "narrow: the length is from 1 to the tensor's size along the dim");
     LLK_ASSERT(start + Length <= S.shape.sizes[D], "narrow: start + length is past the tensor's end");
-    return Tensor<narrowed_spec<S, D, Length>>(t.address + start * tiles_per_element(S.shape, D) * tile_bytes(S));
+    return Tensor<narrowed_spec<S, D, Length>>(t.address + start * view_step(S, D));
 }
 
 /// narrow with a run-time length: `length` (1..Bound) elements along D from element `start`. Bound is what every
@@ -651,7 +700,7 @@ constexpr auto narrow(const Tensor<S, R>& t, std::uint32_t start)
 template <Dim D, std::uint32_t Bound, const auto& S, class R>
 constexpr auto narrow_up_to(const Tensor<S, R>& t, std::uint32_t start, std::uint32_t length)
 {
-    static_assert(S.storage == Storage::L1, "views are of L1 tensors");
+    static_assert(S.storage == Storage::L1, "a view with a run-time length is of an L1 tensor. Not ported: a Dest view with a run-time length");
     static_assert(D == Rows || D == Cols, "a view is of the tile grid: narrow_up_to<Rows, N> or narrow_up_to<Cols, N>");
     static_assert(
         !has_runtime_size(S),
@@ -716,12 +765,96 @@ constexpr auto cols_up_to(const Tensor<S, R>& t, std::uint32_t c0, std::uint32_t
     return narrow_up_to<Cols, Bound>(t, c0, n);
 }
 
-/// Tile i of a column of tiles (a tensor one tile wide).
+/// Tile i of a column of tiles (an L1 tensor one tile wide), or tile i of a Dest tensor (Dest views, below).
+template <const auto& S, class R>
+constexpr auto tile(const Tensor<S, R>& t, std::uint32_t i);
+
+// ---- Dest views (llk-regen extension llk2.ext.dest_views) ------------------------------------------------------------
+//
+// A view of a Dest tensor: the views above, and a run of tiles, of a Dest tensor that an op or a Dest ring laid out.
+// LLK 1.0 names a Dest tile by its index in the tile_regs_acquire'd section (copy_tile(cb, i, k), pack_tile(k, cb),
+// add_binary_tile(a, b, c)); LLK 2.0 names it by a view of the ring's tensor:
+//
+//   const auto acc = llk::reserve_back<AccRing>();          // [1 x 8] tiles: the section 1.0's tile_regs_acquire took
+//   llk::copy(x, llk::tile(acc, 0));                         // 1.0: copy_tile(cb_x, 0, 0)
+//   llk::copy(y, llk::tile(acc, 1));                         //      copy_tile(cb_y, 0, 1)
+//   const auto e = llk::vec_exp(llk::tile(acc, 1));          //      exp_tile(1)
+//   llk::pack(llk::tiles<2>(acc, 0), out_slot);              //      pack_tile(0, cb_out); pack_tile(1, cb_out)
+//   llk::release(acc);                                       // the section goes back; never release a view
+//
+//   tile(t, i)              tile i of t, row-major over t's tile grid (Dest's order): [1 x 1]
+//   tiles<N>(t, i0)         N tiles of t from tile i0, row-major: [1 x N]; tiles<N, I0>(t) checks I0 + N at compile time
+//   narrow / select / rows  as for L1, when the block is contiguous in Dest: whole tile rows, or tile columns of a
+//   / cols / row            tensor one tile row tall
+//
+// A Dest view is a Tensor at the first Dest row of its block (t.address + i * dest_rows_per_tile), with t's format,
+// tile and owner, and NoRelease: release the ring's tensor, once, after the last use of any view of it. Every op that
+// takes a Dest tensor takes a view (copy, add / sub / mul, matmul, reduce and vec write one; vec and pack read one):
+// their accepts read the spec's sizes, and a view's strides are Dest's for its own sizes.
+//
+// Owners. A view starts with t's owner, and an op on it returns the view under the op's (thread, unit), as for any
+// tensor. t's own type does not learn what wrote its views: before an op reads t (or a larger view) that different
+// units wrote parts of, join them, so the op's hand-off waits for every writer:
+//
+//   const auto all = llk::rejoin(acc, e);                    // acc, owned as e is; its thread waits for its FPU and SFPU
+//   llk::pack(all, out_slot);
+//
+// rejoin(t, parts...) checks that the parts are Dest tensors owned on one thread (that of t, or t is nobody's), waits
+// on that thread until the units that thread drives (math: FPU and SFPU; pack: SFPU and packer) are idle, and returns
+// t owned as the last part is. Reading a view that one op wrote needs no rejoin (its own owner hands it over).
+//
+// Not ported: a window of a Dest tensor (tile columns of several tile rows), a Dest view with a run-time length, a
+// view of a Dest tensor with a run-time size.
+
+/// The spec of a run of n tiles of a Dest tensor s, row-major: one tile row of n tiles.
+constexpr Spec dest_run(Spec s, std::uint32_t n)
+{
+    return dest_block_of(s, 1, n);
+}
+
+/// The compile-time object of dest_run(S, N).
+template <const auto& S, std::uint32_t N>
+inline constexpr const Spec& dest_run_spec = spec_object<dest_run(S, N)>;
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpragmas"
+#pragma GCC diagnostic ignored "-Wc++20-extensions"
+
+/// N tiles of the Dest tensor t from its tile i0 (row-major over t's tile grid, Dest's order): a [1 x N] Dest tensor.
+template <std::uint32_t N, const auto& S, class R>
+constexpr auto tiles(const Tensor<S, R>& t, std::uint32_t i0)
+{
+    static_assert(S.storage == Storage::Dest, "tiles<N>(t, i) is a run of tiles of a Dest tensor: for L1 use rows and cols");
+    static_assert(is_dest_laid_out(S), "a view of a Dest tensor is of one laid out as an op or a Dest ring lays it out (Dest's row strides, offset 0)");
+    static_assert(!has_runtime_size(S), "a view of a Dest tensor with a run-time size: not ported");
+    static_assert(N >= 1 && N <= tile_count(S.shape), "tiles<N>: N is from 1 to the tensor's tile count");
+    LLK_ASSERT(i0 + N <= tile_count(S.shape), "tiles<N>(t, i0): i0 + N is past the tensor's last tile");
+    return Tensor<dest_run_spec<S, N>>(t.address + i0 * dest_rows_per_tile(S));
+}
+
+#pragma GCC diagnostic pop
+
+/// tiles from a compile-time first tile I0: checked to lie inside t.
+template <std::uint32_t N, std::uint32_t I0, const auto& S, class R>
+constexpr auto tiles(const Tensor<S, R>& t)
+{
+    static_assert(S.storage == Storage::Dest, "tiles<N>(t, i) is a run of tiles of a Dest tensor: for L1 use rows and cols");
+    static_assert(I0 + N <= tile_count(S.shape), "tiles<N, I0>(t): I0 + N is past the tensor's last tile");
+    return tiles<N>(t, I0);
+}
+
 template <const auto& S, class R>
 constexpr auto tile(const Tensor<S, R>& t, std::uint32_t i)
 {
-    static_assert(S.shape.sizes[TileX] == 1, "tile(t, i) is for a tensor one tile wide: use row and cols");
-    return select<Rows>(t, i);
+    if constexpr (S.storage == Storage::Dest)
+    {
+        return tiles<1>(t, i);
+    }
+    else
+    {
+        static_assert(S.shape.sizes[TileX] == 1, "tile(t, i) is for a tensor one tile wide: use row and cols");
+        return select<Rows>(t, i);
+    }
 }
 
 } // namespace llk
