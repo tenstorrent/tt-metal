@@ -63,6 +63,8 @@ constexpr auto kCurMmOutCbIndex = tt::CBIndex::c_14;     // used for holding cur
 
 constexpr auto kOutputCbIndex = tt::CBIndex::c_15;
 constexpr auto kGateCbIndex = tt::CBIndex::c_16;
+// Default-mode copy of the row's exp sum: the sum CBs are UnpackToDestFp32, which the row-reduce matmul cannot read.
+constexpr auto kSumReduceCbIndex = tt::CBIndex::c_18;
 
 constexpr uint32_t kNumScalerTiles = 1U;
 constexpr uint32_t kNumCausalMaskTiles = 2U;  // [0] = causal-diag pattern (0 kept / -1e9 masked),
@@ -422,6 +424,9 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     desc.cbs.push_back(make_cb_descriptor(
         all_cores, kCurSumExpCbIndex, precise_data_format, float32_single_tile_size_bytes, kExpSumTiles));
 
+    desc.cbs.push_back(make_cb_descriptor(
+        all_cores, kSumReduceCbIndex, precise_data_format, float32_single_tile_size_bytes, kExpSumTiles));
+
     desc.cbs.push_back(
         make_cb_descriptor(all_cores, kPrevMmOutCbIndex, precise_data_format, float32_single_tile_size_bytes, vWt));
 
@@ -558,6 +563,9 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         std::vector<tt::tt_metal::UnpackToDestMode> mode(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         mode[kPrevMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         mode[kCurMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        // The running exp sum, so it is rescaled and read back as exactly as the output accumulator.
+        mode[kPrevSumExpCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        mode[kCurSumExpCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         return mode;
     };
 

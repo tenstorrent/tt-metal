@@ -52,7 +52,7 @@ constexpr uint32_t cb_value = tt::CBIndex::c_2;
 constexpr uint32_t cb_attn_mask = tt::CBIndex::c_3;
 constexpr uint32_t cb_intermediates = tt::CBIndex::c_4;
 constexpr uint32_t cb_reduction_scaler = tt::CBIndex::c_5;
-constexpr uint32_t cb_matmul_reduce = tt::CBIndex::c_6;  // isn't used right now, for debugging only
+constexpr uint32_t cb_matmul_reduce = tt::CBIndex::c_6;  // column of ones for the exp sum's row reduce
 constexpr uint32_t cb_attention_weights = tt::CBIndex::c_7;
 
 constexpr uint32_t cb_prev_max = tt::CBIndex::c_8;       // used to store previous max value
@@ -65,6 +65,7 @@ constexpr uint32_t cb_cur_mm_out = tt::CBIndex::c_14;    // used for holding cur
 
 constexpr uint32_t cb_output = tt::CBIndex::c_15;
 constexpr uint32_t cb_gate = tt::CBIndex::c_16;
+constexpr uint32_t cb_sum_reduce = tt::CBIndex::c_18;  // default-mode copy of the row's exp sum for its row reduce
 
 /**
  * Process a single row of the SDPA computation.
@@ -272,13 +273,13 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
     // Finalize output
     cb_wait_front(alias_cb_prev_mm_out, vWt);
 
-    row_reduce_tile_inplace<cb_reduction_scaler, cb_matmul_reduce>(alias_cb_prev_sum_exp);
+    row_reduce_exp_sum_inplace<cb_matmul_reduce, cb_sum_reduce>(alias_cb_prev_sum_exp);
     cb_wait_front(alias_cb_prev_sum_exp, onetile);
 
 #ifdef RETURN_INTERMEDIATES
     // Compute lse = scale*max + log(sum_exp) in FP32 DST, pack to FP32 intermediates CB.
     // Max is unscaled; scale is applied here to produce correct LSE for backward pass.
-    compute_and_pack_lse(alias_cb_prev_sum_exp, alias_cb_prev_max, cb_intermediates, cb_matmul_reduce, scaler_bits);
+    compute_and_pack_lse(alias_cb_prev_sum_exp, alias_cb_prev_max, cb_intermediates, scaler_bits);
 #endif
 
     // recip(sum_exp) still needed for output normalization: O = mm_out * (1/sum_exp)
@@ -300,8 +301,10 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
             copy_tile(alias_cb_prev_mm_out, tile_idx + block_idx, block_idx);
         }
 
-        // Load 1/sum_exp with column broadcast to DST[block_size]
-        init_unary_bcast_col(alias_cb_prev_sum_exp);
+        // Load 1/sum_exp with column broadcast to DST[block_size]. The sum CBs are UnpackToDestFp32, so unary_bcast
+        // reads them exactly (through DST, not SrcB); its own init matches that path.
+        reconfig_data_format(alias_cb_prev_sum_exp, alias_cb_prev_sum_exp);
+        unary_bcast_init<BroadcastType::COL>(alias_cb_prev_sum_exp);
         unary_bcast<BroadcastType::COL>(alias_cb_prev_sum_exp, 0, block_size);
 
         // SFPU multiply: DST[i] = mm_out[i] * (1/sum_exp)
