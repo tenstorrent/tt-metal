@@ -5,6 +5,14 @@
 // unified implementation for every expert above the token threshold, then moe_fused_swiglu for the rest. A program
 // holds one kernel per processor per core, so the two passes share this binary; the host merges the two programs
 // (hybrid_program_factory.cpp).
+#include "hybrid_dfb_shims.hpp"
+// The fused body reads the unified pass's weight sequences, which the host binds once for both
+// (hybrid_program_factory.cpp).
+namespace hyb_fused::tensor {
+using namespace ::tensor;
+inline constexpr auto w_ups = ::tensor::up_projs;
+inline constexpr auto w_downs = ::tensor::down_projs;
+}  // namespace hyb_fused::tensor
 #include "hybrid_fused_semaphores.hpp"
 
 #define HYB_NS hyb_fused

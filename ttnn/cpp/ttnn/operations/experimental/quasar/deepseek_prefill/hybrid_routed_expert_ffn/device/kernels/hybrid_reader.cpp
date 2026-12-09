@@ -6,9 +6,10 @@
 // holds one kernel per processor per core, so the two passes share this binary; the host merges the two programs
 // (hybrid_program_factory.cpp).
 
-// Both implementations name their bias DFBs and bias tensor sequences alike, so the host binds the fused ones as
-// fused_<name> (hybrid_program_factory.cpp); this maps the fused body's names back. Every other name it uses is the
-// merged kernel's own, found through the using-directives.
+// Both implementations name their bias DFBs alike, so the host binds the fused ones as fused_<name>
+// (hybrid_program_factory.cpp); this maps the fused body's names back. The fused body reads the unified pass's weight
+// sequences, which the host binds once for both. Every other name it uses is the merged kernel's own, found through
+// the using-directives.
 #ifdef FUSE_BIAS
 namespace hyb_fused::dfb {
 using namespace ::dfb;
@@ -16,14 +17,14 @@ inline constexpr auto gate_bias = ::dfb::fused_gate_bias;
 inline constexpr auto up_bias = ::dfb::fused_up_bias;
 inline constexpr auto down_bias = ::dfb::fused_down_bias;
 }  // namespace hyb_fused::dfb
+#endif
 namespace hyb_fused::tensor {
 using namespace ::tensor;
-inline constexpr auto gate_biases = ::tensor::fused_gate_biases;
-inline constexpr auto up_biases = ::tensor::fused_up_biases;
-inline constexpr auto down_biases = ::tensor::fused_down_biases;
+inline constexpr auto w_gates = ::tensor::gate_projs;
+inline constexpr auto w_downs = ::tensor::down_projs;
 }  // namespace hyb_fused::tensor
-#endif
 
+#include "hybrid_dfb_shims.hpp"
 #include "hybrid_fused_semaphores.hpp"
 
 #define HYB_NS hyb_fused

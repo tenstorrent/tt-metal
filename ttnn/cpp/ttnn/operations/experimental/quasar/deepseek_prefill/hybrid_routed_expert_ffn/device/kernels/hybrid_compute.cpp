@@ -27,6 +27,7 @@ inline constexpr auto down_bias = ::dfb::fused_down_bias;
 }  // namespace hyb_fused::dfb
 #endif
 
+#include "hybrid_dfb_shims.hpp"
 #define HYB_NS hyb_fused
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/moe_fused_swiglu/device/kernels/moe_fused_swiglu_compute.cpp"
 #undef HYB_NS
