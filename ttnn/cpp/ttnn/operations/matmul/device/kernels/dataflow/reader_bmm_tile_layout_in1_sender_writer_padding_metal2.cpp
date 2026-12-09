@@ -596,55 +596,10 @@ void kernel_main() {
                             dfb_in3.get_write_ptr();        // copy start address of block, to be used for mcasting
                         uint32_t in3_block_size_bytes = 0;  // can be optimized later, pass it to kernel
 
-#ifdef IN1_DRAM_WIDTH_SHARDED
-                        uint32_t l1_write_addr_in3_offset = 0;
-                        uint32_t next_bank_id_and_dram_stride_index = 0;
-
-                        // Bias is read by bank, like in1.
-                        const BankView bias_dram_bank(s3);
-                        for (uint32_t i = 0; i < num_dram_shards_to_read; ++i) {
-                            uint32_t bias_shard_bank_id = get_vararg(next_bank_id_and_dram_stride_index + 1);
-                            uint32_t bias_shard_base_offset = 0;
-                            if (i == 0) {
-                                // dram_tensor_start_offset is in in1 tile bytes; convert to
-                                // bias tile bytes since bias_dtype may differ from in1_dtype.
-                                bias_shard_base_offset += (dram_tensor_start_offset / in1_single_tile_size_bytes) *
-                                                          bias_single_tile_size_bytes;
-                            }
-
-                            noc.set_async_read_state<NocOptions::CUSTOM_VC, NOC_MAX_BURST_SIZE>(
-                                bias_dram_bank,
-                                bias_single_tile_size_bytes,
-                                {.bank_id = bias_shard_bank_id, .offset_bytes = bias_shard_base_offset},
-                                NocOptVals{.vc = vc});
-
-                            uint32_t l1_read_addr_in3 = 0;
-                            uint32_t l1_write_addr_in3 = dfb_in3.get_write_ptr() + l1_write_addr_in3_offset;
-                            // the stride vararg is in in1 tile bytes, so divide
-                            // by in1_single_tile_size_bytes (not bias) to get the tile count.
-                            uint32_t in3_block_w_dram =
-                                get_vararg(next_bank_id_and_dram_stride_index) / in1_single_tile_size_bytes;
-
-                            for (uint32_t w = 0; w < in3_block_w_dram; ++w) {
-                                noc.async_read_with_state<NocOptions::CUSTOM_VC, NOC_MAX_BURST_SIZE>(
-                                    bias_dram_bank,
-                                    CoreLocalMem<uint32_t>(l1_write_addr_in3),
-                                    bias_single_tile_size_bytes,
-                                    {.bank_id = bias_shard_bank_id,
-                                     .offset_bytes = bias_shard_base_offset + l1_read_addr_in3},
-                                    {},
-                                    NocOptVals{.vc = vc});
-                                l1_read_addr_in3 += bias_single_tile_size_bytes;
-                                l1_write_addr_in3 += bias_single_tile_size_bytes;
-                                in3_block_size_bytes += bias_single_tile_size_bytes;
-                            }
-                            // Advance L1 offset in bias tile bytes, not in1 stride bytes.
-                            l1_write_addr_in3_offset += in3_block_w_dram * bias_single_tile_size_bytes;
-                            next_bank_id_and_dram_stride_index += 2;
-                        }
-                        noc.async_read_barrier();
-#else
-                        // Copy in1 block into the buffer, as the default kernel
+                        // Bias is not necessarily sharded like in1 (the default is DRAM-interleaved
+                        // [1, N]), so even when in1 is DRAM width-sharded, read bias by page id
+                        // through its own TensorAccessor rather than assuming it mirrors in1's bank
+                        // layout.
                         uint32_t in3_tensor_tile_id = in3_tensor_current_w_dim_block_tile_id;
                         for (uint32_t w = 0; w < in1_block_w; ++w) {
                             if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
@@ -661,7 +616,6 @@ void kernel_main() {
                         }
                         // Barrier! make sure the reads are done
                         noc.async_read_barrier();
-#endif  // IN1_DRAM_WIDTH_SHARDED
 
                         if constexpr (in1_mcast.active) {
                             sender->send(

@@ -301,6 +301,185 @@ def test_matmul_fp32_partials_reload_fused_bias(device, factory, packer_l1_acc, 
     assert err < tol, f"relative max error {err:.3e}"
 
 
+# Regression tests for the ttnn.linear fused-bias bug: with a WIDTH_SHARDED weight and a fused bias
+# in the default DRAM-interleaved [1, N] placement (what ttnn.from_torch(..., device=device) produces),
+# the DRAM-sharded and 2D in1 readers used to read the bias at this worker's own in1
+# dram_bank_id/offset instead of the bias's own global tile id -- i.e. as if the bias were sharded
+# across DRAM banks the same way the weight is. Most workers then silently added another worker's
+# bias tile, with no error. test_matmul_fp32_partials_reload_fused_bias above already drives the
+# "dram_sharded" and "batched_dram_sharded" factories through this exact DRAM width-sharded weight
+# layout with more than one weight tile per bank, but its `_bf16_rand` bias is too close in magnitude
+# across tiles to turn a wrong-tile read into a visible error. These three tests cover the three
+# DRAM-sharded-weight configs (the two fixed readers, plus the already-fixed #57169 batched/height
+# reader as a consistency check) with a bias that differs by 1000 per 32-column tile, so a wrong-tile
+# read is off by >= 1000 -- many orders of magnitude above the fp32 accumulation noise a correct
+# kernel produces.
+def _tile_differentiating_bias(n):
+    return (1000.0 * (torch.arange(n, dtype=torch.float32) // 32 + 1)).reshape(1, 1, 1, n)
+
+
+def _largest_divisor_leq(n, max_divisor=8):
+    for d in range(max_divisor, 0, -1):
+        if n % d == 0:
+            return d
+    return 1
+
+
+def test_matmul_dram_sharded_fused_bias_tile_offset(device):
+    """Reader #1: MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig, i.e. the model decode
+    projection archetype (matmul_multicore_reuse_mcast_dram_sharded_program_factory.cpp /
+    reader_bmm_tile_layout_in1_sender_dram_sharded.cpp)."""
+    torch.manual_seed(0)
+    num_banks = device.dram_grid_size().x * device.dram_grid_size().y
+    num_cores = 8  # in0 width-shard grid (8, 1); N must split evenly across both the cores and the DRAM banks
+    m, k, n = 32, 32 * num_cores * 16, 32 * math.lcm(num_banks, num_cores) * 5
+    a, b = _bf16_rand(1, 1, m, k), _bf16_rand(1, 1, k, n)
+    bias = _tile_differentiating_bias(n)
+    in0_memory_config = ttnn.create_sharded_memory_config(
+        (1, 1, m, k),
+        core_grid=ttnn.CoreGrid(y=1, x=num_cores),
+        strategy=ttnn.ShardStrategy.WIDTH,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+    )
+    dram_grid_size = device.dram_grid_size()
+    dram_grid = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(dram_grid_size.x - 1, dram_grid_size.y - 1))}
+    )
+    in1_memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.DRAM,
+        ttnn.ShardSpec(dram_grid, [k, n // num_banks], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    program_config = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
+        in0_block_w=1, per_core_M=m // 32, per_core_N=n // num_cores // 32, fused_activation=None
+    )
+    a_tt = ttnn.from_torch(
+        a, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=in0_memory_config
+    )
+    b_tt = ttnn.from_torch(
+        b, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=in1_memory_config
+    )
+    output = _fused_bias_matmul(
+        device,
+        a_tt,
+        b_tt,
+        bias,
+        program_config,
+        packer_l1_acc=False,
+        output_dtype=ttnn.float32,
+        output_mem_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1),
+    )
+    reference = (torch.matmul(a.double(), b.double()) + bias.double()).reshape(output.shape)
+    max_err = (output - reference).abs().max().item()
+    assert max_err < 10.0, f"max abs error {max_err:.3e} -- a wrong bias tile read is off by >= 1000"
+
+
+def test_matmul_2d_dram_width_sharded_fused_bias_tile_offset(device):
+    """Reader #2: MatmulMultiCoreReuseMultiCastProgramConfig (2D mcast) with in1 explicitly
+    WIDTH_SHARDED in DRAM (reader_bmm_tile_layout_in1_sender_writer_padding_metal2.cpp,
+    IN1_DRAM_WIDTH_SHARDED) -- the generic path a DRAM-sharded weight takes outside the dedicated
+    decode-only DRAMSharded config above (e.g. prefill-sized matmuls)."""
+    torch.manual_seed(1)
+    num_banks = device.dram_grid_size().x * device.dram_grid_size().y
+    grid = ttnn.CoreCoord(4, 4)
+    tiles_per_bank = 2  # "more than one weight tile per bank"
+    n_tiles = math.lcm(num_banks, grid.x) * tiles_per_bank
+    m, k, n = 256, 256, 32 * n_tiles
+    per_core_m = m // 32 // grid.y
+    per_core_n = n_tiles // grid.x
+    a, b = _bf16_rand(1, 1, m, k), _bf16_rand(1, 1, k, n)
+    bias = _tile_differentiating_bias(n)
+
+    dram_grid_size = device.dram_grid_size()
+    dram_grid = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(dram_grid_size.x - 1, dram_grid_size.y - 1))}
+    )
+    in1_memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.DRAM,
+        ttnn.ShardSpec(dram_grid, [k, n // num_banks], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    program_config = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=grid,
+        in0_block_w=k // 32,
+        out_subblock_h=1,
+        out_subblock_w=_largest_divisor_leq(per_core_n),
+        out_block_h=per_core_m,
+        out_block_w=per_core_n,
+        per_core_M=per_core_m,
+        per_core_N=per_core_n,
+        transpose_mcast=False,
+        fused_activation=None,
+        fuse_batch=True,
+    )
+    a_tt = ttnn.from_torch(a, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    b_tt = ttnn.from_torch(
+        b, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=in1_memory_config
+    )
+    output = _fused_bias_matmul(
+        device, a_tt, b_tt, bias, program_config, packer_l1_acc=False, output_dtype=ttnn.float32
+    )
+    reference = (torch.matmul(a.double(), b.double()) + bias.double()).reshape(output.shape)
+    max_err = (output - reference).abs().max().item()
+    assert max_err < 10.0, f"max abs error {max_err:.3e} -- a wrong bias tile read is off by >= 1000"
+
+
+def test_matmul_batched_dram_sharded_fused_bias_tile_offset(device):
+    """Reader #3, already fixed by #57169: MatmulMultiCoreReuseMultiCastBatchedDRAMShardedProgramConfig
+    (reader_bmm_tile_layout_in1_sender_dram_sharded_height.cpp). Not touched by this change; included
+    alongside the two regressions above, with the same tile-differentiating bias, as a consistency
+    check across the three DRAM-sharded-weight configs."""
+    torch.manual_seed(2)
+    workers = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    num_banks = len(workers)
+    batch, m, k, n = num_banks, 32, 2048, 64
+    a, b = _bf16_rand(1, batch, m, k), _bf16_rand(1, batch, k, n)
+    bias = _tile_differentiating_bias(n)
+    worker_grid = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(c.x, c.y), ttnn.CoreCoord(c.x, c.y)) for c in workers]
+    )
+    dram_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_banks - 1, 0))})
+
+    def height_sharded(grid, buffer_type, shard_shape):
+        return ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            buffer_type,
+            ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR),
+        )
+
+    program_config = ttnn.MatmulMultiCoreReuseMultiCastBatchedDRAMShardedProgramConfig(
+        in0_block_w=1, per_core_M=m // 32, per_core_N=n // 32, fused_activation=None
+    )
+    a_tt = ttnn.from_torch(
+        a,
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=height_sharded(worker_grid, ttnn.BufferType.L1, (m, k)),
+    )
+    b_tt = ttnn.from_torch(
+        b,
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=height_sharded(dram_grid, ttnn.BufferType.DRAM, (k, n)),
+    )
+    output = _fused_bias_matmul(
+        device,
+        a_tt,
+        b_tt,
+        bias,
+        program_config,
+        packer_l1_acc=False,
+        output_dtype=ttnn.float32,
+        output_mem_config=height_sharded(worker_grid, ttnn.BufferType.L1, (m, n)),
+    )
+    reference = (torch.matmul(a.double(), b.double()) + bias.double()).reshape(1, 1, m, n)
+    output = output.reshape(reference.shape)
+    max_err = (output - reference).abs().max().item()
+    assert max_err < 10.0, f"max abs error {max_err:.3e} -- a wrong bias tile read is off by >= 1000"
+
+
 # The 2D multicast factory adds an FP32 row-broadcast bias to FP32 partials on the SFPU, in FP32. Through SrcB the
 # bias would be truncated to TF32 (10 mantissa bits): an offset of ~1000 then loses up to 2^-1, a per-column error
 # that the matmul's own ~1e-4 does not hide. A 3-tile subblock leaves an odd tile after the SFPU's pairs.
