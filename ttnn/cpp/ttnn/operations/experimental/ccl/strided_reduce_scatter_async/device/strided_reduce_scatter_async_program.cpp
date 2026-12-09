@@ -95,6 +95,30 @@ void push_optional_buffer(KernelDescriptor::RTArgList& args, Buffer* buffer) {
 }
 }  // namespace
 
+bool ring_pair_share_neighbour(
+    uint32_t ring_size, std::optional<MeshCoordinate>& forward_coord, std::optional<MeshCoordinate>& backward_coord) {
+    // get_boundary_mode gives a 2-device axis no wrap-around (ccl_common.cpp), so a pair has exactly one neighbour.
+    if (ring_size != 2 || forward_coord.has_value() == backward_coord.has_value()) {
+        return false;
+    }
+    if (forward_coord.has_value()) {
+        backward_coord = forward_coord;
+    } else {
+        forward_coord = backward_coord;
+    }
+    return true;
+}
+
+uint32_t ring_pair_mux_link(const std::vector<uint32_t>& pair_links, uint32_t link, bool forward, uint32_t num_links) {
+    TT_FATAL(
+        2 * num_links <= pair_links.size(),
+        "A 2-device ring pair runs each direction on its own links: num_links {} needs {} links, the pair has {}",
+        num_links,
+        2 * num_links,
+        pair_links.size());
+    return pair_links[forward ? link : link + num_links];
+}
+
 /**
  * Strided Ring Reduce-Scatter
  *
@@ -228,8 +252,8 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
     const Tensor& input_tensor,
     const Tensor& intermediate_tensor,
     const MeshCoordinate& sender_device_coord,
-    const std::optional<MeshCoordinate>& forward_coord,
-    const std::optional<MeshCoordinate>& backward_coord,
+    const std::optional<MeshCoordinate>& forward_neighbour,
+    const std::optional<MeshCoordinate>& backward_neighbour,
     Tensor& output_tensor,
     const uint32_t dim,
     const uint32_t num_links,
@@ -258,6 +282,9 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
     const std::optional<const Tensor>& addcmul_input_tensor2,
     const std::optional<const Tensor>& mm_progress_counters) {
     auto* mesh_device = input_tensor.device();
+    std::optional<MeshCoordinate> forward_coord = forward_neighbour;
+    std::optional<MeshCoordinate> backward_coord = backward_neighbour;
+    const bool pair_shared_neighbour = ring_pair_share_neighbour(ring_size, forward_coord, backward_coord);
     [[maybe_unused]] bool is_first_chip = ring_index == 0;
     [[maybe_unused]] bool is_last_chip = ring_index == ring_size - 1;
 
@@ -883,6 +910,14 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
     auto worker_core_iter = sender_worker_core_range_set.ranges().cbegin();
     auto mux_core_iter = mux_core_range_set.ranges().cbegin();
     auto termination_master_core_iter = termination_master_core_ranges.cbegin();
+    // A 2-device pair splits the forwarding links between the two directions (ring_pair_mux_link).
+    std::vector<uint32_t> pair_links;
+    if (pair_shared_neighbour) {
+        pair_links = tt::tt_fabric::get_forwarding_link_indices(
+            *mesh_device,
+            mesh_device->get_fabric_node_id(sender_device_coord),
+            mesh_device->get_fabric_node_id(forward_coord.value()));
+    }
     for (uint32_t link = 0; link < num_links; link++) {
         for (uint32_t dir = 0; dir < num_directions_per_link; dir++) {
             CoreCoord mux_virtual_core = {0, 0};
@@ -895,11 +930,21 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
                 if (dir) {  // forward
                     const auto dst_node_id = mesh_device->get_fabric_node_id(forward_coord.value());
                     mux_rt_args = mux_kernel_config.get_fabric_mux_run_time_args(
-                        *mesh_device, src_node_id, dst_node_id, link, program, {mux_logical_core});
+                        *mesh_device,
+                        src_node_id,
+                        dst_node_id,
+                        pair_shared_neighbour ? ring_pair_mux_link(pair_links, link, true, num_links) : link,
+                        program,
+                        {mux_logical_core});
                 } else {
                     const auto dst_node_id = mesh_device->get_fabric_node_id(backward_coord.value());
                     mux_rt_args = mux_kernel_config.get_fabric_mux_run_time_args(
-                        *mesh_device, src_node_id, dst_node_id, link, program, {mux_logical_core});
+                        *mesh_device,
+                        src_node_id,
+                        dst_node_id,
+                        pair_shared_neighbour ? ring_pair_mux_link(pair_links, link, false, num_links) : link,
+                        program,
+                        {mux_logical_core});
                 }
                 KernelDescriptor::RTArgList mux_args;
                 mux_args.append(mux_rt_args);
@@ -1114,12 +1159,12 @@ RingStridedReduceScatterMeshWorkloadFactory::create_at(
         operation_attributes.mm_block_wt,
         operation_attributes.mm_N_full_block_wt,
         operation_attributes.chunk_width_in_mm_blocks,
-        std::nullopt,   // mm_window_blocks: standalone RS reads a full matmul output, never a window
-        std::nullopt,   // mm_logical_Ht
-        std::nullopt,   // mm_credit_counters
-        std::nullopt,   // fused_ternary_scalar
-        std::nullopt,   // addcmul_input_tensor1
-        std::nullopt,   // addcmul_input_tensor2
+        std::nullopt,  // mm_window_blocks: standalone RS reads a full matmul output, never a window
+        std::nullopt,  // mm_logical_Ht
+        std::nullopt,  // mm_credit_counters
+        std::nullopt,  // fused_ternary_scalar
+        std::nullopt,  // addcmul_input_tensor1
+        std::nullopt,  // addcmul_input_tensor2
         std::nullopt);  // mm_progress_counters (fused MM->RS only)
 
     tt::tt_metal::Program program{*input_tensor.device(), program_descriptor};
