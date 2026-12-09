@@ -3,27 +3,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "dram_prefetcher_validator.hpp"
+#include "ttnn/core.hpp"
 
 #include "ttnn/prefetcher_pipe.hpp"
 #include "ttnn/operations/experimental/tensor_prefetcher/tensor_prefetcher.hpp"
 
 #include <filesystem>
+#include <numeric>
 
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_distribution_spec.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
@@ -195,6 +197,37 @@ ValidatorGeometry compute_validator_geometry(const ttnn::Tensor& source_tensor, 
     return geom;
 }
 
+// The groups of a grouped weight (dim -3 of its shape counts them, 1 for an ungrouped weight) the pipe
+// validator expects, in delivery order, one entry per delivered group, as its kernel takes them. `groups`
+// lists them as the prefetcher delivers them: ascending for a mask selector, the selector's own order for an
+// index list, which may repeat a group. Empty means every group, ascending.
+std::vector<uint32_t> select_validated_groups(const ttnn::Tensor& source_tensor, const std::vector<uint32_t>& groups) {
+    const auto& shape = source_tensor.padded_shape();
+    const uint32_t num_groups = shape.rank() >= 3 ? shape[-3] : 1;
+    if (groups.empty()) {
+        std::vector<uint32_t> every_group(num_groups);
+        std::iota(every_group.begin(), every_group.end(), 0u);
+        return every_group;
+    }
+    // A group selector names at most 256 groups (the Tensor prefetcher's selector scratch), so no request
+    // delivers a longer list; the validator would wait for blocks that never arrive.
+    constexpr size_t kMaxListedGroups = 256;
+    TT_FATAL(
+        groups.size() <= kMaxListedGroups,
+        "Validator: the pipe validator follows at most {} delivered groups, got {}",
+        kMaxListedGroups,
+        groups.size());
+    for (size_t k = 0; k < groups.size(); ++k) {
+        TT_FATAL(
+            groups[k] < num_groups,
+            "Validator: groups must be group indices below the weight's {} groups; entry {} is {}",
+            num_groups,
+            k,
+            groups[k]);
+    }
+    return groups;
+}
+
 // Physical block the receiver at `ring_pos` expects at FIFO position 0 under streaming:
 // rotation[ring_pos] when a rotation was supplied (it must be the one queued to the prefetcher),
 // else ring_pos for the identity (natural topology) order. Ignored by the kernel when not
@@ -286,7 +319,7 @@ DramPrefetcherValidatorDeviceOperation::ProgramFactory::create_at(
     const auto* tensor_buffer = &source_tensor.mesh_buffer();
     const CoreRangeSet receiver_cores = global_cb.receiver_cores();
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(*source_tensor.device());
 
     // Receiver-side remote CB: wait_front/pop_front units are one full per-receiver block.
     CircularBufferConfig remote_cfg(geom.page_bytes_per_recv);
@@ -373,11 +406,14 @@ tt::tt_metal::distributed::MeshWorkload make_tensor_prefetcher_pipe_validator_wo
     const std::vector<std::shared_ptr<tt::tt_metal::experimental::PrefetcherPipe>>& prefetcher_pipes,
     const std::vector<std::pair<uint32_t, CoreRangeSet>>& bank_to_receivers,
     bool streaming,
-    const std::vector<uint32_t>& rotation) {
+    const std::vector<uint32_t>& rotation,
+    const std::vector<uint32_t>& groups,
+    uint32_t compare_word_stride) {
     using namespace tt::tt_metal;
 
     TT_FATAL(!prefetcher_pipes.empty(), "prefetcher_pipes must hold at least one pipe");
     TT_FATAL(num_layers > 0, "num_layers must be > 0");
+    TT_FATAL(compare_word_stride > 0, "compare_word_stride must be > 0");
     Buffer* tensor_buffer = source_tensor.buffer();
     TT_FATAL(tensor_buffer != nullptr, "source_tensor must be on device");
     TT_FATAL(tensor_buffer->is_dram(), "source_tensor must be a DRAM buffer");
@@ -426,11 +462,14 @@ tt::tt_metal::distributed::MeshWorkload make_tensor_prefetcher_pipe_validator_wo
     receiver.tensor_bindings = {{.tensor_parameter_name = source_name, .accessor_name = "source_tensor"}};
     receiver.scratchpad_bindings = {{.scratchpad_spec_name = scratch_name, .accessor_name = "expected"}};
     receiver.advanced_options.prefetcher_pipe_bindings = {{.pipe_parameter_names = names, .accessor_name = "in"}};
+    const std::vector<uint32_t> listed_groups = select_validated_groups(source_tensor, groups);
     receiver.compile_time_args = {
         {"num_layers", num_layers},
         {"num_blocks", geom.num_blocks},
         {"print_stride", print_stride},
-        {"streaming", streaming ? 1u : 0u}};
+        {"streaming", streaming ? 1u : 0u},
+        {"compare_word_stride", compare_word_stride}};
+    receiver.compile_time_array_args = {{"listed_groups", listed_groups}};
     receiver.runtime_arg_schema.runtime_arg_names = {
         "bank_id",
         "recv_idx_in_bank",
@@ -440,8 +479,10 @@ tt::tt_metal::distributed::MeshWorkload make_tensor_prefetcher_pipe_validator_wo
         "n_col_start",
         "lead_block"};
     receiver.hw_config = DataMovementHardwareConfig{
-        .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
-            .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}};
+        .config_1xx =
+            DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0},
+        .config_2xx = DataMovementHardwareConfig::DataMovement2XXConfig{}};
     ProgramSpec spec{
         .name = "tensor_prefetcher_pipe_validator",
         .kernels = {std::move(receiver)},
@@ -450,7 +491,7 @@ tt::tt_metal::distributed::MeshWorkload make_tensor_prefetcher_pipe_validator_wo
         .work_units =
             {{.name = "receiver_wu", .kernels = {KernelSpecName{"receiver"}}, .target_nodes = receiver_cores}},
         .advanced_options = {.prefetcher_pipe_parameters = std::move(parameters)}};
-    Program program = metal_exp::MakeProgramFromSpec(*mesh_device, spec);
+    Program program(*mesh_device, spec);
 
     ProgramRunArgs::KernelRunArgs kernel_args{.kernel = KernelSpecName{"receiver"}};
     for (const auto& plan : geom.receivers) {
@@ -467,7 +508,7 @@ tt::tt_metal::distributed::MeshWorkload make_tensor_prefetcher_pipe_validator_wo
     }
     run_args.kernel_run_args.push_back(std::move(kernel_args));
     run_args.tensor_args.emplace(source_name, TensorArgument{source_tensor.mesh_tensor()});
-    metal_exp::SetProgramRunArgs(program, run_args);
+    program.set_program_run_args(run_args);
 
     tt::tt_metal::distributed::MeshWorkload workload;
     workload.add_program(tt::tt_metal::distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
@@ -482,11 +523,23 @@ void test_tensor_prefetcher_pipe_validator(
     const std::vector<std::shared_ptr<tt::tt_metal::experimental::PrefetcherPipe>>& prefetcher_pipes,
     const std::vector<std::pair<uint32_t, CoreRangeSet>>& bank_to_receivers,
     bool streaming,
-    const std::vector<uint32_t>& rotation) {
+    const std::vector<uint32_t>& rotation,
+    const std::vector<uint32_t>& groups,
+    uint32_t compare_word_stride) {
     tt::tt_metal::distributed::MeshWorkload workload = make_tensor_prefetcher_pipe_validator_workload(
-        mesh_device, source_tensor, num_layers, print_stride, prefetcher_pipes, bank_to_receivers, streaming, rotation);
-    tt::tt_metal::distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, /*blocking=*/false);
-    tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue());
+        mesh_device,
+        source_tensor,
+        num_layers,
+        print_stride,
+        prefetcher_pipes,
+        bank_to_receivers,
+        streaming,
+        rotation,
+        groups,
+        compare_word_stride);
+    tt::tt_metal::distributed::EnqueueMeshWorkload(
+        ttnn::core::current_mesh_command_queue(*mesh_device), workload, /*blocking=*/false);
+    tt::tt_metal::distributed::Finish(ttnn::core::current_mesh_command_queue(*mesh_device));
 }
 
 }  // namespace ttnn::operations::experimental::test
