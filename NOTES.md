@@ -81,3 +81,10 @@ decision; the unrelated failing commit hook; the landing race with task 1633.
   `ttp slop` clean. `ttp checks --target origin/ltx-rt --detach` started there at 10:50 EST: output and rc in
   tt-project/state/runs/6305/checks.{out,rc}. Draft of the sulphur note: tt-project/t1654/note-sulphur.txt
   (fill @A_HEAD@, @A_LOAD@, @B_HEAD@, @B_LOAD@). Ledger entries to close after the undo: #8715, #8716.
+- 10:55 EST: both hash proofs hold (tt-project/t1654/VERDICT.txt, chain `proof1654b` rc 0). 4 checks pass on c1c2bd5c8ad3.
+- 10:57 EST: landed c1c2bd5c8ad3c0e59deacc8f1fcaf769ed0edace on origin/ltx-rt (`ttp push` from the land branch,
+  fast-forward from a3bcb6465a02). `landed:` note sent. Note to sulphur: d7b0a604db8f1024 (text in
+  tt-project/t1654/note-sulphur.txt). Serve file line 1 names the commit (backup `.bak-1209h`; the turn-back key
+  `MINIMAX_H3_FLASH_FLOOR_EVERY_CANVAS=1` is appended to its line 2); `fasth3-serve-stale` rc 0.
+- 11:00 EST: receipt filed on o569; lane undo run (nothing of this task left on yyz2-d30u08), ledger #8715 and #8716
+  closed; land worktree removed. Nothing is left but the hand-off (result.json, `no_push` naming the landed commit).

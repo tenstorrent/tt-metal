@@ -2,9 +2,9 @@ Request: once your boxes run ltx-rt commit https://github.com/tenstorrent/tt-met
 
 What changed: a Flash first + last request at 10 s 768x1344 (243 frames) no longer takes the floor rung 77824. It packs to rung 82688, as it did before a29b7b89691c. The floor rung made this shape repaint and move its background (FastH3 task 1644, seed 44).
 
-Cost: this shape is about 1.1 to 1.5 s a call slower (proof clip: @A_HEAD@ s a call at rung 82688, host load @A_LOAD@; it was about 16.2 s at rung 77824).
+Cost: this shape is about 1.1 to 1.5 s a call slower (proof clip: 17.61 s a call at rung 82688, host load 4.1; it was about 16.2 s at rung 77824).
 
-Unchanged: 1344x768 first + last (10 s rung 77824, 15 s rung 113664; proof clip @B_HEAD@ s a call, host load @B_LOAD@), 1536x672, 15 s 768x1344, and every text and first-keyframe request.
+Unchanged: 1344x768 first + last (10 s rung 77824, 15 s rung 113664; proof clip 15.06 s a call, host load 55.6), 1536x672, 15 s 768x1344, and every text and first-keyframe request.
 
 Proof on yyz2-d30u08, seed 44, ex4, same job hold: at 768x1344 the new default gives the same frames and audio (sha256) as the commit before it with MINIMAX_H3_AGMM_TABLE_FLOOR=0; at 1344x768 it gives the same frames and audio as the commit before it.
 
