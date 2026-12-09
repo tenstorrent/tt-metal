@@ -65,13 +65,17 @@ void kernel_main() {
     using G = row_gather::Geometry<tile_bytes>;
     using Plan = row_gather::GatherPlan<plan_tiles>;
     using ClassRuns = partial_tile::ClassRuns<MAX_DATA_RUNS, MAX_ZERO_RUNS>;
+    namespace common_rt = aten_strided_copy::row_gather_writer_common;  // common runtime-arg slots
+    // the common-arg offsets (aten_strided_copy_args.hpp) count the full walk slots and the class-table words
+    static_assert(MAX_WALK_RANK == aten_strided_copy::MAX_WALK_RANK);
+    static_assert(aten_strided_copy::NUM_PARTIAL_CLASSES * ClassRuns::WORDS == aten_strided_copy::CLASS_TABLES_WORDS);
 
     // ---- common runtime args ----
-    const uint32_t dst_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t src_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t last_tile_valid_cols = get_common_arg_val<uint32_t>(2);
-    constexpr uint32_t walk_extent_arg = 3;
-    constexpr uint32_t walk_stride_arg = walk_extent_arg + MAX_WALK_RANK;
+    const uint32_t dst_addr = get_common_arg_val<uint32_t>(common_rt::DST_ADDR);
+    const uint32_t src_addr = get_common_arg_val<uint32_t>(common_rt::SRC_ADDR);
+    const uint32_t last_tile_valid_cols = get_common_arg_val<uint32_t>(common_rt::VALID_COLS);
+    constexpr uint32_t walk_extent_arg = common_rt::WALK_EXTENT;
+    constexpr uint32_t walk_stride_arg = common_rt::WALK_STRIDE;
     const tt_l1_ptr uint32_t* walk_extent =
         reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(walk_extent_arg));
     const tt_l1_ptr uint32_t* walk_stride =
@@ -80,10 +84,10 @@ void kernel_main() {
     // ---- this core's range: tile count, first dst page, walk digits (per-core runtime args, or, with
     // CORE_START_FROM_INDEX, from its logical core index and the common [work_split::SPLIT_ARGS] after the class
     // tables) ----
-    constexpr uint32_t zero_common_arg = walk_stride_arg + MAX_WALK_RANK;
-    constexpr uint32_t start_arg = zero_common_arg + (zero_fill_in_writer ? 2 + 3 * ClassRuns::WORDS : 0);
+    constexpr uint32_t zero_common_arg = common_rt::FILL;
+    constexpr uint32_t start_arg = common_rt::split_offset(zero_fill_in_writer);
     // shared staging: [share group cores n, tiles per core c, core-set row width, NoC xy of every busy core]
-    constexpr uint32_t share_arg = start_arg + (start_from_core_index ? work_split::SPLIT_ARGS : 0);
+    constexpr uint32_t share_arg = common_rt::share_offset(zero_fill_in_writer, start_from_core_index);
     uint32_t num_tiles;
     uint32_t dst_page = 0;
     uint32_t walk_idx[MAX_WALK_RANK];
@@ -129,7 +133,8 @@ void kernel_main() {
     partial_tile::ClassWalk<ROW_PARTIAL, COL_PARTIAL> class_walk;
     bool fill_padding = false;
     if constexpr (zero_fill_in_writer) {
-        const uint32_t col_dim = get_common_arg_val<uint32_t>(zero_common_arg + 1);  // 1: a gather dim is innermost
+        // 1: a gather dim is innermost
+        const uint32_t col_dim = get_common_arg_val<uint32_t>(zero_common_arg + common_rt::FILL_COL_DIM);
         class_walk.init(
             col_dim == 1 ? walk_idx[0] : 0,
             walk_idx[col_dim],
@@ -137,12 +142,13 @@ void kernel_main() {
             col_dim == 1 ? walk_extent[0] : 1,
             walk_extent[col_dim],
             walk_extent[col_dim + 1],
-            get_common_arg_val<uint32_t>(zero_common_arg),
+            get_common_arg_val<uint32_t>(zero_common_arg + common_rt::FILL_VALID_ROWS),
             last_tile_valid_cols);
         fill_padding = class_walk.any_partial();
     }
+    constexpr uint32_t class_table_arg = zero_common_arg + common_rt::FILL_CLASS_TABLES;
     const tt_l1_ptr ClassRuns* class_runs =
-        reinterpret_cast<const tt_l1_ptr ClassRuns*>(get_common_arg_addr(zero_common_arg + 2));
+        reinterpret_cast<const tt_l1_ptr ClassRuns*>(get_common_arg_addr(class_table_arg));
 
     const uint32_t num_blocks = (num_tiles + block_tiles - 1) / block_tiles;
     for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {

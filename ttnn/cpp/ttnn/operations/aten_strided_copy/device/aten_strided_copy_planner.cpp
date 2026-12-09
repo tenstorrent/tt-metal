@@ -666,6 +666,17 @@ Staging row_gather_staging(I face_row_bytes) {
 
 std::vector<CtArg> ct_args(uint32_t count) { return std::vector<CtArg>(count, 0u); }
 
+// The common-arg vectors are filled section by section in the layout aten_strided_copy_args.hpp names; each section
+// must start where the header (and so the kernel reading it) puts it.
+void at_section(const std::vector<uint32_t>& args, uint32_t offset, const char* section) {
+    TT_FATAL(
+        args.size() == offset,
+        "aten_strided_copy: common-arg section {} starts at {}, aten_strided_copy_args.hpp puts it at {}",
+        section,
+        args.size(),
+        offset);
+}
+
 CbPlan cb_plan(uint32_t index, I total, I page, CbFormat format, bool face_tile = false) {
     return CbPlan{
         .index = index, .total_size = u32(total), .page_size = u32(page), .format = format, .face_tile = face_tile};
@@ -905,42 +916,56 @@ Plan tile_family_plan(
     const auto tables = class_tables(valid_rows, valid_cols, face_row_bytes);
     std::vector<uint32_t> reader_common;
     std::vector<uint32_t> writer_common;
-    std::vector<std::pair<uint32_t, TensorRole>> reader_addr{{0u, TensorRole::SRC}};
-    std::vector<std::pair<uint32_t, TensorRole>> writer_addr{{0u, TensorRole::DST}};
+    std::vector<std::pair<uint32_t, TensorRole>> reader_addr;
+    std::vector<std::pair<uint32_t, TensorRole>> writer_addr;
     auto push_split = [&](std::vector<uint32_t>& v) {
         for (I x : split_args) {
             v.push_back(u32(x));
         }
     };
     if (element) {
+        namespace ec = asc::element_reader_common;
         const I W = eg.W;
         const I H = eg.H;
         const I t_w = size[n - 1] > 1 ? stride[n - 1] : 0;
         const auto col_step = split_position(t_w, W, H);
-        reader_common = {
-            0u, u32(valid_rows), u32(valid_cols), u32(W), u32(H), u32(eg.src_tile_cols), u32(eg.src_tiles_per_matrix)};
+        reader_common.assign(ec::STEPS, 0u);  // SRC_ADDR: an address slot
+        reader_common[ec::VALID_ROWS] = u32(valid_rows);
+        reader_common[ec::VALID_COLS] = u32(valid_cols);
+        reader_common[ec::W] = u32(W);
+        reader_common[ec::H] = u32(H);
+        reader_common[ec::SRC_TILE_COLS] = u32(eg.src_tile_cols);
+        reader_common[ec::SRC_TILES_PER_MATRIX] = u32(eg.src_tiles_per_matrix);
+        reader_addr.emplace_back(ec::SRC_ADDR, TensorRole::SRC);
         append(reader_common, split_position(eg.row_delta, W, H));
         append(reader_common, col_step);
         append(reader_common, split_position(FACE * eg.row_delta, W, H));
         append(reader_common, split_position(FACE * t_w, W, H));
+        at_section(reader_common, ec::SEGMENT_TABLES, "element SEGMENT_TABLES");
         for (uint32_t w : segment_step_table(col_step[2])) {
             reader_common.push_back(w);
         }
         for (uint32_t w : segment_step_table(col_step[1])) {
             reader_common.push_back(w);
         }
+        at_section(reader_common, ec::WALK_EXTENT, "element WALK_EXTENT");
         for (const auto& d : reader_walk) {
             reader_common.push_back(u32(d.extent));
         }
+        at_section(reader_common, ec::WALK_DELTA, "element WALK_DELTA");
         for (const auto& d : reader_walk) {
             append(reader_common, split_position(d.step, W, H));
         }
+        at_section(reader_common, ec::CLASS_TABLES, "element CLASS_TABLES");
         reader_common.insert(reader_common.end(), tables.begin(), tables.end());
+        at_section(reader_common, ec::START, "element START");
         if (from_index) {
             reader_common.push_back(u32(offset));
             reader_common.push_back(u32(repeat_extent));
+            at_section(reader_common, ec::SPLIT, "element SPLIT");
             push_split(reader_common);
             reader_common.push_back(u32(live_rank(reader_walk)));
+            at_section(reader_common, ec::START_TABLE, "element START_TABLE");
             const auto table = reader_start_table(
                 face_mode ? StartKind::FACE_KIND : StartKind::SEGMENT_KIND,
                 assignments,
@@ -955,19 +980,28 @@ Plan tile_family_plan(
             reader_common.insert(reader_common.end(), table.begin(), table.end());
         }
     } else if (!rg_regime) {
-        reader_common = {0u, u32(valid_rows), u32(valid_cols)};
+        namespace tc = asc::tile_reader_common;
+        reader_common.assign(tc::WALK_EXTENT, 0u);  // SRC_ADDR: an address slot
+        reader_common[tc::VALID_ROWS] = u32(valid_rows);
+        reader_common[tc::VALID_COLS] = u32(valid_cols);
+        reader_addr.emplace_back(tc::SRC_ADDR, TensorRole::SRC);
         for (const auto& d : reader_walk) {
             reader_common.push_back(u32(d.extent));
         }
+        at_section(reader_common, tc::WALK_STRIDE, "tile WALK_STRIDE");
         for (const auto& d : reader_walk) {
             reader_common.push_back(u32(d.step));
         }
+        at_section(reader_common, tc::CLASS_TABLES, "tile CLASS_TABLES");
         reader_common.insert(reader_common.end(), tables.begin(), tables.end());
+        at_section(reader_common, tc::START, "tile START");
         if (from_index) {
             reader_common.push_back(u32(src_base_tile));
             reader_common.push_back(u32(repeat_extent));
+            at_section(reader_common, tc::SPLIT, "tile SPLIT");
             push_split(reader_common);
             reader_common.push_back(u32(live_rank(reader_walk)));
+            at_section(reader_common, tc::START_TABLE, "tile START_TABLE");
             const auto table = reader_start_table(
                 StartKind::TILE_KIND,
                 assignments,
@@ -983,71 +1017,96 @@ Plan tile_family_plan(
         }
     }
     if (!rg_regime) {
-        writer_common = {0u};
+        namespace wc = asc::tile_writer_common;
+        writer_common.assign(wc::DST_ADDR + 1, 0u);  // DST_ADDR: an address slot
+        writer_addr.emplace_back(wc::DST_ADDR, TensorRole::DST);
         if (dst_walk) {
+            at_section(writer_common, wc::NUM_REPEAT_DIMS, "writer NUM_REPEAT_DIMS");
             writer_common.push_back(u32(num_repeat_dims));
+            at_section(writer_common, wc::WALK_EXTENT, "writer WALK_EXTENT");
             for (const auto& d : writer_walk) {
                 writer_common.push_back(u32(d.extent));
             }
+            at_section(writer_common, wc::WALK_STRIDE, "writer WALK_STRIDE");
             for (const auto& d : writer_walk) {
                 writer_common.push_back(u32(d.dst));
             }
         }
+        at_section(writer_common, wc::fill_offset(dst_walk), "writer fill block");
         if (zero_fill_in_writer) {
             for (I v : {valid_rows, valid_cols, reader_walk[0].extent, reader_walk[1].extent}) {
                 writer_common.push_back(u32(v));
             }
+            at_section(writer_common, wc::fill_offset(dst_walk) + wc::FILL_CLASS_TABLES, "writer fill class tables");
             writer_common.insert(writer_common.end(), tables.begin(), tables.end());
         }
+        at_section(writer_common, wc::start_offset(dst_walk, zero_fill_in_writer), "writer start args");
         if (from_index) {
             push_split(writer_common);
             writer_common.push_back(u32(dst_walk ? live_rank(writer_walk) : 1));
             writer_common.push_back(u32(repeat_extent));
         }
     } else {
+        namespace rr = asc::row_gather_reader_common;
+        namespace rw = asc::row_gather_writer_common;
         const I W = rg.W;
         const I H = rg.H;
-        reader_common = {
-            0u,
-            u32(valid_rows),
-            u32(valid_cols),
-            u32(W),
-            u32(H),
-            u32(rg.src_tile_cols),
-            u32(rg.src_tiles_per_matrix),
-            u32(static_cast<I>(rg.col_dim)),
-            u32(static_cast<I>(rg.row_dim))};
+        reader_common.assign(rr::ROW_DELTA, 0u);  // SRC_ADDR: an address slot
+        reader_common[rr::VALID_ROWS] = u32(valid_rows);
+        reader_common[rr::VALID_COLS] = u32(valid_cols);
+        reader_common[rr::W] = u32(W);
+        reader_common[rr::H] = u32(H);
+        reader_common[rr::SRC_TILE_COLS] = u32(rg.src_tile_cols);
+        reader_common[rr::SRC_TILES_PER_MATRIX] = u32(rg.src_tiles_per_matrix);
+        reader_common[rr::COL_DIM] = u32(static_cast<I>(rg.col_dim));
+        reader_common[rr::ROW_DIM] = u32(static_cast<I>(rg.row_dim));
+        reader_addr.emplace_back(rr::SRC_ADDR, TensorRole::SRC);
         append(reader_common, split_position(rg.row_delta, W, H));
+        at_section(reader_common, rr::UNIFORM_ROWS, "row_gather UNIFORM_ROWS");
         reader_common.push_back(rg.row_tile_step.has_value() ? 1u : 0u);
         reader_common.push_back(u32(rg.row_tile_step.value_or(0)));
+        at_section(reader_common, rr::WALK_EXTENT, "row_gather WALK_EXTENT");
         for (const auto& d : rg.walk) {
             reader_common.push_back(u32(d.extent));
         }
+        at_section(reader_common, rr::WALK_DELTA, "row_gather WALK_DELTA");
         for (const auto& d : rg.walk) {
             append(reader_common, split_position(d.step, W, H));
         }
+        at_section(reader_common, rr::CLASS_TABLES, "row_gather CLASS_TABLES");
         reader_common.insert(reader_common.end(), tables.begin(), tables.end());
-        writer_common = {0u, 0u, u32(valid_cols)};
-        writer_addr.emplace_back(asc::row_gather_writer_common::SRC_ADDR, TensorRole::SRC);
+        at_section(reader_common, rr::START, "row_gather START");
+        writer_common.assign(rw::WALK_EXTENT, 0u);  // DST_ADDR, SRC_ADDR: address slots
+        writer_common[rw::VALID_COLS] = u32(valid_cols);
+        writer_addr.emplace_back(rw::DST_ADDR, TensorRole::DST);
+        writer_addr.emplace_back(rw::SRC_ADDR, TensorRole::SRC);
         for (const auto& d : rg.walk) {
             writer_common.push_back(u32(d.extent));
         }
+        at_section(writer_common, rw::WALK_STRIDE, "row_gather writer WALK_STRIDE");
         for (const auto& d : rg.walk) {
             writer_common.push_back(u32(d.dst));
         }
+        at_section(writer_common, rw::FILL, "row_gather writer fill block");
         if (zero_fill_in_writer) {
             writer_common.push_back(u32(valid_rows));
             writer_common.push_back(u32(static_cast<I>(rg.col_dim)));
+            at_section(writer_common, rw::FILL + rw::FILL_CLASS_TABLES, "row_gather writer fill class tables");
             writer_common.insert(writer_common.end(), tables.begin(), tables.end());
         }
+        at_section(writer_common, rw::split_offset(zero_fill_in_writer), "row_gather writer split args");
         if (from_index) {
             reader_common.push_back(u32(offset));
+            at_section(reader_common, rr::SPLIT, "row_gather SPLIT");
             push_split(reader_common);
             reader_common.push_back(u32(live_rank(rg.walk)));
             push_split(writer_common);
             writer_common.push_back(u32(live_rank(rg.walk)));
         }
         if (share.has_value()) {
+            at_section(reader_common, rr::share_offset(from_index), "row_gather share args");
+            at_section(
+                writer_common, rw::share_offset(zero_fill_in_writer, from_index), "row_gather writer share args");
             // [n, c, core-set row width]; the factory appends the busy cores' NoC xy (share_cores)
             for (auto* v : {&reader_common, &writer_common}) {
                 v->push_back(u32(share->first));
@@ -1278,7 +1337,9 @@ Plan tile_family_plan(
             compute.common_args.push_back(u32(x));
         }
         compute.common_args.push_back(1u);  // the live-rank slot, unused by the compute kernel
+        at_section(compute.common_args, asc::transpose_compute_common::REPEAT_EXTENT, "transpose REPEAT_EXTENT");
         compute.common_args.push_back(u32(repeat_extent));
+        at_section(compute.common_args, asc::transpose_compute_common::COUNT, "transpose compute args end");
         compute.fp32_dest_acc_en = wide_dtype;
         compute.unpack_to_dest_on_src_tiles = wide_dtype;
         plan.kernels.push_back(std::move(compute));
@@ -1369,7 +1430,7 @@ Plan row_shuffle_descriptor_plan(const PlanInputs& in, const std::vector<I>& siz
     const I halves = (split_push && nq == 2) ? 2 : 1;
     const I kf = four_byte ? ((face_major || nq == 1) ? ROW_SHUFFLE_KF_WIDE_FACE_COLUMN : ROW_SHUFFLE_KF_WIDE_CHUNK)
                            : ROW_SHUFFLE_KF_BF16;
-    constexpr I PAGE_FACES = 4;
+    constexpr I PAGE_FACES = NUM_FACES;  // src pages are whole tiles
     const I push_pages = 2 * ROW_SHUFFLE_PUSH_CHUNKS;
     const I unit_bytes = FACE * nq * face_bytes;
     const bool has_zero = sh.zero_last != 0;
@@ -1422,6 +1483,7 @@ Plan row_shuffle_descriptor_plan(const PlanInputs& in, const std::vector<I>& siz
         c.emplace_back(TensorRole::SRC);
     }
     reader.common_args = {0u};
+    at_section(reader.common_args, asc::shuffle_common::GEOMETRY, "shuffle reader GEOMETRY");
     reader.common_args.insert(reader.common_args.end(), geometry.begin(), geometry.end());
     reader.address_slots = {{asc::shuffle_common::ADDR, TensorRole::SRC}};
 
@@ -1443,6 +1505,7 @@ Plan row_shuffle_descriptor_plan(const PlanInputs& in, const std::vector<I>& siz
         c.emplace_back(TensorRole::DST);
     }
     writer.common_args = {0u};
+    at_section(writer.common_args, asc::shuffle_common::GEOMETRY, "shuffle writer GEOMETRY");
     writer.common_args.insert(writer.common_args.end(), geometry.begin(), geometry.end());
     writer.address_slots = {{asc::shuffle_common::ADDR, TensorRole::DST}};
 
@@ -1463,6 +1526,7 @@ Plan row_shuffle_descriptor_plan(const PlanInputs& in, const std::vector<I>& siz
         c[k::WS] = u32(ws);
         c[k::WIDE] = four_byte ? 1u : 0u;
     }
+    static_assert(asc::shuffle_common::COMPUTE_GEOMETRY == 0, "the compute's common args are the geometry alone");
     compute.common_args = geometry;
     compute.fp32_dest_acc_en = wide;
     compute.unpack_to_dest_on_src_tiles = wide;
@@ -1752,7 +1816,9 @@ Plan transpose_window_plan(
         c[t::CB_SYNC] = split ? asc::cb::WINDOW_SYNC : asc::cb::NO_CB;
     }
     compute.common_args = split_args;
+    at_section(compute.common_args, asc::transpose_compute_common::REPEAT_EXTENT, "transpose REPEAT_EXTENT");
     compute.common_args.push_back(1u);  // repeat extent
+    at_section(compute.common_args, asc::transpose_compute_common::COUNT, "transpose compute args end");
     compute.fp32_dest_acc_en = wide;
     compute.unpack_to_dest_on_src_tiles = wide;
     plan.kernels.push_back(std::move(reader));
@@ -1875,20 +1941,41 @@ PlanInputs plan_inputs(const AtenStridedCopyParams& params, const Tensor& src) {
     return in;
 }
 
-const Plan& solve_plan(const PlanInputs& inputs) {
+std::shared_ptr<const Plan> solve_plan(const PlanInputs& inputs) {
+    // Bounded, the least recently used plan out: a loop whose view moves its storage_offset on every call adds one
+    // plan per offset, and only the views in use stay. The memo shares ownership, so a plan a caller holds outlives
+    // its eviction.
+    constexpr size_t kMemoEntries = 64;
+    struct Entry {
+        std::shared_ptr<const Plan> plan;
+        uint64_t last_use = 0;
+    };
     static std::mutex mutex;
-    static std::map<std::vector<int64_t>, std::unique_ptr<Plan>> cache;
+    static std::map<std::vector<int64_t>, Entry> memo;
+    static uint64_t use_counter = 0;
     auto key = planner_impl::memo_key(inputs);
-    const std::lock_guard<std::mutex> lock(mutex);
-    const auto it = cache.find(key);
-    if (it != cache.end()) {
-        return *it->second;
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        const auto it = memo.find(key);
+        if (it != memo.end()) {
+            it->second.last_use = ++use_counter;
+            return it->second.plan;
+        }
     }
-    auto plan = std::make_unique<Plan>(planner_impl::build_plan(inputs));
+    auto plan = std::make_shared<Plan>(planner_impl::build_plan(inputs));
     plan->structure_hash = planner_impl::structure_hash(*plan);
-    const Plan& ref = *plan;
-    cache.emplace(std::move(key), std::move(plan));
-    return ref;
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (memo.size() >= kMemoEntries && !memo.contains(key)) {
+        const auto by_use = [](const auto& a, const auto& b) { return a.second.last_use < b.second.last_use; };
+        memo.erase(std::min_element(memo.begin(), memo.end(), by_use));
+    }
+    // another thread may have solved the same inputs meanwhile: keep the plan already handed out
+    auto& entry = memo[std::move(key)];
+    if (entry.plan == nullptr) {
+        entry.plan = std::move(plan);
+    }
+    entry.last_use = ++use_counter;
+    return entry.plan;
 }
 
 }  // namespace ttnn::operations::aten_strided_copy

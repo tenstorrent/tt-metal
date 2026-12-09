@@ -56,9 +56,10 @@ void kernel_main() {
     constexpr bool face_major = NQ == 2 && ORDER == 1;  // face column 1 reuses face column 0's addresses
     constexpr uint32_t reads_per_push = chunk_reads ? push_pages / 2 : push_pages;
 
-    const uint32_t src_addr = get_common_arg_val<uint32_t>(0);
+    namespace common_rt = aten_strided_copy::shuffle_common;  // common runtime-arg slots
+    const uint32_t src_addr = get_common_arg_val<uint32_t>(common_rt::ADDR);
     const row_shuffle::Geometry g =
-        row_shuffle::load(reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(1)));
+        row_shuffle::load(reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(common_rt::GEOMETRY)));
     const auto src = TensorAccessor(src_args, src_addr, tile_bytes);
     const uint32_t i = row_shuffle::core_index(g);
     const uint32_t n_units = row_shuffle::core_units(g, i);

@@ -54,6 +54,7 @@
 #include "api/compute/pack_untilize.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/tile_constants.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"  // MaybeDeviceZoneScope: permanent stage zones
 #include "row_shuffle_common.hpp"
 #include "aten_strided_copy_args.hpp"
@@ -72,7 +73,7 @@ inline void restore_strides(const uint32_t ocb) {
     const uint32_t id = get_output_id(ocb);
     const uint32_t face = SCALE_DATUM_SIZE(pack_src_format[id], FACE_R_DIM * FACE_C_DIM);
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
-    cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Wstride_RMW>(face * 4);
+    cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Wstride_RMW>(face * (tt::constants::TILE_HW / tt::constants::FACE_HW));
 }
 // The pass MOP: the LLK's untilize MOP increments W BEFORE each PACR and starts every row at W = W_Cr, so its first
 // PACR reads W_Cr + 1 (the LLK sets W_Cr = first - 1 mod 16 and relies on wrapping). With a small W stride that wrap
@@ -249,21 +250,25 @@ void kernel_main() {
     constexpr bool face_pitch = split_push || NQ == 1;  // cb_out laid [q][j] (one face pitch)
     // L1 row pitch in face rows: [q][j] faces (16), [j][q] chunks (32); WS > 1: piece-major [r][j], 16 / WS rows per
     // face per piece
-    constexpr uint32_t full_ct = face_pitch ? 16 / WS : 32;
-    constexpr uint32_t PF = 4;  // faces per cb_in page
+    constexpr uint32_t full_ct = face_pitch ? tt::constants::FACE_HEIGHT / WS : tt::constants::TILE_HEIGHT;
+    // pack_untilize_dest_init's block width: the half-face row count (8), which every full_ct above is a multiple of
+    constexpr uint32_t HALF_FACE_ROWS = tt::constants::FACE_HEIGHT / 2;
+    static_assert(full_ct % HALF_FACE_ROWS == 0);
+    constexpr uint32_t PF = tt::constants::TILE_HW / tt::constants::FACE_HW;  // faces per cb_in page (one tile)
     static_assert(WS == 1 || (face_pitch && (nk / kf) % WS == 0));
 
-    const row_shuffle::Geometry g =
-        row_shuffle::load(reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(0)));
+    const row_shuffle::Geometry g = row_shuffle::load(reinterpret_cast<const tt_l1_ptr uint32_t*>(
+        get_common_arg_addr(aten_strided_copy::shuffle_common::COMPUTE_GEOMETRY)));
     const uint32_t n_units = row_shuffle::core_units(g, row_shuffle::core_index(g));
 
     compute_kernel_hw_startup(cb_in, cb_out);
     copy_init(cb_in);
-    pack_untilize_dest_init<8, full_ct, true, 16>(cb_out);  // the ADDR_MODs / row-pitch replay the passes use
+    // the ADDR_MODs / row-pitch replay the passes use (narrow rows of one face width)
+    pack_untilize_dest_init<HALF_FACE_ROWS, full_ct, true, tt::constants::FACE_WIDTH>(cb_out);
     PACK((rs_pack::set_strides(cb_out, 4)));
     if constexpr (wide) {
         // a DEST batch = kf faces; packer passes of 8 source faces (k)
-        constexpr uint32_t row_bytes = 16 * sizeof(uint32_t);  // one 16-datum face row (4-byte datums)
+        constexpr uint32_t row_bytes = tt::constants::FACE_WIDTH * sizeof(uint32_t);  // one face row, 4-byte datums
         static_assert(!wide || kf == 8 || kf == 16);
         static_assert(!wide || face_major || kf == 16, "chunk-major: a batch = 8 chunks (both faces)");
         static_assert(!wide || face_major || !face_pitch, "chunk-major + face pitch: bfloat16 only");
@@ -291,7 +296,8 @@ void kernel_main() {
                             const uint32_t k0 = b * kf + h * 8;  // first source face (output row) of the pass
                             // L1 offset: WS 2 -> piece k0 / 8 is at the (advanced) write pointer; WS 1 face pitch ->
                             // rows k0..; chunk pitch -> face q of the [j][q] slots + rows k0..
-                            const uint32_t off = WS == 2 ? 0 : (face_pitch ? k0 : q * 16 + k0) * row_bytes;
+                            const uint32_t off =
+                                WS == 2 ? 0 : (face_pitch ? k0 : q * tt::constants::FACE_HEIGHT + k0) * row_bytes;
                             PACK((rs_pack::pack_pass(cb_out, off, h * 8 / 4, 0)));
                             if constexpr (WS == 2) {
                                 cb_push_back(cb_out, nk / WS);
@@ -319,7 +325,8 @@ void kernel_main() {
                     tile_regs_commit();
                     tile_regs_wait();
                     for (uint32_t q = 0; q < 2; ++q) {
-                        const uint32_t off = (q * 16 + b * 8) * row_bytes;  // face q of the [j][q] slots, rows 8b..
+                        // face q of the [j][q] slots, rows 8b..
+                        const uint32_t off = (q * tt::constants::FACE_HEIGHT + b * 8) * row_bytes;
                         PACK((rs_pack::pack_pass(cb_out, off, 2 * q, 0)));
                     }
                     tile_regs_release();
@@ -335,8 +342,8 @@ void kernel_main() {
         constexpr bool CM = !face_major;
         constexpr uint32_t kfh = wide ? 8 : kf;      // (kernel_main is not a template: keep the discarded branch valid)
         constexpr uint32_t FP = CM ? kfh / 2 : kfh;  // faces per packer pass
-        constexpr uint32_t row_bytes = 16 * sizeof(uint16_t);  // one 16-datum face row
-        constexpr uint32_t face_bytes = 256 * sizeof(uint16_t);
+        constexpr uint32_t row_bytes = tt::constants::FACE_WIDTH * sizeof(uint16_t);  // one face row
+        constexpr uint32_t face_bytes = tt::constants::FACE_HW * sizeof(uint16_t);
         constexpr uint32_t unit_faces = NQ * nk;
         constexpr uint32_t nb = unit_faces / kfh;  // DEST batches per unit
         static_assert(wide || ((kf == 8 || kf == 16) && WS == 1 && unit_faces % kf == 0));

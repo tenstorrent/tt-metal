@@ -63,6 +63,9 @@
 
 namespace element_segment {
 
+// the element reader's common runtime-arg slots, relative to the copy's first arg (Gather::init<arg0>)
+namespace common_rt = aten_strided_copy::element_reader_common;
+
 using element_walk::Pos;
 constexpr uint32_t TILE_DIM = tt::constants::TILE_HEIGHT;
 constexpr uint32_t FACE_DIM = tt::constants::FACE_HEIGHT;
@@ -193,6 +196,9 @@ struct Gather {
     static_assert(num_slots >= FACE_DIM, "an output face row may need one staged tile per element");
     static_assert(plan_cap >= FACE_DIM, "one face row always fits an empty plan");
     static_assert(Cfg::halves == 1 || Cfg::start_from_core_index, "the writer half derives its start on the core");
+    // the common-arg offsets (common_rt, aten_strided_copy_args.hpp) count the full walk slots and class-table words
+    static_assert(R == aten_strided_copy::MAX_WALK_RANK);
+    static_assert(aten_strided_copy::NUM_PARTIAL_CLASSES * ClassRuns::WORDS == aten_strided_copy::CLASS_TABLES_WORDS);
 
     // ---- geometry (common args) ----
     uint32_t last_tile_valid_rows, last_tile_valid_cols, W, H, src_tile_cols, src_tiles_per_matrix;
@@ -247,14 +253,15 @@ struct Gather {
     FORCE_INLINE void init(const Accessor* accessor, uint32_t staging) {
         acc = accessor;
         stage_base = staging;
-        constexpr uint32_t step_arg = arg0 + 7;
-        constexpr uint32_t segment_table_arg = step_arg + 4 * 3;
-        last_tile_valid_rows = get_common_arg_val<uint32_t>(arg0 + 1);
-        last_tile_valid_cols = get_common_arg_val<uint32_t>(arg0 + 2);
-        W = get_common_arg_val<uint32_t>(arg0 + 3);
-        H = get_common_arg_val<uint32_t>(arg0 + 4);
-        src_tile_cols = get_common_arg_val<uint32_t>(arg0 + 5);
-        src_tiles_per_matrix = get_common_arg_val<uint32_t>(arg0 + 6);
+        constexpr uint32_t step_arg = arg0 + common_rt::STEPS;
+        constexpr uint32_t segment_table_arg = arg0 + common_rt::SEGMENT_TABLES;
+        static_assert(common_rt::WALK_EXTENT - common_rt::SEGMENT_TABLES == 2 * FACE_DIM / 4);
+        last_tile_valid_rows = get_common_arg_val<uint32_t>(arg0 + common_rt::VALID_ROWS);
+        last_tile_valid_cols = get_common_arg_val<uint32_t>(arg0 + common_rt::VALID_COLS);
+        W = get_common_arg_val<uint32_t>(arg0 + common_rt::W);
+        H = get_common_arg_val<uint32_t>(arg0 + common_rt::H);
+        src_tile_cols = get_common_arg_val<uint32_t>(arg0 + common_rt::SRC_TILE_COLS);
+        src_tiles_per_matrix = get_common_arg_val<uint32_t>(arg0 + common_rt::SRC_TILES_PER_MATRIX);
         const tt_l1_ptr Pos* steps = reinterpret_cast<const tt_l1_ptr Pos*>(get_common_arg_addr(step_arg));
         row_step = steps[0];
         col_step = steps[1];
@@ -267,10 +274,10 @@ struct Gather {
             reinterpret_cast<uint32_t*>(steps_in_face_col)[w] = table[w];
             reinterpret_cast<uint32_t*>(steps_in_face_row)[w] = table[FACE_DIM / 4 + w];
         }
-        constexpr uint32_t walk_extent_arg = segment_table_arg + 2 * FACE_DIM / 4;
-        constexpr uint32_t walk_delta_arg = walk_extent_arg + R;
-        constexpr uint32_t class_table_arg = walk_delta_arg + 3 * R;
-        constexpr uint32_t start_arg = class_table_arg + 3 * ClassRuns::WORDS;
+        constexpr uint32_t walk_extent_arg = arg0 + common_rt::WALK_EXTENT;
+        constexpr uint32_t walk_delta_arg = arg0 + common_rt::WALK_DELTA;
+        constexpr uint32_t class_table_arg = arg0 + common_rt::CLASS_TABLES;
+        constexpr uint32_t start_arg = arg0 + common_rt::START;
         walk_extent = reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(walk_extent_arg));
         walk_delta = reinterpret_cast<const tt_l1_ptr Pos*>(get_common_arg_addr(walk_delta_arg));
         class_runs = reinterpret_cast<const tt_l1_ptr ClassRuns*>(get_common_arg_addr(class_table_arg));
@@ -280,7 +287,7 @@ struct Gather {
             // col), first walk position]; a one-slot core runs no division. Digits >= 2 stay 0, levels >= 1 unset:
             // never read.
             constexpr uint32_t ENT = aten_strided_copy::SEGMENT_START_ENTRY;
-            constexpr uint32_t table_arg = start_arg + 2 + work_split::SPLIT_ARGS;
+            constexpr uint32_t table_arg = arg0 + common_rt::START_TABLE;
             const tt_l1_ptr uint32_t* tab = reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(table_arg));
             const tt_l1_ptr uint32_t* ent =
                 tab + 1 + (get_relative_logical_y() * tab[0] + get_relative_logical_x()) * ENT;
@@ -296,7 +303,7 @@ struct Gather {
             if (num_tiles > 1) {
                 const tt_l1_ptr uint32_t* start =
                     reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(start_arg));
-                const uint32_t live = start[2 + work_split::SPLIT_ARGS - 1];
+                const uint32_t live = start[common_rt::LIVE_RANK - common_rt::START];
                 work_split::walk_digits<R>(ent[7], walk_extent, live, walk_idx);
                 start_levels_lean(start[0], walk_delta, walk_idx, live, W, H, level);
             }

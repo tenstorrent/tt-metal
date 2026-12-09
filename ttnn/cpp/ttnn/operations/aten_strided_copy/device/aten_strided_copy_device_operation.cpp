@@ -164,7 +164,7 @@ void check_support(const AtenStridedCopyParams& params, const AtenStridedCopyInp
 
 AtenStridedCopyDeviceOperation::program_factory_t AtenStridedCopyDeviceOperation::select_program_factory(
     const operation_attributes_t& /*params*/, const tensor_args_t& /*inputs*/) {
-    return AtenStridedCopyProgramFactory{};
+    return AtenStridedCopyMeshWorkloadFactory{};
 }
 
 void AtenStridedCopyDeviceOperation::validate_on_program_cache_miss(
@@ -183,14 +183,15 @@ ttsl::hash::hash_t AtenStridedCopyDeviceOperation::compute_program_hash(
     const operation_attributes_t& params, const tensor_args_t& inputs) {
     // stride and storage_offset are not hashed: what they change in the program (compile-time args, CB sizes, core
     // sets, arg counts) is in the plan's structure_hash, and the runtime-arg values they set (the walk, start tables,
-    // per-core starts) are rewritten by AtenStridedCopyProgramFactory::override_runtime_arguments on every hit. So a
-    // view that moves only its storage_offset reuses the program, as it did under generic_op.
-    const Plan& plan = solve_plan(plan_inputs(params, inputs.src));
+    // per-core starts) are rewritten by AtenStridedCopyMeshWorkloadFactory::override_runtime_arguments on a hit whose
+    // view differs from the last one the program ran. So a view that moves only its storage_offset reuses the
+    // program, as it did under generic_op.
+    const auto plan = solve_plan(plan_inputs(params, inputs.src));
     ttsl::hash::hash_t hash = ttsl::hash::hash_objects_with_default_seed(
         params.size,
         params.output_memory_config,
         inputs.src.tensor_spec(),
-        plan.structure_hash,
+        plan->structure_hash,
         inputs.output.has_value());
     if (inputs.output.has_value()) {
         hash = ttsl::hash::hash_objects(hash, inputs.output->tensor_spec());

@@ -45,9 +45,10 @@ void kernel_main() {
     constexpr uint32_t piece_bytes = write_bytes / WS;
     static_assert(WS == 1 || write_bytes == face_bytes, "row pieces need face-pitch output (split_push / q-split)");
 
-    const uint32_t dst_addr = get_common_arg_val<uint32_t>(0);
+    namespace common_rt = aten_strided_copy::shuffle_common;  // common runtime-arg slots
+    const uint32_t dst_addr = get_common_arg_val<uint32_t>(common_rt::ADDR);
     const row_shuffle::Geometry g =
-        row_shuffle::load(reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(1)));
+        row_shuffle::load(reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(common_rt::GEOMETRY)));
     const auto dst = TensorAccessor(dst_args, dst_addr, tile_bytes);
     const uint32_t i = row_shuffle::core_index(g);
     const uint32_t n_units = row_shuffle::core_units(g, i);

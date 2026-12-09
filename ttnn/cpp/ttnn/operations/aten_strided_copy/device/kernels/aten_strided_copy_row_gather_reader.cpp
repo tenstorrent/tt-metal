@@ -75,6 +75,7 @@
 
 namespace {
 namespace ct = aten_strided_copy::row_gather_reader_ct;
+namespace common_rt = aten_strided_copy::row_gather_reader_common;  // common runtime-arg slots
 // ---- compile-time: kernel-shape constants (host: the program factory, slots in aten_strided_copy_args.hpp) ----
 constexpr uint32_t cb_tile_block = get_compile_time_arg_val(ct::CB_OUT);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
@@ -130,6 +131,9 @@ static_assert(2 * stage_half_bytes + block_tiles * TILE_DIM * sizeof(uint32_t) <
 // data runs are tile_copy's band reads, unused by row_gather).
 using ClassRuns = partial_tile::ClassRuns<MAX_DATA_RUNS, MAX_ZERO_RUNS>;
 static_assert(sizeof(ClassRuns) == ClassRuns::WORDS * sizeof(uint32_t));
+// the common-arg offsets (aten_strided_copy_args.hpp) count the full walk slots and the class-table words
+static_assert(MAX_WALK_RANK == aten_strided_copy::MAX_WALK_RANK);
+static_assert(aten_strided_copy::NUM_PARTIAL_CLASSES * ClassRuns::WORDS == aten_strided_copy::CLASS_TABLES_WORDS);
 
 using element_walk::Pos;  // (matrix, row < H, col < W)
 
@@ -141,24 +145,28 @@ void kernel_main() {
     constexpr auto src_args = TensorAccessorArgs<SRC_ACCESSOR_CT_ARG>();
 
     // ---- common runtime args: view geometry shared by every core ----
-    const uint32_t src_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t last_tile_valid_rows = get_common_arg_val<uint32_t>(1);
-    const uint32_t last_tile_valid_cols = get_common_arg_val<uint32_t>(2);
-    const uint32_t W = get_common_arg_val<uint32_t>(3);
-    const uint32_t H = get_common_arg_val<uint32_t>(4);
-    const uint32_t src_tile_cols = get_common_arg_val<uint32_t>(5);
-    const uint32_t src_tiles_per_matrix = get_common_arg_val<uint32_t>(6);
-    const uint32_t col_dim = get_common_arg_val<uint32_t>(7);  // walk dim of the output tile column
-    const uint32_t row_dim = get_common_arg_val<uint32_t>(8);  // walk dim of the output tile row
+    const uint32_t src_addr = get_common_arg_val<uint32_t>(common_rt::SRC_ADDR);
+    const uint32_t last_tile_valid_rows = get_common_arg_val<uint32_t>(common_rt::VALID_ROWS);
+    const uint32_t last_tile_valid_cols = get_common_arg_val<uint32_t>(common_rt::VALID_COLS);
+    const uint32_t W = get_common_arg_val<uint32_t>(common_rt::W);
+    const uint32_t H = get_common_arg_val<uint32_t>(common_rt::H);
+    const uint32_t src_tile_cols = get_common_arg_val<uint32_t>(common_rt::SRC_TILE_COLS);
+    const uint32_t src_tiles_per_matrix = get_common_arg_val<uint32_t>(common_rt::SRC_TILES_PER_MATRIX);
+    const uint32_t col_dim = get_common_arg_val<uint32_t>(common_rt::COL_DIM);  // walk dim of the output tile column
+    const uint32_t row_dim = get_common_arg_val<uint32_t>(common_rt::ROW_DIM);  // walk dim of the output tile row
     const Pos row_delta{
-        get_common_arg_val<uint32_t>(9), get_common_arg_val<uint32_t>(10), get_common_arg_val<uint32_t>(11)};
-    const bool uniform_rows = get_common_arg_val<uint32_t>(12) != 0;  // row_delta is whole matrices (or one row)
-    const uint32_t row_tile_step = get_common_arg_val<uint32_t>(13);  // uniform rows: source tiles per output row
+        get_common_arg_val<uint32_t>(common_rt::ROW_DELTA),
+        get_common_arg_val<uint32_t>(common_rt::ROW_DELTA + 1),
+        get_common_arg_val<uint32_t>(common_rt::ROW_DELTA + 2)};
+    // row_delta is whole matrices (or one row)
+    const bool uniform_rows = get_common_arg_val<uint32_t>(common_rt::UNIFORM_ROWS) != 0;
+    // uniform rows: source tiles per output row
+    const uint32_t row_tile_step = get_common_arg_val<uint32_t>(common_rt::ROW_TILE_STEP);
     // general path, consecutive output rows = consecutive source rows: segment runs
     ASSERT(!general_runs || uniform_rows || (row_delta.m == 0 && row_delta.row == 1 && row_delta.col == 0));
-    constexpr uint32_t walk_extent_arg = 14;
-    constexpr uint32_t walk_delta_arg = walk_extent_arg + MAX_WALK_RANK;
-    constexpr uint32_t class_table_arg = walk_delta_arg + POS_WORDS * MAX_WALK_RANK;
+    constexpr uint32_t walk_extent_arg = common_rt::WALK_EXTENT;
+    constexpr uint32_t walk_delta_arg = common_rt::WALK_DELTA;
+    constexpr uint32_t class_table_arg = common_rt::CLASS_TABLES;
     const tt_l1_ptr uint32_t* walk_extent =
         reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(walk_extent_arg));
     const tt_l1_ptr Pos* walk_delta = reinterpret_cast<const tt_l1_ptr Pos*>(get_common_arg_addr(walk_delta_arg));
@@ -166,9 +174,9 @@ void kernel_main() {
     const tt_l1_ptr ClassRuns* class_runs =
         reinterpret_cast<const tt_l1_ptr ClassRuns*>(get_common_arg_addr(class_table_arg));
     // CORE_START_FROM_INDEX: [storage offset, work_split::SPLIT_ARGS]
-    constexpr uint32_t start_arg = class_table_arg + 3 * ClassRuns::WORDS;
+    constexpr uint32_t start_arg = common_rt::START;
     // shared staging: [share group cores n, tiles per core c, core-set row width, NoC xy of every busy core]
-    constexpr uint32_t share_arg = start_arg + (start_from_core_index ? 1 + work_split::SPLIT_ARGS : 0);
+    constexpr uint32_t share_arg = common_rt::share_offset(start_from_core_index);
 
     // ---- this core's contiguous range of the walk: tile count, walk digits, level positions ----
     uint32_t num_tiles;
@@ -176,7 +184,7 @@ void kernel_main() {
     Pos level[MAX_WALK_RANK];
     if constexpr (start_from_core_index) {
         const tt_l1_ptr uint32_t* start = reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(start_arg));
-        const work_split::CoreShare share = work_split::core_share(start + 1);
+        const work_split::CoreShare share = work_split::core_share(start + (common_rt::SPLIT - common_rt::START));
         num_tiles = share.count;
         work_split::walk_digits<MAX_WALK_RANK>(share.first, walk_extent, share.live_rank, walk_idx);
         element_walk::start_levels(start[0], walk_delta, walk_idx, share.live_rank, W, H, level);

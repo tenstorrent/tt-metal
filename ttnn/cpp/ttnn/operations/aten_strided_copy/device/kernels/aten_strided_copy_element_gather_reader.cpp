@@ -40,6 +40,7 @@
 
 namespace {
 namespace ct = aten_strided_copy::element_reader_ct;
+namespace common_rt = aten_strided_copy::element_reader_common;  // common runtime-arg slots
 // ---- compile-time: kernel-shape constants (host: the program factory, slots in aten_strided_copy_args.hpp) ----
 constexpr uint32_t cb_tile_block = get_compile_time_arg_val(ct::CB_OUT);  // tile_transpose: cb_src_tiles
 constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
@@ -66,7 +67,12 @@ static_assert(elem_bytes == 2 || elem_bytes == 4, "element size: 2 (bfloat16) or
 using element_walk::Pos;
 using ClassRuns = partial_tile::ClassRuns<MAX_DATA_RUNS, MAX_ZERO_RUNS>;
 static_assert(sizeof(ClassRuns) == ClassRuns::WORDS * sizeof(uint32_t));
-static_assert(sizeof(Pos) == 3 * sizeof(uint32_t));
+static_assert(sizeof(Pos) == aten_strided_copy::POS_WORDS * sizeof(uint32_t));
+// the common-arg offsets (aten_strided_copy_args.hpp) count the full walk slots and the class-table words
+static_assert(MAX_WALK_RANK == aten_strided_copy::MAX_WALK_RANK);
+static_assert(aten_strided_copy::NUM_PARTIAL_CLASSES * ClassRuns::WORDS == aten_strided_copy::CLASS_TABLES_WORDS);
+// [SEGMENT's two 16-entry in-face step tables (4 entries per word), unused here]
+static_assert(common_rt::WALK_EXTENT - common_rt::SEGMENT_TABLES == 2 * FACE_DIM / 4);
 
 }  // namespace
 
@@ -74,26 +80,24 @@ void kernel_main() {
     constexpr auto src_args = TensorAccessorArgs<SRC_ACCESSOR_CT_ARG>();
 
     // ---- common runtime args: view geometry shared by every core ----
-    const uint32_t src_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t last_tile_valid_rows = get_common_arg_val<uint32_t>(1);
-    const uint32_t last_tile_valid_cols = get_common_arg_val<uint32_t>(2);
-    const uint32_t W = get_common_arg_val<uint32_t>(3);
-    const uint32_t H = get_common_arg_val<uint32_t>(4);
-    const uint32_t src_tile_cols = get_common_arg_val<uint32_t>(5);
-    const uint32_t src_tiles_per_matrix = get_common_arg_val<uint32_t>(6);
+    const uint32_t src_addr = get_common_arg_val<uint32_t>(common_rt::SRC_ADDR);
+    const uint32_t last_tile_valid_rows = get_common_arg_val<uint32_t>(common_rt::VALID_ROWS);
+    const uint32_t last_tile_valid_cols = get_common_arg_val<uint32_t>(common_rt::VALID_COLS);
+    const uint32_t W = get_common_arg_val<uint32_t>(common_rt::W);
+    const uint32_t H = get_common_arg_val<uint32_t>(common_rt::H);
+    const uint32_t src_tile_cols = get_common_arg_val<uint32_t>(common_rt::SRC_TILE_COLS);
+    const uint32_t src_tiles_per_matrix = get_common_arg_val<uint32_t>(common_rt::SRC_TILES_PER_MATRIX);
     // [one output row, one output column, 16 output rows, 16 output columns] as split element deltas (FACE: the last
     // two)
-    constexpr uint32_t step_arg = 7;
+    constexpr uint32_t step_arg = common_rt::STEPS;
     const tt_l1_ptr Pos* steps = reinterpret_cast<const tt_l1_ptr Pos*>(get_common_arg_addr(step_arg));
     const Pos face_row_step = steps[2];
     const Pos face_col_step = steps[3];
-    // [SEGMENT's two 16-entry in-face step tables (4 words each), unused here]
-    constexpr uint32_t segment_table_arg = step_arg + 4 * 3;
-    constexpr uint32_t walk_extent_arg = segment_table_arg + 2 * FACE_DIM / 4;
-    constexpr uint32_t walk_delta_arg = walk_extent_arg + MAX_WALK_RANK;
-    constexpr uint32_t class_table_arg = walk_delta_arg + 3 * MAX_WALK_RANK;
-    // CORE_START_FROM_INDEX: [storage offset, repeat extent, work_split::SPLIT_ARGS]
-    constexpr uint32_t start_arg = class_table_arg + 3 * ClassRuns::WORDS;
+    constexpr uint32_t walk_extent_arg = common_rt::WALK_EXTENT;
+    constexpr uint32_t walk_delta_arg = common_rt::WALK_DELTA;
+    constexpr uint32_t class_table_arg = common_rt::CLASS_TABLES;
+    // CORE_START_FROM_INDEX: [storage offset, repeat extent, work_split::SPLIT_ARGS], then the start table
+    constexpr uint32_t start_arg = common_rt::START;
     const tt_l1_ptr uint32_t* walk_extent =
         reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(walk_extent_arg));
     const tt_l1_ptr Pos* walk_delta = reinterpret_cast<const tt_l1_ptr Pos*>(get_common_arg_addr(walk_delta_arg));
@@ -110,7 +114,7 @@ void kernel_main() {
         // level 0 (m, row, col), first walk position]; a one-slot core runs no division (cols_from_16 f32 2857 -> 2511
         // ns). Its digits >= 2 stay 0 and levels >= 1 unset: the walk step after its last tile never feeds a read.
         constexpr uint32_t ENT = aten_strided_copy::FACE_START_ENTRY;
-        constexpr uint32_t table_arg = start_arg + 2 + work_split::SPLIT_ARGS;
+        constexpr uint32_t table_arg = common_rt::START_TABLE;
         const tt_l1_ptr uint32_t* tab = reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(table_arg));
         const tt_l1_ptr uint32_t* ent = tab + 1 + (get_relative_logical_y() * tab[0] + get_relative_logical_x()) * ENT;
         // the one-slot prefix first, unconditionally (independent loads issue back to back, not behind ent[0])
@@ -124,7 +128,7 @@ void kernel_main() {
         if (num_tiles > 1) {
             const tt_l1_ptr uint32_t* start =
                 reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(start_arg));
-            const uint32_t live = start[2 + work_split::SPLIT_ARGS - 1];
+            const uint32_t live = start[common_rt::LIVE_RANK - common_rt::START];
             work_split::walk_digits<MAX_WALK_RANK>(ent[6], walk_extent, live, walk_idx);
             element_walk::start_levels(start[0], walk_delta, walk_idx, live, W, H, level);
         }

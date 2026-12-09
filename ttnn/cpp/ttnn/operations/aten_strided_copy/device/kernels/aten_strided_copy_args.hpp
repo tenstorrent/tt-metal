@@ -244,16 +244,21 @@ enum : uint32_t {
 
 // ======================= common runtime args =======================
 // The program key leaves stride and storage_offset out, so a hit rewrites every common and per-core word from the
-// call's plan, then the two tensor addresses into the address slots below.
+// call's plan, then the two tensor addresses into the address slots below. The kernels read every section at these
+// offsets (they static_assert that their MAX_WALK_RANK and class-table words match the ones here), and the planner
+// checks each section boundary of the vectors it fills against them.
 
 // tile_copy reader: [SRC_ADDR, VALID_ROWS, VALID_COLS, walk extents (R), walk src-tile strides (R), class tables,
-// (from index) START: src_base_tile, repeat_extent, SPLIT_ARGS, then the start table: rect_w + TILE_START_ENTRY / core]
+// (from index) START: src_base_tile, repeat_extent, then SPLIT: SPLIT_ARGS (the last is the live rank), then the start
+// table: rect_w + TILE_START_ENTRY / core]
 namespace tile_reader_common {
 enum : uint32_t { SRC_ADDR, VALID_ROWS, VALID_COLS, WALK_EXTENT };
 constexpr uint32_t WALK_STRIDE = WALK_EXTENT + MAX_WALK_RANK;
 constexpr uint32_t CLASS_TABLES = WALK_STRIDE + MAX_WALK_RANK;
 constexpr uint32_t START = CLASS_TABLES + CLASS_TABLES_WORDS;
-constexpr uint32_t START_TABLE = START + 2 + SPLIT_ARGS;
+constexpr uint32_t SPLIT = START + 2;
+constexpr uint32_t LIVE_RANK = SPLIT + SPLIT_ARGS - 1;
+constexpr uint32_t START_TABLE = SPLIT + SPLIT_ARGS;
 }  // namespace tile_reader_common
 
 // element FACE / SEGMENT reader (the segment writer carries a copy at its READER_ARG0)
@@ -263,8 +268,10 @@ constexpr uint32_t SEGMENT_TABLES = STEPS + 4 * POS_WORDS;  // row, column, face
 constexpr uint32_t WALK_EXTENT = SEGMENT_TABLES + 8;        // two 16-entry byte tables, 4 per word
 constexpr uint32_t WALK_DELTA = WALK_EXTENT + MAX_WALK_RANK;
 constexpr uint32_t CLASS_TABLES = WALK_DELTA + POS_WORDS * MAX_WALK_RANK;
-constexpr uint32_t START = CLASS_TABLES + CLASS_TABLES_WORDS;  // storage_offset, repeat_extent, SPLIT_ARGS
-constexpr uint32_t START_TABLE = START + 2 + SPLIT_ARGS;
+constexpr uint32_t START = CLASS_TABLES + CLASS_TABLES_WORDS;  // (from index) storage_offset, repeat_extent
+constexpr uint32_t SPLIT = START + 2;                          // SPLIT_ARGS, the last is the live rank
+constexpr uint32_t LIVE_RANK = SPLIT + SPLIT_ARGS - 1;
+constexpr uint32_t START_TABLE = SPLIT + SPLIT_ARGS;
 }  // namespace element_reader_common
 
 // row_gather reader: then (from index) [storage_offset, SPLIT_ARGS], then (share) [n, c, rect_w, NoC xy per busy core]
@@ -286,19 +293,40 @@ enum : uint32_t {
 };
 constexpr uint32_t WALK_DELTA = WALK_EXTENT + MAX_WALK_RANK;
 constexpr uint32_t CLASS_TABLES = WALK_DELTA + POS_WORDS * MAX_WALK_RANK;
-constexpr uint32_t START = CLASS_TABLES + CLASS_TABLES_WORDS;
+constexpr uint32_t START = CLASS_TABLES + CLASS_TABLES_WORDS;  // (from index) storage_offset
+constexpr uint32_t SPLIT = START + 1;                          // (from index) SPLIT_ARGS
+// the shared-staging args, after the start args when the view derives its start on the core
+constexpr uint32_t share_offset(bool from_index) { return START + (from_index ? 1 + SPLIT_ARGS : 0); }
 }  // namespace row_gather_reader_common
 
-// tile_copy writer (and the segment writer's own part): DST_ADDR first, the rest variable (repeat walk, writer
-// fill, split args)
+// tile_copy writer (and the segment writer's own part): [DST_ADDR], then (REPEAT_WALK) [NUM_REPEAT_DIMS, the dst-page
+// walk: extents (R), dst-page strides (R)], then (ZERO_FILL_IN_WRITER) the fill block [valid rows, valid cols, the
+// reader walk's tile columns, its tile rows, class tables], then (from index) [SPLIT_ARGS, repeat extent]
 namespace tile_writer_common {
-enum : uint32_t { DST_ADDR, NUM_REPEAT_DIMS };
+enum : uint32_t { DST_ADDR, NUM_REPEAT_DIMS, WALK_EXTENT };
+constexpr uint32_t WALK_STRIDE = WALK_EXTENT + MAX_WALK_RANK;
+// offsets inside the fill block
+enum : uint32_t { FILL_VALID_ROWS, FILL_VALID_COLS, FILL_TILE_COLS, FILL_TILE_ROWS, FILL_CLASS_TABLES };
+constexpr uint32_t FILL_WORDS = FILL_CLASS_TABLES + CLASS_TABLES_WORDS;
+constexpr uint32_t fill_offset(bool repeat_walk) { return repeat_walk ? WALK_STRIDE + MAX_WALK_RANK : DST_ADDR + 1; }
+constexpr uint32_t start_offset(bool repeat_walk, bool zero_fill) {
+    return fill_offset(repeat_walk) + (zero_fill ? FILL_WORDS : 0);
+}
 }  // namespace tile_writer_common
 
-// row_gather writer: [DST_ADDR, SRC_ADDR, VALID_COLS, extents (R), dst strides (R), ...]
+// row_gather writer: [DST_ADDR, SRC_ADDR, VALID_COLS, extents (R), dst strides (R)], then (ZERO_FILL_IN_WRITER) the
+// fill block [valid rows, walk dim of the tile column, class tables], then (from index) SPLIT_ARGS, then (share)
+// [n, c, rect_w, NoC xy per busy core]
 namespace row_gather_writer_common {
 enum : uint32_t { DST_ADDR, SRC_ADDR, VALID_COLS, WALK_EXTENT };
 constexpr uint32_t WALK_STRIDE = WALK_EXTENT + MAX_WALK_RANK;
+constexpr uint32_t FILL = WALK_STRIDE + MAX_WALK_RANK;
+enum : uint32_t { FILL_VALID_ROWS, FILL_COL_DIM, FILL_CLASS_TABLES };  // in the fill block
+constexpr uint32_t FILL_WORDS = FILL_CLASS_TABLES + CLASS_TABLES_WORDS;
+constexpr uint32_t split_offset(bool zero_fill) { return FILL + (zero_fill ? FILL_WORDS : 0); }
+constexpr uint32_t share_offset(bool zero_fill, bool from_index) {
+    return split_offset(zero_fill) + (from_index ? SPLIT_ARGS : 0);
+}
 }  // namespace row_gather_writer_common
 
 // transpose compute: [SPLIT_ARGS, repeat_extent]
@@ -311,6 +339,7 @@ constexpr uint32_t COUNT = REPEAT_EXTENT + 1;
 // row_shuffle: reader [SRC_ADDR, geometry], writer [DST_ADDR, geometry], compute [geometry]
 namespace shuffle_common {
 enum : uint32_t { ADDR, GEOMETRY };
+constexpr uint32_t COMPUTE_GEOMETRY = 0;  // the compute kernel has no address slot
 }  // namespace shuffle_common
 
 // row light (row_light::Args): [SRC_ADDR, DST_ADDR, ...]; transposed window (transpose_window::Args), both kernels

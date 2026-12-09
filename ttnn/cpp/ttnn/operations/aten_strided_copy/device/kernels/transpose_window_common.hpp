@@ -50,12 +50,12 @@ struct Args {
 
 template <uint32_t tile_bytes>
 struct Geometry {
-    static constexpr uint32_t face_bytes = tile_bytes / 4;
+    static constexpr uint32_t face_bytes = tile_bytes / (tt::constants::TILE_HW / tt::constants::FACE_HW);
     static constexpr uint32_t face_row_bytes = face_bytes / FACE_DIM;
     static constexpr uint32_t elem_bytes = face_row_bytes / FACE_DIM;
     static constexpr uint32_t face_pair_bytes = 2 * face_bytes;
     static FORCE_INLINE uint32_t row_offset(uint32_t r) {
-        return (r >> 4) * face_pair_bytes + (r & (FACE_DIM - 1)) * face_row_bytes;
+        return (r / FACE_DIM) * face_pair_bytes + (r & (FACE_DIM - 1)) * face_row_bytes;
     }
 };
 
@@ -158,7 +158,7 @@ FORCE_INLINE void for_each_segment(
     uint32_t stpm,
     Fn&& fn) {
     while (r < r_end) {
-        const uint32_t tile = m * stpm + (row >> 5) * stc + ctile;
+        const uint32_t tile = m * stpm + (row / TILE_DIM) * stc + ctile;
         const uint32_t srow = row & (TILE_DIM - 1);
         uint32_t n = FACE_DIM - (r & (FACE_DIM - 1));
         const uint32_t n_src = FACE_DIM - (srow & (FACE_DIM - 1));

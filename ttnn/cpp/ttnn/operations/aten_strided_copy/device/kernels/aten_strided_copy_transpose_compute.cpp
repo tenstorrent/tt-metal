@@ -63,9 +63,11 @@ void kernel_main() {
 
     // ---- this core's slots: output tiles, or distinct source tiles with a repeat walk (one slot per repeat group
     // touched, as the reader assembles them) ----
-    const tt_l1_ptr uint32_t* split = reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(0));
+    namespace common_rt = aten_strided_copy::transpose_compute_common;  // common runtime-arg slots
+    const tt_l1_ptr uint32_t* split =
+        reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(common_rt::SPLIT));
     const work_split::CoreShare share = work_split::core_share(split);
-    const uint32_t repeat_extent = split[work_split::SPLIT_ARGS];
+    const uint32_t repeat_extent = split[common_rt::REPEAT_EXTENT - common_rt::SPLIT];
     uint32_t num_slots = share.count;
     if (repeat_extent > 1 && share.count != 0) {
         num_slots = (share.first + share.count - 1) / repeat_extent - share.first / repeat_extent + 1;

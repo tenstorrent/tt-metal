@@ -48,6 +48,7 @@
 
 namespace {
 namespace ct = aten_strided_copy::tile_reader_ct;
+namespace common_rt = aten_strided_copy::tile_reader_common;  // common runtime-arg slots
 // ---- compile-time: kernel-shape constants (host: the program factory, slots in aten_strided_copy_args.hpp) ----
 constexpr uint32_t cb_tile_block = get_compile_time_arg_val(ct::CB_OUT);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
@@ -77,6 +78,9 @@ constexpr uint32_t FACE_DIM = tt::constants::FACE_HEIGHT;
 constexpr uint32_t NUM_FACES = tt::constants::TILE_HW / tt::constants::FACE_HW;
 using ClassRuns = partial_tile::ClassRuns<MAX_DATA_RUNS, MAX_ZERO_RUNS>;
 static_assert(sizeof(ClassRuns) == ClassRuns::WORDS * sizeof(uint32_t));
+// the common-arg offsets (aten_strided_copy_args.hpp) count the full walk slots and the class-table words
+static_assert(MAX_WALK_RANK == aten_strided_copy::MAX_WALK_RANK);
+static_assert(aten_strided_copy::NUM_PARTIAL_CLASSES * ClassRuns::WORDS == aten_strided_copy::CLASS_TABLES_WORDS);
 }  // namespace
 
 void kernel_main() {
@@ -87,14 +91,14 @@ void kernel_main() {
     constexpr uint32_t elem_bytes = face_row_bytes / FACE_DIM;
 
     // ---- common runtime args: view geometry shared by every core ----
-    const uint32_t src_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t last_tile_valid_rows = get_common_arg_val<uint32_t>(1);
-    const uint32_t last_tile_valid_cols = get_common_arg_val<uint32_t>(2);
-    constexpr uint32_t walk_extent_arg = 3;
-    constexpr uint32_t walk_stride_arg = walk_extent_arg + MAX_WALK_RANK;
-    constexpr uint32_t class_table_arg = walk_stride_arg + MAX_WALK_RANK;
-    // CORE_START_FROM_INDEX: [first source tile of the walk, repeat extent, work_split::SPLIT_ARGS]
-    constexpr uint32_t start_arg = class_table_arg + 3 * ClassRuns::WORDS;
+    const uint32_t src_addr = get_common_arg_val<uint32_t>(common_rt::SRC_ADDR);
+    const uint32_t last_tile_valid_rows = get_common_arg_val<uint32_t>(common_rt::VALID_ROWS);
+    const uint32_t last_tile_valid_cols = get_common_arg_val<uint32_t>(common_rt::VALID_COLS);
+    constexpr uint32_t walk_extent_arg = common_rt::WALK_EXTENT;
+    constexpr uint32_t walk_stride_arg = common_rt::WALK_STRIDE;
+    constexpr uint32_t class_table_arg = common_rt::CLASS_TABLES;
+    // CORE_START_FROM_INDEX: at common_rt::START [first source tile of the walk, repeat extent, SPLIT_ARGS], then the
+    // start table
 
     // Walk extents / strides are read in place from the common-arg region: the odometer touches dim 0 per tile and
     // an outer dim only on a carry, so copying all MAX_WALK_RANK slots in the prologue costs more than it saves.
@@ -116,7 +120,7 @@ void kernel_main() {
         // source tile, digit 0, digit 1, first walk position]. A one-slot core runs no division and no split-arg load
         // (Blackhole's RISC data cache is off: every common-arg read is an uncached L1 load); K^T bf16 1999 -> 1835 ns.
         constexpr uint32_t ENT = aten_strided_copy::TILE_START_ENTRY;
-        constexpr uint32_t table_arg = start_arg + 2 + work_split::SPLIT_ARGS;
+        constexpr uint32_t table_arg = common_rt::START_TABLE;
         const tt_l1_ptr uint32_t* tab = reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(table_arg));
         const tt_l1_ptr uint32_t* ent = tab + 1 + (get_relative_logical_y() * tab[0] + get_relative_logical_x()) * ENT;
         // the one-slot prefix first, unconditionally (independent loads issue back to back, not behind ent[0])
@@ -128,7 +132,7 @@ void kernel_main() {
             walk_idx[d] = 0;
         }
         if (num_tiles > 1) {
-            const uint32_t live = get_common_arg_val<uint32_t>(start_arg + 2 + work_split::SPLIT_ARGS - 1);
+            const uint32_t live = get_common_arg_val<uint32_t>(common_rt::LIVE_RANK);
             work_split::walk_digits<MAX_WALK_RANK>(ent[4], walk_extent, live, walk_idx);
         }
     } else {

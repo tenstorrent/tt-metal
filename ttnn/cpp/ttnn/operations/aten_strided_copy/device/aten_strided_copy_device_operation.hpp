@@ -18,13 +18,13 @@ namespace ttnn::operations::aten_strided_copy {
 //
 // Framework call order: create_output_tensors, compute_program_hash, then on a hit validate_on_program_cache_hit +
 // the factory's override_runtime_arguments, on a miss validate_on_program_cache_miss + the factory's
-// create_descriptor.
+// create_mesh_workload (every program from AtenStridedCopyProgramFactory::create_descriptor).
 struct AtenStridedCopyDeviceOperation {
     using operation_attributes_t = AtenStridedCopyParams;
     using tensor_args_t = AtenStridedCopyInputs;
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
-    using program_factory_t = std::variant<AtenStridedCopyProgramFactory>;
+    using program_factory_t = std::variant<AtenStridedCopyMeshWorkloadFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 

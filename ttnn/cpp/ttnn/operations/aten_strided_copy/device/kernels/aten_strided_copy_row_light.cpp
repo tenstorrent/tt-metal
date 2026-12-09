@@ -114,7 +114,8 @@ void kernel_main() {
             MaybeDeviceZoneScope("lt_issue");  // walk + face-row reads + zero fill issued, write addresses
             for (uint32_t t = 0; t < extent; ++t) {
                 const row_light::Pos& p = walk.p;
-                const uint32_t tile = p.m * src_tiles_per_matrix + (p.row >> 5) * src_tile_cols + (p.col >> 5);
+                const uint32_t tile = p.m * src_tiles_per_matrix + (p.row / row_light::TILE_DIM) * src_tile_cols +
+                                      (p.col / row_light::TILE_DIM);
                 const uint32_t srow = p.row & (row_light::TILE_DIM - 1);
                 const uint32_t src_off =
                     (srow / row_light::FACE_DIM) * 2 * face_bytes + (srow % row_light::FACE_DIM) * face_row_bytes;
