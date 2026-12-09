@@ -5,13 +5,18 @@ the unquantised rows, layers 0..5 of the checkpoint on the golden prompt (PLAN.m
 
 The pack is emulated in torch (BF16 input, 4 power-of-two scales per row, e4m3 with the packer's truncation toward
 zero, BF16 RoPE part); the emulation reproduces the gains test_layer.py measured on the device's stored rows to four
-digits (DEVICE_CTX, DEVICE_ROW below). Run:
+digits (DEVICE_CTX, DEVICE_ROW below; measured on the preview). Run:
     python models/experimental/hy4_preview/fused/layer_attn/tests/host_fp8_rows.py
+
+The reference is configured for the checkpoint in $HY4_HF_MODEL (reference.attention.configs: latent eps 1e-5 on
+tencent/Hy4, 1e-6 on the preview), and the golden must be that checkpoint's (hf_harness load_golden refuses another).
 """
 import statistics, sys
 import torch
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
 from models.experimental.hy4_preview.fused.sparse_mla.tests.test_attend import _checkpoint_reference
 from models.experimental.hy4_preview.reference import hf_harness
+from models.experimental.hy4_preview.reference.attention import configs
 
 POS = list(range(120, 128))
 DEVICE_CTX = [
@@ -133,9 +138,16 @@ def show(out, keys=None, pad="   "):
 
 
 def main():
+    ck = checkpoint_or_none()
+    acfg = configs(ck).attention
     gold = hf_harness.find_golden()
+    assert gold is not None, f"no prefill golden (L6 S128) under {hf_harness.GOLDEN_ROOT}"
+    print(
+        f"model {ck.name if ck else None}, latent eps {acfg.norm_eps:g}, golden {gold['meta'].get('file')} "
+        f"(recorded on {hf_harness.golden_model(gold)[0]})"
+    )
     for layer in range(6):
-        ref = _checkpoint_reference(layer)
+        ref = _checkpoint_reference(layer, acfg)
         hf = gold["layers"][layer]
         with torch.no_grad():
             toks, lats = [], []

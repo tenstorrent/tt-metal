@@ -41,12 +41,13 @@ from typing import Optional, Sequence
 import torch
 import torch.nn.functional as F
 
+from models.experimental.hy4_preview.checkpoint import checkpoint
 from models.experimental.hy4_preview.reference import hf_harness
-from models.experimental.hy4_preview.reference.attention import ROPE_PAIRING_ENV, rms_norm
+from models.experimental.hy4_preview.reference.attention import ROPE_PAIRING_ENV, configs, rms_norm
 from models.experimental.hy4_preview.reference.attention_decode import DecodeCache, Hy4AttentionDecode
-from models.experimental.hy4_preview.reference.decoder import DecoderConfig, Hy4DecoderLayer, Hy4DecoderStack
+from models.experimental.hy4_preview.reference.decoder import Hy4DecoderLayer, Hy4DecoderStack
 from models.experimental.hy4_preview.reference.ihc import IHCHead, ihc_expand
-from models.experimental.hy4_preview.reference.indexer import Hy4Indexer, IndexerConfig, full_layers, picks_source
+from models.experimental.hy4_preview.reference.indexer import Hy4Indexer, full_layers, picks_source
 from models.experimental.hy4_preview.reference.lm_head import Hy4LMHead, LMHeadConfig
 
 _DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16}
@@ -101,7 +102,9 @@ class HostDecodeModel:
         t0 = time.perf_counter()
         self.rows, self.max_positions, self.num_layers = int(rows), int(max_positions), int(layers)
         self.root = hf_harness.model_dir(model_dir)
-        self.cfg = DecoderConfig()
+        # the reference configured for the checkpoint it reads (latent eps 1e-5 on tencent/Hy4, 1e-6 on the preview)
+        self.configs = configs(checkpoint(self.root))
+        self.cfg = self.configs.decoder
         with torch.no_grad():
             self._load(expert_cache)
         self._caches = [None] * self.rows
@@ -133,7 +136,7 @@ class HostDecodeModel:
                 self._lazy_experts(layer, index)
             indexer = None
             if self.types[index] == "full":
-                indexer = Hy4Indexer(IndexerConfig()).eval()
+                indexer = Hy4Indexer(self.configs.indexer).eval()
                 inames = list(Hy4Indexer.CHECKPOINT_NAMES.values())
                 values = tensors([f"{prefix}self_attn.indexer.{n}" for n in inames])
                 indexer.load_weights(dict(zip(inames, values)))
@@ -206,7 +209,7 @@ class HostDecodeModel:
                 if cache.index_keys is not None:
                     cache.index_keys = cache.index_keys[:keep].clone()
             return
-        a, ix = self.cfg.attention, IndexerConfig()
+        a, ix = self.cfg.attention, self.configs.indexer
         self._caches[row] = [
             DecodeCache(torch.zeros(0, a.latent_dim), torch.zeros(0, ix.head_dim) if kind == "full" else None)
             for kind in self.types

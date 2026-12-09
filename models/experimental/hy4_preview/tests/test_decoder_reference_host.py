@@ -26,8 +26,9 @@ from pathlib import Path
 import pytest
 import torch
 
+from models.experimental.hy4_preview.checkpoint import PREVIEW_LATENT_EPS, checkpoint_or_none
 from models.experimental.hy4_preview.reference import hf_harness
-from models.experimental.hy4_preview.reference.attention import AttentionConfig
+from models.experimental.hy4_preview.reference.attention import AttentionConfig, configs
 from models.experimental.hy4_preview.reference.decoder import (
     STAGES,
     DecoderConfig,
@@ -47,6 +48,16 @@ NUM_LAYERS = 3
 MLP_TYPES = ["dense", "sparse", "sparse"]
 INDEXER_TYPES = ["full", "full", "shared"]
 LAYER_IDS = ["dense-full", "moe-full", "moe-shared"]
+
+
+@pytest.fixture(autouse=True)
+def hf_rope_pairing():
+    """HF's hy_v4 rotating in the process's pairing (HY4_ROPE_PAIRING), as the reference does: the small models here
+    are built directly, not through hf_harness.load_truncated_model, so nothing else patches the module, and under
+    "interleaved" HF's own half-split rotation would be compared with the reference's adjacent pairs. The module's
+    function is put back after each test."""
+    with hf_harness.hf_rope_patched(hy_v4):
+        yield
 
 
 def _config(index_topk=64) -> DecoderConfig:
@@ -363,6 +374,32 @@ def test_golden_is_complete_and_dense():
             assert torch.equal(rec["streams_in"], layers[index - 1]["streams_out"])
 
 
+def _golden_latent_eps_is(golden, layer, attention) -> None:
+    """The golden's latent norm ran at the reference's eps, exactly. The PCC thresholds of test_reference_matches_golden
+    cannot see it: 1e-5 against 1e-6 moves a normed row by about 1e-4 relative, and a reference at the wrong eps
+    passes them with the same figures. So: the meta's eps (a field-less file is the preview's 1e-6), and HF's RMSNorm
+    (the recorder's class) with the checkpoint's kv_a_layernorm weight at the reference's eps, applied to the golden's
+    recorded kv_a, must reproduce the golden's k_pass bit for bit."""
+    meta_eps = float(golden["meta"].get("latent_eps", PREVIEW_LATENT_EPS))
+    assert (
+        meta_eps == attention.norm_eps
+    ), f"the golden was recorded at latent eps {meta_eps:g}, the reference runs {attention.norm_eps:g}"
+    rank = attention.kv_lora_rank
+    (weight,) = hf_harness.checkpoint_tensors([f"model.layers.{layer}.self_attn.kv_a_layernorm.weight"], dtype=None)
+    kv_a, k_pass = golden["layers"][layer]["kv_a"][:, :rank], golden["layers"][layer]["k_pass"]
+    differ = {}
+    for eps in (attention.norm_eps, 1e-5 if attention.norm_eps != 1e-5 else 1e-6):
+        norm = hy_v4.HYV4RMSNorm(rank, eps=eps)
+        norm.weight = torch.nn.Parameter(weight, requires_grad=False)  # the stored dtype, as HF loads it
+        with torch.no_grad():
+            differ[eps] = int((norm(kv_a) != k_pass).sum())
+    print(f"layer {layer}: k_pass elements HF's RMSNorm of the golden's kv_a misses, per eps: {differ}")
+    assert differ[attention.norm_eps] == 0, (
+        f"layer {layer}: the golden's k_pass is not HF's RMSNorm of its kv_a at the reference's latent eps "
+        f"{attention.norm_eps:g} ({differ[attention.norm_eps]} of {k_pass.numel()} elements differ): recorded at another eps"
+    )
+
+
 @pytest.mark.parametrize("layer", range(hf_harness.DEFAULT_NUM_LAYERS), ids=lambda layer: f"layer{layer}")
 def test_reference_matches_golden(layer):
     """The fp32 reference with the checkpoint's weights, fed the golden input of the layer, against
@@ -371,11 +408,15 @@ def test_reference_matches_golden(layer):
     hf = golden["layers"][layer]
     if not os.environ.get(hf_harness.HY4_HF_MODEL_ENV):
         pytest.skip(f"{hf_harness.HY4_HF_MODEL_ENV} is not set")
+
+    # the reference configured for the checkpoint the golden was recorded on (load_golden refused any other): latent
+    # eps 1e-5 on tencent/Hy4, the dataclass defaults (1e-6) on the preview
+    cfg = configs(checkpoint_or_none()).decoder
+    _golden_latent_eps_is(golden, layer, cfg.attention)
+
     available_gb = int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) / 2**20
     if available_gb < 120:
         pytest.skip(f"only {available_gb:.0f} GB of host memory available")
-
-    cfg = DecoderConfig()
     dense = cfg.is_dense(layer)
     ref = Hy4DecoderLayer(cfg, dense=dense, init=False).eval()
     names = checkpoint_names(layer, dense)
