@@ -130,10 +130,10 @@ inline uint32_t for_each_send(const Geometry& g, uint32_t r0, uint32_t rows, uin
     // class = part | kind << 1 | dir << 2
     constexpr uint32_t order[6] = {0, 2, 6, 1, 3, 7};
     uint32_t off = 0;
-    for (uint32_t c = 0; c < 6; ++c) {
-        const uint32_t part = order[c] & 1;
-        const uint32_t kind = (order[c] >> 1) & 1 ? RELAY : START;
-        const uint32_t dir = order[c] >> 2;
+    for (const uint32_t cls : order) {
+        const uint32_t part = cls & 1;
+        const uint32_t kind = (cls >> 1) & 1 ? RELAY : START;
+        const uint32_t dir = cls >> 2;
         const uint32_t ntiles = part == PART_K ? 4 : Hw;
         for (uint32_t i = 0; i < rows; ++i) {
             const Role r = role_of(g, part, r0 + i);
