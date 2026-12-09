@@ -53,3 +53,12 @@ Next step
   first = 16366), F (extra SDPA cores at 13696 and 13952 rows, depends on task 1561). Row C = 16439: no-go, no task.
 - Next step: write $TTP_RUN_DIR/result.json (message, findings, the five specs), validate with `python3 -m json.tool`,
   `tp-commit --check`, a last `ttp note`.
+
+## 02:26 EST 12-09: result.json design settled (6th compaction)
+- Chat message: 10 rows (the file's 13 folded), then gap / reconcile / sources / model card / conclusion lines.
+- Summary: the six labeled lines (sources, model card, gap, reconcile, conclusion, no_push).
+- `depends_on` takes task ids: follow-up F = [1561]; the other four start at once (urgent goal).
+- Lane job plan tokens are comma-separated (drive_flash1588.py); lanes file: tt-project/harness/bin/fasth3-lanes.txt.
+- Task 1573 has arms 1c / 1d still to run; spec F's first-keyframe arm takes the rung on ltx-rt at its start.
+- Next step: write result.json with a Python script in tt-project/t1606/ (mk_result.py), validate, `tp-commit --check`,
+  last `ttp note`.
