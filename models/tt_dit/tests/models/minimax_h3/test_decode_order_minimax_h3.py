@@ -48,7 +48,11 @@ def _pipeline(coresident: bool, calls: list):
         modules=[],
         reserve_decode_output=lambda *shape: None,
         set_decode_tile_overlap=lambda overlap: pipeline.overlaps.append((overlap, "video" in calls)),
+        decoder=SimpleNamespace(
+            set_matmul_fidelity=lambda fidelity: pipeline.fidelities.append((fidelity, "video" in calls))
+        ),
     )
+    pipeline.fidelities = []  # each decoder `set_matmul_fidelity` call: the fidelity, and whether the video had decoded
     pipeline._log = lambda message: None
     pipeline._prepare_transformer = lambda: "transformer"
     pipeline.trace_denoise = False  # no denoise trace to release ahead of a listed job's first decode
@@ -156,13 +160,15 @@ def test_a_base_10_s_text_request_hands_its_step_cache_default_only_to_a_whole_s
     assert [kwargs.get("step_cache_default", "") for kwargs in pipeline.denoises] == handed
 
 
-def test_a_job_sets_the_decode_tile_overlap_before_its_video_decode():
+def test_a_job_sets_the_decode_tile_overlap_before_its_video_decode(monkeypatch):
     """Each job sets the VAE's tile overlap ahead of its own video decode (`_set_decode_tile_overlap`): the VAE's
-    own for a job no table lists."""
+    own for a job no table lists. It sets the decoder's math fidelity there too: HiFi4 for a text job."""
+    monkeypatch.delenv(pipeline_minimax_h3.VAE_DECODER_FIDELITY_ENV, raising=False)
     calls = []
     pipeline = _pipeline(True, calls)
     _run(pipeline, None)
     assert "video" in calls and pipeline.overlaps == [(None, False)]
+    assert pipeline.fidelities == [(ttnn.MathFidelity.HiFi4, False)]
 
 
 def _lowres(pipeline, left=lambda scheduler: SimpleNamespace(num_inference_steps=2), stage=(2, 32, 56)):
@@ -189,8 +195,10 @@ def _refine(pipeline, stage=None):
 def test_a_listed_job_asked_as_grid_points_decodes_at_32(monkeypatch):
     """`VAE_TILE_OVERLAP_32` counts forwards, a request counts grid points, one more: the listed 4-forward ErosMax
     first+last-frame job, asked as `num_inference_steps=5`, decodes at 32 px, and the same job of 5 forwards at the
-    VAE's own. So does the listed job once a low-res stage or a refine pass runs beside its forwards."""
+    VAE's own. So does the listed job once a low-res stage or a refine pass runs beside its forwards. Each of these
+    first+last-frame jobs decodes at each decoder op's own math fidelity."""
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the refine case frees its stand-in prompt
+    monkeypatch.delenv(pipeline_minimax_h3.VAE_DECODER_FIDELITY_ENV, raising=False)
 
     for forwards, passes, overlap in ((4, None, 32), (5, None, None), (4, _lowres, None), (4, _refine, None)):
         pipeline = _pipeline(True, [])
@@ -210,6 +218,7 @@ def test_a_listed_job_asked_as_grid_points_decodes_at_32(monkeypatch):
             keyframe_anchors=("first", "last"),
         )
         assert pipeline.overlaps == [(overlap, False)], (forwards, passes)
+        assert pipeline.fidelities == [(None, False)], (forwards, passes)
 
 
 def _ramp_clip(rise: float, num_frames: int = 20, height: int = 768, width: int = 1344) -> np.ndarray:

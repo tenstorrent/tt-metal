@@ -482,6 +482,20 @@ def vae_tile_overlap_32_jobs(env: Mapping[str, str], weights: str | None) -> lis
     return sorted({(video_latent_num_frames(get_num_frames(s)), height, width) for s, width, height, _ in cells})
 
 
+#: `H3_VAE_DECODER_MM_FIDELITY=<LoFi|HiFi2|HiFi3|HiFi4>`: math fidelity of the video decoder blocks' matmuls and
+#: attention for every job; `off`: each op's own config for every job. Unset, `vae_decoder_own_fidelity` picks per job.
+VAE_DECODER_FIDELITY_ENV = "H3_VAE_DECODER_MM_FIDELITY"
+
+
+def vae_decoder_own_fidelity(env: Mapping[str, str], keyframe_anchors: Sequence[str]) -> bool:
+    """Whether one job's video decoder blocks keep each op's own math fidelity. Unset, the first+last-frame jobs (the
+    stream clips) do; every other job decodes at HiFi4: less fine-text flicker, 0.41 s more per 10 s decode."""
+    forced = env.get(VAE_DECODER_FIDELITY_ENV)
+    if forced:  # set but empty is unset, as `math_fidelity_from_env` reads it
+        return forced.lower() == "off"
+    return policy_anchors(keyframe_anchors) == ("first", "last")
+
+
 #: `MINIMAX_H3_CHROMA_RAMP_TRIM=0` leaves every clip's colour as decoded (the off switch of `CHROMA_RAMP_TRIM`).
 CHROMA_RAMP_TRIM_ENV = "MINIMAX_H3_CHROMA_RAMP_TRIM"
 

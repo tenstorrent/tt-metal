@@ -24,7 +24,7 @@ FF_UP_FLAG = "MINIMAX_H3_FF_UP_MM_FIDELITY"
 QKV_FLAG = "MINIMAX_H3_QKV_MM_FIDELITY"
 AGMM_MODE_FLAG = "MINIMAX_H3_AGMM_MODE"
 
-LOFI, HIFI2 = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2
+LOFI, HIFI2, HIFI4 = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.HiFi4
 TINY = dict(hidden_size=8, num_heads=4, head_dim=2)
 # The DiT's sizes, whose TP=4 layers are the pinned ones, and Blackhole's compute grid.
 DIT = dict(hidden_size=5376, num_heads=56, head_dim=128)
@@ -182,8 +182,9 @@ def test_ff_up_and_qkv_default_off_blackhole(monkeypatch):
 @pytest.mark.parametrize(("fidelity", "sdpa"), [(None, HIFI2), (LOFI, LOFI)])
 def test_vae_decoder_matmul_fidelity(monkeypatch, fidelity, sdpa):
     """The VAE hands its decoder the fidelity, and a decoder block gives it to its four projections and its SDPA;
-    unset, the projections keep Linear's own config and the SDPA its HiFi2."""
-    made, linears = {}, []
+    None gives the projections Linear's own config and the SDPA its HiFi2, at the build and again after a fidelity
+    was set."""
+    made, own = {}, object()
     decoder = SimpleNamespace(register_eviction_hook=lambda hook: None)
     monkeypatch.setattr(dm, "MiniMaxH3ViTDecoder3d", lambda **kwargs: made.update(kwargs) or decoder)
     monkeypatch.setattr(vm.MiniMaxH3Vae, "_make_encoder", lambda self, **kwargs: None)
@@ -191,7 +192,16 @@ def test_vae_decoder_matmul_fidelity(monkeypatch, fidelity, sdpa):
     assert made["matmul_fidelity"] == fidelity
 
     mesh = _stub(monkeypatch, dm, "RMSNorm", "bf16_tensor")["mesh_device"]
-    monkeypatch.setattr(dm, "Linear", lambda *args, **kwargs: linears.append(kwargs["compute_kernel_config"]))
+    monkeypatch.setattr(dm, "Linear", lambda *args, **kwargs: SimpleNamespace(compute_config=own))
     block = dm.MiniMaxH3TransformerBlock(8, num_heads=4, head_dim=2, mesh_device=mesh, matmul_fidelity=fidelity)
-    assert [config and config.math_fidelity for config in linears] == [fidelity] * 4
-    assert block.attn.sdpa_compute_kernel_config.math_fidelity == sdpa
+
+    def fidelities():
+        configs = [linear.compute_config for linear in (block.attn.to_qkv, block.attn.to_out, block.ff1, block.ff2)]
+        projections = [None if config is own else config.math_fidelity for config in configs]
+        return projections, block.attn.sdpa_compute_kernel_config.math_fidelity
+
+    assert fidelities() == ([fidelity] * 4, sdpa)
+    block.set_matmul_fidelity(HIFI4)
+    assert fidelities() == ([HIFI4] * 4, HIFI4)
+    block.set_matmul_fidelity(None)
+    assert fidelities() == ([None] * 4, HIFI2)
