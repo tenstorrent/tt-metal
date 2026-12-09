@@ -17,9 +17,17 @@ Conservation law (``check``): every data page is in the free list XOR referenced
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import SCRATCH, PairPool, PoolFull, pages_needed
+
+ENV = "QWEN4_PREFIX_CACHE"  # 1: serve with the paged prefix cache (P3h; needs QWEN4_PAGED_KV=1); default 0 = the P1 pool and the position-0 prefill, bit for bit as before
+
+
+def enabled() -> bool:
+    return os.environ.get(ENV, "0") == "1"
 
 
 class SharedPairPool(PairPool):

@@ -26,6 +26,8 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.kv_rows import PagedRows
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, PairPool, reserved_pages
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.shared_pool import SharedPairPool
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.shared_pool import enabled as prefix_enabled
 
 ENV = "QWEN4_PAGED_KV"  # 1: serve with the paged KV pool (P1); default 0 = the static slab, bit for bit as before
 PAGES_ENV = "QWEN4_PAGED_KV_PAGES"  # pages per DP pair (default = the static slab's capacity + the reserved pages)
@@ -68,6 +70,9 @@ def from_options(o) -> "PagedKV":
         o.context + 128,
         pages_per_pair=int(pages) if pages else None,
         shuffle_seeds=seeds,
+        pool_cls=SharedPairPool
+        if prefix_enabled()
+        else PairPool,  # P3h: QWEN4_PREFIX_CACHE=1 shares pages by id (refcounts); off = the P1 pool
     )
 
 
