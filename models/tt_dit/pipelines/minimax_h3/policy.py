@@ -489,7 +489,7 @@ VAE_DECODER_FIDELITY_ENV = "H3_VAE_DECODER_MM_FIDELITY"
 
 def vae_decoder_own_fidelity(env: Mapping[str, str], keyframe_anchors: Sequence[str]) -> bool:
     """Whether one job's video decoder blocks keep each op's own math fidelity. Unset, the first+last-frame jobs (the
-    stream clips) do; every other job decodes at HiFi4: less fine-text flicker, 0.41 s more per 10 s decode."""
+    stream clips) do; every other job decodes at HiFi4: less fine-text flicker."""
     forced = env.get(VAE_DECODER_FIDELITY_ENV)
     if forced:  # set but empty is unset, as `math_fidelity_from_env` reads it
         return forced.lower() == "off"

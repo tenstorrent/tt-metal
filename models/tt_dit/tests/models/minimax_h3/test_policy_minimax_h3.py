@@ -861,6 +861,7 @@ def test_the_video_decoder_runs_at_hifi4_except_on_first_last_jobs_unless_the_sw
     assert not any(policy.vae_decoder_own_fidelity({}, anchors) for anchors in jobs)
     assert all(policy.vae_decoder_own_fidelity({key: "off"}, anchors) for anchors in jobs)
     assert not policy.vae_decoder_own_fidelity({key: "hifi4"}, stream)
+    assert policy.vae_decoder_own_fidelity({key: ""}, stream)  # set but empty is unset
 
     fidelities = []
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
