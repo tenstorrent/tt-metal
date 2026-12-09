@@ -138,7 +138,7 @@ No Python-side lever exists in the op. ttnn exposes no per-dispatch cache bypass
 - The factory-name test still fails, as expected: it can pass only with a native op.
 - `test_gather.py` + `test_universal_input_tm_gather.py`: 241 passed, 19 failed. The same 19 fail with the original shim and with stock and no shim, so they are unrelated to gen_gather and to this binding.
 
-### [ ] Refinement 6 — gen_gather: the row-major routing tests and the invalid-indices test
+### [x] Refinement 6 — gen_gather: the row-major routing tests and the invalid-indices test
 
 **Type**: bug fix
 
@@ -149,3 +149,10 @@ No Python-side lever exists in the op. ttnn exposes no per-dispatch cache bypass
 **Done when**:
 - The five row-major cases pass with the op swapped in, and the invalid-indices test passes or is listed with the reason.
 - The golden suite and the unit tests pass; no case that was faster than stock becomes slower.
+
+**Outcome**: no op change was needed. The guess in the Goal ("two programs for a ROW_MAJOR input") is wrong.
+- Black-box count on a cleared cache: for all 5 ROW_MAJOR forms, `gen_gather` adds exactly 1 program-cache entry. This is as many as `ttnn.gather` and `gather_force_native` each add. A repeat call adds 0. The generic element_window program already reads row-major pages directly, with no layout conversion.
+- What the routing test asserts: after warming the cache with `gather_force_native`, `ttnn.gather` adds no entry. "2 vs 1" is the native warm-up's 1 entry plus the op's own 1 program. "5 vs 4" is the dim=-2 case, where the native warm-up leaves 4 entries and the op still adds 1.
+- Why the op cannot pass it alone: the assertion can hold only if the measured call runs a program the warm-up already cached. ttnn has no per-dispatch cache bypass (`should_cache = enabled && !graph_capture_blocks_dispatch()`), and calling native is forbidden. With the 5b shim patch (`G6_SHIM_FORCE=1` binds `gather_force_native` to the op), all 5 cases pass; this run re-checked it on device.
+- What the invalid-indices test asserts: exactly one graph-capture `function_start` node whose `program_factory_type` contains `GatherCodegenProgramFactory` and ends with `GatherCodegenProgramFactoryInterleaved`. The op's node reads `ttnn::operations::generic::program::GenericMeshDescriptorFactory`. That string is the C++ type name of generic_op's factory, so no program descriptor field can change it. It can pass only with the native op: an exemption remains, as listed in 5b.
+- Pinned in `test_gen_gather_row_major_one_program.py`: 1 entry per ROW_MAJOR form, no more than stock, a cache hit on repeat, and bit-exact against `ttnn.gather` (5/5 pass).

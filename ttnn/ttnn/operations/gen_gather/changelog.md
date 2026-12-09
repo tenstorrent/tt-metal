@@ -172,3 +172,16 @@
   - Under the pinned tests, `test_gather.py` has 19 failures (`test_gather_rejects_non_32x32_tile` x12, `test_gather_docstring_supported_*` "docstring-unreadable", ...).
   - They are identical with the original shim, and they also fail with stock `ttnn.gather` and no shim at all. So they are not gen_gather failures and the binding does not change them. Recorded here as a finding.
 - Tests added: none. The op-side checks remain `test_gen_gather_pinned_failures.py::test_routing_forms_repeat_is_a_cache_hit` and `::test_invalid_indices_public_reproduction`.
+
+## Refinement 6 — gen_gather: the row-major routing tests and the invalid-indices test
+- Date: 2026-12-09
+- What was done: investigation only; no op or kernel change.
+  - A ROW_MAJOR gather is already ONE program of the op: the generic element_window program reads row-major pages directly.
+  - Black-box count on a cleared program cache for the 5 routing forms: `gen_gather` adds 1 entry, `ttnn.gather` adds 1, `gather_force_native` adds 1. A repeat of any of the three adds 0.
+  - `test_gather_codegen_routing` warms the cache with `gather_force_native` (still native under the unpatched shim), then asserts `ttnn.gather` adds 0 entries. The failing counts are the warm-up's entries plus the op's single program: "2 vs 1", and "5 vs 4" for the dim=-2 case, where the native warm-up leaves 4 entries.
+  - The op cannot meet that assert alone. ttnn caches every dispatch while the cache is enabled; there is no per-call bypass, and calling native is forbidden. With the Refinement 5b shim patch (`gather_force_native` bound to the op, `G6_SHIM_FORCE=1`), all 5 cases pass (re-checked on device in this run).
+  - `test_gather_invalid_indices_public_reproduction` looks for exactly one graph-capture `function_start` node whose `program_factory_type` ends with `GatherCodegenProgramFactoryInterleaved`, with `program_cache_hit` False then True. The op's node carries `ttnn::operations::generic::program::GenericMeshDescriptorFactory`. That is the C++ type name of generic_op's factory, so no program descriptor field can carry the native name: the test stays exempt (5b).
+- Accuracy achieved: bit-exact against ttnn.gather on the 5 ROW_MAJOR forms (bf16; [1,1,32,64] dim -1/-2, [1,32,64], [32,64], [1,151936]).
+- Golden test progress: unchanged (no op code touched).
+- Issues encountered: with the unpatched shim the 6 tests still fail, for the reasons above, which are outside the op. Device kernel time is unchanged, since no code changed.
+- Tests added: tests/ttnn/unit_tests/operations/gen_gather/test_gen_gather_row_major_one_program.py (5 cases). It pins 1 cache entry per ROW_MAJOR form, no more than stock, a cache hit on repeat, and bit-exactness against ttnn.gather. It passes before and after, because no change was needed.
