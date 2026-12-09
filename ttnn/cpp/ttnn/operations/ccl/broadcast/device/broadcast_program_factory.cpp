@@ -24,41 +24,9 @@
 namespace ttnn::prim {
 
 namespace {
-// ccl/ is a unity build, and ccl/all_broadcast binds the same kernels under the same names, so this file's
-// helpers and spec names live in a per-source namespace.
+// ccl/ is a unity build and ccl/all_broadcast has a helper of the same name, so this file's helpers live in a
+// per-source namespace.
 namespace CMAKE_UNIQUE_NAMESPACE {
-
-using tt::tt_metal::AddRuntimeArgsForNode;
-using tt::tt_metal::DataflowBufferSpec;
-using tt::tt_metal::DFBBinding;
-using tt::tt_metal::DFBEndpointType;
-using tt::tt_metal::DFBSpecName;
-using tt::tt_metal::GlobalSemaphoreBinding;
-using tt::tt_metal::GlobalSemaphoreParameter;
-using tt::tt_metal::GlobalSemaphoreParamName;
-using tt::tt_metal::KernelRunArgs;
-using tt::tt_metal::KernelSpec;
-using tt::tt_metal::KernelSpecName;
-using tt::tt_metal::NodeCoord;
-using tt::tt_metal::ProgramRunArgs;
-using tt::tt_metal::ProgramSpec;
-using tt::tt_metal::Table;
-using tt::tt_metal::TensorBinding;
-using tt::tt_metal::TensorParameter;
-using tt::tt_metal::TensorParamName;
-using tt::tt_metal::WorkUnitSpec;
-using tt::tt_metal::experimental::FabricConnectionBinding;
-using tt::tt_metal::experimental::FabricConnectionsSpec;
-using tt::tt_metal::experimental::FabricConnectionsSpecName;
-
-const KernelSpecName READER{"reader"};
-const KernelSpecName WRITER{"writer"};
-const DFBSpecName IN0{"in0"};
-const TensorParamName SRC{"src"};
-const TensorParamName DST{"dst"};
-const GlobalSemaphoreParamName OUT_READY{"out_ready"};
-const GlobalSemaphoreParamName BARRIER{"barrier"};
-const FabricConnectionsSpecName ROUTES{"routes"};
 
 // The fabric targets of the routes to `peers`, in order. Same resolution as legacy
 // append_fabric_connection_rt_args (tt_metal/fabric/fabric.cpp): on a 2D fabric a target is the peer itself; on a
@@ -103,6 +71,28 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_broadcast_p
     Tensor& tensor_return_value,
     const tt::tt_metal::GlobalSemaphore& semaphore,
     const tt::tt_metal::GlobalSemaphore& barrier_semaphore) {
+    using tt::tt_metal::AddRuntimeArgsForNode;
+    using tt::tt_metal::DFBBinding;
+    using tt::tt_metal::DFBEndpointType;
+    using tt::tt_metal::GlobalSemaphoreBinding;
+    using tt::tt_metal::GlobalSemaphoreParameter;
+    using tt::tt_metal::GlobalSemaphoreParamName;
+    using tt::tt_metal::KernelRunArgs;
+    using tt::tt_metal::KernelSpec;
+    using tt::tt_metal::KernelSpecName;
+    using tt::tt_metal::TensorBinding;
+    using tt::tt_metal::TensorParameter;
+    using tt::tt_metal::TensorParamName;
+
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const tt::tt_metal::DFBSpecName IN0{"in0"};
+    const TensorParamName SRC{"src"};
+    const TensorParamName DST{"dst"};
+    const GlobalSemaphoreParamName OUT_READY{"out_ready"};
+    const GlobalSemaphoreParamName BARRIER{"barrier"};
+    const tt::tt_metal::experimental::FabricConnectionsSpecName ROUTES{"routes"};
+
     const auto& input_tensor = tensor_args.input_tensor;
     TT_FATAL(input_tensor.is_allocated(), "broadcast requires an allocated input buffer");
     TT_FATAL(tensor_return_value.is_allocated(), "broadcast requires an allocated output buffer");
@@ -322,10 +312,11 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_broadcast_p
             },
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
-    writer_kernel.advanced_options.fabric_connection_bindings.push_back(FabricConnectionBinding{
-        .fabric_connections_spec_name = ROUTES,
-        .accessor_name = "routes",
-    });
+    writer_kernel.advanced_options.fabric_connection_bindings.push_back(
+        tt::tt_metal::experimental::FabricConnectionBinding{
+            .fabric_connections_spec_name = ROUTES,
+            .accessor_name = "routes",
+        });
 
     KernelRunArgs reader_run_args{.kernel = READER};
     KernelRunArgs writer_run_args{.kernel = WRITER};
@@ -341,7 +332,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_broadcast_p
         const auto backward_coord_fabric_node_id = mesh_device->get_fabric_node_id(backward_coord.value());
         dst_nodes.push_back(backward_coord_fabric_node_id);
     }
-    Table<NodeCoord, uint32_t> fabric_links;
+    tt::tt_metal::Table<tt::tt_metal::NodeCoord, uint32_t> fabric_links;
 
     // Kernel Runtime Args
     CoreCoord drain_sync_core;  // the first worker of each chip is the drain sync core, which contains the output ready
@@ -398,12 +389,12 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_broadcast_p
         fabric_links.emplace(core, link);
     }
 
-    ProgramSpec spec{
+    tt::tt_metal::ProgramSpec spec{
         .name = "broadcast",
         .kernels = {std::move(reader_kernel), std::move(writer_kernel)},
         .dataflow_buffers =
             {
-                DataflowBufferSpec{
+                tt::tt_metal::DataflowBufferSpec{
                     .unique_id = IN0,
                     .entry_size = dfb_entry_size,
                     .num_entries = dfb_num_entries,
@@ -422,20 +413,20 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_broadcast_p
             },
         .work_units =
             {
-                WorkUnitSpec{
+                tt::tt_metal::WorkUnitSpec{
                     .name = "broadcast",
                     .kernels = {READER, WRITER},
                     .target_nodes = sender_worker_core_range,
                 },
             },
     };
-    spec.advanced_options.fabric_connections.push_back(FabricConnectionsSpec{
+    spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
         .unique_id = ROUTES,
         .targets = fabric_targets(*mesh_device, sender_fabric_node_id, dst_nodes),
         .links = std::move(fabric_links),
     });
 
-    ProgramRunArgs run_args;
+    tt::tt_metal::ProgramRunArgs run_args;
     run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
     run_args.tensor_args.emplace(SRC, input_mesh_tensor);
     run_args.tensor_args.emplace(DST, output_mesh_tensor);
