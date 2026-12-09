@@ -1,0 +1,11 @@
+topology_callsite (Perf 3) - runnable files live in
+tests/ttnn/unit_tests/operations/gen_move/perf_experiments/topology_callsite/ :
+  test_tail_micro.py   semantics probes (SEM lines) + tail variants, median of 60, rotated order (TAIL lines)
+  topo_patch.py        candidate: gen_move.__code__ swap, tails inlined + 1-tuple io_tensors
+  bench_cases_topo.py  copy of the bench of record with BENCH_IMPL=cand
+  run_ab.sh            3 rounds x {gen,cand,stock} x {c1_half,c1_full}, order rotated; logs/ holds raw logs
+Reproduce: scripts/run_safe_pytest.sh <dir>/test_tail_micro.py ; <dir>/run_ab.sh
+Key facts: input topology from from_torch on the 1x1 mesh is MeshShape([1]) Replicate, a fresh
+allocate_tensor_on_device gives MeshShape([1,1]) Replicate x2, so the carry is never a no-op on
+the golden setups; generic_op's launch re-derives the output topology from io_tensors (= out), and
+its returned Tensor shares out's TensorAttributes.

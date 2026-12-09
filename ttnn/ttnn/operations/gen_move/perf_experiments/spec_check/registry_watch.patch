@@ -1,0 +1,107 @@
+--- a/ttnn/ttnn/operations/gen_move/gen_move.py
++++ b/ttnn/ttnn/operations/gen_move/gen_move.py
+@@ -233,6 +233,86 @@
+ 
+ _pd.__class__ = _KnobWatch
+ 
++
++# Registry watch (Perf 3): the registry (SUPPORTED, EXCLUSIONS, INPUT_TAGGERS) is held in watched
++# containers, and every way a test changes it — mutating a list or dict in place, assigning an item,
++# rebinding the module attribute (setattr / monkeypatch) — empties _FAST and recomputes _REG_FAST.
++# An entry is built only after validate() passed, so while _REG_FAST holds (every registry
++# container is a watched one, no tagger, no exclusion) a hit's own registry re-check is known to
++# pass and is skipped; otherwise the hit re-checks as before.
++_REG_FAST = False
++
++
++def _reg_changed():
++    global _REG_FAST
++    _FAST.clear()
++    g = globals()
++    s, x, t = g.get("SUPPORTED"), g.get("EXCLUSIONS"), g.get("INPUT_TAGGERS")
++    _REG_FAST = (
++        type(s) is _RegDict
++        and "dtype" in s  # the re-check indexes both axes (a KeyError without them)
++        and "layout" in s
++        and all(type(v) is _RegList for v in s.values())
++        and type(x) is _RegList
++        and not x
++        and type(t) is _RegDict
++        and not t
++    )
++
++
++def _watched(base, names):
++    def wrap(name):
++        method = getattr(base, name)
++
++        def watched(self, *args, **kwargs):
++            result = method(self, *args, **kwargs)
++            _reg_changed()
++            return result
++
++        watched.__name__ = name
++        return watched
++
++    return {name: wrap(name) for name in names}
++
++
++_RegList = type(
++    "_RegList",
++    (list,),
++    _watched(
++        list,
++        (
++            "append", "extend", "insert", "remove", "pop", "clear", "sort", "reverse",
++            "__setitem__", "__delitem__", "__iadd__", "__imul__",
++        ),
++    ),
++)
++_RegDict = type(
++    "_RegDict",
++    (dict,),
++    _watched(dict, ("__setitem__", "__delitem__", "pop", "popitem", "clear", "update", "setdefault", "__ior__")),
++)
++
++
++class _ModuleWatch(type(__import__("sys").modules[__name__])):
++    """This module's class: rebinding a registry name empties _FAST and recomputes _REG_FAST."""
++
++    def __setattr__(self, name, value):
++        super().__setattr__(name, value)
++        if name in ("SUPPORTED", "EXCLUSIONS", "INPUT_TAGGERS"):
++            _reg_changed()
++
++    def __delattr__(self, name):
++        super().__delattr__(name)
++        if name in ("SUPPORTED", "EXCLUSIONS", "INPUT_TAGGERS"):
++            _reg_changed()
++
++
++SUPPORTED = _RegDict((axis, _RegList(values)) for axis, values in SUPPORTED.items())
++EXCLUSIONS = _RegList(EXCLUSIONS)
++INPUT_TAGGERS = _RegDict(INPUT_TAGGERS)
++__import__("sys").modules[__name__].__class__ = _ModuleWatch
++_reg_changed()
++
+ _raw_deallocate = ttnn._ttnn.operations.core.deallocate
+ _raw_allocate = ttnn._ttnn.operations.core.allocate_tensor_on_device
+ _raw_generic_op = ttnn._ttnn.operations.generic.generic_op
+@@ -350,10 +430,13 @@
+     if (
+         e is None
+         or not e.spec == spec
+-        or INPUT_TAGGERS
+-        or EXCLUSIONS
+-        or e.dtype not in SUPPORTED["dtype"]
+-        or e.layout not in SUPPORTED["layout"]
++        or not _REG_FAST
++        and (
++            INPUT_TAGGERS
++            or EXCLUSIONS
++            or e.dtype not in SUPPORTED["dtype"]
++            or e.layout not in SUPPORTED["layout"]
++        )
+     ):
+         e = _entry(input_tensor, memory_config, spec)  # validates (fully on a miss)
+ 

@@ -364,3 +364,84 @@ Host us, median of 3 plain runs (before: operator r02 logs at efc9a02; after: lo
 
 ### Helper bypasses — none
 (Host Python only; no kernel changed this round.)
+
+## Perf 3 — perf tournament (round 3 of 3): host time
+- Date: 2026-12-09. Chip 0, Blackhole p150b. SUPPORTED unchanged. Metric (the lead's): host us per
+  call, device ns and programs per call held. Focus: LOOSE_CASES[0] c1_half (flagged, its full
+  config: (1,1,2048,256) bfloat8_b TILE, L1 BLOCK_SHARDED 8x8, shard (256,32), d = +4352); guard
+  set c1_d0, c1_full, c1_lowest (512 tiles each). Host = median of launches 2..12 of a plain bench
+  run, then the median of 3 runs; stock (black box) in the same session, runs interleaved.
+
+### Measured breakdown (before, at fda0734)
+Per-step host us, median of 60 calls, the real fast path timestamped at every C++ crossing
+(`tests/ttnn/unit_tests/operations/gen_move/perf_experiments/host_breakdown_r3/test_steps_r3.py`):
+
+| step | c1_d0 | c1_half | c1_full |
+|---|---|---|---|
+| src buffer_address | 1.45 | 1.52 | 1.52 |
+| `x.spec` | 1.43 | 1.28 | 1.34 |
+| entry hit (spec compare + registry re-check) | 1.96 | 2.30 | 2.26 |
+| device() | 0.38 | 0.45 | 0.44 |
+| deallocate | 7.3 | 6.8 | 6.0 |
+| allocate_tensor_on_device | 38.9 | 47.0 | 44.3 |
+| dst buffer_address | 0.36 | 0.43 | 0.43 |
+| glue (l1_stage_wins, regime, plan dict) | — | 2.33 | 2.02 |
+| tensor_topology() | — | 1.27 | 1.18 |
+| mesh_descriptor() | — | 1.32 | 1.26 |
+| update_tensor_topology | — | 0.98 | 0.97 |
+| generic_op | — | 24.4 | 25.0 |
+| whole call gen / stock | 55.1 / 58.9 | 89.2 / 86.6 | 94.5 / 88.4 |
+
+- Device (one profiled run, unchanged since Perf 2): c1_half gen 372 ns vs stock 472. Kernels and
+  their DeviceZoneScopedN zones (gen_move_zone.hpp) untouched this round; no device stage targeted.
+- Ranked removable Python buckets: (1) spec read + hit check ~3.6 us, (2) glue + mesh_descriptor
+  ~3.6 us, (3) topology carry ~2.2 us. allocate/deallocate (shared with stock, Perf 2 NULL) and
+  generic_op's C++ (no Python lever) not targeted.
+
+### Portfolio and verdicts
+| idea | verdict | measured host us | domain |
+|---|---|---|---|
+| entry_memo (operator candidate 1): per-entry memo of the d != 0 decision keyed on (src, dst) — program, plan dict, ready MeshProgramDescriptor; dtype/layout canonicalised to the SUPPORTED objects | **WIN** | bench (median of 3): c1_half 83.3 → 80.5 (stock 83.5), faster 3/3; in-process A/B (3 alternated blocks of 60): half 88.4 → 84.5, full 88.8 → 85.0, d0 53.1 → 53.4 (flat) | every same-spec non-relayout d != 0 call (l1_self, l1_stage, dram_stage); carve-out: DRAM-sharded entries (correctness, see below) |
+| spec_check: cheaper hit verification | **NULL** | registry-watch variant −0.6 us (d0) / −0.5..+0.7 (d != 0), noise; `x.spec` 225 ns + compare 132 ns in a hot loop and no binding compares in C++ from the tensor; TensorSpec hashes by id; a composite of attribute reads cannot be complete (alignment not exposed) | — |
+| topology_callsite: topology carry + generic_op call form | **NULL** | inlined `_dispatch` −0.6 us in a tail micro-bench, whole call flat (−6.3 / +3.8 opposite signs); tuple io list, direct `__call__`, returning `out`, shorter descriptor (55-char path, no defines/runtime_args objects): flat; skip-if-equal topology +0.4..0.7 (never skips: from_torch gives MeshShape([1]) Replicate, allocate gives MeshShape([1,1]), so the carry is a real label change) | — |
+
+### Graduated (its own commit, `Perf 3: gen_move memoizes ...`, the one path)
+- entry_memo. `_Entry` gains `m_src/m_dst/m_plan/m_program/m_mesh`; a d != 0 call whose (src, dst)
+  equals the entry's last pair AND whose (possibly shared) CachedProgram still holds that pair goes
+  straight to topology carry + generic_op on the memoised MeshProgramDescriptor. The slow branch is
+  unchanged code that also fills the memo; nothing was replaced to delete (the memo is the front of
+  the same path). Knob writes still empty `_FAST` (`_KnobWatch`), so memos die with them.
+- Carve-out (correctness, not measured): DRAM-sharded entries are never memoised, because
+  `DRAM_SHARDED_MOVES` lives in gen_move.py, is not cache-watched, and a memo hit would skip its
+  refusal after a toggle. Untested placements (dram_stage, l1_stage hit) ride the memo.
+- `last_plan()` on a memo hit returns the previous call's dict object (same contents), the sharing
+  `_NO_PROGRAM_PLAN` already has.
+
+### Whole op, before → after
+Host us, median of 3 plain runs. Before = Perf 2 after (p2_after logs, its own session); after =
+`generated/meta/gen_move/bench/logs/p3_after/plain_<case>_<impl>_rep1..3.log`, stock interleaved in
+the same session (this session was noisy: stock runs up to 139 us):
+
+| case | gen before (P2) | gen after [runs] | stock this session [runs] | device ns gen after | stock device ns |
+|---|---|---|---|---|---|
+| **c1_half (focus)** | 84.2 | **78.5** [80.3, 78.5, 78.0] | 91.3 [80.5, 91.3, 139.1] | 376 | 472 |
+| c1_full | 85.4 | **81.8** [97.7, 81.8, 81.2] | 90.4 [82.8, 90.4, 92.0] | 323 | 400 |
+| c1_lowest | 90.1 | 89.0 [89.0, 87.3, 132.1] | 89.8 [90.6, 89.8, 79.0] | 324 | 406 |
+| c1_d0 | 51.3 | 52.4 [56.8, 51.5, 52.4] | 58.7 [52.9, 58.7, 61.4] | no program | no program |
+
+- Goal check: host at or below stock on every case's median (c1_lowest a tie within noise); the
+  cross-session before/after is indicative only — the clean evidence of the memo's size is the
+  in-process A/B (−3.8 to −3.9 us on d != 0, flat at d = 0). Device ns unchanged (one profiled run
+  each, `p3_after/prof_<case>_gen.log`; 372 before on c1_half). Programs per call 1/1/1/0.
+- Golden 9/9 before commit; op tests 236 passed (test_gen_move, ttnn_calls, kernel_regimes,
+  precision_baseline).
+
+### Operator candidates
+- operator candidate 1: graduated — host c1_half 84.2 → 78.5 us (stock 91.3 same session; bench
+  A/B 83.3 → 80.5 vs stock 83.5), c1_full 85.4 → 81.8 (stock 90.4), c1_lowest 90.1 → 89.0 (stock
+  89.8), c1_d0 51.3 → 52.4 (stock 58.7; path untouched, noise). Guard-set device ns 376 / 323 / 324
+  (stock 472 / 400 / 406); move.result.json i=0 not re-run (no kernel or descriptor change).
+- Lead's destination-reuse idea: not built (golden contract, lead's call).
+
+### Helper bypasses — none
+(Host Python only; no kernel changed this round.)
