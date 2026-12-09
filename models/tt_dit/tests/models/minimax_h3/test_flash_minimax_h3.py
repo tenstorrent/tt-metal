@@ -462,28 +462,41 @@ def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
 
 
 @pytest.mark.parametrize(
-    ("floor_rows", "flag", "rows", "pair"),
+    ("floor_rows", "flag", "extra_flag", "rows", "pair", "extra_cores"),
     [
-        # Flash's 15 s first + last rung, 14208 rows a device, takes the pair measured there; its 10 s rung does not.
-        ((9728, 14208), None, 14208, (192, 512)),
-        ((9728, 14208), "0", 14208, (256, 512)),
-        ((9728, 14208), None, 9728, (256, 512)),
+        # Flash's 15 s first + last rung, 14208 rows a device, takes the CCL column's last two cores and the pair that
+        # deals evenly over 112.
+        ((9728, 14208), None, None, 14208, (256, 512), 2),
+        # Without them it takes the pair measured there.
+        ((9728, 14208), None, "0", 14208, (192, 512), 0),
+        ((9728, 14208), "0", None, 14208, (256, 512), 0),
+        # Its 10 s rung keeps the length-keyed pair.
+        ((9728, 14208), None, None, 9728, (256, 512), 0),
         # A model without floor rungs (every model but Flash) keeps its pair at 14208 rows too.
-        ((), None, 14208, (256, 512)),
+        ((), None, None, 14208, (256, 512), 0),
     ],
 )
-def test_only_a_floor_rung_takes_the_sdpa_chunk_pair_measured_there(monkeypatch, floor_rows, flag, rows, pair):
-    monkeypatch.delenv(ta.FLOOR_RUNG_SDPA_CHUNKS_FLAG, raising=False)
-    if flag is not None:
-        monkeypatch.setenv(ta.FLOOR_RUNG_SDPA_CHUNKS_FLAG, flag)
+def test_only_a_floor_rung_takes_the_sdpa_chunk_pair_measured_there(
+    monkeypatch, floor_rows, flag, extra_flag, rows, pair, extra_cores
+):
+    for name, value in ((ta.FLOOR_RUNG_SDPA_CHUNKS_FLAG, flag), (ta.FLOOR_RUNG_SDPA_EXTRA_CORES_FLAG, extra_flag)):
+        monkeypatch.delenv(name, raising=False)
+        if value is not None:
+            monkeypatch.setenv(name, value)
     attn = _one_block_transformer(monkeypatch, floor_rows).transformer_blocks[0].attn
     attn._ring_sdpa_program_config(rows)
     made = ttnn.SDPAProgramConfig.call_args.kwargs
     assert (made["q_chunk_size"], made["k_chunk_size"]) == pair
+    if extra_cores:
+        last = ttnn.CoreRange(ttnn.CoreCoord(11, 10 - extra_cores), ttnn.CoreCoord(11, 9))
+        assert made["sub_core_grids"] == ttnn.CoreRangeSet([last])
+    else:
+        assert made["sub_core_grids"] is None
 
 
 def test_every_floor_rung_sdpa_chunk_pair_sits_at_a_flash_floor_rung():
-    assert set(ta.FLOOR_RUNG_SDPA_CHUNKS) <= {rung // 8 for rung in pf.FLASH_TABLE_FLOOR_RUNGS[("t2va", 4, 8)]}
+    floor_rows = {rung // 8 for rung in pf.FLASH_TABLE_FLOOR_RUNGS[("t2va", 4, 8)]}
+    assert set(ta.FLOOR_RUNG_SDPA_CHUNKS) | set(ta.FLOOR_RUNG_SDPA_EXTRA_CORES) <= floor_rows
 
 
 @pytest.mark.parametrize(

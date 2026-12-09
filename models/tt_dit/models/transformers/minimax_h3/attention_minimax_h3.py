@@ -52,6 +52,13 @@ DYNAMIC_RING_SDPA_CHUNKS: dict[tuple[int, int], dict[str, tuple[int, int]]] = {
 FLOOR_RUNG_SDPA_CHUNKS = {14208: (192, 512)}
 FLOOR_RUNG_SDPA_CHUNKS_FLAG = "MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS"
 
+# Ring SDPA chunk pair and extra worker cores at such a rung, read before the table above. At 14208 rows Q 256 has
+# 784 chunks = 7 x 112, so with two more cores each of 112 takes 7 chunks, 56 tile rows. The two are the last of the
+# CCL column, free because the all-gather takes 2 x num_links cores from its top. The chunk edges are those of the
+# length-keyed (256, 512) pair.
+FLOOR_RUNG_SDPA_EXTRA_CORES = {14208: (256, 512, 2)}
+FLOOR_RUNG_SDPA_EXTRA_CORES_FLAG = "MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES"
+
 # The sparse op's smallest K piece. The piece grows with the rung so a shard never holds more than the 64 pieces the
 # op tracks.
 VSA_K_CHUNK = 256
@@ -519,8 +526,16 @@ class MiniMaxH3Attention(Module):
         if key not in self._sdpa_program_configs:
             tile = ttnn.TILE_SIZE
             measured = self.measured_sdpa_chunk_sizes.get(seq_local)
+            extra_cores = None
             if seq_local in self.agmm_table_floor_rows and os.environ.get(FLOOR_RUNG_SDPA_CHUNKS_FLAG) != "0":
                 measured = FLOOR_RUNG_SDPA_CHUNKS.get(seq_local, measured)
+                extra = FLOOR_RUNG_SDPA_EXTRA_CORES.get(seq_local)
+                if extra and ring and os.environ.get(FLOOR_RUNG_SDPA_EXTRA_CORES_FLAG) != "0":
+                    column, rows, count = self.sdpa_worker_grid[0], self.full_grid.y, extra[2]
+                    measured = extra[:2]
+                    extra_cores = ttnn.CoreRangeSet(
+                        [ttnn.CoreRange(ttnn.CoreCoord(column, rows - count), ttnn.CoreCoord(column, rows - 1))]
+                    )
             if measured is not None:
                 q_chunk, k_chunk = measured
             else:
@@ -533,6 +548,7 @@ class MiniMaxH3Attention(Module):
             )
             self._sdpa_program_configs[key] = ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=grid,
+                sub_core_grids=extra_cores,
                 q_chunk_size=q_chunk,
                 k_chunk_size=k_chunk,
                 exp_approx_mode=False,  # NOTE: False is more correct
