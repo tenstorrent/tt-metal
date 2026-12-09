@@ -2053,6 +2053,16 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         ksplit_count = ksplit_requested;
     }
     log_debug(tt::LogOp, "ring_joint K split: {}", ksplit_count);
+    // Lazy rescale (kernels/compute/compute_streaming.hpp) has kernel code for the plain dense path only.
+    const bool lazy_rescale = args.program_config.has_value() && args.program_config->lazy_rescale;
+    if (lazy_rescale) {
+        TT_FATAL(use_streaming_compute, "lazy_rescale needs the streaming compute kernel (fp32_dest_acc_en off)");
+        TT_FATAL(!use_attention_sink, "lazy_rescale does not support an attention sink");
+        TT_FATAL(!args.program_config->segmented_accumulation, "lazy_rescale does not support segmented accumulation");
+        TT_FATAL(
+            ksplit_count == 1 && !has_sliding_window && !args.is_balanced,
+            "lazy_rescale does not support a K split, a sliding window or balanced work");
+    }
     // Segmented accumulation (kernels/compute/ring_joint_sdpa.cpp): per-ring-iteration accumulators merged into the
     // restore CBs, so no bf16 running sum spans the whole prefix.
     const bool seg_accum =
@@ -2627,11 +2637,15 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const uint32_t cb_col_identity = allocate_tile_cb(scale_tiles, scalar_tile_size, scalar_df);
 
     const uint32_t cb_qk_im = allocate_tile_cb(qk_tiles, qk_im_tile_size, qk_im_df);
-    const uint32_t cb_out_im_A = allocate_tile_cb(out_im_tiles, im_tile_size, im_df);
-    const uint32_t cb_out_im_B = allocate_tile_cb(out_im_tiles, im_tile_size, im_df);
+    // Lazy rescale: one running out slot (A, Float32; B is the same buffer) and a Float32 running sum (A) beside the
+    // bf16 sum of the chunk in flight (B).
+    const tt::DataFormat run_df = lazy_rescale ? tt::DataFormat::Float32 : im_df;
+    const tt::DataFormat sum_run_df = lazy_rescale ? tt::DataFormat::Float32 : sum_df;
+    const uint32_t cb_out_im_A = allocate_tile_cb(out_im_tiles, tt::tile_size(run_df), run_df);
+    const uint32_t cb_out_im_B = lazy_rescale ? cb_out_im_A : allocate_tile_cb(out_im_tiles, im_tile_size, im_df);
     const uint32_t cb_max_A = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
     const uint32_t cb_max_B = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
-    const uint32_t cb_sum_A = allocate_tile_cb(statistics_tiles, sum_tile_size, sum_df);
+    const uint32_t cb_sum_A = allocate_tile_cb(statistics_tiles, tt::tile_size(sum_run_df), sum_run_df);
     const uint32_t cb_sum_B = allocate_tile_cb(statistics_tiles, sum_tile_size, sum_df);
     const uint32_t cb_exp_max_diff = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
 
@@ -3443,6 +3457,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     reader_kernel.named_compile_time_args.emplace_back(
         "v_row_Wt", input_tensor_v.padded_shape()[3] / tt::constants::TILE_WIDTH);
     compute_kernel.defines = kernel_defines;
+    if (lazy_rescale) {
+        compute_kernel.defines.emplace_back("SDPA_LAZY_RESCALE", "1");
+    }
     compute_kernel.config = ComputeConfigDescriptor{
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,

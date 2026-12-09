@@ -412,6 +412,82 @@ static inline void begin_mask_l1_accumulate(uint32_t cb_qkt_im, uint32_t cb_mask
 
 static inline void end_mask_l1_accumulate() { PACK((llk_pack_reconfig_l1_acc(0))); }
 
+// Format switches of the dense kernel's lazy-rescale layout (Float32 running out and sum slots, everything else
+// bf16); no-ops without it.
+#ifdef SDPA_LAZY_RESCALE
+static __attribute__((noinline)) void sdpa_lazy_pack_df(uint32_t old_cb, uint32_t new_cb) {
+    pack_reconfig_data_format(old_cb, new_cb);
+}
+static __attribute__((noinline)) void sdpa_lazy_srca_df(uint32_t old_cb, uint32_t new_cb) {
+    reconfig_data_format_srca(old_cb, new_cb);
+}
+#else
+ALWI void sdpa_lazy_pack_df(uint32_t, uint32_t) {}
+ALWI void sdpa_lazy_srca_df(uint32_t, uint32_t) {}
+#endif
+
+ALWI void sdpa_exp_headroom() {
+    // Exp headroom: lowering the fast exp's constant (LREG13) by 256 per octave scales P by exactly 2^-kExpOctaves
+    // (cancelled at normalization) and moves its saturation from 0.72 to kExpOctaves ln 2 + 0.72 above the stored
+    // max, past the rescale threshold.
+    PACK({
+        constexpr uint32_t kExpOctaves = 28;
+        constexpr float exp_c = 32500.818359375f - 256.0f * kExpOctaves;
+        constexpr uint32_t exp_c_bits = __builtin_bit_cast(uint32_t, exp_c);
+        TTI_SFPLOADI(0, 0xA, exp_c_bits & 0xFFFF);
+        TTI_SFPLOADI(0, 0x8, exp_c_bits >> 16);
+        TTI_SFPCONFIG(0, 13, 0);
+    })
+}
+
+// Lazy-rescale accept test, one rule for the sparse and the dense kernel: true when a row max grew by more than 16
+// octaves of the exp over the stored max. diff_cb holds nd packed (not pushed) tiles of that growth; its tile 0 is
+// overwritten. reject_non_finite also answers true for an inf or NaN growth.
+template <uint32_t scale_fp32, bool reject_non_finite>
+ALWI bool sdpa_lazy_growth_exceeds(uint32_t diff_cb, uint32_t identity_cb, uint32_t nd) {
+    constexpr float kScale = __builtin_bit_cast(float, scale_fp32);
+    // The host rejects scales that are not finite and positive, so the threshold is positive: the unsigned compare
+    // of bf16 bits below orders positive values. A scale so small that the quotient would overflow (below ~3e-38)
+    // gets +inf directly (an overflowing division is not a constant expression), which only turns lazy rescaling
+    // off: the exp inputs (score - max) * scale are then tiny anyway.
+    constexpr float kLazyThrNum = 16.0f * 0.69314718055994531f;
+    constexpr float kLazyThrRaw = kScale > kLazyThrNum / __FLT_MAX__ ? kLazyThrNum / kScale : __builtin_inff();
+    constexpr uint16_t kLazyThrBits = static_cast<uint16_t>(__builtin_bit_cast(uint32_t, kLazyThrRaw) >> 16);
+    static_assert(kLazyThrRaw > 0.0f, "the lazy-rescale threshold needs a positive scale");
+    PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+    UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+    UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+    tile_regs_acquire();
+    reduce_init<PoolType::MAX, ReduceDim::REDUCE_COL>(diff_cb, identity_cb, diff_cb);
+    for (uint32_t i = 0; i < nd; ++i) {
+        reduce_tile<PoolType::MAX, ReduceDim::REDUCE_COL>(diff_cb, identity_cb, i, 0, 0);
+    }
+    reduce_uninit();
+    tile_regs_commit();
+    tile_regs_wait();
+    configure_single_tile_pack(diff_cb);
+    sdpa_pack_tile_ooo(0, diff_cb, 0);
+    tile_regs_release();
+    PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+    UNPACK({
+        ckernel::tensix_sync();
+        while (ckernel::semaphore_read(semaphore::PACK_DONE) == 0) {
+        }
+        t6_semaphore_get<>(semaphore::PACK_DONE);
+        invalidate_l1_cache();
+    });
+    const uint32_t growth = ckernel::read_tile_value(diff_cb, 0, 0);
+    // bf16 bits compared as a signed 16-bit integer: positive values keep their order and a sign-set word
+    // (-0.0, or a piece max under the stored max: no growth) is negative, so only positive growth above the
+    // threshold rescales. (One signed compare: the riscv-tt GCC 15 crashes on the equivalent range check.)
+    if constexpr (reject_non_finite) {
+        if ((growth & 0x7F80u) == 0x7F80u) {
+            return true;
+        }
+    }
+    return static_cast<int16_t>(growth & 0xFFFFu) > static_cast<int16_t>(kLazyThrBits);
+}
+
 /**
  * Per-row streaming normalization: matmul_reduce + recip-in-DST + mul_bcast_cols.
  * Consumes (pops) sum and output tiles, writes normalized output.
@@ -506,6 +582,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
         {
             MaybeDeviceZoneScopedN(profiling_enabled, "NORM_MUL_BCAST");
             constexpr uint32_t batch = (head_dim_t_ < dst_size) ? head_dim_t_ : dst_size;
+            sdpa_lazy_srca_df(scratch_cb, cur_out_cb);
             mul_bcast_cols_init(cur_out_cb, scratch_cb);
             // Pack output to normalized_out_cb; old/new skips when it has the same format as scratch.
             sdpa_maybe_pack_reconfig_data_format<scratch_cb, normalized_out_cb>();
@@ -531,6 +608,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
 
             CircularBuffer(scratch_cb).pop_front(1);
             CircularBuffer(cur_out_cb).pop_front(head_dim_t_);
+            sdpa_lazy_srca_df(cur_out_cb, scratch_cb);
         }
     }
     // Restore pack format to scratch_cb (im_df = Float16_b) so that subsequent ops

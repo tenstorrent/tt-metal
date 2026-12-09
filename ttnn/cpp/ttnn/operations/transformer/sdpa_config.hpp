@@ -33,6 +33,10 @@ struct SDPAProgramConfig {
     // narrowest pack, in tiles, that goes out as one block rather than tile by tile. Unset keeps the architecture
     // default, 8 on Wormhole and 2 on Blackhole.
     std::optional<uint32_t> min_blocked_pack_tiles;
+    // Ring joint SDPA, streaming compute only: softmax chunks are added onto one running Float32 out slot against the
+    // stored row max, and the slot is rescaled only when a row max grows by more than 16 octaves of the exp. Refused
+    // with an attention sink, segmented accumulation, a K split, a sliding window or balanced work, and by other ops.
+    bool lazy_rescale = false;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and

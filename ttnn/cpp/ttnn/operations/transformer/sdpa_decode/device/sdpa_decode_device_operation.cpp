@@ -20,6 +20,9 @@ using namespace tt::tt_metal;
 namespace ttnn::prim {
 void SdpaDecodeDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    TT_FATAL(
+        !(operation_attributes.program_config && operation_attributes.program_config->lazy_rescale),
+        "lazy_rescale: ring joint SDPA only");
     bool use_mla = operation_attributes.use_mla.value_or(false);
     const uint32_t spec_T = operation_attributes.spec_multi_pos_tiles;
     const bool spec_multi_pos = spec_T > 0;

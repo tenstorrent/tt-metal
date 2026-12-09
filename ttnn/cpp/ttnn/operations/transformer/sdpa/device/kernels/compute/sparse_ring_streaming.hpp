@@ -616,15 +616,6 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
     // rounds every member's Float32 slots to bf16 (they pass through the 16-bit DEST), so the threshold makes it
     // rare: in practice only a row's first steps move its max that far. A slot's first step (uninitialized) only
     // copies its new max into the slot. Either way S5 subtracts cb_max_in, after the S3 packs are drained.
-    constexpr float kScale = __builtin_bit_cast(float, scale_fp32);
-    // The host rejects scales that are not finite and positive, so the threshold is positive: the unsigned compare
-    // of bf16 bits below orders positive values. A scale so small that the quotient would overflow (below ~3e-38)
-    // gets +inf directly (an overflowing division is not a constant expression), which only turns lazy rescaling
-    // off: the exp inputs (score - max) * scale are then tiny anyway.
-    constexpr float kLazyThrNum = 16.0f * 0.69314718055994531f;
-    constexpr float kLazyThrRaw = kScale > kLazyThrNum / __FLT_MAX__ ? kLazyThrNum / kScale : __builtin_inff();
-    constexpr uint16_t kLazyThrBits = static_cast<uint16_t>(__builtin_bit_cast(uint32_t, kLazyThrRaw) >> 16);
-    static_assert(kLazyThrRaw > 0.0f, "the lazy-rescale threshold needs a positive scale");
     uint32_t n_init = 0;
     for (uint32_t g = 0; g < n_slots; ++g) {
         n_init += slot_init(g) ? 1u : 0u;
@@ -734,34 +725,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
                     tile_regs_release();
                     nd += nb;
                 }
-                PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-                UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-                UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
-                tile_regs_acquire();
-                reduce_init<PoolType::MAX, ReduceDim::REDUCE_COL>(
-                    cb_exp_max_diff, cb_identity_scale_in, cb_exp_max_diff);
-                for (uint32_t i = 0; i < nd; ++i) {
-                    reduce_tile<PoolType::MAX, ReduceDim::REDUCE_COL>(cb_exp_max_diff, cb_identity_scale_in, i, 0, 0);
-                }
-                reduce_uninit();
-                tile_regs_commit();
-                tile_regs_wait();
-                configure_single_tile_pack(cb_exp_max_diff);
-                sdpa_pack_tile_ooo(0, cb_exp_max_diff, 0);
-                tile_regs_release();
-                PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-                UNPACK({
-                    ckernel::tensix_sync();
-                    while (ckernel::semaphore_read(semaphore::PACK_DONE) == 0) {
-                    }
-                    t6_semaphore_get<>(semaphore::PACK_DONE);
-                    invalidate_l1_cache();
-                });
-                const uint32_t growth = ckernel::read_tile_value(cb_exp_max_diff, 0, 0);
-                // bf16 bits compared as a signed 16-bit integer: positive values keep their order and a sign-set word
-                // (-0.0, or a piece max under the stored max: no growth) is negative, so only positive growth above the
-                // threshold rescales. (One signed compare: the riscv-tt GCC 15 crashes on the equivalent range check.)
-                rescale = static_cast<int16_t>(growth & 0xFFFFu) > static_cast<int16_t>(kLazyThrBits);
+                rescale = sdpa_lazy_growth_exceeds<scale_fp32, false>(cb_exp_max_diff, cb_identity_scale_in, nd);
             }
             if (!rescale || with_stored) {
                 break;
@@ -874,17 +838,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
     //      UNPACK takes it before that batch's first P@V, so few tokens are outstanding (capacity 15). The MOPs and
     //      the unpacker's srcA format are re-issued on every stage switch. ----
     exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
-    // Exp headroom: lowering the fast exp's constant (LREG13) by 256 per octave scales P by exactly 2^-kExpOctaves
-    // (cancelled at normalization) and moves its saturation from 0.72 to kExpOctaves ln 2 + 0.72 above the stored
-    // max, past the rescale threshold.
-    PACK({
-        constexpr uint32_t kExpOctaves = 28;
-        constexpr float exp_c = 32500.818359375f - 256.0f * kExpOctaves;
-        constexpr uint32_t exp_c_bits = __builtin_bit_cast(uint32_t, exp_c);
-        TTI_SFPLOADI(0, 0xA, exp_c_bits & 0xFFFF);
-        TTI_SFPLOADI(0, 0x8, exp_c_bits >> 16);
-        TTI_SFPCONFIG(0, 13, 0);
-    })
+    sdpa_exp_headroom();
     CircularBuffer(cb_sum_identity).wait_front(1);
     {
         constexpr auto s5_flush =

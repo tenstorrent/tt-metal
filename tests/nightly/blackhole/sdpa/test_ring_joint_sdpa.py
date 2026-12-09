@@ -963,6 +963,9 @@ def run_ring_joint_sdpa(
     # logical_n as a device tensor instead of a host int. Pure transport change, so the accuracy check
     # below must pass identically.
     logical_as_tensor=False,
+    # (Q gain, gain of the first half of every ring device's K rows): moves the row max between K chunks.
+    input_gains=None,
+    lazy_rescale=None,  # None leaves the field out of the program config
 ):
     """
     Run Ring Joint Attention SDPA using direct ttnn operations with auto-detected devices.
@@ -1038,6 +1041,9 @@ def run_ring_joint_sdpa(
         Q = fa_rand(b, nhq, sq, d_q)
         K = fa_rand(b, nhk, sq, d_k)
         V = fa_rand(b, nhv, sq, d_v)
+        if input_gains is not None:
+            Q = Q * input_gains[0]
+            K.view(b, nhk, mesh_config.sp_size, -1, d_k)[:, :, :, : sq // mesh_config.sp_size // 2] *= input_gains[1]
 
         # Keep original tensors for reference comparison (before any reordering)
         Q_original, K_original, V_original = Q, K, V
@@ -1090,6 +1096,7 @@ def run_ring_joint_sdpa(
             q_chunk_size=q_chunk_size,
             k_chunk_size=k_chunk_size,
             exp_approx_mode=False,
+            **({} if lazy_rescale is None else {"lazy_rescale": lazy_rescale}),
         )
 
         # Convert to TT tensors with appropriate mesh sharding
@@ -1216,6 +1223,7 @@ def run_ring_joint_sdpa(
         if rmse_threshold is not None:
             assert rmse_main < rmse_threshold, f"Main RMSE {rmse_main:.6f} exceeds threshold {rmse_threshold}"
         assert out_pass_main, f"Main PCC {out_pcc_main} below threshold {pcc_threshold}"
+        return tt_out_torch
 
     finally:
         close_ring_joint_sdpa_runtime(runtime)
@@ -5466,6 +5474,43 @@ def test_ring_joint_attention_logical_tensor_accuracy(is_causal, is_balanced):
         is_balanced=is_balanced,
         logical_as_tensor=True,
     )
+
+
+# (rows per device, heads, head dim, q_chunk_size, k_chunk_size, input gains, PCC bar). The first keeps every row max
+# within the lazy-rescale threshold of the stored one; in the others the second half of each device's K rows lifts it
+# far past the threshold, also with 16 tile rows a Q chunk (more than one row group) and with more Q chunks than cores.
+@pytest.mark.parametrize(
+    "sq_local, nh, d, q_chunk_size, k_chunk_size, input_gains, pcc_threshold",
+    [
+        pytest.param(512, 8, 128, 128, 128, (0.25, 1.0), 0.9995, id="accepted"),
+        pytest.param(512, 8, 128, 128, 128, (6.0, 0.05), DEFAULT_PCC_THRESHOLD, id="rejected"),
+        pytest.param(1024, 2, 64, 512, 128, (6.0, 0.05), DEFAULT_PCC_THRESHOLD, id="rejected_q_row_groups"),
+        pytest.param(1024, 8, 128, 32, 128, (6.0, 0.05), DEFAULT_PCC_THRESHOLD, id="rejected_q_chunks_per_core"),
+    ],
+)
+def test_ring_joint_attention_lazy_rescale(sq_local, nh, d, q_chunk_size, k_chunk_size, input_gains, pcc_threshold):
+    """Lazy rescale against the exact kernel and the CPU reference: switched off it is bit-equal to a config without
+    the field; switched on it takes another path (not bit-equal) and run_ring_joint_sdpa holds it to the PCC bar."""
+
+    def run(lazy_rescale, threshold=DEFAULT_PCC_THRESHOLD):
+        return run_ring_joint_sdpa(
+            MESH_CONFIG,
+            1,  # b
+            nh,
+            nh,
+            sq_local * MESH_CONFIG.sp_size,
+            d,
+            q_chunk_size,
+            k_chunk_size,
+            ttnn.bfloat16,
+            pcc_threshold=threshold,
+            input_gains=input_gains,
+            lazy_rescale=lazy_rescale,
+        )
+
+    exact = run(None)
+    assert torch.equal(exact, run(False)), "lazy_rescale=False changed the output"
+    assert not torch.equal(exact, run(True, pcc_threshold)), "lazy_rescale=True ran the exact path"
 
 
 # (tile rows per chip, k_chunk_size, pad rows, fp32 accumulation, logical_n as a device tensor, balanced); q_chunk 128.
