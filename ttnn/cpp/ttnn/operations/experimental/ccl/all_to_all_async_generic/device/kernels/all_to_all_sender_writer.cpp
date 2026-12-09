@@ -742,4 +742,7 @@ void kernel_main() {
         noc_semaphore_wait(global_semaphore_addr_ptr, semaphore_expected_value);
         noc_semaphore_set(global_semaphore_addr_ptr, 0);
     }
+    // Atomics expect an ack on Blackhole (posted is forced off) and the next kernel snapshots the NIU ack counter at
+    // its start: wait for the ack here.
+    noc_obj.async_atomic_barrier();
 }

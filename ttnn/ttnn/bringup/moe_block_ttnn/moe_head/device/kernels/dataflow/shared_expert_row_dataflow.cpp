@@ -500,4 +500,7 @@ void kernel_main() {
         process_row_block(args, block, chunks_before_block);
         row_block::end(block);
     }
+    // A non-posted write or atomic still unacked at exit leaves the next kernel's barrier on this NoC one ack behind
+    // (the NIU counters are snapshot at kernel start): wait for every ack here.
+    noc_async_write_barrier();
 }

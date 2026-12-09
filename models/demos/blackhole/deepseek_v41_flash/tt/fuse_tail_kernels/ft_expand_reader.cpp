@@ -123,4 +123,7 @@ void kernel_main() {
         }
     }
     cbb.push_back(G * NG);
+    // Atomics expect an ack on Blackhole (posted is forced off) and the next kernel snapshots the NIU ack counter at
+    // its start: wait for the ack here.
+    noc_async_atomic_barrier();
 }

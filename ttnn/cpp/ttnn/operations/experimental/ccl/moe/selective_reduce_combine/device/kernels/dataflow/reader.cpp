@@ -192,4 +192,7 @@ void kernel_main() {
     cb_token_activations.push_back(1);
 
     sync_sem.set(0);
+    // The sync core's semaphore multicast above is a non-posted write that was only flushed (sent); the next kernel
+    // snapshots the NIU write-ack counter at its start, so wait for the acks here.
+    noc1_obj.async_write_barrier();
 }

@@ -502,6 +502,9 @@ void kernel_main() {
                 uint32_t output_core_noc_x = all_output_noc_x[cur_batch];
                 uint32_t output_core_noc_y = all_output_noc_y[cur_batch];
                 Semaphore<>(output_semaphore_id).up(noc, output_core_noc_x, output_core_noc_y, 1);
+                // Atomics expect an ack on Blackhole (posted is forced off) and the next kernel snapshots the NIU ack
+                // counter at its start: wait for the ack here.
+                noc.async_atomic_barrier();
             }
         } else {
             // MQA (Multi Query Attention):  we don't need to gather outputs for other heads so we can just write entire

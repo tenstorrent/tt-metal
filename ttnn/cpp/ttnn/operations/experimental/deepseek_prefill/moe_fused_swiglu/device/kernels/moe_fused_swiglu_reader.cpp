@@ -1362,4 +1362,7 @@ void kernel_main() {
             cb_push_back(cb_h, h_pad);
         }
     }
+    // A non-posted write or atomic still unacked at exit leaves the next kernel's barrier on this NoC one ack behind
+    // (the NIU counters are snapshot at kernel start): wait for every ack here.
+    noc.async_full_barrier();
 }

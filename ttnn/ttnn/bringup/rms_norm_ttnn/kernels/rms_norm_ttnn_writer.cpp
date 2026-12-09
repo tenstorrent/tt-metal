@@ -1024,6 +1024,8 @@ void kernel_main() {
     // Free wherever write_block already took an acked barrier; the NATIVE zero-copy plan
     // is the one where it did not.
     noc_async_write_barrier();
+    // The gather up() / handshake receive() acks are atomics: the same snapshot hazard, so wait for them too.
+    noc_async_atomic_barrier();
 }
 
 // =====================================================================================

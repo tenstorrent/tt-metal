@@ -215,5 +215,8 @@ void kernel_main() {
             cb_push_back(CB_SHARED_EXPERT, finished_count);
         }
     }
+    // A non-posted write or atomic still unacked at exit leaves the next kernel's barrier on this NoC one ack behind
+    // (the NIU counters are snapshot at kernel start): wait for every ack here.
+    noc_async_write_barrier();
     noc_async_atomic_barrier();
 }

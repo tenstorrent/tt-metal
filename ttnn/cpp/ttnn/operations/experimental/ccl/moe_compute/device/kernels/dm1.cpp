@@ -920,5 +920,8 @@ void kernel_main() {
         combine_sem.wait(combine_semaphore_val);
         combine_sem.set(0);
         noc1_obj.async_writes_flushed<NocOptions::POSTED>();
+        // Atomics expect an ack on Blackhole (posted is forced off) and the next kernel snapshots the NIU ack counter
+        // at its start: wait for the ack here.
+        noc1_obj.async_atomic_barrier();
     }
 }

@@ -1039,4 +1039,7 @@ void kernel_main() {
             }
         }
     }  // close phase
+    // The K / V chain forwarding above leaves semaphore increments (atomics) and forwarded writes covered only by
+    // async_writes_flushed. The next kernel snapshots the NIU ack counters at its start, so wait for every ack here.
+    noc.async_full_barrier();
 }

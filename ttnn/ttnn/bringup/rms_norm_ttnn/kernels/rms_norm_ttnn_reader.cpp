@@ -1539,4 +1539,6 @@ void kernel_main() {
     // for EQUALITY.  brisck/ncrisck's end-of-kernel ASSERT tests writes SENT, not ACKED,
     // so it does not cover this.  Free when nothing is outstanding.
     noc_async_write_barrier();
+    // The handshake receive() / up() acks are atomics: the same snapshot hazard, so wait for them too.
+    noc_async_atomic_barrier();
 }

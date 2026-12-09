@@ -237,4 +237,7 @@ void kernel_main() {
     // Pop the same number of tiles that were waited for.
     dfb_out.pop_front(out_num_tiles);
 #endif
+    // Atomics expect an ack on Blackhole (posted is forced off) and the next kernel snapshots the NIU ack counter at
+    // its start: wait for the ack here.
+    noc.async_atomic_barrier();
 }
