@@ -428,3 +428,18 @@ def test_resumed_layer_tables_retain_absolute_cached_page_positions():
     # 128 cached tokens plus a padded128-token suffix cover four absolute pages.
     result = prepare_prefill_page_tables_per_layer([table], [0], [0], 1, [200], [64], 128 + 128)[0]
     assert result.tolist() == [[10, 11, 12, 13]]
+
+
+def test_sequential_prefill_rolls_the_selected_logit_row_to_the_penalty_slot(monkeypatch):
+    from models.ttt_compat.tt import generator as generator_module
+
+    generator = object.__new__(Generator)
+    sample = Mock(side_effect=lambda logits, **kwargs: logits)
+    generator.model = [SimpleNamespace(sampling=SimpleNamespace(sample=sample))]
+    logits = torch.arange(32).reshape(1, 1, 32, 1)
+    monkeypatch.setattr(generator_module.ttnn, "roll", torch.roll)
+
+    # A prompt ending at token position 7 belongs to request slot 2.
+    output = generator._post_prefill_tail(0, logits, True, sample_row_shift=2 - 7)
+    assert output[0, 0, 2, 0].item() == 7
+    assert sample.call_args.kwargs == {"enable_trace": False}

@@ -133,7 +133,7 @@ def test_sampling_wrapper_forwards_common_arguments(monkeypatch, grammar_on, fee
 
 
 @pytest.mark.parametrize("resumed", [False, True])
-def test_prefill_passes_empty_slots_to_configure_sampling(adapter, monkeypatch, resumed):
+def test_prefill_uses_compact_rows_for_penalties(adapter, monkeypatch, resumed):
     recorded = []
     original_configure = adapter.generator.configure_sampling
 
@@ -154,4 +154,5 @@ def test_prefill_passes_empty_slots_to_configure_sampling(adapter, monkeypatch, 
         output_token_counts=[2] if resumed else None,
     )
     assert len(recorded) == 1
-    assert recorded[0]["slots"] == [7]
+    assert recorded[0]["slots"] == [0]
+    assert all(call.kwargs["slots"] == [0] for call in adapter.generator.sampler.reset_output_state.call_args_list)
