@@ -1110,6 +1110,8 @@ def test_layer_norm_output_dtype_rejects_integer(device, expect_error):
         ((1, 1, 128, 256), True, True, False, 1.5),
         ((1, 1, 128, 256), True, False, False, 0.0),
         ((1, 1, 128, 256), False, True, False, 0.0),
+        ((1, 1, 128, 288), True, False, True, 1.5),
+        ((1, 1, 128, 288), False, True, True, 1.5),
         ((1, 1, 128, 256), True, True, True, 50.0),
         ((1, 1, 64, 512), False, False, False, 100.0),
         ((1, 1, 64, 4096), False, False, False, 1.5),
