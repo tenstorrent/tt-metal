@@ -21,6 +21,7 @@
 #include "ttnn/operations/matmul/device/config/model/matmul_model_hook.hpp"
 #include "ttnn/operations/matmul/device/matmul_device_operation.hpp"
 #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
+#include "ttnn/operations/matmul/device/utilities/activation_conflict.hpp"
 #include "ttnn/operations/matmul/device/sparse/sparse_matmul_device_operation.hpp"
 
 namespace ttnn::operations::matmul {
@@ -278,6 +279,8 @@ static ttnn::Tensor bound_matmul(
     const std::optional<const ttnn::Tensor>& bias,
     ttnn::prim::MatmulParams& parameters,
     std::optional<ttnn::Tensor>& optional_output_tensor) {
+    utilities::resolve_activation_conflict(parameters);
+
     if (input_tensor_a.logical_shape().rank() == 0 || input_tensor_b.logical_shape().rank() == 0) [[unlikely]] {
         TT_THROW(
             "ttnn.matmul: Both arguments to matmul need to be at least 1D, but got shapes {} and {}",

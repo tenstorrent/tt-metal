@@ -4,6 +4,7 @@
 import pytest
 import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
+from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
@@ -77,10 +78,16 @@ def get_valid_tile_dimensions_pack_l1_acc(tilize):
     return [[32, 32], [16, 32]]
 
 
+PACK_L1_ACC_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+]
+
+
 # Shared with perf_pack_l1_acc.py so the two sweeps stay aligned.
 PACK_L1_ACC_SWEEP = dict(
-    formats=InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    formats=PACK_L1_ACC_FORMATS,
+    dest_acc=get_valid_dest_accumulation_modes,
     l1_acc=[L1Accumulation.No, L1Accumulation.Yes],
     tilize=get_valid_tilize_datacopy,
     tile_dimensions=get_valid_tile_dimensions_pack_l1_acc,

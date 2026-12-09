@@ -1408,8 +1408,8 @@ constexpr std::uint32_t manual_col_lreg(std::uint32_t j, std::uint32_t odd) { re
 
 /**
  * @brief Reduce the upper face of a face pair's columns straight into its column register @p lreg: load the 4 row
- *        groups into LREG lreg..lreg+3, map them, and run the 3-swap chain inline down to @p lreg (no LREG4-7 pass,
- *        no SFPMOV). The column registers are filled in order, LREG0 first, so lreg+1..lreg+3 are still free.
+ *        groups into LREG lreg..lreg+3, map them, and run the 3-swap chain inline down to @p lreg. The column
+ *        registers are filled in order, LREG0 first, so lreg+1..lreg+3 are still free.
  */
 template <std::uint32_t lreg, InstrModLoadStore INSTRUCTION_MODE, bool clear_high_bits, SwapOrder swap_order>
 inline void reduce_upper_face_in_place(std::uint32_t face_addr, std::uint32_t column_offset) {

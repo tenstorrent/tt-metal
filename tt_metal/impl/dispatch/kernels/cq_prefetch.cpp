@@ -1561,8 +1561,7 @@ uint32_t process_relay_paged_cmd(uintptr_t cmd_ptr, uint32_t& downstream__data_p
     [[maybe_unused]] uint32_t buf_written_mask = 0;
     read_wlength -= amt_read;
     while (read_wlength != 0) {
-        uint32_t read_length = (read_wlength > max_batch_size) ? max_batch_size : static_cast<uint32_t>(read_wlength);
-        read_wlength -= read_length;
+        transfer_length_t read_length = take_transfer_length(read_wlength, max_batch_size);
         while (read_length != 0) {
             uint32_t db_next = db_cur + 1;
             if (db_next == scratch_db_nbuf) {
@@ -1841,8 +1840,7 @@ uint32_t process_relay_linear_cmd(uintptr_t cmd_ptr, uint32_t& downstream_data_p
     uint32_t scratch_write_addr;
     constexpr uint32_t max_batch_size = ~(scratch_db_half_size - 1);
     while (wlength != 0) {
-        uint32_t read_length = (wlength > max_batch_size) ? max_batch_size : wlength;
-        wlength -= read_length;
+        transfer_length_t read_length = take_transfer_length(wlength, max_batch_size);
         while (read_length != 0) {
             noc_async_writes_flushed();
 
@@ -2775,8 +2773,7 @@ uint32_t process_relay_linear_h_cmd(uintptr_t cmd_ptr, uint32_t& downstream_data
     // to be done in 32 bits.
     constexpr uint32_t max_batch_size = ~(scratch_db_half_size - 1);
     while (wlength != 0) {
-        uint32_t read_length = (wlength > max_batch_size) ? max_batch_size : wlength;
-        wlength -= read_length;
+        transfer_length_t read_length = take_transfer_length(wlength, max_batch_size);
         while (read_length != 0) {
             noc_async_writes_flushed();
 
@@ -3102,7 +3099,7 @@ void kernel_main_h() {
     uintptr_t fence = cmddat_q_base;
     bool done = false;
     uint32_t heartbeat = 0;
-    uint32_t l1_cache[l1_cache_elements_rounded];
+    alignas(uintptr_t) uint32_t l1_cache[l1_cache_elements_rounded];
 
     // Fetch q uses read buf. Write buf for process_relay_inline_all/process_relay_linear_h_cmd can be setup once
     relay_client.init<
@@ -3167,7 +3164,7 @@ void kernel_main_d() {
 
     bool done = false;
     uint32_t heartbeat = 0;
-    uint32_t l1_cache[l1_cache_elements_rounded];
+    alignas(uintptr_t) uint32_t l1_cache[l1_cache_elements_rounded];
 
     // Cmdbuf allocation is not defined yet for fabric so we can't use stateful APIs on Dispatch D
 #if defined(FABRIC_RELAY)
@@ -3243,7 +3240,7 @@ void kernel_main_hd() {
     uintptr_t fence = cmddat_q_base;
     bool done = false;
     uint32_t heartbeat = 0;
-    uint32_t l1_cache[l1_cache_elements_rounded];
+    alignas(uintptr_t) uint32_t l1_cache[l1_cache_elements_rounded];
     PrefetchExecBufState exec_buf_state;
 
     // Must precede any downstream traffic. Only these three qualify for the cached pool: every writer is
