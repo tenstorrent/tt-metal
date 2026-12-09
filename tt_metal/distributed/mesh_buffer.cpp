@@ -13,6 +13,9 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/allocator_mode.hpp>
+#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "tt-metalium/mesh/legacy/device.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "mesh_device_impl.hpp"
@@ -598,8 +601,15 @@ Buffer* MeshBuffer::get_device_buffer(const MeshCoordinate& device_coord) const 
     return device_buffer.get();
 }
 
-uint32_t MeshBuffer::alignment() const { return get_reference_buffer()->alignment(); }
-DeviceAddr MeshBuffer::aligned_page_size() const { return get_reference_buffer()->aligned_page_size(); }
+// Read from the device's properties rather than a local buffer, so a MeshBuffer on a MeshDevice with no local devices
+// can answer too.
+uint32_t MeshBuffer::alignment() const {
+    return tt::tt_metal::experimental::get_device_properties(*device()).alignment(device_local_config_.buffer_type);
+}
+DeviceAddr MeshBuffer::aligned_page_size() const {
+    // page_size() returns uint32_t and would truncate the configured DeviceAddr page size.
+    return tt::align(device_local_config_.page_size, alignment());
+}
 uint32_t MeshBuffer::num_dev_pages() const { return get_reference_buffer()->num_dev_pages(); }
 DeviceAddr MeshBuffer::aligned_size() const { return get_reference_buffer()->aligned_size(); }
 DeviceAddr MeshBuffer::aligned_size_per_bank() const { return get_reference_buffer()->aligned_size_per_bank(); }

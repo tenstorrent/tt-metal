@@ -397,6 +397,19 @@ TEST_F(MeshBufferTestSuite, CreateOnSingleDeviceSetsAddress) {
     EXPECT_EQ(mesh_buffer->address(), device_address);
 }
 
+// MeshBuffer answers alignment queries from the device's properties; they match what its device buffers report.
+TEST_F(MeshBufferTestSuite, AlignmentMatchesDeviceBuffer) {
+    constexpr DeviceAddr page_size = 100;
+    const MeshCoordinate coord = mesh_device_->get_view().get_local_mesh_coord_range().start_coord();
+    for (const BufferType buffer_type : {BufferType::DRAM, BufferType::L1}) {
+        const DeviceLocalBufferConfig local{.page_size = page_size, .buffer_type = buffer_type};
+        auto mesh_buffer = MeshBuffer::create(ReplicatedBufferConfig{.size = 4 * page_size}, local, mesh_device_.get());
+        const Buffer* device_buffer = mesh_buffer->get_device_buffer(coord);
+        EXPECT_EQ(mesh_buffer->alignment(), device_buffer->alignment());
+        EXPECT_EQ(mesh_buffer->aligned_page_size(), device_buffer->aligned_page_size());
+    }
+}
+
 TEST_F(MeshBufferTest2x4, ShardedBufferInitialization) {
     const DeviceLocalBufferConfig device_local_config{
         .page_size = 1024, .buffer_type = BufferType::DRAM, .bottom_up = false};
