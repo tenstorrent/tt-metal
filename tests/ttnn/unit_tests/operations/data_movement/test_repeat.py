@@ -16,7 +16,11 @@ from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     docstring_interleaved_buffer_type_params,
     interleaved_memory_config,
 )
-from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_dram_sharded_on_banks,
+    assert_exact,
+    full_range_input,
+)
 
 layouts = [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT]
 
@@ -318,3 +322,39 @@ def test_repeat_docstring_supported_inputs(dtype, layout, buffer_type, device):
     output = ttnn.repeat(unaligned, [1, 2, 1, 2], memory_config=memory_config)
     expected = ttnn.to_torch(unaligned).repeat(1, 2, 1, 2)
     assert_exact(expected, ttnn.to_torch(output), signed_zeros=not bfloat16_tile)
+
+
+def test_repeat_rm_width_sharded_subaligned_shard_rows(device):
+    # [4, 12] shards: 24-byte shard rows, not a multiple of the 16-byte L1 alignment, so each row spans two shard
+    # rows that the sharded reads and writes cannot split. repeat stages the tensor through interleaved memory.
+    x = ((torch.arange(4 * 24) % 97 - 48) / 8).reshape(1, 1, 4, 24).to(torch.bfloat16)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [4, 12], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    t = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config)
+
+    output = ttnn.repeat(t, ttnn.Shape([1, 1, 2, 1]))
+
+    assert output.memory_config().shard_spec.shape[1] == 12, output.memory_config()
+    assert_equal(x.repeat(1, 1, 2, 1), ttnn.to_torch(output))
+
+
+# A specless DRAM-sharded repeat output synthesizes its shard grid via generate_repeat_shard_spec;
+# it must land on DRAM banks (row 0), not compute cores.
+def test_repeat_tile_into_specless_dram_block_shards(device):
+    shape = [1, 1, 32, 320]
+    repeats = [1, 1, 10, 1]
+    x = ((torch.arange(torch.Size(shape).numel()) % 97 - 48) / 8).reshape(shape).to(torch.bfloat16)
+    t = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device)
+
+    out = ttnn.repeat(
+        t,
+        ttnn.Shape(repeats),
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.DRAM),
+    )
+
+    assert_dram_sharded_on_banks(out, device)
+    assert_exact(x.repeat(*repeats), ttnn.to_torch(out))
