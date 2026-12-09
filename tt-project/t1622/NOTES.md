@@ -47,7 +47,7 @@ Step 4: table (t1584/SHAPES.txt row style), t1611/table1611.py RENDERED map + re
   ledger entry; LANE1622_BOX / LANE1622_DIR switch the hold and chain scripts. A pair never splits over two boxes.
 - Obligation o569: progress sent 03:33 EST; next is due within 2 h (the chain reports each fetched cell).
 
-## State at 04:30 EST 12-09 (end of run 6121): two detached jobs run, nothing rendered yet
+## State at 04:23 EST 12-09 (end of run 6121): two detached jobs run, nothing rendered yet
 
 - Render chain `lane1622b`: still at the yyz2-c21u08 lock at 04:22 EST (3 waiting; holds of FastH3 tasks 1593, 1617, 1612 went first).
 - Rule addendum (written before any clip was opened): RULE-add-1622-addendum-2026-12-09.txt (+ .sha256; copy in
@@ -62,7 +62,7 @@ Step 4: table (t1584/SHAPES.txt row style), t1611/table1611.py RENDERED map + re
   NOT yet run on real driver output or on a 362-frame cell: read its log first; untested branches are named in the
   hand-off of run 6121 (TOLERATED MISS branch of emit(), n/a branches for pulse and bgstab, QUAL1622_FURROW=a9,
   the file-time fallback of first1622.py when()).
-- Post job `post1622` (post1622.sh, started 04:28 EST from /home/smarton/fasth3/data/t1622/post, --results '*.qual'):
+- Post job `post1622` (post1622.sh, started 04:22 EST from /home/smarton/fasth3/data/t1622/post, --results '*.qual'):
   per cell waits for out/<cell>.fetched or the chain's rc file, runs qual1622.sh (log post/<cell>.qual.log, marker
   post/<cell>.qual), then sends the raw exports of measured cells to fasth3-score --list (post/vb1622.list, logs post/vb/,
   post/vb1622.log; exit 75 there = no scoring route, send again later). Last line `POST1622 DONE rc=<0|1>`.

@@ -1,4 +1,4 @@
-Task 1622, addendum to RULE-add-1622.txt, written 2026-12-09 04:25 EST, before any clip of this task was opened
+Task 1622, addendum to RULE-add-1622.txt, written 2026-12-09 04:22 EST, before any clip of this task was opened
 (the render chain had not had its first hold yet). RULE-add-1622.txt itself is unchanged.
 
 1. A9, the clip of the self-check. A9 names "one of task 1488's 1344x768 clips". Task 1488's clip folder
