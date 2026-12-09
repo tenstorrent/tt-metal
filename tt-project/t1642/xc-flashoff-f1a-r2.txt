@@ -1,0 +1,3 @@
+flashoff-f1a-r2-ex4s-n362-f6-a-s44.mp4 max 324 px; frames 60/120/180/240: [(-8, -6), (-25, -10), (143, 29), (148, 25)]
+flashoff-f1a-r2-ex4s-n362-f6-a-s42.mp4 max 3 px; frames 60/120/180/240: [(-1, 0), (-2, 1), (-2, 0), (-2, 0)]
+flashoff-f1a-r2-ex4s-n362-f6-a-s43.mp4 max 0 px; frames 60/120/180/240: [(0, 0), (0, 0), (0, 0), (0, 0)]
