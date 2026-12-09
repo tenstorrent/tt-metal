@@ -29,13 +29,23 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from enum import Enum, IntEnum
+from enum import Enum
 from typing import Callable, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
 
 import click
 import yaml
 from loguru import logger
 from pydantic import BaseModel, Field, ValidationError, ValidationInfo, field_validator
+
+# tt-run also runs directly from a source checkout without importing TTNN's native extension.
+if __package__:
+    from ._ttrun_guard import Category, CheckpointState, LauncherGuard, RankReport, ReportCode
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from _ttrun_guard import Category, CheckpointState, LauncherGuard, RankReport, ReportCode
+    finally:
+        sys.path.pop(0)
 
 # Constants. Timeouts are in seconds; "default" means it can be overridden (and says how), "fixed" means it cannot.
 
@@ -170,89 +180,6 @@ _STOP_LINE = re.compile(
 )
 
 
-class Category(IntEnum):
-    """A rank report code's hundreds digit."""
-
-    TCP = 2
-    SYSTEM = 3
-    DEPENDENCY = 4
-    PROGRAM = 5
-    LAUNCH = 6
-    CHECKPOINT = 7
-
-
-class ReportCode(IntEnum):
-    """What tt-run-rank reports. Mirrors mpi_rank_report.hpp."""
-
-    PROGRAM_FAILED = 501
-    PROGRAM_SIGNALED = 502
-    LAUNCH_TIMEOUT = 602
-    MPI_INIT_TIMEOUT = 603
-    PROGRAM_STARTED = 701
-    MPI_INITIALIZATION = 702
-    APPLICATION_CHECKPOINT = 703
-
-
-class CheckpointState(IntEnum):
-    REACHED = 0
-    ENTERED = 1
-    COMPLETED = 2
-
-
-@dataclass(frozen=True)
-class RankReport:
-    """A rank's report: from its guard (one JSON line per report), else from its stop line ("[rank R] E<code> ...")."""
-
-    code: int  # a ReportCode, or a newer one this tt-run does not know
-    rank: int
-    host: str
-    exit_code: int = 1
-    signal: int = 0
-    detail: str = ""
-    message: str = ""
-    checkpoint_state: Optional[CheckpointState] = None
-    checkpoint_id: Optional[int] = None
-
-    @property
-    def category(self) -> Optional[Category]:
-        return Category(self.code // 100) if self.code // 100 in Category._value2member_map_ else None
-
-    @classmethod
-    def from_json(cls, line: str) -> Optional["RankReport"]:
-        try:
-            d = json.loads(line)
-            if not isinstance(d, dict) or d.get("version", 1) != 1:
-                return None
-            code = int(d["code"])
-            checkpoint_id = d.get("checkpoint_id")
-            if "checkpoint_id" in d and (
-                code != ReportCode.APPLICATION_CHECKPOINT
-                or type(checkpoint_id) is not int
-                or not 0 <= checkpoint_id <= 0xFFFFFFFF
-            ):
-                return None
-            return cls(
-                code,
-                int(d["rank"]),
-                str(d["host"]),
-                int(d.get("exit_code", 1)),
-                int(d.get("signal", 0)),
-                str(d.get("detail", "")),
-                str(d.get("message", "")),
-                CheckpointState(d["checkpoint_state"]) if code // 100 == Category.CHECKPOINT else None,
-                checkpoint_id,
-            )
-        except (ValueError, KeyError, TypeError):
-            return None
-
-    @classmethod
-    def from_stop_line(cls, m: re.Match) -> "RankReport":
-        coded = re.match(r"E(\d+) ", m["reason"])
-        code = int(coded[1]) if coded else ReportCode.PROGRAM_FAILED
-        rank = int(m["rank"]) if m["rank"].isdigit() else -1
-        return cls(code, rank, m["host"], int(m["code"]), message=m["reason"])
-
-
 # tt-run-rank's hard warning when its host's Open MPI differs from the launch host's (TT_RUN_LAUNCH_MPI).
 _MPI_MISMATCH = "WARNING: this host runs Open MPI v"
 # prterun's banner after a rank's MPI_Abort; a prterun still up KILL_GRACE_S later is killed (openpmix/prrte#2815).
@@ -261,17 +188,14 @@ _MPI_ABORT_BANNER = "MPI_ABORT was invoked"
 # prterun's banner when a host's daemon died: prterun still exits 0, so tt-run fails the job itself.
 _DAEMON_LOST_BANNER = "PRTE has lost communication with a remote daemon"
 
-# prted's own line when it cannot start on a host (a library or the binary missing there): shown instead of the
-# generic daemon-lost text, since no rank ever ran.
-# Older wrappers only announce startup in text. Current wrappers include a typed PROGRAM_STARTED frame.
-_UP_LINE = re.compile(r"\[rank (\d+)\] up \(on (\S+), pid \d+\)")
-_RANK_REPORT_PREFIX = "[tt-run-rank] report "
 # prterun's banner when a daemon came up but could not run the program there (the checkout, the environment or the
 # build is missing on that host).
 _EXEC_FAILED = re.compile(
     r"unable to launch the specified application as it (lacked permissions to execute|could not access or execute)"
     r" an executable: Executable: (\S+) Node: (\S+) while attempting to start process rank (\d+)"
 )
+# prted's own line when it cannot start on a host (a library or the binary missing there): shown instead of the
+# generic daemon-lost text, since no rank ever ran.
 _DAEMON_START_ERRORS = (
     "error while loading shared libraries",
     "command not found",
@@ -739,9 +663,7 @@ class LaunchedJob:
         self.passed: List[int] = []  # other signals tt-run received, not yet passed on to the ranks (PASSED_SIGNALS)
         self.hangups = 0  # SIGHUPs received (a closed terminal): the job goes on
         self._hangups_said = 0
-        self._guard: Optional[subprocess.Popen] = None  # tt-run-guard: stops the job if tt-run is killed
-        self._guard_fd: Optional[int] = None  # the write end of the guard's stdin
-        self._guard_lock = threading.Lock()
+        self._guard = LauncherGuard()
         self.ended: List[int] = []  # ranks the teardown had to end itself (the launcher should have)
         self._pidfds: Dict[int, int] = {}  # leftovers' pidfds: every wait and signal goes through them (no pid reuse)
         self._unwatchable: set = set()  # leftovers whose pidfd could not be opened: left alone
@@ -763,7 +685,6 @@ class LaunchedJob:
         self._wake_fd: Optional[int] = None  # the write end of wait()'s wakeup pipe, while wait() runs
         self.rank_stop: Optional[re.Match] = None  # the rank that failed (its wrapper's stop line)
         self._reports: List[RankReport] = []  # what the ranks reported, through the guard
-        self._report_reader: Optional[threading.Thread] = None
         # Why the job is stopping, once it is: "signal" (at tt-run), "rank" (a rank stopped it; its code is the job's)
         # or "timeout" (tt-run's --job-timeout).
         self.stop_reason: Optional[str] = None
@@ -810,7 +731,7 @@ class LaunchedJob:
         # the handlers, sweep this job's leftovers (its launcher is gone by now, so its session dir too), release the
         # guard.
         try:
-            self._teardown.callback(self._release_guard)  # last: the job is over, whatever the teardown had to do
+            self._teardown.callback(self._guard.finish, KILL_GRACE_S)  # release the guard last
             self._start_guard()
             self._pump = threading.Thread(target=self._pump_stderr, daemon=True)
             self._pump.start()  # any startup reports must reach the guard
@@ -842,12 +763,12 @@ class LaunchedJob:
     def _launcher_left_running(self, exc_type) -> None:
         """tt-run failed with the job running: hand it to the guard (a graceful stop), else force the
         launcher (SIGINT, then SIGKILL KILL_GRACE_S later)."""
-        if self._guard_fd is not None:
+        if self._guard.input_fd is not None:
             logger.error(
                 f"{TT_RUN_PREFIX} tt-run failed ({exc_type.__name__}) with the job still running; its guard stops the "
                 f"job: SIGTERM to every rank, then the force after {self.grace:g} s"
             )
-            self._close_guard_input()
+            self._guard.close_input()
             self._handed_over = True
             return
         logger.warning(f"{TT_RUN_PREFIX} the launcher (pid {self.proc.pid}) is still running at teardown; forcing it")
@@ -881,11 +802,8 @@ class LaunchedJob:
                     pass  # tt-run's own stderr is gone (a closed terminal): keep draining the launcher's
                 self._stderr_tail.append(line)
                 del self._stderr_tail[:-400]
-                if _RANK_REPORT_PREFIX in line:
-                    frame = line.partition(_RANK_REPORT_PREFIX)[2]
-                    if (report := RankReport.from_json(frame)) is not None and report.category == Category.CHECKPOINT:
-                        self._write_guard_report(frame)
-                        continue
+                if self._guard.relay_checkpoint(line):
+                    continue
                 if _MPI_ABORT_BANNER in line:
                     self._abort_seen = True
                     self._wake()
@@ -894,19 +812,8 @@ class LaunchedJob:
                     if m:
                         self._rank_stopped(m)
                         self._wake()
-                    if self.launch_timeout and self.expected_ranks and (up := _UP_LINE.search(line)):
-                        self._write_guard_report(
-                            json.dumps(
-                                {
-                                    "version": 1,
-                                    "code": ReportCode.PROGRAM_STARTED,
-                                    "rank": int(up[1]),
-                                    "host": up[2],
-                                    "exit_code": 0,
-                                    "checkpoint_state": CheckpointState.REACHED,
-                                }
-                            )
-                        )
+                    if self.launch_timeout and self.expected_ranks:
+                        self._guard.relay_legacy_start(line)
                     if _MPI_MISMATCH in line:
                         h = re.search(r"\(on (\S+)\)", line)
                         host = h.group(1) if h else "a host"
@@ -964,55 +871,21 @@ class LaunchedJob:
         args.extend(["--stop-grace", f"{self.grace:g}"])
         if check_startup and find_tt_run_rank_executable() is not None:
             args.extend(["--launch-timeout", str(self.launch_timeout), "--expected-ranks", str(self.expected_ranks)])
-        read_fd, write_fd = os.pipe()
-        # The guard also holds the launcher's stderr (its read end), and drains it once tt-run is gone: with no reader
-        # left prterun aborts the job on SIGPIPE, which would turn the guard's graceful stop into a SIGKILL of every rank.
-        drain = self.proc.stderr.fileno()
-        args.extend(["--drain-fd", str(drain)])
-        try:
-            self._guard = subprocess.Popen(
-                args,
-                stdin=read_fd,
-                stdout=subprocess.PIPE,  # the ranks' reports, one JSON line each (RankReport)
-                start_new_session=True,
-                pass_fds=(drain,),
-                env=_child_environment(),
-            )
-        except OSError as e:
-            os.close(write_fd)
-            logger.warning(f"{TT_RUN_PREFIX} could not start the tt-run-guard: {e}")
-            return
-        finally:
-            os.close(read_fd)
-        self._guard_fd = write_fd
-        self._report_reader = threading.Thread(target=self._read_reports, args=(self._guard.stdout,), daemon=True)
-        self._report_reader.start()
+        self._guard.start(args, self.proc.stderr.fileno(), _child_environment(), self._handle_rank_report)
 
-    def _read_reports(self, stream) -> None:
-        for line in stream:
-            report = RankReport.from_json(line)
-            if report is None:
-                continue
-            if report.code in (ReportCode.LAUNCH_TIMEOUT, ReportCode.MPI_INIT_TIMEOUT):
-                self.launch_report = report
-                self._wake()
-            elif report.category == Category.CHECKPOINT:
-                if self.on_checkpoint is not None:
-                    try:
-                        self.on_checkpoint(report)
-                    except Exception:
-                        logger.exception("Checkpoint callback failed; disabling it for this launch")
-                        self.on_checkpoint = None
-            else:
-                self._reports.append(report)
-
-    def _write_guard_report(self, line: str) -> None:
-        with self._guard_lock:
-            if self._guard_fd is not None:
+    def _handle_rank_report(self, report: RankReport) -> None:
+        if report.code in (ReportCode.LAUNCH_TIMEOUT, ReportCode.MPI_INIT_TIMEOUT):
+            self.launch_report = report
+            self._wake()
+        elif report.category == Category.CHECKPOINT:
+            if self.on_checkpoint is not None:
                 try:
-                    os.write(self._guard_fd, (line.rstrip("\n") + "\n").encode())
-                except OSError:
-                    pass  # the guard has exited
+                    self.on_checkpoint(report)
+                except Exception:
+                    logger.exception("Checkpoint callback failed; disabling it for this launch")
+                    self.on_checkpoint = None
+        else:
+            self._reports.append(report)
 
     @property
     def reports(self) -> List[RankReport]:
@@ -1020,32 +893,6 @@ class LaunchedJob:
         if self._reports:
             return list(self._reports)
         return [RankReport.from_stop_line(self.rank_stop)] if self.rank_stop is not None else []
-
-    def _close_guard_input(self, *, done: bool = False) -> None:
-        with self._guard_lock:
-            if self._guard_fd is not None:
-                if done:
-                    try:
-                        os.write(self._guard_fd, b"done\n")
-                    except OSError:
-                        pass
-                os.close(self._guard_fd)
-                self._guard_fd = None
-
-    def _release_guard(self) -> None:
-        """Teardown step, the last: tell the guard the job is over, so it exits without acting."""
-        if self._guard_fd is not None:
-            self._close_guard_input(done=True)
-            if self._guard is not None:
-                try:
-                    self._guard.wait(timeout=KILL_GRACE_S)  # it exits as soon as it reads "done"
-                except subprocess.TimeoutExpired:
-                    self._guard.kill()
-                    self._guard.wait()
-            if self._report_reader is not None:
-                self._report_reader.join(timeout=KILL_GRACE_S)  # every report is in before run_launcher reads them
-            if self._guard is not None and self._guard.stdout is not None:
-                self._guard.stdout.close()
 
     def _relay(self, signum, frame) -> None:
         # Only record it: the first stop signal makes wait() send SIGTERM to every rank, a second one makes it force.
