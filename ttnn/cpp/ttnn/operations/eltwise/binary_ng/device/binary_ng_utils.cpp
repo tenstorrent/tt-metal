@@ -414,17 +414,15 @@ OpConfig::OpConfig(
                 TT_THROW("Unsupported binary op for FPU {}", binary_op_type);
             }
             break;
-        // sqrt(a^2 + b^2). The fused SFPU kernel scales both operands by a power of two before squaring them; the FPU
-        // form, whose squares flush below 2^-63 and overflow from 2^64, is left for the mixed-dtype pairs the SFPU
-        // route does not take.
+        // sqrt(a^2 + b^2), in the fused SFPU kernel, which scales both operands by a power of two before squaring
+        // them. There is no FPU form: the composed SQUARE, ADD, SQRT flushes an operand below 2^-63 and overflows one
+        // from 2^64. HYPOT takes same-dtype float pairs only, all of which the SFPU gate accepts, so the throw keeps a
+        // future widening of either set from bringing that chain back.
         case BinaryOpType::HYPOT:
             if (is_sfpu_op()) {
                 binary_op = SfpuBinaryOp::HYPOT;
             } else {
-                process_lhs = unary::UnaryOpType::SQUARE;
-                process_rhs = unary::UnaryOpType::SQUARE;
-                binary_op = EnumT::ADD;
-                postprocess = unary::UnaryOpType::SQRT;
+                TT_THROW("Unsupported binary op for FPU {}", binary_op_type);
             }
             break;
         case BinaryOpType::ISCLOSE: binary_op = SfpuBinaryOp::ISCLOSE; break;

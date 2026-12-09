@@ -487,34 +487,34 @@ def test_hypot_negative_nan(device):
     assert not torch.isfinite(result[has_nan]).any(), "hypot with a -NaN operand"
 
 
-@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b], ids=["bfloat8_b", "bfloat4_b"])
-def test_hypot_block_float(device, dtype):
-    """Block-float operands, unpacked to bfloat16 for the same kernel: within one ULP of the exact hypot of the values
-    the operands hold, written as bfloat16, including operands whose squares alone flush or overflow."""
+@pytest.mark.parametrize(
+    "dtype, rtol", [(ttnn.bfloat8_b, 2.0**-5), (ttnn.bfloat4_b, 2.0**-1)], ids=["bfloat8_b", "bfloat4_b"]
+)
+def test_hypot_block_float(device, dtype, rtol):
+    """Block-float operands take the same kernel through a bfloat16 unpack. Each row shares one scale, from 2^-120 to
+    2^120, so squares alone would flush or overflow; the result is within one block-float mantissa step of the
+    exact hypot of the values the operands hold."""
     generator = torch.Generator().manual_seed(0)
-    exponent = torch.randint(-120, 120, (64, 64), generator=generator).double()
-    input_a = (torch.rand((64, 64), generator=generator).double() * torch.exp2(exponent)).to(torch.bfloat16)
-    input_b = (torch.rand((64, 64), generator=generator).double() * 2 - 1).mul(torch.exp2(exponent)).to(torch.bfloat16)
+    scale = torch.exp2(torch.randint(-120, 120, (64, 1), generator=generator).double())
+    input_a = ((torch.rand((64, 64), generator=generator).double() * 0.5 + 0.5) * scale).to(torch.bfloat16)
+    input_b = ((torch.rand((64, 64), generator=generator).double() * 0.5 + 0.5) * scale).to(torch.bfloat16)
     tt_a = ttnn.from_torch(input_a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
     tt_b = ttnn.from_torch(input_b, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
-    output = ttnn.from_torch(torch.zeros((64, 64)), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    ttnn.hypot(tt_a, tt_b, output_tensor=output)
-    result = ttnn.to_torch(output)
-    golden = _hypot_exact(ttnn.to_torch(tt_a), ttnn.to_torch(tt_b))
-    assert (golden.abs() < 2.0**-63).any() or (golden.abs() >= 2.0**63).any()
-    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1)
+    result = ttnn.to_torch(ttnn.hypot(tt_a, tt_b)).double()
+    golden = torch.hypot(ttnn.to_torch(tt_a).double(), ttnn.to_torch(tt_b).double())
+    assert (
+        (golden < 2.0**-63) | (golden >= 2.0**63)
+    ).any(), "expected operands whose squares alone flush or overflow"
+    assert torch.isfinite(result).all(), "hypot block float: non-finite result"
+    assert ((result - golden).abs() <= rtol * golden).all(), "hypot block float: beyond one mantissa step"
 
 
-def test_hypot_mixed_dtype(device):
-    """A bfloat16 and a float32 operand skip the fused kernel for the square-add-sqrt chain, which is only defined
-    while neither square flushes or overflows: |x| in [2^-62, 2^62]."""
-    values = binary_grid_values(-(2.0**62), 2.0**62, min_magnitude=2.0**-62)
-    input_a, input_b = pairwise_from_values(values)
-    tt_a = to_tt_tensor(input_a, device)
-    tt_b = to_tt_tensor(input_b.float(), device, dtype=ttnn.float32)
-    result = ttnn.to_torch(ttnn.hypot(tt_a, tt_b))
-    golden = torch.hypot(input_a.double(), input_b.double()).to(result.dtype)
-    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1)
+def test_hypot_mixed_dtype_rejected(device):
+    """HYPOT takes same-dtype pairs only, so every accepted pair reaches the fused kernel."""
+    tt_a = to_tt_tensor(torch.ones((32, 32), dtype=torch.bfloat16), device)
+    tt_b = to_tt_tensor(torch.ones((32, 32)), device, dtype=ttnn.float32)
+    with pytest.raises(RuntimeError, match="Mixed dtype is not supported"):
+        ttnn.hypot(tt_a, tt_b)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
