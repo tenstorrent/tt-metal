@@ -17,9 +17,11 @@
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
+#include "tt_fabric_test_common_types.hpp"            // HostRdmaSchedule
 
 namespace tt::tt_fabric::host_rdma {
 class HostRdmaService;
+struct WriteRequest;
 }  // namespace tt::tt_fabric::host_rdma
 
 namespace tt::tt_fabric::fabric_tests {
@@ -68,6 +70,14 @@ struct HostRdmaFlow {
     // Schedule.
     uint32_t request_bytes = 0;
     uint32_t num_requests = 0;
+    // exp 09: posted on a schedule (benchmark mode) by the host or by a Tensix kernel on the stimulus core, which then
+    // takes its args at `poster_args_addr`. Laps follow the beacon (a paced stream sender's live lap count) when
+    // beacon_addr is set, else the poster's own clock.
+    std::optional<HostRdmaSchedule> schedule;
+    tt_metal::CoreCoord beacon_core;
+    uint32_t beacon_addr = 0;
+    uint32_t poster_args_addr = 0;
+    uint32_t flow_uid = 0;
 
     // Progress.
     uint32_t issued = 0;
@@ -103,6 +113,8 @@ private:
     };
 
     void stop_services();
+    void drive_scheduled();
+    static host_rdma::WriteRequest example_request(const HostRdmaFlow& flow);
 
     std::vector<HostRdmaFlow> flows_;
     std::map<ChipId, Service> services_;

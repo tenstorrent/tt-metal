@@ -50,6 +50,15 @@ inline constexpr uint32_t STIMULUS_MAX_FLOWS = 64;
 inline constexpr uint32_t STIMULUS_POINTER_STRIDE_BYTES = 16;
 inline constexpr uint32_t STIMULUS_ABORT = 0xFFFFFFFF;
 
+// Host RDMA Tensix poster kernel (tt_fabric_test_rdma_poster.cpp, experiment 09): one scheduled flow per core, whose
+// requests it writes into the host_rdma service's queue itself instead of the host. Local-arg words, in order:
+// {laps, lap period (cycles), burst (requests), burst period (laps), gate block (laps, 0: not gated),
+//  beacon x, beacon y, beacon address (0: pace on the kernel's own clock), service x, service y,
+//  channel L1 address, then the encoded request (POSTER_REQUEST_WORDS words)}.
+// The host writes them once the service has handed the channel over, before the programs launch.
+inline constexpr uint32_t POSTER_REQUEST_WORDS = 16;
+inline constexpr uint32_t POSTER_ARG_WORDS = 11 + POSTER_REQUEST_WORDS;
+
 // Payloads on the compute engine are split into Int32 tiles (word w of a payload is word w % 1024 of tile w / 1024), at
 // most SFPU_PAYLOAD_MAX_TILES of them, as many as half of dest holds in 32-bit mode. That covers every fabric packet
 // (15232 B at most on Blackhole).

@@ -149,6 +149,30 @@ struct ParsedStreamSegment {
     std::optional<uint32_t> monitor_block;
 };
 
+// Experiment 09: a host RDMA flow on a schedule (benchmark mode), posted by the host or by a Tensix kernel. `burst`
+// requests at the start of every `burst_period`-th lap of `lap_period` cycles, for `laps` laps; with a gate, only in
+// laps where (lap / gate_block) is odd. Laps follow a paced stream sender's lap beacon on the source chip when there
+// is one, else the poster's own clock.
+enum class RdmaPoster : uint8_t { Host, Tensix };
+struct HostRdmaSchedule {
+    RdmaPoster poster = RdmaPoster::Host;
+    uint32_t laps = 0;
+    uint32_t lap_period = 0;
+    uint32_t burst = 1;
+    uint32_t burst_period = 1;
+    uint32_t gate_block = 0;
+    bool posts_in(uint32_t lap) const {
+        return lap % burst_period == 0 && (gate_block == 0 || ((lap / gate_block) & 1u) != 0);
+    }
+    uint32_t bursts() const {
+        uint32_t n = 0;
+        for (uint32_t lap = 0; lap < laps; lap++) {
+            n += posts_in(lap) ? 1 : 0;
+        }
+        return n;
+    }
+};
+
 // Upper bound on segments in one stream. Each segment becomes its own traffic config on the sender.
 inline constexpr uint32_t kMaxStreamSegments = 64;
 
@@ -171,6 +195,7 @@ struct ParsedTrafficPatternConfig {
     std::optional<uint32_t> lap_period;
     // Gated stream (D1 interferer): lap k sends only when (k / gate_block) is odd, so a run starts and ends OFF.
     std::optional<uint32_t> gate_block;
+    std::optional<HostRdmaSchedule> rdma_schedule;  // `schedule:` of a source: host_rdma pattern (exp 09)
 };
 
 // Send order for a sender built from a stream: each lap sends counts[i] packets of pattern i, in
@@ -230,6 +255,7 @@ struct TrafficPatternConfig {
     std::optional<uint32_t> mcast_start_hops;
     std::optional<uint8_t> vc_id;  // VC selection: 0=VC0 (default), 2=VC2
     std::optional<TrafficSource> source;  // Default Device. Read from the sender, not from here.
+    std::optional<HostRdmaSchedule> rdma_schedule;  // exp 09
 
     // Credit info
     std::optional<SenderCreditInfo> sender_credit_info;  // For sender

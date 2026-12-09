@@ -4,7 +4,9 @@
 
 #include "tt_fabric_test_host_rdma.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <string>
 
 #include <fmt/format.h>
@@ -108,6 +110,202 @@ void HostRdmaDriver::start_services(tt_metal::distributed::MeshDevice& mesh_devi
         log_info(tt::LogTest, "host_rdma: started {}", entry.service->describe());
         services_.emplace(flow.src_chip, std::move(entry));
     }
+
+    // exp 09: hand each Tensix-posted flow's channel to its poster core and write the poster's args, before launch.
+    const tt::Cluster& cluster = tt_metal::MetalContext::instance().get_cluster();
+    for (const HostRdmaFlow& flow : flows_) {
+        if (!flow.schedule.has_value() || flow.schedule->poster != RdmaPoster::Tensix) {
+            continue;
+        }
+        const host_rdma::DevicePostingChannel posting =
+            services_.at(flow.src_chip).service->hand_channel_to_device(example_request(flow));
+        const HostRdmaSchedule& s = flow.schedule.value();
+        std::vector<uint32_t> args = {
+            s.laps,
+            s.lap_period,
+            s.burst,
+            s.burst_period,
+            s.gate_block,
+            static_cast<uint32_t>(flow.beacon_core.x),
+            static_cast<uint32_t>(flow.beacon_core.y),
+            flow.beacon_addr,
+            static_cast<uint32_t>(posting.service_virtual_core.x),
+            static_cast<uint32_t>(posting.service_virtual_core.y),
+            posting.channel_l1_addr};
+        static_assert(sizeof(posting.request) == POSTER_REQUEST_WORDS * sizeof(uint32_t));
+        std::vector<uint32_t> request(POSTER_REQUEST_WORDS);
+        std::memcpy(request.data(), &posting.request, sizeof(posting.request));
+        args.insert(args.end(), request.begin(), request.end());
+        TT_FATAL(args.size() == POSTER_ARG_WORDS, "Poster args: {} words, expected {}", args.size(), POSTER_ARG_WORDS);
+        cluster.write_core(
+            args.data(),
+            args.size() * sizeof(uint32_t),
+            tt_cxy_pair(flow.src_chip, flow.stimulus_core),
+            flow.poster_args_addr);
+        log_info(
+            tt::LogTest,
+            "host_rdma: chip {} -> {} handed to the Tensix poster on core {} (service core {}, channel 0x{:x}, beacon "
+            "{})",
+            flow.src_chip,
+            flow.dst_node,
+            flow.stimulus_core.str(),
+            posting.service_virtual_core.str(),
+            posting.channel_l1_addr,
+            flow.beacon_addr != 0 ? flow.beacon_core.str() : std::string("none: own clock"));
+    }
+}
+
+// One request of a scheduled flow (benchmark mode): every request copies the same source slot to the same receiver
+// slot and adds the counter increment there. The payload is not checked; the traffic is the point.
+host_rdma::WriteRequest HostRdmaDriver::example_request(const HostRdmaFlow& flow) {
+    return host_rdma::WriteRequest{
+        .src = {flow.stimulus_core, flow.stimulus_ring_base},
+        .dst = flow.dst_node,
+        .dst_at = {flow.receiver_core, flow.receiver_ring_base},
+        .size = flow.request_bytes,
+        .completion = host_rdma::Completion{
+            .virtual_core = flow.receiver_core, .addr = flow.counter_addr, .increment = flow.counter_increment}};
+}
+
+// exp 09: scheduled flows. The host posts its own flows on their schedule, following the beacon; Tensix posters post
+// theirs. Returns once every request of every flow has completed.
+void HostRdmaDriver::drive_scheduled() {
+    const tt::Cluster& cluster = tt_metal::MetalContext::instance().get_cluster();
+    struct HostPosts {
+        std::vector<uint32_t> lap_due;
+        std::vector<uint32_t> lap_seen;
+        std::vector<uint64_t> host_ns;
+        uint32_t next_lap = 0;
+    };
+    std::vector<HostPosts> posts(flows_.size());
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto since_ns = [&] {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    };
+    // The lap a flow's poster is in: the beacon's laps done, or laps of the host clock at the chip's AICLK (read once
+    // here: each read is an ARC message).
+    std::map<ChipId, double> aiclk_mhz;
+    for (const HostRdmaFlow& flow : flows_) {
+        if (flow.beacon_addr == 0 && !aiclk_mhz.contains(flow.src_chip)) {
+            aiclk_mhz[flow.src_chip] = cluster.get_device_aiclk(flow.src_chip);
+            TT_FATAL(aiclk_mhz[flow.src_chip] > 0, "host_rdma: chip {} reports no AICLK", flow.src_chip);
+        }
+    }
+    const auto lap_now = [&](const HostRdmaFlow& flow) {
+        if (flow.beacon_addr != 0) {
+            return read_word(cluster, flow.src_chip, flow.beacon_core, flow.beacon_addr);
+        }
+        const double cycles = static_cast<double>(since_ns()) * aiclk_mhz.at(flow.src_chip) / 1000.0;
+        return static_cast<uint32_t>(cycles / flow.schedule->lap_period);
+    };
+
+    auto last_progress = std::chrono::steady_clock::now();
+    uint32_t last_laps_sum = 0;
+    for (bool posting = true; posting;) {
+        posting = false;
+        bool progressed = false;
+        uint32_t laps_sum = 0;
+        for (size_t i = 0; i < flows_.size(); i++) {
+            const HostRdmaFlow& flow = flows_[i];
+            if (flow.schedule->poster != RdmaPoster::Host || posts[i].next_lap >= flow.schedule->laps) {
+                continue;
+            }
+            posting = true;
+            const uint32_t lap = lap_now(flow);
+            laps_sum += lap;
+            while (posts[i].next_lap <= lap && posts[i].next_lap < flow.schedule->laps) {
+                const uint32_t due = posts[i].next_lap++;
+                if (!flow.schedule->posts_in(due)) {
+                    continue;
+                }
+                const std::vector<host_rdma::WriteRequest> batch(flow.schedule->burst, example_request(flow));
+                services_.at(flow.src_chip).service->write_batch(batch);
+                posts[i].lap_due.push_back(due);
+                posts[i].lap_seen.push_back(lap);
+                posts[i].host_ns.push_back(since_ns());
+                progressed = true;
+            }
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (progressed || laps_sum != last_laps_sum) {
+            last_progress = now;
+            last_laps_sum = laps_sum;
+        } else if (now - last_progress > kNoProgressTimeout) {
+            stop_services();
+            TT_THROW("host_rdma: the beacon did not advance for {} s", kNoProgressTimeout.count());
+        }
+        if (posting && !progressed) {
+            // Laps are tens of microseconds: poll the beacon every ~10 us, not back to back over PCIe.
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(10);
+            while (std::chrono::steady_clock::now() < until) {
+            }
+        }
+    }
+
+    // Every request lands: the receiver's counter reaches the flow's total. The stimulus kernel of a host-posted flow
+    // waits on its rdptr, so the completions are published there too.
+    last_progress = std::chrono::steady_clock::now();
+    for (bool waiting = true; waiting;) {
+        waiting = false;
+        for (HostRdmaFlow& flow : flows_) {
+            const uint32_t completed =
+                read_word(cluster, flow.dst_chip, flow.receiver_core, flow.counter_addr) / flow.counter_increment;
+            if (completed != flow.completed) {
+                flow.completed = completed;
+                last_progress = std::chrono::steady_clock::now();
+                if (flow.schedule->poster == RdmaPoster::Host) {
+                    write_word(cluster, flow.src_chip, flow.stimulus_core, flow.rdptr_addr, completed);
+                }
+            }
+            waiting |= flow.completed < flow.num_requests;
+        }
+        if (waiting && std::chrono::steady_clock::now() - last_progress > kNoProgressTimeout) {
+            std::string state;
+            for (const HostRdmaFlow& flow : flows_) {
+                state += fmt::format(
+                    "\n  chip {} -> {}: {} of {} completed",
+                    flow.src_chip,
+                    flow.dst_node,
+                    flow.completed,
+                    flow.num_requests);
+            }
+            for (const auto& [chip, entry] : services_) {
+                state += fmt::format("\n  {}", entry.service->describe());
+            }
+            stop_services();
+            TT_THROW("host_rdma: scheduled flows stalled for {} s:{}", kNoProgressTimeout.count(), state);
+        }
+    }
+
+    for (size_t i = 0; i < flows_.size(); i++) {
+        const HostRdmaFlow& flow = flows_[i];
+        if (flow.schedule->poster != RdmaPoster::Host) {
+            continue;
+        }
+        const auto join = [](const auto& v) {
+            std::string out;
+            for (const auto& x : v) {
+                out += (out.empty() ? "" : ",") + std::to_string(x);
+            }
+            return out;
+        };
+        log_info(
+            tt::LogTest,
+            "PLOGH flow={} src_chip={} dst={} bursts={} burst={} lap_due={} lap_seen={} host_ns={}",
+            flow.flow_uid,
+            flow.src_chip,
+            flow.dst_node,
+            posts[i].lap_due.size(),
+            flow.schedule->burst,
+            join(posts[i].lap_due),
+            join(posts[i].lap_seen),
+            join(posts[i].host_ns));
+    }
+    for (auto& [chip, entry] : services_) {
+        entry.service->drain();
+    }
+    stop_services();
 }
 
 void HostRdmaDriver::stop_services() {
@@ -126,6 +324,14 @@ void HostRdmaDriver::reset() {
 
 void HostRdmaDriver::drive() {
     if (flows_.empty()) {
+        return;
+    }
+    const auto scheduled = [](const HostRdmaFlow& f) { return f.schedule.has_value(); };
+    if (std::any_of(flows_.begin(), flows_.end(), scheduled)) {
+        TT_FATAL(
+            std::all_of(flows_.begin(), flows_.end(), scheduled),
+            "host_rdma: a test's flows are either all scheduled (benchmark) or all paced on the receiver's checks");
+        drive_scheduled();
         return;
     }
     const tt::Cluster& cluster = tt_metal::MetalContext::instance().get_cluster();

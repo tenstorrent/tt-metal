@@ -462,6 +462,38 @@ void TestContext::reset_local_variables() {
 }
 
 void TestContext::report_delivery_stamps() {
+    // exp 09: each Tensix poster's per-burst post times (its own clock), keyed by the flow id the receiver's DLOGR
+    // carries.
+    for (const auto& [device_coord, test_device] : test_devices_) {
+        for (const auto& [core, stimulus] : test_device.get_stimuli()) {
+            if (stimulus.flows_.size() != 1 || !stimulus.flows_[0].schedule.has_value() ||
+                stimulus.flows_[0].schedule->poster != tt::tt_fabric::fabric_tests::RdmaPoster::Tensix) {
+                continue;
+            }
+            const auto data = fixture_->read_buffer_from_cores(
+                device_coord,
+                {core},
+                sender_memory_map_.get_result_buffer_address(),
+                sender_memory_map_.get_result_buffer_size());
+            const auto& words = data.at(core);
+            const uint32_t bursts = words[tt::tt_fabric::fabric_tests::DLOG_BASE_WORD_INDEX];
+            std::string posts;
+            for (uint32_t k = 0; k < std::min(bursts, tt::tt_fabric::fabric_tests::DLOG_DATA_CAPACITY); k++) {
+                posts +=
+                    (k == 0 ? "" : ",") + std::to_string(words[tt::tt_fabric::fabric_tests::DLOG_DATA_WORD_INDEX + k]);
+            }
+            log_info(
+                tt::LogTest,
+                "PLOGT device={} core={} flow={} bursts={} burst={} posted={} post={}",
+                test_device.get_node_id(),
+                core,
+                stimulus.flows_[0].flow_uid,
+                bursts,
+                stimulus.flows_[0].schedule->burst,
+                words[TT_FABRIC_WORD_CNT_INDEX],
+                posts);
+        }
+    }
     for (const auto& [device_coord, test_device] : test_devices_) {
         std::vector<CoreCoord> cores;
         for (const auto& [core, receiver] : test_device.get_receivers()) {
@@ -968,6 +1000,7 @@ void TestContext::process_traffic_config(TestConfig& config) {
                 .noc_id = sender.noc_id,
                 .vc_id = sender.vc_id.value_or(tt::tt_fabric::fabric_tests::default_worker_vc_id),
                 .host_rdma = sender.is_host_rdma(),
+                .rdma_schedule = pattern.rdma_schedule,
                 .sender_credit_info = pattern.sender_credit_info,
                 .credit_return_batch_size = pattern.credit_return_batch_size,
             };
@@ -1187,6 +1220,11 @@ void TestContext::add_host_rdma_traffic_config(
 
     // The host paces the flow on the receiver's count of checked packets for this config.
     receiver_config.host_rdma = true;
+    // exp 09: a scheduled flow's receiver stamps each burst's completion (its counter reaching the burst's target).
+    const auto& schedule = traffic_config.rdma_schedule;
+    if (schedule.has_value()) {
+        receiver_config.monitor = tt::tt_fabric::fabric_tests::DeliveryMonitor{.laps = schedule->bursts()};
+    }
 
     const auto& src_coord = fixture_->get_device_coord(src_node_id);
     const auto& dst_coord = fixture_->get_device_coord(dst_node_id);
@@ -1194,7 +1232,11 @@ void TestContext::add_host_rdma_traffic_config(
         test_devices_.at(dst_coord).add_receiver_traffic_config(dst_logical_core, receiver_config);
     const uint32_t stimulus_flow_idx = test_devices_.at(src_coord).add_stimulus_flow(
         src_logical_core,
-        {.num_requests = num_requests, .seed = parameters.seed, .request_bytes = request_bytes});
+        {.num_requests = num_requests,
+         .seed = parameters.seed,
+         .request_bytes = request_bytes,
+         .schedule = schedule,
+         .flow_uid = static_cast<uint32_t>(receiver_config.flow_uid)});
 
     // The stimulus side of the flow is filled in by start_host_traffic_services, once the core has all its flows.
     const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
@@ -1217,7 +1259,9 @@ void TestContext::add_host_rdma_traffic_config(
                     (tt::tt_fabric::fabric_tests::PER_CONFIG_RESULT_BASE_WORD_INDEX * sizeof(uint32_t)) +
                     (receiver_config_idx * sizeof(tt::tt_fabric::fabric_tests::PerConfigResult))),
                 .request_bytes = request_bytes,
-                .num_requests = num_requests},
+                .num_requests = num_requests,
+                .schedule = schedule,
+                .flow_uid = static_cast<uint32_t>(receiver_config.flow_uid)},
         .src_logical_core = src_logical_core,
         .stimulus_flow_idx = stimulus_flow_idx});
 }
@@ -1232,6 +1276,22 @@ void TestContext::start_host_traffic_services() {
         pending.flow.rdptr_addr = layout.rdptr_addr;
         // Matches the receiver kernel compile_programs has just built.
         pending.flow.receiver_checks = !skip_packet_validation_;
+        if (pending.flow.schedule.has_value()) {
+            // exp 09: the beacon is the paced stream sender with the lowest core on the source chip, if any.
+            std::optional<CoreCoord> beacon;
+            for (const auto& [core, sender] : test_devices_.at(pending.flow.src_coord).get_senders()) {
+                if (sender.stream_.has_value() && sender.stream_->lap_period > 0 &&
+                    (!beacon.has_value() || core < beacon.value())) {
+                    beacon = core;
+                }
+            }
+            if (beacon.has_value()) {
+                pending.flow.beacon_core = fixture_->get_virtual_core_from_logical_core(beacon.value());
+                pending.flow.beacon_addr = sender_memory_map_.get_result_buffer_address() +
+                                           (tt::tt_fabric::fabric_tests::LAP_HIST_BASE_WORD_INDEX * sizeof(uint32_t));
+            }
+            pending.flow.poster_args_addr = sender_memory_map_.get_local_args_address();
+        }
         host_rdma_driver_.add_flow(pending.flow);
     }
     pending_host_rdma_flows_.clear();

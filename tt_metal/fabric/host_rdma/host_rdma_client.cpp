@@ -19,7 +19,9 @@ constexpr std::chrono::seconds kServiceTimeout{10};
 
 namespace sabi = tt::tt_fabric::host_rdma::service_abi;
 
-sabi::Request encode(const WriteRequest& request, FabricNodeId self) {
+}  // namespace
+
+sabi::Request encode_request(const WriteRequest& request, FabricNodeId self) {
     TT_FATAL(request.size > 0, "A host_rdma write needs data");
     TT_FATAL(request.dst != self, "A host_rdma write goes to another chip (the destination is the source, {})", self);
     TT_FATAL(
@@ -50,8 +52,6 @@ sabi::Request encode(const WriteRequest& request, FabricNodeId self) {
     }
     return r;
 }
-
-}  // namespace
 
 UmdServiceL1::UmdServiceL1(tt::umd::Cluster& cluster, ChipId chip, const ServiceInfo& info) :
     cluster_(cluster),
@@ -146,7 +146,7 @@ size_t HostRdmaClient::try_write_batch(std::span<const WriteRequest> requests, u
         run.clear();
         while (done + run.size() < requests.size() && run.size() < limit &&
                channel_entry(requests[done + run.size()], flow) == entry) {
-            run.push_back(encode(requests[done + run.size()], info_.node));
+            run.push_back(encode_request(requests[done + run.size()], info_.node));
         }
         const uint32_t base = channel_addr(entry);
         l1_->write(

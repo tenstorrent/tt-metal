@@ -168,6 +168,8 @@ struct LapHistogram {
             log[laps] = cycles;
         }
         laps++;
+        // Lap beacon: the laps done so far, live, for host_rdma posters that gate on this sender's laps (exp 09).
+        words[0] = laps;
         sum += cycles;
         min = cycles < min ? cycles : min;
         max = cycles > max ? cycles : max;

@@ -41,6 +41,20 @@ enum class ServiceCore { Tensix, Dram };
 // The running service kernel, as launched on either kind of core.
 struct ServiceKernel;
 
+// A channel handed to a device core, which then posts on it instead of the host: it writes encoded requests into the
+// channel's queue and bumps `produced` over the NoC, exactly as the host does over PCIe (the service only polls its
+// own L1). The host never posts on a handed-over channel; drain() waits on the device's own `produced`.
+//
+// Reach the channel at its plain L1 address on the NoC whose NIU on the service core is in stream mode (every address
+// maps to L1 mod 128 KB). On a DRAM core that NoC is the routers' credit NoC (the service is placed so). On the other
+// NoC a DRAM core's NIU may be in NOC2AXI mode, where the same address is GDDR (dev_mem_map.h,
+// MEM_DRISC_L1_NOC_OFFSET), so a poster on the wrong NoC would write DRAM, not the queue.
+struct DevicePostingChannel {
+    tt_metal::CoreCoord service_virtual_core;  // the service's core, for NoC addressing
+    uint32_t channel_l1_addr = 0;              // service_abi::Channel on that core (plain L1 address)
+    service_abi::Request request{};            // the example request, encoded
+};
+
 // Launches the service on one core of a chip and opens its channels; owns that core's L1 from the unreserved base.
 // Posting goes through a HostRdmaClient, its own (write, drain) or one another process attaches with info().
 // One per chip; not thread safe.
@@ -60,6 +74,9 @@ public:
     void write(const WriteRequest& request);
     void write_batch(std::span<const WriteRequest> requests);
     void drain();
+    // Hands the channel that `example` would use to a device core (see DevicePostingChannel). The channel must not have
+    // carried host requests, and no later host request may use it.
+    DevicePostingChannel hand_channel_to_device(const WriteRequest& example);
 
     // Opens a channel on every router that forwards toward each of `destinations`. A client attached afterwards
     // can then post to all of them, spreading flows over the routers.
@@ -74,6 +91,7 @@ private:
     struct Channel {
         uint32_t entry = 0;
         chan_id_t eth_chan = 0;
+        bool device_posts = false;  // handed to a device core: never registered with the client
     };
 
     HostRdmaService(
@@ -83,6 +101,8 @@ private:
     void barrier_service_core() const;
     void channel_toward(FabricNodeId dst);
     uint32_t channel_on(chan_id_t eth_chan);
+    // channel_on for a channel the host posts on (not one handed to a device core).
+    uint32_t host_channel_on(chan_id_t eth_chan);
     uint32_t channel_addr(uint32_t entry) const;
     uint32_t read_word(uint32_t addr) const;
     void publish_word(uint32_t addr, uint32_t value);

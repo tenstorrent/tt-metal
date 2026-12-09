@@ -1106,8 +1106,21 @@ uint32_t TestDevice::add_stimulus_flow(tt::tt_metal::CoreCoord logical_core, con
     if (!this->stimuli_.contains(logical_core)) {
         this->add_worker(TestWorkerType::STIMULUS, logical_core);
     }
-
-    return this->stimuli_.at(logical_core).add_flow(config);
+    TestStimulus& stimulus = this->stimuli_.at(logical_core);
+    // exp 09: a Tensix-posted flow takes the core to itself and runs the poster kernel instead of the stimulus kernel.
+    const auto is_tensix_posted = [](const TestStimulusFlowConfig& c) {
+        return c.schedule.has_value() && c.schedule->poster == RdmaPoster::Tensix;
+    };
+    TT_FATAL(
+        stimulus.flows_.empty() || (!is_tensix_posted(config) &&
+                                    std::none_of(stimulus.flows_.begin(), stimulus.flows_.end(), is_tensix_posted)),
+        "Core {} on {}: a Tensix-posted host_rdma flow needs a sender core of its own",
+        logical_core.str(),
+        this->fabric_node_id_);
+    if (is_tensix_posted(config)) {
+        stimulus.set_kernel_src(default_rdma_poster_kernel_src);
+    }
+    return stimulus.add_flow(config);
 }
 
 StimulusFlowLayout TestDevice::get_stimulus_flow_layout(tt::tt_metal::CoreCoord logical_core, uint32_t flow_idx) const {
@@ -2041,6 +2054,33 @@ void TestDevice::create_stimulus_kernels() {
     TT_FATAL(sender_memory_map_->is_valid(), "Sender memory map is invalid");
 
     for (const auto& [core, stimulus] : this->stimuli_) {
+        // exp 09: a Tensix poster. Its local args (the service's channel, the encoded request) exist only once the
+        // service has started, so the host driver writes them then (HostRdmaDriver::start_services), before launch. It
+        // posts on the NoC the routers credit the service on, whose NIU on the service core maps the queue to L1.
+        if (stimulus.flows_.size() == 1 && stimulus.flows_[0].schedule.has_value() &&
+            stimulus.flows_[0].schedule->poster == RdmaPoster::Tensix) {
+            const auto& router_config = tt::tt_metal::MetalContext::instance()
+                                            .get_control_plane()
+                                            .get_fabric_context()
+                                            .get_builder_context()
+                                            .get_fabric_router_config();
+            const tt::tt_metal::NOC credit_noc = router_config.requires_forced_assignment_to_noc1()
+                                                     ? tt::tt_metal::NOC::NOC_1
+                                                     : tt::tt_metal::NOC::NOC_0;
+            stimulus.create_kernel(
+                coord_,
+                {},
+                {sender_memory_map_->get_local_args_address(),
+                 sender_memory_map_->get_result_buffer_address(),
+                 sender_memory_map_->get_kernel_config_address()},
+                {},
+                sender_memory_map_->get_local_args_address(),
+                sender_memory_map_->get_local_args_size(),
+                {{sender_memory_map_->get_result_buffer_address(), sender_memory_map_->get_result_buffer_size()}},
+                credit_noc);
+            log_debug(tt::LogTest, "Created host_rdma Tensix poster kernel on core {}", core);
+            continue;
+        }
         // The flow count is a runtime arg, so every stimulus core shares one kernel build. The kernel keeps its
         // per-flow state in the kernel config region.
         const std::vector<uint32_t> rt_args = {

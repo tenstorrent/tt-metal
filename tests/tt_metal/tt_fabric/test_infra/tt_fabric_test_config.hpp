@@ -275,6 +275,7 @@ inline TrafficPatternType merge_patterns(const TrafficPatternType& base, const T
         merged.lap_period = specific.lap_period.has_value() ? specific.lap_period : base.lap_period;
         merged.gate_block = specific.gate_block.has_value() ? specific.gate_block : base.gate_block;
     }
+    merged.rdma_schedule = specific.rdma_schedule.has_value() ? specific.rdma_schedule : base.rdma_schedule;
 
     // Special handling for nested destination
     if (specific.destination.has_value()) {

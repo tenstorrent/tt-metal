@@ -32,6 +32,8 @@ const std::string default_receiver_kernel_src =
     "tests/tt_metal/tt_fabric/test_infra/kernels/tt_fabric_test_receiver.cpp";
 const std::string default_stimulus_kernel_src =
     "tests/tt_metal/tt_fabric/test_infra/kernels/tt_fabric_test_rdma_stimulus.cpp";
+const std::string default_rdma_poster_kernel_src =
+    "tests/tt_metal/tt_fabric/test_infra/kernels/tt_fabric_test_rdma_poster.cpp";
 const std::string default_sync_kernel_src = "tests/tt_metal/tt_fabric/test_infra/kernels/tt_fabric_test_sync.cpp";
 const std::string default_mux_kernel_src = "tt_metal/fabric/impl/kernels/tt_fabric_mux.cpp";
 const std::string default_payload_gen_kernel_src =

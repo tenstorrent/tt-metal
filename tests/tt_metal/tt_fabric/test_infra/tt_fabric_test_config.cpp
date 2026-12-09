@@ -171,6 +171,38 @@ ParsedTrafficPatternConfig YamlConfigParser::parse_traffic_pattern_config(const 
         config.gate_block = parse_scalar<uint32_t>(pattern_yaml["gate_block"]);
         TT_FATAL(config.gate_block.value() > 0, "'gate_block' must be at least 1 lap");
     }
+    // Experiment 09: a scheduled host RDMA flow. Its request count follows from the schedule.
+    if (pattern_yaml["schedule"]) {
+        const YAML::Node& node = pattern_yaml["schedule"];
+        TT_FATAL(node.IsMap(), "'schedule' is a map of poster, laps, lap_period, burst, burst_period, gate_block");
+        HostRdmaSchedule schedule;
+        for (const auto& field : node) {
+            const auto key = field.first.as<std::string>();
+            if (key == "poster") {
+                const auto poster = parse_scalar<std::string>(field.second);
+                TT_FATAL(poster == "host" || poster == "tensix", "'schedule.poster' is host or tensix, got {}", poster);
+                schedule.poster = poster == "host" ? RdmaPoster::Host : RdmaPoster::Tensix;
+            } else if (key == "laps") {
+                schedule.laps = parse_scalar<uint32_t>(field.second);
+            } else if (key == "lap_period") {
+                schedule.lap_period = parse_scalar<uint32_t>(field.second);
+            } else if (key == "burst") {
+                schedule.burst = parse_scalar<uint32_t>(field.second);
+            } else if (key == "burst_period") {
+                schedule.burst_period = parse_scalar<uint32_t>(field.second);
+            } else if (key == "gate_block") {
+                schedule.gate_block = parse_scalar<uint32_t>(field.second);
+            } else {
+                TT_THROW("Unsupported 'schedule' field '{}'", key);
+            }
+        }
+        TT_FATAL(
+            schedule.laps > 0 && schedule.lap_period > 0 && schedule.burst > 0 && schedule.burst_period > 0,
+            "'schedule' needs laps, lap_period, burst and burst_period of at least 1");
+        TT_FATAL(schedule.bursts() > 0, "'schedule' posts no burst in its {} laps", schedule.laps);
+        config.rdma_schedule = schedule;
+        config.num_packets = schedule.bursts() * schedule.burst;
+    }
 
     return config;
 }
@@ -1628,6 +1660,7 @@ TrafficPatternConfig TestConfigBuilder::resolve_traffic_pattern(const ParsedTraf
     resolved_pattern.atomic_inc_val = parsed_pattern.atomic_inc_val;
     resolved_pattern.flush = parsed_pattern.flush;
     resolved_pattern.mcast_start_hops = parsed_pattern.mcast_start_hops;
+    resolved_pattern.rdma_schedule = parsed_pattern.rdma_schedule;
     resolved_pattern.sender_credit_info = std::nullopt;
     resolved_pattern.credit_return_batch_size = std::nullopt;
 
@@ -2188,10 +2221,14 @@ void TestConfigBuilder::validate_host_rdma_pattern(
         "Test '{}': a host_rdma request size must be a positive multiple of 16 bytes, got {}.",
         test.name,
         pattern.size.value_or(0));
-    // 'skip_packet_validation' is supported: it builds the receiver without its payload check and measures nothing.
+    // A scheduled flow (exp 09) runs in benchmark mode: the host posts on the schedule, not on the receiver's checks.
+    // An unscheduled flow runs in validation mode; 'skip_packet_validation' is supported there: it builds the receiver
+    // without its payload check and measures nothing.
     TT_FATAL(
-        test.performance_test_mode == PerformanceTestMode::NONE,
-        "Test '{}': 'source: host_rdma' is not supported in benchmark or latency mode.",
+        pattern.rdma_schedule.has_value() ? test.performance_test_mode == PerformanceTestMode::BANDWIDTH
+                                          : test.performance_test_mode == PerformanceTestMode::NONE,
+        "Test '{}': unscheduled 'source: host_rdma' runs in validation mode only, and a 'schedule' in benchmark mode "
+        "only.",
         test.name);
     TT_FATAL(
         !test.global_sync,

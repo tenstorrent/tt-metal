@@ -322,6 +322,7 @@ struct TestTrafficConfig {
     uint8_t vc_id = 0;  // VC selection: 0=VC0 (default), 2=VC2
     bool use_vc2() const { return vc_id == 2; }
     bool host_rdma = false;  // The host issues this traffic through the host_rdma service (source: host_rdma)
+    std::optional<HostRdmaSchedule> rdma_schedule;  // exp 09: posted on a schedule, by the host or a Tensix core
 
     // Credit info (copied from pattern if populated by allocator)
     std::optional<SenderCreditInfo> sender_credit_info;
@@ -339,6 +340,9 @@ struct TestStimulusFlowConfig {
     uint32_t num_requests = 0;
     uint32_t seed = 0;
     uint32_t request_bytes = 0;
+    // exp 09: a scheduled flow; with a Tensix poster the core runs the poster kernel instead of the stimulus kernel.
+    std::optional<HostRdmaSchedule> schedule;
+    uint32_t flow_uid = 0;  // host-only, for the poster's PLOGT line
 };
 
 // Where a stimulus flow lives in its core's L1: the ring its payloads are generated in, and the two pointer words

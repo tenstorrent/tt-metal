@@ -57,6 +57,9 @@ struct ServiceInfo {
     std::unordered_map<FabricNodeId, std::vector<uint32_t>> channels_toward;
 };
 
+// The request as the service reads it from a channel queue. `self` is the service's chip.
+service_abi::Request encode_request(const WriteRequest& request, FabricNodeId self);
+
 // The service core's L1, by L1 address (an implementation adds any NoC offset).
 class ServiceL1 {
 public:

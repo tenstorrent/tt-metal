@@ -47,6 +47,9 @@ namespace {
 
 namespace sabi = tt::tt_fabric::host_rdma::service_abi;
 
+// How long drain() waits on a device-posted channel (the client's own timeout covers host-posted ones).
+constexpr std::chrono::seconds kServiceTimeout{10};
+
 std::unique_ptr<tt_metal::distributed::MeshWorkload> launch_on_tensix(
     tt_metal::distributed::MeshDevice& mesh_device, tt_metal::CoreCoord logical_core, uint32_t layout_addr) {
     tt_metal::Program program = tt_metal::CreateProgram();
@@ -295,7 +298,7 @@ void HostRdmaService::channel_toward(FabricNodeId dst) {
     TT_FATAL(dst != node_, "A host_rdma write goes to another chip (the destination is the source, {})", node_);
     const auto eth_chans = context_.get_control_plane().get_forwarding_eth_chans_to_chip(node_, dst);
     TT_FATAL(!eth_chans.empty(), "No router on {} forwards toward {}", node_, dst);
-    client_->add_channel(dst, channel_on(eth_chans.front()));
+    client_->add_channel(dst, host_channel_on(eth_chans.front()));
 }
 
 void HostRdmaService::open_channels_toward(std::span<const FabricNodeId> destinations) {
@@ -304,9 +307,19 @@ void HostRdmaService::open_channels_toward(std::span<const FabricNodeId> destina
             continue;
         }
         for (const chan_id_t eth_chan : context_.get_control_plane().get_forwarding_eth_chans_to_chip(node_, dst)) {
-            client_->add_channel(dst, channel_on(eth_chan));
+            client_->add_channel(dst, host_channel_on(eth_chan));
         }
     }
+}
+
+uint32_t HostRdmaService::host_channel_on(chan_id_t eth_chan) {
+    const uint32_t entry = channel_on(eth_chan);
+    TT_FATAL(
+        !channels_[entry].device_posts,
+        "host_rdma: eth chan {} on chip {} was handed to a device core; the host cannot post on it",
+        eth_chan,
+        chip_);
+    return entry;
 }
 
 uint32_t HostRdmaService::channel_on(chan_id_t eth_chan) {
@@ -358,7 +371,50 @@ void HostRdmaService::write_batch(std::span<const WriteRequest> requests) {
     client_->write_batch(requests);
 }
 
-void HostRdmaService::drain() { client_->drain(); }
+void HostRdmaService::drain() {
+    client_->drain();
+    const auto deadline = std::chrono::steady_clock::now() + kServiceTimeout;
+    for (const auto& ch : channels_) {
+        if (!ch.device_posts) {
+            continue;
+        }
+        // The device core owns `produced`; read both counters from the channel.
+        const uint32_t base = channel_addr(ch.entry);
+        while (read_word(base + offsetof(sabi::Channel, consumed)) !=
+               read_word(base + offsetof(sabi::Channel, produced))) {
+            TT_FATAL(
+                std::chrono::steady_clock::now() < deadline,
+                "host_rdma: the service on chip {} did not drain in {} s: {}",
+                chip_,
+                std::chrono::duration_cast<std::chrono::seconds>(kServiceTimeout).count(),
+                describe());
+        }
+    }
+}
+
+DevicePostingChannel HostRdmaService::hand_channel_to_device(const WriteRequest& example) {
+    TT_FATAL(
+        !client_->info().channels_toward.contains(example.dst),
+        "host_rdma: the channel toward {} on chip {} already carries host requests",
+        example.dst,
+        chip_);
+    TT_FATAL(example.dst != node_, "A host_rdma write goes to another chip (the destination is the source, {})", node_);
+    const auto eth_chans = context_.get_control_plane().get_forwarding_eth_chans_to_chip(node_, example.dst);
+    TT_FATAL(!eth_chans.empty(), "No router on {} forwards toward {}", node_, example.dst);
+    // Opened on the service but never registered with the client, so no host request can use it.
+    const uint32_t entry = channel_on(eth_chans.front());
+    Channel& ch = channels_[entry];
+    TT_FATAL(
+        !ch.device_posts && read_word(channel_addr(entry) + offsetof(sabi::Channel, produced)) == 0,
+        "host_rdma: the channel toward {} on chip {} is already in use (host requests or another device core)",
+        example.dst,
+        chip_);
+    ch.device_posts = true;
+    return DevicePostingChannel{
+        .service_virtual_core = virtual_core_,
+        .channel_l1_addr = channel_addr(entry),
+        .request = encode_request(example, node_)};
+}
 
 std::string HostRdmaService::describe() const {
     std::string out = fmt::format(
