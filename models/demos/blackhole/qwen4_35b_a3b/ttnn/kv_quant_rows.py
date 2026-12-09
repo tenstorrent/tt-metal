@@ -5,8 +5,9 @@
 
 ``kv_quant_rows(source, ids, pool, t_real=, lane=)`` quantizes the ``tp`` bf16 source rows ``[1, 1, tp, 512]`` (row = ``[V 256 | K 256]``, ROW_MAJOR, DRAM) with THE quantizer (``kv_quant.h`` ``write_row_rm``: bit-equal to the
 decode writer W1) and writes row ``i`` to the pool row ``ids[i]``.  ``ids`` is the per-device uint32 ROW_MAJOR tensor ``[1, 1, ceil(tp / 256), 256]`` of ``kv_ids.write_ids`` (the tail of the last page a VALID id); the pool is
-``[1, 1, rows, C]`` FP8_E4M3 ROW_MAJOR with C = 512 (plain) or 576 (K-split: ``[V | ones 0x38 | K | pad 0]``).  The program is ONE per ``(tp, C, flag build, tensor addresses)``; ``t_real`` / ``lane`` are runtime args, so a
-different chunk of the same width re-uses the compiled program.  ``flag`` (optional, ``kv_pool.nan_flag_create``): the diagnostic NaN flag build (design v3 s4: only OWNER cores write, ``lane`` is the pair-local lane of the owner
+``[1, 1, rows, C]`` FP8_E4M3 ROW_MAJOR with C = 512 (plain) or 576 (K-split: ``[V | ones 0x38 | K | pad 0]``).  The program is ONE per ``(core set, C, flag build)``, and the core set depends on ``tp`` (the default is ``plan.cores_for(tp)``:
+at least 32 rows per core, at most the compute grid); tensor addresses, ``t_real`` and ``lane`` are runtime args and are not
+hashed, so a different chunk of the same width re-uses the compiled program.  ``flag`` (optional, ``kv_pool.nan_flag_create``): the diagnostic NaN flag build (design v3 s4: only OWNER cores write, ``lane`` is the pair-local lane of the owner
 pair and one mesh-wide runtime arg).  The shipping build has no flag.  Returns ``pool``.
 """
 
