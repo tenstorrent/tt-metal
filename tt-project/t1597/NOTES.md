@@ -150,3 +150,20 @@ ends 2026-12-23 01:14 EST; its undo is in the ledger entry). Touch only that fol
    cause. A route that stays down past its grace: one note each to sulphur (recovery owner) and Quad with the evidence.
 7. Exit codes of the chain: 3 set-up or markers, 4 a leaf-build job, 5 the proof job, 6 chips under 32 after 5 h,
    10 CHAIN_HELD (the gate said BUSY for 4 h from 02:07 EST: nothing was sent; the reason is in the log's last lines).
+
+## State at 04:05 EST 12-09 (run 6147)
+
+- Quad's tray-test job 447 ended at 03:42 EST: failed, exit -9 after 5013 s, when the broker took a recovery
+  hold (chip 19 left the PCIe bus; bridge reset failed; `tt-smi -glx_reset` passed; hold ended 03:47 EST,
+  "device RECOVERED ... ready for tenants"). The broker also records a power cycle at 01:37 EST (24 of 32 chips
+  off the bus). No result note of Quad reached this task; c5da07bca37ce41d has no answer.
+- chain1597b (run 6061) ended rc=4: leaf-build jobs 454, 455, 456 (b1-b3) each ended in 3 s with
+  `RESULT REFUSED busy chips held`. Cause: job1597.sh's own `holders()` matched by name sulphur's
+  `ltx_server.precache_daemon` (pid 1643, user ltx-host; host-only weight conversions, its docstring: "Nothing here
+  touches the device or the broker."). Fix: that name is skipped; installed on f201; `job1597.sh holders` = none.
+- Relaunched as chain1597c with `T1597_GEN=c` (pid 490919; log and rc in tt-project/state/runs/6147/chain1597c.*).
+  04:00:52 EST chips 32 of 32, load 3.14. Broker job 457 (b1c) submitted 04:01:00 EST and it opened the device:
+  at 04:02:36 EST it wrote the transformer cache (convert 63 s). sulphur's ltx-host stays stopped (change 8435).
+- wake1597.sh now reads run 6147's chain1597c.rc.
+- Next step: unchanged, "Next step (the wake)" above, with chain1597c in place of chain1597b. If a job is refused
+  again: read `/home/smarton/fasth3/data/t1597/chain/<tag>.log` and chips.log first.

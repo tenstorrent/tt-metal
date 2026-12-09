@@ -1,5 +1,5 @@
 #!/bin/bash
-# t1597: the retry_when probe of the wait on the f201 chain (chain1597b, launched in run 6061).
+# t1597: the retry_when probe of the wait on the f201 chain (chain1597c, launched in run 6147).
 # The chain itself honours Quad's hold on f201: every 2 minutes it reads gate1597.sh check (the holders of f201, the
 # broker's job rows, Quad's processes, sulphur's idle check, all live) and sends nothing and asks for no lock while
 # another owner shows. This probe wakes the task when the chain is over, whatever its exit code, read from the live
@@ -11,17 +11,17 @@
 # 1 = not yet.
 set -uo pipefail
 cd /home/smarton/fasth3/tt-metal || exit 1
-TTP=tt-project/harness/bin/ttp; R=tt-project/state/runs/6061; RC=$R/chain1597b.rc; LOG=$R/chain1597b.log
+TTP=tt-project/harness/bin/ttp; R=tt-project/state/runs/6147; RC=$R/chain1597c.rc; LOG=$R/chain1597c.log
 out=$($TTP detach --check $RC 2>&1); rc=$?
 case $rc in
   1) ;;
-  0|4) echo "chain1597b ended: $(printf '%s' "$out" | head -n 1 | cut -c1-120)"; exit 0 ;;
-  *) echo "chain1597b has no live record (ttp detach --check rc $rc): $(printf '%s' "$out" | head -n 1 | cut -c1-120)"; exit 0 ;;
+  0|4) echo "chain1597c ended: $(printf '%s' "$out" | head -n 1 | cut -c1-120)"; exit 0 ;;
+  *) echo "chain1597c has no live record (ttp detach --check rc $rc): $(printf '%s' "$out" | head -n 1 | cut -c1-120)"; exit 0 ;;
 esac
 age=$(( $(date +%s) - $(stat -c %Y $LOG 2> /dev/null || echo 0) ))
 if [ "$age" -ge 900 ]; then
   g=$(timeout 45 tt-project/t1597/gate1597.sh check 2> /dev/null)
-  case $g in GO*) echo "chain1597b is alive, silent for $((age / 60)) min, and f201 reads free: $g"; exit 0 ;; esac
+  case $g in GO*) echo "chain1597c is alive, silent for $((age / 60)) min, and f201 reads free: $g"; exit 0 ;; esac
 fi
-echo "not yet: chain1597b is alive; it waits on Quad's hold of f201 (read live from the box's holders and broker rows) or runs its own broker jobs"
+echo "not yet: chain1597c is alive; it waits on Quad's hold of f201 (read live from the box's holders and broker rows) or runs its own broker jobs"
 exit 1

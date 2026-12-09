@@ -24,7 +24,10 @@ holders() {  # read only: a process with a chip open (same account: by open file
     if [ -r $d/fd ]; then
       ls -l $d/fd 2> /dev/null | grep -q /dev/tenstorrent && echo "open $p $c"
     else
-      case $c in *tt-burnin*|*tt_burnin*|*tt-flash*|*ltx_server*|*h3_worker*|*glx_reset*) echo "name $p $c" ;; esac
+      case $c in
+        *ltx_server.precache_daemon*) ;;   # sulphur's host-only weight conversions: by its own text it opens no device
+        *tt-burnin*|*tt_burnin*|*tt-flash*|*ltx_server*|*h3_worker*|*glx_reset*) echo "name $p $c" ;;
+      esac
     fi
   done
   return 0
