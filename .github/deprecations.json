@@ -163,20 +163,6 @@
       "owners": [
         "ign-sudha"
       ]
-    },
-    {
-      "id": "layernorm-program-config-legacy-rsqrt",
-      "description": "The legacy_rsqrt argument and attribute of ttnn.LayerNormDefaultProgramConfig and ttnn.LayerNormShardedMultiCoreProgramConfig are deprecated: they have had no effect since #56292 dropped the legacy rsqrt path (tt-metal#56336). Callers leave the argument out and stop reading or setting the attribute. Python callers get a FutureWarning; there is no C++ counterpart. The cleanup PR removes the argument from both constructors, the two legacy_rsqrt properties, the compatibility tests in test_layer_norm.py and this entry.",
-      "files": [
-        "ttnn/cpp/ttnn/operations/normalization/layernorm/layernorm_nanobind.cpp",
-        "tests/ttnn/unit_tests/operations/fused/test_layer_norm.py"
-      ],
-      "introduced_by_pr": 68961,
-      "deprecated_in": "0.85",
-      "grace": "4w",
-      "owners": [
-        "iwroszTT"
-      ]
     }
   ]
 }
