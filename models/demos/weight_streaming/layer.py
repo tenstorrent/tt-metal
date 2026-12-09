@@ -18,6 +18,7 @@ zeroed on device (common.DEVICE_ZERO): the head and the fold clear their own; th
 state, the chips pass a device barrier (no stream's fabric writes may land on a chip before that chip's zeros), and it
 is built again - at the same addresses - and run."""
 
+import json
 import os
 import statistics
 import time
@@ -119,6 +120,38 @@ def expert_weights(rcfg, sc: StreamConfig, pools, chip, i):
     return gu[:, :, 0].reshape(KT * 32, -1).float(), gu[:, :, 1].reshape(KT * 32, -1).float(), wd.float()
 
 
+def hot_experts(spec, wr, x, lc, k=10.0):
+    """(scratch) Hot experts: expert e gets a random unit direction u_e, W_r[:, e] += u_e / k, and the tokens of each
+    chip listed with (e, m) get x += m k u_e, so e's logit there rises by m (elsewhere it gains only ~N(0, 1 / k^2)).
+    Logs each chip's top-12 load of the hot experts on a token sample (the average expert takes K / nexp)."""
+    gen = torch.Generator().manual_seed(4321)
+    H, wr, U = lc.H, wr.float(), {}
+    for lst in spec:
+        for e, _ in lst:
+            if e not in U:
+                u = torch.randn(H, generator=gen)
+                U[e] = u / u.norm()
+    Q, _ = torch.linalg.qr(torch.stack([U[e] for e in sorted(U)], 1))  # (the hot directions, orthonormal)
+    wr -= Q @ (Q.T @ wr)  # (no expert's logit moves with the shifts but its own)
+    U = {e: Q[:, i] for i, e in enumerate(sorted(U))}
+    for e, u in U.items():
+        wr[:, e] += u / k
+    for c, lst in enumerate(spec):
+        for e, m in lst:
+            x[c, : lc.T] = (x[c, : lc.T].float() + m * k * U[e]).to(torch.bfloat16)
+    wr = wr.to(torch.bfloat16)
+    for c in range(len(spec)):
+        top = torch.topk(x[c, :4096].float() @ wr.float(), lc.K, dim=1).indices
+        cnt = torch.bincount(top.flatten(), minlength=lc.nexp).float() / 4096
+        hot = sorted(U)
+        logger.info(
+            f"WSY hot chip {c}: "
+            + ", ".join(f"e{e} {cnt[e]:.3f}" for e in hot)
+            + f"; max other {max(cnt[e] for e in range(lc.nexp) if e not in U):.3f}, average {lc.K / lc.nexp:.4f}"
+        )
+    return wr, x
+
+
 def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
     """The layer's device state and the host's view of its inputs (for the reference): the tokens (each chip its own)
     and the router's and the shared expert's weights drawn on the host, the routed experts' weights built on the device
@@ -138,6 +171,8 @@ def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
     x = torch.zeros(N, lc.TX, H, dtype=torch.bfloat16)  # (rows past T zero: the lists' pad row)
     for c in range(N):
         x[c, : lc.T] = torch.randn(lc.T, H, generator=gen).to(torch.bfloat16)
+    if os.environ.get("WS_HOT"):  # (scratch: hot experts - JSON, per chip [[expert, logit shift m], ...])
+        wr, x = hot_experts(json.loads(os.environ["WS_HOT"]), wr, x, lc)
     shard = ttnn.ShardTensorToMesh(mesh, dim=0)
     # (x arrives row-major, as the previous layer's fold writes it)
     st = dict(x_rm=ttnn.from_torch(x.reshape(-1, H), dtype=ttnn.bfloat16, layout=rm, device=mesh, mesh_mapper=shard))
@@ -243,6 +278,13 @@ def layer_step(mesh, lc: LayerConfig, st, clk, span_chips=(), trace=False):
         if trace:
             logger.info(f"WSY phase {name}: done")
         ph[name] = (time.perf_counter() - t0) * 1e3
+        if name == "stream" and os.environ.get("WS_DBG_PROBE") and not getattr(layer_step, "probed", False):
+            # (scratch: a command run once right after the first stream phase, its L1 state still allocated - checks
+            # the WS_DBG hang dump against a finished stream)
+            import subprocess
+
+            layer_step.probed = True
+            subprocess.run(os.environ["WS_DBG_PROBE"], shell=True)
         if span_chips:
             dev[name] = [spans[name](stamps, ci) / 1e3 for ci in span_chips]
             if name == "fold" and os.environ.get("WS_FOLDPROF") == "1":  # (scratch: the fold's breakdown, us)

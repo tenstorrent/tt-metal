@@ -184,7 +184,8 @@ def build_stream(
     G, GC = cfg.G, cfg.GC
     assert GC == NR * NCOL and cfg.PAIRS == OWN_ROWS * NCOL and cfg.KT == 120 and cfg.HT == 120
     ln = lanes((R, Cn), sc)
-    assert len(ln[0][0]) >= 3, "lanes need cycles of 3+ chips"
+    nofab = R * Cn == 1  # (config.chip_stream: every expert the chip's own, nothing forwarded, no muxes)
+    assert nofab or len(ln[0][0]) >= 3, "lanes need cycles of 3+ chips"
     # (one-way lanes: group g's packets on its own mux (direction 0), its credits on header-only channels of its
     # partner g ^ 1's mux - the partner's direction 0 is g's direction 1; one mux a group)
     oneway = sc.oneway
@@ -218,21 +219,28 @@ def build_stream(
     land = sharded_l1(mesh, C, [sc.land_slots * LT * 32, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
     lflags, lcred = w16(sc.land_slots * NR), w16(NR)  # a word a (slot, contributor); an owner's consumed slots
     pring = sharded_l1(mesh, C, [sc.part_ring * NW * 32, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
-    scr = w16(16)  # the BRISC <-> NCRISC words (kernels/stream_writer.cpp)
+    scr = w16(20)  # the BRISC <-> NCRISC words (kernels/stream_writer.cpp)
     YD = YDEP_T * sc.y_ring  # CB 17 tiles a core
     ysh = sharded_l1(mesh, C, [YD * 32, 32], cfg.out_dt, ttnn.TILE_LAYOUT)  # CB 17 (the row writes: 64 B aligned)
     # DRAM -> L1 reads need the L1 address congruent to the DRAM one mod 64: 64-aligned landing spots inside these
     counts_l1 = sharded_l1(mesh, C, [1, 32 + max(4, cfg.nexp)], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
-    idx_l1 = sharded_l1(mesh, C, [4, 32], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
+    idx_l1 = sharded_l1(mesh, C, [8, 32], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)  # (ids, 2 list slots)
     table_l1 = sharded_l1(mesh, C, [1, TLW + 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     a64 = lambda a: (a + 63) // 64 * 64
     cnt_base, idx_addr, tab_base = (a64(t.buffer_address()) for t in (counts_l1, idx_l1, table_l1))
     st = stamps_tensor(mesh, C)  # (the compute's word 0 start, 63 end: stream_span_us)
+    # WS_DBG=<json path> (scratch): each data-movement RISC's queue state rewritten every pass into a 1 KB L1 buffer a
+    # core (STREAM_DBG; BRISC words 0 .., NCRISC 128 ..), and a JSON map of the protocol words and the groups' cores for
+    # a hang dump read from the host
+    dbg_path = os.environ.get("WS_DBG")
+    dbg_l1 = sharded_l1(mesh, C, [8, 32], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32) if dbg_path else None
+    dbg_defs = [("STREAM_DBG", str(dbg_l1.buffer_address()))] if dbg_path else []
+    dbg_map = {"chips": []}
 
     # the muxes: fabric mux V2 (a forwarder and a manager RISC a core), one config a chip program; with one-way lanes
     # each mux also has GC header-only channels, the partner lane's credits
-    mux_buf = fabric_mux.channel_buffer_size_bytes(mesh)
-    reader_defs = FABRIC_DEFINES + [("STREAM_FENCE_ROW", str(fence_row))]
+    mux_buf = 0 if nofab else fabric_mux.channel_buffer_size_bytes(mesh)
+    reader_defs = ([("STREAM_NOFAB", "1")] if nofab else FABRIC_DEFINES) + [("STREAM_FENCE_ROW", str(fence_row))]
     # WS_PROF=1: every kernel charges its cycles to what it does / waits on, into stamp words 64 .. (stream_profile)
     prof_defs = [("STREAM_PROF", str(st.buffer_address()))] if os.environ.get("WS_PROF") == "1" else []
     # WS_ABL=<bits> (scratch ablation, timing only - wrong outputs): 1 down rows packed plain (no untilize), 2 no down
@@ -240,10 +248,32 @@ def build_stream(
     if os.environ.get("WS_ABL"):
         prof_defs = prof_defs + [("STREAM_ABL", os.environ["WS_ABL"])]
     reader_defs += prof_defs
+    # WS_SPLITW=1 (prototype): the far-half result rows written by the BRISC on NOC0 (stream_writer.cpp QY)
+    split_defs = []
+    if os.environ.get("WS_SPLITW") == "1":
+        bx, by = noc(mesh, *rects[0][0])  # (the end barrier's counter: rectangle 0's core 0)
+        split_defs = [
+            ("STREAM_SPLITW", "1"),
+            ("STREAM_YDST", str(idx_addr + 256)),
+            ("STREAM_FENCE_ROW", str(fence_row)),
+        ]
+        split_defs += [("STREAM_BAR_X", str(bx)), ("STREAM_BAR_Y", str(by)), ("STREAM_NHUB", str(G))]
+    reader_defs += [d for d in split_defs if d[0] != "STREAM_FENCE_ROW"]
+    # WS_NOCSWAP=1 (scratch): every DRAM read on the BRISC's NOC0, the h multicast from the hub's NCRISC on NOC1 at core
+    # 24 (kernels/stream_reader.cpp, stream_writer.cpp STREAM_SWAP); with the fabric its landings still enter the groups
+    # on NOC1, the h multicast's NoC (the multi-chip wedge question)
+    swap = os.environ.get("WS_NOCSWAP") == "1"
+    assert not (swap and split_defs), "WS_NOCSWAP with WS_SPLITW: not supported"
+    swap_defs = [("STREAM_SWAP", "1")] if swap else []
+    # WS_MCLINK=1: the hub's h multicast as one linked chain a row, each started after the previous one's
+    # acknowledgements (BH-85: kernels/stream_reader.cpp / stream_writer.cpp STREAM_MCLINK)
+    mclink_defs = [("STREAM_MCLINK", "1")] if os.environ.get("WS_MCLINK") == "1" else []
+    dbg_defs = dbg_defs + mclink_defs
+    reader_defs += swap_defs + dbg_defs
     if sc.x_reads:
         assert 1 <= sc.x_reads <= 32, sc.x_reads
         reader_defs = reader_defs + [("STREAM_XW", str(sc.x_reads))]
-    mesh_id = int(node(mesh, (0, 0)).mesh_id)
+    mesh_id = 0 if nofab else int(node(mesh, (0, 0)).mesh_id)
     dm = lambda risc: ttnn.DataMovementConfigDescriptor(
         processor=ttnn.DataMovementProcessor.RISCV_0 if risc == 0 else ttnn.DataMovementProcessor.RISCV_1,
         noc=ttnn.NOC.RISCV_0_default if risc == 0 else ttnn.NOC.RISCV_1_default,
@@ -267,10 +297,18 @@ def build_stream(
         gl = [rects[pm[g]] for g in range(G)]  # lane g's cores on this chip
         mux_at = lambda g, d: (sc.mux_cols[pm[g]], sc.mux_rows[pm[g]][d])
         kernels, rd_idx, nxt = [], {}, {}
+        dbg_chip = {"rc": list(me_rc), "chip_id": 0 if nofab else int(node(mesh, me_rc).chip_id), "groups": []}
+        if dbg_path:
+            dbg_chip["device_id"] = int(mesh.get_device_id(ttnn.MeshCoordinate(*me_rc)))
+        dbg_map["chips"].append(dbg_chip)
         for g, gr in enumerate(gl):
             link = ln[g][1]
             nxt[g] = neighbours(g, me_rc)
-            nid = [int(node(mesh, nxt[g][d]).chip_id) for d in range(2)]
+            nid = [0, 0] if nofab else [int(node(mesh, nxt[g][d]).chip_id) for d in range(2)]
+            dbg_chip["groups"].append(
+                {"g": g, "rect": int(pm[g]), "next": [list(nxt[g][d]) for d in range(2)], "next_chip_id": nid}
+                | {"cores": [[j, *xy, *noc(mesh, *xy)] for j, xy in enumerate(gr)]}
+            )
             assert max(nid) < 256
 
             def remote(d, j, g=g):  # lane g's core j on the direction-d neighbour, x | y << 8, above the chip id
@@ -287,7 +325,11 @@ def build_stream(
                 wr_rt, rd_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
                 for j, (x, y) in sub:
                     _, _, k0, _, ds, _, _ = cfg.core_geom(j)
-                    wr_rt[x][y] = [j, E] + cx + ry + [hx0, hy0, hx1, hy1]
+                    wr = [j, E] + cx + ry + [hx0, hy0, hx1, hy1] + ([out_t.buffer_address(), ds] if split_defs else [])
+                    if swap:
+                        wr += [x_t.buffer_address(), idx_t.buffer_address(), ws_t.buffer_address()]
+                        wr += [dest_t.buffer_address(), k0, ch0[j]]
+                    wr_rt[x][y] = wr
                     rd = [j, g, E, out_t.buffer_address(), ds, mesh_id, nid[0] | remote(0, j), nid[1] | remote(1, j)]
                     rd += cx + ry + [x_t.buffer_address(), idx_t.buffer_address(), counts_t.buffer_address(), k0]
                     rd_rt[x][y] = rd + [tab_t.buffer_address(), ws_t.buffer_address(), ch0[j], dest_t.buffer_address()]
@@ -301,9 +343,17 @@ def build_stream(
                         + [xcred.buffer_address(), xtile, sc.land_slots, land.buffer_address(), lflags.buffer_address()]
                         + [lcred.buffer_address(), ptile, scr.buffer_address(), KTD, NS, hring.buffer_address()]
                         + [hflags.buffer_address(), htile, cnt_base, tab_base, hcons.buffer_address()]
-                        + [hcolf.buffer_address()],
+                        + [hcolf.buffer_address()]
+                        + ([dc] + accessor_ct(out_t) if split_defs else [])
+                        + (
+                            [K, wring.buffer_address(), warr.buffer_address(), freew.buffer_address(), sc.CHT, wtile]
+                            + [PKE, sc.own_reads, cfg.RMAX, cfg.H * 2, idx_addr, dc, sc.x_reads, hcred.buffer_address()]
+                            + [a for t in (x_t, idx_t, ws_t, dest_t) for a in accessor_ct(t)]
+                            if swap
+                            else []
+                        ),
                         runtime_args=wr_rt,
-                        defines=prof_defs,
+                        defines=prof_defs + split_defs + swap_defs + dbg_defs,
                         config=dm(0),
                     )
                 )
@@ -367,51 +417,65 @@ def build_stream(
         # semaphores 0 / 1: a group core's direction-0 connection (flow control, teardown), 2 / 3 its direction-1 one
         sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cset, initial_value=0) for s in range(4)]
         p = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-        mc2 = mux2.Config(
-            mesh_device=mesh,
-            num_channels=GC,
-            num_buffers_per_channel=sc.nbuf,
-            channel_buffer_size_bytes=mux_buf,
-            # (at the L1 allocator base, as the V1 mux was: the stream's L1 tensors leave too little circular-buffer
-            # space for the map in program-local L1, and none of them has shards on the mux cores)
-            base_l1_address=ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1),
-            num_header_only_channels=GC if oneway else 0,
-        )
-        for g in range(G):
-            for d in range(nmux):
-                mux2.add_to_program(
-                    mesh_device=mesh,
-                    program_descriptor=p,
-                    config=mc2,
-                    mux_logical_core=ttnn.CoreCoord(*mux_at(g, d)),
-                    source_node_id=node(mesh, me_rc),
-                    destination_node_id=node(mesh, nxt[g][d]),
-                    link_index=ln[g][1],
-                    forwarder_noc=ttnn.NOC.RISCV_0_default,
-                )
-        # the mux clients, 12 RT words a direction: core j of lane g is channel j of the lane's direction-0 mux;
-        # direction 1 is channel j of its direction-1 mux, or with one-way lanes header-only channel GC + j of the
-        # partner lane's mux
-        for g in range(G):
-            if oneway:
-                assert ln[g ^ 1][1] == ln[g][1], "partner lanes on one link"
-            conns = [(mux_at(g, 0), 0), (mux_at(g ^ 1, 0), GC) if oneway else (mux_at(g, 1), 0)]
-            for j, (x, y) in enumerate(gl[g]):
-                rt = p.kernels[rd_idx[(g, 1 if owner(j) else 0)]].runtime_args[x][y]
-                for d, (m, ch0_) in enumerate(conns):
-                    rt.extend(
-                        mux2.client_runtime_args(
-                            config=mc2,
-                            mux_virtual_core=mesh.worker_core_from_logical_core(ttnn.CoreCoord(*m)),
-                            logical_channel_id=ch0_ + j,
-                            flow_control_semaphore_id=2 * d,
-                            teardown_semaphore_id=2 * d + 1,
-                        )
+        if not nofab:  # (the muxes and their clients' RT args)
+            mc2 = mux2.Config(
+                mesh_device=mesh,
+                num_channels=GC,
+                num_buffers_per_channel=sc.nbuf,
+                channel_buffer_size_bytes=mux_buf,
+                # (at the L1 allocator base, as the V1 mux was: the stream's L1 tensors leave too little circular-buffer
+                # space for the map in program-local L1, and none of them has shards on the mux cores)
+                base_l1_address=ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1),
+                num_header_only_channels=GC if oneway else 0,
+            )
+            for g in range(G):
+                for d in range(nmux):
+                    mux2.add_to_program(
+                        mesh_device=mesh,
+                        program_descriptor=p,
+                        config=mc2,
+                        mux_logical_core=ttnn.CoreCoord(*mux_at(g, d)),
+                        source_node_id=node(mesh, me_rc),
+                        destination_node_id=node(mesh, nxt[g][d]),
+                        link_index=ln[g][1],
+                        forwarder_noc=ttnn.NOC.RISCV_0_default,
                     )
+            # the mux clients, 12 RT words a direction: core j of lane g is channel j of the lane's direction-0 mux;
+            # direction 1 is channel j of its direction-1 mux, or with one-way lanes header-only channel GC + j of the
+            # partner lane's mux
+            for g in range(G):
+                if oneway:
+                    assert ln[g ^ 1][1] == ln[g][1], "partner lanes on one link"
+                conns = [(mux_at(g, 0), 0), (mux_at(g ^ 1, 0), GC) if oneway else (mux_at(g, 1), 0)]
+                for j, (x, y) in enumerate(gl[g]):
+                    rt = p.kernels[rd_idx[(g, 1 if owner(j) else 0)]].runtime_args[x][y]
+                    for d, (m, ch0_) in enumerate(conns):
+                        rt.extend(
+                            mux2.client_runtime_args(
+                                config=mc2,
+                                mux_virtual_core=mesh.worker_core_from_logical_core(ttnn.CoreCoord(*m)),
+                                logical_channel_id=ch0_ + j,
+                                flow_control_semaphore_id=2 * d,
+                                teardown_semaphore_id=2 * d + 1,
+                            )
+                        )
         mc = ttnn.MeshCoordinate(*me_rc)
         mpd[ttnn.MeshCoordinateRange(mc, mc)] = p
     io = [x_t, idx_t, counts_t, ws_t, tab_t, wring, warr, cred, freew, hring, hflags, hcolf, hcred, xring, xflags]
     io += [xcred, land, lflags, lcred, pring, scr, counts_l1, idx_l1, table_l1, st, out_t, hcons, ysh, dest_t]
+    if dbg_path:
+        import json
+
+        io.append(dbg_l1)
+        a = lambda t: int(t.buffer_address())
+        dbg_map["addr"] = {"warr": a(warr), "cred": a(cred), "freew": a(freew), "scr": a(scr), "hflags": a(hflags)}
+        dbg_map["addr"] |= {"hcolf": a(hcolf), "hcred": a(hcred), "hcons": a(hcons), "xflags": a(xflags)}
+        dbg_map["addr"] |= {"xcred": a(xcred), "lflags": a(lflags), "lcred": a(lcred), "dbg": a(dbg_l1)}
+        dbg_map["addr"] |= {"counts": cnt_base, "table": tab_base, "idx": idx_addr}
+        dbg_map["dims"] = {"K": K, "NS": NS, "NH": NH, "NCOL": NCOL, "NR": NR, "GC": GC, "x_ring": sc.x_ring}
+        dbg_map["dims"] |= {"land_slots": sc.land_slots, "swap": swap}
+        with open(dbg_path, "w") as f:
+            json.dump(dbg_map, f)
     return mpd, io, st
 
 

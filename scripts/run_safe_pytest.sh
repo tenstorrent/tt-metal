@@ -192,7 +192,8 @@ if [[ "$SIM_MODE" == false ]]; then
     # --llm-output-path also writes the triage report as CSV to a persistent file,
     # so machine-readers can consume it directly instead of scraping the log.
     mkdir -p "${TRIAGE_LLM_DIR}"
-    export TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE="python3 ${TRIAGE_SCRIPT} --disable-progress --skip-version-check --llm-output-path=${TRIAGE_LLM} > ${TRIAGE_LOG} 2>&1"
+    # SAFE_PYTEST_HANG_HOOK (optional): a command run first on a hang, before triage (e.g. a test's own state dump)
+    export TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE="${SAFE_PYTEST_HANG_HOOK:+${SAFE_PYTEST_HANG_HOOK}; }python3 ${TRIAGE_SCRIPT} --disable-progress --skip-version-check --llm-output-path=${TRIAGE_LLM} > ${TRIAGE_LOG} 2>&1"
 fi
 
 if [[ "$DEV_MODE" == true ]]; then

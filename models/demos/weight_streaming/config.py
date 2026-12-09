@@ -157,6 +157,19 @@ def ring_stream(n, oneway=True, **kw):
     return StreamConfig(cycles=[[(0, c) for c in range(n)]], oneway=oneway, **kw)
 
 
+def chip_stream(**kw):
+    """One chip, no fabric: each group's lane is a cycle of the chip alone, so every expert is the chip's own, read from
+    DRAM into a weight slot by the group's cores and forwarded nowhere (stream.py builds no muxes; the reader's
+    STREAM_NOFAB). The single-chip measure of the 4 x 25 groups with weights from DRAM; any slot takes an own expert,
+    and keep 0 lets all K slots read ahead."""
+    kw.setdefault("slots", "any,any,any,any")
+    kw.setdefault("keep", 0)
+    kw.setdefault("x_reads", 3)
+    kw.setdefault("own_reads", 2)
+    kw.setdefault("y_ring", 3)
+    return StreamConfig(cycles=[[(0, 0)]], oneway=True, place=False, **kw)
+
+
 def bfp8_stream(sc: StreamConfig):
     """sc for bfp8 weights (1088 B a tile, 1.89 x bfp4's): 10-tile packets (20 would pass the router's payload; 10 is
     the largest that fits and divides every core's slice) and 2 weight slots (4 x 320 bfp8 tiles do not fit a core's

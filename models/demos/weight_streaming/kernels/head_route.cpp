@@ -26,17 +26,19 @@
 //      half, lane e % HEAD_G) expert k gets slot k' instead (w (t, k'), records t | k' << 16 | e << 20): a slot whose
 //      result row t S + k' sits on a DRAM bank of its lane's half (0-3 west, 4-7 east), or a free one of the other.
 //      TOKENS_A_PASS tokens a pass, so the soft float does not hold up the other queues.
-// A launch starts with this core's state words zeroed (flags, credits, the exchange's counts_in / offsets_in: their L1
-// is another program's between launches), then a barrier over the chip (semaphores 5, 6; the BRISC waits for its go
-// too) before anything is sent. At the end a barrier over the chip (every core's multicasts and gathers done, the
-// compute done with W_r^T, whose L1 the exchange's owner record buffers reuse), the state words zeroed again, then
-// the exchange (head_exchange.hpp).
+// A launch starts with this core's state words zeroed (flags, credits, the exchange's counts_in / offsets_in /
+// go_in: their L1 is another program's between launches), then a barrier over the chip (semaphores 5, 6; the BRISC
+// waits for its go too) before anything is sent. At the end a barrier over the chip (every core's multicasts and
+// gathers done, the compute done with W_r^T, whose L1 the exchange's staging and slice buffers reuse), the state
+// words zeroed again, then the exchange (head_exchange.hpp).
 // RT: 0 me (core id on the chip), 1 the group's first row tile, 2 its row tiles, 3 c, 4 T, 5 w, 6 token lists,
-//     7 result-row lists, 8 counts, 9 fence (DRAM addresses), 10 stamps (2: loop done, 3: B done, 4: C done, 63: end;
-//     wall-clock cycles: 20 x multicasts issue to sent, 21 tilized x pieces in the relay waiting for credits / the
-//     stream order (the hub), 22 run tiles waiting for the owner's credit, 23 in the weights and records),
+//     7 result-row lists, 8 counts, 9 fence (DRAM addresses), 10 stamps (2: loop done, 3: records written, 4: slice
+//     done, 63: end; wall-clock cycles: 20 x multicasts issue to sent, 21 tilized x pieces in the relay waiting for
+//     credits / the stream order (the hub), 22 run tiles waiting for the owner's credit, 23 in the weights and
+//     records),
 //     11 the debug logits' address (placeholder, see CT), 12-15 the group's NOC1 multicast rectangle (start x, y,
-//     end x, y), 16 the hub's group index, 17 + m: group core m's NoC x | y << 8, 17 + GS + k: chip core k's.
+//     end x, y), 16 the hub's group index, 17 + m: group core m's NoC x | y << 8, 17 + GS + k: chip core k's,
+//     17 + GS + NC the record scratch (DRAM address), 18 + GS + NC its page bytes.
 // CT: head_exchange.hpp's, then 0 BK, 1 NX (x ring slots), 2 KT, 3 GS, 4 NG (gather ring slots), 5 x ring, 6 x flags,
 //     7 x_progress, 8 gather_credits, 9 gather_arrivals, 10 gather ring, 11 id mask (the key's expert id bits),
 //     12 row tiles of x (unused), 13 NR (relay slots), 14 relay ring, 15 relay flags, 16 relay grant,
@@ -117,11 +119,14 @@ void kernel_main() {
             flag_word(relay_flags, i) = 0;
         }
         flag_word(relay_grant, 0) = 0;
-        for (uint32_t k = 0; k < NC; ++k) {
-            p<uint32_t>(counts_in)[k] = 0;
+        for (uint32_t i = 0; i < NC * EPOP; ++i) {
+            p<uint32_t>(counts_in)[i] = 0;
         }
-        for (uint32_t o = 0; o < NOWN; ++o) {
-            p<uint32_t>(offsets_in)[o] = 0;
+        for (uint32_t i = 0; i < NOWN * EPOP; ++i) {
+            p<uint32_t>(offsets_in)[i] = 0;
+        }
+        for (uint32_t i = 0; i < 4; ++i) {
+            p<uint32_t>(go_in)[i] = 0;
         }
         const uint32_t count = get_semaphore(5), go = get_semaphore(6);
         noc_semaphore_inc(core_noc_addr(0, count), 1);
@@ -378,5 +383,7 @@ void kernel_main() {
         get_arg_val<uint32_t>(7),
         get_arg_val<uint32_t>(8),
         get_arg_val<uint32_t>(9),
+        get_arg_val<uint32_t>(17 + GS + NC),
+        get_arg_val<uint32_t>(18 + GS + NC),
         stamps);
 }
