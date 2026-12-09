@@ -424,3 +424,26 @@ Exact next step: unchanged. Wait probe `bash tt-project/t1495/bean/wake1495.sh`;
 /home/smarton/fasth3/data/t1495/W: P1-FRAMES -> interim rows, CLIP -> rows and look, outcome by Addendum 18,
 clean-up, end notes to Quad. EXIT 7 -> launch again; EXIT 8 -> tail of W/go.log; EXIT 143 or a chain gone after a
 reboot -> launch both again (a new detach name each time).
+
+### Run 6029 addendum (01:10 EST 12-09): yyz2-d26u08 load, order o634, the tyo2 hosts
+
+- yyz2-d26u08 read at 01:12 EST: cores 40-63 quiet (avg 0, max 6), but the box's load was 42.53 (over half of its
+  64 cores) and Quad's lock is held (Quad task #15456). The gate refuses (load <= 32, lock); the old wait stands.
+  On the free-lock path task 1594's lane process (venv python, about 1 core) reads as "process not ours" and blocks a
+  start until it ends; with Quad's yes (the quad-ok file) that line is dropped.
+- Order o634 (user msg #4379, relayed 01:04 EST: device jobs off blx04, "what's wrong with tyo2 boxes??"): this task
+  has no device job and no render on blx04; only the two waiting loops (sleep, ssh reads) run here. Nothing to take out.
+- tyo2 read at about 01:22 EST, from blx04 as smarton (ssh works with no extra config): f201 (om-f2-gbh01) 64 CPUs,
+  load 4.4, 520 GB memory free; f202 (om-f2-gbh02) 32 CPUs, load 4.2, 490 GB free; om-f3-gbh01/02 32 CPUs each (the
+  machine list says sulphur's ErosMax serving: left alone); f102 has the serving tag: left alone. On f201/f202:
+  occupancy "free - may run", lock free, Python 3.10 with venv, huggingface.co answers.
+  Against a 25-32 h render there now: (1) / (with /home/smarton) has 83 GB free on f201 and 164 GB on f202, the
+  render folder takes up to 100 GB; the big disks are /data_models (8.8 TB free), /srv/ltx, /home/ubuntu/Resources
+  and /data_bh, none of them ours; (2) both run live LTX processes (f202: ltx-host python at 118 % CPU with 217 GB,
+  qemu ltx-edge; f201: qemu ltx-edge, ubuntu's run.sh), and which cores they need is not written down; (3) the chain
+  knows only yyz2 hosts. Not started there in this run (budget; no folder or core setting for these hosts).
+- To add f201 (best fit: 64 CPUs): a folder on a big disk with its owner's word (sulphur for f201, Quad for f202) and
+  the cores LTX leaves free; then in go1495.sh add the host to the BOXES line (it greps only yyz2 names), to SHARED,
+  cores_of and set_t; the host and folder cases in stage1495.sh and job1495.sh; the free-disk gate on the folder's
+  disk (busy1495.sh facts reads only /); the start note to the host's owner; relaunch both chains under new names.
+- Next step: unchanged, by marker (section "Run 6029" above). Quad's answer to note 05f08e9eb222c772 is still open.
