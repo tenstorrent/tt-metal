@@ -20,7 +20,10 @@ from loguru import logger
 
 import ttnn
 
-from tests.ttnn.nightly.unit_tests.operations.experimental.topk_two_level_reference import block_maxima, normalize
+from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.topk_two_level_reference import (
+    block_maxima,
+    normalize,
+)
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_indexer_score import (
     assert_indexer_match,
     to_device,
