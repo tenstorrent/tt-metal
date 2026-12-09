@@ -71,8 +71,10 @@ The two refs write and read through `fabric_manifest_paths.hpp`. Reading a strin
 fails naming it: `/meshes/M0/chips/C7/local/routers/E0/link/peer is "M0/C7", which is not a router path, such as M0/C7/E0`.
 
 **By hand.** `make_manifest_json` writes the envelope, the version, file kind, vocabulary and field sets, then the
-walker's `ManifestFacts` after it. `parse_manifest_json` checks the first three and has the walker read every other key
-as a member of `ManifestFacts` (`take_struct_members`), so a member added to `ManifestFacts` needs no edit here.
+walker's `ManifestFacts` after it. The version and file kind are a `ManifestHeader` (`fabric_manifest.hpp`), written
+by the walker, so their keys are its member names, which a file that holds the manifest, such as the decoded file,
+uses to leave them out. `parse_manifest_json` checks the first three and has the walker read every other key as a
+member of `ManifestFacts` (`take_struct_members`), so a member added to `ManifestFacts` needs no edit here.
 
 ## Where meaning goes
 
@@ -98,8 +100,8 @@ in the order they're added:
 
 | Key | Written by | From |
 | --- | --- | --- |
-| `manifest_version` | | `k_manifest_version` (`common/fabric_visualizer_files.hpp`), which readers check |
-| `file_kind` | | `k_manifest_file_kind`, `"fabric_manifest"`, so a tool can tell the manifest apart |
+| `manifest_version` | `ManifestHeader` | `k_manifest_version` (`common/fabric_visualizer_files.hpp`), which readers check |
+| `file_kind` | `ManifestHeader` | `k_manifest_file_kind`, `"fabric_manifest"`, so a tool can tell the manifest apart |
 | `vocabulary` | `make_vocabulary_json` | `k_vocabulary_lists` (below) |
 | `field_sets` | `share_fields_blocks` | Every fields block the facts hold, each distinct one once (below) |
 | `run` | The walker | `ManifestFacts::run` |

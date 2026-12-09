@@ -5,8 +5,11 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include <nlohmann/json_fwd.hpp>
+
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
 
 namespace tt::llrt {
 class RunTimeOptions;
@@ -17,7 +20,16 @@ namespace tt::tt_fabric {
 class ControlPlane;
 
 namespace manifest {
+
 struct ManifestFacts;
+
+// The manifest's first keys, each under its member's name: its version, then which kind of file it is. A file that
+// holds the manifest, such as the decoded file, leaves these out and writes its own.
+struct ManifestHeader {
+    uint32_t manifest_version = visualizer::k_manifest_version;
+    std::string file_kind = std::string(visualizer::k_manifest_file_kind);
+};
+
 }  // namespace manifest
 
 // How make_manifest_json writes each fields block.
@@ -31,7 +43,7 @@ enum class FieldsLayout : uint8_t {
     PER_ROUTER,
 };
 
-// The manifest's JSON for `facts`: the envelope (version, file kind, vocabulary, field_categories and field_sets), then
+// The manifest's JSON for `facts`: the envelope (the ManifestHeader, vocabulary, field_categories and field_sets), then
 // the facts as the walker writes them. It reads nothing but `facts`, the model and the source tables: the vocabulary
 // comes from the model's label types, field_categories from the source tables, and field_sets from the facts' fields
 // blocks.
