@@ -497,6 +497,21 @@ constexpr float GELU_DERIV_SAT_ONE = 3.1719f;
 // - One saturation: x >= 3.1719 (GELU'(x) becomes exactly 1 in BF16)
 // Note: GELU'(x) has a "hump" exceeding 1.0 for x in [0.77, 3.16]
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
+sfpi_inline sfpi::vFloat gelu_derivative_negative_tail(sfpi::vFloat x, sfpi::vFloat x2) {
+    constexpr float INV_SQRT_2PI = 0.3989422804014327f;
+    sfpi::vFloat x_exp = x_times_exp_negative_tail(x, x2 * (-0.5f));
+    if constexpr (APPROXIMATION_MODE) {
+        return x_exp * INV_SQRT_2PI;
+    } else {
+        // One Newton step suffices for BF16. FP32 requires two.
+        sfpi::vFloat inv_x2 = sfpu_reciprocal_iter<is_fp32_dest_acc_en ? 2 : 1>(x2);
+        sfpi::vFloat inv_x4 = inv_x2 * inv_x2;
+        sfpi::vFloat correction = 1.0f - inv_x2 + inv_x4;
+        return x_exp * INV_SQRT_2PI * correction;
+    }
+}
+
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(sfpi::vFloat x) {
     sfpi::vFloat result = 0.0f;  // Default: 0 for x <= -13.375
 
@@ -531,17 +546,7 @@ sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(sfpi::vFloat x) {
             // off in fp32; the clamp is exact only for bf16. GELU'(x) = 1 - GELU'(-x), and the tail formula below
             // is accurate for -x <= -3.17. Past 13.375 the correction is under one fp32 ulp of 1.0.
             v_if(neg_x > -13.375f) {
-                constexpr float INV_SQRT_2PI = 0.3989422804014327f;  // 1/sqrt(2*pi)
-                sfpi::vFloat t = x2 * (-0.5f);
-                sfpi::vFloat neg_x_exp = x_times_exp_negative_tail(neg_x, t);
-                if constexpr (APPROXIMATION_MODE) {
-                    result = 1.0f - neg_x_exp * INV_SQRT_2PI;
-                } else {
-                    sfpi::vFloat inv_x2 = sfpu_reciprocal_iter<2>(x2);
-                    sfpi::vFloat inv_x4 = inv_x2 * inv_x2;
-                    sfpi::vFloat correction = 1.0f - inv_x2 + inv_x4;
-                    result = 1.0f - neg_x_exp * INV_SQRT_2PI * correction;
-                }
+                result = 1.0f - gelu_derivative_negative_tail<APPROXIMATION_MODE, true>(neg_x, x2);
             }
             v_endif;
         }
@@ -576,24 +581,10 @@ sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(sfpi::vFloat x) {
     // For APPROXIMATION_MODE=true: use simple x*φ(x) (~1% relative error)
     // For APPROXIMATION_MODE=false: use Mills ratio correction (<0.01% relative error)
     v_elseif(x > -13.375f) {
-        constexpr float INV_SQRT_2PI = 0.3989422804014327f;  // 1/sqrt(2*pi)
-
         if constexpr (!is_fp32_dest_acc_en) {
             x2 = x * x;
         }
-        sfpi::vFloat t = x2 * (-0.5f);  // t = -x²/2
-
-        sfpi::vFloat x_exp = x_times_exp_negative_tail(x, t);
-
-        if constexpr (APPROXIMATION_MODE) {
-            result = x_exp * INV_SQRT_2PI;
-        } else {
-            // 1 NR step suffices for BF16 (7 mantissa bits); FP32 needs 2 steps (23 bits).
-            sfpi::vFloat inv_x2 = sfpu_reciprocal_iter<is_fp32_dest_acc_en ? 2 : 1>(x2);  // 1/x²
-            sfpi::vFloat inv_x4 = inv_x2 * inv_x2;                                        // 1/x⁴
-            sfpi::vFloat correction = 1.0f - inv_x2 + inv_x4;
-            result = x_exp * INV_SQRT_2PI * correction;
-        }
+        result = gelu_derivative_negative_tail<APPROXIMATION_MODE, is_fp32_dest_acc_en>(x, x2);
     }
     // For x <= -13.375, saturate to 0
     v_endif;
