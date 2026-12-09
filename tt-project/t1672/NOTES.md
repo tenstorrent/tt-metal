@@ -82,3 +82,30 @@ branch (4bf18ea1f153 over main 87a83b29395d), both on one box inside one lock ho
   and `/home/smarton/fasth3/data/t1672/chain/FIRST-noted` does not (touch it after the `FIRST:` note). No f201 fallback.
 - At the wake for job 2: `table1672.py --first`, `ttp note "FIRST: ..."`, `touch .../chain/FIRST-noted`, hand off `waiting`
   again on the same probe if job 3 is still due. At the chain's end: the "Next" section above.
+
+## Run 6419 (2026-12-09, 17:15-17:50 EST)
+
+- **Job 1 failed, no clip timed** (t1672-j1, arm h, 17:18:31-17:19:51 EST, lane load1 108 -> 101, device open 56 s,
+  closed cleanly, exit 6). First error line:
+  `RuntimeError: Unable to load the tensor from .../t1672/dit/minimax-h3/transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9/TP4_0_SP8_1_mesh4x8_bf16/time_embedder.linear_1.weight.tensorbin.  The file does not exist.`
+  Cause (read on the lane): stage1672.sh linked his cache leaves to the lane's own cache after a `test -e` only. The
+  lane's Flash leaf has 501 of the reference's 505 files (the four time_embedder.linear_{1,2}.{weight,bias} files
+  are not stored by our tip), and its VAE layout folders carry a hash (`TP1_0_mesh4x8_fp32_c8fc...`) that his tree
+  does not look for. It counts as one of the 3 device jobs: **2 left**.
+- **Cache fix done 17:39:55 EST** (cachefix1672.sh + cachelane1672.sh, CPU only, no lock): `t1672/dit` on the lane is
+  now a tree of its own, 2021 links into the lane's cache + 4 files (6.9 MB) copied from the project host + 5 empty
+  cache_dict.json; the 1042 files of the transformer and both VAE leaves have the reference's sha256. Marker
+  `t1672/CACHE-OK` on the lane (manifest 2be7d76d3b22, 2030 files). Work folder /home/smarton/fasth3/data/t1672/cachefix.
+- **Route**: the ssh route to the yyz2 boxes is a forward on the user's Mac; it was down about 17:02-17:30 EST
+  (project host reboot). Coordinator update 17:36 EST: a lost route is no failure. chain1672.sh now waits on a
+  reach test with no lock held, counts no try for it, and reads a job whose ssh was cut back from the lane's
+  `jobs/<tag>/result` (abjob1672.sh writes it at its end).
+- **Plan** (RULE-1672.md addendum): job 2 = `ho all` (his arm with the whole budget: kernels compile cold; ours when
+  110 s are left), job 3 = `oh`. One counting repetition only -> stages "measured but not ruled" + a follow-up.
+- **Chain**: `chain1672d` (run 6419), rc file tt-project/state/runs/6419/chain1672d.rc, state in
+  /home/smarton/fasth3/data/t1672/chain (job-1.result kept; the old DONE moved to DONE.job1). Wake: wait1672.sh.
+- **Next step at the wake**: `python_env/bin/python tt-project/t1672/table1672.py --first` -> `ttp note "FIRST: ..."`
+  -> `touch /home/smarton/fasth3/data/t1672/chain/FIRST-noted`; after job 3:
+  `table1672.py --out /home/smarton/fasth3/private/flash/timings/GAP-1672-d30u08.txt`, hand-check rows, the ab-check,
+  gap and reconcile lines, the read of both trees per faster stage, follow-ups, `ttp obligation receipt o569`.
+  table1672.py has seen no real rows yet: check its output against the logs by hand.

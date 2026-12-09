@@ -5,7 +5,9 @@
 #   o = our tip: tree-f45ee407c95d on build-a29b7b89691c, driver t1672/in/drive_ours1672.py (task 1652's, unchanged)
 #   h = his branch: t1672/tree-4bf18ea1f153 on t1672/main-87a83b29395d, driver t1672/in/drive_his1672.py, no switch set
 # The caller holds the lane's lock, on the project host:
-#   ttp lock <lock> -- ssh -o BatchMode=yes <lane> <lane folder>/bin/abjob1672.sh <tag> <budget s> <arms: h|o|oh|ho> <n>
+#   ttp lock <lock> -- ssh -o BatchMode=yes <lane> <lane folder>/bin/abjob1672.sh <tag> <budget s> <arms: h|o|oh|ho> <n> [all]
+# `ho all`: his arm has the whole budget (his kernels may still need compiling: 1641 of them, a time nobody has
+# measured on a lane); ours follows only when 110 s are left, enough for its load, its warm-up and 3 timed clips.
 # Labels: ss1672o<n> and ss1672h<n> (out/<label>/). The stop path is task 1652's (commit 610bb9728a6a): a stop (a
 # signal to this body, or the budget) goes to the driver as its stop file, SIGTERM 4 s later if it is caught, a stack
 # dump at 8 s, never SIGKILL: the driver closes the device itself. No reset, no chip write, no sudo. 150..570 s.
@@ -31,22 +33,28 @@ holders() {  # read only: a process with a chip open (same account: by open file
   done
   return 0
 }
-JOB=${1:-}; BUDGET=${2:-570}; ARMS=${3:-}; NUM=${4:-}
+JOB=${1:-}; BUDGET=${2:-570}; ARMS=${3:-}; NUM=${4:-}; MODE=${5:-}
 case $JOB in ''|*[!A-Za-z0-9_-]*) echo "job tag: letters, digits, _ and - only"; exit 2 ;; esac
 case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; exit 2 ;; esac
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; exit 2; }
 case $ARMS in h|o|oh|ho) ;; *) echo "arms: h, o, oh or ho"; exit 2 ;; esac
 case $NUM in [1-9]) ;; *) echo "n: 1..9"; exit 2 ;; esac
+case $ARMS/$MODE in */|ho/all) ;; *) echo "the fifth word is nothing, or all with ho"; exit 2 ;; esac
 PLAN=wex4s-n243-f6-t-s44,ex4s-n243-f6-t-s44,ex4s-n243-f6-t-s42,ex4s-n243-f6-t-s43,ex4s-n243-f6-t-s44-r2,ex4s-n243-f6-t-s42-r2,ex4s-n243-f6-t-s43-r2
 WO=$T/tree-f45ee407c95d; BO=$T/build-a29b7b89691c; WH=$X/tree-4bf18ea1f153; BH=$X/main-87a83b29395d
 for f in DONE-check-a29b7b89691c DONE-build-a29b7b89691c DONE-venv DONE-small DONE-flash DONE-base in/cases.json \
   in/frames/ex4-first.png in/frames/ex4-last.png models/minimax-h3/model_index.json models/flash/fl2va_bf16/config.json \
   t1672/DONE-stage1672 t1672/in/drive_ours1672.py t1672/in/drive_his1672.py t1672/in/SHA256SUMS tree-f45ee407c95d/COMMIT \
   build-a29b7b89691c/ttnn/ttnn/_ttnn.so t1672/tree-4bf18ea1f153/COMMIT t1672/main-87a83b29395d/ttnn/ttnn/_ttnn.so \
-  t1672/main-87a83b29395d/build_Release/lib t1672/main-87a83b29395d/runtime/sfpi t1672/dit/minimax-h3; do
+  t1672/main-87a83b29395d/build_Release/lib t1672/main-87a83b29395d/runtime/sfpi t1672/dit/minimax-h3 \
+  t1672/in/dit-manifest.txt t1672/CACHE-OK; do
   [ -e $T/$f ] || { say "missing: $f; nothing opened"; exit 3; }
 done
 (cd $X/in && sha256sum -c --quiet SHA256SUMS) || { say "a driver copy is not whole; nothing opened"; exit 3; }
+# his tree's weight cache: every file his tree read on the project host is there with its size (cachefix1672.sh made
+# it so; job 1 found a file missing only with the device open)
+LEFT=$(LC_ALL=C comm -23 <(LC_ALL=C sort $X/in/dit-manifest.txt) <(cd $X/dit/minimax-h3 && find -L . -type f -printf '%s %P\n' | LC_ALL=C sort) | wc -l)
+[ "$LEFT" = 0 ] || { say "his weight cache lacks $LEFT of $(wc -l < $X/in/dit-manifest.txt) files; nothing opened"; exit 3; }
 [ ! -e $BO/KERNELS-1652 ] || { say "$BO carries another task's kernel files: not the tip; nothing opened"; exit 3; }
 J=$T/jobs/$JOB
 mkdir -p $J $T/home $T/tmp/job $T/cache/jit $T/cache/dit $X/jit || exit 3
@@ -145,18 +153,20 @@ arm() {  # arm <o|h> <deadline second>: one process; sets ARC (0 done, 7 stopped
   ARC=6
 }
 cd $O || exit 3
-: > $J/arms.txt
-say "start $JOB: arms $ARMS, n $NUM, budget $BUDGET s, load1 $(cut -d' ' -f1 /proc/loadavg), $(nproc) cpus"
+: > $J/arms.txt; rm -f $J/result
+say "start $JOB: arms $ARMS${MODE:+ $MODE}, n $NUM, budget $BUDGET s, load1 $(cut -d' ' -f1 /proc/loadavg), $(nproc) cpus"
 OUT=0
 case $ARMS in
 o|h) arm $ARMS $END; OUT=$ARC ;;
 oh|ho)
   # the first arm leaves the second its time: ours needs about 150 s, his about 300 s with his kernels compiled
   a1=${ARMS:0:1}; a2=${ARMS:1:1}
-  if [ $a1 = o ]; then D1=$((START + 200)); else D1=$((END - 190)); fi
+  if [ $a1 = o ]; then D1=$((START + 200)); elif [ "$MODE" = all ]; then D1=$END; else D1=$((END - 190)); fi
   arm $a1 $D1; OUT=$ARC
   if [ $ARC = 0 ] || [ $ARC = 7 ]; then
     if [ -n "$TERMED" ]; then say "arm $a2 not started: a stop was asked"; OUT=7
+    elif [ "$MODE" = all ] && [ $((END - $(date +%s))) -lt 110 ]; then
+      say "arm $a2 not started: $((END - $(date +%s))) s left, under the 110 s its load, warm-up and 3 timed clips need"
     else
       for i in 1 2 3 4 5 6 7 8 9 10; do [ -z "$(holders)" ] && break; nap 1; done   # the first arm's device close
       arm $a2 $END; [ $ARC = 0 ] || OUT=$ARC
@@ -165,4 +175,5 @@ oh|ho)
   fi ;;
 esac
 say "end $JOB after $(($(date +%s) - START)) s, exit $OUT"
+echo "rc=$OUT start=$START end=$(date +%s)" > $J/result   # the chain reads it back when its ssh was cut mid-job
 exit $OUT

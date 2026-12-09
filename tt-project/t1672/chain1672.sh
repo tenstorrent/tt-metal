@@ -21,6 +21,21 @@ TTP=$(command -v ttp || echo $P/harness/bin/ttp)
 say() { echo "[chain1672] $(TZ=America/Toronto date '+%H:%M:%S %Z') $*"; }
 STOP=0
 trap 'STOP=1' TERM INT HUP
+# The route to the lane is a forward on the user's Mac (it was down 17:02-17:30 EST 12-09 after a host reboot, and
+# goes when the Mac sleeps): a lost route is no fault of the box. reach waits for it with no lock held, a read-only
+# test once a minute; it returns 7 when a stop is asked.
+reach() {
+  local told=0
+  while ! timeout 30 $SSH $A true < /dev/null > /dev/null 2>&1; do
+    [ $STOP = 0 ] || return 7
+    [ $told = 1 ] || { told=1; say "the route to $A is down: waiting for it, no lock held"; }
+    echo "$(date +%s)" > $D/ROUTE-DOWN
+    sleep 60
+  done
+  [ $told = 0 ] || say "the route to $A is back"
+  rm -f $D/ROUTE-DOWN
+  return 0
+}
 
 if [ "${1:-}" = _job ]; then
   shift
@@ -73,6 +88,7 @@ while :; do
   r=$?
   [ $r = 0 ] && break
   try=$((try + 1))
+  if [ $r = 255 ]; then try=$((try - 1)); reach || exit 7; continue; fi   # a lost route is no try
   [ $try -le 8 ] || { say "the staging is not done after 8 more tries: no device job"; exit 3; }
   if [ $r = 1 ]; then
     say "staging try $try"
@@ -88,13 +104,16 @@ say "the trees are on the lane"
 # 1. prepare: job body, drivers and their sums to the lane; CPU-only collect check of each driver
 (cd $H && sha256sum drive_ours1672.py drive_his1672.py) > $D/SHA256SUMS || exit 3
 ok=0
-for t in 1 2 3; do
+t=0
+while [ $t -lt 3 ]; do
+  t=$((t + 1))
+  reach || exit 7
   tar -C $H -cz abjob1672.sh collect1672.sh drive_ours1672.py drive_his1672.py -C $D SHA256SUMS |
     timeout 290 $SSH $A "mkdir -p $F/t1672/in && tar -xz -C $F/t1672/in && cd $F/t1672/in && sha256sum -c --quiet SHA256SUMS && chmod +x abjob1672.sh collect1672.sh && cp -f abjob1672.sh $F/bin/abjob1672.sh.new1672 && mv -f $F/bin/abjob1672.sh.new1672 $F/bin/abjob1672.sh && ./collect1672.sh" > $D/prepare.log 2>&1
   r=$?
   say "prepare try $t rc $r: $(tail -n 1 $D/prepare.log | cut -c1-200)"
   [ $r = 0 ] && { ok=1; break; }
-  case $r in 255 | 124) sleep 30 ;; *) break ;; esac
+  case $r in 255) t=$((t - 1)) ;; 124) sleep 30 ;; *) break ;; esac   # a lost route is no try
 done
 if [ $ok != 1 ]; then
   say "prepare failed: no device job. Its log:"
@@ -102,6 +121,20 @@ if [ $ok != 1 ]; then
   exit 6
 fi
 touch $D/TREES-READY
+
+# 1b. his tree's weight cache on the lane (cachefix1672.sh: CPU only, no lock): job 1 was lost to a file missing there
+t=0
+while :; do
+  reach || exit 7
+  timeout 30 $SSH $A "test -s $F/t1672/CACHE-OK && test -s $F/t1672/in/dit-manifest.txt" < /dev/null && break
+  t=$((t + 1))
+  [ $t -le 3 ] || { say "his weight cache is not whole after 3 tries: no device job"; echo "cache fix failed" > $D/DONE; exit 6; }
+  $H/cachefix1672.sh >> $D/cachefix.log 2>&1
+  r=$?
+  say "cache fix try $t rc $r: $(tail -n 1 $D/cachefix.log | cut -c1-200)"
+  case $r in 0) ;; 255) t=$((t - 1)) ;; 3) echo "cache fix: over 3 G to copy" > $D/DONE; exit 6 ;; *) sleep 30 ;; esac
+done
+say "his weight cache is whole: $(timeout 30 $SSH $A "cat $F/t1672/CACHE-OK" < /dev/null | cut -c1-200)"
 
 back() { # copy the rows and job logs back; no lock held
   local t
@@ -115,13 +148,16 @@ back() { # copy the rows and job logs back; no lock held
   return 1
 }
 
-job() { # <n> <tag> <budget> <arms>
-  local n=$1 tag=$2 w0 r s o lp waits=0 told=0
+job() { # <n> <tag> <budget> <arms> [all]
+  local n=$1 tag=$2 w0 r s o lp v x waits=0 told=0
   [ -e $D/job-$n.result ] && { say "job $n is on record: not run again"; return "$(sed -n 's/.* rc=\([0-9]*\) .*/\1/p' $D/job-$n.result)"; }
   w0=$(date +%s)
   while :; do
     [ $STOP = 0 ] || return 7
     [ $(($(date +%s) - w0)) -lt 10800 ] || { say "job $n: no lock on $LK in 3 h"; return 75; }
+    s=$(date +%s)
+    reach || return 7
+    w0=$((w0 + $(date +%s) - s))   # time without a route is no lock wait
     $TTP occupancy $A --step test > /dev/null 2>&1
     o=$?
     if [ $o != 0 ]; then
@@ -130,7 +166,7 @@ job() { # <n> <tag> <budget> <arms>
       continue
     fi
     s=$(date +%s)
-    $TTP lock --step test $LK -- $H/chain1672.sh _job $tag $3 $4 $n > $D/jobs-$tag.log 2>&1 &
+    $TTP lock --step test $LK -- $H/chain1672.sh _job $tag $3 $4 $n ${5:-} > $D/jobs-$tag.log 2>&1 &
     lp=$!
     told=0
     while [ -d /proc/$lp ]; do
@@ -148,6 +184,33 @@ job() { # <n> <tag> <budget> <arms>
       sleep 60
       continue
     fi
+    case $r in
+      255 | 124 | 137 | 143)
+        # the ssh was cut: this side knows nothing of the job. With the route back and no lock held, the body's own
+        # record on the lane says what happened; a body that never ran is no job and is started again.
+        grep -q "job $tag starts" $D/jobs-$tag.log 2> /dev/null || break
+        say "job $n: the ssh ended $r: reading the body's own record on the lane"
+        while :; do
+          reach || return 7
+          v=$(timeout 60 $SSH $A "flock -n $F/job.lock true || { echo running; exit 0; }; J=$F/jobs/$tag; if [ -s \$J/result ]; then cat \$J/result; elif [ -e \$J/pid ]; then echo pid=\$(stat -c %Y \$J/pid); else echo none; fi" < /dev/null)
+          x=$?
+          [ $x = 0 ] && [ -n "$v" ] && [ "$v" != running ] && break
+          sleep 60
+        done
+        x=$(sed -n 's/.*start=\([0-9]*\).*/\1/p; s/^pid=\([0-9]*\)$/\1/p' <<< "$v" | head -n 1)
+        if [ -n "$x" ] && [ "$x" -ge $((s - 120)) ]; then
+          case $v in
+            rc=*) r=${v#rc=}; r=${r%% *}; say "job $n: the body ran and ended $r on the lane ($v)" ;;
+            *) r=6; say "job $n: the body started on the lane and left no result: on record as failed" ;;
+          esac
+          echo "[chain1672] job $tag: ssh cut, the lane's record: $v" >> $D/jobs-$tag.log
+        else
+          say "job $n: the body never ran on the lane ($v): no job, started again"
+          sleep 30
+          continue
+        fi
+        ;;
+    esac
     break
   done
   if ! grep -q "job $tag starts" $D/jobs-$tag.log 2> /dev/null; then
@@ -155,10 +218,10 @@ job() { # <n> <tag> <budget> <arms>
     say "job $n: ended rc $r before the lock was taken: not on record"
     return 9
   fi
-  echo "tag=$tag arms=$4 rc=$r start=$s end=$(date +%s) last=$(tail -n 1 $D/jobs-$tag.log | cut -c1-200)" > $D/job-$n.result.tmp
+  echo "tag=$tag arms=$4${5:+ $5} rc=$r start=$s end=$(date +%s) last=$(tail -n 1 $D/jobs-$tag.log | cut -c1-200)" > $D/job-$n.result.tmp
   mv -f $D/job-$n.result.tmp $D/job-$n.result
-  say "job $n ($tag, $4) rc $r"
-  $TTP progress report result --key "d30u08-$tag" "task 1672 job $n ($4) on yyz2-d30u08 ended rc $r" > /dev/null 2>&1
+  say "job $n ($tag, $4${5:+ $5}) rc $r"
+  $TTP progress report result --key "d30u08-$tag" "task 1672 job $n ($4${5:+ $5}) on yyz2-d30u08 ended rc $r" > /dev/null 2>&1
   back
   return $r
 }
@@ -169,15 +232,25 @@ end() {
   echo "$1" > $D/DONE
   exit $2
 }
-job 1 t1672-j1 570 h
-r=$?
-[ $STOP = 0 ] || { say "stop asked: the chain ends here (a job not on record runs at the next launch)"; exit 7; }
-case $r in 0 | 7) ;; *) end "job 1 ended $r: no further job" 6 ;; esac
-job 2 t1672-j2 570 oh
+# Job 1 (t1672-j1, arm h, 17:14-17:19 EST 12-09) is on record with rc 6: his weight cache lacked files, it had the
+# device open for 56 s and timed no clip. It counts as one of the three device jobs, so two are left (RULE-1672.md,
+# addendum of 12-09): job 2 = his arm with the whole budget, ours after it when 110 s are left; job 3 = ours, then his.
+[ -e $D/job-1.result ] || { say "job 1 is not on record: this chain runs only jobs 2 and 3"; exit 3; }
+run() { # job's words; a job that never took the lock (9: nothing ran, no record) is asked again, up to 5 times
+  local k=0 r
+  while :; do
+    job "$@"
+    r=$?
+    [ $r = 9 ] && [ $STOP = 0 ] && [ $k -lt 5 ] || return $r
+    k=$((k + 1))
+    sleep 60
+  done
+}
+run 2 t1672-j2 570 ho all
 r=$?
 [ $STOP = 0 ] || { say "stop asked: the chain ends here (a job not on record runs at the next launch)"; exit 7; }
 case $r in 0 | 7) ;; *) end "job 2 ended $r: no further job" 6 ;; esac
-job 3 t1672-j3 570 ho
+run 3 t1672-j3 570 oh
 r=$?
 [ $STOP = 0 ] || { say "stop asked: the chain ends here (a job not on record runs at the next launch)"; exit 7; }
-case $r in 0 | 7) end "DONE three jobs" 0 ;; *) end "job 3 ended $r" 6 ;; esac
+case $r in 0 | 7) end "DONE jobs 2 and 3" 0 ;; *) end "job 3 ended $r" 6 ;; esac
