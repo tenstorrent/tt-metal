@@ -29,6 +29,7 @@ from models.experimental.pi0_7.tt.fused_upgate_geglu import fused_upgate_geglu, 
 from models.experimental.pi0_7.tt.fused_down import fused_down, shard_down
 from models.experimental.pi0_7.tt.fused_res_norm import fused_res_norm
 from models.experimental.pi0_7.tt import fused_mm64
+from models.experimental.pi0_7.tt.fused_pmlp import fused_gate_up_geglu, shard_gate_up
 from models.experimental.pi0_7.tt.fused_qk_norm_rope import fused_qk_norm_rope, signed_sin
 
 from models.experimental.pi0_7.reference.torch_pi07 import (
@@ -148,6 +149,9 @@ class TtPi07:
         # fused up|gate kernel just before it (both NoCs, round-robin banks), from a per-core DRAM layout
         self.fused_down = self.fused_ugg and self.ex_shard and os.environ.get("PI07_FUSED_DOWN", "1") == "1"
         self.fused_resnorm = os.environ.get("PI07_FUSED_RESNORM", "1") == "1"  # tt/fused_res_norm.py
+        # tt/fused_pmlp.py: sequence-parallel prefix gate|up + GELU-multiply in one kernel streaming the weights from DRAM
+        # (GELU-tanh and the multiply run on the pack thread's SFPU, overlapping the next block's matmul)
+        self.fused_pmlp = self.sp and os.environ.get("PI07_FUSED_PMLP", "1") == "1"
         # tt/fused_mm64.py: expert qkv of layers 1.. with its weights read into L1 by the fused_down and norm programs
         # before it; PI07_QKV_PF_FRAC of each core's tiles by fused_down, the rest by the norm
         self.fused_qkv = self.fused_down and self.fused_resnorm and os.environ.get("PI07_FUSED_QKV", "1") == "1"
@@ -255,11 +259,15 @@ class TtPi07:
             "o": self._lin(pout(w[a + "o_proj.weight"]), shard_dim=row, mem=exw("o")),
             "q_norm": self._vec(1 + w[a + "q_norm.weight"]),
             "k_norm": self._vec(1 + w[a + "k_norm.weight"]),
-            "gate": None if ada else self._lin(w[p + "mlp.gate_proj.weight"], shard_dim=col),
-            "up": None if ada else self._lin(w[p + "mlp.up_proj.weight"], shard_dim=col),
+            "gate": None if ada or self.fused_pmlp else self._lin(w[p + "mlp.gate_proj.weight"], shard_dim=col),
+            "up": None if ada or self.fused_pmlp else self._lin(w[p + "mlp.up_proj.weight"], shard_dim=col),
             "upgate": None,  # expert: set below
             "down": None,  # set below
         }
+        if not ada and self.fused_pmlp:  # pairs of (gate, up) weight columns, contiguous per pair in DRAM
+            wg, wu = w[p + "mlp.gate_proj.weight"], w[p + "mlp.up_proj.weight"]
+            L["gate_up_sh"] = shard_gate_up(wg.T.contiguous(), wu.T.contiguous(), self.device, dtype=self.w_dtype)
+            L["gate_up_n"] = wg.shape[0]
         if ada and self.fused_down:
             L["down_sd"] = shard_down(
                 pout(w[p + "mlp.down_proj.weight"]).T.contiguous(), self.device, dtype=self.w_dtype
@@ -837,6 +845,9 @@ class TtPi07:
             return self._linear(fused_upgate_geglu(x, L["upgate_sh"], memory_config=mc), L["down"], ex_mm=True)
         if L["upgate"] is not None:
             return self._linear(self._geglu(self._linear(x, L["upgate"], ex_mm=True), mc), L["down"], ex_mm=True)
+        if "gate_up_sh" in L:
+            h = fused_gate_up_geglu(x, L["gate_up_sh"], n_out=L["gate_up_n"], out_dtype=self.sp_act_dtype)
+            return self._linear(h, L["down"])
         g = self._linear(x, L["gate"], act=ttnn.UnaryOpType.GELU_TANH, ck=self.mlp_cfg)  # Gemma3: gelu_pytorch_tanh
         h = ttnn.multiply(g, self._linear(x, L["up"], ck=self.mlp_cfg), memory_config=mc, dtype=self.sp_act_dtype)
         d = self._linear(h, L["down"])

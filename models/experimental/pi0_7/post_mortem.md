@@ -1287,3 +1287,40 @@ completes at 7 us median, 9.6 us worst) and the K chunk reads taking 5-6.6 us:
 - q height-sharded by `fused_qk_norm_rope` onto each block's first core: 27.2 -> 29.1 us. Reading 16 tiles from one
   core's L1 is slower than 16 pages spread over 16 banks. Multicasting straight from the shard (no read): 30.3 us.
 So where q lives is not the lever. The K / V traffic (all 96 cores reading interleaved L1 at once) is.
+
+### 2026-12-09: Prefix gate | up + GELU kernel again, epilogue on the pack thread (16-chip 51.7 -> 51.4 ms, row 0 31.9 -> 31.6)
+
+The kernel from the "parity, not shipped" entry above, rebuilt (`tt/fused_pmlp.py`, `kernels/pmlp_*.cpp`). The new
+pieces:
+- **Weights:** each (gate column, up column) pair is one contiguous [K, 2 tiles] block in DRAM, pairs round-robin
+  over the banks (`shard_gate_up`). The reader (NCRISC, NOC0) streams it in 8-row chunks into a two-pair ring, two
+  chunks in flight.
+- **x:** 160 × 2560 is multicast once by one sender, chunk by chunk, k-major, so a block's K loop follows the
+  chunks as they land.
+- **DST:** half-sync fp32 DST, 2-row blocks of 2 × 2 tiles. The math thread only issues matmuls. The pack thread
+  runs the epilogue on the SFPU (the stock matmul's pack-thread fused activation: semaphore wait, dest offset flip,
+  SFPU, stall, pack), so it overlaps the next block's K loop.
+- **Fused epilogue** (`gelu_mul`): gelu_tanh(gate) * up in one SFPU pass, written as x · sigmoid(z) (0.5 (1 + tanh(z/2))
+  is sigmoid(z)). exp(-|z|) uses an exponent split plus a degree-4 2^f polynomial (rel err 3e-6); the reciprocal is
+  the hardware estimate plus one Newton step. It also zeroes the up tile: only gate tiles are packed, and the packer
+  clears only what it packs. With half-sync, up tiles left unzeroed corrupt the next block (first attempt: PCC 0.80).
+
+| Step (1 chip, traced; stock 193 µs) | µs | Note |
+|---|---|---|
+| full-sync DST, 4-row blocks, GELU-tanh + multiply on the math thread | 191.9 | parity again |
+| same, `gelu_tile<true>` (LUT) | 175.5 | actions PCC 0.99915 -> 0.99857: not taken |
+| same, sigmoid-form GELU on the math thread | 188.5 | as accurate as `gelu_tanh_tile` (identical error stats vs torch); SFPU dependency chains, not op count, set its cost |
+| **half-sync, epilogue on the pack thread** | **180.8** | gate·up PCC vs torch 0.99994, same as stock |
+| ring of 3 pairs, 4 chunks in flight, per-core depth by row, x chunk 8/16/40 K tiles | 191-213 | no gain or worse |
+| 3-pair cores moved to the high-y rows (they read DRAM first) | 201.7 | the low-y rows then starve further |
+
+Where the rest goes (device zones per core): the weights total 55.7 MB, about 153 µs at the 365 GB/s NOC0 rate, and the
+reads do hit it. But NOC0 DRAM reads are not fair. The y = 9-11 rows get their first pair at 5-30 µs, some y = 2-6
+cores at 100-124 µs. Those cores then receive all their pairs in the last ~50 µs and finish one pair's compute
+(~21 µs) after the last byte lands. Splitting the stream over both NoCs (397 GB/s) is the next lever.
+`PI07_FUSED_PMLP=0` restores the stock gate / up / multiply.
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip | 51.7 ms (row 0 31.9) | **51.4 ms** (row 0 31.6, denoise 19.9) | 0.99920 (new noise 0.99932) |
+| 16-chip throughput mode | 32.5 ms | 32.0 ms | |
