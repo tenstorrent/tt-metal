@@ -60,13 +60,15 @@ void kernel_main() {
     for (uint32_t i = 0; i < POSTER_REQUEST_WORDS; i++) {
         request[i] = args[11 + i];
     }
-    const uint32_t read_word_address = scratch_address + sizeof(sabi::Request);
-    auto* read_word = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(read_word_address);
+    // A NoC read lands at the same offset within a 16 B block as its source, so the landing word follows the source's
+    // low address bits (exp 09: reading `consumed`, at offset 8, into an aligned word returned `active`).
+    const uint32_t read_block_address = scratch_address + sizeof(sabi::Request);
     const auto read_remote = [&](uint64_t noc_addr) {
-        noc_async_read(noc_addr, read_word_address, sizeof(uint32_t));
+        const uint32_t landing = read_block_address + static_cast<uint32_t>(noc_addr & (sabi::NOC_ALIGNMENT - 1));
+        noc_async_read(noc_addr, landing, sizeof(uint32_t));
         noc_async_read_barrier();
         invalidate_l1_cache();
-        return *read_word;
+        return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(landing);
     };
 
     const uint64_t queue_base = get_noc_addr(service_x, service_y, channel + offsetof(sabi::Channel, queue));
