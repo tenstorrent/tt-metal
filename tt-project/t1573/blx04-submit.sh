@@ -4,6 +4,9 @@
 # (blx03-runner format: ID/TASK/TIMEOUT/WORKDIR/ENV/CMD/NEEDS) as a blx04 (g15blx04) broker job, run on blx04 itself.
 # Refuses while device work is stopped (user #360: no state/user-backup-done), unless fasth3-box-health blx04 passes,
 # while a live stream holds the box, while another FastH3 job is running or queued there, or when device-lint refuses.
+# EXABOX FIRST (correction #4346): a FastH3 device job goes to exabox through tt-project/exabox/submit.sh. This script is only
+# for a job that can run nowhere else: set FASTH3_BLX04_REASON=<why> (device-lint.sh refuses with exit 75 without it, while another
+# owner's job waits in blx04's queue, and while another FastH3 job runs or waits there). The spec carries a `blx04 reason:` line.
 # Usage: blx04-submit.sh <spec>. Prints 'job=<id>' (chain_job reads it).
 set -eo pipefail
 S=${1:?spec}; P=/home/smarton/fasth3/tt-metal/tt-project; R=$P/harness

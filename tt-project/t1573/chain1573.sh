@@ -18,6 +18,8 @@
 #   ttp detach chain1573 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1573/chain1573.sh <H>
 set -o pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1526; P=/home/smarton/fasth3/tt-metal/tt-project
+# blx04 is the last resort (correction #4346): device-lint refuses a submit without this line (coordinator update, 00:30 EST 12-09).
+export FASTH3_BLX04_REASON="FastH3's dev box in turn, one job at a time, while exabox takes no job and no yyz2 lane is READY; arms 1a and 1b of this comparison were measured on blx04."
 N=chain1573; MAXJOBS=3; CAP=${CHAIN1573_CAP:-20}; OPT=-; PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 HEAD=$(cat $R/tree-$(echo "${1:?head commit}" | cut -c1-12)/COMMIT 2>/dev/null)
 [ -n "$HEAD" ] || { echo "chain1573: no tree copy of $1 under $R (git archive of the head, with its COMMIT file)"; exit 3; }
@@ -68,7 +70,7 @@ submit() {  # the submit script, and a note the moment the broker has the job; i
     why=$(printf '%s\n' "$out" | grep -v '^$' | tail -3 | tr '\n' ' ' | cut -c1-500)
     if [ "$why" != "$(cat $D/$N.refused 2>/dev/null)" ]; then
       printf '%s' "$why" > $D/$N.refused
-      ttp note "task #1573 $A: submit of the $LABEL job refused or waiting $(now) (rc $rc): $why; the chain retries every 60 s" >> $D/$N.log 2>&1 || true
+      ttp note "task #1573 $A: submit of the $LABEL job refused or waiting $(now) (rc $rc): $why; the chain retries every 5 min" >> $D/$N.log 2>&1 || true
     fi
   fi
   return $rc
@@ -140,7 +142,7 @@ arm() {
           refused=$((refused + 1))
           [ $refused -lt 1000 ] || { say "$A.$k: the submit was refused $refused times (last rc ${src:-none}): arm stops"; AFAIL=12; return 0; }
         fi
-        t=$((t - 1)); k=$((k - 1)); sleep 60; continue
+        t=$((t - 1)); k=$((k - 1)); sleep 300; continue  # 5 min: tasks 1577, 1584 and 1586 go first (same update)
       fi
       L=; [ -z "$CHAIN_JOB_ID" ] || L=$(ls -t /var/log/tt-device-broker/*_"$CHAIN_JOB_ID".log 2>/dev/null | head -1)
       if [ "$CHAIN_JOB_STATUS" = killed ] && [ -n "$L" ] && grep -aq 'CANCELLED before it started' "$L"; then
