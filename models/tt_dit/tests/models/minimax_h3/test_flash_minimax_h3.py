@@ -462,30 +462,28 @@ def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
 
 
 @pytest.mark.parametrize(
-    ("floor_rows", "flag", "extra_flag", "links", "rows", "pair", "extra_cores"),
+    ("floor_rows", "flag", "extra_flag", "rows", "pair", "extra_cores"),
     [
         # Flash's 15 s first + last rung, 14208 rows a device, takes the CCL column's last two cores and the pair that
         # deals evenly over 112.
-        ((9728, 14208), None, None, 2, 14208, (256, 512), 2),
-        # Without them, or where the all-gather's 2 x links cores reach them, it takes the pair measured there.
-        ((9728, 14208), None, "0", 2, 14208, (192, 512), 0),
-        ((9728, 14208), None, None, 5, 14208, (192, 512), 0),
-        ((9728, 14208), "0", None, 2, 14208, (256, 512), 0),
+        ((9728, 14208), None, None, 14208, (256, 512), 2),
+        # Without them it takes the pair measured there.
+        ((9728, 14208), None, "0", 14208, (192, 512), 0),
+        ((9728, 14208), "0", None, 14208, (256, 512), 0),
         # Its 10 s rung keeps the length-keyed pair.
-        ((9728, 14208), None, None, 2, 9728, (256, 512), 0),
+        ((9728, 14208), None, None, 9728, (256, 512), 0),
         # A model without floor rungs (every model but Flash) keeps its pair at 14208 rows too.
-        ((), None, None, 2, 14208, (256, 512), 0),
+        ((), None, None, 14208, (256, 512), 0),
     ],
 )
 def test_only_a_floor_rung_takes_the_sdpa_chunk_pair_measured_there(
-    monkeypatch, floor_rows, flag, extra_flag, links, rows, pair, extra_cores
+    monkeypatch, floor_rows, flag, extra_flag, rows, pair, extra_cores
 ):
     for name, value in ((ta.FLOOR_RUNG_SDPA_CHUNKS_FLAG, flag), (ta.FLOOR_RUNG_SDPA_EXTRA_CORES_FLAG, extra_flag)):
         monkeypatch.delenv(name, raising=False)
         if value is not None:
             monkeypatch.setenv(name, value)
     attn = _one_block_transformer(monkeypatch, floor_rows).transformer_blocks[0].attn
-    attn.ccl_manager.num_links = links
     attn._ring_sdpa_program_config(rows)
     made = ttnn.SDPAProgramConfig.call_args.kwargs
     assert (made["q_chunk_size"], made["k_chunk_size"]) == pair

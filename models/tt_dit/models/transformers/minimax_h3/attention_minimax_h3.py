@@ -54,8 +54,8 @@ FLOOR_RUNG_SDPA_CHUNKS_FLAG = "MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS"
 
 # Ring SDPA chunk pair and extra worker cores at such a rung, read before the table above. At 14208 rows Q 256 has
 # 784 chunks = 7 x 112, so with two more cores each of 112 takes 7 chunks, 56 tile rows. The two are the last of the
-# CCL column, free because the all-gather takes 2 x num_links cores from its top; where it would reach them, the
-# table above applies. The chunk edges are those of the length-keyed (256, 512) pair.
+# CCL column, free because the all-gather takes 2 x num_links cores from its top. The chunk edges are those of the
+# length-keyed (256, 512) pair.
 FLOOR_RUNG_SDPA_EXTRA_CORES = {14208: (256, 512, 2)}
 FLOOR_RUNG_SDPA_EXTRA_CORES_FLAG = "MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES"
 
@@ -532,11 +532,10 @@ class MiniMaxH3Attention(Module):
                 extra = FLOOR_RUNG_SDPA_EXTRA_CORES.get(seq_local)
                 if extra and ring and os.environ.get(FLOOR_RUNG_SDPA_EXTRA_CORES_FLAG) != "0":
                     column, rows, count = self.sdpa_worker_grid[0], self.full_grid.y, extra[2]
-                    if 2 * self.ccl_manager.num_links <= rows - count:
-                        measured = extra[:2]
-                        extra_cores = ttnn.CoreRangeSet(
-                            [ttnn.CoreRange(ttnn.CoreCoord(column, rows - count), ttnn.CoreCoord(column, rows - 1))]
-                        )
+                    measured = extra[:2]
+                    extra_cores = ttnn.CoreRangeSet(
+                        [ttnn.CoreRange(ttnn.CoreCoord(column, rows - count), ttnn.CoreCoord(column, rows - 1))]
+                    )
             if measured is not None:
                 q_chunk, k_chunk = measured
             else:
