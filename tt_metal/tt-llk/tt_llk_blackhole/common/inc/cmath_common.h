@@ -122,11 +122,14 @@ inline void _configure_preserve_zero_flag_state_()
 
 // ELWADD/ELWSUB/ELWMUL need the flag clear: with it set, SrcB datums get no zero flag, so a SrcB 0.0
 // does not read as an exact zero. The ISA makes that mode UnsupportedFunctionality for these ops.
-// Written unconditionally: a Blackhole flag write needs no stall, so one store and one RMWCIB cost less than
-// checking the tracked value, whose load-use stall and branch (often mispredicted in large loops) sit on hot paths.
+// The check and the write are both inline: a Blackhole flag write needs no stall, so the write is two instructions
+// (the tracked value and one RMWCIB), and with no call on the path a hot loop keeps its registers.
 inline void _configure_elw_zero_flag_state_()
 {
-    _apply_src_zero_flag_(0);
+    if (src_zero_flag_hw != 0)
+    {
+        _apply_src_zero_flag_(0);
+    }
 }
 
 // Datacopy zero-flag, chosen by the source (SrcA) format. Default is preserve (keep) so bf16 -0.0 and
