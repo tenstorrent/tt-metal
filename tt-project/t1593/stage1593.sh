@@ -35,8 +35,15 @@ small)
   ;;
 tree)
   # another commit's Python tree beside the tip's, for jobs with T1593_TREE=tree-<12 hex>: only when the build serves it
+  # (tree <commit> <key>: a commit that another build on the box serves, build1593.sh's build-<key>, for jobs that
+  # also carry T1593_BUILD=build-<key>)
   C=$(git -C $G rev-parse --verify "${2:?commit}^{commit}"); W=$S/tree-${C:0:12}
-  git -C $B0 diff --quiet $C -- ttnn tt_metal || { echo "tree: $C changes ttnn or tt_metal against the build f1d42f712847: it needs its own build"; exit 3; }
+  if [ -n "${3:-}" ]; then
+    K=$($P/harness/bin/fasth3-build --key $C | awk 'END {print $1}')
+    [ "$K" = "$3" ] || { echo "tree: $C has the build key $K, not $3"; exit 3; }
+  else
+    git -C $B0 diff --quiet $C -- ttnn tt_metal || { echo "tree: $C changes ttnn or tt_metal against the build f1d42f712847: it needs its own build"; exit 3; }
+  fi
   if [ ! -e $W/COMMIT ]; then
     rm -rf $W.new; mkdir -p $W.new
     git -C $G archive $C models tests tt_py_test_utils_common conftest.py pytest.ini | tar -x -C $W.new
@@ -54,6 +61,17 @@ build)
     --exclude=/build_Release/CMakeFiles --exclude='__pycache__' \
     $B0/ $BOX:$T/build-f1d42f712847/
   $SSH $BOX "cd $T/build-f1d42f712847 && ls ttnn/ttnn/_ttnn.so build_Release/lib | head -3 && du -sh . | cut -f1 && touch $T/DONE-build"
+  ;;
+bin)
+  # only the box-side scripts and the tip's env file, again (rsync renames each over the old one); the inputs stay
+  mkdir -p $S/bin $S/tasks
+  cp $P/t1593/box1593.sh $P/t1593/job1593.sh $P/t1593/build1593.sh $S/bin/
+  printf '%s\n' T1593_TREE=tree-b3c81d4fdda5 T1593_BUILD=build-a29b7b89691c > $S/tasks/t1593-tip.env
+  (cd $S && sha256sum bin/box1593.sh bin/job1593.sh bin/build1593.sh tasks/t1593-tip.env > $S/SHA256SUMS.bin)
+  "${RS[@]}" $S/bin/box1593.sh $S/bin/job1593.sh $S/bin/build1593.sh $BOX:$T/bin/
+  "${RS[@]}" $S/tasks/t1593-tip.env $BOX:$T/tasks/
+  "${RS[@]}" $S/SHA256SUMS.bin $BOX:$T/
+  $SSH $BOX "cd $T && sha256sum -c --quiet SHA256SUMS.bin && bash -n bin/job1593.sh && bash -n bin/build1593.sh && echo BIN_OK"
   ;;
 weights)
   # Flash and the base parts a Flash clip loads: fetched on the box from public Hugging Face, checked against blx04's lists

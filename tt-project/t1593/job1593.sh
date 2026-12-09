@@ -48,9 +48,16 @@ if [ -n "$MORE" ]; then
   [ -f $T/tasks/$MORE ] || { say "missing: tasks/$MORE"; exit 3; }
   while IFS= read -r l; do case $l in [A-Z]*=*) EXTRA+=("$l") ;; esac; done < $T/tasks/$MORE
 fi
-# another staged tree of the same build (stage1593.sh tree <commit>): a line T1593_TREE=tree-<12 hex> in the tasks/ file
-for l in "${EXTRA[@]}"; do case $l in T1593_TREE=tree-[0-9a-f]*) W=$T/${l#T1593_TREE=} ;; esac; done
-[ -s $W/COMMIT ] || { say "no staged tree $W"; exit 3; }
+# another staged tree of the same build (stage1593.sh tree <commit>): a line T1593_TREE=tree-<12 hex> in the tasks/ file.
+# another build on the box (build1593.sh; marker DONE-build-<key>): a line T1593_BUILD=build-<12 hex key>, with a tree
+# of a commit that build serves (stage1593.sh tree <commit> <key>)
+DB=DONE-build
+for l in "${EXTRA[@]}"; do case $l in
+  T1593_TREE=tree-[0-9a-f]*) W=$T/${l#T1593_TREE=} ;;
+  T1593_BUILD=build-[0-9a-f]*) B=$T/${l#T1593_BUILD=}; DB=DONE-${l#T1593_BUILD=} ;;
+esac; done
+[[ ${W##*/} =~ ^tree-[0-9a-f]{12}$ ]] && [ -s $W/COMMIT ] || { say "no staged tree $W"; exit 3; }
+[[ ${B##*/} =~ ^build-[0-9a-f]{12}$ ]] && [ -e $T/$DB ] && [ -s $B/ttnn/ttnn/_ttnn.so ] || { say "no finished build $B"; exit 3; }
 J=$T/jobs/$JOB; ROOT=$O/$LABEL
 mkdir -p $J $ROOT $T/home $T/tmp/job $T/cache/jit $T/cache/dit || exit 3
 exec 9> $T/job.lock
@@ -66,7 +73,7 @@ cp $T/in/drive_flash.py $DRV || exit 3
 cd $O || exit 3
 rm -f $ROOT/stopped $ROOT/done
 left=$((DL - $(date +%s)))
-say "start $JOB: label $LABEL, plan $PLAN, $left s to the deadline, tree $(cut -c1-12 $W/COMMIT), load $(cut -d' ' -f1 /proc/loadavg)"
+say "start $JOB: label $LABEL, plan $PLAN, $left s to the deadline, tree $(cut -c1-12 $W/COMMIT), ${B##*/}, load $(cut -d' ' -f1 /proc/loadavg)"
 trap 'true' TERM HUP INT
 # TT_METAL_KERNEL_PATH: the build copy has no models/; the tree's own kernels (models/tt_dit/.../kernels/*.cpp) are in $W
 env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \

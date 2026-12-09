@@ -69,12 +69,38 @@ coordinator, 00:55 EST): soak stopped 00:38 EST, 32 of 32 chips read 00:40 EST, 
   itself when it ends (24 tries of 5 min if the lock answers busy). Run 6048 handed off `waiting` on
   `ttp detach --check tt-project/state/runs/6048/ready1593.rc`.
 
+## State (03:02 EST 12-09, run 6098)
+- Proof done: BYTES_EQUAL. Job p1-072602 (tree ba296b215de6): noise, latent 9e4ba95f7a2ecf18, frames 0b9816e082610250,
+  audio b0a8bb3af139fae6 all equal to blx04 job 366. Seconds: yyz2-c21u08 encoder 0.44, denoise 13.33 (2.204 a forward),
+  VAE 1.3, call 15.351 s at load 40.4; blx04 1.45, 13.99 (2.234), 1.43, call 17.186 s at load 44.8. The box's row was
+  read at load over 16: owed again (task 1542's render on CPUs 40-63 and spilled check shards keep it at 33-40).
+- Chain rc 0 at 02:38:11 EST, follower READY_OK 11042c23509e982f: READY is on the box since 02:38 EST. Weights all in
+  and sha256-equal (Flash 9 files 26 G; base H3 parts 45 files 73 G; base transformer 16 files 62 G; two adapters 4 G).
+- Posted in run 6098: `update:` (ack of the 02:18 EST update), `WEIGHTS:`, `ttp obligation progress o634`, `READY:`
+  (answers the 02:46 EST update). Not yet: `ttp obligation receipt o634`.
+- 02:18 EST update (a build of the ltx-rt tip on the box): tip b3c81d4fdda5 (test-only on top of a29b7b89691c), build
+  key a29b7b89691c. New scripts: build1593.sh (box side: start/status/check/stop; compile at nice 19, idle io, 8 jobs,
+  CPUs 32-39), tip1593.sh (blx04 side chain), job1593.sh takes `T1593_BUILD=build-<key>` beside `T1593_TREE`,
+  stage1593.sh `tree <commit> <key>` and `bin` (sends the box-side scripts and tasks/t1593-tip.env).
+- Route decided (a deviation from the update's literal "rebuild on the box", noted): first the copy of blx04's build of
+  the same key (/home/smarton/fasth3/data/builds/a29b7b89691c, another task's, read only; at [1458/1687] at 02:58 EST),
+  the route the proof clip proved byte-equal; the compile on the box only if that build fails or its copy does not
+  import (tip1593.sh then adds the ledger entry for it).
+- tip1593.sh: build in -> `stage1593.sh tree <tip> <key>` -> import check -> check clip label flashon-c21t with
+  tasks/t1593-tip.env under `ttp lock yyz2-c21u08` -> cmp1593.py against the proof record -> READY = READY.base + the
+  builds block, `READY:` note. Exit 0 READY amended (TIP_DONE); 8 = tip clip bytes differ from the proof clip
+  (/home/smarton/fasth3/data/t1593/CMP-tip.txt; READY keeps the interim block; a blx04 twin at the tip is then owed);
+  3-7 = failed step, named in its log. Logs: data/t1593/chain/tip-*.log and t*.log.
+- Write area unchanged: tt-project/t1593, /home/smarton/fasth3/data/t1593, the lane folder on the box, /tmp/t1593-*.
+  Nothing under task 1526's outputs was changed (its twin record is only read).
+
 ## Next steps, in order
-1. Read chain1593.rc / ready1593.rc and their logs in the run folder that started them (run 6048; more1593 in run 6023).
-2. READY_OK: check the READY file on the box, `ttp obligation receipt o634 "<evidence>"`, hand off done. If the box's load at
-   the proof clip was over 16 (task 1542's CPU render runs there), the seconds row is to be taken again: one more proof job
-   with a new label when the load is 16 or under, or say plainly that it is owed.
-3. BYTES_DIFFER: PSNR and the first stage that differs (noise -> latent -> frames; t1584 NOTES line 52 on), ROWS note, no READY.
-4. Chain rc 4 or 5: read the last chain log; exit 4 of a job = fewer than 32 chips: one note to Quad with the read, a ROWS
-   line, no reset. Exit 75 kept for 2 h: the lock or the chips are held by another: read `ttp machines activity yyz2-c21u08`.
-5. more1593 rc 0: `WEIGHTS:` note (hyperflow-8step, lightx2v on yyz2-c21u08); SHA_BAD: fetch that file again.
+1. If not yet done in run 6098: `tt-project/t1593/stage1593.sh bin` (BIN_OK), `cp data/t1593/READY data/t1593/READY.base`,
+   interim builds block appended to READY and sent to the box, then from the project root
+   `ttp detach tip1593 --idle-ok "waits on a build and on yyz2-c21u08 jobs" -- tt-project/t1593/tip1593.sh`.
+2. Read tip1593.rc and tip1593.log in the run folder that started it (run 6098).
+   rc 0: check the READY file on the box, hand off done. rc 8: say the tip clip differs, read CMP-tip.txt for the first
+   stage that differs, follow-up for a blx04 twin at the tip. Other rc: the log's TIP_FAIL line names the step.
+3. `ttp obligation receipt o634 "<evidence>"` (READY on the box, bytes equal, READY note 11042c23509e982f; whether task
+   1573's device job ran on the lane: `ls $T/jobs/t1573-*`).
+4. Seconds row at load 16 or under: owed while task 1542's render runs on the box; a follow-up.
