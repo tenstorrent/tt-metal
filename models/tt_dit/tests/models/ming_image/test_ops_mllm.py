@@ -31,9 +31,10 @@ from models.tt_dit.utils import tensor as tensor_utils
 from models.tt_dit.utils.check import assert_quality
 from models.tt_dit.utils.test import line_params
 
-RUN = Path("/data/losullivan/dit-runs/ming-image/ming-image-20261207-222550")
-MING_CODE = Path(os.environ.get("MING_CODE", RUN / "Ming-Image"))
-MING_WEIGHTS = Path(os.environ.get("MING_WEIGHTS", RUN / "weights/Ming-Image-0.2-Design"))
+# MING_CODE: a checkout of https://github.com/inclusionAI/Ming-Image (reference code, required).
+# MING_WEIGHTS: the inclusionAI/Ming-Image-0.2-Design checkpoint (optional: random weights otherwise).
+MING_CODE = Path(os.environ.get("MING_CODE", "Ming-Image"))
+MING_WEIGHTS = Path(os.environ.get("MING_WEIGHTS", "Ming-Image-0.2-Design"))
 
 HIDDEN = 2048
 NUM_HEADS = 16
