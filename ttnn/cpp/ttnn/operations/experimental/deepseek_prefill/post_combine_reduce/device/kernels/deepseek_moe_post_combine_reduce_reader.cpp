@@ -32,6 +32,15 @@ constexpr uint32_t row_index_aligned_page_size = get_compile_time_arg_val(ri_off
 constexpr uint32_t table_rows = get_compile_time_arg_val(ri_off + 3);
 constexpr auto row_index_accessor_args = TensorAccessorArgs<ri_off + 4>();
 constexpr uint32_t cb_row_index_id = tt::CBIndex::c_5;
+// Dispatch-table skip: non-local slots are never read.
+constexpr uint32_t dt_off = row_index_accessor_args.next_compile_time_args_offset();
+constexpr bool use_dispatch_table_skip = get_compile_time_arg_val(dt_off) != 0;
+constexpr uint32_t dispatch_table_num_pages = get_compile_time_arg_val(dt_off + 1);
+constexpr auto dispatch_table_accessor_args = TensorAccessorArgs<dt_off + 2>();
+constexpr auto indices_accessor_args =
+    TensorAccessorArgs<dispatch_table_accessor_args.next_compile_time_args_offset()>();
+constexpr uint32_t cb_dispatch_table_id = tt::CBIndex::c_2;
+constexpr uint32_t cb_indices_id = tt::CBIndex::c_3;
 // The zero-once above covers a single c_0 slot, so the factory does not batch row-indexed reads.
 static_assert(!row_indexed || experts_per_batch == 1);
 
@@ -43,6 +52,7 @@ void kernel_main() {
     uint32_t num_chunks = get_arg_val<uint32_t>(2);
     // Byte offset of this core's emb slice within a combine row (0 when the factory does not slice emb_dim).
     const uint32_t slice_offset_bytes = get_arg_val<uint32_t>(3);
+    constexpr uint32_t dispatch_table_arg = row_indexed ? 5 : 4;
 
     Noc noc;
     CircularBuffer cb_combine_input(cb_combine_input_id);
@@ -60,7 +70,47 @@ void kernel_main() {
         noc.write_zeros_l1_barrier();
     }
 
+    CircularBuffer cb_dispatch_table(cb_dispatch_table_id);
+    CircularBuffer cb_indices(cb_indices_id);
+    const uint32_t indices_page_size = indices_accessor_args.get_aligned_page_size();
+    uint32_t dispatch_table_l1 = 0;
+    uint32_t indices_l1 = 0;
+    if constexpr (use_dispatch_table_skip) {
+        // Read once; compute reads it too.
+        const auto dispatch_table_addrg =
+            TensorAccessor(dispatch_table_accessor_args, get_arg_val<uint32_t>(dispatch_table_arg));
+        const uint32_t dispatch_table_page_size = dispatch_table_accessor_args.get_aligned_page_size();
+        cb_dispatch_table.reserve_back(dispatch_table_num_pages);
+        dispatch_table_l1 = cb_dispatch_table.get_write_ptr();
+        for (uint32_t i = 0; i < dispatch_table_num_pages; i++) {
+            noc.async_read(
+                dispatch_table_addrg,
+                cb_dispatch_table,
+                dispatch_table_page_size,
+                {.page_id = i},
+                {.offset_bytes = i * dispatch_table_page_size});
+        }
+        noc.async_read_barrier();
+        cb_dispatch_table.push_back(dispatch_table_num_pages);
+    }
+
     for (uint32_t chunk = 0; chunk < num_chunks; ++chunk) {
+        if constexpr (use_dispatch_table_skip) {
+            const auto indices_addrg =
+                TensorAccessor(indices_accessor_args, get_arg_val<uint32_t>(dispatch_table_arg + 1));
+            cb_indices.reserve_back(TOKENS_PER_CHUNK);
+            indices_l1 = cb_indices.get_write_ptr();
+            for (uint32_t i = 0; i < TOKENS_PER_CHUNK; i++) {
+                noc.async_read(
+                    indices_addrg,
+                    cb_indices,
+                    indices_page_size,
+                    {.page_id = token_start_idx + i},
+                    {.offset_bytes = i * indices_page_size});
+            }
+            noc.async_read_barrier();
+            cb_indices.push_back(TOKENS_PER_CHUNK);
+        }
         if constexpr (row_indexed) {
             const auto row_index_addrg =
                 TensorAccessor(row_index_accessor_args, get_arg_val<uint32_t>(4), row_index_aligned_page_size);
@@ -81,6 +131,14 @@ void kernel_main() {
                 cb_combine_input.reserve_back(experts_per_batch * emb_dim_cb_tiles);
                 for (uint32_t e = 0; e < experts_per_batch; ++e) {
                     const uint32_t expert_idx = expert_base + e;
+                    if constexpr (use_dispatch_table_skip) {
+                        const uint16_t expert_id = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(
+                            indices_l1 + token_idx * indices_page_size)[expert_idx];
+                        // Compute skips or zero-fills this slot.
+                        if (reinterpret_cast<volatile tt_l1_ptr int32_t*>(dispatch_table_l1)[expert_id] == -1) {
+                            continue;
+                        }
+                    }
                     uint32_t expert_page_idx = global_token_idx * num_experts + expert_idx;
                     if constexpr (row_indexed) {
                         expert_page_idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(

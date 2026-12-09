@@ -9,79 +9,38 @@
 #include "api/core_local_mem.h"
 
 constexpr uint32_t cb_weights_id = tt::CBIndex::c_1;
-constexpr uint32_t cb_dispatch_table_id = tt::CBIndex::c_2;
-constexpr uint32_t cb_indices_id = tt::CBIndex::c_3;
 constexpr uint32_t cb_output_id = tt::CBIndex::c_16;
 
-// Fixed CT arg layout for both paths. The dispatch_table / indices metadata
-// and accessor args are always emitted by the program factory; when the
-// GPT-OSS (weight==0) path is selected, the metadata values are zero and
-// the corresponding TensorAccessorArgs reuse the weight tensor's layout so
-// the CT arg vector has a deterministic size. use_dispatch_table_skip is
-// appended last to guard the runtime code paths that would consult the
-// unused slots.
 constexpr uint32_t num_experts = get_compile_time_arg_val(0);
 constexpr uint32_t emb_dim_cb_tiles = get_compile_time_arg_val(1);
 constexpr uint32_t emb_dim_out_tiles = get_compile_time_arg_val(2);
-constexpr uint32_t dispatch_table_num_pages = get_compile_time_arg_val(3);
-constexpr uint32_t dispatch_table_page_size = get_compile_time_arg_val(4);
-constexpr uint32_t dispatch_table_aligned_page_size = get_compile_time_arg_val(5);
-constexpr uint32_t indices_page_size = get_compile_time_arg_val(6);
-constexpr uint32_t indices_aligned_page_size = get_compile_time_arg_val(7);
 
-constexpr auto weight_accessor_args = TensorAccessorArgs<8>();
+constexpr auto weight_accessor_args = TensorAccessorArgs<3>();
 constexpr auto output_accessor_args = TensorAccessorArgs<weight_accessor_args.next_compile_time_args_offset()>();
-constexpr auto dispatch_table_accessor_args =
-    TensorAccessorArgs<output_accessor_args.next_compile_time_args_offset()>();
-constexpr auto indices_accessor_args =
-    TensorAccessorArgs<dispatch_table_accessor_args.next_compile_time_args_offset()>();
-constexpr bool use_dispatch_table_skip =
-    get_compile_time_arg_val(indices_accessor_args.next_compile_time_args_offset()) != 0;
 // Per-token weights ([..., num_experts]): a page holds one token's weights; a chunk's 32 pages are read once into
 // cb_wtok and each weight is copied into its cb_weights tile by this RISC, instead of one DRAM read per weight.
-constexpr bool weights_per_token =
-    get_compile_time_arg_val(indices_accessor_args.next_compile_time_args_offset() + 1) != 0;
+constexpr bool weights_per_token = get_compile_time_arg_val(output_accessor_args.next_compile_time_args_offset()) != 0;
 constexpr uint32_t weights_aligned_page_size =
-    get_compile_time_arg_val(indices_accessor_args.next_compile_time_args_offset() + 2);
+    get_compile_time_arg_val(output_accessor_args.next_compile_time_args_offset() + 1);
 constexpr uint32_t cb_wtok_id = tt::CBIndex::c_4;
 // Weights read per NoC barrier: num_experts (all of a token's weights at once) when the factory sized
 // c_1 for two tokens of them, else 1 (c_1 holds a single tile). Always divides num_experts.
 constexpr uint32_t weights_per_batch =
-    get_compile_time_arg_val(indices_accessor_args.next_compile_time_args_offset() + 3);
+    get_compile_time_arg_val(output_accessor_args.next_compile_time_args_offset() + 2);
 // Output tiles this core writes per 32-token block: its emb slice. emb_dim_out_tiles is the output row stride.
-constexpr uint32_t slice_out_tiles = get_compile_time_arg_val(indices_accessor_args.next_compile_time_args_offset() + 4);
+constexpr uint32_t slice_out_tiles = get_compile_time_arg_val(output_accessor_args.next_compile_time_args_offset() + 3);
 
 constexpr uint32_t TOKENS_PER_CHUNK = 32;
 
 void kernel_main() {
-    // Runtime arg layout: weight_addr, output_addr,
-    //   (if dispatch_table_skip: dispatch_table_addr, indices_addr),
-    //   token_start_idx, num_chunks, out_col_tile_offset.
     uint32_t weight_addr = get_arg_val<uint32_t>(0);
     uint32_t output_addr = get_arg_val<uint32_t>(1);
-    uint32_t dispatch_table_addr;
-    uint32_t indices_addr;
-    uint32_t token_start_idx;
-    uint32_t num_chunks;
-    uint32_t out_col_tile_offset;
-    if constexpr (use_dispatch_table_skip) {
-        dispatch_table_addr = get_arg_val<uint32_t>(2);
-        indices_addr = get_arg_val<uint32_t>(3);
-        token_start_idx = get_arg_val<uint32_t>(4);
-        num_chunks = get_arg_val<uint32_t>(5);
-        out_col_tile_offset = get_arg_val<uint32_t>(6);
-    } else {
-        dispatch_table_addr = 0;
-        indices_addr = 0;
-        token_start_idx = get_arg_val<uint32_t>(2);
-        num_chunks = get_arg_val<uint32_t>(3);
-        out_col_tile_offset = get_arg_val<uint32_t>(4);
-    }
+    uint32_t token_start_idx = get_arg_val<uint32_t>(2);
+    uint32_t num_chunks = get_arg_val<uint32_t>(3);
+    uint32_t out_col_tile_offset = get_arg_val<uint32_t>(4);
 
     Noc noc;
     CircularBuffer cb_weights(cb_weights_id);
-    CircularBuffer cb_dispatch_table(cb_dispatch_table_id);
-    CircularBuffer cb_indices(cb_indices_id);
     CircularBuffer cb_output(cb_output_id);
 
     const uint32_t weight_tile_size = cb_weights.get_tile_size();
@@ -96,45 +55,9 @@ void kernel_main() {
     }
     const auto output_addrg = TensorAccessor(output_accessor_args, output_addr);
 
-    if constexpr (use_dispatch_table_skip) {
-        const auto dispatch_table_addrg =
-            TensorAccessor(dispatch_table_accessor_args, dispatch_table_addr, dispatch_table_page_size);
-
-        // Pre-load dispatch table into CB (c_2) — read once, used by compute for all chunks
-        cb_dispatch_table.reserve_back(dispatch_table_num_pages);
-        for (uint32_t i = 0; i < dispatch_table_num_pages; i++) {
-            noc.async_read(
-                dispatch_table_addrg,
-                cb_dispatch_table,
-                dispatch_table_aligned_page_size,
-                {.page_id = i},
-                {.offset_bytes = i * dispatch_table_aligned_page_size});
-        }
-        noc.async_read_barrier();
-        cb_dispatch_table.push_back(dispatch_table_num_pages);
-    }
-
     constexpr uint32_t cb_output_tiles = emb_dim_cb_tiles * TOKENS_PER_CHUNK;
 
     for (uint32_t chunk = 0; chunk < num_chunks; ++chunk) {
-        // Load indices for this chunk into CB (c_3) — one chunk at a time to save L1
-        if constexpr (use_dispatch_table_skip) {
-            const auto indices_addrg = TensorAccessor(indices_accessor_args, indices_addr, indices_page_size);
-            cb_indices.reserve_back(TOKENS_PER_CHUNK);
-            for (uint32_t i = 0; i < TOKENS_PER_CHUNK; i++) {
-                noc.async_read(
-                    indices_addrg,
-                    cb_indices,
-                    indices_aligned_page_size,
-                    {.page_id = token_start_idx + i},
-                    {.offset_bytes = i * indices_aligned_page_size});
-            }
-            noc.async_read_barrier();
-            // Indices stay as uint16 in the CB — the compute kernel reads them
-            // directly via read_tile_value_uint16.
-            cb_indices.push_back(TOKENS_PER_CHUNK);
-        }
-
         if constexpr (weights_per_token) {
             for (uint32_t i = 0; i < TOKENS_PER_CHUNK; ++i) {
                 noc.async_read(

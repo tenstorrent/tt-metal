@@ -15,7 +15,6 @@ namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce 
 namespace {
 
 uint32_t get_num_pages(const ttnn::Tensor& tensor) { return (uint32_t)tensor.mesh_buffer().num_pages(); }
-uint32_t get_page_size(const ttnn::Tensor& tensor) { return (uint32_t)tensor.mesh_buffer().page_size(); }
 uint32_t get_aligned_page_size(const ttnn::Tensor& tensor) {
     return (uint32_t)tensor.mesh_buffer().aligned_page_size();
 }
@@ -178,9 +177,7 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     // c_2 / c_3 CBs (dispatch table, indices) are only allocated when the
     // DeepSeek skip path is in use; the GPT-OSS path does not touch them.
     uint32_t dispatch_table_num_pages = 0;
-    uint32_t dispatch_table_page_size_val = 0;
     uint32_t dispatch_table_aligned_page_size = 0;
-    uint32_t indices_page_size_val = 0;
     uint32_t indices_aligned_page_size = 0;
     uint32_t indices_pages_per_core = 0;
 
@@ -192,9 +189,8 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
         tt::DataFormat dispatch_table_cb_data_format =
             tt::tt_metal::datatype_to_dataformat_converter(expert_dispatch_table.dtype());
 
-        // c_2: Dispatch table scratch — loaded once by writer, read by compute.
+        // c_2: Dispatch table scratch — loaded once by reader, read by compute.
         dispatch_table_num_pages = get_num_pages(expert_dispatch_table);
-        dispatch_table_page_size_val = get_page_size(expert_dispatch_table);
         dispatch_table_aligned_page_size = get_aligned_page_size(expert_dispatch_table);
         uint32_t dispatch_table_cb_size = dispatch_table_num_pages * dispatch_table_aligned_page_size;
         desc.cbs.push_back(tt::tt_metal::CBDescriptor{
@@ -208,7 +204,6 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
         });
 
         // c_3: Indices scratch — loaded one chunk at a time (reused per chunk).
-        indices_page_size_val = get_page_size(indices);
         indices_aligned_page_size = get_aligned_page_size(indices);
         indices_pages_per_core = TOKENS_PER_CHUNK;
         uint32_t indices_cb_size = indices_pages_per_core * indices_aligned_page_size;
@@ -282,7 +277,6 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     auto* dispatch_table_buffer = use_dispatch_table_skip ? dispatch_table_opt->buffer() : nullptr;
 
     // Reader compile-time args: num_experts, emb_dim_cb_tiles, emb_dim_bytes, experts_per_batch, combine accessor.
-    // Reader does not need to know about expert-skip; that logic lives in compute + writer.
     std::vector<uint32_t> reader_compile_time_args = {
         num_experts,
         slice_cb_tiles,
@@ -297,6 +291,13 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     reader_compile_time_args.push_back(row_index_aligned_page_size);
     reader_compile_time_args.push_back(row_indexed ? static_cast<uint32_t>(combine_output.padded_shape()[0]) : 0);
     tt::tt_metal::TensorAccessorArgs(row_index_buffer).append_to(reader_compile_time_args);
+    // Dispatch-table skip: flag, table pages, two accessors.
+    reader_compile_time_args.push_back(static_cast<uint32_t>(use_dispatch_table_skip ? 1 : 0));
+    reader_compile_time_args.push_back(dispatch_table_num_pages);
+    tt::tt_metal::TensorAccessorArgs(use_dispatch_table_skip ? dispatch_table_buffer : combine_buffer)
+        .append_to(reader_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(use_dispatch_table_skip ? indices_buffer : combine_buffer)
+        .append_to(reader_compile_time_args);
 
     // Compute compile-time args. The skip-mode toggle is appended last so the
     // DeepSeek-only arg (dispatch_table page count) retains a stable position
@@ -308,28 +309,13 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
         static_cast<uint32_t>(use_dispatch_table_skip ? 1 : 0),
     };
 
-    // Writer compile-time args use a fixed layout across both paths. In the
-    // GPT-OSS path the dispatch_table / indices metadata slots carry zeros and
-    // the dispatch_table_accessor_args / indices_accessor_args slots reuse the
-    // weight tensor's TensorAccessorArgs as an always-valid placeholder; the
-    // kernel guards every use of them with `if constexpr (use_dispatch_table_skip)`.
     std::vector<uint32_t> writer_compile_time_args = {
         num_experts,
         slice_cb_tiles,
         emb_dim_out_tiles,
-        dispatch_table_num_pages,
-        dispatch_table_page_size_val,
-        dispatch_table_aligned_page_size,
-        indices_page_size_val,
-        indices_aligned_page_size,
     };
     tt::tt_metal::TensorAccessorArgs(weight_buffer).append_to(writer_compile_time_args);
     tt::tt_metal::TensorAccessorArgs(output_buffer).append_to(writer_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(use_dispatch_table_skip ? dispatch_table_buffer : weight_buffer)
-        .append_to(writer_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(use_dispatch_table_skip ? indices_buffer : weight_buffer)
-        .append_to(writer_compile_time_args);
-    writer_compile_time_args.push_back(static_cast<uint32_t>(use_dispatch_table_skip ? 1 : 0));
     writer_compile_time_args.push_back(static_cast<uint32_t>(weights_per_token ? 1 : 0));
     writer_compile_time_args.push_back(weights_aligned_page_size);
     writer_compile_time_args.push_back(weights_per_batch);
@@ -382,7 +368,8 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
         }
         const uint32_t chunks_this_core = base_chunks_per_core + (i_in_slice < extra_chunks ? 1 : 0);
 
-        // Reader RT args: [combine_buffer*, token_start, chunks_this_core, slice_offset_bytes(, row_index_buffer*)].
+        // Reader RT args: [combine_buffer*, token_start, chunks_this_core, slice_offset_bytes(, row_index_buffer*)
+        // (, dispatch_table_buffer*, indices_buffer*)].
         // Push the buffer pointer first so the framework records a BufferBinding
         // for the cache-hit fast path.
         tt::tt_metal::KernelDescriptor::RTArgList reader_rt_args;
@@ -393,6 +380,10 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
         if (row_indexed) {
             reader_rt_args.push_back(row_index_buffer);
         }
+        if (use_dispatch_table_skip) {
+            reader_rt_args.push_back(dispatch_table_buffer);
+            reader_rt_args.push_back(indices_buffer);
+        }
         reader_kernel_desc.emplace_runtime_args(core, reader_rt_args);
 
         // Compute RT args (no Buffer*).
@@ -401,17 +392,11 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
         compute_rt_args.push_back(chunks_this_core);
         compute_kernel_desc.emplace_runtime_args(core, compute_rt_args);
 
-        // Writer runtime args: weight_addr, output_addr,
-        //   (deepseek only: dispatch_table_addr, indices_addr),
-        //   token_start, chunks_this_core.  All buffer addresses are pushed as
-        //   Buffer* so the framework records bindings for the fast path.
+        // Writer runtime args: weight_addr, output_addr, token_start, chunks_this_core.  All buffer
+        //   addresses are pushed as Buffer* so the framework records bindings for the fast path.
         tt::tt_metal::KernelDescriptor::RTArgList writer_rt_args;
         writer_rt_args.push_back(weight_buffer);
         writer_rt_args.push_back(output_buffer);
-        if (use_dispatch_table_skip) {
-            writer_rt_args.push_back(dispatch_table_buffer);
-            writer_rt_args.push_back(indices_buffer);
-        }
         writer_rt_args.push_back(token_start);
         writer_rt_args.push_back(chunks_this_core);
         writer_rt_args.push_back(slice * slice_out_tiles);
