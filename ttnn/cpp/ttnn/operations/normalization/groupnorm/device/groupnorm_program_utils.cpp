@@ -9,7 +9,7 @@
 #include <limits>
 #include <algorithm>
 
-#include <tt-metalium/tt_backend_api_types.hpp>  // tt::DataFormat, tt::tile_size
+#include <tt-metalium/data_formats/data_format.hpp>  // tt::DataFormat, tt::tile_size
 #include <ttnn/tensor/types.hpp>                 // tt::tt_metal::datatype_to_dataformat_converter
 
 namespace ttnn::prim {
@@ -368,7 +368,10 @@ uint32_t GroupNormShardedStaticCbSizes::total(const GroupNormShardedCbFlags& fla
     if (!flags.use_welford) {
         t += single_tile_size;  // c_10 ex_external
     }
-    t += ex_global_CB_size;  // c_9/c_15
+    t += ex_global_CB_size;  // c_15 (c_9 aliases it under Welford)
+    if (!flags.use_welford) {
+        t += single_tile_size;  // c_9 ex, its own tile
+    }
     t += ex2pe_CB_size;      // c_17
     t += scalar_tile_size;   // c_26 ones
     if (flags.pad_correction_active) {

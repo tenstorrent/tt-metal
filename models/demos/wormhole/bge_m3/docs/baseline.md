@@ -17,7 +17,7 @@ Per-op device time, per batch:
 ```
 TT_VISIBLE_DEVICES=0 TT_METAL_DEVICE_PROFILER=1 python -m tracy -p -r \
   --no-runtime-analysis -v -m pytest \
-  "models/demos/wormhole/bge_m3/tests/perf/tracy_perf.py::test_bge_m3_tracy_perf[device_params0-batch1]" -sv
+  "models/demos/wormhole/bge_m3/tests/perf/tracy_perf.py::test_bge_m3_tracy_perf[device_params0-batch1-nomask]" -sv
 ```
 
 Name the exact test id. `-k "batch1"` also selects `batch16`, and the two runs
