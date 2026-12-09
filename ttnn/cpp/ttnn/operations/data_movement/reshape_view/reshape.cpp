@@ -762,6 +762,7 @@ ttnn::Tensor reshape_dispatch(
     // reshape path below instead of being silently dropped. Compared functionally rather than with
     // operator== for the provenance reason above: a caller that passes the tensor's own config back,
     // or one built from an equivalent NdShardSpec, still takes this view.
+    // A layout-only sharded request derives the shard spec for the result shape, so it cannot take the view path.
     bool this_is_view =
         (tensor_shape_last_dim == shape_last_dim) && (mem_config.is_sharded() == tensor.memory_config().is_sharded()) &&
         (mem_config.is_l1() == tensor.memory_config().is_l1()) &&

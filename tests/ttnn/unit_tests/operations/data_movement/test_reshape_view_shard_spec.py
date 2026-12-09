@@ -33,10 +33,21 @@ IN_MEM_CONFIG = ttnn.MemoryConfig(
     ttnn.types.BufferType.L1,
     ttnn.ShardSpec(IN_GRID, (32, 64), ttnn.ShardOrientation.ROW_MAJOR),
 )
-OUT_MEM_CONFIG = ttnn.MemoryConfig(
+WIDTH_OUT_MEM_CONFIG = ttnn.MemoryConfig(
     ttnn.types.TensorMemoryLayout.WIDTH_SHARDED,
     ttnn.types.BufferType.L1,
     ttnn.ShardSpec(OUT_GRID, (64, 32), ttnn.ShardOrientation.ROW_MAJOR),
+)
+
+
+BLOCK_OUT_MEM_CONFIG = ttnn.MemoryConfig(
+    ttnn.types.TensorMemoryLayout.BLOCK_SHARDED,
+    ttnn.types.BufferType.L1,
+    ttnn.ShardSpec(
+        ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))]),
+        (32, 32),
+        ttnn.ShardOrientation.ROW_MAJOR,
+    ),
 )
 
 
@@ -56,30 +67,25 @@ def _shard_spec_summary(tensor):
     )
 
 
-def test_reshape_to_view_shape_honours_requested_shard_spec(device):
+@pytest.mark.parametrize(
+    "layout,out_mem_config",
+    [
+        (ttnn.TILE_LAYOUT, WIDTH_OUT_MEM_CONFIG),
+        (ttnn.ROW_MAJOR_LAYOUT, WIDTH_OUT_MEM_CONFIG),
+        (ttnn.TILE_LAYOUT, BLOCK_OUT_MEM_CONFIG),
+    ],
+    ids=["tile-width", "row-major-width", "tile-block"],
+)
+def test_reshape_to_view_shape_honours_requested_shard_spec(device, layout, out_mem_config):
     """The returned tensor must carry the requested shard spec, not the input's."""
     torch.manual_seed(0)
     source = torch.randn(IN_SHAPE, dtype=torch.bfloat16)
-    x = ttnn.from_torch(source, dtype=DTYPE, layout=ttnn.TILE_LAYOUT, device=device, memory_config=IN_MEM_CONFIG)
-    assert _shard_spec_summary(x) == (
-        ttnn.types.TensorMemoryLayout.HEIGHT_SHARDED,
-        2,
-        (32, 64),
-        ttnn.ShardOrientation.ROW_MAJOR,
-        (0, 0),
-        (0, 1),
-    )
+    x = ttnn.from_torch(source, dtype=DTYPE, layout=layout, device=device, memory_config=IN_MEM_CONFIG)
+    assert x.memory_config() == IN_MEM_CONFIG
 
-    out = ttnn.reshape(x, OUT_SHAPE, memory_config=OUT_MEM_CONFIG)
+    out = ttnn.reshape(x, OUT_SHAPE, memory_config=out_mem_config)
 
-    assert _shard_spec_summary(out) == (
-        ttnn.types.TensorMemoryLayout.WIDTH_SHARDED,
-        2,
-        (64, 32),
-        ttnn.ShardOrientation.ROW_MAJOR,
-        (0, 0),
-        (1, 0),
-    )
+    assert out.memory_config() == out_mem_config
     assert list(out.shape) == list(OUT_SHAPE)
     assert torch.equal(ttnn.to_torch(out).float(), source.reshape(OUT_SHAPE).float())
 
