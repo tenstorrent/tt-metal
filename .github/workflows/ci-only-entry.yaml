@@ -4,6 +4,7 @@ run-name: "CI-only command on #${{ github.event.issue.number }}"
 # /ci-only add | update | remove on a PR (DSCI-150). Guide: .github/CI_ONLY.md.
 # Must stay uneditable: CI-jailor's Vault role is bound to this file on main.
 # The CI-jailor app token only creates, moves and deletes ci-only/** branches; the rest uses GITHUB_TOKEN.
+# Keep branch writes on the app token: its pushes fire `push` workflows on the branch, GITHUB_TOKEN's don't.
 
 on:
   issue_comment:
@@ -221,7 +222,7 @@ jobs:
             -f "labels[]=ci-only" --silent || true
           gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --silent -f body="$(cat <<EOF
           \`ci-only/pr-${PR_NUMBER}\` is in CI-testing at ${SHA}.
-          Run workflows with \`gh workflow run <workflow> --ref ci-only/pr-${PR_NUMBER}\`.
+          Workflows whose \`push\` trigger matches \`ci-only/**\` run now. Run others with \`gh workflow run <workflow> --ref ci-only/pr-${PR_NUMBER}\`.
           New commits need \`/ci-only update\`. It is deleted after 7 days or once this PR closes.
           EOF
           )"
@@ -249,31 +250,46 @@ jobs:
           role: tenstorrent--tt-metal--ci-only
           github-token: tenstorrent--tt-metal--ci-only
 
-      # Force: the PR branch may have been rebased.
+      # Force: the PR branch may have been rebased. A move to the same SHA fires no push, so it is skipped.
       - name: Move ci-only/pr-${{ github.event.issue.number }} to the snapshot
+        id: move
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
           branch="ci-only/pr-${PR_NUMBER}"
           err="$RUNNER_TEMP/err"
+          current="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${branch}" --jq .object.sha)"
+          if [ "$current" = "$SHA" ]; then
+            echo "moved=false" >> "$GITHUB_OUTPUT"
+            echo "${branch} is already at ${SHA}"
+            exit 0
+          fi
           if ! gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/heads/${branch}" \
                  -f sha="${SHA}" -F force=true --silent 2>"$err"; then
             cat "$err" >&2
             echo "::error::Could not move ${branch}"
             exit 1
           fi
+          echo "moved=true" >> "$GITHUB_OUTPUT"
           echo "Moved ${branch} to ${SHA}"
 
       # A move is not a new branch_creation, so the time added stays.
       - name: Report on the PR
+        env:
+          MOVED: ${{ steps.move.outputs.moved }}
         run: |
           set -euo pipefail
+          if [ "$MOVED" = true ]; then
+            moved="now points at ${SHA}; push-triggered workflows run again"
+          else
+            moved="is already at ${SHA}, so nothing new runs; re-run with \`gh workflow run\`"
+          fi
           added_at="$(gh api "repos/${GITHUB_REPOSITORY}/activity?ref=refs/heads/ci-only/pr-${PR_NUMBER}&activity_type=branch_creation&per_page=1" \
                         --jq '.[0].timestamp // empty')" || true
           added_at="${added_at:-it was added}"
           gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --silent -f body="$(cat <<EOF
-          \`ci-only/pr-${PR_NUMBER}\` now points at ${SHA}. It still expires 7 days after ${added_at}.
+          \`ci-only/pr-${PR_NUMBER}\` ${moved}. It still expires 7 days after ${added_at}.
           EOF
           )"
 
