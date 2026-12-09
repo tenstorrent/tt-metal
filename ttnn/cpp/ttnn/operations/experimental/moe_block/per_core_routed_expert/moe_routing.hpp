@@ -39,9 +39,9 @@ ttnn::Tensor prepare_moe_router_gate(const ttnn::Tensor& gate);
 // fp32 TILE (the score correction bias: selection only). Per head h, row t:
 //   logits = x[h, t] @ gate[h] exactly in fp32 (bf16 pieces on the matrix unit with fp32 accumulation; only the
 //   order of the fp32 adds differs from an fp32 reference), scores = sigmoid(logits) (score_func "sigmoid") or the
-//   logits ("softmax"); the top n_activated_experts experts by scores + bias (ties: lower expert), in descending
-//   order; weights = route_scale * s_j / sum_j s_j of their unbiased scores (softmax: s_j = exp(logit_j - logit_0),
-//   the softmax over the selected experts).
+//   logits ("softmax"); the top n_activated_experts experts by scores + bias (ttnn.topk, stable: ties go to the lower
+//   expert), in descending order; weights = route_scale * s_j / sum_j s_j of their unbiased scores (softmax: s_j =
+//   exp(logit_j - logit_0), the softmax over the selected experts).
 // Returns (weights fp32, indices uint32), ROW_MAJOR [T, k] or [H, T, k]; head h's ids are h * E + e (global over the
 // heads, as moe_routing_index takes them).
 std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router(
@@ -52,9 +52,10 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router(
     float route_scale = 1.0f,
     const std::string& score_func = "sigmoid");
 
-// moe_router with the routing packed for a tile transport: one UINT32 TILE tensor [T, 2 k] or [H, T, 2 k], the ids in
-// columns [0, k) and the weights' fp32 bits in [k, 2 k). moe_routing_index takes it as its indices and
-// moe_routed_combine as its weights.
+// moe_router with the routing packed for a tile transport: one UINT16 TILE tensor [T, 3 k] or [H, T, 3 k] (2 KB per
+// 32 rows for k <= 10), the ids in columns [0, k) (heads x experts < 65535; 0xFFFF: no row), the weights' upper fp32
+// halves in [k, 2 k) and lower halves in [2 k, 3 k) (the weights exactly). moe_routing_index takes it as its indices
+// and moe_routed_combine as its weights.
 ttnn::Tensor moe_router_packed(
     const ttnn::Tensor& x,
     const ttnn::Tensor& gate,
@@ -108,8 +109,9 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor>
 // whose row index is inside the expert outputs (rows past them are not read). expert_outputs: bf16 ROW_MAJOR
 // [rows, d] partial outputs with the same rows (hidden slices of the experts: each pair's partial rows get its
 // weight), or one full output. combine_row_index / weights [..., k] uint32 / fp32 ROW_MAJOR (or moe_routing_index's
-// tiled combine_row_index, moe_router_packed's routing as the weights). fp32 accumulation, the weights exact (fp32
-// fused multiply-adds). Returns [N, d] TILE (N = rows of combine_row_index), bf16 or fp32.
+// tiled combine_row_index, moe_router_packed's routing as the weights). On the matrix unit: per 32 rows W @ Y over
+// their routed rows, the weights to ~21 bits (two 10-bit-mantissa parts), full products, fp32 accumulation. Returns
+// [N, d] TILE (N = rows of combine_row_index), bf16 or fp32.
 ttnn::Tensor moe_routed_combine(
     const std::vector<ttnn::Tensor>& expert_outputs,
     const ttnn::Tensor& combine_row_index,

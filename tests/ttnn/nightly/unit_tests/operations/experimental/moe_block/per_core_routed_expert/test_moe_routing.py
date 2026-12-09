@@ -126,6 +126,20 @@ def test_moe_router(mesh_device, device_params, case):
     assert err < 2e-6, err
 
 
+@pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
+def test_moe_router_ties(mesh_device, device_params):
+    """Exact ties go to the lower expert: experts 2 m and 2 m + 1 have the same gate column and bias, so their
+    biased scores are equal; top-3 must take the best pair in order, then the lower expert of the next."""
+    heads, tokens, d, experts, top_k = 1, 64, 128, 64, 3
+    gen = torch.Generator().manual_seed(3)
+    x = (torch.randn(heads, tokens, d, generator=gen) * 2).bfloat16()
+    gate = (torch.randn(heads, d, experts // 2, generator=gen) * d**-0.5).repeat_interleave(2, dim=-1)
+    bias = (torch.randn(heads, experts // 2, generator=gen) * 0.05).repeat_interleave(2, dim=-1)
+    _, ids = run_router(mesh_device, x, gate, bias, top_k, 1.0, "sigmoid")
+    assert bool((ids[..., 0] % 2 == 0).all()) and bool((ids[..., 1] == ids[..., 0] + 1).all()), "tied pair"
+    assert bool((ids[..., 2] % 2 == 0).all()), "lower expert of the next pair"
+
+
 # ---- routing index
 
 
@@ -487,10 +501,11 @@ def test_moe_router_packed(mesh_device, device_params, heads, tokens, top_k):
         top_k,
         route_scale=case.route_scale,
     )
-    assert list(routing.shape) == [heads, tokens, 2 * top_k] and routing.layout == ttnn.TILE_LAYOUT
-    packed = host_u32(routing).reshape(-1, 2 * top_k)
+    assert list(routing.shape) == [heads, tokens, 3 * top_k] and routing.layout == ttnn.TILE_LAYOUT
+    assert routing.dtype == ttnn.uint16
+    packed = (ttnn.to_torch(routing).to(torch.int64) & 0xFFFF).reshape(-1, 3 * top_k)
     assert torch.equal(packed[:, :top_k], host_u32(ids)), "ids"
-    w_bits = packed[:, top_k:].to(torch.int32).view(torch.float32)
+    w_bits = ((packed[:, top_k : 2 * top_k] << 16) | packed[:, 2 * top_k :]).to(torch.int32).view(torch.float32)
     assert torch.equal(w_bits, ttnn.to_torch(weights).float()), "weights"
 
     table = uint32_row(mesh_device, list(range(case.num_experts)))

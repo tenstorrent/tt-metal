@@ -190,7 +190,7 @@ class Layer:
             routing = ops.moe_router_packed(
                 ttnn.reshape(x, [HEADS_PER_DEVICE, self.rows, D]), self.gate, self.bias, TOP_K, route_scale=ROUTE_SCALE
             )
-            routing = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 2 * TOP_K]))
+            routing = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
             ids_all = w_all = routing
         else:
             weights, ids = self.route(x)
@@ -235,7 +235,7 @@ class Layer:
         x_packed = ops.moe_pack_rows(x)
         x3 = ttnn.reshape(x, [HEADS_PER_DEVICE, self.rows, D])
         routing = ops.moe_router_packed(x3, self.gate, self.bias, TOP_K, route_scale=ROUTE_SCALE)
-        routing4 = ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 2 * TOP_K])
+        routing4 = ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K])
         routing_all = self.gather_rows(routing4)
         index, x_all = self.index_gather_rows(routing_all, x_packed)
         y = self.experts(x_all, index)

@@ -17,6 +17,7 @@
 //      s % workers into x_row_index; worker c writes chunk c's combine_row_index rows (region offset + rank, or
 //      0xFFFFFFFF).
 // Rows of a slot stay in token order, and a pair's rank in combine_row_index counts the same order.
+// Tiled ids are moe_router_packed's UINT16 routing (ids in columns [0, k) of each row's first tile column).
 // With tiled ids, combine_row_index is a UINT32 TILE tensor of the ids' shape ([..., T, k]): a batch of 32 rows is
 // written as two 1 KB faces (columns 0-15), or row by row when T is not a multiple of 32.
 
@@ -71,12 +72,17 @@ constexpr uint32_t SEM_ARRIVE = get_named_compile_time_arg_val("sem_arrive");
 constexpr uint32_t SEM_GO = get_named_compile_time_arg_val("sem_go");
 constexpr uint32_t COUNTS_STRIDE = get_named_compile_time_arg_val("counts_stride");
 constexpr uint32_t IDS_PAGE = get_named_compile_time_arg_val("ids_page_bytes");  // aligned row pages, or tiles
-// ids_tiled: the ids are moe_router_packed's UINT32 TILE routing ([..., T, 2 K], ids in columns [0, K))
+// ids_tiled: the ids are moe_router_packed's UINT16 TILE routing ([..., T, 3 K], ids in columns [0, K) <= 16)
 constexpr bool IDS_TILED = get_named_compile_time_arg_val("ids_tiled") != 0;
 constexpr uint32_t IDS_T = get_named_compile_time_arg_val("ids_rows");  // T
 constexpr uint32_t IDS_T_TILES = (IDS_T + 31) / 32;
-// whole tiles hold whole batches (the host makes the chunks tile-aligned): a batch's ids are two 1 KB faces
+constexpr uint32_t IDS_COLUMN_TILES = (3 * K + 31) / 32;
+// whole tiles hold whole batches (the host makes the chunks tile-aligned): a batch's ids are two 512-byte faces
 constexpr bool IDS_FACES = IDS_TILED && IDS_T % 32 == 0;
+// the tile holding token row `row`'s ids (its first tile column)
+FORCE_INLINE uint32_t ids_page(uint32_t row) {
+    return ((row / IDS_T) * IDS_T_TILES + (row % IDS_T) / 32) * IDS_COLUMN_TILES;
+}
 constexpr uint32_t CRI_PAGE = get_named_compile_time_arg_val("cri_page_bytes");
 
 constexpr uint32_t NO_SLOT = 0xFFFF;
@@ -150,17 +156,16 @@ void kernel_main() {
     for (uint32_t r = row0; r < row1; r += IB) {
         const uint32_t n = row1 - r < IB ? row1 - r : IB;
         if constexpr (IDS_FACES) {
-            // columns 0-15 of rows 0-15 (face 0) and 16-31 (face 2) of each tile: the rows at ROW_STRIDE = 64 bytes
+            // columns 0-15 of rows 0-15 (face 0) and 16-31 (face 2) of each tile: the rows at 32 bytes
             static_assert(ROW_STRIDE == 64);
             for (uint32_t b = 0; b < n; b += 32) {
-                const uint32_t row = r + b;
-                const uint32_t page = (row / IDS_T) * IDS_T_TILES + (row % IDS_T) / 32;
+                const uint32_t page = ids_page(r + b);
                 for (uint32_t f = 0; f < 2; ++f) {
                     noc.async_read(
                         ids_acc,
-                        CoreLocalMem<uint32_t>(base + O_IDS + (b + 16 * f) * ROW_STRIDE),
-                        1024,
-                        {.page_id = page, .offset_bytes = f * 2048},
+                        CoreLocalMem<uint32_t>(base + O_IDS + (b + 16 * f) * 32),
+                        512,
+                        {.page_id = page, .offset_bytes = f * 1024},
                         {});
                 }
             }
@@ -168,14 +173,14 @@ void kernel_main() {
             for (uint32_t i = 0; i < n; ++i) {
                 const uint32_t row = r + i;
                 if constexpr (IDS_TILED) {
-                    // row t of a tile: face (t / 16) * 2 (columns 0-15), face row t % 16 (64 bytes)
+                    // row t of a tile: face (t / 16) * 2 (columns 0-15), face row t % 16 (32 bytes), read to the same
+                    // offset within 64 bytes
                     const uint32_t t = row % IDS_T;
                     noc.async_read(
                         ids_acc,
-                        CoreLocalMem<uint32_t>(base + O_IDS + i * ROW_STRIDE),
-                        64,
-                        {.page_id = (row / IDS_T) * IDS_T_TILES + t / 32,
-                         .offset_bytes = ((t % 32) / 16) * 2048 + (t % 16) * 64},
+                        CoreLocalMem<uint32_t>(base + O_IDS + i * ROW_STRIDE + (t % 2) * 32),
+                        32,
+                        {.page_id = ids_page(row), .offset_bytes = ((t % 32) / 16) * 1024 + (t % 16) * 32},
                         {});
                 } else {
                     noc.async_read(
@@ -188,8 +193,10 @@ void kernel_main() {
         uint16_t* ps = pslot + (r - row0) * K;
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t* ids = reinterpret_cast<const uint32_t*>(base + O_IDS + i * ROW_STRIDE);
+            const uint16_t* ids16 = reinterpret_cast<const uint16_t*>(
+                IDS_FACES ? base + O_IDS + i * 32 : base + O_IDS + i * ROW_STRIDE + ((r + i) % IDS_T % 2) * 32);
             for (uint32_t j = 0; j < K; ++j) {
-                const uint32_t g = ids[j];
+                const uint32_t g = IDS_TILED ? ids16[j] : ids[j];
                 uint32_t s = NO_SLOT;
                 if (g < G) {
                     if constexpr (R > 1) {

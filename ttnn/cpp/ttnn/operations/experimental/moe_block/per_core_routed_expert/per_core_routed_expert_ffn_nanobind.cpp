@@ -123,7 +123,7 @@ void bind_ops(::nanobind::module_& mod) {
         Per head h and token t: logits = x[h, t] @ gate[h] in fp32 (x and the gate in bf16 pieces whose products
         the matrix unit sums exactly, fp32 accumulation: only the order of the fp32 adds differs from an fp32
         reference); scores = sigmoid(logits) ("sigmoid") or the logits ("softmax"); the top n_activated_experts
-        experts by scores + bias (ties: the lower expert), in descending order; weights = route_scale * s_j / sum
+        experts by scores + bias (ttnn.topk, stable: ties go to the lower expert), in descending order; weights = route_scale * s_j / sum
         s_j over the selected unbiased scores (softmax: s_j = exp(logit_j - logit_0), the softmax over the
         selected experts).
 
@@ -161,8 +161,9 @@ void bind_ops(::nanobind::module_& mod) {
         Args and keyword args: as moe_router.
 
         Returns:
-            ttnn.Tensor: UINT32 TILE (tokens, 2 * n_activated_experts) or (heads, tokens, 2 * n_activated_experts):
-            the expert ids (head h's are h * experts + e) in columns [0, k), the weights' FLOAT32 bits in [k, 2 k).
+            ttnn.Tensor: UINT16 TILE (tokens, 3 * n_activated_experts) or (heads, tokens, 3 * n_activated_experts):
+            the expert ids (head h's are h * experts + e) in columns [0, k), the upper and lower halves of the
+            weights' FLOAT32 bits in [k, 2 k) and [2 k, 3 k).
             moe_routing_index takes it as indices, moe_routed_combine as weights.
         )doc",
         &moe_router_packed,
@@ -182,7 +183,7 @@ void bind_ops(::nanobind::module_& mod) {
 
         Args:
             indices (ttnn.Tensor): UINT32 ROW_MAJOR (..., k): row r is token row r of the experts' x. An id >=
-                num_experts is not routed. Or moe_router_packed's routing, UINT32 TILE (..., 2 k).
+                num_experts is not routed. Or moe_router_packed's routing, UINT16 TILE (..., 3 k).
             global_expert_idx_table (ttnn.Tensor): UINT32 ROW_MAJOR, one row: local expert -> global expert.
             num_experts (int): global experts.
 
@@ -253,7 +254,8 @@ void bind_ops(::nanobind::module_& mod) {
         R"doc(
         MoE combine (Blackhole): per token row r, sum_j weights[r, j] * sum_s expert_outputs[s][combine_row_index[r, j]]
         over the pairs whose row index lies inside the expert outputs (others are not read). Reads the routed
-        rows only; fp32 fused multiply-adds (exact fp32 weights).
+        rows only; on the matrix unit (W @ Y per 32 rows; the weights to ~21 bits, full products, fp32
+        accumulation).
 
         Args:
             expert_outputs (List[ttnn.Tensor]): BFLOAT16 ROW_MAJOR (rows, d): one expert output, or the partial
