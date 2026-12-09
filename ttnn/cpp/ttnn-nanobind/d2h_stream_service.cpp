@@ -5,6 +5,7 @@
 #include "d2h_stream_service.hpp"
 
 #include <cstddef>
+#include <stdexcept>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -97,6 +98,38 @@ void py_module_types(nb::module_& mod) {
             "metadata-only "
             "mode.",
             nb::arg("host_tensor"))
+        .def(
+            "read_into",
+            [](tt::tt_metal::D2HStreamService& self,
+               nb::ndarray<uint8_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> payload,
+               std::optional<nb::ndarray<uint8_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>> metadata) {
+                if (payload.size() != self.payload_size_bytes()) {
+                    throw std::invalid_argument(
+                        "read_into: payload has " + std::to_string(payload.size()) + " bytes, the service sends " +
+                        std::to_string(self.payload_size_bytes()));
+                }
+                std::vector<std::byte> scratch;
+                ttsl::Span<std::byte> meta;
+                if (metadata.has_value()) {
+                    if (metadata->size() != self.metadata_size_bytes()) {
+                        throw std::invalid_argument(
+                            "read_into: metadata has " + std::to_string(metadata->size()) +
+                            " bytes, the service sends " + std::to_string(self.metadata_size_bytes()));
+                    }
+                    meta = ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(metadata->data()), metadata->size());
+                } else {
+                    scratch.resize(self.metadata_size_bytes());
+                    meta = ttsl::Span<std::byte>(scratch.data(), scratch.size());
+                }
+                ttsl::Span<std::byte> out(reinterpret_cast<std::byte*>(payload.data()), payload.size());
+                nb::gil_scoped_release release;  // the read blocks until the transfer arrives; let other threads run
+                self.read_from_tensor(out, meta);
+            },
+            "Drain one transfer into caller-owned C-contiguous uint8 buffers (the composed global payload, "
+            "payload_size_bytes(), and optionally the metadata record, metadata_size_bytes()), with the GIL released. "
+            "Not in metadata-only mode.",
+            nb::arg("payload").noconvert(),
+            nb::arg("metadata").none().noconvert() = nb::none())
         .def(
             "read_from_tensor_bytes",
             [](tt::tt_metal::D2HStreamService& self) {
