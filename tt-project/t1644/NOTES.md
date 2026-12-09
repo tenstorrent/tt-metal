@@ -163,3 +163,19 @@ last recorded 08:02 EST). no_push: renders, rows and notes only.
    `ttp obligation receipt o569`, `tp-commit --check`, result.json (ten cells, message for chat c3897f6, no_push,
    every folder incl. `data/t1644/tmp` and `post/swim`, `post/wide`, the pid 4033705 line, context gaps: no ffmpeg on
    the spec's CPU route; first wide try lost to my seed list; the bus error and chip 0 of yyz2-c21u08).
+
+## Run 6286, 09:40 EST 12-09: the nine-seed look moved to yyz2-d30u08 (try 4, chain `wide1644d`)
+
+- Staged on yyz2-d30u08 `/mnt/raid/smarton/fasth3-d30u08`: `in/drive_flash1644.py` (faf536dcd8d1ca7f), `bin/job1644.sh`
+  (9ee46d21d5d28023; it knows both hosts), `tasks/t1644-{on,off}.env`, `in/frames/ex4-{first,last}-z768x1344.png`
+  (5d26437ea984cd91, 431974964a395c95; copies in `/home/smarton/fasth3/data/t1644/tmp/frames/`). Ledger entry 8699
+  (undo: `undo1644.sh yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08` plus rm of the two pictures; then
+  `ttp machines change close 8699`). Entry 8643 is yyz2-c21u08's.
+- Launched 09:40 EST: `LANE1644_BOX=yyz2-d30u08 LANE1644_DIR=/mnt/raid/smarton/fasth3-d30u08 ttp detach wide1644d ...`;
+  log and rc: `tt-project/state/runs/6286/wide1644d.{log,rc}`; last log line `WIDE1644 DONE rc=<n>`.
+  Seeds 45-50 both arms render there; seeds 44, 42, 43 are on record from yyz2-c21u08.
+  Risk: d30u08's cache leaves were built for 10 s 1344x768 only, so the first jobs may return rc 7 (resent, max 4).
+- When rc 0: read `/home/smarton/fasth3/data/t1644/post/wide/QUICK.txt` and `sheet-s<seed>.png`, count repaints per arm
+  by `RULE-fl10-768x1344-wide.txt`, send `ROWS fl10-768x1344-wide:`. Queue nothing.
+- Wait check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/6286/wide1644d.rc`.
+- Meanwhile: three-seed verdicts, TABLE.txt section, tracked copy `TABLE-1644.txt`, final ROWS note (Next step 2 above).
