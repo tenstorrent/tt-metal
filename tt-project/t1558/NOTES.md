@@ -109,8 +109,21 @@ GPU. If users report a tick in Flash pans, this is it. [Authored by AI]
 ## Mitigation, as a question (no change made)
 
 1. Leave it and say so where Flash is offered (my pick): no cost.
-2. Report it to the authors (an issue on their GitHub with the pair and the numbers): the user's to send; a draft
-   costs a few minutes.
+2. Report it to the authors (an issue on their GitHub with the pair and the numbers): the user's to send; the
+   draft is below.
 3. A host-side re-timing of our own (spread the extra travel over neighbouring frames at the known frames): not
    the authors' method, unmeasured, it would add host time to every clip and could smear clips without a pan; it
    would need its own task with device clips, and device submits are paused.
+
+## Draft of the report to the authors (not sent; the user's to send or drop)
+
+Title: Flash text-to-video: camera pan moves two frames' worth in one frame once a second (frames 60, 84, 108 of 124)
+
+With your code at dc67ea77de77 and the `fl2va_bf16` weights (run in float32 on CPUs, torch 2.14.0+cpu, diffusers
+0.40.0), a text-alone clip of a steady sideways tracking shot (seed 44, 124 frames, 1344x768, 6 steps) pans about
+10 px a frame, but 21 px into frames 60, 84 and 108 (2.1, 2.0 and 1.95 times the neighbouring steps, measured by
+phase correlation of successive frames). The first 2 s are even. The saved final latents show the same extra travel
+at the three latent frames that hold those picture frames, so it comes before the VAE decode. A second
+implementation of the transformer gives the same frames and sizes. At 243 frames we see it at frames 52, 76, ...
+220 (that shape only with the second implementation). We have not run your bf16 or INT8 path on a GPU. Is this
+known, and is there a setting that avoids it? We can share the clip and the per-frame numbers. [Authored by AI]
