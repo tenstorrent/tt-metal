@@ -941,7 +941,7 @@ FORCE_INLINE void noc_async_write_multicast_one_packet(
  * | num_dests                         | Number of destinations that the multicast source is targeting            | uint32_t | 0..(number of cores -1)                    | True     |
  * | linked                            | Whether the transaction is linked                                        | bool     | true or false                              | False    |
  * | noc                               | Which NOC to use for the transaction                                     | uint8_t  | 0 or 1                                     | False    |
- * | vc                                | Which VC to use for the transaction                                      | uint8_t  | 0-3 (Multicast VCs)                        | False    |
+ * | vc                                | Which VC to use for the transaction                                      | uint8_t  | Architecture-dependent (default NOC_MULTICAST_WRITE_VC)| False    |
  * | max_page_size (template argument) | Maximum size of a single transaction in bytes                            | uint32_t | Any uint32_t number                        | False    |
  */
 // clang-format on
@@ -1771,7 +1771,7 @@ inline void noc_semaphore_set_remote(
  * | num_dests              | Number of destinations that the multicast source is targeting            | uint32_t | 0..(number of cores - 1)                   | True     |
  * | linked                 | Whether the transaction is linked                                        | bool     | true or false                              | False    |
  * | noc                    | Which NOC to use for the transaction                                     | uint8_t  | 0 or 1                                     | False    |
- * | vc                     | Which VC to use for the transaction                                      | uint8_t  | 0-3 (Multicast VCs)                        | False    |
+ * | vc                     | Which VC to use for the transaction                                      | uint8_t  | Architecture-dependent (default NOC_MULTICAST_WRITE_VC)| False    |
  */
 // clang-format on
 inline void noc_semaphore_set_multicast(
@@ -2255,7 +2255,7 @@ FORCE_INLINE void noc_inline_dw_write(
  * | val                                      | The value to be written                                    | uint32_t | Any uint32_t value                         | True     |
  * | be                                       | Byte-enable                                                | uint8_t  | 0x1-0xF                                    | False    |
  * | noc                                      | NOC to use for the transaction                             | uint8_t  | 0 or 1                                     | False    |
- * | vc                                       | Virtual channel to use for the transaction                 | uint8_t  | 0-3 (Multicast VCs)                        | False    |
+ * | vc                                       | Virtual channel to use for the transaction                 | uint8_t  | Architecture-dependent (default NOC_MULTICAST_WRITE_VC)| False    |
  * | customized_src_addr                      | Custom source address for storing the value to be written  | uint32_t | Any uint32_t value                         | False    |
  * |                                          | (required when `flush` is false)                           |          |                                            |          |
  * | num_dest                                 | Number of destinations in the multicast rectangle          | uint32_t | 1..(number of cores - 1)                   | False    |
@@ -2479,7 +2479,7 @@ FORCE_INLINE void noc_semaphore_inc(
  * | incr                       | The value to increment by                                                | uint32_t | Any uint32_t value                         | True     |
  * | num_dests                  | Number of destinations that the multicast source is targeting            | uint32_t | 0..(number of cores - 1)                   | True     |
  * | noc_id                     | Which NOC to use for the transaction                                     | uint8_t  | 0 or 1                                     | False    |
- * | vc                         | Which VC to use for the transaction                                      | uint8_t  | 0-3 (Multicast VCs)                        | False    |
+ * | vc                         | Which VC to use for the transaction                                      | uint8_t  | Architecture-dependent (default NOC_MULTICAST_WRITE_VC)| False    |
  * | posted (template argument) | Whether the call is posted or nonposted (i.e. needs to be acked)         | bool     | true or false                              | False    |
  */
 // clang-format on
