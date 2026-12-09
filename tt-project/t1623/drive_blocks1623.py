@@ -696,7 +696,7 @@ def _site():
 def _ck_tag(ck):
     if ck is None:
         return "no config (the op's default)"
-    return f"fp32={bool(ck.fp32_dest_acc_en)} {str(ck.math_fidelity).split('.')[-1]} approx={bool(ck.math_approx_mode)}"
+    return f"fp32={getattr(ck, 'fp32_dest_acc_en', '?')} {str(getattr(ck, 'math_fidelity', '?')).split('.')[-1]} approx={getattr(ck, 'math_approx_mode', '?')}"
 
 
 def _wrap_op(mod, name, force):
@@ -711,7 +711,7 @@ def _wrap_op(mod, name, force):
         ck = kw.get("compute_kernel_config")
         key = f"{label} | {_ck_tag(ck)} | {_site()}"
         T1623["census"][key] = T1623["census"].get(key, 0) + 1
-        if not (force and FF_FP32 and ck is not None and not ck.fp32_dest_acc_en) or key in _T1623["no"]:
+        if not (force and FF_FP32 and ck is not None and getattr(ck, "fp32_dest_acc_en", True) is False) or key in _T1623["no"]:
             return stock(*args, **kw)
         cfg = ttnn.init_device_compute_kernel_config(
             _T1623["dev"].arch(),

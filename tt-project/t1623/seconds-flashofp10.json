@@ -1,0 +1,266 @@
+[
+ {
+  "arm": "flasho10",
+  "seed": 42,
+  "call_s": 22.159,
+  "per_forward_s": 3.295,
+  "forwards": 6,
+  "setup_s": 0.077,
+  "denoise_s": 19.863,
+  "encoder_s": 0.309,
+  "vae_encode_s": 0.086,
+  "audio_s": 0.057,
+  "vae_decode_s": 1.777,
+  "residue_s": 0.067,
+  "export_s": 0.311,
+  "load1": 37.9,
+  "job": "415",
+  "noise": "8373e3a61427",
+  "first": false,
+  "warm": false,
+  "t1623": {
+   "fp32": false,
+   "armed_blocks": 0,
+   "calls": 0,
+   "fp32_calls": 0,
+   "own_pair": null,
+   "pair": null,
+   "refused": [],
+   "blocks": 47,
+   "blocks_fp32": 0,
+   "pairs": [
+    [
+     128,
+     512
+    ],
+    [
+     128,
+     256
+    ]
+   ]
+  }
+ },
+ {
+  "arm": "flasho10",
+  "seed": 43,
+  "call_s": 22.253,
+  "per_forward_s": 3.305,
+  "forwards": 6,
+  "setup_s": 0.086,
+  "denoise_s": 19.93,
+  "encoder_s": 0.325,
+  "vae_encode_s": 0.088,
+  "audio_s": 0.056,
+  "vae_decode_s": 1.783,
+  "residue_s": 0.071,
+  "export_s": 0.264,
+  "load1": 34.0,
+  "job": "415",
+  "noise": "43ac775f2b95",
+  "first": false,
+  "warm": false,
+  "t1623": {
+   "fp32": false,
+   "armed_blocks": 0,
+   "calls": 0,
+   "fp32_calls": 0,
+   "own_pair": null,
+   "pair": null,
+   "refused": [],
+   "blocks": 47,
+   "blocks_fp32": 0,
+   "pairs": [
+    [
+     128,
+     512
+    ],
+    [
+     128,
+     256
+    ]
+   ]
+  }
+ },
+ {
+  "arm": "flasho10",
+  "seed": 45,
+  "call_s": 22.225,
+  "per_forward_s": 3.304,
+  "forwards": 6,
+  "setup_s": 0.083,
+  "denoise_s": 19.92,
+  "encoder_s": 0.324,
+  "vae_encode_s": 0.084,
+  "audio_s": 0.058,
+  "vae_decode_s": 1.769,
+  "residue_s": 0.07,
+  "export_s": 0.277,
+  "load1": 29.5,
+  "job": "415",
+  "noise": "e7c1a2edc4a9",
+  "first": false,
+  "warm": false,
+  "t1623": {
+   "fp32": false,
+   "armed_blocks": 0,
+   "calls": 0,
+   "fp32_calls": 0,
+   "own_pair": null,
+   "pair": null,
+   "refused": [],
+   "blocks": 47,
+   "blocks_fp32": 0,
+   "pairs": [
+    [
+     128,
+     512
+    ],
+    [
+     128,
+     256
+    ]
+   ]
+  }
+ },
+ {
+  "arm": "flashofp10",
+  "seed": 42,
+  "call_s": 40.622,
+  "per_forward_s": 6.36,
+  "forwards": 6,
+  "setup_s": 0.139,
+  "denoise_s": 38.315,
+  "encoder_s": 0.319,
+  "vae_encode_s": 0.09,
+  "audio_s": 0.057,
+  "vae_decode_s": 1.781,
+  "residue_s": 0.06,
+  "export_s": 0.273,
+  "load1": 40.9,
+  "job": "415",
+  "noise": "8373e3a61427",
+  "first": false,
+  "warm": false,
+  "t1623": {
+   "fp32": true,
+   "armed_blocks": 47,
+   "calls": 664,
+   "fp32_calls": 664,
+   "own_pair": [
+    128,
+    160
+   ],
+   "pair": [
+    128,
+    512
+   ],
+   "refused": [],
+   "blocks": 47,
+   "blocks_fp32": 47,
+   "pairs": [
+    [
+     128,
+     512
+    ],
+    [
+     128,
+     256
+    ]
+   ]
+  }
+ },
+ {
+  "arm": "flashofp10",
+  "seed": 43,
+  "call_s": 40.641,
+  "per_forward_s": 6.363,
+  "forwards": 6,
+  "setup_s": 0.126,
+  "denoise_s": 38.322,
+  "encoder_s": 0.32,
+  "vae_encode_s": 0.084,
+  "audio_s": 0.058,
+  "vae_decode_s": 1.785,
+  "residue_s": 0.072,
+  "export_s": 0.274,
+  "load1": 35.8,
+  "job": "415",
+  "noise": "43ac775f2b95",
+  "first": false,
+  "warm": false,
+  "t1623": {
+   "fp32": true,
+   "armed_blocks": 47,
+   "calls": 996,
+   "fp32_calls": 996,
+   "own_pair": [
+    128,
+    160
+   ],
+   "pair": [
+    128,
+    512
+   ],
+   "refused": [],
+   "blocks": 47,
+   "blocks_fp32": 47,
+   "pairs": [
+    [
+     128,
+     512
+    ],
+    [
+     128,
+     256
+    ]
+   ]
+  }
+ },
+ {
+  "arm": "flashofp10",
+  "seed": 45,
+  "call_s": 40.581,
+  "per_forward_s": 6.361,
+  "forwards": 6,
+  "setup_s": 0.1,
+  "denoise_s": 38.28,
+  "encoder_s": 0.31,
+  "vae_encode_s": 0.088,
+  "audio_s": 0.058,
+  "vae_decode_s": 1.771,
+  "residue_s": 0.074,
+  "export_s": 0.303,
+  "load1": 34.2,
+  "job": "415",
+  "noise": "e7c1a2edc4a9",
+  "first": false,
+  "warm": false,
+  "t1623": {
+   "fp32": true,
+   "armed_blocks": 47,
+   "calls": 1328,
+   "fp32_calls": 1328,
+   "own_pair": [
+    128,
+    160
+   ],
+   "pair": [
+    128,
+    512
+   ],
+   "refused": [],
+   "blocks": 47,
+   "blocks_fp32": 47,
+   "pairs": [
+    [
+     128,
+     512
+    ],
+    [
+     128,
+     256
+    ]
+   ]
+  }
+ }
+]

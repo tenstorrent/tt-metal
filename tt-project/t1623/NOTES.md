@@ -32,3 +32,31 @@
   then `python3 tt-project/t1608/table1608.py tt-project/t1577/blocks-rows.json tt-project/t1623/blocks-rows.json <meta.json>`.
 - Next: Step A read (records' t1623 state, noise hashes, sway.py + xc + crops per seed, seconds with stage split, load,
   pairs, pass line, `FIRST:` note, obligation progress o639 and o569), stop-condition check, then Step B.
+
+## Step A result (read 03:36 EST 12-09, run 6123, after the 5th compaction)
+- blx04 broker job 415: submitted 03:26 EST, ended 03:35 EST, completed exit 0; both arms in one job; 1-minute host load
+  29.5-40.9. Same noise on the three seeds across arms (video hashes 8373e3a61427, 43ac775f2b95, e7c1a2edc4a9).
+- fp32 state of the arm (last record): 47 of 47 blocks armed, 1328 of 1328 attention calls fp32, chunk pair (128, 512)
+  in place of the model's own (128, 160), no refusal.
+- Sign shift, px (xc.py / sway.py), 10 s start-picture clip, 243 frames, 1344x768:
+  | seed | arm O | fp32 attention | authors' bf16 run |
+  | 42 | 33 / 32 | 34 / 34 | 0.05 (4 s clip, task 1536) |
+  | 43 | 4 / 0 | 0 / 0 | none rendered |
+  | 45 | 46 / 50 | 12 / 0 | none rendered |
+  By PASSLINE-1623.md (a seed with 1 px or more by either measure slides): seeds 42 and 45 slide with fp32 -> MISS
+  (seed 45's 12 px by xc still to be confirmed on the crops and the difference video).
+- Seconds per clip: arm O 22.16 / 22.25 / 22.23 (mean 22.21; 3.301 s a forward x 6 = 19.8, set-up 0.08, text enc 0.32,
+  picture enc 0.09, audio 0.06, decode 1.78, residue 0.07; export 0.26-0.31 outside). fp32 arm 40.62 / 40.64 / 40.58
+  (mean 40.61; 6.361 s a forward x 6 = 38.17, set-up 0.10-0.14, other stages equal, residue 0.06-0.07).
+  Cost +3.06 s a forward, +18.4 s a clip; fp32 and the chunk-pair change are not separated.
+- Files: `sway-<arm>.txt`, `xc-<arm>.txt`, `seconds-flashofp10.json` (from `measure1623.sh`, `read1623.py`).
+- Stop condition after Step A: attention alone is at 6.25 % (task 1608) > 4.13 % and the camera slides on 2 of 3 seeds.
+  "With both" still needs Step B's forward-0 read; if it is above 4.13 %: stop, no Step B camera clips, proposal.
+
+## Next step (exact)
+1. Step B launch (blx04 device free at 03:37 EST): the `ttp detach chain1623b ...` command above; rc file
+   `tt-project/state/runs/6123/chain1623b.rc`, chain log `tt-project/t1623/ffB.log`.
+2. Meanwhile: `fasth3-cpu bash tt-project/t1623/pairs1623.sh`; `fasth3-cpu python_env/bin/python
+   tt-project/t1623/firstpass1623.py flasho10 flashofp10`; bgstab row (t990/bgstab.py, dense = flasho10, arm = flashofp10);
+   `FIRST:` note for Step A; obligation progress o639, o569.
+3. Step B read: cmp1577.py + table1608.py + census (meta.json key `t1623_jobs`), `FIRST:` note, stop condition, hand-off.

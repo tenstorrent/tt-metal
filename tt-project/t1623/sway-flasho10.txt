@@ -1,0 +1,3 @@
+flasho10-ex4s-n243-f6-a-s42.mp4    frames 243  max shift 32 px  at 1s/4s/9s: [(0, 0), (0, 0), (0, 0)]  largest 4-frame step 32 px
+flasho10-ex4s-n243-f6-a-s43.mp4    frames 243  max shift 0 px  at 1s/4s/9s: [(0, 0), (0, 0), (0, 0)]  largest 4-frame step 0 px
+flasho10-ex4s-n243-f6-a-s45.mp4    frames 243  max shift 50 px  at 1s/4s/9s: [(0, 0), (0, 0), (-40, -18)]  largest 4-frame step 35 px
