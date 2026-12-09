@@ -1,0 +1,5 @@
+camera read: sign shift in px per seed, reading only
+
+Written 2026-12-09 07:20 EST, before any author clip exists or is opened (task 1642, coordinator update of 07:16 EST).
+One row per seed (44, 42, 43): author / 1a / 1c, with the sign-shift measure of task 1623 (its script copied unchanged into this folder).
+No pass line: the rows decide nothing in RULE-1c-vs-author.txt, which is not changed.
