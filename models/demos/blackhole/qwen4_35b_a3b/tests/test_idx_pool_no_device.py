@@ -6,6 +6,9 @@
     env -u TT_VISIBLE_DEVICES TT_METAL_MOCK_CLUSTER_DESC_PATH=<umd descriptors>/blackhole_P150.yaml python -m pytest --confcutdir=tests tests/test_idx_pool_no_device.py
 """
 
+import hashlib
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
@@ -263,3 +266,34 @@ def test_t7_gather_is_pool_at_table():
         st = ip.gather_stage(p, pool.table[1], nb)
         assert st.shape[0] == -(-nb // BLOCKS) * BLOCKS
         assert np.array_equal(st[:nb], keys(30, 0, nb))
+
+
+KDIR = Path(__file__).resolve().parents[1] / "ttnn/fused/qsa_q4/kernels"
+BASE_SHA = {  # sha256 of the two writers at the P1 tip ba7f5773354
+    "index_tail_writer_norm.cpp": "88b2dec606e5324d664b605032e95d0a674a3da1a517cb9f4f434028353d0d49",
+    "index_tail_writer_rope.cpp": "25580ed264678f1ac6b57d594ac8f31fadaef694d654540de190bab1798b4571",
+}
+
+
+def without_idx_paged(text):
+    """The preprocessed kernel with IDX_PAGED undefined: drop ``#ifdef IDX_PAGED`` bodies, keep ``#else`` bodies."""
+    out, mode = [], None
+    for line in text.splitlines(keepends=True):
+        s = line.strip()
+        if s == "#ifdef IDX_PAGED":
+            mode = "on"
+        elif mode and s == "#else":
+            mode = "off"
+        elif mode and s == "#endif":
+            mode = None
+        elif mode != "on":
+            out.append(line)
+    return "".join(out)
+
+
+@pytest.mark.parametrize("name", sorted(BASE_SHA))
+def test_w1_default_build_is_the_base_kernel(name):
+    """W1: without IDX_PAGED the writers preprocess to the P1 kernels byte for byte (the default build is unchanged)."""
+    got = hashlib.sha256(without_idx_paged((KDIR / name).read_text()).encode()).hexdigest()
+    assert got == BASE_SHA[name]
+    assert "IDX_PAGED" in (KDIR / name).read_text() and "tiles[lane]" in (KDIR / name).read_text()

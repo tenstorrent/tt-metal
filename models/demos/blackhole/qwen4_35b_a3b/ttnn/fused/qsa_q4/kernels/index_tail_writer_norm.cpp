@@ -94,6 +94,15 @@ void kernel_main() {
     // cb_pos_w is scratch: reserved once and never pushed
     const CoreLocalMem<volatile uint32_t> positions(CircularBuffer(cb_pos_w).get_write_ptr());
     tile_rows::read_positions_u32(positions, block_start, rows, CircularBuffer(cb_poscw).get_write_ptr());
+#ifdef IDX_PAGED
+    // IDX (paged index pool): the kv_row_hit slot carries the u32 [1,1,1,32] tile-row vector (host-staged page id of
+    // every lane's write); read into the second 128 B of the cb_poscw scratch (the first 128 B was the read scratch
+    // above, already drained)
+    const auto tile_ids = TensorAccessor(row_hit_args, row_hit_addr);
+    const CoreLocalMem<volatile uint32_t> tiles(CircularBuffer(cb_poscw).get_write_ptr() + 128);
+    tile_rows::read_positions_u32(tiles, tile_ids, rows, CircularBuffer(cb_poscw).get_write_ptr());
+    (void)lane_tile_rows;
+#endif
 
     if (do_query) {
         CircularBuffer(cb_nq).wait_front(head_tiles);
@@ -134,7 +143,11 @@ void kernel_main() {
             noc.async_write_barrier();
             key_handoff.up(noc, peer_x, peer_y, 1);
             const uint32_t row = positions[lane] >> 2;
+#ifdef IDX_PAGED
+            const uint32_t tile_row = tiles[lane];
+#else
             const uint32_t tile_row = ring_user * lane_tile_rows + (row >> 5);
+#endif
             for (uint32_t c = rope_tiles; c < head_tiles; ++c) {
                 for (uint32_t half = 0; half < 2; ++half) {
                     noc.async_write(

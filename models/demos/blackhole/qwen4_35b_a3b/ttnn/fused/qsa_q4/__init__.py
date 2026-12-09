@@ -437,6 +437,25 @@ def tails_fit(mesh, lanes: int, npairs: int) -> bool:
     return grid.x >= LOCAL_HEADS + 2 and grid.y >= rows
 
 
+IDX_DEFINES = [
+    ("IDX_PAGED", "1")
+]  # IDX: the two writers take the cache tile row of every lane from a host-staged u32 vector (``tile_ids``) instead of ring_user * lane_tile_rows + (row >> 5)
+
+
+def _check_tile_ids(ttnn, tile_ids, rows):
+    shape = tuple(tile_ids.shape)
+    if (
+        len(shape) != 4
+        or shape[:3] != (1, 1, 1)
+        or shape[3] < rows
+        or tile_ids.dtype != ttnn.uint32
+        or tile_ids.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise ValueError(
+            f"tile_ids must be a uint32 ROW_MAJOR [1, 1, 1, >= {rows}] tensor, got {shape} {tile_ids.dtype}"
+        )
+
+
 INDEX_TAIL = {
     "reader_norm": fp.kernel_source("qsa_q4", "index_tail_reader_norm.cpp"),
     "writer_norm": fp.kernel_source("qsa_q4", "index_tail_writer_norm.cpp"),
@@ -466,8 +485,11 @@ def index_tail4(
     first_row: int = 0,
     rows_per_user: int = 1,
     build_only: bool = False,
+    tile_ids=None,
 ):
-    """``qsa_block.index_tail`` for this chip: ``heads`` index query heads (pair j < heads takes head j of the query window) and the raw-key ring / pooled
+    """``tile_ids`` (IDX, default None = the per-user slab above): uint32 ROW_MAJOR [1,1,1,32], the cache tile row (= physical page id) each lane's compressed row is written to;
+    ``compressed_cache`` is then the PAGED index pool [pages, 1, 32, 128] (any number of pages: a lane writes tile ``tile_ids[lane]``, row ``(P // 4) & 31``; an idle lane's entry is the scratch
+    page 0) and the writers are built with ``IDX_PAGED``. The ring is still indexed by the user. ``qsa_block.index_tail`` for this chip: ``heads`` index query heads (pair j < heads takes head j of the query window) and the raw-key ring / pooled
     key / compressed-cache update of the users in ``lanes`` (tile rows of ``projection``; user i = ``lanes[i]``), ONE program that replaces the
     index-query slice + view + rms_norm + RoPE and the ring / pool / compressed-row chain. Returns the rotated index query ``[1, heads, rows, 128]`` bf16 TILE.
 
@@ -537,9 +559,15 @@ def index_tail4(
         qb._expect(table, (1, 1, rows, qb.ROPE_DIM), qb.BF16, ttnn.TILE_LAYOUT, label)
     qb._expect(ring, (1, pool, fp.TILE, qb.INDEX_HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, "raw-key ring")
     cache_shape = tuple(compressed_cache.shape)
+    paged = tile_ids is not None
+    if paged:
+        _check_tile_ids(ttnn, tile_ids, rows)
+    wr_hit = tile_ids if paged else row_hit  # the kv_row_hit slot of the writers carries the tile vector
+    wr_defines = IDX_DEFINES if paged else ()
     if (
         len(cache_shape) != 4
-        or cache_shape[0] != pool
+        or (cache_shape[0] != pool and not paged)
+        or (paged and cache_shape[2] != fp.TILE)
         or cache_shape[1] != 1
         or cache_shape[2] % fp.TILE
         or cache_shape[3] != qb.INDEX_HEAD_DIM
@@ -547,7 +575,7 @@ def index_tail4(
         or compressed_cache.layout != ttnn.TILE_LAYOUT
     ):
         raise ValueError(f"compressed cache must be TILE bf16 [{pool}, 1, 32k, 128], got {cache_shape}")
-    lane_tile_rows = cache_shape[2] // fp.TILE
+    lane_tile_rows = cache_shape[2] // fp.TILE  # paged: 1, unused by the IDX_PAGED writers
     ring_pages = {index: pages for index, _, pages in qb._INDEX_TAIL_CBS}
     if rpu > 1 and (
         ring_pages.get(10) != qb.INDEX_TILES or ring_pages.get(26) != 2 or ring_pages.get(27) != 2
@@ -634,7 +662,7 @@ def index_tail4(
         fp.writer_kernel(
             INDEX_TAIL["writer_norm"],
             norm_set,
-            [*acc(out), *acc(ring), *acc(compressed_cache), *acc(block_start), *acc(row_hit)],
+            [*acc(out), *acc(ring), *acc(compressed_cache), *acc(block_start), *acc(wr_hit)],
             [
                 (
                     norm_cores[j],
@@ -643,7 +671,7 @@ def index_tail4(
                         ring.buffer_address(),
                         compressed_cache.buffer_address(),
                         block_start.buffer_address(),
-                        row_hit.buffer_address(),
+                        wr_hit.buffer_address(),
                         rows,
                         lane_tile_rows,
                         *xy(rope_cores[j]),
@@ -656,6 +684,7 @@ def index_tail4(
                 )
                 for j in pairs
             ],
+            defines=wr_defines,
         ),
         fp.reader_kernel(
             qb.INDEX_TAIL["reader_rope"],
@@ -689,7 +718,7 @@ def index_tail4(
         fp.writer_kernel(
             INDEX_TAIL["writer_rope"],
             rope_set,
-            [*acc(out), *acc(compressed_cache), *acc(block_start), *acc(row_hit)],
+            [*acc(out), *acc(compressed_cache), *acc(block_start), *acc(wr_hit)],
             [
                 (
                     rope_cores[j],
@@ -697,7 +726,7 @@ def index_tail4(
                         out.buffer_address(),
                         compressed_cache.buffer_address(),
                         block_start.buffer_address(),
-                        row_hit.buffer_address(),
+                        wr_hit.buffer_address(),
                         rows,
                         lane_tile_rows,
                         lane_of(j),
@@ -709,6 +738,7 @@ def index_tail4(
                 )
                 for j in pairs
             ],
+            defines=wr_defines,
         ),
     ]
     semaphores = [fp.semaphore_descriptor(i, both) for i in range(3)]
@@ -716,6 +746,7 @@ def index_tail4(
         projection,
         block_start,
         row_hit,
+        *([tile_ids] if paged else []),
         index_q_norm,
         index_k_norm,
         cos,
