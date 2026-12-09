@@ -25,9 +25,10 @@ from pathlib import Path
 import torch
 
 import ttnn
+from models.tt_dit.layers.linear import ColParallelLinear, Linear, RowParallelLinear
 from models.tt_dit.layers.module import ModuleList
 from models.tt_dit.models.transformers.ming_image.ops import dense_attention_fp32
-from models.tt_dit.models.vae.vae import VaeAttention, VaeContext, VaeNormDesc, VaeNormDescRms
+from models.tt_dit.models.vae.vae import VaeAttention, VaeContext, VaeNormDesc, VaeNormDescRms, VaeRmsNorm
 from models.tt_dit.models.vae.vae_wan_2d import (
     WanVaeDecoder2D,
     _bhwc_mesh_axes,
@@ -113,6 +114,7 @@ class MingVaeDecoder2D(WanVaeDecoder2D):
         parallel_config: VaeHWParallelConfig,
         device: ttnn.MeshDevice,
         ccl_manager: CCLManager | None,
+        accurate: bool = True,
     ) -> None:
         super().__init__(
             base_dim=base_dim,
@@ -129,6 +131,21 @@ class MingVaeDecoder2D(WanVaeDecoder2D):
         self.mid_block.attentions = ModuleList(
             [MingVaeAttention(num_channels=base_dim * dim_mult[-1], norm=VaeNormDescRms(eps=1e-12), ctx=self._ctx)]
         )
+        if accurate:
+            # The RMS norms default to approximate math without fp32 accumulation and the 1x1 linears (conv
+            # shortcuts, post_quant_conv) to HiFi2; the convs already run HiFi4 with fp32 accumulation.
+            ckc = ttnn.init_device_compute_kernel_config(
+                device.arch(),
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=False,
+            )
+            for m in self._all_modules():
+                if isinstance(m, VaeRmsNorm):
+                    m.compute_kernel_config = ckc
+                elif isinstance(m, (Linear, ColParallelLinear, RowParallelLinear)):
+                    m.compute_config = ckc
 
 
 class MingVaeDecoderAdapter:
@@ -146,6 +163,7 @@ class MingVaeDecoderAdapter:
         parallel_config: VaeHWParallelConfig,
         ccl_manager: CCLManager,
         model_name: str = "Ming-Image-0.2-Design",
+        accurate: bool = True,
     ) -> None:
         self._vae_dir = Path(vae_dir)
         self._parallel_config = parallel_config
@@ -175,6 +193,7 @@ class MingVaeDecoderAdapter:
             parallel_config=parallel_config,
             device=self._device,
             ccl_manager=ccl_manager,
+            accurate=accurate,
         )
         cache.load_model(
             self._decoder,

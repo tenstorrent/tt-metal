@@ -163,3 +163,99 @@ def test_vae_decoder(mesh_device: ttnn.MeshDevice, latent_size: int) -> None:
         logger.warning(f"RESULT|vae|{tag}|traced run failed: {str(e).splitlines()[0][:300]}|INFO")
 
     assert not failed, "; ".join(failed)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [{**line_params_req_exact_devices}], indirect=True)
+@pytest.mark.parametrize("case", ["randn"])
+@pytest.mark.parametrize("accurate", [False, True], ids=["default_cfg", "accurate_cfg"])
+def test_vae_block_errors(mesh_device: ttnn.MeshDevice, case: str, accurate: bool) -> None:
+    """Error attribution (info only): each decoder block on device vs the same block in torch fp32 and torch bf16,
+    fed the same input (the torch fp32 activations at latent 128), so the per-block error is isolated."""
+    import copy
+
+    from diffusers import AutoencoderKLQwenImage
+
+    latent_size = 128
+    ref_dir = _ref_dir()
+    latents = torch.load(ref_dir / f"{case}_{latent_size}_latents.pt").float()
+
+    parallel_config = VaeHWParallelConfig.from_axes(mesh_device, h_axis=1, w_axis=0)
+    ccl_manager = CCLManager(mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Linear)
+    vae = MingVaeDecoderAdapter(
+        vae_dir=_weights() / "vae", parallel_config=parallel_config, ccl_manager=ccl_manager, accurate=accurate
+    )
+    dec = vae._decoder
+    case = f"{case}_acc{int(accurate)}"
+    axes = vae.latents_mesh_axes
+
+    tvae = AutoencoderKLQwenImage.from_pretrained(str(_weights() / "vae"), torch_dtype=torch.float32).eval()
+    tdec = tvae.decoder
+
+    blocks = [("mid.resnet0", tdec.mid_block.resnets[0], [dec.mid_block.resnets[0]]),
+              ("mid.attention", tdec.mid_block.attentions[0], [dec.mid_block.attentions[0]]),
+              ("mid.resnet1", tdec.mid_block.resnets[1], [dec.mid_block.resnets[1]])]  # fmt: skip
+    for i, (tb, db) in enumerate(zip(tdec.up_blocks, dec.up_blocks)):
+        for j, (tr, dr) in enumerate(zip(tb.resnets, db.resnets)):
+            blocks.append((f"up{i}.resnet{j}", tr, [dr]))
+        if tb.upsamplers is not None:
+            blocks.append((f"up{i}.upsampler", tb.upsamplers[0], [db.upsampler]))
+
+    acts = {}
+    hooks = [m.register_forward_hook(lambda mod, a, o, n=n: acts.__setitem__(n, (a[0].detach(), o.detach())))
+             for n, m, _ in blocks]  # fmt: skip
+    hooks.append(tdec.conv_in.register_forward_hook(lambda mod, a, o: acts.__setitem__("conv_in", (None, o.detach()))))
+    hooks.append(tdec.norm_out.register_forward_hook(lambda mod, a, o: acts.__setitem__("head_in", a[0].detach())))
+    hooks.append(tdec.conv_out.register_forward_hook(lambda mod, a, o: acts.__setitem__("head_out", o.detach())))
+    with torch.no_grad():
+        z = (latents / vae.scaling_factor).unsqueeze(2)
+        tvae.decode(z)
+        z = tvae.post_quant_conv(z)
+    for h in hooks:
+        h.remove()
+
+    def to_dev(x5):  # [1, C, 1, H, W] -> sharded [1, H, W, C] bf16
+        return tensor.from_torch(x5[:, :, 0].permute(0, 2, 3, 1), device=mesh_device, mesh_axes=axes)
+
+    def from_dev(t):
+        return tensor.to_torch(t, mesh_axes=axes).float().permute(0, 3, 1, 2)
+
+    # conv_in (incl. post_quant_conv) on the unscaled latent
+    zin = tensor.from_torch((latents / vae.scaling_factor).permute(0, 2, 3, 1), device=mesh_device, mesh_axes=axes)
+    out = from_dev(dec.conv_in.forward(dec.post_quant_conv.forward(zin)))
+    p, r = _metrics(acts["conv_in"][1][:, :, 0], out)
+    logger.info(f"RESULT|vae_blocks|{case}|conv_in|pcc={p:.6f}|rrmse={r * 100:.3f}%|INFO")
+
+    for name, tmod, dmods in blocks:
+        x, y = acts[name]
+        y = y[:, :, 0]
+        t = to_dev(x)
+        for m in dmods:
+            t = m.forward(t)
+        out = from_dev(t)
+        with torch.no_grad():
+            m16 = copy.deepcopy(tmod).to(torch.bfloat16)
+            y16 = m16(x.to(torch.bfloat16)).float()[:, :, 0]
+        p, r = _metrics(y, out)
+        p16, r16 = _metrics(y, y16)
+        # error of the block's residual branch only (output - input), where shapes match
+        branch = ""
+        if x.shape == acts[name][1].shape:
+            pb, rb = _metrics(y - x[:, :, 0], out - x[:, :, 0].to(torch.bfloat16).float())
+            pb16, rb16 = _metrics(y - x[:, :, 0], y16 - x[:, :, 0].to(torch.bfloat16).float())
+            branch = f"|branch_rrmse={rb * 100:.3f}%|branch_bf16_rrmse={rb16 * 100:.3f}%"
+        logger.info(
+            f"RESULT|vae_blocks|{case}|{name}|shape={list(y.shape)}|pcc={p:.6f}|rrmse={r * 100:.3f}%|"
+            f"torch_bf16_rrmse={r16 * 100:.3f}%{branch}|INFO"
+        )
+
+    # head: norm_out + silu + conv_out (before the clamp)
+    x, y = acts["head_in"], acts["head_out"][:, :, 0]
+    out = from_dev(dec.conv_out.forward(dec.conv_norm_out.forward(to_dev(x))))
+    with torch.no_grad():
+        x16 = x.to(torch.bfloat16)
+        h16 = copy.deepcopy(tdec.norm_out).to(torch.bfloat16)(x16)
+        y16 = copy.deepcopy(tdec.conv_out).to(torch.bfloat16)(torch.nn.functional.silu(h16)).float()[:, :, 0]
+    p, r = _metrics(y, out)
+    _, r16 = _metrics(y, y16)
+    logger.info(f"RESULT|vae_blocks|{case}|head|pcc={p:.6f}|rrmse={r * 100:.3f}%|torch_bf16_rrmse={r16 * 100:.3f}%|INFO")
