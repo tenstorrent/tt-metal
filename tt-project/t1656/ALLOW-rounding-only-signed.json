@@ -1,0 +1,490 @@
+{
+ "tx10": {
+  "first pass: PCC frames (steps1429)": {
+   "seed_max": 0.2202,
+   "mean_max": 0.163133,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.1695,
+    "42": 0.2202,
+    "43": 0.0997
+   },
+   "from": "fl1634ah2-bal against fl1634ah1-base"
+  },
+  "1 FLICKER still area, own (flicker1634c)": {
+   "seed_max": 1.4118,
+   "mean_max": 0.439133,
+   "worse": "higher",
+   "gaps": {
+    "44": -0.2211,
+    "42": 1.4118,
+    "43": 0.1267
+   },
+   "from": "fl1634ah2-bal against fl1634ah1-base"
+  },
+  "1 beside: flicker on B's still area": {
+   "seed_max": 1.6697,
+   "mean_max": 0.728233,
+   "worse": "higher",
+   "gaps": {
+    "44": 0.3137,
+    "42": 1.6697,
+    "43": 0.2013
+   },
+   "from": "fl1634ah2-bal against fl1634ah1-base"
+  },
+  "2 PULSE whole frame amp (pulse1634c)": {
+   "seed_max": 0.159,
+   "mean_max": 0.059,
+   "worse": "higher",
+   "gaps": {
+    "44": 0.0116,
+    "42": 0.159,
+    "43": 0.0064
+   },
+   "from": "fl1634ah2-bal against fl1634ah1-base"
+  },
+  "3 HELD FRAMES % (cadence)": {
+   "seed_max": 0.0,
+   "mean_max": 0.0,
+   "worse": "higher",
+   "gaps": {
+    "44": 0.0,
+    "42": 0.0,
+    "43": 0.0
+   },
+   "from": "fl1634ah2-bal against fl1634ah1-base"
+  },
+  "6 LUMA mean Y frame 0 (dark)": {
+   "seed_max": 0.1,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.1,
+    "42": -5.2,
+    "43": -1.0
+   },
+   "from": "fl1634ah2-bal against fl1634ah1-base"
+  },
+  "6 LUMA mean Y frame 8 (dark)": {
+   "seed_max": 0.3,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": -1.3,
+    "42": 0.3,
+    "43": -0.6
+   },
+   "from": "fl1634ah2-bal against fl1634ah1-base"
+  },
+  "6 LUMA mean Y frame 24 (dark)": {
+   "seed_max": 0.8,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": -2.4,
+    "42": 0.8,
+    "43": 0.1
+   },
+   "from": "fl1634ah2-bal against fl1634ah1-base"
+  },
+  "6 LUMA mean Y frame 120 (dark)": {
+   "seed_max": 4.0,
+   "mean_max": 2.7,
+   "worse": "lower",
+   "gaps": {
+    "44": 3.1,
+    "42": 4.0,
+    "43": 1.0
+   },
+   "from": "fl1634ah2-bal against fl1634ah1-base"
+  },
+  "BACKGROUND ratio_own (bgstab)": {
+   "seed_max": 0.19,
+   "mean_max": 0.0,
+   "worse": "higher",
+   "gaps": {
+    "44": -0.174,
+    "42": 0.19,
+    "43": -0.048
+   },
+   "from": "fl1634ah2-bal against fl1634ah1-base"
+  },
+  "swim px a frame (own mask)": {
+   "seed_max": 0.106,
+   "mean_max": 0.0,
+   "worse": "higher",
+   "gaps": {
+    "44": -0.112,
+    "42": 0.106,
+    "43": -0.01
+   },
+   "from": "fl1634ah2-bal against fl1634ah1-base"
+  },
+  "camera px a frame": {
+   "seed_max": 0.44,
+   "mean_max": 0.18,
+   "worse": "higher",
+   "gaps": {
+    "44": 0.06,
+    "42": 0.44,
+    "43": 0.04
+   },
+   "from": "fl1634ah2-bal against fl1634ah1-base"
+  },
+  "static_frac": {
+   "seed_max": 0.001,
+   "mean_max": 0.0,
+   "worse": "signed",
+   "gaps": {
+    "44": -0.064,
+    "42": -0.013,
+    "43": 0.001
+   },
+   "from": "fl1634ah2-bal against fl1634ah1-base"
+  }
+ },
+ "fl10": {
+  "first pass: PCC frames (steps1429)": {
+   "seed_max": 0.0351,
+   "mean_max": 0.0323,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.0351,
+    "42": 0.0303,
+    "43": 0.0315
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "1 FLICKER static_text (method)": {
+   "seed_max": 0.008,
+   "mean_max": 0.00367,
+   "worse": "higher",
+   "gaps": {
+    "44": 0.0,
+    "42": 0.008,
+    "43": 0.003
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "1 FLICKER static_leaves (method)": {
+   "seed_max": 0.005,
+   "mean_max": 0.00067,
+   "worse": "higher",
+   "gaps": {
+    "44": -0.007,
+    "42": 0.005,
+    "43": 0.004
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "2 PULSE still amp (pulse1432)": {
+   "seed_max": 0.0454,
+   "mean_max": 0.013933,
+   "worse": "higher",
+   "gaps": {
+    "44": 0.0454,
+    "42": -0.001,
+    "43": -0.0026
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "3 HELD FRAMES % (cadence)": {
+   "seed_max": 0.0,
+   "mean_max": 0.0,
+   "worse": "higher",
+   "gaps": {
+    "44": -1.0,
+    "42": -2.0,
+    "43": 0.0
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "4 FUR DETAIL frame 8 (perframe)": {
+   "seed_max": 0.11,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.11,
+    "42": -0.09,
+    "43": -0.08
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "4 FUR DETAIL frame 24 (perframe)": {
+   "seed_max": 0.0,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": -0.01,
+    "42": -0.04,
+    "43": -0.07
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "4 FUR DETAIL frame 120 (perframe)": {
+   "seed_max": 0.0,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": -0.1,
+    "42": 0.0,
+    "43": -0.17
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "4 beside: hair scale (bands finest) f8": {
+   "seed_max": 0.01,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.01,
+    "42": 0.0,
+    "43": -0.02
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "4 beside: hair scale (bands finest) f24": {
+   "seed_max": 0.02,
+   "mean_max": 0.0033,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.0,
+    "42": 0.02,
+    "43": -0.01
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "4 beside: hair scale (bands finest) f120": {
+   "seed_max": 0.01,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.01,
+    "42": 0.01,
+    "43": -0.02
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "4 beside: edge scale (bands mid) f8": {
+   "seed_max": 0.01,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.01,
+    "42": 0.0,
+    "43": -0.01
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "4 beside: edge scale (bands mid) f24": {
+   "seed_max": 0.02,
+   "mean_max": 0.0033,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.0,
+    "42": 0.02,
+    "43": -0.01
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "4 beside: edge scale (bands mid) f120": {
+   "seed_max": 0.01,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.0,
+    "42": 0.01,
+    "43": -0.01
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "5 THIN LINES eyes (crisp c, all)": {
+   "seed_max": 0.0,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": -0.004,
+    "42": -0.02,
+    "43": -0.051
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "5 beside: quill (crisp c, all)": {
+   "seed_max": 0.015,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.015,
+    "42": -0.006,
+    "43": -0.029
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "5 beside: head (crisp c, all)": {
+   "seed_max": 0.009,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.003,
+    "42": 0.009,
+    "43": -0.027
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "6 LUMA mean Y frame 0 (dark)": {
+   "seed_max": 0.0,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": -0.1,
+    "42": 0.0,
+    "43": -0.1
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "6 LUMA mean Y frame 8 (dark)": {
+   "seed_max": 0.3,
+   "mean_max": 0.267,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.3,
+    "42": 0.3,
+    "43": 0.2
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "6 LUMA mean Y frame 24 (dark)": {
+   "seed_max": 0.2,
+   "mean_max": 0.2,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.2,
+    "42": 0.2,
+    "43": 0.2
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "6 LUMA mean Y frame 120 (dark)": {
+   "seed_max": 0.4,
+   "mean_max": 0.3,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.3,
+    "42": 0.4,
+    "43": 0.2
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "7 LAST FRAME vs last picture dB": {
+   "seed_max": 0.27,
+   "mean_max": 0.2167,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.26,
+    "42": 0.27,
+    "43": 0.12
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "7 frame 0 vs start picture dB": {
+   "seed_max": 0.01,
+   "mean_max": 0.0,
+   "worse": "lower",
+   "gaps": {
+    "44": -0.02,
+    "42": 0.01,
+    "43": -0.09
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "BACKGROUND ratio_own (bgstab)": {
+   "seed_max": 0.081,
+   "mean_max": 0.06467,
+   "worse": "higher",
+   "gaps": {
+    "44": 0.079,
+    "42": 0.034,
+    "43": 0.081
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "swim px a frame (own mask)": {
+   "seed_max": 0.005,
+   "mean_max": 0.004,
+   "worse": "higher",
+   "gaps": {
+    "44": 0.005,
+    "42": 0.002,
+    "43": 0.005
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "camera px a frame": {
+   "seed_max": 0.0,
+   "mean_max": 0.0,
+   "worse": "higher",
+   "gaps": {
+    "44": 0.0,
+    "42": -0.01,
+    "43": 0.0
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "static_frac": {
+   "seed_max": 0.013,
+   "mean_max": 0.01,
+   "worse": "signed",
+   "gaps": {
+    "44": 0.013,
+    "42": 0.01,
+    "43": 0.007
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "KD camera slide: max shift px (sway)": {
+   "seed_max": 0.0,
+   "mean_max": 0.0,
+   "worse": "higher",
+   "gaps": {
+    "44": 0.0,
+    "42": 0.0,
+    "43": 0.0
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "KD luma f8 vs start picture (dark)": {
+   "seed_max": 0.3,
+   "mean_max": 0.267,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.3,
+    "42": 0.3,
+    "43": 0.2
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "KD luma f24 vs start picture (dark)": {
+   "seed_max": 0.2,
+   "mean_max": 0.2,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.2,
+    "42": 0.2,
+    "43": 0.2
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  },
+  "KD luma f120 vs start picture (dark)": {
+   "seed_max": 0.4,
+   "mean_max": 0.3,
+   "worse": "lower",
+   "gaps": {
+    "44": 0.3,
+    "42": 0.4,
+    "43": 0.2
+   },
+   "from": "fl1634eh2-bal against fl1634eh1-base"
+  }
+ }
+}

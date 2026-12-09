@@ -1,0 +1,58 @@
+/home/smarton/fasth3/data/t1634/post/QUAL-fl1634ah2-bal-vs-fl1634ah1-base.txt
+cell tx10: arm fl1634ah2-bal against base fl1634ah1-base, seeds 44 42 43. Per seed: arm/base gap; gap > 0 = arm worse.
+line                                      worse   seed 44                   seed 42                   seed 43                     largest       mean  max |gap|
+first pass: luma PSNR dB (min)            -       19.23                     17.31                     20.86                             -          -
+first pass: PCC denoised latent           -       0.8858                    0.8312                    0.9226                            -          -
+first pass: PCC frames (steps1429)        lower   0.8305/1.0000 +0.1695     0.7798/1.0000 +0.2202     0.9003/1.0000 +0.0997       +0.2202   +0.16313     0.2202
+first pass: audio cosine                  -       0.9847                    0.9609                    0.9825                            -          -
+1 FLICKER still area, own (flicker1634c)  higher  10.0610/10.2821 -0.2211   6.9572/5.5454 +1.4118     3.2947/3.1680 +0.1267       +1.4118   +0.43913     1.4118
+1 beside: flicker on B's still area       higher  10.5958/10.2821 +0.3137   7.2151/5.5454 +1.6697     3.3693/3.1680 +0.2013       +1.6697   +0.72823     1.6697
+2 PULSE whole frame amp (pulse1634c)      higher  0.6466/0.6350 +0.0116     0.8186/0.6596 +0.1590     0.5546/0.5482 +0.0064       +0.1590   +0.05900     0.1590
+2 beside: still amp (pulse1432)           -       n/a                       n/a                       n/a                               -          -
+3 HELD FRAMES % (cadence)                 higher  0.0/0.0 +0.0              0.0/0.0 +0.0              0.0/0.0 +0.0                   +0.0      +0.00        0.0
+6 LUMA mean Y frame 0 (dark)              lower   70.8/70.9 +0.1            69.5/64.3 -5.2            113.1/112.1 -1.0               +0.1      -2.03        5.2
+6 LUMA mean Y frame 8 (dark)              lower   73.4/72.1 -1.3            68.7/69.0 +0.3            113.7/113.1 -0.6               +0.3      -0.53        1.3
+6 LUMA mean Y frame 24 (dark)             lower   67.5/65.1 -2.4            75.0/75.8 +0.8            115.2/115.3 +0.1               +0.8      -0.50        2.4
+6 LUMA mean Y frame 120 (dark)            lower   101.8/104.9 +3.1          80.3/84.3 +4.0            107.4/108.4 +1.0               +4.0      +2.70        4.0
+BACKGROUND ratio_own (bgstab)             higher  0.826 -0.174              1.190 +0.190              0.952 -0.048                 +0.190    -0.0107      0.190
+swim px a frame (own mask)                higher  0.530/0.642 -0.112        0.660/0.554 +0.106        0.201/0.211 -0.010           +0.106    -0.0053      0.112
+camera px a frame                         higher  18.66/18.60 +0.06         19.72/19.28 +0.44         8.51/8.47 +0.04               +0.44     +0.180       0.44
+static_frac                               signed  0.117/0.181 -0.064        0.270/0.283 -0.013        0.678/0.677 +0.001           +0.001    -0.0253      0.064
+
+/home/smarton/fasth3/data/t1656/post/QUAL-fl1634eh2-bal-vs-fl1634eh1-base.txt
+cell fl10: arm fl1634eh2-bal against base fl1634eh1-base, seeds 44 42 43. Per seed: arm/base gap; gap > 0 = arm worse.
+line                                      worse   seed 44                   seed 42                   seed 43                     largest       mean  max |gap|
+first pass: luma PSNR dB (min)            -       28.71                     28.89                     29.04                             -          -
+first pass: PCC denoised latent           -       0.9873                    0.9905                    0.9897                            -          -
+first pass: PCC frames (steps1429)        lower   0.9649/1.0000 +0.0351     0.9697/1.0000 +0.0303     0.9685/1.0000 +0.0315       +0.0351   +0.03230     0.0351
+first pass: audio cosine                  -       0.5043                    0.6601                    0.7776                            -          -
+1 FLICKER static_text (method)            higher  0.174/0.174 +0.000        0.168/0.160 +0.008        0.173/0.170 +0.003           +0.008    +0.0037      0.008
+1 FLICKER static_leaves (method)          higher  0.176/0.183 -0.007        0.139/0.134 +0.005        0.186/0.182 +0.004           +0.005    +0.0007      0.007
+2 PULSE still amp (pulse1432)             higher  0.0715/0.0261 +0.0454     0.0401/0.0411 -0.0010     0.0458/0.0484 -0.0026       +0.0454   +0.01393     0.0454
+3 HELD FRAMES % (cadence)                 higher  8.0/9.0 -1.0              10.0/12.0 -2.0            8.0/8.0 +0.0                   +0.0      -1.00        2.0
+4 FUR DETAIL frame 8 (perframe)           lower   1.81/1.92 +0.11           2.08/1.99 -0.09           2.03/1.95 -0.08               +0.11     -0.020       0.11
+4 FUR DETAIL frame 24 (perframe)          lower   1.85/1.84 -0.01           1.94/1.90 -0.04           1.95/1.88 -0.07               -0.01     -0.040       0.07
+4 FUR DETAIL frame 120 (perframe)         lower   2.72/2.62 -0.10           2.64/2.64 +0.00           2.13/1.96 -0.17               +0.00     -0.090       0.17
+4 beside: hair scale (bands finest) f8    lower   1.13/1.14 +0.01           1.15/1.15 +0.00           1.15/1.13 -0.02               +0.01     -0.003       0.02
+4 beside: hair scale (bands finest) f24   lower   1.16/1.16 +0.00           1.12/1.14 +0.02           1.15/1.14 -0.01               +0.02     +0.003       0.02
+4 beside: hair scale (bands finest) f120  lower   1.20/1.21 +0.01           1.19/1.20 +0.01           1.16/1.14 -0.02               +0.01     +0.000       0.02
+4 beside: edge scale (bands mid) f8       lower   1.08/1.09 +0.01           1.09/1.09 +0.00           1.09/1.08 -0.01               +0.01     +0.000       0.01
+4 beside: edge scale (bands mid) f24      lower   1.11/1.11 +0.00           1.06/1.08 +0.02           1.09/1.08 -0.01               +0.02     +0.003       0.02
+4 beside: edge scale (bands mid) f120     lower   1.14/1.14 +0.00           1.13/1.14 +0.01           1.12/1.11 -0.01               +0.01     +0.000       0.01
+5 THIN LINES eyes (crisp c, all)          lower   1.763/1.759 -0.004        1.808/1.788 -0.020        1.769/1.718 -0.051           -0.004    -0.0250      0.051
+5 beside: quill (crisp c, all)            lower   1.195/1.210 +0.015        1.186/1.180 -0.006        1.250/1.221 -0.029           +0.015    -0.0067      0.029
+5 beside: head (crisp c, all)             lower   1.510/1.513 +0.003        1.519/1.528 +0.009        1.553/1.526 -0.027           +0.009    -0.0050      0.027
+6 LUMA mean Y frame 0 (dark)              lower   123.3/123.2 -0.1          123.5/123.5 +0.0          123.5/123.4 -0.1               +0.0      -0.07        0.1
+6 LUMA mean Y frame 8 (dark)              lower   122.0/122.3 +0.3          122.0/122.3 +0.3          122.0/122.2 +0.2               +0.3      +0.27        0.3
+6 LUMA mean Y frame 24 (dark)             lower   121.2/121.4 +0.2          121.8/122.0 +0.2          121.6/121.8 +0.2               +0.2      +0.20        0.2
+6 LUMA mean Y frame 120 (dark)            lower   120.8/121.1 +0.3          120.1/120.5 +0.4          120.5/120.7 +0.2               +0.4      +0.30        0.4
+7 LAST FRAME vs last picture dB           lower   33.97/34.23 +0.26         33.94/34.21 +0.27         34.00/34.12 +0.12             +0.27     +0.217       0.27
+7 frame 0 vs start picture dB             lower   36.46/36.44 -0.02         36.71/36.72 +0.01         36.73/36.64 -0.09             +0.01     -0.033       0.09
+BACKGROUND ratio_own (bgstab)             higher  1.079 +0.079              1.034 +0.034              1.081 +0.081                 +0.081    +0.0647      0.081
+swim px a frame (own mask)                higher  0.071/0.066 +0.005        0.069/0.067 +0.002        0.072/0.067 +0.005           +0.005    +0.0040      0.005
+camera px a frame                         higher  0.00/0.00 +0.00           0.00/0.01 -0.01           0.00/0.00 +0.00               +0.00     -0.003       0.01
+static_frac                               signed  0.710/0.697 +0.013        0.702/0.692 +0.010        0.715/0.708 +0.007           +0.013    +0.0100      0.013
+KD camera slide: max shift px (sway)      higher  0/0 +0                    0/0 +0                    0/0 +0                           +0       +0.0          0
+KD luma f8 vs start picture (dark)        lower   122.0/122.3 +0.3          122.0/122.3 +0.3          122.0/122.2 +0.2               +0.3      +0.27        0.3
+KD luma f24 vs start picture (dark)       lower   121.2/121.4 +0.2          121.8/122.0 +0.2          121.6/121.8 +0.2               +0.2      +0.20        0.2
+KD luma f120 vs start picture (dark)      lower   120.8/121.1 +0.3          120.1/120.5 +0.4          120.5/120.7 +0.2               +0.4      +0.30        0.4

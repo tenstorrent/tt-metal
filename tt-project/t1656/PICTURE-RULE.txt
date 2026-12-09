@@ -1,0 +1,101 @@
+TASK 1656 PICTURE RULE. Written 2026-12-09 11:51 EST, before any render or read of a new clip. Never rewritten.
+
+Scope: Flash with MINIMAX_H3_FLASH_FACTORED (0 | 1 | ff1 | to_qkv) and the experiment key MINIMAX_H3_FLASH_FACTORED_WIDE.
+Cells: fl10 = 10 s first + last, hedgehog ex4, 1344x768, 243 frames; tx10 = 10 s text, same size.
+An arm is read against a base from the same noise, the same tree and the same box. On the ltx-rt tip the fl10 base
+carries the BALANCED pins by default (a3bcb6465a02); the tx10 base keeps the table.
+Seeds: 44, 42, 43, 46, 47, 48.
+Record: task 1634's read stays a miss. This rule does not judge it again; its clips only measure the scatter.
+
+1. THE SCATTER. Measured on the rounding-only pair, pins against base with no factored weights, clips of task 1634 on
+   disk, seeds 44 42 43: fl10 fl1634eh2-bal against fl1634eh1-base, tx10 fl1634ah2-bal against fl1634ah1-base.
+   Full table: SCATTER-rounding-only.txt beside this file. A gap is in the worse direction (positive = the arm is
+   worse), taken from the tables' printed values by scatter1656.py.
+   Which arm of a rounding-only pair is called the base is arbitrary, so "the largest gap the pair shows" is the largest
+   size of gap, |gap|, over its three seeds, and its mean gap is |three-seed mean gap|. (The signed numbers, floored at 0,
+   are in ALLOW-rounding-only-signed.json for the record; they are not the rule: with them an arm that changes nothing
+   would miss about half of the seeds on every line where the pins happened to read better.)
+
+2. EVERY LINE, PER SEED AND ON THE MEAN. On each seed a line's gap against base may be at most seed_max of that line.
+   The six-seed mean gap may be at most mean_max. The numbers are listed at the end and in ALLOW-rule.json
+   (read with: scatter1656.py --allow ALLOW-rule.json <table>). static_frac has no worse direction: shown, not judged.
+   A gap equal to its number passes.
+
+3. HARD LINES. These carry their own numbers, not the allowance of 2.
+   a. FUR DETAIL on fl10, gap = base - arm:
+        frame 8:  each seed at most 0.11; six-seed mean at most 0.05.
+        frame 24: each seed at most 0.03; six-seed mean at most 0.02.
+      Where they come from: the pair reads f8 +0.11 -0.09 -0.08 (seed 44: 1.81 against 1.92) and f24 -0.01 -0.04 -0.07.
+      f8 seed = the pair's largest gap; f24 seed = the largest distance of a pair gap from the pair's own mean; the means =
+      about one standard error of a six-seed mean at that spread. The softening this task hunts (1634's factored arm on
+      the pinned base: f8 +0.11 +0.19 +0.06, f24 +0.10 +0.10 +0.13) misses each of the four numbers but f8 on seeds 44, 43.
+   b. CHEST FUR BY EYE on fl10: on the full-size crop sheets (chest window 180x110 at 280,480, pixels doubled, rows start
+      picture / base / arm) at frames 8 and 24 of every seed, and in the pair video at full size, the arm's chest fur may
+      not read softer or more smeared than the base's on any seed. The read is written per seed (softer / same / sharper)
+      before that pair's fur numbers are opened. A read and a number that disagree are a miss until a second look explains
+      it (message id 2382: a number only after videos and crops agree).
+   c. BACKGROUND ratio_own at most 1.10 on each seed and on the six-seed mean, in both cells. (The rounding-only pair
+      itself reads 1.190 on tx10 seed 42; the line gets no allowance for that.)
+   d. LUMA, darkening is a defect: the fall of the frame mean Y (base - arm) at frames 0, 8, 24, 120 may be at most the
+      pair's largest fall on each seed and at most the pair's three-seed mean fall on the six-seed mean, signed, neither
+      under one print step (0.1 grey):
+        fl10  f0 0.1 / 0.1   f8 0.3 / 0.27   f24 0.2 / 0.2   f120 0.4 / 0.3      (seed / mean, grey levels)
+        tx10  f0 0.1 / 0.1   f8 0.3 / 0.1    f24 0.8 / 0.1   f120 4.0 / 2.7
+      The fl10 lines "KD luma f8, f24, f120 vs start picture" take the fl10 numbers of the same frame.
+
+4. THE CHEAP CHECKS (step 2: (a) the wide intermediate, (b) ff1 only; fl10). An arm keeps the hard lines when on seed 44
+   fur f8 gap is at most 0.11, fur f24 gap at most 0.03, the chest read is not softer, the background ratio is at most
+   1.10 and the luma falls are inside 3d. Seeds 42 and 43 of the same job are read beside it by the same per-seed
+   numbers; a seed that breaks one is named in the FIRST note and the arm then does not count as keeping the lines.
+   If neither (a) nor (b) keeps them, the task ends by its stop condition with the pairs as a proposal.
+
+5. VERDICT PER CELL (step 3, six seeds). A cell holds when every line of 2 and every hard line of 3 passes on each of
+   the six seeds and on the mean. A cell that misses a line is not landed: its pairs and per-seed table go to the chat
+   as a proposal. Method of message id 2382: a difference video under each colour video, one encode for every clip,
+   first frames against the start picture, a number only after videos and crops agree.
+
+NUMBERS OF 2 (seed_max / mean_max; hard lines already replaced by 3):
+fl10
+  first pass: PCC frames (steps1429)             0.0351 / 0.0323
+  1 FLICKER static_text (method)                 0.008 / 0.00367
+  1 FLICKER static_leaves (method)               0.007 / 0.00067
+  2 PULSE still amp (pulse1432)                  0.0454 / 0.01393
+  3 HELD FRAMES % (cadence)                      2 / 1
+  4 FUR DETAIL frame 8 (perframe)                0.11 / 0.05  [hard 3a]
+  4 FUR DETAIL frame 24 (perframe)               0.03 / 0.02  [hard 3a]
+  4 FUR DETAIL frame 120 (perframe)              0.17 / 0.09
+  4 beside: hair scale (bands finest) f8         0.02 / 0.0033
+  4 beside: hair scale (bands finest) f24        0.02 / 0.0033
+  4 beside: hair scale (bands finest) f120       0.02 / 0
+  4 beside: edge scale (bands mid) f8            0.01 / 0
+  4 beside: edge scale (bands mid) f24           0.02 / 0.0033
+  4 beside: edge scale (bands mid) f120          0.01 / 0
+  5 THIN LINES eyes (crisp c, all)               0.051 / 0.025
+  5 beside: quill (crisp c, all)                 0.029 / 0.00667
+  5 beside: head (crisp c, all)                  0.027 / 0.005
+  6 LUMA mean Y frame 0 (dark)                   0.1 / 0.1  [hard 3d]
+  6 LUMA mean Y frame 8 (dark)                   0.3 / 0.27  [hard 3d]
+  6 LUMA mean Y frame 24 (dark)                  0.2 / 0.2  [hard 3d]
+  6 LUMA mean Y frame 120 (dark)                 0.4 / 0.3  [hard 3d]
+  7 LAST FRAME vs last picture dB                0.27 / 0.2167
+  7 frame 0 vs start picture dB                  0.09 / 0.0333
+  BACKGROUND ratio_own (bgstab)                  0.1 / 0.1  [hard 3c: ratio 1.10]
+  swim px a frame (own mask)                     0.005 / 0.004
+  camera px a frame                              0.01 / 0.0033
+  KD camera slide: max shift px (sway)           0 / 0
+  KD luma f8 vs start picture (dark)             0.3 / 0.27  [hard 3d]
+  KD luma f24 vs start picture (dark)            0.2 / 0.2  [hard 3d]
+  KD luma f120 vs start picture (dark)           0.4 / 0.3  [hard 3d]
+tx10
+  first pass: PCC frames (steps1429)             0.2202 / 0.16313
+  1 FLICKER still area, own (flicker1634c)       1.4118 / 0.43913
+  1 beside: flicker on B's still area            1.6697 / 0.72823
+  2 PULSE whole frame amp (pulse1634c)           0.159 / 0.059
+  3 HELD FRAMES % (cadence)                      0 / 0
+  6 LUMA mean Y frame 0 (dark)                   0.1 / 0.1  [hard 3d]
+  6 LUMA mean Y frame 8 (dark)                   0.3 / 0.1  [hard 3d]
+  6 LUMA mean Y frame 24 (dark)                  0.8 / 0.1  [hard 3d]
+  6 LUMA mean Y frame 120 (dark)                 4 / 2.7  [hard 3d]
+  BACKGROUND ratio_own (bgstab)                  0.1 / 0.1  [hard 3c: ratio 1.10]
+  swim px a frame (own mask)                     0.112 / 0.00533
+  camera px a frame                              0.44 / 0.18
