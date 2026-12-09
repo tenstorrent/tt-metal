@@ -61,7 +61,7 @@ TERMED=; trap 'TERMED=1' TERM HUP INT
 # env execs nice, nice execs python: $! is the driver itself. The broker's own TT_VISIBLE_DEVICES, if it sets one, is kept.
 env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
   ${TT_VISIBLE_DEVICES+TT_VISIBLE_DEVICES=$TT_VISIBLE_DEVICES} \
-  LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
+  LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B TT_METAL_KERNEL_PATH=$W PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
   HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit \
   MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 MINIMAX_H3_FLASH_PATH=$T/models/flash MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 \
@@ -77,6 +77,7 @@ while kill -0 $PID 2> /dev/null; do
   if [ -z "$WHY" ]; then
     if [ -n "$TERMED" ]; then WHY="TERMED the broker's SIGTERM"
     elif [ $now -ge $((START + BUDGET - 5)) ]; then WHY="STOPPED the budget of $BUDGET s"
+    elif [ -n "${TTP_YIELD_FILE:-}" ] && [ -e "$TTP_YIELD_FILE" ]; then WHY="YIELDED the stop file of the serving project's yield guard"
     elif [ $((i % 5)) = 0 ] && ! idle; then WHY="YIELDED users first: $(head -c 160 $J/idle.last | tr '\n' ' ')"
     fi
     if [ -n "$WHY" ]; then say "stopping the driver: $WHY"; kill -TERM $PID 2> /dev/null; SENT=$now; fi
