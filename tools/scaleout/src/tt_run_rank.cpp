@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -144,28 +144,17 @@ bool core_dumping(pid_t pid) {
 
 // ---- this host's MPI install, as the rank will load it -----------------------------------------------------------
 // The Open MPI library this host resolves (dlopen, the same lookup the program's own link will do) and the PMIx library
-// this wrapper is running on. The version token after "Open MPI v" (e.g. 5.0.7rc2), empty when there is no libmpi here.
+// this wrapper is running on. The Open MPI version (e.g. 5.0.7rc2) is empty when the host cannot supply it.
 std::string host_open_mpi_version() {
     for (const char* name : {"libmpi.so.40", "libmpi.so"}) {
         void* lib = ::dlopen(name, RTLD_LAZY | RTLD_LOCAL);
         if (lib == nullptr) {
             continue;
         }
-        using get_version_t = int (*)(char*, int*);
-        auto get_version = reinterpret_cast<get_version_t>(::dlsym(lib, "MPI_Get_library_version"));
-        std::string out;
-        if (get_version != nullptr) {
-            char buf[512] = {};
-            int len = 0;
-            if (get_version(buf, &len) == 0) {
-                const std::string text(buf, static_cast<size_t>(std::max(0, std::min(len, 511))));
-                const auto at = text.find("Open MPI v");
-                if (at != std::string::npos) {
-                    const auto end = text.find_first_of(", \n", at + 10);
-                    out = text.substr(at + 10, end == std::string::npos ? std::string::npos : end - (at + 10));
-                }
-            }
-        }
+        // The remote host can load a different MPI build than the one used to compile this wrapper.
+        // Open MPI exports its own NUL-terminated version string, including the release suffix.
+        const auto* version = static_cast<const char*>(::dlsym(lib, "ompi_version_string"));
+        const std::string out = version != nullptr ? version : "";
         ::dlclose(lib);
         if (!out.empty()) {
             return out;
@@ -546,6 +535,45 @@ void read_rank_reports(int fd, std::string& buffer, pid_t child) {
     }
 }
 
+// The write end closes on exec or carries one errno on exec failure. A slow exec must
+// leave the supervision loop free to notice a stop or the loss of the launcher daemon.
+void check_program_start(int& fd, const char* program, pid_t child) {
+    int err = 0;
+    ssize_t n;
+    do {
+        n = ::read(fd, &err, sizeof err);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno == EAGAIN) {
+        return;
+    }
+    const int read_errno = errno;
+    ::close(fd);
+    fd = -1;
+    if (n == sizeof err) {
+        report(std::string("cannot run ") + program + ": " + std::strerror(err), 127, 0, child);
+    } else if (n != 0) {
+        report(
+            n < 0 ? std::string("cannot read exec status: ") + std::strerror(read_errno) : "incomplete exec status",
+            127,
+            0,
+            child);
+    } else if (g_stop_signal == 0) {
+        const RankReport started{
+            RankReportCode::PROGRAM_STARTED,
+            host_name(),
+            {},
+            g_job.me,
+            0,
+            0,
+            {},
+            rank_control::CheckpointState::REACHED};
+        emit_checkpoint(
+            started,
+            "[rank " + std::string(rank_name()) + "] up (on " + started.host + ", pid " + std::to_string(child) + ") ");
+        say_versions(host_name());
+    }
+}
+
 void disconnect() {
 #ifdef TT_RUN_RANK_HAS_PMIX
     if (g_job.tool) {
@@ -621,8 +649,9 @@ int main(int argc, char** argv) {
     if (::pipe2(status_pipe, O_CLOEXEC) != 0) {
         status_pipe[0] = status_pipe[1] = -1;
     }
-    if (::pipe2(exec_pipe, O_CLOEXEC) != 0) {
-        exec_pipe[0] = exec_pipe[1] = -1;
+    if (::pipe2(exec_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        std::perror("tt-run-rank: exec status pipe");
+        return 127;
     }
     if (::pipe2(events_pipe, O_CLOEXEC) != 0) {
         events_pipe[0] = events_pipe[1] = -1;
@@ -690,35 +719,7 @@ int main(int argc, char** argv) {
     }
     g_child = child;
     ::sigprocmask(SIG_SETMASK, &previous_mask, nullptr);  // a signal held since startup is forwarded now
-    // Confirm this rank's exec for the startup guard, or report where the program could not be run.
-    std::string exec_error;
-    if (exec_pipe[0] >= 0) {
-        ::close(exec_pipe[1]);
-        int err = 0;
-        ssize_t n = 0;
-        do {
-            n = ::read(exec_pipe[0], &err, sizeof err);
-        } while (n < 0 && errno == EINTR);
-        ::close(exec_pipe[0]);
-        if (n == static_cast<ssize_t>(sizeof err)) {
-            exec_error = std::string("cannot run ") + argv[first] + ": " + std::strerror(err);
-        }
-    }
-    if (exec_error.empty()) {
-        const RankReport started{
-            RankReportCode::PROGRAM_STARTED,
-            host_name(),
-            {},
-            g_job.me,
-            0,
-            0,
-            {},
-            rank_control::CheckpointState::REACHED};
-        emit_checkpoint(
-            started,
-            "[rank " + std::string(rank_name()) + "] up (on " + started.host + ", pid " + std::to_string(child) + ") ");
-        say_versions(host_name());
-    }
+    ::close(exec_pipe[1]);
     for (const int fd : {status_pipe[1], events_pipe[0]}) {
         if (fd >= 0) {
             ::close(fd);
@@ -732,11 +733,6 @@ int main(int argc, char** argv) {
     }
     g_job.events_fd = events_pipe[1];
     connect_tool(daemon);
-    if (!exec_error.empty()) {
-        report(
-            exec_error, 127, 0, child);  // the program is not on this host (its environment, the checkout, the build)
-    }
-
     // Wait for the program, reading what it writes on TT_RUN_RANK_FD as it writes it. A crash still writing its core
     // dump is ended after 10 s, at once when the job is stopping. A program still running the stop grace after a stop
     // reached it (or after it reported its own failure) is killed. A program whose daemon is
@@ -753,17 +749,22 @@ int main(int argc, char** argv) {
         // Seen ended first, then reaped: no signal is sent to its pid once another process may have it.
         siginfo_t info{};
         const int waited = ::waitid(P_PID, child, &info, WEXITED | WNOHANG | WNOWAIT);
-        if (waited == 0 && info.si_pid == child) {
-            g_child = -1;
-            ::waitpid(child, &status, 0);
-            break;
-        }
         if (waited < 0 && errno != EINTR) {
             wait_errno = errno;
             g_child = -1;
             break;
         }
-        read_rank_reports(status_pipe[0], said, child);
+        if (exec_pipe[0] >= 0) {
+            check_program_start(exec_pipe[0], argv[first], child);
+        }
+        if (waited == 0 && info.si_pid == child) {
+            g_child = -1;
+            ::waitpid(child, &status, 0);
+            break;
+        }
+        if (exec_pipe[0] < 0) {
+            read_rank_reports(status_pipe[0], said, child);
+        }
         if (orphaned_ticks < 0 && (::getppid() != daemon || g_daemon_lost != 0)) {
             orphaned_ticks = 0;
             std::fprintf(
