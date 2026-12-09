@@ -243,3 +243,12 @@ State at the start of this run: chain1561 was running on land head b4574fcadc8b 
   (a live stream held blx04, then another FastH3 job in the broker); it retries every 5 min. Nothing of this task is
   in blx04's broker between tries.
 - Next step unchanged: 'Exact next step' of run 6019 above.
+
+## Run 6040 (12-09, about 01:12-01:25 EST): the 22:10 PST lanes update read, nothing moved
+
+- Update (coordinator, 22:10 PST 12-08): yyz2-d26u08 is out as first lane (its chips wait for a reset by Quad); take
+  the first READY among yyz2-d30u08, yyz2-c21u08 and f201. Read by ssh at 01:18 EST: yyz2-d30u08 and yyz2-c21u08 have
+  DONE-base/build/check/flash/small/transformer/venv and no READY; f201 has no marker posted yet. No lane is usable.
+- chain1561 (pid 1234914) and land1561.sh (pid 1392974), both in run 6019, still run. headf.1 refused 4 times
+  (01:12 EST: another FastH3 job in blx04's broker); nothing of this task is in the broker between tries.
+- Next step unchanged: 'Exact next step' of run 6019 above.
