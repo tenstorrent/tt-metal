@@ -2392,18 +2392,24 @@ class TestJobOwnership:
 
         # prterun ends the job after losing a remote daemon but exits 0: tt-run fails the job and names the host.
         banner = (
-            "worker: No such file or directory\n"
             "PRTE has lost communication with a remote daemon.\n"
             "  HNP daemon   : [prterun-h0-1@0,0] on node h0\n"
             "  Remote daemon: [prterun-h0-1@0,4] on node h4\n"
         )
-        script = f"printf %s {shlex.quote(banner)} >&2; exit 0"
+        workload_error = "worker: No such file or directory\n"
+        script = f"printf %s {shlex.quote(workload_error + banner)} >&2; exit 0"
         text, rc = self._logged_rc(lambda: run_launcher(["bash", "-c", script], cwd=Path.cwd()))
         assert rc == 1, text
         assert "lost its daemon on h4" in text and "job end: outcome=failed exit=1" in text, text
         daemon_error = "h4: prted: error while loading shared libraries: libpmix.so"
         message, _ = ttrun_module.LaunchedJob.describe_rank_failure(daemon_error + "\n" + banner, 1)
         assert daemon_error in message
+        bare_error = daemon_error.removeprefix("h4: ")
+        message, _ = ttrun_module.LaunchedJob.describe_rank_failure(bare_error + "\n----\n" + banner, 127)
+        assert "host h4 cannot take part" in message and bare_error in message
+        # An earlier error separated from the banner by an unrelated message cannot be attributed to this host.
+        message, _ = ttrun_module.LaunchedJob.describe_rank_failure(bare_error + "\n" + workload_error + banner, 127)
+        assert "lost its daemon on h4" in message
 
     def test_unlaunchable_program_diagnostic(self):
         banner = (
