@@ -121,7 +121,7 @@ class MeshConfig:
             gathered = gathered_sliced
         return gathered
 
-    def reduce_scatter(self, tensor, ccl_manager, memory_config=None, axis=0):
+    def reduce_scatter(self, tensor, ccl_manager, memory_config=None, axis=0, linear=False, subdevice_id=None):
         """Sum partials over ``axis`` and keep this device's hidden slice; frees ``tensor``."""
         scattered = ttnn.experimental.reduce_scatter_minimal_async(
             tensor,
@@ -129,9 +129,10 @@ class MeshConfig:
             multi_device_global_semaphore=ccl_manager.get_rs_ping_pong_semaphore(),
             num_links=ccl_manager.num_links,
             memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG,
-            topology=ccl_manager.topology,
+            topology=ttnn.Topology.Linear if linear else ccl_manager.topology,
             cluster_axis=axis,
             barrier_semaphore=ccl_manager.get_barrier_semaphore(),
+            subdevice_id=subdevice_id,
         )
         # Free the input early to bound peak DRAM.
         tensor.deallocate(True)
