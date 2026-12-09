@@ -27,6 +27,8 @@ struct MatmulReduceScatterPrefillParams {
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::HiFi2;
     bool math_approx_mode = false;
     tt::tt_metal::MemoryConfig output_memory_config;
+    // first core of the plan's gx x gy grid
+    CoreCoord grid_start{0, 0};
     // The plan's inputs, not the plan: the solve is a pure function of them (memoized by solve_plan), so the default
     // program hash over these 16 scalars keys the program exactly, and a hot call neither copies nor hashes the plan's
     // per-chip schedules. plan() looks the solved plan up.
