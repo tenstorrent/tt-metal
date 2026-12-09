@@ -144,6 +144,21 @@ def test_fp32_width_shard_statistics(device, enabled_program_cache, shards):
                 assert torch.count_nonzero(padded[..., 1:]) == 0
 
 
+@pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
+@pytest.mark.parametrize("width,base", [(32768, 1025.0), (33024, 1025.0), (65536, 1050.1)])
+def test_fp32_width_shard_var_std_outlier_position(device, width, base):
+    values = torch.full((32, width), base, dtype=torch.float32)
+    # Identical populations in every row. Move the large residual from the
+    # beginning to the end of a shard without changing the FP64 variance.
+    for row, col in enumerate((0, 1, width // 8 - 1, width - 1)):
+        values[row::4, col] = 0
+    data = ttnn.from_torch(values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    for torch_op, tt_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
+        ref = torch_op(values.double(), dim=-1, keepdim=True, correction=0)
+        actual = ttnn.to_torch(tt_op(data, dim=-1, keepdim=True, correction=False)).double()
+        torch.testing.assert_close(actual, ref, rtol=2e-5, atol=0)
+
+
 @pytest.mark.parametrize("ttnn_op", [ttnn.var, ttnn.std], ids=["var", "std"])
 @pytest.mark.parametrize(
     "torch_dtype,ttnn_dtype",
