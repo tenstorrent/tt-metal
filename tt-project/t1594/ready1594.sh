@@ -14,7 +14,7 @@ ok() { echo "$F" | grep -q "^M $1 yes"; }
 for k in venv src build check flash base; do ok $k || { echo "ready1594: DONE-$k is missing on $BOX: not ready"; exit 3; }; done
 TXT=$(cat <<EOT
 READY yyz2-d26u08 (host bh-glx-803-d26u08): FastH3 device lane, written $(TZ=America/Toronto date '+%H:%M EST %m-%d') by FastH3 task #1594
-lane folder: $T (on the root disk: the box has no /mnt/raid; $(echo "$F" | awk '$1=="A"{print $2}') free)
+lane folder: $T (on the root disk; /mnt/raid is the spare NVMe Quad mounted for its own files, not ours; $(echo "$F" | awk '$1=="A"{print $2}') free)
 marker file: $T/READY
 tree: ltx-rt $(echo "$F" | awk '$1=="C"{print $2}'), checked out and built on the box at $T/tt-metal ($(s tt-metal)); Python at $T/venv
 weights, checked by sha256 against blx04's lists:

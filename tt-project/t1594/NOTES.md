@@ -232,3 +232,35 @@ Next steps:
   wakes a worker with the rows in $D/REPROOF.txt to judge.
 - After READY (coordinator's order): rebuild the box's tree at ltx-rt tip a29b7b89691c at nice 19 with a low job
   count (task 1588's tipstage1588.sh and tip1588.sh do this on yyz2-d30u08), then name the new build in READY.
+
+## Run 6119, the wait (03:45 EST 12-09; this section wins over the wait text above)
+
+State: set-up done, no READY. The proof clip's bytes differ from blx04's and six renders of the one request gave six
+clips (all after Quad's own reset of 01:54 EST). Diagnostic job x1-073331 (`/home/smarton/fasth3/data/t1594/DIAG.txt`):
+inputs and self-test equal, first difference in the video rows after forward 1 on 32 of 32 chips, no chip can be named.
+Quad's task 15473 holds lock yyz2-d26u08 since 03:07 EST (chip 05:00.0, tray 1 ASIC 5, NOC data fault, tray test with
+the automatic workaround). Coordinator, 03:14 EST: do not ask Quad again.
+
+The hand-off is `waiting` with two model-free stages (D = /home/smarton/fasth3/data/t1594):
+1. `retry_when` `tt-project/t1594/gate1594.sh`: exit 0 once the lock is free, occupancy allows a test and Quad's task
+   15473 has ended or a ledger entry above 8501 names vdd_min or Gen4; after 09:32 EST 12-09 it passes anyway
+   (`T1594_GATE_DEADLINE`). Its reads are in `D/gate.log`.
+   `on_pass_cmd` `tt-project/t1594/reproof1594.sh jobs`: two proof jobs under one hold of the lock (labels flashon-d26r,
+   flashon-d26s; a done label is skipped), rows in `D/REPROOF.txt`. Exit 10 box or lock busy, 11 under 32 chips,
+   12 a job failed or did not fit the step's 600 s.
+2. `retry_when` `tt-project/t1594/reproof1594.sh rows`, `on_pass_cmd` `tt-project/t1594/reproof1594.sh finish`: on
+   `BYTES_EQUAL` it writes PROOF.txt, puts READY on the box (ready1594.sh put), commits `tt-project/t1594/READY`, posts
+   the ROWS and READY notes, records o634's receipt and o639's progress, and writes the done hand-off
+   (`handoff1594.py ready`). Exit 5 bytes differ, 6 a text failed, 7 the marker or its commit failed.
+
+A woken worker reads the stage's `REPROOF_NO` line first:
+- 10: hand off `waiting` again with the same stages (`handoff1594.py wait`).
+- 11: one note to Quad with the chip count, then stop; no reset from our side.
+- 12: read `D/chain/<tag>.log`; `ttp lock yyz2-d26u08 -- tt-project/t1594/reproof1594.sh _jobs $(date +%s)` runs what
+  is left, then `reproof1594.sh jobs` writes the rows (done labels are skipped).
+- 5: no READY. Report the rows. If Quad's task had not ended (the gate passed on its deadline), wait again: a later
+  `DEADLINE` in gate1594.sh, new labels in `LABELS` of reproof1594.sh (done ones are skipped), `rm D/REPROOF.txt`.
+- 6 or 7: the finish steps repeat safely: fix the cause, then `TTP_RESULT=<file> reproof1594.sh finish`.
+
+After READY: rebuild the lane's tree at ltx-rt tip a29b7b89691c at nice 19 (follow-up in the done hand-off), then the
+proof clip and a seconds row again. The finish texts were dry-run on fake equal rows (blx04's own records) in /tmp.
