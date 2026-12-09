@@ -2,7 +2,7 @@
 
 Run 5932 (dispatched 2026-12-08 20:55 EST), run 5963 (woken 22:15 EST for review task 1570's finding). Branch `ttp/t1561-land-the-flash-15-s-first-last-extra-sdp`.
 
-## State (01:05 EST 12-09, run 6011): land head dda3df31bb44, chain waits for blx04's turn check
+## State (00:31 EST 12-09, run 6011): land head dda3df31bb44, chain waits for blx04's turn check
 
 - Land branch `ttp/t1561-land-the-flash-15-s-first-last-extra-sdp-land` (worktree `tt-project/worktrees/t1561-land`), head
   **dda3df31bb445b1aabd03aae319f50c2e8e1aa86** = origin/ltx-rt ba296b215de6 + the one code commit (193 added lines,
@@ -194,3 +194,4 @@ State at the start of this run: chain1561 was running on land head b4574fcadc8b 
   decoder at HiFi4 except on first + last jobs). The land commit is rebuilt on it with the op test's mesh fix.
   The HyperFlow 8-step text clip's old want e3cfdbb1a5528bec predates the decoder commit: see the section below
   for how the head check compares it.
+- 00:31 EST: chain1561 started detached (run 6011's folder: chain1561.log, chain1561.rc); it waits at the turn gate (events: tt-project/t1561/chain1561.results). Wake: `ttp detach --check tt-project/state/runs/6011/chain1561.rc`.
