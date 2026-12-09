@@ -924,8 +924,9 @@ def test_minimal_matmul_strided_reduce_scatter_moved_buffers_on_cache_hit(
     output) whose tensors and counter arrays sit at new addresses with new contents. A hit rewrites every tensor
     address and the counter slots that changed since the last call, so the calls move everything (A -> B), move it back
     (B -> A, where a stale counter record would skip the rewrite), move one tensor at a time, and finally run on
-    reallocated tensors. Each output must match torch and, byte for byte, a fresh-cache run of the same inputs. Every
-    call runs one program merged over the ring's devices.
+    reallocated tensors. Each output must match torch and, byte for byte, a fresh-cache run of the same inputs. With the
+    caller-owned counters the calls run one program merged over the ring's devices (asserted by the gtest
+    MinimalMatmulStridedReduceScatterProgramsTest.CallerCountersMergeOneProgram, not here).
     rows_free: an explicit worker count keeps the rows out of the key, so sets D and E (640 rows) hit the entry built
     at 512 rows, alternating with A (D -> A -> E -> D), and the reallocated set has 640 rows.
     fixed_rows: dispatch retargets the recorded slots in place, so the hits then go on around a trace capture + replay

@@ -768,7 +768,7 @@ MinimalMatmulProgramFactory::shared_variables_t minimal_matmul_factory_helper_co
         if (fuse_srs) {
             // OpSignaler's core-invariant args: the kernels read them at Crta::Dm::signaler_base(N_chunks), right after
             // the N_chunks outputs (the slots before them are fixed by the static_assert above).
-            TT_ASSERT(
+            TT_FATAL(
                 output_tensors.size() == N_chunks,
                 "minimal_matmul: {} outputs for {} chunks",
                 output_tensors.size(),
@@ -894,7 +894,6 @@ MinimalMatmulProgramFactory::shared_variables_t minimal_matmul_factory_helper_co
             in0_args.append(fused_args);
         }
         if (fuse_srs) {
-            // The signaler's core lists are the same on every core: they ride in the common args (dm_common_args).
             in0_args.push_back(static_cast<uint32_t>(core_id));
             // Per-core signaling: L1 base of the RS cores' per-MM-core progress counter array
             in0_args.push_back(srs_fused_op_signaler->mm_progress_counters_buffer);
@@ -934,7 +933,6 @@ MinimalMatmulProgramFactory::shared_variables_t minimal_matmul_factory_helper_co
             in1_args.append(fused_args);
         }
         if (fuse_srs) {
-            // The signaler's core lists are the same on every core: they ride in the common args (dm_common_args).
             in1_args.push_back(static_cast<uint32_t>(core_id));
             // Per-core signaling: L1 base of the RS cores' per-MM-core progress counter array
             in1_args.push_back(srs_fused_op_signaler->mm_progress_counters_buffer);

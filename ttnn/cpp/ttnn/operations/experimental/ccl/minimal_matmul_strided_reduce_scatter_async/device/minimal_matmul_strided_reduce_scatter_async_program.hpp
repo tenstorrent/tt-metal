@@ -28,8 +28,9 @@ struct MinimalMatmulStridedReduceScatterAsyncProgramFactory {
     static constexpr uint32_t kMatmulIn0ReceiverKernelIdx = 5;
     static constexpr uint32_t kMatmulIn1SenderKernelIdx = 6;
     static constexpr uint32_t kMatmulIn1ReceiverKernelIdx = 7;
-    // The per-coordinate programs of a range merge into one: they differ only in runtime args (the ring rank and the
-    // fabric connections).
+    // With caller-owned counters the per-coordinate programs of a range merge into one: they differ only in runtime
+    // args (the ring rank and the fabric connections). The op-owned counter scratch is allocated per coordinate, so
+    // without them each chip keeps its own program.
     static constexpr bool merge_per_device_programs = true;
 
     static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
@@ -53,10 +54,9 @@ struct MinimalMatmulStridedReduceScatterAsyncAdapterOperation {
 
 // The descriptor workload plus, per cached program, the slots of the caller-owned progress and credit counters: a cache
 // hit rewrites a counter slot only when its address changes, instead of walking every reader and matmul core of every
-// program. The common runtime args and these values are the same on every chip, so one patch serves a merged range.
-// A hit re-applies none of the adapter's buffer bindings: every tensor address is a common runtime arg rewritten by
-// override_runtime_arguments, and the counters are the per-core slots recorded here, so a Buffer* added to any
-// kernel's args must be patched there too.
+// program. A hit re-applies none of the adapter's buffer bindings: every tensor address is a common runtime arg
+// rewritten by override_runtime_arguments, and the counters are the per-core slots recorded here, so a Buffer* added to
+// any kernel's args must be patched there too.
 struct MinimalMatmulStridedReduceScatterAsyncMeshWorkloadFactory {
     using descriptor_adapter_t = ttnn::device_operation::MeshDeviceOperationAdapter<
         detail::MinimalMatmulStridedReduceScatterAsyncAdapterOperation>::
