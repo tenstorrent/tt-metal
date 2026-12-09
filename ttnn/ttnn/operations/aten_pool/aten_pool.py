@@ -313,5 +313,6 @@ def validate(
 
 
 # The registered C++ operation: same keyword-only arguments; returns the values, or (values, indices) with
-# return_indices. It also takes output_tensors=[values, indices] (preallocated outputs, keyword-only, last).
+# return_indices. It also takes output_tensor (the preallocated values) or output_tensors=[values, indices]
+# (preallocated outputs in return order), keyword-only, last.
 aten_pool = ttnn.aten_pool

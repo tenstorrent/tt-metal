@@ -11,12 +11,14 @@
 #include <fmt/format.h>
 
 #include "device/aten_pool_device_operation.hpp"
+#include "device/aten_pool_planner.hpp"
 
 namespace ttnn {
 
 namespace {
 
 using operations::aten_pool::AtenPoolParams;
+using operations::aten_pool::pooled_size;
 using operations::aten_pool::PoolMode;
 
 [[noreturn]] void value_error(const std::string& message) { throw std::invalid_argument(message); }
@@ -32,23 +34,6 @@ std::string join_values(const Values& values) {
 }
 
 std::string seq(const std::vector<int64_t>& v) { return fmt::format("({})", join_values(v)); }
-
-int64_t floor_div(int64_t a, int64_t b) {
-    int64_t q = a / b;
-    if ((a % b != 0) && ((a < 0) != (b < 0))) {
-        --q;
-    }
-    return q;
-}
-
-// torch's pooling_output_shape for one pooled dim (Python _out_size).
-int64_t out_size(int64_t n, int64_t k, int64_t s, int64_t p, int64_t d, bool ceil_mode) {
-    int64_t o = floor_div(n + 2 * p - d * (k - 1) - 1 + (ceil_mode ? s - 1 : 0), s) + 1;
-    if (ceil_mode && (o - 1) * s >= n + p) {
-        --o;
-    }
-    return o;
-}
 
 std::vector<uint32_t> to_u32(const std::vector<int64_t>& v) { return {v.begin(), v.end()}; }
 
@@ -120,7 +105,7 @@ void resolve_geometry(
             }
         }
         for (size_t i = 0; i < nd; ++i) {
-            if (padding_t[i] < 0 || padding_t[i] > floor_div(kernel[i], 2)) {
+            if (padding_t[i] < 0 || padding_t[i] > kernel[i] / 2) {  // kernel_size >= 1: Python's //
                 value_error(fmt::format("aten_pool: padding must be in [0, kernel_size // 2], got {}", seq(padding_t)));
             }
         }
@@ -190,7 +175,7 @@ void resolve_geometry(
     if (windowed) {
         for (size_t i = 0; i < nd; ++i) {
             const int64_t n = x_shape[rank - nd + i];
-            if (out_size(n, kernel[i], stride_t[i], padding_t[i], dilation_t[i], ceil_mode) < 1) {
+            if (pooled_size(n, kernel[i], stride_t[i], padding_t[i], dilation_t[i], ceil_mode) < 1) {
                 value_error(fmt::format(
                     "aten_pool: output size is too small for x {} and geometry ({}, {}, {}, {}, {})",
                     seq(x_shape),
@@ -231,6 +216,7 @@ AtenPoolResult aten_pool(
     const std::optional<std::vector<int64_t>>& output_size,
     bool return_indices,
     const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors) {
     // Python validate(), in its order.
     AtenPoolParams attrs;
@@ -258,13 +244,16 @@ AtenPoolResult aten_pool(
         attrs, mode, x_shape, kernel_size, stride, padding, dilation, ceil_mode, divisor_override, output_size);
     operations::aten_pool::check_support(x);
 
-    attrs.count_include_pad = count_include_pad;
+    // Only avg's divisor reads count_include_pad (CT arg 57 is 0 in every other mode, as in the Python), so the
+    // other modes key the default: calls that build one program share one cache entry, as the generic route's did.
+    attrs.count_include_pad = attrs.mode == PoolMode::AVG ? count_include_pad : true;
     attrs.return_indices = return_indices;
     attrs.output_memory_config = memory_config.has_value() ? *memory_config : ttnn::DRAM_MEMORY_CONFIG;
 
-    std::optional<Tensor> output;
+    std::optional<Tensor> output = output_tensor;
     std::optional<Tensor> output_indices;
     if (output_tensors.has_value()) {
+        TT_FATAL(!output_tensor.has_value(), "aten_pool: give output_tensor or output_tensors, not both");
         const size_t expected = return_indices ? 2 : 1;
         TT_FATAL(
             output_tensors->size() <= expected,

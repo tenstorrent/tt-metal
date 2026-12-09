@@ -29,7 +29,7 @@ struct AtenPoolDeviceOperation {
 
     // The preallocated outputs' specs and the plan (FootprintDoesNotFit), once per cached program.
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
-    // The key fixes every spec and the plan; only the outputs' placement against x can differ.
+    // The key fixes every spec and the plan; only where the given outputs lie (against x, each other) can differ.
     static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
 
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
