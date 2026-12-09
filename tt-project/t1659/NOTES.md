@@ -283,3 +283,50 @@ Next step at the wake:
    that and keep ledger #8772 open.
 4. Steps 4 and 5 of section 'Run 6398' unchanged (HyperFlow twin only on yyz2-c21u08 after Quad's word; no per-block
    compare before the coordinator's written go). Nothing on f201.
+
+## Run 6420, 17:32 EST 12-09: yyz2-c21u08 read after Quad's word, HyperFlow twin chain started
+
+Coordinator update of 17:25 EST: Quad's word on yyz2-c21u08 has come (32 of 32 chips, power cycle done 17:15 EST, Quad
+off the box); the HyperFlow twin may start there now beside the wait on the bf16 forward; read the box first.
+
+- 17:28 EST: ssh to yyz2-c21u08 and to yyz2-c31u02 failed with `connect to host 127.0.0.1 port 2244: Connection
+  refused` (the loopback forwards on the project host, which rebooted at 17:02 EST, were not up yet: `ss -ltn` showed
+  neither 2244 nor 2247). The bf16 chain's looks of 17:21 and 17:26 EST read `no status from yyz2-c31u02` for the same
+  reason. By 17:29 EST both forwards listened again without a step of mine. Nothing was lost by it: the jobs on the
+  boxes do not need the route.
+- The read of yyz2-c21u08 at 17:29 EST: it answers (`bh-glx-803-c21u08`, up 15 min, load 4.3), `lspci -d 1e52: | wc -l`
+  = 32, `/mnt/raid` mounted with 176 GB free, 509 GB memory free. Our folder
+  `/mnt/raid/smarton/fasth3-c21u08/cpu1659` is whole: `model/`, `venv/`, `weights.safetensors`, and in
+  `ref-hfr-fl-s44/`: `forward00.pt` (13:22 EST), `block-ckpt.pt` (13:55 EST; forward 2, block 15 of 50, 136 s a block,
+  peak 167.4 GB), `layout.pt`, the noise files, `text-state.pt`. `detach/bean-ref.rc` = 75. The stop file is the
+  guard's own (one line, `chip held by others: 1235263:... traytest ...`, written 13:50 EST); `job1659.sh` removes it
+  at its start (an empty one, an owner's pause, it never removes). No process of task 1659 ran there. Processes under
+  our user at that moment: Quad's CPU-only check shards (`/dev/shm/qp.*/.../reliability.sh`, nice 19), no chip holder
+  outside FastH3's folders (`chip=0`), `soak=0`. Quad's row at 17:26 EST: `quad=free; what=no Quad run; free: FastH3
+  device jobs`.
+- Started at 17:30 EST: `ttp detach hf1659 --idle-ok "waits on the CPU host" -- env YIELD_TOLD=1 DISK_GB=20
+  HOST_WAIT_S=172800 bash tt-project/t1659/bean/go1659.sh` (pid 2707707; rc file
+  `tt-project/state/runs/6420/hf1659.rc`; log `/home/smarton/fasth3/data/t1659/go1659.log`). `LOOK_GAP_S` is left at
+  the chain's 180 s (the 600 s of the earlier plan was for a start without Quad's word). Before it the stale
+  `/home/smarton/fasth3/data/t1659/go1659.host-deadline` (written 11:12 EST with the 18 h default) was removed, so the
+  48 h of this start count. First look 17:30:54 EST: `mem=509 disk=176 otherref=0 soak=0 chip=0 load=3 big=[]`, free
+  look 1 of 2; the second needs a new write of Quad's row at least 3 minutes later, then the job starts from the saved
+  state.
+- Task 1668's picture-only device jobs share this box from now (coordinator). They run from the lane folder
+  `/mnt/raid/smarton/fasth3-c21u08`, which the guard and the look count as FastH3's own (`mine()` in `guard1659.sh`,
+  the `chip` and `big` tests in `look1659.sh`), so they neither stop the render nor hold the chain back.
+- Left to render: 35 blocks of forward 2 and forwards 3-8 (335 blocks at about 135 s, about 12.6 h alone on the box,
+  longer beside device jobs), then the decode: an end at about 06:30-08:00 EST 12-10 if nothing yields. Lost in all:
+  no saved block (block 15 was the last saved one), and the wait from 13:58 to 17:30 EST.
+- The bf16 forward on yyz2-c31u02: block 8 of 50 at 17:16 EST (132.7 s a block), expected end 18:41-18:56 EST; chain
+  `bf16c31-1659` (pid 94925) and guard `guard1925-1659` (pid 886548, look at 19:08 EST) both run.
+
+Next steps (a wake):
+1. `ttp detach --check tt-project/state/runs/6408/bf16c31-1659.rc`: on 0 with
+   `/home/smarton/fasth3/data/t1659/bf16c31-started/fetched`, steps 1-3 of section 'Run 6417' (the row with
+   `rowbf16.py` through `fasth3-cpu`, the `FIRST:` line, the visible-defect line of section 'Run 6398, 16:55 EST').
+2. `ttp detach --check tt-project/state/runs/6420/hf1659.rc`: on 0 with `started/fetched`, read with `read1659.py`
+   and `cmp1659.py` against `/home/smarton/fasth3/data/t1524/hfr-fl/` by the rule at the top of this file; on 4 read
+   `started/FAILED` or `started/DEADLINE` and the job log's last 20 lines and first error line.
+3. Ledger #8772 (yyz2-c31u02) and #8728 (yyz2-c21u08) as before. No per-block compare before the coordinator's
+   written go. Nothing on f201. Nothing on yyz2-c31u02 between 19:25 and about 22:00 EST.
