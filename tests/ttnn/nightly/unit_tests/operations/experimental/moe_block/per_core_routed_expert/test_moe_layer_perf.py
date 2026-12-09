@@ -58,6 +58,9 @@ class Layer:
         hl, self.g_local = HEADS_PER_DEVICE, HEADS_PER_DEVICE * 2 * (EXPERTS // self.ring)
         self.num_experts = hl * EXPERTS
         self.ccl = CCLManager(mesh_device=mesh_device, num_links=2, topology=ttnn.Topology.Ring)
+        # moe_routed_combine_reduce_scatter's own semaphores: created once, used by that op only (see its docstring)
+        self.fused_sems = [ttnn.create_global_semaphore(mesh_device, self.ccl.ccl_cores, 0) for _ in range(3)]
+        self.fused_barrier = ttnn.create_global_semaphore(mesh_device, self.ccl.ccl_cores, 0)
         gen = torch.Generator().manual_seed(seed)
         heads_total = hl * mesh_device.shape[HEAD_AXIS]
         x = torch.randn(1, heads_total, self.n, D, generator=gen).bfloat16()
@@ -158,9 +161,16 @@ class Layer:
     def combine(self, y, index, w_all):
         return ops.moe_routed_combine([y], index[3], w_all, dtype=ttnn.bfloat16)
 
-    def reduce_scatter(self, combined):
-        return self.ccl.reduce_scatter(
-            ttnn.reshape(combined, [1, HEADS_PER_DEVICE, self.n, D]), dim=2, mesh_axis=RING_AXIS
+    def reduce_scatter(self, combined, **kwargs):
+        """The reduce-scatter as MAGI-2 calls it (ttnn.reduce_scatter)."""
+        return ttnn.reduce_scatter(
+            ttnn.reshape(combined, [1, HEADS_PER_DEVICE, self.n, D]),
+            2,
+            cluster_axis=RING_AXIS,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            num_links=self.ccl.num_links,
+            topology=self.ccl.reduce_scatter_topology,
+            **kwargs,
         )
 
     def router_gather_rows(self, x, rows, num_workers_per_link=None):
@@ -184,6 +194,23 @@ class Layer:
             route_scale=ROUTE_SCALE,
             **hyper,
         )
+    def combine_reduce_scatter(self, y, index, w_all, sems=None, **kwargs):
+        """The combine and the reduce-scatter in one program (a batch per head), on the op's own semaphores."""
+        sems, barrier = sems or (self.fused_sems, self.fused_barrier)
+        out = ops.moe_routed_combine_reduce_scatter(
+            [y],
+            index[3],
+            w_all,
+            RING_AXIS,
+            sems,
+            barrier,
+            num_links=self.ccl.num_links,
+            topology=self.ccl.reduce_scatter_topology,
+            num_batches=HEADS_PER_DEVICE,
+            dtype=ttnn.bfloat16,
+            **kwargs,
+        )
+        return ttnn.reshape(out, [1, HEADS_PER_DEVICE, self.n // self.ring, D])
 
     def index_gather_rows(self, ids_all, x):
         """The routing index while x is all-gathered over the ring (one program)."""
@@ -204,9 +231,10 @@ class Layer:
         )
         return index, x_all
 
-    def layer(self, x, pack_x=False, pack_routing=False, overlap=False):
+    def layer(self, x, pack_x=False, pack_routing=False, overlap=False, fuse_back=False):
         """pack_x: x's rows packed into tile pages before the all-gather (the experts read them, no untilize);
-        pack_routing: the routing as one tile tensor (tile all-gather); overlap: the routing index while x travels.
+        pack_routing: the routing as one tile tensor (tile all-gather); overlap: the routing index while x travels;
+        fuse_back: the combine and the reduce-scatter in one program (moe_routed_combine_reduce_scatter).
         """
         x_moved = ops.moe_pack_rows(x) if pack_x else x
         if pack_routing:
@@ -224,19 +252,23 @@ class Layer:
             x_all = self.gather_rows(x_moved)
             index = self.index(ids_all)
         y = self.experts(x_all if pack_x else self.untilize(x_all), index)
+        if fuse_back:
+            return self.combine_reduce_scatter(y, index, w_all)
         return self.reduce_scatter(self.combine(y, index, w_all))
 
-    def layer_split_front(self, x, split=1, num_workers_per_link=2):
+    def layer_split_front(self, x, split=1, num_workers_per_link=2, fuse_back=False):
         """The "all" layer with x's all-gather split by heads: heads [0, split) travel during the router scores
         (moe_router_packed_all_gather), heads [split, H) during the routing index (moe_routing_index_all_gather);
         the experts read the two gathered parts. split 0 or H: the "all" layer."""
         if split in (0, HEADS_PER_DEVICE):
-            return self.layer(x, pack_x=True, pack_routing=True, overlap=True)
+            return self.layer(x, pack_x=True, pack_routing=True, overlap=True, fuse_back=fuse_back)
         x_first, x_rest = ops.moe_pack_rows_split(x, split)
         routing, x_first_all = self.router_gather_rows(x, x_first, num_workers_per_link)
         routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
         index, x_rest_all = self.index_gather_rows(routing_all, x_rest)
         y = self.experts(x_first_all, index, x_tail=x_rest_all)
+        if fuse_back:
+            return self.combine_reduce_scatter(y, index, routing_all)
         return self.reduce_scatter(self.combine(y, index, routing_all))
 
     def stage_times(self):
@@ -276,7 +308,7 @@ class Layer:
         index, x_all = self.index_gather_rows(routing_all, x_packed)
         y = self.experts(x_all, index)
         t = lambda fn: traced_ms(self.mesh, fn)  # noqa: E731
-        return {
+        times = {
             "pack x": t(lambda: ops.moe_pack_rows(x)),
             "packed router": t(lambda: ops.moe_router_packed(x3, self.gate, self.bias, TOP_K, route_scale=ROUTE_SCALE)),
             "packed routing all-gather": t(lambda: self.gather_rows(routing4)),
@@ -287,6 +319,18 @@ class Layer:
             "combine (packed routing)": t(lambda: self.combine(y, index, routing_all)),
             "combine, then reduce-scatter": t(lambda: self.reduce_scatter(self.combine(y, index, routing_all))),
         }
+        for w in (None, 2, 3, 4, 6, 8):
+            name = f"combine + reduce-scatter (fused, workers per link {w or 'default'})"
+            kwargs = {} if w is None else {"num_workers_per_link": w}
+            try:
+                times[name] = t(lambda: self.combine_reduce_scatter(y, index, routing_all, **kwargs))
+            except RuntimeError as e:  # e.g. the reduce-scatter's cores leave no row for the combine
+                times[name] = f"not run ({str(e).splitlines()[0][:120]})"
+        for w in (6, 8):
+            times[f"combine, then reduce-scatter (workers per link {w})"] = t(
+                lambda: self.reduce_scatter(self.combine(y, index, routing_all), num_workers_per_link=w)
+            )
+        return times
 
     def split_stage_times(self, split=1, num_workers_per_link=None):
         """The split front's stages, each alone, traced."""
@@ -331,6 +375,9 @@ VARIANTS = {
     "split_front_w3": lambda layer, x: layer.layer_split_front(x, split=1),
     "split_front2": lambda layer, x: layer.layer_split_front(x, split=2),
     "split_front2_w2": lambda layer, x: layer.layer_split_front(x, split=2, num_workers_per_link=2),
+    "fuse_back": lambda layer, x: layer.layer(x, pack_x=True, pack_routing=True, overlap=True, fuse_back=True),
+    # both: the split front and the fused back (what MAGI-2 runs)
+    "split_fuse": lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
 }
 # the split stages timed with each split variant: (split, num_workers_per_link)
 SPLIT_STAGES = {"split_front": (1, 2), "split_front_w3": (1, None), "split_front2": (2, None), "split_front2_w2": (2, 2)}
@@ -348,7 +395,7 @@ def pcc_rmse(got, want):
     [
         "base",
         "base,pack_x,overlap,pack_routing,all",
-        "base,all,split_front",
+        "base,all,split_front,fuse_back,split_fuse",
         "all,split_front,split_front_w3,split_front2,split_front2_w2",
     ],
     ids=["baseline_stages", "variants", "opt", "split_sweep"],
@@ -365,6 +412,7 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
     layer = Layer(mesh_device, rows)
     names = variants.split(",")
     ref = None
+    outs = {}
     for name in names:
         fn = VARIANTS[name]
         try:
@@ -381,6 +429,9 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
             pcc, rmse = pcc_rmse(out, ref)
             exact = torch.equal(out, ref)
             msg = f"vs {names[0]}: PCC {pcc:.7f}, RMSE/std {rmse:.4%}, bit-identical {exact}"
+            if name == "fuse_back" and "all" in outs:  # same stages, the back two fused: must be lossless
+                msg += f"; vs all: bit-identical {torch.equal(out, outs['all'])}"
+        outs[name] = out
         ms = traced_ms(mesh_device, lambda: fn(layer, layer.x))
         logger.info(f"MOE LAYER {name}: {ms:.3f} ms per layer ({msg})")
     stages = layer.stage_times() if variants == "base" else layer.opt_stage_times()
@@ -427,3 +478,91 @@ def test_moe_split_front(mesh_device, device_params):
         for workers in (None, 2):
             out = layer.to_host(layer.layer_split_front(x, split, workers)).float()
             assert torch.equal(out, ref), f"layer, split {split}, {workers} workers a link"
+@pytest.mark.parametrize("workers", [None, 3], ids=["workers_default", "workers3"])
+@pytest.mark.parametrize("rows", [512, 7264], ids=["rows512", "rows7264"])
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 200_000_000}, id="4x8")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(900)
+def test_moe_combine_reduce_scatter(mesh_device, device_params, rows, workers):
+    """moe_routed_combine_reduce_scatter (a batch per head) against moe_routed_combine, then ttnn.reduce_scatter, on
+    the layer's routed rows: bit for bit on every head and ring position. Each fused call runs straight after the
+    experts (inputs freed, as the model calls it), several calls back to back with no host sync, then the same inside
+    a trace. MOE_FUSED_SHARED_SEMS=1 also runs it on CCLManager's shared semaphores (diagnostic, not asserted)."""
+    layer = Layer(mesh_device, rows)
+    kwargs = {} if workers is None else {"num_workers_per_link": workers}
+    x3 = ttnn.reshape(layer.x, [HEADS_PER_DEVICE, rows, D])
+    routing = ops.moe_router_packed(x3, layer.gate, layer.bias, TOP_K, route_scale=ROUTE_SCALE)
+    routing_all = layer.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, rows, 3 * TOP_K]))
+    x_packed = ops.moe_pack_rows(layer.x)
+
+    def front():
+        index, x_all = layer.index_gather_rows(routing_all, x_packed)
+        y = layer.experts(x_all, index)
+        for t in (x_all, *index[:3]):
+            ttnn.deallocate(t)
+        return y, index
+
+    y, index = front()
+    want = layer.to_host(layer.reduce_scatter(layer.combine(y, index, routing_all))).float()
+    assert torch.isfinite(want).all()
+    heads_total, ring = want.shape[1], mesh_device.shape[RING_AXIS]
+    chunk = rows  # rows per (head, ring position) in the gathered output
+
+    def blocks_differing(got):
+        bad = []
+        for h in range(heads_total):
+            for p in range(ring):
+                g = got[0, h, p * chunk : (p + 1) * chunk]
+                w = want[0, h, p * chunk : (p + 1) * chunk]
+                if not torch.equal(g, w):
+                    bad.append(f"head {h} ring {p}: max |diff| {(g - w).abs().max().item():.3g}")
+        return bad
+
+    def tail(y, index, sems=None):
+        out = layer.combine_reduce_scatter(y, index, routing_all, sems=sems, **kwargs)
+        for t in (y, index[3]):
+            ttnn.deallocate(t)
+        return out
+
+    def run(label, calls, sems=None):
+        outs = [tail(*front(), sems=sems) for _ in range(calls)]  # no host sync in between
+        failures = []
+        for c, out in enumerate(outs):
+            bad = blocks_differing(layer.to_host(out).float())
+            logger.info(f"rows {rows} {label} call {c}: {len(bad)} of {heads_total * ring} (head, ring) blocks differ")
+            for b in bad[:8]:
+                logger.info(f"  {b}")
+            if bad:
+                failures.append(f"{label} call {c}: {len(bad)} blocks")
+        return failures
+
+    failures = run("eager", 4)
+
+    # the same inside a trace: experts then the fused op, twice per trace, the trace replayed back to back
+    ttnn.synchronize_device(mesh_device)
+    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced = [tail(*front()) for _ in range(2)]
+    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+    for r in range(3):
+        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+    ttnn.synchronize_device(mesh_device)
+    for c, out in enumerate(traced):
+        bad = blocks_differing(layer.to_host(out).float())
+        logger.info(f"rows {rows} traced call {c}: {len(bad)} of {heads_total * ring} (head, ring) blocks differ")
+        for b in bad[:8]:
+            logger.info(f"  {b}")
+        if bad:
+            failures.append(f"traced call {c}: {len(bad)} blocks")
+    ttnn.release_trace(mesh_device, tid)
+
+    if os.environ.get("MOE_FUSED_SHARED_SEMS"):
+        shared = run(
+            "shared CCLManager semaphores",
+            4,
+            sems=(layer.ccl.get_rs_ping_pong_semaphore(RING_AXIS), layer.ccl.get_barrier_semaphore(RING_AXIS)),
+        )
+        logger.info(f"MOE FUSED shared semaphores (diagnostic): {shared or 'bit-identical'}")
+    assert not failures, failures

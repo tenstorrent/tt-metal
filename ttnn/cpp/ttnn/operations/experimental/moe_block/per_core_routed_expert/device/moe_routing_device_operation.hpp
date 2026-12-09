@@ -164,12 +164,24 @@ struct MoePackRowsDeviceOperation {
         const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
 };
 
-// The combine's program on the cores [0, grid_size.x) x [0, grid_size.y).
+// A consumer of the combine's output in the same program (e.g. a reduce-scatter): after each batch of rows is written
+// (and its writes have landed), the semaphore `semaphore` (a program semaphore id) on each of `cores` (NoC
+// coordinates) is incremented once.
+struct CombineSignal {
+    std::vector<CoreCoord> cores;
+    uint32_t semaphore = 0;
+};
+
+// The combine's program on the cores [0, grid_size.x) x [0, grid_size.y), its rows in num_batches equal batches of
+// whole tiles (written batch after batch), with an optional signal per batch. num_batches = 1 and no signal: the plain
+// combine.
 tt::tt_metal::ProgramDescriptor routed_combine_descriptor(
     const MoeRoutedCombineDeviceOperation::operation_attributes_t& op,
     const MoeRoutedCombineDeviceOperation::tensor_args_t& t,
     Tensor& out,
-    CoreCoord grid_size);
+    CoreCoord grid_size,
+    uint32_t num_batches = 1,
+    const std::optional<CombineSignal>& signal = std::nullopt);
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
 

@@ -340,6 +340,55 @@ void bind_ops(::nanobind::module_& mod) {
         nb::kw_only(),
         nb::arg("dtype") = nb::none(),
         nb::arg("memory_config") = nb::none());
+
+    ttnn::bind_function<"moe_routed_combine_reduce_scatter", NS>(
+        mod,
+        R"doc(
+        moe_routed_combine and a reduce-scatter of its output in one program (Blackhole), the way
+        matmul_reduce_scatter_async pairs a matmul with it: the combine's rows are num_batches equal batches
+        ([B, 1, T, d], T = rows / B, whole tiles per ring position), written batch after batch, and
+        reduce_scatter_minimal_async's ring kernels (on their own cores in the last rows of the grid) reduce-scatter
+        each batch along T over cluster_axis while the next one is combined. Bit-identical to moe_routed_combine,
+        then ttnn.reduce_scatter of the (1, B, T, d) result along dim 2.
+
+        Semaphores: multi_device_global_semaphore (3) and barrier_semaphore belong to this op alone. Create them
+        once, e.g. ``[ttnn.create_global_semaphore(mesh, cores, 0) for _ in range(3)]`` and one more for the barrier,
+        with ``cores`` the whole compute grid, and pass the same ones to every call of this op and to no other op
+        (not CCLManager's shared ones). The ring kernels count on them being 0 when a call
+        starts (the start barrier keeps a neighbour from writing into this device's intermediate while it still
+        runs the previous op); every call leaves them at 0, another op's counts would not.
+
+        Args:
+            expert_outputs, combine_row_index, weights: as moe_routed_combine.
+            cluster_axis (int): the mesh axis of the ring.
+            multi_device_global_semaphore (List[ttnn.GlobalSemaphore]): 3 semaphores, dedicated to this op.
+            barrier_semaphore (ttnn.GlobalSemaphore): dedicated to this op.
+
+        Keyword Args:
+            num_links, topology, chunks_per_sync, num_buffers_per_channel: as reduce_scatter_minimal_async.
+            num_workers_per_link (int, optional): reduce-scatter workers per direction and link (default: as
+                ttnn.reduce_scatter picks for the size); they take whole grid rows from the combine.
+            num_batches (int, optional): batches of rows (default 1: the reduce-scatter starts after the combine).
+            dtype (ttnn.DataType, optional): BFLOAT16 (default) or FLOAT32.
+
+        Returns:
+            ttnn.Tensor: TILE (num_batches, 1, T / ring, d), this device's part of the reduced rows.
+        )doc",
+        &moe_routed_combine_reduce_scatter,
+        nb::arg("expert_outputs"),
+        nb::arg("combine_row_index").noconvert(),
+        nb::arg("weights").noconvert(),
+        nb::arg("cluster_axis"),
+        nb::arg("multi_device_global_semaphore"),
+        nb::arg("barrier_semaphore"),
+        nb::kw_only(),
+        nb::arg("num_links") = 1,
+        nb::arg("topology") = nb::cast(ttnn::ccl::Topology::Ring),
+        nb::arg("num_batches") = 1,
+        nb::arg("dtype") = nb::none(),
+        nb::arg("chunks_per_sync") = nb::none(),
+        nb::arg("num_workers_per_link") = nb::none(),
+        nb::arg("num_buffers_per_channel") = nb::none());
 }
 
 }  // namespace

@@ -742,7 +742,9 @@ ProgramDescriptor routed_combine_descriptor(
     const MoeRoutedCombineDeviceOperation::operation_attributes_t& op,
     const MoeRoutedCombineDeviceOperation::tensor_args_t& t,
     Tensor& out,
-    CoreCoord grid_size) {
+    CoreCoord grid_size,
+    uint32_t num_batches,
+    const std::optional<CombineSignal>& signal) {
     ProgramDescriptor desc;
     const Grid grid = compute_grid(t.combine_row_index, grid_size);
     const auto& y0 = t.expert_outputs.front();
@@ -798,7 +800,23 @@ ProgramDescriptor routed_combine_descriptor(
     add_cb(desc, grid.cores, CB_OUT, 2 * block_tiles, out_format, out_tile_bytes);
 
     const uint32_t num_units = tt::div_up(rows, TILE_DIM);
+    TT_FATAL(
+        num_batches == 1 || (num_batches > 0 && rows % (num_batches * TILE_DIM) == 0),
+        "moe_routed_combine: {} rows do not split into {} batches of whole tiles",
+        rows,
+        num_batches);
+    // the signal's count on the combine cores: each core's "batch written" lands on core 0's
+    const uint32_t sem_done =
+        signal.has_value() ? ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores) : 0;
+    const uint32_t sem_release =
+        signal.has_value() ? ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores) : 0;
     const KernelDescriptor::NamedCompileTimeArgs named = {
+        {"num_batches", num_batches},
+        {"signal", signal.has_value() ? 1u : 0u},
+        {"sem_done", sem_done},
+        {"sem_release", sem_release},
+        {"rs_sem", signal.has_value() ? signal->semaphore : 0u},
+        {"num_rs_cores", signal.has_value() ? static_cast<uint32_t>(signal->cores.size()) : 0u},
         {"cb_rows", CB_ROWS},
         {"cb_weights", CB_WEIGHTS},
         {"cb_meta", CB_META},
@@ -845,6 +863,19 @@ ProgramDescriptor routed_combine_descriptor(
     TensorAccessorArgs(out.buffer()).append_to(writer.compile_time_args);
     KernelDescriptor::RTArgList writer_args;
     writer_args.push_back(out.buffer());
+    if (signal.has_value()) {
+        const auto noc_xy = [](CoreCoord c) { return static_cast<uint32_t>(c.x | (c.y << 16)); };
+        writer_args.push_back(noc_xy(t.combine_row_index.device()->worker_core_from_logical_core(CoreCoord(0, 0))));
+        for (const auto& core : signal->cores) {
+            writer_args.push_back(noc_xy(core));
+        }
+        // the combine cores (the master releases each batch on them)
+        for (const auto& range : grid.cores.ranges()) {
+            for (const auto& core : grid_to_cores(range.start_coord, range.end_coord, true)) {
+                writer_args.push_back(noc_xy(t.combine_row_index.device()->worker_core_from_logical_core(core)));
+            }
+        }
+    }
     writer.emplace_common_runtime_args(writer_args);
 
     // the weights go to the matrix unit's source register (no fp32 unpack to dest)

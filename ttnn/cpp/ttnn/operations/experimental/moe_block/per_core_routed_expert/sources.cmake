@@ -14,6 +14,7 @@ list(
     ${CMAKE_CURRENT_LIST_DIR}/device/moe_routing_device_operation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/device/moe_routing_index_all_gather_device_operation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/device/moe_router_scores_all_gather_device_operation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/device/moe_routed_combine_reduce_scatter_device_operation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/device/per_core_routed_expert_ffn_device_operation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/device/per_core_routed_expert_ffn_program_factory.cpp
 )
