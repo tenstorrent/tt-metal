@@ -1,0 +1,156 @@
+FLASH FIRST + LAST, TABLE-FLOOR RUNGS 77824 (10 s) AND 113664 (15 s) AT 1536x672 AND 768x1344: ON AGAINST OFF, SEED 44
+Task 1622, order o569. Written 2026-12-09 07:23 EST by tt-project/t1622/table1622.py.
+Box: lane yyz2-c21u08 (bh-glx-803-c21u08), build of serve commit a29b7b89691c, tree b3c81d4fdda52ec29f97bebd3bb3917bc2047051 (the serve
+commit plus test-only changes). Rendered 2026-12-09 04:32-06:38 EST, one hold of the box per shape, both arms in it.
+ON  = as served: the first + last rung taken by token count (10 s: 77824, 15 s: 113664).
+OFF = MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load (10 s: 82688, 15 s: 120320). It removes every rung together.
+Model HyperFlow Flash (fl2va_bf16), 6 forwards, 24 fps, seed 44, hedgehog ex4 prompt, start and last picture fitted
+to each canvas. Every pair is valid: the expected rung in each arm, and the same start noise in both arms.
+Rule, written before any clip was opened: tt-project/t1622/RULE-add-1622.txt and its addendum of 12-09.
+ONE SEED: the lines were written for three-seed means (task 1488); here each row is seed 44 alone.
+
+1. ANSWER PER SHAPE (does the rung on hold the picture of the rung off, seed 44)
+   fl10-1536x672  243 frames  18 judged rows: 16 in, 1 tolerated miss, 1 MISS.
+                  NOT A HOLD by the written lines (one line out: background ratio 1.223 against 1.10); by eye the rung on shows the picture of the rung off.
+   fl10-768x1344  243 frames  18 judged rows: 9 in, 2 tolerated miss, 7 MISS.
+                  MISS: with the rung on the background is repainted mid-clip; the rung off keeps it.
+   fl15-1536x672  362 frames  17 judged rows: 15 in, 0 tolerated miss, 2 MISS.
+                  NOT A HOLD by the written lines (flicker text and leaves out by 0.007 and 0.012); by eye the rung on shows the picture of the rung off. Both arms darken about 37 grey levels.
+   fl15-768x1344  362 frames  17 judged rows: 13 in, 1 tolerated miss, 3 MISS.
+                  NOT A HOLD by the written lines (three rows out), but both arms cut to another scene mid-clip, so the rows cannot say that the rung is worse; the clip is bad in both arms.
+   A shape holds only when every judged row holds, so none of the four is called a hold. What the eye sees
+   differs: section 5. Not known: seeds 42 and 43, and any other prompt, at all four shapes.
+
+2. SECONDS (the call = 6 x fwd + set-up + enc + VAE enc + audio + VAE dec + other; export apart; kept clip of each job)
+   shape          arm     call    fwd  set-up   enc VAEenc  audio VAEdec  other export  load1   job, whole job s (load1 at its start)
+   fl10-1536x672  OFF   16.894  2.435   0.097  0.47   0.17   0.06   1.38  0.103   0.33   46.0   t1622-off-093154 139 s (37.31)
+   fl10-1536x672  ON    15.578  2.213   0.102  0.44   0.21   0.06   1.38  0.113   0.35   39.4   t1622-on-093154 127 s (33.51)
+                  ON - OFF: call -1.316 s, a forward -0.222 s (x 6 = -1.332 s). Hold of the box: 04:32-04:36 EST, 289 s.
+   fl10-768x1344  OFF   17.651  2.435   0.092  0.48   0.16   0.06   2.16  0.090   0.46   43.2   t1622-off-100826 123 s (35.79)
+   fl10-768x1344  ON    16.558  2.210   0.115  0.61   0.20   0.06   2.18  0.123   0.43   37.2   t1622-on-100826 131 s (38.70)
+                  ON - OFF: call -1.093 s, a forward -0.225 s (x 6 = -1.349 s). Hold of the box: 05:08-05:12 EST, 257 s.
+   fl15-1536x672  OFF   30.293  4.533   0.061  0.53   0.17   0.07   2.07  0.193   0.52   30.6   t1622-off-111619 154 s (33.63)
+   fl15-1536x672  ON    28.310  4.174   0.094  0.62   0.20   0.07   2.04  0.242   0.40   34.3   t1622-on-111619 225 s (29.78)
+                  ON - OFF: call -1.983 s, a forward -0.359 s (x 6 = -2.155 s). Hold of the box: 06:16-06:22 EST, 389 s (a first try at 06:15 EST ended after 1 s, lock busy).
+   fl15-768x1344  OFF   31.256  4.516   0.082  0.42   0.17   0.07   3.23  0.195   0.42   33.5   t1622-off-113316 147 s (30.32)
+   fl15-768x1344  ON    29.317  4.191   0.095  0.43   0.17   0.07   3.21  0.190   0.58   31.2   t1622-on-113316 145 s (30.31)
+                  ON - OFF: call -1.939 s, a forward -0.325 s (x 6 = -1.949 s). Hold of the box: 06:33-06:38 EST, 299 s.
+   reconcile: fwd = (end of forward 6 - end of forward 1) / 5; set-up = end of forward 1 - start of denoising - fwd;
+     other = the call minus the named parts: the gaps between the stage marks and the tail after forward 6. The
+     rows add up to the call by construction; 'other' is the residue, 0.1-0.2 s in every clip. A whole job also
+     holds the model load (42-44 s) and a warm-up clip before the kept clip.
+   gap: beside the author's first + last rows at 1344x768 (10 s 15.22 s, 15 s 27.77 s; the same pixel count as these
+     canvases) and the 8.0 s stream target for the 10 s clip:
+     fl10-1536x672  ON 15.58 s (+0.36 s against 15.22), OFF 16.89 s (+1.67 s); against 8.0 s: ON +7.58 s
+     fl10-768x1344  ON 16.56 s (+1.34 s against 15.22), OFF 17.65 s (+2.43 s); against 8.0 s: ON +8.56 s
+     fl15-1536x672  ON 28.31 s (+0.54 s against 27.77), OFF 30.29 s (+2.52 s)
+     fl15-768x1344  ON 29.32 s (+1.55 s against 27.77), OFF 31.26 s (+3.49 s)
+     The portrait canvas spends more in the VAE decode, the same in both arms (10 s: 2.16-2.18 s against 1.38 s at
+     1536x672; 15 s: 3.21-3.23 s against 2.04-2.07 s): that is most of its distance from the 1344x768 rows.
+     The box ran under a 1-minute load of 30-46 during these jobs, so these are not clean speed reads and they claim
+     no cut. Open cuts and the gap after each: /home/smarton/fasth3/private/flash-cuts/FLASH-CUTS-1606.txt (section 3:
+     nothing that held the picture so far brings the 10 s clip under 10.7 s).
+
+3. THE LOOK, BY THE WRITTEN LINES (each cell OFF/ON; in = inside its line, tol = outside by no more than the spread
+   of rule A7 (told, not a hold), OUT = MISS)
+   row                               fl10-1536x672           fl10-768x1344           fl15-1536x672           fl15-768x1344           
+   1 flicker, static text            0.140/0.144 in          3.771/4.093 OUT         0.199/0.212 OUT         2.711/2.603 in          
+   1 flicker, static leaves          0.203/0.208 in          1.782/2.068 OUT         0.241/0.261 OUT         0.883/1.871 OUT         
+   2 pulse, still pixels             0.0596/0.0539 in        -0.0047/0.0424 OUT      n/a                     n/a                     
+   3 held frames %                   9.0/11.0 tol            0.0/2.0 tol             0.0/0.0 in              2.0/3.0 tol             
+   4 fur detail f8                   2.09/2.05 in            3.70/3.58 tol           2.40/2.31 in            3.56/3.85 in            
+   4 fur detail f24                  2.38/2.36 in            3.70/3.77 in            2.23/2.30 in            4.11/4.37 in            
+   4 fur detail f120                 2.55/2.58 in            4.13/4.04 in            2.46/2.44 in            6.57/5.38 OUT           
+   5 thin lines, eyes                1.957/1.954 in          1.979/2.146 in          2.039/2.014 in          1.941/1.899 in          
+   6 luma mean Y f0                  129.5/129.4 in          125.1/124.9 in          130.8/130.8 in          124.7/124.6 in          
+   6 luma mean Y f8                  128.9/128.9 in          123.8/123.8 in          122.0/121.9 in          124.5/124.0 in          
+   6 luma mean Y f24                 128.2/128.2 in          124.6/124.5 in          103.2/102.6 in          123.5/122.9 in          
+   6 luma mean Y f120                127.5/127.4 in          122.0/123.4 OUT         94.1/93.4 in            105.4/113.4 OUT         
+   7 last frame vs last picture dB   34.52/34.52 in          36.49/37.37 in          35.56/35.67 in          36.32/35.70 in          
+   7 frame 0 vs start picture dB     36.52/36.45 in          39.84/39.28 in          37.30/37.32 in          38.90/38.65 in          
+   bg kept_min                       0.778/0.779 in          0.634/0.212 OUT         0.748/0.745 in          0.040/0.132 in          
+   bg kept_50                        0.810/0.803 in          0.645/0.212 OUT         0.800/0.856 in          0.121/0.233 in          
+   bg kept_100                       0.778/0.779 in          0.991/0.991 in          0.777/0.777 in          0.991/0.991 in          
+   bg swim ratio ON/OFF (<= 1.10)    1.223 OUT               3.862 OUT               1.028 in                0.971 in                
+   beside the rows (no line of their own):
+   luma f120 minus f0 (darkening)    -2.0/-2.0               -3.1/-1.5               -36.7/-37.4             -19.3/-11.2             
+   swim px a frame (own mask)        0.068/0.083             0.190/0.733             0.114/0.117             1.347/1.308             
+   static fraction of the frame      0.651/0.677             0.319/0.299             0.709/0.711             0.442/0.420             
+   How far outside, as the QUAL tables print it:
+     fl10-1536x672  TOLERATED MISS 3 HELD FRAMES % (cadence): 9.0/11.0  [outside the line by 2.00, within the 10 s spread 2.6 carried over from 1344x768 (rule A7); not a hold]
+     fl10-1536x672  MISS           BACKGROUND ratio_own (bgstab): 1.223  [outside the line by 0.123; no spread on record for this row (rule A7)]
+     fl10-768x1344  MISS           1 FLICKER static_text (method): 3.771/4.093  [outside the line by 0.2089; the 10 s spread carried over from 1344x768 is 0.001 (rule A7)]
+     fl10-768x1344  MISS           1 FLICKER static_leaves (method): 1.782/2.068  [outside the line by 0.2325; the 10 s spread carried over from 1344x768 is 0.004 (rule A7)]
+     fl10-768x1344  MISS           2 PULSE still amp (pulse): -0.0047/0.0424  [outside the line by 0.04706; the 10 s spread carried over from 1344x768 is 0.0003 (rule A7)]
+     fl10-768x1344  TOLERATED MISS 3 HELD FRAMES % (cadence): 0.0/2.0  [outside the line by 2.00, within the 10 s spread 2.6 carried over from 1344x768 (rule A7); not a hold]
+     fl10-768x1344  TOLERATED MISS 4 FUR DETAIL frame 8 (perframe): 3.70/3.58  [outside the line by 0.020, within the 10 s spread 0.09 carried over from 1344x768 (rule A7); not a hold]
+     fl10-768x1344  MISS           6 LUMA mean Y frame 120 (dark): 122.0/123.4  [outside the line by 0.40; the 10 s spread carried over from 1344x768 is 0.1 (rule A7)]
+     fl10-768x1344  MISS           BACKGROUND kept_min (bgkept): 0.634/0.212  [outside the line by 0.4020; the 10 s spread carried over from 1344x768 is 0.01 (rule A7)]
+     fl10-768x1344  MISS           BACKGROUND kept_50 (bgkept): 0.645/0.212  [outside the line by 0.4230; no 10 s spread on record for this row (rule A7)]
+     fl10-768x1344  MISS           BACKGROUND ratio_own (bgstab): 3.862  [outside the line by 2.762; no spread on record for this row (rule A7)]
+     fl15-1536x672  MISS           1 FLICKER static_text (method): 0.199/0.212  [outside the line by 0.0070; the 15 s spread carried over from 1344x768 is 0.005 (rule A7)]
+     fl15-1536x672  MISS           1 FLICKER static_leaves (method): 0.241/0.261  [outside the line by 0.0128; the 15 s spread carried over from 1344x768 is 0.001 (rule A7)]
+     fl15-768x1344  MISS           1 FLICKER static_leaves (method): 0.883/1.871  [outside the line by 0.9615; the 15 s spread carried over from 1344x768 is 0.001 (rule A7)]
+     fl15-768x1344  TOLERATED MISS 3 HELD FRAMES % (cadence): 2.0/3.0  [outside the line by 1.00, within the 15 s spread 1.6 carried over from 1344x768 (rule A7); not a hold]
+     fl15-768x1344  MISS           4 FUR DETAIL frame 120 (perframe): 6.57/5.38  [outside the line by 1.090; the 15 s spread carried over from 1344x768 is 0.46 (rule A7)]
+     fl15-768x1344  MISS           6 LUMA mean Y frame 120 (dark): 105.4/113.4  [outside the line by 7.00; the 15 s spread carried over from 1344x768 is 0.6 (rule A7)]
+   pulse at 15 s: n/a (under 2000 still pixels in the window, as the tool requires).
+   background: the arm against OFF (the dense table) on the background measure stands beside the seconds of section 2.
+   A cell that swims does not land: fl10-768x1344 swims with the rung on (ratio 3.862, the sign wall repainted).
+
+4. FIRST PASS, VBENCH, AUDIO (first pass and VBench are posted, they decide nothing alone)
+   ON against OFF                    fl10-1536x672           fl10-768x1344           fl15-1536x672           fl15-768x1344           
+   luma PSNR dB (min frame)          27.96 (20.3)            18.56 (12.7)            27.50 (21.4)            19.19 (12.0)            
+   PCC denoised latent               0.9890                  0.8207                  0.9850                  0.8663                  
+   PCC frames                        0.9635                  0.4774                  0.9581                  0.6342                  
+   audio cosine                      0.7394                  0.6387                  0.6910                  0.5025                  
+   VBench, seed 44, scored on yyz2-c21u08's CPUs through fasth3-score (OFF/ON; the line asks ON not below OFF
+   on three-seed means, so one seed cannot decide it):
+   subject_consistency               0.9792/0.9796 (+0.0003) 0.8859/0.8757 (-0.0103) 0.9725/0.9713 (-0.0013) 0.8335/0.8400 (+0.0065) 
+   background_consistency            0.9689/0.9676 (-0.0013) 0.9229/0.9358 (+0.0129) 0.9688/0.9662 (-0.0026) 0.9148/0.9209 (+0.0061) 
+   imaging_quality                   0.7797/0.7796 (-0.0001) 0.7512/0.7536 (+0.0024) 0.7722/0.7720 (-0.0002) 0.7580/0.7614 (+0.0034) 
+   Audio of each arm on its own (no listen; mean dB / peak dB / seconds of silence under -50 dB), OFF then ON:
+   fl10-1536x672  OFF -26.2 / -8.1 / 1.33 s    ON -26.0 / -7.2 / 1.34 s
+   fl10-768x1344  OFF -14.8 / -0.0 / 1.27 s    ON -15.6 / -0.1 / 0.00 s
+   fl15-1536x672  OFF -27.9 / -8.7 / 2.77 s    ON -28.0 / -9.1 / 2.76 s
+   fl15-768x1344  OFF -21.0 / -4.3 / 0.62 s    ON -22.1 / -4.7 / 1.15 s
+   The two arms are alike in level at every shape. Both portrait 10 s arms peak at 0 dB (possible clipping, both arms).
+   The low PSNR and PCC of the portrait shapes say the two arms drift apart as clips, which section 5 shows.
+
+5. BY EYE (side-by-side, ON minus OFF, frame-difference videos and crops, opened before any number was quoted)
+   fl10-1536x672:
+     same scene and same motion in both arms; ON minus OFF shows only on the moving animals, the background
+     difference is faint; eye and fur crops alike. No new artifact, no swim seen (0.068 / 0.083 px a frame, both
+     tiny: the ratio 1.223 is over a tiny denominator). No darkening (frame 120 minus frame 0: -2.0 both arms).
+   fl10-768x1344:
+     frames 0, 8, 24 alike. At frames 60, 120, 180 OFF keeps the green shop-sign wall behind the rabbit and the
+     hose reel; ON REPAINTS THE BACKGROUND into flower shelves (the sign is gone). Both arms are back on the start
+     scene by frames 223 / 242. The rows say the same (kept_min 0.634 -> 0.212, swim 0.19 -> 0.73 px a frame).
+     At frame 120 the fixed fur window is not on the hedgehog's chest in either arm: that fur row reads no fur.
+   fl15-1536x672:
+     same scene and same motion in both arms; chest crops alike; no new artifact with the rung on. BOTH ARMS
+     DARKEN: mean Y 130.8 at frame 0, 122 at frame 8, 103 at 24, 93 at 60, held to frame 300 (OFF 92.7, ON 93.0),
+     back to 128.9 at the last frame, with some contrast loss (std 50.5 -> 45.9). A defect of both arms, not of
+     the rung (rule A8); on record at 1344x768, seed 44 as well (task 1488: 124.5 -> 87.2 / 85.7 by frame 120).
+   fl15-768x1344:
+     BOTH ARMS CUT mid-clip (frames 120, 180) to another, darker scene (shelves, lamp, hose reel, rabbit) and come
+     back to the hedgehog and the sign at the end. OFF keeps the background as badly as ON (kept_min 0.040 / 0.132).
+     The three MISS rows are read inside that cut, where the arms show different content: they do not show ON
+     worse to the eye. The cut is a defect of both arms. Fur at frames 8 and 24 alike; frame 120's window: no fur.
+
+6. CONCLUSION (box yyz2-c21u08, build a29b7b89691c, seed 44, one pair per shape)
+   1536x672, 243 frames, rung 77824 against 82688: NOT A HOLD by the written lines (one line out: background ratio 1.223 against 1.10); by eye the rung on shows the picture of the rung off.
+   768x1344, 243 frames, rung 77824 against 82688: MISS: with the rung on the background is repainted mid-clip; the rung off keeps it.
+   1536x672, 362 frames, rung 113664 against 120320: NOT A HOLD by the written lines (flicker text and leaves out by 0.007 and 0.012); by eye the rung on shows the picture of the rung off. Both arms darken about 37 grey levels.
+   768x1344, 362 frames, rung 113664 against 120320: NOT A HOLD by the written lines (three rows out), but both arms cut to another scene mid-clip, so the rows cannot say that the rung is worse; the clip is bad in both arms.
+   Not known: whether seed 44 speaks for other seeds (42 and 43 were not rendered at these canvases) or prompts;
+   whether the rung causes the 10 s portrait repaint or tips a clip that is unstable anyway (the 15 s portrait
+   clip cuts scene with the rung off too). No key removes one rung or one canvas alone today.
+
+7. FILES (all in /home/smarton/fasth3/private/flash/firstlast-rung-shapes)
+   <shape>-off-on.mp4        OFF left, ON right, labelled, the frame-difference strip under each
+                             (1536x672: 1280 px wide; 768x1344: 768 px wide, two 384 px halves)
+   <shape>-on-minus-off.mp4  |ON - OFF| x 8
+   <shape>-crops-{quills,eyes,chest}.png, QUAL-<shape>.txt (every row with its line; times there are PST)
+   flash{on,off}-t1622-<shape>-<clip>-raw.mp4, -raw-over-diff.mp4, -raw.txt (render date, box, commit)
+   Clip JSONs, run logs: /home/smarton/fasth3/data/t1622/out/. VBench logs: /home/smarton/fasth3/data/t1622/post/vb/.
