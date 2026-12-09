@@ -711,7 +711,7 @@
 - name: ttnn indexer_fused tests (QB2)
   # ttnn.experimental.indexer_fused, the fused sparse MLA indexer stem. The whole QuietBox 2 as a TP group of 4: every
   # cell the box can run vs a torch reference (FABRIC_2D_TORUS_XY, FABRIC_2D, FABRIC_2D_TORUS_X / _Y; Ring and Linear
-  # along TP), the refusals, the rows-per-chip L1 sweep, and the Kimi K3.1 / GLM-5.3 device-time gates on the TP ring
+  # along TP), the refusals, the one-row-block L1 limit, and the Kimi K3.1 / GLM-5.3 device-time gates on the TP ring
   # and the TP line at three chunk sizes (real-time profiler, fail only on a regression). The Galaxy 4x4 layouts run by
   # hand (indexer_fused/galaxy/run_galaxy_4x4.sh).
   cmd: pytest tests/ttnn/unit_tests/operations/experimental/indexer_fused -v --timeout=600
