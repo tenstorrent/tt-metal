@@ -4,6 +4,8 @@
 # chain then cannot go on there); else 1 with one fixed line.
 T=/home/smarton/fasth3/tt-metal/tt-project
 [ -e $T/state/runs/6055/after1603.rc ] && { echo "task 1603: after1603 ended (rc $(cat $T/state/runs/6055/after1603.rc))"; exit 0; }
+# the seed-44 rerun (m44b) is the first full run of the look step on the CPU host: when it failed, wake early to fix it
+if [ -e $T/state/runs/6055/cpu1603-m44b.rc ] && [ "$(cat $T/state/runs/6055/cpu1603-m44b.rc)" != 0 ]; then echo "task 1603: the seed-44 rerun on the CPU host failed (rc $(cat $T/state/runs/6055/cpu1603-m44b.rc))"; exit 0; fi
 ttp lock --probe blx04 > /dev/null 2>&1; pr=$?
 if [ ! -e $T/state/runs/6055/chain1603.rc ] && [ $pr = 75 ]; then
   while read -r al lock dir _; do
