@@ -116,15 +116,20 @@ protected:
     RankCapture capture_routers(uint32_t sender_count, uint64_t sender_t_ns, uint32_t edge_count, uint64_t edge_t_ns) {
         const std::filesystem::path bin_path = directory_ / "capture.bin";
         capture::CaptureRecord record;
-        record.chips.push_back(capture::ChipRecord{.path = "M0/C0", .location = capture::ChipLocation::FOUND});
+        record.chips.push_back(
+            capture::ChipRecord{.path = FabricNodeId(MeshId{0}, 0), .location = capture::ChipLocation::FOUND});
         {
             capture::CaptureBinWriter writer(bin_path);
             record.chips[0].routers.push_back(writer.append_router(
-                capture::RouterTarget{.router = {.path = "M0/C0/E0"}, .location = capture::CoreLocation::FOUND},
+                capture::RouterTarget{
+                    .router = {.path = manifest::parse_router_path("M0/C0/E0")},
+                    .location = capture::CoreLocation::FOUND},
                 {},
                 make_full_read(k_e0_sender_free_slots_address, sender_count, sender_t_ns)));
             record.chips[0].routers.push_back(writer.append_router(
-                capture::RouterTarget{.router = {.path = "M0/C0/Z0"}, .location = capture::CoreLocation::FOUND},
+                capture::RouterTarget{
+                    .router = {.path = manifest::parse_router_path("M0/C0/Z0")},
+                    .location = capture::CoreLocation::FOUND},
                 {},
                 make_full_read(k_z0_edge_free_slots_address, edge_count, edge_t_ns)));
             const capture::FinishedBin finished = writer.finish();
