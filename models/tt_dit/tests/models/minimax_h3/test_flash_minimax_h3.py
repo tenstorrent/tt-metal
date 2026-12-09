@@ -489,7 +489,7 @@ def test_every_floor_rung_sdpa_chunk_pair_sits_at_a_flash_floor_rung():
 @pytest.mark.parametrize(
     ("cls", "flag", "added"),
     [
-        (MiniMaxH3FlashPipeline, None, (73728, 77824, 113664)),
+        (MiniMaxH3FlashPipeline, None, (73728, 75776, 77824, 113664)),
         (MiniMaxH3FlashPipeline, "0", ()),
         # Every other model keeps the very tuple it was given, whatever the flag says.
         (MiniMaxH3Pipeline, None, ()),
@@ -520,9 +520,10 @@ def test_a_ladder_gains_the_table_floor_rungs_it_lacks_and_is_itself_without_any
     for anchors in ((), ("first",), ("first", "first_hold"), ("last",)):
         assert [pipeline._select_bucket(n, anchors) for n in tokens] == [76800, 82688, 82688, 82688, 82688]
         assert [pipeline._select_bucket(n, anchors) for n in tokens_15s] == [111616, 120320, 120320, 120320]
-    for anchors in (("first",), ("first", "first_hold"), ("last",)):
+    for anchors in (("first", "first_hold"), ("last",)):
         assert pipeline._request_ladder(anchors) == served
     assert pipeline._request_ladder(()) == tuple(sorted(served + (73728,)))
+    assert pipeline._request_ladder(("first",)) == tuple(sorted(served + (75776,)))
     assert pipeline._request_ladder(FIRST_LAST) == tuple(sorted(served + (77824, 113664)))
     pipeline._force_bucket = 77824
     assert pipeline._select_bucket(1000) == 77824, "warm-up reaches the rung with any request"
@@ -554,7 +555,21 @@ def test_a_10s_text_request_pads_to_the_text_rung_while_its_prompt_fits(monkeypa
     # The measured prompts have 89 and 126 tokens; 342 is the longest that fits.
     by_prompt = [pipeline._select_bucket(PACKED_10S + prompt) for prompt in (89, 126, 342, 343)]
     assert by_prompt == [rung, rung, rung, 76800]
-    # Measured on text clips only: a keyframe request of that length keeps the rung it had.
-    for anchors in (("first",), ("first", "first_hold"), ("last",), FIRST_LAST):
-        assert pipeline._select_bucket(PACKED_10S + 89, anchors) == 76800
+    # Measured on text clips only: a keyframe request of that length keeps the rung it had, or takes its own kind's.
+    kinds = (("first",), ("first", "first_hold"), ("last",), FIRST_LAST)
+    by_kind = [pipeline._select_bucket(PACKED_10S + 89, anchors) for anchors in kinds]
+    assert by_kind == [75776 if flag is None else 76800, 76800, 76800, 76800]
     assert 73728 // 8 not in pipeline._table_floor_rows(), "a plain rung: it reads no floor row"
+
+
+@pytest.mark.parametrize(("flag", "rung"), [(None, 75776), ("0", 76800)])
+def test_a_10s_first_keyframe_request_pads_to_the_first_rung_while_its_prompt_fits(monkeypatch, flag, rung):
+    pipeline = _flash_on_the_served_ladder(monkeypatch, flag)
+    packed = PACKED_10S + KEYFRAME_TOKENS
+    # The measured prompt has 256 tokens (the request packs to 75666); 366 is the longest that fits.
+    by_prompt = [pipeline._select_bucket(packed + prompt, ("first",)) for prompt in (256, 366, 367)]
+    assert by_prompt == [rung, rung, 76800]
+    # Measured on clips with a first keyframe alone: a request of that length of any other kind keeps the rung it had.
+    for anchors in ((), ("first", "first_hold"), ("last",), FIRST_LAST):
+        assert pipeline._select_bucket(packed + 256, anchors) == 76800
+    assert 75776 // 8 not in pipeline._table_floor_rows(), "a plain rung: it reads no floor row"
