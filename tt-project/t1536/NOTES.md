@@ -2,6 +2,57 @@
 
 Order o569. CPU only, no device job, no timing. `no_push`: clips, rows and notes only.
 
+## State after run 5891 (2026-12-08 19:35 EST): READ THIS FIRST, it replaces the sections below where they differ
+
+Coordinator update of 19:15 EST 12-08: yyz2-c31u02 counts as usable for CPU-only work while Quad's row reads no
+(tray 4 repair, DIIM-916; Quad's soak #15422 runs on its chips). Done in this run:
+
+- Read of the box at 19:25 EST (read-only): ssh answers, `ttp occupancy yyz2-c31u02 --step test` free, 64 CPUs
+  (EPYC 9354P, 32 cores x 2), load 2.7, 514 GB memory available, 774 G free on /mnt/raid, weka's two pinned
+  threads on CPUs 1 and 2 (siblings 33, 34), only small system processes, no FastH3 process or folder. Usable.
+- Cores taken: 16-31, 16 threads, nice 19 (the earlier sizing; half of the 30 non-weka cores). Their siblings
+  48-63 run nothing of ours. CPUs 0, 3-15, 32, 35-47 stay for check overflow and task 1551's scoring.
+- `bean/go1536.sh`: `NOROW` (default yyz2-c31u02) names hosts where Quad's row is not read; memory (100 GB),
+  disk (60 G), no other FastH3 render or claim, and `ttp occupancy` still decide. On such a host the job gets
+  `CHIP_STOP=0`: `guard1536.sh` only logs a chip held by others (Quad's soak holds them all day) and writes no
+  stop file. An owner's empty stop file (`touch /mnt/raid/smarton/fasth3-t1536/stop`) still pauses the render.
+  At launch the chain writes the note `FIRST: render on <host> since <time>, cores <list>, ETA <time>`.
+  `job1536.sh` writes `/mnt/raid/smarton/fasth3-t1536/CLAIM.txt` (task, CPUs, pid). The chain writes the CPUs to
+  `/home/smarton/fasth3/data/t1536/started/cores` beside the host marker other tasks' chains read.
+- Files kept from yyz2-d26u02 (`/home/smarton/fasth3/data/t1548-kept/yyz2-d26u02/fasth3-t1536/`): only
+  forward00.pt, which is task 1517's seeded forward. No later forward: the render starts over from it.
+- The run log's line `transformer dtype torch.float32` does not mean float32 weights: it prints the first
+  parameter only, and the authors' class keeps some modules in float32 on purpose (`_keep_in_fp32_modules`:
+  the base list plus `endpoint_time_embedder` and `wscale`, src/hyperflow_h3_flash/transformer.py:129). Our call
+  is the authors' own (`from_pretrained(..., torch_dtype=torch.bfloat16)`, pipeline.py), and task 1517's bf16
+  forward 0 parts from the float32 one by 4.13 %, so the blocks do run in bf16.
+- Ledger entry #8279 (yyz2-d26u02) no longer shows in `ttp machines change list yyz2-d26u02`: task 1548 closed it.
+- Chain started at 19:23 EST: `ttp detach go1536 --resumable --idle-ok ... -- env CAND=yyz2-c31u02 bash
+  tt-project/t1536/bean/go1536.sh`; rc file `tt-project/state/runs/5891/go1536.rc`; log
+  `/home/smarton/fasth3/data/t1536/go1536.log`. It tells Quad, tt-buddy and sulphur, adds the ledger entry
+  (undo `ssh yyz2-c31u02 rm -rf /mnt/raid/smarton/fasth3-t1536`, expires in 3 d), stages, launches, notes each
+  kept forward and fetches the clip to `/home/smarton/fasth3/data/t1536/ref-bf16-s42`.
+
+### If the box is taken for the repair
+
+The chain ends with `started/FAILED` (job gone without an exit code, or no route). Then: fetch what forwards can
+still be read (`rsync` of `ref-bf16-s42/forward0?.pt`) if ssh answers, move `started/` aside, note it, and go
+back to the wait with `bash tt-project/t1536/wake1536.sh` as `retry_when`. A later start seeds from the last
+kept forward (copy it into the stage's `seed/` beside forward00.pt and let `job1536.sh` copy both). No ask.
+
+### Exact next step on the wake after the probe passes
+
+1. `ls /home/smarton/fasth3/data/t1536/started/`: `fetched` -> the read; `FAILED` or `DEADLINE` -> read
+   `go1536.log`'s last lines and the marker first.
+2. The read by RULE.txt (`sha256sum -c tt-project/t1536/RULE.txt.sha256` first, before opening the clip):
+   `tt-project/t1446/bgshift1446.py` on the bf16 clip beside `/home/smarton/fasth3/data/t1446/ref-yyz2-c28u02-s42`
+   and `/home/smarton/fasth3/data/t1517/out/flasho1517`, the difference videos, first-frames sharpness and luma
+   (through `tt-project/harness/bin/fasth3-cpu`).
+3. `ttp note "FIRST: ..."` with the answer (a) or (b); for (a) the pairs under a new folder in
+   `/home/smarton/fasth3/private/flash/`.
+4. Clean-up: `ssh yyz2-c31u02 rm -rf /mnt/raid/smarton/fasth3-t1536` (only that folder), check it is gone and no
+   process of ours is left, `ttp machines change close <id in started/ledger>`, `ttp obligation receipt o569`.
+
 ## State after run 5870 (2026-12-08 18:40 EST): READ THIS FIRST, it replaces the sections below where they differ
 
 - User msg 4245 (18:06 EST 12-08) withdrew ten boxes for a customer: yyz2-b20u08, yyz2-c28u02, yyz2-c31u08,
