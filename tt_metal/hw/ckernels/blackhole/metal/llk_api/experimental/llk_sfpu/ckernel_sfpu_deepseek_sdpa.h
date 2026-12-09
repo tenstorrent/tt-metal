@@ -62,10 +62,10 @@ inline void calculate_fused_max_sub_exp_add_tile(int scale_bf16) {
 
         sfpi::vFloat exp_prev =
             ckernel::sfpu::_ckernel_sfpu_exp_accurate_<true /*SCALE_EN*/, DST_ACCUM_MODE /*is_fp32_dest_acc_en*/>(
-                diff_prev, scale_bf16);
+                diff_prev, static_cast<std::uint32_t>(scale_bf16) << 16);
         sfpi::vFloat exp_worker =
             ckernel::sfpu::_ckernel_sfpu_exp_accurate_<true /*SCALE_EN*/, DST_ACCUM_MODE /*is_fp32_dest_acc_en*/>(
-                diff_worker, scale_bf16);
+                diff_worker, static_cast<std::uint32_t>(scale_bf16) << 16);
 
         if constexpr (!final_norm) {
             sfpi::dst_reg[cur_sum_base_idx] = exp_worker * worker_sum_vec + exp_prev * prev_sum_vec;

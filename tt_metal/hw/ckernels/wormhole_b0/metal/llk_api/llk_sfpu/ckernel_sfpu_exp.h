@@ -320,8 +320,9 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_base2_(sfpi::vFloat x) {
  *   - LREG13 = c2    (sfpi::vConstFloatPrgm1)  — poly coeff 4.791750e-15f
  */
 template <bool SCALE_EN, bool is_fp32_dest_acc_en, bool CLAMP_NEGATIVE, int ITERATIONS>
-inline void _sfpu_exp_21f_bf16_tti_(const std::uint16_t exp_base_scale_factor) {
+inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
     // Iteration-invariant constants:
+    //   LREG4 = exp_base_scale_factor       (fp32 input scale; SCALE_EN only)
     //   LREG3 = 127.0f                      (bias term in z = x/ln2 + 127)
     //   LREG5 = 7.839635491371155e-08f      (poly coeff c1)
     //   LREG6 = 1.0017248f                  (poly coeff c0)
@@ -337,6 +338,11 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint16_t exp_base_scale_factor) {
 
     TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_FLOATB, 0x437f);
 
+    if constexpr (SCALE_EN) {
+        TT_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_LOWER, exp_base_scale_factor & 0xFFFFu);
+        TT_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_UPPER, exp_base_scale_factor >> 16);
+    }
+
     // Number of instructions in one iteration of the loop body. Used by
     // TTI_REPLAY/record and TTI_REPLAY/replay below; MUST match exactly the count of
     // TTI_ instructions emitted between the TTI_REPLAY/record call and the
@@ -347,7 +353,7 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint16_t exp_base_scale_factor) {
     //     SFPEXEXP, SFPEXMAN8, SFPSHFT, SFPEXMAN9, SFPCAST,
     //     SFPMAD poly1, SFPNOP, SFPMAD poly2,
     //     SFPLOADI, SFPSETEXP, SFPSTORE. INCRWC
-    //   + SCALE_EN ? 1 : 0                  (SFPMULI scale + SFPNOP)
+    //   + SCALE_EN ? 1 : 0                  (SFPMUL scale + SFPNOP)
     //   + is_fp32_dest_acc_en ? 0 : 1       (SFP_STOCH_RND fp32→bf16)
     //   + CLAMP_NEGATIVE ? 2 : 0            (SFPSWAP + SFPNOP)
     constexpr unsigned BODY_LEN = 17 + (SCALE_EN ? 2 : 0) + (is_fp32_dest_acc_en ? 0 : 1) + (CLAMP_NEGATIVE ? 2 : 0);
@@ -372,8 +378,8 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint16_t exp_base_scale_factor) {
     TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
 
     if constexpr (SCALE_EN) {
-        // Multiply LREG0 by the BF16 scale immediate in-place.
-        TTI_SFPMULI(exp_base_scale_factor, p_sfpu::LREG0, 0);
+        // val *= scale, the fp32 scale held in LREG4.
+        TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG4, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
         TTI_SFPNOP;
     }
 
@@ -489,9 +495,9 @@ sfpi_inline sfpi::vFloat _sfpu_exp_(sfpi::vFloat val) {
     return val;
 }
 
-// SCALE_EN multiplies the input by the bf16 scale before the exp. The fp32 path forwards k_log2e,
-// k_neg_ln2_hi and k_neg_ln2_lo to _sfpu_exp_fp32_accurate_ (float literals by default, or the
-// EXP_FP32_*_LREG slots); the bf16 path (_sfpu_exp_21f_bf16_) has its own constants and ignores them.
+// SCALE_EN multiplies the input by exp_base_scale_factor, an fp32 bit pattern, before the exp. The fp32 path forwards
+// k_log2e, k_neg_ln2_hi and k_neg_ln2_lo to _sfpu_exp_fp32_accurate_ (float literals by default, or the EXP_FP32_*_LREG
+// slots); the bf16 path (_sfpu_exp_21f_bf16_) has its own constants and ignores them.
 template <bool SCALE_EN, bool is_fp32_dest_acc_en, typename K0 = float, typename K1 = float, typename K2 = float>
 sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_(
     sfpi::vFloat val,
@@ -500,7 +506,7 @@ sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_(
     [[maybe_unused]] K1 k_neg_ln2_hi = EXP_FP32_NEG_LN2_HI,
     [[maybe_unused]] K2 k_neg_ln2_lo = EXP_FP32_NEG_LN2_LO) {
     if constexpr (SCALE_EN) {
-        val = val * sfpi::sFloat16b(exp_base_scale_factor);
+        val = val * sfpi::vFloat(Converter::as_float(exp_base_scale_factor));
     }
     if constexpr (is_fp32_dest_acc_en) {
         return _sfpu_exp_fp32_accurate_(val, k_log2e, k_neg_ln2_hi, k_neg_ln2_lo);
@@ -515,7 +521,7 @@ template <
     bool SCALE_EN = false,
     int ITERATIONS = 8,
     bool CLAMP_NEGATIVE = true>
-void calculate_exponential(const std::uint32_t exp_base_scale_factor = p_sfpu::kCONST_1_FP16B) {
+void calculate_exponential(const std::uint32_t exp_base_scale_factor = p_sfpu::kCONST_1_FP32) {
     if constexpr (!APPROXIMATION_MODE) {
         if constexpr (!is_fp32_dest_acc_en) {
             // bfloat16-accurate path: hand-tuned TTI exp_21f kernel.

@@ -873,7 +873,7 @@ void call_unary_sfpu_operation_quasar(
                 (APPROX, is_fp32_dest_acc_en, false /*SCALE_EN*/, ITERATIONS),
                 dst_index,
                 vector_mode,
-                p_sfpu::kCONST_1_FP16B);
+                p_sfpu::kCONST_1_FP32);
         }
         else
         {

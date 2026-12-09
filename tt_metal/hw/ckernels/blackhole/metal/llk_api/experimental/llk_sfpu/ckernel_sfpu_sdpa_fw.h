@@ -37,7 +37,8 @@ inline void calculate_exponential_first_column() {
     constexpr int ITERATIONS_HALF_FACE = 4;
     for (int d = 0; d < ITERATIONS_HALF_FACE; d++) {
         sfpi::vFloat val = sfpi::dst_reg[0];
-        sfpi::vFloat result = ckernel::sfpu::_ckernel_sfpu_exp_accurate_<true, is_fp32_dest_acc_en>(val, scale_bf16);
+        sfpi::vFloat result = ckernel::sfpu::_ckernel_sfpu_exp_accurate_<true, is_fp32_dest_acc_en>(
+            val, static_cast<std::uint32_t>(scale_bf16) << 16);
         sfpi::dst_reg[0] = result;
         sfpi::dst_reg += 2;
     }
