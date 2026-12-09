@@ -135,3 +135,38 @@ Next steps:
     `ttp occupancy yyz2-d26u08 --step test && ttp lock --timeout 1500 yyz2-d26u08 -- tt-project/t1594/chain1594.sh _job p2 570 flashon-d26r`,
     copy its record as the chain does, then `finish1594.py proof` with that record, `ready1594.sh put`,
     `finish1594.py result`, and hand off done.
+
+## Run 6082 (02:20-02:50 EST 12-09): the proof clip does not match, the box is not repeatable
+
+- The follower ended rc 5: ROWS.txt has `BYTES_DIFFER`. Proof job p1-071202 (label flashon-d26, tree ba296b215de6):
+  call_s 15.078 at host load 12.2, 2.16 s a forward; noise sha equal to the twin; latent 90791a7cbb14a25e, frames
+  e228d21ca36dd9e8, audio 836411cbc88fa5cc all differ from blx04's (latent 9e4ba95f7a2ecf18, frames 0b9816e082610250).
+  PSNR of the frames: luma 26.94 dB, all planes 28.65 dB, first frame 47.51 dB, lowest 23.32 dB at frame 142.
+- Not our tree or weights: blx04 job 366 (/home/smarton/fasth3/data/t1526/out/flashon-b21574) ran this request at the
+  same commit ba296b215de6 and equals the twin; blx04 gives these bytes in 7+ jobs (231, 236, 264, 343, 348, 366,
+  371, 373), warm-up clip and row clip alike (t1561/out/head10).
+- The box is not repeatable: its four renders of this one request (jobs b2-070437 and p1-071202, warm-up and row
+  clip each) have four different frame hashes (3a28bf1f, ca39b45d, d5918c63, e228d21c).
+- Latent rows against blx04's (job 366's rows.npy; /tmp/t1594-lat.py through fasth3-cpu): correlation 0.988, rms of
+  the difference 0.16 against 1.03; near zero in the first 3 and last 2 latent frames (the anchored ends), largest
+  where the hedgehog moves (columns 22-31, frames 30-68). So: small numeric differences that the 6 forwards amplify,
+  not gross corruption. The clip looks like a clip.
+- Posted: the `ROWS:` note (02:35 EST), `ttp obligation progress o634`, and one note to Quad (queued as number 11 in
+  the outbox; id d9a4e3759e3db017 when filed): the evidence above, no reset or repair from us, and the correction
+  that note 492f901c49c11f4c's "00:58 EST" chip read did not happen.
+- Diagnostic job (commit bb2238ca3ced: driver switch `T1594_DIAG=1`, task file diag.env): before the load, the same
+  matmul+tanh chain on all 32 chips from one replicated input, 3 passes (a chip that computes wrong stands out);
+  per clip, an 8-hex sha of every chip's copy of the prompt rows, the keyframe rows' sha, and every chip's shard of
+  the video and audio rows after each forward. All in the clip's json as `diag`.
+  Started detached in run 6082 as `diag1594` (tag in /home/smarton/fasth3/data/t1594/diag.tag, label flashon-d26x,
+  budget 400 s, under `--lock yyz2-d26u08`); at 02:40 EST it waits in the lock's queue behind ttproject's spilled
+  post-landing checks (shared hold since 02:21 EST) and Quad task 15473.
+  Read it with `tt-project/t1594/diag1594.py flashon-d26x` (plain ssh, no device): it prints the self-test's odd
+  chips and `FIRST_DIFF:` (the first stage where the two clips of the job disagree, and on which chips).
+- READY: not written. The box's build is at ba296b215de6. The coordinator's update of 02:18 EST asks for a rebuild at
+  the ltx-rt tip a29b7b89691c (C++ change in the ring joint SDPA op) only after the proof clip is matched: it is
+  not matched, so the rebuild is a follow-up. A Flash 15 s first+last job on this older build would set
+  MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES=0.
+- Next step: `ttp detach --check tt-project/state/runs/6082/diag1594.rc`; rc 0: run diag1594.py, add its lines to
+  the hand-off and, if it names a chip, send Quad one note with the chip; rc 75 (lock busy or paused) or 7: send
+  the job again once. Then hand off: not READY for picture comparisons, with the rows above.
