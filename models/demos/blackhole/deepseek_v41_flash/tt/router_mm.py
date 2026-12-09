@@ -52,6 +52,11 @@ def router_rbank():
     return os.environ.get("DSV41_ROUTER_RBANK", "0") == "1"
 
 
+def router_wbfp8():
+    """DSV41_ROUTER_WBFP8=1 (call time; NOT bit-exact, default off): the gate weight as bfp8 tiles (1088 B instead of 2048 B per tile)."""
+    return os.environ.get("DSV41_ROUTER_WBFP8", "0") == "1"
+
+
 def relayout_weight_bank(w, S, nb=8):
     """w [5120, 384] (torch) -> torch [1, 1, slots*KS*nb*32, 32]: core c = n*S + s (column tile n, K slice s) keeps its KS tiles in ONE
     DRAM bank, contiguous: tile j at page nb*((c // nb)*KS + j) + c % nb (interleaved page p sits in bank p % nb at offset (p // nb) * page),
@@ -101,7 +106,8 @@ def router_fused(
     chain=None,
     rbank=False,
 ):
-    """x bf16 TILE [1,1,T,5120] (T <= 32), wk = relayout_weight(w, S) (relayout_weight_bank when ``rbank``), bias = bias_tile(b) -> (weights bf16 RM [T,1,1,k],
+    """x bf16 TILE [1,1,T,5120] (T <= 32), wk = relayout_weight(w, S) (relayout_weight_bank when ``rbank``; bf16, or bfp8 for
+    DSV41_ROUTER_WBFP8), bias = bias_tile(b) -> (weights bf16 RM [T,1,1,k],
     indices uint16 RM [T,1,1,k]) [, rank, score fp32 tiles when ``dump``].  ``out_l1``: outputs in the layouts the MoE dispatch
     wants (ids L1 interleaved, weights height-sharded L1).  ``half``: SFPU over rows 0..15 only (T <= 16)."""
     prog, io, outs = router_program(
@@ -146,6 +152,8 @@ def router_program(
     assert T <= 32 and K == KT * 32 and KT % S == 0 and gy * S <= 10
     KS = KT // S
     B = block or next(b for b in (10, 8, 5, 4, 2, 1) if KS % b == 0)
+    wb8 = wk.dtype == ttnn.bfloat8_b  # DSV41_ROUTER_WBFP8: the caller passes the bfp8 copy of the gate weight
+    assert wb8 or wk.dtype == ttnn.bfloat16
     mesh = x.device()
     bx, by = base
     px = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(bx + c, 0)).x for c in range(gx)]
@@ -188,7 +196,7 @@ def router_program(
     CX, CW, CP, CR, CB, CK, CS, CG, CO = range(9)
     cbs = [
         _cb(core_set, CX, KS, 2048, bf),
-        _cb(core_set, CW, KS, 2048, bf),
+        _cb(core_set, CW, KS, 1088 if wb8 else 2048, ttnn.bfloat8_b if wb8 else bf),
         _cb(core_set, CP, 1, 4096, f32),
         _cb(core_set, CR, max(1, S - 1), 4096, f32),
         _cb(core_set, CB, 1, 4096, f32),
@@ -215,6 +223,7 @@ def router_program(
         + ([("SIGNAL_N", str(len(signal[0]))), ("SIGNAL_SEM", str(signal[1]))] if signal else [])
         + ([("CHAIN", "1")] if chain else [])
         + ([("RBANK", "1")] if rbank else [])
+        + ([("RWBFP8", "1")] if wb8 else [])
     )
     writer = _kernel(
         "router_fused_writer.cpp",
@@ -273,8 +282,10 @@ def router_program(
         None,
         cc,
     )
-    compute.defines = [("INP_FLOAT32", "1")] + (  # fp32 softplus polynomial (as ttnn defines it for fp32 inputs)
-        [("CHAIN", "1")] if chain else []
+    compute.defines = (
+        [("INP_FLOAT32", "1")]  # fp32 softplus polynomial (as ttnn defines it for fp32 inputs)
+        + ([("CHAIN", "1")] if chain else [])
+        + ([("RWBFP8", "1")] if wb8 else [])
     )
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(4)]
     prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
@@ -297,6 +308,7 @@ def router_program(
         stream,
         chain,
         bool(rbank),
+        bool(wb8),
         tuple((p.x, p.y) for p in signal[0]) if signal else (),
         signal[1] if signal else -1,
         tuple(px),

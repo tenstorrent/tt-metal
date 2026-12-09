@@ -40,7 +40,7 @@ from models.demos.blackhole.deepseek_v41_flash.tt.mhc_expand3 import mhc_expand3
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_lane import lane_ok, mhc_expand_front
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_mixes import mhc_post, mhc_proj
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_mixes2 import mhc_post2, mhc_proj2, proj_plan
-from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import mhc_front_wbank, mhc_mixes_cn
+from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import mhc_front_wbank, mhc_front_wbf16, mhc_mixes_cn
 
 
 def _flag(name, default="0"):
@@ -112,11 +112,11 @@ class DSV41MHC:
         self.grid = ttnn.CoreGrid(y=4, x=8)
         rep = ttnn.ReplicateTensorToMesh(device)
 
-        def up(t):
+        def up(t, dtype=ttnn.float32):
             return ttnn.from_torch(
                 t.contiguous(),
                 device=device,
-                dtype=ttnn.float32,
+                dtype=dtype,
                 layout=ttnn.TILE_LAYOUT,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=rep,
@@ -153,9 +153,10 @@ class DSV41MHC:
         self._norm_cache = {}
 
     # ------------------------------------------------------------------------------------------------------
-    def _wt(self, plan):
-        """fn^T chunks [S,1,4*TPJ*32,32]: tile (i*TPJ + j) of chunk r = fn[:, i*C + (r*TPJ + j)*32 + c]^T (rows c, columns = mixes)."""
-        key = (plan.S, plan.TPJ)
+    def _wt(self, plan, bf16=False):
+        """fn^T chunks [S,1,4*TPJ*32,32]: tile (i*TPJ + j) of chunk r = fn[:, i*C + (r*TPJ + j)*32 + c]^T (rows c, columns = mixes).
+        ``bf16``: the same tiles rounded to bf16 (DSV41_MHC_WBF16, not bit-exact)."""
+        key = (plan.S, plan.TPJ) + (("bf16",) if bf16 else ())
         wt = self._wts.get(key)
         if wt is None:
             S, TPJ, n, C = plan.S, plan.TPJ, self.n, self.dim
@@ -163,15 +164,15 @@ class DSV41MHC:
             w = torch.zeros(S, n, TPJ, 32, 32)
             w[..., : self.mix_col] = fT.reshape(n, S, TPJ, 32, self.mix_col).permute(1, 0, 2, 3, 4)
             wt = self._wts[key] = self._up(
-                w.reshape(S, 1, n * TPJ * 32, 32)
+                w.reshape(S, 1, n * TPJ * 32, 32), ttnn.bfloat16 if bf16 else ttnn.float32
             )  # first call per T class must be outside a trace
         return wt
 
-    def _wt_bank(self, plan, nb=8):
+    def _wt_bank(self, plan, nb=8, bf16=False):
         """DSV41_MHC_WBANK: the tiles of _wt(plan) re-paged so that projection core r = (bank b, slot k) = (r % nb, r // nb) finds its
         4*TPJ tiles in ONE DRAM bank, contiguous there: an interleaved page p lives in bank p % nb at offset p // nb, so tile n of core r
         goes to page nb * (k * 4*TPJ + n) + b. Same tile data, only the page order differs."""
-        key = ("bank", plan.S, plan.TPJ, nb)
+        key = ("bank", plan.S, plan.TPJ, nb) + (("bf16",) if bf16 else ())
         wt = self._wts.get(key)
         if wt is None:
             S, TPJ, n, C = plan.S, plan.TPJ, self.n, self.dim
@@ -186,7 +187,7 @@ class DSV41MHC:
                 b, k = r % nb, r // nb
                 for t in range(per):
                     out[nb * (k * per + t) + b] = tiles[r, t]
-            wt = self._wts[key] = self._up(out.reshape(1, 1, S * per * 32, 32))
+            wt = self._wts[key] = self._up(out.reshape(1, 1, S * per * 32, 32), ttnn.bfloat16 if bf16 else ttnn.float32)
         return wt
 
     @staticmethod
@@ -258,11 +259,12 @@ class DSV41MHC:
         plan = proj_plan(Ti, self.dim, self.device, tg, T, shared=Ti > 8)
         w4 = self._norm_weight(w, T)
         wbank = mhc_front_wbank(plan)
+        wbf = mhc_front_wbf16()
         pre, post, comb, h, rm = mhc_mixes_cn(
             x,
             pre_in,
             w4,
-            self._wt_bank(plan) if wbank else self._wt(plan),
+            self._wt_bank(plan, bf16=wbf) if wbank else self._wt(plan, bf16=wbf),
             self.consts9,
             plan,
             self.mix_col,
@@ -274,6 +276,7 @@ class DSV41MHC:
             self.post_fidelity,
             defer=defer,
             wbank=wbank,
+            wbf16=wbf,
         )
         return ((pre, post, comb), h, rm) if emit_rm else ((pre, post, comb), h)
 

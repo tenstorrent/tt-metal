@@ -59,7 +59,13 @@ void kernel_main() {
         }
         // Z_i
         for (uint32_t i = 0; i < 4; ++i) {
+#ifdef MHC_WBF16
+            // the matmul unpacks in1 (the weights) to srcA and in0 (x) to srcB: with bf16 weights the two formats
+            // differ
+            reconfig_data_format(cb_w, cb_x);
+#else
             reconfig_data_format(cb_x, cb_w);
+#endif
             matmul_init(cb_x, cb_w);
             tile_regs_acquire();
             for (uint32_t j = 0; j < TPJ; ++j) {

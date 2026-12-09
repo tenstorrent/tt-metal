@@ -67,6 +67,13 @@ def mhc_front_wbank(plan):
     )
 
 
+def mhc_front_wbf16():
+    """DSV41_MHC_WBF16=1 (call time, FRONT_FAST + XFIRST path; NOT bit-exact, default off): the projection weights (fn^T, fp32 today, used
+    at tf32 precision by the fp32 matmul) are read as bf16 tiles, half the bytes of the front's weight stream (2.62 -> 1.31 MB per call).
+    The caller passes the bf16 copy (mhc.DSV41MHC._wt / _wt_bank with bf16=True)."""
+    return mhc_front_xfirst() and os.environ.get("DSV41_MHC_WBF16", "0") == "1"
+
+
 def mhc_mixes_cn(
     x,
     pre_in,
@@ -83,9 +90,11 @@ def mhc_mixes_cn(
     fidelity=ttnn.MathFidelity.HiFi4,
     defer=False,
     wbank=False,
+    wbf16=False,
 ):
     """-> (pre [T,1,1,4], post [T,1,4,1], comb [T,1,4,4], h bf16 [1,1,T,D] (norm applied), rm bf16 [T,1,1,D] or None)
-    ``defer``: comb is written by a later program (tt/comb_defer.py: the caller flushes before reading it)."""
+    ``defer``: comb is written by a later program (tt/comb_defer.py: the caller flushes before reading it).  ``wbank`` / ``wbf16``: ``wt``
+    is the bank-paged (DSV41_MHC_WBANK) / bf16 (DSV41_MHC_WBF16) copy of the projection weights."""
     T, _, n, D = (int(v) for v in x.shape)
     assert (
         n == 4 and T == plan.tv and D == plan.D and (T <= 8 or (T <= _PRE_MAX and plan.TG == 4))
@@ -120,7 +129,10 @@ def mhc_mixes_cn(
     ff = os.environ.get("DSV41_MHC_FRONT_FAST", "0") == "1" or lp
     xf = ff and mhc_front_xfirst()  # DSV41_MHC_XFIRST: x rows before the weights (proj5 reader)
     assert not wbank or xf, "DSV41_MHC_WBANK needs the FRONT_FAST + XFIRST reader"
+    assert not wbf16 or xf, "DSV41_MHC_WBF16 needs the FRONT_FAST + XFIRST reader"
+    assert (wt.dtype == ttnn.bfloat16) == bool(wbf16), "projection weights not in the format the reader expects"
     TILE = 4096
+    WTILE = 2048 if wbf16 else TILE
     merged = ff or os.environ.get("DSV41_MHC_RANGES", "0") == "1"
     cs = (
         _merged_set
@@ -187,7 +199,7 @@ def mhc_mixes_cn(
     X, W, ONES, SEL, SQ, Z, Q1, P = range(10, 18)
     cbs += [
         _cb(p_set, X, G * TPJ, TILE, f32),
-        _cb(p_set, W, 4 * TPJ, TILE, f32),
+        _cb(p_set, W, 4 * TPJ, WTILE, bf16 if wbf16 else f32),
         _cb(p_set, ONES, 1, TILE, f32),
         _cb(p_set, SEL, 5, TILE, f32),
         _cb(p_set, SQ, TPJ, TILE, f32),
@@ -209,7 +221,19 @@ def mhc_mixes_cn(
         common=[x.buffer_address(), wt.buffer_address()],
     )
     if xf:
-        proj_reader.defines = [("MHC_XFIRST", "1")] + ([("MHC_WBANK", "1")] if wbank else [])
+        proj_reader.defines = (
+            [("MHC_XFIRST", "1")] + ([("MHC_WBANK", "1")] if wbank else []) + ([("MHC_WBF16", "1")] if wbf16 else [])
+        )
+    proj_compute = _kernel(
+        "mhc_proj5_compute.cpp" if ff else "mhc_proj3_compute.cpp",
+        p_set,
+        [X, W, ONES, SEL, SQ, Z, Q1, P, TPJ, G],
+        crt,
+        None,
+        ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True),
+    )
+    if wbf16:
+        proj_compute.defines = [("MHC_WBF16", "1")]
     kernels += [
         proj_reader,
         _kernel(
@@ -220,14 +244,7 @@ def mhc_mixes_cn(
             None,
             ttnn.WriterConfigDescriptor(),
         ),
-        _kernel(
-            "mhc_proj5_compute.cpp" if ff else "mhc_proj3_compute.cpp",
-            p_set,
-            [X, W, ONES, SEL, SQ, Z, Q1, P, TPJ, G],
-            crt,
-            None,
-            ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True),
-        ),
+        proj_compute,
     ]
 
     # ---------------- post core (post2 compute / writer, post3 reader) ----------------
@@ -379,6 +396,7 @@ def mhc_mixes_cn(
         tuple(_acc(skin)) if defer else (),
         int(xf),
         int(wbank),
+        int(wbf16),
     )
     ttnn.generic_op([x, pre_in, w4, wt, consts, pre, post, comb, h] + ([skin] if defer else []) + [rm_t], prog)
     if defer:

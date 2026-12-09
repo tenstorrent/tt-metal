@@ -109,7 +109,12 @@ void kernel_main() {
         red.pop_front(1);
     }
 #endif
+#ifdef RWBFP8
+    // the matmul unpacks in1 (the weights) to srcA and in0 (x) to srcB: with bfp8 weights the two formats differ
+    reconfig_data_format(cb_w, cb_x);
+#else
     reconfig_data_format(cb_x, cb_w);
+#endif
     matmul_init(cb_x, cb_w);
     for (uint32_t b = 0; b < KS / B; ++b) {
         x.wait_front((b + 1) * B);

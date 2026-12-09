@@ -17,7 +17,16 @@ from models.demos.blackhole.deepseek_v41_flash.tt.attn_fused import compact_pb a
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skinny_kernels")
 TB8 = 1088  # bfp8 tile bytes
+TB4 = 576  # bfp4 tile bytes
 NB = 8  # DRAM banks
+
+
+def wfmt(name):
+    """init-time weight format of a skinny chain: env ``name`` = bfp8 (default) or bfp4 (half the weight bytes; NOT bit-exact)
+    -> (ttnn dtype, tile bytes). DSV41_WO_WDT: SkinnyWoAB; DSV41_SHARED_WDT: SkinnyShared."""
+    v = os.environ.get(name, "bfp8")
+    assert v in ("bfp8", "bfp4"), (name, v)
+    return (ttnn.bfloat4_b, TB4) if v == "bfp4" else (ttnn.bfloat8_b, TB8)
 
 
 def enabled(name):
@@ -32,12 +41,12 @@ def _hash(tag, *parts):
     return (tag << 40) | (hash(parts) & ((1 << 40) - 1))
 
 
-def page_geometry(sbk):
-    """blaze get_max_page_size_and_num_pages (NoC max packet 16384 B on Blackhole), bfp8 tiles."""
-    total = sbk * TB8
-    page = (16384 // TB8) * TB8
-    while total % page != 0 and page >= TB8:
-        page -= TB8
+def page_geometry(sbk, tb=TB8):
+    """blaze get_max_page_size_and_num_pages (NoC max packet 16384 B on Blackhole), tiles of ``tb`` bytes (bfp8 / bfp4)."""
+    total = sbk * tb
+    page = (16384 // tb) * tb
+    while total % page != 0 and page >= tb:
+        page -= tb
     return page, total // page
 
 
@@ -139,15 +148,15 @@ def _tiny_cb(core_set, idx, pages, rows=8):
     )
 
 
-def _ring_cb(core_set, idx, tiles):
+def _ring_cb(core_set, idx, tiles, tb=TB8, dt=ttnn.bfloat8_b):
     return ttnn.CBDescriptor(
-        total_size=tiles * TB8,
+        total_size=tiles * tb,
         core_ranges=core_set,
         format_descriptors=[
             ttnn.CBFormatDescriptor(
                 buffer_index=idx,
-                data_format=ttnn.bfloat8_b,
-                page_size=TB8,
+                data_format=dt,
+                page_size=tb,
                 tile=ttnn.TileDescriptor(ttnn.Tile([32, 32])),
             )
         ],
@@ -175,14 +184,14 @@ def _core_set(cores):
     return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(c.x, c.y), ttnn.CoreCoord(c.x, c.y)) for c in cores])
 
 
-def reader_ct(cb_w, bank, vc, phases):
-    """phases: list of up to 3 dicts(addr, sbk, pn, nsub, nbuf)."""
+def reader_ct(cb_w, bank, vc, phases, tb=TB8):
+    """phases: list of up to 3 dicts(addr, sbk, pn, nsub, nbuf); weight tiles of ``tb`` bytes."""
     ct = [cb_w, bank, vc]
     for p in range(3):
         if p < len(phases) and phases[p]["pn"] > 0:
             ph = phases[p]
-            page, npg = page_geometry(ph["sbk"])
-            ct += [ph["addr"], page, npg, ph["sbk"], ph["pn"], ph["sbk"] * TB8, ph["nsub"], ph["nbuf"], 0]
+            page, npg = page_geometry(ph["sbk"], tb)
+            ct += [ph["addr"], page, npg, ph["sbk"], ph["pn"], ph["sbk"] * tb, ph["nsub"], ph["nbuf"], 0]
         else:
             ct += [0, 0, 0, 0, 0, 0, 0, 0, 0]
     return ct
@@ -202,8 +211,9 @@ class SkinnyWoAB:
         self.ctd = int(
             os.environ.get("DSV41_SKINNY_CT", "1")
         )  # ct_dim: weight columns per custom_mm call (k-major column groups in DRAM; 8.1 ns vs 10.4 ns per tile product)
-        self.wa = bank_weight_cols(md, wo_a, ct=self.ctd)
-        self.wb = bank_weight_rows(md, wo_b, ct=self.ctd)
+        self.wdt, self.tb = wfmt("DSV41_WO_WDT")
+        self.wa = bank_weight_cols(md, wo_a, dtype=self.wdt, ct=self.ctd)
+        self.wb = bank_weight_rows(md, wo_b, dtype=self.wdt, ct=self.ctd)
         self.ring = int(os.environ.get("DSV41_SKINNY_RING", "384"))
         self.sbk1 = int(os.environ.get("DSV41_SKINNY_SBK1", "64"))
         self.sbk2 = int(os.environ.get("DSV41_SKINNY_SBK2", "32"))
@@ -267,7 +277,7 @@ class SkinnyWoAB:
         CB_X, CB_W, CB_Y, CB_YG, CB_O = range(5)
         cbs = [
             _tiny_cb(core_set, CB_X, KX * MT),
-            _ring_cb(core_set, CB_W, ring),
+            _ring_cb(core_set, CB_W, ring, self.tb, self.wdt),
             _tiny_cb(core_set, CB_Y, PN1 * MT),
             _tiny_cb(core_set, CB_YG, self.KT2 * MT),
             _tiny_cb(core_set, CB_O, PN2 * MT),
@@ -288,7 +298,7 @@ class SkinnyWoAB:
                     kernel_source=f"{KDIR}/sk_reader.cpp",
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=core_set,
-                    compile_time_args=reader_ct(CB_W, 0, 0, ph),
+                    compile_time_args=reader_ct(CB_W, 0, 0, ph, self.tb),
                     runtime_args=rt_r,
                     common_runtime_args=[],
                     config=ttnn.ReaderConfigDescriptor(),
@@ -301,7 +311,7 @@ class SkinnyWoAB:
                     kernel_source=f"{KDIR}/sk_reader.cpp",
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=_core_set([cc]),
-                    compile_time_args=reader_ct(CB_W, i, vcs[i], ph),
+                    compile_time_args=reader_ct(CB_W, i, vcs[i], ph, self.tb),
                     runtime_args=ttnn.RuntimeArgs(),
                     common_runtime_args=[],
                     config=ttnn.ReaderConfigDescriptor(),
@@ -385,6 +395,7 @@ class SkinnyWoAB:
         )
         prog.custom_program_hash = _hash(
             0x5A1,
+            self.tb,
             int(rect),
             MT,
             G,

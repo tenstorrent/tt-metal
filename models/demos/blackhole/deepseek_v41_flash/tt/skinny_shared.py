@@ -15,7 +15,7 @@ import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import bank_place as BP
 from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
 from models.demos.blackhole.deepseek_v41_flash.tt import skinny as SK
-from models.demos.blackhole.deepseek_v41_flash.tt.skinny import KDIR, NB, TB8, _acc, _core_set, _hash
+from models.demos.blackhole.deepseek_v41_flash.tt.skinny import KDIR, NB, _acc, _core_set, _hash
 
 
 def bank_seq_weight(md, tiles, dtype=ttnn.bfloat8_b):
@@ -93,8 +93,9 @@ class SkinnyShared:
                 ]
                 w01[c, b] = torch.stack(seq)
                 w2t[c, b] = torch.stack([tl(d, k, 20 * b + j) for j in range(20) for k in range(9)])
-        self.w01 = bank_seq_weight(md, w01)
-        self.w2 = bank_seq_weight(md, w2t)
+        self.wdt, self.tb = SK.wfmt("DSV41_SHARED_WDT")
+        self.w01 = bank_seq_weight(md, w01, self.wdt)
+        self.w2 = bank_seq_weight(md, w2t, self.wdt)
         self.fp32 = int(os.environ.get("DSV41_SKINNY_FP32", "1"))
         self.ring = 360
 
@@ -145,7 +146,7 @@ class SkinnyShared:
         ) = range(19)
         cbs = [
             SK._tiny_cb(core_set, CB_X, self.KT * MT),
-            SK._ring_cb(core_set, CB_W, ring),
+            SK._ring_cb(core_set, CB_W, ring, self.tb, self.wdt),
             _alias_cb(core_set, CB_GU, CB_GU16, 2 * MT),
             _alias_cb(core_set, CB_ACTL, CB_ACTL16, MT),
             SK._tiny_cb(core_set, CB_P, 2 * MT),
@@ -160,7 +161,7 @@ class SkinnyShared:
         readers = []
         ph = [
             dict(addr=self.w01.buffer_address(), sbk=40, pn=2, nsub=4, nbuf=ring // 40),
-            dict(addr=self.w01.buffer_address() + 320 * TB8, sbk=40, pn=1, nsub=1, nbuf=ring // 40),
+            dict(addr=self.w01.buffer_address() + 320 * self.tb, sbk=40, pn=1, nsub=1, nbuf=ring // 40),
             dict(addr=self.w2.buffer_address(), sbk=36, pn=5, nsub=1, nbuf=ring // 36),
         ]
         if rect:
@@ -174,7 +175,7 @@ class SkinnyShared:
                     kernel_source=f"{KDIR}/sk_reader.cpp",
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=core_set,
-                    compile_time_args=SK.reader_ct(CB_W, 0, 0, ph),
+                    compile_time_args=SK.reader_ct(CB_W, 0, 0, ph, self.tb),
                     runtime_args=rt_r,
                     common_runtime_args=[],
                     config=ttnn.ReaderConfigDescriptor(),
@@ -189,7 +190,7 @@ class SkinnyShared:
                     kernel_source=f"{KDIR}/sk_reader.cpp",
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=_core_set([cc]),
-                    compile_time_args=SK.reader_ct(CB_W, i, vcs[i], ph),
+                    compile_time_args=SK.reader_ct(CB_W, i, vcs[i], ph, self.tb),
                     runtime_args=ttnn.RuntimeArgs(),
                     common_runtime_args=[],
                     config=ttnn.ReaderConfigDescriptor(),
@@ -300,6 +301,7 @@ class SkinnyShared:
         )
         prog.custom_program_hash = _hash(
             0x5B1,
+            self.tb,
             int(rect),
             tuple(wait or ()),
             MT,

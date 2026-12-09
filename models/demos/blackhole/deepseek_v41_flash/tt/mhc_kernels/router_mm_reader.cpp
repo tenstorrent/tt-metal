@@ -31,6 +31,11 @@ void kernel_main() {
     constexpr auto x_args = TensorAccessorArgs<11>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr uint32_t TILE = 2048;
+#if defined(RWBFP8)
+    constexpr uint32_t WT = 1088;  // DSV41_ROUTER_WBFP8: bfp8 weight tiles (not bit-exact)
+#else
+    constexpr uint32_t WT = TILE;
+#endif
 
     const uint32_t n = get_arg_val<uint32_t>(0);
     const uint32_t s = get_arg_val<uint32_t>(1);
@@ -47,7 +52,7 @@ void kernel_main() {
 
     Noc noc;
     const auto x_acc = TensorAccessor(x_args, x_addr, TILE);
-    const auto w_acc = TensorAccessor(w_args, w_addr, TILE);
+    const auto w_acc = TensorAccessor(w_args, w_addr, WT);
     experimental::CB cbx(cb_x), cbw(cb_w);
     cbx.reserve_back(KS);
     cbw.reserve_back(KS);
@@ -62,9 +67,9 @@ void kernel_main() {
         noc.async_read<NocOptions::TXN_ID>(
             w_acc,
             cbw,
-            B * TILE,
+            B * WT,
             {.page_id = wp0 + NUM_DRAM_BANKS * b * B, .offset_bytes = 0},
-            {.offset_bytes = b * B * TILE},
+            {.offset_bytes = b * B * WT},
             tag);
         for (uint32_t j = b * B; j < (b + 1) * B; ++j) {
             noc.async_read<NocOptions::TXN_ID>(
@@ -85,7 +90,7 @@ void kernel_main() {
         const NocOptVals tag{.trid = 1 + b % 15};
         for (uint32_t j = b * B; j < (b + 1) * B; ++j) {
             noc.async_read<NocOptions::TXN_ID>(
-                w_acc, cbw, TILE, {.page_id = j * NC + kw0, .offset_bytes = 0}, {.offset_bytes = j * TILE}, tag);
+                w_acc, cbw, WT, {.page_id = j * NC + kw0, .offset_bytes = 0}, {.offset_bytes = j * WT}, tag);
             noc.async_read<NocOptions::TXN_ID>(
                 x_acc, cbx, XB, {.page_id = kx0 + j, .offset_bytes = 0}, {.offset_bytes = j * TILE}, tag);
         }
@@ -101,7 +106,7 @@ void kernel_main() {
     for (uint32_t b = 0; b < KS / B; ++b) {
         for (uint32_t j = b * B; j < (b + 1) * B; ++j) {
             noc.async_read(
-                w_acc, cbw, TILE, {.page_id = j * NC + kw0, .offset_bytes = 0}, {.offset_bytes = (j - b * B) * TILE});
+                w_acc, cbw, WT, {.page_id = j * NC + kw0, .offset_bytes = 0}, {.offset_bytes = (j - b * B) * WT});
             noc.async_read(
                 x_acc, cbx, XB, {.page_id = kx0 + j, .offset_bytes = 0}, {.offset_bytes = (j - b * B) * TILE});
         }

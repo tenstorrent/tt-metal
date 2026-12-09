@@ -35,6 +35,11 @@ void kernel_main() {
     constexpr auto x_args = TensorAccessorArgs<13>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr uint32_t TILE = 4096;
+#if defined(MHC_WBF16)
+    constexpr uint32_t WTILE = 2048;  // DSV41_MHC_WBF16: bf16 weight tiles (not bit-exact; XFIRST path only)
+#else
+    constexpr uint32_t WTILE = TILE;
+#endif
 
     const uint32_t r = get_arg_val<uint32_t>(0);
     // valid tokens of group g (token g*TG + tl): runtime args 1 + g (G = NGRP up to 4)
@@ -43,7 +48,7 @@ void kernel_main() {
 
     Noc noc;
     const auto x_acc = TensorAccessor(x_args, x_addr, TILE);
-    const auto w_acc = TensorAccessor(w_args, w_addr, TILE);
+    const auto w_acc = TensorAccessor(w_args, w_addr, WTILE);
     experimental::CB cbx(cb_x), cbw(cb_w);
 
     DeviceZoneScopedN("PR_ALL");
@@ -108,22 +113,28 @@ void kernel_main() {
     {
         constexpr uint32_t NVA = NGRP > 2 ? NGRP : 2;
         const uint32_t wp0 = get_arg_val<uint32_t>(1 + NVA);
-        constexpr uint32_t PER = 4;  // tiles per packet: 16 KB
+        constexpr uint32_t PER0 = 16384 / WTILE;  // tiles per packet: 16 KB
+        constexpr uint32_t PER = (4 * TPJ) % PER0 == 0 ? PER0 : 4;
         static_assert((4 * TPJ) % PER == 0, "weight tiles per core must be a multiple of the packet");
         for (uint32_t n = 0; n < 4 * TPJ; n += PER) {
             noc.async_read<NocOptions::TXN_ID>(
                 w_acc,
                 cbw,
-                PER * TILE,
+                PER * WTILE,
                 {.page_id = wp0 + NUM_DRAM_BANKS * n, .offset_bytes = 0},
-                {.offset_bytes = n * TILE},
+                {.offset_bytes = n * WTILE},
                 {.trid = 1});
         }
     }
 #else
     for (uint32_t n = 0; n < 4 * TPJ; ++n) {
         noc.async_read<NocOptions::TXN_ID>(
-            w_acc, cbw, TILE, {.page_id = r * 4 * TPJ + n, .offset_bytes = 0}, {.offset_bytes = n * TILE}, {.trid = 1});
+            w_acc,
+            cbw,
+            WTILE,
+            {.page_id = r * 4 * TPJ + n, .offset_bytes = 0},
+            {.offset_bytes = n * WTILE},
+            {.trid = 1});
     }
 #endif
     {
