@@ -389,4 +389,3 @@ def test_slice_write_tiled_interleaved_tiny_tile_and_cache_hit_bounds(device, ex
     # Same shapes/types hit the program cache; out-of-bounds slice_end must still raise.
     with expect_error(RuntimeError, "out-of-bounds slice"):
         ttnn.experimental.slice_write(tt_in, tt_out, [0, 1, 48, 32], [1, 2, 80, 64], [1, 1, 1, 1])
-
