@@ -10,6 +10,10 @@
 #include <cstdint>
 #include <vector>
 
+namespace tt::tt_metal::distributed {
+class MeshDevice;
+}  // namespace tt::tt_metal::distributed
+
 namespace tt::tt_metal::internal {
 
 /**
@@ -100,5 +104,46 @@ struct DramBankInfo {
  * @return One entry per DRAM bank, indexed by @c bank_id.
  */
 std::vector<DramBankInfo> get_dram_bank_table(std::uint32_t device_id);
+
+/**
+ * @brief A DRAM bank exported as a dma-buf for peer DMA, with a reserved virtual address range.
+ *
+ * Construction exports the bank and reserves the address range. Destruction
+ * closes the dma-buf descriptor and releases the address range. While open,
+ * the export holds a TLB window and prevents device reset.
+ *
+ * Byte i of the dma-buf corresponds to address i in Cluster::read_dram_vec and
+ * write_dram_vec. Transfer libraries use address() + offset to identify a byte
+ * in the bank.
+ */
+class DramBankDmabuf {
+public:
+    /**
+     * Export DRAM bank bank_id of device device_id. The device is looked up in the context that mesh_device
+     * was opened on. The bank ID identifies a DRAM view, as in get_dram_bank_table.
+     * Throws if the device is not open, the bank does not exist, the device is not silicon, or the driver
+     * cannot export the bank.
+     */
+    DramBankDmabuf(const distributed::MeshDevice& mesh_device, std::uint32_t device_id, std::uint32_t bank_id);
+    ~DramBankDmabuf();
+    // Not copyable: two objects must never own and release the same descriptor.
+    DramBankDmabuf(const DramBankDmabuf&) = delete;
+    DramBankDmabuf& operator=(const DramBankDmabuf&) = delete;
+
+    /// dma-buf descriptor, or -1 after close().
+    int fd() const { return fd_; }
+    /// Process-local base address for transfer registration. CPU access to the range faults.
+    std::uint64_t address() const { return address_; }
+    /// Bank size in bytes.
+    std::uint64_t size() const { return size_; }
+
+    /// Close the descriptor and release the address range. Later calls do nothing.
+    void close();
+
+private:
+    int fd_;
+    std::uint64_t address_;
+    std::uint64_t size_;
+};
 
 }  // namespace tt::tt_metal::internal
