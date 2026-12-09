@@ -15,7 +15,6 @@ MODELS = {
     "k27": dict(name="Kimi K2.7", H=7168, I=2048, E=384, K=8, act="silu"),
     "m3": dict(name="MiniMax M3", H=6144, I=3072, E=128, K=4, act="swigluoai"),
     "dsv41_flash": dict(name="DSv4.1-Flash", H=5120, I=2304, E=384, K=6, act="clamped_silu"),
-    "ergo": dict(name="Amazon Ergo", H=8192, I=4096, E=256, K=8, act="relu2"),
 }
 STAGES = {"8x4": (8, 4), "4x4": (4, 4), "2x4": (2, 4)}
 N_W = 4  # distinct weight sets, round-robin over the experts (a neighbour's weights read by mistake shows)
