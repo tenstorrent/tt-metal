@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import argparse
 import contextlib
 import json
 import os
@@ -545,6 +546,16 @@ def set_fabric(
             )
 
 
+# Fabric on a single-host machine with one chip is a TT_FATAL. This counts the machine's chips rather than the mesh's,
+# since fast dispatch can open the whole cluster (e.g. a Galaxy) for a one-chip mesh.
+def skip_fabric_on_one_chip(fabric_config):
+    import ttnn
+
+    num_devices = ttnn.get_num_devices()
+    if fabric_config not in (None, ttnn.FabricConfig.DISABLED) and num_devices < 2 and not ttnn.using_distributed_env():
+        pytest.skip(f"{fabric_config} needs at least 2 chips, but this machine has {num_devices}")
+
+
 def get_default_fabric_tensix_config():
     import ttnn
 
@@ -594,7 +605,8 @@ def mesh_device(request, silicon_arch_name, device_params):
     # CI with no device path exercised. The confirmed capacity-mismatch case is handled below via
     # pytest.skip, once the system mesh size is known.
     try:
-        system_mesh_size = ttnn._ttnn.multi_device.SystemMeshDescriptor().shape().mesh_size()
+        system_mesh_shape = ttnn._ttnn.multi_device.SystemMeshDescriptor().shape()
+        system_mesh_size = system_mesh_shape.mesh_size()
     except Exception as e:
         raise RuntimeError(
             f"Could not query the system mesh descriptor (control-plane/mesh discovery failed): {e}"
@@ -660,8 +672,26 @@ def mesh_device(request, silicon_arch_name, device_params):
     reliability_mode = updated_device_params.pop("reliability_mode", None)
     fabric_manager = updated_device_params.pop("fabric_manager", None)
     fabric_router_config = updated_device_params.pop("fabric_router_config", None)
+    skip_fabric_on_one_chip(fabric_config)
     set_fabric(fabric_config, reliability_mode, fabric_tensix_config, fabric_manager, fabric_router_config)
-    mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape, **updated_device_params)
+    # Fabric requires every device in the system to be active, so on all-PCIe systems a smaller fabric mesh is opened
+    # as a submesh of the full system mesh. On clusters with remote chips, fast dispatch already opens every chip once a
+    # remote chip is requested.
+    open_as_submesh = (
+        fabric_config
+        and not ttnn.using_distributed_env()
+        and ttnn.get_num_pcie_devices() == ttnn.get_num_devices()
+        and "offset" not in updated_device_params
+        and "physical_device_ids" not in updated_device_params
+        and mesh_shape.mesh_size() < system_mesh_shape.mesh_size()
+        and mesh_shape.dims() == system_mesh_shape.dims()
+        and all(mesh_shape[i] <= system_mesh_shape[i] for i in range(mesh_shape.dims()))
+    )
+    if open_as_submesh:
+        parent_mesh_device = ttnn.open_mesh_device(mesh_shape=system_mesh_shape, **updated_device_params)
+        mesh_device = parent_mesh_device.create_submesh(mesh_shape)
+    else:
+        parent_mesh_device = mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape, **updated_device_params)
 
     from tests.tests_common.cache_entries_counter import CacheEntriesCounter
 
@@ -673,9 +703,11 @@ def mesh_device(request, silicon_arch_name, device_params):
     for submesh in mesh_device.get_submeshes():
         ttnn.close_mesh_device(submesh)
 
-    ttnn.close_mesh_device(mesh_device)
+    if parent_mesh_device is not mesh_device:
+        ttnn.close_mesh_device(mesh_device)
+    ttnn.close_mesh_device(parent_mesh_device)
     reset_fabric(fabric_config)
-    del mesh_device
+    del mesh_device, parent_mesh_device
 
 
 @pytest.fixture(scope="function")
@@ -761,6 +793,7 @@ def bh_1d_mesh_device(request, silicon_arch_name, silicon_arch_blackhole, device
     reliability_mode = updated_device_params.pop("reliability_mode", None)
     fabric_manager = updated_device_params.pop("fabric_manager", None)
     fabric_router_config = updated_device_params.pop("fabric_router_config", None)
+    skip_fabric_on_one_chip(fabric_config)
     set_fabric(fabric_config, reliability_mode, fabric_tensix_config, fabric_manager, fabric_router_config)
 
     mesh_device = ttnn.open_mesh_device(
@@ -833,6 +866,7 @@ def bh_2d_mesh_device(request, silicon_arch_name, silicon_arch_blackhole, device
         pytest.skip()
 
     request.node.pci_ids = ttnn.get_pcie_device_ids()
+    skip_fabric_on_one_chip(device_params.get("fabric_config"))
     with bh_2d_mesh_device_context(device_params) as mesh_device:
         yield mesh_device
 
@@ -982,6 +1016,26 @@ ALL_ARCHS = set(
 )
 
 
+def _didt_vf_sweep_freqs(value):
+    """--didt-vf-sweep value: comma-separated AICLK MHz. Rejecting anything else at parse time keeps a test path written
+    right after the bare flag (nargs="?") from being taken as the frequency list."""
+    freqs = value.replace(" ", "").split(",")
+    if not all(f.isdigit() and int(f) > 0 for f in freqs):
+        raise argparse.ArgumentTypeError(
+            f"expected comma-separated AICLK MHz such as 800,1000,1350, got {value!r} "
+            "(put the test path before --didt-vf-sweep, or give the flag a value)"
+        )
+    return value
+
+
+def _vf_sweep_device_ids(value):
+    """--vf-sweep-devices value: comma-separated device ids."""
+    ids = value.replace(" ", "").split(",")
+    if not ids or not all(d.isdigit() for d in ids):
+        raise argparse.ArgumentTypeError(f"expected comma-separated device ids such as 5,17, got {value!r}")
+    return value
+
+
 def pytest_addoption(parser):
     import ttnn
 
@@ -1029,10 +1083,49 @@ def pytest_addoption(parser):
         help="Check determinism every nth iteration",
     )
     parser.addoption(
+        "--didt-vf-sweep",
+        action="store",
+        nargs="?",
+        const="800,1000,1200,1350",
+        default=None,
+        type=_didt_vf_sweep_freqs,
+        help="Run didt tests as a VF sweep: force AICLK (MHz, comma separated, run in this order; "
+        "no value = 800,1000,1200,1350) for --sweep-iterations iterations each, through ARC messages",
+    )
+    parser.addoption(
+        "--sweep-iterations",
+        action="store",
+        type=int,
+        default=None,
+        help="Iterations to run at each --didt-vf-sweep clock and VDD offset (default 1000)",
+    )
+    parser.addoption(
+        "--enable-vdd-offsets",
+        action="store_true",
+        default=False,
+        help="With --didt-vf-sweep: at every clock run the firmware's VCORE, then VDD forced to that VCORE +25 mV "
+        "and +50 mV through ARC (without it, only the firmware's VCORE)",
+    )
+    parser.addoption(
+        "--vf-sweep-devices",
+        action="store",
+        default=None,
+        type=_vf_sweep_device_ids,
+        help="With --didt-vf-sweep: force AICLK and VDD only on these devices (comma-separated device ids). The "
+        "workload still runs on every device, the others at the firmware's clock and voltage. Default: every device",
+    )
+    parser.addoption(
         "--grid-size",
         action="store",
         default=None,
         help="Size of chip grid for the test to run on. Grid size is defined by number of cores in row x number of cores in column, e.g., 8x8",
+    )
+    parser.addoption(
+        "--grid-origin",
+        action="store",
+        default=None,
+        help="Logical core (x by y, e.g. 6x0) the --grid-size grid starts at; default 0x0. Supported by tests/didt "
+        "test_deepseek_v3_128k_matmul (core-exclusion windows).",
     )
 
 
@@ -1050,6 +1143,19 @@ def grid_size(request):
             return (rows, cols)
         except ValueError:
             raise ValueError(f"Invalid grid size format: {grid_size_str}. Use format 'rows x cols'.")
+    return None
+
+
+@pytest.fixture
+def grid_origin(request):
+    """Logical (x, y) the --grid-size grid starts at, from --grid-origin XxY; None if not provided."""
+    origin_str = request.config.getoption("--grid-origin")
+    if origin_str:
+        try:
+            x, y = map(int, origin_str.split("x"))
+            return (x, y)
+        except ValueError:
+            raise ValueError(f"Invalid grid origin format: {origin_str}. Use format 'XxY', e.g. 6x0.")
     return None
 
 

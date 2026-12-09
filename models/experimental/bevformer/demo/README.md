@@ -51,28 +51,25 @@ on Blackhole only.
 
 ## Recorded smoke results
 
-These runs used the commands above:
+These runs used the commands above on `main`:
 
-| Variant | BEV size | Encoder layers | Device FPS (Snapshot #1) | Device FPS (Snapshot #2) | Device FPS (Snapshot #3) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| tiny | 50 | 3 | 52.42 | 53.19 | 54.58 |
-| small | 150 | 3 | 14.03 | 14.72 | 15.70 |
-| base | 200 | 6 | 5.11 | 5.88 | 6.44 |
+| Variant | BEV size | Encoder layers | Device FPS, P100 | Device FPS, P150 |
+| --- | ---: | ---: | ---: | ---: |
+| tiny | 50 | 3 | 54.43 | 55.43 |
+| small | 150 | 3 | 14.86 | 15.89 |
+| base | 200 | 6 | 5.92 | 6.51 |
 
-Each snapshot is one card and compute grid, measured on one branch:
+| Card | Enabled Tensix cores | Compute grid | DRAM channels |
+| --- | ---: | ---: | ---: |
+| P100 | 120 | 11x10 | 7 |
+| P150 | 140 | 13x10 | 8 |
 
-| Snapshot | Card | Enabled Tensix cores | Compute grid | DRAM channels | Branch |
-| --- | --- | ---: | ---: | ---: | --- |
-| #1 | P100 | 120 | 11x10 | 7 | `main` |
-| #2 | P100 | 120 | 11x10 | 7 | `ctr-ikasic/bevformer-integration-dcn-backbone-stem-encoder` |
-| #3 | P150 | 140 | 13x10 | 8 | `ctr-ikasic/bevformer-integration-dcn-backbone-stem-encoder` |
+The P150 ran firmware 19.12.0 with its Tensix disable count set to 0 (`tt-update-tensix-disable-count`), which
+enables all 14 columns; one column goes to dispatch.
 
-Snapshot #3 used firmware 19.12.0 with the Tensix column disable count patched from 2 to 0,
-which enables all 14 columns. One column goes to dispatch, which leaves a 13x10 compute grid.
-
-Compare runs by Device FPS (see [Output](#output)). These come from one ten-frame run per variant
-with random weights and validate end-to-end execution only; they are not statistically characterized
-benchmark results.
+Compare runs by Device FPS (see [Output](#output)). Each is the mean of three ten-frame runs per variant with random
+weights at the variant's full depth (no `BEVFORMER_NUM_LAYERS`); they validate end-to-end execution only and are not
+statistically characterized benchmark results.
 
 ## Model configuration
 
