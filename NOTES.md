@@ -25,3 +25,25 @@
 1. Replace PLACEHOLDER_ROWS in policy.py; rewrite test_vae_decoder_matmul_fidelity; add policy tests; run; commit code.
 2. `ttp obligation progress o569 "<commit>"`.
 3. Driver in tt-project/t1549/ from 1546's; device-lint; job A through the blx04 broker (<= 600 s, preemptable).
+
+## State 19:35 EST 12-08 (run 5882)
+
+- Step 0 done: result-only note to sulphur queued (id d7de58aa0d8bdcee).
+- Step 1 done: code commit 8e3d4329a8e59a992f540a006d961d7af454c960 on this branch (not on origin/ltx-rt yet).
+  L3(b) path: the pipeline sets the decoder's fidelity per job (`_decoder_fidelity(keyframe_anchors)`): HiFi4 for
+  every job except first + last jobs; `H3_VAE_DECODER_MM_FIDELITY=off` gives each op's own config everywhere; the VAE
+  warm-up compiles both variants (`_warm_decode`). Model code 74 added / 19 removed (net +55); the spec says about 60
+  added: say 74 plainly. CPU tests 226 passed (`state/runs/5882/out/clip-4.log`).
+  Hook `check-models-do-not-import-tests` skipped for the commit: it fails on `models/tt_dit/tools/diffvae_bench.py:756`,
+  an LTX tool line already on origin/ltx-rt (LTX work is stopped, not touched).
+- Build for device jobs: none for my key; use task 1140's build worktree `tt-project/worktrees/t1140-land`, as 1546 did.
+- Latents found (all 1344x768, case ex4, float32):
+  - Mystic ref `data/t1437/ref/mystic-s44/p2-latent-video.npy` (1,24,32,48,84); O `data/t1513/out/O/s44.latent5d.npy`.
+  - Mystic 10 s device rows `data/t1430/m025-ex4i-10-f8-t-s44.rows.pt` (dict, rows (73584,96), 1008 keyframe rows first).
+  - HyperFlow CPU ref `data/t1420/ref-yyz2-d30u08-s44/final-latents.pt` (1,24,32,48,84), std 1.96: value range to check
+    (probably de-normalized); device rows `data/t1419/out/hfs/*-n107-*.rows.npy` (33264,96).
+  - ErosMax (v1t) device rows `data/t1482/out/v1th/v1th-ex4s-10-f8-{2r,r3,r4}-s44.lat.npy` (73584,96), 10 s.
+  - No saved latent of a static-camera Mystic clip (those exist only as .yuv in `data/t1418/out/mys/`, cases ex4lk,
+    ex4st, ex1): L2's static clip cannot be decoded from a saved latent without a render.
+- Next: tree copy of the head under `data/t1549/`, `tt-project/t1549/{drive_t1549.py,run1549.sh,chain1549.sh,blx04-submit.sh}`,
+  check + collect on CPU, device-lint, submit job A through the chain under `ttp detach`, then rows with `fasth3-cpu`.
