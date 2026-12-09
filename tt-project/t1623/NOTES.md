@@ -224,3 +224,15 @@ Exact next step (a later run):
    preemptable, a READY lane first): forward-0 error of the attention half, and the camera clips on seeds 42, 43, 45
    against the base arm in the same job with seconds per clip. Pass line: PASSLINE-1623.md.
 5. Clean up: `ssh f201 rm -rf /home/smarton/fasth3-f201/t1623` and close ledger 8538 once the table is final.
+
+### 04:43 EST addendum (run 6143)
+- `ops1623.py` fixed (commit a06204a00d3a): the float32 model is loaded once (`m32 = load_model(F32)`; `time_embedding`
+  is a method). Set-up smoke run on f201 (`--blocks 99`) passed: temb and rope come out float32 in both models,
+  rope width 96 of head width 128, 34892 rows. The per-block part had not run yet at 04:43 EST.
+- Switches the tree (`/home/smarton/fasth3/data/t1577/tree-632e733c6260`) has per op: `MINIMAX_H3_QKV_MM_FIDELITY`,
+  `MINIMAX_H3_SDPA_MM_FIDELITY`, `MINIMAX_H3_FF_UP_MM_FIDELITY` (all hifi4 in the base arm already). No switch for
+  to_out or for the row-gather matmuls: both take the Linear default, `models/tt_dit/layers/linear.py:24-27`
+  (`MATH_FIDELITY`: bf16 -> HiFi2; used at lines 120, 247, 629), and `models/tt_dit/blocks/attention_opt.py:159-166`
+  (HiFi2, approx on), `models/tt_dit/blocks/transformer_block_opt.py:189`. If op e or op a is named, the test arm is a
+  driver-side patch of that table or of those configs to HiFi4 with approx off (no model code change), in one job
+  with the base arm.
