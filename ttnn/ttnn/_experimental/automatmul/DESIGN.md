@@ -7109,6 +7109,30 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   reference with doors in arrival order also misses it (-15 %), so the extra wait is on the way (links / routers under load), not at the door.
   Next: per-request landing stamps (il_probe mode 6's NIU response counter) at ibw 2-5 with and without the other
   readers, to find where a loaded request waits.
+  **Round 2 (2026-12-09, exabox 267603, bh-glx-110-a09u20 chip 1 = a09u14's harvest, chip 3 = a09u08 c0's; resets at
+  start, end and in the exit trap rc 0; `fp_model/ibw/` `mk_ibw2.py`, `ibw2_glx.sh`, `analysis/lat.py`, `merge.py`;
+  still NOT priced):**
+  - **Not the in-flight latency.** il_probe's new per-request stamps (RT 17 / 18: each request's issue and each read
+    response's arrival from the NIU's response counter, one block per reader) put a request of il_q27's pcn 5 ibw 4
+    layout (26 readers, 20 requests a block) at 485-489 cycles from issue to response under the full layout, 477 alone,
+    477 with its row alone (chip 1 / chip 3 alike; tra pcn 2 ibw 4 472 vs 460). The latency grows only where the doors
+    queue: pcn 3 ibw 5 711-716, pcn 2 ibw 5 822 / 1162 (65 readers). The stamps double the issue cost (~90 vs 42-46
+    cycles a request), which lightens the stamped block's load, so they bound the path latency, not the block period.
+  - **The cost is door-side and per block.** Free replays, chip 3: pcn 5 ibw 4 81.1 k cycles, ibw 5 78.3 k; pcn 3
+    ibw 4 80.5 k, ibw 5 78.5 k; pcn 2 ibw 5 79.1 k (chip 1: 80.4 / 77.5, 79.0 / 75.7, 77.6 k): per reader and block
+    ~350 cycles + ~84 a request at pcn 5, i.e. about 350 of the 545-cycle turnover is exposed, where this branch's
+    price exposes none and the request-level FIFO reference (`des.py`) ~70. The readers drift apart in the free replay
+    (landing spread 1.1 k at block 1, 14 k at block 37: unequal shares), so the slowest reader carries the turnover.
+    The delivered rate per bank is 35-37 B/clk (fluid R 38.9-39.3 on these layouts).
+  - **The op, untraced 10-call** (us; chip 1 / chip 3): pcn 2 ibw 5 59.18 / 59.19, pcn 5 ibw 4 59.29 / 60.22, pcn 5 ibw
+    5 59.49 / 60.37, pcn 3 ibw 5 58.67 / 60.52, pcn 3 ibw 4 58.91 / 62.45. The miss reproduces on chip 3 (pcn 5 ibw 4
+    +1.7 % vs pcn 2 ibw 5; priced -0.4 %).
+  - **No rate law closes it.** The request-level reference with the fluid rate is -4 .. -8 % on the five il_q27
+    layouts and with NTQ-1's paced door +2.6 .. +6.1 % (it is also +2 % at ibw 4 vs ibw 5 where the hardware is +4 %);
+    DRM 263861's one-side-light point (door 41.4 B/clk with 13.1 of through) is half the paced loss. The door + through
+    merge probe at partial load did not load the door: mode 0's readers delivered 5.6 B/clk each at 8 in flight (4
+    readers 22.5 B/clk a door), so the partial-load curve is still unmeasured; next probe: 8-12 door readers at 15 in
+    flight, through readers 1-8 at 1-15.
 - **IBW-2: the launch order by column (§2.33); measured, not landed.** The kernel starts follow the physical column
   (row 3: x 10 0, 11 123, 7 158, 6 170, 13 234, 12 247, 5 310, 15 354, 14 364, 4 459, 3 465, 2 631, 1 639 cycles; rows
   4-7 +70 to +99; five dies within +-10; x 16 never measured); its source on the dispatch side is unknown. Giving each
