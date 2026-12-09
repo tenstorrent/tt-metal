@@ -19,6 +19,7 @@
 #include <array>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -82,17 +83,24 @@ FORCE_INLINE void set_read_trid(const Noc& noc, uint32_t trid) {
         UnicastEndpoint{}, 0, {.noc_x = my_x[noc_id], .noc_y = my_y[noc_id], .addr = 0}, {.trid = trid});
 }
 
-// The base address of every binding in a TensorBindingSequence, in sequence order. Every member shares member 0's
-// accessor configuration (the device operation checks it), so a member's accessor is that configuration plus its
-// address.
+template <class Sequence, std::size_t... member>
+constexpr bool addresses_consecutive(std::index_sequence<member...>) {
+    return (
+        (std::tuple_element_t<member, Sequence>::addr_crta_offset ==
+         std::tuple_element_t<0, Sequence>::addr_crta_offset + member * sizeof(uint32_t)) &&
+        ...);
+}
+
+// The base address of every binding in a TensorBindingSequence, in sequence order, read in place: the members'
+// addresses are consecutive common runtime args. Copying them out would cost text and stack per member. Every member
+// shares member 0's accessor configuration (the device operation checks it), so a member's accessor is that
+// configuration plus its address.
 template <class Sequence>
-FORCE_INLINE auto binding_addresses(const Sequence& sequence) {
-    return std::apply(
-        [](auto... binding) {
-            return std::array<uint32_t, sizeof...(binding)>{
-                get_common_arg_val<uint32_t>(decltype(binding)::addr_crta_offset / sizeof(uint32_t))...};
-        },
-        sequence);
+FORCE_INLINE const tt_l1_ptr uint32_t* binding_addresses(const Sequence&) {
+    using Members = std::remove_cv_t<Sequence>;
+    static_assert(addresses_consecutive<Members>(std::make_index_sequence<std::tuple_size_v<Members>>{}));
+    return reinterpret_cast<const tt_l1_ptr uint32_t*>(
+        get_common_arg_addr(std::tuple_element_t<0, Members>::addr_crta_offset / sizeof(uint32_t)));
 }
 
 template <class Sequence>
