@@ -26,7 +26,7 @@ from ...models.transformers.ltx.transformer_ltx import (
 )
 from ...models.vae.vae_ltx import upsample_latent
 from ...utils import timing_tree, walltime
-from ...utils.cache import warm_stage
+from ...utils.cache import device_dispatch_off, warm_stage
 from ...utils.ltx_euler import EulerTail
 from ...utils.patchifiers import AudioLatentShape, VideoPixelShape
 from ...utils.tensor import bf16_tensor
@@ -34,11 +34,14 @@ from ...utils.torch_threads import cap_torch_threads_to_half_the_cpus
 from ...utils.tracing import StateTensor, Tracer, traced_function
 from ...utils.video import YuvVideoExport, export_video_audio, export_video_audio_yuv
 from ...utils.watchdog import run_with_stall_watchdog
+from ...utils.yuv_d2h import _local_range
+from ..events import DenoiseStep, SectionStart
 from .pipeline_ltx import (
     SPATIAL_COMPRESSION,
     TEMPORAL_COMPRESSION,
     LTXPipeline,
     LTXTransformerState,
+    takes_on_event,
     latent_grid,
     ref_still_encode,
 )
@@ -555,8 +558,31 @@ class LTXDistilledPipeline(LTXPipeline):
         run on the device), else eagerly. Any build-only failure reruns the stage eagerly. Only stages whose
         host side never reads a device value to decide what to run go through here."""
         name = getattr(fn, "__name__", "stage")
+        self._emit(SectionStart(f"warmup:{name}"))
         return warm_stage(lambda: fn(*args, **kwargs), lambda: fn(*args, **kwargs), name=name)
 
+    def _step_done(self, step: int, total: int, sigma: float) -> None:
+        """After a denoise step: with an ``on_event`` set, wait for the step's device work, then fire
+        ``DenoiseStep``, so a callback that stops the call there leaves no later step queued and the
+        device is free once the raise is out (a stop lands within one step of its request). Without
+        one, nothing: replays stay CQ-ordered and the host runs ahead as before, byte-identical.
+
+        The wait is skipped while dispatch is off (a kernel capture-only pass or a build-only warm
+        stage): nothing real is enqueued there. A trace capture always begins and ends inside one
+        Tracer call, so this never runs inside one."""
+        if self._on_event is None:
+            return
+        if not device_dispatch_off():
+            if self._step_event_range is None:
+                view = self.mesh_device.get_view() if ttnn.using_distributed_env() else None
+                self._step_event_range = (_local_range(view),)
+            ttnn.event_synchronize(ttnn.record_event(self.mesh_device, 0, device_range=self._step_event_range[0]))
+        self._emit(DenoiseStep(step=step, total=total, sigma=sigma))
+
+    # This host's devices for _step_done's wait, as a 1-tuple once computed (the range may be None).
+    _step_event_range = None
+
+    @takes_on_event
     @cap_torch_threads_to_half_the_cpus()
     def warmup_buffers(
         self,
@@ -571,6 +597,7 @@ class LTXDistilledPipeline(LTXPipeline):
         in_capture_pass: bool = False,
         capture_traced: bool = False,
         warmup_capture: bool | None = None,
+        on_event=None,
     ) -> None:
         """Compile both stages' programs. Both stages use variant 0 (distilled doesn't
         swap weights — only the sequence length differs); ``stages=("s1",)`` skips s2.
@@ -731,6 +758,7 @@ class LTXDistilledPipeline(LTXPipeline):
         warm_encoders = os.environ.get("LTX_WARMUP_ENCODERS", "1") in ("1", "true", "True")
         image_encoder_warmed_early = False
         if self._traced and not self.dynamic_load:
+            self._emit(SectionStart("warmup:encoder"))
             self._prepare_gemma()
             self.encode_prompts(["warmup"], use_cache=False)
             # The VAE image encoder too. On a static mesh it is loaded once and never reloaded
@@ -991,6 +1019,7 @@ class LTXDistilledPipeline(LTXPipeline):
                 # Under TT_DIT_WARM_BUILD_ONLY=1 audio stays eager: its mel-VAE/BWE state (gather grid, window indices,
                 # device to_layout constants) is built by this pass and reused by the trace capture; a build-only
                 # pass leaves those buffers unwritten and the replayed audio comes out as clipped noise.
+                self._emit(SectionStart("warmup:audio_decode"))
                 warm_stage(None, _audio_warm, name="audio decode")
                 if self._traced and not getattr(self, "_defer_audio_capture", False):
                     logger.info("warmup audio decode (capture pass)")
@@ -1082,6 +1111,7 @@ class LTXDistilledPipeline(LTXPipeline):
         pending, self._warmup_capture_pending = getattr(self, "_warmup_capture_pending", []), []
         if not pending:
             return
+        self._emit(SectionStart("warmup:capture"))
         eager = {s.strip() for s in os.environ.get("LTX_GEN_EAGER_STAGES", "").split(",") if s.strip()}
         t0 = time.time()
         # Resident shape slots (warm_shapes): every shape's audio trace first, the way a single-shape
@@ -2029,6 +2059,7 @@ class LTXDistilledPipeline(LTXPipeline):
                         f"finite_max={_fin.abs().max():.4g} inf_frac={torch.isinf(_f).float().mean():.4f} "
                         f"nan_frac={torch.isnan(_f).float().mean():.4f}"
                     )
+            self._step_done(step_idx + 1, num_steps, sigma)
 
         if return_device_video:
             a_final = LTXTransformerModel.device_to_host(
@@ -2318,6 +2349,7 @@ class LTXDistilledPipeline(LTXPipeline):
             if s["nonfinite"]:
                 logger.warning(f"{label}/{name}: {s['nonfinite']} non-finite elements in post-denoise latent")
 
+    @takes_on_event
     @cap_torch_threads_to_half_the_cpus()
     def generate(
         self,
@@ -2339,6 +2371,9 @@ class LTXDistilledPipeline(LTXPipeline):
         width: int = 768,
         seed: int = 10,
         fps: float | None = None,
+        # PipelineEventCallback: SectionStart "encoder", "denoising", "vae", "audio" and a DenoiseStep after each
+        # step (see takes_on_event). A callback may raise to stop the gen there; None runs as before.
+        on_event=None,
     ):
         """Run the distilled 2-stage AV pipeline.
 
@@ -2435,6 +2470,7 @@ class LTXDistilledPipeline(LTXPipeline):
         # (label, seconds) rows counted toward the total; prepares and export are excluded.
         timings: list[tuple[str, float]] = []
 
+        self._emit(SectionStart("encoder"))
         t0 = time.time()
         # A served request encodes a prompt nothing has seen, so a cache hit would drop the encoder
         # out of the reported total and out of the traced path it belongs in. dynamic_load keeps the
@@ -2590,6 +2626,7 @@ class LTXDistilledPipeline(LTXPipeline):
         s1_trace_key = "s1_ref" if has_ref else "s1"
         s2_trace_key = "s2_ref" if has_ref else "s2"
 
+        self._emit(SectionStart("denoising"))
         t0 = time.time()
         self._prepare_transformer(0)
         if self.dynamic_load:
@@ -2752,6 +2789,7 @@ class LTXDistilledPipeline(LTXPipeline):
             logger.info(f"LTX_PROFILE_DENOISE_ONLY=1: denoise-only total {sum(s for _, s in timings):.1f}s")
             return None, None
 
+        self._emit(SectionStart("vae"))
         t0 = time.time()
         self._ensure_vae_decoder_frames(num_frames)  # tail-pad decodes one extra latent frame
         self._prepare_vae()
@@ -2817,6 +2855,8 @@ class LTXDistilledPipeline(LTXPipeline):
         video_only = os.environ.get("LTX_VIDEO_ONLY", "0") in ("1", "true", "True")
         # The host libx264 encode of the video track (~0.7 s at 1080p/145f) runs on a worker thread
         # under the device audio decode; the mp4 is byte-identical to the serial export.
+        # Before the export starts, so a callback that stops here leaves no export half-written.
+        self._emit(SectionStart("audio"))
         # LTX_ASYNC_EXPORT=0 restores the serial export.
         video_export = None
         if yuv_export and os.environ.get("LTX_ASYNC_EXPORT", "1") != "0":

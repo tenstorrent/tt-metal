@@ -211,14 +211,32 @@ def set_program_build_only(enabled: bool) -> bool:
     return bool(setter(enabled)) if setter is not None else False
 
 
+# True while a program_build_only(True) body runs (the innermost one wins), for host code that must not wait
+# on the device there: build-only enqueues nothing, so a wait would test nothing.
+_build_only_active = False
+
+
+def program_build_only_active() -> bool:
+    """True inside a ``program_build_only(True)`` body that no ``program_build_only(False)`` lifted."""
+    return _build_only_active
+
+
+def device_dispatch_off() -> bool:
+    """True when ops enqueue nothing real: a kernel capture-only pass or a build-only warm stage."""
+    return _kernel_capture_only() or _runtime_capture_only or _build_only_active
+
+
 @contextmanager
 def program_build_only(enabled: bool = True):
     """Run the body with build-only on (or off) and restore the previous mode, so it nests."""
+    global _build_only_active
     previous = set_program_build_only(enabled)
+    was_active, _build_only_active = _build_only_active, enabled
     try:
         yield
     finally:
         set_program_build_only(previous)
+        _build_only_active = was_active
 
 
 def warm_stage(build_only_fn, eager_fn, *, name: str = "stage"):

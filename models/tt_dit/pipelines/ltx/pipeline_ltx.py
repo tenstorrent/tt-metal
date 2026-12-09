@@ -11,6 +11,7 @@ Reference: LTX-2/packages/ltx-pipelines/ + Wan pipeline_wan.py
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -252,6 +253,28 @@ def _parameter_addresses(module) -> tuple[int, ...]:
         if data is not None:
             addresses.append(data.buffer_address())
     return tuple(addresses)
+
+
+def takes_on_event(fn):
+    """Let a pipeline call take ``on_event`` (a ``PipelineEventCallback``) as the pipeline's event sink for the call.
+
+    The callback gets ``SectionStart``/``SectionEnd`` around stages and a ``DenoiseStep`` after each denoise
+    step, and may raise to stop the call there (ltx-server's clean stop raises a BaseException). A call
+    without one inherits its caller's, so ``reset_for_shape``/``warm_shapes`` -> ``warmup_buffers`` keeps
+    it. With no callback anywhere the call runs exactly as before: no events, no extra device waits.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, on_event=None, **kwargs):
+        if on_event is None:
+            return fn(self, *args, **kwargs)
+        previous, self._on_event = self._on_event, on_event
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self._on_event = previous
+
+    return wrapper
 
 
 class LTXPipeline(PipelineAPIMixin):
@@ -688,7 +711,16 @@ class LTXPipeline(PipelineAPIMixin):
         self._shape_suffix = ""
         return released
 
-    def warm_shapes(self, shapes, **warmup_kw) -> dict:
+    # The current call's event sink (see takes_on_event); None: no events.
+    _on_event = None
+
+    def _emit(self, event) -> None:
+        """Hand ``event`` to the current call's ``on_event``, if any. It may raise to stop the call here."""
+        if self._on_event is not None:
+            self._on_event(event)
+
+    @takes_on_event
+    def warm_shapes(self, shapes, *, on_event=None, **warmup_kw) -> dict:
         """Warm several (num_frames, height, width) shapes resident at once, the first one active after.
 
         Each shape gets its own frame-baked upsampler and VAE decoder, stage-transition I/O, CCL buffers
@@ -727,8 +759,16 @@ class LTXPipeline(PipelineAPIMixin):
         stats["took_s"] = round(clock() - t0, 3)
         return stats
 
+    @takes_on_event
     def reset_for_shape(
-        self, num_frames: int, height: int, width: int, *, warmup: bool = True, dynamic_load: bool | None = None
+        self,
+        num_frames: int,
+        height: int,
+        width: int,
+        *,
+        warmup: bool = True,
+        dynamic_load: bool | None = None,
+        on_event=None,
     ) -> dict:
         """Make the pipeline warm at a new (num_frames, height, width) in-process.
 
