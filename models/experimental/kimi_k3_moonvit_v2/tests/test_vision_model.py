@@ -36,8 +36,9 @@ from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Vi
 
 # (t, h, w) in patches for `test_vision_model_small_image`: 2,304 patches, 576 after the 2x2 merge.
 SMALL_IMAGE_GRID = [(1, 48, 48)]
-# (t, h, w) video chunks for `test_vision_model_video`: every t of a chunk, small enough for the CPU reference.
-VIDEO_GRIDS = {"2x24x24": [(2, 24, 24)], "3x16x20": [(3, 16, 20)], "4x24x24": [(4, 24, 24)]}
+# (t, h, w) video chunks for `test_vision_model_video`: every t of a chunk, small enough for the CPU reference, then
+# one of 19,040 rows, which has real rows on two chips (a chip holds 18,432).
+VIDEO_GRIDS = {"2x24x24": [(2, 24, 24)], "3x16x20": [(3, 16, 20)], "4x24x24": [(4, 24, 24)], "4x70x68": [(4, 70, 68)]}
 RELATIVE_RMSE = 0.07
 
 

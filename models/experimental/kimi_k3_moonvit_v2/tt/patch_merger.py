@@ -11,7 +11,7 @@ and the mean is a no-op). The rows arrive in window order (`host_prep.to_window_
 on each device to one row per window of its t merged tokens side by side, then the mean of those t
 slices: no collective, and the output is in the reference's token order.
 
-The reshape runs on row-major rows: the input is untilized into L1, reshaped there as a view, and tilized
+The reshape runs on row-major rows: the input is untilized into L1, reshaped there, and tilized
 back, which gives the same output as a reshape of the tiled tensor and was faster on one chip at the
 production shape.
 
@@ -49,9 +49,10 @@ class TT_Patch_Merger(Module):
         width = self.config.merged_dim
         merged_rows = rows // group
         row_major = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
-        # A view of `row_major`'s buffer, freed with it.
-        view = ttnn.reshape(row_major, (*batch, merged_rows, frames * width))
-        merged = ttnn.to_layout(view, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        # The reshape changes the last dimension, so it is a copy in L1, not a view: both are freed here.
+        reshaped = ttnn.reshape(row_major, (*batch, merged_rows, frames * width))
+        merged = ttnn.to_layout(reshaped, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(reshaped)
         ttnn.deallocate(row_major)
         if frames == 1:
             return merged
