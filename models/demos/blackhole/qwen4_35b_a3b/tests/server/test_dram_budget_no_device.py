@@ -122,8 +122,11 @@ def test_nothing_fits_says_so_instead_of_a_negative_page_count(monkeypatch, expe
 def test_a_missing_budget_is_a_refusal(monkeypatch, expect_error):
     env(monkeypatch, 16, 24800)
     monkeypatch.delenv(dram.ENV)
-    with expect_error(ValueError, f"{dram.ENV} is not set"):
-        dram.check(opts(16, 16000))
+    msg = refusal(opts(16, 16000))
+    assert f"{dram.ENV} is not set" in msg
+    assert (
+        "26226144051" in msg and "26352845586" in msg and "21883932115" in msg
+    )  # A-D5: the value to set is in the message
     monkeypatch.setenv(dram.ENV, "")
     with expect_error(ValueError, f"{dram.ENV} is not set"):
         dram.check(opts(16, 16000))
@@ -139,16 +142,21 @@ def test_the_check_follows_the_prefix_flag_and_its_own_off_switch(monkeypatch):
     assert not dram.enabled()
     monkeypatch.setenv(dram.CHECK_ENV, "1")
     assert dram.enabled()
+    for v in ("", "2", "false", "off", "no"):  # A-D6: only "0" is the off switch
+        monkeypatch.setenv(dram.CHECK_ENV, v)
+        assert dram.enabled(), v
 
 
-def test_the_arena_is_the_slots_times_a_record_and_is_three_gib(monkeypatch):
+def test_the_arena_is_the_slots_times_a_record_and_is_the_real_payload(monkeypatch):
     env(monkeypatch, 16, 24800)
     monkeypatch.delenv(dram.SLOTS_ENV, raising=False)
     assert dram.slots() == 197
     a = dram.usage(opts(16, 16000))["arena"]
-    assert a == 197 * 16_326_656 and abs(a / GIB - 2.995) < 0.001  # 15.57 MiB x 197 = D's 3.0 GiB
+    assert (
+        a == 197 * 16_244_736 == 3_200_212_992 and abs(a / GIB - 2.980) < 0.001
+    )  # the real payload of ``prepare``: 15.49 MiB x 197 (D's 3.0 GiB was the PREFIX_CACHE_PLAN figure with the QSA ring, 16,326,656 B)
     monkeypatch.setenv(dram.SLOTS_ENV, "400")
-    assert dram.slots() == 400 and dram.usage(opts(16, 16000))["arena"] == 400 * 16_326_656
+    assert dram.slots() == 400 and dram.usage(opts(16, 16000))["arena"] == 400 * 16_244_736
 
 
 def test_more_records_make_a_tight_pool_overflow(monkeypatch, expect_error):
@@ -180,7 +188,7 @@ def test_a_budget_equal_to_the_sum_of_every_item_holds_and_one_byte_less_does_no
         + 32 * s.block_rows * 4
         + 32 * users * s.block_rows * 2
         + 2 * 32 * s.block_rows * 2
-        + 197 * 16_326_656
+        + 197 * 16_244_736
         + round(4.165 * GIB)
     )
     monkeypatch.setenv(dram.ENV, str(total))
@@ -273,8 +281,14 @@ def test_boot_builds_when_the_budget_holds(monkeypatch):
 
 def test_boot_refuses_before_anything_is_built_when_it_does_not_hold(monkeypatch, expect_error):
     cls, mesh = boot(monkeypatch, **{dram.ENV: 10 * GIB})
+    built = []
+    monkeypatch.setattr(cls, "_build", classmethod(lambda c, *a: built.append(a)))
     with expect_error(ValueError, "exceeded"):
         cls.initialize_vllm_model(None, mesh, 8, 15872)
+    assert built == []  # A-D3: refused BEFORE ``_build`` loads a weight
+    monkeypatch.setenv(dram.ENV, str(100 * GIB))
+    cls.initialize_vllm_model(None, mesh, 8, 15872)
+    assert len(built) == 1
 
 
 def test_boot_refuses_a_catalog_without_the_budget_and_the_switch_skips_it(monkeypatch, expect_error):

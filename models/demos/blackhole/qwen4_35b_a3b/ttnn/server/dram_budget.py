@@ -3,10 +3,10 @@
 """Boot-time DRAM budget of the prefix-cache server (no device, no vllm): fail with a clear message BEFORE any weight is loaded when what the server allocates per chip cannot fit.
 
 Per chip, from ``d-p5/T2_T8_POOL_ARITHMETIC.md`` (sections 3 and 6): the paged KV pool (pages x 11 layers x 128 tokens x row bytes), the per-lane index slab (``QsaShape.index_bytes`` x 11), the fp32 block map, the
-chain transient, the prefix record arena (``QWEN4_PREFIX_RECORD_SLOTS`` x 15.57 MiB, PREFIX_CACHE_PLAN.md) and the other items the decode-only W0 build lacks (SP4 prefill weights, MTP weights, trace, vision, prefill
+chain transient, the prefix record arena (``QWEN4_PREFIX_RECORD_SLOTS`` x 16,244,736 B = 15.49 MiB) and the other items the decode-only W0 build lacks (SP4 prefill weights, MTP weights, trace, vision, prefill
 transients, reserve: 4.165 GiB).  The sum must stay at or under ``QWEN4_DRAM_BUDGET_BYTES``: the free DRAM per chip of the shipped decode build before any QSA KV / index slab (W0 table 6.1: 24.425 / 24.543 / 20.381
 GiB at B = 16 / 8 / 4; the 0.177 GiB QSA constant is already deducted there), set by the catalog entry next to ``QWEN4_PAGED_KV_PAGES``.  On by default when ``QWEN4_PREFIX_CACHE=1`` (the arena exists only then);
-``QWEN4_DRAM_CHECK=0`` skips it.  A missing budget is a refusal (a catalog entry that forgot it would boot a pool nobody sized), like a stale lever table.
+only ``QWEN4_DRAM_CHECK=0`` skips it (any other value keeps it on).  A missing budget is a refusal (a catalog entry that forgot it would boot a pool nobody sized), like a stale lever table.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ ROW_ENV = "QWEN4_PAGED_KV_ROW_BYTES"  # KV bytes per user-token-layer when the p
 SLOTS_ENV = "QWEN4_PREFIX_RECORD_SLOTS"
 SLOTS = 197
 LAYERS = 11  # 10 QSA layers + the MTP draft layer (it shares the page table)
-RECORD_BYTES = 16_326_656  # 30 GDN states x 536,576 + 147,456 + 81,920 (PREFIX_CACHE_PLAN.md): one record per chip
+RECORD_BYTES = 16_244_736  # what ``DeviceRecordStore.prepare`` allocates per chip: 30 GDN states x 524,288 (fp32 tile [1,8,128,128]) + 30 conv histories x 12,288 + one PLE window 147,456 (P3H_PLAN decision 3: no QSA ring; the 81,920 B of PREFIX_CACHE_PLAN.md are not stored; audit W-3)
 OTHER_BYTES = round(
     4.165 * GIB
 )  # SP4 weights 0.8 + MTP weights 0.18 + trace 0.75 + vision 0.935 + prefill transients 0.5 + reserve 1.0 GiB
@@ -70,7 +70,7 @@ def check(o) -> dict:
     raw = os.environ.get(ENV)
     if not raw:
         raise ValueError(
-            f"{CHECK_ENV} is on (QWEN4_PREFIX_CACHE=1) but {ENV} is not set: the catalog entry must pass the free DRAM per chip before any KV (bytes), or set {CHECK_ENV}=0"
+            f"{CHECK_ENV} is on (QWEN4_PREFIX_CACHE=1) but {ENV} is not set: the catalog entry must pass the free DRAM per chip before any KV (bytes; W0 table 6.1: B=16 26226144051, B=8 26352845586, B=4 21883932115), or set {CHECK_ENV}=0"
         )
     budget, u = int(raw), usage(o)
     items = ("pool", "slab", "block_map", "transient", "arena", "other")
