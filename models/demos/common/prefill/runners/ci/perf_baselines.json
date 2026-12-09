@@ -359,6 +359,19 @@
           "throughput_tok_s": 28868,
           "ttft_s": 26.73
         }
+      },
+      "sc1": {
+        "probe": "@1020k",
+        "margin": {
+          "@1020k": {
+            "throughput_tok_s": 0.03,
+            "ttft_s": 0.03
+          }
+        },
+        "14kw": {
+          "throughput_tok_s": 10696,
+          "ttft_s": 80.03
+        }
       }
     },
     "kimi_k3": {

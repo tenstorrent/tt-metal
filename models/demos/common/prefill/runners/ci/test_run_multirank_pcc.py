@@ -124,7 +124,10 @@ elif args and args[0].endswith("ttrun.py"):
             lines = ["rank %d=%s slot=%d\n" % (i, host, ranks[:i].count(host)) for i, host in enumerate(ranks)]
             (rankfile.parent / "rank_bindings.yaml").write_text("rank_bindings: []\n")
         else:
-            lines = ["rank %d=worker%d slot=0\n" % (i, i) for i in range(4)]
+            # One 8x4 mesh per host: four, or TEST_DISCOVERY_RANKS of them.
+            lines = [
+                "rank %d=worker%d slot=0\n" % (i, i) for i in range(int(os.environ.get("TEST_DISCOVERY_RANKS", "4")))
+            ]
         rankfile.write_text("".join(lines))
     # tt-run forwards no PREFILL_* variable to its ranks: drop the caller's measurement knobs, so a knob reaches the
     # runner only if the launch exports it.
@@ -1236,6 +1239,34 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertIn("PCC GATE SKIPPED", result.stdout)
         self.assertNotIn("PCC GATE PASS", result.stdout)
 
+    def test_glm54_sc1_is_the_sc4_run_on_one_rank_with_five_slots(self):
+        result, records = self.run_harness(
+            "glm54",
+            config="sc1",
+            hosts=self.SC4_HOSTS[:1],
+            extra_env={"TEST_READY_RANKS": "1", "TEST_DISCOVERY_RANKS": "1"},
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        runner = self.one_record(records, "runner")["env"]
+        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54.json"))
+        # One 8x4 stage over all 106 passes: the runner's default, so no layout, layer count or depth override.
+        for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
+            self.assertNotIn(key, runner, key)
+        # The manifest's 1M context, at the 5 slots one galaxy holds.
+        self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "5"))
+        # As on sc4: one producer user sends the 1M request, perf only, with GLM-5.3's production MTP settings.
+        producer = self.one_record(records, "producer")["env"]
+        self.assertEqual(producer["PREFILL_NUM_USERS"], "1")
+        self.assertEqual(producer["PREFILL_PRODUCER_CHECK_PCC"], "0")
+        self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], str(1044480 // 5120))
+        for env in (runner, producer):
+            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
+        summary = self.one_record(records, "summary")["args"]
+        self.assertEqual(summary[summary.index("--probe-chunks") + 1], "0,9,19,50,101,203")
+        self.assertEqual(summary[summary.index("--summary-name") + 1], "glm54_sc1")
+        self.assertIn("PCC GATE SKIPPED", result.stdout)
+
     def test_glm54_waits_for_all_four_ranks_and_has_no_table_to_wait_for(self):
         result, records = self.run_harness("glm54", extra_env={"TEST_READY_RANKS": "3", "TABLE_WAIT_SECS": "10"})
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1304,10 +1335,10 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
 
-    def test_glm54_runs_sc4_only(self):
-        result, records = self.run_harness("glm54", config="sc1")
+    def test_glm54_runs_sc4_and_sc1_only(self):
+        result, records = self.run_harness("glm54", config="sc1_4x4")
         self.assertEqual(result.returncode, 2)
-        self.assertIn("glm54 does not support config 'sc1'", result.stderr)
+        self.assertIn("glm54 does not support config 'sc1_4x4'", result.stderr)
         self.assertFalse(records)
 
     def test_runner_failure_after_successful_producer_fails(self):
