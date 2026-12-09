@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import os
-import struct
 import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -27,7 +26,7 @@ import ttnn
 
 from ._coordinator import checked_payload, current_group
 from ._errors import CheckpointError, IncompleteCheckpointError, MissingKeyError, UnexpectedKeyError
-from ._index import Index, is_complete, read_checked_header, read_index
+from ._index import Index, is_complete, open_data_file, read_checked_header, read_index
 from ._planner import KeyPlan, LoadPlan, ReadItem, create_load_plan, unexpected_keys
 from ._safetensors import pread_all
 from ._state_dict import (
@@ -278,24 +277,10 @@ class _DataFiles:
 
     def open(self, ckpt_dir: str, index: Index, plan: LoadPlan) -> None:
         for file_index in sorted({r.file for kp in plan.keys.values() for r in kp.reads}):
-            record = index.files[file_index]
-            path = self.paths[file_index] = os.path.join(ckpt_dir, record.path)
-            if not os.path.isfile(path):
-                raise CheckpointError(f"data file {path} listed in the index is missing")
-            self.fds[file_index] = os.open(path, os.O_RDONLY)
-            size = os.fstat(self.fds[file_index]).st_size
-            if size != record.nbytes:
-                raise IncompleteCheckpointError(
-                    f"data file {path} is {size} bytes but the index records {record.nbytes}; the checkpoint is "
-                    "truncated or corrupt"
-                )
-            # The data section starts after the 8-byte header length and the header, which load does not parse.
-            (length,) = struct.unpack("<Q", pread_all(self.fds[file_index], 8, 0))
-            if 8 + length > size:
-                raise IncompleteCheckpointError(
-                    f"data file {path} declares a {length}-byte header but is {size} bytes; the checkpoint is corrupt"
-                )
-            self.data_start[file_index] = 8 + length
+            fd, data_start, path = open_data_file(ckpt_dir, index.files[file_index])
+            self.fds[file_index] = fd
+            self.data_start[file_index] = data_start
+            self.paths[file_index] = path
 
     def close(self) -> None:
         for fd in self.fds.values():
