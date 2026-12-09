@@ -115,11 +115,31 @@ blx04 job); D = which layer owns ErosMax colour. no_push: read and measure only.
   rows. `fourway-ex4s-8-768x768-s44.png`: the camera pans from the start (the sign is already shifted at frame 8,
   gone by frame 120), so the maps show scene change from frame 24 on; only frame 8 compares with the picture
   (off mixed, off+exp slightly blue, old+exp/new+exp bluer: agrees with 1.037, 0.983, 0.942, 0.957).
-  Still to look at: `fourway-ex4s-10-1344x768-s43.png`, `fourway-ex4s-15-1344x768-s43.png`.
+  `fourway-ex4s-10-1344x768-s43.png`: off red over the still background at frames 8, 24, 120, 242, off+exp near
+  grey with a faint blue tint, old+exp and new+exp evenly bluish over the whole still background: agrees with the
+  rows (1.111 / 1.000 / 0.969). `fourway-ex4s-15-1344x768-s43.png`: off red at frames 8 and 24, off+exp slightly
+  bluish (0.987, 0.991), old+exp and new+exp bluer (0.970-0.977); by frame 120 the camera has shifted a little,
+  by frame 361 it has zoomed in, so the last frame does not compare with the picture.
+  All five four-way sheets agree with their rows.
+
+## Pick (step D, run 5942; same as note 2b17618408feab2f to sulphur, so no second note)
+- (2) The server's export hold owns ErosMax colour on served start-picture jobs outside a stream; the model trim
+  is off there (`MINIMAX_H3_CHROMA_RAMP_TRIM=0`, per request or at load). Export alone at frames 8 / 24:
+  0.987-1.003 / 0.984-1.001 on the six wide cells x three seeds; it covers every length and size.
+- (1) Model trim only: level on wide (1.000-1.001 / 0.993-1.013) but needs a server change to skip its hold for the
+  listed cells, and unlisted cells still need the export. Not the simplest.
+- (3) Both on 5c9369c8e26e: 0.964-0.984 / 0.957-0.982 on wide, 0.953-0.989 at frame 8 on square: under 0.98.
+  5c9369c8e26e does not keep the layers from stacking (its match rule reads the pipeline's own frame 0, cannot
+  see the export, fired on none of 30 pairs).
+- Safe to roll on a box with the export hold on: no worse and no better than 7a06b31c9dfe there (about 3% under
+  the picture on start-picture jobs outside a stream unless the trim is switched off); stream clips level either way.
+- Serving changes: send `MINIMAX_H3_CHROMA_RAMP_TRIM=0` with ErosMax two-pass start-picture jobs outside a stream
+  where the export hold is on. ltx-rt changes: nothing now; later either our dither made unbiased under stride-2
+  sampling or a default / request key by which serving says the export holds colour (follow-ups, coordinator queues).
+- Not known: f301's own decoded frames (export off); no served clip re-rendered; which boxes and which ltx-server
+  commit run the export hold (asked twice, no reply seen); the off switch read from code, not run on a serving box;
+  one scene (hedgehog ex4), seeds 42-44; later frames of the square clips and the last frame of the 15 s clip show
+  a moved camera; the replay is of ltx-server 2940cbbdd's export on CPU, not the served encoder output.
 
 ## Next step
-1. Look at the two sheets not yet looked at (above).
-2. Pick unchanged from note 2b17618408feab2f unless those sheets disagree: export hold owns colour on served
-   jobs, trim off there. No second note to sulphur needed then.
-3. result.json (cells pairs-on-tip, commit-read, export-cause, layer-options; no_push; message for the user);
-   `tp-commit --check`.
+None: handed off in run 5942 (result.json). Follow-ups are in the hand-off.
