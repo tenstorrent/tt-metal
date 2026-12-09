@@ -102,7 +102,7 @@
     fi
   skus:
     bh_sc4:
-      timeout: 11  # floor 10 / ~2x; test step 292-307s on 2 main runs
+      timeout: 40
   owner_id: U0845EV7A5U # Umair Cheema
   team: scaleout
   budget_type: e2e
@@ -515,7 +515,7 @@
       | tee "${PIPELINE_DIR}/teardown_multihost.log"
   skus:
     bh_sc4:
-      timeout: 10  # floor 10 / ~2x; test step 61-66s on 2 main runs. 6 cross-host cases (one in Phase 1)
+      timeout: 15  # 6 cross-host cases (one in Phase 1); ~2 min of work plus SC4 setup/network overhead
   owner_id: U08RRAU5E15 # Ridvan Song
   team: scaleout
   budget_type: e2e

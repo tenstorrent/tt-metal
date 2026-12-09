@@ -66,9 +66,9 @@
   cmd: TT_METAL_DEVICE_PROFILER=1 TRACY_NO_INVARIANT_CHECK=1 ./tests/scripts/run_moreh_microbenchmark.sh
   skus:
     wh_n300_perf:
-      timeout: 5  # floor 5 (budget 5); test step 30-38s on 6 nightly main runs
+      timeout: 5
     bh_p150_perf:
-      timeout: 5  # floor 5 (budget 5); test step 58-60s on 7 nightly main runs
+      timeout: 5
   team: scaleout
   budget_type: sanity
   owner_id: U06MJ6CVCGZ # Yu Gao
