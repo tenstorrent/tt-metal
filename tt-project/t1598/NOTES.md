@@ -335,3 +335,26 @@ Next step: write the three files and the fixture, `bash -n`, py_compile, `ttp ki
   to 90 s for a match, then submit.
 - Next: write the fixture, job1598b4.sh, blx04-submit.sh (template copy), chain1598b4.sh; tp-commit; launch detached
   `ttp detach stoppath1598 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1598/chain1598b4.sh sp1 D,B,C,A`.
+
+## Stop-path proof submitted on blx04 (task 1639, 2026-12-09 07:10 EST)
+
+- Place: blx04's broker, not yyz2-d30u08 (coordinator update 06:33 EST: both lanes had 3-4 FastH3 jobs queued).
+- Files (commit 6efc97220208): `drive_flash1598.py` (new autouse `_stop_gate` fixture: a stop that is already there
+  skips before the device open), `job1598b4.sh` (tests D, B, A, C in one broker job, budget 550 s, never SIGKILL;
+  SIGTERM/SIGUSR1 only when the driver's SigCgt has the bit), `blx04-submit.sh` (template copy), `chain1598b4.sh`.
+- Order D,B,A,C: D = stop file there before the start; B = stop right after `T1205 body: the device is open`;
+  A = stop 5 s into `converting weights to device` (text encoder, T1588_BUILD=1); C = stop 1 s after the gate line,
+  inside the device open. Not covered: a stop inside a render forward.
+- Chain: `ttp detach stoppath1598` -> `chain1598b4.sh sp1 D,B,A,C`; state, log and result outside tracked paths:
+  `/home/smarton/fasth3/data/t1598/sp1.state`, `sp1.log`, `sp1.result` (JOB line + the STOPTEST/STOPRESULT lines).
+  The chain waits up to 100 s for the broker update (pending-head against installed.sha), then submits one job.
+- Next: read `sp1.result`; all four `STOPTEST <t>: ok` and `STOPRESULT sp1: clean` -> `ttp note "STOPPATH: ok 6efc97220208"`
+  (say E is not covered and the seconds per test against the broker's 10 s); a test `not run` -> one more job
+  (`chain1598b4.sh sp2 <tests>`); a miss -> `STOPPATH: miss <what>` with the first error line and the last 20 lines.
+- Then: job1598.sh takes the gate's clean skip (`1 skipped` + `T1205 stopped before the device open`) and the SigCgt
+  guard; stage our own text_encoder, audio_decoder, vision_tower and VAE leaves to f202 from a lane's own cache
+  (blx04's are links into sulphur's cache: never copy those); restage driver and body (`stage1598.sh small`);
+  gate1598.sh/submit1598.sh get the conditions: STOPPATH ok, sulphur's task 9912 done, /health with no 'preparing'
+  and device_ready + worker_up true, ltx-idle-check rc 0 right before the submit. HOLD stays closed until then.
+- `ttp task sulphur status 9912` is not a subcommand: read it with `ttp task sulphur show 9912`.
+- Nothing was submitted or changed on f202 or a lane in run 6221.
