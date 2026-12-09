@@ -11,9 +11,10 @@
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 // topk_route_finish: PRIVATE finish op for ttnn.topk's large-k Blackhole routing
 // composite (topk.cpp: run_topk_large_indices_route). Fuses the route's whole tail —
@@ -53,14 +54,13 @@ using spec_return_value_t = std::tuple<tt::tt_metal::TensorSpec, tt::tt_metal::T
 namespace program {
 
 struct TopkRouteFinishProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const operation_attributes_t& operation_attributes,
         const tensor_args_t& tensor_args,
         tensor_return_value_t& tensor_return_value);
 
     // Re-applies every runtime arg on a cache hit: logical R is hash-free (see compute_program_hash).
-    static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const operation_attributes_t& operation_attributes,
         const tensor_args_t& tensor_args,
         tensor_return_value_t& tensor_return_value,
