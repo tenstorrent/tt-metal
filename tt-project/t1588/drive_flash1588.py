@@ -1,6 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""drive_flash1526.py: task #1526 (Flash's own rung 109568 for the 15 s request from text), run1526.sh's driver.
+"""drive_flash1588.py (task #1588's lane driver, in/drive_flash.py on yyz2-d30u08): drive_flash1526.py plus the leaf
+writer and, since 2026-12-09 (the device check of ltx-rt 2b2e9aef9905), two additions that change no earlier token's clip:
+a clip token may end `-r2` .. `-r9` (the same request rendered again under its own name: a second warm row), and each
+clip's json records `decoder_fidelity`, what the pipeline's `_decoder_fidelity` returned during its call (null: each
+op's own, the first + last path; `attn`: HiFi4 on the decoder's attention only). What follows is task 1526's text.
+
+drive_flash1526.py: task #1526 (Flash's own rung 109568 for the 15 s request from text), run1526.sh's driver.
 A copy of tt-project/t1488/drive_flash1488.py with three changes: the scene `sc1` (text alone, as `mo`) in place of
 `cam`, seed 45, and each clip's json records the rungs `_select_bucket` returned during its call (`bucket`, the last
 one, the request's padded length; `buckets_seen`, all of them) and the audio samples' sha256. The environment names stay T1205_* and T1488_*;
@@ -105,7 +111,7 @@ ATTRS = (
 )
 
 
-TOKEN = re.compile(r"(w)?(h|l)?(ex4|mo|sc1)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44|45)")
+TOKEN = re.compile(r"(w)?(h|l)?(ex4|mo|sc1)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44|45)(?:-r[2-9])?")
 COLD_S = {107: 60.0, 124: 70.0, 243: 110.0, 362: 170.0}  # time a first clip of its kind must still have
 WARM_S = {107: 14.0, 124: 16.0, 243: 30.0, 362: 50.0}
 
@@ -381,6 +387,7 @@ def _render(pipeline, c, req, image, first, last):
         "extra_rungs": LADDER or None,
         "bucket": (req.get("buckets") or [None])[-1],
         "buckets_seen": list(req.get("buckets") or []),
+        "decoder_fidelity": list(req.get("decoder_fidelity") or []),
         "dynamic_length": getattr(pipeline, "dynamic_length", None),
         "events_denoise": len(steps),
         "sigmas": [s["sigma"] for s in steps],
@@ -513,8 +520,17 @@ def _run(mesh_device):
         req.setdefault("buckets", []).append(rung if rung is None else int(rung))
         return rung
 
+    has_fidelity = hasattr(type(pipeline), "_decoder_fidelity")
+
+    def fidelity(*args, **kw):  # the decoder fidelity each job asks for, kept in the clip's json
+        value = type(pipeline)._decoder_fidelity(pipeline, *args, **kw)
+        req.setdefault("decoder_fidelity", []).append(None if value is None else str(value))
+        return value
+
     pipeline._decode_video = decode
     pipeline._select_bucket = select
+    if has_fidelity:
+        pipeline._decoder_fidelity = fidelity
     pm.draw_request_latents = draw
     rendered = 0
     seen, grids = set(), set()
@@ -563,6 +579,8 @@ def _run(mesh_device):
         pm.draw_request_latents = draw0
         pipeline._decode_video = decode0
         pipeline._select_bucket = select0
+        if has_fidelity:
+            pipeline.__dict__.pop("_decoder_fidelity", None)
         cache.load_model = _orig_load_model
     (ROOT / "done").write_text("all clips exist\n")
 
