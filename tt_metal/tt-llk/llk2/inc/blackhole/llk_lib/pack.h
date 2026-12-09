@@ -78,6 +78,13 @@
 // has Last. The first tile's PACRs are issued one by one (as fast as a MOP expands them) and the MOP holds one run
 // over all the other tiles, so the switch of Pack_L1_Acc sits between the two and the MOP is programmed once.
 //
+// Tiny tiles (llk2.ext.tiny_tiles): 1x32 L1 tiles from 32x32 Dest tiles, the tile's row 0 (resolver/pack.h). A
+// tile is then two PACRs with one read interface each (one Dest row): face 0's row, then face 1's 16 Dest rows
+// further on. Y's address modifier step is 4 bits (at most 15 rows), so the face step is Z's, as tt-llk's pack of a
+// partial face does: the Dest-side Z stride is one 16-row face, the first PACR moves Z on by one, the second (Last)
+// clears Y and Z. Always the per-tile form: execute sets Y to each Dest tile's first row (a Dest tile is 64 rows
+// whatever the L1 tile).
+//
 // configure assumes nothing about what ran before. Every register is written through the Tensix config unit
 // (RMWCIB, SETC16) after a STALLWAIT for the packer to go idle, so a pack still in flight keeps its config, and the
 // byte-masked RMWCIB never touches another thread's bits in a shared word (ALU_FORMAT_SPEC, STACC_RELU, THCON REG1).
@@ -151,8 +158,8 @@ struct pack_params
     DataFormat in_format;     ///< the packer's input format (In_data_format), from the Resolver
     DataFormat out_format;    ///< the format in L1
     bool dest_fp32;           ///< Dest holds 32-bit datums: the packer reads 32 bits per datum
-    std::uint32_t face_r_dim; ///< rows per face
-    std::uint32_t num_faces;  ///< faces per tile
+    std::uint32_t face_r_dim; ///< rows per face of an L1 tile (Dest tiles are 32x32: 16, or 1 for a tiny L1 tile)
+    std::uint32_t num_faces;  ///< faces per L1 tile
     std::uint32_t tiles;      ///< tiles to pack
     std::uint32_t tile_words; ///< one tile in L1, in L1 words: the L1 address step from tile to tile
     bool relu;                ///< negatives to 0 on the way out
@@ -201,7 +208,18 @@ inline constexpr std::uint32_t pack_bfp_a_exp_threshold = pack_fp32_exp_bias - p
 
 // The packer address modifier slots the PACRs name.
 inline constexpr std::uint8_t pack_next_rows = 0; ///< Y on by pack_rows_per_pacr
-inline constexpr std::uint8_t pack_run_end   = 1; ///< Y back to 0: the run is done
+inline constexpr std::uint8_t pack_run_end   = 1; ///< Y (and Z) back to 0: the run is done
+inline constexpr std::uint8_t pack_next_face = 2; ///< tiny tiles: Z on by one (the next 16-row Dest face)
+
+inline constexpr std::uint8_t pack_one_read_interface = 0b0001; ///< PACR interface mask: interface 0 alone, one Dest row (tiny tiles)
+/// Dest rows of one Dest tile: Dest tiles are 32x32 for every pack (resolver/pack.h).
+inline constexpr std::uint32_t pack_dest_rows_per_tile = faces_per_full_tile * max_face_rows;
+
+/// The L1 tile is tiny (1x32): see the file comment.
+constexpr bool pack_tiny(const pack_params& params)
+{
+    return params.face_r_dim < max_face_rows;
+}
 
 /// The input format the packer is told: FP8 (E4M3) output goes through the gasket's FP16, so the packer takes FP16
 /// (set_packer_config).
@@ -231,13 +249,14 @@ constexpr std::uint32_t pack_datum_bytes(const pack_params& params)
 constexpr bool pack_in_blocks(const pack_params& params)
 {
     // A sum pack (sum_tiles) sends every tile to the SAME L1 tile: each tile needs its own Last, so the per-tile form.
-    return datum_bits(params.out_format) >= 16 && !params.sum_tiles;
+    // A tiny tile's two PACRs move Z, which only the per-tile form brings back with a Y set per tile.
+    return datum_bits(params.out_format) >= 16 && !params.sum_tiles && !pack_tiny(params);
 }
 
 /// PACRs that pack one tile: pack_rows_per_pacr rows each.
 constexpr std::uint32_t pack_pacrs_per_tile(const pack_params& params)
 {
-    return params.num_faces * params.face_r_dim / pack_rows_per_pacr;
+    return pack_tiny(params) ? params.num_faces : params.num_faces * params.face_r_dim / pack_rows_per_pacr; // tiny: one row per face
 }
 
 /// Tiles one MOP run packs, the MOP's outer loop count: all of them in block form; all but the first in the sum form
@@ -250,7 +269,7 @@ constexpr std::uint32_t pack_run_tiles(const pack_params& params)
 
 // ---- configure ------------------------------------------------------------------------------------------------------
 
-/// How the packer's Dest-side Y counter (Dest rows) moves after a PACR.
+/// How the packer's Dest-side Y counter (Dest rows) or Z counter (Dest faces, tiny tiles) moves after a PACR.
 struct pack_counter_step
 {
     std::uint32_t incr; ///< added to the counter
@@ -259,7 +278,7 @@ struct pack_counter_step
 
 /// Programs packer address modifier SlotNumber (the number a PACR names it by): Y of the Dest side moves, nothing else does. Z of the Dest side stays 0,
 /// and the L1 side never moves: the output address comes from L1_Dest_addr and the packer's write pointer.
-template <std::uint8_t SlotNumber, pack_counter_step Y>
+template <std::uint8_t SlotNumber, pack_counter_step Y, pack_counter_step Z = pack_counter_step {.incr = 0, .clr = 0}>
 inline __attribute__((always_inline)) void pack_set_addr_mod()
 {
     using cfg::AddrMod;
@@ -272,8 +291,8 @@ inline __attribute__((always_inline)) void pack_set_addr_mod()
         cfg::set<AddrMod[cfg::Dest][cfg::Y].Incr, Slot, 0>(),
         cfg::set<AddrMod[cfg::Dest][cfg::Y].CR, Slot, 0>(),
         cfg::set<AddrMod[cfg::Dest][cfg::Y].Clear, Slot, 0>(),
-        cfg::set<AddrMod[cfg::Src][cfg::Z].Incr, Slot, 0>(),
-        cfg::set<AddrMod[cfg::Src][cfg::Z].Clear, Slot, 0>(),
+        cfg::set<AddrMod[cfg::Src][cfg::Z].Incr, Slot, Z.incr>(),
+        cfg::set<AddrMod[cfg::Src][cfg::Z].Clear, Slot, Z.clr>(),
         cfg::set<AddrMod[cfg::Dest][cfg::Z].Incr, Slot, 0>(),
         cfg::set<AddrMod[cfg::Dest][cfg::Z].Clear, Slot, 0>());
 }
@@ -287,15 +306,15 @@ inline __attribute__((always_inline)) void pack_clear_row_set_mapping(std::index
 
 /// One PACR of a tile: all four read interfaces, then the counters move by address modifier slot addr_mod; boundary
 /// Last closes the output (the tile, or in block form the run).
-constexpr hal::pack::DataTransfer pack_transfer(std::uint8_t addr_mod, hal::pack::TileBoundary boundary)
+constexpr hal::pack::DataTransfer pack_transfer(std::uint8_t addr_mod, hal::pack::TileBoundary boundary, std::uint8_t interfaces = pack_all_read_interfaces)
 {
-    return {.address_modifier = addr_mod, .interfaces = pack_all_read_interfaces, .boundary = boundary};
+    return {.address_modifier = addr_mod, .interfaces = interfaces, .boundary = boundary};
 }
 
 /// The same PACR as an instruction word, for the MOP.
-constexpr std::uint32_t pack_pacr(std::uint8_t addr_mod, hal::pack::TileBoundary boundary)
+constexpr std::uint32_t pack_pacr(std::uint8_t addr_mod, hal::pack::TileBoundary boundary, std::uint8_t interfaces = pack_all_read_interfaces)
 {
-    return pack_transfer(addr_mod, boundary).get_operation();
+    return pack_transfer(addr_mod, boundary, interfaces).get_operation();
 }
 
 /// L1_Dest_addr's value for an output that starts at L1 word word_address (16-byte words).
@@ -334,9 +353,12 @@ constexpr bool pack_runtime_mop(const pack_params& params)
 /// the output (Last). In the sum form every tile's last PACR has Last: each tile goes to the same L1 tile.
 constexpr auto pack_run_mop(const pack_params& params, const std::uint32_t run_tiles)
 {
-    constexpr std::uint32_t next_rows_op = pack_pacr(pack_next_rows, hal::pack::TileBoundary::NotLast);
-    constexpr std::uint32_t tile_end_op  = pack_pacr(pack_next_rows, hal::pack::TileBoundary::Last);
-    constexpr std::uint32_t run_end_op   = pack_pacr(pack_run_end, hal::pack::TileBoundary::Last);
+    // A tiny tile: one PACR of one Dest row per face, the face step through Z (file comment).
+    const bool tiny                  = pack_tiny(params);
+    const std::uint8_t interfaces    = tiny ? pack_one_read_interface : pack_all_read_interfaces;
+    const std::uint32_t next_rows_op = pack_pacr(tiny ? pack_next_face : pack_next_rows, hal::pack::TileBoundary::NotLast, interfaces);
+    constexpr std::uint32_t tile_end_op = pack_pacr(pack_next_rows, hal::pack::TileBoundary::Last);
+    const std::uint32_t run_end_op      = pack_pacr(pack_run_end, hal::pack::TileBoundary::Last, interfaces);
     const auto run_mop = hal::mop::loop(run_tiles, hal::mop::loop(pack_pacrs_per_tile(params), next_rows_op)).patch(hal::mop::last_outer, run_end_op);
     // The last PACR of every tile but the run's last is the inner loop's own op (next_rows_op) unless the tiles are
     // summed. A run of one tile issues no such PACR, and the HAL refuses a patch that is never issued.
@@ -377,6 +399,13 @@ inline __attribute__((always_inline)) void pack_configure_dest_stride()
     cfg::write<cfg::Access::TensixCfgUnit>(
         cfg::set<cfg::Packer[0].AddrCtrl[PackerReg::Reg0].Xstride, cfg::Sec::S0, 0>(),
         cfg::set<cfg::Packer[0].AddrCtrl[PackerReg::Reg0].Ystride, cfg::Sec::S0, y_stride>());
+    // A tiny tile's PACRs move Z, one 16-row face of Dest (file comment, "Tiny tiles"): its stride too.
+    if constexpr (pack_tiny(P))
+    {
+        cfg::write<cfg::Access::TensixCfgUnit>(
+            cfg::set<cfg::Packer[0].AddrCtrl[PackerReg::Reg0].Zstride, cfg::Sec::S0, max_face_rows * y_stride>(),
+            cfg::set<cfg::Packer[0].AddrCtrl[PackerReg::Reg0].Wstride, cfg::Sec::S0, 0>());
+    }
 }
 
 /// Configure, the Dest format the gasket and ReLU see (Dstacc, no override), and ReLU itself. ReluThreshold is not
@@ -471,11 +500,20 @@ inline __attribute__((always_inline)) void pack_configure_edge_mask()
     pack_clear_row_set_mapping(std::make_index_sequence<cfg::detail::TileSetMappingEntryCount> {});
 }
 
-/// Configure, the two address modifiers the PACRs name.
+/// Configure, the address modifiers the PACRs name: two, and for tiny tiles the face step, with Z cleared at the end.
+template <pack_params P>
 inline __attribute__((always_inline)) void pack_configure_addr_mods()
 {
     pack_set_addr_mod<pack_next_rows, pack_counter_step {.incr = pack_rows_per_pacr, .clr = 0}>();
-    pack_set_addr_mod<pack_run_end, pack_counter_step {.incr = 0, .clr = 1}>();
+    if constexpr (pack_tiny(P))
+    {
+        pack_set_addr_mod<pack_run_end, pack_counter_step {.incr = 0, .clr = 1}, pack_counter_step {.incr = 0, .clr = 1}>();
+        pack_set_addr_mod<pack_next_face, pack_counter_step {.incr = 0, .clr = 0}, pack_counter_step {.incr = 1, .clr = 0}>();
+    }
+    else
+    {
+        pack_set_addr_mod<pack_run_end, pack_counter_step {.incr = 0, .clr = 1}>();
+    }
 }
 
 /// Configure, the address counters to 0, except channel 1's X: the last datum of a row, so each read interface takes
@@ -493,7 +531,9 @@ template <pack_params P>
 inline __attribute__((always_inline)) void pack_configure()
 {
     static_assert(
-        P.num_faces == faces_per_full_tile && P.face_r_dim == max_face_rows, "32x32 tiles only, for now: the MOP and strides assume four 16-row faces");
+        (P.num_faces == faces_per_full_tile && P.face_r_dim == max_face_rows) ||
+            (P.num_faces == faces_per_face_row && P.face_r_dim == 1 && !P.sum_tiles && P.l1_acc == Toggle::Off),
+        "32x32 tiles, or 1x32 L1 tiles without L1 accumulation, for now: the MOP and strides assume them");
     static_assert(!P.untilize, "untilize is not ported yet");
 
     // Nothing below may change while an earlier pack still runs: hold config writes and address counter updates
@@ -508,7 +548,7 @@ inline __attribute__((always_inline)) void pack_configure()
     pack_configure_packer_words<P>();         // 4. packer 0's config: formats, exponent section, no compression
     pack_configure_l1_acc<P>();               // 5. the word with Pack_L1_Acc
     pack_configure_edge_mask();               // 6. edge masking off
-    pack_configure_addr_mods();               // 7. the two address modifiers the PACRs name
+    pack_configure_addr_mods<P>();            // 7. the two address modifiers the PACRs name
     pack_program_mop<P>();                    // 8. the MOP of one run; MopCfg is written by RISC-V stores behind a
                                               //    wait for the MOP expander (hal::mop::program)
     pack_configure_counters();                // 9. the address counters
@@ -647,7 +687,7 @@ inline __attribute__((always_inline)) void pack_execute_per_tile(std::uint32_t d
         LLK_ASSERT(platform::l1::is_valid_word_address(tile_address), "pack address is outside L1");
         // Y to the Dest tile's first row; the tile's first PACR samples the L1 address (in-order behind the last
         // tile's PACRs, as _llk_pack_ relies on). The STALLWAIT keeps the PACRs from starting before the address lands.
-        hal::counters::set(AddrCounter {.channel0 = {.y = tile * P.num_faces * P.face_r_dim}}.for_clients<Client::Packers>());
+        hal::counters::set(AddrCounter {.channel0 = {.y = tile * pack_dest_rows_per_tile}}.for_clients<Client::Packers>());
         cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].L1_Dest_addr, cfg::Sec::S0>(pack_l1_dest_addr(tile_address));
         hal::sync::wait::stall<StallTarget::Pack, StallCondition::ConfigUnitIdle>();
         hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
