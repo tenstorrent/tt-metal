@@ -48,6 +48,9 @@ if [ -n "$MORE" ]; then
   [ -f $T/tasks/$MORE ] || { say "missing: tasks/$MORE"; exit 3; }
   while IFS= read -r l; do case $l in [A-Z]*=*) EXTRA+=("$l") ;; esac; done < $T/tasks/$MORE
 fi
+# another staged tree of the same build (stage1588.sh tree <commit>): a line T1588_TREE=tree-<12 hex> in the tasks/ file
+for l in "${EXTRA[@]}"; do case $l in T1588_TREE=tree-[0-9a-f]*) W=$T/${l#T1588_TREE=} ;; esac; done
+[ -s $W/COMMIT ] || { say "no staged tree $W"; exit 3; }
 J=$T/jobs/$JOB; ROOT=$O/$LABEL
 mkdir -p $J $ROOT $T/home $T/tmp/job $T/cache/jit $T/cache/dit || exit 3
 exec 9> $T/job.lock
@@ -81,7 +84,8 @@ while kill -0 $PID 2> /dev/null; do wait $PID; rc=$?; done
 rm -f $DRV
 cat $J/flash.log >> $ROOT/run.log
 passed=$(grep -acE '^=+ 1 passed' $J/flash.log)
-grep -aE 'T1205 load|T1205 stopped|T1205 clip|T1205 warm' $J/flash.log | tail -n 12 | cut -c1-240
+grep -aE 'T1205 load|T1205 stopped|T1205 clip|T1205 warm|T1588 ' $J/flash.log | tail -n 12 | cut -c1-240
+tail -n 40 $ROOT/setup.jsonl 2> /dev/null | grep -a "\"$JOB\"" | grep -aE 'leaf built|build stopped' | cut -c1-300
 errs() { grep -anE 'Error|Traceback|FAILED|TT_FATAL|TT_THROW|refus' $J/flash.log | head -n 3 | cut -c1-300; }
 say "end $JOB after $(($(date +%s) - START)) s, rc $rc"
 if [ $rc = 0 ] && [ "$passed" -ge 1 ] && [ -e $ROOT/done ]; then

@@ -1,12 +1,12 @@
 #!/bin/bash
 # t1588, box side (yyz2-d30u08): venv, import check, sha256 checks. CPU and disk only: opens no device, takes no lock.
-# Usage: box1588.sh venv | check | sha <list under in/> <folder under the lane> <marker> [regex of the list's lines]
+# Usage: box1588.sh venv | check | fetch flash|base|transformer | sha <list under in/> <folder under the lane> <marker> [regex of the list's lines]
 set -uo pipefail
 T=/mnt/raid/smarton/fasth3-d30u08; B=$T/build-f1d42f712847; W=$T/tree-ba296b215de6
 [ "$(hostname -s)" = bh-glx-803-d30u08 ] || { echo "box1588: this is $(hostname -s), not yyz2-d30u08"; exit 2; }
 LOW="nice -n 19 ionice -c3 taskset -c 60-63"
 CLEAN="env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0"
-case ${1:?venv, check or sha} in
+case ${1:?venv, check, fetch or sha} in
 venv)
   [ -e $T/DONE-venv ] && { echo "venv: already done"; exit 0; }
   rm -rf $T/venv
@@ -24,6 +24,28 @@ check)
   [ $rc = 0 ] && grep -aq IMPORT_OK $T/tmp/check/imp.log && touch $T/DONE-check
   exit $rc
   ;;
+fetch)
+  # Weights from public Hugging Face with no token (own HF_HOME, implicit token off): the files blx04's sha256 lists name.
+  [ -e $T/DONE-venv ] || { echo "fetch: no venv yet"; exit 3; }
+  HFENV="$CLEAN HF_HOME=$T/hf-home HF_HUB_DISABLE_IMPLICIT_TOKEN=1 HF_HUB_DISABLE_TELEMETRY=1"
+  case ${2:?flash, base or transformer} in
+  flash) REPO=VideoRebirthAI/hyperflow-h3-flash; D=$T/models/flash; L=$T/in/SHA256SUMS.flash; RE=. ;;
+  base) REPO=MiniMaxAI/MiniMax-H3; D=$T/models/minimax-h3; L=$T/in/SHA256SUMS.minimax-h3
+    RE='  \./(text_encoder|vae|audio_vae|processor|tokenizer|scheduler|audio_scheduler)/|  \./(model_index|modular_model_index)\.json$' ;;
+  transformer) REPO=MiniMaxAI/MiniMax-H3; D=$T/models/minimax-h3; L=$T/in/SHA256SUMS.minimax-h3; RE='  \./transformer/' ;;
+  *) echo "fetch flash, base or transformer"; exit 2 ;;
+  esac
+  mkdir -p $D $T/hf-home
+  # a weight file with none of hf's own records beside it is a cut copy from the rate test: it goes first
+  [ -d $D/.cache/huggingface ] || find $D -type f -name '*.safetensors' -delete
+  INC=(); while read -r _ f; do INC+=(--include "${f#./}"); done < <(grep -E -- "$RE" $L)
+  [ ${#INC[@]} -ge 2 ] || { echo "fetch $2: no line of the list matches"; exit 3; }
+  # hf's own exit code is not the judge (this venv's hf ends a whole download with a click "Exit: 0" trace and rc 1):
+  # the sha256 check against blx04's list is
+  $LOW $HFENV $T/venv/bin/hf download $REPO "${INC[@]}" --local-dir $D --max-workers 4 > $T/tmp/hf-$2.log 2>&1 \
+    || echo "hf rc $?: $(tail -n 1 $T/tmp/hf-$2.log | cut -c1-200)"
+  echo "FETCH_END $2: $((${#INC[@]} / 2)) files asked, $(du -sh --exclude=.cache $D | cut -f1) in $D"
+  ;;
 sha)
   L=$T/in/${2:?list}; D=$T/${3:?folder}; M=$T/DONE-${4:?marker}
   [ -e $M ] && { echo "sha $4: already done"; exit 0; }
@@ -32,5 +54,5 @@ sha)
   [ "$n" -ge 1 ] || { echo "sha $4: no line of $2 matches"; exit 3; }
   if $LOW sha256sum -c --quiet $F; then echo "SHA_OK $4: $n files equal blx04's list"; touch $M; else echo "SHA_BAD $4"; exit 5; fi
   ;;
-*) echo "venv, check or sha"; exit 2 ;;
+*) echo "venv, check, fetch or sha"; exit 2 ;;
 esac
