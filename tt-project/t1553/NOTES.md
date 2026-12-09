@@ -56,7 +56,30 @@ none on the one prompt and seed checked so far.
 No authors'-code CPU clip with a pan exists (task 1446's Flash CPU reference and the LightX2V cadence CPU clips
 are the hedgehog start picture, static camera).
 
+## Step 3, batch c (job `step1553c`, rc 0, `/home/smarton/fasth3/data/t1553/batchc.json`)
+
+| label | model, clip | long steps (pc) |
+| --- | --- | --- |
+| HF8mo243s42 | HyperFlow 8, "mo" seed 42, t1465 hffm4 | none |
+| HF8mo243s43 | HyperFlow 8, "mo" seed 43, t1465 hffm4 | 45, 69, 93, 117, 141, 165, 189, 213, 237 (every 24, ratios about 2.0) |
+| H50cam1s17 | base H3, 50 steps, cam1 seed 17 | none |
+| H50cam2s19 | base H3, 50 steps, cam2 seed 19 | 52, 76, ..., 220 (plus an uneven start, frames 11-29) |
+| FLOmo243s42, s43 | Flash 6 dense, "mo" seeds 42, 43, t1465 flasho61 | 52, 76, ..., 220 both |
+
+So HyperFlow has it too, on one seed of three; base H3 at 50 steps on 4 clips of 6 (one more has the 4-frame
+pattern instead); Flash on every clip (13 of 13 at 243 frames, always frames 52 + 24k).
+
+## Authors' own clips (job `step1553d`, running)
+
+No authors'-code CPU clip with a pan exists here. The model card's sample videos do: 14 mp4 in
+`MiniMaxAI/MiniMax-H3` `assets/` (made by the authors, 24 fps, 243 / 192 / 124 frames, 1344x768 and 2560x1440),
+fetched to `/home/smarton/fasth3/data/t1553/authors/assets/`. `step1553d` runs `fold1553.py` (frame-difference
+series folded by 24, needs no steady pan; five of our clips first as known yes and no cases) and `step1553.py`
+on the 768p ones. Outputs: `/home/smarton/fasth3/data/t1553/fold.json`, `/home/smarton/fasth3/data/t1553/authors.json`,
+log `tt-project/state/runs/5899/step1553d.log`.
+
 ## Next
 
-- One more batch (`step1553c`): more base H3 seeds, HyperFlow and LightX2V at 243 frames, any authors' sample clip.
+- Read `step1553d` (rc file `tt-project/state/runs/5899/step1553d.rc`). If an authors' clip shows a 24-frame
+  long step: the base model's weights make it, on their code too. If none has a pan or a clear fold: say so.
 - Step 4: name the stage, write result.json, `ttp obligation receipt o569`.
