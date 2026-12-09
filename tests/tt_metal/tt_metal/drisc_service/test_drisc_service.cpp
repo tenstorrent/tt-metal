@@ -27,7 +27,6 @@
 #include <numeric>
 #include <optional>
 #include <random>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -521,23 +520,22 @@ void send_report(std::string text) {
         "writing the report failed");
 }
 
-// client: attaches to bank 0 and runs random rounds in DRAM region 1 until killed, reporting "ready" after the first.
-// Reports "error: <what>" and exits 1 on any failure, a data mismatch included.
+// client: attaches to bank 0, fills both seats' queues with slow DRAM to DRAM copies, reports "ready" and waits to be
+// killed, so it dies with copies in flight. Reports "error: <what>" and exits 1 on any failure.
 void run_client_child() {
     try {
         Device device;
         Client client(device.umd, chip_id, {0});
-        Exerciser exerciser(device, client, 1, next_nonce());
-        const auto round = [&] {
-            const std::string mismatch = exerciser.random_round();
-            if (!mismatch.empty()) {
-                throw std::runtime_error(mismatch);
+        constexpr uint32_t big = 64 << 20;
+        const Copy slow{client.dram(0, 3ull << 30), client.dram(0, (3ull << 30) + big), big};
+        for (uint32_t noc = 0; noc < num_nocs; noc++) {
+            for (uint32_t i = 0; i < abi::CLIENT_QUEUE_CAPACITY; i++) {
+                TT_FATAL(client.seat(0, noc).issue(slow), "NoC{}'s queue took only {} slow copies", noc, i);
             }
-        };
-        round();
+        }
         send_report("ready");
         while (true) {
-            round();
+            ::pause();
         }
     } catch (const std::exception& e) {
         send_report(fmt::format("error: {}", e.what()));
