@@ -5,7 +5,8 @@
 
 1. ``serve_r30.sh`` with DRY=1 prints the environment it sets and the server's command and starts nothing: the
    switch file's set (with the four decode switches of 2026-12-02 and the walk), the paths under HY4_HOST_ROOT, the
-   engine arguments and the scheduler's settings of the runs of record at the start.
+   engine arguments and the scheduler's settings of the runs of record at the start. Without DRY, an expert root that
+   is not a directory ends it at once (status 2).
 2. Nothing in the directory names a path of a host.
 3. The server's command of (1) on a stand-in engine (the emulated one behind ``BoardEngine.open``, as
    test_engine_server.py: the plugin's server, HTTP thread and scheduler as on the board), then ``run_r30.sh`` with a
@@ -153,6 +154,30 @@ def test_the_serve_script_sets_the_form_of_record(tmp_path):
     _, cmd = dry(tmp_path, more=("--engine-arg", "layers=6", "--set", "time_scale=0"))
     assert cmd[-4:] == ["--engine-arg", "layers=6", "--set", "time_scale=0"] and "layers=78" in cmd
     assert envs["HY4_MTP_TABLE_DIR"] == "/elsewhere/mtp", "a place the caller names is kept"
+
+
+def test_a_root_that_is_not_a_directory_ends_the_start_at_once(tmp_path):
+    """Without DRY: an expert root that is not a directory (a mistyped path) ends serve_r30.sh with status 2 and
+    names it, before serve_engine_board.sh (its expert files' step, the Galaxy lock, the server) is started."""
+    base = {k: v for k, v in os.environ.items() if k not in CALLERS}
+    roots = {name: tmp_path / "weights" / name.lower() for name in CALLERS[:3]}
+    for path in roots.values():
+        path.mkdir(parents=True)
+    for name in roots:
+        given = {k: str(v) + ("-typo" if k == name else "") for k, v in roots.items()}
+        # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
+        # bearer:disable python_lang_os_command_injection
+        # (should the check ever be missing: HY4_SERVE_MOCK=1 and a build without the simulated mesh's descriptor, so
+        # serve_engine_board.sh ends before anything starts)
+        run = subprocess.run(
+            ["bash", str(AGENTX / "serve_r30.sh"), "agentx_test", "18999"],
+            env={**base, "HY4_HOST_ROOT": str(tmp_path), "HY4_SERVE_MOCK": "1", "HY4_KBUILD": str(tmp_path), **given},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert run.returncode == 2 and f"[agentx] {given[name]} is missing" in run.stdout, run.stdout + run.stderr
+    assert not (tmp_path / "hy4").exists()  # (no log, no record directory: nothing was started)
 
 
 def test_no_path_of_a_host_in_the_directory():
