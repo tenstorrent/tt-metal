@@ -1,0 +1,13 @@
+{
+  "dtype": [
+    "BFLOAT16",
+    "INT32",
+    "UINT32",
+    "FLOAT32",
+    "UINT16"
+  ],
+  "layout": [
+    "TILE",
+    "ROW_MAJOR"
+  ]
+}
