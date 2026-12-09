@@ -333,3 +333,48 @@ Next steps (a wake):
 - Wake check after this run: `bash tt-project/t1659/wake6420.sh` (exit 0 when chain bf16c31-1659 or chain hf1659 has
   ended, or the 19:25 EST guard set the stop file). Once a wake has read the bf16 result (row and `FIRST:` line
   written), it runs `touch /home/smarton/fasth3/data/t1659/wake6420.bf16-read`, and the check then waits on hf1659 only.
+
+### Run 6420, after 17:34 EST 12-09: render restarted, route-down rule (update of 17:36 EST)
+
+- HyperFlow twin render restarted on yyz2-c21u08 at 17:34:15 EST from its saved state: forward 1 of 8 kept, forward 2
+  goes on from block 15 of 50. On the box: job shell 634438, render 634439 (nice 19), our folder's guard 634447.
+  No saved block was lost; the time lost is the wait 13:58-17:30 EST. 335 blocks are left at about 135 s: end about
+  06:30-08:00 EST 12-10.
+- Chain `hf1659` died right after that launch (`go1659.sh: line 170: y: unbound variable`, started with
+  `YIELD_TOLD=1`). Fixed (a default from the yields file); chain `hf1659b` replaces it and only watches and fetches:
+  rc `tt-project/state/runs/6420/hf1659b.rc`.
+- Coordinator's update of 17:36 EST (ssh to yyz2-* runs through tunnels on the user's Mac; an ssh failure is a route
+  question first). Done for it:
+  - `c31/guardhost1925.sh` runs on yyz2-c31u02 itself (pid 3887697, nice 19; copy in
+    `/mnt/raid/smarton/fasth3-t1659/cpubf16/bin/`): one look at 19:08 EST, same rule as `guard1925.sh`, sets only our
+    own empty stop file, kills nothing, ends after the look. Verdict on the box:
+    `/mnt/raid/smarton/fasth3-t1659/cpubf16/guardhost1925.out`. Change ledger #8779 (ends by itself). Its dry run at
+    17:40 EST: `RUNS-ON: block 15 of 50 at 17:30 EST, 136 s a block, end expected 18:50 EST`.
+  - The blx04 guard `guard1925-1659` (run 6417) still runs; with the route down at 19:08 EST it ends `STOP-FAILED`.
+    That verdict is then superseded by the host guard's: read it on the box once the route answers.
+  - `bean/go1659.sh` and `c31/gobf16c31.sh`: a status or fetch that fails while a reach test
+    (`ssh <host> true`) fails counts no try and no deadline, and writes no failed record. `gobf16c31.sh` also holds
+    launches and fetches between 19:25 and 22:10 EST 12-09 (Quad's window on yyz2-c31u02).
+  - bf16 chain restarted with the patched script as `bf16c31b-1659`: rc
+    `tt-project/state/runs/6420/bf16c31b-1659.rc` (the job on the box was not touched: block 17 of 50 at 17:36 EST,
+    127 s a block).
+- Wake check: `bash tt-project/t1659/wake6420.sh` now reads `bf16c31b-1659.rc` and `hf1659b.rc` (the paths of the
+  'Next steps' list above are replaced by these two); a `STOP-FAILED` of the blx04 guard wakes only once the box
+  answers again.
+
+Next steps (a wake), in this order:
+1. bf16: `ls /home/smarton/fasth3/data/t1659/bf16c31-started/` for `fetched`, `FAILED`, `DEADLINE`. On `fetched`:
+   `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t1659/bf16/rowbf16.py`,
+   judge by `RULE-BF16.md`, write the one `FIRST:` line (with the side-pool erratum) and the visible-defect line of
+   section 'Run 6398, 16:55 EST', `ttp note` it, `ttp obligation progress o569 ... --task 1659`, then
+   `touch /home/smarton/fasth3/data/t1659/wake6420.bf16-read`. If the forward ended inside Quad's window, the chain
+   fetches after 22:10 EST by itself.
+2. If `/home/smarton/fasth3/data/t1659/guard1925.out` starts with STOPPED or STOP-FAILED: read
+   `ssh yyz2-c31u02 cat /mnt/raid/smarton/fasth3-t1659/cpubf16/guardhost1925.out`; do nothing on yyz2-c31u02 until
+   the coordinator passes Quad's word; then remove our stop file under `ttp lock --shared yyz2-c31u02 --` and the
+   chain relaunches from the saved state.
+3. HyperFlow twin: on `/home/smarton/fasth3/data/t1659/started/fetched` read with `read1659.py` and `cmp1659.py`
+   against `/home/smarton/fasth3/data/t1524/hfr-fl/` by the rule at the top of this file. On rc 4 of `hf1659b.rc`
+   read `started/FAILED` or `started/DEADLINE` and quote the job log's last 20 lines and first error line.
+4. Ledger: #8772 (yyz2-c31u02 folder, only outside Quad's window, after the row), #8728 (yyz2-c21u08 folder, after
+   the HyperFlow fetch and read). Held: per-block compare (coordinator's written go), nothing on f201.

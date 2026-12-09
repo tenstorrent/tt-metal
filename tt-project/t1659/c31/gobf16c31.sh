@@ -15,6 +15,8 @@ A=yyz2-c31u02; BOX=bh-glx-803-c31u02; T=/mnt/raid/smarton/fasth3-t1659/cpubf16
 MEM_GB=${MEM_GB:-200}; CPUS=${CPUS:-40-63}; THREADS=${THREADS:-24}; LOAD_MAX=${LOAD_MAX:-64}; GATE_S=${GATE_S:-2700}
 POLL_S=${POLL_S:-300}; MAX_LAUNCH=${MAX_LAUNCH:-8}; DEADLINE_S=${DEADLINE_S:-57600}; DOWN_S=${DOWN_S:-10800}
 SSHO="-o BatchMode=yes -o ConnectTimeout=20"
+# Quad's window on the box (its note 9a7802e0d17737fe): nothing of ours starts or copies there inside it
+WIN_A=$(TZ=America/Toronto date -d '2026-12-09 19:25:00' +%s); WIN_B=$(TZ=America/Toronto date -d '2026-12-09 22:10:00' +%s)
 mkdir -p $M
 say() { echo "[gobf16c31 $(date -u +%FT%TZ)] $*" | tee -a $LOG; }
 end() { echo "$2" > $M/$1; say "$1: $2"; [ $1 = FAILED ] && exit 4; exit 3; }
@@ -35,6 +37,7 @@ if [ ! -e $M/staged ]; then
   date -u +%FT%TZ > $M/staged; say "staged to $A:$T"
 fi
 launch() {
+  w=$(date +%s); [ $w -ge $WIN_A ] && [ $w -lt $WIN_B ] && { say "launch: Quad's window on $A (19:25 to about 22:00 EST): no launch now"; return 1; }
   n=$(cat $M/launches 2>/dev/null || echo 0)
   [ "$n" -ge "$MAX_LAUNCH" ] && end FAILED "$n launches and no forward: see $A:$T/detach/bf16.log"
   lk ssh $SSHO $A "mkdir -p $T/detach && cd $T/detach && rm -f bf16.rc && { setsid nohup bash -c 'env CPUS=$CPUS THREADS=$THREADS NEED_GB=$MEM_GB LOAD_MAX=$LOAD_MAX GATE_S=$GATE_S bash $T/bin/jobbf16c31.sh bf16ref1542.py >> bf16.log 2>&1; echo \$? > bf16.rc' > /dev/null 2>&1 < /dev/null & }" \
@@ -47,6 +50,10 @@ while :; do
   [ $((now - t_start)) -ge "$DEADLINE_S" ] && end DEADLINE "no forward 1 after $DEADLINE_S s of this chain: see $D/gobf16c31.last"
   st=$(lk ssh $SSHO $A "[ \"\$(hostname -s)\" = $BOX ] && bash $T/bin/statusbf16c31.sh" 2> /dev/null)
   if ! echo "$st" | grep -q '^sig: '; then
+    # The ssh route runs through tunnels on the user's Mac (coordinator's update of 17:36 EST 12-09): while the box does
+    # not answer at all this is a route question, no failed record; DOWN_S counts only time it answers without a status.
+    if ! timeout 60 ssh $SSHO $A true < /dev/null 2> /dev/null; then
+      t_ok=$now; say "no route to $A: waiting until it answers (next look in $POLL_S s)"; sleep $POLL_S; continue; fi
     [ $((now - t_ok)) -ge "$DOWN_S" ] && end DEADLINE "$A gave no status for $DOWN_S s"
     say "no status from $A (a reboot, the route or the lock): next look in $POLL_S s"; sleep $POLL_S; continue
   fi
@@ -71,11 +78,18 @@ while :; do
   sleep $POLL_S
 done
 say "forward 1 is kept on $A: fetching"
-ok=0
-for try in 1 2 3 4 5 6 7 8; do
+# A try counts only while the box answers (the route, as above). Nothing of ours runs on the box in Quad's window
+# (19:25 to about 22:00 EST 12-09): a fetch that is not through by then waits until the window is over.
+ok=0; try=0; down=0; held=0
+while [ $try -lt 8 ]; do
+  n=$(date +%s)
+  if [ $n -ge $WIN_A ] && [ $n -lt $WIN_B ]; then
+    [ $held = 1 ] || say "fetch: Quad's window on $A (19:25 to about 22:00 EST): waiting until it is over"; held=1; sleep 300; continue; fi
   lk rsync -a --partial -e "ssh $SSHO" --rsync-path="nice -n 19 rsync" --exclude 'noise-*.pt' --exclude text-state.pt --exclude block-ckpt.pt \
     $A:$T/bf16-lxr-fl-s44/ $F/ >> $LOG 2>&1 && [ -e $F/DONE ] && [ -e $F/forward00.pt ] && { ok=1; break; }
-  say "fetch try $try: not through yet"; sleep 60
+  if timeout 60 ssh $SSHO $A true < /dev/null 2> /dev/null; then try=$((try + 1)); down=0; say "fetch try $try: not through yet"
+  else [ $down = 1 ] || say "fetch: no route to $A: waiting until it answers (no try counted)"; down=1; fi
+  sleep 60
 done
 [ $ok = 1 ] || end DEADLINE "forward 1 is kept on $A:$T/bf16-lxr-fl-s44 but the fetch did not get through in 8 tries"
 date -u +%FT%TZ > $M/fetched; say "fetched: $F ($(ls $F | wc -l) files)"

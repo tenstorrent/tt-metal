@@ -167,16 +167,20 @@ while :; do
         tell "ref-hfr-fl-s44-yield$y" "t1659: the CPU reference render on $A left after a saved state at $(est) with $fwd of 8 forwards kept (stop file: a process that is not FastH3's holds a chip, or an owner paused it); it starts again from the saved state once the host reads free twice"; fi
         while timeout 30 $SSH "$A" "[ -e $T/stop ] && [ ! -s $T/stop ]" < /dev/null; do  # an owner's pause (an empty stop file) holds until they remove it
           deadline "$D/go1659.render-deadline" "${RENDER_WAIT_S:-172800}" "an owner's stop file on $A held the render in the wait (forwards kept: $noted of 8)"; sleep 240; done
-        waitfree "$A"; launch || say "relaunch: ssh failed"; say "started again on $A after yield $y"; sleep 120 ;;
+        waitfree "$A"; launch || say "relaunch: ssh failed"; say "started again on $A after yield ${y:-$(cat "$M/yields" 2> /dev/null || echo 0)}"; sleep 120 ;;
     *) fail "the job on $A ended with rc $rc" ;;
   esac
 done
 
 # 3. the fetch (frames, record, logs, final latents and the per-forward states)
-ok=0
-for try in 1 2 3 4 5 6 7 8; do
+# A try counts only while the box answers: the ssh route runs through tunnels on the user's Mac (coordinator's update of
+# 17:36 EST 12-09), so with the route down the chain waits on a read-only reach test and writes no failed record.
+ok=0; try=0; down=0
+while [ $try -lt 8 ]; do
   timeout 3000 rsync -a --partial -e "$SSH" --exclude 'noise-*.pt' --exclude text-state.pt "$A:$T/ref-hfr-fl-s44/" "$F"/ >> "$LOG" 2>&1 && { ok=1; break; }
-  say "fetch try $try failed"; sleep 240
+  if timeout 60 $SSH "$A" true < /dev/null 2> /dev/null; then try=$((try + 1)); down=0; say "fetch try $try failed"
+  else [ $down = 1 ] || say "fetch: no route to $A: waiting until it answers (no try counted)"; down=1; fi
+  sleep 240
 done
 [ $ok = 1 ] && [ -e "$F/DONE" ] && [ "$(ls "$F/frames" 2> /dev/null | wc -l)" = 243 ] || fail "the fetch from $A is incomplete ($(ls "$F/frames" 2> /dev/null | wc -l) frames here)"
 timeout 120 $SSH "$A" "cat $T/detach/bean-ref.log" > "$F/bean-ref.log" 2> /dev/null < /dev/null
