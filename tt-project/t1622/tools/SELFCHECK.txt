@@ -1,0 +1,442 @@
+SELFCHECK of tt-project/t1622/tools/ and tt-project/t1622/qual1622.sh. Run 2026-12-09 on blx04, CPU only, one
+fasth3-cpu process at a time, python -I. Driver: tools/selfcheck1622.sh (part1 | syn <WxH> | bad). Scratch and full
+tool outputs: /home/smarton/fasth3/data/t1622/selfcheck/ (a/ original, b/ copy with defaults, c/ copy with the
+1344x768 values given by hand, syn/ the made-up pairs; the lossless-frame files were deleted after the run, the
+driver makes them again).
+
+RESULT
+  PASS method1622.py     = method.py            bytes identical; static_text 0.165, static_leaves 0.154
+  PASS perframe1622.py   = perframe.py          bytes identical (BOX and BOXPX); detail f8 1.79, f24 1.84, f120 2.69
+  PASS crisp1622.py      = crisp.py             bytes identical, 6328 values; eyes c[8] 1.6861 (D), 1.8155 (P)
+  PASS crops1622.py      = crops.py             png bytes identical (sha256 9053abca83bd)
+  PASS pulse1622.py      = pulse1432.py         bytes identical, 825 values; still amp 0.038111, fur 0.733235, sign 0.045901
+  PASS steps1622.py      = steps1429.py         bytes identical, 45 values; frame 0 36.48 dB, last frame 34.3 dB, PCC 0.9655
+  PASS export1622.py     = measure1345.py       raw mp4 bytes identical (sha256 58ed9b193b6c)
+  PASS first1622.py first = qual1488.sh's FIRST  all 27 values equal (PSNR 28.76, PCC latent 0.98751, audio cos 0.56529);
+                                                the copy adds bucket, buckets_seen, size
+  PASS first1622.py valid                        refuses a pair without the rung (exit 3); qual1622.sh stops with exit 4
+                                                on a wrong rung and on unequal start noise, no table written
+  Each copy was run twice: with nothing set (its 1344x768 defaults) and with 1344x768's canvas and windows given by
+  hand; both equal the original. method, perframe, crisp and pulse also equal task 1474's recorded outputs byte for byte.
+  Synthetic 1536x672 and 768x1344: qual1622.sh ran end to end on both (exit 0), frame 0 against the fitted start
+  picture 59.26 dB, last frame against the fitted last picture 59.16 / 59.17 dB, crops show quills / eyes / chest.
+
+WHAT WAS NOT AS ASKED
+  The pair. The task names one of task 1488's clips. /home/smarton/fasth3/data/t1488 is not on this box, and task
+  1474's lossless frames are gone too. Used instead: task 1474's raw exports of the same request (ex4s n243 f6 e,
+  seed 44, 1344x768), flashld1 (dense) and flashlb1 (sparse), the 10 s arms rule part C says stand for 1488's.
+  steps, export and first read lossless frames: they got frames decoded from those raw exports (the same bytes for
+  original and copy). That is why first's PSNR is 28.76 here and 28.86 in 1474's record; PCC latent and audio
+  cosine read the real .rows.npy / .audio.npy and equal the record.
+
+TOOLS USED AS THEY ARE (they read the size from the clip; no copy)
+  /home/smarton/chat-run/cadence.py:11   w, h = int(s["width"]) // 2, int(s["height"]) // 2          (ffprobe)
+  /home/smarton/chat-run/dark.py:36      w, h = int(s["width"]), int(s["height"])                    (ffprobe)
+  /home/smarton/chat-run/bands.py:23     w, h, full = int(s["width"]), int(s["height"]), ...         (ffprobe)
+  /home/smarton/chat-run/bgkept.py:17    ffmpeg -vf scale=448:256 of whatever comes in (its own fixed small size;
+                                         a portrait clip is squashed to it like any other)
+  tt-project/t990/bgstab.py:106-107      cv2 decode, then every clip resized to 1344 wide keeping its shape:
+                                         1536x672 is read at 1344x588, 768x1344 at 1344x2352. Its pixel figures
+                                         (swim, camera) are in that scale; ratio_own is a ratio of two of them.
+  All five ran on both synthetic canvases inside qual1622.sh and gave rows (tables below).
+
+COPIES AND WHAT WAS FIXED IN THE ORIGINAL (all three canvases have 1,032,192 pixels, so a tool with 1344x768
+written in reads another canvas without any error: control below, steps1429.py gives 13.3 dB where 59.26 is right)
+  method1622.py    windows were (1150,300,192) and (0,270,192) scaled by width/1344 and height/768 into squares.
+                   That gives rule A5's windows at 1536x672 (1314,262,219 and 0,236,219) but 657,525,109 and
+                   0,472,109 at 768x1344, not A5's. New: env WIN_TEXT, WIN_LEAVES = x,y,w,h in clip pixels.
+  perframe1622.py  BOX is in 1344x768 units and is cut out after the 16 px margin is trimmed. New: env BOXPX =
+                   x,y,w,h in clip pixels, cut from the whole frame.
+  crisp1622.py     1344, 768 in the window code and the cover fit. New: env CANVAS=WxH (windows by env WIN, as before).
+  crops1622.py     1344, 768 in the cover fit and the scale of the window. New: env CANVAS.
+  steps1622.py     W, H = 1344, 768. New: env CANVAS.
+  pulse1622.py     W, H = 1344, 768; FUR and SIGN windows. New: env CANVAS, FUR, SIGN.
+  export1622.py    W, H = 1344, 768. New: env CANVAS. Only `export ... --arms raw` is used and was checked.
+  first1622.py     new file: qual1488.sh's first-pass code with the size from the json's frames_shape (it had
+                   1344x768 written in), plus the valid-arm check of rule A2 and the label texts.
+  windows1622.json the windows of the three canvases; qual1622.sh reads it and checks each lies inside the canvas.
+
+THINGS IN THE RULE THE TOOLS CANNOT DO AS WRITTEN
+  A9, perframe.py with BOX=12,330,980,240 at 768x1344: with MARGIN=16 (as qual1488 runs it) the box starts at x=6,
+    inside the margin; the tool cuts an empty window, prints nan for every frame and exits 0. Seen on the synthetic
+    768x1344 pair (table below, "the other box" rows are n/a).
+  A9, perframe.py with BOX=100,313,320,313 at 1536x672: works, but reads 114,273,365,273 where A5 says
+    114,274,366,274 (one pixel). On the synthetic pair the two differ by 0.00 to 0.02.
+  So qual1622.sh judges line 4 on perframe1622.py with BOXPX = A5's fur box, and prints A9's call beside it.
+    QUAL1622_FURROW=a9 swaps the two (not run).
+  A5, crisp head window at 768x1344 (7,577,560,420): crisp's window code keeps 16 px from the edge, so it reads
+    from x=16, same size. Only the "beside: head" row; the judged eyes row is not touched.
+  Tolerated miss: the rule says "misses by no more than the dense arm-to-arm spread". qual1622.sh reads that as:
+    the amount by which ON is outside the line is at most the spread of rule A7. Each such row prints both numbers.
+
+NOT EXERCISED (no data for it here)
+  The real driver output. Field names (bucket, buckets_seen, noise_sha256, frames_shape, results.jsonl `at`,
+    noise/*-n<frames>-s<seed>.json) were taken from reading tt-project/t1622/drive_flash1622.py, not from a render.
+  The fl15 cells (362 frames, the 15 s spreads, rungs 113664 / 120320): same code path, never run.
+  The TOLERATED MISS branch, the n/a branches of pulse (under 2000 still pixels) and bgstab (no static textured
+    mask), QUAL1622_FURROW=a9, the render date from the json's file time (the fallback).
+  The first 1536x672 run failed at one step, the ON-minus-OFF video (a filter mistake in qual1622.sh); fixed, and
+    the rerun wrote it. Both runs are in the log lines below. A changed table line (the nan reason) was rebuilt on
+    768x1344. No full run from an empty folder was made after those two fixes.
+
+Timing on the synthetic 243-frame pairs: 1536x672 204 s for the full run, then 19 s for the rerun that made the
+step that had failed; 768x1344 253 s for the full run (crisp 74 s, bgstab 41 s), then 9 s for the table rebuild.
+The "exit 0 after 19 s" and "exit 0 after 9 s" in the records below are those reruns (finished steps are skipped).
+
+================================================================================================================
+PART 1: each original against its copy, 1344x768, 2026-12-09 09:13:39 UTC. a/ = original, b/ = copy with its defaults, c/ = copy with 1344x768's canvas and windows given by hand.
+Clips: /home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashld1-ex4s-n243-f6-e-s44-raw.mp4 (D) and /home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashlb1-ex4s-n243-f6-e-s44-raw.mp4 (P). Scratch: /home/smarton/fasth3/data/t1622/selfcheck
+
+-- method.py / method1622.py
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I /home/smarton/chat-run/method.py /home/smarton/chat-run/chili/ex4-first.jpg /home/smarton/fasth3/data/t1622/selfcheck/a/method.json /home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashld1-ex4s-n243-f6-e-s44-raw.mp4
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/method1622.py /home/smarton/chat-run/chili/ex4-first.jpg /home/smarton/fasth3/data/t1622/selfcheck/b/method.json /home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashld1-ex4s-n243-f6-e-s44-raw.mp4
+$ env WIN_TEXT=1150,300,192,192 WIN_LEAVES=0,270,192,192 tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/method1622.py /home/smarton/chat-run/chili/ex4-first.jpg /home/smarton/fasth3/data/t1622/selfcheck/c/method.json /home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashld1-ex4s-n243-f6-e-s44-raw.mp4
+PASS method (defaults) [json]: bytes identical (sha256 1e1ef6754162 / 1e1ef6754162); 46 values of the original, 0 differ in the copy; [0].static_text 0.165 / 0.165; [0].static_leaves 0.154 / 0.154
+PASS method (WIN_TEXT, WIN_LEAVES) [json]: bytes identical (sha256 1e1ef6754162 / 1e1ef6754162); 46 values of the original, 0 differ in the copy; [0].static_text 0.165 / 0.165; [0].static_leaves 0.154 / 0.154
+PASS method: original now against task 1474's record [json]: bytes identical (sha256 1e1ef6754162 / 1e1ef6754162); 46 values of the original, 0 differ in the copy; [0].static_text 0.165 / 0.165
+-- perframe.py / perframe1622.py
+$ env BOX=100,330,320,240 MARGIN=16 tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I /home/smarton/chat-run/perframe.py /home/smarton/chat-run/chili/ex4-first.jpg /home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashld1-ex4s-n243-f6-e-s44-raw.mp4 > /home/smarton/fasth3/data/t1622/selfcheck/a/perframe.txt
+$ env BOX=100,330,320,240 MARGIN=16 tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/perframe1622.py /home/smarton/chat-run/chili/ex4-first.jpg /home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashld1-ex4s-n243-f6-e-s44-raw.mp4 > /home/smarton/fasth3/data/t1622/selfcheck/b/perframe.txt
+$ env BOXPX=100,330,320,240 MARGIN=16 tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/perframe1622.py /home/smarton/chat-run/chili/ex4-first.jpg /home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashld1-ex4s-n243-f6-e-s44-raw.mp4 > /home/smarton/fasth3/data/t1622/selfcheck/c/perframe.txt
+PASS perframe (BOX) [text]: bytes identical (sha256 c1a5c4fd6ebb / c1a5c4fd6ebb)
+      original detail:  1.31  1.50  1.48  1.53  1.58  1.58  1.74  1.79  1.90  1.93  1.63  1.84  1.84  2.69
+      copy     detail:  1.31  1.50  1.48  1.53  1.58  1.58  1.74  1.79  1.90  1.93  1.63  1.84  1.84  2.69
+PASS perframe (BOXPX) [text]: bytes identical (sha256 c1a5c4fd6ebb / c1a5c4fd6ebb)
+      original detail:  1.31  1.50  1.48  1.53  1.58  1.58  1.74  1.79  1.90  1.93  1.63  1.84  1.84  2.69
+      copy     detail:  1.31  1.50  1.48  1.53  1.58  1.58  1.74  1.79  1.90  1.93  1.63  1.84  1.84  2.69
+PASS perframe: original now against task 1474's record [text]: bytes identical (sha256 c1a5c4fd6ebb / c1a5c4fd6ebb)
+-- crisp.py / crisp1622.py
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I /home/smarton/fasth3/private/sharp-chili/crisp.py /home/smarton/chat-run/chili/ex4-first.jpg /home/smarton/fasth3/data/t1622/selfcheck/a/crisp.jsonl D=/home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashld1-ex4s-n243-f6-e-s44-raw.mp4 P=/home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashlb1-ex4s-n243-f6-e-s44-raw.mp4
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/crisp1622.py /home/smarton/chat-run/chili/ex4-first.jpg /home/smarton/fasth3/data/t1622/selfcheck/b/crisp.jsonl D=/home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashld1-ex4s-n243-f6-e-s44-raw.mp4 P=/home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashlb1-ex4s-n243-f6-e-s44-raw.mp4
+$ env CANVAS=1344x768 WIN=eyes:310,395,140,70;quill:250,328,200,72;head:100,330,320,240 tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/crisp1622.py /home/smarton/chat-run/chili/ex4-first.jpg /home/smarton/fasth3/data/t1622/selfcheck/c/crisp.jsonl D=/home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashld1-ex4s-n243-f6-e-s44-raw.mp4 P=/home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashlb1-ex4s-n243-f6-e-s44-raw.mp4
+PASS crisp (defaults) [json]: bytes identical (sha256 b1bc78168e03 / b1bc78168e03); 6328 values of the original, 0 differ in the copy; [0].win.eyes.c[8] 1.6861 / 1.6861; [1].win.eyes.c[8] 1.8155 / 1.8155
+PASS crisp (CANVAS, WIN) [json]: bytes identical (sha256 b1bc78168e03 / b1bc78168e03); 6328 values of the original, 0 differ in the copy; [0].win.eyes.c[8] 1.6861 / 1.6861
+PASS crisp: original now against task 1474's record [json]: bytes identical (sha256 b1bc78168e03 / b1bc78168e03); 6328 values of the original, 0 differ in the copy; [0].win.eyes.c[8] 1.6861 / 1.6861
+-- crops.py / crops1622.py
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I /home/smarton/fasth3/private/sharp-chili/crops.py /home/smarton/fasth3/data/t1622/selfcheck/a/crops.png 240,280,240,90 8,24,120 start picture=/home/smarton/fasth3/data/t1444/frames/ex4-first.png dense=/home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashld1-ex4s-n243-f6-e-s44-raw.mp4 sparse=/home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashlb1-ex4s-n243-f6-e-s44-raw.mp4
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/crops1622.py /home/smarton/fasth3/data/t1622/selfcheck/b/crops.png 240,280,240,90 8,24,120 start picture=/home/smarton/fasth3/data/t1444/frames/ex4-first.png dense=/home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashld1-ex4s-n243-f6-e-s44-raw.mp4 sparse=/home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashlb1-ex4s-n243-f6-e-s44-raw.mp4
+$ env CANVAS=1344x768 tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/crops1622.py /home/smarton/fasth3/data/t1622/selfcheck/c/crops.png 240,280,240,90 8,24,120 start picture=/home/smarton/fasth3/data/t1444/frames/ex4-first.png dense=/home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashld1-ex4s-n243-f6-e-s44-raw.mp4 sparse=/home/smarton/fasth3/data/t1474/post/flashlb1-vs-flashld1/clips/flashlb1-ex4s-n243-f6-e-s44-raw.mp4
+PASS crops (defaults) [bytes]: bytes identical (sha256 9053abca83bd / 9053abca83bd)
+PASS crops (CANVAS) [bytes]: bytes identical (sha256 9053abca83bd / 9053abca83bd)
+-- pulse1432.py / pulse1622.py
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1438/pulse1432.py read /home/smarton/fasth3/data/t1622/selfcheck/a/pulse.jsonl /home/smarton/fasth3/data/t1622/selfcheck/in/pulse.list
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/pulse1622.py read /home/smarton/fasth3/data/t1622/selfcheck/b/pulse.jsonl /home/smarton/fasth3/data/t1622/selfcheck/in/pulse.list
+$ env CANVAS=1344x768 FUR=100,330,320,240 SIGN=1150,300,192,192 tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/pulse1622.py read /home/smarton/fasth3/data/t1622/selfcheck/c/pulse.jsonl /home/smarton/fasth3/data/t1622/selfcheck/in/pulse.list
+PASS pulse (defaults) [json]: bytes identical (sha256 d03be5b4d178 / d03be5b4d178); 825 values of the original, 0 differ in the copy; still.amp 0.03811074189560855 / 0.03811074189560855; fur.amp 0.7332345490531935 / 0.7332345490531935; sign.amp 0.04590057822784946 / 0.04590057822784946
+PASS pulse (CANVAS, FUR, SIGN) [json]: bytes identical (sha256 d03be5b4d178 / d03be5b4d178); 825 values of the original, 0 differ in the copy; still.amp 0.03811074189560855 / 0.03811074189560855
+PASS pulse: original now against task 1474's record [json]: bytes identical (sha256 d03be5b4d178 / d03be5b4d178); 825 values of the original, 0 differ in the copy; still.amp 0.03811074189560855 / 0.03811074189560855
+-- lossless frames for steps, export and first: decoded from the two raw exports (stand-in: the real ones are gone)
+-- steps1429.py / steps1622.py
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1429/steps1429.py rows /home/smarton/fasth3/data/t1622/selfcheck/a/steps.json /home/smarton/fasth3/data/t1622/selfcheck/in/flashld1-ex4s-n243-f6-e-s44.yuv /home/smarton/fasth3/data/t1622/selfcheck/in/flashlb1-ex4s-n243-f6-e-s44.yuv /home/smarton/fasth3/data/t1444/frames/ex4-first.png /home/smarton/fasth3/data/t1444/frames/ex4-last.png
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/steps1622.py rows /home/smarton/fasth3/data/t1622/selfcheck/b/steps.json /home/smarton/fasth3/data/t1622/selfcheck/in/flashld1-ex4s-n243-f6-e-s44.yuv /home/smarton/fasth3/data/t1622/selfcheck/in/flashlb1-ex4s-n243-f6-e-s44.yuv /home/smarton/fasth3/data/t1444/frames/ex4-first.png /home/smarton/fasth3/data/t1444/frames/ex4-last.png
+$ env CANVAS=1344x768 tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/steps1622.py rows /home/smarton/fasth3/data/t1622/selfcheck/c/steps.json /home/smarton/fasth3/data/t1622/selfcheck/in/flashld1-ex4s-n243-f6-e-s44.yuv /home/smarton/fasth3/data/t1622/selfcheck/in/flashlb1-ex4s-n243-f6-e-s44.yuv /home/smarton/fasth3/data/t1444/frames/ex4-first.png /home/smarton/fasth3/data/t1444/frames/ex4-last.png
+PASS steps (defaults) [json]: bytes identical (sha256 55c3f5ab639e / 55c3f5ab639e); 45 values of the original, 0 differ in the copy; psnr_first_vs_start_picture 36.48 / 36.48; psnr_last_vs_last_picture 34.3 / 34.3; pcc_vs_S 0.9655 / 0.9655
+PASS steps (CANVAS) [json]: bytes identical (sha256 55c3f5ab639e / 55c3f5ab639e); 45 values of the original, 0 differ in the copy; psnr_first_vs_start_picture 36.48 / 36.48
+-- measure1345.py export / export1622.py export
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1345/measure1345.py export /home/smarton/fasth3/data/t1622/selfcheck/in/flashld1-ex4s-n243-f6-e-s44.yuv /home/smarton/fasth3/data/t1444/frames/ex4-first.png /home/smarton/fasth3/data/t1622/selfcheck/a/exp --arms raw
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/export1622.py export /home/smarton/fasth3/data/t1622/selfcheck/in/flashld1-ex4s-n243-f6-e-s44.yuv /home/smarton/fasth3/data/t1444/frames/ex4-first.png /home/smarton/fasth3/data/t1622/selfcheck/b/exp --arms raw
+$ env CANVAS=1344x768 tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/export1622.py export /home/smarton/fasth3/data/t1622/selfcheck/in/flashld1-ex4s-n243-f6-e-s44.yuv /home/smarton/fasth3/data/t1444/frames/ex4-first.png /home/smarton/fasth3/data/t1622/selfcheck/c/exp --arms raw
+PASS export (defaults) [bytes]: bytes identical (sha256 58ed9b193b6c / 58ed9b193b6c)
+PASS export (CANVAS) [bytes]: bytes identical (sha256 58ed9b193b6c / 58ed9b193b6c)
+-- qual1488.sh's first-pass code (its FIRST text, cut out of the script) / first1622.py first
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I /home/smarton/fasth3/data/t1622/selfcheck/in/first_orig.py /home/smarton/fasth3/data/t1622/selfcheck/in/out/flashld1/flashld1-ex4s-n243-f6-e-s44 /home/smarton/fasth3/data/t1622/selfcheck/in/out/flashlb1/flashlb1-ex4s-n243-f6-e-s44 > /home/smarton/fasth3/data/t1622/selfcheck/a/first.json
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/first1622.py first /home/smarton/fasth3/data/t1622/selfcheck/in/out/flashld1/flashld1-ex4s-n243-f6-e-s44 /home/smarton/fasth3/data/t1622/selfcheck/in/out/flashlb1/flashlb1-ex4s-n243-f6-e-s44 > /home/smarton/fasth3/data/t1622/selfcheck/b/first.json
+PASS first [subset]: bytes DIFFER (sha256 7e78da7de052 / 2e63d169baf7); 27 values of the original, 0 differ in the copy; the copy adds 6: ['dense.bucket', 'dense.buckets_seen', 'sparse.bucket', 'sparse.buckets_seen', 'size[0]', 'size[1]']; psnr_mean 28.76 / 28.76; pcc_latent 0.98751 / 0.98751; audio_cos 0.56529 / 0.56529; noise_equal True / True
+   (task 1474's record of this pair, from the real lossless frames: "frames": 243, "psnr_mean": 28.86, "psnr_min": 22.24, "psnr_min_at": 112, "pcc_latent": 0.98751, "audio_cos": 0.56529})
+-- first1622.py valid on this pair: must refuse it (task 1474's clip json has no bucket)
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1622/tools/first1622.py valid /home/smarton/fasth3/data/t1622/selfcheck/in/out/flashld1/flashld1-ex4s-n243-f6-e-s44 /home/smarton/fasth3/data/t1622/selfcheck/in/out/flashlb1/flashlb1-ex4s-n243-f6-e-s44 82688 77824 1344x768 > /home/smarton/fasth3/data/t1622/selfcheck/b/valid.txt
+PASS valid (refusal): exit 3 (3 = not valid); 2 NOT VALID lines, the first: NOT VALID: OFF: rung (bucket) is None, not 82688
+
+PART 1 done 2026-12-09 09:17:15 UTC: 20 PASS, 0 FAIL
+
+================================================================================================================
+VALID-ARM STOP, 2026-12-09 09:13:38 UTC: qual1622.sh fl10-1536x672 on the made-up 1536x672 pair with one thing wrong in ON's clip json
+PASS stop on wrong rung: exit 4 (4 = stopped as not valid), table written: no
+    NOT VALID: ON: rung (bucket) is 82688, not 77824
+    2026-12-09 01:13:39 STOP: the pair of cell fl10-1536x672 is not valid (rule A2: ON must show rung 77824, OFF rung 82688, the start-noise sha256 equal, the frames 1536x672): no row is measured. See the NOT VALID lines above; log/valid.err.
+PASS stop on wrong noise: exit 4 (4 = stopped as not valid), table written: no
+    NOT VALID: start-noise sha256 differ or are missing: OFF {"video": "abababababababababababababababababababababababababababababababab", "audio": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"} ON {"video": "ffababababababababababababababababababababababababababababababab", "audio"
+    2026-12-09 01:13:39 STOP: the pair of cell fl10-1536x672 is not valid (rule A2: ON must show rung 77824, OFF rung 82688, the start-noise sha256 equal, the frames 1536x672): no row is measured. See the NOT VALID lines above; log/valid.err.
+
+================================================================================================================
+SYNTHETIC 1536x672, 2026-12-09 09:05:20 UTC: qual1622.sh fl10-1536x672 end to end on a made-up pair under /home/smarton/fasth3/data/t1622/selfcheck/syn/
+$ env QUAL1622_OUT=/home/smarton/fasth3/data/t1622/selfcheck/syn/out QUAL1622_POST=/home/smarton/fasth3/data/t1622/selfcheck/syn/post QUAL1622_PRIV=/home/smarton/fasth3/data/t1622/selfcheck/syn/priv QUAL1622_BOX=synthetic-no-box QUAL1622_COMMIT=synthetic bash tt-project/t1622/qual1622.sh fl10-1536x672
+exit 0 after 19 s; its log lines:
+    2026-12-09 01:00:53 qual start: cell fl10-1536x672, ON flashon-t1622-fl10-1536x672 against OFF flashoff-t1622-fl10-1536x672, clip ex4s-z1536x672-n243-f6-e-s44
+    2026-12-09 01:00:53 windows 1536x672: text 1314,262,219,219 leaves 0,236,219,219 fur 114,274,366,274 sign 1314,262,219,219 | crisp eyes 354,348,160,80 quill 286,272,229,82 head 114,274,366,274 | crops quills 274,217,274,103 eyes 320,286,206,103 chest 320,4
+    2026-12-09 01:00:53 valid: OFF rung 82688, ON rung 77824, start noise equal, frames 1536x672
+    2026-12-09 01:00:54 ok first ex4s-z1536x672-n243-f6-e-s44.json 1s
+    2026-12-09 01:00:59 ok steps flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44.json 5s
+    2026-12-09 01:01:04 ok steps flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44.json 5s
+    2026-12-09 01:01:12 ok export flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44 8s
+    2026-12-09 01:01:22 ok export flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44 6s
+    2026-12-09 01:01:30 ok pulse flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44.jsonl 4s
+    2026-12-09 01:02:07 ok method flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.json 37s
+    2026-12-09 01:02:09 ok cadence flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.txt 2s
+    2026-12-09 01:02:12 ok pf-fur flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.txt 3s
+    2026-12-09 01:02:14 ok pf-fur-a9 flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.txt 2s
+    2026-12-09 01:02:18 ok bands flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.txt 4s
+    2026-12-09 01:02:19 ok dark flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.txt 1s
+    2026-12-09 01:02:21 ok bgkept flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.json 2s
+    2026-12-09 01:02:24 ok pulse flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44.jsonl 3s
+    2026-12-09 01:02:45 ok method flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.json 21s
+    2026-12-09 01:02:46 ok cadence flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.txt 1s
+    2026-12-09 01:02:48 ok pf-fur flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.txt 2s
+    2026-12-09 01:02:49 ok pf-fur-a9 flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.txt 1s
+    2026-12-09 01:02:52 ok bands flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.txt 3s
+    2026-12-09 01:02:53 ok dark flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.txt 1s
+    2026-12-09 01:02:55 ok bgkept flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.json 2s
+    2026-12-09 01:03:32 ok crisp ex4s-z1536x672-n243-f6-e-s44.jsonl 37s
+    2026-12-09 01:03:44 ok bg ex4s-z1536x672-n243-f6-e-s44.jsonl 12s
+    2026-12-09 01:03:44 ok rawcopy flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.mp4 0s
+    2026-12-09 01:03:50 ok stack flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw-over-diff.mp4 6s
+    2026-12-09 01:03:51 ok rawcopy flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.mp4 1s
+    2026-12-09 01:03:56 ok stack flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw-over-diff.mp4 5s
+    2026-12-09 01:04:07 ok sbs fl10-1536x672-off-on.mp4 10s
+    2026-12-09 01:04:07 FAILED onoff fl10-1536x672-on-minus-off.mp4
+    2026-12-09 01:04:10 ok crops fl10-1536x672-crops-quills.png 3s
+    2026-12-09 01:04:13 ok crops fl10-1536x672-crops-eyes.png 3s
+    2026-12-09 01:04:17 ok crops fl10-1536x672-crops-chest.png 4s
+    2026-12-09 01:04:17 measured fl10-1536x672
+    2026-12-09 01:04:17 table: /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/QUAL-fl10-1536x672.txt
+    2026-12-09 01:04:17 qual done: fl10-1536x672, fail=1
+    2026-12-09 01:05:20 qual start: cell fl10-1536x672, ON flashon-t1622-fl10-1536x672 against OFF flashoff-t1622-fl10-1536x672, clip ex4s-z1536x672-n243-f6-e-s44
+    2026-12-09 01:05:20 windows 1536x672: text 1314,262,219,219 leaves 0,236,219,219 fur 114,274,366,274 sign 1314,262,219,219 | crisp eyes 354,348,160,80 quill 286,272,229,82 head 114,274,366,274 | crops quills 274,217,274,103 eyes 320,286,206,103 chest 320,4
+    2026-12-09 01:05:20 valid: OFF rung 82688, ON rung 77824, start noise equal, frames 1536x672
+    2026-12-09 01:05:39 ok onoff fl10-1536x672-on-minus-off.mp4 11s
+    2026-12-09 01:05:39 measured fl10-1536x672
+    2026-12-09 01:05:39 table: /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/QUAL-fl10-1536x672.txt
+    2026-12-09 01:05:39 qual done: fl10-1536x672, fail=0
+its table /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/QUAL-fl10-1536x672.txt:
+    QUAL rows, task 1622, cell fl10-1536x672: HyperFlow Flash first + last, table floor ON against OFF from the same start noise, seed 44, 1536x672, ex4s-z1536x672-n243-f6-e-s44. Written 2026-12-09 01:05 PST by tt-project/t1622/qual1622.sh.
+    ON  flashon-t1622-fl10-1536x672: job selfcheck, tree synthetic-no, rung (bucket) 77824, buckets_seen [77824], forwards 6, sol_schedule None, vsa None, dynamic_length None, host blx04 (synthetic)
+    OFF flashoff-t1622-fl10-1536x672: job selfcheck, tree synthetic-no, rung (bucket) 82688, buckets_seen [82688], forwards 6, sol_schedule None, vsa None, dynamic_length None, host blx04 (synthetic)
+    Box synthetic-no-box, build serve commit synthetic (rule A2). Render date of each arm: /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/<clip>-raw.txt.
+    Rule: /home/smarton/fasth3/tt-metal/tt-project/t1622/RULE-add-1622.txt (A4: lines 1-7 and 9 of part B with OFF in the place of 'served', on seed 44 alone; A6: the background rows).
+    Columns: OFF, ON, ON minus OFF, the rule's line, verdict. Every judged row is ONE SEED (44), where task 1488 judged a three-seed mean (rule A4).
+    TOLERATED MISS = outside its line by no more than the spread of rule A7 (measured at 1344x768 on three-seed means, carried over, not measured at this canvas); told with its numbers, never a hold.
+    n/a = not computed, the reason at the end of its row. First-pass rows decide nothing alone (rule A11): their value stands in the ON column (ON against OFF).
+    Pictures (rule A3): the fitted PNGs ex4-first-z1536x672.png / ex4-last-z1536x672.png. Windows (rule A5, canvas pixels): text 1314,262,219,219 leaves 0,236,219,219 fur 114,274,366,274 sign 1314,262,219,219 | crisp eyes 354,348,160,80 quill 286,272,229,82 head 114,274,366,274 | crops quills 274,217,274,103 eyes 320,286,206,103
+    Line 4's box: the judged rows read rule A5 fur box in canvas pixels (tools/perframe1622.py, BOXPX); the 'beside' rows read perframe.py as rule A9 writes it (BOX=100,313,320,313 in 1344x768 units, MARGIN=16). See tools/SELFCHECK.txt.
+    The crops and difference videos are opened first (rule A9): a number is quoted only after they show the same thing.
+    Tool outputs and log: /home/smarton/fasth3/data/t1622/selfcheck/syn/post/fl10-1536x672/ (log/qual.log)
+    
+    == fl10-1536x672: ex4s-z1536x672-n243-f6-e-s44
+    row (tool)                                             OFF            ON    ON - OFF  line                                         verdict
+    valid: rung (clip json bucket)                       82688         77824              OFF 82688, ON 77824 (rule A2)                HOLD
+    valid: start noise sha256 (video, 12)         abababababab  abababababab              equal, else the pair is no row               HOLD
+    first pass: luma PSNR dB (min)                              35.53 (35.0)              posted, decides nothing (rule A11)           -
+    first pass: PCC denoised latent                                   0.9902              posted, decides nothing (rule A11)           -
+    first pass: PCC frames (steps1622)                  1.0000        0.9946     -0.0054  posted (ON against OFF; OFF against itself)  -
+    first pass: audio cosine                                          0.9901              posted, decides nothing (rule A11)           -
+    1 FLICKER static_text (method)                       1.954         1.898      -0.056  ON <= 1.03 x OFF                             HOLD (one seed)
+    1 FLICKER static_leaves (method)                     2.185         2.371      +0.186  ON <= 1.03 x OFF                             MISS (one seed)   [outside the line by 0.1204; the 10 s spread carried over from 1344x768 is 0.004 (rule A7)]
+    2 PULSE still amp (pulse)                          -0.0008       -0.0009     -0.0001  ON not higher than OFF                       HOLD (one seed)
+    2 beside: pulse amp, fur window                    -0.2016       -0.2056     -0.0041  posted, no threshold                         -
+    2 beside: pulse amp, sign window                   -0.0064       -0.0083     -0.0020  posted, no threshold                         -
+    3 HELD FRAMES % (cadence)                              0.0           0.0        +0.0  ON not higher than OFF                       HOLD (one seed)
+    4 FUR DETAIL frame 8 (perframe)                       3.10          3.51       +0.41  ON not lower than OFF by 0.10 or more        HOLD (one seed)
+    4 FUR DETAIL frame 24 (perframe)                      3.34          3.72       +0.38  ON not lower than OFF by 0.10 or more        HOLD (one seed)
+    4 FUR DETAIL frame 120 (perframe)                     3.49          3.80       +0.31  ON not lower than OFF by 0.10 or more        HOLD (one seed)
+    4 beside: fur detail f8, the other box                3.11          3.52       +0.41  posted (see 'Line 4's box' above)            -
+    4 beside: fur detail f24, the other box               3.34          3.73       +0.39  posted (see 'Line 4's box' above)            -
+    4 beside: fur detail f120, the other box              3.49          3.82       +0.33  posted (see 'Line 4's box' above)            -
+    4 beside: hair scale (bands finest) f8                1.82          1.87       +0.05  posted: whole frame, 1.00 = start picture    -
+    4 beside: hair scale (bands finest) f24               1.89          1.95       +0.06  posted: whole frame, 1.00 = start picture    -
+    4 beside: hair scale (bands finest) f120              1.93          1.98       +0.05  posted: whole frame, 1.00 = start picture    -
+    4 beside: edge scale (bands mid) f8                   1.02          1.02       +0.00  posted: whole frame, 1.00 = start picture    -
+    4 beside: edge scale (bands mid) f24                  1.03          1.03       +0.00  posted: whole frame, 1.00 = start picture    -
+    4 beside: edge scale (bands mid) f120                 1.03          1.03       +0.00  posted: whole frame, 1.00 = start picture    -
+    5 THIN LINES eyes (crisp c, all)                     1.001         1.000      -0.001  ON not lower than OFF by 0.10 or more        HOLD (one seed)
+    5 beside: quill (crisp c, all)                       0.999         1.000      +0.000  posted, no threshold                         -
+    5 beside: head (crisp c, all)                        1.003         1.003      -0.000  posted, no threshold                         -
+    6 LUMA mean Y frame 0 (dark)                         131.4         131.4        +0.0  ON within 1.0 grey level of OFF              HOLD (one seed)
+    6 LUMA mean Y frame 8 (dark)                         131.6         131.4        -0.2  ON within 1.0 grey level of OFF              HOLD (one seed)
+    6 LUMA mean Y frame 24 (dark)                        131.6         131.5        -0.1  ON within 1.0 grey level of OFF              HOLD (one seed)
+    6 LUMA mean Y frame 120 (dark)                       131.6         131.5        -0.1  ON within 1.0 grey level of OFF              HOLD (one seed)
+    6 beside: mean Y frame 120 minus frame 0               0.2           0.1        -0.1  posted for both arms (rule A8: darkening)    -
+    7 LAST FRAME vs last picture dB                      59.16         59.16       +0.00  ON not over 1.0 dB under OFF                 HOLD (one seed)
+    7 frame 0 vs start picture dB                        59.26         59.26       +0.00  ON not over 1.0 dB under OFF                 HOLD (one seed)
+    BACKGROUND kept_min (bgkept)                         0.777         0.777      +0.000  ON not lower than OFF by over 0.02 (A6)      HOLD (one seed)
+    BACKGROUND kept_50 (bgkept)                          1.000         1.000      +0.000  ON at most 0.01 lower than OFF (A6)          HOLD (one seed)
+    BACKGROUND kept_100 (bgkept)                         0.777         0.777      +0.000  ON at most 0.01 lower than OFF (A6)          HOLD (one seed)
+    BACKGROUND ratio_own (bgstab)                                      0.990              ratio_own <= 1.10 (rule A6)                  HOLD (one seed)
+      beside: swim px a frame (own mask)                 0.019         0.019      -0.000  posted, no threshold                         -
+      beside: camera px a frame                           0.01          0.00       -0.00  posted, no threshold                         -
+      beside: static_frac                                0.923         0.923      +0.000  posted, no threshold                         -
+    9 NO NEW ARTIFACT BY EYE: n/a [by eye: the clips, difference videos and crops named at the end; no number]
+    
+    Not in this table: VBench (rule A10, fasth3-score only), the audio listen row, the timing line. A cell that swims in the difference video does not hold (rule A6), whatever the rows say.
+    
+    For looking (raw export = x264 veryfast crf 17 mbtree=0 from the lossless frames, no filter; difference video = frame minus the frame before, absolute, x8, directly under the colour video; off-on = OFF left, ON right; on-minus-off = |ON - OFF| x8; crop sheets 2x, frames 8 / 24 / 120, rows start picture / OFF / ON):
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.mp4
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw-over-diff.mp4
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.txt
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.mp4
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw-over-diff.mp4
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.txt
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/fl10-1536x672-off-on.mp4
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/fl10-1536x672-on-minus-off.mp4
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/fl10-1536x672-crops-quills.png
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/fl10-1536x672-crops-eyes.png
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/fl10-1536x672-crops-chest.png
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/post/fl10-1536x672/bgviz/ex4s-z1536x672-n243-f6-e-s44.mask.jpg
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/post/fl10-1536x672/bgviz/ex4s-z1536x672-n243-f6-e-s44.swim.jpg
+look files (width,height,frames):
+    fl10-1536x672-off-on.mp4: 1280,616,243
+    fl10-1536x672-on-minus-off.mp4: 1536,672,243
+    flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.mp4: 1536,672,243
+    flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw-over-diff.mp4: 1536,1400,243
+    flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw.mp4: 1536,672,243
+    flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw-over-diff.mp4: 1536,1400,243
+$ tt-project/harness/bin/fasth3-cpu ffmpeg -v error -y -threads 4 -i /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44-raw-over-diff.mp4 -vf select=eq(n\,0)+eq(n\,1)+eq(n\,241)+eq(n\,242) -vsync 0 /home/smarton/fasth3/data/t1622/selfcheck/syn/chk/1536x672-%d.png
+    stack frame 0: 1536x1400, mean of the difference half (the lowest 672 rows) 0.0, of the colour half 133.1
+    stack frame 1: 1536x1400, mean of the difference half (the lowest 672 rows) 26.9, of the colour half 133.1
+    stack frame 241: 1536x1400, mean of the difference half (the lowest 672 rows) 39.1, of the colour half 133.2
+    stack frame 242: 1536x1400, mean of the difference half (the lowest 672 rows) 87.7, of the colour half 132.3
+control: the original steps1429.py (1344x768 fixed) on the same 1536x672 frames:
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1429/steps1429.py rows /home/smarton/fasth3/data/t1622/selfcheck/syn/chk/steps-orig-1536x672.json /home/smarton/fasth3/data/t1622/selfcheck/syn/post/fl10-1536x672/fr/flashoff-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44.yuv /home/smarton/fasth3/data/t1622/selfcheck/syn/post/fl10-1536x672/fr/flashon-t1622-fl10-1536x672-ex4s-z1536x672-n243-f6-e-s44.yuv /home/smarton/fasth3/data/t1622/frames/ex4-first-z1536x672.png /home/smarton/fasth3/data/t1622/frames/ex4-last-z1536x672.png
+    exit 0; original: "psnr_first_vs_start_picture": 13.3, "psnr_last_vs_last_picture": 13.21
+    copy with CANVAS=1536x672: "psnr_first_vs_start_picture": 59.26, "psnr_last_vs_last_picture": 59.16
+SYNTHETIC 1536x672 done 2026-12-09 09:06:24 UTC
+
+================================================================================================================
+SYNTHETIC 768x1344, 2026-12-09 09:12:36 UTC: qual1622.sh fl10-768x1344 end to end on a made-up pair under /home/smarton/fasth3/data/t1622/selfcheck/syn/
+$ env QUAL1622_OUT=/home/smarton/fasth3/data/t1622/selfcheck/syn/out QUAL1622_POST=/home/smarton/fasth3/data/t1622/selfcheck/syn/post QUAL1622_PRIV=/home/smarton/fasth3/data/t1622/selfcheck/syn/priv QUAL1622_BOX=synthetic-no-box QUAL1622_COMMIT=synthetic bash tt-project/t1622/qual1622.sh fl10-768x1344
+exit 0 after 9 s; its log lines:
+    2026-12-09 01:06:29 qual start: cell fl10-768x1344, ON flashon-t1622-fl10-768x1344 against OFF flashoff-t1622-fl10-768x1344, clip ex4s-z768x1344-n243-f6-e-s44
+    2026-12-09 01:06:29 windows 768x1344: text 288,136,288,288 leaves 0,480,160,160 fur 7,577,560,420 sign 288,136,288,288 | crisp eyes 374,691,245,122 quill 270,574,350,126 head 7,577,560,420 | crops quills 252,490,420,158 eyes 322,595,315,158 chest 322,840,3
+    2026-12-09 01:06:30 valid: OFF rung 82688, ON rung 77824, start noise equal, frames 768x1344
+    2026-12-09 01:06:30 ok first ex4s-z768x1344-n243-f6-e-s44.json 0s
+    2026-12-09 01:06:35 ok steps flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44.json 5s
+    2026-12-09 01:06:40 ok steps flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44.json 5s
+    2026-12-09 01:06:48 ok export flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44 8s
+    2026-12-09 01:06:57 ok export flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44 5s
+    2026-12-09 01:07:04 ok pulse flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44.jsonl 3s
+    2026-12-09 01:07:29 ok method flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.json 25s
+    2026-12-09 01:07:31 ok cadence flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.txt 2s
+    2026-12-09 01:07:33 ok pf-fur flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.txt 2s
+    2026-12-09 01:07:35 ok pf-fur-a9 flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.txt 2s
+    2026-12-09 01:07:37 ok bands flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.txt 2s
+    2026-12-09 01:07:39 ok dark flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.txt 2s
+    2026-12-09 01:07:41 ok bgkept flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.json 2s
+    2026-12-09 01:07:43 ok pulse flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44.jsonl 2s
+    2026-12-09 01:07:49 ok method flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.json 6s
+    2026-12-09 01:07:51 ok cadence flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.txt 2s
+    2026-12-09 01:07:53 ok pf-fur flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.txt 2s
+    2026-12-09 01:07:55 ok pf-fur-a9 flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.txt 2s
+    2026-12-09 01:07:57 ok bands flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.txt 2s
+    2026-12-09 01:07:59 ok dark flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.txt 2s
+    2026-12-09 01:08:01 ok bgkept flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.json 2s
+    2026-12-09 01:09:15 ok crisp ex4s-z768x1344-n243-f6-e-s44.jsonl 74s
+    2026-12-09 01:09:56 ok bg ex4s-z768x1344-n243-f6-e-s44.jsonl 41s
+    2026-12-09 01:09:56 ok rawcopy flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.mp4 0s
+    2026-12-09 01:10:02 ok stack flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw-over-diff.mp4 6s
+    2026-12-09 01:10:02 ok rawcopy flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.mp4 0s
+    2026-12-09 01:10:08 ok stack flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw-over-diff.mp4 6s
+    2026-12-09 01:10:23 ok sbs fl10-768x1344-off-on.mp4 14s
+    2026-12-09 01:10:31 ok onoff fl10-768x1344-on-minus-off.mp4 8s
+    2026-12-09 01:10:35 ok crops fl10-768x1344-crops-quills.png 4s
+    2026-12-09 01:10:38 ok crops fl10-768x1344-crops-eyes.png 3s
+    2026-12-09 01:10:42 ok crops fl10-768x1344-crops-chest.png 4s
+    2026-12-09 01:10:42 measured fl10-768x1344
+    2026-12-09 01:10:42 table: /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/QUAL-fl10-768x1344.txt
+    2026-12-09 01:10:42 qual done: fl10-768x1344, fail=0
+    2026-12-09 01:12:36 qual start: cell fl10-768x1344, ON flashon-t1622-fl10-768x1344 against OFF flashoff-t1622-fl10-768x1344, clip ex4s-z768x1344-n243-f6-e-s44
+    2026-12-09 01:12:36 windows 768x1344: text 288,136,288,288 leaves 0,480,160,160 fur 7,577,560,420 sign 288,136,288,288 | crisp eyes 374,691,245,122 quill 270,574,350,126 head 7,577,560,420 | crops quills 252,490,420,158 eyes 322,595,315,158 chest 322,840,3
+    2026-12-09 01:12:36 valid: OFF rung 82688, ON rung 77824, start noise equal, frames 768x1344
+    2026-12-09 01:12:44 measured fl10-768x1344
+    2026-12-09 01:12:45 table: /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/QUAL-fl10-768x1344.txt
+    2026-12-09 01:12:45 qual done: fl10-768x1344, fail=0
+its table /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/QUAL-fl10-768x1344.txt:
+    QUAL rows, task 1622, cell fl10-768x1344: HyperFlow Flash first + last, table floor ON against OFF from the same start noise, seed 44, 768x1344, ex4s-z768x1344-n243-f6-e-s44. Written 2026-12-09 01:12 PST by tt-project/t1622/qual1622.sh.
+    ON  flashon-t1622-fl10-768x1344: job selfcheck, tree synthetic-no, rung (bucket) 77824, buckets_seen [77824], forwards 6, sol_schedule None, vsa None, dynamic_length None, host blx04 (synthetic)
+    OFF flashoff-t1622-fl10-768x1344: job selfcheck, tree synthetic-no, rung (bucket) 82688, buckets_seen [82688], forwards 6, sol_schedule None, vsa None, dynamic_length None, host blx04 (synthetic)
+    Box synthetic-no-box, build serve commit synthetic (rule A2). Render date of each arm: /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/<clip>-raw.txt.
+    Rule: /home/smarton/fasth3/tt-metal/tt-project/t1622/RULE-add-1622.txt (A4: lines 1-7 and 9 of part B with OFF in the place of 'served', on seed 44 alone; A6: the background rows).
+    Columns: OFF, ON, ON minus OFF, the rule's line, verdict. Every judged row is ONE SEED (44), where task 1488 judged a three-seed mean (rule A4).
+    TOLERATED MISS = outside its line by no more than the spread of rule A7 (measured at 1344x768 on three-seed means, carried over, not measured at this canvas); told with its numbers, never a hold.
+    n/a = not computed, the reason at the end of its row. First-pass rows decide nothing alone (rule A11): their value stands in the ON column (ON against OFF).
+    Pictures (rule A3): the fitted PNGs ex4-first-z768x1344.png / ex4-last-z768x1344.png. Windows (rule A5, canvas pixels): text 288,136,288,288 leaves 0,480,160,160 fur 7,577,560,420 sign 288,136,288,288 | crisp eyes 374,691,245,122 quill 270,574,350,126 head 7,577,560,420 | crops quills 252,490,420,158 eyes 322,595,315,158 che
+    Line 4's box: the judged rows read rule A5 fur box in canvas pixels (tools/perframe1622.py, BOXPX); the 'beside' rows read perframe.py as rule A9 writes it (BOX=12,330,980,240 in 1344x768 units, MARGIN=16). See tools/SELFCHECK.txt.
+    The crops and difference videos are opened first (rule A9): a number is quoted only after they show the same thing.
+    Tool outputs and log: /home/smarton/fasth3/data/t1622/selfcheck/syn/post/fl10-768x1344/ (log/qual.log)
+    
+    == fl10-768x1344: ex4s-z768x1344-n243-f6-e-s44
+    row (tool)                                             OFF            ON    ON - OFF  line                                         verdict
+    valid: rung (clip json bucket)                       82688         77824              OFF 82688, ON 77824 (rule A2)                HOLD
+    valid: start noise sha256 (video, 12)         abababababab  abababababab              equal, else the pair is no row               HOLD
+    first pass: luma PSNR dB (min)                              35.59 (35.0)              posted, decides nothing (rule A11)           -
+    first pass: PCC denoised latent                                   0.9902              posted, decides nothing (rule A11)           -
+    first pass: PCC frames (steps1622)                  1.0000        0.9938     -0.0062  posted (ON against OFF; OFF against itself)  -
+    first pass: audio cosine                                          0.9901              posted, decides nothing (rule A11)           -
+    1 FLICKER static_text (method)                       2.385         2.497      +0.112  ON <= 1.03 x OFF                             MISS (one seed)   [outside the line by 0.0404; the 10 s spread carried over from 1344x768 is 0.001 (rule A7)]
+    1 FLICKER static_leaves (method)                     2.491         2.686      +0.195  ON <= 1.03 x OFF                             MISS (one seed)   [outside the line by 0.1203; the 10 s spread carried over from 1344x768 is 0.004 (rule A7)]
+    2 PULSE still amp (pulse)                           0.0017        0.0008     -0.0009  ON not higher than OFF                       HOLD (one seed)
+    2 beside: pulse amp, fur window                    -0.2030       -0.2013     +0.0018  posted, no threshold                         -
+    2 beside: pulse amp, sign window                    0.0001       -0.0050     -0.0051  posted, no threshold                         -
+    3 HELD FRAMES % (cadence)                              0.0           0.0        +0.0  ON not higher than OFF                       HOLD (one seed)
+    4 FUR DETAIL frame 8 (perframe)                      11.03         12.69       +1.66  ON not lower than OFF by 0.10 or more        HOLD (one seed)
+    4 FUR DETAIL frame 24 (perframe)                     11.65         13.05       +1.40  ON not lower than OFF by 0.10 or more        HOLD (one seed)
+    4 FUR DETAIL frame 120 (perframe)                    11.68         13.02       +1.34  ON not lower than OFF by 0.10 or more        HOLD (one seed)
+    4 beside: fur detail f8, the other box                 n/a           n/a         n/a  posted (see 'Line 4's box' above)            -   [n/a: perframe prints nan: this box starts inside the 16 px margin at this canvas (empty window)]
+    4 beside: fur detail f24, the other box                n/a           n/a         n/a  posted (see 'Line 4's box' above)            -   [n/a: perframe prints nan: this box starts inside the 16 px margin at this canvas (empty window)]
+    4 beside: fur detail f120, the other box               n/a           n/a         n/a  posted (see 'Line 4's box' above)            -   [n/a: perframe prints nan: this box starts inside the 16 px margin at this canvas (empty window)]
+    4 beside: hair scale (bands finest) f8                3.61          3.92       +0.31  posted: whole frame, 1.00 = start picture    -
+    4 beside: hair scale (bands finest) f24               3.71          4.00       +0.29  posted: whole frame, 1.00 = start picture    -
+    4 beside: hair scale (bands finest) f120              3.73          4.02       +0.29  posted: whole frame, 1.00 = start picture    -
+    4 beside: edge scale (bands mid) f8                   1.09          1.09       +0.00  posted: whole frame, 1.00 = start picture    -
+    4 beside: edge scale (bands mid) f24                  1.09          1.10       +0.01  posted: whole frame, 1.00 = start picture    -
+    4 beside: edge scale (bands mid) f120                 1.09          1.10       +0.01  posted: whole frame, 1.00 = start picture    -
+    5 THIN LINES eyes (crisp c, all)                     1.016         1.015      -0.002  ON not lower than OFF by 0.10 or more        HOLD (one seed)
+    5 beside: quill (crisp c, all)                       1.000         1.001      +0.000  posted, no threshold                         -
+    5 beside: head (crisp c, all)                        1.018         1.018      +0.001  posted, no threshold                         -
+    6 LUMA mean Y frame 0 (dark)                         126.4         126.4        +0.0  ON within 1.0 grey level of OFF              HOLD (one seed)
+    6 LUMA mean Y frame 8 (dark)                         126.5         126.4        -0.1  ON within 1.0 grey level of OFF              HOLD (one seed)
+    6 LUMA mean Y frame 24 (dark)                        126.5         126.4        -0.1  ON within 1.0 grey level of OFF              HOLD (one seed)
+    6 LUMA mean Y frame 120 (dark)                       126.5         126.4        -0.1  ON within 1.0 grey level of OFF              HOLD (one seed)
+    6 beside: mean Y frame 120 minus frame 0               0.1           0.0        -0.1  posted for both arms (rule A8: darkening)    -
+    7 LAST FRAME vs last picture dB                      59.17         59.17       +0.00  ON not over 1.0 dB under OFF                 HOLD (one seed)
+    7 frame 0 vs start picture dB                        59.26         59.26       +0.00  ON not over 1.0 dB under OFF                 HOLD (one seed)
+    BACKGROUND kept_min (bgkept)                         0.991         0.991      +0.000  ON not lower than OFF by over 0.02 (A6)      HOLD (one seed)
+    BACKGROUND kept_50 (bgkept)                          0.999         0.999      +0.000  ON at most 0.01 lower than OFF (A6)          HOLD (one seed)
+    BACKGROUND kept_100 (bgkept)                         0.991         0.991      +0.000  ON at most 0.01 lower than OFF (A6)          HOLD (one seed)
+    BACKGROUND ratio_own (bgstab)                                      1.007              ratio_own <= 1.10 (rule A6)                  HOLD (one seed)
+      beside: swim px a frame (own mask)                 0.054         0.054      +0.000  posted, no threshold                         -
+      beside: camera px a frame                           0.01          0.01       +0.00  posted, no threshold                         -
+      beside: static_frac                                0.963         0.963      +0.000  posted, no threshold                         -
+    9 NO NEW ARTIFACT BY EYE: n/a [by eye: the clips, difference videos and crops named at the end; no number]
+    
+    Not in this table: VBench (rule A10, fasth3-score only), the audio listen row, the timing line. A cell that swims in the difference video does not hold (rule A6), whatever the rows say.
+    
+    For looking (raw export = x264 veryfast crf 17 mbtree=0 from the lossless frames, no filter; difference video = frame minus the frame before, absolute, x8, directly under the colour video; off-on = OFF left, ON right; on-minus-off = |ON - OFF| x8; crop sheets 2x, frames 8 / 24 / 120, rows start picture / OFF / ON):
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.mp4
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw-over-diff.mp4
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.txt
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.mp4
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw-over-diff.mp4
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.txt
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/fl10-768x1344-off-on.mp4
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/fl10-768x1344-on-minus-off.mp4
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/fl10-768x1344-crops-quills.png
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/fl10-768x1344-crops-eyes.png
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/fl10-768x1344-crops-chest.png
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/post/fl10-768x1344/bgviz/ex4s-z768x1344-n243-f6-e-s44.mask.jpg
+    /home/smarton/fasth3/data/t1622/selfcheck/syn/post/fl10-768x1344/bgviz/ex4s-z768x1344-n243-f6-e-s44.swim.jpg
+look files (width,height,frames):
+    fl10-768x1344-off-on.mp4: 768,1400,243
+    fl10-768x1344-on-minus-off.mp4: 768,1344,243
+    flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.mp4: 768,1344,243
+    flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw-over-diff.mp4: 768,2744,243
+    flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw.mp4: 768,1344,243
+    flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw-over-diff.mp4: 768,2744,243
+$ tt-project/harness/bin/fasth3-cpu ffmpeg -v error -y -threads 4 -i /home/smarton/fasth3/data/t1622/selfcheck/syn/priv/flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44-raw-over-diff.mp4 -vf select=eq(n\,0)+eq(n\,1)+eq(n\,241)+eq(n\,242) -vsync 0 /home/smarton/fasth3/data/t1622/selfcheck/syn/chk/768x1344-%d.png
+    stack frame 0: 768x2744, mean of the difference half (the lowest 1344 rows) 0.0, of the colour half 127.2
+    stack frame 1: 768x2744, mean of the difference half (the lowest 1344 rows) 27.0, of the colour half 127.2
+    stack frame 241: 768x2744, mean of the difference half (the lowest 1344 rows) 39.2, of the colour half 127.3
+    stack frame 242: 768x2744, mean of the difference half (the lowest 1344 rows) 67.1, of the colour half 127.9
+control: the original steps1429.py (1344x768 fixed) on the same 768x1344 frames:
+$ tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1429/steps1429.py rows /home/smarton/fasth3/data/t1622/selfcheck/syn/chk/steps-orig-768x1344.json /home/smarton/fasth3/data/t1622/selfcheck/syn/post/fl10-768x1344/fr/flashoff-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44.yuv /home/smarton/fasth3/data/t1622/selfcheck/syn/post/fl10-768x1344/fr/flashon-t1622-fl10-768x1344-ex4s-z768x1344-n243-f6-e-s44.yuv /home/smarton/fasth3/data/t1622/frames/ex4-first-z768x1344.png /home/smarton/fasth3/data/t1622/frames/ex4-last-z768x1344.png
+    exit 0; original: "psnr_first_vs_start_picture": 13.45, "psnr_last_vs_last_picture": 13.11
+    copy with CANVAS=768x1344: "psnr_first_vs_start_picture": 59.26, "psnr_last_vs_last_picture": 59.17
+SYNTHETIC 768x1344 done 2026-12-09 09:13:38 UTC

@@ -1,0 +1,18 @@
+Task 1622, addendum to RULE-add-1622.txt, written 2026-12-09 04:25 EST, before any clip of this task was opened
+(the render chain had not had its first hold yet). RULE-add-1622.txt itself is unchanged.
+
+1. A9, the clip of the self-check. A9 names "one of task 1488's 1344x768 clips". Task 1488's clip folder
+   (/home/smarton/fasth3/data/t1488) is no longer on blx04. The self-check ran instead on task 1474's Flash pair
+   flashld1 / flashlb1 (1344x768, 243 frames, seed 44), read from its raw exports because its lossless frames are
+   gone too. Result: tt-project/t1622/tools/SELFCHECK.txt, part 1: 20 PASS, 0 FAIL (each copy gives the original's
+   numbers with the 1344x768 defaults).
+2. A9, perframe.py. With BOX=12,330,980,240 and MARGIN=16 at 768x1344 the original prints nan for every frame
+   (the box starts inside the margin), and at 1536x672 its BOX=100,313,320,313 reads a window one pixel off A5's.
+   The fur rows (line 4) are therefore judged on tools/perframe1622.py with A5's fur box in canvas pixels; A9's
+   call is shown beside it where it gives a number.
+3. A5, crisp head window at 768x1344: the tool reads it from x=16, not x=7 (its own margin). It feeds only a
+   "beside" row, no line.
+4. A4/A7, the wording of TOLERATED MISS as the table applies it: ON is outside its line by at most the A7 spread
+   of that row. A row with no A7 spread (bgkept at 15 s) has no tolerated miss.
+5. On a synthetic clip of each new canvas the original steps1429.py read frame 0 at 13.3 dB against the start
+   picture with exit 0, the copy at 59.26 dB: the copies are needed, as A9 expected.
