@@ -2540,7 +2540,7 @@ def test_off_grid_image_continuation_resumes_or_reruns():
         return outs
 
     # the image after the first engine chunk: the leading chunk holds no image token, but the row carries the request's
-    # image item -- it is held on the grid too (before, its continuation re-ran from 0)
+    # image item, so the chunk is held on the grid too
     ad.release_request(0)
     n0, img3 = len(backend.chunks), _mm_prompt(400, 200, 232, 3)  # (positions below 256: exact in the bf16 rows)
     run(img3, ((0, 150), (150, 300), (300, 400)), _items(200, 32, ident="img-h", fill=4.0), 2)
@@ -2567,6 +2567,47 @@ def test_off_grid_image_continuation_resumes_or_reruns():
     assert backend.chunks[n0:] == [(g, 0, 128, "none", False), (g, 128, 64, "last", False),
                                    (g, 192, 128, "none", False), (g, 320, 80, "last", True)]  # fmt: skip
     assert kv.state[g] == _ledger(img3, 200, 232) and ad.mm_stats["resumes"] == 9
+    del backend.prefill_resume_max
+    ad.release_request(0)
+    # a NEW request that _admit moves to another generator slot (the lowest free one): its hold is recorded under the
+    # slot it runs in -- the first chunk ends on the 64 grid at 192 (held at 128), so a lost record would continue a
+    # slot that holds 128 tokens at 192
+    txt = _prompt(60, 21)
+    ad.prefill_forward(_history([txt]), page_table=_table([_blocks(1, 60)], 1), kv_cache=kv, prompt_lens=[60],
+                       start_pos=[0], empty_slots=[0], sampling_params=_greedy(1))  # fmt: skip
+    free = sorted(set(range(B)) - {ad._alias[0]})
+    p = next(q for q in range(1, B) if ad._alias[q] != free[0])  # (a plugin slot whose alias is not the free one)
+    n0, r0 = len(backend.chunks), ad.mm_stats["restarts"]
+    run(img3, ((0, 192), (192, 300), (300, 400)), _items(200, 32, ident="img-h", fill=4.0), 2, slot=p)
+    g = ad._alias[p]
+    assert g == free[0] and backend.chunks[n0:] == [(g, 0, 128, "last", False), (g, 128, 128, "last", False),
+                                                    (g, 256, 128, "none", False), (g, 384, 16, "last", True)]  # fmt: skip
+    assert kv.state[g] == _ledger(img3, 200, 232) and ad.mm_stats["resumes"] == 11 and ad.mm_stats["restarts"] == r0
+    ad.release_request(p)
+    ad.release_request(0)
+    # one call of three rows -- a text prompt, an image chunk held whole (idle), an image chunk held at 256: the idle row
+    # stays out of the call (its head zeros), the others run with their part of the plan (the held row moves from index
+    # 2 to 1 in that call)
+    imb, imc = _mm_prompt(400, 100, 164, 5), _mm_prompt(400, 100, 164, 6)
+    kb, kc = _items(100, 64, ident="img-b2", fill=5.0), _items(100, 64, ident="img-c2", fill=6.0)
+    both = {k: kb[k] + kc[k] for k in kb}
+    ad.prefill_forward(_history([imb[:151], imc[:151]]), page_table=_table([_blocks(1, 150), _blocks(2, 150)], 2),
+                       kv_cache=kv, prompt_lens=[150, 150], start_pos=[0, 0], empty_slots=[1, 2], sampling_params=None,
+                       next_token_ids=torch.tensor([imb[150], imc[150]]), **both)  # fmt: skip
+    gb, gc = ad._alias[1], ad._alias[2]
+    txt2 = _prompt(60, 22)
+    three = {k: [None] + kb[k] + kc[k] for k in kb}
+    n0 = len(backend.chunks)
+    out = ad.prefill_forward(_history([txt2, imb[:171], imc[:301]]),
+                             page_table=_table([_blocks(3, 60), _blocks(1, 170), _blocks(2, 300)], 3), kv_cache=kv,
+                             prompt_lens=[60, 170, 300], start_pos=[0, 150, 150], empty_slots=[0, 1, 2],
+                             sampling_params=None, next_token_ids=torch.tensor([-1, imb[170], imc[300]]),
+                             **three)  # fmt: skip
+    ga = ad._alias[0]
+    assert backend.chunks[n0:] == [(ga, 0, 60, "last", False), (gc, 128, 128, "last", False)]  # (no chunk of gb)
+    assert tuple(out.shape) == (3, 1, VOCAB) and not bool(out[1].any()) and bool(out[0].any()) and bool(out[2].any())
+    assert kv.state[gb] == _ledger(imb[:128], 100, 128) and kv.state[gc] == _ledger(imc[:256], 100, 164)
+    assert ad._held == {gb: 170, gc: 300} and kv.state[ga] == txt2
 
 
 def test_failed_image_request_does_not_stop_the_batch_or_the_engine():

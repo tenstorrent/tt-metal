@@ -2057,10 +2057,11 @@ class GLM53StackForCausalLM:
         return out
 
     def _prefill_idle(self, plan: dict, tokens, page_table, kv_cache, enable_trace, prompt_lens, starts, slots,
-                      next_ids):  # fmt: skip
+                      next_ids, cuts=None):  # fmt: skip
         """_mm_plan's idle rows (an image request's whole intermediate chunk held: nothing on the grid past the slot's
-        length) stay out of the call: the other rows run as a call of their own with their part of the plan; the idle
-        rows' heads are zeros (an intermediate chunk's head is discarded: such a call is host-sampled)"""
+        length) stay out of the call: the other rows run as a call of their own with their part of the plan and of the
+        prefix cache's cuts (GLM53_STACK_PREFIX_CUT); the idle rows' heads are zeros (an intermediate chunk's head is
+        discarded: such a call is host-sampled)"""
         B = int(tokens.shape[0])
         keep = [i for i in range(B) if i not in plan["idle"]]
         out = None
@@ -2068,6 +2069,7 @@ class GLM53StackForCausalLM:
             m = {i: k for k, i in enumerate(keep)}
             part = dict(starts=[plan["starts"][i] for i in keep], ends=[plan["ends"][i] for i in keep],
                         held={m[i]: t for i, t in plan["held"].items() if i in m},
+                        hold_ends={m[i]: e for i, e in plan["hold_ends"].items() if i in m},
                         rows={m[i]: r for i, r in plan["rows"].items() if i in m},
                         failed={m[i] for i in plan["failed"] if i in m},
                         vision={m[i] for i in plan["vision"] if i in m}, idle=set())  # fmt: skip
@@ -2081,6 +2083,7 @@ class GLM53StackForCausalLM:
                 [slots[i] for i in keep],
                 None,
                 _mm_plan_given=part,
+                _cuts_given={m[i]: c for i, c in (cuts or {}).items() if i in m},
                 **({} if next_ids is None else {"next_token_ids": [next_ids[i] for i in keep]}),
             )
         full = torch.zeros(B, 1, int(out.shape[-1]) if out is not None else int(self.vocab_size))
@@ -2155,7 +2158,7 @@ class GLM53StackForCausalLM:
         # GLM53_STACK_PREFIX_CUT: no split -- the chunk runs whole and its pass writes the snapshot at P (plan's cuts)
         inner = bool(kwargs.pop("_exact_inner", False))
         given = kwargs.pop("_mm_plan_given", None)  # (_prefill_idle's call for the rows that run: the plan is made)
-        cuts = {}
+        cuts = kwargs.pop("_cuts_given", None) or {}  # (and the outer call's prefix-cache cuts for those rows)
         if self.prefix is not None and self.prefix.exact and not inner and given is None:
             # (the multimodal class: every call carries the image kwargs -- a text batch arrives with pixel_values=[None]
             # * B -- so only image requests' rows skip the split: the inner head-less call carries no image input,
@@ -2186,7 +2189,8 @@ class GLM53StackForCausalLM:
             )
         )
         if plan is not None and plan["idle"]:
-            return self._prefill_idle(plan, tokens, page_table, kv_cache, enable_trace, ends, starts, slots, next_ids)
+            return self._prefill_idle(plan, tokens, page_table, kv_cache, enable_trace, ends, starts, slots, next_ids,
+                                      cuts)  # fmt: skip
         gen_starts = starts if plan is None else plan["starts"]
         if plan is not None and plan["held"]:  # (the held rows' chunk ends and MTP-fill next tokens)
             ends = list(plan["ends"])
@@ -2215,6 +2219,9 @@ class GLM53StackForCausalLM:
         if self.spec:  # Stage 17: another slot's prefill would overwrite the step's candidate KDA rows -> leave first
             self._spec_stop(kv)
         gslots = self._admit(kv, slots, starts)  # (a re-run continuation keeps its slot: admitted at its own start)
+        if plan is not None:  # _mm_plan's held chunks: the end vLLM gave each, under the generator slot _admit chose
+            for i, e in plan["hold_ends"].items():
+                self._held[gslots[i]] = int(e)
         extra = {"mm_rows": plan["rows"]} if plan is not None and plan["rows"] else {}
         if self.prefix is not None:  # GLM53_STACK_PREFIX: attach confirmed hits, snapshot the on-grid chunk ends
             skip = plan["vision"] if plan is not None else ()  # image requests neither attach nor snapshot
@@ -3705,7 +3712,7 @@ def declare_multimodal_class(api=None):
             live = alive if self.prefix is not None else None
             b = self.gen._binding(self.kv_cache)
             vision = self._image_rows(tokens, ends, kwargs)
-            gen_starts, gen_ends, held, idle = list(starts), list(ends), {}, set()
+            gen_starts, gen_ends, held, idle, hold_ends = list(starts), list(ends), {}, set(), {}
             out, failed = {}, set()
             for i in range(int(tokens.shape[0])):
                 s, e = starts[i], ends[i]
@@ -3733,11 +3740,11 @@ def declare_multimodal_class(api=None):
                     cut = cut if rcap is None else min(cut, rcap)
                     if gen_starts[i] < cut < e:
                         gen_ends[i], held[i], e = cut, int(tokens[i, cut]), cut  # the tail [cut, end) runs next
-                        self._held[g] = ends[i]
+                        hold_ends[i] = ends[i]  # (recorded after _admit: a new request's generator slot)
                         self.mm_stats["held"] += 1
                     elif cut < e and gen_starts[i] > 0 and host:  # nothing on the grid past the start: wait whole
                         idle.add(i)
-                        self._held[g] = ends[i]
+                        self._held[g] = ends[i]  # (a continuation: _admit keeps its generator slot)
                         self.mm_stats["idle"] += 1
                         continue
                 if s > 0 and g in self._mm_failed:
@@ -3746,7 +3753,8 @@ def declare_multimodal_class(api=None):
                 if not present:
                     continue
                 try:
-                    rows_i = self._mm_row(tokens, i, gen_starts[i], e, kwargs, (feature_rows, items_in_range, mm_items))
+                    rows_i = self._mm_row(tokens, i, gen_starts[i], e, kwargs, (feature_rows, items_in_range, mm_items),
+                                          nxt=held.get(i, None if next_ids is None else int(next_ids[i])))  # fmt: skip
                 except Exception as exc:  # noqa: BLE001  (this request fails; the engine and the other rows go on)
                     failed.add(i)
                     self.mm_stats["failed"] += 1
@@ -3758,12 +3766,13 @@ def declare_multimodal_class(api=None):
                 if rows_i is not None:
                     out[i] = rows_i
                     self.mm_stats["rows_staged"] += int(rows_i[0].numel())
-            return dict(starts=gen_starts, ends=gen_ends, held=held, idle=idle, rows=out, failed=failed,
-                        vision=vision | failed)  # fmt: skip
+            return dict(starts=gen_starts, ends=gen_ends, held=held, hold_ends=hold_ends, idle=idle, rows=out,
+                        failed=failed, vision=vision | failed)  # fmt: skip
 
-        def _mm_row(self, tokens, i: int, start: int, end: int, kwargs: dict, fns) -> tuple | None:
+        def _mm_row(self, tokens, i: int, start: int, end: int, kwargs: dict, fns, nxt=None) -> tuple | None:
             """row i's (positions, rows) inside [start, end], or None (no image row there): the row at ``end`` (the
-            next chunk's first position, in the history when this call holds a tail) for the MTP fill's last row"""
+            next chunk's first position: in the history, or ``nxt``, the plugin's next token) for the MTP fill's last
+            row"""
             feature_rows, items_in_range, mm_items = fns
             items = mm_items(kwargs, i)
             if not items:
@@ -3773,8 +3782,11 @@ def declare_multimodal_class(api=None):
                 raise NotImplementedError(f"{kinds} items: the stack adapter serves images only")
             if int(getattr(self.gen.backend, "mm_extra_rows", 0) or 0) <= 0:
                 raise NotImplementedError(f"image input needs the stack's extra embedding rows ({MM_ENV}=1)")
-            hi = min(int(end) + 1, int(tokens.shape[1]))
-            rows = feature_rows(tokens[i, :hi], items)
+            hist = tokens[i, : int(end) + 1]
+            if int(hist.numel()) == int(end) and nxt is not None and int(nxt) >= 0:
+                hist = torch.cat([hist, torch.tensor([int(nxt)], dtype=hist.dtype)])
+            hi = int(hist.numel())
+            rows = feature_rows(hist, items)
             need = items_in_range(rows, start, hi)
             if not need:
                 return None

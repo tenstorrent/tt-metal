@@ -2272,8 +2272,9 @@ class Glm53Generator(_ReadinessGenerator):
         `cut_snap` (with `snap_at`): the entry that receives the state at the cut snap_at, written by the planned chunk
         that carries it (the in-pass prefix snapshot, GLM53_PF_KDA_SNAPSHOT).
         `mm`: (positions [m] absolute, rows [m, hidden]) -- the prompt's image feature rows; the rows inside
-        [start_pos, start_pos + n) replace those positions' token embeddings (mm_chunk_ids, per planned chunk), the
-        others are ignored. Such a prompt runs chunk by chunk (no layer-major group)."""
+        [start_pos, start_pos + n) replace those positions' token embeddings (mm_chunk_ids, per planned chunk), the row
+        at start_pos + n is kept for the MTP fill's last row only (_mm_rows), the others are ignored. Such a prompt runs
+        chunk by chunk (no layer-major group)."""
         n = int(ids.numel())
         if cut_snap is not None and not (snap_at is not None and start_pos < int(snap_at) <= start_pos + n):
             raise ValueError(f"cut_snap: the cut {snap_at} outside the prefill ({start_pos}, {start_pos + n}]")
@@ -2529,7 +2530,8 @@ class Glm53Generator(_ReadinessGenerator):
         `head_rows[i]` False (chunk pipelining, doc/ttnn/09-vllm/chunk_pipelining.md): the same head-less row as
         `sample_rows[i]` False, also without `sampling_params` (its result row is then zero logits).
         `mm_rows[i]` = (positions [m] absolute, rows [m, hidden] bf16): row i's image feature rows (its rows inside
-        [start_pos[i], start_pos[i] + prompt_lens[i]) are used, see _prefill_user); such a row runs the per-user path
+        [start_pos[i], start_pos[i] + prompt_lens[i]) are used, and the row at the end for the MTP fill's last row only:
+        see _prefill_user); such a row runs the per-user path
         (never a packed / batched replay: those embed every segment from the one chunk's ids)."""
         b = self._binding(kv_cache)
         # Stage 17: while slot 0 speculates every slot's state row is one of its candidate rows -- a prefill (and its
