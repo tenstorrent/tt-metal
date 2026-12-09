@@ -185,9 +185,7 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
         info = lt.info
         dtype = lt.tensor.dtype()
         if dtype not in _ASSIGN_DTYPES:
-            raise CheckpointError(
-                f"{name}: assign_canonical supports FLOAT32 and BFLOAT16 parameters, not {dtype}"
-            )
+            raise CheckpointError(f"{name}: assign_canonical supports FLOAT32 and BFLOAT16 parameters, not {dtype}")
         arr = np.asarray(array)
         if arr.ndim > len(info.canonical_shape):
             raise LayoutError(f"{name}: a {list(arr.shape)} array for a canonical {list(info.canonical_shape)}")
@@ -237,9 +235,7 @@ def _open_data_file(ckpt_dir: str, index: Index, file_index: int) -> tuple[int, 
         raise
 
 
-def _read_chunks(
-    ckpt_dir: str, index: Index, entry: Entry, files: dict[int, tuple[int, int, str]]
-) -> np.ndarray:
+def _read_chunks(ckpt_dir: str, index: Index, entry: Entry, files: dict[int, tuple[int, int, str]]) -> np.ndarray:
     """The global device-layout array of ``entry``, assembled on the host from its chunks."""
     carrier = _carrier(entry.key, entry.dtype)
     itemsize = ITEMSIZE[entry.dtype]
