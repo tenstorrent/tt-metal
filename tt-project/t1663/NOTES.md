@@ -62,3 +62,12 @@ State log (times EST, 2026-12-09). Run 6336 started 11:18.
   rc file: tt-project/state/runs/6336/stage1663b.rc; done line `STAGE1663 OK`, marker `$T/DONE-stage1663`.
 - Still to write: drive1663.py patch (dump hooks, build switch, stop path), job1663.sh, cmp1663.py, chain1663.sh.
 - Next: write those, commit, `ttp detach --idle-ok "waits on the lane job" chain1663 -- bash tt-project/t1663/chain1663.sh`.
+
+## 11:58 EST (after the 7th compaction, 38 of 120 min)
+- stage1663b still runs: small part OK 11:46:47; the adapter rsync's 1st try broke at 11:52:31 (tunnel), it retries (30 tries).
+- Writing of patch1663.py -> drive1663.py, job1663.sh, chain1663.sh and cmp1663.py handed to two subagents (device side; compare).
+- Decided: every job runs with T1663_BUILD=1: a transformer cache miss converts and writes the leaf (resumable writer of task 1588) and
+  that job renders nothing (stopped file, exit 7); the rendering job always loads the leaf as a cache hit, as task 1524's guard wanted.
+  The chain sends at most 6 jobs of 570 s, stops at the first with a done file, fetches out/t1663 (no frames.yuv) and runs cmp1663.py.
+- Next: review the subagents' reports, commit, `ttp detach --idle-ok "waits on the lane job" chain1663 -- bash tt-project/t1663/chain1663.sh`,
+  `ttp obligation progress o569`, hand off waiting on the chain's rc file (wake tier standard).
