@@ -1,0 +1,263 @@
+RULE-add-1622.txt: pass/miss rule of FastH3 task 1622 (Flash first + last rungs 77824 and 113664 at 1536x672 and 768x1344,
+one seed-44 pair a shape, rung ON against rung OFF from the same start noise).
+Written 2026-12-09 03:24 EST by run 6121, before any clip of task 1622 is rendered, exported or opened. Not rewritten afterwards
+(message id 1701): a later change is a dated addendum file beside it, never an edit.
+
+PART A. TASK 1622'S OWN LINES (they say how parts B-E below, copied verbatim from task 1488's rule files, are read here)
+
+A1 CELLS. fl10-1536x672, fl10-768x1344 (243 frames), fl15-1536x672, fl15-768x1344 (362 frames). HyperFlow Flash, 6 forwards,
+   first + last pictures, hedgehog ex4 prompt (cases1526.json, the prompt task 1488 used), seed 44, 24 fps.
+A2 ARMS. ON = the lane job's Flash settings with the table floor as the tree serves it (rung 77824 at 10 s, 113664 at 15 s).
+   OFF = the same job with MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load (rung 82688 at 10 s, 120320 at 15 s). Both on one box and
+   one build of serve commit a29b7b89691c (tree b3c81d4fdda5 = that commit plus test-only changes).
+   VALID ARM: the clip's json names the expected rung (bucket) and the two arms' start-noise sha256 are equal; else the
+   pair is no row and is rendered again.
+A3 PICTURES. Task 1488's two pictures (data/t1444/frames/ex4-first.png, ex4-last.png, 1344x768), fitted to each canvas
+   before the request (tt-project/t1622/fit1622.py), so the pipeline resamples nothing:
+   1536x672: Lanczos to 1536x878, rows 103..775 (the tree's own cover crop of a 1344x768 picture; whole scene).
+     first sha256 dd6c60ee23fc89e091eef1c0783a5e8e0e33ad874e6f7b8095f96dc5922f943a
+     last  sha256 306ce685551fa7f948447c10b5bf152cc38a302c82f948b4bc007fecdb139eec
+   768x1344: Lanczos to 2352x1344, columns 168..936 (hedgehog side; the rabbit and the right-hand sign are outside both
+     pictures; the large sign reads "Green" / "Home & Ga").
+     first sha256 5d26437ea984cd914b8ee73958bb1899cad89b8d58c3a0696ce3944b9450e855
+     last  sha256 431974964a395c952aa79bf06ba951934df1607be978bb31cb725cd7a845c4ce
+   "Start picture" and "last picture" in every line below mean these fitted PNGs (task 1488 gave its tools
+   chat-run/chili/ex4-first.jpg; a stated departure, the same for ON and OFF).
+A4 WHAT IS JUDGED. Lines 1-7 and 9 of part B with OFF in the place of "served", as part C says, on seed 44 alone, plus the
+   background rows of A6. Line 8's hitch row is not taken (no pan in this scene; task 1488 took none for this cell).
+   Where task 1488 judged a three-seed mean, the seed-44 value is judged, and the table says "one seed" on that row.
+   Verdicts per row: HOLD, TOLERATED MISS, MISS, as parts C and D define them. A shape HOLDS when every judged row holds;
+   a shape with a tolerated miss is told with its numbers and is not called a hold; a MISS goes to the coordinator with
+   the pairs and is not fixed by this task.
+A5 WINDOWS, in canvas pixels (x, y, w, h), mapped from the 1344x768 windows by each picture's fit, fixed on gridded
+   previews of the fitted start pictures before any clip existed:
+   1536x672 (cx = sx*8/7, cy = sy*8/7 - 103):
+     1 FLICKER static_text 1314,262,219,219 (the right-hand sign text); static_leaves 0,236,219,219 (flowers at left)
+     4 FUR box 114,274,366,274; crops quills 274,217,274,103; eyes 320,286,206,103; chest fur 320,446,206,126
+     5 THIN LINES eyes 354,348,160,80; beside: quill 286,272,229,82; head = the fur box
+   768x1344 (cx = (sx - 96)*1.75, cy = sy*1.75):
+     1 FLICKER static_text 288,136,288,288 (the large sign, "Gree" / "Home &"; the 1344x768 text window is outside this
+       canvas); static_leaves 0,480,160,160 (the upper flower pot at the left edge)
+     4 FUR box 7,577,560,420; crops quills 252,490,420,158; eyes 322,595,315,158; chest fur 322,840,315,192
+     5 THIN LINES eyes 374,691,245,122; beside: quill 270,574,350,126; head = the fur box
+   2 PULSE: pulse1432's fur and sign windows mapped the same way (fur = the fur box; sign = the static_text window).
+   3 HELD FRAMES, 6 LUMA (frames 0, 8, 24, 120 against the start picture), 7 LAST FRAME (last frame against the last
+   picture, frame 0 against the start picture) and the first pass read the whole frame.
+A6 BACKGROUND ROWS (the spec's "background stability against off" and "kept_min"):
+   bgkept.py on ON and on OFF: kept_min of ON not lower than OFF's by more than 0.02, and the kept share (kept_50,
+   kept_100) of ON at most 0.01 lower than OFF's. The tool squashes every clip to 448x256, ON and OFF alike.
+   bgstab.py --pairs (OFF as its dense clip, ON as its arm): ratio_own at most 1.10; where the tool finds no static
+   textured mask the row is n/a with the tool's reason. A cell that swims in the difference video does not hold.
+A7 TOLERATED MISS. The spreads were measured at 1344x768 on three-seed means and are NOT measured at these canvases;
+   they are carried over as the only spread on record and each use is told with its numbers.
+   10 s: the numbers of part C (flicker text 0.001, leaves 0.004, pulse 0.0003, held frames 2.6 points, fur 0.09 / 0.01 /
+   0.08 at frames 8 / 24 / 120, eyes 0.011, luma 0.1 grey level, last-frame PSNR 0.0 dB, bgkept kept_min 0.010).
+   15 s: part D's spread, read from timings/QUAL-flashld15-vs-flashoff15-n362.txt (three-seed means, arm LD against OFF):
+   flicker text 0.005, leaves 0.001, pulse 0.0011 (two seeds), held frames 1.6 points, fur 0.01 / 0.05 / 0.46 at frames
+   8 / 24 / 120, eyes 0.001, luma 0.1 / 0.4 / 0.9 / 0.6 grey levels at frames 0 / 8 / 24 / 120, last frame 0.09 dB,
+   frame 0 0.02 dB. No bgkept spread is on record at 15 s: a kept_min outside its line there is a MISS.
+A8 DARKENING. Darkening or contrast loss is a defect (message id 2382). Where OFF shows it too it is not a miss of ON
+   against OFF, and it is reported for both arms with the luma rows. (Known: at 1344x768, 15 s, seed 44, both arms of
+   task 1488 fell from 124.5 to 87.2 / 85.7 grey levels by frame 120.)
+A9 TOOLS. Tools that read the clip's size themselves run as they are (cadence.py, dark.py, bands.py, perframe.py with
+   the fur box given in its 1344x768 units: BOX=100,313,320,313 at 1536x672, BOX=12,330,980,240 at 768x1344; bgkept.py,
+   bgstab.py). Tools with 1344x768 written in (method.py's windows, steps1429.py, pulse1432.py, crisp.py, crops.py, the
+   raw export) run as copies under tt-project/t1622/tools/ that take the canvas and the windows of A5; each copy must
+   give the original's numbers on one of task 1488's 1344x768 clips before it reads a clip of this task.
+   Export: one line for every clip, raw x264 veryfast crf 17 mbtree=0 from the lossless frames, no filter; a difference
+   video (frame minus previous, absolute, x8) directly under each colour video; render date, box and commit on each.
+   A number is quoted only after the difference videos and crops show the same thing.
+A10 VBENCH. Part E, seed 44 alone, only through harness/bin/fasth3-score, never on blx04. Posted beside the rows.
+A11 FIRST PASS. Luma PSNR, PCC of the denoised latent, PCC of frames and audio cosine of ON against OFF are posted and
+   decide nothing alone; a first-pass miss is reported, never dropped.
+
+PART B. VERBATIM COPY of /home/smarton/fasth3/private/flash/RULE.txt (sha256 4c030818e5d12eb21d8569f12c9b7adb3d06ad3c7542119dbb5034d90557c820)
+-----8<-----
+RULE flash (FastH3 task #1445). Written 2026-12-07 10:27 PST, before any frame of a HyperFlow Flash clip is opened.
+Never rewritten: changes come only as dated addenda below the last line.
+
+What is judged: HyperFlow Flash (VideoRebirthAI/hyperflow-h3-flash, fl2va_bf16) at its default 6 forwards, and at its
+4- and 8-forward grids, on three arms:
+  A = its author's branch as is (tenstorrent/tt-metal pshah/hyperflow-flash 4bf18ea1f153, python tree over a build of
+      tt-metal main 87a83b29395d), at that tree's own defaults;
+  S = the ltx-rt port as it would be served (its speed defaults named in every row);
+  O = the ltx-rt port with each speed default of ours off.
+Served = the 8-step HyperFlow clips of the same request and seeds (tasks #1429 and #1419: 8 full-size forwards on the
+adapter file's grid, dense attention). TT Console LightX2V (chat-run/cb/b4/ttc-s42/43/44.mp4) is shown for scale and
+decides nothing.
+
+Scenes and shape: hedgehog ex4, 10 s (243 frames) 1344x768: the first+last-picture stream request (seeds 44, 42, 43),
+the start-picture request; the tracking shot from text alone (prompt key mo; seed 44, then 42 and 43). 4 s (107 frames)
+start-picture clips for the four-way sheet. Flash and served are different weight sets, so their frames differ from
+the first forward: every line below compares measures, never pixels, and is read on three-seed means (seed 44 alone
+is shown first and marked as one seed). The start noise of each Flash clip (sha256 of the video and of the audio
+noise) is recorded and set beside served's for the same request and seed; where the tree draws it differently the row
+says so. Export for every clip compared: raw x264 veryfast crf 17 mbtree=0 from the job's lossless frames, one export
+line (measure1345.py export --arms raw), no filter, no sharpen; a diff video (frame minus previous, absolute, x8)
+directly under each colour video.
+
+An arm HOLDS when lines 1-9 all hold. A miss is posted with its numbers, never dropped; the coordinator decides.
+
+1 FLICKER. method.py static_text and static_leaves (still pixels of sign text and leaves), three-seed mean: each not
+  more than 3 % higher than served's (1.03 x), and the diff video shows no shimmer served's does not.
+2 PULSE. The pulse at latent-frame starts (pulse1432.py read), three-seed mean: not higher than served's.
+3 HELD FRAMES. The share of held frame steps (cadence.py, T1419=1), three-seed mean: not higher than served's.
+4 FUR DETAIL. perframe.py BOX=100,330,320,240 MARGIN=16 against the start picture's same window, at frames 8, 24 and
+  120: not lower than served's by 0.10 or more at any of the three. The number rewards grain, so the 2x crops decide:
+  pixel-doubled crops of quills 240,280,240,90, eyes 280,340,180,90 and chest fur 280,480,180,110 at frames 8, 24,
+  120, rows served | arm | TT Console. Holds when the thin structures that are separate in served (single quills,
+  fur strands) are separate in the arm too: not merged, smeared, doubled or missing, and no haze over a whole window
+  that served does not show. TT Console row 2.39 / 2.45 / 2.31 and served 1.53 / 1.57 / 1.94 for scale.
+5 THIN LINES AT THE EYES. crisp.py eyes (with quill and head beside it), against served's same-seed row: not lower by
+  0.10 or more, and the eye crops show the eye outline and brow lines as separate as in served.
+6 LUMA. dark.py (T1419=1) mean luma against the start picture at frames 0, 8, 24, 120: within 1.0 grey level of
+  served's at each of the four frames. Darkening or contrast loss served does not show is a miss.
+7 LAST FRAME. On the first+last-picture clip, the last frame against the last picture (steps1429.py ends: luma PSNR):
+  not more than 1.0 dB under served's; frame 0 against the start picture likewise.
+8 PAN (tracking shot). Whole-frame step series: the largest frame step over the median under 1.61 (served 1.29, the
+  limit of #1429: 1.25 x served); background kept (bgkept.py kept_min) not lower than served's by more than 0.02; the
+  swim against served (bgstab.py) shown beside it. A clip that swims does not hold.
+9 NO NEW ARTIFACT BY EYE. On clip, diff video and crops: no seam, banding, colour shift, ghost or double subject,
+  near-copy frames, and no cut or push-in the request does not ask for. Each one found is named with its frames.
+
+FIRST FRAMES (the method's part 3; shown with every arm, a miss is reported under line 4 or 6): sharpness of frames
+0-24 as a share of the start picture's (variance of the Laplacian; first.py and the head crops of frames 0-8); luma
+fit of frames 0, 8, 24, 120 on still pixels against the TV-range copy of the picture (Y = 0.859 x picture + 16,
+BT.601): gain and offset, highlights and shadows apart, and the mean luma curve (dark.py).
+
+FIRST PASS (shown, decides nothing by itself): Flash against served is another weight set, so PSNR/PCC against served
+is not a row. Between arms of the same weights and noise (O against A, S against O, device against the authors' code
+on CPU at 4 s) luma PSNR and PCC of the frames and audio cosine are the first pass; a miss is reported, never a drop.
+VBench through fasth3-score not worse than served's on the three seeds. Audio by its own quality (RMS level, clipped
+samples, silence, noise, speech and sync by listening notes) for served and arm alike.
+
+PORT. The port is right when O matches A (first pass, then the rows above within their seed spread) and S holds lines
+1-9 against served and, on the background measures of line 8, against O.
+
+SPEED. Device seconds a clip, warm (the first clip of a process is not timed), read from this task's own job logs
+only; per-forward x forwards + stages reconciled to the whole clip with the residue named; the gap to 8.0 s on the
+device for the 10 s stream clip. No tuning in this task.
+
+STREAMS. An arm is a candidate for streams only when it holds lines 1-9 on seeds 44, 42 and 43 on the stream request
+and line 8 on the tracking shot.
+
+ADDENDUM 2026-12-07 10:23 PST: the header time is an estimate; the file was written at 10:22 PST (its sha256 before this
+addendum: 8f8d5a2b78e371ac9400a436a3ca8385bf4131f662bb51557603cab1d36f299c). No line changed.
+----->8-----
+
+PART C. VERBATIM COPY of /home/smarton/fasth3/private/flash/RULE-port-add-1488.txt (sha256 f6f52c1ef90576d71a3122350dcf0015f8ca3329a58e157543f4a97c38e99952)
+-----8<-----
+RULE addendum for task 1488 (written 2026-12-08 00:29 PST, before any clip of task 1488 is rendered, exported or opened).
+RULE.txt, RULE-cpu.txt, RULE-port.txt and their earlier addenda are unchanged: no existing line changes.
+Known when this was written: task 1474's tables (GAP-port-1474.txt, ROWS-port-1474.txt, its QUAL-* and SAME-*
+files) had been read, so its numbers for the floor arms were known. No clip of 1474 was opened by this task.
+
+WHAT IS DECIDED. Whether the matmul block-table floor goes on by default for one HyperFlow Flash cell (6 forwards,
+1344x768, dense, traced, MINIMAX_H3_DYNAMIC_LENGTH=0). The floor is baked into the denoise trace of a ladder rung,
+so an entry is (Flash, rung): every cell of the author's table that pads to that rung runs with it, and the rung
+goes on only when EVERY such cell that has rows passes; a cell on the rung without rows is said so beside it.
+  Rungs: 77824 (10 s first + last, a Flash-only rung: the request pads to 82688 without it), 111616 (15 s text and
+  15 s first keyframe), 41984 (5 s first keyframe), 113664 (15 s first + last, a Flash-only rung).
+
+ARMS. ON: the cell's commit, no switch. OFF: the same commit with MINIMAX_H3_AGMM_TABLE_FLOOR=0, which must give
+the base (the head without the commit) byte for byte: frames, audio and the rung. For a rung with a ladder change
+OFF is therefore the request as the port ran it so far (1474's arm D), and ON is rung + floor (1474's arm LB); for
+the other rungs ON is 1474's arm BD and OFF its arm D. 1474's clips stand for a row where its arm is the same
+arm; a row its clips do not cover is rendered by this task, the same noise for ON and OFF (equal noise sha256).
+
+GAIN LINE. On the exact head, one blx04 job: 1 warm clip, then 3 timed clips per arm, whole pipeline call, with the
+per-forward and stage split and the host load. The cell goes on only when the mean ON call is 0.2 s or more under
+the mean OFF call. Seconds stand beside the author's table (15.22 s dense for 10 s first + last) and beside 8.0 s.
+
+PICTURE LINES, ON against OFF from the same noise, seeds 44, 42 and 43, lines 1-9 of RULE.txt as RULE-port.txt
+and RULE-add-1474.txt apply them, with OFF in the place of "served". A line HOLDS as written there, or is a
+TOLERATED MISS when it misses by no more than the dense arm-to-arm spread: for that line's measure, the absolute
+difference between 1474's two dense arms LD and D on the 10 s first + last request (three-seed means, same model,
+same noise, no floor in either): flicker text 0.001, flicker leaves 0.004, pulse 0.0003, held frames 2.6 points,
+fur 0.09 / 0.01 / 0.08 at frames 8 / 24 / 120, eyes 0.011, luma 0.1 grey level, last-frame PSNR 0.0 dB,
+hitch 0.119, bgkept kept_min 0.010. A miss beyond that is a MISS and the rung stays off. Each tolerated miss is
+told in the note to sulphur and to the user with its numbers; none is called a hold.
+  Lines that need a start or last picture (4-7) apply to the cells that have one; a text cell is judged by lines
+  1-3, 8 and 9 and its background row.
+  First pass (PSNR, latent PCC and audio cosine of ON against OFF, per seed) is posted and decides nothing alone.
+  CROPS AND DIFFERENCE VIDEOS: the 2x fur crops at frames 8 / 24 / 120 and the ON-minus-OFF difference video must
+  show the same clip (same scene, same motion, no new artifact); they are read before the numbers of line 4 decide.
+  BACKGROUND ROW: a start-picture cell (first keyframe, first + last): bgkept.py background kept share of ON at
+  most 0.01 lower than OFF on the three-seed mean. A text cell: bgstab.py ratio (ON over OFF) at most 1.10 on the
+  three-seed mean. A cell that swims does not land (msg 1532).
+  VBench only through fasth3-score, never on blx04; where its rows are not in when a cell is decided, that is said.
+  Fur window: /home/smarton/chat-run/perframe.py, python -I, BOX=100,330,320,240, MARGIN=16, raw export.
+
+UNCHANGED CELLS. Every cell of every other model, and every Flash rung without an entry, byte-identical to the
+base: one served 8-step HyperFlow clip and one LightX2V clip at a length the floor would reach, head against base,
+frames and audio equal by sha256, on the same job set. Any difference keeps the commit off.
+----->8-----
+
+PART D. VERBATIM COPY of /home/smarton/fasth3/private/flash/RULE-port-add2-1488.txt (sha256 e7461f5ee0f35a299b58f4e5d7c4892b946b1c94af9942254da268c8779d24cc)
+-----8<-----
+RULE addendum 2 for task 1488 (written 2026-12-08 02:09 PST, before any 15 s clip of task 1488 is rendered, exported or opened).
+RULE.txt, RULE-cpu.txt, RULE-port.txt, RULE-port-add-1488.txt and the earlier addenda are unchanged.
+Known when this was written: task 1474's tables (15 s first + last has dense clips at rung 120320 and no floor
+clips; its estimate for rung 113664 with the floor is 1.6 s less a clip), and task 1488's 10 s rows and crop read on
+head 98a330c029b2. No 15 s clip of 1474 was opened by this task.
+
+WHAT IS DECIDED. Whether HyperFlow Flash serves the 15 s first + last request (1344x768, 362 frames, 6 forwards,
+Blackhole 4x8, dense, traced, MINIMAX_H3_DYNAMIC_LENGTH=0) at its own ladder rung 113664 with the matmul block-table
+floor, in place of rung 120320 without it. One commit on top of the 10 s cell; it lands alone, after the 10 s cell.
+ON = that head as it is. OFF = the same head with MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load.
+
+VALID ARM. The ON job's log must show the request at bucket 113664 and the OFF job's at 120320. An arm that shows
+another bucket gives no row and decides nothing.
+
+GAIN LINE. As RULE-port-add-1488.txt: on the exact head, one blx04 job per arm of 600 s at most, 1 warm clip, then
+3 timed clips (seeds 44, 42, 43), whole pipeline call with the per-forward and stage split and the host load. The
+cell goes on only when the mean ON call is 0.2 s or more under the mean OFF call. Seconds stand beside the author's
+15 s first + last row (GAP-port-1474.txt) and beside 8.0 s for the 10 s clip.
+
+PICTURE LINES. As RULE-port-add-1488.txt: ON against OFF from the same noise, seeds 44, 42 and 43, lines 1-9 of
+RULE.txt with OFF in the place of "served"; first pass posted, deciding nothing alone; the 2x fur crops at frames
+8 / 24 / 120 and the ON-minus-OFF difference video are read before the numbers of line 4 decide (same scene, same
+motion, no new artifact); the background row as there.
+TOLERATED MISS at 15 s: a line that does not hold as written is tolerated only when it misses by no more than the
+15 s dense arm-to-arm spread: for that line's measure, the absolute difference of the three-seed means of two dense
+arms without the floor on this same request and noise, one at rung 120320 (the OFF arm) and one at rung 113664
+(task 1474's arm LD at 362 frames, run with its rig). The 10 s spread numbers are not used at 15 s. Until that
+second dense arm has run and been measured, every such miss is a MISS and the rung stays off.
+Each tolerated miss is told in the note to sulphur and to the user with its numbers; none is called a hold.
+
+UNCHANGED. On the head with this commit the 10 s first + last clips with the floor on must be byte-identical
+(frames and audio) to those of head bd5a77207f8c, one job, 3 seeds. The other models and the other Flash requests
+are covered by the CPU tests of the ladder and the table (the commit changes only Flash's tuple of rungs) and by
+the served-model pairs of the bd5a77207f8c chain; that this is a CPU test and not a device pair is said.
+
+VBENCH. Only through fasth3-score, never on blx04; where its rows are not in when the cell is decided, that is said.
+----->8-----
+
+PART E. VERBATIM COPY of /home/smarton/fasth3/private/flash/RULE-port-add3-1488.txt (sha256 98aff5a265e0703b1b71bfe9f2b5f4e30e8f678d392b0549f2a9697ee0157d92)
+-----8<-----
+RULE addendum 3 for task 1488 (written 2026-12-08 05:43 PST, before any VBench row of a second dense arm is scored or opened).
+RULE.txt, RULE-cpu.txt, RULE-port.txt, RULE-port-add-1488.txt, RULE-port-add2-1488.txt and the earlier addenda are
+unchanged: no existing line changes. Both cells were taken before this (10 s by the spec's decision, 15 s by the
+coordinator's word of 05:00 PST 12-08), each with VBench said to be owed.
+
+Known when this was written: the VBench rows of the floor ON and OFF arms of both cells had been read (12 clips,
+fasth3-score on yyz2-d26u02, list /home/smarton/fasth3/data/t1488/vb/list.txt). Three-seed means, ON minus OFF:
+  10 s first + last: subject_consistency -0.0003, background_consistency +0.0004, imaging_quality +0.0005.
+  15 s first + last: subject_consistency +0.0009, background_consistency +0.0007, imaging_quality -0.0008.
+No VBench row of a second dense arm (1474's flashld1 at 10 s, 1488's flashld15 at 15 s) existed or had been opened.
+
+VBENCH LINE, as the task's spec states it: the floor arm is not worse than dense. Per cell and per dimension
+(subject_consistency, background_consistency, imaging_quality; raw export clips, seeds 44, 42, 43): the three-seed
+mean of ON is not below the three-seed mean of OFF. It HOLDS when that is so.
+TOLERATED MISS, the same way as the picture lines of the two addenda before: a dimension whose ON mean is below
+its OFF mean is tolerated only when it is below by no more than the dense arm-to-arm spread of that dimension on
+the same cell: the absolute difference of the three-seed means of the two dense arms without the floor from the
+same noise (10 s: flashld1 at rung 77824 against flashd1 at 82688; 15 s: flashld15 at rung 113664 against
+flashoff15 at 120320). The 10 s spread is not used at 15 s. Beyond the spread it is a MISS.
+By what is known now: 10 s subject_consistency and 15 s imaging_quality do not hold as written; each is a tolerated
+miss or a MISS by the spread rows this addendum is written before. The other four dimensions hold.
+A tolerated miss and a MISS are both told with their numbers in the note to the user and to sulphur; none is called
+a hold. A MISS goes to the coordinator with the task's recommendation (message id 3135); it is not decided here.
+Scoring only through fasth3-score, never on blx04.
+----->8-----
+
