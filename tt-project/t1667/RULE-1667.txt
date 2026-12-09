@@ -44,3 +44,10 @@ hand-off says so.
 
 LANDING. The rung lands, alone in its own commit, only if the gain line and every picture line hold. If one misses,
 nothing lands and the rows go to the coordinator as a proposal with the pair.
+
+ADDENDUM 2026-12-09 17:28 EST, written before any clip of this pair was rendered or opened (no device job of this
+task has run on a Beanfield box yet). No line or threshold above changes.
+  Tree: ltx-rt f45ee407c95d (1eb139608025 plus two Flash commits and this task's reference-resize commit) plus the
+  rung commit: land head 4ffa7ad671bf4b0836989f0cf32fe37506ed8fb5, build key a29b7b89691c. Box: yyz2-d30u08.
+  Before the pair a timing job runs both rungs in one process, 4 denoise steps each (mean of steps 2-4): it is the
+  first read of the stop rule only. The gain line above is read from the pair's own two clips (steps 2-8).
