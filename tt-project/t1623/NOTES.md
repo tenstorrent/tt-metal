@@ -186,3 +186,41 @@ Left for the wake: only Step B's read (steps 1-3 and 5 of "Next step"); step 4 (
   a lane port is the fallback if blx04 stays down.
 - Next: `wait1623c.sh` (detached: waits for blx04's health, then the chain, one job, blocks 0,24), then on f201's CPUs
   the replay `ops1623.py` (per op: device error on its own input, bf16 error, ratio; block 0 first).
+
+## Run 6143, 04:40 EST 12-09 (after the 8th compaction): Step C dump done, CPU replay running on f201
+
+Done:
+- Step C device job: blx04 broker job 437, 04:20:48-04:23:19 EST, exit 0. Dump of blocks 0 and 24, forward 0, seed 42,
+  base arm, in `/home/smarton/fasth3/data/t1623/dev/flashorefpops/blocks/` (per block: x, n1w, n1b, n1, gate, q, k, v,
+  qn, kn, att, ares, n2; plus entry.pt, meta.json, rope-cos/sin.pt).
+- What the dump showed (same for both blocks): the base arm runs `ring_joint_scaled_dot_product_attention` with
+  q_chunk 256, k_chunk 512, exp_approx_mode false, HiFi4, segmented_accumulation false; norm1's scale and shift come
+  from bf16 tables picked per 32-row tile; the gated residual is fused into to_out. From job 419's census: to_qkv
+  HiFi4 fp32 accumulation approx on; QK RMSNorm fp32 HiFi4; to_out HiFi2 approx on; the row-gather matmuls HiFi2.
+- Update 04:31 EST: sulphur's note c47b00d9aa8aaa54 asked for no more blx04 submits until its ltx-host worker is back
+  after its reload. Answered (reply queued, files as 7e26d310e30415cd). A further device job goes to a READY lane first
+  (yyz2-d30u08, yyz2-c21u08); blx04 only after a live broker read shows ltx-host jobs running.
+- f201 folder `/home/smarton/fasth3-f201/t1623/{dev,cpu,out,site,src}` (ledger 8538, expires 12-16; the run itself is
+  a second ledger entry, expires 12-10). Lean env: `site/` (the fork's diffusers) and `src/` (authors' code) ahead of
+  `/home/smarton/fasth3-f201/venv`; weights `/home/smarton/fasth3-f201/models/flash/fl2va_bf16`.
+- `copy1623ops.sh` (detached as copy1623ops, started 04:34 EST): x, n1, k, v, kn in full and every 8th packed row of
+  q, qn, att, ares, gate (cut by `subset1623.py`) to f201; markers `copy-b00.done`, `copy-b24.done` there.
+- `ops1623.py`: the per-op replay. Ops a (norm1 + scale/shift), b (to_q/k/v), c (RMSNorm + rotary), d (SDPA),
+  e (to_out + gated residual). For each op: the device's output, and the authors' bf16 op on the device's input of
+  that op, are each pushed through the rest of the half in float32; the error is read at the half's output on every
+  8th row against the all-float32 half on the device's x. Writes `out/ops-bNN.md` and `.json`.
+- `pipe1623ops.sh` (detached as pipe1623ops, 04:40 EST): waits for each block's copy, starts `run1623ops.sh` on f201
+  (nice 19, 24 threads, detached there), fetches `out/` to `/home/smarton/fasth3/data/t1623/ops-out/`.
+
+Exact next step (a later run):
+1. `ttp detach --check tt-project/state/runs/6143/pipe1623ops.rc`; read `/home/smarton/fasth3/data/t1623/ops-out/ops-b00.md`
+   (block 0 first) and `run-b00.log`. A failed run: fix `ops1623.py`, start the pipe again (the copy stays).
+   Checks: the half on the device at block 0 should read near task 1609's 1.78 % (video rows), the bf16 half 0.27-0.45 %;
+   a q layout fit near 100 % means the channel mapping is wrong.
+2. Copy the tables to `tt-project/t1623/ops-table.md`, tp-commit.
+3. Stop condition: no op holds at least half of the extra error over bf16, or the only setting that closes it costs
+   more than 1 s a 10 s clip: hand off the table, Step A's pairs and the choice as a proposal. Nothing lands.
+4. Else: list the settings of that op with seconds each; if a per-op switch exists, one more job (at most 600 s,
+   preemptable, a READY lane first): forward-0 error of the attention half, and the camera clips on seeds 42, 43, 45
+   against the base arm in the same job with seconds per clip. Pass line: PASSLINE-1623.md.
+5. Clean up: `ssh f201 rm -rf /home/smarton/fasth3-f201/t1623` and close ledger 8538 once the table is final.
