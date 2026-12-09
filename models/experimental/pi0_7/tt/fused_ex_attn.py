@@ -47,12 +47,13 @@ def _ta(t):
     return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
 
-def _desc(name, cores, ct, rt, cfg):
+def _desc(name, cores, ct, rt, cfg, defines=()):
     return ttnn.KernelDescriptor(
         kernel_source=str(_K / name),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=cores,
         compile_time_args=ct,
+        defines=list(defines),
         runtime_args=rt,
         config=cfg,
     )
@@ -106,6 +107,8 @@ def fused_ex_attn(
     exp_approx=True,
     v_head0=0,
     memory_config=None,
+    prefetch=None,
+    pf_split=0.5,
 ):
     """q [1, n_q, M, Dh], k / v [1, n_kv, S, Dh] (bf16 or bf8), mask [1, 1, (n_q/n_kv)*M or M, S] additive (rows of the
     stacked query heads, or one copy shared by them). Returns softmax(scale * q k^T + mask) v as [1, 1, M, n_q*Dh]
@@ -114,6 +117,10 @@ def fused_ex_attn(
     combiners; out_dtype: the result's format; kt: key tiles attended (the first kt of S / 32: keys past them are skipped, e.g. padding);
     fidelity / exp_approx: matmul fidelity and fast approximate exp (a bool, or (partials, combine)). The mask may be bf4 (0 / -1e9 survive
     block floats).
+    prefetch: (w, dummy bytes, landing bytes, {logical (x, y): (bank, offset)}) from fused_pmlp.prefetch_spec: every
+    core of the grid also reads its DRAM block into a landing CB listed right after a dummy CB, both first, so the next
+    program finds it at the same L1 address (the attention cores after their own reads, pf_split of it on the writer /
+    NOC0 and the rest on the reader; the other cores in a prefetch-only kernel).
     """
     dev = q.device()
     _, n_q, M, D = (int(x) for x in q.shape)
@@ -137,7 +144,7 @@ def fused_ex_attn(
         [ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x0 + w - 1, y0 + hh - 1)) for x0, y0, w, hh in blocks]
     )
     noc = lambda x, y: dev.worker_core_from_logical_core(ttnn.CoreCoord(x, y))  # noqa: E731
-    rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    rdl, wrl, cp = {}, {}, ttnn.RuntimeArgs()
     for b, (x0, y0, w, hh) in enumerate(blocks):
         h, qr0 = b // split, (b % split) * rq
         xy = lambda c: (x0 + c % w, y0 + c // w)  # noqa: E731  (logical core of key chunk c)
@@ -147,12 +154,12 @@ def fused_ex_attn(
         for c in range(C):
             x, y = xy(c)
             rot = (b * C + c) * 7  # spread the cores' first pages over different L1 banks
-            rd[x][y] = [k.buffer_address(), mask.buffer_address(), h, qr0, c * kc, rot]
+            rdl[(x, y)] = [k.buffer_address(), mask.buffer_address(), h, qr0, c * kc, rot]
             r, jq = c // cpr, c % cpr
             qr = qr0 + r
             out0 = (qr % mt) * n_q * ht + (rep * h + qr // mt) * ht + jq * nj
             is_comb = c < ncomb
-            wr[x][y] = [
+            wrl[(x, y)] = [
                 q.buffer_address(),
                 v.buffer_address(),
                 out.buffer_address(),
@@ -170,11 +177,61 @@ def fused_ex_attn(
                 *comb,
             ]
             cp[x][y] = [int(is_comb)]
+    pf_kernels, pf_cbs, pf_def = [], [], []
+    if prefetch is not None:
+        pw, dummy, land, where = prefetch
+        tbw = 1088
+        g = dev.compute_with_storage_grid_size()
+        allc = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
+        pf_cbs = [
+            ttnn.CBDescriptor(
+                total_size=dummy,
+                core_ranges=allc,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=30, data_format=ttnn.bfloat16, page_size=2048)
+                ],
+            ),
+            ttnn.CBDescriptor(
+                total_size=land,
+                core_ranges=allc,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=31, data_format=pw.dtype, page_size=tbw)],
+            ),
+        ]
+        pf_def = [("PF", "1")]
+        cut = int(land // tbw * pf_split) * tbw
+        for xy in rdl:
+            bank, off = where[xy]
+            wrl[xy] += [pw.buffer_address(), bank, off, 0, cut]
+            rdl[xy] += [pw.buffer_address(), bank, off, cut, land]
+        rest = [c for c in where if c not in rdl]
+        if rest:
+            pr = ttnn.RuntimeArgs()
+            for x, y in rest:
+                pr[x][y] = [pw.buffer_address(), *where[(x, y)]]
+            pf_kernels = [
+                _desc(
+                    "dram_prefetch.cpp",
+                    ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in rest]),
+                    [land // tbw, 0, 31],
+                    pr,
+                    ttnn.ReaderConfigDescriptor(),
+                )
+            ]
+    rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for (x, y), a_ in rdl.items():
+        rd[x][y] = a_
+    for (x, y), a_ in wrl.items():
+        wr[x][y] = a_
     sc = _f32_bits(scale)
     p = ttnn.ProgramDescriptor(
         kernels=[
             _desc(
-                "ex_attn_reader.cpp", cset, [kc, ht, st, rq, mr, *_ta(k), *_ta(mask)], rd, ttnn.ReaderConfigDescriptor()
+                "ex_attn_reader.cpp",
+                cset,
+                [kc, ht, st, rq, mr, *_ta(k), *_ta(mask)],
+                rd,
+                ttnn.ReaderConfigDescriptor(),
+                pf_def,
             ),
             _desc(
                 "ex_attn_writer.cpp",
@@ -182,12 +239,15 @@ def fused_ex_attn(
                 [kc, ht, st, C, nj, rq, 0, 1, rows, *_ta(q), *_ta(v), *_ta(out), v_head0],
                 wr,
                 ttnn.WriterConfigDescriptor(),
+                pf_def,
             ),
             _desc(
                 "ex_attn_compute.cpp", cset, [kc, ht, C, nj, sc, rq, _exa_bits(exp_approx)], cp, _compute_cfg(fidelity)
             ),
+            *pf_kernels,
         ],
-        cbs=[
+        cbs=pf_cbs
+        + [
             _cb(0, rq * ht, cset),
             _cb(1, kc * ht, cset, k.dtype),
             _cb(2, kc * ht, cset, v.dtype),

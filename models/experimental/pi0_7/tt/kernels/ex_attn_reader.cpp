@@ -3,7 +3,8 @@
 //
 // Fused expert attention: reader (NOC1): K chunk, mask chunk, ones / zero tiles. Core = kv head h, query tile rows
 // [qr0, qr0 + RQ), key tiles [kt0, kt0 + KC); q arrives by multicast (ex_attn_writer.cpp).
-// Runtime args: k_addr, mask_addr, h, qr0, kt0, rot
+// Runtime args: k_addr, mask_addr, h, qr0, kt0, rot; with PF also pf_addr, pf_bank, pf_offset, b0, b1: after its own
+// reads, bytes [b0, b1) of a DRAM block go to the landing CB 31 for the next program (fused_ex_attn(prefetch=)).
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc.h"
@@ -70,4 +71,15 @@ void kernel_main() {
     noc_async_read_barrier();
     cb_push_back(cb_mask, RQ * KC);
     cb_push_back(cb_k, KC * Ht);
+#ifdef PF
+    const uint32_t b0 = get_arg_val<uint32_t>(9), b1 = get_arg_val<uint32_t>(10);
+    if (b1 > b0) {
+        noc_async_read(
+            get_noc_addr_from_bank_id<true>(
+                get_arg_val<uint32_t>(7), get_arg_val<uint32_t>(6) + get_arg_val<uint32_t>(8) + b0),
+            get_write_ptr(31) + b0,
+            b1 - b0);
+        noc_async_read_barrier();
+    }
+#endif
 }

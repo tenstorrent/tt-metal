@@ -1324,3 +1324,36 @@ cores at 100-124 µs. Those cores then receive all their pairs in the last ~50 �
 |---|---|---|---|
 | 16-chip | 51.7 ms (row 0 31.9) | **51.4 ms** (row 0 31.6, denoise 19.9) | 0.99920 (new noise 0.99932) |
 | 16-chip throughput mode | 32.5 ms | 32.0 ms | |
+
+### 2026-12-09: Prefix attention prefetches the MLP's first gate | up weight pair (16-chip 51.4 -> 50.7 ms, row 0 31.6 -> 30.8)
+
+The prefix attention kernel reads its K / V / q from L1 and leaves DRAM idle for ~66 µs. fused_pmlp, three programs
+later, is DRAM-bound. Now the attention program also reads each core's first (gate, up) weight pair (174 KB, 21 MB
+per chip) into a landing CB. It lists that CB right after a dummy CB the size of fused_pmlp's x CB, both first, so
+the landing CB has the address of fused_pmlp's weight ring (CB-landing handoff as in fused_down / fused_mm64).
+The o matmul and norms in between use less L1 than the 819 KB dummy, so they don't reach it.
+- **attention cores (96):** after their own reads, the writer (NOC0) reads 40% of the block and the reader (NOC1)
+  the rest. Both kernels are idle by then (the writer only writes partials; the reader is done).
+- **other 24 cores:** they run `dram_prefetch.cpp`.
+- **fused_pmlp:** its reader starts at the first chunk not landed (`pf_chunks`).
+
+`fused_pmlp.prefetch_spec` gives the attention program what it needs. `_mlp` asserts that the dummy size matches the
+x it gets. `PI07_PMLP_PF` sets the number of chunks of the 10 (0 = off).
+
+| 1 chip, attention -> o -> rms_norm -> fused_pmlp (traced) | chain | attention alone |
+|---|---|---|
+| no prefetch | 333 µs | 66 µs |
+| full pair, 50 / 50 writer / reader | 295.8 | 92.9 |
+| full pair, 30 / 70 | **295.2** | 91.7 |
+| full pair, 70 / 30 | 309.2 | 106.8 |
+| full pair, all NOC1 / all NOC0 | 316.2 / 330.3 | 113.3 / 129.6 |
+| 8 / 6 of 10 chunks | 307.1 / 318.1 | 87.8 / 84.9 |
+
+The output is bit-identical with and without prefetch. The prefetch outlasts the attention (it ends ~26 µs later),
+so a second pair would not overlap anything. The two NoCs together beat either alone: the NOC0 share also contends
+with the writer's partial sends.
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip | 51.4 ms (row 0 31.6) | **50.7 ms** (row 0 30.8, denoise 19.9) | 0.99920 (new noise 0.99932), unchanged |
+| 16-chip throughput mode | 32.0 ms | 31.6-32.4 ms (run to run) | |

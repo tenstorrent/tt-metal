@@ -12,7 +12,9 @@
 //   3. combiner cores (k < NCOMB = RQ*Ht/NJ): wait for all C chunks, hand them to compute, write the merged NJ tiles
 //      into the concatenated-heads output
 // Runtime args: q_addr, v_addr, out_addr, h, qr0, c, kt0, rot, mc_x0, mc_y0, mc_x1, mc_y1, comb_k (or 0xff),
-//               out_tile0, then (x, y) NoC coordinates of the block's NCOMB combiners
+//               out_tile0, then (x, y) NoC coordinates of the block's NCOMB combiners; with PF also pf_addr, pf_bank,
+//               pf_offset, b0, b1: once its V chunk is in, bytes [b0, b1) of a DRAM block go to the landing CB 31 for
+//               the next program (fused_ex_attn(prefetch=)); waited for at the end
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
 
@@ -95,6 +97,18 @@ void kernel_main() {
     cb_push_back(cb_q, RQ * Ht);
     noc_async_read_barrier();
     cb_push_back(cb_v, KC * Ht);
+#ifdef PF
+    {
+        const uint32_t b0 = get_arg_val<uint32_t>(a + 3), b1 = get_arg_val<uint32_t>(a + 4);
+        if (b1 > b0) {
+            noc_async_read(
+                get_noc_addr_from_bank_id<true>(
+                    get_arg_val<uint32_t>(a + 1), get_arg_val<uint32_t>(a) + get_arg_val<uint32_t>(a + 2) + b0),
+                get_write_ptr(31) + b0,
+                b1 - b0);
+        }
+    }
+#endif
 
     // 2. partials to the combiners
     for (uint32_t r = 0; r < RQ; ++r) {
@@ -139,4 +153,7 @@ void kernel_main() {
     }
     noc_async_atomic_barrier();
     noc_async_write_barrier();
+#ifdef PF
+    noc_async_read_barrier();
+#endif
 }

@@ -67,9 +67,22 @@ def shard_gate_up(wg, wu, dev, dtype=ttnn.bfloat8_b):
     return ttnn.from_torch(out[None, None], dtype, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mc)
 
 
-def fused_gate_up_geglu(x, w, *, n_out, out_dtype=ttnn.bfloat8_b, kx=8, kw=8, fidelity=ttnn.MathFidelity.HiFi2):
+def prefetch_spec(w, dev, M, K, n_out, x_dtype=ttnn.bfloat16, chunks=10, kw=8):
+    """What a program right before fused_gate_up_geglu needs to prefetch the first `chunks` K chunks (of Kt / kw) of
+    every core's first weight pair into the ring CB: (w, bytes of a dummy CB to list first (x's CB), landing CB bytes,
+    {logical (x, y): (dram bank, byte offset)}). The landing CB is listed right after the dummy one."""
+    Kt, nb, tbw = K // 32, dev.dram_grid_size().x, _TB[w.dtype]
+    assert chunks <= Kt // kw
+    where = {c: (j0 % nb, (j0 // nb) * Kt * 2 * tbw) for c, j0, _ in _plan(dev, n_out // 32)}
+    return w, (M // 32) * Kt * _TB[x_dtype], chunks * kw * 2 * tbw, where
+
+
+def fused_gate_up_geglu(
+    x, w, *, n_out, out_dtype=ttnn.bfloat8_b, kx=8, kw=8, fidelity=ttnn.MathFidelity.HiFi2, pf_chunks=0
+):
     """x [1, 1, M, K] bf16 interleaved L1, w from shard_gate_up, n_out = N (columns of each of gate / up) ->
-    h = gelu_tanh(x Wg) * (x Wu) [1, 1, M, N] interleaved L1. kx / kw: K tiles per x multicast chunk / weight read."""
+    h = gelu_tanh(x Wg) * (x Wu) [1, 1, M, N] interleaved L1. kx / kw: K tiles per x multicast chunk / weight read.
+    pf_chunks: chunks of each core's first pair already in the ring (prefetch_spec)."""
     dev = x.device()
     M, K = int(x.shape[-2]), int(x.shape[-1])
     Mt, Kt, Np = M // 32, K // 32, n_out // 32
@@ -94,6 +107,7 @@ def fused_gate_up_geglu(x, w, *, n_out, out_dtype=ttnn.bfloat8_b, kx=8, kw=8, fi
         rd[cx][cy] = [
             w.buffer_address(),
             n,
+            pf_chunks,
             *[v for j in range(j0, j0 + n) for v in (j % nb, (j // nb) * Kt * 2 * tbw)],
         ]
         s = (cx, cy) == sender

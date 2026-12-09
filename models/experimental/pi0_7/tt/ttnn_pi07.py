@@ -29,7 +29,7 @@ from models.experimental.pi0_7.tt.fused_upgate_geglu import fused_upgate_geglu, 
 from models.experimental.pi0_7.tt.fused_down import fused_down, shard_down
 from models.experimental.pi0_7.tt.fused_res_norm import fused_res_norm
 from models.experimental.pi0_7.tt import fused_mm64
-from models.experimental.pi0_7.tt.fused_pmlp import fused_gate_up_geglu, shard_gate_up
+from models.experimental.pi0_7.tt.fused_pmlp import fused_gate_up_geglu, prefetch_spec, shard_gate_up
 from models.experimental.pi0_7.tt.fused_qk_norm_rope import fused_qk_norm_rope, signed_sin
 
 from models.experimental.pi0_7.reference.torch_pi07 import (
@@ -152,6 +152,10 @@ class TtPi07:
         # tt/fused_pmlp.py: sequence-parallel prefix gate|up + GELU-multiply in one kernel streaming the weights from DRAM
         # (GELU-tanh and the multiply run on the pack thread's SFPU, overlapping the next block's matmul)
         self.fused_pmlp = self.sp and os.environ.get("PI07_FUSED_PMLP", "1") == "1"
+        # ... and the first PI07_PMLP_PF K chunks (of 10) of each core's first weight pair read into its ring CB by the
+        # prefix attention kernel before it, while attention leaves DRAM idle (0 = off)
+        self.pmlp_pf = int(os.environ.get("PI07_PMLP_PF", "10")) if self.fused_pmlp else 0
+        self._pmlp_landed = None  # (chunks, dummy CB bytes) prefetched for the next fused_gate_up_geglu
         # tt/fused_mm64.py: expert qkv of layers 1.. with its weights read into L1 by the fused_down and norm programs
         # before it; PI07_QKV_PF_FRAC of each core's tiles by fused_down, the rest by the norm
         self.fused_qkv = self.fused_down and self.fused_resnorm and os.environ.get("PI07_FUSED_QKV", "1") == "1"
@@ -722,6 +726,10 @@ class TtPi07:
                 return None, kv
             kt = -(-self.prefix_len // (12 * 32)) * 12  # attended key tiles: 12 chunks over the real keys (36 of 40)
             if self.fused_pattn and kg.shape[2] >= kt * 32 and q.shape[2] == 5 * 32:  # 2 row blocks per kv head
+                pf = None
+                if self.pmlp_pf and "gate_up_sh" in L:
+                    m_, k_ = q.shape[2], cfg.width
+                    pf = prefetch_spec(L["gate_up_sh"], self.device, m_, k_, L["gate_up_n"], chunks=self.pmlp_pf)
                 a = fused_ex_attn(
                     q,
                     kg,
@@ -736,7 +744,11 @@ class TtPi07:
                     out_dtype=self.sp_act_dtype,
                     v_head0=cfg.num_kv_heads if self.kv_merged else 0,
                     memory_config=mc,
+                    prefetch=pf,
+                    pf_split=0.4,
                 )
+                if pf is not None:
+                    self._pmlp_landed = (self.pmlp_pf, pf[1])
                 return self._linear(a, L["o"]), kv
             k, v = kv
         else:
@@ -846,7 +858,12 @@ class TtPi07:
         if L["upgate"] is not None:
             return self._linear(self._geglu(self._linear(x, L["upgate"], ex_mm=True), mc), L["down"], ex_mm=True)
         if "gate_up_sh" in L:
-            h = fused_gate_up_geglu(x, L["gate_up_sh"], n_out=L["gate_up_n"], out_dtype=self.sp_act_dtype)
+            pf, self._pmlp_landed = self._pmlp_landed or (0, 0), None
+            if pf[0]:  # the landing CB sits right after a CB the size of x's (fused_pmlp lists x's CB first)
+                assert pf[1] == (x.shape[-2] // 32) * (x.shape[-1] // 32) * (2048 if x.dtype == ttnn.bfloat16 else 1088)
+            h = fused_gate_up_geglu(
+                x, L["gate_up_sh"], n_out=L["gate_up_n"], out_dtype=self.sp_act_dtype, pf_chunks=pf[0]
+            )
             return self._linear(h, L["down"])
         g = self._linear(x, L["gate"], act=ttnn.UnaryOpType.GELU_TANH, ck=self.mlp_cfg)  # Gemma3: gelu_pytorch_tanh
         h = ttnn.multiply(g, self._linear(x, L["up"], ck=self.mlp_cfg), memory_config=mc, dtype=self.sp_act_dtype)
