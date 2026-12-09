@@ -7,7 +7,6 @@
 #include <functional>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <tt-metalium/constants.hpp>
@@ -40,22 +39,21 @@ tt::DataFormat cb_format_of(planner::CbFormat format, const Tensor& x, const Ten
 }
 
 // The positional block every kernel shares after its own leading slots (Python `shared`): row_tiles ...
-// SEM_GATHER, the regime table, the exchange CB ids. `first` is the kernel's ROW_TILES slot.
+// SEM_GATHER, the regime table, the exchange CB ids. `first` is the kernel's SHARED slot.
 void fill_shared_ct(std::vector<uint32_t>& args, uint32_t first, const planner::Plan& plan, uint32_t sem_gather) {
-    // ROW_TILES, BLOCK_ROW_TILES, BLOCK_TILE_ROWS, GROUP_SIZE, GATHER_TILES, SEM_GATHER, REGIME_ID, REGIME_RESIDENT,
-    // REGIME_SPLIT_ROW, REGIME_STREAMING, EXCHANGE_CBS... (the same relative order in every kernel's enum)
-    args[first + 0] = plan.row_tiles;
-    args[first + 1] = plan.block_row_tiles;
-    args[first + 2] = plan.block_tile_rows;
-    args[first + 3] = plan.group_size;
-    args[first + 4] = plan.gather_tiles;
-    args[first + 5] = sem_gather;
-    args[first + 6] = static_cast<uint32_t>(plan.regime);
-    args[first + 7] = ::aten_softmax::regime_id::LAST_RESIDENT;
-    args[first + 8] = ::aten_softmax::regime_id::LAST_SPLIT_ROW;
-    args[first + 9] = ::aten_softmax::regime_id::LAST_STREAMING;
+    namespace s = ::aten_softmax::shared_ct;
+    args[first + s::ROW_TILES] = plan.row_tiles;
+    args[first + s::BLOCK_ROW_TILES] = plan.block_row_tiles;
+    args[first + s::BLOCK_TILE_ROWS] = plan.block_tile_rows;
+    args[first + s::GROUP_SIZE] = plan.group_size;
+    args[first + s::GATHER_TILES] = plan.gather_tiles;
+    args[first + s::SEM_GATHER] = sem_gather;
+    args[first + s::REGIME_ID] = static_cast<uint32_t>(plan.regime);
+    args[first + s::REGIME_RESIDENT] = ::aten_softmax::regime_id::LAST_RESIDENT;
+    args[first + s::REGIME_SPLIT_ROW] = ::aten_softmax::regime_id::LAST_SPLIT_ROW;
+    args[first + s::REGIME_STREAMING] = ::aten_softmax::regime_id::LAST_STREAMING;
     for (uint32_t i = 0; i < ::aten_softmax::NUM_EXCHANGE_CBS; ++i) {
-        args[first + 10 + i] = ::aten_softmax::EXCHANGE_CB_IDS[i];
+        args[first + s::EXCHANGE_CBS + i] = ::aten_softmax::EXCHANGE_CB_IDS[i];
     }
 }
 
@@ -100,13 +98,6 @@ planner::PlanInputs plan_inputs(const AtenSoftmaxParams& attrs, const AtenSoftma
     in.grid_x = static_cast<uint32_t>(grid.x);
     in.grid_y = static_cast<uint32_t>(grid.y);
     in.l1_budget = static_cast<uint32_t>(hal::get_max_worker_l1_unreserved_size());
-    in.regime = attrs.regime;
-    in.group_size = attrs.group_size;
-    in.chunk_tiles = attrs.chunk_tiles;
-    in.block_lines = attrs.block_lines;
-    in.rows_per_group = attrs.rows_per_group;
-    in.block_tile_rows = attrs.block_tile_rows;
-    in.x_depth = attrs.x_depth;
     return in;
 }
 
@@ -152,13 +143,13 @@ ProgramDescriptor AtenSoftmaxProgramFactory::create_descriptor(
     std::vector<uint32_t> reader_ct(as::reader_ct::COUNT);
     reader_ct[as::reader_ct::CB_INPUT_TILES] = as::cb::INPUT_TILES;
     reader_ct[as::reader_ct::CB_REDUCE_SCALER] = as::cb::REDUCE_SCALER;
-    fill_shared_ct(reader_ct, as::reader_ct::ROW_TILES, plan, sem_gather);
+    fill_shared_ct(reader_ct, as::reader_ct::SHARED, plan, sem_gather);
     TensorAccessorArgs(*x.buffer()).append_to(reader_ct);
 
     std::vector<uint32_t> writer_ct(as::writer_ct::COUNT);
     writer_ct[as::writer_ct::CB_OUTPUT_TILES] = as::cb::OUTPUT_TILES;
     writer_ct[as::writer_ct::OUT_BATCH_TILES] = plan.out_batch_tiles;
-    fill_shared_ct(writer_ct, as::writer_ct::ROW_TILES, plan, sem_gather);
+    fill_shared_ct(writer_ct, as::writer_ct::SHARED, plan, sem_gather);
     TensorAccessorArgs(*output.buffer()).append_to(writer_ct);
 
     std::vector<uint32_t> compute_ct(as::compute_ct::COUNT);
@@ -170,7 +161,7 @@ ProgramDescriptor AtenSoftmaxProgramFactory::create_descriptor(
     compute_ct[as::compute_ct::CB_OUTPUT_TILES] = as::cb::OUTPUT_TILES;
     compute_ct[as::compute_ct::EXP_BLOCK_LANES] = plan.exp_block_lanes;
     compute_ct[as::compute_ct::EMIT_LANES] = plan.emit_lanes;
-    fill_shared_ct(compute_ct, as::compute_ct::ROW_TILES, plan, sem_gather);
+    fill_shared_ct(compute_ct, as::compute_ct::SHARED, plan, sem_gather);
     compute_ct[as::compute_ct::MODE_ID] = static_cast<uint32_t>(attrs.mode);
     compute_ct[as::compute_ct::MODE_SOFTMAX] = as::mode_id::SOFTMAX;
     compute_ct[as::compute_ct::MODE_SAFE_SOFTMAX] = as::mode_id::SAFE_SOFTMAX;
@@ -186,18 +177,22 @@ ProgramDescriptor AtenSoftmaxProgramFactory::create_descriptor(
     compute_named.emplace_back(as::named_ct::ROWS_VALID, plan.h_last);
     compute_named.emplace_back(as::named_ct::IMAGE_TILE_ROWS, plan.ht);
 
-    std::vector<uint32_t> pad_common(as::pad_common::COUNT);
-    pad_common[as::pad_common::HT] = plan.ht;
-    pad_common[as::pad_common::WT] = plan.wt;
-    pad_common[as::pad_common::H_LAST] = plan.h_last;
-    pad_common[as::pad_common::W_LAST] = plan.w_last;
-
     KernelDescriptor reader;
     reader.kernel_source = aten_softmax_kernel_path("aten_softmax_reader.cpp");
     reader.core_ranges = all_cores;
     reader.compile_time_args = std::move(reader_ct);
     reader.named_compile_time_args = dataflow_named;
-    reader.common_runtime_args = pad_common;
+    // Pushed in reader_common order (HT, WT, H_LAST, W_LAST, X_ADDR); the count is checked below.
+    KernelDescriptor::RTArgList reader_common_args;
+    reader_common_args.push_back(plan.ht);
+    reader_common_args.push_back(plan.wt);
+    reader_common_args.push_back(plan.h_last);
+    reader_common_args.push_back(plan.w_last);
+    reader_common_args.push_back(x.buffer());
+    reader.emplace_common_runtime_args(reader_common_args);
+    TT_FATAL(
+        reader.common_runtime_args.size() == as::reader_common::COUNT,
+        "aten_softmax: reader common args out of sync with aten_softmax_args.hpp");
     reader.config = ReaderConfigDescriptor{};
 
     KernelDescriptor writer;
@@ -205,7 +200,17 @@ ProgramDescriptor AtenSoftmaxProgramFactory::create_descriptor(
     writer.core_ranges = all_cores;
     writer.compile_time_args = std::move(writer_ct);
     writer.named_compile_time_args = std::move(dataflow_named);
-    writer.common_runtime_args = std::move(pad_common);
+    // Pushed in writer_common order (HT, WT, H_LAST, W_LAST, OUT_ADDR).
+    KernelDescriptor::RTArgList writer_common_args;
+    writer_common_args.push_back(plan.ht);
+    writer_common_args.push_back(plan.wt);
+    writer_common_args.push_back(plan.h_last);
+    writer_common_args.push_back(plan.w_last);
+    writer_common_args.push_back(output.buffer());
+    writer.emplace_common_runtime_args(writer_common_args);
+    TT_FATAL(
+        writer.common_runtime_args.size() == as::writer_common::COUNT,
+        "aten_softmax: writer common args out of sync with aten_softmax_args.hpp");
     writer.config = WriterConfigDescriptor{};
 
     ComputeConfigDescriptor compute_config{
@@ -229,23 +234,20 @@ ProgramDescriptor AtenSoftmaxProgramFactory::create_descriptor(
     }
     compute.config = std::move(compute_config);
 
-    // ---- per-core runtime args (the planner's lists; slot 0 of reader / writer is the tensor address) ----
+    // ---- per-core runtime args (the planner's lists; the tensor addresses are common args) ----
     for (auto* kernel : {&reader, &writer, &compute}) {
         kernel->runtime_args.reserve(plan.cores.size());
     }
     for (const planner::CoreArgs& c : plan.cores) {
-        std::vector<std::variant<uint32_t, Buffer*>> r(c.reader.begin(), c.reader.end());
-        r[as::reader_rt::X_ADDR] = x.buffer();
-        reader.emplace_runtime_args(c.core, r);
+        reader.runtime_args.emplace_back(c.core, c.reader);
 
-        std::vector<std::variant<uint32_t, Buffer*>> w(c.writer.begin(), c.writer.end());
-        w[as::writer_rt::OUT_ADDR] = output.buffer();
+        std::vector<uint32_t> w = c.writer;
         if (c.root.has_value()) {
             const CoreCoord root = device->worker_core_from_logical_core(*c.root);
             w[as::writer_rt::ROOT_X] = static_cast<uint32_t>(root.x);
             w[as::writer_rt::ROOT_Y] = static_cast<uint32_t>(root.y);
         }
-        writer.emplace_runtime_args(c.core, w);
+        writer.runtime_args.emplace_back(c.core, std::move(w));
 
         compute.runtime_args.emplace_back(c.core, c.compute);
     }
@@ -280,26 +282,19 @@ void AtenSoftmaxProgramFactory::override_runtime_arguments(
     const AtenSoftmaxInputs& t,
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // The key pins every other slot (work split, segments, root coordinates, padding); a hit rewrites only the
-    // tensor addresses at slot 0 of each reader / writer core, and only where they moved.
+    // The key pins every other slot (work split, segments, root coordinates, padding); a hit rewrites only the two
+    // tensor addresses, common args of the reader and the writer. The program's slots hold what the last completed
+    // update wrote: when both already match, the hit writes nothing.
+    namespace as = ::aten_softmax;
     const uint32_t x_addr = t.input.buffer()->address();
     const uint32_t out_addr = output.buffer()->address();
-    auto& reader_grid = GetRuntimeArgs(program, ::aten_softmax::kernel::READER);
-    for (auto& column : reader_grid) {
-        for (auto& args : column) {
-            if (args.size() > 0 && args[::aten_softmax::reader_rt::X_ADDR] != x_addr) {
-                args[::aten_softmax::reader_rt::X_ADDR] = x_addr;
-            }
-        }
+    auto& reader_args = GetCommonRuntimeArgs(program, as::kernel::READER);
+    auto& writer_args = GetCommonRuntimeArgs(program, as::kernel::WRITER);
+    if (reader_args[as::reader_common::X_ADDR] == x_addr && writer_args[as::writer_common::OUT_ADDR] == out_addr) {
+        return;
     }
-    auto& writer_grid = GetRuntimeArgs(program, ::aten_softmax::kernel::WRITER);
-    for (auto& column : writer_grid) {
-        for (auto& args : column) {
-            if (args.size() > 0 && args[::aten_softmax::writer_rt::OUT_ADDR] != out_addr) {
-                args[::aten_softmax::writer_rt::OUT_ADDR] = out_addr;
-            }
-        }
-    }
+    reader_args[as::reader_common::X_ADDR] = x_addr;
+    writer_args[as::writer_common::OUT_ADDR] = out_addr;
 }
 
 }  // namespace ttnn::operations::aten_softmax

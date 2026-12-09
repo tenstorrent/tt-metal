@@ -28,14 +28,6 @@ struct PlanInputs {
     uint32_t grid_x = 0;             // compute_with_storage_grid_size()
     uint32_t grid_y = 0;
     uint32_t l1_budget = 0;  // hal::get_max_worker_l1_unreserved_size()
-    // knob overrides (AtenSoftmaxParams)
-    std::optional<Regime> regime;
-    std::optional<uint32_t> group_size;
-    std::optional<uint32_t> chunk_tiles;
-    std::optional<uint32_t> block_lines;
-    std::optional<uint32_t> rows_per_group;
-    std::optional<uint32_t> block_tile_rows;
-    std::optional<uint32_t> x_depth;
 
     bool operator==(const PlanInputs&) const = default;
 };
@@ -50,9 +42,9 @@ struct CbPlan {
     uint32_t num_pages = 0;
 };
 
-// One core's per-core runtime args, in the generic op's order and length. Slot 0 of reader / writer (the
-// x / out address) is a placeholder 0 the factory replaces by the Buffer*. writer's ROOT_X / ROOT_Y hold 0; the
-// factory writes the virtual coordinates of `root` there (exchange regimes only).
+// One core's per-core runtime args, in the generic op's order less the leading x / out address (a common arg the
+// factory binds). writer's ROOT_X / ROOT_Y hold 0; the factory writes the virtual coordinates of `root` there
+// (exchange regimes only).
 struct CoreArgs {
     CoreCoord core;
     std::vector<uint32_t> reader;

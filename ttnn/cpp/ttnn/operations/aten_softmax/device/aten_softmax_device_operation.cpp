@@ -51,10 +51,11 @@ void check_not_in_place(const AtenSoftmaxInputs& t) {
     }
     const Buffer* out = t.output->buffer();
     const Buffer* in = t.input.buffer();
+    const DeviceAddr out_begin = out->address();  // smuggled-rta-ok: aliasing check compares ranges, not a kernel arg
+    const DeviceAddr in_begin = in->address();  // smuggled-rta-ok: aliasing check compares ranges, not a kernel arg
     TT_FATAL(
         !(out->buffer_type() == in->buffer_type() && t.output->device() == t.input.device() &&
-          out->address() < in->address() + in->aligned_size_per_bank() &&
-          in->address() < out->address() + out->aligned_size_per_bank()),
+          out_begin < in_begin + in->aligned_size_per_bank() && in_begin < out_begin + out->aligned_size_per_bank()),
         "aten_softmax: output_tensor must not share memory with x (in place is not supported)");
 }
 

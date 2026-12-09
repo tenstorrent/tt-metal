@@ -49,13 +49,13 @@
 // CT args: cb_input_tiles, cb_reduce_scaler, row_tiles, block_row_tiles, block_tile_rows, group_size,
 //          gather_tiles, sem_gather, regime_id + the REGIME_ID table (3), the exchange CB ids (12),
 //          TensorAccessorArgs(x), then the multicast channel's args (named offsets "mcast_ct_offset/_rt_offset").
-// RT args: x_addr, start_tile_row, core_tile_rows, seg_start, seg_tiles, is_root, gather_count, landing_row,
+// RT args: start_tile_row, core_tile_rows, seg_start, seg_tiles, is_root, gather_count, landing_row,
 //          tail_tile_row, tail_seg_start, tail_tiles (0: no second piece), tail_landing_row, then the multicast
 //          channel's.
-//          Column family: x_addr, start_line, core_lines, lines_per_batch, elem_page_stride, batch_page_stride.
+//          Column family: start_line, core_lines, lines_per_batch, elem_page_stride, batch_page_stride.
 // Named CT args: the column family's REGIME_ID entries (regime_<name>); pad_rows / pad_cols (H / W not a multiple of
 // 32); R7's read_batch_tiles / read_window_batches / read_nocs (the resident read stream). Common RT args: the image's
-// tile padding (ht, wt, h_last, w_last: the host's TilePadding).
+// tile padding (ht, wt, h_last, w_last: the host's TilePadding), then x_addr.
 //
 // Non-aligned x (R5; aten_softmax_padding.hpp): after a chunk's (R7: a read batch's) barrier and before its push, the
 // padding that lies along dim in a partial tile is overwritten with -inf in the valid lines — dim last: columns >=
@@ -102,12 +102,13 @@ void kernel_main() {
     // Exchange CB ids (EXCHANGE_CB_IDS order): lane_max, lane_sum, stats_local (compute / writer only), then the
     // reader's.
     constexpr uint32_t xcb = ct::EXCHANGE_CBS;
-    constexpr uint32_t cb_gather_max = get_compile_time_arg_val(xcb + 3);
-    constexpr uint32_t cb_gather_sum = get_compile_time_arg_val(xcb + 4);
-    constexpr uint32_t cb_stats_global_out = get_compile_time_arg_val(xcb + 7);
-    constexpr uint32_t cb_global_max = get_compile_time_arg_val(xcb + 8);
-    constexpr uint32_t cb_global_norm = get_compile_time_arg_val(xcb + 9);
-    constexpr uint32_t cb_stats_landing = get_compile_time_arg_val(xcb + 10);
+    namespace xs = aten_softmax::exchange_cb;
+    constexpr uint32_t cb_gather_max = get_compile_time_arg_val(xcb + xs::GATHER_MAX);
+    constexpr uint32_t cb_gather_sum = get_compile_time_arg_val(xcb + xs::GATHER_SUM);
+    constexpr uint32_t cb_stats_global_out = get_compile_time_arg_val(xcb + xs::STATS_GLOBAL_OUT);
+    constexpr uint32_t cb_global_max = get_compile_time_arg_val(xcb + xs::GLOBAL_MAX);
+    constexpr uint32_t cb_global_norm = get_compile_time_arg_val(xcb + xs::GLOBAL_NORM);
+    constexpr uint32_t cb_stats_landing = get_compile_time_arg_val(xcb + xs::STATS_LANDING);
     constexpr auto x_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto mc = dataflow_kernel_lib::McastArgs<
         get_named_compile_time_arg_val("mcast_ct_offset"),
@@ -122,10 +123,10 @@ void kernel_main() {
         regime_id == regime_resident || regime_id == regime_split_row || regime_id == regime_streaming || columns,
         "aten_softmax reader: regime_id is not in the host's REGIME_ID table");
 
-    // Slots 0..2 agree between reader_rt and reader_col_rt (X_ADDR, START_TILE_ROW / START_LINE, CORE_*).
+    // Slots 0..1 agree between reader_rt and reader_col_rt (START_TILE_ROW / START_LINE, CORE_*).
     namespace rt = aten_softmax::reader_rt;
     namespace col_rt = aten_softmax::reader_col_rt;
-    const uint32_t x_addr = get_arg_val<uint32_t>(rt::X_ADDR);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(aten_softmax::reader_common::X_ADDR);
     const uint32_t start_tile_row = get_arg_val<uint32_t>(rt::START_TILE_ROW);
     const uint32_t core_tile_rows = get_arg_val<uint32_t>(rt::CORE_TILE_ROWS);
 
@@ -135,7 +136,7 @@ void kernel_main() {
     constexpr uint32_t x_stats_tile_bytes = aten_softmax::TILE_WORDS * sizeof(uint32_t);  // a float32 stats tile
     using Pad = aten_softmax::
         TilePadding<get_named_compile_time_arg_val("pad_rows") != 0, get_named_compile_time_arg_val("pad_cols") != 0>;
-    const Pad pad = Pad::from_common_args(0);
+    const Pad pad = Pad::from_common_args(aten_softmax::reader_common::HT);
     Noc noc;
 
     // Perf 1 (row_padded_reads) — every tile of x is read through read_tile(): a tile whose rows >= valid_rows are

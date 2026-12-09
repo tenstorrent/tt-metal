@@ -41,8 +41,27 @@ constexpr uint32_t ROW_MAX_TAIL = 20;      // ragged split: second piece's max
 constexpr uint32_t MAX_ID = ROW_MAX_TAIL;  // checked against hal::get_num_dataflow_buffers()
 }  // namespace cb
 
-// The exchange CB ids, in the order every kernel receives them as positional compile-time args.
-constexpr uint32_t EXCHANGE_CB_IDS[] = {
+// Slots of the exchange CB ids inside each kernel's EXCHANGE_CBS block (EXCHANGE_CB_IDS order).
+namespace exchange_cb {
+enum : uint32_t {
+    LANE_MAX,
+    LANE_SUM,
+    STATS_LOCAL,
+    GATHER_MAX,
+    GATHER_SUM,
+    COMBINE_MAX,
+    COMBINE_TERMS,
+    STATS_GLOBAL_OUT,
+    GLOBAL_MAX,
+    GLOBAL_NORM,
+    STATS_LANDING,
+    STATS_STAGE,
+    COUNT,
+};
+}  // namespace exchange_cb
+
+// The exchange CB ids, in the order every kernel receives them as positional compile-time args (exchange_cb order).
+constexpr uint32_t EXCHANGE_CB_IDS[exchange_cb::COUNT] = {
     cb::LANE_MAX,
     cb::LANE_SUM,
     cb::STATS_LOCAL,
@@ -79,12 +98,10 @@ enum : uint32_t {
 // The multicast's semaphores follow it.
 
 // ---- Compile-time args (positional) ----
-// reader: cb_input_tiles, cb_reduce_scaler, then the shared block, then TensorAccessorArgs(x) at COUNT, then the
-// multicast's args (named offsets mcast_ct_offset / mcast_rt_offset).
-namespace reader_ct {
+// The block every kernel shares after its own leading slots (fill_shared_ct writes it; a kernel's enum names each
+// slot SHARED + shared_ct::X, SHARED being its first slot).
+namespace shared_ct {
 enum : uint32_t {
-    CB_INPUT_TILES,
-    CB_REDUCE_SCALER,
     ROW_TILES,
     BLOCK_ROW_TILES,
     BLOCK_TILE_ROWS,
@@ -95,8 +112,30 @@ enum : uint32_t {
     REGIME_RESIDENT,
     REGIME_SPLIT_ROW,
     REGIME_STREAMING,
-    EXCHANGE_CBS,                             // NUM_EXCHANGE_CBS slots
-    COUNT = EXCHANGE_CBS + NUM_EXCHANGE_CBS,  // = 24: TensorAccessorArgs(x) start here
+    EXCHANGE_CBS,                             // NUM_EXCHANGE_CBS slots, exchange_cb order
+    COUNT = EXCHANGE_CBS + NUM_EXCHANGE_CBS,  // = 22
+};
+}  // namespace shared_ct
+
+// reader: cb_input_tiles, cb_reduce_scaler, then the shared block, then TensorAccessorArgs(x) at COUNT, then the
+// multicast's args (named offsets mcast_ct_offset / mcast_rt_offset).
+namespace reader_ct {
+enum : uint32_t {
+    CB_INPUT_TILES,
+    CB_REDUCE_SCALER,
+    SHARED,
+    ROW_TILES = SHARED + shared_ct::ROW_TILES,
+    BLOCK_ROW_TILES = SHARED + shared_ct::BLOCK_ROW_TILES,
+    BLOCK_TILE_ROWS = SHARED + shared_ct::BLOCK_TILE_ROWS,
+    GROUP_SIZE = SHARED + shared_ct::GROUP_SIZE,
+    GATHER_TILES = SHARED + shared_ct::GATHER_TILES,
+    SEM_GATHER = SHARED + shared_ct::SEM_GATHER,
+    REGIME_ID = SHARED + shared_ct::REGIME_ID,
+    REGIME_RESIDENT = SHARED + shared_ct::REGIME_RESIDENT,
+    REGIME_SPLIT_ROW = SHARED + shared_ct::REGIME_SPLIT_ROW,
+    REGIME_STREAMING = SHARED + shared_ct::REGIME_STREAMING,
+    EXCHANGE_CBS = SHARED + shared_ct::EXCHANGE_CBS,
+    COUNT = SHARED + shared_ct::COUNT,  // = 24: TensorAccessorArgs(x) start here
 };
 }  // namespace reader_ct
 
@@ -105,18 +144,19 @@ namespace writer_ct {
 enum : uint32_t {
     CB_OUTPUT_TILES,
     OUT_BATCH_TILES,
-    ROW_TILES,
-    BLOCK_ROW_TILES,
-    BLOCK_TILE_ROWS,
-    GROUP_SIZE,
-    GATHER_TILES,
-    SEM_GATHER,
-    REGIME_ID,
-    REGIME_RESIDENT,
-    REGIME_SPLIT_ROW,
-    REGIME_STREAMING,
-    EXCHANGE_CBS,
-    COUNT = EXCHANGE_CBS + NUM_EXCHANGE_CBS,  // = 24
+    SHARED,
+    ROW_TILES = SHARED + shared_ct::ROW_TILES,
+    BLOCK_ROW_TILES = SHARED + shared_ct::BLOCK_ROW_TILES,
+    BLOCK_TILE_ROWS = SHARED + shared_ct::BLOCK_TILE_ROWS,
+    GROUP_SIZE = SHARED + shared_ct::GROUP_SIZE,
+    GATHER_TILES = SHARED + shared_ct::GATHER_TILES,
+    SEM_GATHER = SHARED + shared_ct::SEM_GATHER,
+    REGIME_ID = SHARED + shared_ct::REGIME_ID,
+    REGIME_RESIDENT = SHARED + shared_ct::REGIME_RESIDENT,
+    REGIME_SPLIT_ROW = SHARED + shared_ct::REGIME_SPLIT_ROW,
+    REGIME_STREAMING = SHARED + shared_ct::REGIME_STREAMING,
+    EXCHANGE_CBS = SHARED + shared_ct::EXCHANGE_CBS,
+    COUNT = SHARED + shared_ct::COUNT,  // = 24
 };
 }  // namespace writer_ct
 
@@ -130,18 +170,19 @@ enum : uint32_t {
     CB_OUTPUT_TILES,
     EXP_BLOCK_LANES,
     EMIT_LANES,
-    ROW_TILES,
-    BLOCK_ROW_TILES,
-    BLOCK_TILE_ROWS,
-    GROUP_SIZE,
-    GATHER_TILES,
-    SEM_GATHER,
-    REGIME_ID,
-    REGIME_RESIDENT,
-    REGIME_SPLIT_ROW,
-    REGIME_STREAMING,
-    EXCHANGE_CBS,
-    MODE_ID = EXCHANGE_CBS + NUM_EXCHANGE_CBS,  // = 30
+    SHARED,
+    ROW_TILES = SHARED + shared_ct::ROW_TILES,
+    BLOCK_ROW_TILES = SHARED + shared_ct::BLOCK_ROW_TILES,
+    BLOCK_TILE_ROWS = SHARED + shared_ct::BLOCK_TILE_ROWS,
+    GROUP_SIZE = SHARED + shared_ct::GROUP_SIZE,
+    GATHER_TILES = SHARED + shared_ct::GATHER_TILES,
+    SEM_GATHER = SHARED + shared_ct::SEM_GATHER,
+    REGIME_ID = SHARED + shared_ct::REGIME_ID,
+    REGIME_RESIDENT = SHARED + shared_ct::REGIME_RESIDENT,
+    REGIME_SPLIT_ROW = SHARED + shared_ct::REGIME_SPLIT_ROW,
+    REGIME_STREAMING = SHARED + shared_ct::REGIME_STREAMING,
+    EXCHANGE_CBS = SHARED + shared_ct::EXCHANGE_CBS,
+    MODE_ID = SHARED + shared_ct::COUNT,  // = 30
     MODE_SOFTMAX,
     MODE_SAFE_SOFTMAX,
     MODE_LOG_SOFTMAX,
@@ -179,17 +220,21 @@ constexpr const char* MCAST_PREFIX = "mcast";
 // Compute define of the SFPI exp-core carve-out.
 constexpr const char* EXP_SFPI_DEFINE = "ATEN_SOFTMAX_EXP_SFPI";
 
-// ---- Common runtime args (reader and writer): the image's tile padding, TilePadding field order ----
-namespace pad_common {
-enum : uint32_t { HT, WT, H_LAST, W_LAST, COUNT };
-}  // namespace pad_common
+// ---- Common runtime args: the image's tile padding (TilePadding field order), then the tensor's address ----
+// The address is the same on every core, so it is a common arg (a Buffer* binding) and a hit rewrites one slot.
+namespace reader_common {
+enum : uint32_t { HT, WT, H_LAST, W_LAST, X_ADDR, COUNT };
+}  // namespace reader_common
+
+namespace writer_common {
+enum : uint32_t { HT, WT, H_LAST, W_LAST, OUT_ADDR, COUNT };
+}  // namespace writer_common
 
 // ---- Per-core runtime args ----
-// Every list keeps the generic op's per-core order and length (X_ADDR / OUT_ADDR are Buffer* bindings at slot 0).
+// Every list keeps the generic op's per-core order, less its leading tensor address (a common arg above).
 // dim last, long rows (last_split_row / last_streaming): reader.
 namespace reader_rt {
 enum : uint32_t {
-    X_ADDR,
     START_TILE_ROW,
     CORE_TILE_ROWS,
     SEG_START,
@@ -202,18 +247,17 @@ enum : uint32_t {
     TAIL_TILES,
     TAIL_LANDING_ROW,
     COUNT,                         // the multicast channel's per-core args follow (mcast_rt_offset)
-    RESIDENT_COUNT = IS_ROOT + 1,  // last_resident: [x, start, rows, 0, row_tiles, 0]
+    RESIDENT_COUNT = IS_ROOT + 1,  // last_resident: [start, rows, 0, row_tiles, 0]
 };
 }  // namespace reader_rt
 
 // column family: reader.
 namespace reader_col_rt {
-enum : uint32_t { X_ADDR, START_LINE, CORE_LINES, LINES_PER_BATCH, ELEM_PAGE_STRIDE, BATCH_PAGE_STRIDE, COUNT };
+enum : uint32_t { START_LINE, CORE_LINES, LINES_PER_BATCH, ELEM_PAGE_STRIDE, BATCH_PAGE_STRIDE, COUNT };
 }  // namespace reader_col_rt
 
 namespace writer_rt {
 enum : uint32_t {
-    OUT_ADDR,
     START_TILE_ROW,
     CORE_TILE_ROWS,
     SEG_START,
@@ -230,13 +274,12 @@ enum : uint32_t {
     TAIL_GATHER_ROW,
     TAIL_PAD_TILES,
     COUNT,
-    RESIDENT_COUNT = GATHER_TILE,  // last_resident: [out, start, rows, 0, row_tiles, 0, 0, 0]
+    RESIDENT_COUNT = GATHER_TILE,  // last_resident: [start, rows, 0, row_tiles, 0, 0]
 };
 }  // namespace writer_rt
 
 namespace writer_col_rt {
 enum : uint32_t {
-    OUT_ADDR,
     START_LINE,
     CORE_LINES,
     LINES_PER_BATCH,

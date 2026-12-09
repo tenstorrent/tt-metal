@@ -141,16 +141,17 @@ void kernel_main() {
     constexpr uint32_t regime_resident = get_compile_time_arg_val(ct::REGIME_RESIDENT);
     constexpr uint32_t regime_split_row = get_compile_time_arg_val(ct::REGIME_SPLIT_ROW);
     constexpr uint32_t regime_streaming = get_compile_time_arg_val(ct::REGIME_STREAMING);
-    constexpr uint32_t cb_lane_max = get_compile_time_arg_val(xcb + 0);
-    constexpr uint32_t cb_lane_sum = get_compile_time_arg_val(xcb + 1);
-    constexpr uint32_t cb_stats_local = get_compile_time_arg_val(xcb + 2);
-    constexpr uint32_t cb_gather_max = get_compile_time_arg_val(xcb + 3);
-    constexpr uint32_t cb_gather_sum = get_compile_time_arg_val(xcb + 4);
-    // xcb + 5 / 6: cb_combine_max / cb_combine_terms — unallocated since Perf 2 (the combine is one DEST window).
-    constexpr uint32_t cb_stats_global_out = get_compile_time_arg_val(xcb + 7);
-    constexpr uint32_t cb_global_max = get_compile_time_arg_val(xcb + 8);
-    constexpr uint32_t cb_global_norm = get_compile_time_arg_val(xcb + 9);
-    constexpr uint32_t cb_stats_landing = get_compile_time_arg_val(xcb + 10);  // root: the combine's arrival order
+    namespace xs = aten_softmax::exchange_cb;
+    constexpr uint32_t cb_lane_max = get_compile_time_arg_val(xcb + xs::LANE_MAX);
+    constexpr uint32_t cb_lane_sum = get_compile_time_arg_val(xcb + xs::LANE_SUM);
+    constexpr uint32_t cb_stats_local = get_compile_time_arg_val(xcb + xs::STATS_LOCAL);
+    constexpr uint32_t cb_gather_max = get_compile_time_arg_val(xcb + xs::GATHER_MAX);
+    constexpr uint32_t cb_gather_sum = get_compile_time_arg_val(xcb + xs::GATHER_SUM);
+    // COMBINE_MAX / COMBINE_TERMS: unallocated since Perf 2 (the combine is one DEST window).
+    constexpr uint32_t cb_stats_global_out = get_compile_time_arg_val(xcb + xs::STATS_GLOBAL_OUT);
+    constexpr uint32_t cb_global_max = get_compile_time_arg_val(xcb + xs::GLOBAL_MAX);
+    constexpr uint32_t cb_global_norm = get_compile_time_arg_val(xcb + xs::GLOBAL_NORM);
+    constexpr uint32_t cb_stats_landing = get_compile_time_arg_val(xcb + xs::STATS_LANDING);  // root: arrival order
     constexpr uint32_t mode_id = get_compile_time_arg_val(ct::MODE_ID);
     constexpr uint32_t mode_softmax = get_compile_time_arg_val(ct::MODE_SOFTMAX);
     constexpr uint32_t mode_safe_softmax = get_compile_time_arg_val(ct::MODE_SAFE_SOFTMAX);
