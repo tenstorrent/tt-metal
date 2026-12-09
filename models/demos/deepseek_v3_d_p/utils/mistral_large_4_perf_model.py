@@ -423,7 +423,8 @@ def boundary_payload(cfg, boundary: int) -> dict:
 # Both curves below: run_multirank_pcc.sh <model> sc1_4x4 on bh-glx-120-b06u02, one Blackhole Galaxy at TDP limit 130 W
 # (perf_gate.power_class() "14kw"), head acadf474256, 2026-12-09, traced, real weights, one slot, the 1,044,480-token
 # request (408 chunks; ML4 with PREFILL_REQUEST_LEN=1044480: its 8192-token golden prompt repeated), PCC GATE PASS 2/2,
-# n = 1 (tt_metal_tracker-5nmd.3.3). Probe chunk index -> throughput tok/s (summarize_ci_run.py: up to 8 retires centred
+# one run each (tt_metal_tracker-5nmd.3.3); a second ML4 run read every probe's throughput, stage times and TTFT within
+# 2.0% of the first (@2k +2.0%, the others within 1%). Probe chunk index -> throughput tok/s (summarize_ci_run.py: up to 8 retires centred
 # on the probe) and per-stage chunk_time ms (a stage's first to last layer ack, scaled to all its layers; the inbound
 # D2D and queues excluded). Prefix of a probe = chunk index x 2560.
 GLM53_SC1_4X4_130W = {
