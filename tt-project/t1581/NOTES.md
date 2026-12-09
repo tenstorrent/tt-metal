@@ -59,3 +59,17 @@ requests). Timing then: sparse 13.77 / 13.45 / 13.47 s against dense 16.74 / 16.
   Next: read each record (sol_dense_blocks must say 47 blocks, dense [0, 1, 45, 46], tau 1.25; noise_sha256 equal
   to dense), the seconds table against data/t1581/out/flashq256_10 (a symlink to task 1510's dense clips), the
   `FIRST:` note, the picture rows (qual1581.sh), the pairs into /home/smarton/fasth3/private/flash/sol-tau125/.
+
+- 23:29 EST: blx04 job 339 ended, completed exit 0, all four clips kept (chain1581.results). No second job needed for a kill.
+- 23:41 EST: qual1581.sh (picture rows, bgstab on all three seeds, pairs for all seeds; smoke-tested dense vs dense, 9 min) started
+  detached as `qual1581` (log `$TTP_RUN_DIR/qual1581.log`, rc file `qual1581.rc`). Table lands at
+  /home/smarton/fasth3/private/flash/sol-tau125/QUAL-flashsol125-vs-flashq256_10.txt, pairs at
+  /home/smarton/fasth3/private/flash/sol-tau125/pair-ex4s-n243-f6-e-s{44,42,43}.mp4.
+- Flash model card (https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash) read: 1344x768, 24 fps, 124-362 frames (17n+5),
+  4/6/8 steps no CFG (default 6), euler, sigma grid 6: 1, 0.825217, 0.471725, 0.147401, 0.049626, 0.015517, 0; endpoint_timestep
+  on every forward; no low-res pass, no upscaler, no TeaCache, no sparse attention on the card; tasks t2va, fl2va, ref2va;
+  speed 5.2 s clip 6 steps: 8.7 s on 4x B200, 36 s on 1x H200.
+- Rule note (not a rewrite): RULE-add-1581.txt says tau 1.0's background ratio "held on this request (0.947/1.004/1.030)";
+  those figures are task 1474's tracking-shot row; task 1474 did not run bgstab on this request. Say so in the answer.
+- Next: seconds table (fasth3_ab.py table on out/flashsol125/results.jsonl vs dense), verify sol_dense_blocks and noise sha,
+  FIRST note once the background ratio is read from the table, stop rule, result.json.

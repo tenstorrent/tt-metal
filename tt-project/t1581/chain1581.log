@@ -1,0 +1,3 @@
+T1205 check ok: flashsol125 on 2cb1d70adf6513be7f7c47df874d0a66f63bef3c, build 74d30a3909cd40dedd637b3e458001c13a5e30f0, plan wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,ex4s-n243-f6-e-s42,ex4s-n243-f6-e-s43, passes flash, flash leaf 914cbb9c38f9, load switches H3_SOL_ATTN=1 H3_SOL_DENSE_STEPS=2 H3_SOL_TAU=1.25 LTX_TRACED=1 MINIMAX_H3_DYNAMIC_LENGTH=0 MINIMAX_H3_LOWRES_STEPS=0 T1581_DENSE_LAST=2 
+[chain] 2026-12-09 04:19:57 p.1: submitted job 339
+[chain] 2026-12-09 04:29:00 p.1: job 339 ended: status completed exit 0

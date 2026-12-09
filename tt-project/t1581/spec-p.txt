@@ -1,0 +1,7 @@
+ID=flash-t1581-p
+TASK=t1581
+CONFIG=flash-t1581-flashsol125
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1581
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1581/run1581.sh 2cb1d70adf6513be7f7c47df874d0a66f63bef3c flashsol125 570 wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,ex4s-n243-f6-e-s42,ex4s-n243-f6-e-s43 -
