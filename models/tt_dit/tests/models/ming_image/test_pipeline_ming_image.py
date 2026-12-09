@@ -47,7 +47,8 @@ PROMPTS = [
     'top, email and password fields, and a rounded "Sign in" button.',
 ]
 SEED = 0
-# CLIP floors, a few points below the reference model's own score (CPU bf16, same prompt, seed 0, 2048x2048).
+# CLIP floors: the reference model's own score (CPU bf16, same prompt, seed 0, 2048x2048) minus CLIP_MARGIN.
+CLIP_MARGIN = 3.0
 CLIP_FLOORS = [None, None]
 
 MESH = [pytest.param((4, 8), id="4x8sp4tp8")]
@@ -118,24 +119,32 @@ def test_ming_image_pipeline(mesh_device: ttnn.MeshDevice) -> None:
         if not sane:
             failed.append(f"p{i}: image is flat or has the wrong shape")
 
-        score = clip.get_clip_score(prompt, image).item() * 100.0
+        # The floor: the reference run's own score on this prompt minus CLIP_MARGIN, scored here with the same
+        # scorer when the reference image is available, else the recorded CLIP_FLOORS.
         floor = CLIP_FLOORS[i]
-        ok = floor is None or score >= floor
-        _result(f"p{i}_clip", f"score={score:.2f}|floor={floor}", ("PASS" if ok else "FAIL") if floor is not None else "INFO")
+        ref_png = MING_REF_PIPELINE / f"p{i}_image_rgba.png"
+        if ref_png.exists():
+            ref_image = Image.open(ref_png)
+            ref_score = clip.get_clip_score(prompt, ref_image).item() * 100.0
+            floor = round(ref_score - CLIP_MARGIN, 2)
+            _result(f"p{i}_reference_clip", f"score={ref_score:.2f}|recorded_floor={CLIP_FLOORS[i]}")
+            _result(f"p{i}_image_vs_reference", f"psnr_db={_psnr(np.asarray(ref_image.convert('RGBA')), rgba):.2f}")
+
+        score = clip.get_clip_score(prompt, image).item() * 100.0
+        ok = floor is not None and score >= floor
+        _result(f"p{i}_clip", f"score={score:.2f}|floor={floor}", "PASS" if ok else "FAIL")
         if not ok:
-            failed.append(f"p{i}: CLIP {score:.2f} < floor {floor}")
+            failed.append(f"p{i}: CLIP {score:.2f} < floor {floor}" if floor is not None else f"p{i}: no CLIP floor")
 
         # reported only: closeness to the reference run (12 bf16 steps: not expected to match closely)
+        ref_noise = MING_REF_PIPELINE / f"p{i}_noise.pt"
+        if ref_noise.exists():
+            noise = pipe.initial_latents(*pipe.latent_size(2048, 2048), pipe.dit.in_channels, SEED)
+            _result(f"p{i}_noise_vs_reference", f"equal={torch.equal(noise, torch.load(ref_noise).float())}")
         ref_lat = MING_REF_PIPELINE / f"p{i}_final_latent.pt"
         if ref_lat.exists():
             p, r = _metrics(torch.load(ref_lat).float(), pipe.last_latents)
             _result(f"p{i}_final_latents_vs_reference", f"pcc={p:.5f}|rrmse={r * 100:.2f}%")
-        ref_png = MING_REF_PIPELINE / f"p{i}_image_rgba.png"
-        if ref_png.exists():
-            ref_img = np.asarray(Image.open(ref_png).convert("RGBA"))
-            _result(f"p{i}_image_vs_reference", f"psnr_db={_psnr(ref_img, rgba):.2f}")
-            ref_score = clip.get_clip_score(prompt, Image.open(ref_png)).item() * 100.0
-            _result(f"p{i}_reference_clip", f"score={ref_score:.2f}")
 
     _result("test_time", f"seconds={time.time() - t_test:.1f}")
     assert not failed, "; ".join(failed)
