@@ -2,11 +2,15 @@
 """t1658: the stop path of commit 610bb9728a6a (task 1649's port1649.py, after t1598/job1598.sh) for the job bodies
 that jobs really run and that still had `trap 'true' TERM HUP INT` and a `timeout -k` around the driver:
 job1597.sh (f201), job1591.sh, job1612.sh, job1637.sh and arm1526d.sh (task 1467's lane on yyz2-d35u08).
-Usage: port1658.py <1597|1591|1612|1637|1526d> <in> <out>   (writes <out> only when every anchor was found)"""
+Usage: port1658.py <1597|1591|1612|1637|1526d> <in> <out> [<job number>]   (writes <out> only when every anchor was found)
+A body copied from one of these under another number: its family first, its own number last, e.g.
+`port1658.py 1612 lane/job1660.sh out.sh 1660` (every anchor found on 12-09 in job1603.sh, job1622.sh, job1644.sh,
+job1660.sh and job1661.sh; job1652.sh and job1653.sh have another shape and miss anchors: port those by hand)."""
 import re
 import sys
 
 n, src, dst = sys.argv[1:4]
+num = sys.argv[4] if len(sys.argv) > 4 else n  # the number in the body's say() line
 assert n in ("1597", "1591", "1612", "1637", "1526d"), n
 P = "/home/smarton/fasth3/tt-metal/tt-project"
 s = open(src).read()
@@ -119,7 +123,7 @@ else:
     sub("MODE=${1:?%s}" % usage[0], "MODE=${1:?%s}" % usage[1])
     sub('[ $MODE = flash ] || { echo "%s"; exit 2; }\n' % usage[0],
         STOPMODE + '[ $MODE = flash ] || { echo "%s"; exit 2; }\n' % usage[1])
-    say = f"say() {{ echo \"job{n} $(TZ=America/Toronto date '+%H:%M:%S EST'): $*\"; }}\n"
+    say = f"say() {{ echo \"job{num} $(TZ=America/Toronto date '+%H:%M:%S EST'): $*\"; }}\n"
     sub(say, say + H)
     sub("trap 'true' TERM HUP INT\n", TRAP if n == "1597" else TRAP.replace("# nice execs", "# env execs nice, nice execs"))
     sub("T1205_JOB=$JOB T1205_FIRST=flash", "T1205_JOB=$JOB T1205_FIRST=flash T1205_STOP_FILE=$STOPF")
