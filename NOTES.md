@@ -43,3 +43,16 @@ Done (read-only):
 
 Next step: write hook1652.py, t1652-win.env, stage1652.sh, chain1652.sh under tt-project/t1652/,
 killscan, commit, stage on yyz2-d30u08 (ledger entry), launch `ttp detach chain1652`, hand off waiting.
+
+## State (10:40 EST 12-09, 4th compaction): step 1 drivers written, chain about to launch
+- Drivers in tt-project/t1652/: hook1652.py (the read; `python hook1652.py` runs its host self-test: passes),
+  t1652-win.env, stage1652.sh (copies hook + env to yyz2-d30u08), chain1652.sh (2 jobs: text s44+s42, first+last
+  s44+s42; each one `ttp lock yyz2-d30u08` hold of the lane's job1637.sh, 570 s; fetches rows; runs win1652.py),
+  win1652.py (the table; prints `FIRST1652 {json}` with the gate count, B and C counts, the kill flag).
+- Results land in /home/smarton/fasth3/data/t1652/: out/win1652{t,e}/win.<job>.jsonl (+ win/*.npz raw rows,
+  prof.<job>.json with the hook's errors and the ring-call count at each step end), jobs/<tag>.out and
+  .flash.log, chain1652.state, RESULT-win1652.txt.
+- On the wake: read RESULT-win1652.txt. Checks first: 141 reads a clip, calls at step ends = 47 x step, B min >= 0,
+  `check` rowmax_maxdiff under about 0.5, data bound <= S_b. A clip short of rows: send only that clip again
+  (edit the plan in chain1652.sh, remove its line from the state). Then `ttp note "FIRST: ..."`, the kill rule,
+  and step 2 (kernel option; base origin/ltx-rt; build through fasth3-build --tree).
