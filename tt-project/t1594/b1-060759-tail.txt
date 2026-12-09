@@ -1,0 +1,29 @@
+44. _PyEval_EvalFrameDefault
+45. _PyFunction_Vectorcall
+46. _PyEval_EvalFrameDefault
+47. _PyFunction_Vectorcall
+48. _PyEval_EvalFrameDefault
+49. _PyFunction_Vectorcall
+50. _PyEval_EvalFrameDefault
+51. _PyFunction_Vectorcall
+52. _PyEval_EvalFrameDefault
+53. _PyFunction_Vectorcall
+54. _PyEval_EvalFrameDefault
+55. _PyFunction_Vectorcall
+56. _PyEval_EvalFrameDefault
+57. /home/smarton/fasth3-d26u08/venv/bin/python(+0x198c01) [0x61c6fabddc01]
+58. _PyEval_EvalFrameDefault
+59. _PyFunction_Vectorcall
+60. _PyObject_FastCallDictTstate
+61. _PyObject_Call_Prepend
+62. /home/smarton/fasth3-d26u08/venv/bin/python(+0x29dea4) [0x61c6face2ea4]
+=============================== 1 error in 0.43s ===============================
+====
+SHA_OK flash: 9 files equal blx04's list
+SHA_OK base: 45 files equal blx04's list
+FETCH_END transformer: 16 files asked, 135G in /home/smarton/fasth3-d26u08/models/minimax-h3
+SHA_OK transformer: 16 files equal blx04's list
+ALL_END DONE-base DONE-build DONE-check DONE-flash DONE-small DONE-src DONE-transformer DONE-venv 
+====
+26G /home/smarton/fasth3-d26u08/models/flash;1.5G /home/smarton/fasth3-d26u08/models/lightx2v-h3-turbo;135G /home/smarton/fasth3-d26u08/models/minimax-h3;
+1.5G
