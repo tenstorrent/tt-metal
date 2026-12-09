@@ -2,8 +2,8 @@ name: CI-only entry
 run-name: "CI-only command on #${{ github.event.issue.number }}"
 
 # /ci-only add | update | remove on a PR (DSCI-150). Guide: .github/CI_ONLY.md.
-# Must stay uneditable: the CI-only app's Vault role is bound to this file on main.
-# The app token only creates, moves and deletes ci-only/** branches; the rest uses GITHUB_TOKEN.
+# Must stay uneditable: CI-jailor's Vault role is bound to this file on main.
+# The CI-jailor app token only creates, moves and deletes ci-only/** branches; the rest uses GITHUB_TOKEN.
 
 on:
   issue_comment:

@@ -1,7 +1,7 @@
 name: CI-only expiry
 
 # Daily sweep of ci-only/pr-<N> branches (DSCI-150). Guide: .github/CI_ONLY.md.
-# Must stay uneditable: the CI-only app's Vault role is bound to this file on main.
+# Must stay uneditable: CI-jailor's Vault role is bound to this file on main.
 
 on:
   schedule:
@@ -15,8 +15,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # PLACEHOLDER: the CI-only GitHub App's bot login, set once OSPO creates the app.
-  CI_ONLY_APP_LOGIN: ci-only-app[bot]
+  # The CI-jailor GitHub App's bot login (slug from the app name; check once OSPO creates it).
+  CI_ONLY_APP_LOGIN: ci-jailor[bot]
 
 jobs:
   expire:
@@ -41,7 +41,7 @@ jobs:
           role: tenstorrent--tt-metal--ci-only
           github-token: tenstorrent--tt-metal--ci-only
 
-      # The app's activity is the state: its latest event on a branch must be the branch's current head, and
+      # CI-jailor's activity is the state: its latest event on a branch must be the branch's current head, and
       # its latest branch_creation there is the time added. PR checks run first, so closed PRs are cleaned up
       # even if the activity read fails.
       - name: Delete expired, closed-PR and unrecognized branches
