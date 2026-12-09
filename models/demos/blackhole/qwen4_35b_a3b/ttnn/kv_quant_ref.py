@@ -114,6 +114,15 @@ def dequant_codes(c):
     return np.where((e == 15) & (m == 7), np.nan, v).astype(np.float32)
 
 
+def dequant_device_view(c):
+    """e4m3 bytes -> float32 as the DEVICE reads them (S4S6 silicon, 2026-12-09: ``typecast(FP8 -> bf16)`` of 0x7F is +512.0 and of 0xFF is -512.0, not NaN; every one of the 240 valid codes decodes as ``dequant_codes``).
+    The L4 op reference decodes with this view: a stray 0x7F (a quantizer that does not saturate, or a NaN input: the contract maps NaN to 0x7F) is a silent +512 in the attention on the device, never a NaN.
+    """
+    c = np.asarray(c).astype(np.int64)
+    v = dequant_codes(c)
+    return np.where(c == 0x7F, 512.0, np.where(c == 0xFF, -512.0, v)).astype(np.float32)
+
+
 def f32_to_bf16_bits(x):
     """float32 -> bf16 bit pattern, round to nearest even (the identity on values that are exactly bf16)."""
     u = np.asarray(x, dtype=np.float32).view(np.uint32).astype(np.uint64)

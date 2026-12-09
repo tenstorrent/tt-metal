@@ -15,6 +15,7 @@ Attention regimes (``qsa_selected_token_mask`` / the decode chain): query positi
 2048 / ratio 4), i.e. p + 1 <= 2051, every visible token is selected -> plain causal SDPA; no index query / score / top-k is needed (the index KEYS are
 still written). ``forward`` raises beyond ``DENSE_CTX`` = 2051 unless ``sparse`` is enabled (``forward_sparse``, see its docstring).
 """
+
 from __future__ import annotations
 
 import time
@@ -23,6 +24,7 @@ import numpy as np
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import kv_pool
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import DTYPES, dm
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import DRAM, TILE, _rope
 
@@ -227,9 +229,12 @@ class QsaPrefill:
         self.cos, self.sin = cos_tab, sin_tab
         self.eps = chain.eps
         s = self.s
-        # pool row width: 512 = [V | K]; the K-split chain (QWEN4_QSA_KSPLIT, F-QSA a) keeps [V | ones(32) | K] = 544: the prefill writes the ones block too
+        # pool row width: 512 = [V | K]; the K-split chain (QWEN4_QSA_KSPLIT, F-QSA a) keeps [V | ones(32) | K] = 544 (bf16; 576 in the fp8_e4m3 pool: + 32 pad): the prefill writes the ones block too.
+        # Every width / offset is the chain's ``KvLayout`` (P2): K is at ``layout.k_col``, NOT at ``kv_cols - head_dim`` (320 at 576: K[32:256] + the pad), the ones block is ``layout.ones_cols`` (NOT ``kv_cols - 2 hd``: 64 at 576).
+        self.layout = chain.layout
+        kv_pool.check_ready(self.layout, "prefill")
         self.kv_cols = chain.kv_cols
-        self.ones_cols = self.kv_cols - 2 * s.head_dim
+        self.ones_cols = self.layout.ones_cols
         self.write = write
         d = w.dims
         self.dims = d
@@ -713,7 +718,7 @@ class QsaPrefill:
                 kv = self._read_history(ch, user, lk)
                 kv = ttnn.to_layout(kv, tile, memory_config=DRAM)
                 v = ttnn.slice(kv, (0, 0, 0, 0), (1, 1, lk, hd), memory_config=DRAM)
-                k = ttnn.slice(kv, (0, 0, 0, self.kv_cols - hd), (1, 1, lk, self.kv_cols), memory_config=DRAM)
+                k = ttnn.slice(kv, (0, 0, 0, self.layout.k_col), (1, 1, lk, self.layout.k_col + hd), memory_config=DRAM)
                 qc, kc = self.mask_chunks
                 pc2 = (
                     ttnn.SDPAProgramConfig(

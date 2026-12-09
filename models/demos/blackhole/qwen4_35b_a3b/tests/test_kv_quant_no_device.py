@@ -7,7 +7,8 @@
 * row layouts (plain 512 B, K-split 576 B: 544 is not 64 B aligned), the byte model (576 / 640 B per user-token-layer, 2.76M / 2.49M tokens per pair);
 * the pool-op models with P1's page tables: owner ids == ``PagedRows.rows``, non-owner ids only in page 0, nothing outside the written rows changes;
 * every quantizer / layout / op-level MUTANT must be caught.
-Run from the repo root as every host test: ``env -u TT_VISIBLE_DEVICES TT_METAL_MOCK_CLUSTER_DESC_PATH=<blackhole_P150.yaml> pytest --confcutdir=tests`` (never ``--noconftest``)."""
+Run from the repo root as every host test: ``env -u TT_VISIBLE_DEVICES TT_METAL_MOCK_CLUSTER_DESC_PATH=<blackhole_P150.yaml> pytest --confcutdir=tests`` (never ``--noconftest``).
+"""
 
 import hashlib
 from pathlib import Path
@@ -201,6 +202,35 @@ def test_a_stock_typecast_through_the_truncating_packer_is_not_byte_identical():
     inr = _inrange()
     # if this ever reads 0, b9's packer model changed and the typecast-shortcut question must be re-opened
     assert int((dev[inr] != TABLE[inr]).sum()) == PACKER_MODEL_DIFFS
+
+
+# S4S6 silicon facts (window 2026-12-09, chip 2, tree ff8b9ca8ff9; p2/s4s6/out_1209_1030Z): the stock ``typecast(bf16 -> FP8)`` is a TRUNCATING quantizer on the normal range (0 of 3,792 patterns differ from rnd="trunc",
+# 1,770 differ from the contract), keeps e4m3 subnormals for [2^-9, 2^-6) (415 tiny patterns differ), writes 0x7F / 0xFF for overflow, and the device decodes 0x7F as +512.0 / 0xFF as -512.0.
+def test_the_stock_cast_measured_on_silicon_is_the_truncating_quantizer_not_the_contract():
+    inr = _inrange()
+    trunc = kq.quant_codes(kq.BITS, rnd="trunc")
+    assert (
+        int((trunc[inr] != TABLE[inr]).sum()) == 1770
+    )  # the silicon count of normal-range patterns the stock cast gets wrong
+    tiny = (np.abs(kq.F32) > 0) & (np.abs(kq.F32) < 2.0**-6)
+    assert (
+        int(tiny.sum()) == 30974 and (TABLE[tiny] & 0x7F == 0).all()
+    )  # the contract flushes the whole tiny class to the signed zero (the silicon cast keeps subnormal codes 1..7 for 415 of these patterns)
+
+
+def test_device_view_of_the_nan_class_bytes_is_plus_minus_512_every_valid_code_as_the_contract():
+    c = np.arange(256, dtype=np.uint8)
+    dv, cv = kq.dequant_device_view(c), kq.dequant_codes(c)
+    assert dv[0x7F] == 512.0 and dv[0xFF] == -512.0 and np.isnan(cv[0x7F]) and np.isnan(cv[0xFF])
+    same = np.ones(256, bool)
+    same[[0x7F, 0xFF]] = False
+    assert np.array_equal(
+        dv[same], cv[same]
+    )  # 254 codes (the 240 valid + the signed zero / subnormal-class bytes) decode identically
+    # the writer never emits them for a finite input: the contract table has 0x7F only for NaN inputs
+    fin = np.isfinite(kq.F32)
+    assert not np.isin(TABLE[fin], [0x7F, 0xFF]).any()
+    assert set(np.unique(TABLE[~fin & (kq.F32 != kq.F32)])) == {0x7F}
 
 
 def test_dequant_then_quant_is_the_identity_on_the_valid_codes():

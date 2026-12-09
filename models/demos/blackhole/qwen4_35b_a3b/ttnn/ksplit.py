@@ -18,6 +18,7 @@ row: the lane's top-k block ids ``[s * 512/k, (s + 1) * 512/k)`` (a row-major VI
 columns of the K=1 row ``[s * 2048/k, (s + 1) * 2048/k)`` and, for the LAST split only, the 64 tail columns (the 3 tail tokens + sentinels); the other
 splits get 64 sentinel columns (SENT / keep 0), so every virtual row is ``2048/k + 64`` wide.
 """
+
 from __future__ import annotations
 
 import os
@@ -328,9 +329,23 @@ def tripwire_every() -> int:
     return int(os.environ.get(ENV_TRIPWIRE, "0"))
 
 
+KV_WIDTH_E4M3 = (
+    KV_WIDTH + 32
+)  # 576: the raw fp8_e4m3 K-split pool row [V | ones | K | pad 32] (``kv_layout``: 544 B is not 64 B aligned); K is still at K_COL
+
+
 def strip_ones(x: torch.Tensor) -> torch.Tensor:
-    """A K-split pool tensor [.., 544] -> the plain [V | K] [.., 512] view (drops the ones columns); any other width is returned unchanged."""
-    return torch.cat([x[..., :HD], x[..., K_COL:]], dim=-1) if x.shape[-1] == KV_WIDTH else x
+    """A K-split pool tensor [.., 544] (bf16) or [.., 576] (fp8_e4m3, K at the same column, 32 pad columns after it) -> the plain [V | K] [.., 512] view (drops the ones and the pad columns); the plain width 512 is returned
+    unchanged, and so is anything NARROWER (no pool row is narrower than 512: toy tensors of the host tests); a width ABOVE 512 that is not a known K-split width is an ERROR (it used to be returned unconverted, which
+    hid a 576-wide pool)."""
+    w = x.shape[-1]
+    if w in (KV_WIDTH, KV_WIDTH_E4M3):
+        return torch.cat([x[..., :HD], x[..., K_COL : K_COL + HD]], dim=-1)
+    if w > 2 * HD:
+        raise ValueError(
+            f"strip_ones: width {w} is above the plain pool row (512) and is neither of the K-split widths (544 / 576)"
+        )
+    return x
 
 
 # --------------------------------------------------------------------------------------------------------------------------------------------
@@ -385,8 +400,10 @@ def kv_rows(v: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     return torch.cat([v.bfloat16(), ones, k.bfloat16()], dim=-1)
 
 
-def query_rows(qn: torch.Tensor, ks: KSplit) -> torch.Tensor:
-    """Sparse query of ONE head: qn [lanes, HD] (normalized + roped) -> [rows, KV_WIDTH]: zeros over V | ones, the lane's q replicated on its k rows."""
-    out = torch.zeros(ks.rows, KV_WIDTH, dtype=torch.bfloat16)
-    out[:, K_COL:] = qn.bfloat16().repeat_interleave(ks.k, dim=0)
+def query_rows(qn: torch.Tensor, ks: KSplit, width: int = KV_WIDTH) -> torch.Tensor:
+    """Sparse query of ONE head: qn [lanes, HD] (normalized + roped) -> [rows, width] (544; 576 for the fp8_e4m3 pool): zeros over V | ones (and the pad after q), the lane's q replicated on its k rows at K_COL."""
+    if width not in (KV_WIDTH, KV_WIDTH_E4M3):
+        raise ValueError(f"query_rows: width {width} is not a K-split query width (544 / 576)")
+    out = torch.zeros(ks.rows, width, dtype=torch.bfloat16)
+    out[:, K_COL : K_COL + HD] = qn.bfloat16().repeat_interleave(ks.k, dim=0)
     return out

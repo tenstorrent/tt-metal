@@ -12,6 +12,7 @@ the live lanes' non-zero bytes into a persistent zero-initialised sparse query).
 ``QWEN4_QSA_DRAFT_SCRATCH=1`` (default OFF; D-69 fix S): draft passes 2 .. k on the same caches without clobbering pass 1's KV / ring / compressed index rows.
 ``QWEN4_QSA_TAILFUSE=1`` (default OFF; D-116 item c): ``index_tail4`` and ``main_tail_live`` (+ kv_row_stage) in ONE program (qsa_q4.tails_fused: disjoint core rows) where both fit the
 compute grid (<= 16 lanes per chip); off, or 32 lanes = the two programs.
+``QWEN4_KV_FMT=e4m3`` (default ``bf16``; P2 F1): the KV pool of the QSA chains is raw fp8_e4m3 (``kv_layout.KvLayout``; plain 512 B / K-split 576 B rows); off = the bf16 pool bit for bit.
 ``QWEN4_QSA_ONE_INDEX=1`` (default OFF; Stage C / K1): the MTP index pass is ONE ``index_tail4`` program for all rows of a user (``rows_per_user`` lanes per pair, qsa_q4 K1)
 instead of one program per row; off, or ``rows_per_user`` 1 = unchanged.
 """
@@ -24,10 +25,21 @@ ENV_ROWS34 = "QWEN4_QSA_ROWS34"
 ENV_DRAFT = "QWEN4_QSA_DRAFT_SCRATCH"
 ENV_TAILFUSE = "QWEN4_QSA_TAILFUSE"
 ENV_ONE_INDEX = "QWEN4_QSA_ONE_INDEX"
+ENV_KV_FMT = "QWEN4_KV_FMT"
 
 
 def ksplit_on() -> bool:
     return os.environ.get(ENV_KSPLIT, "0") == "1"
+
+
+def kv_fmt() -> str:
+    """``QWEN4_KV_FMT`` (default ``bf16`` = today's pool, bit for bit): ``e4m3`` = the raw fp8_e4m3 KV pool (P2 F1, ``kv_layout``).  Any other value is an error, never a silent default."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import kv_layout
+
+    fmt = os.environ.get(ENV_KV_FMT, "bf16")
+    if fmt not in kv_layout.FMTS:
+        raise ValueError(f"{ENV_KV_FMT}={fmt!r}: expected one of {kv_layout.FMTS}")
+    return fmt
 
 
 def live_lanes_on() -> bool:
@@ -72,6 +84,8 @@ def chain_options() -> dict:
         opts.update(idx_tail=True, sel_pipe=True, post_tiles=2, seg_mask=True, mt_live=True)
     if ksplit_on():
         opts["ksplit"] = True
+    if kv_fmt() != "bf16":
+        opts["kv_fmt"] = kv_fmt()
     if tailfuse_on():
         opts["tail_fuse"] = True
     if one_index_on():

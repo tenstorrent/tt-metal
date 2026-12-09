@@ -15,6 +15,7 @@ import contextlib
 import os
 
 import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import kv_pool
 
 ENV = "QWEN4_RESET"
 METHOD_ENV = "QWEN4_RESET_METHOD"  # "copy": always zeros_like + copy (gate R measures what the fallback costs); anything else: fill first
@@ -38,7 +39,10 @@ def device() -> bool:
 
 
 def zero_(t) -> str:
-    """Zero the existing device tensor ``t`` in place without any host tensor; returns the method used."""
+    """Zero the existing device tensor ``t`` in place without any host tensor; returns the method used.  An FP8 tensor (the P2 KV pool): ``fill`` / ``zeros_like`` refuse it, so zero blocks are written (``kv_pool.zero_``)."""
+    if kv_pool.is_fp8(t):
+        STATS["fp8_blocks"] = STATS.get("fp8_blocks", 0) + 1
+        return kv_pool.zero_(t)
     key = (str(t.dtype), str(t.layout), repr(t.memory_config()))
     if os.environ.get(METHOD_ENV) != "copy" and _method.get(key, "fill") == "fill":
         try:

@@ -11,6 +11,7 @@ kernel that holds the head count:
 
 Import this module before calling ``qsa_block.main_tail`` / ``post_attention`` (the functions read the globals at call time).
 """
+
 from ... import ksplit as ksp
 from .. import program as fp
 from .. import qsa_block as qb
@@ -582,8 +583,8 @@ def index_tail4(
     xy = lambda c: coords[(c.x, c.y)]
     pairs = range(npairs)  # pair j: rpu lanes from lanes[j] (none for j >= users), query head j when j < heads
     q = lambda j: int(query and j < heads)
-    lane_of = (
-        lambda j: lanes[j] if j < users else (lanes[0] if users else 0)
+    lane_of = lambda j: (
+        lanes[j] if j < users else (lanes[0] if users else 0)
     )  # key-less pairs: placeholder, never read (lane_count 0)
     count = lambda j: rpu if j < users else 0  # pair j runs lanes lane_of(j) .. + count(j) - 1, all of user user_of[j]
     base_of = lambda j: user_of[j] if j < users else (user_of[0] if users else 0)  # ring / cache user of pair j
@@ -760,13 +761,14 @@ def main_tail_live(
     k_first=0,
     v_first=0,
     ks=None,
+    q_cols: int | None = None,
     build_only: bool = False,
 ):
     """``qsa_block.main_tail`` (kv_stage form) into the PERSISTENT sparse-query buffer ``query`` [1, 32, rows, 512] bf16 ROW_MAJOR, which the caller zero-filled
     once: only the live lanes ``live = (lo, hi)`` of the 8 query heads are written, and only their non-zero bytes (the zero V half, the 24 absent heads
     and the dead lanes keep their zeros): the head's norm-core writer issues 192 instead of 512 NoC writes. Same cores, CBs, semaphores and
     handoffs as ``main_tail`` (the two writer kernels are the *_live copies with two more runtime args). Returns ``query``.
-    ``ks`` (``ksplit.KSplit``, F-QSA a): ``query`` is [1, 32, ks.rows, 544] and every live lane's q row is written to its ``ks.k`` virtual rows
+    ``ks`` (``ksplit.KSplit``, F-QSA a): ``query`` is [1, 32, ks.rows, ``q_cols``] (default 544; the raw fp8_e4m3 K-split pool: 576, ``kv_layout.KvLayout.q_cols``; q at byte 576 in both) and every live lane's q row is written to its ``ks.k`` virtual rows
     (*_live_ks writers: gather into scratch CB 29, one write per virtual row; same CB / semaphore protocol plus the scratch CB).
     ``build_only``: return the ``Parts`` of the launch instead of running it (``tails_fused``).
     """
@@ -779,7 +781,11 @@ def main_tail_live(
     qb._window(k_ws, k_first, qb.HEAD_DIM, "k")
     qb._window(v_ws, v_first, qb.HEAD_DIM, "v")
     lo, hi = live
-    want = (1, qb.SPARSE_HEADS, ks.rows, ksp.KV_WIDTH) if ks else (1, qb.SPARSE_HEADS, rows, qb.KV_WIDTH)
+    want = (
+        (1, qb.SPARSE_HEADS, ks.rows, q_cols or ksp.KV_WIDTH)
+        if ks
+        else (1, qb.SPARSE_HEADS, rows, q_cols or qb.KV_WIDTH)
+    )
     if tuple(query.shape) != want or query.layout != ttnn.ROW_MAJOR_LAYOUT:
         raise ValueError(f"query must be ROW_MAJOR {list(want)}, got {tuple(query.shape)}")
     if ks and (ks.lanes != hi - lo or ks.k < 2):

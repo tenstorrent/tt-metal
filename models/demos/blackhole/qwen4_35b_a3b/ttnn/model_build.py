@@ -23,7 +23,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import embedding_head as eh
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, moe_front_flag, reset_fast
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, kv_pool, moe_front_flag, reset_fast
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import HCStock
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
@@ -640,7 +640,15 @@ class ConverterLayer:
             self.mix.reset()
         else:
             ch = self.mix.chain
-            for t, dt in ((ch.kv, ttnn.bfloat16), (ch.idx, ttnn.bfloat16), (ch.ring, ttnn.bfloat16)):
+            for t in (ch.kv, ch.idx, ch.ring):
+                dt = (
+                    t.dtype
+                )  # bf16 for every tensor but the P2 fp8_e4m3 pool (never a literal: the pool's format is the layout's)
+                if kv_pool.is_fp8(
+                    t
+                ):  # fill / zeros_like refuse FP8 and a host image of the pool cannot exist: zero blocks written on the device, in BOTH reset modes
+                    kv_pool.zero_(t)
+                    continue
                 if (
                     reset_fast.device()
                 ):  # QWEN4_RESET=device: zeros written on the device into the same buffer, no host tensor

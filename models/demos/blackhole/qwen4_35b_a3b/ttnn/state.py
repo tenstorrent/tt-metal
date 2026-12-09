@@ -34,7 +34,7 @@ def _pad(n: int, to: int = TILE) -> int:
 
 @dataclass(frozen=True)
 class Buf:
-    """One state tensor: logical ``shape``, dtype name ('bf16' | 'fp32'), layout ('tile' | 'rm'), payload bytes."""
+    """One state tensor: logical ``shape``, dtype name ('bf16' | 'fp32' | 'e4m3' = raw fp8, the P2 KV pool), layout ('tile' | 'rm'), payload bytes."""
 
     name: str
     shape: tuple[int, ...]
@@ -43,7 +43,7 @@ class Buf:
 
     @property
     def bytes(self) -> int:
-        item = {"bf16": 2, "fp32": 4}[self.dtype]
+        item = {"bf16": 2, "fp32": 4, "e4m3": 1}[self.dtype]
         dims = list(self.shape)
         if self.layout == "tile":
             dims[-2], dims[-1] = _pad(dims[-2]), _pad(dims[-1])
@@ -81,8 +81,9 @@ class StateSpec:
         tp: int = 4,
         live: int | None = None,
         kv_pool_pages: int | None = None,
+        kv_fmt: str = "bf16",
     ) -> "StateSpec":
-        """``live`` = B live users (default ``users``): the GDN state / ring rows are B (the QSA pool, PLE ring and residual stay the 32-row carrier).
+        """``kv_fmt`` ('bf16' default | 'e4m3', P2 F1): the dtype of the KV pool (``qsa_kv``; the plain 512-wide row: 1024 B -> 512 B per token).  ``live`` = B live users (default ``users``): the GDN state / ring rows are B (the QSA pool, PLE ring and residual stay the 32-row carrier).
         ``kv_pool_pages`` (paged KV, P1): pages of 128 rows per pair pool (``PagedKV.n_pages``); the KV pool is then ``[1, 1, pages * 128, 2hd]`` (the static slab's ``qusers * ctx`` rows + the reserved pages by default) and the
         block table ``[1, 1, 32, block_rows]`` fp32 is added once per chip.  The index cache and ring stay per-lane slabs.
         """
@@ -96,7 +97,11 @@ class StateSpec:
         qusers = users // q.dp
         ctx = _pad(context + DECODE_WINDOW, 128)
         block_rows = ctx // cfg.index_compress_ratio + TILE
-        kv_row = 2 * cfg.qsa_head_dim * q.kv_heads_per_chip  # [V|K] of the chip's kv head(s)
+        if kv_fmt not in ("bf16", "e4m3"):
+            raise ValueError(f"kv_fmt {kv_fmt!r}: bf16 | e4m3")
+        kv_row = (
+            2 * cfg.qsa_head_dim * q.kv_heads_per_chip
+        )  # [V|K] of the chip's kv head(s) (plain row; the K-split's ones / pad columns are not part of this accounting)
         hid, br = cfg.hidden_size, cfg.residual_branches
         gdn = (
             Buf("gdn_state", (live, *g.state_shape), "fp32", "tile"),
@@ -106,7 +111,7 @@ class StateSpec:
             Buf(
                 "qsa_kv",
                 (1, qusers, ctx, kv_row) if kv_pool_pages is None else (1, 1, kv_pool_pages * PAGE, kv_row),
-                "bf16",
+                kv_fmt,
                 "rm",
             ),
             Buf("qsa_idx", (qusers, 1, block_rows, cfg.index_head_dim), "bf16", "tile"),
@@ -154,10 +159,14 @@ def allocate(mesh, buf: Buf, memory_config=None, *, zero: bool = False):
     import torch
 
     memory_config = memory_config or ttnn.DRAM_MEMORY_CONFIG
-    dt = {"bf16": ttnn.bfloat16, "fp32": ttnn.float32}[buf.dtype]
+    dt = {"bf16": ttnn.bfloat16, "fp32": ttnn.float32, "e4m3": ttnn.DataType.FP8_E4M3}[buf.dtype]
     ly = ttnn.TILE_LAYOUT if buf.layout == "tile" else ttnn.ROW_MAJOR_LAYOUT
     dev = ttnn.allocate_tensor_on_device(ttnn.Shape(buf.shape), dt, ly, mesh, memory_config)
-    if zero:
+    if zero and buf.dtype == "e4m3":  # no host float32 image / ``fill`` for FP8: zero blocks written by ``kv_pool``
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import kv_pool
+
+        kv_pool.zero_(dev)
+    elif zero:
         tdt = {"bf16": torch.bfloat16, "fp32": torch.float32}[buf.dtype]
         host = ttnn.from_torch(torch.zeros(buf.shape, dtype=tdt), dtype=dt, layout=ly)
         ttnn.copy_host_to_device_tensor(host, dev)

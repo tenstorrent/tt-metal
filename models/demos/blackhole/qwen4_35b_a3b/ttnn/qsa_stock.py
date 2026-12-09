@@ -17,6 +17,7 @@ Qwen4 (constants from ``tt/qsa.QsaDims``) and for the SAME-POSITION benchmark (e
   * one merged projection ``[2048 -> 5248]`` = index_q 512 | index_k 128 | q+gate 4096 | k 256 | v 256 on the DRAM-sharded pipeline matmul.
 Position-dependent inputs are tiny device tensors (``StepInputs``) that the caller refreshes in place before every replay.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -26,6 +27,8 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import kv_layout, kv_pool
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import kv_quant_ref as kq
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import (  # dm = main's decode_matmul.py loaded in place
     DTYPES,
@@ -166,8 +169,11 @@ class QsaShape:
     @property
     def kv_bytes(
         self,
-    ):  # this chip's KV pool of one layer: users x ctx rows of [v | k] = 2 x head_dim bf16 (one kv head)
-        return self.users * self.ctx * 2 * self.head_dim * 2
+    ):  # this chip's KV pool of one layer: users x ctx rows of [v | k] = 2 x head_dim bf16 (one kv head); the other pool formats: ``kv_bytes_of``
+        return self.kv_bytes_of(kv_layout.KvLayout("bf16"))
+
+    def kv_bytes_of(self, layout: "kv_layout.KvLayout") -> int:
+        return kv_layout.kv_bytes(layout, self.users, self.ctx)
 
     @property
     def index_bytes(
@@ -520,6 +526,7 @@ class QsaChipStock:
         sink_x=None,
         tail_fuse=False,
         one_index=False,
+        kv_fmt="bf16",
     ):
         self.dev, self.s, self.row0, self.chunk, self.idx_gather = dev, s, row0, sdpa_chunk, idx_gather
         # lane = (user, row): rows_per_user = 2 (MTP k=1) puts a user's rows n, n+1 on the adjacent lanes row0 + 2u, row0 + 2u + 1; ``s.users`` stays the number
@@ -580,10 +587,18 @@ class QsaChipStock:
         self.sink_x = (
             ksp.sink_x() if sink_x is None else float(sink_x)
         )  # per-layer override of QWEN4_QSA_KSPLIT_X (ksplit.choose_sink)
-        self.kv_cols = ksp.KV_WIDTH if self.ks else 2 * s.head_dim
+        # P2: every width / offset of the pool row and the sparse query row comes from ``kv_layout`` (bf16: 544 K-split / 512 plain, as before; e4m3: 576 / 512)
+        self.layout = kv_layout.KvLayout(kv_fmt, bool(self.ks), s.head_dim)
+        kv_pool.check_ready(self.layout, "decode")
+        if self.layout.fmt != "bf16" and not (fused and kv_mode == "row"):
+            raise ValueError(
+                f"the {self.layout.fmt} KV pool needs the fused chain with kv_mode 'row' (the 32-row slab writer and the unfused qsa_block chain are bf16-only)"
+            )
+        self.kv_cols = self.layout.row_cols
+        self.q_cols = self.layout.q_cols  # the sparse query is bf16 and as wide as the pool row in ELEMENTS
         self.sq_buf = (
             ttnn.from_torch(
-                torch.zeros(1, 32, self.ks.rows if self.ks else TILE, self.kv_cols).bfloat16(),
+                torch.zeros(1, 32, self.ks.rows if self.ks else TILE, self.q_cols).bfloat16(),
                 dtype=ttnn.bfloat16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=dev,
@@ -684,15 +699,25 @@ class QsaChipStock:
         kv_shape = (
             (1, 1, s.rm.pool.n_pages * PAGE, self.kv_cols) if s.rm.paged else (1, s.users, s.ctx, self.kv_cols)
         )  # paged: one flat pool of the pair
-        kv0 = torch.zeros(kv_shape).bfloat16()
-        if self.ks:
-            kv0[
-                ..., s.head_dim : ksp.K_COL
-            ] = 1.0  # the constant-1 value columns (the writers never touch them... kv_row_writer_ks rewrites the same 1.0)
-            kv0.view(-1, self.kv_cols)[
-                s.rm.zero, s.head_dim : ksp.K_COL
-            ] = 0.0  # F-1: the dummy-key row (all-zero, ones too) of the empty virtual rows
-        self.kv = ttnn.from_torch(kv0, dtype=ttnn.bfloat16, layout=rm, device=dev, memory_config=DRAM)
+        if self.layout.fmt == "bf16":
+            kv0 = torch.zeros(kv_shape).bfloat16()
+            if self.ks:
+                kv0[
+                    ..., s.head_dim : self.layout.k_col
+                ] = 1.0  # the constant-1 value columns (the writers never touch them... kv_row_writer_ks rewrites the same 1.0)
+                kv0.view(-1, self.kv_cols)[
+                    s.rm.zero, s.head_dim : self.layout.k_col
+                ] = 0.0  # F-1: the dummy-key row (all-zero, ones too) of the empty virtual rows
+            self.kv = ttnn.from_torch(kv0, dtype=ttnn.bfloat16, layout=rm, device=dev, memory_config=DRAM)
+        else:  # raw fp8_e4m3 (P2 F1): [1, 1, rows, cols], created and filled block by block (kv_pool: no zeros / full / host image of the pool)
+            if kv_shape[0] != 1 or kv_shape[1] != 1:
+                kv_shape = (
+                    1,
+                    1,
+                    kv_shape[1] * kv_shape[2],
+                    self.kv_cols,
+                )  # the static slab as ONE flat tensor [1, 1, users * ctx, cols]
+            self.kv = kv_pool.create(dev, self.layout, kv_shape[2], zero_rows=[s.rm.zero] if self.ks else [])
         self.kv_flat = ttnn.experimental.view(self.kv, (1, 1, kv_shape[1] * kv_shape[2], self.kv_cols))
         if self.ks:
             self._init_ksplit(dev, w_scale=s.head_dim**-0.5)
@@ -766,14 +791,16 @@ class QsaChipStock:
         if hist > s.ctx - 1:  # audit 2 F2-2: rows [0, hist) must stay below the all-zero dummy row ctx - 1 of user 0
             raise ValueError(f"history {hist} > ctx - 1 = {s.ctx - 1}: it would overwrite the all-zero dummy row")
         paged = s.rm.paged
+        if self.layout.fmt != "bf16":
+            return self._load_history_fp8(keys, values, raw_blocks)
         kv = torch.zeros(
             (1, 1, s.rm.pool.n_pages * PAGE, self.kv_cols) if paged else (1, s.users, s.ctx, self.kv_cols),
             dtype=torch.bfloat16,
         )
         if self.ks:
-            kv[..., s.head_dim : ksp.K_COL] = 1.0
+            kv[..., s.head_dim : self.layout.k_col] = 1.0
             kv.view(-1, self.kv_cols)[
-                s.rm.zero, s.head_dim : ksp.K_COL
+                s.rm.zero, s.head_dim : self.layout.k_col
             ] = 0.0  # F-1: the dummy-key row stays all-zero (the model's reset zeroes the ones too)
         rows = ksp.kv_rows(values[:, 0], keys[:, 0]) if self.ks else torch.cat([values[:, 0], keys[:, 0]], dim=-1)
         if paged:  # user u's history goes to its pages (the pair's table must map ``hist`` rows of every user)
@@ -782,9 +809,26 @@ class QsaChipStock:
         else:
             kv[0, :, :hist] = rows
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(kv, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT), self.kv)
+        self._load_idx(raw_blocks)
+
+    def _load_idx(self, raw_blocks):
+        s = self.s
         idx = torch.zeros(s.users, 1, s.block_rows, s.idx_dim, dtype=torch.bfloat16)
         idx[:, 0, : raw_blocks.shape[1]] = raw_blocks
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(idx, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), self.idx)
+
+    def _load_history_fp8(self, keys, values, raw_blocks):
+        """The FP8 pool's history: the rows ``[V | ones | K | pad]`` quantized by the byte contract (``kv_quant_ref.quant_row``, the host twin of the device quantizer), written over the user's rows by runs (``kv_pool.write_row_ids``); the pool is NOT rebuilt (the rows of other users and the zero row stay)."""
+        s = self.s
+        hist = keys.shape[2]
+        bits = lambda x: x.bfloat16().contiguous().view(torch.int16).numpy().astype(np.uint16)  # noqa: E731
+        for u in range(s.users):
+            codes = np.stack(
+                [kq.quant_row(bits(values[u, 0, t]), bits(keys[u, 0, t]), bool(self.ks)) for t in range(hist)]
+            )
+            rows = s.rm.rows(u, np.arange(hist)) if s.rm.paged else u * s.ctx + np.arange(hist)
+            kv_pool.write_row_ids(self.dev, self.kv, np.asarray(rows, dtype=np.int64), codes)
+        self._load_idx(raw_blocks)
 
     def check_dummy_row(self, where: str = ""):
         """Audit 2 F2-2: ONE small readback of pool row (user 0, ctx - 1) = the all-zero dummy key / dead-lane row (V 0, ones 0, K 0); raises when it is not zero.
@@ -792,8 +836,13 @@ class QsaChipStock:
         """
         s = self.s
         z = s.rm.zero if s.rm.paged else s.ctx - 1  # the zero row of the flat pool (paged) / row ctx - 1 of user 0
-        row = ttnn.to_torch(ttnn.slice(self.kv, (0, 0, z, 0), (1, 1, z + 1, self.kv_cols)))
-        bad = float(row.float().abs().max())
+        sl = ttnn.slice(self.kv, (0, 0, z, 0), (1, 1, z + 1, self.kv_cols))
+        if (
+            self.layout.fmt != "bf16"
+        ):  # FP8: the BYTES (single-device ``to_torch`` refuses FP8; 0x00 is the only zero, 0x80 = -0.0 is not a pool byte either)
+            bad = float(kv_pool.read_bytes(self.dev, sl).any())
+        else:
+            bad = float(ttnn.to_torch(sl).float().abs().max())
         if bad != 0.0:
             raise AssertionError(f"dummy row (row {z}) is not all zero{' ' + where if where else ''}: absmax {bad}")
 
@@ -814,7 +863,9 @@ class QsaChipStock:
     draft_index_state: bool = (
         False  # mutation sanity ONLY: the draft pass runs the normal row programs (writes real index state)
     )
-    tap: tuple = ()  # names whose value is copied to host (self.dbg) before they are freed (PCC debugging; never in a trace)
+    tap: (
+        tuple
+    ) = ()  # names whose value is copied to host (self.dbg) before they are freed (PCC debugging; never in a trace)
 
     _paged = None
     _paged_frozen = False
@@ -1126,6 +1177,7 @@ class QsaChipStock:
                     k_first=f_k,
                     v_first=f_v,
                     ks=self.ks,
+                    q_cols=self.q_cols,
                 )
 
             def f_index_tail():
