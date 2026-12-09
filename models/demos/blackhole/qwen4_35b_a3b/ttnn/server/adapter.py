@@ -130,12 +130,17 @@ def check_width_buckets(max_model_len):
 
 
 def max_servable_context():
-    """S4 (b): the largest ``max_model_len`` the SP4 QSA prefill can serve.  Its block mask is ``qsa_prefill.BLK_COLS`` wide and needs ``ctx // 4 + TILE < BLK_COLS`` compressed rows for a pool of ``ctx = context + 128`` rows,
-    so with BLK_COLS = 4096 the bound is context 16127 -> 16000 (a multiple of 128): 16384 is NOT servable (``chunk_violation`` refuses every prompt above 2051 tokens), 32K needs BLK_COLS 16384 (host-side op composition).
+    """S4 (b) / P4 T3: the largest ``max_model_len`` the SP4 QSA prefill can serve.  Composite (``QWEN4_PF_QSA_ROWS`` unset): its block mask is ``qsa_prefill.BLK_COLS`` wide and needs ``ctx // 4 + TILE < BLK_COLS`` compressed
+    rows for a pool of ``ctx = context + 128`` rows, so with BLK_COLS = 4096 the bound is context 16127 -> 16000 (a multiple of 128): 16384 is NOT servable (``chunk_violation`` refuses every prompt above 2051 tokens).
+    Rows path (``QWEN4_PF_QSA_ROWS=1``, ``qsa_rows``): no block mask, so the bound is the program's full context (``qsa_rows.MAX_CONTEXT``); which tier the catalog may use is decided by the tier ladder, and with the six
+    base chunk widths a tier above 16384 must be a multiple of 4096 (an other tail pads past the slot: ``check_width_buckets`` refuses it at boot).
     """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_rows
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver
-    from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_prefill import BLK_COLS, TILE
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_prefill import BLK_COLS, TILE, rows_enabled
 
+    if rows_enabled():
+        return qsa_rows.MAX_CONTEXT
     ctx_max = (BLK_COLS - 1 - TILE) * 4 + 3  # block_rows = ctx // 4 + TILE <= BLK_COLS - 1
     return (ctx_max - driver.DECODE_WINDOW) // 128 * 128
 
@@ -248,7 +253,7 @@ class Qwen4MTPForCausalLM:
             max_seq_len % 128 or not 256 <= max_seq_len <= limit
         ):  # SP4 SlotTable / plan_chunks need a multiple of 128 (driver.py); S4: the upper bound is the QSA prefill block mask (``max_servable_context``), no longer a build_driver constant
             raise ValueError(
-                f"max_model_len {max_seq_len}: need a multiple of 128 in 256..{limit} (S4: the SP4 QSA prefill block mask is {limit + 128} pool rows wide at most, qsa_prefill.BLK_COLS; 32K needs a wider mask)"
+                f"max_model_len {max_seq_len}: need a multiple of 128 in 256..{limit} (S4: the SP4 QSA prefill block mask is {limit + 128} pool rows wide at most, qsa_prefill.BLK_COLS; a longer tier needs QWEN4_PF_QSA_ROWS=1, the P4 index-rows path)"
             )
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import levers
 

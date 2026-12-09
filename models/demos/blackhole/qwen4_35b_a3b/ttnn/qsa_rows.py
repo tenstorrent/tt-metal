@@ -34,6 +34,8 @@ BODY = ksp.BODY  # 2048 token rows of the selected blocks
 TAIL = ksp.TAIL  # 64 columns: the (<= ratio - 1) tail tokens + sentinels
 ROW_W = BODY + TAIL  # 2112 = QsaShape.pad_to of the fast decode chain
 SENT = ksp.SENT
+# the program's full context (LONG_CONTEXT_PLAN): the largest max_model_len of the rows path (``adapter.max_servable_context``)
+MAX_CONTEXT = 1 << 20
 DENSE_CTX = 2051  # qsa_prefill.DENSE_CTX: p + 1 <= 2051 -> dense regime (no indexer)
 DENSE_ROWS = BODY  # positions below it: every visible token selected, the row is a host table
 SUB_ROWS_MAX = (

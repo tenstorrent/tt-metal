@@ -4,7 +4,7 @@
 
 ``python -m models.demos.blackhole.qwen4_35b_a3b.ttnn.server.launch 4`` prints ``export`` lines and the command for B = 4 (any of 4 / 8 / 16);
 ``--off`` prints the all-levers-off bisect entry, ``--va`` the verdict-advance catalog entry (S4, not S1-S3), ``--vlm`` the image entry (qwen4_vlm_b4; its V3 device tower by default, ``--vision-tower=host`` the host tower V2).
-S4 options: ``--max-model-len=N`` (the context tier, N <= adapter.max_servable_context() = 16000; the width buckets follow), ``--interleave-prefill-steps=K`` (plugin decode interleave).
+S4 options: ``--max-model-len=N`` (the context tier, N <= adapter.max_servable_context() = 16000, or 1048576 with QWEN4_PF_QSA_ROWS=1 where a tier above 16384 is a multiple of 4096; the width buckets follow), ``--interleave-prefill-steps=K`` (plugin decode interleave).
 tests/server/test_launch.py feeds it through vLLM's own parser and engine-config build (mock cluster, no chips).
 """
 
