@@ -100,15 +100,16 @@ def record(fn):
 
 
 class Rig:
-    def __init__(self, mesh, weights, paged_idx: bool, layers: int = 1, ksplit: bool = False):
+    def __init__(self, mesh, weights, paged_idx: bool, layers: int = 1, ksplit: bool = False, users: int = U):
         ws, cfg = weights
         self.mesh = mesh
-        self.pk = PagedKV(h=U, pool_users=U, ctx=CTX, shuffle_seeds=(1, 2))
-        for lane in range(U):
+        self.users = users  # users per chip: 4 = the B = 8 window (8 lanes), 2 = the B = 4 shape (4 lanes)
+        self.pk = PagedKV(h=users, pool_users=users, ctx=CTX, shuffle_seeds=(1, 2))
+        for lane in range(users):
             self.pk.reserve(lane, 1000 + 300 * lane)
         self.px = pi.PagedIdx(self.pk, layers=layers) if paged_idx else None
         self.shape = QsaShape.from_dims(
-            ws.dims, users=U, ctx=CTX, rowmap=self.pk.rowmaps[0], pad_to=2112 if ksplit else 0
+            ws.dims, users=users, ctx=CTX, rowmap=self.pk.rowmaps[0], pad_to=2112 if ksplit else 0
         )  # K-split: the sparse row is BODY + TAIL = 2112 wide (ksplit.split_tables)
         self.chain = QsaChipStock(
             mesh, ws, self.shape, 0, wdtype="bf8", sdpa_chunk=32, fused=True, mask_out=False, kv_mode="row",
@@ -122,7 +123,7 @@ class Rig:
             self.tab = pi.IdxTable(mesh, self.px, 0, RPU, self.shape.block_rows)
             self.px.attach(self.chain)
         cos, sin = qd.rope_table(cfg, CTX)
-        self.si = qs.StepInputs(self.shape, 0, cos.float(), sin.float(), U, RPU)
+        self.si = qs.StepInputs(self.shape, 0, cos.float(), sin.float(), users, RPU)
 
     def feed(self, lp):
         host = self.si.host_lanes(lp)
@@ -298,18 +299,26 @@ def expect(exc, pattern):
     return pytest.raises(exc, match=pattern)  # allow-pytest.raises: no repo-level fixture under --confcutdir
 
 
-def test_paged_idx_under_ksplit_builds_and_runs_through_op_validation(mesh, weights):
+@pytest.mark.parametrize(
+    "users", [U, 2]
+)  # 4 users x 2 rows = 8 lanes (the B = 8 window), 2 users = 4 lanes (the B = 4 shape, where K-split is a default)
+def test_paged_idx_under_ksplit_builds_and_runs_through_op_validation(mesh, weights, users):
     """B = 4 turns K-split (+ the K2a stream) on by default (``model.STACK_LEVERS``).  The index path has no K-split argument (``index_tail4`` / S1 / the pad / the seam never see the 544-wide KV rows); the K-split
     chain consumes the top-k ids as a free VIEW ``[32, 512] -> [32 k, 512 / k]`` (``selection_row_ks``), which needs the seam's output to be the stock ``[1,1,32,512]`` uint32 row-major tensor.  Every step of the paged-index K-split
     chain runs through the real op validation; the K-split ops (main tail, selection, post attention) are the same calls as the static K-split chain's.
     """
-    static = Rig(mesh, weights, paged_idx=False, ksplit=True)
-    assert static.chain.ks is not None and static.chain.kv_cols == 544
-    static.feed(LP)
+    static = Rig(mesh, weights, paged_idx=False, ksplit=True, users=users)
+    assert (
+        static.chain.ks is not None
+        and static.chain.kv_cols == 544
+        and static.chain.ks.k == 8
+        and static.chain.ks.rows == 8 * users * RPU
+    )
+    static.feed(LP[: users * RPU])
     off = [c[0] for c in static.run()]
-    rig = Rig(mesh, weights, paged_idx=True, ksplit=True)
+    rig = Rig(mesh, weights, paged_idx=True, ksplit=True, users=users)
     assert rig.chain.ks is not None and rig.chain.pidx is rig.px and rig.chain.idx_flat is None
-    rig.feed(LP)
+    rig.feed(LP[: users * RPU])
     calls = rig.run()
     names = [c[0] for c in calls]
     assert (
@@ -322,3 +331,15 @@ def test_paged_idx_under_ksplit_builds_and_runs_through_op_validation(mesh, weig
     assert [n for n in names if n not in skip] == [
         n for n in off if n not in skip
     ]  # nothing else of the K-split chain changed
+
+
+KS_GOLDEN = Path(__file__).with_name("idx_chain_off_ksplit_ops.golden.json")
+
+
+@pytest.mark.parametrize("users", [U, 2])
+def test_flag_off_ksplit_op_sequence_is_the_base_tree_golden(mesh, weights, users):
+    """Flag off + K-split on (the B = 4 default): the static chain's op sequence is the one the base tree (5047efbdc06) records (``KS_GOLDEN``, recorded there for 4 and 2 users per chip)."""
+    rig = Rig(mesh, weights, paged_idx=False, ksplit=True, users=users)
+    assert rig.chain.pidx is None and rig.chain.ks is not None
+    rig.feed(LP[: users * RPU])
+    assert rig.run() == json.loads(KS_GOLDEN.read_text())[f"u{users}"]

@@ -14,7 +14,7 @@ mapped pages of a SHUFFLED pool, random bytes everywhere else), same lane positi
 
 Cases: ``ph{0..3}`` (phase = which lane completes a block / crosses a page edge) x ``perm`` (all users live) and ``idle`` (user 1 parked).  ``--mutant``: a BROKEN host feed / call, expected DETECTED
 (``valid_plus1``, ``valid_all``, ``tile_static``, ``table_shift``, ``idle_not_scratch``, ``bound_small``).  Time: one chain build per flavour (the sim uploads the weights twice).
-``--ksplit`` builds both chains with K-split on (``QWEN4_QSA_KSPLIT``, the B = 4 default): the index ops take no K-split argument, so the same cases must pass bit for bit.
+``--users 2`` = 2 users per chip (4 lanes, the B = 4 shape; default 4 users = 8 lanes).  ``--ksplit`` builds both chains with K-split on (``QWEN4_QSA_KSPLIT``, the B = 4 default): the index ops take no K-split argument, so the same cases must pass bit for bit.
 Run: ``bin/sim.sh run c-idx -t 3000 -- bash -c '<built tree env>; python sim_idx_dec_rungs.py [--cases ph0_perm ...] [--mutant NAME]'`` (stock ``pad`` needs the built tree's runtime, see ``sim_paged_rungs.py``).
 """
 
@@ -99,8 +99,8 @@ class Rig:
     def set_idle(self, idle: bool):
         self.idle = idle
         self.pk.set_live(
-            [1, 0, 1, 1, 0, 0, 0, 0] if idle else [1, 1, 1, 1, 0, 0, 0, 0]
-        )  # user 1 of pair 0 parked (an idle lane of the server)
+            ([1, 0] + [1] * (U - 2) if idle else [1] * U) + [0] * U
+        )  # user 1 of pair 0 parked (an idle lane of the server); pair 1 is empty
 
     def init_state(self, idx0, pool0, ring0, y0):
         ch = self.chain
@@ -257,6 +257,13 @@ def main():
     ap.add_argument("--cases", nargs="*", default=None)
     ap.add_argument("--mutant", choices=MUTANTS, default=None)
     ap.add_argument(
+        "--users",
+        type=int,
+        choices=(2, 4),
+        default=4,
+        help="users per chip (rows_per_user 2): 4 = the B = 8 window (8 lanes), 2 = the B = 4 shape (4 lanes)",
+    )
+    ap.add_argument(
         "--ksplit",
         action="store_true",
         help="both chains with K-split on (B = 4 default): the index path must not notice",
@@ -268,6 +275,8 @@ def main():
         "--tol", type=float, default=2**-6
     )  # per-score relative error vs the stock wide scorer (bf16 sums of 4 heads)
     a = ap.parse_args()
+    global U
+    U = a.users
     cases = a.cases or [f"ph{p}_{k}" for p in range(4) for k in ("perm", "idle")]
     ws_all, cfg = qd.load_weights(3)
     ws = ws_all.chip_shard(cfg.per_chip(4).qsa, 0)
