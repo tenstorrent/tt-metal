@@ -24,9 +24,11 @@ namespace ttnn {
 //   reduce         None | "sum" | "prod" | "mean" | "amax" | "amin"
 //   include_self   with a reduce: x's own value is a term
 //   memory_config  None or x's own
-//   output_tensor  preallocated output: x itself (the op writes x where it is)
+//   output_tensor  preallocated output of x's spec: x itself is written in place; another tensor receives x with
+//                  the writes applied (x is left as it was), and is returned
 //
-// Contract violations throw std::invalid_argument (ValueError); a non-TILE layout throws UnsupportedAxisValue.
+// Contract violations throw std::invalid_argument (ValueError); a non-TILE layout throws UnsupportedAxisValue; an
+// output_tensor of another spec, or sharing the index's or src's buffer, is refused by TT_FATAL.
 Tensor aten_scatter(
     const Tensor& x,
     int64_t dim,

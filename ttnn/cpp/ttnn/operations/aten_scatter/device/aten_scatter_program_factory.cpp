@@ -3,8 +3,11 @@
 
 #include "aten_scatter_program_factory.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <functional>
+#include <span>
 #include <string>
 #include <variant>
 #include <vector>
@@ -13,6 +16,7 @@
 #include <tt-metalium/core_coord.hpp>
 #include <tt-metalium/hal.hpp>
 #include <tt-metalium/host_api.hpp>
+#include <tt-metalium/math.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
 #include <tt-metalium/tensor/tensor_types.hpp>
 
@@ -546,7 +550,7 @@ ProgramDescriptor pf_scatter_descriptor(
         .w = p.w,
         .h = p.h,
         .total_units = p.index_tiles,
-        .max_units_per_core = (p.index_tiles + p.num_cores - 1) / p.num_cores};
+        .max_units_per_core = tt::div_up(p.index_tiles, p.num_cores)};
     auto set_core_args = [&](KernelDescriptor& k) {
         k.runtime_args.reserve(p.num_cores);
         for (uint32_t i = 0; i < p.num_cores; ++i) {
@@ -611,7 +615,38 @@ ProgramDescriptor pf_scatter_descriptor(
     return desc;
 }
 
-uint32_t pf_addr(const Buffer* b) { return b != nullptr ? b->address() : 0u; }
+// The slots a cache hit writes: up to three kernels' four common-arg slots (index, src and x addresses, value_bits).
+constexpr size_t kMaxHitWrites = 12;
+
+// A hit's writes, applied only when they change something. The program's own common args record what the last
+// completed hit (or the miss) wrote, and the compare covers every slot the hit writes: a hit that repeats the last
+// one writes nothing, any other writes every slot.
+class HitPatch {
+public:
+    void add(RuntimeArgsData& args, uint32_t slot, uint32_t value) {
+        TT_FATAL(count_ < writes_.size(), "aten_scatter: more than {} hit writes", kMaxHitWrites);
+        writes_[count_++] = Write{.args = &args, .slot = slot, .value = value};
+    }
+
+    void apply() const {
+        const auto writes = std::span(writes_).first(count_);
+        if (std::ranges::all_of(writes, [](const Write& w) { return (*w.args)[w.slot] == w.value; })) {
+            return;
+        }
+        for (const Write& w : writes) {
+            (*w.args)[w.slot] = w.value;
+        }
+    }
+
+private:
+    struct Write {
+        RuntimeArgsData* args = nullptr;
+        uint32_t slot = 0;
+        uint32_t value = 0;
+    };
+    std::array<Write, kMaxHitWrites> writes_{};
+    size_t count_ = 0;
+};
 
 }  // namespace
 
@@ -656,75 +691,80 @@ void AtenScatterProgramFactory::override_runtime_arguments(
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     // The key pins every shape scalar, CB size and per-core arg; a hit rewrites only the tensor addresses (index, src,
-    // x) and value_bits, which the key leaves out. Absent src: 0, as create_descriptor wrote it.
+    // x) and value_bits, which the key leaves out. Absent src: 0, as create_descriptor wrote it. The writes are
+    // collected first and applied only when they differ from what the program holds (HitPatch).
+    const Buffer* src_buffer = tensors.src.has_value() ? tensors.src->buffer() : nullptr;
     const uint32_t index_addr = tensors.index.buffer()->address();
-    const uint32_t src_addr = pf_addr(tensors.src.has_value() ? tensors.src->buffer() : nullptr);
+    const uint32_t src_addr = src_buffer != nullptr ? src_buffer->address() : 0u;
     const uint32_t x_addr = output.buffer()->address();
     const uint32_t bits = attrs.value_bits;
+    HitPatch patch;
 
     switch (planner::variant_of(attrs, pf_rank(tensors.x))) {
         case planner::Variant::ROWS: {
             namespace ca = index_copy_rows::common_arg;
             auto write_rows = [&](RuntimeArgsData& args, uint32_t base) {
-                args[base + ca::index_addr] = index_addr;
-                args[base + ca::src_addr] = src_addr;
-                args[base + ca::x_addr] = x_addr;
-                args[base + ca::value_bits] = bits;
+                patch.add(args, base + ca::index_addr, index_addr);
+                patch.add(args, base + ca::src_addr, src_addr);
+                patch.add(args, base + ca::x_addr, x_addr);
+                patch.add(args, base + ca::value_bits, bits);
             };
             if (attrs.src_is_value) {
                 write_rows(GetCommonRuntimeArgs(program, sa::kernel_index::VALUE_WRITER), 0);
-                return;
+                break;
             }
             auto& reader = GetCommonRuntimeArgs(program, sa::kernel_index::READER);
-            reader[index_copy_rows::reader_arg::src_addr] = src_addr;
+            patch.add(reader, index_copy_rows::reader_arg::src_addr, src_addr);
             if (reader.size() > index_copy_rows::reader_arg::count) {  // split writes: the writer's copy
                 write_rows(reader, index_copy_rows::reader_arg::count);
             }
             write_rows(GetCommonRuntimeArgs(program, sa::kernel_index::WRITER), 0);
-            return;
+            break;
         }
         case planner::Variant::OUTER: {
             namespace oa = index_copy_rows::outer_arg;
             auto& writer = GetCommonRuntimeArgs(
                 program, attrs.src_is_value ? sa::kernel_index::VALUE_WRITER : sa::kernel_index::WRITER);
-            writer[oa::index_addr] = index_addr;
-            writer[oa::x_addr] = x_addr;
-            writer[oa::value_bits] = bits;
+            patch.add(writer, oa::index_addr, index_addr);
+            patch.add(writer, oa::x_addr, x_addr);
+            patch.add(writer, oa::value_bits, bits);
             if (!attrs.src_is_value) {
-                GetCommonRuntimeArgs(program, sa::kernel_index::READER)[index_copy_rows::reader_arg::src_addr] =
-                    src_addr;
+                patch.add(
+                    GetCommonRuntimeArgs(program, sa::kernel_index::READER),
+                    index_copy_rows::reader_arg::src_addr,
+                    src_addr);
             }
-            return;
+            break;
         }
         case planner::Variant::COLS: {
             namespace ca = index_copy_cols::common_arg;
             for (const uint32_t k : {sa::kernel_index::READER, sa::kernel_index::WRITER}) {
                 auto& args = GetCommonRuntimeArgs(program, k);
-                args[ca::index_addr] = index_addr;
-                args[ca::src_addr] = src_addr;
-                args[ca::x_addr] = x_addr;
-                args[ca::value_bits] = bits;
+                patch.add(args, ca::index_addr, index_addr);
+                patch.add(args, ca::src_addr, src_addr);
+                patch.add(args, ca::x_addr, x_addr);
+                patch.add(args, ca::value_bits, bits);
             }
-            return;
+            break;
         }
         case planner::Variant::INDEX_REDUCE: {
             namespace ca = index_reduce::common_arg;
             for (const uint32_t k :
                  {sa::kernel_index::IR_ROLE0, sa::kernel_index::IR_ROLE1, sa::kernel_index::IR_HELPER}) {
                 auto& args = GetCommonRuntimeArgs(program, k);
-                args[ca::index_addr] = index_addr;
-                args[ca::src_addr] = src_addr;
-                args[ca::x_addr] = x_addr;
-                args[ca::value_bits] = bits;
+                patch.add(args, ca::index_addr, index_addr);
+                patch.add(args, ca::src_addr, src_addr);
+                patch.add(args, ca::x_addr, x_addr);
+                patch.add(args, ca::value_bits, bits);
             }
-            return;
+            break;
         }
         case planner::Variant::SCATTER: {
             auto write_sc = [&](RuntimeArgsData& args) {
-                args[sa::sc_common::INDEX_ADDR] = index_addr;
-                args[sa::sc_common::SRC_ADDR] = src_addr;
-                args[sa::sc_common::X_ADDR] = x_addr;
-                args[sa::sc_common::VALUE_BITS] = bits;
+                patch.add(args, sa::sc_common::INDEX_ADDR, index_addr);
+                patch.add(args, sa::sc_common::SRC_ADDR, src_addr);
+                patch.add(args, sa::sc_common::X_ADDR, x_addr);
+                patch.add(args, sa::sc_common::VALUE_BITS, bits);
             };
             auto& reader = GetCommonRuntimeArgs(program, sa::kernel_index::SC_READER);
             write_sc(reader);
@@ -733,9 +773,10 @@ void AtenScatterProgramFactory::override_runtime_arguments(
             if (reader[has_router_slot] != 0) {
                 write_sc(GetCommonRuntimeArgs(program, sa::kernel_index::SC_ROUTER));
             }
-            return;
+            break;
         }
     }
+    patch.apply();
 }
 
 }  // namespace ttnn::operations::aten_scatter

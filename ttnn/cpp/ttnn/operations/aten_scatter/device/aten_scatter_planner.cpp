@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <tt-metalium/constants.hpp>
+#include <tt-metalium/math.hpp>
 
 namespace ttnn::operations::aten_scatter::planner {
 
@@ -22,9 +23,10 @@ namespace {
 
 constexpr uint64_t PL_TILE = tt::constants::TILE_HEIGHT;  // a tile is 32 x 32 elements
 constexpr uint64_t PL_FACE_ROWS = tt::constants::FACE_HEIGHT;
-constexpr uint64_t PL_FACES_PER_TILE = 4;
+constexpr uint64_t PL_FACES_PER_TILE =
+    tt::constants::TILE_HW / (tt::constants::FACE_HEIGHT * tt::constants::FACE_WIDTH);
 // scatter_route constants (kernels/scatter_route_args.hpp, scatter_route_apply.hpp)
-constexpr uint64_t PL_SC_DM_ROUTERS = 2;
+constexpr uint64_t PL_SC_DM_ROUTERS = ::aten_scatter::SC_DM_ROUTERS;
 constexpr uint64_t PL_SC_OWNER_RISCS = 2;
 constexpr uint64_t PL_SC_MAX_TRIDS = 15;
 constexpr uint64_t PL_SC_ALIGN = 64;
@@ -34,18 +36,16 @@ constexpr uint64_t PL_SC_MIN_UNIT_LOG2 = 5;
 constexpr uint64_t PL_SC_COMPACT_OFFSET_BITS = 16;
 constexpr uint64_t PL_SC_L1_GRANULE = 16;
 constexpr uint64_t PL_SC_APPLY_SLOT_BYTES = (2 * 16) + (3 * 2 * 4);
-constexpr uint64_t PL_SIGNAL_PAGE_BYTES = 16;
-constexpr uint64_t PL_SC_SIGNAL_PAGES = 4;
+constexpr uint64_t PL_SIGNAL_PAGE_BYTES = ::aten_scatter::SIGNAL_PAGE_BYTES;
+constexpr uint64_t PL_SC_SIGNAL_PAGES = ::aten_scatter::SC_SIGNAL_PAGES;
 // index_reduce constants (kernels/index_reduce_args.hpp, index_reduce_combine.hpp)
 constexpr uint64_t PL_IR_SLOTS = 8;
 constexpr uint64_t PL_IR_SLOT_BYTES = 64;
-constexpr uint64_t PL_IR_ACC_ROW_BYTES = 4 * 16;
-constexpr uint64_t PL_IR_LANE_BYTES = 4 * 16;
-constexpr uint64_t PL_IR_FLAG_BYTES = 16;
-constexpr uint64_t PL_IR_ROW_PIECE_SLOT = 64;
+constexpr uint64_t PL_IR_ACC_ROW_BYTES = ::index_reduce::ACC_ROW_BYTES;
+constexpr uint64_t PL_IR_LANE_BYTES = ::index_reduce::LANE_BYTES;
+constexpr uint64_t PL_IR_FLAG_BYTES = ::index_reduce::FLAG_BYTES;
+constexpr uint64_t PL_IR_ROW_PIECE_SLOT = ::index_reduce::ROW_PIECE_SLOT;
 
-uint64_t pl_div_up(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
-uint64_t pl_round_up(uint64_t v, uint64_t a) { return pl_div_up(v, a) * a; }
 uint32_t pl_u32(uint64_t v) {
     TT_FATAL(v <= UINT32_MAX, "aten_scatter: planner value {} exceeds 32 bits", v);
     return static_cast<uint32_t>(v);
@@ -60,13 +60,13 @@ uint64_t pl_prod(const std::vector<uint32_t>& dims, size_t begin, size_t end) {
 }
 
 // _last_valid: valid lines of the last tile along an extent (1..32).
-uint64_t pl_last_valid(uint64_t extent) { return extent - (PL_TILE * (pl_div_up(extent, PL_TILE) - 1)); }
+uint64_t pl_last_valid(uint64_t extent) { return extent - (PL_TILE * (tt::div_up<uint64_t, uint64_t>(extent, PL_TILE) - 1)); }
 
 // _launch_rectangle: the smallest-area w x h (w <= gx, h <= gy) holding >= needed cores; the smallest h on a tie.
 std::pair<uint32_t, uint32_t> pl_launch_rectangle(uint64_t needed, uint64_t gx, uint64_t gy) {
     std::optional<std::pair<uint64_t, uint64_t>> best;
     for (uint64_t h = 1; h <= gy; ++h) {
-        const uint64_t w = pl_div_up(needed, h);
+        const uint64_t w = tt::div_up<uint64_t, uint64_t>(needed, h);
         if (w > gx) {
             continue;
         }
@@ -81,14 +81,14 @@ std::pair<uint32_t, uint32_t> pl_launch_rectangle(uint64_t needed, uint64_t gx, 
 // _grid_split (without the per-core args: core_units gives them).
 GridSplit pl_grid_split(const CoreCoord& grid, uint64_t total_units, uint64_t min_units_per_core) {
     const uint64_t cores = static_cast<uint64_t>(grid.x) * grid.y;
-    const uint64_t needed = std::max<uint64_t>(1, std::min(cores, pl_div_up(total_units, min_units_per_core)));
+    const uint64_t needed = std::max<uint64_t>(1, std::min(cores, tt::div_up<uint64_t, uint64_t>(total_units, min_units_per_core)));
     const auto [w, h] = pl_launch_rectangle(needed, grid.x, grid.y);
     const uint64_t num_cores = static_cast<uint64_t>(w) * h;
     return GridSplit{
         .w = w,
         .h = h,
         .total_units = pl_u32(total_units),
-        .max_units_per_core = pl_u32(pl_div_up(total_units, num_cores)),
+        .max_units_per_core = pl_u32(tt::div_up<uint64_t, uint64_t>(total_units, num_cores)),
     };
 }
 
@@ -136,21 +136,21 @@ SrcTilePlan pl_src_tile(const PlanInputs& in) {
 
     SrcTilePlan p{};
     p.n = pl_u32(n);
-    p.Wt = pl_u32(pl_div_up(x[rank - 1], PL_TILE));
+    p.Wt = pl_u32(tt::div_up<uint64_t, uint64_t>(x[rank - 1], PL_TILE));
     p.Wv = pl_u32(pl_last_valid(x[rank - 1]));
     uint64_t src_rows = 0;
     uint64_t value_tiles = 1;
     if (rows) {
         p.H = x[in.dim];
-        p.Ht_x = pl_u32(pl_div_up(p.H, PL_TILE));
-        p.Ht_s = pl_u32(pl_div_up(n, PL_TILE));
+        p.Ht_x = pl_u32(tt::div_up<uint64_t, uint64_t>(p.H, PL_TILE));
+        p.Ht_s = pl_u32(tt::div_up<uint64_t, uint64_t>(n, PL_TILE));
         src_rows = n;
         value_tiles = p.Wv == PL_TILE ? 1 : 2;
         p.partial = p.Wv < PL_TILE;
         p.whole_tiles = false;
     } else {
         p.D = x[in.dim];
-        p.Ht = pl_u32(pl_div_up(x[rank - 2], PL_TILE));
+        p.Ht = pl_u32(tt::div_up<uint64_t, uint64_t>(x[rank - 2], PL_TILE));
         p.Hv = pl_u32(pl_last_valid(x[rank - 2]));
         p.slice_tiles = pl_u32(pl_prod(x, in.dim + 1, rank - 2) * p.Ht * p.Wt);
         src_rows = x[rank - 2];
@@ -159,8 +159,8 @@ SrcTilePlan pl_src_tile(const PlanInputs& in) {
         p.whole_tiles = true;
     }
 
-    const uint64_t src_tile_rows = pl_div_up(src_rows, PL_TILE);
-    const uint64_t src_tile_cols = pl_div_up(src_shape.back(), PL_TILE);
+    const uint64_t src_tile_rows = tt::div_up<uint64_t, uint64_t>(src_rows, PL_TILE);
+    const uint64_t src_tile_cols = tt::div_up<uint64_t, uint64_t>(src_shape.back(), PL_TILE);
     const uint64_t total_src_tiles = pl_prod(src_shape, 0, src_shape.size() - 2) * src_tile_rows * src_tile_cols;
     const uint64_t min_per_core = in.src_is_value ? MIN_VALUE_TILES_PER_CORE : MIN_SRC_TILES_PER_CORE;
     p.split = pl_grid_split(in.grid, total_src_tiles, min_per_core);
@@ -170,7 +170,7 @@ SrcTilePlan pl_src_tile(const PlanInputs& in) {
     p.block_src_tiles = pl_u32(block);
     p.src_block_depth = max_core_tiles > block ? STREAMED_SRC_BLOCK_DEPTH : 1;
     if (rows) {
-        p.index_pages = pl_u32(std::min<uint64_t>(p.Ht_s, pl_div_up(block + p.Wt - 1, p.Wt)));
+        p.index_pages = pl_u32(std::min<uint64_t>(p.Ht_s, tt::div_up<uint64_t, uint64_t>(block + p.Wt - 1, p.Wt)));
     } else {
         TT_FATAL(p.slice_tiles != 0, "aten_scatter: an outer index_copy slice holds no tile");
         p.index_pages = pl_u32(std::min<uint64_t>(block, ((block + p.slice_tiles - 2) / p.slice_tiles) + 1));
@@ -196,19 +196,19 @@ ColsPlan pl_cols(const PlanInputs& in) {
     const uint64_t B = rank > 2 ? pl_prod(x, 0, rank - 2) : 1;
     const uint64_t H = rank >= 2 ? x[rank - 2] : 1;
     const uint64_t W = x[rank - 1];
-    const uint64_t Wt_x = pl_div_up(W, PL_TILE);
+    const uint64_t Wt_x = tt::div_up<uint64_t, uint64_t>(W, PL_TILE);
     const uint64_t n = in.index_shape[0];
-    const uint64_t Nt = pl_div_up(n, PL_TILE);
+    const uint64_t Nt = tt::div_up<uint64_t, uint64_t>(n, PL_TILE);
     const uint64_t slot_bytes = 2ULL * in.geo.face_bytes;
     const uint64_t unit_rows = COLS_UNIT_ROWS;
     TT_FATAL(PL_FACE_ROWS % unit_rows == 0, "COLS_UNIT_ROWS must divide 16 (a unit never crosses a face-row half)");
 
-    const uint64_t units_per_matrix = pl_div_up(H, unit_rows);
+    const uint64_t units_per_matrix = tt::div_up<uint64_t, uint64_t>(H, unit_rows);
     const uint64_t row_units = B * units_per_matrix;
     const uint64_t grid_cores = static_cast<uint64_t>(in.grid.x) * in.grid.y;
     const uint64_t want_groups = std::max<uint64_t>(1, std::min(Wt_x, grid_cores / row_units));
-    const uint64_t group_cols = pl_div_up(Wt_x, want_groups);
-    const uint64_t col_groups = pl_div_up(Wt_x, group_cols);
+    const uint64_t group_cols = tt::div_up<uint64_t, uint64_t>(Wt_x, want_groups);
+    const uint64_t col_groups = tt::div_up<uint64_t, uint64_t>(Wt_x, group_cols);
     const uint64_t total_units = row_units * col_groups;
     p.split = pl_grid_split(in.grid, total_units, MIN_COLS_UNITS_PER_CORE);
     const uint64_t max_core_units = p.split.max_units_per_core;
@@ -218,18 +218,18 @@ ColsPlan pl_cols(const PlanInputs& in) {
     };
     uint64_t block_src_cols = Nt;
     while (block_src_cols > 1 && block_bytes(block_src_cols) > MAX_BLOCK_BYTES) {
-        block_src_cols = pl_div_up(block_src_cols, 2);
+        block_src_cols = tt::div_up<uint64_t, uint64_t>(block_src_cols, 2);
     }
-    const uint64_t blocks = pl_div_up(Nt, block_src_cols);
+    const uint64_t blocks = tt::div_up<uint64_t, uint64_t>(Nt, block_src_cols);
     const uint64_t x_slots = std::min(group_cols, PL_TILE * block_src_cols);
     const uint64_t src_block_depth = max_core_units * blocks > 1 ? STREAMED_SRC_BLOCK_DEPTH : 1;
-    const uint64_t map_bytes = pl_div_up(2 * group_cols, 16) * 16;
+    const uint64_t map_bytes = tt::div_up<uint64_t, uint64_t>(2 * group_cols, 16) * 16;
     const uint64_t plan_bytes = 16 + map_bytes + (8 * x_slots) + (12 * PL_TILE * block_src_cols);
 
     p.slot_bytes = pl_u32(slot_bytes);
     p.W = pl_u32(W);
     p.H = pl_u32(H);
-    p.Ht = pl_u32(pl_div_up(H, PL_TILE));
+    p.Ht = pl_u32(tt::div_up<uint64_t, uint64_t>(H, PL_TILE));
     p.Wt_x = pl_u32(Wt_x);
     p.Nt = pl_u32(Nt);
     p.n = pl_u32(n);
@@ -246,7 +246,7 @@ ColsPlan pl_cols(const PlanInputs& in) {
 
 // --- index_copy with a reduce: _index_reduce_descriptor ------------------------------------------------------------
 struct IrRegions {
-    std::array<uint32_t, 5> regions;
+    std::array<uint32_t, ::aten_scatter::cb::IR_SYNC + 1> regions;  // by CB id (cb::IR_*)
     uint64_t unit_bytes;
 };
 IrRegions pl_ir_l1(
@@ -258,16 +258,16 @@ IrRegions pl_ir_l1(
     uint64_t R,
     uint64_t face_row_bytes,
     uint64_t stage_bufs) {
-    const uint64_t xslot = pl_round_up((R * face_row_bytes) + 32, 64);
+    const uint64_t xslot = tt::round_up<uint64_t, uint64_t>((R * face_row_bytes) + 32, 64);
     const uint64_t piece_slot = kind == DimKind::ROWS ? PL_IR_ROW_PIECE_SLOT : xslot;
     const uint64_t unit_bytes = xslot + (R * PL_IR_ACC_ROW_BYTES) + PL_IR_LANE_BYTES + PL_IR_FLAG_BYTES;
+    namespace cb = ::aten_scatter::cb;
     IrRegions r{};
-    r.regions = {
-        pl_u32(pl_round_up(4 * E, 64)),
-        pl_u32(pl_round_up((4 * (num_keys + 1)) + (8 * E), 64)),
-        pl_u32(pl_round_up(U * unit_bytes, 64)),
-        pl_u32(pl_round_up(stage_bufs * stage_pieces * piece_slot, 64)),
-        pl_u32(PL_IR_SLOTS * PL_IR_SLOT_BYTES)};
+    r.regions[cb::IR_ENTRIES] = pl_u32(tt::round_up<uint64_t, uint64_t>(4 * E, 64));
+    r.regions[cb::IR_BUCKETS] = pl_u32(tt::round_up<uint64_t, uint64_t>((4 * (num_keys + 1)) + (8 * E), 64));
+    r.regions[cb::IR_UNITS] = pl_u32(tt::round_up<uint64_t, uint64_t>(U * unit_bytes, 64));
+    r.regions[cb::IR_STAGE] = pl_u32(tt::round_up<uint64_t, uint64_t>(stage_bufs * stage_pieces * piece_slot, 64));
+    r.regions[cb::IR_SYNC] = pl_u32(PL_IR_SLOTS * PL_IR_SLOT_BYTES);
     r.unit_bytes = unit_bytes;
     return r;
 }
@@ -283,11 +283,11 @@ IndexReducePlan pl_index_reduce(const PlanInputs& in) {
     const TileView xv = pl_tile_view(x);
     const uint64_t H = xv.rows;
     const uint64_t W = xv.cols;
-    const uint64_t Ht = pl_div_up(H, PL_TILE);
-    const uint64_t Wt = pl_div_up(W, PL_TILE);
+    const uint64_t Ht = tt::div_up<uint64_t, uint64_t>(H, PL_TILE);
+    const uint64_t Wt = tt::div_up<uint64_t, uint64_t>(W, PL_TILE);
     const uint64_t inner = kind == DimKind::OUTER ? pl_prod(x, d + 1, rank - 2) : 1;
-    const uint64_t src_Ht = kind == DimKind::ROWS ? pl_div_up(n, PL_TILE) : Ht;
-    const uint64_t src_Wt = kind == DimKind::COLS ? pl_div_up(n, PL_TILE) : Wt;
+    const uint64_t src_Ht = kind == DimKind::ROWS ? tt::div_up<uint64_t, uint64_t>(n, PL_TILE) : Ht;
+    const uint64_t src_Wt = kind == DimKind::COLS ? tt::div_up<uint64_t, uint64_t>(n, PL_TILE) : Wt;
     const uint64_t x_tiles = pl_prod(xv.lead, 0, xv.lead.size()) * Ht * Wt;
 
     const uint64_t risc_target = REDUCE_UNITS_PER_RISC * 2ULL * in.grid.x * in.grid.y;
@@ -298,19 +298,19 @@ IndexReducePlan pl_index_reduce(const PlanInputs& in) {
     const uint64_t R = 1ULL << rlog;
     const uint64_t units = PL_FACES_PER_TILE * x_tiles * (PL_FACE_ROWS >> rlog);
 
-    const uint64_t bands = kind == DimKind::OUTER ? D : pl_div_up(D, kind == DimKind::ROWS ? R : 16);
+    const uint64_t bands = kind == DimKind::OUTER ? D : tt::div_up<uint64_t, uint64_t>(D, kind == DimKind::ROWS ? R : 16);
     uint64_t key_shift = 0;
-    while (pl_div_up(bands, 1ULL << key_shift) > REDUCE_MAX_KEYS) {
+    while (tt::div_up<uint64_t, uint64_t>(bands, 1ULL << key_shift) > REDUCE_MAX_KEYS) {
         ++key_shift;
     }
-    const uint64_t num_keys = pl_div_up(bands, 1ULL << key_shift);
+    const uint64_t num_keys = tt::div_up<uint64_t, uint64_t>(bands, 1ULL << key_shift);
     const uint64_t entry_cap = std::max<uint64_t>(PL_TILE, REDUCE_ENTRY_BLOCK_ENTRIES / PL_TILE * PL_TILE);
-    const uint64_t E = std::min(pl_round_up(n, PL_TILE), entry_cap);
+    const uint64_t E = std::min(tt::round_up<uint64_t, uint64_t>(n, PL_TILE), entry_cap);
     TT_FATAL(E <= (1ULL << 16), "entry block {} exceeds the bucket list word's 16-bit entry id", E);
 
     IndexReducePlan p{};
     p.split = pl_grid_split(in.grid, units, REDUCE_MIN_UNITS_PER_CORE);
-    const uint64_t risc_units = pl_div_up(p.split.max_units_per_core, 2);
+    const uint64_t risc_units = tt::div_up<uint64_t, uint64_t>(p.split.max_units_per_core, 2);
     const uint64_t stage_pieces = std::max<uint64_t>(1, REDUCE_STAGE_PIECES);
     const uint64_t stage_bufs = REDUCE_STAGE_BUFS;
     const uint64_t face_row_bytes = in.geo.face_row_bytes;
@@ -371,8 +371,8 @@ std::vector<LeadDim> pl_lead_walk(
 // _slice_tiles
 uint64_t pl_slice_tiles(uint64_t p, uint64_t routers, uint64_t s_count, uint64_t unit_rows) {
     const uint64_t U = unit_rows != 0 ? s_count * unit_rows : s_count;
-    const uint64_t b = pl_div_up(p * U, routers);
-    const uint64_t e = pl_div_up((p + 1) * U, routers);
+    const uint64_t b = tt::div_up<uint64_t, uint64_t>(p * U, routers);
+    const uint64_t e = tt::div_up<uint64_t, uint64_t>((p + 1) * U, routers);
     if (e <= b) {
         return 0;
     }
@@ -426,12 +426,12 @@ ScatterPlan pl_scatter(const PlanInputs& in) {
     const TileView xv = pl_tile_view(x_shape);
     const TileView iv = pl_tile_view(i_shape);
     const TileView sv = pl_tile_view(s_shape);
-    const uint64_t Ht_x = pl_div_up(xv.rows, PL_TILE);
-    const uint64_t Wt_x = pl_div_up(xv.cols, PL_TILE);
-    const uint64_t Ht_i = pl_div_up(iv.rows, PL_TILE);
-    const uint64_t Wt_i = pl_div_up(iv.cols, PL_TILE);
-    const uint64_t Ht_s = pl_div_up(sv.rows, PL_TILE);
-    const uint64_t Wt_s = pl_div_up(sv.cols, PL_TILE);
+    const uint64_t Ht_x = tt::div_up<uint64_t, uint64_t>(xv.rows, PL_TILE);
+    const uint64_t Wt_x = tt::div_up<uint64_t, uint64_t>(xv.cols, PL_TILE);
+    const uint64_t Ht_i = tt::div_up<uint64_t, uint64_t>(iv.rows, PL_TILE);
+    const uint64_t Wt_i = tt::div_up<uint64_t, uint64_t>(iv.cols, PL_TILE);
+    const uint64_t Ht_s = tt::div_up<uint64_t, uint64_t>(sv.rows, PL_TILE);
+    const uint64_t Wt_s = tt::div_up<uint64_t, uint64_t>(sv.cols, PL_TILE);
     const auto walk = pl_lead_walk(iv.lead, xv.lead, sv.lead, d_lead);
     const uint64_t dstride_tiles = kind == DimKind::OUTER ? pl_suffix_strides(xv.lead)[d] * Ht_x * Wt_x : 0;
 
@@ -447,7 +447,7 @@ ScatterPlan pl_scatter(const PlanInputs& in) {
         std::min<uint64_t>(
             1ULL << (PL_SC_ELEM_OFFSET_BITS - 10), SCATTER_OWNER_IMAGE_BYTES / (tile_bytes + reduce_bytes)));
     const uint64_t needed =
-        std::max({uint64_t{1}, pl_div_up(index_elems, SCATTER_MIN_ELEMS_PER_CORE), pl_div_up(x_tiles, owner_cap)});
+        std::max({uint64_t{1}, tt::div_up<uint64_t, uint64_t>(index_elems, SCATTER_MIN_ELEMS_PER_CORE), tt::div_up<uint64_t, uint64_t>(x_tiles, owner_cap)});
     const auto [w, h] = pl_launch_rectangle(std::min(grid_cores, needed), in.grid.x, in.grid.y);
     const uint64_t num_cores = static_cast<uint64_t>(w) * h;
     uint64_t unit_log2 = PL_SC_TILE_ELEMS_LOG2;
@@ -465,11 +465,11 @@ ScatterPlan pl_scatter(const PlanInputs& in) {
             {uint64_t{(uint64_t{1} << PL_SC_ELEM_OFFSET_BITS) >> unit_log2},
              uint64_t{1} << 10,
              (uint64_t{SCATTER_OWNER_IMAGE_BYTES} << unit_shift) / (tile_bytes + reduce_bytes)}));
-    const uint64_t owner_tiles = std::min(owner_cap, std::max<uint64_t>(2, pl_div_up(x_units, num_cores)));
-    const uint64_t num_owners = pl_div_up(x_units, owner_tiles);
-    const uint64_t rounds = pl_div_up(num_owners, num_cores);
+    const uint64_t owner_tiles = std::min(owner_cap, std::max<uint64_t>(2, tt::div_up<uint64_t, uint64_t>(x_units, num_cores)));
+    const uint64_t num_owners = tt::div_up<uint64_t, uint64_t>(x_units, owner_tiles);
+    const uint64_t rounds = tt::div_up<uint64_t, uint64_t>(num_owners, num_cores);
     TT_FATAL(x_units < (1ULL << 20), "x too large for the owner division (owner_of: unit < 2^20)");
-    const uint64_t owner_magic = pl_div_up(1ULL << 32, owner_tiles);
+    const uint64_t owner_magic = tt::div_up<uint64_t, uint64_t>(1ULL << 32, owner_tiles);
     const uint64_t unit_elems = 1ULL << unit_log2;
     const bool dense = !reduce && index_elems >= SCATTER_DENSE_MIN_ELEMS_PER_X_TILE * x_tiles;
 
@@ -484,7 +484,7 @@ ScatterPlan pl_scatter(const PlanInputs& in) {
         split_counts.push_back(q_split);
     }
     const uint64_t num_senders = std::min(num_cores, index_tiles);
-    const uint64_t max_core_tiles = pl_div_up(index_tiles, num_cores);
+    const uint64_t max_core_tiles = tt::div_up<uint64_t, uint64_t>(index_tiles, num_cores);
     const uint64_t v_max = std::min<uint64_t>(PL_TILE, iv.rows);
     const uint64_t core_records = max_core_tiles * PL_TILE * v_max;
     const bool compact =
@@ -492,9 +492,9 @@ ScatterPlan pl_scatter(const PlanInputs& in) {
     const uint64_t record_bytes = compact ? 4 : 8;
     const uint64_t granule = PL_SC_L1_GRANULE / record_bytes;
 
-    const uint64_t idx_slot = pl_round_up(pl_span(geo.index_face_bytes, geo.index_face_row_bytes, v_max), PL_SC_ALIGN);
+    const uint64_t idx_slot = tt::round_up<uint64_t, uint64_t>(pl_span(geo.index_face_bytes, geo.index_face_row_bytes, v_max), PL_SC_ALIGN);
     const uint64_t src_slot =
-        in.src_is_value ? 0 : pl_round_up(pl_span(geo.face_bytes, geo.face_row_bytes, v_max), PL_SC_ALIGN);
+        in.src_is_value ? 0 : tt::round_up<uint64_t, uint64_t>(pl_span(geo.face_bytes, geo.face_row_bytes, v_max), PL_SC_ALIGN);
 
     auto slicing = [&](uint64_t routers) {
         const uint64_t unit_rows = max_core_tiles >= routers ? 0 : v_max;
@@ -523,18 +523,18 @@ ScatterPlan pl_scatter(const PlanInputs& in) {
     const uint64_t owner_riscs = dense ? PL_SC_OWNER_RISCS : 1;
     const uint64_t appliers = owner_riscs == PL_SC_OWNER_RISCS ? std::min<uint64_t>(triscs, SCATTER_APPLY_TRISCS) : 0;
     uint64_t recv_records =
-        std::max(granule, std::min(SCATTER_RECV_BYTES / record_bytes / owner_riscs, pl_round_up(index_elems, granule)));
+        std::max(granule, std::min(SCATTER_RECV_BYTES / record_bytes / owner_riscs, tt::round_up<uint64_t, uint64_t>(index_elems, granule)));
     recv_records -= recv_records % granule;
 
     // --- fixed regions: _fixed_regions ---
     const uint64_t q_tiles = std::max<uint64_t>(owner_tiles >> unit_shift, 1);
     uint64_t reach = 0;
     if (kind == DimKind::COLS) {
-        reach = pl_div_up(Wt_x, q_tiles) + 1;
+        reach = tt::div_up<uint64_t, uint64_t>(Wt_x, q_tiles) + 1;
     } else if (kind == DimKind::ROWS) {
-        reach = std::min(Ht_x, pl_div_up(Ht_x * Wt_x, q_tiles));
+        reach = std::min(Ht_x, tt::div_up<uint64_t, uint64_t>(Ht_x * Wt_x, q_tiles));
     } else {
-        reach = std::min<uint64_t>(x_shape[d], pl_div_up(x_shape[d] * dstride_tiles, q_tiles));
+        reach = std::min<uint64_t>(x_shape[d], tt::div_up<uint64_t, uint64_t>(x_shape[d] * dstride_tiles, q_tiles));
     }
     reach = std::max<uint64_t>(1, std::min(num_owners, reach));
     const double lam = static_cast<double>(core_records) / static_cast<double>(reach);
@@ -552,7 +552,7 @@ ScatterPlan pl_scatter(const PlanInputs& in) {
     uint64_t spill_records = 0;
     if (fixed) {
         recv_regions = std::max<uint64_t>(
-            1, std::min(pl_div_up(num_senders, owner_riscs), SCATTER_RECV_BYTES / owner_riscs / region_bytes));
+            1, std::min(tt::div_up<uint64_t, uint64_t>(num_senders, owner_riscs), SCATTER_RECV_BYTES / owner_riscs / region_bytes));
         if (dense) {
             recv_records = std::max(recv_records, recv_regions * region_bytes / record_bytes);
         } else {
@@ -563,22 +563,23 @@ ScatterPlan pl_scatter(const PlanInputs& in) {
     }
 
     // --- circular buffers (by CB id) ---
-    auto scratch = [](uint64_t nbytes) { return pl_u32(pl_round_up(std::max(nbytes, PL_SC_ALIGN), PL_SC_ALIGN)); };
+    auto scratch = [](uint64_t nbytes) { return pl_u32(tt::round_up<uint64_t, uint64_t>(std::max(nbytes, PL_SC_ALIGN), PL_SC_ALIGN)); };
     ScatterPlan p{};
-    p.cb_bytes[0] = scratch(routers * block_tiles * idx_slot);
-    p.cb_bytes[1] = scratch(routers * block_tiles * src_slot);
-    p.cb_bytes[2] = scratch((owner_tiles * reduce_bytes) >> unit_shift);
-    p.cb_bytes[3] = scratch(
+    namespace cb = ::aten_scatter::cb;
+    p.cb_bytes[cb::SC_INDEX_BLOCK] = scratch(routers * block_tiles * idx_slot);
+    p.cb_bytes[cb::SC_SRC_BLOCK] = scratch(routers * block_tiles * src_slot);
+    p.cb_bytes[cb::SC_REDUCE] = scratch((owner_tiles * reduce_bytes) >> unit_shift);
+    p.cb_bytes[cb::SC_BUCKETS] = scratch(
         (fixed ? num_owners * region_bytes : 0) + ((core_records + (num_owners * (granule - 1))) * record_bytes) +
         PL_SC_L1_GRANULE);
-    p.cb_bytes[4] = scratch(fixed ? 0 : num_owners * 16);
-    p.cb_bytes[5] = scratch(2 * routers * num_owners * 4);
-    p.cb_bytes[6] = pl_u32(PL_SC_SIGNAL_PAGES * PL_SIGNAL_PAGE_BYTES);
-    p.cb_bytes[7] = pl_u32(PL_SC_SIGNAL_PAGES * PL_SIGNAL_PAGE_BYTES);
-    p.cb_bytes[8] = scratch((owner_tiles * tile_bytes) >> unit_shift);
-    p.cb_bytes[9] = scratch((num_senders * (16 + (8 * owner_riscs))) + PL_SC_APPLY_SLOT_BYTES);
-    p.cb_bytes[10] = scratch(owner_riscs * recv_records * record_bytes);
-    p.cb_bytes[11] = scratch(dense ? 0 : 4 * pl_div_up((owner_tiles * unit_elems) / PL_FACE_ROWS, 32));
+    p.cb_bytes[cb::SC_TABLE] = scratch(fixed ? 0 : num_owners * 16);
+    p.cb_bytes[cb::SC_COUNTS] = scratch(2 * routers * num_owners * 4);
+    p.cb_bytes[cb::SC_SYNC_TO_WRITER] = pl_u32(PL_SC_SIGNAL_PAGES * PL_SIGNAL_PAGE_BYTES);
+    p.cb_bytes[cb::SC_SYNC_TO_READER] = pl_u32(PL_SC_SIGNAL_PAGES * PL_SIGNAL_PAGE_BYTES);
+    p.cb_bytes[cb::SC_IMAGE] = scratch((owner_tiles * tile_bytes) >> unit_shift);
+    p.cb_bytes[cb::SC_HDR] = scratch((num_senders * (16 + (8 * owner_riscs))) + PL_SC_APPLY_SLOT_BYTES);
+    p.cb_bytes[cb::SC_RECV] = scratch(owner_riscs * recv_records * record_bytes);
+    p.cb_bytes[cb::SC_BITMAP] = scratch(dense ? 0 : 4 * tt::div_up<uint64_t, uint64_t>((owner_tiles * unit_elems) / PL_FACE_ROWS, 32));
 
     const uint64_t land_groups = std::max<uint64_t>(
         1, std::min<uint64_t>(SCATTER_TRISC_LAND_GROUPS, (PL_SC_MAX_TRIDS - 1) / std::max<uint64_t>(1, triscs)));

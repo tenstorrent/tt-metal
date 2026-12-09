@@ -9,8 +9,11 @@
 
 #include <fmt/format.h>
 
+#include <tt_stl/assert.hpp>
+
 #include "device/aten_scatter_device_operation.hpp"
 #include "device/aten_scatter_planner.hpp"
+#include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
 namespace ttnn {
@@ -87,6 +90,26 @@ void check_number(DataType x_dtype, const AtenScatterSource& src) {
 }
 
 uint64_t entry_volume(const Tensor& t) { return t.logical_shape().volume(); }
+
+// True when `t` (a tensor with an allocated buffer) and `out` share memory.
+bool shares_memory(const Tensor& out, const Tensor& t) {
+    return entry_volume(t) > 0 && t.memory_config().buffer_type() == out.memory_config().buffer_type() &&
+           t.buffer()->address() == out.buffer()->address();  // smuggled-rta-ok: aliasing check, never a runtime arg
+}
+
+// The preallocated output (the port's addition; the Python op took none): x's exact spec on x's device, and none
+// of the buffers the op reads besides x.
+void check_given_output(const Tensor& x, const Tensor& index, const Tensor* src, const Tensor& out) {
+    TT_FATAL(is_device_tensor(out), "aten_scatter: output_tensor must be on device");
+    TT_FATAL(
+        out.tensor_spec() == x.tensor_spec(),
+        "aten_scatter: output_tensor spec {} must be x's {}",
+        out.tensor_spec(),
+        x.tensor_spec());
+    TT_FATAL(out.device() == x.device(), "aten_scatter: output_tensor must be on x's device");
+    TT_FATAL(!shares_memory(out, index), "aten_scatter: output_tensor must not share the index's buffer");
+    TT_FATAL(src == nullptr || !shares_memory(out, *src), "aten_scatter: output_tensor must not share src's buffer");
+}
 
 }  // namespace
 
@@ -165,8 +188,9 @@ Tensor aten_scatter(
                 ok = s[k] == (k == d ? index_shape[0] : x_shape[k]);
             }
             if (!ok) {
-                entry_fail(fmt::format(
-                    "index_copy's src has shape {}, which does not match x {} with len(index) at {}", s, x_shape, d));
+                auto expected = x_shape;
+                expected[static_cast<int32_t>(d)] = index_shape[0];
+                entry_fail(fmt::format("index_copy's src must have shape {}, got {}", expected, s));
             }
         }
     } else {
@@ -227,8 +251,17 @@ Tensor aten_scatter(
         throw UnsupportedAxisValue(fmt::format("aten_scatter: layout={} not in SUPPORTED [TILE]", layout));
     }
 
+    // A given output of x's own buffer is written in place; another one receives a copy of x and the writes go
+    // there, leaving x as it was. Either way the op runs on a tensor of x's spec, so the program is the same.
+    const Tensor& target = output_tensor.has_value() ? *output_tensor : x;
+    if (output_tensor.has_value()) {
+        check_given_output(x, index, src_tensor, *output_tensor);
+        if (!shares_memory(*output_tensor, x)) {
+            ttnn::copy(x, *output_tensor);
+        }
+    }
     if (entry_volume(index) == 0) {  // an empty index is a no-op: nothing is built or dispatched
-        return x;
+        return target;
     }
     const AtenScatterParams params{
         .mode = mode_value,
@@ -239,7 +272,7 @@ Tensor aten_scatter(
         .value_bits = src_tensor == nullptr ? operations::aten_scatter::planner::value_bits_of(x.dtype(), src) : 0u,
     };
     const std::optional<Tensor> src_opt = src_tensor != nullptr ? std::optional<Tensor>(*src_tensor) : std::nullopt;
-    return ttnn::prim::aten_scatter(x, index, src_opt, output_tensor, params);
+    return ttnn::prim::aten_scatter(target, index, src_opt, output_tensor, params);
 }
 
 }  // namespace ttnn

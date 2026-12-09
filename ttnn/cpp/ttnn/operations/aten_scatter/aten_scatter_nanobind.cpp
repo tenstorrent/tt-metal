@@ -3,8 +3,18 @@
 
 #include "aten_scatter_nanobind.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <exception>
+#include <initializer_list>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
 
+#include <fmt/format.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
@@ -32,6 +42,164 @@ void translate_support_refusal(const std::exception_ptr& exception, void* /*payl
     }
 }
 
+// The Python entry's type checks (contract checks 1-6 and 9, in its order) for a call the typed overload does not
+// take: each raises ValueError with the Python entry's message, never nanobind's TypeError.
+[[noreturn]] void type_fail(const std::string& what) { throw std::invalid_argument("aten_scatter: " + what); }
+
+std::string type_name(nb::handle h) { return nb::cast<std::string>(h.type().attr("__name__")); }
+
+std::string repr_of(nb::handle h) { return nb::repr(h).c_str(); }
+
+bool is_name_in(nb::handle h, std::initializer_list<std::string_view> names) {
+    if (!nb::isinstance<nb::str>(h)) {
+        return false;
+    }
+    const auto name = nb::cast<std::string>(h);
+    return std::find(names.begin(), names.end(), name) != names.end();
+}
+
+// Contract check 6 / 7 for a Python number src: bool, int or float (subclasses included). An int beyond int64 is
+// decided here on x's dtype, the way the Python entry's float(v) / int32 range checks decide it.
+AtenScatterSource number_of(nb::handle v, DataType x_dtype) {
+    if (nb::isinstance<nb::bool_>(v)) {
+        return AtenScatterSource{nb::cast<bool>(v)};
+    }
+    if (nb::isinstance<nb::float_>(v)) {
+        return AtenScatterSource{PyFloat_AsDouble(v.ptr())};
+    }
+    int overflow = 0;
+    const auto n = PyLong_AsLongLongAndOverflow(v.ptr(), &overflow);
+    if (overflow == 0) {
+        return AtenScatterSource{static_cast<int64_t>(n)};
+    }
+    const std::string text = nb::str(v).c_str();
+    if (x_dtype == DataType::INT32) {
+        type_fail(fmt::format("{} is outside int32's range [-2^31, 2^31)", text));
+    }
+    const double f = PyFloat_AsDouble(v.ptr());
+    if (PyErr_Occurred() != nullptr) {
+        PyErr_Clear();
+        type_fail(fmt::format("{} is too large for {}", text, x_dtype));
+    }
+    return AtenScatterSource{f};
+}
+
+// One call's arguments in C++ form, converted under the GIL.
+struct CheckedCall {
+    Tensor x;
+    int64_t dim = 0;
+    Tensor index;
+    AtenScatterSource src;
+    std::string mode;
+    std::optional<std::string> reduce;
+    bool include_self = true;
+    std::optional<MemoryConfig> memory_config;
+    std::optional<Tensor> output_tensor;
+};
+
+CheckedCall check_call(
+    nb::handle x,
+    nb::handle dim,
+    nb::handle index,
+    nb::handle src,
+    nb::handle mode,
+    nb::handle reduce,
+    nb::handle include_self,
+    nb::handle memory_config,
+    nb::handle output_tensor) {
+    // 1-3: arguments
+    if (!is_name_in(mode, {"index_copy", "scatter"})) {
+        type_fail(fmt::format("mode must be one of ('index_copy', 'scatter'), got {}", repr_of(mode)));
+    }
+    if (!reduce.is_none() && !is_name_in(reduce, {"sum", "prod", "mean", "amax", "amin"})) {
+        type_fail(fmt::format(
+            "reduce must be one of (None, 'sum', 'prod', 'mean', 'amax', 'amin'), got {}", repr_of(reduce)));
+    }
+    if (!nb::isinstance<nb::bool_>(include_self)) {
+        type_fail(fmt::format("include_self must be a bool, got {}", type_name(include_self)));
+    }
+    // 4 / 5: x and index
+    if (!nb::isinstance<Tensor>(x)) {
+        type_fail(fmt::format("x must be a ttnn.Tensor, got {}", type_name(x)));
+    }
+    const auto& x_tensor = nb::cast<const Tensor&>(x);
+    if (!nb::isinstance<Tensor>(index)) {
+        type_fail(fmt::format("index must be a ttnn.Tensor, got {}", type_name(index)));
+    }
+    // 6 / 7: src kind (and a number beyond int64)
+    // a Python bool is an int: nb::int_ covers both
+    const bool src_is_number = nb::isinstance<nb::int_>(src) || nb::isinstance<nb::float_>(src);
+    if (!nb::isinstance<Tensor>(src) && !src_is_number) {
+        type_fail(fmt::format("src must be a ttnn.Tensor or a Python bool / int / float, got {}", type_name(src)));
+    }
+    AtenScatterSource source =
+        src_is_number ? number_of(src, x_tensor.dtype()) : AtenScatterSource{nb::cast<const Tensor&>(src)};
+    // 9: dim (an int, not a bool; an int beyond int64 is outside any rank)
+    if (nb::isinstance<nb::bool_>(dim) || !nb::isinstance<nb::int_>(dim)) {
+        type_fail(fmt::format("dim must be an int, got {}", type_name(dim)));
+    }
+    int overflow = 0;
+    int64_t dim_value = PyLong_AsLongLongAndOverflow(dim.ptr(), &overflow);
+    if (overflow != 0) {
+        dim_value = overflow > 0 ? std::numeric_limits<int64_t>::max() : std::numeric_limits<int64_t>::min();
+    }
+    // 13: memory_config (anything but None or a MemoryConfig is not x's own)
+    std::optional<MemoryConfig> memory_config_value;
+    if (!memory_config.is_none()) {
+        if (!nb::isinstance<MemoryConfig>(memory_config)) {
+            type_fail("memory_config must be None or x's own: the op writes x where it is");
+        }
+        memory_config_value = nb::cast<MemoryConfig>(memory_config);
+    }
+    std::optional<Tensor> output_value;
+    if (!output_tensor.is_none()) {
+        if (!nb::isinstance<Tensor>(output_tensor)) {
+            type_fail(fmt::format("output_tensor must be None or a ttnn.Tensor, got {}", type_name(output_tensor)));
+        }
+        output_value = nb::cast<const Tensor&>(output_tensor);
+    }
+    return CheckedCall{
+        .x = x_tensor,
+        .dim = dim_value,
+        .index = nb::cast<const Tensor&>(index),
+        .src = std::move(source),
+        .mode = nb::cast<std::string>(mode),
+        .reduce = reduce.is_none() ? std::nullopt : std::optional<std::string>(nb::cast<std::string>(reduce)),
+        .include_self = nb::cast<bool>(include_self),
+        .memory_config = std::move(memory_config_value),
+        .output_tensor = std::move(output_value),
+    };
+}
+
+// The overload nanobind falls back to when the typed one does not take the call: the Python entry's type checks,
+// then the same op. bind_function releases the GIL across the call; the checks re-acquire it.
+Tensor aten_scatter_checked(
+    nb::handle x,
+    nb::handle dim,
+    nb::handle index,
+    nb::handle src,
+    nb::handle mode,
+    nb::handle reduce,
+    nb::handle include_self,
+    nb::handle memory_config,
+    nb::handle output_tensor) {
+    std::optional<CheckedCall> call;
+    {
+        nb::gil_scoped_acquire gil;
+        call.emplace(check_call(x, dim, index, src, mode, reduce, include_self, memory_config, output_tensor));
+    }
+    return ttnn::aten_scatter(
+        call->x,
+        call->dim,
+        call->index,
+        call->src,
+        call->mode,
+        call->reduce,
+        call->include_self,
+        call->memory_config,
+        call->output_tensor);
+}
+
 }  // namespace
 
 void bind_aten_scatter_operation(nb::module_& mod) {
@@ -55,26 +223,41 @@ void bind_aten_scatter_operation(nb::module_& mod) {
             reduce (str, optional): None, "sum", "prod", "mean", "amax" or "amin". Defaults to None.
             include_self (bool): whether x's own value is a term of the reduce. Defaults to True.
             memory_config (ttnn.MemoryConfig, optional): None or x's own. Defaults to None.
-            output_tensor (ttnn.Tensor, optional): preallocated output; must be x itself. Defaults to None.
+            output_tensor (ttnn.Tensor, optional): preallocated output of x's spec. x itself is written in place;
+                another tensor receives x with the writes applied, and x is left as it was. Defaults to None.
 
         Returns:
-            ttnn.Tensor: x.
+            ttnn.Tensor: x, or output_tensor when one is given.
 
         Raises:
             ValueError: an argument outside the op's contract.
             UnsupportedAxisValue: a layout other than TILE.
         )doc",
-        &ttnn::aten_scatter,
-        nb::arg("x"),
-        nb::arg("dim"),
-        nb::arg("index"),
-        nb::arg("src"),
-        nb::kw_only(),
-        nb::arg("mode"),
-        nb::arg("reduce") = nb::none(),
-        nb::arg("include_self") = true,
-        nb::arg("memory_config") = nb::none(),
-        nb::arg("output_tensor") = nb::none());
+        ttnn::overload_t(
+            &ttnn::aten_scatter,
+            nb::arg("x"),
+            nb::arg("dim"),
+            nb::arg("index"),
+            nb::arg("src"),
+            nb::kw_only(),
+            nb::arg("mode"),
+            nb::arg("reduce") = nb::none(),
+            nb::arg("include_self") = true,
+            nb::arg("memory_config") = nb::none(),
+            nb::arg("output_tensor") = nb::none()),
+        // Any other call: the Python entry's type checks raise ValueError, as the Python op did.
+        ttnn::overload_t(
+            &aten_scatter_checked,
+            nb::arg("x").none(),
+            nb::arg("dim").none(),
+            nb::arg("index").none(),
+            nb::arg("src").none(),
+            nb::kw_only(),
+            nb::arg("mode").none(),
+            nb::arg("reduce") = nb::none(),
+            nb::arg("include_self") = true,
+            nb::arg("memory_config") = nb::none(),
+            nb::arg("output_tensor") = nb::none()));
 }
 
 }  // namespace ttnn::operations::aten_scatter
