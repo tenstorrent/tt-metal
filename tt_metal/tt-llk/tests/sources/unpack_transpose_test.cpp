@@ -35,6 +35,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t NUM_TILES_IN_BLOCK  = params.NUM_TILES_IN_BLOCK;
     const bool UNPACK_TRANSPOSE_FACES       = params.UNPACK_TRANSPOSE_FACES;
     const bool UNPACK_TRANSPOSE_WITHIN_FACE = params.UNPACK_TRANSPOSE_WITHIN_FACE;
+    const std::uint32_t UNPACK_REINIT_PERIOD = params.UNPACK_REINIT_PERIOD;
     const Operand& buffer_A                 = params.buffer_A;
 #endif
     const std::uint32_t num_tiles           = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
@@ -62,6 +63,35 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
             _perf_unpack_stream_set_valid<true /*set_a*/, true /*set_b*/, PERF_RUN_TYPE>(src_handshake_iters);
+        }
+        else if (UNPACK_REINIT_PERIOD != 0)
+        {
+            // Production re-runs unpack_A_init before every tile or every few tiles; the period is the number of tiles between inits.
+            // A countdown keeps the modulo out of the measured loop and out of the SPEED_OF_LIGHT build, where a constexpr period of 0 would be a division by
+            // zero.
+            const auto reinit = [&]
+            {
+                _llk_unpack_A_init_<>(
+                    UNPACK_TRANSPOSE_FACES,
+                    UNPACK_TRANSPOSE_WITHIN_FACE,
+                    ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, TILE_NUM_FACES),
+                    formats.unpack_A_src,
+                    formats.unpack_A_dst);
+            };
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+            {
+                std::uint32_t until_reinit = 0;
+                for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+                {
+                    if (until_reinit == 0)
+                    {
+                        reinit();
+                        until_reinit = UNPACK_REINIT_PERIOD;
+                    }
+                    --until_reinit;
+                    _llk_unpack_A_<>(L1_ADDRESS(buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
+                }
+            }
         }
         else
         {
