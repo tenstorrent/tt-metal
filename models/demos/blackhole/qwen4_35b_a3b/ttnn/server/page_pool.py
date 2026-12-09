@@ -1,0 +1,124 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Paged KV pool bookkeeping (pure Python + numpy, no ttnn / vllm): one pool and one free list per DP pair, a page table per lane, page 0 of every pair = the scratch / park page.
+
+P1 of LONG_CONTEXT_PLAN.md 4.3.  A page = 128 tokens = 32 compressed blocks = one index tile = ``ALIGN`` = ``DECODE_WINDOW``; KV page id == index page id, so the physical KV row of logical position
+``pos`` of a lane is ``table[lane][pos // 128] * 128 + pos % 128`` and the physical compressed block of logical block ``b`` is ``table[lane][b >> 5] * 32 + (b & 31)``.  Page ids are pair-local (both chips
+of a pair hold the same pool).  An unmapped logical page (idle / parked lane, the padded tail of a prefill chunk, a position past the table) maps to page 0: whatever an idle lane's dummy round (PARK_POS) or a
+padded row writes lands in the scratch page, never in a page that a request (or, later, the prefix cache) owns.  No padded-end term: a request needs ``pages_needed(n_prompt + max_new)`` pages.
+The adapter turns ``PoolFull`` into its 4xx; the device copy of ``table`` is rewritten by the host only when ``take_dirty()`` says a page was allocated or released.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+PAGE = 128
+BLOCKS = PAGE // 4  # compressed blocks (ratio 4) per page
+SCRATCH = 0
+
+
+class PoolFull(ValueError):
+    """The pair has fewer free pages than the request needs (nothing was allocated)."""
+
+
+def pages_needed(n_tokens: int) -> int:
+    return -(-int(n_tokens) // PAGE)
+
+
+class PairPool:
+    def __init__(self, n_pages: int, lanes: int, max_pages: int):
+        if n_pages < 2:
+            raise ValueError("a pool needs the scratch page and at least one data page")
+        self.n_pages, self.lanes, self.max_pages = int(n_pages), int(lanes), int(max_pages)
+        self.free = list(range(self.n_pages - 1, 0, -1))  # pop() gives 1, 2, ...; page 0 is never handed out
+        self.table = np.full((self.lanes, self.max_pages), SCRATCH, dtype=np.int32)
+        self.mapped = [0] * self.lanes  # logical pages [0, mapped) of the lane hold real pages
+        self.dirty = True
+
+    @classmethod
+    def from_table(cls, table, n_pages: int) -> "PairPool":
+        """A pool with an explicit table (identity = the static slab, or a permutation of it), for the bit-equality gates; no allocator state beyond the table."""
+        table = np.asarray(table, dtype=np.int32)
+        p = cls(n_pages, *table.shape)
+        p.table, p.mapped, p.free = table.copy(), [table.shape[1]] * table.shape[0], []
+        return p
+
+    @property
+    def free_pages(self) -> int:
+        return len(self.free)
+
+    def reserve(self, lane: int, n_tokens: int) -> list[int]:
+        """Map logical pages [0, pages_needed(n_tokens)) of the lane (idempotent grow); all or nothing.  Returns the newly allocated page ids."""
+        need = pages_needed(n_tokens)
+        if need > self.max_pages:
+            raise PoolFull(f"{n_tokens} tokens need {need} pages, a lane holds at most {self.max_pages}")
+        add = need - self.mapped[lane]
+        if add <= 0:
+            return []
+        if add > len(self.free):
+            raise PoolFull(f"{n_tokens} tokens need {add} more pages, {len(self.free)} free")
+        new = [self.free.pop() for _ in range(add)]
+        self.table[lane, self.mapped[lane] : need] = new
+        self.mapped[lane], self.dirty = need, True
+        return new
+
+    def release(self, lane: int) -> list[int]:
+        """Back to the free list; the lane's row points at the scratch page again (park)."""
+        got = self.table[lane, : self.mapped[lane]].tolist()
+        self.free.extend(reversed(got))
+        self.table[lane], self.mapped[lane], self.dirty = SCRATCH, 0, self.dirty or bool(got)
+        return got
+
+    def rows(self, lane: int, pos):
+        """Physical KV row(s) of logical position(s) ``pos``; a position past the table maps into the scratch page."""
+        pos = np.asarray(pos, dtype=np.int64)
+        pg = pos // PAGE
+        phys = self.table[lane][np.minimum(pg, self.max_pages - 1)].astype(np.int64) * PAGE + pos % PAGE
+        return np.where(pg < self.max_pages, phys, SCRATCH * PAGE + pos % PAGE)
+
+    def block_map(self, lane: int) -> np.ndarray:
+        """int32 [max_pages * 32]: physical compressed block of every logical block (the weight of the per-layer ``ttnn.embedding`` that turns top-k logical ids into physical ids)."""
+        return (
+            (self.table[lane][:, None].astype(np.int64) * BLOCKS + np.arange(BLOCKS)[None, :])
+            .reshape(-1)
+            .astype(np.int32)
+        )
+
+    def take_dirty(self) -> bool:
+        d, self.dirty = self.dirty, False
+        return d
+
+
+class PagePools:
+    """The two DP pairs of the mesh: lane l belongs to pair ``l // lanes_per_pair`` (``bconfig.pair_users``: B // 2), pool and table are per pair."""
+
+    def __init__(self, lanes: int, pages_per_pair: int, max_pages: int, pairs: int = 2):
+        self.lanes, self.pairs = int(lanes), int(pairs)
+        self.lpp = self.lanes // self.pairs
+        self.pool = [PairPool(pages_per_pair, self.lpp, max_pages) for _ in range(self.pairs)]
+
+    def pair_of(self, lane: int) -> int:
+        return lane // self.lpp
+
+    def reserve(self, lane: int, n_tokens: int) -> list[int]:
+        return self.pool[self.pair_of(lane)].reserve(lane % self.lpp, n_tokens)
+
+    def release(self, lane: int) -> list[int]:
+        return self.pool[self.pair_of(lane)].release(lane % self.lpp)
+
+    def rows(self, lane: int, pos):
+        return self.pool[self.pair_of(lane)].rows(lane % self.lpp, pos)
+
+    def block_map(self, lane: int) -> np.ndarray:
+        return self.pool[self.pair_of(lane)].block_map(lane % self.lpp)
+
+    def free_pages(self, pair: int) -> int:
+        return self.pool[pair].free_pages
+
+    def table(self) -> np.ndarray:
+        """int32 [lanes, max_pages], rows in lane order (pair-local page ids): the host copy of the persistent device table."""
+        return np.concatenate([p.table for p in self.pool])
+
+    def take_dirty(self) -> bool:
+        return any([p.take_dirty() for p in self.pool])  # a list: every pool's flag is consumed
