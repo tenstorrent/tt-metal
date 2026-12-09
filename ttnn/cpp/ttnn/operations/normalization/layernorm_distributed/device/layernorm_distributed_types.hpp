@@ -11,10 +11,11 @@ namespace ttnn::prim {
 
 enum class LayerNormDistributedType { LAYERNORM, RMSNORM };
 
-// packer_l1_acc is not forwarded to the kernels by these factories, so clear it (for the interleaved path only)
-// before hashing to avoid duplicate program cache entries. Remove if a factory ever honors packer_l1_acc.
-inline DeviceComputeKernelConfig without_unsupported_packer_l1_acc(DeviceComputeKernelConfig config) {
+// The factories use neither packer_l1_acc nor throttle_level, so clear them (for the interleaved path only) before
+// hashing to avoid duplicate program cache entries. Remove a field here if a factory ever honors it.
+inline DeviceComputeKernelConfig without_unsupported_compute_config_fields(DeviceComputeKernelConfig config) {
     config.packer_l1_acc = false;
+    config.throttle_level = ttnn::operations::compute_throttle_utils::ThrottleLevel::NO_THROTTLE;
     return config;
 }
 

@@ -2,12 +2,12 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""packer_l1_acc is unsupported by the distributed layernorm / rmsnorm ops (#64189).
+"""packer_l1_acc and throttle_level are unsupported by the distributed layernorm / rmsnorm ops (#64189, #69137).
 
-The pre/post all-gather factories never forward packer_l1_acc to the kernels, so a config that differs only
-in that setting builds an identical program. It must therefore reuse the cached program instead of
-creating a second program cache entry, and must produce bit-identical output. Settings the factories do
-consume (here fp32_dest_acc_en) must still key the cache.
+The pre/post all-gather factories never forward these two settings to the kernels, so a config that differs only
+in one of them builds an identical program. It must therefore reuse the cached program instead of creating a
+second program cache entry, and must produce bit-identical output. Settings the factories do consume (here
+fp32_dest_acc_en and math_fidelity) must still key the cache.
 
 The ops run on a single device: the stats tensor produced by the pre-all-gather op is passed straight to
 the post-all-gather op, which is the one-device case of the all-gather in between.
@@ -47,13 +47,21 @@ def isolate_program_cache(device):
     device.disable_and_clear_program_cache()
 
 
-def _config(device, packer_l1_acc, fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi4):
+# (field, value that is the default, value that differs): fields the factories ignore.
+IGNORED_FIELDS = [
+    ("packer_l1_acc", False, True),
+    ("throttle_level", ttnn.ThrottleLevel.NO_THROTTLE, ttnn.ThrottleLevel.LEVEL_1),
+]
+IGNORED_FIELD_IDS = [field for field, _, _ in IGNORED_FIELDS]
+
+
+def _config(device, fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi4, **ignored_fields):
     return ttnn.init_device_compute_kernel_config(
         device.arch(),
         math_fidelity=math_fidelity,
         math_approx_mode=False,
         fp32_dest_acc_en=fp32_dest_acc_en,
-        packer_l1_acc=packer_l1_acc,
+        **ignored_fields,
     )
 
 
@@ -126,7 +134,7 @@ def _make_runner(device, norm, variant, stage):
         return run, check
 
     # Fixed config, computed once, so the post op is the only thing the two calls differ on.
-    tt_stats = pre_op(tt_input, dtype=ttnn.bfloat16, compute_kernel_config=_config(device, False), **pre_kwargs)
+    tt_stats = pre_op(tt_input, dtype=ttnn.bfloat16, compute_kernel_config=_config(device), **pre_kwargs)
 
     def run(compute_kernel_config):
         out = post_op(
@@ -146,38 +154,42 @@ def _make_runner(device, norm, variant, stage):
 
 
 @pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["fp32_dest_off", "fp32_dest_on"])
+@pytest.mark.parametrize("field, default_value, other_value", IGNORED_FIELDS, ids=IGNORED_FIELD_IDS)
 @pytest.mark.parametrize("stage", ["pre", "post"])
 @pytest.mark.parametrize("norm, variant", CASES, ids=CASE_IDS)
-def test_packer_l1_acc_does_not_change_program_cache(
-    device, isolate_program_cache, norm, variant, stage, fp32_dest_acc_en
+def test_ignored_field_does_not_change_program_cache(
+    device, isolate_program_cache, norm, variant, stage, field, default_value, other_value, fp32_dest_acc_en
 ):
-    """packer_l1_acc False then True: one cache entry, identical output."""
+    """Default value then a different value of an ignored field: one cache entry, identical output."""
     run, check = _make_runner(device, norm, variant, stage)
 
-    out_off = run(_config(device, packer_l1_acc=False, fp32_dest_acc_en=fp32_dest_acc_en))
-    check(out_off)
+    out_default = run(_config(device, fp32_dest_acc_en=fp32_dest_acc_en, **{field: default_value}))
+    check(out_default)
     entries = device.num_program_cache_entries()
     assert entries > 0
 
-    out_on = run(_config(device, packer_l1_acc=True, fp32_dest_acc_en=fp32_dest_acc_en))
-    assert device.num_program_cache_entries() == entries, "packer_l1_acc must not create a new program cache entry"
-    assert torch.equal(out_off, out_on), "packer_l1_acc must not change the output"
+    out_other = run(_config(device, fp32_dest_acc_en=fp32_dest_acc_en, **{field: other_value}))
+    assert device.num_program_cache_entries() == entries, f"{field} must not create a new program cache entry"
+    assert torch.equal(out_default, out_other), f"{field} must not change the output"
 
 
+@pytest.mark.parametrize("field, default_value, other_value", IGNORED_FIELDS, ids=IGNORED_FIELD_IDS)
 @pytest.mark.parametrize("stage", ["pre", "post"])
 @pytest.mark.parametrize("norm, variant", CASES, ids=CASE_IDS)
-def test_packer_l1_acc_on_first_does_not_change_program_cache(device, isolate_program_cache, norm, variant, stage):
-    """Reverse order: the cached program was first built from a config with packer_l1_acc=True."""
+def test_ignored_field_non_default_first_does_not_change_program_cache(
+    device, isolate_program_cache, norm, variant, stage, field, default_value, other_value
+):
+    """Reverse order: the cached program was first built from a config with a non-default ignored field."""
     run, check = _make_runner(device, norm, variant, stage)
 
-    out_on = run(_config(device, packer_l1_acc=True))
-    check(out_on)
+    out_other = run(_config(device, **{field: other_value}))
+    check(out_other)
     entries = device.num_program_cache_entries()
     assert entries > 0
 
-    out_off = run(_config(device, packer_l1_acc=False))
-    assert device.num_program_cache_entries() == entries, "packer_l1_acc must not create a new program cache entry"
-    assert torch.equal(out_on, out_off), "packer_l1_acc must not change the output"
+    out_default = run(_config(device, **{field: default_value}))
+    assert device.num_program_cache_entries() == entries, f"{field} must not create a new program cache entry"
+    assert torch.equal(out_other, out_default), f"{field} must not change the output"
 
 
 @pytest.mark.parametrize(
@@ -191,12 +203,12 @@ def test_consumed_compute_config_fields_still_key_the_cache(
     device, isolate_program_cache, norm, variant, stage, other_config
 ):
     """Control: the hash must still distinguish settings the factories use, so the tests above are not vacuous
-    and the helper that clears packer_l1_acc does not clear more than that. For "post" only the post op runs
+    and the helper that clears the ignored fields does not clear more than those. For "post" only the post op runs
     inside the measured calls, so this exercises the post op's own hash."""
     run, _ = _make_runner(device, norm, variant, stage)
 
-    run(_config(device, packer_l1_acc=False))
+    run(_config(device))
     entries = device.num_program_cache_entries()
 
-    run(_config(device, packer_l1_acc=False, **other_config))
+    run(_config(device, **other_config))
     assert device.num_program_cache_entries() > entries, f"{other_config} must still create a new cache entry"
