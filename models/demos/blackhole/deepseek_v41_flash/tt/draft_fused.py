@@ -1006,9 +1006,10 @@ def accept_glue(a, tokens, pos, force, cap, U, n, keff=None):
     return idx3, m_u32, t_u32, f_i32
 
 
-def head_norm_ok(x, ms, w):
+def head_norm_ok(x, ms, w, ms_rows=None):
     """True where ``head_norm_apply`` takes the verify head's norm operands: x fp32 TILE [1,1,T,D] (T <= 32, D a multiple of 32), ms fp32 TILE
-    [1,1,T,1], w fp32 TILE [1,1,1,D], all interleaved."""
+    [1,1,T,1] (or [1,1,ms_rows,1]: the mean of the full tile, DSV41_HEAD_MEANPAD; the kernel reads ms as one tile either way), w fp32 TILE
+    [1,1,1,D], all interleaved."""
     tile32 = (
         lambda t: t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded()
     )  # noqa: E731
@@ -1019,7 +1020,7 @@ def head_norm_ok(x, ms, w):
         and tile32(w)
         and T <= 32
         and D % 32 == 0
-        and int(ms.shape[2]) == T
+        and int(ms.shape[2]) == (T if ms_rows is None else ms_rows)
         and int(ms.shape[3]) == 1
         and int(w.shape[3]) == D
     )
@@ -1097,9 +1098,10 @@ def head_colltail_ok(y):
     )
 
 
-def head_collapse_tail(y, max_cores=80, mid=True):
+def head_collapse_tail(y, max_cores=80, mid=True, xx_rows=None):
     """DSV41_HEAD_COLLTAIL=1: the reshape [T,1,1,D] -> [1,1,T,D], typecast bf16 -> fp32 round trip and x * x of DSV41DeviceHead.forward as one
-    program (draft_kernels/ct_*.cpp). y fp32 TILE [T,1,1,D] -> (x, x * x), both fp32 TILE [1,1,T,D] DRAM (rows >= T zero).
+    program (draft_kernels/ct_*.cpp). y fp32 TILE [T,1,1,D] -> (x, x * x), both fp32 TILE [1,1,T,D] DRAM (rows >= T zero; xx_rows: see
+    head_collapse_fused).
     mid: the bf16 value passes through an L1 tile and SrcA as in the stock bf16 -> fp32 typecast (ct_compute2.cpp); without it the value stays
     in fp32 DST (ct_compute.cpp), which differs from the stock on +-inf / NaN inputs."""
     T, D = int(y.shape[0]), int(y.shape[3])
@@ -1111,10 +1113,10 @@ def head_collapse_tail(y, max_cores=80, mid=True):
     C = -(-nt_all // tpc)
     cores = allc[:C]
     core_set = _crs(cores)
-    mk = lambda: ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1, T, D]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    mk = lambda r: ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, r, D]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )  # noqa: E731
-    x, xx = mk(), mk()
+    x, xx = mk(T), mk(xx_rows or T)
     rt, crt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for c, (cx, cy) in enumerate(cores):
         j0 = c * tpc
@@ -1176,11 +1178,13 @@ def head_collfuse_ok(pre, streams):
     )
 
 
-def head_collapse_fused(pre, streams, max_cores=80):
+def head_collapse_fused(pre, streams, max_cores=80, xx_rows=None):
     """DSV41_HEAD_COLLFUSE=1: the hc_pre collapse matmul (pre [T,1,1,4] @ streams [T,1,4,D], HiFi4 / fp32 DST) and the head_collapse_tail
     steps (reshape, bf16 round trip through SrcA, square) as one program (draft_kernels/hc_*.cpp). Each collapse tile is the stock matmul of the
     same two tiles (one K tile; row 0 of pre gets the stock reader's zeroed K padding), so the result does not depend on the core layout.
-    -> (x, x * x), fp32 TILE [1,1,T,D] DRAM (rows >= T zero)."""
+    -> (x, x * x), fp32 TILE [1,1,T,D] DRAM (rows >= T zero). xx_rows (DSV41_HEAD_MEANPAD): x * x gets the logical shape [1,1,xx_rows,D] over
+    the same tile pages (the same program and bytes; its rows >= T are the zeros the writer puts there), so ttnn.mean needs no clone +
+    fill_implicit_tile_padding of a T-row tensor first."""
     T, D = int(streams.shape[0]), int(streams.shape[3])
     nt_all = D // 32
     mesh = streams.device()
@@ -1190,10 +1194,10 @@ def head_collapse_fused(pre, streams, max_cores=80):
     C = -(-nt_all // tpc)
     cores = allc[:C]
     core_set = _crs(cores)
-    mk = lambda: ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1, T, D]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    mk = lambda r: ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, r, D]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )  # noqa: E731
-    x, xx = mk(), mk()
+    x, xx = mk(T), mk(xx_rows or T)
     rt, crt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for c, (cx, cy) in enumerate(cores):
         j0 = c * tpc

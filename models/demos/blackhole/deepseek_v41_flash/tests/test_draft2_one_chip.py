@@ -16,7 +16,8 @@ Comparison: integer views (catches -0.0 vs +0.0). Time (device only, D2_SIM unse
 replays (median of 3) -> ms per call.
 Run: pytest on a device (mesh_device (1, 1)), or ``python tests/test_draft2_one_chip.py`` under ttsim (opens a 1x1 mesh itself, no trace).
 xmm (DSV41_XMM): the exact skinny matmul vs ttnn.matmul / ttnn.linear (D2_XMM_CFG, see _xmm_cfgs).
-Env: D2_ONLY (comma list of sgreedy / sfin / mchain / xmm), D2_K (default 16), D2_REPS (default 20), D2_OUT (json results file), D2_SIM=1 (no timing).
+meanpad (DSV41_HEAD_MEANPAD): the verify head's mean with x * x over the full tile (one reduce) vs clone + fill_pad + reduce (D2_MP_T).
+Env: D2_ONLY (comma list of sgreedy / sfin / mchain / xmm / meanpad), D2_K (default 16), D2_REPS (default 20), D2_OUT (json results file), D2_SIM=1 (no timing).
 """
 
 import json
@@ -34,7 +35,7 @@ from ttnn import _ttnn
 
 K = int(os.environ.get("D2_K", "16"))
 REPS = int(os.environ.get("D2_REPS", "20"))
-ONLY = os.environ.get("D2_ONLY", "sgreedy,sfin,mchain,xmm").split(",")
+ONLY = os.environ.get("D2_ONLY", "sgreedy,sfin,mchain,xmm,meanpad").split(",")
 OUT = os.environ.get("D2_OUT", "")
 SIM = os.environ.get("D2_SIM", "0") == "1"
 V8 = 16160
@@ -565,7 +566,57 @@ def case_xmm(md):
     return ok_all
 
 
-CASES = {"sgreedy": case_sgreedy, "sfin": case_sfin, "mchain": case_mchain, "xmm": case_xmm}
+def case_meanpad(md):
+    """DSV41_HEAD_MEANPAD: the verify head's collapse (head_collapse_fused) -> ttnn.mean -> head_norm_apply chain with x * x of T rows (stock:
+    clone + fill_implicit_tile_padding + reduce) vs x * x over the full tile (one reduce). Compared: the mean's first T rows and the bf16 norm
+    output, bit for bit; programs and time per chain."""
+    ok_all = True
+    D, eps = 5120, 1e-6
+    g = torch.Generator().manual_seed(7)
+    ts = [int(v) for v in os.environ.get("D2_MP_T", ",".join(str(t) for t in SERVED_T)).split(",")]
+    for T in ts:
+        for case in ("random", "wide", "inf_row"):
+            pre = torch.randn(T, 1, 1, 4, generator=g)
+            st = torch.randn(T, 1, 4, D, generator=g) * (30.0 if case == "wide" else 1.0)
+            if case == "inf_row":
+                st[T // 2, 0, :, 7] = float("inf")
+            w = torch.randn(1, 1, 1, D, generator=g)
+            pre_t, st_t, w_t = _up(md, pre), _up(md, st), _up(md, w)
+            w_rows = ttnn.repeat(w_t, [1, 1, 32, 1])
+            if not DF.head_collfuse_ok(pre_t, st_t):
+                _log(f"meanpad T{T}: head_collfuse_ok False, skipped")
+                continue
+            res = {}
+
+            def run(xx_rows):
+                x, xx = DF.head_collapse_fused(pre_t, st_t, xx_rows=xx_rows)
+                ms = ttnn.mean(xx, dim=-1, keepdim=True)
+                ok = DF.head_norm_ok(x, ms, w_t, ms_rows=None if int(ms.shape[2]) == T else int(ms.shape[2]))
+                return ms, DF.head_norm_apply(x, ms, w_rows, eps), ok
+
+            for tag, xr in (("stock", None), ("pad", 32)):
+                ms, out, ok = run(xr)
+                res[tag] = (_host(ms)[:, :, :T, :], _host(out), ok)
+            b1, t1 = _cmp(res["stock"][0], res["pad"][0])
+            b2, t2 = _cmp(res["stock"][1], res["pad"][1])
+            ok = b1 and b2 and res["stock"][2] and res["pad"][2]
+            row = dict(T=T, case=case, bitexact=ok, mean=t1, out=t2, norm_ok=[res["stock"][2], res["pad"][2]])
+            if case == "random":
+                for tag, xr in (("stock", None), ("pad", 32)):
+                    ms_, progs = _trace_ms(md, lambda xr=xr: run(xr))
+                    row[f"{tag}_ms"], row[f"{tag}_programs"] = ms_, progs
+                # the reduce alone, x * x read from DRAM vs from L1 (is the one-core reduce bound by its reads or by its compute?)
+                xx32 = DF.head_collapse_fused(pre_t, st_t, xx_rows=32)[1]
+                xx_l1 = ttnn.to_memory_config(xx32, ttnn.L1_MEMORY_CONFIG)
+                for tag, src in (("reduce_dram", xx32), ("reduce_l1", xx_l1)):
+                    row[f"{tag}_ms"] = _trace_ms(md, lambda src=src: ttnn.mean(src, dim=-1, keepdim=True))[0]
+                ttnn.deallocate(xx_l1)
+            _save("meanpad", row)
+            ok_all &= ok
+    return ok_all
+
+
+CASES = {"sgreedy": case_sgreedy, "sfin": case_sfin, "mchain": case_mchain, "xmm": case_xmm, "meanpad": case_meanpad}
 
 
 def _run_all(md):

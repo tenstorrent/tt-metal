@@ -268,13 +268,23 @@ class DSV41DeviceHead:
         """streams [T,1,4,D] fp32, pre [T,1,1,4] fp32 -> logits shard [1,1,T,vocab/cols] fp32 (this column's vocab slice)."""
         T = streams.shape[0]
         fused = None
+        # DSV41_HEAD_MEANPAD=1 (default off, bit-identical): with the fused collapse and the fused norm, x * x is written with the logical shape
+        # [1,1,32,D] over the same tile pages (its rows >= T are the zeros the fused writer puts there, the values fill_implicit_tile_padding
+        # writes), so the mean is ONE reduce program instead of clone + fill_pad + reduce; row t of the mean is the same sum (a W reduction
+        # never mixes rows), and the fused norm reads the mean as one tile either way.
+        meanpad = (
+            os.environ.get("DSV41_HEAD_MEANPAD", "0") == "1"
+            and os.environ.get("DSV41_HEAD_NORMAPPLY", "0") == "1"
+            and T < 32
+        )
+        xx_rows = 32 if meanpad else None
         if os.environ.get("DSV41_HEAD_COLLFUSE", "0") == "1":
             from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
 
             if _DF.head_collfuse_ok(
                 pre, streams
             ):  # the collapse matmul and everything up to x * x below as one program
-                fused = _DF.head_collapse_fused(pre, streams)
+                fused = _DF.head_collapse_fused(pre, streams, xx_rows=xx_rows)
         if fused is None:
             y = ttnn.matmul(
                 pre,
@@ -286,7 +296,7 @@ class DSV41DeviceHead:
             from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
 
             if _DF.head_colltail_ok(y):  # the reshape / typecast / typecast / multiply below as one program
-                fused = _DF.head_collapse_tail(y)
+                fused = _DF.head_collapse_tail(y, xx_rows=xx_rows)
         if fused is not None:
             x, xx = fused
         else:
@@ -294,14 +304,17 @@ class DSV41DeviceHead:
             x = ttnn.typecast(ttnn.typecast(y, ttnn.bfloat16), ttnn.float32)  # reference rounds to bf16 first
             xx = ttnn.multiply(x, x)
         ms = ttnn.mean(xx, dim=-1, keepdim=True)
+        ms_rows = int(ms.shape[2]) if int(ms.shape[2]) != T else None
         if os.environ.get("DSV41_HEAD_NORMAPPLY", "0") == "1":
             from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
 
-            if _DF.head_norm_ok(x, ms, self.norm_w):
+            if _DF.head_norm_ok(x, ms, self.norm_w, ms_rows=ms_rows):
                 if getattr(self, "_norm_rows", None) is None:  # (first call: the eager warm-up, outside any trace)
                     self._norm_rows = ttnn.repeat(self.norm_w, [1, 1, 32, 1])
                 # the add / rsqrt / multiply / multiply / typecast below as one program
                 return self.logits(_DF.head_norm_apply(x, ms, self._norm_rows, self.eps))
+        if ms_rows is not None:  # (MEANPAD without the fused norm: back to the T rows the broadcast below needs)
+            ms = ttnn.slice(ms, [0, 0, 0, 0], [1, 1, T, 1])
         x = ttnn.typecast(
             ttnn.multiply(ttnn.multiply(x, ttnn.rsqrt(ttnn.add(ms, self.eps))), self.norm_w), ttnn.bfloat16
         )
