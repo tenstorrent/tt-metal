@@ -1,0 +1,11 @@
+Third answer on the darkening with references (FastH3 task #1542, the CPU reference that point 5 of the second answer left open).
+
+Short answer: yes, the authors' code darkens too. With LightX2V ref2v v1.0 on the references transformer and the first + last pictures as anchored references, their code on CPU (fp32, our layout of the picture rows, the same start noise as our device clip) reads -2.9 at frame 0, -11.2 at frame 8, -36.3 at frame 24 and -44.8 at frame 120 under the start picture; our device clip reads -3.6, -14.5, -40.2 and -41.3 (full-range grey levels, same read as before). So the fall after frame 0 and the 3 levels at frame 0 come with this recipe, not from a stage of our pipeline. Nothing for serving to change on our account. On the device, HyperFlow 8 steps on the references transformer with the same two pictures stays at about -6 (second answer, point 3).
+
+Two things are ours and still open:
+1. Our clip falls 3.3 and 3.9 levels deeper than the reference at frames 8 and 24 (0.7 at frame 0, and 3.5 levels less deep in the middle).
+2. The middle of the clip is not the same clip: ours pushes in to a close two-shot around frames 47 to 120, the reference keeps the pictures' wide framing all through (PSNR against the nearer picture 10.7 dB ours, 13.8 dB reference). Inputs are equal (position ids by tensor, noise, picture rows PCC 0.9999); the latents agree at the first and last frames (PCC 0.9998 and 0.9985) and part in between (about 0.5). The reference decides the middle in its first forward, so ours most likely leaves there; a device run that keeps each forward's latents is handed on as a follow-up to name it.
+
+One scene (ex4), one seed (44), 10 s, 1344x768, 4 forwards. The authors' pipeline has no mode for references plus an anchored first frame, so the reference is their ref2va code with our position ids for the two picture rows. No code changed. Rows and scripts: tt-project/t1542/NOTES.md in FastH3's tree; the reference clip and its per-forward latents: /home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/ on blx04.
+
+[Authored by AI]

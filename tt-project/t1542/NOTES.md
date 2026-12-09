@@ -344,3 +344,17 @@ points. (b) a CPU reference of HyperFlow on the references transformer, only if 
 
 Done in this run besides: the reply to sulphur (`ttp note --reply ab375718822603d0`), the box folder removed and ledger
 entry 8476 closed, obligation o569 progress and receipt.
+
+### Closed out (2026-12-09 11:35 EST, run 6318)
+
+- Reply to sulphur sent: note 9963176f308bb505 (reply to ab375718822603d0), text in `REPLY3-sulphur.txt`.
+- yyz2-c21u08: every file of `ref-lxr-fl-s44` on the box is on blx04 with the same size (265 files; `text-state.pt`, the
+  encoder output of the reference, and `noise-*.pt` fetched in this run); no process of ours ran there; the folder
+  `/mnt/raid/smarton/fasth3-c21u08/cpu1542` (139 G) is removed and ledger entry 8476 is closed. A later CPU render there
+  starts again from `bean/stage1542.sh`.
+- Obligation o569: progress recorded. No receipt from this task: o569 is the whole order of message id 3552 with many
+  tasks, and this task's part leaves two follow-ups open.
+- The saved time of a forward is 1 - sigma (video first: 0.0, 0.027, 0.0769, 0.2; audio 0.0, 0.1, 0.25, 0.5; picture
+  rows 0.999), and v points from the noise to the clean latent: clean prediction = x + sigma v (forward 4's reads PCC
+  1.000 with the final latent, the check in `cmp1542.py`).
+- No device job, no speed measurement and no code change in this task. No variant clip was read.
