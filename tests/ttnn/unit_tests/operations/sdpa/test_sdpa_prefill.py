@@ -1021,7 +1021,9 @@ def test_sdpa_lofi_fp16_dest_q_chunks(device, dtype, nh, nkv, s, d, q_chunk_size
     torch.manual_seed(0)
     q, k, v = (torch.randint(-16, 17, (1, n, s, d)).float() / 8 for n in (nh, nkv, nkv))
     program_config = ttnn.SDPAProgramConfig(
-        compute_with_storage_grid_size=ttnn.CoreCoord(8, 8), q_chunk_size=q_chunk_size, k_chunk_size=k_chunk_size
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        q_chunk_size=q_chunk_size,
+        k_chunk_size=k_chunk_size,
     )
     compute_kernel_config = ttnn.WormholeComputeKernelConfig(
         math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False, fp32_dest_acc_en=False, packer_l1_acc=True
