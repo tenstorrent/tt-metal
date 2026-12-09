@@ -1,0 +1,3 @@
+A32 {'frames': 124, 'mean_diff': 14.667, 'top_phase': 12, 'top_median_r': 1.494, 'top_over': '3/5', 'top_frames': [60, 84, 108], 'next_phase': 21, 'next_median_r': 1.028}
+D1526 {'frames': 124, 'mean_diff': 14.106, 'top_phase': 12, 'top_median_r': 1.465, 'top_over': '3/5', 'top_frames': [60, 84, 108], 'next_phase': 19, 'next_median_r': 1.024}
+D1445 {'frames': 124, 'mean_diff': 14.119, 'top_phase': 12, 'top_median_r': 1.509, 'top_over': '3/5', 'top_frames': [60, 84, 108], 'next_phase': 2, 'next_median_r': 1.032}
