@@ -23,15 +23,21 @@ yyz2-c21u08; no note to sulphur (the coordinator sent it 21:12 PST); no device j
   of bh_wan_machines is free (5 drained, b04u02 held, b04u08 another user's job). Exabox takes no FastH3 job tonight.
 - Upscaler on exabox sha256 e45171c8...e4e9 = blx04's. Tip tree `ltxrt-tip-ba296b2` not on exabox, no build
   with key 8dbf2bb0. Author's Flash script (19,169 B) not on exabox (only the CPU test needs it).
-- Nothing submitted, nothing changed on exabox by this task so far; no ledger entry needed yet.
+- 00:27 EST: copied the author's Flash script (19,169 B) into `/data/smarton/fasth3/t1451/flash/fl2va_bf16/`
+  under `ttp lock exabox-stage,exabox` (one ssh, base64 in a here-document, sha256 checked before the rename:
+  e03d0700...d8d8 = blx04's; output `exabox-copy5.txt`). Ledger entry #8456 (expires 12-13 10:00 EST). Flash is
+  9 of 9 against blx04's `SHA256SUMS.fl2va_bf16`. This is the task's only change on exabox; no job submitted.
+- Quad already knows of b05u08's chips: task 1557's note 46d491fb151d248e (`tt-project/t1516/NOTES.md` line 428).
+- STAGED.md placeholders filled, node table brought to the 00:23 EST read. Local worktree for the tip removed
+  (`git worktree remove`); the command below makes it again.
 
 ## Open
 
 - Shared build of the tip: NOT submitted (no usable node). When a bh_wan_machines node has its `.ok`
   (`tt-project/exabox/submit.sh nodes` shows it usable and idle), from the project root:
   `git worktree add --detach /home/smarton/fasth3/data/t1585/ltxrt-tip-ba296b2 ba296b215de653fbed0076d0a75e3e1915e176db`
-  (exists now; removed at hand-off if the build is not started), then
+  then
   `ttp detach build1585 --idle-ok "waits on the exabox broker" -- tt-project/exabox/submit.sh /home/smarton/fasth3/data/t1585/ltxrt-tip-ba296b2 --build-only --node <node> --name build-ltxrt-tip --purpose "shared build of ltx-rt tip ba296b215de6"`,
   then `ttp machines change add exabox "tree /data/smarton/fasth3/trees/ltxrt-tip-ba296b2: shared build of ltx-rt tip ba296b215de6" --undo "<rm -rf of that folder over fasth3-exabox-conn ssh>" --expires "2026-12-13 10:00 EST"`.
-- STAGED.md: fill the placeholders (UPSCALER_EXA/EQ, FLASHPY_LINE, TIPTREE_ROW, TIPBUILD_LINE), add the 00:22 EST
-  node state; commit; o634 progress; result.json (`no_push`, cells, cells_unrunnable, the continue follow-up).
+- Hand-off: `done` with the follow-up `continue: shared build of the ltx-rt tip on exabox`; o634 progress
+  recorded, receipt still owed (no exabox node can take a FastH3 job tonight).

@@ -1,0 +1,19 @@
+---TIME 2026-12-09 05:27:14 UTC
+COPIED e03d07005cacd8d662625678aeadd85746ed301b5354ca92b40d0d7aa9e7d8d8
+-rw-r--r-- 1 smarton smarton 19169 Dec  9 05:27 /data/smarton/fasth3/t1451/flash/fl2va_bf16/hyperflow_h3_flash_transformer.py
+FILES 17
+config.json
+config.json.sha256ok
+diffusion_pytorch_model-00001-of-00006.safetensors
+diffusion_pytorch_model-00001-of-00006.safetensors.sha256ok
+diffusion_pytorch_model-00002-of-00006.safetensors
+diffusion_pytorch_model-00002-of-00006.safetensors.sha256ok
+diffusion_pytorch_model-00003-of-00006.safetensors
+diffusion_pytorch_model-00003-of-00006.safetensors.sha256ok
+diffusion_pytorch_model-00004-of-00006.safetensors
+diffusion_pytorch_model-00004-of-00006.safetensors.sha256ok
+diffusion_pytorch_model-00005-of-00006.safetensors
+diffusion_pytorch_model-00005-of-00006.safetensors.sha256ok
+diffusion_pytorch_model-00006-of-00006.safetensors
+diffusion_pytorch_model-00006-of-00006.safetensors.sha256ok
+---END

@@ -2,10 +2,11 @@
 
 Written by task 1585. Read of the login node at **00:12 EST 12-09** (05:12:33 UTC), one ssh over the shared
 connection; raw output: `tt-project/t1585/exabox-read2.txt` (script: `tt-project/t1585/read2.remote.sh`).
+Node states read again at **00:23 EST 12-09** (`exabox-read3.txt`, `exabox-read4.txt` there).
 blx04 sums come from blx04's own records (`SHA256SUMS` files) or were computed there by this task.
 `/data` is NFS, 80 T, 8.1 T free at the read.
 
-## Nodes of bh_wan_machines at 00:12 EST 12-09
+## Nodes of bh_wan_machines at 00:23 EST 12-09 (the other seven rows as at 00:12 EST, unchanged)
 
 | node | state | who / why | FastH3 can use it tonight |
 | --- | --- | --- | --- |
@@ -16,9 +17,9 @@ blx04 sums come from blx04's own records (`SHA256SUMS` files) or were computed t
 | bh-glx-120-b04u02 | allocated | cglagovich job 261394 `cg_glx_hold`, 5 d 10 h left | no (held) |
 | bh-glx-120-b04u08 | allocated | amorrison job 266786, 6 h limit, ends by about 05:58 EST | not before that job ends; then it needs our pre-check and a staging batch (no `.ok` there) |
 | bh-glx-120-b05u02 | drained | diim-1207-smarton-bus-bar | no |
-| bh-glx-120-b05u08 | allocated to FastH3 | job 266835 `smarton-fasth3-stage-b05u08` (task 1557's byte-match batch, started 00:12 EST, 30 min a batch, up to 4 batches); pre-checks 266829 and 266833 passed at 00:10 and 00:11 EST | **yes, the one node**: one FastH3 job at a time, after task 1557's batch ends rc 0 and the node has its `.ok` |
+| bh-glx-120-b05u08 | idle | pre-checks 266829 and 266833 passed at 00:10 and 00:11 EST; task 1557's stage job 266835 ran 00:12:26-00:13:53 EST and FAILED, exit 77: `device open failed (Query mappings failed on device 0 (0000:01:00.0): No such device)`; in all three jobs no chip answered a clock or firmware read. The toolkit marked the node bad at 00:21:59 EST (`nodes/bh-glx-120-b05u08.bad`); it has no `.ok` | **no**: its chips do not open; the guard admits only a new pre-check there. Needs the cluster's admins (never reset by us) |
 
-So one node tonight, not several in parallel. Five are drained by the data centre, one is held for 5 more days.
+So no node tonight: the one node that is not drained or held (b05u08) cannot open its chips.
 Pending in the partition at the read: nwoodall's jobs and smarton jobs 266823, 266813 and 265994 (another project's,
 not FastH3's).
 
@@ -26,13 +27,13 @@ not FastH3's).
 
 | what | exabox path | files, size | sha256 | equal to blx04 |
 | --- | --- | --- | --- | --- |
-| HyperFlow Flash (fl2va, bf16) | `t1451/flash/fl2va_bf16/` | config.json 5,350 B; 6 shards 5,365,163,944 + 5,068,974,528 + 5,341,047,744 + 5,344,351,120 + 5,302,498,352 + 1,011,854,376 B; index json 72,345 B (27.4 GB) | below | 8 of 8 (`/home/smarton/fasth3/data/flash/SHA256SUMS.fl2va_bf16`) |
+| HyperFlow Flash (fl2va, bf16) | `t1451/flash/fl2va_bf16/` | config.json 5,350 B; 6 shards 5,365,163,944 + 5,068,974,528 + 5,341,047,744 + 5,344,351,120 + 5,302,498,352 + 1,011,854,376 B; index json 72,345 B (27.4 GB) | below | 9 of 9 (`/home/smarton/fasth3/data/flash/SHA256SUMS.fl2va_bf16`: these 8 and the author's script, see below) |
 | H3 base (`minimax-h3`) | `models/minimax-h3/` | 60 files: transformer 16 files 66.28 GB, text_encoder 23 files 66.73 GB, vae 5 files 10.42 GB, audio_vae 2 files 0.61 GB, processor, tokenizer, scheduler, audio_scheduler, model_index.json | each file has a `.ok` record | 60 of 60 (`/home/smarton/models/minimax-h3/SHA256SUMS`), sizes equal |
 | H3 LightX2V adapter (4 steps) | `models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors` | 1,383,677,808 B | 97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b | yes |
 | HyperFlow adapter (8 steps) | `models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors` | 2,795,328,008 B | 9297f4505bfdef59c3014d11274411809c19b0abfe26161cab2b425a696df447 | yes |
 | Text encoder | `models/minimax-h3/text_encoder/` | 23 files, 66.73 GB | part of the base's 60 | yes |
 | VAE (video, audio) | `models/minimax-h3/vae/`, `audio_vae/` | 5 files 10.42 GB, 2 files 0.61 GB | part of the base's 60 | yes |
-| Latent upscaler (two-pass recipe) | `t1451/upscaler/upscaler.safetensors` | 364,309,088 B | UPSCALER_EXA | UPSCALER_EQ (blx04 `/home/smarton/fasth3/data/t1106/ref/upscaler.safetensors`: e45171c819d6e80b288ec10b164160632a0da661833174d5d4d1818e3defe4e9) |
+| Latent upscaler (two-pass recipe) | `t1451/upscaler/upscaler.safetensors` | 364,309,088 B | e45171c819d6e80b288ec10b164160632a0da661833174d5d4d1818e3defe4e9 | yes (blx04 `/home/smarton/fasth3/data/t1106/ref/upscaler.safetensors`: e45171c819d6e80b288ec10b164160632a0da661833174d5d4d1818e3defe4e9) |
 | ErosMax v1.0 low-step | `models/10eros-max/10Eros_Max_8stepTurbo_v1.0_hybrid.safetensors` | 40,222,982,712 B | 204b9a5d…476b (`.sha256ok` beside it) | recorded by task 1451 |
 | ErosMax beta7 | `models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors` | 40,265,608,072 B | 8a670bf9…6a29 (`.sha256ok` beside it) | recorded by task 764 |
 
@@ -49,12 +50,14 @@ ead01b7b1c4785caa7cd1bd10d329afa8bab0c6ca0ee3dd8f55d47f7c6f5e7e8  diffusion_pyto
 43e7e17c9c303087297b8bcaf027fa66ca86da94ec91c9ecaa038600a76d8ef4  diffusion_pytorch_model.safetensors.index.json
 ```
 
+The author's script `fl2va_bf16/hyperflow_h3_flash_transformer.py` (19,169 B, sha256
+e03d07005cacd8d662625678aeadd85746ed301b5354ca92b40d0d7aa9e7d8d8, equal to blx04's) was copied by task 1585 at
+00:27 EST 12-09 (ledger entry #8456). Only the CPU test `test_flash_minimax_h3.py` names it.
+
 Not on exabox:
 
 - Flash for reference pictures (`ref2va_bf16`, blx04 `/home/smarton/fasth3/data/flash/ref2va_bf16`) and the base's
   `transformer_ref` (16 files, 62 G on blx04). Only reference-picture jobs need them.
-- The author's script `fl2va_bf16/hyperflow_h3_flash_transformer.py` (19,169 B). Only the CPU test
-  `test_flash_minimax_h3.py` names it; the pipeline does not load it. FLASHPY_LINE
 - The converted Flash transformer (the `TT_DIT_CACHE_DIR` leaf). The first Flash job on exabox converts it from the
   shards; blx04's leaf is too big for the tunnel (about 2 MB/s).
 
@@ -78,13 +81,15 @@ Not on exabox:
 | t772 | 25085da5ae65 | bb82109aee38… | 3,419 MB |
 | t847 | e993d7b0178a | bb82109aee38… | 1,448 MB |
 | t871 | 5911b3c5ec63 | f8599578… | 3,420 MB |
-TIPTREE_ROW
 
 The ltx-rt tip **ba296b215de653fbed0076d0a75e3e1915e176db** has exabox build key
 **8dbf2bb0fb0881e50c0a3ea60dee997cb89d4640** (`fh_build_key` of `remote/fh-lib.sh`, computed on blx04 from the
 commit's file list). 632e733c626 has the same key, so every tree from 632e733c626 to the tip shares one build.
 Against t1451's build it differs in 6 C++ files (kernel prewarm, `tt_metal.cpp`, `distributed.cpp`, the ttnn device
-binding). TIPBUILD_LINE
+binding). **Not built yet**: a build is a Slurm job on a node and no node can take one
+(read of 00:23 EST 12-09). The command is in `tt-project/t1585/NOTES.md`. Without the shared build, the first job
+submitted from a worktree at the tip builds the tree itself (a build job of up to 30 min before the device job);
+later trees with the same key copy that build with `--share-build`.
 
 ## A Flash job on exabox
 
@@ -109,7 +114,7 @@ progress kept, and writes under `FH_OUT`):
 ```bash
 ttp detach <name> --idle-ok "waits on the exabox broker" -- tt-project/exabox/submit.sh \
   <your worktree at 632e733c626..ba296b215de6> <your job script> \
-  --node bh-glx-120-b05u08 --time 30 --repeat 3 --share-build --wait-node 120 \
+  --node <a node the table above calls usable> --time 30 --repeat 3 --share-build --wait-node 120 \
   --name <name> --purpose "t<N> <what>"
 ```
 
@@ -123,7 +128,7 @@ the run's driver try again every 2 min.
 | box | state | usable for a FastH3 device job tonight |
 | --- | --- | --- |
 | blx04 | the project host; serves users | only what can run nowhere else, one job at a time |
-| exabox | above | one node (bh-glx-120-b05u08) |
+| exabox | above | none tonight (b05u08's chips do not open; the rest drained or held) |
 | yyz2-d30u08 | another FastH3 task is setting it up as the second box | (left to that task) |
 | yyz2-c21u08 | Quad offers it; it waits for the user's machine list | (left to the coordinator) |
 | yyz2-c31u02 | Quad's row: no device, tray 4 PCIe fault until the data centre's repair (DIIM-916); CPU-only for us until 12-15 (checks spill) | no; host CPUs only |
