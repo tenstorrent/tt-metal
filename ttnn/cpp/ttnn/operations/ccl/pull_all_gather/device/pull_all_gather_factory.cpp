@@ -3,11 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "pull_all_gather_factory.hpp"
+#include "pull_all_gather_program.hpp"
 
 #include <bit>
 
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
@@ -16,13 +17,168 @@ namespace ttnn::operations::ccl {
 
 namespace {
 
-// Concatenate arg vectors in declaration order.
-template <typename... Vs>
-std::vector<uint32_t> concat(Vs&&... vs) {
-    std::vector<uint32_t> out;
-    (out.insert(out.end(), std::begin(vs), std::end(vs)), ...);
-    return out;
+// The TT-sim Saturn mock places one module per tensix column.
+constexpr auto kSaturnMockAxis = tt::tt_fabric::saturn::MockModuleAxis::Column;
+
+// Forwarding topologies: num_routes, then max_routes route blocks of h[0..3] + port + dst_dev_id + dst_mesh_id, the
+// blocks past num_routes zero so the vararg count is fixed.
+std::vector<uint32_t> forwarding_route_args(
+    const PullAllGatherParams& args,
+    const ttnn::MeshCoordinate& sender_device_coord,
+    const Tensor& input_tensor,
+    tt::tt_fabric::Topology topology) {
+    auto* mesh_device = input_tensor.device();
+    const uint32_t max_routes = (pull_all_gather::route_arg_words(topology) - 1) / 7;
+    std::vector<uint32_t> route_args;
+    uint32_t num_routes = 0;
+
+    // Hop counts per direction, plus the physical E/W/N/S slot each forwards
+    // through.
+    uint32_t e_hops = 0, w_hops = 0, n_hops = 0, s_hops = 0;
+    std::optional<MeshCoordinate> e_coord, w_coord, n_coord, s_coord;
+
+    for (uint32_t axis = 0; axis < 2; ++axis) {
+        if (args.axis_num_devices[axis] <= 1) {
+            continue;  // inactive axis
+        }
+        const auto axis_topology = args.axis_topology[axis];
+
+        auto [fwd_hops, bwd_hops] = ::ttnn::ccl::get_forward_backward_line_mcast_distance(
+            args.axis_num_devices[axis], sender_device_coord[axis], axis_topology, /*static_alternate=*/false);
+        auto fwd_coord = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(
+            input_tensor, sender_device_coord, 1, axis_topology, axis);
+        auto bwd_coord = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(
+            input_tensor, sender_device_coord, -1, axis_topology, axis);
+
+        // axis 1 -> (E = fwd, W = bwd); axis 0 -> (S = fwd, N = bwd)
+        if (axis == 1) {
+            e_hops = fwd_hops;
+            w_hops = bwd_hops;
+            e_coord = fwd_coord;
+            w_coord = bwd_coord;
+        } else {
+            s_hops = fwd_hops;
+            n_hops = bwd_hops;
+            s_coord = fwd_coord;
+            n_coord = bwd_coord;
+        }
+    }
+    // The two lines cover this device's own row; each rect covers `spine` rows
+    // beyond it, every one of them (e + w + 1) wide. On 1D both spines are zero
+    // and this reduces to e + w.
+    TT_FATAL(
+        (e_hops + w_hops) + (n_hops + s_hops) * (e_hops + w_hops + 1) == args.peer_count(),
+        "Routes must cover every peer exactly once");
+
+    // Physical direction each neighbour sits in; depends on mesh position.
+    const auto sender_node = mesh_device->get_fabric_node_id(sender_device_coord);
+    auto physical_slot = [&](const std::optional<MeshCoordinate>& neighbor) -> uint32_t {
+        if (!neighbor.has_value()) {
+            return 0;
+        }
+        const auto dir =
+            tt::tt_fabric::get_eth_forwarding_direction(sender_node, mesh_device->get_fabric_node_id(*neighbor));
+        TT_FATAL(
+            dir.has_value() && static_cast<uint32_t>(*dir) < tt::tt_fabric::eth_chan_directions::Z,
+            "Expected a cardinal E/W/N/S forwarding direction");
+        return static_cast<uint32_t>(*dir);
+    };
+    // Not the route's final destination -- there is none for a multicast.
+    // dst_dev_id / dst_mesh_id become packet_header->dst_start_node_id, the
+    // anchor the E/W/N/S hop counts extend from, so it is the chip the packet
+    // enters on: this route's first hop.
+    auto dst_ids = [&](const std::optional<MeshCoordinate>& neighbor) -> std::pair<uint32_t, uint32_t> {
+        if (!neighbor.has_value()) {
+            return {0, 0};
+        }
+        const auto node = mesh_device->get_fabric_node_id(*neighbor);
+        return {static_cast<uint32_t>(node.chip_id), static_cast<uint32_t>(*node.mesh_id)};
+    };
+
+    const uint32_t e_dir = physical_slot(e_coord), w_dir = physical_slot(w_coord);
+    const uint32_t n_dir = physical_slot(n_coord), s_dir = physical_slot(s_coord);
+
+    // Up to four routes: the E and W lines along this row, and the N and S
+    // rects, each fanning E/W within its own spine. A zero hop count
+    // contributes no route, so 1D fills two and a line endpoint fills one.
+    auto add_route =
+        [&](uint32_t spine_hops, uint32_t spine_dir, bool fan_out, const std::optional<MeshCoordinate>& first_hop) {
+            if (spine_hops == 0) {
+                return;
+            }
+            uint32_t h[4] = {};
+            h[spine_dir] = spine_hops;
+            if (fan_out) {
+                if (e_hops > 0) {
+                    h[e_dir] = e_hops;
+                }
+                if (w_hops > 0) {
+                    h[w_dir] = w_hops;
+                }
+            }
+            const auto [dst_dev, dst_mesh] = dst_ids(first_hop);
+            route_args.insert(route_args.end(), {h[0], h[1], h[2], h[3], spine_dir, dst_dev, dst_mesh});
+            ++num_routes;
+        };
+    add_route(e_hops, e_dir, /*fan_out=*/false, e_coord);
+    add_route(w_hops, w_dir, /*fan_out=*/false, w_coord);
+    add_route(s_hops, s_dir, /*fan_out=*/true, s_coord);
+    add_route(n_hops, n_dir, /*fan_out=*/true, n_coord);
+
+    TT_FATAL(num_routes > 0 && num_routes <= max_routes, "Need 1..{} routes, derived {}", max_routes, num_routes);
+    route_args.insert(route_args.begin(), num_routes);
+    route_args.resize(pull_all_gather::route_arg_words(topology), 0);  // fixed vararg count
+    return route_args;
 }
+
+// ==== UNREACHABLE TODAY: ttnn-mesh AllToAll (Saturn) node setup ====
+// create_at() refuses Topology::AllToAll with a TT_FATAL before calling this: the only Saturn DE router builder is the
+// single-chip TT-sim mock (see the TT_FATAL there). Kept compiled so the mesh path is ready for a per-device DE
+// builder; the mocked-module gather that does run is pull_all_gather::make_saturn_mock_gather_program.
+// Router teardown is host-issued only (workers never raise it): such a builder must also give each sender a done word
+// (GatherNode::done_addr, which add_gather_node requires for AllToAll) and the op a host step that polls the done words
+// and calls raise_saturn_router_teardown(); this op path has neither yet, which is another reason it is unreachable.
+// Builds this device's router into the program, fills `node`'s Saturn fields and returns the module count.
+uint32_t configure_saturn_mesh_node(
+    const PullAllGatherParams& args,
+    const ttnn::MeshCoordinate& sender_device_coord,
+    tt::tt_metal::distributed::MeshDevice* mesh_device,
+    uint32_t device_idx,
+    tt::tt_metal::ProgramSpec& program_spec,
+    tt::tt_metal::ProgramRunArgs& run_args,
+    pull_all_gather::GatherNode& node) {
+    // Nothing forwards: the DE's Saturn router expands one peer-mask header into one DMA per peer. The router is
+    // part of this program: build it (writes the DEs' L1 state) and run it beside the worker. The only Saturn DE
+    // today is the TT-sim mock, where each module is one tensix column of a chip; this device's participant is
+    // module device_idx, and its worker the module's first worker core (the DE takes the module's first core).
+    // The mask names peers by fabric node id, which the router's node-route table maps to DMA queues.
+    const uint32_t saturn_modules = args.num_devices;
+    const auto router = pull_all_gather::build_gather_router(
+        mesh_device->get_view().get_device(sender_device_coord), kSaturnMockAxis, saturn_modules);
+    pull_all_gather::add_gather_router(program_spec, run_args, router);
+    const auto& module = router.modules.at(device_idx);
+    node.worker = module.workers.at(0).logical;
+
+    // Every peer, named by fabric node id -- the mask means the same set of devices whichever device sends it,
+    // which is why it names nodes rather than the DE's queue indices. Our own bit stays clear: our replica is
+    // include_self.
+    const auto my_node = mesh_device->get_fabric_node_id(sender_device_coord);
+    uint32_t peer_mask = 0;
+    for (const auto& coord : ttnn::MeshCoordinateRange(mesh_device->shape())) {
+        const auto peer = mesh_device->get_fabric_node_id(coord);
+        if (peer == my_node) {
+            continue;
+        }
+        TT_FATAL(
+            static_cast<uint32_t>(peer.chip_id) < 32, "Peer mask holds 32 nodes; node {} does not fit", peer.chip_id);
+        peer_mask |= (1u << static_cast<uint32_t>(peer.chip_id));
+    }
+    TT_FATAL(
+        static_cast<uint32_t>(std::popcount(peer_mask)) == args.peer_count(), "Mask must name every peer exactly once");
+    node.route_args = pull_all_gather::peer_route_args(peer_mask, static_cast<uint32_t>(my_node.chip_id));
+    return saturn_modules;
+}
+// ==== end UNREACHABLE TODAY ====
 
 }  // namespace
 
@@ -64,352 +220,109 @@ PullAllGatherFactory::cached_program_t PullAllGatherFactory::create_at(
     const PullAllGatherInputs& tensor_args,
     const Tensor& output_tensor,
     const tt::tt_metal::GlobalSemaphore& barrier_sem) {
-    namespace m2 = tt::tt_metal::experimental;
+    namespace m2 = tt::tt_metal;
+    namespace pag = pull_all_gather;
+    using tt::tt_fabric::Topology;
 
     const auto& input_tensor = tensor_args.input_tensor;
     auto* mesh_device = input_tensor.device();
 
     // ---- Sizes, all derived from the tensors and the fabric ----
-    const auto& input_spec = input_tensor.tensor_spec();
-    const auto& tile = input_spec.tile();
-    const uint32_t tile_h = tile.get_height();
-    const uint32_t tile_w = tile.get_width();
-    const uint32_t tile_bytes = input_spec.compute_page_size_bytes();
-
-    const auto& shape = input_spec.logical_shape();
-    const uint32_t rows = shape[shape.rank() - 2];  // M, the gather dim
-    const uint32_t cols = shape[shape.rank() - 1];  // N
-    TT_FATAL(rows % tile_h == 0 && cols % tile_w == 0, "Shape must be tile aligned");
-
-    const uint32_t tile_rows = rows / tile_h;  // this device's block
-    const uint32_t tile_cols = cols / tile_w;
-    const uint32_t tiles_per_device = tile_rows * tile_cols;
-
-    // Both height sharded, so each shard is one contiguous byte range. The two
-    // shard specs are independent: only the output's has to divide the block
-    // (validate() checked it), and the input's last shard per block may be
-    // ragged.
-    const auto& in_shard_shape = input_spec.memory_config().nd_shard_spec()->shard_shape;
-    const auto& out_shard_shape = args.output_mem_config.nd_shard_spec()->shard_shape;
-    const uint32_t in_shard_tiles = (in_shard_shape[-2] / tile_h) * tile_cols;
-    const uint32_t out_shard_tiles = (out_shard_shape[-2] / tile_h) * tile_cols;
-    const uint32_t in_shard_bytes = in_shard_tiles * tile_bytes;
-    const uint32_t out_shard_bytes = out_shard_tiles * tile_bytes;
-    const uint32_t block_bytes = tiles_per_device * tile_bytes;
-
-    // Entry = the largest chunk the rule can produce. Nothing is tile
-    // quantised: a chunk is a byte range inside one shard on each side.
-    const uint32_t bytes_per_dma_txn =
-        std::min<size_t>(args.max_payload_bytes, std::min(in_shard_bytes, out_shard_bytes));
-
-    // The same walk both kernels run, to get the chunk count.
-    auto txn_bytes_at = [&](uint32_t cursor) {
-        const uint32_t in_end = std::min((cursor / in_shard_bytes + 1) * in_shard_bytes, block_bytes);
-        const uint32_t out_left = out_shard_bytes - (cursor % out_shard_bytes);
-        return std::min(bytes_per_dma_txn, std::min(in_end - cursor, out_left));
-    };
-    uint32_t txns_per_device = 0;
-    for (uint32_t cursor = 0; cursor < block_bytes; cursor += txn_bytes_at(cursor)) {
-        ++txns_per_device;
-    }
-
-    // ---- ProgramSpec ----
-    const m2::DFBSpecName kPayloadDfb{"payload"};
-    const m2::KernelSpecName kProducer{"pull_all_gather_producer"};
-    const m2::KernelSpecName kSender{"pull_all_gather_sender"};
-    const m2::TensorParamName kInputTensor{"input_tensor"};
-    const m2::TensorParamName kOutputTensor{"output_tensor"};
-    const m2::ScratchpadSpecName kFabricRequests{"fabric_requests"};
-    constexpr m2::NodeCoord kWorkerNode{0, 0};
-
-    // How many request sets: one per packet state the sender keeps live -- the
-    // payload multicast and the completion atomic. Two NocSendTypes, two sticky
-    // headers; set-state for one would clobber the other. Independent of
-    // topology.
-    constexpr uint32_t kNumRequestSets = 2;
-    // Slots within a set: one per route, since a route needs its own packet
-    // header. 2 for 1D, 4 for 2D, so 4 and 8 slots in total. Same expression
-    // the kernel's FabricPullRequestSet uses, so host and kernel cannot
-    // disagree on the count.
-    constexpr uint32_t kMaxRoutes = tt::tt_fabric::fabric_max_routes<topology>;
-    // One route block per slot, always kMaxRoutes of them so the vararg count
-    // is fixed; blocks past num_routes are zero and never read. A forwarding
-    // route is h[0..3] + port + dst_dev_id + dst_mesh_id; a peer route is the
-    // mask alone.
-    constexpr uint32_t kRouteWords = tt::tt_fabric::is_forwarding_topology(topology) ? 7 : 1;
-    // sizeof(FabricPullRequestSet<PACKET_HEADER_TYPE, kMaxRoutes>), which the
-    // host cannot write directly: PACKET_HEADER_TYPE is a kernel-side define,
-    // so only its size is available here. The helper lives beside the struct in
-    // fabric_edm_types.hpp, so the layout is not spelled out twice.
-    const uint32_t request_set_bytes = tt::tt_fabric::fabric_pull_request_set_bytes(
-        static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_packet_header_size_bytes()), kMaxRoutes);
-    // device_idx, num_peers | route block | sem addr, x, y. A forwarding
-    // topology's block is num_routes plus the fixed kMaxRoutes route words; a
-    // peer topology's is the mask alone, which is already the whole route.
-    constexpr uint32_t kRouteArgWords =
-        tt::tt_fabric::is_forwarding_topology(topology) ? 1 + kMaxRoutes * kRouteWords : 1;
-    constexpr uint32_t kSenderRuntimeArgs = 2 + kRouteArgWords + 3;
-
-    m2::KernelSpec producer{
-        .unique_id = kProducer,
-        .source = "ttnn/cpp/ttnn/operations/ccl/pull_all_gather/device/kernels/producer.cpp",
-        .num_threads = args.num_producers,
-        // Implicit sync stays on here: the producer wants the TRID path.
-    };
-    producer.dfb_bindings = {m2::ProducerOf(kPayloadDfb, "payload")};
-    producer.tensor_bindings = {{.tensor_parameter_name = kInputTensor, .accessor_name = "input_tensor"}};
-    // No per-producer count: each thread walks the whole chunk sequence and
-    // acts on the entries it owns, so the stride is all it needs.
-    producer.compile_time_args = {
-        {"txns_per_device", txns_per_device},
-        {"num_producers", args.num_producers},
-        {"bytes_per_dma_txn", bytes_per_dma_txn},
-        {"in_shard_bytes", in_shard_bytes},
-        {"in_shard_tiles", in_shard_tiles},
-        {"out_shard_bytes", out_shard_bytes},
-        {"block_bytes", block_bytes},
+    const pag::GatherConfig config{
+        .topology = args.topology,
+        .geometry =
+            pag::make_chunk_geometry(input_tensor.tensor_spec(), output_tensor.tensor_spec(), args.max_payload_bytes),
+        .num_producers = args.num_producers,
+        .dfb_depth = args.dfb_depth,
     };
 
-    m2::KernelSpec sender{
-        .unique_id = kSender,
-        .source = "ttnn/cpp/ttnn/operations/ccl/pull_all_gather/device/kernels/sender.cpp",
-        .num_threads = 1,
-        .hw_config = m2::DataMovementGen2Config{.disable_dfb_implicit_sync_for = {kPayloadDfb}},
-    };
-    sender.dfb_bindings = {m2::ConsumerOf(kPayloadDfb, "payload")};
-    // Request slots only. The transaction-counter bank is reserved L1, so it
-    // has no scratchpad.
-    sender.scratchpad_bindings = {{.scratchpad_spec_name = kFabricRequests, .accessor_name = "fabric_requests"}};
-    sender.tensor_bindings = {{.tensor_parameter_name = kOutputTensor, .accessor_name = "output_tensor"}};
-    // Hop counts are per-device, so they are runtime args; only shape constants
-    // are compile time.
-    sender.compile_time_args = {
-        {"txns_per_device", txns_per_device},
-        {"bytes_per_dma_txn", bytes_per_dma_txn},
-        {"in_shard_bytes", in_shard_bytes},
-        {"out_shard_bytes", out_shard_bytes},
-        {"out_shard_tiles", out_shard_tiles},
-        {"block_bytes", block_bytes},
-        {"tiles_per_device", tiles_per_device},
-    };
-    sender.advanced_options.num_runtime_varargs = kSenderRuntimeArgs;
+    m2::ProgramSpec program_spec{.name = "pull_all_gather"};
+    m2::ProgramRunArgs run_args;
 
-    const m2::ProgramSpec program_spec{
-        .name = "pull_all_gather",
-        .kernels = {producer, sender},
-        .dataflow_buffers = {{
-            .unique_id = kPayloadDfb,
-            .entry_size = bytes_per_dma_txn,  // a DMA transfer, not a tensor page
-            .num_entries = args.dfb_depth,
-            .data_format_metadata = input_spec.data_format(),
-        }},
-        .scratchpads = {{
-            .unique_id = kFabricRequests,
-            .size_per_node = kNumRequestSets * request_set_bytes,
-        }},
-        .tensor_parameters =
-            {
-                {.unique_id = kInputTensor, .spec = input_spec},
-                {.unique_id = kOutputTensor, .spec = output_tensor.tensor_spec()},
-            },
-        .work_units = {{
-            .name = "pull_all_gather_worker",
-            .kernels = {kProducer, kSender},
-            .target_nodes = kWorkerNode,
-        }},
-    };
-
-    auto program = m2::MakeProgramFromSpec(*mesh_device, program_spec);
-
-    // ---- Per-device runtime args ----
     const uint32_t device_idx =
         ::ttnn::ccl::get_linearized_index_from_physical_coord(input_tensor, sender_device_coord, args.cluster_axis);
 
-    std::vector<uint32_t> route_args;
-    uint32_t num_routes = 0;
-
-    if constexpr (!tt::tt_fabric::is_forwarding_topology(topology)) {
-        // Every peer, named by fabric node id -- the mask means the same set of
-        // devices whichever device sends it, which is why it names nodes rather
-        // than the DE's queue indices. Our own bit stays clear: chip multicast
-        // excludes the source, and our replica is include_self.
-        const auto my_node = mesh_device->get_fabric_node_id(sender_device_coord);
-        uint32_t peer_mask = 0;
-        for (const auto& coord : ttnn::MeshCoordinateRange(mesh_device->shape())) {
-            const auto node = mesh_device->get_fabric_node_id(coord);
-            if (node == my_node) {
-                continue;
-            }
-            TT_FATAL(
-                static_cast<uint32_t>(node.chip_id) < 32,
-                "Peer mask holds 32 nodes; node {} does not fit",
-                node.chip_id);
-            peer_mask |= (1u << static_cast<uint32_t>(node.chip_id));
-        }
-        TT_FATAL(
-            static_cast<uint32_t>(std::popcount(peer_mask)) == args.peer_count(),
-            "Mask must name every peer exactly once");
-
-        route_args = {peer_mask};
-        num_routes = 1;
-    } else {
-        // Hop counts per direction, plus the physical E/W/N/S slot each forwards
-        // through.
-        uint32_t e_hops = 0, w_hops = 0, n_hops = 0, s_hops = 0;
-        std::optional<MeshCoordinate> e_coord, w_coord, n_coord, s_coord;
-
-        for (uint32_t axis = 0; axis < 2; ++axis) {
-            if (args.axis_num_devices[axis] <= 1) {
-                continue;  // inactive axis
-            }
-            const auto axis_topology = args.axis_topology[axis];
-
-            auto [fwd_hops, bwd_hops] = ::ttnn::ccl::get_forward_backward_line_mcast_distance(
-                args.axis_num_devices[axis], sender_device_coord[axis], axis_topology, /*static_alternate=*/false);
-            auto fwd_coord = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(
-                input_tensor, sender_device_coord, 1, axis_topology, axis);
-            auto bwd_coord = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(
-                input_tensor, sender_device_coord, -1, axis_topology, axis);
-
-            // axis 1 -> (E = fwd, W = bwd); axis 0 -> (S = fwd, N = bwd)
-            if (axis == 1) {
-                e_hops = fwd_hops;
-                w_hops = bwd_hops;
-                e_coord = fwd_coord;
-                w_coord = bwd_coord;
-            } else {
-                s_hops = fwd_hops;
-                n_hops = bwd_hops;
-                s_coord = fwd_coord;
-                n_coord = bwd_coord;
-            }
-        }
-        // The two lines cover this device's own row; each rect covers `spine` rows
-        // beyond it, every one of them (e + w + 1) wide. On 1D both spines are zero
-        // and this reduces to e + w.
-        TT_FATAL(
-            (e_hops + w_hops) + (n_hops + s_hops) * (e_hops + w_hops + 1) == args.peer_count(),
-            "Routes must cover every peer exactly once");
-
-        // Physical direction each neighbour sits in; depends on mesh position.
-        const auto sender_node = mesh_device->get_fabric_node_id(sender_device_coord);
-        auto physical_slot = [&](const std::optional<MeshCoordinate>& neighbor) -> uint32_t {
-            if (!neighbor.has_value()) {
-                return 0;
-            }
-            const auto dir =
-                tt::tt_fabric::get_eth_forwarding_direction(sender_node, mesh_device->get_fabric_node_id(*neighbor));
-            TT_FATAL(
-                dir.has_value() && static_cast<uint32_t>(*dir) < tt::tt_fabric::eth_chan_directions::Z,
-                "Expected a cardinal E/W/N/S forwarding direction");
-            return static_cast<uint32_t>(*dir);
-        };
-        // Not the route's final destination -- there is none for a multicast.
-        // dst_dev_id / dst_mesh_id become packet_header->dst_start_node_id, the
-        // anchor the E/W/N/S hop counts extend from, so it is the chip the packet
-        // enters on: this route's first hop.
-        auto dst_ids = [&](const std::optional<MeshCoordinate>& neighbor) -> std::pair<uint32_t, uint32_t> {
-            if (!neighbor.has_value()) {
-                return {0, 0};
-            }
-            const auto node = mesh_device->get_fabric_node_id(*neighbor);
-            return {static_cast<uint32_t>(node.chip_id), static_cast<uint32_t>(*node.mesh_id)};
-        };
-
-        const uint32_t e_dir = physical_slot(e_coord), w_dir = physical_slot(w_coord);
-        const uint32_t n_dir = physical_slot(n_coord), s_dir = physical_slot(s_coord);
-
-        // Up to four routes: the E and W lines along this row, and the N and S
-        // rects, each fanning E/W within its own spine. A zero hop count
-        // contributes no route, so 1D fills two and a line endpoint fills one.
-        auto add_route =
-            [&](uint32_t spine_hops, uint32_t spine_dir, bool fan_out, const std::optional<MeshCoordinate>& first_hop) {
-                if (spine_hops == 0) {
-                    return;
-                }
-                uint32_t h[4] = {};
-                h[spine_dir] = spine_hops;
-                if (fan_out) {
-                    if (e_hops > 0) {
-                        h[e_dir] = e_hops;
-                    }
-                    if (w_hops > 0) {
-                        h[w_dir] = w_hops;
-                    }
-                }
-                const auto [dst_dev, dst_mesh] = dst_ids(first_hop);
-                route_args.insert(route_args.end(), {h[0], h[1], h[2], h[3], spine_dir, dst_dev, dst_mesh});
-                ++num_routes;
-            };
-        add_route(e_hops, e_dir, /*fan_out=*/false, e_coord);
-        add_route(w_hops, w_dir, /*fan_out=*/false, w_coord);
-        add_route(s_hops, s_dir, /*fan_out=*/true, s_coord);
-        add_route(n_hops, n_dir, /*fan_out=*/true, n_coord);
-
-        TT_FATAL(num_routes > 0 && num_routes <= kMaxRoutes, "Need 1..{} routes, derived {}", kMaxRoutes, num_routes);
-        route_args.insert(route_args.begin(), num_routes);
-        route_args.resize(1 + kMaxRoutes * kRouteWords, 0);  // fixed vararg count
-    }
-
-    const auto barrier_node = mesh_device->worker_core_from_logical_core(kWorkerNode);
-
-    m2::ProgramRunArgs run_args;
-    run_args.kernel_run_args = {{
-        .kernel = kSender,
-        .advanced_options =
-            {.runtime_varargs =
-                 {{kWorkerNode,
-                   concat(
-                       std::vector<uint32_t>{device_idx, args.peer_count()},
-                       route_args,
-                       std::vector<uint32_t>{
-                           static_cast<uint32_t>(barrier_sem.address()), barrier_node.x, barrier_node.y})}}},
-    }};
-    run_args.tensor_args = {
-        {kInputTensor, std::cref(input_tensor)},
-        {kOutputTensor, std::cref(output_tensor)},
+    pag::GatherNode node{
+        .worker = tt::tt_metal::CoreCoord{0, 0},
+        .input = &input_tensor.mesh_tensor(),
+        .output = &output_tensor.mesh_tensor(),
+        .device_idx = device_idx,
+        .num_peers = args.peer_count(),
+        .barrier_sem_addr = static_cast<uint32_t>(barrier_sem.address()),
     };
-    m2::SetProgramRunArgs(program, run_args);
+    uint32_t saturn_modules = 0;
 
-    return {std::move(program), shared_variables_t{barrier_sem, device_idx, std::move(route_args)}};
+    if (config.topology == Topology::AllToAll) {
+        // The only Saturn DE router builder today is the TT-sim mock, which places every module on one chip. Built
+        // per mesh device, it would start N router/mock-DMA pairs on this chip that only a host teardown ends (the
+        // op has no host step to issue it, so the program would never complete), and its "peers" would be
+        // same-chip modules, not other devices.
+        // Refuse until a real per-device DE builder exists; the mocked-module gather is
+        // pull_all_gather::make_saturn_mock_gather_program. configure_saturn_mesh_node() stays compiled for that
+        // builder.
+        TT_FATAL(
+            false,
+            "pull_all_gather over a ttnn mesh with Topology::AllToAll needs a per-device Saturn DE router builder, "
+            "which does not exist yet (only the single-chip TT-sim mock; use make_saturn_mock_gather_program)");
+        // Not reached until then; kept compiled for that builder.
+        saturn_modules = configure_saturn_mesh_node(
+            args, sender_device_coord, mesh_device, device_idx, program_spec, run_args, node);
+    } else {
+        node.route_args = forwarding_route_args(args, sender_device_coord, input_tensor, config.topology);
+    }
+    node.barrier_noc = mesh_device->worker_core_from_logical_core(node.worker);
+
+    pag::add_gather_node(program_spec, run_args, config, node);
+    tt::tt_metal::Program program(*mesh_device, program_spec);
+    program.set_program_run_args(run_args);
+
+    return {
+        std::move(program),
+        shared_variables_t{
+            .barrier_sem = barrier_sem,
+            .worker = node.worker,
+            .sender_args = pag::sender_runtime_args(config, node),
+            .saturn_modules = saturn_modules,
+        }};
 }
 
 // On a cache hit the tensors may have moved. Production patches addresses into
 // cached arg vectors by index; Metal 2.0 has no index to patch, since
-// SetProgramRunArgs is what binds them -- so the override re-runs it.
+// set_program_run_args is what binds them -- so the override re-runs it.
 void PullAllGatherFactory::override_runtime_arguments(
     cached_mesh_workload_t& cached_workload,
     const PullAllGatherParams& args,
     const PullAllGatherInputs& tensor_args,
     Tensor& output_tensor) {
-    namespace m2 = tt::tt_metal::experimental;
+    namespace m2 = tt::tt_metal;
+    namespace pag = pull_all_gather;
 
     auto* mesh_device = tensor_args.input_tensor.device();
-    const auto barrier_node = mesh_device->worker_core_from_logical_core(m2::NodeCoord{0, 0});
 
     for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
         const auto& shared_vars = cached_workload.shared_variables.at(coordinate_range);
 
+        if (shared_vars.saturn_modules != 0) {
+            // The last run's host-issued teardown left the router's teardown flag set and its counters advanced:
+            // re-arm its L1 state. Its layout is a pure function of the device and module count, so the cached
+            // kernels and args still match.
+            pag::build_gather_router(
+                mesh_device->get_view().get_device(coordinate_range.start_coord()),
+                kSaturnMockAxis,
+                shared_vars.saturn_modules);
+        }
+
+        // Single-participant program: the names carry no tag.
+        const pag::GatherNode names{};
         m2::ProgramRunArgs run_args;
-        run_args.kernel_run_args = {{
-            .kernel = m2::KernelSpecName{"pull_all_gather_sender"},
-            .advanced_options =
-                {.runtime_varargs =
-                     {{m2::NodeCoord{0, 0},
-                       concat(
-                           std::vector<uint32_t>{shared_vars.device_idx, args.peer_count()},
-                           shared_vars.route_args,
-                           std::vector<uint32_t>{
-                               static_cast<uint32_t>(shared_vars.barrier_sem.address()),
-                               barrier_node.x,
-                               barrier_node.y})}}},
-        }};
-        run_args.tensor_args = {
-            {m2::TensorParamName{"input_tensor"}, std::cref(tensor_args.input_tensor)},
-            {m2::TensorParamName{"output_tensor"}, std::cref(output_tensor)},
-        };
-        m2::SetProgramRunArgs(program, run_args);
+        m2::KernelRunArgs sender_run{.kernel = pag::sender_kernel_name(names)};
+        sender_run.advanced_options.runtime_varargs[shared_vars.worker] = shared_vars.sender_args;
+        run_args.kernel_run_args.push_back(std::move(sender_run));
+        run_args.tensor_args.insert({pag::input_param_name(names), std::cref(tensor_args.input_tensor.mesh_tensor())});
+        run_args.tensor_args.insert({pag::output_param_name(names), std::cref(output_tensor.mesh_tensor())});
+        program.set_program_run_args(run_args);
     }
+    (void)args;
 }
 
 }  // namespace ttnn::operations::ccl

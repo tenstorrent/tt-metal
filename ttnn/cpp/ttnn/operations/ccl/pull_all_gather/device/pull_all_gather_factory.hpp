@@ -8,15 +8,17 @@
 
 #include "ttnn/device_operation.hpp"
 
-#include <tt-metalium/global_semaphore.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 
 namespace ttnn::operations::ccl {
 
 struct PullAllGatherFactory {
     struct shared_variables_t {
         tt::tt_metal::GlobalSemaphore barrier_sem;
-        uint32_t device_idx = 0;           // which row block this device owns
-        std::vector<uint32_t> route_args;  // num_routes + kMaxRoutes * 7 words, or the peer mask alone
+        tt::tt_metal::CoreCoord worker;     // logical core running the producers and the sender
+        std::vector<uint32_t> sender_args;  // pull_all_gather::sender_runtime_args(); nothing in it moves on a hit
+        // AllToAll: the Saturn router this program runs, rebuilt (its L1 state re-armed) before every re-run.
+        uint32_t saturn_modules = 0;
     };
 
     using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;

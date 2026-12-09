@@ -10,7 +10,7 @@
 #include <optional>
 
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
@@ -26,6 +26,9 @@ struct PullAllGatherParams {
     std::optional<uint32_t> cluster_axis;
 
     tt::tt_fabric::FabricConfig fabric_config{};
+    // The fabric the kernels are built for (compile time in the sender). AllToAll publishes to the Saturn router,
+    // which the op's program builds and runs beside the workers.
+    tt::tt_fabric::Topology topology = tt::tt_fabric::Topology::Linear;
     // Per axis, as AllGatherParams carries them. An inactive axis has
     // num_devices == 1 and Linear topology.
     std::array<tt::tt_fabric::Topology, 2> axis_topology{};
