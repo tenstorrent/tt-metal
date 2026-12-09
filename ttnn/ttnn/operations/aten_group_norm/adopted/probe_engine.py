@@ -22,7 +22,6 @@ from ttnn.operations.aten_group_norm import aten_group_norm_engine as E
 
 
 def torch_dtype(dtype):
-    """The torch dtype of a ttnn dtype (torch is imported where it is used: no global torch import in ttnn)."""
     import torch
 
     return {ttnn.bfloat16: torch.bfloat16, ttnn.float32: torch.float32}[dtype]
@@ -91,7 +90,8 @@ def make(shape, dtype, values, seed=0):
     C = shape[1]
     w = torch.randn(C, generator=g, dtype=torch.float64)
     b = torch.randn(C, generator=g, dtype=torch.float64)
-    return x.to(torch_dtype(dtype)), w.to(torch_dtype(dtype)), b.to(torch_dtype(dtype))
+    td = torch_dtype(dtype)
+    return x.to(td), w.to(td), b.to(td)
 
 
 def to_cl(t):
@@ -104,6 +104,7 @@ def run(dev, name):
     import torch
 
     shape, G, eps, dtype, affine, values, pad = CASES[name]
+    td = torch_dtype(dtype)
     N, C = shape[:2]
     HW = math.prod(shape[2:])
     x, w, b = make(shape, dtype, values)
@@ -117,7 +118,7 @@ def run(dev, name):
     ww = (w.double() if w is not None else torch.ones(C, dtype=torch.float64)).reshape(1, C, 1)
     bb = (b.double() if b is not None else torch.zeros(C, dtype=torch.float64)).reshape(1, C, 1)
     terms = (xn * ww).abs() + bb.abs()
-    e = to_cl(ref.to(torch_dtype(dtype)).double().reshape(N, C, HW)).reshape(-1)
+    e = to_cl(ref.to(td).double().reshape(N, C, HW)).reshape(-1)
     terms = to_cl(terms).reshape(-1)
     xc = to_cl(x)
     kw = {}
@@ -127,18 +128,18 @@ def run(dev, name):
         xc, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw
     )
     tw = tb = None
+
+    def pack(v):
+        p = ttnn.create_group_norm_weight_bias_rm(v.float(), C, 1)
+        return ttnn.from_torch(
+            p.to(td),
+            dtype=dtype,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
     if affine:
-
-        def pack(v):
-            p = ttnn.create_group_norm_weight_bias_rm(v.float(), C, 1)
-            return ttnn.from_torch(
-                p.to(torch_dtype(dtype)),
-                dtype=dtype,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=dev,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-
         tw, tb = pack(w), pack(b)
     out = E.gen_group_norm(
         tx,
@@ -267,28 +268,32 @@ def perf(dev, name, mode):
     if mode in ("engine_aff", "engine_none"):
         xc = (torch.randn((N, 1, HW, C), generator=g) * 2 + 0.5).to(torch.bfloat16)
         tx = ttnn.from_torch(
-            xc, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            xc,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         tw = tb = None
+
+        def pack(v):
+            p = ttnn.create_group_norm_weight_bias_rm(v.float(), C, 1)
+            return ttnn.from_torch(
+                p.to(torch.bfloat16),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
         if mode == "engine_aff":
-
-            def pack(v):
-                p = ttnn.create_group_norm_weight_bias_rm(v.float(), C, 1)
-                return ttnn.from_torch(
-                    p.to(torch.bfloat16),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    device=dev,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                )
-
             tw, tb = pack(torch.randn(C, generator=g)), pack(torch.randn(C, generator=g))
-        fn = lambda: E.gen_group_norm(
+        fn = lambda: E.gen_group_norm(  # noqa: E731
             tx,
             num_groups=G,
             epsilon=eps,
             weight=tw,
-            bias=tb,  # noqa: E731
+            bias=tb,
             core_grid=ttnn.CoreGrid(x=1, y=1),
             inplace=False,
             output_layout=ttnn.TILE_LAYOUT,
@@ -297,13 +302,21 @@ def perf(dev, name, mode):
     elif mode == "permute_nchw_nhwc":
         x = (torch.randn(shape, generator=g) * 2 + 0.5).to(torch.bfloat16)
         tx = ttnn.from_torch(
-            x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            x,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         fn = lambda: ttnn.permute(tx, (0, 2, 3, 1))  # noqa: E731
     elif mode == "permute_nhwc_nchw":
         xc = (torch.randn((N, shape[2], shape[3], C), generator=g) * 2 + 0.5).to(torch.bfloat16)
         tx = ttnn.from_torch(
-            xc, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            xc,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         fn = lambda: ttnn.permute(tx, (0, 3, 1, 2))  # noqa: E731
     else:
