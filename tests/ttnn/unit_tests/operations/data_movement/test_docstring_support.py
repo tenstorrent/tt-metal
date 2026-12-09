@@ -13,6 +13,7 @@ from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     docstring_dtype_conversion_params,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
+    docstring_sharded_params,
 )
 
 HEADER = """\
@@ -149,6 +150,51 @@ SHARDED_ONLY = memory_support("- Sharded: WIDTH_SHARDED in DRAM")
 def test_interleaved_buffer_types_that_cannot_be_read_fail(doc, reason, expect_error):
     params = docstring_interleaved_buffer_type_params(fake_op(doc))
     assert_unreadable(params, "interleaved Memory Support line", reason, expect_error)
+
+
+@pytest.mark.parametrize(
+    "items, label, expected",
+    [
+        (
+            ["- Output: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1"],
+            "Output",
+            ["HEIGHT_SHARDED-L1", "WIDTH_SHARDED-L1", "BLOCK_SHARDED-L1"],
+        ),
+        (
+            ["- Input: interleaved DRAM and L1", "- Output: HEIGHT_SHARDED in L1; WIDTH_SHARDED in DRAM"],
+            "Output",
+            ["HEIGHT_SHARDED-L1", "WIDTH_SHARDED-DRAM"],
+        ),
+        (
+            ["- Input: HEIGHT_SHARDED and", "  BLOCK_SHARDED in L1", "- Output: interleaved DRAM"],
+            "Input",
+            ["HEIGHT_SHARDED-L1", "BLOCK_SHARDED-L1"],
+        ),
+    ],
+    ids=["one-clause", "label-and-clauses", "wrapped-item"],
+)
+def test_sharded_params(items, label, expected):
+    params = docstring_sharded_params(fake_op(memory_support(*items)), label)
+    assert ids(params) == expected
+    for param, name in zip(params, expected):
+        memory_layout, buffer_type = name.split("-")
+        assert param.values == (getattr(ttnn.TensorMemoryLayout, memory_layout), getattr(ttnn.BufferType, buffer_type))
+
+
+@pytest.mark.parametrize(
+    "doc, reason",
+    [
+        (memory_support("- Output: HEIGHT_SHARDED in SRAM"), "not a ttnn.BufferType: SRAM"),
+        (memory_support("- Output: ROW_SHARDED in L1"), "not a ttnn.TensorMemoryLayout: ROW_SHARDED"),
+        (memory_support("- Output: HEIGHT_SHARDED on L1"), "no '<shard layouts> in <buffer type>'"),
+        (memory_support("- Input: HEIGHT_SHARDED in L1"), "no '- Output:' Memory Support item"),
+        ("Does something.\n", ""),
+    ],
+    ids=["unknown-buffer-type", "unknown-shard-layout", "no-in", "no-item", "no-section"],
+)
+def test_sharded_params_that_cannot_be_read_fail(doc, reason, expect_error):
+    params = docstring_sharded_params(fake_op(doc), "Output")
+    assert_unreadable(params, "Output Memory Support item", reason, expect_error)
 
 
 def test_check_readable_passes_real_values():

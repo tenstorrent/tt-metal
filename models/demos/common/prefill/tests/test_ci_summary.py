@@ -58,13 +58,13 @@ def test_perf_summary_and_gate_name_what_ran(tmp_path, monkeypatch):
         "".join(
             f"[1,{r}]<stdout>: [pp rank {r}/8] stage={r}/8 host_rank=0 mesh=(4, 4) "
             f"layers=[{12 * r}, {min(12 * r + 12, 93)}) is_first={r == 0} is_last={r == 7} "
-            "chunk_size=2560 forward_chunks=4 max_seq_len=1064960 num_users=87 sp=4 tp=4 sp_axis=1 traced=1\n"
+            "chunk_size=2560 forward_chunks=4 max_seq_len=1064960 num_users=87 sp=4 tp=4 sp_axis=0 traced=1\n"
             for r in range(8)
         )
     )
     setup = _setup_from_logs(logs)
     assert setup == (
-        "8 stages x [4,4] (SP4 on mesh axis 1, TP4), 93 layers as 12+12+12+12+12+12+12+9, 87 slots, "
+        "8 stages x [4,4] (SP4 on mesh axis 0, TP4), 93 layers as 12+12+12+12+12+12+12+9, 87 slots, "
         "2560-token chunks, 4 per forward (packed), traced"
     )
     lines, rec = _perf_metrics(_packed_spans(40, 4, 0.2, tail_s=0.2), 2560, 8, {39}, chunks_per_forward=4, setup=setup)
@@ -345,7 +345,7 @@ def test_a_stage_on_two_ranks_counts_once(tmp_path, stage_field):
         head.append(
             f"[1,{r}]<stdout>: [pp rank {r}/4] {tag}mesh=(4, 4) layers=[{lo}, {hi}) is_first={r == 0} "
             f"is_last={r == 3} chunk_size=2560 forward_chunks=1 max_seq_len=1064960 num_users=55 sp=4 tp=4 "
-            "sp_axis=1 traced=1\n"
+            "sp_axis=0 traced=1\n"
         )
     log.write_text("".join(head) + "".join(l for l in log.read_text().splitlines(True) if "[pp rank" not in l))
     assert _stage_ranges(logs) == [(0, 12), (12, 24), (24, 33)]
@@ -443,7 +443,7 @@ def _rank_lines(ranks, tags):
     return "".join(
         f"[1,{r}]<stdout>: [pp rank {r}/{len(ranks)}] {tags[r]}mesh=(4, 4) layers=[{lo}, {hi}) is_first={r == 0} "
         f"is_last={r == len(ranks) - 1} chunk_size=2560 forward_chunks=1 max_seq_len=1064960 num_users=55 sp=4 "
-        "tp=4 sp_axis=1 traced=1\n"
+        "tp=4 sp_axis=0 traced=1\n"
         for r, (_stage, lo, hi) in enumerate(ranks)
     )
 
