@@ -101,3 +101,8 @@ def test_narrow_rows_sums():
     narrow = moe_block_utils.combine_auto(N, 22000, 256, 30, 8, arena_bytes=1400 << 10)
     wide = moe_block_utils.combine_auto(N, 22000, 1024, 30, 8, arena_bytes=1400 << 10)
     assert narrow["fits"] and not wide["fits"], (narrow.get("why"), wide.get("why"))
+
+
+def test_zero_width_rejected(expect_error):
+    with expect_error(RuntimeError, "row width must be positive"):
+        moe_block_utils.combine_auto(8, 2000, 0, 30, 8, arena_bytes=1400 << 10)

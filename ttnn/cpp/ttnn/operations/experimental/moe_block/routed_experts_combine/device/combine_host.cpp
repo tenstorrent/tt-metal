@@ -15,6 +15,7 @@
 namespace ttnn::operations::experimental::moe_block::routed_experts_combine {
 
 RowSlot row_slot(uint32_t W) {
+    TT_FATAL(W > 0, "routed_experts_combine: row width must be positive");
     RowSlot p;
     p.row_bytes = W * 2;
     p.row_tiles = (p.row_bytes + kTile - 1) / kTile;
