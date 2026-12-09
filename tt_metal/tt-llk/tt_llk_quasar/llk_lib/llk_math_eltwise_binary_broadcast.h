@@ -172,6 +172,7 @@ inline void _llk_math_eltwise_binary_broadcast_scalar_phase_major_(const MathFid
     }
 
     // Replay [0, GROUPS) holds phase 0 without accumulate; with three or more phases, [GROUPS, 2 * GROUPS - 1) holds a later phase's step ops.
+    // Two phases need only the phase 0 replay, which skips loading the GROUPS - 1 later-phase slots of the general path.
     if (fidelity.phase_count == 2)
     {
         load_replay_buf<0, GROUPS>(
