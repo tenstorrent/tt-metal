@@ -271,14 +271,41 @@ def test_a_request_loop_that_dies_closes_its_pipe(monkeypatch, expect_error):
     assert not thread.is_alive()
 
 
+class Affinity:
+    """The starting thread's CPUs, as os.sched_getaffinity / sched_setaffinity see them; `siblings` writes each CPU's
+    hyperthread siblings where cpu_sets reads them."""
+
+    def __init__(self, monkeypatch, tmp_path, cpus):
+        self.cpus, self.sets, self._dir = set(cpus), [], tmp_path
+        monkeypatch.setattr(dp.os, "sched_getaffinity", lambda pid: set(self.cpus), raising=False)
+        monkeypatch.setattr(dp.os, "sched_setaffinity", self._set, raising=False)
+        monkeypatch.setattr(dp, "CPU_SIBLINGS", str(tmp_path / "cpu{}"))
+
+    def _set(self, pid, cpus):
+        self.sets.append(set(cpus))
+        self.cpus = set(cpus)
+
+    def siblings(self, cores: int, threads: int = 2) -> None:
+        """Linux's numbering: core c is CPUs c, c + cores, ..."""
+        for cpu in range(cores * threads):
+            core = cpu % cores
+            (self._dir / f"cpu{cpu}").write_text(",".join(str(core + t * cores) for t in range(threads)) + "\n")
+
+
+@pytest.fixture
+def affinity(monkeypatch, tmp_path):
+    return Affinity(monkeypatch, tmp_path, range(96))
+
+
 class ThreadProcess:
-    """A process as a thread; keeps the environment it was started with."""
+    """A process as a thread; keeps the environment and the CPUs it was started with."""
 
     def __init__(self, target, args, daemon):
         self.args = args
         self._thread = threading.Thread(target=target, args=args, daemon=daemon)
 
     def start(self):
+        self.cpus = dp.os.sched_getaffinity(0)
         self.env = {
             key: os.environ.get(key)
             for key in (
@@ -353,7 +380,7 @@ def fake_serve(conns, pipeline_kwargs, warmup, group_shape, depth=1):
 
 
 @pytest.fixture
-def thread_groups(monkeypatch):
+def thread_groups(monkeypatch, affinity):
     monkeypatch.setattr(dp.multiprocessing, "get_context", lambda method: ThreadContext)
     monkeypatch.setattr(dp, "serve", fake_serve)
 
@@ -392,17 +419,55 @@ def test_two_processes_of_two_groups(halves):
     assert len({group for _, group in results}) == 4
 
 
-def test_four_processes_of_two_dp8_groups_split_the_executor_threads(thread_groups, monkeypatch):
+def test_four_processes_of_two_dp8_groups_split_the_cpus_and_executor_threads(thread_groups, affinity, monkeypatch):
     monkeypatch.delenv("TT_METAL_EXECUTOR_THREADS", raising=False)
-    monkeypatch.setattr(dp.os, "cpu_count", lambda: 96)
+    affinity.siblings(48)
     with dp.Flux3KleinProcessGroups(dp.QUARTER_PCIE_IDS, group_shape=(2, 2), warmup=(1024,)) as dp8:
         assert [p.env["TT_VISIBLE_DEVICES"] for p in dp8._processes] == [
             ",".join(map(str, q)) for q in dp.QUARTER_PCIE_IDS
         ]
         assert {p.env["TT_MESH_GRAPH_DESC_PATH"] for p in dp8._processes} == {str(dp.MESH_GRAPH_DESCRIPTORS[(2, 4)])}
+        assert [p.cpus for p in dp8._processes] == [
+            set(range(c, c + 12)) | set(range(c + 48, c + 60)) for c in (0, 12, 24, 36)
+        ]
         assert {p.env["TT_METAL_EXECUTOR_THREADS"] for p in dp8._processes} == {"24"}
         assert dp8.alive_groups == 8
     assert "TT_METAL_EXECUTOR_THREADS" not in os.environ
+    assert affinity.cpus == set(range(96))
+
+
+def test_cpu_sets_split_whole_cores_as_evenly_as_they_go(affinity):
+    affinity.cpus = set(range(10))  # no sibling files: a core per CPU
+    assert dp.cpu_sets(4) == [{0, 1, 2}, {3, 4, 5}, {6, 7}, {8, 9}]
+
+
+def test_cpu_sets_keep_to_the_allowed_cpus(affinity):
+    affinity.siblings(8)
+    affinity.cpus = {2, 3, 4, 5, 10, 11, 12}  # core 5's sibling 13 is not allowed
+    assert dp.cpu_sets(2) == [{2, 10, 3, 11}, {4, 12, 5}]
+
+
+def test_a_cpu_with_an_unreadable_sibling_list_is_its_own_core(affinity, tmp_path):
+    affinity.siblings(4)
+    (tmp_path / "cpu1").write_text("\n")
+    affinity.cpus = set(range(8))
+    assert dp.cpu_sets(2) == [{0, 4, 1, 2, 6}, {3, 7, 5}]  # 5 is a core of its own: its sibling 1 is taken
+
+
+@pytest.mark.parametrize(("value", "split"), [("1", False), ("0", True), ("", True)])
+def test_numa_based_affinity_leaves_the_processes_unbound(affinity, monkeypatch, value, split):
+    monkeypatch.setenv("TT_METAL_NUMA_BASED_AFFINITY", value)
+    assert (dp.cpu_sets(4) is not None) == split
+
+
+def test_too_few_cores_leave_the_processes_unbound(thread_groups, affinity, monkeypatch):
+    monkeypatch.delenv("TT_METAL_EXECUTOR_THREADS", raising=False)
+    affinity.siblings(5)  # 5 cores for 3 processes
+    affinity.cpus = set(range(10))
+    with dp.Flux3KleinProcessGroups(dp.GROUP_PCIE_IDS, warmup=(1024,)) as groups:
+        assert [p.cpus for p in groups._processes] == [set(range(10))] * 3
+        assert {p.env["TT_METAL_EXECUTOR_THREADS"] for p in groups._processes} == {"8"}
+    assert all(cpus == set(range(10)) for cpus in affinity.sets)
 
 
 def test_a_set_executor_thread_count_wins(thread_groups, monkeypatch):

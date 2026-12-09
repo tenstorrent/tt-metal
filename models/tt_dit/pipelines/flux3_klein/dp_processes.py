@@ -53,6 +53,8 @@ GROUP_PCIE_IDS = tuple(tuple(range(first, 32, 4)) for first in (0, 2, 3))
 HALF_PCIE_IDS = tuple(tuple(i for i in range(32) if i % 4 in columns) for columns in ((0, 1), (2, 3)))
 # Two (2, 2) groups each: the four 2 x 4 blocks of the (4, 8) mesh (its submeshes' chips).
 QUARTER_PCIE_IDS = tuple(tuple(range(first, first + 8)) for first in range(0, 32, 8))
+# A CPU's hyperthread siblings (Linux); a CPU without the file is a core of its own
+CPU_SIBLINGS = "/sys/devices/system/cpu/cpu{}/topology/thread_siblings_list"
 
 
 def process_shape(groups: int, group_shape: tuple[int, int] = GROUP_SHAPE) -> tuple[int, int]:
@@ -73,6 +75,51 @@ def group_env(pcie_ids: Sequence[int], group_shape: tuple[int, int] = GROUP_SHAP
         "TT_VISIBLE_DEVICES": ",".join(str(i) for i in sorted(pcie_ids)),
         "TT_MESH_GRAPH_DESC_PATH": str(MESH_GRAPH_DESCRIPTORS[shape]),
     }
+
+
+def _cpu_list(text: str) -> set[int]:
+    cpus = set()
+    for part in text.strip().split(","):
+        first, _, last = part.partition("-")
+        cpus.update(range(int(first), int(last or first) + 1))
+    return cpus
+
+
+def _cpu_ranges(cpus: Iterable[int]) -> str:
+    runs = []
+    for cpu in sorted(cpus):
+        if runs and cpu == runs[-1][1] + 1:
+            runs[-1][1] = cpu
+        else:
+            runs.append([cpu, cpu])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
+def cpu_sets(processes: int) -> list[set[int]] | None:
+    """This process's CPUs as `processes` disjoint, contiguous runs of whole cores, as even as they split: tt-metal
+    pins each device worker to the lowest CPUs a process may run on, so processes sharing all CPUs pin onto the same
+    ones. None, unbound as before, when the CPUs give no process 2 cores or tt-metal binds by NUMA node itself
+    (TT_METAL_NUMA_BASED_AFFINITY, which rebinds a process to every CPU)."""
+    if os.environ.get("TT_METAL_NUMA_BASED_AFFINITY", "").startswith("1"):  # tt-metal's test of the variable
+        return None
+    allowed, cores = os.sched_getaffinity(0), []
+    left = set(allowed)
+    for cpu in sorted(allowed):
+        if cpu not in left:
+            continue
+        try:
+            with open(CPU_SIBLINGS.format(cpu)) as f:
+                siblings = _cpu_list(f.read()) & left | {cpu}
+        except (OSError, ValueError):
+            siblings = {cpu}
+        cores.append(siblings)
+        left -= siblings
+    size, rest = divmod(len(cores), processes)
+    if size < 2:
+        logger.warning(f"{len(cores)} cores for {processes} processes: their CPUs are not split")
+        return None
+    starts = [i * size + min(i, rest) for i in range(processes + 1)]
+    return [set().union(*cores[a:b]) for a, b in zip(starts, starts[1:])]
 
 
 def open_group_mesh(shape: tuple[int, int] = GROUP_SHAPE, trace_region_size: int = 0):
@@ -168,6 +215,7 @@ def serve(
     then each group answers its requests in its own thread until it gets None."""
     import ttnn
 
+    logger.info(f"group process {os.environ.get('TT_VISIBLE_DEVICES')}: CPUs {_cpu_ranges(os.sched_getaffinity(0))}")
     try:
         sizes = None if isinstance(warmup, bool) else warmup
         mesh, pipelines = open_groups(len(conns), group_shape, sizes, **pipeline_kwargs)
@@ -233,23 +281,26 @@ class Flux3KleinProcessGroups:
         self._processes, self._conns, self._names = [], [], {}
         self._lock = threading.Lock()
         try:
-            # the JIT compiles on the executor's threads (one per host CPU by default): split them over the processes
-            threads = os.environ.get("TT_METAL_EXECUTOR_THREADS") or str(
-                max(1, (os.cpu_count() or 1) // len(processes))
-            )
-            for pcie_ids in processes:
+            # each process gets its own CPUs, and a JIT executor thread (one per host CPU by default) per CPU, at least
+            # one per chip
+            sets = cpu_sets(len(processes)) or [None] * len(processes)
+            for pcie_ids, cpus in zip(processes, sets):
+                threads = len(cpus) if cpus else len(os.sched_getaffinity(0)) // len(processes)
                 env = {
                     **group_env(pcie_ids, group_shape),
-                    "TT_METAL_EXECUTOR_THREADS": threads,
+                    "TT_METAL_EXECUTOR_THREADS": os.environ.get("TT_METAL_EXECUTOR_THREADS")
+                    or str(max(threads, len(pcie_ids))),
                 }
                 pipes = [context.Pipe() for _ in range(process_groups(pcie_ids, group_shape))]
                 children = [child for _, child in pipes]
                 process = context.Process(
                     target=serve, args=(children, pipeline_kwargs, warmup, tuple(group_shape), depth), daemon=True
                 )
-                saved = {key: os.environ.get(key) for key in env}
+                saved, saved_cpus = {key: os.environ.get(key) for key in env}, os.sched_getaffinity(0)
                 os.environ.update(env)  # a spawned child starts with the parent's environment
                 try:
+                    if cpus:
+                        os.sched_setaffinity(0, cpus)  # and the starting thread's CPUs, before it imports ttnn
                     process.start()
                 finally:
                     for key, value in saved.items():
@@ -257,6 +308,7 @@ class Flux3KleinProcessGroups:
                             os.environ.pop(key, None)
                         else:
                             os.environ[key] = value
+                    os.sched_setaffinity(0, saved_cpus)
                 self._processes.append(process)
                 for i, (conn, child) in enumerate(pipes):
                     child.close()
