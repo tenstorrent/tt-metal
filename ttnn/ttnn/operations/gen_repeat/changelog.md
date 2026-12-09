@@ -89,3 +89,31 @@
   - The slot size counted the out row even when the writer widens. Fixed; this was found through the L1-pressure test.
   - The ttnn tests were run from /localdev/pmilojevic/rec13/pin under the chip flock (`/tmp/run_pin.sh` wrapper), as the refinement prescribes.
 - Tests added: `test_gen_repeat_sharded.py` (114 cases: the sharded call forms vs ttnn.repeat; ND prealloc; prealloc mismatch / alias errors; sharded zero rep); probes 009–020 (black-box spec probes, A/B harnesses).
+
+## Refinement 3 — gen_repeat: non-default tiles
+- Date: 2026-12-09
+- What was done:
+  - **Contract**: TILE inputs may carry any tile ttnn builds. Checked: 16x16, 8x32, 32x16, 16x32, and transposed 32x32, 16x16 and 32x16. The out takes x's tile, shape and transpose flags (`_allocate_out` allocates through `TensorSpec(..., tile=x.tile)`; no native op). `optional_output_tensor` must carry x's tile. The one refusal is bfloat8_b across tile padding with a non-default tile, because the shared-exponent rebuild is written for 32x32 only.
+  - **Reused**: page_replicate, page_replicate_sharded_out and the shard-stationary split already work in whole pages. Only the regime test (`select_regime`, now per tile height / width) and the cache key had to know the tile. `tile_key` carries the transpose flags because `ttnn.Tile.__eq__` ignores them, so a transposed and a plain 32x32 would otherwise share one cached program. The shard-spec derivation (`_flat_hw`, `_rescaled_spec`, `_derived_spec`) now rounds to x's tile instead of 32.
+  - **Added, tile_gather**: page offsets now come from `TileGeometry`, the separable element offset `row_off(r) + col_off(c)` for any tile, face shape and transpose. A transposed tile is stored as the plain tile of its transpose. column_split_row_broadcast stays on the default tile; other tiles that need its shape take the gather.
+  - **Perf, tile_gather** (all levers live; default tile benefits too):
+    - (a) `TILE_GATHER_RISCS = 2`: each core's units are split over NCRISC and BRISC, each with its own scratch region.
+    - (b) Run copy: along the unit-stride axis (columns, or rows for a transposed tile) an out tile splits into a few runs that are contiguous in both the out page and the source slot. Each line copies those runs, as 32-bit words when the alignment matches, instead of per-element halfword copies with per-element offset math.
+- Accuracy achieved: bit-exact (PCC=1.0, relative RMS=0) vs torch on every case of `test_gen_repeat_non_default_tile.py`: 7 tiles × 8 shapes in bf16, 6 in fp32. bfloat8_b gather on 32x32 is still exact on shared-exponent data.
+- Stock ttnn.repeat is not a value reference for these tiles. Black-box probes: for 16x16 / 8x32 / 32x16 / 16x32 / transposed 32x32 it returns a **32x32 tile** whose values differ from torch, and two calls on the same input can disagree. Unaligned shapes with 16x16 / 8x32 / 32x16 tiles TT_FATAL in its untilize_with_unpadding. gen_repeat matches stock's shape, padded shape, dtype, layout and memory config on the pinned forms, and keeps x's tile.
+- ttnn's tests with the op swapped in: `test_repeat_non_default_tile_routes_to_native[shape_16x16]` and `[transposed_32x32]` are now answered by gen_repeat; there is no ValueError any more. They still fail on their one assertion, that the program cache must not grow after `repeat_force_native` primed it ("expected native fallback"). That assertion is a routing check that no replacing op that launches a program can satisfy. The test has no value assertion.
+  - Whole file with the shim: 51 passed, 19 failed. Every failure is the cache-growth assertion, and each failing test's value assertion (`assert_equal`) passes before it. The 17 others:
+    - `test_repeat_codegen_routing_wide_rm_exceeds_l1[1,1,1,3]` (×1): "auto routed an L1-overflowing case to codegen (program cache grew)".
+    - `test_repeat_codegen_demotion` (×10, HEIGHT/WIDTH-sharded ROW_MAJOR, bf16/fp32): "auto routed a perf-demoted case to codegen (program cache grew)".
+    - `test_repeat_codegen_shard_row_read_hotspot` (×6, the `expect_codegen=False` ids): `grew == expect_codegen`, "expected native, cache grew=True".
+- A/B vs stock (device kernel ns, Tracy; stock is the sum of its programs; stock / gen_repeat):
+  - Pinned form (1,1,32,64)×[1,1,3,1], page path: 16x16 1807/945, transposed 32x32 about 23000/925.
+  - Gather shapes:
+    - (1,8,50,200)×[1,1,3,2]: 16x16 63.1k/49.9k, transposed 32x32 63.5k/44.4k, default tile 19.0k/42.8k.
+    - (1,1,256,30)×[1,1,1,8]: default 19.1k/13.8k, 16x16 18.6k/10.1k.
+    - (1,1,30,30)×[1,2,1,2]: default 7.1k/5.8k, transposed 32x32 14.0k/11.8k.
+  - Default-tile gather before → after this refinement: (1,8,50,200)×[1,1,3,2] 105.5k → 42.8k (2 RISCs alone: 65.1k). (1,1,256,30)×[1,1,1,8] 21.4k → 13.8k, which turns Refinement 1/2's recorded 1.06x loss into a win.
+  - Finding: the default-tile (1,8,50,200)×[1,1,3,2] gather is still 2.25x stock (it was 5.5x; the loss predates this refinement). The next lever is to overlap the per-unit source loads (one read barrier per out tile) with the gather of the previous tile, or to NoC-copy 16B-aligned runs.
+- Golden test progress: `non_aligned or bfloat8` slice 51 passed (6 skipped); full golden last measured 74/74. Unit dir: 376 passed (311 before plus 65 new).
+- Issues encountered: none blocking. The transposed tile's in-page layout was taken as "the plain tile of the transpose", and device tests confirmed it for square and 32x16 tiles.
+- Tests added: `test_gen_repeat_non_default_tile.py` (65 cases: tiles × whole-page and gather shapes, bf16 + fp32, the pinned routing forms vs stock's spec, prealloc tile mismatch).

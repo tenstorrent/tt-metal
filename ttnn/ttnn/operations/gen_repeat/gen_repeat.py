@@ -5,7 +5,8 @@
 
 Contract (every call form ttnn.repeat takes in ttnn's own tests): x of any rank on a device,
 interleaved or sharded (height / width / block / ND) in DRAM or L1, TILE or ROW_MAJOR, dtype bfloat16 / float32 / int32 / uint32 /
-uint16 (both layouts) or bfloat8_b (TILE); reps a list / tuple / ttnn.Shape of non-negative
+uint16 (both layouts) or bfloat8_b (TILE); TILE with any tile x carries (32x32, 16x16, 8x32, 32x16, ..., transposed),
+which the out takes too (bfloat8_b across tile padding: 32x32 only); reps a list / tuple / ttnn.Shape of non-negative
 ints. A reps shorter than x's rank is padded with 1s at the front, a longer one adds leading
 dims. Keywords: memory_config (interleaved or sharded, DRAM or L1; a sharded one without a shard
 spec gets one derived as ttnn.repeat derives it; None keeps x's placement, a sharded x's shard spec
@@ -24,7 +25,14 @@ import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .gen_repeat_program_descriptor import get_program, plan_report as _plan_report
+from .gen_repeat_program_descriptor import (
+    _is_block_float,
+    get_program,
+    is_default_tile,
+    tile_key,
+    needs_element_gather,
+    plan_report as _plan_report,
+)
 
 TILE_DIM = 32
 
@@ -126,8 +134,11 @@ def _check_contract(input_tensor, reps, memory_config=None):
     _check_placement("input", input_tensor.memory_config())
     if memory_config is not None:
         _check_placement("memory_config", memory_config)
-    if input_tensor.layout == ttnn.TILE_LAYOUT and tuple(input_tensor.tile.tile_shape) != (TILE_DIM, TILE_DIM):
-        _refuse(f"TILE input must use {TILE_DIM}x{TILE_DIM} tiles, got {tuple(input_tensor.tile.tile_shape)}")
+    if input_tensor.layout == ttnn.TILE_LAYOUT and not is_default_tile(input_tensor.tile):
+        # Any tile shape (16x16, 8x32, 32x16, ...) and a transposed tile: the out takes x's tile. The element gather
+        # rebuilds shared-exponent blocks only in the default geometry, so a bfloat8_b call that needs it refuses.
+        if _is_block_float(input_tensor.dtype) and needs_element_gather(input_tensor, *canonical_call(shape, reps)):
+            _refuse(f"a {input_tensor.dtype} gather across tile padding needs {TILE_DIM}x{TILE_DIM} tiles")
     if input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT and input_tensor.dtype == ttnn.bfloat8_b:
         _refuse("bfloat8_b has no ROW_MAJOR form")
     return canonical_call(shape, reps)
@@ -165,6 +176,8 @@ def _check_output_tensor(output_tensor, out_shape, input_tensor, memory_config):
         _refuse(f"optional_output_tensor has shape {list(output_tensor.shape)}, the out shape is {out_shape}")
     if output_tensor.dtype != input_tensor.dtype or output_tensor.layout != input_tensor.layout:
         _refuse("optional_output_tensor must have the input's dtype and layout")
+    if input_tensor.layout == ttnn.TILE_LAYOUT and tile_key(output_tensor.tile) != tile_key(input_tensor.tile):
+        _refuse("optional_output_tensor must have the input's tile")
     if not ttnn.is_tensor_storage_on_device(output_tensor):
         _refuse("optional_output_tensor must be on a device")
     out_mc = output_tensor.memory_config()
@@ -215,7 +228,12 @@ def _lockstep(mc):
 #  - an empty out of a sharded placement is interleaved in the same buffer type.
 
 
-def _flat_hw(shape, layout):
+def _tile_hw(tensor):
+    """(tile height, tile width) of a TILE tensor."""
+    return tuple(int(v) for v in tensor.tile.tile_shape)
+
+
+def _flat_hw(shape, layout, tile_hw=(TILE_DIM, TILE_DIM)):
     """(height, width) of a shape flattened to 2D the way a 2D shard spec cuts it."""
     shape = [int(d) for d in shape]
     if len(shape) == 1:
@@ -225,7 +243,7 @@ def _flat_hw(shape, layout):
         outer *= d
     h, w = shape[-2], shape[-1]
     if layout == ttnn.TILE_LAYOUT:
-        h, w = -(-h // TILE_DIM) * TILE_DIM, -(-w // TILE_DIM) * TILE_DIM
+        h, w = _round_up(h, tile_hw[0]), _round_up(w, tile_hw[1])
     return outer * h, w
 
 
@@ -241,10 +259,11 @@ def _rescaled_spec(input_tensor, shape, reps):
         return None
     layout = input_tensor.layout
     sh, sw = (int(v) for v in spec.shape)
-    hp, wp = _flat_hw(shape, layout)
+    tile_h, tile_w = _tile_hw(input_tensor) if layout == ttnn.TILE_LAYOUT else (TILE_DIM, TILE_DIM)
+    hp, wp = _flat_hw(shape, layout, (tile_h, tile_w))
     if hp % sh or wp % sw:
         return None
-    if layout == ttnn.TILE_LAYOUT and (shape[-1] % TILE_DIM or (len(shape) > 1 and shape[-2] % TILE_DIM)):
+    if layout == ttnn.TILE_LAYOUT and (shape[-1] % tile_w or (len(shape) > 1 and shape[-2] % tile_h)):
         return None
     upper = 1
     for r in reps[:-1]:
@@ -272,21 +291,22 @@ def _derived_spec(memory_layout, buffer_type, out_shape, input_tensor):
     orientation = in_spec.orientation if in_spec is not None else ttnn.ShardOrientation.ROW_MAJOR
     row_wise = orientation == ttnn.ShardOrientation.ROW_MAJOR
     tile = layout == ttnn.TILE_LAYOUT
-    ho, wo = _flat_hw(out_shape, layout)
+    tile_h, tile_w = _tile_hw(input_tensor) if tile else (TILE_DIM, TILE_DIM)
+    ho, wo = _flat_hw(out_shape, layout, (tile_h, tile_w))
     elem = int(input_tensor.element_size())
     align = int(ttnn.get_l1_alignment())
     interleaved = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, buffer_type)
 
-    def cut(extent, parts):
+    def cut(extent, parts, tile_dim):
         size = -(-extent // parts)
-        return _round_up(size, TILE_DIM) if tile else size
+        return _round_up(size, tile_dim) if tile else size
 
     if memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
-        sh = cut(ho, num_cores)
+        sh = cut(ho, num_cores, tile_h)
         shard, used = (sh, wo), -(-ho // sh)
         cores = ttnn.num_cores_to_corerangeset(used, grid, row_wise)
     elif memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED:
-        sw = cut(wo, num_cores)
+        sw = cut(wo, num_cores, tile_w)
         if not tile:
             while sw <= wo and ((sw * elem) % align or wo % sw):
                 sw += 1
@@ -295,7 +315,7 @@ def _derived_spec(memory_layout, buffer_type, out_shape, input_tensor):
         shard, used = (ho, sw), -(-wo // sw)
         cores = ttnn.num_cores_to_corerangeset(used, grid, row_wise)
     elif memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED:
-        sh, sw = cut(ho, grid.y), cut(wo, grid.x)
+        sh, sw = cut(ho, grid.y, tile_h), cut(wo, grid.x, tile_w)
         if not tile and ((sw * elem) % align or wo % sw):
             sh, sw = _round_up(sh, TILE_DIM), _round_up(-(-wo // grid.x), TILE_DIM)
         nx, ny = -(-wo // sw), -(-ho // sh)
@@ -336,6 +356,18 @@ def resolve_output_memory_config(input_tensor, shape, reps, out_shape, memory_co
     return _derived_spec(layout, buffer_type, out_shape, input_tensor)
 
 
+def _allocate_out(input_tensor, out_shape, output_mc):
+    """The out buffer: x's dtype and layout, and x's tile (shape and transpose flags) when TILE."""
+    if input_tensor.layout == ttnn.TILE_LAYOUT and not is_default_tile(input_tensor.tile):
+        spec = ttnn.TensorSpec(
+            ttnn.Shape(out_shape), input_tensor.dtype, input_tensor.layout, output_mc, tile=input_tensor.tile
+        )
+        return ttnn._ttnn.operations.core.allocate_tensor_on_device(spec, input_tensor.device())
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape(out_shape), input_tensor.dtype, input_tensor.layout, input_tensor.device(), output_mc
+    )
+
+
 def gen_repeat(input_tensor, reps=None, *, repeat_dims=None, memory_config=None, optional_output_tensor=None):
     """out = input_tensor.repeat(*reps) with ttnn.repeat's call forms and returns: dtype and
     layout of the input; memory_config (None: the input's); optional_output_tensor."""
@@ -360,9 +392,7 @@ def gen_repeat(input_tensor, reps=None, *, repeat_dims=None, memory_config=None,
         # Nothing to move: native allocates the empty out and launches no program.
         if optional_output_tensor is not None:
             return optional_output_tensor
-        return ttnn.allocate_tensor_on_device(
-            ttnn.Shape(out_shape), input_tensor.dtype, input_tensor.layout, input_tensor.device(), output_mc
-        )
+        return _allocate_out(input_tensor, out_shape, output_mc)
 
     if all(r == 1 for r in reps) and optional_output_tensor is None and output_mc == input_tensor.memory_config():
         # Native returns the input's buffer: the input itself, or a view when reps adds dims.
@@ -373,9 +403,7 @@ def gen_repeat(input_tensor, reps=None, *, repeat_dims=None, memory_config=None,
     if optional_output_tensor is not None:
         output_tensor = optional_output_tensor
     else:
-        output_tensor = ttnn.allocate_tensor_on_device(
-            ttnn.Shape(out_shape), input_tensor.dtype, input_tensor.layout, input_tensor.device(), output_mc
-        )
+        output_tensor = _allocate_out(input_tensor, out_shape, output_mc)
 
     program_descriptor = get_program(input_tensor, output_tensor, shape, reps)
     return ttnn.generic_op([input_tensor, output_tensor], program_descriptor)
@@ -386,12 +414,8 @@ def plan_report(input_tensor: ttnn.Tensor, reps, memory_config=None) -> dict:
     block sizes and every core's work range."""
     shape, reps = validate(input_tensor, reps, memory_config)
     out_shape = [d * r for d, r in zip(shape, reps)]
-    output_tensor = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(out_shape),
-        input_tensor.dtype,
-        input_tensor.layout,
-        input_tensor.device(),
-        resolve_output_memory_config(input_tensor, shape, reps, out_shape, memory_config),
+    output_tensor = _allocate_out(
+        input_tensor, out_shape, resolve_output_memory_config(input_tensor, shape, reps, out_shape, memory_config)
     )
     return _plan_report(input_tensor, output_tensor, shape, reps)
 

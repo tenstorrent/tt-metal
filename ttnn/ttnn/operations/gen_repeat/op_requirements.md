@@ -94,7 +94,7 @@ No `Refinement` entry is filed. This is the full accounting, not an omission.
 - How to run ttnn's tests with the op swapped in (no native fallback): tests of the tracker's tt-metal commit are in /localdev/pmilojevic/rec13/pin/tests (copy of tests/ of 110f5ad9536); run from that directory with `PYTHONPATH=/localdev/pmilojevic/rec13/pin:/localdev/pmilojevic/rec13/shim13:<slot>/ttnn:<slot>:<slot>/tools G6_SHIM=1 G6_SHIM_NOFB=1 G6_SHIM_STRICT=1 G6_SHIM_OPS=repeat G6_TESTS_OUT=<file>.jsonl python -m pytest -p g6_ttnn_tests_plugin -c /localdev/pmilojevic/rec13/pin/pytest.ini --rootdir /localdev/pmilojevic/rec13/pin <test ids>` (the shim swaps `ttnn.repeat` for `gen_repeat`; a refused call fails the test). The failing test ids are in `ttnn_pinned_test_failures.md` in the op folder.
 - **Outcome**: done. Every sharded placement ttnn.repeat takes now runs in one gen_repeat program: height / width / block / ND inputs and outputs, in L1 and DRAM, spec'd and spec-less, plus `None` on a sharded x and sharded preallocated outputs. Output memory configs match stock's, and values are bit-exact (`test_gen_repeat_sharded.py`, 114 cases). Of the 118 listed ttnn tests, 98 pass with the op swapped in. The other 20 cannot pass for a non-native op: 18 assert that stock routed the call to its native program (the program cache must not grow), one refuses a 16x16 tile under the same assertion, and one is the shim wrapper's missing `__doc__`. Device time against stock (median of 11): every sharded call form is at or below stock, mostly 0.07–0.9x; the worst cases are ties at 1.00x (rm_h8_W3, big_h64_N4). Golden 74/74, unit dir 311 passed. Findings: two pre-existing interleaved losses outside these paths (tile_gather 1.06x; ROW_MAJOR L1-interleaved W-repeat 1.12x), recorded in the changelog.
 
-### [ ] Refinement 3 — gen_repeat: non-default tiles
+### [x] Refinement 3 — gen_repeat: non-default tiles
 
 **Type**: feature
 
@@ -105,3 +105,8 @@ No `Refinement` entry is filed. This is the full accounting, not an omission.
 **Done when**:
 - The two non-default-tile tests pass with the op swapped in.
 - The golden suite and the unit tests pass; no case that was faster than stock becomes slower.
+- **Outcome**: done.
+  - Every TILE tile ttnn builds (16x16, 8x32, 32x16, 16x32, transposed 32x32 / 16x16 / 32x16) now runs in gen_repeat's own program, bit-exact vs torch, and the out keeps x's tile. Shape, padded shape and memory config match stock; stock itself returns a 32x32 tile with wrong, nondeterministic values. `test_gen_repeat_non_default_tile.py`: 65 cases.
+  - The two pinned tests no longer refuse. They now fail only on "program cache grew; expected native fallback". Like the 17 other failures of that file (listed in the changelog), that is a native-routing assertion no program-launching replacement can satisfy.
+  - Perf: tile_gather now runs on 2 RISCs and copies contiguous runs. Every gather and page case measured is faster than stock except a default-tile gather that was already losing, (1,8,50,200)×[1,1,3,2]: 105.5 → 42.8 µs, against stock's 19.0 µs.
+  - Next lever, not tried here because it is out of scope: overlap the per-tile source loads with the previous tile's gather.

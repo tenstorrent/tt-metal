@@ -73,6 +73,9 @@ STATIONARY_MIN_RM_BYTES = 64 * 1024
 # tile_gather: upper bound on the row bands an out tile is split into (1, 2 or 4) to spread a
 # few out tiles over more cores; the plan uses the largest that keeps units <= cores.
 MAX_GATHER_ROW_PARTS = 4
+# tile_gather: data-movement RISCs per core (1: NCRISC; 2: NCRISC + BRISC, each on half of the core's units with its
+# own scratch slots). The gather is RISC-bound (element copies), so a second RISC halves the per-core work.
+TILE_GATHER_RISCS = 2
 
 REGIME = "column_split_row_broadcast"
 REGIME_PAGES = "page_replicate"
@@ -144,18 +147,56 @@ def _hw(in_shape, reps):
     return list(in_shape[:-2]), list(reps[:-2]), in_shape[-2], in_shape[-1], reps[-2], reps[-1]
 
 
-def select_regime(in_shape, reps, dtype, layout, tile_hw=32) -> str:
-    """The regime of a canonical call that launches a program (out non-empty, not a view)."""
+def tile_key(tile):
+    """Everything that fixes a tile's page geometry. ttnn.Tile's == ignores the transpose flags, so compare these."""
+    return (
+        tuple(int(v) for v in tile.tile_shape),
+        tuple(int(v) for v in tile.face_shape),
+        bool(tile.transpose_within_face),
+        bool(tile.transpose_of_faces),
+    )
+
+
+_DEFAULT_TILE_KEY = ((32, 32), (16, 16), False, False)
+
+
+def is_default_tile(tile):
+    return tile_key(tile) == _DEFAULT_TILE_KEY
+
+
+def select_regime(in_shape, reps, dtype, layout, tile_hw=(32, 32), default_tile=True) -> str:
+    """The regime of a canonical call that launches a program (out non-empty, not a view).
+
+    tile_hw is x's (tile height, tile width); a repeat keeps whole pages when every repeated H / W is a multiple of
+    it. column_split_row_broadcast replicates row 0 of the 16x16 faces of a 32x32 tile, so other tiles gather."""
     if layout == ttnn.ROW_MAJOR_LAYOUT:
         return REGIME_PAGES
+    tile_h, tile_w = tile_hw
     outer, outer_reps, H, W, r_h, r_w = _hw(in_shape, reps)
-    h_whole = H % tile_hw == 0 or r_h == 1
-    w_whole = W % tile_hw == 0 or r_w == 1
+    h_whole = H % tile_h == 0 or r_h == 1
+    w_whole = W % tile_w == 0 or r_w == 1
     if h_whole and w_whole:
         return REGIME_PAGES
-    if H == 1 and _prod(outer) == 1 and w_whole and not _is_block_float(dtype):
+    if default_tile and H == 1 and _prod(outer) == 1 and w_whole and not _is_block_float(dtype):
         return REGIME
     return REGIME_GATHER
+
+
+def _select_regime_for(input_tensor, in_shape, reps) -> str:
+    tile = input_tensor.tile
+    return select_regime(
+        in_shape,
+        reps,
+        input_tensor.dtype,
+        input_tensor.layout,
+        tuple(int(v) for v in tile.tile_shape),
+        is_default_tile(tile),
+    )
+
+
+def needs_element_gather(input_tensor, in_shape, reps) -> bool:
+    """True when the call takes the element-gather regime (a repeated H / W that carries tile padding)."""
+    return _select_regime_for(input_tensor, in_shape, reps) == REGIME_GATHER
 
 
 def merge_page_dims(dims, reps):
@@ -186,8 +227,7 @@ def _cache_key(input_tensor, output_tensor, in_shape, reps):
         tuple(int(r) for r in reps),
         input_tensor.dtype,
         input_tensor.layout,
-        tuple(input_tensor.tile.tile_shape),
-        tuple(input_tensor.tile.face_shape),
+        tile_key(input_tensor.tile),
         live,  # the free L1 a wide ROW_MAJOR plan is sized to (None: not consulted)
         str(in_mc),  # placement incl. shard spec: sharded TensorAccessor args are compile-time
         str(out_mc),
@@ -201,6 +241,7 @@ def _cache_key(input_tensor, output_tensor, in_shape, reps):
         PAGE_BUFFER_DEPTH,
         MAX_PAGE_BLOCK,
         MAX_GATHER_ROW_PARTS,
+        TILE_GATHER_RISCS,
         SHARD_STATIONARY,
         WIDEN_ON_WRITE,
         SHARD_GATHER,
@@ -764,13 +805,16 @@ class GatherPlan:
     elem_size: int
     is_bfp8: int
     bfp_exp_bytes: int
+    geometry: tuple  # (tile_h, tile_w, face_h, face_w, transposed) of the tile x and out share
+    num_parts: int  # data-movement RISCs per core
 
 
 def _make_gather_plan(input_tensor, in_shape, reps) -> GatherPlan:
     device = input_tensor.device()
-    tile_h, tile_w = (int(v) for v in input_tensor.tile.tile_shape)
-    face_h, face_w = (int(v) for v in input_tensor.tile.face_shape)
-    assert (tile_h, tile_w, face_h, face_w) == (32, 32, 16, 16), "tile_gather assumes 32x32 tiles of 16x16 faces"
+    (tile_h, tile_w), (face_h, face_w), within_face, of_faces = tile_key(input_tensor.tile)
+    if within_face != of_faces:
+        raise ValueError("gen_repeat: tile_gather needs a tile transposed both within and of its faces, or neither")
+    default_tile = is_default_tile(input_tensor.tile)
     outer, outer_reps, H, W, r_h, r_w = _hw(in_shape, reps)
     H_out, W_out = H * r_h, W * r_w
     Ht, Wt, Ht_out, Wt_out = _div_up(H, tile_h), _div_up(W, tile_w), _div_up(H_out, tile_h), _div_up(W_out, tile_w)
@@ -780,8 +824,16 @@ def _make_gather_plan(input_tensor, in_shape, reps) -> GatherPlan:
     out_tiles = _prod(d * r for d, r in merged) * Ht_out * Wt_out
     is_bfp8 = int(input_tensor.dtype == ttnn.bfloat8_b)
     grid = device.compute_with_storage_grid_size()
+    if is_bfp8 and not default_tile:
+        raise ValueError("gen_repeat: tile_gather rebuilds bfloat8_b blocks of 32x32 tiles only")
     row_parts = 1
-    while not is_bfp8 and row_parts * 2 <= MAX_GATHER_ROW_PARTS and out_tiles * row_parts * 2 <= grid.x * grid.y:
+    # Row bands split along the 16x16 faces of the default tile.
+    while (
+        default_tile
+        and not is_bfp8
+        and row_parts * 2 <= MAX_GATHER_ROW_PARTS
+        and out_tiles * row_parts * 2 <= grid.x * grid.y
+    ):
         row_parts *= 2
     num_cores, all_cores, core_ranges = _grid_split(device, out_tiles * row_parts)
 
@@ -804,12 +856,16 @@ def _make_gather_plan(input_tensor, in_shape, reps) -> GatherPlan:
         elem_size=0 if is_bfp8 else int(input_tensor.element_size()),
         is_bfp8=is_bfp8,
         bfp_exp_bytes=bfp_exp_bytes,
+        geometry=(tile_h, tile_w, face_h, face_w, int(within_face)),
+        num_parts=max(1, min(2, int(TILE_GATHER_RISCS))),
     )
 
 
 def _build_gather_descriptor(plan: GatherPlan, input_tensor, output_tensor) -> ttnn.ProgramDescriptor:
+    # One scratch region (source + out slots) per RISC; part p's region starts at p * part_slots slots.
+    part_slots = GATHER_SRC_SLOTS + GATHER_OUT_SLOTS
     scratch = ttnn.CBDescriptor(
-        total_size=(GATHER_SRC_SLOTS + GATHER_OUT_SLOTS) * plan.slot_bytes,
+        total_size=plan.num_parts * part_slots * plan.slot_bytes,
         core_ranges=plan.all_cores,
         format_descriptors=[
             ttnn.CBFormatDescriptor(
@@ -817,33 +873,43 @@ def _build_gather_descriptor(plan: GatherPlan, input_tensor, output_tensor) -> t
             )
         ],
     )
-    ct = [
-        CB_GATHER_SCRATCH,
-        plan.page_size,
-        plan.slot_bytes,
-        plan.elem_size,
-        plan.is_bfp8,
-        len(plan.outer),
-        plan.bfp_exp_bytes,
-        plan.row_parts,
-    ]
-    ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
-    ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
-    rt = ttnn.RuntimeArgs()
-    for core, first, count in plan.core_ranges:
-        rt[core.x][core.y] = [first, count]
+    accessor_ct = ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()
+    accessor_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
     common = [input_tensor.buffer_address(), output_tensor.buffer_address(), *plan.hw]
     for d, r in plan.outer:
         common.extend([d, r])
-    kernel = ttnn.KernelDescriptor(
-        kernel_source=str(KERNEL_DIR / "gen_repeat_tile_gather.cpp"),
-        core_ranges=plan.all_cores,
-        compile_time_args=ct,
-        runtime_args=rt,
-        common_runtime_args=common,
-        config=ttnn.ReaderConfigDescriptor(),
-    )
-    return ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[scratch])
+    kernels = []
+    configs = (ttnn.ReaderConfigDescriptor, ttnn.WriterConfigDescriptor)
+    for part in range(plan.num_parts):
+        ct = [
+            CB_GATHER_SCRATCH,
+            plan.page_size,
+            plan.slot_bytes,
+            plan.elem_size,
+            plan.is_bfp8,
+            len(plan.outer),
+            plan.bfp_exp_bytes,
+            plan.row_parts,
+            *plan.geometry,
+            part * part_slots,  # first scratch slot of this RISC
+        ]
+        rt = ttnn.RuntimeArgs()
+        for core, first, count in plan.core_ranges:
+            # The core's contiguous unit range, cut into num_parts contiguous pieces (the first ones one larger).
+            base, extra = divmod(count, plan.num_parts)
+            part_first = first + part * base + min(part, extra)
+            rt[core.x][core.y] = [part_first, base + (1 if part < extra else 0)]
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "gen_repeat_tile_gather.cpp"),
+                core_ranges=plan.all_cores,
+                compile_time_args=ct + list(accessor_ct),
+                runtime_args=rt,
+                common_runtime_args=list(common),
+                config=configs[part](),
+            )
+        )
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[scratch])
 
 
 # ---------------------------------------------------------------------------
@@ -858,7 +924,7 @@ def _get_plan(input_tensor, output_tensor, in_shape, reps, key=None):
     key = key if key is not None else _cache_key(input_tensor, output_tensor, in_shape, reps)
     plan = _PLAN_CACHE.get(key)
     if plan is None:
-        regime = select_regime(in_shape, reps, input_tensor.dtype, input_tensor.layout)
+        regime = _select_regime_for(input_tensor, in_shape, reps)
         if regime == REGIME:
             plan = _make_plan(input_tensor, in_shape, reps)
         elif regime == REGIME_PAGES:
@@ -948,6 +1014,7 @@ def plan_report(input_tensor, output_tensor, in_shape, reps) -> dict:
         "outer": plan.outer,
         "hw": plan.hw,
         "row_parts": plan.row_parts,
+        "num_parts": plan.num_parts,
         "cores": [
             {"core": (core.x, core.y), "role": "gather", "unit_first": first, "unit_count": count}
             for core, first, count in plan.core_ranges
