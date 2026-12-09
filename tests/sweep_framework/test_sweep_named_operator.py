@@ -16,7 +16,7 @@ import pytest
 SWEEPS = Path(__file__).resolve().parent / "sweeps"
 
 # Pairs where the sweep file name commits it to one of the two operators.
-OP_PAIRS = [("maximum", "minimum")]
+OP_PAIRS = [("maximum", "minimum"), ("minimum", "maximum")]
 
 # Names that are genuine aliases, so a golden under the other spelling is still the same op.
 ALIASES = {
