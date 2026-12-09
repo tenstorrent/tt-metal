@@ -423,6 +423,31 @@ IDX_SCORE_FIDELITY = (
 IDX_SCORE_MIN_COLS = 512  # the live bound's floor (GLM granule: whole top-k chunks)
 
 
+def s1_plan(lanes: int, total_chunks: int, cores: int, live_chunks=None):
+    """The work split of ``index_score_paged`` (pure python: the probe logs it per cell, the host tests pin it).  IDX v2 (audit B-1): the FLOOR split ``n_bands = cores // lanes`` so that
+    ``items = lanes * n_bands <= cores`` (every core gets one item; GLM's ``scorer_bands`` rounds UP and, on a harvested grid such as 110 cores, gave some cores TWO items: the makespan
+    was set by those stragglers and a 0.35 TB/s kernel read 0.26-0.28).  ``balance`` = mean / max over the used cores of the chunks a core processes (item i of ``items`` goes to core
+    ``i % n_cores``; only the first ``live_chunks`` chunks of a lane row are processed), 1.0 = perfectly even."""
+    n_bands = max(1, min(cores // lanes, total_chunks))
+    band_chunks = -(-total_chunks // n_bands)
+    n_bands = -(-total_chunks // band_chunks)
+    items = lanes * n_bands
+    n_cores = min(items, cores)
+    live = total_chunks if live_chunks is None else min(int(live_chunks), total_chunks)
+    work = [0] * n_cores
+    for it in range(items):
+        band = it % n_bands
+        work[it % n_cores] += max(0, min((band + 1) * band_chunks, total_chunks, live) - band * band_chunks)
+    return dict(
+        n_bands=n_bands,
+        band_chunks=band_chunks,
+        items=items,
+        n_cores=n_cores,
+        max_items_per_core=-(-items // n_cores),
+        balance=(sum(work) / n_cores) / max(work) if max(work) else 1.0,
+    )
+
+
 def index_score_paged(
     iqr,
     gate,
@@ -469,6 +494,20 @@ def index_score_paged(
         raise ValueError(f"pool must be bf16 TILE [P, 1, 32, {d}], got {ps} {pool.dtype}")
     if not 1 <= kc <= 8:
         raise ValueError(f"kc must be 1..8 (bf16 DEST half-sync), got {kc}")
+    if not 1 <= heads <= 16:
+        raise ValueError(f"heads must be 1..16 (the face-pair scratch of the reader), got {heads}")
+    for name, t in (
+        ("iqr", iqr),
+        ("gate", gate),
+        ("pool", pool),
+        ("table", table),
+        ("valid_rows", valid_rows),
+        ("out", out),
+    ) + ((("bound", bound),) if bound is not None else ()):
+        if (
+            t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
+        ):  # the accessors carry no shard runtime args
+            raise ValueError(f"{name} must be DRAM / L1 interleaved, got {t.memory_config()}")
     if lanes < 1 or row0 < 0 or row0 + lanes > fp.TILE:
         raise ValueError(f"lanes {lanes} from tile row {row0} exceed the 32 rows of iqr")
     if (
@@ -509,16 +548,13 @@ def index_score_paged(
         raise ValueError(f"bound must be uint32 ROW_MAJOR [1, 1], got {tuple(bound.shape)} {bound.dtype}")
     mesh = pool.device()
     grid = mesh.compute_with_storage_grid_size()
-    n_bands = max(1, min(-(-grid.x * grid.y // lanes), total_chunks))  # the GLM split (sparse_bound.scorer_bands)
-    band_chunks = -(-total_chunks // n_bands)
-    n_bands = -(-total_chunks // band_chunks)
-    items = lanes * n_bands
-    n_cores = min(items, grid.x * grid.y)
+    plan = s1_plan(lanes, total_chunks, grid.x * grid.y)
+    n_bands, band_chunks, items, n_cores = plan["n_bands"], plan["band_chunks"], plan["items"], plan["n_cores"]
     cores = [ttnn.CoreCoord(c // grid.y, c % grid.y) for c in range(n_cores)]
     core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
     tab_bytes = (
-        -(-(band_chunks * kc + 16) * 4 // 64) * 64
-    )  # the span of one band's table entries, 64 B groups both ends
+        -(-(band_chunks * kc + 32) * 4 // 64) * 64
+    )  # the span of one band's table entries, 64 B groups both ends (+32 entries: IDX v2, audit A-4: proven +16 only for kc = 8)
     out_row_bytes = out.buffer_page_size()
     if out_row_bytes != seg_cols * 2:
         raise ValueError(f"out page {out_row_bytes} B != {seg_cols * 2} B")
@@ -681,12 +717,12 @@ def _check_tile_ids(ttnn, tile_ids, rows):
     if (
         len(shape) != 4
         or shape[:3] != (1, 1, 1)
-        or shape[3] < rows
+        or shape[3] != fp.TILE
         or tile_ids.dtype != ttnn.uint32
         or tile_ids.layout != ttnn.ROW_MAJOR_LAYOUT
-    ):
+    ):  # IDX v2 (audit A-5): EXACTLY 32 entries (the writers read one 128 B vector into cb_poscw; a wider one over-reads)
         raise ValueError(
-            f"tile_ids must be a uint32 ROW_MAJOR [1, 1, 1, >= {rows}] tensor, got {shape} {tile_ids.dtype}"
+            f"tile_ids must be a uint32 ROW_MAJOR [1, 1, 1, {fp.TILE}] tensor, got {shape} {tile_ids.dtype}"
         )
 
 

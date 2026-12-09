@@ -340,3 +340,69 @@ def test_s1_reader_reads_keys_through_the_table_only():
     text = (KDIR / "idx_score_reader.cpp").read_text()
     assert text.count("k_acc.get_noc_addr(phys * Dt + i)") == 1
     assert "slot_base" not in text and "slot_stride" not in text and "k_base" not in text
+
+
+def test_s1_bounded_scorer_scores_at_least_one_chunk():
+    """IDX v2 (audit A-3): bound 0 / valid 0 still scores (NEG-fills) the first chunk, as the kernel does (header rule: at least one chunk)."""
+    p = ip.IdxPool(8)
+    q, g = qg()
+    row = ip.score_paged(p, np.zeros(8, dtype=np.int64), q, g, 0, 1024, min_cols=0)
+    assert (row[:256] == ip.NEG).all() and np.isnan(row[256:]).all()
+
+
+def test_w1_tile_ids_vector_is_exactly_32_entries(expect_error):
+    """IDX v2 (audit A-5): the writers read ONE 128 B vector of 32 uint32 entries into cb_poscw; a wider / narrower / non-row-major one is refused before any launch."""
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.qsa_q4 import _check_tile_ids
+
+    def t(shape, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT):
+        return SimpleNamespace(shape=shape, dtype=dtype, layout=layout)
+
+    _check_tile_ids(ttnn, t((1, 1, 1, 32)), 8)
+    for bad in (
+        t((1, 1, 1, 64)),
+        t((1, 1, 1, 16)),
+        t((1, 1, 32)),
+        t((1, 1, 2, 32)),
+        t((1, 1, 1, 32), ttnn.int32),
+        t((1, 1, 1, 32), layout=ttnn.TILE_LAYOUT),
+    ):
+        with expect_error(ValueError, "tile_ids must be"):
+            _check_tile_ids(ttnn, bad, 8)
+
+
+def _s1_plan():
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import qsa_q4
+
+    return qsa_q4.s1_plan
+
+
+WIDTHS = (4096, 8192, 32768, 65536, 131072, 262144)  # scored widths of the 16k .. 1M tiers (256-column chunks)
+
+
+def test_s1_floor_split_invariants():
+    """IDX v2 (audit B-1): the floor split never gives a core two items; bands tile the live chunks exactly; every item is dealt exactly once (the exhaustive model of the audit, a sample here)."""
+    plan = _s1_plan()
+    for cores in range(100, 141, 5):
+        for lanes in (1, 2, 3, 4, 8, 16, 32):
+            for w in WIDTHS:
+                tc = w // 256
+                for live in (None, 1, 7, tc // 2, tc):
+                    pl = plan(lanes, tc, cores, live)
+                    assert pl["items"] <= cores and pl["max_items_per_core"] == 1, (cores, lanes, w)
+                    assert pl["n_bands"] * pl["band_chunks"] >= tc > (pl["n_bands"] - 1) * pl["band_chunks"]
+                    assert pl["n_cores"] == pl["items"] and 0 < pl["balance"] <= 1.0
+
+
+def test_s1_floor_split_balance_of_the_gated_cells():
+    """The 9 gated BW cells (256k / 512k / 1m x users 2 / 4 / 8) keep balance >= 0.90 on every grid of 100..140 cores (>= 0.948 measured); the old ceil split gave 2 items to some cores on a 110-core grid."""
+    plan = _s1_plan()
+    for cores in range(100, 141):
+        for w in (65536, 131072, 262144):
+            for lanes in (2, 4, 8):
+                assert plan(lanes, w // 256, cores)["balance"] >= 0.90, (cores, w, lanes)
+    nb_ceil = max(
+        1, min(-(-110 // 8), 1024)
+    )  # the GLM ceil split at 110 cores, 8 lanes, 1M: 14 bands = 112 items on 110 cores
+    assert 8 * nb_ceil > 110

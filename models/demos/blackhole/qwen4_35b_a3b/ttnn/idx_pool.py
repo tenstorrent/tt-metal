@@ -83,7 +83,7 @@ def score_paged(pool: IdxPool, table_row, q, gate, live: int, width: int, *, min
     page), columns >= live inside them are overwritten with NEG, the rest stay STALE."""
     wp = -(-width // BLOCKS)
     cols = max(int(live), int(min_cols))
-    live_pages = -(-cols // BLOCKS)
+    live_pages = max(1, -(-cols // BLOCKS))  # the kernel scores at least ONE chunk (audit A-3: bound 0)
     np_ = min(wp, -(-live_pages // KC) * KC) if bounded else wp
     out = np.full(wp * BLOCKS, STALE, dtype=np.float32)
     tr = np.asarray(table_row, dtype=np.int64)
