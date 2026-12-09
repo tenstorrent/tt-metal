@@ -1,0 +1,2115 @@
+{
+ "partial": false,
+ "head": [
+  "CPU dump: `/home/smarton/fasth3/data/t1577/f32-f0/blocks`; device dump: `/home/smarton/fasth3/data/t1608/dev/flashofp32refp/blocks`",
+  "Complete run on both sides.",
+  "Block outputs present: device 0-46 (47); CPU, authors' numbers, 0-5, 7-20, 23-49 (47); compared: device 0-46 (47)",
+  "Block numbers: device block i = authors' block kept[i]; the authors' run drops blocks [6, 21, 22]",
+  "Rows: 34892 logical = 1272 text + 1008 condition video + 356 audio + 32256 video targets (video target count from entry.assembly args); device rows past 34892 are padding and dropped. 'video' = condition + target rows, 'cond' = condition rows alone.",
+  "Timestep slots, CPU -> device: {0: 0, 1: 1, 2: 2}",
+  "relL2 = ||dev - cpu|| / ||cpu||, all values cast to float32, sums in float64.",
+  "CPU layout 'position_ids' has no device counterpart in the dump",
+  "CPU layout 'endpoint_timestep' has no device counterpart in the dump",
+  "inner file mod: CPU only, device blocks 0-46",
+  "inner file n1: CPU only, device blocks 0-46",
+  "inner file attn: CPU only, device blocks 0-46",
+  "inner file ares: CPU only, device blocks 0-46",
+  "inner file n2: CPU only, device blocks 0-46"
+ ],
+ "rows": [
+  {
+   "item": "entry temb vs block-in temb",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "cpu slots 0..2 = dev slots [0, 1, 2]; relL2 per slot ['4.688e-05', '4.331e-05', '7.119e-05']; dev width 32 vs cpu 16, max |dev pad columns| 0",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": [
+    5.579011715577845e-05,
+    0.9999999972936043
+   ]
+  },
+  {
+   "item": "entry inputs.timestep vs block-in temb",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "cpu slots 0..2 = dev slots [0, 1, 2]; relL2 per slot ['4.688e-05', '4.331e-05', '7.119e-05']; dev width 32 vs cpu 16, max |dev pad columns| 0",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": [
+    5.579011715577845e-05,
+    0.9999999972936043
+   ]
+  },
+  {
+   "item": "entry inputs.adaln_indices",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "integer rows, fraction equal after row map and slot map: video 1.000000, audio 1.000000, text 1.000000, cond 1.000000, all 1.000000",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null,
+   "match": 1.0
+  },
+  {
+   "item": "entry inputs.timestep_indices",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "integer rows, fraction equal after row map and slot map: video 1.000000, audio 1.000000, text 1.000000, cond 1.000000, all 1.000000",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null,
+   "match": 1.0
+  },
+  {
+   "item": "entry logical_n",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "dev 34892, cpu rows 34892: same",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "rope-cos.pt vs block-in rotary[0]",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "device column order: interleaved (cos[..., perm]); dev width 128 vs cpu 96, max |pad columns - 1| 0",
+   "video": [
+    0.0,
+    1.0
+   ],
+   "audio": [
+    0.0,
+    1.0
+   ],
+   "text": [
+    0.0,
+    1.0
+   ],
+   "cond": [
+    0.0,
+    1.0
+   ],
+   "all": [
+    0.0,
+    1.0
+   ]
+  },
+  {
+   "item": "rope-sin.pt vs block-in rotary[1]",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "device column order: interleaved (cos[..., perm]); dev width 128 vs cpu 96, max |pad columns - 0| 0",
+   "video": [
+    0.0,
+    1.0
+   ],
+   "audio": [
+    0.0,
+    1.0
+   ],
+   "text": [
+    0.0,
+    1.0
+   ],
+   "cond": [
+    0.0,
+    1.0
+   ],
+   "all": [
+    0.0,
+    1.0
+   ]
+  },
+  {
+   "item": "entry ref_prompt (prompt rows)",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "device's own record: {\"used\": true, \"rows\": 1272, \"device_rel_to_ref\": 0.708523154258728, \"upload_rel_to_ref\": 0.0010877466993406415}; text column = that file's 'rows' against the CPU's encoder_hidden_states",
+   "video": null,
+   "audio": null,
+   "text": [
+    0.0,
+    1.0
+   ],
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "noise.pt[0] vs noise-condition.pt",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "sorted values compared (dev (1008, 96), cpu (1, 24, 1, 48, 84)); max |diff| 0",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": [
+    0.0,
+    1.0
+   ]
+  },
+  {
+   "item": "noise.pt[1] vs noise-video.pt",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "sorted values compared (dev (32256, 96), cpu (1, 24, 32, 48, 84)); max |diff| 0",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": [
+    0.0,
+    1.0
+   ]
+  },
+  {
+   "item": "noise.pt[2] vs noise-audio.pt",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "sorted values compared (dev (356, 32), cpu (356, 32)); max |diff| 0",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": [
+    0.0,
+    1.0
+   ]
+  },
+  {
+   "item": "entry inputs.assembly_indices",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart (used for the row map)",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry inputs.video_out_indices",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart (used for the row map)",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry inputs.audio_out_indices",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart (used for the row map)",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry inputs.pad_to",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry inputs.adaln_tile_map",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry inputs.adaln_expanded_indices",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry inputs.modulation_row_indices",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry layout",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry pad_to",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry token",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry job",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry stack_kwargs",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry assembly",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart (v_len for the row map)",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry output_indices",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry timestep_rows",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "entry bucket",
+   "kind": "entry",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "no CPU counterpart",
+   "video": null,
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": null
+  },
+  {
+   "item": "hidden-in.pt vs block-in.pt (enters block 0)",
+   "kind": "in",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "",
+   "video": [
+    0.005813772812477404,
+    0.9999881546230914
+   ],
+   "audio": [
+    0.00476862786481544,
+    0.9999924092690957
+   ],
+   "text": [
+    0.013618695302495643,
+    0.9999073674521137
+   ],
+   "cond": [
+    0.014513782396118202,
+    0.999945572028269
+   ],
+   "all": [
+    0.0062849166169485545,
+    0.9999849811530442
+   ]
+  },
+  {
+   "item": "block 00 (authors' 00) out",
+   "kind": "out",
+   "dev_block": 0,
+   "cpu_block": 0,
+   "note": "",
+   "video": [
+    0.014540043563829572,
+    0.9998944151800778
+   ],
+   "audio": [
+    0.013270395005561287,
+    0.999981025746305
+   ],
+   "text": [
+    0.020973331550091408,
+    0.9999556078167903
+   ],
+   "cond": [
+    0.00819367220739961,
+    0.9999666300096305
+   ],
+   "all": [
+    0.02083763395695171,
+    0.999949777559762
+   ]
+  },
+  {
+   "item": "block 01 (authors' 01) out",
+   "kind": "out",
+   "dev_block": 1,
+   "cpu_block": 1,
+   "note": "",
+   "video": [
+    0.012082353647936804,
+    0.9999514731286415
+   ],
+   "audio": [
+    0.014022060666107521,
+    0.9999911360853302
+   ],
+   "text": [
+    0.01579428090549726,
+    0.9999687347036422
+   ],
+   "cond": [
+    0.022090538275460366,
+    0.9997649551367708
+   ],
+   "all": [
+    0.012419575796076795,
+    0.9999512354981659
+   ]
+  },
+  {
+   "item": "block 02 (authors' 02) out",
+   "kind": "out",
+   "dev_block": 2,
+   "cpu_block": 2,
+   "note": "",
+   "video": [
+    0.01807650085943192,
+    0.9998374319201979
+   ],
+   "audio": [
+    0.015245489081248908,
+    0.9999639571515267
+   ],
+   "text": [
+    0.014168739286965746,
+    0.9999610717846544
+   ],
+   "cond": [
+    0.021163236910431215,
+    0.9997784999807858
+   ],
+   "all": [
+    0.01776413508599775,
+    0.99984453715114
+   ]
+  },
+  {
+   "item": "block 03 (authors' 03) out",
+   "kind": "out",
+   "dev_block": 3,
+   "cpu_block": 3,
+   "note": "",
+   "video": [
+    0.02002297459612973,
+    0.9997997352665348
+   ],
+   "audio": [
+    0.013399086977783262,
+    0.9999701289244757
+   ],
+   "text": [
+    0.014407852217613556,
+    0.9999640865259479
+   ],
+   "cond": [
+    0.02119471560833586,
+    0.9997789961717193
+   ],
+   "all": [
+    0.01956184512229481,
+    0.9998088258628349
+   ]
+  },
+  {
+   "item": "block 04 (authors' 04) out",
+   "kind": "out",
+   "dev_block": 4,
+   "cpu_block": 4,
+   "note": "",
+   "video": [
+    0.021167586337102202,
+    0.9997795645135443
+   ],
+   "audio": [
+    0.01345442401043566,
+    0.9999688778523387
+   ],
+   "text": [
+    0.01518886698735032,
+    0.9999576060729257
+   ],
+   "cond": [
+    0.02099027669165292,
+    0.9997843174352986
+   ],
+   "all": [
+    0.02069425566361422,
+    0.999786743626449
+   ]
+  },
+  {
+   "item": "block 05 (authors' 05) out",
+   "kind": "out",
+   "dev_block": 5,
+   "cpu_block": 5,
+   "note": "",
+   "video": [
+    0.021862095852640432,
+    0.9997706908641686
+   ],
+   "audio": [
+    0.006795054006920995,
+    0.9999784147196416
+   ],
+   "text": [
+    0.01674944588741609,
+    0.9999548992676444
+   ],
+   "cond": [
+    0.020655385910309753,
+    0.9997925081007413
+   ],
+   "all": [
+    0.021468791864590768,
+    0.9997736474091016
+   ]
+  },
+  {
+   "item": "block 06 (authors' 07) out",
+   "kind": "out",
+   "dev_block": 6,
+   "cpu_block": 7,
+   "note": "",
+   "video": [
+    0.02182325396064191,
+    0.9997734458768535
+   ],
+   "audio": [
+    0.006829671723622262,
+    0.9999781779651081
+   ],
+   "text": [
+    0.01778383752461677,
+    0.9999453460582642
+   ],
+   "cond": [
+    0.020771988644875505,
+    0.9997912612438028
+   ],
+   "all": [
+    0.021510190488127873,
+    0.9997738985981688
+   ]
+  },
+  {
+   "item": "block 07 (authors' 08) out",
+   "kind": "out",
+   "dev_block": 7,
+   "cpu_block": 8,
+   "note": "",
+   "video": [
+    0.021848163923649862,
+    0.9997740152450841
+   ],
+   "audio": [
+    0.00685354881275429,
+    0.9999780362691875
+   ],
+   "text": [
+    0.01751334231642482,
+    0.9999458602872381
+   ],
+   "cond": [
+    0.02082252311298621,
+    0.999790247584773
+   ],
+   "all": [
+    0.021523052478451012,
+    0.9997745194578997
+   ]
+  },
+  {
+   "item": "block 08 (authors' 09) out",
+   "kind": "out",
+   "dev_block": 8,
+   "cpu_block": 9,
+   "note": "",
+   "video": [
+    0.021573008938574376,
+    0.9997803338188682
+   ],
+   "audio": [
+    0.006886460115481259,
+    0.9999777895835028
+   ],
+   "text": [
+    0.018060082475428816,
+    0.9999445183740384
+   ],
+   "cond": [
+    0.020637232918322042,
+    0.9997924108132348
+   ],
+   "all": [
+    0.021307376201606894,
+    0.9997793047944109
+   ]
+  },
+  {
+   "item": "block 09 (authors' 10) out",
+   "kind": "out",
+   "dev_block": 9,
+   "cpu_block": 10,
+   "note": "",
+   "video": [
+    0.021226843212325798,
+    0.999787134494644
+   ],
+   "audio": [
+    0.006882135407945994,
+    0.9999778872886405
+   ],
+   "text": [
+    0.01808532025007977,
+    0.9999423222087834
+   ],
+   "cond": [
+    0.02071926509462348,
+    0.9997909131372457
+   ],
+   "all": [
+    0.020991053649945732,
+    0.9997857505310307
+   ]
+  },
+  {
+   "item": "block 10 (authors' 11) out",
+   "kind": "out",
+   "dev_block": 10,
+   "cpu_block": 11,
+   "note": "",
+   "video": [
+    0.021018187981007932,
+    0.9997905107859506
+   ],
+   "audio": [
+    0.006919132782455553,
+    0.9999776672685979
+   ],
+   "text": [
+    0.018411713891428604,
+    0.9999429970069684
+   ],
+   "cond": [
+    0.020422536099277425,
+    0.9997943840460182
+   ],
+   "all": [
+    0.020816475398822972,
+    0.9997885888618312
+   ]
+  },
+  {
+   "item": "block 11 (authors' 12) out",
+   "kind": "out",
+   "dev_block": 11,
+   "cpu_block": 12,
+   "note": "",
+   "video": [
+    0.020614394033702788,
+    0.9997960511721977
+   ],
+   "audio": [
+    0.007140587739388544,
+    0.999975655508789
+   ],
+   "text": [
+    0.019532889951400966,
+    0.9999379906091683
+   ],
+   "cond": [
+    0.020482178955347256,
+    0.9997916443818406
+   ],
+   "all": [
+    0.020521442211724,
+    0.9997928738411271
+   ]
+  },
+  {
+   "item": "block 12 (authors' 13) out",
+   "kind": "out",
+   "dev_block": 12,
+   "cpu_block": 13,
+   "note": "",
+   "video": [
+    0.020604165982148148,
+    0.9997951921944157
+   ],
+   "audio": [
+    0.0071481796005265,
+    0.9999756388270541
+   ],
+   "text": [
+    0.01769670758173769,
+    0.9999309306403171
+   ],
+   "cond": [
+    0.020610790769307975,
+    0.9997885623538475
+   ],
+   "all": [
+    0.020356689533222182,
+    0.9997956178372223
+   ]
+  },
+  {
+   "item": "block 13 (authors' 14) out",
+   "kind": "out",
+   "dev_block": 13,
+   "cpu_block": 14,
+   "note": "",
+   "video": [
+    0.020455301343587445,
+    0.9997968095005779
+   ],
+   "audio": [
+    0.007315777037240012,
+    0.9999739056978215
+   ],
+   "text": [
+    0.01893637485772336,
+    0.9999213915813496
+   ],
+   "cond": [
+    0.020809418933966647,
+    0.9997836784044596
+   ],
+   "all": [
+    0.020315122458568088,
+    0.9997955385031988
+   ]
+  },
+  {
+   "item": "block 14 (authors' 15) out",
+   "kind": "out",
+   "dev_block": 14,
+   "cpu_block": 15,
+   "note": "",
+   "video": [
+    0.02029158055877535,
+    0.9997989664830165
+   ],
+   "audio": [
+    0.0075755933915586165,
+    0.9999719609733747
+   ],
+   "text": [
+    0.020370375279535967,
+    0.999914083140624
+   ],
+   "cond": [
+    0.021066985005143826,
+    0.999778059656815
+   ],
+   "all": [
+    0.02028165459771693,
+    0.9997955512491359
+   ]
+  },
+  {
+   "item": "block 15 (authors' 16) out",
+   "kind": "out",
+   "dev_block": 15,
+   "cpu_block": 16,
+   "note": "",
+   "video": [
+    0.020279168098062322,
+    0.9997983342769271
+   ],
+   "audio": [
+    0.007921697151171858,
+    0.9999692843181366
+   ],
+   "text": [
+    0.021994276060779593,
+    0.9998896284795292
+   ],
+   "cond": [
+    0.02144151148807719,
+    0.9997701646690478
+   ],
+   "all": [
+    0.020404074452288555,
+    0.9997926340763063
+   ]
+  },
+  {
+   "item": "block 16 (authors' 17) out",
+   "kind": "out",
+   "dev_block": 16,
+   "cpu_block": 17,
+   "note": "",
+   "video": [
+    0.020187907141677005,
+    0.9998008409844826
+   ],
+   "audio": [
+    0.007417438007014288,
+    0.9999756160159156
+   ],
+   "text": [
+    0.02290361490362718,
+    0.9998485900945931
+   ],
+   "cond": [
+    0.021892437737641105,
+    0.9997604222623011
+   ],
+   "all": [
+    0.02036314746158254,
+    0.9997941042003464
+   ]
+  },
+  {
+   "item": "block 17 (authors' 18) out",
+   "kind": "out",
+   "dev_block": 17,
+   "cpu_block": 18,
+   "note": "",
+   "video": [
+    0.022646457271598856,
+    0.9997450277909438
+   ],
+   "audio": [
+    0.007088180385749037,
+    0.99998344898541
+   ],
+   "text": [
+    0.02576125613947729,
+    0.9997991887370262
+   ],
+   "cond": [
+    0.022608397155253097,
+    0.9997444881120294
+   ],
+   "all": [
+    0.02274917246965322,
+    0.9997415344207773
+   ]
+  },
+  {
+   "item": "block 18 (authors' 19) out",
+   "kind": "out",
+   "dev_block": 18,
+   "cpu_block": 19,
+   "note": "",
+   "video": [
+    0.022745784157921996,
+    0.999748909721353
+   ],
+   "audio": [
+    0.007158582626838932,
+    0.9999823164611591
+   ],
+   "text": [
+    0.024782386007297572,
+    0.9997545164705416
+   ],
+   "cond": [
+    0.023493272741388863,
+    0.9997260524247106
+   ],
+   "all": [
+    0.022781873524983606,
+    0.9997456553513282
+   ]
+  },
+  {
+   "item": "block 19 (authors' 20) out",
+   "kind": "out",
+   "dev_block": 19,
+   "cpu_block": 20,
+   "note": "",
+   "video": [
+    0.022818831155102862,
+    0.9997626423073754
+   ],
+   "audio": [
+    0.007921997560743738,
+    0.9999791221605756
+   ],
+   "text": [
+    0.02248184221407613,
+    0.9997693015755202
+   ],
+   "cond": [
+    0.024395053158350128,
+    0.9997121990231903
+   ],
+   "all": [
+    0.022757553251921872,
+    0.9997603866702849
+   ]
+  },
+  {
+   "item": "block 20 (authors' 23) out",
+   "kind": "out",
+   "dev_block": 20,
+   "cpu_block": 23,
+   "note": "",
+   "video": [
+    0.023473582573400667,
+    0.9997263600770891
+   ],
+   "audio": [
+    0.006161032936178599,
+    0.9999823448464863
+   ],
+   "text": [
+    0.021330054221242442,
+    0.9998056218495369
+   ],
+   "cond": [
+    0.024555187475156018,
+    0.9996984583721557
+   ],
+   "all": [
+    0.023304733397369316,
+    0.9997294671909193
+   ]
+  },
+  {
+   "item": "block 21 (authors' 24) out",
+   "kind": "out",
+   "dev_block": 21,
+   "cpu_block": 24,
+   "note": "",
+   "video": [
+    0.02439039730599593,
+    0.9997042404360077
+   ],
+   "audio": [
+    0.006589421602666094,
+    0.9999787709464751
+   ],
+   "text": [
+    0.022082307215493265,
+    0.9997808965582359
+   ],
+   "cond": [
+    0.025039152629518998,
+    0.9996873036921713
+   ],
+   "all": [
+    0.024217233231897565,
+    0.9997077484215695
+   ]
+  },
+  {
+   "item": "block 22 (authors' 25) out",
+   "kind": "out",
+   "dev_block": 22,
+   "cpu_block": 25,
+   "note": "",
+   "video": [
+    0.026822381568888522,
+    0.9996458080601601
+   ],
+   "audio": [
+    0.006797921105705062,
+    0.9999770806188725
+   ],
+   "text": [
+    0.0225998588533551,
+    0.9997661340250136
+   ],
+   "cond": [
+    0.026801171177450185,
+    0.999643734638674
+   ],
+   "all": [
+    0.026568223105895922,
+    0.9996511046309009
+   ]
+  },
+  {
+   "item": "block 23 (authors' 26) out",
+   "kind": "out",
+   "dev_block": 23,
+   "cpu_block": 26,
+   "note": "",
+   "video": [
+    0.028215287544253134,
+    0.9996072695301003
+   ],
+   "audio": [
+    0.0072661083419430575,
+    0.9999736217625769
+   ],
+   "text": [
+    0.025964727797791867,
+    0.9996708414503388
+   ],
+   "cond": [
+    0.025480137544692125,
+    0.9996755258795008
+   ],
+   "all": [
+    0.02806125046431055,
+    0.9996105749582757
+   ]
+  },
+  {
+   "item": "block 24 (authors' 27) out",
+   "kind": "out",
+   "dev_block": 24,
+   "cpu_block": 27,
+   "note": "",
+   "video": [
+    0.034517781097642794,
+    0.9994101686607471
+   ],
+   "audio": [
+    0.008125852229997052,
+    0.999967019032826
+   ],
+   "text": [
+    0.03066413794649215,
+    0.9995377609590561
+   ],
+   "cond": [
+    0.03081228153183036,
+    0.9995275391740885
+   ],
+   "all": [
+    0.034336502842988406,
+    0.9994154804526929
+   ]
+  },
+  {
+   "item": "block 25 (authors' 28) out",
+   "kind": "out",
+   "dev_block": 25,
+   "cpu_block": 28,
+   "note": "",
+   "video": [
+    0.03844789653364012,
+    0.9992612749831631
+   ],
+   "audio": [
+    0.009148535449011902,
+    0.9999586066049413
+   ],
+   "text": [
+    0.0433785253499622,
+    0.9990723444718664
+   ],
+   "cond": [
+    0.03035939149627773,
+    0.9995398943330436
+   ],
+   "all": [
+    0.038589793541057446,
+    0.9992555561471026
+   ]
+  },
+  {
+   "item": "block 26 (authors' 29) out",
+   "kind": "out",
+   "dev_block": 26,
+   "cpu_block": 29,
+   "note": "",
+   "video": [
+    0.04661195749025548,
+    0.9989172564794184
+   ],
+   "audio": [
+    0.00984457524931322,
+    0.9999515381865938
+   ],
+   "text": [
+    0.06644103797657609,
+    0.9977987236664457
+   ],
+   "cond": [
+    0.03408771726281863,
+    0.9994192915165351
+   ],
+   "all": [
+    0.04743572629834521,
+    0.9988777262624978
+   ]
+  },
+  {
+   "item": "block 27 (authors' 30) out",
+   "kind": "out",
+   "dev_block": 27,
+   "cpu_block": 30,
+   "note": "",
+   "video": [
+    0.063528915526511,
+    0.9979826394024293
+   ],
+   "audio": [
+    0.01258754592036982,
+    0.9999210191287606
+   ],
+   "text": [
+    0.09673775596210349,
+    0.995383305268365
+   ],
+   "cond": [
+    0.040910820574652965,
+    0.9991641843784939
+   ],
+   "all": [
+    0.06535552882730497,
+    0.9978658231767706
+   ]
+  },
+  {
+   "item": "block 28 (authors' 31) out",
+   "kind": "out",
+   "dev_block": 28,
+   "cpu_block": 31,
+   "note": "",
+   "video": [
+    0.08270693676953213,
+    0.9965833810370052
+   ],
+   "audio": [
+    0.021988437753518348,
+    0.9997594187449302
+   ],
+   "text": [
+    0.1434043671140936,
+    0.9898438411873325
+   ],
+   "cond": [
+    0.04816024672353171,
+    0.9988437988606776
+   ],
+   "all": [
+    0.08631102615648881,
+    0.9962807749313255
+   ]
+  },
+  {
+   "item": "block 29 (authors' 32) out",
+   "kind": "out",
+   "dev_block": 29,
+   "cpu_block": 32,
+   "note": "",
+   "video": [
+    0.10887468539070391,
+    0.9940735224658495
+   ],
+   "audio": [
+    0.05102952966350924,
+    0.9987022657237675
+   ],
+   "text": [
+    0.2119256835862404,
+    0.9777353263394127
+   ],
+   "cond": [
+    0.055250130405011484,
+    0.9984741696246935
+   ],
+   "all": [
+    0.11572228815902505,
+    0.9933069709501265
+   ]
+  },
+  {
+   "item": "block 30 (authors' 33) out",
+   "kind": "out",
+   "dev_block": 30,
+   "cpu_block": 33,
+   "note": "",
+   "video": [
+    0.13583717230425565,
+    0.9907851623016786
+   ],
+   "audio": [
+    0.07004849275804881,
+    0.9975448456860899
+   ],
+   "text": [
+    0.26798606735297303,
+    0.9643897468346051
+   ],
+   "cond": [
+    0.06444486306596699,
+    0.9979345325588381
+   ],
+   "all": [
+    0.14525036048874204,
+    0.9894674608481799
+   ]
+  },
+  {
+   "item": "block 31 (authors' 34) out",
+   "kind": "out",
+   "dev_block": 31,
+   "cpu_block": 34,
+   "note": "",
+   "video": [
+    0.16359373500511915,
+    0.9866286294816028
+   ],
+   "audio": [
+    0.07968294422679757,
+    0.996821116495588
+   ],
+   "text": [
+    0.3087467804674598,
+    0.9527411692482816
+   ],
+   "cond": [
+    0.07171615359086837,
+    0.9974326327436721
+   ],
+   "all": [
+    0.17410469620711333,
+    0.9848611842448063
+   ]
+  },
+  {
+   "item": "block 32 (authors' 35) out",
+   "kind": "out",
+   "dev_block": 32,
+   "cpu_block": 35,
+   "note": "",
+   "video": [
+    0.18349017060368128,
+    0.9832112529202218
+   ],
+   "audio": [
+    0.10593865147494345,
+    0.9943775030302517
+   ],
+   "text": [
+    0.3315389839671449,
+    0.9455907363253175
+   ],
+   "cond": [
+    0.07114077960707077,
+    0.9974662949396832
+   ],
+   "all": [
+    0.19428373488352,
+    0.9811854323685222
+   ]
+  },
+  {
+   "item": "block 33 (authors' 36) out",
+   "kind": "out",
+   "dev_block": 33,
+   "cpu_block": 36,
+   "note": "",
+   "video": [
+    0.20834687738318886,
+    0.9783685461423005
+   ],
+   "audio": [
+    0.11473064855991492,
+    0.9934013139990555
+   ],
+   "text": [
+    0.34885321309810563,
+    0.939801270737728
+   ],
+   "cond": [
+    0.07363276489011909,
+    0.9972853281817667
+   ],
+   "all": [
+    0.2154123487672711,
+    0.9768830445444925
+   ]
+  },
+  {
+   "item": "block 34 (authors' 37) out",
+   "kind": "out",
+   "dev_block": 34,
+   "cpu_block": 37,
+   "note": "",
+   "video": [
+    0.22876776920543124,
+    0.9739319039123701
+   ],
+   "audio": [
+    0.14083869609721397,
+    0.9900480296140416
+   ],
+   "text": [
+    0.3720288390151776,
+    0.9314306583275074
+   ],
+   "cond": [
+    0.07529231216343055,
+    0.9971644866271631
+   ],
+   "all": [
+    0.23645968432171655,
+    0.9721556008667362
+   ]
+  },
+  {
+   "item": "block 35 (authors' 38) out",
+   "kind": "out",
+   "dev_block": 35,
+   "cpu_block": 38,
+   "note": "",
+   "video": [
+    0.25472603411421285,
+    0.9676505474765607
+   ],
+   "audio": [
+    0.1439821725945049,
+    0.9896072058036829
+   ],
+   "text": [
+    0.4230412522355542,
+    0.9114679196321769
+   ],
+   "cond": [
+    0.0922554640944088,
+    0.9957638808028939
+   ],
+   "all": [
+    0.26423474813365416,
+    0.9652020270690437
+   ]
+  },
+  {
+   "item": "block 36 (authors' 39) out",
+   "kind": "out",
+   "dev_block": 36,
+   "cpu_block": 39,
+   "note": "",
+   "video": [
+    0.2767085030843227,
+    0.9618488047461854
+   ],
+   "audio": [
+    0.16705303973276425,
+    0.9859928443426207
+   ],
+   "text": [
+    0.5998817736620518,
+    0.8213172966490978
+   ],
+   "cond": [
+    0.10189443849733548,
+    0.9948551764413852
+   ],
+   "all": [
+    0.42356468511418605,
+    0.9107176018826981
+   ]
+  },
+  {
+   "item": "block 37 (authors' 40) out",
+   "kind": "out",
+   "dev_block": 37,
+   "cpu_block": 40,
+   "note": "",
+   "video": [
+    0.30327185413183394,
+    0.9541257720925832
+   ],
+   "audio": [
+    0.16745889994423885,
+    0.9859025301177193
+   ],
+   "text": [
+    0.599533375206823,
+    0.8214086270840212
+   ],
+   "cond": [
+    0.11198177760755192,
+    0.9937781343354715
+   ],
+   "all": [
+    0.4271987687847537,
+    0.9090912221822789
+   ]
+  },
+  {
+   "item": "block 38 (authors' 41) out",
+   "kind": "out",
+   "dev_block": 38,
+   "cpu_block": 41,
+   "note": "",
+   "video": [
+    0.31523540762701807,
+    0.9505110483859401
+   ],
+   "audio": [
+    0.16540901939812785,
+    0.9862358799933693
+   ],
+   "text": [
+    0.5995658065244653,
+    0.8220581016865923
+   ],
+   "cond": [
+    0.11682289723309296,
+    0.9932150432225475
+   ],
+   "all": [
+    0.42625868689985114,
+    0.9096838476302037
+   ]
+  },
+  {
+   "item": "block 39 (authors' 42) out",
+   "kind": "out",
+   "dev_block": 39,
+   "cpu_block": 42,
+   "note": "",
+   "video": [
+    0.32084401748291164,
+    0.948787310518742
+   ],
+   "audio": [
+    0.16049309386993837,
+    0.9870647655002811
+   ],
+   "text": [
+    0.5996080817305895,
+    0.8224849281097792
+   ],
+   "cond": [
+    0.10868625911329406,
+    0.994116516724311
+   ],
+   "all": [
+    0.4332667031503973,
+    0.9068402825842264
+   ]
+  },
+  {
+   "item": "block 40 (authors' 43) out",
+   "kind": "out",
+   "dev_block": 40,
+   "cpu_block": 43,
+   "note": "",
+   "video": [
+    0.3059083393352847,
+    0.9530905418544801
+   ],
+   "audio": [
+    0.19416351322553957,
+    0.981086384391221
+   ],
+   "text": [
+    0.5922373186524851,
+    0.8267564208708453
+   ],
+   "cond": [
+    0.09917208958506986,
+    0.9950909622906342
+   ],
+   "all": [
+    0.4202319826113545,
+    0.9118912735158197
+   ]
+  },
+  {
+   "item": "block 41 (authors' 44) out",
+   "kind": "out",
+   "dev_block": 41,
+   "cpu_block": 44,
+   "note": "",
+   "video": [
+    0.2624379602725856,
+    0.9654778905926843
+   ],
+   "audio": [
+    0.17023844910667194,
+    0.9854427168833727
+   ],
+   "text": [
+    0.5763134749978873,
+    0.8367870590762796
+   ],
+   "cond": [
+    0.0897022701424251,
+    0.9959813873557849
+   ],
+   "all": [
+    0.36921952105655254,
+    0.9320040010432769
+   ]
+  },
+  {
+   "item": "block 42 (authors' 45) out",
+   "kind": "out",
+   "dev_block": 42,
+   "cpu_block": 45,
+   "note": "",
+   "video": [
+    0.24036271962201816,
+    0.9710310193917198
+   ],
+   "audio": [
+    0.15444101505237795,
+    0.9880079852932441
+   ],
+   "text": [
+    0.488007803425983,
+    0.8857764864160314
+   ],
+   "cond": [
+    0.09694637195889494,
+    0.9953004932709709
+   ],
+   "all": [
+    0.3176327594281917,
+    0.949909097750342
+   ]
+  },
+  {
+   "item": "block 43 (authors' 46) out",
+   "kind": "out",
+   "dev_block": 43,
+   "cpu_block": 46,
+   "note": "",
+   "video": [
+    0.23021624410142855,
+    0.9734534888643116
+   ],
+   "audio": [
+    0.14123006471122798,
+    0.9899769132628642
+   ],
+   "text": [
+    0.4871612953448689,
+    0.8861566299413007
+   ],
+   "cond": [
+    0.09846778013817306,
+    0.9951537087517349
+   ],
+   "all": [
+    0.2968596814210827,
+    0.9561970656774952
+   ]
+  },
+  {
+   "item": "block 44 (authors' 47) out",
+   "kind": "out",
+   "dev_block": 44,
+   "cpu_block": 47,
+   "note": "",
+   "video": [
+    0.21549383997774765,
+    0.9767317609180829
+   ],
+   "audio": [
+    0.15404804840050407,
+    0.9880824659856668
+   ],
+   "text": [
+    0.49179715420462894,
+    0.8840063558635378
+   ],
+   "cond": [
+    0.10046228310660248,
+    0.9949583106397766
+   ],
+   "all": [
+    0.27281446627676953,
+    0.9629203275457064
+   ]
+  },
+  {
+   "item": "block 45 (authors' 48) out",
+   "kind": "out",
+   "dev_block": 45,
+   "cpu_block": 48,
+   "note": "",
+   "video": [
+    0.18063700927750118,
+    0.9835930375902354
+   ],
+   "audio": [
+    0.10410682049645859,
+    0.9945721610837219
+   ],
+   "text": [
+    0.4831639589881918,
+    0.8873010060648208
+   ],
+   "cond": [
+    0.09222179610896615,
+    0.9957472388878568
+   ],
+   "all": [
+    0.21742871212504408,
+    0.9762710107739085
+   ]
+  },
+  {
+   "item": "block 46 (authors' 49) out",
+   "kind": "out",
+   "dev_block": 46,
+   "cpu_block": 49,
+   "note": "",
+   "video": [
+    0.13913952959730805,
+    0.9903489932076048
+   ],
+   "audio": [
+    0.05872157092322065,
+    0.9982743375084445
+   ],
+   "text": [
+    0.4257545222347423,
+    0.9113355271166723
+   ],
+   "cond": [
+    0.0925971852227383,
+    0.9957469012064846
+   ],
+   "all": [
+    0.16513093936454554,
+    0.9864186225434394
+   ]
+  },
+  {
+   "item": "v.pt vs forward00 v (final output)",
+   "kind": "v",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "CPU's 1008 condition rows left out; first 32256 device rows (target rows only)",
+   "video": [
+    0.06249576795732903,
+    0.9980755011935818
+   ],
+   "audio": null,
+   "text": null,
+   "cond": null,
+   "all": [
+    0.06249576795732903,
+    0.9980755011935818
+   ]
+  },
+  {
+   "item": "va.pt vs forward00 va (final output)",
+   "kind": "va",
+   "dev_block": null,
+   "cpu_block": null,
+   "note": "first 356 device rows (target rows only)",
+   "video": null,
+   "audio": [
+    0.062297902691788996,
+    0.998208846650263
+   ],
+   "text": null,
+   "cond": null,
+   "all": [
+    0.062297902691788996,
+    0.998208846650263
+   ]
+  }
+ ],
+ "verdict": {
+  "rule": "a block 'jumps' when its video relative L2 is at least 2x the previous block's AND at least 0.01 above it (previous of block 0 = hidden-in)",
+  "entry_rel": 0.005813772812477404,
+  "blocks": [
+   {
+    "dev": 0,
+    "cpu": 0,
+    "rel": 0.014540043563829572,
+    "growth": 2.500965213608626,
+    "prev": "hidden-in",
+    "jump": false
+   },
+   {
+    "dev": 1,
+    "cpu": 1,
+    "rel": 0.012082353647936804,
+    "growth": 0.8309709386286419,
+    "prev": "block 00",
+    "jump": false
+   },
+   {
+    "dev": 2,
+    "cpu": 2,
+    "rel": 0.01807650085943192,
+    "growth": 1.496107578552684,
+    "prev": "block 01",
+    "jump": false
+   },
+   {
+    "dev": 3,
+    "cpu": 3,
+    "rel": 0.02002297459612973,
+    "growth": 1.1076797855865,
+    "prev": "block 02",
+    "jump": false
+   },
+   {
+    "dev": 4,
+    "cpu": 4,
+    "rel": 0.021167586337102202,
+    "growth": 1.0571649200011328,
+    "prev": "block 03",
+    "jump": false
+   },
+   {
+    "dev": 5,
+    "cpu": 5,
+    "rel": 0.021862095852640432,
+    "growth": 1.0328100476113757,
+    "prev": "block 04",
+    "jump": false
+   },
+   {
+    "dev": 6,
+    "cpu": 7,
+    "rel": 0.02182325396064191,
+    "growth": 0.9982233225825954,
+    "prev": "block 05",
+    "jump": false
+   },
+   {
+    "dev": 7,
+    "cpu": 8,
+    "rel": 0.021848163923649862,
+    "growth": 1.0011414412833612,
+    "prev": "block 06",
+    "jump": false
+   },
+   {
+    "dev": 8,
+    "cpu": 9,
+    "rel": 0.021573008938574376,
+    "growth": 0.9874060362217605,
+    "prev": "block 07",
+    "jump": false
+   },
+   {
+    "dev": 9,
+    "cpu": 10,
+    "rel": 0.021226843212325798,
+    "growth": 0.9839537578075349,
+    "prev": "block 08",
+    "jump": false
+   },
+   {
+    "dev": 10,
+    "cpu": 11,
+    "rel": 0.021018187981007932,
+    "growth": 0.9901702184714538,
+    "prev": "block 09",
+    "jump": false
+   },
+   {
+    "dev": 11,
+    "cpu": 12,
+    "rel": 0.020614394033702788,
+    "growth": 0.9807883558910971,
+    "prev": "block 10",
+    "jump": false
+   },
+   {
+    "dev": 12,
+    "cpu": 13,
+    "rel": 0.020604165982148148,
+    "growth": 0.9995038393300372,
+    "prev": "block 11",
+    "jump": false
+   },
+   {
+    "dev": 13,
+    "cpu": 14,
+    "rel": 0.020455301343587445,
+    "growth": 0.9927750223576299,
+    "prev": "block 12",
+    "jump": false
+   },
+   {
+    "dev": 14,
+    "cpu": 15,
+    "rel": 0.02029158055877535,
+    "growth": 0.9919961685207135,
+    "prev": "block 13",
+    "jump": false
+   },
+   {
+    "dev": 15,
+    "cpu": 16,
+    "rel": 0.020279168098062322,
+    "growth": 0.9993882950282225,
+    "prev": "block 14",
+    "jump": false
+   },
+   {
+    "dev": 16,
+    "cpu": 17,
+    "rel": 0.020187907141677005,
+    "growth": 0.9954997682378284,
+    "prev": "block 15",
+    "jump": false
+   },
+   {
+    "dev": 17,
+    "cpu": 18,
+    "rel": 0.022646457271598856,
+    "growth": 1.121783308822849,
+    "prev": "block 16",
+    "jump": false
+   },
+   {
+    "dev": 18,
+    "cpu": 19,
+    "rel": 0.022745784157921996,
+    "growth": 1.0043859790134904,
+    "prev": "block 17",
+    "jump": false
+   },
+   {
+    "dev": 19,
+    "cpu": 20,
+    "rel": 0.022818831155102862,
+    "growth": 1.0032114521387219,
+    "prev": "block 18",
+    "jump": false
+   },
+   {
+    "dev": 20,
+    "cpu": 23,
+    "rel": 0.023473582573400667,
+    "growth": 1.0286934687341067,
+    "prev": "block 19",
+    "jump": false
+   },
+   {
+    "dev": 21,
+    "cpu": 24,
+    "rel": 0.02439039730599593,
+    "growth": 1.0390572989754943,
+    "prev": "block 20",
+    "jump": false
+   },
+   {
+    "dev": 22,
+    "cpu": 25,
+    "rel": 0.026822381568888522,
+    "growth": 1.0997107276434046,
+    "prev": "block 21",
+    "jump": false
+   },
+   {
+    "dev": 23,
+    "cpu": 26,
+    "rel": 0.028215287544253134,
+    "growth": 1.0519307344796054,
+    "prev": "block 22",
+    "jump": false
+   },
+   {
+    "dev": 24,
+    "cpu": 27,
+    "rel": 0.034517781097642794,
+    "growth": 1.2233715868925583,
+    "prev": "block 23",
+    "jump": false
+   },
+   {
+    "dev": 25,
+    "cpu": 28,
+    "rel": 0.03844789653364012,
+    "growth": 1.1138577078543936,
+    "prev": "block 24",
+    "jump": false
+   },
+   {
+    "dev": 26,
+    "cpu": 29,
+    "rel": 0.04661195749025548,
+    "growth": 1.2123409000924714,
+    "prev": "block 25",
+    "jump": false
+   },
+   {
+    "dev": 27,
+    "cpu": 30,
+    "rel": 0.063528915526511,
+    "growth": 1.3629317228265327,
+    "prev": "block 26",
+    "jump": false
+   },
+   {
+    "dev": 28,
+    "cpu": 31,
+    "rel": 0.08270693676953213,
+    "growth": 1.3018786183280275,
+    "prev": "block 27",
+    "jump": false
+   },
+   {
+    "dev": 29,
+    "cpu": 32,
+    "rel": 0.10887468539070391,
+    "growth": 1.3163912199298324,
+    "prev": "block 28",
+    "jump": false
+   },
+   {
+    "dev": 30,
+    "cpu": 33,
+    "rel": 0.13583717230425565,
+    "growth": 1.2476469788803073,
+    "prev": "block 29",
+    "jump": false
+   },
+   {
+    "dev": 31,
+    "cpu": 34,
+    "rel": 0.16359373500511915,
+    "growth": 1.204337017842898,
+    "prev": "block 30",
+    "jump": false
+   },
+   {
+    "dev": 32,
+    "cpu": 35,
+    "rel": 0.18349017060368128,
+    "growth": 1.121621011941194,
+    "prev": "block 31",
+    "jump": false
+   },
+   {
+    "dev": 33,
+    "cpu": 36,
+    "rel": 0.20834687738318886,
+    "growth": 1.135466148937184,
+    "prev": "block 32",
+    "jump": false
+   },
+   {
+    "dev": 34,
+    "cpu": 37,
+    "rel": 0.22876776920543124,
+    "growth": 1.0980139087214853,
+    "prev": "block 33",
+    "jump": false
+   },
+   {
+    "dev": 35,
+    "cpu": 38,
+    "rel": 0.25472603411421285,
+    "growth": 1.1134699394016092,
+    "prev": "block 34",
+    "jump": false
+   },
+   {
+    "dev": 36,
+    "cpu": 39,
+    "rel": 0.2767085030843227,
+    "growth": 1.0862984776823144,
+    "prev": "block 35",
+    "jump": false
+   },
+   {
+    "dev": 37,
+    "cpu": 40,
+    "rel": 0.30327185413183394,
+    "growth": 1.0959975958505925,
+    "prev": "block 36",
+    "jump": false
+   },
+   {
+    "dev": 38,
+    "cpu": 41,
+    "rel": 0.31523540762701807,
+    "growth": 1.0394482815737445,
+    "prev": "block 37",
+    "jump": false
+   },
+   {
+    "dev": 39,
+    "cpu": 42,
+    "rel": 0.32084401748291164,
+    "growth": 1.0177918143717206,
+    "prev": "block 38",
+    "jump": false
+   },
+   {
+    "dev": 40,
+    "cpu": 43,
+    "rel": 0.3059083393352847,
+    "growth": 0.9534487871558259,
+    "prev": "block 39",
+    "jump": false
+   },
+   {
+    "dev": 41,
+    "cpu": 44,
+    "rel": 0.2624379602725856,
+    "growth": 0.8578973716206727,
+    "prev": "block 40",
+    "jump": false
+   },
+   {
+    "dev": 42,
+    "cpu": 45,
+    "rel": 0.24036271962201816,
+    "growth": 0.9158839650040009,
+    "prev": "block 41",
+    "jump": false
+   },
+   {
+    "dev": 43,
+    "cpu": 46,
+    "rel": 0.23021624410142855,
+    "growth": 0.9577868167886209,
+    "prev": "block 42",
+    "jump": false
+   },
+   {
+    "dev": 44,
+    "cpu": 47,
+    "rel": 0.21549383997774765,
+    "growth": 0.9360496728580348,
+    "prev": "block 43",
+    "jump": false
+   },
+   {
+    "dev": 45,
+    "cpu": 48,
+    "rel": 0.18063700927750118,
+    "growth": 0.8382467419771913,
+    "prev": "block 44",
+    "jump": false
+   },
+   {
+    "dev": 46,
+    "cpu": 49,
+    "rel": 0.13913952959730805,
+    "growth": 0.7702714419034519,
+    "prev": "block 45",
+    "jump": false
+   }
+  ],
+  "jump_block_dev": null,
+  "jump_block_cpu": null,
+  "mean_growth": 1.0503247106467666,
+  "inside": {},
+  "final_v": 0.06249576795732903,
+  "final_va": 0.062297902691788996
+ }
+}

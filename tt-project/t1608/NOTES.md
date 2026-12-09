@@ -63,3 +63,33 @@
   it, (128, 512) and (128, 256) in the same job (the spec's stop case names a non-fit; a smaller chunk pair is the same
   arm, not a further arm). On the op's fp32 path the running output across K chunks, the ring merge and the matmul
   inputs stay bf16 and the matmuls run HiFi2 (arm O: HiFi4): a fail does not rule out every precision lever there.
+
+## 03:15 EST 12-09: result, PASS LINE: FAIL (run 6115). Nothing of this task runs or waits any more.
+
+- One device job: blx04 broker job 397 (label flashofp32refp, tree 632e733c6260), 02:49-02:51 EST, 125.6 s, exit 0,
+  host load 64.8 (1 min) at 02:52 EST. 13 submits before it were refused (another FastH3 job or another owner's job
+  ahead). Dump complete: 47 of 47 blocks. Inputs bit-equal to the base arm's (`same-input.txt`).
+- The op refused the model's own chunk pair (256, 512) with fp32 accumulation: `TT_THROW @ .../program.cpp:2716 ...
+  Statically allocated circular buffers on core range [0-0 - 10-9] grow to 1712128 B which is beyond max L1 size of
+  1572864 B`. The same job then ran (128, 512): 47 calls, all fp32, HiFi2, matmul fidelity None (`fp32a-lines.txt`).
+- Table `fp32-vs-base.md` (arm beside arm O of task 1577, job 350): forward-0 video velocity 9.60 -> 6.25 % (line:
+  4.13 %, NOT met); block 20: 3.14 -> 2.35 %, block 30: 20.74 -> 13.58 %, block 38: 39.24 -> 31.52 % (all three met);
+  peak block 39: 39.62 -> 32.08 %; blocks 4-16 slightly worse (2.03 -> 2.12 % at block 4, 1.96 -> 2.18 % at block 7);
+  audio velocity 6.13 -> 6.23 %. Mean growth x1.05 per block, no jump (`cmp1608.log`).
+- Stop condition applied: no camera job, no seconds, no further arm. Cells fp32-camera-3seeds and fp32-seconds
+  unrunnable (the spec runs them only after a pass).
+- Second lever, read only (no job): task 1517's device job 2 (blx04 broker job 185, label flasho1517h4all, tree
+  10155687b2b4), line `T1517 hifi4-all True: 600 configs set` in `/home/smarton/fasth3/data/t1517/rows/h4all-log.txt`:
+  sites `transformer_block_minimax_h3.py:181` (ff2 config) and `:189` (ff1, the fused SwiGLU's config) were
+  `approx True`, 47 each, and the wrapper (`tt-project/t1517/drive_dump1517.py:113-138`) set them to HiFi4 and
+  approx False. The ff1 pin copies the flag (`agmm_config.py` `_with_fp32_dest_acc`) and the op passes it to the
+  kernel (`all_gather_minimal_matmul_async` program factory, `ComputeConfigDescriptor.math_approx_mode`). So yes, the
+  configs ran with approx mode off. But the Blackhole kernel does not read the switch: `silu_tile_init()` ->
+  `silu_init<APPROX>()` always calls `sigmoid_init<false>()`, and `calculate_silu` takes only `is_fp32_dest_acc_en`
+  (`tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_silu.h`, `compute_kernel_api.h`). The fused
+  SwiGLU's activation is the non-approximate one with approx on or off: not a lever. Its one accuracy choice is the
+  exp path, picked by fp32 accumulation (on by default in the Blackhole ACCURATE ff1 pin; read from code, not from a
+  run log).
+- Not known: whether 6.25 % still slides the camera (no clip rendered); the arm's seconds; what makes the rest of the
+  growth from block 21 on. On the op's fp32 path the matmuls ran HiFi2 (arm O: HiFi4) and the running output, the ring
+  merge and the matmul inputs stay bf16, so this fail does not rule out every precision lever in the attention op.

@@ -1,0 +1,7 @@
+02:52 EST chain rc: 0; load 64.83 61.60 54.13
+02:52 EST T1608 lines: 4
+meta complete: True t1608: {"fp32": true, "armed_blocks": 47, "calls": 47, "fp32_calls": 47, "own_pair": [256, 512], "pair": [128, 512], "refused": [{"pair": [256, 512], "error": "TT_THROW @ /home/smarton/fasth3/data/builds/f1d42f712847/tt_metal/impl/program/program.cpp:2716: tt::exception | info: | Statically allocated circular buffers on core range [0-0 - 10-9] grow to 1712128 B which is beyond max L1 size of 1572864 B"}], "rows": [1, 14, 4512, 128]}
+02:52 EST same-input: noise.pt: 3 tensors, bit-equal to the base arm's: True, max abs diff 0;hidden-in.pt: 1 tensors, bit-equal to the base arm's: True, max abs diff 0;entry.pt: 32 tensors, bit-equal to the base arm's: True, max abs diff 0;
+02:59 EST cmp1577.py rc 0
+02:59 EST table rc 0: PASS LINE: FAIL
+02:59 EST post1608 done

@@ -1,0 +1,12 @@
+- CPU dump: `/home/smarton/fasth3/data/t1577/f32-f0/blocks`; device dump: `/home/smarton/fasth3/data/t1608/dev/flashofp32refp/blocks`
+- Complete run on both sides.
+- Block outputs present: device 0-46 (47); CPU, authors' numbers, 0-5, 7-20, 23-49 (47); compared: device 0-46 (47)
+- Block numbers: device block i = authors' block kept[i]; the authors' run drops blocks [6, 21, 22]
+Rule: a block 'jumps' when its video relative L2 is at least 2x the previous block's AND at least 0.01 above it (previous of block 0 = hidden-in).
+Video relL2 per device block, with its growth factor over the block before: 00: 0.01454 (x2.50), 01: 0.01208 (x0.83), 02: 0.01808 (x1.50), 03: 0.02002 (x1.11), 04: 0.02117 (x1.06), 05: 0.02186 (x1.03), 06: 0.02182 (x1.00), 07: 0.02185 (x1.00), 08: 0.02157 (x0.99), 09: 0.02123 (x0.98), 10: 0.02102 (x0.99), 11: 0.02061 (x0.98), 12: 0.02060 (x1.00), 13: 0.02046 (x0.99), 14: 0.02029 (x0.99), 15: 0.02028 (x1.00), 16: 0.02019 (x1.00), 17: 0.02265 (x1.12), 18: 0.02275 (x1.00), 19: 0.02282 (x1.00), 20: 0.02347 (x1.03), 21: 0.02439 (x1.04), 22: 0.02682 (x1.10), 23: 0.02822 (x1.05), 24: 0.03452 (x1.22), 25: 0.03845 (x1.11), 26: 0.04661 (x1.21), 27: 0.06353 (x1.36), 28: 0.08271 (x1.30), 29: 0.10887 (x1.32), 30: 0.13584 (x1.25), 31: 0.16359 (x1.20), 32: 0.18349 (x1.12), 33: 0.20835 (x1.14), 34: 0.22877 (x1.10), 35: 0.25473 (x1.11), 36: 0.27671 (x1.09), 37: 0.30327 (x1.10), 38: 0.31524 (x1.04), 39: 0.32084 (x1.02), 40: 0.30591 (x0.95), 41: 0.26244 (x0.86), 42: 0.24036 (x0.92), 43: 0.23022 (x0.96), 44: 0.21549 (x0.94), 45: 0.18064 (x0.84), 46: 0.13914 (x0.77)
+**No block jumps: even growth**; mean growth factor per block x1.0503 (from block 00 to block 46).
+Video relL2: at entry 0.00581, after block 00 0.01454, after the last compared block (46) 0.13914.
+Audio relL2: at entry 0.00477, after block 00 0.01327, after block 46 0.05872.
+Final v against the CPU's: relL2 0.06250, PCC 0.998076.
+Final va against the CPU's: relL2 0.06230, PCC 0.998209.
+table: /home/smarton/fasth3/tt-metal/tt-project/t1608/blocks-table.md; json: /home/smarton/fasth3/tt-metal/tt-project/t1608/blocks-rows.json

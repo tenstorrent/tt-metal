@@ -1,0 +1,3 @@
+noise.pt: 3 tensors, bit-equal to the base arm's: True, max abs diff 0
+hidden-in.pt: 1 tensors, bit-equal to the base arm's: True, max abs diff 0
+entry.pt: 32 tensors, bit-equal to the base arm's: True, max abs diff 0
