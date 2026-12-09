@@ -1,17 +1,18 @@
 #!/bin/bash
-# t1592, box side (yyz2-d30u08): one decode-only device job as a direct run, after task 1588's job1588.sh (the same
+# t1592, box side (a yyz2 lane; the lane folder is where this file lies, <lane>/in/t1592/): one decode-only device job as a direct run, after task 1588's job1588.sh (the same
 # job.lock, the same holders check, the same environment). There is no broker on this box: the caller holds the shared
 # lock, on blx04:
-#   ttp lock yyz2-d30u08 -- ssh -o BatchMode=yes yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/in/t1592/job1592.sh \
+#   ttp lock yyz2-<lane> -- ssh -o BatchMode=yes yyz2-<lane> /mnt/raid/smarton/fasth3-<lane>/in/t1592/job1592.sh \
 #     run <tag> <budget s, 150..570> <label> <file under tasks/ with T1592_PLAN= and T1592_TREE= lines>
 # No reset, no chip write, no sudo. 570 s at most: the driver stops at its deadline (exit 7 = send it again, the arms
 # done and the caches stay), `timeout` ends it 25 s later, and only this job's own pid is ever signalled.
 set -uo pipefail
 MODE=${1:?run}; JOB=${2:-x}; BUDGET=${3:-570}; LABEL=${4:-dec1592}; MORE=${5:-}
-T=/mnt/raid/smarton/fasth3-d30u08; B=$T/build-f1d42f712847; W=; O=$T/out; I=$T/in/t1592
+T=$(cd "$(dirname "$0")/../.." && pwd); B=$T/build-f1d42f712847; W=; O=$T/out; I=$T/in/t1592
 START=$(date +%s)
 say() { echo "job1592 $(TZ=America/Toronto date '+%H:%M:%S EST'): $*"; }
-[ "$(hostname -s)" = bh-glx-803-d30u08 ] || { echo "job1592: this is $(hostname -s), not yyz2-d30u08"; exit 2; }
+case $T in /mnt/raid/smarton/fasth3-[a-z][0-9][0-9]u[0-9][0-9]) ;; *) echo "job1592: $T is no lane folder"; exit 2 ;; esac
+[ "$(hostname -s)" = bh-glx-803-${T##*-} ] || { echo "job1592: this is $(hostname -s), not the box of $T"; exit 2; }
 holders() {  # read only: a process with a chip open (same account: by open file), or a chip tool by its name
   local d p c
   for d in /proc/[0-9]*; do
@@ -45,6 +46,8 @@ J=$T/jobs/$JOB; ROOT=$O/$LABEL
 mkdir -p $J $ROOT $T/home $T/tmp/job $T/cache/jit $T/cache/dit || exit 3
 exec 9> $T/job.lock
 flock -n 9 || { say "another FastH3 job holds $T/job.lock; nothing opened"; exit 75; }
+N=$(ls /dev/tenstorrent 2> /dev/null | grep -c '^[0-9]')
+[ "$N" = 32 ] || { say "not started: $N of 32 chips in /dev/tenstorrent; nothing opened"; exit 4; }
 H=$(holders)
 if [ -n "$H" ]; then say "not started, the chips are held:"; echo "$H" | head -n 8; exit 75; fi
 DL=$((START + BUDGET - 30))

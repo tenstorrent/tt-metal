@@ -1,13 +1,14 @@
 #!/bin/bash
-# t1592 chain, blx04 side, after task 1588's chain1588.sh. Waits for the lane's READY marker on yyz2-d30u08, then sends
-# the decode job (job1592.sh), each send its own direct run of at most 570 s under `ttp lock yyz2-d30u08` (the lock is
+# t1592 chain, blx04 side, after task 1588's chain1588.sh. Waits for the READY marker of lane $LANE (d30u08, c21u08), then sends
+# the decode job (job1592.sh), each send its own direct run of at most 570 s under `ttp lock yyz2-$LANE` (the lock is
 # free for Quad between sends), again while it stops on time. Then it copies the records and the rule clip's frames
 # back and runs the rows script. It judges nothing and lands nothing.
-# Usage: ttp detach chain1592 --idle-ok "waits on the yyz2-d30u08 lane" -- <this file by its full path>
+# Usage: ttp detach chain1592-c21u08 --idle-ok "waits on the yyz2-c21u08 lane" -- <this file by its full path> c21u08
 set -uo pipefail
-P=/home/smarton/fasth3/tt-metal/tt-project; BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08
-D=/home/smarton/fasth3/data/t1592; L=dec1592; ENVF=t1592.env; OLD=/home/smarton/fasth3/data/t1549/out
-ROWS=/home/smarton/fasth3/private/mystic-ref/decode-1592
+case ${1:-} in [a-z][0-9][0-9]u[0-9][0-9]) LANE=$1; shift ;; esac
+P=/home/smarton/fasth3/tt-metal/tt-project; LANE=${LANE:?d30u08 or c21u08}; BOX=yyz2-$LANE; T=/mnt/raid/smarton/fasth3-$LANE
+D=/home/smarton/fasth3/data/t1592/$LANE; L=dec1592; ENVF=t1592.env; OLD=/home/smarton/fasth3/data/t1549/out
+ROWS=/home/smarton/fasth3/private/mystic-ref/decode-1592/$LANE
 HERE=$(cd "$(dirname "$0")" && pwd)
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
@@ -24,7 +25,7 @@ if [ "${1:-}" = _job ]; then
 fi
 mkdir -p $D/chain $D/out/$L $ROWS
 
-# 1. the lane's READY marker (task 1588 writes it once its proof clip equals the blx04 twin)
+# 1. the lane's READY marker (its lane task writes it once its proof clip equals the blx04 twin)
 i=0
 until $SSH $BOX "test -e $T/READY"; do
   i=$((i + 1)); [ $i -ge 360 ] && { say "CHAIN_FAIL no READY marker on $BOX after 6 h"; exit 3; }
@@ -39,14 +40,14 @@ job() {  # job <tag>: 0 done, 7 stopped on time, 255 ssh lost, else failed
     $P/harness/bin/ttp occupancy $BOX --step test > $D/chain/$tag.occ 2>&1; rc=$?
     [ $rc = 0 ] || [ $rc = 75 ] || { say "$tag: occupancy check rc=$rc: $(tail -n 1 $D/chain/$tag.occ | cut -c1-200)"; return 90; }
     if [ $rc = 0 ]; then
-      $P/harness/bin/ttp lock $BOX -- $HERE/chain1592.sh _job $tag 570 $L $ENVF > $D/chain/$tag.log 2>&1; rc=$?
+      $P/harness/bin/ttp lock $BOX -- $HERE/chain1592.sh $LANE _job $tag 570 $L $ENVF > $D/chain/$tag.log 2>&1; rc=$?
     fi
     [ $rc = 75 ] || break
     n=$((n + 1)); [ $n -ge 36 ] && break
     say "$tag: the box or its lock is busy (75), try $n; again in 5 min"; sleep 300
   done
   say "$tag rc=$rc: $(grep -a . $D/chain/$tag.log | tail -n 1 | cut -c1-220)"
-  $P/harness/bin/ttp progress report result --key "d30-$tag" "yyz2-d30u08 job $tag rc=$rc: $(grep -a . $D/chain/$tag.log | tail -n 1 | cut -c1-160)" > /dev/null 2>&1 || true
+  $P/harness/bin/ttp progress report result --key "$LANE-$tag" "$BOX job $tag rc=$rc: $(grep -a . $D/chain/$tag.log | tail -n 1 | cut -c1-160)" > /dev/null 2>&1 || true
   return $rc
 }
 
@@ -89,7 +90,7 @@ if [ -e $D/out/$L/ref-off.yuv ] && [ -e $D/out/$L/ref-hifi4.yuv ] && [ -e $D/out
   TTP_TASK_ID=1592 $P/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I $HERE/rows1592.py \
     $D/out/$L $ROWS > $D/chain/rows.log 2>&1 || { say "rows: rc=$?: $(tail -n 1 $D/chain/rows.log | cut -c1-200)"; FAIL=${FAIL/0/7}; }
   grep -aE '^(off|hifi4|attn) ' $D/chain/rows.log | cut -c1-200
-  $P/harness/bin/ttp progress report result --key rows1592 "rule-clip rows of served, all-HiFi4 and attention-only: $ROWS/rows/rule-clip-ref.json" > /dev/null 2>&1 || true
+  $P/harness/bin/ttp progress report result --key rows1592-$LANE "rule-clip rows of served, all-HiFi4 and attention-only: $ROWS/rows/rule-clip-ref.json" > /dev/null 2>&1 || true
 fi
 [ "$FAIL" = 0 ] && say "CHAIN_DONE" || say "CHAIN_END with a failure ($FAIL)"
 exit $FAIL
