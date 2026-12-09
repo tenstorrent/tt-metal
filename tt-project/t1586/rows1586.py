@@ -97,6 +97,22 @@ def flicker(path):
     return known[key]
 
 
+def flicker17(fp):
+    """first.py's line for the same clip encoded from its lossless frames as the 12-02 records were (x264 veryfast crf 17)."""
+    yuv = fp.parent / "frames" / (fp.stem + ".yuv")
+    if not yuv.exists():
+        return None
+    (ROOT / "crf17").mkdir(exist_ok=True)
+    out = ROOT / "crf17" / (fp.stem + "-crf17.mp4")
+    if not out.exists():
+        tmp = ROOT / "crf17" / (fp.stem + "-crf17.tmp.mp4")
+        subprocess.run([CPU, "ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", "1344x768",
+                        "-r", "24", "-i", str(yuv), "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
+                        "-an", str(tmp)], check=True, timeout=600)
+        tmp.rename(out)
+    return flicker(out)
+
+
 def look(path):
     """The colour clip and the colour clip over its frame-difference video (x8), under <private>/clips."""
     (PRIV / "clips").mkdir(parents=True, exist_ok=True)
@@ -124,16 +140,20 @@ def gather(m):
         cs = [clip(label, "%s-%s-s%d-arm%s" % (label, d["timed"], s, arm), logs[label]) for s in d["seeds"]]
         cs = [c for c in cs if c]
         fp = ROOT / "out" / label / ("%s-%s-arm%s.mp4" % (label, d["flick"], arm))
-        fl = vid = fj = None
+        fl = vid = fj = fl17 = None
         if fp.exists():
             try:
                 fl, vid = flicker(fp), look(fp)
             except Exception as e:  # the seconds are posted even when a measure fails
                 print("flicker of %s failed: %r" % (fp.name, e), file=sys.stderr)
+            try:
+                fl17 = flicker17(fp)
+            except Exception as e:
+                print("crf 17 flicker of %s failed: %r" % (fp.name, e), file=sys.stderr)
             jp = fp.with_suffix(".json")
             fj = json.loads(jp.read_text()) if jp.exists() else None
         if cs or fl:
-            rows[(label, arm)] = dict(what=what, clips=cs, flick=fl, video=vid, flick_pattern=(fj or {}).get("pattern"),
+            rows[(label, arm)] = dict(what=what, clips=cs, flick=fl, flick17=fl17, video=vid, flick_pattern=(fj or {}).get("pattern"),
                                       flick_noise=(fj or {}).get("noise_sha256") or {},
                                       call=statistics.mean(c["call"] for c in cs) if cs else None)
     return rows
@@ -174,6 +194,14 @@ def arm_text(m, key, row, ref):
                 a, b, "same" if same else "not the same", "passes" if max(a, b) <= PASS else "fails")
         else:
             out += "."
+        f7, r7 = row.get("flick17"), (ref.get("flick17") if ref and ref is not row else None)
+        if f7:
+            out += " Same clip from its lossless frames at x264 veryfast crf 17 (the encode of the 12-02 records): %.2f, %.2f" % (f7["text"], f7["leaves"])
+            if r7 and r7["text"] > 0 and r7["leaves"] > 0:
+                a, b = f7["text"] / r7["text"], f7["leaves"] / r7["leaves"]
+                out += " = %.2fx and %.2fx as served: %s." % (a, b, "passes" if max(a, b) <= PASS else "fails")
+            else:
+                out += "."
     else:
         out += " No flicker clip measured."
     return out
@@ -196,10 +224,6 @@ def main(label):
             lines.append("    colour over difference x8: %s" % row["video"])
     lines += ["", "Beside: sulphur's rows %s s on 12-07 and %.1f s on 12-01; TT Console LightX2V 16-17 s per 10 s start-picture clip; stream target 8.0 s." % (d["now"], d["then"]),
               "Reconcile: encodes + set-up + forwards + denoise other + decode + other = the call's seconds (other is the residue of the call outside every section)."]
-    PRIV.mkdir(parents=True, exist_ok=True)
-    tmp = PRIV / ("SPLIT-%s.txt.tmp" % m)
-    tmp.write_text("\n".join(lines) + "\n")
-    tmp.rename(PRIV / ("SPLIT-%s.txt" % m))
     mine = [(k, r) for k, r in rows.items() if k[0] == label]
     job = next((c["job"] for _, r in mine for c in r["clips"]), "?")
     out = ["ROWS task #1586, blx04 job %s (%s): %s, 10 s 1344x768, ltx-rt tip %s." % (job, label, d["name"], TIP)]
@@ -211,6 +235,18 @@ def main(label):
             if r is not ref and r["call"]:
                 out.append("%s carries %.2f s of the %.1f s between sulphur's 12-07 and 12-01 rows (%s s and %.1f s)." % (
                     r["what"].split(" (")[0].capitalize(), ref["call"] - r["call"], d["gap"], d["now"], d["then"]))
+    if ref and ref.get("flick") and ref.get("flick17"):
+        why = ("Why as served reads %.2f on the sign text against 0.13-0.15 for tt-metal main: the encode, not the model. The same frames read "
+               "%.2f / %.2f encoded as those records were (lossless frames, x264 veryfast crf 17) and %.2f / %.2f in the tree's default export "
+               "(x264 ultrafast crf 20, tonight's clips); same scene and seed, same decoder default (HiFi2 attention, no decoder fidelity "
+               "key), same still-area code in first.py (12-07 added -vsync 0 only). The 0.14-0.18 written first was text clips, not this "
+               "start-picture clip." % (ref["flick"]["text"], ref["flick17"]["text"], ref["flick17"]["leaves"], ref["flick"]["text"], ref["flick"]["leaves"]))
+        out.append(why)
+        lines += ["", why]
+    PRIV.mkdir(parents=True, exist_ok=True)
+    tmp = PRIV / ("SPLIT-%s.txt.tmp" % m)
+    tmp.write_text("\n".join(lines) + "\n")
+    tmp.rename(PRIV / ("SPLIT-%s.txt" % m))
     out.append("Table: %s" % (PRIV / ("SPLIT-%s.txt" % m)))
     print("\n".join(out))
 
