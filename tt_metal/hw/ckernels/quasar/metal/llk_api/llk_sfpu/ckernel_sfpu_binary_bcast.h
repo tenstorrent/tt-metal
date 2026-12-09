@@ -756,5 +756,49 @@ inline void _calculate_sfpu_normalize_bcast_scalar_full_tile_(
     }
 }
 
+// ============================================================================
+// Pre-broadcast column-fill and normalisation stubs (unsupported on Quasar)
+// ============================================================================
+//
+// The pre-broadcast column-fill and fused normalisation helpers (sfpu_bcast_col_fill and
+// sfpu_*normalize_prebcast_col*) are not ported to Quasar. The Compute API keeps their entry
+// points on every arch; a kernel that calls one fails to build.
+[[gnu::error("sfpu_*normalize_prebcast_col* is not supported on Quasar")]] void
+sfpu_normalize_prebcast_col_is_not_supported_on_quasar();
+
+template <bool NEGATE = false>
+inline void _calculate_sfpu_bcast_col_fill_(
+    [[maybe_unused]] const std::uint32_t dst_index_col,
+    [[maybe_unused]] const std::uint32_t unused_in1,
+    [[maybe_unused]] const std::uint32_t unused_out) {
+    sfpu_normalize_prebcast_col_is_not_supported_on_quasar();
+}
+
+inline void _calculate_sfpu_normalize_prebcast_col_full_tile_(
+    [[maybe_unused]] const std::uint32_t dst_index_data,
+    [[maybe_unused]] const std::uint32_t dst_index_neg_mean,
+    [[maybe_unused]] const std::uint32_t dst_index_out,
+    [[maybe_unused]] const std::uint32_t dst_index_inv_std) {
+    sfpu_normalize_prebcast_col_is_not_supported_on_quasar();
+}
+
+inline void _calculate_sfpu_normalize_prebcast_col_two_tiles_(
+    [[maybe_unused]] const std::uint32_t dst_index_data,
+    [[maybe_unused]] const std::uint32_t dst_index_second_data,
+    [[maybe_unused]] const std::uint32_t dst_index_out,
+    [[maybe_unused]] const std::uint32_t dst_index_neg_mean,
+    [[maybe_unused]] const std::uint32_t dst_index_inv_std) {
+    sfpu_normalize_prebcast_col_is_not_supported_on_quasar();
+}
+
+inline void _calculate_sfpu_residual_normalize_prebcast_col_full_tile_(
+    [[maybe_unused]] const std::uint32_t dst_index_data,
+    [[maybe_unused]] const std::uint32_t dst_index_residual,
+    [[maybe_unused]] const std::uint32_t dst_index_out,
+    [[maybe_unused]] const std::uint32_t dst_index_neg_mean,
+    [[maybe_unused]] const std::uint32_t dst_index_inv_std) {
+    sfpu_normalize_prebcast_col_is_not_supported_on_quasar();
+}
+
 }  // namespace sfpu
 }  // namespace ckernel
