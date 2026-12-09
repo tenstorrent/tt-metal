@@ -665,9 +665,6 @@ void kernel_main() {
                             // head-streaming / KC==1 fallback (all heads -> one plane; G==1 only).
                             accumulate_row_streaming(q_row, slot_base);
                         }
-                        // The mask copy unpacks bf16 through srcA, still set to cb_qk's format by the mul phase.
-                        // No-op with bf16 DEST (cb_qk bf16); with fp32 DEST cb_qk is Float32.
-                        reconfig_data_format_srca(cb_qk, cb_mask);
 
                         if constexpr (fused_ring_enabled) {
                             stamp_masked_shard_major(

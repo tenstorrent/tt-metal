@@ -306,8 +306,8 @@ ProgramDescriptor build_ring_program_descriptor(
             make_meta_cb(cb_meta_slot);
         }
     }
-    // Every CB above lives on the compute rectangle. fp32 DEST doubles cb_qk (KC * heads tiles) and cb_acc_strip,
-    // so a k_chunk_size tuned for bf16 DEST can overflow L1; name the knob here rather than at program build.
+    // Every CB above lives on the compute rectangle, and cb_qk grows with k_chunk_size (KC * heads tiles): a too-large
+    // k_chunk_size overflows L1, so name the knob here rather than at program build.
     {
         uint64_t cb_bytes = 0;
         for (const auto& cb : desc.cbs) {
