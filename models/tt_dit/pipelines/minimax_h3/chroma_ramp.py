@@ -85,7 +85,10 @@ class ChromaRampTrim:
     def _measure(self, frames: np.ndarray) -> list[np.ndarray | None]:
         """The lookup table of each of frames 0-8 from the clip's first hand-out, none for a clip that stays as
         decoded. A table maps (dither level, chroma value) to the scaled value: the scaling leaves fractions, and
-        a 4x4 ordered dither rounds them without banding the flat areas."""
+        a 4x4 ordered dither rounds them without banding the flat areas. Every second pixel of its order, from
+        each of the four starts, holds levels that average what all sixteen do, and so does every 2x2 block: a
+        reader that samples the chroma at stride 2, as the server's export colour hold does, reads the mean of the
+        whole plane."""
         magnitudes = [_magnitude(frame, self._height) for frame in frames[: _RAMP + 1]]
         if len(magnitudes) <= _RAMP or not all(magnitudes):
             self._log(f"chroma ramp trim: no ramp to measure in the first {len(frames)} frames; as decoded")
@@ -115,11 +118,10 @@ class ChromaRampTrim:
                 gains = [gains[0], *(max(gain, floor) for gain, floor in zip(gains[1:], floors))]
         if all(gain == 1 for gain in gains):
             return []
-        bayer = np.array([[0, 2], [3, 1]])
-        bayer = np.block([[4 * bayer, 4 * bayer + 2], [4 * bayer + 3, 4 * bayer + 1]])
+        order = np.array([[0, 13, 10, 7], [11, 6, 1, 12], [5, 8, 15, 2], [14, 3, 4, 9]])
         levels = (np.arange(16, dtype=np.float32) + 0.5) / 16
         rows, columns = self._height // 2, frames.shape[-1] // 2
-        tiled = np.tile(bayer, (rows // 4 + 1, columns // 4 + 1))
+        tiled = np.tile(order, (rows // 4 + 1, columns // 4 + 1))
         self._dither = (tiled[:rows, :columns].astype(np.intp) << 8).reshape(-1)
         values = np.arange(256, dtype=np.float32) - 128
         return [

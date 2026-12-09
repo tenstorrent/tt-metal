@@ -377,3 +377,21 @@ def test_a_listed_two_pass_start_picture_clip_is_held_at_the_colour_of_its_first
     monkeypatch.setenv(CHROMA_RAMP_TRIM_ENV, "0")
     video, handed, own, logs = render(rising, picture=picture)
     assert own and not logs and np.array_equal(video, rising) and np.array_equal(handed, rising)
+
+
+def test_a_trimmed_frame_has_the_mean_chroma_of_all_its_pixels_at_every_second_pixel():
+    """The trim's dither rounds each of the four every-second-pixel subsets of a chroma plane to the mean of the
+    whole plane, within 0.05 code values, where the four hold the same values as decoded: the server's export
+    colour hold reads the chroma at stride 2 and shifts every pixel by what it reads."""
+    rng = np.random.default_rng(0)
+    plane = rng.integers(-60, 61, (192, 336)).repeat(2, axis=0).repeat(2, axis=1).reshape(192, 1344)
+    clip = np.full((9, 1152, 1344), 128, dtype=np.uint8)
+    for at in range(9):
+        clip[at, 768:] = np.rint(128 + (1 + at / 160) * np.tile(plane, (2, 1)))
+    decoded = clip[8, 768:].copy()
+    chroma_ramp.ChromaRampTrim(768, None, lambda line: None)(clip)
+    assert (clip[8, 768:] != decoded).any()
+    for trimmed in np.split(clip[8, 768:].astype(np.float32), 2):
+        trimmed = trimmed.reshape(384, 672)
+        for down, across in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            assert abs(trimmed[down::2, across::2].mean() - trimmed.mean()) < 0.05, (down, across)
