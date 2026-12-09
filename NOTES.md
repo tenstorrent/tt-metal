@@ -160,3 +160,7 @@ o569 progress and receipt, result.json.
 - Both commits are on origin/ltx-rt (pushed 20:28 EST): square 6dc7eb2719db06193e250ed63b50e4e45cf16a46, 15 s 1344x768 7a06b31c9dfe1998a325bf1a1427c528b723712c. `land1552` ended rc 0; the two "landed:" notes went out; the two notes to sulphur are queued (outbox numbers 6 and 7, ids b13ded191b94a049 and 1247200e153429c9); the page's landing lines are filled.
 - `tt-project/t1552/finish1552.py <result.json>` checks the landing and writes the hand-off from message.md.
 - Exact next step: `bin/fasth3-notes-paths-check`, `tp-commit --check`, `python tt-project/t1552/finish1552.py $TTP_RUN_DIR/result.json`, `ttp obligation receipt o569`.
+
+## State at 20:40 EST (12-08): send-back 1 of the hand-off check answered
+
+The de-slop scan of the task branch named 9 duplicate helper names and 17 incident-style comment lines in the drivers under tt-project/t1552/. Both are fixed (rescan: 0). The magic numbers, long functions and one global stay; finish1552.py's `SLOP_LEFT` says why. Next step: `python tt-project/t1552/finish1552.py "$TTP_RUN_DIR/result.json"`, then stop.

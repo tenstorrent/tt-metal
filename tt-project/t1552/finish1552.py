@@ -23,6 +23,17 @@ SUBJECTS = (
     "minimax_h3: ErosMax's colour trims cover the 15 s 1344x768 two-pass start-picture clip",
 )
 
+SLOP_LEFT = (
+    "De-slop scan of the task branch (ttp slop --diff 84df873aec96..HEAD), after the hand-off check's send-back: "
+    "fixed: the 9 duplicate-named helpers in the drivers under tt-project/t1552/ have names of their own, and the "
+    "17 comment lines that named a host, a task id or an incident now state the rule; the rescan counts 0 of "
+    "both. Left, with the reason: magic +274 and magic timing +9 are the frames, sizes, seeds, bands and the "
+    "600 s job limit of the measured shapes, written where each measure uses them in one-off measurement and "
+    "device-job drivers; long functions +4 (longest 361 lines) and globals +1 are in drive_t1552.py, the as-run "
+    "driver of job 290, kept as it ran so the job's record matches its script. None of it reaches ltx-rt "
+    "(no_push: the branch holds only notes and drivers); the landed 11-line diff scanned clean."
+)
+
 
 def stop(why):
     print("finish1552: " + why)
@@ -179,8 +190,9 @@ def main():
             "diff); it did not check the measured chroma numbers and read the test rather than ran it. ttp slop on "
             "the diff: nothing counted. Not checked on a device: 15 s and square clips on the exact landed hashes "
             "after the rebase (the rebase brought in only the three unrelated commits). tp-commit --check and the "
-            "notes paths check were run before this file was written."
+            "notes paths check were run before this file was written. " + SLOP_LEFT
         ),
+        "slop_left": SLOP_LEFT,
         "context_gaps": [],
         "followups": [],
     }
