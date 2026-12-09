@@ -307,3 +307,26 @@ Tables at the tip (ltx-rt ba296b215de6, blx04 jobs 366 and 371, one box): /home/
    `ttp push --detach --land`, `ttp note "landed: <full sha> ..."`, `bin/fasth3-gap-row`, the note to sulphur,
    `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt`, `ttp obligation receipt o569`.
 4. Else: no landing; the rows and pairs (tip1574/pairs1574/) are with the coordinator.
+
+## Run 6068, state at 02:05 EST 12-09 (the continue hop)
+
+- Coordinator update 01:58 EST: land the text rung now under the standing rule of message id 3135 (a small
+  commit a revert undoes; the per-seed background line 1.12 / 0.83 / 1.13 against 1.10 is told as a miss, not
+  rewritten). After the landing: the spread arm and VBench at the tip; a miss on either gets a revert commit and
+  a `ROWS` line. First keyframe 75776 stays out.
+- Land head: t1574-land rebased on origin/ltx-rt deb2f7ef46dd, commit 6922546cce577d660645746e0c2615bc3dc90017
+  (same tree as 3c5050e69e21; message amended with the tip numbers and the background miss). 38 CPU tests pass
+  ($TTP_RUN_DIR/out/clip-1.log); the new test fails on the base pipeline file (`-k test_a_ladder_gains`:
+  "At index 19 diff: 76800 != 73728"). Review lane (opus, tt-ponytail-review): pass, no block or should-fix.
+  Its note: the rung matters only on the bucket ladder (MINIMAX_H3_DYNAMIC_LENGTH=0, what our jobs and serving run).
+- `ttp push --land` is refused without a passed review record; plain `ttp push` needs `ttp checks` passed on the
+  commit. `ttp checks --target origin/ltx-rt --detach` started 02:00 EST from t1574-land:
+  probe `ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/6068`. Then in t1574-land:
+  `ttp push --detach`.
+- Spread arm `flashld-s1574b2` ran on blx04 as job 377 at 01:49 EST (bytes 4 of 4 SAME). Stage B (post1574b,
+  pid 1070828) measures its pairs, then the verdict; marker tip1574/STAGE-B.done.
+- VBench at the tip, 6 clips scored on yyz2-c31u02 through fasth3-score (tip1574/vb1574/*.log), OFF b21574 against
+  ON x1574t, three-seed means: subject_consistency 0.8728 / 0.8696 (ON 0.0032 under), background_consistency
+  0.9136 / 0.9143, imaging_quality 0.6824 / 0.6919. Per seed subject: 0.8406/0.8396, 0.9168/0.9171, 0.8611/0.8520.
+  The subject line is read against the spread once DENSE2's clips are scored.
+- `fasth3-gap-row`: its 12 rows are the Sol 8-forward table's (none is Flash's, none owned by 1574): not run.
