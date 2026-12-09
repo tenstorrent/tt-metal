@@ -26,7 +26,8 @@ using AtenPoolResult = std::variant<Tensor, std::tuple<Tensor, Tensor>>;
 //   output_size                                         adaptive modes
 //   return_indices                                      max modes: also return torch's int32 flat indices
 //   memory_config                                       output placement (default DRAM interleaved)
-//   output_tensors                                      preallocated outputs, in return order
+//   output_tensor                                       preallocated values output
+//   output_tensors                                      preallocated outputs, in return order (not with output_tensor)
 //
 // Throws std::invalid_argument (ValueError) for malformed arguments, UnsupportedAxisValue for a non-TILE x and
 // FootprintDoesNotFit when one output tile's footprint does not fit L1.
@@ -43,6 +44,7 @@ AtenPoolResult aten_pool(
     const std::optional<std::vector<int64_t>>& output_size = std::nullopt,
     bool return_indices = false,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
+    const std::optional<Tensor>& output_tensor = std::nullopt,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors = std::nullopt);
 
 }  // namespace ttnn

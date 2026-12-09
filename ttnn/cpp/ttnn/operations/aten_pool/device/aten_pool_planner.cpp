@@ -15,6 +15,7 @@
 #include <fmt/format.h>
 
 #include <tt-metalium/constants.hpp>
+#include <tt-metalium/math.hpp>
 #include <tt_stl/indestructible.hpp>
 
 // The Python planner of aten_pool_program_descriptor.py, branch for branch, in int64 arithmetic with Python's
@@ -50,7 +51,6 @@ int64_t floordiv(int64_t a, int64_t b) {
     const int64_t q = a / b;
     return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
 }
-int64_t cdiv(int64_t a, int64_t b) { return -floordiv(-a, b); }
 
 int64_t largest_divisor_le(int64_t n, int64_t cap) {
     for (int64_t d = std::min(n, cap); d >= 1; --d) {
@@ -91,7 +91,7 @@ struct Footprint {
 };
 
 int64_t adaptive_start(int64_t i, int64_t n, int64_t o) { return floordiv(i * n, o); }
-int64_t adaptive_end(int64_t i, int64_t n, int64_t o) { return cdiv((i + 1) * n, o); }
+int64_t adaptive_end(int64_t i, int64_t n, int64_t o) { return tt::div_up((i + 1) * n, o); }
 
 int64_t out_size(int64_t n, int64_t k, int64_t s, int64_t p, int64_t d, bool ceil_mode) {
     int64_t o = floordiv(n + 2 * p - d * (k - 1) - 1 + (ceil_mode ? s - 1 : 0), s) + 1;
@@ -179,31 +179,31 @@ bool reads_identity_rows(const AxisGeom& g) { return g.p > 0 || (g.o - 1) * g.s 
 bool axis_reads_identity(const AxisGeom& g) { return g.ragged || reads_identity_rows(g); }
 
 Footprint ragged_footprint(int64_t n, int64_t o, int64_t k, int64_t block_out_tiles) {
-    const int64_t out_tiles = cdiv(o, kTile);
+    const int64_t out_tiles = tt::div_up(o, kTile);
     int64_t max_in = 1;
     std::optional<int64_t> min_in;
     int64_t max_rows = 0;
-    for (int64_t blk = 0; blk < cdiv(out_tiles, block_out_tiles); ++blk) {
+    for (int64_t blk = 0; blk < tt::div_up(out_tiles, block_out_tiles); ++blk) {
         const int64_t i0 = kTile * blk * block_out_tiles;
         const int64_t i1 = std::min(i0 + kTile * block_out_tiles, o);
         const int64_t first = floordiv(adaptive_start(i0, n, o), kTile);
         const int64_t last = floordiv(adaptive_end(i1 - 1, n, o) - 1, kTile);
         max_in = std::max(max_in, last - first + 1);
         min_in = min_in.has_value() ? std::min(*min_in, last - first + 1) : last - first + 1;
-        const int64_t tiles_valid = cdiv(i1 - i0, kTile);
+        const int64_t tiles_valid = tt::div_up(i1 - i0, kTile);
         const int64_t m_last = i1 - i0 - kTile * (tiles_valid - 1);
         max_rows = std::max(max_rows, (tiles_valid - 1) * kTile * k + (k - 1) * m_last + kTile);
     }
-    return {max_in, 0, 1, min_in == max_in, cdiv(max_rows, kTile)};
+    return {max_in, 0, 1, min_in == max_in, tt::div_up(max_rows, kTile)};
 }
 
 Footprint axis_footprint(const AxisGeom& g, int64_t block_out_tiles) {
-    const int64_t out_tiles = cdiv(g.o, kTile);
-    const int64_t pre = cdiv(g.p, kTile);
+    const int64_t out_tiles = tt::div_up(g.o, kTile);
+    const int64_t pre = tt::div_up(g.p, kTile);
     int64_t max_in = 1;
     std::optional<int64_t> min_in;
     int64_t max_rows = 0;
-    for (int64_t blk = 0; blk < cdiv(out_tiles, block_out_tiles); ++blk) {
+    for (int64_t blk = 0; blk < tt::div_up(out_tiles, block_out_tiles); ++blk) {
         const int64_t i0 = kTile * blk * block_out_tiles;
         const int64_t i1 = std::min(i0 + kTile * block_out_tiles, g.o);
         const int64_t lo = std::max(i0 * g.s - g.p, int64_t{0});
@@ -212,12 +212,12 @@ Footprint axis_footprint(const AxisGeom& g, int64_t block_out_tiles) {
         const int64_t last = std::max(floordiv(hi, kTile), first);
         max_in = std::max(max_in, last - first + 1);
         min_in = min_in.has_value() ? std::min(*min_in, last - first + 1) : last - first + 1;
-        const int64_t tiles_valid = cdiv(i1 - i0, kTile);
+        const int64_t tiles_valid = tt::div_up(i1 - i0, kTile);
         const int64_t r_max =
             pre * kTile + (i0 + kTile * tiles_valid - 1) * g.s - g.p + (g.k - 1) * g.d - kTile * first;
         max_rows = std::max(max_rows, r_max + 1);
     }
-    const int64_t post = std::max(int64_t{0}, cdiv(max_rows, kTile) - pre - max_in);
+    const int64_t post = std::max(int64_t{0}, tt::div_up(max_rows, kTile) - pre - max_in);
     return {max_in, pre, post, min_in == max_in, 0};
 }
 
@@ -231,7 +231,7 @@ Footprint footprint(const AxisGeom& g, int64_t block_out_tiles) {
 // Python _axis_blocks: the footprint input tiles of every block along one axis.
 std::vector<int64_t> axis_block_in_tiles(const AxisGeom& g, int64_t block_out_tiles) {
     std::vector<int64_t> out;
-    for (int64_t blk = 0; blk < cdiv(cdiv(g.o, kTile), block_out_tiles); ++blk) {
+    for (int64_t blk = 0; blk < tt::div_up(tt::div_up(g.o, kTile), block_out_tiles); ++blk) {
         const int64_t i0 = kTile * blk * block_out_tiles;
         const int64_t i1 = std::min(i0 + kTile * block_out_tiles, g.o);
         int64_t first = 0;
@@ -252,7 +252,7 @@ bool free_cut(const AxisGeom& g, int64_t block_out_tiles) {
     if (axis_reads_identity(g)) {
         return false;
     }
-    const int64_t whole = axis_block_in_tiles(g, cdiv(g.o, kTile))[0];
+    const int64_t whole = axis_block_in_tiles(g, tt::div_up(g.o, kTile))[0];
     int64_t sum = 0;
     for (const int64_t t : axis_block_in_tiles(g, block_out_tiles)) {
         sum += t;
@@ -335,7 +335,7 @@ BlockPlan make_plan(
     } else {
         const int64_t alias_unit = std::max(tb_cols, tb_wpool);
         const int64_t alias_bytes =
-            cdiv(std::max(cols_rm_pages * tb_cols, wpool_rm_pages * tb_wpool), alias_unit) * alias_unit;
+            tt::round_up(std::max(cols_rm_pages * tb_cols, wpool_rm_pages * tb_wpool), alias_unit);
         plan.alias_pages = alias_bytes / tb_cols;
         plan.alias_pages_wpool = alias_bytes / tb_wpool;
         plan.alias_bytes = alias_bytes;
@@ -344,7 +344,7 @@ BlockPlan make_plan(
     plan.wpool_rm_pages = wpool_rm_pages;
     const int64_t rows_target = std::max(
         int64_t{1},
-        std::min(cdiv(kReadBatchTiles, fw.block_in_tiles), kReadsPerTransactionId / (fw.block_in_tiles + 1)));
+        std::min(tt::div_up(kReadBatchTiles, fw.block_in_tiles), kReadsPerTransactionId / (fw.block_in_tiles + 1)));
     plan.in_rows_per_batch = largest_divisor_le(fh.block_in_tiles, rows_target);
     plan.in_rows_in_flight = kInBatchesInFlight * plan.in_rows_per_batch;
     plan.in_tiles_pages = plan.in_rows_in_flight * fw.block_in_tiles;
@@ -375,7 +375,7 @@ BlockPlan make_plan(
         }
     }
     plan.total_bytes = total;
-    plan.num_units = cdiv(planes, block_out_planes) * cdiv(out_ht, bh) * cdiv(out_wt, bw);
+    plan.num_units = tt::div_up(planes, block_out_planes) * tt::div_up(out_ht, bh) * tt::div_up(out_wt, bw);
     return plan;
 }
 
@@ -470,8 +470,8 @@ AtenPoolPlan solve(const PlanKey& key) {
     const int64_t W = key.x_shape.back();
     const int64_t OH = out_shape[out_shape.size() - 2];
     const int64_t OW = out_shape.back();
-    const int64_t out_ht = cdiv(OH, kTile);
-    const int64_t out_wt = cdiv(OW, kTile);
+    const int64_t out_ht = tt::div_up(OH, kTile);
+    const int64_t out_wt = tt::div_up(OW, kTile);
     const AxisGeom& geom_h = axes[axes.size() - 2];
     const AxisGeom& geom_w = axes.back();
     std::optional<DepthFold> depth;
@@ -557,10 +557,10 @@ AtenPoolPlan solve(const PlanKey& key) {
         gw_slot_rows = std::max(kGwMinSlotRows, first_fit);
         TT_FATAL(gw_slot_rows == 4 || gw_slot_rows == 8 || gw_slot_rows == kGwFace, "{}", gw_slot_rows);
         // The most planes a core owns under split_work_to_cores (group 1's count).
-        const int64_t per_core_max = cdiv(num_units, std::min(num_units, num_grid_cores));
+        const int64_t per_core_max = tt::div_up(num_units, std::min(num_units, num_grid_cores));
         gw_out_slots = std::max(int64_t{1}, std::min(kGwOutSlots, per_core_max));
-        const int64_t head_bytes = cdiv(kTile / 2 * tb_out / kTileHw, 64) * 64;
-        gw_staged = 1 + cdiv(gw_out_slots * head_bytes, tb_out);  // GW_ZERO_FIRST
+        const int64_t head_bytes = tt::round_up(kTile / 2 * tb_out / kTileHw, int64_t{64});
+        gw_staged = 1 + tt::div_up(gw_out_slots * head_bytes, tb_out);  // GW_ZERO_FIRST
         gw_zero_body = gw_reader_body_stride(tb_out) > 0;
     }
 
@@ -743,6 +743,10 @@ AtenPoolPlan solve(const PlanKey& key) {
 }
 
 }  // namespace planner_detail
+
+int64_t pooled_size(int64_t n, int64_t k, int64_t s, int64_t p, int64_t d, bool ceil_mode) {
+    return planner_detail::out_size(n, k, s, p, d, ceil_mode);
+}
 
 std::vector<uint32_t> pool_output_shape(const std::vector<uint32_t>& x_shape, const AtenPoolParams& attrs) {
     const std::vector<int64_t> shape = planner_detail::output_shape_i64(

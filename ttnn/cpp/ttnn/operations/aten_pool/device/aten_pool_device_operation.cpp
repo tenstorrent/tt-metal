@@ -50,28 +50,34 @@ void check_output_spec(const Tensor& given, const TensorSpec& expected, const ch
     TT_FATAL(given.tensor_spec() == expected, "aten_pool: output_tensor {} tile differs from the op's output", name);
 }
 
-// In place is refused: other cores read the input tiles of overlapping windows after a core has written its
-// output tiles. Compares per-bank address ranges, so a view of x is caught too.
-void check_no_alias(const Tensor& x, const Tensor& out) {
-    TT_FATAL(out.device() == x.device(), "aten_pool: output_tensor must be on x's device");
-    const Buffer* xb = x.buffer();
-    const Buffer* ob = out.buffer();
-    if (xb->buffer_type() != ob->buffer_type()) {
-        return;
+// a and b share memory: the same buffer type and overlapping per-bank address ranges, so a view is caught too.
+bool shares_memory(const Tensor& a, const Tensor& b) {
+    const Buffer* ab = a.buffer();
+    const Buffer* bb = b.buffer();
+    if (ab->buffer_type() != bb->buffer_type()) {
+        return false;
     }
-    const uint64_t x_lo = xb->address();
-    const uint64_t x_hi = x_lo + xb->aligned_size_per_bank();
-    const uint64_t o_lo = ob->address();
-    const uint64_t o_hi = o_lo + ob->aligned_size_per_bank();
-    TT_FATAL(o_hi <= x_lo || x_hi <= o_lo, "aten_pool: output_tensor must not share memory with x (no in place)");
+    const uint64_t a_lo = ab->address();  // smuggled-rta-ok: compared for the alias refusals, never a kernel arg
+    const uint64_t a_hi = a_lo + ab->aligned_size_per_bank();
+    const uint64_t b_lo = bb->address();  // smuggled-rta-ok: compared for the alias refusals, never a kernel arg
+    const uint64_t b_hi = b_lo + bb->aligned_size_per_bank();
+    return a_lo < b_hi && b_lo < a_hi;
 }
 
+// In place is refused: other cores read the input tiles of overlapping windows after a core has written its
+// output tiles. The values and the indices outputs are written by different kernels, so they must not overlap either.
 void check_placement(const AtenPoolInputs& t) {
-    if (t.output.has_value()) {
-        check_no_alias(t.input, *t.output);
+    for (const std::optional<Tensor>* out : {&t.output, &t.output_indices}) {
+        if (out->has_value()) {
+            TT_FATAL((*out)->device() == t.input.device(), "aten_pool: output_tensor must be on x's device");
+            TT_FATAL(
+                !shares_memory(t.input, **out), "aten_pool: output_tensor must not share memory with x (no in place)");
+        }
     }
-    if (t.output_indices.has_value()) {
-        check_no_alias(t.input, *t.output_indices);
+    if (t.output.has_value() && t.output_indices.has_value()) {
+        TT_FATAL(
+            !shares_memory(*t.output, *t.output_indices),
+            "aten_pool: output_tensors must not share memory with each other (values and indices)");
     }
 }
 
