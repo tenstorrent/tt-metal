@@ -99,8 +99,12 @@ struct RunWalker {
     uint32_t k;
     uint32_t i;
 
-    uint32_t addr() const { return get_common_arg_val<uint32_t>(tile_runs_arg::TABLE + TABLE_STRIDE * k); }
-    uint32_t run() const { return get_common_arg_val<uint32_t>(tile_runs_arg::TABLE + TABLE_STRIDE * k + 1); }
+    uint32_t addr() const {
+        return get_common_arg_val<uint32_t>(tile_runs_arg::TABLE + TABLE_STRIDE * k + run_record::INPUT_ADDR);
+    }
+    uint32_t run() const {
+        return get_common_arg_val<uint32_t>(tile_runs_arg::TABLE + TABLE_STRIDE * k + run_record::RUN_PAGES);
+    }
 
     // Positioned at output page `start` = g·run_out + prefix_k + i.
     static RunWalker from_start(uint32_t start) {
