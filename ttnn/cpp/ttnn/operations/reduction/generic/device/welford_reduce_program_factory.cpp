@@ -111,6 +111,26 @@ WelfordReducePlan WelfordReduceDeviceOperation::WelfordReduceProgramFactory::sel
     // hash, so the streaming and replay programmes remain distinct cache entries as the available L1 span changes.
     const auto usable_l1 = ttnn::operations::core::usable_program_l1_capacity(tensor_arg.device());
     plan.use_l1_replay = replay_tiles >= replay_min_tiles && footprint < usable_l1;
+    if (arch == tt::ARCH::BLACKHOLE && plan.reduce_w && plan.input_format == DataFormat::Float32 &&
+        plan.output_format == DataFormat::Float32 && plan.fp32_dest_acc_en && plan.tile_width == 32 &&
+        plan.tile_height == 32 && plan.W == plan.W_padded && !operation_attributes.sub_core_grids) {
+        const auto grid = tensor_arg.device()->compute_with_storage_grid_size();
+        // Split each output only when enough cores are idle to give every shard a full-width tile range.
+        for (auto shards : {8u, 4u}) {
+            // At higher grid occupancy the gather cost moves the crossover to wider rows.
+            const uint32_t min_tiles = plan.num_work_units <= 4 ? 16 : (shards == 8 ? 32 : 64);
+            if (plan.Wt < min_tiles || grid.x * grid.y / plan.num_work_units < shards || plan.Wt % shards != 0) {
+                continue;
+            }
+            // Replayed input plus a common anchor, two local state tiles, the gathered pairs and the output.
+            const auto pages = static_cast<std::uint64_t>(plan.Wt / shards) + 1 + 2 + 2 * shards + 1;
+            if (pages * plan.input_tile_size < usable_l1) {
+                plan.width_shards = shards;
+                plan.use_l1_replay = true;
+                break;
+            }
+        }
+    }
     return plan;
 }
 
@@ -125,6 +145,9 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
     const auto& input = tensor_arg.mesh_tensor();
     const auto& output = tensor_return_value.mesh_tensor();
     const auto plan = select_plan(operation_attributes, tensor_arg);
+    if (plan.width_shards > 1) {
+        return create_parallel_width_program(plan, operation_attributes, tensor_arg, tensor_return_value);
+    }
     const auto W = plan.W;
     const auto H = plan.H;
     const auto Wt = plan.Wt;
@@ -761,7 +784,7 @@ tt::tt_metal::ProgramRunArgs WelfordReduceDeviceOperation::WelfordReduceProgramF
     params.kernel_run_args.push_back(
         KernelRunArgs{.kernel = COMPUTE_G1, .common_runtime_arg_values = compute_common_args});
     const auto plan = select_plan(operation_attributes, tensor_arg);
-    if (!plan.core_group_2.ranges().empty()) {
+    if (plan.width_shards == 1 && !plan.core_group_2.ranges().empty()) {
         params.kernel_run_args.push_back(
             KernelRunArgs{.kernel = COMPUTE_G2, .common_runtime_arg_values = compute_common_args});
     }
