@@ -1,0 +1,102 @@
+RUN-1656: the device job drivers of task 1656 (Flash factored weights), how to launch them and where things land.
+Nothing here was run on a device when this was written. All lines are run from the task worktree:
+  cd /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1656
+
+LAUNCH LINES (one chain a lane at a time; a second one on the same lane is refused at once)
+  # 0. dry run: no ssh, no lock, no job; prints each stage's arms, plan and env files and runs the local checks
+  DRY1656=1 T1656_ROOT=/tmp/t1656/dry BOX1656=yyz2-c21u08 ARM1656=ff1 tt-project/t1656/chain1656.sh s c1 c2 c3 e1 e2 a1 a2 pic
+  # 1. op-level spike (no clip)                                    -> post/SPIKE.txt
+  BOX1656=yyz2-c21u08 ttp detach s1656 --idle-ok "waits on the lane lock" -- tt-project/t1656/chain1656.sh s
+  # 2. first + last, base+fac, wide+ff1, qkv, then the picture rows -> post/SEC-c1.txt SEC-c2.txt SEC-c3.txt TWIN.txt
+  BOX1656=yyz2-c21u08 ttp detach c1656 --idle-ok "waits on the lane lock" -- tt-project/t1656/chain1656.sh c1 c2 c3 pic
+  # 3. twin check on the other lane (base, warm clip + seed 44)     -> post/SEC-t.txt, post/TWIN.txt
+  BOX1656=yyz2-d30u08 ttp detach t1656 --idle-ok "waits on the lane lock" -- tt-project/t1656/chain1656.sh t
+  # 4. step 3, six seeds an arm: base + ARM1656 in one job; e = first + last, a = text scene mo
+  BOX1656=yyz2-c21u08 ARM1656=ff1 ttp detach e1656 --idle-ok "waits on the lane lock" -- tt-project/t1656/chain1656.sh e1 e2 a1 a2 pic
+  #    a second arm (its base is rendered again in its own jobs, label fl1656e2-base / fl1656a2-base):
+  BOX1656=yyz2-c21u08 ARM1656=fac ttp detach e1656b --idle-ok "waits on the lane lock" -- tt-project/t1656/chain1656.sh e3 e4 a3 a4 pic
+Stages: s | c1 (base fac) | c2 (wide ff1) | c3 (qkv) | t (base, other lane) | e1 e2 e3 e4 | a1 a2 a3 a4 | pic.
+Stage 1/3 of a cell = seeds 44 42 43, stage 2/4 = seeds 46 47 48, each job with its own warm clip; both fill the same
+labels. Stages run in the order given; a stage that fails ends the chain (CHAIN_FAIL), so `s` is best launched alone.
+
+ARMS (keys read at model load; each arm is its own process and model load inside the job)
+  base  no key                           fac   MINIMAX_H3_FLASH_FACTORED=1
+  wide  MINIMAX_H3_FLASH_FACTORED=1 MINIMAX_H3_FLASH_FACTORED_WIDE=1
+  ff1   MINIMAX_H3_FLASH_FACTORED=ff1    qkv   MINIMAX_H3_FLASH_FACTORED=to_qkv
+Every arm also gets T1588_BUILD=1: a weight leaf that is missing is built in the job (about 160 s more, 32 GB in the
+lane's cache/dit) instead of refused.
+
+WHAT IS STAGED
+The Python comes from a COMMIT of the code worktree X=/home/smarton/fasth3/data/t1656/exp: its HEAD, or SHA1656=<commit>.
+Uncommitted edits in X are never staged; with them present the chain refuses (DIRTY_OK1656=1 runs HEAD as it is).
+The commit lands on the lane as t1656/tree-<12 hex> = a copy of the lane's tree-a29b7b89691c brought to the commit by
+checksum (models tests tt_py_test_utils_common conftest.py pytest.ini), 1-2 min under the lane's lock, once a commit
+and lane. The lane's build-a29b7b89691c is used as it is: the chain refuses a commit that changes a file outside those
+paths (BUILD_OK1656=1 overrides). Checked when written: `git diff --stat a29b7b89691c origin/ltx-rt -- . ':!models'
+':!tt-project'` is empty. The commit is printed in every job line and is in every clip record (`tree`,
+`overlay_commit`); the files it changes against the lane's tree are listed in chain/OVERLAY-<12 hex>.txt.
+A label keeps one code state: a label with clips of another commit's tree is refused with the way out printed.
+Stage t alone takes the commit fl1656c-base was made with. The wide arm is not run by a commit that has no
+MINIMAX_H3_FLASH_FACTORED_WIDE under models/tt_dit (c2 then runs ff1 alone and says so; send c2 again later).
+
+GUARDS
+- Every clip stage refuses unless `git log -1 --format=%H -- tt-project/t1656/PICTURE-RULE.txt` prints a commit here.
+- Before each job: the lane's READY file, `ttp occupancy <lane> --step test` (75: wait 3 min, up to 40 times), then
+  `ttp lock <lane> -- chain1656.sh _job ...`. On the lane: job.lock, no other process with a chip open, 32 chips.
+- A job is at most 570 s from the moment the lock is got (the arms share it; an arm is not started with under 150 s
+  left and is sent again in the next job). Nothing is ever 1200 s. Staging holds the lock at most 540 s, packing 560 s.
+- After a clip is rendered the job checks what the arm ran: the keys the driver read and the load line
+  `Flash factored: ff1 N blocks, to_qkv M blocks` (base: none; fac, wide: both; ff1: ff1 only; qkv: to_qkv only;
+  wide: not `bfloat16 between`). Wrong = exit 6, the label gets a ROWS-FAILED file.
+- Stage t refuses on a lane where a c stage ran.
+
+RESUME, FAILURE
+- Launch the same line again: a job an earlier launch left running is waited for, labels whose timed clips of the
+  stage's plan exist are skipped, staging is skipped when the lane has the commit.
+- An arm that raises (exit 6) does not stop the other arm of the job; its label goes to chain/<lane>/FAILED-<stage>
+  and is not sent again (RETRY1656=1 sends it again). The good arm's clips are packed, fetched and tabled. The chain
+  then ends with exit 6 and "an arm FAILED in: <stages>"; exit 0 = all done; exit 1 = CHAIN_FAIL (lane or stage).
+- Stop a chain: `ttp detach --stop <name>`; the running job gets a stop file, ends its clip and closes the device.
+
+WHERE THINGS LAND (blx04, D=/home/smarton/fasth3/data/t1656)
+  D/out/<label>/                       <label>-<case>-s<seed>.{json,mp4,rows.npy}, frames/<..>.{yuv,audio.npy},
+                                       pack/, results.jsonl, setup.jsonl, run.log  (task 1634's layout)
+     labels: fl1656c-{base,fac,wide,ff1,qkv}  fl1656t-base  fl1656e-<arm> fl1656e-base fl1656e2-base  fl1656a-...
+     cases:  ex4s-n243-f6-e (first + last, hedgehog)   mos-n243-f6-t (text)
+  D/out/spike-<12 hex>-<lane>/         spike.jsonl, <tag>.spike.log
+  D/post/SPIKE.txt                     spike rows; its last lines say whether wide=True ran, or the exception
+  D/post/SEC-<stage>.txt               seconds a clip, a forward, stages, the 1-minute load with each row, per arm
+  D/post/AB-<stage>.txt, RECON-<stage>-B-<ARM>.txt   the harness' A/B table and reconcile of the same rows
+  D/post/TWIN.txt (TWIN-c1.txt + TWIN-t.txt)
+  D/chain/<lane>/                      state, <tag>.log (one a job), stage1656.log, pack-<stage>.log, fetch.log,
+                                       post-<stage>.log, rows-<arm label>.log, LABELS-<stage>, FAILED-<stage>
+  D/stage/                             the local copy of the commit's tree and the job files
+On the lane (only this folder is ours): /mnt/raid/smarton/fasth3-<lane>/t1656/{tree-<12 hex>,out,jobs,tasks,stop,tmp}.
+Shared lane things used: job.lock, venv, build-a29b7b89691c, models, in, cache/jit, cache/dit (new weight leaves).
+Undo on a lane: tt-project/t1656/undo1656.sh <lane> (removes t1656/ only; lists the factored leaves, removes none).
+
+TWIN MATCH (printed at the top of TWIN.txt)
+As the lanes were set up (tt-project/t1603/NOTES.md "proof clip equal to blx04 byte for byte", compare of
+tt-project/t1593/cmp1593.py): the same request on the same code gives equal sha256 of the noise (video, audio), the
+latent, the frames and the audio. MATCH = all five equal. Latent PCC and max |d| (the math of
+/home/smarton/fasth3/data/t1634/prime/pcc.py) are posted beside, not as the criterion.
+  c1: fl1656c-base seed 44 against task 1634's fl1634eh2-bal (ran balanced pins: the expected twin) and
+      fl1634eh1-base (ran without them: expected to differ). Both are of an older tree; the tip also changes the
+      video decoder, so frames can differ where the latent is equal.
+  t:  fl1656t-base seed 44 (other lane) against fl1656c-base seed 44.
+
+SECONDS (estimates from task 1634's logs on yyz2-c21u08 at load 26-39; device seconds under the lock)
+  staging    60-120 s, once a commit and lane (no device opened)
+  s          60-120 s (12 arms: 4 groups x dense, fac, wide; 1634's 99-arm spike took 232 s)
+  c1         about 305 s when both leaves exist (150 s an arm: load 70, warm clip 35, 3 clips of 15);
+             about 465 s when the fac leaf is built first
+  c2         about 305 s warm; about 625 s with two leaf builds = two jobs (the second arm is sent again by itself)
+  c3         about 150 s warm, 310 s with the leaf build
+  t          about 120 s (one arm, warm clip + one clip)
+  e1..e4     about 305 s each;   a1..a4   about 295 s each (1634: 294 s for two text arms)
+  after each clip stage: pack about 10 s a clip under the lock (CPU only), fetch about 30 s, tables a few seconds
+  pic        rows1656.sh's own time on the CPU host (another helper's script), a pair after a pair
+
+FILES (tt-project/t1656/)
+  chain1656.sh  job1656.sh  drive_flash1656.py  test_t1656_spike.py  pack1656.sh  fetch1656.sh  post1656.sh
+  sec1656.py  twin1656.py  spikerows1656.py  undo1656.sh  RUN-1656.txt

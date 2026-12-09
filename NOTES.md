@@ -1,21 +1,65 @@
-# Task 1656 notes (Flash factored weights: layer choice, scatter rule, landing)
+# Task 1656 notes (state of 2026-12-09 about 12:05 EST, end of run 6312). Read this first.
 
-State 2026-12-09 ~11:00 EST (run 6312)
-- Read: 1634's notes (branch ttp/t1634-flash-low-rank-weights-kept-factored-hos, tt-project/t1634/), its land commit
-  312cd588a078 (tag archive/t1634-factored-312cd588a078), its rule files, the lanes file.
-- origin/ltx-rt tip a3bcb6465a02 (was e6b750851e27 when 1634 ran). Task 1633 (balanced pins) is queued, not landed:
-  base arm = the tip as it is.
-- 1634 data: /home/smarton/fasth3/data/t1634 (out/<label>/ clips, post/QUAL-*.txt). First + last bal-vs-base table
-  was never made there; made here under /home/smarton/fasth3/data/t1656 (out/ links to 1634's clips, read-only).
+Nothing has run on a device yet. No new clip is rendered or read. Order o569 is open.
 
-Plan
-1. Rule: tt-project/t1656/PICTURE-RULE.txt, committed before any new clip (scatter numbers from bal-vs-base).
-2. Cheap checks on the 1634 base (e6b750851e27 + 312cd588a078 + exp keys) so base seed 44 is the twin of
-   fl1634eh1-base seed 44 on yyz2-c21u08: arms wide (float32 z), ff1, qkv; seeds 44 42 43; fac clips of 1634 reused
-   if the twin matches. Exp code worktree: /home/smarton/fasth3/data/t1656/exp.
-3. Six seeds (44 42 43 46 47 48), both cells, base against the chosen arm, on the land head.
-4. Land from a branch off the ltx-rt tip.
+## Done
+- Picture rule: `tt-project/t1656/PICTURE-RULE.txt`, commit c63d0f9bd5b3 (never rewritten). Numbers also in
+  `ALLOW-rule.json` (use `scatter1656.py --allow tt-project/t1656/ALLOW-rule.json <table>`). Fur hard lines on first + last:
+  f8 gap <= 0.11 a seed, <= 0.05 six-seed mean; f24 <= 0.03 a seed, <= 0.02 mean. Background ratio <= 1.10. Luma falls in 3d.
+- Scatter of the rounding-only pair (pins against base, 1634's clips, seeds 44 42 43): `SCATTER-rounding-only.txt`.
+  Finding: pins alone read fur f8 on seed 44 as 1.81 against 1.92 (gap +0.11), the same size as 1634's "miss" there.
+  The softening to hunt is 1634's facbal against bal: f8 +0.11 +0.19 +0.06, f24 +0.10 +0.10 +0.13.
+- Picture-rows route on yyz2-c31u02: `rows1656.sh <ARM> <BASE> ex4s-n243-f6-e|mos-n243-f6-t` (seeds by `T1656_SEEDS`),
+  reproduces 1634's table exactly. It needs `out/<label>` under /home/smarton/fasth3/data/t1656/out/. RUN IT ONLY DETACHED
+  (`ttp detach <name> --lock yyz2-c31u02 -- ...` or the chain's `pic` stage): it holds the c31u02 lock for minutes.
+  Exit codes: 0 ok, 1 no table, 9 a tool failed, 3 input missing, 4 route failed, 5 job gone, 6 over ROWS1656_MAX.
+- Code, worktree X = /home/smarton/fasth3/data/t1656/exp, branch `ttp/t1656-flash-factored-weights-find-the-layer-th-exp`,
+  base a3bcb6465a02 (NOT the tip), not pushed:
+  C1 8b89345165a8 port of 312cd588a078 with 1634's nits; C2 b7d0d2b53350 layer choice (0|1|ff1|to_qkv);
+  C3 5c6e46b7ae4d MINIMAX_H3_FLASH_FACTORED_WIDE=1 (float32 between down and up). 95 CPU tests pass on C3:
+  from X: `B=/home/smarton/fasth3/data/builds/a29b7b89691c; export TTP_NO_DEVICE=1 TT_METAL_HOME=$B PYTHONPATH=$PWD:$B/ttnn:$B/tools LD_LIBRARY_PATH=$B/build_Release/lib;
+  ttp clip -- /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -m pytest --rootdir=. --confcutdir=. models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py models/tt_dit/tests/models/minimax_h3/test_trace_release_minimax_h3.py models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py -q`
+  The 10 new or changed tests fail on c1c2bd5c8ad3 without the code (checked in a temporary worktree).
+- Device chain (drivers in `tt-project/t1656/`, how to run: `RUN-1656.txt`), dry run passes, never run on a lane:
+  `BOX1656=yyz2-c21u08 ttp detach s1656 --idle-ok "waits on the lane lock" -- tt-project/t1656/chain1656.sh s` (op spike)
+  `BOX1656=yyz2-c21u08 ttp detach c1656 --idle-ok "waits on the lane lock" -- tt-project/t1656/chain1656.sh c1 c2 c3 pic`
+  `BOX1656=yyz2-d30u08 ttp detach t1656 --idle-ok "waits on the lane lock" -- tt-project/t1656/chain1656.sh t` (twin)
+  `BOX1656=yyz2-c21u08 ARM1656=<fac|wide|ff1|qkv> ttp detach e1656 --idle-ok "waits on the lane lock" -- tt-project/t1656/chain1656.sh e1 e2 a1 a2 pic`
+  c1 = base + fac, c2 = wide + ff1, c3 = qkv (first + last, warm + seeds 44 42 43, labels fl1656c-*); e*/a* = step 3.
+  Outputs: /home/smarton/fasth3/data/t1656/{out,post,chain}; post/SEC-<stage>.txt, post/TWIN.txt, post/SPIKE.txt.
+  1634's two-arm job took 305 to 308 s; jobs are capped at 570 s (never 1200).
 
-Layout
-- drivers and notes: tt-project/t1656/ (this branch); data: /home/smarton/fasth3/data/t1656
-- labels: fl1656c-{base,wide,ff1,qkv} (step 2), fl1656e-* first + last and fl1656a-* text (step 3)
+## Next steps, in order
+1. BEFORE ANY DEVICE JOB (coordinator 11:47 EST): port the proven stop path into `job1656.sh` per `PORT-STOPPATH.md` in the
+   t1658 folder (stop file first, SIGTERM at 4 s, no SIGKILL, device closed before the body exits), run `dry1649.sh` of the
+   t1649 folder with the body's name (7 of 7), restage, `ttp note "update: stop path ported <sha256>"`.
+2. Rebase X onto the ltx-rt tip (c1c2bd5c8ad3 or later; merge check was clean), rerun the CPU tests. Both arms of a pair
+   and the base come from that one tree.
+3. Freeze (coordinator 11:18 EST): device jobs only on yyz2-c21u08, yyz2-d30u08 or f201 (after its broker status and
+   `ttp occupancy f201 --step test`); nothing on cs04, f202, f301, f302 or blx04's device; no heavy CPU on blx04.
+4. Step 2: launch `s`, `c1 c2 c3 pic` on yyz2-c21u08 and `t` on yyz2-d30u08, hand off waiting on the chain rc.
+   Twin first: c21u08 `fl1656c-base` seed 44 against d30u08 `fl1656t-base` (equal sha256 of noise, latent, frames, audio).
+   Read seed 44 (42, 43 beside) by rule 4, chest crop by eye BEFORE the numbers. `ttp note "FIRST: ..."` with fur numbers
+   and the seconds of (a) wide and (b) ff1. Doubts on wide: it may overflow L1 (float32 through the collectives); the
+   matmul reads its input at about 6 mantissa bits at LoFi/HiFi2, so wide may change little. A code-free extra arm:
+   MINIMAX_H3_FF_UP_MM_FIDELITY / MINIMAX_H3_QKV_MM_FIDELITY at HiFi3 or HiFi4. If neither (a) nor (b) keeps the hard lines:
+   say which layer costs the fur, post the pairs as a proposal, end (stop condition).
+5. Step 3: six seeds, both cells, base against the chosen arm, both arms in ONE job on one box; seconds rows with the
+   job's real 1-minute host-load range; `fasth3-score` for VBench; difference videos.
+6. Before landing, fold in the review of 1634 (coordinator 10:48 EST): (a) switch on + text with sharded weights raises at
+   build: load dense as the reference task does; (b) a negative pad cuts weights silently in linear.py: refuse it;
+   (c) fix the log line "factored linears densified" when pairs are kept; (d) name the bare 128 (rank pad); cut the test
+   line that only checks how the switch value is parsed; add a test that renumbers a factored block after a dropped one;
+   write in the notes what separate up matmuls for q, k, v would save (the joined up weight is two-thirds zeros); build
+   that only at 20 ms a forward or more and only if it holds the rule.
+7. Step 4 landing as the spec says (land branch off the tip with only this change's commits; drop C3 unless wide is
+   chosen, C2 only if ff1 alone is the answer; checks, review, ponytail, one device run through the switch, push, landed
+   note, sulphur note, gap row, serve file line 1 with backup, fasth3-serve-stale). 312cd588a078 never had a device run.
+8. Cleanup (follow-up 17571 folded in): on yyz2-c21u08 remove 1634's spike-stage files and the two weight-cache folders
+   of its prime job (log k1634p1-121529.log under /home/smarton/fasth3/data/t1634/chain/) plus what `undo1634c.sh` and
+   `undo1656.sh` cover, each step under the lane lock, only FastH3's t1634/t1656 files, `ttp note` what was removed.
+   On yyz2-c31u02 remove /mnt/raid/smarton/fasth3-t1656 (7.0 GB of 1634 clips copied for the rows; ledger entry open).
+9. `ttp obligation progress o569 "<evidence>"` at least every 2 h; `ttp obligation receipt o569` when the deliverable exists.
+
+## Return lines the hand-off owes
+gap: (10 s text 13.99 s today, target 8.0 s, Parshwa 13.54 s, gap about 5.4 s); reconcile:; conclusion:; self_check.
