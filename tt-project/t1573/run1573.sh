@@ -3,7 +3,7 @@
 # /home/smarton/fasth3/data/builds/f1d42f712847). Only the label table is changed: the four arms of
 # RULE-port-add-1573 (HyperFlow Flash, 15 s, first keyframe, 1344x768, 6 forwards, dense) differ by environment only.
 # Read-only inputs stay task 1444's (/home/smarton/fasth3/data/t1444: the weight cache dit_cache and the pictures);
-# everything written goes under /home/smarton/fasth3/data/t1526 (tree copies by t1526/mktree1526.sh, clips, tmp, jit).
+# everything written goes under /home/smarton/fasth3/data/t1573 (tree copies by t1573/mktree1573.sh, clips, tmp, jit).
 # Driver: t1526/drive_flash1526.py as it is (copied into the tree copy per job); scenes: t1526/cases1526.json.
 # run1573.sh <commit> <label> <budget s, at most 570>|check <plan> [-]
 # One blx04 broker job (limit 600 s, set by the submit script). The arm is the label; every arm has the served keys
@@ -21,7 +21,7 @@
 set -o pipefail
 SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}; PLAN=${4:?plan}; OPT=${5:-}; [ "$OPT" != - ] || OPT=
 START=$(date +%s)
-P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1444; Q=/home/smarton/fasth3/data/t1526; D=$P/t1526
+P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1444; Q=/home/smarton/fasth3/data/t1573; D=$P/t1526
 B=/home/smarton/fasth3/data/builds/f1d42f712847; BUILD=$(git -C $B rev-parse HEAD 2>/dev/null); JIT=$Q/jit
 [ -e $B/.fh-build-ok ] || { echo "T1205_INPUT the shared build $B is not finished (no .fh-build-ok)"; exit 3; }
 W=$Q/tree-${SHA:0:12}

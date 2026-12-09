@@ -15,7 +15,7 @@ import os
 import sys
 from pathlib import Path
 
-ROOT = Path(os.environ.get("T1526_ROOT", "/home/smarton/fasth3/data/t1526"))
+ROOT = Path(os.environ.get("T1526_ROOT", "/home/smarton/fasth3/data/t1573"))
 PAIRS = Path(os.environ.get("QUAL_PAIRS", str(ROOT / "out" / "pairs-1573")))
 TOKEN = os.environ.get("T1573_TOKEN", "ex4s-n362-f6-a")
 SEEDS = [int(s) for s in os.environ.get("T1573_SEEDS", "44,42,43").split(",")]

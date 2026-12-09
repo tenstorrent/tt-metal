@@ -17,7 +17,7 @@
 # Writes t1573/RESULT-1573.txt (last line `CHAIN1573 DONE`) and t1573/chain1573.done (first line: the exit code).
 #   ttp detach chain1573 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1573/chain1573.sh <H>
 set -o pipefail
-D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1526; P=/home/smarton/fasth3/tt-metal/tt-project
+D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1573; P=/home/smarton/fasth3/tt-metal/tt-project
 # blx04 is the last resort (correction #4346): device-lint refuses a submit without this line (coordinator update, 00:30 EST 12-09).
 export FASTH3_BLX04_REASON="FastH3's dev box in turn, one job at a time, while exabox takes no job and no yyz2 lane is READY; arms 1a and 1b of this comparison were measured on blx04."
 N=chain1573; MAXJOBS=3; CAP=${CHAIN1573_CAP:-20}; OPT=-; PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
@@ -44,6 +44,15 @@ FAIL=0; STOP=0; nostart=0; GAIN="no gain line yet"; FAULTS='fell off the PCIe bu
 ENDED=0; trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; [ $rc != 0 ] || [ $ENDED = 1 ] || rc=75; printf "%s\n%s\n" "$rc" "$GAIN" > "$M"' EXIT
 now() { TZ=America/Toronto date '+%H:%M EST'; }
 say() { echo "$* $(now)" >> $D/$N.results; }
+# A lane with its READY marker (harness/bin/fasth3-lanes.txt: alias, lock name, folder): its alias, else nothing.
+lane_ready() {
+  local a l f
+  while read -r a l f; do
+    case $a in ''|\#*) continue ;; esac
+    if timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=8 "$a" "test -e $f/READY" < /dev/null 2> /dev/null; then echo "$a"; return 0; fi
+  done < $P/harness/bin/fasth3-lanes.txt
+  return 1
+}
 state() { echo "$(ls $R/out/$LABEL/*.json 2>/dev/null | grep -c . || true) clips kept under $LABEL"; }
 ran() { sort -u $D/$N.$A.ran 2>/dev/null | grep -c . || true; }
 ran_all() { cat $D/$N.*.ran 2>/dev/null | sort -u | grep -c . || true; }
@@ -128,6 +137,9 @@ arm() {
     [ "$(ran_all)" -lt "$CAP" ] || { say "job cap $CAP of the chain reached: $(state)"; AFAIL=17; break; }
     CHAIN_JOB_EXIT=; CHAIN_JOB_STATUS=; CHAIN_JOB_ID=; started=0; t=0
     while [ $t -lt 30 ]; do  # one job that starts; a cancel or an expiry in the queue is no try
+      # order o634 (01:10 EST 12-09): blx04 takes a job of ours only when it can run nowhere else. A lane that is READY
+      # ends the chain here (exit 75, the lane's name in $N.lane); the arms left are then run on that lane.
+      if ln=$(lane_ready); then echo "$ln" > $D/$N.lane; say "$A: lane $ln is READY: nothing more of this chain goes to blx04; the arms left move to the lane"; exit 75; fi
       t=$((t + 1)); k=$((k + 1))
       bash $D/run1573.sh $SHA $LABEL check "$PLAN" "$OPT" >> $D/$N.log 2>&1 || { say "$A.$k input check failed (nothing submitted): $(tail -1 $D/$N.log)"; AFAIL=13; return 0; }
       # a key the state file already holds as a job is adopted or replayed at once; a new submit waits out a hold first

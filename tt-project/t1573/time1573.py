@@ -11,7 +11,7 @@ from the same noise, 3 a clip record is missing.
 The records are the driver's <root>/out/<label>/<label>-<token>.json; the decode's device and joining time come from
 the decode profile lines of <root>/out/<label>/run.log. Each clip is turned into one record of
 tt-project/harness/bin/fasth3_ab.py (wall_s, sections_s, step_end_s, log) and split by that file's own split().
-Root: T1526_ROOT (default /home/smarton/fasth3/data/t1526). For a dry run on kept clips:
+Root: T1526_ROOT (default /home/smarton/fasth3/data/t1573). For a dry run on kept clips:
   T1573_ARMS=1a:flashoff-mo:111616,1b:flashon-mo:109568 T1573_TOKEN=mos-n362-f6-t time1573.py report
 """
 import json
@@ -26,7 +26,7 @@ BIN = Path("/home/smarton/fasth3/tt-metal/tt-project/harness/bin")
 sys.path.insert(0, str(BIN))
 import fasth3_ab  # noqa: E402
 
-ROOT = Path(os.environ.get("T1526_ROOT", "/home/smarton/fasth3/data/t1526"))
+ROOT = Path(os.environ.get("T1526_ROOT", "/home/smarton/fasth3/data/t1573"))
 POST = Path(os.environ.get("T1573_POST", str(ROOT / "post-1573")))
 TOKEN = os.environ.get("T1573_TOKEN", "ex4s-n362-f6-a")
 SEEDS = [int(s) for s in os.environ.get("T1573_SEEDS", "44,42,43").split(",")]

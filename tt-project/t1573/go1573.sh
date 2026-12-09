@@ -26,6 +26,6 @@ if [ ! -e "$B/.fh-build-ok" ]; then
   echo "GO1573 BUILD_ENDED_WITHOUT_MARKER: start it with: ttp detach build1573 --cores 8 -- tt-project/harness/bin/fasth3-build --tree $H"; exit 4
 fi
 timeout 50 $P/harness/bin/fasth3-box-health blx04 >/dev/null 2>&1 || { echo "GO1573 BOX_NOT_READY: fasth3-box-health blx04 fails (pause or broker)"; exit 75; }
-[ -e /home/smarton/fasth3/data/t1526/tree-${H:0:12}/COMMIT ] || bash $P/t1526/mktree1526.sh $H | tail -1 || { echo "GO1573 tree copy of $H failed"; exit 3; }
+[ -e /home/smarton/fasth3/data/t1573/tree-${H:0:12}/COMMIT ] || bash $P/t1573/mktree1573.sh $H | tail -1 || { echo "GO1573 tree copy of $H failed"; exit 3; }
 echo "GO1573 head $H"; echo $H > $D/go1573.head
 exec ttp detach chain1573 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1573/chain1573.sh $H

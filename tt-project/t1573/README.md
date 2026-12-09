@@ -1,7 +1,7 @@
 # Task 1573: Flash 15 s first keyframe, rung 111360 with and without the block-table floor
 
 Cell: HyperFlow Flash, 362 frames, 1344x768, 6 forwards, dense, start picture hedgehog ex4. Code under test: the one
-commit of branch ttp/t1573-land (worktree `worktrees/t1573-land`). Data root: `/home/smarton/fasth3/data/t1526`.
+commit of branch ttp/t1573-land (worktree `worktrees/t1573-land`). Data root: `/home/smarton/fasth3/data/t1573`.
 
 | arm | label | environment | bucket |
 |---|---|---|---|
@@ -17,7 +17,7 @@ Plan of every arm: `wex4s-n362-f6-a-s44,ex4s-n362-f6-a-s44,ex4s-n362-f6-a-s42,ex
   `blx04-submit.sh` (the harness template, names changed) lints it and submits it with `-t 600 --preemptable`.
 - `time1573.py`: bucket and start-noise checks, timing per clip and arm, fasth3_ab table and reconcile, GAIN lines.
 - `qual1573.sh <arm> <1a> [<1d>]`: picture and audio rows of one arm against 1a; pair and difference videos and crops
-  for the eye under `/home/smarton/fasth3/data/t1526/out/pairs-1573/<arm>-vs-flashoff-f1a/look/`.
+  for the eye under `/home/smarton/fasth3/data/t1573/out/pairs-1573/<arm>-vs-flashoff-f1a/look/`.
 - `vb1573.py list|table`: the VBench list and table. `bytes1573.py`: the UNCHANGED check; the chain does not call it.
 
 Jobs: 4 arm jobs, each at most 600 s (about 230 to 270 s expected). One byte job only if an arm gains and holds.
@@ -36,6 +36,6 @@ decode, so the landing comparison runs again on the rebased head 7e66a95317ac: 1
 run again: on head fdc8e7f34cea (jobs 342 and 349) its forwards were +0.07 s against 1a, no gain, as the CPU read of the
 blocks said. Round 1 is kept: chain state in `r1-fdc8/`, clips in `out/fdc8-flashoff-f1a` and `out/fdc8-flashld-f1b`,
 picture rows of 1b against 1a in `out/pairs-1573-fdc8/`, timing records in `post-1573/ab-1573-fdc8.jsonl`
-(all under /home/smarton/fasth3/data/t1526). `chain1573.sh` sets `T1573_ARMS` to the three arms; the FIRST line is
+(all under /home/smarton/fasth3/data/t1573). `chain1573.sh` sets `T1573_ARMS` to the three arms; the FIRST line is
 1c against 1a on seed 44. Start: `bash tt-project/t1573/go1573.sh` from a worker run, once
 `tt-project/harness/bin/fasth3-blx04-turn` exists (one FastH3 job in the blx04 broker at a time).

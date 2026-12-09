@@ -13,7 +13,7 @@
 # For looking, per seed: a side-by-side clip (1a left, the arm right, both labelled), a page with the two
 # difference videos under the colour pair, and 2x crops of the sign text, the leaves and the fur.
 #   qual1573.sh <ARM label> <1a label> [<spread label>|-]       e.g. qual1573.sh flashld-f1b flashoff-f1a flashld-f1d
-# Reads <root>/out/<label>/ (root: T1526_ROOT, default /home/smarton/fasth3/data/t1526). Writes only under
+# Reads <root>/out/<label>/ (root: T1526_ROOT, default /home/smarton/fasth3/data/t1573). Writes only under
 # QUAL_PAIRS (default <root>/out/pairs-1573): m/ holds what is measured per clip (shared by every pair, so 1a is
 # measured once), <ARM>-vs-<1a>/ the pair's own files, and the table QUAL-1573-<ARM>-vs-<1a>.txt.
 # Other settings: QUAL_SEEDS (default "44 42 43"), QUAL_LOOK (seeds that get the videos and crops, default all),
@@ -32,7 +32,7 @@ SC=/home/smarton/fasth3/private/sharp-chili
 M5=$T/t1345/measure1345.py
 PULSE=$T/t1438/pulse1432.py
 FR=/home/smarton/fasth3/data/t1444/frames    # ex4-first.png: the picture the jobs were given
-ROOT=${T1526_ROOT:-/home/smarton/fasth3/data/t1526}
+ROOT=${T1526_ROOT:-/home/smarton/fasth3/data/t1573}
 OUT=$ROOT/out
 PAIRS=${QUAL_PAIRS:-$OUT/pairs-1573}
 M=$PAIRS/m
