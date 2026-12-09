@@ -37,6 +37,11 @@ D_FIN = 2  # cb_finished piece slots
 D_STAGE = 8  # cb_port_stage packets
 STAGE_BATCH = 4  # packets per port reservation / header set (<= D_STAGE / 2)
 SB_LIMIT = 4  # output subblock tiles: fp32 DEST, half sync
+# Operand-line sender placement (Refinement 2). "Uniform": the first core of every line sends (all W-line senders
+# of an M_ON_X plan stack in logical column 0 and share one NoC0 link: est. 110 us for the W read on the flagged
+# shape). "Staggered": line g's sender is core g % line_len of its line (a diagonal: every sender on its own column
+# and row; est. 43 us). The kernels only ask "am I my line's sender", so either placement runs the same code.
+SENDER_PLACEMENT = "Staggered"
 L1_HEADROOM = 64 * 1024
 CHUNK_CANDIDATES = (1, 2, 4)
 CHUNK_TIE = 0.03
@@ -66,7 +71,7 @@ CALL, STEP, STREAM = "CALL", "STEP", "STREAM"
 M_ON_Y, M_ON_X = "M_ON_Y", "M_ON_X"
 RING, LINE = "RING", "LINE"
 
-# Private knob pins for perf work: keys "C", "kb", "orientation", "a_mode", "w_mode".
+# Private knob pins for perf work: keys "C", "kb", "orientation", "a_mode", "w_mode", "sender_placement".
 _PLAN_OVERRIDES: dict = {}
 
 
@@ -712,6 +717,8 @@ def create_mesh_program_descriptor(
 
     a_lines_rows = plan.orientation == M_ON_Y  # A-lines are rows of a half (W-lines its columns), else swapped
     mc_cfg = ttnn.McastConfig(noc=ttnn.NOC.NOC_0, handshake=True)
+    placement_name = _PLAN_OVERRIDES.get("sender_placement", SENDER_PLACEMENT)
+    sender_placement = getattr(ttnn.McastSenderPlacement, placement_name)
 
     mesh_desc = ttnn.MeshProgramDescriptor()
     for coord, (gi, p) in chip_pos.items():
@@ -733,6 +740,7 @@ def create_mesh_program_descriptor(
                 plan.kb,
                 plan.a_mode,
                 plan.w_mode,
+                placement_name,
                 a_dtype,
                 w_dtype,
                 _fidelity_name(fidelity),
@@ -856,8 +864,9 @@ def create_mesh_program_descriptor(
         w_group, w_order = (
             (half_h, ttnn.McastCoreOrder.ColumnMajor) if a_lines_rows else (rect_w, ttnn.McastCoreOrder.RowMajor)
         )
-        mc_a = ttnn.Mcast(mesh, mc_cfg, rect, a_group, ttnn.McastFixedSenderConfig(), a_order)
-        mc_w = ttnn.Mcast(mesh, mc_cfg, rect, w_group, ttnn.McastFixedSenderConfig(), w_order)
+        sender_cfg = ttnn.McastFixedSenderConfig(sender_index=0, placement=sender_placement)
+        mc_a = ttnn.Mcast(mesh, mc_cfg, rect, a_group, sender_cfg, a_order)
+        mc_w = ttnn.Mcast(mesh, mc_cfg, rect, w_group, sender_cfg, w_order)
         mc_a.attach(program, "a", [reader], SEM_COUNT)
         mc_w.attach(program, "w", [reader], mc_a.next_semaphore_id())
         kernels = [reader, compute, writer]

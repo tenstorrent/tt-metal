@@ -12,3 +12,4 @@
 {"event":"tool_use","tool":"Skill","skill":"numeric-formats-metal","args":"","ts":"2026-12-09T17:13:47+00:00"}
 {"event":"test_run","status":"pass","test":"test_matmul_reduce_scatter.py -k block_float","n":16,"ts":"2026-12-09T17:16:14+00:00"}
 {"event":"test_run","status":"pass","test":"precision_baseline + golden slice 102/102 + perf stand-in null","ts":"2026-12-09T17:51:56+00:00"}
+{"event":"tool_use","tool":"Skill","skill":"perf-calculator","args":"","ts":"2026-12-09T19:33:29+00:00"}

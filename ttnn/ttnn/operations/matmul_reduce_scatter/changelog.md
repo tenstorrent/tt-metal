@@ -55,3 +55,19 @@
 - Issues encountered: None.
 - Tests added: test_matmul_reduce_scatter.py::test_block_float_dtypes (bf8b A × {bf16, bf8b, bf4b} W, bf16 A × bf4b
   W, two shapes, both scatter dims); precision baseline parametrized over a_dtype and bf4b weights.
+
+## Refinement 2 — Speed up the operand DRAM → multicast path (flagged shape)
+- Date: 2026-12-09
+- Calculator predictions (written before measuring; `dm_estimates.json` sweeps `30a89e88`, `261b7bdf`, phase
+  "Refinement 2"; the W read of the flagged shape, 15.6 MB bf8b, 10 W-line senders, at their REAL logical cells):
+  - current (Uniform senders = logical column x = 0 for every W-line, batch = whole 192-tile window): **110.4 µs**,
+    bound by one NoC0 link of column 0 (the planner's 53 µs row used "first 10 cores row by row", not the real
+    cells); batch 24–96 on the same cells: 104–107 µs (tie: barrier spacing is not the lever here).
+  - candidate L1 — **Staggered senders** (line g's sender is core g % 10 of its line: a diagonal, every sender on
+    its own column / row), batch 96: **43.2 µs** (rank 1; batch 48: 48.2). Col-0 senders split over both NoCs:
+    53.6 µs (rank 4, and split-NoC on part of the grid measured slower than estimated) — not built.
+  - candidate L2 — pipeline read and multicast inside a window (sub-batches with a read trid ring, each
+    sub-batch multicast while the next is read): not modelled by `estimate.py` (it times one family alone);
+    expected to hide min(read, multicast) of each window.
+  - Prediction for the `no_xfer+no_math` ablation (operand path, 152.7 µs): L1 alone → ~85 µs (−67 µs read time,
+    multicast still serial); L1 + L2 → toward max(read 43, multicast) per call.
