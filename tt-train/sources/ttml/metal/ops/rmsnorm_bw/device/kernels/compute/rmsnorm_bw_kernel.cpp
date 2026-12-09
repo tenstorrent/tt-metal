@@ -20,7 +20,11 @@
 constexpr uint32_t num_rows_per_core = get_compile_time_arg_val(0);
 constexpr uint32_t block_size = get_compile_time_arg_val(1);
 constexpr uint32_t mask_w = get_compile_time_arg_val(2);
+// Tiles of each row this core handles: the whole row, or its slice of it.
 constexpr uint32_t Wt = get_compile_time_arg_val(3);
+// Cores that share each row; they exchange their partial scale through the writer.
+constexpr uint32_t num_slices = get_compile_time_arg_val(4);
+constexpr bool sliced = num_slices > 1U;
 
 // CBs with input data
 constexpr uint32_t cb_input_idx = tt::CBIndex::c_0;
@@ -40,6 +44,8 @@ constexpr uint32_t cb_dL_dgate_idx = tt::CBIndex::c_13;
 constexpr uint32_t cb_recip_rms_a_bcasted_idx = tt::CBIndex::c_10;
 constexpr uint32_t cb_scale_idx = tt::CBIndex::c_11;
 constexpr uint32_t cb_du_idx = tt::CBIndex::c_14;
+constexpr uint32_t cb_slice_partial_idx = tt::CBIndex::c_15;
+constexpr uint32_t cb_gathered_partials_idx = tt::CBIndex::c_16;
 
 #ifdef DO_MASK_W
 constexpr bool do_mask_w = true;
@@ -67,6 +73,7 @@ constexpr bool gated = false;
 static_assert(
     !gated || everything_fits_in_l1,
     "Gated mode needs the row resident in L1: cb_du holds the whole row for the stages after the gate stage.");
+static_assert(!sliced || (everything_fits_in_l1 && !gated), "Only ungated rows resident in L1 are split into slices.");
 
 // Gradient with respect to the RMSNorm output, read by every stage below. In gated mode cb_dL_out holds the gradient
 // of the gated output rmsnorm(a) * silu(gate), so the stages read du = dL_dout * silu(gate) from cb_du instead.
@@ -288,8 +295,8 @@ inline void compute_du_and_dL_dgate(const uint32_t row) {
     //   du       = dL_dout * silu(gate), with silu(gate) = gate * s, into cb_du;
     //   dL_dgate = q * silu'(gate) * a, with silu'(gate) = s * (1 + gate - silu(gate)), into cb_dL_dgate;
     //   the scale components a * (gamma / rms_a) * du, summed into one cb_scale tile by packer L1 accumulation.
-    // silu'(gate) is evaluated entirely in fp32 DEST; swiglu_gate_bw_block's CB round trips lose precision. With
-    // fold_gain, cb_du gets gained_du = q * silu(gate) instead of du. cb_du keeps the whole row for the later stages.
+    // silu'(gate) is evaluated entirely in fp32 DEST. With fold_gain, cb_du gets gained_du = q * silu(gate) instead
+    // of du. cb_du keeps the whole row for the later stages.
     cb_reserve_back(cb_scale_idx, onetile);
     for (uint32_t col = 0; col < Wt; col += block_size) {
         // The input and gamma are read again after this loop, so their waits are cumulative; dL_dout and the gate are
@@ -327,7 +334,9 @@ inline void compute_du_and_dL_dgate(const uint32_t row) {
 }
 
 inline void reduce_scale() {
-    // Reduces the accumulated scale tile in cb_scale along the inner dimension (C) and pushes it back reduced.
+    // Reduces the accumulated scale tile of the row along the inner dimension (C) and pushes the result to cb_scale.
+    // A sliced core reduces its slice's scale only and sends it to its row-group, and the row's scale is the sum of the
+    // gathered partials of all slices.
     cb_wait_front(cb_scale_idx, onetile);
     const uint32_t reduced_scale_register = 0U;
     tile_regs_acquire();
@@ -337,16 +346,25 @@ inline void reduce_scale() {
     // matmul reverses operands (in0 -> SrcB, in1 -> SrcA), so reconfig in reversed (in1, in0) order.
     reconfig_data_format(cb_mat_mul_reduce, cb_scale_idx);
     matmul_init(cb_scale_idx, cb_mat_mul_reduce, 0);
-    matmul_tiles(
-        cb_scale_idx,
-        cb_mat_mul_reduce,
-        /* tile_idx */ 0,
-        /* tile_idx */ 0,
-        reduced_scale_register);
+    matmul_tiles(cb_scale_idx, cb_mat_mul_reduce, /* tile_idx */ 0, /* tile_idx */ 0, reduced_scale_register);
     tile_regs_commit();
 
     // Pop the non-reduced scale tile from the CB.
     cb_pop_front(cb_scale_idx, onetile);
+    if constexpr (!sliced) {
+        pack_and_push(reduced_scale_register, cb_scale_idx);
+        return;
+    }
+    pack_and_push(reduced_scale_register, cb_slice_partial_idx);
+
+    cb_wait_front(cb_gathered_partials_idx, num_slices);
+    tile_regs_acquire();
+    sum_tiles_to_dest(cb_gathered_partials_idx, num_slices, reduced_scale_register);
+    // compute_dL_da expects srcA on a bf16 CB at the start of a row, as the matmul above leaves it.
+    reconfig_data_format_srca(cb_gathered_partials_idx, cb_mat_mul_reduce);
+    tile_regs_commit();
+
+    cb_pop_front(cb_gathered_partials_idx, num_slices);
     pack_and_push(reduced_scale_register, cb_scale_idx);
 }
 

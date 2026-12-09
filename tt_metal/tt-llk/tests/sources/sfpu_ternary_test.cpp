@@ -175,9 +175,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && perf_mock_mop<PERF_RUN_TYPE>() && !unpack_to_dest) // Wormhole: one MOP stream (perf.h)
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && perf_mock_mop<PERF_RUN_TYPE>()) // Wormhole: one MOP stream (perf.h)
         {
-            _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(num_faces * TILE_CNT * LOOP_FACTOR);
+            if (unpack_to_dest && is_32bit_input(formats.math, formats.math))
+            {
+                _perf_math_unpack_to_dest_handshakes(LOOP_FACTOR /*loops*/, TILE_CNT /*tiles*/, MAX_TILES_DEST /*dst_count*/);
+            }
+            else
+            {
+                _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(num_faces * TILE_CNT * LOOP_FACTOR);
+            }
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
@@ -225,7 +232,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             (block_tile + 2) % MAX_TILES_DEST /* dst_index_in2 */,
                             block_tile /* dst_index_out */,
                             SFPU_TERNARY_SCALAR /* value */,
-                            VectorMode::RC /* vector_mode */);
+                            VECTOR_MODE /* vector_mode */);
                     }
                 }
             }
@@ -266,7 +273,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             2 /* dst_index_in2 */,
                             0 /* dst_index_out */,
                             SFPU_TERNARY_SCALAR /* value */,
-                            VectorMode::RC /* vector_mode */);
+                            VECTOR_MODE /* vector_mode */);
                         _llk_math_dest_section_done_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
                     }
                 }

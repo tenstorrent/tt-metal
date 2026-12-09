@@ -269,7 +269,7 @@ def _assert_one_column_set_per_file(column_sets, arch):
 def test_one_column_set_per_perf_test_file():
     column_sets = derive_perf_test_column_sets(quasar=False)
     assert sum(map(len, column_sets["perf_eltwise_binary_sfpu"].values())) >= 4
-    assert sum(map(len, column_sets["perf_eltwise_binary"].values())) >= 2
+    assert {"perf_eltwise_binary", "perf_eltwise_binary_reuse_dest"} <= set(column_sets)
     _assert_one_column_set_per_file(column_sets, "WH/BH")
 
 
@@ -447,6 +447,17 @@ execute_llk(is_perf=True, test_config_kwargs=dict(templates=_templates()))
     )
     assert "num_faces" in _param_fields_in_tree(faces, specs, helpers, post_init)
     assert "tile_cnt" in _param_fields_in_tree(tiles, specs, helpers, post_init)
+
+
+def test_parameter_defaults_passed_directly_are_resolved():
+    specs = class_field_specs()
+    tree = ast.parse(
+        """
+def run(calls=CUSTOM_MM_CALLS()):
+    execute_llk(test_config_kwargs=dict(templates=[calls]))
+"""
+    )
+    assert {"num_calls", "rearm"} <= _param_fields_in_tree(tree, specs)
 
 
 def test_execute_llk_adds_loop_factor_to_the_derived_schema():
