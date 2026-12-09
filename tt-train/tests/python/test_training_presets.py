@@ -57,7 +57,8 @@ def _job(model="org/model", lora=True, length=128, **training) -> dict:
 
 def test_the_built_in_presets_are_valid_configs_at_their_limits():
     names = {preset.name for preset in presets()}
-    assert {"llama-3.2-1b/p150-lora", "llama-3.2-1b/p150-full", "llama-3.1-8b/p300x2-full"} <= names
+    llama_8b = {f"llama-3.1-8b/{name}" for name in ("p150-lora", "p300-lora", "p300x2-lora", "p300x2-full")}
+    assert llama_8b <= names
     for preset in presets():
         job = _job(
             preset.models[0], lora=preset.method == "lora", length=preset.limits.max_sequence_length, batch_size=1
@@ -183,7 +184,7 @@ def test_the_command_line_lists_the_presets(capsys):
 
     assert main(["--list-presets"]) == 0
     out = capsys.readouterr().out
-    assert "llama-3.2-1b/p150-lora: lora on p150, meta-llama/Llama-3.2-1B" in out
+    assert "llama-3.1-8b/p150-lora: lora on p150, meta-llama/Llama-3.1-8B-Instruct, meta-llama/Llama-3.1-8B;" in out
 
 
 @pytest.mark.requires_device

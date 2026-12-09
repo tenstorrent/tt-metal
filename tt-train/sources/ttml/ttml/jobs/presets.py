@@ -8,25 +8,25 @@ was tested at.
 A preset holds what depends on the model, the hardware and the method, and not on the job: the mesh and its
 parallelism (``device_config``), the implementation and the runner (``transformer_config``'s ``model_type`` and
 ``runner_type``) and the precision (``training_config.precision``). A job (the data, the hyperparameters, the run
-length, validation and checkpoints) is laid over it. ``tt-train/configs/training_presets/llama_3_2_1b/p150_lora.yaml``:
+length, validation and checkpoints) is laid over it. ``tt-train/configs/training_presets/llama_3_1_8b/p150_lora.yaml``:
 
     preset:
-      name: llama-3.2-1b/p150-lora
-      models: [meta-llama/Llama-3.2-1B, meta-llama/Llama-3.2-1B-Instruct]
+      name: llama-3.1-8b/p150-lora
+      models: [meta-llama/Llama-3.1-8B-Instruct, meta-llama/Llama-3.1-8B]
       hf_config:                      # the values in their config.json the limits depend on: a local directory
         model_type: llama             # whose config.json has them (a copy or a fine-tune) is covered too
-        hidden_size: 2048
-        intermediate_size: 8192
-        num_hidden_layers: 16
+        hidden_size: 4096
+        intermediate_size: 14336
+        num_hidden_layers: 32
         num_attention_heads: 32
         num_key_value_heads: 8
         vocab_size: 128256
-        tie_word_embeddings: true
+        tie_word_embeddings: false
       device_type: p150
       method: lora                    # lora: sft_config.lora is set; full: every weight trains
       limits:                         # the largest job it was run at
-        max_sequence_length: 2048     # transformer_config.max_sequence_length
-        max_tokens_per_device: 4096   # training_config.batch_size per data-parallel device, times that length
+        max_sequence_length: 1024     # transformer_config.max_sequence_length
+        max_tokens_per_device: 2048   # training_config.batch_size per data-parallel device, times that length
     device_config:
       mesh_shape: [1, 1]
     transformer_config:
