@@ -85,7 +85,7 @@ inline __attribute__((always_inline)) auto result_of(const Tensor<Dst, RD>& acc,
         // A fixed-size op writes its whole Dest tensor: into a Dest tensor holding a count (a view with a run-time
         // length, tensor.h) it would write the bound's tiles, past the count.
         static_assert(
-            !has_runtime_size(D),
+            !has_runtime_size(Dst),
             "an op of a compile-time size writes a Dest tensor of that size, not one holding a run-time count (a view with a run-time length): give the "
             "op inputs of the same run-time size");
         return as_owned<T, E>(acc);
