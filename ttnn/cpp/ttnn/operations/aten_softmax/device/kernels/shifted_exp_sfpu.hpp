@@ -49,8 +49,8 @@
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/stats_tile.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/row_scope_sfpu.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/stats_tile.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/row_scope_sfpu.hpp"
 
 // Perf 1: the exp core is the hand-scheduled two-chain "pair" core (below) on Blackhole, except where the host compiles
 // ATEN_SOFTMAX_EXP_SFPI — a measured carve-out (aten_softmax_program_descriptor.py exp_core_sfpi: float32

@@ -58,10 +58,10 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/clamp.h"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/stats_tile.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/row_scope_sfpu.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/shifted_exp_sfpu.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/fold_tiles_elementwise.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/stats_tile.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/row_scope_sfpu.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/shifted_exp_sfpu.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/fold_tiles_elementwise.hpp"
 
 // Everything below needs the pair2 core (Blackhole). Without it (another architecture) the compute kernel compiles
 // last_streaming's previous passes (online_stats_chunk + the emit eltwise_chain) instead — inexpressible there.

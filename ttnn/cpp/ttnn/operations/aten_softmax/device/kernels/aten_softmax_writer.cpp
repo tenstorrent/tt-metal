@@ -67,9 +67,10 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/noc_semaphore.h"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/aten_softmax_padding.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/aten_softmax_args.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/aten_softmax_padding.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/aten_softmax_tile_layout.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/aten_softmax_tile_layout.hpp"
 
 namespace {
 constexpr uint32_t NEG_FLT_MAX_BITS = 0xFF7FFFFFu;  // -FLT_MAX: a ragged gather pad slot's max (never the group max)
@@ -81,20 +82,22 @@ static_assert(TRID_ZERO0 + PREZERO_WINDOW - 1 <= NOC_MAX_TRANSACTION_ID);
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t out_batch_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t row_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t block_row_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t block_tile_rows = get_compile_time_arg_val(4);
-    constexpr uint32_t group_size = get_compile_time_arg_val(5);
-    constexpr uint32_t sem_gather = get_compile_time_arg_val(7);
-    constexpr uint32_t regime_id = get_compile_time_arg_val(8);
-    constexpr uint32_t regime_resident = get_compile_time_arg_val(9);
-    constexpr uint32_t cb_stats_local = get_compile_time_arg_val(14);
-    constexpr uint32_t cb_gather_max = get_compile_time_arg_val(15);
-    constexpr uint32_t cb_gather_sum = get_compile_time_arg_val(16);
-    constexpr uint32_t cb_stats_stage = get_compile_time_arg_val(23);
-    constexpr auto out_args = TensorAccessorArgs<24>();
+    namespace ct = aten_softmax::writer_ct;
+    constexpr uint32_t xcb = ct::EXCHANGE_CBS;  // the exchange CB ids, in EXCHANGE_CB_IDS order
+    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(ct::CB_OUTPUT_TILES);
+    constexpr uint32_t out_batch_tiles = get_compile_time_arg_val(ct::OUT_BATCH_TILES);
+    constexpr uint32_t row_tiles = get_compile_time_arg_val(ct::ROW_TILES);
+    constexpr uint32_t block_row_tiles = get_compile_time_arg_val(ct::BLOCK_ROW_TILES);
+    constexpr uint32_t block_tile_rows = get_compile_time_arg_val(ct::BLOCK_TILE_ROWS);
+    constexpr uint32_t group_size = get_compile_time_arg_val(ct::GROUP_SIZE);
+    constexpr uint32_t sem_gather = get_compile_time_arg_val(ct::SEM_GATHER);
+    constexpr uint32_t regime_id = get_compile_time_arg_val(ct::REGIME_ID);
+    constexpr uint32_t regime_resident = get_compile_time_arg_val(ct::REGIME_RESIDENT);
+    constexpr uint32_t cb_stats_local = get_compile_time_arg_val(xcb + 2);
+    constexpr uint32_t cb_gather_max = get_compile_time_arg_val(xcb + 3);
+    constexpr uint32_t cb_gather_sum = get_compile_time_arg_val(xcb + 4);
+    constexpr uint32_t cb_stats_stage = get_compile_time_arg_val(xcb + 11);
+    constexpr auto out_args = TensorAccessorArgs<ct::COUNT>();
     constexpr uint32_t regime_sl_resident = get_named_compile_time_arg_val("regime_second_last_resident");
     constexpr uint32_t regime_sl_streaming = get_named_compile_time_arg_val("regime_second_last_streaming");
     constexpr uint32_t regime_outer_resident = get_named_compile_time_arg_val("regime_outer_resident");
@@ -104,11 +107,14 @@ void kernel_main() {
     constexpr bool exchange = regime_id != regime_resident && !columns && group_size > 1;
     constexpr bool ragged = get_named_compile_time_arg_val("split_rows_per_group") > 1;
 
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t start_tile_row = get_arg_val<uint32_t>(1);
-    const uint32_t core_tile_rows = get_arg_val<uint32_t>(2);
-    const uint32_t seg_start = get_arg_val<uint32_t>(3);
-    const uint32_t run_tiles = regime_id == regime_resident ? block_row_tiles : get_arg_val<uint32_t>(4);
+    // Slots 0..2 agree between writer_rt and writer_col_rt (OUT_ADDR, START_TILE_ROW / START_LINE, CORE_*).
+    namespace rt = aten_softmax::writer_rt;
+    namespace col_rt = aten_softmax::writer_col_rt;
+    const uint32_t out_addr = get_arg_val<uint32_t>(rt::OUT_ADDR);
+    const uint32_t start_tile_row = get_arg_val<uint32_t>(rt::START_TILE_ROW);
+    const uint32_t core_tile_rows = get_arg_val<uint32_t>(rt::CORE_TILE_ROWS);
+    const uint32_t seg_start = get_arg_val<uint32_t>(rt::SEG_START);
+    const uint32_t run_tiles = regime_id == regime_resident ? block_row_tiles : get_arg_val<uint32_t>(rt::SEG_TILES);
 
     constexpr uint32_t out_page_bytes = get_tile_size(cb_output_tiles);
     const auto out_accessor = TensorAccessor(out_args, out_addr, out_page_bytes);
@@ -138,15 +144,15 @@ void kernel_main() {
     };
     uint32_t lines_per_batch = 0, elem_page_stride = 0, batch_page_stride = 0;
     if constexpr (columns) {
-        lines_per_batch = get_arg_val<uint32_t>(3);
-        elem_page_stride = get_arg_val<uint32_t>(4);
-        batch_page_stride = get_arg_val<uint32_t>(5);
+        lines_per_batch = get_arg_val<uint32_t>(col_rt::LINES_PER_BATCH);
+        elem_page_stride = get_arg_val<uint32_t>(col_rt::ELEM_PAGE_STRIDE);
+        batch_page_stride = get_arg_val<uint32_t>(col_rt::BATCH_PAGE_STRIDE);
     }
     uint32_t tail_tile_row = 0, tail_seg_start = 0, tail_tiles = 0;
     if constexpr (exchange) {
-        tail_tile_row = get_arg_val<uint32_t>(10);
-        tail_seg_start = get_arg_val<uint32_t>(11);
-        tail_tiles = get_arg_val<uint32_t>(12);
+        tail_tile_row = get_arg_val<uint32_t>(rt::TAIL_TILE_ROW);
+        tail_seg_start = get_arg_val<uint32_t>(rt::TAIL_SEG_START);
+        tail_tiles = get_arg_val<uint32_t>(rt::TAIL_TILES);
     }
     // One tile row piece's run [seg0, seg0 + tiles) of tile row `tile_row` (rows fixed; the row's last tile short on
     // columns).
@@ -446,8 +452,8 @@ void kernel_main() {
     };
 
     if constexpr (exchange) {
-        const uint32_t root_x = get_arg_val<uint32_t>(5);
-        const uint32_t root_y = get_arg_val<uint32_t>(6);
+        const uint32_t root_x = get_arg_val<uint32_t>(rt::ROOT_X);
+        const uint32_t root_y = get_arg_val<uint32_t>(rt::ROOT_Y);
         Semaphore<> gather(sem_gather);
 
         constexpr uint32_t chunk_bytes = aten_softmax::FACE_DIM * sizeof(uint32_t);  // one face row (64 B)
@@ -502,12 +508,19 @@ void kernel_main() {
         };
         {
             MaybeDeviceZoneScope("writer_send_stats");  // includes the wait for compute's (m_j, s_j)
-            send_piece_stats(0, get_arg_val<uint32_t>(7), get_arg_val<uint32_t>(8), get_arg_val<uint32_t>(9));
+            send_piece_stats(
+                0,
+                get_arg_val<uint32_t>(rt::GATHER_TILE),
+                get_arg_val<uint32_t>(rt::GATHER_ROW),
+                get_arg_val<uint32_t>(rt::PAD_TILES));
             uint32_t pieces = 1;
             if constexpr (ragged) {
                 if (tail_tiles > 0) {
                     send_piece_stats(
-                        1, get_arg_val<uint32_t>(13), get_arg_val<uint32_t>(14), get_arg_val<uint32_t>(15));
+                        1,
+                        get_arg_val<uint32_t>(rt::TAIL_GATHER_TILE),
+                        get_arg_val<uint32_t>(rt::TAIL_GATHER_ROW),
+                        get_arg_val<uint32_t>(rt::TAIL_PAD_TILES));
                     pieces = 2;
                 }
             }
@@ -517,7 +530,7 @@ void kernel_main() {
                 noc_async_write_barrier();
             }
             // One-row split (Perf 2, online combine): this piece's gather tile's 6-bit count field.
-            gather.up(noc, root_x, root_y, ragged ? pieces : (1u << (6 * get_arg_val<uint32_t>(7))));
+            gather.up(noc, root_x, root_y, ragged ? pieces : (1u << (6 * get_arg_val<uint32_t>(rt::GATHER_TILE))));
         }
     }
 

@@ -24,7 +24,7 @@
 #include "api/core_local_mem.h"
 #include "api/dataflow/noc.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
-#include "ttnn/ttnn/operations/aten_softmax/kernels/aten_softmax_tile_layout.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_softmax/device/kernels/aten_softmax_tile_layout.hpp"
 
 namespace aten_softmax {
 
