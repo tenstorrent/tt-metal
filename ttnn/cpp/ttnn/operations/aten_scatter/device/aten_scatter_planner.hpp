@@ -16,6 +16,7 @@
 #include <tt-metalium/core_coord.hpp>
 
 #include "aten_scatter_device_operation_types.hpp"
+#include "kernels/aten_scatter_args.hpp"
 
 namespace ttnn::operations::aten_scatter::planner {
 
@@ -185,11 +186,11 @@ struct IndexReducePlan {
     bool partial_cols;
     bool index_mcast;  // n <= E: core 0's reader multicasts the index
     // one RISC's region of each scratch CB, by CB id (kernels/aten_scatter_args.hpp::cb::IR_*); the CB is twice it
-    std::array<uint32_t, 5> region_bytes;
+    std::array<uint32_t, ::aten_scatter::cb::IR_SYNC + 1> region_bytes;
 };
 
 // scatter (Python _scatter_descriptor).
-constexpr uint32_t SC_MAX_LEAD = 6;
+constexpr uint32_t SC_MAX_LEAD = ::aten_scatter::sc_common::MAX_LEAD;
 struct ScatterPlan {
     uint32_t w;
     uint32_t h;
@@ -224,7 +225,7 @@ struct ScatterPlan {
     bool fixed;
     bool partial_cols;
     // CB sizes by CB id (kernels/aten_scatter_args.hpp::cb::SC_*, ids 0..11), scratch-rounded as the Python
-    std::array<uint32_t, 12> cb_bytes;
+    std::array<uint32_t, ::aten_scatter::cb::SC_BITMAP + 1> cb_bytes;
 };
 
 using Plan = std::variant<SrcTilePlan, ColsPlan, IndexReducePlan, ScatterPlan>;

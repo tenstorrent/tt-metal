@@ -9,7 +9,8 @@ using namespace tt::tt_metal;
 
 namespace {
 
-// The op writes x in place, so a preallocated output must be x itself: x's spec and x's buffer.
+// The op writes x in place, so a preallocated output must be x itself: x's spec and x's buffer. (The public entry
+// copies x into a distinct output_tensor first and launches the op on that output as x.)
 void validate_given_output(const AtenScatterInputs& t) {
     if (!t.output.has_value()) {
         return;
