@@ -101,6 +101,14 @@ def _extra_padding(device, t):
     return host.to(ttnn.TILE_LAYOUT).to(device)
 
 
+def _view(t):
+    """A view of t's memory: a TILE reshape that keeps the last two dims gets its own buffer at t's address."""
+    shape = list(t.shape)
+    view = ttnn.reshape(ttnn.reshape(t, [shape[0] * shape[1], 1, shape[2], shape[3]]), shape)
+    assert view.buffer_unique_id() == t.buffer_unique_id(), "not a view"
+    return view
+
+
 def _i32(device, values):
     return ttnn.from_torch(
         torch.tensor(values, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
@@ -250,6 +258,13 @@ RULES = [
     (
         "output_tensor in initial_state's buffer",  # T = HV = K: o has the state's shape
         lambda d, x: (lambda s: dict(repl=_inputs(t=32, hv=32, k=32, v=32), initial_state=s, output_tensor=s))(
+            _dev(d, _inputs(t=32, hv=32, k=32, v=32)["initial_state"])
+        ),
+        r"output_tensor must not share initial_state's buffer",
+    ),
+    (
+        "output_tensor in a view of initial_state",
+        lambda d, x: (lambda s: dict(repl=_inputs(t=32, hv=32, k=32, v=32), initial_state=s, output_tensor=_view(s)))(
             _dev(d, _inputs(t=32, hv=32, k=32, v=32)["initial_state"])
         ),
         r"output_tensor must not share initial_state's buffer",
@@ -457,6 +472,8 @@ def test_output_tensor_in_q_or_k_buffer(device, shared, expect_error):
     buf = _dev(device, x[shared])
     with expect_error(RuntimeError, r"output_tensor shares q's or k's buffer"):
         _op(device, x, dev_repl={shared: buf}, output_tensor=buf, program_config=Config(num_slices=4))
+    with expect_error(RuntimeError, r"output_tensor shares q's or k's buffer"):
+        _op(device, x, dev_repl={shared: buf}, output_tensor=_view(buf), program_config=Config(num_slices=4))
 
 
 @hw_only
