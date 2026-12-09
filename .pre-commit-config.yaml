@@ -109,8 +109,14 @@ repos:
       entry: python3 scripts/check_import_layering.py
       language: system
       pass_filenames: false
-      # Editing the script rescans ttnn/ and models/.
-      files: ^(ttnn/.*\.py|models/.*\.py|scripts/check_import_layering\.py)$
+      # Editing the script rescans ttnn/ and models/, including notebooks and external symlink targets.
+      files: |
+        (?x)^(
+          ttnn/.*\.(py|ipynb)|
+          models/.*\.(py|ipynb)|
+          tests/didt/test_deepseek_v3_128k_matmul\.py|
+          scripts/check_import_layering\.py
+        )$
 - repo: local
   hooks:
     - id: check-unit-tests-do-not-import-models
