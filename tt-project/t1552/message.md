@@ -6,7 +6,7 @@ Order: message id 3815, 'try to make sure colors don't change with erosmax.' Mod
 - square-asis: commit [@SQ@](https://github.com/tenstorrent/tt-metal/commit/@SQ@) is on origin/ltx-rt. 768x768 at 4, 8, 10 and 15 s.
 - 15s-asis: commit [@L15@](https://github.com/tenstorrent/tt-metal/commit/@L15@) is on origin/ltx-rt. 15 s 1344x768.
 
-Both went in under your standing rule (message id 3135): they miss line 1 on some frames, and I recommend them because on every pair the trimmed clip is nearer the start picture wherever the picture still shows, and nothing but colour changes (luma planes byte-equal on all 15 pairs). Sulphur has one note per commit; serving only needs a head with them.
+Both went in under your standing rule (message id 3135): they miss line 1 on some frames, and I recommend them because on every pair the trimmed clip is nearer the start picture wherever the picture still shows, and nothing but colour changes (luma planes byte-equal on all 15 pairs). A note per commit is queued for sulphur (FastH3's notes to it are limited to 10 an hour); serving only needs a head with them.
 
 **Rows.** Colour of the clip over the start picture's (1.00 = same). on = trims on, off = same-noise twin with the trims off.
 
