@@ -63,3 +63,33 @@ Next step, in order:
    forwards beside blx04's, the box's load; take the row again when the load was over 16). `CPU_ONLY`: one note to Quad.
 3. Write `/home/smarton/fasth3-d26u08/READY` and `tt-project/t1594/READY` (same text), post `READY: yyz2-d26u08` naming the
    lane folder and the marker's full path, then `ttp obligation receipt o634 "<evidence>"`.
+
+## State at 01:14 EST 12-09 (run 6024, after its 5th compaction)
+
+- CPU-side set-up on yyz2-d26u08 is done except the adapters copy (detached `adapters1594`, 1.4 G of 4 G):
+  DONE-small, -venv, -src, -build, -check, -flash, -base, -transformer; `box1594` rc 0. ltx-rt ba296b215de6 built
+  on the box (1687 steps, `BUILD_OK 1 _ttnn, 40 libs, 7.3G`), `IMPORT_OK torch 2.11.0+cpu`, `SHA_OK flash: 9 files`,
+  `SHA_OK base: 45 files`. 348 G free in the lane's disk.
+- chain1594c: rc 4, job b1-060659 rc 2 (the chain did not pass the plan; fixed in d6210d04294d).
+- chain1594d: rc 4. Job b1-060759 (leaf build, label flashon-d26b) ended rc 6 at 01:08:11 EST after 0.43 s. First
+  error line of `/home/smarton/fasth3-d26u08/jobs/b1-060759/flash.log`:
+  `E       RuntimeError: Query mappings failed on device 0 (0000:01:00.0): No such device`
+  (tt-umd src/pcie/pci_device.cpp:482, from `GetNumPCIeDevices()` at fixture set-up). Nothing was opened or written.
+- Cause, by read-only reads at 01:09-01:13 EST: the chips are on PCI (32 of 32, driver bound, D0, AER counters 0,
+  32 device nodes, re-created 00:43:53 EST), but their firmware does not answer: `tt_heartbeat`,
+  `tt_fw_bundle_ver`, `tt_aiclk`, `tt_card_type` of chip 0 read "No data available"; the heartbeat reads on 1 of 32
+  chips. On yyz2-d30u08 (same tt-kmd 2.11.0) `tt_fw_bundle_ver` reads 19.17.1.0. Task 1585 saw the same open error
+  on exabox nodes whose chips did not answer. So it is the box's state after Quad's run, not our tree.
+- Coordinator update of 01:10 EST: Quad's run ended 00:44 EST, chip 08:00.0 dropped off PCIe mid-run, the in-run
+  glx_reset failed, tt-smi -f could not read the chips at 00:46 EST. The coordinator asked Quad to run the
+  glx_reset and to say when tt-smi reads 32 chips. For this task: a read-only chip read under the lock first; if
+  the chips do not read, open no device, a ROWS line with the read, wait for Quad's word, one reminder after
+  30 minutes. READY only after 32 chips read and the proof clip ran. First job after READY: task 1561's checks.
+- The second order text of 01:10 EST (user msg #4386, ltxserver on f201) does not touch this task.
+
+Next steps:
+1. `job1594.sh chips` also counts the chips whose firmware answers (sysfs `tt_fw_bundle_ver`); the chain waits
+   until 32 answer (read under the lock, once every 2 minutes), then builds the leaves and renders the proof clip.
+2. Start it as `chain1594e` (probe1594.sh names it), post the ROWS line (CPU only so far), hand off `waiting`.
+3. On the wake: read `/home/smarton/fasth3/data/t1594/ROWS.txt`, judge, write PROOF.txt, `ready1594.sh put`,
+   post `READY: yyz2-d26u08`, `ttp obligation receipt o634`.
