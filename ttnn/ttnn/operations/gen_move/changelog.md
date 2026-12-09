@@ -147,3 +147,135 @@
     `test_gen_move_answers_non_block_sharded`. The refinement overturns that refusal.
   - perf/test_gen_move_vs_stock.py + perf/gen_move_vs_stock_report.py.
   - shim/gen_move_shim_plugin.py.
+
+## Perf 1 — perf tournament (round 1 of 1)
+- Date: 2026-12-09. Chip 0, Blackhole p150b. SUPPORTED unchanged.
+- Focus: LOOSE_CASES[0] (flagged), c1 (1,1,2048,256) bfloat8_b TILE, L1 BLOCK_SHARDED (0,0)-(7,7),
+  shard (256,32), d = +4352 B per core. It holds 512 tiles. Guard set: c1_d0, c1_full and
+  c1_lowest (the same cell under the other storage setups). Device = DEVICE KERNEL DURATION,
+  median of launches 2..12 in one process. Host = wall time of the Python call alone, median of
+  launches 2..12 (`generated/meta/gen_move/bench/bench_cases.py`).
+
+### Measured breakdown (before)
+- Device ablation: the l1_self kernel at pinned src/dst, 64 cores, R = 2
+  (`perf_experiments/host_breakdown/test_device_ablation.py`):
+
+  | case | ns | what it is |
+  |---|---|---|
+  | floor (src == dst) | 202 | launch + plan |
+  | disjoint, d = +8704 | 333 | floor + one 4352-B self read per mover + one barrier |
+  | **overlap, d = +4352 (focus)** | **404** | floor + two dependent read round trips per mover |
+  | overlap, d = +1088 | 778 | floor + eight dependent read round trips |
+
+  - The disjoint copy is ~130 ns over the floor: one NoC transfer's latency plus 4352 B at
+    60 B/cycle. That is at its DM roofline, so no idea targeted it.
+  - The focus case pays ~70 ns more: one extra dependent round trip (a full read barrier per
+    chunk).
+- Host, per step (`test_host_steps.py`, `test_dispatch_steps.py`, real pass):
+
+  | case | gen_move | stock | gen_move's steps |
+  |---|---|---|---|
+  | d = 0 | 112 us | 54 us | allocate ~40, deallocate ~8, `_cache_key` 21 us × 2 per call, region_bytes ~11, validate ~7 |
+  | d ≠ 0 | 167 us | 83 us | adds generic_op ~37 and descriptor rebuild 3–11 |
+
+- Ranked bottlenecks:
+  1. Host Python overhead, ~60 us per call on every case. It decides d = 0, where neither
+     implementation launches a program.
+  2. The overlap regime's second dependent round trip, ~70 ns.
+  3. The disjoint copy, at roofline, so not targeted.
+- Operator findings: confirmed. The device already beat stock, and the loss was host time.
+- Instrumentation: the op's G6_ZONE scopes (opt-in, define `G6_MOVE_ZONES`) are kept. The
+  `perf_instrumentation.hpp` header does not exist in this checkout. G6_MOVE_FLUSH replaces
+  G6_MOVE_BARRIER on the new path.
+
+### Portfolio and verdicts
+- **host_fast_path** (operator candidate 1): **WIN**, host us per call:
+
+  | variant | c1_d0 | c1_half | c1_full | c1_lowest |
+  |---|---|---|---|---|
+  | stock | 55.4 | 82.5 | 83.3 | 81.4 |
+  | baseline | 115.2 | 167.6 | 167.6 | 162.0 |
+  | one lookup | 64.5 | 109.8 | 110.4 | 106.8 |
+  | + raw bindings | 58.7 | 105.7 | 107.2 | 105.1 |
+  | + prebuilt descriptor + custom hash | 59.2 | 95.3 | 94.9 | 92.9 |
+  | lean key | 56.8 | 92.7 | 92.6 | 90.6 |
+
+  - Domain: everywhere. The l1_stage, dram_stage, L1 interleaved and RM height-sharded cells
+    are all faster, by 70–110 us per call. Relayout was flat in isolation.
+  - TensorSpec, Shape and Tile hash by id, so a value key plus spec equality is used.
+  - Artifacts: `tests/ttnn/unit_tests/operations/gen_move/perf_experiments/host_fast_path/`.
+- **overlap_write_flush** (operator candidate 2): **WIN**. A self-aimed write plus
+  `writes_flushed` per chunk replaces the read plus read barrier.
+
+  | variant | floor | up_half | up_full | up_tile | down_half |
+  |---|---|---|---|---|---|
+  | read (op) | 202 | 409 | 324 | 779 | 430 |
+  | **write** | 205 | **376** | 330 | **650** | **396** |
+  | write_state | — | 389 | 341 | 628 | — |
+  | posted | — | 375 | 313 | 638 | — |
+  | mixed | — | 403 | — | — | — |
+
+  - posted is not graduatable: posted writes return no ack, so no guarantee the bytes have
+    landed at exit.
+  - Domain: everywhere. Overlap is 7–38 % faster for both signs of d, |d| from 16 B to S − 16,
+    R = 1 and 2, and S = 2176, 8704 and 17408. Disjoint is flat (±2 %).
+  - Correctness: 396/396 bit-exact. The watcher run was clean.
+  - Caveat: a no-wait negative control also passed, so correctness rests on the API contract.
+    `noc_async_writes_flushed` waits until the writes have departed, i.e. the source has left L1.
+  - Artifacts: `perf_experiments/overlap_write_flush/`.
+- Nulls: none were floated. Only two ideas had headroom; the disjoint copy is at roofline.
+
+### Graduated (both non-conflicting: host vs kernel), each as the op's one path
+1. **overlap_write_flush** (commit "Perf 1: gen_move l1_self overlap regime ...").
+   - `gen_move_reader.cpp` now uses a self-aimed `async_write`, `async_writes_flushed` per
+     overlapping chunk, and one `async_write_barrier` at the end.
+   - Deleted: the read path, the INFLIGHT_DEPTH trid pipeline (CT arg, knob, tests' `depth`
+     axis), and the `local_copy_helpers_dataflow` include.
+   - No carve-out.
+2. **host_fast_path** (commit "Perf 1: gen_move host fast path ...").
+   - Every call goes through `_entry()`: one lookup by (memory_config, page count, knob tuple),
+     verified by spec equality. validate() runs fully on a miss. The dynamic checks and the
+     SUPPORTED re-check run on every hit.
+   - The entry holds the out spec, region, plan, programs, the relayout src_info / key and the CB
+     base.
+   - `CachedProgram.descriptor()` builds its descriptor once, with `custom_program_hash`, and
+     patches the common RT args in place.
+   - Raw `deallocate` / `allocate_tensor_on_device` / `generic_op` bindings.
+   - Deleted: the per-call double `_cache_key`, per-call region_bytes and the per-call descriptor
+     rebuild. The relayout branch uses the same entry; no carve-out.
+
+### Whole op, before → after (guard set)
+
+| case | device ns, gen_move | device ns, stock | host us, gen_move | host us, stock |
+|---|---|---|---|---|
+| **c1_half (focus)** | **408 → 370 (374 re-run)** | 469 | **162.3 → 102.4** | 81.2 |
+| c1_full | 321 → 321 (319) | 405 | 179.2 → 94.8 | 88.4 |
+| c1_lowest | 321 → 321 | 401 | 158.6 → 84.3 | 109.7 (noisy) |
+| c1_d0 | no program (unchanged) | no program | 113.4 → 56.8 (56.4 re-run) | 54.1 (54.3) |
+
+- One program per call when d ≠ 0, none at d = 0, as before.
+- The lead's move.csv A/B (Panoptic c1, disjoint) was not re-run. Its regime is c1_full's, which
+  is unchanged on device.
+- Golden 9/9 throughout. Op tests: 236 passed (ttnn_calls, acceptance, kernel regimes,
+  precision).
+- Remaining host gap to stock:
+  - d = 0: +2.1–2.7 us (~4 %), just above the noise band. allocate + deallocate cost ~48 us
+    both sides. The rest is ~6 binding calls, each ~1 us cold after a synchronize.
+  - d ≠ 0: +6–21 us. Almost all of it is inside generic_op (~30 us), which Python cannot reach.
+- Operator's lead goal: device time wins on every case, and programs per call tie. Host time
+  still loses at d = 0 by ~4 % and at d ≠ 0 by 7–26 %. Host gaps were halved but not closed.
+
+### Operator candidates
+- operator candidate 1: graduated.
+  - Host us: c1_d0 113.4 → 56.8, c1_half 162.3 → 102.4, c1_full 179.2 → 94.8,
+    c1_lowest 158.6 → 84.3.
+  - Guard-set device ns unchanged: c1_half 370 → 374, c1_full 321 → 319.
+- operator candidate 2: graduated.
+  - Guard-set device ns: c1_half 408 → 370, c1_full 321 → 321, c1_lowest 321 → 321; pinned
+    d = +1088 778 → 653.
+  - Host unchanged.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| dataflow_kernel_lib local-copy helpers (`local_copy_helpers_dataflow.hpp`: `local_addr` / `set_read_trid` / read-based local copy) | capability | Only a self-aimed READ (destination = typed buffer) is offered for an in-L1 local copy. There is no self-aimed WRITE form with a "source departed" wait (writes_flushed), which is what a memmove hazard chain needs. The kernel uses the core `Noc` API (`async_write` with `CoreLocalMem` src/dst, `async_writes_flushed`, `async_write_barrier`), not raw LLK. | 409 (pinned up_half, read + barrier) | 376 (write + flush) | gen_move_reader.cpp:110 |
