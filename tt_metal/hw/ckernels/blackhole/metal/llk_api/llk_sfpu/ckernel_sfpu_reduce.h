@@ -2190,24 +2190,89 @@ inline void init_reduce_max_min_int32_signed() {
     load_replay_buf(INT32_COL_SWAP_CHAIN_START, INT32_COL_SWAP_CHAIN_LEN, [] { int32_col_swap_chain(); });
 }
 
+// Int32 / UInt32 column MAX/MIN without the swap-order map. SFPSWAP ranks raw words in sign-magnitude order, which
+// agrees with two's-complement and unsigned order except that the words with bit 31 set rank in reverse, below
+// the rest. So the extremum of a set follows from its sign-magnitude maximum hi and minimum lo, which one swap
+// tournament tracks together:
+//   Int32 MAX:  hi if hi >= 0, else lo (all negative: the reversed order makes lo the largest)
+//   UInt32 MAX: lo if lo has bit 31 set (the largest of those), else hi
+// MIN is ~MAX(~x): ~ reverses both orders, so MIN complements each loaded row group and the result.
+
+/**
+ * @brief Load one Int32 / UInt32 column operand into @p reg, complemented for MIN.
+ */
+template <std::uint32_t reg, std::uint32_t addr, bool complement>
+inline void load_int32_col_operand() {
+    TTI_SFPLOAD(reg, InstrModLoadStore::INT32, ADDR_MOD_7, addr);
+    if constexpr (complement) {
+        TTI_SFPNOT(0, reg, reg, 0);
+    }
+}
+
+/**
+ * @brief Fold two more row groups into the running sign-magnitude maximum @p hi and minimum @p lo. 3 SFPSWAPs
+ *        per 2 operands. Needs the default direction (VC gets the maximum).
+ */
+template <
+    std::uint32_t hi,
+    std::uint32_t lo,
+    std::uint32_t t0,
+    std::uint32_t t1,
+    std::uint32_t addr0,
+    std::uint32_t addr1,
+    bool complement>
+inline void int32_col_fold_pair() {
+    load_int32_col_operand<t0, addr0, complement>();
+    load_int32_col_operand<t1, addr1, complement>();
+    TTI_SFPSWAP(0, t0, t1, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);  // t0 = max, t1 = min
+    TTI_SFPSWAP(0, hi, t0, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    TTI_SFPSWAP(0, t1, lo, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+}
+
+/**
+ * @brief Sign-magnitude maximum and minimum of column register @p col's 8 row groups (upper and lower face)
+ *        into @p hi and @p lo, using @p t0 / @p t1 as scratch. 10 SFPSWAPs, the minimum for 8 operands.
+ */
+template <std::uint32_t col, std::uint32_t hi, std::uint32_t lo, std::uint32_t t0, std::uint32_t t1, bool complement>
+inline void int32_col_hi_lo() {
+    constexpr std::uint32_t j = col / 2;
+    constexpr std::uint32_t odd = col % 2;
+    constexpr std::uint32_t upper = COL_REDUCE_FACE_ADDRS[j][odd] + COL_REDUCE_COLUMN_OFFSETS[odd];
+    constexpr std::uint32_t lower = COL_REDUCE_FACE_ADDRS[j][2 + odd] + COL_REDUCE_COLUMN_OFFSETS[2 + odd];
+    static_assert(manual_col_lreg(j, odd) == col, "column register order");
+
+    load_int32_col_operand<hi, upper, complement>();
+    load_int32_col_operand<lo, upper + ROWS_PER_LOAD, complement>();
+    TTI_SFPSWAP(0, hi, lo, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    int32_col_fold_pair<hi, lo, t0, t1, upper + 2 * ROWS_PER_LOAD, upper + 3 * ROWS_PER_LOAD, complement>();
+    int32_col_fold_pair<hi, lo, t0, t1, lower, lower + ROWS_PER_LOAD, complement>();
+    int32_col_fold_pair<hi, lo, t0, t1, lower + 2 * ROWS_PER_LOAD, lower + 3 * ROWS_PER_LOAD, complement>();
+}
+
+/**
+ * @brief Pick the Int32 (or, with @p flip_sign, UInt32) maximum of a set from its sign-magnitude maximum @p hi
+ *        and minimum @p lo, into @p hi.
+ */
+template <std::uint32_t hi, std::uint32_t lo, bool flip_sign>
+inline void int32_select_max() {
+    TTI_SFPSETCC(0, flip_sign ? lo : hi, 0, sfpi::SFPSETCC_MOD1_LREG_LT0);
+    TTI_SFPMOV(0, lo, hi, 0);
+    TTI_SFPENCC(0, 0, 0, 0);
+}
+
 /**
  * @brief Column-wise MAX/MIN reduction for Int32 and UInt32, single 32x32 tile, correct over the full range
- *        (INT32_MIN and bit-31-set UInt32 included). Same manual load/reduce/transpose structure as
- *        calculate_reduce_max_min_uint16. Each loaded row group is mapped into SFPSWAP order, so the
- *        recorded 3-swap chain and the lower-face folds are plain SFPSWAPs; the four results are mapped back
- *        once, on LREG0, inside emit_manual_col_reduce. Int32 MAX/MIN only supports a single tile
- *        (block_rt_dim == 1).
+ *        (INT32_MIN and bit-31-set UInt32 included), with no order map (see above). Int32 MAX/MIN only supports
+ *        a single tile (block_rt_dim == 1).
  *
- * @tparam pool_type MAX or MIN. MAX is the inverted swap direction here; it is set on entry, not taken from
- *         the init.
+ * LREG0-3 collect the column registers' sign-magnitude maxima and LREG4-7 their minima. Eight registers leave
+ * too little scratch for the last columns, so columns 0 and 1 are resolved to their actual maximum first, which
+ * stands for both. The cross-row reduce transposes both halves at once, takes the maximum chain into LREG0 and
+ * the minimum chain into LREG4, and resolves once more.
+ *
+ * @tparam pool_type MAX or MIN. Both use the default swap direction, set on entry.
  * @tparam reduce_dim The reduction dimension; must be REDUCE_COL for this helper.
- * @tparam flip_sign UInt32: fold the bit-31 flip into the order maps, so this path needs no separate
- *         pass over Dest around it.
- *
- * @note UInt32 (flip_sign) borrows UINT32_SWAP_ORDER_REG (LREG13) on entry for the 3-instruction map and
- *       rewrites ROW_MERGE_MASK_ODD before returning, so a row reduce under the same init still finds its
- *       mask; init_reduce has no reduce_dim, so that ordering is the only guarantee. Both the borrow and
- *       the restore clobber LREG0, which is dead at each point.
+ * @tparam flip_sign UInt32 rather than Int32 order.
  */
 template <PoolType pool_type, ReduceDim reduce_dim, bool flip_sign>
 inline void calculate_reduce_max_min_int32_col() {
@@ -2215,50 +2280,40 @@ inline void calculate_reduce_max_min_int32_col() {
     static_assert(
         pool_type == PoolType::MAX || pool_type == PoolType::MIN,
         "Only MAX and MIN pool types are supported for this function");
+    constexpr bool complement = pool_type == PoolType::MIN;
 
-    // Set this path's direction on entry: under one shared init a preceding row MAX/MIN leaves the row
-    // convention, which is inverted here.
-    set_manual_col_swap_direction<pool_type>();
+    // VC gets the maximum, VD the minimum. Set on entry: a preceding reduce under one shared init may have
+    // left the other direction.
+    set_sfpswap_direction<false>();
 
-    // UInt32 only: borrow LREG13 for 0x80000000 so every map is uint32_swap_order_bit31 (3 instructions)
-    // rather than uint32_to_swap_order (4). This path never calls row_merge_select, which is what normally
-    // owns LREG13; the masks are restored below, before any row reduce under the same init can read them.
-    constexpr bool bit31_in_lreg = flip_sign;
-    if constexpr (bit31_in_lreg) {
-        // bf16 0x8000 << 16 == fp32 0x80000000, so one SFPLOADI covers the whole word where
-        // _sfpu_load_config32_ would spend two (its low half is zero here). Same pattern as
-        // _restore_lconst_neg1_. Clobbers LREG0, which is dead on entry.
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, UINT32_SWAP_ORDER_BIT31 >> 16);
-        TTI_SFPCONFIG(0 /* Immediate */, UINT32_SWAP_ORDER_REG, sfpi::SFPCONFIG_MOD1_SRC_R0_LREG0);
+    int32_col_hi_lo<0, p_sfpu::LREG0, p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG3, complement>();
+    int32_select_max<p_sfpu::LREG0, p_sfpu::LREG4, flip_sign>();
+    int32_col_hi_lo<1, p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LREG2, p_sfpu::LREG3, complement>();
+    int32_select_max<p_sfpu::LREG1, p_sfpu::LREG5, flip_sign>();
+    int32_col_hi_lo<2, p_sfpu::LREG2, p_sfpu::LREG6, p_sfpu::LREG4, p_sfpu::LREG5, complement>();
+    int32_col_hi_lo<3, p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG4, p_sfpu::LREG5, complement>();
+    TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG4, 0);
+    TTI_SFPMOV(0, p_sfpu::LREG1, p_sfpu::LREG5, 0);
+
+    // Row group r of every column register lands in LREG r (maxima) and LREG 4+r (minima).
+    TTI_SFPTRANSP(0, 0, 0, 0);
+    TTI_SFPSWAP(0, p_sfpu::LREG2, p_sfpu::LREG3, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG7, p_sfpu::LREG6, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG6, p_sfpu::LREG5, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG5, p_sfpu::LREG4, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    int32_select_max<p_sfpu::LREG0, p_sfpu::LREG4, flip_sign>();
+    if constexpr (complement) {
+        // LREG1-3 become rows 1-3 of the stored rows, which a following reduce of the same tile reads.
+        TTI_SFPNOT(0, p_sfpu::LREG0, p_sfpu::LREG0, 0);
+        TTI_SFPNOT(0, p_sfpu::LREG1, p_sfpu::LREG1, 0);
+        TTI_SFPNOT(0, p_sfpu::LREG2, p_sfpu::LREG2, 0);
+        TTI_SFPNOT(0, p_sfpu::LREG3, p_sfpu::LREG3, 0);
     }
-
-    // Reduce each face within itself, collected in its column register in LREG0-3 without a dest round-trip.
-    // Every loaded row group is mapped once; the collected partials stay mapped through emit_manual_col_reduce.
-    reduce_upper_faces_in_place<
-        InstrModLoadStore::INT32,
-        false /*clear_high_bits*/,
-        true /*map_order*/,
-        flip_sign,
-        bit31_in_lreg>();
-    fold_lower_faces<
-        InstrModLoadStore::INT32,
-        false /*clear_high_bits*/,
-        true /*map_order*/,
-        flip_sign,
-        bit31_in_lreg>();
-
-    // One cross-row reduce per tile, in place on LREG0-3, mapping the results back to the stored bits once.
-    emit_manual_col_reduce<true /*map_order*/, flip_sign, bit31_in_lreg>();
+    TTI_SFPTRANSP(0, 0, 0, 0);
 
     store_manual_col_results<static_cast<std::uint32_t>(InstrModLoadStore::INT32)>();
-
-    if constexpr (bit31_in_lreg) {
-        // Give LREG13 back to the merged row butterfly: init_reduce has no reduce_dim, so a row reduce can
-        // follow this call under the same init (multidim ColRow). Only LREG13 was borrowed, so only its
-        // mask is rewritten; LREG14 still holds what init_reduce wrote. Clobbers LREG0, dead after the
-        // stores.
-        restore_row_merge_mask_odd();
-    }
 }
 
 // ============================================================================
