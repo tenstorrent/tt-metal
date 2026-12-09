@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/core_coord.hpp>
 #include <tt-metalium/math.hpp>
 #include <tt-metalium/work_split.hpp>
 #include <tt_stl/assert.hpp>
@@ -21,16 +22,19 @@ namespace ttnn::operations::aten_typecast::detail {
 
 namespace {
 
-// ---- blocking knobs (single sources) ----
-// Lower bound on a core's assignment.
+// ---- blocking knobs (single sources; scheduling choices, not hardware facts) ----
+// Lower bound on a core's assignment, in tiles (grid-synchronization lamp).
 constexpr uint32_t kMinTilesPerCore = 1;
-// Pipeline depth: a core's assignment is cut into at least this many blocks (as far as its tile count allows).
+// Pipeline depth, in blocks: a core's assignment is cut into at least this many blocks (as far as its tile count
+// allows) so that read, convert and write of different blocks overlap inside the core.
 constexpr uint32_t kMinBlocksPerCore = 4;
-// Cap on block_tiles (tiles).
+// Cap on block_tiles, in tiles (further capped by the DEST group, kDestGroupTiles).
 constexpr uint32_t kBlockTilesCap = 4;
-// CB depth in blocks.
+// CB depth, in blocks: every block the CB holds may be in flight on the reader's transaction-id ring.
 constexpr uint32_t kBufferDepthBlocks = 4;
-// Bank affinity and the grouped ("dram_column") range order apply from this many tiles per core.
+// Bank affinity and the grouped ("dram_column") range order apply from this many tiles per core. At one tile per
+// core consecutive cores already rotate over the banks and the grouped order measured slower (+3..+6%); from two
+// tiles per core a contiguous range can straddle the two DRAM columns, and the grouped order wins (-11..-16%).
 constexpr uint32_t kBankAffinityMinTiles = 2;
 // ---- mechanism caps (hardware facts) ----
 // fp32 DEST in half-sync holds 4 tiles: one block is one DEST group.
@@ -151,13 +155,9 @@ std::vector<Segment> core_segments(
 std::vector<CoreCoord> affinity_cores(
     const std::vector<Segment>& segments, const CoreCoord& grid, const std::vector<CoreCoord>& anchors, bool affinity) {
     const auto num_cores = static_cast<uint32_t>(segments.size());
-    std::vector<CoreCoord> all_cores;
-    all_cores.reserve(num_cores);
-    for (size_t y = 0; y < grid.y && all_cores.size() < num_cores; ++y) {
-        for (size_t x = 0; x < grid.x && all_cores.size() < num_cores; ++x) {
-            all_cores.emplace_back(x, y);
-        }
-    }
+    // The first num_cores cores of the grid in row-major order: the cores of the row-wise core set.
+    std::vector<CoreCoord> all_cores = tt::tt_metal::grid_to_cores(
+        num_cores, static_cast<uint32_t>(grid.x), static_cast<uint32_t>(grid.y), /*row_wise=*/true);
     if (!affinity || anchors.size() <= 1) {
         return all_cores;
     }

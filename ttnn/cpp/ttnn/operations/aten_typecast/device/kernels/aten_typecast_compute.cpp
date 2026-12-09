@@ -20,9 +20,9 @@
 // the reader / writer halves of the bundle (BH p150b, (3, 50, 200), 1 tile per core): -10..-12.5% whole-op; this
 // half alone moves each core's chain end -45..-73 ns.
 //
-// The selected recipe id is positional compile-time arg 2, chosen by the host's single (src, dst) -> recipe table
-// (aten_typecast_program_descriptor.py). The id of every recipe arrives as a named compile-time arg
-// "recipe_<name>" from that same module, so no id number is written here.
+// The selected recipe id is compile-time arg compute_ct::RECIPE, chosen by the host's single (src, dst) -> recipe
+// table (select_recipe, aten_typecast_program_factory.cpp). The id of every recipe arrives as a named compile-time
+// arg "recipe_<name>" from that same factory, so no id number is written here.
 //
 // The Refinement 2 elements (WrapInt, NonzeroFloat, NonzeroInt) are custom sfpi DEST-only chain elements in
 // aten_typecast_elements.hpp. The rounding recipes' elements (RneBf16, TruncInt32, I2fRneBf16, E4m3, I2fE4m3) are
