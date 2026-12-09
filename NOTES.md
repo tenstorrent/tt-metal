@@ -337,3 +337,20 @@ Checks on 2b2e9aef9905 running (state/runs/6130/checks.out). Next: `ttp push --d
   `ttp obligation receipt o569`.
 - Nothing is left. The land worktree `worktrees/t1626-land` is removed; this branch holds notes and drivers only
   (hand-off with `no_push`).
+
+## The hand-off check's de-slop findings (04:55 EST 12-09): all stay, with the reason
+
+The scan counted the drivers of `tt-project/t1626/` against task 1592's in `tt-project/t1592/` (both only on this
+branch, which does not reach ltx-rt; the landed change is 21 lines in `models/` with none of these findings).
+- `drive_t1626.py` is a copy of `drive_t1592.py` with the latent table changed (condition rows and keyframe anchors per
+  latent). That is where the duplicate bodies and names, the magic numbers, the 4 globals and the 217-line test
+  function come from. It stays as it is: it is the file the device job ran (same bytes as
+  `/home/smarton/fasth3/data/t1626/drivers/`, one commit, made before the job), and the rows and seconds of this task
+  come from it. A rewrite now would put a driver on record that never ran, and only another device job could prove it.
+- It could not import task 1592's driver: that one reads `T1592_*` settings at import, and `set_fidelity`, `warmvae`
+  and `warm` are closures inside its test function. Sharing them would have meant rewriting task 1592's record too.
+- `crc`, `job`, `errs`, `holders` (shell) and `dt` (rows script) are local names in per-task scripts.
+- The better build would have been one decode-job driver that takes its latent table from a file. I did not build it.
+  The next decode job needs no new copy: `drive_t1626.py` takes any token-row latent by `T1626_STLAT` /
+  `T1626_M10LAT` (file, frames, condition rows, anchors, forwards in `LATENTS`), task 1592's `m10` among them.
+- No follow-up filed for the clean-up: it is no landing work.
