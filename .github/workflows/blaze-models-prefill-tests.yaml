@@ -262,6 +262,10 @@ jobs:
             title: "(Kimi-K3.1) packed disaggregated prefill SC4 [RING,RING] perf"
             sc4_only: true
             ref: sc4_rr
+          - model: kimi_k3_1_dflash
+            title: "(Kimi-K3.1) DFlash2 disaggregated prefill SC4 [RING,RING] perf"
+            sc4_only: true
+            ref: sc4_rr
           # sc4 alone: GLM-5.4 runs only its four-stage production placement.
           - model: glm54
             title: "(GLM-5.4-744B) disaggregated prefill SC4 perf"
