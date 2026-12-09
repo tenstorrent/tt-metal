@@ -1,0 +1,3 @@
+mux_client_request_session: read from master failed: Broken pipe
+kex_exchange_identification: Connection closed by remote host
+Connection closed by 127.0.0.1 port 2253
