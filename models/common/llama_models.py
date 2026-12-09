@@ -148,7 +148,7 @@ def create_vision_mask(
 
 
 def encode_content(content, images, image_token):
-    if isinstance(content, Image):
+    if isinstance(content, Image.Image):
         images.append(content)
         assert image_token is not None
         return image_token
