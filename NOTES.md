@@ -89,3 +89,41 @@ wait on tt-project/t1574/chain1574.done).
 out/<label>/*.json; timing table (fasth3_ab.py), picture rows (t1526/qual1526.sh, verdict1526.py as models),
 VBench via fasth3-score, verdict by the RULE, landing per cell (ttp checks --target origin/ltx-rt, ponytail review,
 ttp push), landed notes, fasth3-gap-row, notes to sulphur, ttp obligation receipt o569.
+
+## Chain started (2026-12-08 23:29 EST, run 5966, after compaction 9)
+- The coordinator lifted FastH3's blx04 pause (update 23:17 EST); `fasth3-box-health blx04` rc 0; `go1574.sh` started
+  chain1574 detached (pid 3042368; base 14036f3c9c2f, H1 874dfa315fee, H2 6e2c4d83a5d3). First job: blx04 broker
+  job 343 (arm b). State tt-project/t1574/chain1574.state, log chain1574.log; rc file
+  tt-project/state/runs/5966/chain1574.rc. The chain sends the `FIRST:` note itself after arm ld.
+- blx04 change ledger entry #8434 (data folders, ends in 7 days).
+- Result readers (project root tt-project/t1574/, tp-commit 3021f35aaaf7; self-tested on task 1526's clips):
+  `fasth3-cpu python -I tt-project/t1574/time1574.py` -> R/TIME-1574.txt (+ .json; exit 3 a timed clip missing, 4 an
+  arm invalid); `bash tt-project/t1574/qual1574.sh` -> R/QUAL-1574.txt, R/pairs1574/, R/vb-1574.list (resumable,
+  about 200 s a heavy pair: start it with `ttp detach`; SAME-bytes pairs are skipped); VBench:
+  `ttp detach vb1574 --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list
+  R/vb-1574.list`; `fasth3-cpu python -I tt-project/t1574/verdict1574.py` -> R/VERDICT-1574.txt
+  (R = /home/smarton/fasth3/data/t1526). The scripts cannot do the by-eye lines (no new artifact; numbers quoted only
+  after difference videos and 2x crops agree): look at pairs1574 before any landing.
+- Independent review (opus, ponytail lens) of H1 + H2, before any device job: no defect in the two named kinds;
+  first + last, references, other meshes, 5 s and flag 0 unchanged; both tests fail without their commit. Findings
+  to settle BEFORE landing (they change tests, comments and commit messages only, not the programs):
+  1. The rungs go by request kind and packed length, not by canvas: a 10 s 21:9 or 9:16 clip has the same 73386
+     tokens and takes 73728 (text) / 75776 (first keyframe) too. Say so in the commit messages and the note to
+     sulphur ("a text request whose packed length is 71169-73728"), and add a portrait seed-44 pair to the
+     exact-head job if it fits; else name it as not measured.
+  2. Warm-up traces every rung of the ladder: each Flash load warms two more rungs (start-up time and memory).
+     Read the load time and DRAM headroom from run.log / load.txt of arms h1/h2 against b; say it in H2's message.
+  3. H2's message carries no measured gain: add this chain's numbers.
+  Cuts: test file lines 559-562 and 573-575 (the "other kinds keep 76800" loops and the "no floor row" asserts repeat
+  existing tests; keep only the prompt-boundary asserts); the helper `_flash_on_the_served_ladder` (use it in
+  test_a_ladder_gains... too or drop it); write H1 with "own rungs" and the `kinds` dict form so H2 only adds a line.
+- Because the cuts and a rebase over task 1560's / 1561's commits change the head, each landing cell needs one more
+  job on the final head (label e.g. flashon-x1574, plan TX,KF,U through run1574.sh after mktree1574.sh): its clips
+  must be byte-identical to this chain's h1/h2 clips, then the rows count for that exact head.
+
+## Exact next step
+Wait on `ttp detach --check tt-project/state/runs/5966/chain1574.rc`. Then: tail R/RESULT-1574.txt, R/BYTES-1574.txt;
+time1574.py; qual1574.sh detached; VBench detached; verdict1574.py; look at the pairs. Per cell that passes: apply
+the review cuts on the land branch (tests re-run, each new test shown failing without its commit), rebase onto the
+ltx-rt tip, exact-head job, `ttp checks --target origin/ltx-rt`, `ttp push`, `landed:` note, fasth3-gap-row, note to
+sulphur, `ttp obligation receipt o569`. A cell that misses: rows and pairs1574 to the coordinator, no landing.
