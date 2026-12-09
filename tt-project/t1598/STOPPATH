@@ -1,0 +1,8 @@
+STOPPATH: ok ecd815daadbf
+# Proven on blx04 broker jobs 464 (sp1) and 469 (sp2), 12-09, both exit 0 with "device healthy; no reset needed":
+# driver drive_flash1598.py of commit 8382d9212763 (sha256 29b9e26977ce5f12), test body job1598b4.sh of commit ecd815daadbf.
+# Stop to exit, device closed and rc 0 each time: before the open, skip (D); as the open starts 10.2 s (G); right after
+# the open 4.0 s (B); text-encoder load 3.9 s (L); text-encoder conversion 6.6 s (A); warm clip 9.0, 4.7, 4.7 s (C, F, H).
+# Bound: the device open (6.6 s) cannot be interrupted and the close takes 3.2-3.7 s, so a broker preempt (SIGTERM,
+# SIGKILL 10 s later) that lands in the first 0.3 s or so of the open is not met. The idle check right before the
+# driver start and the driver gate before the open keep a stop out of that window; our own yield has no deadline.
