@@ -41,7 +41,7 @@ from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import 
     hw_only,
     make_inputs,
 )
-from ttnn.operations.transformer_golden import l2_norm
+from ttnn.operations.transformer_golden import _fused_recurrent_gdn_unit_l1_bytes, l2_norm
 
 pytestmark = pytest.mark.skipif(not is_blackhole(), reason="fused_recurrent_gated_delta_rule is Blackhole-only")
 
@@ -483,6 +483,46 @@ def test_output_tensor_in_q_or_k_buffer(device, shared, expect_error):
         _op(device, x, dev_repl={shared: buf}, output_tensor=buf, program_config=Config(num_slices=4))
     with expect_error(RuntimeError, r"output_tensor shares q's or k's buffer"):
         _op(device, x, dev_repl={shared: buf}, output_tensor=_view(buf), program_config=Config(num_slices=4))
+
+
+def test_pick_leaves_l1_for_the_outputs(device, expect_error):
+    """With the outputs in L1, the default slice count is one whose buffers fit next to them. L1 is filled so that the
+    buffers of two slices (the pick at B 4) fit before the outputs are allocated but not after; the op then takes four
+    slices, with the bits of an explicit four-slice call."""
+    b, t, hv, kt, vt = 4, 2, HV, K // 32, V // 32
+    x = _inputs(seed=18, b=b, t=t)
+    grid = device.compute_with_storage_grid_size()
+    assert b * hv * 2 <= grid.x * grid.y < b * hv * 4, "the pick at this shape must be two slices"
+    l1 = ttnn.L1_MEMORY_CONFIG
+    banks = ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks
+    base = ttnn.device.get_allocator_base_address(device, ttnn.BufferType.L1)
+    per_bank = lambda pages: -(-pages // banks) * 4096  # fp32 tiles
+    outputs = per_bank(b * t * vt) + per_bank(b * t * hv * kt * vt)  # o (HV pads to one tile row) and the states
+    blk = -(-(b * hv * 4) // 64) * 64
+    worst2 = _fused_recurrent_gdn_unit_l1_bytes(kt, vt // 2, 1, True, True, blk)  # the pick's bound for two slices
+    worst4 = _fused_recurrent_gdn_unit_l1_bytes(kt, vt // 4, 2, True, True, blk)
+    # Fill L1 down to the two-slice bound plus half the outputs: two slices fit before them and not after.
+    probe = _dev(device, torch.zeros(1, 1, 32, 32 * banks))
+    probe_ttnn = ttnn.to_memory_config(probe, l1)
+    filler_bytes = probe_ttnn.buffer_address() - base - worst2 - outputs // 2
+    filler = ttnn.to_memory_config(_dev(device, torch.zeros(1, 1, 32, 32 * banks * (filler_bytes // 4096))), l1)
+    room = filler.buffer_address() - base
+    assert worst2 <= room < worst2 + outputs and worst4 <= room - outputs, (room, worst2, worst4, outputs)
+
+    def run(**kw):
+        o, s = _op(device, x, output_per_token_state=True, memory_config=l1, **kw)
+        got = ttnn.to_torch(o), ttnn.to_torch(s)
+        ttnn.deallocate(o)
+        ttnn.deallocate(s)
+        return got
+
+    with expect_error(RuntimeError, r"one unit's buffers take"):
+        run(program_config=Config(num_slices=2))
+    o4, s4 = run(program_config=Config(num_slices=4))
+    o, s = run()
+    assert torch.equal(o, o4) and torch.equal(s, s4), "the default is not the four-slice call"
+    ttnn.deallocate(filler)
+    ttnn.deallocate(probe_ttnn)
 
 
 @hw_only

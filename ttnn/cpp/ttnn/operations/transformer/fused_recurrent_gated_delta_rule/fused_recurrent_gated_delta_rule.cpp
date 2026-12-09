@@ -418,9 +418,29 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
     // the CB base up to the lowest allocated L1 buffer, within the L1 bank (the device's worker_l1_size and
     // l1_small_size move it). The largest L1 a device can be opened with is more than that, and a unit sized by it
     // would pass here and fail when the program's CBs are placed.
+    const bool ring = initial_state_block_idx.has_value();
+    const auto out_mem = memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
+    TT_FATAL(!out_mem.is_sharded(), "{}: memory_config must be interleaved, not sharded", kOp);
+    // Outputs the op allocates in L1 come before the CBs: leave their share of a bank out of the pick's L1.
+    uint64_t l1_for_cbs = ttnn::operations::core::available_program_l1_capacity(dev);
+    if (out_mem.buffer_type() == BufferType::L1) {
+        const auto& alloc = dev->allocator();
+        const auto per_bank = [&](const ttnn::Shape& shape, DataType dtype) -> uint64_t {
+            return tt::tt_metal::TensorSpec(shape, tt::tt_metal::TensorLayout(dtype, PageConfig(Layout::TILE), out_mem))
+                .compute_consumed_memory_bytes_per_bank(
+                    alloc->get_alignment(BufferType::L1), alloc->get_num_banks(BufferType::L1));
+        };
+        uint64_t outputs = output_tensor.has_value() ? 0 : per_bank(ttnn::Shape({B, T, HV, d.V}), q_in.dtype());
+        if (!ring && !inplace_final_state) {
+            outputs += per_bank(
+                output_per_token_state ? ttnn::Shape({B, T, HV, K, d.V}) : ttnn::Shape({B, HV, K, d.V}),
+                DataType::FLOAT32);
+        }
+        l1_for_cbs = l1_for_cbs > outputs ? l1_for_cbs - outputs : 0;
+    }
     const auto grid = dev->compute_with_storage_grid_size();
-    const FusedRecurrentGdnGeometry geo = resolve_fused_recurrent_gdn_geometry(
-        B, HV, K, d.V, T, grid.x, grid.y, config, ttnn::operations::core::available_program_l1_capacity(dev));
+    const FusedRecurrentGdnGeometry geo =
+        resolve_fused_recurrent_gdn_geometry(B, HV, K, d.V, T, grid.x, grid.y, config, l1_for_cbs);
     const auto kernel_cfg = init_device_compute_kernel_config(
         dev->arch(),
         compute_kernel_config,
@@ -435,9 +455,6 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
     // caller's state itself (inplace_final_state). The state is read as the caller holds it: [Bs,HV,K,V] fp32 with
     // Bs >= B (rows [0:B] are the batch; head h's tiles are its pages h*kv..), the [T*BH,K,V] ring in ring mode, or
     // absent, in which case the reader builds a zero state.
-    const bool ring = initial_state_block_idx.has_value();
-    const auto out_mem = memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
-    TT_FATAL(!out_mem.is_sharded(), "{}: memory_config must be interleaved, not sharded", kOp);
     const bool want_state = output_final_state || output_per_token_state || inplace_final_state;
     auto res = ttnn::prim::fused_recurrent_gated_delta_rule(
         q_in,
