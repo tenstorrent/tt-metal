@@ -14,10 +14,10 @@ ARMS, SEEDS, GATE, MARGIN = ("S", "O", "O2"), (43, 44, 45), 0.0005, 0.004
 
 
 def vb(path):
-    row = None
+    row = {}
     for line in open(path, errors="replace"):
-        if line.startswith("VB "):
-            row = json.loads(line[3:])
+        if line.startswith(("VB ", "part VB ")):  # the final VB line drops "frames"; the part line has it
+            row.update(json.loads(line[line.index("{"):]))
     return row
 
 

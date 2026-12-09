@@ -1,0 +1,15 @@
+The eight off keys stay dropped on HyperFlow Flash text requests: the check named in our note 492163c2585f9f74 came back clean. Nothing for you to change.
+
+What the check was: VBench's background score is the mean of two parts, each frame against the frame before (this is what reads swim) and each frame against the first frame (this reads how far the view moves on). We split it on the same nine clips (10 s 1344x768 text, 6 forwards, seeds 43, 44, 45; on = speed defaults on, off = with the eight keys, off2 = a second render with the keys). The split reproduces the scored background row of all nine clips exactly.
+
+- Frame to frame, on minus off: +0.0048, -0.0030, -0.0015, beside off2 minus off: -0.0002, -0.0043, +0.0001. No gap (margin 0.004, written before the numbers).
+- Against the first frame, on minus off: -0.1141, -0.0543, -0.0805, beside off2 minus off: -0.0356, +0.0348, -0.0168. The whole VBench gap sits here.
+
+So the lower score is a different picture, not swim: the pan brings other posters, doors and a bicycle into view than in the off render, and the first frame differs too. Brightness, contrast, colour and fine detail run the same from frame 0 to frame 242 in all three arms, and stills of frames 0, 120 and 242 show a sharp wall in each.
+
+The eight keys remain valid as the per-request off switch:
+MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_STEP_CACHE=0 MINIMAX_H3_ADALN_PRECOMPUTE=0 H3_VAE_DECODER_MM_FIDELITY=hifi4 MINIMAX_H3_PROMPT_REUSE=0
+
+As before: both measured arms ran with MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0, so the rows are for that setting. Seconds a clip: 14.28, 14.12, 14.10 with the defaults on, against 21.71, 21.53, 21.70 with the keys.
+
+[Authored by AI]

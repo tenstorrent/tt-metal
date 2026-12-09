@@ -77,3 +77,27 @@ Run 5903 started 2026-12-08 19:52 EST.
 - Note 1 to sulphur (492163c2585f9f74) is still queued behind the hourly limit (`ttp note --status`).
 - Next (on wake, standard tier): as listed above (read1554.py with the gate first, `FIRST:` rows, the look
   beside the numbers, `BACKGROUND:` line, second note to sulphur, TABLE.txt and PROPOSAL.md, receipt, result.json).
+
+## 21:19-21:30 EST 12-08, run 5944: the split is read; reading DIFFERENT PICTURE, NOT SWIM on every seed
+
+- `split1554d` ended rc 0 at 21:18 EST: all nine clips scored on yyz2-c31u02 through fasth3-score. Logs:
+  `/home/smarton/fasth3/data/t1554/split/flash{S,O,O2}-s{43,44,45}.log`.
+- `read1554.py` fix: fasth3-score's final `VB` line has no `frames`; it is on the `part VB` line. `vb()` now merges both.
+- Gate: all nine inside 0.0005 (diff 0.00000, 243 frames each). Output: `/home/smarton/fasth3/data/t1554/READ-1554.txt`.
+- Rows (dS = S - O, d2 = O2 - O):
+  s43 PRE +0.0048 / -0.0002 no gap; FIR -0.1141 / -0.0356 GAP
+  s44 PRE -0.0030 / -0.0043 no gap; FIR -0.0543 / +0.0348 GAP
+  s45 PRE -0.0015 / +0.0001 no gap; FIR -0.0805 / -0.0168 GAP
+  Each seed and over the seeds: DIFFERENT PICTURE, NOT SWIM (no). RULE-1554.txt unchanged (sha256 3b6301e9...).
+- Checks beside the numbers: frame-by-frame curves (`CURVE-1554.txt`: S's FIR starts level with dense, the gap
+  opens from about frame 120; no S-only PRE step) and `drift1554.py` (`DRIFT-1554.txt`: luma, contrast, saturation
+  and detail from frame 0 to 242 run the same in the three arms). Sheets of frames 0, 120, 242:
+  `/home/smarton/fasth3/data/t1554/drift/sheet-s{43,44,45}.jpg`. Looked at all three: wall sharp and rigid in each
+  arm; seeds 43 and 45 show other content in S than in O; at seed 44 the arms look nearly alike, so the stills do
+  not show what lowers S's FIR there (the smallest gap, -0.054).
+- No real miss: no blx04 device job (step 3), no keys-back note.
+- Notes: `FIRST:` 21:20 EST, `BACKGROUND:` 21:21 EST; note 1 to sulphur delivered (492163c2585f9f74); note 2
+  (`sulphur-note-2.txt`, keys stay dropped, with the rows) queued behind the hourly limit as 56b299425238cc1b.
+- TABLE.txt section 7 added (both copies, identical); PROPOSAL.md updated; stills and `SPLIT-1554.txt` copied to
+  `/home/smarton/fasth3/private/flash/background-text/`.
+- Next: nothing left here. RULE-1509's verdict stays NOT DECIDED as written.
