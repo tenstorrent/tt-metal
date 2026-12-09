@@ -20,6 +20,9 @@ want=$(bash -c "$(sum $S/$W)")
 mkdir -p $S/tasks
 printf 'T1593_TREE=%s\nT1661_WARM_RUNGS=73728,77824\n' $W > $S/tasks/t1661-warm.env
 printf 'T1593_TREE=%s\nT1661_WARM_RUNGS=82688\n' $W > $S/tasks/t1661-warm82.env
+# the pins pairs: B reads the pins as served (the gate turns these canvases down), BAL the class pins everywhere
+printf 'T1593_TREE=%s\n' $W > $S/tasks/t1661-tab.env
+printf 'T1593_TREE=%s\nMINIMAX_H3_AGMM_MODE=balanced\n' $W > $S/tasks/t1661-bal.env
 if [ "$($SSH $BOX "test -e $T/$W/COMMIT && { $(sum $T/$W); }")" != "$want" ]; then
   from=$($SSH $BOX "cat $T/$FROM/COMMIT") || exit 4
   [ -z "$(git -C $L diff --name-only --diff-filter=D $from $full -- $PATHS)" ] || { echo "a file was deleted since $FROM"; exit 4; }
@@ -30,6 +33,6 @@ if [ "$($SSH $BOX "test -e $T/$W/COMMIT && { $(sum $T/$W); }")" != "$want" ]; th
   [ "$got" = "$want" ] || { echo "the tree on $BOX reads $got, here $want: not named"; exit 4; }
   $SSH $BOX "mv $T/$W.new $T/$W" || exit 4
 fi
-nice -n 19 rsync -a -e "$SSH" $S/tasks/t1661-warm.env $S/tasks/t1661-warm82.env $BOX:$T/tasks/ || exit 5
+nice -n 19 rsync -a -e "$SSH" $S/tasks/t1661-warm.env $S/tasks/t1661-warm82.env $S/tasks/t1661-tab.env $S/tasks/t1661-bal.env $BOX:$T/tasks/ || exit 5
 $SSH $BOX "mkdir -p $T/t1661" && nice -n 19 rsync -a -e "$SSH" $H/drive_flash1661.py $H/job1661.sh $BOX:$T/t1661/ || exit 6
 $SSH $BOX "echo STAGED $W \$(cut -c1-12 $T/$W/COMMIT) tree=$want; ls $T/tasks | grep -c t1661-warm; test -e $T/READY && echo READY; ls -d $T/build-a29b7b89691c; ls $T/t1661 | tr '\n' ' '; grep -c 'trace_audio = False' $T/t1661/drive_flash1661.py"

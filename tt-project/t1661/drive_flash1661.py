@@ -707,11 +707,15 @@ def _run_plan(mesh_device):
         # the audio decode warm (12 lengths, about 60 s each: it ate job fl1661w) is left out: with the job's
         # MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 warmup runs it only for the audio trace; clips decode audio untraced
         pipeline.trace_audio = False
+        # the prompt encoder warm (355 lengths, 1-2 s each: it ate job fl1661w2) is left out too: a clip compiles
+        # its own prompt length in its encode stage, so the first clip is judged by its step times, not call_s
+        pipeline._warm_prompt_encoder = lambda: None
         w0 = time.perf_counter()
         try:
             pipeline._warmup_on_init()
         finally:
             pipeline.bucket_ladder = full
+            del pipeline._warm_prompt_encoder
         warm_s = round(time.perf_counter() - w0, 3)
         logger.info(f"T1661 warm-up {warm_s} s on rungs {WARM_RUNGS}; {_keys(pipeline)}")
     live = FIRST
