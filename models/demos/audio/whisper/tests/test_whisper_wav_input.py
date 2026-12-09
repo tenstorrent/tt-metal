@@ -6,7 +6,7 @@ import pytest
 from scipy.io import wavfile
 from transformers import WhisperFeatureExtractor
 
-from models.demos.audio.whisper.demo.demo import read_wav_as_float
+from models.demos.audio.whisper.demo.audio_input import read_wav_as_float
 
 
 def _tone(rate, seconds=1.0):
