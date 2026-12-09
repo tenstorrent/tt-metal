@@ -235,6 +235,32 @@ def test_binary_row_bcast_fp32_out_other_dtypes(device, op_name, bcast_input, fu
     assert torch.equal(ttnn.to_torch(result), expected)
 
 
+@pytest.mark.parametrize("bcast_input", ["a", "b"])
+@pytest.mark.parametrize("op_name", ["add", "multiply"])
+@pytest.mark.parametrize("output_dtype", [ttnn.uint32, ttnn.int32], ids=["uint32", "int32"])
+def test_uint16_row_bcast_32_bit_output(device, op_name, bcast_input, output_dtype):
+    """uint16 row broadcasts into a 32-bit output run with fp32 DEST and keep Wormhole's LLK row broadcast; unlike
+    the 16-bit float sources, they are exact there."""
+    torch.manual_seed(0)
+    full = ttnn.from_torch(
+        torch.randint(0, 200, _FULL_SHAPE, dtype=torch.int32), dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    small = ttnn.from_torch(
+        torch.randint(0, 200, _BCAST_SHAPES["row"], dtype=torch.int32),
+        dtype=ttnn.uint16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+    )
+    lhs, rhs = (small, full) if bcast_input == "a" else (full, small)
+    output = ttnn.from_torch(
+        torch.zeros(_FULL_SHAPE, dtype=torch.int32), dtype=output_dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+
+    result = getattr(ttnn, op_name)(lhs, rhs, output_tensor=output)
+    expected = getattr(torch, op_name)(ttnn.to_torch(lhs).to(torch.int64), ttnn.to_torch(rhs).to(torch.int64))
+    assert torch.equal(ttnn.to_torch(result).to(torch.int64), expected)
+
+
 @pytest.mark.parametrize("bcast", list(_BCAST_SHAPES))
 @pytest.mark.parametrize("variant", ["TTS", "TST"])
 def test_where_bf16_in_fp32_out_bcast(device, variant, bcast):

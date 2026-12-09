@@ -1623,11 +1623,11 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
     // fp32_dest_acc_en is true.  COL broadcast is unaffected because it uses ELWADD
     // instead of MOVB2D.  Fall back to the software-broadcast path for the affected
     // broadcast types on Blackhole when FP32 dest accumulation is active.
-    // Wormhole's ROW broadcast also corrupts results in that mode when a source is not 32-bit, so it
-    // falls back too (#68023). is_llk_bcast only takes inputs of one dtype, so the sources that reach
-    // this are bfloat16, bfloat8_b and bfloat4_b pairs under fp32 DEST (e.g. a float32 output); all
-    // three were measured wrong and float32 pairs correct. The LLK cause is not identified yet,
-    // so the condition is the measured one: the source format, not the op.
+    // Wormhole's ROW broadcast also corrupts results in that mode for bfloat16, bfloat8_b and bfloat4_b
+    // sources, so those fall back too (#68023). is_llk_bcast only takes inputs of one dtype; under fp32
+    // DEST (e.g. a float32 output) those three were measured wrong, and float32, int32, uint32 and
+    // uint16 pairs correct. The LLK cause is not identified yet, so the condition is the measured one:
+    // the source format, not the op.
     if (use_llk_bcast && fp32_dest_acc_en) {
         auto sbt = operation_attributes.subtile_broadcast_type;
         const bool row_bcast = sbt == SubtileBroadcastType::ROW_A || sbt == SubtileBroadcastType::ROW_B ||
@@ -1639,10 +1639,10 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                 use_llk_bcast = false;
             }
         } else if (arch == tt::ARCH::WORMHOLE_B0 && row_bcast) {
-            const auto is_32_bit = [](tt::DataFormat df) {
-                return df == tt::DataFormat::Float32 || df == tt::DataFormat::Int32 || df == tt::DataFormat::UInt32;
+            const auto is_16_bit_float = [](tt::DataFormat df) {
+                return df == tt::DataFormat::Float16_b || df == tt::DataFormat::Bfp8_b || df == tt::DataFormat::Bfp4_b;
             };
-            if (!is_32_bit(a_data_format) || !is_32_bit(b_data_format)) {
+            if (is_16_bit_float(a_data_format) || is_16_bit_float(b_data_format)) {
                 use_llk_bcast = false;
             }
         }
