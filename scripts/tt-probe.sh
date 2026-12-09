@@ -219,7 +219,8 @@ fi
 
 # --- Acquire flock (hardware only) ---
 if [[ "$SIM_MODE" == false ]]; then
-    exec 9>"$LOCK_FILE"
+    # Read-only, created world-writable when missing: works on a lock file another user created (tt-device-lock.sh).
+    tt_device_lock_open || { echo "TT_PROBE_ERROR: could not open the device lock $LOCK_FILE"; exit 3; }
     echo "TT_PROBE: Waiting for device lock..."
     flock "$TT_DEVICE_LOCK_MODE" 9
     tt_device_lock_chips || { echo "TT_PROBE_ERROR: could not lock chips ${TT_DEVICE_CHIPS[*]}"; exit 3; }
