@@ -47,3 +47,24 @@
     ex4st, ex1): L2's static clip cannot be decoded from a saved latent without a render.
 - Next: tree copy of the head under `data/t1549/`, `tt-project/t1549/{drive_t1549.py,run1549.sh,chain1549.sh,blx04-submit.sh}`,
   check + collect on CPU, device-lint, submit job A through the chain under `ttp detach`, then rows with `fasth3-cpu`.
+
+## State 19:50 EST 12-08 (run 5882): job A launched
+
+- Drivers in `tt-project/t1549/`: `drive_t1549.py` (decode only, no render), `run1549.sh`, `chain1549.sh`,
+  `blx04-submit.sh` (the template, names only). Tree copy of the code commit 8e3d4329a8e5:
+  `/home/smarton/fasth3/data/t1549/tree-8e3d4329a8e5`; build: task 1140's worktree `t1140-land`.
+- Job A = chain `cA` (detached as `chain1549`, rc file `state/runs/5882/chain1549.rc`; chain state
+  `tt-project/t1549/cA.{state,log,results,ran,done}`), arm O (Mystic v1tm025 load, served load keys, fidelity key unset).
+  Plan (`tt-project/t1549/plan-cA.txt`): `warm` (the pipeline's `_warm_decode`: served, HiFi4, both again, with
+  programs added), then per latent `off` and `default` decodes: `ref` (authors' latent, expect crc off 02a7562c,
+  default d1e73dfa), `o` (expect e9df60f2 / 68f6c408), `hf` (HyperFlow device 4 s rows, task 1419), `m10` (Mystic
+  device 10 s rows, task 1125: 4 decodes each = L3(a)), `em` (ErosMax v1t device 10 s, task 1482), then `:b` arms
+  (switch back and forth: programs added must be 0).
+- Output: `/home/smarton/fasth3/data/t1549/out/O/` (`<arm>.json`, `<arm>.yuv`, `arms.jsonl`, `setup.jsonl`, `run.log`).
+- Next: when `cA.done` exists: read `arms.jsonl` (crcs against the expected, programs_added, profile totals),
+  rows with task 1546's `post1546.py`/`map1546.py` through `fasth3-cpu` (text, leaves, sharpness, luma per clip,
+  difference videos, pairs), judge L1, L2, L3. L2's static-camera Mystic clip has no saved latent: job B (the second
+  and last job) would render one static case (task 1418 `ex4st`/`ex4lk`) on the head, save the latent and decode it
+  both ways; if that does not fit, L2's static part is reported as not read and nothing lands.
+- 10 s estimate from the 4 s numbers: +0.34 to +0.40 s, over L3(c)'s +0.25 s, so the landing rests on L3(b)
+  (per request: HiFi4 on all but first + last jobs).
