@@ -131,3 +131,15 @@ videos before the numbers (rule 5, message id 2382). A per-seed miss on a line o
 the cell misses: PROPOSAL (text) in the hand-off with the per-seed table and pairs, beside
 tt-project/t1669/PROPOSAL-firstlast10.md; no a2. Every line holds on the three seeds: launch `a2 pic` in one chain
 (name chain1669-a2), then the six-seed verdict; on a hold see the open point for step 5 above (default per cell).
+
+## Run 6412 (2026-12-09, 17:08-17:15 EST, light wake after the project host's reboot at 17:02 EST)
+
+- chain1669-pic of run 6403 died with the reboot while it still waited for the lane lock (rows log: only `ttp lock:
+  waiting` lines, then SIGTERM): no picture row was made, nothing ran on the lane.
+- Read before the relaunch: `ttp lock --probe yyz2-d30u08` free, `ttp occupancy yyz2-d30u08 --step test` free; the
+  lane's 1-minute load was 122-128 from Quad's CPU suite pool (nice 19; no device job in the process list). The
+  picture rows carry no seconds.
+- Relaunched 17:09 EST with the same command (pid 241493): log and rc
+  tt-project/state/runs/6412/chain1669-pic.{log,rc}; at 17:09:36 EST rows1669 had the lane lock and had sent its files.
+- Next step: unchanged from the section 'Run 6403' above, with the `pic:` line read from
+  tt-project/state/runs/6412/chain1669-pic.log.
