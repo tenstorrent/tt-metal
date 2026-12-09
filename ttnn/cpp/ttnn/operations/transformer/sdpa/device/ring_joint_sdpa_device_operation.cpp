@@ -710,8 +710,7 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
 
     const auto dtype = input_tensor_q.dtype();
     if ((!args.is_causal && !is_chunked) || args.is_cross) {
-        // Non-causal self attention without joint tensors also takes bf16 Q with bf8 K / V (each input CB has its
-        // own data format, as on the causal path).
+        // Each input CB has its own data format, so bf16 Q with bf8 K / V works here as on the causal path.
         const bool bf8_kv = !args.is_cross && !has_joint_tensors && dtype == DataType::BFLOAT16 &&
                             gathered_input_tensor_k.dtype() == DataType::BFLOAT8_B;
         for (size_t i = 0; i < sdpa_input_tensors.size(); ++i) {
