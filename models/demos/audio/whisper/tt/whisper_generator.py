@@ -926,9 +926,16 @@ class WhisperGenerator:
             )
 
         # Non-streaming mode: Try generation with different temperatures
-        best_output = None
-        best_silent_items = []
-        best_quality_score = float("inf")
+        attempts = []
+        silent_items = {}
+
+        def restore_silent_items(output):
+            result_data, avg_logprobs, no_speech_probs = output[:3]
+            self._blank_silent_items(result_data, silent_items, return_timestamps)
+            for idx, (avg_logprob, no_speech_prob) in silent_items.items():
+                avg_logprobs[idx] = avg_logprob
+                no_speech_probs[idx] = no_speech_prob
+            return output
 
         for temperature in temps_to_try:
             logger.info(f"Trying generation with temperature: {temperature}")
@@ -956,8 +963,10 @@ class WhisperGenerator:
 
                 # Check quality for each result
                 all_good = True
-                silent_items = []
+                compression_ratios = {}
                 for idx, data in enumerate(result_data):
+                    if idx in silent_items:
+                        continue
                     wants_timestamps = (
                         return_timestamps[idx] if isinstance(return_timestamps, list) else return_timestamps
                     )
@@ -968,6 +977,7 @@ class WhisperGenerator:
                         text = data
 
                     compression_ratio = self._calculate_compression_ratio(text)
+                    compression_ratios[idx] = compression_ratio
                     # Extract per-batch-item metrics
                     avg_logprob = avg_logprobs[idx].item() if idx < len(avg_logprobs) else DEFAULT_AVG_LOGPROB
                     no_speech_prob = (
@@ -989,42 +999,27 @@ class WhisperGenerator:
                         all_good = False
                         continue
                     if reason == "silence_detected":
-                        silent_items.append(idx)
+                        silent_items[idx] = (avg_logprob, no_speech_prob)
 
+                attempt = (result_data, avg_logprobs, no_speech_probs)
+                if return_perf_metrics:
+                    attempt += (attempt_perf,)
                 if all_good:
                     logger.info(f"Generation successful with temperature {temperature}")
-                    self._blank_silent_items(result_data, silent_items, return_timestamps)
-                    if return_perf_metrics:
-                        return (result_data, avg_logprobs, no_speech_probs, attempt_perf)
-                    else:
-                        return (result_data, avg_logprobs, no_speech_probs)
-
-                # Track best attempt
-                avg_compression = sum(
-                    self._calculate_compression_ratio(
-                        " ".join([segment["text"] for segment in data])
-                        if (return_timestamps[idx] if isinstance(return_timestamps, list) else return_timestamps)
-                        else data
-                    )
-                    for idx, data in enumerate(result_data)
-                ) / len(result_data)
-                if avg_compression < best_quality_score:
-                    best_quality_score = avg_compression
-                    best_silent_items = silent_items
-                    if return_perf_metrics:
-                        best_output = (result_data, avg_logprobs, no_speech_probs, attempt_perf)
-                    else:
-                        best_output = (result_data, avg_logprobs, no_speech_probs)
+                    return restore_silent_items(attempt)
+                attempts.append((attempt, compression_ratios))
 
             except Exception as e:
                 logger.warning(f"Generation failed with temperature {temperature}: {e}")
                 continue
 
-        # If all temperatures failed, return best attempt
+        # If all temperatures failed, compare only the remaining non-silent items.
         logger.warning("All temperature attempts failed quality checks, returning best attempt")
-        if best_output is not None:
-            self._blank_silent_items(best_output[0], best_silent_items, return_timestamps)
-            return best_output
+        if attempts:
+            best_output, _ = min(
+                attempts, key=lambda attempt: sum(ratio for idx, ratio in attempt[1].items() if idx not in silent_items)
+            )
+            return restore_silent_items(best_output)
         else:
             if any(return_timestamps) if isinstance(return_timestamps, list) else return_timestamps:
                 empty_segments = [[] for _ in range(unpadded_batch_size)]
@@ -1079,9 +1074,7 @@ class WhisperGenerator:
         Uses pre-allocated self.encoder_hidden_states instead of a passed encoder_hidden_states parameter.
         """
         # Defensive cleanup in case a previous temperature attempt raised mid-loop before
-        # draining 2CQ state. _release_captured_traces_before_new_generation is only called
-        # at the start of each generate() call, not between temperature attempts, so we
-        # re-synchronize here to make sure CQ 1 is idle before we start enqueuing again.
+        # draining 2CQ state. Ensure both queues are idle before releasing or reusing a trace.
         if (
             self._pending_token_host is not None
             or self._pending_forced_tokens is not None
@@ -1094,6 +1087,9 @@ class WhisperGenerator:
             self._pending_forced_tokens = None
             self._read_event = None
             self._write_event = None
+
+        if temperature != 0:
+            self._release_captured_traces_before_new_generation()
 
         return_timestamps_for_prefix = (
             any(return_timestamps) if isinstance(return_timestamps, list) else return_timestamps
@@ -1173,7 +1169,18 @@ class WhisperGenerator:
         stream_token_cache = [[] for _ in range(unpadded_batch_size)]
         total_decode_time = 0
         prompt_is_done = [False for _ in range(unpadded_batch_size)]
-        log_probs = []  # Track log probabilities
+        logprob_sums = torch.zeros(unpadded_batch_size)
+        logprob_counts = torch.zeros(unpadded_batch_size, dtype=torch.long)
+
+        def record_logprobs(scores):
+            # A row is still active when its first EOS is scored.
+            active = ~torch.tensor(prompt_is_done)
+            logprob_sums.add_(scores[:unpadded_batch_size].float().masked_fill(~active, 0))
+            logprob_counts.add_(active)
+
+        def mean_logprobs():
+            return logprob_sums / logprob_counts.clamp_min(1)
+
         no_speech_probs = None  # Will be extracted from first frame logits
 
         # Track full token sequences for timestamp extraction
@@ -1237,7 +1244,7 @@ class WhisperGenerator:
                 probs = torch.softmax(logits_to_torch[:, sot_index, :], dim=-1)
                 no_speech_probs = probs[:, NO_SPEECH_TOKEN_ID]
 
-                log_probs.append(
+                record_logprobs(
                     torch.log_softmax(next_tokens_scores, dim=-1)
                     .gather(1, first_transcription_token.unsqueeze(1))
                     .squeeze(1)
@@ -1258,7 +1265,7 @@ class WhisperGenerator:
                 ttnn_transcription = self._stream_incremental_texts(
                     self.processor, stream_token_cache, first_transcription_token
                 )
-                current_avg_logprob = torch.stack(log_probs, dim=1).mean(dim=1)
+                current_avg_logprob = mean_logprobs()
 
                 if return_perf_metrics:
                     yield ttnn_transcription, current_avg_logprob, no_speech_probs, _perf(), False
@@ -1455,11 +1462,11 @@ class WhisperGenerator:
             if i >= transcription_start_pos:
                 if next_token_logits is not None:
                     with torch.no_grad():
-                        log_probs.append(
+                        record_logprobs(
                             torch.log_softmax(next_tokens_scores, dim=-1).gather(1, next_tokens.unsqueeze(1)).squeeze(1)
                         )
                 elif traced_logprob is not None:
-                    log_probs.append(traced_logprob)
+                    record_logprobs(traced_logprob)
 
                 if collect_output_ids:
                     output_ids.append(next_tokens)
@@ -1516,10 +1523,7 @@ class WhisperGenerator:
                 ttnn_transcription = self._stream_incremental_texts(self.processor, stream_token_cache, next_tokens)
 
                 # Calculate current average log probability for each batch item
-                if log_probs:
-                    current_avg_logprob = torch.stack(log_probs, dim=1).mean(dim=1)
-                else:
-                    current_avg_logprob = torch.zeros(unpadded_batch_size)
+                current_avg_logprob = mean_logprobs()
 
                 # Use zeros for no_speech_probs if not yet calculated
                 if no_speech_probs is None:
@@ -1559,10 +1563,7 @@ class WhisperGenerator:
         logger.info(f"Average decode throughput (total batch): {(avg_decode_throughput * unpadded_batch_size):.3f} t/s")
 
         # Calculate average log probability for each batch item
-        if log_probs:
-            avg_logprob = torch.stack(log_probs, dim=1).mean(dim=1)
-        else:
-            avg_logprob = torch.zeros(unpadded_batch_size)
+        avg_logprob = mean_logprobs()
 
         # Use zeros for no_speech_probs if not calculated
         if no_speech_probs is None:

@@ -11,9 +11,14 @@ no_speech_prob above its threshold and avg_logprob below the log-probability thr
 silence (no retry) and produces no text.
 """
 
-import pytest
+from types import SimpleNamespace
 
-from models.demos.audio.whisper.tt.whisper_generator import WhisperGenerator
+import pytest
+import torch
+
+import ttnn
+from models.demos.audio.whisper.tt import ttnn_optimized_functional_whisper
+from models.demos.audio.whisper.tt.whisper_generator import GenerationParams, WhisperGenerator
 
 check = WhisperGenerator._check_generation_quality
 
@@ -47,3 +52,48 @@ def test_blank_silent_items_returns_no_text():
     data = ["a", "b", [{"text": "c", "start": 0.0, "end": 1.0}]]
     WhisperGenerator._blank_silent_items(data, [0, 2], [False, False, True])
     assert data == ["", "b", []]
+
+
+@pytest.mark.parametrize("peer_passes_retry", [True, False])
+def test_generate_preserves_accepted_silence(monkeypatch, peer_passes_retry):
+    generator = WhisperGenerator.__new__(WhisperGenerator)
+    generator.mesh_device = SimpleNamespace(get_num_devices=lambda: 1)
+    generator.parameters = SimpleNamespace(encoder=None)
+    generator.config = None
+    generator.weights_mesh_mapper = None
+    generator.input_mesh_mapper = None
+    generator.feature_extractor = lambda *args, **kwargs: SimpleNamespace(input_features=torch.zeros(1, 1))
+    generator.encoder_hidden_states_per_size = {2: None}
+    generator.encoder_trace_state = SimpleNamespace(trace_id_encoder={})
+    generator.enable_encoder_trace = False
+    generator._invalidate_cross_attn_cache = lambda: None
+    generator._release_captured_traces_before_new_generation = lambda: None
+    generator._get_batch_size_per_device = lambda batch_size: batch_size
+    generator._run_encoder_traced_or_eager = lambda trace_key, embeddings: None
+    monkeypatch.setattr(ttnn_optimized_functional_whisper, "preprocess_encoder_inputs", lambda **kwargs: None)
+    monkeypatch.setattr(ttnn, "copy", lambda *args: None)
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda device: None)
+    generator._calculate_compression_ratio = {
+        "silent first try": 1.0,
+        "confident text on retry": 10.0,
+        "original peer": 2.0,
+        "retried peer": 1.0,
+    }.__getitem__
+
+    def decode(temperature, **kwargs):
+        if temperature == 0.0:
+            yield ["silent first try", "original peer"], torch.tensor([-2.0, -2.0]), torch.tensor([0.9, 0.1])
+        else:
+            yield (
+                ["confident text on retry", "retried peer"],
+                torch.tensor([-0.1, -0.1 if peer_passes_retry else -2.0]),
+                torch.tensor([0.8, 0.1]),
+            )
+
+    generator._generate_with_temperature = decode
+    params = GenerationParams(temperatures=(0.0, 0.2), logprob_threshold=-1.0, no_speech_threshold=0.6)
+    result, avg_logprobs, no_speech_probs = generator.generate([(16000, [0.0])] * 2, params)
+
+    assert result == ["", "retried peer"]
+    torch.testing.assert_close(avg_logprobs, torch.tensor([-2.0, -0.1 if peer_passes_retry else -2.0]))
+    torch.testing.assert_close(no_speech_probs, torch.tensor([0.9, 0.1]))
