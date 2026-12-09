@@ -29,4 +29,29 @@ All times EST (America/Toronto).
 
 - Lock yyz2-d30u08 at 18:45 EST: held by task 1666 since 18:44 EST, 2 waiting. Occupancy: free. Lane READY, 32 chips.
 - Files: `drive_flash1677.py` (driver), `job1677.sh` (lane job body), `chain1677.sh` (chain on the project host).
-- Next step: see the end of this file.
+- Design (19:00 EST): the author's arm runs exactly as task 1672 warmed it on the lane: W=`t1672/tree-4bf18ea1f153`,
+  B=`t1672/main-87a83b29395d`, TT_METAL_CACHE=`t1672/jit`, TT_DIT_CACHE_DIR=`t1672/dit`, launched with `env -i` (only model and
+  cache paths, as `runfl1655.sh`). Consequences: new kernel files land in `t1672/jit` (task 1672's folder, ledger 8768,
+  removed by its undo); the driver is copied into the tree's `models/tt_dit/tests/models/minimax_h3/` under a unique name
+  for the run and removed after it. No tree file is changed. My files on the lane: `/mnt/raid/smarton/fasth3-d30u08/t1677/`
+  (in/, recv/, out/fl1677a/, jobs/<tag>/) and `bin/job1677.sh`.
+- The job body writes `t1677/jobs/<tag>/OPENED` just before the driver starts. A send without it is not the job (exit 2, 3, 4,
+  75, 76, 77) and the chain sends again with tag `t1677-a<n>`. With it the job is spent: exit 0 DONE, 7 stopped on time, 6
+  failed. The body itself refuses (exit 3) when any OPENED or clip json exists.
+- Chain (`chain1677.sh`, detached as `chain1677`): prepare (sha256 of pictures and cases checked on the lane), the one job
+  under `ttp lock --step test yyz2-d30u08` (budget 570 s), fetch with no lock held (records, then each finished clip's .yuv),
+  raw export + bgkept.py through `fasth3-cpu`. State: `/home/smarton/fasth3/data/t1677/chain/` (`job.result`, `jobs-<tag>.log`,
+  `lane-jobs/`, `CHAIN-END`), clips `/home/smarton/fasth3/data/t1677/out/fl1677a/`, measure
+  `/home/smarton/fasth3/data/t1677/post/{clips,kept}/`.
+
+## Next step (kept current)
+
+1. If the chain is not started: `ttp detach chain1677 --idle-ok "waits on the yyz2-d30u08 lock" --step none -- tt-project/t1677/chain1677.sh`,
+   then the ledger entry (`ttp machines change add yyz2-d30u08 ...`, expiry 3 days, undo: rm of `t1677/` and `bin/job1677.sh`).
+2. At the wake: read `chain/CHAIN-END`, `chain/job.result`, `chain/lane-jobs/<tag>/flash.log` (a failed job: quote its last 20
+   lines and first error line), `post/kept/*.json`, the clip json files (latent_sha256, noise_sha256). Twin: seed 49 latent starts
+   a00b0c79 and kept_min 0.62..0.72. `ttp note "FIRST: ..."` with the three kept shares.
+3. Pairs for 52 and 51 (author left, ours as served right, labelled, 1280 px; layout of task 1668's `pairmp4_1668.sh`) into
+   `/home/smarton/fasth3/private/flash/firstlast-rung-shapes/sweep1668/t1677/`, through `fasth3-cpu`. Look at stills.
+4. Step 5 (one line): cost of a CPU render of the official code for this cell, from the records of earlier CPU references.
+5. result.json: verdict first line, `message` for the chat, cells, `no_push`; `ttp obligation receipt o569 "<evidence>"`.
