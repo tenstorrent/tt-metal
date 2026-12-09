@@ -288,18 +288,18 @@ constexpr int mask_bits(uint32_t m) {
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t cb_cond_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_out_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t push_tiles = get_compile_time_arg_val(5);
-    constexpr uint32_t compute_path = get_compile_time_arg_val(6);
-    constexpr uint32_t cond_mask = get_compile_time_arg_val(7);
-    constexpr uint32_t mode_cond = get_compile_time_arg_val(8);
-    constexpr uint32_t mode_a = get_compile_time_arg_val(9);
-    constexpr uint32_t mode_b = get_compile_time_arg_val(10);
-    constexpr uint32_t dest_block = get_compile_time_arg_val(11);
+    constexpr uint32_t cb_cond_tiles = get_compile_time_arg_val(compute_ct::CB_COND);
+    constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(compute_ct::CB_A);
+    constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(compute_ct::CB_B);
+    constexpr uint32_t cb_out_tiles = get_compile_time_arg_val(compute_ct::CB_OUT);
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(compute_ct::BLOCK_TILES);
+    constexpr uint32_t push_tiles = get_compile_time_arg_val(compute_ct::PUSH_TILES);
+    constexpr uint32_t compute_path = get_compile_time_arg_val(compute_ct::COMPUTE_PATH);
+    constexpr uint32_t cond_mask = get_compile_time_arg_val(compute_ct::COND_MASK);
+    constexpr uint32_t mode_cond = get_compile_time_arg_val(compute_ct::MODE_COND);
+    constexpr uint32_t mode_a = get_compile_time_arg_val(compute_ct::MODE_A);
+    constexpr uint32_t mode_b = get_compile_time_arg_val(compute_ct::MODE_B);
+    constexpr uint32_t dest_block = get_compile_time_arg_val(compute_ct::DEST_BLOCK);
 
     static_assert(compute_path <= PATH_V16_C32, "unknown compute_path");
     // The DEST width the host configured (fp32_dest_acc_en) must be the one the path assumes.
@@ -314,9 +314,10 @@ void kernel_main() {
     // A one-element cond: every output element picks the same side.
     constexpr bool cond_elem = is_element(mode_cond);
 
-    const uint32_t core_tiles = get_arg_val<uint32_t>(0);
-    uint32_t word_a = get_arg_val<uint32_t>(1);  // MODE_NUMBER: the number's DEST word (number_word on host)
-    uint32_t word_b = get_arg_val<uint32_t>(2);
+    const uint32_t core_tiles = get_arg_val<uint32_t>(compute_rt::CORE_TILES);
+    // MODE_NUMBER: the number's DEST word (number_word on host)
+    uint32_t word_a = get_common_arg_val<uint32_t>(compute_common::WORD_A);
+    uint32_t word_b = get_common_arg_val<uint32_t>(compute_common::WORD_B);
 
     DataflowBuffer cond_buf(cb_cond_tiles);
     DataflowBuffer a_buf(cb_a_tiles);

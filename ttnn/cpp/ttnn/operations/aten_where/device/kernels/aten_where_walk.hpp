@@ -13,28 +13,12 @@
 
 #include <cstdint>
 
+#include "aten_where_args.hpp"
+
 namespace aten_where {
 
-// Walk orders (CT arg `walk_order`).
-constexpr uint32_t WALK_W_INNER = 0;    // (m, h, w): page order
-constexpr uint32_t WALK_H_INNER = 1;    // (m, w, h)
-constexpr uint32_t WALK_MAT_INNER = 2;  // (h, w, m)
-
-// Operand reader modes (CT arg per operand).
-constexpr uint32_t MODE_STREAM = 0;  // kind "none": one page per output tile, page id = output page id
-// A one-element tensor (Perf 2, perf_experiments/elem_lreg): its element lands in a 1-page CB of ELEM_READ_BYTES (one
-// read by the WRITER, on NoC1, at kernel start); compute reads the word once: a value is held in an SFPU register like
-// a number, a cond is tested once (every output element picks the same side).
-constexpr uint32_t MODE_ELEMENT = 1;
-constexpr uint32_t MODE_BCAST_BATCH = 2;   // the output's last two dims, broadcast over leading dims: tile as is
-constexpr uint32_t MODE_BCAST_ROW = 3;     // one row: row 0 (expanded down the tile in DEST by compute)
-constexpr uint32_t MODE_BCAST_COL = 4;     // one column: column 0 (expanded across the tile in DEST by compute)
-constexpr uint32_t MODE_BCAST_SCALAR = 5;  // one element per matrix (numel > 1): element (0,0) everywhere
-constexpr uint32_t MODE_NUMBER = 6;        // a Python number: no page; compute holds its DEST word in an SFPU register
-// Split reader: a stream operand (kind "none", page id = output page id) whose reads the WRITER issues, on the writer's
-// NoC (NoC1), so the stream regime's reads ride both NoCs. The host picks these by balancing the bytes each NoC carries
-// (aten_where_program_descriptor.py _noc1_operands); the reader skips the operand, compute streams it like any other.
-constexpr uint32_t MODE_STREAM_NOC1 = 7;
+// Walk orders, operand modes (MODE_*), compute paths (PATH_*), DEST_SLOTS_PER_TILE and ELEM_READ_BYTES are defined
+// once in aten_where_args.hpp, shared with the host program factory.
 
 // A one-element tensor: one 64-B page per core, pushed once by the writer, read once by compute.
 constexpr bool is_element(uint32_t mode) { return mode == MODE_ELEMENT; }
@@ -44,23 +28,11 @@ constexpr bool is_number(uint32_t mode) { return mode == MODE_NUMBER; }
 constexpr bool is_word(uint32_t mode) { return is_number(mode) || is_element(mode); }
 // Operands that hand compute one page per output tile (stream / broadcast / split stream).
 constexpr bool has_tile_stream(uint32_t mode) { return !is_word(mode); }
-// A one-element tensor's read: Blackhole DRAM reads start 64-B aligned; the element is the page's first word.
-constexpr uint32_t ELEM_READ_BYTES = 64;
 // Broadcast modes: fetch-once-per-block (one DRAM read per distinct operand tile of a block, local copies after).
 constexpr bool is_bcast(uint32_t mode) { return mode >= MODE_BCAST_BATCH && mode <= MODE_BCAST_SCALAR; }
 // Does an operand of this mode index the output's tile rows / tile columns (else it uses its tile 0 along that axis)?
 constexpr bool spans_h(uint32_t mode) { return mode == MODE_BCAST_BATCH || mode == MODE_BCAST_COL; }
 constexpr bool spans_w(uint32_t mode) { return mode == MODE_BCAST_BATCH || mode == MODE_BCAST_ROW; }
-
-// Compute paths (data-format regimes; CT arg `compute_path`). V = value holder width, C = cond holder width.
-constexpr uint32_t PATH_V32_C16 = 0;  // 32-bit DEST; the bf16 cond's UInt16 bits in the low half of the DEST word
-constexpr uint32_t PATH_V32_C32 = 1;  // 32-bit DEST; every operand a raw 32-bit word
-constexpr uint32_t PATH_V16_C16 = 2;  // 16-bit DEST; every operand raw UInt16 bits
-constexpr uint32_t PATH_V16_C32 = 3;  // 32-bit DEST (the cond's word); UInt16 values moved as whole DEST words
-
-// DEST slots one output tile occupies in the select chain (cond D0, a D1, b D2; the output reuses D0). A DEST window
-// holds dest_block output tiles side by side (the host derives dest_block from the same count).
-constexpr uint32_t DEST_SLOTS_PER_TILE = 3;
 
 // A 32-bit DEST iff any operand is a 32-bit word (the host sets fp32_dest_acc_en from the same rule).
 constexpr bool path_dest32(uint32_t path) { return path != PATH_V16_C16; }
