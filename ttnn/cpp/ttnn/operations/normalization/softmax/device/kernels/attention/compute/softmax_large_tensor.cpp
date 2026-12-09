@@ -137,6 +137,14 @@ ALWI void drain_dfb_pad(DFB& dfb, std::uint32_t pad) {
 #ifdef FP32_SFPU_PRE_EXP
 // Dest tiles 0..aux_dst-1 hold data; aux_dst holds a broadcast or mask operand.
 constexpr std::uint32_t aux_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
+// exp of x - max(x), which is <= 0 or NaN: exp_nonpositive_tile gives exp_tile<false>'s result there, faster.
+ALWI void exp_sub_max_tile(std::uint32_t idst) {
+    if constexpr (EXP_APPROX) {
+        exp_tile<true>(idst);
+    } else {
+        exp_nonpositive_tile(idst);
+    }
+}
 
 // Copies `len` tiles of in to Dest, applies op(n, t) to Dest tiles 0..n-1 (tiles t..t+n-1 of the pass) and packs them
 // to out. Groups stay inside one blk block, so no indexed read or packed group crosses the end of a ring.
@@ -224,7 +232,11 @@ ALWI void sub_max_exp([[maybe_unused]] std::uint32_t dfb_max, std::uint32_t n) {
 #endif
     exp_tile_init<EXP_APPROX>();
     for (std::uint32_t i = 0; i < n; ++i) {
+#ifdef NUMERIC_STABLE
+        exp_sub_max_tile(i);
+#else
         exp_tile<EXP_APPROX>(i);
+#endif
     }
 }
 

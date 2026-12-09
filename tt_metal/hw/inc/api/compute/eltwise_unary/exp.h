@@ -95,6 +95,30 @@ ALWI void exp_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC, uint1
 
 #ifndef ARCH_QUASAR
 
+// clang-format off
+/**
+ * exp_tile (accurate mode) for inputs that are <= 0, -inf or NaN, such as x - max(x) in softmax. The result equals
+ * exp_tile<false>'s for those inputs; positive inputs are not supported. Call exp_tile_init<false>() first.
+ * On Wormhole with an fp32 DEST it skips the overflow infinity and loads the polynomial coefficients once per
+ * call instead of on every row. Otherwise it is exp_tile<false>.
+ *
+ * | Argument    | Description                                                                | Type     | Valid Range                                           | Required |
+ * |-------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
+ * | idst        | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | vector_mode | Specifies the vector mode for computation (default: VectorMode::RC)        | VectorMode | Subject to specific hardware/kernel limits            | False    |
+ */
+// clang-format on
+template <int iterations = 8, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void exp_nonpositive_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        calculate_exponential_nonpositive,
+        (is_fp32_dest_acc_en, iterations),
+        idst,
+        vector_mode));
+}
+
 /**
  * Pack-thread variant of exp_tile_init. Runs the init on the pack thread
  * to enable FPU/SFPU overlap with math-thread matmul operations.

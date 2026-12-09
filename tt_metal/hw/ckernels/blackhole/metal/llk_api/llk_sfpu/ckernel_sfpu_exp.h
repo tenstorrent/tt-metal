@@ -943,6 +943,12 @@ void calculate_exponential(const std::uint32_t exp_base_scale_factor = p_sfpu::k
 #endif
 }
 
+// Accurate exp for inputs <= 0, such as x - max(x). Blackhole runs calculate_exponential's accurate path.
+template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+void calculate_exponential_nonpositive() {
+    calculate_exponential<false, is_fp32_dest_acc_en, false, ITERATIONS>();
+}
+
 template <bool APPROXIMATION_MODE, std::uint32_t scale, bool CLAMP_NEGATIVE, bool is_fp32_dest_acc_en>
 void exp_init() {
     // Common SFPU init (SFPU config register + counter reset), then the op-specific
