@@ -108,7 +108,7 @@ No stage of our pipeline loses a frame. The doubled step is in the motion the tr
 - Flash has it on 13 of 13 clips at 243 frames, always at 52 + 24k (60, 84, 108 at 124 frames), dense and with
   the speed defaults alike;
 - LightX2V 4: clean on the one 5 s clip that exists; no 10 s pan clip of it exists.
-Posted as the `FIRST:` note at 20:13 EST 12-08.
+Posted as the `FIRST:` note at about 20:05 EST 12-08.
 
 Not settled: whether the weights make it under the authors' code too (likely: one authors' sample shows a
 weaker form) or our transformer port adds it. Not explained: why the first 2 s are always clean, why Flash's
