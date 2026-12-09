@@ -22,3 +22,24 @@ full max is more than 30 over its first chunk's max.
 ## State
 
 - (10:20 EST) nothing built or submitted yet.
+
+## State (10:25 EST 12-09, 3rd compaction; nothing submitted yet)
+
+Done (read-only):
+- The 4x8 denoise is not traced (`trace_denoise` is quad-only), so a Python wrapper around
+  `ttnn.transformer.ring_joint_scaled_dot_product_attention` sees all 6 forwards x 47 calls.
+- Runner for step 1: the lane's own `bin/job1637.sh` + `in/drive1637.py` (tree e6b750851e27, build
+  a29b7b89691c, warm `cache/jit` on yyz2-d30u08) with a tasks env file that sets
+  `T1637_PROF=<lane>/in/hook1652.py` (no `T1637_PROFILE=1`): the driver calls the hook's
+  `install/mark/dump/ops`, ends each clip at the `audio` section (no decode, no mp4).
+- Hook design (`tt-project/t1652/hook1652.py`): per block on forwards 1, 3, 6: 256 strided Q rows per SP
+  device (2,048 rows x 24 heads), `matmul(K_local, QsT)` on each device, max over rows (all rows; rows
+  below the pad tail; the first N_local/4 rows for candidate C), |q_i| and max_j |k_j| for candidate B,
+  all scaled by 1/sqrt(128). Rows: `out/<label>/win.<job>.jsonl` + raw npz per read.
+- S_b per block: `bound_max` of /home/smarton/fasth3/data/t1643/qkgain-1643.txt (never `tight_*`:
+  wrong RoPE pairing, update of 10:18 EST).
+- Coordinator update 10:18 EST: no 1643 test carried; first timing job runs both arms with zones on
+  in one job; fasth3_ab.py copied byte-equal.
+
+Next step: write hook1652.py, t1652-win.env, stage1652.sh, chain1652.sh under tt-project/t1652/,
+killscan, commit, stage on yyz2-d30u08 (ledger entry), launch `ttp detach chain1652`, hand off waiting.
