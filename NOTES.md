@@ -241,3 +241,22 @@
 ## 2026-12-08 23:40 EST (run 5997, standard wake)
 - Job B (blx04 broker job 341, land head 812a786166db on branch ttp/t1549-land, not on origin/ltx-rt) ended: status completed, exit 0, 23:37 EST 12-08 (chain log: state run 5989 chain1549b.log; state tt-project/t1549/cB.*).
 - Not read yet. Next (deep run): read job B records, st rows with post1549.py, judge L1-L3, then `ttp push --detach` in ../t1549-land or the proposal; notes to sulphur; obligation o569 receipt.
+
+## 2026-12-09 00:50 EST (run 5998, deep): job B read, verdict, land head ba296b215de6
+
+- Job B (blx04 broker job 341, head 812a786166db's Python on task 1140's C++ build): bytes ref off 02a7562c / default d1e73dfa,
+  o e9df60f2 / 68f6c408 (task 1546's, L1 holds). 10 s decode: served 1.092, 1.096 s (first 1.863 dropped), HiFi4 1.505,
+  1.507, 1.519 s: +0.41 s, in readback_join (the wait for the device), host phases equal. 4 s: 0.51 against 0.69-0.70.
+- Warm-up (`_warm_vae_decode`, 17 of 95 canvases): HiFi4 compiled 5 programs on the first canvas, 0 on the other 16;
+  the request (ex4st, seed 44, 4 s, 8 forwards, default) compiled 0, no trace released; its bytes 5c4c0fa6 = st-default.
+- st rows (static Mystic clip from its saved latent): text 0.4349/0.4102, leaves 0.2742/0.2664 (0.9715), wall 0.2680/0.2624,
+  luma -0.20. L2 leaves ratios: ref 0.9841, o 0.9791, hf 0.9789, em 0.9354, m10 0.9938, st 0.9715. Wall patch on ref 1.0266
+  (not a window L2 names; said in the hand-off).
+- Partial arms: /home/smarton/fasth3/private/mystic-ref/decode-1549/PARTIAL-1549.txt. The darkening adds up over the three
+  groups (SDPA 25 %, to_qkv + to_out 42 %, ff 34 %); the text gain is in the attention, the cost mostly in ff1 + ff2.
+- The run-5989 checks failed on the spill host: my test called `ttnn.using_distributed_env()` with no chips. Fixed in the
+  test (monkeypatch), one more assertion for the first+last job from the review (opus lane: no block), wording narrowed.
+  Land head ba296b215de6 (one commit on ltx-rt 632e733c6260, +132/-28, model code +63/-19); 209 CPU tests pass.
+- Verdict: L1, L2 and L3(b) hold: land. `ttp checks --detach --target origin/ltx-rt` runs
+  (`ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/5998`), then `ttp push --detach` in
+  ../t1549-land, `ttp note "landed: <full sha> ..."`, the note to sulphur, `ttp obligation receipt o569`.
