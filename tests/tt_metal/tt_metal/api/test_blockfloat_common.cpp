@@ -121,6 +121,28 @@ TEST(DataFormatFp8ArchGuard, Fp8E4m3PackSrcFormatPerArch) {
     EXPECT_ANY_THROW(tt::get_pack_src_formats(fp8_formats, unpack_dst, true, false, false, tt::ARCH::WORMHOLE_B0));
 }
 
+// A per-buffer bfp8_pack_precise overrides the kernel-wide setting for that buffer only: a BFP output packs from
+// Float16_b when precise and from Bfp8_b (truncating) otherwise. Host-only, no device required.
+TEST(DataFormatBfpPackPrecision, PerBufferOverride) {
+    const std::array<tt::DataFormat, 3> formats{
+        tt::DataFormat::Bfp8_b, tt::DataFormat::Bfp8_b, tt::DataFormat::Float16_b};
+    constexpr auto unpack_dst = tt::DataFormat::Float16_b;
+    const auto pack_src = tt::get_pack_src_formats(
+        formats,
+        unpack_dst,
+        /*fp32_dest_acc_en=*/false,
+        /*bfp8_pack_precise=*/true,
+        /*int_fpu_en=*/false,
+        tt::ARCH::BLACKHOLE,
+        /*bfp8_pack_precise_per_buffer=*/{true, false, false});
+    EXPECT_EQ(pack_src[0], tt::DataFormat::Float16_b);
+    EXPECT_EQ(pack_src[1], tt::DataFormat::Bfp8_b);
+    EXPECT_EQ(pack_src[2], tt::DataFormat::Float16_b);
+
+    EXPECT_ANY_THROW(tt::get_pack_src_formats(
+        formats, unpack_dst, false, true, false, tt::ARCH::BLACKHOLE, /*bfp8_pack_precise_per_buffer=*/{true}));
+}
+
 // pack_src is the format of the datum as it sits in Dest, not the L1 format of the output buffer.
 // On Quasar a 32-bit Dest widens every datum to a 32-bit word, so an 8-bit integer output has to
 // name Int32 and let the packer gasket narrow it on the way out to L1.
