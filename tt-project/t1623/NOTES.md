@@ -245,3 +245,62 @@ Exact next step (a later run):
 - 04:46 EST: block 00's full files on f201 at 381 MB of 388-517 MB each; `copy1623ops` and `pipe1623ops` still running
   detached. The pipe starts the block-0 replay by itself once `copy-b00.done` exists, then block 24.
 - Next step is unchanged: "Exact next step" 1-5 of the 04:40 EST section.
+
+## Run 6187, 05:30 EST 12-09: Step C read, the named op, the settings list, the stop
+- Step C table: `ops-table.md` (commit dfc3470105d4; device dump blx04 job 437, CPU replay on f201, rc 0). Video rows:
+  the SDPA op holds 92.5 % (block 0) and 82.5 % (block 24) of the attention half's extra error over the authors' bf16;
+  to_out + gated residual 7.1 % / 17.7 %; norm1, to_q/k/v, RMSNorm + rotary about 0. At the op's own output the device
+  is 2.246 % / 2.499 % off the exact float32 op on its own inputs, the authors' bf16 0.170 % / 0.169 %.
+  Stop condition, first half (no single op holds half): NOT met, the op is named: ring SDPA.
+- Why, from the kernel at 632e733c6260 (`git show 632e733c6260:<path>`):
+  - `ring_joint_sdpa_program_factory.cpp:1904` `use_streaming_compute = !fp32_dest_acc_en`: the base arm and serving
+    run the streaming kernel, the fp32 arm the other one.
+  - Streaming kernel `kernels/compute/compute_streaming.hpp:385` `exp_packthread_tile<true, false, InputClamping::None,
+    iterations>` and its init `:997` `exp_packthread_tile_init<true, scale_fp32, InputClamping::None>()`: the softmax's
+    main exp is hard-coded to the fast approximate exp (Schraudolph, `ckernel_sfpu_exp.h:1081`: int16(A x + B - C) << 15
+    read as a float, A = 369.3299, B - C = 32500.818). The model's `exp_approx_mode=False` reaches only the small
+    max-correction exp (`:458`, `:1472`). The fast exp is within -3.1 .. +3.1 % of exp(x), 2.0 % RMS (self-test in this
+    run), 68 cycles a tile; the exact one (`_sfpu_exp_21f_bf16_tti_`, 16-17 instructions a row) about 510-550.
+  - The other kernel (`compute_common.hpp:420-458`) does honour the setting, so the fp32 arm ran the exact exp: that,
+    not only fp32 accumulation, can be what took its forward-0 error from 9.60 to 6.25 %.
+  - `ring_joint_sdpa_program_factory.cpp:2525-2532`: intermediates stay bf16 on the streaming path (sum and Q.K^T are
+    fp32 only with fp32_dest_acc_en); `:2485` matmul fidelity needs the streaming path; `:2029-2050` segmented
+    accumulation needs one Q chunk per core.
+  - Model side (`attention_minimax_h3.py:522-537`): chunk pair from a table per length, no env switch; k chunk 1024
+    never fits L1; `exp_approx_mode=False` hard-coded; `MINIMAX_H3_SDPA_MM_FIDELITY` (`:265`) is the only per-op switch.
+- Settings of the SDPA op that could close it:
+  | setting | a switch per op today? | state | seconds a 10 s clip |
+  | accumulation precision (fp32_dest_acc_en) | yes (driver T1608_SDPA_FP32) | run in Step A: 9.60 -> 6.25 %, camera slides on 42 and 45 | +18.4 measured (22.21 -> 40.61) |
+  | matmul fidelity | yes (MINIMAX_H3_SDPA_MM_FIDELITY) | already HiFi4 in arm O | 0, nothing left to turn |
+  | exp approximation | no: the flag exists but the streaming kernel ignores it for the main exp | kernel change, 2 lines + build | about +2 (1-3) estimated for 6 dense forwards: +480 cycles x 3.1e9 tiles a forward |
+  | chunk size | no env switch; bigger k does not fit L1, smaller only adds rounding steps | nothing to run | - |
+  | fp32 output accumulators on the streaming path | no | kernel change (L1 room unknown) | not known |
+- Decision by the update's stop condition (second half): the only setting that exists as a per-op switch and moves the
+  error is fp32 accumulation, at +18.4 s a clip, far over 1 s, and it does not hold the camera. No per-op switch is left
+  to run, so no further device job. Hand off the table, Step A's pairs and the choice as a proposal; nothing lands.
+
+## Run 6187, 05:35 EST 12-09 (after the 3rd compaction): the op's CPU emulation CORRECTS the "Why" above
+- `expemu1623.py` on f201's host CPUs (nice 19, 24 threads, ledger entry 8549; rc 0, 05:23-05:28 EST): the SDPA op
+  emulated on the device's own dumped qn / kn / v against its dumped output, 34892 keys, 2181 query rows, K chunk 512.
+  Result files here: `expemu.md`, `expemu.json` (log: `/home/smarton/fasth3/data/t1623/ops-out/emu.log`).
+  | block | arm | error at the op's output, % of the exact float32 op | cosine with the device's error |
+  | 0 | the device's op (dump) | 2.241 | 1 |
+  | 0 | fast exp alone | 0.419 | 0.117 |
+  | 0 | bf16 accumulation alone (exact exp) | 1.977 | 0.267 |
+  | 0 | both | 1.996 | 0.286 |
+  | 24 | the device's op (dump) | 2.502 | 1 |
+  | 24 | fast exp alone | 0.531 | 0.145 |
+  | 24 | bf16 accumulation alone | 1.897 | 0.076 |
+  | 24 | both | 1.896 | 0.119 |
+  0 of 4.26e9 scaled logits are under -88 (the fast exp's lower bound is not hit).
+- So the fast exp is NOT the main cause (0.42-0.53 % of 2.24-2.50 %: about 4 % of the error energy). bf16 rounding of
+  the streaming path's intermediates gives the size (1.90-1.98 %), but not the device's exact error (cosine 0.08-0.29):
+  the rounding model here (round to nearest even, one stream over all keys, no ring merge) does not match the device in
+  detail. The note of 05:20 EST that named the fast exp is withdrawn; the settings table's "exp approximation" row
+  would remove only a small part.
+- Split run started 05:31 EST on f201 (same script, `--arms E,L,W,T,Ss,So --tag split`; out/split.log, out/split.rc,
+  pid in out/split.pid): bf16 in one place at a time (logits, weights, 32-key tile steps, running sum, running output).
+- Exact next step: read out/split.md on f201, copy it here as `split.md` / `split.json`, add its table below, commit
+  with tp-commit; `ttp note` the corrected outcome; obligations o639 / o569 progress + receipt; remove
+  /home/smarton/fasth3-f201/t1623 on f201, close ledger entries 8538 and 8549; write result.json (status done, the
+  chat message with Step A's tables, the op table, this emulation, the settings list and the proposal; no device job).

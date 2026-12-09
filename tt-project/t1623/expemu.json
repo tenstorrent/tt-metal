@@ -1,0 +1,56 @@
+[
+ {
+  "block": 0,
+  "keys": 34892,
+  "query_rows": 2181,
+  "k_chunk": 512,
+  "device_pct": 2.2410498906960448,
+  "arms": {
+   "A": {
+    "pct": 0.41944430818173567,
+    "cos_with_device_error": 0.11667736429687615,
+    "device_against_arm_pct": 2.2320039004021726
+   },
+   "B": {
+    "pct": 1.9771018095130055,
+    "cos_with_device_error": 0.26653822401318744,
+    "device_against_arm_pct": 2.5548590438487837
+   },
+   "AB": {
+    "pct": 1.9962974876859048,
+    "cos_with_device_error": 0.2863044140234109,
+    "device_against_arm_pct": 2.5314545287467825
+   }
+  },
+  "logits_under_minus_88": 0,
+  "logits": 4261569312,
+  "s": 149.83357405662537
+ },
+ {
+  "block": 24,
+  "keys": 34892,
+  "query_rows": 2181,
+  "k_chunk": 512,
+  "device_pct": 2.5023365052711926,
+  "arms": {
+   "A": {
+    "pct": 0.5314569687802887,
+    "cos_with_device_error": 0.14456014218733304,
+    "device_against_arm_pct": 2.4850001639423356
+   },
+   "B": {
+    "pct": 1.8969915215950341,
+    "cos_with_device_error": 0.07578465005522862,
+    "device_against_arm_pct": 3.009112475864296
+   },
+   "AB": {
+    "pct": 1.8964874919955328,
+    "cos_with_device_error": 0.11854716650851975,
+    "device_against_arm_pct": 2.9452930110921356
+   }
+  },
+  "logits_under_minus_88": 0,
+  "logits": 4261569312,
+  "s": 154.1712625026703
+ }
+]
