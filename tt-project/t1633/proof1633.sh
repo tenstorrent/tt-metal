@@ -6,7 +6,7 @@
 # (MINIMAX_H3_AGMM_MODE=accurate) renders the first + last clip. check1633land.py then compares the frames hashes.
 set -u
 P=/home/smarton/fasth3/tt-metal/tt-project; H=$(cd "$(dirname "$0")" && pwd); D=/home/smarton/fasth3/data/t1633
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"; W=tree-4b4bad81c4ce
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"; W=tree-${T1633_HEAD:-4b4bad81c4ce}
 E=wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44; TX=wmos-n243-f6-t-s44,mos-n243-f6-t-s44
 say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
 letter=${1:-l}; [ $# -gt 0 ] && shift
@@ -15,7 +15,7 @@ labels=; a=("$@"); for ((i = 1; i < ${#a[@]}; i += 4)); do labels="$labels ${a[$
 mkdir -p $D/chain; rc=75
 for try in $(seq 120); do
   box=
-  for b in yyz2-d30u08 yyz2-c21u08; do
+  for b in yyz2-d30u08; do
     $P/harness/bin/ttp lock --probe $b > /dev/null 2>&1 && $SSH $b "test -e /mnt/raid/smarton/fasth3-${b#yyz2-}/$W/COMMIT" && { box=$b; break; }
   done
   [ -n "$box" ] || { sleep 20; continue; }

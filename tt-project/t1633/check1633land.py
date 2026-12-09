@@ -4,9 +4,10 @@ Each clip's record must come from the landing head's tree and carry the frames h
 and PROOF pass or PROOF fail.
 """
 import json
+import os
 import sys
 
-HEAD = "4b4bad81c4ce"
+HEAD = os.environ.get("T1633_HEAD", "4b4bad81c4ce")
 out, ok = sys.argv[1], True
 for pair in sys.argv[2:]:
     clip, want = pair.split("=")

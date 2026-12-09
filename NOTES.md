@@ -232,3 +232,38 @@ the fetch and `qual1633.sh` -> `data/t1633/post/QUAL-fl1633c-vs-fl1633co-c1536x6
 `canvas-fetch-*.log`, `canvas-qual-*.log`. rc file `state/runs/6252/canvas1633.rc`.
 Next wake: read PROOF-land.txt and the two QUAL files (per-seed lines; "OPEN (1 of 3 seeds)" is expected), then step 3
 of the list above (checks, push, landed note, gap row, sulphur note).
+
+## Run 6293 (2026-12-09, state at the 3rd compaction, about 09:55 EST)
+
+Done in this run:
+- Canvas pair 1536x672 seed 44 (job c20-135426): line 1 FLICKER static_leaves 0.146/0.137 MISS, background ratio 1.184
+  (limit 1.10) -> that canvas is NOT included. 768x1344: no clip, job d66-142844 failed at device open on yyz2-c21u08
+  (`RuntimeError: Query mappings failed on device 0 (0000:01:00.0): No such device`; Quad recovers that box; no job there).
+- Decision (step 2 of the 07:38 order): limit the pins to the canvas rendered, 1344x768. Head 4b4bad81c4ce (proof passed
+  09:33 EST, data/t1633/post/PROOF-land.txt) is therefore NOT pushed: it would run the pins at 1536x672 and 768x1344 too.
+- Land worktree /home/smarton/fasth3/data/t1633/land, head e3dc761aa98c (one commit off origin/ltx-rt e6b750851e27,
+  +163/-26, 8 files): first landing + canvas gate (`_balanced_pins_at(rung, canvas)` -> `transformer.set_balanced_rows_pins`,
+  flag in block_stack's trace key; FLASH_BALANCED_CANVAS = (768, 1344)). CPU tests: 273 passed (5 files). New test fails on
+  base e6b750851e27 with AttributeError `_balanced_pin_rows` (data/t1633/chain/failbase2.log).
+- Ponytail on e3dc761aa98c: FAIL. (1) block: warm-up runs only 768x1344 (HxW), so at rung 77824 only the flag-on key is
+  compiled; a served first + last at the other two canvases sets the flag off, `state.warm` is True, block_stack captures a
+  new key with no prep run -> TT_FATAL "Cannot load new binaries during trace capture" possible. (2) block: dead code
+  transformer_block_minimax_h3.py:221-225 (construction-time ff1 config pick, `and not agmm_balanced_rows`): pass
+  `self.ff1_compute_kernel_config` and delete. (3) note: low-res `_denoise` passes no canvas (dup trace only with
+  MINIMAX_H3_LOWRES_STEPS; Flash never reaches it).
+- tree-e3dc761aa98c staged on yyz2-d30u08 and yyz2-c21u08 (env files tasks/t1633-land.env / t1633-landoff.env point at it).
+- check1633land.py and proof1633.sh take the head from T1633_HEAD.
+
+Reference frames hashes (seed 44): fl 1344x768 pins 1130b80fcce284ad; text c126f1c4565da800; fl 1344x768 off value
+2d24fdb520f8f854; fl 1536x672 pins 2d1b195656e6db6e; fl 1536x672 table (expected on the gated head) 342f5af56f2cd30f.
+
+Exact next step:
+1. Fix ponytail (1): in `_denoise`, a request whose trace key (flag) has no captured trace at a warm rung must run
+   untraced once (compile) before capture; CPU test of it. Fix (2): delete the dead lines. Re-run the 5 test files,
+   recommit as one commit (SKIP=check-models-do-not-import-tests), fresh opus ponytail -> $TTP_RUN_DIR/ponytail.json pass.
+2. proof1633.sh: only yyz2-d30u08. Stage the final head (stageland1633.sh yyz2-d30u08 <sha>), ledger entry for the tree.
+   Proof (one job <= 600 s): land.env plan `wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,wmos-n243-f6-t-s44,mos-n243-f6-t-s44,
+   wex4s-n243-f6-e-s44-c1536x672,ex4s-n243-f6-e-s44-c1536x672` (expect 1130..., c126..., 342f...), then landoff.env plan
+   `wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44` (expect 2d24...). blx04 as third lane if d30u08 waits over 30 min.
+3. After PROOF pass: ttp checks --target origin/ltx-rt, ttp push from the land worktree, `landed:` note, gap row,
+   note to sulphur, ledger undo/close (#8560, #8577, #8651, #8652 + new), ROWS note, FLASH-BEYOND rows 3 and 5, result.json.
