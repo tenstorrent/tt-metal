@@ -945,8 +945,15 @@ def test_prelu_scalar_honours_memory_config(input_shapes, device, weight, reques
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("input_shape", [(8, 5), (2, 5, 33), (2, 5, 33, 40), (1, 3, 50, 70)])
-@pytest.mark.parametrize("num_weights", ["shared", "per_channel"])
+@pytest.mark.parametrize(
+    "input_shape, num_weights",
+    [((37,), "shared")]
+    + [
+        (shape, count)
+        for shape in [(8, 5), (2, 5, 33), (2, 5, 33, 40), (1, 3, 50, 70)]
+        for count in ["shared", "per_channel"]
+    ],
+)
 def test_binary_prelu_tensor_weight_count(input_shape, num_weights, dtype, device):
     """A one-element weight is shared by all channels (torch PReLU default), a [C] weight is per channel."""
     torch.manual_seed(0)
