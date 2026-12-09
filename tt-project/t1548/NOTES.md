@@ -112,3 +112,9 @@ State at 18:40 EST 2026-12-08 (run 5868, handed off `waiting` on `tt-project/t15
 - Next step for a later task: once Quad's row of yyz2-d30u08 (or yyz2-c31u02) reads free:
   `bin/fasth3-score-bean stage <host>` detached, the parity clip, remove `state/fasth3-score/bean-off`, add the
   report-only reach check for the host to the harness schedules.
+
+## Hand-off at 19:03 EST 12-08 (run 5868)
+
+- result.json written: status done, all five cells named; score-host reads "none".
+- Quad rows read again at 19:01 EST: d30u08 busy (run.sh pid 73627, no Quad task), c31u02 no (tray 4 PCIe, DIIM-916). Nothing staged, `state/fasth3-score/bean-off` stays.
+- Next step (follow-up 1 of the hand-off): when the d30u08 row reads `free`, `bin/fasth3-score-bean stage yyz2-d30u08` detached, the parity clip, remove bean-off, add the reach check.
