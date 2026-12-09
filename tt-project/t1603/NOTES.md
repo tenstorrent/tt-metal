@@ -34,6 +34,15 @@ ltx-rt 632e733c6260. Seed 44 is task 1584's (blx04). Verdict per shape by the fi
   `look/log-1603/`, never over task 1584's files).
 - Parity: one seed-44 pair of task 1584 measured again there against its blx04-made `look-<tok>.txt`.
 
+## State 02:00 EST
+- on15 (broker job 378) completed exit 0 at 01:57. off15 waits on blx04's broker (held by another job).
+- CPU route files written: `cpu/cpu19`, `cpu/job1603.sh` (runs on the host), `eye1603.py` (by-eye sheets), `cpu1603.sh`
+  (local driver: `ttp detach cpu1603-<name> --idle-ok "waits on the CPU host" -- bash tt-project/t1603/cpu1603.sh
+  <ON label> <OFF label> <tok>...`; env CPU1603_RES, CPU1603_DST, CPU1603_KEEP). Every batch under
+  `ttp lock yyz2-c31u02 --shared`.
+- Parity run planned first: `CPU1603_RES=res-parity CPU1603_DST=tt-project/t1603/tmp/parity` on
+  flashon-t1584-14 / flashoff-t1584-14, token mos-n345-f6-t-s44, compared with blx04's look-mos-n345-f6-t-s44.txt.
+
 ## Next step
 1. When the chain ends (`ttp detach --check tt-project/state/runs/6055/chain1603.rc`): `rows1603.py` for 15 and 14
    (seconds, load, noise sha on = off per seed).

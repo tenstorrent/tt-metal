@@ -1,0 +1,5 @@
+#!/bin/bash
+# cpu19 <command...>: the CPU host's stand-in for blx04's harness/bin/fasth3-cpu (task 1603): the same thread settings
+# and CPU count (8), nice 19, so x264's own thread count and the numpy calls match the seed-44 measures made on blx04.
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4
+exec nice -n 19 taskset -c "${CPU19_LIST:-56-63}" "$@"
