@@ -68,7 +68,10 @@ wait_free() {  # the lock is free and nobody queues, and the box may run a test 
     # queue order (coordinator, 17:10 EST 12-09): task 1672's jobs go first. While it runs, the lock is taken only when
     # it is free and nobody queues; else this chain queues in arrival order (QUEUE=1: the lock call waits its turn)
     QUEUE=; case $($TTP task FastH3 show 1672 2>/dev/null | grep -m 1 -o 'status: [a-z_]*') in ''|'status: running') ;; *) QUEUE=1 ;; esac
-    if [ -n "$QUEUE" ]; then rc=0; else $TTP lock --probe $LOCK > $D/chain/probe.out 2>&1; rc=$?; fi
+    # the ssh route to the box and to the CPU host must answer before the lock is taken: never hold the lock on a dead route
+    if ! { ssh -o BatchMode=yes -o ConnectTimeout=10 $BOX true && ssh -o BatchMode=yes -o ConnectTimeout=10 $CPUH true; } > $D/chain/route.out 2>&1; then
+      rc=75; [ $((n % 15)) = 0 ] && say "$what: ssh route down: $(tail -n 1 $D/chain/route.out | cut -c1-160)"
+    elif [ -n "$QUEUE" ]; then rc=0; else $TTP lock --probe $LOCK > $D/chain/probe.out 2>&1; rc=$?; fi
     if [ $rc = 0 ]; then
       $TTP occupancy $BOX --step test > $D/chain/occupancy.out 2>&1; rc=$?
       [ $rc = 0 ] && return 0
