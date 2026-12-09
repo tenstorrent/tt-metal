@@ -77,7 +77,7 @@ box swap; rc=$?
 at="$(TZ=America/Toronto date +%H:%M) EST $(date +%m-%d)"
 led=failed
 ttp machines change add $LANE "FastH3 task 1649: restaged the lane's own job body $T/bin/job$n.sh (sha256 ${NEW_B:0:12}) and driver $T/in/drive_flash.py (sha256 ${NEW_D:0:12}) at $at with the proven stop path (commit $PORT: stop file first, SIGTERM at 4 s, SIGUSR1 at 8 s, no SIGKILL, a stop <tag> mode); under the lane's lock with job.lock free; FastH3's own lane folder only, no device opened, no process touched" \
-  --undo "none: FastH3's own lane files; the earlier ones are beside them as .pre-t1649, and 'ttp lock $LANE -- bash $P/t1649/restage1649.sh $LANE undo' puts them back" > $S/ledger.out 2>&1 && led=ok
+  --undo "none: FastH3's own lane files; the earlier ones are beside them as .pre-t1649, and 'ttp lock $LANE -- bash $P/t1649/restage1649.sh $LANE undo' puts them back" --expires 1h > $S/ledger.out 2>&1 && led=ok
 say "RESTAGED body ${NEW_B:0:12}, driver ${NEW_D:0:12}; ledger $led"
 echo "RESTAGED $LANE at $at body ${NEW_B:0:12} driver ${NEW_D:0:12} ledger $led" > $S/RESULT
 exit 0
