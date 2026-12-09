@@ -437,7 +437,7 @@ TEST_F(TestGraphCaptureArgumentsTranspose, TransposeHcRowMajorReindexesNdShardSh
     // HC only reindexes on ROW_MAJOR (the TILE padded-shape contract is asymmetric), so this is the
     // only shape of input that reaches that branch. Shard indices 1 and 2 swap: [1, 2, 1, 32] ->
     // [1, 1, 2, 32], 4 shards over 4 DRAM banks either way. The input's page grid squeezes to [4, 2] / [2, 1],
-    // which the sharded row helpers can't address, so the input is copied to interleaved memory before the launch;
+    // which noc_async_*_sharded can't address, so the input is copied to interleaved memory before the launch;
     // the output spec is still derived from the sharded input.
     auto tt_input = create_device_tensor(
         make_nd_sharded_dram_rm_tensor_spec(
@@ -451,7 +451,6 @@ TEST_F(TestGraphCaptureArgumentsTranspose, TransposeHcRowMajorReindexesNdShardSh
 
     auto create_tensor_it = find_create_device_tensor_with_shape(operations, "Shape([1, 2, 4, 32])");
     ASSERT_NE(create_tensor_it, operations.end()) << "create_device_tensor for the output not found";
-    EXPECT_EQ(create_tensor_it->arguments[0], "Shape([1, 2, 4, 32])");
     ASSERT_EQ(create_tensor_it->arguments.size(), 5);
     EXPECT_TRUE(has_nd_provenance(create_tensor_it->arguments[4])) << create_tensor_it->arguments[4];
     EXPECT_NE(create_tensor_it->arguments[4].find("\"shard_shape\":[1, 1, 2, 32]"), std::string::npos)
