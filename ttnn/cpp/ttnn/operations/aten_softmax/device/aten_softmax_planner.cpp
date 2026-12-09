@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -19,6 +18,7 @@
 #include <tt-metalium/constants.hpp>
 #include <tt-metalium/math.hpp>
 #include <tt-metalium/work_split.hpp>
+#include <tt_stl/reflection.hpp>
 
 #include "kernels/aten_softmax_args.hpp"
 
@@ -327,27 +327,12 @@ Regime select_regime(const PlanInputs& in, uint32_t num_cores) {
     const DimKind kind = dim_kind(in);
     const bool long_row = is_long_row(in, kind);
     if (kind == DimKind::LAST) {
-        if (in.regime.has_value()) {
-            const Regime r = *in.regime;
-            const bool legal = long_row ? (r == Regime::LAST_SPLIT_ROW || r == Regime::LAST_STREAMING)
-                                        : (r == Regime::LAST_RESIDENT || r == Regime::LAST_SPLIT_ROW);
-            TT_FATAL(legal, "aten_softmax: regime override {} is not legal for this cell", static_cast<uint32_t>(r));
-            return r;
-        }
         // The short-row split's break-even reads x's tile bytes (ttnn.tile_size(dtype)).
         return last_dim_regime(in.shape, num_cores, in.x_tile_bytes);
     }
     const bool second_last = kind == DimKind::SECOND_LAST;
     const Regime streaming = second_last ? Regime::SECOND_LAST_STREAMING : Regime::OUTER_STREAMING;
-    const Regime natural = long_row ? streaming : (second_last ? Regime::SECOND_LAST_RESIDENT : Regime::OUTER_RESIDENT);
-    if (in.regime.has_value()) {
-        TT_FATAL(
-            *in.regime == natural || *in.regime == streaming,
-            "aten_softmax: regime override {} is not legal for this cell",
-            static_cast<uint32_t>(*in.regime));
-        return *in.regime;
-    }
-    return natural;
+    return long_row ? streaming : (second_last ? Regime::SECOND_LAST_RESIDENT : Regime::OUTER_RESIDENT);
 }
 
 // ---- plan assembly ----
@@ -396,9 +381,6 @@ uint64_t last_resident_fixed_bytes(
 }
 
 void plan_last_resident(const PlanInputs& in, const CoreCoord& grid, Plan& p) {
-    TT_FATAL(
-        !in.group_size.has_value() && !in.chunk_tiles.has_value() && !in.rows_per_group.has_value(),
-        "aten_softmax: last_resident has no split knobs");
     const Geometry geo = last_dim_geometry(in.shape);
     TT_FATAL(geo.row_tiles <= LONG_ROW_TILES, "aten_softmax: last_resident needs a short row");
     const uint32_t xtb = in.x_tile_bytes;
@@ -413,20 +395,11 @@ void plan_last_resident(const PlanInputs& in, const CoreCoord& grid, Plan& p) {
         return floor_div(
             budget, static_cast<int64_t>(resident_tile_row_bytes(row_tiles, xtb, depth, LAST_RESIDENT_STATS_TILES)));
     };
-    uint32_t x_depth = 1;
-    if (in.x_depth.has_value()) {
-        x_depth = *in.x_depth;
-    } else if (core_max >= 2 && rows_fit(X_DEPTH_PREFETCH) >= 1) {
-        x_depth = X_DEPTH_PREFETCH;
-    }
+    const uint32_t x_depth = core_max >= 2 && rows_fit(X_DEPTH_PREFETCH) >= 1 ? X_DEPTH_PREFETCH : 1;
     TT_FATAL(x_depth >= 1, "aten_softmax: x_depth {} must be >= 1", x_depth);
     const int64_t fit = rows_fit(x_depth);
-    uint32_t btr = 0;
-    if (in.block_tile_rows.has_value()) {
-        btr = *in.block_tile_rows;
-    } else {
-        btr = static_cast<uint32_t>(std::max<int64_t>(1, std::min<int64_t>(fit, tt::div_up(core_max, x_depth))));
-    }
+    const auto btr =
+        static_cast<uint32_t>(std::max<int64_t>(1, std::min<int64_t>(fit, tt::div_up(core_max, x_depth))));
     TT_FATAL(
         btr >= 1 && static_cast<int64_t>(btr) <= fit,
         "aten_softmax: (x_depth {}, block_tile_rows {}) does not fit ({} rows)",
@@ -499,9 +472,6 @@ void plan_last_resident(const PlanInputs& in, const CoreCoord& grid, Plan& p) {
 }
 
 void plan_last_long(const PlanInputs& in, const CoreCoord& grid, Regime selected, Plan& p) {
-    TT_FATAL(
-        !in.block_tile_rows.has_value() && !in.x_depth.has_value(),
-        "aten_softmax: block_tile_rows / x_depth are last_resident knobs");
     const Geometry geo = last_dim_geometry(in.shape);
     const uint32_t total = geo.total_tile_rows;
     const uint32_t row_tiles = geo.row_tiles;
@@ -509,7 +479,7 @@ void plan_last_long(const PlanInputs& in, const CoreCoord& grid, Regime selected
     const uint32_t xtb = in.x_tile_bytes;
 
     std::optional<SplitPlan> plan;
-    if (row_tiles <= LONG_ROW_TILES && !in.group_size.has_value() && !in.rows_per_group.has_value()) {
+    if (row_tiles <= LONG_ROW_TILES) {
         plan = short_row_split_plan(total, row_tiles, num_cores, xtb);
     }
     uint32_t g = 0;
@@ -518,8 +488,8 @@ void plan_last_long(const PlanInputs& in, const CoreCoord& grid, Regime selected
         g = plan->group_size;
         k_rows = plan->rows_per_group;
     } else {
-        g = in.group_size.has_value() ? *in.group_size : long_row_group_size(total, row_tiles, num_cores);
-        k_rows = in.rows_per_group.has_value() ? *in.rows_per_group : 1;
+        g = long_row_group_size(total, row_tiles, num_cores);
+        k_rows = 1;
     }
     TT_FATAL(g >= 1 && g <= num_cores, "aten_softmax: group size {} outside [1, {}]", g, num_cores);
     const bool ragged = k_rows > 1;
@@ -643,10 +613,9 @@ void plan_last_long(const PlanInputs& in, const CoreCoord& grid, Regime selected
     uint32_t x_depth_chunks = 1;
     if (streamed) {
         const uint32_t cap = STREAM_BLOCK_BYTES / (STREAM_X_DEPTH * xtb);
-        chunk = std::min({seg_tiles_max, in.chunk_tiles.has_value() ? *in.chunk_tiles : STREAM_CHUNK_TILES, cap});
+        chunk = std::min({seg_tiles_max, STREAM_CHUNK_TILES, cap});
         x_depth_chunks = STREAM_X_DEPTH;
     } else {
-        TT_FATAL(!in.chunk_tiles.has_value(), "aten_softmax: a resident segment is one block");
         chunk = seg_tiles_max;
     }
     TT_FATAL(chunk >= 1, "aten_softmax: chunk_tiles must be >= 1");
@@ -687,7 +656,7 @@ void plan_last_long(const PlanInputs& in, const CoreCoord& grid, Regime selected
     }
     add_pad_cb(p, in);
 
-    // Per-core runtime args (the factory replaces slot 0 and the writer's ROOT_X / ROOT_Y).
+    // Per-core runtime args (the factory fills the writer's ROOT_X / ROOT_Y).
     const bool exchange = g > 1;
     namespace rrt = ::aten_softmax::reader_rt;
     namespace wrt = ::aten_softmax::writer_rt;
@@ -752,12 +721,6 @@ void plan_last_long(const PlanInputs& in, const CoreCoord& grid, Regime selected
 }
 
 void plan_columns(const PlanInputs& in, const CoreCoord& grid, Regime regime, Plan& p) {
-    TT_FATAL(
-        !in.group_size.has_value() && !in.rows_per_group.has_value(),
-        "aten_softmax: the column family has no row split");
-    TT_FATAL(
-        !in.block_tile_rows.has_value() && !in.x_depth.has_value(),
-        "aten_softmax: block_tile_rows / x_depth are last_resident knobs");
     const auto& s = in.shape;
     const auto rank = static_cast<uint32_t>(s.size());
     TT_FATAL(rank >= 2 && in.dim <= rank - 2, "aten_softmax: the column family needs dim below the last");
@@ -792,14 +755,13 @@ void plan_columns(const PlanInputs& in, const CoreCoord& grid, Regime regime, Pl
     uint64_t line_bytes = 0;
     if (streamed) {
         const uint32_t cap = STREAM_BLOCK_BYTES / (STREAM_X_DEPTH * xtb);
-        chunk = std::min({line_tiles, in.chunk_tiles.has_value() ? *in.chunk_tiles : STREAM_CHUNK_TILES, cap});
+        chunk = std::min({line_tiles, STREAM_CHUNK_TILES, cap});
         budget = STREAM_BLOCK_BYTES;
         x_depth = STREAM_X_DEPTH;
         const uint32_t stats = second_last ? COLUMN_STREAM_STATS_SECOND_LAST : COLUMN_STREAM_STATS_OUTER;
         line_bytes =
             (static_cast<uint64_t>(STREAM_X_DEPTH) * chunk * xtb) + (static_cast<uint64_t>(stats) * FP32_TILE_BYTES);
     } else {
-        TT_FATAL(!in.chunk_tiles.has_value(), "aten_softmax: a resident line is one block");
         chunk = line_tiles;
         budget = RESIDENT_BLOCK_BYTES;
         x_depth = X_DEPTH;
@@ -808,7 +770,7 @@ void plan_columns(const PlanInputs& in, const CoreCoord& grid, Regime regime, Pl
     TT_FATAL(chunk >= 1, "aten_softmax: chunk_tiles must be >= 1");
     const auto fit =
         static_cast<uint32_t>(std::max<uint64_t>(1, std::min<uint64_t>(split.max_per_core, budget / line_bytes)));
-    const uint32_t block_lines = in.block_lines.has_value() ? *in.block_lines : fit;
+    const uint32_t block_lines = fit;
     TT_FATAL(block_lines >= 1 && block_lines <= fit, "aten_softmax: block_lines {} outside [1, {}]", block_lines, fit);
 
     const uint32_t out_batch = max_divisor_at_most(std::gcd(chunk, line_tiles), OUT_BATCH_MAX);
@@ -887,57 +849,28 @@ Plan solve(const PlanInputs& in) {
     Plan p;
     p.regime = regime;
     switch (regime) {
-        case Regime::LAST_RESIDENT:
-            TT_FATAL(!in.block_lines.has_value(), "aten_softmax: dim_kind last derives its block from the tile rows");
-            plan_last_resident(in, grid, p);
-            break;
+        case Regime::LAST_RESIDENT: plan_last_resident(in, grid, p); break;
         case Regime::LAST_SPLIT_ROW:
-        case Regime::LAST_STREAMING:
-            TT_FATAL(!in.block_lines.has_value(), "aten_softmax: dim_kind last derives its block from the tile rows");
-            plan_last_long(in, grid, regime, p);
-            break;
+        case Regime::LAST_STREAMING: plan_last_long(in, grid, regime, p); break;
         default: plan_columns(in, grid, regime, p); break;
     }
     finish(p, in);
     return p;
 }
 
-void hash_combine(size_t& seed, size_t v) { seed ^= v + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2); }
-
-template <typename T>
-void hash_opt(size_t& seed, const std::optional<T>& v) {
-    hash_combine(seed, v.has_value() ? 1 : 0);
-    if (v.has_value()) {
-        hash_combine(seed, std::hash<uint32_t>{}(static_cast<uint32_t>(*v)));
-    }
-}
-
 struct PlanInputsHash {
     size_t operator()(const PlanInputs& in) const {
-        size_t seed = in.shape.size();
-        for (const uint32_t d : in.shape) {
-            hash_combine(seed, d);
-        }
-        for (const uint32_t v :
-             {in.dim,
-              static_cast<uint32_t>(in.mode),
-              static_cast<uint32_t>(in.x_is_float32),
-              in.x_tile_bytes,
-              in.out_tile_bytes,
-              in.scaler_tile_bytes,
-              in.grid_x,
-              in.grid_y,
-              in.l1_budget}) {
-            hash_combine(seed, v);
-        }
-        hash_opt(seed, in.regime);
-        hash_opt(seed, in.group_size);
-        hash_opt(seed, in.chunk_tiles);
-        hash_opt(seed, in.block_lines);
-        hash_opt(seed, in.rows_per_group);
-        hash_opt(seed, in.block_tile_rows);
-        hash_opt(seed, in.x_depth);
-        return seed;
+        return ttsl::hash::hash_objects_with_default_seed(
+            in.shape,
+            in.dim,
+            in.mode,
+            in.x_is_float32,
+            in.x_tile_bytes,
+            in.out_tile_bytes,
+            in.scaler_tile_bytes,
+            in.grid_x,
+            in.grid_y,
+            in.l1_budget);
     }
 };
 

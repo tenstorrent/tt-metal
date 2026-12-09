@@ -33,14 +33,6 @@ struct AtenSoftmaxParams {
     uint32_t dim = 0;  // canonical: 0 <= dim < rank
     SoftmaxMode mode = SoftmaxMode::SOFTMAX;
     tt::tt_metal::MemoryConfig output_memory_config;  // resolved: DRAM interleaved when the caller gave none
-    // The generic op's private knob overrides (_aten_softmax: tests pin a regime or a geometry); nullopt derives each.
-    std::optional<Regime> regime;
-    std::optional<uint32_t> group_size;
-    std::optional<uint32_t> chunk_tiles;
-    std::optional<uint32_t> block_lines;
-    std::optional<uint32_t> rows_per_group;
-    std::optional<uint32_t> block_tile_rows;
-    std::optional<uint32_t> x_depth;
 };
 
 struct AtenSoftmaxInputs {

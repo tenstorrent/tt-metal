@@ -25,12 +25,12 @@
 //
 // CT args: cb_output_tiles, out_batch_tiles, row_tiles, block_row_tiles, block_tile_rows, group_size, gather_tiles,
 //          sem_gather, regime_id + the REGIME_ID table (3), the exchange CB ids (12), then TensorAccessorArgs(out).
-// RT args: out_addr, start_tile_row, core_tile_rows, seg_start, seg_tiles, root_x, root_y (virtual), gather_tile,
+// RT args: start_tile_row, core_tile_rows, seg_start, seg_tiles, root_x, root_y (virtual), gather_tile,
 //          gather_row, pad_tiles, then the second piece's tile_row, seg_start, seg_tiles (0: none), gather_tile,
 //          gather_row, pad_tiles.
-//          Column family: out_addr, start_line, core_lines, lines_per_batch, elem_page_stride, batch_page_stride, -, -.
+//          Column family: start_line, core_lines, lines_per_batch, elem_page_stride, batch_page_stride, -, -.
 // Named CT args: the column family's REGIME_ID entries (regime_<name>); pad_rows / pad_cols (H / W not a multiple of
-// 32). Common RT args: the image's tile padding (ht, wt, h_last, w_last: the host's TilePadding).
+// 32). Common RT args: the image's tile padding (ht, wt, h_last, w_last: the host's TilePadding), then out_addr.
 //
 // Non-aligned output (R5; aten_softmax_padding.hpp): per batch, after the wait_front and before the page writes, each
 // partial tile's padding (rows >= h_last of an image's last tile row; columns >= w_last of its last tile column) is
@@ -93,10 +93,11 @@ void kernel_main() {
     constexpr uint32_t sem_gather = get_compile_time_arg_val(ct::SEM_GATHER);
     constexpr uint32_t regime_id = get_compile_time_arg_val(ct::REGIME_ID);
     constexpr uint32_t regime_resident = get_compile_time_arg_val(ct::REGIME_RESIDENT);
-    constexpr uint32_t cb_stats_local = get_compile_time_arg_val(xcb + 2);
-    constexpr uint32_t cb_gather_max = get_compile_time_arg_val(xcb + 3);
-    constexpr uint32_t cb_gather_sum = get_compile_time_arg_val(xcb + 4);
-    constexpr uint32_t cb_stats_stage = get_compile_time_arg_val(xcb + 11);
+    namespace xs = aten_softmax::exchange_cb;
+    constexpr uint32_t cb_stats_local = get_compile_time_arg_val(xcb + xs::STATS_LOCAL);
+    constexpr uint32_t cb_gather_max = get_compile_time_arg_val(xcb + xs::GATHER_MAX);
+    constexpr uint32_t cb_gather_sum = get_compile_time_arg_val(xcb + xs::GATHER_SUM);
+    constexpr uint32_t cb_stats_stage = get_compile_time_arg_val(xcb + xs::STATS_STAGE);
     constexpr auto out_args = TensorAccessorArgs<ct::COUNT>();
     constexpr uint32_t regime_sl_resident = get_named_compile_time_arg_val("regime_second_last_resident");
     constexpr uint32_t regime_sl_streaming = get_named_compile_time_arg_val("regime_second_last_streaming");
@@ -107,10 +108,10 @@ void kernel_main() {
     constexpr bool exchange = regime_id != regime_resident && !columns && group_size > 1;
     constexpr bool ragged = get_named_compile_time_arg_val("split_rows_per_group") > 1;
 
-    // Slots 0..2 agree between writer_rt and writer_col_rt (OUT_ADDR, START_TILE_ROW / START_LINE, CORE_*).
+    // Slots 0..1 agree between writer_rt and writer_col_rt (START_TILE_ROW / START_LINE, CORE_*).
     namespace rt = aten_softmax::writer_rt;
     namespace col_rt = aten_softmax::writer_col_rt;
-    const uint32_t out_addr = get_arg_val<uint32_t>(rt::OUT_ADDR);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(aten_softmax::writer_common::OUT_ADDR);
     const uint32_t start_tile_row = get_arg_val<uint32_t>(rt::START_TILE_ROW);
     const uint32_t core_tile_rows = get_arg_val<uint32_t>(rt::CORE_TILE_ROWS);
     const uint32_t seg_start = get_arg_val<uint32_t>(rt::SEG_START);
@@ -121,7 +122,7 @@ void kernel_main() {
     constexpr uint32_t out_elem_bytes = out_page_bytes / aten_softmax::TILE_WORDS;
     using Pad = aten_softmax::
         TilePadding<get_named_compile_time_arg_val("pad_rows") != 0, get_named_compile_time_arg_val("pad_cols") != 0>;
-    const Pad pad = Pad::from_common_args(0);
+    const Pad pad = Pad::from_common_args(aten_softmax::writer_common::HT);
     // Perf 2: row-padded output tiles exist and the host's prezero_output keeps the pre-zero path (see the header).
     constexpr bool zp = Pad::rows_padded && get_named_compile_time_arg_val("prezero") != 0;
     Noc noc;
