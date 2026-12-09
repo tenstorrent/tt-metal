@@ -185,7 +185,7 @@ Stream clip: task 1549 saved no first+last latent. Task 1066's are at
 /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-10s-c4-s42.lat.npy ((74592, 96): 2016 condition
 rows + 72x1008); the driver would need a per-latent condition-row count. First+last stream jobs stay `off`.
 
-## State at 04:05 EST 12-09 (run 6130)
+## State at 03:52 EST 12-09 (run 6130)
 
 Coordinator update 03:45 EST: the retake at load <= 16 is no condition for the landing any more.
 Retake on yyz2-d30u08 came in anyway (job a1-081550, tree 4d95a9387816, 03:48 EST, load 16-29), bytes and
@@ -198,3 +198,16 @@ fidelity, the VAE comment names `attn`, the policy test asserts explicit `attn` 
 Review: opus, tt-ponytail-review, PASS on 2b2e9aef9905 (state/runs/6130/ponytail.json). CPU tests 210 passed.
 Checks on 2b2e9aef9905 running (state/runs/6130/checks.out). Next: `ttp push --detach` from the land worktree,
 `landed:` note, `fasth3-gap-row vae-decode 0.30 <sha> 1592`, note to sulphur, obligation receipt o569.
+
+## Landed, 04:00 EST 12-09 (run 6130): the task is finished
+
+- Landed on ltx-rt by `ttp push`: 2b2e9aef9905 (https://github.com/tenstorrent/tt-metal/commit/2b2e9aef9905), base 77a54c85f2b5.
+  4 checks passed, independent review pass (state/runs/6130/ponytail.json), `landed:` note posted.
+- Gap row `vae-decode` set to 0.07 s: task 1327's 0.18 s saved, less all-HiFi4's 0.41 s (task 1549, never entered),
+  plus the 0.30 s that attention-only gives back.
+- Note to sulphur queued (outbox number 12, id 5a1bd29144eb7da4). Obligation o569: receipt sent.
+- Drivers copied to /home/smarton/fasth3/data/t1592/drivers/ for the follow-up.
+- Left for a follow-up (`continue:` in result.json): rows and seconds on a first + last stream latent
+  (/home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-10s-c4-s42.lat.npy, (74592, 96) float16 = 2016 condition
+  rows + 72 x 1008; drive_t1592.py `rows_of` assumes 1008 condition rows), then the stream default if they hold.
+- Nothing of mine runs on a lane; both chains ended (CHAIN_DONE 03:49:54 EST).
