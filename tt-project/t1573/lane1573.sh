@@ -99,6 +99,7 @@ for a in $ARMS; do
     esac
   done
   [ -n "$ok" ] || { say "$a: no valid block in 3 tries (see $ST)"; exit 6; }
+  ttp progress report result --key lane-$A-$a "arm $a on lane $A: $(grep "^$a .* ok$" $ST | tail -n 1)" > /dev/null 2>&1 || true
 done
 
 # the table of the lane's own arms (seconds of lane $A, each row with its load)
