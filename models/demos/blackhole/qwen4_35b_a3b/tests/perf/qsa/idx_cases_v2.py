@@ -138,26 +138,29 @@ def w1_setup(spec, seed):
     return h, tbl, init, tiles, idle, pages
 
 
-def w1_launch(dev, h, users, rpu, pool, ring, tile_ids, lanes=None):
+def w1_stage(dev, h):
+    """The host -> device uploads of one W1 launch (every input except the pool, the ring and the tile vector).  A host write is NOT allowed while a trace is being captured (TT_FATAL
+    "Writes are not supported during trace capture": the first silicon window's TR cell died on exactly this), so ``tr_run`` stages BEFORE ``begin_trace_capture``; the eager cells go through
+    ``w1_launch`` (stage + launch)."""
     t = lambda x, lay=TILE, dt=BF: up(dev, x, dt, lay)  # noqa: E731
     pos = type("P", (), {})()
     pos.kv_block_start = t(k1.u32t(h["pos"]).reshape(1, 1, 1, 32), RM, U32)
     pos.kv_row_hit = t(torch.zeros(1, 32, 32, 1).bfloat16())
-    args = (
-        t(h["y"]),
-        pos,
-        t(h["g128"]),
-        t(h["g128"]),
-        t(h["cos"]),
-        t(h["sin"]),
-        t(h["bcos"]),
-        t(h["bsin"]),
-        ring,
-        pool,
-    )
+    return (t(h["y"]), pos, t(h["g128"]), t(h["g128"]), t(h["cos"]), t(h["sin"]), t(h["bcos"]), t(h["bsin"]))
+
+
+def w1_unstage(staged):
+    y, pos, *rest = staged
+    free([y, pos.kv_block_start, pos.kv_row_hit, *rest])
+
+
+def w1_launch_staged(staged, users, rpu, pool, ring, tile_ids, lanes=None):
+    """ONE ``index_tail4`` launch on staged tensors: no host write, no upload (the only call the trace capture of ``tr_run`` contains)."""
     lane_list = [rpu * u for u in range(users)] if lanes is None else lanes
     return qsa_q4.index_tail4(
-        *args,
+        *staged,
+        ring,
+        pool,
         heads=4,
         index_q_first=0,
         index_k_first=16,
@@ -167,6 +170,10 @@ def w1_launch(dev, h, users, rpu, pool, ring, tile_ids, lanes=None):
         rows_per_user=rpu,
         tile_ids=tile_ids,
     )
+
+
+def w1_launch(dev, h, users, rpu, pool, ring, tile_ids, lanes=None):
+    return w1_launch_staged(w1_stage(dev, h), users, rpu, pool, ring, tile_ids, lanes)
 
 
 def w1_check(got_pool, ref, init, tbl, idle, pages, users, tpu):
@@ -296,10 +303,14 @@ def tr_run(dev, trace, seed=7):
     info["cache_entries"] = cache_entries
     ok = all(v == 0 for k, v in info.items() if k.endswith("_bad")) and len(set(cache_entries)) == 1
     if trace:
+        # TRACE DISCIPLINE: allocate / upload EVERYTHING before the capture; the capture contains the launch and nothing else (a host write inside it is a TT_FATAL); inputs change between replays
+        # with copy_host_to_device_tensor OUTSIDE the capture; every tensor the captured program touches stays alive until the trace is released (its output too).
         ring_t = up(dev, h["ring"], BF, TILE)
         tv_t = tile_tensor(dev, tiles_of(maps[3]), pages)
+        staged = w1_stage(dev, h)
+        ttnn.synchronize_device(dev)
         tid = ttnn.begin_trace_capture(dev, cq_id=0)
-        free(w1_launch(dev, h, users, rpu, pool, ring_t, tv_t))
+        out_t = w1_launch_staged(staged, users, rpu, pool, ring_t, tv_t)
         ttnn.end_trace_capture(dev, tid, cq_id=0)
         ttnn.synchronize_device(dev)
         # the capture only RECORDS: the pool is unchanged until the first replay (m 3 = the capture's own tile vector, then m 4 after an in-place rewrite)
@@ -311,7 +322,8 @@ def tr_run(dev, trace, seed=7):
             done.add(m)
             info[f"replay{step}_pool_bad"] = state_bad(done)
         ttnn.release_trace(dev, tid)
-        free([ring_t, tv_t])
+        free([out_t, ring_t, tv_t])
+        w1_unstage(staged)
         ok = ok and all(v == 0 for k, v in info.items() if k.endswith("_bad"))
     else:
         info["trace"] = "skipped (simulator)"
