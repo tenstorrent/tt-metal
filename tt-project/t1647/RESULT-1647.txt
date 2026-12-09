@@ -40,7 +40,8 @@ SECONDS a call (results/SEC-still10-mid.txt; 3 timed clips an arm; 1-minute host
   A LoFi forward runs 1.72 s against 2.04 s (0.318-0.328 s less), in line with task 1635's 0.33-0.39 s a clip.
   0.066 s of each whole-clip difference is the text stage (0.070 s in the unset block, 0.003 s in the arms'), not the arm.
   The blocks over load 16 were not taken again: the rule renders nothing more once every arm is ended.
-  The load came from other work on the host, not from this task (its CPU rows ran on yyz2-c31u02).
+  What loaded the host was not identified: this task's own CPU step there (the clip export, nice 19) ran after the
+  device job, and its row tools ran on yyz2-c31u02.
   reconcile (unset): forwards 12.346 + after 0.015 + text 0.070 + audio 0.057 + decode 1.387 = 13.875; call 13.935;
   rest 0.060 s outside the marked sections.
 
