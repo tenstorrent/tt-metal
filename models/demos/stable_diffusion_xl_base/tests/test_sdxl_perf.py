@@ -108,46 +108,47 @@ def test_refiner_unet(
 # Format: {test_id: {"wormhole": perf_ns, "blackhole": perf_ns}}
 DEVICE_PERF_EXPECTATIONS = {
     "unet_1024x1024": {
-        # mean of 7 scheduled wh_n150 runs 2026-11-06..11-23 on 6 VMs (178.68M..180.33M)
-        "wormhole": 179_605_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
-        # mean of 3 scheduled bh_p150 runs 2026-10-10..10-12 (70.70M..70.74M); previous target 73.75M (2026-09-24, #55698)
-        "blackhole": 70_724_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (172.24M..172.33M)
+        "wormhole": 172_286_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 2 bh_p150 runs 2026-12-09 with the planned group_norm (65.17M..65.19M)
+        "blackhole": 65_181_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
     },
     "unet_512x512": {
-        # mean of 7 scheduled wh_n150 runs 2026-11-06..11-23 on 6 VMs (70.62M..71.07M)
-        "wormhole": 70_840_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (68.26M..68.43M)
+        "wormhole": 68_341_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "refiner_unet_1024x1024": {
-        "wormhole": 244_107_203 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
-        # mean of 8 scheduled bh_p150 runs 2026-11-06..11-23 on 4 VMs (107.05M..107.22M)
-        "blackhole": 107_150_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (223.86M..224.30M)
+        "wormhole": 224_079_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 2 bh_p150 runs 2026-12-09 with the planned group_norm (100.86M..100.90M)
+        "blackhole": 100_881_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
     },
     "refiner_unet_512x512": {
-        # mean of 3 scheduled wh_n150 runs 2026-09-19..09-21 (75.30M..75.42M) after #56767 (nlp_create_qkv_heads kernels, 2026-09-18)
-        "wormhole": 75_347_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (70.52M..70.64M)
+        "wormhole": 70_582_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "vae_decode_1024x1024": {
-        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (561.13M..561.89M)
-        "wormhole": 561_509_000,
-        # mean of 2 scheduled bh_p150 runs 2026-12-08..12-09 on 2 VMs (207.91M..208.01M)
-        "blackhole": 207_959_000,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (550.39M..552.74M)
+        "wormhole": 551_566_000,
+        # mean of 2 bh_p150 runs 2026-12-09 with the planned group_norm (186.20M..186.25M)
+        "blackhole": 186_224_000,
     },
     "vae_decode_512x512": {
-        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (137.484M..137.484M)
-        "wormhole": 137_484_000,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (133.42M..134.17M)
+        "wormhole": 133_796_000,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "vae_encode_1024x1024": {
-        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (265.39M..265.66M)
-        "wormhole": 265_525_000,
-        # mean of 2 scheduled bh_p150 runs 2026-12-08..12-09 on 2 VMs (109.15M..109.16M)
-        "blackhole": 109_156_000,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (257.91M..258.26M)
+        "wormhole": 258_087_000,
+        # mean of 2 bh_p150 runs 2026-12-09 with the planned group_norm (96.33M..96.46M)
+        "blackhole": 96_393_000,
     },
     "vae_encode_512x512": {
-        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (63.76M..63.84M)
-        "wormhole": 63_800_000,
+        # mean of 2 wh_n150 runs 2026-12-09 with the planned group_norm (60.83M..60.90M)
+        "wormhole": 60_866_000,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "clip_encoder_1": {
