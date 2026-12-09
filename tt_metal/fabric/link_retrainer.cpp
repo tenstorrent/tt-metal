@@ -4,9 +4,11 @@
 
 #include "tt_metal/fabric/link_retrainer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -59,6 +61,23 @@ std::set<CableEnd> live_channels_up(const PhysicalSystemDescriptor& live) {
         }
     }
     return up;
+}
+
+MissingCable cable_of(const experimental::LinkInfo& record) {
+    using tt::tt_metal::experimental::make_physical_node_id;
+    CableEnd a{make_physical_node_id(record.src_cluster_id, record.src_tray, record.src_loc), record.src_chan};
+    CableEnd b{make_physical_node_id(record.dst_cluster_id, record.dst_tray, record.dst_loc), record.dst_chan};
+    if (b < a) {
+        std::swap(a, b);
+    }
+    return MissingCable{a, b};
+}
+
+// Unordered: a cable is recorded from both meshes.
+std::pair<uint32_t, uint32_t> mesh_pair_of(const experimental::LinkInfo& record) {
+    const uint32_t src = *record.src_mesh();
+    const uint32_t dst = *record.dst_mesh();
+    return {std::min(src, dst), std::max(src, dst)};
 }
 
 }  // namespace
@@ -167,27 +186,66 @@ std::vector<EthLinkEndpoint> local_endpoints_for_cables(
     return endpoints;
 }
 
+std::vector<MissingCable> missing_cables_on_short_edges(
+    const std::vector<MissingCable>& cables,
+    const std::vector<experimental::LinkInfo>& downed,
+    const std::vector<experimental::LinkInfo>& unused) {
+    std::set<std::pair<FabricNodeId, RoutingDirection>> short_directions;
+    std::set<std::pair<uint32_t, uint32_t>> short_mesh_pairs;
+    std::set<MissingCable> on_short_edges;
+    for (const auto& record : downed) {
+        on_short_edges.insert(cable_of(record));
+        if (record.is_intramesh()) {
+            short_directions.emplace(record.src_node, record.src_direction);
+        } else if (record.is_intermesh()) {
+            short_mesh_pairs.insert(mesh_pair_of(record));
+        }
+    }
+    for (const auto& record : unused) {
+        const bool on_short_edge =
+            (record.is_intramesh() && short_directions.contains({record.src_node, record.src_direction})) ||
+            (record.is_intermesh() && short_mesh_pairs.contains(mesh_pair_of(record)));
+        if (on_short_edge) {
+            on_short_edges.insert(cable_of(record));
+        }
+    }
+
+    std::vector<MissingCable> kept;
+    std::copy_if(cables.begin(), cables.end(), std::back_inserter(kept), [&](const MissingCable& cable) {
+        return on_short_edges.contains(cable);
+    });
+    return kept;
+}
+
 FactoryCableRetrainResult retrain_missing_factory_cables(
     LinkRetrainer& retrainer,
     const tt::tt_metal::distributed::multihost::DistributedContext& distributed_context,
     const PhysicalSystemDescriptor& factory,
     std::unique_ptr<PhysicalSystemDescriptor>& live,
-    uint32_t max_rounds) {
+    uint32_t max_rounds,
+    const MissingCableFilter& filter) {
+    auto narrow = [&filter](const std::vector<MissingCable>& cables, const PhysicalSystemDescriptor& descriptor) {
+        return filter ? filter(cables, descriptor) : cables;
+    };
+
     FactoryCableRetrainResult result;
     result.missing_before = retrainable_missing_cables(factory, *live);
+    result.needed_before = narrow(result.missing_before, *live);
     auto missing = result.missing_before;
+    auto needed = result.needed_before;
 
     // Every rank sees the same global discovery, but the loop is collective, so a disagreement would hang
     // rather than fail: decide on what any rank sees.
-    while (result.rounds < max_rounds && any_rank_reports(distributed_context, !missing.empty())) {
+    while (result.rounds < max_rounds && any_rank_reports(distributed_context, !needed.empty())) {
         ++result.rounds;
-        const auto endpoints = local_endpoints_for_cables(missing, *live);
+        const auto endpoints = local_endpoints_for_cables(needed, *live);
         log_info(
             tt::LogFabric,
-            "Factory link retrain round {}/{}: {} missing cable(s), {} endpoint(s) on this rank",
+            "Factory link retrain round {}/{}: {} missing cable(s), retraining {}, {} endpoint(s) on this rank",
             result.rounds,
             max_rounds,
             missing.size(),
+            needed.size(),
             endpoints.size());
 
         const auto unresponsive = retrainer.retrain(endpoints);
@@ -197,8 +255,10 @@ FactoryCableRetrainResult retrain_missing_factory_cables(
 
         live = std::make_unique<PhysicalSystemDescriptor>(retrainer.rediscover());
         missing = retrainable_missing_cables(factory, *live);
+        needed = narrow(missing, *live);
     }
     result.missing_after = std::move(missing);
+    result.needed_after = std::move(needed);
     return result;
 }
 

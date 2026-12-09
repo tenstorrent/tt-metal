@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Retraining the factory cables live discovery did not find, before the control plane places a mesh on them.
+// Retraining the factory cables live discovery did not find, before the control plane routes fabric over them.
 //
 // A cable that failed to train when the machine came up is often fine after a retrain, and a workload that
 // retrains it at startup keeps the routing planes that would otherwise be dropped or, under STRICT system
@@ -15,9 +15,11 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <vector>
 
+#include <tt-metalium/experimental/fabric/link_health.hpp>
 #include <tt-metalium/experimental/fabric/physical_node_id.hpp>
 #include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
 
@@ -100,21 +102,42 @@ std::vector<MissingCable> retrainable_missing_cables(
 std::vector<EthLinkEndpoint> local_endpoints_for_cables(
     const std::vector<MissingCable>& cables, const tt::tt_metal::PhysicalSystemDescriptor& live);
 
+// The cables in `cables` that sit on an edge the mesh graph is short on, given LinkHealth's split of the
+// missing factory cables into downed (still needed) and unused. An edge is one direction of one chip within
+// a mesh, or one pair of meshes. Every missing cable on a short edge is kept, not only the ones the count
+// split filed as downed: any of them coming back covers the shortfall, and the split always files the same
+// lowest channels as downed, so retraining only those would retry one dead cable while its siblings wait.
+std::vector<MissingCable> missing_cables_on_short_edges(
+    const std::vector<MissingCable>& cables,
+    const std::vector<experimental::LinkInfo>& downed,
+    const std::vector<experimental::LinkInfo>& unused);
+
+// Narrows the retrainable missing cables, found against `live`, to the ones worth retraining. Must give the
+// same answer on every rank for the same descriptors.
+using MissingCableFilter = std::function<std::vector<MissingCable>(
+    const std::vector<MissingCable>& cables, const tt::tt_metal::PhysicalSystemDescriptor& live)>;
+
 struct FactoryCableRetrainResult {
     uint32_t rounds = 0;
+    // Every retrainable missing cable, before the first round and after the last.
     std::vector<MissingCable> missing_before;
     std::vector<MissingCable> missing_after;
+    // The subset the filter kept, which is what the rounds retrain. Equal to the above without a filter.
+    std::vector<MissingCable> needed_before;
+    std::vector<MissingCable> needed_after;
 };
 
-// Collective. Retrains the cables retrainable_missing_cables reports, for at most max_rounds rounds, replacing
-// live with the rediscovered descriptor after each round. Stops early once no rank sees a missing cable.
-// max_rounds must be the same on every rank.
+// Collective. Retrains the cables retrainable_missing_cables reports, narrowed by `filter` when one is given,
+// for at most max_rounds rounds, replacing live with the rediscovered descriptor after each round. Both are
+// recomputed every round, since a cable that comes back can cover a shortfall its siblings were retrained
+// for. Stops early once no rank has a cable left to retrain. max_rounds must be the same on every rank.
 FactoryCableRetrainResult retrain_missing_factory_cables(
     LinkRetrainer& retrainer,
     const tt::tt_metal::distributed::multihost::DistributedContext& distributed_context,
     const tt::tt_metal::PhysicalSystemDescriptor& factory,
     std::unique_ptr<tt::tt_metal::PhysicalSystemDescriptor>& live,
-    uint32_t max_rounds);
+    uint32_t max_rounds,
+    const MissingCableFilter& filter = {});
 
 // Writes every end of `cables` to `path` in the format run_cluster_validation uses for
 // unretrainable_channels.yaml. Throws on a filesystem error.
