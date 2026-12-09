@@ -291,7 +291,9 @@ TEST_P(MeshBufferReadWriteTests, WriteReadLoopback) {
         }
     }
 
-    // Clear out command queue
+    // Clear out command queue. Drain it first: commands the device has not fetched yet (e.g. from device init) would
+    // be zeroed under it.
+    Finish(mesh_device_->mesh_command_queue());
     {
         uint16_t channel =
             tt::tt_metal::MetalContext::instance().get_cluster().get_assigned_channel_for_device(local_device->id());
@@ -436,7 +438,7 @@ INSTANTIATE_TEST_SUITE_P(
                     .page_shape = tt::tt_metal::Shape2D{32, 32},
                     .bytes_per_element = 1.0625,  // Headers for block float amortized over elements
                     .grid = CoreRangeSet(ttsl::Span<const CoreRange>(
-                        {CoreRange({4, 6}, {6, 6}), CoreRange({1, 1}, {1, 1}), CoreRange({0, 3}, {3, 3})})),
+                        {CoreRange({4, 0}, {6, 0}), CoreRange({1, 1}, {1, 1}), CoreRange({0, 3}, {3, 3})})),
                     .shard_orientation = ShardOrientation::ROW_MAJOR,
                     .buffer_type = BufferType::L1,
                 },
@@ -477,7 +479,7 @@ INSTANTIATE_TEST_SUITE_P(
                     .physical_shard_shape = tt::tt_metal::Shape{1, 1, 2, 2, 4},
                     .page_shape = tt::tt_metal::Shape2D{1, 4},
                     .bytes_per_element = 1,
-                    .grid = CoreRangeSet(CoreRange({0, 0}, {1, 4})),
+                    .grid = CoreRangeSet(CoreRange({0, 0}, {4, 1})),
                     .shard_orientation = ShardOrientation::COL_MAJOR,
                     .buffer_type = BufferType::L1,
                 },

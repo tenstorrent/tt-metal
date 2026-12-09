@@ -85,6 +85,17 @@ def test_l1_size():
     assert ttnn.get_max_worker_l1_unreserved_size() > 1024 * 1024
 
 
+def test_hardware_queries_accept_a_device(device):
+    # With a device the queries read that device's MetalEnv; without one they read the process-default context.
+    # The device here is opened from the default context, so both forms must agree.
+    assert ttnn.get_l1_alignment(device) == ttnn.get_l1_alignment()
+    assert ttnn.get_dram_alignment(device) == ttnn.get_dram_alignment()
+    assert ttnn.get_max_worker_l1_unreserved_size(device) == ttnn.get_max_worker_l1_unreserved_size()
+    assert ttnn.get_l1_alignment(device=device) > 0
+    assert ttnn._ttnn.bfp_utils.get_l1_alignment(device) == ttnn._ttnn.bfp_utils.get_l1_alignment()
+    assert ttnn._ttnn.bfp_utils.get_dram_alignment(device) == ttnn._ttnn.bfp_utils.get_dram_alignment()
+
+
 @pytest.mark.parametrize(
     "device_params",
     [{"worker_l1_size": 16385}],

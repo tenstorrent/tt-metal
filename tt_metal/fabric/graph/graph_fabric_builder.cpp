@@ -5,7 +5,6 @@
 #include "graph_fabric_builder.hpp"
 
 #include <algorithm>
-
 #include <set>
 
 #include <enchantum/enchantum.hpp>
@@ -57,7 +56,15 @@ Vc2DomainInputs vc2_domain_inputs(const LogicalGraph& g, RouterIndex router, con
     const auto shape = domain.shape();
     const auto chip = domain.domain_chip.at(port.node);
     Vc2DomainInputs vc2{.y = chip / shape[1], .x = chip % shape[1], .rows = shape[0], .cols = shape[1]};
-    // its downstreams are on its own plane: a domain direction the chip has elsewhere but not there can't be routed
+    // its downstreams are on its own plane: a domain direction the chip has elsewhere but not there can't be routed. An
+    // aux router (#65598: an inter-domain router on a plane with no domain router on its chip) forwards nothing itself:
+    // its VC2 receiver relays everything into its owner's receive relay (#65599). Its VC2 grid inputs take the chip's
+    // routers on any plane, which it never uses.
+    const bool aux = port.capability == EdgeCapability::INTERDOMAIN &&
+                     std::none_of(g.routers.begin(), g.routers.end(), [&](const LogicalRouter& r) {
+                         return r.port.node == port.node && r.port.plane == port.plane &&
+                                domain.direction(port.node, r.port.peer).has_value();
+                     });
     std::set<RoutingDirection> on_chip;
     for (const auto& r : g.routers) {
         if (r.port.node != port.node) {
@@ -65,7 +72,7 @@ Vc2DomainInputs vc2_domain_inputs(const LogicalGraph& g, RouterIndex router, con
         }
         if (const auto d = domain.direction(port.node, r.port.peer)) {
             on_chip.insert(*d);
-            if (r.port.plane != port.plane) {
+            if (r.port.plane != port.plane && !aux) {
                 continue;
             }
             const auto local = builder::routing_direction_to_eth_direction(*r.port.direction);
@@ -113,6 +120,14 @@ RouterGraphInputs GraphFabricBuilder::inputs_of(RouterIndex router) const {
     if (g.routers[router].port.capability == EdgeCapability::INTRADOMAIN) {
         const RouterIndex peer = *g.routers[router].peer;
         in.link_peer = std::pair{g.routers[peer].port.node, graph_.eth_chans[peer]};
+    }
+    for (const auto& e : g.edges) {
+        const auto& from = g.channels[e.from];
+        const auto& to = g.channels[e.to];
+        if (e.transport == Transport::Eth && (from.router == router || to.router == router)) {
+            auto& acks = in.first_level_ack[from.router == router ? from.vc : to.vc];
+            acks = acks.value_or(false) || e.first_level_ack;  // the graph checked that a router's edges agree
+        }
     }
     for (ChannelIndex c : g.channels_of(router, ChannelKind::Sender)) {
         const uint32_t i = base[g.channels[c].vc] + graph_.index_in_vc[c];
@@ -219,12 +234,31 @@ void GraphFabricBuilder::connect_routers() {
         on_chip_.size(),
         routers_.size());
     const auto& g = graph_.logical;
+    std::set<RouterIndex> relaying;  // one relay connection per router, whatever its senders
     for (const auto& e : g.edges) {
         const RouterIndex up = g.channels[e.from].router;
         const RouterIndex down = g.channels[e.to].router;
-        if (e.transport == Transport::Noc && g.routers[up].port.node == local_node_) {
-            builder_of(up).connect_to_downstream_channel(builder_of(down), g.channels[e.to].vc, graph_.index_in_vc[e.to]);
+        if (e.transport != Transport::Noc || g.routers[up].port.node != local_node_) {
+            continue;
         }
+        if (g.channels[e.from].kind == ChannelKind::Sender) {
+            if (relaying.insert(up).second) {
+                builder_of(up).connect_inter_domain_relay(
+                    builder_of(down), graph_.index_in_vc[e.to], /*split=*/!g.routers[up].port.relay_plane);
+            }
+            continue;
+        }
+        if (is_receive_relay(g, g.channels[e.to])) {
+            // scenario 4: an aux router's VC2 receiver into a same-side owner's receive relay (validated by the graph)
+            builder_of(up).connect_inter_domain_receive_relay(builder_of(down));
+            continue;
+        }
+        if (g.routers[up].port.plane != g.routers[down].port.plane) {
+            // a live perimeter router landing on its scatter partner's plane (validated by the graph)
+            builder_of(up).connect_inter_domain_scatter(builder_of(down), graph_.index_in_vc[e.to]);
+            continue;
+        }
+        builder_of(up).connect_to_downstream_channel(builder_of(down), g.channels[e.to].vc, graph_.index_in_vc[e.to]);
     }
     for (const auto& link : graph_.links) {
         if (g.routers[link.a].port.node == local_node_) {
