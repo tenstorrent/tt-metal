@@ -88,10 +88,8 @@ void place_region_analysis(const DecodedRouter& router, std::string_view region_
     node[region_pointer]["analysis"] = std::move(analysis);
 }
 
-// Puts the router's `decoded` values, its l1_areas and its analysis on its node. Its analysis.routing_table is from
-// the rank's `routing`.
-void place_router(
-    const DecodedRouter& router, const RoutingAnalysis& routing, const json& arch_areas, json& manifest_json) {
+// Puts the router's `decoded` values, its l1_areas and its analysis on its node.
+void place_router(const DecodedRouter& router, const json& arch_areas, json& manifest_json) {
     const json::json_pointer router_pointer(manifest::router_node_pointer(router.ref));
     TT_FATAL(
         manifest_json.contains(router_pointer), "Fabric decode: the manifest's JSON has no node for {}", router.path);
@@ -134,14 +132,7 @@ void place_router(
     node["l1_areas"] = std::move(l1_areas);
     place_region_analysis(
         router, make_arch_area_path("fabric_telemetry"), visualizer::write_json(router.telemetry), node);
-    json analysis;
-    analysis["capture"] = visualizer::write_json(router.capture);
-    analysis["activity"] = visualizer::write_json(router.activity);
-    analysis["directions"] = visualizer::write_json(router.directions);
-    const auto copy = routing.copy_by_router.find(router.path);
-    analysis["routing_table"] = visualizer::write_json(
-        copy != routing.copy_by_router.end() ? std::optional(RouterRoutingTable{.copy = copy->second}) : std::nullopt);
-    node["analysis"] = std::move(analysis);
+    node["analysis"] = visualizer::write_json(router.analysis);
 }
 
 // Puts each sender channel's uncredited_at_peer on its channel's node, as its analysis.uncredited_at_peer.
@@ -186,12 +177,12 @@ json make_analysis_json(const DecodedRank& rank) {
 RankCoverage count_rank_coverage(std::span<const DecodedRouter> routers) {
     RankCoverage coverage{.num_routers = routers.size()};
     for (const DecodedRouter& router : routers) {
-        switch (router.capture.status) {
+        switch (router.analysis.capture.status) {
             case RouterReadStatus::COMPLETE: ++coverage.num_routers_complete; break;
             case RouterReadStatus::PARTIAL: ++coverage.num_routers_partial; break;
             case RouterReadStatus::NOT_READ: ++coverage.num_routers_not_read; break;
         }
-        const RegionCounts& regions = router.capture.regions;
+        const RegionCounts& regions = router.analysis.capture.regions;
         coverage.num_regions += regions.decoded + regions.inactive + regions.unread;
         coverage.num_regions_unread += regions.unread;
     }
@@ -220,6 +211,12 @@ DecodedRank decode_rank(const DecodeRequest& request, const DecodeInputs& inputs
         router.findings.clear();
     }
     rank.routing = analyze_routing_tables(rank_capture, inputs.manifest.facts, rank.findings);
+    for (DecodedRouter& router : rank.routers) {
+        const auto copy = rank.routing.copy_by_router.find(router.path);
+        if (copy != rank.routing.copy_by_router.end()) {
+            router.analysis.routing_table = RouterRoutingTable{.copy = copy->second};
+        }
+    }
     rank.uncredited_at_peer = analyze_uncredited_at_peer(rank_capture, rank.findings);
     return rank;
 }
@@ -230,7 +227,7 @@ json make_decoded_json(const DecodedRank& rank, const manifest::ManifestFacts& f
     const MeshGeometry geometry(facts);
     const RankContext rank_context{.facts = facts, .geometry = geometry};
     for (const DecodedRouter& router : rank.routers) {
-        place_router(router, rank.routing, arch_areas, manifest_json);
+        place_router(router, arch_areas, manifest_json);
     }
     place_uncredited_at_peer(rank.uncredited_at_peer, manifest_json);
     for (const ChipRouting& routing : rank.routing.chips) {
