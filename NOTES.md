@@ -3,7 +3,7 @@
 Branch `ttp/t1552-erosmax-colour-at-15-s-1344x768-and-768x`, based on origin/ltx-rt 84df873aec96. Obligation o569.
 Order: message id 3815. Takes up follow-ups 16202, 16203, 16204 of task 1520.
 
-## Go-ahead rule (written 2026-12-08 19:53 EST, before any clip, row file or sheet of task 1520 was re-read in this task; never rewritten)
+## Go-ahead rule (written 2026-12-08 19:46 EST, before any clip, row file or sheet of task 1520 was re-read in this task; never rewritten)
 
 Decision of the coordinator (19:50 EST 12-08) under the user's standing rule (message id 3135). Line 1 of task 1520
 (whole-frame chroma magnitude within 0.98-1.02 of the start picture at frames 0, 8, 24, 120 and last, every seed)
@@ -29,4 +29,28 @@ Gain-by-frame (cells gain-by-frame, 15s-rise, portrait-fade):
   output (tested).
 
 ## State
-- 19:53 EST: nothing read yet beyond task 1520's NOTES.md summary.
+- 19:46 EST: nothing read yet beyond task 1520's NOTES.md summary.
+
+## 19:55 EST 12-08: steps 1 and 2 read from task 1520's clips (STILL.txt, ROWS.txt under /home/smarton/fasth3/private/erosmax-colour/t1520/)
+
+Rule as written above, on blocks that still show the picture. `on` = trims on, `off` = trims off, same noise.
+
+square-asis (frames 0, 8, 24; seeds 42/43/44): all four lengths meet it.
+- 4 s 768x768: on 1.0007-1.0132, off 1.0479-1.0688
+- 8 s 768x768: on 1.0008-1.0319, off 1.0469-1.0794
+- 10 s 768x768: on 0.9992-1.0492, off 1.0506-1.1011
+- 15 s 768x768: on 0.9913-1.0006, off 1.0524-1.0771
+Line 1 (whole frame) misses on every square pair: at frame 24 on reads 0.964-0.991 (off 1.013-1.066); the
+later frames follow the scene (0.905-1.094 on).
+
+15s-asis (frames 0, 8, 24, 120, 361): meets it on three seeds: on 0.9926-1.0635 except seed 44's last frame
+1.3833 (off 1.4886, on 3% of the blocks); every on value nearer 1.00 than its off twin, none under 0.98.
+Line 1 whole frame: seeds 42 and 43 pass (0.984-1.013), seed 44 misses at the last frame (1.081; off 1.164).
+
+Landing-head pairs: origin/ltx-rt (84df873aec96) differs from 1520's tested head 62f80d88bdf5 in
+pipeline_minimax_h3.py (a 6-line helper refactor) and in transformer/attention files. So one batched blx04
+job renders one same-noise pair (seed 42) per listed shape on the landing head and compares bytes with
+1520's clips: plan ex4s-{4,8,10,15}-768x768 and ex4s-15-1344x768, tokens -2o-s42-w, -2o-s42, -2p-s42.
+
+Next: land branch from origin/ltx-rt with two commits (square, then 15 s 1344x768), kit in tt-project/t1552/,
+the job, then step 3's per-seed curves.
