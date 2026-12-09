@@ -232,6 +232,33 @@ DATACOPY_DEST_DEPTH_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
 )
 
 
+def generate_block_input_dimensions(dest_acc, dest_sync, tile_shape):
+    """Reduced sizes plus the multi-section Dest-depth sizes, so one block and several blocks both run."""
+    reduced = generate_reduced_input_dimensions(dest_acc, dest_sync, tile_shape)
+    return reduced + [
+        dims
+        for dims in generate_dest_depth_input_dimensions(
+            dest_acc, dest_sync, tile_shape
+        )
+        if dims not in reduced
+    ]
+
+
+# Production copy_block is A2D only, so the block node has no B2D ids.
+DATACOPY_BLOCK_COMBINATIONS = [
+    combination
+    for combination in generate_eltwise_unary_datacopy_combinations(
+        [
+            InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+            InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+        ],
+        tile_sizes=[(32, 32)],
+        dimensions_fn=generate_block_input_dimensions,
+    )
+    if combination[DATACOPY_FLAT_NAMES.index("data_copy_type")] == DataCopyType.A2D
+]
+
+
 @pytest.mark.quasar
 @parametrize(
     **flat_axes(DATACOPY_FLAT_NAMES, ALL_DATACOPY_COMBINATIONS),
@@ -437,4 +464,31 @@ def test_eltwise_unary_datacopy_dest_depth_quasar(
         tile_dimensions,
         [PerfRunType.L1_TO_L1],
         1,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(DATACOPY_FLAT_NAMES, DATACOPY_BLOCK_COMBINATIONS),
+)
+def test_eltwise_unary_datacopy_block_quasar(
+    formats,
+    dest_acc,
+    data_copy_type,
+    input_dimensions,
+    dest_sync,
+    dest_index,
+    tile_dimensions,
+):
+    test_eltwise_unary_datacopy_quasar(
+        formats,
+        dest_acc,
+        data_copy_type,
+        input_dimensions,
+        dest_sync,
+        dest_index,
+        tile_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        copy_block=True,
     )
