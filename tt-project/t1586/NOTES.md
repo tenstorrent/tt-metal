@@ -36,3 +36,43 @@ Write run1586.sh + drive copy + chain; plan: job A/B = tree 48f9 HF / LX, C/D = 
 - `MiniMaxH3FlashPipeline.release` exists at 48f9 (pipeline_minimax_h3_flash.py:255); the driver's `_swap` back to HyperFlow does not call it.
 - Jobs (at most 6, TIMEOUT=600, budget 570): A 48f9 HyperFlow, B 48f9 LightX2V, C tip HyperFlow, D tip LightX2V, E switch on 48f9, one spare.
 - Next: write prep1586.sh, run1586.sh, drive1586.py, blx04-submit.sh, chain1586.sh in `tt-project/t1586/`; prep through fasth3-cpu; check + collect on CPU; device-lint; tp-commit; chain waits on the gate.
+
+## 00:42 EST 12-09: the coordinator's update of 00:37 EST replaces the plan (run 6007 at its 8th compaction: state saved here)
+
+Ready and checked on CPU (all in this folder, committed with this note):
+- `prep1586.sh` ran to rc 0: tree copies `/home/smarton/fasth3/data/t1586/tree-48f9f6a47a13` and `tree-632e733c6260`;
+  the tip runs on build `/home/smarton/fasth3/data/builds/f1d42f712847` with kernel cache `/home/smarton/fasth3/data/t1586/jit-b`
+  (48f9: build `tt-project/worktrees/t1442-build`, cache `jit-a`).
+- `drive1586.py` (driver: clip rows with `step_t`, `marks`, `call_s`, `export_s`, `program_cache_misses`; swap parts),
+  `run1586.sh <commit> <label> <budget s <=570>|check <plan> [-]` (job script; `check` and `T1205_COLLECT=1` pass for the old plans),
+  `blx04-submit.sh <spec>` (copy of the template), `chain1586.sh` (the OLD five-arm chain a-e: do not launch it as it is).
+- `/home/smarton/fasth3/private/h3-warm-seconds/TABLE.txt`: the old rows from our own records (step 1).
+- Nothing was submitted to blx04 by this task so far; no chain runs.
+
+The new plan (update 00:37 EST, it wins over the spec):
+1. The path `fasth3-blx04-turn` will never exist. device-lint has `fasth3-blx04-last-resort` (commit d856f431): 75 unless
+   `FASTH3_BLX04_REASON` is set, no other owner's job waits and no other FastH3 job runs or waits. Submit, retry every 60 s on 75.
+   The reason line to set: `the HyperFlow 8-step and LightX2V weights and warm drivers are on blx04 only; exabox takes no FastH3
+   job tonight and no yyz2 lane is READY; one FastH3 job at a time, in turn after tasks 1577 and 1584.`
+   In `chain1586.sh`: remove the `gate` wait in `submit()` and set that reason.
+2. No tree comparison. Sulphur's records are the 12-01 and 12-07 rows of the table (named as sulphur's): HyperFlow text 14.7 s
+   (12-01) against 20.0 s (12-07); first picture 20.0-20.5 s; first + last 23.1 s (22.6 s on 12-08); LightX2V first + last 10.0 s
+   (12-01) against 12.5-12.7 s (12-07; 12.3 s on 12-08). Cause by sulphur: two speed shortcuts it turned off at 23:24 PST 12-01
+   for flicker (still-area 0.58-0.81 down to 0.14-0.18). Tree 48f9f6a47a13 is rendered only if our tip row differs from
+   sulphur's 12-07 row by over 0.5 s.
+3. Before any job: read our records of 12-01 and 12-02 on these switches (order of message id 2483, the four switches: keys,
+   device seconds each on an 8-step 10 s clip, flicker each) and post `FIRST:` with the two switches by key and what the records
+   say of each one's seconds and flicker. Do not re-measure a row the records hold for today's tree.
+4. Pass line (written here before the first arm, as ordered): an arm passes when its still-area flicker is at most 1.05x the
+   as-served clip from the same noise on both windows (sign text 1150,300,192 and leaves 0,270,192 on hedgehog ex4, seed 44, the
+   first.py method); seconds beside the 12-01 rows and the 16-17 s TT Console row.
+5. The split jobs, ltx-rt tip 632e733c6260 only, at most 4 jobs, one model load per job, all arms of a model in one job where
+   600 s allows: HyperFlow 8-step text and LightX2V first + last, from the same start noise: as served; both shortcuts on; each
+   shortcut on alone. Per arm warm seconds with the stage split, the still-area flicker and its difference video under the
+   colour video. Then `ROWS`: per arm seconds and flicker, which shortcut carries which share of the 5 s (HyperFlow) and 2.5 s
+   (LightX2V) and of the flicker. No default changes here (a fix task takes the rows from the progress lines and the table).
+6. First clip after a switch: no device job. Sulphur's records: its switch load skips the audio trace and the image encoders,
+   so the first job builds them (sulphur has its fix queued). Owed: one paragraph from code on whether that build can be made
+   cheaper on our side (cached traces per model), sent to sulphur as one note (`ttp note --to sulphur`), and in the hand-off.
+7. Obligations: o634 and o636 (milestone split-rows due 02:45 EST 12-09: the ROWS line in chat); a progress line every 2 h.
+   New cells: split-hyperflow-text, split-lightx2v-fl, tip-as-served, switch-note.
