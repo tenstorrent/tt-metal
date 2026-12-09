@@ -57,19 +57,19 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
-#include "ttnn/ttnn/operations/aten_compare/kernels/aten_compare_walk.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_compare/device/kernels/aten_compare_args.hpp"
 
 namespace {
 
 using aten_compare::TILE_DIM;
 using aten_compare::WALK_DIMS;
 
-// Expansion modes (must match aten_compare_program_descriptor.py EXPAND_*).
-constexpr uint32_t EXPAND_NONE = 0;    // stream operand
-constexpr uint32_t EXPAND_ROWS = 1;    // row 0 replicated down every row (row kind)
-constexpr uint32_t EXPAND_COLS = 2;    // col 0 replicated across every col (col kind)
-constexpr uint32_t EXPAND_BOTH = 3;    // element (0,0) replicated everywhere (scalar kind)
-constexpr uint32_t EXPAND_ABSENT = 4;  // no tensor operand (b is a Python number): no reads, no CB
+// Expansion modes (the args header's EXPAND_*).
+using aten_compare::EXPAND_ABSENT;
+using aten_compare::EXPAND_BOTH;
+using aten_compare::EXPAND_COLS;
+using aten_compare::EXPAND_NONE;
+using aten_compare::EXPAND_ROWS;
 
 constexpr uint32_t FACE_DIM = 16;
 
@@ -421,34 +421,37 @@ struct OperandReader {
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_depth_blocks = get_compile_time_arg_val(1);
-    constexpr uint32_t read_ahead_blocks = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t a_expand = get_compile_time_arg_val(5);
-    constexpr uint32_t b_expand = get_compile_time_arg_val(6);
-    constexpr uint32_t a_elem_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t b_elem_bytes = get_compile_time_arg_val(8);
-    constexpr uint32_t ht_level = get_compile_time_arg_val(9);  // walk level of the tile-row axis
-    constexpr uint32_t a_resident_pages = get_compile_time_arg_val(10);
-    constexpr uint32_t b_resident_pages = get_compile_time_arg_val(11);
+    namespace ct = aten_compare::reader_ct;
+    namespace rt = aten_compare::reader_rt;
+    namespace common_slot = aten_compare::reader_common;
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+    constexpr uint32_t cb_depth_blocks = get_compile_time_arg_val(ct::CB_DEPTH);
+    constexpr uint32_t read_ahead_blocks = get_compile_time_arg_val(ct::READ_AHEAD);
+    constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(ct::CB_A);
+    constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(ct::CB_B);
+    constexpr uint32_t a_expand = get_compile_time_arg_val(ct::A_EXPAND);
+    constexpr uint32_t b_expand = get_compile_time_arg_val(ct::B_EXPAND);
+    constexpr uint32_t a_elem_bytes = get_compile_time_arg_val(ct::A_ELEM_BYTES);
+    constexpr uint32_t b_elem_bytes = get_compile_time_arg_val(ct::B_ELEM_BYTES);
+    constexpr uint32_t ht_level = get_compile_time_arg_val(ct::HT_LEVEL);  // walk level of the tile-row axis
+    constexpr uint32_t a_resident_pages = get_compile_time_arg_val(ct::A_PAGES);
+    constexpr uint32_t b_resident_pages = get_compile_time_arg_val(ct::B_PAGES);
     // walk_linear: every tensor's page id is the walk index (none / none, tile-aligned) — page ids are a counter and
     // no walk args are read. bottom_edge: the output's last tile-row is partial (valid-row reads there).
-    constexpr bool walk_linear = get_compile_time_arg_val(12) != 0;
-    constexpr bool bottom_edge = get_compile_time_arg_val(13) != 0;
+    constexpr bool walk_linear = get_compile_time_arg_val(ct::LINEAR) != 0;
+    constexpr bool bottom_edge = get_compile_time_arg_val(ct::BOTTOM_EDGE) != 0;
     // row1_gather: output tiles per working tile (0: tile_stream), face-tile rows per working-tile row, and whether a
     // working tile ends at each output row's end (a resident operand's run can end there)
-    constexpr uint32_t gather_tiles = get_compile_time_arg_val(14);
-    constexpr uint32_t gather_row_stride = get_compile_time_arg_val(15);
-    constexpr bool gather_breaks = get_compile_time_arg_val(16) != 0;
+    constexpr uint32_t gather_tiles = get_compile_time_arg_val(ct::GATHER_TILES);
+    constexpr uint32_t gather_row_stride = get_compile_time_arg_val(ct::GATHER_ROW_STRIDE);
+    constexpr bool gather_breaks = get_compile_time_arg_val(ct::GATHER_BREAKS) != 0;
     constexpr bool gather = gather_tiles != 0;
     // split reads: num of every den row-0 pieces on the other NoC (0: none)
-    constexpr uint32_t noc1_share_num = get_compile_time_arg_val(17);
-    constexpr uint32_t noc1_share_den = get_compile_time_arg_val(18);
+    constexpr uint32_t noc1_share_num = get_compile_time_arg_val(ct::NOC1_SHARE_NUM);
+    constexpr uint32_t noc1_share_den = get_compile_time_arg_val(ct::NOC1_SHARE_DEN);
     // resident source pieces: num of every den on the other NoC, from a per-core phase (0: none)
-    constexpr uint32_t res_share_num = get_compile_time_arg_val(22);
-    constexpr uint32_t res_share_den = get_compile_time_arg_val(23);
+    constexpr uint32_t res_share_num = get_compile_time_arg_val(ct::RES_SHARE_NUM);
+    constexpr uint32_t res_share_den = get_compile_time_arg_val(ct::RES_SHARE_DEN);
     constexpr bool split_reads = noc1_share_num != 0 || res_share_num != 0;
     constexpr uint8_t other_noc = 1 - noc_index;
     static_assert(!split_reads || noc_mode == DM_DYNAMIC_NOC, "split reads: DM_DYNAMIC_NOC");
@@ -456,11 +459,12 @@ void kernel_main() {
     auto other_trid = [](uint32_t k) { return NOC_MAX_TRANSACTION_ID - (k % read_ahead_blocks); };
     // per operand: a resident page is expanded here in L1 (1), or only its valid source bytes are read and the compute
     // broadcasts them while loading (0, bcast_in_compute)
-    constexpr bool a_l1_expand = get_compile_time_arg_val(19) != 0;
-    constexpr bool b_l1_expand = get_compile_time_arg_val(20) != 0;
-    // split reads (noc1_share) apply to the stream pages (a burst tile_stream program: stream-only or invariant-resident)
-    constexpr bool split_stream = get_compile_time_arg_val(21) != 0;
-    constexpr auto a_args = TensorAccessorArgs<24>();
+    constexpr bool a_l1_expand = get_compile_time_arg_val(ct::A_L1_EXPAND) != 0;
+    constexpr bool b_l1_expand = get_compile_time_arg_val(ct::B_L1_EXPAND) != 0;
+    // split reads (noc1_share) apply to the stream pages (a burst tile_stream program: stream-only or
+    // invariant-resident)
+    constexpr bool split_stream = get_compile_time_arg_val(ct::SPLIT_STREAM) != 0;
+    constexpr auto a_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
 
     constexpr bool any_resident = expand_rounds<a_expand, a_l1_expand>() + expand_rounds<b_expand, b_l1_expand>() != 0;
@@ -482,24 +486,25 @@ void kernel_main() {
     uint32_t linear_stride = 1;  // walk_linear: page-id step between this core's tiles (cyclic split: the core count)
     if constexpr (!walk_linear) {
         auto common = [](uint32_t i) { return get_common_arg_val<uint32_t>(i); };
-        aten_compare::load_array(walk.ext, common, 0);
-        aten_compare::load_array(a_page.delta, common, WALK_DIMS);
-        aten_compare::load_array(b_page.delta, common, 2 * WALK_DIMS);
-        last_row_valid_rows = get_common_arg_val<uint32_t>(3 * WALK_DIMS);
+        aten_compare::load_array(walk.ext, common, common_slot::EXT);
+        aten_compare::load_array(a_page.delta, common, common_slot::A_DELTA);
+        aten_compare::load_array(b_page.delta, common, common_slot::B_DELTA);
+        last_row_valid_rows = get_common_arg_val<uint32_t>(common_slot::LAST_ROW_VALID_ROWS);
     } else {
-        linear_stride = get_common_arg_val<uint32_t>(3 * WALK_DIMS + 1);
+        linear_stride = get_common_arg_val<uint32_t>(common_slot::LINEAR_STRIDE);
     }
+    // the tensor addresses (common: the same on every core)
+    const uint32_t a_addr = get_common_arg_val<uint32_t>(common_slot::A_ADDR);
+    const uint32_t b_addr = get_common_arg_val<uint32_t>(common_slot::B_ADDR);
 
-    // ---- per-core runtime args: addresses, run length, first walk position and page ids ----
-    const uint32_t a_addr = get_arg_val<uint32_t>(0);
-    const uint32_t b_addr = get_arg_val<uint32_t>(1);
-    const uint32_t core_tiles = get_arg_val<uint32_t>(2);
+    // ---- per-core runtime args: run length, first walk position and page ids ----
+    const uint32_t core_tiles = get_arg_val<uint32_t>(rt::CORE_TILES);
     if constexpr (!walk_linear) {
-        aten_compare::load_array(walk.ctr, [](uint32_t i) { return get_arg_val<uint32_t>(i); }, 3);
+        aten_compare::load_array(walk.ctr, [](uint32_t i) { return get_arg_val<uint32_t>(i); }, rt::CTR);
     }
-    a_page.idx = get_arg_val<uint32_t>(3 + WALK_DIMS);
-    b_page.idx = get_arg_val<uint32_t>(4 + WALK_DIMS);
-    const uint32_t res_phase = get_arg_val<uint32_t>(5 + WALK_DIMS);
+    a_page.idx = get_arg_val<uint32_t>(rt::A_IDX);
+    b_page.idx = get_arg_val<uint32_t>(rt::B_IDX);
+    const uint32_t res_phase = get_arg_val<uint32_t>(rt::RES_PHASE);
 
     const auto a_acc = TensorAccessor(a_args, a_addr, Faces<a_elem_bytes>::tile_bytes);
     const auto b_acc = TensorAccessor(b_args, b_addr, Faces<b_elem_bytes>::tile_bytes);

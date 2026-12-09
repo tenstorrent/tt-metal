@@ -116,7 +116,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/broadcast/bcast.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
-#include "ttnn/ttnn/operations/aten_compare/kernels/aten_compare_walk.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_compare/device/kernels/aten_compare_args.hpp"
 
 // The SFPLOADMACRO-pipelined element bodies (Perf 2, see the file header): on wherever SFPLOADMACRO is available;
 // DISABLE_SFPLOADMACRO (the simulator) keeps the replayed Perf 1 bodies for every program.
@@ -127,33 +127,29 @@
 
 namespace ckl = compute_kernel_lib;
 
-// Compile-time variant codes (must match aten_compare_program_descriptor.py).
-constexpr uint32_t CMP_EQ = 0;
-constexpr uint32_t CMP_NE = 1;
-constexpr uint32_t CMP_LT = 2;
-constexpr uint32_t CMP_LE = 3;
-constexpr uint32_t CMP_GT = 4;
-constexpr uint32_t CMP_GE = 5;
-constexpr uint32_t LOGICAL_AND = 6;
-constexpr uint32_t LOGICAL_OR = 7;
-constexpr uint32_t LOGICAL_XOR = 8;
-// The comparison domain (the `holder` CT arg): the keys' width and the DEST width.
-constexpr uint32_t HOLDER_BF16_AS_UINT16 = 0;  // 16-bit patterns, 16-bit DEST (every operand bf16)
-constexpr uint32_t HOLDER_FLOAT32 = 1;         // float32 patterns, 32-bit DEST (float32, or any mixed pair)
-constexpr uint32_t HOLDER_INT32 = 2;           // int32, 32-bit DEST (every operand int32)
-// Operand load kinds (per operand CT args; must match aten_compare_program_descriptor.py KIND_*): how an operand's DEST
-// datum becomes its key in the comparison domain. Kinds 0-2 are the domain's own holder (promotion none); 3-5 convert
-// (promotion mixed). The logical ops read each operand's truth in its own holder, so they use kinds 0-3 only.
-constexpr uint32_t KIND_BF16_SM16 = 0;         // bf16 bits (UInt16 CB) in a 16-bit DEST
-constexpr uint32_t KIND_FLOAT32 = 1;           // float32 bits (Float32 CB, UnpackToDestFp32)
-constexpr uint32_t KIND_INT32 = 2;             // int32 (Int32 CB, UnpackToDestFp32): itself
-constexpr uint32_t KIND_BF16_WIDE = 3;         // bf16 bits (UInt16 CB) in a 32-bit DEST: widened exactly (bits << 16)
-constexpr uint32_t KIND_INT32_TO_FLOAT32 = 4;  // int32 rounded to float32 (nearest even)
-constexpr uint32_t KIND_INT32_TO_BF16 = 5;  // int32 rounded to float32, then to bfloat16 (two nearest-even roundings)
-// number_class of a Python number b (must match aten_compare.py NUMBER_CLASS).
-constexpr uint32_t NUMBER_IN_RANGE = 0;
-constexpr uint32_t NUMBER_ABOVE_ALL = 1;  // an int past int32's top: every element is below it
-constexpr uint32_t NUMBER_BELOW_ALL = 2;  // an int past int32's bottom: every element is above it
+// Compile-time variant codes, comparison domains (the `holder` CT arg), operand load kinds (KIND_*: kinds 0-2 the
+// domain's own holder, 3-5 the conversions of a mixed pair) and number classes: the args header's.
+using aten_compare::CMP_EQ;
+using aten_compare::CMP_GE;
+using aten_compare::CMP_GT;
+using aten_compare::CMP_LE;
+using aten_compare::CMP_LT;
+using aten_compare::CMP_NE;
+using aten_compare::HOLDER_BF16_AS_UINT16;
+using aten_compare::HOLDER_FLOAT32;
+using aten_compare::HOLDER_INT32;
+using aten_compare::KIND_BF16_SM16;
+using aten_compare::KIND_BF16_WIDE;
+using aten_compare::KIND_FLOAT32;
+using aten_compare::KIND_INT32;
+using aten_compare::KIND_INT32_TO_BF16;
+using aten_compare::KIND_INT32_TO_FLOAT32;
+using aten_compare::LOGICAL_AND;
+using aten_compare::LOGICAL_OR;
+using aten_compare::LOGICAL_XOR;
+using aten_compare::NUMBER_ABOVE_ALL;
+using aten_compare::NUMBER_BELOW_ALL;
+using aten_compare::NUMBER_IN_RANGE;
 
 // gt / ge are lt / le with the operands swapped.
 template <uint32_t OP>
@@ -196,7 +192,8 @@ constexpr uint32_t lm_body() {
 #ifdef ATEN_CMP_LM_W32
     constexpr bool fk_a = A_KIND == KIND_FLOAT32 || A_KIND == KIND_BF16_WIDE;
     constexpr bool fk_b = B_KIND == KIND_FLOAT32 || B_KIND == KIND_BF16_WIDE;
-    if constexpr (HOLDER == HOLDER_FLOAT32 && cmp && fk_a && fk_b && !(A_KIND == KIND_BF16_WIDE && B_KIND == KIND_BF16_WIDE)) {
+    if constexpr (
+        HOLDER == HOLDER_FLOAT32 && cmp && fk_a && fk_b && !(A_KIND == KIND_BF16_WIDE && B_KIND == KIND_BF16_WIDE)) {
         return LM_W32_CMP;
     }
     if constexpr (HOLDER == HOLDER_INT32 && cmp) {
@@ -206,8 +203,9 @@ constexpr uint32_t lm_body() {
         return LM_W32_EQ;
     }
     if constexpr (
-        HOLDER == HOLDER_FLOAT32 && eqne && ((A_KIND == KIND_INT32_TO_FLOAT32 && B_KIND == KIND_FLOAT32) ||
-                                             (A_KIND == KIND_FLOAT32 && B_KIND == KIND_INT32_TO_FLOAT32))) {
+        HOLDER == HOLDER_FLOAT32 && eqne &&
+        ((A_KIND == KIND_INT32_TO_FLOAT32 && B_KIND == KIND_FLOAT32) ||
+         (A_KIND == KIND_FLOAT32 && B_KIND == KIND_INT32_TO_FLOAT32))) {
         return LM_W32_I2F_EQ;
     }
 #endif
@@ -784,7 +782,7 @@ struct LmCmpSlots {
     static constexpr uint32_t uF = 1 + ZC, uZ = uF + 3 + FC, P = uZ + 3;
     static constexpr uint32_t d_nanf = uZ - uF - 1, d_hit = P - uF - 1;  // M_F
     static constexpr uint32_t d_def = uZ - 1, d_encc = P - 1;            // M_D
-    static constexpr uint32_t d_setcc = (P - uZ - 1) + uF;              // M_Z
+    static constexpr uint32_t d_setcc = (P - uZ - 1) + uF;               // M_Z
     static_assert(d_hit <= 7 && d_encc <= 7 && d_setcc <= 7, "aten_compare: macro delay > 7");
 };
 
@@ -824,7 +822,7 @@ ALWI void lm_cmp_init() {
     } else {
         TTI_SFPGT(0, LM_RB, 13, SFPGTLE_MOD1_SET_CC);  // T1: F > pred(-inf), i.e. -inf <= F
     }
-    TTI_SFPENCC(0, 0, 14, 0);  // T2
+    TTI_SFPENCC(0, 0, 14, 0);                                                                      // T2
     lm_macro<LM_M0, lm_seq(LM_T0 + 1, S::d_nanf, LM_VB), 0, 0, lm_seq(LM_ST, S::d_hit, LM_VB)>();  // hit = LREG0
     lm_macro<LM_M1, lm_seq(LM_T0 + 0, S::d_setcc), 0, 0, 0>();
     lm_macro<LM_M2, lm_seq(LM_T0 + 2, S::d_encc), 0, 0, lm_seq(LM_ST, S::d_def)>();  // default = LREG6 (0)
@@ -902,8 +900,12 @@ ALWI void lm_eq_init() {
     TTI_SFPENCC(0, 0, 14, 0);                           // T2
     if constexpr (!NE) {
         TTI_SFPMUL24(p_sfpu::LCONST_0, 0, p_sfpu::LCONST_0, 15, SFPMUL24_MOD1_LOWER);  // T3: L16 = 0 * x = 0
-        lm_macro<LM_M0, lm_seq(LM_T0 + 1, 7, LM_VB), lm_seq(LM_T0 + 3, 0, LM_VB | LM_L16), 0,
-                 lm_seq(LM_ST, 2, LM_L16)>();  // M_X: LE, L16 = 0, default = 0.0 (L16)
+        lm_macro<
+            LM_M0,
+            lm_seq(LM_T0 + 1, 7, LM_VB),
+            lm_seq(LM_T0 + 3, 0, LM_VB | LM_L16),
+            0,
+            lm_seq(LM_ST, 2, LM_L16)>();  // M_X: LE, L16 = 0, default = 0.0 (L16)
         lm_macro<LM_M2, lm_seq(LM_T0 + 2, 7), 0, 0, lm_seq(LM_ST, 7, LM_VB)>();  // M_D: ENCC, hit = 1.0 (LREG0)
     } else {
         lm_macro<LM_M0, lm_seq(LM_T0 + 1, 7, LM_VB), 0, 0, lm_seq(LM_ST, 2, LM_VB)>();  // default = 1.0 (LREG0)
@@ -1034,8 +1036,8 @@ ALWI void lm_int_unit(const uint32_t oR, const uint32_t oO) {
 }
 
 ALWI void lm_int_init() {
-    TTI_SFPSETCC(0, 0, 12, SFPSETCC_MOD1_LREG_LT0);  // T0: VC (= the macro's VD) < 0
-    TTI_SFPAND(0, p_sfpu::LCONST_1, 13, 0);          // T1: VD &= 1.0 (VB = the macro's VD)
+    TTI_SFPSETCC(0, 0, 12, SFPSETCC_MOD1_LREG_LT0);                          // T0: VC (= the macro's VD) < 0
+    TTI_SFPAND(0, p_sfpu::LCONST_1, 13, 0);                                  // T1: VD &= 1.0 (VB = the macro's VD)
     lm_macro<LM_M0, lm_seq(LM_T0 + 1, 4, LM_VB), 0, 0, lm_seq(LM_ST, 5)>();  // M_R: AND, store R
     lm_macro<LM_M1, lm_seq(LM_T0 + 0, 0), 0, 0, 0>();                        // M_O: SETCC(O < 0)
     lm_misc<SFPSTORE_MOD0_FMT_FP32>();
@@ -1112,8 +1114,12 @@ ALWI void lm_i2f_eq_init() {
     TTI_SFPENCC(0, 0, 14, 0);                            // T2
     if constexpr (!NE) {
         TTI_SFPMUL24(p_sfpu::LCONST_0, 0, p_sfpu::LCONST_0, 15, SFPMUL24_MOD1_LOWER);  // T3: L16 = 0
-        lm_macro<LM_M0, lm_seq(LM_T0 + 0, 7, LM_VB), lm_seq(LM_T0 + 3, 0, LM_VB | LM_L16), 0,
-                 lm_seq(LM_ST, 1, LM_L16)>();                                            // default 0.0
+        lm_macro<
+            LM_M0,
+            lm_seq(LM_T0 + 0, 7, LM_VB),
+            lm_seq(LM_T0 + 3, 0, LM_VB | LM_L16),
+            0,
+            lm_seq(LM_ST, 1, LM_L16)>();                                                // default 0.0
         lm_macro<LM_M2, lm_seq(LM_T0 + 1, 0, LM_VB), 0, 0, lm_seq(LM_ST, 1, LM_VB)>();  // hit 1.0
     } else {
         lm_macro<LM_M0, lm_seq(LM_T0 + 0, 7, LM_VB), 0, 0, lm_seq(LM_ST, 1, LM_VB)>();  // default 1.0
@@ -1197,26 +1203,56 @@ ALWI void aten_compare_lm_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
     constexpr bool fc = K0 == KIND_BF16_WIDE, zc = K1 == KIND_BF16_WIDE;
     if constexpr (body == LM_BF16_CMP) {
         SFPU_BINARY_CALL(
-            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_aten_compare_lm_cmp, (false, lez, false, false), idst0, idst1, odst,
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_aten_compare_lm_cmp,
+            (false, lez, false, false),
+            idst0,
+            idst1,
+            odst,
             VectorMode::None);
     } else if constexpr (body == LM_BF16_EQ) {
         SFPU_BINARY_CALL(
-            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_aten_compare_eq_lm, (false, OP == CMP_NE), idst0, idst1, odst,
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_aten_compare_eq_lm,
+            (false, OP == CMP_NE),
+            idst0,
+            idst1,
+            odst,
             VectorMode::None);
     } else if constexpr (body == LM_W32_EQ) {
         SFPU_BINARY_CALL(
-            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_aten_compare_eq_lm, (true, OP == CMP_NE), idst0, idst1, odst,
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_aten_compare_eq_lm,
+            (true, OP == CMP_NE),
+            idst0,
+            idst1,
+            odst,
             VectorMode::None);
     } else if constexpr (body == LM_W32_CMP) {
         SFPU_BINARY_CALL(
-            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_aten_compare_lm_cmp, (true, lez, fc, zc), idst0, idst1, odst,
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_aten_compare_lm_cmp,
+            (true, lez, fc, zc),
+            idst0,
+            idst1,
+            odst,
             VectorMode::None);
     } else if constexpr (body == LM_W32_INT) {
         SFPU_BINARY_CALL(
             DST_SYNC_MODE, DST_ACCUM_MODE, calculate_aten_compare_int_lm, (lez), idst0, idst1, odst, VectorMode::None);
     } else if constexpr (body == LM_W32_I2F_EQ) {
         SFPU_BINARY_CALL(
-            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_aten_compare_i2f_eq_lm, (OP == CMP_NE), idst0, idst1, odst,
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_aten_compare_i2f_eq_lm,
+            (OP == CMP_NE),
+            idst0,
+            idst1,
+            odst,
             VectorMode::None);
     }
 }
@@ -1815,36 +1851,39 @@ ALWI void compare_segment(
 }
 
 void kernel_main() {
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t op_code = get_compile_time_arg_val(1);
-    constexpr uint32_t holder = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t cb_out_tiles = get_compile_time_arg_val(5);
-    constexpr bool a_resident = get_compile_time_arg_val(6) != 0;
-    constexpr bool b_resident = get_compile_time_arg_val(7) != 0;
-    constexpr bool b_is_number = get_compile_time_arg_val(8) != 0;
+    namespace ct = aten_compare::compute_ct;
+    namespace rt = aten_compare::compute_rt;
+    namespace common_slot = aten_compare::compute_common;
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+    constexpr uint32_t op_code = get_compile_time_arg_val(ct::OP_CODE);
+    constexpr uint32_t holder = get_compile_time_arg_val(ct::HOLDER);
+    constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(ct::CB_A);
+    constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(ct::CB_B);
+    constexpr uint32_t cb_out_tiles = get_compile_time_arg_val(ct::CB_OUT);
+    constexpr bool a_resident = get_compile_time_arg_val(ct::A_RESIDENT) != 0;
+    constexpr bool b_resident = get_compile_time_arg_val(ct::B_RESIDENT) != 0;
+    constexpr bool b_is_number = get_compile_time_arg_val(ct::B_IS_NUMBER) != 0;
     // row1_gather: output tiles per working tile (0: tile_stream); a working tile ends at an output row's end
-    constexpr uint32_t gather_tiles = get_compile_time_arg_val(9);
-    constexpr bool gather_breaks = get_compile_time_arg_val(10) != 0;
+    constexpr uint32_t gather_tiles = get_compile_time_arg_val(ct::GATHER_TILES);
+    constexpr bool gather_breaks = get_compile_time_arg_val(ct::GATHER_BREAKS) != 0;
     // each operand's load kind (KIND_*): its own holder, or the conversion of a mixed pair
-    constexpr uint32_t a_kind = get_compile_time_arg_val(11);
-    constexpr uint32_t b_kind = get_compile_time_arg_val(12);
+    constexpr uint32_t a_kind = get_compile_time_arg_val(ct::A_KIND);
+    constexpr uint32_t b_kind = get_compile_time_arg_val(ct::B_KIND);
     // per operand: the broadcast the load applies (ckl::BroadcastDim: 0 none — a stream page, or a page the reader
     // expanded in L1; 1 col, 2 row, 3 scalar — bcast_in_compute)
-    constexpr uint32_t a_bcast = get_compile_time_arg_val(13);
-    constexpr uint32_t b_bcast = get_compile_time_arg_val(14);
+    constexpr uint32_t a_bcast = get_compile_time_arg_val(ct::A_BCAST);
+    constexpr uint32_t b_bcast = get_compile_time_arg_val(ct::B_BCAST);
     // a padded output (tile_stream): its edge tiles' padding is zeroed by the packer's edge mask; the walk level of the
     // tile-row axis locates the edges
-    constexpr bool padded = get_compile_time_arg_val(15) != 0;
-    constexpr uint32_t ht_level = get_compile_time_arg_val(16);
+    constexpr bool padded = get_compile_time_arg_val(ct::PADDED) != 0;
+    constexpr uint32_t ht_level = get_compile_time_arg_val(ct::HT_LEVEL);
     constexpr bool gather = gather_tiles != 0;
     static_assert(!padded || !gather, "row1_gather zeroes its padding in the writer's staging pages");
     static_assert((a_bcast == 0 || a_resident) && (b_bcast == 0 || b_resident), "a broadcast load is a resident page");
     static_assert(!gather || block_tiles == 1, "row1_gather: one working tile per block");
     static_assert(!gather_breaks || a_resident || b_resident, "row1_gather breaks at row ends only for a resident run");
 
-    const uint32_t core_tiles = get_arg_val<uint32_t>(0);
+    const uint32_t core_tiles = get_arg_val<uint32_t>(rt::CORE_TILES);
     // Blocks of this core: tile_stream — block_tiles output tiles each (the last ragged); row1_gather — one working
     // tile each (gather_tiles output tiles; with no resident operand nothing else ends one early, so the count is
     // closed form; with one, the resident branch below walks the same segmentation as the reader and writer).
@@ -1858,13 +1897,14 @@ void kernel_main() {
     // padded: the output's edge geometry (common RT args) and, for the stream / number paths, the walk of this core's
     // run (a padded output never takes the cyclic split, so the run is contiguous); the resident path walks its own
     [[maybe_unused]] const edge_mask::Geometry edge_geometry{
-        padded ? get_common_arg_val<uint32_t>(3 * WALK_DIMS) : 32u,
-        padded ? get_common_arg_val<uint32_t>(3 * WALK_DIMS + 1) : 32u};
+        padded ? get_common_arg_val<uint32_t>(common_slot::LAST_ROW_VALID_ROWS) : aten_compare::TILE_DIM,
+        padded ? get_common_arg_val<uint32_t>(common_slot::LAST_COL_VALID_COLS) : aten_compare::TILE_DIM};
     [[maybe_unused]] uint32_t edge_tiles_done = 0;
     [[maybe_unused]] aten_compare::Walk edge_walk;
     if constexpr (padded && (b_is_number || (!a_resident && !b_resident))) {
-        aten_compare::load_array(edge_walk.ext, [](uint32_t i) { return get_common_arg_val<uint32_t>(i); }, 0);
-        aten_compare::load_array(edge_walk.ctr, [](uint32_t i) { return get_arg_val<uint32_t>(i); }, 1);
+        aten_compare::load_array(
+            edge_walk.ext, [](uint32_t i) { return get_common_arg_val<uint32_t>(i); }, common_slot::EXT);
+        aten_compare::load_array(edge_walk.ctr, [](uint32_t i) { return get_arg_val<uint32_t>(i); }, rt::CTR);
     }
 
     if constexpr (b_is_number) {
@@ -1876,7 +1916,7 @@ void kernel_main() {
         DataflowBuffer a_buf(cb_a_tiles);
         DataflowBuffer out_buf(cb_out_tiles);
         const CompareNumber<op_code, holder, a_kind> element(
-            get_arg_val<uint32_t>(3 + WALK_DIMS), get_arg_val<uint32_t>(4 + WALK_DIMS));
+            get_arg_val<uint32_t>(rt::NUMBER_BITS), get_arg_val<uint32_t>(rt::NUMBER_CLASS));
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
             const uint32_t first = block_idx * block_tiles;
             const uint32_t extent =
@@ -1969,12 +2009,12 @@ void kernel_main() {
         aten_compare::TileIndex a_page;
         aten_compare::TileIndex b_page;
         auto common = [](uint32_t i) { return get_common_arg_val<uint32_t>(i); };
-        aten_compare::load_array(walk.ext, common, 0);
-        aten_compare::load_array(a_page.delta, common, WALK_DIMS);
-        aten_compare::load_array(b_page.delta, common, 2 * WALK_DIMS);
-        aten_compare::load_array(walk.ctr, [](uint32_t i) { return get_arg_val<uint32_t>(i); }, 1);
-        a_page.idx = get_arg_val<uint32_t>(1 + WALK_DIMS);
-        b_page.idx = get_arg_val<uint32_t>(2 + WALK_DIMS);
+        aten_compare::load_array(walk.ext, common, common_slot::EXT);
+        aten_compare::load_array(a_page.delta, common, common_slot::A_DELTA);
+        aten_compare::load_array(b_page.delta, common, common_slot::B_DELTA);
+        aten_compare::load_array(walk.ctr, [](uint32_t i) { return get_arg_val<uint32_t>(i); }, rt::CTR);
+        a_page.idx = get_arg_val<uint32_t>(rt::A_IDX);
+        b_page.idx = get_arg_val<uint32_t>(rt::B_IDX);
 
         uint32_t tiles_left = core_tiles;
         while (tiles_left != 0) {
@@ -2017,12 +2057,12 @@ void kernel_main() {
         aten_compare::TileIndex a_page;
         aten_compare::TileIndex b_page;
         auto common = [](uint32_t i) { return get_common_arg_val<uint32_t>(i); };
-        aten_compare::load_array(walk.ext, common, 0);
-        aten_compare::load_array(a_page.delta, common, WALK_DIMS);
-        aten_compare::load_array(b_page.delta, common, 2 * WALK_DIMS);
-        aten_compare::load_array(walk.ctr, [](uint32_t i) { return get_arg_val<uint32_t>(i); }, 1);
-        a_page.idx = get_arg_val<uint32_t>(1 + WALK_DIMS);
-        b_page.idx = get_arg_val<uint32_t>(2 + WALK_DIMS);
+        aten_compare::load_array(walk.ext, common, common_slot::EXT);
+        aten_compare::load_array(a_page.delta, common, common_slot::A_DELTA);
+        aten_compare::load_array(b_page.delta, common, common_slot::B_DELTA);
+        aten_compare::load_array(walk.ctr, [](uint32_t i) { return get_arg_val<uint32_t>(i); }, rt::CTR);
+        a_page.idx = get_arg_val<uint32_t>(rt::A_IDX);
+        b_page.idx = get_arg_val<uint32_t>(rt::B_IDX);
 
         uint32_t tiles_done = 0;
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {

@@ -36,7 +36,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
-#include "ttnn/ttnn/operations/aten_compare/kernels/aten_compare_walk.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_compare/device/kernels/aten_compare_args.hpp"
 
 namespace {
 
@@ -96,25 +96,28 @@ struct WriteNocs {
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_out_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t ht_level = get_compile_time_arg_val(2);  // walk level of the tile-row axis
+    namespace ct = aten_compare::writer_ct;
+    namespace rt = aten_compare::writer_rt;
+    namespace common_slot = aten_compare::writer_common;
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+    constexpr uint32_t cb_out_tiles = get_compile_time_arg_val(ct::CB_OUT);
+    constexpr uint32_t ht_level = get_compile_time_arg_val(ct::HT_LEVEL);  // walk level of the tile-row axis
     constexpr uint32_t wt_level = ht_level == WALK_DIMS - 1 ? WALK_DIMS - 2 : WALK_DIMS - 1;
     // walk_linear: output page ids are the walk index (row-major, tile-aligned): a counter, no walk args read.
-    constexpr bool walk_linear = get_compile_time_arg_val(3) != 0;
+    constexpr bool walk_linear = get_compile_time_arg_val(ct::LINEAR) != 0;
     // row1_gather: output tiles per working tile (0: tile_stream), face-tile rows per working-tile row, whether a
     // working tile ends at each output row's end, the staging ring (CB, pages, pages per write batch)
-    constexpr uint32_t gather_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t gather_row_stride = get_compile_time_arg_val(5);
-    constexpr bool gather_breaks = get_compile_time_arg_val(6) != 0;
-    constexpr uint32_t cb_out_staging = get_compile_time_arg_val(7);
-    constexpr uint32_t staging_tiles = get_compile_time_arg_val(8);
-    constexpr uint32_t staging_batch = get_compile_time_arg_val(9);
+    constexpr uint32_t gather_tiles = get_compile_time_arg_val(ct::GATHER_TILES);
+    constexpr uint32_t gather_row_stride = get_compile_time_arg_val(ct::GATHER_ROW_STRIDE);
+    constexpr bool gather_breaks = get_compile_time_arg_val(ct::GATHER_BREAKS) != 0;
+    constexpr uint32_t cb_out_staging = get_compile_time_arg_val(ct::CB_STAGING);
+    constexpr uint32_t staging_tiles = get_compile_time_arg_val(ct::STAGING_TILES);
+    constexpr uint32_t staging_batch = get_compile_time_arg_val(ct::STAGING_BATCH);
     constexpr bool gather = gather_tiles != 0;
     static_assert(!gather || !walk_linear, "row1_gather: walked, its padding is the staging zeros");
     // split writes: noc0_share_num of every noc0_share_den pages are written on the other NoC (0: none)
-    constexpr uint32_t noc0_share_num = get_compile_time_arg_val(10);
-    constexpr uint32_t noc0_share_den = get_compile_time_arg_val(11);
+    constexpr uint32_t noc0_share_num = get_compile_time_arg_val(ct::NOC0_SHARE_NUM);
+    constexpr uint32_t noc0_share_den = get_compile_time_arg_val(ct::NOC0_SHARE_DEN);
     constexpr bool split_writes = noc0_share_num != 0;
     constexpr uint8_t other_noc = 1 - noc_index;
     static_assert(
@@ -124,10 +127,10 @@ void kernel_main() {
         !split_writes || (noc_mode == DM_DYNAMIC_NOC && noc0_share_num <= noc0_share_den),
         "split writes: DM_DYNAMIC_NOC mode");
     // tile_stream write batching: blocks written per flush + pop (1: flush every block), <= the ring's blocks
-    constexpr uint32_t flush_blocks = get_compile_time_arg_val(12);
-    constexpr uint32_t out_ring_pages = get_compile_time_arg_val(13);  // cb_out_tiles pages (block-aligned ring)
+    constexpr uint32_t flush_blocks = get_compile_time_arg_val(ct::FLUSH_BLOCKS);
+    constexpr uint32_t out_ring_pages = get_compile_time_arg_val(ct::OUT_RING_PAGES);  // cb_out_tiles pages
     static_assert(flush_blocks >= 1 && flush_blocks * block_tiles <= out_ring_pages, "write batch exceeds the ring");
-    constexpr auto out_args = TensorAccessorArgs<14>();
+    constexpr auto out_args = TensorAccessorArgs<ct::COUNT>();
 
     // ---- common runtime args: walk extents, output page-id deltas, valid cols of the right-edge tiles (row1_gather;
     // the valid-rows slot before it is unused here: the compute's packer zeroes a tile_stream output's padding) ----
@@ -137,20 +140,20 @@ void kernel_main() {
     uint32_t linear_stride = 1;  // walk_linear: page-id step between this core's tiles (cyclic split: the core count)
     if constexpr (!walk_linear) {
         auto common = [](uint32_t i) { return get_common_arg_val<uint32_t>(i); };
-        aten_compare::load_array(walk.ext, common, 0);
-        aten_compare::load_array(out_page.delta, common, WALK_DIMS);
-        last_col_valid_cols = get_common_arg_val<uint32_t>(2 * WALK_DIMS + 1);
+        aten_compare::load_array(walk.ext, common, common_slot::EXT);
+        aten_compare::load_array(out_page.delta, common, common_slot::OUT_DELTA);
+        last_col_valid_cols = get_common_arg_val<uint32_t>(common_slot::LAST_COL_VALID_COLS);
     } else {
-        linear_stride = get_common_arg_val<uint32_t>(2 * WALK_DIMS + 2);
+        linear_stride = get_common_arg_val<uint32_t>(common_slot::LINEAR_STRIDE);
     }
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(common_slot::OUT_ADDR);
 
     // ---- per-core runtime args ----
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t core_tiles = get_arg_val<uint32_t>(1);
+    const uint32_t core_tiles = get_arg_val<uint32_t>(rt::CORE_TILES);
     if constexpr (!walk_linear) {
-        aten_compare::load_array(walk.ctr, [](uint32_t i) { return get_arg_val<uint32_t>(i); }, 2);
+        aten_compare::load_array(walk.ctr, [](uint32_t i) { return get_arg_val<uint32_t>(i); }, rt::CTR);
     }
-    out_page.idx = get_arg_val<uint32_t>(2 + WALK_DIMS);
+    out_page.idx = get_arg_val<uint32_t>(rt::OUT_IDX);
 
     const uint32_t out_tile_bytes = get_tile_size(cb_out_tiles);
     const auto out_acc = TensorAccessor(out_args, out_addr, out_tile_bytes);
