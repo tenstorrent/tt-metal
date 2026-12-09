@@ -62,7 +62,7 @@ Kernel flow with the switch on (per Q chunk; running state {S, max, R}):
 | R2: chunk sum Float32 | -65,536 net | 0 e | fallback |
 | sum slots back to bf16 in task 1511's layout | -32,768 | 0, but still 23,616 B over and bf16 sums lost level before | no |
 | K buffer 3 -> 2 chunks | -131,072 | +20 to +50 e: the reader loses its prefetch slot and "wait for K" (54 ms a forward at 10 s) grows; more than the 25 ms the rescale saves at 10 s | no |
-| single Q buffer (task 1511) | -65,536 | unmeasured alone; alone still not enough (9,152 B... with bf16 sums only) and it is finding 5 | no |
+| single Q buffer (task 1511) | already in its 1,550,400 | unmeasured alone; it is finding 5 of the review (reader pacing) and it still ends 56,384 B over | no |
 | Q chunk 8 -> 4 tiles | about -260,000 | twice the K passes: +100 or more e | no |
 | move the pipeline's L1 buffers | 0 | 0, but they belong to other ops; not this kernel's to move | no |
 
