@@ -704,6 +704,26 @@ def test_max_servable_context_is_the_qsa_prefill_block_mask_bound():
     assert q.chunk_violation(4096, 4096, lim + 128) is None and q.chunk_violation(4096, 4096, lim + 256) is not None
 
 
+def test_rows_path_lifts_the_context_bound_to_the_tiers(monkeypatch, expect_error):
+    """P4 T3: with QWEN4_PF_QSA_ROWS=1 there is no block mask: the bound is the full context (1M), every tier of the ladder admits prompts of every shape, a tier that is not a multiple of 4096 pads its tail chunk past the
+    slot, and with the composite (default) nothing above the dense regime is admissible past 16000."""
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKET_ENV)
+    monkeypatch.delenv("QWEN4_PF_QSA_ROWS", raising=False)
+    assert ad.max_servable_context() == 16000
+    assert ad.prefill_admissible(4097, 32768) is not None  # composite: 12-bit block ids
+    monkeypatch.setenv("QWEN4_PF_QSA_ROWS", "1")
+    assert ad.max_servable_context() == 1 << 20
+    mesh = type("Mesh", (), {"shape": (1, 4)})
+    with expect_error(ValueError, "multiple of 128 in 256..1048576"):
+        ad.Qwen4MTPForCausalLM.initialize_vllm_model(None, mesh, 4, (1 << 20) + 128)
+    for tier in (16384, 32768, 131072, 262144, 524288, 1048576):
+        for n in sorted({1, 2051, 2052, 4096, 4097, 8193, tier // 2 + 5, tier - 4097, tier - 4096, tier - 1}):
+            assert ad.prefill_admissible(n, tier) is None, (tier, n, ad.prefill_admissible(n, tier))
+    assert "slot" in ad.prefill_admissible(
+        43135, 43136
+    )  # 10 x 4096 + 2176: the tail pads to 4096 and ends past the slot
+
+
 def test_boot_check_every_prompt_is_admissible_per_context_tier(monkeypatch, expect_error):
     """S4 (b): the tiers 8192 and 12288 pass with the six launch widths, 16000 needs ONE extra width (3712), 16384 is not servable at all."""
     monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKET_ENV)

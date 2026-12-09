@@ -73,9 +73,22 @@ def test_row_width_is_the_decode_selection_row():
 
 
 def test_kv_len_is_the_shipped_sparse_kvl():
-    for s in list(range(0, 300, 7)) + [2048, 4096, 4128, 8192, 15872]:
-        for n in (32, 64, 256, 1024, 4096):
+    for s in list(range(0, 300, 7)) + list(range(0, 4097, 128)) + [2048, 4096, 4128, 8192, 15872]:
+        for n in (
+            1,
+            3,
+            5,
+            31,
+            32,
+            64,
+            256,
+            1024,
+            4096,
+        ):  # n < 4 on a tile boundary: the "one row past the chunk start" term (D-348) decides
             assert rw.kv_len(s, n) == qp.sparse_kvl(s, n), (s, n)
+    assert (
+        rw.kv_len(128, 1) == 64
+    )  # max(32, 128 // 4 + 1) = 33 -> 64 (without the window row: 32 = nothing past the chunk start)
 
 
 def test_is_rows_chunk_is_the_sparse_mode_rule():
