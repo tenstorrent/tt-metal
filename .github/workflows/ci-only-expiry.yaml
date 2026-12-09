@@ -14,6 +14,10 @@ concurrency:
   group: ci-only-expiry
   cancel-in-progress: false
 
+env:
+  # PLACEHOLDER: the CI-only GitHub App's bot login, set once OSPO creates the app.
+  CI_ONLY_APP_LOGIN: ci-only-app[bot]
+
 jobs:
   expire:
     if: github.repository == 'tenstorrent/tt-metal' && github.ref == 'refs/heads/main'
@@ -37,30 +41,37 @@ jobs:
           role: tenstorrent--tt-metal--ci-only
           github-token: tenstorrent--tt-metal--ci-only
 
-      - name: Delete branches added 7 or more days ago
-        env:
-          APP_TOKEN: ${{ steps.app.outputs.token }}
-        run: |
-          set -euo pipefail
-          expired="$(python3 .github/scripts/ci-only/state.py expired --days 7)"
-          status=0
-          for pr in $expired; do
-            bash .github/scripts/ci-only/teardown.sh "$pr" "it expired after 7 days" || status=1
-          done
-          exit "$status"
-
-      # PR checks first, so closed PRs are cleaned up even if the state tags can't be read.
-      - name: Delete branches whose PR closed or merged, or that have no state tag
-        if: ${{ !cancelled() }}
+      # The app's activity is the state: its latest event on a branch must be the branch's current head, and
+      # its latest branch_creation there is the time added. PR checks run first, so closed PRs are cleaned up
+      # even if the activity read fails.
+      - name: Delete expired, closed-PR and unrecognized branches
         env:
           APP_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
           teardown=.github/scripts/ci-only/teardown.sh
           err="$RUNNER_TEMP/err"
-          refs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/heads/ci-only/" --jq '.[].ref')"
           status=0
-          for ref in $refs; do
+
+          refs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/heads/ci-only/" \
+                    --jq '.[] | "\(.ref) \(.object.sha)"')"
+
+          # Newest first. time_period=month covers every branch younger than 7 days.
+          events="$RUNNER_TEMP/events.json"
+          login_q="$(jq -rn --arg l "$CI_ONLY_APP_LOGIN" '$l | @uri')"
+          if gh api --paginate "repos/${GITHUB_REPOSITORY}/activity?actor=${login_q}&time_period=month&per_page=100" \
+               --jq '.[]' 2>"$err" | jq -s . > "$events"; then
+            activity=true
+          else
+            cat "$err" >&2
+            echo "::error::Could not read the repository activity; only PR checks run"
+            activity=false
+            status=1
+          fi
+
+          # fd 3, so nothing in the loop can read the list from stdin.
+          while read -r ref sha <&3; do
+            [ -n "$ref" ] || continue
             branch="${ref#refs/heads/}"
             if ! [[ "$branch" =~ ^ci-only/pr-([0-9]+)$ ]]; then
               echo "::warning::Unexpected branch ${branch}; only ci-only/pr-<N> is managed here"
@@ -90,14 +101,15 @@ jobs:
               continue
             fi
 
-            set +e
-            python3 .github/scripts/ci-only/state.py get --pr "$pr" >/dev/null
-            found=$?
-            set -e
-            case "$found" in
-              0) ;;
-              1) bash "$teardown" "$pr" "it had no state tag" || status=1 ;;
-              *) echo "::error::Could not read the state tag of ${branch}; left in place"; status=1 ;;
-            esac
-          done
+            [ "$activity" = true ] || continue
+            read -r last_type last_sha < <(jq -r --arg r "$ref" \
+              'map(select(.ref == $r)) | .[0] // {} | "\(.activity_type // "none") \(.after // "none")"' "$events")
+            added="$(jq -r --arg r "$ref" \
+                       'map(select(.ref == $r and .activity_type == "branch_creation")) | .[0].timestamp // ""' "$events")"
+            if [ -z "$added" ] || [ "$last_type" = branch_deletion ] || [ "$last_sha" != "$sha" ]; then
+              bash "$teardown" "$pr" "it was not set up by /ci-only" || status=1
+            elif jq -en --arg t "$added" '($t | fromdateiso8601) <= now - 7 * 86400' >/dev/null; then
+              bash "$teardown" "$pr" "it expired 7 days after it was added" || status=1
+            fi
+          done 3<<< "$refs"
           exit "$status"

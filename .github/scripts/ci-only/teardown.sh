@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: teardown.sh <pr-number> <reason>
-# Deletes ci-only/pr-<N>, its state tag and label, and comments the reason. Idempotent.
-# Needs APP_TOKEN (branch and tag), GH_TOKEN (the workflow token, for the label and comment) and GITHUB_REPOSITORY.
+# Deletes ci-only/pr-<N> and its label, and comments the reason. Idempotent.
+# Needs APP_TOKEN (the branch delete), GH_TOKEN (the workflow token, for the label and comment) and GITHUB_REPOSITORY.
 set -euo pipefail
 
 pr="${1:?pr number}"
@@ -11,7 +11,6 @@ if ! [[ "$pr" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 
-here="$(cd "$(dirname "$0")" && pwd)"
 branch="ci-only/pr-${pr}"
 err="$(mktemp)"
 status=0
@@ -25,11 +24,6 @@ elif grep -qE "HTTP 422|HTTP 404" "$err"; then
 else
   cat "$err" >&2
   echo "::error::Could not delete ${branch}"
-  status=1
-fi
-
-if ! python3 "${here}/state.py" delete --pr "$pr"; then
-  echo "::error::Could not delete the state tag for PR #${pr}"
   status=1
 fi
 

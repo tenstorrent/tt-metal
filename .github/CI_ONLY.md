@@ -26,9 +26,9 @@ the add (`update` does not reset this) or once the PR closes.
 ## Files
 
 - `workflows/ci-only-entry.yaml`: the `/ci-only` commands.
-- `workflows/ci-only-expiry.yaml`: the daily sweep.
-- `scripts/ci-only/state.py`: each branch's state, in the protected tag `ci-only-state/pr-<N>`.
-- `scripts/ci-only/teardown.sh`: deletes a branch, its tag and its label.
+- `workflows/ci-only-expiry.yaml`: the daily sweep. A branch's time added is its latest `branch_creation` by the app
+  in the repository activity API; nothing else is stored.
+- `scripts/ci-only/teardown.sh`: deletes a branch and its label.
 
-Both workflows run only from `main`. They get the app's token from Vault for branch and tag writes, and use
-`GITHUB_TOKEN` for everything else. The commands are off until `CI_ONLY_ENABLED` is `true`.
+Both workflows run only from `main`. They get the app's token from Vault for branch writes, and use `GITHUB_TOKEN`
+for everything else. The commands are off until `CI_ONLY_ENABLED` is `true`.
