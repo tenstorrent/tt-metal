@@ -128,6 +128,16 @@ void SliceWriteDeviceOperation::validate_on_program_cache_miss(
             args.slice_end[-1],
             tile_h,
             tile_w);
+        const auto& input_padded_shape = input_tensor.padded_shape();
+        for (uint32_t dim = 0; dim < output_padded_shape.rank(); ++dim) {
+            const uint32_t expected_padded_extent = args.slice_end[dim] - args.slice_start[dim];
+            TT_FATAL(
+                input_padded_shape[dim] == expected_padded_extent,
+                "Tiled interleaved slice_write requires input padded dim {} ({}) to equal slice extent ({})",
+                dim,
+                input_padded_shape[dim],
+                expected_padded_extent);
+        }
     }
 }
 

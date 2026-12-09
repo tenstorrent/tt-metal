@@ -41,7 +41,8 @@ ttnn::Tensor slice_write(
         }
         const size_t rank = begins.size();
         const auto& out_logical = output_tensor.logical_shape();
-        if (rank < 2 || rank > ttnn::MAX_NUM_DIMENSIONS || ends.size() != rank || out_logical.rank() != rank) {
+        if (rank < 2 || rank > ttnn::MAX_NUM_DIMENSIONS || ends.size() != rank || out_logical.rank() != rank ||
+            padded_input_shape.rank() != rank) {
             return false;
         }
         const auto& tile = output_tensor.tensor_spec().tile();
@@ -53,7 +54,30 @@ ttnn::Tensor slice_write(
         // Only copy full tiles when trailing partial tiles cannot overwrite live elements past `ends`.
         const bool end_h_ok = (ends[rank - 2] % tile_h == 0) || (ends[rank - 2] == out_logical[rank - 2]);
         const bool end_w_ok = (ends[rank - 1] % tile_w == 0) || (ends[rank - 1] == out_logical[rank - 1]);
-        return end_h_ok && end_w_ok;
+        if (!end_h_ok || !end_w_ok) {
+            return false;
+        }
+        // Require input's padded shape to match the tiled slice extent so extra manual padding cannot
+        // underflow tile strides or overwrite tiles past `ends`.
+        for (size_t dim = 0; dim < rank; ++dim) {
+            if (ends[dim] < begins[dim]) {
+                return false;
+            }
+            const uint32_t slice_extent = ends[dim] - begins[dim];
+            if (slice_extent == 0) {
+                continue;
+            }
+            uint32_t expected_padded_extent = slice_extent;
+            if (dim == rank - 2) {
+                expected_padded_extent = tt::round_up(slice_extent, tile_h);
+            } else if (dim == rank - 1) {
+                expected_padded_extent = tt::round_up(slice_extent, tile_w);
+            }
+            if (padded_input_shape[dim] != expected_padded_extent) {
+                return false;
+            }
+        }
+        return true;
     }();
 
     bool rm_only_not_sharded = (input_tensor.layout() == Layout::TILE || output_tensor.layout() == Layout::TILE) &&

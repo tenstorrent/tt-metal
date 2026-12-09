@@ -292,7 +292,9 @@ def test_slice_write_last_dim_strided_wide_output(out_width, step, device):
 @pytest.mark.parametrize("in_mem", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG])
 def test_slice_write_tiled_interleaved(out_shape, begins, ends, dtype, in_mem, device):
     torch.manual_seed(42)
-    pt_dtype = torch.float32 if dtype == ttnn.float32 else torch.bfloat16
+    pt_dtype = torch.bfloat16
+    if dtype == ttnn.float32:
+        pt_dtype = torch.float32
     slices = tuple(slice(b, e, 1) for b, e in zip(begins, ends))
 
     torch_out = torch.randn(out_shape, dtype=pt_dtype)
@@ -316,9 +318,9 @@ def test_slice_write_tiled_interleaved_cache_hit_across_offsets(device):
     must hit the cached program on every chunk after the first and mutate the output buffer in-place.
     """
     torch.manual_seed(123)
-    H, M, N = 4, 256, 128
-    Mc = 64
-    torch_ref = torch.zeros((1, H, M, N), dtype=torch.float32)
+    num_heads, height, width = 4, 256, 128
+    chunk_height = 64
+    torch_ref = torch.zeros((1, num_heads, height, width), dtype=torch.float32)
     tt_out = ttnn.from_torch(
         torch_ref,
         device=device,
@@ -329,11 +331,12 @@ def test_slice_write_tiled_interleaved_cache_hit_across_offsets(device):
     out_addr = tt_out.buffer_address()
 
     entries_after_first = None
-    for h in range(H):
-        for c in range(M // Mc):
-            m0, m1 = c * Mc, (c + 1) * Mc
-            chunk = torch.randn((1, 1, Mc, N), dtype=torch.float32)
-            torch_ref[:, h : h + 1, m0:m1, :] = chunk
+    for head_idx in range(num_heads):
+        for chunk_idx in range(height // chunk_height):
+            row_start = chunk_idx * chunk_height
+            row_end = (chunk_idx + 1) * chunk_height
+            chunk = torch.randn((1, 1, chunk_height, width), dtype=torch.float32)
+            torch_ref[:, head_idx : head_idx + 1, row_start:row_end, :] = chunk
             tt_in = ttnn.from_torch(
                 chunk,
                 device=device,
@@ -341,7 +344,9 @@ def test_slice_write_tiled_interleaved_cache_hit_across_offsets(device):
                 dtype=ttnn.float32,
                 memory_config=ttnn.L1_MEMORY_CONFIG,
             )
-            ttnn.experimental.slice_write(tt_in, tt_out, [0, h, m0, 0], [1, h + 1, m1, N], [1, 1, 1, 1])
+            ttnn.experimental.slice_write(
+                tt_in, tt_out, [0, head_idx, row_start, 0], [1, head_idx + 1, row_end, width], [1, 1, 1, 1]
+            )
             ttnn.deallocate(tt_in)
             if entries_after_first is None:
                 entries_after_first = device.num_program_cache_entries()
@@ -350,4 +355,38 @@ def test_slice_write_tiled_interleaved_cache_hit_across_offsets(device):
 
     assert tt_out.buffer_address() == out_addr
     assert_equal(torch_ref, ttnn.to_torch(tt_out))
+
+
+def test_slice_write_tiled_interleaved_tiny_tile_and_cache_hit_bounds(device, expect_error):
+    """Verify non-32x32 tiles use tile-accurate byte sizes and cache hits still reject out-of-bounds slices."""
+    torch.manual_seed(7)
+    tiny_tile = ttnn.Tile((16, 32))
+    torch_out = torch.randn((1, 2, 64, 64), dtype=torch.bfloat16)
+    torch_src = torch.randn((1, 1, 32, 32), dtype=torch.bfloat16)
+    tt_out = ttnn.from_torch(
+        torch_out,
+        device=device,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.bfloat16,
+        tile=tiny_tile,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    tt_in = ttnn.from_torch(
+        torch_src,
+        device=device,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.bfloat16,
+        tile=tiny_tile,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    out_addr = tt_out.buffer_address()
+
+    ttnn.experimental.slice_write(tt_in, tt_out, [0, 1, 16, 32], [1, 2, 48, 64], [1, 1, 1, 1])
+    assert tt_out.buffer_address() == out_addr
+    torch_out[:, 1:2, 16:48, 32:64] = torch_src
+    assert_equal(torch_out, ttnn.to_torch(tt_out))
+
+    # Same shapes/types hit the program cache; out-of-bounds slice_end must still raise.
+    with expect_error(RuntimeError, "out-of-bounds slice"):
+        ttnn.experimental.slice_write(tt_in, tt_out, [0, 1, 48, 32], [1, 2, 80, 64], [1, 1, 1, 1])
 
