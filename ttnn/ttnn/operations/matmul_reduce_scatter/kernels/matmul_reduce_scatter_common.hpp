@@ -53,9 +53,11 @@ inline uint32_t chunk(uint32_t w) { return (w >> 8) & 0xFFFF; }
 namespace common {
 enum : uint32_t { A_ADDR, W_ADDR, OUT_ADDR, MAILBOX_ADDR, ARR_FWD_SEM, ARR_BWD_SEM, COUNT };
 }
-// per-core runtime args of the matmul kernels
+// per-core runtime args of the matmul kernels; the writer's continue with the follower lists (x | y << 16 each):
+// N_FOLLOW_FWD words, then N_FOLLOW_BWD words (cores whose arrival of that direction this core signals; host
+// _arrival_groups)
 namespace mm_rt {
-enum : uint32_t { M_IDX, N_IDX, HALF, PORT_FWD_XY, PORT_BWD_XY, MBOX_FWD, MBOX_BWD, COUNT };
+enum : uint32_t { M_IDX, N_IDX, HALF, PORT_FWD_XY, PORT_BWD_XY, MBOX_FWD, MBOX_BWD, N_FOLLOW_FWD, N_FOLLOW_BWD, COUNT };
 }
 
 struct Tables {

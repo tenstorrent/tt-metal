@@ -7,7 +7,9 @@
 // arrival never waits for a hand-off, which a neighbour chip may be waiting on):
 //   land_piece   arrival j of direction d landed when the global arrival semaphore of d reached j + 1 (the remote
 //                port's last packet to this core carries a fused increment); the slot is then pushed into
-//                cb_landing_d as P_land credits (the fabric already wrote the data at slot j).
+//                cb_landing_d as P_land credits (the fabric already wrote the data at slot j). Grouped arrival
+//                signal (Refinement 3): only a group leader's increment crosses the fabric, flushed after the whole
+//                group's writes; a leader forwards one local increment per landed arrival to its followers.
 //   hand-off     finished item i (P_fin pages of cb_finished, slot i % D_fin): FINAL -> its core_m x core_n tiles
 //                go to the output (SubblockMajor -> row-major tile ids); SEND -> one increment of this core's
 //                mailbox word on the port of the item's direction; the slot is popped once that port acks
@@ -51,6 +53,17 @@ void kernel_main() {
         get_noc_addr(port_fwd & 0xFFFF, port_fwd >> 16, mailbox_addr + get_arg_val<uint32_t>(mrs::mm_rt::MBOX_FWD));
     const uint64_t mbox_bwd =
         get_noc_addr(port_bwd & 0xFFFF, port_bwd >> 16, mailbox_addr + get_arg_val<uint32_t>(mrs::mm_rt::MBOX_BWD));
+    const uint32_t n_follow_fwd = get_arg_val<uint32_t>(mrs::mm_rt::N_FOLLOW_FWD);
+    const uint32_t n_follow_bwd = get_arg_val<uint32_t>(mrs::mm_rt::N_FOLLOW_BWD);
+    constexpr uint32_t follow_fwd_idx = mrs::mm_rt::COUNT;
+    const uint32_t follow_bwd_idx = follow_fwd_idx + n_follow_fwd;
+    // a landed arrival of a group leader: the fabric flushed the whole group's writes before it, signal the followers
+    auto forward = [&](uint32_t first, uint32_t n, uint32_t sem_addr) {
+        for (uint32_t f = 0; f < n; ++f) {
+            const uint32_t xy = get_arg_val<uint32_t>(first + f);
+            noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, sem_addr), 1);
+        }
+    };
 
     {  // one bf16 zero tile for the compute's DEST += arrival + 0 (never popped); zeroed by the NoC, not the RISC
         Noc noc;
@@ -110,11 +123,13 @@ void kernel_main() {
         if (landed_fwd < n_arr_fwd && *arr_fwd >= landed_fwd + 1) {
             cb_reserve_back(mrs::cb::LANDING_FWD, P_land);
             cb_push_back(mrs::cb::LANDING_FWD, P_land);
+            forward(follow_fwd_idx, n_follow_fwd, arr_fwd_addr);
             ++landed_fwd;
         }
         if (landed_bwd < n_arr_bwd && *arr_bwd >= landed_bwd + 1) {
             cb_reserve_back(mrs::cb::LANDING_BWD, P_land);
             cb_push_back(mrs::cb::LANDING_BWD, P_land);
+            forward(follow_bwd_idx, n_follow_bwd, arr_bwd_addr);
             ++landed_bwd;
         }
         // hand-off / store of the next finished item

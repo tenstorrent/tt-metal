@@ -14,6 +14,13 @@
 //   Batches span cores (Refinement 3): up to `batch` packets are sent (one header each) before one flush and one
 //   pop of all of them; the reader pushes one page per packet, so the sender waits page by page and never holds
 //   more than `batch` pages (host: PORT_READ_DEPTH + STAGE_BATCH <= D_STAGE, so the reader can always reserve).
+//   Grouped arrival signal (Refinement 3): a fused write + increment with flush makes the receiving router drain every
+//   write of its channel before the increment; on every packet it halves the link rate. The served cores form fixed
+//   groups of `flush_group` consecutive walk positions; only a group's leader (its last position) gets an increment
+//   over the fabric -- fused and flushed on its last packet, or header-only and flushed when its extent is empty --
+//   so it lands after every write of the group. The other members' packets are plain writes and they get no packet
+//   at all: the leader's writer forwards one local increment to each of them when it lands the arrival (host twin:
+//   _arrival_groups). flush_group = 1 is every core its own leader (the flushed fused packet per core).
 //
 // Raw-API note (op_design API mapping): WorkerToFabricEdmSender + packet headers, as fabric_ring_exchange's port and
 // the matmul_reduce_scatter_prefill port sender.
@@ -65,10 +72,12 @@ void kernel_main() {
     constexpr uint32_t lines_m = get_compile_time_arg_val(5);
     constexpr uint32_t lines_n = get_compile_time_arg_val(6);
     constexpr uint32_t tile_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t batch = get_compile_time_arg_val(8);  // = the reader's; one header per packet of a batch
+    constexpr uint32_t batch = get_compile_time_arg_val(8);        // packets per flush/pop; one header per packet
+    constexpr uint32_t flush_group = get_compile_time_arg_val(9);  // completed cores per flushed increment
     constexpr uint32_t pkt_bytes = pkt_tiles * tile_bytes;
     constexpr uint32_t cb_stage = mrs::cb::PORT_STAGE;
-    static_assert(batch >= 1 && batch <= 8, "packet header pool: <= 8 headers here");
+    static_assert(batch >= 1 && batch + 1 <= 8, "packet header pool: <= 8 headers here (batch + the increment's)");
+    static_assert(flush_group >= 1, "flush group");
     constexpr uint32_t pieces_idx = 0;  // common args: the piece table only
 
     const uint32_t n_cores = get_arg_val<uint32_t>(sender_rt::N_CORES);
@@ -91,6 +100,8 @@ void kernel_main() {
         hdrs[h] = PacketHeaderPool::allocate_header();
         route_one_hop(hdrs[h], dst_chip, dst_mesh);
     }
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr_inc = PacketHeaderPool::allocate_header();  // header-only increments
+    route_one_hop(hdr_inc, dst_chip, dst_mesh);
     conn.open();
 
     // ---- fence ----
@@ -131,12 +142,14 @@ void kernel_main() {
                 mrs::line_extent(dims & 0xFFFF, lines_m, m_idx) * mrs::line_extent(dims >> 16, lines_n, n_idx);
             const uint32_t npk = (tiles + pkt_tiles - 1) / pkt_tiles;
             const uint64_t ctr = get_noc_addr(x, y, arr_sem);
-            if (npk == 0) {  // empty extent: keep the arrival count uniform
-                release();   // hdrs[0] may still be in flight
-                hdrs[0]->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{ctr, 1, true});
-                conn.wait_for_empty_write_slot();
-                conn.send_payload_flush_blocking_from_address(
-                    reinterpret_cast<uint32_t>(hdrs[0]), sizeof(PACKET_HEADER_TYPE));
+            const bool leader = (j % flush_group) == flush_group - 1 || j + 1 == n_cores;
+            if (npk == 0) {  // empty extent: a leader still signals its group (flushed: the members' writes first)
+                if (leader) {
+                    hdr_inc->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{ctr, 1, true});
+                    conn.wait_for_empty_write_slot();
+                    conn.send_payload_flush_blocking_from_address(
+                        reinterpret_cast<uint32_t>(hdr_inc), sizeof(PACKET_HEADER_TYPE));
+                }
                 continue;
             }
             for (uint32_t p = 0; p < npk; ++p) {
@@ -148,7 +161,7 @@ void kernel_main() {
                 const uint32_t bytes = (tiles - t0 < pkt_tiles ? tiles - t0 : pkt_tiles) * tile_bytes;
                 const uint64_t dst = get_noc_addr(x, y, slot + t0 * tile_bytes);
                 volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[held];
-                if (p + 1 == npk) {
+                if (leader && p + 1 == npk) {
                     hdr->to_noc_fused_unicast_write_atomic_inc(
                         NocUnicastAtomicIncFusedCommandHeader{dst, ctr, 1, true}, bytes);
                 } else {

@@ -41,6 +41,11 @@ D_STAGE = 8  # cb_port_stage packets
 # so PORT_READ_DEPTH + STAGE_BATCH <= D_STAGE keeps the reader's reservation from blocking on it.
 PORT_READ_DEPTH = 4
 STAGE_BATCH = 4
+# Served cores per arrival signal (Refinement 3). A fused write + increment with flush drains the receiving router's
+# channel; on every packet it halves the link rate (references/blackhole-fabric.md rule 4). A port's served cores form
+# groups of this many consecutive walk positions; only the group's last core (the leader) gets the flushed increment,
+# and its writer forwards one local increment to the others. 1 = a flushed fused packet per core (no forwarding).
+ARRIVAL_FLUSH_GROUP = 8
 SB_LIMIT = 4  # output subblock tiles: fp32 DEST, half sync
 # Operand-line sender placement (Refinement 2). "Uniform": the first core of every line sends (all W-line senders
 # of an M_ON_X plan stack in logical column 0 and share one NoC0 link: est. 110 us for the W read on the flagged
@@ -85,7 +90,7 @@ M_ON_Y, M_ON_X = "M_ON_Y", "M_ON_X"
 RING, LINE = "RING", "LINE"
 
 # Private knob pins for perf work: keys "C", "kb", "orientation", "a_mode", "w_mode", "sender_placement",
-# "round_tiles", "async_mcast", "d_stage", "port_read_depth", "stage_batch".
+# "round_tiles", "async_mcast", "d_stage", "port_read_depth", "stage_batch", "flush_group".
 _PLAN_OVERRIDES: dict = {}
 
 
@@ -605,6 +610,18 @@ def links_per_hop(mesh, cluster_axis, schedule):
     return min(counts) if counts else 0
 
 
+def _arrival_groups(served, group, L):
+    """{(direction, core k): [follower cores]}: a port's served cores in groups of `group` consecutive walk positions;
+    the last of each group (the leader) gets the flushed fabric increment and forwards it to the rest. Twin of the port
+    sender's `leader` test ((j % group) == group - 1 or the last position)."""
+    out = {}
+    for (d, l), lst in served.items():
+        for g0 in range(0, len(lst), group):
+            members = lst[g0 : g0 + group]
+            out[(d, members[-1]["k"])] = members[:-1]
+    return out
+
+
 def create_mesh_program_descriptor(
     mesh,
     a,
@@ -636,7 +653,8 @@ def create_mesh_program_descriptor(
     d_stage = int(_PLAN_OVERRIDES.get("d_stage", D_STAGE))
     batch = int(_PLAN_OVERRIDES.get("stage_batch", STAGE_BATCH))
     read_depth = int(_PLAN_OVERRIDES.get("port_read_depth", PORT_READ_DEPTH))
-    if not (1 <= batch <= 8 and 1 <= read_depth <= 15 and read_depth + batch <= d_stage):
+    flush_group = max(1, int(_PLAN_OVERRIDES.get("flush_group", ARRIVAL_FLUSH_GROUP)))
+    if not (1 <= batch <= 7 and 1 <= read_depth <= 15 and read_depth + batch <= d_stage):
         raise ValueError(f"matmul_reduce_scatter: port pipeline depth {read_depth} + batch {batch} > stage {d_stage}")
 
     arr_fwd_sem, arr_bwd_sem, ready_sem = _semaphores(mesh, plan, L)
@@ -711,6 +729,7 @@ def create_mesh_program_descriptor(
         for l in range(L):
             served[(d, l)] = [c for c in cores if c["k"] % L == l and c["h"] in served_halves(d)]
     slot_of = {(d, l, c["k"]): j for (d, l), lst in served.items() for j, c in enumerate(lst)}
+    followers = _arrival_groups(served, flush_group, L)
 
     a_ct = list(ttnn.TensorAccessorArgs(a).get_compile_time_args())
     w_ct = list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
@@ -811,6 +830,7 @@ def create_mesh_program_descriptor(
                 d_stage,
                 batch,
                 read_depth,
+                flush_group,
                 out.memory_config().buffer_type,
                 slots_addr,  # the per-call slot scratch: a different address is a different landing map
                 mbox_addr,
@@ -875,6 +895,9 @@ def create_mesh_program_descriptor(
                 slot_of.get((FWD, c["k"] % L, c["k"]), 0) * MBOX_STRIDE,
                 slot_of.get((BWD, c["k"] % L, c["k"]), 0) * MBOX_STRIDE,
             ]
+            f_fwd = [virt((f["x"], f["y"])) for f in followers.get((FWD, c["k"]), [])]
+            f_bwd = [virt((f["x"], f["y"])) for f in followers.get((BWD, c["k"]), [])]
+            args += [len(f_fwd), len(f_bwd), *[v.x | (v.y << 16) for v in f_fwd + f_bwd]]
             for rt in mm_rts:
                 rt[c["x"]][c["y"]] = list(args)
         reader = ttnn.KernelDescriptor(
@@ -989,7 +1012,18 @@ def create_mesh_program_descriptor(
                 ps_args += list(ttnn.setup_fabric_connection(mesh, src_node, dst_node, link_ids[l], program, core))
                 ps_rt[cell[0]][cell[1]] = ps_args
         if port_cells:
-            port_sender_ct = [C, P, D_land, pkt_tiles, d_stage, plan.lines_m, plan.lines_n, BF16_TILE_BYTES, batch]
+            port_sender_ct = [
+                C,
+                P,
+                D_land,
+                pkt_tiles,
+                d_stage,
+                plan.lines_m,
+                plan.lines_n,
+                BF16_TILE_BYTES,
+                batch,
+                flush_group,
+            ]
             port_crs = ttnn.CoreRangeSet(
                 [ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in port_cells]
             ).merge(

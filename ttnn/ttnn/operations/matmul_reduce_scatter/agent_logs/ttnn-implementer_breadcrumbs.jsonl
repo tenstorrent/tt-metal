@@ -15,3 +15,4 @@
 {"event":"tool_use","tool":"Skill","skill":"perf-calculator","args":"","ts":"2026-12-09T19:33:29+00:00"}
 {"event":"test_run","refinement":2,"result":"pass","full_fastest_us":212.6,"full_slowest_us":217.2,"base_fastest_us":242.7,"local_work_us":110.5,"operand_path_us":94.1,"bottleneck":"transport","ts":"2026-12-09T21:06:27+00:00"}
 {"event":"tool_use","tool":"Skill","skill":"perf-calculator","args":"","ts":"2026-12-09T22:36:36+00:00"}
+{"event":"test_run","status":"pass","what":"perf flagged stand-in","result":"grouped arrival signal K=8: transport-only 172.7->123.5us, full 206.0->171.5us; per-header-only-inc variant 202us (packet-rate bound), flush=false probe 128.7us","ts":"2026-12-09T22:57:54+00:00"}
