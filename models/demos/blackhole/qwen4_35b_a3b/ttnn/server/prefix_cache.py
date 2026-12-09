@@ -78,14 +78,22 @@ class PrefixCache:
         ladder=LADDER,
         tip: bool = False,
         ghost_cap: int = 1 << 19,
+        slab_guard: bool = False,
     ):
-        """``kv`` = ``PagedKV`` built with ``pool_cls=SharedPairPool``; ``store`` = ``snapshot(binding, slot)`` / ``restore(binding, slot)`` of the carries (``prefill/records.py``), None = bookkeeping only."""
+        """``kv`` = ``PagedKV`` built with ``pool_cls=SharedPairPool``; ``store`` = ``snapshot(binding, slot)`` / ``restore(binding, slot)`` of the carries (``prefill/records.py``), None = bookkeeping only.
+        ``slab_guard`` (the lane-bound form only: ``QWEN4_PREFIX_CACHE_LANE_BOUND_IDX=1``, no paged index): the index keys are a per-lane SLAB that a cache hit does not carry, so a hit is valid only on a lane whose slab still
+        holds the chain's keys: ``slab[lane]`` = the page keys of the blocks the lane's slab is known to hold (REQ_A8_LANE_SLAB_GENERATION.md A).  A hit is capped at the common prefix of the request's chain with that
+        record (a capped hit is the ledger's ``slab``); ``begin`` of a miss empties the record, a hit truncates it to its resume, ``commit`` sets it to the request's chain, ``slab_invalidate`` empties it for a prefill the cache
+        did not open (every prefill passes the adapter's one funnel).  Known limits of the stopgap: ``confirm`` / ``route_info`` are lane-blind (the scheduler may count a hit the lane cannot serve: ``phantom``, and ``fits``
+        assumes the uncapped hit), and the admission gate's page promise assumes the pinned chain is served (the adapter refuses the combination at boot).  Off (the default) nothing here runs.
+        """
         self.kv, self.salt, self.store, self.grid, self.ladder, self.tip = kv, bytes(salt), store, grid, ladder, tip
         self.arena = RecordArena(arena_slots, on_drop=self._record_dropped)
         self.idx = [PrefixIndex(pool, on_evict=self._node_evicted(p)) for p, pool in enumerate(kv.pools)]
         self.seen: OrderedDict = OrderedDict()  # page keys ever begun (bounded)
         self.recd: OrderedDict = OrderedDict()  # page keys that ever had a record (bounded)
         self.ghost_cap = int(ghost_cap)
+        self.slab: dict[int, tuple] | None = {} if slab_guard else None
         self.S = dict(
             requests=0,
             prompt=0,
@@ -102,6 +110,8 @@ class PrefixCache:
             records_skipped=0,
             aborted=0,
         )
+        if slab_guard:
+            self.S["slab"] = 0
 
     # ------------------------------------------------------------------------------------------------------------------ owner callbacks
     def _node_evicted(self, pair: int):
@@ -124,6 +134,26 @@ class PrefixCache:
         while j > 0 and m[j - 1].record is None:
             j -= 1
         return Hit(pair, j * PAGE, m[:j], (pair, m[j - 1].key) if j else None, len(m))
+
+    def _slab_cap(self, lane: int, hit: Hit, keys) -> Hit:
+        """``hit`` capped at what ``lane``'s slab still holds (the common prefix of ``keys`` with ``slab[lane]``), walked back to a node with a record.  No-op when the guard is off."""
+        if self.slab is None:
+            return hit
+        owner, d = self.slab.get(int(lane), ()), 0
+        while d < min(len(owner), len(keys)) and owner[d] == keys[d]:
+            d += 1
+        j = min(hit.resume // PAGE, d)
+        while j > 0 and hit.nodes[j - 1].record is None:
+            j -= 1
+        if j * PAGE == hit.resume:
+            return hit
+        return Hit(hit.pair, j * PAGE, hit.nodes[:j], (hit.pair, hit.nodes[j - 1].key) if j else None, hit.resident)
+
+    def slab_invalidate(self, lane: int) -> None:
+        """A prefill the cache did not open (an image row, a warmup, a bypass) is about to rewrite ``lane``'s slab: it holds no known chain any more."""
+        if self.slab is not None:
+            with self.kv._lock:
+                self.slab[int(lane)] = ()
 
     def confirm(self, tokens, cap=None) -> int:
         """The scheduler-side prediction (``confirm_prefix_cache_hit``): the best resume over the pairs, at most ``cap`` (vLLM's own hit count) deep and floored to a record, i.e. what ``begin(start_pos=cap)`` would serve (A-1).
@@ -185,7 +215,16 @@ class PrefixCache:
         with self.kv._lock:  # PagedKV's lock first, the pool's second: the order every PagedKV method takes
             hit = self._lookup(pair, keys, n, start_pos if pin is None else max(int(start_pos), pin.resume))
             led = self._ledger(pair, keys, n, hit)
+            if (
+                self.slab is not None
+            ):  # lane-bound form: serve only what this lane's slab holds; the rest is the ledger's ``slab``
+                capped = self._slab_cap(lane, hit, keys)
+                led["slab"], led["hit"], hit = hit.resume - capped.resume, capped.resume, capped
             self.kv.reserve_shared(lane, [nd.page for nd in hit.nodes], reserve_tokens)
+            if (
+                self.slab is not None
+            ):  # the prefill that follows rewrites the slab from the resume position up (blocks below it stay the chain's)
+                self.slab[int(lane)] = tuple(keys[: hit.resume // PAGE])
             # the lane owns its references now: the hold's pin is given back (a refused reservation keeps it: the caller releases the hold)
             if pin is not None:
                 self.unpin(pin)
@@ -258,6 +297,8 @@ class PrefixCache:
             while len(self.recd) > self.ghost_cap:
                 self.recd.popitem(last=False)
             h.pending.clear()
+            if self.slab is not None:  # the lane's slab now holds this request's complete blocks
+                self.slab[int(h.lane)] = tuple(h.keys)
             tip = (
                 deepest if deepest is not None else h.hit.rkey
             )  # the stream's newest record; the one it resumed from is superseded by a deeper one
@@ -313,11 +354,12 @@ class PrefixCache:
 
     def _account(self, h: Handle) -> None:
         led, S = h.ledger, self.S
-        parts = [led[k] for k in ("hit", "unseen", "cap", "evict", "wrong_pair", "stride", "rec")]
+        kinds = ("hit", "unseen", "cap", "evict", "wrong_pair", "stride", "rec") + (("slab",) if "slab" in led else ())
+        parts = [led[k] for k in kinds]
         assert sum(parts) == led["n"] and min(parts) >= 0, led
         S["requests"] += 1
         S["prompt"] += led["n"]
-        for k in ("hit", "unseen", "cap", "evict", "wrong_pair", "stride", "rec"):
+        for k in kinds:
             S[k] += led[k]
         for why, key in (
             ("evicted", "evict"),
@@ -325,7 +367,10 @@ class PrefixCache:
             ("tail_record", "rec"),
             ("stride", "stride"),
             ("page_cap", "cap"),
+            ("lane_slab", "slab"),
         ):
+            if key not in led:
+                continue
             if led[key]:
                 log.info(
                     "APC loss: req=%s n=%d reason=%s resident_hit=%d used_hit=%d recompute=%d",

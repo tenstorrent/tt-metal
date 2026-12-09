@@ -276,6 +276,10 @@ class Qwen4MTPForCausalLM:
                 raise ValueError(
                     f"{LANE_BOUND_ENV}=1 is the form WITHOUT the paged index; {paged_idx.ENV}=1 is set: unset {LANE_BOUND_ENV}"
                 )
+            if lane_bound and adm.enabled():
+                raise ValueError(
+                    f"{LANE_BOUND_ENV}=1 with {adm.ENV}=1: the admission gate promises the pages of the pinned hit chain, the lane-bound slab guard may serve less of it (the lane's slab is not the chain's)"
+                )
             if not paged_idx.enabled() and not lane_bound:
                 raise ValueError(
                     f"QWEN4_PREFIX_CACHE=1 needs {paged_idx.ENV}=1: the index keys are a per-lane slab, a prefix hit shares KV pages by id but not index rows, and any request that touches the lane's slab "
@@ -422,7 +426,13 @@ class Qwen4MTPForCausalLM:
         slots = dram.slots()
         salt = f"{os.environ.get('QWEN4_WEIGHTS_ROOT', DEFAULT_ROOT)}|{context}".encode()
         return PrefixCache(
-            paged, salt, arena_slots=slots, store=DeviceRecordStore(driver.backend, slots), grid=drv.grid_chunk(4096)
+            paged,
+            salt,
+            arena_slots=slots,
+            store=DeviceRecordStore(driver.backend, slots),
+            grid=drv.grid_chunk(4096),
+            slab_guard=os.environ.get(LANE_BOUND_ENV, "0")
+            == "1",  # the per-lane index slab: a hit only where the lane still holds the chain
         )
 
     # ------------------------------------------------------------------------------------------------------------------ instance
@@ -870,6 +880,10 @@ class Qwen4MTPForCausalLM:
                 self.paged.reserve(lane, self.context if reserve is None else reserve)
             except PoolFull as e:
                 raise Qwen4RequestError(f"no KV pages for lane {lane}: {e}") from e
+        if h is None and self.prefix is not None:
+            self.prefix.slab_invalidate(
+                lane
+            )  # a prefill the cache did not open rewrites the lane's index slab (a no-op unless the lane-bound guard is on)
         kw = {} if vision is None else {"vision": vision}
         if h is not None:
             kw = dict(
