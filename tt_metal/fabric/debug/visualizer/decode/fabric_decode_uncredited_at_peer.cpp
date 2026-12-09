@@ -38,7 +38,8 @@ std::optional<FreeSlotsRead> find_free_slots_read(
         const RegionValues<uint32_t> values = read_region(capture, *free_slots);
         if (const RegionRead<uint32_t>* read = find_full_read(values)) {
             return FreeSlotsRead{
-                .path = manifest::format_fields_member_region_path(owner_path, erisc, "free_slots"),
+                .path = manifest::format_fields_member_region_path(
+                    owner_path, erisc, visualizer::get_member_name<&Fields::free_slots>()),
                 .count = read->elements.at(0),
                 .t_ns = read->t_ns};
         }

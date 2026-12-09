@@ -130,11 +130,13 @@ DecodedRouter decode_router(const RouterCapture& capture, const RankContext& ran
 
     manifest::for_each_router_region(router, [&](std::string_view path, const auto& region) {
         json region_decoded = decode_region(path, region, walk);
-        decoded.regions.push_back(DecodedRegion{.path = std::string(path), .decoded = std::move(region_decoded)});
+        decoded.regions.push_back(
+            DecodedRegion{.path = std::string(path), .value = {.decoded = std::move(region_decoded)}});
     });
     manifest::for_each_arch_area(facts.arch, [&](std::string_view name, const auto& area) {
         json area_decoded = decode_region(make_arch_area_path(name), area, walk);
-        decoded.arch_areas.push_back(DecodedArchArea{.name = std::string(name), .decoded = std::move(area_decoded)});
+        decoded.arch_areas.push_back(
+            DecodedArchArea{.name = std::string(name), .value = {.decoded = std::move(area_decoded)}});
     });
 
     if (decoded.analysis.capture.status != RouterReadStatus::NOT_READ) {

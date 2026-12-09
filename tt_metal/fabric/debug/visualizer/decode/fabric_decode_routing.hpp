@@ -65,9 +65,30 @@ struct RoutingAnalysis {
 RoutingAnalysis analyze_routing_tables(
     const RankCapture& rank_capture, const manifest::ManifestFacts& facts, std::vector<Finding>& findings);
 
-// A chip's analysis.routing: `{ "copies": [{ "routers", "read_router", "at", "table" }] }`, each `table` written by
-// make_chip_routing_table_json.
-json make_chip_routing_json(const ChipRouting& routing, const RankContext& rank);
+// One copy of a chip's routing table, as its analysis.routing shows it.
+struct RoutingTableCopyAnalysis {
+    // The routers that hold the copy, in the order they were given.
+    std::vector<std::string> routers;
+    // The first of them, whose read is kept.
+    std::string read_router;
+    // Where the table's bytes start in the .bin.
+    uint64_t at = 0;
+    // make_chip_routing_table_json's, in the context of the read router's mesh.
+    json table;
+};
+
+// A chip's analysis.routing: each copy of its routing table.
+struct ChipRoutingAnalysis {
+    std::vector<RoutingTableCopyAnalysis> copies;
+};
+
+// A chip's analysis. Each member is a block of its node's analysis, under the member's name.
+struct ChipAnalysis {
+    ChipRoutingAnalysis routing;
+};
+
+// The chip's analysis, each copy's table written in the context of `rank`.
+ChipAnalysis make_chip_analysis(const ChipRouting& routing, const RankContext& rank);
 
 // A router's analysis.routing_table: which of its chip's copies holds its table. A router with no full read of its
 // table has none.

@@ -29,7 +29,8 @@ std::optional<bool> find_whether_moved(const std::vector<uint64_t>& values) {
 }
 
 LoopHeartbeat read_loop_heartbeat(const RegionValues<uint32_t>& values, const manifest::HeartbeatProtocol& protocol) {
-    LoopHeartbeat heartbeat{.path = make_arch_area_path("heartbeat")};
+    LoopHeartbeat heartbeat{
+        .path = make_arch_area_path(visualizer::get_member_name<&manifest::ArchAreas::heartbeat>())};
     const RegionReads<uint32_t>* reads = std::get_if<RegionReads<uint32_t>>(&values);
     if (reads == nullptr) {
         return heartbeat;
