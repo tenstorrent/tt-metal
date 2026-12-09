@@ -799,3 +799,21 @@ variant, or was dropped for a measured reason (accuracy or no gain), except: bf8
 prefix norm outputs kept block-sharded into the next matmul, bf8 prefix matmul outputs, fp32 accumulation off on the
 expert LoFi matmuls / norms, RoPE tables in L1, and 2 command queues with persistent input buffers (the last one does not
 change the measured latency; inputs are uploaded before the timer).
+
+### 2026-12-09: bf8 K/V on the denoise chips, attention on 96 cores (16-chip 66.3 -> 65.1 ms)
+
+| Change | Result |
+|---|---|
+| Fused attention: 2 core blocks of 12 per kv head (96 cores; each block takes 2 of the 4 stacked query tile rows), q read and multicast before the V reads, partial O sent as bf8, K/V read as bf8, suffix mask uploaded as bf4 (0 / -1e9 survive block floats) | traced micro-benchmark 34.9 -> 27.5 us (24.6 us device profiler) |
+| `[prefix\|suffix]` K/V buffers on the denoise chips in bf8 (`PI07_KV_BF8`): received prefix K/V typecast once per inference, `fused_qk_norm_rope` writes the suffix rows as bf8 | 16-chip 66.3 -> **65.1 ms**, PCC 0.99920 (noise 0.99933) |
+
+1 chip 182.6 ms (0.99952), 1×8 73.9 ms (0.99955): unchanged within noise (they run the stock path with bf16 K/V).
+
+Kernel timeline now (device profiler, one layer): q lands at 3-9 µs, K at 4-7 µs, the 2 query tile rows take ~2.7 µs
+each, partial sends end at 12-20 µs, the combine ends at ~24 µs. Dropped: LoFi in the kernel (no gain, PCC 0.99855);
+more expert weights in L1 (`PI07_L1_EXW=qkv,o,down` clashes with the kernel's circular buffers; `qkv,o` no gain).
+Notes: `ttnn.fill_cache` needs input and cache in the same dtype (typecast the received K/V in L1 first); bf8 tiles are
+1088 B, bf4 576 B, so tile sizes come from the CB (`get_tile_size`) in every reader/writer.
+
+Remaining audit gaps: prefix norm outputs kept block-sharded into the next matmul (row 0), bf8 prefix matmul outputs,
+fp32 accumulation off on expert norms, RoPE tables in L1.
