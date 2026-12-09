@@ -368,8 +368,16 @@ public:
         // The variant is set by Cluster::get_quasar_ip_variant(), which reads ip_variant
         // from the SoC descriptor (shipped beside the simulator binary).
         // Add a new branch for each new IP variant.
-        if (hal_.quasar_arch_variant_ == IpVariant::HORIZON) {
+        // TODO: temporary simulator hack. TT_METAL_QUASAR_IP_VARIANT replaces the variant for this define only (the
+        // memory map, includes and register headers stay the SoC descriptor's): TT-sim v1.17.1 reports GRENDEL and
+        // faults on Saturn's register map, but the Saturn fabric tests need IP_VARIANT_SATURN. Remove once TT-sim
+        // ships a Saturn SoC descriptor.
+        const IpVariant define_variant =
+            params.rtoptions.get_quasar_ip_variant_override().value_or(hal_.quasar_arch_variant_);
+        if (define_variant == IpVariant::HORIZON) {
             defines.push_back("IP_VARIANT_HORIZON");
+        } else if (define_variant == IpVariant::SATURN) {
+            defines.push_back("IP_VARIANT_SATURN");
         }
         // ttsim does not model the tensix global semaphore registers.
         if (params.rtoptions.is_ttsim_simulator()) {
