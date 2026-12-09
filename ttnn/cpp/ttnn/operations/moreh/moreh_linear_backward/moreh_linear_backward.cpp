@@ -40,13 +40,10 @@ void get_tensor_dim(ttsl::SmallVector<uint32_t>& dim, const ttnn::Shape& shape) 
 }
 
 inline void moreh_linear_backward_validate(
-    const Tensor& output_grad,
     const Tensor& input,
     const Tensor& weight,
-    const std::optional<const Tensor>& /*bias*/,
     const std::optional<const Tensor>& input_grad,
-    const std::optional<const Tensor>& weight_grad,
-    const std::optional<const Tensor>& bias_grad) {
+    const std::optional<const Tensor>& weight_grad) {
     if (input_grad.has_value()) {
         const auto& input_grad_tensor = input_grad.value();
         TT_FATAL(is_same_shape(input, input_grad_tensor), "both tensors should be the same shape");
@@ -55,21 +52,6 @@ inline void moreh_linear_backward_validate(
     if (weight_grad.has_value()) {
         const auto& weight_grad_tensor = weight_grad.value();
         TT_FATAL(is_same_shape(weight, weight_grad_tensor), "both tensors should be the same shape");
-    }
-
-    if (bias_grad.has_value()) {
-        const auto& bias_grad_tensor = bias_grad.value();
-        TT_FATAL(
-            is_scalar(bias_grad_tensor) || is_1d_tensor(bias_grad_tensor), "bias_grad tensor should be 1d or scalar");
-        // The bias-grad kernel writes one tile per output_grad width tile, so a narrower
-        // bias_grad would be written past its end instead of being rejected.
-        if (!is_scalar(bias_grad_tensor)) {
-            TT_FATAL(
-                bias_grad_tensor.logical_shape()[-1] == output_grad.logical_shape()[-1],
-                "bias_grad last dimension {} must match the output_grad last dimension {}",
-                bias_grad_tensor.logical_shape()[-1],
-                output_grad.logical_shape()[-1]);
-        }
     }
 }
 
@@ -144,8 +126,7 @@ std::vector<std::optional<Tensor>> moreh_linear_backward(
         output_grad.storage_type() == StorageType::DEVICE,
         "Output grad storage type must be DEVICE but got {}",
         output_grad.storage_type());
-    operations::moreh::moreh_linear_backward::moreh_linear_backward_validate(
-        output_grad, input, weight, bias, input_grad, weight_grad, bias_grad);
+    operations::moreh::moreh_linear_backward::moreh_linear_backward_validate(input, weight, input_grad, weight_grad);
 
     if (input_required_grad) {
         TT_FATAL(input_grad.has_value(), "input_grad tensor should not be std::nullopt");
@@ -212,7 +193,7 @@ std::vector<std::optional<Tensor>> moreh_linear_backward(
     }
 
     if (bias_required_grad) {
-        TT_FATAL(bias_grad.has_value(), "bias_grad tensor should not be std::nullopt");
+        TT_FATAL(bias_grad.has_value() || bias.has_value(), "bias_grad or bias must be supplied");
         Tensor output_tensor =
             ttnn::prim::moreh_bias_add_backward(output_grad, bias, bias_grad, bias_grad_memory_config, compute_kernel);
         result[2] = std::make_optional(output_tensor);
