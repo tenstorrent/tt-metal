@@ -936,7 +936,9 @@ def test_demo_text(
         demo_targets = load_demo_targets("models/demos/llama3_70b_galaxy/demo/text_demo_targets.json", galaxy_type)
 
     # Override parameters from command line if they are provided
-    prefill_profile = request.config.getoption("--prefill_profile") or prefill_profile
+    cli_prefill_profile = request.config.getoption("--prefill_profile")
+    if cli_prefill_profile is not None:
+        prefill_profile = cli_prefill_profile in ("true", "1")
     if prefill_profile:  # Special mode where we only run prefill with tracy
         from tracy import signpost
 
