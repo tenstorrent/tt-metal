@@ -62,6 +62,12 @@
 
 #include "moe_fused_swiglu_common.hpp"  // the ONE definition of the mailbox word layout
 
+// Under HYB_NS this body is one pass of the hybrid op's merged kernel
+// (hybrid_routed_expert_ffn/device/kernels/hybrid_*.cpp); the namespace keeps the two passes apart.
+#ifdef HYB_NS
+namespace HYB_NS {
+#endif
+
 using namespace moe_fused_swiglu::compute;
 
 #ifdef FUSED_BINARY_ACT
@@ -448,12 +454,19 @@ void kernel_main() {
     // Ahead of the runtime args, not because it needs them -- the operand CBs are compile-time --
     // but because it programs the UNPACK/MATH/PACK config and must precede every compute API call,
     // including the activation init below. Nothing may be inserted above it.
+#ifdef HYB_NS
+    // The merged kernel started the hardware and the stochastic rounding once, before the first pass: point the
+    // units at this pass's operands.
+    reconfig_data_format(cb_x_tiles, cb_w_gate);
+    pack_reconfig_data_format(cb_gate_acc);
+#else
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x_tiles, cb_w_gate, cb_gate_acc);
     // Round FPU results into the bf16 DEST stochastically: the default rounding biases long bf16-DEST
     // accumulations 2-5% high, which compounds across layers into lower end-to-end KV PCC. The PRNG
     // is reseeded on every launch so the rounding, and so the output, is bitwise reproducible.
     UNPACK((_llk_unpack_configure_stoch_rnd_<ckernel::StochRndType::Fpu>()));
     MATH((ckernel::init_prng_seed(0x5EED1234u)));
+#endif
 
     (void)get_arg(args::reserved);  // retained runtime slot for cache-compatible argument layout
     const uint32_t kr_rows = get_arg(args::kr_rows);
@@ -965,3 +978,7 @@ void kernel_main() {
         }
     }
 }
+
+#ifdef HYB_NS
+}  // namespace HYB_NS
+#endif

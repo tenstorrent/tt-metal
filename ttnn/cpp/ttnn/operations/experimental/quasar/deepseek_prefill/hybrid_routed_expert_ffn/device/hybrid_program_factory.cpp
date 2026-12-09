@@ -11,11 +11,15 @@
 #include "hybrid_routed_expert_ffn_device_operation.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
+#include <span>
 #include <string>
+#include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -27,7 +31,10 @@
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
+#include <tt-metalium/experimental/sram_arena/sram_arena.hpp>
+
 #include "ttnn/operation.hpp"
+#include "ttnn/operations/experimental/quasar/deepseek_prefill/moe_fused_swiglu/device/moe_fused_swiglu_device_operation.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn::unified {
@@ -1853,9 +1860,37 @@ namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_route
 
 namespace {
 
+using namespace tt::tt_metal;
+using ttnn::device_operation::ProgramArtifacts;
+namespace fused = ::ttnn::operations::experimental::quasar::deepseek_prefill::moe_fused_swiglu;
+
+const KernelSpecName kReader{"reader"};
+const KernelSpecName kWriter{"writer"};
+
+constexpr const char* kKernelRoot =
+    "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/hybrid_routed_expert_ffn/device/kernels/";
+const tt::tt_metal::experimental::SRAMArenaParamName kArena{"arena"};
+const SemaphoreSpecName kBarrier{"hyb_barrier"};
+// Both implementations name these alike; the fused ones are bound as fused_<name>, which the merged kernels map back
+// for the fused body (kernels/hybrid_reader.cpp, kernels/hybrid_compute.cpp).
+constexpr std::array<std::string_view, 3> kFusedRenamedDfbs = {"gate_bias", "up_bias", "down_bias"};
+// The fused pass's per-expert weight and bias sequences and the unified pass's sequence over the same tensors. The
+// merged kernels read the unified one in both bodies (kernels/hybrid_reader.cpp, kernels/hybrid_writer.cpp), so each
+// address takes one runtime arg.
+constexpr std::array<std::pair<std::string_view, std::string_view>, 6> kSharedSequences = {{
+    {"w_gates", "gate_projs"},
+    {"w_ups", "up_projs"},
+    {"w_downs", "down_projs"},
+    {"gate_biases", "gate_biases"},
+    {"up_biases", "up_biases"},
+    {"down_biases", "down_biases"},
+}};
+
+bool fused_pass_runs(const HybridRoutedExpertFfnParams& op) { return op.hybrid_token_threshold > 0; }
+
 unified::UnifiedRoutedExpertFfnParams unified_attributes(const HybridRoutedExpertFfnParams& op) {
-    // Every expert runs on the unified half, so the band is left wide open -- that keeps the program identical
-    // to what the unified op alone would build, which is what the port is graded against.
+    // The unified pass owns every expert above the threshold. With no threshold the fused pass does not run, so the
+    // band is left wide open -- that keeps the program identical to what the unified op alone would build.
     return unified::UnifiedRoutedExpertFfnParams{
         .m_tiles = op.m_tiles,
         .experts_per_chip = op.experts_per_chip,
@@ -1863,8 +1898,9 @@ unified::UnifiedRoutedExpertFfnParams unified_attributes(const HybridRoutedExper
         .activation = op.activation,
         .fuse_bias = op.fuse_bias,
         .compute_kernel_config = op.compute_kernel_config,
-        .min_active_tokens = 0,
+        .min_active_tokens = fused_pass_runs(op) ? op.hybrid_token_threshold + 1 : 0,
         .max_active_tokens = std::numeric_limits<uint32_t>::max(),
+        // The two passes are ordered in time, not split in space, so both take the same rectangle.
         .grid_x = kGridX,
         .grid_y = kGridY,
         .origin_y = kOriginY,
@@ -1891,15 +1927,546 @@ unified::UnifiedRoutedExpertFfnInputs unified_inputs(const HybridRoutedExpertFfn
     };
 }
 
+// The fused pass rejects packer L1 accumulation, an fp32 dst accumulator and full sync outright, so it is handed the
+// caller's fidelity and approx mode with those three cleared.
+std::optional<ttnn::DeviceComputeKernelConfig> fused_compute_config(
+    const std::optional<ttnn::DeviceComputeKernelConfig>& caller) {
+    if (!caller.has_value()) {
+        return std::nullopt;
+    }
+    ttnn::DeviceComputeKernelConfig cleared = *caller;
+    cleared.fp32_dest_acc_en = false;
+    cleared.packer_l1_acc = false;
+    cleared.dst_full_sync_en = false;
+    return cleared;
+}
+
+fused::OperationArguments fused_attributes(
+    const HybridRoutedExpertFfnParams& op, const HybridRoutedExpertFfnInputs& t) {
+    return fused::OperationArguments{
+        .experts_per_chip = op.experts_per_chip,
+        .m_tiles = op.m_tiles,
+        .grid_x = kGridX,
+        .grid_y = kGridY,
+        .origin_y = kOriginY,
+        // x is the shared dispatched buffer, so each expert's rows start at its region offset.
+        .read_x_at_offset = true,
+        // The fused pass owns the low band: every expert at or below the threshold.
+        .min_active_tokens = 0,
+        .max_active_tokens = op.hybrid_token_threshold,
+        .activation = op.activation,
+        .fuse_bias = op.fuse_bias,
+        .output_dtype = t.output.dtype(),
+        .output_memory_config = t.output.memory_config(),
+        .compute_kernel_config = fused_compute_config(op.compute_kernel_config),
+    };
+}
+
+fused::TensorArguments fused_inputs(const HybridRoutedExpertFfnInputs& t) {
+    return fused::TensorArguments{
+        .activations = t.x,
+        .w_gates = t.gate_projs,
+        .w_ups = t.up_projs,
+        .w_downs = t.down_projs,
+        .gate_biases = t.gate_biases,
+        .up_biases = t.up_biases,
+        .down_biases = t.down_biases,
+        .counts = t.counts,
+        .global_expert_idx_table = t.global_expert_idx_table,
+        .optional_output = t.output,
+        .expert_region_offsets = t.expert_region_offsets,
+    };
+}
+
+// The fused pass's own TensorParameters, under the names moe_fused_swiglu's factory gives them; its weights and biases
+// are the unified pass's (share_fused_sequences). A cache hit rebinds them from here; the miss checks this against
+// the merged program's run args, so the two cannot drift apart.
+void add_fused_tensor_args(ProgramRunArgs& run_args, const HybridRoutedExpertFfnInputs& t) {
+    run_args.tensor_args.emplace(TensorParamName{"idx"}, t.global_expert_idx_table.mesh_tensor());
+    run_args.tensor_args.emplace(TensorParamName{"output"}, t.output.mesh_tensor());
+}
+
+// Drops the fused pass's weight and bias sequences, their bindings and their parameters: the merged kernels read the
+// unified pass's sequences over the same tensors instead (kSharedSequences).
+void share_fused_sequences(ProgramArtifacts& fused_pass, const ProgramSpec& unified_spec) {
+    const auto parameter_spec = [](const ProgramSpec& spec, const TensorParamName& name) -> const auto& {
+        const auto it = std::find_if(spec.tensor_parameters.begin(), spec.tensor_parameters.end(), [&](const auto& p) {
+            return p.unique_id == name;
+        });
+        TT_FATAL(it != spec.tensor_parameters.end(), "hybrid routed expert: no tensor parameter '{}'", name);
+        return it->spec;
+    };
+    const auto bound_parameter = [](const KernelSpec& kernel, const std::string& accessor) {
+        const auto it = std::find_if(kernel.tensor_bindings.begin(), kernel.tensor_bindings.end(), [&](const auto& b) {
+            return b.accessor_name == accessor;
+        });
+        TT_FATAL(it != kernel.tensor_bindings.end(), "hybrid routed expert: no tensor binding '{}'", accessor);
+        return it->tensor_parameter_name;
+    };
+    for (auto& kernel : fused_pass.spec.kernels) {
+        auto& sequences = kernel.advanced_options.tensor_binding_sequences;
+        if (sequences.empty()) {
+            continue;
+        }
+        const auto& unified_kernel =
+            *std::find_if(unified_spec.kernels.begin(), unified_spec.kernels.end(), [&](const auto& k) {
+                return k.unique_id == kernel.unique_id;
+            });
+        for (const auto& sequence : sequences) {
+            const auto* const shared =
+                std::find_if(kSharedSequences.begin(), kSharedSequences.end(), [&](const auto& pair) {
+                    return pair.first == sequence.sequence_name;
+                });
+            TT_FATAL(
+                shared != kSharedSequences.end(), "hybrid routed expert: fused sequence '{}'", sequence.sequence_name);
+            const auto& unified_sequences = unified_kernel.advanced_options.tensor_binding_sequences;
+            const auto target = std::find_if(unified_sequences.begin(), unified_sequences.end(), [&](const auto& s) {
+                return s.sequence_name == shared->second;
+            });
+            TT_FATAL(
+                target != unified_sequences.end() && target->members.size() == sequence.members.size(),
+                "hybrid routed expert: kernel '{}' has no unified sequence '{}' to stand in for '{}'",
+                kernel.unique_id,
+                shared->second,
+                sequence.sequence_name);
+            for (size_t i = 0; i < sequence.members.size(); ++i) {
+                TT_FATAL(
+                    parameter_spec(fused_pass.spec, bound_parameter(kernel, sequence.members[i])) ==
+                        parameter_spec(unified_spec, bound_parameter(unified_kernel, target->members[i])),
+                    "hybrid routed expert: '{}' and '{}' differ at member {}",
+                    sequence.sequence_name,
+                    shared->second,
+                    i);
+            }
+            std::erase_if(kernel.tensor_bindings, [&](const auto& binding) {
+                return std::find(sequence.members.begin(), sequence.members.end(), binding.accessor_name) !=
+                       sequence.members.end();
+            });
+        }
+        sequences.clear();
+    }
+    std::erase_if(fused_pass.spec.tensor_parameters, [&](const auto& parameter) {
+        const bool bound =
+            std::any_of(fused_pass.spec.kernels.begin(), fused_pass.spec.kernels.end(), [&](const auto& k) {
+                return std::any_of(k.tensor_bindings.begin(), k.tensor_bindings.end(), [&](const auto& b) {
+                    return b.tensor_parameter_name == parameter.unique_id;
+                });
+            });
+        if (!bound) {
+            fused_pass.run_params.tensor_args.erase(parameter.unique_id);
+        }
+        return !bound;
+    });
+}
+
+template <typename Name>
+void rename(Name& name, std::span<const std::string_view> names) {
+    if (std::find(names.begin(), names.end(), std::string_view{*name}) != names.end()) {
+        name = Name{"fused_" + *name};
+    }
+}
+
+void rename_fused_bindings(ProgramArtifacts& fused_pass) {
+    for (auto& dfb : fused_pass.spec.dataflow_buffers) {
+        rename(dfb.unique_id, kFusedRenamedDfbs);
+        for (auto& alias : dfb.advanced_options.alias_with) {
+            rename(alias, kFusedRenamedDfbs);
+        }
+    }
+    for (auto& kernel : fused_pass.spec.kernels) {
+        for (auto& binding : kernel.dfb_bindings) {
+            rename(binding.dfb_spec_name, kFusedRenamedDfbs);
+            if (std::find(kFusedRenamedDfbs.begin(), kFusedRenamedDfbs.end(), binding.accessor_name) !=
+                kFusedRenamedDfbs.end()) {
+                binding.accessor_name = "fused_" + binding.accessor_name;
+            }
+        }
+        if (auto* compute = std::get_if<ComputeHardwareConfig>(&kernel.hw_config)) {
+            ComputeHardwareConfig::ComputeUnpackModes renamed;
+            for (const auto& [name, mode] : compute->unpack_modes) {
+                DFBSpecName key = name;
+                rename(key, kFusedRenamedDfbs);
+                renamed.emplace(std::move(key), mode);
+            }
+            compute->unpack_modes = std::move(renamed);
+        }
+    }
+    for (auto& override_ : fused_pass.run_params.dfb_run_overrides) {
+        rename(override_.dfb, kFusedRenamedDfbs);
+    }
+}
+
+// Lays one pass's DFBs and scratchpads out from the arena's base, one after another. The passes never run at once,
+// so each is laid out independently and the program's L1 cost is the larger pass, not the sum.
+void place_in_arena(ProgramSpec& pass, uint32_t alignment, uint32_t arena_size, std::string_view pass_name) {
+    uint32_t end = 0;
+    std::unordered_map<std::string, uint32_t> placed;
+    for (auto& dfb : pass.dataflow_buffers) {
+        // Aliased DFBs share their memory, so a group takes the place its first member got.
+        std::optional<uint32_t> offset;
+        for (const auto& alias : dfb.advanced_options.alias_with) {
+            if (auto it = placed.find(*alias); it != placed.end()) {
+                offset = it->second;
+                break;
+            }
+        }
+        if (!offset.has_value()) {
+            offset = end;
+            end = tt::round_up(end + dfb.entry_size * dfb.num_entries, alignment);
+        }
+        placed.emplace(*dfb.unique_id, *offset);
+        dfb.advanced_options.allocation_override =
+            tt::tt_metal::experimental::SRAMArenaAllocation{.arena = kArena, .offset = *offset};
+    }
+    for (auto& scratchpad : pass.scratchpads) {
+        scratchpad.advanced_options.allocation_override =
+            tt::tt_metal::experimental::SRAMArenaAllocation{.arena = kArena, .offset = end};
+        end = tt::round_up(end + scratchpad.size_per_node, alignment);
+    }
+    TT_FATAL(
+        end <= arena_size,
+        "hybrid routed expert: the {} pass needs {} B of L1 a core, the arena holds {} B",
+        pass_name,
+        end,
+        arena_size);
+}
+
+template <typename T, typename Key>
+void append_disjoint(Group<T>& into, const Group<T>& from, Key key, std::string_view what) {
+    for (const auto& item : from) {
+        TT_FATAL(
+            std::none_of(into.begin(), into.end(), [&](const T& existing) { return key(existing) == key(item); }),
+            "hybrid routed expert: both passes declare {} '{}'",
+            what,
+            key(item));
+        into.push_back(item);
+    }
+}
+
+template <typename Map>
+void merge_table(Map& into, const Map& from, std::string_view what, std::string_view kernel) {
+    for (const auto& [key, value] : from) {
+        auto [it, inserted] = into.emplace(key, value);
+        TT_FATAL(
+            inserted || it->second == value,
+            "hybrid routed expert: kernel '{}' gets two values of {} '{}'",
+            kernel,
+            what,
+            key);
+    }
+}
+
+// One merged kernel from the two passes' kernels for the same processor. The unified pass's spec is the base; the
+// fused pass's bindings and args join it under their own names, and the host-side choices both bodies compile
+// against must agree. The fused pass's semaphores are the unified pass's (kernels/hybrid_fused_semaphores.hpp: a core
+// has 16 and each pass uses 13), so a kernel that binds any binds all of the unified pass's.
+KernelSpec merge_kernel(
+    KernelSpec merged,
+    const KernelSpec& fused_kernel,
+    const Group<SemaphoreSpec>& unified_semaphores,
+    std::string_view source) {
+    const std::string name = *merged.unique_id;
+    merged.source = std::filesystem::path(std::string(kKernelRoot) + std::string(source));
+    TT_FATAL(merged.num_threads == fused_kernel.num_threads, "hybrid routed expert: '{}' thread counts differ", name);
+    // A kernel binds its internal DFBs as both producer and consumer under one name, so a collision is one the
+    // unified pass's kernel already has.
+    const auto unified_dfb_bindings = merged.dfb_bindings;
+    for (const auto& binding : fused_kernel.dfb_bindings) {
+        TT_FATAL(
+            std::none_of(
+                unified_dfb_bindings.begin(),
+                unified_dfb_bindings.end(),
+                [&](const auto& b) { return b.accessor_name == binding.accessor_name; }),
+            "hybrid routed expert: both passes' '{}' kernels bind DFB accessor '{}'",
+            name,
+            binding.accessor_name);
+        merged.dfb_bindings.push_back(binding);
+    }
+    append_disjoint(
+        merged.scratchpad_bindings,
+        fused_kernel.scratchpad_bindings,
+        [](const auto& b) { return b.accessor_name; },
+        "scratchpad accessor");
+    if (!fused_kernel.semaphore_bindings.empty()) {
+        for (const auto& semaphore : unified_semaphores) {
+            if (std::none_of(merged.semaphore_bindings.begin(), merged.semaphore_bindings.end(), [&](const auto& b) {
+                    return b.semaphore_spec_name == semaphore.unique_id;
+                })) {
+                merged.semaphore_bindings.push_back(SemaphoreBinding{
+                    .semaphore_spec_name = semaphore.unique_id, .accessor_name = *semaphore.unique_id});
+            }
+        }
+    }
+    // x, counts and start are the same tensors under the same names in both passes; one binding serves both.
+    for (const auto& binding : fused_kernel.tensor_bindings) {
+        const auto same_accessor =
+            std::find_if(merged.tensor_bindings.begin(), merged.tensor_bindings.end(), [&](const auto& b) {
+                return b.accessor_name == binding.accessor_name;
+            });
+        if (same_accessor == merged.tensor_bindings.end()) {
+            merged.tensor_bindings.push_back(binding);
+            continue;
+        }
+        TT_FATAL(
+            same_accessor->tensor_parameter_name == binding.tensor_parameter_name,
+            "hybrid routed expert: kernel '{}' binds tensor accessor '{}' to two parameters",
+            name,
+            binding.accessor_name);
+    }
+    append_disjoint(
+        merged.advanced_options.tensor_binding_sequences,
+        fused_kernel.advanced_options.tensor_binding_sequences,
+        [](const auto& s) { return s.sequence_name; },
+        "tensor binding sequence");
+    merge_table(merged.compile_time_args, fused_kernel.compile_time_args, "compile-time arg", name);
+    merge_table(merged.compile_time_array_args, fused_kernel.compile_time_array_args, "compile-time array arg", name);
+    merge_table(merged.compiler_options.defines, fused_kernel.compiler_options.defines, "define", name);
+    for (const auto& path : fused_kernel.compiler_options.include_paths) {
+        if (std::find(
+                merged.compiler_options.include_paths.begin(), merged.compiler_options.include_paths.end(), path) ==
+            merged.compiler_options.include_paths.end()) {
+            merged.compiler_options.include_paths.push_back(path);
+        }
+    }
+    merged.compiler_options.opt_level =
+        std::max(merged.compiler_options.opt_level, fused_kernel.compiler_options.opt_level);
+    auto& schema = merged.runtime_arg_schema;
+    const auto& fused_schema = fused_kernel.runtime_arg_schema;
+    auto identity = [](const std::string& s) { return s; };
+    auto decl_name = [](const auto& d) { return d.name; };
+    append_disjoint(schema.runtime_arg_names, fused_schema.runtime_arg_names, identity, "runtime arg");
+    append_disjoint(
+        schema.common_runtime_arg_names, fused_schema.common_runtime_arg_names, identity, "common runtime arg");
+    append_disjoint(schema.runtime_array_args, fused_schema.runtime_array_args, decl_name, "runtime array arg");
+    append_disjoint(
+        schema.common_runtime_array_args,
+        fused_schema.common_runtime_array_args,
+        decl_name,
+        "common runtime array arg");
+    TT_FATAL(
+        merged.advanced_options.compile_time_varargs.empty() &&
+            fused_kernel.advanced_options.compile_time_varargs.empty(),
+        "hybrid routed expert: kernel '{}' takes compile-time varargs, which two passes cannot share",
+        name);
+
+    if (auto* compute = std::get_if<ComputeHardwareConfig>(&merged.hw_config)) {
+        const auto& other = std::get<ComputeHardwareConfig>(fused_kernel.hw_config);
+        // One binary gets one processor configuration. Where the passes disagree the merge has to choose, and a
+        // wrong choice is wrong numbers with no error, so everything but the pack precision must already agree.
+        TT_FATAL(
+            compute->fpu_math_fidelity == other.fpu_math_fidelity &&
+                compute->sfpu_precision_mode == other.sfpu_precision_mode &&
+                compute->enable_32_bit_dest == other.enable_32_bit_dest &&
+                compute->double_buffer_dest == other.double_buffer_dest,
+            "hybrid routed expert: the two passes' compute configurations differ beyond the pack precision "
+            "(fidelity, SFPU precision, fp32 dest, DEST double-buffering must match)");
+        merge_table(compute->unpack_modes, other.unpack_modes, "unpack mode", name);
+        const auto precision = [](const ComputeHardwareConfig& c) {
+            return c.config_1xx.has_value() ? c.config_1xx->bfp_pack_precision_mode : Precision::Approximate;
+        };
+        if (precision(*compute) != precision(other)) {
+            // The binary takes the fused pass's packing, and the DFBs the unified pass packs keep the unified pass's.
+            TT_FATAL(precision(other) == Precision::Precise, "hybrid routed expert: unexpected pack precisions");
+            const Precision unified_precision = precision(*compute);
+            compute->config_1xx = other.config_1xx;
+            for (const auto& binding : merged.dfb_bindings) {
+                const bool unified_pass = std::none_of(
+                    fused_kernel.dfb_bindings.begin(), fused_kernel.dfb_bindings.end(), [&](const auto& b) {
+                        return b.accessor_name == binding.accessor_name;
+                    });
+                if (unified_pass && binding.endpoint_type == DFBEndpointType::PRODUCER) {
+                    merged.advanced_options.bfp_pack_precision_overrides.emplace(
+                        binding.dfb_spec_name, unified_precision);
+                }
+            }
+        }
+    } else {
+        const auto& mine = std::get<DataMovementHardwareConfig>(merged.hw_config).config_1xx;
+        const auto& other = std::get<DataMovementHardwareConfig>(fused_kernel.hw_config).config_1xx;
+        TT_FATAL(
+            mine.has_value() && other.has_value() && mine->processor == other->processor && mine->noc == other->noc &&
+                mine->noc_mode == other->noc_mode,
+            "hybrid routed expert: the two passes put '{}' on different processors or NoCs",
+            name);
+    }
+    return merged;
+}
+
+KernelRunArgs merge_run_args(KernelRunArgs merged, const KernelRunArgs& fused_kernel) {
+    const std::string name = *merged.kernel;
+    merge_table(merged.runtime_arg_values, fused_kernel.runtime_arg_values, "runtime arg", name);
+    merge_table(merged.common_runtime_arg_values, fused_kernel.common_runtime_arg_values, "common runtime arg", name);
+    merge_table(merged.runtime_array_arg_values, fused_kernel.runtime_array_arg_values, "runtime array arg", name);
+    merge_table(
+        merged.common_runtime_array_arg_values,
+        fused_kernel.common_runtime_array_arg_values,
+        "common runtime array arg",
+        name);
+    return merged;
+}
+
+// The pass barrier's arguments (kernels/hybrid_pass_barrier.hpp): both data-movement kernels on every core arrive at
+// the master, whose reader releases the grid with one multicast.
+void add_barrier(ProgramSpec& spec, ProgramRunArgs& run_args, const distributed::MeshDevice& device) {
+    const CoreCoord first{0, kOriginY};
+    const CoreCoord last{kGridX - 1, kOriginY + kGridY - 1};
+    const auto first_noc = device.worker_core_from_logical_core(first);
+    const auto last_noc = device.worker_core_from_logical_core(last);
+    const uint32_t cores = kGridX * kGridY;
+    // Declared after every shared semaphore: the barrier zeroes ids [0, its own).
+    spec.semaphores.push_back(
+        SemaphoreSpec{.unique_id = kBarrier, .target_nodes = spec.semaphores.front().target_nodes});
+    for (auto& kernel : spec.kernels) {
+        if (kernel.is_compute_kernel()) {
+            continue;
+        }
+        kernel.semaphore_bindings.push_back(
+            SemaphoreBinding{.semaphore_spec_name = kBarrier, .accessor_name = "hyb_barrier"});
+        merge_table(
+            kernel.compile_time_args,
+            KernelSpec::CompileTimeArgs{
+                {"hyb_master_noc_x", static_cast<uint32_t>(first_noc.x)},
+                {"hyb_master_noc_y", static_cast<uint32_t>(first_noc.y)},
+                {"hyb_rect_x0", static_cast<uint32_t>(first_noc.x)},
+                {"hyb_rect_y0", static_cast<uint32_t>(first_noc.y)},
+                {"hyb_rect_x1", static_cast<uint32_t>(last_noc.x)},
+                {"hyb_rect_y1", static_cast<uint32_t>(last_noc.y)},
+                // Non-loopback multicast drops the sender's own copy.
+                {"hyb_num_receivers", cores - 1},
+                // Reader and writer both arrive on every core.
+                {"hyb_total_arrivals", 2 * cores},
+            },
+            "compile-time arg",
+            *kernel.unique_id);
+        kernel.runtime_arg_schema.runtime_arg_names.push_back("hyb_is_master");
+        auto& kernel_args =
+            *std::find_if(run_args.kernel_run_args.begin(), run_args.kernel_run_args.end(), [&](const auto& k) {
+                return k.kernel == kernel.unique_id;
+            });
+        for (uint32_t y = kOriginY; y < kOriginY + kGridY; ++y) {
+            for (uint32_t x = 0; x < kGridX; ++x) {
+                const bool master = x == first.x && y == first.y && kernel.unique_id == kReader;
+                kernel_args.runtime_arg_values["hyb_is_master"][NodeCoord{x, y}] = master ? 1u : 0u;
+            }
+        }
+    }
+}
+
+// The unified pass, then the fused pass, as ONE program on the same cores: a program holds one kernel per processor
+// per core, so each processor runs a merged kernel carrying both bodies, and both passes' DFBs are laid over one
+// arena because neither pass fits beside the other.
+ProgramArtifacts merge_passes(
+    ProgramArtifacts unified_pass, ProgramArtifacts fused_pass, const distributed::MeshDevice& device) {
+    rename_fused_bindings(fused_pass);
+    const uint32_t arena_size = hybrid_l1_arena_bytes(device);
+    const uint32_t alignment = device.allocator()->get_alignment(BufferType::L1);
+    place_in_arena(unified_pass.spec, alignment, arena_size, "unified");
+    place_in_arena(fused_pass.spec, alignment, arena_size, "fused");
+
+    ProgramSpec& spec = unified_pass.spec;
+    const ProgramSpec& other = fused_pass.spec;
+    spec.name = "hybrid_routed_expert_ffn";
+    TT_FATAL(
+        spec.work_units.size() == 1 && other.work_units.size() == 1 &&
+            spec.work_units.front().target_nodes == other.work_units.front().target_nodes,
+        "hybrid routed expert: the two passes must run on the same cores");
+    TT_FATAL(
+        other.semaphores.size() <= spec.semaphores.size(),
+        "hybrid routed expert: the fused pass has more semaphores ({}) than the unified pass ({}) to share",
+        other.semaphores.size(),
+        spec.semaphores.size());
+
+    for (auto& kernel : spec.kernels) {
+        const auto& fused_kernel = *std::find_if(
+            other.kernels.begin(), other.kernels.end(), [&](const auto& k) { return k.unique_id == kernel.unique_id; });
+        const char* source = kernel.unique_id == kReader   ? "hybrid_reader.cpp"
+                             : kernel.unique_id == kWriter ? "hybrid_writer.cpp"
+                                                           : "hybrid_compute.cpp";
+        kernel = merge_kernel(std::move(kernel), fused_kernel, spec.semaphores, source);
+    }
+    append_disjoint(spec.dataflow_buffers, other.dataflow_buffers, [](const auto& d) { return *d.unique_id; }, "DFB");
+    append_disjoint(spec.scratchpads, other.scratchpads, [](const auto& s) { return *s.unique_id; }, "scratchpad");
+    for (const auto& parameter : other.tensor_parameters) {
+        const auto same =
+            std::find_if(spec.tensor_parameters.begin(), spec.tensor_parameters.end(), [&](const auto& p) {
+                return p.unique_id == parameter.unique_id;
+            });
+        if (same == spec.tensor_parameters.end()) {
+            spec.tensor_parameters.push_back(parameter);
+        } else {
+            TT_FATAL(
+                same->spec == parameter.spec, "hybrid routed expert: two specs for tensor '{}'", parameter.unique_id);
+        }
+    }
+    spec.advanced_options.sram_arena_parameters.push_back(tt::tt_metal::experimental::SRAMArenaParameter{
+        .unique_id = kArena,
+        .properties = tt::tt_metal::experimental::LockstepSRAMArenaProperties{.per_bank_size = arena_size}});
+
+    ProgramRunArgs& run_args = unified_pass.run_params;
+    for (auto& kernel_args : run_args.kernel_run_args) {
+        const auto& fused_args = *std::find_if(
+            fused_pass.run_params.kernel_run_args.begin(),
+            fused_pass.run_params.kernel_run_args.end(),
+            [&](const auto& k) { return k.kernel == kernel_args.kernel; });
+        kernel_args = merge_run_args(std::move(kernel_args), fused_args);
+    }
+    for (const auto& [name, tensor] : fused_pass.run_params.tensor_args) {
+        run_args.tensor_args.emplace(name, tensor);
+    }
+    append_disjoint(
+        run_args.dfb_run_overrides,
+        fused_pass.run_params.dfb_run_overrides,
+        [](const auto& o) { return *o.dfb; },
+        "DFB override");
+    add_barrier(spec, run_args, device);
+    return unified_pass;
+}
+
 }  // namespace
+
+// The L1 the arena reserves on every worker core: everything above the allocator base. The fused pass sizes its
+// blocking against the same ceiling when it runs alone, so the merge leaves every shape servable that either
+// implementation serves alone.
+uint32_t hybrid_l1_arena_bytes(const tt::tt_metal::distributed::MeshDevice& device) {
+    const uint32_t base = device.allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    TT_FATAL(device.l1_size_per_core() > base, "unexpected L1 geometry: l1_size_per_core <= allocator base");
+    const uint32_t alignment = device.allocator()->get_alignment(tt::tt_metal::BufferType::L1);
+    return (static_cast<uint32_t>(device.l1_size_per_core()) - base) / alignment * alignment;
+}
 
 void validate_arguments(const HybridRoutedExpertFfnParams& op, const HybridRoutedExpertFfnInputs& t) {
     unified::validate(unified_attributes(op), unified_inputs(t));
+    if (fused_pass_runs(op)) {
+        fused::MoeFusedSwiGluDeviceOperation::validate_on_program_cache_miss(fused_attributes(op, t), fused_inputs(t));
+        TT_FATAL(op.l1_arena != nullptr, "hybrid routed expert: the fused pass needs the L1 arena");
+        TT_FATAL(
+            t.output.buffer() != t.x.buffer(),
+            "hybrid routed expert: the fused pass needs an output distinct from dispatched_buffer");
+    }
 }
 
 ttnn::device_operation::ProgramArtifacts HybridSoloProgramFactory::create_program_artifacts(
     const HybridRoutedExpertFfnParams& op, const HybridRoutedExpertFfnInputs& t, ttnn::Tensor& output) {
-    return unified::create_program_artifacts(unified_attributes(op), unified_inputs(t), output);
+    auto unified_pass = unified::create_program_artifacts(unified_attributes(op), unified_inputs(t), output);
+    if (!fused_pass_runs(op)) {
+        return unified_pass;
+    }
+    auto fused_pass =
+        fused::MoeFusedSwiGluProgramFactory::create_program_artifacts(fused_attributes(op, t), fused_inputs(t), output);
+    share_fused_sequences(fused_pass, unified_pass.spec);
+    // A cache hit rebinds the tensors through override_runtime_arguments, so it must name every one this binds.
+    ProgramRunArgs rebound;
+    unified::add_tensor_args(rebound, t, output, op.fuse_bias);
+    add_fused_tensor_args(rebound, t);
+    TT_FATAL(
+        std::all_of(
+            fused_pass.run_params.tensor_args.begin(),
+            fused_pass.run_params.tensor_args.end(),
+            [&](const auto& arg) { return rebound.tensor_args.contains(arg.first); }),
+        "hybrid routed expert: add_fused_tensor_args no longer names every moe_fused_swiglu tensor parameter");
+    auto merged = merge_passes(std::move(unified_pass), std::move(fused_pass), *t.x.device());
+    merged.run_params.advanced_options.sram_arena_args.emplace(kArena, std::cref(*op.l1_arena));
+    return merged;
 }
 
 tt::tt_metal::ProgramRunArgs HybridSoloProgramFactory::override_runtime_arguments(
@@ -1907,10 +2474,14 @@ tt::tt_metal::ProgramRunArgs HybridSoloProgramFactory::override_runtime_argument
     const HybridRoutedExpertFfnInputs& t,
     ttnn::Tensor& output,
     const std::optional<ttnn::MeshCoordinate>&) {
-    // Per-core args depend only on hashed attributes. The tensor bindings are the values that
-    // change between two calls of the same spec.
+    // Per-core args depend only on hashed attributes. The tensor bindings, and the arena, are the values that change
+    // between two calls of the same spec.
     tt::tt_metal::ProgramRunArgs run_args;
     unified::add_tensor_args(run_args, t, output, op.fuse_bias);
+    if (fused_pass_runs(op)) {
+        add_fused_tensor_args(run_args, t);
+        run_args.advanced_options.sram_arena_args.emplace(kArena, std::cref(*op.l1_arena));
+    }
     return run_args;
 }
 

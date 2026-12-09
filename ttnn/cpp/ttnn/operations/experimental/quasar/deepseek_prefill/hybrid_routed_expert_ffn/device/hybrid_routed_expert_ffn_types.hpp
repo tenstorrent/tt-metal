@@ -18,6 +18,7 @@
 #include <tuple>
 #include <vector>
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/sram_arena/sram_arena.hpp>
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/unified_routed_expert_ffn/device/unified_routed_expert_ffn_types.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -190,13 +191,32 @@ struct HybridRoutedExpertFfnParams {
     RoutedExpertActivation activation = RoutedExpertActivation::Silu;
     bool fuse_bias = false;
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config;
+    // The model's measured split, applied per expert against the device-resident token counts: at or below it an
+    // expert runs on moe_fused_swiglu, above it on the unified implementation. Zero leaves every expert on the
+    // unified one.
+    uint32_t hybrid_token_threshold = 0;
+    // Per call, not part of the program: the L1 both passes' DFBs are laid over when the fused pass runs. Its size is
+    // the device's, so a cache hit is handed an arena of the same shape.
+    const tt::tt_metal::experimental::SRAMArena* l1_arena = nullptr;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
-        "m_tiles", "experts_per_chip", "x_is_row_major", "activation", "fuse_bias", "compute_kernel_config");
+        "m_tiles",
+        "experts_per_chip",
+        "x_is_row_major",
+        "activation",
+        "fuse_bias",
+        "compute_kernel_config",
+        "hybrid_token_threshold");
 
     auto attribute_values() const {
         return std::forward_as_tuple(
-            m_tiles, experts_per_chip, x_is_row_major, activation, fuse_bias, compute_kernel_config);
+            m_tiles,
+            experts_per_chip,
+            x_is_row_major,
+            activation,
+            fuse_bias,
+            compute_kernel_config,
+            hybrid_token_threshold);
     }
 };
 

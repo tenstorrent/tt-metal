@@ -20,7 +20,10 @@ void HybridRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
 }
 
 void HybridRoutedExpertFfnDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t&, const tensor_args_t& t) {
+    const operation_attributes_t& op, const tensor_args_t& t) {
+    TT_FATAL(
+        op.hybrid_token_threshold == 0 || op.l1_arena != nullptr,
+        "hybrid routed expert: the fused pass needs the L1 arena");
     // A hit has the specs and attributes the miss validated, since they make up the cache key, and the device's
     // arch, grid and allocator base are the same device's. What a hit can still change is which buffers it is handed:
     // re-check only that, not the full validation, whose cost is host time on every eager call.

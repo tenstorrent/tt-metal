@@ -14,6 +14,9 @@
 
 namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn {
 
+// The per-core size of the L1 arena both passes' DFBs are laid over when the fused pass runs.
+uint32_t hybrid_l1_arena_bytes(const tt::tt_metal::distributed::MeshDevice& device);
+
 // Everything the op rejects, checked before anything is placed: the unified half validates what it
 // will actually be handed.
 void validate_arguments(const HybridRoutedExpertFfnParams& op, const HybridRoutedExpertFfnInputs& t);
