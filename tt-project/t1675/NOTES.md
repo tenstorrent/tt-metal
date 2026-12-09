@@ -1,0 +1,66 @@
+# Task 1675 notes (Flash 10 s text: one forward per op group, ours beside the author's, three largest open cuts)
+
+Run 6434 started 18:28 EST 12-09. Files: FB = private/flash-cuts/FLASH-BEYOND.txt, FC = FLASH-CUTS-1606.txt,
+Z = ZONES-1637.txt, R7 = ROW7-DESIGN-1643.md, RD = tt-project/t1672/READ-1672.txt, RV = t1652/REVIEW-OPEN-POINTS.md.
+Lane T = /mnt/raid/smarton/fasth3-d30u08 (lock yyz2-d30u08).
+
+## Step 1, records (done 18:45 EST; digests of three read-only subagents)
+
+Measured per op group at 73,728 rows, ms a forward (task 1637, ops CSV of the streaming profiler, yyz2-c21u08,
+tip e6b750851e27, 47 blocks, load 30.8; Z:8-25): attention op 1380.6 (47 calls, kernel phases not split), ff1 198.6,
+ff2 90.4, to_qkv 149.0, to_out 94.7, norms 47.8 (188 + norm_out), scale/shift/gate 16.9, heads split/join 16.2,
+in and out 18.3; sum 2012.4; device gaps 4.9; host outside 1.7; profiled forward 2019.0; unprofiled 2037.6 from
+ANOTHER job at load 40 (so the profiler's cost was never measured: reviewer of run 6249).
+Inside the attention kernel at 73,728: no profile. Estimate scaled from task 1491 (blx04, 77,824 rows, older head;
+FB:67-74): Q.K 465, attn x V + accumulate 452, exp/sum 104, rescale 97, max 94, wait for K 48, idle 39, other 25 = 1325.
+A/Bs at 73,728: skip the max pass 137.3 ms a forward (task 1643, 126-130 at low load; R7:11-17); constant shift
+20-27 ms (task 1652; RV:43-47). Movement between chips: never split from the matmuls (Z:37-49, FB:62-65); only the
+epilogue's 3 all-gathers, 10.87 ms (Z:27-34).
+
+Earlier A/Bs (saving; picture rule): LoFi attention all six forwards 345 ms a forward = 2.06 s a clip, miss 3 of 3
+(1491); lazy rescale 25 ms, flicker 2.0x/2.9x (1511); float32 one-slot 4 ms (1619); ff1 LoFi 38 ms, to_qkv LoFi 32 ms,
+picture not read (1620); to_out row-parallel 14-15 ms, miss (1498); factored weights both layers 0.54 s text (1634),
+to_qkv only 0.09-0.15 s text, luma miss (1669); balanced pins first+last 0.48 s landed, text 0.35 s misses flicker,
+pulse, luma (1633; FB:120-125); Sol-Attn tau 1.0 2.98 s, tau 1.25 2.52 s, flicker miss 3 of 3 (1581); text rung
+73,728 0.39 s landed (1574); decode overlap 32 0.17 s miss (1620); softmax shift 0.12-0.16 s a clip, text misses on
+seeds 42 43 45 46, closed (1652).
+
+Open cuts in the records: 4 forwards (clip 10.62 s, FB:230; misses pulse, luma 2.1-2.6 grey, last frame; with the
+user); one low-res first forward on text 13.99 -> 12.81 s measured, head dip 2.4-3.4 grey over frames 1-8 (FB:230-233;
+with the user); Sol sparse 2.5-3.0 s measured, flicker miss, waits on the user; LoFi on one forward 0.35 s each, risk
+high; Sol-H3-VAE decode 0.7-0.9 s estimate, waits on the user; route D (1673, running) 0 to 137.3 ms a forward, at
+most 0.82 s, no picture risk (exact), ends under 50 ms; softmax shift repair 31-49 ms a forward, closed; K-wait relay
+0.1-0.2 s estimate, never built; bf8 K/V up to 0.2 s; row-7 routes B and C 120-133 ms a forward with picture risk.
+Floor (task 1629, FB:11-13, 213-223), likely / best: attention kernel 7.9 / 7.7, linears norms rest 3.7 / 2.9,
+decode 1.25 / 0.9, encoders set-up rest 0.34 / 0.19 = 13.2 / 11.7 s; 6.5 s / 4.9 s short of 8.0.
+
+Task 1672 newest (quiet repetition n4, loads 6.20 ours / 4.60 his; RD:20-31): clip 14.122 / 14.468 s; six forwards
+12.349 / 12.249; steady forward his ahead 16.6 ms; text encode 0.202 / 0.159; set-up 0.115 / 0.205; audio decode
+0.057 / 0.433; video decode 1.383 / 1.405. Loaded n2: 2061.2 / 2031.1 ms; n3: 2063.2 / 2049.5.
+Trees on the lane: ours source T/tree-f45ee407c95d on build T/build-a29b7b89691c (the Tracy build 1637's profiler
+used), caches T/cache/jit, T/cache/dit. His source T/t1672/tree-4bf18ea1f153 on T/t1672/main-87a83b29395d (HIS
+prebuilt main, not ours), caches T/t1672/jit, T/t1672/dit, needs T/t1672/CACHE-OK. Python T/venv/bin/python -m pytest,
+drivers in T/t1672/in/ (drive_ours1672.py, drive_his1672.py), env in tt-project/t1672/abjob1672.sh:112-136.
+Ours runs bucketed (MINIMAX_H3_DYNAMIC_LENGTH=0), no pins, traced audio; his dynamic length, balanced pins, eager audio.
+
+Model card (FB:198-207, FC:162-169): steps 4 speed / 6 balanced / 8 quality (we serve 6); Euler, fixed grid, no CFG
+(same); shift 12 video / 3 audio (same per FC); low-rank weights kept factored (ours multiplied out); INT8 weights
+(ours bf16); attention exact dense (ours HiFi2 bf16 dense); VAE 256x256 tiles stock (ours same, overlap 64); no
+low-res stage or step cache (same); upscaler: not in records.
+
+## Step 4, code read of his forward against ours (done; subagent, git only)
+Same op sequence, neither 4x8 forward is traced, same host loop (sync per step and before each fused gather matmul).
+Differences (his / ours), sizes not in code: to_qkv fused all-gather matmul pin (4,6,16) not transposed, 11x10 grid,
+5 workers a link (agmm_config.py:125) / table (4,6,16) transposed by the M>N rule, 12x9 grid, 6 workers a link
+(utils/matmul.py:849); ff1 (4,3,16) not transposed / transposed; to_out (6,8,6) / (6,8,8); per-token modulation
+gathers minimal_matmul (8,1,6) / ttnn.matmul auto; AdaLN ttnn.embedding lookup / resident tables + step selector;
+ring SDPA same chunks (256,512) HiFi2, dynamic_local_n True / False; head split runtime_rows True / False; final
+all-gathers 4 workers a link / op default; his clones the time embedding each forward. Builds differ: merge base
+184ce8bd6b09 (11-30); 87a83b29395d is not an ancestor of ltx-rt. Ring SDPA kernels identical.
+Other stages: set-up: his projects all steps' AdaLN tables on the device each clip (fits 0.205 vs 0.115); audio: his
+dynamic path forces untraced audio (0.433 vs 0.057); text encode: his encoder runs at dynamic length (guess for
+0.159 vs 0.202). Profiler: ENABLE_TRACY defaults ON in both; his build's CMakeCache not yet checked.
+
+## Next step
+Rule file RULE-1675.md, then one profile chain on yyz2-d30u08 built from tt-project/t1637 (job1637.sh, drive1637.py,
+prof1637.py, split1637.py) and t1667's soak gate (job1667.sh:95-119).
