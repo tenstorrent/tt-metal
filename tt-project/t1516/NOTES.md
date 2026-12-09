@@ -319,3 +319,25 @@ Coordinator update: the driver of run 5699 submitted a pre-check about every 6 m
    the AUTOMOVE-FIRST line from tmp/t1516/submit-sacct.txt; 6 -> waiting on the probe again; 9 or 11 -> the node
    is marked for 24 h, tell Quad of chips that do not read, waiting on the probe; 14 -> `tt-project/exabox/submit.sh
    jobs`, settle by hand before any submit; 8 -> quote the job log's last 20 lines and first error line.
+
+## Run 5938 (task 1557; 21:08-21:2x EST 12-08): probe passed, the one-shot driver launched once
+- Probe of 21:07 EST: bh-glx-120-b04u08 reads idle (b05u08 still carries our bad mark of 12:21 EST 12-08).
+- Read before the launch (21:09 EST): no driver alive (process list), no `*.pending` in state/, state/end absent,
+  shared connection up, `ttp lock --probe exabox` free, worktree t1451 at 9ef37adb150f and clean, blx04's twins
+  present (/home/smarton/fasth3/data/t1422/out/srv/srv-ex4fl-10-{f4-eu,f3r1-2e}-s44.yuv, 376233984 bytes each).
+- 21:10 EST launched ONCE: `ttp detach wait1516 --idle-ok "waits on its own exabox run" -- bash
+  tt-project/t1516/wait1516.sh` (pid 2402599). Log tt-project/state/runs/5938/wait1516.log, rc .../wait1516.rc.
+  Never launch it a second time for this wake.
+
+### Next step (judging wake, standard tier, once
+`tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5938/wait1516.rc` passes)
+1. Read the tail of runs/5938/wait1516.log and wait1516.rc.
+2. rc 0: check tt-project/t1516/match.md (frames, sha256 per clip, both equal to blx04's twins; fix a node name left
+   from task 1451; no speed number from exabox goes in the answer), tp-commit it, a `ttp note` per Slurm job
+   (cluster, job id, node, start, end, purpose; from tt-project/exabox/JOBS.md), the AUTOMOVE-FIRST line from
+   tmp/t1516/submit-sacct.txt, ledger entries (7943, 8078, 8180, 8226, 8228-8231 and the driver's new ones).
+3. rc 6: waiting on probe-idle.sh again. rc 9 or 11: node marked 24 h (state/bad.<node>); read the fetched
+   pre-check log, tell Quad of chips that do not read (never reset), waiting on the probe.
+   rc 14: `tt-project/exabox/submit.sh jobs`, settle by hand before any submit. rc 8: quote the job log's last 20
+   lines and first error line. rc 3/4: the match's own (input missing / a sum differs): read
+   /home/smarton/fasth3/data/t1516/match/match.log.
