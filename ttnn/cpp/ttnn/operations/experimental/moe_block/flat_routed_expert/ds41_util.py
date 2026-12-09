@@ -11,7 +11,7 @@ from tests.ttnn.unit_tests.operations.experimental.moe_block.flat_routed_expert 
 )
 from tt_py_test_utils_common.moe_block_op_checks import PERF_RUNS, median_us, op_device_times
 
-MODEL = "dsv41_flash"
+MODEL = os.environ.get("DS_MODEL", "dsv41_flash")
 CHUNKS = [int(c) for c in os.environ.get("DS_CHUNKS", "2048,4096,8192,16384").split(",")]
 ROUTINGS = os.environ.get("DS_ROUTINGS", "uniform,zipf").split(",")
 ROWS = [int(r) for r in os.environ.get("DS_ROWS", "32,64,128,256").split(",")]

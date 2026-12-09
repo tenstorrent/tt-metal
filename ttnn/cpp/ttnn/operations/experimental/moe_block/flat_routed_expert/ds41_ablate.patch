@@ -1,0 +1,220 @@
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.cpp
+index 728b735dda5..470b9cb9e69 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.cpp
+@@ -349,8 +349,9 @@ FlatRoutedExpertPlan make_plan(
+     tt::tt_metal::distributed::MeshDevice& mesh_device,
+     const FlatRoutedExpertConfig& cfg,
+     uint32_t budget,
+-    uint32_t mt_max,
++    uint32_t mt_max_in,
+     uint32_t hbuf_max) {
++    const uint32_t mt_max = getenv("FLAT_MT_MAX") ? std::min<uint32_t>(mt_max_in, atoi(getenv("FLAT_MT_MAX"))) : mt_max_in;
+     auto* device = &mesh_device;
+     FlatRoutedExpertPlan p;
+     p.hidden = cfg.hidden;
+@@ -417,7 +418,8 @@ FlatRoutedExpertPlan make_plan(
+         grid.x > b_x0,
+         "flat_routed_expert: no column east of the east anchor and relay columns on a {}-wide grid",
+         grid.x);
+-    const uint32_t hb_max = std::min(nrows, Layout::kEastRows);
++    const uint32_t hb_max =
++        std::min(nrows, getenv("FLAT_EAST_ROWS") ? (uint32_t)atoi(getenv("FLAT_EAST_ROWS")) : Layout::kEastRows);
+     p.gate_up_rectangles = {
+         {Layout::kWestX0, Layout::kWestX1, row0, row1}, {Layout::kEastX0, Layout::kEastX1, row0, row0 + hb_max - 1}};
+     // even split: the 2 It weight tiles a K row ([gate | up] 16-column units) over at most 64 gate/up cores, the fewest
+@@ -429,7 +431,8 @@ FlatRoutedExpertPlan make_plan(
+     bool found = false;
+     const uint32_t tiles = 2 * p.intermediate_tiles, slots = p.dram_banks;
+     TT_FATAL(slots >= 1, "flat_routed_expert: no DRAM banks");
+-    for (uint32_t per = (tiles + kMaxGateUpCores - 1) / kMaxGateUpCores; per <= kMaxGateUpTilesPerCore && !found;
++    const uint32_t max_gu = getenv("FLAT_MAX_GU") ? (uint32_t)atoi(getenv("FLAT_MAX_GU")) : kMaxGateUpCores;
++    for (uint32_t per = (tiles + max_gu - 1) / max_gu; per <= kMaxGateUpTilesPerCore && !found;
+          ++per) {
+         if (tiles % per != 0 || (tiles / per) % slots != 0) {
+             continue;
+@@ -482,11 +485,11 @@ FlatRoutedExpertPlan make_plan(
+                                        : p.intermediate_tiles / p.gate_up_pairs_per_core;
+     // A split of fewer gate/up cores than the fixed rectangles' 64 (V4.1-Flash: 48), or units not exactly 64: shape the
+     // rectangles to the split, so the cores left over do down work
+-    const bool auto_shape =
+-        p.column_groups < kMaxGateUpCores || (p.units_per_core && p.column_groups != kMaxGateUpCores);
++    const bool auto_shape = p.column_groups != kMaxGateUpCores;
+     if (auto_shape) {  // rectangles of exactly the split's cores (aw columns x hA + bw columns x hB)
+-        const uint32_t aw_max = east0 - a_x0,
+-                       bw_cap = std::min<uint32_t>(Layout::kMaxEastWidth, uint32_t(grid.x) - b_x0);
++        const uint32_t aw_max = east0 - a_x0 + (getenv("FLAT_AW_EXTRA") ? (uint32_t)atoi(getenv("FLAT_AW_EXTRA")) : 0),
++                       be_extra = getenv("FLAT_BE_EXTRA") ? (uint32_t)atoi(getenv("FLAT_BE_EXTRA")) : 0u,
++                       bw_cap = std::min<uint32_t>(Layout::kMaxEastWidth, uint32_t(grid.x) - b_x0 + be_extra);
+         const uint32_t want = p.column_groups;
+         bool shaped = false;
+         int best = kNoCandidate;
+@@ -504,8 +507,8 @@ FlatRoutedExpertPlan make_plan(
+                         // west anchored against the east anchor column; east in p150 columns (shifted by E - 6 below)
+                         p.gate_up_rectangles = {
+                             {east0 - aw, east0 - 1, row0, row0 + ha - 1},
+-                            {b_x0 - (east0 - Layout::kP150EastAnchorColumn),
+-                             b_x0 - (east0 - Layout::kP150EastAnchorColumn) + bw - 1,
++                            {b_x0 - be_extra - (east0 - Layout::kP150EastAnchorColumn),
++                             b_x0 - be_extra - (east0 - Layout::kP150EastAnchorColumn) + bw - 1,
+                              row0,
+                              row0 + hb - 1}};
+                         shaped = true;
+@@ -515,6 +518,11 @@ FlatRoutedExpertPlan make_plan(
+         }
+         TT_FATAL(shaped, "flat_routed_expert: no rectangle pair of {} gate/up cores in {} rows", want, nrows);
+     }
++    if (getenv("FLAT_PLAN_LOG")) {
++        fprintf(stderr, "PLAN gu groups %u units %u pairs %u rects:", p.column_groups, p.units_per_core, p.gate_up_pairs_per_core);
++        for (auto& [x0, x1, y0, y1] : p.gate_up_rectangles) fprintf(stderr, " [%u-%u]x[%u-%u]", x0, x1, y0, y1);
++        fprintf(stderr, "\n");
++    }
+     std::tie(p.gate_up_dst_tiles, p.gate_up_row_passes) =
+         gu_dst((p.gate_up_weight_tiles_per_row + 1) / 2, p.hidden_tiles, p.x_ring_blocks, p.units_per_core != 0);
+     const uint32_t mt_cap = std::min(p.gate_up_dst_tiles / p.gate_up_weight_tiles_per_row, MT_MAX);
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
+index 3ea13776b0f..7244cc107a1 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
+@@ -37,7 +37,11 @@ using tt::tt_metal::CoreCoord;
+ using Options = std::map<std::string, uint32_t>;
+ using tt::constants::TILE_HEIGHT;
+ 
+-constexpr uint32_t XRD_BATCH = 2, DW_BATCH = 2;
++static uint32_t envu(const char* n, uint32_t d) {
++    const char* v = getenv(n);
++    return v ? (uint32_t)atoi(v) : d;
++}
++static const uint32_t XRD_BATCH = envu("FLAT_XRD_BATCH", 2), DW_BATCH = envu("FLAT_DW_BATCH", 2);
+ // semaphore ids (16 created in order on every role core)
+ constexpr uint32_t DATA = 4, HARR = 5, GO = 6, DONE = 7, GATH = 8, XARR = 9, SFREE = 10, HSFREE = 12, GATH1 = 14,
+                    GATH2 = 15;
+@@ -209,9 +213,9 @@ FlatProgramHandles add_flat_routed_expert_program(
+     // 1218.3 -> 1157 us (-5.1%), DSV4.1-Flash 8x4 5120 hot -12.1%, K3 8x4 5120 hot -2.8%, no case +0.3% or more;
+     // short experts (GLM-5.3 8x4 5120 uniform) stay at 3. The forwarder's transaction ids are 1 .. X_FWD_DEPTH; the
+     // weight reads' on the same RISC start at 8.
+-    constexpr uint32_t X_FWD_DEPTH = 6, X_FWD_SHALLOW = 3, X_FWD_DEEP_ROW_TILES = 6;
++    const uint32_t X_FWD_DEPTH = envu("FLAT_XF_DEPTH", 6), X_FWD_SHALLOW = envu("FLAT_XF_SHALLOW", 3), X_FWD_DEEP_ROW_TILES = envu("FLAT_XF_DEEP", 6);
+     // (8: kGateUpReadFirstTrid, kernels/gate_up_weight_read.hpp - a kernel header; the forwarder asserts it too)
+-    static_assert(X_FWD_DEPTH < 8, "the x forwarder's transaction ids 1 .. X_FWD_DEPTH stay below the weight reads'");
++    TT_FATAL(X_FWD_DEPTH < 8, "the x forwarder's transaction ids 1 .. X_FWD_DEPTH stay below the weight reads'");
+     log_info(
+         tt::LogOp,
+         "flat_routed_expert: x read once (helpers), unicast snakes: {} pieces a block, {} in flight for schedule "
+@@ -317,11 +321,12 @@ FlatProgramHandles add_flat_routed_expert_program(
+     // share it evenly (at 2, some cores of a bank got far more of it than others: GLM-5.3 4x4, 80 / 160 / 240 tokens
+     // an expert -3 to -5%) - else 2 (fewer experts a chip and the half-width units need the second read in flight: 1
+     // slowed them up to +7%).
+-    constexpr uint32_t kOneReadMinExperts = 16;
++    const uint32_t kOneReadMinExperts = envu("FLAT_ONEREAD_MIN", 16);
+     const uint32_t gu_rif =
+         E >= kOneReadMinExperts && !p.half_width_gate_up ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight;
+-    options["gate_up_reads_in_flight"] = gu_rif;
++    options["gate_up_reads_in_flight"] = envu("FLAT_GU_RIF", gu_rif);
+     options["gate_up_read_pieces"] = p.gate_up_block_pieces;
++    options["abl_gu"] = envu("FLAT_ABL_GU", 0);
+     options["gate_up_mailbox_sem"] = 0;
+     options["gate_up_grant_sem"] = GRANT;
+     options["gate_up_data_sem"] = DATA;
+@@ -331,7 +336,7 @@ FlatProgramHandles add_flat_routed_expert_program(
+     // (through the h buffers). Only for loads of 24+ blocks: shorter ones need the full prefetch. 0: no cap. (The
+     // reader lifts it early when its x ring holds fewer than K blocks: gate_up_core_reader.cpp.) On a P150, against no
+     // cap: GLM-5.3 4x4 10240 -1.4%, 8x4 10240 -1.6%, K2.7 -1.2%; GLM-5.3-Flash's 16-block loads +1.8% at 8.
+-    constexpr uint32_t kStartCapMinBlocks = 24, kStartCapSlots = 8;
++    const uint32_t kStartCapMinBlocks = envu("FLAT_CAP_MIN", 24), kStartCapSlots = envu("FLAT_CAP_SLOTS", 8);
+     options["gate_up_w_start"] = p.gate_up_k_blocks >= kStartCapMinBlocks ? kStartCapSlots : 0u;
+     // the h exchange: the gate/up cores' slices into the down chain heads' buffers (one gather semaphore a buffer), go
+     options["gate_up_core_count"] = ngu;
+@@ -362,7 +367,7 @@ FlatProgramHandles add_flat_routed_expert_program(
+     options["combine_report_arg"] = 0;
+     options["combine_handoff_arg"] = 0;
+     // h pieces per sub-block down the chains
+-    constexpr uint32_t H_PIECES = 32;
++    const uint32_t H_PIECES = envu("FLAT_H_PIECES", 32);
+ 
+     // ---- kernels + runtime args ----
+     // combine overlap (cfg.cmb_rt): a writer's own args end with its writer index (option combine_writer_index_arg),
+@@ -458,7 +463,7 @@ FlatProgramHandles add_flat_routed_expert_program(
+     // start up to the CBs every arena core shares (meta 6 / counts 7 at meta_off, past the largest role; the plan's
+     // margin kDownOutMarginBytes is kept), at most 2 MT (a virtual expert ahead: kYRowsAheadSubBlocks) and 8 (the
+     // writers' transaction ids 8..15: kYRowsMax)
+-    constexpr uint32_t kYRowsAheadSubBlocks = 2, kYRowsMax = 8;
++    const uint32_t kYRowsAheadSubBlocks = envu("FLAT_YAHEAD", 2), kYRowsMax = envu("FLAT_YMAX", 8);
+     auto yrm_rows = [&](uint32_t pw) {
+         const uint32_t room = p.schedule_page_offset - p.down_output_offset - kDownOutMarginBytes;
+         return std::min({room / (pw * kBf16TileBytes), kYRowsAheadSubBlocks * MT, kYRowsMax});
+@@ -672,13 +677,14 @@ FlatProgramHandles add_flat_routed_expert_program(
+         const uint32_t w_widx = 3 + static_cast<uint32_t>(dyn.v.size()) + 2;
+         // the column width's: the row-major out CB's row tiles, the down weight ring's blocks, the columns, the K tiles
+         // and the tiles of a weight block
+-        const Options down_options = with(
++        const Options down_options = with_added(with(
+             options,
+             {{"y_row_major_rows", yrm ? yrm_rows(pw) : 0u},
+              {"down_weight_ring_blocks", ring},
+              {"down_columns", pw},
+              {"down_k_block_tiles", kd},
+-             {"down_block_tiles", slot}});
++             {"down_block_tiles", slot}}),
++            {{"abl_down", envu("FLAT_ABL_DOWN", 0)}});
+         const auto kr =
+             dm("down_core_writer.cpp",
+                cores,
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_compute.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_compute.cpp
+index 559279b1db2..7eba0735319 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_compute.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_compute.cpp
+@@ -140,16 +140,18 @@ void compute_schedule() {
+                                                             load * blocks_per_expert + block, region_first_slot + block)
+                                                       : weight_block(entry * blocks_per_expert + block);
+                     }
+-                    matmul_block(
+-                        h_cb,
+-                        weight_cb,
+-                        row + k * row_tiles,
+-                        block_offset + (k % k_tiles_per_block) * columns + first_column,
+-                        0,
+-                        false,
+-                        width,
+-                        1,
+-                        in0_block_k_tiles);
++                    if constexpr (!get_named_compile_time_arg_val("abl_down")) {
++                        matmul_block(
++                            h_cb,
++                            weight_cb,
++                            row + k * row_tiles,
++                            block_offset + (k % k_tiles_per_block) * columns + first_column,
++                            0,
++                            false,
++                            width,
++                            1,
++                            in0_block_k_tiles);
++                    }
+                     // the weights' last row (final column pass): each block goes as soon as it is used, so the next
+                     // expert's blocks stream into the ring while this row still runs
+                     if (frees_weights && last_pass && row == rows - 1 &&
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp
+index f6dfe646efb..069ece73d7c 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp
+@@ -121,13 +121,20 @@ FORCE_INLINE void free_weight_block() {
+ // call overhead (bit-identical to a matmul_block a step). A full sub-block or pass uses the compile-time row count FULL
+ // so the LLK can unroll its loops; a short last one uses the runtime count in an out-of-line copy, which keeps the
+ // common path's code small for the TRISCs' instruction fetch.
++constexpr bool abl_gu = get_named_compile_time_arg_val("abl_gu");
+ __attribute__((noinline)) void matmul_x_block_short(uint32_t x_index, uint32_t w_index, uint32_t rows) {
++    if constexpr (abl_gu) {
++        return;
++    }
+     matmul_block_k(
+         x_cb, weight_cb, x_index, w_index, 0, false, row_width, rows, x_block_k_tiles, x_block_k_tiles, row_width);
+ }
+ 
+ template <uint32_t FULL>
+ FORCE_INLINE void matmul_x_block(uint32_t x_index, uint32_t w_index, uint32_t rows) {
++    if constexpr (abl_gu) {
++        return;
++    }
+     if (rows == FULL) [[likely]] {
+         matmul_block_k(
+             x_cb, weight_cb, x_index, w_index, 0, false, row_width, FULL, x_block_k_tiles, x_block_k_tiles, row_width);
