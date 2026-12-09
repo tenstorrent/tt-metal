@@ -19,7 +19,7 @@ set -o pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1526; P=/home/smarton/fasth3/tt-metal/tt-project
 N=chain1574b; MAXJOBS=3; CAP=${CHAIN1574_CAP:-12}; OPT=-; PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 # device-lint's blx04 guard (harness/bin/fasth3-blx04-last-resort) wants the reason this job can run nowhere else.
-export FASTH3_BLX04_REASON="${FASTH3_BLX04_REASON:-FastH3's dev box in turn, one job at a time, while exabox takes no job and no yyz2 lane is READY; arms 2a, 2b, 2d and 2e of this comparison were measured on blx04.}"
+[ -n "${FASTH3_BLX04_REASON:-}" ] || FASTH3_BLX04_REASON="FastH3's dev box in turn, one job at a time, while exabox takes no job and no yyz2 lane is READY; arms 2a, 2b, 2d and 2e of this comparison were measured on blx04."; export FASTH3_BLX04_REASON
 tree() { cat $R/tree-$(echo "$1" | cut -c1-12)/COMMIT 2>/dev/null; }
 BASE=$(tree "${1:?base commit}"); H1=$(tree "${2:?head H1}"); H2=$(tree "${3:?head H2}"); HEAD="$BASE $H1 $H2"
 [ -n "$BASE" ] && [ -n "$H1" ] && [ -n "$H2" ] || { echo "chain1574b: no tree copy of $1, $2 or $3 under $R (mktree1574.sh)"; exit 3; }
