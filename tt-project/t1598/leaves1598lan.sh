@@ -46,8 +46,9 @@ c.close()
 sys.exit(rc)'
 # f202: connect out (30 s of tries), pass the stream on at no more than <cap> MB a second: its disk also feeds the
 # serving worker's loads
-PULL='import socket, sys, time
+PULL='import os, socket, sys, time
 ip, port, cap = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]) << 20
+stop = sys.argv[4] if len(sys.argv) > 4 else None
 end = time.time() + 30
 while True:
     try:
@@ -58,21 +59,48 @@ while True:
             sys.exit(3)
         time.sleep(1)
 c.settimeout(120)
-w, t0, n = sys.stdout.buffer, time.time(), 0
+w, t0, n, k = sys.stdout.buffer, time.time(), 0, 0
 while True:
     b = c.recv(1 << 20)
     if not b:
         break
-    w.write(b); n += len(b)
+    w.write(b); n += len(b); k += 1
+    if stop and k % 50 == 0 and os.path.exists(stop):
+        sys.exit(4)
     d = n / cap - (time.time() - t0)
     if d > 0:
         time.sleep(d)
 w.flush()'
 
+# Users first (coordinator, 08:02 EST 12-09): the copy never keeps another holder waiting for f202's lock. The lock is
+# shared and held per batch (about a minute); it is read before each batch, every 15 s inside one and before and
+# during the sha256 lists. Somebody waits: the batch stops by its stop file ($IN/STOP, read by the pull helper), the
+# lock is released, exit 75; a rerun goes on from the files that are whole.
+# others: how many wait for f202's lock now (0 when the probe cannot be read)
+others() {
+  timeout 20 $TTP lock --probe --json $BOX 2> /dev/null | python3 -I -c 'import json, re, sys
+try:
+    m = re.search(r"(\d+) waiting", json.load(sys.stdin).get("line", ""))
+    print(int(m.group(1)) if m else 0)
+except Exception:
+    print(0)' 2> /dev/null || echo 0
+}
+# watch <pid>...: 0 once all of them have ended, 1 as soon as somebody waits for the lock
+watch() {
+  local i=0 p live
+  while :; do
+    live=0; for p in "$@"; do kill -0 $p 2> /dev/null && live=1; done
+    [ $live = 1 ] || return 0
+    sleep 1; i=$((i + 1))
+    if [ $((i % 15)) = 0 ] && [ "$(others)" != 0 ]; then return 1; fi
+  done
+}
+
 leaf() {
-  local L=$1 W=$WD/lan-$1 a b n m r s sp more=0
+  local L=$1 W=$WD/lan-$1 a b n m r s sp pp pa pb more=0
   case $L in ''|*[!A-Za-z0-9_.-]*) echo "leaf: a name of the cache"; exit 2 ;; esac
   mkdir -p $W
+  [ "$(others)" = 0 ] || { say "$L: somebody waits for f202's lock: stopping here, a rerun goes on"; return 75; }
   a=$($SSH $BOX "test -d $DST/$L && echo HAVE || echo NONE" 2> /dev/null | tail -n 1)
   case $a in HAVE) say "$L: already in the f202 lane's cache"; return 0 ;; NONE) ;; *) say "$L: f202 does not answer"; return 1 ;; esac
   $SSH $SRCBOX "cd $SRC/$L && $PLAIN && $LIST" > $W/src.list \
@@ -87,12 +115,27 @@ leaf() {
     $SSH $SRCBOX "cat > $SW/todo" < $W/todo || { say "$L: the batch list did not reach f201"; return 1; }
     $SSH $SRCBOX "cd $SRC/$L && nice -n 19 ionice -c3 python3 -I $SW/lanserve1598.py $SRCIP $PORT $DSTIP $SW/todo" > $W/serve.out 2>&1 &
     sp=$!
-    $SSH $BOX "bash -c 'set -o pipefail; cd $IN/$L && python3 -I $T/bin/lanpull1598.py $SRCIP $PORT $CAPMB | nice -n 19 ionice -c3 tar xf -'"; r=$?
+    $SSH $BOX "bash -c 'set -o pipefail; rm -f $IN/STOP; cd $IN/$L && python3 -I $T/bin/lanpull1598.py $SRCIP $PORT $CAPMB $IN/STOP | nice -n 19 ionice -c3 tar xf -'" &
+    pp=$!
+    if ! watch $pp; then
+      say "$L: somebody waits for f202's lock: stopping this batch, a rerun goes on from the files that are whole"
+      $SSH $BOX "touch $IN/STOP"; wait $pp; wait $sp; return 75
+    fi
+    wait $pp; r=$?
     wait $sp; s=$?
     [ $r = 0 ] && [ $s = 0 ] || { say "$L: the copy stopped (pull rc $r, serve rc $s: $(tail -n 1 $W/serve.out | cut -c1-120)): a rerun goes on from the files that are whole"; return 1; }
   fi
   [ $more = 1 ] && return 10
-  a=$($SSH $SRCBOX "cd $SRC/$L && $SUM" 2> /dev/null); b=$($SSH $BOX "cd $IN/$L && $PLAIN && $SUM" 2> /dev/null)
+  [ "$(others)" = 0 ] || { say "$L: somebody waits for f202's lock: stopping before the sha256 lists, a rerun goes on"; return 75; }
+  $SSH $SRCBOX "cd $SRC/$L && $SUM" > $W/a.sum 2> /dev/null &
+  pa=$!
+  $SSH $BOX "cd $IN/$L && $PLAIN && $SUM" > $W/b.sum 2> /dev/null &
+  pb=$!
+  if ! watch $pa $pb; then  # our two ssh clients go; the read on the box ends by itself, at nice 19, in our folder
+    say "$L: somebody waits for f202's lock: leaving the sha256 lists, a rerun reads them again"
+    kill $pa $pb 2> /dev/null; wait $pa $pb 2> /dev/null; return 75
+  fi
+  wait $pa; wait $pb; a=$(cat $W/a.sum); b=$(cat $W/b.sum)
   [ ${#a} = 16 ] && [ "$a" = "$b" ] || { say "$L: the sha256 lists differ (source ${a:-unread}, f202 ${b:-unread}): not placed"; return 1; }
   $SSH $BOX "mkdir -p $DST && [ ! -e $DST/$L ] && mv $IN/$L $DST/$L && echo \"$L $a \$(date +%s) from-f201\" >> $T/LEAVES" \
     || { say "$L: the rename into the cache failed"; return 1; }
@@ -101,7 +144,8 @@ leaf() {
 
 case ${1:?all, leaf <leaf>, prep or list} in
 leaf) leaf "${2:?leaf}" ;;
-prep) $SSH $SRCBOX "mkdir -p $SW && cat > $SW/lanserve1598.py" <<< "$SERVE" && $SSH $BOX "cat > $T/bin/lanpull1598.py" <<< "$PULL" ;;
+prep) $SSH $SRCBOX "mkdir -p $SW && cat > $SW/lanserve1598.py.new && mv $SW/lanserve1598.py.new $SW/lanserve1598.py" <<< "$SERVE" \
+  && $SSH $BOX "cat > $T/bin/lanpull1598.py.new && mv $T/bin/lanpull1598.py.new $T/bin/lanpull1598.py" <<< "$PULL" ;;
 list) $TTP lock --shared $BOX -- $SSH $BOX "ls $DST | tr '\n' ' '; echo; cat $T/LEAVES 2> /dev/null" ;;
 all)
   $TTP lock --shared $BOX -- bash "$0" prep || { say "the helpers did not reach the boxes"; exit 1; }
@@ -115,6 +159,7 @@ all)
         fi
       done
       $TTP lock --shared $BOX -- bash "$0" leaf $L; r=$?
+      [ $r = 75 ] && { say "stopped: somebody waits for f202's lock, or the lock is busy; a rerun goes on"; exit 75; }
       [ $r = 10 ] || break
     done
     [ $r = 0 ] || { rc=1; say "$L: not placed (rc $r)"; }
