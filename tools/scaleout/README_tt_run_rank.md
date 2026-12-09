@@ -61,9 +61,6 @@ For shutdown, pass `--stop-grace <seconds>` to tt-run or either native tool. The
 An explicit argument takes precedence. tt-run and a directly launched tt-run-rank also accept
 `TT_RUN_STOP_GRACE_S` as a fallback. tt-run passes the full interval to the guard and a shorter interval
 to the rank wrappers so they can report a stuck rank before the whole job is forced down.
-New launchers invoke `tt-run-guard` directly. Older `tt-run-rank --guard` and `tt-run-rank --uri` commands
-execute the sibling guard so an older Python launcher can use newer binaries. Keep these aliases while that
-combination is supported.
 
 ## Behaviour
 

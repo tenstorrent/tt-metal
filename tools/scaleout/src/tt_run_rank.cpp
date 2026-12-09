@@ -22,14 +22,13 @@
 // Launcher guard and signal command: tt_run_guard.cpp.
 
 // Without PMIx the wrapper still passes signals on, stops a rank whose daemon died and prints the stop line, but leaves
-// ending the job to the launcher; the --uri mode fails, so tt-run and the guard force a stop instead.
+// ending the job to the launcher.
 #include "tt_run_common.hpp"
 #include "tt_run/mpi_rank_report.hpp"
 #ifdef TT_RUN_RANK_HAS_PMIX
 #include <pmix.h>
 #include <pmix_tool.h>
 #endif
-#include <filesystem>
 
 #include <algorithm>
 #include <cerrno>
@@ -585,30 +584,6 @@ void disconnect() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    // Older launchers use these entry points. Replace this process with the installed sibling guard.
-    if (argc > 1 && (std::strcmp(argv[1], "--guard") == 0 || std::strcmp(argv[1], "--uri") == 0)) {
-        std::error_code ec;
-        auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
-        if (!ec) {
-            auto guard = self.parent_path() / "tt-run-guard";
-            const bool legacy_guard = std::strcmp(argv[1], "--guard") == 0;
-            std::string name = guard.string();
-            std::vector<char*> args{name.data()};
-            args.insert(args.end(), argv + (legacy_guard ? 2 : 1), argv + argc);
-            char drain_option[] = "--drain-fd";
-            if (legacy_guard) {
-                if (char* fd = std::getenv("TT_RUN_GUARD_DRAIN_FD")) {
-                    args.insert(args.end(), {drain_option, fd});
-                }
-            }
-            args.push_back(nullptr);
-            ::unsetenv("TT_RUN_STOP_GRACE_S");
-            ::execv(name.c_str(), args.data());
-        }
-        std::fprintf(
-            stderr, "tt-run-rank: cannot execute tt-run-guard: %s\n", ec ? ec.message().c_str() : std::strerror(errno));
-        return 127;
-    }
     bool explicit_grace = false;
     int first = 1;
     for (; first < argc && std::strncmp(argv[first], "--", 2) == 0 && argv[first][2] != '\0'; first += 2) {
