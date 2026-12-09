@@ -1488,3 +1488,14 @@ columns 0-5 of rows 5-8: 2 rectangles, still outside the residual-stream grid an
 Both NoCs (`PI07_MM64_DUAL=1`) hung inside the 16-chip pipeline (the second multi-sender multicast to hang there
 while passing alone), so the model uses 2 rectangles from one NoC: 16-chip **48.0 -> 47.4 ms** (denoise 18.0 ->
 17.5), actions PCC 0.99924 (new noise 0.99936), throughput mode 30.4 ms.
+
+Tried and dropped after this (1 chip, traced):
+
+| Idea | Result |
+|---|---|
+| Fast SFPU GEGLU in the expert up\|gate kernel (the prefix kernel's up * gelu_tanh(gate) with range-reduced exp; the stock fp32 `gelu_tanh_tile` took 6.5 µs of its epilogue in zones) | kernel 17.0 -> 15.8 µs alone, but 16-chip unchanged (47.4 ms): in the model the kernel is bound by the down-weight prefetch it carries (6.3 MB from DRAM, ~17 µs) |
+| All h chunks' reads in flight at once in the up\|gate sender (one transaction id per chunk) instead of a barrier per chunk | 15.8 -> 18.0 µs: worse |
+| Expert o weights prefetched by the attention kernel (DRAM is idle there), o as an L1-weight kernel on columns 8-11 (one multicast rectangle) writing the sharded stream | attention 21.2 -> 28.3 µs with the prefetch (it is NoC-bound itself), and o still 12.6 µs (bound by reading + multicasting its 256 KB bf16 input): chain 35.8 -> 40.9 µs |
+
+Per-layer weight bytes from DRAM on the denoise chips (qkv 5.6 + o 2.8 + down 6.3 MB, bf8) are now the floor for most
+of the expert layer (~39 µs at ~380 GB/s of ~104 µs); the rest is attention and the norms.
