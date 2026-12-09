@@ -121,6 +121,9 @@ EROS_MAX_V1_TURBO_MYSTIC_025 = "f0e1d2f0ad0c04edc35c446b05d48bc69d5c2859ea0768cc
 EROS_MAX_V1_TURBO = "3b00e4c4ffc1176d81f07b8ff9e317ed82676bf7adbc36359b99a064c6ea0386"
 # 10Eros-Max 8-step Turbo beta 7 fix 1, the file served as `h3-10eros`.
 EROS_MAX_BETA7_FIX1 = "d17bd72c3ed451da8bbb04b904d70121315efd4c4918e91c4858b1d7ee67c146"
+# HyperFlow Flash, its `fl2va_bf16` folder (text and frame jobs), named as the Flash pipeline names its weights:
+# the sha256 of the folder's config.json and safetensors index.
+FLASH_FL2VA_BF16 = "914cbb9c38f98b6d4b9bd3a8f717bd68d2d1aa50342dcb01da820096e705f9db"
 
 #: File stems whose Sol-Attn default holds only for the weights it was judged on, each with those weights. Mystic is
 #: served as `v1tm` at whatever strength its LoRA was fused in, so a file of that stem with other weights runs dense

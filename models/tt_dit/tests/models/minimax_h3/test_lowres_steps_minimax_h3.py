@@ -32,6 +32,7 @@ from ....pipelines.minimax_h3.packing import (
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     EROS_MAX_BETA7_FIX1,
+    FLASH_FL2VA_BF16,
     LOWRES_DEFAULTS,
     LOWRES_SCALE_ENV,
     LOWRES_STEPS_ENV,
@@ -1051,8 +1052,9 @@ def _lowres_stages(weights, frames, forwards, height=48, width=84):
 
 @pytest.mark.parametrize(
     "weights, frames, forwards, lowres",
-    [  # 47 latent frames: 6 s
+    [  # 47 latent frames: 6 s; 72: 10 s
         (EROS_MAX_BETA7_FIX1, 47, 4, 2),
+        (FLASH_FL2VA_BF16, 72, 6, 1),
     ],
 )
 def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, frames, forwards, lowres):
@@ -1080,6 +1082,9 @@ def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, fr
         (EROS_MAX_V1_TURBO, 47, 4, (48, 84)),  # a length nobody judged on this file
         (EROS_MAX_BETA7_FIX1, 47, 8, (48, 84)),  # a forward count nobody judged
         (EROS_MAX_BETA7_FIX1, 47, 4, (36, 64)),  # a resolution nobody judged
+        (FLASH_FL2VA_BF16, 107, 6, (48, 84)),  # Flash 15 s: nobody judged it yet
+        (FLASH_FL2VA_BF16, 72, 4, (48, 84)),  # Flash at 4 forwards: not its grid, nobody judged it
+        (FLASH_FL2VA_BF16, 47, 6, (48, 84)),  # Flash 6 s: nobody judged it
     ],
 )
 def test_other_requests_stay_at_full_resolution_by_default(monkeypatch, weights, frames, forwards, size):
@@ -1098,7 +1103,7 @@ def test_hyperflow_runs_every_forward_at_full_resolution_unless_the_request_asks
     assert _lowres_stages(HYPERFLOW_V1, frames, 8) == [(2, frames * 16 * 28)]
 
 
-@pytest.mark.parametrize("weights", [EROS_MAX_BETA7_FIX1, EROS_MAX_V1_TURBO, HYPERFLOW_V1, None])
+@pytest.mark.parametrize("weights", [EROS_MAX_BETA7_FIX1, EROS_MAX_V1_TURBO, HYPERFLOW_V1, FLASH_FL2VA_BF16, None])
 def test_lowres_default_requests_cover_every_default_cell_of_the_loaded_weights(monkeypatch, weights):
     monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)

@@ -157,6 +157,7 @@ from .packing_ref2va import (
 from .policy import (
     EROS_MAX_BETA7_FIX1,
     FIRST_LATENT_HOLD_ENV,
+    FLASH_FL2VA_BF16,
     LOWRES_SCALE_ENV,
     LOWRES_UPSCALE_ENV,
     MINIMAX_H3_DURATIONS_S,
@@ -743,7 +744,10 @@ LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
 # (weights, latent frames, latent height, latent width, forwards) -> (low-res first forwards, scale): what a request
 # runs when `MINIMAX_H3_LOWRES_STEPS` is unset. A cell is listed only once its clips passed the side-by-side look
 # and VBench against full resolution, at the setting they passed with. All are 1344x768 with their first forwards
-# at 896x512. `MINIMAX_H3_LOWRES_STEPS=0` turns the stage off for every request. The v1.0 Turbo 10 s cell at 4
+# at 896x512. Flash's weights are a folder, named by the sha256 of its config.json and safetensors index, and its
+# cell is its 6 forwards on the vendor's grid. Its 10 s first + last frame clip failed the rows (the camera moves
+# where full resolution holds it still), and a frame job reads no cell of this table.
+# `MINIMAX_H3_LOWRES_STEPS=0` turns the stage off for every request. The v1.0 Turbo 10 s cell at 4
 # forwards was listed with (3, "2/3") until its 20 seeds showed new artifacts against dense full-resolution steps:
 # `MINIMAX_H3_LOWRES_STEPS=3` with `MINIMAX_H3_LOWRES_SCALE=2/3` and `H3_SOL_COUNT_LOWRES=1` runs it as it ran then.
 # It was then listed with (2, "2/3"), both full-resolution forwards dense, level with dense on VBench, until 3
@@ -753,6 +757,7 @@ LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
 # (2, "2/3"): `MINIMAX_H3_LOWRES_STEPS=2` with `MINIMAX_H3_LOWRES_SCALE=2/3` runs it as it ran then.
 LOWRES_DEFAULTS = {
     (EROS_MAX_BETA7_FIX1, 47, 48, 84, 4): (2, "2/3"),  # 6 s
+    (FLASH_FL2VA_BF16, 72, 48, 84, 6): (1, "2/3"),  # 10 s text
 }
 #: `H3_SOL_COUNT_LOWRES=1`: the full-resolution stage counts the forwards of the low-res stage before it as steps of
 #: the Sol-Attn schedule, so its forwards past the schedule's dense steps run sparse. Unset or any other value: it
