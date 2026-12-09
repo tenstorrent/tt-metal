@@ -448,3 +448,28 @@ Next step: write the three files and the fixture, `bash -n`, py_compile, `ttp ki
   `t1598/STOPPATH` with that line.
 - Next: read sp2; rework the copy into short lock batches or a faster route; stage small; proof clip only with
   STOPPATH ok, task 9912 done, /health ok, all six leaves on f202, HOLD opened, fresh tags.
+
+## Stop path proven; leaves go over the TYO2 site network (task 1639, run 6245, 07:55 EST 12-09)
+
+- Condition 1 is met: `STOPPATH: ok ecd815daadbf` (file STOPPATH, commit 91a0d72987b4; note sent). blx04 broker jobs
+  464 (older driver) and 469 (driver 8382d9212763, body job1598b4.sh): stops at the gate, as the device open starts
+  (10.2 s, the one stop over the broker's 10 s: the open takes about 6.6 s and cannot be interrupted, the close 3.2-3.7 s),
+  in the text-encoder load (3.9 s), in the conversion (6.6 s), after the open (4.7 s) and in a warm clip (4.7 s). Each
+  time: stopped line, close line, rc 0, no chip holder of ours left, broker says healthy with no reset.
+- Condition 2a: sulphur's task 9912 read done (07:16 and 07:48 EST). Condition 2b: f202 /health at 07:34:43 EST still
+  showed `preparing` and worker_up false, idle check rc 1: not met at that read. Condition 3 is read by gate1598.sh
+  right before a submit.
+- Coordinator rule of 07:47 EST for blx04 submits: read field 2 of /opt/tt-device-broker/pending-head and
+  /opt/tt-device-broker/installed.sha before each submit; if they differ, queue nothing while a job runs or waits,
+  then wait for the match (at most 3 min of idle); never queue behind a running FastH3 job. chain1598b4.sh's pre-submit
+  block (90 s, then submits anyway) does not meet it: fix it before any other blx04 submit.
+- Leaves: the relay c21u08 -> blx04 -> f202 gave about 1.1 MB a second (all three ssh routes are tunnel ports), so
+  the relay job leaves1598 was stopped at 07:52 EST after vae_encoder (placed, sha256 list d7ad2246759b0a44); a part of
+  audio_decoder sits in $T/tmp/leaves and a rerun goes on from whole files. Sulphur's terms forbid copying or linking
+  its converted caches. Direct route: f201 (om-f2-gbh01.maas 172.16.104.122) and f202 (om-f2-gbh02.maas
+  172.16.104.123) share a 100 Gbit network (ens5f0np0); a test listener on f201 172.16.104.122:47598 was reached
+  from f202. f201's FastH3 lane has all six leaves as its own folders: /home/smarton/fasth3-f201/cache/dit/minimax-h3.
+  No ssh trust f201 -> f202 (and none is made): f201 serves a tar stream on one connection, f202 connects out.
+- Next: leaves1598lan.sh (f201 serves, f202 pulls, capped rate, sha256 list check, rename into the cache), then
+  `ttp lock f202 -- tt-project/t1598/stage1598.sh small` (gate1598.sh, job1598.sh and the driver changed since the
+  last stage), a dry test of job1598.sh's loop, then the conditions, HOLD, the proof clip, READY, one note to sulphur.
