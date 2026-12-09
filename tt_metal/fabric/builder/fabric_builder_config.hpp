@@ -59,6 +59,11 @@ static constexpr std::size_t num_sender_channels_2d_mesh = 4;
 // Wider family counts are derived from the wiring rules. Express and Z-boundary families both
 // reach 5 VC0 / 4 VC1 senders through different wiring.
 
+// An inter-domain router's relay sender (VC0), which takes what a same-side router whose link is down relays: past
+// the widest VC0 (the worker and four directions), so an inter-domain fabric's VC0 is one wider.
+static constexpr std::size_t inter_domain_relay_sender_channel = 5;
+static constexpr std::size_t num_sender_channels_2d_vc0_inter_domain = inter_domain_relay_sender_channel + 1;
+
 // VC2: 1 sender channel (worker-type, neighbour exchange) + 1 receiver (non-Z only)
 static constexpr std::size_t num_sender_channels_vc2 = 1;
 static constexpr std::size_t num_receiver_channels_vc2 = 1;
@@ -77,8 +82,11 @@ static constexpr std::size_t num_max_sender_channels_without_vc2_forwarding =
     std::max({num_sender_channels_1d, num_sender_channels_2d_with_vc2});
 // A forwarding VC2's senders: one per other direction it turns from, Z included (inter-domain fabrics).
 static constexpr std::size_t num_sender_channels_vc2_forwarding = 4;
-// Absolute maximum -- used for host-side array sizing.
-static constexpr std::size_t num_max_sender_channels = num_sender_channels_2d + num_sender_channels_vc2_forwarding;
+// Absolute maximum -- used for host-side array sizing: the widest 2D family with an inter-domain router's relay sender
+// (VC0), and a forwarding VC2's senders.
+static constexpr std::size_t num_max_sender_channels =
+    num_sender_channels_2d + (num_sender_channels_2d_vc0_inter_domain - inter_domain_relay_sender_channel) +
+    num_sender_channels_vc2_forwarding;
 static constexpr std::size_t num_receiver_channels_1d = 1;
 // Without VC2 -- VC2 receiver is added dynamically.
 static constexpr std::size_t num_receiver_channels_2d = 2;  // VC0(1) + VC1(1)

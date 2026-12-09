@@ -1631,10 +1631,14 @@ class TOP32_RM(TemplateParameter):
                       ``experimental/llk_unpack_A_top32_rm_api.h`` too, which picks its own
                       branch (Float32 takes SrcA there, not unpack-to-dest) and applies the
                       per-chunk L1 offsets used by the consumer.
+    ``held_addrmod``  program ADDR_MOD_6 once after the init and restore its invariant once at
+                      the end of each row, running every SFPU step with ``own_addrmod = false``,
+                      instead of letting each step set and restore it.
     """
 
     top_min: bool = False
     via_wrappers: bool = False
+    held_addrmod: bool = False
     # Named for the constant it emits rather than bare `mode`: field names have to be unique
     # across every parameter class, or two params in one test produce duplicate perf-CSV
     # columns (test_perf_header_gate.py). `mode` is already taken by GENERALIZED_MOE_GATE.
@@ -1651,6 +1655,7 @@ class TOP32_RM(TemplateParameter):
                 f"constexpr std::uint32_t TOP32_MODE = {self.top32_mode}u;",
                 f"#define TOP32_PRE_SORTED_MODE {int(self.top32_mode == 1)}",
                 f"#define TOP32_VIA_WRAPPERS {int(self.via_wrappers)}",
+                f"#define TOP32_HELD_ADDRMOD {int(self.held_addrmod)}",
             ]
         )
 
