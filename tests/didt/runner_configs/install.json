@@ -217,6 +217,22 @@
         "util_throttle"
       ],
       "note": "full-grid compute at 92 % FPU with active-ETH DRAM streaming on every chip, about 4 min; checks FPU utilization and bandwidth, not outputs. Slow dispatch: fast dispatch to active ETH is unsupported, so a hang ends as the wall timeout, not triage"
+    },
+    {
+      "key": "nd:mla-soak",
+      "runner": "pytest",
+      "ids": [
+        "models/demos/deepseek_v3_d_p/tests/test_mla.py::test_mla_chunked_prefill[blackhole-sp_only-with_determinism-scalar-k2_7-deep-200k+5k-func-torus-xy-8x4]"
+      ],
+      "opts": [
+        "--mla-determinism-reps=2500",
+        "--timeout=0"
+      ],
+      "env": {},
+      "timeout": 3600,
+      "check": "mla_determinism",
+      "fallbacks": [],
+      "note": "Kimi K2.7 MLA chunked prefill after a 200k prefix on all 32 chips, 2500 eager runs bit-identical; settings of the gwdt mla-soak step. Gate step: no sweep, no core attribution. 20 runs take 80 s on bh-glx-110-c10u14 (2026-12-03); 2500 at most about 28 min, so the timeout is twice that"
     }
   ]
 }
