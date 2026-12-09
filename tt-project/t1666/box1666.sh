@@ -41,8 +41,9 @@ for e in $REPL; do d=${e%%=*}; src=tt-project/${e#*=}
   nice -n 19 rsync -a -e "$SSH" $S/$(basename $d) $A:$T/$(dirname $d)/.$(basename $d).t1666 || { say "the copy of $d failed"; exit 255; }
   ARGS+=("$d:$new:${olds#,}")
 done
-timeout 300 $SSH $A bash -s -- $T "$ASIDE" "${ARGS[@]}" <<'EOF'
-set -u; T=$1; ASIDE=$2; shift 2
+# ssh joins its words and the far shell splits them again: the aside list goes as one word, commas for spaces
+timeout 300 $SSH $A bash -s -- $T "${ASIDE// /,}" "${ARGS[@]}" <<'EOF'
+set -u; T=$1; ASIDE=${2//,/ }; shift 2
 cd $T || exit 3
 sum() { sha256sum < "$1" 2> /dev/null | cut -c1-64; }
 exec 9< job.lock; flock -n 9 || { echo "a job holds job.lock: nothing changed"; exit 75; }
