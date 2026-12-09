@@ -121,3 +121,25 @@ qualall1633.rc (state/runs/6208).
   with subblock 2x2 and fp32 on; on the dynamic path it falls to ACCURATE like any bucketed pin); the Flash pipeline
   (pipeline_minimax_h3_flash.py) takes it when neither the kwarg nor MINIMAX_H3_AGMM_MODE is set; off key
   MINIMAX_H3_AGMM_MODE=accurate. Other checkpoints keep their defaults (their picture rows were not run here).
+
+## Run 6252 (12-09 from 07:38 EST): landing the first + last cell
+
+Order (update of 07:38 EST): land the balanced pins for the Flash 10 s first + last request alone (15.388 -> 14.911 s
+a call, picture held on seeds 44/42/43, bg ratio 1.065); text keeps today's pins; BALF goes on for text on its own.
+
+- Land worktree: `/home/smarton/fasth3/data/t1633/land`, branch `ttp/t1633-flash-linear-pins-balanced-matmul-pins-a-land`,
+  off origin/ltx-rt e6b750851e27. Code commits only there.
+- Design: `agmm_pins(..., balanced_rows=())` returns BALANCED's bucketed pin keyed by rows on the bucketed path when the
+  mode has none; `agmm_kwargs` looks the rows' pin up first, else the class pin, else the table. ff1's compute config goes
+  per call (`ff1_compute_kernel_config` kwarg of ParallelFeedForward.forward / forward_fused_addcmul; `_ff1_kwargs`
+  renames the key) because the BALANCED pin has fp32 off. `agmm_balanced_rows` threads pipeline -> transformer -> block
+  -> attention. Flash: `FLASH_BALANCED_RUNGS = {("t2va", 4, 8): (77824,)}`, rows empty when a mode is asked.
+  Off value: `MINIMAX_H3_AGMM_MODE=accurate` at load.
+- Proof hashes (frames): first + last s44 measured arm 1130b80fcce284ad (base 2d24fdb520f8f854); text s44 base
+  c126f1c4565da800.
+- Canvas scope: rung 77824 also serves first + last at 1536x672 and 768x1344 (same token count). Open: render s44
+  on/off pairs of each in the proof job, or say they are included unmeasured.
+- State at 07:53 EST: agmm_config.py `agmm_pins` edited (uncommitted) in the land worktree; the rest not yet.
+- Next: finish the edit + one CPU test (fails on base), commit, stage the head on the freer lane, detached proof job
+  (<= 600 s), ponytail, checks, `ttp push --detach`, landed note, note to sulphur. BALF chain: rc files
+  `tt-project/state/runs/6239/{chain1633b,qual1633bf}.rc` not written yet at 07:53 EST.
