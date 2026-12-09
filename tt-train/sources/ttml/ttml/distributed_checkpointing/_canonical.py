@@ -41,9 +41,15 @@ from ._layouts import Identity
 from ._planner import _checked_groups
 from ._safetensors import ITEMSIZE, pread_all
 from ._save import _logical_bytes
-from ._state_dict import NATIVE, NUMPY_CARRIERS, LiveTensor, collect_model, local_coords, reshard_fsdp_modules
-
-MODEL_PREFIX = "model/"
+from ._state_dict import (
+    MODEL_PREFIX,
+    NATIVE,
+    NUMPY_CARRIERS,
+    LiveTensor,
+    collect_model,
+    local_coords,
+    reshard_fsdp_modules,
+)
 
 # The dtype a reader hands back for a stored carrier: bfloat16 is stored as its raw uint16 bits.
 _RESULT_DTYPES = {"BF16": np.dtype(ml_dtypes.bfloat16)}

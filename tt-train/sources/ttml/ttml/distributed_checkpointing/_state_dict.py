@@ -37,6 +37,7 @@ from ._planner import TensorInfo
 from ._topology import Label, Placement, global_shape, tp_split
 
 NATIVE = ttml.autograd.PreferredPrecision.NATIVE
+MODEL_PREFIX = "model/"
 
 DTYPE_NAMES = {
     ttnn.DataType.BFLOAT16: "BF16",
@@ -208,7 +209,7 @@ def collect_model(model) -> list[LiveTensor]:
     live: list[LiveTensor] = []
     for fqn, tensor in params.items():
         value = tensor.get_value(NATIVE)
-        key = f"model/{fqn}"
+        key = f"{MODEL_PREFIX}{fqn}"
         label = label_of(value)
         local_shape = tuple(int(n) for n in value.shape)
         declaration = declarations.get(id(tensor), {})
@@ -220,7 +221,7 @@ def collect_model(model) -> list[LiveTensor]:
             key=key,
         )
         _lint_fusion(key, label, declaration, tensor)
-        live_keys = tuple(sorted({key, *(f"model/{n}" for n in names.get(id(tensor), []))}))
+        live_keys = tuple(sorted({key, *(f"{MODEL_PREFIX}{n}" for n in names.get(id(tensor), []))}))
         info = TensorInfo(
             key,
             "param",
@@ -253,7 +254,7 @@ def _collect_buffers(model, root: str) -> list[LiveTensor]:
     tensors: dict[int, Any] = {}
     for name, tensor in _named_buffers(model):  # the autograd tensors the Buffer wrappers registered
         tensors[id(tensor)] = tensor
-        names.setdefault(id(tensor), []).append(f"model/{root}/{name.replace('.', '/')}")
+        names.setdefault(id(tensor), []).append(f"{MODEL_PREFIX}{root}/{name.replace('.', '/')}")
     live: list[LiveTensor] = []
     for ident, keys in names.items():
         tensor = tensors[ident]
@@ -284,7 +285,7 @@ def collect_optimizer(optimizer, params: list[LiveTensor]) -> tuple[list[LiveTen
     parameter): a per-device mismatch means the optimizer was created before the model was sharded, a global one that
     the state is laid out over the mesh unlike its parameter.
     """
-    by_fqn = {lt.key[len("model/") :]: lt for lt in params if lt.info.role == "param"}
+    by_fqn = {lt.key[len(MODEL_PREFIX) :]: lt for lt in params if lt.info.role == "param"}
     live: list[LiveTensor] = []
     scalars: dict[str, Any] = {}
 
@@ -316,7 +317,7 @@ def collect_optimizer(optimizer, params: list[LiveTensor]) -> tuple[list[LiveTen
                         )
                     transform = param.info.transform
                     prefix = "optimizer/" + "/".join(path) + "/"
-                    live_keys = tuple(sorted(prefix + n[len("model/") :] for n in param.info.live_keys))
+                    live_keys = tuple(sorted(prefix + n[len(MODEL_PREFIX) :] for n in param.info.live_keys))
                     ref = param.key
                     fsdp_axis = fsdp_axis_of(param.tensor)  # the moments are sharded like their parameter
                     fused_name = param.fused_name
