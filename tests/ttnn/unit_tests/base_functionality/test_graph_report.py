@@ -5452,6 +5452,54 @@ class TestRecordPythonOperation:
         assert inner["output_tensor_ids"] == [20]
         assert inner["captured_graph"] == {"inner": True}
 
+    @pytest.mark.parametrize("mode", ["fast", "slow_success", "slow_failure"])
+    def test_nested_fast_operation_preserves_the_outer_record(self, mode, monkeypatch, expect_error):
+        import torch
+
+        import ttnn.graph as graph
+        from ttnn.decorators import FastOperation, Operation
+
+        inner_result = torch.zeros(1)
+        outer_result = torch.ones(1)
+        outer_result.tensor_id = 99
+
+        def outer_function():
+            inner()
+            if mode == "slow_failure":
+                raise RuntimeError("outer failed")
+            return outer_result
+
+        inner = FastOperation("inner", lambda: inner_result, None, None, None, False, False)
+        monkeypatch.setattr(inner, "_requires_slow_runtime", lambda: False)
+        if mode == "fast":
+            outer = FastOperation("outer", outer_function, None, None, None, False, False)
+            monkeypatch.setattr(outer, "_requires_slow_runtime", lambda: False)
+        else:
+            outer = Operation("outer", outer_function, None, None, None, False, False)
+
+        graph.begin_graph_capture(graph.RunMode.NORMAL)
+        try:
+            if mode == "slow_failure":
+                with expect_error(RuntimeError, "outer failed"):
+                    outer()
+            else:
+                assert outer() is outer_result
+        finally:
+            graph.end_graph_capture()
+
+        outer_record, inner_record = graph._python_io_data
+        assert outer_record["name"] == "outer"
+        assert inner_record["name"] == "inner"
+        assert inner_record["output_tensor_ids"] == [inner_result.tensor_id]
+        assert "captured_graph" not in inner_record
+        if mode == "slow_failure":
+            assert outer_record["error"]["message"] == "outer failed"
+            assert "output_tensor_ids" not in outer_record
+        else:
+            assert outer_record["output_tensor_ids"] == [outer_result.tensor_id]
+        if mode != "fast":
+            assert outer_record["captured_graph"]
+
     def test_store_without_record_uses_latest_entry(self):
         import ttnn.graph as g
 
