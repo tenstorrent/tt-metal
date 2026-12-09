@@ -23,12 +23,15 @@ if [ "${1:-}" = _job ]; then
   [ -n "$up" ] || { echo "chain1667 _job: no ssh route to $BOX in 8 tries; the job was not started"; exit 75; }
   ASKED=; trap 'ASKED=1' TERM HUP INT
   $SSH -o ServerAliveInterval=30 $BOX $T/bin/job1667.sh run "$@" &
-  wait $!; rc=$?
+  JP=$!; wait $JP; rc=$?
   if [ -n "$ASKED" ]; then
-    # the lock is asked back, or the chain is stopped: the box job is told to stop; its driver closes the device
+    # the lock is asked back, or the chain is stopped: the box job is told to stop; its driver closes the device.
+    # The lock is kept until the box job has ended (as after a lost ssh below), so nobody starts on chips it still holds
     trap '' TERM HUP INT
     echo "chain1667 _job: asked to stop; telling the box job $TAG to stop"
     ssh -o BatchMode=yes -o ConnectTimeout=6 $BOX "$T/bin/job1667.sh stop $TAG"
+    wait $JP
+    for _ in $(seq 42); do $SSH $BOX "flock -n $T/job.lock true" && break; sleep 15; done
     exit 75
   fi
   if [ $rc = 255 ]; then
@@ -40,14 +43,15 @@ fi
 [ $# -ge 1 ] || { echo "usage: chain1667.sh <commit> [0|1]"; echo "CHAIN1667 FAILED: usage"; exit 2; }
 FSDP=${2:-}; case $FSDP in ''|0|1) ;; *) echo "CHAIN1667 FAILED: the second argument is 0, 1 or nothing"; exit 2 ;; esac
 C=$(git -C $G rev-parse --verify --quiet "$1^{commit}") || { echo "CHAIN1667 FAILED: no commit $1 in $G"; exit 2; }
-mkdir -p $D/chain $D/out || exit 1
+mkdir -p $D/chain $D/out || { echo "CHAIN1667 FAILED: mkdir $D/chain $D/out"; exit 1; }
 rm -f $DONE
-trap 'rc=$?; echo $rc > $DONE' EXIT
+STEP=start; SAID=   # an end without fail() or DONE (a signal) still prints the last line
+trap 'rc=$?; [ -n "$SAID" ] || echo "CHAIN1667 FAILED: $STEP (stopped, rc $rc)"; echo $rc > $DONE' EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 trap 'exit 129' HUP
 touch $ST
-fail() { echo "CHAIN1667 FAILED: $*"; exit 1; }
+fail() { SAID=1; echo "CHAIN1667 FAILED: $*"; exit 1; }
 if grep -q '^commit ' $ST; then
   grep -q "^commit $C\$" $ST || fail "the state $ST belongs to another commit ($(grep '^commit ' $ST | head -n 1)); move $D/chain away first"
 else
@@ -78,7 +82,8 @@ locked() {  # locked <name> <command...>: under the box's lock after a fresh wai
   while :; do
     wait_free $name || return $?
     echo "--- $name: $(date -u '+%F %T') UTC" >> $D/chain/$name.log
-    $TTP lock $LOCK -- "$@" >> $D/chain/$name.log 2>&1; rc=$?
+    # --timeout: when another job took the lock since the probe, give up (75) and wait again, never queue ahead of others
+    $TTP lock --timeout 20 $LOCK -- "$@" >> $D/chain/$name.log 2>&1; rc=$?
     [ $rc = 75 ] || return $rc
     n=$((n + 1)); [ $n -ge 120 ] && return 75
     say "$name: busy or asked to yield (75), round $n of 120: $(grep -a . $D/chain/$name.log | tail -n 1 | cut -c1-200); again in 60 s"
@@ -152,6 +157,7 @@ step_done() { grep -q "^$1 rc=0\$" $ST; }
 tail_log() { [ -n "${1:-}" ] && tail -n 20 $1 2> /dev/null | cut -c1-300; }
 
 # --- (c) stage
+STEP=stage
 if ! step_done stage; then
   locked stage bash $H/stage1667.sh $C $FSDP; rc=$?
   if [ $rc != 0 ] || ! grep -q "^STAGE1667 OK ${C:0:12}\$" $D/chain/stage.log; then
@@ -163,6 +169,7 @@ fi
 # --- (d), (e), (f) the two arms, old first; each arm's small files come home when its jobs end
 LASTLOG=
 for a in old new; do
+  STEP="job $a"
   arm $a; rc=$?
   if ! step_done fetch-$a || [ $rc != 0 ]; then
     if fetch $a; then [ $rc = 0 ] && echo "fetch-$a rc=0" >> $ST; else say "fetch $a: the small files did not come"; [ $rc != 0 ] || fail "fetch $a"; fi
@@ -179,11 +186,13 @@ $SSH $BOX "nice -n 19 grep -ahE 'T1667 |job1667 |packed sequence|denoise breakdo
 # --- (g) frames and sound to the CPU host
 for a in old new; do
   step_done stream-$a && continue
+  STEP="stream $a"
   stream $a || { tail_log $D/chain/stream.log; fail "stream $a"; }
   echo "stream-$a rc=0" >> $ST
 done
 
 # --- (h) the measure script on the CPU host, when it is there; 75 = its checks slot is busy
+STEP=measure
 if [ -s $H/measure1667.py ] && ! step_done measure; then
   nice -n 19 $SSH $CPUH "mkdir -p $CT/bin $CT/pair/out && cat > $CT/bin/measure1667.py" < $H/measure1667.py || fail "copy of measure1667.py to $CPUH"
   # its background check runs bgstab.py from beside it, when that is there
@@ -205,4 +214,4 @@ elif [ ! -s $H/measure1667.py ]; then
   say "no $H/measure1667.py: the pair is on $CPUH:$CT/pair, not measured"
 fi
 $TTP progress report result --key pair "old and new done; $D/out" > /dev/null 2>&1 || true
-echo "CHAIN1667 DONE"
+SAID=1; echo "CHAIN1667 DONE"
