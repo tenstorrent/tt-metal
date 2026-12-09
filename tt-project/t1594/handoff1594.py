@@ -69,7 +69,7 @@ HEAD = """yyz2-d26u08 is set up, but it is not READY: it does not render the pro
 """
 
 WAIT_TAIL = """
-**Still running**: one diagnostic job (400 s, under the lock) is queued behind ttproject's checks and Quad's task 15473 (state at 02:38 EST). It runs the same computation on all 32 chips to see whether one stands out, and records every chip's rows after each forward to find where two renders of one request first part. Its result is added here when it ends, and Quad gets one more note only if it names a chip.
+**Still running**: one diagnostic job (400 s, under the lock) is queued behind ttproject's checks and Quad's task 15473 (state at 02:46 EST). It runs the same computation on all 32 chips to see whether one stands out, and records every chip's rows after each forward to find where two renders of one request first part. Its result is added here when it ends, and Quad gets one more note only if it names a chip.
 """
 
 DONE_HEAD = """
@@ -98,7 +98,7 @@ def main():
         {"title": "latent rows against blx04's", "outcome": "kept",
          "result": "correlation 0.988, near zero at the anchored ends: small differences the forwards amplify"},
         {"title": "diagnostic job: one computation on all 32 chips, every chip's rows after each forward",
-         "outcome": "kept", "result": "queued under the lock at 02:38 EST" if mode == "waiting" else "see message"},
+         "outcome": "kept", "result": "queued under the lock, still waiting at 02:46 EST" if mode == "waiting" else "see message"},
     ]
     res = {
         "summary": (
