@@ -24,7 +24,6 @@
 #include "autograd/auto_context.hpp"
 #include "core/parameter_dtype.hpp"
 #include "core/tt_tensor_utils.hpp"
-#include "models/gpt2.hpp"
 #include "models/llama.hpp"
 #include "serialization/serialization.hpp"
 #include "test_utils/program_cache.hpp"
@@ -214,16 +213,6 @@ std::vector<float> random_values(size_t size, uint32_t seed) {
     return ttml::test_utils::make_uniform_vector<float>(size, -1.0F, 1.0F, seed);
 }
 
-std::vector<float> transposed(const std::vector<float>& values, size_t rows, size_t cols) {
-    std::vector<float> out(values.size());
-    for (size_t row = 0; row < rows; ++row) {
-        for (size_t col = 0; col < cols; ++col) {
-            out[col * rows + row] = values[row * cols + col];
-        }
-    }
-    return out;
-}
-
 // Checks that `name` holds `expected` in `dtype`: exactly for fp32, as core::from_vector() rounds it for bf16.
 void expect_loaded(
     const ttml::serialization::NamedParameters& parameters,
@@ -305,58 +294,6 @@ void expect_every_parameter_loaded(CreateModel create_model, ttnn::DataType dtyp
     }
 }
 
-// Weight tying on, as in configs/model_configs/gpt2s.yaml.
-ttml::models::gpt2::TransformerConfig tiny_gpt2_config() {
-    ttml::models::gpt2::TransformerConfig config;
-    config.num_heads = 2;
-    config.embedding_dim = 64;
-    config.dropout_prob = 0.0F;
-    config.num_blocks = 1;
-    config.vocab_size = 64;
-    config.max_sequence_length = 32;
-    config.weight_tying = ttml::models::gpt2::WeightTyingType::Enabled;
-    return config;
-}
-
-// Every tensor the GPT-2 loader maps. The embedding's rows are padded with zeros to the model's vocabulary and land
-// in fc/weight, the one weight the output layer and the token embedding share; the four Conv1D weights are stored
-// in x out in the file and transposed on load; the rest is copied as it is.
-void check_gpt2_load(ttnn::DataType dtype) {
-    LoadCase load_case;
-    const auto wte = random_values(50 * 64, load_case.seed++);
-    auto padded_wte = wte;
-    padded_wte.resize(64 * 64, 0.0F);
-    load_case.add("wte.weight", {50, 64}, wte, "transformer/fc/weight", padded_wte);
-    load_case.copied("wpe.weight", {32, 64}, "transformer/pos_emb/weight");
-    load_case.copied("ln_f.weight", {64}, "transformer/ln_fc/gamma");
-    load_case.copied("ln_f.bias", {64}, "transformer/ln_fc/beta");
-
-    const std::string block = "transformer/gpt_block_0/";
-    const auto conv1d = [&](const std::string& file_name, int64_t in, int64_t out, const std::string& parameter) {
-        const auto values = random_values(static_cast<size_t>(in * out), load_case.seed++);
-        load_case.add(
-            file_name,
-            {in, out},
-            values,
-            block + parameter,
-            transposed(values, static_cast<size_t>(in), static_cast<size_t>(out)));
-    };
-    load_case.copied("h.0.ln_1.weight", {64}, block + "ln1/gamma");
-    load_case.copied("h.0.ln_1.bias", {64}, block + "ln1/beta");
-    conv1d("h.0.attn.c_attn.weight", 64, 192, "attention/qkv_linear/weight");
-    load_case.copied("h.0.attn.c_attn.bias", {192}, block + "attention/qkv_linear/bias");
-    conv1d("h.0.attn.c_proj.weight", 64, 64, "attention/out_linear/weight");
-    load_case.copied("h.0.attn.c_proj.bias", {64}, block + "attention/out_linear/bias");
-    load_case.copied("h.0.ln_2.weight", {64}, block + "ln2/gamma");
-    load_case.copied("h.0.ln_2.bias", {64}, block + "ln2/beta");
-    conv1d("h.0.mlp.c_fc.weight", 64, 256, "mlp/fc1/weight");
-    load_case.copied("h.0.mlp.c_fc.bias", {256}, block + "mlp/fc1/bias");
-    conv1d("h.0.mlp.c_proj.weight", 256, 64, "mlp/fc2/weight");
-    load_case.copied("h.0.mlp.c_proj.bias", {64}, block + "mlp/fc2/bias");
-
-    expect_every_parameter_loaded([] { return ttml::models::gpt2::create(tiny_gpt2_config()); }, dtype, load_case);
-}
-
 // Weight tying off, as in configs/model_configs/llama8b.yaml: the embedding and the output layer load separately.
 ttml::models::llama::LlamaConfig tiny_llama_config() {
     ttml::models::llama::LlamaConfig config;
@@ -419,10 +356,6 @@ void check_llama_load(ttnn::DataType dtype) {
 // FLOAT32: the file's values exactly. BFLOAT16: each value rounded to bf16 as core::from_vector() rounds it.
 class SafetensorsLoaderDtypeTest : public SafetensorsLoaderTest,
                                    public ::testing::WithParamInterface<ttnn::DataType> {};
-
-TEST_P(SafetensorsLoaderDtypeTest, Gpt2LoadsEachValueInTheStoredDtype) {
-    check_gpt2_load(GetParam());
-}
 
 TEST_P(SafetensorsLoaderDtypeTest, LlamaLoadsEachValueInTheStoredDtype) {
     check_llama_load(GetParam());

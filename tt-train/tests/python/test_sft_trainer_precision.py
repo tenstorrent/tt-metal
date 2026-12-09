@@ -26,13 +26,6 @@ SEQ_LEN = 32
 NATIVE = ttml.autograd.PreferredPrecision.NATIVE
 
 
-@pytest.fixture(autouse=True)
-def single_device_loss(monkeypatch):
-    """The trainer picks its loss from the named device mesh, which the lazily opened single device of this test
-    session doesn't have. On one device without a TP axis that pick is the plain cross entropy."""
-    monkeypatch.setattr(SFTTrainer, "_build_loss_fn", lambda self: ttml.ops.loss.cross_entropy_loss)
-
-
 def _toy_llama():
     return Llama(
         LlamaConfig(
