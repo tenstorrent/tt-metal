@@ -44,7 +44,7 @@ link)
   # Weights sulphur lets us read in place: one symlink in the lane folder per top-level entry blx04's list names.
   # Nothing of sulphur's is written; the sha256 check (`sha`) still judges what the links point at.
   part "${2:?flash, base, transformer or adapters}"
-  SRC=${3:?sulphur's folder}
+  SRC="${3:?the folder of sulphur to link to}"   # no apostrophe in this word: one here made the branch run on into fetch (run 6116)
   case $SRC in *..*) echo "link: no .. in the folder"; exit 2 ;; /mnt/sulphur/*) ;; *) echo "link: a folder under /mnt/sulphur"; exit 2 ;; esac
   [ -d $SRC ] || { echo "link $2: no folder $SRC"; exit 3; }
   mkdir -p $D; n=0
