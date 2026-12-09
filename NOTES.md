@@ -188,3 +188,32 @@ kernel-split-15s, kernel-split-10s, landing; no_push), `ttp obligation progress 
 - Wait probe: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5833/chain1540.rc`.
 - On the wake also record `ttp progress report result --key probe-q608 "<rows>"` and `ttp obligation progress o569`,
   and at the final hand-off `ttp obligation receipt o569 "<evidence>"`.
+
+## State 2026-12-08 20:30 EST, run 5910, verdict (read this first)
+
+Cell kernel-split-15s: picture verdict by the lines written at 20:25 (before any clip was opened): **MISS, nothing lands.**
+- Speed (jobs 277 off, 283 on; /home/smarton/fasth3/data/t1540/AB112.txt): later forward 4.355 -> 4.216 s (139 ms, stop check PASS);
+  calls off 30.424, 28.537, 28.570 s; on 28.627, 27.813, 27.697 s; author's table 27.77 s.
+- Rows (/home/smarton/fasth3/private/flash/timings/QUAL-flashon112_15-vs-flashx0_15-n362.txt, ON/OFF 3-seed means):
+  - line 1 static_leaves flicker 0.15500 / 0.14833: over the 1.03 line by 0.00222; tolerated spread of task 1488's two dense arms
+    0.00167 (0.157 vs 0.158 printed) -> MISS beyond the tolerated miss (seed 43: 0.159 / 0.144 drives it).
+  - line 2 pulse 0.0313 / 0.0303: over by 0.00102, tolerated spread 0.0011 -> tolerated miss.
+  - line 3 held frames 3.3 / 2.3 %: over by 1.0, tolerated spread 1.67 -> tolerated miss.
+  - static_text, fur f8/f24/f120, thin lines, luma, last frame, frame 0: hold.
+  - first pass: luma PSNR 28.63 dB, latent PCC 0.9902, audio cosine 0.4751.
+- Background row (post/flashon112_15-vs-flashx0_15/bgkept/*-raw.json, driver tt-project/t1540/bgkept1540.sh): ON 0.7587, OFF 0.7583: holds.
+- Audio (/home/smarton/fasth3/data/t1540/AUDIO-1540.txt): ON no worse (LUFS -15.2/-13.9/-11.6 against -15.8/-13.9/-11.8; no clipping).
+- VBench: no rows (vb1540 rc 75, route none); cannot change a MISS.
+- Finding: the ON arm's frame hashes (8adfa694a6742f08 s44, 102b98c86283a498 s42, 121f169a4ec9a11b s43) equal task 1510's arms
+  flashq256_15 and flashq256b_15, the dense Q 256 picture served before 1510 landed. The extra cores change no bytes against Q 256;
+  the picture difference is only Q 256 against 1510's Q 192. This A/B is the mirror of 1510's own.
+- Reconcile: `fasth3-reconcile bucket ... 5.875 48 139` rc 1: bucket 282.0 ms a forward (task 1501's 339.6 less 1510's 57.6) against
+  139 ms taken, 143 ms open. Not profiled on the new head: with extra cores the rotated Q split is off, and the bucket sums core idle
+  time while the ring step's wall time follows the slowest core and the all-gather hop.
+- Tests: land head 141f1387e2f1: whole test_flash_minimax_h3.py 45 passed; on base 891bd27dc747 -k floor_rung: 12 failed, 5 passed.
+- Cell kernel-split-10s: no job (task 1501's whole idle time 45.5 ms a forward is under the 60 ms line; no core count up to 112
+  deals the chunks evenly). 10 s stays 15.228 s against the author's 15.22 s.
+
+Closing steps: stop build1540l (feeds no landing), chain1540h never launched and is dropped (blx04 hold; cell missed), write
+result.json status done, no_push, follow-up with the decision on the 15 s cell (re-judge on more seeds with lines first, or close).
+Code stays on this branch: 16490d010193 (land head 141f1387e2f1 on ttp/t1540-...--land, not pushed).
